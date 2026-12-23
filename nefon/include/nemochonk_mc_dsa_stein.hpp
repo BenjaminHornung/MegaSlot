@@ -224,6 +224,7 @@ inline double log_trunc_mass(double page_len, double mu_p, double sigma_p, doubl
 struct TailPageStats {
     double u_p       = 0.0;
     double a_p       = 0.0;
+    double sigma_p   = 0.0;
     double inv_mills = 0.0;
     double kappa_p   = 0.0;
     double log_Z_p   = -std::numeric_limits<double>::infinity();
@@ -242,7 +243,37 @@ struct TailPageStats {
         }
         return std::exp(d);
     }
+
+    // Bounded 0 B/page global Stein factor:
+    //   kappa_trunc(a_p, sigma_p) * alpha_p,
+    // where alpha_p = sigma_p^2 / max(global_score_var, 1e-6) -> 0 as sigma_p -> 0.
+    double scaled_kappa(double global_score_var) const noexcept {
+        if (!std::isfinite(kappa_p) || !std::isfinite(sigma_p) || sigma_p <= 0.0) {
+            return 0.0;
+        }
+        const double denom = (std::isfinite(global_score_var) && global_score_var > 0.0)
+                                 ? std::max(global_score_var, 1e-6)
+                                 : 1e-6;
+        const double sp2 = sigma_p * sigma_p;
+        if (!std::isfinite(sp2)) {
+            return 0.0;
+        }
+        return kappa_p * (sp2 / denom);
+    }
 };
+
+// Computes alpha_p = sigma_p^2 / max(global_score_var, 1e-6) for 0 B/page global mode.
+inline double compute_global_alpha_scale(double sigma_p,
+                                         double global_score_var) noexcept {
+    if (!std::isfinite(sigma_p) || sigma_p <= 0.0) {
+        return 0.0;
+    }
+    const double denom = (std::isfinite(global_score_var) && global_score_var > 0.0)
+                             ? std::max(global_score_var, 1e-6)
+                             : 1e-6;
+    const double sp2 = sigma_p * sigma_p;
+    return std::isfinite(sp2) ? (sp2 / denom) : 0.0;
+}
 
 inline TailPageStats compute_tail_page_stats(double page_len, double mu_p,
                                              double sigma_p, double tau) noexcept {
@@ -251,6 +282,7 @@ inline TailPageStats compute_tail_page_stats(double page_len, double mu_p,
         !std::isfinite(tau) || sigma_p < 0.0) {
         return st;
     }
+    st.sigma_p = sigma_p;
     if (sigma_p == 0.0) {
         st.kappa_p = 0.0;
         st.log_Z_p = (mu_p <= tau) ? (std::log(page_len) + mu_p)
@@ -281,16 +313,34 @@ static_assert(sizeof(SteinPageCode) == 4, "SteinPageCode must be exactly 4 bytes
 static_assert(std::is_trivially_copyable_v<SteinPageCode>, "SteinPageCode must be trivially copyable");
 
 struct TailPageSummary {
-    double Z_p     = 0.0;
-    double kappa_p = 0.0;
-    float  alpha_p = 1.0f; // global matrix scale (1.0 in 0 B/page mode)
+    double log_Z_p      = -std::numeric_limits<double>::infinity(); // overflow-safe log truncated mass
+    double Z_p          = 0.0;   // legacy fallback (used only when log_Z_p == -inf)
+    double kappa_p      = 0.0;
+    double sigma_p      = -1.0;  // < 0 sentinel (-1.0) => unspecified; >= 0 enables sigma_p^2 / global_score_var
+    float  alpha_p      = 1.0f;  // explicit global matrix scale (used when custom_alpha == true or sigma_p == -1.0)
+    bool   custom_alpha = false; // true => override automatic sigma_p^2 / global_score_var scaling
 };
 
+// Returns finite log_Z_p if set; falls back to log(Z_p) only when log_Z_p is default -inf.
+inline double tail_summary_log_z(const TailPageSummary& p) noexcept {
+    if (std::isfinite(p.log_Z_p)) {
+        return p.log_Z_p;
+    }
+    if (p.log_Z_p == -std::numeric_limits<double>::infinity() &&
+        std::isfinite(p.Z_p) && p.Z_p > 0.0) {
+        return std::log(p.Z_p);
+    }
+    return -std::numeric_limits<double>::infinity();
+}
+
 struct SteinReduceStats {
-    size_t num_pages       = 0;
-    size_t page_matvecs    = 0; // always 0
-    size_t query_matvecs   = 0; // 1 when s_global != 0
-    size_t query_atom_dots = 0; // count of active atoms (<= 16)
+    size_t num_pages        = 0;
+    size_t page_matvecs     = 0; // always 0
+    size_t query_matvecs    = 0; // 1 when s_global != 0
+    size_t query_atom_dots  = 0; // count of active atoms (<= 16)
+    double log_ref          = -std::numeric_limits<double>::infinity(); // max finite log_Z_p
+    double shifted_Z_sum    = 0.0; // sum_p exp(log_Z_p - log_ref)
+    double global_score_var = 0.0; // effective global_score_var used (>= 1e-6)
 };
 
 class SteinAtomCodebook {
@@ -434,6 +484,7 @@ public:
     size_t d_v() const noexcept { return d_v_; }
     size_t d_k() const noexcept { return d_k_; }
     uint64_t observed_pages() const noexcept { return observed_pages_; }
+    bool is_debiased() const noexcept { return debiased_; }
     size_t matrix_bytes_fp16() const noexcept { return fp16_matrix_bytes(d_v_, d_k_); }
     size_t total_fixed_bytes_fp16() const noexcept {
         return matrix_bytes_fp16() + codebook_.storage_bytes_fp16();
@@ -452,17 +503,33 @@ public:
         std::fill(m_fp16_deq_.begin(), m_fp16_deq_.end(), 0.0f);
         observed_pages_ = 0;
         fp16_dirty_ = false;
+        debiased_ = false;
     }
 
     // Computes M_p = (1 / sqrt(d_K)) * Cov_unbiased(V, K) for a page with
     // k_page [page_len x d_k] and v_page [page_len x d_v].
+    // Validates all input coordinates and output entries are finite.
     static bool compute_page_cov_matrix(const float* k_page, const float* v_page,
                                         size_t page_len, size_t d_v, size_t d_k,
                                         std::vector<float>& out_m_p,
                                         std::vector<double>& mean_k_buf,
-                                        std::vector<double>& mean_v_buf) noexcept {
+                                        std::vector<double>& mean_v_buf) {
         if (!k_page || !v_page || page_len < 2 || d_v == 0 || d_k == 0) {
             return false;
+        }
+        for (size_t t = 0; t < page_len; ++t) {
+            const float* kt = k_page + t * d_k;
+            const float* vt = v_page + t * d_v;
+            for (size_t c = 0; c < d_k; ++c) {
+                if (!std::isfinite(kt[c])) {
+                    return false;
+                }
+            }
+            for (size_t r = 0; r < d_v; ++r) {
+                if (!std::isfinite(vt[r])) {
+                    return false;
+                }
+            }
         }
         mean_k_buf.assign(d_k, 0.0);
         mean_v_buf.assign(d_v, 0.0);
@@ -476,7 +543,8 @@ public:
         for (size_t c = 0; c < d_k; ++c) mean_k_buf[c] *= inv_p;
         for (size_t r = 0; r < d_v; ++r) mean_v_buf[r] *= inv_p;
 
-        out_m_p.assign(d_v * d_k, 0.0f);
+        const size_t n = d_v * d_k;
+        out_m_p.assign(n, 0.0f);
         const double scale = (1.0 / std::sqrt(static_cast<double>(d_k))) /
                              static_cast<double>(page_len - 1);
         for (size_t t = 0; t < page_len; ++t) {
@@ -490,17 +558,31 @@ public:
                 }
             }
         }
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(out_m_p[i])) {
+                return false;
+            }
+        }
         return true;
     }
 
     // Online prefill update from raw page matrix M_p [d_v x d_k].
+    // Validates all entries (and ema_decay) are finite before mutating state.
+    // Returns false without modifying state if debiased_ is true (call reset()
+    // or re-run fit_codes_and_debias_global() instead of mixing raw M_p into
+    // a debiased M_l).
     // ema_decay == 0.0 uses exact online Welford running mean;
     // ema_decay in (0, 1) uses EMA: M_l = ema_decay * M_l + (1 - ema_decay) * M_p.
     bool observe_page_cov_matrix(const float* m_p, float ema_decay = 0.0f) noexcept {
-        if (!m_p || d_v_ == 0 || d_k_ == 0) {
+        if (!m_p || d_v_ == 0 || d_k_ == 0 || !std::isfinite(ema_decay) || debiased_) {
             return false;
         }
         const size_t n = d_v_ * d_k_;
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(m_p[i])) {
+                return false;
+            }
+        }
         if (observed_pages_ == 0) {
             for (size_t i = 0; i < n; ++i) {
                 m_accum_[i] = m_p[i];
@@ -511,9 +593,11 @@ public:
         }
         ++observed_pages_;
         if (ema_decay > 0.0f && ema_decay < 1.0f) {
-            const float one_minus = 1.0f - ema_decay;
+            const double d = static_cast<double>(ema_decay);
+            const double one_minus = 1.0 - d;
             for (size_t i = 0; i < n; ++i) {
-                m_accum_[i] = ema_decay * m_accum_[i] + one_minus * m_p[i];
+                m_accum_[i] = static_cast<float>(d * static_cast<double>(m_accum_[i]) +
+                                                 one_minus * static_cast<double>(m_p[i]));
             }
         } else {
             const double inv_n = 1.0 / static_cast<double>(observed_pages_);
@@ -527,8 +611,12 @@ public:
     }
 
     // Online prefill update directly from a page's (K, V) rows.
+    // Validates all input coordinates are finite before mutating m_accum_ or observed_pages_.
     bool observe_page_cov(const float* k_page, const float* v_page,
-                          size_t page_len, float ema_decay = 0.0f) noexcept {
+                          size_t page_len, float ema_decay = 0.0f) {
+        if (debiased_ || !std::isfinite(ema_decay)) {
+            return false;
+        }
         if (!compute_page_cov_matrix(k_page, v_page, page_len, d_v_, d_k_,
                                      page_m_scratch_, mean_k_scratch_, mean_v_scratch_)) {
             return false;
@@ -569,7 +657,7 @@ public:
     // Fits a 4 B/page SteinPageCode on residual R_p = M_p - alpha_p * M_l.
     SteinPageCode fit_page_code_from_matrix(const float* m_p, float alpha_p = 1.0f,
                                             bool use_fp16_weights = true,
-                                            bool suppress_global = false) const noexcept {
+                                            bool suppress_global = false) const {
         if (!m_p || d_v_ == 0 || d_k_ == 0) {
             return SteinPageCode{};
         }
@@ -585,7 +673,7 @@ public:
 
     SteinPageCode fit_page_code(const float* k_page, const float* v_page, size_t page_len,
                                 float alpha_p = 1.0f, bool use_fp16_weights = true,
-                                bool suppress_global = false) noexcept {
+                                bool suppress_global = false) {
         if (!compute_page_cov_matrix(k_page, v_page, page_len, d_v_, d_k_,
                                      page_m_scratch_, mean_k_scratch_, mean_v_scratch_)) {
             return SteinPageCode{};
@@ -600,9 +688,12 @@ public:
     //   M_l    = mean_p(M_p - a_p * U_{m(p)} * W_{m(p)}^T)
     // Eliminates cross-domain phantom double-counting that occurs if M_l stays
     // at raw mean_p(M_p) while adding single-atom residual codes.
+    // Recomputes m_accum_ cleanly from page_mats, syncs observed_pages_ to
+    // page_mats.size(), and marks debiased_ = true so subsequent observe_* calls
+    // cannot silently re-bias M_l.
     bool fit_codes_and_debias_global(const std::vector<const float*>& page_mats,
                                      std::vector<SteinPageCode>& out_codes,
-                                     int num_iters = 8) noexcept {
+                                     int num_iters = 8) {
         if (page_mats.empty() || d_v_ == 0 || d_k_ == 0 || num_iters <= 0) {
             return false;
         }
@@ -610,20 +701,36 @@ public:
         const size_t n = d_v_ * d_k_;
         for (const float* mp : page_mats) {
             if (!mp) return false;
+            for (size_t i = 0; i < n; ++i) {
+                if (!std::isfinite(mp[i])) {
+                    return false;
+                }
+            }
         }
-        out_codes.assign(n_pages, SteinPageCode{});
+
+        const double inv_p = 1.0 / static_cast<double>(n_pages);
         std::vector<float> residual(n, 0.0f);
         std::vector<double> mean_acc(n, 0.0);
+        for (const float* mp : page_mats) {
+            for (size_t i = 0; i < n; ++i) {
+                mean_acc[i] += static_cast<double>(mp[i]);
+            }
+        }
+        std::vector<float> next_m(n, 0.0f);
+        for (size_t i = 0; i < n; ++i) {
+            next_m[i] = static_cast<float>(mean_acc[i] * inv_p);
+        }
 
+        std::vector<SteinPageCode> next_codes(n_pages, SteinPageCode{});
         for (int iter = 0; iter < num_iters; ++iter) {
             std::fill(mean_acc.begin(), mean_acc.end(), 0.0);
             for (size_t p = 0; p < n_pages; ++p) {
                 const float* mp = page_mats[p];
                 for (size_t i = 0; i < n; ++i) {
-                    residual[i] = mp[i] - m_accum_[i];
+                    residual[i] = mp[i] - next_m[i];
                 }
                 const SteinPageCode code = codebook_.encode_residual(residual.data(), false);
-                out_codes[p] = code;
+                next_codes[p] = code;
 
                 const bool has_atom = ((code.flags & kSteinFlagHasAtom) != 0u) &&
                                       (code.atom_id < kNumAtoms) &&
@@ -646,23 +753,39 @@ public:
                     }
                 }
             }
-            const double inv_p = 1.0 / static_cast<double>(n_pages);
             for (size_t i = 0; i < n; ++i) {
-                m_accum_[i] = static_cast<float>(mean_acc[i] * inv_p);
+                next_m[i] = static_cast<float>(mean_acc[i] * inv_p);
             }
         }
-        // Final encoding pass against finalized FP16 M_l.
+
+        // Commit debiased state cleanly and sync observed_pages_.
+        m_accum_ = std::move(next_m);
+        observed_pages_ = static_cast<uint64_t>(n_pages);
+        debiased_ = true;
         finalize_fp16();
+        // Final encoding pass against finalized FP16 M_l.
         for (size_t p = 0; p < n_pages; ++p) {
-            out_codes[p] = fit_page_code_from_matrix(page_mats[p], 1.0f, true, false);
+            next_codes[p] = fit_page_code_from_matrix(page_mats[p], 1.0f, true, false);
         }
+        out_codes = std::move(next_codes);
         return true;
     }
 
-    // Exact O(1)-matvec-per-query tail-output correction:
-    //   O_tail_corr = (sum_p Z_p * kappa_p * alpha_p) * (M_l * q)
-    //               + sum_{m=0..15} (sum_{p: atom==m} Z_p * kappa_p * a_p) * <W_m, q> * U_m
-    // Zero matrix-vector ops occur per page; all pages collapse to 1 + 16 scalars.
+    // Exact O(1)-matvec-per-query, zero-allocation tail-output correction:
+    //   O_tail_corr = (sum_p w_p * kappa_p * alpha_p) * (M_l * q)
+    //               + sum_{m=0..15} (sum_{p: atom==m} w_p * kappa_p * a_p) * <W_m, q> * U_m
+    // where log_ref = max_{p in pages} log_Z_p is always computed internally and
+    // w_p = exp(log_Z_p - log_ref) in [0, 1] (never overflows even for huge log_Z_p).
+    // Output lives in the exp(-log_ref)-shifted softmax frame; stats->log_ref reports
+    // the exact shift used.
+    //
+    // In 0 B/page global mode (custom_alpha == false, sigma_p >= 0):
+    //   alpha_p = sigma_p^2 / max(eff_global_score_var, 1e-6),
+    // where eff_global_score_var is global_score_var when > 0, else the mass-weighted
+    // average sigma_p^2 across eligible pages (fallback 1.0). When custom_alpha == true,
+    // explicit pages[p].alpha_p overrides automatic scaling.
+    //
+    // Zero heap allocations occur per query (stack arrays + caller-supplied out_corr).
     void apply_tail_correction(const float* q,
                                const TailPageSummary* pages,
                                size_t num_pages,
@@ -670,7 +793,8 @@ public:
                                float* out_corr,
                                bool use_codebook = true,
                                bool use_fp16_weights = true,
-                               SteinReduceStats* stats = nullptr) const noexcept {
+                               SteinReduceStats* stats = nullptr,
+                               double global_score_var = 0.0) const noexcept {
         if (!out_corr || d_v_ == 0 || d_k_ == 0) {
             return;
         }
@@ -683,20 +807,65 @@ public:
             return;
         }
 
-        // Phase 1: Reduce all pages to 1 global scalar + 16 atom scalars (0 matvecs).
-        double s_global = 0.0;
-        std::array<double, kNumAtoms> s_atom{};
+        // Pass 1: Compute log_ref = max_{p in valid pages} log_Z_p internally.
+        double log_ref = -std::numeric_limits<double>::infinity();
         for (size_t p = 0; p < num_pages; ++p) {
-            const double w = pages[p].Z_p * pages[p].kappa_p;
-            if (!std::isfinite(w) || w == 0.0) {
+            if (!std::isfinite(pages[p].kappa_p)) {
                 continue;
             }
+            const double lz = tail_summary_log_z(pages[p]);
+            if (lz > log_ref) {
+                log_ref = lz;
+            }
+        }
+        if (!std::isfinite(log_ref)) {
+            return;
+        }
+
+        // Pass 2: Reduce all pages to 1 global scalar + 16 atom scalars (0 matvecs).
+        // Every w_p = exp(log_Z_p - log_ref) lies in [0, 1].
+        double z_sum = 0.0;
+        double s_global_custom = 0.0;
+        double s_global_sigma_num = 0.0;
+        double var_num = 0.0;
+        double var_den = 0.0;
+        std::array<double, kNumAtoms> s_atom{};
+        for (size_t p = 0; p < num_pages; ++p) {
+            if (!std::isfinite(pages[p].kappa_p)) {
+                continue;
+            }
+            const double lz = tail_summary_log_z(pages[p]);
+            if (!std::isfinite(lz)) {
+                continue;
+            }
+            const double d = lz - log_ref;
+            if (d < -745.0) {
+                continue;
+            }
+            const double w_p = std::exp(d);
+            z_sum += w_p;
+
+            const double w = w_p * pages[p].kappa_p;
             const bool suppress_global =
                 codes && ((codes[p].flags & kSteinFlagSuppressGlobal) != 0u);
             if (!suppress_global) {
-                s_global += w * static_cast<double>(pages[p].alpha_p);
+                if (pages[p].custom_alpha || pages[p].sigma_p == -1.0) {
+                    if (std::isfinite(pages[p].alpha_p) && std::isfinite(w) && w != 0.0) {
+                        s_global_custom += w * static_cast<double>(pages[p].alpha_p);
+                    }
+                } else if (std::isfinite(pages[p].sigma_p) && pages[p].sigma_p >= 0.0) {
+                    const double sp2 = pages[p].sigma_p * pages[p].sigma_p;
+                    if (std::isfinite(sp2)) {
+                        var_num += w_p * sp2;
+                        var_den += w_p;
+                        if (std::isfinite(w) && w != 0.0) {
+                            s_global_sigma_num += w * sp2;
+                        }
+                    }
+                }
             }
-            if (use_codebook && codes && ((codes[p].flags & kSteinFlagHasAtom) != 0u)) {
+            if (use_codebook && codes && std::isfinite(w) && w != 0.0 &&
+                ((codes[p].flags & kSteinFlagHasAtom) != 0u)) {
                 const uint8_t m = codes[p].atom_id;
                 if (m < kNumAtoms && codebook_.atom_active(m)) {
                     const double a_p = static_cast<double>(fp16_to_fp32(codes[p].amp_fp16));
@@ -705,46 +874,63 @@ public:
             }
         }
 
-        // Phase 2: Execute M_l * q and <= 16 rank-1 dot products ONCE per query.
-        std::vector<double> acc(d_v_, 0.0);
-        if (s_global != 0.0) {
-            const float* m = active_matrix_ptr(use_fp16_weights);
-            for (size_t r = 0; r < d_v_; ++r) {
+        double eff_global_var = (std::isfinite(global_score_var) && global_score_var > 0.0)
+                                    ? global_score_var
+                                    : ((var_den > 0.0) ? (var_num / var_den) : 1.0);
+        eff_global_var = std::max(eff_global_var, 1e-6);
+
+        const double s_global = s_global_custom + (s_global_sigma_num / eff_global_var);
+        if (stats) {
+            stats->log_ref = log_ref;
+            stats->shifted_Z_sum = z_sum;
+            stats->global_score_var = eff_global_var;
+        }
+
+        // Phase 2: Precompute <= 16 rank-1 atom coefficients once per query (stack only).
+        std::array<double, kNumAtoms> active_coeff{};
+        std::array<const float*, kNumAtoms> active_u{};
+        size_t num_active_atoms = 0;
+        if (use_codebook && codes) {
+            for (size_t m = 0; m < kNumAtoms; ++m) {
+                if (!std::isfinite(s_atom[m]) || s_atom[m] == 0.0 || !codebook_.atom_active(m)) {
+                    continue;
+                }
+                const float* w_vec = codebook_.w_data(m);
+                double wq = 0.0;
+                for (size_t c = 0; c < d_k_; ++c) {
+                    wq += static_cast<double>(w_vec[c]) * static_cast<double>(q[c]);
+                }
+                active_coeff[num_active_atoms] = s_atom[m] * wq;
+                active_u[num_active_atoms] = codebook_.u_data(m);
+                ++num_active_atoms;
+            }
+        }
+
+        const bool do_global = std::isfinite(s_global) && (s_global != 0.0);
+        if (stats) {
+            stats->query_matvecs = do_global ? 1 : 0;
+            stats->query_atom_dots = num_active_atoms;
+        }
+        if (!do_global && num_active_atoms == 0) {
+            return;
+        }
+
+        // Phase 3: Write out_corr directly without heap allocation (M_l * q done once).
+        const float* m = do_global ? active_matrix_ptr(use_fp16_weights) : nullptr;
+        for (size_t r = 0; r < d_v_; ++r) {
+            double val = 0.0;
+            if (do_global) {
                 const float* row = m + r * d_k_;
                 double dot = 0.0;
                 for (size_t c = 0; c < d_k_; ++c) {
                     dot += static_cast<double>(row[c]) * static_cast<double>(q[c]);
                 }
-                acc[r] += s_global * dot;
+                val += s_global * dot;
             }
-            if (stats) {
-                stats->query_matvecs = 1;
+            for (size_t idx = 0; idx < num_active_atoms; ++idx) {
+                val += active_coeff[idx] * static_cast<double>(active_u[idx][r]);
             }
-        }
-
-        if (use_codebook && codes) {
-            for (size_t m = 0; m < kNumAtoms; ++m) {
-                if (s_atom[m] == 0.0 || !codebook_.atom_active(m)) {
-                    continue;
-                }
-                const float* w_vec = codebook_.w_data(m);
-                const float* u_vec = codebook_.u_data(m);
-                double wq = 0.0;
-                for (size_t c = 0; c < d_k_; ++c) {
-                    wq += static_cast<double>(w_vec[c]) * static_cast<double>(q[c]);
-                }
-                const double coeff = s_atom[m] * wq;
-                for (size_t r = 0; r < d_v_; ++r) {
-                    acc[r] += coeff * static_cast<double>(u_vec[r]);
-                }
-                if (stats) {
-                    ++stats->query_atom_dots;
-                }
-            }
-        }
-
-        for (size_t r = 0; r < d_v_; ++r) {
-            out_corr[r] = static_cast<float>(acc[r]);
+            out_corr[r] = static_cast<float>(val);
         }
     }
 
@@ -763,6 +949,7 @@ private:
     double inv_sqrt_dk_ = 0.0;
     uint64_t observed_pages_ = 0;
     bool fp16_dirty_ = false;
+    bool debiased_ = false;
     std::vector<float> m_accum_;
     std::vector<uint16_t> m_fp16_;
     std::vector<float> m_fp16_deq_;
@@ -882,10 +1069,16 @@ inline double softplus_stable(double x) noexcept {
 //   alpha_old = exp(-g)
 // On slow heads (alpha_old >= alpha_ref) with cder_ratio in (0, 1):
 //   alpha_new = pow(alpha_old, cder_ratio) = exp(-cder_ratio * g)
-//   beta_eff  = beta * ((1.0 - alpha_new) / max(1e-7, 1.0 - alpha_old))
+//   beta_eff  = beta * ((-expm1(-cder_ratio * g)) / (-expm1(-g)))
+// For g < 1e-15 (including g == 0), uses the exact analytic limit:
+//   lim_{g->0} (1 - exp(-r * g)) / (1 - exp(-g)) = cder_ratio
 // Preserves equilibrium norm ||S||_inf ~ beta / (1 - alpha) while stretching
 // the 29.57 / beta_bar rank-3 Householder overwrite half-life (D_K = 128).
 // Fast heads (alpha_old < alpha_ref) remain 0-ULP untouched.
+//
+// INTEGRATION WARNING: When wiring into nemochonk_kernels.cu, ensure
+// apply_gdp_cder_f32 and compute_coupled_cder_gates are MUTUALLY EXCLUSIVE
+// (never double-apply CDER to the same head/layer!).
 inline CoupledCderGates compute_coupled_cder_gates(
     double decay_raw,
     double beta,
@@ -909,12 +1102,14 @@ inline CoupledCderGates compute_coupled_cder_gates(
         return out;
     }
 
-    const double g_new         = g * cder_ratio;
-    const double alpha_new     = std::exp(-g_new);
-    const double one_minus_old = -std::expm1(-g);
-    const double one_minus_new = -std::expm1(-g_new);
-    const double denom         = std::max(1e-7, one_minus_old);
-    const double scale         = one_minus_new / denom;
+    const double g_new     = g * cder_ratio;
+    const double alpha_new = std::exp(-g_new);
+    double scale = cder_ratio;
+    if (g >= 1e-15) {
+        const double one_minus_old = -std::expm1(-g);
+        const double one_minus_new = -std::expm1(-g_new);
+        scale = (one_minus_old > 0.0) ? (one_minus_new / one_minus_old) : cder_ratio;
+    }
 
     out.alpha_new  = alpha_new;
     out.beta_scale = scale;

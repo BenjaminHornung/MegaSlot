@@ -293,23 +293,25 @@ void test_ghost_generate_gate() {
 
     for (int i = 0; i < a_total; ++i) {
         std::vector<double> z1(V, 0.0);
-        // High-norm realistic logit background so single-token swap keeps cos >= 0.990
-        for (size_t j = 0; j < V; ++j) {
-            z1[j] = 10.0 + rng.uniform(-0.15, 0.15);
+        // Realistic centered logit spectrum (tail spans ~[-6, 8], top-4 near 12)
+        // so single-token flip has genuinely high centered cosine >= 0.990 and
+        // centered norm ratio inside [0.85, 1.15] without relying on DC offset.
+        for (size_t j = 4; j < V; ++j) {
+            z1[j] = 8.0 - 0.14 * static_cast<double>(j) + rng.uniform(-0.15, 0.15);
         }
-        // Top-1 slightly ahead of Top-2, Top-3 close -> uncertain & moderate entropy
-        z1[0] = 12.1 + rng.uniform(0.0, 0.25);
-        z1[1] = 11.7 + rng.uniform(0.0, 0.15);
-        z1[2] = 11.4 + rng.uniform(0.0, 0.15);
-        z1[3] = 11.2 + rng.uniform(0.0, 0.15);
+        // Top-1 slightly ahead of Top-2, Top-3/4 close -> uncertain & moderate entropy
+        z1[0] = 12.1 + rng.uniform(0.0, 0.15);
+        z1[1] = 11.75 + rng.uniform(0.0, 0.10);
+        z1[2] = 11.45 + rng.uniform(0.0, 0.10);
+        z1[3] = 11.20 + rng.uniform(0.0, 0.10);
 
         // Pass-2 corrects token 1 above token 0 cleanly (crossing the tie hill
         // at small gamma where H(gamma) initially rises!).
         std::vector<double> z2 = z1;
-        z2[0] = z1[0] - 0.85;
-        z2[1] = z1[1] + 1.55;
-        z2[2] = z1[2] - 0.30;
-        z2[3] = z1[3] - 0.30;
+        z2[0] = z1[0] - 0.50;
+        z2[1] = z1[1] + 0.85;
+        z2[2] = z1[2] - 0.15;
+        z2[3] = z1[3] - 0.15;
 
         // Verify dH/dgamma|_0 > 0 on Top-64 (naive derivative gate rejects!)
         const auto stats = gl::compute_top_k_stats(z1.data(), V, K);
@@ -335,23 +337,41 @@ void test_ghost_generate_gate() {
             s2.status == gl::Stage2Status::Accept) {
             ++a_stage2_accept;
         }
+
+        // Shift-invariance check on Regime A (+100 offset must yield identical metrics).
+        if (i == 0) {
+            std::vector<double> z1_off(V), z2_off(V);
+            for (size_t j = 0; j < V; ++j) {
+                z1_off[j] = z1[j] + 100.0;
+                z2_off[j] = z2[j] + 100.0;
+            }
+            const auto s2_off = gate.evaluate_stage2(z1_off.data(), z2_off.data(), V);
+            CHECK(s2_off.accepted == s2.accepted);
+            CHECK(std::abs(s2_off.cos_z_top64 - s2.cos_z_top64) < 1e-12);
+            CHECK(std::abs(s2_off.norm_ratio - s2.norm_ratio) < 1e-12);
+            CHECK(std::abs(s2_off.full_norm_ratio - s2.full_norm_ratio) < 1e-12);
+            CHECK(std::abs(s2_off.entropy_drop - s2.entropy_drop) < 1e-12);
+        }
     }
     CHECK(a_stage1_run == a_total);
     CHECK(a_stage2_accept == a_total);
     CHECK(a_deriv_would_accept == 0);
 
-    // Also test float overload parity on Regime A sample + damped gamma_eval=0.25
+    // Also test float overload parity on Regime A sample + damped gamma_eval=0.18
     {
-        std::vector<float> z1f(V, 10.0f);
-        z1f[0] = 12.2f;
-        z1f[1] = 11.7f;
-        z1f[2] = 11.4f;
-        z1f[3] = 11.2f;
+        std::vector<float> z1f(V, 0.0f);
+        for (size_t j = 4; j < V; ++j) {
+            z1f[j] = 8.0f - 0.14f * static_cast<float>(j);
+        }
+        z1f[0] = 12.15f;
+        z1f[1] = 11.75f;
+        z1f[2] = 11.45f;
+        z1f[3] = 11.20f;
         std::vector<float> z2f = z1f;
-        z2f[0] = 11.35f;
-        z2f[1] = 13.25f;
-        z2f[2] = 11.1f;
-        z2f[3] = 10.9f;
+        z2f[0] = z1f[0] - 0.50f;
+        z2f[1] = z1f[1] + 0.85f;
+        z2f[2] = z1f[2] - 0.15f;
+        z2f[3] = z1f[3] - 0.15f;
         const auto s2f = gate.evaluate_stage2(z1f.data(), z2f.data(), V);
         CHECK(s2f.accepted && s2f.gamma_accepted == 1.0);
         // Damped gamma_eval=0.18 sits on the entropy hill (top-1/top-2 near tie)
@@ -431,36 +451,70 @@ void test_ghost_generate_gate() {
         record_c(gate.evaluate_stage2_top64(z1.data(), z1.data(), K),
                  gl::Stage2Status::RejectEntropyNotReduced);
     }
-    // (iii) Cosine collapse (< 0.990) even when entropy drops
+    // (iii) Cosine collapse (< 0.990) even when entropy drops, AND verify
+    // adding +100 / -500 constant offsets CANNOT bypass centered cosine guard.
     for (int i = 0; i < 40; ++i) {
-        std::vector<double> z1(K, 1.0);
-        z1[0] = 2.0;
-        z1[1] = 1.5;
+        std::vector<double> z1(K, 0.0);
+        z1[0] = 1.5;
+        z1[1] = 1.3;
+        z1[2] = 1.1;
         std::vector<double> z2(K, 0.0);
-        z2[0] = 10.0;
-        z2[1] = 1.0;
-        // Scale z2 so norm_ratio ~ 1.0 while cos is low
-        const double scale = ref_norm2(z1) / ref_norm2(z2);
-        for (double& v : z2) {
-            v *= scale;
+        z2[10] = 2.2;
+        z2[11] = 0.4;
+        // Match centered norms so norm_ratio == 1.0 while centered cos is low.
+        double m1 = 0.0, m2 = 0.0;
+        for (size_t j = 0; j < K; ++j) {
+            m1 += z1[j];
+            m2 += z2[j];
         }
-        record_c(gate.evaluate_stage2_top64(z1.data(), z2.data(), K),
-                 gl::Stage2Status::RejectCosineLow);
+        m1 /= static_cast<double>(K);
+        m2 /= static_cast<double>(K);
+        std::vector<double> c1(K), c2(K);
+        for (size_t j = 0; j < K; ++j) {
+            c1[j] = z1[j] - m1;
+            c2[j] = z2[j] - m2;
+        }
+        const double scale = ref_norm2(c1) / ref_norm2(c2);
+        for (size_t j = 0; j < K; ++j) {
+            z2[j] = c2[j] * scale;
+        }
+        const auto d_base = gate.evaluate_stage2_top64(z1.data(), z2.data(), K);
+        record_c(d_base, gl::Stage2Status::RejectCosineLow);
+
+        // Regression test (Opus P1-4): +100 and -500 offset MUST still reject!
+        std::vector<double> z1_p100(K), z2_p100(K), z1_m500(K), z2_m500(K);
+        for (size_t j = 0; j < K; ++j) {
+            z1_p100[j] = z1[j] + 100.0;
+            z2_p100[j] = z2[j] + 100.0;
+            z1_m500[j] = z1[j] - 500.0;
+            z2_m500[j] = z2[j] - 500.0;
+        }
+        const auto d_p100 =
+            gate.evaluate_stage2_top64(z1_p100.data(), z2_p100.data(), K);
+        const auto d_m500 =
+            gate.evaluate_stage2_top64(z1_m500.data(), z2_m500.data(), K);
+        record_c(d_p100, gl::Stage2Status::RejectCosineLow);
+        record_c(d_m500, gl::Stage2Status::RejectCosineLow);
+        CHECK(std::abs(d_p100.cos_z_top64 - d_base.cos_z_top64) < 1e-12);
+        CHECK(std::abs(d_m500.cos_z_top64 - d_base.cos_z_top64) < 1e-12);
+        CHECK(std::abs(d_p100.norm_ratio - d_base.norm_ratio) < 1e-12);
+        const auto d_full_p100 =
+            gate.evaluate_stage2(z1_p100.data(), z2_p100.data(), K);
+        record_c(d_full_p100, gl::Stage2Status::RejectCosineLow);
     }
-    // (iv) Norm shrinkage below 0.85 (even with cos == 1.0 and H2 < H1? Use
-    // sharp vector scaled down? Wait: scaling down raises H, so build sharp
-    // vector with cos >= 0.990 and norm_ratio = 0.80!)
+    // (iv) Centered norm shrinkage below 0.85 (with H2 < H1 and cos_c >= 0.990)
     {
-        std::vector<double> z1(K, 10.0);
-        z1[0] = 11.0;
-        z1[1] = 10.5;
-        std::vector<double> z2(K, 8.0);
-        z2[0] = 10.5;  // sharper top-1 (H2 < H1!), cos > 0.995, norm_ratio ~ 0.803
-        z2[1] = 8.1;
-        record_c(gate.evaluate_stage2_top64(z1.data(), z2.data(), K),
-                 gl::Stage2Status::RejectNormRatioOutOfRange);
+        std::vector<double> z1(K, -12.0);
+        z1[0] = 3.0;
+        z1[1] = 2.7;
+        std::vector<double> z2(K, -9.0);
+        z2[0] = 3.0;
+        z2[1] = 1.5;  // sharper top-1/top-2 (H2 < H1), cos_c > 0.995, norm_ratio ~ 0.75
+        const auto d_shr = gate.evaluate_stage2_top64(z1.data(), z2.data(), K);
+        record_c(d_shr, gl::Stage2Status::RejectNormRatioOutOfRange);
+        CHECK(d_shr.cos_z_top64 >= 0.990 && d_shr.norm_ratio < 0.85);
     }
-    // (v) Norm blowup above 1.15 (cos == 1.0 and H2 < H1!)
+    // (v) Centered norm blowup above 1.15 (cos_c == 1.0 and H2 < H1), +100 offset
     {
         std::vector<double> z1(K, 10.0);
         z1[0] = 11.5;
@@ -471,8 +525,15 @@ void test_ghost_generate_gate() {
         }
         record_c(gate.evaluate_stage2_top64(z1.data(), z2.data(), K),
                  gl::Stage2Status::RejectNormRatioOutOfRange);
+        std::vector<double> z1_off(K), z2_off(K);
+        for (size_t j = 0; j < K; ++j) {
+            z1_off[j] = z1[j] + 100.0;
+            z2_off[j] = z2[j] + 100.0;
+        }
+        record_c(gate.evaluate_stage2_top64(z1_off.data(), z2_off.data(), K),
+                 gl::Stage2Status::RejectNormRatioOutOfRange);
     }
-    // (vi) NaN / Inf / Zero-norm
+    // (vi) NaN / Inf / Zero-norm / Constant vector
     {
         std::vector<double> z1(K, 1.0);
         std::vector<double> z2 = z1;
@@ -482,18 +543,120 @@ void test_ghost_generate_gate() {
         std::vector<double> z0(K, 0.0);
         record_c(gate.evaluate_stage2_top64(z0.data(), z1.data(), K),
                  gl::Stage2Status::RejectInvalidInput);
+        std::vector<double> z_const(K, 100.0);
+        record_c(gate.evaluate_stage2_top64(z_const.data(), z_const.data(), K),
+                 gl::Stage2Status::RejectInvalidInput);
     }
-    // (vii) Out-of-Top-64 spike caught by full-logit norm ratio in evaluate_stage2
+    // (vii) Out-of-Top-64 negative blowout caught by centered full-vocab norm ratio
     {
-        std::vector<double> z1(V, 10.0);
-        z1[0] = 12.0;
-        z1[1] = 11.0;
+        std::vector<double> z1(V, 0.0);
+        for (size_t j = 4; j < V; ++j) {
+            z1[j] = 8.0 - 0.14 * static_cast<double>(j);
+        }
+        z1[0] = 12.15;
+        z1[1] = 11.75;
+        z1[2] = 11.45;
+        z1[3] = 11.20;
         std::vector<double> z2 = z1;
-        z2[0] = 13.0;  // improves Top-64 entropy cleanly
-        z2[V - 1] = -200.0;  // outside Top-64 of z1!
-        // Note: z2[V-1] drops full norm ratio out of [0.85, 1.15]
-        record_c(gate.evaluate_stage2(z1.data(), z2.data(), V),
-                 gl::Stage2Status::RejectNormRatioOutOfRange);
+        z2[0] = z1[0] - 0.50;
+        z2[1] = z1[1] + 0.85;
+        z2[2] = z1[2] - 0.15;
+        z2[3] = z1[3] - 0.15;
+        z2[V - 1] = -200.0;  // outside Top-64 of both z1 and z2!
+        const auto d_neg = gate.evaluate_stage2(z1.data(), z2.data(), V);
+        record_c(d_neg, gl::Stage2Status::RejectNormRatioOutOfRange);
+        CHECK(d_neg.cos_z_top64 >= 0.990 && d_neg.full_norm_ratio > 1.15);
+    }
+    // (viii) Regression test (Opus P1-4): positive spike outside Top-64 at
+    // large vocab (V = 147,456): body near 10, one outside token jumps to 30!
+    {
+        constexpr size_t kBigV = 147456;
+        std::vector<double> z1(kBigV, 10.0);
+        z1[0] = 12.2;
+        z1[1] = 11.8;
+        z1[2] = 11.5;
+        std::vector<double> z2 = z1;
+        z2[kBigV - 1] = 30.0;  // enters Top-64(z_eval), NOT Top-64(z1)!
+        const auto d_spk = gate.evaluate_stage2(z1.data(), z2.data(), kBigV);
+        record_c(d_spk, gl::Stage2Status::RejectCosineLow);
+        CHECK(d_spk.norm_ratio > 1.15 && d_spk.cos_z_top64 < 0.990);
+
+        // Same spike shifted by +100 (body 110, spike 130) MUST still reject identically.
+        for (size_t j = 0; j < kBigV; ++j) {
+            z1[j] += 100.0;
+            z2[j] += 100.0;
+        }
+        const auto d_spk_off = gate.evaluate_stage2(z1.data(), z2.data(), kBigV);
+        record_c(d_spk_off, gl::Stage2Status::RejectCosineLow);
+        CHECK(std::abs(d_spk_off.cos_z_top64 - d_spk.cos_z_top64) < 1e-12);
+        CHECK(std::abs(d_spk_off.norm_ratio - d_spk.norm_ratio) < 1e-12);
+
+        // Even with noisy body so full-vocab norm_ratio stays near 1.0, union
+        // support Top-64(z1) U Top-64(z_eval) STILL catches the +20 spike!
+        for (size_t j = 3; j < kBigV; ++j) {
+            z1[j] = 10.0 + ((j & 1) ? 0.5 : -0.5);
+            z2[j] = z1[j];
+        }
+        z1[0] = 12.2;
+        z1[1] = 11.8;
+        z1[2] = 11.5;
+        z2[0] = 12.2;
+        z2[1] = 11.8;
+        z2[2] = 11.5;
+        z2[kBigV - 1] = 30.0;
+        const auto d_spk_noisy = gate.evaluate_stage2(z1.data(), z2.data(), kBigV);
+        record_c(d_spk_noisy, gl::Stage2Status::RejectCosineLow);
+        CHECK(d_spk_noisy.full_norm_ratio >= 0.85 &&
+              d_spk_noisy.full_norm_ratio <= 1.15);
+        CHECK(d_spk_noisy.norm_ratio > 1.15 && d_spk_noisy.cos_z_top64 < 0.990);
+    }
+    // (ix) Regression test (Opus P2): -inf masked logits trigger safe Pass-1
+    // fallback with masked_inf_fallback == true and counter increment.
+    {
+        gl::GhostGenerateGate mask_gate;
+        CHECK(mask_gate.masked_inf_fallbacks() == 0);
+        const double ninf = -std::numeric_limits<double>::infinity();
+        std::vector<double> z1_m(K, 1.0);
+        std::vector<double> z2_m(K, 1.0);
+        z1_m[0] = 3.0;
+        z1_m[1] = 2.0;
+        z2_m[0] = 3.5;
+        z2_m[1] = 1.5;
+        z1_m[5] = ninf;
+        z2_m[5] = ninf;
+
+        const auto ms1 = mask_gate.evaluate_stage1_logits(z1_m.data(), K);
+        CHECK(!ms1.run_pass2 && ms1.masked_inf_fallback);
+        CHECK(mask_gate.masked_inf_fallbacks() == 1);
+
+        const auto ms2_top =
+            mask_gate.evaluate_stage2_top64(z1_m.data(), z2_m.data(), K);
+        CHECK(!ms2_top.accepted && ms2_top.gamma_accepted == 0.0 &&
+              ms2_top.masked_inf_fallback);
+        CHECK(mask_gate.masked_inf_fallbacks() == 2);
+
+        const auto ms2_full =
+            mask_gate.evaluate_stage2(z1_m.data(), z2_m.data(), K);
+        CHECK(!ms2_full.accepted && ms2_full.gamma_accepted == 0.0 &&
+              ms2_full.masked_inf_fallback);
+        CHECK(mask_gate.masked_inf_fallbacks() == 3);
+
+        // NaN, +inf, and all -inf must NOT increment masked_inf_fallbacks.
+        std::vector<double> z_bad = z1_m;
+        z_bad[0] = std::numeric_limits<double>::quiet_NaN();
+        const auto ms_nan = mask_gate.evaluate_stage2(z_bad.data(), z2_m.data(), K);
+        CHECK(!ms_nan.accepted && !ms_nan.masked_inf_fallback);
+        z_bad[0] = std::numeric_limits<double>::infinity();
+        const auto ms_pinf = mask_gate.evaluate_stage2(z_bad.data(), z2_m.data(), K);
+        CHECK(!ms_pinf.accepted && !ms_pinf.masked_inf_fallback);
+        std::vector<double> z_all_ninf(K, ninf);
+        const auto ms_all =
+            mask_gate.evaluate_stage2(z_all_ninf.data(), z2_m.data(), K);
+        CHECK(!ms_all.accepted && !ms_all.masked_inf_fallback);
+        CHECK(mask_gate.masked_inf_fallbacks() == 3);
+
+        mask_gate.reset_masked_inf_fallbacks();
+        CHECK(mask_gate.masked_inf_fallbacks() == 0);
     }
     CHECK(c_accepted == 0);
 
@@ -543,6 +706,30 @@ void test_ghost_generate_gate() {
         const auto p_z1 = gate.evaluate_pass3(0.0, 0.5, 0.0, 1.5, 1.0, 0.5, 2);
         CHECK(!p_z1.allow_pass3 &&
               p_z1.status == gl::Pass3Status::StopInvalidInput);
+
+        // Regression test (Opus P2): k_max = 10 MUST still hard-cap at 3!
+        gl::GhostGenerateConfig hi_cfg;
+        hi_cfg.k_max = 10;
+        gl::GhostGenerateGate hi_gate(hi_cfg);
+        const auto p_hi_2 = hi_gate.evaluate_pass3_vectors(
+            d1.data(), d2_ok.data(), d1.size(), 1.5, 1.2, 1.2, 2);
+        CHECK(p_hi_2.allow_pass3 &&
+              p_hi_2.status == gl::Pass3Status::AllowPass3);
+        const auto p_hi_3 = hi_gate.evaluate_pass3_vectors(
+            d1.data(), d2_ok.data(), d1.size(), 1.5, 1.2, 1.2, 3);
+        CHECK(!p_hi_3.allow_pass3 &&
+              p_hi_3.status == gl::Pass3Status::StopHardCap);
+        const auto p_hi_9 = hi_gate.evaluate_pass3(1.0, 0.5, 0.5, 1.5, 1.0, 0.5, 9);
+        CHECK(!p_hi_9.allow_pass3 &&
+              p_hi_9.status == gl::Pass3Status::StopHardCap);
+
+        // Stricter k_max = 2 stops at completed_passes = 2.
+        gl::GhostGenerateConfig lo_cfg;
+        lo_cfg.k_max = 2;
+        gl::GhostGenerateGate lo_gate(lo_cfg);
+        const auto p_lo_2 = lo_gate.evaluate_pass3(1.0, 0.5, 0.5, 1.5, 1.0, 0.5, 2);
+        CHECK(!p_lo_2.allow_pass3 &&
+              p_lo_2.status == gl::Pass3Status::StopHardCap);
     }
 
     std::printf("[GhostGenerateGate] A_accept=%d/%d (deriv_accept=%d) "
@@ -679,11 +866,35 @@ void test_verify_ghost_frontier() {
         CHECK(r.valid && !r.accepted && r.discard_wave_n_plus_1);
         CHECK(r.emitted_token == 2);  // NEVER index 3 (zero support)!
 
-        // Zero-support frontier_token does not divide by zero
+        // Regression test (Opus P2): Zero-support frontier_token (p1[x] == 0)
+        // MUST return valid == false (wrong p1 passed).
         const auto rz = gl::verify_ghost_frontier(p1.data(), p2.data(), p1.size(),
                                                   2, 0.0, 0.5);
-        CHECK(rz.valid && !rz.accepted && rz.discard_wave_n_plus_1 &&
-              rz.alpha == 0.0 && rz.emitted_token == 2);
+        CHECK(!rz.valid);
+
+        // Regression test (Opus P2): Unnormalized PMF (|sum - 1| > 1e-4) rejected.
+        const std::vector<double> unnorm_5 = {1.0, 2.0, 2.0, 0.0};
+        CHECK(!gl::verify_ghost_frontier(unnorm_5.data(), p2.data(),
+                                         unnorm_5.size(), 1, 0.1, 0.1)
+                   .valid);
+        CHECK(!gl::verify_ghost_frontier(p1.data(), unnorm_5.data(), p1.size(),
+                                         0, 0.1, 0.1)
+                   .valid);
+        CHECK(gl::ghost_frontier_exact_pmf(unnorm_5.data(), p2.data(),
+                                           unnorm_5.size())
+                  .empty());
+        const std::vector<double> drift_hi = {0.5002, 0.5, 0.0, 0.0};
+        const std::vector<double> drift_lo = {0.4998, 0.5, 0.0, 0.0};
+        const std::vector<double> drift_ok = {0.50005, 0.5, 0.0, 0.0};
+        CHECK(!gl::verify_ghost_frontier(drift_hi.data(), p2.data(), 4, 0, 0.1,
+                                         0.1)
+                   .valid);
+        CHECK(!gl::verify_ghost_frontier(drift_lo.data(), p2.data(), 4, 0, 0.1,
+                                         0.1)
+                   .valid);
+        CHECK(gl::verify_ghost_frontier(drift_ok.data(), p2.data(), 4, 0, 0.1,
+                                        0.1)
+                  .valid);
 
         // Invalid inputs
         CHECK(!gl::verify_ghost_frontier(p1.data(), p2.data(), p1.size(), 9, 0.1,
@@ -725,22 +936,59 @@ void test_evaluate_ghost_controls() {
 
     const auto r_fake = gl::evaluate_ghost_controls(z1.data(), z2_fake.data(), V, 1);
     CHECK(r_fake.valid && r_fake.orth_valid);
-    CHECK(std::abs(r_fake.norm_ratio - kShrink) < 1e-14);
-    CHECK(std::abs(r_fake.effective_temp - (1.0 / kShrink)) < 1e-14);
+    CHECK(std::abs(r_fake.norm_ratio - kShrink) < 1e-13);
+    CHECK(std::abs(r_fake.effective_temp - (1.0 / kShrink)) < 1e-13);
     CHECK(r_fake.gain_pass2 > 0.0);       // naive gain looks positive!
     CHECK(r_fake.gain_temp_ctrl > 0.0);   // control catches it!
-    CHECK(r_fake.net_gain_vs_temp <= 1e-14);
-    CHECK(std::abs(r_fake.net_gain_vs_temp) < 1e-14);
+    CHECK(std::abs(r_fake.net_gain_vs_temp) < 1e-12);
     CHECK(!r_fake.beats_both_controls);
     CHECK(r_fake.max_temp_norm_err < 1e-12);
     CHECK(r_fake.max_orth_norm_err < 1e-12);
     CHECK(r_fake.max_orth_cos_z1 < 1e-12);
+    CHECK(r_fake.max_orth_mean_abs < 1e-12);
 
-    // (b) Real directional multi-hop gain (even WITH exact 0.9989 norm ratio!)
-    std::vector<double> z2_real = z1;
+    // (a2) Regression test (Opus P1-5): +100 offset fake temperature scaling
+    // z2 = 100 + 0.8 * (z1 - 100) MUST yield net_gain_vs_temp ~ 0 and fail!
+    std::vector<double> z1_off(V), z2_off(V);
+    for (size_t i = 0; i < V; ++i) {
+        z1_off[i] = 100.0 + z1[i];
+        z2_off[i] = 100.0 + 0.8 * (z1_off[i] - 100.0);
+    }
+    const auto r_off =
+        gl::evaluate_ghost_controls(z1_off.data(), z2_off.data(), V, 1);
+    CHECK(r_off.valid && r_off.orth_valid);
+    CHECK(std::abs(r_off.norm_ratio - 0.8) < 1e-12);
+    CHECK(std::abs(r_off.effective_temp - 1.25) < 1e-12);
+    CHECK(r_off.gain_pass2 > 0.0);
+    CHECK(std::abs(r_off.net_gain_vs_temp) < 1e-12);
+    CHECK(!r_off.beats_both_controls);
+    CHECK(r_off.max_temp_norm_err < 1e-12);
+    CHECK(r_off.max_orth_norm_err < 1e-12);
+    CHECK(r_off.max_orth_cos_z1 < 1e-12);
+    CHECK(r_off.max_orth_mean_abs < 1e-12);
+
+    // (b) Real directional multi-hop gain (even WITH exact centered 0.9989 norm ratio!)
+    std::vector<double> z1_c(V), z2_real(V);
+    double z1_mean = 0.0;
+    for (double v : z1) {
+        z1_mean += v;
+    }
+    z1_mean /= static_cast<double>(V);
+    for (size_t i = 0; i < V; ++i) {
+        z1_c[i] = z1[i] - z1_mean;
+    }
+    z2_real = z1_c;
     z2_real[0] -= 1.2;
     z2_real[1] += 2.6;
-    const double target_norm = kShrink * ref_norm2(z1);
+    double z2_mean = 0.0;
+    for (double v : z2_real) {
+        z2_mean += v;
+    }
+    z2_mean /= static_cast<double>(V);
+    for (double& v : z2_real) {
+        v -= z2_mean;
+    }
+    const double target_norm = kShrink * ref_norm2(z1_c);
     const double cur_norm = ref_norm2(z2_real);
     for (double& v : z2_real) {
         v *= (target_norm / cur_norm);
@@ -751,18 +999,24 @@ void test_evaluate_ghost_controls() {
     CHECK(std::abs(r_real.norm_ratio - kShrink) < 1e-12);
     CHECK(r_real.net_gain_vs_temp > 1.0);
     CHECK(r_real.net_gain_vs_orth > 1.0);
+    CHECK(r_real.net_gain_vs_orth_p95 > 1.0);
     CHECK(r_real.beats_both_controls);
     CHECK(r_real.max_orth_cos_z1 < 1e-12);
     CHECK(r_real.max_orth_cos_delta < 1e-12);
+    CHECK(r_real.max_orth_mean_abs < 1e-12);
     CHECK(r_real.max_orth_norm_err < 1e-12);
     CHECK(r_real.max_temp_norm_err < 1e-12);
 
-    // (c) Verify random orthogonal perturbation batch does NOT beat orth control
+    // (c) Verify offset fake shrinkage & random orthogonal perturbation batches
+    // BOTH fail paired LCB controls while real directional batch passes!
     std::vector<std::vector<double>> z1_batch(32, std::vector<double>(V));
     std::vector<std::vector<double>> z2_rand_batch(32, std::vector<double>(V));
     std::vector<std::vector<double>> z2_fake_batch(32, std::vector<double>(V));
+    std::vector<std::vector<double>> z1_off_batch(32, std::vector<double>(V));
+    std::vector<std::vector<double>> z2_off_batch(32, std::vector<double>(V));
     std::vector<std::vector<double>> z2_real_batch(32, std::vector<double>(V));
-    std::vector<gl::GhostControlSample<double>> s_rand(32), s_fake(32), s_real(32);
+    std::vector<gl::GhostControlSample<double>> s_rand(32), s_fake(32),
+        s_off(32), s_real(32);
 
     for (size_t b = 0; b < 32; ++b) {
         for (size_t i = 0; i < V; ++i) {
@@ -771,26 +1025,44 @@ void test_evaluate_ghost_controls() {
         z1_batch[b][0] = 9.0;
         z1_batch[b][1] = 7.0;
 
-        // Fake shrinkage
+        double bm = 0.0;
+        for (double v : z1_batch[b]) {
+            bm += v;
+        }
+        bm /= static_cast<double>(V);
+        std::vector<double> bc(V);
         for (size_t i = 0; i < V; ++i) {
-            z2_fake_batch[b][i] = kShrink * z1_batch[b][i];
+            bc[i] = z1_batch[b][i] - bm;
         }
 
-        // Random orthogonal perturbation of norm 1.5
+        // Fake shrinkage (both unshifted and +100 shifted with alpha=0.8)
+        for (size_t i = 0; i < V; ++i) {
+            z2_fake_batch[b][i] = kShrink * z1_batch[b][i];
+            z1_off_batch[b][i] = 100.0 + z1_batch[b][i];
+            z2_off_batch[b][i] = 100.0 + 0.8 * (z1_off_batch[b][i] - 100.0);
+        }
+
+        // Centered random orthogonal perturbation of norm 1.5
         std::vector<double> r(V);
+        double rm = 0.0;
+        for (size_t i = 0; i < V; ++i) {
+            r[i] = rng.normal();
+            rm += r[i];
+        }
+        rm /= static_cast<double>(V);
         double dot = 0.0;
         double n1sq = 0.0;
         for (size_t i = 0; i < V; ++i) {
-            r[i] = rng.normal();
-            dot += r[i] * z1_batch[b][i];
-            n1sq += z1_batch[b][i] * z1_batch[b][i];
+            r[i] -= rm;
+            dot += r[i] * bc[i];
+            n1sq += bc[i] * bc[i];
         }
         for (size_t i = 0; i < V; ++i) {
-            r[i] -= (dot / n1sq) * z1_batch[b][i];
+            r[i] -= (dot / n1sq) * bc[i];
         }
         const double rn = ref_norm2(r);
         for (size_t i = 0; i < V; ++i) {
-            z2_rand_batch[b][i] = z1_batch[b][i] + r[i] * (1.5 / rn);
+            z2_rand_batch[b][i] = bc[i] + r[i] * (1.5 / rn);
         }
 
         // Real directional gain
@@ -799,50 +1071,74 @@ void test_evaluate_ghost_controls() {
         z2_real_batch[b][1] += 2.2;
 
         s_fake[b] = {z1_batch[b].data(), z2_fake_batch[b].data(), V, 1};
+        s_off[b] = {z1_off_batch[b].data(), z2_off_batch[b].data(), V, 1};
         s_rand[b] = {z1_batch[b].data(), z2_rand_batch[b].data(), V, 1};
         s_real[b] = {z1_batch[b].data(), z2_real_batch[b].data(), V, 1};
     }
 
     const auto sum_fake = gl::evaluate_ghost_controls_batch(s_fake);
+    const auto sum_off = gl::evaluate_ghost_controls_batch(s_off);
     const auto sum_rand = gl::evaluate_ghost_controls_batch(s_rand);
     const auto sum_real = gl::evaluate_ghost_controls_batch(s_real);
 
     CHECK(sum_fake.count == 32 && !sum_fake.beats_both_controls);
-    CHECK(std::abs(sum_fake.mean_norm_ratio - kShrink) < 1e-14);
-    CHECK(std::abs(sum_fake.mean_net_gain_vs_temp) < 1e-14);
-    CHECK(sum_rand.count == 32 && std::abs(sum_rand.mean_net_gain_vs_orth) < 0.15);
+    CHECK(std::abs(sum_fake.mean_norm_ratio - kShrink) < 1e-13);
+    CHECK(std::abs(sum_fake.mean_net_gain_vs_temp) < 1e-12);
+    CHECK(sum_fake.lcb_net_gain_vs_temp < 1e-12);
+    CHECK(sum_off.count == 32 && !sum_off.beats_both_controls);
+    CHECK(std::abs(sum_off.mean_norm_ratio - 0.8) < 1e-12);
+    CHECK(std::abs(sum_off.mean_net_gain_vs_temp) < 1e-12);
+    CHECK(sum_off.lcb_net_gain_vs_temp < 1e-12);
+    CHECK(sum_rand.count == 32 && !sum_rand.beats_both_controls);
+    CHECK(std::abs(sum_rand.mean_net_gain_vs_orth) < 0.15);
+    CHECK(sum_rand.lcb_net_gain_vs_orth_p95 < 0.0);
     CHECK(sum_real.count == 32 && sum_real.beats_both_controls);
-    CHECK(sum_real.mean_net_gain_vs_temp > 1.0 &&
-          sum_real.mean_net_gain_vs_orth > 1.0);
+    CHECK(sum_real.lcb_net_gain_vs_temp > 1.0 &&
+          sum_real.lcb_net_gain_vs_orth > 1.0 &&
+          sum_real.lcb_net_gain_vs_orth_p95 > 1.0);
 
-    // (d) Direct reference cross-check & edge cases (Delta=0, V=2, V=1, NaN)
+    // (d) Direct reference cross-check & edge cases (Delta=0, V=3, V=2, V=1, NaN)
     const double ref_g_real =
         ref_log_softmax_at(z2_real, 1) - ref_log_softmax_at(z1, 1);
     CHECK(std::abs(r_real.gain_pass2 - ref_g_real) < 1e-13);
 
     const auto r_zero_d = gl::evaluate_ghost_controls(z1.data(), z1.data(), V, 1);
     CHECK(r_zero_d.valid && r_zero_d.orth_valid && !r_zero_d.beats_both_controls);
-    CHECK(r_zero_d.net_gain_vs_temp == 0.0 && r_zero_d.net_gain_vs_orth == 0.0);
+    CHECK(r_zero_d.net_gain_vs_temp == 0.0 && r_zero_d.net_gain_vs_orth == 0.0 &&
+          r_zero_d.net_gain_vs_orth_p95 == 0.0);
 
+    const std::vector<double> v3_1 = {3.0, 1.0, -1.0};
+    const std::vector<double> v3_2 = {2.0, 3.0, 0.0};
+    const auto r_v3 = gl::evaluate_ghost_controls(v3_1.data(), v3_2.data(), 3, 1);
+    CHECK(r_v3.valid && r_v3.orth_valid && r_v3.max_orth_cos_z1 < 1e-12 &&
+          r_v3.max_orth_mean_abs < 1e-12);
+
+    // After centering, V = 2 has 0 orthogonal dimensions (V - 2 == 0).
     const std::vector<double> v2_1 = {3.0, 1.0};
     const std::vector<double> v2_2 = {2.0, 3.0};
     const auto r_v2 = gl::evaluate_ghost_controls(v2_1.data(), v2_2.data(), 2, 1);
-    CHECK(r_v2.valid && r_v2.orth_valid && r_v2.max_orth_cos_z1 < 1e-12);
+    CHECK(r_v2.valid && !r_v2.orth_valid && !r_v2.beats_both_controls);
 
     const std::vector<double> v1_1 = {3.0};
     const std::vector<double> v1_2 = {2.0};
     const auto r_v1 = gl::evaluate_ghost_controls(v1_1.data(), v1_2.data(), 1, 0);
-    CHECK(r_v1.valid && !r_v1.orth_valid && !r_v1.beats_both_controls);
+    CHECK(!r_v1.valid && !r_v1.orth_valid && !r_v1.beats_both_controls);
 
     std::vector<double> z_nan = z1;
     z_nan[0] = std::numeric_limits<double>::quiet_NaN();
     CHECK(!gl::evaluate_ghost_controls(z_nan.data(), z1.data(), V, 1).valid);
 
     std::printf("[evaluate_ghost_controls] fake(gain=%.6f, temp=%.6f, net_temp=%.3e) "
-                "real(net_temp=%.6f, net_orth=%.6f, norm_ratio=%.4f)\n",
+                "off100_0.8(gain=%.6f, net_temp=%.3e) "
+                "real(net_temp=%.6f, orth_p95=%.6f, net_orth_p95=%.6f, "
+                "norm_ratio=%.4f) batch_real(lcb_temp=%.6f, lcb_orth_p95=%.6f) "
+                "batch_rand(lcb_orth_p95=%.6f)\n",
                 r_fake.gain_pass2, r_fake.gain_temp_ctrl, r_fake.net_gain_vs_temp,
-                r_real.net_gain_vs_temp, r_real.net_gain_vs_orth,
-                r_real.norm_ratio);
+                r_off.gain_pass2, r_off.net_gain_vs_temp,
+                r_real.net_gain_vs_temp, r_real.p95_gain_orth_ctrl,
+                r_real.net_gain_vs_orth_p95, r_real.norm_ratio,
+                sum_real.lcb_net_gain_vs_temp, sum_real.lcb_net_gain_vs_orth_p95,
+                sum_rand.lcb_net_gain_vs_orth_p95);
 }
 
 }  // namespace

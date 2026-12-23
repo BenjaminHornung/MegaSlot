@@ -333,9 +333,12 @@ void test_stein_corrector_and_codebook() {
         const double sig_p = 1.2 + 0.4 * static_cast<double>(p % 3);
         const double tau = 2.0;
         const TailPageStats st = compute_tail_page_stats(static_cast<double>(page_len), mu_p, sig_p, tau);
+        summaries[p].log_Z_p = st.log_Z_p;
         summaries[p].Z_p = st.shifted_mass(0.0);
         summaries[p].kappa_p = st.kappa_p;
-        summaries[p].alpha_p = 1.0f; // strict 0 B/page global mode
+        summaries[p].sigma_p = sig_p;
+        summaries[p].alpha_p = 1.0f; // explicit unit scale matching synthetic constant-g_amp truth
+        summaries[p].custom_alpha = true;
     }
     corr.finalize_fp16();
     CHECK(corr.observed_pages() == n_pages, "Welford observed_pages count exact");
@@ -345,6 +348,7 @@ void test_stein_corrector_and_codebook() {
     for (size_t p = 0; p < n_pages; ++p) {
         const size_t dom = p % 4;
         const double boost = (dom == 0) ? 4.0 : ((dom == 1) ? 2.0 : 0.25);
+        summaries_skewed[p].log_Z_p += std::log(boost);
         summaries_skewed[p].Z_p *= boost;
     }
 
@@ -380,10 +384,11 @@ void test_stein_corrector_and_codebook() {
     SteinReduceStats st_global{};
 
     // 1) Measure pure 0 B/page Welford M_l BEFORE codebook debiasing.
+    SteinReduceStats st_global_skew{};
     corr.apply_tail_correction(q.data(), summaries.data(), n_pages, nullptr,
                                pred_global_unif.data(), false, true, &st_global);
     corr.apply_tail_correction(q.data(), summaries_skewed.data(), n_pages, nullptr,
-                               pred_global_skew.data(), false, true, nullptr);
+                               pred_global_skew.data(), false, true, &st_global_skew);
 
     // 2) Debias M_l jointly with 4 B/page 16-atom codebook (eliminates cross-domain phantom).
     std::vector<const float*> page_mat_ptrs(n_pages);
@@ -398,23 +403,35 @@ void test_stein_corrector_and_codebook() {
 
     std::vector<float> pred_cb_unif(d_v, 0.0f), pred_cb_skew(d_v, 0.0f);
     SteinReduceStats st_cb{};
+    SteinReduceStats st_cb_skew{};
     corr.apply_tail_correction(q.data(), summaries.data(), n_pages, codes.data(),
                                pred_cb_unif.data(), true, true, &st_cb);
     corr.apply_tail_correction(q.data(), summaries_skewed.data(), n_pages, codes.data(),
-                               pred_cb_skew.data(), true, true, nullptr);
+                               pred_cb_skew.data(), true, true, &st_cb_skew);
 
-    const double err_none_unif   = vec_rel_err(zero_pred, truth_unif);
-    const double err_global_unif = vec_rel_err(pred_global_unif, truth_unif);
-    const double err_cb_unif     = vec_rel_err(pred_cb_unif, truth_unif);
-    const double err_none_skew   = vec_rel_err(zero_pred, truth_skew);
-    const double err_global_skew = vec_rel_err(pred_global_skew, truth_skew);
-    const double err_cb_skew     = vec_rel_err(pred_cb_skew, truth_skew);
+    auto scale_vec = [](const std::vector<float>& v, double s) {
+        std::vector<float> out(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            out[i] = static_cast<float>(static_cast<double>(v[i]) * s);
+        }
+        return out;
+    };
+    const std::vector<float> truth_unif_shifted = scale_vec(truth_unif, std::exp(-st_cb.log_ref));
+    const std::vector<float> truth_skew_shifted = scale_vec(truth_skew, std::exp(-st_cb_skew.log_ref));
+
+    const double err_none_unif   = vec_rel_err(zero_pred, truth_unif_shifted);
+    const double err_global_unif = vec_rel_err(pred_global_unif, truth_unif_shifted);
+    const double err_cb_unif     = vec_rel_err(pred_cb_unif, truth_unif_shifted);
+    const double err_none_skew   = vec_rel_err(zero_pred, truth_skew_shifted);
+    const double err_global_skew = vec_rel_err(pred_global_skew, truth_skew_shifted);
+    const double err_cb_skew     = vec_rel_err(pred_cb_skew, truth_skew_shifted);
 
     // Also check reconstruction error against the empirical page covariances M_p (isolates
     // dictionary/FP16 approximation error from finite-sample P=64 covariance noise).
     std::vector<float> truth_emp_skew(d_v, 0.0f);
     for (size_t p = 0; p < n_pages; ++p) {
-        const double w = summaries_skewed[p].Z_p * summaries_skewed[p].kappa_p;
+        const double w = std::exp(summaries_skewed[p].log_Z_p - st_cb_skew.log_ref) *
+                         summaries_skewed[p].kappa_p;
         for (size_t r = 0; r < d_v; ++r) {
             const float* row = page_mats[p].data() + r * d_k;
             double dot = 0.0;
@@ -449,7 +466,7 @@ void test_stein_corrector_and_codebook() {
     std::vector<float> naive(d_v, 0.0f);
     const auto& m = corr.m_fp16_deq();
     for (size_t p = 0; p < n_pages; ++p) {
-        const double w = summaries[p].Z_p * summaries[p].kappa_p;
+        const double w = std::exp(summaries[p].log_Z_p - st_cb.log_ref) * summaries[p].kappa_p;
         const double alpha_p = static_cast<double>(summaries[p].alpha_p);
         const uint8_t atom = codes[p].atom_id;
         const double a_p = static_cast<double>(fp16_to_fp32(codes[p].amp_fp16));
@@ -477,8 +494,9 @@ void test_stein_corrector_and_codebook() {
     std::printf("  O(1) vs naive per-page max_abs=%.3e\n", max_abs_equiv);
     CHECK(max_abs_equiv < 1e-5, "O(1) per-query reduction matches naive per-page matvec (< 1e-5)");
 
-    // Verify EMA mode doesn't NaN or blow up.
-    corr.observe_page_cov_matrix(page_mats[0].data(), 0.9f);
+    // Verify EMA mode after reset() doesn't NaN or blow up.
+    corr.reset();
+    CHECK(corr.observe_page_cov_matrix(page_mats[0].data(), 0.9f), "EMA update succeeds after reset");
     corr.finalize_fp16();
     bool ema_finite = true;
     for (float v : corr.m_fp16_deq()) {
@@ -717,6 +735,256 @@ void test_coupled_selective_cder() {
           "coupled beta-CDER keeps steady-state norm bounded while uncoupled blows up");
 }
 
+void test_p1_3_sigma_zero_sweep() {
+    std::printf("\n[Test 5] Audit P1-3: sigma_p -> 0 sweep in 0 B/page global mode\n");
+
+    constexpr size_t d_v = 4;
+    constexpr size_t d_k = 4;
+    SteinMcDsaCorrector corr(d_v, d_k);
+    std::vector<float> m_id(d_v * d_k, 0.0f);
+    m_id[0] = 1.0f; // M_l * q = [1, 0, 0, 0] for q = [1, 0, 0, 0]
+    CHECK(corr.observe_page_cov_matrix(m_id.data(), 0.0f), "init identity-like M_l");
+    corr.finalize_fp16();
+    const std::array<float, d_k> q = {1.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, d_v> out{};
+    SteinReduceStats stats{};
+
+    constexpr double kGlobalVar = 1.0;
+    const std::array<double, 9> sweep = {0.0, 1e-6, 1e-4, 1e-3, 1e-2, 0.05, 0.2, 1.0, 2.0};
+    double prev_abs = -1.0;
+    for (double sp : sweep) {
+        const TailPageStats st = compute_tail_page_stats(64.0, 0.5, sp, 0.5); // tau == mu_p
+        const double alpha_p = compute_global_alpha_scale(sp, kGlobalVar);
+        const double k_scaled_fn = st.scaled_kappa(kGlobalVar);
+        const double k_scaled = st.kappa_p * alpha_p;
+
+        TailPageSummary sum{};
+        sum.log_Z_p = st.log_Z_p;
+        sum.kappa_p = st.kappa_p;
+        sum.sigma_p = sp;
+        sum.alpha_p = 1.0f;      // ignored because custom_alpha == false
+        sum.custom_alpha = false;
+
+        corr.apply_tail_correction(q.data(), &sum, 1, nullptr, out.data(),
+                                   false, true, &stats, kGlobalVar);
+
+        std::printf("  sigma_p=%.1e: kappa=%.4e, alpha=%.4e, kappa*alpha=%.4e, out[0]=%.4e\n",
+                    sp, st.kappa_p, alpha_p, k_scaled, static_cast<double>(out[0]));
+        CHECK(std::isfinite(k_scaled) && std::isfinite(out[0]), "scaled kappa and output finite");
+        CHECK(std::fabs(k_scaled - k_scaled_fn) <= 1e-15, "TailPageStats::scaled_kappa matches exact product");
+        CHECK(std::fabs(static_cast<double>(out[0]) - k_scaled) < 1e-6,
+              "apply_tail_correction applies sigma_p^2 / global_score_var");
+        CHECK(std::fabs(k_scaled) < 1.0, "bounded |kappa * alpha_p| < 1.0 across full sweep (never -79)");
+        if (sp == 1e-2) {
+            CHECK(std::fabs(k_scaled) < 1e-2, "|kappa * alpha_p| < 1e-2 at sigma_p = 1e-2");
+        }
+        if (sp == 1e-4) {
+            CHECK(std::fabs(k_scaled) < 1e-4, "|kappa * alpha_p| < 1e-4 at sigma_p = 1e-4");
+        }
+        if (sp == 0.0) {
+            CHECK(bit_equal(k_scaled, 0.0) && out[0] == 0.0f, "exact 0 at sigma_p == 0");
+        }
+        if (prev_abs >= 0.0) {
+            CHECK(std::fabs(k_scaled) >= prev_abs, "smooth monotone growth from 0 as sigma_p increases");
+        }
+        prev_abs = std::fabs(k_scaled);
+    }
+
+    // Auto-computed weighted-average global_score_var (global_score_var = 0.0) with mixed pages
+    // plus custom_alpha override verification.
+    TailPageSummary mix[2]{};
+    const TailPageStats st_tiny = compute_tail_page_stats(64.0, 0.5, 1e-4, 0.5);
+    const TailPageStats st_norm = compute_tail_page_stats(64.0, 0.5, 1.0, 0.5);
+    mix[0].log_Z_p = st_tiny.log_Z_p;
+    mix[0].kappa_p = st_tiny.kappa_p;
+    mix[0].sigma_p = 1e-4;
+    mix[1].log_Z_p = st_norm.log_Z_p;
+    mix[1].kappa_p = st_norm.kappa_p;
+    mix[1].sigma_p = 1.0;
+
+    corr.apply_tail_correction(q.data(), mix, 2, nullptr, out.data(), false, true, &stats, 0.0);
+    const double expected_var = (std::exp(mix[0].log_Z_p - stats.log_ref) * 1e-8 +
+                                 std::exp(mix[1].log_Z_p - stats.log_ref) * 1.0) /
+                                stats.shifted_Z_sum;
+    const double expected_out = (std::exp(mix[0].log_Z_p - stats.log_ref) * st_tiny.kappa_p * (1e-8 / expected_var) +
+                                 std::exp(mix[1].log_Z_p - stats.log_ref) * st_norm.kappa_p * (1.0 / expected_var));
+    CHECK(std::fabs(stats.global_score_var - expected_var) < 1e-12,
+          "auto global_score_var matches weighted average sigma_p^2");
+    CHECK(std::fabs(static_cast<double>(out[0]) - expected_out) < 1e-6,
+          "auto global_score_var keeps tiny-sigma page bounded in mixed batch");
+
+    // Verify custom_alpha == true overrides sigma_p^2 / global_score_var.
+    TailPageSummary custom{};
+    custom.log_Z_p = st_norm.log_Z_p;
+    custom.kappa_p = st_norm.kappa_p;
+    custom.sigma_p = 1e-3;
+    custom.alpha_p = 0.25f;
+    custom.custom_alpha = true;
+    corr.apply_tail_correction(q.data(), &custom, 1, nullptr, out.data(), false, true, &stats, 1.0);
+    CHECK(std::fabs(static_cast<double>(out[0]) - st_norm.kappa_p * 0.25) < 1e-6,
+          "custom_alpha == true overrides automatic sigma_p^2 / global_score_var scaling");
+}
+
+void test_p2_regressions() {
+    std::printf("\n[Test 6] Audit P2-1..P2-5 regressions\n");
+
+    // P2-1: beta-CDER at decay_raw = -20.0 (no 1e-7 floor) and g = 0.0 / g < 1e-15.
+    constexpr double cder_ratio = 0.25;
+    constexpr double beta = 0.3;
+    const CoupledCderGates g_m20 = compute_coupled_cder_gates(-20.0, beta, cder_ratio, 0.99);
+    const double g_val = softplus_stable(-20.0);
+    const double exact_scale = (-std::expm1(-cder_ratio * g_val)) / (-std::expm1(-g_val));
+    const double norm_old_m20 = beta / (-std::expm1(-g_val));
+    const double norm_new_m20 = g_m20.beta_eff / (-std::expm1(-cder_ratio * g_val));
+    const double norm_rel_m20 = std::fabs(norm_new_m20 - norm_old_m20) / norm_old_m20;
+    const double ratio_rel_m20 = std::fabs((g_m20.beta_eff / beta) - cder_ratio) / cder_ratio;
+
+    const CoupledCderGates g_zero = compute_coupled_cder_gates(-1000.0, beta, cder_ratio, 0.99);
+    const double ratio_rel_zero = std::fabs((g_zero.beta_eff / beta) - cder_ratio) / cder_ratio;
+    const CoupledCderGates g_tiny = compute_coupled_cder_gates(-40.0, beta, cder_ratio, 0.99);
+    const double ratio_rel_tiny = std::fabs((g_tiny.beta_eff / beta) - cder_ratio) / cder_ratio;
+
+    std::printf("  P2-1 decay=-20: beta_eff/beta=%.12f (exact=%.12f, norm_rel=%.2e, vs_r=%.2e)\n",
+                g_m20.beta_eff / beta, exact_scale, norm_rel_m20, ratio_rel_m20);
+    std::printf("  P2-1 g=0: ratio_rel=%.2e | decay=-40: ratio_rel=%.2e\n", ratio_rel_zero, ratio_rel_tiny);
+    CHECK(g_m20.applied, "beta-CDER applied at decay_raw = -20.0");
+    CHECK(std::fabs(g_m20.beta_scale - exact_scale) < 1e-15, "decay_raw=-20 matches exact expm1 ratio (no 1e-7 clamp)");
+    CHECK(norm_rel_m20 < 1e-14, "decay_raw=-20 preserves exact beta/(1-alpha) norm");
+    CHECK(ratio_rel_m20 < 1e-8, "decay_raw=-20 ratio matches cder_ratio within Taylor term 0.5*(1-r)*g (~7.7e-10)");
+    CHECK(g_zero.applied && ratio_rel_zero < 1e-12, "g==0 exact analytic limit beta_eff/beta == cder_ratio");
+    CHECK(g_tiny.applied && ratio_rel_tiny < 1e-12, "g<1e-15 exact analytic limit beta_eff/beta == cder_ratio");
+
+    // P2-2: Non-finite page validation leaves m_accum_ and observed_pages_ bit-for-bit untouched.
+    constexpr size_t d = 4;
+    SteinMcDsaCorrector corr(d, d);
+    std::vector<float> k_ok = {
+        1.0f, 0.0f, 0.5f, -0.5f,
+        -1.0f, 2.0f, 0.0f, 1.0f,
+    };
+    std::vector<float> v_ok = {
+        0.5f, -1.0f, 2.0f, 0.0f,
+        1.5f, 0.5f, -0.5f, 1.0f,
+    };
+    CHECK(corr.observe_page_cov(k_ok.data(), v_ok.data(), 2, 0.0f), "initial valid observe_page_cov succeeds");
+    const std::vector<float> m_snap = corr.m_fp32();
+    const uint64_t obs_snap = corr.observed_pages();
+
+    std::vector<float> k_nan = k_ok;
+    k_nan[5] = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> v_inf = v_ok;
+    v_inf[3] = std::numeric_limits<float>::infinity();
+    std::vector<float> k_huge(8, 1e25f);
+    k_huge[0] = -1e25f;
+    std::vector<float> m_nan(d * d, 1.0f);
+    m_nan[15] = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> m_inf(d * d, 1.0f);
+    m_inf[0] = -std::numeric_limits<float>::infinity();
+    std::vector<float> m_ok(d * d, 1.0f);
+
+    CHECK(!corr.observe_page_cov(k_nan.data(), v_ok.data(), 2, 0.0f), "NaN in k_page rejected");
+    CHECK(!corr.observe_page_cov(k_ok.data(), v_inf.data(), 2, 0.0f), "Inf in v_page rejected");
+    CHECK(!corr.observe_page_cov(k_ok.data(), v_ok.data(), 2, std::numeric_limits<float>::quiet_NaN()),
+          "NaN ema_decay rejected in observe_page_cov");
+    CHECK(!corr.observe_page_cov(k_huge.data(), k_huge.data(), 2, 0.0f),
+          "overflowing covariance matrix rejected in observe_page_cov");
+    CHECK(!corr.observe_page_cov_matrix(m_nan.data(), 0.0f), "NaN in m_p rejected");
+    CHECK(!corr.observe_page_cov_matrix(m_inf.data(), 0.0f), "Inf in m_p rejected");
+    CHECK(!corr.observe_page_cov_matrix(m_ok.data(), std::numeric_limits<float>::quiet_NaN()),
+          "NaN ema_decay rejected in observe_page_cov_matrix");
+    CHECK(corr.observed_pages() == obs_snap, "observed_pages_ untouched after non-finite rejections");
+    bool state_exact = true;
+    for (size_t i = 0; i < m_snap.size(); ++i) {
+        if (std::memcmp(&m_snap[i], &corr.m_fp32()[i], sizeof(float)) != 0) {
+            state_exact = false;
+        }
+    }
+    CHECK(state_exact, "m_accum_ bit-for-bit untouched after non-finite rejections");
+
+    std::vector<SteinPageCode> bad_codes;
+    std::vector<const float*> bad_mats = {m_ok.data(), m_nan.data()};
+    CHECK(!corr.fit_codes_and_debias_global(bad_mats, bad_codes, 2),
+          "fit_codes_and_debias_global rejects NaN page matrix");
+    CHECK(corr.observed_pages() == obs_snap && !corr.is_debiased(),
+          "state untouched after fit_codes_and_debias_global rejection");
+
+    // P2-3: Huge log_Z_p = 1000.0 dominant page does NOT overflow or get skipped.
+    SteinMcDsaCorrector corr_dom(d, d);
+    std::vector<float> m_id(d * d, 0.0f);
+    m_id[0] = 1.0f;
+    CHECK(corr_dom.observe_page_cov_matrix(m_id.data(), 0.0f), "init dom M_l");
+    corr_dom.finalize_fp16();
+    const std::array<float, d> q = {1.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, d> out{};
+    SteinReduceStats st_dom{};
+
+    TailPageSummary dom_pages[5]{};
+    dom_pages[0].log_Z_p = 1000.0;
+    dom_pages[0].kappa_p = -5.0;
+    dom_pages[0].sigma_p = 1.0;
+    dom_pages[1].log_Z_p = 999.0;
+    dom_pages[1].kappa_p = 1.0;
+    dom_pages[1].sigma_p = 1.0;
+    dom_pages[2].log_Z_p = 10.0;
+    dom_pages[2].kappa_p = 2.0;
+    dom_pages[2].sigma_p = 1.0;
+    dom_pages[3].log_Z_p = std::numeric_limits<double>::quiet_NaN();
+    dom_pages[3].kappa_p = 100.0;
+    dom_pages[3].sigma_p = 1.0;
+    dom_pages[4].log_Z_p = std::numeric_limits<double>::infinity();
+    dom_pages[4].kappa_p = 100.0;
+    dom_pages[4].sigma_p = 1.0;
+
+    corr_dom.apply_tail_correction(q.data(), dom_pages, 5, nullptr, out.data(), false, true, &st_dom, 1.0);
+    const double expected_dom = -5.0 + std::exp(-1.0) * 1.0;
+    std::printf("  P2-3 log_Z_p=1000: log_ref=%.1f, out[0]=%.6f (expected=%.6f)\n",
+                st_dom.log_ref, static_cast<double>(out[0]), expected_dom);
+    CHECK(std::isfinite(out[0]) && st_dom.log_ref == 1000.0, "log_Z_p=1000 sets log_ref=1000 without overflow");
+    CHECK(std::fabs(st_dom.shifted_Z_sum - (1.0 + std::exp(-1.0))) < 1e-14, "shifted_Z_sum exact");
+    CHECK(std::fabs(static_cast<double>(out[0]) - expected_dom) < 1e-5,
+          "dominant log_Z_p=1000 page not skipped and matches exact shifted output");
+
+    // Legacy huge Z_p = 1e308 fallback also max-shifts safely.
+    TailPageSummary leg_page{};
+    leg_page.Z_p = 1e308;
+    leg_page.kappa_p = -10.0;
+    leg_page.sigma_p = 1.0;
+    corr_dom.apply_tail_correction(q.data(), &leg_page, 1, nullptr, out.data(), false, true, &st_dom, 1.0);
+    CHECK(std::isfinite(out[0]) && std::fabs(static_cast<double>(out[0]) - (-10.0)) < 1e-5,
+          "legacy Z_p=1e308 max-shifts safely without Inf");
+
+    // P2-4: observed_pages_ synced & debiased_ blocks subsequent observe_* mutations.
+    std::vector<float> m_a(d * d, 2.0f), m_b(d * d, 4.0f);
+    std::vector<const float*> mats2 = {m_a.data(), m_b.data()};
+    std::vector<SteinPageCode> codes2;
+    CHECK(corr.fit_codes_and_debias_global(mats2, codes2, 4), "fit_codes_and_debias_global succeeds");
+    CHECK(corr.observed_pages() == 2 && corr.is_debiased(), "observed_pages_ synced to page_mats.size()");
+    const std::vector<float> deb_snap = corr.m_fp32();
+    CHECK(!corr.observe_page_cov_matrix(m_ok.data(), 0.0f), "observe_page_cov_matrix blocked after debias");
+    CHECK(!corr.observe_page_cov(k_ok.data(), v_ok.data(), 2, 0.0f), "observe_page_cov blocked after debias");
+    CHECK(corr.observed_pages() == 2 && corr.m_fp32() == deb_snap, "debiased M_l untouched by blocked observe_*");
+    corr.reset();
+    CHECK(corr.observed_pages() == 0 && !corr.is_debiased(), "reset clears observed_pages_ and debiased_");
+    CHECK(corr.observe_page_cov_matrix(m_ok.data(), 0.0f), "observe_page_cov_matrix works again after reset");
+
+    // P2-5: Honest noexcept specifications.
+    static_assert(noexcept(corr.apply_tail_correction(q.data(), dom_pages, 1, nullptr, out.data())),
+                  "apply_tail_correction must be noexcept and zero-allocation");
+    static_assert(!noexcept(corr.fit_codes_and_debias_global(mats2, codes2, 4)),
+                  "fit_codes_and_debias_global may allocate and must not be noexcept");
+    static_assert(!noexcept(corr.fit_page_code_from_matrix(m_ok.data())),
+                  "fit_page_code_from_matrix allocates and must not be noexcept");
+    static_assert(!noexcept(corr.fit_page_code(k_ok.data(), v_ok.data(), 2)),
+                  "fit_page_code may allocate and must not be noexcept");
+    static_assert(!noexcept(corr.observe_page_cov(k_ok.data(), v_ok.data(), 2, 0.0f)),
+                  "observe_page_cov may allocate and must not be noexcept");
+    std::vector<double> mk, mv;
+    std::vector<float> mp;
+    static_assert(!noexcept(SteinMcDsaCorrector::compute_page_cov_matrix(
+                      k_ok.data(), v_ok.data(), 2, d, d, mp, mk, mv)),
+                  "compute_page_cov_matrix may allocate and must not be noexcept");
+    CHECK(true, "P2-5 noexcept static_assert checks passed");
+}
+
 } // namespace
 
 int main() {
@@ -725,6 +993,8 @@ int main() {
     test_stein_corrector_and_codebook();
     test_per_head_logn_scaling();
     test_coupled_selective_cder();
+    test_p1_3_sigma_zero_sweep();
+    test_p2_regressions();
     std::printf("\nSUMMARY: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

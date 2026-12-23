@@ -49,6 +49,8 @@ inline constexpr std::array<double, kNumGammas> kGammaGrid = {
 inline constexpr double kRegretBoundNats = 1.79175946922805500081;  // ln(6)
 inline constexpr size_t kDefaultTopK = 64;
 inline constexpr uint32_t kDefaultPassCap = 3;
+inline constexpr double kPmfSumTolerance = 1e-4;
+inline constexpr double kControlLcbZ95 = 1.96;
 inline constexpr double kPi = 3.1415926535897932384626433832795;
 
 namespace detail {
@@ -306,31 +308,155 @@ inline bool all_finite(const T* x, size_t n) noexcept {
     return true;
 }
 
+enum class LogitValidity : uint8_t {
+    AllFinite = 0,
+    MaskedNegInfFallback,  // No NaN/+inf, >= 1 -inf, >= 1 finite logit
+    Invalid,               // Null, empty, NaN, +inf, or all -inf
+};
+
+template <typename T>
+inline LogitValidity classify_logits(const T* x, size_t n) noexcept {
+    static_assert(std::is_floating_point_v<T>);
+    if (x == nullptr || n == 0) {
+        return LogitValidity::Invalid;
+    }
+    bool saw_neg_inf = false;
+    bool saw_finite = false;
+    for (size_t i = 0; i < n; ++i) {
+        const double v = static_cast<double>(x[i]);
+        if (std::isnan(v) || (std::isinf(v) && v > 0.0)) {
+            return LogitValidity::Invalid;
+        }
+        if (std::isinf(v)) {
+            saw_neg_inf = true;
+        } else {
+            saw_finite = true;
+        }
+    }
+    if (!saw_finite) {
+        return LogitValidity::Invalid;
+    }
+    return saw_neg_inf ? LogitValidity::MaskedNegInfFallback
+                       : LogitValidity::AllFinite;
+}
+
+template <typename T>
+inline LogitValidity classify_logits_pair(const T* a, const T* b,
+                                          size_t n) noexcept {
+    static_assert(std::is_floating_point_v<T>);
+    const LogitValidity va = classify_logits(a, n);
+    if (va == LogitValidity::Invalid) {
+        return LogitValidity::Invalid;
+    }
+    const LogitValidity vb = classify_logits(b, n);
+    if (vb == LogitValidity::Invalid) {
+        return LogitValidity::Invalid;
+    }
+    if (va == LogitValidity::MaskedNegInfFallback ||
+        vb == LogitValidity::MaskedNegInfFallback) {
+        return LogitValidity::MaskedNegInfFallback;
+    }
+    return LogitValidity::AllFinite;
+}
+
+// Shift-invariant centering: out_c[i] = x[i] - mean(x).
+// Subtracts x[0] first and uses Neumaier compensated summation so large
+// constant offsets (e.g. +100, -500, +1e6) cancel without precision loss.
+inline bool center_vector(const double* x, size_t n,
+                          std::vector<double>& out_c) {
+    if (x == nullptr || n == 0 || !std::isfinite(x[0])) {
+        return false;
+    }
+    const double ref = x[0];
+    out_c.resize(n);
+    double sum_d = 0.0;
+    double comp = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double v = x[i];
+        if (!std::isfinite(v)) {
+            return false;
+        }
+        const double d = v - ref;
+        if (!std::isfinite(d)) {
+            return false;
+        }
+        out_c[i] = d;
+        const double t = sum_d + d;
+        if (std::abs(sum_d) >= std::abs(d)) {
+            comp += (sum_d - t) + d;
+        } else {
+            comp += (d - t) + sum_d;
+        }
+        sum_d = t;
+    }
+    const double total = sum_d + comp;
+    if (!std::isfinite(total)) {
+        return false;
+    }
+    const double mean_d = total / static_cast<double>(n);
+    for (size_t i = 0; i < n; ++i) {
+        out_c[i] -= mean_d;
+        if (!std::isfinite(out_c[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct ValIdx {
+    double val = 0.0;
+    size_t idx = 0;
+};
+
+struct TopKMinHeap {
+    size_t eff_k = 0;
+    std::vector<ValIdx> heap;
+
+    explicit TopKMinHeap(size_t k) : eff_k(k) { heap.reserve(k); }
+
+    static bool is_better(const ValIdx& a, const ValIdx& b) noexcept {
+        if (a.val != b.val) {
+            return a.val > b.val;
+        }
+        return a.idx < b.idx;
+    }
+
+    void push(double val, size_t idx) {
+        if (eff_k == 0) {
+            return;
+        }
+        const ValIdx cand{val, idx};
+        if (heap.size() < eff_k) {
+            heap.push_back(cand);
+            std::push_heap(heap.begin(), heap.end(), is_better);
+        } else if (is_better(cand, heap.front())) {
+            std::pop_heap(heap.begin(), heap.end(), is_better);
+            heap.back() = cand;
+            std::push_heap(heap.begin(), heap.end(), is_better);
+        }
+    }
+
+    std::vector<size_t> extract_sorted_desc() {
+        std::sort(heap.begin(), heap.end(), is_better);
+        std::vector<size_t> out(heap.size());
+        for (size_t i = 0; i < heap.size(); ++i) {
+            out[i] = heap[i].idx;
+        }
+        return out;
+    }
+};
+
 // Deterministic Top-K indices of logits[0..n) ordered descending by value.
+// Runs in O(K) memory via bounded min-heap.
 template <typename T>
 inline std::vector<size_t> select_top_k_indices(const T* logits, size_t n,
                                                 size_t k) {
     const size_t eff_k = std::min(n, k);
-    std::vector<size_t> idx(n);
+    TopKMinHeap tracker(eff_k);
     for (size_t i = 0; i < n; ++i) {
-        idx[i] = i;
+        tracker.push(static_cast<double>(logits[i]), i);
     }
-    auto cmp = [logits](size_t a, size_t b) noexcept {
-        const double va = static_cast<double>(logits[a]);
-        const double vb = static_cast<double>(logits[b]);
-        if (va != vb) {
-            return va > vb;
-        }
-        return a < b;
-    };
-    if (eff_k < n) {
-        std::partial_sort(idx.begin(), idx.begin() + static_cast<ptrdiff_t>(eff_k),
-                          idx.end(), cmp);
-        idx.resize(eff_k);
-    } else {
-        std::sort(idx.begin(), idx.end(), cmp);
-    }
-    return idx;
+    return tracker.extract_sorted_desc();
 }
 
 }  // namespace detail
@@ -527,12 +653,12 @@ private:
 struct GhostGenerateConfig {
     double margin_thresh = 2.0;              // Stage 1 & Pass-3 margin (nats)
     double entropy_thresh = 0.8;             // Stage 1 entropy ceiling (nats)
-    double min_cosine = 0.990;               // Stage 2 raw logit cosine floor
-    double norm_ratio_min = 0.85;            // Stage 2 ||z_eval|| / ||z1|| min
-    double norm_ratio_max = 1.15;            // Stage 2 ||z_eval|| / ||z1|| max
+    double min_cosine = 0.990;               // Stage 2 centered logit cosine floor
+    double norm_ratio_min = 0.85;            // Stage 2 ||z_eval_c|| / ||z1_c|| min
+    double norm_ratio_max = 1.15;            // Stage 2 ||z_eval_c|| / ||z1_c|| max
     double gamma_eval_default = 1.0;         // Stage 2 full-step evaluation
     size_t top_k = kDefaultTopK;             // Stage 2 Top-K (64)
-    uint32_t k_max = kDefaultPassCap;        // Hard pass cap (3)
+    uint32_t k_max = kDefaultPassCap;        // Hard pass cap (clamped <= 3)
     double lyapunov_l_max = 0.85;            // ||Delta_2|| / ||Delta_1|| < 0.85
     double lyapunov_min_entropy_drop = 0.15; // H_1 - H_2 > 0.15 nats
     double bayes_zero_weight_thresh = 0.5;   // Collapse threshold on w[0]
@@ -548,6 +674,7 @@ enum class Stage1Status : uint8_t {
 struct Stage1Decision {
     Stage1Status status = Stage1Status::SkipInvalidInput;
     bool run_pass2 = false;
+    bool masked_inf_fallback = false;
     double margin_1 = std::numeric_limits<double>::quiet_NaN();
     double entropy_1 = std::numeric_limits<double>::quiet_NaN();
 };
@@ -564,6 +691,7 @@ enum class Stage2Status : uint8_t {
 struct Stage2Decision {
     Stage2Status status = Stage2Status::RejectInvalidInput;
     bool accepted = false;
+    bool masked_inf_fallback = false;
     double gamma_eval = 0.0;
     double gamma_accepted = 0.0;
     double entropy_1 = std::numeric_limits<double>::quiet_NaN();
@@ -571,6 +699,7 @@ struct Stage2Decision {
     double entropy_drop = std::numeric_limits<double>::quiet_NaN();
     double cos_z_top64 = std::numeric_limits<double>::quiet_NaN();
     double norm_ratio = std::numeric_limits<double>::quiet_NaN();
+    double full_norm_ratio = std::numeric_limits<double>::quiet_NaN();
 };
 
 enum class Pass3Status : uint8_t {
@@ -630,6 +759,10 @@ public:
         : cfg_(cfg) {}
 
     const GhostGenerateConfig& config() const noexcept { return cfg_; }
+    uint64_t masked_inf_fallbacks() const noexcept {
+        return masked_inf_fallbacks_;
+    }
+    void reset_masked_inf_fallbacks() noexcept { masked_inf_fallbacks_ = 0; }
 
     // Stage 1 pre-trigger (0 extra FLOPs).
     Stage1Decision evaluate_stage1(
@@ -665,6 +798,18 @@ public:
     Stage1Decision evaluate_stage1_logits(
         const T* z1, size_t vocab_size,
         const BayesGammaMixture* mixture = nullptr) const {
+        const detail::LogitValidity validity =
+            detail::classify_logits(z1, vocab_size);
+        if (validity != detail::LogitValidity::AllFinite) {
+            Stage1Decision out{};
+            out.status = Stage1Status::SkipInvalidInput;
+            out.run_pass2 = false;
+            if (validity == detail::LogitValidity::MaskedNegInfFallback) {
+                out.masked_inf_fallback = true;
+                ++masked_inf_fallbacks_;
+            }
+            return out;
+        }
         const TopKLogitStats stats = compute_top_k_stats(z1, vocab_size, cfg_.top_k);
         if (!stats.valid) {
             Stage1Decision out{};
@@ -676,6 +821,9 @@ public:
     }
 
     // Stage 2 directly on pre-gathered Top-64 logits (matches GPU readout).
+    // Uses shift-invariant centered logits (z_c = z - mean(z)) for cosine
+    // similarity and norm ratio so constant offsets (+100, -500) cannot bypass
+    // safety guards.
     template <typename T>
     Stage2Decision evaluate_stage2_top64(const T* z1_top, const T* z2_top,
                                          size_t k, double gamma_eval) const {
@@ -688,9 +836,14 @@ public:
             out.status = Stage2Status::RejectZeroOrInvalidGamma;
             return out;
         }
-        if (z1_top == nullptr || z2_top == nullptr || k == 0 ||
-            !detail::all_finite(z1_top, k) || !detail::all_finite(z2_top, k)) {
+        const detail::LogitValidity validity =
+            detail::classify_logits_pair(z1_top, z2_top, k);
+        if (validity != detail::LogitValidity::AllFinite) {
             out.status = Stage2Status::RejectInvalidInput;
+            if (validity == detail::LogitValidity::MaskedNegInfFallback) {
+                out.masked_inf_fallback = true;
+                ++masked_inf_fallbacks_;
+            }
             return out;
         }
 
@@ -700,17 +853,26 @@ public:
             const double v1 = static_cast<double>(z1_top[i]);
             const double v2 = static_cast<double>(z2_top[i]);
             z1_d[i] = v1;
-            z_eval_d[i] = v1 + gamma_eval * (v2 - v1);
+            z_eval_d[i] =
+                (gamma_eval == 1.0) ? v2 : (v1 + gamma_eval * (v2 - v1));
             if (!std::isfinite(z_eval_d[i])) {
                 out.status = Stage2Status::RejectInvalidInput;
                 return out;
             }
         }
 
+        std::vector<double> z1_c;
+        std::vector<double> z_eval_c;
+        if (!detail::center_vector(z1_d.data(), k, z1_c) ||
+            !detail::center_vector(z_eval_d.data(), k, z_eval_c)) {
+            out.status = Stage2Status::RejectInvalidInput;
+            return out;
+        }
+
         double norm1 = 0.0;
         double norm_eval = 0.0;
-        const double cos_z =
-            detail::stable_cosine(z1_d.data(), z_eval_d.data(), k, &norm1, &norm_eval);
+        const double cos_z = detail::stable_cosine(
+            z1_c.data(), z_eval_c.data(), k, &norm1, &norm_eval);
         const double h1 = detail::entropy_from_logits(z1_d.data(), k);
         const double h2 = detail::entropy_from_logits(z_eval_d.data(), k);
 
@@ -736,10 +898,12 @@ public:
     }
 
     // Stage 2 on full logits:
-    //   - Entropy finite difference H_1, H_2 on exact Top-K indices of z1.
-    //   - cos_z_top64 on exact Top-K indices of z1.
-    //   - norm_ratio on FULL logit vectors ||z_eval|| / ||z1|| (also catches
-    //     out-of-Top-K logit spikes/explosions).
+    //   - Builds union support U = Top-K(z1) U Top-K(z_eval) (at most 2*K
+    //     indices) so any out-of-Top-K positive spike enters U and is caught.
+    //   - Computes H_1, H_2, shift-invariant centered cos(z1_c, z_eval_c), and
+    //     centered norm_ratio ||z_eval_c|| / ||z1_c|| on U.
+    //   - Also validates centered full-vocab norm ratio (catches extreme
+    //     negative blowouts outside U).
     template <typename T>
     Stage2Decision evaluate_stage2(const T* z1, const T* z2, size_t vocab_size,
                                    double gamma_eval) const {
@@ -752,57 +916,164 @@ public:
             out.status = Stage2Status::RejectZeroOrInvalidGamma;
             return out;
         }
-        if (z1 == nullptr || z2 == nullptr || vocab_size == 0 || cfg_.top_k == 0 ||
-            !detail::all_finite(z1, vocab_size) ||
-            !detail::all_finite(z2, vocab_size)) {
+        if (z1 == nullptr || z2 == nullptr || vocab_size == 0 || cfg_.top_k == 0) {
+            out.status = Stage2Status::RejectInvalidInput;
+            return out;
+        }
+        const detail::LogitValidity validity =
+            detail::classify_logits_pair(z1, z2, vocab_size);
+        if (validity != detail::LogitValidity::AllFinite) {
+            out.status = Stage2Status::RejectInvalidInput;
+            if (validity == detail::LogitValidity::MaskedNegInfFallback) {
+                out.masked_inf_fallback = true;
+                ++masked_inf_fallbacks_;
+            }
+            return out;
+        }
+
+        const size_t eff_k = std::min(vocab_size, cfg_.top_k);
+        detail::TopKMinHeap top1_heap(eff_k);
+        detail::TopKMinHeap tope_heap(eff_k);
+
+        const double ref1 = static_cast<double>(z1[0]);
+        const double ref2 = static_cast<double>(z2[0]);
+        const double refe =
+            (gamma_eval == 1.0) ? ref2 : (ref1 + gamma_eval * (ref2 - ref1));
+        if (!std::isfinite(refe)) {
+            out.status = Stage2Status::RejectInvalidInput;
+            return out;
+        }
+        double sum_d1 = 0.0;
+        double comp_d1 = 0.0;
+        double sum_de = 0.0;
+        double comp_de = 0.0;
+
+        for (size_t i = 0; i < vocab_size; ++i) {
+            const double v1 = static_cast<double>(z1[i]);
+            const double v2 = static_cast<double>(z2[i]);
+            const double ve =
+                (gamma_eval == 1.0) ? v2 : (v1 + gamma_eval * (v2 - v1));
+            const double d1 = v1 - ref1;
+            const double de = ve - refe;
+            if (!std::isfinite(ve) || !std::isfinite(d1) || !std::isfinite(de)) {
+                out.status = Stage2Status::RejectInvalidInput;
+                return out;
+            }
+            top1_heap.push(v1, i);
+            tope_heap.push(ve, i);
+
+            const double t1 = sum_d1 + d1;
+            if (std::abs(sum_d1) >= std::abs(d1)) {
+                comp_d1 += (sum_d1 - t1) + d1;
+            } else {
+                comp_d1 += (d1 - t1) + sum_d1;
+            }
+            sum_d1 = t1;
+
+            const double te = sum_de + de;
+            if (std::abs(sum_de) >= std::abs(de)) {
+                comp_de += (sum_de - te) + de;
+            } else {
+                comp_de += (de - te) + sum_de;
+            }
+            sum_de = te;
+        }
+
+        const double total_d1 = sum_d1 + comp_d1;
+        const double total_de = sum_de + comp_de;
+        if (!std::isfinite(total_d1) || !std::isfinite(total_de)) {
+            out.status = Stage2Status::RejectInvalidInput;
+            return out;
+        }
+        const double mean_d1 = total_d1 / static_cast<double>(vocab_size);
+        const double mean_de = total_de / static_cast<double>(vocab_size);
+
+        // Overflow-safe full-vocab centered L2 norms (2 passes, O(1) memory).
+        double max_abs1 = 0.0;
+        double max_abse = 0.0;
+        for (size_t i = 0; i < vocab_size; ++i) {
+            const double v1 = static_cast<double>(z1[i]);
+            const double v2 = static_cast<double>(z2[i]);
+            const double ve =
+                (gamma_eval == 1.0) ? v2 : (v1 + gamma_eval * (v2 - v1));
+            const double c1 = (v1 - ref1) - mean_d1;
+            const double ce = (ve - refe) - mean_de;
+            max_abs1 = std::max(max_abs1, std::abs(c1));
+            max_abse = std::max(max_abse, std::abs(ce));
+        }
+        if (!std::isfinite(max_abs1) || !std::isfinite(max_abse) ||
+            max_abs1 <= 0.0 || max_abse <= 0.0) {
+            out.status = Stage2Status::RejectInvalidInput;
+            return out;
+        }
+        double sq1 = 0.0;
+        double sqe = 0.0;
+        for (size_t i = 0; i < vocab_size; ++i) {
+            const double v1 = static_cast<double>(z1[i]);
+            const double v2 = static_cast<double>(z2[i]);
+            const double ve =
+                (gamma_eval == 1.0) ? v2 : (v1 + gamma_eval * (v2 - v1));
+            const double s1 = ((v1 - ref1) - mean_d1) / max_abs1;
+            const double se = ((ve - refe) - mean_de) / max_abse;
+            sq1 += s1 * s1;
+            sqe += se * se;
+        }
+        const double full_norm1 = max_abs1 * std::sqrt(sq1);
+        const double full_norme = max_abse * std::sqrt(sqe);
+        if (!std::isfinite(full_norm1) || !std::isfinite(full_norme) ||
+            full_norm1 <= 0.0 || full_norme <= 0.0) {
+            out.status = Stage2Status::RejectInvalidInput;
+            return out;
+        }
+        out.full_norm_ratio = full_norme / full_norm1;
+
+        // Union support U = Top-K(z1) U Top-K(z_eval) (at most 2*K indices).
+        std::vector<size_t> union_idx = top1_heap.extract_sorted_desc();
+        const std::vector<size_t> tope_idx = tope_heap.extract_sorted_desc();
+        union_idx.insert(union_idx.end(), tope_idx.begin(), tope_idx.end());
+        std::sort(union_idx.begin(), union_idx.end());
+        union_idx.erase(std::unique(union_idx.begin(), union_idx.end()),
+                        union_idx.end());
+
+        const size_t u_len = union_idx.size();
+        std::vector<double> z1_u(u_len);
+        std::vector<double> z_eval_u(u_len);
+        for (size_t i = 0; i < u_len; ++i) {
+            const size_t idx = union_idx[i];
+            const double v1 = static_cast<double>(z1[idx]);
+            const double v2 = static_cast<double>(z2[idx]);
+            z1_u[i] = v1;
+            z_eval_u[i] =
+                (gamma_eval == 1.0) ? v2 : (v1 + gamma_eval * (v2 - v1));
+        }
+
+        std::vector<double> z1_uc;
+        std::vector<double> z_eval_uc;
+        if (!detail::center_vector(z1_u.data(), u_len, z1_uc) ||
+            !detail::center_vector(z_eval_u.data(), u_len, z_eval_uc)) {
             out.status = Stage2Status::RejectInvalidInput;
             return out;
         }
 
-        const std::vector<size_t> top_idx =
-            detail::select_top_k_indices(z1, vocab_size, cfg_.top_k);
-        const size_t k = top_idx.size();
-        std::vector<double> z1_top(k);
-        std::vector<double> z_eval_top(k);
-        for (size_t i = 0; i < k; ++i) {
-            const size_t idx = top_idx[i];
-            const double v1 = static_cast<double>(z1[idx]);
-            const double v2 = static_cast<double>(z2[idx]);
-            z1_top[i] = v1;
-            z_eval_top[i] = v1 + gamma_eval * (v2 - v1);
-        }
-
-        std::vector<double> z_eval_full(vocab_size);
-        for (size_t i = 0; i < vocab_size; ++i) {
-            const double v1 = static_cast<double>(z1[i]);
-            const double v2 = static_cast<double>(z2[i]);
-            z_eval_full[i] = v1 + gamma_eval * (v2 - v1);
-            if (!std::isfinite(z_eval_full[i])) {
-                out.status = Stage2Status::RejectInvalidInput;
-                return out;
-            }
-        }
-
-        const double cos_z =
-            detail::stable_cosine(z1_top.data(), z_eval_top.data(), k);
-        const double norm1 = detail::stable_norm2(z1, vocab_size);
-        const double norm_eval =
-            detail::stable_norm2(z_eval_full.data(), vocab_size);
-        const double h1 = detail::entropy_from_logits(z1_top.data(), k);
-        const double h2 = detail::entropy_from_logits(z_eval_top.data(), k);
+        double norm1_u = 0.0;
+        double norm_eval_u = 0.0;
+        const double cos_z = detail::stable_cosine(
+            z1_uc.data(), z_eval_uc.data(), u_len, &norm1_u, &norm_eval_u);
+        const double h1 = detail::entropy_from_logits(z1_u.data(), u_len);
+        const double h2 = detail::entropy_from_logits(z_eval_u.data(), u_len);
 
         out.entropy_1 = h1;
         out.entropy_2 = h2;
         out.entropy_drop = h1 - h2;
         out.cos_z_top64 = cos_z;
 
-        if (!std::isfinite(norm1) || !std::isfinite(norm_eval) || norm1 <= 0.0 ||
-            norm_eval <= 0.0 || !std::isfinite(cos_z) || !std::isfinite(h1) ||
-            !std::isfinite(h2)) {
+        if (!std::isfinite(norm1_u) || !std::isfinite(norm_eval_u) ||
+            norm1_u <= 0.0 || norm_eval_u <= 0.0 || !std::isfinite(cos_z) ||
+            !std::isfinite(h1) || !std::isfinite(h2)) {
             out.status = Stage2Status::RejectInvalidInput;
             return out;
         }
-        out.norm_ratio = norm_eval / norm1;
+        out.norm_ratio = norm_eval_u / norm1_u;
         return finalize_stage2(out);
     }
 
@@ -823,7 +1094,8 @@ public:
         out.entropy_drop = entropy_1 - entropy_2;
         out.margin_2 = margin_2;
 
-        if (completed_passes >= cfg_.k_max) {
+        const uint32_t effective_k_max = std::min(cfg_.k_max, kDefaultPassCap);
+        if (completed_passes >= effective_k_max) {
             out.status = Pass3Status::StopHardCap;
             out.allow_pass3 = false;
             return out;
@@ -874,7 +1146,8 @@ public:
         double entropy_2, double margin_2,
         uint32_t completed_passes = 2) const noexcept {
         static_assert(std::is_floating_point_v<T>);
-        if (completed_passes >= cfg_.k_max) {
+        const uint32_t effective_k_max = std::min(cfg_.k_max, kDefaultPassCap);
+        if (completed_passes >= effective_k_max) {
             Pass3Decision out{};
             out.completed_passes = completed_passes;
             out.status = Pass3Status::StopHardCap;
@@ -916,6 +1189,14 @@ private:
             out.gamma_accepted = 0.0;
             return out;
         }
+        if (std::isfinite(out.full_norm_ratio) &&
+            !(out.full_norm_ratio >= cfg_.norm_ratio_min &&
+              out.full_norm_ratio <= cfg_.norm_ratio_max)) {
+            out.status = Stage2Status::RejectNormRatioOutOfRange;
+            out.accepted = false;
+            out.gamma_accepted = 0.0;
+            return out;
+        }
         out.status = Stage2Status::Accept;
         out.accepted = true;
         out.gamma_accepted = out.gamma_eval;
@@ -923,6 +1204,7 @@ private:
     }
 
     GhostGenerateConfig cfg_{};
+    mutable uint64_t masked_inf_fallbacks_ = 0;
 };
 
 // ============================================================================
@@ -956,7 +1238,8 @@ inline bool validate_and_copy_pmf(const T* p, size_t n,
         out[i] = v;
         sum += v;
     }
-    if (!std::isfinite(sum) || sum <= 0.0) {
+    if (!std::isfinite(sum) || sum <= 0.0 ||
+        std::abs(sum - 1.0) > kPmfSumTolerance) {
         return false;
     }
     if (sum != 1.0) {
@@ -1008,11 +1291,12 @@ inline FrontierVerifyResult verify_ghost_frontier(
     res.residual_mass = r_mass;
 
     const double px1 = q1[frontier_token];
+    if (px1 <= 0.0) {
+        // Zero-support frontier token cannot legitimately come from p1.
+        return res;
+    }
     const double px2 = q2[frontier_token];
-    // Zero-support frontier token cannot legitimately come from p1; avoid
-    // division by zero and force clean resample from p2 (residual).
-    const double alpha =
-        (px1 > 0.0) ? std::min(1.0, px2 / px1) : 0.0;
+    const double alpha = std::min(1.0, px2 / px1);
     res.alpha = alpha;
     res.valid = true;
 
@@ -1124,21 +1408,24 @@ inline double total_variation_distance(const T* p, const T* q,
 struct GhostControlConfig {
     size_t num_orth_samples = 64;
     uint64_t seed = 0x51A7C0DECAFEBABEULL;
-    // When vocab_size >= 3 and Delta has non-zero component orthogonal to z1,
-    // orthogonalize control vectors against both z1 and Delta.
+    // When vocab_size >= 4 and Delta_c has non-zero component orthogonal to
+    // span(1, z1_c), orthogonalize control vectors against 1, z1_c, and Delta_c.
     bool orthogonalize_against_delta = true;
+    // Guard against 1-ULP rounding turning mathematically zero net gain into a
+    // spurious win on pure affine scalings z2 = c + alpha * (z1 - c).
+    double min_net_gain_eps = 1e-12;
 };
 
 struct GhostControlResult {
     bool valid = false;
     bool orth_valid = false;
     bool beats_both_controls = false;
-    double norm_z1 = std::numeric_limits<double>::quiet_NaN();
-    double norm_z2 = std::numeric_limits<double>::quiet_NaN();
-    double norm_ratio = std::numeric_limits<double>::quiet_NaN();      // ||z2||/||z1||
-    double effective_temp = std::numeric_limits<double>::quiet_NaN();  // ||z1||/||z2||
-    double delta_norm = std::numeric_limits<double>::quiet_NaN();      // ||z2-z1||
-    double cos_z = std::numeric_limits<double>::quiet_NaN();
+    double norm_z1 = std::numeric_limits<double>::quiet_NaN();      // ||z1_c||
+    double norm_z2 = std::numeric_limits<double>::quiet_NaN();      // ||z2_c||
+    double norm_ratio = std::numeric_limits<double>::quiet_NaN();   // ||z2_c||/||z1_c||
+    double effective_temp = std::numeric_limits<double>::quiet_NaN();  // ||z1_c||/||z2_c||
+    double delta_norm = std::numeric_limits<double>::quiet_NaN();   // ||Delta_c||
+    double cos_z = std::numeric_limits<double>::quiet_NaN();        // cos(z1_c, z2_c)
     double lp_pass1 = std::numeric_limits<double>::quiet_NaN();
     double lp_pass2 = std::numeric_limits<double>::quiet_NaN();
     double lp_temp_ctrl = std::numeric_limits<double>::quiet_NaN();
@@ -1147,13 +1434,65 @@ struct GhostControlResult {
     double gain_temp_ctrl = std::numeric_limits<double>::quiet_NaN();
     double mean_gain_orth_ctrl = std::numeric_limits<double>::quiet_NaN();
     double std_gain_orth_ctrl = std::numeric_limits<double>::quiet_NaN();
+    double p95_gain_orth_ctrl = std::numeric_limits<double>::quiet_NaN();
     double net_gain_vs_temp = std::numeric_limits<double>::quiet_NaN();
     double net_gain_vs_orth = std::numeric_limits<double>::quiet_NaN();
+    double net_gain_vs_orth_p95 = std::numeric_limits<double>::quiet_NaN();
     double max_orth_cos_z1 = std::numeric_limits<double>::quiet_NaN();
     double max_orth_cos_delta = std::numeric_limits<double>::quiet_NaN();
+    double max_orth_mean_abs = std::numeric_limits<double>::quiet_NaN();
     double max_temp_norm_err = std::numeric_limits<double>::quiet_NaN();
     double max_orth_norm_err = std::numeric_limits<double>::quiet_NaN();
 };
+
+namespace detail {
+
+inline double percentile_linear(std::vector<double>& vals, double q) noexcept {
+    if (vals.empty()) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    std::sort(vals.begin(), vals.end());
+    if (vals.size() == 1) {
+        return vals[0];
+    }
+    const double clamped_q = std::clamp(q, 0.0, 1.0);
+    const double pos = clamped_q * static_cast<double>(vals.size() - 1);
+    const size_t lo = static_cast<size_t>(std::floor(pos));
+    const size_t hi = static_cast<size_t>(std::ceil(pos));
+    const double frac = pos - static_cast<double>(lo);
+    return vals[lo] + frac * (vals[hi] - vals[lo]);
+}
+
+struct OnlineStats {
+    size_t n = 0;
+    double mean = 0.0;
+    double m2 = 0.0;
+
+    void push(double x) noexcept {
+        ++n;
+        const double diff = x - mean;
+        mean += diff / static_cast<double>(n);
+        m2 += diff * (x - mean);
+    }
+
+    double se() const noexcept {
+        if (n < 2) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        const double var = m2 / static_cast<double>(n - 1);
+        return std::sqrt(std::max(0.0, var) / static_cast<double>(n));
+    }
+
+    double lcb95() const noexcept {
+        const double s = se();
+        if (!std::isfinite(s)) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        return mean - kControlLcbZ95 * s;
+    }
+};
+
+}  // namespace detail
 
 template <typename T>
 inline GhostControlResult evaluate_ghost_controls(
@@ -1172,36 +1511,50 @@ inline GhostControlResult evaluate_ghost_controls(
 
     std::vector<double> v1(vocab_size);
     std::vector<double> v2(vocab_size);
-    std::vector<double> delta(vocab_size);
     for (size_t i = 0; i < vocab_size; ++i) {
         v1[i] = static_cast<double>(z1[i]);
         v2[i] = static_cast<double>(z2[i]);
-        delta[i] = v2[i] - v1[i];
+    }
+
+    // Center both vectors so controls are 100% invariant to constant offsets.
+    std::vector<double> v1_c;
+    std::vector<double> v2_c;
+    if (!detail::center_vector(v1.data(), vocab_size, v1_c) ||
+        !detail::center_vector(v2.data(), vocab_size, v2_c)) {
+        return res;
+    }
+    std::vector<double> delta_c(vocab_size);
+    for (size_t i = 0; i < vocab_size; ++i) {
+        delta_c[i] = v2_c[i] - v1_c[i];
+        if (!std::isfinite(delta_c[i])) {
+            return res;
+        }
     }
 
     double norm1 = 0.0;
     double norm2 = 0.0;
-    const double cos_z =
-        detail::stable_cosine(v1.data(), v2.data(), vocab_size, &norm1, &norm2);
+    const double cos_z = detail::stable_cosine(v1_c.data(), v2_c.data(),
+                                               vocab_size, &norm1, &norm2);
     if (!std::isfinite(norm1) || !std::isfinite(norm2) || norm1 <= 0.0 ||
         norm2 <= 0.0 || !std::isfinite(cos_z)) {
         return res;
     }
 
-    const double delta_norm = detail::stable_norm2(delta.data(), vocab_size);
+    const double delta_norm = detail::stable_norm2(delta_c.data(), vocab_size);
     if (!std::isfinite(delta_norm)) {
         return res;
     }
 
-    const double norm_ratio = norm2 / norm1;
+    const double alpha_temp = norm2 / norm1;
     const double eff_temp = norm1 / norm2;
-    const double lp1 = detail::log_softmax_at(v1.data(), vocab_size, gold_idx);
-    const double lp2 = detail::log_softmax_at(v2.data(), vocab_size, gold_idx);
+    const double lp1 = detail::log_softmax_at(v1_c.data(), vocab_size, gold_idx);
+    const double lp2 = detail::log_softmax_at(v2_c.data(), vocab_size, gold_idx);
 
-    // Control (a): Pure temperature scaling matching exact ||z2|| / ||z1||.
+    // Control (a): Pure temperature scaling on centered logits matching
+    // exact ||z2_c|| / ||z1_c||.
     std::vector<double> z_temp(vocab_size);
     for (size_t i = 0; i < vocab_size; ++i) {
-        z_temp[i] = norm_ratio * v1[i];
+        z_temp[i] = alpha_temp * v1_c[i];
     }
     const double norm_temp = detail::stable_norm2(z_temp.data(), vocab_size);
     const double lp_temp =
@@ -1210,7 +1563,7 @@ inline GhostControlResult evaluate_ghost_controls(
     res.valid = true;
     res.norm_z1 = norm1;
     res.norm_z2 = norm2;
-    res.norm_ratio = norm_ratio;
+    res.norm_ratio = alpha_temp;
     res.effective_temp = eff_temp;
     res.delta_norm = delta_norm;
     res.cos_z = cos_z;
@@ -1222,44 +1575,60 @@ inline GhostControlResult evaluate_ghost_controls(
     res.net_gain_vs_temp = res.gain_pass2 - res.gain_temp_ctrl;
     res.max_temp_norm_err = std::abs(norm_temp - norm2);
 
-    // Control (b): Random orthogonal direction(s) of equal norm ||Delta||_2.
-    if (vocab_size == 1) {
+    // Control (b): Centered random orthogonal direction(s) of equal centered
+    // norm ||Delta_c||_2. The zero-mean hyperplane orthogonal to z1_c has
+    // dimension V - 2, so V >= 3 is required for a non-zero orthogonal draw.
+    if (vocab_size < 3) {
         res.orth_valid = false;
         res.beats_both_controls = false;
         return res;
     }
 
-    // Degenerate zero Delta: orthogonal control equals z1 identically.
+    // Degenerate zero centered Delta: orthogonal control equals z1_c.
     if (delta_norm == 0.0) {
         res.orth_valid = true;
         res.mean_lp_orth_ctrl = lp1;
         res.mean_gain_orth_ctrl = 0.0;
         res.std_gain_orth_ctrl = 0.0;
+        res.p95_gain_orth_ctrl = 0.0;
         res.net_gain_vs_orth = res.gain_pass2;
+        res.net_gain_vs_orth_p95 = res.gain_pass2;
         res.max_orth_cos_z1 = 0.0;
         res.max_orth_cos_delta = 0.0;
+        res.max_orth_mean_abs = 0.0;
         res.max_orth_norm_err = 0.0;
         res.beats_both_controls =
-            (res.net_gain_vs_temp > 0.0) && (res.net_gain_vs_orth > 0.0);
+            (res.net_gain_vs_temp > cfg.min_net_gain_eps) &&
+            (res.net_gain_vs_orth_p95 > cfg.min_net_gain_eps);
         return res;
     }
 
-    // Build orthonormal basis {u1} (or {u1, u2} when V >= 3 and Delta has
-    // non-collinear component) via two-pass modified Gram-Schmidt.
+    // Orthonormal basis spanning constant vector u0 = 1/sqrt(V), centered
+    // direction u1 = v1_c/||v1_c||, and (when V >= 4 and non-collinear)
+    // residual direction u2 from delta_c.
+    const double u0_val = 1.0 / std::sqrt(static_cast<double>(vocab_size));
     std::vector<double> u1(vocab_size);
     for (size_t i = 0; i < vocab_size; ++i) {
-        u1[i] = v1[i] / norm1;
+        u1[i] = v1_c[i] / norm1;
     }
     bool have_u2 = false;
     std::vector<double> u2(vocab_size, 0.0);
-    if (cfg.orthogonalize_against_delta && vocab_size >= 3) {
+    if (cfg.orthogonalize_against_delta && vocab_size >= 4) {
         for (size_t i = 0; i < vocab_size; ++i) {
-            u2[i] = delta[i] / delta_norm;
+            u2[i] = delta_c[i] / delta_norm;
         }
         for (int pass = 0; pass < 2; ++pass) {
-            const double proj = detail::dot_product(u2.data(), u1.data(), vocab_size);
+            double p0 = 0.0;
             for (size_t i = 0; i < vocab_size; ++i) {
-                u2[i] -= proj * u1[i];
+                p0 += u2[i] * u0_val;
+            }
+            for (size_t i = 0; i < vocab_size; ++i) {
+                u2[i] -= p0 * u0_val;
+            }
+            const double p1 =
+                detail::dot_product(u2.data(), u1.data(), vocab_size);
+            for (size_t i = 0; i < vocab_size; ++i) {
+                u2[i] -= p1 * u1[i];
             }
         }
         const double u2_norm = detail::stable_norm2(u2.data(), vocab_size);
@@ -1276,14 +1645,15 @@ inline GhostControlResult evaluate_ghost_controls(
     double spare = 0.0;
     std::vector<double> r(vocab_size);
     std::vector<double> z_orth(vocab_size);
+    std::vector<double> orth_gains;
+    orth_gains.reserve(cfg.num_orth_samples);
 
     double sum_lp_orth = 0.0;
-    double mean_gain = 0.0;
-    double m2_gain = 0.0;
+    detail::OnlineStats gain_stats;
     double max_cos_z1 = 0.0;
     double max_cos_delta = 0.0;
+    double max_mean_abs = 0.0;
     double max_norm_err = 0.0;
-    size_t completed = 0;
 
     for (size_t s = 0; s < cfg.num_orth_samples; ++s) {
         double r_norm = 0.0;
@@ -1291,8 +1661,15 @@ inline GhostControlResult evaluate_ghost_controls(
             for (size_t i = 0; i < vocab_size; ++i) {
                 r[i] = rng.next_normal(has_spare, spare);
             }
-            // Two-pass Gram-Schmidt for machine-precision orthogonality.
+            // Two-pass modified Gram-Schmidt against {u0, u1[, u2]}.
             for (int pass = 0; pass < 2; ++pass) {
+                double p0 = 0.0;
+                for (size_t i = 0; i < vocab_size; ++i) {
+                    p0 += r[i] * u0_val;
+                }
+                for (size_t i = 0; i < vocab_size; ++i) {
+                    r[i] -= p0 * u0_val;
+                }
                 const double p1 =
                     detail::dot_product(r.data(), u1.data(), vocab_size);
                 for (size_t i = 0; i < vocab_size; ++i) {
@@ -1315,15 +1692,17 @@ inline GhostControlResult evaluate_ghost_controls(
             continue;
         }
         const double scale = delta_norm / r_norm;
+        double r_sum = 0.0;
         for (size_t i = 0; i < vocab_size; ++i) {
             r[i] *= scale;
-            z_orth[i] = v1[i] + r[i];
+            r_sum += r[i];
+            z_orth[i] = v1_c[i] + r[i];
         }
         const double actual_r_norm = detail::stable_norm2(r.data(), vocab_size);
         const double c_z1 =
-            std::abs(detail::stable_cosine(r.data(), v1.data(), vocab_size));
+            std::abs(detail::stable_cosine(r.data(), v1_c.data(), vocab_size));
         const double c_d =
-            std::abs(detail::stable_cosine(r.data(), delta.data(), vocab_size));
+            std::abs(detail::stable_cosine(r.data(), delta_c.data(), vocab_size));
         const double lp_orth =
             detail::log_softmax_at(z_orth.data(), vocab_size, gold_idx);
         const double g_orth = lp_orth - lp1;
@@ -1331,33 +1710,42 @@ inline GhostControlResult evaluate_ghost_controls(
         max_norm_err = std::max(max_norm_err, std::abs(actual_r_norm - delta_norm));
         max_cos_z1 = std::max(max_cos_z1, c_z1);
         max_cos_delta = std::max(max_cos_delta, c_d);
+        max_mean_abs =
+            std::max(max_mean_abs, std::abs(r_sum / static_cast<double>(vocab_size)));
 
         sum_lp_orth += lp_orth;
-        ++completed;
-        // Welford online variance.
-        const double diff = g_orth - mean_gain;
-        mean_gain += diff / static_cast<double>(completed);
-        m2_gain += diff * (g_orth - mean_gain);
+        gain_stats.push(g_orth);
+        orth_gains.push_back(g_orth);
     }
 
-    if (completed == 0) {
+    if (orth_gains.empty()) {
         res.orth_valid = false;
         res.beats_both_controls = false;
         return res;
     }
 
+    const size_t completed = orth_gains.size();
     res.orth_valid = true;
     res.mean_lp_orth_ctrl = sum_lp_orth / static_cast<double>(completed);
-    res.mean_gain_orth_ctrl = mean_gain;
+    res.mean_gain_orth_ctrl = gain_stats.mean;
     res.std_gain_orth_ctrl =
-        (completed > 1) ? std::sqrt(m2_gain / static_cast<double>(completed - 1))
-                        : 0.0;
+        (completed > 1)
+            ? std::sqrt(std::max(0.0, gain_stats.m2) /
+                        static_cast<double>(completed - 1))
+            : 0.0;
+    res.p95_gain_orth_ctrl = detail::percentile_linear(orth_gains, 0.95);
     res.net_gain_vs_orth = res.gain_pass2 - res.mean_gain_orth_ctrl;
+    res.net_gain_vs_orth_p95 = res.gain_pass2 - res.p95_gain_orth_ctrl;
     res.max_orth_cos_z1 = max_cos_z1;
     res.max_orth_cos_delta = max_cos_delta;
+    res.max_orth_mean_abs = max_mean_abs;
     res.max_orth_norm_err = max_norm_err;
+    // Because log-sum-exp is convex, E[gain_orth] <= 0 is easy to beat; require
+    // beating BOTH centered temperature scaling AND the 95th percentile of
+    // centered orthogonal perturbations.
     res.beats_both_controls =
-        (res.net_gain_vs_temp > 0.0) && (res.net_gain_vs_orth > 0.0);
+        (res.net_gain_vs_temp > cfg.min_net_gain_eps) &&
+        (res.net_gain_vs_orth_p95 > cfg.min_net_gain_eps);
     return res;
 }
 
@@ -1377,8 +1765,16 @@ struct GhostControlBatchSummary {
     double mean_gain_pass2 = std::numeric_limits<double>::quiet_NaN();
     double mean_gain_temp_ctrl = std::numeric_limits<double>::quiet_NaN();
     double mean_gain_orth_ctrl = std::numeric_limits<double>::quiet_NaN();
+    double mean_p95_gain_orth_ctrl = std::numeric_limits<double>::quiet_NaN();
     double mean_net_gain_vs_temp = std::numeric_limits<double>::quiet_NaN();
+    double se_net_gain_vs_temp = std::numeric_limits<double>::quiet_NaN();
+    double lcb_net_gain_vs_temp = std::numeric_limits<double>::quiet_NaN();
     double mean_net_gain_vs_orth = std::numeric_limits<double>::quiet_NaN();
+    double se_net_gain_vs_orth = std::numeric_limits<double>::quiet_NaN();
+    double lcb_net_gain_vs_orth = std::numeric_limits<double>::quiet_NaN();
+    double mean_net_gain_vs_orth_p95 = std::numeric_limits<double>::quiet_NaN();
+    double se_net_gain_vs_orth_p95 = std::numeric_limits<double>::quiet_NaN();
+    double lcb_net_gain_vs_orth_p95 = std::numeric_limits<double>::quiet_NaN();
 };
 
 template <typename T>
@@ -1390,8 +1786,10 @@ inline GhostControlBatchSummary evaluate_ghost_controls_batch(
     double acc_g_pass2 = 0.0;
     double acc_g_temp = 0.0;
     double acc_g_orth = 0.0;
-    double acc_net_temp = 0.0;
-    double acc_net_orth = 0.0;
+    double acc_p95_orth = 0.0;
+    detail::OnlineStats diff_temp_stats;
+    detail::OnlineStats diff_orth_stats;
+    detail::OnlineStats diff_orth_p95_stats;
 
     for (size_t i = 0; i < samples.size(); ++i) {
         GhostControlConfig scfg = cfg;
@@ -1406,11 +1804,13 @@ inline GhostControlBatchSummary evaluate_ghost_controls_batch(
         acc_norm_ratio += r.norm_ratio;
         acc_g_pass2 += r.gain_pass2;
         acc_g_temp += r.gain_temp_ctrl;
-        acc_net_temp += r.net_gain_vs_temp;
+        diff_temp_stats.push(r.net_gain_vs_temp);
         if (r.orth_valid) {
             ++sum.orth_count;
             acc_g_orth += r.mean_gain_orth_ctrl;
-            acc_net_orth += r.net_gain_vs_orth;
+            acc_p95_orth += r.p95_gain_orth_ctrl;
+            diff_orth_stats.push(r.net_gain_vs_orth);
+            diff_orth_p95_stats.push(r.net_gain_vs_orth_p95);
         }
     }
 
@@ -1419,16 +1819,26 @@ inline GhostControlBatchSummary evaluate_ghost_controls_batch(
         sum.mean_norm_ratio = acc_norm_ratio * inv;
         sum.mean_gain_pass2 = acc_g_pass2 * inv;
         sum.mean_gain_temp_ctrl = acc_g_temp * inv;
-        sum.mean_net_gain_vs_temp = acc_net_temp * inv;
+        sum.mean_net_gain_vs_temp = diff_temp_stats.mean;
+        sum.se_net_gain_vs_temp = diff_temp_stats.se();
+        sum.lcb_net_gain_vs_temp = diff_temp_stats.lcb95();
     }
     if (sum.orth_count > 0) {
         const double inv = 1.0 / static_cast<double>(sum.orth_count);
         sum.mean_gain_orth_ctrl = acc_g_orth * inv;
-        sum.mean_net_gain_vs_orth = acc_net_orth * inv;
+        sum.mean_p95_gain_orth_ctrl = acc_p95_orth * inv;
+        sum.mean_net_gain_vs_orth = diff_orth_stats.mean;
+        sum.se_net_gain_vs_orth = diff_orth_stats.se();
+        sum.lcb_net_gain_vs_orth = diff_orth_stats.lcb95();
+        sum.mean_net_gain_vs_orth_p95 = diff_orth_p95_stats.mean;
+        sum.se_net_gain_vs_orth_p95 = diff_orth_p95_stats.se();
+        sum.lcb_net_gain_vs_orth_p95 = diff_orth_p95_stats.lcb95();
     }
-    if (sum.count > 0 && sum.orth_count > 0) {
-        sum.beats_both_controls = (sum.mean_net_gain_vs_temp > 0.0) &&
-                                  (sum.mean_net_gain_vs_orth > 0.0);
+    if (sum.count >= 2 && sum.orth_count >= 2) {
+        sum.beats_both_controls =
+            (sum.lcb_net_gain_vs_temp > cfg.min_net_gain_eps) &&
+            (sum.lcb_net_gain_vs_orth > cfg.min_net_gain_eps) &&
+            (sum.lcb_net_gain_vs_orth_p95 > cfg.min_net_gain_eps);
     }
     return sum;
 }

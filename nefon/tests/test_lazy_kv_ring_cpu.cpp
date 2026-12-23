@@ -145,6 +145,12 @@ void test_lazy_chunk_lifecycle_and_cap() {
     bad = cfg;
     bad.row_stride_bytes = 128; // smaller than row_bytes=240
     CHECK(!LazyChunkedKvPool(bad).is_initialized());
+    bad = cfg;
+    bad.max_total_bytes = 0ULL; // zero cap rejected (no unbounded ceiling)
+    CHECK(!LazyChunkedKvPool(bad).is_initialized());
+    LazyChunkedKvPoolConfig def_cfg{};
+    CHECK(def_cfg.max_total_bytes == kLazyKvDefaultMaxTotalBytes);
+    CHECK(def_cfg.max_total_bytes == 24ULL * kLazyKvGiB);
 
     // Move semantics preserve ownership with zero leak.
     CHECK(pool.ensure_chunk(1, 0));
@@ -272,6 +278,14 @@ void test_row_modes_and_c4_gather_parity() {
             size_t cb_rows  = 0;
             size_t cb_bytes = 0;
 
+            // Strict default (allow_missing=false) MUST reject query containing OOB indices.
+            CHECK(!pool.gather_layer_chunked(
+                l, query, staging.data(), query.size(), unique_idx, &stats,
+                kLazyKvDefaultStagingChunks, /*copy_aligned_stride=*/aligned));
+            CHECK(unique_idx.empty());
+            CHECK(stats.oob_or_missing_count == 3ULL);
+
+            // Opt-in allow_missing=true filters OOB cleanly for parity check.
             const bool ok = pool.gather_layer_chunked(
                 l, query, staging.data(), query.size(), unique_idx, &stats,
                 kLazyKvDefaultStagingChunks, /*copy_aligned_stride=*/aligned,
@@ -282,7 +296,8 @@ void test_row_modes_and_c4_gather_parity() {
                     ++cb_calls;
                     cb_rows += rcnt;
                     cb_bytes += bcnt;
-                });
+                },
+                /*allow_missing=*/true);
             CHECK(ok);
             CHECK(stats.requested_count == query.size());
             CHECK(stats.oob_or_missing_count == 3ULL);
@@ -314,20 +329,22 @@ void test_row_modes_and_c4_gather_parity() {
             std::vector<uint32_t> unique_idx;
             GatherChunkStats stats{};
             CHECK(pool.gather_layer_chunked(
-                0, query, compact.data(), query.size(), unique_idx, &stats, 4, false));
+                0, query, compact.data(), query.size(), unique_idx, &stats, 4, false, nullptr, true));
             CHECK(stats.copy_stride_bytes == 240ULL);
             for (size_t i = 0; i < unique_idx.size(); ++i) {
                 const auto expect = make_row_pattern(0, unique_idx[i], 240ULL);
                 CHECK(std::memcmp(compact.data() + i * 240ULL, expect.data(), 240ULL) == 0);
             }
             // Reject undersized staging buffer cleanly.
-            CHECK(!pool.gather_layer_chunked(0, query, compact.data(), 1, unique_idx, &stats, 4, false));
-            // Empty and all-OOB gathers succeed with 0 rows gathered.
+            CHECK(!pool.gather_layer_chunked(0, query, compact.data(), 1, unique_idx, &stats, 4, false, nullptr, true));
+            // Empty gather succeeds; all-OOB gather fails under strict default and passes with allow_missing=true.
             std::vector<uint32_t> empty_q;
             CHECK(pool.gather_layer_chunked(0, empty_q, nullptr, 0, unique_idx, &stats, 4, true));
             CHECK(stats.unique_valid_count == 0ULL && stats.micro_chunks_used == 0ULL);
             std::vector<uint32_t> all_oob = {999999u, 888888u};
-            CHECK(pool.gather_layer_chunked(0, all_oob, nullptr, 0, unique_idx, &stats, 4, true));
+            CHECK(!pool.gather_layer_chunked(0, all_oob, nullptr, 0, unique_idx, &stats, 4, true));
+            CHECK(stats.oob_or_missing_count == 2ULL);
+            CHECK(pool.gather_layer_chunked(0, all_oob, nullptr, 0, unique_idx, &stats, 4, true, nullptr, true));
             CHECK(stats.unique_valid_count == 0ULL && stats.oob_or_missing_count == 2ULL);
         }
 
@@ -365,31 +382,41 @@ void test_hot_kv_lru_determinism_and_pins() {
     std::vector<uint32_t> u, miss;
     std::vector<int32_t> slots;
     std::vector<uint64_t> masks;
-    CHECK(tr.plan_wave_union_delta(0, {{10, 20, 30, 40}}, u, miss, slots, masks));
+    uint64_t wid = 0ULL;
+    CHECK(tr.plan_wave_union_delta(0, {{10, 20, 30, 40}}, u, miss, slots, masks, nullptr, &wid));
+    CHECK(tr.commit_wave(0, wid));
     // Ascending insertion => MRU -> LRU = [40, 30, 20, 10]
     CHECK((tr.lru_order_mru_to_lru(0) == std::vector<uint32_t>{40, 30, 20, 10}));
     CHECK(tr.validate_invariants(0));
 
     // Touch 10 -> moves 10 to MRU => [10, 40, 30, 20] (20 is now LRU!).
-    CHECK(tr.plan_wave_union_delta(0, {{10}}, u, miss, slots, masks));
+    CHECK(tr.plan_wave_union_delta(0, {{10}}, u, miss, slots, masks, nullptr, &wid));
     CHECK(miss.empty());
+    CHECK(tr.commit_wave(0, wid));
     CHECK((tr.lru_order_mru_to_lru(0) == std::vector<uint32_t>{10, 40, 30, 20}));
 
     // Insert 50 -> MUST evict 20 deterministically!
-    CHECK(tr.plan_wave_union_delta(0, {{50}}, u, miss, slots, masks));
+    CHECK(tr.plan_wave_union_delta(0, {{50}}, u, miss, slots, masks, nullptr, &wid));
     CHECK((miss == std::vector<uint32_t>{50}));
+    CHECK(tr.commit_wave(0, wid));
     CHECK(!tr.is_cached(0, 20));
     CHECK((tr.lru_order_mru_to_lru(0) == std::vector<uint32_t>{50, 10, 40, 30}));
 
     // 10x capacity churn on unpinned tokens (80+ unique tokens through 8-slot cache):
-    // pinned tokens 0..3 MUST survive 100% untouched!
+    // pinned tokens 0..3 start non-resident so wave step 0 MUST emit them as misses;
+    // once committed, they survive 100% untouched as resident pinned hits!
     for (uint32_t step = 0; step < 80; ++step) {
         const uint32_t a = 1000u + step * 2u;
         const uint32_t b = 1001u + step * 2u;
-        CHECK(tr.plan_wave_union_delta(0, {{0, 1, a}, {2, 3, b}}, u, miss, slots, masks));
-        CHECK((miss == std::vector<uint32_t>{a, b}));
+        CHECK(tr.plan_wave_union_delta(0, {{0, 1, a}, {2, 3, b}}, u, miss, slots, masks, nullptr, &wid));
+        if (step == 0u) {
+            CHECK((miss == std::vector<uint32_t>{0, 1, 2, 3, a, b}));
+        } else {
+            CHECK((miss == std::vector<uint32_t>{a, b}));
+        }
+        CHECK(tr.commit_wave(0, wid));
         for (uint32_t s = 0; s < 4; ++s) {
-            CHECK(tr.is_cached(0, s) && tr.is_pinned(0, s));
+            CHECK(tr.is_cached(0, s) && tr.is_pinned(0, s) && tr.is_resident(0, s));
         }
         CHECK(tr.validate_invariants(0));
     }
@@ -491,6 +518,7 @@ void test_wave_bitmask_zero_leakage() {
         }
         std::unordered_set<int32_t> seen_slots(slots.begin(), slots.end());
         CHECK(seen_slots.size() == u.size());
+        CHECK(tr.commit_wave(0, stats.wave_id));
         CHECK(tr.validate_invariants(0));
     }
 
@@ -510,10 +538,12 @@ void test_wave_bitmask_zero_leakage() {
         std::vector<uint32_t> u, miss;
         std::vector<int32_t> slots;
         std::vector<uint64_t> masks;
-        CHECK(tr.plan_wave_union_delta(0, lists64, u, miss, slots, masks));
+        uint64_t wid = 0ULL;
+        CHECK(tr.plan_wave_union_delta(0, lists64, u, miss, slots, masks, nullptr, &wid));
         CHECK(u.size() == 2ULL);
         CHECK(u[0] == 42u && masks[0] == ((uint64_t{1} << 0) | (uint64_t{1} << 63)));
         CHECK(u[1] == 99u && masks[1] == (uint64_t{1} << 63));
+        CHECK(tr.commit_wave(0, wid));
 
         std::vector<std::vector<uint32_t>> lists65(65);
         CHECK(!tr.plan_wave_union_delta(0, lists65, u, miss, slots, masks));
@@ -610,7 +640,13 @@ void test_wave_overlap_miss_elimination() {
 
             WaveDeltaStats stats{};
             CHECK(tr.plan_wave_union_delta(0, lists, u, miss, slots, masks, &stats));
-            CHECK(stats.pinned_hit_count == 4ULL);
+            if (w == 0) {
+                CHECK(stats.pinned_hit_count == 0ULL);
+                CHECK(stats.reserved_miss_count == 4ULL);
+            } else {
+                CHECK(stats.pinned_hit_count == 4ULL);
+            }
+            CHECK(tr.commit_wave(0, stats.wave_id));
             CHECK(tr.is_cached(0, ghost_needle) && tr.is_pinned(0, ghost_needle));
             if (w >= 2) {
                 sum_hit_rate += stats.miss_elimination_vs_union;
@@ -705,6 +741,329 @@ void test_workstation_budgets() {
     CHECK(!overflow.valid);
 }
 
+// ----------------------------------------------------------------------------
+// Regression 1 (P0-1): Pinned non-resident tokens emit misses until commit_wave()
+// ----------------------------------------------------------------------------
+void test_regression_pinned_resident_flag() {
+    std::printf("== Regression 1 (P0-1): Pinned Non-Resident Must Miss Until Commit ==\n");
+    HotKvLruConfig cfg{};
+    cfg.num_layers           = 1;
+    cfg.slots_per_layer      = 16;
+    cfg.max_pinned_per_layer = 8;
+    HotKvLruTracker tr(cfg);
+    CHECK(tr.is_initialized());
+
+    int32_t pinned_slot[4] = {-1, -1, -1, -1};
+    for (uint32_t s = 0; s < 4; ++s) {
+        CHECK(tr.pin_token(0, s, &pinned_slot[s]));
+        CHECK(tr.is_cached(0, s));
+        CHECK(tr.is_pinned(0, s));
+        CHECK(!tr.is_resident(0, s));
+    }
+    CHECK(tr.resident_count(0) == 0ULL);
+
+    // Wave 0 requests sinks 0..3 plus unpinned token 10:
+    // ALL 4 sinks MUST appear in out_miss_tokens keeping their reserved slot IDs!
+    std::vector<uint32_t> u, miss;
+    std::vector<int32_t> slots;
+    std::vector<uint64_t> masks;
+    WaveDeltaStats st0{};
+    CHECK(tr.plan_wave_union_delta(0, {{0, 1, 2, 3, 10}}, u, miss, slots, masks, &st0));
+    CHECK(st0.wave_id != 0ULL);
+    CHECK(st0.hit_count == 0ULL);
+    CHECK(st0.pinned_hit_count == 0ULL);
+    CHECK(st0.reserved_miss_count == 4ULL);
+    CHECK(st0.miss_count == 5ULL);
+    CHECK((miss == std::vector<uint32_t>{0, 1, 2, 3, 10}));
+    for (uint32_t s = 0; s < 4; ++s) {
+        CHECK(slots[s] == pinned_slot[s]);
+        CHECK(!tr.is_resident(0, s));
+    }
+
+    // Commit wave 0 -> sinks 0..3 and token 10 become resident!
+    CHECK(tr.commit_wave(0, st0.wave_id));
+    CHECK(tr.resident_count(0) == 5ULL);
+    for (uint32_t s = 0; s < 4; ++s) {
+        CHECK(tr.is_resident(0, s));
+    }
+
+    // Wave 1 requests the same tokens -> ALL 5 MUST now be resident hits!
+    WaveDeltaStats st1{};
+    CHECK(tr.plan_wave_union_delta(0, {{0, 1, 2, 3, 10}}, u, miss, slots, masks, &st1));
+    CHECK(miss.empty());
+    CHECK(st1.hit_count == 5ULL);
+    CHECK(st1.pinned_hit_count == 4ULL);
+    CHECK(st1.reserved_miss_count == 0ULL);
+    CHECK(tr.commit_wave(0, st1.wave_id));
+    CHECK(tr.validate_invariants(0));
+}
+
+// ----------------------------------------------------------------------------
+// Regression 2 (P0-2): invalidate_from / rollback incl. pinned & in-flight waves
+// ----------------------------------------------------------------------------
+void test_regression_invalidate_from_and_rollback() {
+    std::printf("== Regression 2 (P0-2): invalidate_from / Rollback (incl. Pinned & In-Flight) ==\n");
+    LazyChunkedKvPoolConfig pcfg{};
+    pcfg.num_layers           = 2;
+    pcfg.chunk_tokens         = 4096;
+    pcfg.row_bytes            = 240;
+    pcfg.cacheline_align_rows = true;
+    pcfg.max_seq_tokens       = 8192;
+    pcfg.max_total_bytes      = 16ULL * kLazyKvMiB;
+    pcfg.use_thp_hint         = false;
+    LazyChunkedKvPool pool(pcfg);
+    CHECK(pool.is_initialized());
+
+    HotKvLruConfig tcfg{};
+    tcfg.num_layers           = 2;
+    tcfg.slots_per_layer      = 16;
+    tcfg.max_pinned_per_layer = 8;
+    HotKvLruTracker tr(tcfg);
+    CHECK(tr.is_initialized());
+
+    // Populate pool at 100, 4989, 4990, 5000, 5010 across both layers.
+    for (int l = 0; l < 2; ++l) {
+        for (uint32_t pos : {100u, 4989u, 4990u, 5000u, 5010u}) {
+            auto row = make_row_pattern(l, pos, 240);
+            CHECK(pool.write_row(l, pos, row.data()));
+        }
+        CHECK(tr.pin_token(l, 100u));
+        CHECK(tr.pin_token(l, 5010u));
+    }
+
+    std::vector<uint32_t> u, miss;
+    std::vector<int32_t> slots;
+    std::vector<uint64_t> masks;
+    WaveDeltaStats st{};
+    for (int l = 0; l < 2; ++l) {
+        CHECK(tr.plan_wave_union_delta(l, {{100u, 4989u, 4990u, 5000u, 5010u}}, u, miss, slots, masks, &st));
+        CHECK(tr.commit_wave(l, st.wave_id));
+        CHECK(tr.is_resident(l, 5000u) && tr.is_resident(l, 5010u) && tr.is_pinned(l, 5010u));
+    }
+
+    // Invalidate layer 0 from 4990 -> removes 4990, 5000, AND pinned 5010; layer 1 untouched!
+    CHECK(tr.invalidate_from(0, 4990u) == 3ULL);
+    CHECK(tr.is_resident(0, 100u) && tr.is_pinned(0, 100u));
+    CHECK(tr.is_resident(0, 4989u));
+    CHECK(!tr.is_cached(0, 4990u) && !tr.is_cached(0, 5000u) && !tr.is_cached(0, 5010u));
+    CHECK(!tr.is_pinned(0, 5010u));
+    CHECK(tr.pinned_count(0) == 1ULL);
+    CHECK(tr.is_resident(1, 5000u) && tr.is_pinned(1, 5010u));
+    CHECK(tr.validate_invariants(0) && tr.validate_invariants(1));
+
+    // Invalidate all layers from 4990 -> clears layer 1's >= 4990 including pinned 5010!
+    CHECK(tr.invalidate_all_layers_from(4990u) == 3ULL);
+    CHECK(!tr.is_cached(1, 5000u) && !tr.is_pinned(1, 5010u));
+    CHECK(tr.pinned_count(1) == 1ULL);
+
+    // Re-cache 5000 on layer 0, then do paired rollback_kv_pool_and_tracker -> rewrite 5000 -> MUST MISS!
+    CHECK(tr.plan_wave_union_delta(0, {{5000u}}, u, miss, slots, masks, &st));
+    CHECK((miss == std::vector<uint32_t>{5000u}));
+    CHECK(tr.commit_wave(0, st.wave_id));
+    CHECK(tr.is_resident(0, 5000u));
+
+    (void)rollback_kv_pool_and_tracker(pool, tr, 4990u);
+    CHECK(pool.active_seq_len(0) == 4990ULL && pool.active_seq_len(1) == 4990ULL);
+    CHECK(!tr.is_cached(0, 5000u));
+
+    auto rewritten = make_row_pattern(0, 5000u, 240);
+    CHECK(pool.write_row(0, 5000u, rewritten.data()));
+    CHECK(tr.plan_wave_union_delta(0, {{5000u}}, u, miss, slots, masks, &st));
+    CHECK((miss == std::vector<uint32_t>{5000u})); // MUST be a miss after rollback + rewrite!
+    const int32_t old_inflight_slot = slots[0];
+    CHECK(tr.validate_invariants(0));
+
+    // Invalidate 5000 WHILE wave `st.wave_id` is still in-flight:
+    // quarantined slot MUST NOT be reused, new wave MUST miss on a different slot,
+    // and committing the stale wave MUST return false and reclaim the quarantined slot!
+    CHECK(tr.invalidate_from(0, 5000u) == 1ULL);
+    CHECK(tr.quarantined_count(0) == 1ULL);
+    CHECK(!tr.is_cached(0, 5000u));
+    CHECK(tr.validate_invariants(0));
+
+    WaveDeltaStats st_new{};
+    CHECK(tr.plan_wave_union_delta(0, {{5000u}}, u, miss, slots, masks, &st_new));
+    CHECK((miss == std::vector<uint32_t>{5000u}));
+    CHECK(slots[0] != old_inflight_slot);
+    CHECK(!tr.commit_wave(0, st.wave_id)); // stale wave rejected, refs released & quarantined reclaimed
+    CHECK(tr.quarantined_count(0) == 0ULL);
+    CHECK(tr.commit_wave(0, st_new.wave_id));
+    CHECK(tr.is_resident(0, 5000u));
+    CHECK(tr.validate_invariants(0) && tr.validate_invariants(1));
+}
+
+// ----------------------------------------------------------------------------
+// Regression 3 (P1-1): In-flight wave protection & abort_wave() cleanliness
+// ----------------------------------------------------------------------------
+void test_regression_inflight_protection_and_abort() {
+    std::printf("== Regression 3 (P1-1): In-Flight Wave Protection & abort_wave() ==\n");
+    HotKvLruConfig cfg{};
+    cfg.num_layers           = 1;
+    cfg.slots_per_layer      = 8;
+    cfg.max_pinned_per_layer = 4;
+    HotKvLruTracker tr(cfg);
+    CHECK(tr.is_initialized());
+
+    std::vector<uint32_t> u, miss;
+    std::vector<int32_t> slots;
+    std::vector<uint64_t> masks;
+    WaveDeltaStats st0{};
+    CHECK(tr.plan_wave_union_delta(0, {{1, 2}}, u, miss, slots, masks, &st0));
+    CHECK(tr.commit_wave(0, st0.wave_id));
+    CHECK(tr.is_resident(0, 1) && tr.is_resident(0, 2));
+
+    // Wave n keeps {1, 2} (resident hits) + {3, 4, 5, 6} (new misses) in-flight (6 slots locked).
+    WaveDeltaStats stn{};
+    CHECK(tr.plan_wave_union_delta(0, {{1, 2, 3, 4, 5, 6}}, u, miss, slots, masks, &stn));
+    CHECK((miss == std::vector<uint32_t>{3, 4, 5, 6}));
+    CHECK(tr.in_flight_wave_count(0) == 1ULL);
+    for (int32_t s : slots) {
+        CHECK(tr.slot_in_flight_refs(0, s) == 1u);
+    }
+
+    // pin_token consumes the 2 remaining free slots, then MUST refuse pinning a 3rd
+    // because ALL 6 other slots have in_flight_refs > 0!
+    CHECK(tr.pin_token(0, 10));
+    CHECK(tr.pin_token(0, 11));
+    CHECK(!tr.pin_token(0, 12)); // zero eviction of wave n's in-flight slots!
+    CHECK(tr.total_evictions(0) == 0ULL);
+
+    // Subsequent wave n+1 requesting new token 20 MUST fail cleanly (cannot evict wave n or pins).
+    WaveDeltaStats st_fail{};
+    CHECK(!tr.plan_wave_union_delta(0, {{20}}, u, miss, slots, masks, &st_fail));
+    CHECK(tr.total_evictions(0) == 0ULL);
+    CHECK(tr.in_flight_wave_count(0) == 1ULL);
+    CHECK(tr.validate_invariants(0));
+
+    // Abort wave n:
+    //  - already-resident {1, 2} stay resident!
+    //  - unpinned non-resident misses {3, 4, 5, 6} are released (NEVER false hits!).
+    CHECK(tr.abort_wave(0, stn.wave_id));
+    CHECK(!tr.abort_wave(0, stn.wave_id));  // double-abort rejected
+    CHECK(!tr.commit_wave(0, stn.wave_id)); // commit after abort rejected
+    CHECK(tr.in_flight_wave_count(0) == 0ULL);
+    CHECK(tr.is_resident(0, 1) && tr.is_resident(0, 2));
+    for (uint32_t tok : {3u, 4u, 5u, 6u}) {
+        CHECK(!tr.is_cached(0, tok));
+        CHECK(!tr.is_resident(0, tok));
+    }
+
+    // Pin 10 is still un-uploaded (resident == false); planning + aborting it MUST keep it non-resident.
+    WaveDeltaStats stp{};
+    CHECK(tr.plan_wave_union_delta(0, {{10, 3, 4}}, u, miss, slots, masks, &stp));
+    CHECK((miss == std::vector<uint32_t>{3, 4, 10})); // 3 & 4 missed again; pinned 10 still misses!
+    CHECK(tr.abort_wave(0, stp.wave_id));
+    CHECK(tr.is_cached(0, 10) && tr.is_pinned(0, 10) && !tr.is_resident(0, 10));
+    CHECK(!tr.is_cached(0, 3) && !tr.is_cached(0, 4));
+
+    // Test two overlapping in-flight waves sharing miss token 40:
+    // wave A + wave B both request 40; abort A -> 40 stays non-resident for B; commit B -> 40 resident!
+    WaveDeltaStats stA{}, stB{};
+    CHECK(tr.plan_wave_union_delta(0, {{40}}, u, miss, slots, masks, &stA));
+    const int32_t slot40 = slots[0];
+    CHECK(tr.plan_wave_union_delta(0, {{40}}, u, miss, slots, masks, &stB));
+    CHECK(slots[0] == slot40);
+    CHECK((miss == std::vector<uint32_t>{40})); // still non-resident until committed!
+    CHECK(tr.slot_in_flight_refs(0, slot40) == 2u);
+    CHECK(tr.abort_wave(0, stA.wave_id));
+    CHECK(tr.slot_in_flight_refs(0, slot40) == 1u);
+    CHECK(tr.is_cached(0, 40) && !tr.is_resident(0, 40));
+    CHECK(tr.commit_wave(0, stB.wave_id));
+    CHECK(tr.slot_in_flight_refs(0, slot40) == 0u);
+    CHECK(tr.is_resident(0, 40));
+    CHECK(tr.validate_invariants(0));
+
+    // Verify wave n+1 cannot evict wave n when idle slots exist: uses ONLY idle slots.
+    WaveDeltaStats st_hold{};
+    CHECK(tr.plan_wave_union_delta(0, {{1, 2, 40}}, u, miss, slots, masks, &st_hold));
+    WaveDeltaStats st_ok{};
+    CHECK(tr.plan_wave_union_delta(0, {{50, 51, 52}}, u, miss, slots, masks, &st_ok)); // 3 free slots left
+    CHECK(tr.total_evictions(0) == 0ULL);
+    WaveDeltaStats st_over{};
+    CHECK(!tr.plan_wave_union_delta(0, {{60}}, u, miss, slots, masks, &st_over)); // 0 idle/evictable slots left
+    CHECK(tr.commit_wave(0, st_ok.wave_id));
+    CHECK(tr.commit_wave(0, st_hold.wave_id));
+    CHECK(tr.validate_invariants(0));
+}
+
+// ----------------------------------------------------------------------------
+// Regression 4 (P1-2 & P2): Per-layer validity, commit_rows, strict gather, SIZE_MAX C
+// ----------------------------------------------------------------------------
+void test_regression_per_layer_commit_and_strict_gather() {
+    std::printf("== Regression 4 (P1-2 & P2): Per-Layer Validity, commit_rows & Strict Gather ==\n");
+    constexpr size_t kChunkToks = 64;
+    constexpr size_t kRowBytes  = 240;
+    constexpr size_t kStride    = 256;
+
+    LazyChunkedKvPoolConfig cfg{};
+    cfg.num_layers           = 2;
+    cfg.chunk_tokens         = kChunkToks;
+    cfg.row_bytes            = kRowBytes;
+    cfg.cacheline_align_rows = true;
+    cfg.max_seq_tokens       = 256;
+    cfg.max_total_bytes      = 4ULL * kLazyKvMiB;
+    cfg.use_thp_hint         = false;
+
+    LazyChunkedKvPool pool(cfg);
+    CHECK(pool.is_initialized());
+    CHECK(pool.active_seq_len(0) == 0ULL);
+    CHECK(pool.active_seq_len(1) == 0ULL);
+
+    // Bulk write rows 0..31 on layer 0 via row_ptr_mut + commit_rows(0, 0, 32).
+    CHECK(pool.ensure_chunk(0, 0));
+    CHECK(pool.ensure_chunk(1, 0)); // allocated on layer 1, but NOT committed!
+    for (uint32_t p = 0; p < 32u; ++p) {
+        uint8_t* dst = pool.row_ptr_mut(0, p);
+        CHECK(dst != nullptr);
+        auto row = make_row_pattern(0, p, kRowBytes);
+        std::memcpy(dst, row.data(), kRowBytes);
+        std::memset(dst + kRowBytes, 0, kStride - kRowBytes);
+    }
+    CHECK(pool.commit_rows(0, 0, 32));
+    CHECK(pool.active_seq_len(0) == 32ULL);
+    CHECK(pool.active_seq_len(1) == 0ULL);
+    CHECK(pool.active_seq_len() == 0ULL); // conservative min across all layers
+
+    // Unallocated chunk & overflow checks in commit_rows().
+    CHECK(!pool.commit_rows(0, kChunkToks, 4));
+    CHECK(!pool.commit_rows(0, SIZE_MAX - 1ULL, 4));
+    CHECK(!pool.commit_rows(5, 0, 1));
+    CHECK(pool.active_seq_len(0) == 32ULL);
+
+    // Layer 0 gather succeeds with bit-exact output (also exercises micro_chunks_C = SIZE_MAX!).
+    std::vector<uint8_t> staging(32 * kStride, 0xEE);
+    std::vector<uint32_t> unique_idx;
+    GatherChunkStats stats{};
+    CHECK(pool.gather_layer_chunked(
+        0, {31u, 0u, 15u, 15u}, staging.data(), 32, unique_idx, &stats, SIZE_MAX, true));
+    CHECK((unique_idx == std::vector<uint32_t>{0u, 15u, 31u}));
+    CHECK(stats.micro_chunks_used == 3ULL);
+    CHECK(stats.oob_or_missing_count == 0ULL);
+    for (size_t i = 0; i < unique_idx.size(); ++i) {
+        auto expect = make_row_pattern(0, unique_idx[i], kRowBytes);
+        CHECK(std::memcmp(staging.data() + i * kStride, expect.data(), kRowBytes) == 0);
+    }
+
+    // Layer 1 gather at the SAME pos MUST FAIL (false) even though chunk 0 is allocated on layer 1!
+    CHECK(!pool.gather_layer_chunked(1, {0u}, staging.data(), 32, unique_idx, &stats));
+    CHECK(unique_idx.empty());
+    CHECK(stats.oob_or_missing_count == 1ULL);
+
+    // Missing / OOB index in layer 0 gather MUST return false (no silent compaction!).
+    CHECK(!pool.gather_layer_chunked(0, {0u, 32u}, staging.data(), 32, unique_idx, &stats));
+    CHECK(unique_idx.empty());
+    CHECK(stats.oob_or_missing_count == 1ULL);
+    CHECK(!pool.gather_layer_chunked(0, {0u, 999999u}, staging.data(), 32, unique_idx, &stats));
+    CHECK(unique_idx.empty());
+    CHECK(stats.oob_or_missing_count == 1ULL);
+
+    // release_unused_chunks() respects per-layer active_seq_len_per_layer_!
+    CHECK(pool.release_unused_chunks() == 1ULL); // releases layer 1's unused chunk 0, keeps layer 0's!
+    CHECK(pool.has_chunk(0, 0) && !pool.has_chunk(1, 0));
+    CHECK(pool.release_all_chunks() == 1ULL);
+    CHECK(pool.allocated_bytes() == 0ULL);
+}
+
 } // namespace
 
 int main() {
@@ -715,6 +1074,10 @@ int main() {
     test_wave_bitmask_zero_leakage();
     test_wave_overlap_miss_elimination();
     test_workstation_budgets();
+    test_regression_pinned_resident_flag();
+    test_regression_invalidate_from_and_rollback();
+    test_regression_inflight_protection_and_abort();
+    test_regression_per_layer_commit_and_strict_gather();
 
     std::printf("\nSUMMARY: passed=%d failed=%d\n", g_checks_passed, g_checks_failed);
     return (g_checks_failed == 0) ? 0 : 1;

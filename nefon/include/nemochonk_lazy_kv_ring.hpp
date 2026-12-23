@@ -95,6 +95,7 @@ inline constexpr size_t   kLazyKvSeqTier10M               = 10ULL * 1048576ULL; 
 inline constexpr size_t   kLazyKvDefaultStagingChunks     = 4ULL;               // C = 4 micro-chunks
 inline constexpr size_t   kLazyKvStagingRingHalfBytes     = 32ULL * kLazyKvMiB; // 32 MiB half-ring
 inline constexpr size_t   kLazyKvStagingRingTotalBytes    = 2ULL * kLazyKvStagingRingHalfBytes; // 64 MiB
+inline constexpr size_t   kLazyKvDefaultMaxTotalBytes     = 24ULL * kLazyKvGiB; // Workstation-safe default cap
 
 inline constexpr size_t   kLazyKvHotSlots8K               = 8192ULL;
 inline constexpr size_t   kLazyKvHotSlots32K              = 32768ULL;
@@ -316,7 +317,7 @@ struct LazyChunkedKvPoolConfig {
     size_t row_stride_bytes      = 0; // 0 -> auto (row_bytes, or 64 B aligned if flag set)
     bool   cacheline_align_rows  = true;
     size_t max_seq_tokens        = kLazyKvSeqTier8M;
-    size_t max_total_bytes       = 0; // 0 -> derive full max_seq_tokens ceiling
+    size_t max_total_bytes       = kLazyKvDefaultMaxTotalBytes; // Must be > 0 (workstation-safe 24 GiB default)
     bool   use_thp_hint          = true;
     size_t thp_min_chunk_bytes   = kLazyKvThpAlignBytes; // >= 2 MiB gets 2 MiB align + MADV_HUGEPAGE
 };
@@ -331,6 +332,22 @@ struct GatherChunkStats {
     size_t copy_stride_bytes    = 0;
 };
 
+// Thread-safety / external-locking contract:
+//   LazyChunkedKvPool is NOT internally synchronized. Callers MUST coordinate
+//   access with an external reader/writer lock (or single-threaded ownership):
+//     - Exclusive lock required for init(), ensure_chunk(), ensure_capacity_for_pos(),
+//       write_row(), row_ptr_mut(), commit_rows(), truncate_and_shrink(),
+//       release_unused_chunks(), and release_all_chunks().
+//     - Shared/read lock is sufficient for concurrent gather_layer_chunked(),
+//       row_ptr(), read_row(), chunk_data(), has_chunk(), and active_seq_len().
+//     - NEVER run truncate_and_shrink()/release_*() concurrently with
+//       gather_layer_chunked()/row_ptr()/read_row() without external locking!
+//
+// Rollback pairing contract:
+//   When rolling back via truncate_and_shrink(new_seq_len), callers MUST also
+//   invalidate HotKvLruTracker entries >= new_seq_len on all layers (including
+//   pinned entries) via HotKvLruTracker::invalidate_all_layers_from(...) — or
+//   call rollback_kv_pool_and_tracker(pool, tracker, new_seq_len).
 class LazyChunkedKvPool {
 public:
     LazyChunkedKvPool() = default;
@@ -360,7 +377,7 @@ public:
         chunk_bytes_per_layer_ = 0;
         max_chunks_ = 0;
         max_total_bytes_ = 0;
-        active_seq_len_ = 0;
+        active_seq_len_per_layer_.clear();
         allocated_slab_count_ = 0;
         allocated_bytes_ = 0;
         mapped_bytes_ = 0;
@@ -371,7 +388,8 @@ public:
         layer_chunk_refcount_.clear();
 
         if (cfg.num_layers <= 0 || cfg.chunk_tokens == 0ULL ||
-            cfg.row_bytes == 0ULL || cfg.max_seq_tokens == 0ULL) {
+            cfg.row_bytes == 0ULL || cfg.max_seq_tokens == 0ULL ||
+            cfg.max_total_bytes == 0ULL) {
             return false;
         }
 
@@ -402,20 +420,13 @@ public:
             return false;
         }
 
-        size_t cap_bytes = cfg.max_total_bytes;
-        if (cap_bytes == 0ULL) {
-            if (lazy_kv_mul_overflow(table_slots, chunk_bytes, &cap_bytes)) {
-                return false;
-            }
-        }
-
         cfg_                   = cfg;
         cfg_.row_stride_bytes  = stride;
-        cfg_.max_total_bytes   = cap_bytes;
         row_stride_bytes_      = stride;
         chunk_bytes_per_layer_ = chunk_bytes;
         max_chunks_            = max_chunks;
-        max_total_bytes_       = cap_bytes;
+        max_total_bytes_       = cfg.max_total_bytes;
+        active_seq_len_per_layer_.assign(static_cast<size_t>(cfg.num_layers), 0ULL);
         slabs_.resize(table_slots);
         layer_chunk_refcount_.assign(max_chunks, 0u);
         initialized_           = true;
@@ -446,7 +457,19 @@ public:
     size_t peak_allocated_bytes() const noexcept { return peak_allocated_bytes_; }
     size_t thp_advised_chunks() const noexcept { return thp_advised_chunks_; }
     size_t cap_rejections() const noexcept { return cap_rejections_; }
-    size_t active_seq_len() const noexcept { return active_seq_len_; }
+    size_t active_seq_len(size_t layer) const noexcept {
+        if (!initialized_ || layer >= active_seq_len_per_layer_.size()) return 0ULL;
+        return active_seq_len_per_layer_[layer];
+    }
+    // Conservative sequence length valid across ALL layers (minimum per-layer committed length).
+    size_t active_seq_len() const noexcept {
+        if (!initialized_ || active_seq_len_per_layer_.empty()) return 0ULL;
+        size_t min_len = active_seq_len_per_layer_[0];
+        for (size_t l = 1ULL; l < active_seq_len_per_layer_.size(); ++l) {
+            min_len = std::min(min_len, active_seq_len_per_layer_[l]);
+        }
+        return min_len;
+    }
 
     bool has_chunk(int layer, size_t chunk_id) const noexcept {
         if (!valid_layer_chunk(layer, chunk_id)) return false;
@@ -549,8 +572,36 @@ public:
         if (nbytes < row_stride_bytes_) {
             std::memset(dst + nbytes, 0, row_stride_bytes_ - nbytes);
         }
-        if (pos + 1ULL > active_seq_len_) {
-            active_seq_len_ = pos + 1ULL;
+        size_t& layer_len = active_seq_len_per_layer_[static_cast<size_t>(layer)];
+        if (pos + 1ULL > layer_len) {
+            layer_len = pos + 1ULL;
+        }
+        return true;
+    }
+
+    // Commits a range [begin_pos, begin_pos + count) written via row_ptr_mut() on one layer,
+    // verifying all spanned chunks are allocated before advancing active_seq_len_per_layer_[layer].
+    bool commit_rows(size_t layer, size_t begin_pos, size_t count) noexcept {
+        if (!initialized_ || layer >= static_cast<size_t>(cfg_.num_layers)) {
+            return false;
+        }
+        if (count == 0ULL) {
+            return begin_pos <= cfg_.max_seq_tokens;
+        }
+        size_t end_pos = 0ULL;
+        if (lazy_kv_add_overflow(begin_pos, count, &end_pos) || end_pos > cfg_.max_seq_tokens) {
+            return false;
+        }
+        const size_t first_chunk = begin_pos / cfg_.chunk_tokens;
+        const size_t last_chunk  = (end_pos - 1ULL) / cfg_.chunk_tokens;
+        for (size_t c = first_chunk; c <= last_chunk; ++c) {
+            if (slabs_[slab_index(static_cast<int>(layer), c)].data == nullptr) {
+                return false;
+            }
+        }
+        size_t& layer_len = active_seq_len_per_layer_[layer];
+        if (end_pos > layer_len) {
+            layer_len = end_pos;
         }
         return true;
     }
@@ -582,8 +633,10 @@ public:
         return true;
     }
 
-    // Rewinds active sequence length to new_seq_len and immediately returns all
+    // Rewinds per-layer active sequence lengths to <= new_seq_len and immediately returns all
     // chunks with chunk_id >= ceil(new_seq_len / chunk_tokens) back to the OS.
+    // Callers MUST pair this with HotKvLruTracker::invalidate_all_layers_from(...) and hold
+    // an exclusive external lock (never run concurrently with gather_layer_chunked()).
     size_t truncate_and_shrink(size_t new_seq_len) {
         if (!initialized_) return 0ULL;
         const size_t clamped_len = std::min(new_seq_len, cfg_.max_seq_tokens);
@@ -599,14 +652,29 @@ public:
                 }
             }
         }
-        if (clamped_len < active_seq_len_) {
-            active_seq_len_ = clamped_len;
+        for (size_t l = 0ULL; l < active_seq_len_per_layer_.size(); ++l) {
+            if (clamped_len < active_seq_len_per_layer_[l]) {
+                active_seq_len_per_layer_[l] = clamped_len;
+            }
         }
         return released;
     }
 
     size_t release_unused_chunks() {
-        return truncate_and_shrink(active_seq_len_);
+        if (!initialized_) return 0ULL;
+        size_t released = 0ULL;
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            const size_t layer_len = active_seq_len_per_layer_[static_cast<size_t>(l)];
+            const size_t keep_chunks = (layer_len == 0ULL)
+                ? 0ULL
+                : ((layer_len - 1ULL) / cfg_.chunk_tokens + 1ULL);
+            for (size_t c = keep_chunks; c < max_chunks_; ++c) {
+                if (release_slab(l, c)) {
+                    ++released;
+                }
+            }
+        }
+        return released;
     }
 
     size_t release_all_chunks() {
@@ -616,8 +684,10 @@ public:
     // Layer-by-layer C=4 staging-ring gather:
     //   1. Sorts and deduplicates requested indices for ONE layer (keeps 1 layer's
     //      2 MiB THP pages inside Zen-4's 3,072-entry L2 DTLB!).
-    //   2. Filters out OOB (>= active_seq_len_ or >= max_seq_tokens) and unallocated
-    //      chunk rows cleanly without UB.
+    //   2. Strictly checks EVERY requested index against active_seq_len_per_layer_[layer],
+    //      max_seq_tokens, and chunk allocation. When allow_missing == false (default),
+    //      ANY missing/unwritten/OOB row fails immediately by returning false (never
+    //      silently dropping/compacting rows, which would shift scatter offsets!).
     //   3. Gathers rows in ascending token order into caller-supplied contiguous
     //      staging_buf, partitioned into up to C micro-chunks.
     //   4. Invokes on_micro_chunk_ready(chunk_idx, ptr, row_count, byte_count) as
@@ -632,7 +702,8 @@ public:
         GatherChunkStats*            out_stats            = nullptr,
         size_t                       micro_chunks_C       = kLazyKvDefaultStagingChunks,
         bool                         copy_aligned_stride  = true,
-        Callback&&                   on_micro_chunk_ready = nullptr) const
+        Callback&&                   on_micro_chunk_ready = nullptr,
+        bool                         allow_missing        = false) const
     {
         out_unique_indices.clear();
         GatherChunkStats stats{};
@@ -649,16 +720,22 @@ public:
             return true;
         }
 
+        const size_t layer_seq_len = active_seq_len_per_layer_[static_cast<size_t>(layer)];
         std::vector<uint32_t> sorted;
         sorted.reserve(indices.size());
         for (uint32_t tok : indices) {
             const size_t pos = static_cast<size_t>(tok);
-            if (pos >= active_seq_len_ || pos >= cfg_.max_seq_tokens ||
+            if (pos >= layer_seq_len || pos >= cfg_.max_seq_tokens ||
                 slabs_[slab_index(layer, pos / cfg_.chunk_tokens)].data == nullptr) {
                 ++stats.oob_or_missing_count;
                 continue;
             }
             sorted.push_back(tok);
+        }
+
+        if (!allow_missing && stats.oob_or_missing_count > 0ULL) {
+            if (out_stats) *out_stats = stats;
+            return false;
         }
 
         std::sort(sorted.begin(), sorted.end());
@@ -691,8 +768,8 @@ public:
             return false;
         }
 
-        const size_t num_c   = std::max<size_t>(1ULL, micro_chunks_C);
-        const size_t per_c   = (unique_count + num_c - 1ULL) / num_c;
+        const size_t num_c   = std::max<size_t>(1ULL, std::min(micro_chunks_C, unique_count));
+        const size_t per_c   = (unique_count - 1ULL) / num_c + 1ULL;
         const size_t chunk_t = cfg_.chunk_tokens;
         const size_t stride  = row_stride_bytes_;
 
@@ -829,24 +906,24 @@ private:
         cfg_                   = other.cfg_;
         row_stride_bytes_      = other.row_stride_bytes_;
         chunk_bytes_per_layer_ = other.chunk_bytes_per_layer_;
-        max_chunks_            = other.max_chunks_;
-        max_total_bytes_       = other.max_total_bytes_;
-        active_seq_len_        = other.active_seq_len_;
-        allocated_slab_count_  = other.allocated_slab_count_;
-        allocated_bytes_       = other.allocated_bytes_;
-        mapped_bytes_          = other.mapped_bytes_;
-        peak_allocated_bytes_  = other.peak_allocated_bytes_;
-        thp_advised_chunks_    = other.thp_advised_chunks_;
-        cap_rejections_        = other.cap_rejections_;
-        slabs_                 = std::move(other.slabs_);
-        layer_chunk_refcount_  = std::move(other.layer_chunk_refcount_);
+        max_chunks_                = other.max_chunks_;
+        max_total_bytes_           = other.max_total_bytes_;
+        active_seq_len_per_layer_  = std::move(other.active_seq_len_per_layer_);
+        allocated_slab_count_      = other.allocated_slab_count_;
+        allocated_bytes_           = other.allocated_bytes_;
+        mapped_bytes_              = other.mapped_bytes_;
+        peak_allocated_bytes_      = other.peak_allocated_bytes_;
+        thp_advised_chunks_        = other.thp_advised_chunks_;
+        cap_rejections_            = other.cap_rejections_;
+        slabs_                     = std::move(other.slabs_);
+        layer_chunk_refcount_      = std::move(other.layer_chunk_refcount_);
 
         other.initialized_           = false;
         other.row_stride_bytes_      = 0;
         other.chunk_bytes_per_layer_ = 0;
         other.max_chunks_            = 0;
         other.max_total_bytes_       = 0;
-        other.active_seq_len_        = 0;
+        other.active_seq_len_per_layer_.clear();
         other.allocated_slab_count_  = 0;
         other.allocated_bytes_       = 0;
         other.mapped_bytes_          = 0;
@@ -863,7 +940,7 @@ private:
     size_t                       chunk_bytes_per_layer_ = 0;
     size_t                       max_chunks_            = 0;
     size_t                       max_total_bytes_       = 0;
-    size_t                       active_seq_len_        = 0;
+    std::vector<size_t>          active_seq_len_per_layer_;
     size_t                       allocated_slab_count_  = 0;
     size_t                       allocated_bytes_       = 0;
     size_t                       mapped_bytes_          = 0;
@@ -886,21 +963,44 @@ struct HotKvLruConfig {
 };
 
 struct WaveDeltaStats {
-    size_t num_verify_slots          = 0;
-    size_t total_requests            = 0; // sum_m |I_m|
-    size_t union_count               = 0; // |U_n|
-    size_t hit_count                 = 0; // |U_n cap C_VRAM|
-    size_t miss_count                = 0; // |Delta_n| = |U_n \ C_VRAM|
-    size_t pinned_hit_count          = 0;
-    size_t free_slots_used           = 0;
-    size_t evicted_count             = 0;
-    size_t pcie_bytes_transferred    = 0;
-    size_t pcie_bytes_saved_vs_union = 0;
-    double hit_rate                  = 0.0; // hit_count / union_count
-    double miss_elimination_vs_union = 0.0; // == hit_rate
-    double miss_elimination_vs_raw   = 0.0; // 1.0 - miss_count / total_requests
+    uint64_t wave_id                   = 0; // 0 for empty waves (no commit/abort required)
+    size_t   num_verify_slots          = 0;
+    size_t   total_requests            = 0; // sum_m |I_m|
+    size_t   union_count               = 0; // |U_n|
+    size_t   hit_count                 = 0; // |U_n cap C_resident|
+    size_t   miss_count                = 0; // |Delta_n| = |U_n \ C_resident|
+    size_t   pinned_hit_count          = 0; // pinned AND resident
+    size_t   reserved_miss_count       = 0; // already slotted (e.g. pinned/in-flight) but resident == false
+    size_t   free_slots_used           = 0;
+    size_t   evicted_count             = 0;
+    size_t   pcie_bytes_transferred    = 0;
+    size_t   pcie_bytes_saved_vs_union = 0;
+    double   hit_rate                  = 0.0; // hit_count / union_count
+    double   miss_elimination_vs_union = 0.0; // == hit_rate
+    double   miss_elimination_vs_raw   = 0.0; // 1.0 - miss_count / total_requests
 };
 
+// Thread-safety / external-locking contract:
+//   HotKvLruTracker is NOT internally synchronized. Callers MUST hold an external
+//   lock when coordinating wave planning, commit/abort, pin/unpin, invalidation,
+//   and lookup operations.
+//
+// In-flight wave & residency contract:
+//   - pin_token() on an uncached token reserves a slot with resident = false.
+//   - plan_wave_union_delta() treats ONLY resident == true slots as hits; every
+//     non-resident slot (including newly pinned or previously aborted entries)
+//     is emitted in out_miss_tokens so the caller uploads it.
+//   - plan_wave_union_delta() increments in_flight_refs on ALL slots used by the
+//     wave (both hits and misses); neither pin_token() nor subsequent waves may
+//     evict any slot with in_flight_refs > 0.
+//   - Call commit_wave(layer, wave_id) after DMA uploads succeed to mark miss
+//     slots resident = true and release in_flight_refs.
+//   - Call abort_wave(layer, wave_id) if DMA uploads fail; in_flight_refs are
+//     released and unpinned non-resident miss slots return to the free list
+//     (pinned non-resident slots remain reserved with resident = false).
+//   - Pair LazyChunkedKvPool::truncate_and_shrink(new_seq_len) with
+//     invalidate_all_layers_from(new_seq_len) (or invalidate_from(layer, pos))
+//     so stale entries — including pinned ones — can never become false hits.
 class HotKvLruTracker {
 public:
     HotKvLruTracker() = default;
@@ -954,6 +1054,28 @@ public:
     size_t free_count(int layer) const noexcept {
         return valid_layer(layer) ? layers_[static_cast<size_t>(layer)].free_slots.size() : 0ULL;
     }
+    size_t quarantined_count(int layer) const noexcept {
+        return valid_layer(layer) ? layers_[static_cast<size_t>(layer)].quarantined_count : 0ULL;
+    }
+    size_t in_flight_wave_count(int layer) const noexcept {
+        return valid_layer(layer) ? layers_[static_cast<size_t>(layer)].in_flight_waves.size() : 0ULL;
+    }
+    size_t resident_count(int layer) const noexcept {
+        if (!valid_layer(layer)) return 0ULL;
+        const LayerState& st = layers_[static_cast<size_t>(layer)];
+        size_t n = 0ULL;
+        for (const auto& kv : st.tok_to_slot) {
+            if (st.slots[static_cast<size_t>(kv.second)].resident) ++n;
+        }
+        return n;
+    }
+    uint32_t slot_in_flight_refs(int layer, int32_t slot) const noexcept {
+        if (!valid_layer(layer) || slot < 0 ||
+            static_cast<size_t>(slot) >= cfg_.slots_per_layer) {
+            return 0u;
+        }
+        return layers_[static_cast<size_t>(layer)].slots[static_cast<size_t>(slot)].in_flight_refs;
+    }
     uint64_t total_hits(int layer) const noexcept {
         return valid_layer(layer) ? layers_[static_cast<size_t>(layer)].total_hits : 0ULL;
     }
@@ -963,9 +1085,18 @@ public:
     uint64_t total_evictions(int layer) const noexcept {
         return valid_layer(layer) ? layers_[static_cast<size_t>(layer)].total_evictions : 0ULL;
     }
+    uint64_t total_invalidations(int layer) const noexcept {
+        return valid_layer(layer) ? layers_[static_cast<size_t>(layer)].total_invalidations : 0ULL;
+    }
 
     bool is_cached(int layer, uint32_t tok_id) const noexcept {
         return lookup_slot(layer, tok_id) >= 0;
+    }
+
+    bool is_resident(int layer, uint32_t tok_id) const noexcept {
+        const int32_t s = lookup_slot(layer, tok_id);
+        if (s < 0) return false;
+        return layers_[static_cast<size_t>(layer)].slots[static_cast<size_t>(s)].resident;
     }
 
     bool is_pinned(int layer, uint32_t tok_id) const noexcept {
@@ -995,6 +1126,9 @@ public:
 
     // Pins a token (e.g., Sink tokens 0..3 or Ghost-Looper Multi-Hop Needles) in VRAM.
     // Enforces hard max_pinned_per_layer cap so unpinned LRU never starves.
+    // Newly pinned tokens are reserved with resident = false (NOT treated as uploaded
+    // until a wave uploads them and commit_wave() succeeds!).
+    // Never evicts any slot with in_flight_refs > 0.
     bool pin_token(int layer, uint32_t tok_id, int32_t* out_slot = nullptr) {
         if (!valid_layer(layer) || tok_id == kLazyKvInvalidToken) {
             return false;
@@ -1006,7 +1140,7 @@ public:
             SlotEntry& e = st.slots[static_cast<size_t>(s)];
             if (e.pinned) {
                 if (out_slot) *out_slot = s;
-                return true; // idempotent
+                return true; // idempotent; preserves existing e.resident
             }
             if (st.pinned_count >= cfg_.max_pinned_per_layer) {
                 return false;
@@ -1027,26 +1161,172 @@ public:
         if (!st.free_slots.empty()) {
             s = st.free_slots.back();
             st.free_slots.pop_back();
-        } else if (st.tail >= 0) {
-            s = st.tail;
+        } else {
+            s = find_evictable_lru(st);
+            if (s < 0) {
+                return false; // all remaining slots are pinned or in-flight
+            }
             unlink_lru(st, s);
             st.tok_to_slot.erase(st.slots[static_cast<size_t>(s)].tok_id);
             --st.unpinned_count;
             ++st.total_evictions;
-        } else {
-            return false; // all slots pinned
         }
 
         SlotEntry& e = st.slots[static_cast<size_t>(s)];
-        e.tok_id       = tok_id;
-        e.prev         = -1;
-        e.next         = -1;
-        e.occupied     = true;
-        e.pinned       = true;
-        e.last_wave_id = 0ULL;
+        e.tok_id         = tok_id;
+        e.prev           = -1;
+        e.next           = -1;
+        e.occupied       = true;
+        e.pinned         = true;
+        e.resident       = false;
+        e.in_flight_refs = 0u;
+        e.last_wave_id   = 0ULL;
+        e.slot_gen      += 1ULL;
         st.tok_to_slot.emplace(tok_id, s);
         ++st.pinned_count;
         if (out_slot) *out_slot = s;
+        return true;
+    }
+
+    // Invalidates and removes EVERY entry on `layer` with tok_id >= from_pos,
+    // INCLUDING pinned entries. Any invalidated slot that still has
+    // in_flight_refs > 0 is detached from tok_to_slot immediately (so future
+    // waves MUST treat tok_id as a miss) and quarantined until the remaining
+    // in-flight waves commit or abort — preventing both stale hits and DMA aliasing.
+    // Returns the number of entries removed from `tok_to_slot`.
+    size_t invalidate_from(size_t layer, uint32_t from_pos) {
+        if (!valid_layer_sz(layer)) {
+            return 0ULL;
+        }
+        LayerState& st = layers_[layer];
+        size_t removed = 0ULL;
+        for (auto it = st.tok_to_slot.begin(); it != st.tok_to_slot.end(); ) {
+            if (it->first < from_pos) {
+                ++it;
+                continue;
+            }
+            const int32_t s = it->second;
+            it = st.tok_to_slot.erase(it);
+            SlotEntry& e = st.slots[static_cast<size_t>(s)];
+            if (e.pinned) {
+                e.pinned = false;
+                --st.pinned_count;
+            } else {
+                unlink_lru(st, s);
+                --st.unpinned_count;
+            }
+            e.tok_id       = kLazyKvInvalidToken;
+            e.occupied     = false;
+            e.resident     = false;
+            e.last_wave_id = 0ULL;
+            e.slot_gen    += 1ULL;
+            if (e.in_flight_refs == 0u) {
+                st.free_slots.push_back(s);
+            } else {
+                ++st.quarantined_count;
+            }
+            ++removed;
+        }
+        st.total_invalidations += removed;
+        return removed;
+    }
+
+    // Invalidates every entry with tok_id >= from_pos across ALL layers (including pinned).
+    // Pair with LazyChunkedKvPool::truncate_and_shrink(from_pos) on rollback.
+    size_t invalidate_all_layers_from(uint32_t from_pos) {
+        if (!initialized_) return 0ULL;
+        size_t total = 0ULL;
+        for (size_t l = 0ULL; l < layers_.size(); ++l) {
+            total += invalidate_from(l, from_pos);
+        }
+        return total;
+    }
+
+    // Commits a previously planned wave after DMA uploads for out_miss_tokens succeed.
+    // Marks the wave's miss slots resident = true (unless invalidated mid-flight),
+    // decrements in_flight_refs on all slots of the wave, and reclaims any slots
+    // quarantined by invalidate_from() once their last in-flight ref drops.
+    // Returns false if wave_id is invalid/unknown or if any slot in the wave was
+    // invalidated while in-flight (in which case refs are still cleanly released).
+    bool commit_wave(size_t layer, uint64_t wave_id) {
+        if (!valid_layer_sz(layer) || wave_id == 0ULL) {
+            return false;
+        }
+        LayerState& st = layers_[layer];
+        const auto it = st.in_flight_waves.find(wave_id);
+        if (it == st.in_flight_waves.end()) {
+            return false;
+        }
+        InFlightWave wave = std::move(it->second);
+        st.in_flight_waves.erase(it);
+
+        bool had_stale = false;
+        for (const WaveSlotRef& ref : wave.miss_slots) {
+            SlotEntry& e = st.slots[static_cast<size_t>(ref.slot)];
+            if (e.occupied && e.slot_gen == ref.slot_gen) {
+                e.resident = true;
+            } else {
+                had_stale = true;
+            }
+        }
+        for (const WaveSlotRef& ref : wave.all_slots) {
+            SlotEntry& e = st.slots[static_cast<size_t>(ref.slot)];
+            if (!e.occupied || e.slot_gen != ref.slot_gen) {
+                had_stale = true;
+            }
+            if (e.in_flight_refs > 0u) {
+                --e.in_flight_refs;
+            }
+            if (!e.occupied && e.in_flight_refs == 0u) {
+                e.slot_gen += 1ULL;
+                --st.quarantined_count;
+                st.free_slots.push_back(ref.slot);
+            }
+        }
+        return !had_stale;
+    }
+
+    // Aborts a previously planned wave (e.g. on DMA failure or rollback).
+    // Decrements in_flight_refs on all wave slots; already-resident slots stay
+    // resident, pinned non-resident slots stay reserved with resident = false,
+    // unpinned non-resident miss slots with no remaining refs return cleanly to
+    // free_slots, and quarantined invalidated slots are reclaimed once refs hit 0.
+    bool abort_wave(size_t layer, uint64_t wave_id) {
+        if (!valid_layer_sz(layer) || wave_id == 0ULL) {
+            return false;
+        }
+        LayerState& st = layers_[layer];
+        const auto it = st.in_flight_waves.find(wave_id);
+        if (it == st.in_flight_waves.end()) {
+            return false;
+        }
+        InFlightWave wave = std::move(it->second);
+        st.in_flight_waves.erase(it);
+
+        for (const WaveSlotRef& ref : wave.all_slots) {
+            SlotEntry& e = st.slots[static_cast<size_t>(ref.slot)];
+            if (e.in_flight_refs > 0u) {
+                --e.in_flight_refs;
+            }
+            if (e.in_flight_refs == 0u) {
+                if (!e.occupied) {
+                    e.slot_gen += 1ULL;
+                    --st.quarantined_count;
+                    st.free_slots.push_back(ref.slot);
+                } else if (e.slot_gen == ref.slot_gen && !e.resident && !e.pinned) {
+                    unlink_lru(st, ref.slot);
+                    st.tok_to_slot.erase(e.tok_id);
+                    --st.unpinned_count;
+                    e.tok_id       = kLazyKvInvalidToken;
+                    e.occupied     = false;
+                    e.pinned       = false;
+                    e.resident     = false;
+                    e.last_wave_id = 0ULL;
+                    e.slot_gen    += 1ULL;
+                    st.free_slots.push_back(ref.slot);
+                }
+            }
+        }
         return true;
     }
 
@@ -1085,15 +1365,19 @@ public:
     // Plans one verify wave on a single DSA layer:
     //   - Computes exact deduplicated U_n = union_{m=0..M-1} I_m (sorted ascending).
     //   - Computes exact 1-bit per-slot membership bitmasks (0 cross-slot leakage!).
-    //   - Separates hits (C_VRAM) vs misses (Delta_n = U_n \ C_VRAM).
-    //   - Promotes all unpinned hits to MRU BEFORE evicting any unpinned LRU slot.
+    //   - Counts ONLY resident == true slots as hits; non-resident reserved slots
+    //     (e.g., freshly pinned tokens) keep their slot ID and are emitted in out_miss_tokens.
+    //   - Increments in_flight_refs on ALL wave slots (hits & misses) and records an
+    //     in-flight wave ID; call commit_wave() on upload success or abort_wave() on failure.
+    //   - Never evicts any pinned slot or any slot with in_flight_refs > 0.
     //   - Fails cleanly (without mutating cache state!) if capacity is oversubscribed.
     //
     // Output contract (all parallel of length U = |U_n|):
     //   out_union_tokens[i]  : unique token ID u_i (sorted ascending)
     //   out_vram_slots[i]    : assigned VRAM slot ID in [0, S)
     //   out_slot_bitmasks[i] : bit m == 1 iff u_i appears in per_slot_topk_lists[m]
-    //   out_miss_tokens      : sorted subset Delta_n = U_n \ C_VRAM
+    //   out_miss_tokens      : sorted subset Delta_n = U_n \ C_resident
+    //   out_wave_id          : optional non-zero wave ID (0 when U == 0); also stored in out_stats->wave_id
     bool plan_wave_union_delta(
         int                                        layer,
         const std::vector<std::vector<uint32_t>>&  per_slot_topk_lists,
@@ -1101,13 +1385,15 @@ public:
         std::vector<uint32_t>&                     out_miss_tokens,
         std::vector<int32_t>&                      out_vram_slots,
         std::vector<uint64_t>&                     out_slot_bitmasks,
-        WaveDeltaStats*                            out_stats = nullptr)
+        WaveDeltaStats*                            out_stats = nullptr,
+        uint64_t*                                  out_wave_id = nullptr)
     {
         out_union_tokens.clear();
         out_miss_tokens.clear();
         out_vram_slots.clear();
         out_slot_bitmasks.clear();
         if (out_stats) *out_stats = {};
+        if (out_wave_id) *out_wave_id = 0ULL;
 
         const size_t M = per_slot_topk_lists.size();
         if (!valid_layer(layer) || M == 0ULL || M > kLazyKvMaxWaveVerifySlots) {
@@ -1171,65 +1457,113 @@ public:
         LayerState& st = layers_[static_cast<size_t>(layer)];
 
         // Pre-flight feasibility check (read-only: zero state mutation on failure!).
-        size_t hit_count        = 0ULL;
-        size_t pinned_hit_count = 0ULL;
+        size_t hit_count           = 0ULL;
+        size_t pinned_hit_count    = 0ULL;
+        size_t reserved_miss_count = 0ULL;
+        size_t new_alloc_needed    = 0ULL;
+        std::vector<int32_t> reused_unpinned_slots;
+        reused_unpinned_slots.reserve(U);
+
         for (size_t i = 0ULL; i < U; ++i) {
             const auto it = st.tok_to_slot.find(out_union_tokens[i]);
             if (it != st.tok_to_slot.end()) {
                 const int32_t s = it->second;
+                const SlotEntry& e = st.slots[static_cast<size_t>(s)];
                 out_vram_slots[i] = s;
-                ++hit_count;
-                if (st.slots[static_cast<size_t>(s)].pinned) {
-                    ++pinned_hit_count;
+                if (e.resident) {
+                    ++hit_count;
+                    if (e.pinned) {
+                        ++pinned_hit_count;
+                    }
+                } else {
+                    ++reserved_miss_count;
                 }
+                if (!e.pinned) {
+                    reused_unpinned_slots.push_back(s);
+                }
+            } else {
+                ++new_alloc_needed;
             }
         }
-        const size_t miss_count         = U - hit_count;
-        const size_t pinned_not_in_wave = st.pinned_count - pinned_hit_count;
-        const size_t capacity_for_wave  = cfg_.slots_per_layer - pinned_not_in_wave;
-        if (U > capacity_for_wave) {
-            out_union_tokens.clear();
-            out_slot_bitmasks.clear();
-            out_vram_slots.clear();
-            return false;
+
+        const size_t miss_count = U - hit_count;
+        const size_t need_evictions = (new_alloc_needed > st.free_slots.size())
+            ? (new_alloc_needed - st.free_slots.size())
+            : 0ULL;
+
+        std::vector<int32_t> victims;
+        if (need_evictions > 0ULL) {
+            std::sort(reused_unpinned_slots.begin(), reused_unpinned_slots.end());
+            victims.reserve(need_evictions);
+            int32_t cur = st.tail;
+            while (cur >= 0 && victims.size() < need_evictions) {
+                const SlotEntry& e = st.slots[static_cast<size_t>(cur)];
+                if (!e.pinned && e.in_flight_refs == 0u &&
+                    !std::binary_search(reused_unpinned_slots.begin(),
+                                        reused_unpinned_slots.end(), cur)) {
+                    victims.push_back(cur);
+                }
+                cur = e.prev;
+            }
+            if (victims.size() < need_evictions) {
+                out_union_tokens.clear();
+                out_slot_bitmasks.clear();
+                out_vram_slots.clear();
+                return false;
+            }
         }
 
-        // Advance wave ID and promote ALL unpinned hits to MRU BEFORE any eviction.
-        const uint64_t wave_id = ++st.wave_seq;
+        // Reserve all output/tracking buffers before mutating cache state.
+        InFlightWave wave{};
+        wave.all_slots.reserve(U);
+        wave.miss_slots.reserve(miss_count);
+        out_miss_tokens.reserve(miss_count);
+
+        // Advance wave ID (skip sentinel 0 on wrap).
+        uint64_t wave_id = ++st.wave_seq;
+        if (wave_id == 0ULL) {
+            wave_id = ++st.wave_seq;
+        }
+
+        // Pin & promote ALL preexisting slots (hits and reserved misses) BEFORE any eviction.
         for (size_t i = 0ULL; i < U; ++i) {
             const int32_t s = out_vram_slots[i];
             if (s < 0) continue;
             SlotEntry& e = st.slots[static_cast<size_t>(s)];
             e.last_wave_id = wave_id;
+            ++e.in_flight_refs;
             if (!e.pinned) {
                 move_to_mru(st, s);
             }
+            wave.all_slots.push_back({s, e.slot_gen});
+            if (!e.resident) {
+                wave.miss_slots.push_back({s, e.slot_gen});
+            }
         }
 
-        // Allocate free slots first, then evict unpinned LRU (guaranteed not in current wave!).
-        out_miss_tokens.reserve(miss_count);
-        size_t free_used = 0ULL;
-        size_t evicted   = 0ULL;
+        // Emit sorted out_miss_tokens and allocate free/evicted slots for unslotted misses.
+        size_t free_used  = 0ULL;
+        size_t evicted    = 0ULL;
+        size_t victim_idx = 0ULL;
         for (size_t i = 0ULL; i < U; ++i) {
-            if (out_vram_slots[i] >= 0) continue;
             const uint32_t tok = out_union_tokens[i];
-            out_miss_tokens.push_back(tok);
+            const int32_t existing_slot = out_vram_slots[i];
+            if (existing_slot >= 0) {
+                if (!st.slots[static_cast<size_t>(existing_slot)].resident) {
+                    out_miss_tokens.push_back(tok);
+                }
+                continue;
+            }
 
+            out_miss_tokens.push_back(tok);
             int32_t s = -1;
             if (!st.free_slots.empty()) {
                 s = st.free_slots.back();
                 st.free_slots.pop_back();
                 ++free_used;
             } else {
-                s = st.tail;
-                if (s < 0) {
-                    return false;
-                }
+                s = victims[victim_idx++];
                 SlotEntry& victim = st.slots[static_cast<size_t>(s)];
-                // Invariant guaranteed by pre-flight check + hit promotion.
-                if (victim.pinned || victim.last_wave_id == wave_id) {
-                    return false;
-                }
                 unlink_lru(st, s);
                 st.tok_to_slot.erase(victim.tok_id);
                 --st.unpinned_count;
@@ -1237,24 +1571,33 @@ public:
             }
 
             SlotEntry& e = st.slots[static_cast<size_t>(s)];
-            e.tok_id       = tok;
-            e.occupied     = true;
-            e.pinned       = false;
-            e.last_wave_id = wave_id;
+            e.tok_id         = tok;
+            e.occupied       = true;
+            e.pinned         = false;
+            e.resident       = false; // Marked true ONLY by commit_wave()!
+            e.in_flight_refs = 1u;
+            e.last_wave_id   = wave_id;
+            e.slot_gen      += 1ULL;
             push_mru(st, s);
             ++st.unpinned_count;
             st.tok_to_slot.emplace(tok, s);
             out_vram_slots[i] = s;
+            wave.all_slots.push_back({s, e.slot_gen});
+            wave.miss_slots.push_back({s, e.slot_gen});
         }
+
+        st.in_flight_waves.emplace(wave_id, std::move(wave));
 
         st.total_hits      += hit_count;
         st.total_misses    += miss_count;
         st.total_evictions += evicted;
 
+        stats.wave_id                   = wave_id;
         stats.union_count               = U;
         stats.hit_count                 = hit_count;
         stats.miss_count                = miss_count;
         stats.pinned_hit_count          = pinned_hit_count;
+        stats.reserved_miss_count       = reserved_miss_count;
         stats.free_slots_used           = free_used;
         stats.evicted_count             = evicted;
         stats.pcie_bytes_transferred    = miss_count * cfg_.row_bytes;
@@ -1263,6 +1606,7 @@ public:
         stats.miss_elimination_vs_union = stats.hit_rate;
         stats.miss_elimination_vs_raw   = 1.0 - (static_cast<double>(miss_count) / static_cast<double>(total_req));
         if (out_stats) *out_stats = stats;
+        if (out_wave_id) *out_wave_id = wave_id;
         return true;
     }
 
@@ -1270,16 +1614,41 @@ public:
     bool validate_invariants(int layer) const noexcept {
         if (!valid_layer(layer)) return false;
         const LayerState& st = layers_[static_cast<size_t>(layer)];
-        if (st.slots.size() != cfg_.slots_per_layer) return false;
+        const size_t S = cfg_.slots_per_layer;
+        if (st.slots.size() != S) return false;
         if (st.pinned_count > cfg_.max_pinned_per_layer) return false;
-        if (st.pinned_count + st.unpinned_count + st.free_slots.size() != cfg_.slots_per_layer) return false;
+        if (st.pinned_count + st.unpinned_count + st.quarantined_count + st.free_slots.size() != S) {
+            return false;
+        }
         if (st.tok_to_slot.size() != st.pinned_count + st.unpinned_count) return false;
 
-        // Check free list
+        std::vector<uint8_t> seen_slot(S, 0u);
+        std::vector<uint32_t> expected_refs(S, 0u);
+
+        // Verify all in-flight wave records and compute expected per-slot refcounts.
+        for (const auto& kv : st.in_flight_waves) {
+            if (kv.first == 0ULL) return false;
+            const InFlightWave& w = kv.second;
+            for (const WaveSlotRef& ref : w.all_slots) {
+                if (ref.slot < 0 || static_cast<size_t>(ref.slot) >= S) return false;
+                ++expected_refs[static_cast<size_t>(ref.slot)];
+            }
+            for (const WaveSlotRef& ref : w.miss_slots) {
+                if (ref.slot < 0 || static_cast<size_t>(ref.slot) >= S) return false;
+            }
+        }
+
+        // Check free list (unique, unoccupied, unpinned, non-resident, zero refs).
         for (int32_t fs : st.free_slots) {
-            if (fs < 0 || static_cast<size_t>(fs) >= cfg_.slots_per_layer) return false;
-            const SlotEntry& e = st.slots[static_cast<size_t>(fs)];
-            if (e.occupied || e.pinned || e.prev != -1 || e.next != -1) return false;
+            if (fs < 0 || static_cast<size_t>(fs) >= S) return false;
+            const size_t idx = static_cast<size_t>(fs);
+            if (seen_slot[idx] != 0u) return false;
+            seen_slot[idx] = 1u;
+            const SlotEntry& e = st.slots[idx];
+            if (e.occupied || e.pinned || e.resident || e.in_flight_refs != 0u ||
+                e.prev != -1 || e.next != -1) {
+                return false;
+            }
         }
 
         // Walk MRU -> LRU
@@ -1287,7 +1656,7 @@ public:
         int32_t cur = st.head;
         int32_t prev = -1;
         while (cur >= 0) {
-            if (static_cast<size_t>(cur) >= cfg_.slots_per_layer) return false;
+            if (static_cast<size_t>(cur) >= S) return false;
             const SlotEntry& e = st.slots[static_cast<size_t>(cur)];
             if (!e.occupied || e.pinned || e.prev != prev) return false;
             const auto it = st.tok_to_slot.find(e.tok_id);
@@ -1295,7 +1664,7 @@ public:
             prev = cur;
             cur = e.next;
             ++walk_fwd;
-            if (walk_fwd > cfg_.slots_per_layer) return false; // cycle guard
+            if (walk_fwd > S) return false; // cycle guard
         }
         if (walk_fwd != st.unpinned_count || prev != st.tail) return false;
 
@@ -1309,7 +1678,7 @@ public:
             next = cur;
             cur = e.prev;
             ++walk_bwd;
-            if (walk_bwd > cfg_.slots_per_layer) return false;
+            if (walk_bwd > S) return false;
         }
         if (walk_bwd != st.unpinned_count || next != st.head) return false;
 
@@ -1317,45 +1686,83 @@ public:
         size_t seen_pinned = 0ULL;
         for (const auto& kv : st.tok_to_slot) {
             if (kv.first == kLazyKvInvalidToken || kv.second < 0 ||
-                static_cast<size_t>(kv.second) >= cfg_.slots_per_layer) {
+                static_cast<size_t>(kv.second) >= S) {
                 return false;
             }
-            const SlotEntry& e = st.slots[static_cast<size_t>(kv.second)];
+            const size_t idx = static_cast<size_t>(kv.second);
+            if (seen_slot[idx] != 0u) return false;
+            seen_slot[idx] = 1u;
+            const SlotEntry& e = st.slots[idx];
             if (!e.occupied || e.tok_id != kv.first) return false;
             if (e.pinned) {
                 if (e.prev != -1 || e.next != -1) return false;
                 ++seen_pinned;
             }
         }
-        return seen_pinned == st.pinned_count;
+        if (seen_pinned != st.pinned_count) return false;
+
+        // Remaining unseen slots must be exact quarantined in-flight invalidated slots.
+        size_t seen_quarantined = 0ULL;
+        for (size_t i = 0ULL; i < S; ++i) {
+            const SlotEntry& e = st.slots[i];
+            if (e.in_flight_refs != expected_refs[i]) return false;
+            if (seen_slot[i] == 0u) {
+                if (e.occupied || e.pinned || e.resident || e.in_flight_refs == 0u ||
+                    e.prev != -1 || e.next != -1) {
+                    return false;
+                }
+                ++seen_quarantined;
+            }
+        }
+        return seen_quarantined == st.quarantined_count;
     }
 
 private:
+    struct WaveSlotRef {
+        int32_t  slot     = -1;
+        uint64_t slot_gen = 0ULL;
+    };
+
+    struct InFlightWave {
+        std::vector<WaveSlotRef> all_slots;
+        std::vector<WaveSlotRef> miss_slots;
+    };
+
     struct SlotEntry {
-        uint32_t tok_id       = kLazyKvInvalidToken;
-        int32_t  prev         = -1; // toward MRU (head)
-        int32_t  next         = -1; // toward LRU (tail)
-        bool     occupied     = false;
-        bool     pinned       = false;
-        uint64_t last_wave_id = 0ULL;
+        uint32_t tok_id         = kLazyKvInvalidToken;
+        int32_t  prev           = -1; // toward MRU (head)
+        int32_t  next           = -1; // toward LRU (tail)
+        bool     occupied       = false;
+        bool     pinned         = false;
+        bool     resident       = false;
+        uint32_t in_flight_refs = 0u;
+        uint64_t last_wave_id   = 0ULL;
+        uint64_t slot_gen       = 0ULL;
     };
 
     struct LayerState {
-        std::vector<SlotEntry>               slots;
-        std::vector<int32_t>                 free_slots;
-        std::unordered_map<uint32_t, int32_t> tok_to_slot;
-        int32_t                              head            = -1; // MRU
-        int32_t                              tail            = -1; // LRU
-        size_t                               pinned_count    = 0ULL;
-        size_t                               unpinned_count  = 0ULL;
-        uint64_t                             wave_seq        = 0ULL;
-        uint64_t                             total_hits      = 0ULL;
-        uint64_t                             total_misses    = 0ULL;
-        uint64_t                             total_evictions = 0ULL;
+        std::vector<SlotEntry>                      slots;
+        std::vector<int32_t>                        free_slots;
+        std::unordered_map<uint32_t, int32_t>       tok_to_slot;
+        std::unordered_map<uint64_t, InFlightWave>  in_flight_waves;
+        int32_t                                     head                = -1; // MRU
+        int32_t                                     tail                = -1; // LRU
+        size_t                                      pinned_count        = 0ULL;
+        size_t                                      unpinned_count      = 0ULL;
+        size_t                                      quarantined_count   = 0ULL;
+        uint64_t                                    wave_seq            = 0ULL;
+        uint64_t                                    total_hits          = 0ULL;
+        uint64_t                                    total_misses        = 0ULL;
+        uint64_t                                    total_evictions     = 0ULL;
+        uint64_t                                    total_invalidations = 0ULL;
     };
 
     bool valid_layer(int layer) const noexcept {
         return initialized_ && layer >= 0 && layer < cfg_.num_layers;
+    }
+
+    bool valid_layer_sz(size_t layer) const noexcept {
+        return initialized_ && layer < layers_.size();
     }
 
     void reset_layer_impl(LayerState& st) {
@@ -1368,14 +1775,29 @@ private:
         }
         st.tok_to_slot.clear();
         st.tok_to_slot.reserve(S);
-        st.head            = -1;
-        st.tail            = -1;
-        st.pinned_count    = 0ULL;
-        st.unpinned_count  = 0ULL;
-        st.wave_seq        = 0ULL;
-        st.total_hits      = 0ULL;
-        st.total_misses    = 0ULL;
-        st.total_evictions = 0ULL;
+        st.in_flight_waves.clear();
+        st.head                = -1;
+        st.tail                = -1;
+        st.pinned_count        = 0ULL;
+        st.unpinned_count      = 0ULL;
+        st.quarantined_count   = 0ULL;
+        st.wave_seq            = 0ULL;
+        st.total_hits          = 0ULL;
+        st.total_misses        = 0ULL;
+        st.total_evictions     = 0ULL;
+        st.total_invalidations = 0ULL;
+    }
+
+    static int32_t find_evictable_lru(const LayerState& st) noexcept {
+        int32_t cur = st.tail;
+        while (cur >= 0) {
+            const SlotEntry& e = st.slots[static_cast<size_t>(cur)];
+            if (!e.pinned && e.in_flight_refs == 0u) {
+                return cur;
+            }
+            cur = e.prev;
+        }
+        return -1;
     }
 
     static void unlink_lru(LayerState& st, int32_t s) noexcept {
@@ -1417,6 +1839,19 @@ private:
     size_t                  vram_footprint_bytes_ = 0ULL;
     std::vector<LayerState> layers_;
 };
+
+// Paired rollback helper: invalidates all tracker entries >= new_seq_len (including
+// pinned entries) on every layer FIRST, then truncates & shrinks the DDR5 KV pool.
+// Callers MUST hold exclusive external locks on both `pool` and `tracker` (no
+// concurrent gather_layer_chunked() or wave planning).
+inline size_t rollback_kv_pool_and_tracker(LazyChunkedKvPool& pool,
+                                           HotKvLruTracker&   tracker,
+                                           size_t             new_seq_len) {
+    if (new_seq_len < static_cast<size_t>(kLazyKvInvalidToken)) {
+        (void)tracker.invalidate_all_layers_from(static_cast<uint32_t>(new_seq_len));
+    }
+    return pool.truncate_and_shrink(new_seq_len);
+}
 
 } // namespace nemochonk
 } // namespace hf
