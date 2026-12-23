@@ -463,7 +463,7 @@ double compute_max_abs_err_and_check_padding(
 
 void test_env_parsing_and_gating() {
     hf::env::unset("NEFON_LORA_SINGLE_PASS");
-    check(hf::nemochonk::parse_lora_single_pass_env() == true, "env unset defaults to true");
+    check(hf::nemochonk::parse_lora_single_pass_env() == false, "env unset defaults to false (opt-in)");
 
     hf::env::set("NEFON_LORA_SINGLE_PASS", "0");
     check(hf::nemochonk::parse_lora_single_pass_env() == false, "env NEFON=0 -> false");

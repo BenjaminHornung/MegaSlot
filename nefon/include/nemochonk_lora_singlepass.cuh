@@ -27,11 +27,13 @@ constexpr int kLoraSinglePassBtSmall    = 256;  // 1 col/thread  when out_dim < 
 
 // Pure (uncached) environment parser for Block-1B Single-Pass + Horizontal LoRA.
 // Honors MEGASLOT_LORA_SINGLE_PASS over NEFON_LORA_SINGLE_PASS via hf::env::get().
-// Defaults to true (1). Production callers MUST use lora_single_pass_enabled().
+// Defaults to false (0, opt-in): on gfx1100 (96 CUs), 1..4 CTAs/target at r=64,in=4096
+// underutilizes CU memory bandwidth vs 2-stage fused 3-slot (64 CTAs in Stage 1).
+// Production callers MUST use lora_single_pass_enabled().
 inline bool parse_lora_single_pass_env() noexcept {
     const char* v = hf::env::get("NEFON_LORA_SINGLE_PASS");
     if (v == nullptr || v[0] == '\0') {
-        return true;
+        return false;
     }
     if (v[0] == '0' && v[1] == '\0') {
         return false;
@@ -54,8 +56,7 @@ inline bool parse_lora_single_pass_env() noexcept {
 }
 
 // Process-wide cached feature gate for Block-1B Single-Pass + Horizontal LoRA.
-// Defaults to true (1). Set NEFON_LORA_SINGLE_PASS=0 (or MEGASLOT_*) to fall back
-// cleanly to launch_nemochonk_runtime_lora_add_3slot.
+// Defaults to false (0, opt-in). Set NEFON_LORA_SINGLE_PASS=1 (or MEGASLOT_*) to enable.
 inline bool lora_single_pass_enabled() noexcept {
     static const bool cached = parse_lora_single_pass_env();
     return cached;
