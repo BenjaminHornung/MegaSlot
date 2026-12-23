@@ -3812,7 +3812,7 @@ void mg_kvarn_page_summary_kernel(
         __float2half(sum * (1.0f / 128.0f));
 }
 
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(256)
 void mg_dosa_fold_query_kernel(
     const float* __restrict__ q,
     const __half* __restrict__ page_keys,
@@ -3826,65 +3826,80 @@ void mg_dosa_fold_query_kernel(
     if (n_pages <= topk) return;
 
     const int hk = int(blockIdx.x);
-    const int d = int(threadIdx.x);
+    const int tid = int(threadIdx.x); // 0..255 (8 warps)
+    const int wid = tid >> 5;         // 0..7
+    const int lane = tid & 31;        // 0..31
     const int gqa = n_q_heads / n_kv_heads;
     const int kvd = n_kv_heads * 128;
     const int q_base = hk * gqa;
 
     __shared__ float s_qmean[32][128];
+    __shared__ float s_kp[2][128];
+    __shared__ float s_head_act[32];
     __shared__ float s_w[32];
-    __shared__ float s_red[4];
 
+    const int d_load = tid & 127;
+    const int h_pass = tid >> 7; // 0 or 1
     const float inv_m = 1.0f / float(M);
-    for (int h = 0; h < gqa; ++h) {
+    for (int h = h_pass; h < gqa; h += 2) {
         float acc = 0.0f;
         for (int m = 0; m < M; ++m) {
-            acc += q[(size_t(m) * size_t(n_q_heads) + size_t(q_base + h)) * 128ULL + size_t(d)];
+            acc += q[(size_t(m) * size_t(n_q_heads) + size_t(q_base + h)) * 128ULL + size_t(d_load)];
         }
-        s_qmean[h][d] = acc * inv_m;
+        s_qmean[h][d_load] = acc * inv_m;
+    }
+    if (tid < 32) s_head_act[tid] = 0.0f;
+    __syncthreads();
+
+    // DoSA++ probe: sample up to 64 evenly-spaced pages; 8 warps process GQA heads in parallel
+    // with double-buffered s_kp (only 1 __syncthreads() per probe page -> 32x fewer barriers!).
+    const int S = (n_pages < 64) ? n_pages : 64;
+    const int stride = (n_pages > S) ? (n_pages / S) : 1;
+    int buf = 0;
+    if (tid < 128) {
+        const int pid0 = d_page_table[0];
+        s_kp[0][tid] = __half2float(page_keys[size_t(pid0) * size_t(kvd) + size_t(hk) * 128ULL + size_t(tid)]);
     }
     __syncthreads();
 
-    // DoSA++ probe: sample up to 64 evenly-spaced pages to estimate non-negative head weights.
-    const int S = (n_pages < 64) ? n_pages : 64;
-    const int stride = (n_pages > S) ? (n_pages / S) : 1;
-    const int lane = d & 31;
-    const int wid = d >> 5;
-    float head_act[32];
-    for (int h = 0; h < gqa; ++h) head_act[h] = 0.0f;
-
     for (int si = 0; si < S; ++si) {
-        const int p = si * stride;
-        const int pid = d_page_table[p];
-        const float kp = __half2float(page_keys[size_t(pid) * size_t(kvd) + size_t(hk) * 128ULL + size_t(d)]);
-        for (int h = 0; h < gqa; ++h) {
-            float prod = s_qmean[h][d] * kp;
+        const int nxt = buf ^ 1;
+        if (si + 1 < S && tid < 128) {
+            const int pid_n = d_page_table[(si + 1) * stride];
+            s_kp[nxt][tid] = __half2float(page_keys[size_t(pid_n) * size_t(kvd) + size_t(hk) * 128ULL + size_t(tid)]);
+        }
+        const float4 kv = *reinterpret_cast<const float4*>(&s_kp[buf][lane * 4]);
+        for (int h = wid; h < gqa; h += 8) {
+            const float4 qv = *reinterpret_cast<const float4*>(&s_qmean[h][lane * 4]);
+            float prod = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+            #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
                 prod += __shfl_xor_sync(0xffffffffu, prod, off);
             }
-            if (lane == 0) s_red[wid] = prod;
-            __syncthreads();
-            if (d == 0) {
-                const float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
-                if (tot > 0.0f) head_act[h] += tot;
-            }
-            __syncthreads();
+            if (lane == 0 && prod > 0.0f) s_head_act[h] += prod;
         }
+        __syncthreads();
+        buf = nxt;
     }
-    if (d == 0) {
+
+    if (tid == 0) {
         float wsum = 0.0f;
-        for (int h = 0; h < gqa; ++h) wsum += head_act[h];
+        for (int h = 0; h < gqa; ++h) wsum += s_head_act[h];
+        const float inv = (wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
+        const float unif = 1.0f / float(gqa);
         for (int h = 0; h < gqa; ++h) {
-            s_w[h] = (wsum > 0.0f) ? (head_act[h] / wsum) : (1.0f / float(gqa));
+            s_w[h] = (wsum > 0.0f) ? (s_head_act[h] * inv) : unif;
         }
     }
     __syncthreads();
 
-    float qf = 0.0f;
-    for (int h = 0; h < gqa; ++h) {
-        qf += s_w[h] * s_qmean[h][d];
+    if (tid < 128) {
+        float qf = 0.0f;
+        for (int h = 0; h < gqa; ++h) {
+            qf += s_w[h] * s_qmean[h][tid];
+        }
+        d_q_fold[size_t(hk) * 128ULL + size_t(tid)] = qf;
     }
-    d_q_fold[size_t(hk) * 128ULL + size_t(d)] = qf;
 }
 
 __global__ __launch_bounds__(256)
@@ -3900,25 +3915,60 @@ void mg_dosa_score_pages_kernel(
     const int n_pages = (cur_past + M) >> 7;
     if (n_pages <= topk) return;
 
-    const int p = int(blockIdx.x) * 256 + int(threadIdx.x);
-    if (p >= n_pages) return;
-    if (p == 0 || p >= n_pages - 4) {
-        d_scores[p] = 1e30f;
+    const int wid = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int total_warps = int(gridDim.x) * 8;
+    const int warp_g = int(blockIdx.x) * 8 + wid;
+
+    if (n_kv_heads == 2) {
+        // Fast coalesced path for HKV=2 (256 FP16 = 512 B/page = 32 lanes x 16 B uint4 -> 4 full cache lines).
+        const float4 q0 = *reinterpret_cast<const float4*>(d_q_fold + size_t(lane) * 8ULL);
+        const float4 q1 = *reinterpret_cast<const float4*>(d_q_fold + size_t(lane) * 8ULL + 4ULL);
+        for (int p = warp_g; p < n_pages; p += total_warps) {
+            if (p == 0 || p >= n_pages - 4) {
+                if (lane == 0) d_scores[p] = 1e30f;
+                continue;
+            }
+            const int pid = d_page_table[p];
+            const uint4 pk = *reinterpret_cast<const uint4*>(
+                page_keys + size_t(pid) * 256ULL + size_t(lane) * 8ULL);
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&pk.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&pk.y));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&pk.z));
+            const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&pk.w));
+            float s = fmaf(q0.x, f0.x, fmaf(q0.y, f0.y, fmaf(q0.z, f1.x, fmaf(q0.w, f1.y,
+                      fmaf(q1.x, f2.x, fmaf(q1.y, f2.y, fmaf(q1.z, f3.x, q1.w * f3.y)))))));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                s += __shfl_xor_sync(0xffffffffu, s, off);
+            }
+            if (lane == 0) d_scores[p] = s;
+        }
         return;
     }
-    const int pid = d_page_table[p];
+
     const int kvd = n_kv_heads * 128;
-    const __half* pk = page_keys + size_t(pid) * size_t(kvd);
-    float s = 0.0f;
-    for (int hk = 0; hk < n_kv_heads; ++hk) {
-        const float* qf = d_q_fold + size_t(hk) * 128ULL;
-        const __half* pkh = pk + size_t(hk) * 128ULL;
-        #pragma unroll 8
-        for (int d = 0; d < 128; ++d) {
-            s += qf[d] * __half2float(pkh[d]);
+    for (int p = warp_g; p < n_pages; p += total_warps) {
+        if (p == 0 || p >= n_pages - 4) {
+            if (lane == 0) d_scores[p] = 1e30f;
+            continue;
         }
+        const int pid = d_page_table[p];
+        const __half* pk_base = page_keys + size_t(pid) * size_t(kvd);
+        float s = 0.0f;
+        for (int hk = 0; hk < n_kv_heads; ++hk) {
+            const float4 qv = *reinterpret_cast<const float4*>(d_q_fold + size_t(hk) * 128ULL + size_t(lane) * 4ULL);
+            const uint2 pk2 = *reinterpret_cast<const uint2*>(pk_base + size_t(hk) * 128ULL + size_t(lane) * 4ULL);
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&pk2.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&pk2.y));
+            s = fmaf(qv.x, f0.x, fmaf(qv.y, f0.y, fmaf(qv.z, f1.x, fmaf(qv.w, f1.y, s))));
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_xor_sync(0xffffffffu, s, off);
+        }
+        if (lane == 0) d_scores[p] = s;
     }
-    d_scores[p] = s;
 }
 
 __global__ __launch_bounds__(256)
@@ -3947,11 +3997,10 @@ void mg_dosa_select_topk_kernel(
 
     const int n_cap = (n_pages <= 8192) ? n_pages : 8192;
     __shared__ float s_scores[8192];
-    __shared__ uint32_t s_keep_bits[256];
     __shared__ float s_min_w[8];
     __shared__ float s_max_w[8];
     __shared__ int s_cnt_w[8];
-    __shared__ float s_thresh;
+    __shared__ int s_eq_w[8];
 
     float lmin = 1e20f, lmax = -1e20f;
     for (int p = tid; p < n_cap; p += 256) {
@@ -3962,7 +4011,7 @@ void mg_dosa_select_topk_kernel(
             lmax = fmaxf(lmax, v);
         }
     }
-    s_keep_bits[tid] = 0u;
+    #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         lmin = fminf(lmin, __shfl_xor_sync(0xffffffffu, lmin, off));
         lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, off));
@@ -3983,45 +4032,80 @@ void mg_dosa_select_topk_kernel(
     __syncthreads();
 
     float lo = s_min_w[0], hi = s_max_w[0];
-    for (int it = 0; it < 20; ++it) {
+    for (int it = 0; it < 18; ++it) {
         const float mid = 0.5f * (lo + hi);
         int lcnt = 0;
         for (int p = tid; p < n_cap; p += 256) {
             if (s_scores[p] >= mid) ++lcnt;
         }
+        #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             lcnt += __shfl_xor_sync(0xffffffffu, lcnt, off);
         }
         if (lane == 0) s_cnt_w[wid] = lcnt;
         __syncthreads();
         int tot = 0;
+        #pragma unroll
         for (int w = 0; w < 8; ++w) tot += s_cnt_w[w];
         if (tot >= topk) lo = mid;
         else hi = mid;
         __syncthreads();
     }
-    if (tid == 0) s_thresh = lo;
+    const float th = lo;
+
+    // 100% parallel order-preserving compaction across 256 threads (<=32 pages/thread vs 24,576 serial).
+    const int chunk = (n_cap + 255) >> 8; // <= 32 for n_cap <= 8192
+    const int p_beg = tid * chunk;
+    const int p_end = min(n_cap, p_beg + chunk);
+    const int len = (p_beg < p_end) ? (p_end - p_beg) : 0;
+
+    uint32_t gt_mask = 0u, eq_mask = 0u;
+    int my_gt = 0, my_eq = 0;
+    for (int i = 0; i < len; ++i) {
+        const float v = s_scores[p_beg + i];
+        if (v > th) { gt_mask |= (1u << i); ++my_gt; }
+        else if (v == th) { eq_mask |= (1u << i); ++my_eq; }
+    }
+
+    // Exclusive prefix sum across 256 threads for both my_gt and my_eq
+    int gt_scan = my_gt, eq_scan = my_eq;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int g_up = __shfl_up_sync(0xffffffffu, gt_scan, off);
+        const int e_up = __shfl_up_sync(0xffffffffu, eq_scan, off);
+        if (lane >= off) { gt_scan += g_up; eq_scan += e_up; }
+    }
+    if (lane == 31) { s_cnt_w[wid] = gt_scan; s_eq_w[wid] = eq_scan; }
     __syncthreads();
 
-    const float th = s_thresh;
-    if (tid == 0) {
-        int out_n = 0;
-        for (int p = 0; p < n_cap && out_n < topk; ++p) {
-            if (s_scores[p] > th) { s_keep_bits[p >> 5] |= (1u << (p & 31)); ++out_n; }
+    int w_gt_off = 0, w_eq_off = 0, tot_gt = 0, tot_eq = 0;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (w < wid) { w_gt_off += s_cnt_w[w]; w_eq_off += s_eq_w[w]; }
+        tot_gt += s_cnt_w[w];
+        tot_eq += s_eq_w[w];
+    }
+    const int gt_off = w_gt_off + (gt_scan - my_gt);
+    const int eq_off = w_eq_off + (eq_scan - my_eq);
+    const int eq_budget = (topk > tot_gt) ? (topk - tot_gt) : 0;
+    const int prev_eq_keep = (eq_off < eq_budget) ? eq_off : eq_budget;
+    const int rem_eq = eq_budget - prev_eq_keep;
+    const int my_eq_keep = (my_eq < rem_eq) ? my_eq : rem_eq;
+
+    int out_idx = gt_off + prev_eq_keep;
+    int eq_seen = 0;
+    for (int i = 0; i < len && out_idx < topk; ++i) {
+        const bool is_gt = ((gt_mask >> i) & 1u) != 0u;
+        const bool is_eq = ((eq_mask >> i) & 1u) != 0u;
+        if (is_gt || (is_eq && eq_seen < my_eq_keep)) {
+            d_out_page_table[out_idx++] = d_page_table[p_beg + i];
         }
-        for (int p = 0; p < n_cap && out_n < topk; ++p) {
-            if (((s_keep_bits[p >> 5] >> (p & 31)) & 1u) == 0u && s_scores[p] >= th) {
-                s_keep_bits[p >> 5] |= (1u << (p & 31));
-                ++out_n;
-            }
-        }
-        int idx = 0;
-        for (int p = 0; p < n_cap && idx < topk; ++p) {
-            if ((s_keep_bits[p >> 5] >> (p & 31)) & 1u) d_out_page_table[idx++] = d_page_table[p];
-        }
-        if (d_out_eff_past_len != nullptr) {
-            *d_out_eff_past_len = (idx << 7) + (total_tok & 127) - M;
-        }
+        if (is_eq) ++eq_seen;
+    }
+
+    if (tid == 0 && d_out_eff_past_len != nullptr) {
+        const int kept = min(topk, tot_gt + tot_eq);
+        *d_out_eff_past_len = (kept << 7) + (total_tok & 127) - M;
     }
 }
 
@@ -4109,9 +4193,10 @@ void launch_mg_dosa_select_pages(
     if (M <= 0 || topk <= 0 || n_kv_heads <= 0) return;
     const int n_pages_hint = (d_past_len != nullptr) ? 8192 : ((past_len + M) >> 7);
     if (d_past_len == nullptr && n_pages_hint <= topk) return;
-    mg_dosa_fold_query_kernel<<<n_kv_heads, 128, 0, stream>>>(
+    mg_dosa_fold_query_kernel<<<n_kv_heads, 256, 0, stream>>>(
         q, page_keys, d_page_table, d_q_fold, past_len, d_past_len, M, n_q_heads, n_kv_heads, topk);
-    mg_dosa_score_pages_kernel<<<(n_pages_hint + 255) / 256, 256, 0, stream>>>(
+    const int score_blks = std::min(256, std::max(1, (n_pages_hint + 7) / 8));
+    mg_dosa_score_pages_kernel<<<score_blks, 256, 0, stream>>>(
         d_q_fold, page_keys, d_page_table, d_scores, past_len, d_past_len, M, n_kv_heads, topk);
     mg_dosa_select_topk_kernel<<<1, 256, 0, stream>>>(
         d_scores, d_page_table, d_out_page_table, d_out_eff_past_len, past_len, d_past_len, M, topk);

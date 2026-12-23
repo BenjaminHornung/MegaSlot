@@ -935,6 +935,74 @@ int main() {
         cudaFree(dqf); cudaFree(dsc); cudaFree(depast); cudaFree(dpast_dev);
     }
 
+    // 1M-context DoSA++ (7812 pages -> topk=256) parity + 13-layer latency check
+    {
+        const int M = 16, HQ = 32, HKV = 2, D = 128, n_pages = 7812, topk = 256;
+        const int past_len = n_pages * 128 + 37 - M;
+        std::vector<float> hq(size_t(M) * HQ * D, 0.0f);
+        for (int m = 0; m < M; ++m)
+            for (int h = 0; h < HQ; ++h)
+                hq[(size_t(m) * HQ + h) * D + 0] = 1.0f;
+        std::vector<__half> hpk(size_t(n_pages) * HKV * D, __float2half(0.01f));
+        const int hot[4] = {137, 2501, 5119, 7003};
+        for (int idx = 0; idx < 4; ++idx) {
+            for (int hk = 0; hk < HKV; ++hk) {
+                hpk[size_t(hot[idx]) * HKV * D + hk * D + 0] = __float2half(10.0f - float(idx));
+            }
+        }
+        std::vector<int32_t> hpt(n_pages);
+        for (int p = 0; p < n_pages; ++p) hpt[p] = p;
+        float *dq = nullptr, *dqf = nullptr, *dsc = nullptr;
+        __half *dpk = nullptr;
+        int32_t *dpt = nullptr, *dout_pt = nullptr, *depast = nullptr, *dpast_dev = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&dq, hq.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dpk, hpk.size() * sizeof(__half)));
+        HF_CUDA_CHECK(cudaMalloc(&dpt, n_pages * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&dout_pt, topk * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&dqf, HKV * D * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dsc, n_pages * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&depast, sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&dpast_dev, sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dpk, hpk.data(), hpk.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dpt, hpt.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dpast_dev, &past_len, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        launch_mg_dosa_select_pages(dq, dpk, dpt, dout_pt, dqf, dsc, depast, past_len, dpast_dev,
+                                    M, HQ, HKV, topk, stream);
+        std::vector<int32_t> got_pt(topk);
+        int32_t got_epast = 0;
+        HF_CUDA_CHECK(cudaMemcpyAsync(got_pt.data(), dout_pt, topk * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(&got_epast, depast, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        bool ok_1m = (got_epast == (topk * 128 + 37 - M));
+        // Verify strictly increasing order (order-preserving compaction), sink 0, 4 hot pages, and 4 recent pages
+        for (int i = 1; i < topk; ++i) if (got_pt[i] <= got_pt[i - 1]) ok_1m = false;
+        auto has_p = [&](int target) {
+            for (int p : got_pt) if (p == target) return true;
+            return false;
+        };
+        if (!has_p(0)) ok_1m = false;
+        for (int idx = 0; idx < 4; ++idx) if (!has_p(hot[idx])) ok_1m = false;
+        for (int r = n_pages - 4; r < n_pages; ++r) if (!has_p(r)) ok_1m = false;
+
+        cudaEvent_t de0, de1;
+        HF_CUDA_CHECK(cudaEventCreate(&de0)); HF_CUDA_CHECK(cudaEventCreate(&de1));
+        for (int it = 0; it < 5; ++it)
+            launch_mg_dosa_select_pages(dq, dpk, dpt, dout_pt, dqf, dsc, depast, past_len, dpast_dev, M, HQ, HKV, topk, stream);
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        HF_CUDA_CHECK(cudaEventRecord(de0, stream));
+        for (int it = 0; it < 130; ++it) // 10 steps x 13 global layers
+            launch_mg_dosa_select_pages(dq, dpk, dpt, dout_pt, dqf, dsc, depast, past_len, dpast_dev, M, HQ, HKV, topk, stream);
+        HF_CUDA_CHECK(cudaEventRecord(de1, stream)); HF_CUDA_CHECK(cudaEventSynchronize(de1));
+        float dms = 0.0f; HF_CUDA_CHECK(cudaEventElapsedTime(&dms, de0, de1));
+        std::printf("[test_muse_glimmer] DoSA++ 1M (7812->256): ok=%d, 13-layer step=%.3f ms\n", int(ok_1m), dms / 10.0f);
+        HF_CUDA_CHECK(cudaEventDestroy(de0)); HF_CUDA_CHECK(cudaEventDestroy(de1));
+        if (!ok_1m) { std::fprintf(stderr, "FAIL: DoSA++ 1M select_pages mismatch\n"); return 1; }
+        cudaFree(dq); cudaFree(dpk); cudaFree(dpt); cudaFree(dout_pt);
+        cudaFree(dqf); cudaFree(dsc); cudaFree(depast); cudaFree(dpast_dev);
+    }
+
     cudaStreamDestroy(stream);
     std::printf("[test_muse_glimmer] ALL PASSED\n");
     return 0;

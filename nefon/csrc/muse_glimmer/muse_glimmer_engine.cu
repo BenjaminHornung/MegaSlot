@@ -238,9 +238,6 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     if (use_kvarn_global_) {
         const int v_bits = (kvarn_mode_ == kvarn::KVarNMode::K4V2) ? 2 : 4;
         kvarn_layout_ = kvarn::KVarNTileLayout::make(128, 4, v_bits);
-        if (const char* dt = std::getenv("NEFON_DOSA_TOPK"); dt && dt[0] != '\0') {
-            dosa_topk_ = std::max(0, std::atoi(dt));
-        }
     }
     kv_int8_ = use_kvarn_global_ || opt.kv_int8 || (std::getenv("NEFON_MUSE_KV_INT8") != nullptr);
     enable_photon_ = opt.enable_photon || (std::getenv("NEFON_MUSE_PHOTON") != nullptr);
@@ -254,6 +251,19 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
 
     max_seq_len_ = std::min(opt.max_seq_len > 0 ? opt.max_seq_len : 32768, cfg_.context_length);
     max_seq_len_ = (max_seq_len_ + 31) & ~31;
+    if (use_kvarn_global_) {
+        if (const char* dt = std::getenv("NEFON_DOSA_TOPK"); dt && dt[0] != '\0') {
+            dosa_topk_ = std::max(0, std::atoi(dt));
+        } else if (max_seq_len_ > 32768) {
+            // Auto-enable DoSA++ sparse global page selection above 32K context (256 pages = 32K active).
+            // Lossless no-op while cur_pos <= 32K; set NEFON_DOSA_TOPK=0 to force dense global attention.
+            dosa_topk_ = 256;
+        }
+        if (dosa_topk_ > 0) {
+            fprintf(stderr, "[muse_glimmer] DoSA++ sparse global attention enabled (top_k=%d pages = %d tok, max_seq=%d)\n",
+                    dosa_topk_, dosa_topk_ * MG_KV_PAGE_SIZE, max_seq_len_);
+        }
+    }
     int req_chunk = opt.prefill_chunk;
     if (req_chunk <= 0) {
         if (const char* env_pc = std::getenv("HF_PREFILL_CHUNK")) {
