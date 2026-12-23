@@ -1624,7 +1624,7 @@ void MuseGlimmerEngine::forward_layer_impl(
         } else if (is_exl3_) {
             launch_mg_rmsnorm_f16(d_x_, lw.attn_norm, d_exl3_x_f16_, M, H, cfg_.rms_norm_eps, stream_);
             const int qkv_bits = lw.wq.exl3.bits;
-            if (M <= 16 && (qkv_bits == 4 || qkv_bits == 5 || qkv_bits == 6) &&
+            if (M <= 16 && (qkv_bits == 3 || qkv_bits == 4 || qkv_bits == 5 || qkv_bits == 6) &&
                 lw.wk.exl3.bits == qkv_bits && lw.wv.exl3.bits == qkv_bits &&
                 lw.wgate.exl3.bits == qkv_bits &&
                 (QD & 127) == 0 && (KVD & 127) == 0) {
@@ -2049,7 +2049,7 @@ void MuseGlimmerEngine::forward_layer_impl(
             __half* fg16 = reinterpret_cast<__half*>(d_ffn_gate_);
             __half* fu16 = reinterpret_cast<__half*>(d_ffn_up_);
             const int gu_bits = lw.ffn_gate.exl3.bits;
-            if (M <= 16 && (gu_bits == 4 || gu_bits == 5 || gu_bits == 6) &&
+            if (M <= 16 && (gu_bits == 3 || gu_bits == 4 || gu_bits == 5 || gu_bits == 6) &&
                 lw.ffn_up.exl3.bits == gu_bits && (FF & 127) == 0) {
                 Exl3MultiProj6 gu_spec{};
                 gu_spec.count = 2;

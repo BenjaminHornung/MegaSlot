@@ -148,6 +148,9 @@ if(NEFON_USE_HIP)
         target_compile_definitions(nefon_core PUBLIC NEFON_HIP_WMMA_GFX12=1)
     elseif(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
         target_compile_definitions(nefon_core PUBLIC NEFON_HIP_WMMA_GFX11=1)
+        if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx115")
+            target_compile_definitions(nefon_core PUBLIC NEFON_HIP_ARCH_RDNA35=1)
+        endif()
     endif()
     target_compile_options(nefon_core PUBLIC
         "$<$<COMPILE_LANGUAGE:CXX>:-include;${NEFON_HIP_COMPAT_DIR}/cuda_runtime.h>"
