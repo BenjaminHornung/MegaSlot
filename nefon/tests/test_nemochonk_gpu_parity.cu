@@ -12197,7 +12197,7 @@ static void test_block1b_lora_singlepass_gpu_parity() {
                     std::vector<float> hbv(static_cast<size_t>(sm) * esv, kSentinel);
                     std::vector<uint8_t> hph(static_cast<size_t>(sm));
                     for (size_t i = 0; i < hx.size(); ++i) {
-                        hx[i] = 10.0f * std::sin(static_cast<float>(i * 13 + 7 + mode * 19 + R));
+                        hx[i] = 40.0f * std::sin(static_cast<float>(i * 13 + 7 + mode * 19 + R));
                     }
                     for (int m = 0; m < sm; ++m) {
                         hph[static_cast<size_t>(m)] = (sm == 1) ? 1u : static_cast<uint8_t>(m % 3);
