@@ -1872,6 +1872,305 @@ void test_spec_gate_rollback_buffer() {
                 static_cast<unsigned long long>(total_waves_verified));
 }
 
+// ============================================================================
+// Suite 9: Session-Level-Only Ville E-Value Gate (Opus Packet #8)
+// ============================================================================
+void test_ville_session_level_observation() {
+    static_assert(std::is_trivially_copyable_v<gl::VilleEValueGate>);
+    static_assert(sizeof(gl::VilleEValueGate) ==
+                  5 * sizeof(double) + 4 * sizeof(uint64_t) +
+                      2 * sizeof(uint32_t));
+
+    // 1. External observations (user text / tool output) update E and can trigger.
+    {
+        gl::VilleEValueGate gate(20.0);
+        CHECK(gate.rejected_self_generated_updates() == 0);
+
+        const auto d1 = gate.observe_user_text(std::log(4.0));
+        CHECK(!d1.triggered && !d1.lr_sanitized);
+        CHECK(std::abs(d1.lr_applied - 4.0) < 1e-12);
+        CHECK(std::abs(d1.e_value - 4.0) < 1e-12);
+        CHECK(d1.step == 1 && gate.steps() == 1);
+        CHECK(gate.rejected_self_generated_updates() == 0);
+
+        const auto d2 = gate.observe_tool_output(std::log(8.0));  // E ~ 32 >= 20
+        CHECK(d2.triggered && d2.newly_triggered && d2.ever_triggered);
+        CHECK(std::abs(d2.e_value - 32.0) < 1e-9);
+        CHECK(d2.step == 2 && gate.steps() == 2);
+
+        // observe_external with explicit sources matches the wrappers.
+        gl::VilleEValueGate g2(20.0);
+        const auto e1 = g2.observe_external(
+            std::log(4.0), gl::VilleObservationSource::kUserText);
+        const auto e2 = g2.observe_external(
+            std::log(8.0), gl::VilleObservationSource::kToolOutput);
+        CHECK(e1.e_value == d1.e_value && e1.step == d1.step);
+        CHECK(e2.e_value == d2.e_value && e2.triggered == d2.triggered);
+        CHECK(g2.rejected_self_generated_updates() == 0);
+    }
+
+    // 2. Decode-time self-generated tokens: strict no-op, counted.
+    {
+        gl::VilleEValueGate gate(20.0);
+        gate.observe_user_text(std::log(4.0));  // E ~ 4, step = 1
+        const double e_before = gate.e_value();
+        const double log_e_before = gate.log_e_value();
+        const uint64_t steps_before = gate.steps();
+        CHECK(gate.rejected_self_generated_updates() == 0);
+
+        // Huge lr must not move E one bit.
+        const auto d = gate.observe_decode_self_generated(std::log(1e100));
+        CHECK(d.lr_applied == 1.0);
+        CHECK(!d.lr_sanitized);
+        CHECK(!d.newly_triggered && !d.triggered && !d.ever_triggered);
+        CHECK(d.e_value == e_before);
+        CHECK(d.log_e_value == log_e_before);
+        CHECK(d.step == steps_before);
+        CHECK(gate.e_value() == e_before);
+        CHECK(gate.log_e_value() == log_e_before);
+        CHECK(gate.steps() == steps_before);
+        CHECK(gate.rejected_self_generated_updates() == 1);
+
+        // Same via observe_external with the self-generated source.
+        const auto d2 = gate.observe_external(
+            700.0, gl::VilleObservationSource::kDecodeSelfGenerated);
+        CHECK(d2.e_value == e_before && d2.step == steps_before);
+        CHECK(d2.lr_applied == 1.0 && !d2.lr_sanitized);
+        CHECK(gate.rejected_self_generated_updates() == 2);
+        CHECK(gate.e_value() == e_before && gate.steps() == steps_before);
+
+        // NaN log_lr on a self-generated token is a plain rejection,
+        // NOT an invalid-lr sanitation.
+        const auto d3 = gate.observe_decode_self_generated(
+            std::numeric_limits<double>::quiet_NaN());
+        CHECK(!d3.lr_sanitized && d3.lr_applied == 1.0);
+        CHECK(d3.e_value == e_before);
+        CHECK(gate.rejected_self_generated_updates() == 3);
+        CHECK(gate.invalid_lr_count() == 0);
+
+        // A triggered gate stays triggered; rejection changes nothing.
+        gl::VilleEValueGate hot(20.0);
+        hot.observe_user_text(std::log(64.0));  // E ~ 64 >= 20 -> triggered
+        CHECK(hot.is_triggered());
+        const auto dh = hot.observe_decode_self_generated(std::log(1e100));
+        CHECK(dh.triggered && dh.ever_triggered && !dh.newly_triggered);
+        CHECK(dh.e_value == hot.e_value());
+        CHECK(hot.rejected_self_generated_updates() == 1);
+    }
+
+    // 3. Unknown enum source values are rejected and counted, never update E.
+    {
+        gl::VilleEValueGate gate(20.0);
+        for (const uint8_t raw : {3u, 77u, 255u}) {
+            const auto src = static_cast<gl::VilleObservationSource>(raw);
+            const auto d = gate.observe_external(std::log(5.0), src);
+            CHECK(d.lr_applied == 1.0 && !d.lr_sanitized && !d.newly_triggered);
+            CHECK(d.e_value == 1.0 && d.step == 0);
+        }
+        CHECK(gate.e_value() == 1.0 && gate.steps() == 0);
+        CHECK(gate.rejected_self_generated_updates() == 3);
+        CHECK(gate.invalid_lr_count() == 0);
+    }
+
+    // 4. reset() clears the rejected counter; reset_epoch() keeps it.
+    {
+        gl::VilleEValueGate gate(20.0);
+        gate.observe_decode_self_generated(0.5);
+        gate.observe_decode_self_generated(0.5);
+        CHECK(gate.rejected_self_generated_updates() == 2);
+        gate.reset_epoch();
+        CHECK(gate.rejected_self_generated_updates() == 2);
+        CHECK(gate.e_value() == 1.0);
+        gate.reset();
+        CHECK(gate.rejected_self_generated_updates() == 0);
+        CHECK(gate.e_value() == 1.0 && gate.steps() == 0);
+    }
+
+    // 5. operator== covers the new counter; SpecGateState stays bit-exact.
+    {
+        gl::VilleEValueGate a(20.0), b(20.0);
+        CHECK(a == b);
+        a.observe_decode_self_generated(1.0);
+        CHECK(a != b);
+        b.observe_decode_self_generated(1.0);
+        CHECK(a == b);
+
+        gl::SpecGateState s1{}, s2{};
+        CHECK(s1 == s2);
+        s1.ville_gate.observe_user_text(std::log(3.0));
+        CHECK(s1 != s2);
+        s2.ville_gate.observe_user_text(std::log(3.0));
+        CHECK(s1 == s2);
+        gl::SpecGateState s3 = s1;  // bit-exact copy incl. new field
+        CHECK(s3 == s1);
+        s3.ville_gate.observe_decode_self_generated(2.0);
+        CHECK(s3 != s1);
+        CHECK(s3.ville_gate.rejected_self_generated_updates() == 1);
+        CHECK(s1.ville_gate.rejected_self_generated_updates() == 0);
+    }
+
+    // 6. Legacy update()/update_log_lr() keep working unchanged.
+    {
+        gl::VilleEValueGate gate(20.0);
+        const auto d1 = gate.update(2.0);
+        CHECK(std::abs(d1.e_value - 2.0) < 1e-15 && d1.step == 1);
+        const auto d2 = gate.update_log_lr(std::log(3.0));
+        CHECK(std::abs(d2.e_value - 6.0) < 1e-12 && d2.step == 2);
+        CHECK(gate.rejected_self_generated_updates() == 0);
+    }
+
+    std::printf("[VilleSessionLevel] external-only observe contract OK "
+                "(Opus Packet #8)\n");
+}
+
+// ============================================================================
+// Suite 10: Running-Product-Clamp M_cur <= 1.25 over blocks {17,22,27,32}
+//           (Opus Packet #8)
+// ============================================================================
+void test_running_product_clamp() {
+    static_assert(std::is_trivially_copyable_v<gl::RunningProductClampState>);
+    static_assert(std::is_trivially_copyable_v<gl::RunningProductClamp>);
+    CHECK(gl::kNonHardBlockDeltaCap == 0.03f);
+    CHECK(gl::kDefaultMaxTotalCompoundGain == 1.25f);
+    CHECK(gl::kLoopedNoPeDsaLayers == (std::array<uint32_t, 4>{17, 22, 27, 32}));
+
+    // Numeric claims documented in the comments still hold exactly.
+    CHECK(gl::max_4block_compound_gain() <= 1.25);
+    const double lim4 = gl::per_site_delta_limit(4, 1.25);
+    CHECK(std::abs(lim4 - 0.05737126) < 1e-6);
+    CHECK(std::abs(std::pow(1.0 + lim4, 4.0) - 1.25) < 1e-14);
+
+    // 1. Saturating positive delta on all 4 hard blocks in order: identical
+    //    per-block limit, block 32 NOT starved, M_cur <= 1.25 strictly.
+    {
+        gl::RunningProductClamp clamp;
+        const uint32_t hard[4] = {17, 22, 27, 32};
+        float limits[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        double m_prev = clamp.running_m_cur();
+        for (int i = 0; i < 4; ++i) {
+            limits[i] = clamp.apply(1e30f, hard[i]);
+            const double m_now = clamp.running_m_cur();
+            CHECK(m_now > 0.0 && m_now <= 1.25);
+            CHECK(m_now >= m_prev);  // monotone non-decreasing on positive gain
+            m_prev = m_now;
+        }
+        CHECK(clamp.hard_blocks_applied() == 4);
+        CHECK(limits[0] == limits[1] && limits[1] == limits[2] &&
+              limits[2] == limits[3]);  // identical per-block limit
+        CHECK(limits[3] > 0.05f);       // block 32 not starved
+        CHECK(limits[0] > 0.056f && limits[0] < 0.058f);  // ~5.7%
+        const double m_final = clamp.running_m_cur();
+        CHECK(m_final <= 1.25 && m_final > 1.24);
+        double compound = 1.0;
+        for (int i = 0; i < 4; ++i) {
+            compound *= 1.0 + static_cast<double>(limits[i]);
+        }
+        CHECK(compound <= 1.25);  // no rounding overrun
+    }
+
+    // 2. Non-hard blocks clamp to exactly +/-3%; state untouched.
+    {
+        gl::RunningProductClamp clamp;
+        for (const uint32_t idx : {0u, 3u, 5u, 16u, 18u, 31u, 33u}) {
+            const double m_before = clamp.running_m_cur();
+            CHECK(clamp.apply(0.5f, idx) == 0.03f);
+            CHECK(clamp.apply(-0.5f, idx) == -0.03f);
+            CHECK(clamp.apply(0.01f, idx) == 0.01f);
+            CHECK(clamp.apply(-0.01f, idx) == -0.01f);
+            CHECK(clamp.running_m_cur() == m_before);
+            CHECK(clamp.hard_blocks_applied() == 0);
+        }
+    }
+
+    // 3. Non-finite delta -> 0 (hard and non-hard blocks).
+    {
+        gl::RunningProductClamp clamp;
+        CHECK(clamp.apply(std::numeric_limits<float>::quiet_NaN(), 17) == 0.0f);
+        CHECK(clamp.apply(std::numeric_limits<float>::infinity(), 22) == 0.0f);
+        CHECK(clamp.apply(-std::numeric_limits<float>::infinity(), 5) == 0.0f);
+        CHECK(clamp.apply(std::numeric_limits<float>::quiet_NaN(), 32) == 0.0f);
+        CHECK(clamp.running_m_cur() == 1.0);  // zero gain leaves M_cur at 1.0
+        CHECK(clamp.running_m_cur() > 0.0);
+    }
+
+    // 4. Negative deltas shrink M_cur properly and never go <= 0.
+    {
+        gl::RunningProductClamp clamp;
+        double m_prev = clamp.running_m_cur();
+        for (int i = 0; i < 200; ++i) {
+            clamp.apply(-1e30f, 17);
+            const double m_now = clamp.running_m_cur();
+            CHECK(m_now > 0.0 && m_now <= 1.25);
+            CHECK(m_now < m_prev);  // strictly shrinking
+            m_prev = m_now;
+        }
+        CHECK(clamp.running_m_cur() < 1e-3);
+        CHECK(clamp.running_m_cur() > 0.0);
+    }
+
+    // 5. Out-of-order / repeated hard blocks keep M_cur <= 1.25 always.
+    {
+        gl::RunningProductClamp clamp;
+        for (int i = 0; i < 10; ++i) {  // repeat block 32 ten times
+            clamp.apply(1e30f, 32);
+            CHECK(clamp.running_m_cur() > 0.0 &&
+                  clamp.running_m_cur() <= 1.25);
+        }
+        CHECK(clamp.hard_blocks_applied() == 10);
+
+        gl::RunningProductClamp clamp2;  // out-of-order sequence
+        for (const uint32_t idx : {32u, 17u, 27u, 22u, 32u, 17u, 22u, 27u}) {
+            clamp2.apply(1e30f, idx);
+            CHECK(clamp2.running_m_cur() > 0.0 &&
+                  clamp2.running_m_cur() <= 1.25);
+        }
+
+        // Randomized stress: any index 0..40, huge/negative/NaN/Inf deltas.
+        gl::RunningProductClamp clamp3;
+        TestRng rng(0xB3B3B3B3B3B3B3B3ULL);
+        const float deltas[6] = {
+            1e30f, -1e30f, 0.5f, -0.5f,
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+        };
+        for (int i = 0; i < 20000; ++i) {
+            const uint32_t idx = static_cast<uint32_t>(rng.next_u64() % 41u);
+            const float d = deltas[rng.next_u64() % 6u];
+            clamp3.apply(d, idx);
+            const double m = clamp3.running_m_cur();
+            CHECK(m > 0.0 && m <= 1.25);
+        }
+    }
+
+    // 6. reset() and operator== (class and state level).
+    {
+        gl::RunningProductClamp a, b;
+        CHECK(a == b);
+        CHECK(a.running_m_cur() == 1.0 && a.hard_blocks_applied() == 0);
+        a.apply(0.5f, 17);
+        CHECK(a != b);
+        b.apply(0.5f, 17);
+        CHECK(a == b);
+        a.reset();
+        CHECK(a.running_m_cur() == 1.0 && a.hard_blocks_applied() == 0);
+        CHECK(a != b);
+        b.reset();
+        CHECK(a == b);
+
+        gl::RunningProductClampState s1{}, s2{};
+        CHECK(s1 == s2);
+        gl::apply_running_product_clamp(s1, 0.5f, 22);
+        CHECK(s1 != s2);
+        CHECK(s1.hard_blocks_applied == 1);
+        CHECK(s1.m_cur > 1.0 && s1.m_cur <= 1.25);
+        s1 = gl::RunningProductClampState{};
+        CHECK(s1 == s2);
+    }
+
+    std::printf("[RunningProductClamp] M_cur<=1.25 invariant OK over blocks "
+                "17/22/27/32, non-hard 3%% (Opus Packet #8)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1883,6 +2182,8 @@ int main() {
     test_ville_evalue_gate();
     test_per_site_delta_clamp();
     test_spec_gate_rollback_buffer();
+    test_ville_session_level_observation();
+    test_running_product_clamp();
 
     std::printf("SUMMARY: passed=%d failed=%d\n", g_passed, g_failed);
     return (g_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

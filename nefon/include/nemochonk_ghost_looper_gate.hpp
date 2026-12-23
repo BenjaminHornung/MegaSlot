@@ -8,6 +8,12 @@
 //        + Ville E-Value Anytime-Valid Loop Gate (Opus Packet #7)
 //        + 5.7% 4-Block Compound Per-Site Delta Clamp (Opus Packet #7)
 //        + L=32 Zero-Heap Speculative Gate-Buffer-Rollback (Opus Packet #7)
+//        + Session-Level-Only Ville E-Value over EXTERNAL observations
+//          (Opus Packet #8: KILL decode-time streaming E-value on
+//          self-generated tokens — zero power since E[log lr] = -KL <= 0)
+//        + Running-Product-Clamp M_cur <= 1.25 over looped blocks
+//          {17, 22, 27, 32}, non-hard blocks capped at 3% (Opus Packet #8:
+//          equal-share reservation prevents block-32 starvation)
 //
 // Converged design (Opus P2 + Model #3 P2 + Verify-Triad):
 //   1. BayesGammaMixture: 6-weight log-space Bayes mixture over
@@ -2471,13 +2477,23 @@ inline Stage1Decision GhostGenerateGate::evaluate_stage1_logits(
 }
 
 // ============================================================================
-// 6. Ville E-Value Anytime-Valid Loop Gate (Opus Packet #7)
+// 6. Ville E-Value Anytime-Valid Loop Gate (Opus Packet #7; session-level
+//    contract tightened by Opus Packet #8)
 //
 // Maintains nonnegative test supermartingale E_t = clamp(E_{t-1} * lr_t)
 // with E_0 = 1.0. For any valid e-variable sequence satisfying E[lr_t | H0] <= 1:
 //   P(exists t >= 1 : E_t >= threshold | H0) <= 1 / threshold
 // Default threshold = 20.0 => <= 5% anytime-valid false-trigger guarantee
 // (vs 42.5% false triggers for naive MAP gating).
+//
+// SESSION-LEVEL CONTRACT (Opus Packet #8): this is a session-level E-value
+// gate over EXTERNAL observations only (user text + tool outputs). On
+// self-generated decode tokens E[log(p_g / p_0)] = -KL <= 0, so a decode-time
+// streaming E-value has zero power by construction.
+// KILL: decode-time streaming E-value on self-generated tokens (Opus Packet #8).
+// Feed external observations via observe_external() / observe_user_text() /
+// observe_tool_output(); observe_decode_self_generated() is a strict counted
+// no-op. Empirical session-level power: 87% Turn 1, 100% Turn 3, 3.7% FPR.
 //
 // Input safety: any non-finite (NaN / +-inf) or negative lr_t is clamped to
 // 1.0 (exact safe no-op) and counted in invalid_lr_count().
@@ -2486,6 +2502,16 @@ inline Stage1Decision GhostGenerateGate::evaluate_stage1_logits(
 inline constexpr double kDefaultVilleThreshold = 20.0;
 inline constexpr double kDefaultVilleMinE = 0.0;
 inline constexpr double kDefaultVilleMaxE = 1e12;
+
+// Observation source for the session-level Ville E-value gate (Opus Packet #8).
+// Only EXTERNAL observations (user text / tool outputs) may update E_t;
+// decode-time self-generated tokens carry zero power (E[log lr] = -KL <= 0)
+// and are rejected. Any unknown source value is also rejected (never updates E).
+enum class VilleObservationSource : uint8_t {
+    kUserText = 0,
+    kToolOutput = 1,
+    kDecodeSelfGenerated = 2,
+};
 
 struct VilleGateDecision {
     bool triggered = false;        // true iff E_t >= threshold
@@ -2583,11 +2609,13 @@ public:
         steps_ = 0;
         trigger_count_ = 0;
         invalid_lr_count_ = 0;
+        rejected_self_generated_updates_ = 0;
         flags_ = 0;
     }
 
     // Start a fresh e-process epoch at a regime boundary while keeping
-    // cumulative counters (steps_, trigger_count_, invalid_lr_count_).
+    // cumulative counters (steps_, trigger_count_, invalid_lr_count_,
+    // rejected_self_generated_updates_).
     void reset_epoch() noexcept {
         e_value_ = 1.0;
         log_e_value_ = 0.0;
@@ -2657,6 +2685,10 @@ public:
 
     // Update with likelihood ratio lr_t (requiring E[lr_t | H0] <= 1).
     // Any non-finite (NaN, +-inf) or negative lr_t is clamped to 1.0 safe no-op!
+    // SESSION-LEVEL external observations only (Opus Packet #8) — NEVER feed
+    // decode-time self-generated tokens (zero power: E[log lr] = -KL <= 0);
+    // route observations through observe_external() with an explicit
+    // VilleObservationSource instead.
     template <typename T>
     VilleGateDecision update(T lr_raw) noexcept {
         static_assert(std::is_floating_point_v<T>);
@@ -2730,6 +2762,8 @@ public:
     }
 
     // Convenience log-likelihood-ratio update (NaN / +inf -> 1.0 safe no-op).
+    // SESSION-LEVEL external observations only (Opus Packet #8) — NEVER feed
+    // decode-time self-generated tokens; use observe_external() instead.
     template <typename T>
     VilleGateDecision update_log_lr(T log_lr_raw) noexcept {
         static_assert(std::is_floating_point_v<T>);
@@ -2738,6 +2772,45 @@ public:
             return update(std::numeric_limits<double>::quiet_NaN());
         }
         return update(safe_lr_from_log_lr(llr));
+    }
+
+    // Session-level external-observation update (Opus Packet #8).
+    // Applies update_log_lr(log_lr) ONLY for external sources (user text /
+    // tool output). Decode-time self-generated tokens — and any unknown
+    // source value — are a strict no-op: E_t and the step counter stay
+    // unchanged, lr_applied == 1.0, lr_sanitized == false, the returned
+    // triggered/ever_triggered flags reflect the unchanged state, and the
+    // rejection is counted in rejected_self_generated_updates().
+    VilleGateDecision observe_external(double log_lr,
+                                       VilleObservationSource source) noexcept {
+        if (source == VilleObservationSource::kUserText ||
+            source == VilleObservationSource::kToolOutput) {
+            return update_log_lr(log_lr);
+        }
+        ++rejected_self_generated_updates_;
+        VilleGateDecision dec{};
+        dec.triggered = is_triggered();
+        dec.ever_triggered = ever_triggered();
+        dec.newly_triggered = false;
+        dec.lr_sanitized = false;
+        dec.lr_applied = 1.0;
+        dec.e_value = e_value_;
+        dec.log_e_value = log_e_value_;
+        dec.alpha_bound = alpha_bound();
+        dec.step = steps_;
+        return dec;
+    }
+
+    // Convenience wrappers (Opus Packet #8).
+    VilleGateDecision observe_user_text(double log_lr) noexcept {
+        return observe_external(log_lr, VilleObservationSource::kUserText);
+    }
+    VilleGateDecision observe_tool_output(double log_lr) noexcept {
+        return observe_external(log_lr, VilleObservationSource::kToolOutput);
+    }
+    VilleGateDecision observe_decode_self_generated(double log_lr) noexcept {
+        return observe_external(log_lr,
+                                VilleObservationSource::kDecodeSelfGenerated);
     }
 
     double e_value() const noexcept { return e_value_; }
@@ -2751,6 +2824,9 @@ public:
     uint64_t steps() const noexcept { return steps_; }
     uint64_t trigger_count() const noexcept { return trigger_count_; }
     uint64_t invalid_lr_count() const noexcept { return invalid_lr_count_; }
+    uint64_t rejected_self_generated_updates() const noexcept {
+        return rejected_self_generated_updates_;
+    }
     bool is_triggered() const noexcept { return (flags_ & kFlagTriggered) != 0; }
     bool ever_triggered() const noexcept {
         return (flags_ & kFlagEverTriggered) != 0;
@@ -2765,6 +2841,8 @@ public:
                steps_ == other.steps_ &&
                trigger_count_ == other.trigger_count_ &&
                invalid_lr_count_ == other.invalid_lr_count_ &&
+               rejected_self_generated_updates_ ==
+                   other.rejected_self_generated_updates_ &&
                flags_ == other.flags_ &&
                reserved_ == other.reserved_;
     }
@@ -2785,13 +2863,14 @@ private:
     uint64_t steps_ = 0;
     uint64_t trigger_count_ = 0;
     uint64_t invalid_lr_count_ = 0;
+    uint64_t rejected_self_generated_updates_ = 0;
     uint32_t flags_ = 0;
     uint32_t reserved_ = 0;
 };
 
 static_assert(std::is_trivially_copyable_v<VilleEValueGate>);
 static_assert(sizeof(VilleEValueGate) ==
-              5 * sizeof(double) + 3 * sizeof(uint64_t) + 2 * sizeof(uint32_t));
+              5 * sizeof(double) + 4 * sizeof(uint64_t) + 2 * sizeof(uint32_t));
 
 // ============================================================================
 // 7. Tighter Per-Site Delta Clamp across 4 Looped NoPE-DSA Blocks
@@ -2800,6 +2879,10 @@ static_assert(sizeof(VilleEValueGate) ==
 // Old 19.9% per-site clamp compounded to 1.199^4 = 2.067x across 4 looped
 // blocks. Tightening to kSafePerSiteDeltaClamp = 0.057f bounds total 4-block
 // compound gain to (1 + 0.057)^4 = 1.2482 <= 1.25.
+//
+// Opus Packet #8: Running-Product-Clamp over blocks 17,22,27,32 (section 7b
+// below); non-hard blocks capped at 3%; equal-share reservation prevents
+// block-32 starvation when earlier blocks saturate.
 // ============================================================================
 inline constexpr float kSafePerSiteDeltaClamp = 0.057f;
 inline constexpr uint32_t kDefaultLoopedDsaBlocks = 4;
@@ -2901,6 +2984,158 @@ inline double clamp_site_delta_vector(
     }
     return scale;
 }
+
+// ============================================================================
+// 7b. Running-Product-Clamp (Opus Packet #8)
+//
+//     Running product clamp M_cur <= kDefaultMaxTotalCompoundGain (1.25) over
+//     the looped hard blocks {17, 22, 27, 32} (= kLoopedNoPeDsaLayers); every
+//     non-hard block is symmetrically capped at kNonHardBlockDeltaCap (3%).
+//
+//     The uniform per-site clamp of section 7 assumes all 4 hard blocks hit
+//     the cap, which can starve block 32 when earlier blocks saturate. This
+//     clamp instead reserves an equal share of the remaining compound-gain
+//     budget for each hard block at or after the current one:
+//       remaining = #{hard blocks >= block_idx}  (17->4, 22->3, 27->2, 32->1)
+//       lim = min(kSafePerSiteDeltaClamp,
+//                 (kDefaultMaxTotalCompoundGain / M_cur)^(1/remaining) - 1) >= 0
+//     applied float-rounding-safe (nextafter) so that
+//     M_cur * (1 + lim)^remaining <= 1.25 strictly. With saturating positive
+//     inputs all 4 hard blocks receive the SAME limit (~5.7%), so block 32 is
+//     never starved. Invariant: for ANY input sequence (huge / negative /
+//     NaN / Inf / out-of-order / repeated indices), 0 < M_cur <= 1.25 always.
+//     Zero-heap, trivially copyable state for bit-exact rollback.
+// ============================================================================
+inline constexpr float kNonHardBlockDeltaCap = 0.03f;
+
+struct RunningProductClampState {
+    double m_cur = 1.0;  // cumulative compound gain over hard blocks
+    uint32_t hard_blocks_applied = 0;
+
+    bool operator==(const RunningProductClampState& other) const noexcept {
+        return m_cur == other.m_cur &&
+               hard_blocks_applied == other.hard_blocks_applied;
+    }
+    bool operator!=(const RunningProductClampState& other) const noexcept {
+        return !(*this == other);
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<RunningProductClampState>);
+
+namespace detail {
+
+// True iff block_idx is one of the looped hard blocks {17, 22, 27, 32}.
+inline bool is_looped_hard_block(uint32_t block_idx) noexcept {
+    for (const uint32_t hard : kLoopedNoPeDsaLayers) {
+        if (block_idx == hard) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Number of hard blocks at or after block_idx (17->4, 22->3, 27->2, 32->1).
+inline uint32_t remaining_hard_blocks(uint32_t block_idx) noexcept {
+    uint32_t n = 0;
+    for (const uint32_t hard : kLoopedNoPeDsaLayers) {
+        if (hard >= block_idx) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+}  // namespace detail
+
+// Symmetric running-product clamp for one block's per-site delta (Opus Packet #8).
+//
+// Non-hard block: delta is symmetrically clamped to
+// [-kNonHardBlockDeltaCap, +kNonHardBlockDeltaCap] (3%) and the state is left
+// unchanged. Hard block {17, 22, 27, 32}: the equal-share limit lim (see the
+// 7b header) is derived from the current M_cur, delta is symmetrically
+// clamped to [-lim, +lim], then M_cur *= (1 + clamped) with M_cur floored
+// strictly above 0 and capped at kDefaultMaxTotalCompoundGain, and
+// hard_blocks_applied is incremented. Non-finite delta clamps to 0.
+// Returns the clamped delta actually applied.
+inline float apply_running_product_clamp(RunningProductClampState& st,
+                                         float delta,
+                                         uint32_t block_idx) noexcept {
+    const float d = std::isfinite(delta) ? delta : 0.0f;
+    if (!detail::is_looped_hard_block(block_idx)) {
+        return std::clamp(d, -kNonHardBlockDeltaCap, kNonHardBlockDeltaCap);
+    }
+
+    const uint32_t remaining = detail::remaining_hard_blocks(block_idx);
+    const double max_total = static_cast<double>(kDefaultMaxTotalCompoundGain);
+    const double m =
+        (std::isfinite(st.m_cur) && st.m_cur > 0.0) ? st.m_cur : 1.0;
+    double lim_d = 0.0;
+    if (remaining > 0 && m < max_total) {
+        const double share = std::expm1(std::log(max_total / m) /
+                                        static_cast<double>(remaining));
+        lim_d = std::min(static_cast<double>(kSafePerSiteDeltaClamp), share);
+    }
+    if (!std::isfinite(lim_d) || lim_d < 0.0) {
+        lim_d = 0.0;
+    }
+    float lim = static_cast<float>(lim_d);
+    // Float-rounding-safe: guarantee M_cur * (1 + lim)^remaining <= max_total
+    // strictly (bounded nextafter walk; double->float rounding overshoots by
+    // at most a couple of ULPs).
+    for (int i = 0;
+         i < 8 && lim > 0.0f &&
+         m * std::pow(1.0 + static_cast<double>(lim),
+                      static_cast<double>(remaining)) > max_total;
+         ++i) {
+        lim = std::nextafter(lim, 0.0f);
+    }
+
+    const float clamped = std::clamp(d, -lim, lim);
+    const double gain = std::max(static_cast<double>(clamped), -0.9999);
+    double next = m * (1.0 + gain);
+    if (std::isnan(next)) {
+        next = 1.0;
+    } else if (next == std::numeric_limits<double>::infinity()) {
+        next = max_total;
+    }
+    if (!(next > 0.0)) {
+        next = std::numeric_limits<double>::min();  // M_cur never <= 0
+    }
+    st.m_cur = std::min(next, max_total);
+    ++st.hard_blocks_applied;
+    return clamped;
+}
+
+// Zero-heap owner wrapper around RunningProductClampState (Opus Packet #8).
+class RunningProductClamp {
+public:
+    RunningProductClamp() noexcept = default;
+
+    float apply(float delta, uint32_t block_idx) noexcept {
+        return apply_running_product_clamp(state_, delta, block_idx);
+    }
+
+    double running_m_cur() const noexcept { return state_.m_cur; }
+    uint32_t hard_blocks_applied() const noexcept {
+        return state_.hard_blocks_applied;
+    }
+    const RunningProductClampState& state() const noexcept { return state_; }
+
+    void reset() noexcept { state_ = RunningProductClampState{}; }
+
+    bool operator==(const RunningProductClamp& other) const noexcept {
+        return state_ == other.state_;
+    }
+    bool operator!=(const RunningProductClamp& other) const noexcept {
+        return !(*this == other);
+    }
+
+private:
+    RunningProductClampState state_{};
+};
+
+static_assert(std::is_trivially_copyable_v<RunningProductClamp>);
 
 // ============================================================================
 // 8. Zero-Heap L=32 Speculative Gate-Buffer-Rollback (Opus Packet #7)
