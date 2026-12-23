@@ -822,6 +822,28 @@ int main() {
                 std::fprintf(stderr, "FAIL: KVarN K4V%d verify(M=16) cosine %.6f < %.2f\n", v_bits, cos16, min_cos);
                 return 1;
             }
+
+            // Single-launch prefill KVarN parity: M=64 (split_k=8) and M=280 (DIRECT_OUT split_k=1)
+            for (int Mp : {64, 280}) {
+                launch_mg_gqa_attention(dq, dk_ref, dv_ref, dout_ref, T - Mp, Mp, HQ, HKV, D, 0, n_pages * 128, stream, dg, dpart, nullptr, nullptr, dpt);
+                launch_mg_gqa_attention_kvarn(dq, dtiles, tb, dk_tail, dv_tail, dpt, dout_kv, T - Mp, Mp, HQ, HKV, v_bits, stream, dg, dpart);
+                check_cuda(cudaStreamSynchronize(stream), "sync kv_kvarn_prefill");
+                std::vector<float> ref_mp(size_t(Mp) * QD), got_mp(size_t(Mp) * QD);
+                check_cuda(cudaMemcpy(ref_mp.data(), dout_ref, ref_mp.size() * sizeof(float), cudaMemcpyDeviceToHost), "cp_oref_mp");
+                check_cuda(cudaMemcpy(got_mp.data(), dout_kv, got_mp.size() * sizeof(float), cudaMemcpyDeviceToHost), "cp_okv_mp");
+                double dotp = 0.0, nrp = 0.0, ngp = 0.0;
+                for (size_t i = 0; i < ref_mp.size(); ++i) {
+                    dotp += double(ref_mp[i]) * double(got_mp[i]);
+                    nrp  += double(ref_mp[i]) * double(ref_mp[i]);
+                    ngp  += double(got_mp[i]) * double(got_mp[i]);
+                }
+                const double cosp = dotp / (std::sqrt(nrp * ngp) + 1e-12);
+                std::printf("[test_muse_glimmer] KVarN K4V%d prefill(M=%d) parity cosine=%.6f\n", v_bits, Mp, cosp);
+                if (cosp < min_cos) {
+                    std::fprintf(stderr, "FAIL: KVarN K4V%d prefill(M=%d) cosine %.6f < %.2f\n", v_bits, Mp, cosp, min_cos);
+                    return 1;
+                }
+            }
         }
 
         cudaFree(dk); cudaFree(dv); cudaFree(dkn); cudaFree(dq); cudaFree(dg);

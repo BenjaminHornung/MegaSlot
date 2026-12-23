@@ -1590,7 +1590,8 @@ void MuseGlimmerEngine::forward_layer_impl(
             const int32_t* eff_pt = page_table;
             int eff_past = past_len;
             const int32_t* eff_d_past = d_past_len;
-            if (pkeys != nullptr && dosa_topk_ > 0 && M <= 16 &&
+            const bool dosa_allow_m = (M <= 16) || (M <= 512 && std::getenv("NEFON_NO_DOSA_PREFILL") == nullptr);
+            if (pkeys != nullptr && dosa_topk_ > 0 && dosa_allow_m &&
                 (d_past_len != nullptr || ((past_len + M) >> 7) > dosa_topk_)) {
                 launch_mg_dosa_select_pages(d_q_, pkeys, page_table, d_dosa_page_table_,
                                             d_dosa_q_fold_, d_dosa_scores_, d_dosa_eff_past_len_,
