@@ -163,6 +163,24 @@ public:
     bool try_reuse_prefix_slot(int slot, int new_pos);
     bool save_session(const std::string& path) const;
     bool load_session(const std::string& path);
+
+    // Host-RAM LRU prefix snapshot cache (protects long conversations from eviction by short/side prompts).
+    size_t host_prefix_budget_bytes() const { return host_prefix_budget_bytes_; }
+    size_t host_prefix_cache_bytes() const { return host_prefix_used_bytes_; }
+    size_t host_prefix_cache_count() const { return host_prefix_cache_.size(); }
+    void clear_host_prefix_cache();
+    bool stash_active_prefix(
+        const std::vector<uint8_t>* df2_kv = nullptr, int df2_pos = 0,
+        const std::vector<uint8_t>* df2_ckpt_kv = nullptr, int df2_ckpt_pos = 0,
+        uint64_t protect_snap_id = 0);
+    bool find_best_host_prefix(
+        const std::vector<int64_t>& prompt_ids, size_t min_lcp,
+        uint64_t& out_snap_id, size_t& out_raw_lcp) const;
+    bool restore_host_prefix(
+        uint64_t snap_id,
+        std::vector<uint8_t>* out_df2_kv = nullptr, int* out_df2_pos = nullptr,
+        std::vector<uint8_t>* out_df2_ckpt_kv = nullptr, int* out_df2_ckpt_pos = nullptr);
+
     const std::vector<int64_t>& history_ids() const { return history_ids_; }
     const std::vector<int64_t>& slot_history(int slot) const { return slot_history_[size_t(slot)]; }
     size_t vram_bytes() const { return arena_.capacity(); }
@@ -350,6 +368,38 @@ private:
     int swa_ckpt_raw_pos_ = 0;
     std::vector<uint8_t> swa_ckpt_buf_;
     void swa_slot0_copy(bool to_host, std::vector<uint8_t>& buf);
+
+    struct HostPrefixSnapshot {
+        uint64_t id = 0;
+        uint64_t last_use_seq = 0;
+        int cur_pos = 0;
+        int last_prefill_compressed_from = -1;
+        int swa_ckpt_pos = 0;
+        int swa_ckpt_raw_pos = 0;
+        int n_pages = 0;
+        std::vector<int64_t> history_ids;
+        std::vector<uint8_t> swa_kv;
+        std::vector<uint8_t> swa_ckpt_kv;
+        std::vector<uint8_t> global_kv;
+        std::vector<uint8_t> global_tail;
+        int df2_pos = 0;
+        std::vector<uint8_t> df2_kv;
+        int df2_ckpt_pos = 0;
+        std::vector<uint8_t> df2_ckpt_kv;
+
+        size_t approx_bytes() const {
+            return history_ids.size() * sizeof(int64_t) +
+                   swa_kv.size() + swa_ckpt_kv.size() +
+                   global_kv.size() + global_tail.size() +
+                   df2_kv.size() + df2_ckpt_kv.size();
+        }
+    };
+    size_t host_prefix_budget_bytes_ = 0;
+    size_t host_prefix_used_bytes_ = 0;
+    uint64_t host_prefix_next_id_ = 1;
+    uint64_t host_prefix_use_seq_ = 0;
+    std::vector<HostPrefixSnapshot> host_prefix_cache_;
+
     std::function<bool()> cancel_check_;
 
     bool use_m1_graph_ = true;

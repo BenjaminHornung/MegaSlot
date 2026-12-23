@@ -29,6 +29,12 @@ public:
     void reset();
     void save_checkpoint(int pos);
     bool restore_checkpoint(int pos);
+    bool export_kv_snapshot(
+        std::vector<uint8_t>& out_kv, int& out_pos,
+        std::vector<uint8_t>& out_ckpt_kv, int& out_ckpt_pos) const;
+    bool import_kv_snapshot(
+        const std::vector<uint8_t>& kv, int pos,
+        const std::vector<uint8_t>* ckpt_kv = nullptr, int ckpt_pos = 0);
 
     // Update DFlash2's context KV cache with `M_acc` newly accepted tokens whose
     // 5-layer target taps `[5, taps_stride, H]` reside in `d_taps_buf_` (from verify_block).

@@ -977,9 +977,13 @@ inline std::string classify_prefix_miss_reason(
     bool swa_clamped,
     bool photon_cleared,
     bool reuse_failed,
-    bool session_switched = false)
+    bool session_switched = false,
+    bool host_restored = false)
 {
     if (prefix_hit > 0) {
+        if (host_restored) {
+            return swa_clamped ? "hit_host_swa_clamped" : "hit_host_restore";
+        }
         return swa_clamped ? "hit_swa_clamped" : "hit";
     }
     if (hist_size == 0) return "cold_empty";
@@ -987,6 +991,62 @@ inline std::string classify_prefix_miss_reason(
     if (photon_cleared) return "photon_min_tokens";
     if (reuse_failed) return "swa_window_miss";
     return "mismatch_at_" + std::to_string(raw_lcp);
+}
+
+// Pure-logic selection/dedup/eviction policy for Host-RAM LRU prefix snapshot caches.
+// Protects active large threads (>= 16K tokens) from being evicted by short side/utility prompts.
+struct HostPrefixMeta {
+    uint64_t id = 0;
+    uint64_t last_use_seq = 0;
+    int cur_pos = 0;
+    size_t bytes = 0;
+};
+
+inline size_t compute_token_lcp(const std::vector<int64_t>& a, const std::vector<int64_t>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return i;
+}
+
+// Returns index of an existing entry superseded by `new_hist` (direct continuation sharing
+// >= 75% of the existing entry's tokens and >= min_lcp), or size_t(-1) if none.
+inline size_t find_superseded_host_prefix(
+    const std::vector<const std::vector<int64_t>*>& existing_hists,
+    const std::vector<int64_t>& new_hist,
+    size_t min_lcp = 512)
+{
+    size_t best_idx = static_cast<size_t>(-1);
+    size_t best_lcp = 0;
+    for (size_t i = 0; i < existing_hists.size(); ++i) {
+        const auto* h = existing_hists[i];
+        if (!h || h->empty()) continue;
+        const size_t lcp = compute_token_lcp(*h, new_hist);
+        if (lcp >= min_lcp && lcp * 4 >= h->size() * 3 && lcp > best_lcp) {
+            best_lcp = lcp;
+            best_idx = i;
+        }
+    }
+    return best_idx;
+}
+
+// Weighted LRU victim selection: large contexts (>= 16K tokens) receive a +8-turn recency bonus
+// over small side prompts so utility/title/tool calls never evict a long main conversation.
+inline size_t select_host_prefix_eviction_victim(const std::vector<HostPrefixMeta>& entries) {
+    if (entries.empty()) return static_cast<size_t>(-1);
+    size_t victim = 0;
+    auto eff_rank = [](const HostPrefixMeta& m) -> uint64_t {
+        return m.last_use_seq + (m.cur_pos >= 16384 ? 8ULL : 0ULL);
+    };
+    uint64_t best_rank = eff_rank(entries[0]);
+    for (size_t i = 1; i < entries.size(); ++i) {
+        const uint64_t r = eff_rank(entries[i]);
+        if (r < best_rank || (r == best_rank && entries[i].cur_pos < entries[victim].cur_pos)) {
+            best_rank = r;
+            victim = i;
+        }
+    }
+    return victim;
 }
 
 } // namespace hf
