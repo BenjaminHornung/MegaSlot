@@ -7794,7 +7794,7 @@ void launch_iq_q8in_dispatch(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
-template <uint32_t TYPE, bool FUSED_GATE_UP = false, bool T32 = false>
+template <uint32_t TYPE, bool FUSED_GATE_UP = false, bool T32 = false, bool SPLIT_K = false>
 __global__ __launch_bounds__(256)
 void ggml_linear_iq_bm64_bn64_bk128_q8in_gfx11_kernel(
     const uint8_t* __restrict__ W_dev,
@@ -7864,11 +7864,18 @@ void ggml_linear_iq_bm64_bn64_bk128_q8in_gfx11_kernel(
     float u_acc1[FUSED_GATE_UP ? 8 : 1] = {};
 
     const int n_sb = K >> 8;
+    int sb_start = 0, sb_end = n_sb;
+    if constexpr (SPLIT_K && !FUSED_GATE_UP) {
+        const int sid = int(blockIdx.z), ns = int(gridDim.z);
+        sb_start = (sid * n_sb) / ns;
+        sb_end   = ((sid + 1) * n_sb) / ns;
+    }
+    const bool warp_active = (cta_m + wm * 16 < M);
     const int m_off = wm * 16 + l16;
     const int col0 = wn * 32 + l16;
     const int col1 = wn * 32 + 16 + l16;
 
-    for (int sb = 0; sb < n_sb; ++sb) {
+    for (int sb = sb_start; sb < sb_end; ++sb) {
         const size_t t32_off = T32
             ? ((size_t(blockIdx.x * 2 + (b_r >> 5)) * size_t(n_sb) + size_t(sb)) * (32 * SB_BYTES) + size_t(b_r & 31) * SB_BYTES)
             : 0;
@@ -7907,6 +7914,7 @@ void ggml_linear_iq_bm64_bn64_bk128_q8in_gfx11_kernel(
             __syncthreads();
 
             auto run_wmma_pass = [&](float* p_acc0, float* p_acc1) {
+                if (!warp_active) return;
                 #pragma unroll
                 for (int sg = 0; sg < 4; ++sg) {
                     const int gg = half * 4 + sg;
@@ -8004,13 +8012,18 @@ void ggml_linear_iq_bm64_bn64_bk128_q8in_gfx11_kernel(
                 }
             }
         }
-    } else {
+    } else if (warp_active) {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int gm = cta_m + wm * 16 + 2 * i + hi;
             if (gm < M) {
-                if (n0 < N) Y_f32[size_t(gm) * size_t(N) + size_t(n0)] = acc0[i];
-                if (n1 < N) Y_f32[size_t(gm) * size_t(N) + size_t(n1)] = acc1[i];
+                if constexpr (SPLIT_K) {
+                    if (n0 < N) atomicAdd(&Y_f32[size_t(gm) * size_t(N) + size_t(n0)], acc0[i]);
+                    if (n1 < N) atomicAdd(&Y_f32[size_t(gm) * size_t(N) + size_t(n1)], acc1[i]);
+                } else {
+                    if (n0 < N) Y_f32[size_t(gm) * size_t(N) + size_t(n0)] = acc0[i];
+                    if (n1 < N) Y_f32[size_t(gm) * size_t(N) + size_t(n1)] = acc1[i];
+                }
             }
         }
     }
@@ -8022,9 +8035,123 @@ void launch_iq_q8in_prefill_dispatch(
     float* y_f32, int M, int N, int K, cudaStream_t stream)
 {
     const size_t rb = row_bytes(TYPE, K);
-    dim3 grid((N + 63) / 64, (M + 63) / 64);
-    ggml_linear_iq_bm64_bn64_bk128_q8in_gfx11_kernel<TYPE, false, T32><<<grid, 256, 0, stream>>>(
-        static_cast<const uint8_t*>(W_dev), nullptr, x_i8, x_scale, y_f32, nullptr, nullptr, M, N, K, rb);
+    const int gx = (N + 63) / 64;
+    const int gy = (M + 63) / 64;
+    const int n_sb = K >> 8;
+    const int total_mn = gx * gy;
+    static const int prefill_sk_target = []() {
+        const char* e = std::getenv("NEFON_IQ_PREFILL_SK_TARGET");
+        if (e && e[0]) return std::max(1, std::atoi(e));
+#if defined(__HIP_PLATFORM_AMD__)
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            prop.multiProcessorCount > 0) {
+#if defined(NEFON_HIP_ARCH_RDNA35) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
+            return std::max(64, prop.multiProcessorCount * 4);
+#else
+            const bool is_rdna35 = (std::strncmp(prop.gcnArchName, "gfx115", 6) == 0);
+            if (prop.integrated != 0 || is_rdna35) return std::max(64, prop.multiProcessorCount * 4);
+            return std::max(256, prop.multiProcessorCount * 8);
+#endif
+        }
+#endif
+        return 256;
+    }();
+    const int sk = (total_mn < prefill_sk_target && n_sb >= 4)
+        ? std::min(8, std::max(1, prefill_sk_target / std::max(1, total_mn)))
+        : 1;
+    if (sk > 1) {
+        HF_CUDA_CHECK(cudaMemsetAsync(y_f32, 0, size_t(M) * size_t(N) * sizeof(float), stream));
+        dim3 grid(gx, gy, sk);
+        ggml_linear_iq_bm64_bn64_bk128_q8in_gfx11_kernel<TYPE, false, T32, true><<<grid, 256, 0, stream>>>(
+            static_cast<const uint8_t*>(W_dev), nullptr, x_i8, x_scale, y_f32, nullptr, nullptr, M, N, K, rb);
+    } else {
+        dim3 grid(gx, gy);
+        ggml_linear_iq_bm64_bn64_bk128_q8in_gfx11_kernel<TYPE, false, T32, false><<<grid, 256, 0, stream>>>(
+            static_cast<const uint8_t*>(W_dev), nullptr, x_i8, x_scale, y_f32, nullptr, nullptr, M, N, K, rb);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+template <uint32_t TYPE>
+__global__ __launch_bounds__(256)
+void ggml_iq_t32_to_bf16_kernel(
+    const uint8_t* __restrict__ W_t32,
+    __nv_bfloat16* __restrict__ dst_bf16,
+    int K, int n_sb)
+{
+    constexpr bool HAS_HALF_SCALE =
+        (TYPE == uint32_t(GgmlType::IQ2_XS)) || (TYPE == uint32_t(GgmlType::IQ2_S)) ||
+        (TYPE == uint32_t(GgmlType::Q3_K))   || (TYPE == uint32_t(GgmlType::IQ1_M)) ||
+        (TYPE == uint32_t(GgmlType::Q2_K));
+    constexpr bool HAS_MIN = (TYPE == uint32_t(GgmlType::Q2_K));
+    constexpr size_t SB_BYTES =
+        (TYPE == uint32_t(GgmlType::IQ3_S))   ? 110 :
+        (TYPE == uint32_t(GgmlType::IQ3_XXS)) ? 98 :
+        (TYPE == uint32_t(GgmlType::IQ2_XXS)) ? 66 :
+        (TYPE == uint32_t(GgmlType::IQ2_XS))  ? 74 :
+        (TYPE == uint32_t(GgmlType::IQ2_S))   ? 82 :
+        (TYPE == uint32_t(GgmlType::Q3_K))    ? 110 :
+        (TYPE == uint32_t(GgmlType::IQ1_S))   ? 50 :
+        (TYPE == uint32_t(GgmlType::IQ1_M))   ? 56 :
+        (TYPE == uint32_t(GgmlType::Q8_0))    ? 272 :
+        (TYPE == uint32_t(GgmlType::Q2_K))    ? 84 :
+        (TYPE == uint32_t(GgmlType::Q2_0))    ? 72 : 136;
+
+    const int tile32 = int(blockIdx.x);
+    const int sb     = int(blockIdx.y);
+    const int tid    = int(threadIdx.x); // 0..255
+    const int r      = tid >> 3;         // 0..31
+    const int g      = tid & 7;          // 0..7
+
+    const uint8_t* blk = W_t32 + ((size_t(tile32) * size_t(n_sb) + size_t(sb)) * 32ULL + size_t(r)) * SB_BYTES;
+    int8_t q8[32];
+    float db0 = 0.0f, db1 = 0.0f, dm0 = 0.0f, dm1 = 0.0f;
+    dequant_iq_group32_to_i8<TYPE>(blk, g, q8, db0, db1, dm0, dm1);
+
+    __nv_bfloat16* out = dst_bf16 + size_t(tile32 * 32 + r) * size_t(K) + size_t(sb * 256 + g * 32);
+    const float s0 = db0;
+    const float s1 = HAS_HALF_SCALE ? db1 : db0;
+    const float m0 = HAS_MIN ? dm0 : 0.0f;
+    const float m1 = HAS_MIN ? dm1 : 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        uint4 pack;
+        uint32_t* p32 = reinterpret_cast<uint32_t*>(&pack);
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int idx = j * 8 + u * 2;
+            const __nv_bfloat162 b = __halves2bfloat162(
+                __float2bfloat16(float(q8[idx + 0]) * s0 - m0),
+                __float2bfloat16(float(q8[idx + 1]) * s0 - m0));
+            p32[u] = *reinterpret_cast<const uint32_t*>(&b);
+        }
+        *reinterpret_cast<uint4*>(out + j * 8) = pack;
+    }
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        uint4 pack;
+        uint32_t* p32 = reinterpret_cast<uint32_t*>(&pack);
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int idx = 16 + j * 8 + u * 2;
+            const __nv_bfloat162 b = __halves2bfloat162(
+                __float2bfloat16(float(q8[idx + 0]) * s1 - m1),
+                __float2bfloat16(float(q8[idx + 1]) * s1 - m1));
+            p32[u] = *reinterpret_cast<const uint32_t*>(&b);
+        }
+        *reinterpret_cast<uint4*>(out + 16 + j * 8) = pack;
+    }
+}
+
+template <uint32_t TYPE>
+void launch_iq_t32_to_bf16_tile(
+    const uint8_t* w_t32_tile, __nv_bfloat16* dst_bf16,
+    int tn, int K, int n_sb, cudaStream_t stream)
+{
+    dim3 grid(tn >> 5, n_sb);
+    ggml_iq_t32_to_bf16_kernel<TYPE><<<grid, 256, 0, stream>>>(w_t32_tile, dst_bf16, K, n_sb);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -8148,6 +8275,63 @@ bool launch_ggml_iq_t32_linear_q8_in(
         case uint32_t(GgmlType::Q2_0):    launch_iq_q8in_dispatch<uint32_t(GgmlType::Q2_0), true>(W_t32, x_i8, x_scale, y_f32, M, N, K, stream); return true;
         default: return false;
     }
+}
+
+bool launch_ggml_iq_t32_linear_bf16_in(
+    uint32_t type, const void* W_t32,
+    const __nv_bfloat16* x_bf16_buf, float* y_f32,
+    int M, int N, int K,
+    __nv_bfloat16* w_bf16_scratch, size_t w_bf16_scratch_elems,
+    __nv_bfloat16* y_bf16_scratch, cublasHandle_t cublas, cudaStream_t stream)
+{
+    if (M <= 0 || N <= 0 || K <= 0 || (N & 31) != 0 || (K & 255) != 0 ||
+        w_bf16_scratch == nullptr || y_bf16_scratch == nullptr ||
+        !supports_iq_linear_q8_in(type) || std::getenv("NEFON_NO_IQ_BF16_PREFILL") != nullptr) {
+        return false;
+    }
+    const int n_sb = K >> 8;
+    const size_t rb = row_bytes(type, K);
+    const int max_tile_n = int((w_bf16_scratch_elems / size_t(K)) & ~31ULL);
+    if (max_tile_n < 32) return false;
+    const uint8_t* w_base = static_cast<const uint8_t*>(W_t32);
+    const float alpha = 1.0f, beta = 0.0f;
+    for (int n0 = 0; n0 < N; n0 += max_tile_n) {
+        const int tn = std::min(max_tile_n, N - n0);
+        const uint8_t* w_tile = w_base + size_t(n0) * rb;
+        switch (type) {
+            case uint32_t(GgmlType::IQ3_S):   launch_iq_t32_to_bf16_tile<uint32_t(GgmlType::IQ3_S)>(w_tile, w_bf16_scratch, tn, K, n_sb, stream); break;
+            case uint32_t(GgmlType::IQ3_XXS): launch_iq_t32_to_bf16_tile<uint32_t(GgmlType::IQ3_XXS)>(w_tile, w_bf16_scratch, tn, K, n_sb, stream); break;
+            case uint32_t(GgmlType::IQ2_XXS): launch_iq_t32_to_bf16_tile<uint32_t(GgmlType::IQ2_XXS)>(w_tile, w_bf16_scratch, tn, K, n_sb, stream); break;
+            case uint32_t(GgmlType::IQ2_XS):  launch_iq_t32_to_bf16_tile<uint32_t(GgmlType::IQ2_XS)>(w_tile, w_bf16_scratch, tn, K, n_sb, stream); break;
+            case uint32_t(GgmlType::IQ2_S):   launch_iq_t32_to_bf16_tile<uint32_t(GgmlType::IQ2_S)>(w_tile, w_bf16_scratch, tn, K, n_sb, stream); break;
+            case uint32_t(GgmlType::IQ4_XS):  launch_iq_t32_to_bf16_tile<uint32_t(GgmlType::IQ4_XS)>(w_tile, w_bf16_scratch, tn, K, n_sb, stream); break;
+            case uint32_t(GgmlType::Q3_K):    launch_iq_t32_to_bf16_tile<uint32_t(GgmlType::Q3_K)>(w_tile, w_bf16_scratch, tn, K, n_sb, stream); break;
+            case uint32_t(GgmlType::IQ1_S):   launch_iq_t32_to_bf16_tile<uint32_t(GgmlType::IQ1_S)>(w_tile, w_bf16_scratch, tn, K, n_sb, stream); break;
+            case uint32_t(GgmlType::IQ1_M):   launch_iq_t32_to_bf16_tile<uint32_t(GgmlType::IQ1_M)>(w_tile, w_bf16_scratch, tn, K, n_sb, stream); break;
+            case uint32_t(GgmlType::Q8_0):    launch_iq_t32_to_bf16_tile<uint32_t(GgmlType::Q8_0)>(w_tile, w_bf16_scratch, tn, K, n_sb, stream); break;
+            case uint32_t(GgmlType::Q2_K):    launch_iq_t32_to_bf16_tile<uint32_t(GgmlType::Q2_K)>(w_tile, w_bf16_scratch, tn, K, n_sb, stream); break;
+            case uint32_t(GgmlType::Q2_0):    launch_iq_t32_to_bf16_tile<uint32_t(GgmlType::Q2_0)>(w_tile, w_bf16_scratch, tn, K, n_sb, stream); break;
+            default: return false;
+        }
+        cublasSetStream(cublas, stream);
+        // Always output BF16 with CUBLAS_COMPUTE_32F to avoid rocBLAS BF16->F32 fallback on AMD RDNA3.
+        cublasStatus_t st = cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            tn, M, K, &alpha,
+            w_bf16_scratch, CUDA_R_16BF, K,
+            x_bf16_buf, CUDA_R_16BF, K,
+            &beta, y_bf16_scratch, CUDA_R_16BF, tn,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("launch_ggml_iq_t32_linear_bf16_in: cublasGemmEx failed (" + std::to_string(int(st)) + ")");
+        }
+        const size_t tot4 = size_t(M) * size_t(tn >> 2);
+        bf16_tile_to_f32_strided_vec4_kernel<<<int((tot4 + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<const uint2*>(y_bf16_scratch),
+            reinterpret_cast<float4*>(y_f32), M, N >> 2, n0 >> 2, tn >> 2);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+    }
+    return true;
 }
 
 bool launch_ggml_iq_t32_gate_up_silu_q8_in(
@@ -10914,6 +11098,9 @@ bool launch_ggml_q4k_t32_linear_q8_in(
 bool launch_ggml_iq_t32_linear_q8_in(
     uint32_t, const void*, const int8_t*, const float*, float*,
     int, int, int, cudaStream_t) { return false; }
+bool launch_ggml_iq_t32_linear_bf16_in(
+    uint32_t, const void*, const __nv_bfloat16*, float*, int, int, int,
+    __nv_bfloat16*, size_t, __nv_bfloat16*, cublasHandle_t, cudaStream_t) { return false; }
 bool launch_ggml_iq_t32_gate_up_silu_q8_in(
     uint32_t, const void*, uint32_t, const void*, const int8_t*, const float*,
     int8_t*, float*, int, int, int, cudaStream_t) { return false; }

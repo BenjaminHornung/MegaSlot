@@ -198,6 +198,13 @@ bool launch_ggml_iq_t32_linear_q8_in(
     const int8_t* x_i8, const float* x_scale,
     float* y_f32, int M, int N, int K, cudaStream_t stream);
 
+bool launch_ggml_iq_t32_linear_bf16_in(
+    uint32_t type, const void* W_t32,
+    const __nv_bfloat16* x_bf16_buf, float* y_f32,
+    int M, int N, int K,
+    __nv_bfloat16* w_bf16_scratch, size_t w_bf16_scratch_elems,
+    __nv_bfloat16* y_bf16_scratch, cublasHandle_t cublas, cudaStream_t stream);
+
 bool launch_ggml_iq_t32_gate_up_silu_q8_in(
     uint32_t type_gate, const void* W_gate_t32,
     uint32_t type_up, const void* W_up_t32,
