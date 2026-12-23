@@ -846,6 +846,23 @@ int main() {
             }
         }
 
+        // SWA FP16 WMMA prefill parity (M=64 split-K and M=280 DIRECT_OUT, sliding_window=256) vs M=1 decode
+        for (int Mp : {64, 280}) {
+            launch_mg_gqa_attention(dq, dk_ref, dv_ref, dout_ref, T - Mp, Mp, HQ, HKV, D, 256, n_pages * 128, stream, dg, dpart, nullptr, nullptr, dpt);
+            launch_mg_gqa_attention(dq + size_t(Mp - 1) * QD, dk_ref, dv_ref, dout_kv, T - 1, 1, HQ, HKV, D, 256, n_pages * 128, stream, dg + size_t(Mp - 1) * QD, dpart, nullptr, nullptr, dpt);
+            check_cuda(cudaStreamSynchronize(stream), "sync swa_wmma_prefill");
+            std::vector<float> got_last(QD), ref_last(QD);
+            check_cuda(cudaMemcpy(got_last.data(), dout_ref + size_t(Mp - 1) * QD, QD * sizeof(float), cudaMemcpyDeviceToHost), "cp_swa_got");
+            check_cuda(cudaMemcpy(ref_last.data(), dout_kv, QD * sizeof(float), cudaMemcpyDeviceToHost), "cp_swa_ref");
+            float swa_diff = 0.0f;
+            for (int i = 0; i < QD; ++i) swa_diff = std::fmax(swa_diff, std::fabs(got_last[i] - ref_last[i]));
+            std::printf("[test_muse_glimmer] SWA FP16 WMMA prefill(M=%d, win=256) vs M=1 max_diff=%.6f\n", Mp, swa_diff);
+            if (swa_diff >= 2e-2f) {
+                std::fprintf(stderr, "FAIL: SWA FP16 WMMA prefill(M=%d) max_diff=%.6f >= 0.02\n", Mp, swa_diff);
+                return 1;
+            }
+        }
+
         cudaFree(dk); cudaFree(dv); cudaFree(dkn); cudaFree(dq); cudaFree(dg);
         cudaFree(dqd); cudaFree(dgd); cudaFree(dout_ref); cudaFree(dout_kv); cudaFree(dpart);
         cudaFree(dk_ref); cudaFree(dv_ref); cudaFree(dk_tail); cudaFree(dv_tail); cudaFree(dkv_scr);

@@ -271,6 +271,10 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
         }
     }
     max_chunk_   = std::clamp(req_chunk > 0 ? req_chunk : 2048, 1, std::min(2048, max_seq_len_));
+    // Default dense GGUF prefill chunks to 512 so BF16 activation + weight tiles fit in RDNA3
+    // 96 MiB Infinity Cache and incremental chunks stay within DoSA++ prefill (M <= 512), while
+    // keeping max_chunk_ for PHOTON layer-0 pooling. Explicit --prefill-chunk / HF_PREFILL_CHUNK overrides.
+    dense_chunk_ = (req_chunk > 0 || is_exl3_) ? max_chunk_ : std::min(max_chunk_, 512);
     swa_cap_     = std::min(cfg_.sliding_window > 0 ? (cfg_.sliding_window + 32) : 2080, max_seq_len_);
     max_batch_slots_ = use_kvarn_global_ ? 1 : std::clamp(opt.max_batch_slots, 1, 32);
     if (!use_kvarn_global_) {
@@ -2290,7 +2294,7 @@ int32_t MuseGlimmerEngine::prefill_slot(int slot, const int64_t* h_tokens, int n
         : 0;
     int offset = 0;
     while (offset < num_tokens) {
-        int chunk = std::min(max_chunk_, num_tokens - offset);
+        int chunk = std::min(dense_chunk_, num_tokens - offset);
         if (aligned_end > 0 && offset < aligned_end && offset + chunk > aligned_end) {
             chunk = aligned_end - offset;
         }
@@ -2679,7 +2683,7 @@ int32_t MuseGlimmerEngine::prefill_with_taps(
     int32_t last_tok = 0;
     int offset = 0;
     while (offset < num_tokens) {
-        const int chunk = std::min(max_chunk_, num_tokens - offset);
+        const int chunk = std::min(dense_chunk_, num_tokens - offset);
         const bool is_last = (offset + chunk == num_tokens);
         const int past = cur_pos_;
         last_tok = forward_chunk(h_tokens + offset, chunk, is_last, is_last ? h_logits_out : nullptr,

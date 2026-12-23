@@ -2096,7 +2096,7 @@ void mg_gqa_attention_d128_m_combine_kernel(
 }
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
-template <bool IS_INT8>
+template <bool IS_INT8, bool DIRECT_OUT = false>
 __global__ __launch_bounds__(256)
 void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
     const float* __restrict__ q,
@@ -2111,7 +2111,11 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
     int sliding_window, int cache_capacity,
     const int32_t* __restrict__ d_page_table = nullptr,
     const uint32_t* __restrict__ d_tree_mask = nullptr,
-    const int32_t* __restrict__ d_tree_depth = nullptr)
+    const int32_t* __restrict__ d_tree_depth = nullptr,
+    const float* __restrict__ gate = nullptr,
+    float* __restrict__ out = nullptr,
+    __nv_bfloat16* __restrict__ out_bf16 = nullptr,
+    __half* __restrict__ out_f16 = nullptr)
 {
     typedef short    wmma_bf16x16_t __attribute__((ext_vector_type(16)));
     typedef float    wmma_f32x8_t   __attribute__((ext_vector_type(8)));
@@ -2272,7 +2276,7 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
                 tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4));
                 tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 8));
                 const float new_max = fmaxf(m_max[i], tmax);
-                const float alpha = __expf(m_max[i] - new_max);
+                const float alpha = (m_max[i] > -1e20f) ? __expf(m_max[i] - new_max) : 0.0f;
                 const float p = k_ok ? __expf(s - new_max) : 0.0f;
                 float tsum = p;
                 tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 1);
@@ -2301,15 +2305,31 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int qh = kvh * 16 + 2 * i + hi;
-            const size_t p_idx = ((size_t(m) * size_t(n_q_heads) + size_t(qh)) * size_t(split_k) + size_t(sp)) * 130;
-            if (l16 == 0) {
-                d_partial[p_idx + 128] = m_max[i];
-                d_partial[p_idx + 129] = l_sum[i];
-            }
             const float inv_l = (l_sum[i] > 0.0f) ? (1.0f / l_sum[i]) : 0.0f;
-            #pragma unroll
-            for (int dc = 0; dc < 8; ++dc) {
-                d_partial[p_idx + dc * 16 + l16] = o_acc[dc][i] * inv_l;
+            if constexpr (DIRECT_OUT) {
+                const size_t q_base = (size_t(m) * size_t(n_q_heads) + size_t(qh)) * 128ULL;
+                #pragma unroll
+                for (int dc = 0; dc < 8; ++dc) {
+                    const int d = dc * 16 + l16;
+                    float val = o_acc[dc][i] * inv_l;
+                    if (gate) {
+                        const float g = gate[q_base + d];
+                        val *= 1.0f / (1.0f + __expf(-g));
+                    }
+                    if (out)      out[q_base + d]      = val;
+                    if (out_bf16) out_bf16[q_base + d] = __float2bfloat16(val);
+                    if (out_f16)  out_f16[q_base + d]  = __float2half(val);
+                }
+            } else {
+                const size_t p_idx = ((size_t(m) * size_t(n_q_heads) + size_t(qh)) * size_t(split_k) + size_t(sp)) * 130;
+                if (l16 == 0) {
+                    d_partial[p_idx + 128] = m_max[i];
+                    d_partial[p_idx + 129] = l_sum[i];
+                }
+                #pragma unroll
+                for (int dc = 0; dc < 8; ++dc) {
+                    d_partial[p_idx + dc * 16 + l16] = o_acc[dc][i] * inv_l;
+                }
             }
         }
     }
@@ -2728,6 +2748,26 @@ void launch_mg_gqa_attention_i8(
         return;
     }
     if (M > 1 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+        if (M > 16 && d_past_len == nullptr && std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
+            if (M >= 256 || d_partial == nullptr || (past_len + M) < 128) {
+                dim3 grid((M + 7) / 8, n_kv_heads, 1);
+                mg_gqa_attention_d128_gqa16_wmma_m8_kernel<true, true><<<grid, 256, 0, stream>>>(
+                    q, k_cache, v_cache, k_scale, v_scale, nullptr, 1, past_len, nullptr,
+                    M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
+                    nullptr, nullptr, gate, out, out_bf16, out_f16);
+                return;
+            }
+            const int split_k = (M <= 32) ? 16 : ((M <= 64) ? 8 : ((M <= 128) ? 4 : 2));
+            dim3 grid((M + 7) / 8, n_kv_heads, split_k);
+            mg_gqa_attention_d128_gqa16_wmma_m8_kernel<true, false><<<grid, 256, 0, stream>>>(
+                q, k_cache, v_cache, k_scale, v_scale, d_partial, split_k, past_len, nullptr,
+                M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table);
+            mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
+                d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16);
+            return;
+        }
+#endif
         if (M > 16 && M <= 1024 && sliding_window == 0 && past_len >= 1024 &&
             d_partial != nullptr && d_past_len == nullptr) {
             for (int m0 = 0; m0 < M; m0 += 16) {
@@ -2808,6 +2848,26 @@ void launch_mg_gqa_attention(
             return;
         }
         if (M > 1 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+            if (M > 16 && d_past_len == nullptr && std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
+                if (M >= 256 || d_partial == nullptr || (past_len + M) < 128) {
+                    dim3 grid((M + 7) / 8, n_kv_heads, 1);
+                    mg_gqa_attention_d128_gqa16_wmma_m8_kernel<false, true><<<grid, 256, 0, stream>>>(
+                        q, k_cache, v_cache, nullptr, nullptr, nullptr, 1, past_len, nullptr,
+                        M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
+                        nullptr, nullptr, gate, out, out_bf16, out_f16);
+                    return;
+                }
+                const int split_k = (M <= 32) ? 16 : ((M <= 64) ? 8 : ((M <= 128) ? 4 : 2));
+                dim3 grid((M + 7) / 8, n_kv_heads, split_k);
+                mg_gqa_attention_d128_gqa16_wmma_m8_kernel<false, false><<<grid, 256, 0, stream>>>(
+                    q, k_cache, v_cache, nullptr, nullptr, d_partial, split_k, past_len, nullptr,
+                    M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table);
+                mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
+                    d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16);
+                return;
+            }
+#endif
             if (M > 16 && M <= 1024 && sliding_window == 0 && past_len >= 1024 &&
                 d_partial != nullptr && d_past_len == nullptr) {
                 for (int m0 = 0; m0 < M; m0 += 16) {

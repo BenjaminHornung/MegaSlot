@@ -244,7 +244,8 @@ private:
 
     int max_seq_len_ = 32768;
     int max_chunk_   = 256;
-    int swa_cap_     = 2048;
+    int dense_chunk_ = 256;
+    int swa_cap_     = 2080;
     int max_batch_slots_ = 1;
     int num_global_pages_ = 0;
     int max_pages_per_slot_ = 0;
