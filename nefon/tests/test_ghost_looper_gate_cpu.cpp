@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 namespace gl = hf::nemochonk::ghost_looper;
@@ -657,6 +658,24 @@ void test_ghost_generate_gate() {
 
         mask_gate.reset_masked_inf_fallbacks();
         CHECK(mask_gate.masked_inf_fallbacks() == 0);
+
+        // Regression test (ReReview P2-1): atomic counter stays copy/move-able.
+        static_assert(std::is_copy_constructible_v<gl::GhostGenerateGate>);
+        static_assert(std::is_copy_assignable_v<gl::GhostGenerateGate>);
+        static_assert(std::is_move_constructible_v<gl::GhostGenerateGate>);
+        static_assert(std::is_move_assignable_v<gl::GhostGenerateGate>);
+        const auto ms_bump = mask_gate.evaluate_stage1_logits(z1_m.data(), K);
+        CHECK(ms_bump.masked_inf_fallback && mask_gate.masked_inf_fallbacks() == 1);
+        gl::GhostGenerateGate copied_ctor(mask_gate);
+        CHECK(copied_ctor.masked_inf_fallbacks() == 1);
+        gl::GhostGenerateGate copied_assign;
+        copied_assign = copied_ctor;
+        CHECK(copied_assign.masked_inf_fallbacks() == 1);
+        gl::GhostGenerateGate moved_ctor(std::move(copied_assign));
+        CHECK(moved_ctor.masked_inf_fallbacks() == 1);
+        gl::GhostGenerateGate moved_assign;
+        moved_assign = std::move(moved_ctor);
+        CHECK(moved_assign.masked_inf_fallbacks() == 1);
     }
     CHECK(c_accepted == 0);
 
@@ -967,6 +986,52 @@ void test_evaluate_ghost_controls() {
     CHECK(r_off.max_orth_cos_z1 < 1e-12);
     CHECK(r_off.max_orth_mean_abs < 1e-12);
 
+    // (a3) Regression test (ReReview P1-5): exact float counterexample
+    // V=64, z1={100.0f, 104.0f x32, 105.0f x31}, gold_idx=0,
+    // z2[i] = 100.0f + 0.8f * (z1[i] - 100.0f) MUST reject!
+    {
+        std::vector<float> z1_fc(V, 104.0f);
+        z1_fc[0] = 100.0f;
+        for (size_t i = 33; i < V; ++i) {
+            z1_fc[i] = 105.0f;
+        }
+        std::vector<float> z2_fc(V);
+        for (size_t i = 0; i < V; ++i) {
+            z2_fc[i] = 100.0f + 0.8f * (z1_fc[i] - 100.0f);
+        }
+        const auto r_fc =
+            gl::evaluate_ghost_controls(z1_fc.data(), z2_fc.data(), V, 0);
+        CHECK(r_fc.valid && r_fc.orth_valid);
+        CHECK(r_fc.gain_pass2 > 0.0);
+        CHECK(!r_fc.beats_both_controls);
+
+        std::vector<gl::GhostControlSample<float>> s_fc(4, {z1_fc.data(), z2_fc.data(), V, 0});
+        const auto sum_fc = gl::evaluate_ghost_controls_batch(s_fc);
+        CHECK(sum_fc.count == 4 && !sum_fc.beats_both_controls);
+    }
+
+    // (a4) Regression test (ReReview P1-5): high-offset double (+1e6) pure scaling!
+    {
+        std::vector<double> z1_hi(V, 1e6 + 4.0);
+        z1_hi[0] = 1e6;
+        for (size_t i = 33; i < V; ++i) {
+            z1_hi[i] = 1e6 + 5.0;
+        }
+        std::vector<double> z2_hi(V);
+        for (size_t i = 0; i < V; ++i) {
+            z2_hi[i] = 1e6 + 0.8 * (z1_hi[i] - 1e6);
+        }
+        const auto r_hi =
+            gl::evaluate_ghost_controls(z1_hi.data(), z2_hi.data(), V, 0);
+        CHECK(r_hi.valid && r_hi.orth_valid);
+        CHECK(r_hi.gain_pass2 > 0.0);
+        CHECK(!r_hi.beats_both_controls);
+
+        std::vector<gl::GhostControlSample<double>> s_hi(4, {z1_hi.data(), z2_hi.data(), V, 0});
+        const auto sum_hi = gl::evaluate_ghost_controls_batch(s_hi);
+        CHECK(sum_hi.count == 4 && !sum_hi.beats_both_controls);
+    }
+
     // (b) Real directional multi-hop gain (even WITH exact centered 0.9989 norm ratio!)
     std::vector<double> z1_c(V), z2_real(V);
     double z1_mean = 0.0;
@@ -1096,6 +1161,30 @@ void test_evaluate_ghost_controls() {
     CHECK(sum_real.lcb_net_gain_vs_temp > 1.0 &&
           sum_real.lcb_net_gain_vs_orth > 1.0 &&
           sum_real.lcb_net_gain_vs_orth_p95 > 1.0);
+
+    // (c2) Regression test (ReReview P2-6): Student-t critical values for n = 2..30.
+    {
+        std::vector<gl::GhostControlSample<double>> s2(s_real.begin(), s_real.begin() + 2);
+        std::vector<gl::GhostControlSample<double>> s3(s_real.begin(), s_real.begin() + 3);
+        std::vector<gl::GhostControlSample<double>> s5(s_real.begin(), s_real.begin() + 5);
+        const auto sum2 = gl::evaluate_ghost_controls_batch(s2);
+        const auto sum3 = gl::evaluate_ghost_controls_batch(s3);
+        const auto sum5 = gl::evaluate_ghost_controls_batch(s5);
+        CHECK(std::abs(sum2.lcb_net_gain_vs_temp -
+                       (sum2.mean_net_gain_vs_temp - 12.706205 * sum2.se_net_gain_vs_temp)) < 1e-9);
+        CHECK(std::abs(sum3.lcb_net_gain_vs_temp -
+                       (sum3.mean_net_gain_vs_temp - 4.302653 * sum3.se_net_gain_vs_temp)) < 1e-9);
+        CHECK(std::abs(sum5.lcb_net_gain_vs_temp -
+                       (sum5.mean_net_gain_vs_temp - 2.776445 * sum5.se_net_gain_vs_temp)) < 1e-9);
+        CHECK(std::abs(sum_real.lcb_net_gain_vs_temp -
+                       (sum_real.mean_net_gain_vs_temp - 1.96 * sum_real.se_net_gain_vs_temp)) < 1e-9);
+        // On a noisy n=2 pair where z=1.96 would falsely pass (>0) while t=12.706 rejects (<0).
+        gl::detail::OnlineStats tiny;
+        tiny.push(1.0);
+        tiny.push(2.0);
+        CHECK(tiny.mean - 1.96 * tiny.se() > 0.0);
+        CHECK(tiny.lcb95() < 0.0);
+    }
 
     // (d) Direct reference cross-check & edge cases (Delta=0, V=3, V=2, V=1, NaN)
     const double ref_g_real =

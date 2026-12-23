@@ -891,7 +891,16 @@ void test_p2_regressions() {
     CHECK(!corr.observe_page_cov_matrix(m_inf.data(), 0.0f), "Inf in m_p rejected");
     CHECK(!corr.observe_page_cov_matrix(m_ok.data(), std::numeric_limits<float>::quiet_NaN()),
           "NaN ema_decay rejected in observe_page_cov_matrix");
-    CHECK(corr.observed_pages() == obs_snap, "observed_pages_ untouched after non-finite rejections");
+    // ReReview P2: reject finite ema_decay outside [0.0, 1.0).
+    for (float bad_d : {-0.1f, -1.0f, 1.0f, 1.5f,
+                        -std::numeric_limits<float>::infinity(),
+                        std::numeric_limits<float>::infinity()}) {
+        CHECK(!corr.observe_page_cov_matrix(m_ok.data(), bad_d),
+              "out-of-range ema_decay rejected in observe_page_cov_matrix");
+        CHECK(!corr.observe_page_cov(k_ok.data(), v_ok.data(), 2, bad_d),
+              "out-of-range ema_decay rejected in observe_page_cov");
+    }
+    CHECK(corr.observed_pages() == obs_snap, "observed_pages_ untouched after non-finite/ema rejections");
     bool state_exact = true;
     for (size_t i = 0; i < m_snap.size(); ++i) {
         if (std::memcmp(&m_snap[i], &corr.m_fp32()[i], sizeof(float)) != 0) {
@@ -943,6 +952,53 @@ void test_p2_regressions() {
     CHECK(std::fabs(static_cast<double>(out[0]) - expected_dom) < 1e-5,
           "dominant log_Z_p=1000 page not skipped and matches exact shifted output");
 
+    // ReReview P2: all-or-nothing skip of pages with NaN or negative sigma_p != -1.0
+    // before log_ref, shifted_Z_sum, s_global, and s_atom.
+    {
+        const std::array<float, d> u0 = {1.0f, 0.0f, 0.0f, 0.0f};
+        const std::array<float, d> w0 = {1.0f, 0.0f, 0.0f, 0.0f};
+        CHECK(corr_dom.codebook().set_atom(0, u0.data(), w0.data()), "set atom 0");
+        TailPageSummary mixed_bad[5]{};
+        SteinPageCode mixed_codes[5]{};
+        // Valid page 0 (atom 0 active, sigma_p == -1.0 sentinel allowed with finite alpha_p)
+        mixed_bad[0].log_Z_p = 2.0;
+        mixed_bad[0].kappa_p = 1.5;
+        mixed_bad[0].sigma_p = -1.0;
+        mixed_bad[0].alpha_p = 0.5f;
+        mixed_codes[0].atom_id = 0;
+        mixed_codes[0].flags = kSteinFlagHasAtom;
+        mixed_codes[0].amp_fp16 = fp32_to_fp16_bits(1.0f);
+        // Invalid pages with huge log_Z_p = 500.0 and active atom 0
+        for (int i = 1; i < 5; ++i) {
+            mixed_bad[i].log_Z_p = 500.0;
+            mixed_bad[i].kappa_p = 3.0;
+            mixed_bad[i].sigma_p = 1.0;
+            mixed_bad[i].alpha_p = 1.0f;
+            mixed_codes[i].atom_id = 0;
+            mixed_codes[i].flags = kSteinFlagHasAtom;
+            mixed_codes[i].amp_fp16 = fp32_to_fp16_bits(5.0f);
+        }
+        mixed_bad[1].sigma_p = std::numeric_limits<double>::quiet_NaN();
+        mixed_bad[2].sigma_p = -0.5;
+        mixed_bad[3].sigma_p = -2.0;
+        mixed_bad[4].alpha_p = std::numeric_limits<float>::quiet_NaN();
+        mixed_bad[4].custom_alpha = true;
+
+        std::array<float, d> out_base{}, out_mixed{};
+        SteinReduceStats st_base{}, st_mixed{};
+        corr_dom.apply_tail_correction(q.data(), mixed_bad, 1, mixed_codes,
+                                       out_base.data(), true, true, &st_base, 1.0);
+        corr_dom.apply_tail_correction(q.data(), mixed_bad, 5, mixed_codes,
+                                       out_mixed.data(), true, true, &st_mixed, 1.0);
+        CHECK(st_mixed.log_ref == st_base.log_ref, "invalid pages excluded from log_ref");
+        CHECK(st_mixed.shifted_Z_sum == st_base.shifted_Z_sum, "invalid pages excluded from shifted_Z_sum");
+        CHECK(st_mixed.query_atom_dots == st_base.query_atom_dots, "invalid pages excluded from atom count");
+        CHECK(std::fabs(static_cast<double>(out_mixed[0]) - static_cast<double>(out_base[0])) < 1e-12,
+              "invalid pages excluded from s_global and s_atom");
+        CHECK(std::fabs(static_cast<double>(out_base[0]) - (1.5 * 0.5 + 1.5 * 1.0)) < 1e-6,
+              "sigma_p == -1.0 sentinel still applies finite alpha_p + atom cleanly");
+    }
+
     // Legacy huge Z_p = 1e308 fallback also max-shifts safely.
     TailPageSummary leg_page{};
     leg_page.Z_p = 1e308;
@@ -958,6 +1014,18 @@ void test_p2_regressions() {
     std::vector<SteinPageCode> codes2;
     CHECK(corr.fit_codes_and_debias_global(mats2, codes2, 4), "fit_codes_and_debias_global succeeds");
     CHECK(corr.observed_pages() == 2 && corr.is_debiased(), "observed_pages_ synced to page_mats.size()");
+    // ReReview P2: finalized FP16 cache & returned codes match atomic commit.
+    for (size_t i = 0; i < corr.m_fp32().size(); ++i) {
+        const float expected_deq = fp16_to_fp32(fp32_to_fp16_bits(corr.m_fp32()[i]));
+        CHECK(corr.m_fp16_deq()[i] == expected_deq, "m_fp16_deq matches finalized m_fp32");
+    }
+    for (size_t p = 0; p < mats2.size(); ++p) {
+        const SteinPageCode ref_code = corr.fit_page_code_from_matrix(mats2[p], 1.0f, true, false);
+        CHECK(codes2[p].atom_id == ref_code.atom_id &&
+              codes2[p].flags == ref_code.flags &&
+              codes2[p].amp_fp16 == ref_code.amp_fp16,
+              "atomically committed codes match fit_page_code_from_matrix");
+    }
     const std::vector<float> deb_snap = corr.m_fp32();
     CHECK(!corr.observe_page_cov_matrix(m_ok.data(), 0.0f), "observe_page_cov_matrix blocked after debias");
     CHECK(!corr.observe_page_cov(k_ok.data(), v_ok.data(), 2, 0.0f), "observe_page_cov blocked after debias");

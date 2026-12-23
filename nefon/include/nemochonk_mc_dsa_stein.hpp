@@ -333,6 +333,28 @@ inline double tail_summary_log_z(const TailPageSummary& p) noexcept {
     return -std::numeric_limits<double>::infinity();
 }
 
+// Consistent all-or-nothing eligibility check used before log_ref, shifted_Z_sum,
+// s_global, and s_atom accumulation. Rejects NaN fields and negative sigma_p != -1.0.
+inline bool tail_summary_is_valid(const TailPageSummary& p) noexcept {
+    if (!std::isfinite(p.kappa_p) || std::isnan(p.log_Z_p) ||
+        std::isnan(p.Z_p) || std::isnan(p.sigma_p) || std::isnan(p.alpha_p)) {
+        return false;
+    }
+    if (p.sigma_p < 0.0 && p.sigma_p != -1.0) {
+        return false;
+    }
+    if (p.custom_alpha || p.sigma_p == -1.0) {
+        if (!std::isfinite(p.alpha_p)) {
+            return false;
+        }
+    } else {
+        if (!std::isfinite(p.sigma_p) || !std::isfinite(p.sigma_p * p.sigma_p)) {
+            return false;
+        }
+    }
+    return std::isfinite(tail_summary_log_z(p));
+}
+
 struct SteinReduceStats {
     size_t num_pages        = 0;
     size_t page_matvecs     = 0; // always 0
@@ -574,7 +596,8 @@ public:
     // ema_decay == 0.0 uses exact online Welford running mean;
     // ema_decay in (0, 1) uses EMA: M_l = ema_decay * M_l + (1 - ema_decay) * M_p.
     bool observe_page_cov_matrix(const float* m_p, float ema_decay = 0.0f) noexcept {
-        if (!m_p || d_v_ == 0 || d_k_ == 0 || !std::isfinite(ema_decay) || debiased_) {
+        if (!m_p || d_v_ == 0 || d_k_ == 0 || !std::isfinite(ema_decay) ||
+            ema_decay < 0.0f || ema_decay >= 1.0f || debiased_) {
             return false;
         }
         const size_t n = d_v_ * d_k_;
@@ -614,7 +637,8 @@ public:
     // Validates all input coordinates are finite before mutating m_accum_ or observed_pages_.
     bool observe_page_cov(const float* k_page, const float* v_page,
                           size_t page_len, float ema_decay = 0.0f) {
-        if (debiased_ || !std::isfinite(ema_decay)) {
+        if (debiased_ || !std::isfinite(ema_decay) ||
+            ema_decay < 0.0f || ema_decay >= 1.0f) {
             return false;
         }
         if (!compute_page_cov_matrix(k_page, v_page, page_len, d_v_, d_k_,
@@ -758,15 +782,29 @@ public:
             }
         }
 
-        // Commit debiased state cleanly and sync observed_pages_.
-        m_accum_ = std::move(next_m);
-        observed_pages_ = static_cast<uint64_t>(n_pages);
-        debiased_ = true;
-        finalize_fp16();
-        // Final encoding pass against finalized FP16 M_l.
-        for (size_t p = 0; p < n_pages; ++p) {
-            next_codes[p] = fit_page_code_from_matrix(page_mats[p], 1.0f, true, false);
+        // Build finalized FP16 buffers and run final encoding pass into temporaries
+        // BEFORE committing any member state (strong exception safety).
+        std::vector<uint16_t> next_fp16(n, 0u);
+        std::vector<float> next_fp16_deq(n, 0.0f);
+        for (size_t i = 0; i < n; ++i) {
+            next_fp16[i] = fp32_to_fp16_bits(next_m[i]);
+            next_fp16_deq[i] = fp16_to_fp32(next_fp16[i]);
         }
+        for (size_t p = 0; p < n_pages; ++p) {
+            const float* mp = page_mats[p];
+            for (size_t i = 0; i < n; ++i) {
+                residual[i] = mp[i] - next_fp16_deq[i];
+            }
+            next_codes[p] = codebook_.encode_residual(residual.data(), false);
+        }
+
+        // Atomic non-throwing commit of debiased state, FP16 caches, and outputs.
+        m_accum_ = std::move(next_m);
+        m_fp16_ = std::move(next_fp16);
+        m_fp16_deq_ = std::move(next_fp16_deq);
+        observed_pages_ = static_cast<uint64_t>(n_pages);
+        fp16_dirty_ = false;
+        debiased_ = true;
         out_codes = std::move(next_codes);
         return true;
     }
@@ -810,7 +848,7 @@ public:
         // Pass 1: Compute log_ref = max_{p in valid pages} log_Z_p internally.
         double log_ref = -std::numeric_limits<double>::infinity();
         for (size_t p = 0; p < num_pages; ++p) {
-            if (!std::isfinite(pages[p].kappa_p)) {
+            if (!tail_summary_is_valid(pages[p])) {
                 continue;
             }
             const double lz = tail_summary_log_z(pages[p]);
@@ -831,13 +869,10 @@ public:
         double var_den = 0.0;
         std::array<double, kNumAtoms> s_atom{};
         for (size_t p = 0; p < num_pages; ++p) {
-            if (!std::isfinite(pages[p].kappa_p)) {
+            if (!tail_summary_is_valid(pages[p])) {
                 continue;
             }
             const double lz = tail_summary_log_z(pages[p]);
-            if (!std::isfinite(lz)) {
-                continue;
-            }
             const double d = lz - log_ref;
             if (d < -745.0) {
                 continue;

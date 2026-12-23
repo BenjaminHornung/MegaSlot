@@ -1291,6 +1291,9 @@ public:
     // resident, pinned non-resident slots stay reserved with resident = false,
     // unpinned non-resident miss slots with no remaining refs return cleanly to
     // free_slots, and quarantined invalidated slots are reclaimed once refs hit 0.
+    // Returns false if wave_id is invalid/unknown or if any slot in the wave was
+    // quarantined/invalidated while in-flight (matching commit_wave symmetry;
+    // refs are still cleanly released).
     bool abort_wave(size_t layer, uint64_t wave_id) {
         if (!valid_layer_sz(layer) || wave_id == 0ULL) {
             return false;
@@ -1303,8 +1306,12 @@ public:
         InFlightWave wave = std::move(it->second);
         st.in_flight_waves.erase(it);
 
+        bool had_stale = false;
         for (const WaveSlotRef& ref : wave.all_slots) {
             SlotEntry& e = st.slots[static_cast<size_t>(ref.slot)];
+            if (!e.occupied || e.slot_gen != ref.slot_gen) {
+                had_stale = true;
+            }
             if (e.in_flight_refs > 0u) {
                 --e.in_flight_refs;
             }
@@ -1327,7 +1334,7 @@ public:
                 }
             }
         }
-        return true;
+        return !had_stale;
     }
 
     // Unpins a token, keeping it cached at MRU so it ages out normally via LRU.
@@ -1513,11 +1520,15 @@ public:
             }
         }
 
-        // Reserve all output/tracking buffers before mutating cache state.
+        // Reserve all output/tracking buffers and hash-map buckets before mutating cache state.
         InFlightWave wave{};
         wave.all_slots.reserve(U);
         wave.miss_slots.reserve(miss_count);
         out_miss_tokens.reserve(miss_count);
+        if (new_alloc_needed > 0ULL) {
+            st.tok_to_slot.reserve(st.tok_to_slot.size() + new_alloc_needed);
+        }
+        st.in_flight_waves.reserve(st.in_flight_waves.size() + 1ULL);
 
         // Advance wave ID (skip sentinel 0 on wrap).
         uint64_t wave_id = ++st.wave_seq;
@@ -1611,7 +1622,7 @@ public:
     }
 
     // Structural integrity checker for unit tests / debug builds.
-    bool validate_invariants(int layer) const noexcept {
+    bool validate_invariants(int layer) const {
         if (!valid_layer(layer)) return false;
         const LayerState& st = layers_[static_cast<size_t>(layer)];
         const size_t S = cfg_.slots_per_layer;
@@ -1629,12 +1640,33 @@ public:
         for (const auto& kv : st.in_flight_waves) {
             if (kv.first == 0ULL) return false;
             const InFlightWave& w = kv.second;
+            std::vector<WaveSlotRef> all_sorted;
+            all_sorted.reserve(w.all_slots.size());
             for (const WaveSlotRef& ref : w.all_slots) {
                 if (ref.slot < 0 || static_cast<size_t>(ref.slot) >= S) return false;
+                const SlotEntry& e = st.slots[static_cast<size_t>(ref.slot)];
+                if (e.occupied && ref.slot_gen != e.slot_gen) return false;
+                all_sorted.push_back(ref);
                 ++expected_refs[static_cast<size_t>(ref.slot)];
+            }
+            std::sort(all_sorted.begin(), all_sorted.end(),
+                      [](const WaveSlotRef& a, const WaveSlotRef& b) {
+                          return a.slot < b.slot;
+                      });
+            for (size_t i = 1ULL; i < all_sorted.size(); ++i) {
+                if (all_sorted[i].slot == all_sorted[i - 1ULL].slot) return false;
             }
             for (const WaveSlotRef& ref : w.miss_slots) {
                 if (ref.slot < 0 || static_cast<size_t>(ref.slot) >= S) return false;
+                const SlotEntry& e = st.slots[static_cast<size_t>(ref.slot)];
+                if (e.occupied && ref.slot_gen != e.slot_gen) return false;
+                const auto it = std::lower_bound(
+                    all_sorted.begin(), all_sorted.end(), ref.slot,
+                    [](const WaveSlotRef& a, int32_t s) { return a.slot < s; });
+                if (it == all_sorted.end() || it->slot != ref.slot ||
+                    it->slot_gen != ref.slot_gen) {
+                    return false;
+                }
             }
         }
 
@@ -1781,7 +1813,7 @@ private:
         st.pinned_count        = 0ULL;
         st.unpinned_count      = 0ULL;
         st.quarantined_count   = 0ULL;
-        st.wave_seq            = 0ULL;
+        // Keep st.wave_seq monotonic so stale wave IDs from before reset never collide.
         st.total_hits          = 0ULL;
         st.total_misses        = 0ULL;
         st.total_evictions     = 0ULL;

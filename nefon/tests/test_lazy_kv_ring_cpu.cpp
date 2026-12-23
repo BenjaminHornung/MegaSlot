@@ -984,6 +984,34 @@ void test_regression_inflight_protection_and_abort() {
     CHECK(tr.commit_wave(0, st_ok.wave_id));
     CHECK(tr.commit_wave(0, st_hold.wave_id));
     CHECK(tr.validate_invariants(0));
+
+    // ReReview P2: validate_invariants() is non-noexcept (allocates vectors).
+    static_assert(!noexcept(tr.validate_invariants(0)),
+                  "validate_invariants allocates vectors and must not be noexcept");
+
+    // ReReview P2: abort_wave() returns false on invalidated/quarantined slots
+    // while still releasing refs and reclaiming quarantined slots cleanly.
+    WaveDeltaStats st_q1{}, st_q2{};
+    CHECK(tr.plan_wave_union_delta(0, {{70}}, u, miss, slots, masks, &st_q1));
+    CHECK(tr.plan_wave_union_delta(0, {{70}}, u, miss, slots, masks, &st_q2));
+    CHECK(tr.invalidate_from(0, 70u) == 1ULL);
+    CHECK(tr.quarantined_count(0) == 1ULL);
+    CHECK(!tr.abort_wave(0, st_q1.wave_id));
+    CHECK(tr.quarantined_count(0) == 1ULL);
+    CHECK(!tr.abort_wave(0, st_q2.wave_id));
+    CHECK(tr.quarantined_count(0) == 0ULL);
+    CHECK(tr.validate_invariants(0));
+
+    // ReReview P2: reset_layer() preserves monotonic wave_seq so stale IDs never collide.
+    WaveDeltaStats st_pre_reset{}, st_post_reset{};
+    CHECK(tr.plan_wave_union_delta(0, {{80}}, u, miss, slots, masks, &st_pre_reset));
+    tr.reset_layer(0);
+    CHECK(!tr.commit_wave(0, st_pre_reset.wave_id));
+    CHECK(!tr.abort_wave(0, st_pre_reset.wave_id));
+    CHECK(tr.plan_wave_union_delta(0, {{80}}, u, miss, slots, masks, &st_post_reset));
+    CHECK(st_post_reset.wave_id > st_pre_reset.wave_id);
+    CHECK(tr.commit_wave(0, st_post_reset.wave_id));
+    CHECK(tr.validate_invariants(0));
 }
 
 // ----------------------------------------------------------------------------

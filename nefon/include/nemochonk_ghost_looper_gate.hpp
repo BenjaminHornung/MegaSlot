@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -758,11 +759,43 @@ public:
     explicit GhostGenerateGate(const GhostGenerateConfig& cfg = {}) noexcept
         : cfg_(cfg) {}
 
+    GhostGenerateGate(const GhostGenerateGate& other) noexcept
+        : cfg_(other.cfg_),
+          masked_inf_fallbacks_(
+              other.masked_inf_fallbacks_.load(std::memory_order_relaxed)) {}
+
+    GhostGenerateGate& operator=(const GhostGenerateGate& other) noexcept {
+        if (this != &other) {
+            cfg_ = other.cfg_;
+            masked_inf_fallbacks_.store(
+                other.masked_inf_fallbacks_.load(std::memory_order_relaxed),
+                std::memory_order_relaxed);
+        }
+        return *this;
+    }
+
+    GhostGenerateGate(GhostGenerateGate&& other) noexcept
+        : cfg_(other.cfg_),
+          masked_inf_fallbacks_(
+              other.masked_inf_fallbacks_.load(std::memory_order_relaxed)) {}
+
+    GhostGenerateGate& operator=(GhostGenerateGate&& other) noexcept {
+        if (this != &other) {
+            cfg_ = other.cfg_;
+            masked_inf_fallbacks_.store(
+                other.masked_inf_fallbacks_.load(std::memory_order_relaxed),
+                std::memory_order_relaxed);
+        }
+        return *this;
+    }
+
     const GhostGenerateConfig& config() const noexcept { return cfg_; }
     uint64_t masked_inf_fallbacks() const noexcept {
-        return masked_inf_fallbacks_;
+        return masked_inf_fallbacks_.load(std::memory_order_relaxed);
     }
-    void reset_masked_inf_fallbacks() noexcept { masked_inf_fallbacks_ = 0; }
+    void reset_masked_inf_fallbacks() noexcept {
+        masked_inf_fallbacks_.store(0, std::memory_order_relaxed);
+    }
 
     // Stage 1 pre-trigger (0 extra FLOPs).
     Stage1Decision evaluate_stage1(
@@ -806,7 +839,7 @@ public:
             out.run_pass2 = false;
             if (validity == detail::LogitValidity::MaskedNegInfFallback) {
                 out.masked_inf_fallback = true;
-                ++masked_inf_fallbacks_;
+                masked_inf_fallbacks_.fetch_add(1, std::memory_order_relaxed);
             }
             return out;
         }
@@ -842,7 +875,7 @@ public:
             out.status = Stage2Status::RejectInvalidInput;
             if (validity == detail::LogitValidity::MaskedNegInfFallback) {
                 out.masked_inf_fallback = true;
-                ++masked_inf_fallbacks_;
+                masked_inf_fallbacks_.fetch_add(1, std::memory_order_relaxed);
             }
             return out;
         }
@@ -926,7 +959,7 @@ public:
             out.status = Stage2Status::RejectInvalidInput;
             if (validity == detail::LogitValidity::MaskedNegInfFallback) {
                 out.masked_inf_fallback = true;
-                ++masked_inf_fallbacks_;
+                masked_inf_fallbacks_.fetch_add(1, std::memory_order_relaxed);
             }
             return out;
         }
@@ -1204,7 +1237,7 @@ private:
     }
 
     GhostGenerateConfig cfg_{};
-    mutable uint64_t masked_inf_fallbacks_ = 0;
+    mutable std::atomic<uint64_t> masked_inf_fallbacks_{0};
 };
 
 // ============================================================================
@@ -1483,12 +1516,29 @@ struct OnlineStats {
         return std::sqrt(std::max(0.0, var) / static_cast<double>(n));
     }
 
+    // Two-sided 95% Student-t critical values t_{0.975, df} for n = 2..30
+    // (df = 1..29), converging to kControlLcbZ95 (1.96) for n > 30.
+    static double t_crit_95(size_t n) noexcept {
+        static constexpr std::array<double, 29> kT975 = {
+            12.706205, 4.302653, 3.182446, 2.776445, 2.570582,
+            2.446912,  2.364624, 2.306004, 2.262157, 2.228139,
+            2.200985,  2.178813, 2.160369, 2.144787, 2.131450,
+            2.119905,  2.109816, 2.100922, 2.093024, 2.085963,
+            2.079614,  2.073873, 2.068658, 2.063899, 2.059539,
+            2.055529,  2.051831, 2.048407, 2.045230,
+        };
+        if (n >= 2 && n <= 30) {
+            return kT975[n - 2];
+        }
+        return kControlLcbZ95;
+    }
+
     double lcb95() const noexcept {
         const double s = se();
         if (!std::isfinite(s)) {
             return std::numeric_limits<double>::quiet_NaN();
         }
-        return mean - kControlLcbZ95 * s;
+        return mean - t_crit_95(n) * s;
     }
 };
 
@@ -1511,10 +1561,16 @@ inline GhostControlResult evaluate_ghost_controls(
 
     std::vector<double> v1(vocab_size);
     std::vector<double> v2(vocab_size);
+    double max_abs = 0.0;
     for (size_t i = 0; i < vocab_size; ++i) {
         v1[i] = static_cast<double>(z1[i]);
         v2[i] = static_cast<double>(z2[i]);
+        max_abs = std::max(max_abs, std::max(std::abs(v1[i]), std::abs(v2[i])));
     }
+    const double ulp_tol =
+        (std::is_same_v<T, float> ? 1e-4 : 1e-11) * std::max(1.0, max_abs);
+    const double eff_eps = std::max(cfg.min_net_gain_eps, ulp_tol);
+    const double collinear_tol = std::is_same_v<T, float> ? 1e-6 : 1e-12;
 
     // Center both vectors so controls are 100% invariant to constant offsets.
     std::vector<double> v1_c;
@@ -1544,6 +1600,7 @@ inline GhostControlResult evaluate_ghost_controls(
     if (!std::isfinite(delta_norm)) {
         return res;
     }
+    const bool pure_temp_scaling = (cos_z >= 1.0 - collinear_tol);
 
     const double alpha_temp = norm2 / norm1;
     const double eff_temp = norm1 / norm2;
@@ -1597,9 +1654,7 @@ inline GhostControlResult evaluate_ghost_controls(
         res.max_orth_cos_delta = 0.0;
         res.max_orth_mean_abs = 0.0;
         res.max_orth_norm_err = 0.0;
-        res.beats_both_controls =
-            (res.net_gain_vs_temp > cfg.min_net_gain_eps) &&
-            (res.net_gain_vs_orth_p95 > cfg.min_net_gain_eps);
+        res.beats_both_controls = false;
         return res;
     }
 
@@ -1741,11 +1796,13 @@ inline GhostControlResult evaluate_ghost_controls(
     res.max_orth_mean_abs = max_mean_abs;
     res.max_orth_norm_err = max_norm_err;
     // Because log-sum-exp is convex, E[gain_orth] <= 0 is easy to beat; require
-    // beating BOTH centered temperature scaling AND the 95th percentile of
-    // centered orthogonal perturbations.
+    // non-collinear centered logits and beating BOTH centered temperature scaling
+    // AND the 95th percentile of centered orthogonal perturbations beyond
+    // precision/scale-aware epsilon.
     res.beats_both_controls =
-        (res.net_gain_vs_temp > cfg.min_net_gain_eps) &&
-        (res.net_gain_vs_orth_p95 > cfg.min_net_gain_eps);
+        !pure_temp_scaling &&
+        (res.net_gain_vs_temp > eff_eps) &&
+        (res.net_gain_vs_orth_p95 > eff_eps);
     return res;
 }
 
@@ -1790,6 +1847,9 @@ inline GhostControlBatchSummary evaluate_ghost_controls_batch(
     detail::OnlineStats diff_temp_stats;
     detail::OnlineStats diff_orth_stats;
     detail::OnlineStats diff_orth_p95_stats;
+    const double collinear_tol = std::is_same_v<T, float> ? 1e-6 : 1e-12;
+    double max_eff_eps = cfg.min_net_gain_eps;
+    bool any_non_collinear = false;
 
     for (size_t i = 0; i < samples.size(); ++i) {
         GhostControlConfig scfg = cfg;
@@ -1799,6 +1859,20 @@ inline GhostControlBatchSummary evaluate_ghost_controls_batch(
             samples[i].gold_idx, scfg);
         if (!r.valid) {
             continue;
+        }
+        double sample_max_abs = 0.0;
+        for (size_t j = 0; j < samples[i].vocab_size; ++j) {
+            sample_max_abs = std::max(
+                sample_max_abs,
+                std::max(std::abs(static_cast<double>(samples[i].z1[j])),
+                         std::abs(static_cast<double>(samples[i].z2[j]))));
+        }
+        const double sample_ulp_tol =
+            (std::is_same_v<T, float> ? 1e-4 : 1e-11) *
+            std::max(1.0, sample_max_abs);
+        max_eff_eps = std::max(max_eff_eps, sample_ulp_tol);
+        if (r.cos_z < 1.0 - collinear_tol) {
+            any_non_collinear = true;
         }
         ++sum.count;
         acc_norm_ratio += r.norm_ratio;
@@ -1836,9 +1910,10 @@ inline GhostControlBatchSummary evaluate_ghost_controls_batch(
     }
     if (sum.count >= 2 && sum.orth_count >= 2) {
         sum.beats_both_controls =
-            (sum.lcb_net_gain_vs_temp > cfg.min_net_gain_eps) &&
-            (sum.lcb_net_gain_vs_orth > cfg.min_net_gain_eps) &&
-            (sum.lcb_net_gain_vs_orth_p95 > cfg.min_net_gain_eps);
+            any_non_collinear &&
+            (sum.lcb_net_gain_vs_temp > max_eff_eps) &&
+            (sum.lcb_net_gain_vs_orth > max_eff_eps) &&
+            (sum.lcb_net_gain_vs_orth_p95 > max_eff_eps);
     }
     return sum;
 }
