@@ -1987,6 +1987,237 @@ static void test_session_slots_p2c_http_integration() {
           "warm retry resumes from 101024 boundary, evaluates only remaining 1024 delta, 0 cold restarts");
 }
 
+// Opus Packet #8 regression tests (2026-12-23 21:42 CET persist echo-loop):
+// P1 budget-notice/tool_choice=none cue selection, P2 verbatim cue-echo hard stop,
+// P3 content-phase anti-loop (incl. prompt-quote-raise bypass and env gate).
+static void test_persistent_budget_notice_cue_echo_content_guard() {
+    std::printf("[14/14] test_persistent_budget_notice_cue_echo_content_guard\n");
+
+    // --- P1a: messages_indicate_tool_budget_exhausted scans only the last 2 role=="tool" msgs ---
+    {
+        const nlohmann::json body = {
+            {"messages", {
+                {{"role", "user"}, {"content", "hi"}},
+                {{"role", "assistant"}, {"content", "searching"}},
+                {{"role", "tool"}, {"content", "result one"}},
+                {{"role", "tool"}, {"content", "result two\n\n[STUDIO NOTICE: Tool budget for this turn is now reached; further tool calls are disabled. Write your complete, grounded final answer now.]"}},
+            }},
+        };
+        check(messages_indicate_tool_budget_exhausted(body),
+              "P1: NOTICE in last tool message detected");
+
+        const nlohmann::json body_user = {
+            {"messages", {
+                {{"role", "tool"}, {"content", "result one"}},
+                {{"role", "user"}, {"content", "[STUDIO NOTICE: Tool budget quoted by user]"}},
+            }},
+        };
+        check(!messages_indicate_tool_budget_exhausted(body_user),
+              "P1: NOTICE quoted in a user message does not trigger");
+
+        const nlohmann::json body_old = {
+            {"messages", {
+                {{"role", "tool"}, {"content", "[STUDIO NOTICE: Tool budget old]"}},
+                {{"role", "tool"}, {"content", "r2"}},
+                {{"role", "tool"}, {"content", "r3"}},
+            }},
+        };
+        check(!messages_indicate_tool_budget_exhausted(body_old),
+              "P1: NOTICE older than the last 2 tool messages does not trigger");
+
+        const nlohmann::json body_ci = {
+            {"messages", {
+                {{"role", "tool"}, {"content", {{{"type", "text"}, {"text", "[studio notice: tool BUDGET reached]"}}}}},
+            }},
+        };
+        check(messages_indicate_tool_budget_exhausted(body_ci),
+              "P1: case-insensitive match inside a content-part array");
+
+        check(!messages_indicate_tool_budget_exhausted(nlohmann::json::object()) &&
+                  !messages_indicate_tool_budget_exhausted(nlohmann::json::array()),
+              "P1: empty/non-object bodies are safe");
+    }
+
+    // --- P1b: tool_choice_json_is_none ---
+    {
+        check(tool_choice_json_is_none(nlohmann::json{{"tool_choice", "none"}}),
+              "P1: tool_choice=\"none\" string detected");
+        check(tool_choice_json_is_none(nlohmann::json{{"tool_choice", {{"type", "none"}}}}),
+              "P1: tool_choice={\"type\":\"none\"} object detected");
+        check(tool_choice_json_is_none(nlohmann::json{{"tool_choice", "NONE"}}),
+              "P1: tool_choice case-insensitive");
+        check(!tool_choice_json_is_none(nlohmann::json{{"tool_choice", "auto"}}) &&
+                  !tool_choice_json_is_none(nlohmann::json::object()),
+              "P1: auto/absent tool_choice not detected");
+    }
+
+    // --- P1c: cue selection falls back to the no-tool cue; tool cap no longer blocks ---
+    {
+        const std::string tool_cue = select_persistent_verify_cue(true, true, "");
+        const std::string no_tool_cue = select_persistent_verify_cue(false, true, "");
+        check(tool_cue.find("call the appropriate tool") != std::string::npos,
+              "P1: has_active_tools=true selects the tool-aware cue");
+        check(no_tool_cue.find("call the appropriate tool") == std::string::npos &&
+                  no_tool_cue == std::string(default_persistent_continuous_cue()),
+              "P1: budget-notice round selects the continuous no-tool cue");
+
+        PersistentVerifyController with_tools;
+        with_tools.continuous = true;
+        with_tools.has_active_tools = true;
+        with_tools.max_tool_nudges = 0;
+        with_tools.max_checks = 8;
+        with_tools.max_continuous_nudges = 6;
+        with_tools.think_close_id = 35;
+        with_tools.cue_ids = {201};
+        check(!with_tools.active(),
+              "P1: has_active_tools=true + tool cap 0 disarms verifier (pre-fix behavior)");
+
+        PersistentVerifyController notice_round;
+        notice_round.continuous = true;
+        notice_round.has_active_tools = false; // what run_generation sets when P1 fires
+        notice_round.max_tool_nudges = 0;
+        notice_round.max_checks = 8;
+        notice_round.max_continuous_nudges = 6;
+        notice_round.think_close_id = 35;
+        notice_round.cue_ids = {201};
+        check(notice_round.active(),
+              "P1: budget-notice round keeps verifier active despite tool cap 0");
+    }
+
+    // --- P2: verbatim cue-echo hard stop ---
+    {
+        const std::string cue = default_persistent_tool_verify_cue();
+        const auto make_ctrl = [&]() {
+            PersistentVerifyController c;
+            c.continuous = true;
+            c.has_active_tools = true;
+            c.max_checks = 8;
+            c.max_continuous_nudges = 6;
+            c.max_tool_nudges = 3;
+            c.min_headroom = 64;
+            c.think_close_id = 35;
+            c.cue_ids = {201, 202};
+            c.cue_text = cue;
+            return c;
+        };
+
+        // (a) think segment echoing >=48 contiguous chars of the cue, no [VERIFIED] -> hard stop
+        {
+            PersistentVerifyController c = make_ctrl();
+            c.observe_think_token(1000, "Let me re-check the numbers. ", 34);
+            c.observe_think_token(1001, cue.substr(10, 120), 34); // verbatim echo window
+            check(c.think_tail_echoes_cue(),
+                  "P2: >=48-char verbatim cue window detected in think_tail");
+            const bool intercepted = c.should_intercept(true, 35, 8192);
+            check(!intercepted && c.disabled_for_turn && c.stop_reason == "cue_echo" && !c.active(),
+                  "P2: cue echo hard-stops the verifier with stop_reason=cue_echo");
+        }
+        // (b) short fragment (<48 chars) does NOT hard-stop; the nudge still fires
+        {
+            PersistentVerifyController c = make_ctrl();
+            c.observe_think_token(1000, "Let me re-check. ", 34);
+            c.observe_think_token(1001, cue.substr(10, 30), 34); // 30 chars < 48 window
+            check(!c.think_tail_echoes_cue(),
+                  "P2: <48-char fragment is not an echo");
+            check(c.should_intercept(true, 35, 8192),
+                  "P2: benign short quote still allows the nudge");
+        }
+        // (c) echo WITH a trailing [VERIFIED] does NOT hard-stop (compliant tail -> goal_met)
+        {
+            PersistentVerifyController c = make_ctrl();
+            c.passes_used = 1; // post-first-nudge, like the goal_met path
+            c.observe_think_token(1000, cue.substr(10, 120), 34);
+            c.observe_think_token(1001, " [VERIFIED]", 34);
+            check(c.think_tail_echoes_cue(),
+                  "P2: echo present but goal marker at tail");
+            const bool intercepted = c.should_intercept(true, 35, 8192);
+            check(!intercepted && !c.disabled_for_turn && c.stop_reason == "goal_met",
+                  "P2: [VERIFIED] tail reports goal_met, not cue_echo");
+        }
+        // (d) custom cues hard-stop the same way
+        {
+            PersistentVerifyController c = make_ctrl();
+            c.cue_text = "CUSTOM VERIFY CUE 0123456789abcdefghijklmnopqrstuvwxyz TAIL";
+            c.observe_think_token(1000, "thinking... ", 34);
+            c.observe_think_token(1001, "CUSTOM VERIFY CUE 0123456789abcdefghijklmnopqrstuvwxyz TAIL", 34);
+            check(!c.should_intercept(true, 35, 8192) && c.stop_reason == "cue_echo",
+                  "P2: custom cue echo hard-stops too");
+        }
+        // (e) no cue_text configured (legacy controllers) -> guard inert, behavior unchanged
+        {
+            PersistentVerifyController c = make_ctrl();
+            c.cue_text.clear();
+            c.observe_think_token(1000, cue.substr(10, 120), 34);
+            check(c.should_intercept(true, 35, 8192),
+                  "P2: empty cue_text disables the echo guard (backward compatible)");
+        }
+    }
+
+    // --- P3: content-phase anti-loop ---
+    {
+        int64_t pat[24];
+        for (int i = 0; i < 24; ++i) pat[i] = 500 + i; // 24 distinct token ids
+
+        // (a) repeated 24-gram content loop (>=1024 tokens) is detected, and the
+        //     prompt-quote raise must NOT mask it (echoed text was in the replayed prompt)
+        {
+            PersistentVerifyController c;
+            c.content_anti_loop_enabled = true;
+            c.content_loop_detector.seed_prompt_tokens(pat, 24); // pattern WAS in the prompt
+            for (int i = 0; i < 1000; ++i) c.observe_content_token(100000 + i); // diverse filler
+            for (int r = 0; r < 5; ++r)
+                for (int i = 0; i < 24; ++i) c.observe_content_token(pat[i]);
+            check(c.content_tokens_seen == 1120, "P3: content token count tracked");
+            check(!c.content_loop_detector.is_looping(24, 4, 4, /*apply_prompt_quote_raise=*/true),
+                  "P3: prompt-quote raise alone would mask 5 repeats (needs 8)");
+            check(c.content_loop_detected(),
+                  "P3: content loop detected with prompt-quote raise bypassed");
+        }
+        // (b) normal diverse content never triggers
+        {
+            PersistentVerifyController c;
+            c.content_anti_loop_enabled = true;
+            for (int i = 0; i < 2000; ++i) c.observe_content_token(20000 + i);
+            check(!c.content_loop_detected(),
+                  "P3: diverse content never triggers the content guard");
+        }
+        // (c) below the 1024-token threshold no stop, even when the detector itself loops
+        {
+            PersistentVerifyController c;
+            c.content_anti_loop_enabled = true;
+            for (int r = 0; r < 5; ++r)
+                for (int i = 0; i < 24; ++i) c.observe_content_token(pat[i]);
+            check(c.content_loop_detector.is_looping(24, 4, 4, false) && !c.content_loop_detected(),
+                  "P3: below 1024 content tokens the guard holds off");
+        }
+        // (d) disabled flag (env off) -> observer is a no-op and nothing is detected
+        {
+            PersistentVerifyController c;
+            c.content_anti_loop_enabled = false;
+            for (int i = 0; i < 2000; ++i) c.observe_content_token(pat[i % 24]);
+            check(c.content_tokens_seen == 0 && !c.content_loop_detected(),
+                  "P3: disabled guard neither counts nor detects");
+        }
+        // (e) env gate: default on; 0/off/false (any case) disable; other values keep it on
+        {
+            hf::env::unset("NEFON_PERSISTENT_CONTENT_ANTI_LOOP");
+            check(resolve_persistent_content_anti_loop_from_env(),
+                  "P3: env default is on");
+            hf::env::set("NEFON_PERSISTENT_CONTENT_ANTI_LOOP", "0");
+            check(!resolve_persistent_content_anti_loop_from_env(), "P3: env=0 disables");
+            hf::env::set("NEFON_PERSISTENT_CONTENT_ANTI_LOOP", "off");
+            check(!resolve_persistent_content_anti_loop_from_env(), "P3: env=off disables");
+            hf::env::set("NEFON_PERSISTENT_CONTENT_ANTI_LOOP", "FALSE");
+            check(!resolve_persistent_content_anti_loop_from_env(), "P3: env=FALSE disables (case-insensitive)");
+            hf::env::set("NEFON_PERSISTENT_CONTENT_ANTI_LOOP", "1");
+            check(resolve_persistent_content_anti_loop_from_env(), "P3: env=1 keeps it on");
+            hf::env::unset("NEFON_PERSISTENT_CONTENT_ANTI_LOOP");
+            check(resolve_persistent_content_anti_loop_from_env(),
+                  "P3: env unset restores default on");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2004,6 +2235,7 @@ int main() {
     test_opus_signoff_regressions();
     test_persistent_loop_and_close_think_guards();
     test_session_slots_p2c_http_integration();
+    test_persistent_budget_notice_cue_echo_content_guard();
     std::printf("Sprint C summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

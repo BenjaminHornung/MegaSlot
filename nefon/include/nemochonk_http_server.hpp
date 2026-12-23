@@ -1647,6 +1647,70 @@ inline bool has_persistent_goal_met_marker(const std::string& text) noexcept {
            contains_ascii_ci(tail, "[GOAL_MET]");
 }
 
+// P1 (Opus Packet #8): lenient read of the request's tool_choice — true when the client
+// explicitly disabled tools for this round ("none" string or {"type":"none"} object).
+// Used ONLY for persistent-verifier cue selection; full validation/throwing still happens
+// in parse_tool_choice (server_helpers.hpp), so this never changes tool handling itself.
+inline bool tool_choice_json_is_none(const nlohmann::json& body) noexcept
+{
+    try {
+        if (!body.is_object()) return false;
+        const auto it = body.find("tool_choice");
+        if (it == body.end() || it->is_null()) return false;
+        std::string s;
+        if (it->is_string()) {
+            s = it->get<std::string>();
+        } else if (it->is_object()) {
+            const auto t = it->find("type");
+            if (t == it->end() || !t->is_string()) return false;
+            s = t->get<std::string>();
+        } else {
+            return false;
+        }
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s == "none";
+    } catch (...) {
+        return false;
+    }
+}
+
+// P1 (Opus Packet #8): true when one of the last 2 role=="tool" messages of the request
+// carries the client's tool-budget exhaustion notice ("[STUDIO NOTICE: Tool budget ...
+// further tool calls are disabled"). When set, the persistent verifier must NOT keep
+// nudging the model to "call the appropriate tool" — that instruction contradicts the
+// notice and was the root cause of the 2026-12-23 21:42 CET persist echo-loop (50K chars
+// of alternating cue/NOTICE echo persisted into the visible answer). OpenAI-shaped
+// messages; content may be a string or an array of content parts. Defensive: never throws.
+inline bool messages_indicate_tool_budget_exhausted(const nlohmann::json& body) noexcept
+{
+    try {
+        if (!body.is_object()) return false;
+        const auto mit = body.find("messages");
+        if (mit == body.end() || !mit->is_array()) return false;
+        const auto& msgs = *mit;
+        int tool_msgs_seen = 0;
+        for (size_t i = msgs.size(); i-- > 0 && tool_msgs_seen < 2;) {
+            const auto& m = msgs[i];
+            if (!m.is_object()) continue;
+            const auto rit = m.find("role");
+            if (rit == m.end() || !rit->is_string() || rit->get<std::string>() != "tool") continue;
+            ++tool_msgs_seen;
+            const auto cit = m.find("content");
+            if (cit == m.end() || cit->is_null()) continue;
+            std::string content;
+            if (cit->is_string()) {
+                content = cit->get<std::string>();
+            } else {
+                content = cit->dump();
+            }
+            if (contains_ascii_ci(content, "[STUDIO NOTICE: Tool budget")) return true;
+        }
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
 // Zero-allocation degenerate loop detection over chronological recent think token IDs.
 // Returns true if the trailing `ngram_len`-token sequence contains at least
 // `min_distinct` distinct token IDs (ignoring horizontal rules / padding / zeros)
@@ -1765,7 +1829,8 @@ struct ThinkLoopDetector {
     bool is_looping(
         int ngram_len = kDefaultNGram,
         int min_repeats = kDefaultMinRepeats,
-        int min_distinct = kDefaultMinDistinct) const noexcept
+        int min_distinct = kDefaultMinDistinct,
+        bool apply_prompt_quote_raise = true) const noexcept
     {
         if (count < ngram_len * min_repeats) return false;
         int64_t linear[kWindowCap];
@@ -1774,7 +1839,7 @@ struct ThinkLoopDetector {
             linear[i] = ring[static_cast<size_t>((start + i) % kWindowCap)];
         }
         int eff_min_repeats = min_repeats;
-        if (!prompt_ngrams.empty() && ngram_len == prompt_ngram_len && count >= ngram_len) {
+        if (apply_prompt_quote_raise && !prompt_ngrams.empty() && ngram_len == prompt_ngram_len && count >= ngram_len) {
             const uint64_t pat_h = hash_ngram(linear + count - ngram_len, ngram_len);
             if (prompt_ngrams.find(pat_h) != prompt_ngrams.end()) {
                 eff_min_repeats = std::max(min_repeats * 2, kPromptQuoteMinRepeats);
@@ -1887,6 +1952,32 @@ struct PersistentVerifyController {
     // Zero-allocation degenerate loop guard
     bool anti_loop_enabled = false;
     ThinkLoopDetector loop_detector;
+
+    // P1 telemetry: the request carried a client tool-exhaustion signal (Studio
+    // "[STUDIO NOTICE: Tool budget" in a latest tool message, or tool_choice=="none"), so
+    // the verifier runs with the no-tool cue even when a tool schema is attached.
+    bool tools_budget_notice = false;
+
+    // P2 (Opus Packet #8): verbatim cue-echo hard stop. cue_text holds the exact cue string
+    // configured for this turn (default or custom). When the model's thinking echoes
+    // >= kCueEchoWindow contiguous chars of it without a goal-met marker at the tail, the
+    // verifier disarms ("cue_echo") instead of injecting the cue again — injecting into an
+    // echoing model is what fed the 2026-12-23 persist echo-loop.
+    std::string cue_text;
+    static constexpr size_t kCueEchoWindow = 48;
+
+    // P3 (Opus Packet #8): content-phase degenerate-loop guard (persistent mode only).
+    // The think-phase loop_detector never sees answer tokens, so a model that moves the
+    // echo loop into the visible content phase previously generated until max_tokens.
+    // content_loop_detector is deliberately NOT prompt-seeded and is queried with
+    // apply_prompt_quote_raise=false: the echoed cue/notice text was part of the replayed
+    // prompt, and the prompt-quote desensitization must not mask exactly this failure mode.
+    bool content_anti_loop_enabled = false;
+    ThinkLoopDetector content_loop_detector;
+    int content_tokens_seen = 0;
+    static constexpr int kContentAntiLoopMinTokens = 1024;
+    static constexpr int kContentAntiLoopMinRepeats = 4;
+    static constexpr int kContentAntiLoopCheckEvery = 64;
 
     // Telemetry
     std::string stop_reason;
@@ -2046,6 +2137,41 @@ struct PersistentVerifyController {
         }
     }
 
+    // P2: true when think_tail contains a verbatim >= kCueEchoWindow-char window of the
+    // configured cue. Bounded scan that runs only at [/THINK] interception points; no
+    // allocation (std::string::find (const char*, pos, count) overload).
+    bool think_tail_echoes_cue() const noexcept
+    {
+        if (cue_text.size() < kCueEchoWindow || think_tail.size() < kCueEchoWindow) return false;
+        for (size_t i = 0; i + kCueEchoWindow <= cue_text.size(); ++i) {
+            if (think_tail.find(cue_text.data() + i, 0, kCueEchoWindow) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // P3: feed one answer-phase (post-[/THINK]) token into the content loop detector.
+    void observe_content_token(int64_t tok_id) noexcept
+    {
+        if (!content_anti_loop_enabled) return;
+        content_loop_detector.push(tok_id);
+        ++content_tokens_seen;
+    }
+
+    // P3: true when the content phase has degenerated into a repeated n-gram loop.
+    // Callers check at most every kContentAntiLoopCheckEvery content tokens.
+    bool content_loop_detected() const noexcept
+    {
+        if (!content_anti_loop_enabled) return false;
+        if (content_tokens_seen < kContentAntiLoopMinTokens) return false;
+        return content_loop_detector.is_looping(
+            ThinkLoopDetector::kDefaultNGram,
+            kContentAntiLoopMinRepeats,
+            ThinkLoopDetector::kDefaultMinDistinct,
+            /*apply_prompt_quote_raise=*/false);
+    }
+
     bool should_force_close_mid_think(
         bool in_think,
         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept
@@ -2084,6 +2210,14 @@ struct PersistentVerifyController {
         if (cue_ids.empty() || think_close_id < 0) return false;
         if (has_raw_tool_markup_in_think_tail(think_tail)) {
             disable_for_turn("tool_xml_in_think");
+            return false;
+        }
+        // P2 (Opus Packet #8): verbatim cue-echo hard stop. The model is repeating the
+        // injected cue instead of verifying; injecting it again would feed the echo loop.
+        // Let [/THINK] pass through. A tail ending in [VERIFIED]/[GOAL_MET] is compliant
+        // and never hard-stops here (goal_met is reported by the checks below).
+        if (think_tail_echoes_cue() && !has_persistent_goal_met_marker(think_tail)) {
+            disable_for_turn("cue_echo");
             return false;
         }
         if (has_active_tools && effective_tool_nudge_cap() <= 0) {
@@ -2238,6 +2372,27 @@ inline int resolve_persistent_max_nudges_from_env() noexcept {
     return any ? v : PersistentVerifyController::kDefaultMaxContinuousNudges;
 }
 
+// P3 (Opus Packet #8): content-phase anti-loop gate. Default ON (applied only when
+// persistent mode is active); "0"/"off"/"false" (case-insensitive) disables.
+// Zero-allocation parse, read once per generation in run_generation.
+inline bool resolve_persistent_content_anti_loop_from_env() noexcept
+{
+    const char* s = hf::env::get("NEFON_PERSISTENT_CONTENT_ANTI_LOOP");
+    if (!s || !s[0]) return true;
+    char buf[8];
+    int n = 0;
+    for (const char* p = s; *p != '\0' && n < 7; ++p) {
+        buf[n++] = static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
+    }
+    buf[n] = '\0';
+    const auto equals = [&](const char* lit) noexcept -> bool {
+        int i = 0;
+        while (i < n && lit[i] != '\0' && buf[i] == lit[i]) ++i;
+        return i == n && lit[i] == '\0';
+    };
+    return !(equals("0") || equals("off") || equals("false"));
+}
+
 inline bool parse_persistent_tool_nudges_from_json(
     const nlohmann::json& body,
     int& out_val,
@@ -2315,6 +2470,11 @@ struct NemoChonkGenParams {
     double persistent_timeout_s = 0.0;        // 0 = no wall-clock deadline (max 86400s)
     double persistent_clock_interval_s = 0.0; // 0 = off or auto (>=60s timeout)
     std::string persistent_verify_cue;
+    // P1 (Opus Packet #8): set from the request in configure_persistent_params — the latest
+    // tool message carries Studio's "[STUDIO NOTICE: Tool budget" exhaustion notice, or the
+    // client sent tool_choice=="none". Both force the no-tool persistent cue in run_generation.
+    bool persistent_tools_budget_exhausted = false;
+    bool persistent_tool_choice_none = false;
     uint8_t clm_scope_id = 0;                 // optional per-request .clm namespace (0..255)
 };
 

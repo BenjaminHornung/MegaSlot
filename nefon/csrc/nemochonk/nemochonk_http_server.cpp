@@ -121,6 +121,11 @@ static bool configure_persistent_params(
     if (!parse_persistent_tool_nudges_from_json(body, params.persistent_tool_nudges, out_err)) {
         return false;
     }
+    // P1 (Opus Packet #8): detect client-side tool exhaustion up front so the persistent
+    // verifier never keeps nudging "call the appropriate tool" after the client disabled
+    // tools (Studio "[STUDIO NOTICE: Tool budget" notice or tool_choice=="none").
+    params.persistent_tools_budget_exhausted = messages_indicate_tool_budget_exhausted(body);
+    params.persistent_tool_choice_none = tool_choice_json_is_none(body);
     params.persistent_mode = req_persistent && (eff_norm != "none");
     if (params.persistent_mode) {
         // -1 disables ThinkBudget completely (0 means half of max_tokens!).
@@ -2224,7 +2229,16 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         // active-tool rounds allow up to max_tool_nudges (default 3, clamped [0, 8]) using a
         // tool-aware verification cue while keeping all tool-XML / close-think / post-think
         // hard disarms intact.
-        persistent_ctrl.has_active_tools = has_tools;
+        // P1 (Opus Packet #8): a tool schema attached while the client has already disabled
+        // tools — tool_choice=="none" or a "[STUDIO NOTICE: Tool budget" exhaustion notice in
+        // the latest tool message — must NOT select the tool-aware cue ("call the appropriate
+        // tool"), which contradicts the client's notice and fed the 2026-12-23 persist
+        // echo-loop. Those rounds fall back to the no-tool (continuous) cue.
+        const bool persist_tools_active =
+            has_tools && !params.persistent_tools_budget_exhausted && !params.persistent_tool_choice_none;
+        persistent_ctrl.has_active_tools = persist_tools_active;
+        persistent_ctrl.tools_budget_notice =
+            params.persistent_tools_budget_exhausted || params.persistent_tool_choice_none;
         persistent_ctrl.anti_loop_enabled = params.persistent_mode;
         if (persistent_ctrl.anti_loop_enabled && !prompt_ids.empty()) {
             persistent_ctrl.loop_detector.seed_prompt_tokens(prompt_ids.data(), prompt_ids.size());
@@ -2247,9 +2261,15 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         persistent_ctrl.next_clock_reminder_s = persistent_ctrl.clock_interval_s;
         if (persistent_continuous || persistent_fixed) {
             const std::string cue_str = select_persistent_verify_cue(
-                has_tools, persistent_continuous, params.persistent_verify_cue);
+                persist_tools_active, persistent_continuous, params.persistent_verify_cue);
             persistent_ctrl.cue_ids = tok_.encode(cue_str, /*add_bos=*/false, /*add_eos=*/false);
+            persistent_ctrl.cue_text = cue_str; // P2: verbatim cue-echo hard stop
         }
+        // P3 (Opus Packet #8): content-phase anti-loop, persistent mode only, env-gated
+        // (NEFON_PERSISTENT_CONTENT_ANTI_LOOP, default on). Non-persistent generations are
+        // never affected.
+        persistent_ctrl.content_anti_loop_enabled =
+            params.persistent_mode && resolve_persistent_content_anti_loop_from_env();
         if (think_budget.enabled) {
             think_budget.ensure_early_close_tokens(tok_);
         }
@@ -2329,6 +2349,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             if (content_tail.size() > 2048) {
                 content_tail.erase(0, content_tail.size() - 2048);
             }
+            if (persistent_enabled) {
+                persistent_ctrl.observe_content_token(tok_id); // P3 content-phase anti-loop
+            }
         }
         telemetry_.add_output_tokens(1, think_budget.in_think ? 1 : 0);
         if (live_turn_seq > 0) {
@@ -2352,6 +2375,19 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 res.matched_stop_sequence = matched;
                 return false;
             }
+        }
+        // P3 (Opus Packet #8): content-phase degenerate-loop guard (persistent mode only).
+        // The think-phase detectors never see answer tokens; without this stop, a model that
+        // moves the verifier echo loop into the visible content phase generates until
+        // max_tokens (2026-12-23 incident: 50K chars of cue/NOTICE echo persisted to the
+        // user). Checked at most every kContentAntiLoopCheckEvery content tokens.
+        if (persistent_enabled && persistent_ctrl.content_anti_loop_enabled &&
+            persistent_ctrl.content_tokens_seen > 0 &&
+            (persistent_ctrl.content_tokens_seen % PersistentVerifyController::kContentAntiLoopCheckEvery) == 0 &&
+            persistent_ctrl.content_loop_detected()) {
+            persistent_ctrl.stop_reason = "content_anti_loop";
+            res.finish_reason = "length";
+            return false;
         }
         if (emitted >= max_new) {
             res.finish_reason = "length";
@@ -3160,6 +3196,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         res.persistent_elapsed_s = persistent_ctrl.elapsed_s;
         res.persistent_timeout_s = persistent_ctrl.timeout_s;
         res.persistent_stop_reason = persistent_ctrl.stop_reason;
+        // P1 telemetry: surface that the no-tool cue was forced by a client tool-exhaustion
+        // signal (Studio budget notice / tool_choice=="none") despite an attached schema.
+        if (persistent_ctrl.tools_budget_notice) {
+            if (!res.persistent_stop_reason.empty()) res.persistent_stop_reason += "+";
+            res.persistent_stop_reason += "budget_notice";
+        }
     }
     res.think_forced = think_budget.fired;
     res.mtp_accepted_tokens = static_cast<size_t>(req_mtp_accepted_toks);
