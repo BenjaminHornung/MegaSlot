@@ -4875,6 +4875,13 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         }
     }
 
+    // Allocate dedicated 2-stream Shared-Expert LoRA scratch BEFORE MoE pool carving & arena_.freeze().
+    if (moe_shexp_parallel_dag_ && runtime_lora_max_rank_ > 0) {
+        shexp_lora_tmp_rank_ = runtime_lora_max_rank_;
+        d_shexp_lora_tmp_ = arena_.alloc_typed<float>(
+            3ULL * size_t(MAX_SPEC_K + 1) * size_t(shexp_lora_tmp_rank_), "shexp_dag_lora_tmp");
+    }
+
     // 6. Hand ALL remaining Static GPU Arena VRAM to NemoChonkMoePool (Tier-0 MXFP4 LRU+LFU)
     uint64_t moe_vram_off_saved = 0;
     size_t moe_vram_rem_saved = 0;
@@ -5314,11 +5321,6 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     }
 
     // 7. Setup M=1, MTP & M=2..7 Verify HIP/CUDA Graphs & Host Buffers
-    if (moe_shexp_parallel_dag_ && runtime_lora_max_rank_ > 0) {
-        shexp_lora_tmp_rank_ = runtime_lora_max_rank_;
-        d_shexp_lora_tmp_ = arena_.alloc_typed<float>(
-            3ULL * size_t(MAX_SPEC_K + 1) * size_t(shexp_lora_tmp_rank_), "shexp_dag_lora_tmp");
-    }
     use_m1_graphs_ = (hf::env::get("NEFON_NEMOCHONK_NO_HIP_GRAPH") == nullptr);
     const bool mtp_default_graphs = use_m1_graphs_ && (!mtp_has_moe_experts || moe_pool_.is_full_vram_exl3());
     use_mtp_graphs_ = use_m1_graphs_ && resolve_bool_env("NEFON_NEMOCHONK_MTP_GRAPHS", mtp_default_graphs);
