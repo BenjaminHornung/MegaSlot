@@ -168,6 +168,256 @@ void nemochonk_gdp_wy_set_committed_kernel(
     }
 }
 
+__device__ __forceinline__ uint32_t pb64_f32_to_sortable_u32(float f) noexcept {
+    uint32_t u = page_balsa64::pb64_f32_to_u32(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0u;
+    if (u == 0x80000000u) u = 0u;
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+// HIP-graph-safe exact radix Top-K consumer for Stage-2 Page-BALSA-64 scores
+// (zero host sync, Wave32-safe, deterministic ascending-index tie-breaking
+// matching dsa_idx_exact_radix_topk_kernel bit-for-bit).
+__global__ __launch_bounds__(256)
+void pb64_exact_radix_topk_dpos_kernel(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ topk_idx,
+    int32_t* __restrict__ topk_counts,
+    int past_len,
+    int M,
+    int topk,
+    size_t score_stride,
+    const int32_t* __restrict__ d_past_len)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int raw_seq_len = eff_past + m + 1;
+    const int seq_len = (raw_seq_len <= 0)
+        ? 0
+        : ((static_cast<size_t>(raw_seq_len) > score_stride)
+               ? static_cast<int>(score_stride)
+               : raw_seq_len);
+
+    if (topk <= 0) {
+        if (tid == 0) topk_counts[m] = 0;
+        return;
+    }
+    if (seq_len <= topk) {
+        if (tid == 0) topk_counts[m] = seq_len;
+        return;
+    }
+
+    constexpr int kBins11  = 2048;
+    constexpr int kMaxCand = 1024;
+
+    const float* sc = scores + static_cast<size_t>(m) * score_stride;
+    int32_t* out_idx = topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk);
+
+    __shared__ uint32_t s_hist[kBins11];
+    __shared__ uint32_t s_cand_k[kMaxCand];
+    __shared__ int32_t  s_cand_j[kMaxCand];
+    __shared__ int s_rem_k;
+    __shared__ int s_out_cnt;
+    __shared__ int s_cand_cnt;
+    __shared__ int s_cut_cnt;
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int s_cut_bin;
+    __shared__ int s_warp_cnt[8];
+
+    for (int b = tid; b < kBins11; b += 256) {
+        s_hist[b] = 0u;
+    }
+    if (tid == 0) {
+        s_rem_k = topk;
+        s_out_cnt = 0;
+        s_cand_cnt = 0;
+        s_prefix = 0u;
+        s_mask = 0u;
+    }
+    __syncthreads();
+
+    for (int j = tid; j < seq_len; j += 256) {
+        atomicAdd(&s_hist[pb64_f32_to_sortable_u32(sc[j]) >> 21], 1u);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t acc = 0u;
+        int cut = 0;
+        for (int b = kBins11 - 1; b >= 0; --b) {
+            if (static_cast<int>(acc + s_hist[b]) >= topk) {
+                cut = b;
+                break;
+            }
+            acc += s_hist[b];
+        }
+        s_cut_bin = cut;
+        s_cut_cnt = static_cast<int>(s_hist[cut]);
+        s_rem_k   = topk - static_cast<int>(acc);
+        s_prefix  = static_cast<uint32_t>(cut) << 21;
+        s_mask    = 0xFFE00000u;
+    }
+    __syncthreads();
+
+    const uint32_t cut_bin0 = static_cast<uint32_t>(s_cut_bin);
+    const bool use_lds_cands = (s_cut_cnt <= kMaxCand);
+    for (int j = tid; j < seq_len; j += 256) {
+        const uint32_t k = pb64_f32_to_sortable_u32(sc[j]);
+        const uint32_t b = k >> 21;
+        if (b > cut_bin0) {
+            const int pos = atomicAdd(&s_out_cnt, 1);
+            if (pos < topk) out_idx[pos] = j;
+        } else if (use_lds_cands && b == cut_bin0) {
+            const int cp = atomicAdd(&s_cand_cnt, 1);
+            if (cp < kMaxCand) {
+                s_cand_k[cp] = k;
+                s_cand_j[cp] = j;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int cand_n = s_cand_cnt;
+    for (int pass = 0; pass < 3; ++pass) {
+        if (s_rem_k <= 0) break;
+        const int shift = 14 - pass * 7;
+        if (tid < 128) s_hist[tid] = 0u;
+        __syncthreads();
+
+        const uint32_t cur_prefix = s_prefix;
+        const uint32_t cur_mask   = s_mask;
+        if (use_lds_cands) {
+            for (int c = tid; c < cand_n; c += 256) {
+                const uint32_t k = s_cand_k[c];
+                if ((k & cur_mask) == cur_prefix) {
+                    atomicAdd(&s_hist[(k >> shift) & 0x7Fu], 1u);
+                }
+            }
+        } else {
+            for (int j = tid; j < seq_len; j += 256) {
+                const uint32_t k = pb64_f32_to_sortable_u32(sc[j]);
+                if ((k & cur_mask) == cur_prefix) {
+                    atomicAdd(&s_hist[(k >> shift) & 0x7Fu], 1u);
+                }
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            uint32_t acc = 0u;
+            int cut = 0;
+            for (int b = 127; b >= 0; --b) {
+                if (static_cast<int>(acc + s_hist[b]) >= s_rem_k) {
+                    cut = b;
+                    break;
+                }
+                acc += s_hist[b];
+            }
+            s_cut_bin = cut;
+            s_cut_cnt = static_cast<int>(s_hist[cut]);
+            s_rem_k  -= static_cast<int>(acc);
+        }
+        __syncthreads();
+
+        const int cut_bin = s_cut_bin;
+        if (cut_bin < 127) {
+            if (use_lds_cands) {
+                for (int c = tid; c < cand_n; c += 256) {
+                    const uint32_t k = s_cand_k[c];
+                    if ((k & cur_mask) == cur_prefix &&
+                        static_cast<int>((k >> shift) & 0x7Fu) > cut_bin) {
+                        const int pos = atomicAdd(&s_out_cnt, 1);
+                        if (pos < topk) out_idx[pos] = s_cand_j[c];
+                    }
+                }
+            } else {
+                for (int j = tid; j < seq_len; j += 256) {
+                    const uint32_t k = pb64_f32_to_sortable_u32(sc[j]);
+                    if ((k & cur_mask) == cur_prefix &&
+                        static_cast<int>((k >> shift) & 0x7Fu) > cut_bin) {
+                        const int pos = atomicAdd(&s_out_cnt, 1);
+                        if (pos < topk) out_idx[pos] = j;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0) {
+            s_prefix = cur_prefix | (static_cast<uint32_t>(cut_bin) << shift);
+            s_mask   = cur_mask | (0x7Fu << shift);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t target_key = s_prefix;
+    if (s_out_cnt < topk) {
+        if (use_lds_cands && s_cut_cnt <= (topk - s_out_cnt)) {
+            for (int c = tid; c < cand_n; c += 256) {
+                if (s_cand_k[c] == target_key) {
+                    const int pos = atomicAdd(&s_out_cnt, 1);
+                    if (pos < topk) out_idx[pos] = s_cand_j[c];
+                }
+            }
+            __syncthreads();
+        } else {
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            for (int base = 0; base < seq_len && s_out_cnt < topk; base += 256) {
+                const int j = base + tid;
+                const bool match = (j < seq_len) && (pb64_f32_to_sortable_u32(sc[j]) == target_key);
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+                const uint32_t bmask = static_cast<uint32_t>(__ballot(match ? 1 : 0));
+#else
+                const uint32_t bmask = __ballot_sync(0xFFFFFFFFu, match);
+#endif
+                const int w_tot = __popc(bmask);
+                const int w_rank = __popc(bmask & ((1u << lane) - 1u));
+                if (lane == 0) s_warp_cnt[warp] = w_tot;
+                __syncthreads();
+
+                int w_off = 0;
+                for (int w = 0; w < warp; ++w) w_off += s_warp_cnt[w];
+                const int cur_base = s_out_cnt;
+                if (match) {
+                    const int pos = cur_base + w_off + w_rank;
+                    if (pos < topk) out_idx[pos] = j;
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    int tot = 0;
+                    for (int w = 0; w < 8; ++w) tot += s_warp_cnt[w];
+                    s_out_cnt = (cur_base + tot < topk) ? (cur_base + tot) : topk;
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (tid == 0) {
+        topk_counts[m] = (s_out_cnt < topk) ? s_out_cnt : topk;
+    }
+}
+
+void launch_pb64_exact_radix_topk_dpos(
+    const float* d_scores,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    int past_len,
+    int M,
+    int topk,
+    size_t score_stride,
+    const int32_t* d_past_len,
+    cudaStream_t stream)
+{
+    if (!d_scores || !d_topk_idx || !d_topk_counts || M <= 0 || score_stride == 0u) return;
+    pb64_exact_radix_topk_dpos_kernel<<<static_cast<unsigned>(M), 256, 0, stream>>>(
+        d_scores, d_topk_idx, d_topk_counts, past_len, M, topk, score_stride, d_past_len);
+}
+
 std::string derive_qscale_name(const std::string& weight_name) {
     static constexpr const char kSuffix[] = ".weight";
     if (weight_name.size() >= sizeof(kSuffix) - 1 &&
@@ -3754,7 +4004,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         num_indexer_layers_ > 0 &&
         cfg_.dsa_head_dim == page_balsa64::kHeadDim) {
         page_balsa64_active_ = true;
-        pb64_prune_consumer_ready_ = false; // Stage-2 hook: enable once active_pages scorer consumer is wired
+        pb64_prune_consumer_ready_ = true; // Stage-2 active-page scorer + exact radix top-K consumer wired (opt-in NEFON_DSA_PAGE_BALSA64=1)
         pb64_num_layers_ = num_indexer_layers_;
         pb64_max_pages_ = static_cast<int>(page_balsa64::page_balsa64_num_pages(static_cast<size_t>(max_seq_len_)));
         const size_t pb64_entries = size_t(pb64_num_layers_) * size_t(pb64_max_pages_);
@@ -7038,14 +7288,22 @@ void NemoChonkEngine::run_mixer(
                     d_idx_k_, bw.idx_k_norm_w, bw.idx_k_norm_b, cfg_.dsa_norm_eps,
                     idx_k_cache, d_dsa_pos_, max_seq_len_, idx_d, stream_, M);
             }
-            // Stage-2 consumer hook: skip dead 130 MiB/tok prune scan until d_pb64_active_pages_
-            // is wired into the DSA indexer scorer and d_pb64_warm_tau_/d_pb64_tau_active_ are seeded.
-            if (page_balsa64_active_ && pb64_prune_consumer_ready_ &&
+            // Stage-2 Page-BALSA-64 consumer (opt-in NEFON_DSA_PAGE_BALSA64=1; zero change when =0).
+            // Guarded by scores_buf_bytes capacity check so StreamIndex-sized buffers never overflow.
+            const size_t pb64_score_stride = static_cast<size_t>(std::max(1, max_seq_len_));
+            const bool pb64_scores_fit =
+                (d_idx_scores_ != nullptr) && (M > 0) &&
+                (pb64_score_stride <= (si_state.scores_buf_bytes / sizeof(float)) / static_cast<size_t>(M));
+            const bool use_pb64_stage2 =
+                page_balsa64_active_ && pb64_prune_consumer_ready_ &&
+                dsa_sparse_mode && pb64_scores_fit &&
                 past_len >= 65536 && M <= page_balsa64::kMaxVerifyM &&
                 idx_o >= 0 && idx_o < pb64_num_layers_ && d_pb64_pages_ != nullptr &&
                 d_pb64_active_pages_ != nullptr && d_pb64_active_count_ != nullptr &&
                 d_pb64_overflow_flag_ != nullptr && d_pb64_warm_tau_ != nullptr &&
-                d_pb64_tau_active_ != nullptr) {
+                d_pb64_tau_active_ != nullptr &&
+                d_idx_topk_ != nullptr && d_idx_counts_ != nullptr;
+            if (use_pb64_stage2) {
                 page_balsa64::PageBalsa64Entry* layer_pages =
                     d_pb64_pages_ + size_t(idx_o) * size_t(pb64_max_pages_);
                 HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_active_count_, 0, sizeof(int32_t), stream_));
@@ -7057,8 +7315,19 @@ void NemoChonkEngine::run_mixer(
                     M, pb64_max_pages_, past_len, cfg_.dsa_topk, pb64_max_pages_,
                     d_dsa_pos_, nullptr, stream_);
                 ++pb64_prune_calls_;
-            }
-            if (si_state.enabled) {
+                const int32_t pb_fmt_int = idx_int4_
+                    ? static_cast<int32_t>(page_balsa64::KeyFormat::kInt4Wht128)
+                    : static_cast<int32_t>(page_balsa64::KeyFormat::kFp8E4M3Fn);
+                launch_dsa_idx_score_active_pages_pb64(
+                    d_idx_q_, d_idx_w_scaled_, idx_k_cache, pb_fmt_int,
+                    d_pb64_active_pages_, d_pb64_active_count_, d_pb64_overflow_flag_,
+                    pb64_max_pages_, pb64_max_pages_,
+                    d_idx_scores_, pb64_score_stride,
+                    past_len, M, idx_h, d_dsa_pos_, nullptr, stream_);
+                launch_pb64_exact_radix_topk_dpos(
+                    d_idx_scores_, d_idx_topk_, d_idx_counts_,
+                    past_len, M, cfg_.dsa_topk, pb64_score_stride, d_dsa_pos_, stream_);
+            } else if (si_state.enabled) {
                 launch_dsa_idx_score_topk_stream_dpos(
                     d_idx_q_, d_idx_w_scaled_, idx_k_cache, d_idx_scores_, si_state.scores_buf_bytes,
                     d_idx_topk_, d_idx_counts_, d_dsa_pos_, dsa_sparse_mode, dsa_use_hist11, max_seq_len_,
@@ -8157,10 +8426,14 @@ void NemoChonkEngine::forward_chunk(
         const bool m1_hist11 = m1_sparse && (past_len + 1 >= 2048);
         const int est_sel = m1_sparse ? cfg_.dsa_topk : (past_len + 1);
         const int m1_splits = compute_dsa_mqa_splits_bucketed(est_sel, 1, cfg_.head_dim, cfg_.n_heads);
+        const EngineStreamIndexState m1_si = get_engine_stream_index_state(this);
+        const bool m1_pb64_fit =
+            (d_idx_scores_ != nullptr) &&
+            (static_cast<size_t>(std::max(1, max_seq_len_)) <= (m1_si.scores_buf_bytes / sizeof(float)));
         const int m1_regime =
             (m1_sparse ? (m1_hist11 ? 3 : 2) : ((m1_splits > 1) ? 1 : 0)) |
             (m1_splits << 4) |
-            ((page_balsa64_active_ && pb64_prune_consumer_ready_ && past_len >= 65536) ? (1 << 20) : 0);
+            ((page_balsa64_active_ && pb64_prune_consumer_ready_ && m1_sparse && m1_pb64_fit && past_len >= 65536) ? (1 << 20) : 0);
 
         warmup_dsa_fast_scratch(stream_);
         if (use_dev_emb_in_graph) {
@@ -8376,12 +8649,16 @@ void NemoChonkEngine::forward_chunk(
         const bool v_greedy_commit =
             !gdp_wy_shadow_active_ && v_mtp_spec && (h_argmax_out != nullptr) && (d_gdp_ring_slot_ != nullptr);
         const int v_mtp_mode = v_greedy_commit ? 2 : (v_mtp_spec ? 1 : 0);
+        const EngineStreamIndexState v_si = get_engine_stream_index_state(this);
+        const bool v_pb64_fit =
+            (d_idx_scores_ != nullptr) && (M > 0) && (M <= page_balsa64::kMaxVerifyM) &&
+            (static_cast<size_t>(std::max(1, max_seq_len_)) <= (v_si.scores_buf_bytes / sizeof(float)) / static_cast<size_t>(M));
         const int v_regime =
             (v_sparse ? (v_hist11 ? 3 : 2) : ((v_mqa_splits > 1) ? 1 : 0)) |
             (v_mqa_splits << 4) |
             (v_mtp_mode << 12) |
             (v_all_sparse ? kVerifyRegimeAllSparseBit : 0) |
-            ((page_balsa64_active_ && pb64_prune_consumer_ready_ && past_len >= 65536) ? (1 << 20) : 0);
+            ((page_balsa64_active_ && pb64_prune_consumer_ready_ && v_sparse && v_pb64_fit && past_len >= 65536) ? (1 << 20) : 0);
 
         warmup_dsa_fast_scratch(stream_);
         if (use_dev_emb_in_graph) {
@@ -8610,10 +8887,14 @@ void NemoChonkEngine::forward_chunk(
         m1_dsa_hist11 = m1_dsa_sparse && (past_len + 1 >= 2048);
         const int est_sel = m1_dsa_sparse ? cfg_.dsa_topk : (past_len + 1);
         m1_dsa_splits = compute_dsa_mqa_splits_bucketed(est_sel, 1, cfg_.head_dim, cfg_.n_heads);
+        const EngineStreamIndexState dsa_si = get_engine_stream_index_state(this);
+        const bool dsa_pb64_fit =
+            (d_idx_scores_ != nullptr) &&
+            (static_cast<size_t>(std::max(1, max_seq_len_)) <= (dsa_si.scores_buf_bytes / sizeof(float)));
         const int dsa_regime =
             (m1_dsa_sparse ? (m1_dsa_hist11 ? 3 : 2) : ((m1_dsa_splits > 1) ? 1 : 0)) |
             (m1_dsa_splits << 4) |
-            ((page_balsa64_active_ && pb64_prune_consumer_ready_ && past_len >= 65536) ? (1 << 20) : 0);
+            ((page_balsa64_active_ && pb64_prune_consumer_ready_ && m1_dsa_sparse && dsa_pb64_fit && past_len >= 65536) ? (1 << 20) : 0);
         if (dsa_regime != m1_dsa_graph_regime_) {
             destroy_m1_dsa_graphs();
             m1_dsa_graph_regime_ = dsa_regime;

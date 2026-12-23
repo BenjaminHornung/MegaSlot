@@ -928,6 +928,30 @@ void launch_dsa_idx_score_topk_candidates(
     cudaStream_t stream,
     bool idx_int4 = false);
 
+// Stage-2 Page-BALSA-64 Active-Page Indexer Scorer (implemented in nemochonk_page_balsa64.cu).
+// key_format: 0 = kF32, 1 = kFp8E4M3Fn, 2 = kInt4Wht128.
+// Writes exact Core v6 FP32 scores into d_scores_out[m * score_stride + t] for surviving causal
+// tokens and -FLT_MAX for pruned tokens (directly compatible with dsa_idx_topk_*).
+// Falls back cleanly to full causal scan when *d_overflow_flag != 0 or *d_active_count <= 0.
+void launch_dsa_idx_score_active_pages_pb64(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    int32_t key_format,
+    const int32_t* d_active_pages,
+    const int32_t* d_active_count,
+    const int32_t* d_overflow_flag,
+    int max_active_pages,
+    int max_pages,
+    float* d_scores_out,
+    size_t score_stride,
+    int past_len,
+    int M,
+    int idx_h,
+    const int32_t* d_past_len,
+    const int32_t* d_early_stop,
+    cudaStream_t stream);
+
 // ============================================================================
 // 4b. Portable GPU Sampler & Lossless Speculative Verification (CUDA + HIP)
 // ============================================================================

@@ -102,7 +102,10 @@ inline constexpr float    kRadiusRelSlack       = 1.6e-5f;  // > 4.0x rad_excess
 inline constexpr float    kDotFpErrFactor128    = 3.2e-5f;  // > 2.09x (2*gamma_128)
 inline constexpr float    kHeadSumErrBase       = 2.0e-6f;  // > 8.3x gamma_4
 inline constexpr float    kHeadSumErrPerHead    = 5.0e-7f;  // > 8x u per head for H > 4
+inline constexpr float    kJointQErrFactor      = 4.0e-6f;  // > 13x gamma_5 for q_eff construction
 inline constexpr float    kWarmStartRelGuard    = 3.2e-5f;  // guards reduction-order drift vs scorer
+inline constexpr int      kMaxJointCombos       = 12;       // Model #3 Thm 1.4 cap for H <= 4
+inline constexpr int      kMaxWarmCandidates    = 2560;     // 2048 top-K + 256 local + 256 sink
 
 // Exact key row strides matching nemochonk_kernels.cuh
 inline constexpr size_t   kKeyRowBytesF32       = 128u * sizeof(float);  // 512 B
@@ -273,6 +276,10 @@ PB64_HD PB64_INLINE float pb64_pos_inf() noexcept {
 
 PB64_HD PB64_INLINE float pb64_neg_inf() noexcept {
     return pb64_u32_to_f32(0xFF800000u);
+}
+
+PB64_HD PB64_INLINE float pb64_neg_flt_max() noexcept {
+    return pb64_u32_to_f32(0xFF7FFFFFu);
 }
 
 PB64_HD PB64_INLINE float pb64_fadd_rn(float a, float b) noexcept {
@@ -645,9 +652,389 @@ PB64_HD PB64_INLINE bool add_signed_relu_head_bound(
     return true;
 }
 
-// Certified 0-FN upper bound U_page(q, page) for a single query m across H heads.
+// ============================================================================
+// Model #3 Theorem 1.4: Joint-Head Active-Set Ball Bound (H <= 4, signed w_h)
+// ----------------------------------------------------------------------------
+// For S(q, k) = sum_{h in H+} w_h ReLU(q_h . k) + sum_{h in H-} w_h ReLU(q_h . k)
+// over ||k - c||_2 <= R_p:
+//   - For every active positive subset s in {0,1}^|H+| and ANY lambda in [0,1]^|H-|:
+//       q_eff(s, lambda) = sum_{h in s} w_h q_h + sum_{h in H-} lambda_h w_h q_h
+//       sum_{h in s} w_h (q_h . k) + sum_{h in H-} w_h ReLU(q_h . k)
+//         <= q_eff(s, lambda) . c + ||q_eff(s, lambda)||_2 * R_p
+//   - Singletons |s| == 1 start from exact per-head bound w_h ReLU(z_h + e_h)
+//     (zero cross-head slack), so ALL (|H+|, |H-|) splits with H <= 4 require
+//     <= 12 combined vectors while covering EVERY non-empty subset s!
+//   - Taking min(bound_sep, bound_joint) is strictly 0-FN and cuts median slack
+//     by ~30-50% at 0 B extra VRAM. H > 4 falls back cleanly to bound_sep.
+// ============================================================================
+
+struct JointHeadComboH4 {
+    float   q_eff[kHeadDim];
+    float   norm_up;         // Higham-guarded upper bound on exact ||q_eff||_2
+    float   coeff[kHeads];   // exact FP32 coeffs: w_h (s), in [w_h, 0] (H-), else 0
+    float   abs_c_qnorm_sum; // upper bound on sum_h |coeff[h]| * ||q_h||_2
+    float   abs_c_sum;       // upper bound on sum_h |coeff[h]|
+    uint8_t s_mask;          // bitmask of active positive heads (non-zero)
+    uint8_t l_code;          // 2 bits/head: 0=0, 1=0.5, 2=1.0
+    uint8_t pad[2];
+};
+
+struct JointHeadCombosH4 {
+    JointHeadComboH4 combos[kMaxJointCombos];
+    int32_t count;           // 0..12
+    uint8_t valid;           // 1 if usable (H <= 4, all finite), 0 => use bound_sep
+    uint8_t pos_mask;        // heads with w_h > 0
+    uint8_t neg_mask;        // heads with w_h < 0
+    uint8_t n_heads;         // 1..4
+};
+
+// Shared host/device generator of <= 12 (s_mask, l_code) patterns covering every
+// non-empty s subset of H+ (singletons |s| == 1 are seeded by exact per-head bound).
+PB64_HD PB64_INLINE void build_joint_head_combo_patterns_h4(
+    uint8_t pos_mask,
+    uint8_t neg_mask,
+    const float* w_m,
+    uint8_t* out_s_masks,
+    uint8_t* out_l_codes,
+    int* out_count) noexcept
+{
+    int pos_idx[kHeads] = {0, 0, 0, 0};
+    int neg_idx[kHeads] = {0, 0, 0, 0};
+    int np = 0, nn = 0;
+    for (int h = 0; h < kHeads; ++h) {
+        if ((pos_mask & static_cast<uint8_t>(1u << h)) != 0u) pos_idx[np++] = h;
+        else if ((neg_mask & static_cast<uint8_t>(1u << h)) != 0u) neg_idx[nn++] = h;
+    }
+
+    int cnt = 0;
+    auto emit = [&](uint8_t sm, uint8_t neg_lc) noexcept {
+        if (cnt >= kMaxJointCombos) return;
+        uint8_t full_lc = neg_lc;
+        for (int h = 0; h < kHeads; ++h) {
+            if ((sm & static_cast<uint8_t>(1u << h)) != 0u) {
+                full_lc = static_cast<uint8_t>(full_lc | static_cast<uint8_t>(2u << (h * 2)));
+            }
+        }
+        out_s_masks[cnt] = sm;
+        out_l_codes[cnt] = full_lc;
+        ++cnt;
+    };
+    auto neg_code_1 = [&](int c0) noexcept -> uint8_t {
+        return static_cast<uint8_t>(c0 << (neg_idx[0] * 2));
+    };
+    auto neg_code_2 = [&](int c0, int c1) noexcept -> uint8_t {
+        return static_cast<uint8_t>((c0 << (neg_idx[0] * 2)) | (c1 << (neg_idx[1] * 2)));
+    };
+    auto neg_code_3 = [&](int c0, int c1, int c2) noexcept -> uint8_t {
+        return static_cast<uint8_t>((c0 << (neg_idx[0] * 2)) |
+                                    (c1 << (neg_idx[1] * 2)) |
+                                    (c2 << (neg_idx[2] * 2)));
+    };
+
+    if (np == 0) {
+        *out_count = 0;
+        return;
+    }
+    if (np == 4) {
+        // 4 singletons exact from bound_sep; 6 pairs + 4 triples + 1 quad = 11 combos.
+        for (int i = 0; i < 4; ++i) {
+            for (int j = i + 1; j < 4; ++j) {
+                emit(static_cast<uint8_t>((1u << pos_idx[i]) | (1u << pos_idx[j])), 0u);
+            }
+        }
+        for (int skip = 0; skip < 4; ++skip) {
+            emit(static_cast<uint8_t>(pos_mask & static_cast<uint8_t>(~(1u << pos_idx[skip]))), 0u);
+        }
+        emit(pos_mask, 0u);
+    } else if (np == 3) {
+        const uint8_t s0 = static_cast<uint8_t>(1u << pos_idx[0]);
+        const uint8_t s1 = static_cast<uint8_t>(1u << pos_idx[1]);
+        const uint8_t s2 = static_cast<uint8_t>(1u << pos_idx[2]);
+        const uint8_t p01 = static_cast<uint8_t>(s0 | s1);
+        const uint8_t p02 = static_cast<uint8_t>(s0 | s2);
+        const uint8_t p12 = static_cast<uint8_t>(s1 | s2);
+        if (nn == 1) {
+            // 3 (triple: 0,0.5,1) + 6 (pairs: 0,1) + 3 (singletons: 1; 0 free) = 12 combos.
+            emit(pos_mask, neg_code_1(0));
+            emit(pos_mask, neg_code_1(1));
+            emit(pos_mask, neg_code_1(2));
+            emit(p01, neg_code_1(0)); emit(p01, neg_code_1(2));
+            emit(p02, neg_code_1(0)); emit(p02, neg_code_1(2));
+            emit(p12, neg_code_1(0)); emit(p12, neg_code_1(2));
+            emit(s0, neg_code_1(2));
+            emit(s1, neg_code_1(2));
+            emit(s2, neg_code_1(2));
+        } else {
+            // nn == 0: 3 pairs + 1 triple = 4 combos.
+            emit(p01, 0u);
+            emit(p02, 0u);
+            emit(p12, 0u);
+            emit(pos_mask, 0u);
+        }
+    } else if (np == 2) {
+        const uint8_t s0 = static_cast<uint8_t>(1u << pos_idx[0]);
+        const uint8_t s1 = static_cast<uint8_t>(1u << pos_idx[1]);
+        if (nn == 2) {
+            // 5 (pair) + 3 (s0; 00 free) + 3 (s1; 00 free) + 1 (pair half-corner) = 12 combos.
+            emit(pos_mask, neg_code_2(0, 0));
+            emit(pos_mask, neg_code_2(1, 1));
+            emit(pos_mask, neg_code_2(2, 2));
+            emit(pos_mask, neg_code_2(2, 0));
+            emit(pos_mask, neg_code_2(0, 2));
+            emit(s0, neg_code_2(2, 0));
+            emit(s0, neg_code_2(0, 2));
+            emit(s0, neg_code_2(2, 2));
+            emit(s1, neg_code_2(2, 0));
+            emit(s1, neg_code_2(0, 2));
+            emit(s1, neg_code_2(2, 2));
+            const bool n1_stronger = (w_m != nullptr) &&
+                (pb64_abs_f32(w_m[neg_idx[1]]) >= pb64_abs_f32(w_m[neg_idx[0]]));
+            emit(pos_mask, n1_stronger ? neg_code_2(1, 2) : neg_code_2(2, 1));
+        } else if (nn == 1) {
+            // 3 (pair: 0,0.5,1) + 2 (s0: 0.5,1) + 2 (s1: 0.5,1) = 7 combos.
+            emit(pos_mask, neg_code_1(0));
+            emit(pos_mask, neg_code_1(1));
+            emit(pos_mask, neg_code_1(2));
+            emit(s0, neg_code_1(1)); emit(s0, neg_code_1(2));
+            emit(s1, neg_code_1(1)); emit(s1, neg_code_1(2));
+        } else {
+            emit(pos_mask, 0u);
+        }
+    } else {
+        // np == 1: singleton (0,...,0) is free from exact per-head bound.
+        const uint8_t s0 = static_cast<uint8_t>(1u << pos_idx[0]);
+        if (nn == 3) {
+            // 2 uniform + 3 single-1 + 3 single-0.5 + 3 pair-1 = 11 combos.
+            emit(s0, neg_code_3(1, 1, 1));
+            emit(s0, neg_code_3(2, 2, 2));
+            emit(s0, neg_code_3(2, 0, 0));
+            emit(s0, neg_code_3(0, 2, 0));
+            emit(s0, neg_code_3(0, 0, 2));
+            emit(s0, neg_code_3(1, 0, 0));
+            emit(s0, neg_code_3(0, 1, 0));
+            emit(s0, neg_code_3(0, 0, 1));
+            emit(s0, neg_code_3(2, 2, 0));
+            emit(s0, neg_code_3(2, 0, 2));
+            emit(s0, neg_code_3(0, 2, 2));
+        } else if (nn == 2) {
+            for (int c0 = 0; c0 <= 2; ++c0) {
+                for (int c1 = 0; c1 <= 2; ++c1) {
+                    if (c0 == 0 && c1 == 0) continue;
+                    emit(s0, neg_code_2(c0, c1));
+                }
+            }
+        } else if (nn == 1) {
+            emit(s0, neg_code_1(1));
+            emit(s0, neg_code_1(2));
+        }
+    }
+    *out_count = cnt;
+}
+
+PB64_HD PB64_INLINE float pb64_coeff_from_lcode(uint8_t l_code, int h, float w_h) noexcept {
+    const uint32_t c = (static_cast<uint32_t>(l_code) >> (h * 2)) & 3u;
+    if (c == 2u) return w_h;
+    if (c == 1u) return pb64_fmul_rn(0.5f, w_h);
+    return 0.0f;
+}
+
+// Precompute ONCE per query m the <= 12 combined query vectors q_eff(s, lambda)
+// and Higham-guarded upward-safe L2 norms ||q_eff||_2^up (for H <= 4, signed w_h).
+// Returns true iff valid (H <= 4 and all finite); false => fall back to bound_sep.
+PB64_HD PB64_INLINE bool build_joint_head_combos_h4(
+    const float* q_mh,     // [n_heads * 128]
+    const float* w_m,      // [n_heads] (signed!)
+    const float* q_norms,  // [n_heads] optional (nullptr computes inline)
+    int n_heads,
+    JointHeadCombosH4* out) noexcept
+{
+    out->count = 0;
+    out->valid = 0u;
+    out->pos_mask = 0u;
+    out->neg_mask = 0u;
+    out->n_heads = 0u;
+
+    if (q_mh == nullptr || w_m == nullptr || n_heads <= 0 || n_heads > kHeads) {
+        return false;
+    }
+
+    float local_qn[kHeads] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint8_t pos_mask = 0u;
+    uint8_t neg_mask = 0u;
+    for (int h = 0; h < n_heads; ++h) {
+        const float wh = w_m[h];
+        if (!pb64_is_finite(wh)) return false;
+        const float qn = (q_norms != nullptr)
+            ? q_norms[h]
+            : l2_norm_upper_d128_f32(q_mh + static_cast<size_t>(h) * kHeadDim);
+        if (!pb64_is_finite(qn) || qn < 0.0f) return false;
+        local_qn[h] = qn;
+        if (wh > 0.0f) pos_mask = static_cast<uint8_t>(pos_mask | static_cast<uint8_t>(1u << h));
+        else if (wh < 0.0f) neg_mask = static_cast<uint8_t>(neg_mask | static_cast<uint8_t>(1u << h));
+    }
+
+    out->pos_mask = pos_mask;
+    out->neg_mask = neg_mask;
+    out->n_heads = static_cast<uint8_t>(n_heads);
+
+    uint8_t s_masks[kMaxJointCombos];
+    uint8_t l_codes[kMaxJointCombos];
+    int cnt = 0;
+    build_joint_head_combo_patterns_h4(pos_mask, neg_mask, w_m, s_masks, l_codes, &cnt);
+
+    for (int j = 0; j < cnt; ++j) {
+        JointHeadComboH4& cb = out->combos[j];
+        cb.s_mask = s_masks[j];
+        cb.l_code = l_codes[j];
+        cb.pad[0] = cb.pad[1] = 0u;
+
+        float abs_c_qn = 0.0f;
+        float abs_c = 0.0f;
+        for (int h = 0; h < kHeads; ++h) {
+            const float ch = (h < n_heads) ? pb64_coeff_from_lcode(cb.l_code, h, w_m[h]) : 0.0f;
+            cb.coeff[h] = ch;
+            const float ach = pb64_abs_f32(ch);
+            abs_c = pb64_f32_next_up_nonneg(pb64_fadd_rn(abs_c, ach));
+            abs_c_qn = pb64_f32_next_up_nonneg(
+                pb64_fadd_rn(abs_c_qn, pb64_f32_next_up_nonneg(pb64_fmul_rn(ach, local_qn[h]))));
+        }
+        if (!pb64_is_finite(abs_c) || !pb64_is_finite(abs_c_qn)) return false;
+        cb.abs_c_sum = abs_c;
+        cb.abs_c_qnorm_sum = abs_c_qn;
+
+        for (int d = 0; d < kHeadDim; ++d) {
+            float acc = 0.0f;
+            for (int h = 0; h < n_heads; ++h) {
+                if (cb.coeff[h] != 0.0f) {
+                    acc = pb64_fma_rn(cb.coeff[h], q_mh[static_cast<size_t>(h) * kHeadDim + d], acc);
+                }
+            }
+            if (!pb64_is_finite(acc)) return false;
+            cb.q_eff[d] = acc;
+        }
+        const float n_hat = l2_norm_upper_d128_f32(cb.q_eff);
+        if (!pb64_is_finite(n_hat)) return false;
+        const float q_err = pb64_f32_next_up_nonneg(
+            pb64_fadd_rn(pb64_fmul_rn(kJointQErrFactor, abs_c_qn),
+                         pb64_fmul_rn(pb64_fmax(1.0f, abs_c), kSubFloor128)));
+        const float n_up = pb64_f32_next_up_nonneg(pb64_fadd_rn(n_hat, q_err));
+        if (!pb64_is_finite(n_up)) return false;
+        cb.norm_up = n_up;
+    }
+
+    out->count = cnt;
+    out->valid = 1u;
+    return true;
+}
+
+// Evaluate certified 0-FN joint-head upper bound given precomputed z_h = q_h . c_p
+// and precomputed JointHeadCombosH4 (or returns +inf if invalid/overflow).
+PB64_HD PB64_INLINE float eval_joint_head_bound_from_z_h4(
+    const JointHeadCombosH4& jc,
+    const float* z,        // [n_heads]
+    const float* q_norms,  // [n_heads]
+    const float* w_m,      // [n_heads]
+    float r_p,
+    float c_norm_up,
+    float max_k_norm) noexcept
+{
+    if (jc.valid == 0u || jc.n_heads == 0u || jc.n_heads > kHeads ||
+        !pb64_is_finite(r_p) || !pb64_is_finite(c_norm_up) || !pb64_is_finite(max_k_norm) ||
+        r_p < 0.0f) {
+        return pb64_pos_inf();
+    }
+    const int nh = static_cast<int>(jc.n_heads);
+    if (jc.pos_mask == 0u) {
+        return 0.0f; // All weights <= 0 => S(q, k) <= 0 identically (min with bound_sep keeps < 0 too).
+    }
+
+    const float h_err_factor = head_sum_err_factor(nh);
+
+    // u_s[sm] holds certified upper bound for active positive set sm in {0..15}.
+    float u_s[16];
+    for (int sm = 0; sm < 16; ++sm) u_s[sm] = pb64_pos_inf();
+
+    // s == 0: sum_{h in H-} w_h * ReLU(z_h - e_h) <= 0.
+    {
+        float acc_neg = 0.0f;
+        float abs_neg = 0.0f;
+        bool ok = true;
+        for (int h = 0; h < nh; ++h) {
+            if ((jc.neg_mask & static_cast<uint8_t>(1u << h)) == 0u) continue;
+            const float qn = q_norms[h];
+            const float e_rad = pb64_f32_next_up_nonneg(pb64_fmul_rn(qn, r_p));
+            const float e_fp = pb64_f32_next_up_nonneg(
+                pb64_fadd_rn(pb64_fmul_rn(kDotFpErrFactor128, pb64_fmul_rn(qn, max_k_norm)), kSubFloor256));
+            const float e_h = pb64_f32_next_up_nonneg(pb64_fadd_rn(e_rad, e_fp));
+            if (!add_signed_relu_head_bound(z[h], e_h, w_m[h], w_m[h], &acc_neg, &abs_neg)) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            u_s[0] = 0.0f;
+        } else {
+            const float h_err = pb64_f32_next_up_nonneg(pb64_fmul_rn(h_err_factor, abs_neg));
+            const float tot = pb64_f32_next_up(pb64_fadd_rn(acc_neg, h_err));
+            u_s[0] = (!pb64_is_finite(tot) || tot > 0.0f) ? 0.0f : tot;
+        }
+    }
+
+    // Seed singletons |s| == 1 with exact per-head upper bound (lambda == 0).
+    for (int h = 0; h < nh; ++h) {
+        if ((jc.pos_mask & static_cast<uint8_t>(1u << h)) == 0u) continue;
+        const float qn = q_norms[h];
+        const float e_rad = pb64_f32_next_up_nonneg(pb64_fmul_rn(qn, r_p));
+        const float e_fp = pb64_f32_next_up_nonneg(
+            pb64_fadd_rn(pb64_fmul_rn(kDotFpErrFactor128, pb64_fmul_rn(qn, max_k_norm)), kSubFloor256));
+        const float e_h = pb64_f32_next_up_nonneg(pb64_fadd_rn(e_rad, e_fp));
+        float acc_s = 0.0f, abs_s = 0.0f;
+        if (add_signed_relu_head_bound(z[h], e_h, w_m[h], w_m[h], &acc_s, &abs_s)) {
+            const float h_err = pb64_f32_next_up_nonneg(pb64_fmul_rn(h_err_factor, abs_s));
+            const float tot = pb64_f32_next_up(pb64_fadd_rn(acc_s, h_err));
+            if (pb64_is_finite(tot)) u_s[1u << h] = tot;
+        }
+    }
+
+    // Refine every covered subset s by taking min over its (s, lambda) combos.
+    for (int j = 0; j < jc.count; ++j) {
+        const JointHeadComboH4& cb = jc.combos[j];
+        float z_eff = 0.0f;
+        float z_abs = 0.0f;
+        for (int h = 0; h < nh; ++h) {
+            const float ch = cb.coeff[h];
+            if (ch == 0.0f) continue;
+            if (!pb64_is_finite(z[h])) return pb64_pos_inf();
+            z_eff = pb64_fma_rn(ch, z[h], z_eff);
+            z_abs = pb64_fma_rn(pb64_abs_f32(ch), pb64_abs_f32(z[h]), z_abs);
+        }
+        if (!pb64_is_finite(z_eff) || !pb64_is_finite(z_abs)) continue;
+        const float e_rad = pb64_f32_next_up_nonneg(pb64_fmul_rn(cb.norm_up, r_p));
+        const float e_dot = pb64_f32_next_up_nonneg(pb64_fma_rn(
+            kDotFpErrFactor128, pb64_fmul_rn(cb.abs_c_qnorm_sum, c_norm_up),
+            pb64_fmul_rn(pb64_fmax(1.0f, cb.abs_c_sum), kSubFloor256)));
+        const float e_comb = pb64_f32_next_up_nonneg(pb64_fmul_rn(h_err_factor, z_abs));
+        const float e_tot = pb64_f32_next_up_nonneg(pb64_fadd_rn(e_dot, e_comb));
+        const float ub_j = pb64_f32_next_up(
+            pb64_fadd_rn(pb64_f32_next_up(pb64_fadd_rn(z_eff, e_rad)), e_tot));
+        if (pb64_is_finite(ub_j) && ub_j < u_s[cb.s_mask]) {
+            u_s[cb.s_mask] = ub_j;
+        }
+    }
+
+    // Take max over ALL subsets s subseteq H+.
+    float best_max = u_s[0];
+    for (uint8_t sm = 1u; sm < 16u; ++sm) {
+        if ((sm & jc.pos_mask) != sm) continue;
+        if (!pb64_is_finite(u_s[sm])) return pb64_pos_inf();
+        if (u_s[sm] > best_max) best_max = u_s[sm];
+    }
+    return best_max;
+}
+
+// Separable per-head 0-FN upper bound U_sep(q, page) for any n_heads >= 1.
 // Returns +inf whenever vaulted_inf, non-finite inputs, or FP overflow occur.
-PB64_HD PB64_INLINE float page_balsa64_upper_bound_f32(
+PB64_HD PB64_INLINE float page_balsa64_upper_bound_sep_f32(
     const PageBalsa64Entry& entry,
     const float* q_mh,     // [n_heads * 128]
     const float* w_m,      // [n_heads] (signed!)
@@ -722,6 +1109,123 @@ PB64_HD PB64_INLINE float page_balsa64_upper_bound_f32(
         pb64_fmul_rn(head_sum_err_factor(n_heads), abs_sum_hi));
     const float total_hi = pb64_f32_next_up(pb64_fadd_rn(acc_hi, h_err));
     return pb64_is_finite(total_hi) ? total_hi : pb64_pos_inf();
+}
+
+// Certified 0-FN Joint-Head Active-Set Ball Bound U_joint(q, page) for n_heads <= 4.
+// Falls back to +inf for n_heads > 4 (so min(bound_sep, bound_joint) == bound_sep).
+PB64_HD PB64_INLINE float page_balsa64_upper_bound_joint_f32(
+    const PageBalsa64Entry& entry,
+    const float* q_mh,
+    const float* w_m,
+    const float* q_norms,
+    const JointHeadCombosH4& jc,
+    int n_heads = kHeads) noexcept
+{
+    if (n_heads <= 0 || n_heads > kHeads || jc.valid == 0u) {
+        return pb64_pos_inf();
+    }
+    const int cnt = page_balsa64_count(entry);
+    if (page_balsa64_is_vaulted(entry)) return pb64_pos_inf();
+    if (cnt <= 0) return pb64_neg_inf();
+    if ((entry.radius_f16 & 0x8000u) != 0u || (entry.radius_f16 & 0x7C00u) == 0x7C00u) {
+        return pb64_pos_inf();
+    }
+    const float r_p = fp16_bits_to_f32(entry.radius_f16);
+    if (!pb64_is_finite(r_p) || r_p < 0.0f) return pb64_pos_inf();
+
+    float c_p[kHeadDim];
+    float c_norm_sq = 0.0f;
+    for (int d = 0; d < kHeadDim; ++d) {
+        const float cd = fp16_bits_to_f32(entry.centroid_f16[d]);
+        if (!pb64_is_finite(cd)) return pb64_pos_inf();
+        c_p[d] = cd;
+        c_norm_sq = pb64_fma_rn(cd, cd, c_norm_sq);
+    }
+    if (!pb64_is_finite(c_norm_sq)) return pb64_pos_inf();
+    const float c_norm_up = (c_norm_sq == 0.0f) ? 0.0f :
+        pb64_f32_next_up_nonneg(pb64_fmul_rn(
+            pb64_fsqrt_rn(pb64_fadd_rn(c_norm_sq, kSubFloor128)),
+            pb64_fadd_rn(1.0f, kRadiusRelSlack)));
+    const float max_k_norm = pb64_f32_next_up_nonneg(pb64_fadd_rn(c_norm_up, r_p));
+    if (!pb64_is_finite(max_k_norm)) return pb64_pos_inf();
+
+    float local_qn[kHeads] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float z[kHeads] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int h = 0; h < n_heads; ++h) {
+        const float* qh = q_mh + static_cast<size_t>(h) * kHeadDim;
+        const float qn = (q_norms != nullptr) ? q_norms[h] : l2_norm_upper_d128_f32(qh);
+        if (!pb64_is_finite(qn) || qn < 0.0f) return pb64_pos_inf();
+        local_qn[h] = qn;
+        float z_h = 0.0f;
+        for (int d = 0; d < kHeadDim; ++d) {
+            z_h = pb64_fma_rn(qh[d], c_p[d], z_h);
+        }
+        z[h] = z_h;
+    }
+    return eval_joint_head_bound_from_z_h4(jc, z, local_qn, w_m, r_p, c_norm_up, max_k_norm);
+}
+
+// Certified 0-FN upper bound U_page(q, page) = min(U_sep, U_joint) for H <= 4
+// (falls back cleanly to U_sep for H > 4).
+// Returns +inf whenever vaulted_inf, non-finite inputs, or FP overflow occur.
+PB64_HD PB64_INLINE float page_balsa64_upper_bound_f32(
+    const PageBalsa64Entry& entry,
+    const float* q_mh,     // [n_heads * 128]
+    const float* w_m,      // [n_heads] (signed!)
+    const float* q_norms,  // [n_heads] upper-bounded ||q_h||_2^up (optional nullptr computes inline)
+    int n_heads = kHeads) noexcept
+{
+    const float u_sep = page_balsa64_upper_bound_sep_f32(entry, q_mh, w_m, q_norms, n_heads);
+    if (n_heads <= 0 || n_heads > kHeads || !pb64_is_finite(u_sep)) {
+        return u_sep;
+    }
+    const int cnt = page_balsa64_count(entry);
+    if (page_balsa64_is_vaulted(entry) || cnt <= 0) {
+        return u_sep;
+    }
+    if ((entry.radius_f16 & 0x8000u) != 0u || (entry.radius_f16 & 0x7C00u) == 0x7C00u) {
+        return u_sep;
+    }
+    const float r_p = fp16_bits_to_f32(entry.radius_f16);
+    if (!pb64_is_finite(r_p) || r_p < 0.0f) return u_sep;
+
+    float c_p[kHeadDim];
+    float c_norm_sq = 0.0f;
+    for (int d = 0; d < kHeadDim; ++d) {
+        const float cd = fp16_bits_to_f32(entry.centroid_f16[d]);
+        if (!pb64_is_finite(cd)) return u_sep;
+        c_p[d] = cd;
+        c_norm_sq = pb64_fma_rn(cd, cd, c_norm_sq);
+    }
+    if (!pb64_is_finite(c_norm_sq)) return u_sep;
+    const float c_norm_up = (c_norm_sq == 0.0f) ? 0.0f :
+        pb64_f32_next_up_nonneg(pb64_fmul_rn(
+            pb64_fsqrt_rn(pb64_fadd_rn(c_norm_sq, kSubFloor128)),
+            pb64_fadd_rn(1.0f, kRadiusRelSlack)));
+    const float max_k_norm = pb64_f32_next_up_nonneg(pb64_fadd_rn(c_norm_up, r_p));
+    if (!pb64_is_finite(max_k_norm)) return u_sep;
+
+    float local_qn[kHeads] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float z[kHeads] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int h = 0; h < n_heads; ++h) {
+        const float* qh = q_mh + static_cast<size_t>(h) * kHeadDim;
+        const float qn = (q_norms != nullptr) ? q_norms[h] : l2_norm_upper_d128_f32(qh);
+        if (!pb64_is_finite(qn) || qn < 0.0f) return u_sep;
+        local_qn[h] = qn;
+        float z_h = 0.0f;
+        for (int d = 0; d < kHeadDim; ++d) {
+            z_h = pb64_fma_rn(qh[d], c_p[d], z_h);
+        }
+        z[h] = z_h;
+    }
+
+    JointHeadCombosH4 jc{};
+    if (!build_joint_head_combos_h4(q_mh, w_m, local_qn, n_heads, &jc)) {
+        return u_sep;
+    }
+    const float u_joint = eval_joint_head_bound_from_z_h4(
+        jc, z, local_qn, w_m, r_p, c_norm_up, max_k_norm);
+    return (u_joint < u_sep) ? u_joint : u_sep;
 }
 
 // Certified 0-FN Dual-Page-BALSA upper bound U_dual(Q_chunk, K_page).
@@ -1067,12 +1571,21 @@ inline CrossLayerWarmStartResult compute_cross_layer_warm_start_cpu(
 
     const size_t stride = key_row_bytes(fmt);
     std::vector<float> scores(static_cast<size_t>(res.unique_count));
+    for (int h = 0; h < n_heads; ++h) {
+        if (!pb64_is_finite(w_m[h])) return res;
+        for (int d = 0; d < kHeadDim; ++d) {
+            if (!pb64_is_finite(q_mh[static_cast<size_t>(h) * kHeadDim + d])) return res;
+        }
+    }
     float kv[kHeadDim];
     float max_abs_s = 0.0f;
     for (int i = 0; i < res.unique_count; ++i) {
         const uint8_t* row = key_cache_bytes + static_cast<size_t>(cands[i]) * stride;
         for (int d = 0; d < kHeadDim; ++d) {
             kv[d] = decode_key_coord(row, fmt, d);
+            if (!pb64_is_finite(kv[d])) {
+                return res; // non-finite candidate key => stay conservative (active = 0)
+            }
         }
         const float s = core_v6_exact_score_f32(q_mh, w_m, kv, n_heads);
         if (!pb64_is_finite(s)) {
@@ -1105,6 +1618,195 @@ inline CrossLayerWarmStartResult compute_cross_layer_warm_start_cpu(
         res.active = 0;
     }
     return res;
+}
+
+// Cross-Layer Warm-Start tau_k Rescore Helper (strictly <= 2560 candidates).
+// Clamps candidate count to kMaxWarmCandidates (2560) and filters token IDs to
+// [0, past_len + m + 1), deduplicates strictly so duplicates CANNOT inflate
+// tau_init above tau_k*, evaluates exact layer-l scores, and returns the K-th
+// largest score minus FP guard (or -FLT_MAX if fewer than K valid unique
+// candidates or any non-finite score -> guaranteed 0-FN!).
+inline float page_balsa64_warm_tau_from_candidates(
+    const uint8_t* key_cache_bytes,
+    KeyFormat fmt,
+    int past_len,
+    int m,
+    const float* q_mh,
+    const float* w_m,
+    const int32_t* cand_ids,
+    int cand_count,
+    int topk = kDefaultTopK,
+    int n_heads = kHeads,
+    bool apply_fp_guard = true,
+    int32_t* out_unique_count = nullptr,
+    int32_t* out_dropped_count = nullptr)
+{
+    if (out_unique_count) *out_unique_count = 0;
+    if (out_dropped_count) *out_dropped_count = 0;
+    const float neg_max = pb64_neg_flt_max();
+    const int seq_len = past_len + m + 1;
+    if (key_cache_bytes == nullptr || q_mh == nullptr || w_m == nullptr ||
+        cand_ids == nullptr || cand_count <= 0 || topk <= 0 ||
+        seq_len <= topk || n_heads <= 0) {
+        return neg_max;
+    }
+    const int eff_count = (cand_count > kMaxWarmCandidates) ? kMaxWarmCandidates : cand_count;
+    const CrossLayerWarmStartResult r = compute_cross_layer_warm_start_cpu(
+        key_cache_bytes, fmt, seq_len, q_mh, w_m,
+        cand_ids, eff_count, topk, 0, 0, n_heads, apply_fp_guard);
+    if (out_unique_count) *out_unique_count = r.unique_count;
+    if (out_dropped_count) *out_dropped_count = r.dropped_dups + (cand_count - eff_count);
+    if (r.active == 0 || !pb64_is_finite(r.tau_init) || r.tau_init < neg_max) {
+        return neg_max;
+    }
+    return r.tau_init;
+}
+
+// CPU reference mirroring page_balsa64_prune_decode_kernel:
+// evaluates min(U_sep, U_joint) per page (falling back to U_sep for n_heads > 4).
+inline void page_balsa64_prune_pages_cpu(
+    const PageBalsa64Entry* pages,
+    const float* q,
+    const float* w_scaled,
+    const float* tau_init,
+    const int32_t* tau_active,
+    int32_t* out_active_pages,
+    int32_t* out_active_count,
+    int32_t* out_overflow_flag,
+    int M,
+    int max_pages,
+    int past_len,
+    int topk,
+    int max_active_pages,
+    int n_heads = kHeads)
+{
+    if (out_active_count) *out_active_count = 0;
+    if (out_overflow_flag) *out_overflow_flag = 0;
+    if (pages == nullptr || q == nullptr || w_scaled == nullptr ||
+        tau_init == nullptr || tau_active == nullptr ||
+        out_active_pages == nullptr || out_active_count == nullptr ||
+        out_overflow_flag == nullptr || M <= 0 || max_pages <= 0) {
+        return;
+    }
+    const int max_seq_len = past_len + M;
+    if (max_seq_len <= 0) return;
+    const int raw_pages = ((max_seq_len - 1) / kPageSize) + 1;
+    const int num_pages = (raw_pages < max_pages) ? raw_pages : max_pages;
+    const float neg_max = pb64_neg_flt_max();
+
+    int cnt = 0;
+    int ovf = 0;
+    for (int p = 0; p < num_pages; ++p) {
+        const PageBalsa64Entry& entry = pages[p];
+        const int p_first_tok = p * kPageSize;
+        bool survive = false;
+        if (page_balsa64_is_vaulted(entry)) {
+            survive = true;
+        } else if (page_balsa64_count(entry) <= 0) {
+            survive = false;
+        } else {
+            for (int m = 0; m < M; ++m) {
+                const int seq_len_m = past_len + m + 1;
+                if (p_first_tok >= seq_len_m) continue;
+                const float tm = tau_init[m];
+                if (seq_len_m <= topk || tau_active[m] == 0 ||
+                    pb64_is_nan(tm) || tm <= neg_max) {
+                    survive = true;
+                    break;
+                }
+                const float* qm = q + static_cast<size_t>(m) * static_cast<size_t>(n_heads) * kHeadDim;
+                const float* wm = w_scaled + static_cast<size_t>(m) * static_cast<size_t>(n_heads);
+                const float ub = page_balsa64_upper_bound_f32(entry, qm, wm, nullptr, n_heads);
+                if (!pb64_is_finite(ub) || ub >= tm) {
+                    survive = true;
+                    break;
+                }
+            }
+        }
+        if (survive) {
+            if (cnt < max_active_pages) {
+                out_active_pages[cnt] = p;
+            } else {
+                ovf = 1;
+            }
+            ++cnt;
+        }
+    }
+    *out_active_count = cnt;
+    *out_overflow_flag = ovf;
+}
+
+// CPU reference for Stage-2 Active-Page Indexer Scorer (exact parity vs HIP kernel).
+inline void dsa_idx_score_active_pages_pb64_cpu(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    KeyFormat fmt,
+    const int32_t* active_pages,
+    int active_count,
+    int overflow_flag,
+    int max_active_pages,
+    int max_pages,
+    float* scores_out,
+    size_t score_stride,
+    int past_len,
+    int M,
+    int n_heads = kHeads)
+{
+    if (iq == nullptr || iw_scaled == nullptr || idx_k_cache_bytes == nullptr ||
+        scores_out == nullptr || M <= 0 || n_heads <= 0 || score_stride == 0u) {
+        return;
+    }
+    const size_t row_bytes = key_row_bytes(fmt);
+    const float neg_max = pb64_neg_flt_max();
+    const bool do_sparse = (active_pages != nullptr && overflow_flag == 0 &&
+                            active_count > 0 && active_count <= max_active_pages);
+    float kv[kHeadDim];
+
+    if (do_sparse) {
+        for (int m = 0; m < M; ++m) {
+            const int seq_len_m = past_len + m + 1;
+            const int lim = (static_cast<size_t>(seq_len_m > 0 ? seq_len_m : 0) < score_stride)
+                ? (seq_len_m > 0 ? seq_len_m : 0)
+                : static_cast<int>(score_stride);
+            float* dst = scores_out + static_cast<size_t>(m) * score_stride;
+            for (int t = 0; t < lim; ++t) {
+                dst[t] = neg_max;
+            }
+        }
+        for (int i = 0; i < active_count; ++i) {
+            const int p = active_pages[i];
+            if (p < 0 || p >= max_pages) continue;
+            const int t_begin = p * kPageSize;
+            const int t_end = t_begin + kPageSize;
+            for (int t = t_begin; t < t_end; ++t) {
+                if (static_cast<size_t>(t) >= score_stride || t >= past_len + M) break;
+                const uint8_t* row = idx_k_cache_bytes + static_cast<size_t>(t) * row_bytes;
+                for (int d = 0; d < kHeadDim; ++d) kv[d] = decode_key_coord(row, fmt, d);
+                for (int m = 0; m < M; ++m) {
+                    if (t >= past_len + m + 1) continue;
+                    const float* qm = iq + static_cast<size_t>(m) * static_cast<size_t>(n_heads) * kHeadDim;
+                    const float* wm = iw_scaled + static_cast<size_t>(m) * static_cast<size_t>(n_heads);
+                    scores_out[static_cast<size_t>(m) * score_stride + static_cast<size_t>(t)] =
+                        core_v6_exact_score_f32(qm, wm, kv, n_heads);
+                }
+            }
+        }
+    } else {
+        const int max_seq = past_len + M;
+        for (int t = 0; t < max_seq; ++t) {
+            if (static_cast<size_t>(t) >= score_stride) break;
+            const uint8_t* row = idx_k_cache_bytes + static_cast<size_t>(t) * row_bytes;
+            for (int d = 0; d < kHeadDim; ++d) kv[d] = decode_key_coord(row, fmt, d);
+            for (int m = 0; m < M; ++m) {
+                if (t >= past_len + m + 1) continue;
+                const float* qm = iq + static_cast<size_t>(m) * static_cast<size_t>(n_heads) * kHeadDim;
+                const float* wm = iw_scaled + static_cast<size_t>(m) * static_cast<size_t>(n_heads);
+                scores_out[static_cast<size_t>(m) * score_stride + static_cast<size_t>(t)] =
+                    core_v6_exact_score_f32(qm, wm, kv, n_heads);
+            }
+        }
+    }
 }
 
 #endif // host-only helpers
@@ -1167,6 +1869,32 @@ PB64_ERROR launch_page_balsa64_prune_prefill(
     int max_pages,
     int host_total_seq,
     int max_surviving_per_chunk,
+    const int32_t* d_pos,
+    const int32_t* d_early_stop,
+    PB64_STREAM stream);
+
+// 4. Stage-2 Active-Page Indexer Scorer:
+//    Consumes d_active_pages[0..*d_active_count-1] and *d_overflow_flag (output of Stage-1).
+//    - When overflow_flag == 0 and 0 < active_count <= max_active_pages:
+//      fills causal score slots with -FLT_MAX and writes exact Core v6 FP32 scores ONLY
+//      for tokens t in [page*64, min(past_len + m + 1, (page+1)*64)) of active pages.
+//    - Otherwise (overflow / empty / null flags): falls back cleanly to full causal scan.
+//    Supports kF32, kFp8E4M3Fn, kInt4Wht128, M in 1..11, zero host syncs (HIP-graph-safe).
+PB64_ERROR launch_dsa_idx_score_active_pages_pb64(
+    const float* d_iq,
+    const float* d_iw_scaled,
+    const uint8_t* d_idx_k_cache,
+    KeyFormat fmt,
+    const int32_t* d_active_pages,
+    const int32_t* d_active_count,
+    const int32_t* d_overflow_flag,
+    int max_active_pages,
+    int max_pages,
+    float* d_scores_out,
+    size_t score_stride,
+    int host_past_len,
+    int M,
+    int idx_h,
     const int32_t* d_pos,
     const int32_t* d_early_stop,
     PB64_STREAM stream);

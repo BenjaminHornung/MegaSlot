@@ -656,6 +656,12 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_page_balsa64_cpu COMMAND test_page_balsa64_cpu)
 
+    # CPU-only: Fast-Apply rolling 4-gram file-buffer drafter & lossless scheduler suite.
+    add_executable(test_nemochonk_fast_apply_drafter tests/test_nemochonk_fast_apply_drafter.cpp)
+    target_include_directories(test_nemochonk_fast_apply_drafter PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_nemochonk_fast_apply_drafter COMMAND test_nemochonk_fast_apply_drafter)
+
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
     target_include_directories(test_gdp_wy_shadow_cpu PRIVATE

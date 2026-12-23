@@ -137,6 +137,7 @@ static void configure_persistent_params(
         const int env_max_nudges = resolve_persistent_max_nudges_from_env();
         params.persistent_max_checks = std::clamp(
             json_int_or(body, "persistent_max_checks", env_max_nudges), 0, 32);
+        params.persistent_tool_nudges = resolve_persistent_tool_nudges_from_json(body);
         params.persistent_min_headroom = std::clamp(
             json_int_or(body, "persistent_min_headroom", 256), 64, 4096);
         params.persistent_timeout_s = extract_persistent_deadline_seconds(body);
@@ -147,6 +148,7 @@ static void configure_persistent_params(
     } else if (body.contains("persistent_verify_passes")) {
         params.persistent_verify_passes = std::clamp(
             json_int_or(body, "persistent_verify_passes", 0), 0, 32);
+        params.persistent_tool_nudges = resolve_persistent_tool_nudges_from_json(body);
         params.persistent_min_headroom = std::clamp(
             json_int_or(body, "persistent_min_headroom", 256), 64, 4096);
         if (body.contains("persistent_verify_cue") && body["persistent_verify_cue"].is_string()) {
@@ -2214,7 +2216,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     if (persistent_enabled) {
         persistent_ctrl.continuous = persistent_continuous;
         // tool_choice=="none" empties eff_tools before run_generation, so has_tools is false
-        // on disabled-tool rounds (allowing final-answer verification) and true only on active tool rounds.
+        // on disabled-tool rounds and true when a tool schema is attached. With W4-PERSIST-2,
+        // active-tool rounds allow up to max_tool_nudges (default 3, clamped [0, 8]) using a
+        // tool-aware verification cue while keeping all tool-XML / close-think / post-think
+        // hard disarms intact.
         persistent_ctrl.has_active_tools = has_tools;
         persistent_ctrl.anti_loop_enabled = params.persistent_mode;
         if (persistent_ctrl.anti_loop_enabled && !prompt_ids.empty()) {
@@ -2222,6 +2227,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         }
         persistent_ctrl.max_continuous_nudges = resolve_persistent_max_nudges_from_env();
         persistent_ctrl.max_checks = std::clamp(params.persistent_max_checks, 0, 32);
+        persistent_ctrl.max_tool_nudges = std::clamp(
+            params.persistent_tool_nudges, 0, PersistentVerifyController::kMaxToolNudgesCap);
         persistent_ctrl.passes_remaining = persistent_fixed
             ? std::clamp(params.persistent_verify_passes, 0, 32)
             : 0;
@@ -2235,11 +2242,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         }
         persistent_ctrl.next_clock_reminder_s = persistent_ctrl.clock_interval_s;
         if (persistent_continuous || persistent_fixed) {
-            const std::string cue_str = params.persistent_verify_cue.empty()
-                ? std::string(persistent_continuous
-                    ? default_persistent_continuous_cue()
-                    : default_persistent_verify_cue())
-                : params.persistent_verify_cue;
+            const std::string cue_str = select_persistent_verify_cue(
+                has_tools, persistent_continuous, params.persistent_verify_cue);
             persistent_ctrl.cue_ids = tok_.encode(cue_str, /*add_bos=*/false, /*add_eos=*/false);
         }
         if (think_budget.enabled) {

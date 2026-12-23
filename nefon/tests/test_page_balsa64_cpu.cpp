@@ -625,6 +625,485 @@ void test_dual_page_balsa_prefill() {
                 static_cast<long long>(dual_bound_viol));
 }
 
+// 5. Model #3 Theorem 1.4: Joint-Head Active-Set Ball Bound across 10,000 adversarial trials
+//    with correlated queries, signed w_h, all (|H+|, |H-|) splits, boundary points, and H=6 fallback.
+void test_joint_head_active_set_10k() {
+    std::mt19937 rng(314159);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+    std::uniform_real_distribution<float> wd(0.3f, 3.0f);
+
+    constexpr int kTrials = 10000;
+    int64_t bound_viol_f32 = 0;
+    int64_t bound_viol_f64 = 0;
+    int64_t combo_cap_viol = 0;
+    int64_t min_not_le_sep = 0;
+    int64_t fn_count = 0;
+    std::vector<double> slack_ratios;
+    slack_ratios.reserve(kTrials);
+
+    // Exhaustively test all (p, n) splits with p + n == 4 (plus H=1,2,3 and zero weights).
+    const int split_pos[5] = {0, 1, 2, 3, 4};
+
+    for (int trial = 0; trial < kTrials; ++trial) {
+        const int nh = (trial % 20 == 0) ? (1 + (trial % 3)) : kHeads;
+        const int np = (nh == kHeads) ? split_pos[trial % 5] : (trial % (nh + 1));
+
+        std::vector<float> q(static_cast<size_t>(nh) * kHeadDim);
+        std::vector<float> w(static_cast<size_t>(nh), 0.0f);
+
+        // Build correlated query heads around a shared direction mu + head residual.
+        float mu[kHeadDim];
+        for (int d = 0; d < kHeadDim; ++d) mu[d] = nd(rng);
+        const float q_scale = (trial % 500 == 0) ? 1e3f : ((trial % 500 == 1) ? 1e-6f : 1.0f);
+        const float corr = (trial % 3 == 0) ? 0.90f : ((trial % 3 == 1) ? 0.50f : 0.0f);
+        const float resid = std::sqrt(std::max(0.0f, 1.0f - corr * corr));
+        for (int h = 0; h < nh; ++h) {
+            float* qh = q.data() + static_cast<size_t>(h) * kHeadDim;
+            for (int d = 0; d < kHeadDim; ++d) {
+                qh[d] = (corr * mu[d] + resid * nd(rng)) * q_scale;
+            }
+            const float mag = wd(rng);
+            w[static_cast<size_t>(h)] = (h < np) ? mag : -mag;
+        }
+        // Shuffle weight signs across heads deterministically.
+        std::shuffle(w.begin(), w.end(), rng);
+        if (trial % 47 == 0 && nh >= 2) w[static_cast<size_t>(trial % nh)] = 0.0f;
+
+        // Construct a page with centroid + adversarial boundary tokens right at ||k - c||_2 == R!
+        float c_raw[kHeadDim];
+        for (int d = 0; d < kHeadDim; ++d) c_raw[d] = nd(rng) * 0.6f;
+        // Align some centroids positively with mu so ReLU gates are active & cancellation happens.
+        if (trial % 2 == 0) {
+            const float s_align = (trial % 4 == 0) ? 0.4f : -0.2f;
+            for (int d = 0; d < kHeadDim; ++d) c_raw[d] += s_align * mu[d];
+        }
+        const float radius = (trial % 10 == 0) ? 2.5f : (0.5f + ud(rng) * 1.5f);
+
+        std::vector<float> k_page(static_cast<size_t>(kPageSize) * kHeadDim);
+        // Generate adversarial boundary points along +/- q_h and +/- sum_h w_h q_h!
+        for (int t = 0; t < kPageSize; ++t) {
+            float dir[kHeadDim] = {};
+            if (t < nh) {
+                for (int d = 0; d < kHeadDim; ++d) dir[d] = q[static_cast<size_t>(t) * kHeadDim + d];
+            } else if (t == nh) {
+                for (int h = 0; h < nh; ++h) {
+                    const float wh = (w[static_cast<size_t>(h)] > 0.0f) ? w[static_cast<size_t>(h)] : 0.0f;
+                    for (int d = 0; d < kHeadDim; ++d) dir[d] += wh * q[static_cast<size_t>(h) * kHeadDim + d];
+                }
+            } else if (t == nh + 1) {
+                for (int h = 0; h < nh; ++h) {
+                    for (int d = 0; d < kHeadDim; ++d) dir[d] += w[static_cast<size_t>(h)] * q[static_cast<size_t>(h) * kHeadDim + d];
+                }
+            } else if (t == nh + 2) {
+                for (int h = 0; h < nh; ++h) {
+                    for (int d = 0; d < kHeadDim; ++d) dir[d] -= q[static_cast<size_t>(h) * kHeadDim + d];
+                }
+            } else {
+                for (int d = 0; d < kHeadDim; ++d) dir[d] = nd(rng);
+            }
+            double norm = 0.0;
+            for (int d = 0; d < kHeadDim; ++d) norm += static_cast<double>(dir[d]) * static_cast<double>(dir[d]);
+            norm = std::sqrt(norm);
+            const float step_r = (t < nh + 4) ? radius : (radius * ud(rng));
+            const float inv = (norm > 1e-20) ? static_cast<float>(step_r / norm) : 0.0f;
+            float* dst = k_page.data() + static_cast<size_t>(t) * kHeadDim;
+            for (int d = 0; d < kHeadDim; ++d) dst[d] = c_raw[d] + dir[d] * inv;
+        }
+
+        const PageBalsa64Entry e = build_page_balsa64_entry_cpu(
+            reinterpret_cast<const uint8_t*>(k_page.data()), KeyFormat::kF32, 0, kPageSize);
+        if (page_balsa64_is_vaulted(e)) continue;
+
+        JointHeadCombosH4 jc{};
+        const bool ok_jc = build_joint_head_combos_h4(q.data(), w.data(), nullptr, nh, &jc);
+        CHECK(ok_jc);
+        if (jc.count > kMaxJointCombos) ++combo_cap_viol;
+
+        const float u_sep = page_balsa64_upper_bound_sep_f32(e, q.data(), w.data(), nullptr, nh);
+        const float u_joint = page_balsa64_upper_bound_joint_f32(e, q.data(), w.data(), nullptr, jc, nh);
+        const float u_min = page_balsa64_upper_bound_f32(e, q.data(), w.data(), nullptr, nh);
+        if (u_min > u_sep) ++min_not_le_sep;
+
+        double max_s_f64 = -std::numeric_limits<double>::infinity();
+        float max_s_f32 = -std::numeric_limits<float>::infinity();
+        for (int t = 0; t < kPageSize; ++t) {
+            const float* kv = k_page.data() + static_cast<size_t>(t) * kHeadDim;
+            const float sf = core_v6_exact_score_f32(q.data(), w.data(), kv, nh);
+            const double sd = exact_score_f64(q.data(), w.data(), kv, nh);
+            if (sf > max_s_f32) max_s_f32 = sf;
+            if (sd > max_s_f64) max_s_f64 = sd;
+            if (sf > u_joint || sf > u_min) ++bound_viol_f32;
+            if (sd > static_cast<double>(u_joint) || sd > static_cast<double>(u_min)) ++bound_viol_f64;
+        }
+        // Check threshold pruning right at exact max page score.
+        if (u_min < max_s_f32) ++fn_count;
+
+        // Record slack ratio (u_min - max_s) / (u_sep - max_s) on non-degenerate correlated H=4 trials.
+        const double sep_slack = static_cast<double>(u_sep) - max_s_f64;
+        const double min_slack = static_cast<double>(u_min) - max_s_f64;
+        if (nh == kHeads && np > 0 && corr > 0.0f && q_scale == 1.0f && sep_slack > 1e-3) {
+            slack_ratios.push_back(min_slack / sep_slack);
+        }
+    }
+
+    // Verify clean H_idx > 4 fallback to bound_sep (never crashes, exact 0-FN).
+    {
+        constexpr int kH6 = 6;
+        std::vector<float> q6(kH6 * kHeadDim), w6(kH6), k6(kPageSize * kHeadDim);
+        for (auto& v : q6) v = nd(rng);
+        for (int h = 0; h < kH6; ++h) w6[static_cast<size_t>(h)] = (h & 1) ? -1.5f : 1.5f;
+        for (auto& v : k6) v = nd(rng) * 0.5f;
+        const PageBalsa64Entry e6 = build_page_balsa64_entry_cpu(
+            reinterpret_cast<const uint8_t*>(k6.data()), KeyFormat::kF32, 0, kPageSize);
+        JointHeadCombosH4 jc6{};
+        CHECK(!build_joint_head_combos_h4(q6.data(), w6.data(), nullptr, kH6, &jc6));
+        const float u_sep6 = page_balsa64_upper_bound_sep_f32(e6, q6.data(), w6.data(), nullptr, kH6);
+        const float u_min6 = page_balsa64_upper_bound_f32(e6, q6.data(), w6.data(), nullptr, kH6);
+        CHECK(u_min6 == u_sep6);
+        for (int t = 0; t < kPageSize; ++t) {
+            const float s = core_v6_exact_score_f32(q6.data(), w6.data(), k6.data() + t * kHeadDim, kH6);
+            CHECK(u_min6 >= s);
+        }
+    }
+
+    CHECK(!slack_ratios.empty());
+    std::sort(slack_ratios.begin(), slack_ratios.end());
+    const double p10_ratio = slack_ratios[slack_ratios.size() / 10];
+    const double med_ratio = slack_ratios[slack_ratios.size() / 2];
+
+    CHECK(combo_cap_viol == 0);
+    CHECK(min_not_le_sep == 0);
+    CHECK(bound_viol_f32 == 0);
+    CHECK(bound_viol_f64 == 0);
+    CHECK(fn_count == 0);
+    CHECK(med_ratio < 0.80);
+
+    std::printf("[PASS] test_joint_head_active_set_10k (trials=%d, samples=%zu, slack_ratio_med=%.4f, P10=%.4f, red_med=%.1f%%, red_P10=%.1f%%, FN=%lld, viol32=%lld, viol64=%lld)\n",
+                kTrials, slack_ratios.size(), med_ratio, p10_ratio,
+                100.0 * (1.0 - med_ratio), 100.0 * (1.0 - p10_ratio),
+                static_cast<long long>(fn_count),
+                static_cast<long long>(bound_viol_f32),
+                static_cast<long long>(bound_viol_f64));
+}
+
+// 6. Stage-2 Active-Page Indexer Scorer parity vs brute-force full scan across
+//    kF32, kFp8E4M3Fn, kInt4Wht128, mixed/all-negative w_h, causal M=1 & M=7,
+//    partial tail page, duplicate/OOB page IDs, overflow_flag=1 & active_count=0 fallbacks.
+void test_stage2_active_page_scorer_parity() {
+    std::mt19937 rng(777);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> wd(-3.0f, 3.0f);
+
+    // Partial tail page: 17 full pages + 23 tokens = 1,111 tokens.
+    constexpr int kTotalTok = 17 * kPageSize + 23;
+    constexpr int kMaxPages = 18;
+    constexpr int kTopK = 192;
+    constexpr size_t kStride = kTotalTok + 16;
+
+    std::vector<float> k_f32(static_cast<size_t>(kTotalTok) * kHeadDim);
+    for (int p = 0; p < kMaxPages; ++p) {
+        float c[kHeadDim];
+        for (int d = 0; d < kHeadDim; ++d) c[d] = nd(rng) * 1.5f;
+        const int p_start = p * kPageSize;
+        const int cnt = std::min(kPageSize, kTotalTok - p_start);
+        for (int t = 0; t < cnt; ++t) {
+            float* dst = k_f32.data() + static_cast<size_t>(p_start + t) * kHeadDim;
+            for (int d = 0; d < kHeadDim; ++d) dst[d] = c[d] + nd(rng) * 0.2f;
+        }
+    }
+
+    const int m_cases[2] = {1, 7};
+    float global_max_abs = 0.0f;
+    int64_t total_topk_fn = 0;
+
+    for (int fmt_i = 0; fmt_i < 3; ++fmt_i) {
+        const KeyFormat fmt = static_cast<KeyFormat>(fmt_i);
+        const size_t row_bytes = key_row_bytes(fmt);
+        std::vector<uint8_t> cache(static_cast<size_t>(kTotalTok) * row_bytes, 0u);
+        std::vector<float> k_dec(static_cast<size_t>(kTotalTok) * kHeadDim);
+        for (int t = 0; t < kTotalTok; ++t) {
+            const float* src = k_f32.data() + static_cast<size_t>(t) * kHeadDim;
+            uint8_t* dst = cache.data() + static_cast<size_t>(t) * row_bytes;
+            if (fmt == KeyFormat::kF32) std::memcpy(dst, src, kKeyRowBytesF32);
+            else if (fmt == KeyFormat::kFp8E4M3Fn) encode_fp8_row(src, dst);
+            else encode_int4_row(src, dst);
+            for (int d = 0; d < kHeadDim; ++d) {
+                k_dec[static_cast<size_t>(t) * kHeadDim + d] = decode_key_coord(dst, fmt, d);
+            }
+        }
+
+        std::vector<PageBalsa64Entry> pages(kMaxPages);
+        for (int p = 0; p < kMaxPages; ++p) {
+            const int p_start = p * kPageSize;
+            const int cnt = std::min(kPageSize, kTotalTok - p_start);
+            pages[static_cast<size_t>(p)] = build_page_balsa64_entry_cpu(
+                cache.data(), fmt, p_start, cnt);
+        }
+
+        for (int mc = 0; mc < 2; ++mc) {
+            const int M = m_cases[mc];
+            const int past_len = kTotalTok - M;
+            for (int wmode = 0; wmode < 2; ++wmode) {
+                // wmode == 0: mixed signed w_h; wmode == 1: ALL negative w_h.
+                std::vector<float> q(static_cast<size_t>(M) * kHeads * kHeadDim);
+                std::vector<float> w(static_cast<size_t>(M) * kHeads);
+                for (auto& v : q) v = nd(rng);
+                for (int i = 0; i < M * kHeads; ++i) {
+                    w[static_cast<size_t>(i)] = (wmode == 1) ? (-std::fabs(wd(rng)) - 0.5f) : wd(rng);
+                }
+
+                // Brute-force exact reference scores.
+                std::vector<float> ref_scores(static_cast<size_t>(M) * kStride, -1234.0f);
+                for (int m = 0; m < M; ++m) {
+                    const int seq_m = past_len + m + 1;
+                    for (int t = 0; t < seq_m; ++t) {
+                        ref_scores[static_cast<size_t>(m) * kStride + static_cast<size_t>(t)] =
+                            core_v6_exact_score_f32(
+                                q.data() + static_cast<size_t>(m) * kHeads * kHeadDim,
+                                w.data() + static_cast<size_t>(m) * kHeads,
+                                k_dec.data() + static_cast<size_t>(t) * kHeadDim, kHeads);
+                    }
+                }
+
+                // Seed warm-start tau_init per row from first 320 tokens (incl. exact boundary).
+                std::vector<int32_t> seed_ids(320);
+                for (int i = 0; i < 320; ++i) seed_ids[static_cast<size_t>(i)] = (i * 3) % (past_len + 1);
+                std::vector<float> tau_init(static_cast<size_t>(M));
+                std::vector<int32_t> tau_active(static_cast<size_t>(M), 1);
+                for (int m = 0; m < M; ++m) {
+                    tau_init[static_cast<size_t>(m)] = page_balsa64_warm_tau_from_candidates(
+                        cache.data(), fmt, past_len, m,
+                        q.data() + static_cast<size_t>(m) * kHeads * kHeadDim,
+                        w.data() + static_cast<size_t>(m) * kHeads,
+                        seed_ids.data(), static_cast<int>(seed_ids.size()), kTopK, kHeads);
+                    if (tau_init[static_cast<size_t>(m)] <= pb64_neg_flt_max()) {
+                        tau_active[static_cast<size_t>(m)] = 0;
+                    }
+                }
+
+                // Stage-1 prune using min(bound_sep, bound_joint).
+                std::vector<int32_t> active_pages(kMaxPages, -1);
+                int32_t active_count = 0, overflow_flag = 0;
+                page_balsa64_prune_pages_cpu(
+                    pages.data(), q.data(), w.data(), tau_init.data(), tau_active.data(),
+                    active_pages.data(), &active_count, &overflow_flag,
+                    M, kMaxPages, past_len, kTopK, kMaxPages, kHeads);
+                CHECK(overflow_flag == 0);
+
+                // Stage-2 score active pages (with a duplicate & OOB sentinel injected to verify safety).
+                std::vector<int32_t> active_with_noise(active_pages.begin(), active_pages.begin() + active_count);
+                if (!active_with_noise.empty()) active_with_noise.push_back(active_with_noise[0]);
+                active_with_noise.push_back(-5);
+                active_with_noise.push_back(kMaxPages + 7);
+                std::vector<float> s2_scores(static_cast<size_t>(M) * kStride, -1234.0f);
+                dsa_idx_score_active_pages_pb64_cpu(
+                    q.data(), w.data(), cache.data(), fmt,
+                    active_with_noise.data(), static_cast<int>(active_with_noise.size()), 0,
+                    static_cast<int>(active_with_noise.size()) + 4, kMaxPages,
+                    s2_scores.data(), kStride, past_len, M, kHeads);
+
+                // Verify surviving tokens match brute-force < 1e-5, pruned tokens are -FLT_MAX,
+                // non-causal slots untouched, and exact Top-K has 0 FN!
+                std::vector<uint8_t> is_active(kMaxPages, 0u);
+                for (int i = 0; i < active_count; ++i) is_active[static_cast<size_t>(active_pages[static_cast<size_t>(i)])] = 1u;
+
+                for (int m = 0; m < M; ++m) {
+                    const int seq_m = past_len + m + 1;
+                    for (int t = 0; t < seq_m; ++t) {
+                        const float got = s2_scores[static_cast<size_t>(m) * kStride + static_cast<size_t>(t)];
+                        const float exp = ref_scores[static_cast<size_t>(m) * kStride + static_cast<size_t>(t)];
+                        if (is_active[static_cast<size_t>(t / kPageSize)]) {
+                            const float diff = std::fabs(got - exp);
+                            if (diff > global_max_abs) global_max_abs = diff;
+                            CHECK(diff < 1e-5f);
+                        } else {
+                            CHECK(got == pb64_neg_flt_max());
+                        }
+                    }
+                    // Verify causal sentinel beyond seq_m is untouched.
+                    CHECK(s2_scores[static_cast<size_t>(m) * kStride + static_cast<size_t>(seq_m)] == -1234.0f);
+
+                    // Verify exact Top-K indices from Stage-2 match brute-force Top-K (0 FN).
+                    std::vector<int32_t> ord_ref(static_cast<size_t>(seq_m)), ord_s2(static_cast<size_t>(seq_m));
+                    for (int t = 0; t < seq_m; ++t) { ord_ref[static_cast<size_t>(t)] = t; ord_s2[static_cast<size_t>(t)] = t; }
+                    auto cmp_ref = [&](int32_t a, int32_t b) {
+                        const float sa = ref_scores[static_cast<size_t>(m) * kStride + static_cast<size_t>(a)];
+                        const float sb = ref_scores[static_cast<size_t>(m) * kStride + static_cast<size_t>(b)];
+                        return (sa != sb) ? (sa > sb) : (a < b);
+                    };
+                    auto cmp_s2 = [&](int32_t a, int32_t b) {
+                        const float sa = s2_scores[static_cast<size_t>(m) * kStride + static_cast<size_t>(a)];
+                        const float sb = s2_scores[static_cast<size_t>(m) * kStride + static_cast<size_t>(b)];
+                        return (sa != sb) ? (sa > sb) : (a < b);
+                    };
+                    std::partial_sort(ord_ref.begin(), ord_ref.begin() + kTopK, ord_ref.end(), cmp_ref);
+                    std::partial_sort(ord_s2.begin(), ord_s2.begin() + kTopK, ord_s2.end(), cmp_s2);
+                    for (int r = 0; r < kTopK; ++r) {
+                        if (ord_ref[static_cast<size_t>(r)] != ord_s2[static_cast<size_t>(r)]) {
+                            ++total_topk_fn;
+                        }
+                    }
+                }
+
+                // Overflow fallback (overflow_flag = 1) must match brute-force on ALL causal tokens!
+                std::vector<float> ovf_scores(static_cast<size_t>(M) * kStride, -1234.0f);
+                dsa_idx_score_active_pages_pb64_cpu(
+                    q.data(), w.data(), cache.data(), fmt,
+                    active_pages.data(), 1, 1 /*overflow_flag=1*/,
+                    kMaxPages, kMaxPages, ovf_scores.data(), kStride, past_len, M, kHeads);
+                for (int m = 0; m < M; ++m) {
+                    const int seq_m = past_len + m + 1;
+                    for (int t = 0; t < seq_m; ++t) {
+                        const float diff = std::fabs(
+                            ovf_scores[static_cast<size_t>(m) * kStride + static_cast<size_t>(t)] -
+                            ref_scores[static_cast<size_t>(m) * kStride + static_cast<size_t>(t)]);
+                        if (diff > global_max_abs) global_max_abs = diff;
+                        CHECK(diff < 1e-5f);
+                    }
+                }
+
+                // Empty active_count == 0 fallback must also match brute-force on ALL causal tokens!
+                std::vector<float> emp_scores(static_cast<size_t>(M) * kStride, -1234.0f);
+                dsa_idx_score_active_pages_pb64_cpu(
+                    q.data(), w.data(), cache.data(), fmt,
+                    active_pages.data(), 0, 0,
+                    kMaxPages, kMaxPages, emp_scores.data(), kStride, past_len, M, kHeads);
+                for (int m = 0; m < M; ++m) {
+                    const int seq_m = past_len + m + 1;
+                    for (int t = 0; t < seq_m; ++t) {
+                        CHECK(std::fabs(
+                            emp_scores[static_cast<size_t>(m) * kStride + static_cast<size_t>(t)] -
+                            ref_scores[static_cast<size_t>(m) * kStride + static_cast<size_t>(t)]) < 1e-5f);
+                    }
+                }
+            }
+        }
+    }
+
+    CHECK(global_max_abs < 1e-5f);
+    CHECK(total_topk_fn == 0);
+    std::printf("[PASS] test_stage2_active_page_scorer_parity (max_abs=%.3e, topk_FN=%lld)\n",
+                static_cast<double>(global_max_abs), static_cast<long long>(total_topk_fn));
+}
+
+// 7. Cross-Layer Warm-Start tau_k helper soundness: duplicates cannot inflate tau_init,
+//    out-of-range causal IDs filtered, >2560 clamped, <K unique returns -FLT_MAX, NaN safe.
+void test_warm_tau_from_candidates_soundness() {
+    std::mt19937 rng(9001);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    constexpr int kTotalTok = 4096;
+    constexpr int kTopK = 2048;
+    const int past_len = 3000;
+    const int m = 3;
+    const int seq_m = past_len + m + 1; // 3004
+
+    std::vector<float> k_f32(static_cast<size_t>(kTotalTok) * kHeadDim);
+    for (auto& v : k_f32) v = nd(rng);
+    const uint8_t* k_bytes = reinterpret_cast<const uint8_t*>(k_f32.data());
+
+    std::vector<float> q(kHeads * kHeadDim), w(kHeads);
+    for (auto& v : q) v = nd(rng);
+    w[0] = 2.0f; w[1] = -1.5f; w[2] = 0.8f; w[3] = -0.7f;
+
+    // Exact tau_k* for causal seq_m.
+    std::vector<float> all_sc(static_cast<size_t>(seq_m));
+    for (int t = 0; t < seq_m; ++t) {
+        all_sc[static_cast<size_t>(t)] = core_v6_exact_score_f32(
+            q.data(), w.data(), k_f32.data() + static_cast<size_t>(t) * kHeadDim, kHeads);
+    }
+    std::vector<float> sorted_sc = all_sc;
+    std::nth_element(sorted_sc.begin(), sorted_sc.begin() + (kTopK - 1),
+                     sorted_sc.end(), std::greater<float>());
+    const float tau_star = sorted_sc[kTopK - 1];
+
+    // Case A: Find the single highest-scoring token and repeat it 2560 times ->
+    // MUST return -FLT_MAX (unique_count == 1 < 2048), NEVER inflate tau_init!
+    const int best_tok = static_cast<int>(std::max_element(all_sc.begin(), all_sc.end()) - all_sc.begin());
+    std::vector<int32_t> dups(kMaxWarmCandidates, best_tok);
+    int32_t uniq = 0, dropped = 0;
+    const float t_dup = page_balsa64_warm_tau_from_candidates(
+        k_bytes, KeyFormat::kF32, past_len, m, q.data(), w.data(),
+        dups.data(), static_cast<int>(dups.size()), kTopK, kHeads, true, &uniq, &dropped);
+    CHECK(t_dup == pb64_neg_flt_max());
+    CHECK(uniq == 1);
+    CHECK(dropped == kMaxWarmCandidates - 1);
+
+    // Case B: 2047 valid unique tokens + 513 out-of-range causal IDs (>= seq_m or < 0) -> MUST return -FLT_MAX!
+    std::vector<int32_t> oob(2560);
+    for (int i = 0; i < 2047; ++i) oob[static_cast<size_t>(i)] = i;
+    for (int i = 2047; i < 2560; ++i) oob[static_cast<size_t>(i)] = (i & 1) ? (seq_m + (i - 2047)) : -(i - 2046);
+    const float t_oob = page_balsa64_warm_tau_from_candidates(
+        k_bytes, KeyFormat::kF32, past_len, m, q.data(), w.data(),
+        oob.data(), static_cast<int>(oob.size()), kTopK, kHeads, true, &uniq, &dropped);
+    CHECK(t_oob == pb64_neg_flt_max());
+    CHECK(uniq == 2047);
+    CHECK(dropped == 513);
+
+    // Case C: 2800 candidates (> 2560 cap) with top-2500 + duplicates + OOB -> clamped cleanly & tau_init <= tau_star!
+    std::vector<int32_t> many(2800);
+    for (int i = 0; i < 2800; ++i) {
+        if (i % 10 == 0) many[static_cast<size_t>(i)] = best_tok; // duplicates of max score
+        else if (i % 15 == 0) many[static_cast<size_t>(i)] = seq_m + 5; // future non-causal
+        else many[static_cast<size_t>(i)] = i % seq_m;
+    }
+    const float t_many = page_balsa64_warm_tau_from_candidates(
+        k_bytes, KeyFormat::kF32, past_len, m, q.data(), w.data(),
+        many.data(), static_cast<int>(many.size()), kTopK, kHeads, true, &uniq, &dropped);
+    CHECK(uniq >= kTopK);
+    CHECK(t_many > pb64_neg_flt_max());
+    CHECK(t_many <= tau_star);
+
+    // Case D: Exact top-K passed in -> raw tau == tau_star and guarded tau_init <= tau_star!
+    std::vector<int32_t> ord(static_cast<size_t>(seq_m));
+    for (int t = 0; t < seq_m; ++t) ord[static_cast<size_t>(t)] = t;
+    std::partial_sort(ord.begin(), ord.begin() + kTopK, ord.end(),
+                      [&](int32_t a, int32_t b) { return all_sc[static_cast<size_t>(a)] > all_sc[static_cast<size_t>(b)]; });
+    const float t_exact_raw = page_balsa64_warm_tau_from_candidates(
+        k_bytes, KeyFormat::kF32, past_len, m, q.data(), w.data(),
+        ord.data(), kTopK, kTopK, kHeads, false, &uniq, &dropped);
+    const float t_exact_grd = page_balsa64_warm_tau_from_candidates(
+        k_bytes, KeyFormat::kF32, past_len, m, q.data(), w.data(),
+        ord.data(), kTopK, kTopK, kHeads, true, &uniq, &dropped);
+    CHECK(uniq == kTopK);
+    CHECK(t_exact_raw == tau_star);
+    CHECK(t_exact_grd <= tau_star);
+
+    // Case E: NaN key inside candidate set -> MUST return -FLT_MAX!
+    std::vector<float> k_nan = k_f32;
+    k_nan[static_cast<size_t>(ord[0]) * kHeadDim + 5] = std::numeric_limits<float>::quiet_NaN();
+    const float t_nan = page_balsa64_warm_tau_from_candidates(
+        reinterpret_cast<const uint8_t*>(k_nan.data()), KeyFormat::kF32, past_len, m,
+        q.data(), w.data(), ord.data(), kTopK, kTopK, kHeads, true);
+    CHECK(t_nan == pb64_neg_flt_max());
+
+    // Case F: INT4 and FP8 encoded caches work cleanly and satisfy tau_init <= tau_star.
+    for (int fmt_i = 1; fmt_i <= 2; ++fmt_i) {
+        const KeyFormat fmt = static_cast<KeyFormat>(fmt_i);
+        const size_t stride = key_row_bytes(fmt);
+        std::vector<uint8_t> enc(static_cast<size_t>(seq_m) * stride, 0u);
+        std::vector<float> fmt_sc(static_cast<size_t>(seq_m));
+        float kv[kHeadDim];
+        for (int t = 0; t < seq_m; ++t) {
+            if (fmt == KeyFormat::kFp8E4M3Fn) encode_fp8_row(k_f32.data() + t * kHeadDim, enc.data() + t * stride);
+            else encode_int4_row(k_f32.data() + t * kHeadDim, enc.data() + t * stride);
+            for (int d = 0; d < kHeadDim; ++d) kv[d] = decode_key_coord(enc.data() + t * stride, fmt, d);
+            fmt_sc[static_cast<size_t>(t)] = core_v6_exact_score_f32(q.data(), w.data(), kv, kHeads);
+        }
+        std::nth_element(fmt_sc.begin(), fmt_sc.begin() + (kTopK - 1),
+                         fmt_sc.end(), std::greater<float>());
+        const float tau_star_fmt = fmt_sc[kTopK - 1];
+        const float t_fmt = page_balsa64_warm_tau_from_candidates(
+            enc.data(), fmt, past_len, m, q.data(), w.data(),
+            many.data(), static_cast<int>(many.size()), kTopK, kHeads, true);
+        CHECK(t_fmt <= tau_star_fmt);
+    }
+
+    std::printf("[PASS] test_warm_tau_from_candidates_soundness (tau_star=%.4f, tau_exact_grd=%.4f, tau_many=%.4f)\n",
+                static_cast<double>(tau_star), static_cast<double>(t_exact_grd), static_cast<double>(t_many));
+}
+
 } // namespace
 
 int main() {
@@ -632,6 +1111,9 @@ int main() {
     test_adversarial_pages_and_formats();
     test_100k_queries_0fn_and_warmstart();
     test_dual_page_balsa_prefill();
+    test_joint_head_active_set_10k();
+    test_stage2_active_page_scorer_parity();
+    test_warm_tau_from_candidates_soundness();
 
     std::printf("SUMMARY: %d checks passed, %d failures\n", g_checks_passed, g_failures);
     return (g_failures == 0) ? 0 : 1;

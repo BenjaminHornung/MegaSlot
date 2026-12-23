@@ -1315,10 +1315,46 @@ static void test_persistent_loop_and_close_think_guards() {
               "PersistGoalShort: short [VERIFIED] still exits with goal_met");
     }
 
-    // 5. Hard safety cap: default max_continuous_nudges=6 (no tools), 0 (has_active_tools=true), env override.
+    // 5. Hard safety cap: default max_continuous_nudges=6 (no tools), 3 (has_active_tools=true,
+    // clamped [0, 8] and configurable via persistent_tool_nudges), env override.
     {
-        check(PersistentVerifyController::kDefaultMaxToolNudges == 0,
-              "PersistCapTools: kDefaultMaxToolNudges == 0");
+        check(PersistentVerifyController::kDefaultMaxToolNudges == 3,
+              "PersistCapTools: kDefaultMaxToolNudges == 3");
+        check(PersistentVerifyController::kMaxToolNudgesCap == 8,
+              "PersistCapTools: kMaxToolNudgesCap == 8");
+
+        // JSON parsing & clamping for persistent_tool_nudges
+        check(resolve_persistent_tool_nudges_from_json(nlohmann::json::object()) == 3,
+              "PersistToolNudgesJson: omitted defaults to 3");
+        check(resolve_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 0}}) == 0,
+              "PersistToolNudgesJson: explicit 0 disables tool-schema nudges");
+        check(resolve_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 5}}) == 5,
+              "PersistToolNudgesJson: valid value 5 preserved");
+        check(resolve_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 99}}) == 8,
+              "PersistToolNudgesJson: oversized value clamped to 8");
+        check(resolve_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", -2}}) == 0,
+              "PersistToolNudgesJson: negative value clamped to 0");
+        check(resolve_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", uint64_t{4294967296ULL}}}) == 8,
+              "PersistToolNudgesJson: huge unsigned value clamped to 8 without wrap");
+        check(resolve_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", "bad"}}) == 3,
+              "PersistToolNudgesJson: non-integer falls back to 3");
+
+        // Cue selection: tool-aware when has_active_tools==true, existing cues when false, custom wins.
+        const std::string tool_cue = select_persistent_verify_cue(true, true, "");
+        const std::string tool_cue_fixed = select_persistent_verify_cue(true, false, "");
+        const std::string no_tool_cont_cue = select_persistent_verify_cue(false, true, "");
+        const std::string no_tool_fixed_cue = select_persistent_verify_cue(false, false, "");
+        const std::string custom_cue = select_persistent_verify_cue(true, true, "custom cue");
+        check(tool_cue == default_persistent_tool_verify_cue() &&
+                  tool_cue_fixed == default_persistent_tool_verify_cue() &&
+                  tool_cue.find("call the appropriate tool") != std::string::npos &&
+                  tool_cue.find("[VERIFIED]") != std::string::npos,
+              "PersistToolCue: has_active_tools uses tool-aware verification cue");
+        check(no_tool_cont_cue == default_persistent_continuous_cue() &&
+                  no_tool_fixed_cue == default_persistent_verify_cue(),
+              "PersistToolCue: no-tool rounds keep existing non-tool verification cues");
+        check(custom_cue == "custom cue",
+              "PersistToolCue: explicit custom cue overrides default");
 
         PersistentVerifyController ctrl;
         ctrl.continuous = true;
@@ -1339,20 +1375,80 @@ static void test_persistent_loop_and_close_think_guards() {
         check(nudges == 6 && ctrl.stop_reason == "max_checks",
               "PersistCapNoTools: continuous mode hard-capped at 6 nudges even when max_checks=32");
 
-        // W3A-5 regression (3489a736 Round 0): active tool-calling rounds never receive
-        // final-answer verification nudges, while timeout_s and anti_loop stay live.
+        // W4-PERSIST-2: active tool schema (Studio always attaches chat_recall/memory_recall/web_search)
+        // fires up to 3 tool-aware verification nudges when NO tool XML is emitted, stops at cap or [VERIFIED].
+        PersistentVerifyController ctrl_tools_default;
+        ctrl_tools_default.continuous = true;
+        ctrl_tools_default.anti_loop_enabled = true;
+        ctrl_tools_default.has_active_tools = true;
+        ctrl_tools_default.max_checks = 32;
+        ctrl_tools_default.min_headroom = 64;
+        ctrl_tools_default.think_close_id = 35;
+        ctrl_tools_default.cue_ids = {201};
+        ctrl_tools_default.start_clock(t0);
+        check(ctrl_tools_default.effective_max_checks() == 3 && ctrl_tools_default.active(),
+              "PersistToolAware: default active-tools round yields effective_max_checks==3 and active()==true");
+        int tool_default_nudges = 0;
+        for (int r = 0; r < 6; ++r) {
+            feed_segment(ctrl_tools_default, 6500 + r * 40, 24, "ta_" + std::to_string(r) + "_");
+            if (!ctrl_tools_default.should_intercept(true, 35, 8192, t0)) break;
+            check(run_inject(ctrl_tools_default, eng), "PersistToolAware: inject ok");
+            ++tool_default_nudges;
+        }
+        check(tool_default_nudges == 3 && ctrl_tools_default.stop_reason == "max_checks" &&
+                  !ctrl_tools_default.active(),
+              "PersistToolAware: fires 3 tool-aware nudges (not 0) and stops at cap with max_checks");
+
+        // Stops immediately once [VERIFIED] is emitted after a tool-aware nudge.
+        PersistentVerifyController ctrl_tools_verified;
+        ctrl_tools_verified.continuous = true;
+        ctrl_tools_verified.has_active_tools = true;
+        ctrl_tools_verified.max_checks = 8;
+        ctrl_tools_verified.min_headroom = 64;
+        ctrl_tools_verified.think_close_id = 35;
+        ctrl_tools_verified.cue_ids = {201};
+        ctrl_tools_verified.start_clock(t0);
+        feed_segment(ctrl_tools_verified, 6800, 24, "tv_init_");
+        check(ctrl_tools_verified.should_intercept(true, 35, 8192, t0) &&
+                  run_inject(ctrl_tools_verified, eng) &&
+                  ctrl_tools_verified.passes_used == 1,
+              "PersistToolVerified: first tool-aware nudge fires");
+        feed_segment(ctrl_tools_verified, 6900, 24, "tv_chk_");
+        ctrl_tools_verified.observe_think_token(6999, "All numbers verified [VERIFIED]\n", 34);
+        check(!ctrl_tools_verified.should_intercept(true, 35, 8192, t0) &&
+                  ctrl_tools_verified.stop_reason == "goal_met" &&
+                  ctrl_tools_verified.passes_used == 1,
+              "PersistToolVerified: [VERIFIED] stops tool-aware nudges early with goal_met");
+
+        // Lower persistent_max_checks and oversized max_tool_nudges clamping respected.
+        PersistentVerifyController ctrl_tools_lower;
+        ctrl_tools_lower.continuous = true;
+        ctrl_tools_lower.has_active_tools = true;
+        ctrl_tools_lower.max_checks = 2;
+        ctrl_tools_lower.max_tool_nudges = 5;
+        check(ctrl_tools_lower.effective_max_checks() == 2,
+              "PersistToolAware: explicit persistent_max_checks lower than max_tool_nudges wins");
+        ctrl_tools_lower.max_checks = 32;
+        ctrl_tools_lower.max_continuous_nudges = 12;
+        ctrl_tools_lower.max_tool_nudges = 99;
+        check(ctrl_tools_lower.effective_max_checks() == 8,
+              "PersistToolAware: max_tool_nudges clamped to 8");
+
+        // Explicit persistent_tool_nudges=0 disables tool-schema nudges while keeping
+        // timeout_s and anti_loop live.
         PersistentVerifyController ctrl_tools;
         ctrl_tools.continuous = true;
         ctrl_tools.anti_loop_enabled = true;
         ctrl_tools.has_active_tools = true;
         ctrl_tools.max_checks = 32;
+        ctrl_tools.max_tool_nudges = 0;
         ctrl_tools.min_headroom = 64;
         ctrl_tools.think_close_id = 35;
         ctrl_tools.cue_ids = {201};
         ctrl_tools.timeout_s = 10.0;
         ctrl_tools.start_clock(t0);
         check(ctrl_tools.effective_max_checks() == 0 && !ctrl_tools.active(),
-              "PersistCapTools: active-tools round yields effective_max_checks==0 and active()==false");
+              "PersistCapTools: explicit max_tool_nudges==0 yields effective_max_checks==0 and active()==false");
         int tool_nudges = 0;
         for (int r = 0; r < 5; ++r) {
             feed_segment(ctrl_tools, 7000 + r * 40, 24, "tl_" + std::to_string(r) + "_");
@@ -1362,7 +1458,7 @@ static void test_persistent_loop_and_close_think_guards() {
         }
         check(tool_nudges == 0 && ctrl_tools.stop_reason == "active_tools_round" &&
                   !ctrl_tools.disabled_for_turn,
-              "PersistCapTools: active-tools round emits 0 nudges with stop_reason=active_tools_round");
+              "PersistCapTools: explicit max_tool_nudges==0 emits 0 nudges with stop_reason=active_tools_round");
         check(ctrl_tools.should_force_close_mid_think(true, t0 + std::chrono::seconds(11)),
               "PersistCapTools: timeout_s still force-closes mid-think on active-tools round");
 
@@ -1371,6 +1467,7 @@ static void test_persistent_loop_and_close_think_guards() {
         ctrl_tools_loop.anti_loop_enabled = true;
         ctrl_tools_loop.has_active_tools = true;
         ctrl_tools_loop.max_checks = 6;
+        ctrl_tools_loop.max_tool_nudges = 0;
         ctrl_tools_loop.min_headroom = 64;
         ctrl_tools_loop.think_close_id = 35;
         ctrl_tools_loop.cue_ids = {201};
@@ -1386,7 +1483,7 @@ static void test_persistent_loop_and_close_think_guards() {
               "PersistCapTools: anti_loop still force-closes mid-think on active-tools round");
 
         // Fixed explicit passes honor user count on final-answer / tool_choice="none" rounds,
-        // and emit 0 nudges on active tool-calling rounds.
+        // cap at max_tool_nudges (3) on active-tool rounds, and emit 0 when max_tool_nudges==0.
         PersistentVerifyController ctrl_fixed;
         ctrl_fixed.continuous = false;
         ctrl_fixed.has_active_tools = false;
@@ -1404,9 +1501,28 @@ static void test_persistent_loop_and_close_think_guards() {
         check(fixed_nudges == 8 && ctrl_fixed.stop_reason == "fixed_passes",
               "PersistFixed: explicit persistent_verify_passes=8 respected on no-tools round");
 
+        PersistentVerifyController ctrl_fixed_tools_cap;
+        ctrl_fixed_tools_cap.continuous = false;
+        ctrl_fixed_tools_cap.has_active_tools = true;
+        ctrl_fixed_tools_cap.passes_remaining = 8;
+        ctrl_fixed_tools_cap.min_headroom = 64;
+        ctrl_fixed_tools_cap.think_close_id = 35;
+        ctrl_fixed_tools_cap.cue_ids = {201};
+        int fixed_tool_nudges = 0;
+        for (int r = 0; r < 6; ++r) {
+            feed_segment(ctrl_fixed_tools_cap, 10500 + r * 40, 24, "fxtc_" + std::to_string(r) + "_");
+            if (!ctrl_fixed_tools_cap.should_intercept(true, 35, 8192, t0)) break;
+            check(run_inject(ctrl_fixed_tools_cap, eng), "PersistFixedToolsCap: inject ok");
+            ++fixed_tool_nudges;
+        }
+        check(fixed_tool_nudges == 3 && !ctrl_fixed_tools_cap.active() &&
+                  ctrl_fixed_tools_cap.stop_reason == "max_checks",
+              "PersistFixedToolsCap: active-tools fixed passes capped at default 3");
+
         PersistentVerifyController ctrl_fixed_tools;
         ctrl_fixed_tools.continuous = false;
         ctrl_fixed_tools.has_active_tools = true;
+        ctrl_fixed_tools.max_tool_nudges = 0;
         ctrl_fixed_tools.passes_remaining = 8;
         ctrl_fixed_tools.min_headroom = 64;
         ctrl_fixed_tools.think_close_id = 35;
@@ -1415,37 +1531,50 @@ static void test_persistent_loop_and_close_think_guards() {
         check(ctrl_fixed_tools.effective_max_checks() == 0 && !ctrl_fixed_tools.active() &&
                   !ctrl_fixed_tools.should_intercept(true, 35, 8192, t0) &&
                   ctrl_fixed_tools.stop_reason == "active_tools_round",
-              "PersistFixedTools: active-tools round suppresses fixed passes too");
+              "PersistFixedTools: explicit max_tool_nudges==0 suppresses fixed passes too");
 
-        // W3A-5 regression (3489a736 Round 1): raw tool-call XML/[TOOL_CALLS] leaking inside
-        // [THINK] immediately disarms the controller with stop_reason=tool_xml_in_think.
+        // W3A-5 / W4-PERSIST-2 regression: raw tool-call XML / tool-intent markup inside
+        // [THINK] immediately disarms the controller with stop_reason=tool_xml_in_think
+        // on BOTH no-tool and active-tool rounds (0 nudges!).
         check(!PersistentVerifyController::has_raw_tool_markup_in_think_tail("Normal reasoning about APIs."),
               "PersistToolXml: clean think_tail does not trigger guard");
         check(PersistentVerifyController::has_raw_tool_markup_in_think_tail("</parameter>\n</invoke>"),
               "PersistToolXml: detects </parameter> and </invoke>");
         check(PersistentVerifyController::has_raw_tool_markup_in_think_tail("<invoke name=\"web_search\">"),
-              "PersistToolXml: detects <invoke ");
+              "PersistToolXml: detects <invoke name=...");
+        check(PersistentVerifyController::has_raw_tool_markup_in_think_tail("<invoke"),
+              "PersistToolXml: detects bare <invoke tool intent");
+        check(PersistentVerifyController::has_raw_tool_markup_in_think_tail("<function=web_search>"),
+              "PersistToolXml: detects <function=");
+        check(PersistentVerifyController::has_raw_tool_markup_in_think_tail("<tool_call"),
+              "PersistToolXml: detects <tool_call intent");
         check(PersistentVerifyController::has_raw_tool_markup_in_think_tail("[TOOL_CALLS]web_search"),
               "PersistToolXml: detects [TOOL_CALLS]");
 
-        for (const char* leaked : {
-                 "I should call:\n</parameter>\n</invoke>",
-                 "Trying <invoke name=\"web_search\">now",
-                 "Drafting [TOOL_CALLS]web_search[ARGS]{}"}) {
-            PersistentVerifyController ctrl_xml;
-            ctrl_xml.continuous = true;
-            ctrl_xml.has_active_tools = false; // tool_choice="none" final-answer round
-            ctrl_xml.max_checks = 6;
-            ctrl_xml.min_headroom = 64;
-            ctrl_xml.think_close_id = 35;
-            ctrl_xml.cue_ids = {201};
-            ctrl_xml.start_clock(t0);
-            feed_segment(ctrl_xml, 12000, 24, "xml_");
-            ctrl_xml.observe_think_token(12999, leaked, 34);
-            check(!ctrl_xml.should_intercept(true, 35, 8192, t0) &&
-                      ctrl_xml.disabled_for_turn && !ctrl_xml.active() &&
-                      ctrl_xml.stop_reason == "tool_xml_in_think",
-                  "PersistToolXml: leaked tool markup disarms controller with tool_xml_in_think");
+        for (bool with_tools : {false, true}) {
+            for (const char* leaked : {
+                     "I should call:\n</parameter>\n</invoke>",
+                     "Trying <invoke name=\"web_search\">now",
+                     "About to emit <invoke",
+                     "Calling <function=memory_recall>",
+                     "About to emit <tool_call",
+                     "Drafting [TOOL_CALLS]web_search[ARGS]{}"}) {
+                PersistentVerifyController ctrl_xml;
+                ctrl_xml.continuous = true;
+                ctrl_xml.has_active_tools = with_tools;
+                ctrl_xml.max_checks = 6;
+                ctrl_xml.min_headroom = 64;
+                ctrl_xml.think_close_id = 35;
+                ctrl_xml.cue_ids = {201};
+                ctrl_xml.start_clock(t0);
+                feed_segment(ctrl_xml, 12000, 24, "xml_");
+                ctrl_xml.observe_think_token(12999, leaked, 34);
+                check(!ctrl_xml.should_intercept(true, 35, 8192, t0) &&
+                          ctrl_xml.disabled_for_turn && !ctrl_xml.active() &&
+                          ctrl_xml.passes_used == 0 &&
+                          ctrl_xml.stop_reason == "tool_xml_in_think",
+                      "PersistToolXml: leaked tool markup/intent disarms controller with tool_xml_in_think and 0 nudges");
+            }
         }
 
         // W3A-6 regression (id=10, 6959ea12): quoting a 24-token user prompt 3-5x while
@@ -1554,32 +1683,63 @@ static void test_persistent_loop_and_close_think_guards() {
         // 7. seq=27 regression: leaving the initial thinking phase via normal [/THINK]
         // permanently latches persistent_ctrl OFF so a stray [THINK]..[/THINK] in
         // delta.content can never inject verification nudges into answer content.
-        PersistentVerifyController ctrl_post_think;
-        ctrl_post_think.continuous = true;
-        ctrl_post_think.anti_loop_enabled = true;
-        ctrl_post_think.max_checks = 6;
-        ctrl_post_think.min_headroom = 64;
-        ctrl_post_think.think_close_id = 35;
-        ctrl_post_think.cue_ids = {201, 202};
-        ctrl_post_think.clock_interval_s = 1.0;
-        ctrl_post_think.timeout_s = 10.0;
-        ctrl_post_think.start_clock(t0);
-        ctrl_post_think.observe_think_phase(true);
-        check(!ctrl_post_think.disabled_for_turn && ctrl_post_think.should_intercept(true, 35, 4096, t0),
-              "PersistPostThink: still active while in initial think phase");
-        // Model closes initial think phase normally -> enter Answer/Tool phase.
-        ctrl_post_think.observe_think_phase(false);
-        check(ctrl_post_think.disabled_for_turn && !ctrl_post_think.active() &&
-                  ctrl_post_think.stop_reason == "think_closed",
-              "PersistPostThink: exiting initial think phase permanently disarms controller");
-        // Even if a stray [THINK] flips think_budget.in_think back to true later:
-        ctrl_post_think.observe_think_phase(true);
-        check(ctrl_post_think.disabled_for_turn && !ctrl_post_think.should_intercept(true, 35, 4096, t0),
-              "PersistPostThink: stray [THINK] in delta.content never triggers cue injection");
-        check(!ctrl_post_think.should_force_close_mid_think(true, t0 + std::chrono::seconds(20)),
-              "PersistPostThink: stray [THINK] never triggers mid-think force close");
-        check(!ctrl_post_think.clock_reminder_due(true, "line\n", t0 + std::chrono::seconds(5)),
-              "PersistPostThink: stray [THINK] never triggers clock reminder");
+        for (bool with_tools : {false, true}) {
+            PersistentVerifyController ctrl_post_think;
+            ctrl_post_think.continuous = true;
+            ctrl_post_think.has_active_tools = with_tools;
+            ctrl_post_think.anti_loop_enabled = true;
+            ctrl_post_think.max_checks = 6;
+            ctrl_post_think.min_headroom = 64;
+            ctrl_post_think.think_close_id = 35;
+            ctrl_post_think.cue_ids = {201, 202};
+            ctrl_post_think.clock_interval_s = 1.0;
+            ctrl_post_think.timeout_s = 10.0;
+            ctrl_post_think.start_clock(t0);
+            ctrl_post_think.observe_think_phase(true);
+            check(!ctrl_post_think.disabled_for_turn && ctrl_post_think.should_intercept(true, 35, 4096, t0),
+                  "PersistPostThink: still active while in initial think phase");
+            // Model closes initial think phase normally -> enter Answer/Tool phase.
+            ctrl_post_think.observe_think_phase(false);
+            check(ctrl_post_think.disabled_for_turn && !ctrl_post_think.active() &&
+                      ctrl_post_think.stop_reason == "think_closed",
+                  "PersistPostThink: exiting initial think phase permanently disarms controller");
+            // Even if a stray [THINK] flips think_budget.in_think back to true later:
+            ctrl_post_think.observe_think_phase(true);
+            check(ctrl_post_think.disabled_for_turn && !ctrl_post_think.should_intercept(true, 35, 4096, t0),
+                  "PersistPostThink: stray [THINK] in delta.content never triggers cue injection");
+            check(!ctrl_post_think.should_force_close_mid_think(true, t0 + std::chrono::seconds(20)),
+                  "PersistPostThink: stray [THINK] never triggers mid-think force close");
+            check(!ctrl_post_think.clock_reminder_due(true, "line\n", t0 + std::chrono::seconds(5)),
+                  "PersistPostThink: stray [THINK] never triggers clock reminder");
+        }
+
+        // 8. W4-PERSIST-2: close-think also hard-disarms active-tool rounds immediately.
+        {
+            std::atomic<uint64_t> active_ctl_tools{902ULL << 2};
+            PersistentVerifyController ctrl_ct_tools;
+            ctrl_ct_tools.continuous = true;
+            ctrl_ct_tools.has_active_tools = true;
+            ctrl_ct_tools.anti_loop_enabled = true;
+            ctrl_ct_tools.max_checks = 6;
+            ctrl_ct_tools.min_headroom = 64;
+            ctrl_ct_tools.think_close_id = 35;
+            ctrl_ct_tools.cue_ids = {201, 202};
+            ctrl_ct_tools.clock_interval_s = 1.0;
+            ctrl_ct_tools.timeout_s = 10.0;
+            ctrl_ct_tools.start_clock(t0);
+            check(ctrl_ct_tools.should_intercept(true, 35, 4096, t0),
+                  "PersistCloseThinkTools: active-tool round intercepts before close_think");
+            check(apply_active_ctl_command(active_ctl_tools, 902, kActiveCtlCloseThinkBit),
+                  "PersistCloseThinkTools: close_think bit applied");
+            check(try_apply_close_think_override(active_ctl_tools, 902, /*in_think=*/true, /*persistent_enabled=*/true, ctrl_ct_tools),
+                  "PersistCloseThinkTools: override fires");
+            check(ctrl_ct_tools.disabled_for_turn && !ctrl_ct_tools.active() &&
+                      ctrl_ct_tools.stop_reason == "close_think" &&
+                      !ctrl_ct_tools.should_intercept(true, 35, 4096, t0) &&
+                      !ctrl_ct_tools.should_force_close_mid_think(true, t0 + std::chrono::seconds(20)) &&
+                      !ctrl_ct_tools.clock_reminder_due(true, "done\n", t0 + std::chrono::seconds(5)),
+                  "PersistCloseThinkTools: active-tool round hard-disarmed immediately by close-think");
+        }
     }
 }
 

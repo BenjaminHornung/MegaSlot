@@ -1597,6 +1597,22 @@ inline const char* default_persistent_continuous_cue() noexcept {
     return "\nWait — before finalizing, strictly verify every requirement, edge case, and calculation against the original prompt. If any gap or mistake remains, fix it now and re-verify; ONLY once everything is 100% verified, write [VERIFIED] and close thinking.\n";
 }
 
+inline const char* default_persistent_tool_verify_cue() noexcept {
+    return "\nWait — before finalizing, strictly verify every number, contradiction, and requirement against all evidence. If any gap, discrepancy, or unverified claim remains, call the appropriate tool or re-check carefully; ONLY once 100% verified emit [VERIFIED] and give the final answer.\n";
+}
+
+inline std::string select_persistent_verify_cue(
+    bool has_active_tools,
+    bool continuous,
+    const std::string& custom_cue)
+{
+    if (!custom_cue.empty()) return custom_cue;
+    if (has_active_tools) return std::string(default_persistent_tool_verify_cue());
+    return std::string(continuous
+        ? default_persistent_continuous_cue()
+        : default_persistent_verify_cue());
+}
+
 inline bool contains_ascii_ci(const std::string& haystack, const char* needle) noexcept {
     if (!needle || !needle[0]) return false;
     size_t nlen = 0;
@@ -1809,7 +1825,8 @@ inline int apply_speculative_phase_barrier(
 struct PersistentVerifyController {
     static constexpr size_t kThinkTailCap = 2048;
     static constexpr int kDefaultMaxContinuousNudges = 6;
-    static constexpr int kDefaultMaxToolNudges = 0;
+    static constexpr int kDefaultMaxToolNudges = 3;
+    static constexpr int kMaxToolNudgesCap = 8;
     static constexpr size_t kSegmentDigestCap = 4;
     static constexpr int kMinInterNudgeTokens = 16;
     static constexpr size_t kMinInterNudgeNonWsBytes = 24;
@@ -1843,6 +1860,7 @@ struct PersistentVerifyController {
     int passes_used = 0;
     int max_checks = 8;
     int max_continuous_nudges = kDefaultMaxContinuousNudges;
+    int max_tool_nudges = kDefaultMaxToolNudges;
     int min_headroom = 256;
     int64_t think_close_id = 35;
     std::vector<int64_t> cue_ids;
@@ -1874,10 +1892,14 @@ struct PersistentVerifyController {
     std::string stop_reason;
     double elapsed_s = 0.0;
 
+    int effective_tool_nudge_cap() const noexcept {
+        return std::clamp(max_tool_nudges, 0, kMaxToolNudgesCap);
+    }
+
     int effective_max_checks() const noexcept {
         int cap = std::min(std::max(0, max_checks), std::max(0, max_continuous_nudges));
         if (has_active_tools) {
-            cap = std::min(cap, kDefaultMaxToolNudges);
+            cap = std::min(cap, effective_tool_nudge_cap());
         }
         return cap;
     }
@@ -1946,7 +1968,8 @@ struct PersistentVerifyController {
     }
 
     bool active() const noexcept {
-        if (disabled_for_turn || has_active_tools || cue_ids.empty() || think_close_id < 0) return false;
+        if (disabled_for_turn || cue_ids.empty() || think_close_id < 0) return false;
+        if (has_active_tools && passes_used >= effective_tool_nudge_cap()) return false;
         return continuous ? (passes_used < effective_max_checks()) : (passes_remaining > 0);
     }
 
@@ -2043,7 +2066,10 @@ struct PersistentVerifyController {
     static bool has_raw_tool_markup_in_think_tail(const std::string& tail) noexcept {
         return tail.find("</parameter>") != std::string::npos ||
                tail.find("</invoke>") != std::string::npos ||
-               tail.find("<invoke ") != std::string::npos ||
+               tail.find("<invoke") != std::string::npos ||
+               tail.find("<function=") != std::string::npos ||
+               tail.find("<tool_call") != std::string::npos ||
+               tail.find("</tool_call>") != std::string::npos ||
                tail.find("[TOOL_CALLS]") != std::string::npos;
     }
 
@@ -2060,7 +2086,7 @@ struct PersistentVerifyController {
             disable_for_turn("tool_xml_in_think");
             return false;
         }
-        if (has_active_tools) {
+        if (has_active_tools && effective_tool_nudge_cap() <= 0) {
             if (stop_reason.empty()) stop_reason = "active_tools_round";
             return false;
         }
@@ -2088,6 +2114,10 @@ struct PersistentVerifyController {
         const int need = static_cast<int>(cue_ids.size()) + std::max(64, min_headroom);
 
         if (!continuous) {
+            if (has_active_tools && passes_used >= effective_tool_nudge_cap()) {
+                if (stop_reason.empty()) stop_reason = "max_checks";
+                return false;
+            }
             if (passes_remaining <= 0) {
                 if (passes_used > 0 && stop_reason.empty()) stop_reason = "fixed_passes";
                 return false;
@@ -2111,7 +2141,9 @@ struct PersistentVerifyController {
         const int eff_max = effective_max_checks();
         if (passes_used >= eff_max) {
             if (stop_reason.empty()) {
-                stop_reason = has_active_tools ? "active_tools_round" : "max_checks";
+                stop_reason = (has_active_tools && effective_tool_nudge_cap() <= 0)
+                    ? "active_tools_round"
+                    : "max_checks";
             }
             return false;
         }
@@ -2206,6 +2238,22 @@ inline int resolve_persistent_max_nudges_from_env() noexcept {
     return any ? v : PersistentVerifyController::kDefaultMaxContinuousNudges;
 }
 
+inline int resolve_persistent_tool_nudges_from_json(const nlohmann::json& body) noexcept {
+    if (!body.is_object()) return PersistentVerifyController::kDefaultMaxToolNudges;
+    auto it = body.find("persistent_tool_nudges");
+    if (it == body.end() || !it->is_number_integer()) {
+        return PersistentVerifyController::kDefaultMaxToolNudges;
+    }
+    if (it->is_number_unsigned()) {
+        const uint64_t u = it->get<uint64_t>();
+        return static_cast<int>(std::min<uint64_t>(
+            u, static_cast<uint64_t>(PersistentVerifyController::kMaxToolNudgesCap)));
+    }
+    const int64_t v = it->get<int64_t>();
+    return static_cast<int>(std::clamp<int64_t>(
+        v, 0, PersistentVerifyController::kMaxToolNudgesCap));
+}
+
 struct NemoChonkGenParams {
     int max_tokens = 4096;
     float temperature = 0.0f;
@@ -2237,6 +2285,7 @@ struct NemoChonkGenParams {
     bool persistent_mode = false;
     int persistent_verify_passes = -1; // -1 = autonomous continuous mode when persistent_mode=true; >=0 = fixed passes
     int persistent_max_checks = 8;     // max checks in autonomous continuous mode (1..32)
+    int persistent_tool_nudges = PersistentVerifyController::kDefaultMaxToolNudges; // max nudges when tools schema is active (0..8)
     int persistent_min_headroom = 256;
     double persistent_timeout_s = 0.0;        // 0 = no wall-clock deadline (max 86400s)
     double persistent_clock_interval_s = 0.0; // 0 = off or auto (>=60s timeout)

@@ -430,6 +430,16 @@ void page_balsa64_prune_decode_kernel(
     __shared__ float   s_w[kMaxVerifyM][kHeads];
     __shared__ float   s_tau[kMaxVerifyM];
     __shared__ int32_t s_m_mode[kMaxVerifyM]; // 0=normal_tau, 1=keep_all_causal, 2=q_vaulted
+    // Model #3 Theorem 1.4 Joint-Head Active-Set metadata (~1.4 KiB total LDS @ M=11, 0 B VRAM).
+    __shared__ float   s_jnorm[kMaxVerifyM][kMaxJointCombos];
+    __shared__ float   s_jabs[kMaxVerifyM][kMaxJointCombos];
+    __shared__ float   s_jcsum[kMaxVerifyM][kMaxJointCombos];
+    __shared__ uint8_t s_jsmask[kMaxVerifyM][kMaxJointCombos];
+    __shared__ uint8_t s_jcode[kMaxVerifyM][kMaxJointCombos];
+    __shared__ uint8_t s_jpos[kMaxVerifyM];
+    __shared__ uint8_t s_jneg[kMaxVerifyM];
+    __shared__ uint8_t s_jvalid[kMaxVerifyM];
+    __shared__ int32_t s_jcount[kMaxVerifyM];
 
     // Cooperatively load queries [M * 4 * 128] and weights/thresholds into LDS.
     const int tot_q = M * kHeads * kHeadDim;
@@ -450,8 +460,9 @@ void page_balsa64_prune_decode_kernel(
         const float tm = d_tau_init[tid];
         const int act = d_tau_active[tid];
         s_tau[tid] = tm;
-        if (seq_len_m <= topk || act == 0 || pb64_is_nan(tm) ||
-            (!pb64_is_finite(tm) && tm < 0.0f)) {
+        s_jvalid[tid] = 0u;
+        s_jcount[tid] = 0;
+        if (seq_len_m <= topk || act == 0 || pb64_is_nan(tm) || tm <= pb64_neg_flt_max()) {
             s_m_mode[tid] = 1; // keep all causally visible pages
         } else {
             s_m_mode[tid] = 0;
@@ -473,14 +484,76 @@ void page_balsa64_prune_decode_kernel(
     __syncthreads();
     if (tid < M) {
         bool non_finite = false;
+        uint8_t pmask = 0u, nmask = 0u;
         #pragma unroll
         for (int h = 0; h < kHeads; ++h) {
-            if (!pb64_is_finite(s_qnorm[tid][h]) || !pb64_is_finite(s_w[tid][h])) {
+            const float wh = s_w[tid][h];
+            if (!pb64_is_finite(s_qnorm[tid][h]) || !pb64_is_finite(wh)) {
                 non_finite = true;
+            } else if (wh > 0.0f) {
+                pmask = static_cast<uint8_t>(pmask | static_cast<uint8_t>(1u << h));
+            } else if (wh < 0.0f) {
+                nmask = static_cast<uint8_t>(nmask | static_cast<uint8_t>(1u << h));
             }
         }
+        s_jpos[tid] = pmask;
+        s_jneg[tid] = nmask;
         if (non_finite) {
             s_m_mode[tid] = 2; // non-finite q or w => keep all causal pages for safety
+        } else if (s_m_mode[tid] == 0) {
+            int jcnt = 0;
+            build_joint_head_combo_patterns_h4(pmask, nmask, s_w[tid], s_jsmask[tid], s_jcode[tid], &jcnt);
+            s_jcount[tid] = jcnt;
+            s_jvalid[tid] = 1u;
+        }
+    }
+    __syncthreads();
+
+    // Precompute <= 12 joint-head combo norms ONCE per active query m in Wave32.
+    for (int m = warp; m < M; m += 8) {
+        if (s_jvalid[m] == 0u) continue;
+        const int jcnt = s_jcount[m];
+        const float q00 = s_q[m][0][d0 + 0], q01 = s_q[m][0][d0 + 1], q02 = s_q[m][0][d0 + 2], q03 = s_q[m][0][d0 + 3];
+        const float q10 = s_q[m][1][d0 + 0], q11 = s_q[m][1][d0 + 1], q12 = s_q[m][1][d0 + 2], q13 = s_q[m][1][d0 + 3];
+        const float q20 = s_q[m][2][d0 + 0], q21 = s_q[m][2][d0 + 1], q22 = s_q[m][2][d0 + 2], q23 = s_q[m][2][d0 + 3];
+        const float q30 = s_q[m][3][d0 + 0], q31 = s_q[m][3][d0 + 1], q32 = s_q[m][3][d0 + 2], q33 = s_q[m][3][d0 + 3];
+        const float w0 = s_w[m][0], w1 = s_w[m][1], w2 = s_w[m][2], w3 = s_w[m][3];
+        const float n0 = s_qnorm[m][0], n1 = s_qnorm[m][1], n2 = s_qnorm[m][2], n3 = s_qnorm[m][3];
+        bool all_ok = true;
+        for (int j = 0; j < jcnt; ++j) {
+            const uint8_t lc = s_jcode[m][j];
+            const float c0 = pb64_coeff_from_lcode(lc, 0, w0);
+            const float c1 = pb64_coeff_from_lcode(lc, 1, w1);
+            const float c2 = pb64_coeff_from_lcode(lc, 2, w2);
+            const float c3 = pb64_coeff_from_lcode(lc, 3, w3);
+            const float e0 = pb64_fma_rn(c3, q30, pb64_fma_rn(c2, q20, pb64_fma_rn(c1, q10, pb64_fmul_rn(c0, q00))));
+            const float e1 = pb64_fma_rn(c3, q31, pb64_fma_rn(c2, q21, pb64_fma_rn(c1, q11, pb64_fmul_rn(c0, q01))));
+            const float e2 = pb64_fma_rn(c3, q32, pb64_fma_rn(c2, q22, pb64_fma_rn(c1, q12, pb64_fmul_rn(c0, q02))));
+            const float e3 = pb64_fma_rn(c3, q33, pb64_fma_rn(c2, q23, pb64_fma_rn(c1, q13, pb64_fmul_rn(c0, q03))));
+            const float n_hat = pb64_norm_upper_w32(e0, e1, e2, e3);
+            if (lane == 0) {
+                const float ac0 = pb64_abs_f32(c0), ac1 = pb64_abs_f32(c1), ac2 = pb64_abs_f32(c2), ac3 = pb64_abs_f32(c3);
+                float abs_c = pb64_f32_next_up_nonneg(pb64_fadd_rn(ac0, ac1));
+                abs_c = pb64_f32_next_up_nonneg(pb64_fadd_rn(abs_c, ac2));
+                abs_c = pb64_f32_next_up_nonneg(pb64_fadd_rn(abs_c, ac3));
+                float abs_qn = pb64_f32_next_up_nonneg(pb64_fmul_rn(ac0, n0));
+                abs_qn = pb64_f32_next_up_nonneg(pb64_fadd_rn(abs_qn, pb64_f32_next_up_nonneg(pb64_fmul_rn(ac1, n1))));
+                abs_qn = pb64_f32_next_up_nonneg(pb64_fadd_rn(abs_qn, pb64_f32_next_up_nonneg(pb64_fmul_rn(ac2, n2))));
+                abs_qn = pb64_f32_next_up_nonneg(pb64_fadd_rn(abs_qn, pb64_f32_next_up_nonneg(pb64_fmul_rn(ac3, n3))));
+                const float q_err = pb64_f32_next_up_nonneg(pb64_fadd_rn(
+                    pb64_fmul_rn(kJointQErrFactor, abs_qn),
+                    pb64_fmul_rn(pb64_fmax(1.0f, abs_c), kSubFloor128)));
+                const float n_up = pb64_f32_next_up_nonneg(pb64_fadd_rn(n_hat, q_err));
+                if (!pb64_is_finite(n_up) || !pb64_is_finite(abs_qn) || !pb64_is_finite(abs_c)) {
+                    all_ok = false;
+                }
+                s_jnorm[m][j] = n_up;
+                s_jabs[m][j] = abs_qn;
+                s_jcsum[m][j] = abs_c;
+            }
+        }
+        if (lane == 0 && !all_ok) {
+            s_jvalid[m] = 0u;
         }
     }
     __syncthreads();
@@ -566,6 +639,91 @@ void page_balsa64_prune_decode_kernel(
                             const float tot = pb64_f32_next_up(pb64_fadd_rn(acc_hi, h_err));
                             u_page = pb64_is_finite(tot) ? tot : pb64_pos_inf();
                         }
+                    }
+                    // Model #3 Theorem 1.4: tighten via min(bound_sep, bound_joint) when valid.
+                    if (pb64_is_finite(u_page) && s_jvalid[m] != 0u) {
+                        const uint8_t pmask = s_jpos[m];
+                        const uint8_t nmask = s_jneg[m];
+                        float u_joint = pb64_pos_inf();
+                        if (pmask == 0u) {
+                            u_joint = 0.0f;
+                        } else {
+                            // 0-scratch scalar active-subset scan over s subseteq H+ (1..15).
+                            // s == 0: sum_{h in H-} w_h ReLU(z_h - e_h) <= 0.
+                            float acc_neg = 0.0f, abs_neg = 0.0f;
+                            bool neg_ok = true;
+                            #pragma unroll
+                            for (int h = 0; h < kHeads; ++h) {
+                                if ((nmask & static_cast<uint8_t>(1u << h)) == 0u) continue;
+                                const float qn = s_qnorm[m][h];
+                                const float e_rad = pb64_f32_next_up_nonneg(pb64_fmul_rn(qn, r_p));
+                                const float e_fp = pb64_f32_next_up_nonneg(pb64_fadd_rn(
+                                    pb64_fmul_rn(kDotFpErrFactor128, pb64_fmul_rn(qn, max_k_norm)),
+                                    kSubFloor256));
+                                const float e_h = pb64_f32_next_up_nonneg(pb64_fadd_rn(e_rad, e_fp));
+                                if (!add_signed_relu_head_bound(z[h], e_h, s_w[m][h], s_w[m][h], &acc_neg, &abs_neg)) {
+                                    neg_ok = false;
+                                    break;
+                                }
+                            }
+                            float best_max = 0.0f;
+                            if (neg_ok) {
+                                const float h_err = pb64_f32_next_up_nonneg(pb64_fmul_rn(h_err_factor, abs_neg));
+                                const float tot = pb64_f32_next_up(pb64_fadd_rn(acc_neg, h_err));
+                                best_max = (!pb64_is_finite(tot) || tot > 0.0f) ? 0.0f : tot;
+                            }
+                            const int jcnt = s_jcount[m];
+                            bool j_ok = true;
+                            for (uint8_t sm = 1u; sm < 16u; ++sm) {
+                                if ((sm & pmask) != sm) continue;
+                                float u_cur = pb64_pos_inf();
+                                // Singletons |s| == 1 seed exact per-head bound (lambda == 0).
+                                if ((sm & static_cast<uint8_t>(sm - 1u)) == 0u) {
+                                    const int sh = (sm == 1u) ? 0 : ((sm == 2u) ? 1 : ((sm == 4u) ? 2 : 3));
+                                    const float qn = s_qnorm[m][sh];
+                                    const float e_rad = pb64_f32_next_up_nonneg(pb64_fmul_rn(qn, r_p));
+                                    const float e_fp = pb64_f32_next_up_nonneg(pb64_fadd_rn(
+                                        pb64_fmul_rn(kDotFpErrFactor128, pb64_fmul_rn(qn, max_k_norm)),
+                                        kSubFloor256));
+                                    const float e_h = pb64_f32_next_up_nonneg(pb64_fadd_rn(e_rad, e_fp));
+                                    float acc_s = 0.0f, abs_s = 0.0f;
+                                    if (add_signed_relu_head_bound(z[sh], e_h, s_w[m][sh], s_w[m][sh], &acc_s, &abs_s)) {
+                                        const float h_err = pb64_f32_next_up_nonneg(pb64_fmul_rn(h_err_factor, abs_s));
+                                        const float tot = pb64_f32_next_up(pb64_fadd_rn(acc_s, h_err));
+                                        if (pb64_is_finite(tot)) u_cur = tot;
+                                    }
+                                }
+                                // Refine with precomputed joint-head combos matching sm (zero extra dots).
+                                for (int j = 0; j < jcnt; ++j) {
+                                    if (s_jsmask[m][j] != sm) continue;
+                                    const uint8_t lc = s_jcode[m][j];
+                                    float z_eff = 0.0f, z_abs = 0.0f;
+                                    #pragma unroll
+                                    for (int h = 0; h < kHeads; ++h) {
+                                        const float ch = pb64_coeff_from_lcode(lc, h, s_w[m][h]);
+                                        if (ch == 0.0f) continue;
+                                        z_eff = pb64_fma_rn(ch, z[h], z_eff);
+                                        z_abs = pb64_fma_rn(pb64_abs_f32(ch), pb64_abs_f32(z[h]), z_abs);
+                                    }
+                                    if (!pb64_is_finite(z_eff) || !pb64_is_finite(z_abs)) continue;
+                                    const float e_rad = pb64_f32_next_up_nonneg(pb64_fmul_rn(s_jnorm[m][j], r_p));
+                                    const float e_dot = pb64_f32_next_up_nonneg(pb64_fma_rn(
+                                        kDotFpErrFactor128, pb64_fmul_rn(s_jabs[m][j], c_norm_up),
+                                        pb64_fmul_rn(pb64_fmax(1.0f, s_jcsum[m][j]), kSubFloor256)));
+                                    const float e_comb = pb64_f32_next_up_nonneg(pb64_fmul_rn(h_err_factor, z_abs));
+                                    const float e_tot = pb64_f32_next_up_nonneg(pb64_fadd_rn(e_dot, e_comb));
+                                    const float ub_j = pb64_f32_next_up(
+                                        pb64_fadd_rn(pb64_f32_next_up(pb64_fadd_rn(z_eff, e_rad)), e_tot));
+                                    if (pb64_is_finite(ub_j) && ub_j < u_cur) {
+                                        u_cur = ub_j;
+                                    }
+                                }
+                                if (!pb64_is_finite(u_cur)) { j_ok = false; break; }
+                                if (u_cur > best_max) best_max = u_cur;
+                            }
+                            if (j_ok) u_joint = best_max;
+                        }
+                        if (u_joint < u_page) u_page = u_joint;
                     }
                     if (!pb64_is_finite(u_page) || u_page >= s_tau[m]) {
                         row_keep = 1;
@@ -751,6 +909,238 @@ void page_balsa64_prune_prefill_kernel(
 }
 
 // ============================================================================
+// Kernel 4a/4b: Stage-2 Active-Page Indexer Scorer (Wave32, Zero Spills)
+// ----------------------------------------------------------------------------
+// Consumes d_active_pages[0..*d_active_count-1] and *d_overflow_flag.
+// - Sparse path (overflow == 0 && 0 < active_count <= max_active_pages):
+//   fills causal score slots with -FLT_MAX and writes exact Core v6 scores ONLY
+//   for tokens in surviving pages (single key load shared across all M <= 11!).
+// - Fallback path (overflow != 0 || active_count <= 0 || null flags):
+//   scores ALL causal tokens [0, min(eff_past + m + 1, score_stride)) -> 0-FN!
+// ============================================================================
+
+__global__ __launch_bounds__(256)
+void pb64_fill_neg_flt_max_kernel(
+    const int32_t* __restrict__ d_active_pages,
+    const int32_t* __restrict__ d_active_count,
+    const int32_t* __restrict__ d_overflow_flag,
+    int max_active_pages,
+    float* __restrict__ d_scores_out,
+    size_t score_stride,
+    int host_past_len,
+    int M,
+    const int32_t* __restrict__ d_pos,
+    const int32_t* __restrict__ d_early_stop)
+{
+    if (pb64_early_stopped(d_early_stop)) return;
+    const int m = static_cast<int>(blockIdx.y);
+    if (m >= M) return;
+    const bool have_flags = (d_active_pages != nullptr && d_active_count != nullptr &&
+                             d_overflow_flag != nullptr);
+    const bool do_sparse = have_flags && (*d_overflow_flag == 0) &&
+                           (*d_active_count > 0) && (*d_active_count <= max_active_pages);
+    if (!do_sparse) return; // Fallback kernel overwrites every causal token directly.
+
+    const int eff_past = (d_pos != nullptr) ? *d_pos : host_past_len;
+    const int seq_len_m = eff_past + m + 1;
+    if (seq_len_m <= 0) return;
+    const int lim = (static_cast<size_t>(seq_len_m) < score_stride)
+        ? seq_len_m : static_cast<int>(score_stride);
+
+    float* dst = d_scores_out + static_cast<size_t>(m) * score_stride;
+    const float neg_max = pb64_neg_flt_max();
+    const int step = static_cast<int>(gridDim.x) * kBlockThreads;
+    for (int t = static_cast<int>(blockIdx.x) * kBlockThreads + static_cast<int>(threadIdx.x);
+         t < lim; t += step) {
+        dst[t] = neg_max;
+    }
+}
+
+template <int FMT_INT>
+__global__ __launch_bounds__(256)
+void pb64_score_active_pages_h4_kernel(
+    const float* __restrict__ d_iq,
+    const float* __restrict__ d_iw_scaled,
+    const uint8_t* __restrict__ d_idx_k_cache,
+    const int32_t* __restrict__ d_active_pages,
+    const int32_t* __restrict__ d_active_count,
+    const int32_t* __restrict__ d_overflow_flag,
+    int max_active_pages,
+    int max_pages,
+    float* __restrict__ d_scores_out,
+    size_t score_stride,
+    int host_past_len,
+    int M,
+    const int32_t* __restrict__ d_pos,
+    const int32_t* __restrict__ d_early_stop)
+{
+    if (pb64_early_stopped(d_early_stop)) return;
+    if (M <= 0 || M > kMaxVerifyM || score_stride == 0u) return;
+
+    const int eff_past = (d_pos != nullptr) ? *d_pos : host_past_len;
+    const int max_seq_len = eff_past + M;
+    if (max_seq_len <= 0) return;
+
+    const bool have_flags = (d_active_pages != nullptr && d_active_count != nullptr &&
+                             d_overflow_flag != nullptr);
+    const int act_cnt = have_flags ? *d_active_count : 0;
+    const bool do_sparse = have_flags && (*d_overflow_flag == 0) &&
+                           (act_cnt > 0) && (act_cnt <= max_active_pages);
+    const int total_work = do_sparse ? (act_cnt * kPageSize) : max_seq_len;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = lane << 2;
+
+    __shared__ float s_q[kMaxVerifyM][kHeads][kHeadDim];
+    __shared__ float s_w[kMaxVerifyM][kHeads];
+
+    const int tot_q = M * kHeads * kHeadDim;
+    for (int i = tid; i < tot_q; i += kBlockThreads) {
+        const int m = i / (kHeads * kHeadDim);
+        const int rem = i - m * (kHeads * kHeadDim);
+        s_q[m][rem >> 7][rem & 127] = d_iq[i];
+    }
+    if (tid < M * kHeads) {
+        s_w[tid >> 2][tid & 3] = d_iw_scaled[tid];
+    }
+    __syncthreads();
+
+    constexpr KeyFormat FMT = static_cast<KeyFormat>(FMT_INT);
+    constexpr size_t ROW_BYTES =
+        (FMT_INT == static_cast<int>(KeyFormat::kF32)) ? kKeyRowBytesF32 :
+        ((FMT_INT == static_cast<int>(KeyFormat::kFp8E4M3Fn)) ? kKeyRowBytesFp8 : kKeyRowBytesInt4);
+
+    const int step = static_cast<int>(gridDim.x) * 8;
+    for (int idx = static_cast<int>(blockIdx.x) * 8 + warp; idx < total_work; idx += step) {
+        int t = idx;
+        if (do_sparse) {
+            const int p = d_active_pages[idx >> 6];
+            if (p < 0 || p >= max_pages) continue;
+            t = p * kPageSize + (idx & 63);
+        }
+        if (t < 0 || t >= max_seq_len || static_cast<size_t>(t) >= score_stride) continue;
+
+        const uint8_t* row = d_idx_k_cache + static_cast<size_t>(t) * ROW_BYTES;
+        float k0, k1, k2, k3;
+        pb64_load_key4(row, FMT, lane, k0, k1, k2, k3);
+
+        for (int m = 0; m < M; ++m) {
+            if (t >= eff_past + m + 1) continue;
+            float z0 = pb64_fma_rn(s_q[m][0][d0 + 0], k0,
+                       pb64_fma_rn(s_q[m][0][d0 + 1], k1,
+                       pb64_fma_rn(s_q[m][0][d0 + 2], k2,
+                                   pb64_fmul_rn(s_q[m][0][d0 + 3], k3))));
+            float z1 = pb64_fma_rn(s_q[m][1][d0 + 0], k0,
+                       pb64_fma_rn(s_q[m][1][d0 + 1], k1,
+                       pb64_fma_rn(s_q[m][1][d0 + 2], k2,
+                                   pb64_fmul_rn(s_q[m][1][d0 + 3], k3))));
+            float z2 = pb64_fma_rn(s_q[m][2][d0 + 0], k0,
+                       pb64_fma_rn(s_q[m][2][d0 + 1], k1,
+                       pb64_fma_rn(s_q[m][2][d0 + 2], k2,
+                                   pb64_fmul_rn(s_q[m][2][d0 + 3], k3))));
+            float z3 = pb64_fma_rn(s_q[m][3][d0 + 0], k0,
+                       pb64_fma_rn(s_q[m][3][d0 + 1], k1,
+                       pb64_fma_rn(s_q[m][3][d0 + 2], k2,
+                                   pb64_fmul_rn(s_q[m][3][d0 + 3], k3))));
+            z0 = pb64_allreduce_sum_w32(z0);
+            z1 = pb64_allreduce_sum_w32(z1);
+            z2 = pb64_allreduce_sum_w32(z2);
+            z3 = pb64_allreduce_sum_w32(z3);
+            if (lane == 0) {
+                float total = 0.0f;
+                total = pb64_fma_rn(s_w[m][0], pb64_fmax(0.0f, z0), total);
+                total = pb64_fma_rn(s_w[m][1], pb64_fmax(0.0f, z1), total);
+                total = pb64_fma_rn(s_w[m][2], pb64_fmax(0.0f, z2), total);
+                total = pb64_fma_rn(s_w[m][3], pb64_fmax(0.0f, z3), total);
+                d_scores_out[static_cast<size_t>(m) * score_stride + static_cast<size_t>(t)] = total;
+            }
+        }
+    }
+}
+
+template <int FMT_INT>
+__global__ __launch_bounds__(256)
+void pb64_score_active_pages_general_kernel(
+    const float* __restrict__ d_iq,
+    const float* __restrict__ d_iw_scaled,
+    const uint8_t* __restrict__ d_idx_k_cache,
+    const int32_t* __restrict__ d_active_pages,
+    const int32_t* __restrict__ d_active_count,
+    const int32_t* __restrict__ d_overflow_flag,
+    int max_active_pages,
+    int max_pages,
+    float* __restrict__ d_scores_out,
+    size_t score_stride,
+    int host_past_len,
+    int M,
+    int idx_h,
+    const int32_t* __restrict__ d_pos,
+    const int32_t* __restrict__ d_early_stop)
+{
+    if (pb64_early_stopped(d_early_stop)) return;
+    if (M <= 0 || idx_h <= 0 || score_stride == 0u) return;
+
+    const int eff_past = (d_pos != nullptr) ? *d_pos : host_past_len;
+    const int max_seq_len = eff_past + M;
+    if (max_seq_len <= 0) return;
+
+    const bool have_flags = (d_active_pages != nullptr && d_active_count != nullptr &&
+                             d_overflow_flag != nullptr);
+    const int act_cnt = have_flags ? *d_active_count : 0;
+    const bool do_sparse = have_flags && (*d_overflow_flag == 0) &&
+                           (act_cnt > 0) && (act_cnt <= max_active_pages);
+    const int total_work = do_sparse ? (act_cnt * kPageSize) : max_seq_len;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = lane << 2;
+
+    constexpr KeyFormat FMT = static_cast<KeyFormat>(FMT_INT);
+    constexpr size_t ROW_BYTES =
+        (FMT_INT == static_cast<int>(KeyFormat::kF32)) ? kKeyRowBytesF32 :
+        ((FMT_INT == static_cast<int>(KeyFormat::kFp8E4M3Fn)) ? kKeyRowBytesFp8 : kKeyRowBytesInt4);
+
+    const int step = static_cast<int>(gridDim.x) * 8;
+    for (int idx = static_cast<int>(blockIdx.x) * 8 + warp; idx < total_work; idx += step) {
+        int t = idx;
+        if (do_sparse) {
+            const int p = d_active_pages[idx >> 6];
+            if (p < 0 || p >= max_pages) continue;
+            t = p * kPageSize + (idx & 63);
+        }
+        if (t < 0 || t >= max_seq_len || static_cast<size_t>(t) >= score_stride) continue;
+
+        const uint8_t* row = d_idx_k_cache + static_cast<size_t>(t) * ROW_BYTES;
+        float k0, k1, k2, k3;
+        pb64_load_key4(row, FMT, lane, k0, k1, k2, k3);
+
+        for (int m = 0; m < M; ++m) {
+            if (t >= eff_past + m + 1) continue;
+            const float* qm = d_iq + static_cast<size_t>(m) * static_cast<size_t>(idx_h) * kHeadDim;
+            const float* wm = d_iw_scaled + static_cast<size_t>(m) * static_cast<size_t>(idx_h);
+            float total = 0.0f;
+            for (int h = 0; h < idx_h; ++h) {
+                const float* qh = qm + static_cast<size_t>(h) * kHeadDim + d0;
+                float dot = pb64_fma_rn(qh[0], k0,
+                            pb64_fma_rn(qh[1], k1,
+                            pb64_fma_rn(qh[2], k2,
+                                        pb64_fmul_rn(qh[3], k3))));
+                dot = pb64_allreduce_sum_w32(dot);
+                if (lane == 0) {
+                    total = pb64_fma_rn(wm[h], pb64_fmax(0.0f, dot), total);
+                }
+            }
+            if (lane == 0) {
+                d_scores_out[static_cast<size_t>(m) * score_stride + static_cast<size_t>(t)] = total;
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Launch Wrappers (Zero Cooperative Launch, Zero Host Sync, HIP-Graph-Safe)
 // ============================================================================
 
@@ -856,8 +1246,110 @@ PB64_ERROR launch_page_balsa64_prune_prefill(
 #endif
 }
 
+PB64_ERROR launch_dsa_idx_score_active_pages_pb64(
+    const float* d_iq,
+    const float* d_iw_scaled,
+    const uint8_t* d_idx_k_cache,
+    KeyFormat fmt,
+    const int32_t* d_active_pages,
+    const int32_t* d_active_count,
+    const int32_t* d_overflow_flag,
+    int max_active_pages,
+    int max_pages,
+    float* d_scores_out,
+    size_t score_stride,
+    int host_past_len,
+    int M,
+    int idx_h,
+    const int32_t* d_pos,
+    const int32_t* d_early_stop,
+    PB64_STREAM stream)
+{
+    if (d_iq == nullptr || d_iw_scaled == nullptr || d_idx_k_cache == nullptr ||
+        d_scores_out == nullptr || M <= 0 || idx_h <= 0 || score_stride == 0u || max_pages <= 0) {
+        return static_cast<PB64_ERROR>(0);
+    }
+
+    // 1. Fill causal slots with -FLT_MAX only when sparse active-page list is valid.
+    const int fill_blocks_raw = static_cast<int>((score_stride + kBlockThreads - 1u) / kBlockThreads);
+    const int fill_grid_x = (fill_blocks_raw > 1024) ? 1024 : (fill_blocks_raw < 1 ? 1 : fill_blocks_raw);
+    pb64_fill_neg_flt_max_kernel<<<dim3(static_cast<unsigned>(fill_grid_x), static_cast<unsigned>(M), 1u),
+                                   dim3(kBlockThreads, 1u, 1u), 0, stream>>>(
+        d_active_pages, d_active_count, d_overflow_flag, max_active_pages,
+        d_scores_out, score_stride, host_past_len, M, d_pos, d_early_stop);
+
+    // 2. Score surviving active pages (or full causal fallback when overflow/empty).
+    const int total_toks_cap = (static_cast<size_t>(max_pages) * kPageSize < score_stride)
+        ? (max_pages * kPageSize) : static_cast<int>(score_stride);
+    const int score_blocks_raw = (total_toks_cap + 7) / 8;
+    const int score_grid_x = (score_blocks_raw > 1024) ? 1024 : (score_blocks_raw < 1 ? 1 : score_blocks_raw);
+    const dim3 grid(static_cast<unsigned>(score_grid_x), 1u, 1u);
+    const dim3 block(kBlockThreads, 1u, 1u);
+
+    auto launch_fmt = [&]<int FMT_INT>() {
+        if (idx_h == kHeads && M <= kMaxVerifyM) {
+            pb64_score_active_pages_h4_kernel<FMT_INT><<<grid, block, 0, stream>>>(
+                d_iq, d_iw_scaled, d_idx_k_cache,
+                d_active_pages, d_active_count, d_overflow_flag,
+                max_active_pages, max_pages, d_scores_out, score_stride,
+                host_past_len, M, d_pos, d_early_stop);
+        } else {
+            pb64_score_active_pages_general_kernel<FMT_INT><<<grid, block, 0, stream>>>(
+                d_iq, d_iw_scaled, d_idx_k_cache,
+                d_active_pages, d_active_count, d_overflow_flag,
+                max_active_pages, max_pages, d_scores_out, score_stride,
+                host_past_len, M, idx_h, d_pos, d_early_stop);
+        }
+    };
+    if (fmt == KeyFormat::kF32) {
+        launch_fmt.template operator()<static_cast<int>(KeyFormat::kF32)>();
+    } else if (fmt == KeyFormat::kFp8E4M3Fn) {
+        launch_fmt.template operator()<static_cast<int>(KeyFormat::kFp8E4M3Fn)>();
+    } else {
+        launch_fmt.template operator()<static_cast<int>(KeyFormat::kInt4Wht128)>();
+    }
+#if defined(__HIPCC__)
+    return hipGetLastError();
+#else
+    return cudaGetLastError();
+#endif
+}
+
 #endif // defined(__HIPCC__) || defined(__CUDACC__)
 
 } // namespace page_balsa64
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+void launch_dsa_idx_score_active_pages_pb64(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    int32_t key_format,
+    const int32_t* d_active_pages,
+    const int32_t* d_active_count,
+    const int32_t* d_overflow_flag,
+    int max_active_pages,
+    int max_pages,
+    float* d_scores_out,
+    size_t score_stride,
+    int past_len,
+    int M,
+    int idx_h,
+    const int32_t* d_past_len,
+    const int32_t* d_early_stop,
+    PB64_STREAM stream)
+{
+    const page_balsa64::KeyFormat fmt =
+        (key_format == 0) ? page_balsa64::KeyFormat::kF32 :
+        ((key_format == 1) ? page_balsa64::KeyFormat::kFp8E4M3Fn :
+                             page_balsa64::KeyFormat::kInt4Wht128);
+    (void)page_balsa64::launch_dsa_idx_score_active_pages_pb64(
+        iq, iw_scaled, idx_k_cache_bytes, fmt,
+        d_active_pages, d_active_count, d_overflow_flag,
+        max_active_pages, max_pages, d_scores_out, score_stride,
+        past_len, M, idx_h, d_past_len, d_early_stop, stream);
+}
+#endif
+
 } // namespace nemochonk
 } // namespace hf

@@ -14144,6 +14144,143 @@ static void test_page_balsa64_gpu_parity() {
                           fmt_names[fi], all_neg ? "all_neg_w" : "mixed_w",
                           pre_zero_fn ? 1 : 0, got_pref.size(), MAX_PAGES, h_ovf);
             check(pre_zero_fn && pre_selective, pmsg);
+
+            // Joint-Head 0-FN slack check: min(U_sep, U_joint) must be strictly <= U_sep
+            // (0.0% worse than per-head) and >= exact max score across every causal token in page p.
+            bool joint_le_sep = true;
+            bool joint_zero_fn = true;
+            int joint_tightened = 0;
+            float worst_delta = -std::numeric_limits<float>::infinity();
+            for (int m = 0; m < M_DEC; ++m) {
+                const int cur_len = (SEQ_LEN - M_DEC) + m + 1;
+                const float* qm = h_q.data() + size_t(m) * pb::kHeads * pb::kHeadDim;
+                const float* wm = h_w.data() + size_t(m) * pb::kHeads;
+                for (int p = 0; p < MAX_PAGES; ++p) {
+                    if (pb::page_balsa64_is_vaulted(gpu_pages[p])) continue;
+                    const int p_start = p * pb::kPageSize;
+                    if (p_start >= cur_len) continue;
+                    const int p_end = std::min(cur_len, p_start + pb::kPageSize);
+                    const float u_sep = pb::page_balsa64_upper_bound_sep_f32(gpu_pages[p], qm, wm, nullptr, pb::kHeads);
+                    const float u_min = pb::page_balsa64_upper_bound_f32(gpu_pages[p], qm, wm, nullptr, pb::kHeads);
+                    if (u_min > u_sep) joint_le_sep = false;
+                    if (std::isfinite(u_sep) && std::isfinite(u_min)) {
+                        worst_delta = std::max(worst_delta, u_min - u_sep);
+                        if (u_min < u_sep) ++joint_tightened;
+                    }
+                    float max_exact = -std::numeric_limits<float>::infinity();
+                    for (int t = p_start; t < p_end; ++t) {
+                        const float s = pb::core_v6_exact_score_f32(
+                            qm, wm, h_keys_dec.data() + size_t(t) * pb::kHeadDim, pb::kHeads);
+                        if (s > max_exact) max_exact = s;
+                    }
+                    if (u_min < max_exact) joint_zero_fn = false;
+                }
+            }
+            char jmsg[256];
+            std::snprintf(jmsg, sizeof(jmsg),
+                          "Page-BALSA-64 Joint-Head 0-FN slack [%s %s]: le_sep=%d 0-FN=%d tightened=%d worst_delta=%.3e",
+                          fmt_names[fi], all_neg ? "all_neg_w" : "mixed_w",
+                          joint_le_sep ? 1 : 0, joint_zero_fn ? 1 : 0, joint_tightened, worst_delta);
+            check(joint_le_sep && joint_zero_fn, jmsg);
+
+            // Stage-2 active-page scorer parity (padded stride, overflow_flag=0 sparse & overflow_flag=1 fallback).
+            if (wmode == 0) {
+                constexpr size_t SCORE_STRIDE = size_t(SEQ_LEN) + 17u;
+                constexpr float kSentinel = 12345.0f;
+                const size_t score_elems = size_t(M_DEC) * SCORE_STRIDE;
+                float* d_scores = nullptr;
+                chk(cudaMalloc(&d_scores, score_elems * sizeof(float)), "pb64 d_scores");
+                std::vector<float> h_init(score_elems, kSentinel);
+                std::vector<float> h_got(score_elems, 0.0f);
+                std::vector<float> h_ref(score_elems, kSentinel);
+
+                // (1) overflow_flag == 0: sparse active-page scoring (pruned -> -FLT_MAX, non-causal untouched).
+                int32_t h_zero = 0;
+                chk(cudaMemcpy(d_ovf, &h_zero, sizeof(int32_t), cudaMemcpyHostToDevice), "pb64 sc ovf0");
+                chk(cudaMemcpy(d_cnt, &h_cnt, sizeof(int32_t), cudaMemcpyHostToDevice), "pb64 sc cnt");
+                chk(cudaMemcpy(d_scores, h_init.data(), score_elems * sizeof(float), cudaMemcpyHostToDevice), "pb64 sc init0");
+                chk(pb::launch_dsa_idx_score_active_pages_pb64(
+                        d_q, d_w, d_keys, fmt, d_surv, d_cnt, d_ovf,
+                        MAX_PAGES, MAX_PAGES, d_scores, SCORE_STRIDE,
+                        SEQ_LEN - M_DEC, M_DEC, pb::kHeads, nullptr, nullptr, stream),
+                    "pb64 score active ovf=0");
+                chk(cudaStreamSynchronize(stream), "pb64 score ovf0 sync");
+                chk(cudaMemcpy(h_got.data(), d_scores, score_elems * sizeof(float), cudaMemcpyDeviceToHost), "pb64 sc d2h0");
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+                pb::dsa_idx_score_active_pages_pb64_cpu(
+                    h_q.data(), h_w.data(), h_keys.data(), fmt,
+                    h_surv.data(), h_cnt, 0, MAX_PAGES, MAX_PAGES,
+                    h_ref.data(), SCORE_STRIDE, SEQ_LEN - M_DEC, M_DEC, pb::kHeads);
+#endif
+                const float neg_max = pb::pb64_neg_flt_max();
+                float max_err0 = 0.0f;
+                bool mask_ok0 = true;
+                bool sentinel_ok0 = true;
+                for (int m = 0; m < M_DEC; ++m) {
+                    const int cur_len = (SEQ_LEN - M_DEC) + m + 1;
+                    for (size_t t = 0; t < SCORE_STRIDE; ++t) {
+                        const size_t idx = size_t(m) * SCORE_STRIDE + t;
+                        if (int(t) >= cur_len) {
+                            if (h_got[idx] != kSentinel) sentinel_ok0 = false;
+                        } else if (h_ref[idx] == neg_max) {
+                            if (h_got[idx] != neg_max) mask_ok0 = false;
+                        } else {
+                            if (h_got[idx] == neg_max || !std::isfinite(h_got[idx])) {
+                                mask_ok0 = false;
+                            } else {
+                                max_err0 = std::max(max_err0, std::fabs(h_got[idx] - h_ref[idx]));
+                            }
+                        }
+                    }
+                }
+                char s0msg[256];
+                std::snprintf(s0msg, sizeof(s0msg),
+                              "Page-BALSA-64 score_active_pages [%s ovf=0 stride=%zu]: max_err=%.3e mask_ok=%d sent_ok=%d",
+                              fmt_names[fi], SCORE_STRIDE, max_err0, mask_ok0 ? 1 : 0, sentinel_ok0 ? 1 : 0);
+                check(mask_ok0 && sentinel_ok0 && max_err0 < 1e-3f, s0msg);
+
+                // (2) overflow_flag == 1: built-in full-scan fallback via top-level launcher wrapper.
+                int32_t h_one = 1;
+                chk(cudaMemcpy(d_ovf, &h_one, sizeof(int32_t), cudaMemcpyHostToDevice), "pb64 sc ovf1");
+                chk(cudaMemcpy(d_scores, h_init.data(), score_elems * sizeof(float), cudaMemcpyHostToDevice), "pb64 sc init1");
+                hf::nemochonk::launch_dsa_idx_score_active_pages_pb64(
+                    d_q, d_w, d_keys, static_cast<int32_t>(fmt), d_surv, d_cnt, d_ovf,
+                    MAX_PAGES, MAX_PAGES, d_scores, SCORE_STRIDE,
+                    SEQ_LEN - M_DEC, M_DEC, pb::kHeads, nullptr, nullptr, stream);
+                chk(cudaGetLastError(), "pb64 score active ovf=1");
+                chk(cudaStreamSynchronize(stream), "pb64 score ovf1 sync");
+                chk(cudaMemcpy(h_got.data(), d_scores, score_elems * sizeof(float), cudaMemcpyDeviceToHost), "pb64 sc d2h1");
+                std::fill(h_ref.begin(), h_ref.end(), kSentinel);
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+                pb::dsa_idx_score_active_pages_pb64_cpu(
+                    h_q.data(), h_w.data(), h_keys.data(), fmt,
+                    h_surv.data(), h_cnt, 1, MAX_PAGES, MAX_PAGES,
+                    h_ref.data(), SCORE_STRIDE, SEQ_LEN - M_DEC, M_DEC, pb::kHeads);
+#endif
+                float max_err1 = 0.0f;
+                bool full_ok1 = true;
+                bool sentinel_ok1 = true;
+                for (int m = 0; m < M_DEC; ++m) {
+                    const int cur_len = (SEQ_LEN - M_DEC) + m + 1;
+                    for (size_t t = 0; t < SCORE_STRIDE; ++t) {
+                        const size_t idx = size_t(m) * SCORE_STRIDE + t;
+                        if (int(t) >= cur_len) {
+                            if (h_got[idx] != kSentinel) sentinel_ok1 = false;
+                        } else if (!std::isfinite(h_got[idx]) || h_got[idx] == neg_max) {
+                            full_ok1 = false;
+                        } else {
+                            max_err1 = std::max(max_err1, std::fabs(h_got[idx] - h_ref[idx]));
+                        }
+                    }
+                }
+                char s1msg[256];
+                std::snprintf(s1msg, sizeof(s1msg),
+                              "Page-BALSA-64 score_active_pages [%s ovf=1 fallback stride=%zu]: max_err=%.3e full_ok=%d sent_ok=%d",
+                              fmt_names[fi], SCORE_STRIDE, max_err1, full_ok1 ? 1 : 0, sentinel_ok1 ? 1 : 0);
+                check(full_ok1 && sentinel_ok1 && max_err1 < 1e-3f, s1msg);
+
+                (void)cudaFree(d_scores);
+            }
         }
 
         // Edge cases on kF32: vaulted_inf (NaN/+Inf), tau_active==0, d_pos indirect mode, overflow_flag.
