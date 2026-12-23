@@ -1104,6 +1104,247 @@ void test_warm_tau_from_candidates_soundness() {
                 static_cast<double>(tau_star), static_cast<double>(t_exact_grd), static_cast<double>(t_many));
 }
 
+// 8. P0 regression: mutable tail pages MUST ALWAYS survive at past % 64 == 0 and
+//    page-crossing M=7 even WITHOUT rebuilding the tail page, for both tau_active=0
+//    and tau_active=1 with huge tau (0 FN).
+void test_p0_mutable_tail_survival() {
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    const int past_cases[] = {128, 124, 65536};
+    const int m_cases[] = {1, 7};
+    int64_t checked_cases = 0;
+
+    for (int past_len : past_cases) {
+        for (int M : m_cases) {
+            const int max_seq = past_len + M;
+            const int max_pages = static_cast<int>(page_balsa64_num_pages(static_cast<size_t>(max_seq)));
+            const int tail_p0 = past_len >> 6;
+            const int topk = 64;
+
+            // Only build pages strictly before tail_p0 (leave tail_p0 completely stale or zeroed!).
+            std::vector<PageBalsa64Entry> pages(static_cast<size_t>(max_pages));
+            std::memset(pages.data(), 0, pages.size() * sizeof(PageBalsa64Entry));
+            if (past_len <= 1024) {
+                std::vector<float> k_f32(static_cast<size_t>(max_seq) * kHeadDim, 0.0f);
+                for (int t = 0; t < max_seq; ++t) {
+                    for (int d = 0; d < kHeadDim; ++d) {
+                        k_f32[static_cast<size_t>(t) * kHeadDim + d] = nd(rng) * 0.25f;
+                    }
+                }
+                // Make every appended token in [past_len, past_len + M) a massive outlier!
+                std::vector<float> q(static_cast<size_t>(M) * kHeads * kHeadDim, 0.0f);
+                std::vector<float> w(static_cast<size_t>(M) * kHeads, 0.0f);
+                for (int m = 0; m < M; ++m) {
+                    for (int d = 0; d < kHeadDim; ++d) {
+                        q[static_cast<size_t>(m) * kHeads * kHeadDim + d] = 1.0f;
+                    }
+                    w[static_cast<size_t>(m) * kHeads + 0] = 5.0f;
+                    for (int d = 0; d < kHeadDim; ++d) {
+                        k_f32[static_cast<size_t>(past_len + m) * kHeadDim + d] = 10.0f;
+                    }
+                }
+                const uint8_t* k_bytes = reinterpret_cast<const uint8_t*>(k_f32.data());
+                // Deliberately build pages only from tokens [0, past_len) — tail page past_len >> 6
+                // is either completely unbuilt (count=0 at past=128) or stale (missing tokens 124..127)!
+                for (int p = 0; p < max_pages; ++p) {
+                    const int p_start = p * kPageSize;
+                    if (p_start >= past_len) continue; // leave count == 0, vaulted == 0!
+                    const int cnt = std::min(kPageSize, past_len - p_start);
+                    pages[static_cast<size_t>(p)] = build_page_balsa64_entry_cpu(
+                        k_bytes, KeyFormat::kF32, p_start, cnt);
+                }
+
+                for (int act_mode = 0; act_mode < 2; ++act_mode) {
+                    std::vector<float> tau_init(static_cast<size_t>(M), (act_mode == 1) ? 1e6f : 0.0f);
+                    std::vector<int32_t> tau_active(static_cast<size_t>(M), act_mode);
+                    std::vector<int32_t> active_pages(static_cast<size_t>(max_pages), -1);
+                    int32_t active_count = 0, overflow_flag = 0;
+                    page_balsa64_prune_pages_cpu(
+                        pages.data(), q.data(), w.data(), tau_init.data(), tau_active.data(),
+                        active_pages.data(), &active_count, &overflow_flag,
+                        M, max_pages, past_len, topk, max_pages, kHeads);
+                    CHECK(overflow_flag == 0);
+                    for (int p = tail_p0; p < max_pages; ++p) {
+                        bool found = false;
+                        for (int i = 0; i < active_count; ++i) {
+                            if (active_pages[static_cast<size_t>(i)] == p) { found = true; break; }
+                        }
+                        CHECK(found);
+                    }
+                    // Verify 0 FN for the newly appended high-scoring outlier tokens.
+                    for (int m = 0; m < M; ++m) {
+                        const int outlier_page = (past_len + m) >> 6;
+                        bool found = false;
+                        for (int i = 0; i < active_count; ++i) {
+                            if (active_pages[static_cast<size_t>(i)] == outlier_page) { found = true; break; }
+                        }
+                        CHECK(found);
+                    }
+                    if (act_mode == 1) {
+                        // Non-mutable pages should still prune under huge tau=1e6f.
+                        CHECK(active_count == (max_pages - tail_p0));
+                    } else {
+                        // tau_active == 0 keeps all causally visible pages.
+                        CHECK(active_count == max_pages);
+                    }
+                    ++checked_cases;
+                }
+            } else {
+                // Large 65536 boundary check: populate minimal valid non-tail pages with small centroid/radius
+                // and leave tail page 1024 completely unbuilt (count=0, vaulted=0).
+                for (int p = 0; p < tail_p0; ++p) {
+                    pages[static_cast<size_t>(p)].flags_and_count = page_balsa64_pack_meta(kPageSize, false);
+                    pages[static_cast<size_t>(p)].radius_f16 = f32_to_fp16_ceil(0.1f);
+                }
+                std::vector<float> q(static_cast<size_t>(M) * kHeads * kHeadDim, 0.1f);
+                std::vector<float> w(static_cast<size_t>(M) * kHeads, 1.0f);
+                for (int act_mode = 0; act_mode < 2; ++act_mode) {
+                    std::vector<float> tau_init(static_cast<size_t>(M), (act_mode == 1) ? 1e6f : 0.0f);
+                    std::vector<int32_t> tau_active(static_cast<size_t>(M), act_mode);
+                    std::vector<int32_t> active_pages(static_cast<size_t>(max_pages), -1);
+                    int32_t active_count = 0, overflow_flag = 0;
+                    page_balsa64_prune_pages_cpu(
+                        pages.data(), q.data(), w.data(), tau_init.data(), tau_active.data(),
+                        active_pages.data(), &active_count, &overflow_flag,
+                        M, max_pages, past_len, topk, max_pages, kHeads);
+                    CHECK(overflow_flag == 0);
+                    bool tail_found = false;
+                    for (int i = 0; i < active_count; ++i) {
+                        if (active_pages[static_cast<size_t>(i)] == tail_p0) { tail_found = true; break; }
+                    }
+                    CHECK(tail_found);
+                    if (act_mode == 1) CHECK(active_count == 1);
+                    else CHECK(active_count == max_pages);
+                    ++checked_cases;
+                }
+            }
+        }
+    }
+    std::printf("[PASS] test_p0_mutable_tail_survival (cases=%lld, 0-FN at past%%64==0 & crossing M=7)\n",
+                static_cast<long long>(checked_cases));
+}
+
+// 9. P1-1 unit test: page_balsa64_seed_warm_tau_from_prev_topk_cpu
+//    Valid distinct top-K -> active=1 and tau_init <= tau_k* (mixed & all-neg w_h, F32/FP8/INT4),
+//    duplicates / OOB / future causal / prev_count < topk / seq_len <= topk / NaN -> active=0!
+void test_seed_warm_tau_from_prev_topk_cpu() {
+    std::mt19937 rng(123456);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> wd(-2.5f, 2.5f);
+
+    constexpr int kTotalTok = 512;
+    constexpr int kTopK = 64;
+    constexpr int kM = 7;
+    const int past_len = kTotalTok - kM; // 505 -> seq_m in [506..512] > 64
+
+    std::vector<float> k_f32(static_cast<size_t>(kTotalTok) * kHeadDim);
+    for (auto& v : k_f32) v = nd(rng);
+
+    for (int fmt_i = 0; fmt_i < 3; ++fmt_i) {
+        const KeyFormat fmt = static_cast<KeyFormat>(fmt_i);
+        const size_t stride = key_row_bytes(fmt);
+        std::vector<uint8_t> cache(static_cast<size_t>(kTotalTok) * stride, 0u);
+        std::vector<float> k_dec(static_cast<size_t>(kTotalTok) * kHeadDim);
+        for (int t = 0; t < kTotalTok; ++t) {
+            uint8_t* dst = cache.data() + static_cast<size_t>(t) * stride;
+            if (fmt == KeyFormat::kF32) std::memcpy(dst, k_f32.data() + t * kHeadDim, kKeyRowBytesF32);
+            else if (fmt == KeyFormat::kFp8E4M3Fn) encode_fp8_row(k_f32.data() + t * kHeadDim, dst);
+            else encode_int4_row(k_f32.data() + t * kHeadDim, dst);
+            for (int d = 0; d < kHeadDim; ++d) {
+                k_dec[static_cast<size_t>(t) * kHeadDim + d] = decode_key_coord(dst, fmt, d);
+            }
+        }
+
+        std::vector<float> q(static_cast<size_t>(kM) * kHeads * kHeadDim);
+        std::vector<float> w(static_cast<size_t>(kM) * kHeads);
+        for (auto& v : q) v = nd(rng);
+        for (int m = 0; m < kM; ++m) {
+            for (int h = 0; h < kHeads; ++h) {
+                w[static_cast<size_t>(m) * kHeads + h] =
+                    (m % 2 == 1) ? (-std::fabs(wd(rng)) - 0.5f) : wd(rng);
+            }
+        }
+
+        // Build per-row prev_topk:
+        //   m=0: valid distinct causal
+        //   m=1: valid distinct causal (all-negative weights!)
+        //   m=2: duplicate token ID -> MUST set active=0
+        //   m=3: future non-causal ID (== seq_m) -> MUST set active=0
+        //   m=4: negative OOB ID (-1) -> MUST set active=0
+        //   m=5: prev_counts[5] = kTopK - 1 -> MUST set active=0
+        //   m=6: valid distinct causal
+        std::vector<int32_t> prev_topk(static_cast<size_t>(kM) * kTopK, 0);
+        std::vector<int32_t> prev_counts(kM, kTopK);
+        for (int m = 0; m < kM; ++m) {
+            for (int i = 0; i < kTopK; ++i) {
+                prev_topk[static_cast<size_t>(m) * kTopK + i] = (i * 5 + m) % (past_len + 1);
+            }
+        }
+        prev_topk[2 * kTopK + 17] = prev_topk[2 * kTopK + 3];
+        prev_topk[3 * kTopK + 10] = past_len + 3 + 1; // == seq_len_m (non-causal)
+        prev_topk[4 * kTopK + 20] = -1;
+        prev_counts[5] = kTopK - 1;
+
+        std::vector<float> warm_tau(kM, 0.0f);
+        std::vector<int32_t> tau_act(kM, -1);
+        page_balsa64_seed_warm_tau_from_prev_topk_cpu(
+            q.data(), w.data(), cache.data(), fmt,
+            prev_topk.data(), prev_counts.data(),
+            past_len, kM, kTopK, kHeads,
+            warm_tau.data(), tau_act.data());
+
+        CHECK(tau_act[0] == 1);
+        CHECK(tau_act[1] == 1);
+        CHECK(tau_act[2] == 0 && warm_tau[2] == pb64_neg_flt_max());
+        CHECK(tau_act[3] == 0 && warm_tau[3] == pb64_neg_flt_max());
+        CHECK(tau_act[4] == 0 && warm_tau[4] == pb64_neg_flt_max());
+        CHECK(tau_act[5] == 0 && warm_tau[5] == pb64_neg_flt_max());
+        CHECK(tau_act[6] == 1);
+
+        // Verify tau_init <= exact tau_k* for every active row!
+        for (int m : {0, 1, 6}) {
+            const int seq_m = past_len + m + 1;
+            std::vector<float> all_sc(static_cast<size_t>(seq_m));
+            for (int t = 0; t < seq_m; ++t) {
+                all_sc[static_cast<size_t>(t)] = core_v6_exact_score_f32(
+                    q.data() + static_cast<size_t>(m) * kHeads * kHeadDim,
+                    w.data() + static_cast<size_t>(m) * kHeads,
+                    k_dec.data() + static_cast<size_t>(t) * kHeadDim, kHeads);
+            }
+            std::nth_element(all_sc.begin(), all_sc.begin() + (kTopK - 1),
+                             all_sc.end(), std::greater<float>());
+            CHECK(warm_tau[m] <= all_sc[kTopK - 1]);
+        }
+
+        // seq_len <= topk => active=0
+        std::vector<float> wt_short(1, 0.0f);
+        std::vector<int32_t> ta_short(1, -1);
+        page_balsa64_seed_warm_tau_from_prev_topk_cpu(
+            q.data(), w.data(), cache.data(), fmt,
+            prev_topk.data(), prev_counts.data(),
+            kTopK - 1, 1, kTopK, kHeads, wt_short.data(), ta_short.data());
+        CHECK(ta_short[0] == 0 && wt_short[0] == pb64_neg_flt_max());
+    }
+
+    // NaN key inside candidate set => active=0
+    {
+        std::vector<float> k_nan = k_f32;
+        k_nan[7 * kHeadDim + 13] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> q(kHeads * kHeadDim, 0.5f), w(kHeads, 1.0f);
+        std::vector<int32_t> prev_topk(kTopK);
+        for (int i = 0; i < kTopK; ++i) prev_topk[i] = i;
+        int32_t prev_cnt = kTopK;
+        float wt = 0.0f;
+        int32_t ta = -1;
+        page_balsa64_seed_warm_tau_from_prev_topk_cpu(
+            q.data(), w.data(), reinterpret_cast<const uint8_t*>(k_nan.data()), KeyFormat::kF32,
+            prev_topk.data(), &prev_cnt, 200, 1, kTopK, kHeads, &wt, &ta);
+        CHECK(ta == 0 && wt == pb64_neg_flt_max());
+    }
+    std::printf("[PASS] test_seed_warm_tau_from_prev_topk_cpu (F32/FP8/INT4, all-neg, dup/OOB/short/NaN)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1114,6 +1355,8 @@ int main() {
     test_joint_head_active_set_10k();
     test_stage2_active_page_scorer_parity();
     test_warm_tau_from_candidates_soundness();
+    test_p0_mutable_tail_survival();
+    test_seed_warm_tau_from_prev_topk_cpu();
 
     std::printf("SUMMARY: %d checks passed, %d failures\n", g_checks_passed, g_failures);
     return (g_failures == 0) ? 0 : 1;

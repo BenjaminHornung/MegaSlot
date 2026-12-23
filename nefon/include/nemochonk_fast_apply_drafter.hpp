@@ -10,6 +10,9 @@
 //      accepted token history, indexed open file buffers, grammar singleton
 //      state (|A_t| == 1), and online censored Beta-posterior estimates.
 //      It NEVER inspects target logits, target hidden states, or verify RNG.
+//      For sampled (non-deterministic) drafts (!is_deterministic), p_hat fed
+//      into optimal_k_* MUST depend only on pre-sampling F_{t-1} state (the
+//      source BetaPosterior mean), NEVER on q(sampled_tok) or token identity.
 //   2. GaaD multi-tokenization safety (arXiv:2611.28349): Stage A hard-forces
 //      ONLY single-token deterministic grammar masks (|A_t| == 1, p_hat = 1.0,
 //      lm_head_skip = true, state_prefill_required = true). Any constraint with
@@ -26,9 +29,11 @@
 //   4. 100% lossless mixed-source verification for both greedy (temp <= 0) and
 //      sampling (temp > 0):
 //        - FsmSingleton (|A_t| == 1): constrained target p = delta_d, accept 1
-//        - FileBuffer (q = delta_d): accept w.p. p_M(d), residual
-//          p_M(v) / (1 - p_M(d)) for v != d
-//        - Clm / FastMtp (general q): accept w.p. min(1, p_M(d) / q(d)),
+//        - FileBuffer or any draft with is_deterministic=true (or empty q):
+//          q = delta_d => accept w.p. p_M(d), residual
+//          p_M(v) / (1 - p_M(d)) for v != d (NEVER min(1, p_M(d) / q(d)))
+//        - Sampled Clm / FastMtp (!is_deterministic, non-empty q):
+//          accept w.p. min(1, p_M(d) / q(d)),
 //          residual (p_M(v) - q(v))_+ / sum_u (p_M(u) - q(u))_+
 
 #include <algorithm>
@@ -519,9 +524,9 @@ private:
         new_postings.reserve(std::min(live_postings_, cfg_.max_total_postings));
         for (auto& slot : buffers_) slot.inserted_postings = 0;
 
-        // Walk in reverse to preserve head-insertion recency ordering.
-        for (size_t i = postings_.size(); i > 0; --i) {
-            const Posting& p = postings_[i - 1];
+        // Walk forward (oldest -> newest) so head-insertion preserves recency
+        // ordering (newest postings remain at bucket heads) and chronological order.
+        for (const Posting& p : postings_) {
             if (!is_slot_live(p.buf_slot, p.buf_gen)) continue;
             const auto& toks = buffers_[p.buf_slot].tokens;
             if (p.pos < FileBufConfig::kNgramLen || p.pos >= toks.size()) continue;
@@ -606,10 +611,11 @@ private:
         while (idx != kEmpty && checked < cfg_.max_candidates_per_bucket) {
             const Posting& p = postings_[idx];
             idx = p.next;
+            // Count EVERY visited posting (including stale entries) for strict O(1) worst-case.
+            checked += 1;
             if (!is_slot_live(p.buf_slot, p.buf_gen)) continue;
             const auto& toks = buffers_[p.buf_slot].tokens;
             if (p.pos < FileBufConfig::kNgramLen || p.pos >= toks.size()) continue;
-            checked += 1;
 
             // Exact 4-gram collision guard.
             if (toks[p.pos - 4] != t0 || toks[p.pos - 3] != t1 ||
@@ -831,8 +837,11 @@ struct FsmCandidate {
 
 struct TailDraftCandidate {
     uint32_t token_id = 0;
-    double p_hat = -1.0;        // < 0 means use scheduler Beta posterior
-    double draft_cost_ms = -1.0; // < 0 means use configured source default
+    // For deterministic candidates (is_deterministic=true): < 0 uses scheduler Beta posterior.
+    // For sampled candidates (is_deterministic=false): ALWAYS ignored in favor of the
+    // pre-sampling F_{t-1}-measurable Beta posterior so k* cannot depend on sampled_tok or q(sampled_tok).
+    double p_hat = -1.0;
+    double draft_cost_ms = -1.0; // must be pre-sampling F_{t-1}-measurable; < 0 uses source default
     bool is_deterministic = true; // true -> q = delta_d
 };
 
@@ -844,6 +853,10 @@ struct DraftToken {
     bool lm_head_skip = false;
     bool state_prefill_required = false;
     uint8_t bucket_id = 0; // FileBuffer match_len bucket 0..7; 8=CLM; 9=FastMTP; 10=FSM
+    // Always true for FsmSingleton and FileBuffer; copied from TailDraftCandidate::is_deterministic
+    // for Clm/FastMtp. When true, verification MUST use the deterministic delta rule even if a
+    // non-empty q vector is attached. Trailing default=false preserves 7-arg sampled initializers.
+    bool is_deterministic = false;
 };
 
 struct UnifiedSpecPlan {
@@ -931,6 +944,9 @@ public:
     //   Stage B: File-Buffer continuation (c_d = 0.0 ms, Beta-posterior p_hat)
     //   Stage C: CLM tail + FastMTP tail (c_d > 0)
     // Then cut at optimal k* via exact marginal-return / Dinkelbach rule.
+    // For sampled drafts (!is_deterministic), p_hat passed to optimal_k_* is
+    // strictly forced to the pre-sampling BetaPosterior mean (never q(sampled_tok)
+    // or token identity), keeping k* strictly F_{t-1}-measurable.
     UnifiedSpecPlan plan_step(std::span<const uint32_t> context,
                               FileBufferDrafter* file_drafter,
                               std::span<const FsmCandidate> fsm_prefix = {},
@@ -961,6 +977,7 @@ public:
             dt.lm_head_skip = true;
             dt.state_prefill_required = true;
             dt.bucket_id = kBucketFsm;
+            dt.is_deterministic = true;
             plan.tokens.push_back(dt);
             p_scratch_.push_back(dt.p_hat);
             cd_scratch_.push_back(dt.draft_cost_ms);
@@ -1006,6 +1023,7 @@ public:
                 dt.lm_head_skip = false;
                 dt.state_prefill_required = false;
                 dt.bucket_id = bucket;
+                dt.is_deterministic = true;
                 plan.tokens.push_back(dt);
                 p_scratch_.push_back(dt.p_hat);
                 cd_scratch_.push_back(dt.draft_cost_ms);
@@ -1053,15 +1071,20 @@ public:
     }
 
     // Censored Beta-posterior & sticky-cursor feedback update after verify.
-    //   n_accepted:      number of drafted tokens accepted in [0..plan.tokens.size()]
-    //   emitted_after:   optional token emitted immediately after the accepted prefix
-    //                    (correction token if n_accepted < k, bonus token if n_accepted == k)
+    //   n_accepted:               number of drafted tokens accepted in [0..plan.tokens.size()]
+    //   emitted_after:            optional token emitted immediately after the accepted prefix
+    //                             (correction token if n_accepted < k, bonus token if n_accepted == k)
+    //   stopped_by_eos_or_budget: if true, generation ended via EOS or token budget at
+    //                             position n_accepted; position n_accepted is right-censored
+    //                             too and MUST NOT record a false rejection.
     // Right-censoring: positions strictly AFTER the first rejection (i > n_accepted)
+    // — and position n_accepted itself when stopped_by_eos_or_budget is true —
     // are NEVER observed and MUST NOT update alpha or beta.
     void record_feedback(const UnifiedSpecPlan& plan,
                          size_t n_accepted,
                          FileBufferDrafter* file_drafter,
-                         std::optional<uint32_t> emitted_after = std::nullopt) noexcept {
+                         std::optional<uint32_t> emitted_after = std::nullopt,
+                         bool stopped_by_eos_or_budget = false) noexcept {
         const size_t k = plan.tokens.size();
         const size_t acc = std::min(n_accepted, k);
         stats_.steps_feedback += 1;
@@ -1099,24 +1122,27 @@ public:
                         break;
                 }
             } else if (i == acc) {
-                // First rejected token: exact uncensored failure observation.
-                switch (dt.source) {
-                    case DraftSource::FsmSingleton:
-                        break; // |A_t| == 1 never rejects in valid constrained verify
-                    case DraftSource::FileBuffer:
-                        file_buf_posteriors_[dt.bucket_id].observe_reject(
-                            cfg_.posterior_decay, cfg_.posterior_min_mass);
-                        break;
-                    case DraftSource::Clm:
-                        clm_posterior_.observe_reject(
-                            cfg_.posterior_decay, cfg_.posterior_min_mass);
-                        break;
-                    case DraftSource::FastMtp:
-                        fast_mtp_posterior_.observe_reject(
-                            cfg_.posterior_decay, cfg_.posterior_min_mass);
-                        break;
+                if (!stopped_by_eos_or_budget) {
+                    // First rejected token: exact uncensored failure observation.
+                    switch (dt.source) {
+                        case DraftSource::FsmSingleton:
+                            break; // |A_t| == 1 never rejects in valid constrained verify
+                        case DraftSource::FileBuffer:
+                            file_buf_posteriors_[dt.bucket_id].observe_reject(
+                                cfg_.posterior_decay, cfg_.posterior_min_mass);
+                            break;
+                        case DraftSource::Clm:
+                            clm_posterior_.observe_reject(
+                                cfg_.posterior_decay, cfg_.posterior_min_mass);
+                            break;
+                        case DraftSource::FastMtp:
+                            fast_mtp_posterior_.observe_reject(
+                                cfg_.posterior_decay, cfg_.posterior_min_mass);
+                            break;
+                    }
                 }
-                // Stop updating immediately: positions i > acc are right-censored!
+                // Stop updating immediately: positions i > acc (and i == acc when
+                // stopped_by_eos_or_budget is true) are right-censored!
                 break;
             }
         }
@@ -1165,11 +1191,18 @@ private:
             DraftToken dt;
             dt.token_id = tc.token_id;
             dt.source = src;
-            dt.p_hat = (tc.p_hat >= 0.0) ? std::clamp(tc.p_hat, 0.0, 1.0) : default_p_hat;
+            // Enforce strict F_{t-1}-measurability for sampled drafts (!is_deterministic):
+            // p_hat fed to optimal_k_* MUST come solely from the pre-sampling source
+            // BetaPosterior mean, NEVER from tc.p_hat (which could encode q(sampled_tok)
+            // or the sampled token ID and bias the stopping decision).
+            dt.p_hat = tc.is_deterministic
+                           ? ((tc.p_hat >= 0.0) ? std::clamp(tc.p_hat, 0.0, 1.0) : default_p_hat)
+                           : default_p_hat;
             dt.draft_cost_ms = (tc.draft_cost_ms >= 0.0) ? tc.draft_cost_ms : std::max(0.0, default_cost_ms);
             dt.lm_head_skip = false;
             dt.state_prefill_required = false;
             dt.bucket_id = bucket_id;
+            dt.is_deterministic = tc.is_deterministic;
             plan.tokens.push_back(dt);
             p_scratch_.push_back(dt.p_hat);
             cd_scratch_.push_back(dt.draft_cost_ms);
@@ -1260,13 +1293,16 @@ inline uint32_t sample_categorical(std::span<const double> probs, double u) noex
 }
 
 // Exact acceptance probability for a single drafted token given its source,
-// target distribution `target_probs`, and proposal distribution `draft_q_probs`.
-// If `draft_q_probs` is empty for FileBuffer/Clm/FastMtp, proposal is treated
-// as deterministic Dirac delta q = delta_{draft_token}.
+// target distribution `target_probs`, proposal distribution `draft_q_probs`,
+// and `is_deterministic`.
+// Whenever `is_deterministic` is true, `source` is FsmSingleton/FileBuffer, or
+// `draft_q_probs` is empty, the exact deterministic delta rule is used
+// (1.0 for FsmSingleton, p_M(d) otherwise), NEVER min(1, p_M(d) / q(d)).
 inline double verify_accept_prob(DraftSource source,
                                  uint32_t draft_token,
                                  std::span<const double> target_probs,
-                                 std::span<const double> draft_q_probs = {}) noexcept {
+                                 std::span<const double> draft_q_probs = {},
+                                 bool is_deterministic = false) noexcept {
     if (source == DraftSource::FsmSingleton) {
         // |A_t| == 1 constrained target distribution is delta_{draft_token}.
         return 1.0;
@@ -1274,7 +1310,7 @@ inline double verify_accept_prob(DraftSource source,
     if (draft_token >= target_probs.size()) return 0.0;
     const double pm = std::max(0.0, target_probs[draft_token]);
 
-    if (source == DraftSource::FileBuffer || draft_q_probs.empty()) {
+    if (is_deterministic || source == DraftSource::FileBuffer || draft_q_probs.empty()) {
         // Deterministic proposal q = delta_d => alpha = min(1, p_M(d) / 1) = p_M(d).
         return std::clamp(pm, 0.0, 1.0);
     }
@@ -1285,21 +1321,25 @@ inline double verify_accept_prob(DraftSource source,
 }
 
 // Exact residual distribution upon rejection:
-//   - FileBuffer / delta_d: r(v) = p_M(v) / (1 - p_M(d)) for v != d, 0 for v == d
-//   - General q (Clm / FastMtp): r(v) = (p_M(v) - q(v))_+ / sum_u (p_M(u) - q(u))_+
+//   - is_deterministic / FileBuffer / delta_d:
+//       r(v) = p_M(v) / (1 - p_M(d)) for v != d, 0 for v == d
+//   - Sampled general q (!is_deterministic, non-empty q):
+//       r(v) = (p_M(v) - q(v))_+ / sum_u (p_M(u) - q(u))_+
 // Returns false iff residual mass is identically zero (e.g. p_M == q everywhere).
 inline bool verify_residual_dist(DraftSource source,
                                  uint32_t draft_token,
                                  std::span<const double> target_probs,
                                  std::span<const double> draft_q_probs,
-                                 std::vector<double>& out_residual) {
+                                 std::vector<double>& out_residual,
+                                 bool is_deterministic = false) {
     const size_t V = target_probs.size();
     out_residual.assign(V, 0.0);
     if (source == DraftSource::FsmSingleton) {
         return false; // |A_t| == 1 never rejects
     }
 
-    const bool is_delta = (source == DraftSource::FileBuffer || draft_q_probs.empty());
+    const bool is_delta =
+        (is_deterministic || source == DraftSource::FileBuffer || draft_q_probs.empty());
     double sum = 0.0;
     if (is_delta) {
         for (size_t v = 0; v < V; ++v) {
@@ -1386,15 +1426,21 @@ inline UnifiedVerifyResult verify_unified_chain(const UnifiedSpecPlan& plan,
         }
 
         // Exact sampling mode (temp > 0): target_probs are assumed already temp-scaled.
+        // Deterministic drafts (is_deterministic=true or FileBuffer) MUST ignore any
+        // attached draft_q_probs and use the exact Dirac delta rule (never min(1, p/q)).
+        const bool effective_det =
+            dt.is_deterministic || dt.source == DraftSource::FileBuffer;
+        const std::span<const double> effective_q =
+            effective_det ? std::span<const double>{} : step.draft_q_probs;
         const double alpha = verify_accept_prob(
-            dt.source, dt.token_id, step.target_probs, step.draft_q_probs);
+            dt.source, dt.token_id, step.target_probs, effective_q, effective_det);
         const double u = std::clamp(static_cast<double>(next_u01()), 0.0, std::nextafter(1.0, 0.0));
         if (u < alpha) {
             res.emitted_tokens.push_back(dt.token_id);
             res.accepted_drafts += 1;
         } else {
             if (verify_residual_dist(dt.source, dt.token_id, step.target_probs,
-                                     step.draft_q_probs, residual)) {
+                                     effective_q, residual, effective_det)) {
                 const double u_res = static_cast<double>(next_u01());
                 res.emitted_tokens.push_back(sample_categorical(residual, u_res));
             } else {

@@ -5816,8 +5816,10 @@ void dsa_idx_exact_radix_topk_kernel(
 
     // Emit ties at s_prefix: fast LDS emit when all ties fit; deterministic ascending global scan if excess ties.
     const uint32_t target_key = s_prefix;
-    if (s_out_cnt < topk) {
-        if (use_lds_cands && s_cut_cnt <= (topk - s_out_cnt)) {
+    const int cur_out = s_out_cnt;
+    __syncthreads();
+    if (cur_out < topk) {
+        if (use_lds_cands && s_cut_cnt <= (topk - cur_out)) {
             for (int c = tid; c < cand_n; c += 256) {
                 if (s_cand_k[c] == target_key) {
                     const int pos = atomicAdd(&s_out_cnt, 1);

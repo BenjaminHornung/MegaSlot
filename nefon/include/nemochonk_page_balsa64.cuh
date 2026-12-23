@@ -1010,8 +1010,9 @@ PB64_HD PB64_INLINE float eval_joint_head_bound_from_z_h4(
         }
         if (!pb64_is_finite(z_eff) || !pb64_is_finite(z_abs)) continue;
         const float e_rad = pb64_f32_next_up_nonneg(pb64_fmul_rn(cb.norm_up, r_p));
+        (void)c_norm_up;
         const float e_dot = pb64_f32_next_up_nonneg(pb64_fma_rn(
-            kDotFpErrFactor128, pb64_fmul_rn(cb.abs_c_qnorm_sum, c_norm_up),
+            kDotFpErrFactor128, pb64_fmul_rn(cb.abs_c_qnorm_sum, max_k_norm),
             pb64_fmul_rn(pb64_fmax(1.0f, cb.abs_c_sum), kSubFloor256)));
         const float e_comb = pb64_f32_next_up_nonneg(pb64_fmul_rn(h_err_factor, z_abs));
         const float e_tot = pb64_f32_next_up_nonneg(pb64_fadd_rn(e_dot, e_comb));
@@ -1692,6 +1693,7 @@ inline void page_balsa64_prune_pages_cpu(
     if (max_seq_len <= 0) return;
     const int raw_pages = ((max_seq_len - 1) / kPageSize) + 1;
     const int num_pages = (raw_pages < max_pages) ? raw_pages : max_pages;
+    const int tail_start_page = (past_len > 0) ? (past_len >> 6) : 0;
     const float neg_max = pb64_neg_flt_max();
 
     int cnt = 0;
@@ -1699,8 +1701,13 @@ inline void page_balsa64_prune_pages_cpu(
     for (int p = 0; p < num_pages; ++p) {
         const PageBalsa64Entry& entry = pages[p];
         const int p_first_tok = p * kPageSize;
+        const bool mutable_tail = (p >= tail_start_page);
         bool survive = false;
-        if (page_balsa64_is_vaulted(entry)) {
+        if (mutable_tail) {
+            // P0 guarantee: pages this step may have written or appended into MUST survive
+            // regardless of stale/empty page metadata or warm-start threshold.
+            survive = true;
+        } else if (page_balsa64_is_vaulted(entry)) {
             survive = true;
         } else if (page_balsa64_count(entry) <= 0) {
             survive = false;
@@ -1809,6 +1816,107 @@ inline void dsa_idx_score_active_pages_pb64_cpu(
     }
 }
 
+// CPU reference for graph-safe cross-layer warm-start tau_k seeding from layer l-1's top-K.
+// Mirrors launch_page_balsa64_seed_warm_tau_from_prev_topk exactly:
+// For each query m in [0, M): requires seq_len_m > topk, 0 < topk <= kDefaultTopK,
+// prev_counts[m] >= topk, strictly distinct valid causal IDs in [0, seq_len_m), and finite
+// q/w/k/scores. Takes min_{t in S} S_l(q_m, w_m, k_t) (mathematically <= tau_k*(layer l) with
+// zero sorting!) minus downward Higham guard kWarmStartRelGuard.
+// On any invalid/duplicate/non-finite condition, outputs warm_tau_out[m] = -FLT_MAX and tau_active_out[m] = 0.
+inline void page_balsa64_seed_warm_tau_from_prev_topk_cpu(
+    const float* q,
+    const float* w_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    KeyFormat fmt,
+    const int32_t* prev_topk_idx,
+    const int32_t* prev_counts,
+    int past_len,
+    int M,
+    int topk,
+    int n_heads,
+    float* warm_tau_out,
+    int32_t* tau_active_out)
+{
+    if (warm_tau_out == nullptr || tau_active_out == nullptr || M <= 0) {
+        return;
+    }
+    const float neg_max = pb64_neg_flt_max();
+    for (int m = 0; m < M; ++m) {
+        warm_tau_out[m] = neg_max;
+        tau_active_out[m] = 0;
+        if (q == nullptr || w_scaled == nullptr || idx_k_cache_bytes == nullptr ||
+            prev_topk_idx == nullptr || prev_counts == nullptr ||
+            topk <= 0 || topk > kDefaultTopK || n_heads != kHeads) {
+            continue;
+        }
+        const int seq_len_m = past_len + m + 1;
+        if (seq_len_m <= topk || prev_counts[m] < topk) {
+            continue;
+        }
+        const float* qm = q + static_cast<size_t>(m) * static_cast<size_t>(n_heads) * kHeadDim;
+        const float* wm = w_scaled + static_cast<size_t>(m) * static_cast<size_t>(n_heads);
+        bool ok = true;
+        for (int i = 0; i < n_heads * kHeadDim; ++i) {
+            if (!pb64_is_finite(qm[i])) { ok = false; break; }
+        }
+        for (int h = 0; h < n_heads && ok; ++h) {
+            if (!pb64_is_finite(wm[h])) { ok = false; break; }
+        }
+        if (!ok) continue;
+
+        const int32_t* prev_row = prev_topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk);
+        constexpr int kSeenCap = 4096;
+        int32_t seen[kSeenCap];
+        for (int i = 0; i < kSeenCap; ++i) seen[i] = -1;
+        for (int i = 0; i < topk; ++i) {
+            const int32_t cid = prev_row[i];
+            if (cid < 0 || cid >= seq_len_m) { ok = false; break; }
+            uint32_t slot = (static_cast<uint32_t>(cid) * 2654435761u) & static_cast<uint32_t>(kSeenCap - 1);
+            bool placed = false;
+            for (int probe = 0; probe < kSeenCap; ++probe) {
+                if (seen[slot] == -1) {
+                    seen[slot] = cid;
+                    placed = true;
+                    break;
+                }
+                if (seen[slot] == cid) {
+                    ok = false; // duplicate token ID
+                    break;
+                }
+                slot = (slot + 1u) & static_cast<uint32_t>(kSeenCap - 1);
+            }
+            if (!ok || !placed) { ok = false; break; }
+        }
+        if (!ok) continue;
+
+        const size_t stride = key_row_bytes(fmt);
+        float kv[kHeadDim];
+        float min_s = pb64_pos_inf();
+        float max_abs_s = 0.0f;
+        for (int i = 0; i < topk; ++i) {
+            const uint8_t* row = idx_k_cache_bytes + static_cast<size_t>(prev_row[i]) * stride;
+            for (int d = 0; d < kHeadDim; ++d) {
+                kv[d] = decode_key_coord(row, fmt, d);
+                if (!pb64_is_finite(kv[d])) { ok = false; break; }
+            }
+            if (!ok) break;
+            const float s = core_v6_exact_score_f32(qm, wm, kv, n_heads);
+            if (!pb64_is_finite(s)) { ok = false; break; }
+            if (s < min_s) min_s = s;
+            const float as = pb64_abs_f32(s);
+            if (as > max_abs_s) max_abs_s = as;
+        }
+        if (!ok || !pb64_is_finite(min_s)) continue;
+        const float guard = pb64_f32_next_up_nonneg(
+            pb64_fadd_rn(pb64_fmul_rn(kWarmStartRelGuard, max_abs_s), kSubFloor256));
+        const float tau_init = pb64_f32_next_down(pb64_fsub_rn(min_s, guard));
+        if (pb64_is_finite(tau_init) && tau_init > neg_max) {
+            warm_tau_out[m] = tau_init;
+            tau_active_out[m] = 1;
+        }
+    }
+}
+
 #endif // host-only helpers
 
 // ----------------------------------------------------------------------------
@@ -1816,9 +1924,9 @@ inline void dsa_idx_score_active_pages_pb64_cpu(
 // ----------------------------------------------------------------------------
 
 // 1. Build or incrementally update PageBalsa64Entry pages from exact INT4/FP8/F32 keys.
-//    - Incremental decode append: pass d_pos != nullptr, host_seq_len = 0,
-//      update_start_token = -1 (auto: rebuilds only the tail pages covering [eff_past, eff_past+M)),
-//      or explicit [start_page, start_page + num_pages).
+//    - Rebuilds explicit page range [start_page, start_page + num_pages), requiring
+//      start_page >= 0 and num_pages > 0.
+//    - Effective sequence length is eff_seq = (d_pos != nullptr) ? (*d_pos + seq_add) : host_seq_len.
 //    - Batch prefill build: pass start_page = 0, num_pages = page_balsa64_num_pages(seq_len).
 PB64_ERROR launch_page_balsa64_build(
     const uint8_t* d_key_cache,
@@ -1898,6 +2006,44 @@ PB64_ERROR launch_dsa_idx_score_active_pages_pb64(
     const int32_t* d_pos,
     const int32_t* d_early_stop,
     PB64_STREAM stream);
+
+// 5. Graph-safe cross-layer warm-start tau_k seeder (O(K) min reduction + LDS uniqueness check).
+//    Rescores layer l-1's d_prev_topk_idx[m, 0..topk-1] against layer l's (d_q, d_w_scaled, idx_k_cache).
+//    Sets d_tau_active_out[m] = 1 iff seq_len_m > topk, prev_counts[m] >= topk, all topk indices are
+//    strictly distinct and causally valid in [0, seq_len_m), and all scores are finite.
+PB64_ERROR launch_page_balsa64_seed_warm_tau_from_prev_topk(
+    const float* d_q,
+    const float* d_w_scaled,
+    const uint8_t* d_idx_k_cache,
+    KeyFormat fmt,
+    const int32_t* d_prev_topk_idx,
+    const int32_t* d_prev_counts,
+    int host_past_len,
+    const int32_t* d_past_len,
+    int M,
+    int topk,
+    int n_heads,
+    float* d_warm_tau_out,
+    int32_t* d_tau_active_out,
+    const int32_t* d_early_stop,
+    PB64_STREAM stream);
+
+// 6. HIP-graph-safe exact radix Top-K consumer for Stage-2 Page-BALSA-64 scores.
+//    Deterministic ascending-index tie-breaking matching dsa_idx_exact_radix_topk_kernel bit-for-bit.
+PB64_ERROR launch_pb64_exact_radix_topk_dpos(
+    const float* d_scores,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    int past_len,
+    int M,
+    int topk,
+    size_t score_stride,
+    const int32_t* d_past_len,
+    PB64_STREAM stream);
+
+// 7. Device-side monotonic counter of executed Stage-2 active-page scorer launches (graph-replay visible).
+void pb64_reset_stage2_launch_counter(PB64_STREAM stream);
+uint64_t pb64_read_stage2_launch_counter(PB64_STREAM stream);
 
 } // namespace page_balsa64
 } // namespace nemochonk

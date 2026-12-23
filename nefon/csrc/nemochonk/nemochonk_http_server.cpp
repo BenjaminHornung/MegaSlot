@@ -110,12 +110,16 @@ static std::vector<std::string> parse_stops(const nlohmann::json& body, const ch
     return out;
 }
 
-static void configure_persistent_params(
+static bool configure_persistent_params(
     const nlohmann::json& body,
     bool req_persistent,
     const std::string& eff_norm,
-    NemoChonkGenParams& params)
+    NemoChonkGenParams& params,
+    std::string& out_err)
 {
+    if (!parse_persistent_tool_nudges_from_json(body, params.persistent_tool_nudges, out_err)) {
+        return false;
+    }
     params.persistent_mode = req_persistent && (eff_norm != "none");
     if (params.persistent_mode) {
         // -1 disables ThinkBudget completely (0 means half of max_tokens!).
@@ -137,7 +141,6 @@ static void configure_persistent_params(
         const int env_max_nudges = resolve_persistent_max_nudges_from_env();
         params.persistent_max_checks = std::clamp(
             json_int_or(body, "persistent_max_checks", env_max_nudges), 0, 32);
-        params.persistent_tool_nudges = resolve_persistent_tool_nudges_from_json(body);
         params.persistent_min_headroom = std::clamp(
             json_int_or(body, "persistent_min_headroom", 256), 64, 4096);
         params.persistent_timeout_s = extract_persistent_deadline_seconds(body);
@@ -148,7 +151,6 @@ static void configure_persistent_params(
     } else if (body.contains("persistent_verify_passes")) {
         params.persistent_verify_passes = std::clamp(
             json_int_or(body, "persistent_verify_passes", 0), 0, 32);
-        params.persistent_tool_nudges = resolve_persistent_tool_nudges_from_json(body);
         params.persistent_min_headroom = std::clamp(
             json_int_or(body, "persistent_min_headroom", 256), 64, 4096);
         if (body.contains("persistent_verify_cue") && body["persistent_verify_cue"].is_string()) {
@@ -157,6 +159,7 @@ static void configure_persistent_params(
     } else {
         params.persistent_verify_passes = 0;
     }
+    return true;
 }
 
 static int client_think_budget(const nlohmann::json& body) {
@@ -4848,7 +4851,13 @@ void NemoChonkHttpServer::run() {
         params.lora_phase_override = req_lora_phase;
         params.clm_scope_id = derive_workspace_clm_scope(
             body, req.get_header_value("X-MegaSlot-Workspace"), messages);
-        configure_persistent_params(body, req_persistent, eff_norm, params);
+        std::string persistent_err;
+        if (!configure_persistent_params(body, req_persistent, eff_norm, params, persistent_err)) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", persistent_err}, {"type", "invalid_request_error"}}}}), "application/json");
+            return;
+        }
 
         int req_tb = params.persistent_mode ? 0 : client_think_budget(body);
         if (!params.persistent_mode && req_tb <= 0 && cfg_.think_budget_from_effort) {
@@ -5455,7 +5464,13 @@ void NemoChonkHttpServer::run() {
         params.lora_phase_override = req_lora_phase;
         params.clm_scope_id = derive_workspace_clm_scope(
             body, req.get_header_value("X-MegaSlot-Workspace"), o_msgs);
-        configure_persistent_params(body, anth_persistent, eff_norm, params);
+        std::string persistent_err;
+        if (!configure_persistent_params(body, anth_persistent, eff_norm, params, persistent_err)) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", persistent_err}}}}), "application/json");
+            return;
+        }
 
         const size_t max_cc_bp = cache_break_offsets.empty()
             ? 0u

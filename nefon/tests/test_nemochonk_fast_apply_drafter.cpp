@@ -595,9 +595,9 @@ void test_scheduler_staging_gaad_and_censoring() {
         std::array<double, 4> p_bonus{0.60, 0.20, 0.10, 0.10}; // argmax = 0
 
         UnifiedSpecPlan gplan;
-        gplan.tokens.push_back(DraftToken{3, DraftSource::FsmSingleton, 1.0, 0.0, true, true, 10});
-        gplan.tokens.push_back(DraftToken{1, DraftSource::FileBuffer, 0.8, 0.0, false, false, 3});
-        gplan.tokens.push_back(DraftToken{0, DraftSource::FastMtp, 0.7, 0.2, false, false, 9}); // mismatch!
+        gplan.tokens.push_back(DraftToken{3, DraftSource::FsmSingleton, 1.0, 0.0, true, true, 10, true});
+        gplan.tokens.push_back(DraftToken{1, DraftSource::FileBuffer, 0.8, 0.0, false, false, 3, true});
+        gplan.tokens.push_back(DraftToken{0, DraftSource::FastMtp, 0.7, 0.2, false, false, 9, false}); // mismatch!
         std::array<VerifyStepData, 4> steps{{
             {p_fsm_ignored, {}},
             {p_fb, {}},
@@ -816,9 +816,9 @@ void test_exact_distributional_losslessness() {
         auto rng_fn = [&]() { return u01(rng); };
 
         UnifiedSpecPlan plan;
-        plan.tokens.push_back(DraftToken{2, DraftSource::FsmSingleton, 1.0, 0.0, true, true, 10});
-        plan.tokens.push_back(DraftToken{1, DraftSource::FileBuffer, 0.5, 0.0, false, false, 3});
-        plan.tokens.push_back(DraftToken{0, DraftSource::FastMtp, 0.5, 0.2, false, false, 9}); // rewritten per draw
+        plan.tokens.push_back(DraftToken{2, DraftSource::FsmSingleton, 1.0, 0.0, true, true, 10, true});
+        plan.tokens.push_back(DraftToken{1, DraftSource::FileBuffer, 0.5, 0.0, false, false, 3, true});
+        plan.tokens.push_back(DraftToken{0, DraftSource::FastMtp, 0.5, 0.2, false, false, 9, false}); // rewritten per draw
 
         std::array<double, V> pos1_hist{};
         constexpr int kDraws = 200000;
@@ -852,6 +852,501 @@ void test_exact_distributional_losslessness() {
                 max_joint_tvd);
 }
 
+// ---------------------------------------------------------------------------
+// Test 6 (P1-4 Scenario A): Deterministic DraftToken with non-empty bogus q
+//         must ALWAYS use the exact deterministic delta rule (TVD < 1e-15).
+// ---------------------------------------------------------------------------
+void test_p1_4_scenario_a_deterministic_with_bogus_q() {
+    constexpr size_t V = 4;
+    const std::array<double, V> pm{0.25, 0.15, 0.40, 0.20};
+    // Bogus non-empty q vectors, including one that puts 0.0 on token 0 and tiny mass on token 2.
+    const std::array<double, V> q_bogus{0.01, 0.90, 0.02, 0.07};
+    const std::array<double, V> q_zero{0.0, 0.50, 0.50, 0.0};
+    const std::array<double, V> p_bonus{0.10, 0.20, 0.30, 0.40};
+
+    // 1. Scheduler propagates is_deterministic faithfully across all sources.
+    {
+        FileBufferDrafter drafter;
+        std::vector<uint32_t> file{10, 11, 12, 13, 14, 15};
+        drafter.add_buffer(1, file);
+        SchedulerConfig scfg;
+        scfg.k_max = 16;
+        UnifiedSpecScheduler sched(scfg);
+        std::vector<uint32_t> ctx{10, 11, 12, 13};
+        std::vector<FsmCandidate> fsm{{14, 1}};
+        std::vector<TailDraftCandidate> clm{{50, 0.85, 0.05, true}};
+        std::vector<TailDraftCandidate> mtp{{60, 0.90, 0.20, true}, {61, 0.90, 0.20, false}};
+        const auto plan = sched.plan_step(ctx, &drafter, fsm, clm, mtp);
+        size_t saw_fsm = 0, saw_fb = 0, saw_clm = 0, saw_mtp_det = 0, saw_mtp_samp = 0;
+        for (const DraftToken& dt : plan.tokens) {
+            if (dt.source == DraftSource::FsmSingleton) {
+                CHECK(dt.is_deterministic);
+                saw_fsm += 1;
+            } else if (dt.source == DraftSource::FileBuffer) {
+                CHECK(dt.is_deterministic);
+                saw_fb += 1;
+            } else if (dt.source == DraftSource::Clm) {
+                CHECK(dt.is_deterministic);
+                saw_clm += 1;
+            } else if (dt.source == DraftSource::FastMtp && dt.token_id == 60) {
+                CHECK(dt.is_deterministic);
+                saw_mtp_det += 1;
+            } else if (dt.source == DraftSource::FastMtp && dt.token_id == 61) {
+                CHECK(!dt.is_deterministic);
+                saw_mtp_samp += 1;
+            }
+        }
+        CHECK(saw_fsm == 1 && saw_fb >= 1 && saw_clm == 1 && saw_mtp_det == 1 && saw_mtp_samp == 1);
+    }
+
+    // 2. Exact TVD < 1e-15 for deterministic FileBuffer, Clm, and FastMtp even with bogus q.
+    double max_tvd = 0.0;
+    std::vector<double> res;
+    const std::array<DraftSource, 3> det_sources{
+        DraftSource::FileBuffer, DraftSource::Clm, DraftSource::FastMtp};
+    for (DraftSource src : det_sources) {
+        for (uint32_t d = 0; d < V; ++d) {
+            for (const auto& q : {q_bogus, q_zero}) {
+                const double a = verify_accept_prob(src, d, pm, q, /*is_deterministic=*/true);
+                CHECK_NEAR(a, pm[d], 1e-15);
+                const bool has_r = verify_residual_dist(src, d, pm, q, res, /*is_deterministic=*/true);
+                CHECK(has_r);
+
+                std::array<double, V> p_out{};
+                p_out[d] += a;
+                for (size_t v = 0; v < V; ++v) {
+                    p_out[v] += (1.0 - a) * res[v];
+                }
+                const double tvd = tv_distance(pm, p_out);
+                max_tvd = std::max(max_tvd, tvd);
+                CHECK(tvd < 1e-15);
+            }
+        }
+    }
+    // FsmSingleton ignores bogus q unconditionally (alpha == 1.0).
+    CHECK_NEAR(verify_accept_prob(DraftSource::FsmSingleton, 2, pm, q_zero, true), 1.0, 1e-15);
+    CHECK_NEAR(verify_accept_prob(DraftSource::FsmSingleton, 2, pm, q_zero, false), 1.0, 1e-15);
+
+    // 3. Direct verify_unified_chain check: deterministic Clm/FastMtp/FileBuffer ignore
+    //    bogus non-empty draft_q_probs (exact accept/reject threshold == p_M(d)).
+    for (DraftSource src : det_sources) {
+        for (uint32_t d = 0; d < V; ++d) {
+            UnifiedSpecPlan plan;
+            plan.tokens.push_back(DraftToken{d, src, 0.8, 0.05, false, false, 8, true});
+            std::array<VerifyStepData, 2> steps{{
+                {pm, q_bogus}, // would give wildly wrong alpha if q_bogus were read!
+                {p_bonus, {}},
+            }};
+            // u just below p_M(d) MUST accept; u just above p_M(d) MUST reject.
+            const double eps = 1e-12;
+            const double u_acc = std::max(0.0, pm[d] - eps);
+            const double u_rej = std::min(std::nextafter(1.0, 0.0), pm[d] + eps);
+
+            size_t call_acc = 0;
+            const auto vr_acc = verify_unified_chain(plan, steps, 1.0, [&]() {
+                return (call_acc++ == 0) ? u_acc : 0.0;
+            });
+            CHECK(vr_acc.all_accepted && vr_acc.accepted_drafts == 1 && vr_acc.emitted_tokens[0] == d);
+
+            size_t call_rej = 0;
+            const auto vr_rej = verify_unified_chain(plan, steps, 1.0, [&]() {
+                return (call_rej++ == 0) ? u_rej : 0.5;
+            });
+            CHECK(!vr_rej.all_accepted && vr_rej.accepted_drafts == 0 && vr_rej.emitted_tokens[0] != d);
+        }
+    }
+
+    // 4. Verify verify_unified_chain yields exact 2-token distribution across exact
+    //    deterministic acceptance/residual intervals when bogus q is attached.
+    {
+        UnifiedSpecPlan plan;
+        plan.tokens.push_back(DraftToken{0, DraftSource::Clm, 0.8, 0.05, false, false, 8, true});
+        std::array<VerifyStepData, 2> steps{{
+            {pm, q_zero}, // q_zero[0] == 0.0 would reject 100% if read!
+            {p_bonus, {}},
+        }};
+        // Negative control: treating deterministic draft as sampled with q_zero produces large TVD.
+        {
+            const double a_bad = verify_accept_prob(DraftSource::Clm, 0, pm, q_zero, false);
+            std::vector<double> r_bad;
+            CHECK(verify_residual_dist(DraftSource::Clm, 0, pm, q_zero, r_bad, false));
+            std::array<double, V> p_bad{};
+            p_bad[0] += a_bad;
+            for (size_t v = 0; v < V; ++v) p_bad[v] += (1.0 - a_bad) * r_bad[v];
+            CHECK(tv_distance(pm, p_bad) > 0.20);
+        }
+        // Exact check via verify_unified_chain midpoint evaluation on every exact interval:
+        //   accept interval [0, p_M(0)): bonus drawn from p_bonus
+        //   reject interval [p_M(0), 1): token drawn from exact delta residual
+        std::array<double, V> exact_pos0{};
+        std::vector<double> r0;
+        CHECK(verify_residual_dist(DraftSource::Clm, 0, pm, q_zero, r0, true));
+        // Accept subinterval weight = pm[0]
+        {
+            size_t c = 0;
+            const auto vr = verify_unified_chain(plan, steps, 1.0, [&]() {
+                return (c++ == 0) ? (0.5 * pm[0]) : 0.0;
+            });
+            CHECK(vr.accepted_drafts == 1);
+            exact_pos0[vr.emitted_tokens[0]] += pm[0];
+        }
+        // Reject subinterval: integrate exact CDF steps of residual via verify_unified_chain.
+        double cdf = 0.0;
+        for (size_t v = 0; v < V; ++v) {
+            if (r0[v] <= 0.0) continue;
+            const double u_mid = cdf + 0.5 * r0[v];
+            cdf += r0[v];
+            size_t c = 0;
+            const auto vr = verify_unified_chain(plan, steps, 1.0, [&]() {
+                return (c++ == 0) ? (pm[0] + 0.5 * (1.0 - pm[0])) : u_mid;
+            });
+            CHECK(vr.accepted_drafts == 0 && vr.emitted_tokens[0] == v);
+            exact_pos0[vr.emitted_tokens[0]] += (1.0 - pm[0]) * r0[v];
+        }
+        const double chain_tvd = tv_distance(pm, exact_pos0);
+        max_tvd = std::max(max_tvd, chain_tvd);
+        CHECK(chain_tvd < 1e-15);
+    }
+
+    std::printf("[PASS] test_p1_4_scenario_a_deterministic_with_bogus_q (max exact TVD = %.3e < 1e-15)\n",
+                max_tvd);
+}
+
+// ---------------------------------------------------------------------------
+// Test 7 (P1-4 Scenario B): Sampled draft k* decision MUST be invariant to
+//         sampled token identity and q(sampled_tok) -> exact joint TVD < 1e-15.
+// ---------------------------------------------------------------------------
+void test_p1_4_scenario_b_sampled_draft_p_hat_invariance() {
+    constexpr size_t V = 4;
+    const std::array<double, V> q0{0.85, 0.08, 0.05, 0.02};
+    const std::array<double, V> q1{0.10, 0.70, 0.15, 0.05};
+    const std::array<double, V> p0_target{0.25, 0.30, 0.20, 0.25};
+    auto p1_given_y0 = [](size_t y0) {
+        std::array<double, V> lg{0.2 * double(y0), 0.7 - 0.1 * double(y0), -0.3, 0.4};
+        std::vector<double> out;
+        softmax_with_temperature(lg, 1.15, out);
+        return out;
+    };
+    auto p2_given_y0_y1 = [](size_t y0, size_t y1) {
+        std::array<double, V> lg{0.1 * double(y1), -0.2, 0.5 + 0.1 * double(y0), 0.3};
+        std::vector<double> out;
+        softmax_with_temperature(lg, 1.15, out);
+        return out;
+    };
+
+    // Negative control: show why allowing k* to depend on q(sampled_tok) breaks losslessness!
+    // Under cost={7.98, 1.10, 0.0}, cd=0.20, threshold for k=0->1 is 1.30/7.98 = 0.1629.
+    // q0[0] = 0.85 > 0.1629 (k*=1), while q0[1..3] <= 0.08 < 0.1629 (k*=0 -> resample p0_target).
+    {
+        std::array<double, V> p_biased{};
+        std::vector<double> r;
+        for (uint32_t d0 = 0; d0 < V; ++d0) {
+            const bool include = (q0[d0] > 1.30 / 7.98);
+            if (!include) {
+                for (size_t v = 0; v < V; ++v) p_biased[v] += q0[d0] * p0_target[v];
+            } else {
+                const double a = verify_accept_prob(DraftSource::FastMtp, d0, p0_target, q0, false);
+                p_biased[d0] += q0[d0] * a;
+                if (1.0 - a > 0.0) {
+                    CHECK(verify_residual_dist(DraftSource::FastMtp, d0, p0_target, q0, r, false));
+                    for (size_t v = 0; v < V; ++v) p_biased[v] += q0[d0] * (1.0 - a) * r[v];
+                }
+            }
+        }
+        CHECK(tv_distance(p0_target, p_biased) > 0.03);
+    }
+
+    // 1. High-prior scheduler: adversary supplies token-dependent tc.p_hat = q0[d0] and q1[d1].
+    //    Scheduler MUST ignore tc.p_hat for !is_deterministic and keep p_hat and k* invariant.
+    SchedulerConfig hi_cfg;
+    hi_cfg.cost_model = VerifyCostModel{7.98, 1.10, 0.0};
+    hi_cfg.fast_mtp_prior = {7.0, 3.0}; // 0.70
+    hi_cfg.clm_prior = {6.0, 4.0};      // 0.60
+    UnifiedSpecScheduler hi_sched(hi_cfg);
+
+    std::vector<uint32_t> ctx{1, 2, 3, 4};
+    std::array<std::array<size_t, V>, V> k_star_hi{};
+    for (uint32_t d0 = 0; d0 < V; ++d0) {
+        for (uint32_t d1 = 0; d1 < V; ++d1) {
+            std::vector<TailDraftCandidate> mtp{
+                {d0, q0[d0], -1.0, false},
+                {d1, q1[d1], -1.0, false},
+            };
+            const auto plan = hi_sched.plan_step(ctx, nullptr, {}, {}, mtp);
+            k_star_hi[d0][d1] = plan.tokens.size();
+            CHECK(plan.tokens.size() == 2); // 0.70 and 0.49 both exceed marginal thresholds
+            for (const DraftToken& dt : plan.tokens) {
+                CHECK(!dt.is_deterministic);
+                CHECK_NEAR(dt.p_hat, hi_sched.fast_mtp_posterior().mean(), 1e-15);
+            }
+            CHECK(plan.tokens.size() == k_star_hi[0][0]);
+        }
+    }
+
+    // Also verify sampled Clm ignores token-dependent tc.p_hat!
+    for (uint32_t d0 = 0; d0 < V; ++d0) {
+        std::vector<TailDraftCandidate> clm{{d0, q0[d0], -1.0, false}};
+        const auto plan = hi_sched.plan_step(ctx, nullptr, {}, clm, {});
+        CHECK(plan.tokens.size() == 1);
+        CHECK(!plan.tokens[0].is_deterministic);
+        CHECK_NEAR(plan.tokens[0].p_hat, hi_sched.clm_posterior().mean(), 1e-15);
+    }
+
+    // 2. Low-prior scheduler: adversary supplies tc.p_hat = 0.99 on d0=0 and 0.01 elsewhere.
+    //    Scheduler MUST still enforce pre-sampling prior mean (0.10 < 1.30/7.98) => k* = 0 for all d0!
+    SchedulerConfig lo_cfg;
+    lo_cfg.cost_model = VerifyCostModel{7.98, 1.10, 0.0};
+    lo_cfg.fast_mtp_prior = {1.0, 9.0}; // 0.10
+    UnifiedSpecScheduler lo_sched(lo_cfg);
+    for (uint32_t d0 = 0; d0 < V; ++d0) {
+        const double bogus_p_hat = (d0 == 0) ? 0.99 : 0.01;
+        std::vector<TailDraftCandidate> mtp{{d0, bogus_p_hat, -1.0, false}};
+        const auto plan = lo_sched.plan_step(ctx, nullptr, {}, {}, mtp);
+        CHECK(plan.tokens.empty()); // k* == 0 identically for every sampled d0!
+    }
+
+    // 3. Exact 3-token joint enumeration over (y0, y1, y2) for the invariant k*=2 sampled FastMtp chain!
+    constexpr size_t kJoint = V * V * V;
+    auto jidx = [](size_t a, size_t b, size_t c) { return (a * V + b) * V + c; };
+    std::vector<double> p_exact(kJoint, 0.0);
+    std::vector<double> p_spec(kJoint, 0.0);
+    for (size_t y0 = 0; y0 < V; ++y0) {
+        const auto p1 = p1_given_y0(y0);
+        for (size_t y1 = 0; y1 < V; ++y1) {
+            const auto p2 = p2_given_y0_y1(y0, y1);
+            for (size_t y2 = 0; y2 < V; ++y2) {
+                p_exact[jidx(y0, y1, y2)] = p0_target[y0] * p1[y1] * p2[y2];
+            }
+        }
+    }
+
+    std::vector<double> res0, res1;
+    for (uint32_t d0 = 0; d0 < V; ++d0) {
+        const double a0 = verify_accept_prob(DraftSource::FastMtp, d0, p0_target, q0, false);
+        const auto p1_cur = p1_given_y0(d0);
+        for (uint32_t d1 = 0; d1 < V; ++d1) {
+            CHECK(k_star_hi[d0][d1] == 2); // invariant across every realized (d0, d1)
+            const double w_draft = q0[d0] * q1[d1];
+            const double a1 = verify_accept_prob(DraftSource::FastMtp, d1, p1_cur, q1, false);
+
+            // Both accepted: draw bonus y2 ~ p2(.|d0, d1).
+            const auto p2_acc = p2_given_y0_y1(d0, d1);
+            for (size_t y2 = 0; y2 < V; ++y2) {
+                p_spec[jidx(d0, d1, y2)] += w_draft * a0 * a1 * p2_acc[y2];
+            }
+            // Pos 0 accepted, Pos 1 rejected: draw y1 ~ res1, then y2 ~ p2(.|d0, y1).
+            if (1.0 - a1 > 0.0) {
+                CHECK(verify_residual_dist(DraftSource::FastMtp, d1, p1_cur, q1, res1, false));
+                for (size_t y1 = 0; y1 < V; ++y1) {
+                    if (res1[y1] <= 0.0) continue;
+                    const auto p2_r1 = p2_given_y0_y1(d0, y1);
+                    for (size_t y2 = 0; y2 < V; ++y2) {
+                        p_spec[jidx(d0, y1, y2)] += w_draft * a0 * (1.0 - a1) * res1[y1] * p2_r1[y2];
+                    }
+                }
+            }
+        }
+        // Pos 0 rejected: draw y0 ~ res0, then exact continuation (y1, y2).
+        if (1.0 - a0 > 0.0) {
+            CHECK(verify_residual_dist(DraftSource::FastMtp, d0, p0_target, q0, res0, false));
+            for (size_t y0 = 0; y0 < V; ++y0) {
+                if (res0[y0] <= 0.0) continue;
+                const auto p1_r0 = p1_given_y0(y0);
+                for (size_t y1 = 0; y1 < V; ++y1) {
+                    const auto p2_r0 = p2_given_y0_y1(y0, y1);
+                    for (size_t y2 = 0; y2 < V; ++y2) {
+                        p_spec[jidx(y0, y1, y2)] += q0[d0] * (1.0 - a0) * res0[y0] * p1_r0[y1] * p2_r0[y2];
+                    }
+                }
+            }
+        }
+    }
+    const double joint_tvd = tv_distance(p_exact, p_spec);
+    CHECK(joint_tvd < 1e-15);
+
+    std::printf("[PASS] test_p1_4_scenario_b_sampled_draft_p_hat_invariance (exact joint TVD = %.3e < 1e-15)\n",
+                joint_tvd);
+}
+
+// ---------------------------------------------------------------------------
+// Test 8 (P2-8): Compaction preserves newest match under >16 collisions &
+//         stale postings strictly count toward the 16-probe O(1) bound.
+// ---------------------------------------------------------------------------
+void test_p2_8_compaction_recency_and_probe_bound() {
+    // Part A: 20 colliding buffers share the same 4-gram {10, 20, 30, 40}.
+    // Compaction (1st/odd, 2nd/even, 3rd/odd) MUST preserve newest match (buf_id == 20).
+    {
+        FileBufConfig cfg;
+        cfg.max_candidates_per_bucket = 16;
+        cfg.initial_hash_buckets = 4096; // avoid grow compaction while inserting 20 short + 1 dummy buffer
+        FileBufferDrafter drafter(cfg);
+
+        for (uint32_t b = 1; b <= 20; ++b) {
+            std::vector<uint32_t> toks{10, 20, 30, 40, 1000u + b, 2000u + b, 3000u + b};
+            drafter.add_buffer(b, toks);
+        }
+        const std::vector<uint32_t> query{10, 20, 30, 40};
+        auto p0 = drafter.propose(query, 3);
+        CHECK(p0.mode == FileBufMatchMode::HashFallback);
+        CHECK(p0.buf_id == 20 && p0.tokens.size() == 3 && p0.tokens[0] == 1020u);
+        drafter.reset_cursor();
+        CHECK(drafter.stats().stale_compactions == 0);
+
+        std::vector<uint32_t> dummy(1200);
+        for (uint32_t comp = 1; comp <= 3; ++comp) {
+            for (size_t i = 0; i < dummy.size(); ++i) {
+                dummy[i] = 100000u + comp * 10000u + static_cast<uint32_t>(i);
+            }
+            drafter.add_buffer(999, dummy);
+            CHECK(drafter.remove_buffer(999));
+            CHECK(drafter.stats().stale_compactions == comp);
+            drafter.reset_cursor();
+
+            auto p = drafter.propose(query, 3);
+            CHECK(p.mode == FileBufMatchMode::HashFallback);
+            CHECK(p.buf_id == 20 && p.tokens.size() == 3 && p.tokens[0] == 1020u);
+            drafter.reset_cursor();
+        }
+    }
+
+    // Part B: Stale entries MUST count toward the 16-probe limit (strict O(1) worst-case).
+    {
+        FileBufConfig cfg;
+        cfg.max_candidates_per_bucket = 16;
+        cfg.initial_hash_buckets = 4096; // avoid grow compaction when inserting anchor buffer
+        FileBufferDrafter drafter(cfg);
+
+        // Live target posting for {10, 20, 30, 40}.
+        std::vector<uint32_t> live{10, 20, 30, 40, 111, 222, 333};
+        drafter.add_buffer(1, live);
+
+        // Anchor buffer with 1000 unrelated tokens keeps live_postings_ high enough
+        // that stale overwrites of buffer 2 do NOT trigger compaction.
+        std::vector<uint32_t> anchor(1000);
+        for (size_t i = 0; i < anchor.size(); ++i) anchor[i] = 50000u + static_cast<uint32_t>(i);
+        drafter.add_buffer(3, anchor);
+
+        // Prepend 15 stale postings to the exact same bucket: live buffer 1 sits at depth 16.
+        std::vector<uint32_t> stale_toks{10, 20, 30, 40, 999};
+        for (int i = 0; i < 15; ++i) {
+            drafter.add_buffer(2, stale_toks);
+        }
+        CHECK(drafter.remove_buffer(2));
+        CHECK(drafter.stats().stale_compactions == 0);
+
+        const std::vector<uint32_t> query{10, 20, 30, 40};
+        auto p_within = drafter.propose(query, 3);
+        CHECK(p_within.mode == FileBufMatchMode::HashFallback);
+        CHECK(p_within.buf_id == 1 && p_within.tokens[0] == 111u);
+        drafter.reset_cursor();
+
+        // Add and remove buffer 2 once more -> 16 stale postings ahead of buffer 1 (depth 17 > 16).
+        drafter.add_buffer(2, stale_toks);
+        CHECK(drafter.remove_buffer(2));
+        CHECK(drafter.stats().stale_compactions == 0);
+
+        auto p_bounded = drafter.propose(query, 3);
+        CHECK(p_bounded.mode == FileBufMatchMode::None);
+        CHECK(p_bounded.tokens.empty());
+    }
+
+    std::printf("[PASS] test_p2_8_compaction_recency_and_probe_bound\n");
+}
+
+// ---------------------------------------------------------------------------
+// Test 9 (P2-9): stopped_by_eos_or_budget=true treats position accepted_count
+//         as right-censored (+0 rejections to BetaPosterior).
+// ---------------------------------------------------------------------------
+void test_p2_9_censored_eos_or_budget() {
+    FileBufferDrafter drafter;
+    std::vector<uint32_t> file(32);
+    for (uint32_t i = 0; i < file.size(); ++i) file[i] = 100u + i;
+    drafter.add_buffer(7, file);
+
+    SchedulerConfig scfg;
+    scfg.k_max = 16;
+    scfg.cost_model = VerifyCostModel{7.98, 1.10, 0.0};
+    scfg.clm_prior = {6.0, 4.0};
+    scfg.fast_mtp_prior = {7.0, 3.0};
+    UnifiedSpecScheduler sched(scfg);
+
+    std::vector<uint32_t> ctx{100, 101, 102, 103};
+    std::vector<FsmCandidate> fsm{{104, 1}};
+    std::vector<TailDraftCandidate> clm{{500, 0.70, -1.0, true}};
+    std::vector<TailDraftCandidate> mtp{{600, 0.70, -1.0, false}};
+
+    const auto plan = sched.plan_step(ctx, &drafter, fsm, clm, mtp);
+    CHECK(plan.fsm_count == 1 && plan.file_buf_count >= 4);
+
+    auto snapshot_fb = [&]() {
+        std::array<BetaPosterior, 8> snap{};
+        for (size_t ml = 1; ml <= 8; ++ml) snap[ml - 1] = sched.file_buf_posterior(ml);
+        return snap;
+    };
+
+    // Case 1: stopped_by_eos_or_budget=true at FileBuffer position (acc=2: FSM[0], FB[1] accepted; FB[2] stopped).
+    {
+        const auto fb_before = snapshot_fb();
+        const auto clm_before = sched.clm_posterior();
+        const auto mtp_before = sched.fast_mtp_posterior();
+        sched.record_feedback(plan, 2, &drafter, std::nullopt, /*stopped_by_eos_or_budget=*/true);
+        const auto fb_after = snapshot_fb();
+        double da = 0.0, db = 0.0;
+        for (size_t b = 0; b < 8; ++b) {
+            da += fb_after[b].alpha - fb_before[b].alpha;
+            db += fb_after[b].beta - fb_before[b].beta;
+        }
+        CHECK_NEAR(da, 1.0, 1e-15);
+        CHECK_NEAR(db, 0.0, 1e-15);
+        CHECK_NEAR(sched.clm_posterior().beta - clm_before.beta, 0.0, 1e-15);
+        CHECK_NEAR(sched.fast_mtp_posterior().beta - mtp_before.beta, 0.0, 1e-15);
+    }
+
+    // Case 2: stopped_by_eos_or_budget=true at Clm and FastMtp positions -> +0 rejections!
+    {
+        UnifiedSpecScheduler s2(scfg);
+        std::vector<uint32_t> miss_ctx{9001, 9002, 9003, 9004};
+        const auto p2 = s2.plan_step(miss_ctx, &drafter, {}, clm, mtp);
+        CHECK(p2.clm_count == 1 && p2.fast_mtp_count == 1);
+
+        // Stop at acc=0 (Clm position).
+        const auto c0 = s2.clm_posterior();
+        const auto m0 = s2.fast_mtp_posterior();
+        s2.record_feedback(p2, 0, nullptr, std::nullopt, /*stopped_by_eos_or_budget=*/true);
+        CHECK_NEAR(s2.clm_posterior().alpha - c0.alpha, 0.0, 1e-15);
+        CHECK_NEAR(s2.clm_posterior().beta - c0.beta, 0.0, 1e-15);
+        CHECK_NEAR(s2.fast_mtp_posterior().alpha - m0.alpha, 0.0, 1e-15);
+        CHECK_NEAR(s2.fast_mtp_posterior().beta - m0.beta, 0.0, 1e-15);
+
+        // Stop at acc=1 (Clm accepted, FastMtp censored by EOS/budget).
+        const auto c1 = s2.clm_posterior();
+        const auto m1 = s2.fast_mtp_posterior();
+        s2.record_feedback(p2, 1, nullptr, std::nullopt, /*stopped_by_eos_or_budget=*/true);
+        CHECK_NEAR(s2.clm_posterior().alpha - c1.alpha, 1.0, 1e-15);
+        CHECK_NEAR(s2.clm_posterior().beta - c1.beta, 0.0, 1e-15);
+        CHECK_NEAR(s2.fast_mtp_posterior().alpha - m1.alpha, 0.0, 1e-15);
+        CHECK_NEAR(s2.fast_mtp_posterior().beta - m1.beta, 0.0, 1e-15);
+
+        // Stop at acc=2 (all accepted, stopped at EOS/budget).
+        const auto c2 = s2.clm_posterior();
+        const auto m2 = s2.fast_mtp_posterior();
+        s2.record_feedback(p2, 2, nullptr, std::nullopt, /*stopped_by_eos_or_budget=*/true);
+        CHECK_NEAR(s2.clm_posterior().alpha - c2.alpha, 1.0, 1e-15);
+        CHECK_NEAR(s2.clm_posterior().beta - c2.beta, 0.0, 1e-15);
+        CHECK_NEAR(s2.fast_mtp_posterior().alpha - m2.alpha, 1.0, 1e-15);
+        CHECK_NEAR(s2.fast_mtp_posterior().beta - m2.beta, 0.0, 1e-15);
+
+        // Contrast: stopped_by_eos_or_budget=false at acc=1 records +1 rejection on FastMtp!
+        const auto c3 = s2.clm_posterior();
+        const auto m3 = s2.fast_mtp_posterior();
+        s2.record_feedback(p2, 1, nullptr, std::nullopt, /*stopped_by_eos_or_budget=*/false);
+        CHECK_NEAR(s2.clm_posterior().alpha - c3.alpha, 1.0, 1e-15);
+        CHECK_NEAR(s2.fast_mtp_posterior().beta - m3.beta, 1.0, 1e-15);
+    }
+
+    std::printf("[PASS] test_p2_9_censored_eos_or_budget\n");
+}
+
 } // namespace
 
 int main() {
@@ -860,6 +1355,10 @@ int main() {
     test_dinkelbach_optimal_k_2000_configs();
     test_scheduler_staging_gaad_and_censoring();
     test_exact_distributional_losslessness();
+    test_p1_4_scenario_a_deterministic_with_bogus_q();
+    test_p1_4_scenario_b_sampled_draft_p_hat_invariance();
+    test_p2_8_compaction_recency_and_probe_bound();
+    test_p2_9_censored_eos_or_budget();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED with %d failure(s)\n", g_failures);

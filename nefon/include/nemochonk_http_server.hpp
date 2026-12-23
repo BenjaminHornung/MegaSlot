@@ -1598,7 +1598,7 @@ inline const char* default_persistent_continuous_cue() noexcept {
 }
 
 inline const char* default_persistent_tool_verify_cue() noexcept {
-    return "\nWait — before finalizing, strictly verify every number, contradiction, and requirement against all evidence. If any gap, discrepancy, or unverified claim remains, call the appropriate tool or re-check carefully; ONLY once 100% verified emit [VERIFIED] and give the final answer.\n";
+    return "\nWait — before finalizing, strictly verify every number, contradiction, and requirement against all evidence. If any gap, discrepancy, or unverified claim remains, close your reasoning first and call the appropriate tool, or re-check carefully; ONLY once 100% verified emit [VERIFIED] and give the final answer.\n";
 }
 
 inline std::string select_persistent_verify_cue(
@@ -2238,20 +2238,45 @@ inline int resolve_persistent_max_nudges_from_env() noexcept {
     return any ? v : PersistentVerifyController::kDefaultMaxContinuousNudges;
 }
 
-inline int resolve_persistent_tool_nudges_from_json(const nlohmann::json& body) noexcept {
-    if (!body.is_object()) return PersistentVerifyController::kDefaultMaxToolNudges;
+inline bool parse_persistent_tool_nudges_from_json(
+    const nlohmann::json& body,
+    int& out_val,
+    std::string& out_err)
+{
+    out_err.clear();
+    out_val = PersistentVerifyController::kDefaultMaxToolNudges;
+    if (!body.is_object()) return true;
     auto it = body.find("persistent_tool_nudges");
-    if (it == body.end() || !it->is_number_integer()) {
-        return PersistentVerifyController::kDefaultMaxToolNudges;
-    }
+    if (it == body.end() || it->is_null()) return true;
     if (it->is_number_unsigned()) {
         const uint64_t u = it->get<uint64_t>();
-        return static_cast<int>(std::min<uint64_t>(
+        out_val = static_cast<int>(std::min<uint64_t>(
             u, static_cast<uint64_t>(PersistentVerifyController::kMaxToolNudgesCap)));
+        return true;
     }
-    const int64_t v = it->get<int64_t>();
-    return static_cast<int>(std::clamp<int64_t>(
-        v, 0, PersistentVerifyController::kMaxToolNudgesCap));
+    if (it->is_number_integer()) {
+        const int64_t v = it->get<int64_t>();
+        out_val = static_cast<int>(std::clamp<int64_t>(
+            v, 0, PersistentVerifyController::kMaxToolNudgesCap));
+        return true;
+    }
+    if (it->is_number_float()) {
+        const double d = it->get<double>();
+        if (!std::isfinite(d) || std::trunc(d) != d) {
+            out_err = "persistent_tool_nudges must be an integer (or null) in [0, 8]";
+            return false;
+        }
+        if (d <= 0.0) {
+            out_val = 0;
+        } else if (d >= static_cast<double>(PersistentVerifyController::kMaxToolNudgesCap)) {
+            out_val = PersistentVerifyController::kMaxToolNudgesCap;
+        } else {
+            out_val = static_cast<int>(d);
+        }
+        return true;
+    }
+    out_err = "persistent_tool_nudges must be an integer (or null) in [0, 8]";
+    return false;
 }
 
 struct NemoChonkGenParams {

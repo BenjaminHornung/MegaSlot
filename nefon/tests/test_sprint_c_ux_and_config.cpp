@@ -1323,21 +1323,66 @@ static void test_persistent_loop_and_close_think_guards() {
         check(PersistentVerifyController::kMaxToolNudgesCap == 8,
               "PersistCapTools: kMaxToolNudgesCap == 8");
 
-        // JSON parsing & clamping for persistent_tool_nudges
-        check(resolve_persistent_tool_nudges_from_json(nlohmann::json::object()) == 3,
+        // JSON parsing, clamping, and strict validation for persistent_tool_nudges
+        int ptn_val = -1;
+        std::string ptn_err;
+        check(parse_persistent_tool_nudges_from_json(nlohmann::json::object(), ptn_val, ptn_err) &&
+                  ptn_val == 3 && ptn_err.empty(),
               "PersistToolNudgesJson: omitted defaults to 3");
-        check(resolve_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 0}}) == 0,
+        check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", nullptr}}, ptn_val, ptn_err) &&
+                  ptn_val == 3 && ptn_err.empty(),
+              "PersistToolNudgesJson: null defaults to 3");
+        check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 0}}, ptn_val, ptn_err) &&
+                  ptn_val == 0 && ptn_err.empty(),
               "PersistToolNudgesJson: explicit 0 disables tool-schema nudges");
-        check(resolve_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 5}}) == 5,
+        check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 5}}, ptn_val, ptn_err) &&
+                  ptn_val == 5 && ptn_err.empty(),
               "PersistToolNudgesJson: valid value 5 preserved");
-        check(resolve_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 99}}) == 8,
+        check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 99}}, ptn_val, ptn_err) &&
+                  ptn_val == 8 && ptn_err.empty(),
               "PersistToolNudgesJson: oversized value clamped to 8");
-        check(resolve_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", -2}}) == 0,
+        check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", -2}}, ptn_val, ptn_err) &&
+                  ptn_val == 0 && ptn_err.empty(),
               "PersistToolNudgesJson: negative value clamped to 0");
-        check(resolve_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", uint64_t{4294967296ULL}}}) == 8,
+        check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", uint64_t{4294967296ULL}}}, ptn_val, ptn_err) &&
+                  ptn_val == 8 && ptn_err.empty(),
               "PersistToolNudgesJson: huge unsigned value clamped to 8 without wrap");
-        check(resolve_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", "bad"}}) == 3,
-              "PersistToolNudgesJson: non-integer falls back to 3");
+        check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 0.0}}, ptn_val, ptn_err) &&
+                  ptn_val == 0 && ptn_err.empty(),
+              "PersistToolNudgesJson: 0.0 accepted as valid opt-out 0");
+        check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 3.0}}, ptn_val, ptn_err) &&
+                  ptn_val == 3 && ptn_err.empty(),
+              "PersistToolNudgesJson: integral float 3.0 accepted as 3");
+        check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 99.0}}, ptn_val, ptn_err) &&
+                  ptn_val == 8 && ptn_err.empty(),
+              "PersistToolNudgesJson: integral float 99.0 clamped to 8");
+        check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", -2.0}}, ptn_val, ptn_err) &&
+                  ptn_val == 0 && ptn_err.empty(),
+              "PersistToolNudgesJson: integral float -2.0 clamped to 0");
+        check(!parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 1.5}}, ptn_val, ptn_err) &&
+                  !ptn_err.empty(),
+              "PersistToolNudgesJson: fractional float 1.5 rejected with error");
+        check(!parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", "0"}}, ptn_val, ptn_err) &&
+                  !ptn_err.empty(),
+              "PersistToolNudgesJson: string \"0\" rejected with error");
+        check(!parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", "bad"}}, ptn_val, ptn_err) &&
+                  !ptn_err.empty(),
+              "PersistToolNudgesJson: string \"bad\" rejected with error");
+        check(!parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", true}}, ptn_val, ptn_err) &&
+                  !ptn_err.empty(),
+              "PersistToolNudgesJson: bool true rejected with error");
+        check(!parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", nlohmann::json::array()}}, ptn_val, ptn_err) &&
+                  !ptn_err.empty(),
+              "PersistToolNudgesJson: array rejected with error");
+        check(!parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", nlohmann::json::object()}}, ptn_val, ptn_err) &&
+                  !ptn_err.empty(),
+              "PersistToolNudgesJson: object rejected with error");
+        check(!parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", std::numeric_limits<double>::quiet_NaN()}}, ptn_val, ptn_err) &&
+                  !ptn_err.empty(),
+              "PersistToolNudgesJson: NaN float rejected with error");
+        check(!parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", std::numeric_limits<double>::infinity()}}, ptn_val, ptn_err) &&
+                  !ptn_err.empty(),
+              "PersistToolNudgesJson: Inf float rejected with error");
 
         // Cue selection: tool-aware when has_active_tools==true, existing cues when false, custom wins.
         const std::string tool_cue = select_persistent_verify_cue(true, true, "");
@@ -1347,6 +1392,7 @@ static void test_persistent_loop_and_close_think_guards() {
         const std::string custom_cue = select_persistent_verify_cue(true, true, "custom cue");
         check(tool_cue == default_persistent_tool_verify_cue() &&
                   tool_cue_fixed == default_persistent_tool_verify_cue() &&
+                  tool_cue.find("close your reasoning first") != std::string::npos &&
                   tool_cue.find("call the appropriate tool") != std::string::npos &&
                   tool_cue.find("[VERIFIED]") != std::string::npos,
               "PersistToolCue: has_active_tools uses tool-aware verification cue");

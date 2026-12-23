@@ -21,6 +21,17 @@ namespace page_balsa64 {
 
 namespace {
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__device__ unsigned long long g_pb64_stage2_launches_dev = 0ULL;
+#endif
+
+__device__ __forceinline__ uint32_t pb64_f32_to_sortable_u32(float f) noexcept {
+    uint32_t u = pb64_f32_to_u32(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0u;
+    if (u == 0x80000000u) u = 0u;
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
 // ----------------------------------------------------------------------------
 // Scalar-L0 Predicated Early Exit (CTA-uniform)
 // ----------------------------------------------------------------------------
@@ -560,22 +571,30 @@ void page_balsa64_prune_decode_kernel(
 
     const int step = static_cast<int>(gridDim.x) * 8;
     const float h_err_factor = head_sum_err_factor(kHeads);
+    const int tail_start_page = (eff_past > 0) ? (eff_past >> 6) : 0;
 
     for (int p = static_cast<int>(blockIdx.x) * 8 + warp; p < num_pages; p += step) {
-        const PageBalsa64Entry& entry = pages[p];
-        float c0, c1, c2, c3, r_p, c_norm_up, max_k_norm;
-        bool is_vaulted = false;
-        int count = 0;
-        const bool valid_ball = pb64_load_and_check_page_w32(
-            entry, lane, c0, c1, c2, c3, r_p, c_norm_up, max_k_norm, is_vaulted, count);
-
-        const int p_first_tok = p * kPageSize;
+        const bool mutable_tail = (p >= tail_start_page);
         int survive = 0;
 
-        if (!valid_ball) {
-            // Empty page (count == 0 && !vaulted) never survives; vaulted page ALWAYS survives.
-            survive = is_vaulted ? 1 : 0;
+        if (mutable_tail) {
+            // P0 guarantee: pages this step may have written or appended into MUST survive
+            // regardless of stale/empty page metadata or warm-start threshold.
+            survive = 1;
         } else {
+            const PageBalsa64Entry& entry = pages[p];
+            float c0, c1, c2, c3, r_p, c_norm_up, max_k_norm;
+            bool is_vaulted = false;
+            int count = 0;
+            const bool valid_ball = pb64_load_and_check_page_w32(
+                entry, lane, c0, c1, c2, c3, r_p, c_norm_up, max_k_norm, is_vaulted, count);
+
+            const int p_first_tok = p * kPageSize;
+
+            if (!valid_ball) {
+                // Empty page (count == 0 && !vaulted) never survives; vaulted page ALWAYS survives.
+                survive = is_vaulted ? 1 : 0;
+            } else {
             for (int m = 0; m < M; ++m) {
                 const int seq_len_m = eff_past + m + 1;
                 if (p_first_tok >= seq_len_m) continue; // not causally visible to row m
@@ -708,7 +727,7 @@ void page_balsa64_prune_decode_kernel(
                                     if (!pb64_is_finite(z_eff) || !pb64_is_finite(z_abs)) continue;
                                     const float e_rad = pb64_f32_next_up_nonneg(pb64_fmul_rn(s_jnorm[m][j], r_p));
                                     const float e_dot = pb64_f32_next_up_nonneg(pb64_fma_rn(
-                                        kDotFpErrFactor128, pb64_fmul_rn(s_jabs[m][j], c_norm_up),
+                                        kDotFpErrFactor128, pb64_fmul_rn(s_jabs[m][j], max_k_norm),
                                         pb64_fmul_rn(pb64_fmax(1.0f, s_jcsum[m][j]), kSubFloor256)));
                                     const float e_comb = pb64_f32_next_up_nonneg(pb64_fmul_rn(h_err_factor, z_abs));
                                     const float e_tot = pb64_f32_next_up_nonneg(pb64_fadd_rn(e_dot, e_comb));
@@ -734,6 +753,7 @@ void page_balsa64_prune_decode_kernel(
                     survive = 1;
                     break;
                 }
+            }
             }
         }
 
@@ -975,6 +995,11 @@ void pb64_score_active_pages_h4_kernel(
     const int32_t* __restrict__ d_early_stop)
 {
     if (pb64_early_stopped(d_early_stop)) return;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        atomicAdd(&g_pb64_stage2_launches_dev, 1ULL);
+    }
+#endif
     if (M <= 0 || M > kMaxVerifyM || score_stride == 0u) return;
 
     const int eff_past = (d_pos != nullptr) ? *d_pos : host_past_len;
@@ -1080,6 +1105,11 @@ void pb64_score_active_pages_general_kernel(
     const int32_t* __restrict__ d_early_stop)
 {
     if (pb64_early_stopped(d_early_stop)) return;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        atomicAdd(&g_pb64_stage2_launches_dev, 1ULL);
+    }
+#endif
     if (M <= 0 || idx_h <= 0 || score_stride == 0u) return;
 
     const int eff_past = (d_pos != nullptr) ? *d_pos : host_past_len;
@@ -1137,6 +1167,453 @@ void pb64_score_active_pages_general_kernel(
                 d_scores_out[static_cast<size_t>(m) * score_stride + static_cast<size_t>(t)] = total;
             }
         }
+    }
+}
+
+// ============================================================================
+// Kernel 5: pb64_seed_warm_tau_from_prev_topk_kernel (Cross-Layer Warm-Start)
+// ----------------------------------------------------------------------------
+// Zero-sort O(K) min reduction over layer l-1's top-K indices with 4096-entry
+// LDS uniqueness verification, causal bounds check, finiteness guard, and
+// downward Higham guard kWarmStartRelGuard. 100% HIP-graph-safe (d_past_len).
+// ============================================================================
+
+template <int FMT_INT>
+__global__ __launch_bounds__(256)
+void pb64_seed_warm_tau_from_prev_topk_kernel(
+    const float* __restrict__ d_q,
+    const float* __restrict__ d_w_scaled,
+    const uint8_t* __restrict__ d_idx_k_cache,
+    const int32_t* __restrict__ d_prev_topk_idx,
+    const int32_t* __restrict__ d_prev_counts,
+    int host_past_len,
+    const int32_t* __restrict__ d_past_len,
+    int M,
+    int topk,
+    int n_heads,
+    float* __restrict__ d_warm_tau_out,
+    int32_t* __restrict__ d_tau_active_out,
+    const int32_t* __restrict__ d_early_stop)
+{
+    if (pb64_early_stopped(d_early_stop)) return;
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = lane << 2;
+    const float neg_max = pb64_neg_flt_max();
+
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : host_past_len;
+    const int seq_len_m = eff_past + m + 1;
+    const int prev_cnt = (d_prev_counts != nullptr) ? d_prev_counts[m] : 0;
+
+    if (d_q == nullptr || d_w_scaled == nullptr || d_idx_k_cache == nullptr ||
+        d_prev_topk_idx == nullptr || d_prev_counts == nullptr ||
+        topk <= 0 || topk > kDefaultTopK || n_heads != kHeads ||
+        seq_len_m <= topk || prev_cnt < topk) {
+        if (tid == 0) {
+            d_warm_tau_out[m] = neg_max;
+            d_tau_active_out[m] = 0;
+        }
+        return;
+    }
+
+    constexpr int kSeenCap = 4096;
+    __shared__ int32_t s_seen[kSeenCap];
+    __shared__ float   s_q[kHeads][kHeadDim];
+    __shared__ float   s_w[kHeads];
+    __shared__ float   s_wmin[8];
+    __shared__ float   s_wmaxabs[8];
+    __shared__ int32_t s_bad[8];
+    __shared__ int32_t s_any_bad;
+
+    for (int i = tid; i < kSeenCap; i += kBlockThreads) {
+        s_seen[i] = -1;
+    }
+    const float* qm = d_q + static_cast<size_t>(m) * static_cast<size_t>(kHeads) * kHeadDim;
+    const float* wm = d_w_scaled + static_cast<size_t>(m) * static_cast<size_t>(kHeads);
+    int load_bad = 0;
+    for (int i = tid; i < kHeads * kHeadDim; i += kBlockThreads) {
+        const float qv = qm[i];
+        s_q[i >> 7][i & 127] = qv;
+        if (!pb64_is_finite(qv)) load_bad = 1;
+    }
+    if (tid < kHeads) {
+        const float wv = wm[tid];
+        s_w[tid] = wv;
+        if (!pb64_is_finite(wv)) load_bad = 1;
+    }
+    if (tid < 8) {
+        s_bad[tid] = 0;
+    }
+    if (tid == 0) {
+        s_any_bad = 0;
+    }
+    __syncthreads();
+
+    // Phase 1: bounds + uniqueness verification across all topk candidate IDs.
+    const int32_t* prev_row = d_prev_topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk);
+    int t_bad = load_bad;
+    for (int i = tid; i < topk; i += kBlockThreads) {
+        const int32_t cid = prev_row[i];
+        if (cid < 0 || cid >= seq_len_m) {
+            t_bad = 1;
+            break;
+        }
+        uint32_t slot = (static_cast<uint32_t>(cid) * 2654435761u) & static_cast<uint32_t>(kSeenCap - 1);
+        bool placed = false;
+        for (int probe = 0; probe < kSeenCap; ++probe) {
+            const int32_t old = atomicCAS(&s_seen[slot], -1, cid);
+            if (old == -1) {
+                placed = true;
+                break;
+            }
+            if (old == cid) {
+                t_bad = 1; // duplicate index
+                break;
+            }
+            slot = (slot + 1u) & static_cast<uint32_t>(kSeenCap - 1);
+        }
+        if (!placed) {
+            t_bad = 1;
+            break;
+        }
+    }
+    if (pb64_ballot_w32(t_bad) != 0u && lane == 0) {
+        s_bad[warp] = 1;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int any_b = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) any_b |= s_bad[w];
+        s_any_bad = any_b;
+    }
+    __syncthreads();
+
+    if (s_any_bad != 0) {
+        if (tid == 0) {
+            d_warm_tau_out[m] = neg_max;
+            d_tau_active_out[m] = 0;
+        }
+        return;
+    }
+
+    // Phase 2: Wave32 exact rescore + O(K) min reduction (zero sorting needed).
+    constexpr KeyFormat FMT = static_cast<KeyFormat>(FMT_INT);
+    constexpr size_t ROW_BYTES =
+        (FMT_INT == static_cast<int>(KeyFormat::kF32)) ? kKeyRowBytesF32 :
+        ((FMT_INT == static_cast<int>(KeyFormat::kFp8E4M3Fn)) ? kKeyRowBytesFp8 : kKeyRowBytesInt4);
+
+    float w_min = pb64_pos_inf();
+    float w_maxabs = 0.0f;
+    int warp_bad = 0;
+    const float q00 = s_q[0][d0 + 0], q01 = s_q[0][d0 + 1], q02 = s_q[0][d0 + 2], q03 = s_q[0][d0 + 3];
+    const float q10 = s_q[1][d0 + 0], q11 = s_q[1][d0 + 1], q12 = s_q[1][d0 + 2], q13 = s_q[1][d0 + 3];
+    const float q20 = s_q[2][d0 + 0], q21 = s_q[2][d0 + 1], q22 = s_q[2][d0 + 2], q23 = s_q[2][d0 + 3];
+    const float q30 = s_q[3][d0 + 0], q31 = s_q[3][d0 + 1], q32 = s_q[3][d0 + 2], q33 = s_q[3][d0 + 3];
+    const float w0 = s_w[0], w1 = s_w[1], w2 = s_w[2], w3 = s_w[3];
+
+    for (int i = warp; i < topk; i += 8) {
+        const int32_t cid = prev_row[i];
+        const uint8_t* row = d_idx_k_cache + static_cast<size_t>(cid) * ROW_BYTES;
+        float k0, k1, k2, k3;
+        pb64_load_key4(row, FMT, lane, k0, k1, k2, k3);
+        const bool bad_k = !pb64_is_finite(k0) || !pb64_is_finite(k1) ||
+                           !pb64_is_finite(k2) || !pb64_is_finite(k3);
+        if (pb64_ballot_w32(bad_k ? 1 : 0) != 0u) {
+            warp_bad = 1;
+            break;
+        }
+        float z0 = pb64_fma_rn(q00, k0, pb64_fma_rn(q01, k1, pb64_fma_rn(q02, k2, pb64_fmul_rn(q03, k3))));
+        float z1 = pb64_fma_rn(q10, k0, pb64_fma_rn(q11, k1, pb64_fma_rn(q12, k2, pb64_fmul_rn(q13, k3))));
+        float z2 = pb64_fma_rn(q20, k0, pb64_fma_rn(q21, k1, pb64_fma_rn(q22, k2, pb64_fmul_rn(q23, k3))));
+        float z3 = pb64_fma_rn(q30, k0, pb64_fma_rn(q31, k1, pb64_fma_rn(q32, k2, pb64_fmul_rn(q33, k3))));
+        z0 = pb64_allreduce_sum_w32(z0);
+        z1 = pb64_allreduce_sum_w32(z1);
+        z2 = pb64_allreduce_sum_w32(z2);
+        z3 = pb64_allreduce_sum_w32(z3);
+        if (lane == 0) {
+            float total = 0.0f;
+            total = pb64_fma_rn(w0, pb64_fmax(0.0f, z0), total);
+            total = pb64_fma_rn(w1, pb64_fmax(0.0f, z1), total);
+            total = pb64_fma_rn(w2, pb64_fmax(0.0f, z2), total);
+            total = pb64_fma_rn(w3, pb64_fmax(0.0f, z3), total);
+            if (!pb64_is_finite(total)) {
+                warp_bad = 1;
+            } else {
+                if (total < w_min) w_min = total;
+                const float at = pb64_abs_f32(total);
+                if (at > w_maxabs) w_maxabs = at;
+            }
+        }
+    }
+    if (lane == 0) {
+        s_wmin[warp] = w_min;
+        s_wmaxabs[warp] = w_maxabs;
+        s_bad[warp] = warp_bad;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int any_b = 0;
+        float min_s = pb64_pos_inf();
+        float max_abs_s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            any_b |= s_bad[w];
+            if (s_wmin[w] < min_s) min_s = s_wmin[w];
+            if (s_wmaxabs[w] > max_abs_s) max_abs_s = s_wmaxabs[w];
+        }
+        if (any_b != 0 || !pb64_is_finite(min_s)) {
+            d_warm_tau_out[m] = neg_max;
+            d_tau_active_out[m] = 0;
+        } else {
+            const float guard = pb64_f32_next_up_nonneg(
+                pb64_fadd_rn(pb64_fmul_rn(kWarmStartRelGuard, max_abs_s), kSubFloor256));
+            const float tau_init = pb64_f32_next_down(pb64_fsub_rn(min_s, guard));
+            if (pb64_is_finite(tau_init) && tau_init > neg_max) {
+                d_warm_tau_out[m] = tau_init;
+                d_tau_active_out[m] = 1;
+            } else {
+                d_warm_tau_out[m] = neg_max;
+                d_tau_active_out[m] = 0;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 6: pb64_exact_radix_topk_dpos_kernel
+// ----------------------------------------------------------------------------
+// HIP-graph-safe exact radix Top-K consumer for Stage-2 Page-BALSA-64 scores
+// (zero host sync, Wave32-safe, deterministic ascending-index tie-breaking
+// matching dsa_idx_exact_radix_topk_kernel bit-for-bit).
+// ============================================================================
+
+__global__ __launch_bounds__(256)
+void pb64_exact_radix_topk_dpos_kernel(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ topk_idx,
+    int32_t* __restrict__ topk_counts,
+    int past_len,
+    int M,
+    int topk,
+    size_t score_stride,
+    const int32_t* __restrict__ d_past_len)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int raw_seq_len = eff_past + m + 1;
+    const int seq_len = (raw_seq_len <= 0)
+        ? 0
+        : ((static_cast<size_t>(raw_seq_len) > score_stride)
+               ? static_cast<int>(score_stride)
+               : raw_seq_len);
+
+    if (topk <= 0) {
+        if (tid == 0) topk_counts[m] = 0;
+        return;
+    }
+    if (seq_len <= topk) {
+        if (tid == 0) topk_counts[m] = seq_len;
+        return;
+    }
+
+    constexpr int kBins11  = 2048;
+    constexpr int kMaxCand = 1024;
+
+    const float* sc = scores + static_cast<size_t>(m) * score_stride;
+    int32_t* out_idx = topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk);
+
+    __shared__ uint32_t s_hist[kBins11];
+    __shared__ uint32_t s_cand_k[kMaxCand];
+    __shared__ int32_t  s_cand_j[kMaxCand];
+    __shared__ int s_rem_k;
+    __shared__ int s_out_cnt;
+    __shared__ int s_cand_cnt;
+    __shared__ int s_cut_cnt;
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int s_cut_bin;
+    __shared__ int s_warp_cnt[8];
+
+    for (int b = tid; b < kBins11; b += 256) {
+        s_hist[b] = 0u;
+    }
+    if (tid == 0) {
+        s_rem_k = topk;
+        s_out_cnt = 0;
+        s_cand_cnt = 0;
+        s_prefix = 0u;
+        s_mask = 0u;
+    }
+    __syncthreads();
+
+    for (int j = tid; j < seq_len; j += 256) {
+        atomicAdd(&s_hist[pb64_f32_to_sortable_u32(sc[j]) >> 21], 1u);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t acc = 0u;
+        int cut = 0;
+        for (int b = kBins11 - 1; b >= 0; --b) {
+            if (static_cast<int>(acc + s_hist[b]) >= topk) {
+                cut = b;
+                break;
+            }
+            acc += s_hist[b];
+        }
+        s_cut_bin = cut;
+        s_cut_cnt = static_cast<int>(s_hist[cut]);
+        s_rem_k   = topk - static_cast<int>(acc);
+        s_prefix  = static_cast<uint32_t>(cut) << 21;
+        s_mask    = 0xFFE00000u;
+    }
+    __syncthreads();
+
+    const uint32_t cut_bin0 = static_cast<uint32_t>(s_cut_bin);
+    const bool use_lds_cands = (s_cut_cnt <= kMaxCand);
+    for (int j = tid; j < seq_len; j += 256) {
+        const uint32_t k = pb64_f32_to_sortable_u32(sc[j]);
+        const uint32_t b = k >> 21;
+        if (b > cut_bin0) {
+            const int pos = atomicAdd(&s_out_cnt, 1);
+            if (pos < topk) out_idx[pos] = j;
+        } else if (use_lds_cands && b == cut_bin0) {
+            const int cp = atomicAdd(&s_cand_cnt, 1);
+            if (cp < kMaxCand) {
+                s_cand_k[cp] = k;
+                s_cand_j[cp] = j;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int cand_n = s_cand_cnt;
+    for (int pass = 0; pass < 3; ++pass) {
+        if (s_rem_k <= 0) break;
+        const int shift = 14 - pass * 7;
+        if (tid < 128) s_hist[tid] = 0u;
+        __syncthreads();
+
+        const uint32_t cur_prefix = s_prefix;
+        const uint32_t cur_mask   = s_mask;
+        if (use_lds_cands) {
+            for (int c = tid; c < cand_n; c += 256) {
+                const uint32_t k = s_cand_k[c];
+                if ((k & cur_mask) == cur_prefix) {
+                    atomicAdd(&s_hist[(k >> shift) & 0x7Fu], 1u);
+                }
+            }
+        } else {
+            for (int j = tid; j < seq_len; j += 256) {
+                const uint32_t k = pb64_f32_to_sortable_u32(sc[j]);
+                if ((k & cur_mask) == cur_prefix) {
+                    atomicAdd(&s_hist[(k >> shift) & 0x7Fu], 1u);
+                }
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            uint32_t acc = 0u;
+            int cut = 0;
+            for (int b = 127; b >= 0; --b) {
+                if (static_cast<int>(acc + s_hist[b]) >= s_rem_k) {
+                    cut = b;
+                    break;
+                }
+                acc += s_hist[b];
+            }
+            s_cut_bin = cut;
+            s_cut_cnt = static_cast<int>(s_hist[cut]);
+            s_rem_k  -= static_cast<int>(acc);
+        }
+        __syncthreads();
+
+        const int cut_bin = s_cut_bin;
+        if (cut_bin < 127) {
+            if (use_lds_cands) {
+                for (int c = tid; c < cand_n; c += 256) {
+                    const uint32_t k = s_cand_k[c];
+                    if ((k & cur_mask) == cur_prefix &&
+                        static_cast<int>((k >> shift) & 0x7Fu) > cut_bin) {
+                        const int pos = atomicAdd(&s_out_cnt, 1);
+                        if (pos < topk) out_idx[pos] = s_cand_j[c];
+                    }
+                }
+            } else {
+                for (int j = tid; j < seq_len; j += 256) {
+                    const uint32_t k = pb64_f32_to_sortable_u32(sc[j]);
+                    if ((k & cur_mask) == cur_prefix &&
+                        static_cast<int>((k >> shift) & 0x7Fu) > cut_bin) {
+                        const int pos = atomicAdd(&s_out_cnt, 1);
+                        if (pos < topk) out_idx[pos] = j;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0) {
+            s_prefix = cur_prefix | (static_cast<uint32_t>(cut_bin) << shift);
+            s_mask   = cur_mask | (0x7Fu << shift);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t target_key = s_prefix;
+    // P2-1 fix: snapshot s_out_cnt before any warp can advance it via atomicAdd.
+    const int cur_out = s_out_cnt;
+    __syncthreads();
+    if (cur_out < topk) {
+        if (use_lds_cands && s_cut_cnt <= (topk - cur_out)) {
+            for (int c = tid; c < cand_n; c += 256) {
+                if (s_cand_k[c] == target_key) {
+                    const int pos = atomicAdd(&s_out_cnt, 1);
+                    if (pos < topk) out_idx[pos] = s_cand_j[c];
+                }
+            }
+            __syncthreads();
+        } else {
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            for (int base = 0; base < seq_len && s_out_cnt < topk; base += 256) {
+                const int j = base + tid;
+                const bool match = (j < seq_len) && (pb64_f32_to_sortable_u32(sc[j]) == target_key);
+                const uint32_t bmask = pb64_ballot_w32(match ? 1 : 0);
+                const int w_tot = __popc(bmask);
+                const int w_rank = __popc(bmask & ((1u << lane) - 1u));
+                if (lane == 0) s_warp_cnt[warp] = w_tot;
+                __syncthreads();
+
+                int w_off = 0;
+                for (int w = 0; w < warp; ++w) w_off += s_warp_cnt[w];
+                const int cur_base = s_out_cnt;
+                if (match) {
+                    const int pos = cur_base + w_off + w_rank;
+                    if (pos < topk) out_idx[pos] = j;
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    int tot = 0;
+                    for (int w = 0; w < 8; ++w) tot += s_warp_cnt[w];
+                    s_out_cnt = (cur_base + tot < topk) ? (cur_base + tot) : topk;
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (tid == 0) {
+        topk_counts[m] = (s_out_cnt < topk) ? s_out_cnt : topk;
     }
 }
 
@@ -1313,6 +1790,101 @@ PB64_ERROR launch_dsa_idx_score_active_pages_pb64(
 #else
     return cudaGetLastError();
 #endif
+}
+
+PB64_ERROR launch_page_balsa64_seed_warm_tau_from_prev_topk(
+    const float* d_q,
+    const float* d_w_scaled,
+    const uint8_t* d_idx_k_cache,
+    KeyFormat fmt,
+    const int32_t* d_prev_topk_idx,
+    const int32_t* d_prev_counts,
+    int host_past_len,
+    const int32_t* d_past_len,
+    int M,
+    int topk,
+    int n_heads,
+    float* d_warm_tau_out,
+    int32_t* d_tau_active_out,
+    const int32_t* d_early_stop,
+    PB64_STREAM stream)
+{
+    if (d_warm_tau_out == nullptr || d_tau_active_out == nullptr || M <= 0) {
+        return static_cast<PB64_ERROR>(0);
+    }
+    const dim3 grid(static_cast<unsigned>(M), 1u, 1u);
+    const dim3 block(kBlockThreads, 1u, 1u);
+    auto launch_fmt = [&]<int FMT_INT>() {
+        pb64_seed_warm_tau_from_prev_topk_kernel<FMT_INT><<<grid, block, 0, stream>>>(
+            d_q, d_w_scaled, d_idx_k_cache, d_prev_topk_idx, d_prev_counts,
+            host_past_len, d_past_len, M, topk, n_heads,
+            d_warm_tau_out, d_tau_active_out, d_early_stop);
+    };
+    if (fmt == KeyFormat::kF32) {
+        launch_fmt.template operator()<static_cast<int>(KeyFormat::kF32)>();
+    } else if (fmt == KeyFormat::kFp8E4M3Fn) {
+        launch_fmt.template operator()<static_cast<int>(KeyFormat::kFp8E4M3Fn)>();
+    } else {
+        launch_fmt.template operator()<static_cast<int>(KeyFormat::kInt4Wht128)>();
+    }
+#if defined(__HIPCC__)
+    return hipGetLastError();
+#else
+    return cudaGetLastError();
+#endif
+}
+
+PB64_ERROR launch_pb64_exact_radix_topk_dpos(
+    const float* d_scores,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    int past_len,
+    int M,
+    int topk,
+    size_t score_stride,
+    const int32_t* d_past_len,
+    PB64_STREAM stream)
+{
+    if (d_scores == nullptr || d_topk_idx == nullptr || d_topk_counts == nullptr ||
+        M <= 0 || score_stride == 0u) {
+        return static_cast<PB64_ERROR>(0);
+    }
+    pb64_exact_radix_topk_dpos_kernel<<<static_cast<unsigned>(M), kBlockThreads, 0, stream>>>(
+        d_scores, d_topk_idx, d_topk_counts, past_len, M, topk, score_stride, d_past_len);
+#if defined(__HIPCC__)
+    return hipGetLastError();
+#else
+    return cudaGetLastError();
+#endif
+}
+
+void pb64_reset_stage2_launch_counter(PB64_STREAM stream) {
+    const unsigned long long zero = 0ULL;
+#if defined(__HIPCC__)
+    (void)hipMemcpyToSymbolAsync(
+        HIP_SYMBOL(g_pb64_stage2_launches_dev), &zero, sizeof(zero), 0,
+        hipMemcpyHostToDevice, stream);
+#else
+    (void)cudaMemcpyToSymbolAsync(
+        g_pb64_stage2_launches_dev, &zero, sizeof(zero), 0,
+        cudaMemcpyHostToDevice, stream);
+#endif
+}
+
+uint64_t pb64_read_stage2_launch_counter(PB64_STREAM stream) {
+    unsigned long long val = 0ULL;
+#if defined(__HIPCC__)
+    (void)hipStreamSynchronize(stream);
+    (void)hipMemcpyFromSymbol(
+        &val, HIP_SYMBOL(g_pb64_stage2_launches_dev), sizeof(val), 0,
+        hipMemcpyDeviceToHost);
+#else
+    (void)cudaStreamSynchronize(stream);
+    (void)cudaMemcpyFromSymbol(
+        &val, g_pb64_stage2_launches_dev, sizeof(val), 0,
+        cudaMemcpyDeviceToHost);
+#endif
+    return static_cast<uint64_t>(val);
 }
 
 #endif // defined(__HIPCC__) || defined(__CUDACC__)
