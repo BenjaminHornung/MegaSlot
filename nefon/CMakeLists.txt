@@ -662,6 +662,24 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_nemochonk_fast_apply_drafter COMMAND test_nemochonk_fast_apply_drafter)
 
+    # CPU-only: Wave-4B Stein-MC-DSA (0B Global C_bar + 4B 16-Atom), YaRN-lnN & Coupled Beta-CDER.
+    add_executable(test_mc_dsa_stein_cpu tests/test_mc_dsa_stein_cpu.cpp)
+    target_include_directories(test_mc_dsa_stein_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_mc_dsa_stein_cpu COMMAND test_mc_dsa_stein_cpu)
+
+    # CPU-only: Wave-4B Workstation-Safe 8M-10M Lazy 256K-Chunk DDR5 Pool, C=4 Ring & Hot-KV LRU.
+    add_executable(test_lazy_kv_ring_cpu tests/test_lazy_kv_ring_cpu.cpp)
+    target_include_directories(test_lazy_kv_ring_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_lazy_kv_ring_cpu COMMAND test_lazy_kv_ring_cpu)
+
+    # CPU-only: Wave-4B Ghost Looper Hybrid Gate (6-Weight Bayes + Top-64 FD) & n+1 Frontier Verifier.
+    add_executable(test_ghost_looper_gate_cpu tests/test_ghost_looper_gate_cpu.cpp)
+    target_include_directories(test_ghost_looper_gate_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_ghost_looper_gate_cpu COMMAND test_ghost_looper_gate_cpu)
+
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
     target_include_directories(test_gdp_wy_shadow_cpu PRIVATE

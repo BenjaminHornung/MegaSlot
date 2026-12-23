@@ -1,0 +1,858 @@
+#include "nemochonk_ghost_looper_gate.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <vector>
+
+namespace gl = hf::nemochonk::ghost_looper;
+
+static int g_passed = 0;
+static int g_failed = 0;
+
+#define CHECK(cond)                                                            \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__,     \
+                         #cond);                                               \
+            ++g_failed;                                                        \
+        } else {                                                               \
+            ++g_passed;                                                        \
+        }                                                                      \
+    } while (0)
+
+namespace {
+
+// Deterministic test PRNG (local copy so tests do not rely on internal detail).
+struct TestRng {
+    uint64_t state = 0;
+    explicit TestRng(uint64_t s) : state(s) {}
+    uint64_t next_u64() {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    double uniform(double lo = 0.0, double hi = 1.0) {
+        const double u =
+            static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+        return lo + (hi - lo) * u;
+    }
+    double normal() {
+        const double u1 = std::max(1e-15, uniform(0.0, 1.0));
+        const double u2 = uniform(0.0, 1.0);
+        return std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * gl::kPi * u2);
+    }
+};
+
+double ref_entropy(const std::vector<double>& logits) {
+    double mx = logits[0];
+    for (double v : logits) {
+        mx = std::max(mx, v);
+    }
+    double s = 0.0;
+    for (double v : logits) {
+        s += std::exp(v - mx);
+    }
+    double h = 0.0;
+    for (double v : logits) {
+        const double p = std::exp(v - mx) / s;
+        if (p > 0.0) {
+            h -= p * std::log(p);
+        }
+    }
+    return h;
+}
+
+double ref_log_softmax_at(const std::vector<double>& logits, size_t idx) {
+    double mx = logits[0];
+    for (double v : logits) {
+        mx = std::max(mx, v);
+    }
+    double s = 0.0;
+    for (double v : logits) {
+        s += std::exp(v - mx);
+    }
+    return logits[idx] - (mx + std::log(s));
+}
+
+double ref_norm2(const std::vector<double>& v) {
+    double s = 0.0;
+    for (double x : v) {
+        s += x * x;
+    }
+    return std::sqrt(s);
+}
+
+// ============================================================================
+// Suite 1: BayesGammaMixture (1,000 adversarial prompt sequences + edge cases)
+// ============================================================================
+void test_bayes_gamma_mixture() {
+    gl::BayesGammaMixture mix;
+    const auto& grid = gl::BayesGammaMixture::gamma_grid();
+    CHECK(grid.size() == 6);
+    CHECK(grid[0] == 0.0 && grid[1] == 0.05 && grid[2] == 0.10 &&
+          grid[3] == 0.25 && grid[4] == 0.50 && grid[5] == 1.00);
+    CHECK(std::abs(gl::BayesGammaMixture::regret_bound() - std::log(6.0)) < 1e-15);
+
+    const auto w0 = mix.weights();
+    for (size_t k = 0; k < gl::kNumGammas; ++k) {
+        CHECK(std::abs(w0[k] - (1.0 / 6.0)) < 1e-15);
+    }
+    CHECK(!mix.is_collapsed_to_zero());
+    CHECK(mix.tokens_seen() == 0);
+    CHECK(mix.check_regret_theorem());
+
+    // 1,000 random adversarial prompt sequences
+    TestRng rng(0xB47E56A11A000001ULL);
+    double max_observed_regret = -1e9;
+    int regret_violations = 0;
+    int harmful_collapsed = 0;
+    int harmful_total = 0;
+    int helpful_gamma1 = 0;
+    int helpful_total = 0;
+
+    for (int seq = 0; seq < 1000; ++seq) {
+        mix.reset();
+        const int mode = seq % 5;
+        const int len = 1 + static_cast<int>(rng.next_u64() % 200);
+        for (int t = 0; t < len; ++t) {
+            std::array<double, gl::kNumGammas> lp{};
+            if (mode == 0) {
+                // Helpful Pass-2: gamma=1.0 dominates
+                for (size_t k = 0; k < gl::kNumGammas; ++k) {
+                    lp[k] = -3.0 + 2.5 * grid[k] + rng.uniform(-0.2, 0.2);
+                }
+            } else if (mode == 1) {
+                // Harmful SmolLM2-like Pass-2: gamma=0.0 dominates strongly
+                for (size_t k = 0; k < gl::kNumGammas; ++k) {
+                    lp[k] = -0.8 - 4.0 * grid[k] + rng.uniform(-0.15, 0.15);
+                }
+            } else if (mode == 2) {
+                // Intermediate optimum around gamma=0.25
+                for (size_t k = 0; k < gl::kNumGammas; ++k) {
+                    const double d = grid[k] - 0.25;
+                    lp[k] = -1.2 - 8.0 * d * d + rng.uniform(-0.25, 0.25);
+                }
+            } else if (mode == 3) {
+                // Adversarial regime switch mid-sequence (helpful -> toxic!)
+                if (t < len / 2) {
+                    for (size_t k = 0; k < gl::kNumGammas; ++k) {
+                        lp[k] = -2.5 + 2.2 * grid[k] + rng.uniform(-0.3, 0.3);
+                    }
+                } else {
+                    for (size_t k = 0; k < gl::kNumGammas; ++k) {
+                        lp[k] = -0.4 - 6.0 * grid[k] + rng.uniform(-0.3, 0.3);
+                    }
+                }
+            } else {
+                // Wild adversarial log-probs including occasional -inf expert
+                for (size_t k = 0; k < gl::kNumGammas; ++k) {
+                    lp[k] = rng.uniform(-35.0, -0.01);
+                }
+                if (t % 17 == 0) {
+                    // Keep at least expert 0 alive in the random stream so the
+                    // sequence remains well-defined; all-dead -inf is tested
+                    // explicitly below.
+                    const size_t dead_k = 1 + static_cast<size_t>(rng.next_u64() % 5);
+                    lp[dead_k] = -std::numeric_limits<double>::infinity();
+                    lp[0] = rng.uniform(-5.0, -0.1);
+                }
+            }
+            CHECK(mix.update(lp));
+            if (!mix.check_regret_theorem(1e-9)) {
+                ++regret_violations;
+            }
+            max_observed_regret = std::max(max_observed_regret, mix.regret());
+        }
+        const auto w = mix.weights();
+        double wsum = 0.0;
+        for (double wk : w) {
+            CHECK(std::isfinite(wk) && wk >= 0.0);
+            wsum += wk;
+        }
+        CHECK(std::abs(wsum - 1.0) < 1e-12);
+
+        if (mode == 1 && len >= 30) {
+            ++harmful_total;
+            if (mix.best_gamma() == 0.0 && mix.is_collapsed_to_zero() &&
+                w[0] > 0.99) {
+                ++harmful_collapsed;
+            }
+        }
+        if (mode == 0 && len >= 30) {
+            ++helpful_total;
+            if (mix.best_gamma() == 1.0 && !mix.is_collapsed_to_zero() &&
+                w[5] > 0.99) {
+                ++helpful_gamma1;
+            }
+        }
+    }
+
+    CHECK(regret_violations == 0);
+    CHECK(max_observed_regret <= std::log(6.0) + 1e-9);
+    CHECK(harmful_total > 0 && harmful_collapsed == harmful_total);
+    CHECK(helpful_total > 0 && helpful_gamma1 == helpful_total);
+
+    // Extreme SmolLM2 collapse & freeze_for_generation() check
+    mix.reset();
+    for (int t = 0; t < 64; ++t) {
+        const std::array<double, 6> lp = {-0.5, -1.0, -1.5, -2.5, -4.0, -7.0};
+        CHECK(mix.update(lp));
+    }
+    CHECK(mix.best_gamma() == 0.0);
+    CHECK(mix.weights()[0] > 0.999999);
+    CHECK(mix.expected_gamma() < 1e-6);
+    CHECK(mix.is_collapsed_to_zero());
+
+    const auto frozen_w = mix.weights();
+    const double frozen_nll = mix.mix_nll();
+    const auto frozen_enll = mix.expert_nll();
+    const uint64_t frozen_tok = mix.tokens_seen();
+    mix.freeze_for_generation();
+    CHECK(mix.is_frozen());
+    for (int t = 0; t < 50; ++t) {
+        const std::array<double, 6> lp = {-20.0, -15.0, -10.0, -5.0, -1.0, -0.01};
+        CHECK(!mix.update(lp));
+    }
+    CHECK(mix.tokens_seen() == frozen_tok);
+    CHECK(mix.mix_nll() == frozen_nll);
+    CHECK(mix.weights() == frozen_w);
+    CHECK(mix.expert_nll() == frozen_enll);
+
+    // Overflow/underflow safety: very negative log-probs & update_from_logits
+    mix.reset();
+    for (int t = 0; t < 500; ++t) {
+        const std::array<double, 6> lp = {-1000.0, -1000.2, -1000.5,
+                                          -1001.0, -1002.0, -1005.0};
+        CHECK(mix.update(lp));
+    }
+    CHECK(mix.check_regret_theorem(1e-9));
+    CHECK(mix.best_gamma() == 0.0);
+    CHECK(std::isfinite(mix.mix_nll()));
+
+    // Invalid inputs rejected without mutating state
+    const uint64_t before_tok = mix.tokens_seen();
+    CHECK(!mix.update({std::numeric_limits<double>::quiet_NaN(), -1.0, -1.0,
+                       -1.0, -1.0, -1.0}));
+    CHECK(!mix.update({std::numeric_limits<double>::infinity(), -1.0, -1.0,
+                       -1.0, -1.0, -1.0}));
+    const double ninf = -std::numeric_limits<double>::infinity();
+    CHECK(!mix.update({ninf, ninf, ninf, ninf, ninf, ninf}));
+    CHECK(mix.tokens_seen() == before_tok);
+
+    // If all 6 experts are permanently eliminated via -inf, subsequent updates
+    // must fail cleanly without producing NaN.
+    {
+        gl::BayesGammaMixture dead_mix;
+        CHECK(dead_mix.update({0.0, ninf, ninf, ninf, ninf, ninf}));
+        CHECK(dead_mix.weights()[0] == 1.0);
+        CHECK(!dead_mix.update({ninf, -1.0, -1.0, -1.0, -1.0, -1.0}));
+        CHECK(dead_mix.tokens_seen() == 1);
+        CHECK(std::isfinite(dead_mix.mix_nll()));
+    }
+
+    // update_from_logits check (float + double)
+    mix.reset();
+    const std::vector<double> z1 = {2.0, 1.0, 0.0, -1.0};
+    const std::vector<double> z2 = {0.5, 4.0, 0.0, -1.0};
+    CHECK(mix.update_from_logits(z1.data(), z2.data(), z1.size(), 1));
+    CHECK(mix.best_gamma() == 1.0);
+    CHECK(mix.check_regret_theorem(1e-9));
+
+    const std::vector<float> z1f = {2.0f, 1.0f, 0.0f, -1.0f};
+    const std::vector<float> z2f = {0.5f, 4.0f, 0.0f, -1.0f};
+    CHECK(mix.update_from_logits(z1f.data(), z2f.data(), z1f.size(), 1));
+    CHECK(mix.tokens_seen() == 2);
+    CHECK(!mix.update_from_logits(z1f.data(), z2f.data(), z1f.size(), 99));
+
+    std::printf("[BayesGammaMixture] max_regret=%.12f (bound=%.12f) "
+                "harmful_collapsed=%d/%d helpful_gamma1=%d/%d\n",
+                max_observed_regret, std::log(6.0), harmful_collapsed,
+                harmful_total, helpful_gamma1, helpful_total);
+}
+
+// ============================================================================
+// Suite 2: GhostGenerateGate (Regimes A, B, C, D)
+// ============================================================================
+void test_ghost_generate_gate() {
+    gl::GhostGenerateGate gate;
+    constexpr size_t V = 128;
+    constexpr size_t K = 64;
+    TestRng rng(0x640576A7E0000002ULL);
+
+    // --- Regime A: Corrective flip crossing entropy hill (100% accept at FD) ---
+    int a_total = 200;
+    int a_stage1_run = 0;
+    int a_stage2_accept = 0;
+    int a_deriv_would_accept = 0;
+
+    for (int i = 0; i < a_total; ++i) {
+        std::vector<double> z1(V, 0.0);
+        // High-norm realistic logit background so single-token swap keeps cos >= 0.990
+        for (size_t j = 0; j < V; ++j) {
+            z1[j] = 10.0 + rng.uniform(-0.15, 0.15);
+        }
+        // Top-1 slightly ahead of Top-2, Top-3 close -> uncertain & moderate entropy
+        z1[0] = 12.1 + rng.uniform(0.0, 0.25);
+        z1[1] = 11.7 + rng.uniform(0.0, 0.15);
+        z1[2] = 11.4 + rng.uniform(0.0, 0.15);
+        z1[3] = 11.2 + rng.uniform(0.0, 0.15);
+
+        // Pass-2 corrects token 1 above token 0 cleanly (crossing the tie hill
+        // at small gamma where H(gamma) initially rises!).
+        std::vector<double> z2 = z1;
+        z2[0] = z1[0] - 0.85;
+        z2[1] = z1[1] + 1.55;
+        z2[2] = z1[2] - 0.30;
+        z2[3] = z1[3] - 0.30;
+
+        // Verify dH/dgamma|_0 > 0 on Top-64 (naive derivative gate rejects!)
+        const auto stats = gl::compute_top_k_stats(z1.data(), V, K);
+        CHECK(stats.valid);
+        std::vector<double> t0(K), teps(K);
+        const double eps = 1e-4;
+        for (size_t m = 0; m < K; ++m) {
+            const size_t idx = stats.indices[m];
+            t0[m] = z1[idx];
+            teps[m] = z1[idx] + eps * (z2[idx] - z1[idx]);
+        }
+        const double dH0 = (ref_entropy(teps) - ref_entropy(t0)) / eps;
+        if (dH0 < 0.0) {
+            ++a_deriv_would_accept;
+        }
+
+        const auto s1 = gate.evaluate_stage1_logits(z1.data(), V);
+        if (s1.run_pass2) {
+            ++a_stage1_run;
+        }
+        const auto s2 = gate.evaluate_stage2(z1.data(), z2.data(), V);
+        if (s2.accepted && s2.gamma_accepted == 1.0 &&
+            s2.status == gl::Stage2Status::Accept) {
+            ++a_stage2_accept;
+        }
+    }
+    CHECK(a_stage1_run == a_total);
+    CHECK(a_stage2_accept == a_total);
+    CHECK(a_deriv_would_accept == 0);
+
+    // Also test float overload parity on Regime A sample + damped gamma_eval=0.25
+    {
+        std::vector<float> z1f(V, 10.0f);
+        z1f[0] = 12.2f;
+        z1f[1] = 11.7f;
+        z1f[2] = 11.4f;
+        z1f[3] = 11.2f;
+        std::vector<float> z2f = z1f;
+        z2f[0] = 11.35f;
+        z2f[1] = 13.25f;
+        z2f[2] = 11.1f;
+        z2f[3] = 10.9f;
+        const auto s2f = gate.evaluate_stage2(z1f.data(), z2f.data(), V);
+        CHECK(s2f.accepted && s2f.gamma_accepted == 1.0);
+        // Damped gamma_eval=0.18 sits on the entropy hill (top-1/top-2 near tie)
+        // and rejects cleanly.
+        const auto s2d = gate.evaluate_stage2(z1f.data(), z2f.data(), V, 0.18);
+        CHECK(!s2d.accepted &&
+              s2d.status == gl::Stage2Status::RejectEntropyNotReduced);
+        // Zero gamma rejects cleanly.
+        const auto s2z = gate.evaluate_stage2(z1f.data(), z2f.data(), V, 0.0);
+        CHECK(!s2z.accepted &&
+              s2z.status == gl::Stage2Status::RejectZeroOrInvalidGamma);
+    }
+
+    // --- Regime B: Easy confident tokens (100% skipped in Stage 1) ---
+    int b_total = 200;
+    int b_skipped = 0;
+    for (int i = 0; i < b_total; ++i) {
+        std::vector<double> z1(V, 0.0);
+        z1[0] = 12.0 + rng.uniform(0.0, 4.0);
+        z1[1] = z1[0] - rng.uniform(2.05, 5.0);
+        for (size_t j = 2; j < V; ++j) {
+            // Tail tokens well below top-1 so H_1 <= 0.8 nats (true confident token).
+            z1[j] = z1[0] - rng.uniform(7.5, 14.0);
+        }
+        const auto s1 = gate.evaluate_stage1_logits(z1.data(), V);
+        if (!s1.run_pass2 && s1.status == gl::Stage1Status::SkipConfident) {
+            ++b_skipped;
+        }
+    }
+    CHECK(b_skipped == b_total);
+
+    // Exact Stage 1 boundary conditions (AND semantics + Bayes collapse)
+    CHECK(!gate.evaluate_stage1(2.0, 0.8).run_pass2);
+    CHECK(gate.evaluate_stage1(1.999, 0.5).run_pass2);
+    CHECK(gate.evaluate_stage1(3.0, 0.801).run_pass2);
+    gl::BayesGammaMixture collapsed_mix;
+    for (int t = 0; t < 20; ++t) {
+        collapsed_mix.update({-0.5, -1.5, -2.5, -3.5, -4.5, -6.5});
+    }
+    CHECK(collapsed_mix.is_collapsed_to_zero());
+    const auto s1_bayes = gate.evaluate_stage1(0.1, 3.5, &collapsed_mix);
+    CHECK(!s1_bayes.run_pass2 &&
+          s1_bayes.status == gl::Stage1Status::SkipBayesZero);
+    gl::BayesGammaMixture fresh_mix;
+    CHECK(gate.evaluate_stage1(0.1, 3.5, &fresh_mix).run_pass2);
+
+    // --- Regime C: OOD entropy explosion & guard violations (0% accept) ---
+    int c_total = 0;
+    int c_accepted = 0;
+    auto record_c = [&](const gl::Stage2Decision& d, gl::Stage2Status expected) {
+        ++c_total;
+        if (d.accepted) {
+            ++c_accepted;
+        }
+        CHECK(!d.accepted);
+        CHECK(d.gamma_accepted == 0.0);
+        CHECK(d.status == expected);
+    };
+
+    // (i) Entropy explosion (good cosine & norm ratio)
+    for (int i = 0; i < 40; ++i) {
+        std::vector<double> z1(V, 10.0);
+        z1[0] = 13.0 + rng.uniform(0.0, 0.5);
+        z1[1] = 11.5;
+        std::vector<double> z2 = z1;
+        z2[0] = 10.5;
+        z2[1] = 10.4;
+        z2[2] = 10.3;
+        record_c(gate.evaluate_stage2(z1.data(), z2.data(), V),
+                 gl::Stage2Status::RejectEntropyNotReduced);
+    }
+    // (ii) Equal entropy (H_2 == H_1)
+    {
+        std::vector<double> z1(K, 5.0);
+        z1[0] = 7.0;
+        z1[1] = 6.0;
+        record_c(gate.evaluate_stage2_top64(z1.data(), z1.data(), K),
+                 gl::Stage2Status::RejectEntropyNotReduced);
+    }
+    // (iii) Cosine collapse (< 0.990) even when entropy drops
+    for (int i = 0; i < 40; ++i) {
+        std::vector<double> z1(K, 1.0);
+        z1[0] = 2.0;
+        z1[1] = 1.5;
+        std::vector<double> z2(K, 0.0);
+        z2[0] = 10.0;
+        z2[1] = 1.0;
+        // Scale z2 so norm_ratio ~ 1.0 while cos is low
+        const double scale = ref_norm2(z1) / ref_norm2(z2);
+        for (double& v : z2) {
+            v *= scale;
+        }
+        record_c(gate.evaluate_stage2_top64(z1.data(), z2.data(), K),
+                 gl::Stage2Status::RejectCosineLow);
+    }
+    // (iv) Norm shrinkage below 0.85 (even with cos == 1.0 and H2 < H1? Use
+    // sharp vector scaled down? Wait: scaling down raises H, so build sharp
+    // vector with cos >= 0.990 and norm_ratio = 0.80!)
+    {
+        std::vector<double> z1(K, 10.0);
+        z1[0] = 11.0;
+        z1[1] = 10.5;
+        std::vector<double> z2(K, 8.0);
+        z2[0] = 10.5;  // sharper top-1 (H2 < H1!), cos > 0.995, norm_ratio ~ 0.803
+        z2[1] = 8.1;
+        record_c(gate.evaluate_stage2_top64(z1.data(), z2.data(), K),
+                 gl::Stage2Status::RejectNormRatioOutOfRange);
+    }
+    // (v) Norm blowup above 1.15 (cos == 1.0 and H2 < H1!)
+    {
+        std::vector<double> z1(K, 10.0);
+        z1[0] = 11.5;
+        z1[1] = 10.5;
+        std::vector<double> z2(K);
+        for (size_t j = 0; j < K; ++j) {
+            z2[j] = 1.25 * z1[j];
+        }
+        record_c(gate.evaluate_stage2_top64(z1.data(), z2.data(), K),
+                 gl::Stage2Status::RejectNormRatioOutOfRange);
+    }
+    // (vi) NaN / Inf / Zero-norm
+    {
+        std::vector<double> z1(K, 1.0);
+        std::vector<double> z2 = z1;
+        z2[3] = std::numeric_limits<double>::quiet_NaN();
+        record_c(gate.evaluate_stage2_top64(z1.data(), z2.data(), K),
+                 gl::Stage2Status::RejectInvalidInput);
+        std::vector<double> z0(K, 0.0);
+        record_c(gate.evaluate_stage2_top64(z0.data(), z1.data(), K),
+                 gl::Stage2Status::RejectInvalidInput);
+    }
+    // (vii) Out-of-Top-64 spike caught by full-logit norm ratio in evaluate_stage2
+    {
+        std::vector<double> z1(V, 10.0);
+        z1[0] = 12.0;
+        z1[1] = 11.0;
+        std::vector<double> z2 = z1;
+        z2[0] = 13.0;  // improves Top-64 entropy cleanly
+        z2[V - 1] = -200.0;  // outside Top-64 of z1!
+        // Note: z2[V-1] drops full norm ratio out of [0.85, 1.15]
+        record_c(gate.evaluate_stage2(z1.data(), z2.data(), V),
+                 gl::Stage2Status::RejectNormRatioOutOfRange);
+    }
+    CHECK(c_accepted == 0);
+
+    // --- Regime D: Pass-3 Lyapunov stop rule (hard cap K_max = 3) ---
+    {
+        const std::vector<double> d1 = {1.0, 0.0, 0.0, 0.0};
+        const std::vector<double> d2_ok = {0.7, 0.1, 0.0, 0.0};  // ||d2||=0.707 < 0.85
+        const auto p_ok = gate.evaluate_pass3_vectors(
+            d1.data(), d2_ok.data(), d1.size(), 1.5, 1.2, 1.2, 2);
+        CHECK(p_ok.allow_pass3 && p_ok.status == gl::Pass3Status::AllowPass3);
+        CHECK(p_ok.l_hat < 0.85 && p_ok.dot_d1_d2 > 0.0);
+
+        // Hard cap at K_max = 3 (completed_passes = 3 or 4 never allowed)
+        const auto p_cap3 = gate.evaluate_pass3_vectors(
+            d1.data(), d2_ok.data(), d1.size(), 1.5, 1.2, 1.2, 3);
+        CHECK(!p_cap3.allow_pass3 && p_cap3.status == gl::Pass3Status::StopHardCap);
+        const auto p_cap4 = gate.evaluate_pass3(1.0, 0.5, 0.5, 1.5, 1.0, 0.5, 4);
+        CHECK(!p_cap4.allow_pass3 && p_cap4.status == gl::Pass3Status::StopHardCap);
+
+        // Non-contractive boundary (L_hat == 0.85 and > 0.85)
+        const auto p_l_eq = gate.evaluate_pass3(1.0, 0.85, 0.5, 1.5, 1.0, 0.5, 2);
+        CHECK(!p_l_eq.allow_pass3 &&
+              p_l_eq.status == gl::Pass3Status::StopNotContractive);
+        const auto p_l_hi = gate.evaluate_pass3(1.0, 1.1, 0.5, 1.5, 1.0, 0.5, 2);
+        CHECK(!p_l_hi.allow_pass3 &&
+              p_l_hi.status == gl::Pass3Status::StopNotContractive);
+
+        // Non-aligned / oscillating delta
+        const auto p_dot0 = gate.evaluate_pass3(1.0, 0.5, 0.0, 1.5, 1.0, 0.5, 2);
+        CHECK(!p_dot0.allow_pass3 &&
+              p_dot0.status == gl::Pass3Status::StopNonAlignedDelta);
+        const auto p_dotn = gate.evaluate_pass3(1.0, 0.5, -0.2, 1.5, 1.0, 0.5, 2);
+        CHECK(!p_dotn.allow_pass3 &&
+              p_dotn.status == gl::Pass3Status::StopNonAlignedDelta);
+
+        // Entropy drop too small (boundary 0.15)
+        const auto p_heq = gate.evaluate_pass3(1.0, 0.5, 0.4, 1.5, 1.35, 0.5, 2);
+        CHECK(!p_heq.allow_pass3 &&
+              p_heq.status == gl::Pass3Status::StopEntropyDropTooSmall);
+
+        // Margin already confident (boundary 2.0)
+        const auto p_meq = gate.evaluate_pass3(1.0, 0.5, 0.4, 1.5, 1.0, 2.0, 2);
+        CHECK(!p_meq.allow_pass3 &&
+              p_meq.status == gl::Pass3Status::StopMarginConfident);
+
+        // Zero Delta_1 rejected cleanly
+        const auto p_z1 = gate.evaluate_pass3(0.0, 0.5, 0.0, 1.5, 1.0, 0.5, 2);
+        CHECK(!p_z1.allow_pass3 &&
+              p_z1.status == gl::Pass3Status::StopInvalidInput);
+    }
+
+    std::printf("[GhostGenerateGate] A_accept=%d/%d (deriv_accept=%d) "
+                "B_skip=%d/%d C_accept=%d/%d\n",
+                a_stage2_accept, a_total, a_deriv_would_accept, b_skipped,
+                b_total, c_accepted, c_total);
+}
+
+// ============================================================================
+// Suite 3: verify_ghost_frontier exact distribution enumeration (TVD < 1e-15)
+// ============================================================================
+double enumerate_exact_tvd(const std::vector<double>& p1,
+                           const std::vector<double>& p2) {
+    const size_t n = p1.size();
+    std::vector<double> out_pmf(n, 0.0);
+
+    // Build exact residual CDF breakpoints matching max(0, p2 - p1).
+    std::vector<double> res(n, 0.0);
+    double r_mass = 0.0;
+    for (size_t y = 0; y < n; ++y) {
+        if (p2[y] > p1[y]) {
+            res[y] = p2[y] - p1[y];
+            r_mass += res[y];
+        }
+    }
+
+    for (size_t x = 0; x < n; ++x) {
+        if (p1[x] <= 0.0) {
+            continue;
+        }
+        const double alpha = std::min(1.0, p2[x] / p1[x]);
+        if (alpha > 0.0) {
+            const auto acc =
+                gl::verify_ghost_frontier(p1.data(), p2.data(), n, x, 0.0, 0.0);
+            CHECK(acc.valid && acc.accepted && !acc.discard_wave_n_plus_1 &&
+                  acc.emitted_token == x);
+            out_pmf[x] += p1[x] * alpha;
+        }
+        if (alpha < 1.0 && r_mass > 0.0) {
+            const double u_rej = std::nextafter(1.0, 0.0);
+            double cdf_prev = 0.0;
+            for (size_t y = 0; y < n; ++y) {
+                if (res[y] <= 0.0) {
+                    continue;
+                }
+                const double cdf_curr = cdf_prev + res[y] / r_mass;
+                const double u_mid = 0.5 * (cdf_prev + cdf_curr);
+                const auto rej = gl::verify_ghost_frontier(
+                    p1.data(), p2.data(), n, x, u_rej,
+                    std::min(u_mid, u_rej));
+                CHECK(rej.valid && !rej.accepted && rej.discard_wave_n_plus_1);
+                CHECK(rej.emitted_token == y);
+                out_pmf[rej.emitted_token] += p1[x] * (1.0 - alpha) * (res[y] / r_mass);
+                cdf_prev = cdf_curr;
+            }
+        }
+    }
+    return gl::total_variation_distance(out_pmf.data(), p2.data(), n);
+}
+
+void test_verify_ghost_frontier() {
+    double max_tvd = 0.0;
+    double max_analytic_tvd = 0.0;
+
+    // Deterministic edge cases including zero-support entries & disjoint supports
+    const std::vector<std::pair<std::vector<double>, std::vector<double>>> cases = {
+        // Identical
+        {{0.25, 0.25, 0.5, 0.0}, {0.25, 0.25, 0.5, 0.0}},
+        // Disjoint supports
+        {{1.0, 0.0, 0.0, 0.0}, {0.0, 0.0, 0.4, 0.6}},
+        // Interior + trailing zero supports
+        {{0.0, 0.7, 0.0, 0.3, 0.0}, {0.2, 0.1, 0.0, 0.7, 0.0}},
+        // Mixed zero supports + tiny mass
+        {{0.5, 0.0, 0.5 - 1e-12, 1e-12, 0.0}, {0.1, 0.4, 0.0, 0.5, 0.0}},
+        // Single support shifted
+        {{0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}},
+        // General asymmetric 5-way
+        {{0.4, 0.3, 0.15, 0.1, 0.05}, {0.05, 0.5, 0.25, 0.0, 0.2}},
+    };
+
+    for (const auto& [p1, p2] : cases) {
+        const double tvd = enumerate_exact_tvd(p1, p2);
+        max_tvd = std::max(max_tvd, tvd);
+        CHECK(tvd < 1e-15);
+
+        const auto analytic =
+            gl::ghost_frontier_exact_pmf(p1.data(), p2.data(), p1.size());
+        const double atvd =
+            gl::total_variation_distance(analytic.data(), p2.data(), p2.size());
+        max_analytic_tvd = std::max(max_analytic_tvd, atvd);
+        CHECK(atvd < 1e-15);
+    }
+
+    // 100 random distributions (some sparse with zero-support entries)
+    TestRng rng(0xF80471E800000003ULL);
+    for (int c = 0; c < 100; ++c) {
+        const size_t n = 2 + static_cast<size_t>(rng.next_u64() % 15);
+        std::vector<double> p1(n, 0.0), p2(n, 0.0);
+        double s1 = 0.0, s2 = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (c % 3 != 0 || rng.uniform() > 0.3) {
+                p1[i] = -std::log(std::max(1e-12, rng.uniform()));
+            }
+            if (c % 3 != 0 || rng.uniform() > 0.3) {
+                p2[i] = -std::log(std::max(1e-12, rng.uniform()));
+            }
+            s1 += p1[i];
+            s2 += p2[i];
+        }
+        if (s1 <= 0.0) {
+            p1[0] = 1.0;
+            s1 = 1.0;
+        }
+        if (s2 <= 0.0) {
+            p2[n - 1] = 1.0;
+            s2 = 1.0;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            p1[i] /= s1;
+            p2[i] /= s2;
+        }
+        const double tvd = enumerate_exact_tvd(p1, p2);
+        max_tvd = std::max(max_tvd, tvd);
+        CHECK(tvd < 1e-15);
+    }
+
+    // Trailing zero-support guard at u_resample = nextafter(1.0, 0.0)
+    {
+        const std::vector<double> p1 = {1.0, 0.0, 0.0, 0.0};
+        const std::vector<double> p2 = {0.0, 0.3, 0.7, 0.0};
+        const double u_max = std::nextafter(1.0, 0.0);
+        const auto r = gl::verify_ghost_frontier(p1.data(), p2.data(), p1.size(),
+                                                 0, u_max, u_max);
+        CHECK(r.valid && !r.accepted && r.discard_wave_n_plus_1);
+        CHECK(r.emitted_token == 2);  // NEVER index 3 (zero support)!
+
+        // Zero-support frontier_token does not divide by zero
+        const auto rz = gl::verify_ghost_frontier(p1.data(), p2.data(), p1.size(),
+                                                  2, 0.0, 0.5);
+        CHECK(rz.valid && !rz.accepted && rz.discard_wave_n_plus_1 &&
+              rz.alpha == 0.0 && rz.emitted_token == 2);
+
+        // Invalid inputs
+        CHECK(!gl::verify_ghost_frontier(p1.data(), p2.data(), p1.size(), 9, 0.1,
+                                         0.1)
+                   .valid);
+        CHECK(!gl::verify_ghost_frontier(p1.data(), p2.data(), p1.size(), 0, 1.0,
+                                         0.1)
+                   .valid);
+        const std::vector<double> bad = {-0.1, 1.1, 0.0, 0.0};
+        CHECK(!gl::verify_ghost_frontier(bad.data(), p2.data(), bad.size(), 1,
+                                         0.1, 0.1)
+                   .valid);
+    }
+
+    std::printf("[verify_ghost_frontier] max_enum_TVD=%.3e max_analytic_TVD=%.3e\n",
+                max_tvd, max_analytic_tvd);
+}
+
+// ============================================================================
+// Suite 4: evaluate_ghost_controls (Opus's Mandatory Control-Check Harness)
+// ============================================================================
+void test_evaluate_ghost_controls() {
+    constexpr size_t V = 64;
+    TestRng rng(0xC047801500000004ULL);
+
+    // (a) Fake temperature-shrinkage gain (norm_z = 0.9989 check!)
+    std::vector<double> z1(V, 0.0);
+    for (size_t i = 0; i < V; ++i) {
+        z1[i] = rng.normal() * 3.0;
+    }
+    // Pass-1 is wrong & overconfident on token 0; gold is token 1.
+    z1[0] = 10.0;
+    z1[1] = 7.5;
+    std::vector<double> z2_fake(V);
+    constexpr double kShrink = 0.9989;
+    for (size_t i = 0; i < V; ++i) {
+        z2_fake[i] = kShrink * z1[i];
+    }
+
+    const auto r_fake = gl::evaluate_ghost_controls(z1.data(), z2_fake.data(), V, 1);
+    CHECK(r_fake.valid && r_fake.orth_valid);
+    CHECK(std::abs(r_fake.norm_ratio - kShrink) < 1e-14);
+    CHECK(std::abs(r_fake.effective_temp - (1.0 / kShrink)) < 1e-14);
+    CHECK(r_fake.gain_pass2 > 0.0);       // naive gain looks positive!
+    CHECK(r_fake.gain_temp_ctrl > 0.0);   // control catches it!
+    CHECK(r_fake.net_gain_vs_temp <= 1e-14);
+    CHECK(std::abs(r_fake.net_gain_vs_temp) < 1e-14);
+    CHECK(!r_fake.beats_both_controls);
+    CHECK(r_fake.max_temp_norm_err < 1e-12);
+    CHECK(r_fake.max_orth_norm_err < 1e-12);
+    CHECK(r_fake.max_orth_cos_z1 < 1e-12);
+
+    // (b) Real directional multi-hop gain (even WITH exact 0.9989 norm ratio!)
+    std::vector<double> z2_real = z1;
+    z2_real[0] -= 1.2;
+    z2_real[1] += 2.6;
+    const double target_norm = kShrink * ref_norm2(z1);
+    const double cur_norm = ref_norm2(z2_real);
+    for (double& v : z2_real) {
+        v *= (target_norm / cur_norm);
+    }
+
+    const auto r_real = gl::evaluate_ghost_controls(z1.data(), z2_real.data(), V, 1);
+    CHECK(r_real.valid && r_real.orth_valid);
+    CHECK(std::abs(r_real.norm_ratio - kShrink) < 1e-12);
+    CHECK(r_real.net_gain_vs_temp > 1.0);
+    CHECK(r_real.net_gain_vs_orth > 1.0);
+    CHECK(r_real.beats_both_controls);
+    CHECK(r_real.max_orth_cos_z1 < 1e-12);
+    CHECK(r_real.max_orth_cos_delta < 1e-12);
+    CHECK(r_real.max_orth_norm_err < 1e-12);
+    CHECK(r_real.max_temp_norm_err < 1e-12);
+
+    // (c) Verify random orthogonal perturbation batch does NOT beat orth control
+    std::vector<std::vector<double>> z1_batch(32, std::vector<double>(V));
+    std::vector<std::vector<double>> z2_rand_batch(32, std::vector<double>(V));
+    std::vector<std::vector<double>> z2_fake_batch(32, std::vector<double>(V));
+    std::vector<std::vector<double>> z2_real_batch(32, std::vector<double>(V));
+    std::vector<gl::GhostControlSample<double>> s_rand(32), s_fake(32), s_real(32);
+
+    for (size_t b = 0; b < 32; ++b) {
+        for (size_t i = 0; i < V; ++i) {
+            z1_batch[b][i] = rng.normal() * 2.5;
+        }
+        z1_batch[b][0] = 9.0;
+        z1_batch[b][1] = 7.0;
+
+        // Fake shrinkage
+        for (size_t i = 0; i < V; ++i) {
+            z2_fake_batch[b][i] = kShrink * z1_batch[b][i];
+        }
+
+        // Random orthogonal perturbation of norm 1.5
+        std::vector<double> r(V);
+        double dot = 0.0;
+        double n1sq = 0.0;
+        for (size_t i = 0; i < V; ++i) {
+            r[i] = rng.normal();
+            dot += r[i] * z1_batch[b][i];
+            n1sq += z1_batch[b][i] * z1_batch[b][i];
+        }
+        for (size_t i = 0; i < V; ++i) {
+            r[i] -= (dot / n1sq) * z1_batch[b][i];
+        }
+        const double rn = ref_norm2(r);
+        for (size_t i = 0; i < V; ++i) {
+            z2_rand_batch[b][i] = z1_batch[b][i] + r[i] * (1.5 / rn);
+        }
+
+        // Real directional gain
+        z2_real_batch[b] = z1_batch[b];
+        z2_real_batch[b][0] -= 0.8;
+        z2_real_batch[b][1] += 2.2;
+
+        s_fake[b] = {z1_batch[b].data(), z2_fake_batch[b].data(), V, 1};
+        s_rand[b] = {z1_batch[b].data(), z2_rand_batch[b].data(), V, 1};
+        s_real[b] = {z1_batch[b].data(), z2_real_batch[b].data(), V, 1};
+    }
+
+    const auto sum_fake = gl::evaluate_ghost_controls_batch(s_fake);
+    const auto sum_rand = gl::evaluate_ghost_controls_batch(s_rand);
+    const auto sum_real = gl::evaluate_ghost_controls_batch(s_real);
+
+    CHECK(sum_fake.count == 32 && !sum_fake.beats_both_controls);
+    CHECK(std::abs(sum_fake.mean_norm_ratio - kShrink) < 1e-14);
+    CHECK(std::abs(sum_fake.mean_net_gain_vs_temp) < 1e-14);
+    CHECK(sum_rand.count == 32 && std::abs(sum_rand.mean_net_gain_vs_orth) < 0.15);
+    CHECK(sum_real.count == 32 && sum_real.beats_both_controls);
+    CHECK(sum_real.mean_net_gain_vs_temp > 1.0 &&
+          sum_real.mean_net_gain_vs_orth > 1.0);
+
+    // (d) Direct reference cross-check & edge cases (Delta=0, V=2, V=1, NaN)
+    const double ref_g_real =
+        ref_log_softmax_at(z2_real, 1) - ref_log_softmax_at(z1, 1);
+    CHECK(std::abs(r_real.gain_pass2 - ref_g_real) < 1e-13);
+
+    const auto r_zero_d = gl::evaluate_ghost_controls(z1.data(), z1.data(), V, 1);
+    CHECK(r_zero_d.valid && r_zero_d.orth_valid && !r_zero_d.beats_both_controls);
+    CHECK(r_zero_d.net_gain_vs_temp == 0.0 && r_zero_d.net_gain_vs_orth == 0.0);
+
+    const std::vector<double> v2_1 = {3.0, 1.0};
+    const std::vector<double> v2_2 = {2.0, 3.0};
+    const auto r_v2 = gl::evaluate_ghost_controls(v2_1.data(), v2_2.data(), 2, 1);
+    CHECK(r_v2.valid && r_v2.orth_valid && r_v2.max_orth_cos_z1 < 1e-12);
+
+    const std::vector<double> v1_1 = {3.0};
+    const std::vector<double> v1_2 = {2.0};
+    const auto r_v1 = gl::evaluate_ghost_controls(v1_1.data(), v1_2.data(), 1, 0);
+    CHECK(r_v1.valid && !r_v1.orth_valid && !r_v1.beats_both_controls);
+
+    std::vector<double> z_nan = z1;
+    z_nan[0] = std::numeric_limits<double>::quiet_NaN();
+    CHECK(!gl::evaluate_ghost_controls(z_nan.data(), z1.data(), V, 1).valid);
+
+    std::printf("[evaluate_ghost_controls] fake(gain=%.6f, temp=%.6f, net_temp=%.3e) "
+                "real(net_temp=%.6f, net_orth=%.6f, norm_ratio=%.4f)\n",
+                r_fake.gain_pass2, r_fake.gain_temp_ctrl, r_fake.net_gain_vs_temp,
+                r_real.net_gain_vs_temp, r_real.net_gain_vs_orth,
+                r_real.norm_ratio);
+}
+
+}  // namespace
+
+int main() {
+    test_bayes_gamma_mixture();
+    test_ghost_generate_gate();
+    test_verify_ghost_frontier();
+    test_evaluate_ghost_controls();
+
+    std::printf("SUMMARY: passed=%d failed=%d\n", g_passed, g_failed);
+    return (g_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
+}
