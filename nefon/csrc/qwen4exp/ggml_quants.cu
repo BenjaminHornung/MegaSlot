@@ -7751,7 +7751,34 @@ void launch_iq_q8in_dispatch(
     const int gx32 = (N + 31) / 32;
     static const int sk_target = []() {
         const char* e = std::getenv("NEFON_IQ_SK_TARGET");
-        return (e && e[0]) ? std::max(1, std::atoi(e)) : 1536;
+        if (e && e[0]) return std::max(1, std::atoi(e));
+#if defined(__HIP_PLATFORM_AMD__)
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            prop.multiProcessorCount > 0) {
+#if defined(NEFON_HIP_ARCH_RDNA35) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
+            // RDNA3.5 UMA iGPUs (890M gfx1150, AI HX gfx1151): keep split-K conservative to avoid
+            // atomicAdd / cudaMemsetAsync overhead on unified LPDDR5X.
+            return std::max(128, prop.multiProcessorCount * 16);
+#else
+            const bool is_rdna35 = (std::strncmp(prop.gcnArchName, "gfx115", 6) == 0);
+            const bool is_rdna34 = (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
+                                    std::strncmp(prop.gcnArchName, "gfx12", 5) == 0);
+            if (prop.integrated != 0 || is_rdna35) {
+                return std::max(128, prop.multiProcessorCount * 16);
+            }
+            if (is_rdna34) {
+                // Discrete RDNA3/4 (e.g. RX 7900 XTX: 48 WGPs = 96 CUs -> 1536 CTAs).
+                return std::max(512, prop.multiProcessorCount * 2 * 16);
+            }
+            return std::max(256, prop.multiProcessorCount * 8);
+#endif
+        }
+        return 256;
+#else
+        return 624;
+#endif
     }();
     const int sk = (gx32 < sk_target && n_sb >= 4) ? std::min(12, std::max(1, sk_target / gx32)) : 1;
     if (sk > 1) {
