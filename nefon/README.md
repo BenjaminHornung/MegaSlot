@@ -155,6 +155,7 @@ CUDA_VISIBLE_DEVICES=0 ./build/megaslot-serve \
 | `--mslot-cache <path\|dir>` | *(off)* | `.mslot` hashed GPU-arena fast-boot cache (`MEGASLOT_MSLOT_CACHE`; `44.13 s` → `5.29–6.84 s`, `4/4` SHA-256 parity; bypassed while `--lora-slot0`/`--lora-slot1`/`--lora-runtime` is active) |
 | `--lora-slot0 <dir[:scale]>` | *(off)* | Always-on reversible Slot 0 (`OPSDC`) runtime LoRA (`alpha_0 ∈ [0.0, 1.15]`, live `GET/POST /api/slot0`) |
 | `--lora-slot1 <dir[:scale]>` | *(off)* | Always-on locked Slot 1 (`Δ_t` Living Core) runtime LoRA |
+| `--opdiag-slot0/1/2 <path[:scale]>` | *(off)* | `[C]` `687dc10` — Optional `OP-Diag` EXL3 scale-shadow deltas (`56`/`112` tensors, `28.88 MiB` Host RAM, `0.00 MiB` VRAM, `0.00 ms/step`; `NEFON_OPDIAG_SLOT0/1/2`) |
 | `--lora-runtime <spec>` | *(off)* | NemoChonk Slot 2 phase-gated runtime LoRA registry (`name=dir[:scale][:phase=all\|think\|answer],...`, `128 MiB` VRAM hot-pool, `0 µs` swap) |
 | `--lora-pinned <name>` | *(off)* | Server-level pinned Slot 2 runtime LoRA inherited by untagged requests (`MEGASLOT_LORA_PINNED`) |
 | `--no-web-ui` | *(off)* | Headless mode: disable `/` and `/ui` HTML routes (`404` JSON) while keeping API routes active (`MEGASLOT_NO_WEB_UI=1`) |
@@ -300,7 +301,7 @@ With session resume on, a small unrelated request (title generation, prediction;
   - `/?tab=settings` — Live `POST /api/config`, SSD Cache Limit dry-run preview, one-way `LOCK RO`, & copy-paste `pi` / Claude Code / `curl` config snippets
   - `/?demo=1` — Sample telemetry preview mode
 - `GET /health` — Server status, cached VRAM arena usage (no live `cudaMemGetInfo()` during capture), active adapters, and context capacity
-- `GET /api/stats` — Live JSON telemetry (prefix ring hits/restores, tail snapshots, speculative stats, LoRA status)
+- `GET /api/stats` — Live JSON telemetry (prefix ring hits/restores, tail snapshots, speculative stats, LoRA status; `[C]` `687dc10` adds `opdiag`)
 - `GET /api/ui-snapshot?since_seq=&since_trace=` — Unified incremental UI snapshot incl. `gpu_telemetry` (`-62.5%` to `-69.8%` smaller deltas)
 - `GET /api/live-session` — Bounded, thread-safe passive external-client observer (`pi`, Claude Code, Cursor, API) + 4 drift circuit breakers + `PREFIX_BUST` X-Ray (`MEGASLOT_UI_LIVE_MONITOR=0` strips text)
 - `GET /api/live-session/stream` — `10 Hz` coalesced SSE snapshot stream incl. `gpu_telemetry` (max **4** viewers; `5th → 503`; `+0.42%` @ `T1` / `-0.18%` @ `T2 Warm`; `0` HIP capture errors)
@@ -318,6 +319,8 @@ With session resume on, a small unrelated request (title generation, prediction;
 - `POST /v1/messages` — Native Anthropic Messages API (streaming SSE `thinking` / `text` / `tool_use` blocks and non-streaming JSON)
 - `POST /v1/messages/count_tokens` — Exact token counter for Anthropic Messages requests
 
+> **Core-v6 Live `[M]` & Wave-3A `[C]`:** On RX 7900 XTX (`Core v6` + `FastMTP-v6-256 v3`, `10,112/10,112` experts in `19.52 GiB` VRAM), live Base (`a0=0.0`, `evict=OFF`) reaches **`325.6 tok/s`** Code / **`199.8 tok/s`** DE / **`443.9 tok/s`** Math; co-active **3-slot LoRA (`P2-B` + `EVICT v3` + `Block 3A`, `23.70/24.52 GiB`)** runs `18.6K` NIAH at **`106.1 tok/s`** (`Needle PASS`) and short Math/Code/DE at **`149.6` / `126.3` / `91.0 tok/s`**. Commit **`687dc10` (`46/46` CPU suites PASS, `[C]` awaiting Opus + GPU gate)** adds Block-1C `NEFON_LORA_QKV_2STAGE=1` (`912 → 144` launches/step), `OP-Diag` `--opdiag-slot0/1/2`, `LongCtx4MController` (`W3A-3`, opt-in flags `=0`), and `PERSIST` `kDefaultMaxToolNudges=0` + `tool_xml_in_think` disarm. See [Benchmarks](../docs/wiki/Benchmarks-RX-7900-XTX.md) and [CLI Flags](../docs/wiki/CLI-and-Environment-Flags.md).
+>
 > **Core-v6 sampler masks & opt-in `TurboChip v3`:** `megaslot-serve` applies a Core-v6 reserved token `-inf` mask on IDs `992..995` and a hard `[THINK]` (**Token ID `34`**) `-inf` mask when `reasoning_effort=="none"` (exact `0` think tokens). `NEFON_TURBOCHIP_V3=0` and `NEFON_NEMOCHONK_SPEC_ALWAYS_D0=0` stay opt-in (RX 7900 XTX A/B: legacy `200.94 / 208.56` vs. `v3` `194.32 / 202.25 wtd tok/s`); pass `MEGASLOT_MTP_PROFILE=1` for `[mtp-prof]` logs. Daily Windows/WSL2 launch: [`../scripts/start_megaslot.ps1`](../scripts/start_megaslot.ps1) (starts telemetry bridge + `megaslot-serve` + optional `studio/megaslot_studio.py`) and [`../scripts/megaslot_clm_sync.py`](../scripts/megaslot_clm_sync.py).
 
 ### OpenAI example

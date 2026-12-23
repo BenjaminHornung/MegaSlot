@@ -82,24 +82,35 @@ Measured directly on **1× AMD Radeon RX 7900 XTX 24 GB (`gfx1100`, ROCm 10.3)**
 
 ---
 
-## 1c. `Core v6` + `FastMTP-v6-256 v3`, Block 0 & Block 1+2 Live Silicon Verification `[M]`
+## 1c. `Core v6` + `FastMTP-v6-256 v3`, Wave 2 & `Phase B1 Slot 1` Live Silicon Verification `[M]`
 
 Measured live on **1× AMD Radeon RX 7900 XTX 24 GB (`gfx1100`, WSL2 ROCm 10.3)**, deployed on `:4481`:
-- **VRAM Residency (`23.70 / 24.52 GiB` total):** `10,112 / 10,112` experts (`9,856` trunk + `256` MTP) `100%` VRAM-resident in **`19.52 GiB`**, plus Slot 0 (`110.8 MiB`), Slot 2 (`27.7 MiB`), Decensor (`288 KiB`), and fixed **`8 MiB`** `StreamIndex` score buffer.
+- **VRAM Residency (`23.70 / 24.52 GiB` total):** `10,112 / 10,112` routed experts (`9,856` trunk + `256` MTP) `100.0%` VRAM-resident in **`19.52 GiB`** (`0` RAM/NVMe misses, `0.0 GiB` DMA), plus `Slot 0` (`110.76 MiB`), `Slot 1` (`Phase B1 Super-Living-Core`, `r=32`, `55.38 MiB` EMA BF16, SSL-orthogonal), `Slot 2` (`code_debug`, `27.69 MiB`), Decensor (`288 KiB`), and fixed **`8 MiB`** `StreamIndex` score buffer.
 
-### A. `Core v6` Decode Throughput (`evict=OFF`, `temp=0.0`, `effort=low`)
+### A. `Core v6` Base Decode Throughput (`Slot 0 a0=0.0`, `evict=OFF`, `temp=0.0`, `effort=low`)
 
-*(Unthrottled legacy `k_cap=3` prior; prior now also fixed in `evict_planner.hpp` for the next build.)*
-
-| Workload | Base (`a0=0.0`) | Active Slot 0 (`a0=1.0`) | Notes |
+| Workload | Base (`a0=0.0`) | Pre-Wave-2 `Slot 0` (`a0=1.0`) | Notes |
 | :--- | :---: | :---: | :--- |
-| **Code** | **`325.6 tok/s`** (`74.4%` acc, `avg_acc=3.52`) | **`202.9 tok/s`** (`72.0%` acc, `avg_acc=2.84`) | `temp=0.0`, `effort=low` |
-| **German** | **`199.8 tok/s`** (`52.3%` acc, `avg_acc=1.38`) | **`122.5 tok/s`** (`44.2%` acc, `avg_acc=1.09`) | `temp=0.0`, `effort=low` |
-| **Math** | **`443.9 tok/s`** (`avg_acc=5.25` warm CLM) | **`169.3 tok/s`** (`avg_acc=2.39`) | Warm `.clm` |
+| **Code** | **`325.6 tok/s`** (`74.4%` acc, `avg_acc=3.52`) | `202.9 tok/s` (`18.36 ms/step`, `72.0%` acc, `avg_acc=2.84`) | `temp=0.0`, `effort=low` |
+| **German** | **`199.8 tok/s`** (`10.86 ms/step`, `52.3%` acc, `avg_acc=1.38`) | `122.5 tok/s` (`44.2%` acc, `avg_acc=1.09`) | `temp=0.0`, `effort=low` |
+| **Math** | **`443.9 tok/s`** (`avg_acc=5.25` warm CLM) | `169.3 tok/s` (`avg_acc=2.39`) | Warm `.clm` |
 
-> **Honest Bottleneck Note `[M]`:** Active Slot 0 (`152` targets × 2 stages = **`304` serialized HIP launches**) costs **`~5.8 ms/step`** on `gfx1100` due to wave-drain launch latency (`~18 µs/launch`, **not** HBM bandwidth). This is directly targeted by **P2-B** vertical 3-slot fusion (`912 → 304` nodes), upcoming horizontal shared-`x` LoRA fusion, and **P2-A** `OP-Diag` (`0.00 ms/step`).
+### B. Live Wave 2 + `Phase B1 Slot 1` Co-Active 3-Slot LoRA (`[M]`)
 
-### B. Blocks 0–2 Silicon Gates (`[M]`)
+Configuration: **P2-B Fused 3-Slot LoRA=ON** + **`EVICT v3=ON`** + **`Block 3A Exact Union Verify=ON`** (`23.70 / 24.52 GiB` total VRAM, `100.0%` expert residency, `Slot 0` `110.76 MiB` + `Slot 1` `55.38 MiB` + `Slot 2` `27.69 MiB`):
+
+| Workload | Measured Live `[M]` (`Slot 0 + Slot 1` / 3-Slot) | `Slot 0` Alone vs. Pre-Wave-2 | Notes |
+| :--- | :---: | :---: | :--- |
+| **`18.6K` NIAH (`in=18,639`)** | **`106.1 tok/s`** (`22.12 ms/real-step`, `spec_avg=1.47`) | **`20.01 ms/real-step`** vs. `22.9–25.7 ms/step` | Prefill **`2,607 tok/s`**, **Needle PASS** |
+| **Short Math (`temp=0.0`, `effort=low`)** | **`149.6 tok/s`** (`19.64 ms/real-step`) | — | `Slot 0 + Slot 1` co-active |
+| **Short Code (`temp=0.0`, `effort=low`)** | **`126.3 tok/s`** (`18.43 ms/real-step`) | **`14.95 ms/real-step`** vs. `18.36 ms/step` | `Slot 0 + Slot 1` co-active |
+| **Short DE (`temp=0.0`, `effort=low`)** | **`91.0 tok/s`** (`15.44 ms/real-step`) | — | `Slot 0 + Slot 1` co-active |
+| **`/api/warm` (`P1-1`)** | **`0.08 s`** | — | Warm cache path |
+| **Persistent Mode (`seq=8` + `seq=27` fixes)** | **`0` leak** | — | Post-think latch verified live |
+
+> **Honest Launch-Latency Bottleneck & Block-1B A/B `[M]`:** Pre-Wave-2 active Slot 0 (`152` targets × 2 stages = **`304` serialized HIP launches**) cost **`~5.8 ms/step`** on `gfx1100` due to wave-drain launch latency (`~18 µs/launch`, **not** HBM bandwidth). **P2-B** vertical 3-slot fusion (`912 → 304` nodes) cut `Slot 0` step time immediately (`18.36 → 14.95 ms/real-step` short Code; `22.9–25.7 → 20.01 ms/real-step` `18.6K` NIAH). Testing single-pass **Block-1B (`NEFON_LORA_SINGLE_PASS=1`)** on real RX 7900 XTX silicon **regressed to `33.06 ms/step`** because 1–4 CTAs/target under-occupied `gfx1100`'s 96 CUs — so `NEFON_LORA_SINGLE_PASS` is defaulted to **`0` (opt-in)** and superseded by 2-stage **Block-1C (`[C]`, commit `687dc10`)**.
+
+### C. Blocks 0–2 Silicon Gates (`[M]`)
 
 | Block / Fix | Result | Key Measurement |
 | :--- | :---: | :--- |
@@ -110,18 +121,28 @@ Measured live on **1× AMD Radeon RX 7900 XTX 24 GB (`gfx1100`, WSL2 ROCm 10.3)*
 
 ---
 
-## 1d. Wave-2 Verification Status `[CPU-verified / Pending GPU Gate]`
+## 1d. Remaining Wave-2 Items `[CPU-verified / Pending GPU Gate]`
 
-Pending adversarial review and RX 7900 XTX silicon gate — **not yet counted as `[M]` GPU-verified**:
+`P2-B` (`NEFON_LORA_FUSED_MULTISLOT=1`), `Block 3A` (`NEFON_DSA_EXACT_UNION_VERIFY=1`), `EVICT v3`, and `seq=8`/`seq=27` persistent fixes are now **live `[M]`** (Section 1c above). Remaining standalone / opt-in Wave-2 items pending GPU gate:
 
 | Work Item | Flag / Header | Verification Evidence (`[CPU-verified / Pending GPU Gate]`) |
 | :--- | :--- | :--- |
-| **Block 3 (`Exact Union Verify M≤11`)** | `NEFON_DSA_EXACT_UNION_VERIFY=1`, `NEFON_MTP_TRUNK_SEEDED_UNION=0` | Bit-exact indirect remap preserving `k=2048` softmax parity; `0.00 MiB` extra VRAM (`+0.173 MiB` opt-in MTP seed); **`5–40 VGPRs / 0 spills / 16 waves/SIMD`** compile-checked on `gfx1100` |
+| **Block 3B (`MTP Trunk-Seeded Union`)** | `NEFON_MTP_TRUNK_SEEDED_UNION=0` (opt-in) | `+0.173 MiB` VRAM (`kMtpSeedWindowTokens=256`, `kMtpSeedMaxCap=45,312`); off by default |
 | **Block 4A (`W-BALSA-38` / `RQ-BALSA-28` / `Page-BALSA` / `GVR`)** | `nemochonk_wbalsa.hpp` | SymPy-proven certified upper-bound pruning; **`0` FN / `0` violations** across `100K` pairs & `65K`-key sweeps; **`+10.09 dB`** prefix SQNR via subspace `R-WHT-64⊕64` |
-| **P2-A (`OP-Diag` EXL3 Scale-Shadow)** | `NEFON_OPDIAG_SHADOW=0` (opt-in) | `~28.875 MiB` host binary16 base shadow, `0` extra VRAM, **`0` ULP drift** across `10,000` random multi-slot swaps, **`0.099 ms`** sparse swap, **`0.00 ms/step`** decode overhead |
-| **P2-B (`Fused Vertical 3-Slot Runtime LoRA`)** | `NEFON_LORA_FUSED_MULTISLOT=1` | Collapses Slot 0+1+2 from **`912 → 304`** graph nodes; **`45/28 VGPRs / 0 spills / 16 waves/SIMD`** compile-checked on `gfx1100` |
-| **P2-C (`Session-Slots Stufe 1` + Post-Think Latch Fix)** | `NEFON_TOOLWAIT_PREEMPT=1`, `NEFON_TOOLWAIT_TTL_MS=30000`, `NEFON_WARM_CHUNK_PREEMPT=1` | `4–8` DDR5 hot-slots (`30.19 MiB` GDP-H3 state), `TOOL_WAIT_HOT` (`0 B` eviction), `512`-tok chunk-preemptible warm, `HybridCowPrefixTree` (**`105/105 ASan+UBSan PASS`**), `observe_think_phase(false)` latch fix |
-| **EVICT `FastMTP-v6-256 v3` Prior Fix** | `evict_planner.hpp` | Replaces legacy `k_cap=3` prior starvation with calibrated `Mtp` priors (`{0.74, 0.62, 0.52, 0.44, 0.36, 0.28}`) |
+| **P2-C (`Session-Slots Stufe 1`)** | `NEFON_TOOLWAIT_PREEMPT=1`, `NEFON_TOOLWAIT_TTL_MS=30000`, `NEFON_WARM_CHUNK_PREEMPT=1` | `4–8` DDR5 hot-slots (`30.19 MiB` GDP-H3 state), `TOOL_WAIT_HOT` (`0 B` eviction), `512`-tok chunk-preemptible warm, `HybridCowPrefixTree` (**`105/105 ASan+UBSan PASS`**) |
+
+---
+
+## 1e. Wave-3A Capabilities `[C]` — Commit `687dc10` (`46/46` CPU Suites PASS, NOT Live Yet)
+
+Committed at `687dc10` and awaiting **Opus review + RX 7900 XTX GPU gate** before live deploy — **do not treat as `[M]` live yet**:
+
+| Wave-3A Capability | CLI / Env Flag (Default) | Design & `[C]` Verification |
+| :--- | :--- | :--- |
+| **Block-1C (`W3A-1`)** | `NEFON_LORA_QKV_2STAGE=1` | 2-stage horizontal `{wq,wk,wv}` + vertical 3-slot LoRA: **`192` CTAs** Stage 1, **`72–128` CTAs** Stage 2 @ `BT=64`, **`16 waves/SIMD`**, **`0` spills**, **`912 → 144` launches/step** (supersedes `NEFON_LORA_SINGLE_PASS=0`) |
+| **`OP-Diag` EXL3 Scale-Shadow** | `--opdiag-slot0/1/2` / `NEFON_OPDIAG_SLOT0/1/2` (`""`), `NEFON_OPDIAG_SHADOW=0` | Loads real 2-scale (`Phase B1`, **`56` tensors**) and 4-scale (`Phase C-1`, **`112` tensors**) `exl3_gains_delta.safetensors` with immutable Host-RAM binary16 base shadow embedded into FP32 (**`28.88 MiB`** Host RAM for 2-scale `Core v6`, **`0.00 MiB` VRAM**, **`0.00 ms/step`**, **`0` ULP swap-drift**; exposed in `/api/stats.opdiag`) |
+| **`LongCtx4MController` (`W3A-3`)** | 9 opt-in `NEFON_*` flags (all default `0`) | Unified `256K → 1M → 4M` native & `Delta-Seam/.mcard` orchestration controller (**`217/217` CPU+ASan PASS**; `is_legacy_256k_noop() == true` at defaults) |
+| **`PERSIST` Tool-Round & Raw Tool-XML Guard (`W3A-5`)** | `NEFON_PERSISTENT_MAX_NUDGES=6` (`kDefaultMaxToolNudges=0`) | Disables persistent nudges on active tool rounds (`kDefaultMaxToolNudges=0`) + immediate **`tool_xml_in_think`** disarm when raw tool markup appears inside `[THINK]` |
 
 ---
 

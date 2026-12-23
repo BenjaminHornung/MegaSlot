@@ -115,15 +115,11 @@ In **[MegaSlot Studio (`:4482`)](MegaSlot-Studio-Chat.md)**, the same checkpoint
 ### A. Live Silicon Verified Foundations `[M]` (1× RX 7900 XTX, WSL2 ROCm 10.3)
 - **Block 0 (`scripts/longctx_probes/probe_wsl2_pinned.cpp`):** Proved `hipHostMallocMapped` zero-copy pinned DDR5 up to **`9.50 GiB` monolithic** and **`9.844 GiB` slabbed** with full GPU kernel XOR round-trip (**`ZERO_COPY_4M_OK`**, debunking the alleged `~6.5 GiB` WSL2 cap). Unblocks slabbed zero-copy Host-KV up to `4M` in Block 6.
 - **Block 2 (`nemochonk_stream_index.hpp`, `NEFON_DSA_STREAM_INDEX=1`):** Fixed **`8 MiB`** BF16 (`<= 16 MiB` FP32) score buffer for **any** `max_seq_len >= 1` (`M_Q=64`, `B_K=65,536`, decode partition-merge Top-K `P <= 64`). Permanently eliminates the **`>599K` FP32 decode overflow** in both `=1` and legacy `=0` modes. Paired with the persist-loop fix and **`-7.5f` INT4 DC-bias fix**; passed **`17/17`** GPU parity (`852.4 µs/iter` decode stress) and **`381/381`** full GPU regression — live on `:4481`.
+- **Block 3A (`nemochonk_exact_union.hpp`, `NEFON_DSA_EXACT_UNION_VERIFY=1`):** Live `[M]`! Bit-exact indirect remap over deduplicated DSA Top-K (`M ∈ [2..11]`, `K ∈ [1..4096]`, `0.00 MiB` extra VRAM). Verified on `18.6K` NIAH (`106.1 tok/s`, `22.12 ms/real-step`, Prefill `2,607 tok/s`, Needle PASS).
 
-### B. Wave-2 `[CPU-verified / Pending GPU Gate]`
-- **Block 3 (`nemochonk_exact_union.hpp`, `NEFON_DSA_EXACT_UNION_VERIFY=1`):** Bit-exact indirect remap over deduplicated DSA Top-K (`M ∈ [2..11]`, `K ∈ [1..4096]`, `3` radix passes `<= 16.78M` tok / `4` passes `<= 2^31 - 1`, `0.00 MiB` extra VRAM; opt-in `NEFON_MTP_TRUNK_SEEDED_UNION=0` adds `+0.173 MiB`). Compile-checked on `gfx1100`: `5–40 VGPRs`, `0` spills, `16 waves/SIMD`.
-- **Block 4A (`nemochonk_wbalsa.hpp`):** SymPy-proven certified upper-bound pruning core covering:
-  - **`W-BALSA-38`** (`38 B/tok`: INT4 prefix + FP8 E4M3FN ceil tail norm computed strictly from dequantized `k_hat_T` + flags),
-  - **`RQ-BALSA-28`** (`28 B/tok`: `16 B` `R-WHT-32` INT4 prefix + FP16 scale + FP16-ceil residual norm w/ **bit-15 free OOD Vault tag** + `8 B` residual sketch),
-  - **`Page-BALSA`** (`PageBalsa64` & `68 B` `PageBalsaBucket68`, radius around dequantized FP8 centroid `mu_hat`), and
-  - **`GVR`** lossless threshold seeding (`recent_256 ∪ sink_32 ∪ strided`).
-  - Subspace **`R-WHT-64⊕64`** yields **`+10.09 dB`** prefix SQNR with **`0` false negatives / `0` violations** across `100K` pairs & `65K`-key sweeps.
+### B. Wave-3A `LongCtx4MController` `[C]` (`687dc10`) & Remaining CPU-Verified Modules
+- **`LongCtx4MController` (`W3A-3`, `nemochonk_longctx_4m_controller.hpp`, `[C]` — `217/217` CPU+ASan PASS, awaiting Opus + GPU gate):** Unified `256K → 1M → 4M` native & `Delta-Seam/.mcard` orchestration controller spanning Blocks 2–7A with `size_t`-safe byte planning against `24,516.8 MiB` VRAM & `47 GiB` WSL2 DDR5 and Defect-D6 disjoint `.mcard` `K_card` heap (`tag=1` vs `K_live` `tag=0`). All 9 opt-in flags (`NEFON_MTP_TRUNK_SEEDED_UNION`, `NEFON_DSA_WBALSA`, `NEFON_DSA_HOMOTHETIC_K`, `NEFON_DSA_LAYER_ALLOC_K`, `NEFON_DSA_RELAY`, `NEFON_DSA_RQBALSA_4M`, `NEFON_HOT_SLOTS_INDIRECT`, `NEFON_DELTA_SEAM_INJECT`, `NEFON_MCARD_ISOLATED_HEAP`) default to **`0`** (`is_legacy_256k_noop() == true`).
+- **Block 4A (`nemochonk_wbalsa.hpp`, `[CPU-verified / Pending GPU Gate]`):** SymPy-proven certified upper-bound pruning core covering `W-BALSA-38`, `RQ-BALSA-28`, `Page-BALSA`, and `GVR` (`+10.09 dB` prefix SQNR via subspace `R-WHT-64⊕64`, `0` FN / `0` violations across `100K` pairs & `65K`-key sweeps).
 - **P2-C (`nemochonk_session_scheduler.hpp`, `105/105 ASan+UBSan PASS`):** `HybridCowPrefixTree` (`256`/`512`-tok refcounted CoW KV/index pages decoupled from fixed `30.19 MiB` GDP-H3 checkpoints), `4–8` DDR5 hot-slots (`ROCm/hip#3887` indirect pointer table), `TOOL_WAIT_HOT` (`0 B` primary eviction), and `512`-tok chunk-preemptible `/api/warm`.
 
 ### C. Locked Roadmap Blueprint

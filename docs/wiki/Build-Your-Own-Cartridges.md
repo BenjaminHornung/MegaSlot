@@ -28,7 +28,7 @@ flowchart LR
 |---|---:|---|---|---|
 | **`Core_0`** | ~22 GiB | GPU VRAM (frozen) | Base language, reasoning, multilingual & code fluency | Rarely (major releases) |
 | **`Slot 0` — Thinking Efficiency** | ~12.4 MiB | GPU VRAM (reversible `α₀`) | Shorter, sharper `[THINK]` traces without hurting accuracy (e.g. `OPSDC`) | Per `Core` release |
-| **`Slot 1` — Living Core (`Δ_t`)** | ~15–22 MiB | GPU VRAM (`OPLoRA` / `Swift-LoRA`) | Your coding habits, debugging style, and recurring preferences | Weekly / bi-weekly |
+| **`Slot 1` — Living Core (`Δ_t`)** | ~15–55 MiB *(live `Phase B1` `r=32`: `55.38 MiB` EMA BF16)* | GPU VRAM (`OPLoRA` / `Swift-LoRA`, SSL-orthogonal) | Your coding habits, debugging style, and recurring preferences | Weekly / bi-weekly |
 | **`Slot 2` — Domain (`Standard S`)** | ~15–22 MiB | GPU VRAM (`--lora-runtime`) | UI/design tone, technical writing, narrow API/domain style | Per domain |
 | **`Slot 2` — Domain (`Power LoopCart`)** | ~10–27 MiB *(opt. Expert-Pack ~150 MiB)* | GPU VRAM (`MAX_ACTIVE_LOOPERS=1`) | Multi-step planning, tricky code edits, spatial/CAD reasoning | Per domain (Post-`Core v6` roadmap) |
 | **`MemCard V2.5`** | **`0 MiB` VRAM** | CPU RAM + on-demand KV injection | Fast-changing library versions, team ADRs, internal APIs, docs | Anytime (minutes, 0 GPU) |
@@ -266,6 +266,13 @@ Mount one or more runtime LoRA adapters without evicting a single base MoE exper
 
 - Switch `--lora-pinned` live at runtime via **`POST /api/config`** (`{ "pinned_lora": "ui" }`, returns `409` if mid-turn) or from **Tab 4 (`SETTINGS`)** in Web UI `v4.1`.
 - Lock out all Living Core mutation routes (`POST /v1/living-core/*` → HTTP `403`) via `--living-core-readonly` or the one-way **`LOCK RO`** button.
+
+### Optional `OP-Diag` EXL3 Scale-Shadow (`[C]` `687dc10` — Awaiting Opus + GPU Gate)
+For EXL3 Hadamard-scale deltas (`exl3_gains_delta.safetensors`), Wave-3A adds zero-VRAM-overhead scale-shadow slots (not live until Opus + GPU gate passes):
+- `--opdiag-slot0 <path[:scale]>` / `NEFON_OPDIAG_SLOT0`
+- `--opdiag-slot1 <path[:scale]>` / `NEFON_OPDIAG_SLOT1`
+- `--opdiag-slot2 <path[:scale]>` / `NEFON_OPDIAG_SLOT2`
+- Supports both 2-scale (**`Phase B1`**, `56` tensors) and 4-scale (**`Phase C-1`**, `112` tensors) checkpoints against an immutable Host-RAM binary16 base shadow embedded losslessly into FP32 (`28.88 MiB` Host RAM for 2-scale `Core v6`, `0.00 MiB` VRAM, `0.00 ms/step`, `0` ULP swap-drift). Active slot metadata is exposed in `/api/stats.opdiag` (and `/api/ui-snapshot.opdiag`).
 
 ---
 
