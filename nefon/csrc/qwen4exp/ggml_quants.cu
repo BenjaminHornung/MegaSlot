@@ -10763,6 +10763,20 @@ bool launch_ggml_q4k_gate_up_silu_wmma_bf16(
     int, int, int, cudaStream_t) {
     return false;
 }
+bool supports_iq_linear_q8_in(uint32_t) {
+    return false;
+}
+bool launch_ggml_iq_linear_q8_in(
+    uint32_t, const void*, const int8_t*, const float*,
+    float*, int, int, int, cudaStream_t) {
+    return false;
+}
+bool launch_ggml_iq_gate_up_silu_q8_in(
+    uint32_t, const void*, uint32_t, const void*,
+    const int8_t*, const float*, int8_t*, float*,
+    int, int, int, cudaStream_t) {
+    return false;
+}
 #if defined(__HIP_PLATFORM_AMD__)
 bool launch_ggml_q4k_linear_q8_in(
     const void*, const int8_t*, const float*, const float*, float*,
@@ -10934,29 +10948,10 @@ void ggml_linear_q4k_pair_q8in_dp4a_cuda_kernel(
 }
 #endif
 
-#if !defined(__HIP_PLATFORM_AMD__) || !defined(NEFON_HIP_WMMA_GFX11)
-bool supports_iq_linear_q8_in(uint32_t /*type*/) {
-    return false;
-}
-
-bool launch_ggml_iq_linear_q8_in(
-    uint32_t /*type*/, const void* /*W_dev*/,
-    const int8_t* /*x_i8*/, const float* /*x_scale*/,
-    float* /*y_f32*/, int /*M*/, int /*N*/, int /*K*/, cudaStream_t /*stream*/) {
-    return false;
-}
-bool launch_ggml_iq_gate_up_silu_q8_in(
-    uint32_t /*type_gate*/, const void* /*W_gate*/,
-    uint32_t /*type_up*/, const void* /*W_up*/,
-    const int8_t* /*x_i8*/, const float* /*x_scale*/,
-    int8_t* /*y_i8*/, float* /*y_scale*/,
-    int /*M*/, int /*N*/, int /*K*/, cudaStream_t /*stream*/) {
-    return false;
-}
+#if !defined(__HIP_PLATFORM_AMD__)
 bool launch_ggml_q4k_linear_q8_in(
     const void* W_dev, const int8_t* x_i8, const float* x_scale, const float* x_sum,
     float* y_f32, int M, int N, int K, cudaStream_t stream) {
-#if !defined(__HIP_PLATFORM_AMD__)
     if (M <= 0 || M > 16 || (K & 255) != 0 || (std::getenv("NEFON_NO_Q8IN") != nullptr)) return false;
     const size_t rb = row_bytes(uint32_t(GgmlType::Q4_K), K);
     if (((reinterpret_cast<uintptr_t>(W_dev) & 15u) != 0) || ((rb & 15u) != 0)) return false;
@@ -10966,15 +10961,10 @@ bool launch_ggml_q4k_linear_q8_in(
         y_f32, nullptr, nullptr, nullptr, nullptr, M, N, K, rb, false);
     HF_CUDA_CHECK(cudaPeekAtLastError());
     return true;
-#else
-    (void)W_dev; (void)x_i8; (void)x_scale; (void)x_sum; (void)y_f32; (void)M; (void)N; (void)K; (void)stream;
-    return false;
-#endif
 }
 bool launch_ggml_q4k_pair_q8_in(
     const void* W0_dev, const void* W1_dev, const int8_t* x_i8, const float* x_scale, const float* x_sum,
     float* y0_f32, float* y1_f32, int M, int N, int K, cudaStream_t stream) {
-#if !defined(__HIP_PLATFORM_AMD__)
     if (M <= 0 || M > 16 || (K & 255) != 0 || (std::getenv("NEFON_NO_Q8IN") != nullptr)) return false;
     const size_t rb = row_bytes(uint32_t(GgmlType::Q4_K), K);
     if (((reinterpret_cast<uintptr_t>(W0_dev) & 15u) != 0) ||
@@ -10985,11 +10975,6 @@ bool launch_ggml_q4k_pair_q8_in(
         x_i8, x_scale, x_sum, y0_f32, y1_f32, nullptr, nullptr, nullptr, M, N, K, rb, true);
     HF_CUDA_CHECK(cudaPeekAtLastError());
     return true;
-#else
-    (void)W0_dev; (void)W1_dev; (void)x_i8; (void)x_scale; (void)x_sum; (void)y0_f32; (void)y1_f32;
-    (void)M; (void)N; (void)K; (void)stream;
-    return false;
-#endif
 }
 bool launch_ggml_q4k_gate_up_silu_q8_in(
     const void*, const void*, const int8_t*, const float*, const float*,

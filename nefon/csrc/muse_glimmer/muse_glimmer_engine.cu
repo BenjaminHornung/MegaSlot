@@ -1428,28 +1428,35 @@ void MuseGlimmerEngine::forward_layer_impl(
             const bool wv_q4 = (M <= 16 && lw.wv.type == uint32_t(GgmlType::Q4_K));
             launch_mg_rmsnorm_i8(d_x_, lw.attn_norm, d_x_i8_, d_x_scale_, d_x_sum_, M, H, cfg_.rms_norm_eps, stream_);
             const bool all_q8 = (wq_iq || wq_q4) && (wg_iq || wg_q4) && (wk_iq || wk_q4) && (wv_iq || wv_q4);
+            auto q4k_lin = [&](const QuantWeight& w, float* y_out, int N_dim, cudaStream_t s) {
+                if (w.is_q4k_t16) {
+                    ggml_q::launch_ggml_q4k_t16_linear_q8_in(w.ptr, d_x_i8_, d_x_scale_, d_x_sum_, y_out, M, N_dim, H, s, w.is_q4k_t16_kmaj);
+                } else {
+                    ggml_q::launch_ggml_q4k_linear_q8_in(w.ptr, d_x_i8_, d_x_scale_, d_x_sum_, y_out, M, N_dim, H, s);
+                }
+            };
             if (all_q8 && aux_stream_ != nullptr && std::getenv("NEFON_NO_PAR_STREAMS") == nullptr) {
                 (void)cudaEventRecord(fork_ev_, stream_);
                 (void)cudaStreamWaitEvent(aux_stream_, fork_ev_, 0);
                 if (wq_iq) ggml_q::launch_ggml_iq_linear_q8_in(lw.wq.type, lw.wq.ptr, d_x_i8_, d_x_scale_, d_q_, M, QD, H, stream_);
-                else ggml_q::launch_ggml_q4k_linear_q8_in(lw.wq.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_q_, M, QD, H, stream_);
+                else q4k_lin(lw.wq, d_q_, QD, stream_);
                 if (wg_iq) ggml_q::launch_ggml_iq_linear_q8_in(lw.wgate.type, lw.wgate.ptr, d_x_i8_, d_x_scale_, d_gate_, M, QD, H, aux_stream_);
-                else ggml_q::launch_ggml_q4k_linear_q8_in(lw.wgate.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_gate_, M, QD, H, aux_stream_);
+                else q4k_lin(lw.wgate, d_gate_, QD, aux_stream_);
                 if (wk_iq) ggml_q::launch_ggml_iq_linear_q8_in(lw.wk.type, lw.wk.ptr, d_x_i8_, d_x_scale_, d_k_, M, KVD, H, stream_);
-                else ggml_q::launch_ggml_q4k_linear_q8_in(lw.wk.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_k_, M, KVD, H, stream_);
+                else q4k_lin(lw.wk, d_k_, KVD, stream_);
                 if (wv_iq) ggml_q::launch_ggml_iq_linear_q8_in(lw.wv.type, lw.wv.ptr, d_x_i8_, d_x_scale_, d_v_, M, KVD, H, aux_stream_);
-                else ggml_q::launch_ggml_q4k_linear_q8_in(lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_v_, M, KVD, H, aux_stream_);
+                else q4k_lin(lw.wv, d_v_, KVD, aux_stream_);
                 (void)cudaEventRecord(join_ev_, aux_stream_);
                 (void)cudaStreamWaitEvent(stream_, join_ev_, 0);
             } else {
                 if (wq_iq) ggml_q::launch_ggml_iq_linear_q8_in(lw.wq.type, lw.wq.ptr, d_x_i8_, d_x_scale_, d_q_, M, QD, H, stream_);
-                else if (wq_q4) ggml_q::launch_ggml_q4k_linear_q8_in(lw.wq.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_q_, M, QD, H, stream_);
+                else if (wq_q4) q4k_lin(lw.wq, d_q_, QD, stream_);
                 if (wg_iq) ggml_q::launch_ggml_iq_linear_q8_in(lw.wgate.type, lw.wgate.ptr, d_x_i8_, d_x_scale_, d_gate_, M, QD, H, stream_);
-                else if (wg_q4) ggml_q::launch_ggml_q4k_linear_q8_in(lw.wgate.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_gate_, M, QD, H, stream_);
+                else if (wg_q4) q4k_lin(lw.wgate, d_gate_, QD, stream_);
                 if (wk_iq) ggml_q::launch_ggml_iq_linear_q8_in(lw.wk.type, lw.wk.ptr, d_x_i8_, d_x_scale_, d_k_, M, KVD, H, stream_);
-                else if (wk_q4) ggml_q::launch_ggml_q4k_linear_q8_in(lw.wk.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_k_, M, KVD, H, stream_);
+                else if (wk_q4) q4k_lin(lw.wk, d_k_, KVD, stream_);
                 if (wv_iq) ggml_q::launch_ggml_iq_linear_q8_in(lw.wv.type, lw.wv.ptr, d_x_i8_, d_x_scale_, d_v_, M, KVD, H, stream_);
-                else if (wv_q4) ggml_q::launch_ggml_q4k_linear_q8_in(lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_v_, M, KVD, H, stream_);
+                else if (wv_q4) q4k_lin(lw.wv, d_v_, KVD, stream_);
             }
             if (!(wq_iq || wq_q4) || !(wg_iq || wg_q4) || !(wk_iq || wk_q4) || !(wv_iq || wv_q4)) {
                 launch_mg_rmsnorm_bf16(d_x_, lw.attn_norm, d_x_bf16_, M, H, cfg_.rms_norm_eps, stream_);
