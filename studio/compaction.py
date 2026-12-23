@@ -545,6 +545,7 @@ class CompactionManager:
         max_retries: int = 3,
         max_rebase_attempts: int = 5,
         enabled: bool = True,
+        mcp_enabled: bool = True,
         is_chat_busy_fn: Optional[Callable[[str], bool]] = None,
         http_caller: Optional[Callable[..., Tuple[int, Optional[Dict[str, Any]], str]]] = None,
     ) -> None:
@@ -559,10 +560,20 @@ class CompactionManager:
         self.max_retries = max(1, int(max_retries))
         self.max_rebase_attempts = max(1, int(max_rebase_attempts))
         self.enabled = bool(enabled)
+        self.mcp_enabled = bool(mcp_enabled)
         self._is_chat_busy_fn = is_chat_busy_fn
         self._http_caller = http_caller
         self._workers_lock = threading.Lock()
         self._workers: Dict[str, threading.Thread] = {}
+
+    def is_any_active(self) -> bool:
+        with self._workers_lock:
+            if any(th.is_alive() for th in self._workers.values()):
+                return True
+        try:
+            return self.db.has_active_compaction_job()
+        except Exception:
+            return False
 
     def _call_engine(
         self,
@@ -582,22 +593,34 @@ class CompactionManager:
         messages: Sequence[Dict[str, Any]],
         *,
         header_effort: str,
-        effort_switch_mode: str,
+        target_effort: Optional[str] = None,
+        effort_switch_mode: Optional[str] = None,
+        tools: Optional[Sequence[Dict[str, Any]]] = None,
         chat_id: str,
     ) -> Tuple[bool, str]:
-        warm_effort = str(header_effort or "high").strip().lower()
-        if warm_effort == "persist":
-            warm_effort = "max"
+        from studio.megaslot_studio import resolve_effort_params
+
+        eff_target = str(target_effort or header_effort or "high").strip().lower()
+        plan = resolve_effort_params(header_effort, eff_target)
+        warm_effort = plan["reasoning_effort"]
+        eff_switch = (
+            effort_switch_mode
+            if effort_switch_mode is not None
+            else plan["effort_switch_header"]
+        )
         hdrs = {
             "X-MegaSlot-Priority": "background",
-            "X-MegaSlot-Effort-Switch": effort_switch_mode,
+            "X-MegaSlot-Effort-Switch": eff_switch,
             "X-MegaSlot-Session": chat_id,
         }
-        payload = {
+        payload: Dict[str, Any] = {
             "model": "megaslot",
             "messages": list(messages),
             "reasoning_effort": warm_effort,
         }
+        if tools:
+            payload["tools"] = list(tools)
+            payload["parallel_tool_calls"] = True
         for attempt in range(self.max_retries):
             status, _parsed, raw = self._call_engine("/api/warm", payload, headers=hdrs, timeout=60.0)
             if 200 <= status < 300:
@@ -726,6 +749,7 @@ class CompactionManager:
 
         job_id = job["id"]
         new_epoch_id: Optional[str] = None
+        warm_tools = self._build_warm_tools(chat)
         try:
             # ---- Step 2: Warm old prefix ----
             self.db.update_compaction_job(job_id, state="warming_old")
@@ -733,7 +757,8 @@ class CompactionManager:
             ok_w1, err_w1 = self._warm_with_retry(
                 old_prefix_msgs,
                 header_effort=header_effort,
-                effort_switch_mode=_effort_switch_for_header(cur_effort),
+                target_effort=cur_effort,
+                tools=warm_tools,
                 chat_id=chat_id,
             )
             if not ok_w1:
@@ -830,7 +855,8 @@ class CompactionManager:
             ok_w2, err_w2 = self._warm_with_retry(
                 new_prefix_msgs,
                 header_effort=header_effort,
-                effort_switch_mode=_effort_switch_for_header(header_effort),
+                target_effort=header_effort,
+                tools=warm_tools,
                 chat_id=chat_id,
             )
             if not ok_w2:
@@ -892,7 +918,8 @@ class CompactionManager:
                     ok_wr, err_wr = self._warm_with_retry(
                         new_prefix_msgs + delta_payload,
                         header_effort=header_effort,
-                        effort_switch_mode=_effort_switch_for_header(header_effort),
+                        target_effort=header_effort,
+                        tools=warm_tools,
                         chat_id=chat_id,
                     )
                     if not ok_wr:
@@ -920,14 +947,37 @@ class CompactionManager:
                 pass
             return {"status": "failed", "reason": str(exc), "job_id": job_id}
 
-    @staticmethod
-    def _assemble_system_content(chat: Dict[str, Any]) -> str:
-        parts: List[str] = []
-        if chat.get("system_prompt"):
-            parts.append(str(chat["system_prompt"]).strip())
-        if chat.get("context_header"):
-            parts.append(str(chat["context_header"]).strip())
-        return "\n\n".join(parts)
+    def _chat_tool_flags(self, chat: Dict[str, Any]) -> Tuple[bool, bool]:
+        web_mode = str(chat.get("web_mode") or "off").strip().lower()
+        web_ever = bool(chat.get("web_tools_ever_enabled")) or (
+            web_mode != "off" and self.mcp_enabled
+        )
+        include_web = bool(self.mcp_enabled and web_ever)
+        include_recall = bool(self.enabled and chat.get("compaction_enabled", 1))
+        return include_web, include_recall
+
+    def _build_warm_tools(self, chat: Dict[str, Any]) -> List[Dict[str, Any]]:
+        from studio.mcp_hub import CANONICAL_RECALL_TOOLS, CANONICAL_WEB_TOOLS
+
+        include_web, include_recall = self._chat_tool_flags(chat)
+        tools: List[Dict[str, Any]] = []
+        if include_web:
+            tools.extend(CANONICAL_WEB_TOOLS)
+        if include_recall:
+            tools.extend(CANONICAL_RECALL_TOOLS)
+        return tools
+
+    def _assemble_system_content(self, chat: Dict[str, Any]) -> str:
+        from studio.system_prompt import build_system_content
+
+        include_web, include_recall = self._chat_tool_flags(chat)
+        return build_system_content(
+            context_header=str(chat.get("context_header") or ""),
+            include_web=include_web,
+            include_recall=include_recall,
+            user_prompt=str(chat.get("system_prompt") or ""),
+            base_prompt=self.db.get_setting("studio_system_prompt", ""),
+        )
 
     def _replay_messages(
         self, chat_id: str, messages: Sequence[Dict[str, Any]]

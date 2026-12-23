@@ -7,6 +7,9 @@
   const RAIL_KEY = 'megaslot_studio_rail_collapsed';
   const AUTOSCROLL_KEY = 'megaslot_studio_autoscroll';
   const FONT_KEY = 'megaslot_studio_reading_font';
+  const CHAT_SIZE_KEY = 'megaslot_studio_chat_size';
+  const PIXEL_FX_KEY = 'megaslot_studio_pixel_fx';
+  const CHAT_SIZE_CYCLE = ['xs', 's', 'm', 'l'];
   const AUTOIMG_KEY = 'megaslot_studio_auto_img';
   const MEM_COLLAPSED_KEY = 'megaslot_studio_mem_collapsed';
   const MEM_SEC_KEY = 'megaslot_studio_mem_sec_collapsed';
@@ -205,9 +208,15 @@
     activeChat: null,
     messages: [],
     searchQuery: '',
+    searchResults: null,
+    searchScope: 'all',
+    searchReqSeq: 0,
+    searchSelectedIdx: -1,
+    lastTitleEventN: 0,
     renamingChatId: null,
     openMenuChatId: null,
     armedDeleteId: null,
+    armedDeleteAt: 0,
     armedDeleteTimer: null,
     armedRewind: null,
     streaming: false,
@@ -229,10 +238,17 @@
     autoScrollPaused: false,
     railCollapsed: false,
     readingFont: 'mono',
+    chatSize: 's',
+    sysPromptSettings: { default_prompt: '', custom_prompt: '', effective_prompt: '', is_custom: false, scope_note: '' },
+    sysModalTab: 'global',
     thinkOpenOverride: new Map(), // msgId -> boolean (true=open, false=closed)
     thinkFullExpanded: new Set(), // msgId -> show all lines instead of 3-line tail
+    thinkScrollPaused: new Set(), // msgId -> user scrolled up in 3-line think tail
     toolGroupOpenOverride: new Map(), // msgId -> boolean (true=open, false=closed)
     toolGroupShowAll: new Set(),      // msgId -> show all tool calls instead of last 3
+    toolGroupWheelScroll: new Set(),  // msgId -> unlocked earlier tool calls via mouse wheel
+    toolBodyScrollTop: new Map(),     // msgId -> preserved scrollTop in wheel-scroll tool group
+    toolDetailScrollTop: new Map(),   // toolId -> preserved scrollTop in open tool detail box
     streamFrozenKeys: new Map(),  // msgId -> string[] frozen block keys
     streamPatchTimer: null,
     streamLastPatchMs: 0,
@@ -251,7 +267,21 @@
     inferredLocation: '',
     autoImg: false,
     openToolIds: new Set(),
-    engineWasOnline: false
+    engineWasOnline: false,
+    slashOpen: false,
+    slashMode: 'cmd',
+    slashItems: [],
+    slashActiveIdx: 0,
+    slashDismissedVal: null,
+    pixelFxEnabled: true,
+    chonkStickyMood: '',
+    chonkStickyUntil: 0,
+    chonkSleepTimer: null,
+    chonkAsleep: false,
+    vuPeakIdx: -1,
+    vuPeakTimer: null,
+    effSweepTimer: null,
+    eggIdx: 0
   };
 
   try {
@@ -261,6 +291,9 @@
     if (localStorage.getItem(AUTOSCROLL_KEY) === '0') state.autoScroll = false;
     const rf = localStorage.getItem(FONT_KEY);
     if (rf === 'sans' || rf === 'mono') state.readingFont = rf;
+    const cs = localStorage.getItem(CHAT_SIZE_KEY);
+    if (cs && CHAT_SIZE_CYCLE.includes(cs)) state.chatSize = cs;
+    if (localStorage.getItem(PIXEL_FX_KEY) === '0') state.pixelFxEnabled = false;
     if (localStorage.getItem(AUTOIMG_KEY) === '1') state.autoImg = true;
     if (localStorage.getItem(MEM_COLLAPSED_KEY) === '1') state.memCollapsed = true;
     const msRaw = localStorage.getItem(MEM_SEC_KEY);
@@ -279,6 +312,65 @@
   const FX_TIMEOUT_MS = 700;
   const fxStops = new WeakMap();
 
+  function applyPixelFxState() {
+    document.body.classList.toggle('no-pixel-fx', !state.pixelFxEnabled);
+    document.body.classList.toggle('pixel-fx-force', !!state.pixelFxEnabled);
+    const btn = el('btn-pixel-fx-toggle');
+    if (btn) {
+      btn.textContent = state.pixelFxEnabled ? 'ON' : 'OFF';
+      btn.className = 'ctl-btn dip-ctl ' + (state.pixelFxEnabled ? 'ok' : 'neutral');
+      btn.title = state.pixelFxEnabled
+        ? (reducedMotion.matches ? 'Retro pixel animations ON (overrides Windows reduced-motion)' : 'Toggle retro pixel-art animations')
+        : 'Retro pixel animations OFF';
+    }
+  }
+
+  function flashEepromBar() {
+    playFx(el('settings-eeprom-bar'), 'eeprom');
+  }
+
+  function setChonkSticky(mood, durationMs) {
+    state.chonkStickyMood = mood;
+    state.chonkStickyUntil = Date.now() + (durationMs || 1500);
+    updateChonkMood();
+    setTimeout(function () {
+      if (Date.now() >= state.chonkStickyUntil) {
+        state.chonkStickyMood = '';
+        updateChonkMood();
+      }
+    }, (durationMs || 1500) + 40);
+  }
+
+  function bumpChonkActivity() {
+    const wasAsleep = state.chonkAsleep;
+    state.chonkAsleep = false;
+    clearTimeout(state.chonkSleepTimer);
+    state.chonkSleepTimer = setTimeout(function () {
+      if (!state.streaming && !state.engineBusy) {
+        state.chonkAsleep = true;
+        updateChonkMood();
+      }
+    }, 120000);
+    if (wasAsleep) updateChonkMood();
+  }
+
+  function updateChonkMood(phaseOverride) {
+    const svg = el('hud-chonk');
+    if (!svg) return;
+    const live = state.engineLive || {};
+    const phase = phaseOverride || resolveHudPhase(live);
+    let mood = 'idle';
+    if (phase === 'offline') mood = 'error';
+    else if (phase === 'web') mood = 'web';
+    else if (phase === 'prefill') mood = 'prefill';
+    else if (phase === 'thinking') mood = state.selectedEffort === 'persist' ? 'persist' : 'think';
+    else if (phase === 'decoding') mood = 'decode';
+    else if (phase === 'queued') mood = 'prefill';
+    else if (state.chonkStickyMood && Date.now() < state.chonkStickyUntil) mood = state.chonkStickyMood;
+    else if (state.chonkAsleep) mood = 'sleep';
+    if (svg.getAttribute('data-mood') !== mood) svg.setAttribute('data-mood', mood);
+  }
+
   function playFx(node, name) {
     if (!node) return Promise.resolve();
     const stopPrev = fxStops.get(node);
@@ -286,7 +378,7 @@
       stopPrev();
       void node.getBoundingClientRect(); // flush styles so a re-triggered animation restarts
     }
-    if (reducedMotion.matches) return Promise.resolve();
+    if (!state.pixelFxEnabled) return Promise.resolve();
     return new Promise(function (resolve) {
       const stop = function () {
         clearTimeout(timer);
@@ -299,7 +391,7 @@
         if (ev.animationName === 'fx-' + name) stop();
       };
       // Fallback: nodes re-rendered or hidden mid-animation never fire animationend.
-      const timer = setTimeout(stop, FX_TIMEOUT_MS);
+      const timer = setTimeout(stop, 920);
       fxStops.set(node, stop);
       node.addEventListener('animationend', onEnd);
       node.dataset.fx = name;
@@ -325,10 +417,11 @@
     playFx(projCart(nextFilter), 'slot');
   }
 
-  // Memory-card access lamp: 'read' = recalled into context (green), 'write' = saved / rolled back (amber).
+  // Memory-card access lamp + visible data-beam: 'read' = recalled (green), 'write' = saved (amber).
   function memAccess(kind) {
     playFx(el('mc-nav'), 'mem-' + kind);
     playFx(el('mc-bank'), 'mem-' + kind);
+    playFx(el('mem-beam-lane'), 'beam-' + kind);
   }
 
   // ---- UI Scaling (matches web_ui.hpp v4.1 1440p AUTO 135% logic!) ----
@@ -557,6 +650,119 @@
     if (btn) btn.textContent = 'FONT: ' + state.readingFont.toUpperCase();
   }
 
+  function applyChatSize() {
+    const crt = el('crt-screen');
+    if (crt) crt.dataset.chatSize = state.chatSize;
+    const btn = el('btn-chat-size');
+    if (btn) btn.textContent = 'TEXT: ' + state.chatSize.toUpperCase();
+    const seg = el('settings-chat-size-seg');
+    if (seg) {
+      seg.querySelectorAll('button[data-chat-size-opt]').forEach(function (b) {
+        b.classList.toggle('active', b.dataset.chatSizeOpt === state.chatSize);
+      });
+    }
+  }
+
+  function setChatSize(sz, announce) {
+    if (!CHAT_SIZE_CYCLE.includes(sz)) return;
+    state.chatSize = sz;
+    try { localStorage.setItem(CHAT_SIZE_KEY, sz); } catch (_) {}
+    applyChatSize();
+    if (announce) setStatus('Chat text size: ' + sz.toUpperCase(), false, 1800);
+  }
+
+  function estimatePromptTokens(text) {
+    const s = String(text || '');
+    return s.length ? Math.max(1, Math.floor((s.length + 3) / 4)) : 0;
+  }
+
+  function updateSysPromptStats() {
+    const gInp = el('sys-global-input');
+    const gStats = el('sys-global-stats');
+    if (gInp && gStats) {
+      const len = gInp.value.length;
+      gStats.textContent = '~' + estimatePromptTokens(gInp.value) + ' tokens · ' + len + ' chars';
+    }
+    const cInp = el('sys-prompt-input');
+    const cStats = el('sys-chat-stats');
+    if (cInp && cStats) {
+      const len = cInp.value.length;
+      cStats.textContent = '~' + estimatePromptTokens(cInp.value) + ' tokens · ' + len + ' chars';
+    }
+  }
+
+  function renderSystemPromptUi() {
+    const isCustom = !!(state.sysPromptSettings && state.sysPromptSettings.is_custom);
+    const label = isCustom ? 'CUSTOM' : 'DEFAULT';
+    const cls = isCustom ? 'mcp-badge warn' : 'mcp-badge';
+    const sBadge = el('settings-sys-badge');
+    if (sBadge) {
+      sBadge.textContent = label;
+      sBadge.className = cls;
+    }
+    const gBadge = el('sys-global-badge');
+    if (gBadge) {
+      gBadge.textContent = label;
+      gBadge.className = cls;
+    }
+    updateSysPromptStats();
+  }
+
+  async function loadSystemPromptSettings(syncTextarea) {
+    try {
+      const data = await apiJson('/api/settings/system-prompt');
+      if (data && typeof data === 'object') {
+        state.sysPromptSettings = data;
+        const gInp = el('sys-global-input');
+        if (gInp && (syncTextarea || gInp !== document.activeElement)) {
+          gInp.value = String(data.effective_prompt || data.default_prompt || '');
+        }
+        renderSystemPromptUi();
+      }
+    } catch (_) {}
+  }
+
+  function switchSysModalTab(tab) {
+    const nextTab = tab === 'chat' ? 'chat' : 'global';
+    state.sysModalTab = nextTab;
+    const modal = el('sys-prompt-modal');
+    if (modal) {
+      modal.querySelectorAll('button[data-sys-tab]').forEach(function (b) {
+        const active = b.dataset.sysTab === nextTab;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+    }
+    const pGlobal = el('sys-tab-global');
+    const pChat = el('sys-tab-chat');
+    if (pGlobal) pGlobal.hidden = nextTab !== 'global';
+    if (pChat) pChat.hidden = nextTab !== 'chat';
+    updateSysPromptStats();
+    const target = nextTab === 'global' ? el('sys-global-input') : el('sys-prompt-input');
+    if (target) target.focus();
+  }
+
+  function openSysPromptModal(tab) {
+    const modal = el('sys-prompt-modal');
+    if (!modal) return;
+    const cInp = el('sys-prompt-input');
+    if (cInp) cInp.value = (state.activeChat && state.activeChat.system_prompt) || '';
+    const gInp = el('sys-global-input');
+    if (gInp && state.sysPromptSettings && state.sysPromptSettings.effective_prompt) {
+      gInp.value = String(state.sysPromptSettings.effective_prompt);
+    }
+    modal.hidden = false;
+    switchSysModalTab(tab || 'global');
+    loadSystemPromptSettings(true);
+  }
+
+  function closeSysPromptModal() {
+    const modal = el('sys-prompt-modal');
+    if (modal) modal.hidden = true;
+    const drawer = el('sys-drawer');
+    if (drawer) drawer.hidden = true;
+  }
+
   function applyRailState() {
     const main = el('studio-main');
     if (main) {
@@ -606,12 +812,18 @@
       const propCnt = Number(p.proposed_count || 0);
       return (
         '<div class="proj-cart' + (isAct ? ' active' : '') + '" data-proj-id="' + R.escHtml(p.id) + '" role="listitem">' +
+          '<div class="cart-sheen-clip" aria-hidden="true"><div class="cart-sheen"></div></div>' +
           '<div class="proj-cart-main">' +
             '<span class="cart-latch" aria-hidden="true"></span>' +
             '<span class="proj-cart-name" title="' + R.escHtml(p.name) + '">' + R.escHtml(p.name) + '</span>' +
             '<span class="proj-mem-cnt' + (propCnt > 0 ? ' prop' : '') + '" title="Active / proposed memories">' + mCnt + (propCnt > 0 ? ('+' + propCnt) : '') + '</span>' +
           '</div>' +
           '<button type="button" class="proj-del-btn" data-proj-del="' + R.escHtml(p.id) + '" title="Delete project (keeps chats)">×</button>' +
+          '<span class="cart-pcb-pins" aria-hidden="true"></span>' +
+          '<span class="cart-spark s1" aria-hidden="true"></span><span class="cart-spark s2" aria-hidden="true"></span>' +
+          '<span class="cart-spark s3" aria-hidden="true"></span><span class="cart-spark s4" aria-hidden="true"></span>' +
+          '<span class="cart-spark s5" aria-hidden="true"></span><span class="cart-spark s6" aria-hidden="true"></span>' +
+          '<span class="cart-spark s7" aria-hidden="true"></span><span class="cart-spark s8" aria-hidden="true"></span>' +
         '</div>'
       );
     }).join('');
@@ -874,8 +1086,9 @@
       if (led) led.className = 'led r';
       if (txt) txt.textContent = 'ENGINE: OFFLINE';
     } else {
-      if (pill) pill.className = 'sys-pill live';
-      if (led) led.className = (state.streaming || state.engineBusy) ? 'led a' : 'led g';
+      const isAct = !!(state.streaming || state.engineBusy);
+      if (pill) pill.className = 'sys-pill live' + (isAct ? ' is-active' : '');
+      if (led) led.className = isAct ? 'led a' : 'led g';
       const rawModel = String((st && st.model_id) || 'megaslot');
       const shortModel = (rawModel.length > 22 ? rawModel.slice(0, 22) : rawModel).replace(/[-_\s]+$/, '');
       if (txt) txt.textContent = shortModel;
@@ -909,7 +1122,7 @@
     }
     state.queueWaitStartMs = 0;
 
-    const engBusy = !!(live && live.busy);
+    const engBusy = !!(live && live.busy && live.client !== 'megaslot-studio-titler');
     if (!engBusy && !state.streaming) {
       state.lastHudSeq = null;
       state.lastHudPhaseRank = 0;
@@ -1118,6 +1331,42 @@
     }
     if (metaEl) metaEl.textContent = metaTxt;
 
+    // #1 CHONK Mood + #6 Nitro VU-Meter & Speed Tiers (subtle speedlines + afterburner flame!)
+    updateChonkMood(phase);
+    const liveDecTps = (phase === 'thinking' || phase === 'decoding') ? Number(live.decode_tps || 0) : 0;
+    const speedTier = liveDecTps >= 240 ? 'hyper' : (liveDecTps >= 180 ? 'turbo' : (liveDecTps > 0 ? 'cruise' : 'idle'));
+    if (hud) hud.setAttribute('data-speed', speedTier);
+    const speedBadge = el('hud-speed-tier');
+    if (speedBadge) {
+      const showTier = speedTier === 'turbo' || speedTier === 'hyper';
+      speedBadge.hidden = !showTier;
+      if (showTier) speedBadge.textContent = speedTier === 'hyper' ? 'HYPER!' : 'TURBO';
+    }
+    const barTrack = el('hud-bar-track');
+    const vuMeter = el('hud-vu-meter');
+    const showVu = (phase === 'decoding' || (phase === 'thinking' && state.selectedEffort !== 'low')) && liveDecTps > 0;
+    if (barTrack && vuMeter) {
+      barTrack.hidden = showVu;
+      vuMeter.hidden = !showVu;
+      if (showVu) {
+        const lit = Math.min(10, Math.max(1, Math.round((liveDecTps / 300) * 10)));
+        if (lit - 1 >= state.vuPeakIdx) state.vuPeakIdx = lit - 1;
+        clearTimeout(state.vuPeakTimer);
+        if (state.vuPeakIdx > lit - 1) {
+          state.vuPeakTimer = setTimeout(function () {
+            state.vuPeakIdx = Math.max(lit - 1, state.vuPeakIdx - 1);
+            renderLiveHud();
+          }, 420);
+        }
+        vuMeter.querySelectorAll('.vu-seg').forEach(function (seg, idx) {
+          seg.classList.toggle('on', idx < lit);
+          seg.classList.toggle('peak-hold', idx === state.vuPeakIdx && idx >= lit);
+        });
+      } else {
+        state.vuPeakIdx = -1;
+      }
+    }
+
     // Row 4: Context gauge (THIS chat's prompt + think + answer; never 0 on idle when messages exist)
     const lastAsst = getLastAssistantMsg();
     const ctxMax = Number(live.ctx_max || (state.engineStatus && state.engineStatus.ctx_max) || 0);
@@ -1208,6 +1457,19 @@
       }
     }
 
+    // #13 Pixel GPU Fan RPM & Thermal LED
+    const gpuRow = el('hud-gpu-row');
+    if (gpuRow) {
+      const fanPct = Number(live.gpu_fan_pct || 0);
+      const utilPct = Number(live.gpu_util_pct || 0);
+      const hotC = Number(live.gpu_temp_hotspot_c || 0);
+      const effFan = fanPct > 0 ? fanPct : (utilPct >= 65 ? 55 : (utilPct >= 15 ? 30 : 0));
+      const rpm = effFan >= 70 ? 'high' : (effFan >= 40 ? 'med' : (effFan > 0 ? 'low' : 'off'));
+      gpuRow.setAttribute('data-rpm', rpm);
+      gpuRow.classList.toggle('is-hot', hotC >= 85);
+      gpuRow.classList.toggle('is-warm', hotC >= 65 && hotC < 85);
+    }
+
     // Turbo LEDs: lit only while draft tokens are verifiably being accepted.
     const turboOn = (phase === 'thinking' || phase === 'decoding') &&
       Number(live.mtp_accept_pct || 0) > 0 && Number(live.decode_tps || 0) > 0;
@@ -1240,6 +1502,7 @@
     state.livePollInFlight = true;
     const myPollGen = state.livePollGen;
     const wasBusy = state.engineBusy;
+    let titleEv = null;
     try {
       const data = await apiJson('/api/engine/live');
       if (myPollGen !== state.livePollGen) {
@@ -1247,9 +1510,12 @@
       }
       state.liveFailCount = 0;
       state.engineLive = data;
-      state.engineBusy = !!(data && data.busy);
+      state.engineBusy = !!(data && data.busy && data.client !== 'megaslot-studio-titler');
       state.engineQueued = !!(data && data.own_queued);
       if (data && data.online) state.hasSeenEngineOnline = true;
+      if (data && data.title_event && Number(data.title_event.n) > state.lastTitleEventN) {
+        titleEv = data.title_event;
+      }
     } catch (_) {
       if (myPollGen === state.livePollGen) state.liveFailCount++;
     } finally {
@@ -1259,6 +1525,7 @@
       scheduleLivePoll(150);
       return;
     }
+    if (titleEv) applyTitleEvent(titleEv);
     renderEngineStatus();
     renderLiveHud();
     if (wasBusy && !state.engineBusy && !state.streaming) {
@@ -1313,6 +1580,23 @@
       seg.querySelectorAll('button[data-effort]').forEach(function (b) {
         b.classList.toggle('active', b.dataset.effort === cur);
       });
+      seg.classList.toggle('is-persist', cur === 'persist');
+      if (cur !== 'max' && cur !== 'persist') seg.classList.remove('do-sweep');
+    }
+    const pipsBox = el('effort-pips');
+    const modeLbl = el('effort-mode-lbl');
+    const lvlMap = { none: 1, low: 2, high: 3, max: 4, persist: 5 };
+    const lblMap = { none: 'INSTANT', low: 'BRIEF', high: 'BALANCED', max: 'DEEP', persist: '⚡ OVERDRIVE' };
+    const lvl = lvlMap[cur] || 3;
+    if (pipsBox) {
+      pipsBox.title = 'Effort: ' + (lblMap[cur] || cur) + ' (' + lvl + '/5)';
+      pipsBox.querySelectorAll('.eff-pip').forEach(function (p, idx) {
+        p.className = 'eff-pip' + (idx < lvl ? (' lit-' + cur) : '');
+      });
+    }
+    if (modeLbl) {
+      modeLbl.textContent = lblMap[cur] || 'BALANCED';
+      modeLbl.className = 'eff-mode-lbl mode-' + cur;
     }
 
     const hdrChip = el('header-effort-chip');
@@ -1346,18 +1630,36 @@
     }
   }
 
-  async function selectEffort(nextEffort) {
+  async function selectEffort(nextEffort, opts) {
     if (!['none', 'low', 'high', 'max', 'persist'].includes(nextEffort)) return;
-    if (nextEffort === state.selectedEffort) return;
+    const hasExplicitMax = !!(opts && opts.maxRuntimeS !== undefined);
+    if (nextEffort === state.selectedEffort && !hasExplicitMax) return;
     state.selectedEffort = nextEffort;
     const patch = { current_effort: nextEffort };
-    if (nextEffort === 'persist' && Number(state.maxRuntimeS || 0) <= 0) {
+    if (hasExplicitMax) {
+      const explicitVal = Math.max(0, Math.min(86400, Number(opts.maxRuntimeS) || 0));
+      const MAXRUN_PRESETS = [0, 300, 900, 1800, 3600, 7200, 14400];
+      state.maxRunCustomOpen = !MAXRUN_PRESETS.includes(explicitVal);
+      state.maxRuntimeS = explicitVal;
+      patch.max_runtime_s = explicitVal;
+    } else if (nextEffort === 'persist' && Number(state.maxRuntimeS || 0) <= 0) {
       state.maxRunCustomOpen = false;
       state.maxRuntimeS = 1800;
       patch.max_runtime_s = 1800;
     }
     renderEffortControls();
     playFx(document.querySelector('#effort-seg button.active'), 'effort');
+    const effSegEl = el('effort-seg');
+    if (effSegEl) {
+      clearTimeout(state.effSweepTimer);
+      effSegEl.classList.remove('do-sweep');
+      effSegEl.dataset.sweepTone = nextEffort === 'persist' ? 'persist' : (nextEffort === 'max' ? 'amber' : 'blue');
+      if (state.pixelFxEnabled) {
+        void effSegEl.offsetWidth;
+        effSegEl.classList.add('do-sweep');
+        state.effSweepTimer = setTimeout(function () { effSegEl.classList.remove('do-sweep'); }, 400);
+      }
+    }
 
     if (state.activeChatId) {
       try {
@@ -1473,11 +1775,101 @@
     }
   }
 
-  // ---- Chat List & FTS5 Search ----
+  function applyTitleEvent(ev) {
+    if (!ev || !ev.chat_id || !ev.title) return;
+    const n = Number(ev.n || 0);
+    if (n > state.lastTitleEventN) state.lastTitleEventN = n;
+    const cid = String(ev.chat_id);
+    const title = String(ev.title);
+    const isRenamingTarget = (state.renamingChatId === cid);
+    const localChat = state.chats.find(function (c) { return c.id === cid; });
+    if (localChat && !isRenamingTarget) localChat.title = title;
+    if (state.searchResults && Array.isArray(state.searchResults.results)) {
+      const sHit = state.searchResults.results.find(function (r) { return r.chat_id === cid; });
+      if (sHit && !isRenamingTarget) sHit.title = title;
+    }
+    if (state.activeChatId === cid && state.activeChat && !isRenamingTarget) {
+      state.activeChat.title = title;
+      updateActiveHeader();
+      playFx(el('title-sparkle-star'), 'title-spark');
+    }
+    if (!isRenamingTarget) {
+      const card = chatCart(cid);
+      const tEl = card ? card.querySelector('.chat-card-title') : null;
+      if (tEl) {
+        tEl.textContent = title;
+        tEl.title = title;
+      }
+    }
+  }
+
+  function disarmDelete(shouldRender) {
+    const had = !!state.armedDeleteId;
+    if (state.armedDeleteTimer) {
+      clearTimeout(state.armedDeleteTimer);
+      state.armedDeleteTimer = null;
+    }
+    state.armedDeleteId = null;
+    state.armedDeleteAt = 0;
+    if (had && shouldRender) renderChatList();
+  }
+
+  function formatSnippetHtml(raw) {
+    return R.escHtml(String(raw || ''))
+      .replace(/\u0002/g, '<mark>')
+      .replace(/\u0003/g, '</mark>');
+  }
+
+  function extractQueryTerms(rawQ) {
+    return String(rawQ || '').match(/[0-9A-Za-z_\u00C0-\u024F]{2,}/g) || [];
+  }
+
+  function activeSearchProjectId() {
+    if (state.projectFilter && state.projectFilter !== 'all' && state.projectFilter !== 'free') {
+      return state.projectFilter;
+    }
+    if (state.activeChat && state.activeChat.project_id) {
+      return state.activeChat.project_id;
+    }
+    return '';
+  }
+
+  function renderSearchScopeBar() {
+    const bar = el('search-scope-bar');
+    if (!bar) return;
+    const q = state.searchQuery.trim();
+    if (!q || !state.searchResults) {
+      bar.hidden = true;
+      bar.innerHTML = '';
+      return;
+    }
+    const counts = state.searchResults.scope_counts || { all: 0, project: 0, free: 0 };
+    const projId = activeSearchProjectId();
+    const curScope = state.searchScope || 'all';
+    const pills = [
+      { scope: 'all', label: 'ALL ' + (counts.all || 0), active: curScope === 'all' }
+    ];
+    if (projId || (counts.project || 0) > 0) {
+      const pScope = projId || 'all';
+      pills.push({
+        scope: pScope,
+        label: 'PROJECT ' + (counts.project || 0),
+        active: curScope !== 'all' && curScope !== 'free'
+      });
+    }
+    pills.push({ scope: 'free', label: 'FREE ' + (counts.free || 0), active: curScope === 'free' });
+    bar.innerHTML = pills.map(function (p) {
+      return '<button type="button" class="search-scope-pill' + (p.active ? ' active' : '') + '" data-scope="' + R.escHtml(p.scope) + '">' + R.escHtml(p.label) + '</button>';
+    }).join('');
+    bar.hidden = false;
+  }
+
+  // ---- Chat List & Ranked Search ----
   async function loadChats(query) {
-    const q = (query !== undefined ? query : state.searchQuery).trim();
+    if (query !== undefined && String(query).trim()) {
+      return runSearch(String(query), state.searchScope || state.projectFilter || 'all');
+    }
     const params = new URLSearchParams();
-    if (q) params.set('q', q);
     if (state.projectFilter && state.projectFilter !== 'all') {
       params.set('project_id', state.projectFilter);
     }
@@ -1486,70 +1878,224 @@
     try {
       const data = await apiJson(url);
       state.chats = Array.isArray(data.chats) ? data.chats : [];
-      renderChatList();
+      if (!state.searchQuery.trim()) {
+        renderChatList();
+      }
     } catch (err) {
       setStatus('Failed to load chats: ' + err.message, true, 4000);
     }
   }
 
+  async function runSearch(query, scope) {
+    const q = String(query !== undefined ? query : state.searchQuery).trim();
+    if (!q) {
+      state.searchReqSeq++;
+      state.searchResults = null;
+      state.searchSelectedIdx = -1;
+      renderSearchScopeBar();
+      renderChatList();
+      return;
+    }
+    const effScope = scope || state.searchScope || 'all';
+    state.searchScope = effScope;
+    const mySeq = ++state.searchReqSeq;
+    const body = { q: q, scope: effScope, limit: 30 };
+    const ap = activeSearchProjectId();
+    if (ap) body.active_project_id = ap;
+    try {
+      const data = await apiJson('/api/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      if (mySeq !== state.searchReqSeq) return;
+      if (!state.searchQuery.trim()) return;
+      state.searchResults = data;
+      state.searchSelectedIdx = -1;
+      renderSearchScopeBar();
+      renderChatList();
+    } catch (err) {
+      if (mySeq !== state.searchReqSeq) return;
+      setStatus('Search failed: ' + err.message, true, 3000);
+    }
+  }
+
+  function renderChatCardHtml(c, searchMeta) {
+    const isAct = c.id === state.activeChatId;
+    const isRenaming = c.id === state.renamingChatId;
+    const isArmed = c.id === state.armedDeleteId;
+    const isMenuOpen = c.id === state.openMenuChatId;
+    const isSelected = !!(searchMeta && searchMeta.selected);
+    const knownChat = state.chats.find(function (x) { return x.id === c.id; });
+    const isPinned = c.pinned !== undefined ? !!c.pinned : !!(knownChat && knownChat.pinned);
+    const pinDot = isPinned ? '<span class="chat-pin-dot" title="Pinned"></span>' : '';
+    const titlePart = isRenaming
+      ? '<input type="text" class="chat-rename-input" data-rename-id="' + R.escHtml(c.id) + '" value="' + R.escHtml(c.title) + '" maxlength="200">'
+      : '<span class="chat-card-title" title="' + R.escHtml(c.title) + '">' + R.escHtml(c.title) + '</span>';
+    const showProjTag = (state.projectFilter === 'all' || !!searchMeta) && !!c.project_name;
+    const projBadge = showProjTag
+      ? '<span class="cc-proj-badge">' + R.escHtml(c.project_name) + '</span>'
+      : '';
+    const delLabel = isArmed
+      ? ((state.streaming && state.activeChatId === c.id) ? 'STOP+DEL?' : 'SURE?')
+      : 'DEL';
+    const projOpts = ['<option value="">No project</option>'].concat(state.projects.map(function (p) {
+      const pid = c.project_id !== undefined ? c.project_id : (knownChat ? knownChat.project_id : null);
+      return '<option value="' + R.escHtml(p.id) + '"' + (pid === p.id ? ' selected' : '') + '>' + R.escHtml(p.name) + '</option>';
+    })).join('');
+
+    let snippetHtml = '';
+    let metaRowHtml = '';
+    let focusAttrs = '';
+    if (searchMeta) {
+      if (searchMeta.focusMsgId) {
+        focusAttrs += ' data-focus-msg-id="' + R.escHtml(searchMeta.focusMsgId) + '"';
+      }
+      if (searchMeta.focusField) {
+        focusAttrs += ' data-focus-field="' + R.escHtml(searchMeta.focusField) + '"';
+      }
+      if (searchMeta.snippet) {
+        snippetHtml = '<div class="chat-snippet">' + formatSnippetHtml(searchMeta.snippet) + '</div>';
+      }
+      const tags = [];
+      if (searchMeta.moreHits > 0) tags.push('<span class="search-meta-tag">+' + searchMeta.moreHits + ' more</span>');
+      if (searchMeta.branchCopies > 0) tags.push('<span class="search-meta-tag">+' + searchMeta.branchCopies + ' branch</span>');
+      if (tags.length > 0) metaRowHtml = '<div class="search-meta-row">' + tags.join('') + '</div>';
+    } else if (c.snippet) {
+      snippetHtml = '<div class="chat-snippet">' + R.escHtml(c.snippet) + '</div>';
+    }
+
+    return (
+      '<div class="chat-card' + (isAct ? ' active' : '') + (isMenuOpen ? ' menu-open' : '') + (isSelected ? ' search-selected' : '') + (isArmed ? ' is-armed-del' : '') + '" data-chat-id="' + R.escHtml(c.id) + '"' + focusAttrs + ' role="listitem">' +
+        '<div class="chat-card-top">' +
+          pinDot +
+          titlePart +
+        '</div>' +
+        snippetHtml +
+        metaRowHtml +
+        '<div class="chat-card-foot">' +
+          '<span class="chat-card-date">' + R.escHtml(fmtTimeShort(c.updated_at)) + '</span>' +
+          projBadge +
+          '<div class="cc-acts">' +
+            '<button type="button" class="cc-btn' + (isPinned ? ' pin-on' : '') + '" data-action="pin" data-id="' + R.escHtml(c.id) + '" aria-pressed="' + (isPinned ? 'true' : 'false') + '" title="' + (isPinned ? 'Unpin chat' : 'Pin chat') + '">PIN</button>' +
+            '<button type="button" class="cc-btn' + (isArmed ? ' del-armed' : '') + '" data-action="delete" data-id="' + R.escHtml(c.id) + '">' + delLabel + '</button>' +
+            '<button type="button" class="cc-menu-btn" data-action="toggle-menu" data-id="' + R.escHtml(c.id) + '" aria-expanded="' + (isMenuOpen ? 'true' : 'false') + '" aria-label="Chat actions" title="More actions">⋯</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="chat-card-actions"' + (isMenuOpen ? '' : ' hidden') + '>' +
+          '<button type="button" class="cc-btn" data-action="rename" data-id="' + R.escHtml(c.id) + '">RENAME</button>' +
+          '<button type="button" class="cc-btn" data-action="retitle" data-id="' + R.escHtml(c.id) + '" title="Regenerate title with AI">RETITLE</button>' +
+          '<select class="cc-proj-sel" data-move-chat="' + R.escHtml(c.id) + '" aria-label="Move to project" title="Move to project">' + projOpts + '</select>' +
+          '<button type="button" class="cc-btn" data-action="export-md" data-id="' + R.escHtml(c.id) + '">EXPORT MD</button>' +
+          '<button type="button" class="cc-btn" data-action="export-json" data-id="' + R.escHtml(c.id) + '">EXPORT JSON</button>' +
+          '<button type="button" class="cc-btn" data-action="compact" data-id="' + R.escHtml(c.id) + '">COMPACT</button>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
   function renderChatList() {
     const listEl = el('chat-list');
     const countEl = el('chat-count-lbl');
+    const q = state.searchQuery.trim();
+    if (q && state.searchResults) {
+      renderSearchScopeBar();
+      const sr = state.searchResults;
+      const results = Array.isArray(sr.results) ? sr.results : [];
+      const memories = Array.isArray(sr.memories) ? sr.memories : [];
+      const related = Array.isArray(sr.related) ? sr.related : [];
+      const corrections = Array.isArray(sr.corrections) ? sr.corrections : [];
+      if (countEl) {
+        countEl.textContent = results.length + (results.length === 1 ? ' HIT' : ' HITS');
+      }
+      if (!listEl) return;
+      const parts = [];
+      if (corrections.length > 0) {
+        parts.push(
+          '<div class="search-correction">Corrected: ' +
+          corrections.map(function (c) {
+            return '<span>' + R.escHtml(c.from) + ' → <strong>' + R.escHtml(c.to) + '</strong></span>';
+          }).join(', ') +
+          '</div>'
+        );
+      }
+      if (results.length === 0) {
+        const allCnt = (sr.scope_counts && sr.scope_counts.all) ? Number(sr.scope_counts.all) : 0;
+        if (state.searchScope !== 'all' && allCnt > 0) {
+          parts.push(
+            '<div class="rail-empty">0 here · ' + allCnt + ' in ALL' +
+            '<div><button type="button" class="search-empty-cta" data-scope="all">0 here · ' + allCnt + ' in ALL →</button></div></div>'
+          );
+        } else {
+          parts.push('<div class="rail-empty">Nothing found for \u201c' + R.escHtml(q) + '\u201d</div>');
+        }
+      } else {
+        results.forEach(function (r, idx) {
+          const hit = (Array.isArray(r.hits) && r.hits.length > 0) ? r.hits[0] : null;
+          parts.push(renderChatCardHtml(
+            {
+              id: r.chat_id,
+              title: r.title,
+              project_name: r.project_name,
+              updated_at: r.updated_at
+            },
+            {
+              selected: idx === state.searchSelectedIdx,
+              focusMsgId: hit ? hit.message_id : '',
+              focusField: hit ? hit.field : '',
+              snippet: hit ? hit.snippet : '',
+              moreHits: Number(r.more_hits || 0),
+              branchCopies: Number(r.branch_copies || 0)
+            }
+          ));
+        });
+      }
+      if (memories.length > 0) {
+        parts.push('<div class="search-section-hd">MEMORIES</div>');
+        memories.forEach(function (m) {
+          parts.push(
+            '<div class="search-sub-card search-mem-hit" data-chat-id="' + R.escHtml(m.chat_id || '') + '" data-focus-msg-id="' + R.escHtml(m.message_id || '') + '" role="listitem">' +
+              '<div class="search-sub-title">' + R.escHtml(m.title || 'Memory') + '</div>' +
+              (m.snippet ? '<div class="chat-snippet">' + formatSnippetHtml(m.snippet) + '</div>' : '') +
+            '</div>'
+          );
+        });
+      }
+      if (related.length > 0) {
+        parts.push('<div class="search-section-hd">RELATED</div>');
+        related.forEach(function (rel) {
+          parts.push(
+            '<div class="search-sub-card search-related-hit" data-chat-id="' + R.escHtml(rel.chat_id) + '" role="listitem">' +
+              '<div class="search-sub-title">' + R.escHtml(rel.title) + '</div>' +
+              '<div class="search-sub-meta">via ' + R.escHtml(rel.via) + '</div>' +
+            '</div>'
+          );
+        });
+      }
+      listEl.innerHTML = parts.join('');
+      if (state.renamingChatId) {
+        const inp = listEl.querySelector('.chat-rename-input');
+        if (inp) { inp.focus(); inp.select(); }
+      }
+      return;
+    }
+
+    renderSearchScopeBar();
     if (countEl) {
       countEl.textContent = state.chats.length + (state.chats.length === 1 ? ' CHAT' : ' CHATS');
     }
     if (!listEl) return;
 
     if (state.chats.length === 0) {
-      listEl.innerHTML = state.searchQuery
-        ? '<div class="rail-empty">Nothing found for \u201c' + R.escHtml(state.searchQuery) + '\u201d</div>'
+      listEl.innerHTML = q
+        ? '<div class="rail-empty">Searching…</div>'
         : '<div class="rail-empty">No chats yet</div>';
       return;
     }
 
-    const html = state.chats.map(function (c) {
-      const isAct = c.id === state.activeChatId;
-      const isRenaming = c.id === state.renamingChatId;
-      const isArmed = c.id === state.armedDeleteId;
-      const isMenuOpen = c.id === state.openMenuChatId;
-      const pinDot = c.pinned ? '<span class="chat-pin-dot" title="Pinned"></span>' : '';
-      const titlePart = isRenaming
-        ? '<input type="text" class="chat-rename-input" data-rename-id="' + R.escHtml(c.id) + '" value="' + R.escHtml(c.title) + '" maxlength="200">'
-        : '<span class="chat-card-title" title="' + R.escHtml(c.title) + '">' + R.escHtml(c.title) + '</span>';
-      const showProjTag = state.projectFilter === 'all' && !!c.project_name;
-      const projLine = showProjTag
-        ? '<div class="chat-card-proj"><span class="cc-proj-badge">' + R.escHtml(c.project_name) + '</span></div>'
-        : '';
-      const snippetHtml = c.snippet
-        ? '<div class="chat-snippet">' + R.escHtml(c.snippet) + '</div>'
-        : '';
-      const projOpts = ['<option value="">No project</option>'].concat(state.projects.map(function (p) {
-        return '<option value="' + R.escHtml(p.id) + '"' + (c.project_id === p.id ? ' selected' : '') + '>' + R.escHtml(p.name) + '</option>';
-      })).join('');
-      return (
-        '<div class="chat-card' + (isAct ? ' active' : '') + (isMenuOpen ? ' menu-open' : '') + '" data-chat-id="' + R.escHtml(c.id) + '" role="listitem">' +
-          '<div class="chat-card-top">' +
-            pinDot +
-            titlePart +
-            '<span class="chat-card-date">' + R.escHtml(fmtTimeShort(c.updated_at)) + '</span>' +
-            '<button type="button" class="cc-menu-btn" data-action="toggle-menu" data-id="' + R.escHtml(c.id) + '" aria-expanded="' + (isMenuOpen ? 'true' : 'false') + '" aria-label="Chat actions" title="More actions">⋯</button>' +
-          '</div>' +
-          projLine +
-          snippetHtml +
-          '<div class="chat-card-actions"' + (isMenuOpen ? '' : ' hidden') + '>' +
-            '<button type="button" class="cc-btn' + (c.pinned ? ' pin-on' : '') + '" data-action="pin" data-id="' + R.escHtml(c.id) + '">' + (c.pinned ? 'UNPIN' : 'PIN') + '</button>' +
-            '<button type="button" class="cc-btn" data-action="rename" data-id="' + R.escHtml(c.id) + '">RENAME</button>' +
-            '<select class="cc-proj-sel" data-move-chat="' + R.escHtml(c.id) + '" aria-label="Move to project" title="Move to project">' + projOpts + '</select>' +
-            '<button type="button" class="cc-btn" data-action="export-md" data-id="' + R.escHtml(c.id) + '">EXPORT MD</button>' +
-            '<button type="button" class="cc-btn" data-action="export-json" data-id="' + R.escHtml(c.id) + '">EXPORT JSON</button>' +
-            '<button type="button" class="cc-btn" data-action="compact" data-id="' + R.escHtml(c.id) + '">COMPACT</button>' +
-            '<button type="button" class="cc-btn' + (isArmed ? ' del-armed' : '') + '" data-action="delete" data-id="' + R.escHtml(c.id) + '">' + (isArmed ? 'SURE?' : 'DELETE') + '</button>' +
-          '</div>' +
-        '</div>'
-      );
+    listEl.innerHTML = state.chats.map(function (c) {
+      return renderChatCardHtml(c, null);
     }).join('');
-
-    listEl.innerHTML = html;
 
     if (state.renamingChatId) {
       const inp = listEl.querySelector('.chat-rename-input');
@@ -1561,6 +2107,7 @@
   }
 
   async function createNewChat() {
+    closeSlashMenu(null);
     state.streamGen++;
     if (state.streaming) stopStream();
     try {
@@ -1593,8 +2140,12 @@
       state.lastEffortRef = (lastAsst && lastAsst.effort_used) || chat.header_effort || 'high';
       state.thinkOpenOverride.clear();
       state.thinkFullExpanded.clear();
+      state.thinkScrollPaused.clear();
       state.toolGroupOpenOverride.clear();
       state.toolGroupShowAll.clear();
+      state.toolGroupWheelScroll.clear();
+      state.toolBodyScrollTop.clear();
+      state.toolDetailScrollTop.clear();
       state.streamFrozenKeys.clear();
       state.firstDeltaMs = null;
       state.pendingAttachments = [];
@@ -1607,7 +2158,8 @@
       renderTranscriptFull();
       renderLiveHud();
       await loadChats();
-      playFx(chatCart(chat.id), 'slot');
+      playFx(el('btn-new-chat'), 'spawn-btn');
+      playFx(chatCart(chat.id), 'card-spawn');
       await loadMemories();
       const inp = el('composer-input');
       if (inp) inp.focus();
@@ -1617,7 +2169,78 @@
     }
   }
 
-  async function openChat(chatId) {
+  function clearSearchHighlights() {
+    try {
+      if (window.CSS && window.CSS.highlights) {
+        window.CSS.highlights.delete('search-hit');
+      }
+    } catch (_) {}
+  }
+
+  function highlightTermsInNode(root, terms) {
+    clearSearchHighlights();
+    if (!root || !terms || !terms.length) return;
+    if (!(window.CSS && window.CSS.highlights && window.Highlight)) return;
+    try {
+      const needles = terms.map(function (t) { return String(t || '').toLowerCase(); }).filter(function (t) { return t.length >= 2; });
+      if (!needles.length) return;
+      const ranges = [];
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const txt = (node.nodeValue || '').toLowerCase();
+        if (!txt) continue;
+        for (const nd of needles) {
+          let from = 0;
+          let idx;
+          while ((idx = txt.indexOf(nd, from)) !== -1) {
+            const rng = new Range();
+            rng.setStart(node, idx);
+            rng.setEnd(node, idx + nd.length);
+            ranges.push(rng);
+            from = idx + nd.length;
+            if (ranges.length >= 60) break;
+          }
+          if (ranges.length >= 60) break;
+        }
+        if (ranges.length >= 60) break;
+      }
+      if (ranges.length > 0) {
+        window.CSS.highlights.set('search-hit', new window.Highlight(...ranges));
+      }
+    } catch (_) {}
+  }
+
+  function jumpToMessage(focusMsgId, opts) {
+    if (!focusMsgId) return;
+    const art = document.querySelector('article.msg-block[data-msg-id="' + String(focusMsgId).replace(/"/g, '\\"') + '"]');
+    if (!art) return;
+    state.autoScrollPaused = true;
+    renderAutoScrollBtn();
+    if (opts && opts.focusField === 'reasoning_content') {
+      const msg = state.messages.find(function (m) { return m.id === focusMsgId; });
+      if (msg) {
+        state.thinkOpenOverride.set(focusMsgId, true);
+        patchThinkOnly(art, msg);
+      }
+    }
+    art.scrollIntoView({ block: 'center', behavior: 'auto' });
+    art.classList.remove('jump-flash');
+    void art.offsetWidth;
+    art.classList.add('jump-flash');
+    setTimeout(function () { art.classList.remove('jump-flash'); }, 1650);
+    if (opts && Array.isArray(opts.terms) && opts.terms.length > 0) {
+      highlightTermsInNode(art, opts.terms);
+    }
+  }
+
+  async function openChat(chatId, opts) {
+    closeSlashMenu(null);
+    disarmDelete(false);
+    if (opts && opts.focusMsgId && chatId === state.activeChatId && state.activeChat) {
+      jumpToMessage(opts.focusMsgId, opts);
+      return;
+    }
     state.streamGen++;
     if (state.streaming) stopStream();
     try {
@@ -1635,7 +2258,11 @@
       state.maxRunCustomOpen = false;
       state.webMode = chat.web_mode || 'auto';
       syncWebModeSelect();
-      state.autoScrollPaused = false;
+      state.autoScrollPaused = !!(opts && opts.focusMsgId);
+      state.thinkScrollPaused.clear();
+      state.toolGroupWheelScroll.clear();
+      state.toolBodyScrollTop.clear();
+      state.toolDetailScrollTop.clear();
       state.firstDeltaMs = null;
       disarmRewind();
       const tInp = el('input-temp');
@@ -1652,6 +2279,7 @@
       renderPendingAttachments();
       updateActiveHeader();
       renderEffortControls();
+      renderAutoScrollBtn();
       renderChatList();
       if (prevChatId && prevChatId !== chat.id) {
         playFx(chatCart(prevChatId), 'unseat');
@@ -1659,7 +2287,11 @@
       }
       renderTranscriptFull();
       renderLiveHud();
-      applyAutoScroll();
+      if (opts && opts.focusMsgId) {
+        jumpToMessage(opts.focusMsgId, opts);
+      } else {
+        applyAutoScroll();
+      }
       loadMemories();
       loadCompactionStatus(chat.id);
     } catch (err) {
@@ -1735,7 +2367,9 @@
   async function commitRename(chatId, newTitle) {
     state.renamingChatId = null;
     const clean = (newTitle || '').trim();
-    if (!clean) {
+    const existing = state.chats.find(function (c) { return c.id === chatId; })
+      || (state.activeChat && state.activeChat.id === chatId ? state.activeChat : null);
+    if (!clean || (existing && String(existing.title || '').trim() === clean)) {
       renderChatList();
       return;
     }
@@ -1747,9 +2381,15 @@
       });
       if (state.activeChatId === chatId && state.activeChat) {
         state.activeChat.title = updated.title;
+        state.activeChat.title_source = updated.title_source || 'user';
         updateActiveHeader();
       }
+      if (state.searchResults && Array.isArray(state.searchResults.results)) {
+        const srItem = state.searchResults.results.find(function (r) { return r.chat_id === chatId; });
+        if (srItem) srItem.title = updated.title;
+      }
       await loadChats();
+      if (state.searchQuery.trim()) renderChatList();
       setStatus('Saved', false, 2000);
     } catch (err) {
       setStatus("Couldn't save. Try again.", true, 4000);
@@ -1760,16 +2400,19 @@
   async function handleDeleteChat(chatId) {
     if (state.armedDeleteId !== chatId) {
       state.armedDeleteId = chatId;
+      state.armedDeleteAt = performance.now();
       if (state.armedDeleteTimer) clearTimeout(state.armedDeleteTimer);
       state.armedDeleteTimer = setTimeout(function () {
-        state.armedDeleteId = null;
-        renderChatList();
+        disarmDelete(true);
       }, 3500);
       renderChatList();
       return;
     }
-    if (state.armedDeleteTimer) clearTimeout(state.armedDeleteTimer);
-    state.armedDeleteId = null;
+    // Guard against accidental double-click deleting immediately (< 400 ms).
+    if ((performance.now() - state.armedDeleteAt) < 400) {
+      return;
+    }
+    disarmDelete(false);
     state.openMenuChatId = null;
     if (state.streaming && state.activeChatId === chatId) {
       state.streamGen++;
@@ -1777,7 +2420,7 @@
     }
     try {
       await apiJson('/api/chats/' + encodeURIComponent(chatId), { method: 'DELETE' });
-      await playFx(chatCart(chatId), 'eject');
+      await playFx(chatCart(chatId), 'shred');
       if (state.activeChatId === chatId) {
         state.activeChatId = null;
         state.activeChat = null;
@@ -1785,11 +2428,67 @@
         updateActiveHeader();
         renderTranscriptFull();
       }
+      if (state.searchResults && Array.isArray(state.searchResults.results)) {
+        state.searchResults.results = state.searchResults.results.filter(function (r) { return r.chat_id !== chatId; });
+      }
       await loadChats();
+      if (state.searchQuery.trim()) renderChatList();
       setStatus('Chat deleted', false, 2000);
     } catch (err) {
       setStatus("Couldn't save. Try again.", true, 4000);
     }
+  }
+
+  function fmtDurShort(ms) {
+    const n = Math.max(0, Number(ms || 0));
+    if (n <= 0) return '';
+    if (n < 100) return Math.max(1, Math.round(n)) + 'ms';
+    if (n >= 60000) {
+      const s = Math.round(n / 1000);
+      const m = Math.floor(s / 60);
+      const rem = s % 60;
+      return m + 'm ' + rem + 's';
+    }
+    return (n / 1000).toFixed(1) + 's';
+  }
+
+  function sanitizeAssistantThinkLeak(msg) {
+    if (!msg || msg.role !== 'assistant' || msg._streaming) return;
+    const raw = String(msg.content || '');
+    if (raw.indexOf('THINK]') === -1) return;
+    let out = '';
+    const extraThink = [];
+    let i = 0;
+    while (i < raw.length) {
+      const openIdx = raw.indexOf('[THINK]', i);
+      const closeIdx = raw.indexOf('[/THINK]', i);
+      if (openIdx === -1 && closeIdx === -1) {
+        out += raw.slice(i);
+        break;
+      }
+      if (openIdx !== -1 && (closeIdx === -1 || openIdx < closeIdx)) {
+        out += raw.slice(i, openIdx);
+        const endIdx = raw.indexOf('[/THINK]', openIdx + 7);
+        if (endIdx !== -1) {
+          const inner = raw.slice(openIdx + 7, endIdx);
+          if (inner) extraThink.push(inner);
+          i = endIdx + 8;
+        } else {
+          const inner = raw.slice(openIdx + 7);
+          if (inner) extraThink.push(inner);
+          i = raw.length;
+        }
+      } else {
+        out += raw.slice(i, closeIdx);
+        i = closeIdx + 8;
+      }
+    }
+    if (extraThink.length > 0) {
+      const baseRc = String(msg.reasoning_content || '');
+      const joined = extraThink.join('\n');
+      msg.reasoning_content = baseRc ? (baseRc + (baseRc.endsWith('\n') ? '' : '\n') + joined) : joined;
+    }
+    msg.content = out.replace(/^[ \t\r\n]+/, '');
   }
 
   // ---- Incremental Message DOM Construction & Patching ----
@@ -1797,8 +2496,7 @@
     const toks = msg.think_tokens > 0
       ? msg.think_tokens
       : (msg.reasoning_content ? Math.max(1, Math.round(msg.reasoning_content.length / 4)) : 0);
-    const ms = Number(msg.think_ms || 0);
-    const secStr = ms > 0 ? ((ms / 1000).toFixed(1) + ' s') : '';
+    const secStr = fmtDurShort(msg.think_ms);
     const bits = ['THINK'];
     if (toks > 0) bits.push(toks + 't');
     if (secStr) bits.push(secStr);
@@ -1956,7 +2654,6 @@
         '<span>' + fmtTimeShort(msg.created_at) + '</span>' +
         '<div class="msg-acts">' +
           '<button type="button" class="msg-act-btn js-msg-rewind" data-action="rewind" data-msg-id="' + R.escHtml(msg.id) + '"' + (isTmp ? ' hidden' : '') + (state.streaming ? ' disabled' : '') + ' title="Rewind to this prompt and edit">[REWIND]</button>' +
-          '<button type="button" class="msg-act-btn js-msg-branch" data-action="branch" data-msg-id="' + R.escHtml(msg.id) + '"' + (isTmp ? ' hidden' : '') + ' title="Branch into a new chat from before this prompt">[BRANCH]</button>' +
           '<button type="button" class="msg-copy-btn js-user-copy" data-copy-msg="user" data-msg-id="' + R.escHtml(msg.id) + '" title="Copy raw message">[COPY]</button>' +
         '</div>';
       const body = document.createElement('div');
@@ -2021,17 +2718,14 @@
     //   2. SEPARATE .think-row OUTSIDE .msg-bubble!
     //   3. .msg-bubble containing ONLY Rich-Text answer & error note
     //   4. msg-footer
+    sanitizeAssistantThinkLeak(msg);
     const isAsstTmp = String(msg.id || '').startsWith('tmp-');
     const head = document.createElement('div');
     head.className = 'msg-head';
     head.innerHTML =
       '<span class="msg-role-assistant">MEGASLOT</span>' +
       '<span class="msg-effort-tag js-effort"></span>' +
-      '<span class="js-time"></span>' +
-      '<div class="msg-acts">' +
-        '<button type="button" class="msg-act-btn js-msg-branch" data-action="branch" data-msg-id="' + R.escHtml(msg.id) + '"' + (isAsstTmp ? ' hidden' : '') + ' title="Branch into a new chat including this answer">[BRANCH]</button>' +
-        '<button type="button" class="msg-copy-btn js-asst-copy" data-copy-msg="assistant" data-msg-id="' + R.escHtml(msg.id) + '" title="Copy raw Markdown source">[COPY MD]</button>' +
-      '</div>';
+      '<span class="js-time"></span>';
 
     const thinkRow = document.createElement('div');
     thinkRow.className = 'think-row js-think-row';
@@ -2078,6 +2772,13 @@
     toolRow.className = 'tool-row js-tool-row';
     toolRow.hidden = true;
 
+    const ansActs = document.createElement('div');
+    ansActs.className = 'ans-acts-bar js-ans-acts';
+    ansActs.hidden = true;
+    ansActs.innerHTML =
+      '<button type="button" class="msg-act-btn js-msg-branch" data-action="branch" data-msg-id="' + R.escHtml(msg.id) + '"' + (isAsstTmp ? ' hidden' : '') + (state.streaming ? ' disabled' : '') + ' title="Fork into a new chat including this answer">[FORK]</button>' +
+      '<button type="button" class="msg-copy-btn js-asst-copy" data-copy-msg="assistant" data-msg-id="' + R.escHtml(msg.id) + '" title="Copy answer (Markdown)">[COPY]</button>';
+
     const bubble = document.createElement('div');
     bubble.className = 'msg-body msg-bubble js-msg-bubble';
 
@@ -2108,6 +2809,7 @@
     node.appendChild(head);
     node.appendChild(thinkRow);
     node.appendChild(toolRow);
+    node.appendChild(ansActs);
     node.appendChild(bubble);
     node.appendChild(waitLine);
     node.appendChild(footer);
@@ -2138,6 +2840,16 @@
     const hasTools = Array.isArray(msg.tool_records) && msg.tool_records.length > 0;
     const show = !!msg._streaming && !msg.content && !msg._error && !hasThink && !hasTools;
     waitEl.hidden = !show;
+    if (!show) return;
+    const mode = state.selectedEffort === 'persist' ? 'persist' : 'prefill';
+    if (waitEl.dataset.waitMode !== mode) {
+      waitEl.dataset.waitMode = mode;
+      const svg = mode === 'persist'
+        ? '<svg class="px" width="18" height="12" viewBox="0 0 20 14" aria-hidden="true"><rect class="osc-bar" x="1" y="2" width="2" height="11" fill="#ff7b29"/><rect class="osc-bar" x="5" y="2" width="2" height="11" fill="#ffd97d"/><rect class="osc-bar" x="9" y="2" width="2" height="11" fill="#ff7b29"/><rect class="osc-bar" x="13" y="2" width="2" height="11" fill="#ffd97d"/><rect class="osc-bar" x="17" y="2" width="2" height="11" fill="#ef5350"/></svg>'
+        : '<svg class="px act-icon-prefill" width="20" height="10" viewBox="0 0 20 10" aria-hidden="true"><rect x="0" y="0" width="20" height="10" fill="#1e2733"/><rect x="1" y="1" width="18" height="8" fill="#0d1218"/><g class="reel-dot"><rect x="3" y="3" width="4" height="4" fill="#61a5ff"/><rect x="4" y="4" width="2" height="2" fill="#0d1218"/><rect x="4" y="2" width="2" height="1" fill="#b7d4ff"/></g><g class="reel-dot2"><rect x="13" y="3" width="4" height="4" fill="#61a5ff"/><rect x="14" y="4" width="2" height="2" fill="#0d1218"/><rect x="14" y="2" width="2" height="1" fill="#b7d4ff"/></g><rect x="8" y="4" width="4" height="2" fill="#39d353"/></svg>';
+      const lbl = mode === 'persist' ? 'PERSIST · Reading…' : 'Reading…';
+      waitEl.innerHTML = '<span class="wait-activity-strip" data-mode="' + mode + '">' + svg + '<span>' + lbl + '</span></span>';
+    }
   }
 
   function isToolGroupOpen(msg) {
@@ -2177,13 +2889,16 @@
     const n = recs.length;
     const kind = classifyToolGroupKind(recs);
     const prefix = kind === 'recall' ? '🧠 RECALL' : (kind === 'mixed' ? '🔧 TOOLS' : '🌐 WEB');
+    let sumMs = 0;
+    for (const r of recs) sumMs += Math.max(0, Number((r && r.duration_ms) || 0));
+    const durPart = sumMs > 0 ? (' · ' + fmtDurShort(sumMs)) : '';
     if (n === 1) {
       const r = recs[0];
-      if (r.ok === false) return '[' + prefix + ' · 1 call (1 err) ▸]';
+      if (r.ok === false) return '[' + prefix + ' · 1 call (1 err)' + durPart + ' ▸]';
       if ((r.name === 'web_search' || isRecallTool(r)) && r.count > 0) {
-        return '[' + prefix + ' · 1 call · ' + r.count + (r.count === 1 ? ' hit' : ' hits') + ' ▸]';
+        return '[' + prefix + ' · 1 call · ' + r.count + (r.count === 1 ? ' hit' : ' hits') + durPart + ' ▸]';
       }
-      return '[' + prefix + ' · 1 call ▸]';
+      return '[' + prefix + ' · 1 call' + durPart + ' ▸]';
     }
     let okCnt = 0;
     let errCnt = 0;
@@ -2191,8 +2906,8 @@
       if (r.ok === false) errCnt++;
       else okCnt++;
     }
-    if (errCnt > 0) return '[' + prefix + ' · ' + n + ' calls (' + okCnt + ' ok, ' + errCnt + ' err) ▸]';
-    return '[' + prefix + ' · ' + n + ' calls ▸]';
+    if (errCnt > 0) return '[' + prefix + ' · ' + n + ' calls (' + okCnt + ' ok, ' + errCnt + ' err)' + durPart + ' ▸]';
+    return '[' + prefix + ' · ' + n + ' calls' + durPart + ' ▸]';
   }
 
   function patchThinkOnly(node, msg) {
@@ -2231,12 +2946,15 @@
       thinkExpBtn.textContent = isFullExp ? '[- 3L]' : (lines > 3 ? '[+ EXPAND · ' + lines + 'L]' : '[+ EXPAND]');
     }
     if (isOpen) {
+      const paused = state.thinkScrollPaused.has(msg.id);
+      const prevTop = thinkTail.scrollTop;
       if (thinkTail.textContent !== msg.reasoning_content) {
         thinkTail.textContent = msg.reasoning_content;
       }
       thinkTail.classList.toggle('expanded', isFullExp);
       if (!isFullExp) {
-        thinkTail.scrollTop = thinkTail.scrollHeight;
+        if (paused) thinkTail.scrollTop = prevTop;
+        else thinkTail.scrollTop = thinkTail.scrollHeight;
       }
     }
   }
@@ -2244,10 +2962,12 @@
   function patchAnswerBlocks(ansEl, msg) {
     if (!ansEl) return;
     const bubble = ansEl.closest('.js-msg-bubble');
+    const art = ansEl.closest('article.msg-block');
     if (bubble) {
       bubble.hidden = !msg.content && !msg._error;
+      const ansActsBar = art && art.querySelector('.js-ans-acts');
+      if (ansActsBar) ansActsBar.hidden = bubble.hidden;
     }
-    const art = ansEl.closest('article.msg-block');
     if (art) patchWaitLine(art, msg);
     let frozenBox = ansEl.querySelector('.js-frozen-blocks');
     let tailBox = ansEl.querySelector('.js-tail-block');
@@ -2267,30 +2987,31 @@
       return;
     }
 
+    const vOpts = { preserveVerified: Array.isArray(msg.tool_records) && msg.tool_records.length > 0 };
     if (!msg._streaming) {
       // Finalized message: keep any already-frozen blocks intact and finalize tail once.
       const prevFrozen = state.streamFrozenKeys.get(msg.id);
       if (prevFrozen && frozenBox.children.length > 0) {
-        const parts = R.splitStableBlocks(msg.content);
+        const parts = R.splitStableBlocks(msg.content, vOpts);
         for (let i = frozenBox.children.length; i < parts.frozen.length; i++) {
           const blk = document.createElement('div');
           blk.className = 'md-blk';
           blk.dataset.blkKey = parts.frozen[i].key;
-          R.renderInto(blk, parts.frozen[i].text, { finalize: true });
+          R.renderInto(blk, parts.frozen[i].text, { finalize: true, preserveVerified: vOpts.preserveVerified });
           frozenBox.appendChild(blk);
         }
-        R.renderInto(tailBox, parts.tail, { finalize: true });
+        R.renderInto(tailBox, parts.tail, { finalize: true, preserveVerified: vOpts.preserveVerified });
         R.finalizeContainer(ansEl);
         state.streamFrozenKeys.delete(msg.id);
       } else {
         frozenBox.innerHTML = '';
-        R.renderInto(tailBox, msg.content, { finalize: true });
+        R.renderInto(tailBox, msg.content, { finalize: true, preserveVerified: vOpts.preserveVerified });
       }
       return;
     }
 
     // Active streaming: freeze completed top-level blocks permanently; patch ONLY trailing block!
-    const parts = R.splitStableBlocks(msg.content);
+    const parts = R.splitStableBlocks(msg.content, vOpts);
     let frozenKeys = state.streamFrozenKeys.get(msg.id);
     if (!frozenKeys) {
       frozenKeys = [];
@@ -2301,12 +3022,12 @@
       const blk = document.createElement('div');
       blk.className = 'md-blk';
       blk.dataset.blkKey = f.key;
-      R.renderInto(blk, f.text, { finalize: true });
+      R.renderInto(blk, f.text, { finalize: true, preserveVerified: vOpts.preserveVerified });
       frozenBox.appendChild(blk);
       frozenKeys.push(f.key);
     }
     const stableTail = R.stabilizeStreamingTail(parts.tail);
-    R.renderInto(tailBox, stableTail, { finalize: false });
+    R.renderInto(tailBox, stableTail, { finalize: false, preserveVerified: vOpts.preserveVerified });
     appendInlineCursor(tailBox);
   }
 
@@ -2327,6 +3048,8 @@
         errEl.textContent = msg._error;
         const b = errEl.closest('.js-msg-bubble');
         if (b) b.hidden = false;
+        const aBar = node.querySelector('.js-ans-acts');
+        if (aBar) aBar.hidden = false;
       } else {
         errEl.hidden = true;
         errEl.textContent = '';
@@ -2338,13 +3061,30 @@
     if (footer) {
       const parts = [];
       if (msg.decode_tps > 0) parts.push('<strong>' + Math.round(Number(msg.decode_tps)) + ' tok/s</strong>');
-      if (msg.think_ms > 0) parts.push('<span>' + (Number(msg.think_ms) / 1000).toFixed(1) + 's thinking</span>');
+      const totalMs = Number(msg.total_ms || 0);
+      const thinkMs = Number(msg.think_ms || 0);
+      let toolMs = Number(msg.tool_ms || 0);
+      if (toolMs <= 0 && Array.isArray(msg.tool_records)) {
+        for (const tr of msg.tool_records) toolMs += Math.max(0, Number((tr && tr.duration_ms) || 0));
+      }
+      if (totalMs > 0) parts.push('<span>' + fmtDurShort(totalMs) + ' total</span>');
+      if (thinkMs > 0) parts.push('<span>' + fmtDurShort(thinkMs) + ' think</span>');
+      if (toolMs > 0) {
+        const tKind = Array.isArray(msg.tool_records) && msg.tool_records.length > 0
+          ? classifyToolGroupKind(msg.tool_records)
+          : 'tools';
+        const tLbl = tKind === 'web' ? 'web' : (tKind === 'recall' ? 'recall' : 'tools');
+        parts.push('<span>' + fmtDurShort(toolMs) + ' ' + tLbl + '</span>');
+      }
       footer.innerHTML = parts.join('<span>·</span>');
       const tipParts = [];
       if (msg.prompt_tokens > 0) tipParts.push('Prompt ' + msg.prompt_tokens);
       if (msg.think_tokens > 0) tipParts.push('Think ' + msg.think_tokens);
       if (msg.answer_tokens > 0) tipParts.push('Answer ' + msg.answer_tokens);
       if (msg.cached_tokens > 0) tipParts.push('Cache Hit ' + msg.cached_tokens);
+      if (totalMs > 0) tipParts.push('Total ' + fmtDurShort(totalMs));
+      if (thinkMs > 0) tipParts.push('Think ' + fmtDurShort(thinkMs));
+      if (toolMs > 0) tipParts.push('Tools ' + fmtDurShort(toolMs));
       footer.title = tipParts.join(' · ');
       footer.hidden = parts.length === 0;
     }
@@ -2487,18 +3227,32 @@
     }
     const isOpen = isToolGroupOpen(msg);
     const groupKind = classifyToolGroupKind(recs);
+    const anyRunning = !!msg._streaming && recs.some(function (r) { return r.content === 'Running…' || r.ok === undefined; });
+    const modemHtml = anyRunning
+      ? '<span class="web-modem-fx is-live" aria-hidden="true"><span class="web-rxtx"><i class="tx"></i><i class="rx"></i></span><span class="web-pkt-lane"><span class="web-pkt-dot"></span><span class="web-pkt-dot p2"></span></span></span>'
+      : '';
     if (!isOpen) {
       const hasErr = recs.some(function (r) { return r.ok === false; });
       toolRow.innerHTML =
         '<div class="tool-chip-bar">' +
           '<button type="button" class="tool-summary-chip' + (groupKind === 'recall' ? ' recall' : '') + (hasErr ? ' has-err' : '') + '" data-action="toggle-tools" data-msg-id="' + R.escHtml(msg.id) + '" aria-expanded="false">' +
-            R.escHtml(formatToolSummaryLabel(recs)) +
+            R.escHtml(formatToolSummaryLabel(recs)) + modemHtml +
           '</button>' +
         '</div>';
       return;
     }
 
+    const prevBody = toolRow.querySelector('.tool-group-body');
+    const prevBodyTop = prevBody ? prevBody.scrollTop : null;
+    const prevBodyAtBottom = prevBody
+      ? ((prevBody.scrollHeight - prevBody.scrollTop - prevBody.clientHeight) <= 10)
+      : true;
+    toolRow.querySelectorAll('.tool-detail-box[data-tool-id]').forEach(function (d) {
+      if (!d.hidden) state.toolDetailScrollTop.set(d.dataset.toolId, d.scrollTop);
+    });
+
     const showAll = state.toolGroupShowAll.has(msg.id);
+    const wheelScroll = showAll && state.toolGroupWheelScroll.has(msg.id);
     const visible = (!showAll && recs.length > 3) ? recs.slice(-3) : recs;
     const skipped = recs.length - visible.length;
     const hdTag = groupKind === 'recall' ? 'RECALL' : (groupKind === 'mixed' ? 'TOOLS' : 'WEB');
@@ -2507,7 +3261,7 @@
       ? '<button type="button" class="tool-hd-btn' + (showAll ? ' expanded' : '') + '" data-action="expand-tools" data-msg-id="' + R.escHtml(msg.id) + '">' + (showAll ? '[- 3]' : '[+ ALL (' + recs.length + ')]') + '</button>'
       : '';
     const earlierHtml = skipped > 0
-      ? '<div class="tool-earlier-note">… +' + skipped + ' earlier ' + (skipped === 1 ? 'call' : 'calls') + '</div>'
+      ? '<div class="tool-earlier-note">… +' + skipped + ' earlier ' + (skipped === 1 ? 'call' : 'calls') + ' (↑ scroll)</div>'
       : '';
 
     const itemsHtml = visible.map(function (tr) {
@@ -2531,25 +3285,42 @@
             '<button type="button" class="tool-chip' + (isRec ? ' recall' : '') + (tr.ok === false ? ' err' : '') + '" data-toggle-tool="' + R.escHtml(tr.id) + '" data-msg-id="' + R.escHtml(msg.id) + '">' + R.escHtml(label) + '</button>' +
             saveBtn +
           '</div>' +
-          '<pre class="tool-detail-box"' + (isItemOpen ? '' : ' hidden') + '>' + R.escHtml(detail) + '</pre>' +
+          '<pre class="tool-detail-box" data-tool-id="' + R.escHtml(tr.id) + '"' + (isItemOpen ? '' : ' hidden') + '>' + R.escHtml(detail) + '</pre>' +
         '</div>'
       );
     }).join('');
 
     toolRow.innerHTML =
-      '<div class="tool-group-box">' +
+      '<div class="tool-group-box" data-msg-id="' + R.escHtml(msg.id) + '" data-skipped="' + skipped + '">' +
         '<div class="tool-group-hd">' +
-          '<span>' + R.escHtml(hdLbl) + '</span>' +
+          '<span>' + R.escHtml(hdLbl) + modemHtml + '</span>' +
           '<div class="tool-hd-actions">' +
             expandBtn +
             '<button type="button" class="tool-hd-btn" data-action="toggle-tools" data-msg-id="' + R.escHtml(msg.id) + '">[- HIDE]</button>' +
           '</div>' +
         '</div>' +
-        '<div class="tool-group-body">' +
+        '<div class="tool-group-body' + (wheelScroll ? ' wheel-scroll' : '') + '" data-msg-id="' + R.escHtml(msg.id) + '">' +
           earlierHtml +
           itemsHtml +
         '</div>' +
       '</div>';
+
+    const nextBody = toolRow.querySelector('.tool-group-body.wheel-scroll');
+    if (nextBody) {
+      const savedTop = state.toolBodyScrollTop.has(msg.id) ? state.toolBodyScrollTop.get(msg.id) : prevBodyTop;
+      if (savedTop !== null && savedTop !== undefined && !prevBodyAtBottom) {
+        nextBody.scrollTop = savedTop;
+      } else if (state.toolBodyScrollTop.has(msg.id)) {
+        nextBody.scrollTop = state.toolBodyScrollTop.get(msg.id);
+      } else {
+        nextBody.scrollTop = nextBody.scrollHeight;
+      }
+    }
+    toolRow.querySelectorAll('.tool-detail-box[data-tool-id]').forEach(function (d) {
+      if (!d.hidden && state.toolDetailScrollTop.has(d.dataset.toolId)) {
+        d.scrollTop = state.toolDetailScrollTop.get(d.dataset.toolId);
+      }
+    });
   }
 
   function patchAssistantNode(node, msg, opts) {
@@ -2641,7 +3412,7 @@
     if (sendBtn) sendBtn.hidden = on;
     if (stopBtn) stopBtn.hidden = !on;
     if (crtLed) crtLed.className = on ? 'led a' : 'led g';
-    document.querySelectorAll('button.js-msg-rewind').forEach(function (b) {
+    document.querySelectorAll('button.js-msg-rewind, button.js-msg-branch').forEach(function (b) {
       b.disabled = on;
     });
     if (on) disarmRewind();
@@ -2670,10 +3441,912 @@
     ta.style.height = next + 'px';
   }
 
+  async function setWebMode(nextMode, persist) {
+    const clean = String(nextMode || 'off').trim().toLowerCase();
+    if (!['off', 'auto', 'tinyfish', 'ddg'].includes(clean)) return false;
+    state.webMode = clean;
+    const webSel = el('web-mode-select');
+    if (webSel) webSel.value = clean;
+    if (persist && state.activeChatId) {
+      try {
+        const u = await apiJson('/api/chats/' + encodeURIComponent(state.activeChatId), {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ web_mode: state.webMode })
+        });
+        state.activeChat = Object.assign({}, state.activeChat || {}, u);
+      } catch (err) {
+        setStatus('Web mode update failed: ' + err.message, true, 3000);
+        return false;
+      }
+    }
+    setStatus('Web mode: ' + state.webMode.toUpperCase(), false, 2000);
+    return true;
+  }
+
+  function openSettingsModal() {
+    const mcpModal = el('mcp-modal');
+    if (!mcpModal) return;
+    mcpModal.hidden = false;
+    applyChatSize();
+    loadMcpStatus();
+    loadSystemPromptSettings(false);
+  }
+
+  async function compactChatById(chatId) {
+    const id = chatId || state.activeChatId;
+    if (!id) {
+      setStatus('Open a chat first.', true, 2500);
+      return;
+    }
+    const pressWrap = el('compact-press-wrap');
+    const pressSvg = el('compact-press-svg');
+    if (pressWrap && pressSvg && id === state.activeChatId) {
+      pressWrap.hidden = false;
+      pressSvg.classList.remove('done');
+      pressSvg.classList.add('running');
+    }
+    setStatus('Compacting…', false, 4000);
+    try {
+      const resp = await fetch('/api/chats/' + encodeURIComponent(id) + '/compact', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sync: true })
+      });
+      const res = await resp.json().catch(function () { return {}; });
+      if (resp.status === 409 || res.status === 'busy') {
+        if (pressWrap && pressSvg) { pressSvg.classList.remove('running', 'done'); pressWrap.hidden = true; }
+        setStatus('Compaction already running', true, 3000);
+      } else if (res.status === 'done') {
+        setStatus('Compacted', false, 2500);
+        if (id === state.activeChatId) {
+          await loadCompactionStatus(id);
+          playFx(el('epoch-badge'), 'recall');
+          if (pressWrap && pressSvg) {
+            pressSvg.classList.remove('running');
+            pressSvg.classList.add('done');
+            setTimeout(function () { pressSvg.classList.remove('done'); pressWrap.hidden = true; }, 1100);
+          }
+        }
+      } else if (res.status === 'noop') {
+        if (pressWrap && pressSvg) { pressSvg.classList.remove('running', 'done'); pressWrap.hidden = true; }
+        setStatus('Nothing to compact yet', false, 2500);
+      } else if (res.status === 'disabled') {
+        if (pressWrap && pressSvg) { pressSvg.classList.remove('running', 'done'); pressWrap.hidden = true; }
+        setStatus('Compaction disabled', false, 2500);
+      } else {
+        if (pressWrap && pressSvg) { pressSvg.classList.remove('running', 'done'); pressWrap.hidden = true; }
+        setStatus('Compact failed: ' + (res.reason || res.error || ('HTTP ' + resp.status)), true, 4000);
+      }
+    } catch (err) {
+      if (pressWrap && pressSvg) { pressSvg.classList.remove('running', 'done'); pressWrap.hidden = true; }
+      setStatus('Compact failed: ' + err.message, true, 4000);
+    }
+  }
+
+  async function retitleChatById(chatId) {
+    const id = chatId || state.activeChatId;
+    if (!id) {
+      setStatus('Open a chat first.', true, 2500);
+      return;
+    }
+    setStatus('Retitling…', false, 3000);
+    try {
+      const res = await apiJson('/api/chats/' + encodeURIComponent(id) + '/retitle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true })
+      });
+      if (res && res.scheduled) {
+        setStatus('Retitling in background…', false, 2500);
+        scheduleLivePoll(700);
+      } else {
+        setStatus('Need at least 1 reply to retitle.', true, 3000);
+      }
+    } catch (err) {
+      setStatus('Retitle failed: ' + err.message, true, 3500);
+    }
+  }
+
+  function parseDurationToSeconds(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s) return null;
+    if (s === 'off' || s === 'none' || s === '0' || s === 'unlimited') return 0;
+    const m = /^(\d+(?:\.\d+)?)\s*(s|sec|m|min|h|hr)?$/.exec(s);
+    if (!m) return null;
+    const num = Number(m[1]);
+    if (!Number.isFinite(num) || num < 0) return null;
+    const unit = m[2] || 'm';
+    let secs = num * 60;
+    if (unit === 's' || unit === 'sec') secs = num;
+    else if (unit === 'h' || unit === 'hr') secs = num * 3600;
+    return Math.max(0, Math.min(86400, Math.round(secs)));
+  }
+
+  function fmtMaxRunLabel(secs) {
+    const v = Number(secs || 0);
+    if (v <= 0) return 'No limit';
+    if (v % 3600 === 0) return (v / 3600) + 'h';
+    if (v % 60 === 0) return (v / 60) + 'm';
+    return v + 's';
+  }
+
+  // ---- Extensible Slash-Command Registry & Upward Popover ----
+  const SLASH_MAX_VISIBLE = 5;
+  const SLASH_COMMANDS = [];
+
+  function registerSlashCommand(def) {
+    if (!def || !def.name) return;
+    const norm = Object.assign({
+      name: String(def.name).trim().toLowerCase().replace(/^\/+/, ''),
+      usage: '',
+      cat: 'CHAT',
+      desc: '',
+      aliases: [],
+      priority: 50,
+      requiresArg: false,
+      allowWhileStreaming: false,
+      argOptions: null,
+      run: null
+    }, def);
+    norm.name = String(norm.name).trim().toLowerCase().replace(/^\/+/, '');
+    norm.aliases = Array.isArray(norm.aliases)
+      ? norm.aliases.map(function (a) { return String(a).trim().toLowerCase(); }).filter(Boolean)
+      : [];
+    const idx = SLASH_COMMANDS.findIndex(function (c) { return c.name === norm.name; });
+    if (idx >= 0) SLASH_COMMANDS[idx] = norm;
+    else SLASH_COMMANDS.push(norm);
+  }
+
+  registerSlashCommand({
+    name: 'compact',
+    cat: 'CHAT',
+    priority: 1,
+    desc: 'Compact older turns into a lossless epoch',
+    aliases: ['compaction', 'komprimieren', 'epoch'],
+    run: function () { return compactChatById(state.activeChatId); }
+  });
+  registerSlashCommand({
+    name: 'effort',
+    usage: '<level>',
+    cat: 'EFFORT',
+    priority: 2,
+    desc: 'Set reasoning effort (none/low/high/max/persist)',
+    aliases: ['reasoning', 'think-level', 'denkzeit', 'mode'],
+    requiresArg: true,
+    allowWhileStreaming: true,
+    argOptions: function () {
+      return [
+        { value: 'none', desc: 'Answer right away (0 think)', active: state.selectedEffort === 'none' },
+        { value: 'low', desc: 'Think briefly (768t cap)', active: state.selectedEffort === 'low' },
+        { value: 'high', desc: 'Think it through (default)', active: state.selectedEffort === 'high' },
+        { value: 'max', desc: 'Deepest reasoning', active: state.selectedEffort === 'max' },
+        { value: 'persist', desc: 'Keep working on hard problems', active: state.selectedEffort === 'persist' }
+      ];
+    },
+    run: async function (arg) {
+      const val = String(arg || '').trim().toLowerCase();
+      if (!['none', 'low', 'high', 'max', 'persist'].includes(val)) {
+        setStatus('Usage: /effort none | low | high | max | persist', true, 3000);
+        return;
+      }
+      await selectEffort(val);
+      setStatus('Effort: ' + val.toUpperCase(), false, 2000);
+    }
+  });
+  registerSlashCommand({
+    name: 'persist',
+    usage: '[limit]',
+    cat: 'EFFORT',
+    priority: 3,
+    desc: 'Switch to PERSIST mode (optional max run, e.g. 30m)',
+    aliases: ['persistent', 'deep', 'marathon'],
+    allowWhileStreaming: true,
+    argOptions: function () {
+      return [
+        { value: '15m', desc: 'Persist with 15m max run', active: state.selectedEffort === 'persist' && Number(state.maxRuntimeS) === 900 },
+        { value: '30m', desc: 'Persist with 30m max run', active: state.selectedEffort === 'persist' && Number(state.maxRuntimeS) === 1800 },
+        { value: '1h', desc: 'Persist with 1h max run', active: state.selectedEffort === 'persist' && Number(state.maxRuntimeS) === 3600 },
+        { value: '2h', desc: 'Persist with 2h max run', active: state.selectedEffort === 'persist' && Number(state.maxRuntimeS) === 7200 },
+        { value: 'off', desc: 'Persist with no time limit', active: state.selectedEffort === 'persist' && Number(state.maxRuntimeS) === 0 }
+      ];
+    },
+    run: async function (arg) {
+      const raw = String(arg || '').trim();
+      if (raw) {
+        const secs = parseDurationToSeconds(raw);
+        if (secs === null) {
+          setStatus('Invalid duration: ' + raw + ' (use e.g. 15m, 30m, 2h, off)', true, 3000);
+          return;
+        }
+        await selectEffort('persist', { maxRuntimeS: secs });
+        setStatus('PERSIST · MAX RUN ' + fmtMaxRunLabel(secs), false, 2200);
+      } else {
+        await selectEffort('persist');
+        setStatus('Effort: PERSIST (' + fmtMaxRunLabel(state.maxRuntimeS) + ')', false, 2200);
+      }
+    }
+  });
+  registerSlashCommand({
+    name: 'web',
+    usage: '<mode>',
+    cat: 'TOOLS',
+    priority: 4,
+    desc: 'Set Web & MCP search mode (auto/off/tinyfish/ddg)',
+    aliases: ['mcp', 'internet', 'search-web', 'tinyfish', 'ddg'],
+    requiresArg: true,
+    allowWhileStreaming: true,
+    argOptions: function () {
+      return [
+        { value: 'auto', desc: 'TinyFish when configured, DDG fallback', active: state.webMode === 'auto' },
+        { value: 'off', desc: 'Disable web search tools', active: state.webMode === 'off' },
+        { value: 'tinyfish', desc: 'Force TinyFish MCP provider', active: state.webMode === 'tinyfish' },
+        { value: 'ddg', desc: 'Force DuckDuckGo built-in search', active: state.webMode === 'ddg' }
+      ];
+    },
+    run: function (arg) {
+      const val = String(arg || '').trim().toLowerCase();
+      if (!['auto', 'off', 'tinyfish', 'ddg'].includes(val)) {
+        setStatus('Usage: /web auto | off | tinyfish | ddg', true, 3000);
+        return;
+      }
+      return setWebMode(val, true);
+    }
+  });
+  async function forkChatAtMessage(msgId) {
+    if (state.streaming || !state.activeChatId || !msgId) return false;
+    const cid = state.activeChatId;
+    try {
+      const res = await apiJson('/api/chats/' + encodeURIComponent(cid) + '/branch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message_id: msgId })
+      });
+      if (!res || !res.chat || !res.chat.id) return false;
+      if (res.draft) {
+        saveDraftForChat(res.chat.id, res.draft.content || '', Array.isArray(res.draft.attachments) ? res.draft.attachments : []);
+      }
+      await loadChats();
+      await openChat(res.chat.id);
+      playFx(el('tape-glyph'), 'branch');
+      setStatus('Forked chat', false, 2000);
+      if (el('composer-input')) el('composer-input').focus();
+      return true;
+    } catch (_) {
+      setStatus("Couldn't save. Try again.", true, 4000);
+      return false;
+    }
+  }
+
+  async function executeRollbackToMessage(cid, msgId, planTok, touchesMemories) {
+    const resp = await fetch('/api/chats/' + encodeURIComponent(cid) + '/rollback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message_id: msgId, plan: planTok })
+    });
+    const data = await resp.json().catch(function () { return {}; });
+    if (resp.status === 409) {
+      if (data.error === 'changed' && data.plan) {
+        armRewindButton(cid, msgId, data);
+        setStatus('History changed — click again to rewind', true, 3000);
+      } else {
+        setStatus('Wait for reply to finish', true, 3000);
+      }
+      return false;
+    }
+    if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+    const cmp = el('composer-input');
+    const existingTxt = cmp ? cmp.value : '';
+    const draftTxt = (data.draft && data.draft.content) ? String(data.draft.content) : '';
+    const mergedTxt = draftTxt
+      ? (existingTxt ? (draftTxt + '\n\n' + existingTxt) : draftTxt)
+      : existingTxt;
+    const mergedAtts = state.pendingAttachments.slice();
+    const seenIds = new Set(mergedAtts.map(function (a) { return a.id; }));
+    for (const a of ((data.draft && Array.isArray(data.draft.attachments)) ? data.draft.attachments : [])) {
+      if (!seenIds.has(a.id)) {
+        mergedAtts.push(a);
+        seenIds.add(a.id);
+      }
+    }
+    saveDraftForChat(cid, mergedTxt, mergedAtts);
+    await openChat(cid);
+    playFx(el('tape-glyph'), 'rewind');
+    if (touchesMemories) memAccess('write');
+    await loadMemories();
+    await loadProjects();
+    await loadChats();
+    if (cmp) cmp.focus();
+    return true;
+  }
+
+  async function rewindChatToMessageImmediate(msgId) {
+    if (state.streaming || !state.activeChatId || !msgId) return false;
+    const cid = state.activeChatId;
+    try {
+      const preview = await apiJson('/api/chats/' + encodeURIComponent(cid) + '/rollback?message_id=' + encodeURIComponent(msgId));
+      if (!preview || !preview.plan) {
+        setStatus('Nothing to rewind.', true, 2500);
+        return false;
+      }
+      const touchesMem = Number(preview.memories_affected || 0) > 0 || Number(preview.memories_restored || 0) > 0;
+      const ok = await executeRollbackToMessage(cid, msgId, preview.plan, touchesMem);
+      if (ok) setStatus('Rewound prompt to composer', false, 2000);
+      return ok;
+    } catch (_) {
+      setStatus("Couldn't rewind. Try again.", true, 3500);
+      return false;
+    }
+  }
+
+  function _persistedMessagesByRole(role) {
+    return (Array.isArray(state.messages) ? state.messages : []).filter(function (m) {
+      return m && m.id && !String(m.id).startsWith('tmp-') && (!role || m.role === role);
+    });
+  }
+
+  function _clipSlashPreview(text, maxLen) {
+    const clean = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return '(empty)';
+    return clean.length > maxLen ? (clean.slice(0, maxLen - 1) + '…') : clean;
+  }
+
+  registerSlashCommand({
+    name: 'fork',
+    usage: '[turn]',
+    cat: 'CHAT',
+    priority: 5,
+    desc: 'Fork chat into a new copy (default: latest reply)',
+    aliases: ['branch', 'abzweigen', 'clone', 'dup'],
+    argOptions: function () {
+      const assts = _persistedMessagesByRole('assistant');
+      if (!assts.length) return [];
+      const out = [];
+      for (let i = assts.length - 1; i >= 0; i--) {
+        const m = assts[i];
+        const turnNum = i + 1;
+        out.push({
+          value: String(turnNum),
+          desc: 'Turn ' + turnNum + ': ' + _clipSlashPreview(m.content, 44),
+          active: i === assts.length - 1,
+          tag: i === assts.length - 1 ? 'LATEST' : ('T' + turnNum)
+        });
+      }
+      return out;
+    },
+    run: async function (arg) {
+      if (!state.activeChatId) {
+        setStatus('Open a chat first.', true, 2500);
+        return;
+      }
+      const assts = _persistedMessagesByRole('assistant');
+      const allMsgs = _persistedMessagesByRole(null);
+      if (!allMsgs.length) {
+        setStatus('Nothing to fork yet.', true, 2500);
+        return;
+      }
+      const raw = String(arg || '').trim().toLowerCase();
+      let target = assts.length ? assts[assts.length - 1] : allMsgs[allMsgs.length - 1];
+      if (raw && raw !== 'last' && raw !== 'latest') {
+        const idx = parseInt(raw, 10);
+        if (!Number.isInteger(idx) || idx < 1 || idx > assts.length) {
+          setStatus('Usage: /fork [1–' + Math.max(1, assts.length) + ']', true, 3000);
+          return;
+        }
+        target = assts[idx - 1];
+      }
+      await forkChatAtMessage(target.id);
+    }
+  });
+  registerSlashCommand({
+    name: 'rewind',
+    usage: '[turn]',
+    cat: 'CHAT',
+    priority: 6,
+    desc: 'Rewind to a prompt and edit it (default: last prompt)',
+    aliases: ['rollback', 'undo', 'zurück', 'edit-last'],
+    argOptions: function () {
+      const users = _persistedMessagesByRole('user');
+      const allMsgs = _persistedMessagesByRole(null);
+      if (!users.length) return [];
+      const out = [];
+      for (let i = users.length - 1; i >= 0; i--) {
+        const m = users[i];
+        const turnNum = i + 1;
+        const pos = allMsgs.findIndex(function (x) { return x.id === m.id; });
+        const dropCnt = pos >= 0 ? (allMsgs.length - pos) : 1;
+        out.push({
+          value: String(turnNum),
+          desc: 'Turn ' + turnNum + ': ' + _clipSlashPreview(m.content, 44),
+          active: i === users.length - 1,
+          tag: dropCnt + (dropCnt === 1 ? ' MSG' : ' MSGS')
+        });
+      }
+      return out;
+    },
+    run: async function (arg) {
+      if (!state.activeChatId) {
+        setStatus('Open a chat first.', true, 2500);
+        return;
+      }
+      const users = _persistedMessagesByRole('user');
+      if (!users.length) {
+        setStatus('Nothing to rewind yet.', true, 2500);
+        return;
+      }
+      const raw = String(arg || '').trim().toLowerCase();
+      let target = users[users.length - 1];
+      if (raw && raw !== 'last' && raw !== 'latest') {
+        const idx = parseInt(raw, 10);
+        if (!Number.isInteger(idx) || idx < 1 || idx > users.length) {
+          setStatus('Usage: /rewind [1–' + users.length + ']', true, 3000);
+          return;
+        }
+        target = users[idx - 1];
+      }
+      await rewindChatToMessageImmediate(target.id);
+    }
+  });
+  registerSlashCommand({
+    name: 'new',
+    cat: 'CHAT',
+    priority: 7,
+    desc: 'Start a new chat',
+    aliases: ['new-chat', 'neu', 'clear'],
+    run: async function () {
+      await createNewChat();
+      const cmp = el('composer-input');
+      if (cmp) cmp.focus();
+    }
+  });
+  registerSlashCommand({
+    name: 'stop-think',
+    cat: 'LIVE',
+    priority: 8,
+    desc: 'Close [THINK] and answer now',
+    aliases: ['think', 'close-think', 'answer', 'answer-now', 'force-think'],
+    allowWhileStreaming: true,
+    run: function () { return sendEngineControl('close-think'); }
+  });
+  registerSlashCommand({
+    name: 'abort',
+    cat: 'LIVE',
+    priority: 9,
+    desc: 'Abort active generation immediately',
+    aliases: ['stop', 'cancel', 'abbrechen', 'kill'],
+    allowWhileStreaming: true,
+    run: function () { return sendEngineControl('abort'); }
+  });
+  registerSlashCommand({
+    name: 'maxrun',
+    usage: '<limit>',
+    cat: 'EFFORT',
+    priority: 10,
+    desc: 'Set MAX RUN time limit (off/5m/15m/30m/1h/2h/4h)',
+    aliases: ['timeout', 'limit', 'runtime', 'timer', 'max-run'],
+    requiresArg: true,
+    allowWhileStreaming: true,
+    argOptions: function () {
+      const cur = Number(state.maxRuntimeS || 0);
+      return [
+        { value: 'off', desc: 'No runtime limit', active: cur === 0 },
+        { value: '5m', desc: '5 minutes', active: cur === 300 },
+        { value: '15m', desc: '15 minutes', active: cur === 900 },
+        { value: '30m', desc: '30 minutes', active: cur === 1800 },
+        { value: '1h', desc: '1 hour', active: cur === 3600 },
+        { value: '2h', desc: '2 hours', active: cur === 7200 },
+        { value: '4h', desc: '4 hours', active: cur === 14400 }
+      ];
+    },
+    run: function (arg) {
+      const secs = parseDurationToSeconds(arg);
+      if (secs === null) {
+        setStatus('Usage: /maxrun off | 5m | 15m | 30m | 1h | 2h | 4h', true, 3000);
+        return;
+      }
+      const MAXRUN_PRESETS = [0, 300, 900, 1800, 3600, 7200, 14400];
+      state.maxRunCustomOpen = !MAXRUN_PRESETS.includes(secs);
+      setMaxRuntime(secs, true);
+      setStatus('MAX RUN: ' + fmtMaxRunLabel(secs), false, 2000);
+    }
+  });
+  registerSlashCommand({
+    name: 'temp',
+    usage: '<0.0-2.0>',
+    cat: 'EFFORT',
+    priority: 9,
+    desc: 'Set sampling temperature',
+    aliases: ['temperature', 'temperatur'],
+    requiresArg: true,
+    allowWhileStreaming: true,
+    argOptions: function () {
+      const cur = Number(state.temperature).toFixed(1);
+      return [
+        { value: '0.0', desc: 'Deterministic / greedy', active: cur === '0.0' },
+        { value: '0.2', desc: 'Focused & factual', active: cur === '0.2' },
+        { value: '0.6', desc: 'Balanced default', active: cur === '0.6' },
+        { value: '0.8', desc: 'More varied phrasing', active: cur === '0.8' },
+        { value: '1.0', desc: 'Creative sampling', active: cur === '1.0' }
+      ];
+    },
+    run: function (arg) {
+      const num = Number(String(arg || '').trim().replace(',', '.'));
+      if (!Number.isFinite(num) || num < 0 || num > 2) {
+        setStatus('Usage: /temp 0.0 – 2.0', true, 3000);
+        return;
+      }
+      setTemperature(num, true);
+      setStatus('TEMP: ' + state.temperature.toFixed(1), false, 2000);
+    }
+  });
+  registerSlashCommand({
+    name: 'retitle',
+    cat: 'CHAT',
+    priority: 10,
+    desc: 'Regenerate active chat title with AI',
+    aliases: ['title', 'titel', 'rename'],
+    allowWhileStreaming: true,
+    run: function () { return retitleChatById(state.activeChatId); }
+  });
+  registerSlashCommand({
+    name: 'sys',
+    cat: 'UI',
+    priority: 11,
+    desc: 'Open System Prompt Editor',
+    aliases: ['system', 'prompt', 'system-prompt'],
+    allowWhileStreaming: true,
+    run: function () { openSysPromptModal('global'); }
+  });
+  registerSlashCommand({
+    name: 'settings',
+    cat: 'UI',
+    priority: 12,
+    desc: 'Open Studio & MCP Settings',
+    aliases: ['config', 'einstellungen', 'mcp-settings', 'mcp'],
+    allowWhileStreaming: true,
+    run: function () { openSettingsModal(); }
+  });
+
+  window.MegaSlotSlash = {
+    register: registerSlashCommand,
+    list: function () { return SLASH_COMMANDS.slice(); }
+  };
+
+  function findExactSlashCommand(token) {
+    const t = String(token || '').trim().toLowerCase();
+    if (!t) return null;
+    for (let i = 0; i < SLASH_COMMANDS.length; i++) {
+      if (SLASH_COMMANDS[i].name === t) return SLASH_COMMANDS[i];
+    }
+    for (let i = 0; i < SLASH_COMMANDS.length; i++) {
+      if (SLASH_COMMANDS[i].aliases.includes(t)) return SLASH_COMMANDS[i];
+    }
+    return null;
+  }
+
+  function effectiveSlashPriority(cmd) {
+    const liveActive = !!(state.streaming || state.engineBusy);
+    if (liveActive && cmd.cat === 'LIVE') {
+      return cmd.priority - 100;
+    }
+    return cmd.priority;
+  }
+
+  function matchSlashCommands(query) {
+    const q = String(query || '').trim().toLowerCase();
+    const scored = [];
+    for (let i = 0; i < SLASH_COMMANDS.length; i++) {
+      const cmd = SLASH_COMMANDS[i];
+      if (!q) {
+        scored.push({ cmd: cmd, score: 100, prio: effectiveSlashPriority(cmd) });
+        continue;
+      }
+      let score = 0;
+      if (cmd.name === q) score = 100;
+      else if (cmd.name.startsWith(q)) score = 85;
+      else if (cmd.aliases.some(function (a) { return a === q; })) score = 78;
+      else if (cmd.aliases.some(function (a) { return a.startsWith(q); })) score = 68;
+      else if (cmd.name.includes(q)) score = 55;
+      else if (cmd.aliases.some(function (a) { return a.includes(q); })) score = 45;
+      else if (cmd.desc.toLowerCase().includes(q)) score = 25;
+      if (score > 0) {
+        scored.push({ cmd: cmd, score: score, prio: effectiveSlashPriority(cmd) });
+      }
+    }
+    scored.sort(function (a, b) {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.prio - b.prio;
+    });
+    return scored.map(function (s) { return s.cmd; });
+  }
+
+  function closeSlashMenu(dismissValue) {
+    state.slashOpen = false;
+    state.slashItems = [];
+    state.slashActiveIdx = 0;
+    if (dismissValue !== undefined) state.slashDismissedVal = dismissValue;
+    const menu = el('slash-menu');
+    if (menu) {
+      menu.hidden = true;
+      menu.innerHTML = '';
+    }
+    const ta = el('composer-input');
+    if (ta) {
+      ta.setAttribute('aria-expanded', 'false');
+      ta.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  function formatSlashMeta(total, activeIdx, mode) {
+    if (total > SLASH_MAX_VISIBLE) {
+      return (activeIdx + 1) + ' / ' + total + ' · ↑↓ · ENTER';
+    }
+    if (mode === 'arg') {
+      return total + (total === 1 ? ' OPTION' : ' OPTIONS') + ' · ENTER';
+    }
+    return total + (total === 1 ? ' MATCH' : ' MATCHES') + ' · ENTER';
+  }
+
+  function syncSlashActiveRow(scrollIntoView) {
+    const menu = el('slash-menu');
+    const ta = el('composer-input');
+    if (!menu || !state.slashItems.length) return;
+    const activeIdx = state.slashActiveIdx;
+    let activeBtn = null;
+    menu.querySelectorAll('.slash-item').forEach(function (btn, idx) {
+      const act = idx === activeIdx;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-selected', act ? 'true' : 'false');
+      if (act) activeBtn = btn;
+    });
+    const metaEl = menu.querySelector('.slash-menu-meta');
+    if (metaEl) {
+      metaEl.textContent = formatSlashMeta(state.slashItems.length, activeIdx, state.slashMode);
+    }
+    if (ta) ta.setAttribute('aria-activedescendant', 'slash-opt-' + activeIdx);
+    if (scrollIntoView && activeBtn) {
+      const listEl = menu.querySelector('.slash-menu-list');
+      if (listEl) {
+        const top = activeBtn.offsetTop;
+        const bottom = top + activeBtn.offsetHeight;
+        if (top < listEl.scrollTop) {
+          listEl.scrollTop = top;
+        } else if (bottom > listEl.scrollTop + listEl.clientHeight) {
+          listEl.scrollTop = bottom - listEl.clientHeight;
+        }
+      }
+    }
+  }
+
+  function renderSlashMenu(headerTitle) {
+    const menu = el('slash-menu');
+    const ta = el('composer-input');
+    if (!menu || !state.slashItems.length) {
+      closeSlashMenu();
+      return;
+    }
+    if (state.slashActiveIdx < 0 || state.slashActiveIdx >= state.slashItems.length) {
+      state.slashActiveIdx = 0;
+    }
+    const metaText = formatSlashMeta(state.slashItems.length, state.slashActiveIdx, state.slashMode);
+    const rows = state.slashItems.map(function (item, idx) {
+      const isAct = idx === state.slashActiveIdx;
+      const optId = 'slash-opt-' + idx;
+      const usageHtml = item.usage ? '<span class="slash-usage">' + R.escHtml(item.usage) + '</span>' : '';
+      const tagClass = item.tagActive ? 'slash-tag is-on' : 'slash-tag';
+      return (
+        '<button type="button" class="slash-item' + (isAct ? ' active' : '') + '"' +
+        ' id="' + optId + '"' +
+        ' role="option"' +
+        ' aria-selected="' + (isAct ? 'true' : 'false') + '"' +
+        ' data-slash-idx="' + idx + '"' +
+        ' data-cat="' + R.escHtml(item.cat || 'CHAT') + '">' +
+          '<span class="slash-item-main">' +
+            '<span class="slash-cmd">' + R.escHtml(item.label) + '</span>' +
+            usageHtml +
+            '<span class="slash-desc">' + R.escHtml(item.desc) + '</span>' +
+          '</span>' +
+          '<span class="' + tagClass + '">' + R.escHtml(item.tag) + '</span>' +
+        '</button>'
+      );
+    }).join('');
+    menu.innerHTML =
+      '<div class="slash-menu-hd">' +
+        '<span>' + R.escHtml(headerTitle) + '</span>' +
+        '<span class="slash-menu-meta">' + R.escHtml(metaText) + '</span>' +
+      '</div>' +
+      '<div class="slash-menu-list">' + rows + '</div>';
+    menu.hidden = false;
+    state.slashOpen = true;
+    const listEl = menu.querySelector('.slash-menu-list');
+    if (listEl) listEl.scrollTop = 0;
+    if (ta) {
+      ta.setAttribute('aria-expanded', 'true');
+      ta.setAttribute('aria-activedescendant', 'slash-opt-' + state.slashActiveIdx);
+    }
+  }
+
+  function updateSlashMenu() {
+    const ta = el('composer-input');
+    if (!ta) return;
+    const raw = ta.value || '';
+    if (!raw.startsWith('/') || raw.includes('\n')) {
+      state.slashDismissedVal = null;
+      closeSlashMenu();
+      return;
+    }
+    if (state.slashDismissedVal !== null && state.slashDismissedVal === raw) {
+      closeSlashMenu(raw);
+      return;
+    }
+    state.slashDismissedVal = null;
+
+    // Argument mode: `/cmd <argQuery>`
+    const argMatch = /^\/([^\s]+)\s+(.*)$/.exec(raw);
+    if (argMatch) {
+      const cmd = findExactSlashCommand(argMatch[1]);
+      if (!cmd || typeof cmd.argOptions !== 'function') {
+        closeSlashMenu();
+        return;
+      }
+      const qArg = argMatch[2].trim().toLowerCase();
+      const allOpts = cmd.argOptions() || [];
+      const scoredOpts = [];
+      for (let i = 0; i < allOpts.length; i++) {
+        const opt = allOpts[i];
+        const vLow = String(opt.value || '').toLowerCase();
+        const dLow = String(opt.desc || '').toLowerCase();
+        let sc = 0;
+        if (!qArg) sc = 100;
+        else if (vLow === qArg) sc = 100;
+        else if (vLow.startsWith(qArg)) sc = 85;
+        else if (vLow.includes(qArg)) sc = 60;
+        else if (qArg.length >= 2 && dLow.includes(qArg)) sc = 25;
+        if (sc > 0) scoredOpts.push({ opt: opt, sc: sc, idx: i });
+      }
+      scoredOpts.sort(function (a, b) {
+        if (b.sc !== a.sc) return b.sc - a.sc;
+        return a.idx - b.idx;
+      });
+      const filtered = scoredOpts.map(function (x) { return x.opt; });
+      if (!filtered.length) {
+        closeSlashMenu();
+        return;
+      }
+      state.slashMode = 'arg';
+      state.slashItems = filtered.map(function (opt) {
+        return {
+          mode: 'arg',
+          cmd: cmd,
+          argValue: opt.value,
+          label: '/' + cmd.name + ' ' + opt.value,
+          usage: '',
+          desc: opt.desc || '',
+          cat: cmd.cat,
+          tag: opt.tag || (opt.active ? 'ACTIVE' : cmd.cat),
+          tagActive: !!opt.active
+        };
+      });
+      state.slashActiveIdx = 0;
+      renderSlashMenu('/' + cmd.name.toUpperCase() + ' OPTIONS');
+      return;
+    }
+
+    // Command search mode: `/query`
+    const cmdMatch = /^\/([^\s]*)$/.exec(raw);
+    if (!cmdMatch) {
+      closeSlashMenu();
+      return;
+    }
+    const qCmd = cmdMatch[1];
+    const allMatches = matchSlashCommands(qCmd);
+    if (!allMatches.length) {
+      closeSlashMenu();
+      return;
+    }
+    state.slashMode = 'cmd';
+    state.slashItems = allMatches.map(function (cmd) {
+      return {
+        mode: 'cmd',
+        cmd: cmd,
+        argValue: '',
+        label: '/' + cmd.name,
+        usage: cmd.usage || '',
+        desc: cmd.desc || '',
+        cat: cmd.cat,
+        tag: cmd.cat,
+        tagActive: false
+      };
+    });
+    state.slashActiveIdx = 0;
+    renderSlashMenu('COMMANDS');
+  }
+
+  function clearComposerSlashText() {
+    const ta = el('composer-input');
+    if (ta) {
+      ta.value = '';
+      autoResizeComposer();
+      saveDraftForChat(state.activeChatId, '', state.pendingAttachments);
+    }
+    closeSlashMenu();
+  }
+
+  async function executeSlashCommand(cmd, arg) {
+    if (!cmd || typeof cmd.run !== 'function') return;
+    if (state.streaming && !cmd.allowWhileStreaming) {
+      setStatus('Wait for active turn to finish (or /abort)', true, 3000);
+      return;
+    }
+    clearComposerSlashText();
+    await cmd.run(arg);
+  }
+
+  function applySlashSelection(item, viaTab) {
+    const ta = el('composer-input');
+    if (!item || !ta) return;
+    if (item.mode === 'arg') {
+      if (viaTab) {
+        ta.value = '/' + item.cmd.name + ' ' + item.argValue;
+        autoResizeComposer();
+        updateSlashMenu();
+      } else {
+        executeSlashCommand(item.cmd, item.argValue);
+      }
+      return;
+    }
+    // Command mode
+    if (viaTab) {
+      ta.value = '/' + item.cmd.name + (typeof item.cmd.argOptions === 'function' ? ' ' : '');
+      autoResizeComposer();
+      updateSlashMenu();
+      return;
+    }
+    if (item.cmd.requiresArg) {
+      ta.value = '/' + item.cmd.name + ' ';
+      autoResizeComposer();
+      updateSlashMenu();
+      ta.focus();
+      return;
+    }
+    executeSlashCommand(item.cmd, '');
+  }
+
+  function tryExecuteSlashInput(rawText) {
+    const trimmed = String(rawText || '').trim();
+    if (!trimmed.startsWith('/') || trimmed.includes('\n')) return false;
+    const m = /^\/([^\s]+)(?:\s+(.*))?$/.exec(trimmed);
+    if (!m) return false;
+    const cmd = findExactSlashCommand(m[1]);
+    if (!cmd) return false;
+    const arg = (m[2] || '').trim();
+    if (cmd.requiresArg && !arg) {
+      const ta = el('composer-input');
+      if (ta) {
+        ta.value = '/' + cmd.name + ' ';
+        autoResizeComposer();
+        state.slashDismissedVal = null;
+        updateSlashMenu();
+        ta.focus();
+      }
+      return true;
+    }
+    executeSlashCommand(cmd, arg);
+    return true;
+  }
+
+  function moveSlashSelection(delta) {
+    if (!state.slashOpen || !state.slashItems.length) return;
+    const n = state.slashItems.length;
+    state.slashActiveIdx = (state.slashActiveIdx + delta + n) % n;
+    syncSlashActiveRow(true);
+  }
+
   async function sendMessage() {
     const ta = el('composer-input');
     const content = (ta && ta.value || '').trim();
     const sentAtts = state.pendingAttachments.slice();
+    if (content && tryExecuteSlashInput(content)) return;
     if ((!content && sentAtts.length === 0) || state.streaming) return;
 
     if (!state.activeChatId) {
@@ -2701,6 +4374,9 @@
     };
     state.messages.push(userMsg);
     const userNode = appendMessageNode(userMsg);
+    playFx(el('btn-send'), 'send-launch');
+    playFx(el('send-spark-trail'), 'send-burst');
+    playFx(userNode, 'msg-in');
 
     const placeholderAsstId = 'tmp-asst-' + Date.now();
     const asstMsg = {
@@ -2802,7 +4478,7 @@
               userNode.querySelectorAll('[data-msg-id]').forEach(function (n) {
                 n.dataset.msgId = userMsg.id;
               });
-              userNode.querySelectorAll('.js-msg-rewind, .js-msg-branch').forEach(function (n) {
+              userNode.querySelectorAll('.js-msg-rewind').forEach(function (n) {
                 n.hidden = false;
               });
             }
@@ -2920,7 +4596,9 @@
               updateActiveHeader();
             }
             patchAssistantNow(asstMsg);
+            if (asstNode) playFx(asstNode.querySelector('.msg-foot'), 'done-flash');
             renderEffortControls();
+            setChonkSticky('done', 1400);
             setStatus('Done', false, 2000);
           } else if (evtName === 'error') {
             asstMsg._thinkingActive = false;
@@ -2930,6 +4608,7 @@
               Object.assign(asstMsg, payload.saved_message);
             }
             patchAssistantNow(asstMsg);
+            setChonkSticky('error', 1500);
             setStatus('Error: ' + asstMsg._error, true, 5000);
           }
         }
@@ -2940,9 +4619,11 @@
       asstMsg._streaming = false;
       if (err.name === 'AbortError') {
         asstMsg._error = asstMsg.content || asstMsg.reasoning_content ? 'Stopped (partial output saved).' : 'Stopped.';
+        setChonkSticky('error', 1200);
         setStatus('Stopped', false, 2000);
       } else {
         asstMsg._error = String(err.message || err);
+        setChonkSticky('error', 1500);
         setStatus('Error: ' + asstMsg._error, true, 5000);
       }
       patchAssistantNow(asstMsg);
@@ -3026,6 +4707,22 @@
       applyReadingFont();
       setStatus('Reading font: ' + state.readingFont.toUpperCase(), false, 2000);
     });
+    const chatSizeBtn = el('btn-chat-size');
+    if (chatSizeBtn) {
+      chatSizeBtn.addEventListener('click', function () {
+        const idx = CHAT_SIZE_CYCLE.indexOf(state.chatSize);
+        const next = CHAT_SIZE_CYCLE[(idx + 1) % CHAT_SIZE_CYCLE.length];
+        setChatSize(next, true);
+      });
+    }
+    const chatSizeSeg = el('settings-chat-size-seg');
+    if (chatSizeSeg) {
+      chatSizeSeg.addEventListener('click', function (ev) {
+        const b = ev.target.closest('button[data-chat-size-opt]');
+        if (!b) return;
+        setChatSize(b.dataset.chatSizeOpt, true);
+      });
+    }
     el('btn-toggle-rail').addEventListener('click', function () {
       state.railCollapsed = !state.railCollapsed;
       try { localStorage.setItem(RAIL_KEY, state.railCollapsed ? '1' : '0'); } catch (_) {}
@@ -3054,6 +4751,7 @@
         state.projectFilter = proj.id;
         await loadProjects();
         playFx(projCart(proj.id), 'slot');
+        playFx(el('proj-list'), 'shelf-slam');
         await loadChats();
         await loadMemories();
         setStatus('Created project: ' + proj.name, false, 2500);
@@ -3249,18 +4947,66 @@
     el('btn-force-think').addEventListener('click', function () { sendEngineControl('close-think'); });
 
     el('btn-sys-prompt').addEventListener('click', function () {
-      const d = el('sys-drawer');
-      if (!d) return;
-      d.hidden = !d.hidden;
-      if (!d.hidden) {
-        const inp = el('sys-prompt-input');
-        if (inp) {
-          inp.value = (state.activeChat && state.activeChat.system_prompt) || '';
-          inp.focus();
-        }
-      }
+      openSysPromptModal('global');
     });
-    el('btn-sys-close').addEventListener('click', function () { el('sys-drawer').hidden = true; });
+    const openSysFromSettings = el('btn-open-sys-prompt');
+    if (openSysFromSettings) {
+      openSysFromSettings.addEventListener('click', function () {
+        openSysPromptModal('global');
+      });
+    }
+    const sysModal = el('sys-prompt-modal');
+    const sysModalClose = el('btn-sys-modal-close');
+    if (sysModalClose) sysModalClose.addEventListener('click', closeSysPromptModal);
+    if (sysModal) {
+      sysModal.addEventListener('click', function (ev) {
+        if (ev.target === sysModal) closeSysPromptModal();
+        const tabBtn = ev.target.closest('button[data-sys-tab]');
+        if (tabBtn) switchSysModalTab(tabBtn.dataset.sysTab);
+      });
+    }
+    const sysGlobalInp = el('sys-global-input');
+    if (sysGlobalInp) sysGlobalInp.addEventListener('input', updateSysPromptStats);
+    const sysChatInp = el('sys-prompt-input');
+    if (sysChatInp) sysChatInp.addEventListener('input', updateSysPromptStats);
+    const sysGlobalReset = el('btn-sys-global-reset');
+    if (sysGlobalReset) {
+      sysGlobalReset.addEventListener('click', async function () {
+        try {
+          const data = await apiJson('/api/settings/system-prompt', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reset: true })
+          });
+          state.sysPromptSettings = data;
+          if (sysGlobalInp) sysGlobalInp.value = String(data.effective_prompt || data.default_prompt || '');
+          renderSystemPromptUi();
+          setStatus('Reset to default prompt', false, 2200);
+        } catch (err) {
+          setStatus("Couldn't reset prompt. Try again.", true, 4000);
+        }
+      });
+    }
+    const sysGlobalSave = el('btn-sys-global-save');
+    if (sysGlobalSave) {
+      sysGlobalSave.addEventListener('click', async function () {
+        const val = sysGlobalInp ? sysGlobalInp.value : '';
+        try {
+          const data = await apiJson('/api/settings/system-prompt', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ custom_prompt: val })
+          });
+          state.sysPromptSettings = data;
+          if (sysGlobalInp) sysGlobalInp.value = String(data.effective_prompt || data.default_prompt || '');
+          renderSystemPromptUi();
+          setStatus(data.is_custom ? 'Saved custom global prompt' : 'Using default global prompt', false, 2200);
+        } catch (err) {
+          setStatus("Couldn't save prompt. Try again.", true, 4000);
+        }
+      });
+    }
+    el('btn-sys-close').addEventListener('click', closeSysPromptModal);
     el('btn-sys-save').addEventListener('click', async function () {
       if (!state.activeChatId) {
         await createNewChat();
@@ -3274,32 +5020,108 @@
           body: JSON.stringify({ system_prompt: val })
         });
         state.activeChat = Object.assign({}, state.activeChat || {}, updated);
-        el('sys-drawer').hidden = true;
+        updateSysPromptStats();
+        closeSysPromptModal();
         setStatus('Saved', false, 2000);
       } catch (err) {
         setStatus("Couldn't save. Try again.", true, 4000);
       }
     });
 
-    // FTS5 search
+    // Ranked FTS5 + vocab expansion search
     const searchInp = el('search-input');
     const clearBtn = el('btn-search-clear');
+    const scopeBar = el('search-scope-bar');
     searchInp.addEventListener('input', function () {
+      const wasEmpty = !state.searchQuery.trim();
       state.searchQuery = searchInp.value;
       clearBtn.hidden = !state.searchQuery;
       if (state.searchTimer) clearTimeout(state.searchTimer);
-      state.searchTimer = setTimeout(function () { loadChats(state.searchQuery); }, 140);
+      if (!state.searchQuery.trim()) {
+        state.searchReqSeq++;
+        state.searchResults = null;
+        state.searchSelectedIdx = -1;
+        clearSearchHighlights();
+        renderSearchScopeBar();
+        renderChatList();
+        return;
+      }
+      if (wasEmpty) {
+        state.searchScope = state.projectFilter || 'all';
+      }
+      state.searchTimer = setTimeout(function () { runSearch(state.searchQuery, state.searchScope); }, 140);
+    });
+    searchInp.addEventListener('keydown', function (ev) {
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        const sr = state.searchResults;
+        const results = (sr && Array.isArray(sr.results)) ? sr.results : [];
+        if (results.length === 0) return;
+        ev.preventDefault();
+        if (ev.key === 'ArrowDown') {
+          state.searchSelectedIdx = (state.searchSelectedIdx + 1) % results.length;
+        } else {
+          state.searchSelectedIdx = state.searchSelectedIdx <= 0 ? (results.length - 1) : (state.searchSelectedIdx - 1);
+        }
+        renderChatList();
+        const selCard = el('chat-list') && el('chat-list').querySelector('.chat-card.search-selected');
+        if (selCard && selCard.scrollIntoView) selCard.scrollIntoView({ block: 'nearest' });
+      } else if (ev.key === 'Enter') {
+        const q = state.searchQuery.trim();
+        if (!q || !state.searchResults) return;
+        const results = Array.isArray(state.searchResults.results) ? state.searchResults.results : [];
+        if (results.length === 0) return;
+        ev.preventDefault();
+        const idx = state.searchSelectedIdx >= 0 && state.searchSelectedIdx < results.length ? state.searchSelectedIdx : 0;
+        const chosen = results[idx];
+        const hit = (Array.isArray(chosen.hits) && chosen.hits.length > 0) ? chosen.hits[0] : null;
+        openChat(chosen.chat_id, {
+          focusMsgId: hit ? hit.message_id : '',
+          focusField: hit ? hit.field : '',
+          terms: extractQueryTerms(q)
+        });
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        if (state.searchQuery || searchInp.value) {
+          searchInp.value = '';
+          state.searchQuery = '';
+          state.searchReqSeq++;
+          state.searchResults = null;
+          state.searchSelectedIdx = -1;
+          clearBtn.hidden = true;
+          clearSearchHighlights();
+          renderSearchScopeBar();
+          renderChatList();
+        } else {
+          const cmp = el('composer-input');
+          if (cmp) cmp.focus();
+        }
+      }
     });
     clearBtn.addEventListener('click', function () {
       searchInp.value = '';
       state.searchQuery = '';
+      state.searchReqSeq++;
+      state.searchResults = null;
+      state.searchSelectedIdx = -1;
       clearBtn.hidden = true;
-      loadChats('');
+      clearSearchHighlights();
+      renderSearchScopeBar();
+      renderChatList();
       searchInp.focus();
     });
+    if (scopeBar) {
+      scopeBar.addEventListener('click', function (ev) {
+        const pill = ev.target.closest('button[data-scope]');
+        if (!pill) return;
+        runSearch(state.searchQuery, pill.dataset.scope || 'all');
+      });
+    }
 
     // Chat list delegation
     const chatList = el('chat-list');
+    chatList.addEventListener('scroll', function () {
+      if (state.armedDeleteId) disarmDelete(true);
+    }, { passive: true });
     chatList.addEventListener('change', async function (ev) {
       const sel = ev.target.closest('select[data-move-chat]');
       if (!sel) return;
@@ -3325,6 +5147,12 @@
     });
     chatList.addEventListener('click', async function (ev) {
       if (ev.target.closest('.chat-rename-input') || ev.target.closest('.cc-proj-sel')) return;
+      const scopeCta = ev.target.closest('button[data-scope]');
+      if (scopeCta) {
+        ev.stopPropagation();
+        runSearch(state.searchQuery, scopeCta.dataset.scope || 'all');
+        return;
+      }
       const btn = ev.target.closest('button[data-action]');
       if (btn) {
         ev.stopPropagation();
@@ -3333,21 +5161,26 @@
         if (act === 'toggle-menu') {
           state.openMenuChatId = (state.openMenuChatId === id) ? null : id;
           if (state.armedDeleteId && state.armedDeleteId !== state.openMenuChatId) {
-            if (state.armedDeleteTimer) clearTimeout(state.armedDeleteTimer);
-            state.armedDeleteId = null;
+            disarmDelete(false);
           }
           renderChatList();
         } else if (act === 'pin') {
           state.openMenuChatId = null;
-          const target = state.chats.find(function (c) { return c.id === id; });
-          if (!target) return;
+          let target = state.chats.find(function (c) { return c.id === id; });
+          let nextPinned = target ? !target.pinned : true;
           try {
+            if (!target) {
+              const fetched = await apiJson('/api/chats/' + encodeURIComponent(id));
+              nextPinned = !fetched.pinned;
+            }
             await apiJson('/api/chats/' + encodeURIComponent(id), {
               method: 'PATCH',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ pinned: !target.pinned })
+              body: JSON.stringify({ pinned: nextPinned })
             });
             await loadChats();
+            if (state.searchQuery.trim()) renderChatList();
+            playFx(chatCart(id), 'pin-snap');
           } catch (err) {
             setStatus("Couldn't save. Try again.", true, 4000);
           }
@@ -3355,6 +5188,10 @@
           state.openMenuChatId = null;
           state.renamingChatId = id;
           renderChatList();
+        } else if (act === 'retitle') {
+          state.openMenuChatId = null;
+          renderChatList();
+          await retitleChatById(id);
         } else if (act === 'export-md') {
           state.openMenuChatId = null;
           renderChatList();
@@ -3366,41 +5203,34 @@
         } else if (act === 'compact') {
           state.openMenuChatId = null;
           renderChatList();
-          setStatus('Compacting…', false, 4000);
-          try {
-            const resp = await fetch('/api/chats/' + encodeURIComponent(id) + '/compact', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ sync: true })
-            });
-            const res = await resp.json().catch(function () { return {}; });
-            if (resp.status === 409 || res.status === 'busy') {
-              setStatus('Compaction already running', true, 3000);
-            } else if (res.status === 'done') {
-              setStatus('Compacted', false, 2500);
-              if (id === state.activeChatId) {
-                await loadCompactionStatus(id);
-                playFx(el('epoch-badge'), 'recall');
-              }
-            } else if (res.status === 'noop') {
-              setStatus('Nothing to compact yet', false, 2500);
-            } else if (res.status === 'disabled') {
-              setStatus('Compaction disabled', false, 2500);
-            } else {
-              setStatus('Compact failed: ' + (res.reason || res.error || ('HTTP ' + resp.status)), true, 4000);
-            }
-          } catch (err) {
-            setStatus('Compact failed: ' + err.message, true, 4000);
-          }
+          await compactChatById(id);
         } else if (act === 'delete') {
           await handleDeleteChat(id);
         }
         return;
       }
+      const subCard = ev.target.closest('.search-sub-card[data-chat-id]');
+      if (subCard && subCard.dataset.chatId) {
+        openChat(subCard.dataset.chatId, {
+          focusMsgId: subCard.dataset.focusMsgId || '',
+          terms: extractQueryTerms(state.searchQuery)
+        });
+        return;
+      }
       const card = ev.target.closest('.chat-card[data-chat-id]');
       if (card) {
         const cid = card.dataset.chatId;
-        if (cid !== state.activeChatId) openChat(cid);
+        const focusMsgId = card.dataset.focusMsgId || '';
+        const focusField = card.dataset.focusField || '';
+        if (focusMsgId) {
+          openChat(cid, {
+            focusMsgId: focusMsgId,
+            focusField: focusField,
+            terms: extractQueryTerms(state.searchQuery)
+          });
+        } else if (cid !== state.activeChatId) {
+          openChat(cid);
+        }
       }
     });
 
@@ -3442,13 +5272,490 @@
         btn.textContent = '[COPIED]';
         btn.classList.add('copied');
         playFx(btn, 'stamp');
-        setStatus('Copied', false, 2000);
         reset();
       }).catch(function () {
         btn.textContent = '[ERR]';
         btn.classList.add('err');
         reset();
       });
+    }
+
+    // ---- Offline High-DPI PNG Export (Diagrams, Charts & Markdown Tables) ----
+    const btnFlashTimers = new WeakMap();
+
+    function flashExportBtn(btn, label, cls, origLabel) {
+      if (!btn) return;
+      const prev = btnFlashTimers.get(btn);
+      if (prev) clearTimeout(prev);
+      btn.textContent = label;
+      btn.classList.remove('copied', 'err');
+      if (cls) btn.classList.add(cls);
+      if (cls === 'copied') {
+        playFx(btn, 'stamp');
+        if (origLabel === '[PNG]') {
+          const card = btn.closest('.diagram-card, .md-table-wrap');
+          if (card) playFx(card, 'shutter');
+        }
+      }
+      const timer = setTimeout(function () {
+        btn.textContent = origLabel;
+        btn.classList.remove('copied', 'err');
+        btnFlashTimers.delete(btn);
+      }, 1600);
+      btnFlashTimers.set(btn, timer);
+    }
+
+    function fmtExportTimestamp() {
+      const d = new Date();
+      return String(d.getFullYear())
+        + String(d.getMonth() + 1).padStart(2, '0')
+        + String(d.getDate()).padStart(2, '0')
+        + '-'
+        + String(d.getHours()).padStart(2, '0')
+        + String(d.getMinutes()).padStart(2, '0')
+        + String(d.getSeconds()).padStart(2, '0');
+    }
+
+    function exportSlug(raw, fallback) {
+      const s = String(raw || '')
+        .replace(/ß/g, 'ss')
+        .toLowerCase()
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48);
+      return s || fallback;
+    }
+
+    function dataUrlToBlob(dataUrl) {
+      const parts = String(dataUrl || '').split(',');
+      if (parts.length < 2) throw new Error('Invalid PNG data URL');
+      const mimeMatch = parts[0].match(/:([^;]+);/);
+      const mime = mimeMatch ? mimeMatch[1] : 'image/png';
+      const bin = atob(parts[1]);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      return new Blob([arr], { type: mime });
+    }
+
+    function canvasToPngBlob(canvas) {
+      return new Promise(function (resolve, reject) {
+        try {
+          if (typeof canvas.toBlob === 'function') {
+            canvas.toBlob(function (blob) {
+              if (blob && blob.size > 0) {
+                resolve(blob);
+                return;
+              }
+              try {
+                resolve(dataUrlToBlob(canvas.toDataURL('image/png')));
+              } catch (err) {
+                reject(err);
+              }
+            }, 'image/png');
+            return;
+          }
+          resolve(dataUrlToBlob(canvas.toDataURL('image/png')));
+        } catch (err) {
+          reject(err);
+        }
+      });
+    }
+
+    function triggerPngDownload(blob, filename) {
+      const dlUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = dlUrl;
+      a.download = filename;
+      a.rel = 'noopener';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () {
+        try { URL.revokeObjectURL(dlUrl); } catch (_) {}
+      }, 1500);
+    }
+
+    function getDiagramSvgDims(svgEl) {
+      const vb = (svgEl.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+      if (vb.length === 4 && Number.isFinite(vb[2]) && Number.isFinite(vb[3]) && vb[2] > 0 && vb[3] > 0) {
+        return { w: vb[2], h: vb[3] };
+      }
+      const wAttr = String(svgEl.getAttribute('width') || '').trim();
+      const hAttr = String(svgEl.getAttribute('height') || '').trim();
+      if (wAttr && hAttr && !wAttr.includes('%') && !hAttr.includes('%')) {
+        const pw = parseFloat(wAttr);
+        const ph = parseFloat(hAttr);
+        if (Number.isFinite(pw) && Number.isFinite(ph) && pw > 0 && ph > 0) {
+          return { w: pw, h: ph };
+        }
+      }
+      const rect = svgEl.getBoundingClientRect();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        return { w: rect.width, h: rect.height };
+      }
+      return { w: 680, h: 400 };
+    }
+
+    function loadSvgBlobIntoImage(svgXml) {
+      return new Promise(function (resolve, reject) {
+        const blob = new Blob([svgXml], { type: 'image/svg+xml;charset=utf-8' });
+        const objUrl = URL.createObjectURL(blob);
+        const img = new Image();
+        let settled = false;
+        const finish = function (err) {
+          if (settled) return;
+          settled = true;
+          try { URL.revokeObjectURL(objUrl); } catch (_) {}
+          if (err) reject(err);
+          else resolve(img);
+        };
+        img.onload = function () { finish(null); };
+        img.onerror = function () { finish(new Error('SVG image decode failed')); };
+        img.src = objUrl;
+      });
+    }
+
+    async function exportDiagramPng(card, btn) {
+      const svgEl = card ? card.querySelector('.diagram-preview svg') : null;
+      if (!svgEl) {
+        flashExportBtn(btn, '[ERR]', 'err', '[PNG]');
+        return;
+      }
+      try {
+        const isChart = card.classList.contains('chart-card') || card.dataset.diagramKind === 'chart';
+        const preview = card.querySelector('.diagram-preview');
+        let bgColor = isChart ? '#0d1116' : '#12161b';
+        if (preview) {
+          const compBg = getComputedStyle(preview).backgroundColor;
+          if (compBg && compBg !== 'transparent' && compBg !== 'rgba(0, 0, 0, 0)') {
+            bgColor = compBg;
+          }
+        }
+        const dims = getDiagramSvgDims(svgEl);
+        const pad = 24;
+        const totalW = dims.w + pad * 2;
+        const totalH = dims.h + pad * 2;
+        let scale = 3;
+        if (totalW * scale < 1200) scale = 1200 / totalW;
+        const maxDim = Math.max(totalW, totalH) * scale;
+        if (maxDim > 4096) scale *= 4096 / maxDim;
+
+        const canvasW = Math.max(1, Math.min(4096, Math.round(totalW * scale)));
+        const canvasH = Math.max(1, Math.min(4096, Math.round(totalH * scale)));
+        const padPx = Math.round(pad * scale);
+        const drawW = Math.max(1, Math.min(canvasW - 2, Math.round(dims.w * scale)));
+        const drawH = Math.max(1, Math.min(canvasH - 2, Math.round(dims.h * scale)));
+        const offsetX = Math.max(padPx > 0 ? 1 : 0, Math.round((canvasW - drawW) / 2));
+        const offsetY = Math.max(padPx > 0 ? 1 : 0, Math.round((canvasH - drawH) / 2));
+
+        const clone = svgEl.cloneNode(true);
+        clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+        clone.setAttribute('width', String(drawW));
+        clone.setAttribute('height', String(drawH));
+        if (!clone.getAttribute('viewBox')) {
+          clone.setAttribute('viewBox', '0 0 ' + dims.w + ' ' + dims.h);
+        }
+        if (clone.style) {
+          clone.style.maxWidth = 'none';
+          clone.style.width = drawW + 'px';
+          clone.style.height = drawH + 'px';
+          clone.style.display = 'block';
+          clone.style.margin = '0';
+          clone.style.backgroundColor = bgColor;
+        }
+        const svgXml = new XMLSerializer().serializeToString(clone);
+        const img = await loadSvgBlobIntoImage(svgXml);
+
+        const canvas = document.createElement('canvas');
+        canvas.width = canvasW;
+        canvas.height = canvasH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('Canvas 2D unavailable');
+
+        ctx.fillStyle = bgColor;
+        ctx.fillRect(0, 0, canvasW, canvasH);
+        ctx.drawImage(img, offsetX, offsetY, drawW, drawH);
+
+        const frameW = Math.max(1, Math.round(scale));
+        ctx.strokeStyle = '#33404f';
+        ctx.lineWidth = frameW;
+        const half = frameW / 2;
+        ctx.strokeRect(half, half, canvasW - frameW, canvasH - frameW);
+
+        const pngBlob = await canvasToPngBlob(canvas);
+        const titleEl = svgEl.querySelector('title');
+        const rawTitle = svgEl.getAttribute('aria-label') || (titleEl ? titleEl.textContent : '') || '';
+        const slug = exportSlug(rawTitle, fmtExportTimestamp());
+        const filename = (isChart ? 'megaslot-chart-' : 'megaslot-diagram-') + slug + '.png';
+        triggerPngDownload(pngBlob, filename);
+        flashExportBtn(btn, '[SAVED]', 'copied', '[PNG]');
+      } catch (_) {
+        flashExportBtn(btn, '[ERR]', 'err', '[PNG]');
+      }
+    }
+
+    function extractTableCellText(cellEl) {
+      if (!cellEl) return '';
+      const clone = cellEl.cloneNode(true);
+      clone.querySelectorAll('br').forEach(function (br) {
+        br.replaceWith('\n');
+      });
+      return String(clone.textContent || '')
+        .replace(/\r\n/g, '\n')
+        .split('\n')
+        .map(function (ln) { return ln.replace(/\s+/g, ' ').trim(); })
+        .filter(function (ln) { return ln.length > 0; })
+        .join('\n');
+    }
+
+    function wrapCanvasText(ctx, text, maxW) {
+      const paras = String(text == null ? '' : text).split('\n');
+      const lines = [];
+      for (const para of paras) {
+        if (!para) {
+          lines.push('');
+          continue;
+        }
+        const words = para.split(' ');
+        let cur = '';
+        for (const word of words) {
+          const cand = cur ? (cur + ' ' + word) : word;
+          if (!cur || ctx.measureText(cand).width <= maxW) {
+            if (ctx.measureText(cand).width <= maxW) {
+              cur = cand;
+            } else {
+              // Single unbroken token wider than maxW: split cleanly by character.
+              let chunk = '';
+              for (const ch of word) {
+                const next = chunk + ch;
+                if (chunk && ctx.measureText(next).width > maxW) {
+                  lines.push(chunk);
+                  chunk = ch;
+                } else {
+                  chunk = next;
+                }
+              }
+              cur = chunk;
+            }
+          } else {
+            lines.push(cur);
+            if (ctx.measureText(word).width <= maxW) {
+              cur = word;
+            } else {
+              let chunk = '';
+              for (const ch of word) {
+                const next = chunk + ch;
+                if (chunk && ctx.measureText(next).width > maxW) {
+                  lines.push(chunk);
+                  chunk = ch;
+                } else {
+                  chunk = next;
+                }
+              }
+              cur = chunk;
+            }
+          }
+        }
+        if (cur) lines.push(cur);
+      }
+      return lines.length > 0 ? lines : [''];
+    }
+
+    function isNumericCellValue(txt) {
+      const t = String(txt || '').trim();
+      if (!t || t.includes('\n')) return false;
+      return /^[+-]?(?:\d{1,3}(?:[.,\s]\d{3})*|\d+)(?:[.,]\d+)?\s*(?:%|ms|s|GB|MB|KB|GiB|MiB|KiB|W|°C|€|\$|tok\/s)?$/i.test(t);
+    }
+
+    async function exportTablePng(card, btn) {
+      const tableEl = card ? card.querySelector('table') : null;
+      if (!tableEl) {
+        flashExportBtn(btn, '[ERR]', 'err', '[PNG]');
+        return;
+      }
+      try {
+        let headTrs = Array.from(tableEl.querySelectorAll('thead tr'));
+        let bodyTrs = Array.from(tableEl.querySelectorAll('tbody tr'));
+        if (headTrs.length === 0 && bodyTrs.length === 0) {
+          const allTrs = Array.from(tableEl.querySelectorAll('tr'));
+          if (allTrs.length > 0 && allTrs[0].querySelector('th')) {
+            headTrs = [allTrs[0]];
+            bodyTrs = allTrs.slice(1);
+          } else {
+            bodyTrs = allTrs;
+          }
+        }
+        const parseRow = function (tr) {
+          return Array.from(tr.querySelectorAll('th, td')).map(function (cell) {
+            let align = '';
+            if (cell.classList.contains('align-right')) align = 'right';
+            else if (cell.classList.contains('align-center')) align = 'center';
+            else {
+              const ta = (getComputedStyle(cell).textAlign || '').toLowerCase();
+              if (ta === 'right' || ta === 'end') align = 'right';
+              else if (ta === 'center') align = 'center';
+            }
+            return { text: extractTableCellText(cell), align: align };
+          });
+        };
+        const headRows = headTrs.map(parseRow);
+        const bodyRows = bodyTrs.map(parseRow);
+        const allRows = headRows.concat(bodyRows);
+        let colCount = 0;
+        for (const r of allRows) {
+          if (r.length > colCount) colCount = r.length;
+        }
+        if (colCount === 0 || allRows.length === 0) {
+          flashExportBtn(btn, '[ERR]', 'err', '[PNG]');
+          return;
+        }
+
+        // Detect numeric-only columns when no explicit alignment was set.
+        const colNumeric = new Array(colCount).fill(false);
+        for (let c = 0; c < colCount; c++) {
+          let nonEmpty = 0;
+          let allNum = true;
+          for (const r of bodyRows) {
+            const cell = r[c];
+            if (!cell || !cell.text) continue;
+            nonEmpty++;
+            if (!isNumericCellValue(cell.text)) {
+              allNum = false;
+              break;
+            }
+          }
+          colNumeric[c] = nonEmpty > 0 && allNum;
+        }
+
+        const margin = 16;
+        const cellPadX = 12;
+        const cellPadY = 7;
+        const lineH = 17;
+        const minColTextW = 44;
+        const maxColTextW = 320;
+        const fontFamily = 'ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace';
+        const bodyFont = '12px ' + fontFamily;
+        const headFont = '700 12px ' + fontFamily;
+
+        const mCanvas = document.createElement('canvas');
+        const mCtx = mCanvas.getContext('2d');
+        if (!mCtx) throw new Error('Canvas 2D unavailable');
+
+        const colTextW = new Array(colCount).fill(minColTextW);
+        const measureRows = function (rows, font) {
+          mCtx.font = font;
+          for (const r of rows) {
+            for (let c = 0; c < colCount; c++) {
+              const txt = r[c] ? r[c].text : '';
+              for (const ln of txt.split('\n')) {
+                const w = mCtx.measureText(ln).width;
+                if (w > colTextW[c]) colTextW[c] = w;
+              }
+            }
+          }
+        };
+        measureRows(headRows, headFont);
+        measureRows(bodyRows, bodyFont);
+
+        const colWidths = colTextW.map(function (w) {
+          const clamped = Math.min(maxColTextW, Math.max(minColTextW, Math.ceil(w)));
+          return clamped + cellPadX * 2;
+        });
+
+        const layoutRows = function (rows, font, isHead) {
+          mCtx.font = font;
+          return rows.map(function (r) {
+            const cells = [];
+            let maxLines = 1;
+            for (let c = 0; c < colCount; c++) {
+              const rawCell = r[c] || { text: '', align: '' };
+              const wrapMax = colWidths[c] - cellPadX * 2;
+              const lines = wrapCanvasText(mCtx, rawCell.text, wrapMax);
+              if (lines.length > maxLines) maxLines = lines.length;
+              const align = rawCell.align || (!isHead && colNumeric[c] ? 'right' : 'left');
+              cells.push({ lines: lines, align: align });
+            }
+            return { cells: cells, h: maxLines * lineH + cellPadY * 2, isHead: isHead };
+          });
+        };
+
+        const laidRows = layoutRows(headRows, headFont, true).concat(layoutRows(bodyRows, bodyFont, false));
+        const tableW = colWidths.reduce(function (a, b) { return a + b; }, 0);
+        const tableH = laidRows.reduce(function (a, r) { return a + r.h; }, 0);
+        const logicalW = tableW + margin * 2;
+        const logicalH = tableH + margin * 2;
+
+        let dpr = 3;
+        const maxSide = 8192;
+        const maxPixels = 64000000;
+        if (Math.max(logicalW, logicalH) * dpr > maxSide) {
+          dpr = maxSide / Math.max(logicalW, logicalH);
+        }
+        if (logicalW * logicalH * dpr * dpr > maxPixels) {
+          dpr = Math.sqrt(maxPixels / (logicalW * logicalH));
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(logicalW * dpr));
+        canvas.height = Math.max(1, Math.round(logicalH * dpr));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('Canvas 2D unavailable');
+
+        ctx.scale(canvas.width / logicalW, canvas.height / logicalH);
+
+        // Dark CRT card backdrop
+        ctx.fillStyle = '#0d1116';
+        ctx.fillRect(0, 0, logicalW, logicalH);
+
+        let curY = margin;
+        let bodyIdx = 0;
+        ctx.textBaseline = 'middle';
+        for (const row of laidRows) {
+          const rowFill = row.isHead ? '#1a212a' : (bodyIdx % 2 === 0 ? '#0f141a' : '#131922');
+          if (!row.isHead) bodyIdx++;
+          ctx.font = row.isHead ? headFont : bodyFont;
+          const textColor = row.isHead ? '#9cc6ff' : '#dfe9e5';
+
+          let curX = margin;
+          for (let c = 0; c < colCount; c++) {
+            const cw = colWidths[c];
+            const cell = row.cells[c];
+            ctx.fillStyle = rowFill;
+            ctx.fillRect(curX, curY, cw, row.h);
+
+            ctx.strokeStyle = '#263240';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(curX + 0.5, curY + 0.5, cw - 1, row.h - 1);
+
+            ctx.fillStyle = textColor;
+            ctx.textAlign = cell.align === 'right' ? 'right' : (cell.align === 'center' ? 'center' : 'left');
+            const tx = cell.align === 'right'
+              ? (curX + cw - cellPadX)
+              : (cell.align === 'center' ? (curX + cw / 2) : (curX + cellPadX));
+            const totalTextH = cell.lines.length * lineH;
+            const startY = curY + (row.h - totalTextH) / 2 + lineH / 2;
+            for (let li = 0; li < cell.lines.length; li++) {
+              ctx.fillText(cell.lines[li], tx, startY + li * lineH);
+            }
+            curX += cw;
+          }
+          curY += row.h;
+        }
+
+        // Crisp table frame & outer card border
+        ctx.strokeStyle = '#33404f';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(margin + 0.5, margin + 0.5, tableW - 1, tableH - 1);
+        ctx.strokeRect(0.5, 0.5, logicalW - 1, logicalH - 1);
+
+        const pngBlob = await canvasToPngBlob(canvas);
+        triggerPngDownload(pngBlob, 'megaslot-table-' + fmtExportTimestamp() + '.png');
+        flashExportBtn(btn, '[SAVED]', 'copied', '[PNG]');
+      } catch (_) {
+        flashExportBtn(btn, '[ERR]', 'err', '[PNG]');
+      }
     }
 
     // Transcript delegation: [THINK] toggle/expand (NEVER re-parses Markdown!), message/code/math/table controls
@@ -3462,7 +5769,7 @@
         if (kind === 'think') {
           copyWithFeedback(msgCopyBtn, String(msgObj.reasoning_content || ''), '[COPY]');
         } else if (kind === 'assistant') {
-          copyWithFeedback(msgCopyBtn, String(msgObj.content || ''), '[COPY MD]');
+          copyWithFeedback(msgCopyBtn, String(msgObj.content || ''), '[COPY]');
         } else {
           copyWithFeedback(msgCopyBtn, String(msgObj.content || ''), '[COPY]');
         }
@@ -3479,6 +5786,8 @@
       if (modeDiagBtn) {
         const card = modeDiagBtn.closest('.diagram-card');
         if (card) {
+          const scrollEl = el('chat-scroll');
+          const wasAtBottom = !!(scrollEl && (scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight <= 48));
           const mode = modeDiagBtn.dataset.diagramMode;
           const preview = card.querySelector('.diagram-preview');
           const codeBox = card.querySelector('.diagram-code');
@@ -3492,6 +5801,22 @@
           card.querySelectorAll('.diag-mode-btn').forEach(function (b) {
             b.classList.toggle('active', b.dataset.diagramMode === mode);
           });
+          if (scrollEl) {
+            requestAnimationFrame(function () {
+              if (wasAtBottom) {
+                scrollEl.scrollTop = scrollEl.scrollHeight;
+                return;
+              }
+              const targetEl = card.closest('.msg-block') || card;
+              const sRect = scrollEl.getBoundingClientRect();
+              const tRect = targetEl.getBoundingClientRect();
+              if (tRect.bottom > sRect.bottom) {
+                const maxPush = Math.max(0, tRect.top - sRect.top - 12);
+                const needed = (tRect.bottom - sRect.bottom) + 20;
+                scrollEl.scrollTop += Math.min(needed, maxPush > 0 ? maxPush : needed);
+              }
+            });
+          }
         }
         return;
       }
@@ -3515,6 +5840,12 @@
         const objUrl = URL.createObjectURL(blob);
         const kindLbl = (card.querySelector('.code-lang') && card.querySelector('.code-lang').textContent) || 'DIAGRAM';
         openLightbox(objUrl, kindLbl, true);
+        return;
+      }
+      const pngDiagBtn = ev.target.closest('button[data-png-diagram]');
+      if (pngDiagBtn) {
+        const card = pngDiagBtn.closest('.diagram-card');
+        exportDiagramPng(card, pngDiagBtn);
         return;
       }
       const copyBtn = ev.target.closest('button[data-copy-code]');
@@ -3558,6 +5889,12 @@
         const fmt = tblBtn.dataset.copyTable;
         const text = fmt === 'csv' ? R.tableToCsv(tbl) : R.tableToMarkdown(tbl);
         copyWithFeedback(tblBtn, text, fmt === 'csv' ? '[COPY CSV]' : '[COPY MD]');
+        return;
+      }
+      const pngTblBtn = ev.target.closest('button[data-png-table]');
+      if (pngTblBtn) {
+        const card = pngTblBtn.closest('.table-card');
+        exportTablePng(card, pngTblBtn);
         return;
       }
       const sortTh = ev.target.closest('th[data-sort-col]');
@@ -3681,46 +6018,7 @@
           const planTok = state.armedRewind.plan;
           const touchesMemories = state.armedRewind.memories > 0 || state.armedRewind.restored > 0;
           disarmRewind();
-          fetch('/api/chats/' + encodeURIComponent(cid) + '/rollback', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ message_id: msgId, plan: planTok })
-          }).then(async function (resp) {
-            const data = await resp.json().catch(function () { return {}; });
-            if (resp.status === 409) {
-              if (data.error === 'changed' && data.plan) {
-                armRewindButton(cid, msgId, data);
-                setStatus('History changed — click again to rewind', true, 3000);
-              } else {
-                setStatus('Wait for reply to finish', true, 3000);
-              }
-              return;
-            }
-            if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
-            const cmp = el('composer-input');
-            const existingTxt = cmp ? cmp.value : '';
-            const draftTxt = (data.draft && data.draft.content) ? String(data.draft.content) : '';
-            const mergedTxt = draftTxt
-              ? (existingTxt ? (draftTxt + '\n\n' + existingTxt) : draftTxt)
-              : existingTxt;
-            const mergedAtts = state.pendingAttachments.slice();
-            const seenIds = new Set(mergedAtts.map(function (a) { return a.id; }));
-            for (const a of ((data.draft && Array.isArray(data.draft.attachments)) ? data.draft.attachments : [])) {
-              if (!seenIds.has(a.id)) {
-                mergedAtts.push(a);
-                seenIds.add(a.id);
-              }
-            }
-            saveDraftForChat(cid, mergedTxt, mergedAtts);
-            await openChat(cid);
-            playFx(el('tape-glyph'), 'rewind');
-            if (touchesMemories) memAccess('write');
-            await loadMemories();
-            await loadProjects();
-            await loadChats();
-            if (cmp) cmp.focus();
-            setStatus('Rewound', false, 2000);
-          }).catch(function () {
+          executeRollbackToMessage(cid, msgId, planTok, touchesMemories).catch(function () {
             setStatus("Couldn't save. Try again.", true, 4000);
           });
           return;
@@ -3735,25 +6033,7 @@
         return;
       }
       if (actBtn.dataset.action === 'branch') {
-        if (!state.activeChatId) return;
-        const cid = state.activeChatId;
-        apiJson('/api/chats/' + encodeURIComponent(cid) + '/branch', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message_id: msgId })
-        }).then(async function (res) {
-          if (!res || !res.chat || !res.chat.id) return;
-          if (res.draft) {
-            saveDraftForChat(res.chat.id, res.draft.content || '', Array.isArray(res.draft.attachments) ? res.draft.attachments : []);
-          }
-          await loadChats();
-          await openChat(res.chat.id);
-          playFx(el('tape-glyph'), 'branch');
-          if (res.draft && el('composer-input')) el('composer-input').focus();
-          setStatus('Branched', false, 2000);
-        }).catch(function () {
-          setStatus("Couldn't save. Try again.", true, 4000);
-        });
+        forkChatAtMessage(msgId);
         return;
       }
       if (actBtn.dataset.action === 'toggle-think') {
@@ -3764,6 +6044,7 @@
       } else if (actBtn.dataset.action === 'expand-think') {
         if (state.thinkFullExpanded.has(msgId)) state.thinkFullExpanded.delete(msgId);
         else state.thinkFullExpanded.add(msgId);
+        state.thinkScrollPaused.delete(msgId);
         state.thinkOpenOverride.set(msgId, true);
         const node = el('msg-list').querySelector('article[data-msg-id="' + msgId + '"]');
         if (node) patchThinkOnly(node, msg);
@@ -3773,12 +6054,90 @@
         const node = el('msg-list').querySelector('article[data-msg-id="' + msgId + '"]');
         if (node) patchToolsOnly(node, msg);
       } else if (actBtn.dataset.action === 'expand-tools') {
+        state.toolGroupWheelScroll.delete(msgId);
+        state.toolBodyScrollTop.delete(msgId);
         if (state.toolGroupShowAll.has(msgId)) state.toolGroupShowAll.delete(msgId);
         else state.toolGroupShowAll.add(msgId);
         const node = el('msg-list').querySelector('article[data-msg-id="' + msgId + '"]');
         if (node) patchToolsOnly(node, msg);
       }
     });
+
+    // Mouse-wheel & manual scroll inside [THINK] and Tool-Call blocks (no [+ EXPAND] / [+ ALL] click required!)
+    const msgListEl = el('msg-list');
+    msgListEl.addEventListener('scroll', function (ev) {
+      const t = ev.target;
+      if (!t || !t.classList) return;
+      if (t.classList.contains('js-think-tail')) {
+        const art = t.closest('article[data-msg-id]');
+        if (!art) return;
+        const mid = art.dataset.msgId;
+        const atBottom = (t.scrollHeight - t.scrollTop - t.clientHeight) <= 8;
+        if (atBottom) state.thinkScrollPaused.delete(mid);
+        else state.thinkScrollPaused.add(mid);
+      } else if (t.classList.contains('tool-group-body') && t.dataset.msgId) {
+        state.toolBodyScrollTop.set(t.dataset.msgId, t.scrollTop);
+      } else if (t.classList.contains('tool-detail-box') && t.dataset.toolId) {
+        state.toolDetailScrollTop.set(t.dataset.toolId, t.scrollTop);
+      }
+    }, true);
+
+    msgListEl.addEventListener('wheel', function (ev) {
+      const thinkTail = ev.target.closest && ev.target.closest('.js-think-tail');
+      if (thinkTail && !thinkTail.classList.contains('expanded') && thinkTail.scrollHeight > thinkTail.clientHeight + 1) {
+        const art = thinkTail.closest('article[data-msg-id]');
+        const mid = art && art.dataset.msgId;
+        const atBottom = (thinkTail.scrollHeight - thinkTail.scrollTop - thinkTail.clientHeight) <= 8;
+        if (ev.deltaY < 0) {
+          if (mid) state.thinkScrollPaused.add(mid);
+          if (thinkTail.scrollTop > 0) ev.stopPropagation();
+        } else if (ev.deltaY > 0) {
+          if (!atBottom) ev.stopPropagation();
+          else if (mid) state.thinkScrollPaused.delete(mid);
+        }
+        return;
+      }
+
+      const detailBox = ev.target.closest && ev.target.closest('.tool-detail-box');
+      if (detailBox && !detailBox.hidden && detailBox.scrollHeight > detailBox.clientHeight + 1) {
+        const atBottom = (detailBox.scrollHeight - detailBox.scrollTop - detailBox.clientHeight) <= 4;
+        if ((ev.deltaY < 0 && detailBox.scrollTop > 0) || (ev.deltaY > 0 && !atBottom)) {
+          ev.stopPropagation();
+          return;
+        }
+      }
+
+      const toolBox = ev.target.closest && ev.target.closest('.tool-group-box');
+      if (toolBox && toolBox.dataset.msgId) {
+        const mid = toolBox.dataset.msgId;
+        const skipped = Number(toolBox.dataset.skipped || 0);
+        if (ev.deltaY < 0 && skipped > 0 && !state.toolGroupShowAll.has(mid)) {
+          const msg = state.messages.find(function (m) { return m.id === mid; });
+          const art = toolBox.closest('article[data-msg-id]');
+          if (msg && art) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            state.toolGroupShowAll.add(mid);
+            state.toolGroupWheelScroll.add(mid);
+            patchToolsOnly(art, msg);
+            const body = art.querySelector('.tool-group-body.wheel-scroll');
+            if (body) {
+              const targetTop = Math.max(0, body.scrollHeight - body.clientHeight + ev.deltaY);
+              body.scrollTop = targetTop;
+              state.toolBodyScrollTop.set(mid, targetTop);
+            }
+            return;
+          }
+        }
+        const body = toolBox.querySelector('.tool-group-body.wheel-scroll');
+        if (body && body.scrollHeight > body.clientHeight + 1) {
+          const atBottom = (body.scrollHeight - body.scrollTop - body.clientHeight) <= 4;
+          if ((ev.deltaY < 0 && body.scrollTop > 0) || (ev.deltaY > 0 && !atBottom)) {
+            ev.stopPropagation();
+          }
+        }
+      }
+    }, { passive: false });
 
     // Scroll pause detection
     const scroller = el('chat-scroll');
@@ -3854,31 +6213,15 @@
     // Web Search & MCP controls
     const webSel = el('web-mode-select');
     if (webSel) {
-      webSel.addEventListener('change', async function () {
-        state.webMode = webSel.value || 'off';
-        if (state.activeChatId) {
-          try {
-            const u = await apiJson('/api/chats/' + encodeURIComponent(state.activeChatId), {
-              method: 'PATCH',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ web_mode: state.webMode })
-            });
-            state.activeChat = Object.assign({}, state.activeChat || {}, u);
-          } catch (err) {
-            setStatus('Web mode update failed: ' + err.message, true, 3000);
-          }
-        }
-        setStatus('Web mode: ' + state.webMode.toUpperCase(), false, 2000);
+      webSel.addEventListener('change', function () {
+        setWebMode(webSel.value || 'off', true);
       });
     }
     const mcpModal = el('mcp-modal');
     const mcpOpenBtn = el('btn-mcp-modal');
     const mcpCloseBtn = el('btn-mcp-close');
     if (mcpOpenBtn && mcpModal) {
-      mcpOpenBtn.addEventListener('click', function () {
-        mcpModal.hidden = false;
-        loadMcpStatus();
-      });
+      mcpOpenBtn.addEventListener('click', openSettingsModal);
     }
     if (mcpCloseBtn && mcpModal) {
       mcpCloseBtn.addEventListener('click', function () { mcpModal.hidden = true; });
@@ -3902,6 +6245,7 @@
           });
           if (inp) inp.value = '';
           renderMcpModal();
+          flashEepromBar();
           setStatus('Saved', false, 2000);
         } catch (err) {
           setStatus("Couldn't save. Try again.", true, 4000);
@@ -3914,6 +6258,7 @@
         state.autoImg = !state.autoImg;
         try { localStorage.setItem(AUTOIMG_KEY, state.autoImg ? '1' : '0'); } catch (_) {}
         renderAutoImgBtn();
+        flashEepromBar();
       });
     }
 
@@ -3936,6 +6281,7 @@
           state.ctxPrefs = next;
         }
         renderCtxPrefsUi();
+        flashEepromBar();
         setStatus('Saved', false, 2000);
       } catch (_) {
         setStatus("Couldn't save. Try again.", true, 4000);
@@ -3945,6 +6291,30 @@
     if (autoCmpBtn) {
       autoCmpBtn.addEventListener('click', function () {
         saveCtxPrefs({ auto_compaction: !(state.ctxPrefs.auto_compaction !== false) });
+      });
+    }
+    const pixelFxBtn = el('btn-pixel-fx-toggle');
+    if (pixelFxBtn) {
+      pixelFxBtn.addEventListener('click', function () {
+        state.pixelFxEnabled = !state.pixelFxEnabled;
+        try { localStorage.setItem(PIXEL_FX_KEY, state.pixelFxEnabled ? '1' : '0'); } catch (_) {}
+        applyPixelFxState();
+        flashEepromBar();
+      });
+    }
+    const brandEgg = el('brand-egg-trigger');
+    if (brandEgg) {
+      const EGG_QUIPS = [
+        'READY PLAYER 1 · 95B CORE ONLINE',
+        'FASTMTP TURBO CARTRIDGE INSERTED ★',
+        'ALL YOUR KV CACHE ARE BELONG TO US',
+        'HIGH SCORE · ZERO MODEL THRASH'
+      ];
+      brandEgg.addEventListener('click', function () {
+        playFx(brandEgg, 'egg');
+        setChonkSticky('done', 1200);
+        setStatus(EGG_QUIPS[state.eggIdx % EGG_QUIPS.length], false, 2400);
+        state.eggIdx++;
       });
     }
     const ctxToggleBtn = el('btn-ctx-loc-toggle');
@@ -4049,29 +6419,90 @@
       });
     }
     document.addEventListener('keydown', function (ev) {
-      if (ev.key === 'Escape' && lb && !lb.hidden) closeLightbox();
-      if (ev.key === 'Escape' && mcpModal && !mcpModal.hidden) mcpModal.hidden = true;
-      if (ev.key === 'Escape' && state.openMenuChatId) {
+      if ((ev.ctrlKey || ev.metaKey) && (ev.key === 'k' || ev.key === 'K')) {
+        ev.preventDefault();
+        if (state.railCollapsed) {
+          state.railCollapsed = false;
+          try { localStorage.setItem(RAIL_KEY, '0'); } catch (_) {}
+          applyRailState();
+        }
+        const sInp = el('search-input');
+        if (sInp) {
+          sInp.focus();
+          sInp.select();
+        }
+        return;
+      }
+      if (ev.key === 'Escape' && lb && !lb.hidden) {
+        closeLightbox();
+        return;
+      }
+      const sysM = el('sys-prompt-modal');
+      if (ev.key === 'Escape' && sysM && !sysM.hidden) {
+        closeSysPromptModal();
+        return;
+      }
+      if (ev.key === 'Escape' && mcpModal && !mcpModal.hidden) {
+        mcpModal.hidden = true;
+        return;
+      }
+      if (ev.key === 'Escape' && (state.openMenuChatId || state.armedDeleteId)) {
         state.openMenuChatId = null;
-        if (state.armedDeleteTimer) clearTimeout(state.armedDeleteTimer);
-        state.armedDeleteId = null;
+        disarmDelete(false);
         renderChatList();
       }
     });
     document.addEventListener('click', function (ev) {
+      let dirty = false;
+      if (state.slashOpen && !ev.target.closest('.composer-wrap')) {
+        closeSlashMenu();
+      }
       if (state.openMenuChatId && !ev.target.closest('.chat-card.menu-open')) {
         state.openMenuChatId = null;
-        if (state.armedDeleteTimer) clearTimeout(state.armedDeleteTimer);
-        state.armedDeleteId = null;
-        renderChatList();
+        dirty = true;
       }
+      if (state.armedDeleteId) {
+        const clickCard = ev.target.closest('.chat-card[data-chat-id]');
+        if (!clickCard || clickCard.dataset.chatId !== state.armedDeleteId) {
+          disarmDelete(false);
+          dirty = true;
+        }
+      }
+      if (dirty) renderChatList();
     });
+
+    // Slash command popover interaction
+    const slashMenu = el('slash-menu');
+    if (slashMenu) {
+      slashMenu.addEventListener('mousedown', function (ev) {
+        if (ev.target.closest('.slash-item')) ev.preventDefault();
+      });
+      slashMenu.addEventListener('click', function (ev) {
+        const btn = ev.target.closest('.slash-item');
+        if (!btn) return;
+        const idx = Number(btn.dataset.slashIdx);
+        const item = state.slashItems[idx];
+        if (item) applySlashSelection(item, false);
+      });
+      slashMenu.addEventListener('mousemove', function (ev) {
+        const btn = ev.target.closest('.slash-item');
+        if (!btn) return;
+        const idx = Number(btn.dataset.slashIdx);
+        if (Number.isInteger(idx) && idx !== state.slashActiveIdx && idx >= 0 && idx < state.slashItems.length) {
+          state.slashActiveIdx = idx;
+          syncSlashActiveRow(false);
+        }
+      });
+    }
 
     // Composer textarea
     const ta = el('composer-input');
+    ta.setAttribute('aria-controls', 'slash-menu');
+    ta.setAttribute('aria-expanded', 'false');
     ta.addEventListener('input', function () {
       autoResizeComposer();
       saveDraftForChat(state.activeChatId, ta.value, state.pendingAttachments);
+      updateSlashMenu();
     });
     ta.addEventListener('paste', function (ev) {
       const cd = ev.clipboardData;
@@ -4089,6 +6520,33 @@
       }
     });
     ta.addEventListener('keydown', function (ev) {
+      if (state.slashOpen) {
+        if (ev.key === 'ArrowDown') {
+          ev.preventDefault();
+          moveSlashSelection(1);
+          return;
+        }
+        if (ev.key === 'ArrowUp') {
+          ev.preventDefault();
+          moveSlashSelection(-1);
+          return;
+        }
+        if (ev.key === 'Tab') {
+          ev.preventDefault();
+          applySlashSelection(state.slashItems[state.slashActiveIdx], true);
+          return;
+        }
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          closeSlashMenu(ta.value);
+          return;
+        }
+        if (ev.key === 'Enter' && !ev.shiftKey) {
+          ev.preventDefault();
+          applySlashSelection(state.slashItems[state.slashActiveIdx], false);
+          return;
+        }
+      }
       if (ev.key === 'Enter' && !ev.shiftKey) {
         ev.preventDefault();
         sendMessage();
@@ -4096,18 +6554,24 @@
     });
     el('btn-send').addEventListener('click', sendMessage);
     el('btn-stop').addEventListener('click', stopStream);
+    document.addEventListener('keydown', bumpChonkActivity, { passive: true });
+    document.addEventListener('pointerdown', bumpChonkActivity, { passive: true });
   }
 
   async function boot() {
+    applyPixelFxState();
+    bumpChonkActivity();
     playFx(el('crt-screen'), 'power-on');
     inferOfflineTimezoneAndLocation();
     applyUiScale();
     applyReadingFont();
+    applyChatSize();
     applyRailState();
     renderAutoScrollBtn();
     renderAutoImgBtn();
     bindEvents();
     loadMcpStatus();
+    loadSystemPromptSettings(true);
 
     try {
       const cfg = await apiJson('/api/config');

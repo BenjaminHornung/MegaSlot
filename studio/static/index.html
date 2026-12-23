@@ -11,7 +11,8 @@
 <div class="app" id="app-shell">
   <!-- UNIFIED SNES HARDWARE TOP NAVIGATION BAR -->
   <header class="topbar bevel-out">
-    <div class="brand-group">
+    <div class="brand-group" id="brand-egg-trigger" title="MegaSlot Studio (click for retro quirk)">
+      <span class="egg-coin" aria-hidden="true">+1UP ★</span>
       <svg class="px" width="28" height="24" viewBox="0 0 13 11" aria-hidden="true">
         <rect x="0" y="2" width="13" height="9" fill="#23252a"/>
         <rect x="1" y="3" width="11" height="7" fill="#dfddd4"/>
@@ -55,6 +56,11 @@
       <span class="sys-pill" id="engine-status-pill" title="Live MegaSlot engine status">
         <span class="led" id="engine-led"></span>
         <span id="engine-pill-txt">ENGINE: CHECKING…</span>
+        <span class="core-ekg-wrap" id="core-ekg-wrap" aria-hidden="true">
+          <svg class="px core-ekg-trace" viewBox="0 0 96 14">
+            <path d="M0 8h11v-1h2v-5h2v10h2v-5h2v1h29h11v-1h2v-5h2v10h2v-5h2v1h29" fill="none" stroke="currentColor" stroke-width="1.5"/>
+          </svg>
+        </span>
       </span>
       <button type="button" class="sys-pill top-mini-hud" id="top-mini-hud" hidden title="Live telemetry (click to open right rail)">READY</button>
       <button type="button" class="demo-btn" id="btn-scale-toggle" title="Cycle UI Scale (AUTO / 100% / 115% / 135% / 150%)">AUTO 100%</button>
@@ -96,12 +102,14 @@
           type="search"
           id="search-input"
           class="retro-search"
-          placeholder="Search chats &amp; messages…"
+          placeholder="Search chats &amp; messages… (Ctrl+K)"
           aria-label="Search chats and messages"
+          title="Search chats and messages (Ctrl+K)"
           autocomplete="off"
         >
         <button type="button" class="search-clear" id="btn-search-clear" title="Clear search" hidden>✕</button>
       </div>
+      <div class="search-scope-bar" id="search-scope-bar" hidden role="tablist" aria-label="Search scope"></div>
 
       <div class="chat-list-bay" id="chat-list" role="list">
         <div class="rail-empty">No chats yet</div>
@@ -110,7 +118,7 @@
 
     <!-- Center Rich Pixel CRT Chat Pane -->
     <section class="crt-frame bevel-out" aria-label="Chat workspace">
-      <div class="crt-screen" id="crt-screen">
+      <div class="crt-screen" id="crt-screen" data-chat-size="s">
         <!-- Drag-and-drop pixel overlay -->
         <div class="drop-overlay" id="drop-overlay" hidden>
           <div class="drop-overlay-box">
@@ -123,10 +131,29 @@
             <button type="button" class="ctl-btn rail-toggle" id="btn-toggle-rail" title="Collapse or expand chat history rail">◧ RAIL</button>
             <span class="led g" id="crt-led"></span>
             <span class="tape-glyph" id="tape-glyph" aria-hidden="true">
-              <svg class="px tape-rew" width="14" height="10" viewBox="0 0 14 10"><path d="M6 0v10H5V9H4V8H3V7H2V6H1V4h1V3h1V2h1V1h1V0zM13 0v10h-1V9h-1V8h-1V7H9V6H8V4h1V3h1V2h1V1h1V0z" fill="#f2b43b"/></svg>
-              <svg class="px tape-split" width="14" height="10" viewBox="0 0 14 10"><path d="M0 4h5v2H0z" fill="#98a9a3"/><path class="split-a" d="M5 1h2V0h7v2H7v2H5z" fill="#61a5ff"/><path class="split-b" d="M5 6h2v2h7v2H7V9H5z" fill="#39d353"/></svg>
+              <svg class="px tape-rew" width="24" height="14" viewBox="0 0 28 16">
+                <rect x="0" y="1" width="28" height="14" fill="#232b36"/>
+                <rect x="1" y="2" width="26" height="12" fill="#141a22"/>
+                <g class="spool-l"><rect x="5" y="6" width="4" height="4" fill="#f2b43b"/><rect x="6" y="5" width="2" height="1" fill="#ffd97d"/><rect x="6" y="7" width="2" height="2" fill="#141a22"/></g>
+                <g class="spool-r"><rect x="19" y="6" width="4" height="4" fill="#f2b43b"/><rect x="20" y="5" width="2" height="1" fill="#ffd97d"/><rect x="20" y="7" width="2" height="2" fill="#141a22"/></g>
+                <rect x="10" y="7" width="8" height="2" fill="#465466"/>
+              </svg>
+              <svg class="px tape-split" width="24" height="14" viewBox="0 0 28 16">
+                <rect x="0" y="7" width="10" height="2" fill="#9eb2ac"/>
+                <g class="split-a"><rect x="10" y="5" width="4" height="2" fill="#61a5ff"/><rect x="14" y="3" width="14" height="2" fill="#61a5ff"/></g>
+                <g class="split-b"><rect x="10" y="9" width="4" height="2" fill="#39d353"/><rect x="14" y="11" width="14" height="2" fill="#39d353"/></g>
+              </svg>
             </span>
+            <span class="title-sparkle-star" id="title-sparkle-star" aria-hidden="true">✦</span>
             <h1 class="crt-title-txt" id="active-chat-title">MEGASLOT STUDIO</h1>
+            <span class="compact-press-wrap" id="compact-press-wrap" hidden aria-hidden="true" title="Compacting epoch…">
+              <svg class="px comp-press" id="compact-press-svg" width="20" height="18" viewBox="0 0 32 30">
+                <rect x="2" y="2" width="2" height="26" fill="#465466"/><rect x="28" y="2" width="2" height="26" fill="#465466"/><rect x="2" y="26" width="28" height="2" fill="#65778d"/>
+                <g class="press-head"><rect x="14" y="0" width="4" height="6" fill="#899cb0"/><rect x="5" y="6" width="22" height="3" fill="#c63737"/><rect x="6" y="7" width="20" height="1" fill="#f2b43b"/></g>
+                <g class="press-blocks"><rect x="7" y="13" width="18" height="2" fill="#61a5ff"/><rect x="7" y="16" width="15" height="2" fill="#9eb2ac"/><rect x="7" y="19" width="18" height="2" fill="#61a5ff"/><rect x="7" y="22" width="13" height="2" fill="#39d353"/></g>
+                <g class="epoch-chip"><rect x="9" y="18" width="14" height="7" fill="#d99a26"/><rect x="10" y="19" width="12" height="5" fill="#18202a"/><rect x="12" y="20" width="8" height="1" fill="#ffd97d"/><rect x="12" y="22" width="5" height="1" fill="#6ef785"/></g>
+              </svg>
+            </span>
             <span class="epoch-badge" id="epoch-badge" hidden></span>
             <span class="header-effort-chip" id="header-effort-chip" title="Re-reads conversation when effort header changes"></span>
           </div>
@@ -146,7 +173,7 @@
                 <option value="ddg">DDG</option>
               </select>
             </label>
-            <button type="button" class="ctl-btn neutral" id="btn-mcp-modal" title="Web search settings">⚙ MCP</button>
+            <button type="button" class="ctl-btn neutral" id="btn-mcp-modal" title="Studio settings">⚙ SETTINGS</button>
             <button type="button" class="ctl-btn neutral mem-btn" id="btn-toggle-mem" title="Toggle Memory Bank">
               <svg class="px mc-icon" id="mc-nav" width="9" height="10" viewBox="0 0 9 10" aria-hidden="true">
                 <path d="M0 0h7v1h1v1h1v8H0z" fill="#5a6675"/>
@@ -156,21 +183,13 @@
               </svg>
               MEM <span class="mem-nav-badge" id="mem-nav-badge">0</span></button>
             <button type="button" class="ctl-btn neutral" id="btn-font-toggle" title="Toggle reading font (MONO / SANS)">FONT: MONO</button>
-            <button type="button" class="ctl-btn neutral" id="btn-sys-prompt" title="Edit system prompt for this chat">SYS</button>
+            <button type="button" class="ctl-btn neutral" id="btn-chat-size" title="Cycle chat text size (XS / S / M / L)">TEXT: S</button>
+            <button type="button" class="ctl-btn neutral" id="btn-sys-prompt" title="Open System Prompt Editor">SYS</button>
           </div>
         </div>
 
-        <!-- Optional Collapsible System Prompt Drawer -->
-        <div class="sys-drawer" id="sys-drawer" hidden>
-          <div class="sys-drawer-hd">
-            <span>SYSTEM PROMPT</span>
-            <div class="sys-drawer-actions">
-              <button type="button" class="ctl-btn ok" id="btn-sys-save">SAVE</button>
-              <button type="button" class="ctl-btn neutral" id="btn-sys-close">CLOSE</button>
-            </div>
-          </div>
-          <textarea id="sys-prompt-input" class="sys-textarea" rows="3" placeholder="Instructions for this chat…"></textarea>
-        </div>
+        <!-- Hidden compatibility shell (editor now lives in #sys-prompt-modal) -->
+        <div class="sys-drawer" id="sys-drawer" hidden></div>
 
         <!-- Transcript Viewport (Stable Block-Frozen Streaming) -->
         <div class="chat-scroll" id="chat-scroll" role="log">
@@ -180,15 +199,34 @@
 
         <!-- Composer Bar (Dark SNES .chat-pill controls, zero white spinners) -->
         <div class="composer-wrap">
+          <div class="slash-menu" id="slash-menu" hidden role="listbox" aria-label="Slash commands"></div>
           <div class="composer-meta-row">
             <div class="effort-group" role="group" aria-label="Reasoning effort (cache-safe switching)">
               <span class="cp-lbl">EFFORT</span>
-              <div class="effort-seg" id="effort-seg">
-                <button type="button" data-effort="none" title="Answer right away">NONE</button>
-                <button type="button" data-effort="low" title="Think briefly">LOW</button>
-                <button type="button" data-effort="high" class="active" title="Think it through">HIGH</button>
-                <button type="button" data-effort="max" title="Think as deeply as possible">MAX</button>
-                <button type="button" data-effort="persist" title="Keep working on hard problems">PERSIST</button>
+              <div class="effort-seg-stack">
+                <div class="effort-seg" id="effort-seg">
+                  <div class="eff-sweep-bar" aria-hidden="true"></div>
+                  <button type="button" data-effort="none" title="Answer right away">NONE</button>
+                  <button type="button" data-effort="low" title="Think briefly">LOW</button>
+                  <button type="button" data-effort="high" class="active" title="Think it through">HIGH</button>
+                  <button type="button" data-effort="max" title="Think as deeply as possible">MAX</button>
+                  <button type="button" data-effort="persist" title="Keep working on hard problems">
+                    <svg class="px persist-flame-ico" width="7" height="9" viewBox="0 0 4 5" aria-hidden="true">
+                      <rect x="1" y="0" width="2" height="1" fill="#ffd97d"/>
+                      <rect x="0" y="1" width="4" height="2" fill="#ff7b29"/>
+                      <rect x="1" y="3" width="2" height="2" fill="#fff"/>
+                    </svg>PERSIST</button>
+                </div>
+                <div class="effort-meter-row" aria-hidden="true">
+                  <div class="effort-pips" id="effort-pips" title="Effort power level">
+                    <span class="eff-pip lit-high"></span>
+                    <span class="eff-pip lit-high"></span>
+                    <span class="eff-pip lit-high"></span>
+                    <span class="eff-pip"></span>
+                    <span class="eff-pip"></span>
+                  </div>
+                  <span class="eff-mode-lbl mode-high" id="effort-mode-lbl">BALANCED</span>
+                </div>
               </div>
               <span class="cache-badge ok" id="cache-badge"></span>
             </div>
@@ -247,6 +285,7 @@
               aria-label="Message input"
             ></textarea>
             <button type="button" class="send-btn" id="btn-send">SEND ▶</button>
+            <span class="send-spark-trail" id="send-spark-trail" aria-hidden="true"><i></i><i></i><i></i></span>
             <button type="button" class="send-btn stop" id="btn-stop" hidden>■ STOP</button>
           </div>
         </div>
@@ -262,19 +301,47 @@
 
     <!-- Right Collapsible Telemetry HUD (1/4) + Living Project Memory Bank (3/4) -->
     <aside class="memory-drawer bevel-out" id="memory-drawer" aria-label="Live Telemetry and Project Memory">
-      <section class="hud-screen" id="live-hud" aria-label="Live Telemetry HUD">
+      <section class="hud-screen" id="live-hud" data-speed="idle" aria-label="Live Telemetry HUD">
+        <div class="hud-speedlines" aria-hidden="true">
+          <div class="hud-sline l1"></div>
+          <div class="hud-sline l2"></div>
+          <div class="hud-sline l3"></div>
+        </div>
         <div class="hud-row-head">
           <span class="hud-phase-wrap">
             <span class="led g" id="hud-led"></span>
             <span class="hud-phase-lbl" id="hud-phase-lbl">ENGINE</span>
+            <span class="hud-speed-tier" id="hud-speed-tier" hidden>TURBO</span>
           </span>
           <span class="hud-maxrun" id="hud-maxrun" title="MAX RUN countdown">—</span>
         </div>
 
         <div class="hud-row-hero">
-          <div class="hud-hero-wrap">
-            <span class="hud-hero-val ready" id="hud-hero-val">READY</span>
-            <span class="hud-hero-unit" id="hud-hero-unit"></span>
+          <div class="hud-hero-left">
+            <div class="hud-chonk-wrap" title="CHONK — live cartridge status buddy">
+              <svg class="px chonk" id="hud-chonk" data-mood="idle" width="32" height="32" viewBox="0 0 16 16" aria-hidden="true">
+                <g class="ch-flame"><rect x="4" y="0" width="2" height="2" fill="#ff7b29"/><rect x="7" y="0" width="2" height="3" fill="#ffd97d"/><rect x="10" y="0" width="2" height="2" fill="#ff7b29"/></g>
+                <g class="ch-gear"><rect x="11" y="1" width="2" height="4" fill="#f2b43b"/><rect x="10" y="2" width="4" height="2" fill="#f2b43b"/><rect x="11" y="2" width="2" height="2" fill="#0e1217"/></g>
+                <g class="ch-radar"><rect x="12" y="1" width="1" height="2" fill="#61a5ff"/><rect x="14" y="0" width="1" height="4" fill="#39d353"/><rect x="10" y="2" width="1" height="1" fill="#61a5ff"/></g>
+                <g class="ch-zzz"><rect x="11" y="1" width="3" height="1" fill="#7db4ff"/><rect x="12" y="2" width="1" height="1" fill="#7db4ff"/><rect x="11" y="3" width="3" height="1" fill="#7db4ff"/></g>
+                <g class="ch-spark"><rect x="1" y="5" width="2" height="1" fill="#6ef785"/><rect x="0" y="8" width="2" height="1" fill="#ffd97d"/><rect x="1" y="11" width="2" height="1" fill="#61a5ff"/></g>
+                <g class="ch-body">
+                  <rect x="3" y="4" width="10" height="10" fill="#232933"/><rect x="4" y="3" width="8" height="1" fill="#232933"/><rect x="4" y="4" width="8" height="9" fill="#dfddd4"/>
+                  <rect x="5" y="4" width="6" height="2" fill="#2e5ea8"/><rect x="5" y="7" width="6" height="4" fill="#10151d"/>
+                  <rect class="ch-scan-bar" x="5" y="7" width="2" height="4" fill="#39d353" fill-opacity="0.45"/>
+                  <g class="ch-eyes-open"><rect x="6" y="8" width="1" height="2" fill="#6ef785"/><rect x="9" y="8" width="1" height="2" fill="#6ef785"/></g>
+                  <g class="ch-eyes-blink"><rect x="6" y="9" width="1" height="1" fill="#6ef785"/><rect x="9" y="9" width="1" height="1" fill="#6ef785"/></g>
+                  <g class="ch-eyes-sleep"><rect x="6" y="9" width="2" height="1" fill="#61a5ff"/><rect x="9" y="9" width="2" height="1" fill="#61a5ff"/></g>
+                  <g class="ch-eyes-happy"><rect x="6" y="8" width="1" height="1" fill="#ffd97d"/><rect x="5" y="9" width="1" height="1" fill="#ffd97d"/><rect x="9" y="8" width="1" height="1" fill="#ffd97d"/><rect x="10" y="9" width="1" height="1" fill="#ffd97d"/></g>
+                  <g class="ch-eyes-x"><rect x="6" y="8" width="1" height="1" fill="#ef5350"/><rect x="7" y="9" width="1" height="1" fill="#ef5350"/><rect x="9" y="8" width="1" height="1" fill="#ef5350"/><rect x="10" y="9" width="1" height="1" fill="#ef5350"/></g>
+                  <rect x="5" y="13" width="1" height="2" fill="#d99a26"/><rect x="7" y="13" width="2" height="2" fill="#d99a26"/><rect x="10" y="13" width="1" height="2" fill="#d99a26"/>
+                </g>
+              </svg>
+            </div>
+            <div class="hud-hero-wrap">
+              <span class="hud-hero-val ready" id="hud-hero-val">READY</span>
+              <span class="hud-hero-unit" id="hud-hero-unit"></span>
+            </div>
           </div>
           <div class="hud-side-stats">
             <div class="hud-kv" title="Time to first token (browser-measured send to first delta)">
@@ -282,6 +349,12 @@
               <strong id="hud-ttft">—</strong>
             </div>
             <div class="hud-kv" title="Speculative / MTP draft acceptance rate">
+              <svg class="px hud-afterburner" width="8" height="10" viewBox="0 0 5 6" aria-hidden="true">
+                <rect x="2" y="0" width="1" height="2" fill="#ffd97d"/>
+                <rect x="1" y="2" width="3" height="2" fill="#ff7b29"/>
+                <rect x="0" y="4" width="5" height="2" fill="#ef5350"/>
+                <rect x="2" y="4" width="1" height="2" fill="#fff"/>
+              </svg>
               <span class="turbo-leds" id="turbo-leds" aria-hidden="true"><i></i><i></i></span>
               <span>MTP</span>
               <strong id="hud-mtp">—</strong>
@@ -290,8 +363,15 @@
         </div>
 
         <div class="hud-row-bar">
-          <div class="hud-bar-track">
+          <div class="hud-bar-track" id="hud-bar-track">
             <div class="hud-bar-fill" id="hud-phase-fill"></div>
+          </div>
+          <div class="hud-vu-meter" id="hud-vu-meter" hidden aria-hidden="true">
+            <div class="hud-vu-glint"></div>
+            <span class="vu-seg g"></span><span class="vu-seg g"></span><span class="vu-seg g"></span>
+            <span class="vu-seg g"></span><span class="vu-seg g"></span><span class="vu-seg g"></span>
+            <span class="vu-seg y"></span><span class="vu-seg y"></span>
+            <span class="vu-seg r"></span><span class="vu-seg r"></span>
           </div>
           <span class="hud-phase-meta" id="hud-phase-meta"></span>
         </div>
@@ -309,7 +389,21 @@
           <span class="hud-cache-badge muted" id="hud-cache-badge">NEW</span>
         </div>
 
-        <div class="hud-row-gpu" id="hud-gpu-strip">GPU — · VRAM —</div>
+        <div class="hud-row-gpu" id="hud-gpu-row" data-rpm="off">
+          <svg class="px hud-gpu-fan" id="hud-gpu-fan" width="13" height="13" viewBox="0 0 20 20" aria-hidden="true">
+            <rect x="1" y="1" width="18" height="18" fill="#18212c"/>
+            <rect x="2" y="2" width="16" height="16" fill="#0c1016"/>
+            <g class="fan-rotor">
+              <rect x="9" y="3" width="2" height="6" fill="#7db4ff"/>
+              <rect x="9" y="11" width="2" height="6" fill="#7db4ff"/>
+              <rect x="3" y="9" width="6" height="2" fill="#61a5ff"/>
+              <rect x="11" y="9" width="6" height="2" fill="#61a5ff"/>
+            </g>
+            <rect x="8" y="8" width="4" height="4" fill="#dfddd4"/>
+          </svg>
+          <span class="hud-gpu-txt" id="hud-gpu-strip">GPU — · VRAM —</span>
+          <span class="hud-therm-pip" id="hud-therm-pip" aria-hidden="true"></span>
+        </div>
       </section>
 
       <div class="mem-screen">
@@ -323,6 +417,7 @@
                 <rect class="mc-lamp" x="5" y="7" width="3" height="2"/>
               </svg>
               MEMORY BANK
+              <span class="mem-beam-lane" id="mem-beam-lane" aria-hidden="true"><span class="mem-bit"></span><span class="mem-bit b2"></span></span>
             </div>
             <div class="mem-hd-sub" id="mem-scope-lbl">No project</div>
           </div>
@@ -352,14 +447,31 @@
   </main>
 </div>
 
-<!-- MCP & Web-Search Hub Settings Modal -->
-<div class="lightbox-backdrop" id="mcp-modal" hidden role="dialog" aria-modal="true" aria-label="Web search settings">
+<!-- Studio Settings Modal (Web Search, Text Size, System Prompt, Context, Compaction) -->
+<div class="lightbox-backdrop" id="mcp-modal" hidden role="dialog" aria-modal="true" aria-label="Studio settings">
   <div class="lightbox-box mcp-modal-box bevel-out">
     <div class="lightbox-hd">
-      <span>WEB SEARCH</span>
+      <span>STUDIO SETTINGS</span>
       <button type="button" class="ctl-btn neutral" id="btn-mcp-close">✕ CLOSE</button>
     </div>
     <div class="mcp-modal-body">
+      <div class="mcp-row mcp-toggle-row">
+        <span class="mcp-lbl">CHAT TEXT SIZE</span>
+        <div class="effort-seg chat-size-seg" id="settings-chat-size-seg" role="group" aria-label="Chat text size">
+          <button type="button" data-chat-size-opt="xs">XS</button>
+          <button type="button" data-chat-size-opt="s" class="active">S</button>
+          <button type="button" data-chat-size-opt="m">M</button>
+          <button type="button" data-chat-size-opt="l">L</button>
+        </div>
+      </div>
+      <div class="mcp-row mcp-toggle-row">
+        <span class="mcp-lbl">SYSTEM PROMPT</span>
+        <div class="settings-sys-actions">
+          <span class="mcp-badge" id="settings-sys-badge">DEFAULT</span>
+          <button type="button" class="ctl-btn neutral" id="btn-open-sys-prompt">EDIT PROMPT</button>
+        </div>
+      </div>
+      <div class="mcp-divider"></div>
       <div class="mcp-status-list" id="mcp-status-list">Loading provider status…</div>
       <div class="mcp-row">
         <label class="mcp-lbl" for="mcp-tinyfish-key">TinyFish API key</label>
@@ -385,9 +497,64 @@
       </div>
       <div class="mcp-row mcp-toggle-row">
         <span class="mcp-lbl">AUTO-COMPACTION</span>
-        <button type="button" class="ctl-btn ok" id="btn-auto-compact-toggle">ON</button>
+        <button type="button" class="ctl-btn ok dip-ctl" id="btn-auto-compact-toggle">ON</button>
+      </div>
+      <div class="mcp-row mcp-toggle-row">
+        <span class="mcp-lbl">PIXEL FX ANIMATIONS</span>
+        <button type="button" class="ctl-btn ok dip-ctl" id="btn-pixel-fx-toggle" title="Toggle retro pixel-art animations">ON</button>
+      </div>
+      <div class="eeprom-strip" id="settings-eeprom-bar" aria-hidden="true">
+        <span class="eeprom-lbl">EEPROM</span>
+        <div class="eeprom-track"><div class="eeprom-fill"></div></div>
       </div>
       <div class="mcp-note" id="mcp-modal-note" hidden>TinyFish strict allowlist: <code>search</code> &amp; <code>fetch_content</code> ONLY (paid automation tools hard-blocked).</div>
+    </div>
+  </div>
+</div>
+
+<!-- System Prompt Editor Modal (Studio Chat only) -->
+<div class="lightbox-backdrop sys-modal-backdrop" id="sys-prompt-modal" hidden role="dialog" aria-modal="true" aria-label="System Prompt Editor">
+  <div class="lightbox-box sys-modal-box bevel-out">
+    <div class="lightbox-hd">
+      <div class="sys-modal-hd-left">
+        <span>SYSTEM PROMPT EDITOR</span>
+        <span class="sys-scope-pill">STUDIO CHAT ONLY · API / PI UNAFFECTED</span>
+      </div>
+      <button type="button" class="ctl-btn neutral" id="btn-sys-modal-close">✕ CLOSE</button>
+    </div>
+    <div class="sys-modal-body">
+      <div class="sys-modal-tabs" role="tablist" aria-label="Prompt scope">
+        <button type="button" class="sys-tab active" data-sys-tab="global" role="tab" aria-selected="true">GLOBAL STUDIO PROMPT</button>
+        <button type="button" class="sys-tab" data-sys-tab="chat" role="tab" aria-selected="false">THIS CHAT EXTRA</button>
+      </div>
+      <div class="sys-tab-panel" id="sys-tab-global" role="tabpanel">
+        <div class="sys-panel-meta">
+          <span class="mcp-badge" id="sys-global-badge">DEFAULT</span>
+          <span class="sys-stats" id="sys-global-stats">~0 tokens · 0 chars</span>
+        </div>
+        <textarea id="sys-global-input" class="sys-textarea sys-modal-textarea" rows="14" spellcheck="false" placeholder="Global base system prompt for Studio chats…"></textarea>
+        <div class="sys-panel-foot">
+          <span class="sys-panel-note">Applies to Studio chats only. Editing mid-chat re-reads the KV prefix on the next turn.</span>
+          <div class="sys-drawer-actions">
+            <button type="button" class="ctl-btn neutral" id="btn-sys-global-reset">RESET TO DEFAULT</button>
+            <button type="button" class="ctl-btn ok" id="btn-sys-global-save">SAVE GLOBAL</button>
+          </div>
+        </div>
+      </div>
+      <div class="sys-tab-panel" id="sys-tab-chat" role="tabpanel" hidden>
+        <div class="sys-panel-meta">
+          <span class="mcp-lbl">Appended after the global prompt for the active chat only.</span>
+          <span class="sys-stats" id="sys-chat-stats">~0 tokens · 0 chars</span>
+        </div>
+        <textarea id="sys-prompt-input" class="sys-textarea sys-modal-textarea" rows="10" placeholder="Instructions for this chat…"></textarea>
+        <div class="sys-panel-foot">
+          <span class="sys-panel-note">Applies to this chat only. Editing mid-chat re-reads the KV prefix on the next turn.</span>
+          <div class="sys-drawer-actions">
+            <button type="button" class="ctl-btn neutral" id="btn-sys-close">CLOSE</button>
+            <button type="button" class="ctl-btn ok" id="btn-sys-save">SAVE</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 </div>

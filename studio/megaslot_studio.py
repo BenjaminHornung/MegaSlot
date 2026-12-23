@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import hashlib
 import http.client
@@ -72,6 +73,11 @@ from studio.recall import (
     execute_chat_recall,
     execute_memory_recall,
 )
+from studio.search import search_chats
+from studio.system_prompt import BASE_PROMPT, build_system_content
+from studio.titler import ChatTitler
+
+_LEADING_VERIFIED_RE = re.compile(r"^\s*\[(?:VERIFIED|GOAL_MET)\]\s*")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -155,10 +161,14 @@ def _safe_download_content_type(filename: str, stored_mime: str, kind: str) -> s
 
 
 _INT_SEQ_RE = re.compile(r"\b\d{1,6}\b")
+_PERSIST_NUDGE_RE = re.compile(
+    r"Wait\s+[—\-]\s+before\s+finalizing,\s+strictly\s+verify\s+every\s+requirement",
+    re.I,
+)
 
 
 def _detect_think_loop(text: str) -> Optional[str]:
-    """Detect degenerate counting or n-gram repetition loops inside [THINK] traces."""
+    """Detect degenerate counting, n-gram, nudge-storm, or long-period block loops inside [THINK] traces."""
     if not text or len(text) < 280:
         return None
     tail = text[-1200:]
@@ -173,7 +183,7 @@ def _detect_think_loop(text: str) -> Optional[str]:
                     return "counting-loop"
             else:
                 run = 1
-    # 2. High 8-gram repetition ratio over recent reasoning tokens.
+    # 2. High 8-gram repetition ratio over recent reasoning tokens (short periods <= ~600 chars).
     if len(text) >= 1400:
         words = tail.lower().split()
         if len(words) >= 80:
@@ -182,6 +192,17 @@ def _detect_think_loop(text: str) -> Optional[str]:
                 unique_ratio = len(set(grams)) / float(len(grams))
                 if unique_ratio <= 0.45:
                     return "repeat-loop"
+    # 3. Persistent-mode verifier nudge storm (>= 3 identical verifier injections in one round).
+    if len(_PERSIST_NUDGE_RE.findall(text[-24000:])) >= 3:
+        return "persist-nudge-loop"
+    # 4. Long-period verbatim block repeat (catches 1.2K–5K char loops repeated >= 3x in last 16 KB).
+    if len(text) >= 2400:
+        win = text[-16000:]
+        for start_off, end_off in ((-160, -40), (-360, -240)):
+            if len(win) >= abs(start_off):
+                anchor = win[start_off:end_off]
+                if len(anchor.strip()) >= 80 and win.count(anchor) >= 3:
+                    return "long-repeat-loop"
     return None
 
 
@@ -338,6 +359,79 @@ def _estimate_tokens(text: str) -> int:
     if not text:
         return 0
     return max(1, (len(text) + 3) // 4)
+
+
+class _ThinkTagSplitter:
+    """Zero-lag streaming router for leaked [THINK]...[/THINK] tags inside delta.content."""
+
+    _OPEN = "[THINK]"
+    _CLOSE = "[/THINK]"
+    _MAX_TAIL = 7  # len("[/THINK]") - 1
+
+    def __init__(self) -> None:
+        self.in_think = False
+        self.stripped_stray_close = False
+        self._buf = ""
+
+    def _pending_prefix_len(self, text: str) -> int:
+        max_n = min(len(text), self._MAX_TAIL)
+        for n in range(max_n, 0, -1):
+            suf = text[-n:]
+            if self._OPEN.startswith(suf) or self._CLOSE.startswith(suf):
+                return n
+        return 0
+
+    def feed(self, chunk: str, *, finalize: bool = False) -> List[Tuple[str, str]]:
+        if chunk:
+            self._buf += chunk
+        out: List[Tuple[str, str]] = []
+        while self._buf:
+            if self.in_think:
+                idx = self._buf.find(self._CLOSE)
+                if idx != -1:
+                    if idx > 0:
+                        out.append(("think", self._buf[:idx]))
+                    self._buf = self._buf[idx + len(self._CLOSE):]
+                    self.in_think = False
+                    out.append(("think_close", ""))
+                    continue
+                if finalize:
+                    out.append(("think", self._buf))
+                    self._buf = ""
+                    break
+                hold = self._pending_prefix_len(self._buf)
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    out.append(("think", self._buf[:emit_len]))
+                    self._buf = self._buf[emit_len:]
+                break
+            else:
+                idx_o = self._buf.find(self._OPEN)
+                idx_c = self._buf.find(self._CLOSE)
+                if idx_o != -1 and (idx_c == -1 or idx_o < idx_c):
+                    if idx_o > 0:
+                        out.append(("content", self._buf[:idx_o]))
+                    self._buf = self._buf[idx_o + len(self._OPEN):]
+                    self.in_think = True
+                    continue
+                if idx_c != -1:
+                    if idx_c > 0:
+                        out.append(("content", self._buf[:idx_c]))
+                    self._buf = self._buf[idx_c + len(self._CLOSE):]
+                    self.stripped_stray_close = True
+                    out.append(("think_close", ""))
+                    continue
+                if finalize:
+                    out.append(("content", self._buf))
+                    self._buf = ""
+                    break
+                hold = self._pending_prefix_len(self._buf)
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    out.append(("content", self._buf[:emit_len]))
+                    self._buf = self._buf[emit_len:]
+                break
+        return out
 
 
 def _parse_host_header(host_header: str) -> Tuple[Optional[str], Optional[int]]:
@@ -517,6 +611,7 @@ class StudioState:
         image_fetcher: Optional[Any] = None,
         compaction_enabled: bool = True,
         compaction_manager: Optional[CompactionManager] = None,
+        titler: Optional[ChatTitler] = None,
         compact_trigger_ratio: float = DEFAULT_COMPACT_TRIGGER_RATIO,
         compact_trigger_tokens: int = DEFAULT_COMPACT_TRIGGER_TOKENS,
     ) -> None:
@@ -548,13 +643,35 @@ class StudioState:
                 trigger_ratio=compact_trigger_ratio,
                 trigger_tokens=compact_trigger_tokens,
                 enabled=self.compaction_enabled,
+                mcp_enabled=bool(self.mcp_hub.enabled),
                 is_chat_busy_fn=self.is_chat_busy,
+            )
+        )
+        self.titler = (
+            titler
+            if titler is not None
+            else ChatTitler(
+                db=self.db,
+                engine_url=self.engine_url,
+                api_key=self.api_key,
+                is_idle_fn=self._is_engine_idle_for_titler,
+                is_compacting_fn=self.compaction_manager.is_any_active,
             )
         )
 
     def is_chat_busy(self, chat_id: str) -> bool:
         with self._turn_guard_lock:
             return self._active_turns_by_chat.get(chat_id, 0) > 0
+
+    def has_any_active_turn(self) -> bool:
+        with self._turn_guard_lock:
+            return any(v > 0 for v in self._active_turns_by_chat.values())
+
+    def _is_engine_idle_for_titler(self) -> bool:
+        if self.has_any_active_turn():
+            return False
+        live = self.get_engine_live()
+        return bool(live.get("online")) and not bool(live.get("busy"))
 
     def engine_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         hdrs: Dict[str, str] = {"X-MegaSlot-Client": "megaslot-studio"}
@@ -708,12 +825,16 @@ class StudioState:
             "gpu_fan_pct": float((local_gpu or {}).get("fan_pct") or 0.0),
         }
 
-    def get_engine_live(self, since_seq: int = 0) -> Dict[str, Any]:
+    def get_engine_live(self, since_seq: int = 0, force_refresh: bool = False) -> Dict[str, Any]:
         """Pure-CPU live telemetry poll via /api/live-session (cached 300ms, zero /api/ui-snapshot)."""
         now_m = time.monotonic()
         with self._live_cache_lock:
-            if self._live_cache_val is not None and (now_m - self._live_cache_ts) < 0.300:
-                return dict(self._live_cache_val)
+            if not force_refresh and self._live_cache_val is not None and (now_m - self._live_cache_ts) < 0.300:
+                cached = dict(self._live_cache_val)
+                te = self.titler.last_title_event()
+                if te is not None:
+                    cached["title_event"] = te
+                return cached
             cached_vram_used_gib = self._cached_vram_used_gib
             cached_vram_total_gib = self._cached_vram_total_gib
 
@@ -762,6 +883,7 @@ class StudioState:
                 "gpu_power_w": gpu.get("power_w"),
                 "gpu_temp_hotspot_c": gpu.get("temp_hotspot_c"),
                 "gpu_temp_edge_c": gpu.get("temp_edge_c"),
+                "gpu_fan_pct": gpu.get("fan_pct"),
                 "vram_used_gib": cached_vram_used_gib,
                 "vram_total_gib": cached_vram_total_gib,
             }
@@ -796,6 +918,7 @@ class StudioState:
                 "gpu_power_w": gpu.get("power_w"),
                 "gpu_temp_hotspot_c": gpu.get("temp_hotspot_c"),
                 "gpu_temp_edge_c": gpu.get("temp_edge_c"),
+                "gpu_fan_pct": gpu.get("fan_pct"),
                 "vram_used_gib": cached_vram_used_gib,
                 "vram_total_gib": cached_vram_total_gib,
             }
@@ -803,7 +926,11 @@ class StudioState:
         with self._live_cache_lock:
             self._live_cache_ts = time.monotonic()
             self._live_cache_val = dict(result)
-        return dict(result)
+        out = dict(result)
+        te = self.titler.last_title_event()
+        if te is not None:
+            out["title_event"] = te
+        return out
 
 
 class StudioServer(ThreadingHTTPServer):
@@ -815,6 +942,13 @@ class StudioServer(ThreadingHTTPServer):
         self.studio_state = state
         super().__init__(server_address, StudioRequestHandler)
 
+    def server_close(self) -> None:
+        try:
+            self.studio_state.titler.stop(timeout=1.5)
+        except Exception:
+            pass
+        super().server_close()
+
 
 _CHAT_ITEM_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)$")
 _CHAT_EXPORT_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/export$")
@@ -823,6 +957,26 @@ _CHAT_ROLLBACK_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/rollback$")
 _CHAT_BRANCH_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/branch$")
 _CHAT_COMPACT_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/compact$")
 _CHAT_COMPACTION_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/compaction$")
+_CHAT_RETITLE_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/retitle$")
+_SYS_PROMPT_SCOPE_NOTE = (
+    "Studio Chat only — external engine API (/v1/chat/completions, pi, etc.) is unaffected."
+)
+_SYS_PROMPT_SETTING_KEY = "studio_system_prompt"
+_SYS_PROMPT_MAX_CHARS = 32_000
+
+
+def _system_prompt_settings_payload(db: StudioDB) -> Dict[str, Any]:
+    custom = db.get_setting(_SYS_PROMPT_SETTING_KEY, "").strip()
+    is_custom = bool(custom) and custom != BASE_PROMPT.strip()
+    if not is_custom:
+        custom = ""
+    return {
+        "default_prompt": BASE_PROMPT,
+        "custom_prompt": custom,
+        "effective_prompt": custom if is_custom else BASE_PROMPT,
+        "is_custom": is_custom,
+        "scope_note": _SYS_PROMPT_SCOPE_NOTE,
+    }
 _ATT_ITEM_RE = re.compile(r"^/api/attachments/([A-Za-z0-9_-]+)$")
 _PROJ_ITEM_RE = re.compile(r"^/api/projects/([A-Za-z0-9_-]+)$")
 _MEM_ITEM_RE = re.compile(r"^/api/memories/([A-Za-z0-9_-]+)$")
@@ -1070,6 +1224,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, st.mcp_hub.get_status())
             return
 
+        if path == "/api/settings/system-prompt":
+            self._send_json(200, _system_prompt_settings_payload(st.db))
+            return
+
         if path == "/api/image-proxy":
             img_url = qs.get("url", [""])[0].strip()
             user_clicked = qs.get("clicked", ["0"])[0] in ("1", "true", "yes")
@@ -1238,6 +1396,21 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if chat is None:
                 self._send_json(404, {"error": "Chat not found"})
                 return
+            if (
+                str(chat.get("title_source") or "heuristic") == "heuristic"
+                and not st.titler.has_attempted(chat_id)
+            ):
+                msgs = chat.get("messages") or []
+                has_asst = any(
+                    m.get("role") == "assistant" and str(m.get("content") or "").strip()
+                    for m in msgs
+                )
+                has_user = any(
+                    m.get("role") == "user" and str(m.get("content") or "").strip()
+                    for m in msgs
+                )
+                if has_user and has_asst:
+                    st.titler.schedule_once_per_session(chat_id)
             self._send_json(200, chat)
             return
 
@@ -1253,6 +1426,28 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         st = self._state()
+
+        if path == "/api/search":
+            try:
+                body = self._read_json_body()
+                q = str(body.get("q") or "")
+                scope = str(body.get("scope") or "all").strip() or "all"
+                raw_lim = body.get("limit", 30)
+                limit = max(1, min(100, int(raw_lim if raw_lim is not None else 30)))
+                raw_ap = body.get("active_project_id")
+                active_pid = str(raw_ap).strip() if raw_ap else None
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            res = search_chats(
+                st.db,
+                q,
+                scope=scope,
+                limit=limit,
+                active_project_id=active_pid,
+            )
+            self._send_json(200, res)
+            return
 
         if path == "/api/projects":
             try:
@@ -1484,11 +1679,88 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(code, res)
             return
 
+        m_retitle = _CHAT_RETITLE_RE.match(path)
+        if m_retitle:
+            chat_id = m_retitle.group(1)
+            chat = st.db.get_chat(chat_id, include_messages=True)
+            if chat is None:
+                self._send_json(404, {"error": "Chat not found"})
+                return
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            force = bool(body.get("force", False))
+            cur_source = str(chat.get("title_source") or "heuristic")
+            if cur_source != "heuristic" and not force:
+                self._send_json(
+                    200,
+                    {
+                        "ok": False,
+                        "scheduled": False,
+                        "chat_id": chat_id,
+                        "reason": "title_locked",
+                        "title_source": cur_source,
+                    },
+                )
+                return
+            if cur_source != "heuristic" and force:
+                st.db.reset_title_source_heuristic(chat_id)
+                cur_source = "heuristic"
+            st.titler.reset_attempts(chat_id)
+            scheduled = st.titler.schedule(chat_id)
+            self._send_json(
+                202 if scheduled else 200,
+                {
+                    "ok": True,
+                    "scheduled": bool(scheduled),
+                    "chat_id": chat_id,
+                    "title_source": cur_source,
+                },
+            )
+            return
+
         m_msgs = _CHAT_MSGS_RE.match(path)
         if m_msgs:
             self._handle_send_message(m_msgs.group(1))
             return
 
+        self._send_json(404, {"error": "Not found"})
+
+    def do_PUT(self) -> None:  # noqa: N802
+        if not self._security_ok():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        st = self._state()
+        if parsed.path == "/api/settings/system-prompt":
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            if bool(body.get("reset", False)):
+                st.db.set_setting(_SYS_PROMPT_SETTING_KEY, "")
+            else:
+                raw_custom = body.get("custom_prompt", "")
+                if raw_custom is None:
+                    raw_custom = ""
+                if not isinstance(raw_custom, str):
+                    self._send_json(400, {"error": "custom_prompt must be a string"})
+                    return
+                if len(raw_custom) > _SYS_PROMPT_MAX_CHARS:
+                    self._send_json(
+                        400,
+                        {"error": f"custom_prompt exceeds {_SYS_PROMPT_MAX_CHARS} chars"},
+                    )
+                    return
+                cleaned = raw_custom.strip()
+                if not cleaned or cleaned == BASE_PROMPT.strip():
+                    st.db.set_setting(_SYS_PROMPT_SETTING_KEY, "")
+                else:
+                    st.db.set_setting(_SYS_PROMPT_SETTING_KEY, cleaned)
+            self._send_json(200, _system_prompt_settings_payload(st.db))
+            return
         self._send_json(404, {"error": "Not found"})
 
     def do_PATCH(self) -> None:  # noqa: N802
@@ -1673,7 +1945,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if seq_raw is None:
             seq_raw = body.get("req_id")
         if seq_raw is None:
-            eng = st.get_engine_live()
+            eng = st.get_engine_live(force_refresh=True)
             if not eng["online"]:
                 self._send_json(502, {"ok": False, "error": "Engine offline"})
                 return
@@ -1711,10 +1983,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": str(exc)})
             return
 
+        st.titler.cancel(chat_id)
+        should_title = False
         with st._turn_guard_lock:
             st._active_turns_by_chat[chat_id] = st._active_turns_by_chat.get(chat_id, 0) + 1
         try:
-            self._handle_send_message_guarded(chat_id, body)
+            should_title = bool(self._handle_send_message_guarded(chat_id, body))
         finally:
             with st._turn_guard_lock:
                 rem = st._active_turns_by_chat.get(chat_id, 1) - 1
@@ -1722,8 +1996,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     st._active_turns_by_chat.pop(chat_id, None)
                 else:
                     st._active_turns_by_chat[chat_id] = rem
+        if should_title:
+            st.titler.schedule(chat_id)
 
-    def _handle_send_message_guarded(self, chat_id: str, body: Dict[str, Any]) -> None:
+    def _handle_send_message_guarded(self, chat_id: str, body: Dict[str, Any]) -> bool:
+        turn_started_at = time.monotonic()
         st = self._state()
         chat = st.db.get_chat(chat_id, include_messages=True)
         if chat is None:
@@ -1910,19 +2187,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             prev_ctx_taint = max(prev_ctx_taint, clamp_taint(active_epoch.get("ctx_taint", 0)))
 
         upstream_messages: List[Dict[str, Any]] = []
-        sys_parts: List[str] = []
-        if chat.get("system_prompt"):
-            sys_parts.append(str(chat["system_prompt"]).strip())
-        if ctx_header:
-            sys_parts.append(ctx_header)
-        if include_web_tools:
-            sys_parts.append(
-                "You have live web_search and web_fetch tools available. "
-                "For current facts, local officials, dates, recent releases, or anything you are not 100% certain about, "
-                "call web_search immediately instead of guessing."
-            )
-        if sys_parts:
-            upstream_messages.append({"role": "system", "content": "\n\n".join(sys_parts)})
+        upstream_messages.append({
+            "role": "system",
+            "content": build_system_content(
+                context_header=ctx_header,
+                include_web=include_web_tools,
+                include_recall=include_recall_tools,
+                user_prompt=str(chat.get("system_prompt") or ""),
+                base_prompt=st.db.get_setting(_SYS_PROMPT_SETTING_KEY, ""),
+            ),
+        })
         if active_epoch is not None and active_epoch.get("rendered_prefix"):
             upstream_messages.append({"role": "system", "content": str(active_epoch["rendered_prefix"])})
         for prev in chat["messages"]:
@@ -1957,6 +2231,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             upstream_payload["top_p"] = 0.95
         if upstream_tools:
             upstream_payload["tools"] = upstream_tools
+            upstream_payload["parallel_tool_calls"] = True
         if effort_plan["thinking_budget"] is not None:
             upstream_payload["thinking_budget"] = effort_plan["thinking_budget"]
         if effort_plan["persistent"]:
@@ -2021,18 +2296,21 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         total_tool_chars = 0
         tool_call_count = 0
         max_tool_taint = 0
-        think_started_at: Optional[float] = None
-        think_ended_at: Optional[float] = None
-        decode_started_at: Optional[float] = None
-        think_done_sent = False
+        think_ms_accum = 0.0
+        tool_ms_accum = 0.0
+        total_think_tokens = 0
+        total_answer_tokens = 0
+        total_gen_tokens = 0
+        total_gen_s = 0.0
+        upstream_tps_weighted_num = 0.0
+        upstream_tps_weighted_den = 0
         saved_msg: Optional[Dict[str, Any]] = None
         finish_reason = ""
         upstream_usage: Dict[str, Any] = {}
-        upstream_tps = 0.0
         error_msg = ""
         error_status = 0
         runtime_cap_fired = ""
-        stream_start_t = time.monotonic()
+        stream_start_t = turn_started_at
         cap_stop = threading.Event()
         cap_thread: Optional[threading.Thread] = None
         captured_seq_lock = threading.Lock()
@@ -2131,16 +2409,132 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             upstream_timeout = max(300.0, max_runtime_s + grace_s + 60.0) if max_runtime_s > 0.0 else 300.0
             max_rounds = MAX_TOOL_CALLS_PER_TURN + 2
             force_final_answer = False
-            for _round in range(max_rounds):
+            synthesis_fallback_used = False
+            pending_synthesis_fallback = False
+            _round = -1
+            while (_round + 1) < max_rounds or pending_synthesis_fallback:
+                _round += 1
+                pending_synthesis_fallback = False
                 if not _is_client_alive():
                     break
                 round_tool_calls: Dict[int, Dict[str, str]] = {}
                 round_reasoning_parts: List[str] = []
+                round_leaked_reasoning_parts: List[str] = []
                 round_content_parts: List[str] = []
+                round_content_after_last_think: List[str] = []
                 round_finish = ""
                 round_loop_guard_fired = False
+                round_loop_guard_at_chars = 0
+                round_force_abort_for_synthesis = False
                 round_think_chars = 0
                 next_loop_check_chars = 320
+                round_think_start: Optional[float] = None
+                round_think_end: Optional[float] = None
+                round_think_done_sent = False
+                round_gen_start: Optional[float] = None
+                round_gen_end: Optional[float] = None
+                round_usage: Dict[str, Any] = {}
+                round_tps = 0.0
+                round_splitter = _ThinkTagSplitter()
+
+                def _close_round_think(end_t: float) -> None:
+                    nonlocal round_think_start, round_think_end, round_think_done_sent, think_ms_accum
+                    if round_think_start is not None and not round_think_done_sent:
+                        think_ms_accum += max(0.0, (end_t - round_think_start) * 1000.0)
+                        round_think_done_sent = True
+                        round_think_start = None
+                        round_think_end = None
+                        t_tok_now = total_think_tokens + _estimate_tokens("".join(round_reasoning_parts))
+                        emit_sse(
+                            "think_done",
+                            {"think_tokens": t_tok_now, "think_ms": round(think_ms_accum, 1)},
+                        )
+
+                def _on_think_piece(rc_s: str) -> bool:
+                    nonlocal round_think_start, round_think_end, round_think_done_sent
+                    nonlocal round_gen_start, round_gen_end
+                    nonlocal round_loop_guard_fired, round_loop_guard_at_chars
+                    nonlocal round_force_abort_for_synthesis, round_think_chars, next_loop_check_chars
+                    now_t = time.monotonic()
+                    if round_think_start is None:
+                        round_think_start = now_t
+                        round_think_done_sent = False
+                        if reasoning_parts and not reasoning_parts[-1].endswith("\n"):
+                            reasoning_parts.append("\n")
+                            emit_sse("think_delta", {"delta": "\n"})
+                    round_think_end = now_t
+                    if round_gen_start is None:
+                        round_gen_start = now_t
+                    round_gen_end = now_t
+                    round_reasoning_parts.append(rc_s)
+                    reasoning_parts.append(rc_s)
+                    round_content_after_last_think.clear()
+                    if not emit_sse("think_delta", {"delta": rc_s}):
+                        return False
+                    # Live [THINK] loop guard: close </think> cleanly, and escalate to abort+synthesis if ignored.
+                    round_think_chars += len(rc_s)
+                    if not round_loop_guard_fired:
+                        if round_think_chars >= next_loop_check_chars:
+                            next_loop_check_chars = round_think_chars + 160
+                            loop_reason = _detect_think_loop("".join(round_reasoning_parts))
+                            if loop_reason:
+                                round_loop_guard_fired = True
+                                round_loop_guard_at_chars = round_think_chars
+                                emit_sse(
+                                    "status",
+                                    {
+                                        "phase": "loop_guard",
+                                        "message": f"Thinking loop detected ({loop_reason}) — closing </think> cleanly.",
+                                    },
+                                )
+                                threading.Thread(
+                                    target=_invoke_engine_ctl,
+                                    args=("close-think",),
+                                    daemon=True,
+                                ).start()
+                    else:
+                        escalate_chars = 1200 if round_leaked_reasoning_parts else 2800
+                        short_preamble_only = len("".join(round_content_parts).strip()) < 350
+                        if (
+                            not round_force_abort_for_synthesis
+                            and short_preamble_only
+                            and not round_tool_calls
+                            and (round_think_chars - round_loop_guard_at_chars) >= escalate_chars
+                        ):
+                            round_force_abort_for_synthesis = True
+                            emit_sse(
+                                "status",
+                                {
+                                    "phase": "loop_guard_abort",
+                                    "message": "Thinking loop persisted after </think> — switching to clean synthesis pass.",
+                                },
+                            )
+                            return False
+                    return True
+
+                def _on_content_piece(ct_s: str) -> bool:
+                    nonlocal round_gen_start, round_gen_end
+                    now_t = time.monotonic()
+                    if round_gen_start is None:
+                        round_gen_start = now_t
+                    round_gen_end = now_t
+                    _close_round_think(now_t)
+                    if not content_parts and not round_content_parts and round_splitter.stripped_stray_close:
+                        ct_s = ct_s.lstrip(" \t\r\n")
+                        round_splitter.stripped_stray_close = False
+                        if not ct_s:
+                            return True
+                    if not round_content_parts and content_parts:
+                        prev_tail = "".join(content_parts[-2:])
+                        if prev_tail and not prev_tail.endswith("\n") and not ct_s.startswith("\n"):
+                            sep = "\n\n"
+                            content_parts.append(sep)
+                            if not emit_sse("content_delta", {"delta": sep}):
+                                return False
+                    round_content_parts.append(ct_s)
+                    round_content_after_last_think.append(ct_s)
+                    content_parts.append(ct_s)
+                    return emit_sse("content_delta", {"delta": ct_s})
                 upstream_payload["messages"] = upstream_messages
                 if has_any_tools:
                     # On the final synthesis pass after hitting tool budget/rounds, keep `tools`
@@ -2194,10 +2588,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                             except json.JSONDecodeError:
                                 continue
                             if isinstance(evt.get("usage"), dict):
-                                upstream_usage = evt["usage"]
+                                round_usage = evt["usage"]
+                                upstream_usage = round_usage
                             timings = evt.get("timings")
                             if isinstance(timings, dict) and timings.get("predicted_per_second"):
-                                upstream_tps = float(timings["predicted_per_second"])
+                                round_tps = float(timings["predicted_per_second"])
                             choices = evt.get("choices")
                             if not isinstance(choices, list) or not choices:
                                 continue
@@ -2211,40 +2606,17 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
                             rc_piece = delta.get("reasoning_content")
                             if rc_piece:
-                                now_t = time.monotonic()
-                                if think_started_at is None:
-                                    think_started_at = now_t
-                                if decode_started_at is None:
-                                    decode_started_at = now_t
-                                rc_s = str(rc_piece)
-                                round_reasoning_parts.append(rc_s)
-                                reasoning_parts.append(rc_s)
-                                if not emit_sse("think_delta", {"delta": rc_s}):
+                                if not _on_think_piece(str(rc_piece)):
                                     stream_done = True
                                     break
-                                # Live [THINK] loop guard: stop runaway counting or n-gram loops cleanly via close-think.
-                                if not round_loop_guard_fired:
-                                    round_think_chars += len(rc_s)
-                                    if round_think_chars >= next_loop_check_chars:
-                                        next_loop_check_chars = round_think_chars + 160
-                                        loop_reason = _detect_think_loop("".join(round_reasoning_parts))
-                                        if loop_reason:
-                                            round_loop_guard_fired = True
-                                            emit_sse(
-                                                "status",
-                                                {
-                                                    "phase": "loop_guard",
-                                                    "message": f"Thinking loop detected ({loop_reason}) — closing </think> cleanly.",
-                                                },
-                                            )
-                                            threading.Thread(
-                                                target=_invoke_engine_ctl,
-                                                args=("close-think",),
-                                                daemon=True,
-                                            ).start()
 
                             tc_deltas = delta.get("tool_calls")
                             if isinstance(tc_deltas, list):
+                                now_tc = time.monotonic()
+                                if round_gen_start is None:
+                                    round_gen_start = now_tc
+                                round_gen_end = now_tc
+                                _close_round_think(now_tc)
                                 for tc in tc_deltas:
                                     if not isinstance(tc, dict):
                                         continue
@@ -2263,23 +2635,60 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
                             ct_piece = delta.get("content")
                             if ct_piece:
-                                now_t = time.monotonic()
-                                if decode_started_at is None:
-                                    decode_started_at = now_t
-                                if reasoning_parts and not think_done_sent:
-                                    think_ended_at = now_t
-                                    think_done_sent = True
-                                    t_ms = round((think_ended_at - (think_started_at or think_ended_at)) * 1000.0, 1)
-                                    t_tok = _estimate_tokens("".join(reasoning_parts))
-                                    emit_sse("think_done", {"think_tokens": t_tok, "think_ms": t_ms})
-                                ct_s = str(ct_piece)
-                                round_content_parts.append(ct_s)
-                                content_parts.append(ct_s)
-                                if not emit_sse("content_delta", {"delta": ct_s}):
-                                    stream_done = True
+                                for kind, seg in round_splitter.feed(str(ct_piece)):
+                                    if kind == "think":
+                                        round_leaked_reasoning_parts.append(seg)
+                                        if not _on_think_piece(seg):
+                                            stream_done = True
+                                            break
+                                    elif kind == "think_close":
+                                        _close_round_think(time.monotonic())
+                                    elif kind == "content":
+                                        if not _on_content_piece(seg):
+                                            stream_done = True
+                                            break
+                                if stream_done:
                                     break
                         if stream_done:
                             break
+
+                # Flush any trailing buffered bytes in the [THINK] tag splitter at end of round.
+                for kind, seg in round_splitter.feed("", finalize=True):
+                    if kind == "think":
+                        round_leaked_reasoning_parts.append(seg)
+                        _on_think_piece(seg)
+                    elif kind == "think_close":
+                        _close_round_think(time.monotonic())
+                    elif kind == "content":
+                        _on_content_piece(seg)
+
+                round_end_t = time.monotonic()
+                _close_round_think(round_think_end or round_end_t)
+
+                # Accumulate per-round pure LLM tokens & decode duration (excluding tool network I/O!).
+                r_comp_details = round_usage.get("completion_tokens_details") or {}
+                r_rc_str = "".join(round_reasoning_parts)
+                r_leaked_rc_str = "".join(round_leaked_reasoning_parts)
+                r_ct_str = "".join(round_content_parts)
+                eng_r_think = int(r_comp_details.get("reasoning_tokens") or 0)
+                if eng_r_think > 0:
+                    r_think_tok = eng_r_think + (_estimate_tokens(r_leaked_rc_str) if r_leaked_rc_str else 0)
+                else:
+                    r_think_tok = _estimate_tokens(r_rc_str) if r_rc_str else 0
+                if round_usage.get("completion_tokens") is not None:
+                    r_comp_total = int(round_usage["completion_tokens"])
+                    r_ans_tok = max(0, r_comp_total - r_think_tok) if r_ct_str else 0
+                else:
+                    r_ans_tok = _estimate_tokens(r_ct_str) if r_ct_str else 0
+                    r_comp_total = r_think_tok + r_ans_tok
+                total_think_tokens += r_think_tok
+                total_answer_tokens += r_ans_tok
+                total_gen_tokens += max(r_comp_total, r_think_tok + r_ans_tok)
+                if round_gen_start is not None:
+                    total_gen_s += max(0.0, (round_gen_end or round_end_t) - round_gen_start)
+                if round_tps > 0.0 and r_comp_total > 0:
+                    upstream_tps_weighted_num += round_tps * r_comp_total
+                    upstream_tps_weighted_den += r_comp_total
 
                 try:
                     conn.close()
@@ -2287,24 +2696,61 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     pass
                 conn = None
 
+                if round_force_abort_for_synthesis:
+                    _invoke_engine_ctl("abort")
+
                 if not _is_client_alive():
                     break
 
                 # Execute accumulated tool calls if present and loop back to stream grounded answer!
                 ordered_calls = [round_tool_calls[k] for k in sorted(round_tool_calls.keys())]
                 if not ordered_calls or not has_any_tools:
+                    # 1-shot clean synthesis fallback when [THINK] exhausted max_tokens, persistent
+                    # loop guard aborted, or the round terminated inside a leaked [THINK] loop after
+                    # emitting only a short tool preamble and zero answer text post-thinking.
+                    after_last_think = "".join(round_content_after_last_think).strip()
+                    stalled_in_leaked_think = (
+                        not after_last_think
+                        and len(r_ct_str.strip()) < 400
+                        and (
+                            round_loop_guard_fired
+                            or (bool(r_leaked_rc_str.strip()) and bool(effort_plan.get("persistent")))
+                        )
+                    )
+                    if not synthesis_fallback_used and (
+                        round_force_abort_for_synthesis
+                        or stalled_in_leaked_think
+                        or (
+                            not r_ct_str.strip()
+                            and round_finish == "length"
+                            and (bool(tool_records) or bool(effort_plan.get("persistent")))
+                        )
+                    ):
+                        synthesis_fallback_used = True
+                        pending_synthesis_fallback = True
+                        force_final_answer = True
+                        upstream_payload.pop("persistent", None)
+                        upstream_payload["reasoning_effort"] = "high"
+                        upstream_payload["thinking_budget"] = 768
+                        upstream_payload["max_tokens"] = 8192
+                        emit_sse(
+                            "status",
+                            {
+                                "phase": "synthesis_fallback",
+                                "message": "Thinking exhausted before answer — running clean synthesis pass.",
+                            },
+                        )
+                        continue
                     break
-                if reasoning_parts and not think_done_sent:
-                    now_t = time.monotonic()
-                    think_ended_at = now_t
-                    think_done_sent = True
-                    t_ms = round((think_ended_at - (think_started_at or think_ended_at)) * 1000.0, 1)
-                    emit_sse("think_done", {"think_tokens": _estimate_tokens("".join(reasoning_parts)), "think_ms": t_ms})
 
                 round_rc = "".join(round_reasoning_parts)
                 round_ct = "".join(round_content_parts)
                 assistant_tc_payload: List[Dict[str, Any]] = []
                 tool_msg_payloads: List[Dict[str, Any]] = []
+
+                # Phase 1: deterministically prepare calls, reserve budgets/dedup, and emit live tool_call events.
+                prepared_calls: List[Dict[str, Any]] = []
+                runnable_indices: List[int] = []
                 for idx_c, tc in enumerate(ordered_calls):
                     tc_id = tc["id"] or f"call_{uuid.uuid4().hex[:10]}_{idx_c}"
                     tc_name = tc["name"].strip()
@@ -2338,9 +2784,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         },
                     )
 
+                    immediate_res: Optional[Dict[str, Any]] = None
                     if tool_call_count >= MAX_TOOL_CALLS_PER_TURN:
                         force_final_answer = True
-                        exec_res: Dict[str, Any] = {
+                        immediate_res = {
                             "ok": False,
                             "provider": prov,
                             "provider_label": prov_lbl,
@@ -2353,7 +2800,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                             "urls": [],
                         }
                     elif canon_key in seen_tool_calls:
-                        exec_res = {
+                        immediate_res = {
                             "ok": False,
                             "provider": prov,
                             "provider_label": prov_lbl,
@@ -2364,7 +2811,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         }
                     elif total_tool_chars >= MAX_TOTAL_TOOL_CHARS_PER_TURN:
                         force_final_answer = True
-                        exec_res = {
+                        immediate_res = {
                             "ok": False,
                             "provider": prov,
                             "provider_label": prov_lbl,
@@ -2376,38 +2823,103 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                             }),
                             "urls": [],
                         }
-                    elif is_recall_tool:
-                        if not include_recall_tools:
-                            exec_res = {
-                                "ok": False,
-                                "provider": "local_recall",
-                                "provider_label": prov_lbl,
-                                "tool": tc_name,
-                                "error": "recall_disabled",
-                                "content": '{"error": "recall_disabled"}',
-                                "urls": [],
-                                "taint": 0,
-                            }
-                        else:
-                            seen_tool_calls.add(canon_key)
-                            tool_call_count += 1
-                            if tc_name == "chat_recall":
-                                exec_res = execute_chat_recall(
+                    elif is_recall_tool and not include_recall_tools:
+                        immediate_res = {
+                            "ok": False,
+                            "provider": "local_recall",
+                            "provider_label": prov_lbl,
+                            "tool": tc_name,
+                            "error": "recall_disabled",
+                            "content": '{"error": "recall_disabled"}',
+                            "urls": [],
+                            "taint": 0,
+                        }
+                    else:
+                        seen_tool_calls.add(canon_key)
+                        tool_call_count += 1
+                        runnable_indices.append(idx_c)
+
+                    prepared_calls.append(
+                        {
+                            "tc_id": tc_id,
+                            "tc_name": tc_name,
+                            "raw_args": raw_args,
+                            "parsed_args": parsed_args,
+                            "is_recall_tool": is_recall_tool,
+                            "prov": prov,
+                            "prov_lbl": prov_lbl,
+                            "exec_res": immediate_res,
+                            "duration_ms": 0.0,
+                        }
+                    )
+
+                # Phase 2: execute runnable tool calls concurrently (up to 4 workers), preserving deterministic order!
+                def _run_one_tool(item: Dict[str, Any]) -> Tuple[Dict[str, Any], float]:
+                    t0_item = time.monotonic()
+                    try:
+                        if item["is_recall_tool"]:
+                            if item["tc_name"] == "chat_recall":
+                                r_out = execute_chat_recall(
                                     st.db,
-                                    parsed_args,
+                                    item["parsed_args"],
                                     chat_id=chat_id,
                                     project_id=project_id,
                                 )
                             else:
-                                exec_res = execute_memory_recall(
+                                r_out = execute_memory_recall(
                                     st.db,
-                                    parsed_args,
+                                    item["parsed_args"],
                                     project_id=project_id,
                                 )
+                        else:
+                            r_out = st.mcp_hub.execute_tool(
+                                item["tc_name"], item["parsed_args"], web_mode=web_mode
+                            )
+                    except Exception as exc_t:
+                        r_out = {
+                            "ok": False,
+                            "provider": item["prov"],
+                            "provider_label": item["prov_lbl"],
+                            "tool": item["tc_name"],
+                            "error": str(exc_t),
+                            "content": json.dumps({"error": str(exc_t)}),
+                            "urls": [],
+                        }
+                    dur_item = round(max(0.0, (time.monotonic() - t0_item) * 1000.0), 1)
+                    return r_out, dur_item
+
+                if runnable_indices:
+                    t_batch_start = time.monotonic()
+                    if len(runnable_indices) == 1:
+                        i0 = runnable_indices[0]
+                        r0, d0 = _run_one_tool(prepared_calls[i0])
+                        prepared_calls[i0]["exec_res"] = r0
+                        prepared_calls[i0]["duration_ms"] = d0
                     else:
-                        seen_tool_calls.add(canon_key)
-                        tool_call_count += 1
-                        exec_res = st.mcp_hub.execute_tool(tc_name, parsed_args, web_mode=web_mode)
+                        max_w = min(4, len(runnable_indices))
+                        with ThreadPoolExecutor(max_workers=max_w) as pool:
+                            futs = {
+                                i_run: pool.submit(_run_one_tool, prepared_calls[i_run])
+                                for i_run in runnable_indices
+                            }
+                            for i_run in runnable_indices:
+                                r_i, d_i = futs[i_run].result()
+                                prepared_calls[i_run]["exec_res"] = r_i
+                                prepared_calls[i_run]["duration_ms"] = d_i
+                    batch_dur_ms = round(max(0.0, (time.monotonic() - t_batch_start) * 1000.0), 1)
+                    tool_ms_accum += batch_dur_ms
+
+                # Phase 3: apply char budgets, taint tracking, SSE events & KV-exact payloads in exact index order.
+                for item in prepared_calls:
+                    tc_id = item["tc_id"]
+                    tc_name = item["tc_name"]
+                    raw_args = item["raw_args"]
+                    parsed_args = item["parsed_args"]
+                    is_recall_tool = item["is_recall_tool"]
+                    prov = item["prov"]
+                    prov_lbl = item["prov_lbl"]
+                    exec_res = item["exec_res"] or {"ok": False, "content": "{}", "urls": []}
+                    tool_dur_ms = float(item["duration_ms"] or 0.0)
 
                     res_text = str(exec_res.get("content") or "{}")
                     remaining_budget = max(0, MAX_TOTAL_TOOL_CHARS_PER_TURN - total_tool_chars)
@@ -2456,6 +2968,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         "count": len(exec_res.get("results") or []) if isinstance(exec_res.get("results"), list) else exec_res.get("count", 0),
                         "error": exec_res.get("error", ""),
                         "taint": t_from_tool,
+                        "duration_ms": tool_dur_ms,
                         "can_save_memcard": bool((not is_recall_tool) and exec_res.get("ok") and res_text.strip()),
                     }
                     tool_records.append(rec)
@@ -2522,26 +3035,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
             full_reasoning = "".join(reasoning_parts)
             full_content = "".join(content_parts)
+            if not tool_records:
+                full_content = _LEADING_VERIFIED_RE.sub("", full_content)
             now_end = time.monotonic()
 
-            if full_reasoning and think_ended_at is None:
-                think_ended_at = now_end
-                if not think_done_sent and not error_msg:
-                    t_ms_tmp = round((think_ended_at - (think_started_at or think_ended_at)) * 1000.0, 1)
-                    if emit_sse(
-                        "think_done",
-                        {
-                            "think_tokens": _estimate_tokens(full_reasoning),
-                            "think_ms": t_ms_tmp,
-                        },
-                    ):
-                        think_done_sent = True
+            think_ms = round(max(0.0, think_ms_accum), 1)
+            tool_ms = round(max(0.0, tool_ms_accum), 1)
+            total_ms = round(max(0.0, (now_end - turn_started_at) * 1000.0), 1)
 
-            think_ms = 0.0
-            if think_started_at is not None and think_ended_at is not None:
-                think_ms = round(max(0.0, (think_ended_at - think_started_at) * 1000.0), 1)
-
-            comp_details = upstream_usage.get("completion_tokens_details") or {}
             prompt_details = upstream_usage.get("prompt_tokens_details") or {}
             prompt_tokens = int(upstream_usage.get("prompt_tokens") or 0)
             cached_tokens = int(
@@ -2549,20 +3050,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 or upstream_usage.get("cached_tokens")
                 or 0
             )
-            think_tokens = int(
-                comp_details.get("reasoning_tokens") or _estimate_tokens(full_reasoning)
-            )
-            if upstream_usage.get("completion_tokens") is not None:
-                comp_total = int(upstream_usage["completion_tokens"])
-                answer_tokens = max(0, comp_total - think_tokens) if full_content else 0
-            else:
-                answer_tokens = _estimate_tokens(full_content)
+            think_tokens = total_think_tokens if total_think_tokens > 0 else _estimate_tokens(full_reasoning)
+            answer_tokens = total_answer_tokens if (total_answer_tokens > 0 or not full_content) else _estimate_tokens(full_content)
 
-            if upstream_tps > 0.0:
-                decode_tps = round(upstream_tps, 1)
-            elif decode_started_at is not None and (think_tokens + answer_tokens) > 0:
-                elapsed_s = max(0.05, now_end - decode_started_at)
-                decode_tps = round((think_tokens + answer_tokens) / elapsed_s, 1)
+            if upstream_tps_weighted_den > 0:
+                decode_tps = round(upstream_tps_weighted_num / upstream_tps_weighted_den, 1)
+            elif total_gen_tokens > 0 and total_gen_s > 0.0:
+                decode_tps = round(total_gen_tokens / max(0.05, total_gen_s), 1)
             else:
                 decode_tps = 0.0
 
@@ -2581,6 +3075,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     think_tokens=think_tokens,
                     answer_tokens=answer_tokens,
                     think_ms=think_ms,
+                    tool_ms=tool_ms,
+                    total_ms=total_ms,
                     decode_tps=decode_tps,
                     prompt_tokens=prompt_tokens,
                     cached_tokens=cached_tokens,
@@ -2631,7 +3127,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         with sse_lock:
             if not client_alive:
-                return
+                return bool(not error_msg and full_content.strip())
             try:
                 if error_msg:
                     self._send_sse_event(
@@ -2658,7 +3154,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 client_alive = False
             except (BrokenPipeError, ConnectionResetError, OSError):
                 client_alive = False
-                return
+                return False
+        return bool(not error_msg and full_content.strip())
 
 
 def _classify_and_store_memory(
@@ -2843,6 +3340,7 @@ def create_server(
     image_fetcher: Optional[Any] = None,
     compaction_enabled: bool = True,
     compaction_manager: Optional[CompactionManager] = None,
+    titler: Optional[ChatTitler] = None,
 ) -> StudioServer:
     db = StudioDB(db_path)
     state = StudioState(
@@ -2855,6 +3353,7 @@ def create_server(
         image_fetcher=image_fetcher,
         compaction_enabled=compaction_enabled,
         compaction_manager=compaction_manager,
+        titler=titler,
     )
     return StudioServer((host, port), state)
 

@@ -34,10 +34,11 @@
     'data-copy-tex', 'data-copy-table', 'data-sort-col',
     'data-table-final', 'data-load-img-url', 'data-load-img-alt',
     'data-diagram-kind', 'data-mermaid-state', 'data-chart-state',
-    'data-diagram-mode', 'data-zoom-diagram', 'data-copy-diagram'
+    'data-diagram-mode', 'data-zoom-diagram', 'data-png-diagram',
+    'data-copy-diagram', 'data-png-table'
   ]);
 
-  const CHART_PALETTE = ['#39d353', '#58a6ff', '#f2c14e', '#ff6b6b'];
+  const CHART_PALETTE = ['#39d353', '#58a6ff', '#f2c14e', '#ff6b6b', '#b388ff', '#26c6da', '#ff9f43', '#9be9a8'];
 
   const SVG_PURIFY_CONFIG = {
     USE_PROFILES: { svg: true, svgFilters: true },
@@ -64,7 +65,8 @@
       'data-copy-tex', 'data-copy-table', 'data-sort-col',
       'data-table-final', 'data-load-img-url', 'data-load-img-alt',
       'data-diagram-kind', 'data-mermaid-state', 'data-chart-state',
-      'data-diagram-mode', 'data-zoom-diagram', 'data-copy-diagram',
+      'data-diagram-mode', 'data-zoom-diagram', 'data-png-diagram',
+      'data-copy-diagram', 'data-png-table',
       'role', 'aria-label', 'aria-hidden', 'loading'
     ],
     ADD_URI_SAFE_ATTR: [
@@ -74,7 +76,8 @@
       'data-copy-tex', 'data-copy-table', 'data-sort-col',
       'data-table-final', 'data-load-img-url', 'data-load-img-alt',
       'data-diagram-kind', 'data-mermaid-state', 'data-chart-state',
-      'data-diagram-mode', 'data-zoom-diagram', 'data-copy-diagram'
+      'data-diagram-mode', 'data-zoom-diagram', 'data-png-diagram',
+      'data-copy-diagram', 'data-png-table'
     ],
     ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|blob):|data:image\/(?:png|jpeg|jpg|gif|webp);base64,|\/(?!\/)|#)/i
   };
@@ -476,6 +479,7 @@
             '<div class="table-actions">' +
               '<button type="button" class="tbl-btn" data-copy-table="md">[COPY MD]</button>' +
               '<button type="button" class="tbl-btn" data-copy-table="csv">[COPY CSV]</button>' +
+              '<button type="button" class="code-btn" data-png-table="1" title="Export crisp high-DPI PNG">[PNG]</button>' +
             '</div>' +
           '</div>' +
           '<div class="md-table-wrap">' +
@@ -574,6 +578,7 @@
                   '<button type="button" class="code-btn diag-mode-btn" data-diagram-mode="code">' + (isChart ? 'JSON' : 'CODE') + '</button>' +
                 '</span>' +
                 '<button type="button" class="code-btn" data-zoom-diagram="1" hidden>[ZOOM]</button>' +
+                '<button type="button" class="code-btn" data-png-diagram="1" title="Export crisp high-DPI PNG" hidden>[PNG]</button>' +
                 '<button type="button" class="code-btn" data-copy-diagram="1">[COPY]</button>' +
               '</div>' +
             '</div>' +
@@ -724,6 +729,7 @@
     const codeBox = card.querySelector('.diagram-code');
     const seg = card.querySelector('.diag-mode-seg');
     const zoomBtn = card.querySelector('button[data-zoom-diagram]');
+    const pngBtn = card.querySelector('button[data-png-diagram]');
     const note = card.querySelector('.diag-syntax-note');
     const langEl = card.querySelector('.code-lang');
     if (!preview || !cleanSvg || !/<svg\b/i.test(cleanSvg)) return false;
@@ -751,6 +757,10 @@
       });
     }
     if (zoomBtn) zoomBtn.hidden = false;
+    if (pngBtn) {
+      pngBtn.hidden = false;
+      pngBtn.disabled = false;
+    }
     return true;
   }
 
@@ -761,6 +771,7 @@
     const codeBox = card.querySelector('.diagram-code');
     const seg = card.querySelector('.diag-mode-seg');
     const zoomBtn = card.querySelector('button[data-zoom-diagram]');
+    const pngBtn = card.querySelector('button[data-png-diagram]');
     if (preview) {
       preview.hidden = true;
       preview.innerHTML = '';
@@ -768,6 +779,10 @@
     if (codeBox) codeBox.hidden = false;
     if (seg) seg.hidden = true;
     if (zoomBtn) zoomBtn.hidden = true;
+    if (pngBtn) {
+      pngBtn.hidden = true;
+      pngBtn.disabled = true;
+    }
     if (note) {
       note.hidden = false;
       note.textContent = 'syntax';
@@ -878,44 +893,67 @@
     return txt.length > maxLen ? (txt.slice(0, Math.max(1, maxLen - 1)) + '…') : txt;
   }
 
+  function parseChartNum(raw) {
+    if (raw === null || raw === undefined || raw === '') return null;
+    if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+    const cleaned = String(raw).trim().replace(/%/g, '').replace(/\s+/g, '').replace(',', '.');
+    const n = Number(cleaned);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function safeHexColor(c, fallback) {
+    return (typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c.trim())) ? c.trim() : fallback;
+  }
+
   function buildCrtChartSvg(spec) {
     if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
       throw new Error('Chart spec must be a JSON object');
     }
-    const rawType = String(spec.type || 'bar').trim().toLowerCase();
-    if (rawType !== 'bar' && rawType !== 'line') {
-      throw new Error('Unsupported chart type: ' + rawType);
+    const rawTypeIn = String(spec.type || 'bar').trim().toLowerCase();
+    const typeAlias = {
+      bar: 'bar',
+      column: 'bar',
+      hbar: 'hbar',
+      barh: 'hbar',
+      horizontal: 'hbar',
+      horizontal_bar: 'hbar',
+      'horizontal-bar': 'hbar',
+      line: 'line',
+      area: 'line',
+      pie: 'pie',
+      donut: 'pie',
+      doughnut: 'pie',
+      ring: 'pie'
+    };
+    let rawType = typeAlias[rawTypeIn];
+    if (!rawType) {
+      throw new Error('Unsupported chart type: ' + rawTypeIn);
     }
-    if (!Array.isArray(spec.labels) || spec.labels.length === 0) {
+    const rawLabels = Array.isArray(spec.labels) ? spec.labels : (Array.isArray(spec.categories) ? spec.categories : null);
+    if (!rawLabels || rawLabels.length === 0) {
       throw new Error('Chart requires non-empty "labels" array');
     }
-    const labels = spec.labels.slice(0, 60).map(function (x) { return String(x == null ? '' : x); });
+    const labels = rawLabels.slice(0, 60).map(function (x) { return String(x == null ? '' : x); });
+    const notes = Array.isArray(spec.notes) ? spec.notes.map(function (x) { return x == null ? '' : String(x).trim(); }) : [];
+    const customColors = Array.isArray(spec.colors) ? spec.colors : [];
 
     let series = [];
     if (Array.isArray(spec.series) && spec.series.length > 0) {
       series = spec.series.slice(0, 8).map(function (s, idx) {
-        if (!s || typeof s !== 'object' || !Array.isArray(s.values)) {
+        const arr = s && typeof s === 'object' ? (Array.isArray(s.values) ? s.values : (Array.isArray(s.data) ? s.data : null)) : null;
+        if (!arr) {
           throw new Error('Each series requires a "values" array');
         }
         return {
           name: s.name != null ? String(s.name) : ('Series ' + (idx + 1)),
-          values: labels.map(function (_, i) {
-            const raw = s.values[i];
-            if (raw === null || raw === undefined || raw === '') return null;
-            const n = Number(raw);
-            return Number.isFinite(n) ? n : null;
-          })
+          values: labels.map(function (_, i) { return parseChartNum(arr[i]); })
         };
       });
-    } else if (Array.isArray(spec.values)) {
+    } else if (Array.isArray(spec.values) || Array.isArray(spec.data)) {
+      const arr = Array.isArray(spec.values) ? spec.values : spec.data;
       series = [{
         name: spec.name != null ? String(spec.name) : '',
-        values: labels.map(function (_, i) {
-          const raw = spec.values[i];
-          if (raw === null || raw === undefined || raw === '') return null;
-          const n = Number(raw);
-          return Number.isFinite(n) ? n : null;
-        })
+        values: labels.map(function (_, i) { return parseChartNum(arr[i]); })
       }];
     } else {
       throw new Error('Chart requires "series" or "values" array');
@@ -929,8 +967,129 @@
       throw new Error('Chart has no finite numeric values');
     }
 
+    // Auto-switch single-series bar charts with long category names (e.g. party names) to clean horizontal bars!
+    if (rawType === 'bar' && series.length === 1 && labels.some(function (l) { return l.length > 15; })) {
+      rawType = 'hbar';
+    }
+
     const title = spec.title != null ? String(spec.title).trim() : '';
     const unit = spec.unit != null ? String(spec.unit).trim() : '';
+    const monoFont = 'ui-monospace, Consolas, monospace';
+
+    // ---- Horizontal Pixel Bar Chart (hbar): ideal for rankings, elections & long labels ----
+    if (rawType === 'hbar') {
+      const vals = series[0].values;
+      const maxVal = Math.max(1e-9, Math.max.apply(null, vals.map(function (v) { return Math.max(0, v || 0); })));
+      const W = 680;
+      const padTop = title ? 46 : 22;
+      const rowH = 38;
+      const padBottom = 18;
+      const maxLabelChars = Math.min(28, Math.max(10, Math.max.apply(null, labels.map(function (l) { return l.length; }))));
+      const padLeft = Math.min(220, Math.max(110, Math.round(maxLabelChars * 7.2) + 20));
+      const hasNotes = notes.some(function (n) { return n.length > 0; });
+      const padRight = hasNotes ? 156 : 86;
+      const barMaxW = Math.max(140, W - padLeft - padRight);
+      const H = padTop + labels.length * rowH + padBottom;
+      const parts = [];
+      parts.push('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="' + escHtml(title || 'horizontal bar chart') + '">');
+      parts.push('<rect x="0.5" y="0.5" width="' + (W - 1) + '" height="' + (H - 1) + '" fill="#0d1116" stroke="#2c3745" stroke-width="1"/>');
+      if (title) {
+        parts.push('<text x="16" y="26" fill="#e6edea" font-family="' + monoFont + '" font-size="13.5" font-weight="700">' + escHtml(truncLabel(title, 58)) + '</text>');
+      }
+      if (unit) {
+        parts.push('<text x="' + (W - 16) + '" y="' + (title ? 26 : 14) + '" text-anchor="end" fill="#8fa49c" font-family="' + monoFont + '" font-size="10.5">' + escHtml(truncLabel(unit, 16)) + '</text>');
+      }
+      for (let i = 0; i < labels.length; i++) {
+        const val = vals[i];
+        const y = padTop + i * rowH;
+        const barY = y + 7;
+        const barH = 20;
+        const color = safeHexColor(customColors[i], CHART_PALETTE[i % CHART_PALETTE.length]);
+        const frac = val !== null && val > 0 ? Math.min(1, val / maxVal) : 0;
+        const bw = Math.max(frac > 0 ? 4 : 0, Math.round(frac * barMaxW));
+        // Subtle row separator
+        if (i > 0) {
+          parts.push('<line x1="14" y1="' + (y - 1.5) + '" x2="' + (W - 14) + '" y2="' + (y - 1.5) + '" stroke="#171f28" stroke-width="1" shape-rendering="crispEdges"/>');
+        }
+        // Left label
+        parts.push('<text x="' + (padLeft - 12) + '" y="' + (barY + 14) + '" text-anchor="end" fill="#dce5e1" font-family="' + monoFont + '" font-size="11.5" font-weight="600">' + escHtml(truncLabel(labels[i], 28)) + '</text>');
+        // Dark pixel track
+        parts.push('<rect x="' + padLeft + '" y="' + barY + '" width="' + barMaxW + '" height="' + barH + '" fill="#151c25" stroke="#232e3b" stroke-width="1" shape-rendering="crispEdges"/>');
+        // Filled pixel bar + crisp top highlight
+        if (bw > 0) {
+          parts.push('<rect x="' + (padLeft + 1) + '" y="' + (barY + 1) + '" width="' + Math.max(2, bw - 1) + '" height="' + (barH - 2) + '" fill="' + color + '" fill-opacity="0.9" shape-rendering="crispEdges"/>');
+          parts.push('<rect x="' + (padLeft + 1) + '" y="' + (barY + 1) + '" width="' + Math.max(2, bw - 1) + '" height="2" fill="#ffffff" fill-opacity="0.32" shape-rendering="crispEdges"/>');
+        }
+        // Right value + optional note (e.g. "66.48 % · 20 Mandate")
+        const valText = val !== null ? (fmtChartVal(val) + (unit ? (' ' + unit) : '')) : '–';
+        const noteText = notes[i] ? (' · ' + truncLabel(notes[i], 14)) : '';
+        parts.push('<text x="' + (padLeft + barMaxW + 10) + '" y="' + (barY + 14) + '" fill="#e6edea" font-family="' + monoFont + '" font-size="11" font-weight="700">' + escHtml(valText) + (noteText ? '<tspan fill="#8fa49c" font-weight="400">' + escHtml(noteText) + '</tspan>' : '') + '</text>');
+      }
+      parts.push('</svg>');
+      return { svg: parts.join(''), type: 'hbar' };
+    }
+
+    // ---- Pixel Donut / Pie Chart (pie): ideal for vote shares & budget splits ----
+    if (rawType === 'pie') {
+      const vals = series[0].values.map(function (v) { return v !== null && v > 0 ? v : 0; });
+      const total = vals.reduce(function (a, b) { return a + b; }, 0);
+      if (total <= 0) throw new Error('Pie chart requires positive numeric values');
+      const W = 680;
+      const padTop = title ? 44 : 20;
+      const legendRows = Math.min(labels.length, 10);
+      const H = Math.max(padTop + 216, padTop + legendRows * 26 + 32);
+      const cx = 148;
+      const cy = padTop + Math.round((H - padTop) / 2) - 4;
+      const rOut = 84;
+      const rIn = 44;
+      const parts = [];
+      parts.push('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="' + escHtml(title || 'pie chart') + '">');
+      parts.push('<rect x="0.5" y="0.5" width="' + (W - 1) + '" height="' + (H - 1) + '" fill="#0d1116" stroke="#2c3745" stroke-width="1"/>');
+      if (title) {
+        parts.push('<text x="16" y="26" fill="#e6edea" font-family="' + monoFont + '" font-size="13.5" font-weight="700">' + escHtml(truncLabel(title, 58)) + '</text>');
+      }
+      let angle = -Math.PI / 2;
+      for (let i = 0; i < labels.length; i++) {
+        const v = vals[i];
+        if (v <= 0) continue;
+        const frac = v / total;
+        const color = safeHexColor(customColors[i], CHART_PALETTE[i % CHART_PALETTE.length]);
+        if (frac >= 0.9999) {
+          parts.push('<circle cx="' + cx + '" cy="' + cy + '" r="' + rOut + '" fill="' + color + '" fill-opacity="0.92"/>');
+        } else {
+          const a2 = angle + frac * Math.PI * 2;
+          const x1 = cx + rOut * Math.cos(angle);
+          const y1 = cy + rOut * Math.sin(angle);
+          const x2 = cx + rOut * Math.cos(a2);
+          const y2 = cy + rOut * Math.sin(a2);
+          const largeArc = frac > 0.5 ? 1 : 0;
+          parts.push(
+            '<path d="M ' + cx + ' ' + cy + ' L ' + x1.toFixed(2) + ' ' + y1.toFixed(2) + ' A ' + rOut + ' ' + rOut + ' 0 ' + largeArc + ' 1 ' + x2.toFixed(2) + ' ' + y2.toFixed(2) + ' Z" fill="' + color + '" fill-opacity="0.92" stroke="#0d1116" stroke-width="2"/>'
+          );
+          angle = a2;
+        }
+      }
+      // Inner CRT cutout
+      parts.push('<circle cx="' + cx + '" cy="' + cy + '" r="' + rIn + '" fill="#0d1116" stroke="#2c3745" stroke-width="1"/>');
+      parts.push('<text x="' + cx + '" y="' + (cy + 4) + '" text-anchor="middle" fill="#cfe0d9" font-family="' + monoFont + '" font-size="12" font-weight="700">' + escHtml(fmtChartVal(total) + (unit ? (' ' + unit) : '')) + '</text>');
+
+      // Right-side aligned legend
+      const lx = 268;
+      const lyStart = padTop + Math.max(16, Math.round(((H - padTop) - legendRows * 26) / 2));
+      for (let i = 0; i < legendRows; i++) {
+        const v = vals[i];
+        const pct = ((v / total) * 100).toFixed(1) + '%';
+        const color = safeHexColor(customColors[i], CHART_PALETTE[i % CHART_PALETTE.length]);
+        const ly = lyStart + i * 26;
+        parts.push('<rect x="' + lx + '" y="' + (ly - 9) + '" width="10" height="10" fill="' + color + '" shape-rendering="crispEdges"/>');
+        parts.push('<text x="' + (lx + 16) + '" y="' + ly + '" fill="#dce5e1" font-family="' + monoFont + '" font-size="11.5" font-weight="600">' + escHtml(truncLabel(labels[i], 24)) + '</text>');
+        const detail = (unit === '%' ? (fmtChartVal(v) + '%') : (fmtChartVal(v) + (unit ? (' ' + unit) : '') + ' (' + pct + ')')) + (notes[i] ? (' · ' + truncLabel(notes[i], 12)) : '');
+        parts.push('<text x="' + (W - 18) + '" y="' + ly + '" text-anchor="end" fill="#9fb5ad" font-family="' + monoFont + '" font-size="11">' + escHtml(detail) + '</text>');
+      }
+      parts.push('</svg>');
+      return { svg: parts.join(''), type: 'pie' };
+    }
+
     const showLegend = series.length > 1 || (series.length === 1 && !!series[0].name);
 
     let dataMin = Math.min.apply(null, allNums);
@@ -960,7 +1119,6 @@
     const plotW = W - padLeft - padRight;
     const plotH = 196;
     const H = padTop + plotH + padBottom;
-    const monoFont = 'ui-monospace, Consolas, monospace';
 
     const yToPx = function (val) {
       return padTop + plotH - ((val - yMin) / ySpan) * plotH;
@@ -1189,10 +1347,18 @@
     return lines.join('\n');
   }
 
+  const LEADING_VERIFIED_RE = /^\s*\[(?:VERIFIED|GOAL_MET)\]\s*/;
+
+  function stripLeadingVerified(text, opts) {
+    if (opts && opts.preserveVerified) return text;
+    return String(text || '').replace(LEADING_VERIFIED_RE, '');
+  }
+
   function renderInto(targetEl, markdownText, opts) {
     if (!targetEl) return;
     const md = getMd();
-    const rawHtml = md.render(normalizeTableCodePipes(markdownText));
+    const cleanText = stripLeadingVerified(markdownText, opts);
+    const rawHtml = md.render(normalizeTableCodePipes(cleanText));
     const safeHtml = sanitizeHtml(rawHtml);
     targetEl.innerHTML = safeHtml;
     hydrateKatex(targetEl);
@@ -1201,9 +1367,10 @@
     }
   }
 
-  function renderMarkdown(markdownText) {
+  function renderMarkdown(markdownText, opts) {
     const md = getMd();
-    return sanitizeHtml(md.render(normalizeTableCodePipes(markdownText)));
+    const cleanText = stripLeadingVerified(markdownText, opts);
+    return sanitizeHtml(md.render(normalizeTableCodePipes(cleanText)));
   }
 
   // Attach table sort readiness and render offline diagrams/charts on completed messages.
@@ -1220,8 +1387,8 @@
   }
 
   // ---- Block-level splitter for stable block-frozen streaming ----
-  function splitStableBlocks(rawText) {
-    const text = normalizeTableCodePipes(String(rawText || '').replace(/\r\n/g, '\n'));
+  function splitStableBlocks(rawText, opts) {
+    const text = stripLeadingVerified(normalizeTableCodePipes(String(rawText || '').replace(/\r\n/g, '\n')), opts);
     if (!text) return { frozen: [], tail: '' };
     const lines = text.split('\n');
     const md = getMd();

@@ -158,6 +158,7 @@ class _MockEngineServer:
         self.resume_mid_content.set()
         self.mid_content_sent = threading.Event()
         self.emit_tool_call_once = False
+        self.parallel_tool_calls_once: Optional[List[Dict[str, Any]]] = None
         self.ui_snapshot_calls = 0
         self.live_session_calls = 0
         self.in_flight_chat = 0
@@ -304,7 +305,12 @@ class _MockEngineServer:
                         ct_text = outer.next_content
                         should_pause = outer.pause_after_think.is_set()
                         cur_msgs = body.get("messages") or []
-                        do_tool_call = outer.emit_tool_call_once and (
+                        do_parallel_tools = outer.parallel_tool_calls_once if (
+                            outer.parallel_tool_calls_once and (not cur_msgs or cur_msgs[-1].get("role") != "tool")
+                        ) else None
+                        if do_parallel_tools:
+                            outer.parallel_tool_calls_once = None
+                        do_tool_call = (not do_parallel_tools) and outer.emit_tool_call_once and (
                             not cur_msgs or cur_msgs[-1].get("role") != "tool"
                         )
                         if do_tool_call:
@@ -320,6 +326,22 @@ class _MockEngineServer:
                         def emit(obj: Dict[str, Any]) -> None:
                             self.wfile.write(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
                             self.wfile.flush()
+
+                        if do_parallel_tools:
+                            emit({"choices": [{"delta": {"reasoning_content": "Fetching 3 sources in parallel.\n"}}]})
+                            emit(
+                                {
+                                    "choices": [
+                                        {
+                                            "delta": {"tool_calls": do_parallel_tools},
+                                            "finish_reason": "tool_calls",
+                                        }
+                                    ]
+                                }
+                            )
+                            self.wfile.write(b"data: [DONE]\n\n")
+                            self.wfile.flush()
+                            return
 
                         if do_tool_call:
                             emit({"choices": [{"delta": {"reasoning_content": "Need live ROCm docs.\n"}}]})
@@ -1986,15 +2008,18 @@ class TestStudioPlaywrightUI(unittest.TestCase):
                     # ANSWER NOW & ABORT hide again once Studio stream finishes!
                     self.assertTrue(page.locator("#btn-force-think").is_hidden())
                     self.assertTrue(page.locator("#btn-abort-engine").is_hidden())
-                    # Footer shows concise tok/s (+ thinking) and puts token breakdown in title tooltip.
+                    # Footer shows concise tok/s + total time (+ think/tool breakdown) and puts token breakdown in title tooltip.
                     footer_el = page.locator(".msg-footer").first
                     self.assertIn("295 tok/s", footer_el.inner_text())
+                    self.assertIn("total", footer_el.inner_text())
                     self.assertNotIn("Prompt", footer_el.inner_text())
                     footer_tip = footer_el.get_attribute("title") or ""
                     self.assertIn("Prompt 1240", footer_tip)
-                    self.assertIn("Think 148", footer_tip)
+                    # Round 1 tool-call reasoning (6 est tok) + Round 2 reasoning (148 tok) = 154 total think tokens!
+                    self.assertIn("Think 154", footer_tip)
                     self.assertIn("Answer 162", footer_tip)
                     self.assertIn("Cache Hit 1100", footer_tip)
+                    self.assertIn("Total ", footer_tip)
                     # Verify ↓ LATEST appears ONLY when scrolled up, and clicking it resumes & hides it.
                     can_scroll = page.evaluate("() => { const s = document.getElementById('chat-scroll'); return s.scrollHeight > s.clientHeight + 80; }")
                     if can_scroll:
@@ -2017,21 +2042,24 @@ class TestStudioPlaywrightUI(unittest.TestCase):
                     )
                     self.assertTrue(blk1_survived, "Frozen block #1 DOM node was destroyed/replaced during streaming!")
 
-                    # Stage M1.2 / M4: Verify .think-row -> .tool-row -> .msg-bubble ordering!
+                    # Stage M1.2 / M4: Verify .think-row -> .tool-row -> .ans-acts-bar -> .msg-bubble ordering!
                     think_outside = page.evaluate(
                         """() => {
                             const trow = document.querySelector('.think-row');
                             const toolRow = document.querySelector('.tool-row');
+                            const ansActs = document.querySelector('.ans-acts-bar');
                             const bubble = document.querySelector('.msg-bubble');
-                            if (!trow || !toolRow || !bubble) return false;
+                            if (!trow || !toolRow || !ansActs || !bubble) return false;
                             return !bubble.contains(trow)
                                 && !bubble.contains(toolRow)
+                                && !bubble.contains(ansActs)
                                 && trow.parentElement === bubble.parentElement
                                 && trow.nextElementSibling === toolRow
-                                && toolRow.nextElementSibling === bubble;
+                                && toolRow.nextElementSibling === ansActs
+                                && ansActs.nextElementSibling === bubble;
                         }"""
                     )
-                    self.assertTrue(think_outside, "Expected .think-row -> .tool-row -> .msg-bubble sibling order!")
+                    self.assertTrue(think_outside, "Expected .think-row -> .tool-row -> .ans-acts-bar -> .msg-bubble sibling order!")
                     # Completed turn auto-collapses tool group to one summary chip; clicking opens full item.
                     self.assertEqual(page.locator(".tool-group-box").count(), 0)
                     self.assertIn("WEB · 1 call", page.locator(".tool-summary-chip").inner_text())
@@ -2073,10 +2101,10 @@ class TestStudioPlaywrightUI(unittest.TestCase):
                     # Clicking [LOAD] proxies safely via /api/image-proxy (blob: URL, ZERO external requests!).
                     page.locator(".img-load-btn").click()
                     page.wait_for_selector("img[src^='blob:']", timeout=5000)
-                    # Verify WEB SEARCH modal opens cleanly & shows READY without leaking secret key!
+                    # Verify STUDIO SETTINGS modal opens cleanly & shows READY without leaking secret key!
                     page.locator("#btn-mcp-modal").click()
                     page.wait_for_selector("#mcp-modal:not([hidden])")
-                    self.assertEqual(page.locator("#mcp-modal .lightbox-hd span").inner_text().strip(), "WEB SEARCH")
+                    self.assertEqual(page.locator("#mcp-modal .lightbox-hd span").inner_text().strip(), "STUDIO SETTINGS")
                     self.assertEqual(page.locator('label[for="mcp-tinyfish-key"]').inner_text().strip(), "TinyFish API key")
                     self.assertIn("Images in results", page.locator("#mcp-modal").inner_text())
                     self.assertTrue(page.locator("#mcp-modal-note").is_hidden())
@@ -2150,8 +2178,14 @@ class TestStudioPlaywrightUI(unittest.TestCase):
                     self.assertEqual(user_copy.count(), 1)
                     self.assertEqual(think_chip_copy.count(), 1)
                     self.assertEqual(asst_copy.count(), 1)
+                    self.assertEqual(user_copy.inner_text().strip(), "[COPY]")
+                    self.assertEqual(asst_copy.inner_text().strip(), "[COPY]")
+                    composer_top_before = page.evaluate("() => document.getElementById('composer-input').getBoundingClientRect().top")
                     user_copy.click()
                     page.wait_for_function("() => document.querySelector('button.js-user-copy').textContent === '[COPIED]'")
+                    self.assertEqual(page.locator("#status-msg").inner_text().strip(), "")
+                    composer_top_after = page.evaluate("() => document.getElementById('composer-input').getBoundingClientRect().top")
+                    self.assertEqual(composer_top_before, composer_top_after)
                     think_chip_copy.click()
                     page.wait_for_function("() => document.querySelector('.think-chip-bar button.js-think-copy').textContent === '[COPIED]'")
                     asst_copy.click()
@@ -2439,6 +2473,15 @@ class TestStudioPlaywrightUI(unittest.TestCase):
                     page.locator('.tool-group-hd button[data-action="expand-tools"]').click()
                     self.assertEqual(page.locator(".tool-group-body .tool-item-wrap").count(), 4)
                     self.assertIn("[- 3]", page.locator('.tool-group-hd button[data-action="expand-tools"]').inner_text())
+                    page.locator('.tool-group-hd button[data-action="expand-tools"]').click()
+                    self.assertEqual(page.locator(".tool-group-body .tool-item-wrap").count(), 3)
+
+                    # Verify mouse-wheel scroll UP on the 3-item tool group reveals all 4 calls in a scrollable viewport without clicking [+ ALL]!
+                    page.evaluate(
+                        "() => document.querySelector('.tool-group-body').dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true, cancelable: true }))"
+                    )
+                    self.assertEqual(page.locator(".tool-group-body.wheel-scroll .tool-item-wrap").count(), 4)
+                    # Collapse back with [- 3] so rest of test sees clean collapsed state.
                     page.locator('.tool-group-hd button[data-action="expand-tools"]').click()
                     self.assertEqual(page.locator(".tool-group-body .tool-item-wrap").count(), 3)
 
@@ -2829,6 +2872,181 @@ class TestStudioPlaywrightUI(unittest.TestCase):
         csp_console = [c for c in console_errors if "content security policy" in c.lower() or "refused to" in c.lower()]
         self.assertEqual(csp_console, [], f"Unexpected CSP console errors: {csp_console}")
         self.assertTrue(out_shot.is_file())
+
+    def test_png_export_diagrams_charts_and_tables(self) -> None:
+        from playwright.sync_api import sync_playwright
+
+        png_md = (
+            "### High-DPI Export Check\n\n"
+            "```chart\n"
+            '{"type":"hbar","title":"Mandatsverteilung ÖVP 2025","unit":"%","labels":["SPÖ – Liste Winter","FPÖ","Team VP"],"values":[66.48,25.93,7.59],"notes":["20 Mandate","7 Mandate","2 Mandate"]}\n'
+            "```\n\n"
+            "```mermaid\n"
+            "flowchart LR\n"
+            "  A[Prompt Input] --> B[KV Prefix Cache]\n"
+            "  B --> C[High-DPI PNG Export]\n"
+            "```\n\n"
+            "```chart\n"
+            "{not valid json}\n"
+            "```\n\n"
+            "```mermaid\n"
+            "flowchart @@@ broken\n"
+            "```\n\n"
+            "| Mode | Notes | Budget | Status |\n"
+            "| :--- | :--- | ---: | :--- |\n"
+            "| HIGH | Long wrapped description to verify pure Canvas 2D word wrapping without clipping across columns. | 16384 | KEPT<br>fast |\n"
+            "| LOW | Short note | 768 | OK |\n"
+            "| NONE | Zero thinking budget cap | 1 | INSTANT |\n"
+        )
+
+        def _parse_png(path: Path) -> Tuple[int, int, bytes]:
+            raw = path.read_bytes()
+            self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n", f"Invalid PNG magic header for {path}")
+            self.assertGreater(len(raw), 3000, f"PNG unexpectedly tiny ({len(raw)} bytes) for {path}")
+            ihdr_len = struct.unpack(">I", raw[8:12])[0]
+            self.assertEqual(raw[12:16], b"IHDR")
+            w, h = struct.unpack(">II", raw[16:24])
+            # Confirm image has non-uniform pixel content (not a solid blank rectangle).
+            pos = 8 + 4 + 4 + ihdr_len + 4
+            idat = bytearray()
+            while pos + 8 <= len(raw):
+                clen = struct.unpack(">I", raw[pos : pos + 4])[0]
+                ctype = raw[pos + 4 : pos + 8]
+                cdata = raw[pos + 8 : pos + 8 + clen]
+                if ctype == b"IDAT":
+                    idat.extend(cdata)
+                elif ctype == b"IEND":
+                    break
+                pos += 12 + clen
+            decoded = zlib.decompress(bytes(idat))
+            self.assertGreater(len(set(decoded[: min(len(decoded), 200000)])), 4, f"PNG appears blank: {path}")
+            return w, h, raw
+
+        ext_reqs: List[str] = []
+        page_errors: List[str] = []
+        console_errors: List[str] = []
+        csp_violations: List[str] = []
+
+        with _MockEngineServer() as eng, tempfile.TemporaryDirectory() as td:
+            eng.next_reasoning = "Preparing chart, diagram, and table."
+            eng.next_content = png_md
+            srv = create_server(host="127.0.0.1", port=0, engine_url=eng.url, db_path=Path(td) / "png_export.db")
+            port = int(srv.server_address[1])
+            base = f"http://127.0.0.1:{port}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                _, chat = _http_json(f"{base}/api/chats", method="POST", payload={"title": "PNG Export"})
+                cid = chat["id"]
+                with sync_playwright() as p:
+                    browser = _launch_chromium(p)
+                    ctx = browser.new_context(viewport={"width": 1440, "height": 960}, accept_downloads=True)
+                    page = ctx.new_page()
+                    page.route(
+                        "**/*",
+                        lambda r: r.continue_()
+                        if (r.request.url.startswith(base) or r.request.url.startswith("data:") or r.request.url.startswith("blob:"))
+                        else (ext_reqs.append(r.request.url), r.abort()),
+                    )
+                    page.on("pageerror", lambda err: page_errors.append(str(err)))
+                    page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                    page.add_init_script(
+                        "window.__cspViolations = []; document.addEventListener('securitypolicyviolation', e => window.__cspViolations.push(e.violatedDirective + ':' + e.blockedURI));"
+                    )
+                    page.goto(base, wait_until="networkidle")
+                    page.locator(f'.chat-card[data-chat-id="{cid}"]').click()
+                    page.locator("#composer-input").fill("Generate chart, mermaid, and table")
+                    page.locator("#btn-send").click()
+                    page.wait_for_selector("#btn-send:not([hidden])", timeout=10000)
+                    page.wait_for_selector('.diagram-card.chart-card[data-chart-state="ready"] svg', timeout=10000)
+                    page.wait_for_selector('.diagram-card.mermaid-card[data-mermaid-state="ready"] svg', timeout=10000)
+                    page.wait_for_selector('.diagram-card.chart-card[data-chart-state="error"]', timeout=10000)
+                    page.wait_for_selector('.diagram-card.mermaid-card[data-mermaid-state="error"]', timeout=10000)
+                    page.wait_for_selector('.table-card[data-table-final="1"]', timeout=10000)
+
+                    chart_card = page.locator('.chart-card[data-chart-state="ready"]').first
+                    mmd_card = page.locator('.mermaid-card[data-mermaid-state="ready"]').first
+                    chart_err = page.locator('.chart-card[data-chart-state="error"]').first
+                    mmd_err = page.locator('.mermaid-card[data-mermaid-state="error"]').first
+                    tbl_card = page.locator('.table-card[data-table-final="1"]').first
+
+                    # Valid cards show enabled [PNG]; syntax-error cards hide & disable [PNG].
+                    self.assertTrue(chart_card.locator("button[data-png-diagram]").is_visible())
+                    self.assertTrue(chart_card.locator("button[data-png-diagram]").is_enabled())
+                    self.assertTrue(mmd_card.locator("button[data-png-diagram]").is_visible())
+                    self.assertTrue(mmd_card.locator("button[data-png-diagram]").is_enabled())
+                    self.assertTrue(chart_err.locator("button[data-png-diagram]").is_hidden())
+                    self.assertTrue(chart_err.locator("button[data-png-diagram]").is_disabled())
+                    self.assertTrue(mmd_err.locator("button[data-png-diagram]").is_hidden())
+                    self.assertTrue(mmd_err.locator("button[data-png-diagram]").is_disabled())
+                    self.assertTrue(tbl_card.locator("button[data-png-table]").is_visible())
+                    self.assertTrue(tbl_card.locator("button[data-png-table]").is_enabled())
+
+                    # 1. Chart [PNG] download
+                    with page.expect_download(timeout=10000) as dl_info:
+                        chart_card.locator("button[data-png-diagram]").click()
+                    dl_chart = dl_info.value
+                    self.assertRegex(dl_chart.suggested_filename, r"^megaslot-chart-mandatsverteilung-ovp-2025\.png$")
+                    chart_path = Path(td) / dl_chart.suggested_filename
+                    dl_chart.save_as(str(chart_path))
+                    cw, ch, _ = _parse_png(chart_path)
+                    self.assertGreaterEqual(cw, 1200)
+                    self.assertLessEqual(max(cw, ch), 4096)
+                    page.wait_for_function(
+                        "() => document.querySelector('.chart-card[data-chart-state=\"ready\"] button[data-png-diagram]').textContent === '[SAVED]'"
+                    )
+
+                    # 2. Mermaid [PNG] download (in visual mode AND while switched to CODE mode!)
+                    with page.expect_download(timeout=10000) as dl_info:
+                        mmd_card.locator("button[data-png-diagram]").click()
+                    dl_mmd = dl_info.value
+                    self.assertRegex(dl_mmd.suggested_filename, r"^megaslot-diagram-.+\.png$")
+                    mmd_path = Path(td) / dl_mmd.suggested_filename
+                    dl_mmd.save_as(str(mmd_path))
+                    mw, mh, _ = _parse_png(mmd_path)
+                    self.assertGreaterEqual(mw, 1200)
+                    self.assertLessEqual(max(mw, mh), 4096)
+                    page.wait_for_function(
+                        "() => document.querySelector('.mermaid-card[data-mermaid-state=\"ready\"] button[data-png-diagram]').textContent === '[SAVED]'"
+                    )
+
+                    mmd_card.locator('button[data-diagram-mode="code"]').click()
+                    self.assertTrue(mmd_card.locator(".diagram-preview").is_hidden())
+                    with page.expect_download(timeout=10000) as dl_info:
+                        mmd_card.locator("button[data-png-diagram]").click()
+                    dl_mmd_code = dl_info.value
+                    mmd_code_path = Path(td) / ("code-" + dl_mmd_code.suggested_filename)
+                    dl_mmd_code.save_as(str(mmd_code_path))
+                    mcw, mch, _ = _parse_png(mmd_code_path)
+                    self.assertGreaterEqual(mcw, 1200)
+                    self.assertLessEqual(max(mcw, mch), 4096)
+
+                    # 3. Table [PNG] download (pure Canvas 2D at 3x DPI)
+                    with page.expect_download(timeout=10000) as dl_info:
+                        tbl_card.locator("button[data-png-table]").click()
+                    dl_tbl = dl_info.value
+                    self.assertRegex(dl_tbl.suggested_filename, r"^megaslot-table-.+\.png$")
+                    tbl_path = Path(td) / dl_tbl.suggested_filename
+                    dl_tbl.save_as(str(tbl_path))
+                    tw, th_px, _ = _parse_png(tbl_path)
+                    self.assertGreaterEqual(tw, 600)
+                    self.assertGreater(th_px, 150)
+                    page.wait_for_function(
+                        "() => document.querySelector('.table-card button[data-png-table]').textContent === '[SAVED]'"
+                    )
+
+                    csp_violations.extend(page.evaluate("() => window.__cspViolations || []"))
+                    browser.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.studio_state.db.close()
+                th.join(timeout=3.0)
+
+        self.assertEqual(ext_reqs, [], f"Unexpected external network requests: {ext_reqs}")
+        self.assertEqual(page_errors, [], f"Unexpected page errors: {page_errors}")
+        self.assertEqual(csp_violations, [], f"Unexpected CSP violations: {csp_violations}")
+        self.assertEqual(console_errors, [], f"Unexpected console errors: {console_errors}")
 
 
 class TestEffortBranchRollbackAndContext(unittest.TestCase):
@@ -3276,7 +3494,7 @@ class TestEffortBranchRollbackAndContext(unittest.TestCase):
                     page.screenshot(path=str(out_dir / "studio_mcp_date_location.png"), full_page=False)
                     page.keyboard.press("Escape")
 
-                    # Send a turn, hover user header to show [REWIND] [BRANCH] [COPY], arm REWIND!
+                    # Send a turn, hover user header to show [REWIND] + [COPY] only (no [BRANCH]), arm REWIND!
                     eng.next_reasoning = "Short check.\n"
                     eng.next_content = "First answer."
                     page.locator("#composer-input").fill("Original prompt")
@@ -3287,9 +3505,8 @@ class TestEffortBranchRollbackAndContext(unittest.TestCase):
                     user_block = page.locator("article.msg-block").first
                     user_block.hover()
                     rewind_btn = user_block.locator("button.js-msg-rewind")
-                    branch_btn = user_block.locator("button.js-msg-branch")
                     self.assertFalse(rewind_btn.is_hidden())
-                    self.assertFalse(branch_btn.is_hidden())
+                    self.assertEqual(user_block.locator("button.js-msg-branch").count(), 0)
                     rewind_btn.click()
                     page.wait_for_function("() => document.querySelector('button.js-msg-rewind').textContent.includes('REWIND 2 MSGS?')")
                     page.screenshot(path=str(out_shot), full_page=False)
@@ -3302,11 +3519,13 @@ class TestEffortBranchRollbackAndContext(unittest.TestCase):
                     page.reload(wait_until="networkidle")
                     self.assertIn("Original prompt", page.locator("#composer-input").input_value())
 
-                    # Send again and click [BRANCH] on assistant message -> opens '(branch)' chat cleanly!
+                    # Send again and click [FORK] on assistant message (no [REWIND] on assistant) -> opens '(branch)' chat cleanly!
                     page.locator("#btn-send").click()
                     page.wait_for_selector("#btn-send:not([hidden])", timeout=5000)
                     asst_block = page.locator("article.msg-block").nth(1)
                     asst_block.hover()
+                    self.assertEqual(asst_block.locator("button.js-msg-rewind").count(), 0)
+                    self.assertEqual(asst_block.locator("button.js-msg-branch").inner_text().strip(), "[FORK]")
                     asst_block.locator("button.js-msg-branch").click()
                     page.wait_for_function("() => document.getElementById('active-chat-title').textContent.includes('(branch)')")
                     self.assertEqual(ext_reqs, [])
@@ -3791,6 +4010,1734 @@ class TestMemoryBankAndProjects(unittest.TestCase):
                 srv.server_close()
                 srv.studio_state.db.close()
                 th.join(timeout=3.0)
+
+
+class TestThinkLeakGuardAndMultiRoundTiming(unittest.TestCase):
+    def test_think_tag_splitter_chunk_boundaries_and_markdown_safety(self) -> None:
+        from studio.megaslot_studio import _ThinkTagSplitter
+
+        # 1. Split [THINK]...[/THINK] across arbitrary chunk boundaries
+        sp = _ThinkTagSplitter()
+        th, ct = [], []
+        for piece in ["[T", "HI", "NK]", "internal ", "thought", "[/TH", "INK]", "Final [link](https://example.com)!"]:
+            for k, v in sp.feed(piece):
+                if k == "think":
+                    th.append(v)
+                elif k == "content":
+                    ct.append(v)
+        for k, v in sp.feed("", finalize=True):
+            if k == "think":
+                th.append(v)
+            elif k == "content":
+                ct.append(v)
+        self.assertEqual("".join(th), "internal thought")
+        self.assertEqual("".join(ct), "Final [link](https://example.com)!")
+
+        # 2. Stray [/THINK] on effort=none stripped cleanly
+        sp2 = _ThinkTagSplitter()
+        ct2 = [v for k, v in sp2.feed("[/THINK]Der Ball kostet 0,05 EUR.", finalize=True) if k == "content"]
+        self.assertEqual("".join(ct2), "Der Ball kostet 0,05 EUR.")
+        self.assertTrue(sp2.stripped_stray_close)
+
+    def test_sse_routes_leaked_think_and_computes_accurate_multi_round_timings(self) -> None:
+        from unittest import mock
+
+        with _MockEngineServer() as eng, tempfile.TemporaryDirectory() as td:
+            hub = McpHub(enabled=True, config_path=Path(td) / "mcp.json")
+            srv = create_server(
+                host="127.0.0.1",
+                port=0,
+                engine_url=eng.url,
+                db_path=Path(td) / "timing.db",
+                mcp_hub=hub,
+            )
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                _, created = _http_json(f"{base}/api/chats", method="POST", payload={"title": "Timing Test", "web_mode": "auto"})
+                cid = created["id"]
+
+                # Round 1: emits tool call + reasoning. Round 2: emits leaked [THINK]...[/THINK] inside delta.content!
+                eng.emit_tool_call_once = True
+                eng.next_reasoning = "Round 1 planning.\n"
+                eng.next_content = "[THINK]Round 2 leaked verification.[/THINK]Thomas Winter ist Bürgermeister."
+
+                def _slow_tool(tc_name: str, args: Dict[str, Any], web_mode: str = "auto") -> Dict[str, Any]:
+                    time.sleep(0.25)
+                    return {
+                        "ok": True,
+                        "provider": "builtin",
+                        "provider_label": "DuckDuckGo",
+                        "tool": tc_name,
+                        "content": '{"results":[{"title":"Eggendorf","url":"https://eggendorf.at","snippet":"Thomas Winter"}]}',
+                        "urls": ["https://eggendorf.at"],
+                        "results": [{"title": "Eggendorf"}],
+                    }
+
+                with mock.patch.object(hub, "execute_tool", side_effect=_slow_tool):
+                    evts = _post_sse(
+                        f"{base}/api/chats/{cid}/messages",
+                        {"content": "Wer ist Bürgermeister?", "effort": "high", "web_mode": "auto"},
+                    )
+
+                done_evt = next(d for e, d in evts if e == "done")
+                msg = done_evt["message"]
+                # Leaked [THINK] must NEVER appear in answer content; routed cleanly into reasoning_content!
+                self.assertEqual(msg["content"], "Thomas Winter ist Bürgermeister.")
+                self.assertIn("Round 1 planning.", msg["reasoning_content"])
+                self.assertIn("Round 2 leaked verification.", msg["reasoning_content"])
+                self.assertNotIn("[THINK]", msg["content"])
+                self.assertNotIn("[/THINK]", msg["content"])
+
+                # Timings: total_ms covers full Prompt->Answer (>= tool_ms >= 200ms); think_ms excludes tool sleep!
+                self.assertGreaterEqual(float(msg["tool_ms"]), 200.0)
+                self.assertGreaterEqual(float(msg["total_ms"]), float(msg["tool_ms"]))
+                self.assertLess(float(msg["think_ms"]), 200.0)
+                self.assertGreater(float(msg["tool_records"][0]["duration_ms"]), 200.0)
+
+                # Branching preserves total_ms and tool_ms verbatim.
+                st_b, br = _http_json(f"{base}/api/chats/{cid}/branch", method="POST", payload={"message_id": msg["id"]})
+                self.assertEqual(st_b, 201)
+                b_asst = br["chat"]["messages"][-1]
+                self.assertEqual(b_asst["total_ms"], msg["total_ms"])
+                self.assertEqual(b_asst["tool_ms"], msg["tool_ms"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.studio_state.db.close()
+                th.join(timeout=3.0)
+
+    def test_parallel_tool_execution_speedup_order_and_rich_chart_svg(self) -> None:
+        from unittest import mock
+
+        with _MockEngineServer() as eng, tempfile.TemporaryDirectory() as td:
+            hub = McpHub(enabled=True, config_path=Path(td) / "mcp.json")
+            srv = create_server(
+                host="127.0.0.1",
+                port=0,
+                engine_url=eng.url,
+                db_path=Path(td) / "parallel.db",
+                mcp_hub=hub,
+            )
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                _, created = _http_json(f"{base}/api/chats", method="POST", payload={"title": "Parallel Test", "web_mode": "auto"})
+                cid = created["id"]
+
+                eng.parallel_tool_calls_once = [
+                    {"index": 0, "id": "call_p0", "type": "function", "function": {"name": "web_search", "arguments": '{"query": "Eggendorf Wahl 2025"}'}},
+                    {"index": 1, "id": "call_p1", "type": "function", "function": {"name": "web_search", "arguments": '{"query": "Eggendorf Mandate SPÖ FPÖ"}'}},
+                    {"index": 2, "id": "call_p2", "type": "function", "function": {"name": "web_search", "arguments": '{"query": "Eggendorf ÖVP Ergebnis"}'}},
+                ]
+                eng.next_reasoning = "Combining parallel results.\n"
+                eng.next_content = (
+                    "Ergebnis:\n\n"
+                    '```chart\n{"type":"hbar","title":"Gemeinderatswahl Eggendorf 2025","unit":"%","labels":["SPÖ – Liste BGM. Thomas Winter","FPÖ","Team VP Eggendorf"],"values":["66,48","25,93","7,59"],"notes":["20 Mandate","7 Mandate","2 Mandate"]}\n```\n\n'
+                    '```chart\n{"type":"pie","title":"Mandatsverteilung","unit":"Sitze","labels":["SPÖ","FPÖ","ÖVP"],"values":[20,7,2]}\n```\n'
+                )
+
+                def _slow_parallel(tc_name: str, args: Dict[str, Any], web_mode: str = "auto") -> Dict[str, Any]:
+                    time.sleep(0.22)
+                    q = args.get("query", "")
+                    return {
+                        "ok": True,
+                        "provider": "builtin",
+                        "provider_label": "DuckDuckGo",
+                        "tool": tc_name,
+                        "content": json.dumps({"results": [{"title": q, "url": "https://eggendorf.at"}]}),
+                        "urls": ["https://eggendorf.at"],
+                        "results": [{"title": q}],
+                    }
+
+                t0 = time.monotonic()
+                with mock.patch.object(hub, "execute_tool", side_effect=_slow_parallel):
+                    evts = _post_sse(
+                        f"{base}/api/chats/{cid}/messages",
+                        {"content": "Wie ging die Wahl in Eggendorf aus?", "effort": "low", "web_mode": "auto"},
+                    )
+                wall_s = time.monotonic() - t0
+                done_evt = next(d for e, d in evts if e == "done")
+                msg = done_evt["message"]
+
+                # 1. Upstream payload explicitly enables parallel_tool_calls AND includes rich chart hint!
+                first_req = eng.chat_requests[0][1]
+                self.assertTrue(first_req.get("parallel_tool_calls"))
+                sys_msg = next(m["content"] for m in first_req["messages"] if m["role"] == "system")
+                self.assertIn("```chart", sys_msg)
+                self.assertIn("parallel tool_calls", sys_msg)
+
+                # 2. All 3 tools executed in parallel (< 0.58s vs >= 0.66s serial) & preserved deterministic order!
+                self.assertLess(wall_s, 0.58, f"Expected parallel execution < 0.58s, got {wall_s:.2f}s")
+                self.assertLess(float(msg["tool_ms"]), 520.0, f"Expected wall-clock batch tool_ms < 520ms, got {msg['tool_ms']}")
+                self.assertEqual([r["id"] for r in msg["tool_records"]], ["call_p0", "call_p1", "call_p2"])
+                second_req_tool_ids = [m["tool_call_id"] for m in eng.chat_requests[1][1]["messages"] if m["role"] == "tool"]
+                self.assertEqual(second_req_tool_ids, ["call_p0", "call_p1", "call_p2"])
+
+                # 3. Verify both hbar (German decimal comma + notes) and pie SVG render cleanly in browser!
+                from playwright.sync_api import sync_playwright
+
+                with sync_playwright() as p:
+                    browser = None
+                    for ch in ("msedge", "chrome", None):
+                        try:
+                            browser = p.chromium.launch(headless=True, channel=ch) if ch else p.chromium.launch(headless=True)
+                            break
+                        except Exception:
+                            continue
+                    assert browser is not None
+                    page = browser.new_page(viewport={"width": 1440, "height": 900})
+                    page_errs = []
+                    page.on("pageerror", lambda e: page_errs.append(str(e)))
+                    page.goto(base, wait_until="networkidle")
+                    page.wait_for_selector(".chart-card[data-chart-state='ready']", timeout=8000)
+                    self.assertEqual(page.locator(".chart-card[data-chart-state='ready']").count(), 2)
+                    svgs_text = page.locator(".chart-card .diagram-preview").all_inner_texts()
+                    joined = "\n".join(svgs_text)
+                    self.assertIn("Gemeinderatswahl Eggendorf 2025", joined)
+                    self.assertIn("66.5 % · 20 Mandate", joined)
+                    self.assertIn("Mandatsverteilung", joined)
+                    self.assertIn("29 Sitze", joined)
+                    self.assertEqual(page_errs, [])
+                    browser.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.studio_state.db.close()
+                th.join(timeout=3.0)
+
+
+class TestSearchTitlerRedactionAndSystemPrompt(unittest.TestCase):
+    def test_redaction_leak_closure_add_update_branch_migration_and_german(self) -> None:
+        from studio.memory_bank import redact_secrets
+
+        self.assertNotIn("geheim99", redact_secrets("Passwort: geheim99"))
+        self.assertNotIn("superpass42", redact_secrets("Kennwort=superpass42"))
+        self.assertIn("[REDACTED]", redact_secrets("Passwort: geheim99"))
+        self.assertIn("[REDACTED]", redact_secrets("Kennwort=superpass42"))
+
+        secret_a = "sk-proj-LEAKTESTAAA111122223333"
+        secret_b = "ghp_LEAKTESTBBB1111222233334444"
+        secret_de = "Passwort: MegaGeheimPassword99"
+        secret_kw = "Kennwort=UltraSecretKennwort88"
+        secret_leg = "sk-proj-LEGACYROW9999888877776666"
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "leak.db"
+            db = StudioDB(db_path)
+            try:
+                c = db.create_chat(title="New Chat")
+                # 1. add_message redacts FTS + vocab + heuristic title.
+                m1 = db.add_message(
+                    c["id"],
+                    "user",
+                    f"Config {secret_a} and {secret_de} and {secret_kw}",
+                    auto_title_first_user=True,
+                )
+                c_after = db.get_chat(c["id"], include_messages=False)
+                assert c_after is not None
+                self.assertEqual(c_after["title_source"], "heuristic")
+                self.assertNotIn(secret_a, c_after["title"])
+                self.assertNotIn("MegaGeheimPassword99", c_after["title"])
+                self.assertNotIn("UltraSecretKennwort88", c_after["title"])
+
+                # 2. update_message redacts FTS + vocab.
+                db.update_message(m1["id"], content=f"Updated {secret_b} and {secret_de}")
+                # 3. branch_chat MUST redact copied FTS rows!
+                br = db.branch_chat(c["id"], m1["id"])
+                # Also branch after an assistant message containing a secret.
+                m2 = db.add_message(c["id"], "assistant", f"Echo {secret_a} {secret_kw}")
+                br2 = db.branch_chat(c["id"], m2["id"])
+                self.assertEqual(br["chat"]["title_source"], "heuristic")
+                self.assertEqual(br2["chat"]["title_source"], "heuristic")
+
+                vocab = db.get_vocab_index()
+                vocab.rebuild_sync(db)
+                snap = vocab.snapshot
+                assert snap is not None
+                for bad in (
+                    "leaktestaaa111122223333",
+                    "leaktestbbb1111222233334444",
+                    "megageheimpassword99",
+                    "ultrasecretkennwort88",
+                ):
+                    self.assertNotIn(bad, snap.terms)
+
+                conn = db._get_conn()
+                all_fts = "\n".join(
+                    f"{r[0]} {r[1]}"
+                    for r in conn.execute("SELECT content, reasoning_content FROM messages_fts").fetchall()
+                )
+                for bad_raw in (secret_a, secret_b, "MegaGeheimPassword99", "UltraSecretKennwort88"):
+                    self.assertNotIn(bad_raw, all_fts)
+                    self.assertEqual(db.list_chats(q=bad_raw), [])
+
+                # Same-title update_chat MUST NOT flip title_source to 'user'!
+                db.update_chat(c["id"], title=c_after["title"])
+                self.assertEqual(db.get_chat(c["id"], include_messages=False)["title_source"], "heuristic")
+                # Different-title update_chat flips to 'user'.
+                db.update_chat(c["id"], title="My Manual Name")
+                self.assertEqual(db.get_chat(c["id"], include_messages=False)["title_source"], "user")
+                # Rollback at seq=1 preserves 'user' title, resets 'heuristic' title.
+                c_heur = db.create_chat(title="New Chat")
+                mh1 = db.add_message(c_heur["id"], "user", "First heuristic prompt text", auto_title_first_user=True)
+                self.assertNotEqual(db.get_chat(c_heur["id"], include_messages=False)["title"], "New Chat")
+                pv = db.preview_rollback(c_heur["id"], mh1["id"])
+                db.rollback_chat(c_heur["id"], mh1["id"], expected_plan=pv["plan"])
+                self.assertEqual(db.get_chat(c_heur["id"], include_messages=False)["title"], "New Chat")
+                self.assertEqual(db.get_chat(c_heur["id"], include_messages=False)["title_source"], "heuristic")
+
+                pv2 = db.preview_rollback(c["id"], m1["id"])
+                db.rollback_chat(c["id"], m1["id"], expected_plan=pv2["plan"])
+                self.assertEqual(db.get_chat(c["id"], include_messages=False)["title"], "My Manual Name")
+                self.assertEqual(db.get_chat(c["id"], include_messages=False)["title_source"], "user")
+            finally:
+                db.close()
+
+            # 4. Legacy DB migration (user_version < 2, old triggers, unredacted FTS + title + heuristic title).
+            import sqlite3
+            leg_path = Path(td) / "legacy_v1.db"
+            raw_conn = sqlite3.connect(str(leg_path))
+            raw_conn.executescript(
+                f"""
+                PRAGMA user_version = 0;
+                CREATE TABLE chats (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL, header_effort TEXT NOT NULL DEFAULT 'high',
+                    current_effort TEXT NOT NULL DEFAULT 'high', temperature REAL NOT NULL DEFAULT 0.6,
+                    system_prompt TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0,
+                    archived INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE messages (
+                    id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, parent_id TEXT, seq INTEGER NOT NULL,
+                    role TEXT NOT NULL, content TEXT NOT NULL, reasoning_content TEXT NOT NULL DEFAULT '',
+                    effort_used TEXT NOT NULL DEFAULT '', think_tokens INTEGER NOT NULL DEFAULT 0,
+                    answer_tokens INTEGER NOT NULL DEFAULT 0, think_ms REAL NOT NULL DEFAULT 0,
+                    decode_tps REAL NOT NULL DEFAULT 0, prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL
+                );
+                CREATE VIRTUAL TABLE messages_fts USING fts5(content, reasoning_content, chat_id UNINDEXED, message_id UNINDEXED);
+                CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+                    INSERT INTO messages_fts(content, reasoning_content, chat_id, message_id)
+                    VALUES (new.content, new.reasoning_content, new.chat_id, new.id);
+                END;
+                CREATE TRIGGER messages_au AFTER UPDATE OF content, reasoning_content, chat_id ON messages BEGIN
+                    DELETE FROM messages_fts WHERE message_id = old.id;
+                    INSERT INTO messages_fts(content, reasoning_content, chat_id, message_id)
+                    VALUES (new.content, new.reasoning_content, new.chat_id, new.id);
+                END;
+                INSERT INTO chats (id, title, created_at, updated_at) VALUES
+                    ('c_sec', 'Key {secret_leg}', 100.0, 100.0),
+                    ('c_old_heur', 'How to tune KV cache prefix reuse for speed', 100.0, 100.0),
+                    ('c_custom', 'Custom Named Thread', 100.0, 100.0);
+                INSERT INTO messages (id, chat_id, seq, role, content, created_at) VALUES
+                    ('m_sec', 'c_sec', 1, 'user', 'Here is {secret_leg} and {secret_de}', 100.0),
+                    ('m_heur', 'c_old_heur', 1, 'user', 'How to tune KV cache prefix reuse for speed', 100.0),
+                    ('m_custom', 'c_custom', 1, 'user', 'Hello world message', 100.0);
+                """
+            )
+            raw_conn.commit()
+            raw_conn.close()
+
+            migrated = StudioDB(leg_path)
+            try:
+                mc = migrated._get_conn()
+                self.assertEqual(mc.execute("PRAGMA user_version").fetchone()[0], 2)
+                trigs = {r[0] for r in mc.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()}
+                self.assertNotIn("messages_ai", trigs)
+                self.assertNotIn("messages_au", trigs)
+                self.assertIn("messages_ad", trigs)
+                fts_rows = mc.execute("SELECT content FROM messages_fts WHERE message_id='m_sec'").fetchall()
+                self.assertEqual(len(fts_rows), 1)
+                self.assertNotIn(secret_leg, fts_rows[0][0])
+                self.assertNotIn("MegaGeheimPassword99", fts_rows[0][0])
+                self.assertNotIn(secret_leg, migrated.get_chat("c_sec", include_messages=False)["title"])
+                self.assertEqual(migrated.get_chat("c_old_heur", include_messages=False)["title_source"], "heuristic")
+                self.assertEqual(migrated.get_chat("c_custom", include_messages=False)["title_source"], "user")
+                self.assertEqual(migrated.list_chats(q=secret_leg), [])
+            finally:
+                migrated.close()
+
+    def test_search_quality_40_queries_scope_isolation_and_10k_benchmark(self) -> None:
+        from studio.search import search_chats
+
+        with tempfile.TemporaryDirectory() as td:
+            db = StudioDB(Path(td) / "search_q.db")
+            try:
+                p_alpha = db.create_project("AlphaProj")
+                p_beta = db.create_project("BetaProj")
+
+                topics = [
+                    ("c_bw", p_alpha["id"], "RX 7900 XTX Speicherbandbreite", "Die Speicherbandbreite der RX 7900 XTX erreicht 960 GB/s beim KV-Cache Lesen mit DDR5 via NEFON_KV_LAYOUT_99."),
+                    ("c_park", p_alpha["id"], "SessionParking Architektur", "Beim SessionParking wird Turn 1 sauber geparkt bevor der Titler als Guest laeuft."),
+                    ("c_reset", p_alpha["id"], "Passwort zurücksetzen Ablauf", "Zum Zurücksetzen der Konfiguration nutzen wir einen atomaren Rollback-Plan mit Prüfsummen."),
+                    ("c_crash", p_alpha["id"], "Engine Crash Recovery", "Nach einem unerwarteten Crash startet die Recovery-Routine und bereinigt building epochs."),
+                    ("c_comp", p_alpha["id"], "Zero-Loss Kompaktierung", "Die Kompaktierung fasst alte Runden zusammen und behaelt den verlustfreien Turn-Log Hash."),
+                    ("c_sql", p_alpha["id"], "SQLite WAL Migration", "SQLite Schema Migration mit PRAGMA user_version und fts5vocab Indizierung."),
+                    ("c_tls", p_alpha["id"], "SSRF DNS Rebinding Schutz", "Der Image Proxy blockiert private IP Adressen und DNS Rebinding Angriffe."),
+                    ("c_mtp", p_beta["id"], "FastMTP Akzeptanzrate", "FastMTP steigert den Durchsatz bei Code-Refactoring deutlich mit K=3 Spekulation."),
+                    ("c_audio", None, "TrueNAS Audio Aufbewahrung", "Audio-Aufnahmen werden 24 Stunden behalten und danach automatisch geloescht."),
+                    ("c_graph", None, "Mermaid und Chart Renderer", "Diagramme und Balkendiagramme werden offline als SVG ohne CDN gerendert."),
+                    ("c_taint", p_alpha["id"], "Taint Laundering Sperre", "Webquellen erhalten taint=4 und duerfen niemals automatisch zu Tier A befoerdert werden."),
+                    ("c_branch", p_alpha["id"], "Chat Branching mit Epochen", "Beim Verzweigen eines Chats werden Epochen bis zum Schnittpunkt byte-genau kopiert."),
+                ]
+                cids: Dict[str, str] = {}
+                for key, pid, title, body in topics:
+                    ch = db.create_chat(title=title, project_id=pid)
+                    cids[key] = ch["id"]
+                    db.add_message(ch["id"], "user", f"Frage zu {title}")
+                    db.add_message(ch["id"], "assistant", body)
+
+                # Add a branch copy of c_park to verify branch_copies deduplication!
+                park_msgs = db.get_chat(cids["c_park"], include_messages=True)["messages"]
+                db.branch_chat(cids["c_park"], park_msgs[-1]["id"])
+                # Add a related chat sharing rare symbol NEFON_KV_LAYOUT_99 (present in top hit).
+                c_rel = db.create_chat(title="Paging Notes", project_id=p_alpha["id"])
+                db.add_message(c_rel["id"], "assistant", "Referenz auf NEFON_KV_LAYOUT_99 ohne weitere Treffer.")
+                # Add active + rejected memory hits in AlphaProj.
+                db.create_memory(
+                    project_id=p_alpha["id"],
+                    bank="project_l3",
+                    entity_key="speicherbandbreite-xtx",
+                    title="RX7900 Speicherbandbreite Limit",
+                    content="Die gemessene Speicherbandbreite liegt bei 960 GB/s.",
+                    source_chat_id=cids["c_bw"],
+                    source_message_id=db.get_chat(cids["c_bw"], include_messages=True)["messages"][0]["id"],
+                    status="active",
+                    tier="A",
+                )
+                db.create_memory(
+                    project_id=p_alpha["id"],
+                    bank="project_l3",
+                    entity_key="proposed-hidden",
+                    title="Proposed Speicherbandbreite",
+                    content="Sollte nicht in Suche auftauchen Speicherbandbreite.",
+                    status="proposed",
+                    tier="C",
+                )
+
+                vocab = db.get_vocab_index()
+                vocab.rebuild_sync(db)
+
+                # 40 DE/EN queries covering exact, umlauts, compounds, typos, 1 wrong word, concept groups.
+                queries = [
+                    ("Speicherbandbreite", "c_bw"),
+                    ("speicher", "c_bw"),
+                    ("Bandbriete", "c_bw"),
+                    ("speicherbandbrete ddr5", "c_bw"),
+                    ("rx7900 xtx kv cache", "c_bw"),
+                    ("speicherbandbreite unicornword", "c_bw"),
+                    ("parking", "c_park"),
+                    ("SessionParking", "c_park"),
+                    ("sessionparkng guest", "c_park"),
+                    ("titler geparkt", "c_park"),
+                    ("parking falschwort", "c_park"),
+                    ("zuruecksetzen", "c_reset"),
+                    ("zurücksetzen", "c_reset"),
+                    ("zurüksetzen", "c_reset"),
+                    ("zurucksetzen", "c_reset"),
+                    ("rollback konfiguration", "c_reset"),
+                    ("pruefsummen rollback", "c_reset"),
+                    ("absturz", "c_crash"),
+                    ("crash recovery", "c_crash"),
+                    ("abgestuerzt epoch", "c_crash"),
+                    ("recovry building", "c_crash"),
+                    ("Kompaktierung", "c_comp"),
+                    ("compaction", "c_comp"),
+                    ("kompakteirung hash", "c_comp"),
+                    ("verlustfrei runden", "c_comp"),
+                    ("sqlite migration", "c_sql"),
+                    ("fts5vocab user_version", "c_sql"),
+                    ("migraton schema", "c_sql"),
+                    ("ssrf rebinding", "c_tls"),
+                    ("proxy ip adressen", "c_tls"),
+                    ("fastmtp", "c_mtp"),
+                    ("durchsatz refactoring", "c_mtp"),
+                    ("spekulation akzeptanzrate", "c_mtp"),
+                    ("truenas audio", "c_audio"),
+                    ("aufbewahrung 24 stunden", "c_audio"),
+                    ("mermaid svg", "c_graph"),
+                    ("balkendiagramme offline", "c_graph"),
+                    ("taint laundering", "c_taint"),
+                    ("webquellen befoerdert", "c_taint"),
+                    ("verzweigen epochen", "c_branch"),
+                ]
+                self.assertEqual(len(queries), 40)
+                top3_hits = 0
+                for q_text, expected_key in queries:
+                    sr = search_chats(db, q_text, scope="all", limit=10)
+                    top3_ids = [r["chat_id"] for r in sr["results"][:3]]
+                    if cids[expected_key] in top3_ids:
+                        top3_hits += 1
+                acc = top3_hits / float(len(queries))
+                self.assertGreaterEqual(acc, 0.90, f"Top-3 accuracy {top3_hits}/40 ({acc:.1%}) < 90%")
+
+                # Verify branch dedup (+1 branch), memory hit filter, and related chat!
+                sr_park = search_chats(db, "SessionParking", scope=p_alpha["id"])
+                self.assertEqual(sr_park["results"][0]["chat_id"], cids["c_park"])
+                self.assertGreaterEqual(sr_park["results"][0]["branch_copies"], 1)
+
+                sr_bw = search_chats(db, "Speicherbandbreite", scope=p_alpha["id"])
+                mem_titles = [m["title"] for m in sr_bw["memories"]]
+                self.assertIn("RX7900 Speicherbandbreite Limit", mem_titles)
+                self.assertNotIn("Proposed Speicherbandbreite", mem_titles)
+                self.assertTrue(any(r["chat_id"] == c_rel["id"] for r in sr_bw["related"]))
+
+                # Verify strict scope isolation (Beta chat never shows in Alpha or Free; Free never shows in Alpha).
+                sr_alpha = search_chats(db, "FastMTP", scope=p_alpha["id"])
+                self.assertEqual(sr_alpha["results"], [])
+                self.assertGreater(sr_alpha["scope_counts"]["all"], 0)
+                self.assertEqual(sr_alpha["scope_counts"]["project"], 0)
+                sr_free = search_chats(db, "TrueNAS Audio", scope="free")
+                self.assertEqual(len(sr_free["results"]), 1)
+                self.assertEqual(sr_free["results"][0]["chat_id"], cids["c_audio"])
+                self.assertEqual(search_chats(db, "TrueNAS Audio", scope=p_alpha["id"])["results"], [])
+            finally:
+                db.close()
+
+        # 10,000-message full search latency benchmark (p50 < 25 ms)!
+        with tempfile.TemporaryDirectory() as td:
+            bdb = StudioDB(Path(td) / "bench_10k.db")
+            try:
+                conn = bdb._get_conn()
+                now = time.time()
+                vocab_words = [
+                    "cache", "prefix", "kernel", "hip", "cuda", "rocm", "kv", "quant",
+                    "sqlite", "migration", "index", "search", "latency", "throughput",
+                    "bandbreite", "speicher", "kompaktierung", "epoche", "rollback",
+                    "verzweigung", "sicherheit", "redaktion", "docker", "truenas",
+                    "audio", "transkript", "modell", "kontext", "fenster", "budget",
+                    "fehler", "absturz", "recovery", "timeout", "prioritaet", "thread",
+                ]
+                conn.execute("BEGIN IMMEDIATE")
+                chat_ids = []
+                for i in range(250):
+                    cid = f"bench_c_{i:04d}"
+                    chat_ids.append(cid)
+                    conn.execute(
+                        "INSERT INTO chats (id, title, title_source, created_at, updated_at) VALUES (?, ?, 'heuristic', ?, ?)",
+                        (cid, f"Benchmark Chat {i} {vocab_words[i % len(vocab_words)]}", now - i * 3600, now - i * 600),
+                    )
+                for m_idx in range(10_000):
+                    cid = chat_ids[m_idx % len(chat_ids)]
+                    mid = f"bench_m_{m_idx:05d}"
+                    w1 = vocab_words[m_idx % len(vocab_words)]
+                    w2 = vocab_words[(m_idx * 7 + 3) % len(vocab_words)]
+                    w3 = f"sym{m_idx % 500:03d}"
+                    extra = " SessionParking Speicherbandbreite zurücksetzen" if m_idx % 250 == 17 else ""
+                    txt = f"Message {m_idx} discussing {w1} and {w2} with identifier {w3}.{extra}"
+                    role = "user" if m_idx % 2 == 0 else "assistant"
+                    conn.execute(
+                        "INSERT INTO messages (id, chat_id, origin_message_id, seq, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (mid, cid, mid, (m_idx // 250) + 1, role, txt, now - m_idx),
+                    )
+                    conn.execute(
+                        "INSERT INTO messages_fts (content, reasoning_content, chat_id, message_id) VALUES (?, '', ?, ?)",
+                        (txt, cid, mid),
+                    )
+                conn.execute("COMMIT")
+                bdb._bump_fts_version()
+                bdb.get_vocab_index().rebuild_sync(bdb)
+
+                bench_queries = [
+                    "bandbriete",
+                    "zuruecksetzen",
+                    "parking",
+                    "sqlite migration",
+                    "kompaktierung speicher",
+                    "absturz recovery",
+                    "rocm throughput",
+                    "sym042 bandbreite",
+                ]
+                latencies_ms: List[float] = []
+                for _ in range(3):
+                    for bq in bench_queries:
+                        t0 = time.perf_counter()
+                        res = search_chats(bdb, bq, scope="all", limit=30)
+                        latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                        self.assertGreater(len(res["results"]), 0)
+                latencies_ms.sort()
+                p50 = latencies_ms[len(latencies_ms) // 2]
+                p95 = latencies_ms[int(len(latencies_ms) * 0.95) - 1]
+                print(f"\n[10K Search Benchmark] n={len(latencies_ms)} p50={p50:.2f}ms p95={p95:.2f}ms max={latencies_ms[-1]:.2f}ms", flush=True)
+                self.assertLess(p50, 25.0, f"10K search p50={p50:.2f}ms exceeded 25ms target")
+            finally:
+                bdb.close()
+
+    def test_auto_titler_headers_body_cancel_rename_503_timeout_and_idle(self) -> None:
+        from studio.titler import ChatTitler, TITLER_CLIENT_NAME, clean_generated_title
+
+        self.assertEqual(clean_generated_title('  **"RX 7900 KV Cache Tuning."**  '), "RX 7900 KV Cache Tuning")
+        self.assertEqual(clean_generated_title("KV Cache Optimierung fuer AMD", finish_reason="length"), "KV Cache Optimierung fuer")
+        self.assertIsNone(clean_generated_title("Singleword"))
+        self.assertIsNone(clean_generated_title("word " * 10))
+        self.assertIsNone(clean_generated_title("A" * 75 + " valid"))
+        self.assertNotIn("sk-proj-AAAABBBBCCCCDDDDEEEE", clean_generated_title("Key sk-proj-AAAABBBBCCCCDDDDEEEE leak") or "")
+
+        captured: List[Tuple[Dict[str, str], Dict[str, Any]]] = []
+        mode = {"status": 200, "delay": 0.0, "reply": "RX 7900 KV Cache Tuning"}
+        req_started = threading.Event()
+
+        class _TitleMockHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                ln = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(ln)
+                parsed = json.loads(raw.decode("utf-8"))
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                captured.append((hdrs, parsed))
+                req_started.set()
+                if mode["delay"] > 0:
+                    time.sleep(mode["delay"])
+                if mode["status"] != 200:
+                    try:
+                        self.send_response(mode["status"])
+                        self.end_headers()
+                    except Exception:
+                        pass
+                    return
+                body = json.dumps({
+                    "choices": [{"finish_reason": "stop", "message": {"content": mode["reply"]}}]
+                }).encode("utf-8")
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except Exception:
+                    pass
+
+        mock_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TitleMockHandler)
+        m_th = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        m_th.start()
+        mock_url = f"http://127.0.0.1:{mock_srv.server_address[1]}"
+
+        with tempfile.TemporaryDirectory() as td:
+            db = StudioDB(Path(td) / "titler.db")
+            try:
+                # 1. Exact headers, body, updated_at preserved, title_event emitted!
+                c1 = db.create_chat(title="New Chat")
+                db.add_message(c1["id"], "user", "Wie verbessere ich den KV Cache auf der RX 7900 XTX?", auto_title_first_user=True)
+                db.add_message(c1["id"], "assistant", "Nutze Prefix-Caching und stabile Systemprompts.")
+                orig_upd = db.get_chat(c1["id"], include_messages=False)["updated_at"]
+                titler = ChatTitler(db, mock_url, is_idle_fn=lambda: True, is_compacting_fn=lambda: False, timeout_s=1.0, idle_wait_s=0.3)
+                try:
+                    self.assertTrue(titler.schedule(c1["id"]))
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and titler.last_title_event() is None:
+                        time.sleep(0.02)
+                    c1_after = db.get_chat(c1["id"], include_messages=False)
+                    self.assertEqual(c1_after["title"], "RX 7900 KV Cache Tuning")
+                    self.assertEqual(c1_after["title_source"], "llm")
+                    self.assertEqual(c1_after["updated_at"], orig_upd)
+                    self.assertEqual(titler.last_title_event()["chat_id"], c1["id"])
+
+                    hdrs, payload = captured[0]
+                    self.assertEqual(hdrs.get("x-megaslot-priority"), "background")
+                    self.assertEqual(hdrs.get("x-megaslot-effort-switch"), "exact")
+                    self.assertEqual(hdrs.get("x-megaslot-client"), TITLER_CLIENT_NAME)
+                    self.assertIsNone(hdrs.get("x-megaslot-session"))
+                    self.assertEqual(payload["stream"], False)
+                    self.assertEqual(payload["temperature"], 0.1)
+                    self.assertEqual(payload["reasoning_effort"], "low")
+                    self.assertEqual(payload["thinking_budget"], 64)
+                    self.assertEqual(payload["max_tokens"], 128)
+                    self.assertNotIn("tools", payload)
+                    self.assertEqual(len(payload["messages"]), 1)
+                    self.assertEqual(payload["messages"][0]["role"], "user")
+                    prompt_str = payload["messages"][0]["content"]
+                    self.assertIn("<message>", prompt_str)
+                    self.assertIn("<reply>", prompt_str)
+                    self.assertNotIn("User:", prompt_str)
+                    self.assertNotIn("Assistant:", prompt_str)
+
+                    # 2. Manual rename during generation wins!
+                    c2 = db.create_chat(title="New Chat")
+                    db.add_message(c2["id"], "user", "Second topic question", auto_title_first_user=True)
+                    db.add_message(c2["id"], "assistant", "Second topic answer")
+                    mode["delay"] = 0.25
+                    mode["reply"] = "Should Not Overwrite Title"
+                    req_started.clear()
+                    titler.schedule(c2["id"])
+                    self.assertTrue(req_started.wait(timeout=2.0))
+                    db.update_chat(c2["id"], title="User Kept Title")
+                    time.sleep(0.4)
+                    c2_after = db.get_chat(c2["id"], include_messages=False)
+                    self.assertEqual(c2_after["title"], "User Kept Title")
+                    self.assertEqual(c2_after["title_source"], "user")
+
+                    # 3. Cancel in-flight request cleanly on Turn 2.
+                    c3 = db.create_chat(title="New Chat")
+                    db.add_message(c3["id"], "user", "Third topic question", auto_title_first_user=True)
+                    db.add_message(c3["id"], "assistant", "Third topic answer")
+                    mode["delay"] = 0.5
+                    mode["reply"] = "Cancelled Auto Title"
+                    req_started.clear()
+                    titler.schedule(c3["id"])
+                    self.assertTrue(req_started.wait(timeout=2.0))
+                    titler.cancel(c3["id"])
+                    time.sleep(0.6)
+                    self.assertEqual(db.get_chat(c3["id"], include_messages=False)["title_source"], "heuristic")
+
+                    # 4. 503 and timeout keep heuristic title.
+                    c4 = db.create_chat(title="New Chat")
+                    db.add_message(c4["id"], "user", "Fourth topic question", auto_title_first_user=True)
+                    db.add_message(c4["id"], "assistant", "Fourth topic answer")
+                    prev_cnt = len(captured)
+                    mode["delay"] = 0.0
+                    mode["status"] = 503
+                    titler.schedule(c4["id"])
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and len(captured) <= prev_cnt:
+                        time.sleep(0.02)
+                    time.sleep(0.1)
+                    self.assertEqual(db.get_chat(c4["id"], include_messages=False)["title_source"], "heuristic")
+
+                    mode["status"] = 200
+                    mode["delay"] = 1.5
+                    prev_cnt = len(captured)
+                    c5 = db.create_chat(title="New Chat")
+                    db.add_message(c5["id"], "user", "Fifth topic question", auto_title_first_user=True)
+                    db.add_message(c5["id"], "assistant", "Fifth topic answer")
+                    titler.schedule(c5["id"])
+                    time.sleep(1.3)
+                    self.assertEqual(db.get_chat(c5["id"], include_messages=False)["title_source"], "heuristic")
+                finally:
+                    titler.stop()
+
+                # 5. Idle guard & compaction guard -> zero requests sent!
+                busy_titler = ChatTitler(db, mock_url, is_idle_fn=lambda: False, is_compacting_fn=lambda: False, idle_wait_s=0.15)
+                cmp_titler = ChatTitler(db, mock_url, is_idle_fn=lambda: True, is_compacting_fn=lambda: True, idle_wait_s=0.15)
+                try:
+                    c6 = db.create_chat(title="New Chat")
+                    db.add_message(c6["id"], "user", "Sixth busy check", auto_title_first_user=True)
+                    db.add_message(c6["id"], "assistant", "Sixth busy answer")
+                    before = len(captured)
+                    busy_titler.schedule(c6["id"])
+                    cmp_titler.schedule(c6["id"])
+                    time.sleep(0.35)
+                    self.assertEqual(len(captured), before)
+                finally:
+                    busy_titler.stop()
+                    cmp_titler.stop()
+            finally:
+                db.close()
+                mock_srv.shutdown()
+                mock_srv.server_close()
+
+    def test_system_prompt_byte_identity_and_verified_strip(self) -> None:
+        import inspect
+        from studio.system_prompt import BASE_PROMPT, RECALL_PROMPT, WEB_PROMPT, build_system_content
+
+        # Signature takes NO effort argument for KV-prefix safety!
+        sig = inspect.signature(build_system_content)
+        self.assertNotIn("effort", sig.parameters)
+
+        outputs = set()
+        for eff in ("none", "low", "high", "max", "persist"):
+            _ = resolve_effort_params("high", eff)
+            out = build_system_content(
+                context_header="Current date: 2026-12-23 (Europe/Vienna).",
+                include_web=True,
+                include_recall=True,
+                user_prompt="Keep answers concise.",
+            )
+            outputs.add(out)
+        self.assertEqual(len(outputs), 1)
+        full = next(iter(outputs))
+        for blk in (BASE_PROMPT, WEB_PROMPT, RECALL_PROMPT, full):
+            self.assertNotIn("█", blk)
+            self.assertNotIn("[THINK]", blk)
+            self.assertNotIn("[/THINK]", blk)
+            self.assertNotIn("<think>", blk)
+        self.assertIn("```chart", full)
+        self.assertIn("parallel tool_calls", full)
+        self.assertIn("Current date:", full)
+
+        # Verify [VERIFIED] / [GOAL_MET] stripped ONLY when tool_records is empty!
+        with _MockEngineServer() as eng, tempfile.TemporaryDirectory() as td:
+            hub = McpHub(enabled=True, config_path=Path(td) / "mcp.json")
+            srv = create_server(host="127.0.0.1", port=0, engine_url=eng.url, db_path=Path(td) / "ver.db", mcp_hub=hub)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                _, created = _http_json(f"{base}/api/chats", method="POST", payload={"title": "VerifyStrip"})
+                cid = created["id"]
+                eng.next_reasoning = "Done."
+                eng.next_content = "[VERIFIED] Final clean answer."
+                evts1 = _post_sse(f"{base}/api/chats/{cid}/messages", {"content": "Check 1", "effort": "high"})
+                m1 = next(d for e, d in evts1 if e == "done")["message"]
+                self.assertEqual(m1["content"], "Final clean answer.")
+
+                eng.next_content = "[GOAL_MET]\nSecond clean answer."
+                evts2 = _post_sse(f"{base}/api/chats/{cid}/messages", {"content": "Check 2", "effort": "high"})
+                m2 = next(d for e, d in evts2 if e == "done")["message"]
+                self.assertEqual(m2["content"], "Second clean answer.")
+
+                # With tool_records non-empty, keep [VERIFIED] verbatim so replay grouping stays intact!
+                from unittest import mock
+                eng.parallel_tool_calls_once = [
+                    {"index": 0, "id": "call_v0", "type": "function", "function": {"name": "web_search", "arguments": '{"query": "test"}'}},
+                ]
+                eng.next_content = "[VERIFIED] Tool-backed answer."
+                with mock.patch.object(hub, "execute_tool", return_value={"ok": True, "provider": "builtin", "provider_label": "DDG", "tool": "web_search", "content": '{"results":[]}', "urls": [], "results": []}):
+                    evts3 = _post_sse(f"{base}/api/chats/{cid}/messages", {"content": "Check 3", "effort": "high", "web_mode": "auto"})
+                m3 = next(d for e, d in evts3 if e == "done")["message"]
+                self.assertEqual(m3["content"], "[VERIFIED] Tool-backed answer.")
+
+                # PATCH title_source rejected with 400.
+                st_ts, _ = _http_json(f"{base}/api/chats/{cid}", method="PATCH", payload={"title_source": "user"})
+                self.assertEqual(st_ts, 400)
+                # GET /api/search rejected (POST only so queries never enter log_message).
+                st_gs, _ = _http_json(f"{base}/api/search?q=secret", method="GET")
+                self.assertEqual(st_gs, 404)
+                st_ps, sr_ps = _http_json(f"{base}/api/search", method="POST", payload={"q": "clean answer", "scope": "all"})
+                self.assertEqual(st_ps, 200)
+                self.assertEqual(sr_ps["results"][0]["chat_id"], cid)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.studio_state.db.close()
+                th.join(timeout=3.0)
+
+    def test_playwright_ctrl_k_jump_3line_card_safe_del_title_event_and_ooo_search(self) -> None:
+        from playwright.sync_api import sync_playwright
+
+        with _MockEngineServer() as eng, tempfile.TemporaryDirectory() as td:
+            srv = create_server(host="127.0.0.1", port=0, engine_url=eng.url, db_path=Path(td) / "pw_ux.db")
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            db = srv.studio_state.db
+            try:
+                long_title = "KV-Cache Speicherbandbreite auf der RX 7900 XTX deutlich verbessern und stabil messen"
+                c_long = db.create_chat(title=long_title)
+                for i in range(18):
+                    db.add_message(c_long["id"], "user", f"Filler prompt {i}")
+                    db.add_message(c_long["id"], "assistant", f"Filler reply {i} " + ("text " * 25))
+                target_msg = db.add_message(
+                    c_long["id"],
+                    "assistant",
+                    "Hidden needle QuantumFlamingo42 with <img src=x onerror=window.__xss=1> check",
+                    reasoning_content="Reasoning contains SecretThinkNeedle99 inside think block.",
+                )
+                for i in range(12):
+                    db.add_message(c_long["id"], "user", f"After prompt {i}")
+                    db.add_message(c_long["id"], "assistant", f"After reply {i} " + ("more " * 25))
+
+                c_other = db.create_chat(title="Other Short Chat")
+                db.add_message(c_other["id"], "user", "Other content alpha")
+                db.add_message(c_other["id"], "assistant", "Other reply beta")
+                db.get_vocab_index().rebuild_sync(db)
+
+                with sync_playwright() as p:
+                    browser = None
+                    for ch in ("msedge", "chrome", None):
+                        try:
+                            browser = p.chromium.launch(headless=True, channel=ch) if ch else p.chromium.launch(headless=True)
+                            break
+                        except Exception:
+                            continue
+                    assert browser is not None
+                    page = browser.new_page(viewport={"width": 1440, "height": 900})
+                    page_errs: List[str] = []
+                    page.on("pageerror", lambda e: page_errs.append(str(e)))
+                    page.goto(base, wait_until="networkidle")
+                    page.wait_for_selector(f'.chat-card[data-chat-id="{c_long["id"]}"]')
+
+                    # 1. 3-line card title at 288px rail width + footer PIN/DEL/⋯ visible.
+                    rail_w = page.locator("#history-rail").evaluate("el => el.getBoundingClientRect().width")
+                    self.assertAlmostEqual(rail_w, 288.0, delta=4.0)
+                    title_info = page.locator(f'.chat-card[data-chat-id="{c_long["id"]}"] .chat-card-title').evaluate(
+                        "el => ({ clamp: getComputedStyle(el).webkitLineClamp, h: el.getBoundingClientRect().height, lh: parseFloat(getComputedStyle(el).lineHeight) })"
+                    )
+                    self.assertEqual(title_info["clamp"], "3")
+                    self.assertGreater(title_info["h"], title_info["lh"] * 1.8)
+                    self.assertTrue(page.locator(f'.chat-card[data-chat-id="{c_long["id"]}"] .chat-card-foot button[data-action="pin"]').is_visible())
+                    self.assertTrue(page.locator(f'.chat-card[data-chat-id="{c_long["id"]}"] .chat-card-foot button[data-action="delete"]').is_visible())
+
+                    # 2. Safe delete: 400ms double-click does NOT delete; Esc disarms cleanly!
+                    del_btn = page.locator(f'.chat-card[data-chat-id="{c_other["id"]}"] button[data-action="delete"]')
+                    del_btn.dblclick(delay=50)
+                    page.wait_for_timeout(120)
+                    self.assertEqual(page.locator(f'.chat-card[data-chat-id="{c_other["id"]}"]').count(), 1)
+                    self.assertEqual(del_btn.inner_text().strip(), "SURE?")
+                    page.keyboard.press("Escape")
+                    page.wait_for_function(
+                        f"() => document.querySelector('.chat-card[data-chat-id=\"{c_other['id']}\"] button[data-action=\"delete\"]').textContent.trim() === 'DEL'"
+                    )
+
+                    # 3. title_event updates card WITHOUT clobbering active inline rename!
+                    page.locator(f'.chat-card[data-chat-id="{c_other["id"]}"] button[data-action="toggle-menu"]').click()
+                    self.assertTrue(page.locator(f'.chat-card[data-chat-id="{c_other["id"]}"] button[data-action="retitle"]').is_visible())
+                    page.locator(f'.chat-card[data-chat-id="{c_other["id"]}"] button[data-action="rename"]').click()
+                    inp = page.locator(f'.chat-card[data-chat-id="{c_other["id"]}"] .chat-rename-input')
+                    inp.wait_for(state="visible")
+                    inp.fill("Draft Typing Name")
+                    with srv.studio_state.titler._lock:
+                        srv.studio_state.titler._event_seq += 1
+                        srv.studio_state.titler._last_title_event = {
+                            "n": srv.studio_state.titler._event_seq,
+                            "chat_id": c_other["id"],
+                            "title": "Server Auto Title",
+                        }
+                    srv.studio_state._live_cache_ts = 0.0
+                    # Trigger live poll and verify active rename input keeps user's draft!
+                    page.wait_for_timeout(3300)
+                    self.assertEqual(inp.input_value(), "Draft Typing Name")
+                    page.keyboard.press("Escape")
+                    page.wait_for_function(
+                        f"() => !document.querySelector('.chat-card[data-chat-id=\"{c_other['id']}\"] .chat-rename-input')"
+                    )
+                    # Now send a new title_event while NOT renaming -> updates card DOM immediately!
+                    with srv.studio_state.titler._lock:
+                        srv.studio_state.titler._event_seq += 1
+                        srv.studio_state.titler._last_title_event = {
+                            "n": srv.studio_state.titler._event_seq,
+                            "chat_id": c_other["id"],
+                            "title": "Live Updated Card Title",
+                        }
+                    srv.studio_state._live_cache_ts = 0.0
+                    page.wait_for_function(
+                        f"() => document.querySelector('.chat-card[data-chat-id=\"{c_other['id']}\"] .chat-card-title').textContent.trim() === 'Live Updated Card Title'"
+                    )
+
+                    # 4. Ctrl+K expands collapsed rail -> searches -> Enter jumps & highlights + XSS neutralized!
+                    page.locator("#btn-toggle-rail").click()
+                    page.wait_for_function("() => document.getElementById('studio-main').classList.contains('rail-collapsed')")
+                    page.keyboard.press("Control+k")
+                    page.wait_for_function("() => !document.getElementById('studio-main').classList.contains('rail-collapsed') && document.activeElement.id === 'search-input'")
+                    page.keyboard.type("QuantumFlamingo42")
+                    page.wait_for_selector(".chat-snippet mark")
+                    self.assertIsNone(page.evaluate("() => window.__xss || null"))
+                    page.keyboard.press("Enter")
+                    page.wait_for_selector(f'article[data-msg-id="{target_msg["id"]}"]')
+                    # Target message should be scrolled into view and auto-scroll paused.
+                    page.wait_for_selector("#btn-autoscroll:not([hidden])")
+                    in_vp = page.locator(f'article[data-msg-id="{target_msg["id"]}"]').evaluate(
+                        "el => { const r = el.getBoundingClientRect(); return r.top < window.innerHeight && r.bottom > 0; }"
+                    )
+                    self.assertTrue(in_vp)
+
+                    # 5. Out-of-order /api/search response guard!
+                    page.evaluate("() => { window.__oooDelayDone = false; }")
+                    def _handle_search(route):
+                        data = json.loads(route.request.post_data or "{}")
+                        q_val = data.get("q", "")
+                        if q_val == "SLOW_OLD_QUERY":
+                            time.sleep(0.45)
+                            route.fulfill(
+                                status=200,
+                                content_type="application/json",
+                                body=json.dumps({
+                                    "took_ms": 1.0,
+                                    "scope_counts": {"all": 1, "project": 0, "free": 1},
+                                    "corrections": [],
+                                    "results": [{"kind": "chat", "chat_id": "stale_id", "title": "STALE_RESULT_SHOULD_NOT_WIN", "project_name": "", "updated_at": time.time(), "hits": [], "more_hits": 0, "branch_copies": 0}],
+                                    "memories": [],
+                                    "related": [],
+                                }),
+                            )
+                        else:
+                            route.continue_()
+
+                    page.route("**/api/search", _handle_search)
+                    s_inp = page.locator("#search-input")
+                    s_inp.fill("SLOW_OLD_QUERY")
+                    page.wait_for_timeout(190)
+                    s_inp.fill("QuantumFlamingo42")
+                    page.wait_for_timeout(650)
+                    chat_list_txt = page.locator("#chat-list").inner_text()
+                    self.assertNotIn("STALE_RESULT_SHOULD_NOT_WIN", chat_list_txt)
+                    self.assertIn("QuantumFlamingo42", chat_list_txt)
+                    page.unroute("**/api/search", _handle_search)
+
+                    # 6. Verify render.js strips leading [VERIFIED]/[GOAL_MET] unless preserveVerified is set!
+                    v_checks = page.evaluate("""() => ({
+                        mdV: window.MegaSlotRender.renderMarkdown('[VERIFIED] Clean text'),
+                        mdG: window.MegaSlotRender.renderMarkdown('[GOAL_MET] Goal text'),
+                        mdKeep: window.MegaSlotRender.renderMarkdown('[VERIFIED] Keep text', { preserveVerified: true }),
+                        sbV: window.MegaSlotRender.splitStableBlocks('[VERIFIED] Live line\\n\\nSecond').tail,
+                    })""")
+                    self.assertNotIn("[VERIFIED]", v_checks["mdV"])
+                    self.assertIn("Clean text", v_checks["mdV"])
+                    self.assertNotIn("[GOAL_MET]", v_checks["mdG"])
+                    self.assertIn("[VERIFIED]", v_checks["mdKeep"])
+                    self.assertNotIn("[VERIFIED]", v_checks["sbV"])
+
+                    self.assertEqual(page_errs, [])
+                    browser.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.studio_state.db.close()
+                th.join(timeout=3.0)
+
+    def test_titler_think_strip_loop_reject_xml_prompt_and_retitle_endpoint(self) -> None:
+        from studio.titler import _build_title_prompt, _select_title_excerpts, clean_generated_title
+
+        # Think-tag stripping, JSON-wrapper unwrapping & leading role prefix stripping.
+        self.assertEqual(
+            clean_generated_title("[THINK]draft reasoning[/THINK] KV Cache Tuning Tips"),
+            "KV Cache Tuning Tips",
+        )
+        self.assertEqual(
+            clean_generated_title('{"title": "Bürgermeister Eggendorf 2601"}'),
+            "Bürgermeister Eggendorf 2601",
+        )
+        self.assertIsNone(clean_generated_title('{"invalid": 123}'))
+        self.assertEqual(
+            clean_generated_title("leaked thought [/THINK] assistant: Title: ROCm Memory Limits."),
+            "ROCm Memory Limits",
+        )
+        self.assertEqual(
+            clean_generated_title("user: Election Results Austria 2024"),
+            "Election Results Austria 2024",
+        )
+        self.assertIsNone(clean_generated_title("[THINK] unclosed draft thought"))
+        self.assertIsNone(clean_generated_title("assistant: assistant: assistant: assistant: assistant: assistant"))
+        self.assertIsNone(clean_generated_title("foo bar foo bar foo"))
+        self.assertIsNone(clean_generated_title("test: test: test: summary"))
+
+        # XML prompt format without User:/Assistant: labels; skips empty <reply> after think stripping.
+        p_full = _build_title_prompt("Hello [THINK]secret[/THINK] world", "Reply [/THINK] Clean answer")
+        self.assertIn("<message>Hello   world</message>", p_full)
+        self.assertIn("<reply>Clean answer</reply>", p_full)
+        self.assertNotIn("User:", p_full)
+        self.assertNotIn("Assistant:", p_full)
+        self.assertNotIn("[THINK]", p_full)
+        self.assertNotIn("[/THINK]", p_full)
+
+        p_no_reply = _build_title_prompt("What is KV cache?", "[THINK] unclosed leak only")
+        self.assertIn("<message>What is KV cache?</message>", p_no_reply)
+        self.assertNotIn("<reply>", p_no_reply)
+        self.assertNotIn("User:", p_no_reply)
+        self.assertNotIn("Assistant:", p_no_reply)
+
+        # Fallback to next clean assistant message when first reply is unclosed [THINK].
+        fu, fa, has_a = _select_title_excerpts([
+            {"role": "user", "content": "Explain caching"},
+            {"role": "assistant", "content": "[THINK] leaked unclosed reasoning"},
+            {"role": "assistant", "content": "Caching avoids repeated prefill work."},
+        ])
+        self.assertEqual(fu, "Explain caching")
+        self.assertEqual(fa, "Caching avoids repeated prefill work.")
+        self.assertTrue(has_a)
+
+        # Multi-turn chat skips interim tool-checking preamble when substantive reply exists & avoids mid-word clipping.
+        fu_m, fa_m, has_am = _select_title_excerpts([
+            {"role": "user", "content": "wer ist der bürgermeister von 2601 eggendorf in österreich ?"},
+            {"role": "assistant", "content": "Ich prüfe das kurz: **2601 Eggendorf** ist ein Ortsteil. Ich verifiziere die aktuelle Angabe."},
+            {"role": "user", "content": "seit wann ist er bürgermeister ?"},
+            {"role": "assistant", "content": "Laut [offizieller Website](https://eggendorf-noe.at/buergermeister) ist **Thomas Winter** seit 15. Jänner 2022 Bürgermeister."},
+            {"role": "user", "content": "wie ging die letzte wahl aus ?"},
+            {"role": "assistant", "content": "Bei der Gemeinderatswahl 2025 gewann Liste BGM. Thomas Winter mit 66,48 %."},
+        ])
+        self.assertTrue(has_am)
+        self.assertIn("2601 eggendorf", fu_m)
+        self.assertIn("wie ging die letzte wahl aus", fu_m)
+        self.assertIn("Thomas Winter", fa_m)
+        self.assertNotIn("Ich prüfe das kurz", fa_m)
+        p_multi = _build_title_prompt(fu_m, fa_m)
+        self.assertNotIn("https://eggendorf-noe.at", p_multi)
+        self.assertNotIn("**", p_multi)
+        # Word-boundary clipping check: long string must not cut a trailing word in half.
+        long_reply = "word " * 55 + "UngebrochenesWortEnde"
+        p_clip = _build_title_prompt("Test question", long_reply)
+        reply_inner = p_clip.split("<reply>", 1)[1].split("</reply>", 1)[0]
+        self.assertLessEqual(len(reply_inner), 240)
+        self.assertTrue(reply_inner.endswith("word"))
+
+        # POST /api/chats/<id>/retitle + GET /api/chats/<id> schedules once per session.
+        with _MockEngineServer() as eng, tempfile.TemporaryDirectory() as td:
+            srv = create_server(host="127.0.0.1", port=0, engine_url=eng.url, db_path=Path(td) / "retitle.db")
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            db = srv.studio_state.db
+            try:
+                c_h = db.create_chat(title="New Chat")
+                db.add_message(c_h["id"], "user", "Historical question", auto_title_first_user=True)
+                db.add_message(c_h["id"], "assistant", "Historical reply")
+                c_m = db.create_chat(title="Manual Locked Title")
+                db.add_message(c_m["id"], "user", "Manual question")
+                db.add_message(c_m["id"], "assistant", "Manual reply")
+
+                from unittest import mock
+                with mock.patch.object(srv.studio_state.titler, "schedule", return_value=True) as sched_mock:
+                    st_g1, _ = _http_json(f"{base}/api/chats/{c_h['id']}", method="GET")
+                    st_g2, _ = _http_json(f"{base}/api/chats/{c_h['id']}", method="GET")
+                    self.assertEqual(st_g1, 200)
+                    self.assertEqual(st_g2, 200)
+                    self.assertEqual(sched_mock.call_count, 1)
+
+                    # Manual title locked unless force=true.
+                    st_l, r_l = _http_json(f"{base}/api/chats/{c_m['id']}/retitle", method="POST", payload={})
+                    self.assertEqual(st_l, 200)
+                    self.assertFalse(r_l["scheduled"])
+                    self.assertEqual(sched_mock.call_count, 1)
+
+                    # Heuristic retitle resets attempts & reschedules.
+                    st_rh, r_rh = _http_json(f"{base}/api/chats/{c_h['id']}/retitle", method="POST", payload={})
+                    self.assertEqual(st_rh, 202)
+                    self.assertTrue(r_rh["scheduled"])
+                    self.assertEqual(sched_mock.call_count, 2)
+
+                    # Force retitle unlocks manual chat & resets to heuristic.
+                    st_rf, r_rf = _http_json(f"{base}/api/chats/{c_m['id']}/retitle", method="POST", payload={"force": True})
+                    self.assertEqual(st_rf, 202)
+                    self.assertTrue(r_rf["scheduled"])
+                    self.assertEqual(db.get_chat(c_m["id"], include_messages=False)["title_source"], "heuristic")
+                    self.assertEqual(sched_mock.call_count, 3)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.studio_state.db.close()
+                th.join(timeout=3.0)
+
+    def test_global_system_prompt_settings_and_ui_controls(self) -> None:
+        from studio.system_prompt import BASE_PROMPT, build_system_content
+
+        # Lean BASE_PROMPT (< 310 est. tokens) with proactive chart + mermaid instructions.
+        est_tokens = max(1, (len(BASE_PROMPT) + 3) // 4)
+        self.assertLess(est_tokens, 310, f"BASE_PROMPT too long: ~{est_tokens} tokens")
+        self.assertIn("2 or more comparable numbers", BASE_PROMPT)
+        self.assertIn("```chart", BASE_PROMPT)
+        self.assertIn("```mermaid", BASE_PROMPT)
+        self.assertNotIn("[THINK]", BASE_PROMPT)
+        self.assertNotIn("<think>", BASE_PROMPT)
+        self.assertNotIn("█", BASE_PROMPT)
+
+        # build_system_content respects base_prompt override and falls back cleanly.
+        self.assertTrue(
+            build_system_content(
+                context_header="Current date: 2026-12-23.",
+                include_web=False,
+                include_recall=False,
+                user_prompt="",
+                base_prompt="CUSTOM BASE",
+            ).startswith("CUSTOM BASE")
+        )
+        self.assertTrue(
+            build_system_content(
+                context_header="Current date: 2026-12-23.",
+                include_web=False,
+                include_recall=False,
+                user_prompt="",
+                base_prompt="   ",
+            ).startswith(BASE_PROMPT)
+        )
+
+        # GET/PUT /api/settings/system-prompt + live chat uses custom prompt + reset restores default.
+        with _MockEngineServer() as eng, tempfile.TemporaryDirectory() as td:
+            srv = create_server(host="127.0.0.1", port=0, engine_url=eng.url, db_path=Path(td) / "sys_prompt.db")
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                st0, d0 = _http_json(f"{base}/api/settings/system-prompt", method="GET")
+                self.assertEqual(st0, 200)
+                self.assertEqual(d0["default_prompt"], BASE_PROMPT)
+                self.assertEqual(d0["effective_prompt"], BASE_PROMPT)
+                self.assertFalse(d0["is_custom"])
+                self.assertIn("Studio Chat only", d0["scope_note"])
+
+                custom = "You are CustomMegaSlot. Always lead with tables."
+                st1, d1 = _http_json(
+                    f"{base}/api/settings/system-prompt",
+                    method="PUT",
+                    payload={"custom_prompt": custom},
+                )
+                self.assertEqual(st1, 200)
+                self.assertTrue(d1["is_custom"])
+                self.assertEqual(d1["custom_prompt"], custom)
+                self.assertEqual(d1["effective_prompt"], custom)
+
+                _, chat = _http_json(f"{base}/api/chats", method="POST", payload={"title": "CustomSysChat"})
+                eng.chat_requests.clear()
+                _post_sse(f"{base}/api/chats/{chat['id']}/messages", {"content": "Hi", "effort": "high"})
+                sys_sent = eng.chat_requests[0][1]["messages"][0]["content"]
+                self.assertTrue(sys_sent.startswith(custom))
+
+                # Reset via {"reset": true}
+                st2, d2 = _http_json(
+                    f"{base}/api/settings/system-prompt",
+                    method="PUT",
+                    payload={"reset": True},
+                )
+                self.assertEqual(st2, 200)
+                self.assertFalse(d2["is_custom"])
+                self.assertEqual(d2["effective_prompt"], BASE_PROMPT)
+
+                # Save custom again, then clear with empty string.
+                _http_json(f"{base}/api/settings/system-prompt", method="PUT", payload={"custom_prompt": custom})
+                st3, d3 = _http_json(f"{base}/api/settings/system-prompt", method="PUT", payload={"custom_prompt": "   "})
+                self.assertEqual(st3, 200)
+                self.assertFalse(d3["is_custom"])
+                self.assertEqual(d3["effective_prompt"], BASE_PROMPT)
+
+                # Verify chat request now uses default BASE_PROMPT again.
+                eng.chat_requests.clear()
+                _post_sse(f"{base}/api/chats/{chat['id']}/messages", {"content": "Hi again", "effort": "high"})
+                sys_default = eng.chat_requests[0][1]["messages"][0]["content"]
+                self.assertTrue(sys_default.startswith(BASE_PROMPT))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.studio_state.db.close()
+                th.join(timeout=3.0)
+
+        # HTML/CSS/JS presence checks for chat size selector & System Prompt Editor modal.
+        static_dir = REPO_ROOT / "studio" / "static"
+        html = (static_dir / "index.html").read_text(encoding="utf-8")
+        css = (static_dir / "style.css").read_text(encoding="utf-8")
+        js = (static_dir / "app.js").read_text(encoding="utf-8")
+        for needle in (
+            'id="btn-chat-size"',
+            'data-chat-size="s"',
+            'id="settings-chat-size-seg"',
+            'id="sys-prompt-modal"',
+            'RESET TO DEFAULT',
+            'STUDIO SETTINGS',
+            '⚙ SETTINGS',
+            'STUDIO CHAT ONLY · API / PI UNAFFECTED',
+            'GLOBAL STUDIO PROMPT',
+            'THIS CHAT EXTRA',
+            'id="sys-prompt-input"',
+            'id="btn-sys-save"',
+            'id="btn-sys-close"',
+        ):
+            self.assertIn(needle, html)
+        for css_needle in (
+            '.crt-screen[data-chat-size="xs"]',
+            '.crt-screen[data-chat-size="s"]',
+            '.crt-screen[data-chat-size="m"]',
+            '.crt-screen[data-chat-size="l"]',
+            "--chat-font-size:",
+            "--chat-line-height:",
+            "--chat-code-size:",
+            "--chat-bubble-pad:",
+            "--chat-msg-gap:",
+            ".sys-modal-box",
+        ):
+            self.assertIn(css_needle, css)
+        for js_needle in (
+            "megaslot_studio_chat_size",
+            "/api/settings/system-prompt",
+            "btn-chat-size",
+            "sys-prompt-modal",
+            "btn-sys-global-reset",
+            "btn-sys-global-save",
+        ):
+            self.assertIn(js_needle, js)
+
+    def test_playwright_slash_command_palette_and_live_controls(self) -> None:
+        from playwright.sync_api import sync_playwright
+
+        with _MockEngineServer() as eng, tempfile.TemporaryDirectory() as td:
+            srv = create_server(host="127.0.0.1", port=0, engine_url=eng.url, db_path=Path(td) / "slash.db")
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            db = srv.studio_state.db
+            try:
+                c1 = db.create_chat(title="Slash Test Chat")
+                db.add_message(c1["id"], "user", "First test message")
+                db.add_message(c1["id"], "assistant", "First test reply")
+
+                with sync_playwright() as p:
+                    browser = None
+                    for ch in ("msedge", "chrome", None):
+                        try:
+                            browser = p.chromium.launch(headless=True, channel=ch) if ch else p.chromium.launch(headless=True)
+                            break
+                        except Exception:
+                            continue
+                    assert browser is not None
+                    page = browser.new_page(viewport={"width": 1440, "height": 900})
+                    page_errs: List[str] = []
+                    page.on("pageerror", lambda e: page_errs.append(str(e)))
+                    page.goto(base, wait_until="networkidle")
+                    page.wait_for_selector(f'.chat-card[data-chat-id="{c1["id"]}"]')
+
+                    ta = page.locator("#composer-input")
+                    menu = page.locator("#slash-menu")
+                    composer_top_before = page.evaluate("() => document.getElementById('composer-input').getBoundingClientRect().top")
+
+                    # 1. Typing '/' opens upward 5-row scrollable dropdown with ALL commands reachable via ArrowDown & 0px layout shift!
+                    ta.click()
+                    ta.fill("/")
+                    menu.wait_for(state="visible")
+                    total_cmds = menu.locator(".slash-item").count()
+                    self.assertGreaterEqual(total_cmds, 14)
+                    geom = page.evaluate("""() => {
+                        const list = document.querySelector('#slash-menu .slash-menu-list');
+                        return {
+                            menuBottom: document.getElementById('slash-menu').getBoundingClientRect().bottom,
+                            wrapTop: document.querySelector('.composer-wrap').getBoundingClientRect().top,
+                            inputTop: document.getElementById('composer-input').getBoundingClientRect().top,
+                            listClientH: list.clientHeight,
+                            listScrollH: list.scrollHeight,
+                            rowH: list.querySelector('.slash-item').getBoundingClientRect().height
+                        };
+                    }""")
+                    self.assertLessEqual(geom["menuBottom"], geom["wrapTop"] + 1.0)
+                    self.assertEqual(geom["inputTop"], composer_top_before)
+                    self.assertAlmostEqual(geom["listClientH"], geom["rowH"] * 5, delta=2.0)
+                    self.assertGreater(geom["listScrollH"], geom["listClientH"])
+
+                    # ArrowDown past row 5 scrolls list cleanly to reveal commands 6..N (and ArrowUp wraps to bottom!).
+                    for _ in range(7):
+                        page.keyboard.press("ArrowDown")
+                    scroll_info = page.evaluate("""() => {
+                        const list = document.querySelector('#slash-menu .slash-menu-list');
+                        const act = list.querySelector('.slash-item.active');
+                        const lr = list.getBoundingClientRect();
+                        const ar = act.getBoundingClientRect();
+                        return {
+                            idx: Number(act.dataset.slashIdx),
+                            scrollTop: list.scrollTop,
+                            inView: ar.top >= lr.top - 1 && ar.bottom <= lr.bottom + 1,
+                            meta: document.querySelector('#slash-menu .slash-menu-meta').textContent
+                        };
+                    }""")
+                    self.assertEqual(scroll_info["idx"], 7)
+                    self.assertGreater(scroll_info["scrollTop"], 0)
+                    self.assertTrue(scroll_info["inView"])
+                    self.assertIn(f"8 / {total_cmds}", scroll_info["meta"])
+
+                    # Search with >5 matches (e.g. '/e') also scrolls cleanly through all matches inside the 5-row window!
+                    ta.fill("/e")
+                    e_cnt = menu.locator(".slash-item").count()
+                    self.assertGreater(e_cnt, 5)
+                    for _ in range(e_cnt - 1):
+                        page.keyboard.press("ArrowDown")
+                    e_scroll = page.evaluate("""() => {
+                        const list = document.querySelector('#slash-menu .slash-menu-list');
+                        const act = list.querySelector('.slash-item.active');
+                        const lr = list.getBoundingClientRect();
+                        const ar = act.getBoundingClientRect();
+                        return { idx: Number(act.dataset.slashIdx), scrollTop: list.scrollTop, inView: ar.top >= lr.top - 1 && ar.bottom <= lr.bottom + 1 };
+                    }""")
+                    self.assertEqual(e_scroll["idx"], e_cnt - 1)
+                    self.assertGreater(e_scroll["scrollTop"], 0)
+                    self.assertTrue(e_scroll["inView"])
+
+                    # Argument mode with >5 options ('/maxrun ' has 7) also scrolls cleanly to reach '4h'!
+                    ta.fill("/maxrun ")
+                    self.assertEqual(menu.locator(".slash-item").count(), 7)
+                    for _ in range(6):
+                        page.keyboard.press("ArrowDown")
+                    self.assertEqual(menu.locator(".slash-item.active .slash-cmd").inner_text().strip(), "/maxrun 4h")
+                    page.keyboard.press("Enter")
+                    self.assertEqual(page.locator("#max-run-select").input_value(), "14400")
+
+                    # 2. Filtering '/comp' narrows cleanly to /compact only.
+                    ta.fill("/comp")
+                    self.assertEqual(menu.locator(".slash-item").count(), 1)
+                    self.assertEqual(menu.locator(".slash-cmd").first.inner_text().strip(), "/compact")
+
+                    # 3. Escape dismisses menu without clearing text; re-typing re-opens it.
+                    page.keyboard.press("Escape")
+                    menu.wait_for(state="hidden")
+                    self.assertEqual(ta.input_value(), "/comp")
+
+                    # 4. '/eff' -> Enter opens effort sub-options (5 levels) -> pick 'max' via keyboard!
+                    ta.fill("/eff")
+                    menu.wait_for(state="visible")
+                    self.assertEqual(menu.locator(".slash-cmd").first.inner_text().strip(), "/effort")
+                    page.keyboard.press("Enter")
+                    self.assertEqual(ta.input_value(), "/effort ")
+                    self.assertEqual(menu.locator(".slash-item").count(), 5)
+                    ta.fill("/effort m")
+                    self.assertEqual(menu.locator(".slash-item").count(), 1)
+                    self.assertEqual(menu.locator(".slash-cmd").first.inner_text().strip(), "/effort max")
+                    page.keyboard.press("Enter")
+                    menu.wait_for(state="hidden")
+                    self.assertEqual(ta.input_value(), "")
+                    page.wait_for_function("() => document.querySelector('#effort-seg button.active').dataset.effort === 'max'")
+
+                    # 5. '/persist 15m' switches to PERSIST + sets MAX RUN to 900s cleanly.
+                    ta.fill("/persist 15m")
+                    page.keyboard.press("Enter")
+                    self.assertEqual(ta.input_value(), "")
+                    page.wait_for_function("() => document.querySelector('#effort-seg button.active').dataset.effort === 'persist'")
+                    self.assertEqual(page.locator("#max-run-select").input_value(), "900")
+
+                    # 6. '/web off' updates web mode select & persists; '/temp 0.2' updates temperature.
+                    ta.fill("/web off")
+                    page.keyboard.press("Enter")
+                    page.wait_for_function("() => document.getElementById('web-mode-select').value === 'off'")
+                    ta.fill("/temp 0.2")
+                    page.keyboard.press("Enter")
+                    self.assertEqual(page.locator("#input-temp").input_value(), "0.2")
+
+                    # 7. '/sys' opens System Prompt Editor modal; Escape closes it.
+                    ta.fill("/sys")
+                    menu.wait_for(state="visible")
+                    page.keyboard.press("Enter")
+                    page.locator("#sys-prompt-modal").wait_for(state="visible")
+                    page.keyboard.press("Escape")
+                    page.locator("#sys-prompt-modal").wait_for(state="hidden")
+
+                    # 8. Extensible registry hook works for future MCP/skills commands!
+                    page.evaluate("""() => {
+                        window.__skillRan = '';
+                        window.MegaSlotSlash.register({
+                            name: 'skill-review',
+                            cat: 'TOOLS',
+                            desc: 'Run future review skill',
+                            run: (arg) => { window.__skillRan = 'ok:' + arg; }
+                        });
+                    }""")
+                    ta.click()
+                    ta.fill("/skill")
+                    menu.wait_for(state="visible")
+                    self.assertEqual(menu.locator(".slash-cmd").first.inner_text().strip(), "/skill-review")
+                    page.keyboard.press("Enter")
+                    self.assertEqual(page.evaluate("() => window.__skillRan"), "ok:")
+
+                    # 9. Live controls (/stop-think & /abort) work WHILE streaming and boost to top of '/'!
+                    eng.pause_after_think.set()
+                    eng.resume_content.clear()
+                    eng.think_chunk_sent.clear()
+                    eng.ctl_requests.clear()
+                    eng.next_reasoning = "Deep live thinking trace...\n"
+                    eng.next_content = "Final answer after slash close-think."
+                    ta.fill("Trigger live stream for slash controls")
+                    page.keyboard.press("Enter")
+                    self.assertTrue(eng.think_chunk_sent.wait(timeout=5.0))
+                    ta.click()
+                    ta.fill("/")
+                    menu.wait_for(state="visible")
+                    first_two = [
+                        menu.locator(".slash-cmd").nth(0).inner_text().strip(),
+                        menu.locator(".slash-cmd").nth(1).inner_text().strip(),
+                    ]
+                    self.assertEqual(first_two, ["/stop-think", "/abort"])
+                    page.keyboard.press("Enter")
+                    page.wait_for_function("() => document.getElementById('composer-input').value === ''")
+                    deadline = time.monotonic() + 4.0
+                    while time.monotonic() < deadline and not any(p == "/api/active/close-think" for p, _, _ in eng.ctl_requests):
+                        time.sleep(0.05)
+                    self.assertTrue(any(p == "/api/active/close-think" for p, _, _ in eng.ctl_requests))
+                    eng.resume_content.set()
+                    eng.pause_after_think.clear()
+                    page.wait_for_function("() => !document.getElementById('app-shell').hasAttribute('data-streaming')")
+
+                    # 10. Unknown slash path (e.g. '/home/hornung/test.py') hides dropdown & sends normally!
+                    eng.chat_requests.clear()
+                    ta.fill("/home/hornung/test.py")
+                    menu.wait_for(state="hidden")
+                    page.keyboard.press("Enter")
+                    page.wait_for_function("() => !document.getElementById('app-shell').hasAttribute('data-streaming') && document.getElementById('composer-input').value === ''")
+                    self.assertGreaterEqual(len(eng.chat_requests), 1)
+                    last_user = next(m["content"] for m in reversed(eng.chat_requests[-1][1]["messages"]) if m["role"] == "user")
+                    self.assertEqual(last_user, "/home/hornung/test.py")
+
+                    # 11. /fork (and [FORK] button) + /rewind (including turn picker) work cleanly!
+                    self.assertEqual(
+                        page.locator("article.msg-block button.js-msg-branch").first.inner_text().strip(),
+                        "[FORK]",
+                    )
+                    ta.fill("/for")
+                    menu.wait_for(state="visible")
+                    self.assertEqual(menu.locator(".slash-cmd").first.inner_text().strip(), "/fork")
+                    ta.fill("/fork ")
+                    menu.wait_for(state="visible")
+                    self.assertGreaterEqual(menu.locator(".slash-item").count(), 2)
+                    ta.fill("/fork")
+                    page.keyboard.press("Enter")
+                    page.wait_for_function("() => document.getElementById('active-chat-title').textContent.includes('(branch)')")
+
+                    ta.fill("/rew")
+                    menu.wait_for(state="visible")
+                    self.assertEqual(menu.locator(".slash-cmd").first.inner_text().strip(), "/rewind")
+                    ta.fill("/rewind ")
+                    menu.wait_for(state="visible")
+                    self.assertGreaterEqual(menu.locator(".slash-item").count(), 2)
+                    msg_cnt_before_rewind = page.locator("article.msg-block").count()
+                    ta.fill("/rewind")
+                    page.keyboard.press("Enter")
+                    page.wait_for_function("() => document.getElementById('composer-input').value === '/home/hornung/test.py'")
+                    self.assertEqual(page.locator("article.msg-block").count(), msg_cnt_before_rewind - 2)
+
+                    # 12. Verify retro pixel animations (CHONK, PERSIST overdrive reset, GPU fan, EKG, Easter-Egg, PIXEL FX DIP toggle)!
+                    self.assertTrue(page.locator("#hud-chonk").is_visible())
+                    self.assertTrue(page.locator("#hud-gpu-fan").is_visible())
+                    self.assertTrue(page.locator("#core-ekg-wrap").is_visible())
+                    page.locator('#effort-seg button[data-effort="persist"]').click()
+                    page.wait_for_function("() => document.getElementById('effort-seg').classList.contains('is-persist')")
+                    page.locator('#effort-seg button[data-effort="low"]').click()
+                    page.wait_for_function("() => !document.getElementById('effort-seg').classList.contains('is-persist') && !document.getElementById('effort-seg').classList.contains('do-sweep')")
+                    lit_pips = page.evaluate("() => Array.from(document.querySelectorAll('#effort-pips .eff-pip')).map(e => e.className)")
+                    self.assertEqual(lit_pips, ["eff-pip lit-low", "eff-pip lit-low", "eff-pip", "eff-pip", "eff-pip"])
+                    page.locator("#brand-egg-trigger").click()
+                    self.assertIn("READY PLAYER 1", page.locator("#status-msg").inner_text())
+                    page.locator("#btn-mcp-modal").click()
+                    page.locator("#btn-pixel-fx-toggle").click()
+                    self.assertTrue(page.evaluate("() => document.body.classList.contains('no-pixel-fx')"))
+                    page.locator("#btn-pixel-fx-toggle").click()
+                    self.assertFalse(page.evaluate("() => document.body.classList.contains('no-pixel-fx')"))
+                    page.keyboard.press("Escape")
+
+                    self.assertEqual(page_errs, [])
+                    browser.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.studio_state.db.close()
+                th.join(timeout=3.0)
+
+    def test_long_period_persist_loop_guard_and_synthesis_fallback(self) -> None:
+        # 1. Verify _detect_think_loop catches 2,404-char periodic loops & persist verifier nudge storms.
+        nudge = (
+            "Wait — before finalizing, strictly verify every requirement, edge case, and calculation "
+            "against the original prompt. If any gap or mistake remains, fix it now and re-verify; "
+            "ONLY once everything is 100% verified, write [VERIFIED] and close thinking.\n"
+        )
+        # Pure long-period 2,400-char block (without nudge text) repeated 3x must trigger long-repeat-loop!
+        unique_block = "".join(f"Step {i:03d}: analyzing historical municipal record item alpha-{i * 7}.\n" for i in range(42))
+        self.assertGreater(len(unique_block), 2200)
+        self.assertIsNone(_detect_think_loop(unique_block))
+        self.assertIsNone(_detect_think_loop(unique_block * 2))
+        self.assertEqual(_detect_think_loop(unique_block * 3), "long-repeat-loop")
+
+        # Persistent verifier nudge storm (>= 3 nudges) must trigger persist-nudge-loop!
+        nudge_trace = (
+            "Thought A checking municipal election dates for Eggendorf.\n" + nudge
+            + "Thought B verifying mayor term start date in Lower Austria.\n" + nudge
+            + "Thought C planning timeline layout for election intervals.\n" + nudge
+            + "Thought D starting over again."
+        )
+        self.assertEqual(_detect_think_loop(nudge_trace), "persist-nudge-loop")
+        # 2 nudges alone (different thoughts) must NOT false-trigger!
+        two_nudges = (
+            "Thought A checking municipal election dates.\n" + nudge
+            + "Thought B verifying mayor term start date.\n" + nudge
+            + "Thought C finalizing verified summary cleanly."
+        )
+        self.assertIsNone(_detect_think_loop(two_nudges))
+
+        # 2. Live SSE synthesis fallback: when Round 1 (persistent=true after web_search) exhausts
+        #    max_tokens inside [THINK] with finish_reason='length' and 0 answer chars, Studio must
+        #    automatically run 1 clean non-persistent synthesis pass (tool_choice='none', budget=768)
+        #    and return the grounded final answer instead of silently returning empty/preamble only!
+        sent_bodies: List[Dict[str, Any]] = []
+        ctl_calls: List[str] = []
+
+        class _PersistExhaustHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _json(self, code: int, obj: Dict[str, Any]) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                p = urllib.parse.urlsplit(self.path).path
+                if p == "/api/live-session":
+                    self._json(200, {"active": True, "latest_seq": 77, "current": {"seq": 77, "active": True, "client": "megaslot-studio"}})
+                    return
+                if p == "/api/ui-snapshot":
+                    self._json(200, {"health": {"status": "ok"}, "stats": {"busy": False, "active_turn_seq": 77}})
+                    return
+                self._json(200, {"status": "ok"})
+
+            def do_POST(self) -> None:
+                ln = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(ln).decode("utf-8") or "{}")
+                if self.path.startswith("/api/active/"):
+                    ctl_calls.append(self.path)
+                    self._json(200, {"ok": True})
+                    return
+                if self.path == "/v1/chat/completions":
+                    call_idx = len(sent_bodies)
+                    sent_bodies.append(body)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+
+                    def emit(obj: Dict[str, Any]) -> None:
+                        self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+
+                    if call_idx == 0:
+                        # Round 0: preamble + tool call
+                        emit({"choices": [{"delta": {"reasoning_content": "Searching Eggendorf elections."}}]})
+                        emit({"choices": [{"delta": {"content": "Ich suche kurz nach den Daten."}}]})
+                        emit({
+                            "choices": [{
+                                "delta": {"tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_egg_1",
+                                    "type": "function",
+                                    "function": {"name": "web_search", "arguments": '{"query": "Eggendorf Wahlen"}'},
+                                }]},
+                                "finish_reason": "tool_calls",
+                            }]
+                        })
+                    elif call_idx == 1:
+                        # Round 1 (persist): exhausts max_tokens inside [THINK] with 0 content!
+                        emit({"choices": [{"delta": {"reasoning_content": "Looped thinking hitting length cap..."}}]})
+                        emit({"choices": [{"delta": {}, "finish_reason": "length"}]})
+                    else:
+                        # Round 2 (clean synthesis fallback): emits real grounded answer!
+                        emit({"choices": [{"delta": {"reasoning_content": "Synthesizing from tool results."}}]})
+                        emit({"choices": [{"delta": {"content": "\n\n**Ergebnis:** 2020 & 2025 Gemeinderatswahlen Eggendorf."}}]})
+                        emit({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                self._json(404, {"error": "not found"})
+
+        mock_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PersistExhaustHandler)
+        m_th = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        m_th.start()
+        mock_url = f"http://127.0.0.1:{mock_srv.server_address[1]}"
+        with tempfile.TemporaryDirectory() as td:
+            hub = McpHub(enabled=True, config_path=Path(td) / "mcp.json")
+            srv = create_server(host="127.0.0.1", port=0, engine_url=mock_url, db_path=Path(td) / "persist_fb.db", mcp_hub=hub)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                _, chat = _http_json(f"{base}/api/chats", method="POST", payload={"title": "PersistFallback"})
+                from unittest import mock
+                with mock.patch.object(
+                    hub,
+                    "execute_tool",
+                    return_value={"ok": True, "provider": "builtin", "provider_label": "DDG", "tool": "web_search", "content": '{"results":[{"title":"Eggendorf 2025"}]}', "urls": [], "results": [{"title": "Eggendorf 2025"}]},
+                ):
+                    evts = _post_sse(
+                        f"{base}/api/chats/{chat['id']}/messages",
+                        {"content": "Alle Wahlen Eggendorf", "effort": "persist", "web_mode": "auto"},
+                    )
+                self.assertEqual(len(sent_bodies), 3)
+                # Round 1 had persistent=True; Round 2 fallback dropped persistent, set tool_choice=none & budget=768!
+                self.assertTrue(sent_bodies[1].get("persistent"))
+                self.assertNotIn("persistent", sent_bodies[2])
+                self.assertEqual(sent_bodies[2].get("tool_choice"), "none")
+                self.assertEqual(sent_bodies[2].get("thinking_budget"), 768)
+                self.assertEqual(sent_bodies[2].get("reasoning_effort"), "high")
+                self.assertTrue(any(e == "status" and d.get("phase") == "synthesis_fallback" for e, d in evts))
+                done_msg = next(d for e, d in evts if e == "done")["message"]
+                self.assertIn("**Ergebnis:** 2020 & 2025 Gemeinderatswahlen Eggendorf.", done_msg["content"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.studio_state.db.close()
+                th.join(timeout=3.0)
+                mock_srv.shutdown()
+                mock_srv.server_close()
+
+    def test_persist_preamble_plus_leaked_think_nudge_triggers_clean_synthesis(self) -> None:
+        """Reproduces live seq=27: short preamble + leaked [THINK] verifier nudges + stop -> 1-shot synthesis."""
+        sent_bodies: List[Dict[str, Any]] = []
+        nudge = (
+            "\nWait — before finalizing, strictly verify every requirement, edge case, and calculation "
+            "against the original prompt. If any gap or mistake remains, fix it now and re-verify; "
+            "ONLY once everything is 100% verified, write [VERIFIED] and close thinking.\n"
+            "I need continue tool calls. Should not overthink. I'll call searches."
+        )
+
+        class _LeakedPreambleHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def _json(self, code: int, obj: Dict[str, Any]) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                p = self.path.split("?", 1)[0]
+                if p == "/health":
+                    self._json(200, {"status": "ok", "model_id": "mock-core-v6"})
+                elif p == "/api/live-session":
+                    self._json(200, {"active": True, "current": {"active": True, "seq": 27, "phase": "thinking"}})
+                else:
+                    self._json(404, {"error": "not found"})
+
+            def do_POST(self) -> None:
+                ln = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(ln).decode("utf-8") or "{}")
+                if self.path.startswith("/api/active/"):
+                    self._json(200, {"ok": True})
+                    return
+                if self.path == "/v1/chat/completions":
+                    idx = len(sent_bodies)
+                    sent_bodies.append(body)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+
+                    def emit(obj: Dict[str, Any]) -> None:
+                        self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+
+                    if idx == 0:
+                        # Exact seq=27 pattern: nudges in reasoning, short German preamble, leaked [THINK]+nudges, finish_reason=stop!
+                        emit({"choices": [{"delta": {"reasoning_content": "Planning searches." + nudge * 3}}]})
+                        emit({"choices": [{"delta": {"content": "Ich prüfe noch die Wahljahre. [THINK]" + nudge * 2 + " [/THINK]"}}]})
+                        emit({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+                    else:
+                        emit({"choices": [{"delta": {"reasoning_content": "Clean synthesis."}}]})
+                        emit({"choices": [{"delta": {"content": "**Chronologie Eggendorf:** 2015, 2020, 2025."}}]})
+                        emit({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                self._json(404, {"error": "not found"})
+
+        mock_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LeakedPreambleHandler)
+        m_th = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        m_th.start()
+        mock_url = f"http://127.0.0.1:{mock_srv.server_address[1]}"
+        with tempfile.TemporaryDirectory() as td:
+            srv = create_server(host="127.0.0.1", port=0, engine_url=mock_url, db_path=Path(td) / "seq27.db")
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                _, chat = _http_json(f"{base}/api/chats", method="POST", payload={"title": "Seq27"})
+                evts = _post_sse(
+                    f"{base}/api/chats/{chat['id']}/messages",
+                    {"content": "Alle Wahlen Eggendorf", "effort": "persist", "web_mode": "off"},
+                )
+                self.assertEqual(len(sent_bodies), 2)
+                self.assertTrue(sent_bodies[0].get("persistent"))
+                self.assertNotIn("persistent", sent_bodies[1])
+                self.assertTrue(any(e == "status" and d.get("phase") == "synthesis_fallback" for e, d in evts))
+                done_msg = next(d for e, d in evts if e == "done")["message"]
+                self.assertIn("**Chronologie Eggendorf:** 2015, 2020, 2025.", done_msg["content"])
+                # Ensure paragraph separator between preamble and synthesized answer!
+                self.assertIn("\n\n**Chronologie Eggendorf:**", done_msg["content"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.studio_state.db.close()
+                th.join(timeout=3.0)
+                mock_srv.shutdown()
+                mock_srv.server_close()
 
 
 if __name__ == "__main__":

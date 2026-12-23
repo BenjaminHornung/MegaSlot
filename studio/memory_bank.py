@@ -102,7 +102,7 @@ _SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (
         "kv_secret",
         re.compile(
-            r"(?i)\b(?:password|passwd|secret|token|api_?key|tn_pw|tinyfish_api_key)\s*[:=]\s*['\"]?\S{6,}"
+            r"(?i)\b(?:password|passwd|passwort|kennwort|secret|token|api_?key|tn_pw|tinyfish_api_key)\s*[:=]\s*['\"]?\S{6,}"
         ),
     ),
     ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*KEY-----")),

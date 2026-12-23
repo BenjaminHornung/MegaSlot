@@ -1637,6 +1637,129 @@ class TestM3AuditRegressions(unittest.TestCase):
                 srv.studio_state.db.close()
                 th.join(timeout=3.0)
 
+    def test_compaction_warmup_matches_chat_system_tools_and_effort(self) -> None:
+        from studio.mcp_hub import CANONICAL_RECALL_TOOLS, CANONICAL_WEB_TOOLS
+        from studio.megaslot_studio import resolve_effort_params
+        from studio.system_prompt import build_system_content
+
+        with tempfile.TemporaryDirectory() as td:
+            db = StudioDB(Path(td) / "warm_match.db")
+            try:
+                for hdr_eff, cur_eff in (("low", "low"), ("high", "high"), ("persist", "persist"), ("none", "none")):
+                    chat = db.create_chat(
+                        title=f"WarmMatch-{hdr_eff}",
+                        header_effort=hdr_eff,
+                        current_effort=cur_eff,
+                        system_prompt="Be strictly factual.",
+                        web_mode="auto",
+                    )
+                    cid = chat["id"]
+                    db.update_chat(
+                        cid,
+                        context_header="Current date: 2026-12-23 (Europe/Vienna).",
+                        web_tools_ever_enabled=1,
+                    )
+                    u1 = db.add_message(cid, "user", "First warmup needle 12345.", taint=0, ctx_taint=0)
+                    db.add_message(cid, "assistant", "First warmup reply.", taint=2, ctx_taint=2)
+                    db.add_message(cid, "user", "Second tail prompt.", taint=0, ctx_taint=0)
+                    db.add_message(cid, "assistant", "Second tail reply.", taint=2, ctx_taint=2)
+
+                    warm_reqs: List[Tuple[Dict[str, Any], Dict[str, str]]] = []
+
+                    def fake_engine(path: str, payload: Dict[str, Any], headers: Dict[str, str]) -> Tuple[int, Optional[Dict[str, Any]], str]:
+                        if path == "/api/warm":
+                            warm_reqs.append((payload, headers))
+                            return 200, {"ok": True}, "{}"
+                        ops = [
+                            {"op": "ADD", "item_id": "w1", "kind": "fact", "text": "First warmup needle 12345.", "src_seq": u1["seq"], "quote": "First warmup needle 12345."}
+                        ]
+                        return 200, {"choices": [{"message": {"content": json.dumps({"ops": ops})}}]}, "{}"
+
+                    cm = CompactionManager(
+                        db,
+                        "http://127.0.0.1:1",
+                        tail_rounds=1,
+                        retry_backoff_s=0.0,
+                        mcp_enabled=True,
+                        http_caller=fake_engine,
+                    )
+                    res = cm.compact_chat(cid, tail_rounds=1)
+                    self.assertEqual(res["status"], "done")
+                    self.assertGreaterEqual(len(warm_reqs), 2)
+
+                    expected_sys = build_system_content(
+                        context_header="Current date: 2026-12-23 (Europe/Vienna).",
+                        include_web=True,
+                        include_recall=True,
+                        user_prompt="Be strictly factual.",
+                    )
+                    expected_tools = list(CANONICAL_WEB_TOOLS) + list(CANONICAL_RECALL_TOOLS)
+                    expected_plan = resolve_effort_params(hdr_eff, cur_eff)
+
+                    for payload, hdrs in warm_reqs:
+                        self.assertEqual(payload["messages"][0]["role"], "system")
+                        self.assertEqual(payload["messages"][0]["content"], expected_sys)
+                        self.assertEqual(payload.get("tools"), expected_tools)
+                        self.assertTrue(payload.get("parallel_tool_calls"))
+                        self.assertEqual(payload["reasoning_effort"], expected_plan["reasoning_effort"])
+                        self.assertEqual(hdrs["X-MegaSlot-Effort-Switch"], expected_plan["effort_switch_header"])
+
+                # Custom global studio_system_prompt must match identically in compaction warmups.
+                custom_base = "You are CustomCompactMegaSlot. Answer briefly."
+                db.set_setting("studio_system_prompt", custom_base)
+                chat_c = db.create_chat(
+                    title="WarmMatch-CustomBase",
+                    header_effort="high",
+                    current_effort="high",
+                    system_prompt="Extra rule.",
+                    web_mode="auto",
+                )
+                cid_c = chat_c["id"]
+                db.update_chat(
+                    cid_c,
+                    context_header="Current date: 2026-12-23 (Europe/Vienna).",
+                    web_tools_ever_enabled=1,
+                )
+                u_c = db.add_message(cid_c, "user", "Custom base needle 54321.", taint=0, ctx_taint=0)
+                db.add_message(cid_c, "assistant", "Custom base reply.", taint=2, ctx_taint=2)
+                db.add_message(cid_c, "user", "Tail prompt.", taint=0, ctx_taint=0)
+                db.add_message(cid_c, "assistant", "Tail reply.", taint=2, ctx_taint=2)
+
+                warm_custom: List[Dict[str, Any]] = []
+
+                def fake_engine_custom(path: str, payload: Dict[str, Any], headers: Dict[str, str]) -> Tuple[int, Optional[Dict[str, Any]], str]:
+                    if path == "/api/warm":
+                        warm_custom.append(payload)
+                        return 200, {"ok": True}, "{}"
+                    ops = [
+                        {"op": "ADD", "item_id": "wc1", "kind": "fact", "text": "Custom base needle 54321.", "src_seq": u_c["seq"], "quote": "Custom base needle 54321."}
+                    ]
+                    return 200, {"choices": [{"message": {"content": json.dumps({"ops": ops})}}]}, "{}"
+
+                cm_custom = CompactionManager(
+                    db,
+                    "http://127.0.0.1:1",
+                    tail_rounds=1,
+                    retry_backoff_s=0.0,
+                    mcp_enabled=True,
+                    http_caller=fake_engine_custom,
+                )
+                res_c = cm_custom.compact_chat(cid_c, tail_rounds=1)
+                self.assertEqual(res_c["status"], "done")
+                expected_custom_sys = build_system_content(
+                    context_header="Current date: 2026-12-23 (Europe/Vienna).",
+                    include_web=True,
+                    include_recall=True,
+                    user_prompt="Extra rule.",
+                    base_prompt=custom_base,
+                )
+                self.assertGreaterEqual(len(warm_custom), 2)
+                for payload in warm_custom:
+                    self.assertEqual(payload["messages"][0]["content"], expected_custom_sys)
+                    self.assertTrue(payload["messages"][0]["content"].startswith(custom_base))
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1649,11 +1649,162 @@ pre.code {
 }
 .modal-backdrop.show .modal-box { animation: fx-reveal 180ms steps(3); }
 @keyframes fx-reveal { from { transform: translateY(-6px); opacity: 0; } }
+)MS_UI_4B";
+        s += R"MS_UI_4C(
+/* ---- Upgraded Retro Pixel Hardware FX (Console, 2nd Monitor, Living Core, Settings) ---- */
+/* Cartridge SLAM Deluxe sheen + sparks */
+.cart-slot, .slot-pill, .slot0-bar { position: relative; }
+.cart-slot[data-fx="slot"] .plugged-cart { position: relative; overflow: hidden; }
+.cart-slot[data-fx="slot"] .plugged-cart::after,
+.slot-pill[data-fx="slot"]::after {
+  content: ''; position: absolute; top: 0; bottom: 0; left: -45%; width: 42%;
+  background: linear-gradient(110deg, transparent 0%, rgba(255, 245, 210, 0.36) 50%, transparent 100%);
+  pointer-events: none; animation: fx-sheen 420ms steps(6) 90ms;
+}
+.cart-slot[data-fx="slot"]::after {
+  content: ''; position: absolute; left: 50%; bottom: 4px; width: 3px; height: 3px;
+  pointer-events: none; z-index: 6; animation: fx-cart-sparks 420ms steps(5) 90ms;
+}
+@keyframes fx-sheen { 0% { left: -45%; opacity: 1; } 100% { left: 115%; opacity: 0; } }
+@keyframes fx-cart-sparks {
+  0% { opacity: 1; box-shadow: -34px 0 #ffd97d, -16px 2px #fff, 0 2px #61a5ff, 18px 2px #39d353, 36px 0 #ffd97d; }
+  55% { opacity: 1; box-shadow: -48px -7px #ffd97d, -22px 8px #fff, 0 10px #61a5ff, 24px 8px #39d353, 48px -7px #ff8e42; }
+  100% { opacity: 0; box-shadow: -58px -11px #ffd97d, -28px 13px #fff, 0 14px #61a5ff, 30px 13px #39d353, 58px -11px #ff8e42; }
+}
+
+/* Stream Cursor upgrade (6x13px crisp stepped emerald) */
+.stream-cursor {
+  width: 6px; height: 13px; background: #6ee7b7; vertical-align: -2px; margin-left: 2px;
+  animation: fx-cur-blink 0.72s steps(2, start) infinite;
+}
+@keyframes fx-cur-blink { 0% { opacity: 0.95; } 50% { opacity: 0.22; } 100% { opacity: 0.95; } }
+
+/* Brand Logo Easter-Egg (+1UP coin & dot wave) */
+.brand-group { position: relative; cursor: pointer; user-select: none; }
+.fx-egg-coin {
+  position: absolute; top: -10px; left: 18px; font-size: 9.5px; font-weight: 700;
+  color: #b86016; text-shadow: 1px 1px 0 #fff; opacity: 0; pointer-events: none; z-index: 25;
+}
+.brand-group[data-fx="egg"] .fx-egg-coin { animation: fx-egg 680ms steps(5); }
+.brand-group[data-fx="egg"] .sfc-dot { animation: fx-dot-jump 320ms steps(3); }
+.brand-group[data-fx="egg"] .sfc-dot:nth-child(2) { animation-delay: 55ms; }
+.brand-group[data-fx="egg"] .sfc-dot:nth-child(3) { animation-delay: 110ms; }
+.brand-group[data-fx="egg"] .sfc-dot:nth-child(4) { animation-delay: 165ms; }
+@keyframes fx-egg { 0% { opacity: 1; transform: translateY(6px); } 65% { opacity: 1; transform: translateY(-8px); } 100% { opacity: 0; transform: translateY(-12px); } }
+@keyframes fx-dot-jump { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
+
+/* Topbar Living-Core EKG Heartbeat (compact so 1440px topbar never clips) */
+.topbar { gap: 5px; }
+.top-pills { gap: 3px; }
+.top-pills .sys-pill, .top-pills .demo-btn { padding-left: 5px; padding-right: 5px; }
+.hw-tab { padding-left: 8px; padding-right: 8px; }
+.fx-ekg-wrap {
+  display: inline-block; width: 22px; height: 11px; margin-left: 3px;
+  background: #0a0f14; border: 1px solid #22303c; position: relative; overflow: hidden;
+  color: #39d353; flex-shrink: 0; vertical-align: middle;
+}
+.fx-ekg-trace { position: absolute; left: 0; top: 0; width: 44px; height: 11px; animation: fx-ekg 1.8s steps(12) infinite; }
+#top-core-pill[data-ekg="off"] .fx-ekg-wrap { color: #ef5350; opacity: 0.45; }
+#top-core-pill[data-ekg="off"] .fx-ekg-trace { animation: none; }
+#top-core-pill[data-ekg="active"] .fx-ekg-wrap { color: #f2b43b; }
+#top-core-pill[data-ekg="active"] .fx-ekg-trace { animation-duration: 0.72s; }
+@keyframes fx-ekg { from { transform: translateX(0); } to { transform: translateX(-22px); } }
+
+/* Topbar Mini CHONK Hardware Status Sprite (14x14px) */
+.fx-chonk { display: inline-block; width: 13px; height: 13px; flex-shrink: 0; vertical-align: middle; }
+.fx-chonk .ch-eo, .fx-chonk .ch-eb, .fx-chonk .ch-eh, .fx-chonk .ch-fx { opacity: 0; }
+.fx-chonk[data-mood="idle"] .ch-body { animation: fx-ch-b 2.0s steps(2) infinite; }
+.fx-chonk[data-mood="idle"] .ch-eo { opacity: 1; animation: fx-ch-bo 4.2s step-end infinite; }
+.fx-chonk[data-mood="idle"] .ch-eb { animation: fx-ch-bs 4.2s step-end infinite; }
+.fx-chonk[data-mood="prefill"] .ch-eo { opacity: 1; animation: fx-ch-scan 0.5s steps(3) infinite alternate; }
+.fx-chonk[data-mood="think"] .ch-body { animation: fx-ch-bob 0.75s steps(2) infinite; }
+.fx-chonk[data-mood="think"] .ch-eo, .fx-chonk[data-mood="think"] .ch-fx { opacity: 1; fill: #ffd97d; }
+.fx-chonk[data-mood="decode"] .ch-body { animation: fx-ch-dec 0.35s steps(2) infinite; }
+.fx-chonk[data-mood="decode"] .ch-eh { opacity: 1; }
+.fx-chonk[data-mood="turbo"] .ch-body { animation: fx-ch-dec 0.24s steps(2) infinite; }
+.fx-chonk[data-mood="turbo"] .ch-eh, .fx-chonk[data-mood="turbo"] .ch-fx { opacity: 1; fill: #ff9c4a; }
+.fx-chonk[data-mood="train"] .ch-body { animation: fx-ch-bob 0.6s steps(2) infinite; }
+.fx-chonk[data-mood="train"] .ch-eo, .fx-chonk[data-mood="train"] .ch-fx { opacity: 1; fill: #61a5ff; }
+.fx-chonk[data-mood="hot"] .ch-eo, .fx-chonk[data-mood="hot"] .ch-fx { opacity: 1; fill: #ef5350; }
+@keyframes fx-ch-b { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(0.5px); } }
+@keyframes fx-ch-bo { 0%, 93%, 100% { opacity: 1; } 94%, 98% { opacity: 0; } }
+@keyframes fx-ch-bs { 0%, 93%, 100% { opacity: 0; } 94%, 98% { opacity: 1; } }
+@keyframes fx-ch-scan { from { transform: translateX(-1px); } to { transform: translateX(1px); } }
+@keyframes fx-ch-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-0.8px); } }
+@keyframes fx-ch-dec { 0%, 100% { transform: translateX(0); } 50% { transform: translateX(0.6px); } }
+
+/* Live Pixel GPU Fan (Console, 2nd Monitor, Living Core) */
+.fx-gpu-fan { display: inline-block; width: 13px; height: 13px; flex-shrink: 0; vertical-align: -2px; color: #61a5ff; }
+.fx-gpu-fan.warm { color: #f2b43b; }
+.fx-gpu-fan.hot { color: #ff6e40; }
+.fx-gpu-fan .fan-b { transform-origin: 6.5px 6.5px; }
+.fx-gpu-fan.spin .fan-b { animation: fx-fan var(--fan-dur, 0.55s) steps(4) infinite; }
+@keyframes fx-fan { from { transform: rotate(0deg); } to { transform: rotate(90deg); } }
+
+/* 2nd Monitor Nitro Sparkline Speedlines (subtle for readability) + Tier Badge + VU Strip */
+.spark-wrap { overflow: hidden; }
+.spark-wrap[data-tier="turbo"]::before,
+.spark-wrap[data-tier="hyper"]::before {
+  content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 0;
+  background: repeating-linear-gradient(0deg, transparent 0 5px, rgba(57, 211, 83, 0.14) 5px 6px, transparent 6px 13px);
+  animation: fx-sline 0.55s steps(6) infinite;
+}
+.spark-wrap[data-tier="hyper"]::before {
+  background: repeating-linear-gradient(0deg, transparent 0 4px, rgba(255, 198, 72, 0.24) 4px 5px, transparent 5px 11px);
+  animation-duration: 0.34s;
+}
+@keyframes fx-sline { from { background-position: 0 0; } to { background-position: -32px 0; } }
+.fx-tier-badge {
+  display: inline-block; padding: 0 4px; margin-left: 5px; font-size: 7px; font-weight: 700;
+  border: 1px solid #2b8a56; background: #142a1e; color: #5bf578; vertical-align: middle;
+}
+.fx-tier-badge.hyper { border-color: #c9641b; background: #33190a; color: #ffd97d; animation: fx-tier-p 0.55s steps(2) infinite; }
+.fx-tier-badge:empty { display: none; }
+@keyframes fx-tier-p { 0%, 100% { filter: brightness(1); } 50% { filter: brightness(1.3); } }
+.fx-vu-strip { display: flex; gap: 2px; height: 3px; margin-top: 2px; }
+.fx-vu-strip i { flex: 1; background: #17202a; display: block; }
+.fx-vu-strip i.g { background: #39d353; }
+.fx-vu-strip i.a { background: #f2b43b; }
+.fx-vu-strip i.r { background: #ff7b29; }
+
+/* Living Core Training Oscilloscope & Chart Scan */
+.fx-lc-osc { display: none; align-items: flex-end; gap: 2px; height: 10px; margin-right: 5px; }
+.run-crt[data-training] .fx-lc-osc { display: inline-flex; }
+.fx-lc-osc i { width: 2px; height: 10px; background: #39d353; transform-origin: bottom; animation: fx-osc 0.65s steps(4) infinite alternate; }
+.fx-lc-osc i:nth-child(2) { background: #61a5ff; animation-delay: 0.13s; }
+.fx-lc-osc i:nth-child(3) { background: #f2b43b; animation-delay: 0.26s; }
+.fx-lc-osc i:nth-child(4) { background: #39d353; animation-delay: 0.39s; }
+@keyframes fx-osc { from { transform: scaleY(0.25); } to { transform: scaleY(1); } }
+.run-crt[data-training] .chart-box { position: relative; overflow: hidden; }
+.run-crt[data-training] .chart-box::after {
+  content: ''; position: absolute; top: 16px; bottom: 0; width: 22px; left: -24px; pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(97, 165, 255, 0.14), transparent);
+  animation: fx-chart-scan 2.4s steps(16) infinite;
+}
+@keyframes fx-chart-scan { from { left: -24px; } to { left: 100%; } }
+
+/* Settings & Living Core EEPROM Write Bar */
+.fx-eeprom { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; opacity: 0.55; flex-shrink: 0; }
+.fx-eeprom[data-fx="eeprom"] { opacity: 1; }
+.fx-eeprom span { font-size: 7px; font-weight: 700; color: #6e7f79; letter-spacing: 0.3px; }
+.fx-eeprom-trk { width: 64px; height: 4px; background: #0c1016; border: 1px solid #263344; overflow: hidden; }
+.fx-eeprom-fill { width: 0%; height: 100%; background: #f2b43b; }
+.fx-eeprom[data-fx="eeprom"] .fx-eeprom-fill { animation: fx-eeprom 540ms steps(6) forwards; }
+@keyframes fx-eeprom { 0% { width: 0%; background: #f2b43b; } 78% { width: 100%; background: #f2b43b; } 100% { width: 100%; background: #39d353; } }
+
+/* Mouse-wheel friendly think/tool tails (no forced snap-back when scrolling up) */
+.blk-tail { overscroll-behavior: contain; }
+
+body.no-pixel-fx *, body.no-pixel-fx *::before, body.no-pixel-fx *::after {
+  animation: none !important; transition: none !important;
+}
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation: none !important; transition: none !important; }
+  body:not(.pixel-fx-force) *, body:not(.pixel-fx-force) *::before, body:not(.pixel-fx-force) *::after {
+    animation: none !important; transition: none !important;
+  }
 }
-)MS_UI_4B";
+)MS_UI_4C";
         s += R"MS_UI_5(.retro-input:focus { border-color: var(--sfc-blue); }
 
 .retro-slider {
@@ -3095,7 +3246,29 @@ function setHtml(el, html) {
 
 // One-shot effects live in data-fx (not a class) because renderers rewrite className on every snapshot.
 // Each effect's longest keyframe is named "fx-<name>"; its animationend clears the attribute.
+const FX_STORE_KEY = 'megaslot_pixel_fx';
 const fxReduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+let fxMasterOn = true;
+try { if (localStorage.getItem(FX_STORE_KEY) === '0') fxMasterOn = false; } catch (_) {}
+function applyPixelFxPref() {
+  if (!document.body) return;
+  document.body.classList.toggle('no-pixel-fx', !fxMasterOn);
+  document.body.classList.toggle('pixel-fx-force', !!fxMasterOn);
+  const tr = document.getElementById('cfg-pixelfx-track');
+  const st = document.getElementById('cfg-pixelfx-state');
+  if (tr) tr.className = 'tsw-track' + (fxMasterOn ? ' on' : '');
+  if (st) st.textContent = fxMasterOn ? 'ON' : 'OFF';
+}
+function togglePixelFx() {
+  fxMasterOn = !fxMasterOn;
+  try { localStorage.setItem(FX_STORE_KEY, fxMasterOn ? '1' : '0'); } catch (_) {}
+  applyPixelFxPref();
+  const tr = document.getElementById('cfg-pixelfx-track');
+  if (tr) playFx(tr, fxMasterOn ? 'sw-on' : 'sw-off');
+  if (typeof setToast === 'function') setToast('Pixel FX animations: ' + (fxMasterOn ? 'ON' : 'OFF'), 3500);
+  fxSaved('set-toast', 'view-settings');
+}
+
 const fxStops = new WeakMap();
 function playFx(node, name) {
   if (!node) return;
@@ -3104,7 +3277,7 @@ function playFx(node, name) {
     stopPrev();
     void node.getBoundingClientRect(); // flush styles so a re-triggered animation restarts
   }
-  if (fxReduced.matches) return;
+  if (!fxMasterOn) return;
   const stop = () => {
     clearTimeout(timer);
     node.removeEventListener('animationend', onEnd);
@@ -3112,12 +3285,132 @@ function playFx(node, name) {
     delete node.dataset.fx;
   };
   const onEnd = ev => { if (ev.animationName === 'fx-' + name) stop(); };
-  const timer = setTimeout(stop, 700); // hidden tabs and replaced nodes never fire animationend
+  const timer = setTimeout(stop, 820); // hidden tabs and replaced nodes never fire animationend
   fxStops.set(node, stop);
   node.addEventListener('animationend', onEnd);
   node.dataset.fx = name;
 }
 
+const FX_FAN_SVG = '<svg class="px fx-gpu-fan" viewBox="0 0 13 13" aria-hidden="true"><rect x="1" y="1" width="11" height="11" fill="#0d1218" stroke="#2a3848" stroke-width="1"/><g class="fan-b"><rect x="5" y="2" width="3" height="4" fill="currentColor"/><rect x="5" y="7" width="3" height="4" fill="currentColor"/><rect x="2" y="5" width="4" height="3" fill="currentColor"/><rect x="7" y="5" width="4" height="3" fill="currentColor"/></g><rect x="5" y="5" width="3" height="3" fill="#0d1218"/><rect x="6" y="6" width="1" height="1" fill="#ffd97d"/></svg>';
+const FX_EKG_SVG = '<span class="fx-ekg-wrap" id="fx-core-ekg" aria-hidden="true"><svg class="px fx-ekg-trace" viewBox="0 0 64 11"><path d="M0 6h7l2-4 2 7 2-5 2 2h17l2-4 2 7 2-5 2 2h18" fill="none" stroke="currentColor" stroke-width="1.3"/></svg></span>';
+const FX_CHONK_SVG = '<svg class="px fx-chonk" id="fx-top-chonk" data-mood="idle" viewBox="0 0 12 12" aria-hidden="true"><g class="ch-body"><rect x="1" y="2" width="10" height="8" fill="#182028"/><rect x="2" y="1" width="8" height="1" fill="#2e5ea8"/><rect x="2" y="3" width="8" height="5" fill="#0c1218"/><rect class="ch-eo" x="3" y="4" width="2" height="2" fill="#39d353"/><rect class="ch-eo" x="7" y="4" width="2" height="2" fill="#39d353"/><rect class="ch-eb" x="3" y="5" width="2" height="1" fill="#39d353"/><rect class="ch-eb" x="7" y="5" width="2" height="1" fill="#39d353"/><rect class="ch-eh" x="3" y="4" width="2" height="1" fill="#6ee7b7"/><rect class="ch-eh" x="7" y="4" width="2" height="1" fill="#6ee7b7"/><rect class="ch-eh" x="5" y="6" width="2" height="1" fill="#6ee7b7"/><rect x="3" y="10" width="2" height="1" fill="#e0b341"/><rect x="7" y="10" width="2" height="1" fill="#e0b341"/></g><rect class="ch-fx" x="9" y="0" width="2" height="2" fill="#ffd97d"/></svg>';
+const FX_QUIPS = [
+  '1UP! Core v6 warm in VRAM — 0 cold reloads!',
+  'FastMTP-v6-256 v3 turbo jets armed!',
+  'Blowing on Cartridge Slot 2... contact pins gleaming!',
+  'RX 7900 XTX 24 GiB · 100% sovereign local silicon!',
+  'Prefix Cache Hit Streak: +9001 XP!',
+  'MegaSlot-95B · Zero cloud, pure stepped pixel craft!'
+];
+let fxQuipIdx = 0;
+let fxWidgetsReady = false;
+const fxTailPaused = new Map();
+
+function fxBindTailWheel(root) {
+  if (!root || root.dataset.fxWheelBound === '1') return;
+  root.dataset.fxWheelBound = '1';
+  root.addEventListener('scroll', ev => {
+    const t = ev.target;
+    if (!t || !t.classList || !t.classList.contains('blk-tail') || !t.dataset.bkey) return;
+    const atBot = (t.scrollHeight - t.scrollTop - t.clientHeight) <= 8;
+    if (atBot) fxTailPaused.delete(t.dataset.bkey);
+    else fxTailPaused.set(t.dataset.bkey, t.scrollTop);
+  }, true);
+  root.addEventListener('wheel', ev => {
+    const t = ev.target.closest && ev.target.closest('.blk-tail[data-bkey]');
+    if (!t || t.classList.contains('blk-expanded') || t.scrollHeight <= t.clientHeight + 1) return;
+    const atBot = (t.scrollHeight - t.scrollTop - t.clientHeight) <= 8;
+    if (ev.deltaY < 0) {
+      fxTailPaused.set(t.dataset.bkey, Math.max(0, t.scrollTop + ev.deltaY));
+      if (t.scrollTop > 0) ev.stopPropagation();
+    } else if (ev.deltaY > 0) {
+      if (!atBot) ev.stopPropagation();
+      else fxTailPaused.delete(t.dataset.bkey);
+    }
+  }, { passive: true });
+}
+
+function fxBuildWidgets() {
+  if (fxWidgetsReady) return;
+  fxWidgetsReady = true;
+  applyPixelFxPref();
+  const brand = document.querySelector('.brand-group');
+  if (brand && !brand.querySelector('.fx-egg-coin')) {
+    const coin = document.createElement('span');
+    coin.className = 'fx-egg-coin';
+    coin.setAttribute('aria-hidden', 'true');
+    coin.textContent = '+1UP ★';
+    brand.prepend(coin);
+    brand.title = 'MEGASLOT-95B (click for retro quirk)';
+    brand.addEventListener('click', () => {
+      playFx(brand, 'egg');
+      const q = FX_QUIPS[fxQuipIdx++ % FX_QUIPS.length];
+      if (typeof toast === 'function') toast(q, 3500);
+      if (typeof setToast === 'function') setToast(q, 3500);
+    });
+  }
+  const corePill = document.getElementById('top-core-pill');
+  if (corePill && !document.getElementById('fx-core-ekg')) corePill.insertAdjacentHTML('beforeend', FX_EKG_SVG);
+  const genPill = document.getElementById('top-gen-pill');
+  if (genPill && !document.getElementById('fx-top-chonk')) genPill.insertAdjacentHTML('afterbegin', FX_CHONK_SVG);
+  const gpuRow1 = document.querySelector('#gpu-tile-1 .gpu-mini-row');
+  if (gpuRow1 && !document.getElementById('fx-fan-1')) {
+    gpuRow1.insertAdjacentHTML('afterbegin', FX_FAN_SVG.replace('class="px fx-gpu-fan"', 'id="fx-fan-1" class="px fx-gpu-fan"'));
+  }
+  const gpuLed2 = document.getElementById('gpu-led-2');
+  if (gpuLed2 && gpuLed2.parentElement && !document.getElementById('fx-fan-2')) {
+    gpuLed2.insertAdjacentHTML('beforebegin', FX_FAN_SVG.replace('class="px fx-gpu-fan"', 'id="fx-fan-2" class="px fx-gpu-fan"'));
+  }
+  const locTmp = document.getElementById('loc-temp-val');
+  if (locTmp && locTmp.parentElement && !document.getElementById('fx-fan-lc')) {
+    locTmp.insertAdjacentHTML('beforebegin', FX_FAN_SVG.replace('class="px fx-gpu-fan"', 'id="fx-fan-lc" class="px fx-gpu-fan"'));
+  }
+  const railSt = document.getElementById('m2-rail-state');
+  if (railSt && !document.getElementById('fx-tier-badge')) {
+    railSt.insertAdjacentHTML('beforebegin', '<span class="fx-tier-badge" id="fx-tier-badge"></span>');
+  }
+  const thBox = document.querySelector('.turbo-horiz');
+  if (thBox && !document.getElementById('fx-turbo-vu')) {
+    thBox.insertAdjacentHTML('beforeend', '<div class="fx-vu-strip" id="fx-turbo-vu" aria-hidden="true">' + '<i></i>'.repeat(10) + '</div>');
+  }
+  const stageBadge = document.getElementById('run-stage-badge');
+  if (stageBadge && !document.getElementById('fx-lc-osc')) {
+    stageBadge.insertAdjacentHTML('beforebegin', '<span class="fx-lc-osc" id="fx-lc-osc" aria-hidden="true"><i></i><i></i><i></i><i></i></span>');
+  }
+  [['view-settings', 'fx-eeprom-set'], ['view-living', 'fx-eeprom-lc']].forEach(([vid, eid]) => {
+    const strip = document.querySelector('#' + vid + ' .status-strip');
+    if (strip && !document.getElementById(eid)) {
+      strip.insertAdjacentHTML('beforeend', `<span class="fx-eeprom" id="${eid}" aria-hidden="true"><span>EEPROM</span><span class="fx-eeprom-trk"><span class="fx-eeprom-fill"></span></span></span>`);
+    }
+  });
+  fxBindTailWheel(document.getElementById('session-log'));
+  fxBindTailWheel(document.getElementById('m2-pi-stream'));
+  const scaleRow = document.getElementById('scale-sel') && document.getElementById('scale-sel').closest('.cfg-row');
+  if (scaleRow && !document.getElementById('cfg-pixelfx-btn')) {
+    const note = fxReduced.matches ? 'Hardware retro animations (overrides OS reduced-motion)' : 'Hardware retro pixel animations (0% inference cost)';
+    scaleRow.insertAdjacentHTML('afterend',
+      `<div class="cfg-row"><div class="cfg-lbl">Pixel FX Animations<small>${note}</small></div>` +
+      `<div class="cfg-ctrl"><button class="toggle-sw" id="cfg-pixelfx-btn" onclick="togglePixelFx()">` +
+      `<span class="tsw-track ${fxMasterOn ? 'on' : ''}" id="cfg-pixelfx-track"><span class="tsw-knob"></span></span>` +
+      `<span id="cfg-pixelfx-state">${fxMasterOn ? 'ON' : 'OFF'}</span></button></div></div>`);
+  }
+}
+
+function fxUpdateFan(id, fanPct, utilPct, hotC) {
+  const f = document.getElementById(id);
+  if (!f) return;
+  const eff = fanPct > 0 ? fanPct : (utilPct > 12 ? Math.min(85, utilPct * 0.7) : 0);
+  const spinning = eff >= 5;
+  f.classList.toggle('spin', spinning);
+  f.classList.toggle('warm', hotC >= 70 && hotC < 82);
+  f.classList.toggle('hot', hotC >= 82);
+  if (spinning) {
+    const dur = Math.max(0.18, 0.85 - (Math.min(100, eff) / 100) * 0.62);
+    f.style.setProperty('--fan-dur', dur.toFixed(2) + 's');
+  }
+}
+)MS_UI_10B";
+        s += R"MS_UI_10C(
 // Returns the previous value when a known value changed, else undefined. First sight only primes.
 let fxSeen = new Map();
 let fxSeenDemo = null;
@@ -3145,6 +3438,7 @@ function fxNewCards(key, names, sel) {
 
 // Runs after every render: compares live state with the last snapshot and animates real changes only.
 function fxSync() {
+  fxBuildWidgets();
   const el = id => document.getElementById(id);
   if (fxSeenDemo !== demoMode) { fxSeen = new Map(); fxSeenDemo = demoMode; }
   const st = demoMode ? null : liveStats;
@@ -3179,30 +3473,80 @@ function fxSync() {
   }
 
   const cur = (liveSession && liveSession.current) || {};
-  const decoding = demoMode || (!!cur.active && cur.phase !== 'prefill' && Number(cur.live_decode_tps || 0) > 0);
+  const tps = demoMode ? 296.8 : Number(cur.live_decode_tps || 0);
+  const decoding = demoMode || (!!cur.active && cur.phase !== 'prefill' && tps > 0);
   const turbo = demoMode || (decoding && Number(cur.spec_accept_pct || 0) > 0);
   document.querySelectorAll('.turbo-bay, .turbo-horiz').forEach(n => n.toggleAttribute('data-draft', turbo));
-  el('sparkline').toggleAttribute('data-live', decoding);
+  const spEl = el('sparkline');
+  if (spEl) {
+    spEl.toggleAttribute('data-live', decoding);
+    const tier = !decoding ? '' : (tps >= 220 ? 'hyper' : (tps >= 130 ? 'turbo' : 'cruise'));
+    if (tier) spEl.dataset.tier = tier; else delete spEl.dataset.tier;
+    const tb = el('fx-tier-badge');
+    if (tb) {
+      tb.textContent = tier === 'hyper' ? 'HYPER' : (tier === 'turbo' ? 'TURBO' : '');
+      tb.className = 'fx-tier-badge' + (tier === 'hyper' ? ' hyper' : '');
+    }
+  }
+  const vu = el('fx-turbo-vu');
+  if (vu) {
+    const lit = decoding ? Math.max(1, Math.min(10, Math.round((tps / 310) * 10))) : 0;
+    vu.querySelectorAll('i').forEach((bar, i) => {
+      bar.className = i < lit ? (i >= 8 ? 'r' : (i >= 5 ? 'a' : 'g')) : '';
+    });
+  }
 
   const tl = demoMode ? null : (liveLiving && liveLiving.training_live_status);
   const tst = String((tl && (tl.status || tl.stage)) || '');
   const training = demoMode ? g4State === 'training' : (!!tst && !/idle|stop|done|finish|complete|fail|error|pause|queue/i.test(tst));
   el('run-stage-badge').toggleAttribute('data-live', training);
   el('g4-state-led').toggleAttribute('data-live', training && t3Target !== 'local');
+  const rcrt = document.querySelector('.run-crt');
+  if (rcrt) rcrt.toggleAttribute('data-training', training);
   if (fxChanged('stage', liveLiving && !demoMode ? tst + '|' + ((tl && tl.stage) || '') : undefined) !== undefined) {
     playFx(el('run-stage-badge'), 'stamp');
   }
+  const corePill = el('top-core-pill');
+  if (corePill) corePill.dataset.ekg = !online ? 'off' : ((cur.active || decoding || training) ? 'active' : 'idle');
+
+  const g = demoMode ? { fan_pct: 54, gpu_util_pct: 92, temp_hotspot_c: 78 } : (liveGpu || {});
+  const hotC = Math.max(Number(g.temp_hotspot_c || 0), Number(g.temp_edge_c || 0));
+  fxUpdateFan('fx-fan-1', Number(g.fan_pct || 0), Number(g.gpu_util_pct || 0), hotC);
+  fxUpdateFan('fx-fan-2', Number(g.fan_pct || 0), Number(g.gpu_util_pct || 0), hotC);
+  fxUpdateFan('fx-fan-lc', Number(g.fan_pct || 0), Number(g.gpu_util_pct || 0), hotC);
+
+  const chonk = el('fx-top-chonk');
+  if (chonk) {
+    let mood = 'idle';
+    if (hotC >= 85) mood = 'hot';
+    else if (cur.active && cur.phase === 'prefill') mood = 'prefill';
+    else if (cur.active && cur.phase === 'thinking') mood = 'think';
+    else if (decoding && tps >= 220) mood = 'turbo';
+    else if (decoding) mood = 'decode';
+    else if (training) mood = 'train';
+    if (chonk.dataset.mood !== mood) chonk.dataset.mood = mood;
+  }
+
   const stg = demoMode ? null : (liveLiving && liveLiving.staging_status);
   [['lc-sessions', 'sessions'], ['lc-gold', 'gold_episodes'], ['lc-fixes', 'mistake_fix_pairs'], ['lc-parquet', 'parquet_mb']].forEach(([id, k]) => {
     if (fxChanged(id, stg ? stg[k] : undefined) !== undefined) playFx(el(id).parentElement, 'glint');
   });
   fxSwitches();
+  if (fxTailPaused.size > 0) {
+    document.querySelectorAll('.blk-tail[data-bkey]').forEach(t => {
+      if (!t.classList.contains('blk-expanded') && fxTailPaused.has(t.dataset.bkey)) {
+        t.scrollTop = fxTailPaused.get(t.dataset.bkey);
+      }
+    });
+  }
 }
 
 // Success feedback for the SETTINGS and LIVING CORE status strips.
 function fxSaved(toastId, viewId) {
   playFx(document.getElementById(toastId), 'stamp');
   playFx(document.querySelector('#' + viewId + ' .led'), 'led-flash');
+  const ee = document.getElementById(viewId === 'view-living' ? 'fx-eeprom-lc' : 'fx-eeprom-set');
+  if (ee) playFx(ee, 'eeprom');
 }
 
 // Runs after the inline onclick handlers, which may already have replaced the clicked button.
@@ -3216,7 +3560,7 @@ document.addEventListener('click', ev => {
   playFx(live, isCard ? 'slot' : 'detent');
 });
 
-)MS_UI_10B";
+)MS_UI_10C";
         s += R"MS_UI_11(function cycleUiScale() {
   const cur = String(uiCfg.uiScale || 'auto');
   const idx = SCALE_CYCLE.indexOf(cur);

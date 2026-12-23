@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS chats (
     web_mode TEXT NOT NULL DEFAULT 'auto',
     web_tools_ever_enabled INTEGER NOT NULL DEFAULT 0,
     system_prompt TEXT NOT NULL DEFAULT '',
+    title_source TEXT NOT NULL DEFAULT 'heuristic',
     pinned INTEGER NOT NULL DEFAULT 0,
     archived INTEGER NOT NULL DEFAULT 0,
     project_id TEXT DEFAULT NULL,
@@ -77,6 +78,8 @@ CREATE TABLE IF NOT EXISTS messages (
     think_tokens INTEGER NOT NULL DEFAULT 0,
     answer_tokens INTEGER NOT NULL DEFAULT 0,
     think_ms REAL NOT NULL DEFAULT 0,
+    tool_ms REAL NOT NULL DEFAULT 0,
+    total_ms REAL NOT NULL DEFAULT 0,
     decode_tps REAL NOT NULL DEFAULT 0,
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
     cached_tokens INTEGER NOT NULL DEFAULT 0,
@@ -204,6 +207,12 @@ CREATE TABLE IF NOT EXISTS attachments (
     created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS studio_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_chat_seq ON messages(chat_id, seq);
 CREATE INDEX IF NOT EXISTS idx_chats_order ON chats(archived, pinned DESC, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_attachments_chat ON attachments(chat_id);
@@ -218,19 +227,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     message_id UNINDEXED
 );
 
-CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-    INSERT INTO messages_fts(content, reasoning_content, chat_id, message_id)
-    VALUES (new.content, new.reasoning_content, new.chat_id, new.id);
-END;
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_vocab USING fts5vocab(messages_fts, 'row');
 
 CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
     DELETE FROM messages_fts WHERE message_id = old.id;
-END;
-
-CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content, reasoning_content, chat_id ON messages BEGIN
-    DELETE FROM messages_fts WHERE message_id = old.id;
-    INSERT INTO messages_fts(content, reasoning_content, chat_id, message_id)
-    VALUES (new.content, new.reasoning_content, new.chat_id, new.id);
 END;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
@@ -260,7 +260,7 @@ def _build_fts_query(raw: str) -> str:
     return " ".join(parts)
 
 
-def _auto_title(text: str, max_len: int = 48) -> str:
+def _auto_title(text: str, max_len: int = 96) -> str:
     clean = re.sub(r"\s+", " ", (text or "").strip())
     if not clean:
         return "New Chat"
@@ -295,6 +295,9 @@ class StudioDB:
         self._conns: List[sqlite3.Connection] = []
         self._conn_lock = threading.Lock()
         self._write_lock = threading.RLock()
+        self._closed = False
+        self._fts_version = 1
+        self._vocab_index: Any = None
         try:
             self._init_schema()
             self.recover_incomplete_compaction_jobs()
@@ -351,6 +354,8 @@ class StudioDB:
                 conn.execute("ALTER TABLE chats ADD COLUMN active_epoch_id TEXT DEFAULT NULL;")
             if "compaction_enabled" not in cols:
                 conn.execute("ALTER TABLE chats ADD COLUMN compaction_enabled INTEGER NOT NULL DEFAULT 1;")
+            if "title_source" not in cols:
+                conn.execute("ALTER TABLE chats ADD COLUMN title_source TEXT NOT NULL DEFAULT 'heuristic';")
             msg_cols = {
                 r["name"]
                 for r in conn.execute("PRAGMA table_info(messages)").fetchall()
@@ -367,6 +372,10 @@ class StudioDB:
                 conn.execute("ALTER TABLE messages ADD COLUMN ctx_taint INTEGER NOT NULL DEFAULT 0;")
             if msg_cols and "blob_sha" not in msg_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN blob_sha TEXT NOT NULL DEFAULT '';")
+            if msg_cols and "tool_ms" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN tool_ms REAL NOT NULL DEFAULT 0;")
+            if msg_cols and "total_ms" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN total_ms REAL NOT NULL DEFAULT 0;")
             if msg_cols:
                 conn.execute("UPDATE messages SET origin_message_id = id WHERE origin_message_id = '';")
             mem_cols = {
@@ -410,9 +419,122 @@ class StudioDB:
             )
             # Backfill sanitized memories_fts entries for any pre-M3 rows missing from FTS.
             self._sync_missing_memories_fts(conn)
+            # One-time migration v2: close FTS secret leak (triggers, re-index via _index_message,
+            # redact existing titles, and backfill title_source).
+            uv_row = conn.execute("PRAGMA user_version;").fetchone()
+            user_ver = int(uv_row[0]) if uv_row else 0
+            if user_ver < 2:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute("DROP TRIGGER IF EXISTS messages_ai;")
+                    conn.execute("DROP TRIGGER IF EXISTS messages_au;")
+                    conn.execute("DROP TABLE IF EXISTS messages_vocab;")
+                    conn.execute("DROP TABLE IF EXISTS messages_fts;")
+                    conn.execute(
+                        """
+                        CREATE VIRTUAL TABLE messages_fts USING fts5(
+                            content,
+                            reasoning_content,
+                            chat_id UNINDEXED,
+                            message_id UNINDEXED
+                        );
+                        """
+                    )
+                    conn.execute(
+                        "CREATE VIRTUAL TABLE messages_vocab USING fts5vocab(messages_fts, 'row');"
+                    )
+                    all_msgs = conn.execute(
+                        "SELECT id, chat_id, content, reasoning_content FROM messages"
+                    ).fetchall()
+                    for m in all_msgs:
+                        self._index_message(
+                            conn,
+                            str(m["id"]),
+                            str(m["chat_id"]),
+                            str(m["content"] or ""),
+                            str(m["reasoning_content"] or ""),
+                        )
+                    all_chats = conn.execute("SELECT id, title FROM chats").fetchall()
+                    for ch in all_chats:
+                        cid_m = str(ch["id"])
+                        orig_title = str(ch["title"] or "")
+                        safe_title = redact_secrets(orig_title)
+                        first_u = conn.execute(
+                            "SELECT content FROM messages WHERE chat_id = ? AND role = 'user' ORDER BY seq ASC LIMIT 1",
+                            (cid_m,),
+                        ).fetchone()
+                        is_heur = orig_title == "New Chat"
+                        if not is_heur and first_u is not None:
+                            fu_raw = str(first_u["content"] or "")
+                            fu_safe = redact_secrets(fu_raw)
+                            heur_candidates = {
+                                _auto_title(fu_raw, 48),
+                                _auto_title(fu_safe, 48),
+                                _auto_title(fu_raw, 96),
+                                _auto_title(fu_safe, 96),
+                            }
+                            if orig_title in heur_candidates or safe_title in heur_candidates:
+                                is_heur = True
+                        new_src = "heuristic" if is_heur else "user"
+                        conn.execute(
+                            "UPDATE chats SET title = ?, title_source = ? WHERE id = ?",
+                            (safe_title, new_src, cid_m),
+                        )
+                    conn.execute("PRAGMA user_version = 2;")
+                    conn.execute("COMMIT")
+                except Exception:
+                    try:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+
+    @staticmethod
+    def _index_message(
+        conn: sqlite3.Connection,
+        message_id: str,
+        chat_id: str,
+        content: str,
+        reasoning: str = "",
+    ) -> None:
+        """Single authorized writer to messages_fts: always redacts secrets."""
+        conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (message_id,))
+        conn.execute(
+            "INSERT INTO messages_fts(content, reasoning_content, chat_id, message_id) VALUES (?, ?, ?, ?)",
+            (
+                redact_secrets(str(content or "")),
+                redact_secrets(str(reasoning or "")),
+                chat_id,
+                message_id,
+            ),
+        )
+
+    def get_vocab_index(self) -> Any:
+        if self._vocab_index is None:
+            from studio.search import VocabIndex
+
+            self._vocab_index = VocabIndex()
+        return self._vocab_index
+
+    def fts_version(self) -> int:
+        return self._fts_version
+
+    def _bump_fts_version(self) -> None:
+        self._fts_version += 1
+
+    def is_closed(self) -> bool:
+        return self._closed
 
     def close(self) -> None:
         """Close all tracked SQLite connections (safe for Windows temp cleanup)."""
+        self._closed = True
+        vi = self._vocab_index
+        if vi is not None:
+            try:
+                vi.wait_idle(timeout=2.0)
+            except Exception:
+                pass
         with self._conn_lock:
             conns = list(self._conns)
             self._conns.clear()
@@ -449,6 +571,7 @@ class StudioDB:
         if not (0.0 <= max_rt <= 86400.0):
             raise ValueError("max_runtime_s must be between 0 and 86400")
         clean_title = (title or "New Chat").strip() or "New Chat"
+        title_source = "heuristic" if clean_title == "New Chat" else "user"
         chat_id = uuid.uuid4().hex
         now = time.time()
         with self._write_lock:
@@ -456,14 +579,15 @@ class StudioDB:
             conn.execute(
                 """
                 INSERT INTO chats (
-                    id, title, created_at, updated_at,
+                    id, title, title_source, created_at, updated_at,
                     header_effort, current_effort, temperature, max_runtime_s,
                     web_mode, system_prompt, pinned, archived, project_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
                 """,
                 (
                     chat_id,
                     clean_title[:200],
+                    title_source,
                     now,
                     now,
                     norm_header,
@@ -635,89 +759,23 @@ class StudioDB:
             ).fetchall()
             return [dict(r) for r in rows]
 
-        fts_q = _build_fts_query(query)
-        like_q = f"%{query}%"
-        hits: Dict[str, Dict[str, Any]] = {}
+        from studio.search import search_chats
 
-        if fts_q:
-            try:
-                fts_rows = conn.execute(
-                    f"""
-                    SELECT
-                        c.*,
-                        COALESCE(p.name, '') AS project_name,
-                        (SELECT COUNT(*) FROM messages m WHERE m.chat_id = c.id) AS message_count,
-                        snippet(messages_fts, -1, '[', ']', '…', 12) AS snippet,
-                        messages_fts.message_id AS matched_message_id,
-                        bm25(messages_fts) AS rank
-                    FROM messages_fts
-                    JOIN chats c ON c.id = messages_fts.chat_id
-                    LEFT JOIN projects p ON p.id = c.project_id
-                    WHERE messages_fts MATCH ? {where_extra}
-                    ORDER BY rank ASC, c.pinned DESC, c.updated_at DESC
-                    LIMIT 200
-                    """,
-                    [fts_q] + filter_params,
-                ).fetchall()
-                for r in fts_rows:
-                    cid = r["id"]
-                    if cid not in hits:
-                        d = dict(r)
-                        d.pop("rank", None)
-                        hits[cid] = d
-            except sqlite3.OperationalError:
-                pass
-
-        # Also match chat titles and fall back to substring LIKE for symbol-heavy queries.
-        title_rows = conn.execute(
-            f"""
-            SELECT
-                c.*,
-                COALESCE(p.name, '') AS project_name,
-                (SELECT COUNT(*) FROM messages m WHERE m.chat_id = c.id) AS message_count,
-                '' AS snippet,
-                NULL AS matched_message_id
-            FROM chats c
-            LEFT JOIN projects p ON p.id = c.project_id
-            WHERE c.title LIKE ? {where_extra}
-            ORDER BY c.pinned DESC, c.updated_at DESC
-            LIMIT 100
-            """,
-            [like_q] + filter_params,
-        ).fetchall()
-        for r in title_rows:
-            cid = r["id"]
-            if cid not in hits:
-                hits[cid] = dict(r)
-
-        if not fts_q:
-            like_msg_rows = conn.execute(
-                f"""
-                SELECT
-                    c.*,
-                    COALESCE(p.name, '') AS project_name,
-                    (SELECT COUNT(*) FROM messages m WHERE m.chat_id = c.id) AS message_count,
-                    substr(m.content, 1, 140) AS snippet,
-                    m.id AS matched_message_id
-                FROM messages m
-                JOIN chats c ON c.id = m.chat_id
-                LEFT JOIN projects p ON p.id = c.project_id
-                WHERE (m.content LIKE ? OR m.reasoning_content LIKE ?) {where_extra}
-                ORDER BY c.pinned DESC, c.updated_at DESC
-                LIMIT 100
-                """,
-                [like_q, like_q] + filter_params,
-            ).fetchall()
-            for r in like_msg_rows:
-                cid = r["id"]
-                if cid not in hits:
-                    d = dict(r)
-                    d["snippet"] = redact_secrets(str(d.get("snippet") or ""))
-                    hits[cid] = d
-
-        results = list(hits.values())
-        results.sort(key=lambda r: (int(r.get("pinned") or 0), float(r.get("updated_at") or 0.0)), reverse=True)
-        return results
+        scope = pf if pf in ("all", "free") or pf else "all"
+        sr = search_chats(self, query, scope=scope, limit=200, include_archived=include_archived)
+        out: List[Dict[str, Any]] = []
+        for item in sr.get("results") or []:
+            chat_row = self.get_chat(str(item["chat_id"]), include_messages=False)
+            if chat_row is None:
+                continue
+            hits = item.get("hits") or []
+            first_hit = hits[0] if hits else None
+            raw_snip = str(first_hit.get("snippet") or "") if first_hit else ""
+            chat_row["project_name"] = str(item.get("project_name") or "")
+            chat_row["snippet"] = raw_snip.replace("\x02", "[").replace("\x03", "]")
+            chat_row["matched_message_id"] = first_hit.get("message_id") if first_hit else None
+            out.append(chat_row)
+        return out
 
     def get_chat(self, chat_id: str, include_messages: bool = True) -> Optional[Dict[str, Any]]:
         conn = self._get_conn()
@@ -772,6 +830,7 @@ class StudioDB:
         }
         updates: List[str] = []
         params: List[Any] = []
+        pending_title: Optional[str] = None
         for k, v in fields.items():
             if k not in allowed:
                 continue
@@ -811,8 +870,7 @@ class StudioDB:
                 clean = str(v).strip()
                 if not clean:
                     raise ValueError("title cannot be empty")
-                updates.append("title = ?")
-                params.append(clean[:200])
+                pending_title = clean[:200]
             elif k == "system_prompt":
                 updates.append("system_prompt = ?")
                 params.append(str(v if v is not None else ""))
@@ -831,15 +889,68 @@ class StudioDB:
 
         with self._write_lock:
             conn = self._get_conn()
-            existing = conn.execute("SELECT id FROM chats WHERE id = ?", (chat_id,)).fetchone()
+            existing = conn.execute("SELECT id, title FROM chats WHERE id = ?", (chat_id,)).fetchone()
             if existing is None:
                 return None
+            if pending_title is not None and pending_title != str(existing["title"] or ""):
+                updates.append("title = ?")
+                params.append(pending_title)
+                updates.append("title_source = 'user'")
             if updates:
                 updates.append("updated_at = ?")
                 params.append(time.time())
                 params.append(chat_id)
                 conn.execute(f"UPDATE chats SET {', '.join(updates)} WHERE id = ?", params)
         return self.get_chat(chat_id, include_messages=False)
+
+    def set_llm_title(self, chat_id: str, title: str, expected_history_rev: int) -> bool:
+        """Atomically save an LLM-generated title without touching updated_at or user titles."""
+        clean = str(title or "").strip()[:200]
+        if not clean:
+            return False
+        with self._write_lock:
+            conn = self._get_conn()
+            cur = conn.execute(
+                "UPDATE chats SET title = ?, title_source = 'llm' "
+                "WHERE id = ? AND title_source = 'heuristic' AND history_rev = ?",
+                (clean, chat_id, int(expected_history_rev)),
+            )
+            return cur.rowcount > 0
+
+    def reset_title_source_heuristic(self, chat_id: str) -> bool:
+        """Explicitly mark a chat's title_source back to 'heuristic' for forced retitling."""
+        with self._write_lock:
+            conn = self._get_conn()
+            cur = conn.execute(
+                "UPDATE chats SET title_source = 'heuristic' WHERE id = ?",
+                (chat_id,),
+            )
+            return cur.rowcount > 0
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        """Fetch a persisted Studio setting value, or default if absent."""
+        k = str(key or "").strip()
+        if not k:
+            return default
+        conn = self._get_conn()
+        row = conn.execute("SELECT value FROM studio_settings WHERE key = ?", (k,)).fetchone()
+        if row is None:
+            return default
+        return str(row["value"])
+
+    def set_setting(self, key: str, value: str) -> None:
+        """Persist a Studio setting key/value pair."""
+        k = str(key or "").strip()
+        if not k:
+            raise ValueError("Setting key cannot be empty")
+        now = time.time()
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute(
+                "INSERT INTO studio_settings(key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (k, str(value if value is not None else ""), now),
+            )
 
     def delete_chat(self, chat_id: str) -> bool:
         with self._write_lock:
@@ -850,7 +961,10 @@ class StudioDB:
                 conn.execute("DELETE FROM epoch_ops WHERE epoch_id = ?", (eid,))
             conn.execute("DELETE FROM epochs WHERE chat_id = ?", (chat_id,))
             conn.execute("DELETE FROM compaction_jobs WHERE chat_id = ?", (chat_id,))
+            conn.execute("DELETE FROM messages_fts WHERE chat_id = ?", (chat_id,))
             cur = conn.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
+            if cur.rowcount > 0:
+                self._bump_fts_version()
             return cur.rowcount > 0
 
     def create_attachment(
@@ -992,6 +1106,8 @@ class StudioDB:
         think_tokens: int = 0,
         answer_tokens: int = 0,
         think_ms: float = 0.0,
+        tool_ms: float = 0.0,
+        total_ms: float = 0.0,
         decode_tps: float = 0.0,
         prompt_tokens: int = 0,
         cached_tokens: int = 0,
@@ -1012,7 +1128,7 @@ class StudioDB:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 chat_row = conn.execute(
-                    "SELECT title FROM chats WHERE id = ?", (chat_id,)
+                    "SELECT title, title_source FROM chats WHERE id = ?", (chat_id,)
                 ).fetchone()
                 if chat_row is None:
                     conn.execute("ROLLBACK")
@@ -1035,9 +1151,9 @@ class StudioDB:
                     INSERT INTO messages (
                         id, chat_id, parent_id, origin_message_id, seq, role, content, reasoning_content,
                         tool_calls_json, effort_used, think_tokens, answer_tokens,
-                        think_ms, decode_tps, prompt_tokens, cached_tokens, memory_tail,
+                        think_ms, tool_ms, total_ms, decode_tps, prompt_tokens, cached_tokens, memory_tail,
                         taint, ctx_taint, blob_sha, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         msg_id,
@@ -1053,6 +1169,8 @@ class StudioDB:
                         int(think_tokens or 0),
                         int(answer_tokens or 0),
                         float(think_ms or 0.0),
+                        float(tool_ms or 0.0),
+                        float(total_ms or 0.0),
                         float(decode_tps or 0.0),
                         int(prompt_tokens or 0),
                         int(cached_tokens or 0),
@@ -1063,19 +1181,18 @@ class StudioDB:
                         now,
                     ),
                 )
-                # Ensure messages_fts holds secret-redacted text while messages stays byte-exact.
-                safe_ct = redact_secrets(str(content))
-                safe_rc = redact_secrets(str(reasoning_content))
-                if safe_ct != str(content) or safe_rc != str(reasoning_content):
-                    conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (msg_id,))
+                # Only _index_message may write to messages_fts; it always redacts secrets.
+                self._index_message(conn, msg_id, chat_id, str(content), str(reasoning_content))
+                if (
+                    auto_title_first_user
+                    and role == "user"
+                    and seq == 1
+                    and (chat_row["title"] == "New Chat" or str(chat_row["title_source"] or "heuristic") == "heuristic")
+                    and str(chat_row["title_source"] or "heuristic") != "user"
+                ):
                     conn.execute(
-                        "INSERT INTO messages_fts(content, reasoning_content, chat_id, message_id) VALUES (?, ?, ?, ?)",
-                        (safe_ct, safe_rc, chat_id, msg_id),
-                    )
-                if auto_title_first_user and role == "user" and seq == 1 and chat_row["title"] == "New Chat":
-                    conn.execute(
-                        "UPDATE chats SET title = ?, updated_at = ? WHERE id = ?",
-                        (_auto_title(content), now, chat_id),
+                        "UPDATE chats SET title = ?, title_source = 'heuristic', updated_at = ? WHERE id = ?",
+                        (_auto_title(redact_secrets(str(content))), now, chat_id),
                     )
                 else:
                     conn.execute(
@@ -1083,6 +1200,7 @@ class StudioDB:
                         (now, chat_id),
                     )
                 conn.execute("COMMIT")
+                self._bump_fts_version()
             except Exception:
                 try:
                     conn.execute("ROLLBACK")
@@ -1102,6 +1220,8 @@ class StudioDB:
             "think_tokens",
             "answer_tokens",
             "think_ms",
+            "tool_ms",
+            "total_ms",
             "decode_tps",
             "prompt_tokens",
             "cached_tokens",
@@ -1120,7 +1240,7 @@ class StudioDB:
                 params.append(int(v or 0))
             elif k in ("taint", "ctx_taint"):
                 params.append(clamp_taint(v))
-            elif k in ("think_ms", "decode_tps"):
+            elif k in ("think_ms", "tool_ms", "total_ms", "decode_tps"):
                 params.append(float(v or 0.0))
             else:
                 params.append(str(v))
@@ -1138,14 +1258,14 @@ class StudioDB:
                 row = conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
                 if row is not None:
                     if "content" in fields or "reasoning_content" in fields:
-                        safe_ct = redact_secrets(str(row["content"] or ""))
-                        safe_rc = redact_secrets(str(row["reasoning_content"] or ""))
-                        if safe_ct != str(row["content"] or "") or safe_rc != str(row["reasoning_content"] or ""):
-                            conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (message_id,))
-                            conn.execute(
-                                "INSERT INTO messages_fts(content, reasoning_content, chat_id, message_id) VALUES (?, ?, ?, ?)",
-                                (safe_ct, safe_rc, row["chat_id"], message_id),
-                            )
+                        self._index_message(
+                            conn,
+                            message_id,
+                            str(row["chat_id"]),
+                            str(row["content"] or ""),
+                            str(row["reasoning_content"] or ""),
+                        )
+                        self._bump_fts_version()
                     conn.execute(
                         "UPDATE chats SET updated_at = ? WHERE id = ?",
                         (time.time(), row["chat_id"]),
@@ -1457,11 +1577,28 @@ class StudioDB:
                     """,
                     (now, chat_id),
                 )
-                conn.execute(
-                    "UPDATE chats SET history_rev = history_rev + 1, active_epoch_id = ?, updated_at = ? WHERE id = ?",
-                    (new_active_ep, now, chat_id),
-                )
+                if int(target["seq"]) == 1:
+                    t_src_row = conn.execute(
+                        "SELECT title_source FROM chats WHERE id = ?", (chat_id,)
+                    ).fetchone()
+                    if t_src_row is not None and str(t_src_row["title_source"] or "heuristic") != "user":
+                        conn.execute(
+                            "UPDATE chats SET title = 'New Chat', title_source = 'heuristic', "
+                            "history_rev = history_rev + 1, active_epoch_id = ?, updated_at = ? WHERE id = ?",
+                            (new_active_ep, now, chat_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE chats SET history_rev = history_rev + 1, active_epoch_id = ?, updated_at = ? WHERE id = ?",
+                            (new_active_ep, now, chat_id),
+                        )
+                else:
+                    conn.execute(
+                        "UPDATE chats SET history_rev = history_rev + 1, active_epoch_id = ?, updated_at = ? WHERE id = ?",
+                        (new_active_ep, now, chat_id),
+                    )
                 conn.execute("COMMIT")
+                self._bump_fts_version()
             except Exception:
                 try:
                     if conn.in_transaction:
@@ -1498,19 +1635,21 @@ class StudioDB:
                 branch_title = branch_title[:200]
                 new_chat_id = uuid.uuid4().hex
 
+                src_title_source = str(src_chat["title_source"] or "heuristic") if "title_source" in src_chat.keys() else "heuristic"
                 conn.execute(
                     """
                     INSERT INTO chats (
-                        id, title, created_at, updated_at,
+                        id, title, title_source, created_at, updated_at,
                         header_effort, current_effort, temperature, max_runtime_s,
                         web_mode, web_tools_ever_enabled, system_prompt, pinned, archived,
                         project_id, parent_chat_id, branch_from_msg_id, history_rev,
                         context_header, active_epoch_id, compaction_enabled
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0, ?, NULL, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0, ?, NULL, ?)
                     """,
                     (
                         new_chat_id,
                         branch_title,
+                        src_title_source,
                         now,
                         now,
                         src_chat["header_effort"],
@@ -1548,9 +1687,9 @@ class StudioDB:
                         INSERT INTO messages (
                             id, chat_id, parent_id, origin_message_id, seq, role, content,
                             reasoning_content, tool_calls_json, effort_used, think_tokens,
-                            answer_tokens, think_ms, decode_tps, prompt_tokens, cached_tokens,
+                            answer_tokens, think_ms, tool_ms, total_ms, decode_tps, prompt_tokens, cached_tokens,
                             memory_tail, taint, ctx_taint, blob_sha, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             new_mid,
@@ -1566,6 +1705,8 @@ class StudioDB:
                             m["think_tokens"],
                             m["answer_tokens"],
                             m["think_ms"],
+                            m["tool_ms"] if "tool_ms" in m_keys else 0.0,
+                            m["total_ms"] if "total_ms" in m_keys else 0.0,
                             m["decode_tps"],
                             m["prompt_tokens"],
                             m["cached_tokens"],
@@ -1575,6 +1716,13 @@ class StudioDB:
                             m["blob_sha"] if "blob_sha" in m_keys else "",
                             m["created_at"],
                         ),
+                    )
+                    self._index_message(
+                        conn,
+                        new_mid,
+                        new_chat_id,
+                        str(m["content"] or ""),
+                        str(m["reasoning_content"] or ""),
                     )
                     src_atts = conn.execute(
                         "SELECT * FROM attachments WHERE message_id = ? ORDER BY sort_order ASC, created_at ASC",
@@ -1730,6 +1878,8 @@ class StudioDB:
                     draft = {"content": str(target["content"] or ""), "attachments": draft_atts}
 
                 conn.execute("COMMIT")
+                if src_msgs:
+                    self._bump_fts_version()
             except Exception:
                 try:
                     if conn.in_transaction:
@@ -2529,6 +2679,13 @@ class StudioDB:
             (chat_id,),
         ).fetchone()
         return _row_to_dict(row)
+
+    def has_active_compaction_job(self) -> bool:
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT 1 FROM compaction_jobs WHERE state NOT IN ('done', 'failed') LIMIT 1"
+        ).fetchone()
+        return row is not None
 
     def get_chat_last_seq(self, chat_id: str) -> int:
         conn = self._get_conn()
