@@ -104,6 +104,7 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_longctx_4m_controller.cu
     csrc/nemochonk/nemochonk_moe_pool.cu
     csrc/nemochonk/nemochonk_engine.cu
+    csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu
 )
 
 set(NEFON_HOST_SOURCES
@@ -194,6 +195,11 @@ add_custom_command(TARGET megaslot-lsa-dump POST_BUILD
             "$<TARGET_FILE:megaslot-lsa-dump>"
             "$<TARGET_FILE_DIR:megaslot-lsa-dump>/nefon-lsa-dump${CMAKE_EXECUTABLE_SUFFIX}"
     COMMENT "Installing backward-compatible nefon-lsa-dump launcher copy")
+
+# Standalone CPU Tier-2 --clm-cold offline packer (header-only, no nefon_core).
+add_executable(megaslot-clm-pack tools/megaslot_clm_pack.cpp)
+target_include_directories(megaslot-clm-pack PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 # ---------------------------------------------------------------------------
 # Tests. `ctest` in the build dir runs every test that needs no model weights.
@@ -661,6 +667,30 @@ if(BUILD_TESTING)
     target_include_directories(test_nemochonk_fast_apply_drafter PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_nemochonk_fast_apply_drafter COMMAND test_nemochonk_fast_apply_drafter)
+
+    # CPU-only: W14-1 Fast-Apply opt-in gate (NEFON_FAST_APPLY_DRAFT) + lazy drafter holder.
+    add_executable(test_fast_apply_optin_cpu tests/test_fast_apply_optin_cpu.cpp)
+    target_include_directories(test_fast_apply_optin_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_fast_apply_optin_cpu COMMAND test_fast_apply_optin_cpu)
+
+    # CPU-only: Wave-4D Hybrid QKLT-K32 + WHT-V2 + R-QKLT KV codec & L1 sketch suite.
+    add_executable(test_qklt_kv_cpu tests/test_qklt_kv_cpu.cpp)
+    target_include_directories(test_qklt_kv_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_qklt_kv_cpu COMMAND test_qklt_kv_cpu)
+
+    # CPU-only: Wave-4D K3 GDP-Left-Fold 0-LDS kernel CPU reference & toggle suite.
+    add_executable(test_gdp_vgpr_fold_cpu tests/test_gdp_vgpr_fold_cpu.cpp)
+    target_include_directories(test_gdp_vgpr_fold_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_gdp_vgpr_fold_cpu COMMAND test_gdp_vgpr_fold_cpu)
+
+    # CPU-only: Wave-4D tombstone-journal HTTP/state bridge contract suite.
+    add_executable(test_tombstone_http_cpu tests/test_tombstone_http_cpu.cpp)
+    target_include_directories(test_tombstone_http_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_tombstone_http_cpu COMMAND test_tombstone_http_cpu)
 
     # CPU-only: Wave-4B Stein-MC-DSA (0B Global C_bar + 4B 16-Atom), YaRN-lnN & Coupled Beta-CDER.
     add_executable(test_mc_dsa_stein_cpu tests/test_mc_dsa_stein_cpu.cpp)

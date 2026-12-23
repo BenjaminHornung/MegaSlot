@@ -715,7 +715,13 @@ inline const std::vector<Spec>& registry() {
         detail::mk_bool("NEFON_WARM_CHUNK_PREEMPT", "1",
                         "P2-C: preempt /api/warm cleanly at 512-token chunk boundaries without losing progress (default 1)"),
         detail::mk_int("NEFON_PERSISTENT_MAX_NUDGES", "6", 0, 32,
-                       "Maximum continuous persistent-reasoning verification nudges per turn (tool turns capped at 2; default 6)"),
+                       "Maximum continuous persistent-reasoning verification nudges per turn (tool turns capped at 3; default 6)"),
+        // ---- W14-1 Fast-Apply file-buffer drafter opt-in ----
+        detail::mk_bool("NEFON_FAST_APPLY_DRAFT", "0",
+                        "W14-1: opt-in Fast-Apply file-buffer drafter + unified lossless multi-source speculative scheduler (default 0)"),
+        // ---- W4D-4 tombstone-journal HTTP bridge opt-in ----
+        detail::mk_str("NEFON_TOMBSTONE_JOURNAL", "0", nullptr,
+                       "Opt-in tombstone-journal HTTP bridge (W4D-4): 0/off/false/no/empty = disabled (zero overhead); 1/on/true/yes = enabled in-memory; any other value = enabled with that directory as snapshot_path (load_on_init + persist_on_close)"),
     };
     return reg;
 }
