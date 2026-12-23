@@ -2348,6 +2348,7 @@ public:
         struct ActiveTensorView {
             const OpDiagLayerScaleDelta* tensor = nullptr;
             float scale = 0.0f;
+            float slot_clamp = 0.0f;
         };
         std::unordered_map<uint64_t, std::array<ActiveTensorView, kMaxOpDiagSlots>> active_map;
         std::unordered_map<uint64_t, uint8_t> active_counts;
@@ -2372,7 +2373,10 @@ public:
                 }
                 const uint64_t lk = opdiag_pack_layer_kind_key(ord, t.kind);
                 uint8_t& cnt = active_counts[lk];
-                active_map[lk][cnt++] = ActiveTensorView{&t, sc};
+                const float sl_clamp = (std::isfinite(d->clamp_limit) && d->clamp_limit > 0.0f)
+                    ? d->clamp_limit
+                    : clamp_limit;
+                active_map[lk][cnt++] = ActiveTensorView{&t, sc, sl_clamp};
                 for (uint32_t e = 0; e < t.num_experts; ++e) {
                     const ExpertSlot& es = entries_[layer_expert_offset_[ord] + e];
                     if (is_ff ? !es.captured_ff : !es.captured) continue;
@@ -2457,10 +2461,17 @@ public:
                     if (e >= td.num_experts) continue;
                     touched_any_expert = true;
                     const float sc = (*views)[m].scale;
+                    const float sl_clamp = (*views)[m].slot_clamp;
                     if (td.is_fp16()) {
                         const uint16_t* row = td.row_f16(e);
                         for (size_t i = 0; i < dim; ++i) {
-                            const float sum = delta_scratch_[i] + sc * fp16_bits_to_f32(row[i]);
+                            const float raw_term = sc * fp16_bits_to_f32(row[i]);
+                            float clamped_term = 0.0f;
+                            if (!opdiag_clamp_delta(raw_term, sl_clamp, clamped_term)) {
+                                std::fill_n(delta_scratch_.data(), dim, 0.0f);
+                                return fail("opdiag: non-finite scaled delta term");
+                            }
+                            const float sum = delta_scratch_[i] + clamped_term;
                             if (!std::isfinite(sum)) {
                                 std::fill_n(delta_scratch_.data(), dim, 0.0f);
                                 return fail("opdiag: non-finite accumulated delta sum");
@@ -2470,7 +2481,13 @@ public:
                     } else {
                         const float* row = td.row_f32(e);
                         for (size_t i = 0; i < dim; ++i) {
-                            const float sum = delta_scratch_[i] + sc * row[i];
+                            const float raw_term = sc * row[i];
+                            float clamped_term = 0.0f;
+                            if (!opdiag_clamp_delta(raw_term, sl_clamp, clamped_term)) {
+                                std::fill_n(delta_scratch_.data(), dim, 0.0f);
+                                return fail("opdiag: non-finite scaled delta term");
+                            }
+                            const float sum = delta_scratch_[i] + clamped_term;
                             if (!std::isfinite(sum)) {
                                 std::fill_n(delta_scratch_.data(), dim, 0.0f);
                                 return fail("opdiag: non-finite accumulated delta sum");

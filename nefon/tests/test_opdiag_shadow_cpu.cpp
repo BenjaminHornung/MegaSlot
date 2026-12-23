@@ -1274,7 +1274,42 @@ void test_prefix_seed_xor_outer_limit_and_ff_bytes() {
     std::filesystem::remove(st_path);
     std::filesystem::remove(js_path);
 
-    // 4. OpDiagPoolStatus::ff_shadow_bytes field mirrors ff_base_shadow_bytes().
+    // 4. Verify outer_limit tightening (d_tight.clamp_limit == 0.12f) is actually
+    //    enforced during GPU/host recomposition even when global clamp_limit == 0.25f!
+    {
+        OpDiagShadowState cshadow;
+        cshadow.configure({2}, 4u);
+        std::vector<uint16_t> base_ones(4u, f32_to_fp16_rn_clamped(1.0f));
+        std::vector<uint16_t> dev_s0(4u, 0), dev_s1(4u, 0), dev_s2(4u, 0), dev_s3(4u, 0);
+        CHECK(cshadow.capture_expert(0, 0, base_ones.data(), base_ones.data(), dev_s0.data(), dev_s1.data()));
+        CHECK(cshadow.capture_expert(0, 1, base_ones.data(), base_ones.data(), dev_s2.data(), dev_s3.data()));
+        cshadow.finalize_capture();
+
+        // d_tight has non-zero positive/negative values; scale=100.0f saturates above both 0.12 and 0.25.
+        std::unordered_map<uint32_t, uint32_t> smap{{5u, 0u}};
+        std::array<OpDiagDeltaActiveSlot, kMaxOpDiagSlots> cslots{};
+        cslots[0] = OpDiagDeltaActiveSlot{&d_tight, 100.0f};
+        std::vector<OpDiagShadowState::UploadItem> cuploads;
+        CHECK(cshadow.recompose_delta_slots(cslots, 0.25f, &smap, cuploads, nullptr, 0, false, &err));
+        CHECK(!cuploads.empty());
+        const uint16_t exp_pos_012 = opdiag_recompose_scalar_clamped(base_ones[0], 0.12f, 0.12f);
+        const uint16_t exp_neg_012 = opdiag_recompose_scalar_clamped(base_ones[0], -0.12f, 0.12f);
+        const uint16_t exp_pos_025 = opdiag_recompose_scalar_clamped(base_ones[0], 0.25f, 0.25f);
+        CHECK(exp_pos_012 != exp_pos_025);
+        int checked_clamped = 0;
+        for (const auto& u : cuploads) {
+            for (size_t i = 0; i < u.bytes / sizeof(uint16_t); ++i) {
+                const uint16_t got = u.host_src[i];
+                if (got != base_ones[0]) {
+                    CHECK(got == exp_pos_012 || got == exp_neg_012);
+                    ++checked_clamped;
+                }
+            }
+        }
+        CHECK(checked_clamped > 0);
+    }
+
+    // 5. OpDiagPoolStatus::ff_shadow_bytes field mirrors ff_base_shadow_bytes().
     OpDiagShadowState shadow;
     shadow.configure({2}, 16u);
     CHECK(shadow.configure_ff_shadow({32u}));
