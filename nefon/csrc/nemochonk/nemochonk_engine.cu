@@ -171,8 +171,39 @@ void nemochonk_gdp_wy_set_committed_kernel(
 struct Pb64LogState {
     bool active_logged = false;
     bool inactive_logged = false;
+    bool diag_logged = false;
 };
+static std::mutex g_pb64_log_state_mtx;
 static std::unordered_map<const void*, Pb64LogState> g_pb64_log_state_map;
+
+inline bool pb64_mark_inactive_logged(const void* key) {
+    std::lock_guard<std::mutex> lk(g_pb64_log_state_mtx);
+    Pb64LogState& st = g_pb64_log_state_map[key];
+    if (st.inactive_logged) return false;
+    st.inactive_logged = true;
+    return true;
+}
+
+inline bool pb64_mark_active_logged(const void* key) {
+    std::lock_guard<std::mutex> lk(g_pb64_log_state_mtx);
+    Pb64LogState& st = g_pb64_log_state_map[key];
+    if (st.active_logged) return false;
+    st.active_logged = true;
+    return true;
+}
+
+inline bool pb64_mark_diag_logged(const void* key) {
+    std::lock_guard<std::mutex> lk(g_pb64_log_state_mtx);
+    Pb64LogState& st = g_pb64_log_state_map[key];
+    if (st.diag_logged) return false;
+    st.diag_logged = true;
+    return true;
+}
+
+inline void erase_pb64_log_state(const void* key) {
+    std::lock_guard<std::mutex> lk(g_pb64_log_state_mtx);
+    g_pb64_log_state_map.erase(key);
+}
 
 std::string derive_qscale_name(const std::string& weight_name) {
     static constexpr const char kSuffix[] = ".weight";
@@ -1485,6 +1516,7 @@ void NemoChonkEngine::release() {
     idx_score_rows_ = 0;
     erase_engine_stream_index_state(this);
     erase_engine_block3_state(this);
+    erase_pb64_log_state(this);
     if (h_mtp_ctrl_)      { (void)cudaFreeHost(h_mtp_ctrl_); h_mtp_ctrl_ = nullptr; }
     h_mtp_pos_ = nullptr;
     if (h_turbo_v3_ctrl_) { (void)cudaFreeHost(h_turbo_v3_ctrl_); h_turbo_v3_ctrl_ = nullptr; }
@@ -1589,6 +1621,8 @@ void NemoChonkEngine::release() {
     d_pb64_overflow_flag_ = nullptr;
     d_pb64_warm_tau_ = nullptr;
     d_pb64_tau_active_ = nullptr;
+    d_pb64_prev_topk_ = nullptr;
+    d_pb64_prev_counts_ = nullptr;
     pb64_last_active_count_ = 0;
     pb64_last_pruned_pages_ = 0;
     pb64_prune_calls_ = 0;
@@ -3773,14 +3807,22 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         d_pb64_overflow_flag_ = arena_.alloc_typed<int32_t>(1, "page_balsa64_overflow_flag");
         d_pb64_warm_tau_ = arena_.alloc_typed<float>(size_t(MAX_SPEC_K + 1), "page_balsa64_warm_tau");
         d_pb64_tau_active_ = arena_.alloc_typed<int32_t>(size_t(MAX_SPEC_K + 1), "page_balsa64_tau_active");
+        const size_t pb64_prev_topk_elems =
+            size_t(MAX_SPEC_K + 1) * size_t(std::max<int>(1, cfg_.dsa_topk));
+        d_pb64_prev_topk_ = arena_.alloc_typed<int32_t>(pb64_prev_topk_elems, "page_balsa64_prev_topk");
+        d_pb64_prev_counts_ = arena_.alloc_typed<int32_t>(size_t(MAX_SPEC_K + 1), "page_balsa64_prev_counts");
         HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_pages_, 0, pb64_entries * sizeof(page_balsa64::PageBalsa64Entry), stream_));
         HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_active_count_, 0, sizeof(int32_t), stream_));
         HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_overflow_flag_, 0, sizeof(int32_t), stream_));
         HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_warm_tau_, 0, size_t(MAX_SPEC_K + 1) * sizeof(float), stream_));
         HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_tau_active_, 0, size_t(MAX_SPEC_K + 1) * sizeof(int32_t), stream_));
+        HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_prev_topk_, 0, pb64_prev_topk_elems * sizeof(int32_t), stream_));
+        HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_prev_counts_, 0, size_t(MAX_SPEC_K + 1) * sizeof(int32_t), stream_));
         const double pb64_mib =
             double(page_balsa64::page_balsa64_vram_bytes(static_cast<size_t>(max_seq_len_), pb64_num_layers_)) /
             (1024.0 * 1024.0);
+        const double pb64_prev_kib =
+            double((pb64_prev_topk_elems + size_t(MAX_SPEC_K + 1)) * sizeof(int32_t)) / 1024.0;
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
         const longctx4m::LongCtx4MConfig lc_cfg = longctx4m::load_longctx_4m_config_from_env();
         longctx4m::LongCtx4MBudgetRequest lc_req{};
@@ -3790,13 +3832,14 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         lc_req.bf16_fused = dsa_idx_bf16_fused_;
         const longctx4m::LongCtx4MBudgetPlan lc_plan = longctx4m::compute_longctx_4m_budget(lc_req, lc_cfg);
         std::fprintf(stderr,
-            "[nemochonk] Page-BALSA-64 ON: max_seq=%d pages/L=%d layers=%d vram=%.2f MiB (LongCtx4M backing=%s, k4v2_9L=%.2f GiB)\n",
-            max_seq_len_, pb64_max_pages_, pb64_num_layers_, pb64_mib,
+            "[nemochonk] Page-BALSA-64 ON: max_seq=%d pages/L=%d layers=%d vram=%.2f MiB (+%.1f KiB prev_topk, LongCtx4M backing=%s, k4v2_9L=%.2f GiB)\n",
+            max_seq_len_, pb64_max_pages_, pb64_num_layers_, pb64_mib, pb64_prev_kib,
             longctx4m::kv_backing_mode_name(lc_plan.kv_backing_mode),
             double(lc_plan.k4v2_9l_host_bytes) / (1024.0 * 1024.0 * 1024.0));
         std::fflush(stderr);
 #else
         (void)pb64_mib;
+        (void)pb64_prev_kib;
 #endif
     }
 
@@ -6120,6 +6163,40 @@ void NemoChonkEngine::refresh_page_balsa64_tail_pages(int start_tok, int count) 
     if (end_tok_excl <= start_tok || start_tok < 0) {
         return;
     }
+    const bool log_pb64 = resolve_bool_env("NEFON_DSA_PAGE_BALSA64_LOG", false);
+    const bool emit_diag =
+        pb64_prune_consumer_ready_ && pb64_prune_calls_ > 0 &&
+        start_tok >= 65536 && count <= (MAX_SPEC_K + 1) &&
+        d_pb64_active_count_ != nullptr && d_pb64_overflow_flag_ != nullptr &&
+        d_pb64_tau_active_ != nullptr &&
+        (log_pb64 || pb64_mark_diag_logged(this));
+    if (emit_diag) {
+        int32_t h_active_pages = 0;
+        int32_t h_ovf = 0;
+        int32_t h_tau_active[MAX_SPEC_K + 1] = {};
+        const cudaError_t e1 = cudaMemcpyAsync(
+            &h_active_pages, d_pb64_active_count_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        const cudaError_t e2 = cudaMemcpyAsync(
+            &h_ovf, d_pb64_overflow_flag_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        const cudaError_t e3 = cudaMemcpyAsync(
+            h_tau_active, d_pb64_tau_active_, size_t(count) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        if (e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess &&
+            cudaStreamSynchronize(stream_) == cudaSuccess) {
+            const int total_causal_pages =
+                static_cast<int>(page_balsa64::page_balsa64_num_pages(static_cast<size_t>(end_tok_excl)));
+            int tau_on = 0;
+            for (int m = 0; m < count; ++m) {
+                if (h_tau_active[m] != 0) ++tau_on;
+            }
+            pb64_last_active_count_ = h_active_pages;
+            pb64_last_pruned_pages_ = std::max(0, total_causal_pages - h_active_pages);
+            std::fprintf(stderr,
+                "[nemochonk] Page-BALSA-64 diag: past_len=%d M=%d tau_active=%d/%d active_pages=%d/%d pruned=%d ovf=%d\n",
+                start_tok, count, tau_on, count, h_active_pages, total_causal_pages,
+                pb64_last_pruned_pages_, h_ovf);
+            std::fflush(stderr);
+        }
+    }
     const int p0 = std::clamp(start_tok / page_balsa64::kPageSize, 0, pb64_max_pages_ - 1);
     const int p1 = std::clamp((end_tok_excl - 1) / page_balsa64::kPageSize, p0, pb64_max_pages_ - 1);
     const int n_pages = p1 - p0 + 1;
@@ -6560,6 +6637,9 @@ void NemoChonkEngine::reset_sequence() {
         }
         if (d_pb64_tau_active_) {
             HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_tau_active_, 0, size_t(MAX_SPEC_K + 1) * sizeof(int32_t), stream_));
+        }
+        if (d_pb64_prev_counts_) {
+            HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_prev_counts_, 0, size_t(MAX_SPEC_K + 1) * sizeof(int32_t), stream_));
         }
         pb64_last_active_count_ = 0;
         pb64_last_pruned_pages_ = 0;
@@ -7052,9 +7132,7 @@ void NemoChonkEngine::run_mixer(
                 (d_idx_scores_ != nullptr) && (M > 0) &&
                 (pb64_score_stride <= (si_state.scores_buf_bytes / sizeof(float)) / static_cast<size_t>(M));
             if (page_balsa64_active_ && dsa_sparse_mode && past_len >= 65536 && !pb64_scores_fit) {
-                Pb64LogState& log_st = g_pb64_log_state_map[this];
-                if (!log_st.inactive_logged) {
-                    log_st.inactive_logged = true;
+                if (pb64_mark_inactive_logged(this)) {
                     std::fprintf(stderr,
                         "[nemochonk] Page-BALSA-64 Stage-2 inactive: %s=%zu < need=%zu (M=%d * max_seq_len=%d * 4 B); falling back to %s\n",
                         (d_idx_scores_ == nullptr) ? "d_idx_scores(null)"
@@ -7071,15 +7149,15 @@ void NemoChonkEngine::run_mixer(
                 dsa_sparse_mode && pb64_scores_fit &&
                 past_len >= 65536 && M <= page_balsa64::kMaxVerifyM &&
                 M <= (MAX_SPEC_K + 1) && idx_h == page_balsa64::kHeads &&
+                cfg_.dsa_topk > 0 &&
                 idx_o >= 0 && idx_o < pb64_num_layers_ && d_pb64_pages_ != nullptr &&
                 d_pb64_active_pages_ != nullptr && d_pb64_active_count_ != nullptr &&
                 d_pb64_overflow_flag_ != nullptr && d_pb64_warm_tau_ != nullptr &&
                 d_pb64_tau_active_ != nullptr &&
+                d_pb64_prev_topk_ != nullptr && d_pb64_prev_counts_ != nullptr &&
                 d_idx_topk_ != nullptr && d_idx_counts_ != nullptr;
             if (use_pb64_stage2) {
-                Pb64LogState& log_st = g_pb64_log_state_map[this];
-                if (!log_st.active_logged) {
-                    log_st.active_logged = true;
+                if (pb64_mark_active_logged(this)) {
                     std::fprintf(stderr,
                         "[nemochonk] Page-BALSA-64 Stage-2 ACTIVE: past_len=%d M=%d stride=%zu topk=%d max_pages=%d\n",
                         past_len, M, pb64_score_stride, cfg_.dsa_topk, pb64_max_pages_);
@@ -7089,13 +7167,13 @@ void NemoChonkEngine::run_mixer(
                     ? page_balsa64::KeyFormat::kInt4Wht128
                     : page_balsa64::KeyFormat::kFp8E4M3Fn;
                 if (spec.dsa_ordinal == 0 || idx_o == 0) {
-                    // Layer 0 keeps all causally visible pages (seeds exact d_idx_topk_ for layer 1+).
+                    // Layer 0 keeps all causally visible pages (seeds dedicated d_pb64_prev_topk_ for layer 1+).
                     HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_tau_active_, 0, size_t(M) * sizeof(int32_t), stream_));
                 } else {
-                    // Graph-safe cross-layer warm-start tau_k from previous DSA layer's d_idx_topk_.
+                    // Graph-safe cross-layer warm-start tau_k from previous DSA layer's non-aliased snapshot.
                     HF_CUDA_CHECK(page_balsa64::launch_page_balsa64_seed_warm_tau_from_prev_topk(
                         d_idx_q_, d_idx_w_scaled_, idx_k_cache, pb_fmt,
-                        d_idx_topk_, d_idx_counts_, past_len, d_dsa_pos_,
+                        d_pb64_prev_topk_, d_pb64_prev_counts_, past_len, d_dsa_pos_,
                         M, cfg_.dsa_topk, idx_h,
                         d_pb64_warm_tau_, d_pb64_tau_active_, nullptr, stream_));
                 }
@@ -7119,6 +7197,16 @@ void NemoChonkEngine::run_mixer(
                 HF_CUDA_CHECK(page_balsa64::launch_pb64_exact_radix_topk_dpos(
                     d_idx_scores_, d_idx_topk_, d_idx_counts_,
                     past_len, M, cfg_.dsa_topk, pb64_score_stride, d_dsa_pos_, stream_));
+                // Snapshot exact top-K into dedicated non-aliased buffer (d_idx_topk_ aliases
+                // d_shared_big_ / d_ffn_inter_ and is overwritten by GDP/FFN/MoE before layer l+1).
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_pb64_prev_topk_, d_idx_topk_,
+                    size_t(M) * size_t(cfg_.dsa_topk) * sizeof(int32_t),
+                    cudaMemcpyDeviceToDevice, stream_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_pb64_prev_counts_, d_idx_counts_,
+                    size_t(M) * sizeof(int32_t),
+                    cudaMemcpyDeviceToDevice, stream_));
             } else if (si_state.enabled) {
                 launch_dsa_idx_score_topk_stream_dpos(
                     d_idx_q_, d_idx_w_scaled_, idx_k_cache, d_idx_scores_, si_state.scores_buf_bytes,

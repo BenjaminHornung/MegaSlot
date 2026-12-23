@@ -1223,6 +1223,8 @@ private:
     int32_t* d_pb64_overflow_flag_ = nullptr;
     float* d_pb64_warm_tau_ = nullptr;
     int32_t* d_pb64_tau_active_ = nullptr;
+    int32_t* d_pb64_prev_topk_ = nullptr;
+    int32_t* d_pb64_prev_counts_ = nullptr;
     int32_t pb64_last_active_count_ = 0;
     int32_t pb64_last_pruned_pages_ = 0;
     uint64_t pb64_prune_calls_ = 0;

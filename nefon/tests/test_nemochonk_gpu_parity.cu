@@ -14403,26 +14403,49 @@ static void test_page_balsa64_gpu_parity() {
     // ========================================================================
     // P1-3: End-to-End Captured HIP-Graph Parity Test
     // store -> seed_warm_tau -> prune -> score_active_pages -> pb64_exact_radix_topk_dpos
-    // Replayed with d_pos across 64-token page boundary (past_len = 127 -> 128 -> 129)
-    // for M in {1, 2, 7}, mixed & all-negative weights, WITHOUT rebuilding tail pages (P0!),
-    // verifying causal masking inside active pages, Stage-2 replay counter, and 0-FN vs full-scan.
+    // Replayed with d_pos across 64-token page boundary (past_len = 255 -> 256 -> 257)
+    // for BOTH kFp8E4M3Fn & kInt4Wht128, M in {1, 2, 7}, mixed & all-negative weights,
+    // WITHOUT rebuilding tail pages (P0!):
+    //   - Pages 0 & 2 are low-scoring immutable non-tail pages with NO seed tokens;
+    //     explicitly asserts 0 < h_active_count < total_causal_pages (real pruning!).
+    //   - Page 1 holds all 64 seed tokens (high score).
+    //   - Page 3 (initial 63-token tail) carries high-scoring keys matching appended tail.
+    //   - Compares GPU top-K against BOTH host-side CPU exact sort (core_v6_exact_score_f32
+    //     on decoded GPU cache) AND GPU full-scan baseline.
     // ========================================================================
     {
-        constexpr int G_MAX_PAGES = 6;
-        constexpr int G_MAX_SEQ   = G_MAX_PAGES * pb::kPageSize; // 384
-        constexpr int G_INIT_LEN  = 127;                         // pages[0]=64, pages[1]=63, pages[2..5]=unbuilt (0)
+        constexpr int G_MAX_PAGES = 8;
+        constexpr int G_MAX_SEQ   = G_MAX_PAGES * pb::kPageSize; // 512
+        constexpr int G_INIT_LEN  = 255;                         // pages[0..2]=64, pages[3]=63, pages[4..7]=unbuilt (0)
         constexpr int G_TOPK      = 64;
         constexpr int G_MAX_M     = 7;
         constexpr size_t G_STRIDE = size_t(G_MAX_SEQ) + 13u;
+        constexpr size_t G_MAX_ROW_BYTES =
+            (pb::kKeyRowBytesFp8 > pb::kKeyRowBytesInt4) ? pb::kKeyRowBytesFp8 : pb::kKeyRowBytesInt4;
         constexpr float kPoison   = 99999.0f;
 
-        std::vector<float> h_ik_init(size_t(G_INIT_LEN) * pb::kHeadDim, 0.0f);
-        std::vector<float> h_kw(pb::kHeadDim, 1.0f), h_kb(pb::kHeadDim, 0.0f);
-        for (int t = 0; t < G_INIT_LEN; ++t) {
-            for (int d = 0; d < pb::kHeadDim; ++d) {
-                h_ik_init[size_t(t) * pb::kHeadDim + size_t(d)] = ndist(rng) * 20.0f + ((d < 64) ? -1.0f : 1.0f);
-            }
+        // Zero-mean, zero-DC Walsh direction so LayerNorm & WHT-128 preserve ±dir cleanly with tight radius.
+        float g_dir[pb::kHeadDim];
+        for (int d = 0; d < pb::kHeadDim; ++d) {
+            g_dir[d] = (d == 0 || d == 64) ? 0.0f : ((d < 64) ? 1.0f : -1.0f);
         }
+        // Matches dsa_idx_k_quant_store_i4_d128_kernel's wht128_warp_inplace bit-for-bit.
+        auto wht128_cpu = [](float* v) {
+            for (int step = 1; step < pb::kHeadDim; step <<= 1) {
+                for (int i = 0; i < pb::kHeadDim; i += (step << 1)) {
+                    for (int j = 0; j < step; ++j) {
+                        const float a = v[i + j];
+                        const float b = v[i + j + step];
+                        v[i + j] = a + b;
+                        v[i + j + step] = a - b;
+                    }
+                }
+            }
+            constexpr float kInvSqrt128 = 0.08838834764831844f;
+            for (int d = 0; d < pb::kHeadDim; ++d) v[d] *= kInvSqrt128;
+        };
+
+        std::vector<float> h_kw(pb::kHeadDim, 1.0f), h_kb(pb::kHeadDim, 0.0f);
 
         float *d_ik_init = nullptr, *d_ik_step = nullptr, *d_kw = nullptr, *d_kb = nullptr;
         float *d_gq = nullptr, *d_gw = nullptr, *d_gwarm = nullptr;
@@ -14434,11 +14457,11 @@ static void test_page_balsa64_gpu_parity() {
         int32_t *d_gtopk_out = nullptr, *d_gtopk_cnt = nullptr;
         int32_t *d_btopk_out = nullptr, *d_btopk_cnt = nullptr, *d_bone = nullptr;
 
-        chk(cudaMalloc(&d_ik_init, h_ik_init.size() * sizeof(float)), "pb64g d_ik_init");
+        chk(cudaMalloc(&d_ik_init, size_t(G_INIT_LEN) * pb::kHeadDim * sizeof(float)), "pb64g d_ik_init");
         chk(cudaMalloc(&d_ik_step, size_t(G_MAX_M) * pb::kHeadDim * sizeof(float)), "pb64g d_ik_step");
         chk(cudaMalloc(&d_kw, pb::kHeadDim * sizeof(float)), "pb64g d_kw");
         chk(cudaMalloc(&d_kb, pb::kHeadDim * sizeof(float)), "pb64g d_kb");
-        chk(cudaMalloc(&d_gcache, size_t(G_MAX_SEQ) * pb::kKeyRowBytesFp8), "pb64g d_gcache");
+        chk(cudaMalloc(&d_gcache, size_t(G_MAX_SEQ) * G_MAX_ROW_BYTES), "pb64g d_gcache");
         chk(cudaMalloc(&d_gpages, size_t(G_MAX_PAGES) * sizeof(pb::PageBalsa64Entry)), "pb64g d_gpages");
         chk(cudaMalloc(&d_gq, size_t(G_MAX_M) * pb::kHeads * pb::kHeadDim * sizeof(float)), "pb64g d_gq");
         chk(cudaMalloc(&d_gw, size_t(G_MAX_M) * pb::kHeads * sizeof(float)), "pb64g d_gw");
@@ -14459,161 +14482,260 @@ static void test_page_balsa64_gpu_parity() {
         chk(cudaMalloc(&d_bone, sizeof(int32_t)), "pb64g d_bone");
 
         const int32_t h_one = 1;
-        chk(cudaMemcpy(d_ik_init, h_ik_init.data(), h_ik_init.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64g cp ik_init");
         chk(cudaMemcpy(d_kw, h_kw.data(), h_kw.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64g cp kw");
         chk(cudaMemcpy(d_kb, h_kb.data(), h_kb.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64g cp kb");
         chk(cudaMemcpy(d_bone, &h_one, sizeof(int32_t), cudaMemcpyHostToDevice), "pb64g cp bone");
 
+        const pb::KeyFormat g_fmts[2] = {pb::KeyFormat::kFp8E4M3Fn, pb::KeyFormat::kInt4Wht128};
+        const char* g_fmt_names[2] = {"kFp8E4M3Fn", "kInt4Wht128"};
         const int m_cases[3] = {1, 2, 7};
-        const int pos_cases[3] = {127, 128, 129};
+        const int pos_cases[3] = {255, 256, 257};
         std::vector<float> h_poison(size_t(G_MAX_M) * G_STRIDE, kPoison);
 
-        for (int wmode = 0; wmode < 2; ++wmode) {
-            const bool all_neg = (wmode == 1);
-            for (int mc = 0; mc < 3; ++mc) {
-                const int M = m_cases[mc];
+        for (int gfi = 0; gfi < 2; ++gfi) {
+            const pb::KeyFormat gfmt = g_fmts[gfi];
+            const bool is_i4 = (gfmt == pb::KeyFormat::kInt4Wht128);
+            const size_t row_bytes = pb::key_row_bytes(gfmt);
 
-                // Reset cache & build ONLY initial 127 tokens (pages[2..5] remain count=0, vaulted=0).
-                chk(cudaMemsetAsync(d_gcache, 0, size_t(G_MAX_SEQ) * pb::kKeyRowBytesFp8, stream), "pb64g zero cache");
-                chk(cudaMemsetAsync(d_gpages, 0, size_t(G_MAX_PAGES) * sizeof(pb::PageBalsa64Entry), stream), "pb64g zero pages");
-                hf::nemochonk::launch_dsa_idx_k_quant_store_fp8(
-                    d_ik_init, d_kw, d_kb, 1e-6f, d_gcache, 0, G_INIT_LEN, G_MAX_SEQ, pb::kHeadDim, stream);
-                chk(pb::launch_page_balsa64_build(
-                        d_gcache, pb::KeyFormat::kFp8E4M3Fn, d_gpages, G_MAX_PAGES,
-                        G_INIT_LEN, 0, 2, 0, nullptr, nullptr, stream), "pb64g init build");
+            for (int wmode = 0; wmode < 2; ++wmode) {
+                const bool all_neg = (wmode == 1);
+                // For mixed_w, +dir scores ~+381 and -dir scores 0.
+                // For all_neg_w, -dir scores 0 (global max) and +dir scores ~-967.
+                const float high_sign = all_neg ? -1.0f : 1.0f;
+                const float low_sign  = -high_sign;
 
-                std::vector<float> h_gq(size_t(M) * pb::kHeads * pb::kHeadDim, 0.0f);
-                std::vector<float> h_gw(size_t(M) * pb::kHeads, 0.0f);
-                std::vector<float> h_ik_step(size_t(M) * pb::kHeadDim, 0.0f);
-                std::vector<int32_t> h_prev_idx(size_t(M) * G_TOPK, 0);
-                std::vector<int32_t> h_prev_cnt(size_t(M), G_TOPK);
-                for (int m = 0; m < M; ++m) {
-                    for (int h = 0; h < pb::kHeads; ++h) {
-                        for (int d = 0; d < pb::kHeadDim; ++d) {
-                            h_gq[(size_t(m) * pb::kHeads + size_t(h)) * pb::kHeadDim + size_t(d)] =
-                                ((d < 64) ? 1.0f : -1.0f) + qjit(rng);
-                        }
-                        if (!all_neg) {
-                            h_gw[size_t(m) * pb::kHeads + size_t(h)] = (h & 1) ? -0.5f : 2.0f;
-                        } else {
-                            h_gw[size_t(m) * pb::kHeads + size_t(h)] = -1.5f - 0.25f * float(h);
-                        }
-                    }
-                    // Plant high-scoring spike keys in newly appended tail slots:
-                    // aligned with +q for mixed weights, -q (ReLU==0 -> score==0, global max) for all-negative.
+                std::vector<float> h_ik_init(size_t(G_INIT_LEN) * pb::kHeadDim, 0.0f);
+                for (int t = 0; t < G_INIT_LEN; ++t) {
+                    const int p = t / pb::kPageSize;
+                    // Pages 0 & 2: low-scoring non-tail pages with NO seed tokens -> MUST prune.
+                    // Page 1: high-scoring page containing all 64 seed tokens.
+                    // Page 3: initial 63-token tail matching newly appended tail tokens.
+                    const float sign = (p == 0 || p == 2) ? low_sign : high_sign;
+                    float tmp[pb::kHeadDim];
                     for (int d = 0; d < pb::kHeadDim; ++d) {
-                        const float dir = (d < 64) ? 1.0f : -1.0f;
-                        h_ik_step[size_t(m) * pb::kHeadDim + size_t(d)] = all_neg ? (-2.0f * dir) : (2.0f * dir);
+                        tmp[d] = sign * g_dir[d] + ndist(rng);
                     }
-                    for (int i = 0; i < G_TOPK; ++i) {
-                        h_prev_idx[size_t(m) * G_TOPK + size_t(i)] = (i * 2) % G_INIT_LEN;
-                    }
+                    if (is_i4) wht128_cpu(tmp);
+                    std::memcpy(h_ik_init.data() + size_t(t) * pb::kHeadDim, tmp, sizeof(tmp));
                 }
-                chk(cudaMemcpy(d_gq, h_gq.data(), h_gq.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64g cp q");
-                chk(cudaMemcpy(d_gw, h_gw.data(), h_gw.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64g cp w");
-                chk(cudaMemcpy(d_ik_step, h_ik_step.data(), h_ik_step.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64g cp iks");
-                chk(cudaMemcpy(d_gprev_idx, h_prev_idx.data(), h_prev_idx.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "pb64g cp pidx");
-                chk(cudaMemcpy(d_gprev_cnt, h_prev_cnt.data(), h_prev_cnt.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "pb64g cp pcnt");
-                chk(cudaStreamSynchronize(stream), "pb64g prep sync");
+                chk(cudaMemcpy(d_ik_init, h_ik_init.data(), h_ik_init.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64g cp ik_init");
 
-                // Capture end-to-end pipeline inside HIP graph (zero tail rebuild!).
-                cudaGraph_t graph = nullptr;
-                cudaGraphExec_t graph_exec = nullptr;
-                chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "pb64g cap begin");
-                hf::nemochonk::launch_dsa_idx_k_quant_store_fp8_dpos(
-                    d_ik_step, d_kw, d_kb, 1e-6f, d_gcache, d_gpos, G_MAX_SEQ, pb::kHeadDim, stream, M);
-                chk(pb::launch_page_balsa64_seed_warm_tau_from_prev_topk(
-                        d_gq, d_gw, d_gcache, pb::KeyFormat::kFp8E4M3Fn,
-                        d_gprev_idx, d_gprev_cnt, 0, d_gpos, M, G_TOPK, pb::kHeads,
-                        d_gwarm, d_gtau_act, nullptr, stream), "pb64g cap seed");
-                chk(cudaMemsetAsync(d_gcnt, 0, sizeof(int32_t), stream), "pb64g cap zcnt");
-                chk(cudaMemsetAsync(d_govf, 0, sizeof(int32_t), stream), "pb64g cap zovf");
-                chk(pb::launch_page_balsa64_prune_decode(
-                        d_gpages, d_gq, d_gw, d_gwarm, d_gtau_act,
-                        d_gsurv, d_gcnt, d_govf, M, G_MAX_PAGES, 0, G_TOPK, G_MAX_PAGES,
-                        d_gpos, nullptr, stream), "pb64g cap prune");
-                chk(pb::launch_dsa_idx_score_active_pages_pb64(
-                        d_gq, d_gw, d_gcache, pb::KeyFormat::kFp8E4M3Fn,
-                        d_gsurv, d_gcnt, d_govf, G_MAX_PAGES, G_MAX_PAGES,
-                        d_gscores, G_STRIDE, 0, M, pb::kHeads, d_gpos, nullptr, stream), "pb64g cap score");
-                chk(pb::launch_pb64_exact_radix_topk_dpos(
-                        d_gscores, d_gtopk_out, d_gtopk_cnt, 0, M, G_TOPK, G_STRIDE, d_gpos, stream), "pb64g cap topk");
-                chk(cudaStreamEndCapture(stream, &graph), "pb64g cap end");
-                chk(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0), "pb64g inst");
-                chk(cudaGraphDestroy(graph), "pb64g dg");
+                for (int mc = 0; mc < 3; ++mc) {
+                    const int M = m_cases[mc];
 
-                bool all_ok = true;
-                bool causal_ok = true;
-                bool counter_ok = true;
-                bool tau_act_ok = true;
-                int fn_total = 0;
+                    // Reset cache & build ONLY initial 255 tokens (pages[4..7] remain count=0, vaulted=0).
+                    chk(cudaMemsetAsync(d_gcache, 0, size_t(G_MAX_SEQ) * G_MAX_ROW_BYTES, stream), "pb64g zero cache");
+                    chk(cudaMemsetAsync(d_gpages, 0, size_t(G_MAX_PAGES) * sizeof(pb::PageBalsa64Entry), stream), "pb64g zero pages");
+                    if (is_i4) {
+                        hf::nemochonk::launch_dsa_idx_k_quant_store_i4(
+                            d_ik_init, d_kw, d_kb, 1e-6f, d_gcache, 0, G_INIT_LEN, G_MAX_SEQ, pb::kHeadDim, stream);
+                    } else {
+                        hf::nemochonk::launch_dsa_idx_k_quant_store_fp8(
+                            d_ik_init, d_kw, d_kb, 1e-6f, d_gcache, 0, G_INIT_LEN, G_MAX_SEQ, pb::kHeadDim, stream);
+                    }
+                    chk(pb::launch_page_balsa64_build(
+                            d_gcache, gfmt, d_gpages, G_MAX_PAGES,
+                            G_INIT_LEN, 0, 4, 0, nullptr, nullptr, stream), "pb64g init build");
 
-                for (int pc = 0; pc < 3; ++pc) {
-                    const int32_t pos_val = pos_cases[pc]; // 127 -> 128 -> 129 (page boundary!)
-                    const uint64_t ctr_before = pb::pb64_read_stage2_launch_counter(stream);
-                    chk(cudaMemcpyAsync(d_gpos, &pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "pb64g h2d pos");
-                    chk(cudaMemcpyAsync(d_gscores, h_poison.data(), size_t(M) * G_STRIDE * sizeof(float), cudaMemcpyHostToDevice, stream), "pb64g poison g");
-                    chk(cudaGraphLaunch(graph_exec, stream), "pb64g launch");
-                    const uint64_t ctr_after = pb::pb64_read_stage2_launch_counter(stream);
-                    if (ctr_after - ctr_before != 1ULL) counter_ok = false;
-
-                    // Full-scan baseline (overflow_flag == 1) on the exact same cache & d_pos.
-                    chk(cudaMemcpyAsync(d_bscores, h_poison.data(), size_t(M) * G_STRIDE * sizeof(float), cudaMemcpyHostToDevice, stream), "pb64g poison b");
-                    chk(pb::launch_dsa_idx_score_active_pages_pb64(
-                            d_gq, d_gw, d_gcache, pb::KeyFormat::kFp8E4M3Fn,
-                            d_gsurv, d_gcnt, d_bone, G_MAX_PAGES, G_MAX_PAGES,
-                            d_bscores, G_STRIDE, 0, M, pb::kHeads, d_gpos, nullptr, stream), "pb64g base score");
-                    chk(pb::launch_pb64_exact_radix_topk_dpos(
-                            d_bscores, d_btopk_out, d_btopk_cnt, 0, M, G_TOPK, G_STRIDE, d_gpos, stream), "pb64g base topk");
-                    chk(cudaStreamSynchronize(stream), "pb64g step sync");
-
-                    std::vector<int32_t> h_gcnt_v(static_cast<size_t>(M), 0);
-                    std::vector<int32_t> h_bcnt_v(static_cast<size_t>(M), 0);
-                    std::vector<int32_t> h_tact(static_cast<size_t>(M), 0);
-                    std::vector<int32_t> h_gidx(size_t(M) * G_TOPK), h_bidx(size_t(M) * G_TOPK);
-                    std::vector<float> h_gs(size_t(M) * G_STRIDE);
-                    int32_t h_govf = 0;
-                    chk(cudaMemcpy(&h_govf, d_govf, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64g d2h ovf");
-                    chk(cudaMemcpy(h_tact.data(), d_gtau_act, size_t(M) * sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64g d2h tact");
-                    chk(cudaMemcpy(h_gcnt_v.data(), d_gtopk_cnt, size_t(M) * sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64g d2h gcnt");
-                    chk(cudaMemcpy(h_bcnt_v.data(), d_btopk_cnt, size_t(M) * sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64g d2h bcnt");
-                    chk(cudaMemcpy(h_gidx.data(), d_gtopk_out, h_gidx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64g d2h gidx");
-                    chk(cudaMemcpy(h_bidx.data(), d_btopk_out, h_bidx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64g d2h bidx");
-                    chk(cudaMemcpy(h_gs.data(), d_gscores, h_gs.size() * sizeof(float), cudaMemcpyDeviceToHost), "pb64g d2h gs");
-
-                    if (h_govf != 0) all_ok = false;
+                    std::vector<float> h_gq(size_t(M) * pb::kHeads * pb::kHeadDim, 0.0f);
+                    std::vector<float> h_gw(size_t(M) * pb::kHeads, 0.0f);
+                    std::vector<float> h_ik_step(size_t(M) * pb::kHeadDim, 0.0f);
+                    std::vector<int32_t> h_prev_idx(size_t(M) * G_TOPK, 0);
+                    std::vector<int32_t> h_prev_cnt(size_t(M), G_TOPK);
                     for (int m = 0; m < M; ++m) {
-                        const int seq_m = pos_val + m + 1;
-                        if (h_tact[size_t(m)] != 1) tau_act_ok = false;
-                        if (h_gcnt_v[size_t(m)] != G_TOPK || h_bcnt_v[size_t(m)] != G_TOPK) {
-                            all_ok = false;
-                            continue;
+                        for (int h = 0; h < pb::kHeads; ++h) {
+                            for (int d = 0; d < pb::kHeadDim; ++d) {
+                                h_gq[(size_t(m) * pb::kHeads + size_t(h)) * pb::kHeadDim + size_t(d)] =
+                                    g_dir[d] + qjit(rng);
+                            }
+                            if (!all_neg) {
+                                h_gw[size_t(m) * pb::kHeads + size_t(h)] = (h & 1) ? -0.5f : 2.0f;
+                            } else {
+                                h_gw[size_t(m) * pb::kHeads + size_t(h)] = -1.5f - 0.25f * float(h);
+                            }
                         }
-                        std::set<int32_t> gset, bset;
+                        float tmp[pb::kHeadDim];
+                        for (int d = 0; d < pb::kHeadDim; ++d) {
+                            tmp[d] = high_sign * g_dir[d];
+                        }
+                        if (is_i4) wht128_cpu(tmp);
+                        std::memcpy(h_ik_step.data() + size_t(m) * pb::kHeadDim, tmp, sizeof(tmp));
+                        // All 64 seed tokens reside exclusively inside page 1 (64..127); pages 0 & 2 have zero seeds.
                         for (int i = 0; i < G_TOPK; ++i) {
-                            const int32_t gi = h_gidx[size_t(m) * G_TOPK + size_t(i)];
-                            const int32_t bi = h_bidx[size_t(m) * G_TOPK + size_t(i)];
-                            if (gi < 0 || gi >= seq_m) causal_ok = false;
-                            gset.insert(gi);
-                            bset.insert(bi);
-                        }
-                        if (gset.size() != size_t(G_TOPK) || bset.size() != size_t(G_TOPK)) all_ok = false;
-                        for (int32_t bi : bset) {
-                            if (gset.find(bi) == gset.end()) ++fn_total;
-                        }
-                        // Confirm causal masking inside the active tail page!
-                        for (int t = seq_m; t < std::min(int(G_STRIDE), pos_val + M + 2); ++t) {
-                            if (h_gs[size_t(m) * G_STRIDE + size_t(t)] != kPoison) causal_ok = false;
+                            h_prev_idx[size_t(m) * G_TOPK + size_t(i)] = pb::kPageSize + i;
                         }
                     }
+                    chk(cudaMemcpy(d_gq, h_gq.data(), h_gq.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64g cp q");
+                    chk(cudaMemcpy(d_gw, h_gw.data(), h_gw.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64g cp w");
+                    chk(cudaMemcpy(d_ik_step, h_ik_step.data(), h_ik_step.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64g cp iks");
+                    chk(cudaMemcpy(d_gprev_idx, h_prev_idx.data(), h_prev_idx.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "pb64g cp pidx");
+                    chk(cudaMemcpy(d_gprev_cnt, h_prev_cnt.data(), h_prev_cnt.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "pb64g cp pcnt");
+                    chk(cudaStreamSynchronize(stream), "pb64g prep sync");
+
+                    // Capture end-to-end pipeline inside HIP graph (zero tail rebuild!).
+                    cudaGraph_t graph = nullptr;
+                    cudaGraphExec_t graph_exec = nullptr;
+                    chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "pb64g cap begin");
+                    if (is_i4) {
+                        hf::nemochonk::launch_dsa_idx_k_quant_store_i4_dpos(
+                            d_ik_step, d_kw, d_kb, 1e-6f, d_gcache, d_gpos, G_MAX_SEQ, pb::kHeadDim, stream, M);
+                    } else {
+                        hf::nemochonk::launch_dsa_idx_k_quant_store_fp8_dpos(
+                            d_ik_step, d_kw, d_kb, 1e-6f, d_gcache, d_gpos, G_MAX_SEQ, pb::kHeadDim, stream, M);
+                    }
+                    chk(pb::launch_page_balsa64_seed_warm_tau_from_prev_topk(
+                            d_gq, d_gw, d_gcache, gfmt,
+                            d_gprev_idx, d_gprev_cnt, 0, d_gpos, M, G_TOPK, pb::kHeads,
+                            d_gwarm, d_gtau_act, nullptr, stream), "pb64g cap seed");
+                    chk(cudaMemsetAsync(d_gcnt, 0, sizeof(int32_t), stream), "pb64g cap zcnt");
+                    chk(cudaMemsetAsync(d_govf, 0, sizeof(int32_t), stream), "pb64g cap zovf");
+                    chk(pb::launch_page_balsa64_prune_decode(
+                            d_gpages, d_gq, d_gw, d_gwarm, d_gtau_act,
+                            d_gsurv, d_gcnt, d_govf, M, G_MAX_PAGES, 0, G_TOPK, G_MAX_PAGES,
+                            d_gpos, nullptr, stream), "pb64g cap prune");
+                    chk(pb::launch_dsa_idx_score_active_pages_pb64(
+                            d_gq, d_gw, d_gcache, gfmt,
+                            d_gsurv, d_gcnt, d_govf, G_MAX_PAGES, G_MAX_PAGES,
+                            d_gscores, G_STRIDE, 0, M, pb::kHeads, d_gpos, nullptr, stream), "pb64g cap score");
+                    chk(pb::launch_pb64_exact_radix_topk_dpos(
+                            d_gscores, d_gtopk_out, d_gtopk_cnt, 0, M, G_TOPK, G_STRIDE, d_gpos, stream), "pb64g cap topk");
+                    chk(cudaStreamEndCapture(stream, &graph), "pb64g cap end");
+                    chk(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0), "pb64g inst");
+                    chk(cudaGraphDestroy(graph), "pb64g dg");
+
+                    bool all_ok = true;
+                    bool causal_ok = true;
+                    bool counter_ok = true;
+                    bool tau_act_ok = true;
+                    bool pruned_ok = true;
+                    bool cpu_exact_ok = true;
+                    int fn_total = 0;
+                    int cpu_fn_total = 0;
+                    int cpu_bad_pick = 0;
+                    int min_active_seen = G_MAX_PAGES;
+                    int max_active_seen = 0;
+                    int last_total_pages = 0;
+
+                    for (int pc = 0; pc < 3; ++pc) {
+                        const int32_t pos_val = pos_cases[pc]; // 255 -> 256 -> 257 (page boundary!)
+                        const int total_causal_pages = ((pos_val + M - 1) / pb::kPageSize) + 1;
+                        const uint64_t ctr_before = pb::pb64_read_stage2_launch_counter(stream);
+                        chk(cudaMemcpyAsync(d_gpos, &pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "pb64g h2d pos");
+                        chk(cudaMemcpyAsync(d_gscores, h_poison.data(), size_t(M) * G_STRIDE * sizeof(float), cudaMemcpyHostToDevice, stream), "pb64g poison g");
+                        chk(cudaGraphLaunch(graph_exec, stream), "pb64g launch");
+                        const uint64_t ctr_after = pb::pb64_read_stage2_launch_counter(stream);
+                        if (ctr_after - ctr_before != 1ULL) counter_ok = false;
+
+                        // Full-scan baseline (overflow_flag == 1) on the exact same cache & d_pos.
+                        chk(cudaMemcpyAsync(d_bscores, h_poison.data(), size_t(M) * G_STRIDE * sizeof(float), cudaMemcpyHostToDevice, stream), "pb64g poison b");
+                        chk(pb::launch_dsa_idx_score_active_pages_pb64(
+                                d_gq, d_gw, d_gcache, gfmt,
+                                d_gsurv, d_gcnt, d_bone, G_MAX_PAGES, G_MAX_PAGES,
+                                d_bscores, G_STRIDE, 0, M, pb::kHeads, d_gpos, nullptr, stream), "pb64g base score");
+                        chk(pb::launch_pb64_exact_radix_topk_dpos(
+                                d_bscores, d_btopk_out, d_btopk_cnt, 0, M, G_TOPK, G_STRIDE, d_gpos, stream), "pb64g base topk");
+                        chk(cudaStreamSynchronize(stream), "pb64g step sync");
+
+                        std::vector<int32_t> h_gcnt_v(static_cast<size_t>(M), 0);
+                        std::vector<int32_t> h_bcnt_v(static_cast<size_t>(M), 0);
+                        std::vector<int32_t> h_tact(static_cast<size_t>(M), 0);
+                        std::vector<int32_t> h_gidx(size_t(M) * G_TOPK), h_bidx(size_t(M) * G_TOPK);
+                        std::vector<float> h_gs(size_t(M) * G_STRIDE);
+                        std::vector<uint8_t> h_gcache(size_t(pos_val + M) * row_bytes);
+                        int32_t h_govf = 0;
+                        int32_t h_active_count = 0;
+                        chk(cudaMemcpy(&h_govf, d_govf, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64g d2h ovf");
+                        chk(cudaMemcpy(&h_active_count, d_gcnt, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64g d2h acnt");
+                        chk(cudaMemcpy(h_tact.data(), d_gtau_act, size_t(M) * sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64g d2h tact");
+                        chk(cudaMemcpy(h_gcnt_v.data(), d_gtopk_cnt, size_t(M) * sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64g d2h gcnt");
+                        chk(cudaMemcpy(h_bcnt_v.data(), d_btopk_cnt, size_t(M) * sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64g d2h bcnt");
+                        chk(cudaMemcpy(h_gidx.data(), d_gtopk_out, h_gidx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64g d2h gidx");
+                        chk(cudaMemcpy(h_bidx.data(), d_btopk_out, h_bidx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64g d2h bidx");
+                        chk(cudaMemcpy(h_gs.data(), d_gscores, h_gs.size() * sizeof(float), cudaMemcpyDeviceToHost), "pb64g d2h gs");
+                        chk(cudaMemcpy(h_gcache.data(), d_gcache, h_gcache.size(), cudaMemcpyDeviceToHost), "pb64g d2h cache");
+
+                        min_active_seen = std::min(min_active_seen, h_active_count);
+                        max_active_seen = std::max(max_active_seen, h_active_count);
+                        last_total_pages = total_causal_pages;
+                        if (h_active_count <= 0 || h_active_count >= total_causal_pages) pruned_ok = false;
+                        if (h_govf != 0) all_ok = false;
+
+                        for (int m = 0; m < M; ++m) {
+                            const int seq_m = pos_val + m + 1;
+                            if (h_tact[size_t(m)] != 1) tau_act_ok = false;
+                            if (h_gcnt_v[size_t(m)] != G_TOPK || h_bcnt_v[size_t(m)] != G_TOPK) {
+                                all_ok = false;
+                                continue;
+                            }
+                            std::set<int32_t> gset, bset;
+                            for (int i = 0; i < G_TOPK; ++i) {
+                                const int32_t gi = h_gidx[size_t(m) * G_TOPK + size_t(i)];
+                                const int32_t bi = h_bidx[size_t(m) * G_TOPK + size_t(i)];
+                                if (gi < 0 || gi >= seq_m) causal_ok = false;
+                                gset.insert(gi);
+                                bset.insert(bi);
+                            }
+                            if (gset.size() != size_t(G_TOPK) || bset.size() != size_t(G_TOPK)) all_ok = false;
+                            for (int32_t bi : bset) {
+                                if (gset.find(bi) == gset.end()) ++fn_total;
+                            }
+
+                            // Independent host-side CPU exact sort using core_v6_exact_score_f32!
+                            const float* qm = h_gq.data() + size_t(m) * pb::kHeads * pb::kHeadDim;
+                            const float* wm = h_gw.data() + size_t(m) * pb::kHeads;
+                            std::vector<std::pair<float, int32_t>> cpu_scores(static_cast<size_t>(seq_m));
+                            std::vector<float> cpu_score_by_tok(static_cast<size_t>(seq_m), 0.0f);
+                            float kv[pb::kHeadDim];
+                            for (int t = 0; t < seq_m; ++t) {
+                                const uint8_t* row = h_gcache.data() + size_t(t) * row_bytes;
+                                for (int d = 0; d < pb::kHeadDim; ++d) {
+                                    kv[d] = pb::decode_key_coord(row, gfmt, d);
+                                }
+                                const float s = pb::core_v6_exact_score_f32(qm, wm, kv, pb::kHeads);
+                                cpu_scores[size_t(t)] = {s, static_cast<int32_t>(t)};
+                                cpu_score_by_tok[size_t(t)] = s;
+                            }
+                            std::sort(cpu_scores.begin(), cpu_scores.end(),
+                                      [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+                                          if (a.first != b.first) return a.first > b.first;
+                                          return a.second < b.second;
+                                      });
+                            const float kth_score = cpu_scores[size_t(G_TOPK - 1)].first;
+                            std::set<int32_t> cpu_set;
+                            for (int i = 0; i < G_TOPK; ++i) {
+                                cpu_set.insert(cpu_scores[size_t(i)].second);
+                                if (cpu_scores[size_t(i)].first > kth_score + 1e-3f &&
+                                    gset.find(cpu_scores[size_t(i)].second) == gset.end()) {
+                                    ++cpu_fn_total;
+                                }
+                            }
+                            for (int32_t gi : gset) {
+                                if (gi >= 0 && gi < seq_m && cpu_score_by_tok[size_t(gi)] < kth_score - 1e-3f) {
+                                    ++cpu_bad_pick;
+                                }
+                            }
+                            if (all_neg ||
+                                (seq_m > G_TOPK && std::fabs(kth_score - cpu_scores[size_t(G_TOPK)].first) > 1e-3f)) {
+                                if (gset != cpu_set) cpu_exact_ok = false;
+                            }
+
+                            // Confirm causal masking inside the active tail page!
+                            for (int t = seq_m; t < std::min(int(G_STRIDE), pos_val + M + 2); ++t) {
+                                if (h_gs[size_t(m) * G_STRIDE + size_t(t)] != kPoison) causal_ok = false;
+                            }
+                        }
+                    }
+                    chk(cudaGraphExecDestroy(graph_exec), "pb64g dge");
+                    char gmsg[320];
+                    std::snprintf(gmsg, sizeof(gmsg),
+                                  "Page-BALSA-64 E2E HIP graph [%s M=%d %s 255->256->257 no-tail-rebuild]: kept=%d-%d/%d pruned=%d cpu_fn=%d cpu_bad=%d cpu_exact=%d 0-FN=%d causal=%d tact=%d ctr=%d ok=%d",
+                                  g_fmt_names[gfi], M, all_neg ? "all_neg_w" : "mixed_w",
+                                  min_active_seen, max_active_seen, last_total_pages, pruned_ok ? 1 : 0,
+                                  cpu_fn_total, cpu_bad_pick, cpu_exact_ok ? 1 : 0,
+                                  fn_total, causal_ok ? 1 : 0, tau_act_ok ? 1 : 0, counter_ok ? 1 : 0, all_ok ? 1 : 0);
+                    check(all_ok && causal_ok && tau_act_ok && counter_ok && pruned_ok &&
+                          fn_total == 0 && cpu_fn_total == 0 && cpu_bad_pick == 0 && cpu_exact_ok, gmsg);
                 }
-                chk(cudaGraphExecDestroy(graph_exec), "pb64g dge");
-                char gmsg[256];
-                std::snprintf(gmsg, sizeof(gmsg),
-                              "Page-BALSA-64 E2E HIP graph [M=%d %s 127->128->129 no-tail-rebuild]: 0-FN=%d causal=%d tact=%d ctr=%d ok=%d",
-                              M, all_neg ? "all_neg_w" : "mixed_w",
-                              fn_total, causal_ok ? 1 : 0, tau_act_ok ? 1 : 0, counter_ok ? 1 : 0, all_ok ? 1 : 0);
-                check(all_ok && causal_ok && tau_act_ok && counter_ok && fn_total == 0, gmsg);
             }
         }
 
