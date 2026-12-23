@@ -1366,6 +1366,9 @@ private:
         };
     }
     Hash128 active_prefix_seed_hash() const noexcept {
+        // model_fp_hash_ already folds boot-time active_opdiag_hash_ (0 when dormant),
+        // so all readers (disk spill, prefix chains, classify_session_request, and
+        // save_session/load_session hdr.model_fp) stay symmetric without double-XOR.
         const Hash128 ah = active_adapter_state_hash();
         return Hash128{
             model_fp_hash_.hi ^ ah.hi,
@@ -1375,6 +1378,7 @@ private:
     uint64_t model_fp_ = 0;
     uint64_t weights_tokenizer_fp_ = 0;
     Hash128 model_fp_hash_{};
+    Hash128 active_opdiag_hash_{};
     Hash128 folded_lora_fp_hash_{};
     Hash128 prefix_rolling_hash_{};
     std::vector<Hash128> last_prefix_hashes_;

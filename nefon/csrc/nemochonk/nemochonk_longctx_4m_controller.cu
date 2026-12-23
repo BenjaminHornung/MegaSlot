@@ -62,10 +62,11 @@ LongCtx4MDispatchResult dispatch_longctx_4m_select(const LongCtx4MDispatchArgs& 
     LongCtx4MDispatchResult res{};
     res.dispatched_tier = args.tier;
 
-    // Defect-D6 hard runtime guard: isolated .mcard heap may NEVER alias live buffer.
-    if (args.mcard_heap_active && args.mcard_heap_ptr != nullptr &&
-        args.mcard_heap_ptr == static_cast<const void*>(args.live_survivor_idx)) {
-        return make_err(LongCtx4MDispatchStatus::AliasedMcardHeap, args.tier);
+    // Defect-D6 hard runtime guard: reject null active .mcard heap and verify
+    // overflow-safe byte-range disjointness vs live_survivor_idx, out_idx, and out_keys.
+    const LongCtx4MDispatchStatus d6_status = validate_dispatch_d6_disjoint(args);
+    if (d6_status != LongCtx4MDispatchStatus::Ok) {
+        return make_err(d6_status, args.tier);
     }
 
     switch (args.tier) {
@@ -197,10 +198,9 @@ LongCtx4MDispatchResult dispatch_longctx_4m_select(const LongCtx4MDispatchArgs& 
         }
 
         case LongCtx4MTier::RqBalsa28_4M: {
-            if (!args.q_heads || !args.q_tail_or_res_norms || !args.w_heads ||
-                !args.m4_rq_rows_28 || !args.m4_tail_rows_64 ||
-                !args.m4_out_union_bitset || !args.live_survivor_idx || !args.m4_d_state) {
-                return make_err(LongCtx4MDispatchStatus::NullPointer, args.tier);
+            const LongCtx4MDispatchStatus ptr_status = validate_rq28_dispatch_ptrs(args);
+            if (ptr_status != LongCtx4MDispatchStatus::Ok) {
+                return make_err(ptr_status, args.tier);
             }
             if (args.M < 1 || args.M > m4_native::kM4MaxVerifyM ||
                 args.past_len <= 0 || args.max_survivors <= 0 ||

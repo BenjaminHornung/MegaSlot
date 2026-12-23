@@ -12449,10 +12449,13 @@ static void test_block1c_lora_qkv_2stage_gpu_parity() {
     std::printf("  [info] process-cached gates: qkv_2stage=%d mtiled=%d fused_3slot=%d\n",
                 q2s_enabled ? 1 : 0, mt_enabled ? 1 : 0, fm_enabled ? 1 : 0);
 
-    constexpr float kSentinel  = -777.5f;
-    constexpr float kTol       = 1e-4f;
-    constexpr float kMinSignal = 10.0f * kTol;
-    const float kNanVal        = std::numeric_limits<float>::quiet_NaN();
+    constexpr float kSentinel    = -777.5f;
+    constexpr float kTmpCanary   = 12345.25f;
+    constexpr size_t kTmpCanaryLen = 64u;
+    constexpr float kTol         = 1e-4f;
+    constexpr float kMinSignal   = 10.0f * kTol;
+    const float kNanVal          = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> kCanaryRef(kTmpCanaryLen, kTmpCanary);
 
     auto all_finite = [](const std::vector<float>& v) -> bool {
         for (float x : v) {
@@ -12542,7 +12545,10 @@ static void test_block1c_lora_qkv_2stage_gpu_parity() {
 
     struct TargetFixture {
         int out_d = 0;
-        int rank = 0;
+        int rank0 = 0;
+        int rank1 = 0;
+        int rank2a = 0;
+        int rank2b = 0;
         std::vector<float> s0a, s0b, s1a, s1b, s2aa, s2ab, s2ba, s2bb;
         LoRACpuRefMatrix r0{}, r1{}, r2a{}, r2b{};
         __nv_bfloat16 *d_s0a = nullptr, *d_s0b = nullptr;
@@ -12555,26 +12561,34 @@ static void test_block1c_lora_qkv_2stage_gpu_parity() {
             (void)cudaFree(d_s2aa); (void)cudaFree(d_s2ab); (void)cudaFree(d_s2ba); (void)cudaFree(d_s2bb);
         }
     };
+    auto init_fixture_mixed = [&](TargetFixture& fx, int seed_base, int in_dim, int out_dim,
+                                  int r0, int r1, int r2a, int r2b,
+                                  uint32_t g0, uint32_t g1, uint32_t g2a, uint32_t g2b) {
+        fx.out_d  = out_dim;
+        fx.rank0  = r0;
+        fx.rank1  = r1;
+        fx.rank2a = r2a;
+        fx.rank2b = r2b;
+        make_ab(seed_base + 1, r0,  in_dim, out_dim, fx.s0a,  fx.s0b);
+        make_ab(seed_base + 2, r1,  in_dim, out_dim, fx.s1a,  fx.s1b);
+        make_ab(seed_base + 3, r2a, in_dim, out_dim, fx.s2aa, fx.s2ab);
+        make_ab(seed_base + 4, r2b, in_dim, out_dim, fx.s2ba, fx.s2bb);
+        fx.r0  = {fx.s0a.data(),  fx.s0b.data(),  0.85f, r0,  in_dim, out_dim};
+        fx.r1  = {fx.s1a.data(),  fx.s1b.data(),  0.75f, r1,  in_dim, out_dim};
+        fx.r2a = {fx.s2aa.data(), fx.s2ab.data(), 1.10f, r2a, in_dim, out_dim};
+        fx.r2b = {fx.s2ba.data(), fx.s2bb.data(), 0.90f, r2b, in_dim, out_dim};
+        fx.d_s0a  = upload_a(fx.s0a);  fx.d_s0b  = upload_b(fx.s0b,  out_dim, r0);
+        fx.d_s1a  = upload_a(fx.s1a);  fx.d_s1b  = upload_b(fx.s1b,  out_dim, r1);
+        fx.d_s2aa = upload_a(fx.s2aa); fx.d_s2ab = upload_b(fx.s2ab, out_dim, r2a);
+        fx.d_s2ba = upload_a(fx.s2ba); fx.d_s2bb = upload_b(fx.s2bb, out_dim, r2b);
+        fx.h0  = {fx.d_s0a,  fx.d_s0b,  0.85f, r0,  in_dim, out_dim, g0};
+        fx.h1  = {fx.d_s1a,  fx.d_s1b,  0.75f, r1,  in_dim, out_dim, g1};
+        fx.h2a = {fx.d_s2aa, fx.d_s2ab, 1.10f, r2a, in_dim, out_dim, g2a};
+        fx.h2b = {fx.d_s2ba, fx.d_s2bb, 0.90f, r2b, in_dim, out_dim, g2b};
+    };
     auto init_fixture = [&](TargetFixture& fx, int seed_base, int in_dim, int out_dim, int r,
                             uint32_t g0, uint32_t g1, uint32_t g2a, uint32_t g2b) {
-        fx.out_d = out_dim;
-        fx.rank = r;
-        make_ab(seed_base + 1, r, in_dim, out_dim, fx.s0a, fx.s0b);
-        make_ab(seed_base + 2, r, in_dim, out_dim, fx.s1a, fx.s1b);
-        make_ab(seed_base + 3, r, in_dim, out_dim, fx.s2aa, fx.s2ab);
-        make_ab(seed_base + 4, r, in_dim, out_dim, fx.s2ba, fx.s2bb);
-        fx.r0  = {fx.s0a.data(),  fx.s0b.data(),  0.85f, r, in_dim, out_dim};
-        fx.r1  = {fx.s1a.data(),  fx.s1b.data(),  0.75f, r, in_dim, out_dim};
-        fx.r2a = {fx.s2aa.data(), fx.s2ab.data(), 1.10f, r, in_dim, out_dim};
-        fx.r2b = {fx.s2ba.data(), fx.s2bb.data(), 0.90f, r, in_dim, out_dim};
-        fx.d_s0a  = upload_a(fx.s0a);  fx.d_s0b  = upload_b(fx.s0b,  out_dim, r);
-        fx.d_s1a  = upload_a(fx.s1a);  fx.d_s1b  = upload_b(fx.s1b,  out_dim, r);
-        fx.d_s2aa = upload_a(fx.s2aa); fx.d_s2ab = upload_b(fx.s2ab, out_dim, r);
-        fx.d_s2ba = upload_a(fx.s2ba); fx.d_s2bb = upload_b(fx.s2bb, out_dim, r);
-        fx.h0  = {fx.d_s0a,  fx.d_s0b,  0.85f, r, in_dim, out_dim, g0};
-        fx.h1  = {fx.d_s1a,  fx.d_s1b,  0.75f, r, in_dim, out_dim, g1};
-        fx.h2a = {fx.d_s2aa, fx.d_s2ab, 1.10f, r, in_dim, out_dim, g2a};
-        fx.h2b = {fx.d_s2ba, fx.d_s2bb, 0.90f, r, in_dim, out_dim, g2b};
+        init_fixture_mixed(fx, seed_base, in_dim, out_dim, r, r, r, r, g0, g1, g2a, g2b);
     };
 
     cudaStream_t stream = nullptr;
@@ -12590,23 +12604,46 @@ static void test_block1c_lora_qkv_2stage_gpu_parity() {
     const int in_dims[3] = {64, 4096, 4098};
     const int ranks[2]   = {13, 64};
     const int ms[7]      = {1, 2, 4, 7, 8, 11, 12};
+    const int ms_mix[3]  = {1, 8, 11};
+    constexpr int kMixedMaxRank = 64;
 
     for (size_t li = 0; li < 2; ++li) {
         const int OQ = layouts[li].oq;
         const int OK = layouts[li].ok;
         const int OV = layouts[li].ov;
-        float worst_1s_cpu = 0.0f, worst_1s_seq = 0.0f;
-        float worst_3s_cpu = 0.0f, worst_3s_seq = 0.0f;
-        float worst_gcpu   = 0.0f, worst_gseq   = 0.0f;
-        float worst_part   = 0.0f, worst_fb     = 0.0f;
+        float worst_1s_cpu   = 0.0f, worst_1s_seq   = 0.0f;
+        float worst_s1_cpu   = 0.0f, worst_s1_seq   = 0.0f;
+        float worst_s2_cpu   = 0.0f, worst_s2_seq   = 0.0f;
+        float worst_s2g_cpu  = 0.0f, worst_s2g_seq  = 0.0f;
+        float worst_02_cpu   = 0.0f, worst_02_seq   = 0.0f;
+        float worst_12_cpu   = 0.0f, worst_12_seq   = 0.0f;
+        float worst_3s_cpu   = 0.0f, worst_3s_seq   = 0.0f;
+        float worst_gcpu     = 0.0f, worst_gseq     = 0.0f;
+        float worst_mix_cpu  = 0.0f, worst_mix_seq  = 0.0f;
+        float worst_mixg_cpu = 0.0f, worst_mixg_seq = 0.0f;
+        float worst_part     = 0.0f, worst_fb       = 0.0f;
         float min_sig_base = std::numeric_limits<float>::infinity();
         float min_sig_swap = std::numeric_limits<float>::infinity();
         float min_sig_s1   = std::numeric_limits<float>::infinity();
+        float min_sig_s2   = std::numeric_limits<float>::infinity();
+        float min_sig_02   = std::numeric_limits<float>::infinity();
+        float min_sig_12   = std::numeric_limits<float>::infinity();
+        float min_sig_mix  = std::numeric_limits<float>::infinity();
         float min_sig_gate = std::numeric_limits<float>::infinity();
-        bool finite_ok = true;
-        bool pad_ok    = true;
-        bool k_skip_ok = true;
-        int bad_case   = -1;
+        bool finite_ok   = true;
+        bool pad_ok      = true;
+        bool canary_ok   = true;
+        bool k_skip_ok   = true;
+        bool s2a_gate_ok = true;
+        int bad_case     = -1;
+
+        auto sig_ok = [&](float s) -> bool {
+            return std::isfinite(s) && s > kMinSignal;
+        };
+        auto track = [&](float& dst, float val) {
+            if (std::isfinite(val)) dst = std::max(dst, val);
+            else dst = std::numeric_limits<float>::infinity();
+        };
 
         for (size_t idi = 0; idi < 3; ++idi) {
             const int in_d = in_dims[idi];
@@ -12633,15 +12670,22 @@ static void test_block1c_lora_qkv_2stage_gpu_parity() {
 
                     for (size_t mi = 0; mi < 7; ++mi) {
                         const int sm = ms[mi];
-                        const size_t tmp_cap = lora_qkv_2stage_tmp_floats(3, 3, sm, R);
-                        std::vector<float> h_nan(tmp_cap, kNanVal);
+                        const bool check_subsets = (sm == 1 || sm == 8 || sm == 11);
+                        const size_t tmp_cap_1s = lora_qkv_2stage_tmp_floats(3, 1, sm, R);
+                        const size_t tmp_cap_3s = lora_qkv_2stage_tmp_floats(3, 3, sm, R);
+                        std::vector<float> h_tmp_1s(tmp_cap_1s + kTmpCanaryLen, kNanVal);
+                        std::vector<float> h_tmp_3s(tmp_cap_3s + kTmpCanaryLen, kNanVal);
+                        std::fill(h_tmp_1s.begin() + static_cast<ptrdiff_t>(tmp_cap_1s), h_tmp_1s.end(), kTmpCanary);
+                        std::fill(h_tmp_3s.begin() + static_cast<ptrdiff_t>(tmp_cap_3s), h_tmp_3s.end(), kTmpCanary);
+                        std::vector<float> h_canary(kTmpCanaryLen, 0.0f);
+
                         std::vector<float> hx(static_cast<size_t>(sm) * static_cast<size_t>(in_d));
                         std::vector<float> hbq(static_cast<size_t>(sm) * esq, kSentinel);
                         std::vector<float> hbk(static_cast<size_t>(sm) * esk, kSentinel);
                         std::vector<float> hbv(static_cast<size_t>(sm) * esv, kSentinel);
                         std::vector<uint8_t> hph(static_cast<size_t>(sm));
                         for (size_t i = 0; i < hx.size(); ++i) {
-                            hx[i] = 40.0f * std::sin(static_cast<float>(i * 13 + 7 + mode * 19 + R + in_d));
+                            hx[i] = 64.0f * std::sin(static_cast<float>(i * 13 + 7 + mode * 19 + R + in_d));
                         }
                         for (int m = 0; m < sm; ++m) {
                             hph[static_cast<size_t>(m)] = (sm == 1) ? 1u : static_cast<uint8_t>(m % 3);
@@ -12652,7 +12696,11 @@ static void test_block1c_lora_qkv_2stage_gpu_parity() {
 
                         // Compute each adapter delta once per (shape, in_d, R, mode, M) for brisk CPU ref runtime.
                         auto build_refs = [&](const TargetFixture& f, const std::vector<float>& hb, int es,
-                                              std::vector<float>& r1s, std::vector<float>& r3a, std::vector<float>& r3b,
+                                              std::vector<float>& r1s, std::vector<float>& rs1,
+                                              std::vector<float>& rs2a, std::vector<float>& rs2b,
+                                              std::vector<float>& r02a, std::vector<float>& r02b,
+                                              std::vector<float>& r12a, std::vector<float>& r12b,
+                                              std::vector<float>& r3a, std::vector<float>& r3b,
                                               std::vector<float>& r3_nos1, std::vector<float>& r3_nogate) {
                             const size_t n = hb.size();
                             std::vector<float> d0(n, 0.0f), d1(n, 0.0f), d2a(n, 0.0f), d2b(n, 0.0f);
@@ -12665,11 +12713,20 @@ static void test_block1c_lora_qkv_2stage_gpu_parity() {
                                 apply_lora_matrix_cpu_ref(f.r1,  1.0f, hx.data(), d1_ng.data(),  sm, es);
                                 apply_lora_matrix_cpu_ref(f.r2a, 1.0f, hx.data(), d2a_ng.data(), sm, es);
                             }
-                            r1s = hb; r3a = hb; r3b = hb; r3_nos1 = hb; r3_nogate = hb;
+                            r1s = hb; rs1 = hb; rs2a = hb; rs2b = hb;
+                            r02a = hb; r02b = hb; r12a = hb; r12b = hb;
+                            r3a = hb; r3b = hb; r3_nos1 = hb; r3_nogate = hb;
                             for (size_t i = 0; i < n; ++i) {
-                                r1s[i]    += d0[i];
-                                r3a[i]    += d0[i] + d1[i] + d2a[i];
-                                r3b[i]    += d0[i] + d1[i] + d2b[i];
+                                r1s[i]     += d0[i];
+                                rs1[i]     += d1[i];
+                                rs2a[i]    += d2a[i];
+                                rs2b[i]    += d2b[i];
+                                r02a[i]    += d0[i] + d2a[i];
+                                r02b[i]    += d0[i] + d2b[i];
+                                r12a[i]    += d1[i] + d2a[i];
+                                r12b[i]    += d1[i] + d2b[i];
+                                r3a[i]     += d0[i] + d1[i] + d2a[i];
+                                r3b[i]     += d0[i] + d1[i] + d2b[i];
                                 r3_nos1[i] += d0[i] + d2a[i];
                                 if (sm >= 2) r3_nogate[i] += d0[i] + d1_ng[i] + d2a_ng[i];
                             }
@@ -12678,16 +12735,33 @@ static void test_block1c_lora_qkv_2stage_gpu_parity() {
                             min_sig_base = std::min(min_sig_base, strict_max_abs_diff(r3b, hb));
                             min_sig_swap = std::min(min_sig_swap, strict_max_abs_diff(r3a, r3b));
                             min_sig_s1   = std::min(min_sig_s1,   strict_max_abs_diff(r3a, r3_nos1));
+                            if (check_subsets) {
+                                min_sig_s1 = std::min(min_sig_s1, strict_max_abs_diff(rs1, hb));
+                                min_sig_s2 = std::min(min_sig_s2, strict_max_abs_diff(rs2b, hb));
+                                min_sig_s2 = std::min(min_sig_s2, strict_max_abs_diff(rs2a, rs2b));
+                                min_sig_02 = std::min(min_sig_02, strict_max_abs_diff(r02b, hb));
+                                min_sig_02 = std::min(min_sig_02, strict_max_abs_diff(r02a, r02b));
+                                min_sig_02 = std::min(min_sig_02, strict_max_abs_diff(r02b, r1s));
+                                min_sig_12 = std::min(min_sig_12, strict_max_abs_diff(r12b, hb));
+                                min_sig_12 = std::min(min_sig_12, strict_max_abs_diff(r12a, r12b));
+                                min_sig_12 = std::min(min_sig_12, strict_max_abs_diff(r12b, rs1));
+                                min_sig_12 = std::min(min_sig_12, strict_max_abs_diff(r12b, rs2b));
+                                if (sm >= 2) {
+                                    min_sig_s2 = std::min(min_sig_s2, strict_max_abs_diff(rs2a, hb));
+                                    min_sig_02 = std::min(min_sig_02, strict_max_abs_diff(r02a, r1s));
+                                    min_sig_12 = std::min(min_sig_12, strict_max_abs_diff(r12a, rs1));
+                                }
+                            }
                             if (sm >= 2) {
                                 min_sig_gate = std::min(min_sig_gate, strict_max_abs_diff(r3a, r3_nogate));
                             }
                         };
-                        std::vector<float> rq1, rq3a, rq3b, rq_ns1, rq_ng;
-                        std::vector<float> rk1, rk3a, rk3b, rk_ns1, rk_ng;
-                        std::vector<float> rv1, rv3a, rv3b, rv_ns1, rv_ng;
-                        build_refs(fq, hbq, esq, rq1, rq3a, rq3b, rq_ns1, rq_ng);
-                        build_refs(fk, hbk, esk, rk1, rk3a, rk3b, rk_ns1, rk_ng);
-                        build_refs(fv, hbv, esv, rv1, rv3a, rv3b, rv_ns1, rv_ng);
+                        std::vector<float> rq1, rqs1, rqs2a, rqs2b, rq02a, rq02b, rq12a, rq12b, rq3a, rq3b, rq_ns1, rq_ng;
+                        std::vector<float> rk1, rks1, rks2a, rks2b, rk02a, rk02b, rk12a, rk12b, rk3a, rk3b, rk_ns1, rk_ng;
+                        std::vector<float> rv1, rvs1, rvs2a, rvs2b, rv02a, rv02b, rv12a, rv12b, rv3a, rv3b, rv_ns1, rv_ng;
+                        build_refs(fq, hbq, esq, rq1, rqs1, rqs2a, rqs2b, rq02a, rq02b, rq12a, rq12b, rq3a, rq3b, rq_ns1, rq_ng);
+                        build_refs(fk, hbk, esk, rk1, rks1, rks2a, rks2b, rk02a, rk02b, rk12a, rk12b, rk3a, rk3b, rk_ns1, rk_ng);
+                        build_refs(fv, hbv, esv, rv1, rvs1, rvs2a, rvs2b, rv02a, rv02b, rv12a, rv12b, rv3a, rv3b, rv_ns1, rv_ng);
 
                         float *dx = nullptr, *dt = nullptr;
                         float *dyq = nullptr, *dyk = nullptr, *dyv = nullptr;
@@ -12700,19 +12774,26 @@ static void test_block1c_lora_qkv_2stage_gpu_parity() {
                         chk(cudaMalloc(&dsq, hbq.size() * sizeof(float)), "b1c dsq");
                         chk(cudaMalloc(&dsk, hbk.size() * sizeof(float)), "b1c dsk");
                         chk(cudaMalloc(&dsv, hbv.size() * sizeof(float)), "b1c dsv");
-                        chk(cudaMalloc(&dt,  tmp_cap    * sizeof(float)), "b1c dt");
+                        chk(cudaMalloc(&dt,  (tmp_cap_3s + kTmpCanaryLen) * sizeof(float)), "b1c dt");
                         chk(cudaMalloc(&dph, hph.size()), "b1c dph");
                         chk(cudaMemcpyAsync(dx,  hx.data(),  hx.size()  * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c cpx");
                         chk(cudaMemcpyAsync(dph, hph.data(), hph.size(),                 cudaMemcpyHostToDevice, stream), "b1c cpph");
 
                         std::vector<float> hoq(hbq.size()), hok(hbk.size()), hov(hbv.size());
                         std::vector<float> hsq(hbq.size()), hsk(hbk.size()), hsv(hbv.size());
-                        auto track = [&](float& dst, float val) {
-                            if (std::isfinite(val)) dst = std::max(dst, val);
-                            else dst = std::numeric_limits<float>::infinity();
+                        auto poison_tmp = [&](size_t cap) {
+                            const std::vector<float>& src = (cap == tmp_cap_1s) ? h_tmp_1s : h_tmp_3s;
+                            chk(cudaMemcpyAsync(dt, src.data(), (cap + kTmpCanaryLen) * sizeof(float),
+                                                cudaMemcpyHostToDevice, stream), "b1c nan tmp+canary");
                         };
-                        auto poison_tmp = [&]() {
-                            chk(cudaMemcpyAsync(dt, h_nan.data(), tmp_cap * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c nan tmp");
+                        auto verify_canary = [&](size_t cap, int ctag) {
+                            chk(cudaMemcpyAsync(h_canary.data(), dt + cap, kTmpCanaryLen * sizeof(float),
+                                                cudaMemcpyDeviceToHost, stream), "b1c d2h canary");
+                            chk(cudaStreamSynchronize(stream), "b1c sync canary");
+                            const bool cok = (std::memcmp(h_canary.data(), kCanaryRef.data(),
+                                                          kTmpCanaryLen * sizeof(float)) == 0);
+                            canary_ok = canary_ok && cok;
+                            if (!cok && bad_case < 0) bad_case = ctag;
                         };
                         auto copy_base = [&]() {
                             chk(cudaMemcpyAsync(dyq, hbq.data(), hbq.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c bq");
@@ -12757,47 +12838,89 @@ static void test_block1c_lora_qkv_2stage_gpu_parity() {
                             if (check_seq) track(dst_seq, ds);
                             if (!(fok && pok && dc < kTol && ds < kTol) && bad_case < 0) bad_case = tag;
                         };
-                        auto run_seq_3slot = [&]() {
+                        auto run_seq_1slot = [&](const RuntimeLoRASlotDesc* tbl,
+                                                 const RuntimeLoRASlotDesc* const* tbl_ptr,
+                                                 size_t cap, int ctag_base) {
+                            auto launch_one = [&](int slot, float* dst_y, int out_d, int stride, int idx) {
+                                poison_tmp(cap);
+                                if (tbl_ptr != nullptr) {
+                                    launch_nemochonk_runtime_lora_add_indirect(
+                                        tbl_ptr, slot, dx, dst_y, sm, in_d, out_d, dt, R, stream, stride, dph);
+                                } else {
+                                    launch_nemochonk_runtime_lora_add(
+                                        tbl, slot, dx, dst_y, sm, in_d, out_d, dt, R, stream, stride, dph);
+                                }
+                                verify_canary(cap, ctag_base + idx * 100000);
+                            };
+                            launch_one(0, dsq, OQ, sq, 1);
+                            launch_one(1, dsk, OK, sk, 2);
+                            launch_one(2, dsv, OV, sv, 3);
+                        };
+                        auto run_seq_2slot = [&](const RuntimeLoRASlotDesc* tbl_dir,
+                                                 const RuntimeLoRASlotDesc* const* tbl_ind,
+                                                 size_t cap, int ctag_base) {
+                            auto launch_pair = [&](int slot, float* dst_y, int out_d, int stride, int idx) {
+                                poison_tmp(cap);
+                                launch_nemochonk_runtime_lora_add(
+                                    tbl_dir, slot, dx, dst_y, sm, in_d, out_d, dt, R, stream, stride, dph);
+                                verify_canary(cap, ctag_base + idx * 100000);
+                                poison_tmp(cap);
+                                launch_nemochonk_runtime_lora_add_indirect(
+                                    tbl_ind, slot, dx, dst_y, sm, in_d, out_d, dt, R, stream, stride, dph);
+                                verify_canary(cap, ctag_base + idx * 100000 + 50000);
+                            };
+                            launch_pair(0, dsq, OQ, sq, 1);
+                            launch_pair(1, dsk, OK, sk, 2);
+                            launch_pair(2, dsv, OV, sv, 3);
+                        };
+                        auto run_seq_3slot = [&](int ctag_base) {
+                            poison_tmp(tmp_cap_3s);
                             launch_nemochonk_runtime_lora_add_3slot(
                                 d_s0, d_s1, d_s2_ptr, 0, dx, dsq, sm, in_d, OQ, dt, R, stream, sq, dph, nullptr);
+                            verify_canary(tmp_cap_3s, ctag_base + 100000);
+                            poison_tmp(tmp_cap_3s);
                             launch_nemochonk_runtime_lora_add_3slot(
                                 d_s0, d_s1, d_s2_ptr, 1, dx, dsk, sm, in_d, OK, dt, R, stream, sk, dph, nullptr);
+                            verify_canary(tmp_cap_3s, ctag_base + 200000);
+                            poison_tmp(tmp_cap_3s);
                             launch_nemochonk_runtime_lora_add_3slot(
                                 d_s0, d_s1, d_s2_ptr, 2, dx, dsv, sm, in_d, OV, dt, R, stream, sv, dph, nullptr);
+                            verify_canary(tmp_cap_3s, ctag_base + 300000);
                         };
                         const int base_tag = int(li) * 100000 + int(idi) * 10000 + int(ri) * 1000 + mode * 100 + sm;
 
-                        // 1. 1-slot direct QKV eager (NaN-poisoned d_tmp)
+                        // 1. 1-slot direct Slot-0 QKV eager (NaN-poisoned d_tmp + canary after tmp_cap_1s)
                         copy_base();
-                        poison_tmp();
+                        poison_tmp(tmp_cap_1s);
                         launch_nemochonk_lora_qkv_2stage_3slot(
                             d_s0, nullptr, nullptr,
                             0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
-                            dx, sm, in_d, dt, R, tmp_cap, stream, dph, nullptr);
-                        launch_nemochonk_runtime_lora_add(d_s0, 0, dx, dsq, sm, in_d, OQ, dt, R, stream, sq, dph);
-                        launch_nemochonk_runtime_lora_add(d_s0, 1, dx, dsk, sm, in_d, OK, dt, R, stream, sk, dph);
-                        launch_nemochonk_runtime_lora_add(d_s0, 2, dx, dsv, sm, in_d, OV, dt, R, stream, sv, dph);
+                            dx, sm, in_d, dt, R, tmp_cap_1s, stream, dph, nullptr);
+                        verify_canary(tmp_cap_1s, base_tag + 1500000);
+                        run_seq_1slot(d_s0, nullptr, tmp_cap_1s, base_tag + 1500000);
                         copy_out(true);
                         check_qkv(rq1, rk1, rv1, true, worst_1s_cpu, worst_1s_seq, base_tag + 1000000);
 
-                        // 2. 3-slot co-active QKV eager with live Slot-2 swap A -> B (NaN-poisoned d_tmp)
+                        // 2. 3-slot co-active QKV eager with live Slot-2 swap A -> B (NaN-poisoned d_tmp + canary)
                         for (int sw = 0; sw < 2; ++sw) {
+                            const int tag = base_tag + (sw == 0 ? 2000000 : 3000000);
                             const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
                             chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1c ptr");
                             copy_base();
-                            poison_tmp();
+                            poison_tmp(tmp_cap_3s);
                             launch_nemochonk_lora_qkv_2stage_3slot(
                                 d_s0, d_s1, d_s2_ptr,
                                 0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
-                                dx, sm, in_d, dt, R, tmp_cap, stream, dph, nullptr);
-                            run_seq_3slot();
+                                dx, sm, in_d, dt, R, tmp_cap_3s, stream, dph, nullptr);
+                            verify_canary(tmp_cap_3s, tag + 500000);
+                            run_seq_3slot(tag + 500000);
                             copy_out(true);
                             check_qkv(sw == 0 ? rq3a : rq3b, sw == 0 ? rk3a : rk3b, sw == 0 ? rv3a : rv3b,
-                                      true, worst_3s_cpu, worst_3s_seq, base_tag + (sw == 0 ? 2000000 : 3000000));
+                                      true, worst_3s_cpu, worst_3s_seq, tag);
                         }
 
-                        // 3. HIP Graph capture & replay with live Slot-2 pointer swap A -> B (NO recapture!)
-                        if (sm == 1 || sm == 8 || sm == 11) {
+                        // 3. 3-slot HIP Graph capture & replay with live Slot-2 pointer swap A -> B (NO recapture!)
+                        if (check_subsets) {
                             cudaGraph_t g = nullptr; cudaGraphExec_t ge = nullptr;
                             chk(cudaMemcpyAsync(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice, stream), "b1c gpra");
                             chk(cudaStreamSynchronize(stream), "b1c gpre");
@@ -12805,32 +12928,36 @@ static void test_block1c_lora_qkv_2stage_gpu_parity() {
                             launch_nemochonk_lora_qkv_2stage_3slot(
                                 d_s0, d_s1, d_s2_ptr,
                                 0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
-                                dx, sm, in_d, dt, R, tmp_cap, stream, dph, nullptr);
+                                dx, sm, in_d, dt, R, tmp_cap_3s, stream, dph, nullptr);
                             chk(cudaStreamEndCapture(stream, &g), "b1c gend");
                             chk(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "b1c ginst");
                             for (int sw = 0; sw < 2; ++sw) {
+                                const int tag = base_tag + (sw == 0 ? 4000000 : 5000000);
                                 const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
                                 chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1c gsw");
                                 copy_base();
-                                poison_tmp();
+                                poison_tmp(tmp_cap_3s);
                                 chk(cudaGraphLaunch(ge, stream), "b1c gl");
-                                run_seq_3slot();
+                                verify_canary(tmp_cap_3s, tag + 500000);
+                                run_seq_3slot(tag + 500000);
                                 copy_out(true);
                                 check_qkv(sw == 0 ? rq3a : rq3b, sw == 0 ? rk3a : rk3b, sw == 0 ? rv3a : rv3b,
-                                          true, worst_gcpu, worst_gseq, base_tag + (sw == 0 ? 4000000 : 5000000));
+                                          true, worst_gcpu, worst_gseq, tag);
                             }
                             cudaGraphExecDestroy(ge); cudaGraphDestroy(g);
                         }
 
                         // 4. Partial target skip (slot_k=-1, y_k=nullptr, out_k=0 -> y_k untouched)
                         if (ri == 0 && mode == 1 && sm == 8) {
+                            const int tag = base_tag + 6000000;
                             chk(cudaMemcpyAsync(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice, stream), "b1c p2a");
                             copy_base();
-                            poison_tmp();
+                            poison_tmp(tmp_cap_3s);
                             launch_nemochonk_lora_qkv_2stage_3slot(
                                 d_s0, d_s1, d_s2_ptr,
                                 0, dyq, OQ, sq, -1, nullptr, 0, 0, 2, dyv, OV, sv,
-                                dx, sm, in_d, dt, R, tmp_cap, stream, dph, nullptr);
+                                dx, sm, in_d, dt, R, tmp_cap_3s, stream, dph, nullptr);
+                            verify_canary(tmp_cap_3s, tag + 500000);
                             copy_out(false);
                             const bool k_untouched = (strict_max_abs_diff(hok, hbk) == 0.0f);
                             const bool fok = all_finite(hoq) && all_finite(hov);
@@ -12839,22 +12966,138 @@ static void test_block1c_lora_qkv_2stage_gpu_parity() {
                             k_skip_ok = k_skip_ok && k_untouched;
                             finite_ok = finite_ok && fok; pad_ok = pad_ok && pok;
                             track(worst_part, dc);
-                            if (!(k_untouched && fok && pok && dc < kTol) && bad_case < 0) bad_case = base_tag + 6000000;
+                            if (!(k_untouched && fok && pok && dc < kTol) && bad_case < 0) bad_case = tag;
                         }
 
                         // 5. Undersized tmp_capacity_floats fallback (must fall back cleanly to P2-B per-target!)
                         if (ri == 1 && mode == 1 && (sm == 7 || sm == 11)) {
+                            const int tag = base_tag + 7000000;
                             chk(cudaMemcpyAsync(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice, stream), "b1c fb ptr");
                             copy_base();
-                            poison_tmp();
-                            const size_t small_cap = (tmp_cap > 0) ? (tmp_cap - 1) : 0;
+                            poison_tmp(tmp_cap_3s);
+                            const size_t small_cap = (tmp_cap_3s > 0) ? (tmp_cap_3s - 1) : 0;
                             launch_nemochonk_lora_qkv_2stage_3slot(
                                 d_s0, d_s1, d_s2_ptr,
                                 0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
                                 dx, sm, in_d, dt, R, small_cap, stream, dph, nullptr);
-                            run_seq_3slot();
+                            verify_canary(tmp_cap_3s, tag + 500000);
+                            run_seq_3slot(tag + 500000);
                             copy_out(true);
-                            check_qkv(rq3a, rk3a, rv3a, true, worst_fb, worst_fb, base_tag + 7000000);
+                            check_qkv(rq3a, rk3a, rv3a, true, worst_fb, worst_fb, tag);
+                        }
+
+                        // P1-1 reachable slot-subset coverage for both DSA and GDP at M in {1, 8, 11}.
+                        if (check_subsets) {
+                            // 6. Slot-1-only (nullptr, d_s1, nullptr), eager (1-slot kernel, tmp_cap_1s + canary)
+                            {
+                                const int tag = base_tag + 8000000;
+                                copy_base();
+                                poison_tmp(tmp_cap_1s);
+                                launch_nemochonk_lora_qkv_2stage_3slot(
+                                    nullptr, d_s1, nullptr,
+                                    0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
+                                    dx, sm, in_d, dt, R, tmp_cap_1s, stream, dph, nullptr);
+                                verify_canary(tmp_cap_1s, tag + 500000);
+                                run_seq_1slot(d_s1, nullptr, tmp_cap_1s, tag + 500000);
+                                copy_out(true);
+                                check_qkv(rqs1, rks1, rvs1, true, worst_s1_cpu, worst_s1_seq, tag);
+                            }
+
+                            // 7. Slot-2-only (nullptr, nullptr, d_s2_ptr), eager A & B (indirect 1-slot kernel!)
+                            for (int sw = 0; sw < 2; ++sw) {
+                                const int tag = base_tag + (sw == 0 ? 9000000 : 10000000);
+                                const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+                                chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1c s2ptr");
+                                copy_base();
+                                poison_tmp(tmp_cap_1s);
+                                launch_nemochonk_lora_qkv_2stage_3slot(
+                                    nullptr, nullptr, d_s2_ptr,
+                                    0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
+                                    dx, sm, in_d, dt, R, tmp_cap_1s, stream, dph, nullptr);
+                                verify_canary(tmp_cap_1s, tag + 500000);
+                                run_seq_1slot(nullptr, d_s2_ptr, tmp_cap_1s, tag + 500000);
+                                copy_out(true);
+                                check_qkv(sw == 0 ? rqs2a : rqs2b, sw == 0 ? rks2a : rks2b, sw == 0 ? rvs2a : rvs2b,
+                                          true, worst_s2_cpu, worst_s2_seq, tag);
+                                if (sw == 0 && sm == 1) {
+                                    const bool gok = (strict_max_abs_diff(hoq, hbq) == 0.0f) &&
+                                                     (strict_max_abs_diff(hok, hbk) == 0.0f) &&
+                                                     (strict_max_abs_diff(hov, hbv) == 0.0f);
+                                    s2a_gate_ok = s2a_gate_ok && gok;
+                                    if (!gok && bad_case < 0) bad_case = tag;
+                                }
+                            }
+
+                            // 8. Slot-2-only HIP Graph capture + live A -> B pointer swap (NO recapture!)
+                            {
+                                cudaGraph_t g2 = nullptr; cudaGraphExec_t ge2 = nullptr;
+                                chk(cudaMemcpyAsync(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice, stream), "b1c g2pra");
+                                chk(cudaStreamSynchronize(stream), "b1c g2pre");
+                                chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "b1c g2cap");
+                                launch_nemochonk_lora_qkv_2stage_3slot(
+                                    nullptr, nullptr, d_s2_ptr,
+                                    0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
+                                    dx, sm, in_d, dt, R, tmp_cap_1s, stream, dph, nullptr);
+                                chk(cudaStreamEndCapture(stream, &g2), "b1c g2end");
+                                chk(cudaGraphInstantiate(&ge2, g2, nullptr, nullptr, 0), "b1c g2inst");
+                                for (int sw = 0; sw < 2; ++sw) {
+                                    const int tag = base_tag + (sw == 0 ? 11000000 : 12000000);
+                                    const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+                                    chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1c g2sw");
+                                    copy_base();
+                                    poison_tmp(tmp_cap_1s);
+                                    chk(cudaGraphLaunch(ge2, stream), "b1c g2l");
+                                    verify_canary(tmp_cap_1s, tag + 500000);
+                                    run_seq_1slot(nullptr, d_s2_ptr, tmp_cap_1s, tag + 500000);
+                                    copy_out(true);
+                                    check_qkv(sw == 0 ? rqs2a : rqs2b, sw == 0 ? rks2a : rks2b, sw == 0 ? rvs2a : rvs2b,
+                                              true, worst_s2g_cpu, worst_s2g_seq, tag);
+                                    if (sw == 0 && sm == 1) {
+                                        const bool gok = (strict_max_abs_diff(hoq, hbq) == 0.0f) &&
+                                                         (strict_max_abs_diff(hok, hbk) == 0.0f) &&
+                                                         (strict_max_abs_diff(hov, hbv) == 0.0f);
+                                        s2a_gate_ok = s2a_gate_ok && gok;
+                                        if (!gok && bad_case < 0) bad_case = tag;
+                                    }
+                                }
+                                cudaGraphExecDestroy(ge2); cudaGraphDestroy(g2);
+                            }
+
+                            // 9. Two-slot {0, 2} (d_s0, nullptr, d_s2_ptr), eager with live swap A -> B
+                            for (int sw = 0; sw < 2; ++sw) {
+                                const int tag = base_tag + (sw == 0 ? 13000000 : 14000000);
+                                const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+                                chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1c 02ptr");
+                                copy_base();
+                                poison_tmp(tmp_cap_3s);
+                                launch_nemochonk_lora_qkv_2stage_3slot(
+                                    d_s0, nullptr, d_s2_ptr,
+                                    0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
+                                    dx, sm, in_d, dt, R, tmp_cap_3s, stream, dph, nullptr);
+                                verify_canary(tmp_cap_3s, tag + 500000);
+                                run_seq_2slot(d_s0, d_s2_ptr, tmp_cap_3s, tag + 500000);
+                                copy_out(true);
+                                check_qkv(sw == 0 ? rq02a : rq02b, sw == 0 ? rk02a : rk02b, sw == 0 ? rv02a : rv02b,
+                                          true, worst_02_cpu, worst_02_seq, tag);
+                            }
+
+                            // 10. Two-slot {1, 2} (nullptr, d_s1, d_s2_ptr), eager with live swap A -> B
+                            for (int sw = 0; sw < 2; ++sw) {
+                                const int tag = base_tag + (sw == 0 ? 15000000 : 16000000);
+                                const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+                                chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1c 12ptr");
+                                copy_base();
+                                poison_tmp(tmp_cap_3s);
+                                launch_nemochonk_lora_qkv_2stage_3slot(
+                                    nullptr, d_s1, d_s2_ptr,
+                                    0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
+                                    dx, sm, in_d, dt, R, tmp_cap_3s, stream, dph, nullptr);
+                                verify_canary(tmp_cap_3s, tag + 500000);
+                                run_seq_2slot(d_s1, d_s2_ptr, tmp_cap_3s, tag + 500000);
+                                copy_out(true);
+                                check_qkv(sw == 0 ? rq12a : rq12b, sw == 0 ? rk12a : rk12b, sw == 0 ? rv12a : rv12b,
+                                          true, worst_12_cpu, worst_12_seq, tag);
+                            }
                         }
 
                         cudaFree(dph); cudaFree(dt);
@@ -12868,24 +13111,273 @@ static void test_block1c_lora_qkv_2stage_gpu_parity() {
             }
         }
 
-        char msg[512];
+        // P1-1 mixed ranks in one call (across slots AND across q/k/v targets) with max_rank=64,
+        // NaN-poisoned d_tmp, canary region, eager AND HIP graph replay with live Slot-2 swap A -> B.
+        //   q ranks: (slot0=13, slot1=64, slot2a=32, slot2b=17)
+        //   k ranks: (slot0=29, slot1=11, slot2a=48, slot2b=9)
+        //   v ranks: (slot0=64, slot1=21, slot2a=13, slot2b=37)
+        for (size_t idi = 0; idi < 3; ++idi) {
+            const int in_d = in_dims[idi];
+            TargetFixture fq, fk, fv;
+            const int sbase = 1500 + static_cast<int>(li) * 200 + static_cast<int>(idi) * 50;
+            init_fixture_mixed(fq, sbase + 0,  in_d, OQ, 13, 64, 32, 17, 0u, 1u, 2u, 0u);
+            init_fixture_mixed(fk, sbase + 5,  in_d, OK, 29, 11, 48,  9, 0u, 1u, 2u, 0u);
+            init_fixture_mixed(fv, sbase + 10, in_d, OV, 64, 21, 13, 37, 0u, 1u, 2u, 0u);
+            RuntimeLoRASlotDesc* d_s0  = upload_desc_vec({fq.h0,  fk.h0,  fv.h0});
+            RuntimeLoRASlotDesc* d_s1  = upload_desc_vec({fq.h1,  fk.h1,  fv.h1});
+            RuntimeLoRASlotDesc* d_s2a = upload_desc_vec({fq.h2a, fk.h2a, fv.h2a});
+            RuntimeLoRASlotDesc* d_s2b = upload_desc_vec({fq.h2b, fk.h2b, fv.h2b});
+
+            for (int mode = 0; mode < 2; ++mode) {
+                const int sq  = (mode == 0) ? 0 : (OQ + 13);
+                const int sk  = (mode == 0) ? 0 : (OK + 11);
+                const int sv  = (mode == 0) ? 0 : (OV + 17);
+                const int esq = sq ? sq : OQ;
+                const int esk = sk ? sk : OK;
+                const int esv = sv ? sv : OV;
+
+                for (size_t mi = 0; mi < 3; ++mi) {
+                    const int sm = ms_mix[mi];
+                    const size_t tmp_cap = lora_qkv_2stage_tmp_floats(3, 3, sm, kMixedMaxRank);
+                    std::vector<float> h_tmp(tmp_cap + kTmpCanaryLen, kNanVal);
+                    std::fill(h_tmp.begin() + static_cast<ptrdiff_t>(tmp_cap), h_tmp.end(), kTmpCanary);
+                    std::vector<float> h_canary(kTmpCanaryLen, 0.0f);
+
+                    std::vector<float> hx(static_cast<size_t>(sm) * static_cast<size_t>(in_d));
+                    std::vector<float> hbq(static_cast<size_t>(sm) * esq, kSentinel);
+                    std::vector<float> hbk(static_cast<size_t>(sm) * esk, kSentinel);
+                    std::vector<float> hbv(static_cast<size_t>(sm) * esv, kSentinel);
+                    std::vector<uint8_t> hph(static_cast<size_t>(sm));
+                    for (size_t i = 0; i < hx.size(); ++i) {
+                        hx[i] = 64.0f * std::sin(static_cast<float>(i * 13 + 7 + mode * 29 + in_d));
+                    }
+                    for (int m = 0; m < sm; ++m) {
+                        hph[static_cast<size_t>(m)] = (sm == 1) ? 1u : static_cast<uint8_t>(m % 3);
+                        for (int o = 0; o < OQ; ++o) hbq[static_cast<size_t>(m) * esq + o] = 0.1f * std::cos(static_cast<float>((m * OQ + o) * 3 + 1));
+                        for (int o = 0; o < OK; ++o) hbk[static_cast<size_t>(m) * esk + o] = 0.1f * std::sin(static_cast<float>((m * OK + o) * 5 + 2));
+                        for (int o = 0; o < OV; ++o) hbv[static_cast<size_t>(m) * esv + o] = 0.1f * std::cos(static_cast<float>((m * OV + o) * 7 + 3));
+                    }
+
+                    auto build_mix_refs = [&](const TargetFixture& f, const std::vector<float>& hb, int es,
+                                              std::vector<float>& r3a, std::vector<float>& r3b) {
+                        const size_t n = hb.size();
+                        std::vector<float> d0(n, 0.0f), d1(n, 0.0f), d2a(n, 0.0f), d2b(n, 0.0f);
+                        std::vector<float> d1_ng(n, 0.0f), d2a_ng(n, 0.0f);
+                        apply_phased_cpu(f.r0,  0u, hph, hx.data(), d0.data(),  sm, es);
+                        apply_phased_cpu(f.r1,  1u, hph, hx.data(), d1.data(),  sm, es);
+                        apply_phased_cpu(f.r2a, 2u, hph, hx.data(), d2a.data(), sm, es);
+                        apply_phased_cpu(f.r2b, 0u, hph, hx.data(), d2b.data(), sm, es);
+                        if (sm >= 2) {
+                            apply_lora_matrix_cpu_ref(f.r1,  1.0f, hx.data(), d1_ng.data(),  sm, es);
+                            apply_lora_matrix_cpu_ref(f.r2a, 1.0f, hx.data(), d2a_ng.data(), sm, es);
+                        }
+                        r3a = hb; r3b = hb;
+                        std::vector<float> r3_ns0 = hb, r3_ns1 = hb, r3_ng = hb;
+                        for (size_t i = 0; i < n; ++i) {
+                            r3a[i]    += d0[i] + d1[i] + d2a[i];
+                            r3b[i]    += d0[i] + d1[i] + d2b[i];
+                            r3_ns0[i] += d1[i] + d2a[i];
+                            r3_ns1[i] += d0[i] + d2a[i];
+                            if (sm >= 2) r3_ng[i] += d0[i] + d1_ng[i] + d2a_ng[i];
+                        }
+                        min_sig_mix = std::min(min_sig_mix, strict_max_abs_diff(r3a, hb));
+                        min_sig_mix = std::min(min_sig_mix, strict_max_abs_diff(r3b, hb));
+                        min_sig_mix = std::min(min_sig_mix, strict_max_abs_diff(r3a, r3b));
+                        min_sig_mix = std::min(min_sig_mix, strict_max_abs_diff(r3a, r3_ns0));
+                        min_sig_mix = std::min(min_sig_mix, strict_max_abs_diff(r3a, r3_ns1));
+                        if (sm >= 2) {
+                            min_sig_mix = std::min(min_sig_mix, strict_max_abs_diff(r3a, r3_ng));
+                        }
+                    };
+                    std::vector<float> rq3a, rq3b, rk3a, rk3b, rv3a, rv3b;
+                    build_mix_refs(fq, hbq, esq, rq3a, rq3b);
+                    build_mix_refs(fk, hbk, esk, rk3a, rk3b);
+                    build_mix_refs(fv, hbv, esv, rv3a, rv3b);
+
+                    float *dx = nullptr, *dt = nullptr;
+                    float *dyq = nullptr, *dyk = nullptr, *dyv = nullptr;
+                    float *dsq = nullptr, *dsk = nullptr, *dsv = nullptr;
+                    uint8_t* dph = nullptr;
+                    chk(cudaMalloc(&dx,  hx.size()  * sizeof(float)), "b1c mix dx");
+                    chk(cudaMalloc(&dyq, hbq.size() * sizeof(float)), "b1c mix dyq");
+                    chk(cudaMalloc(&dyk, hbk.size() * sizeof(float)), "b1c mix dyk");
+                    chk(cudaMalloc(&dyv, hbv.size() * sizeof(float)), "b1c mix dyv");
+                    chk(cudaMalloc(&dsq, hbq.size() * sizeof(float)), "b1c mix dsq");
+                    chk(cudaMalloc(&dsk, hbk.size() * sizeof(float)), "b1c mix dsk");
+                    chk(cudaMalloc(&dsv, hbv.size() * sizeof(float)), "b1c mix dsv");
+                    chk(cudaMalloc(&dt,  (tmp_cap + kTmpCanaryLen) * sizeof(float)), "b1c mix dt");
+                    chk(cudaMalloc(&dph, hph.size()), "b1c mix dph");
+                    chk(cudaMemcpyAsync(dx,  hx.data(),  hx.size()  * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c mix cpx");
+                    chk(cudaMemcpyAsync(dph, hph.data(), hph.size(),                 cudaMemcpyHostToDevice, stream), "b1c mix cpph");
+
+                    std::vector<float> hoq(hbq.size()), hok(hbk.size()), hov(hbv.size());
+                    std::vector<float> hsq(hbq.size()), hsk(hbk.size()), hsv(hbv.size());
+                    auto poison_mix_tmp = [&]() {
+                        chk(cudaMemcpyAsync(dt, h_tmp.data(), (tmp_cap + kTmpCanaryLen) * sizeof(float),
+                                            cudaMemcpyHostToDevice, stream), "b1c mix nan tmp+canary");
+                    };
+                    auto verify_mix_canary = [&](int ctag) {
+                        chk(cudaMemcpyAsync(h_canary.data(), dt + tmp_cap, kTmpCanaryLen * sizeof(float),
+                                            cudaMemcpyDeviceToHost, stream), "b1c mix d2h canary");
+                        chk(cudaStreamSynchronize(stream), "b1c mix sync canary");
+                        const bool cok = (std::memcmp(h_canary.data(), kCanaryRef.data(),
+                                                      kTmpCanaryLen * sizeof(float)) == 0);
+                        canary_ok = canary_ok && cok;
+                        if (!cok && bad_case < 0) bad_case = ctag;
+                    };
+                    auto copy_mix_base = [&]() {
+                        chk(cudaMemcpyAsync(dyq, hbq.data(), hbq.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c mix bq");
+                        chk(cudaMemcpyAsync(dyk, hbk.data(), hbk.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c mix bk");
+                        chk(cudaMemcpyAsync(dyv, hbv.data(), hbv.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c mix bv");
+                        chk(cudaMemcpyAsync(dsq, hbq.data(), hbq.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c mix sq");
+                        chk(cudaMemcpyAsync(dsk, hbk.data(), hbk.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c mix sk");
+                        chk(cudaMemcpyAsync(dsv, hbv.data(), hbv.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1c mix sv");
+                    };
+                    auto copy_mix_out = [&]() {
+                        chk(cudaMemcpyAsync(hoq.data(), dyq, hoq.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1c mix oq");
+                        chk(cudaMemcpyAsync(hok.data(), dyk, hok.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1c mix ok");
+                        chk(cudaMemcpyAsync(hov.data(), dyv, hov.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1c mix ov");
+                        chk(cudaMemcpyAsync(hsq.data(), dsq, hsq.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1c mix hsq");
+                        chk(cudaMemcpyAsync(hsk.data(), dsk, hsk.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1c mix hsk");
+                        chk(cudaMemcpyAsync(hsv.data(), dsv, hsv.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "b1c mix hsv");
+                        chk(cudaStreamSynchronize(stream), "b1c mix sync");
+                    };
+                    auto run_seq_mixed = [&](int ctag_base) {
+                        auto launch_t = [&](int slot, float* dst_y, int out_d, int stride, int idx) {
+                            poison_mix_tmp();
+                            launch_nemochonk_runtime_lora_add(
+                                d_s0, slot, dx, dst_y, sm, in_d, out_d, dt, kMixedMaxRank, stream, stride, dph);
+                            verify_mix_canary(ctag_base + idx * 100000);
+                            poison_mix_tmp();
+                            launch_nemochonk_runtime_lora_add(
+                                d_s1, slot, dx, dst_y, sm, in_d, out_d, dt, kMixedMaxRank, stream, stride, dph);
+                            verify_mix_canary(ctag_base + idx * 100000 + 30000);
+                            poison_mix_tmp();
+                            launch_nemochonk_runtime_lora_add_indirect(
+                                d_s2_ptr, slot, dx, dst_y, sm, in_d, out_d, dt, kMixedMaxRank, stream, stride, dph);
+                            verify_mix_canary(ctag_base + idx * 100000 + 60000);
+                        };
+                        launch_t(0, dsq, OQ, sq, 1);
+                        launch_t(1, dsk, OK, sk, 2);
+                        launch_t(2, dsv, OV, sv, 3);
+                    };
+                    auto check_mix = [&](const std::vector<float>& rq, const std::vector<float>& rk, const std::vector<float>& rv,
+                                         float& dst_cpu, float& dst_seq, int tag) {
+                        const bool fok = all_finite(hoq) && all_finite(hok) && all_finite(hov) &&
+                                         all_finite(rq) && all_finite(rk) && all_finite(rv) &&
+                                         all_finite(hsq) && all_finite(hsk) && all_finite(hsv);
+                        const float dc = std::max({strict_max_abs_diff(hoq, rq),
+                                                   strict_max_abs_diff(hok, rk),
+                                                   strict_max_abs_diff(hov, rv)});
+                        const float ds = std::max({strict_max_abs_diff(hoq, hsq),
+                                                   strict_max_abs_diff(hok, hsk),
+                                                   strict_max_abs_diff(hov, hsv)});
+                        const bool pok = verify_pad_rows(hoq, sm, OQ, esq) &&
+                                         verify_pad_rows(hok, sm, OK, esk) &&
+                                         verify_pad_rows(hov, sm, OV, esv) &&
+                                         verify_pad_rows(hsq, sm, OQ, esq) &&
+                                         verify_pad_rows(hsk, sm, OK, esk) &&
+                                         verify_pad_rows(hsv, sm, OV, esv);
+                        finite_ok = finite_ok && fok; pad_ok = pad_ok && pok;
+                        track(dst_cpu, dc);
+                        track(dst_seq, ds);
+                        if (!(fok && pok && dc < kTol && ds < kTol) && bad_case < 0) bad_case = tag;
+                    };
+
+                    const int mix_base = int(li) * 100000 + int(idi) * 10000 + mode * 100 + sm;
+
+                    // Mixed-rank eager with live Slot-2 swap A -> B
+                    for (int sw = 0; sw < 2; ++sw) {
+                        const int tag = mix_base + (sw == 0 ? 17000000 : 18000000);
+                        const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+                        chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1c mix ptr");
+                        copy_mix_base();
+                        poison_mix_tmp();
+                        launch_nemochonk_lora_qkv_2stage_3slot(
+                            d_s0, d_s1, d_s2_ptr,
+                            0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
+                            dx, sm, in_d, dt, kMixedMaxRank, tmp_cap, stream, dph, nullptr);
+                        verify_mix_canary(tag + 500000);
+                        run_seq_mixed(tag + 500000);
+                        copy_mix_out();
+                        check_mix(sw == 0 ? rq3a : rq3b, sw == 0 ? rk3a : rk3b, sw == 0 ? rv3a : rv3b,
+                                  worst_mix_cpu, worst_mix_seq, tag);
+                    }
+
+                    // Mixed-rank HIP Graph capture & replay with live Slot-2 swap A -> B (NO recapture!)
+                    {
+                        cudaGraph_t gm = nullptr; cudaGraphExec_t gem = nullptr;
+                        chk(cudaMemcpyAsync(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice, stream), "b1c mix gpra");
+                        chk(cudaStreamSynchronize(stream), "b1c mix gpre");
+                        chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "b1c mix gcap");
+                        launch_nemochonk_lora_qkv_2stage_3slot(
+                            d_s0, d_s1, d_s2_ptr,
+                            0, dyq, OQ, sq, 1, dyk, OK, sk, 2, dyv, OV, sv,
+                            dx, sm, in_d, dt, kMixedMaxRank, tmp_cap, stream, dph, nullptr);
+                        chk(cudaStreamEndCapture(stream, &gm), "b1c mix gend");
+                        chk(cudaGraphInstantiate(&gem, gm, nullptr, nullptr, 0), "b1c mix ginst");
+                        for (int sw = 0; sw < 2; ++sw) {
+                            const int tag = mix_base + (sw == 0 ? 19000000 : 20000000);
+                            const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+                            chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1c mix gsw");
+                            copy_mix_base();
+                            poison_mix_tmp();
+                            chk(cudaGraphLaunch(gem, stream), "b1c mix gl");
+                            verify_mix_canary(tag + 500000);
+                            run_seq_mixed(tag + 500000);
+                            copy_mix_out();
+                            check_mix(sw == 0 ? rq3a : rq3b, sw == 0 ? rk3a : rk3b, sw == 0 ? rv3a : rv3b,
+                                      worst_mixg_cpu, worst_mixg_seq, tag);
+                        }
+                        cudaGraphExecDestroy(gem); cudaGraphDestroy(gm);
+                    }
+
+                    cudaFree(dph); cudaFree(dt);
+                    cudaFree(dsv); cudaFree(dsk); cudaFree(dsq);
+                    cudaFree(dyv); cudaFree(dyk); cudaFree(dyq); cudaFree(dx);
+                }
+            }
+
+            cudaFree(d_s2b); cudaFree(d_s2a); cudaFree(d_s1); cudaFree(d_s0);
+            fq.destroy(); fk.destroy(); fv.destroy();
+        }
+
+        char msg[1024];
         std::snprintf(
             msg, sizeof(msg),
-            "Block-1C QKV 2-stage %s {%d,%d,%d} (qkv_2stage=%d mtiled=%d fused_3slot=%d) in=64,4096,4098 R=13,64 M=1,2,4,7,8,11,12: "
-            "1s=%.2e/%.2e 3s=%.2e/%.2e g=%.2e/%.2e part=%.2e fb=%.2e "
-            "sig(base=%.2e swap=%.2e s1=%.2e gate=%.2e) fin=%d pad=%d kskip=%d bad=%d",
+            "Block-1C QKV 2-stage %s {%d,%d,%d} (qkv_2stage=%d mtiled=%d fused_3slot=%d) in=64,4096,4098 R=13,64,mixed M=1,2,4,7,8,11,12: "
+            "1s=%.2e/%.2e s1=%.2e/%.2e s2=%.2e/%.2e s2g=%.2e/%.2e "
+            "02=%.2e/%.2e 12=%.2e/%.2e 3s=%.2e/%.2e g=%.2e/%.2e "
+            "mix=%.2e/%.2e mixg=%.2e/%.2e part=%.2e fb=%.2e "
+            "sig(base=%.2e swap=%.2e s1=%.2e s2=%.2e 02=%.2e 12=%.2e mix=%.2e gate=%.2e) "
+            "fin=%d pad=%d canary=%d kskip=%d s2gate=%d bad=%d",
             layouts[li].name, OQ, OK, OV,
             q2s_enabled ? 1 : 0, mt_enabled ? 1 : 0, fm_enabled ? 1 : 0,
-            worst_1s_cpu, worst_1s_seq, worst_3s_cpu, worst_3s_seq,
-            worst_gcpu, worst_gseq, worst_part, worst_fb,
-            min_sig_base, min_sig_swap, min_sig_s1, min_sig_gate,
-            finite_ok ? 1 : 0, pad_ok ? 1 : 0, k_skip_ok ? 1 : 0, bad_case);
-        check(bad_case < 0 && finite_ok && pad_ok && k_skip_ok &&
-                  min_sig_base > kMinSignal && min_sig_swap > kMinSignal &&
-                  min_sig_s1 > kMinSignal && min_sig_gate > kMinSignal &&
+            worst_1s_cpu, worst_1s_seq, worst_s1_cpu, worst_s1_seq,
+            worst_s2_cpu, worst_s2_seq, worst_s2g_cpu, worst_s2g_seq,
+            worst_02_cpu, worst_02_seq, worst_12_cpu, worst_12_seq,
+            worst_3s_cpu, worst_3s_seq, worst_gcpu, worst_gseq,
+            worst_mix_cpu, worst_mix_seq, worst_mixg_cpu, worst_mixg_seq,
+            worst_part, worst_fb,
+            min_sig_base, min_sig_swap, min_sig_s1, min_sig_s2,
+            min_sig_02, min_sig_12, min_sig_mix, min_sig_gate,
+            finite_ok ? 1 : 0, pad_ok ? 1 : 0, canary_ok ? 1 : 0,
+            k_skip_ok ? 1 : 0, s2a_gate_ok ? 1 : 0, bad_case);
+        check(bad_case < 0 && finite_ok && pad_ok && canary_ok && k_skip_ok && s2a_gate_ok &&
+                  sig_ok(min_sig_base) && sig_ok(min_sig_swap) &&
+                  sig_ok(min_sig_s1) && sig_ok(min_sig_s2) &&
+                  sig_ok(min_sig_02) && sig_ok(min_sig_12) &&
+                  sig_ok(min_sig_mix) && sig_ok(min_sig_gate) &&
                   worst_1s_cpu < kTol && worst_1s_seq < kTol &&
+                  worst_s1_cpu < kTol && worst_s1_seq < kTol &&
+                  worst_s2_cpu < kTol && worst_s2_seq < kTol &&
+                  worst_s2g_cpu < kTol && worst_s2g_seq < kTol &&
+                  worst_02_cpu < kTol && worst_02_seq < kTol &&
+                  worst_12_cpu < kTol && worst_12_seq < kTol &&
                   worst_3s_cpu < kTol && worst_3s_seq < kTol &&
                   worst_gcpu < kTol && worst_gseq < kTol &&
+                  worst_mix_cpu < kTol && worst_mix_seq < kTol &&
+                  worst_mixg_cpu < kTol && worst_mixg_seq < kTol &&
                   worst_part < kTol && worst_fb < kTol,
               msg);
     }

@@ -629,12 +629,184 @@ static void test_deltaseam_nmdseam1_and_disjoint_mcard_d6() {
           "hot-slot indirect bind rejects stale generation");
 }
 
+static void test_w3a3_p2_safety_fixes() {
+    // 1. Signed int overflow checks (UBSan-clean for INT_MAX inputs).
+    lc::LongCtx4MConfig cfg{};
+    cfg.dsa_rqbalsa_4m = true;
+    cfg.dsa_relay = true;
+    cfg.mcard_isolated_heap = true;
+    cfg.refresh_noop_flag();
+
+    lc::LongCtx4MBudgetRequest req_ovf{};
+    req_ovf.max_seq_len = lc::kSeqTier256K;
+    req_ovf.free_vram_bytes = size_t(4) * lc::kGiB;
+    req_ovf.max_spec_k = std::numeric_limits<int>::max();
+    const lc::LongCtx4MBudgetPlan povf = lc::compute_longctx_4m_budget(req_ovf, cfg);
+    CHECK(!povf.ok && povf.reject_reason == lc::BudgetRejectReason::InvalidGeometry,
+          "max_spec_k=INT_MAX rejected without signed overflow");
+
+    const lc::LongCtx4MLayerPlan lp_ovf = lc::plan_layer_step(
+        lc::kSeqTier1M, 8, 2, 3, false, cfg, 4096, std::numeric_limits<int>::max());
+    CHECK(lp_ovf.k_card == lc::kMaxMcardQuota && lp_ovf.mcard_heap_active &&
+          lp_ovf.mcard_heap_disjoint_from_live,
+          "k_card_per_card=INT_MAX clamped cleanly without signed overflow");
+
+    // 2. Computed (non-hardcoded) disjointness flags.
+    lc::LongCtx4MBudgetPlan uninit_bp{};
+    CHECK(!uninit_bp.k_card_strictly_disjoint, "default budget plan does not assume disjointness");
+    lc::LongCtx4MLayerPlan uninit_lp{};
+    CHECK(!uninit_lp.mcard_heap_disjoint_from_live, "default layer plan does not assume disjointness");
+
+    lc::LongCtx4MBudgetRequest req_ok{};
+    req_ok.max_seq_len = lc::kSeqTier1M;
+    req_ok.free_vram_bytes = size_t(4) * lc::kGiB;
+    req_ok.active_mcard_count = 2;
+    const lc::LongCtx4MBudgetPlan pok = lc::compute_longctx_4m_budget(req_ok, cfg);
+    CHECK(pok.ok && pok.k_card_strictly_disjoint && pok.mcard_heap_vram_bytes > 0ULL,
+          "verified budget plan confirms byte-range disjoint mcard heap");
+
+    // 3. Defect-D6 byte-range overlap & null active mcard pointer checks.
+    alignas(16) uint8_t arena[256] = {};
+    auto* live_ptr  = reinterpret_cast<int32_t*>(arena + 0);    // [0, 64)
+    auto* keys_ptr  = reinterpret_cast<uint32_t*>(arena + 64);  // [64, 128)
+    auto* idx_ptr   = reinterpret_cast<int32_t*>(arena + 128);  // [128, 192)
+    auto* card_ok   = reinterpret_cast<void*>(arena + 192);     // [192, 256)
+
+    lc::LongCtx4MDispatchArgs dargs{};
+    dargs.tier = lc::LongCtx4MTier::RqBalsa28_4M;
+    dargs.M = 2;
+    dargs.out_stride = 8;
+    dargs.out_cap = 8;
+    dargs.max_survivors = 16;
+    dargs.live_survivor_idx = live_ptr;
+    dargs.out_keys = keys_ptr;
+    dargs.out_idx = idx_ptr;
+    dargs.mcard_heap_active = true;
+    dargs.mcard_heap_bytes = 64ULL;
+
+    dargs.mcard_heap_ptr = nullptr;
+    CHECK(lc::validate_dispatch_d6_disjoint(dargs) == lc::LongCtx4MDispatchStatus::NullPointer,
+          "D6 rejects null mcard_heap_ptr when mcard_heap_active");
+
+    // Exact overlap and partial interior overlap vs live_survivor_idx, out_keys, out_idx.
+    dargs.mcard_heap_ptr = arena + 32; // overlaps live [0, 64)
+    CHECK(lc::validate_dispatch_d6_disjoint(dargs) == lc::LongCtx4MDispatchStatus::AliasedMcardHeap,
+          "D6 rejects partial byte-range overlap with live_survivor_idx");
+
+    dargs.mcard_heap_ptr = arena + 96; // overlaps out_keys [64, 128)
+    CHECK(lc::validate_dispatch_d6_disjoint(dargs) == lc::LongCtx4MDispatchStatus::AliasedMcardHeap,
+          "D6 rejects partial byte-range overlap with out_keys");
+
+    dargs.mcard_heap_ptr = arena + 160; // overlaps out_idx [128, 192)
+    CHECK(lc::validate_dispatch_d6_disjoint(dargs) == lc::LongCtx4MDispatchStatus::AliasedMcardHeap,
+          "D6 rejects partial byte-range overlap with out_idx");
+
+    dargs.mcard_heap_ptr = reinterpret_cast<const void*>(std::numeric_limits<uintptr_t>::max() - 8ULL);
+    CHECK(lc::validate_dispatch_d6_disjoint(dargs) == lc::LongCtx4MDispatchStatus::AliasedMcardHeap,
+          "D6 fails closed on uintptr_t address wraparound");
+
+    dargs.mcard_heap_ptr = card_ok; // [192, 256) strictly disjoint
+    CHECK(lc::validate_dispatch_d6_disjoint(dargs) == lc::LongCtx4MDispatchStatus::Ok,
+          "D6 accepts strictly disjoint mcard heap buffer");
+
+    dargs.mcard_heap_active = false;
+    dargs.mcard_heap_ptr = nullptr;
+    CHECK(lc::validate_dispatch_d6_disjoint(dargs) == lc::LongCtx4MDispatchStatus::Ok,
+          "D6 allows null mcard_heap_ptr when mcard_heap_active == false");
+
+    // 4. RQ28 fail-closed null check for out_keys and out_idx.
+    float dummy_f = 0.0f;
+    uint32_t dummy_u = 0u;
+    int32_t dummy_i = 0;
+    lc::LongCtx4MDispatchArgs rq_args{};
+    rq_args.q_heads = &dummy_f;
+    rq_args.q_tail_or_res_norms = &dummy_f;
+    rq_args.w_heads = &dummy_f;
+    rq_args.m4_rq_rows_28 = &dummy_u;
+    rq_args.m4_tail_rows_64 = &dummy_u;
+    rq_args.m4_out_union_bitset = &dummy_u;
+    rq_args.live_survivor_idx = &dummy_i;
+    rq_args.m4_d_state = &dummy_u;
+    rq_args.out_keys = nullptr;
+    rq_args.out_idx = &dummy_i;
+    CHECK(lc::validate_rq28_dispatch_ptrs(rq_args) == lc::LongCtx4MDispatchStatus::NullPointer,
+          "RQ28 rejects null out_keys");
+    rq_args.out_keys = &dummy_u;
+    rq_args.out_idx = nullptr;
+    CHECK(lc::validate_rq28_dispatch_ptrs(rq_args) == lc::LongCtx4MDispatchStatus::NullPointer,
+          "RQ28 rejects null out_idx");
+    rq_args.out_idx = &dummy_i;
+    CHECK(lc::validate_rq28_dispatch_ptrs(rq_args) == lc::LongCtx4MDispatchStatus::Ok,
+          "RQ28 accepts all non-null required pointers");
+
+    // 5. RELAY guarded callback calls try_record_hop BEFORE invoking callback!
+    lc::LongCtx4MController ctrl(cfg);
+    ctrl.reset_turn_state();
+    nc::RelayConfig rcfg{};
+    rcfg.enabled = true;
+    rcfg.max_spans_per_hop = 1u;
+    rcfg.max_hops = 3u;
+    rcfg.min_novelty_ratio = 0.05f;
+    rcfg.span_len = 64u;
+    rcfg.stride = 32u;
+
+    int cb_calls = 0;
+    const auto r_first = ctrl.run_guarded_relay_hop(
+        5u, nc::RelayInterval{1000u, 1064u}, rcfg, [&]() {
+            ++cb_calls;
+            nc::RelayStepResult sr{};
+            sr.executed = true;
+            return sr;
+        });
+    CHECK(r_first.executed && cb_calls == 1, "first guarded relay hop executes callback once");
+
+    // Duplicate bucket must NOT invoke callback!
+    const auto r_dup_bkt = ctrl.run_guarded_relay_hop(
+        5u, nc::RelayInterval{2000u, 2064u}, rcfg, [&]() {
+            ++cb_calls;
+            nc::RelayStepResult sr{};
+            sr.executed = true;
+            return sr;
+        });
+    CHECK(!r_dup_bkt.executed && cb_calls == 1, "duplicate RELAY bucket never executes callback");
+
+    // Overlapping interval with fresh bucket must NOT invoke callback!
+    const auto r_overlap = ctrl.run_guarded_relay_hop(
+        6u, nc::RelayInterval{1032u, 1096u}, rcfg, [&]() {
+            ++cb_calls;
+            nc::RelayStepResult sr{};
+            sr.executed = true;
+            return sr;
+        });
+    CHECK(!r_overlap.executed && cb_calls == 1, "overlapping RELAY interval never executes callback");
+
+    // 5-arg transactional overload rejects same-bucket-mod-64 collision without consuming hop!
+    ctrl.reset_turn_state();
+    auto make_needle = [](uint32_t pos, float w) {
+        std::vector<nc::RelayAttnEntry> es;
+        for (uint32_t k = 0; k < 4; ++k) {
+            es.push_back(nc::RelayAttnEntry{0, 0, 10 + k, 0.02f, nc::RelayTokenKind::StructuralControl});
+            es.push_back(nc::RelayAttnEntry{0, 1, pos + k, w, nc::RelayTokenKind::Document});
+        }
+        return es;
+    };
+    const auto h1 = ctrl.run_guarded_relay_hop(make_needle(499968u, 0.90f), 0u, 4194304u, 4194304ULL, rcfg);
+    CHECK(h1.executed && ctrl.relay_guard().hops_remaining() == 1u, "transactional hop 1 recorded");
+    // Place needle at offset +48 inside span (s0 + 64*stride) so (s0 + 63*stride)
+    // misses it and the smaller-start tie-breaker selects (s0 + 64*stride) exact.
+    const uint32_t collide_pos = h1.selected_spans[0].start + 64u * rcfg.stride + 48u;
+    const auto h_col = ctrl.run_guarded_relay_hop(make_needle(collide_pos, 0.90f), 0u, 4194304u, 4194304ULL, rcfg);
+    CHECK(!h_col.executed && ctrl.relay_guard().hops_remaining() == 1u,
+          "5-arg transactional overload rejects duplicate mod-64 bucket without consuming hop");
+}
+
 int main() {
     test_env_loader_and_noop_gate();
     test_budget_all_5_tiers_and_oom();
     test_e2e_wbalsa38_and_rqbalsa28_zero_fn();
     test_homothetic_k_relay_3hop_and_exact_union();
     test_deltaseam_nmdseam1_and_disjoint_mcard_d6();
+    test_w3a3_p2_safety_fixes();
 
     std::printf("[test_longctx_4m_controller_cpu] %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

@@ -3630,10 +3630,14 @@ void NemoChonkHttpServer::run() {
                 for (size_t s = 0; s < od.slots.size(); ++s) {
                     const auto& sl = od.slots[s];
                     if (sl.active) ++active_slots;
+                    const size_t slash_pos = sl.path.find_last_of("/\\");
+                    const std::string slot_basename = (slash_pos == std::string::npos)
+                        ? sl.path
+                        : sl.path.substr(slash_pos + 1);
                     slots_arr.push_back({
                         {"slot", static_cast<int>(s)},
                         {"active", sl.active},
-                        {"path", sl.path},
+                        {"path", slot_basename},
                         {"scale", sl.scale},
                         {"clamp_limit", sl.clamp_limit},
                         {"num_tensors", sl.num_tensors},

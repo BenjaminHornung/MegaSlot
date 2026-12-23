@@ -460,7 +460,7 @@ struct LongCtx4MBudgetPlan {
     int                idx_layers_in_vram         = kTotalDsaLayers;
     size_t             idx_row_bytes              = kInt4IdxBytesPerTokLayer;
     int                k_card_reserved            = 0;
-    bool               k_card_strictly_disjoint   = true;
+    bool               k_card_strictly_disjoint   = false;
     size_t             ood_vault_rows_per_layer   = 0;
     size_t             page_balsa_chunks          = 0;
 };
@@ -489,7 +489,8 @@ inline bool compute_budget_for_tier(
         return false;
     }
     if (req.hot_slots < kMinHotSlots || req.hot_slots > kMaxHotSlots ||
-        req.max_spec_k < 0 || req.max_spec_k + 1 > kMaxExactUnionM ||
+        req.max_spec_k < 0 ||
+        static_cast<size_t>(req.max_spec_k) + 1ULL > static_cast<size_t>(kMaxExactUnionM) ||
         req.max_chunk <= 0 || req.total_vram_bytes == 0ULL ||
         req.available_host_ram_bytes == 0ULL) {
         p.reject_reason = BudgetRejectReason::InvalidGeometry;
@@ -650,7 +651,6 @@ inline bool compute_budget_for_tier(
         p.k_card_reserved = 0;
         p.mcard_heap_vram_bytes = 0ULL;
     }
-    p.k_card_strictly_disjoint = true;
 
     // 5. Preserved Core v6 fixed VRAM allocations (never evicted!).
     if (req.include_fixed_core_v6) {
@@ -676,22 +676,35 @@ inline bool compute_budget_for_tier(
         return false;
     }
 
-    // 7. Sum VRAM and Host DDR5 with overflow checks.
+    // 7. Sum live VRAM items, verify mcard byte-range disjointness, and sum Host DDR5.
     size_t vram_sum = req.include_fixed_core_v6 ? p.preserved_fixed_vram_bytes : p.stream_index_vram_bytes;
-    const size_t vram_items[] = {
+    const size_t live_vram_items[] = {
         p.idx_vram_bytes,
         p.ood_vault_vram_bytes,
         p.page_balsa_vram_bytes,
         p.union_bitset_vram_bytes,
         p.survivor_scratch_vram_bytes,
-        p.mcard_heap_vram_bytes,
     };
-    for (size_t item : vram_items) {
+    for (size_t item : live_vram_items) {
         if (lc4m_add_overflow(vram_sum, item, &vram_sum)) {
             p.reject_reason = BudgetRejectReason::ArithmeticOverflow;
             *out = p;
             return false;
         }
+    }
+    const size_t live_vram_end = vram_sum;
+    if (p.mcard_heap_vram_bytes == 0ULL) {
+        p.k_card_strictly_disjoint = true;
+    } else {
+        size_t mcard_end = 0ULL;
+        if (lc4m_add_overflow(live_vram_end, p.mcard_heap_vram_bytes, &mcard_end)) {
+            p.k_card_strictly_disjoint = false;
+            p.reject_reason = BudgetRejectReason::ArithmeticOverflow;
+            *out = p;
+            return false;
+        }
+        p.k_card_strictly_disjoint = (mcard_end > live_vram_end);
+        vram_sum = mcard_end;
     }
     p.vram_total_bytes = vram_sum;
 
@@ -866,7 +879,7 @@ struct LongCtx4MLayerPlan {
     int           active_mcards_mounted         = 0;
     uint8_t       mcard_heap_tag                = kHeapTagMcard;
     bool          mcard_heap_active             = false;
-    bool          mcard_heap_disjoint_from_live = true;
+    bool          mcard_heap_disjoint_from_live = false;
     bool          mcard_zero_delta_noop         = true;
 
     // Exact Union Verify (3A) & Trunk-Seeded MTP (3B)
@@ -906,7 +919,7 @@ inline LongCtx4MLayerPlan plan_layer_step(
     lp.is_mtp_layer      = is_mtp_layer;
     lp.live_heap_tag     = kHeapTagLive;
     lp.mcard_heap_tag    = kHeapTagMcard;
-    lp.mcard_heap_disjoint_from_live = true; // Invariant (Defect-D6)
+    lp.mcard_heap_disjoint_from_live = false; // Computed from tag/extent checks below.
 
     const int eff_buf_cap = std::max(0, k_live_buf_cap);
     lp.exact_union_radix_passes = exact_union_radix_passes(
@@ -924,6 +937,7 @@ inline LongCtx4MLayerPlan plan_layer_step(
         lp.k_card     = 0;
         lp.mcard_heap_active = false;
         lp.mcard_zero_delta_noop = true;
+        lp.mcard_heap_disjoint_from_live = (lp.live_heap_tag != lp.mcard_heap_tag);
         lp.exact_union_verify_eligible =
             cfg.dsa_exact_union_verify &&
             (M >= kMinExactUnionM && M <= kMaxExactUnionM &&
@@ -968,7 +982,14 @@ inline LongCtx4MLayerPlan plan_layer_step(
     if (cfg.mcard_isolated_heap && active_mcard_count > 0 && k_card_per_card > 0) {
         const int eff_cards = std::min(active_mcard_count, kMaxActiveMcards);
         lp.active_mcards_mounted = eff_cards;
-        lp.k_card = deltaseam::clamp_k_card_quota(eff_cards * k_card_per_card, kMaxMcardQuota);
+        size_t raw_k_card = 0ULL;
+        if (lc4m_mul_overflow(static_cast<size_t>(eff_cards),
+                              static_cast<size_t>(k_card_per_card), &raw_k_card)) {
+            raw_k_card = static_cast<size_t>(kMaxMcardQuota);
+        }
+        lp.k_card = deltaseam::clamp_k_card_quota(
+            static_cast<int>(std::min<size_t>(raw_k_card, static_cast<size_t>(kMaxMcardQuota))),
+            kMaxMcardQuota);
         lp.mcard_heap_active = (lp.k_card > 0);
         lp.mcard_zero_delta_noop = !lp.mcard_heap_active;
     } else {
@@ -976,6 +997,15 @@ inline LongCtx4MLayerPlan plan_layer_step(
         lp.k_card = 0;
         lp.mcard_heap_active = false;
         lp.mcard_zero_delta_noop = true;
+    }
+    {
+        size_t combined_slots = 0ULL;
+        const bool extents_ok = (lp.k_live >= 0) && (lp.k_live <= eff_buf_cap) &&
+            (!lp.mcard_heap_active ||
+             (lp.k_card > 0 && lp.k_card <= kMaxMcardQuota &&
+              !lc4m_add_overflow(static_cast<size_t>(lp.k_live),
+                                 static_cast<size_t>(lp.k_card), &combined_slots)));
+        lp.mcard_heap_disjoint_from_live = (lp.live_heap_tag != lp.mcard_heap_tag) && extents_ok;
     }
 
     // 4. Exact Union Verify (3A) & Trunk-Seeded MTP (3B).
@@ -1077,7 +1107,34 @@ public:
             candidate_span_bucket, compact18);
     }
 
+    // Calls relay_guard_.try_record_hop(...) strictly BEFORE invoking hop_fn so
+    // blocked/duplicate/overlapping RELAY hops NEVER execute the callback.
+    template <typename HopFn>
+    RelayStepResult run_guarded_relay_hop(
+        uint32_t           candidate_span_bucket,
+        RelayInterval      candidate_interval,
+        const RelayConfig& relay_cfg,
+        HopFn&&            hop_fn)
+    {
+        RelayStepResult out{};
+        if (!cfg_.dsa_relay || !relay_cfg.enabled) {
+            out.stop_reason = RelayStopReason::DisabledByFlag;
+            return out;
+        }
+        if (relay_guard_.hops_remaining() == 0u) {
+            out.stop_reason = RelayStopReason::MaxHopsReached;
+            return out;
+        }
+        if (!relay_guard_.try_record_hop(candidate_span_bucket, candidate_interval)) {
+            out.stop_reason = RelayStopReason::InvalidRange;
+            return out;
+        }
+        return std::forward<HopFn>(hop_fn)();
+    }
+
     // Executes one guarded RELAY escalation hop (<= 2 escalation hops, cycle-free).
+    // Evaluates against a transactional session copy and commits relay_session_
+    // only after relay_guard_.try_record_hop(...) accepts the selected span.
     RelayStepResult run_guarded_relay_hop(
         const std::vector<RelayAttnEntry>& entries,
         uint32_t           doc_start,
@@ -1096,15 +1153,20 @@ public:
         }
         RelayConfig clamped = relay_cfg;
         clamped.max_hops = std::min<uint32_t>(clamped.max_hops, kMaxRelayEscalationHops);
-        out = run_relay_hop(
-            entries, doc_start, doc_end, active_ctx_len, clamped, relay_session_,
+        RelaySessionState preview_session = relay_session_;
+        RelayStepResult candidate = run_relay_hop(
+            entries, doc_start, doc_end, active_ctx_len, clamped, preview_session,
             cfg_.dsa_homothetic_k, cfg_.dsa_layer_alloc_k, &layer_demand_ema_);
-        if (out.executed && !out.selected_spans.empty()) {
-            const auto& top = out.selected_spans[0];
+        if (candidate.executed && !candidate.selected_spans.empty()) {
+            const auto& top = candidate.selected_spans[0];
             const uint32_t bucket = (top.start / std::max<uint32_t>(1u, clamped.stride)) & 63u;
-            (void)relay_guard_.try_record_hop(bucket, RelayInterval{top.start, top.end});
+            if (!relay_guard_.try_record_hop(bucket, RelayInterval{top.start, top.end})) {
+                out.stop_reason = RelayStopReason::InvalidRange;
+                return out;
+            }
+            relay_session_ = std::move(preview_session);
         }
-        return out;
+        return candidate;
     }
 
     // Facade wrapper for .mcard mount planning (strictly <= 3 cards, K_card <= 512).
@@ -1201,11 +1263,88 @@ struct LongCtx4MDispatchArgs {
     int32_t*      out_count               = nullptr;
     int32_t*      out_truncated           = nullptr;
 
-    // Defect-D6 guard pointer (optional; checked != live_survivor_idx when mcard active)
+    // Defect-D6 guard pointer & byte extent (checked against live_survivor_idx,
+    // out_idx, and out_keys; must be non-null when mcard_heap_active == true).
     const void*   mcard_heap_ptr          = nullptr;
+    size_t        mcard_heap_bytes        = 0ULL;
 
     LC4M_STREAM   stream                  = nullptr;
 };
+
+// Overflow-safe byte-range overlap check using uintptr_t arithmetic.
+// Fails closed (returns true) if either [ptr, ptr+bytes) overflows uintptr_t.
+inline bool lc4m_ranges_overlap(
+    const void* ptr_a, size_t bytes_a,
+    const void* ptr_b, size_t bytes_b) noexcept
+{
+    if (ptr_a == nullptr || ptr_b == nullptr || bytes_a == 0ULL || bytes_b == 0ULL) {
+        return false;
+    }
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(ptr_a);
+    const uintptr_t b0 = reinterpret_cast<uintptr_t>(ptr_b);
+    if (bytes_a > std::numeric_limits<uintptr_t>::max() - a0 ||
+        bytes_b > std::numeric_limits<uintptr_t>::max() - b0) {
+        return true;
+    }
+    const uintptr_t a1 = a0 + static_cast<uintptr_t>(bytes_a);
+    const uintptr_t b1 = b0 + static_cast<uintptr_t>(bytes_b);
+    return (a0 < b1) && (b0 < a1);
+}
+
+// Strict Defect-D6 guard: rejects null mcard_heap_ptr when mcard_heap_active
+// and verifies non-overlapping byte ranges against live_survivor_idx, out_idx,
+// and out_keys with overflow-checked arithmetic.
+inline LongCtx4MDispatchStatus validate_dispatch_d6_disjoint(
+    const LongCtx4MDispatchArgs& args) noexcept
+{
+    if (!args.mcard_heap_active) {
+        return LongCtx4MDispatchStatus::Ok;
+    }
+    if (args.mcard_heap_ptr == nullptr) {
+        return LongCtx4MDispatchStatus::NullPointer;
+    }
+    const size_t mcard_bytes = (args.mcard_heap_bytes > 0ULL)
+        ? args.mcard_heap_bytes
+        : (sizeof(uint32_t) + sizeof(int32_t));
+    size_t live_bytes = sizeof(int32_t);
+    if (args.max_survivors > 0) {
+        if (lc4m_mul_overflow(static_cast<size_t>(args.max_survivors), sizeof(int32_t), &live_bytes)) {
+            return LongCtx4MDispatchStatus::InvalidArgs;
+        }
+    }
+    size_t out_elems = 1ULL;
+    if (args.tier == LongCtx4MTier::RqBalsa28_4M && args.M > 0 && args.out_stride > 0) {
+        if (lc4m_mul_overflow(static_cast<size_t>(args.M), static_cast<size_t>(args.out_stride), &out_elems)) {
+            return LongCtx4MDispatchStatus::InvalidArgs;
+        }
+    } else if (args.out_cap > 0) {
+        out_elems = static_cast<size_t>(args.out_cap);
+    }
+    size_t out_keys_bytes = sizeof(uint32_t);
+    size_t out_idx_bytes  = sizeof(int32_t);
+    if (lc4m_mul_overflow(out_elems, sizeof(uint32_t), &out_keys_bytes) ||
+        lc4m_mul_overflow(out_elems, sizeof(int32_t), &out_idx_bytes)) {
+        return LongCtx4MDispatchStatus::InvalidArgs;
+    }
+    if (lc4m_ranges_overlap(args.mcard_heap_ptr, mcard_bytes, args.live_survivor_idx, live_bytes) ||
+        lc4m_ranges_overlap(args.mcard_heap_ptr, mcard_bytes, args.out_idx, out_idx_bytes) ||
+        lc4m_ranges_overlap(args.mcard_heap_ptr, mcard_bytes, args.out_keys, out_keys_bytes)) {
+        return LongCtx4MDispatchStatus::AliasedMcardHeap;
+    }
+    return LongCtx4MDispatchStatus::Ok;
+}
+
+inline LongCtx4MDispatchStatus validate_rq28_dispatch_ptrs(
+    const LongCtx4MDispatchArgs& args) noexcept
+{
+    if (!args.q_heads || !args.q_tail_or_res_norms || !args.w_heads ||
+        !args.m4_rq_rows_28 || !args.m4_tail_rows_64 ||
+        !args.m4_out_union_bitset || !args.live_survivor_idx || !args.m4_d_state ||
+        !args.out_keys || !args.out_idx) {
+        return LongCtx4MDispatchStatus::NullPointer;
+    }
+    return LongCtx4MDispatchStatus::Ok;
+}
 
 struct LongCtx4MDispatchResult {
     LongCtx4MDispatchStatus status          = LongCtx4MDispatchStatus::Ok;

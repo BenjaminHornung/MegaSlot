@@ -749,6 +749,8 @@ void test_real_phase_b1_safetensors() {
     CHECK(!delta.has_4_scales);
     CHECK(delta.has_json_metadata);
     CHECK(std::fabs(delta.outer_limit - 0.12f) <= 1e-6f);
+    CHECK(std::fabs(delta.clamp_limit - 0.12f) <= 1e-6f);
+    CHECK(delta.content_hash != 0ULL);
     CHECK(delta.meta_scales == "2");
     CHECK(delta.total_params == 15138816ULL);
     CHECK(delta.payload_bytes == 30277632ULL);
@@ -768,6 +770,8 @@ void test_real_phase_b1_safetensors() {
     CHECK(load_opdiag_delta_safetensors(no_json_path, delta_no_json, 0.25f, &err));
     CHECK(!delta_no_json.has_json_metadata);
     CHECK(delta_no_json.num_tensors == 56u);
+    CHECK(std::fabs(delta_no_json.clamp_limit - 0.25f) <= 1e-6f);
+    CHECK(delta_no_json.content_hash == delta.content_hash);
     CHECK(delta_no_json.max_abs == delta.max_abs);
     std::filesystem::remove(no_json_path);
 
@@ -1167,6 +1171,121 @@ void test_delta_safetensors_rejections() {
     std::printf("  PASS (all header/shape/dtype/truncation/NaN/Inf rejections)\n");
 }
 
+// ----------------------------------------------------------------------------
+// Test 9: P1-2 prefix-spill identity XOR, outer_limit clamp & ff_shadow_bytes
+// ----------------------------------------------------------------------------
+void test_prefix_seed_xor_outer_limit_and_ff_bytes() {
+    std::printf("[Test 9] Prefix-spill seed XOR, outer_limit clamp & ff_shadow_bytes...\n");
+
+    // 1. Dormant OP-Diag status MUST yield 0ULL (100% bit-exact unchanged prefix hash).
+    OpDiagPoolStatus st{};
+    CHECK(compute_opdiag_prefix_seed_xor(st) == 0ULL);
+    st.enabled = true;
+    CHECK(compute_opdiag_prefix_seed_xor(st) == 0ULL);
+    st.slots[0].active = true;
+    st.slots[0].scale = 0.0f;
+    st.slots[0].content_hash = 0x123456789ABCDEF0ULL;
+    st.slots[0].clamp_limit = 0.25f;
+    CHECK(compute_opdiag_prefix_seed_xor(st) == 0ULL);
+    st.slots[0].scale = -0.0f;
+    CHECK(compute_opdiag_prefix_seed_xor(st) == 0ULL);
+
+    // 2. Active slot yields non-zero XOR; changing slot/content_hash/scale/clamp alters it.
+    st.slots[0].scale = 1.0f;
+    const uint64_t x0 = compute_opdiag_prefix_seed_xor(st);
+    CHECK(x0 != 0ULL);
+
+    auto st_diff_hash = st;
+    st_diff_hash.slots[0].content_hash ^= 1ULL;
+    CHECK(compute_opdiag_prefix_seed_xor(st_diff_hash) != x0);
+
+    auto st_diff_scale = st;
+    st_diff_scale.slots[0].scale = 0.5f;
+    CHECK(compute_opdiag_prefix_seed_xor(st_diff_scale) != x0);
+
+    auto st_diff_clamp = st;
+    st_diff_clamp.slots[0].clamp_limit = 0.12f;
+    CHECK(compute_opdiag_prefix_seed_xor(st_diff_clamp) != x0);
+
+    OpDiagPoolStatus st_slot1{};
+    st_slot1.enabled = true;
+    st_slot1.slots[1] = st.slots[0];
+    CHECK(compute_opdiag_prefix_seed_xor(st_slot1) != x0);
+
+    // Verify dormant XOR leaves seed unchanged while active changes it.
+    const uint64_t base_seed = 0xDEADBEEFCAFEBABEULL;
+    OpDiagPoolStatus dormant{};
+    CHECK((base_seed ^ compute_opdiag_prefix_seed_xor(dormant)) == base_seed);
+    CHECK((base_seed ^ x0) != base_seed);
+
+    // 3. Raw safetensors payload content_hash sensitivity & sibling .json outer_limit clamp.
+    const std::string hdr = "{\"exl3_gains.5.theta_suh1\":{\"dtype\":\"F16\",\"shape\":[2,4],\"data_offsets\":[0,16]}}";
+    std::vector<uint8_t> pl_a(16, 0);
+    std::vector<uint8_t> pl_b(16, 0);
+    const uint16_t one_eighth = f32_to_fp16_rn_clamped(0.125f);
+    std::memcpy(pl_b.data(), &one_eighth, 2);
+    const auto blob_a = build_safetensors_blob(hdr, pl_a);
+    const auto blob_b = build_safetensors_blob(hdr, pl_b);
+
+    OpDiagDelta da, db;
+    std::string err;
+    CHECK(load_opdiag_delta_safetensors_bytes(blob_a.data(), blob_a.size(), da, 0.25f, &err));
+    CHECK(load_opdiag_delta_safetensors_bytes(blob_b.data(), blob_b.size(), db, 0.25f, &err));
+    CHECK(da.content_hash == opdiag_fnv1a_64(pl_a.data(), pl_a.size()));
+    CHECK(db.content_hash == opdiag_fnv1a_64(pl_b.data(), pl_b.size()));
+    CHECK(da.content_hash != db.content_hash);
+
+    // Test outer_limit tightening from sibling .json (0.12 < 0.25 -> 0.12; 0.50 > 0.25 -> 0.25).
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const std::string st_path = (tmp_dir / "opdiag_outer_limit_test.safetensors").string();
+    const std::string js_path = (tmp_dir / "opdiag_outer_limit_test.json").string();
+    auto write_file = [](const std::string& p, const void* data, size_t n) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(static_cast<const char*>(data), static_cast<std::streamsize>(n));
+    };
+    write_file(st_path, blob_b.data(), blob_b.size());
+
+    // Without sibling .json
+    std::filesystem::remove(js_path);
+    OpDiagDelta d_nojs;
+    CHECK(load_opdiag_delta_safetensors(st_path, d_nojs, 0.25f, &err));
+    CHECK(!d_nojs.has_json_metadata);
+    CHECK(std::fabs(d_nojs.clamp_limit - 0.25f) <= 1e-6f);
+
+    // With outer_limit = 0.12 (< clamp_limit 0.25) -> clamped to 0.12
+    const std::string js_tight = "{\"outer_limit\": 0.12, \"scales\": 2}";
+    write_file(js_path, js_tight.data(), js_tight.size());
+    OpDiagDelta d_tight;
+    CHECK(load_opdiag_delta_safetensors(st_path, d_tight, 0.25f, &err));
+    CHECK(d_tight.has_json_metadata);
+    CHECK(std::fabs(d_tight.outer_limit - 0.12f) <= 1e-6f);
+    CHECK(std::fabs(d_tight.clamp_limit - 0.12f) <= 1e-6f);
+    CHECK(d_tight.content_hash == db.content_hash);
+
+    // With outer_limit = 0.50 (> clamp_limit 0.25) -> stays 0.25 (never widens)
+    const std::string js_wide = "{\"outer_limit\": 0.50, \"scales\": 4}";
+    write_file(js_path, js_wide.data(), js_wide.size());
+    OpDiagDelta d_wide;
+    CHECK(load_opdiag_delta_safetensors(st_path, d_wide, 0.25f, &err));
+    CHECK(d_wide.has_json_metadata);
+    CHECK(std::fabs(d_wide.outer_limit - 0.50f) <= 1e-6f);
+    CHECK(std::fabs(d_wide.clamp_limit - 0.25f) <= 1e-6f);
+
+    std::filesystem::remove(st_path);
+    std::filesystem::remove(js_path);
+
+    // 4. OpDiagPoolStatus::ff_shadow_bytes field mirrors ff_base_shadow_bytes().
+    OpDiagShadowState shadow;
+    shadow.configure({2}, 16u);
+    CHECK(shadow.configure_ff_shadow({32u}));
+    OpDiagPoolStatus pst{};
+    pst.ff_shadow_bytes = shadow.ff_base_shadow_bytes();
+    CHECK(pst.ff_shadow_bytes == size_t(2) * 2ULL * 32ULL * sizeof(uint16_t));
+    CHECK(pst.ff_shadow_bytes == 256ULL);
+
+    std::printf("  PASS (dormant=0, active!=0, hash/scale/clamp/slot sensitive, outer_limit clamp, ff_shadow_bytes)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1178,6 +1297,7 @@ int main() {
     test_real_phase_b1_safetensors();
     test_4scale_narrowed_ff_and_1k_swaps();
     test_delta_safetensors_rejections();
+    test_prefix_seed_xor_outer_limit_and_ff_bytes();
 
     std::printf("\nSUMMARY: %d checks passed, %d failed\n", g_checks_passed, g_checks_failed);
     return (g_checks_failed == 0) ? 0 : 1;

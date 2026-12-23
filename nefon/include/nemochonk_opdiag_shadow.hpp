@@ -530,6 +530,7 @@ struct OpDiagDelta {
     float max_abs = 0.0f;
     size_t total_params = 0;
     size_t payload_bytes = 0;
+    uint64_t content_hash = 0;     // 64-bit FNV-1a over raw safetensors payload bytes
     std::vector<OpDiagLayerScaleDelta> tensors;
     std::unordered_map<uint64_t, size_t> lookup;
 
@@ -653,6 +654,7 @@ struct OpDiagSlotStatus {
     uint32_t    num_layers    = 0;
     bool        has_4_scales  = false;
     size_t      payload_bytes = 0;
+    uint64_t    content_hash  = 0;
 };
 
 struct OpDiagPoolStatus {
@@ -663,6 +665,7 @@ struct OpDiagPoolStatus {
     size_t   total_experts     = 0;
     size_t   dirty_vectors     = 0;
     size_t   base_shadow_bytes = 0;
+    size_t   ff_shadow_bytes   = 0;
     size_t   staging_bytes     = 0;
     size_t   delta_bytes       = 0;
     size_t   ram_override_bytes = 0;
@@ -671,6 +674,61 @@ struct OpDiagPoolStatus {
     uint64_t swap_count        = 0;
     std::array<OpDiagSlotStatus, kMaxOpDiagSlots> slots{};
 };
+
+inline uint64_t opdiag_fnv1a_64(const void* data, size_t n) noexcept {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<uint64_t>(bytes[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+inline uint64_t opdiag_splitmix64(uint64_t x) noexcept {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+// Deterministic prefix-spill XOR mask for OP-Diag state.
+// Returns 0ULL when dormant (!enabled or no slot active with scale != 0.0f)
+// so legacy prefix-spill fingerprints remain 100% bit-exact unchanged.
+inline uint64_t compute_opdiag_prefix_seed_xor(const OpDiagPoolStatus& st) noexcept {
+    if (!st.enabled) {
+        return 0ULL;
+    }
+    // Domain separation tag: "OPDIAGPF" (OP-Diag prefix-spill identity v1).
+    uint64_t h = 0x4F50444941475046ULL;
+    uint64_t active_count = 0ULL;
+    auto mix_u64 = [&](uint64_t v) noexcept {
+        for (int b = 0; b < 8; ++b) {
+            h ^= (v >> (b * 8)) & 0xFFULL;
+            h *= 1099511628211ULL;
+        }
+    };
+    for (size_t s = 0; s < st.slots.size(); ++s) {
+        const auto& sl = st.slots[s];
+        if (!sl.active || sl.scale == 0.0f) {
+            continue;
+        }
+        const float norm_clamp = (sl.clamp_limit == 0.0f) ? 0.0f : sl.clamp_limit;
+        const uint32_t scale_bits = std::bit_cast<uint32_t>(sl.scale);
+        const uint32_t clamp_bits = std::bit_cast<uint32_t>(norm_clamp);
+        mix_u64(static_cast<uint64_t>(s));
+        mix_u64(sl.content_hash);
+        mix_u64(static_cast<uint64_t>(scale_bits));
+        mix_u64(static_cast<uint64_t>(clamp_bits));
+        ++active_count;
+    }
+    if (active_count == 0ULL) {
+        return 0ULL;
+    }
+    mix_u64(active_count);
+    h = opdiag_splitmix64(h);
+    return (h == 0ULL) ? 0x9E3779B97F4A7C15ULL : h;
+}
 
 // ============================================================================
 // Pure CPU Binary `.opdiag` & SafeTensors Loader / Saver Helpers
@@ -1049,7 +1107,13 @@ inline bool try_load_delta_json_metadata(const std::string& json_path, OpDiagDel
         if (got_any) {
             out.has_json_metadata = true;
             if (outer_limit > 0.0 && std::isfinite(outer_limit)) {
-                out.outer_limit = static_cast<float>(outer_limit);
+                const float f_outer = static_cast<float>(outer_limit);
+                if (f_outer > 0.0f && std::isfinite(f_outer)) {
+                    out.outer_limit = f_outer;
+                    if (out.clamp_limit > 0.0f && f_outer < out.clamp_limit) {
+                        out.clamp_limit = f_outer;
+                    }
+                }
             }
             if (!scales.empty()) {
                 out.meta_scales = std::move(scales);
@@ -1816,6 +1880,7 @@ inline bool load_opdiag_delta_safetensors_bytes(
     out.max_abs = global_max_abs;
     out.total_params = total_params;
     out.payload_bytes = total_bytes;
+    out.content_hash = opdiag_fnv1a_64(payload, payload_size);
     out.rebuild_index();
     return true;
 }

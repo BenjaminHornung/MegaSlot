@@ -9632,6 +9632,17 @@ bool NemoChonkMoePool::flush_opdiag_uploads(
                             cudaMemcpyHostToDevice, stream) != cudaSuccess) {
             (void)cudaGetLastError();
             if (err) *err = "opdiag: cudaMemcpyAsync failed during scale upload";
+            if (!issued_indices.empty()) {
+                // Fence already-issued H2D copies so a later retry cannot overwrite
+                // in-flight pinned staging; fall back to stream sync if event record fails.
+                if (cudaEventRecord(ev_opdiag_h2d_, stream) == cudaSuccess) {
+                    opdiag_h2d_recorded_ = true;
+                } else {
+                    (void)cudaGetLastError();
+                    (void)cudaStreamSynchronize(stream);
+                }
+            }
+            // Marks dirty for retry; boot fails closed on error.
             for (size_t idx : issued_indices) {
                 opdiag_shadow_.mark_item_dirty(
                     uploads[idx].layer_idx, uploads[idx].expert_idx, uploads[idx].kind);
@@ -9643,7 +9654,9 @@ bool NemoChonkMoePool::flush_opdiag_uploads(
     if (!issued_indices.empty()) {
         if (cudaEventRecord(ev_opdiag_h2d_, stream) != cudaSuccess) {
             (void)cudaGetLastError();
+            (void)cudaStreamSynchronize(stream);
             if (err) *err = "opdiag: cudaEventRecord failed after scale upload";
+            // Marks dirty for retry; boot fails closed on error.
             for (size_t idx : issued_indices) {
                 opdiag_shadow_.mark_item_dirty(
                     uploads[idx].layer_idx, uploads[idx].expert_idx, uploads[idx].kind);
@@ -9831,7 +9844,17 @@ bool NemoChonkMoePool::apply_opdiag_deltas(const OpDiagActiveSet& active, cudaSt
         if (cudaMemcpyAsync(item.dev_dst, item.host_src, item.bytes,
                             cudaMemcpyHostToDevice, stream) != cudaSuccess) {
             (void)cudaGetLastError();
-            // Conservatively mark already-issued device writes dirty so reset/disable restores them.
+            if (!issued_indices.empty()) {
+                // Fence already-issued H2D copies so a later retry cannot overwrite
+                // in-flight pinned staging; fall back to stream sync if event record fails.
+                if (cudaEventRecord(ev_opdiag_h2d_, stream) == cudaSuccess) {
+                    opdiag_h2d_recorded_ = true;
+                } else {
+                    (void)cudaGetLastError();
+                    (void)cudaStreamSynchronize(stream);
+                }
+            }
+            // Marks dirty for retry; boot fails closed on error.
             for (size_t idx : issued_indices) {
                 opdiag_shadow_.mark_item_dirty(
                     uploads[idx].layer_idx, uploads[idx].expert_idx, uploads[idx].kind);
@@ -9843,6 +9866,8 @@ bool NemoChonkMoePool::apply_opdiag_deltas(const OpDiagActiveSet& active, cudaSt
     if (!issued_indices.empty()) {
         if (cudaEventRecord(ev_opdiag_h2d_, stream) != cudaSuccess) {
             (void)cudaGetLastError();
+            (void)cudaStreamSynchronize(stream);
+            // Marks dirty for retry; boot fails closed on error.
             for (size_t idx : issued_indices) {
                 opdiag_shadow_.mark_item_dirty(
                     uploads[idx].layer_idx, uploads[idx].expert_idx, uploads[idx].kind);
@@ -10020,6 +10045,7 @@ OpDiagPoolStatus NemoChonkMoePool::opdiag_status() const {
     st.total_experts = opdiag_shadow_.total_experts();
     st.dirty_vectors = opdiag_shadow_.dirty_vector_count();
     st.base_shadow_bytes = opdiag_shadow_.base_shadow_bytes();
+    st.ff_shadow_bytes = opdiag_shadow_.ff_base_shadow_bytes();
     st.staging_bytes = h_opdiag_stage_elems_ * sizeof(uint16_t) + opdiag_shadow_.staging_bytes();
     st.ram_override_bytes = opdiag_shadow_.ram_override_bytes();
     st.extra_vram_bytes = 0;
@@ -10036,6 +10062,7 @@ OpDiagPoolStatus NemoChonkMoePool::opdiag_status() const {
         st.slots[s].num_layers = d.num_moe_layers;
         st.slots[s].has_4_scales = d.has_4_scales;
         st.slots[s].payload_bytes = d.payload_bytes;
+        st.slots[s].content_hash = d.content_hash;
         delta_bytes += d.payload_bytes;
     }
     st.delta_bytes = delta_bytes;

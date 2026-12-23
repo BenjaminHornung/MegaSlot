@@ -1389,6 +1389,7 @@ void NemoChonkEngine::release() {
         model_fp_ = 0;
         weights_tokenizer_fp_ = 0;
         model_fp_hash_ = {};
+        active_opdiag_hash_ = {};
         folded_lora_fp_hash_ = {};
         prefix_rolling_hash_ = {};
         last_prefix_hashes_.clear();
@@ -5523,6 +5524,16 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             std::memcpy(fp_words.data(), fp_bytes.data(), fp_bytes.size());
         }
         model_fp_hash_ = hf::blake3_128_chain(Hash128{}, fp_words.data(), static_cast<int>(fp_words.size()));
+        // Mix active OP-Diag state (loaded post-.mslot above) into model_fp_hash_ and
+        // model_fp_ so prefix-spill directories, in-RAM prefix chains, classify_session_request,
+        // and save_session/load_session hdr.model_fp isolate active OP-Diag configs symmetrically.
+        // Dormant OP-Diag yields 0ULL, keeping hashes 100% bit-exact unchanged.
+        const uint64_t opdiag_xor = compute_opdiag_prefix_seed_xor(moe_pool_.opdiag_status());
+        active_opdiag_hash_ = (opdiag_xor != 0ULL)
+            ? Hash128{opdiag_xor, opdiag_splitmix64(opdiag_xor)}
+            : Hash128{};
+        model_fp_hash_.hi ^= active_opdiag_hash_.hi;
+        model_fp_hash_.lo ^= active_opdiag_hash_.lo;
         model_fp_ = model_fp_hash_.hi ^ (model_fp_hash_.lo * 0x9E3779B97F4A7C15ULL);
     }
 
