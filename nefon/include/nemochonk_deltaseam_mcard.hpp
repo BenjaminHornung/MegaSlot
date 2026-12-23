@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// Block 7A: Delta-Seam W=32..128 (SA-HYPIC), .mcard Disjoint K_card=256..512
+// Block 7A: Delta-Seam W=32..128 (SA-HYPIC), .mcard Disjoint K_card=256..768
 //           Isolated Heap, and NVMe Block Cache Container (NMDSEAM1)
 // ----------------------------------------------------------------------------
 // Pure C++20 header-only (zero CUDA/HIP/GPU deps, zero subprocess helpers).
@@ -11,9 +11,9 @@
 //   - NEFON_MCARD_ISOLATED_HEAP  (default 0)
 //
 // Core Invariants (External Carbon D1-D7 + Model Team 12:00 Sync):
-//   1. .mcard anchors live in a strictly disjoint K_card in [0, 512] indexer
+//   1. .mcard anchors live in a strictly disjoint K_card in [0, 768] indexer
 //      heap beside K_live = 2048 — never mixed into the K_live heap.
-//   2. Scaled NNLS log-mass prior +eta * beta_c^{TopK} (eta in [0, 1]) is
+//   2. Scaled NNLS log-mass prior +eta * beta_c^{TopK} (eta in [0, 2]) is
 //      applied ONLY in the isolated K_card heap and K_card attention logits.
 //      K_card = 0 returns the live branch bit-for-bit unchanged.
 //   3. Exact two-heap online softmax merge matches monolithic softmax over
@@ -62,7 +62,7 @@ inline constexpr uint32_t kDeltaSeamHeaderBytes               = 128u;
 
 inline constexpr int      kLiveTopKDefault                    = 2048;
 inline constexpr int      kDefaultMcardQuotaPerCard           = 256;
-inline constexpr int      kMaxMcardQuota                      = 512;
+inline constexpr int      kMaxMcardQuota                      = 768;
 inline constexpr int      kMaxActiveMcards                    = 3;
 inline constexpr float    kDefaultMcardEta                    = 1.0f;
 inline constexpr int      kManifestMinTokens                  = 64;
@@ -232,13 +232,13 @@ inline uint64_t get_u64_le(const uint8_t* src) noexcept {
 }
 
 // ----------------------------------------------------------------------------
-// Component 7A-1: .mcard Disjoint K_card in [0, 512] Isolated Heap & Manifest
+// Component 7A-1: .mcard Disjoint K_card in [0, 768] Isolated Heap & Manifest
 // ----------------------------------------------------------------------------
 
 inline float clamp_eta(float eta) noexcept {
     if (!std::isfinite(eta)) return 0.0f;
     if (eta < 0.0f) return 0.0f;
-    if (eta > 1.0f) return 1.0f;
+    if (eta > 2.0f) return 2.0f;
     return eta;
 }
 
@@ -258,7 +258,7 @@ struct McardCandidate {
     uint16_t card_id   = 0;
     float    score     = -std::numeric_limits<float>::infinity();
     float    beta_topk = 0.0f;  // offline context-free NNLS-calibrated log-mass prior
-    float    eta       = kDefaultMcardEta; // clamped strictly to [0.0, 1.0]
+    float    eta       = kDefaultMcardEta; // clamped strictly to [0.0, 2.0]
 };
 
 struct McardMeta {
@@ -275,13 +275,13 @@ struct McardMountPlan {
     bool             valid        = false;
     int              active_cards = 0; // <= kMaxActiveMcards (3)
     int              dropped_cards = 0;
-    int              total_k_card = 0; // strictly in [0, kMaxMcardQuota (512)]
+    int              total_k_card = 0; // strictly in [0, kMaxMcardQuota (768)]
     std::vector<int> mounted_indices;  // indices into input vector
     std::vector<int> per_card_quota;   // aligned with mounted_indices
 };
 
 // Fair proportional cap across at most max_cards <= 3 active cards, strictly
-// clamping total K_card <= max_total_quota <= 512.
+// clamping total K_card <= max_total_quota <= 768.
 inline McardMountPlan build_mcard_mount_plan(
     const std::vector<McardMeta>& cards,
     int max_cards       = kMaxActiveMcards,
@@ -329,7 +329,7 @@ inline McardMountPlan build_mcard_mount_plan(
     }
 
     // Fair water-filling / round-robin allocation up to quota_cap so no active
-    // card is starved (e.g. 3 x 256 -> 171 + 171 + 170 = 512).
+    // card is starved (e.g. 3 x 256 = 768, or 3 x 300 -> 256 + 256 + 256 = 768).
     int remaining = quota_cap;
     std::vector<int> cap_left = wanted;
     while (remaining > 0) {
@@ -370,7 +370,7 @@ struct McardSelectionResult {
 
 // Strictly disjoint two-heap selection:
 //   1. Live heap selects I_live (|I_live| <= k_live) with ZERO .mcard input.
-//   2. Isolated .mcard heap selects I_card (|I_card| <= clamp(k_card, 0, 512))
+//   2. Isolated .mcard heap selects I_card (|I_card| <= clamp(k_card, 0, 768))
 //      ranked by score_card(c) + eta * beta_c^{TopK}, rejecting any slot ID
 //      present in I_live so I_card \cap I_live = \emptyset always holds.
 // Deterministic ordering: (score DESC, slot_id ASC).
@@ -803,7 +803,7 @@ inline McardManifest generate_mounted_mcard_manifest(
         if (include_verbose_footer) {
             os << "policy query mounted domain anchors through isolated card heap only\n";
             os << "awareness linear state holds manifest while live window stays exact\n";
-            os << "bounds card quota capped five hundred twelve live heap fixed two thousand forty eight\n";
+            os << "bounds card quota capped seven hundred sixty eight live heap fixed two thousand forty eight\n";
             os << "safety zero beta bias on live keys prior applied strictly on mounted card slots\n";
         }
         os << "[/MOUNTED MCARD]";

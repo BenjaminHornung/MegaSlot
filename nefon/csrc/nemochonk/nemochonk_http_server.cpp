@@ -3446,6 +3446,28 @@ void NemoChonkHttpServer::run() {
         });
     }
 
+    svr.Post("/api/deltaseam/inject", [this](const httplib::Request& req, httplib::Response& res) {
+        const auto out = deltaseam_service::handle_deltaseam_inject_json(deltaseam_svc_, req.body);
+        res.status = out.http_status;
+        res.set_content(safe_json_dump(out.body), "application/json");
+    });
+    svr.Get("/api/deltaseam/status", [this](const httplib::Request& req, httplib::Response& res) {
+        const std::string sid = req.has_param("session_id") ? req.get_param_value("session_id") : std::string{};
+        const auto out = deltaseam_service::handle_deltaseam_status_json(deltaseam_svc_, sid);
+        res.status = out.http_status;
+        res.set_content(safe_json_dump(out.body), "application/json");
+    });
+    svr.Post("/api/mcard/attach", [this](const httplib::Request& req, httplib::Response& res) {
+        const auto out = deltaseam_service::handle_mcard_attach_json(deltaseam_svc_, req.body);
+        res.status = out.http_status;
+        res.set_content(safe_json_dump(out.body), "application/json");
+    });
+    svr.Post("/api/mcard/detach", [this](const httplib::Request& req, httplib::Response& res) {
+        const auto out = deltaseam_service::handle_mcard_detach_json(deltaseam_svc_, req.body);
+        res.status = out.http_status;
+        res.set_content(safe_json_dump(out.body), "application/json");
+    });
+
     auto decensor_status_json = [&]() -> nlohmann::json {
         const auto dst = engine_.decensor_status();
         return {
@@ -3699,6 +3721,19 @@ void NemoChonkHttpServer::run() {
         }
         const auto lora_snap_stats = engine_.active_runtime_lora_snapshot();
         const auto slots = build_slots_json();
+        const auto ds_status = deltaseam_svc_.status_json("");
+        const nlohmann::json ds_summary = {
+            {"zero_unload", ds_status.value("zero_unload", true)},
+            {"noop_bypass", ds_status.value("noop_bypass", true)},
+            {"delta_seam_inject", ds_status["feature_flags"].value("delta_seam_inject", false)},
+            {"mcard_isolated_heap", ds_status["feature_flags"].value("mcard_isolated_heap", false)},
+            {"allowed_block_dir_configured", ds_status.value("allowed_block_dir_configured", false)},
+            {"max_total_k_card", ds_status["limits"].value("max_total_k_card", 768)},
+            {"active_sessions", ds_status["counters"].value("active_sessions", uint64_t{0})},
+            {"accepted_injects", ds_status["counters"].value("accepted_injects", uint64_t{0})},
+            {"mcard_attaches", ds_status["counters"].value("mcard_attaches", uint64_t{0})},
+            {"mcard_detaches", ds_status["counters"].value("mcard_detaches", uint64_t{0})}
+        };
         return {
             {"engine", "nemochonk"},
             {"version", NEFON_VERSION},
@@ -3717,6 +3752,7 @@ void NemoChonkHttpServer::run() {
             {"slot2", slots["slot2"]},
             {"decensor", decensor_status_json()},
             {"opdiag", build_opdiag_json()},
+            {"deltaseam", ds_summary},
             {"kv_cache", kv_mode_str},
             {"statetier_int8", engine_.statetier_int8()},
             {"drafter", drafter_str},

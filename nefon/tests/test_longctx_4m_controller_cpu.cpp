@@ -550,17 +550,17 @@ static void test_deltaseam_nmdseam1_and_disjoint_mcard_d6() {
               hdr.model_fingerprint, hdr.anchor16_hash, parsed, true) == ds::BlockError::BadPayloadChecksum,
           "NMDSEAM1 rejects corrupted payload byte");
 
-    // 3. .mcard fair water-fill mount plan (3 x 256 -> 171+171+170 = 512).
+    // 3. .mcard fair water-fill mount plan (3 x 256 -> 256+256+256 = 768 under finalized Defect-D6).
     std::vector<ds::McardMeta> cards = {
         {"c1", "Spec A", 1, 10000, 300, 256, 1.0f},
         {"c2", "Spec B", 2, 10000, 300, 256, 1.0f},
         {"c3", "Spec C", 3, 10000, 300, 256, 1.0f},
     };
     const ds::McardMountPlan mp = ctrl.plan_mcards(cards);
-    CHECK(mp.valid && mp.active_cards == 3 && mp.total_k_card == 512,
-          "3 mcards capped strictly to K_card=512");
-    CHECK(mp.per_card_quota[0] == 171 && mp.per_card_quota[1] == 171 && mp.per_card_quota[2] == 170,
-          "3 mcards fair water-fill 171+171+170");
+    CHECK(mp.valid && mp.active_cards == 3 && mp.total_k_card == 768,
+          "3 mcards capped strictly to K_card=768");
+    CHECK(mp.per_card_quota[0] == 256 && mp.per_card_quota[1] == 256 && mp.per_card_quota[2] == 256,
+          "3 mcards fair water-fill 256+256+256");
 
     // 4. Defect-D6 disjointness + K_card=0 bit-exact 0.0 delta + two-heap online softmax!
     const int n_slots = 64, d = 8;

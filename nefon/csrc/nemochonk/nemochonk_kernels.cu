@@ -2146,6 +2146,7 @@ void gdp_compute_gates_kernel(
     bool has_lower_bound,
     float lower_bound,
     float decay_shift,
+    float gdp_cder_ratio,
     float* __restrict__ g_out,
     float* __restrict__ beta_out,
     int M, int V_HEADS, int num_householder)
@@ -2172,6 +2173,7 @@ void gdp_compute_gates_kernel(
         if (decay_shift != 0.0f) {
             g = fminf(g + decay_shift, 0.0f);
         }
+        g = apply_gdp_cder_f32(g, gdp_cder_ratio);
         g_out[idx] = g;
     }
 }
@@ -3053,7 +3055,8 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     int ring_slots,
     const float* __restrict__ z_gate,
     const float* __restrict__ o_norm_w,
-    float norm_eps)
+    float norm_eps,
+    float gdp_cder_ratio)
 {
     constexpr int DK = 128;
     constexpr int DV = 64;
@@ -3209,6 +3212,7 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             float g = -__expf(a_log_h) * softplus_safe(raw);
             if (has_lower_bound) g = fmaxf(g, lower_bound);
             if (decay_shift != 0.0f) g = fminf(g + decay_shift, 0.0f);
+            g = apply_gdp_cder_f32(g, gdp_cder_ratio);
             s_g = __expf(g);
         }
         if (tid < num_householder) {
@@ -10105,7 +10109,8 @@ void launch_gdp_compute_gates(
     float* beta_out,
     int M, int V_HEADS, int num_householder,
     cudaStream_t stream,
-    float decay_shift)
+    float decay_shift,
+    float gdp_cder_ratio)
 {
     if (M <= 0 || V_HEADS <= 0 || num_householder <= 0) {
         return;
@@ -10114,7 +10119,7 @@ void launch_gdp_compute_gates(
     const unsigned int blocks = static_cast<unsigned int>((total + 255) / 256);
     gdp_compute_gates_kernel<<<blocks, 256, 0, stream>>>(
         decay_raw, beta_raw, a_log, dt_bias, has_lower_bound, lower_bound, decay_shift,
-        g_out, beta_out, M, V_HEADS, num_householder);
+        gdp_cder_ratio, g_out, beta_out, M, V_HEADS, num_householder);
 }
 
 void launch_gdp_recurrence_h3(
@@ -10186,7 +10191,8 @@ void launch_gdp_decode_fused_h3(
     float norm_eps,
     float* qkv_tmp_f32,
     float* g_tmp_f32,
-    float* beta_tmp_f32)
+    float* beta_tmp_f32,
+    float gdp_cder_ratio)
 {
     if (M <= 0 || H_QK <= 0 || H_V <= 0 || DK <= 0 || DV <= 0 || num_householder <= 0 || conv_k <= 0) {
         return;
@@ -10208,7 +10214,7 @@ void launch_gdp_decode_fused_h3(
             conv_state_hist, conv_hist_stride,
             ssm_state_hist, ssm_hist_stride,
             d_ring_slot, eff_rings,
-            z_gate_f32, o_norm_w, norm_eps);
+            z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio);
         return;
     }
     // Safe fallback when caller provides temporary buffers
@@ -10224,7 +10230,7 @@ void launch_gdp_decode_fused_h3(
             conv_state_hist, conv_hist_stride, d_ring_slot, ring_slots);
         launch_gdp_compute_gates(
             decay_raw, beta_raw, a_log, dt_bias, has_lower_bound, lower_bound,
-            g_tmp_f32, beta_tmp_f32, M, H_V, num_householder, stream, decay_shift);
+            g_tmp_f32, beta_tmp_f32, M, H_V, num_householder, stream, decay_shift, gdp_cder_ratio);
         launch_gdp_recurrence_h3(
             qkv_tmp_f32, g_tmp_f32, beta_tmp_f32, ssm_state_f32, out_f32,
             M, H_QK, H_V, DK, DV, num_householder, stream,
@@ -14525,7 +14531,8 @@ void gdp_compute_gates_cpu(
     float* g_out,
     float* beta_out,
     int M, int V_HEADS, int num_householder,
-    float decay_shift)
+    float decay_shift,
+    float gdp_cder_ratio)
 {
     if (M <= 0 || V_HEADS <= 0 || num_householder <= 0) {
         return;
@@ -14541,6 +14548,7 @@ void gdp_compute_gates_cpu(
             if (decay_shift != 0.0f) {
                 g = std::min(g + decay_shift, 0.0f);
             }
+            g = apply_gdp_cder_f32(g, gdp_cder_ratio);
             g_out[gh_idx] = g;
             for (int u = 0; u < num_householder; ++u) {
                 const int b_idx = gh_idx * num_householder + u;

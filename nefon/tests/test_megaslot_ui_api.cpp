@@ -1,5 +1,6 @@
 #include "live_session_monitor.hpp"
 #include "living_core_api.hpp"
+#include "nemochonk_deltaseam_service.hpp"
 #include "settings_registry.hpp"
 #include "web_ui.hpp"
 
@@ -336,13 +337,121 @@ static void test_settings_registry_flags() {
     auto rep = hf::settings::validate({
         "MEGASLOT_UI_LIVE_MONITOR=0",
         "MEGASLOT_LIVING_CORE_DIR=/tmp/lc",
-        "MEGASLOT_LIVING_CORE_READONLY=1"
+        "MEGASLOT_LIVING_CORE_READONLY=1",
+        "MEGASLOT_DSA_PAGE_BALSA64=1",
+        "MEGASLOT_GDP_WY_SHADOW=1",
+        "MEGASLOT_GDP_CDER_MODE=1",
+        "MEGASLOT_LORA_FUSED_CLAMPED_RELU2=1",
+        "MEGASLOT_LORA_VEC4=1",
+        "MEGASLOT_MOE_SHEXP_PARALLEL_DAG=1",
+        "MEGASLOT_DELTA_SEAM_INJECT=1",
+        "MEGASLOT_MCARD_ISOLATED_HEAP=1",
+        "MEGASLOT_DELTA_SEAM_DIR=/tmp/deltaseam"
     });
     check(rep.ok(), "new settings validate cleanly");
     check(rep.unknown.empty(), "new settings recognized (zero unknown)");
     check(rep.value_of("NEFON_LIVING_CORE_DIR") == "/tmp/lc", "MEGASLOT_LIVING_CORE_DIR mapped");
     check(rep.is_active("NEFON_LIVING_CORE_READONLY"), "MEGASLOT_LIVING_CORE_READONLY active");
+    check(rep.is_active("NEFON_DSA_PAGE_BALSA64"), "MEGASLOT_DSA_PAGE_BALSA64 active");
+    check(rep.is_active("NEFON_GDP_WY_SHADOW"), "MEFON_GDP_WY_SHADOW active");
+    check(rep.value_of("NEFON_GDP_CDER_MODE") == "1", "MEFON_GDP_CDER_MODE mapped");
+    check(rep.is_active("NEFON_LORA_FUSED_CLAMPED_RELU2"), "MEFON_LORA_FUSED_CLAMPED_RELU2 active");
+    check(rep.is_active("NEFON_LORA_VEC4"), "MEFON_LORA_VEC4 active");
+    check(rep.is_active("NEFON_MOE_SHEXP_PARALLEL_DAG"), "MEFON_MOE_SHEXP_PARALLEL_DAG active");
+    check(rep.is_active("NEFON_DELTA_SEAM_INJECT"), "MEFON_DELTA_SEAM_INJECT active");
+    check(rep.is_active("NEFON_MCARD_ISOLATED_HEAP"), "MEFON_MCARD_ISOLATED_HEAP active");
+    check(rep.value_of("NEFON_DELTA_SEAM_DIR") == "/tmp/deltaseam", "MEFON_DELTA_SEAM_DIR mapped");
     std::printf("PASS: test_settings_registry_flags\n");
+}
+
+static void test_deltaseam_http_adapters() {
+    namespace ds_svc = hf::nemochonk::deltaseam_service;
+
+    // 1. Zero-regression noop when env flags are 0 (default)
+    {
+        ds_svc::DeltaSeamServiceConfig off_cfg;
+        off_cfg.delta_seam_enabled = false;
+        off_cfg.mcard_enabled = false;
+        ds_svc::DeltaSeamService svc_off(off_cfg);
+
+        auto r_inj = ds_svc::handle_deltaseam_inject_json(svc_off, R"({"session_id":"s0"})");
+        check(r_inj.http_status == 200 && r_inj.body["ok"] == true && r_inj.body["noop_bypass"] == true,
+              "inject noop bypass when disabled");
+
+        auto r_att = ds_svc::handle_mcard_attach_json(svc_off, R"({"session_id":"s0","card_id":"c1"})");
+        check(r_att.http_status == 200 && r_att.body["ok"] == true && r_att.body["noop_bypass"] == true,
+              "attach noop bypass when disabled");
+
+        auto r_st = ds_svc::handle_deltaseam_status_json(svc_off, "");
+        check(r_st.http_status == 200 && r_st.body["noop_bypass"] == true &&
+              r_st.body["vram_bytes_added"] == 0,
+              "status reports noop bypass and 0 VRAM");
+    }
+
+    // 2. Malformed JSON & empty body -> 400
+    {
+        ds_svc::DeltaSeamServiceConfig cfg;
+        cfg.delta_seam_enabled = true;
+        cfg.mcard_enabled = true;
+        ds_svc::DeltaSeamService svc(cfg);
+
+        check(ds_svc::handle_deltaseam_inject_json(svc, "{bad").http_status == 400, "inject malformed json -> 400");
+        check(ds_svc::handle_deltaseam_inject_json(svc, "").http_status == 400, "inject empty body -> 400");
+        check(ds_svc::handle_mcard_attach_json(svc, "{bad").http_status == 400, "attach malformed json -> 400");
+        check(ds_svc::handle_mcard_detach_json(svc, "[]").http_status == 400, "detach non-object json -> 400");
+        check(ds_svc::handle_deltaseam_status_json(svc, "../evil").http_status == 400, "status invalid session_id -> 400");
+
+        // 3. Full inject -> attach -> status -> detach round-trip (Defect-D6 3x256=768, eta=2.0)
+        const std::string sha(64, 'a');
+        nlohmann::json inj_req = {
+            {"session_id", "sess_rt"},
+            {"corpus_doc_id", "doc1"},
+            {"sha256", sha},
+            {"block_32k_idx", 0},
+            {"block_8k_idx", 0},
+            {"byte_offset", 0},
+            {"blob_taint", 3},
+            {"seam_window_w", 32},
+            {"last_4k_tail_tokens", 4096}
+        };
+        auto r_inj = ds_svc::handle_deltaseam_inject_json(svc, inj_req.dump());
+        check(r_inj.http_status == 200 && r_inj.body["ok"] == true && r_inj.body["staged"] == true,
+              "inject round-trip succeeded");
+
+        nlohmann::json att1 = {
+            {"session_id", "sess_rt"},
+            {"card_id", "card1"},
+            {"k_card", 256},
+            {"anchor_count", 256},
+            {"eta", 2.0},
+            {"beta_topk", nlohmann::json::array({0.5, 1.0})},
+            {"live_slot_ids", nlohmann::json::array({1, 2})},
+            {"anchor_slot_ids", nlohmann::json::array({100, 101})}
+        };
+        auto r_att1 = ds_svc::handle_mcard_attach_json(svc, att1.dump());
+        check(r_att1.http_status == 200 && r_att1.body["ok"] == true &&
+              r_att1.body["plan"]["total_k_card"] == 256,
+              "attach card1 round-trip succeeded");
+
+        auto r_st = ds_svc::handle_deltaseam_status_json(svc, "sess_rt");
+        check(r_st.http_status == 200 && r_st.body["session_found"] == true &&
+              r_st.body["session"]["staged_blocks"] == 1 &&
+              r_st.body["session"]["mcard_plan"]["active_cards"] == 1 &&
+              r_st.body["session"]["mcard_plan"]["total_k_card"] == 256,
+              "status round-trip reflects staged block and attached mcard");
+
+        nlohmann::json det = {{"session_id", "sess_rt"}, {"card_id", "card1"}};
+        auto r_det = ds_svc::handle_mcard_detach_json(svc, det.dump());
+        check(r_det.http_status == 200 && r_det.body["ok"] == true && r_det.body["detached"] == 1,
+              "detach round-trip succeeded");
+
+        auto r_st2 = ds_svc::handle_deltaseam_status_json(svc, "sess_rt");
+        check(r_st2.http_status == 200 && r_st2.body["session"]["mcard_plan"]["active_cards"] == 0 &&
+              r_st2.body["session"]["mcard_plan"]["total_k_card"] == 0,
+              "status after detach shows 0 active mcards");
+    }
+
+    std::printf("PASS: test_deltaseam_http_adapters\n");
 }
 
 static void test_web_ui_html() {
@@ -382,6 +491,7 @@ int main() {
     test_live_session_monitor();
     test_living_core_api();
     test_settings_registry_flags();
+    test_deltaseam_http_adapters();
     test_web_ui_html();
     std::printf("ALL megaslot_ui_api tests PASSED\n");
     return 0;

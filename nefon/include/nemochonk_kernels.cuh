@@ -363,6 +363,18 @@ void launch_gdp_conv1d_silu(
 // Computes GDP decay g[M, V_HEADS] and update step sizes beta[M, V_HEADS, num_householder]:
 //   g[m, h] = -exp(a_log[h]) * softplus(decay_raw[m, h] + dt_bias[h]) (clamped >= lower_bound if has_lower_bound)
 //   beta[m, h, u] = sigmoid(beta_raw[m, h, u])
+// Selective Slow-Head Critical-Decay-Extension Ratio (CDER) for >256K GDP extrapolation.
+// When gdp_cder_ratio == 1.0f (default, L <= 262144), returns g bit-exact untouched.
+__host__ __device__ __forceinline__ float apply_gdp_cder_f32(float g, float gdp_cder_ratio) noexcept {
+    if (gdp_cder_ratio < 1.0f && g < 0.0f) {
+        constexpr float kGdpCderGRef = 0.01005033585f; // -ln(0.99)
+        const float ratio_g = (-g) / kGdpCderGRef;
+        const float r_eff = 1.0f - (1.0f - gdp_cder_ratio) / (1.0f + ratio_g * ratio_g);
+        g *= r_eff;
+    }
+    return g;
+}
+
 void launch_gdp_compute_gates(
     const float* decay_raw,
     const float* beta_raw,
@@ -374,7 +386,8 @@ void launch_gdp_compute_gates(
     float* beta_out,
     int M, int V_HEADS, int num_householder,
     cudaStream_t stream,
-    float decay_shift = 0.0f);
+    float decay_shift = 0.0f,
+    float gdp_cder_ratio = 1.0f);
 
 // GDP Householder-R recurrence with state [H_V, DV, DK] FP32.
 // qkv_convolved [M, H_QK*DK + H_QK*R*DK + H_V*R*DV]: head-major, Householder-inner for k [h,u,dk] and v [h,u,dv].
@@ -444,7 +457,8 @@ void launch_gdp_decode_fused_h3(
     float norm_eps = 1e-5f,
     float* qkv_tmp_f32 = nullptr,
     float* g_tmp_f32 = nullptr,
-    float* beta_tmp_f32 = nullptr);
+    float* beta_tmp_f32 = nullptr,
+    float gdp_cder_ratio = 1.0f);
 
 // Pure-FP32 Chunkwise WY (BT=16) GDP-H3 prefill (0.00 MiB extra VRAM using caller-supplied d_scratch).
 // Scratch sizing helper returns required bytes for processing M tokens in one WY block (pass <= M to sub-chunk).
@@ -1180,7 +1194,8 @@ void gdp_compute_gates_cpu(
     float* g_out,
     float* beta_out,
     int M, int V_HEADS, int num_householder,
-    float decay_shift = 0.0f);
+    float decay_shift = 0.0f,
+    float gdp_cder_ratio = 1.0f);
 
 void gdp_recurrence_h3_cpu(
     const float* qkv_convolved,

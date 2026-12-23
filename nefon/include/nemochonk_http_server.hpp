@@ -8,6 +8,7 @@
 #include "json.hpp"
 #include "nemochonk_chat.hpp"
 #include "nemochonk_clm_sidecar.hpp"
+#include "nemochonk_deltaseam_service.hpp"
 #include "nemochonk_engine.hpp"
 #include "prefix_telemetry.hpp"
 #include "server_helpers.hpp"
@@ -3571,10 +3572,19 @@ private:
     std::atomic<size_t> cached_vram_free_bytes_{0};
     std::atomic<size_t> cached_vram_total_bytes_{0};
 
+    static deltaseam_service::DeltaSeamServiceConfig make_deltaseam_service_config() noexcept {
+        auto cfg = deltaseam_service::DeltaSeamServiceConfig::from_env();
+        if (const char* dir = hf::env::get("NEFON_DELTA_SEAM_DIR"); dir && dir[0] != '\0') {
+            cfg.allowed_block_dir = dir;
+        }
+        return cfg;
+    }
+
     PrefixHitTelemetry prefix_telemetry_;
     LiveTelemetry telemetry_;
     LiveSessionMonitor live_monitor_;
     LivingCoreApi living_core_;
+    deltaseam_service::DeltaSeamService deltaseam_svc_{make_deltaseam_service_config()};
     GpuTelemetryMonitor gpu_telemetry_;
     std::atomic<void*> svr_ptr_{nullptr};
 };

@@ -12,6 +12,8 @@
 #include "nemochonk_runtime_lora.cuh"
 #include "nemochonk_lora_singlepass.cuh"
 #include "nemochonk_lora_qkv_2stage.cuh"
+#include "nemochonk_gdp_wy_shadow.cuh"
+#include "nemochonk_page_balsa64.cuh"
 #include "prefix_disk_spill.hpp"
 #include "prefix_hash.hpp"
 #include "safetensors_loader.hpp"
@@ -144,7 +146,11 @@ public:
     int mtp_draft_k() const { return mtp_draft_k_; }
     int verify_k_max() const noexcept { return verify_k_max_; }
     int verify_capacity() const noexcept {
-        return (opt_.enable_spec_verify && gdp_ring_slots_ > 1)
+        if (!opt_.enable_spec_verify) return 0;
+        if (gdp_wy_shadow_active_) {
+            return std::min({verify_k_max_, MAX_SPEC_K, kGdpWyShadowMaxM - 1});
+        }
+        return (gdp_ring_slots_ > 1)
             ? std::min({verify_k_max_, MAX_SPEC_K, gdp_ring_slots_ - 1})
             : 0;
     }
@@ -400,6 +406,13 @@ public:
     bool dsa_idx_bf16_fused_enabled() const noexcept { return dsa_idx_bf16_fused_; }
     bool dsa_kv_cross_prefetch_enabled() const noexcept { return dsa_kv_cross_prefetch_; }
     uint64_t dsa_prefill_flushes() const noexcept { return dsa_prefill_flushes_; }
+    bool moe_shexp_parallel_dag_enabled() const noexcept { return moe_shexp_parallel_dag_; }
+    int gdp_cder_mode() const noexcept { return gdp_cder_mode_; }
+    bool gdp_wy_shadow_active() const noexcept { return gdp_wy_shadow_active_; }
+    int gdp_wy_committed_idx() const noexcept { return gdp_wy_host_committed_idx_; }
+    bool page_balsa64_active() const noexcept { return page_balsa64_active_; }
+    int page_balsa64_max_pages() const noexcept { return pb64_max_pages_; }
+    uint64_t page_balsa64_prune_calls() const noexcept { return pb64_prune_calls_; }
 
     void save_session(const std::string& path) const;
     bool load_session(const std::string& path);
@@ -637,6 +650,8 @@ private:
     void stage_runtime_lora_think_flags(
         const int64_t* tokens, int M, bool save_spec_hist, int64_t peek_next_tok = -1);
     void sync_gdp_ring_slot_to_device();
+    void commit_gdp_wy_shadow_verify(int old_slot, int M, int accept_count);
+    void refresh_page_balsa64_tail_pages(int start_tok, int count);
     static constexpr uint8_t lora_phase_gate_bitmask(LoRAPhaseGate gate) noexcept {
         switch (gate) {
             case LoRAPhaseGate::ThinkOnly:  return 1u << 1;
@@ -748,6 +763,104 @@ private:
                     active_lora_row_think_flags_);
             }
         }
+    }
+    inline void apply_runtime_lora_if_targeted_stream(
+        int slot, const float* x, float* y, int M, int in_dim, int out_dim,
+        cudaStream_t target_stream, float* override_tmp, int y_stride = 0) const
+    {
+        if (target_stream == nullptr && override_tmp == nullptr) {
+            apply_runtime_lora_if_targeted(slot, x, y, M, in_dim, out_dim, y_stride);
+            return;
+        }
+        cudaStream_t s = (target_stream != nullptr) ? target_stream : stream_;
+        float* tmp = (override_tmp != nullptr) ? override_tmp : d_lora_tmp_;
+        const bool s0 = slot0_slot_active(slot);
+        const bool s1 = slot1_slot_active(slot);
+        const bool s2 = slot2_slot_active(slot);
+        if (!s0 && !s1 && !s2) {
+            return;
+        }
+        if (lora_single_pass_enabled() &&
+            lora_coalesced_mtiled_enabled() &&
+            M >= 1 && M <= kLoraSinglePassMaxM &&
+            runtime_lora_max_rank_ > 0 &&
+            runtime_lora_max_rank_ <= kLoraSinglePassMaxRank &&
+            (!s2 || d_slot2_active_table_ptr_ != nullptr))
+        {
+            launch_nemochonk_lora_singlepass_add_3slot(
+                s0 ? d_slot0_slots_ : nullptr,
+                s1 ? d_slot1_slots_ : nullptr,
+                s2 ? d_slot2_active_table_ptr_ : nullptr,
+                slot, x, y, M, in_dim, out_dim,
+                tmp, runtime_lora_max_rank_, s, y_stride,
+                active_lora_row_think_flags_, /*d_early_stop=*/nullptr);
+            return;
+        }
+        if ((int(s0) + int(s1) + int(s2)) >= 2 &&
+            lora_fused_multislot_enabled() &&
+            lora_coalesced_mtiled_enabled() &&
+            (!s2 || d_slot2_active_table_ptr_ != nullptr))
+        {
+            launch_nemochonk_runtime_lora_add_3slot(
+                s0 ? d_slot0_slots_ : nullptr,
+                s1 ? d_slot1_slots_ : nullptr,
+                s2 ? d_slot2_active_table_ptr_ : nullptr,
+                slot, x, y, M, in_dim, out_dim,
+                tmp, runtime_lora_max_rank_, s, y_stride,
+                active_lora_row_think_flags_, /*d_early_stop=*/nullptr);
+            return;
+        }
+        if (s0) {
+            launch_nemochonk_runtime_lora_add(
+                d_slot0_slots_, slot, x, y, M, in_dim, out_dim,
+                tmp, runtime_lora_max_rank_, s, y_stride,
+                active_lora_row_think_flags_);
+        }
+        if (s1) {
+            launch_nemochonk_runtime_lora_add(
+                d_slot1_slots_, slot, x, y, M, in_dim, out_dim,
+                tmp, runtime_lora_max_rank_, s, y_stride,
+                active_lora_row_think_flags_);
+        }
+        if (s2) {
+            if (d_slot2_active_table_ptr_ != nullptr) {
+                launch_nemochonk_runtime_lora_add_indirect(
+                    d_slot2_active_table_ptr_, slot, x, y, M, in_dim, out_dim,
+                    tmp, runtime_lora_max_rank_, s, y_stride,
+                    active_lora_row_think_flags_);
+            } else {
+                launch_nemochonk_runtime_lora_add(
+                    d_active_lora_slots_, slot, x, y, M, in_dim, out_dim,
+                    tmp, runtime_lora_max_rank_, s, y_stride,
+                    active_lora_row_think_flags_);
+            }
+        }
+    }
+    inline void apply_runtime_lora_clamped_relu2_if_targeted(
+        int slot, const float* x, float* y, int M, int in_dim, int out_dim,
+        float clamp_scale, cudaStream_t target_stream = nullptr, float* override_tmp = nullptr) const
+    {
+        cudaStream_t s = (target_stream != nullptr) ? target_stream : stream_;
+        float* tmp = (override_tmp != nullptr) ? override_tmp : d_lora_tmp_;
+        const bool s0 = slot0_slot_active(slot);
+        const bool s1 = slot1_slot_active(slot);
+        const bool s2 = slot2_slot_active(slot);
+        if ((s0 || s1 || s2) &&
+            lora_fused_clamped_relu2_enabled() &&
+            lora_coalesced_mtiled_enabled() &&
+            (!s2 || d_slot2_active_table_ptr_ != nullptr))
+        {
+            launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
+                s0 ? d_slot0_slots_ : nullptr,
+                s1 ? d_slot1_slots_ : nullptr,
+                s2 ? d_slot2_active_table_ptr_ : nullptr,
+                slot, x, y, M, in_dim, out_dim, clamp_scale,
+                tmp, runtime_lora_max_rank_, s, /*y_stride=*/0,
+                active_lora_row_think_flags_, /*d_early_stop=*/nullptr);
+            return;
+        }
+        apply_runtime_lora_if_targeted_stream(slot, x, y, M, in_dim, out_dim, s, tmp, 0);
+        launch_clamped_relu2_inplace(y, size_t(M) * size_t(out_dim), clamp_scale, s);
     }
     inline void apply_runtime_lora_qkv_if_targeted(
         int slot_q, float* y_q, int out_q, int stride_q,
@@ -1022,6 +1135,15 @@ private:
     cudaStream_t kv_stage_stream_ = nullptr;
     cudaEvent_t ev_kv_stage_start_ = nullptr;
     cudaEvent_t ev_kv_stage_done_ = nullptr;
+    bool moe_shexp_parallel_dag_ = false;
+    cudaStream_t shexp_stream_ = nullptr;
+    cudaEvent_t ev_shexp_fork_ = nullptr;
+    cudaEvent_t ev_shexp_join_ = nullptr;
+    __nv_bfloat16* d_shexp_scratch_bf16_ = nullptr;
+    size_t shexp_scratch_bf16_elems_ = 0;
+    float* d_shexp_lora_tmp_ = nullptr;
+    int shexp_lora_tmp_rank_ = 0;
+    float* d_shexp_routed_out_ = nullptr;
     cublasHandle_t cublas_ = nullptr;
     bool initialized_ = false;
     int max_seq_len_ = 0;
@@ -1072,10 +1194,38 @@ private:
     size_t gdp_state_s_bytes_ = 0;
     bool statetier_int8_ = false;
     float gdp_decay_shift_ = 0.0f;
+    int gdp_cder_mode_ = 0;
+    bool gdp_wy_shadow_active_ = false;
+    int gdp_wy_max_m_ = 0;
+    int gdp_wy_host_committed_idx_ = 0;
+    void* d_gdp_wy_layer_scratch_ = nullptr;
+    size_t gdp_wy_layer_scratch_bytes_ = 0;
+    GdpWyShadowCommitCacheLayout gdp_wy_commit_layout_{};
+    uint8_t* d_gdp_wy_commit_cache_ = nullptr;
+    float* d_gdp_wy_qkv_raw_hist_ = nullptr;
+    size_t gdp_wy_qkv_raw_stride_elems_ = 0;
+    int32_t* d_gdp_wy_committed_idx_ = nullptr;
+    int32_t* d_gdp_wy_old_idx_ = nullptr;
+    int32_t* d_gdp_wy_accept_count_ = nullptr;
+    int32_t* h_gdp_wy_scalars_ = nullptr;
     float* d_gdp_state_ = nullptr;       // [gdp_ring_slots_, gdp_state_elems_]
     float* d_gdp_conv_state_ = nullptr;  // [gdp_ring_slots_, gdp_conv_elems_]
     int8_t* d_gdp_state_q_ = nullptr;
     float* d_gdp_state_s_ = nullptr;
+
+    // Page-BALSA-64 certified 0-FN page indexer (NEFON_DSA_PAGE_BALSA64=1 or max_seq_len_ > 262144)
+    bool page_balsa64_active_ = false;
+    int pb64_max_pages_ = 0;
+    int pb64_num_layers_ = 0;
+    page_balsa64::PageBalsa64Entry* d_pb64_pages_ = nullptr;
+    int32_t* d_pb64_active_pages_ = nullptr;
+    int32_t* d_pb64_active_count_ = nullptr;
+    int32_t* d_pb64_overflow_flag_ = nullptr;
+    float* d_pb64_warm_tau_ = nullptr;
+    int32_t* d_pb64_tau_active_ = nullptr;
+    int32_t pb64_last_active_count_ = 0;
+    int32_t pb64_last_pruned_pages_ = 0;
+    uint64_t pb64_prune_calls_ = 0;
 
     NemoChonkKvMode kv_mode_ = NemoChonkKvMode::FP8;
     bool dsa_kv_is_host_ = false;
@@ -1286,6 +1436,7 @@ private:
     int last_verify_old_hashed_blocks_ = 0;
     Hash128 last_verify_old_rolling_hash_{};
     int last_verify_n_acc_ = 0;
+    int last_verify_m_ = 0;
     int64_t last_verify_toks_[MAX_SPEC_K + 1] = {};
     uint8_t last_verify_row_phases_[MAX_SPEC_K + 1] = {};
     int last_verify_row_phases_count_ = 0;

@@ -98,6 +98,8 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_lora_singlepass.cu
     csrc/nemochonk/nemochonk_lora_qkv_2stage.cu
     csrc/nemochonk/nemochonk_wbalsa_kernels.cu
+    csrc/nemochonk/nemochonk_page_balsa64.cu
+    csrc/nemochonk/nemochonk_gdp_wy_shadow.cu
     csrc/nemochonk/nemochonk_4m_native.cu
     csrc/nemochonk/nemochonk_longctx_4m_controller.cu
     csrc/nemochonk/nemochonk_moe_pool.cu
@@ -647,6 +649,33 @@ if(BUILD_TESTING)
     target_include_directories(test_block7a_deltaseam_mcard_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_block7a_deltaseam_mcard_cpu COMMAND test_block7a_deltaseam_mcard_cpu)
+
+    # CPU-only: Wave-3B Page-BALSA-64 certified pruning & indirect remap suite.
+    add_executable(test_page_balsa64_cpu tests/test_page_balsa64_cpu.cpp)
+    target_include_directories(test_page_balsa64_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_page_balsa64_cpu COMMAND test_page_balsa64_cpu)
+
+    # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
+    add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
+    target_include_directories(test_gdp_wy_shadow_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_gdp_wy_shadow_cpu COMMAND test_gdp_wy_shadow_cpu)
+
+    # CPU-only: Wave-4A DeltaSeam (NMDSEAM1) & isolated .mcard HTTP service suite.
+    add_executable(test_deltaseam_service_cpu tests/test_deltaseam_service_cpu.cpp)
+    target_include_directories(test_deltaseam_service_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_link_libraries(test_deltaseam_service_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_deltaseam_service_cpu COMMAND test_deltaseam_service_cpu)
+
+    # CPU-only: Block-1D fused clamped-ReLU2 & vec4 Runtime LoRA reference suite.
+    add_executable(test_block1d_lora_fused_cpu tests/test_block1d_lora_fused_cpu.cpp)
+    target_include_directories(test_block1d_lora_fused_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_block1d_lora_fused_cpu COMMAND test_block1d_lora_fused_cpu)
 
     # CPU-only: Pillar #2 .mslot hashed GPU-arena cache (fingerprint, reloc, corruption, atomic write).
     add_executable(test_mslot_arena_cache tests/test_mslot_arena_cache.cpp)

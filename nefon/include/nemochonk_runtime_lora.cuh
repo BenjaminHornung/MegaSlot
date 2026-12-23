@@ -28,13 +28,12 @@
 namespace hf {
 namespace nemochonk {
 
-// Pure (uncached) environment parser for P2-B fused vertical 3-slot Runtime LoRA.
-// Honors MEGASLOT_LORA_FUSED_MULTISLOT over NEFON_LORA_FUSED_MULTISLOT via hf::env::get().
-// Defaults to true (1). Production callers MUST use lora_fused_multislot_enabled().
-inline bool parse_lora_fused_multislot_env() noexcept {
-    const char* v = hf::env::get("NEFON_LORA_FUSED_MULTISLOT");
+// Internal helper for boolean feature-gate parsing.
+// Honors MEGASLOT_* over NEFON_* via hf::env::get().
+inline bool parse_lora_env_flag(const char* legacy_name, bool default_val) noexcept {
+    const char* v = hf::env::get(legacy_name);
     if (v == nullptr || v[0] == '\0') {
-        return true;
+        return default_val;
     }
     if (v[0] == '0' && v[1] == '\0') {
         return false;
@@ -56,12 +55,46 @@ inline bool parse_lora_fused_multislot_env() noexcept {
     return true;
 }
 
+// Pure (uncached) environment parser for P2-B fused vertical 3-slot Runtime LoRA.
+// Honors MEGASLOT_LORA_FUSED_MULTISLOT over NEFON_LORA_FUSED_MULTISLOT via hf::env::get().
+// Defaults to true (1). Production callers MUST use lora_fused_multislot_enabled().
+inline bool parse_lora_fused_multislot_env() noexcept {
+    return parse_lora_env_flag("NEFON_LORA_FUSED_MULTISLOT", true);
+}
+
 // Process-wide cached feature gate for fused vertical 3-slot Runtime LoRA
 // (Slot 0 + Slot 1 + Slot 2 in one Stage-1 + one Stage-2 kernel pair per target).
 // Defaults to true (1). Set NEFON_LORA_FUSED_MULTISLOT=0 (or MEGASLOT_*) to revert
 // byte-identically to 3 sequential single-slot launches.
 inline bool lora_fused_multislot_enabled() noexcept {
     static const bool cached = parse_lora_fused_multislot_env();
+    return cached;
+}
+
+// Pure (uncached) environment parser for fused 3-slot LoRA + ClampedReLU2 epilogue.
+// Honors MEGASLOT_LORA_FUSED_CLAMPED_RELU2 over NEFON_LORA_FUSED_CLAMPED_RELU2.
+// Defaults to true (1). Production callers MUST use lora_fused_clamped_relu2_enabled().
+inline bool parse_lora_fused_clamped_relu2_env() noexcept {
+    return parse_lora_env_flag("NEFON_LORA_FUSED_CLAMPED_RELU2", true);
+}
+
+// Process-wide cached feature gate for fusing ClampedReLU2 into the Stage-2 3-slot LoRA
+// epilogue (eliminating 32 separate launch_clamped_relu2_inplace kernels + HBM RMWs).
+inline bool lora_fused_clamped_relu2_enabled() noexcept {
+    static const bool cached = parse_lora_fused_clamped_relu2_env();
+    return cached;
+}
+
+// Pure (uncached) environment parser for vectorized float4 (x) + uint2 (4x BF16 A) Stage-1 loads.
+// Honors MEGASLOT_LORA_VEC4 over NEFON_LORA_VEC4.
+// Defaults to true (1). Production callers MUST use lora_vec4_enabled().
+inline bool parse_lora_vec4_env() noexcept {
+    return parse_lora_env_flag("NEFON_LORA_VEC4", true);
+}
+
+// Process-wide cached feature gate for vectorized Stage-1 Runtime LoRA loads.
+inline bool lora_vec4_enabled() noexcept {
+    static const bool cached = parse_lora_vec4_env();
     return cached;
 }
 
@@ -239,6 +272,72 @@ inline void apply_lora_matrix_cpu_ref(
     }
 }
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define NEFON_LORA_HD __host__ __device__
+#else
+#define NEFON_LORA_HD
+#endif
+
+// Exact match to nemochonk_clamped_relu2 in nemochonk_quant.cuh / nemochonk_kernels.cu:
+//   (clamp_scale * tanh(max(0, v) / clamp_scale))^2
+// Falls back to standard ReLU^2 (v * v for v > 0, else 0) when clamp_scale <= 0.
+NEFON_LORA_HD inline float lora_clamped_relu2_scalar(float v, float clamp_scale) noexcept {
+    if (v <= 0.0f) {
+        return 0.0f;
+    }
+    if (clamp_scale > 0.0f) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        const float t = clamp_scale * tanhf(v / clamp_scale);
+#else
+        const float t = clamp_scale * std::tanh(v / clamp_scale);
+#endif
+        return t * t;
+    }
+    return v * v;
+}
+
+// Shared vec4 eligibility check (float4 x requires 16 B alignment; uint2 4x BF16 A requires 8 B).
+// Because (in_dim & 3) == 0 guarantees every row stride in x (16 B * k) and A (8 B * k) preserves
+// alignment, checking row-0 pointers suffices for every row in the M-tile.
+NEFON_LORA_HD inline bool lora_vec4_eligible(
+    int in_dim,
+    const float* x,
+    const void* a0,
+    const void* a1 = nullptr,
+    const void* a2 = nullptr) noexcept
+{
+    if (in_dim <= 0 || (in_dim & 3) != 0) {
+        return false;
+    }
+    if (x == nullptr || (reinterpret_cast<uintptr_t>(x) & 15u) != 0u) {
+        return false;
+    }
+    if (a0 != nullptr && (reinterpret_cast<uintptr_t>(a0) & 7u) != 0u) {
+        return false;
+    }
+    if (a1 != nullptr && (reinterpret_cast<uintptr_t>(a1) & 7u) != 0u) {
+        return false;
+    }
+    if (a2 != nullptr && (reinterpret_cast<uintptr_t>(a2) & 7u) != 0u) {
+        return false;
+    }
+    return true;
+}
+
+#undef NEFON_LORA_HD
+
+inline bool lora_cpu_phase_row_active(
+    uint32_t phase_gate,
+    const uint8_t* row_phase_flags,
+    int m) noexcept
+{
+    if (phase_gate == 0u || row_phase_flags == nullptr) {
+        return true;
+    }
+    const uint8_t ph = row_phase_flags[m];
+    return (phase_gate == 1u) ? (ph == 1u) : (ph == 2u);
+}
+
 inline void apply_3slot_lora_cpu_ref(
     const LoRACpuRefMatrix* slot0,
     float alpha0,
@@ -258,6 +357,85 @@ inline void apply_3slot_lora_cpu_ref(
     }
     if (slot2) {
         apply_lora_matrix_cpu_ref(*slot2, 1.0f, x, y, M, y_stride);
+    }
+}
+
+// Pure FP32 CPU reference for fused 3-slot additive Runtime LoRA + ClampedReLU2:
+//   y[m, o] = lora_clamped_relu2_scalar(
+//                 y_orig[m, o] + sum_{active s in 0..2} LoRA_s(x)[m, o],
+//                 clamp_scale)
+// Applies ClampedReLU2 to EVERY row m < M and column o < out_dim even when all slots are
+// null, alpha0 == 0, rank == 0, or phase-gated off. Leaves y_stride padding untouched.
+inline void apply_3slot_lora_clamped_relu2_cpu_ref(
+    const LoRACpuRefMatrix* slot0,
+    float alpha0,
+    const LoRACpuRefMatrix* slot1,
+    const LoRACpuRefMatrix* slot2,
+    const float* x,
+    float* y,
+    int M,
+    int out_dim,
+    float clamp_scale,
+    int y_stride = 0,
+    const uint8_t* row_phase_flags = nullptr,
+    uint32_t phase_gate0 = 0u,
+    uint32_t phase_gate1 = 0u,
+    uint32_t phase_gate2 = 0u)
+{
+    if (!y || M <= 0 || out_dim <= 0) {
+        return;
+    }
+    const int eff_stride = (y_stride > 0) ? y_stride : out_dim;
+    const LoRACpuRefMatrix* slots[3] = {slot0, slot1, slot2};
+    const float alphas[3] = {clamp_slot0_alpha(alpha0), 1.0f, 1.0f};
+    const uint32_t gates[3] = {phase_gate0, phase_gate1, phase_gate2};
+
+    std::vector<float> delta(static_cast<size_t>(out_dim), 0.0f);
+    std::vector<float> h;
+
+    for (int m = 0; m < M; ++m) {
+        std::fill(delta.begin(), delta.end(), 0.0f);
+        if (x != nullptr) {
+            for (int s = 0; s < 3; ++s) {
+                const LoRACpuRefMatrix* mat = slots[s];
+                if (!mat || !mat->a || !mat->b || mat->rank <= 0 ||
+                    mat->in_dim <= 0 || (mat->out_dim > 0 && mat->out_dim != out_dim) ||
+                    mat->scale == 0.0f || alphas[s] == 0.0f) {
+                    continue;
+                }
+                if (!lora_cpu_phase_row_active(gates[s], row_phase_flags, m)) {
+                    continue;
+                }
+                const float eff = mat->scale * alphas[s];
+                if (eff == 0.0f) {
+                    continue;
+                }
+                if (static_cast<int>(h.size()) < mat->rank) {
+                    h.resize(static_cast<size_t>(mat->rank));
+                }
+                const float* xr = x + static_cast<size_t>(m) * static_cast<size_t>(mat->in_dim);
+                for (int r = 0; r < mat->rank; ++r) {
+                    const float* ar = mat->a + static_cast<size_t>(r) * static_cast<size_t>(mat->in_dim);
+                    float acc = 0.0f;
+                    for (int i = 0; i < mat->in_dim; ++i) {
+                        acc += ar[i] * xr[i];
+                    }
+                    h[static_cast<size_t>(r)] = eff * acc;
+                }
+                for (int o = 0; o < out_dim; ++o) {
+                    const float* br = mat->b + static_cast<size_t>(o) * static_cast<size_t>(mat->rank);
+                    float acc = 0.0f;
+                    for (int r = 0; r < mat->rank; ++r) {
+                        acc += br[r] * h[static_cast<size_t>(r)];
+                    }
+                    delta[static_cast<size_t>(o)] += acc;
+                }
+            }
+        }
+        float* yr = y + static_cast<size_t>(m) * static_cast<size_t>(eff_stride);
+        for (int o = 0; o < out_dim; ++o) {
+            yr[o] = lora_clamped_relu2_scalar(yr[o] + delta[static_cast<size_t>(o)], clamp_scale);
+        }
     }
 }
 
@@ -349,6 +527,32 @@ void launch_nemochonk_runtime_lora_add_3slot(
     int M,
     int in_dim,
     int out_dim,
+    float* d_tmp,
+    int tmp_stride_per_slot,
+    cudaStream_t stream,
+    int y_stride = 0,
+    const uint8_t* d_row_phase_flags = nullptr,
+    const int32_t* d_early_stop = nullptr);
+
+// Fused vertical 3-slot Runtime LoRA + ClampedReLU2 epilogue (Block-1D, HIP-graph-capture-safe):
+// For EVERY row m < M and EVERY column o < out_dim, writes:
+//   y[m, o] = lora_clamped_relu2_scalar(y_orig[m, o] + sum_active_slots LoRA_s(x)[m, o], clamp_scale)
+// CRITICAL: ClampedReLU2 is ALWAYS applied even when all slots are null, alpha0 == 0,
+// rank == 0, or phase-gated off (only d_early_stop and m0 >= M may early-return).
+// Leaves any y_stride padding (o >= out_dim) bit-exact untouched.
+// When NEFON_LORA_FUSED_CLAMPED_RELU2=0, NEFON_LORA_FUSED_MULTISLOT=0, or
+// NEFON_LORA_COALESCED_MTILED=0, cleanly falls back to 3-slot LoRA add + strided ClampedReLU2.
+void launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
+    const RuntimeLoRASlotDesc* d_slot0_table,      // nullable (direct)
+    const RuntimeLoRASlotDesc* d_slot1_table,      // nullable (direct)
+    const RuntimeLoRASlotDesc* const* d_slot2_ptr, // nullable (indirect hot-pool pointer)
+    int slot_idx,
+    const float* x,
+    float* y,
+    int M,
+    int in_dim,
+    int out_dim,
+    float clamp_scale,
     float* d_tmp,
     int tmp_stride_per_slot,
     cudaStream_t stream,

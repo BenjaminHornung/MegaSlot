@@ -23,7 +23,7 @@
 //      reserved conservatively), Decensor (0.3 MiB), StreamIndex (8 MiB),
 //      Exact Union (0 B), and guest scratch (16-32 MiB).
 //   3. Defect-D6 Strict Disjointness: .mcard anchors live strictly in isolated
-//      K_card in [0, 512] heap (tag=1), NEVER mixed into K_live (tag=0).
+//      K_card in [0, 768] heap (tag=1), NEVER mixed into K_live (tag=0).
 //      K_card = 0 guarantees bit-exact 0.0 delta.
 //   4. Registered Env Flags (settings_registry.hpp; MEGASLOT_* > NEFON_*):
 //        NEFON_DSA_STREAM_INDEX       (default 1, baseline)
@@ -147,7 +147,7 @@ inline constexpr uint8_t kHeapTagLive              = 0u;
 inline constexpr uint8_t kHeapTagMcard             = 1u;
 inline constexpr int     kDefaultLiveTopK          = 2048;
 inline constexpr int     kDefaultMcardQuotaPerCard = 256;
-inline constexpr int     kMaxMcardQuota            = 512;
+inline constexpr int     kMaxMcardQuota            = 768;
 inline constexpr int     kMaxActiveMcards          = 3;
 inline constexpr int     kMaxExactUnionM           = 11;
 inline constexpr int     kMinExactUnionM           = 2;

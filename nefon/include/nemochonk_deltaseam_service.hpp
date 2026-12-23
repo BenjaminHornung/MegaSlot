@@ -1823,13 +1823,13 @@ private:
         }
         p.total_k_card = total_k;
         p.zero_delta_bypass = (total_k == 0);
-        p.block7a_512_compatible = compat_512 && (total_k <= deltaseam::kMaxMcardQuota);
+        p.block7a_512_compatible = compat_512 && (total_k <= 512);
         p.disjoint_from_live = verify_disjoint_heaps_d6(
             sess.live_slot_ids, all_card_slots, kServiceMaxLiveTopK, cfg_.max_total_k_card);
         p.valid = p.disjoint_from_live && (p.active_cards <= cfg_.max_active_mcards) &&
                   (p.total_k_card <= cfg_.max_total_k_card);
         p.block7a_mount_plan_512 = deltaseam::build_mcard_mount_plan(
-            metas, cfg_.max_active_mcards, deltaseam::kMaxMcardQuota);
+            metas, cfg_.max_active_mcards, 512);
         p.manifest = deltaseam::generate_mounted_mcard_manifest(metas, p.block7a_mount_plan_512);
         return p;
     }

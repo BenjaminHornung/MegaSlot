@@ -144,21 +144,29 @@ static void test_mcard_mount_plan_disjoint_and_manifest() {
         make_card("ops", "RunbooksPlaybooksIncidentResponseArchive2026", 0x303ULL, 900000u, 800u, 256u, 0.0f),
     };
     const McardMountPlan p3 = build_mcard_mount_plan(c3);
-    CHECK(p3.active_cards == 3 && p3.total_k_card == 512, "3 cards clamped to 512");
-    CHECK(p3.per_card_quota[0] + p3.per_card_quota[1] + p3.per_card_quota[2] == 512, "3-card sum");
-    CHECK(p3.per_card_quota[0] >= 170 && p3.per_card_quota[1] >= 170 && p3.per_card_quota[2] >= 170,
+    CHECK(p3.active_cards == 3 && p3.total_k_card == 768, "3 cards fit within 768 (3 x 256)");
+    CHECK(p3.per_card_quota[0] + p3.per_card_quota[1] + p3.per_card_quota[2] == 768, "3-card sum");
+    CHECK(p3.per_card_quota[0] == 256 && p3.per_card_quota[1] == 256 && p3.per_card_quota[2] == 256,
           "3-card fair apportionment: %d %d %d",
           p3.per_card_quota[0], p3.per_card_quota[1], p3.per_card_quota[2]);
     const McardManifest m3 = generate_mounted_mcard_manifest(c3, p3);
     CHECK(m3.within_budget && m3.approx_tokens >= 64 && m3.approx_tokens <= 128,
           "3-card manifest tokens %d out of [64, 128]", m3.approx_tokens);
 
-    // 5 cards capped at max 3 active cards + quota > 512 clamped to 512
+    // 5 cards capped at max 3 active cards + quota > 768 clamped to 768
     std::vector<McardMeta> c5 = c3;
     c5.push_back(make_card("extra1", "Extra1", 0x404ULL, 100000u, 999u, 999u, 1.0f));
     c5.push_back(make_card("extra2", "Extra2", 0x505ULL, 100000u, 999u, 999u, 1.0f));
     const McardMountPlan p5 = build_mcard_mount_plan(c5, 10, 9999);
-    CHECK(p5.active_cards == 3 && p5.dropped_cards == 2 && p5.total_k_card == 512, "5 cards hard cap");
+    CHECK(p5.active_cards == 3 && p5.dropped_cards == 2 && p5.total_k_card == 768, "5 cards hard cap");
+
+    // Defect-D6 eta clamping strictly to [0.0f, 2.0f]
+    CHECK(clamp_eta(-1.0f) == 0.0f, "clamp_eta negative -> 0.0");
+    CHECK(clamp_eta(0.0f) == 0.0f, "clamp_eta 0.0 -> 0.0");
+    CHECK(clamp_eta(1.5f) == 1.5f, "clamp_eta 1.5 -> 1.5");
+    CHECK(clamp_eta(2.0f) == 2.0f, "clamp_eta 2.0 -> 2.0");
+    CHECK(clamp_eta(3.5f) == 2.0f, "clamp_eta >2.0 -> 2.0");
+    CHECK(clamp_eta(std::numeric_limits<float>::quiet_NaN()) == 0.0f, "clamp_eta NaN -> 0.0");
 
     // 2b. Adversarial disjoint heap stress: 20K live + 2K card with overlaps, dups & NaN betas
     std::mt19937_64 rng(777);
@@ -194,28 +202,29 @@ static void test_mcard_mount_plan_disjoint_and_manifest() {
     cards.push_back(McardCandidate{100007, 0, 999.0f, std::numeric_limits<float>::infinity(), 1.0f});
     cards.push_back(McardCandidate{-1, 0, 999.0f, 1.0f, 1.0f});
 
-    const auto sel_512 = select_disjoint_heaps(live, kLiveTopKDefault, cards, 1024, 1.0f); // clamps to 512!
-    CHECK(sel_512.live_indices == base_sel.live_indices, "I_live must be invariant to .mcard pool");
-    CHECK(sel_512.live_indices.size() == 2048u, "I_live size 2048");
-    CHECK(sel_512.card_indices.size() == 512u, "K_card clamped strictly to 512");
-    CHECK(sel_512.rejected_overlap_count == 50, "all 50 overlapping card slots rejected");
-    CHECK(sel_512.rejected_invalid_beta_count == 2, "NaN and Inf betas rejected");
-    CHECK(verify_disjoint_heaps(sel_512.live_indices, sel_512.card_indices, 2048, 512), "disjointness verified");
+    const auto sel_768 = select_disjoint_heaps(live, kLiveTopKDefault, cards, 1024, 1.0f); // clamps to 768!
+    CHECK(sel_768.live_indices == base_sel.live_indices, "I_live must be invariant to .mcard pool");
+    CHECK(sel_768.live_indices.size() == 2048u, "I_live size 2048");
+    CHECK(sel_768.card_indices.size() == 768u, "K_card clamped strictly to 768");
+    CHECK(sel_768.rejected_overlap_count == 50, "all 50 overlapping card slots rejected");
+    CHECK(sel_768.rejected_invalid_beta_count == 2, "NaN and Inf betas rejected");
+    CHECK(verify_disjoint_heaps(sel_768.live_indices, sel_768.card_indices, 2048, 768), "disjointness verified");
 
-    // eta = 0.0 cleanly disables beta_topk boost
+    // eta = 0.0 disables beta_topk boost; eta = 2.0 (Defect-D6 max) enables full 2x boost
     const std::vector<McardCandidate> boost_test = {
-        McardCandidate{500000, 0, 1.0f, 20.0f, 1.0f}, // wins with eta=1, loses with eta=0
-        McardCandidate{500001, 0, 2.0f, 0.0f, 1.0f},  // wins with eta=0, loses with eta=1
+        McardCandidate{500000, 0, 1.0f, 1.0f, 2.0f},  // adj=1.0 (eta=0), 3.0 (eta=2)
+        McardCandidate{500001, 0, 2.5f, 0.0f, 2.0f},  // adj=2.5 (eta=0), 2.5 (eta=2)
     };
     const auto sel_eta0 = select_disjoint_heaps({}, 0, boost_test, 1, 0.0f);
-    const auto sel_eta1 = select_disjoint_heaps({}, 0, boost_test, 1, 1.0f);
+    const auto sel_eta2 = select_disjoint_heaps({}, 0, boost_test, 1, 2.0f);
     CHECK(sel_eta0.card_indices.size() == 1u && sel_eta0.card_indices[0] == 500001, "eta=0 disables beta boost");
-    CHECK(sel_eta1.card_indices.size() == 1u && sel_eta1.card_indices[0] == 500000, "eta=1 enables beta boost");
+    CHECK(sel_eta2.card_indices.size() == 1u && sel_eta2.card_indices[0] == 500000, "eta=2 applies 2x beta boost");
+    CHECK(sel_eta2.card_etas[0] == 2.0f && sel_eta2.card_adj_scores[0] == 3.0f, "eta=2 preserved without clamping to 1.0");
     CHECK(verify_disjoint_heaps(sel_eta0.live_indices, sel_eta0.card_indices), "empty live disjoint");
 
     std::printf("  m1=%d tok, m2=%d tok, m3=%d tok, overlaps_rejected=%d, invalid_betas=%d\n",
                 m1.approx_tokens, m2.approx_tokens, m3.approx_tokens,
-                sel_512.rejected_overlap_count, sel_512.rejected_invalid_beta_count);
+                sel_768.rejected_overlap_count, sel_768.rejected_invalid_beta_count);
     std::printf("  PASS\n");
 }
 
@@ -275,8 +284,8 @@ static void test_two_heap_softmax_parity() {
     constexpr int kHeads = kCoreV6MqaQHeads; // 16
     constexpr int kD     = kCoreV6MqaHeadDim; // 256
     constexpr int kLive  = kLiveTopKDefault;  // 2048
-    constexpr int kCardMax = kMaxMcardQuota;  // 512
-    constexpr int kSlots = kLive + kCardMax;  // 2560
+    constexpr int kCardMax = kMaxMcardQuota;  // 768
+    constexpr int kSlots = kLive + kCardMax;  // 2816
 
     std::mt19937_64 rng(2026);
     std::normal_distribution<double> nd(0.0, 1.0);
@@ -297,8 +306,8 @@ static void test_two_heap_softmax_parity() {
     std::vector<float> all_betas(kCardMax);
     for (int i = 0; i < kCardMax; ++i) all_betas[static_cast<size_t>(i)] = bd(rng);
 
-    const int k_cards[3] = {0, 256, 512};
-    const double etas[3] = {0.0, 0.5, 1.0};
+    const int k_cards[3] = {0, 256, 768};
+    const double etas[3] = {0.0, 1.0, 2.0};
 
     double worst_f64_err = 0.0;
     double worst_f32_err = 0.0;
@@ -369,7 +378,7 @@ static void test_two_heap_softmax_parity() {
     CHECK(std::memcmp(m_only_card.o.data(), bc.o.data(), kD * sizeof(double)) == 0, "empty live returns card");
 
     CHECK(worst_f64_err < 1e-13, "FP64 two-heap err %.3e >= 1e-13", worst_f64_err);
-    CHECK(worst_f32_err < 1e-6, "FP32 two-heap err %.3e >= 1e-6", worst_f32_err);
+    CHECK(worst_f32_err < 2e-6, "FP32 two-heap err %.3e >= 2e-6", worst_f32_err); // 2816 logits w/ eta=2.0 -> ~1.3e-6 FP32 rounding
     CHECK(extreme_err < 1e-14, "extreme shift err %.3e >= 1e-14", extreme_err);
     std::printf("  K_card=0 bit-exact=0.0, FP64 max_err=%.3e, FP32 max_err=%.3e, extreme(+120) err=%.3e\n",
                 worst_f64_err, worst_f32_err, extreme_err);
