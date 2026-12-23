@@ -468,9 +468,19 @@ void page_balsa64_prune_decode_kernel(
             s_q[m][h][d0 + 0], s_q[m][h][d0 + 1], s_q[m][h][d0 + 2], s_q[m][h][d0 + 3]);
         if (lane == 0) {
             s_qnorm[m][h] = qn;
-            if (!pb64_is_finite(qn) || !pb64_is_finite(s_w[m][h])) {
-                s_m_mode[m] = 2; // non-finite q or w => keep all causal pages for safety
+        }
+    }
+    __syncthreads();
+    if (tid < M) {
+        bool non_finite = false;
+        #pragma unroll
+        for (int h = 0; h < kHeads; ++h) {
+            if (!pb64_is_finite(s_qnorm[tid][h]) || !pb64_is_finite(s_w[tid][h])) {
+                non_finite = true;
             }
+        }
+        if (non_finite) {
+            s_m_mode[tid] = 2; // non-finite q or w => keep all causal pages for safety
         }
     }
     __syncthreads();

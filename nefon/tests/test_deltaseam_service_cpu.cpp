@@ -562,6 +562,17 @@ static void test_mcard_defect_d6_lifecycle() {
         r_ac["session_id"] = "s_val";
         r_ac["anchor_count"] = 2;
         CHECK(service.handle_mcard_attach(r_ac).http_status == 400, "anchor_count < anchor_slot_ids.size() must 400");
+
+        nlohmann::json too_many_live = nlohmann::json::array();
+        for (int i = 0; i <= svc::kServiceMaxLiveTopK; ++i) {
+            too_many_live.push_back(i);
+        }
+        nlohmann::json r_live_cap = make_card_req("bad_live_cap", 256, 1.0f, std::move(too_many_live), nlohmann::json::array());
+        r_live_cap["session_id"] = "s_val";
+        const auto res_live_cap = service.handle_mcard_attach(r_live_cap);
+        CHECK(res_live_cap.http_status == 400 &&
+              res_live_cap.body.value("error", std::string()) == "invalid_live_slot_ids",
+              "live_slot_ids > 4096 must 400 invalid_live_slot_ids");
     }
 
     // Fair clamping when 3 cards each request 512 (> 768 total -> 256+256+256 = 768)
@@ -651,6 +662,60 @@ static void test_fork_taint_and_isolation() {
     });
     CHECK(r_re.http_status == 200 && r_re.effective_taint == 4,
           "blob_taint ledger must prevent downgrading TAINT_WEB=4 to 3");
+
+    // P1-5 regression: handle_mcard_attach with non-empty corpus_doc_id before any block staging
+    // must reject explicit blob_taint < 3 (0, 1, 2) with HTTP 400, while omitted blob_taint defaults
+    // to TAINT_ATTACHMENT (3) and monotonically inherits TAINT_WEB (4) from doc/sha256 ledgers.
+    for (int bad_taint : {0, 1, 2}) {
+        const auto r_bad_mc = service.handle_mcard_attach({
+            {"session_id", "mc_taint_fresh"},
+            {"card_id", "mc_bad_" + std::to_string(bad_taint)},
+            {"corpus_doc_id", "doc_unseen_corpus"},
+            {"k_card", 256},
+            {"eta", 1.0},
+            {"blob_taint", bad_taint}
+        });
+        CHECK(r_bad_mc.http_status == 400 &&
+              r_bad_mc.body.value("error", std::string()) == "invalid_blob_taint",
+              "mcard attach with corpus_doc_id and explicit blob_taint=%d must 400 (got %d: %s)",
+              bad_taint, r_bad_mc.http_status, r_bad_mc.body.dump().c_str());
+    }
+    const auto r_mc_default = service.handle_mcard_attach({
+        {"session_id", "mc_taint_fresh"},
+        {"card_id", "mc_default_3"},
+        {"corpus_doc_id", "doc_unseen_corpus"},
+        {"k_card", 256},
+        {"eta", 1.0}
+    });
+    CHECK(r_mc_default.http_status == 200 &&
+          r_mc_default.body["plan"]["cards"][0]["blob_taint"] == svc::kTaintAttachment &&
+          service.status_json("mc_taint_fresh")["session"]["taint"] == svc::kTaintAttachment,
+          "mcard attach with corpus_doc_id and omitted blob_taint must default to >= 3");
+
+    const std::string doc_web_sha_2 = make_doc_sha(0xD6);
+    const auto r_mc_inherit_doc = service.handle_mcard_attach({
+        {"session_id", "child"},
+        {"card_id", "mc_inherit_doc_4"},
+        {"corpus_doc_id", "doc_stable_uuid_01"}, // TAINT_WEB=4 in child's doc_bindings
+        {"sha256", doc_web_sha_2},
+        {"k_card", 256},
+        {"eta", 1.0}
+    });
+    CHECK(r_mc_inherit_doc.http_status == 200 &&
+          r_mc_inherit_doc.body["plan"]["cards"][0]["blob_taint"] == svc::kTaintWeb,
+          "mcard attach with omitted blob_taint must inherit TAINT_WEB=4 from corpus_doc_id");
+
+    const auto r_mc_inherit_sha = service.handle_mcard_attach({
+        {"session_id", "mc_taint_sha"},
+        {"card_id", "mc_inherit_sha_4"},
+        {"corpus_doc_id", "doc_other_corpus"},
+        {"sha256", doc_web_sha_2}, // TAINT_WEB=4 propagated to global blob_taint ledger
+        {"k_card", 256},
+        {"eta", 1.0}
+    });
+    CHECK(r_mc_inherit_sha.http_status == 200 &&
+          r_mc_inherit_sha.body["plan"]["cards"][0]["blob_taint"] == svc::kTaintWeb,
+          "mcard attach must inherit TAINT_WEB=4 from global sha256 blob_taint ledger");
     std::printf("  PASS\n");
 }
 

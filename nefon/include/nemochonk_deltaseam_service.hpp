@@ -19,11 +19,10 @@
 //       * K_live in [2048, 4096], strictly disjoint: I_live \cap I_card = {}
 //       * eta finite in [0.0, 2.0]; beta_topk finite and bounded
 //       * K_card == 0 guarantees bit-exact zero-delta bypass
-//     NOTE: `nemochonk_deltaseam_mcard.hpp` currently defines
-//     `kMaxMcardQuota = 512` and `clamp_eta` to `[0.0, 1.0]`. This service
-//     exposes both the Defect-D6 service plan (up to 768, eta in [0, 2]) and
-//     `block7a_512_compatible` / `block7a_mount_plan` so GPU wiring can audit
-//     whether bumping those two constexprs in Block 7A is required.
+//     NOTE: `nemochonk_deltaseam_mcard.hpp` now supports
+//     `kMaxMcardQuota = 768` and `clamp_eta` in `[0.0, 2.0]`.
+//     `block7a_512_compatible` / `block7a_mount_plan_512` remain explicit
+//     legacy `512` compatibility telemetry fields.
 // ============================================================================
 
 #include "json.hpp"
@@ -1237,7 +1236,7 @@ public:
 
         // Validate optional live_slot_ids & anchor_slot_ids for Defect-D6 disjointness.
         std::vector<int32_t> live_slots;
-        if (!parse_slot_id_array(req, "live_slot_ids", 8192u, live_slots, err)) {
+        if (!parse_slot_id_array(req, "live_slot_ids", static_cast<size_t>(kServiceMaxLiveTopK), live_slots, err)) {
             return error_resp(400, "invalid_live_slot_ids", err);
         }
         std::vector<int32_t> anchor_slots;
@@ -1291,7 +1290,15 @@ public:
         if (raw_taint < kTaintUserTyped || raw_taint > kTaintWeb) {
             return error_resp(400, "invalid_blob_taint", "blob_taint must be in [0, 4]");
         }
-        int card_taint = has_taint ? static_cast<int>(raw_taint) : (corpus_doc_id.empty() ? kTaintUserTyped : kTaintAttachment);
+        if (!corpus_doc_id.empty() && has_taint && raw_taint < kTaintAttachment) {
+            return error_resp(400, "invalid_blob_taint", "corpus_doc_id requires blob_taint >= 3");
+        }
+        int card_taint = has_taint
+            ? static_cast<int>(raw_taint)
+            : (corpus_doc_id.empty() ? kTaintUserTyped : kTaintAttachment);
+        if (!corpus_doc_id.empty()) {
+            card_taint = std::max(card_taint, kTaintAttachment);
+        }
 
         uint64_t orig_tokens_u64 = 0;
         bool has_orig_tok = false;
@@ -1383,6 +1390,13 @@ public:
             }
 
             // Monotonic taint lattice propagation from sha256 / corpus_doc_id.
+            if (!card.corpus_doc_id.empty()) {
+                card.blob_taint = std::max(card.blob_taint, kTaintAttachment);
+                auto dt_it = sess->doc_bindings.find(card.corpus_doc_id);
+                if (dt_it != sess->doc_bindings.end()) {
+                    card.blob_taint = std::max(card.blob_taint, dt_it->second.taint);
+                }
+            }
             if (!card.sha256.empty()) {
                 auto bt_it = blob_taint_by_sha256_.find(card.sha256);
                 if (bt_it != blob_taint_by_sha256_.end()) {
@@ -1390,12 +1404,6 @@ public:
                 }
                 if (card.blob_taint > 0 || has_taint) {
                     blob_taint_by_sha256_[card.sha256] = card.blob_taint;
-                }
-            }
-            if (!card.corpus_doc_id.empty()) {
-                auto dt_it = sess->doc_bindings.find(card.corpus_doc_id);
-                if (dt_it != sess->doc_bindings.end()) {
-                    card.blob_taint = std::max(card.blob_taint, dt_it->second.taint);
                 }
             }
             sess->taint = std::max(sess->taint, card.blob_taint);

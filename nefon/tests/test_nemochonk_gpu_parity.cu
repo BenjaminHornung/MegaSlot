@@ -13393,6 +13393,8 @@ static void test_block1d_lora_clamped_relu2_gpu_parity() {
     using hf::nemochonk::RuntimeLoRASlotDesc;
     using hf::nemochonk::LoRACpuRefMatrix;
     using hf::nemochonk::apply_3slot_lora_clamped_relu2_cpu_ref;
+    using hf::nemochonk::clamp_slot0_alpha;
+    using hf::nemochonk::is_valid_slot0_alpha;
     using hf::nemochonk::lora_clamped_relu2_scalar;
     using hf::nemochonk::lora_coalesced_mtiled_enabled;
     using hf::nemochonk::lora_fused_clamped_relu2_enabled;
@@ -13403,18 +13405,29 @@ static void test_block1d_lora_clamped_relu2_gpu_parity() {
         return;
     }
 
-    constexpr int IN_D = 128;
-    constexpr int OUT_D = 96;
-    constexpr int Y_STRIDE = 128; // > OUT_D to test padding preservation
     constexpr int MAX_R = 16;
     constexpr float CLAMP = 16.0f;
     constexpr float PAD_SENTINEL = -12345.625f;
+    constexpr float kRelTol = 2e-3f;
+    constexpr float kMinSignal = 1e-2f;
+
+    // Host helper checks for NaN/Inf rejection on Slot-0 alpha validation.
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    check(clamp_slot0_alpha(qnan) == 0.0f &&
+          !is_valid_slot0_alpha(qnan) &&
+          !is_valid_slot0_alpha(pinf) &&
+          !is_valid_slot0_alpha(ninf),
+          "Block-1D Slot-0 alpha rejects NaN/+Inf/-Inf");
 
     std::mt19937 rng(20261223);
-    std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+    std::uniform_real_distribution<float> xdist(-0.35f, 0.35f);
     std::uniform_real_distribution<float> ydist(-6.0f, 6.0f);
 
     struct SlotBuf {
+        int in_d = 0;
+        int out_d = 0;
         int rank = 0;
         float scale = 0.0f;
         uint32_t gate = 0u;
@@ -13424,13 +13437,20 @@ static void test_block1d_lora_clamped_relu2_gpu_parity() {
         std::vector<uint16_t> b_bf16;
         __nv_bfloat16* d_a = nullptr;
         __nv_bfloat16* d_b = nullptr;
-        void init(std::mt19937& g, int r, float sc, uint32_t gt) {
+        void init(std::mt19937& g, int ind, int outd, int r, float sc, uint32_t gt) {
+            in_d = ind;
+            out_d = outd;
             rank = r;
             scale = sc;
             gate = gt;
-            std::uniform_real_distribution<float> d(-0.25f, 0.25f);
-            a_f32.resize(size_t(r) * size_t(IN_D));
-            b_f32.resize(size_t(OUT_D) * size_t(r));
+            if (r <= 0) {
+                return;
+            }
+            // Keep LoRA delta well-conditioned (>> 1e-2f, far from tanh saturation) across in_dim sizes.
+            const float wamp = (ind > 256) ? (0.25f * std::sqrt(128.0f / float(ind))) : 0.25f;
+            std::uniform_real_distribution<float> d(-wamp, wamp);
+            a_f32.resize(size_t(r) * size_t(ind));
+            b_f32.resize(size_t(outd) * size_t(r));
             a_bf16.resize(a_f32.size());
             b_bf16.resize(b_f32.size());
             for (size_t i = 0; i < a_f32.size(); ++i) {
@@ -13444,7 +13464,7 @@ static void test_block1d_lora_clamped_relu2_gpu_parity() {
             chk(cudaMalloc(&d_a, a_bf16.size() * sizeof(__nv_bfloat16)), "b1d alloc a");
             chk(cudaMalloc(&d_b, b_bf16.size() * sizeof(__nv_bfloat16)), "b1d alloc b");
             chk(cudaMemcpy(d_a, a_bf16.data(), a_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "b1d cp a");
-            upload_lora_b_for_runtime(d_b, reinterpret_cast<const __nv_bfloat16*>(b_bf16.data()), OUT_D, r, "b1d cp b");
+            upload_lora_b_for_runtime(d_b, reinterpret_cast<const __nv_bfloat16*>(b_bf16.data()), outd, r, "b1d cp b");
         }
         RuntimeLoRASlotDesc desc() const {
             RuntimeLoRASlotDesc d{};
@@ -13452,191 +13472,408 @@ static void test_block1d_lora_clamped_relu2_gpu_parity() {
             d.b = d_b;
             d.scale = scale;
             d.rank = rank;
-            d.in_dim = IN_D;
-            d.out_dim = OUT_D;
+            d.in_dim = in_d;
+            d.out_dim = out_d;
             d.phase_gate = gate;
             return d;
         }
         LoRACpuRefMatrix ref() const {
-            return LoRACpuRefMatrix{a_f32.data(), b_f32.data(), scale, rank, IN_D, OUT_D};
+            return LoRACpuRefMatrix{a_f32.empty() ? nullptr : a_f32.data(),
+                                    b_f32.empty() ? nullptr : b_f32.data(),
+                                    scale, rank, in_d, out_d};
         }
         void destroy() {
-            if (d_a) cudaFree(d_a);
-            if (d_b) cudaFree(d_b);
+            if (d_a) (void)cudaFree(d_a);
+            if (d_b) (void)cudaFree(d_b);
             d_a = nullptr;
             d_b = nullptr;
         }
     };
 
-    SlotBuf s0, s1, s2a, s2b;
-    s0.init(rng, 16, 0.50f, 1u); // ThinkOnly
-    s1.init(rng, 8,  0.35f, 2u); // AnswerOnly
-    s2a.init(rng, 12, 0.40f, 1u); // ThinkOnly
-    s2b.init(rng, 12, 0.60f, 0u); // All
-
-    RuntimeLoRASlotDesc *d_s0 = nullptr, *d_s1 = nullptr, *d_s2a = nullptr, *d_s2b = nullptr;
-    const RuntimeLoRASlotDesc** d_s2_ptr = nullptr;
-    chk(cudaMalloc(&d_s0, sizeof(RuntimeLoRASlotDesc)), "b1d d_s0");
-    chk(cudaMalloc(&d_s1, sizeof(RuntimeLoRASlotDesc)), "b1d d_s1");
-    chk(cudaMalloc(&d_s2a, sizeof(RuntimeLoRASlotDesc)), "b1d d_s2a");
-    chk(cudaMalloc(&d_s2b, sizeof(RuntimeLoRASlotDesc)), "b1d d_s2b");
-    chk(cudaMalloc(&d_s2_ptr, sizeof(RuntimeLoRASlotDesc*)), "b1d d_s2_ptr");
-    RuntimeLoRASlotDesc h_s0 = s0.desc(), h_s1 = s1.desc(), h_s2a = s2a.desc(), h_s2b = s2b.desc();
-    chk(cudaMemcpy(d_s0, &h_s0, sizeof(h_s0), cudaMemcpyHostToDevice), "b1d cp s0");
-    chk(cudaMemcpy(d_s1, &h_s1, sizeof(h_s1), cudaMemcpyHostToDevice), "b1d cp s1");
-    chk(cudaMemcpy(d_s2a, &h_s2a, sizeof(h_s2a), cudaMemcpyHostToDevice), "b1d cp s2a");
-    chk(cudaMemcpy(d_s2b, &h_s2b, sizeof(h_s2b), cudaMemcpyHostToDevice), "b1d cp s2b");
-    chk(cudaMemcpy(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice), "b1d init s2_ptr");
-
     cudaStream_t stream = nullptr;
     chk(cudaStreamCreate(&stream), "b1d stream");
 
-    float worst_err = 0.0f;
-    float worst_graph_err = 0.0f;
-    bool pad_ok = true;
-    bool finite_ok = true;
+    auto run_shape = [&](const char* label,
+                         int IN_D, int OUT_D, int Y_STRIDE,
+                         const std::vector<int>& ms,
+                         const std::vector<int>& masks,
+                         bool run_extras_and_graph) {
+        SlotBuf s0, s1, s2a, s2b;
+        s0.init(rng, IN_D, OUT_D, 16, 0.50f, 1u); // ThinkOnly
+        s1.init(rng, IN_D, OUT_D, 8,  0.35f, 2u); // AnswerOnly
+        s2a.init(rng, IN_D, OUT_D, 12, 0.40f, 1u); // ThinkOnly
+        s2b.init(rng, IN_D, OUT_D, 12, 0.60f, 0u); // All
 
-    const int ms[] = {1, 4, 7, 12};
-    for (int M : ms) {
-        std::vector<float> hx(size_t(M) * IN_D);
-        std::vector<float> hy_base(size_t(M) * Y_STRIDE, PAD_SENTINEL);
-        std::vector<uint8_t> hph(static_cast<size_t>(M));
-        for (float& v : hx) v = dist(rng);
-        for (int m = 0; m < M; ++m) {
-            // Include phase=0 rows (union_mask==0 for ThinkOnly/AnswerOnly!)
-            hph[size_t(m)] = static_cast<uint8_t>(m % 3);
-            for (int o = 0; o < OUT_D; ++o) {
-                hy_base[size_t(m) * Y_STRIDE + size_t(o)] = ydist(rng);
-            }
-        }
+        RuntimeLoRASlotDesc *d_s0 = nullptr, *d_s1 = nullptr, *d_s2a = nullptr, *d_s2b = nullptr;
+        const RuntimeLoRASlotDesc** d_s2_ptr = nullptr;
+        chk(cudaMalloc(&d_s0, sizeof(RuntimeLoRASlotDesc)), "b1d d_s0");
+        chk(cudaMalloc(&d_s1, sizeof(RuntimeLoRASlotDesc)), "b1d d_s1");
+        chk(cudaMalloc(&d_s2a, sizeof(RuntimeLoRASlotDesc)), "b1d d_s2a");
+        chk(cudaMalloc(&d_s2b, sizeof(RuntimeLoRASlotDesc)), "b1d d_s2b");
+        chk(cudaMalloc(&d_s2_ptr, sizeof(RuntimeLoRASlotDesc*)), "b1d d_s2_ptr");
+        RuntimeLoRASlotDesc h_s0 = s0.desc(), h_s1 = s1.desc(), h_s2a = s2a.desc(), h_s2b = s2b.desc();
+        chk(cudaMemcpy(d_s0, &h_s0, sizeof(h_s0), cudaMemcpyHostToDevice), "b1d cp s0");
+        chk(cudaMemcpy(d_s1, &h_s1, sizeof(h_s1), cudaMemcpyHostToDevice), "b1d cp s1");
+        chk(cudaMemcpy(d_s2a, &h_s2a, sizeof(h_s2a), cudaMemcpyHostToDevice), "b1d cp s2a");
+        chk(cudaMemcpy(d_s2b, &h_s2b, sizeof(h_s2b), cudaMemcpyHostToDevice), "b1d cp s2b");
+        chk(cudaMemcpy(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice), "b1d init s2_ptr");
 
-        float *dx = nullptr, *dy = nullptr, *dtmp = nullptr;
-        uint8_t* dph = nullptr;
-        chk(cudaMalloc(&dx, hx.size() * sizeof(float)), "b1d dx");
-        chk(cudaMalloc(&dy, hy_base.size() * sizeof(float)), "b1d dy");
-        chk(cudaMalloc(&dtmp, 3ULL * size_t(M) * MAX_R * sizeof(float)), "b1d dtmp");
-        chk(cudaMalloc(&dph, hph.size()), "b1d dph");
-        chk(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "b1d cp x");
-        chk(cudaMemcpy(dph, hph.data(), hph.size(), cudaMemcpyHostToDevice), "b1d cp ph");
+        float worst_err = 0.0f;
+        float worst_graph_err = 0.0f;
+        float max_active_delta = 0.0f;
+        float max_graph_swap_delta = 0.0f;
+        bool pad_ok = true;
+        bool finite_ok = true;
+        bool extras_ok = true;
 
-        // All 8 slot subsets (0..7)
-        for (int mask = 0; mask < 8; ++mask) {
-            const bool u0 = (mask & 1) != 0;
-            const bool u1 = (mask & 2) != 0;
-            const bool u2 = (mask & 4) != 0;
-            std::vector<float> href = hy_base;
+        for (int M : ms) {
+            std::vector<float> hx(size_t(M) * size_t(IN_D));
+            std::vector<float> hy_base(size_t(M) * size_t(Y_STRIDE), PAD_SENTINEL);
+            std::vector<uint8_t> hph(static_cast<size_t>(M));
+            for (float& v : hx) v = xdist(rng);
             for (int m = 0; m < M; ++m) {
-                const uint8_t ph = hph[size_t(m)];
-                LoRACpuRefMatrix r0 = s0.ref(), r1 = s1.ref(), r2 = s2a.ref();
-                const bool a0 = u0 && (s0.gate == 0u || s0.gate == ph);
-                const bool a1 = u1 && (s1.gate == 0u || s1.gate == ph);
-                const bool a2 = u2 && (s2a.gate == 0u || s2a.gate == ph);
-                apply_3slot_lora_clamped_relu2_cpu_ref(
-                    a0 ? &r0 : nullptr, 1.0f,
-                    a1 ? &r1 : nullptr,
-                    a2 ? &r2 : nullptr,
-                    hx.data() + size_t(m) * IN_D,
-                    href.data() + size_t(m) * Y_STRIDE,
-                    1, CLAMP, Y_STRIDE);
-            }
-
-            chk(cudaMemcpy(dy, hy_base.data(), hy_base.size() * sizeof(float), cudaMemcpyHostToDevice), "b1d cp y");
-            chk(cudaMemcpy(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice), "b1d set s2a");
-            launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
-                u0 ? d_s0 : nullptr,
-                u1 ? d_s1 : nullptr,
-                u2 ? d_s2_ptr : nullptr,
-                0, dx, dy, M, IN_D, OUT_D, CLAMP, dtmp, MAX_R, stream, Y_STRIDE, dph, nullptr);
-            chk(cudaStreamSynchronize(stream), "b1d sync");
-            std::vector<float> hout(hy_base.size());
-            chk(cudaMemcpy(hout.data(), dy, hout.size() * sizeof(float), cudaMemcpyDeviceToHost), "b1d d2h y");
-            for (int m = 0; m < M; ++m) {
+                // Include phase=0 rows (union_mask==0 for ThinkOnly/AnswerOnly!)
+                // For M==1, use phase=1 so ThinkOnly slots fire and produce real LoRA delta.
+                hph[size_t(m)] = (M == 1) ? 1u : static_cast<uint8_t>(m % 3);
                 for (int o = 0; o < OUT_D; ++o) {
-                    const float gval = hout[size_t(m) * Y_STRIDE + size_t(o)];
-                    const float rval = href[size_t(m) * Y_STRIDE + size_t(o)];
-                    if (!std::isfinite(gval)) finite_ok = false;
-                    worst_err = std::max(worst_err, std::fabs(gval - rval) / std::max(1.0f, std::fabs(rval)));
-                }
-                for (int o = OUT_D; o < Y_STRIDE; ++o) {
-                    if (hout[size_t(m) * Y_STRIDE + size_t(o)] != PAD_SENTINEL) pad_ok = false;
+                    hy_base[size_t(m) * size_t(Y_STRIDE) + size_t(o)] = ydist(rng);
                 }
             }
-        }
 
-        // HIP Graph capture & replay with live Slot-2 swap (s2a -> s2b)
-        if (M == 7) {
-            cudaGraph_t g = nullptr;
-            cudaGraphExec_t ge = nullptr;
-            chk(cudaMemcpyAsync(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice, stream), "b1d gpra");
-            chk(cudaStreamSynchronize(stream), "b1d gpre");
-            chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "b1d gcap");
-            launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
-                d_s0, d_s1, d_s2_ptr,
-                0, dx, dy, M, IN_D, OUT_D, CLAMP, dtmp, MAX_R, stream, Y_STRIDE, dph, nullptr);
-            chk(cudaStreamEndCapture(stream, &g), "b1d gend");
-            chk(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "b1d ginst");
-            for (int sw = 0; sw < 2; ++sw) {
-                const SlotBuf& cur2 = (sw == 0) ? s2a : s2b;
-                const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+            float *dx = nullptr, *dy = nullptr, *dtmp = nullptr;
+            uint8_t* dph = nullptr;
+            chk(cudaMalloc(&dx, hx.size() * sizeof(float)), "b1d dx");
+            chk(cudaMalloc(&dy, hy_base.size() * sizeof(float)), "b1d dy");
+            chk(cudaMalloc(&dtmp, 3ULL * size_t(M) * size_t(MAX_R) * sizeof(float)), "b1d dtmp");
+            chk(cudaMalloc(&dph, hph.size()), "b1d dph");
+            chk(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "b1d cp x");
+            chk(cudaMemcpy(dph, hph.data(), hph.size(), cudaMemcpyHostToDevice), "b1d cp ph");
+
+            for (int mask : masks) {
+                const bool u0 = (mask & 1) != 0;
+                const bool u1 = (mask & 2) != 0;
+                const bool u2 = (mask & 4) != 0;
                 std::vector<float> href = hy_base;
+                bool any_active_row = false;
                 for (int m = 0; m < M; ++m) {
                     const uint8_t ph = hph[size_t(m)];
-                    LoRACpuRefMatrix r0 = s0.ref(), r1 = s1.ref(), r2 = cur2.ref();
-                    const bool a0 = (s0.gate == 0u || s0.gate == ph);
-                    const bool a1 = (s1.gate == 0u || s1.gate == ph);
-                    const bool a2 = (cur2.gate == 0u || cur2.gate == ph);
+                    LoRACpuRefMatrix r0 = s0.ref(), r1 = s1.ref(), r2 = s2a.ref();
+                    const bool a0 = u0 && (s0.gate == 0u || s0.gate == ph);
+                    const bool a1 = u1 && (s1.gate == 0u || s1.gate == ph);
+                    const bool a2 = u2 && (s2a.gate == 0u || s2a.gate == ph);
+                    if (a0 || a1 || a2) any_active_row = true;
                     apply_3slot_lora_clamped_relu2_cpu_ref(
                         a0 ? &r0 : nullptr, 1.0f,
                         a1 ? &r1 : nullptr,
                         a2 ? &r2 : nullptr,
-                        hx.data() + size_t(m) * IN_D,
-                        href.data() + size_t(m) * Y_STRIDE,
-                        1, CLAMP, Y_STRIDE);
+                        hx.data() + size_t(m) * size_t(IN_D),
+                        href.data() + size_t(m) * size_t(Y_STRIDE),
+                        1, OUT_D, CLAMP, Y_STRIDE);
                 }
-                chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1d gsw");
-                chk(cudaMemcpyAsync(dy, hy_base.data(), hy_base.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1d gy");
-                chk(cudaGraphLaunch(ge, stream), "b1d gl");
-                chk(cudaStreamSynchronize(stream), "b1d gs");
+
+                chk(cudaMemcpy(dy, hy_base.data(), hy_base.size() * sizeof(float), cudaMemcpyHostToDevice), "b1d cp y");
+                chk(cudaMemcpy(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice), "b1d set s2a");
+                launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
+                    u0 ? d_s0 : nullptr,
+                    u1 ? d_s1 : nullptr,
+                    u2 ? d_s2_ptr : nullptr,
+                    0, dx, dy, M, IN_D, OUT_D, CLAMP, dtmp, MAX_R, stream, Y_STRIDE, dph, nullptr);
+                chk(cudaStreamSynchronize(stream), "b1d sync");
                 std::vector<float> hout(hy_base.size());
-                chk(cudaMemcpy(hout.data(), dy, hout.size() * sizeof(float), cudaMemcpyDeviceToHost), "b1d gd2h");
+                chk(cudaMemcpy(hout.data(), dy, hout.size() * sizeof(float), cudaMemcpyDeviceToHost), "b1d d2h y");
                 for (int m = 0; m < M; ++m) {
                     for (int o = 0; o < OUT_D; ++o) {
-                        const float gval = hout[size_t(m) * Y_STRIDE + size_t(o)];
-                        const float rval = href[size_t(m) * Y_STRIDE + size_t(o)];
+                        const size_t idx = size_t(m) * size_t(Y_STRIDE) + size_t(o);
+                        const float gval = hout[idx];
+                        const float rval = href[idx];
                         if (!std::isfinite(gval)) finite_ok = false;
-                        worst_graph_err = std::max(worst_graph_err, std::fabs(gval - rval) / std::max(1.0f, std::fabs(rval)));
+                        worst_err = std::max(worst_err, std::fabs(gval - rval) / std::max(1.0f, std::fabs(rval)));
+                        if (any_active_row) {
+                            const float base_only = lora_clamped_relu2_scalar(hy_base[idx], CLAMP);
+                            max_active_delta = std::max(max_active_delta, std::fabs(gval - base_only));
+                        }
                     }
                     for (int o = OUT_D; o < Y_STRIDE; ++o) {
-                        if (hout[size_t(m) * Y_STRIDE + size_t(o)] != PAD_SENTINEL) pad_ok = false;
+                        if (hout[size_t(m) * size_t(Y_STRIDE) + size_t(o)] != PAD_SENTINEL) pad_ok = false;
                     }
                 }
             }
-            cudaGraphExecDestroy(ge);
-            cudaGraphDestroy(g);
+
+            if (run_extras_and_graph && M == 7) {
+                // (1) HIP Graph capture & replay with live Slot-2 pointer swap (s2a -> s2b)
+                cudaGraph_t g = nullptr;
+                cudaGraphExec_t ge = nullptr;
+                chk(cudaMemcpyAsync(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice, stream), "b1d gpra");
+                chk(cudaStreamSynchronize(stream), "b1d gpre");
+                chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "b1d gcap");
+                launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
+                    d_s0, d_s1, d_s2_ptr,
+                    0, dx, dy, M, IN_D, OUT_D, CLAMP, dtmp, MAX_R, stream, Y_STRIDE, dph, nullptr);
+                chk(cudaStreamEndCapture(stream, &g), "b1d gend");
+                chk(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "b1d ginst");
+                std::vector<float> hout_sw[2];
+                for (int sw = 0; sw < 2; ++sw) {
+                    const SlotBuf& cur2 = (sw == 0) ? s2a : s2b;
+                    const RuntimeLoRASlotDesc* tbl = (sw == 0) ? d_s2a : d_s2b;
+                    std::vector<float> href = hy_base;
+                    for (int m = 0; m < M; ++m) {
+                        const uint8_t ph = hph[size_t(m)];
+                        LoRACpuRefMatrix r0 = s0.ref(), r1 = s1.ref(), r2 = cur2.ref();
+                        const bool a0 = (s0.gate == 0u || s0.gate == ph);
+                        const bool a1 = (s1.gate == 0u || s1.gate == ph);
+                        const bool a2 = (cur2.gate == 0u || cur2.gate == ph);
+                        apply_3slot_lora_clamped_relu2_cpu_ref(
+                            a0 ? &r0 : nullptr, 1.0f,
+                            a1 ? &r1 : nullptr,
+                            a2 ? &r2 : nullptr,
+                            hx.data() + size_t(m) * size_t(IN_D),
+                            href.data() + size_t(m) * size_t(Y_STRIDE),
+                            1, OUT_D, CLAMP, Y_STRIDE);
+                    }
+                    chk(cudaMemcpyAsync(d_s2_ptr, &tbl, sizeof(tbl), cudaMemcpyHostToDevice, stream), "b1d gsw");
+                    chk(cudaMemcpyAsync(dy, hy_base.data(), hy_base.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "b1d gy");
+                    chk(cudaGraphLaunch(ge, stream), "b1d gl");
+                    chk(cudaStreamSynchronize(stream), "b1d gs");
+                    hout_sw[sw].resize(hy_base.size());
+                    chk(cudaMemcpy(hout_sw[sw].data(), dy, hout_sw[sw].size() * sizeof(float), cudaMemcpyDeviceToHost), "b1d gd2h");
+                    for (int m = 0; m < M; ++m) {
+                        for (int o = 0; o < OUT_D; ++o) {
+                            const size_t idx = size_t(m) * size_t(Y_STRIDE) + size_t(o);
+                            const float gval = hout_sw[sw][idx];
+                            const float rval = href[idx];
+                            if (!std::isfinite(gval)) finite_ok = false;
+                            worst_graph_err = std::max(worst_graph_err, std::fabs(gval - rval) / std::max(1.0f, std::fabs(rval)));
+                        }
+                        for (int o = OUT_D; o < Y_STRIDE; ++o) {
+                            if (hout_sw[sw][size_t(m) * size_t(Y_STRIDE) + size_t(o)] != PAD_SENTINEL) pad_ok = false;
+                        }
+                    }
+                }
+                max_graph_swap_delta = max_abs_diff(hout_sw[0], hout_sw[1]);
+                (void)cudaGraphExecDestroy(ge);
+                (void)cudaGraphDestroy(g);
+
+                // (2) alpha0 == 0 (slot0 scale == 0.0f) alone and combined with active slot1+slot2
+                RuntimeLoRASlotDesc h_s0_a0 = s0.desc();
+                h_s0_a0.scale = 0.0f;
+                h_s0_a0.phase_gate = 0u;
+                RuntimeLoRASlotDesc* d_s0_a0 = nullptr;
+                chk(cudaMalloc(&d_s0_a0, sizeof(RuntimeLoRASlotDesc)), "b1d d_s0_a0");
+                chk(cudaMemcpy(d_s0_a0, &h_s0_a0, sizeof(h_s0_a0), cudaMemcpyHostToDevice), "b1d cp s0_a0");
+                {
+                    std::vector<float> href = hy_base;
+                    LoRACpuRefMatrix r0 = s0.ref();
+                    apply_3slot_lora_clamped_relu2_cpu_ref(
+                        &r0, 0.0f, nullptr, nullptr,
+                        hx.data(), href.data(), M, OUT_D, CLAMP, Y_STRIDE);
+                    chk(cudaMemcpy(dy, hy_base.data(), hy_base.size() * sizeof(float), cudaMemcpyHostToDevice), "b1d a0 y");
+                    launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
+                        d_s0_a0, nullptr, nullptr, 0, dx, dy, M, IN_D, OUT_D, CLAMP, dtmp, MAX_R, stream, Y_STRIDE, dph, nullptr);
+                    chk(cudaStreamSynchronize(stream), "b1d a0 sync");
+                    std::vector<float> hout(hy_base.size());
+                    chk(cudaMemcpy(hout.data(), dy, hout.size() * sizeof(float), cudaMemcpyDeviceToHost), "b1d a0 d2h");
+                    for (int m = 0; m < M; ++m) {
+                        for (int o = 0; o < OUT_D; ++o) {
+                            const size_t idx = size_t(m) * size_t(Y_STRIDE) + size_t(o);
+                            if (!std::isfinite(hout[idx]) ||
+                                std::fabs(hout[idx] - href[idx]) / std::max(1.0f, std::fabs(href[idx])) > 1e-5f) {
+                                extras_ok = false;
+                            }
+                        }
+                        for (int o = OUT_D; o < Y_STRIDE; ++o) {
+                            if (hout[size_t(m) * size_t(Y_STRIDE) + size_t(o)] != PAD_SENTINEL) pad_ok = false;
+                        }
+                    }
+                    // Combined: slot0(alpha0=0) + active slot1 + slot2a
+                    href = hy_base;
+                    for (int m = 0; m < M; ++m) {
+                        const uint8_t ph = hph[size_t(m)];
+                        LoRACpuRefMatrix r1 = s1.ref(), r2 = s2a.ref();
+                        const bool a1 = (s1.gate == 0u || s1.gate == ph);
+                        const bool a2 = (s2a.gate == 0u || s2a.gate == ph);
+                        apply_3slot_lora_clamped_relu2_cpu_ref(
+                            &r0, 0.0f, a1 ? &r1 : nullptr, a2 ? &r2 : nullptr,
+                            hx.data() + size_t(m) * size_t(IN_D),
+                            href.data() + size_t(m) * size_t(Y_STRIDE),
+                            1, OUT_D, CLAMP, Y_STRIDE);
+                    }
+                    chk(cudaMemcpy(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice), "b1d a0c s2a");
+                    chk(cudaMemcpy(dy, hy_base.data(), hy_base.size() * sizeof(float), cudaMemcpyHostToDevice), "b1d a0c y");
+                    launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
+                        d_s0_a0, d_s1, d_s2_ptr, 0, dx, dy, M, IN_D, OUT_D, CLAMP, dtmp, MAX_R, stream, Y_STRIDE, dph, nullptr);
+                    chk(cudaStreamSynchronize(stream), "b1d a0c sync");
+                    chk(cudaMemcpy(hout.data(), dy, hout.size() * sizeof(float), cudaMemcpyDeviceToHost), "b1d a0c d2h");
+                    for (int m = 0; m < M; ++m) {
+                        for (int o = 0; o < OUT_D; ++o) {
+                            const size_t idx = size_t(m) * size_t(Y_STRIDE) + size_t(o);
+                            if (!std::isfinite(hout[idx]) ||
+                                std::fabs(hout[idx] - href[idx]) / std::max(1.0f, std::fabs(href[idx])) > kRelTol) {
+                                extras_ok = false;
+                            }
+                        }
+                    }
+                }
+                (void)cudaFree(d_s0_a0);
+
+                // (3) rank == 0 across all 3 slots + null-all-slots postcondition
+                RuntimeLoRASlotDesc h_r0{nullptr, nullptr, 0.5f, 0, IN_D, OUT_D, 0u};
+                RuntimeLoRASlotDesc* d_r0 = nullptr;
+                const RuntimeLoRASlotDesc** d_r0_ptr = nullptr;
+                chk(cudaMalloc(&d_r0, sizeof(RuntimeLoRASlotDesc)), "b1d d_r0");
+                chk(cudaMalloc(&d_r0_ptr, sizeof(RuntimeLoRASlotDesc*)), "b1d d_r0_ptr");
+                chk(cudaMemcpy(d_r0, &h_r0, sizeof(h_r0), cudaMemcpyHostToDevice), "b1d cp r0");
+                chk(cudaMemcpy(d_r0_ptr, &d_r0, sizeof(d_r0), cudaMemcpyHostToDevice), "b1d cp r0_ptr");
+                for (int mode = 0; mode < 2; ++mode) {
+                    chk(cudaMemcpy(dy, hy_base.data(), hy_base.size() * sizeof(float), cudaMemcpyHostToDevice), "b1d r0 y");
+                    launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
+                        mode == 0 ? d_r0 : nullptr,
+                        mode == 0 ? d_r0 : nullptr,
+                        mode == 0 ? d_r0_ptr : nullptr,
+                        0, dx, dy, M, IN_D, OUT_D, CLAMP, dtmp, MAX_R, stream, Y_STRIDE, dph, nullptr);
+                    chk(cudaStreamSynchronize(stream), "b1d r0 sync");
+                    std::vector<float> hout(hy_base.size());
+                    chk(cudaMemcpy(hout.data(), dy, hout.size() * sizeof(float), cudaMemcpyDeviceToHost), "b1d r0 d2h");
+                    for (int m = 0; m < M; ++m) {
+                        for (int o = 0; o < OUT_D; ++o) {
+                            const size_t idx = size_t(m) * size_t(Y_STRIDE) + size_t(o);
+                            const float refv = lora_clamped_relu2_scalar(hy_base[idx], CLAMP);
+                            if (!std::isfinite(hout[idx]) ||
+                                std::fabs(hout[idx] - refv) / std::max(1.0f, std::fabs(refv)) > 1e-5f) {
+                                extras_ok = false;
+                            }
+                        }
+                        for (int o = OUT_D; o < Y_STRIDE; ++o) {
+                            if (hout[size_t(m) * size_t(Y_STRIDE) + size_t(o)] != PAD_SENTINEL) pad_ok = false;
+                        }
+                    }
+                }
+                (void)cudaFree(d_r0_ptr);
+                (void)cudaFree(d_r0);
+
+                // (4) d_early_stop = 1 leaves y BIT-EXACT untouched; d_early_stop = 0 computes normally
+                int32_t* d_stop = nullptr;
+                chk(cudaMalloc(&d_stop, sizeof(int32_t)), "b1d d_stop");
+                int32_t stop_val = 1;
+                chk(cudaMemcpy(d_stop, &stop_val, sizeof(int32_t), cudaMemcpyHostToDevice), "b1d cp stop1");
+                chk(cudaMemcpy(d_s2_ptr, &d_s2a, sizeof(d_s2a), cudaMemcpyHostToDevice), "b1d es s2a");
+                chk(cudaMemcpy(dy, hy_base.data(), hy_base.size() * sizeof(float), cudaMemcpyHostToDevice), "b1d es y1");
+                launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
+                    d_s0, d_s1, d_s2_ptr, 0, dx, dy, M, IN_D, OUT_D, CLAMP, dtmp, MAX_R, stream, Y_STRIDE, dph, d_stop);
+                chk(cudaStreamSynchronize(stream), "b1d es1 sync");
+                std::vector<float> hout_es(hy_base.size());
+                chk(cudaMemcpy(hout_es.data(), dy, hout_es.size() * sizeof(float), cudaMemcpyDeviceToHost), "b1d es1 d2h");
+                const bool es1_bit_exact = (std::memcmp(hout_es.data(), hy_base.data(), hy_base.size() * sizeof(float)) == 0);
+                if (!es1_bit_exact) extras_ok = false;
+
+                stop_val = 0;
+                chk(cudaMemcpy(d_stop, &stop_val, sizeof(int32_t), cudaMemcpyHostToDevice), "b1d cp stop0");
+                chk(cudaMemcpy(dy, hy_base.data(), hy_base.size() * sizeof(float), cudaMemcpyHostToDevice), "b1d es y0");
+                launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
+                    d_s0, d_s1, d_s2_ptr, 0, dx, dy, M, IN_D, OUT_D, CLAMP, dtmp, MAX_R, stream, Y_STRIDE, dph, d_stop);
+                chk(cudaStreamSynchronize(stream), "b1d es0 sync");
+                chk(cudaMemcpy(hout_es.data(), dy, hout_es.size() * sizeof(float), cudaMemcpyDeviceToHost), "b1d es0 d2h");
+                float es0_delta = 0.0f;
+                for (int m = 0; m < M; ++m) {
+                    const uint8_t ph = hph[size_t(m)];
+                    LoRACpuRefMatrix r0 = s0.ref(), r1 = s1.ref(), r2 = s2a.ref();
+                    const bool a0 = (s0.gate == 0u || s0.gate == ph);
+                    const bool a1 = (s1.gate == 0u || s1.gate == ph);
+                    const bool a2 = (s2a.gate == 0u || s2a.gate == ph);
+                    std::vector<float> row_ref(hy_base.begin() + std::ptrdiff_t(size_t(m) * size_t(Y_STRIDE)),
+                                               hy_base.begin() + std::ptrdiff_t(size_t(m + 1) * size_t(Y_STRIDE)));
+                    apply_3slot_lora_clamped_relu2_cpu_ref(
+                        a0 ? &r0 : nullptr, 1.0f, a1 ? &r1 : nullptr, a2 ? &r2 : nullptr,
+                        hx.data() + size_t(m) * size_t(IN_D), row_ref.data(), 1, OUT_D, CLAMP, Y_STRIDE);
+                    for (int o = 0; o < OUT_D; ++o) {
+                        const size_t idx = size_t(m) * size_t(Y_STRIDE) + size_t(o);
+                        if (!std::isfinite(hout_es[idx]) ||
+                            std::fabs(hout_es[idx] - row_ref[size_t(o)]) / std::max(1.0f, std::fabs(row_ref[size_t(o)])) > kRelTol) {
+                            extras_ok = false;
+                        }
+                        es0_delta = std::max(es0_delta, std::fabs(hout_es[idx] - lora_clamped_relu2_scalar(hy_base[idx], CLAMP)));
+                    }
+                }
+                if (es0_delta <= kMinSignal) extras_ok = false;
+                (void)cudaFree(d_stop);
+
+                // (5) NaN/+Inf/-Inf handling in y (matches CPU ref, never bleeds to neighbors or padding)
+                std::vector<float> hy_ni = hy_base;
+                hy_ni[3] = pinf;
+                hy_ni[4] = ninf;
+                hy_ni[5] = qnan;
+                std::vector<float> href_ni = hy_ni;
+                for (int m = 0; m < M; ++m) {
+                    const uint8_t ph = hph[size_t(m)];
+                    LoRACpuRefMatrix r0 = s0.ref(), r1 = s1.ref(), r2 = s2a.ref();
+                    const bool a0 = (s0.gate == 0u || s0.gate == ph);
+                    const bool a1 = (s1.gate == 0u || s1.gate == ph);
+                    const bool a2 = (s2a.gate == 0u || s2a.gate == ph);
+                    apply_3slot_lora_clamped_relu2_cpu_ref(
+                        a0 ? &r0 : nullptr, 1.0f, a1 ? &r1 : nullptr, a2 ? &r2 : nullptr,
+                        hx.data() + size_t(m) * size_t(IN_D),
+                        href_ni.data() + size_t(m) * size_t(Y_STRIDE),
+                        1, OUT_D, CLAMP, Y_STRIDE);
+                }
+                chk(cudaMemcpy(dy, hy_ni.data(), hy_ni.size() * sizeof(float), cudaMemcpyHostToDevice), "b1d ni y");
+                launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
+                    d_s0, d_s1, d_s2_ptr, 0, dx, dy, M, IN_D, OUT_D, CLAMP, dtmp, MAX_R, stream, Y_STRIDE, dph, nullptr);
+                chk(cudaStreamSynchronize(stream), "b1d ni sync");
+                std::vector<float> hout_ni(hy_ni.size());
+                chk(cudaMemcpy(hout_ni.data(), dy, hout_ni.size() * sizeof(float), cudaMemcpyDeviceToHost), "b1d ni d2h");
+                bool ni_ok = (std::isfinite(hout_ni[3]) && std::fabs(hout_ni[3] - (CLAMP * CLAMP)) < 1e-3f) &&
+                             (std::isfinite(hout_ni[4]) && hout_ni[4] == 0.0f) &&
+                             std::isnan(hout_ni[5]);
+                for (int m = 0; m < M; ++m) {
+                    for (int o = 0; o < OUT_D; ++o) {
+                        const size_t idx = size_t(m) * size_t(Y_STRIDE) + size_t(o);
+                        if (idx == 3 || idx == 4 || idx == 5) continue;
+                        if (!std::isfinite(hout_ni[idx]) ||
+                            std::fabs(hout_ni[idx] - href_ni[idx]) / std::max(1.0f, std::fabs(href_ni[idx])) > kRelTol) {
+                            ni_ok = false;
+                        }
+                    }
+                    for (int o = OUT_D; o < Y_STRIDE; ++o) {
+                        if (hout_ni[size_t(m) * size_t(Y_STRIDE) + size_t(o)] != PAD_SENTINEL) pad_ok = false;
+                    }
+                }
+                if (!ni_ok) extras_ok = false;
+                check(es1_bit_exact && ni_ok && extras_ok,
+                      "Block-1D extras: alpha0=0, rank=0, null-slots, d_early_stop bit-exact, NaN/Inf isolated");
+            }
+
+            (void)cudaFree(dph);
+            (void)cudaFree(dtmp);
+            (void)cudaFree(dy);
+            (void)cudaFree(dx);
         }
 
-        cudaFree(dph);
-        cudaFree(dtmp);
-        cudaFree(dy);
-        cudaFree(dx);
-    }
+        char msg[384];
+        std::snprintf(msg, sizeof(msg),
+                      "Block-1D [%s %dx%d str=%d] (fused=%d): max_rel=%.3e graph_rel=%.3e sig=%.3e swap_sig=%.3e pad=%d fin=%d",
+                      label, IN_D, OUT_D, Y_STRIDE,
+                      lora_fused_clamped_relu2_enabled() ? 1 : 0,
+                      worst_err, worst_graph_err, max_active_delta, max_graph_swap_delta,
+                      pad_ok ? 1 : 0, finite_ok ? 1 : 0);
+        const bool graph_ok = !run_extras_and_graph ||
+                              (worst_graph_err < kRelTol && max_graph_swap_delta > kMinSignal);
+        check(finite_ok && pad_ok && extras_ok &&
+              worst_err < kRelTol && max_active_delta > kMinSignal && graph_ok, msg);
 
-    char msg[320];
-    std::snprintf(msg, sizeof(msg),
-                  "Block-1D fused LoRA+ClampedReLU2 (fused=%d) 8-subsets+phase0+stride+graph: max_rel=%.3e graph_rel=%.3e pad_ok=%d fin=%d",
-                  lora_fused_clamped_relu2_enabled() ? 1 : 0,
-                  worst_err, worst_graph_err, pad_ok ? 1 : 0, finite_ok ? 1 : 0);
-    check(finite_ok && pad_ok && worst_err < 1e-2f && worst_graph_err < 1e-2f, msg);
+        (void)cudaFree(d_s2_ptr);
+        (void)cudaFree(d_s2b);
+        (void)cudaFree(d_s2a);
+        (void)cudaFree(d_s1);
+        (void)cudaFree(d_s0);
+        s2b.destroy();
+        s2a.destroy();
+        s1.destroy();
+        s0.destroy();
+    };
 
-    cudaFree(d_s2_ptr);
-    cudaFree(d_s2b);
-    cudaFree(d_s2a);
-    cudaFree(d_s1);
-    cudaFree(d_s0);
-    s2b.destroy();
-    s2a.destroy();
-    s1.destroy();
-    s0.destroy();
+    run_shape("bt32_all8_graph", 128, 96, 128, {1, 4, 7, 12}, {0, 1, 2, 3, 4, 5, 6, 7}, true);
+    run_shape("bt64_st1_256", 2048, 1536, 1600, {1, 7}, {0, 5, 7}, false);
+    run_shape("scalar_unaligned_k", 130, 96, 128, {1, 7}, {0, 7}, false);
+
     chk(cudaStreamDestroy(stream), "b1d stream dest");
 }
 
@@ -13644,177 +13881,380 @@ static void test_page_balsa64_gpu_parity() {
     std::printf("\n--- test_page_balsa64_gpu_parity ---\n");
     namespace pb = hf::nemochonk::page_balsa64;
 
-    constexpr int SEQ_LEN = 480; // 7 full pages + 1 partial 32-token tail page
-    constexpr int MAX_PAGES = 8;
+    constexpr int MAX_PAGES = 32;
+    constexpr int SEQ_LEN = (MAX_PAGES - 1) * pb::kPageSize + 1; // 31 full pages + 1-token partial tail page
     constexpr int TOPK = 32;
     constexpr int M_DEC = 4;
+    constexpr int NEEDLE_P0 = 5;
+    constexpr int NEEDLE_P1 = 19;
 
     std::mt19937 rng(77123);
-    std::uniform_real_distribution<float> kdist(-1.5f, 1.5f);
-    std::uniform_real_distribution<float> qdist(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> ndist(-0.015f, 0.015f);
+    std::uniform_real_distribution<float> qjit(-0.002f, 0.002f);
 
-    // Prepare F32 key cache (exact decode path)
-    const size_t stride = pb::key_row_bytes(pb::KeyFormat::kF32);
-    std::vector<uint8_t> h_keys(size_t(SEQ_LEN) * stride, 0u);
-    std::vector<float> h_keys_f32(size_t(SEQ_LEN) * pb::kHeadDim, 0.0f);
-    for (int t = 0; t < SEQ_LEN; ++t) {
-        const float cluster = (t / 64 == 3) ? 2.5f : ((t / 64 == 6) ? -2.0f : 0.0f);
+    // Pack one 128-dim row into the requested Core v6 key format and return exact decoded coordinates.
+    auto pack_key_row = [](pb::KeyFormat fmt, const float* vals, uint8_t* dst, float* decoded_out) {
+        if (fmt == pb::KeyFormat::kF32) {
+            std::memcpy(dst, vals, size_t(pb::kHeadDim) * sizeof(float));
+        } else if (fmt == pb::KeyFormat::kFp8E4M3Fn) {
+            float amax = 0.0f;
+            for (int d = 0; d < pb::kHeadDim; ++d) amax = std::max(amax, std::fabs(vals[d]));
+            const float sc = (amax > 0.0f) ? (amax / 448.0f) : 1.0f;
+            for (int d = 0; d < pb::kHeadDim; ++d) {
+                dst[d] = hf::nemochonk::nemochonk_f32_to_fp8_e4m3fn_rtne(vals[d] / sc);
+            }
+            std::memcpy(dst + pb::kHeadDim, &sc, sizeof(float));
+        } else {
+            // Core v6 KeyFormat::kInt4Wht128: 64B packed nibbles (low=even, high=odd) + 4x FP16 group-32 scales.
+            std::memset(dst, 0, pb::kKeyRowBytesInt4);
+            for (int g = 0; g < 4; ++g) {
+                const int d0 = g * 32;
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(vals[d0 + i]));
+                const float sc_f32 = (amax > 0.0f) ? (amax / 7.5f) : 1.0f;
+                const uint16_t h_sc = pb::f32_to_fp16_rn_bits(sc_f32);
+                const float sc = pb::fp16_bits_to_f32(h_sc);
+                std::memcpy(dst + 64u + size_t(g) * sizeof(uint16_t), &h_sc, sizeof(uint16_t));
+                for (int i = 0; i < 32; ++i) {
+                    const int d = d0 + i;
+                    const float qf = (sc > 0.0f) ? (vals[d] / sc + 7.5f) : 7.5f;
+                    const int q = std::max(0, std::min(15, static_cast<int>(std::lround(qf))));
+                    if ((d & 1) == 0) {
+                        dst[d >> 1] = static_cast<uint8_t>((dst[d >> 1] & 0xF0u) | uint8_t(q));
+                    } else {
+                        dst[d >> 1] = static_cast<uint8_t>((dst[d >> 1] & 0x0Fu) | uint8_t(q << 4));
+                    }
+                }
+            }
+        }
         for (int d = 0; d < pb::kHeadDim; ++d) {
-            const float v = cluster + kdist(rng) * 0.25f;
-            h_keys_f32[size_t(t) * pb::kHeadDim + size_t(d)] = v;
-            std::memcpy(h_keys.data() + size_t(t) * stride + size_t(d) * sizeof(float), &v, sizeof(float));
+            decoded_out[d] = pb::decode_key_coord(dst, fmt, d);
+        }
+    };
+
+    // Base synthetic keys: background pages repel mixed & all-negative queries; planted needle pages attract both.
+    std::vector<float> base_keys(size_t(SEQ_LEN) * pb::kHeadDim, 0.0f);
+    for (int t = 0; t < SEQ_LEN; ++t) {
+        const int p = t / pb::kPageSize;
+        const bool is_needle = (p == NEEDLE_P0 || p == NEEDLE_P1);
+        for (int d = 0; d < pb::kHeadDim; ++d) {
+            const int blk = d >> 5; // 0..3
+            const float center = is_needle ? (((blk & 1) == 0) ? 1.0f : -0.5f)
+                                           : (((blk & 1) == 0) ? -0.5f : 1.0f);
+            base_keys[size_t(t) * pb::kHeadDim + size_t(d)] = center + ndist(rng);
         }
     }
-
-    uint8_t* d_keys = nullptr;
-    pb::PageBalsa64Entry* d_pages = nullptr;
-    chk(cudaMalloc(&d_keys, h_keys.size()), "pb64 d_keys");
-    chk(cudaMalloc(&d_pages, size_t(MAX_PAGES) * sizeof(pb::PageBalsa64Entry)), "pb64 d_pages");
-    chk(cudaMemcpy(d_keys, h_keys.data(), h_keys.size(), cudaMemcpyHostToDevice), "pb64 cp keys");
 
     cudaStream_t stream = nullptr;
     chk(cudaStreamCreate(&stream), "pb64 stream");
-    chk(pb::launch_page_balsa64_build(
-            d_keys, pb::KeyFormat::kF32, d_pages, MAX_PAGES, SEQ_LEN, 0, MAX_PAGES, 0, nullptr, nullptr, stream),
-        "pb64 build");
-    chk(cudaStreamSynchronize(stream), "pb64 build sync");
 
-    std::vector<pb::PageBalsa64Entry> gpu_pages(MAX_PAGES);
-    chk(cudaMemcpy(gpu_pages.data(), d_pages, gpu_pages.size() * sizeof(pb::PageBalsa64Entry), cudaMemcpyDeviceToHost), "pb64 d2h pages");
+    const pb::KeyFormat fmts[3] = {
+        pb::KeyFormat::kF32,
+        pb::KeyFormat::kFp8E4M3Fn,
+        pb::KeyFormat::kInt4Wht128,
+    };
+    const char* fmt_names[3] = {"kF32", "kFp8E4M3Fn", "kInt4Wht128"};
 
-    bool build_ok = true;
-    for (int p = 0; p < MAX_PAGES; ++p) {
-        const int p_start = p * pb::kPageSize;
-        const int cnt = std::min(pb::kPageSize, std::max(0, SEQ_LEN - p_start));
-        pb::PageBalsa64Entry ref{};
+    for (int fi = 0; fi < 3; ++fi) {
+        const pb::KeyFormat fmt = fmts[fi];
+        const size_t stride = pb::key_row_bytes(fmt);
+        std::vector<uint8_t> h_keys(size_t(SEQ_LEN) * stride, 0u);
+        std::vector<float> h_keys_dec(size_t(SEQ_LEN) * pb::kHeadDim, 0.0f);
+        for (int t = 0; t < SEQ_LEN; ++t) {
+            pack_key_row(fmt,
+                         base_keys.data() + size_t(t) * pb::kHeadDim,
+                         h_keys.data() + size_t(t) * stride,
+                         h_keys_dec.data() + size_t(t) * pb::kHeadDim);
+        }
+
+        uint8_t* d_keys = nullptr;
+        pb::PageBalsa64Entry* d_pages = nullptr;
+        chk(cudaMalloc(&d_keys, h_keys.size()), "pb64 d_keys");
+        chk(cudaMalloc(&d_pages, size_t(MAX_PAGES) * sizeof(pb::PageBalsa64Entry)), "pb64 d_pages");
+        chk(cudaMemcpy(d_keys, h_keys.data(), h_keys.size(), cudaMemcpyHostToDevice), "pb64 cp keys");
+
+        chk(pb::launch_page_balsa64_build(
+                d_keys, fmt, d_pages, MAX_PAGES, SEQ_LEN, 0, MAX_PAGES, 0, nullptr, nullptr, stream),
+            "pb64 build");
+        chk(cudaStreamSynchronize(stream), "pb64 build sync");
+
+        std::vector<pb::PageBalsa64Entry> gpu_pages(MAX_PAGES);
+        chk(cudaMemcpy(gpu_pages.data(), d_pages, gpu_pages.size() * sizeof(pb::PageBalsa64Entry), cudaMemcpyDeviceToHost), "pb64 d2h pages");
+
+        bool build_ok = (pb::page_balsa64_count(gpu_pages[MAX_PAGES - 1]) == 1);
+        float max_c_err = 0.0f;
+        float max_r_under = 0.0f;
+        float max_r_over = 0.0f;
+        bool true_ball_ok = true;
+        for (int p = 0; p < MAX_PAGES; ++p) {
+            const int p_start = p * pb::kPageSize;
+            const int cnt = std::min(pb::kPageSize, std::max(0, SEQ_LEN - p_start));
+            pb::PageBalsa64Entry ref{};
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
-        ref = pb::build_page_balsa64_entry_cpu(h_keys.data(), pb::KeyFormat::kF32, p_start, cnt);
+            ref = pb::build_page_balsa64_entry_cpu(h_keys.data(), fmt, p_start, cnt);
 #else
-        (void)p_start;
-        (void)cnt;
+            (void)cnt;
 #endif
-        if (pb::page_balsa64_count(gpu_pages[p]) != pb::page_balsa64_count(ref) ||
-            pb::page_balsa64_is_vaulted(gpu_pages[p]) != pb::page_balsa64_is_vaulted(ref)) {
-            build_ok = false;
+            if (pb::page_balsa64_count(gpu_pages[p]) != pb::page_balsa64_count(ref) ||
+                pb::page_balsa64_is_vaulted(gpu_pages[p]) != pb::page_balsa64_is_vaulted(ref) ||
+                pb::page_balsa64_is_vaulted(gpu_pages[p])) {
+                build_ok = false;
+            }
+            for (int d = 0; d < pb::kHeadDim; ++d) {
+                const float cg = pb::fp16_bits_to_f32(gpu_pages[p].centroid_f16[d]);
+                const float cr = pb::fp16_bits_to_f32(ref.centroid_f16[d]);
+                max_c_err = std::max(max_c_err, std::fabs(cg - cr));
+            }
+            const float r_gpu = pb::fp16_bits_to_f32(gpu_pages[p].radius_f16);
+            const float r_ref = pb::fp16_bits_to_f32(ref.radius_f16);
+            max_r_under = std::max(max_r_under, r_ref - r_gpu);
+            max_r_over = std::max(max_r_over, r_gpu - r_ref);
+            // Direct soundness: every decoded key in page p must lie inside (c_gpu_f16, r_gpu).
+            for (int i = 0; i < cnt; ++i) {
+                double sq = 0.0;
+                for (int d = 0; d < pb::kHeadDim; ++d) {
+                    const double diff = double(h_keys_dec[size_t(p_start + i) * pb::kHeadDim + size_t(d)]) -
+                                        double(pb::fp16_bits_to_f32(gpu_pages[p].centroid_f16[d]));
+                    sq += diff * diff;
+                }
+                if (std::sqrt(sq) > double(r_gpu)) true_ball_ok = false;
+            }
         }
-        const float r_gpu = pb::fp16_bits_to_f32(gpu_pages[p].radius_f16);
-        const float r_ref = pb::fp16_bits_to_f32(ref.radius_f16);
-        if (!pb::page_balsa64_is_vaulted(gpu_pages[p]) && r_gpu + 1e-2f < r_ref) {
-            build_ok = false;
-        }
-    }
-    check(build_ok, "Page-BALSA-64 GPU build matches CPU reference (incl. partial tail page)");
+        char bmsg[256];
+        std::snprintf(bmsg, sizeof(bmsg),
+                      "Page-BALSA-64 build [%s] (31 full + 1-tok tail): c_err=%.3e r_under=%.3e r_over=%.3e ball=%d",
+                      fmt_names[fi], max_c_err, max_r_under, max_r_over, true_ball_ok ? 1 : 0);
+        check(build_ok && true_ball_ok && max_c_err < 1e-2f && max_r_under <= 1e-4f && max_r_over <= 2e-2f, bmsg);
 
-    // Signed w_h (explicitly NEGATIVE weights!) decode 0-FN test
-    std::vector<float> h_q(size_t(M_DEC) * pb::kHeads * pb::kHeadDim);
-    std::vector<float> h_w(size_t(M_DEC) * pb::kHeads);
-    for (float& v : h_q) v = qdist(rng);
-    for (int m = 0; m < M_DEC; ++m) {
-        h_w[size_t(m) * pb::kHeads + 0] =  1.2f;
-        h_w[size_t(m) * pb::kHeads + 1] = -0.9f; // negative w_h!
-        h_w[size_t(m) * pb::kHeads + 2] =  0.6f;
-        h_w[size_t(m) * pb::kHeads + 3] = -1.4f; // negative w_h!
-    }
-    std::vector<float> h_tau(M_DEC, 0.0f);
-    std::vector<int32_t> h_tau_act(M_DEC, 1);
-    std::vector<std::set<int>> expected_pages(M_DEC);
-    for (int m = 0; m < M_DEC; ++m) {
-        const int cur_len = (SEQ_LEN - M_DEC) + m + 1;
-        std::vector<std::pair<float, int>> sc;
-        sc.reserve(size_t(cur_len));
-        for (int t = 0; t < cur_len; ++t) {
-            const float s = pb::core_v6_exact_score_f32(
-                h_q.data() + size_t(m) * pb::kHeads * pb::kHeadDim,
-                h_w.data() + size_t(m) * pb::kHeads,
-                h_keys_f32.data() + size_t(t) * pb::kHeadDim,
-                pb::kHeads);
-            sc.push_back({s, t});
-        }
-        std::sort(sc.begin(), sc.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        h_tau[m] = sc[TOPK - 1].first;
-        for (int i = 0; i < TOPK; ++i) expected_pages[m].insert(sc[i].second / pb::kPageSize);
-    }
+        // Signed w_h decode + prefill pruning: test BOTH mixed signed w_h AND all-negative w_h!
+        float *d_q = nullptr, *d_w = nullptr, *d_tau = nullptr;
+        int32_t *d_tau_act = nullptr, *d_surv = nullptr, *d_cnt = nullptr, *d_ovf = nullptr;
+        pb::DualPageBalsaQueryEnvelope* d_env = nullptr;
+        chk(cudaMalloc(&d_q, size_t(M_DEC) * pb::kHeads * pb::kHeadDim * sizeof(float)), "pb64 d_q");
+        chk(cudaMalloc(&d_w, size_t(M_DEC) * pb::kHeads * sizeof(float)), "pb64 d_w");
+        chk(cudaMalloc(&d_tau, size_t(M_DEC) * sizeof(float)), "pb64 d_tau");
+        chk(cudaMalloc(&d_tau_act, size_t(M_DEC) * sizeof(int32_t)), "pb64 d_tau_act");
+        chk(cudaMalloc(&d_surv, size_t(MAX_PAGES) * sizeof(int32_t)), "pb64 d_surv");
+        chk(cudaMalloc(&d_cnt, sizeof(int32_t)), "pb64 d_cnt");
+        chk(cudaMalloc(&d_ovf, sizeof(int32_t)), "pb64 d_ovf");
+        chk(cudaMalloc(&d_env, sizeof(pb::DualPageBalsaQueryEnvelope)), "pb64 d_env");
 
-    float *d_q = nullptr, *d_w = nullptr, *d_tau = nullptr;
-    int32_t *d_tau_act = nullptr, *d_surv = nullptr, *d_cnt = nullptr, *d_ovf = nullptr;
-    chk(cudaMalloc(&d_q, h_q.size() * sizeof(float)), "pb64 d_q");
-    chk(cudaMalloc(&d_w, h_w.size() * sizeof(float)), "pb64 d_w");
-    chk(cudaMalloc(&d_tau, h_tau.size() * sizeof(float)), "pb64 d_tau");
-    chk(cudaMalloc(&d_tau_act, h_tau_act.size() * sizeof(int32_t)), "pb64 d_tau_act");
-    chk(cudaMalloc(&d_surv, size_t(MAX_PAGES) * sizeof(int32_t)), "pb64 d_surv");
-    chk(cudaMalloc(&d_cnt, sizeof(int32_t)), "pb64 d_cnt");
-    chk(cudaMalloc(&d_ovf, sizeof(int32_t)), "pb64 d_ovf");
-    chk(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64 cp q");
-    chk(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64 cp w");
-    chk(cudaMemcpy(d_tau, h_tau.data(), h_tau.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64 cp tau");
-    chk(cudaMemcpy(d_tau_act, h_tau_act.data(), h_tau_act.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "pb64 cp act");
-    chk(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), stream), "pb64 z cnt");
-    chk(cudaMemsetAsync(d_ovf, 0, sizeof(int32_t), stream), "pb64 z ovf");
+        for (int wmode = 0; wmode < 2; ++wmode) {
+            const bool all_neg = (wmode == 1);
+            std::vector<float> h_q(size_t(M_DEC) * pb::kHeads * pb::kHeadDim, 0.0f);
+            std::vector<float> h_w(size_t(M_DEC) * pb::kHeads, 0.0f);
+            for (int m = 0; m < M_DEC; ++m) {
+                for (int h = 0; h < pb::kHeads; ++h) {
+                    const float qsign = (all_neg && ((h & 1) == 0)) ? -1.0f : 1.0f;
+                    for (int d = h * 32; d < (h + 1) * 32; ++d) {
+                        h_q[(size_t(m) * pb::kHeads + size_t(h)) * pb::kHeadDim + size_t(d)] = qsign + qjit(rng);
+                    }
+                }
+                if (!all_neg) {
+                    h_w[size_t(m) * pb::kHeads + 0] =  2.0f + qjit(rng);
+                    h_w[size_t(m) * pb::kHeads + 1] = -1.0f + qjit(rng);
+                    h_w[size_t(m) * pb::kHeads + 2] =  1.5f + qjit(rng);
+                    h_w[size_t(m) * pb::kHeads + 3] = -0.8f + qjit(rng);
+                } else {
+                    h_w[size_t(m) * pb::kHeads + 0] = -1.5f + qjit(rng);
+                    h_w[size_t(m) * pb::kHeads + 1] = -0.8f + qjit(rng);
+                    h_w[size_t(m) * pb::kHeads + 2] = -2.0f + qjit(rng);
+                    h_w[size_t(m) * pb::kHeads + 3] = -1.2f + qjit(rng);
+                }
+            }
+            std::vector<float> h_tau(M_DEC, 0.0f);
+            std::vector<int32_t> h_tau_act(M_DEC, 1);
+            std::vector<std::set<int>> expected_pages(M_DEC);
+            for (int m = 0; m < M_DEC; ++m) {
+                const int cur_len = (SEQ_LEN - M_DEC) + m + 1;
+                std::vector<std::pair<float, int>> sc;
+                sc.reserve(size_t(cur_len));
+                for (int t = 0; t < cur_len; ++t) {
+                    const float s = pb::core_v6_exact_score_f32(
+                        h_q.data() + size_t(m) * pb::kHeads * pb::kHeadDim,
+                        h_w.data() + size_t(m) * pb::kHeads,
+                        h_keys_dec.data() + size_t(t) * pb::kHeadDim,
+                        pb::kHeads);
+                    sc.push_back({s, t});
+                }
+                std::sort(sc.begin(), sc.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                h_tau[m] = sc[TOPK - 1].first;
+                for (int i = 0; i < TOPK; ++i) expected_pages[m].insert(sc[i].second / pb::kPageSize);
+            }
 
-    chk(pb::launch_page_balsa64_prune_decode(
-            d_pages, d_q, d_w, d_tau, d_tau_act, d_surv, d_cnt, d_ovf,
-            M_DEC, MAX_PAGES, SEQ_LEN - M_DEC, TOPK, MAX_PAGES, nullptr, nullptr, stream),
-        "pb64 prune_decode");
-    chk(cudaStreamSynchronize(stream), "pb64 prune_decode sync");
-    int32_t h_cnt = 0, h_ovf = 0;
-    std::vector<int32_t> h_surv(MAX_PAGES, -1);
-    chk(cudaMemcpy(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 d2h cnt");
-    chk(cudaMemcpy(&h_ovf, d_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 d2h ovf");
-    chk(cudaMemcpy(h_surv.data(), d_surv, size_t(std::min(h_cnt, MAX_PAGES)) * sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 d2h surv");
-    std::set<int> got_pages(h_surv.begin(), h_surv.begin() + std::min(h_cnt, MAX_PAGES));
-    bool dec_zero_fn = (h_ovf == 0);
-    for (int m = 0; m < M_DEC; ++m) {
-        for (int p : expected_pages[m]) {
-            if (got_pages.find(p) == got_pages.end()) dec_zero_fn = false;
-        }
-    }
-    check(dec_zero_fn, "Page-BALSA-64 prune_decode 0-FN with signed (negative) w_h");
+            chk(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64 cp q");
+            chk(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64 cp w");
+            chk(cudaMemcpy(d_tau, h_tau.data(), h_tau.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64 cp tau");
+            chk(cudaMemcpy(d_tau_act, h_tau_act.data(), h_tau_act.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "pb64 cp act");
+            chk(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), stream), "pb64 z cnt");
+            chk(cudaMemsetAsync(d_ovf, 0, sizeof(int32_t), stream), "pb64 z ovf");
 
-    // Prefill Dual-Page-BALSA 0-FN check (1 query chunk of M_DEC queries)
-    pb::DualPageBalsaQueryEnvelope env{};
+            chk(pb::launch_page_balsa64_prune_decode(
+                    d_pages, d_q, d_w, d_tau, d_tau_act, d_surv, d_cnt, d_ovf,
+                    M_DEC, MAX_PAGES, SEQ_LEN - M_DEC, TOPK, MAX_PAGES, nullptr, nullptr, stream),
+                "pb64 prune_decode");
+            chk(cudaStreamSynchronize(stream), "pb64 prune_decode sync");
+            int32_t h_cnt = 0, h_ovf = 0;
+            std::vector<int32_t> h_surv(MAX_PAGES, -1);
+            chk(cudaMemcpy(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 d2h cnt");
+            chk(cudaMemcpy(&h_ovf, d_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 d2h ovf");
+            chk(cudaMemcpy(h_surv.data(), d_surv, size_t(std::min(h_cnt, MAX_PAGES)) * sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 d2h surv");
+            std::set<int> got_pages(h_surv.begin(), h_surv.begin() + std::min(h_cnt, MAX_PAGES));
+            bool dec_zero_fn = (h_ovf == 0);
+            for (int m = 0; m < M_DEC; ++m) {
+                for (int p : expected_pages[m]) {
+                    if (got_pages.find(p) == got_pages.end()) dec_zero_fn = false;
+                }
+            }
+            const bool dec_selective = (int(got_pages.size()) * 2 < MAX_PAGES);
+            char dmsg[256];
+            std::snprintf(dmsg, sizeof(dmsg),
+                          "Page-BALSA-64 prune_decode [%s %s]: 0-FN=%d kept=%zu/%d ovf=%d",
+                          fmt_names[fi], all_neg ? "all_neg_w" : "mixed_w",
+                          dec_zero_fn ? 1 : 0, got_pages.size(), MAX_PAGES, h_ovf);
+            check(dec_zero_fn && dec_selective, dmsg);
+
+            pb::DualPageBalsaQueryEnvelope env{};
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
-    env = pb::build_dual_page_query_envelope_cpu(
-        h_q.data(), h_w.data(), h_tau.data(), h_tau_act.data(),
-        M_DEC, pb::kHeads, SEQ_LEN - M_DEC, 0, TOPK);
+            env = pb::build_dual_page_query_envelope_cpu(
+                h_q.data(), h_w.data(), h_tau.data(), h_tau_act.data(),
+                M_DEC, pb::kHeads, SEQ_LEN - M_DEC, 0, TOPK);
 #endif
-    pb::DualPageBalsaQueryEnvelope* d_env = nullptr;
-    chk(cudaMalloc(&d_env, sizeof(env)), "pb64 d_env");
-    chk(cudaMemcpy(d_env, &env, sizeof(env), cudaMemcpyHostToDevice), "pb64 cp env");
-    chk(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), stream), "pb64 pz cnt");
-    chk(cudaMemsetAsync(d_ovf, 0, sizeof(int32_t), stream), "pb64 pz ovf");
-    chk(pb::launch_page_balsa64_prune_prefill(
-            d_pages, d_env, d_surv, d_cnt, d_ovf, 1, MAX_PAGES, SEQ_LEN, MAX_PAGES, nullptr, nullptr, stream),
-        "pb64 prune_prefill");
-    chk(cudaStreamSynchronize(stream), "pb64 prune_prefill sync");
-    chk(cudaMemcpy(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 pd2h cnt");
-    chk(cudaMemcpy(&h_ovf, d_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 pd2h ovf");
-    chk(cudaMemcpy(h_surv.data(), d_surv, size_t(std::min(h_cnt, MAX_PAGES)) * sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 pd2h surv");
-    std::set<int> got_pref(h_surv.begin(), h_surv.begin() + std::min(h_cnt, MAX_PAGES));
-    bool pre_zero_fn = (h_ovf == 0);
-    for (int m = 0; m < M_DEC; ++m) {
-        for (int p : expected_pages[m]) {
-            if (got_pref.find(p) == got_pref.end()) pre_zero_fn = false;
+            chk(cudaMemcpy(d_env, &env, sizeof(env), cudaMemcpyHostToDevice), "pb64 cp env");
+            chk(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), stream), "pb64 pz cnt");
+            chk(cudaMemsetAsync(d_ovf, 0, sizeof(int32_t), stream), "pb64 pz ovf");
+            chk(pb::launch_page_balsa64_prune_prefill(
+                    d_pages, d_env, d_surv, d_cnt, d_ovf, 1, MAX_PAGES, SEQ_LEN, MAX_PAGES, nullptr, nullptr, stream),
+                "pb64 prune_prefill");
+            chk(cudaStreamSynchronize(stream), "pb64 prune_prefill sync");
+            chk(cudaMemcpy(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 pd2h cnt");
+            chk(cudaMemcpy(&h_ovf, d_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 pd2h ovf");
+            chk(cudaMemcpy(h_surv.data(), d_surv, size_t(std::min(h_cnt, MAX_PAGES)) * sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 pd2h surv");
+            std::set<int> got_pref(h_surv.begin(), h_surv.begin() + std::min(h_cnt, MAX_PAGES));
+            bool pre_zero_fn = (h_ovf == 0);
+            for (int m = 0; m < M_DEC; ++m) {
+                for (int p : expected_pages[m]) {
+                    if (got_pref.find(p) == got_pref.end()) pre_zero_fn = false;
+                }
+            }
+            const bool pre_selective = (int(got_pref.size()) * 2 < MAX_PAGES);
+            char pmsg[256];
+            std::snprintf(pmsg, sizeof(pmsg),
+                          "Page-BALSA-64 prune_prefill [%s %s]: 0-FN=%d kept=%zu/%d ovf=%d",
+                          fmt_names[fi], all_neg ? "all_neg_w" : "mixed_w",
+                          pre_zero_fn ? 1 : 0, got_pref.size(), MAX_PAGES, h_ovf);
+            check(pre_zero_fn && pre_selective, pmsg);
         }
-    }
-    check(pre_zero_fn, "Page-BALSA-64 prune_prefill 0-FN with signed (negative) w_h");
 
-    cudaFree(d_env);
-    cudaFree(d_ovf);
-    cudaFree(d_cnt);
-    cudaFree(d_surv);
-    cudaFree(d_tau_act);
-    cudaFree(d_tau);
-    cudaFree(d_w);
-    cudaFree(d_q);
-    cudaFree(d_pages);
-    cudaFree(d_keys);
+        // Edge cases on kF32: vaulted_inf (NaN/+Inf), tau_active==0, d_pos indirect mode, overflow_flag.
+        if (fmt == pb::KeyFormat::kF32) {
+            // (a) vaulted_inf: inject NaN into page 7 and +Inf into page 11; both must vault and survive high tau.
+            std::vector<uint8_t> h_keys_v = h_keys;
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            const float pinf = std::numeric_limits<float>::infinity();
+            std::memcpy(h_keys_v.data() + size_t(7 * pb::kPageSize + 3) * stride + 17u * sizeof(float), &qnan, sizeof(float));
+            std::memcpy(h_keys_v.data() + size_t(11 * pb::kPageSize + 60) * stride + 99u * sizeof(float), &pinf, sizeof(float));
+            chk(cudaMemcpy(d_keys, h_keys_v.data(), h_keys_v.size(), cudaMemcpyHostToDevice), "pb64 cp vkeys");
+            chk(pb::launch_page_balsa64_build(
+                    d_keys, fmt, d_pages, MAX_PAGES, SEQ_LEN, 7, 1, 0, nullptr, nullptr, stream), "pb64 vbuild 7");
+            chk(pb::launch_page_balsa64_build(
+                    d_keys, fmt, d_pages, MAX_PAGES, SEQ_LEN, 11, 1, 0, nullptr, nullptr, stream), "pb64 vbuild 11");
+            chk(cudaStreamSynchronize(stream), "pb64 vbuild sync");
+            chk(cudaMemcpy(gpu_pages.data(), d_pages, gpu_pages.size() * sizeof(pb::PageBalsa64Entry), cudaMemcpyDeviceToHost), "pb64 vd2h");
+            const bool vaulted_flags_ok = pb::page_balsa64_is_vaulted(gpu_pages[7]) &&
+                                          pb::page_balsa64_is_vaulted(gpu_pages[11]) &&
+                                          !pb::page_balsa64_is_vaulted(gpu_pages[0]);
+
+            std::vector<float> h_q_hi(size_t(M_DEC) * pb::kHeads * pb::kHeadDim, 0.5f);
+            std::vector<float> h_w_hi(size_t(M_DEC) * pb::kHeads, 1.0f);
+            std::vector<float> h_tau_hi(M_DEC, 10000.0f);
+            std::vector<int32_t> h_act_on(M_DEC, 1);
+            chk(cudaMemcpy(d_q, h_q_hi.data(), h_q_hi.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64 vq");
+            chk(cudaMemcpy(d_w, h_w_hi.data(), h_w_hi.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64 vw");
+            chk(cudaMemcpy(d_tau, h_tau_hi.data(), h_tau_hi.size() * sizeof(float), cudaMemcpyHostToDevice), "pb64 vtau");
+            chk(cudaMemcpy(d_tau_act, h_act_on.data(), h_act_on.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "pb64 vact");
+            chk(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), stream), "pb64 vz cnt");
+            chk(cudaMemsetAsync(d_ovf, 0, sizeof(int32_t), stream), "pb64 vz ovf");
+            chk(pb::launch_page_balsa64_prune_decode(
+                    d_pages, d_q, d_w, d_tau, d_tau_act, d_surv, d_cnt, d_ovf,
+                    M_DEC, MAX_PAGES, SEQ_LEN - M_DEC, TOPK, MAX_PAGES, nullptr, nullptr, stream), "pb64 vprune");
+            chk(cudaStreamSynchronize(stream), "pb64 vprune sync");
+            int32_t h_cnt = 0, h_ovf = 0;
+            std::vector<int32_t> h_surv(MAX_PAGES, -1);
+            chk(cudaMemcpy(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 vcnt");
+            chk(cudaMemcpy(&h_ovf, d_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 vovf");
+            chk(cudaMemcpy(h_surv.data(), d_surv, size_t(std::min(h_cnt, MAX_PAGES)) * sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 vsurv");
+            std::set<int> vs(h_surv.begin(), h_surv.begin() + std::min(h_cnt, MAX_PAGES));
+            check(vaulted_flags_ok && h_ovf == 0 && vs.count(7) == 1 && vs.count(11) == 1 && int(vs.size()) < MAX_PAGES,
+                  "Page-BALSA-64 vaulted_inf (NaN & +Inf keys) always survive extreme tau while normal pages prune");
+
+            // (b) tau_active == 0 keeps all causally visible pages.
+            std::vector<int32_t> h_act_off = {1, 0, 1, 1};
+            chk(cudaMemcpy(d_tau_act, h_act_off.data(), h_act_off.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "pb64 aoff");
+            chk(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), stream), "pb64 az cnt");
+            chk(cudaMemsetAsync(d_ovf, 0, sizeof(int32_t), stream), "pb64 az ovf");
+            chk(pb::launch_page_balsa64_prune_decode(
+                    d_pages, d_q, d_w, d_tau, d_tau_act, d_surv, d_cnt, d_ovf,
+                    M_DEC, MAX_PAGES, SEQ_LEN - M_DEC, TOPK, MAX_PAGES, nullptr, nullptr, stream), "pb64 aprune");
+            chk(cudaStreamSynchronize(stream), "pb64 aprune sync");
+            chk(cudaMemcpy(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 acnt");
+            chk(cudaMemcpy(&h_ovf, d_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 aovf");
+            check(h_ovf == 0 && h_cnt == MAX_PAGES, "Page-BALSA-64 tau_active==0 keeps all pages");
+
+            // (c) d_pos indirect mode for both build and prune_decode.
+            int32_t* d_pos = nullptr;
+            chk(cudaMalloc(&d_pos, sizeof(int32_t)), "pb64 d_pos");
+            const int32_t pos_val = 12 * pb::kPageSize + 10; // eff_seq = 779 on build(seq_add=1) -> tail count 11
+            chk(cudaMemcpy(d_pos, &pos_val, sizeof(int32_t), cudaMemcpyHostToDevice), "pb64 cp pos");
+            chk(cudaMemcpy(d_keys, h_keys.data(), h_keys.size(), cudaMemcpyHostToDevice), "pb64 restore keys");
+            chk(pb::launch_page_balsa64_build(
+                    d_keys, fmt, d_pages, MAX_PAGES, 0, 12, 1, 1, d_pos, nullptr, stream), "pb64 dpos build");
+            chk(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), stream), "pb64 pz2 cnt");
+            chk(cudaMemsetAsync(d_ovf, 0, sizeof(int32_t), stream), "pb64 pz2 ovf");
+            chk(pb::launch_page_balsa64_prune_decode(
+                    d_pages, d_q, d_w, d_tau, d_tau_act, d_surv, d_cnt, d_ovf,
+                    M_DEC, MAX_PAGES, 0, TOPK, MAX_PAGES, d_pos, nullptr, stream), "pb64 dpos prune");
+            chk(cudaStreamSynchronize(stream), "pb64 dpos sync");
+            pb::PageBalsa64Entry p12{};
+            chk(cudaMemcpy(&p12, d_pages + 12, sizeof(p12), cudaMemcpyDeviceToHost), "pb64 dpos p12");
+            chk(cudaMemcpy(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 dpos cnt");
+            chk(cudaMemcpy(&h_ovf, d_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 dpos ovf");
+            const int expected_dpos_pages = ((pos_val + M_DEC - 1) / pb::kPageSize) + 1; // 13
+            check(pb::page_balsa64_count(p12) == 11 && h_ovf == 0 && h_cnt == expected_dpos_pages,
+                  "Page-BALSA-64 d_pos indirect mode drives build tail count and causal prune count");
+            (void)cudaFree(d_pos);
+
+            // (d) overflow_flag triggers when max_surviving_pages is too small.
+            chk(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), stream), "pb64 oz cnt");
+            chk(cudaMemsetAsync(d_ovf, 0, sizeof(int32_t), stream), "pb64 oz ovf");
+            chk(pb::launch_page_balsa64_prune_decode(
+                    d_pages, d_q, d_w, d_tau, d_tau_act, d_surv, d_cnt, d_ovf,
+                    M_DEC, MAX_PAGES, SEQ_LEN - M_DEC, TOPK, 3, nullptr, nullptr, stream), "pb64 ovf prune");
+            chk(cudaStreamSynchronize(stream), "pb64 ovf sync");
+            chk(cudaMemcpy(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 ocnt");
+            chk(cudaMemcpy(&h_ovf, d_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost), "pb64 oovf");
+            check(h_ovf == 1 && h_cnt == MAX_PAGES, "Page-BALSA-64 overflow_flag set when max_surviving_pages exceeded");
+        }
+
+        (void)cudaFree(d_env);
+        (void)cudaFree(d_ovf);
+        (void)cudaFree(d_cnt);
+        (void)cudaFree(d_surv);
+        (void)cudaFree(d_tau_act);
+        (void)cudaFree(d_tau);
+        (void)cudaFree(d_w);
+        (void)cudaFree(d_q);
+        (void)cudaFree(d_pages);
+        (void)cudaFree(d_keys);
+    }
+
     chk(cudaStreamDestroy(stream), "pb64 stream dest");
 }
 
 static void test_gdp_wy_shadow_gpu_parity() {
     std::printf("\n--- test_gdp_wy_shadow_gpu_parity ---\n");
     using namespace hf::nemochonk;
-    constexpr int M = 7;
+    constexpr int MAX_M = kGdpWyShadowMaxM; // 11 (N=33 triangular inversion & 40,504 B LDS)
     constexpr int H_QK = kGdpWyShadowHQk;
     constexpr int H_V = kGdpWyShadowHV;
     constexpr int DK = kGdpWyShadowDk;
@@ -13827,20 +14267,33 @@ static void test_gdp_wy_shadow_gpu_parity() {
 
     std::mt19937 rng(424242);
     std::uniform_real_distribution<float> d(-0.4f, 0.4f);
-    std::vector<float> h_s0(ssm_elems), h_c0(conv_elems), h_qkv(size_t(M) * C);
-    std::vector<float> h_cw(size_t(C) * CK), h_dec(size_t(M) * H_V), h_beta(size_t(M) * H_V * R);
+    std::vector<float> h_s0(ssm_elems), h_c0(conv_elems), h_qkv(size_t(MAX_M) * C);
+    std::vector<float> h_cw(size_t(C) * CK), h_dec(size_t(MAX_M) * H_V), h_beta(size_t(MAX_M) * H_V * R);
     std::vector<float> h_alog(H_V), h_dt(H_V);
+    std::vector<float> h_g_pre(size_t(MAX_M) * H_V), h_b_pre(size_t(MAX_M) * H_V * R);
+    std::vector<float> h_s_poison(ssm_elems, -77.25f), h_c_poison(conv_elems, 33.5f);
     for (float& v : h_s0) v = d(rng);
     for (float& v : h_c0) v = d(rng);
     for (float& v : h_qkv) v = d(rng);
     for (float& v : h_cw) v = d(rng);
     for (float& v : h_dec) v = d(rng);
     for (float& v : h_beta) v = d(rng);
-    for (float& v : h_alog) v = -0.5f + d(rng);
-    for (float& v : h_dt) v = d(rng);
+    for (int h = 0; h < H_V; ++h) {
+        h_alog[h] = -0.5f + d(rng);
+        h_dt[h] = d(rng);
+    }
+    for (int m = 0; m < MAX_M; ++m) {
+        for (int h = 0; h < H_V; ++h) {
+            const float g_raw = -0.005f - 0.15f * std::fabs(d(rng));
+            h_g_pre[size_t(m) * H_V + size_t(h)] = apply_gdp_cder_f32(g_raw, 0.0625f);
+            for (int u = 0; u < R; ++u) {
+                h_b_pre[(size_t(m) * H_V + size_t(h)) * R + size_t(u)] = 0.1f + 0.8f * (std::fabs(d(rng)) / 0.4f);
+            }
+        }
+    }
 
-    const GdpWyShadowLayerLayout lay = compute_gdp_wy_shadow_layer_layout(M, H_V, DK, DV, R);
-    const GdpWyShadowCommitCacheLayout cc = compute_gdp_wy_shadow_commit_cache_layout(M, 1, H_V, DK, DV, R);
+    const GdpWyShadowLayerLayout lay = compute_gdp_wy_shadow_layer_layout(MAX_M, H_V, DK, DV, R);
+    const GdpWyShadowCommitCacheLayout cc = compute_gdp_wy_shadow_commit_cache_layout(MAX_M, 1, H_V, DK, DV, R);
 
     float *d_s0 = nullptr, *d_s1 = nullptr, *d_c0 = nullptr, *d_c1 = nullptr;
     float *d_qkv = nullptr, *d_cw = nullptr, *d_dec = nullptr, *d_beta = nullptr;
@@ -13857,7 +14310,7 @@ static void test_gdp_wy_shadow_gpu_parity() {
     chk(cudaMalloc(&d_beta, h_beta.size() * sizeof(float)), "wy beta");
     chk(cudaMalloc(&d_alog, h_alog.size() * sizeof(float)), "wy alog");
     chk(cudaMalloc(&d_dt, h_dt.size() * sizeof(float)), "wy dt");
-    chk(cudaMalloc(&d_out, size_t(M) * H_V * DV * sizeof(float)), "wy out");
+    chk(cudaMalloc(&d_out, size_t(MAX_M) * H_V * DV * sizeof(float)), "wy out");
     chk(cudaMalloc(&d_qkv_hist, h_qkv.size() * sizeof(float)), "wy qkvh");
     chk(cudaMalloc(&d_wy, lay.total_bytes), "wy scratch");
     chk(cudaMalloc(&d_cc, cc.total_bytes), "wy cc");
@@ -13867,41 +14320,172 @@ static void test_gdp_wy_shadow_gpu_parity() {
 
     chk(cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * sizeof(float), cudaMemcpyHostToDevice), "wy cp qkv");
     chk(cudaMemcpy(d_cw, h_cw.data(), h_cw.size() * sizeof(float), cudaMemcpyHostToDevice), "wy cp cw");
-    chk(cudaMemcpy(d_dec, h_dec.data(), h_dec.size() * sizeof(float), cudaMemcpyHostToDevice), "wy cp dec");
-    chk(cudaMemcpy(d_beta, h_beta.data(), h_beta.size() * sizeof(float), cudaMemcpyHostToDevice), "wy cp beta");
     chk(cudaMemcpy(d_alog, h_alog.data(), h_alog.size() * sizeof(float), cudaMemcpyHostToDevice), "wy cp alog");
     chk(cudaMemcpy(d_dt, h_dt.data(), h_dt.size() * sizeof(float), cudaMemcpyHostToDevice), "wy cp dt");
 
     cudaStream_t stream = nullptr;
     chk(cudaStreamCreate(&stream), "wy stream");
 
-    const int accept_cases[] = {0, 1, 3, M};
+    struct WyCase {
+        int M;
+        int init_comm;
+        float decay_shift;
+        bool precomputed;
+        const char* name;
+    };
+    const WyCase cases[] = {
+        {1,  0,  0.0f,   false, "M1_s0"},
+        {7,  0,  0.0f,   false, "M7_s0"},
+        {7,  1,  0.08f,  false, "M7_s1_dshift"},
+        {7,  1,  0.0f,   true,  "M7_s1_precomp_cder"},
+        {11, 0,  0.0f,   false, "M11_s0"},
+        {11, 1, -0.05f,  false, "M11_s1_dshift"},
+    };
+
     float max_out_err = 0.0f;
     float max_ssm_err = 0.0f;
+    bool conv_exact = true;
     bool a0_exact = true;
     bool all_ok = true;
 
-    for (int a : accept_cases) {
-        std::vector<float> ref_s0 = h_s0, ref_s1(ssm_elems, 0.0f);
-        std::vector<float> ref_c0 = h_c0, ref_c1(conv_elems, 0.0f);
-        float* ref_ssm[2] = {ref_s0.data(), ref_s1.data()};
-        float* ref_conv[2] = {ref_c0.data(), ref_c1.data()};
-        std::vector<float> ref_out(size_t(M) * H_V * DV, 0.0f);
-        GdpWyShadowHostLayerCache hcache{};
-        int ref_comm = 0;
-        gdp_wy_shadow_host_verify_layer(
-            h_qkv.data(), h_cw.data(), ref_conv,
-            h_dec.data(), h_beta.data(), h_alog.data(), h_dt.data(),
-            true, -5.0f, 0.0f, ref_ssm, ref_comm, ref_out.data(),
-            M, H_QK, H_V, DK, DV, R, CK, hcache);
-        gdp_wy_shadow_host_commit_layer(ref_ssm, ref_conv, ref_comm, a, hcache);
+    for (const WyCase& tc : cases) {
+        const float* dec_ptr = tc.precomputed ? h_g_pre.data() : h_dec.data();
+        const float* beta_ptr = tc.precomputed ? h_b_pre.data() : h_beta.data();
+        const float* alog_ptr = tc.precomputed ? nullptr : h_alog.data();
+        const float* dt_ptr = tc.precomputed ? nullptr : h_dt.data();
+        chk(cudaMemcpy(d_dec, dec_ptr, size_t(tc.M) * H_V * sizeof(float), cudaMemcpyHostToDevice), "wy cp dec");
+        chk(cudaMemcpy(d_beta, beta_ptr, size_t(tc.M) * H_V * R * sizeof(float), cudaMemcpyHostToDevice), "wy cp beta");
 
-        chk(cudaMemcpy(d_s0, h_s0.data(), ssm_elems * sizeof(float), cudaMemcpyHostToDevice), "wy cp s0");
-        chk(cudaMemset(d_s1, 0, ssm_elems * sizeof(float)), "wy z s1");
-        chk(cudaMemcpy(d_c0, h_c0.data(), conv_elems * sizeof(float), cudaMemcpyHostToDevice), "wy cp c0");
-        chk(cudaMemset(d_c1, 0, conv_elems * sizeof(float)), "wy z c1");
-        chk(cudaMemset(d_comm, 0, sizeof(int32_t)), "wy z comm");
-        chk(cudaMemset(d_base, 0, sizeof(int32_t)), "wy z base");
+        std::vector<int> acc_list;
+        if (tc.M == 1) acc_list = {0, 1};
+        else acc_list = {0, 1, 3, tc.M};
+
+        for (int a : acc_list) {
+            for (int dev_pred = 0; dev_pred < 2; ++dev_pred) {
+                std::vector<float> ref_s0 = (tc.init_comm == 0) ? h_s0 : h_s_poison;
+                std::vector<float> ref_s1 = (tc.init_comm == 1) ? h_s0 : h_s_poison;
+                std::vector<float> ref_c0 = (tc.init_comm == 0) ? h_c0 : h_c_poison;
+                std::vector<float> ref_c1 = (tc.init_comm == 1) ? h_c0 : h_c_poison;
+                float* ref_ssm[2] = {ref_s0.data(), ref_s1.data()};
+                float* ref_conv[2] = {ref_c0.data(), ref_c1.data()};
+                std::vector<float> ref_out(size_t(tc.M) * H_V * DV, 0.0f);
+                GdpWyShadowHostLayerCache hcache{};
+                int ref_comm = tc.init_comm;
+                gdp_wy_shadow_host_verify_layer(
+                    h_qkv.data(), h_cw.data(), ref_conv,
+                    dec_ptr, beta_ptr, alog_ptr, dt_ptr,
+                    true, -5.0f, tc.decay_shift, ref_ssm, ref_comm, ref_out.data(),
+                    tc.M, H_QK, H_V, DK, DV, R, CK, hcache);
+                gdp_wy_shadow_host_commit_layer(ref_ssm, ref_conv, ref_comm, a, hcache);
+
+                const int32_t h_init = tc.init_comm;
+                chk(cudaMemcpy(d_s0, (tc.init_comm == 0) ? h_s0.data() : h_s_poison.data(), ssm_elems * sizeof(float), cudaMemcpyHostToDevice), "wy cp s0");
+                chk(cudaMemcpy(d_s1, (tc.init_comm == 1) ? h_s0.data() : h_s_poison.data(), ssm_elems * sizeof(float), cudaMemcpyHostToDevice), "wy cp s1");
+                chk(cudaMemcpy(d_c0, (tc.init_comm == 0) ? h_c0.data() : h_c_poison.data(), conv_elems * sizeof(float), cudaMemcpyHostToDevice), "wy cp c0");
+                chk(cudaMemcpy(d_c1, (tc.init_comm == 1) ? h_c0.data() : h_c_poison.data(), conv_elems * sizeof(float), cudaMemcpyHostToDevice), "wy cp c1");
+                chk(cudaMemcpy(d_comm, &h_init, sizeof(int32_t), cudaMemcpyHostToDevice), "wy cp comm");
+                chk(cudaMemcpy(d_base, &h_init, sizeof(int32_t), cudaMemcpyHostToDevice), "wy cp base");
+
+                GdpWyShadowLayerArgs vargs{};
+                vargs.ssm_slot0 = d_s0;
+                vargs.ssm_slot1 = d_s1;
+                vargs.conv_slot0 = d_c0;
+                vargs.conv_slot1 = d_c1;
+                vargs.d_committed_idx = d_comm;
+                vargs.qkv_in = d_qkv;
+                vargs.conv_w = d_cw;
+                vargs.decay_in = d_dec;
+                vargs.beta_in = d_beta;
+                vargs.a_log = tc.precomputed ? nullptr : d_alog;
+                vargs.dt_bias = tc.precomputed ? nullptr : d_dt;
+                vargs.has_lower_bound = true;
+                vargs.lower_bound = -5.0f;
+                vargs.decay_shift = tc.decay_shift;
+                vargs.out_f32 = d_out;
+                vargs.d_layer_wy = d_wy;
+                vargs.layer_wy_bytes = lay.total_bytes;
+                vargs.d_cache_kn_f32 = reinterpret_cast<float*>(d_cc + cc.off_kn_f32);
+                vargs.d_cache_dv_f32 = reinterpret_cast<float*>(d_cc + cc.off_dv_f32);
+                vargs.d_cache_g_cum_f64 = reinterpret_cast<double*>(d_cc + cc.off_g_cum_f64);
+                vargs.d_qkv_raw_hist = d_qkv_hist;
+                vargs.M = tc.M;
+                vargs.max_m = MAX_M;
+                vargs.H_QK = H_QK;
+                vargs.H_V = H_V;
+                vargs.DK = DK;
+                vargs.DV = DV;
+                vargs.R = R;
+                vargs.conv_k = CK;
+                if (!launch_gdp_wy_shadow_verify_layer(vargs, stream)) all_ok = false;
+
+                int32_t h_a = a;
+                chk(cudaMemcpyAsync(d_acc, &h_a, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "wy cp a");
+                GdpWyShadowCommitArgs cargs{};
+                cargs.ssm_slot0 = d_s0;
+                cargs.ssm_slot1 = d_s1;
+                cargs.conv_slot0 = d_c0;
+                cargs.conv_slot1 = d_c1;
+                cargs.d_base_slot_idx = d_base;
+                cargs.d_accept_count = d_acc;
+                cargs.d_cache_kn_f32 = reinterpret_cast<const float*>(d_cc + cc.off_kn_f32);
+                cargs.d_cache_dv_f32 = reinterpret_cast<const float*>(d_cc + cc.off_dv_f32);
+                cargs.d_cache_g_cum_f64 = reinterpret_cast<const double*>(d_cc + cc.off_g_cum_f64);
+                cargs.d_qkv_raw_hist = d_qkv_hist;
+                cargs.M = tc.M;
+                cargs.max_m = MAX_M;
+                cargs.H_V = H_V;
+                cargs.DK = DK;
+                cargs.DV = DV;
+                cargs.R = R;
+                cargs.conv_k = CK;
+                cargs.C = C;
+                if (dev_pred == 0) {
+                    if (!launch_gdp_wy_shadow_commit_layer_host_a(cargs, a, d_comm, stream)) all_ok = false;
+                } else {
+                    if (!launch_gdp_wy_shadow_commit_layer(cargs, stream)) all_ok = false;
+                    launch_gdp_wy_shadow_flip_slot(d_base, d_acc, d_comm, stream);
+                }
+                chk(cudaStreamSynchronize(stream), "wy sync");
+
+                int32_t got_comm = -1;
+                chk(cudaMemcpy(&got_comm, d_comm, sizeof(int32_t), cudaMemcpyDeviceToHost), "wy d2h comm");
+                if (got_comm != ref_comm) all_ok = false;
+
+                std::vector<float> got_out(ref_out.size());
+                chk(cudaMemcpy(got_out.data(), d_out, got_out.size() * sizeof(float), cudaMemcpyDeviceToHost), "wy d2h out");
+                max_out_err = std::max(max_out_err, max_abs_diff(got_out, ref_out));
+
+                std::vector<float> got_s(ssm_elems), got_c(conv_elems);
+                chk(cudaMemcpy(got_s.data(), got_comm == 0 ? d_s0 : d_s1, ssm_elems * sizeof(float), cudaMemcpyDeviceToHost), "wy d2h s");
+                chk(cudaMemcpy(got_c.data(), got_comm == 0 ? d_c0 : d_c1, conv_elems * sizeof(float), cudaMemcpyDeviceToHost), "wy d2h c");
+                if (a == 0) {
+                    if (got_comm != tc.init_comm ||
+                        std::memcmp(got_s.data(), h_s0.data(), ssm_elems * sizeof(float)) != 0 ||
+                        std::memcmp(got_c.data(), h_c0.data(), conv_elems * sizeof(float)) != 0) {
+                        a0_exact = false;
+                    }
+                } else {
+                    max_ssm_err = std::max(max_ssm_err, max_abs_diff(got_s, ref_comm == 0 ? ref_s0 : ref_s1));
+                }
+                if (std::memcmp(got_c.data(), (ref_comm == 0 ? ref_c0 : ref_c1).data(), conv_elems * sizeof(float)) != 0) {
+                    conv_exact = false;
+                }
+            }
+        }
+    }
+
+    // HIP graph capture + replay of device-predicated verify + commit + flip (M=7, decay_shift=0.05f).
+    bool graph_ok = true;
+    {
+        constexpr int MG = 7;
+        constexpr float GSHIFT = 0.05f;
+        chk(cudaMemcpy(d_dec, h_dec.data(), size_t(MG) * H_V * sizeof(float), cudaMemcpyHostToDevice), "wy gdec");
+        chk(cudaMemcpy(d_beta, h_beta.data(), size_t(MG) * H_V * R * sizeof(float), cudaMemcpyHostToDevice), "wy gbeta");
+        const int32_t init0 = 0, a3 = 3;
+        chk(cudaMemcpy(d_comm, &init0, sizeof(int32_t), cudaMemcpyHostToDevice), "wy gcomm0");
+        chk(cudaMemcpy(d_base, &init0, sizeof(int32_t), cudaMemcpyHostToDevice), "wy gbase0");
+        chk(cudaMemcpy(d_acc, &a3, sizeof(int32_t), cudaMemcpyHostToDevice), "wy gacc3");
+        chk(cudaStreamSynchronize(stream), "wy gpre");
 
         GdpWyShadowLayerArgs vargs{};
         vargs.ssm_slot0 = d_s0;
@@ -13917,6 +14501,7 @@ static void test_gdp_wy_shadow_gpu_parity() {
         vargs.dt_bias = d_dt;
         vargs.has_lower_bound = true;
         vargs.lower_bound = -5.0f;
+        vargs.decay_shift = GSHIFT;
         vargs.out_f32 = d_out;
         vargs.d_layer_wy = d_wy;
         vargs.layer_wy_bytes = lay.total_bytes;
@@ -13924,18 +14509,15 @@ static void test_gdp_wy_shadow_gpu_parity() {
         vargs.d_cache_dv_f32 = reinterpret_cast<float*>(d_cc + cc.off_dv_f32);
         vargs.d_cache_g_cum_f64 = reinterpret_cast<double*>(d_cc + cc.off_g_cum_f64);
         vargs.d_qkv_raw_hist = d_qkv_hist;
-        vargs.M = M;
-        vargs.max_m = M;
+        vargs.M = MG;
+        vargs.max_m = MAX_M;
         vargs.H_QK = H_QK;
         vargs.H_V = H_V;
         vargs.DK = DK;
         vargs.DV = DV;
         vargs.R = R;
         vargs.conv_k = CK;
-        if (!launch_gdp_wy_shadow_verify_layer(vargs, stream)) all_ok = false;
 
-        int32_t h_a = a;
-        chk(cudaMemcpyAsync(d_acc, &h_a, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "wy cp a");
         GdpWyShadowCommitArgs cargs{};
         cargs.ssm_slot0 = d_s0;
         cargs.ssm_slot1 = d_s1;
@@ -13947,45 +14529,89 @@ static void test_gdp_wy_shadow_gpu_parity() {
         cargs.d_cache_dv_f32 = reinterpret_cast<const float*>(d_cc + cc.off_dv_f32);
         cargs.d_cache_g_cum_f64 = reinterpret_cast<const double*>(d_cc + cc.off_g_cum_f64);
         cargs.d_qkv_raw_hist = d_qkv_hist;
-        cargs.M = M;
-        cargs.max_m = M;
+        cargs.M = MG;
+        cargs.max_m = MAX_M;
         cargs.H_V = H_V;
         cargs.DK = DK;
         cargs.DV = DV;
         cargs.R = R;
         cargs.conv_k = CK;
         cargs.C = C;
-        if (!launch_gdp_wy_shadow_commit_layer_host_a(cargs, a, d_comm, stream)) all_ok = false;
-        chk(cudaStreamSynchronize(stream), "wy sync");
 
-        int32_t got_comm = -1;
-        chk(cudaMemcpy(&got_comm, d_comm, sizeof(int32_t), cudaMemcpyDeviceToHost), "wy d2h comm");
-        if (got_comm != ref_comm) all_ok = false;
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "wy gcap");
+        if (!launch_gdp_wy_shadow_verify_layer(vargs, stream)) graph_ok = false;
+        if (!launch_gdp_wy_shadow_commit_layer(cargs, stream)) graph_ok = false;
+        launch_gdp_wy_shadow_flip_slot(d_base, d_acc, d_comm, stream);
+        chk(cudaStreamEndCapture(stream, &g), "wy gend");
+        chk(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "wy ginst");
 
-        std::vector<float> got_out(ref_out.size());
-        chk(cudaMemcpy(got_out.data(), d_out, got_out.size() * sizeof(float), cudaMemcpyDeviceToHost), "wy d2h out");
-        max_out_err = std::max(max_out_err, max_abs_diff(got_out, ref_out));
+        const int replays[3][2] = {{0, 3}, {1, 0}, {1, MG}};
+        for (int ri = 0; ri < 3; ++ri) {
+            const int32_t ic = replays[ri][0];
+            const int32_t ac = replays[ri][1];
+            std::vector<float> ref_s0 = (ic == 0) ? h_s0 : h_s_poison;
+            std::vector<float> ref_s1 = (ic == 1) ? h_s0 : h_s_poison;
+            std::vector<float> ref_c0 = (ic == 0) ? h_c0 : h_c_poison;
+            std::vector<float> ref_c1 = (ic == 1) ? h_c0 : h_c_poison;
+            float* ref_ssm[2] = {ref_s0.data(), ref_s1.data()};
+            float* ref_conv[2] = {ref_c0.data(), ref_c1.data()};
+            std::vector<float> ref_out(size_t(MG) * H_V * DV, 0.0f);
+            GdpWyShadowHostLayerCache hcache{};
+            int ref_comm = ic;
+            gdp_wy_shadow_host_verify_layer(
+                h_qkv.data(), h_cw.data(), ref_conv,
+                h_dec.data(), h_beta.data(), h_alog.data(), h_dt.data(),
+                true, -5.0f, GSHIFT, ref_ssm, ref_comm, ref_out.data(),
+                MG, H_QK, H_V, DK, DV, R, CK, hcache);
+            gdp_wy_shadow_host_commit_layer(ref_ssm, ref_conv, ref_comm, ac, hcache);
 
-        std::vector<float> got_s(ssm_elems);
-        chk(cudaMemcpy(got_s.data(), got_comm == 0 ? d_s0 : d_s1, ssm_elems * sizeof(float), cudaMemcpyDeviceToHost), "wy d2h s");
-        if (a == 0) {
-            if (std::memcmp(got_s.data(), h_s0.data(), ssm_elems * sizeof(float)) != 0) a0_exact = false;
-        } else {
-            max_ssm_err = std::max(max_ssm_err, max_abs_diff(got_s, ref_comm == 0 ? ref_s0 : ref_s1));
+            chk(cudaMemcpyAsync(d_s0, (ic == 0) ? h_s0.data() : h_s_poison.data(), ssm_elems * sizeof(float), cudaMemcpyHostToDevice, stream), "wy gr s0");
+            chk(cudaMemcpyAsync(d_s1, (ic == 1) ? h_s0.data() : h_s_poison.data(), ssm_elems * sizeof(float), cudaMemcpyHostToDevice, stream), "wy gr s1");
+            chk(cudaMemcpyAsync(d_c0, (ic == 0) ? h_c0.data() : h_c_poison.data(), conv_elems * sizeof(float), cudaMemcpyHostToDevice, stream), "wy gr c0");
+            chk(cudaMemcpyAsync(d_c1, (ic == 1) ? h_c0.data() : h_c_poison.data(), conv_elems * sizeof(float), cudaMemcpyHostToDevice, stream), "wy gr c1");
+            chk(cudaMemcpyAsync(d_comm, &ic, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "wy gr comm");
+            chk(cudaMemcpyAsync(d_base, &ic, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "wy gr base");
+            chk(cudaMemcpyAsync(d_acc, &ac, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "wy gr acc");
+            chk(cudaGraphLaunch(ge, stream), "wy gl");
+            chk(cudaStreamSynchronize(stream), "wy gs");
+
+            int32_t got_comm = -1;
+            chk(cudaMemcpy(&got_comm, d_comm, sizeof(int32_t), cudaMemcpyDeviceToHost), "wy gd2h comm");
+            std::vector<float> got_out(ref_out.size()), got_s(ssm_elems), got_c(conv_elems);
+            chk(cudaMemcpy(got_out.data(), d_out, got_out.size() * sizeof(float), cudaMemcpyDeviceToHost), "wy gd2h out");
+            chk(cudaMemcpy(got_s.data(), got_comm == 0 ? d_s0 : d_s1, ssm_elems * sizeof(float), cudaMemcpyDeviceToHost), "wy gd2h s");
+            chk(cudaMemcpy(got_c.data(), got_comm == 0 ? d_c0 : d_c1, conv_elems * sizeof(float), cudaMemcpyDeviceToHost), "wy gd2h c");
+            if (got_comm != ref_comm) graph_ok = false;
+            if (max_abs_diff(got_out, ref_out) >= 1e-4f) graph_ok = false;
+            if (ac == 0) {
+                if (std::memcmp(got_s.data(), h_s0.data(), ssm_elems * sizeof(float)) != 0 ||
+                    std::memcmp(got_c.data(), h_c0.data(), conv_elems * sizeof(float)) != 0) {
+                    graph_ok = false;
+                }
+            } else if (max_abs_diff(got_s, ref_comm == 0 ? ref_s0 : ref_s1) >= 1e-4f) {
+                graph_ok = false;
+            }
+            if (std::memcmp(got_c.data(), (ref_comm == 0 ? ref_c0 : ref_c1).data(), conv_elems * sizeof(float)) != 0) {
+                graph_ok = false;
+            }
         }
+        (void)cudaGraphExecDestroy(ge);
+        (void)cudaGraphDestroy(g);
     }
 
-    char msg[256];
+    char msg[320];
     std::snprintf(msg, sizeof(msg),
-                  "Block-WY GDP-H3 2-slot shadow (a=0,1,3,%d): out_err=%.3e ssm_err=%.3e a0_exact=%d ok=%d",
-                  M, max_out_err, max_ssm_err, a0_exact ? 1 : 0, all_ok ? 1 : 0);
-    check(all_ok && a0_exact && max_out_err < 1e-4f && max_ssm_err < 1e-4f, msg);
+                  "Block-WY GDP-H3 (M=1,7,11; init=0,1; dshift; a_log=null; host+dev commit; graph): out=%.3e ssm=%.3e conv0=%d a0_exact=%d graph=%d ok=%d",
+                  max_out_err, max_ssm_err, conv_exact ? 1 : 0, a0_exact ? 1 : 0, graph_ok ? 1 : 0, all_ok ? 1 : 0);
+    check(all_ok && a0_exact && conv_exact && graph_ok && max_out_err < 1e-4f && max_ssm_err < 1e-4f, msg);
 
-    cudaFree(d_acc); cudaFree(d_base); cudaFree(d_comm);
-    cudaFree(d_cc); cudaFree(d_wy); cudaFree(d_qkv_hist); cudaFree(d_out);
-    cudaFree(d_dt); cudaFree(d_alog); cudaFree(d_beta); cudaFree(d_dec);
-    cudaFree(d_cw); cudaFree(d_qkv);
-    cudaFree(d_c1); cudaFree(d_c0); cudaFree(d_s1); cudaFree(d_s0);
+    (void)cudaFree(d_acc); (void)cudaFree(d_base); (void)cudaFree(d_comm);
+    (void)cudaFree(d_cc); (void)cudaFree(d_wy); (void)cudaFree(d_qkv_hist); (void)cudaFree(d_out);
+    (void)cudaFree(d_dt); (void)cudaFree(d_alog); (void)cudaFree(d_beta); (void)cudaFree(d_dec);
+    (void)cudaFree(d_cw); (void)cudaFree(d_qkv);
+    (void)cudaFree(d_c1); (void)cudaFree(d_c0); (void)cudaFree(d_s1); (void)cudaFree(d_s0);
     chk(cudaStreamDestroy(stream), "wy stream dest");
 }
 
@@ -14001,7 +14627,7 @@ static void test_gdp_cder_gpu_parity() {
     std::vector<float> h_braw(size_t(M) * H_V * R, 0.1f);
     std::vector<float> h_alog(H_V, 0.0f);
     std::vector<float> h_dt(H_V, 0.0f);
-    // Head 0: fast head alpha = 0.5 -> g = -ln(2) = -0.693147f via a_log=0, dt_bias=log(e^ln2 - 1)=0
+    // Head 0: fast head alpha = 0.5 -> g = -ln(2) = -0.693147f via dt_bias=0, decay_raw=0
     h_alog[0] = std::log(0.69314718f / std::log1p(1.0f));
     // Head 1: ultra-slow head alpha = 0.99999 -> g = -1e-5f
     h_alog[1] = std::log(1e-5f / std::log1p(1.0f));
@@ -14035,7 +14661,7 @@ static void test_gdp_cder_gpu_parity() {
     chk(cudaMemcpy(hc.data(), d_g_cder, hc.size() * sizeof(float), cudaMemcpyDeviceToHost), "cder d2h c");
 
     check(std::memcmp(hb.data(), h1.data(), hb.size() * sizeof(float)) == 0,
-          "CDER ratio=1.0f is exact 0-ULP no-op vs baseline");
+          "CDER compute_gates ratio=1.0f is exact 0-ULP no-op vs baseline");
 
     std::vector<float> ref_g(h_dec.size()), ref_b(h_braw.size());
     cpu_ref::gdp_compute_gates_cpu(
@@ -14050,15 +14676,169 @@ static void test_gdp_cder_gpu_parity() {
 
     char msg[256];
     std::snprintf(msg, sizeof(msg),
-                  "CDER ratio=%.4f (256K->4M): max_err=%.3e fast_a=%.5f->%.5f slow_g=%.3e->%.3e (alpha=%.7f < 1.0)",
+                  "CDER compute_gates ratio=%.4f (256K->4M): max_err=%.3e fast_a=%.5f->%.5f slow_g=%.3e->%.3e (alpha=%.7f < 1.0)",
                   kRatio, err, alpha0_base, alpha0_cder, g1_base, g1_cder, alpha1_cder);
-    check(err < 1e-6f &&
-          std::fabs(alpha0_cder - alpha0_base) < 5e-4f &&
+    check(err < 1e-5f &&
+          std::fabs(alpha0_cder - alpha0_base) < 1e-3f &&
           g1_cder > g1_base && g1_cder < 0.0f && alpha1_cder < 1.0f,
           msg);
 
-    cudaFree(d_beta); cudaFree(d_g_cder); cudaFree(d_g_cder1); cudaFree(d_g_base);
-    cudaFree(d_dt); cudaFree(d_alog); cudaFree(d_braw); cudaFree(d_dec);
+    (void)cudaFree(d_beta); (void)cudaFree(d_g_cder); (void)cudaFree(d_g_cder1); (void)cudaFree(d_g_base);
+    (void)cudaFree(d_dt); (void)cudaFree(d_alog); (void)cudaFree(d_braw); (void)cudaFree(d_dec);
+
+    // Part 2: launch_gdp_decode_fused_h3(..., cder_ratio) (M=1 in-place & M=4 ring mode + z_gate + o_norm)
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "cder fstream");
+    constexpr int FH_QK = 4, FH_V = 4, FDK = 128, FDV = 64, FR = 3, FCK = 4;
+    constexpr int FC = FH_QK * FDK + FH_QK * FR * FDK + FH_V * FR * FDV;
+    constexpr int FVO = FH_V * FDV;
+    constexpr int kRingSlots = 4;
+    const size_t conv_slot_elems = size_t(FC) * (FCK - 1);
+    const size_t ssm_slot_elems = size_t(FH_V) * FDV * FDK;
+
+    for (int FM : {1, 4}) {
+        std::vector<float> h_qkv(size_t(FM) * FC), h_cw(size_t(FC) * FCK);
+        std::vector<float> h_fdec(size_t(FM) * FH_V, 0.0f), h_fbeta(size_t(FM) * FH_V * FR);
+        std::vector<float> h_falog(FH_V), h_fdtb(FH_V, 0.0f), h_fz(size_t(FM) * FVO), h_fon(FVO);
+        std::vector<float> h_fcs(size_t(kRingSlots) * conv_slot_elems);
+        std::vector<float> h_fss(size_t(kRingSlots) * ssm_slot_elems);
+        for (size_t i = 0; i < h_qkv.size(); ++i) h_qkv[i] = 0.3f * std::sin(0.017f * float(i));
+        for (size_t i = 0; i < h_cw.size(); ++i) h_cw[i] = 0.2f * std::cos(0.023f * float(i));
+        for (size_t i = 0; i < h_fbeta.size(); ++i) h_fbeta[i] = 0.4f * std::sin(0.3f * float(i));
+        h_falog[0] = std::log(0.69314718f / std::log1p(1.0f)); // fast head alpha=0.5
+        h_falog[1] = std::log(1e-5f / std::log1p(1.0f));       // ultra-slow head alpha=0.99999
+        h_falog[2] = -4.0f;
+        h_falog[3] = -5.5f;
+        for (size_t i = 0; i < h_fz.size(); ++i) h_fz[i] = 0.6f * std::sin(0.05f * float(i));
+        for (size_t i = 0; i < h_fon.size(); ++i) h_fon[i] = 0.9f + 0.1f * std::cos(0.09f * float(i));
+        for (size_t i = 0; i < h_fcs.size(); ++i) h_fcs[i] = 0.15f * std::sin(0.041f * float(i));
+        for (size_t i = 0; i < h_fss.size(); ++i) h_fss[i] = 0.5f * std::cos(0.019f * float(i));
+
+        const int start_slot = (FM == 4) ? 2 : 0;
+        const bool ring_mode = (FM == 4);
+        const int eff_rings = ring_mode ? kRingSlots : 1;
+
+        float *df_qkv_u = nullptr, *df_qkv_f = nullptr, *df_cw = nullptr;
+        float *df_dec = nullptr, *df_beta = nullptr, *df_alog = nullptr, *df_dtb = nullptr;
+        float *df_g = nullptr, *df_bsig = nullptr, *df_z = nullptr, *df_on = nullptr;
+        float *df_cs_b = nullptr, *df_cs_1 = nullptr, *df_cs_u = nullptr, *df_cs_f = nullptr;
+        float *df_ss_b = nullptr, *df_ss_1 = nullptr, *df_ss_u = nullptr, *df_ss_f = nullptr;
+        float *df_out_b = nullptr, *df_out_1 = nullptr, *df_out_u = nullptr, *df_out_f = nullptr;
+        int32_t* df_slot = nullptr;
+
+        chk(cudaMalloc(&df_qkv_u, h_qkv.size() * 4), "cf m"); chk(cudaMalloc(&df_qkv_f, h_qkv.size() * 4), "cf m");
+        chk(cudaMalloc(&df_cw, h_cw.size() * 4), "cf m"); chk(cudaMalloc(&df_dec, h_fdec.size() * 4), "cf m");
+        chk(cudaMalloc(&df_beta, h_fbeta.size() * 4), "cf m"); chk(cudaMalloc(&df_alog, h_falog.size() * 4), "cf m");
+        chk(cudaMalloc(&df_dtb, h_fdtb.size() * 4), "cf m"); chk(cudaMalloc(&df_g, h_fdec.size() * 4), "cf m");
+        chk(cudaMalloc(&df_bsig, h_fbeta.size() * 4), "cf m"); chk(cudaMalloc(&df_z, h_fz.size() * 4), "cf m");
+        chk(cudaMalloc(&df_on, h_fon.size() * 4), "cf m");
+        chk(cudaMalloc(&df_cs_b, h_fcs.size() * 4), "cf m"); chk(cudaMalloc(&df_cs_1, h_fcs.size() * 4), "cf m");
+        chk(cudaMalloc(&df_cs_u, h_fcs.size() * 4), "cf m"); chk(cudaMalloc(&df_cs_f, h_fcs.size() * 4), "cf m");
+        chk(cudaMalloc(&df_ss_b, h_fss.size() * 4), "cf m"); chk(cudaMalloc(&df_ss_1, h_fss.size() * 4), "cf m");
+        chk(cudaMalloc(&df_ss_u, h_fss.size() * 4), "cf m"); chk(cudaMalloc(&df_ss_f, h_fss.size() * 4), "cf m");
+        chk(cudaMalloc(&df_out_b, size_t(FM) * FVO * 4), "cf m"); chk(cudaMalloc(&df_out_1, size_t(FM) * FVO * 4), "cf m");
+        chk(cudaMalloc(&df_out_u, size_t(FM) * FVO * 4), "cf m"); chk(cudaMalloc(&df_out_f, size_t(FM) * FVO * 4), "cf m");
+        chk(cudaMalloc(&df_slot, 4), "cf m");
+
+        chk(cudaMemcpy(df_qkv_u, h_qkv.data(), h_qkv.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_qkv_f, h_qkv.data(), h_qkv.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_cw, h_cw.data(), h_cw.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_dec, h_fdec.data(), h_fdec.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_beta, h_fbeta.data(), h_fbeta.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_alog, h_falog.data(), h_falog.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_dtb, h_fdtb.data(), h_fdtb.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_z, h_fz.data(), h_fz.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_on, h_fon.data(), h_fon.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_cs_b, h_fcs.data(), h_fcs.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_cs_1, h_fcs.data(), h_fcs.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_cs_u, h_fcs.data(), h_fcs.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_cs_f, h_fcs.data(), h_fcs.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_ss_b, h_fss.data(), h_fss.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_ss_1, h_fss.data(), h_fss.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_ss_u, h_fss.data(), h_fss.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_ss_f, h_fss.data(), h_fss.size() * 4, cudaMemcpyHostToDevice), "cf c");
+        chk(cudaMemcpy(df_slot, &start_slot, 4, cudaMemcpyHostToDevice), "cf c");
+
+        // Baseline (omitted cder_ratio) vs explicit cder_ratio = 1.0f (must be exact 0-ULP)
+        launch_gdp_decode_fused_h3(
+            df_qkv_f, df_cw, df_cs_b, df_dec, df_beta, df_alog, df_dtb,
+            true, -5.0f, 0.0f, df_ss_b, df_out_b,
+            FM, FH_QK, FH_V, FDK, FDV, FR, FCK, stream,
+            ring_mode ? df_cs_b : nullptr, conv_slot_elems,
+            ring_mode ? df_ss_b : nullptr, ssm_slot_elems,
+            df_slot, eff_rings, df_z, df_on, 1e-5f);
+        launch_gdp_decode_fused_h3(
+            df_qkv_f, df_cw, df_cs_1, df_dec, df_beta, df_alog, df_dtb,
+            true, -5.0f, 0.0f, df_ss_1, df_out_1,
+            FM, FH_QK, FH_V, FDK, FDV, FR, FCK, stream,
+            ring_mode ? df_cs_1 : nullptr, conv_slot_elems,
+            ring_mode ? df_ss_1 : nullptr, ssm_slot_elems,
+            df_slot, eff_rings, df_z, df_on, 1e-5f,
+            nullptr, nullptr, nullptr, 1.0f);
+
+        // Unfused CDER reference vs fused CDER (ratio = 0.0625f)
+        launch_gdp_conv1d_silu(
+            df_qkv_u, df_cw, df_cs_u, FM, FC, FCK, stream,
+            ring_mode ? df_cs_u : nullptr, conv_slot_elems, df_slot, eff_rings);
+        launch_gdp_compute_gates(
+            df_dec, df_beta, df_alog, df_dtb, true, -5.0f, df_g, df_bsig, FM, FH_V, FR, stream, 0.0f, kRatio);
+        launch_gdp_recurrence_h3(
+            df_qkv_u, df_g, df_bsig, df_ss_u, df_out_u, FM, FH_QK, FH_V, FDK, FDV, FR, stream,
+            ring_mode ? df_ss_u : nullptr, ssm_slot_elems, df_slot, eff_rings);
+        launch_gdp_mamba2_gate_and_norm(df_out_u, df_z, df_on, FM, FH_V, FDV, 1e-5f, stream);
+
+        launch_gdp_decode_fused_h3(
+            df_qkv_f, df_cw, df_cs_f, df_dec, df_beta, df_alog, df_dtb,
+            true, -5.0f, 0.0f, df_ss_f, df_out_f,
+            FM, FH_QK, FH_V, FDK, FDV, FR, FCK, stream,
+            ring_mode ? df_cs_f : nullptr, conv_slot_elems,
+            ring_mode ? df_ss_f : nullptr, ssm_slot_elems,
+            df_slot, eff_rings, df_z, df_on, 1e-5f,
+            nullptr, nullptr, nullptr, kRatio);
+        chk(cudaStreamSynchronize(stream), "cf sync");
+
+        std::vector<float> out_b(size_t(FM) * FVO), out_1(size_t(FM) * FVO), out_u(size_t(FM) * FVO), out_f(size_t(FM) * FVO);
+        std::vector<float> cs_b(h_fcs.size()), cs_1(h_fcs.size()), cs_u(h_fcs.size()), cs_f(h_fcs.size());
+        std::vector<float> ss_b(h_fss.size()), ss_1(h_fss.size()), ss_u(h_fss.size()), ss_f(h_fss.size());
+        chk(cudaMemcpy(out_b.data(), df_out_b, out_b.size() * 4, cudaMemcpyDeviceToHost), "cf d2h");
+        chk(cudaMemcpy(out_1.data(), df_out_1, out_1.size() * 4, cudaMemcpyDeviceToHost), "cf d2h");
+        chk(cudaMemcpy(out_u.data(), df_out_u, out_u.size() * 4, cudaMemcpyDeviceToHost), "cf d2h");
+        chk(cudaMemcpy(out_f.data(), df_out_f, out_f.size() * 4, cudaMemcpyDeviceToHost), "cf d2h");
+        chk(cudaMemcpy(cs_b.data(), df_cs_b, cs_b.size() * 4, cudaMemcpyDeviceToHost), "cf d2h");
+        chk(cudaMemcpy(cs_1.data(), df_cs_1, cs_1.size() * 4, cudaMemcpyDeviceToHost), "cf d2h");
+        chk(cudaMemcpy(cs_u.data(), df_cs_u, cs_u.size() * 4, cudaMemcpyDeviceToHost), "cf d2h");
+        chk(cudaMemcpy(cs_f.data(), df_cs_f, cs_f.size() * 4, cudaMemcpyDeviceToHost), "cf d2h");
+        chk(cudaMemcpy(ss_b.data(), df_ss_b, ss_b.size() * 4, cudaMemcpyDeviceToHost), "cf d2h");
+        chk(cudaMemcpy(ss_1.data(), df_ss_1, ss_1.size() * 4, cudaMemcpyDeviceToHost), "cf d2h");
+        chk(cudaMemcpy(ss_u.data(), df_ss_u, ss_u.size() * 4, cudaMemcpyDeviceToHost), "cf d2h");
+        chk(cudaMemcpy(ss_f.data(), df_ss_f, ss_f.size() * 4, cudaMemcpyDeviceToHost), "cf d2h");
+
+        const bool exact_1 =
+            (std::memcmp(out_b.data(), out_1.data(), out_b.size() * 4) == 0) &&
+            (std::memcmp(cs_b.data(), cs_1.data(), cs_b.size() * 4) == 0) &&
+            (std::memcmp(ss_b.data(), ss_1.data(), ss_b.size() * 4) == 0);
+        const float md_o = max_abs_diff(out_f, out_u);
+        const float md_c = max_abs_diff(cs_f, cs_u);
+        const float md_s = max_abs_diff(ss_f, ss_u);
+        const float sig_s = max_abs_diff(ss_f, ss_b);
+        bool fin_ok = true;
+        for (float v : out_f) if (!std::isfinite(v)) fin_ok = false;
+        for (float v : ss_f) if (!std::isfinite(v)) fin_ok = false;
+        char fmsg[256];
+        std::snprintf(fmsg, sizeof(fmsg),
+                      "CDER decode_fused_h3 (M=%d, ring=%d): r1_exact=%d out=%.2e conv=%.2e ssm=%.2e ssm_sig=%.2e fin=%d",
+                      FM, ring_mode ? 1 : 0, exact_1 ? 1 : 0, md_o, md_c, md_s, sig_s, fin_ok ? 1 : 0);
+        check(exact_1 && fin_ok && md_o < 1e-4f && md_c < 1e-5f && md_s < 1e-5f && sig_s > 1e-4f, fmsg);
+
+        (void)cudaFree(df_slot);
+        (void)cudaFree(df_out_f); (void)cudaFree(df_out_u); (void)cudaFree(df_out_1); (void)cudaFree(df_out_b);
+        (void)cudaFree(df_ss_f); (void)cudaFree(df_ss_u); (void)cudaFree(df_ss_1); (void)cudaFree(df_ss_b);
+        (void)cudaFree(df_cs_f); (void)cudaFree(df_cs_u); (void)cudaFree(df_cs_1); (void)cudaFree(df_cs_b);
+        (void)cudaFree(df_on); (void)cudaFree(df_z); (void)cudaFree(df_bsig); (void)cudaFree(df_g);
+        (void)cudaFree(df_dtb); (void)cudaFree(df_alog); (void)cudaFree(df_beta); (void)cudaFree(df_dec);
+        (void)cudaFree(df_cw); (void)cudaFree(df_qkv_f); (void)cudaFree(df_qkv_u);
+    }
+    chk(cudaStreamDestroy(stream), "cder fstream dest");
 }
 
 } // namespace

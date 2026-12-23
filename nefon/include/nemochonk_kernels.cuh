@@ -366,7 +366,7 @@ void launch_gdp_conv1d_silu(
 // Selective Slow-Head Critical-Decay-Extension Ratio (CDER) for >256K GDP extrapolation.
 // When gdp_cder_ratio == 1.0f (default, L <= 262144), returns g bit-exact untouched.
 __host__ __device__ __forceinline__ float apply_gdp_cder_f32(float g, float gdp_cder_ratio) noexcept {
-    if (gdp_cder_ratio < 1.0f && g < 0.0f) {
+    if (gdp_cder_ratio > 0.0f && gdp_cder_ratio < 1.0f && g < 0.0f) {
         constexpr float kGdpCderGRef = 0.01005033585f; // -ln(0.99)
         const float ratio_g = (-g) / kGdpCderGRef;
         const float r_eff = 1.0f - (1.0f - gdp_cder_ratio) / (1.0f + ratio_g * ratio_g);

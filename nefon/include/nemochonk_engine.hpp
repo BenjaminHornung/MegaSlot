@@ -1137,8 +1137,8 @@ private:
     cudaEvent_t ev_kv_stage_done_ = nullptr;
     bool moe_shexp_parallel_dag_ = false;
     cudaStream_t shexp_stream_ = nullptr;
-    cudaEvent_t ev_shexp_fork_ = nullptr;
-    cudaEvent_t ev_shexp_join_ = nullptr;
+    std::vector<cudaEvent_t> ev_shexp_fork_;
+    std::vector<cudaEvent_t> ev_shexp_join_;
     __nv_bfloat16* d_shexp_scratch_bf16_ = nullptr;
     size_t shexp_scratch_bf16_elems_ = 0;
     float* d_shexp_lora_tmp_ = nullptr;
@@ -1207,14 +1207,14 @@ private:
     int32_t* d_gdp_wy_committed_idx_ = nullptr;
     int32_t* d_gdp_wy_old_idx_ = nullptr;
     int32_t* d_gdp_wy_accept_count_ = nullptr;
-    int32_t* h_gdp_wy_scalars_ = nullptr;
     float* d_gdp_state_ = nullptr;       // [gdp_ring_slots_, gdp_state_elems_]
     float* d_gdp_conv_state_ = nullptr;  // [gdp_ring_slots_, gdp_conv_elems_]
     int8_t* d_gdp_state_q_ = nullptr;
     float* d_gdp_state_s_ = nullptr;
 
-    // Page-BALSA-64 certified 0-FN page indexer (NEFON_DSA_PAGE_BALSA64=1 or max_seq_len_ > 262144)
+    // Page-BALSA-64 certified 0-FN page indexer (strictly gated on NEFON_DSA_PAGE_BALSA64=1)
     bool page_balsa64_active_ = false;
+    bool pb64_prune_consumer_ready_ = false; // Stage-2 hook: enable once active_pages scorer consumer is wired
     int pb64_max_pages_ = 0;
     int pb64_num_layers_ = 0;
     page_balsa64::PageBalsa64Entry* d_pb64_pages_ = nullptr;
@@ -1453,6 +1453,7 @@ private:
     uint8_t* kv_prefetch_ptr_ = nullptr;
     size_t kv_prefetch_safe_bottom_ = 0;
     int m1_dsa_graph_regime_ = -1;
+    bool m1_gdp_graph_cder_dynamic_ = false;
     std::vector<cudaGraphExec_t> m1_graph_a_; // Shortcut-MoE pre-dispatch
     std::vector<cudaGraphExec_t> m1_graph_b_; // GDP/DSA + FFN/SharedExp + LaunchM1Hits (+ optional next Graph A)
     std::vector<cudaGraphExec_t> m1_graph_c_; // Shortcut-MoE epilogue + fused next wide_res read (+ optional next Graph A)
