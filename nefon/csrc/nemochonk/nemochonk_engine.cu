@@ -12422,6 +12422,19 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
                     need_save_ids.push_back(be.b);
                 }
             }
+            // Audit A-2.1a: pinned (non-evictable) foreign blocks occupy ring slots the
+            // position-based cap cannot see. Subtract them from the cap so a new chain
+            // never selects more blocks than fit besides pinned foreign blocks (otherwise
+            // inserting the chain LRU-evicts its own block 0 and strands the rest).
+            // Own-chain pinned blocks are excluded via resident_ (their chain positions
+            // already count against the cap). Identity when nothing is pinned.
+            const size_t pinned_foreign = count_pinned_foreign_prefix_blocks(
+                prefix_kv_ring_,
+                [&](const Hash128& h, int block_idx) {
+                    return block_idx >= 0 && resident_.matches(block_idx, h);
+                });
+            const PrefixCaptureGuardPlan effective_guard =
+                prefix_capture_guard_with_pinned_foreign(capture_guard, pinned_foreign);
             if (capture_guard.truncate_to_ram_cap) {
                 // Audit A1: cut candidates by CHAIN POSITION (0 <= b < max_ram_blocks),
                 // not by remaining ring room. The old room-based cut emptied need_save
@@ -12432,7 +12445,7 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
                 // LRU-evicts foreign blocks at insert time so they get saved.
                 size_t wr = 0;
                 for (size_t rd = 0; rd < need_save.size(); ++rd) {
-                    if (prefix_capture_block_within_cap(need_save[rd].b, capture_guard)) {
+                    if (prefix_capture_block_within_cap(need_save[rd].b, effective_guard)) {
                         if (wr != rd) {
                             need_save[wr] = std::move(need_save[rd]);
                             need_save_ids[wr] = need_save_ids[rd];
@@ -12644,6 +12657,28 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
                 }
             }
         }
+    }
+
+    // Audit A-2.1b: re-stamp the captured chain in REVERSE position order (root last)
+    // after the final capture batch, so the chain root holds the newest last_use and
+    // is evicted LAST by other chats' inserts. Blocks are inserted from block 0
+    // upwards, so without this the root is the OLDEST block of its chain and a full
+    // ring evicts it first, stranding the rest (the chain is hash-chained: without
+    // block 0 no later block is restorable). Only blocks present in the ring are
+    // restamped. Composes with the reverse-order touch before insert above (existing
+    // roots stay newest during this capture); blk_entries is ordered by increasing
+    // position, so blk_entries[0] (block 0 for a fresh chain) gets the newest stamp.
+    if (!blk_entries.empty()) {
+        std::lock_guard<std::mutex> lk(prefix_mtx_);
+        stamp_chain_root_last(static_cast<int>(blk_entries.size()), [&](int idx) {
+            const Hash128& h = blk_entries[size_t(idx)].h;
+            if (auto kit = prefix_kv_ring_.find(h); kit != prefix_kv_ring_.end()) {
+                kit->second.last_use = ++prefix_clock_;
+            }
+            if (auto sit = prefix_state_ring_.find(h); sit != prefix_state_ring_.end()) {
+                sit->second.last_use = ++prefix_clock_;
+            }
+        });
     }
 
     if (kind != CkptKind::Decode && disk_spill_.enabled() && !blk_entries.empty()) {

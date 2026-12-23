@@ -478,6 +478,43 @@ inline std::vector<int> select_prefix_capture_blocks(
     return selected;
 }
 
+// Audit A-2.1a: pinned (non-evictable) blocks already in the ring occupy slots that
+// the position-based cap cannot see. Count the pinned entries that do NOT belong to
+// the chain being captured ("foreign pinned"); own-chain pinned blocks are already
+// accounted for by their chain positions and must not be subtracted twice.
+// Generic over the ring container (map/unordered_map of key -> entry with .pinned and
+// .block_idx members); is_own_chain(key, block_idx) decides chain membership (the
+// engine passes resident_.matches(block_idx, key)).
+template <typename RingT, typename OwnChainFn>
+inline size_t count_pinned_foreign_prefix_blocks(const RingT& ring, OwnChainFn&& is_own_chain) {
+    size_t n = 0;
+    for (const auto& kv : ring) {
+        if (!kv.second.pinned) continue;
+        if (is_own_chain(kv.first, kv.second.block_idx)) continue;
+        ++n;
+    }
+    return n;
+}
+
+// Audit A-2.1a: effective RAM cap for capture selection = max_ram_blocks minus the
+// foreign pinned blocks currently occupying the ring (clamped at 0), so a new chain
+// never selects more blocks than can fit besides pinned foreign blocks (otherwise
+// inserting the chain LRU-evicts its own block 0 and strands the rest of the chain,
+// which is hash-chained and unrestorable without its root). Identity when no foreign
+// block is pinned (behavior unchanged). Disk-spill plans (truncate_to_ram_cap == false)
+// are returned unchanged: eviction spills to disk, so no RAM cap is needed on that path.
+inline PrefixCaptureGuardPlan prefix_capture_guard_with_pinned_foreign(
+    const PrefixCaptureGuardPlan& base, size_t pinned_foreign_blocks) noexcept
+{
+    PrefixCaptureGuardPlan g = base;
+    if (g.truncate_to_ram_cap) {
+        g.max_ram_blocks = (g.max_ram_blocks > pinned_foreign_blocks)
+            ? (g.max_ram_blocks - pinned_foreign_blocks)
+            : 0u;
+    }
+    return g;
+}
+
 // ----------------------------------------------------------------------------
 // 6. Host-Side LayerNorm Mirror for Audit Dumps (Audit A4)
 //

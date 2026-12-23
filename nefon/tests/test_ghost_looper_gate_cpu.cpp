@@ -2042,11 +2042,18 @@ void test_spec_gate_rollback_buffer() {
             // Execute M=8 speculative wave on spec_buf.
             CHECK(spec_buf.begin_spec_wave());
             CHECK(!spec_buf.begin_spec_wave());  // double-begin rejected
+            // Execute M=8 speculative wave on spec_buf. B-1.x: explicit
+            // source at every call site (no silent kUserText default); these
+            // simulated wave steps keep the pre-fix external-observation
+            // semantics so the hostile Ville-trigger inputs still exercise
+            // the E-value path identically on both buffers.
             for (size_t m = 0; m < kDraftM; ++m) {
                 const auto sr =
                     spec_buf.committed_state().mixture.is_frozen()
-                        ? spec_buf.step_spec_lr_only(wave_lr[m])
-                        : spec_buf.step_spec(wave_lp[m], wave_lr[m]);
+                        ? spec_buf.step_spec_lr_only(
+                              wave_lr[m], gl::VilleObservationSource::kUserText)
+                        : spec_buf.step_spec(wave_lp[m], wave_lr[m],
+                                             gl::VilleObservationSource::kUserText);
                 CHECK(sr.ok && sr.spec_depth == m + 1);
             }
             CHECK(spec_buf.spec_depth() == kDraftM);
@@ -2064,8 +2071,10 @@ void test_spec_gate_rollback_buffer() {
             for (size_t m = 0; m < n_acc; ++m) {
                 const auto sr =
                     seq_buf.committed_state().mixture.is_frozen()
-                        ? seq_buf.step_committed_lr_only(wave_lr[m])
-                        : seq_buf.step_committed(wave_lp[m], wave_lr[m]);
+                        ? seq_buf.step_committed_lr_only(
+                              wave_lr[m], gl::VilleObservationSource::kUserText)
+                        : seq_buf.step_committed(wave_lp[m], wave_lr[m],
+                                                 gl::VilleObservationSource::kUserText);
                 CHECK(sr.ok && sr.spec_depth == 0);
             }
 
@@ -2097,20 +2106,24 @@ void test_spec_gate_rollback_buffer() {
             const std::array<double, gl::kNumGammas> lp = {
                 -1.0, -1.2, -1.4, -1.6, -1.8, -0.5 - 0.01 * static_cast<double>(i)};
             const double lr = 1.0 + 0.05 * static_cast<double>(i);
-            const auto r = spec32.step_spec(lp, lr);
+            const auto r = spec32.step_spec(lp, lr,
+                                            gl::VilleObservationSource::kUserText);
             CHECK(r.ok && r.spec_depth == i + 1);
             if (i < 17) {
-                CHECK(seq32.step_committed(lp, lr).ok);
+                CHECK(seq32.step_committed(lp, lr,
+                                           gl::VilleObservationSource::kUserText).ok);
             }
         }
         // 33rd step exceeds L=32 capacity -> cleanly rejected!
         const std::array<double, gl::kNumGammas> extra_lp = {-1.0, -1.0, -1.0,
                                                              -1.0, -1.0, -1.0};
-        CHECK(!spec32.step_spec(extra_lp, 1.0).ok);
+        CHECK(!spec32.step_spec(extra_lp, 1.0,
+                                gl::VilleObservationSource::kUserText).ok);
         CHECK(spec32.spec_depth() == 32);
 
         // step_committed rejected while wave active.
-        CHECK(!spec32.step_committed(extra_lp, 1.0).ok);
+        CHECK(!spec32.step_committed(extra_lp, 1.0,
+                                     gl::VilleObservationSource::kUserText).ok);
 
         CHECK(spec32.commit_accepted(17));
         CHECK(spec32.committed_state().step_counter == 17);
@@ -2274,9 +2287,11 @@ void test_ville_session_level_observation() {
     // 6. Opus Window #1 P2 (C2): update()/update_log_lr() are PRIVATE — the
     //    only public update route is observe_external() with an explicit
     //    VilleObservationSource. SpecGateRollbackBuffer steps route through
-    //    the same source check (default kUserText = external observation;
-    //    kDecodeSelfGenerated / unknown sources = strict counted no-op on E
-    //    while the SpecGateState step_counter still advances).
+    //    the same source check. Re-audit B-1.x: the buffer steps have NO
+    //    default source anymore — every call below passes one explicitly
+    //    (kUserText = external observation; kDecodeSelfGenerated / unknown
+    //    sources = strict counted no-op on E while the SpecGateState
+    //    step_counter still advances).
     {
         gl::VilleEValueGate gate(20.0);
         const auto d1 = gate.observe_user_text(std::log(2.0));
@@ -2285,10 +2300,11 @@ void test_ville_session_level_observation() {
         CHECK(std::abs(d2.e_value - 6.0) < 1e-12 && d2.step == 2);
         CHECK(gate.rejected_self_generated_updates() == 0);
 
-        // Spec buffer, default source: raw lr 2.0 updates E like an external
-        // user-text observation (exp(log(2.0)) == 2.0 exact).
+        // Spec buffer, explicit kUserText source: raw lr 2.0 updates E like an
+        // external user-text observation (exp(log(2.0)) == 2.0 exact).
         gl::SpecGateRollbackBuffer<32> buf;
-        const auto s1 = buf.step_committed_lr_only(2.0);
+        const auto s1 = buf.step_committed_lr_only(
+            2.0, gl::VilleObservationSource::kUserText);
         CHECK(s1.ok);
         CHECK(std::abs(buf.committed_state().ville_gate.e_value() - 2.0) < 1e-12);
         CHECK(buf.committed_state().step_counter == 1);

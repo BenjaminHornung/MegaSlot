@@ -3340,10 +3340,13 @@ public:
     // observe_external(log(lr_t), source) — VilleEValueGate::update() is
     // private, so every E_t mutation now carries an explicit
     // VilleObservationSource instead of bypassing the source check.
-    // Default kUserText treats the step as an external observation (a
-    // speculative rollback snapshot replays an external observation step);
-    // callers processing self-generated decode tokens MUST pass
-    // kDecodeSelfGenerated, which is a strict counted no-op on E_t.
+    // Opus Window #1 re-audit P2 (B-1.x): `source` has NO default — every
+    // caller must declare the observation class explicitly. A forgotten
+    // argument must not silently feed self-generated decode tokens into the
+    // session E-value as kUserText; callers processing self-generated decode
+    // tokens MUST pass kDecodeSelfGenerated, which is a strict counted no-op
+    // on E_t, while external observations (user text / tool output) pass
+    // kUserText / kToolOutput.
     // std::log(lr_t) maps non-positive lr_t to NaN / -inf, which
     // observe_external sanitizes identically to the old direct update() call
     // (negative / NaN -> 1.0 safe no-op; zero -> absorbing E = 0); positive
@@ -3352,8 +3355,7 @@ public:
     static SpecStepResult apply_step(SpecGateState& state,
                                      const T* log_p_target, size_t n_experts,
                                      double lr_t,
-                                     VilleObservationSource source =
-                                         VilleObservationSource::kUserText) noexcept {
+                                     VilleObservationSource source) noexcept {
         static_assert(std::is_floating_point_v<T>);
         SpecStepResult res{};
         res.ok = true;
@@ -3369,8 +3371,7 @@ public:
     template <typename T>
     SpecStepResult step_committed(const T* log_p_target, size_t n_experts,
                                   double lr_t,
-                                  VilleObservationSource source =
-                                      VilleObservationSource::kUserText) noexcept {
+                                  VilleObservationSource source) noexcept {
         if (wave_active_) {
             return SpecStepResult{};
         }
@@ -3384,14 +3385,12 @@ public:
     template <typename T, size_t N>
     SpecStepResult step_committed(const std::array<T, N>& log_p_target,
                                   double lr_t,
-                                  VilleObservationSource source =
-                                      VilleObservationSource::kUserText) noexcept {
+                                  VilleObservationSource source) noexcept {
         return step_committed(log_p_target.data(), N, lr_t, source);
     }
 
     SpecStepResult step_committed_lr_only(
-        double lr_t, VilleObservationSource source =
-                         VilleObservationSource::kUserText) noexcept {
+        double lr_t, VilleObservationSource source) noexcept {
         return step_committed(static_cast<const double*>(nullptr), 0, lr_t,
                               source);
     }
@@ -3411,14 +3410,13 @@ public:
 
     // Advance one speculative token inside the active wave and snapshot
     // the resulting state at snapshots_[spec_depth_ + 1].
-    // `source` is forwarded to apply_step (see the C2 note there): pass
+    // `source` is forwarded to apply_step (see the C2/B-1.x note there): pass
     // kDecodeSelfGenerated for self-generated draft tokens so they never
-    // move the session-level Ville E-value.
+    // move the session-level Ville E-value. No default: callers must choose.
     template <typename T>
     SpecStepResult step_spec(const T* log_p_target, size_t n_experts,
                              double lr_t,
-                             VilleObservationSource source =
-                                 VilleObservationSource::kUserText) noexcept {
+                             VilleObservationSource source) noexcept {
         if (!wave_active_ || spec_depth_ >= L) {
             return SpecStepResult{};
         }
@@ -3433,14 +3431,12 @@ public:
     template <typename T, size_t N>
     SpecStepResult step_spec(const std::array<T, N>& log_p_target,
                              double lr_t,
-                             VilleObservationSource source =
-                                 VilleObservationSource::kUserText) noexcept {
+                             VilleObservationSource source) noexcept {
         return step_spec(log_p_target.data(), N, lr_t, source);
     }
 
     SpecStepResult step_spec_lr_only(
-        double lr_t, VilleObservationSource source =
-                         VilleObservationSource::kUserText) noexcept {
+        double lr_t, VilleObservationSource source) noexcept {
         return step_spec(static_cast<const double*>(nullptr), 0, lr_t, source);
     }
 

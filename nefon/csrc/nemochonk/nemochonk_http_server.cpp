@@ -2348,13 +2348,17 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 persistent_ctrl.observe_think_token(tok_id, piece, tok_.think_open_id());
             }
         } else if (tok_id != tok_.think_open_id() && tok_id != tok_.think_close_id()) {
+            // content_tail stays capped at 2048 (it also feeds the GAAD drafter);
+            // the content loop guard keeps its own bounded 8 KiB cue/notice tail
+            // (B-3.1b), appended from every piece via observe_content_token below.
             content_tail += piece;
             if (content_tail.size() > 2048) {
                 content_tail.erase(0, content_tail.size() - 2048);
             }
             if (persistent_enabled) {
                 // P3/B1: content-phase anti-loop; the decoded piece feeds the tool-call
-                // marker latch (never cut inside a tool call).
+                // marker latch (never cut inside a tool call), the guard's lexical
+                // density ring, and its 8 KiB cue/notice tail.
                 persistent_ctrl.observe_content_token(tok_id, piece);
             }
         }
@@ -2385,10 +2389,16 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         // (persistent mode only). The think-phase detectors never see answer tokens; without
         // this stop, a model that moves the verifier echo loop into the visible content phase
         // generates until max_tokens (2026-12-23 incident: 50K chars of cue/NOTICE echo
-        // persisted to the user). B1: window-coverage stop rule (see PersistentContentLoopGuard)
-        // — valid structured output is not cut, tool-call streams suspend the guard, and
-        // content_tail feeds the cue/notice echo prong. Checked at most every
-        // kContentAntiLoopCheckEvery content tokens.
+        // persisted to the user). B1 + B-3.1a/b/c (Opus Window #1 re-audit P2): stop rule
+        // (see PersistentContentLoopGuard) — UNION window coverage >= 99% with
+        // natural-language lexical density >= 0.30 sustained for 32 consecutive checks
+        // cuts natural-language loops of any period <= ~256 tokens while valid constant
+        // structured output (matrices/JSON rows: digits/punctuation) is exempt; the
+        // cue/notice echo prong scans the guard's own bounded 8 KiB recent-content tail
+        // (fed from every observed piece here via observe_content_token) plus this
+        // content_tail, so a 265-byte STUDIO NOTICE plus an extra sentence per cycle
+        // still reaches the 4-repeat threshold; tool-call streams suspend the guard.
+        // Checked at most every kContentAntiLoopCheckEvery content tokens.
         if (persistent_enabled && persistent_ctrl.content_anti_loop_enabled &&
             persistent_ctrl.content_loop_guard.tokens_seen > 0 &&
             (persistent_ctrl.content_loop_guard.tokens_seen % PersistentVerifyController::kContentAntiLoopCheckEvery) == 0 &&

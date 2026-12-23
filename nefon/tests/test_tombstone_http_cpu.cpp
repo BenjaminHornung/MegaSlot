@@ -1196,6 +1196,138 @@ void test_revidx_attention() {
 }
 
 // ============================================================================
+// Suite 11b: B-7 (Opus Window #1 re-audit P2) — reverse-attention coverage
+// flags (coverage_ok / truncated) propagated through the HTTP bridge.
+// A truncated / out-of-coverage downstream query must never be reported as
+// "nothing else affected": the apply response carries
+// attention_coverage_ok / attention_truncated and fail-safes into
+// suffix_prefill_fallback; the status response exposes the cumulative
+// revidx counters.
+// ============================================================================
+void test_revidx_coverage_flags() {
+    EnvScope env;
+
+    // --- 1. hop-budget truncation: chain block0 <- block1 <- block2 <- block3
+    //        over a 10-block token space. Tombstoning block 0 explores hops
+    //        1..2 (blocks 1, 2) but the budget (kDefaultRevIdxMaxHops = 2)
+    //        runs out with block 2's own downstream unexplored -> truncated.
+    //        contamination 2/10 = 0.20 is NOT > 0.20, so the fallback below
+    //        can only come from the B-7 fail-safe, not the ratio rule.
+    {
+        nh::TombstoneHttpBridge b;
+        CHECK(b.init(enabled_cfg()));
+        for (int i = 0; i < 10; ++i) {
+            CHECK(b.ingest_file("f" + std::to_string(i) + ".cpp", 512));
+        }
+        CHECK(b.record_attention(600, 100));    // block1 <- block0
+        CHECK(b.record_attention(1100, 600));   // block2 <- block1
+        CHECK(b.record_attention(1600, 1100));  // block3 <- block2
+
+        nh::TombstoneApplyRequest req;
+        req.file_path = "f0.cpp";
+        req.start_offset = 0;
+        req.end_offset = 512;  // tombstone block 0
+        const auto resp = b.handle_apply(req);
+        CHECK(resp.http_status == 200);
+        CHECK(json_sanity(resp.body));
+        const auto p = parse_body(resp.body);
+        CHECK(p.ok);
+        uint64_t n = 0;
+        bool flag = true;
+        // downstream blocks 1 and 2 were discovered before the budget ran out
+        CHECK(field_u64(p.root, "downstream_blocks", n) && n == 2);
+        // B-7: the response must reflect the incomplete coverage ...
+        CHECK(field_bool(p.root, "attention_coverage_ok", flag) && !flag);
+        CHECK(field_bool(p.root, "attention_truncated", flag) && flag);
+        // ... and fail safe: unknown closure => suffix-prefill fallback,
+        // even though the contamination ratio alone would not trigger it.
+        CHECK(field_bool(p.root, "suffix_prefill_fallback", flag) && flag);
+
+        // status response exposes the cumulative truncation counter
+        const auto sresp = b.handle_status();
+        const auto sp = parse_body(sresp.body);
+        CHECK(sp.ok);
+        const detail::JsonValue* rev = sp.root.find("dsa_reverse_index");
+        CHECK(rev != nullptr);
+        CHECK(field_u64(*rev, "truncated_queries", n) && n >= 1);
+        CHECK(field_u64(*rev, "out_of_range_src_blocks", n) && n == 0);
+    }
+
+    // --- 2. control: fully-explored closure keeps coverage_ok = true and
+    //        does NOT force the fallback (chain block0 <- block1 only;
+    //        contamination 1/10 = 0.10 <= 0.20).
+    {
+        nh::TombstoneHttpBridge b;
+        CHECK(b.init(enabled_cfg()));
+        for (int i = 0; i < 10; ++i) {
+            CHECK(b.ingest_file("f" + std::to_string(i) + ".cpp", 512));
+        }
+        CHECK(b.record_attention(600, 100));  // block1 <- block0
+
+        nh::TombstoneApplyRequest req;
+        req.file_path = "f0.cpp";
+        req.start_offset = 0;
+        req.end_offset = 512;
+        const auto resp = b.handle_apply(req);
+        CHECK(resp.http_status == 200);
+        const auto p = parse_body(resp.body);
+        CHECK(p.ok);
+        uint64_t n = 0;
+        bool flag = false;
+        CHECK(field_u64(p.root, "downstream_blocks", n) && n == 1);
+        CHECK(field_bool(p.root, "attention_coverage_ok", flag) && flag);
+        CHECK(field_bool(p.root, "attention_truncated", flag) && !flag);
+        CHECK(field_bool(p.root, "suffix_prefill_fallback", flag) && !flag);
+
+        const auto sresp = b.handle_status();
+        const auto sp = parse_body(sresp.body);
+        CHECK(sp.ok);
+        const detail::JsonValue* rev = sp.root.find("dsa_reverse_index");
+        CHECK(rev != nullptr);
+        CHECK(field_u64(*rev, "truncated_queries", n) && n == 0);
+    }
+
+    // --- 3. no attention edges at all: vacuous coverage stays ok
+    {
+        nh::TombstoneHttpBridge b;
+        CHECK(b.init(enabled_cfg()));
+        CHECK(b.ingest_file("a.cpp", 512));
+        nh::TombstoneApplyRequest req;
+        req.file_path = "a.cpp";
+        req.start_offset = 0;
+        req.end_offset = 512;
+        const auto resp = b.handle_apply(req);
+        CHECK(resp.http_status == 200);
+        const auto p = parse_body(resp.body);
+        CHECK(p.ok);
+        bool flag = false;
+        CHECK(field_bool(p.root, "attention_coverage_ok", flag) && flag);
+        CHECK(field_bool(p.root, "attention_truncated", flag) && !flag);
+    }
+
+    // --- 4. disabled bridge: deterministic body carries the new fields
+    {
+        nh::TombstoneHttpBridge b;
+        nh::TombstoneHttpConfig cfg;  // enabled = false
+        CHECK(b.init(cfg));
+        nh::TombstoneApplyRequest req;
+        req.file_path = "a.cpp";
+        req.start_offset = 0;
+        req.end_offset = 1;
+        const auto resp = b.handle_apply(req);
+        CHECK(resp.http_status == 200);
+        CHECK(resp.body.find("\"attention_coverage_ok\":true") !=
+              std::string::npos);
+        CHECK(resp.body.find("\"attention_truncated\":false") !=
+              std::string::npos);
+        const auto sresp = b.handle_status();
+        CHECK(sresp.body.find("\"truncated_queries\":0") != std::string::npos);
+        CHECK(sresp.body.find("\"out_of_range_src_blocks\":0") !=
+              std::string::npos);
+    }
+}
+
+// ============================================================================
 // Suite 12: persistence round-trip + corrupt/missing snapshot handling
 // ============================================================================
 void test_persistence() {
@@ -1593,6 +1725,7 @@ int main() {
     test_dead_spans_multi();
     test_certificate();
     test_revidx_attention();
+    test_revidx_coverage_flags();
     test_persistence();
     test_route_dispatch_enabled();
     test_memory_budget();

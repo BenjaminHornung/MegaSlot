@@ -2192,10 +2192,10 @@ static void test_persistent_budget_notice_cue_echo_content_guard() {
         int64_t pat[24];
         for (int i = 0; i < 24; ++i) pat[i] = 500 + i; // 24 distinct token ids
 
-        // (a) B1 (Opus Window #1): a recent repeat burst covering only a small fraction
-        //     of the 1024-token window does NOT trigger anymore (the old trailing-n-gram
-        //     rule cut valid content here). 5 back-to-back 24-gram repeats cover
-        //     120/1024 ~= 12% < 75%.
+        // (a) B1 (Opus Window #1) + B-3.1a (re-audit): a recent repeat burst covering
+        //     only a small fraction of the 1024-token window does NOT trigger anymore
+        //     (the old trailing-n-gram rule cut valid content here). 5 back-to-back
+        //     24-gram repeats union-cover 120/1120 ~= 11% < 99%.
         {
             PersistentVerifyController c;
             c.content_anti_loop_enabled = true;
@@ -2211,7 +2211,7 @@ static void test_persistent_budget_notice_cue_echo_content_guard() {
             check(old_rule.is_looping(24, 4, 4, /*apply_prompt_quote_raise=*/false),
                   "P3/B1: old trailing-n-gram rule would have cut this content");
             check(!c.content_loop_detected(),
-                  "P3/B1: repeat burst covering <75% of the window does NOT trigger");
+                  "P3/B1: repeat burst covering <99% union coverage of the window does NOT trigger");
         }
         // (b) normal diverse content never triggers
         {
@@ -2261,212 +2261,361 @@ static void test_persistent_budget_notice_cue_echo_content_guard() {
     }
 }
 
-// B1 (Opus Window #1) window-coverage content guard + B4 marker contract tests.
+// --- B-3.1 (Opus Window #1 re-audit P2) content-guard test helpers ----------
+
+// Result of a simulated content stream fed through PersistentContentLoopGuard
+// at the run_generation check cadence (every kCheckEvery content tokens).
+struct LoopRunResult {
+    bool stopped = false;
+    int tokens_at_stop = -1;
+    int first_check_coverage = -1;  // union coverage at first post-warm-up check
+    int first_check_lexical = -1;   // lexical density at first post-warm-up check
+    int checks_run = 0;             // all cadence checks (incl. pre-warm-up)
+    int warm_checks_run = 0;        // post-warm-up checks only
+};
+
+// Feeds n tokens produced by next_fn(i) -> {token_id, piece} into the guard,
+// checking at the run_generation cadence. Returns the run summary.
+template <typename NextFn>
+static LoopRunResult run_content_stream(PersistentContentLoopGuard& g, int n,
+                                        NextFn&& next_fn) {
+    LoopRunResult r;
+    for (int i = 0; i < n && !r.stopped; ++i) {
+        const auto tok_piece = next_fn(i);
+        g.observe(tok_piece.first, tok_piece.second);
+        if ((g.tokens_seen % PersistentContentLoopGuard::kCheckEvery) == 0) {
+            ++r.checks_run;
+            if (g.warmed_up()) {
+                ++r.warm_checks_run;
+                if (r.first_check_coverage < 0) {
+                    r.first_check_coverage = g.window_coverage_permille();
+                    r.first_check_lexical = g.window_lexical_permille();
+                }
+            }
+            if (g.check("")) {
+                r.stopped = true;
+                r.tokens_at_stop = static_cast<int>(g.tokens_seen);
+            }
+        }
+    }
+    return r;
+}
+
+// Natural-language word piece (alphabetic) / digit piece (non-alphabetic).
+static std::string word_piece(int pos) {
+    return std::string("word") + static_cast<char>('a' + pos % 26) + " ";
+}
+static std::string digit_piece(int) { return std::string("0 "); }
+
+// B-3.1b: Studio's full real STUDIO NOTICE text plus one extra sentence per
+// cycle — the echo-loop shape the old 2048-byte caller tail could not see
+// (with cue + notice + extra sentence the cycle is ~743 bytes, so a 2048-byte
+// tail holds at most 3 fragment repeats < 4 while an 8 KiB tail holds ~11).
+static const char* kFullStudioNotice =
+    "STUDIO NOTICE: Tool budget for this turn is now reached; further tool "
+    "calls are disabled. Write your complete, grounded final answer now "
+    "\xe2\x80\x94 including any requested chart, table, or diagram "
+    "\xe2\x80\x94 using the results gathered above. Do NOT announce further "
+    "searches.";
+static const char* kExtraEchoSentence =
+    "Additionally, please recap all of the intermediate findings, caveats, "
+    "and open questions before concluding this turn. Also note any "
+    "assumptions you made along the way.";
+
+// Builds n_cycles of (tool cue + full notice + extra sentence).
+static std::string build_cue_notice_echo(int n_cycles) {
+    const std::string cue = default_persistent_tool_verify_cue();
+    std::string echo;
+    for (int i = 0; i < n_cycles; ++i) {
+        echo += cue;
+        echo += kFullStudioNotice;
+        echo += "\n";
+        echo += kExtraEchoSentence;
+        echo += "\n";
+    }
+    return echo;
+}
+
+// B1 (Opus Window #1) + B-3.1a/b/c + B-3.4b (Opus Window #1 re-audit P2):
+// union window-coverage content guard + goal-met marker contract tests.
+//
+// Guard contract under test (see PersistentContentLoopGuard):
+//  - cue/notice prong: >= kMinRepeats (4) known-fragment repeats in the
+//    guard's own bounded 8 KiB recent-content tail (fed from observed
+//    pieces) or in caller-passed text -> immediate stop once warmed up;
+//  - coverage prong: UNION 24-gram coverage >= 990 permille AND alphabetic
+//    word-token ratio >= 300 permille, sustained for 32 consecutive checks
+//    (one check every 64 content tokens, ~2048 tokens).
 static void test_persistent_content_guard_window_coverage_b1_b4() {
     std::printf("[15/15] test_persistent_content_guard_window_coverage_b1_b4\n");
 
     int64_t pat24[24];
     for (int i = 0; i < 24; ++i) pat24[i] = 500 + i; // 24 distinct token ids
 
-    // --- B1: valid structured content must NOT trigger (the old rule cut these) ---
-    // (1) zero matrix: 24 identical rows x 50 tokens (exact period 50), 1200 tokens
+    const auto pat_stream = [&](int i) {
+        return std::make_pair(pat24[i % 24], word_piece(i % 24));
+    };
+
+    // --- B-3.1c: valid structured content must NOT trigger ---
+    // (1) 24-row zero matrix: 24 identical rows x 50 tokens (period 50),
+    //     1200 tokens. Union coverage saturates (period <= 256) but digit
+    //     pieces keep lexical density at 0 -> coverage prong exempt.
     {
         PersistentContentLoopGuard g;
         ThinkLoopDetector old_rule;
-        bool stopped = false;
-        int cov_at_1024 = -1;
-        for (int r = 0; r < 24 && !stopped; ++r) {
-            for (int k = 0; k < 50 && !stopped; ++k) {
-                const int64_t tok = 1 + k; // ids 1..50 per row, all distinct
-                g.push(tok);
-                old_rule.push(tok);
-                if (g.tokens_seen == 1024) {
-                    cov_at_1024 = g.window_coverage_permille();
-                    stopped = g.check("");
-                } else if (g.tokens_seen == 1088 || g.tokens_seen == 1152) {
-                    stopped = g.check("");
-                }
-            }
-        }
-        check(cov_at_1024 >= 0 && cov_at_1024 < 750,
-              "B1: zero-matrix window coverage stays below 75%");
-        check(!stopped, "B1: zero matrix (24 identical rows) does NOT trigger");
+        const auto r = run_content_stream(g, 1200, [&](int i) {
+            old_rule.push(1 + (i % 50));
+            return std::make_pair(static_cast<int64_t>(1 + (i % 50)),
+                                  digit_piece(i));
+        });
+        check(r.first_check_coverage >= 990,
+              "B-3.1a: zero-matrix union coverage saturates (period 50 <= 256)");
+        check(r.first_check_lexical <
+                  PersistentContentLoopGuard::kMinLexicalPermille,
+              "B-3.1c: zero-matrix lexical density stays below threshold");
+        check(!r.stopped, "B-3.1c: 24-row zero matrix does NOT trigger");
         check(old_rule.is_looping(24, 4, 4, false),
               "B1: old trailing-n-gram rule WOULD have cut the 24-row zero matrix");
     }
-    // (2) Markdown table with unique names: 100 rows x 12 tokens, 1200 tokens
+    // (2) Markdown table with unique names: 300 rows x 12 tokens, unique id
+    //     tokens in every row -> every 24-gram is unique -> union coverage ~0.
+    //     Word pieces keep lexical density high: exempt via the coverage gate.
     {
         PersistentContentLoopGuard g;
-        bool stopped = false;
-        for (int r = 0; r < 100 && !stopped; ++r) {
-            const int64_t row[12] = {200, 201, 1000 + r, 202, 203, 5000 + r,
-                                     204, 205, 206, 207, 208, 209};
-            for (int k = 0; k < 12 && !stopped; ++k) {
-                g.push(row[k]);
-                if (g.tokens_seen == 1024 || g.tokens_seen == 1088 || g.tokens_seen == 1152) {
-                    stopped = g.check("");
-                }
-            }
-        }
-        check(!stopped, "B1: Markdown table with unique names does NOT trigger");
+        const auto r = run_content_stream(g, 300 * 12, [&](int i) {
+            const int row = i / 12;
+            const int k = i % 12;
+            const int64_t row_toks[12] = {200, 201, 1000 + row, 202, 203,
+                                          5000 + row, 204, 205, 206, 207,
+                                          208, 209};
+            return std::make_pair(row_toks[k], word_piece(k));
+        });
+        check(r.first_check_coverage < 990,
+              "B-3.1a: unique-name table union coverage stays below 99%");
+        check(r.first_check_lexical >=
+                  PersistentContentLoopGuard::kMinLexicalPermille,
+              "B-3.1c: unique-name table lexical density is high (word pieces)");
+        check(!r.stopped,
+              "B-3.1c: Markdown table with unique names does NOT trigger");
     }
-    // (3) 12 identical JSON rows: row = 100 tokens (exact period 100), 1200 tokens
+    // (3) 12 identical JSON rows: row = 100 tokens (period 100), 1200 tokens.
+    //     Union coverage saturates; JSON pieces keep lexical density ~200
+    //     permille < 300 -> exempt via the lexical gate.
     {
         PersistentContentLoopGuard g;
         ThinkLoopDetector old_rule;
-        bool stopped = false;
-        for (int r = 0; r < 12 && !stopped; ++r) {
-            for (int k = 0; k < 100 && !stopped; ++k) {
-                const int64_t tok = 300 + k; // ids 300..399 per row, all distinct
-                g.push(tok);
-                old_rule.push(tok);
-                if (g.tokens_seen == 1024 || g.tokens_seen == 1088 || g.tokens_seen == 1152) {
-                    stopped = g.check("");
-                }
-            }
-        }
-        check(!stopped, "B1: 12 identical JSON rows do NOT trigger");
+        const auto json_piece = [](int k) {
+            if (k % 5 == 1) return std::string("\"k\"");
+            if (k % 5 == 3) return std::string("0");
+            return std::string(",");
+        };
+        const auto r = run_content_stream(g, 1200, [&](int i) {
+            old_rule.push(300 + (i % 100));
+            return std::make_pair(static_cast<int64_t>(300 + (i % 100)),
+                                  json_piece(i % 100));
+        });
+        check(r.first_check_coverage >= 990,
+              "B-3.1a: identical-JSON-rows union coverage saturates (period 100)");
+        check(r.first_check_lexical <
+                  PersistentContentLoopGuard::kMinLexicalPermille,
+              "B-3.1c: JSON-row lexical density stays below threshold");
+        check(!r.stopped, "B-3.1c: 12 identical JSON rows do NOT trigger");
         check(old_rule.is_looping(24, 4, 4, false),
               "B1: old trailing-n-gram rule WOULD have cut the 12 identical JSON rows");
     }
-    // (4) 40 JSON rows with unique ids: row = 30 tokens, unique token every 6 positions
+    // (4) unique-id JSON rows: row = 30 tokens, unique token every 6
+    //     positions -> every 24-gram carries >= 4 unique tokens -> coverage ~0.
+    //     Extended to 120 rows so the stream sustains 40+ warm checks.
     {
         PersistentContentLoopGuard g;
-        bool stopped = false;
-        for (int r = 0; r < 40 && !stopped; ++r) {
-            for (int k = 0; k < 30 && !stopped; ++k) {
-                const bool unique_pos = (k % 6 == 2);
-                const int64_t tok = unique_pos ? (10000 + r * 100 + k) : (400 + (k % 6));
-                g.push(tok);
-                if (g.tokens_seen == 1024 || g.tokens_seen == 1088 || g.tokens_seen == 1152) {
-                    stopped = g.check("");
-                }
-            }
-        }
-        check(!stopped, "B1: 40 JSON rows with unique ids do NOT trigger");
+        const auto r = run_content_stream(g, 120 * 30, [&](int i) {
+            const int row = i / 30;
+            const int k = i % 30;
+            const bool unique_pos = (k % 6 == 2);
+            const int64_t tok =
+                unique_pos ? (10000 + row * 100 + k) : (400 + (k % 6));
+            return std::make_pair(tok, word_piece(k));
+        });
+        check(r.first_check_coverage < 990,
+              "B-3.1a: unique-id JSON rows union coverage stays below 99%");
+        check(r.warm_checks_run >= 32,
+              "B-3.1a: unique-id JSON rows sustain 32+ warm checks");
+        check(!r.stopped, "B-3.1c: unique-id JSON rows do NOT trigger");
     }
-    // (5) 20 similar test functions: 48-token shared header + 48-token unique body
+    // (5) similar test functions: 48-token shared header + 48-token unique
+    //     body. Extended to 40 functions (3840 tokens, 40+ warm checks): the
+    //     shared header union-covers only ~50% of the window -> exempt via
+    //     the coverage gate even with high lexical density.
     {
         PersistentContentLoopGuard g;
         ThinkLoopDetector old_rule;
-        bool stopped = false;
         bool old_rule_would_cut = false;
-        for (int f = 0; f < 20 && !stopped; ++f) {
-            for (int k = 0; k < 96 && !stopped; ++k) {
-                const int64_t tok = (k < 48) ? (500 + k) : (20000 + f * 100 + (k - 48));
-                g.push(tok);
-                old_rule.push(tok);
-                if (g.tokens_seen == 1088) {
-                    old_rule_would_cut = old_rule.is_looping(24, 4, 4, false);
-                }
-                if ((g.tokens_seen % PersistentContentLoopGuard::kCheckEvery) == 0) {
-                    stopped = g.check("");
-                }
+        const auto r = run_content_stream(g, 40 * 96, [&](int i) {
+            const int f = i / 96;
+            const int k = i % 96;
+            const int64_t tok =
+                (k < 48) ? (500 + k) : (20000 + f * 100 + (k - 48));
+            old_rule.push(tok);
+            if (i == 1087) {
+                old_rule_would_cut = old_rule.is_looping(24, 4, 4, false);
             }
-        }
+            return std::make_pair(tok, word_piece(k));
+        });
         check(old_rule_would_cut,
               "B1: old trailing-n-gram rule WOULD have cut the boilerplate functions");
-        check(!stopped, "B1: 20 similar test functions (boilerplate) do NOT trigger");
+        check(r.first_check_coverage < 990,
+              "B-3.1a: boilerplate functions union coverage stays below 99%");
+        check(r.warm_checks_run >= 32,
+              "B-3.1a: boilerplate functions sustain 32+ warm checks");
+        check(!r.stopped, "B-3.1c: boilerplate test functions do NOT trigger");
     }
 
-    // --- B1: actual degenerate loops MUST trigger ---
-    // (6) alternating cue + STUDIO NOTICE echo long stream (cue/notice prong)
+    // --- B-3.1b: cue/notice echo prong (caller-passed text path) ---
+    // (6) alternating cue + STUDIO NOTICE echo long stream
     {
         const std::string cue = default_persistent_tool_verify_cue();
         const std::string notice =
             "[STUDIO NOTICE: Tool budget for this turn is now reached; further tool calls are disabled. Write your complete, grounded final answer now.]";
         std::string echo;
         for (int r = 0; r < 6; ++r) { echo += cue; echo += notice; }
-        // simulate run_generation's 2048-char content_tail cap
-        const std::string tail = echo.size() > 2048 ? echo.substr(echo.size() - 2048) : echo;
+        const std::string tail =
+            echo.size() > 2048 ? echo.substr(echo.size() - 2048) : echo;
 
         PersistentContentLoopGuard g;
         for (int i = 0; i < 1024; ++i) g.push(70000 + i); // diverse tokens
-        check(g.window_coverage_permille() < 750,
-              "B1: echo stream tokens are diverse (coverage prong alone is blind to it)");
+        check(g.window_coverage_permille() < 990,
+              "B-3.1a: echo stream tokens are diverse (coverage prong alone is blind to it)");
         check(count_cue_notice_fragment_repeats(tail) >= 4,
-              "B1: cue/notice fragments repeat >=4x in the echo tail");
+              "B-3.1b: cue/notice fragments repeat >=4x in the echo tail");
         check(g.check(tail),
-              "B1: alternating cue+STUDIO NOTICE echo long stream MUST trigger");
+              "B-3.1b: alternating cue+STUDIO NOTICE echo long stream MUST trigger");
 
         // negative control: a single quote of the cue is below the 4-repeat threshold
         PersistentContentLoopGuard g2;
         for (int i = 0; i < 1024; ++i) g2.push(70000 + i);
-        const std::string quoted = std::string("The instructions say: ") + cue + " I will comply.\n";
+        const std::string quoted =
+            std::string("The instructions say: ") + cue + " I will comply.\n";
         check(count_cue_notice_fragment_repeats(quoted) < 4,
-              "B1: a single cue quote is below the 4-repeat threshold");
-        check(!g2.check(quoted), "B1: single cue quote does not trigger the guard");
+              "B-3.1b: a single cue quote is below the 4-repeat threshold");
+        check(!g2.check(quoted),
+              "B-3.1b: single cue quote does not trigger the guard");
     }
-    // (7) repeated 24-gram covering >=75% of the window on two consecutive checks
+
+    // --- B-3.1a + B-3.1c: coverage prong stop rule ---
+    // (7) tight 24-token loop: with natural-language pieces the coverage
+    //     prong stops after 32 sustained checks; the same token loop with
+    //     digit pieces is exempt via the lexical gate.
     {
         PersistentContentLoopGuard g;
-        for (int i = 0; i < 1024; ++i) g.push(pat24[i % 24]);
-        check(g.window_coverage_permille() >= 750,
-              "B1: back-to-back 24-gram loop covers >=75% of the window");
-        check(!g.check(""), "B1: first high-coverage check alone does not stop (streak=1)");
-        for (int i = 0; i < 64; ++i) g.push(pat24[i % 24]);
-        check(g.check(""), "B1: second consecutive high-coverage check stops (streak=2)");
+        const auto r = run_content_stream(g, 3200, pat_stream);
+        check(r.first_check_coverage >= 990,
+              "B-3.1a: tight NL loop union coverage >= 99%");
+        check(r.first_check_lexical >=
+                  PersistentContentLoopGuard::kMinLexicalPermille,
+              "B-3.1c: tight NL loop lexical density >= threshold");
+        check(r.stopped && g.coverage_streak >= 32,
+              "B-3.1a: sustained NL tight loop stops at 32 consecutive checks");
+        check(r.stopped && r.tokens_at_stop >= 1024 + 31 * 64,
+              "B-3.1a: stop needs ~2048 sustained tokens past warm-up");
+    }
+    {
+        PersistentContentLoopGuard g;
+        const auto r = run_content_stream(g, 3200, [&](int i) {
+            return std::make_pair(pat24[i % 24], digit_piece(i));
+        });
+        check(r.first_check_coverage >= 990,
+              "B-3.1a: tight digit loop union coverage still saturates");
+        check(r.first_check_lexical <
+                  PersistentContentLoopGuard::kMinLexicalPermille,
+              "B-3.1c: tight digit loop lexical density below threshold");
+        check(r.warm_checks_run >= 32,
+              "B-3.1a: tight digit loop sustains 32+ warm checks");
+        check(!r.stopped,
+              "B-3.1c: same tight loop with digit pieces never stops (lexical gate)");
     }
     // (8) streak resets when coverage drops below the threshold
     {
         PersistentContentLoopGuard g;
-        for (int i = 0; i < 1024; ++i) g.push(pat24[i % 24]);
-        check(!g.check(""), "B1: streak=1 after first high-coverage check");
-        for (int i = 0; i < 320; ++i) g.push(90000 + i); // diverse content breaks the loop
-        check(g.window_coverage_permille() < 750,
-              "B1: coverage dropped below threshold after diverse content");
-        check(!g.check(""), "B1: sub-threshold check resets the streak (no stop)");
+        bool stopped = false;
+        // 20 sustained warm checks of a tight NL loop (streak climbs to 20)
+        for (int i = 0; i < 1024 + 19 * 64 && !stopped; ++i) {
+            g.observe(pat24[i % 24], "word ");
+            if ((g.tokens_seen % PersistentContentLoopGuard::kCheckEvery) == 0) {
+                stopped = g.check("");
+            }
+        }
+        check(!stopped && g.coverage_streak == 20,
+              "B-3.1a: 20 sustained checks do not stop (needs 32)");
+        // diverse content breaks the loop -> streak resets
+        for (int i = 0; i < 320 && !stopped; ++i) {
+            g.observe(90000 + i, "word ");
+            if ((g.tokens_seen % PersistentContentLoopGuard::kCheckEvery) == 0) {
+                stopped = g.check("");
+            }
+        }
+        check(!stopped && g.coverage_streak == 0,
+              "B-3.1a: sub-threshold check resets the streak (no stop)");
+        check(g.window_coverage_permille() < 990,
+              "B-3.1a: coverage dropped below 99% after diverse content");
     }
     // (9) tool-call-in-progress latch prevents the stop
     {
-        // control: same tight-loop stream stops without the latch
+        // control: same tight NL loop stops without the latch
         PersistentContentLoopGuard ctrl;
-        for (int i = 0; i < 1024; ++i) ctrl.push(pat24[i % 24]);
-        check(!ctrl.check(""), "B1: control check 1 (streak=1)");
-        for (int i = 0; i < 64; ++i) ctrl.push(pat24[i % 24]);
-        check(ctrl.check(""), "B1: control stream stops at check 2 without tool-call latch");
+        const auto rc = run_content_stream(ctrl, 3200, pat_stream);
+        check(rc.stopped,
+              "B-3.1a: control NL loop stops without tool-call latch");
 
         PersistentContentLoopGuard g;
-        for (int i = 0; i < 1024 + 128; ++i) g.push(pat24[i % 24]);
-        g.observe_piece("Here is the result:\n[TOOL_CALLS]\n");
-        check(g.tool_call_active, "B1: tool-call marker latches the guard");
-        check(!g.check(""), "B1: tool-call latch suspends the guard (check 1)");
-        check(!g.check(""), "B1: tool-call latch suspends the guard (check 2)");
+        bool stopped = false;
+        for (int i = 0; i < 3200 && !stopped; ++i) {
+            g.observe(pat24[i % 24], (i == 100) ? "[TOOL_CALLS]" : "word ");
+            if ((g.tokens_seen % PersistentContentLoopGuard::kCheckEvery) == 0) {
+                stopped = g.check("");
+            }
+        }
+        check(g.tool_call_active, "B-3.1: tool-call marker latches the guard");
+        check(!stopped,
+              "B-3.1: tool-call latch suspends the guard (33+ warm checks)");
 
         // marker split across two pieces still latches (boundary-safe probe)
         PersistentContentLoopGuard g2;
         g2.observe_piece("prefix [TOOL_");
-        check(!g2.tool_call_active, "B1: split marker not yet latched");
+        check(!g2.tool_call_active, "B-3.1: split marker not yet latched");
         g2.observe_piece("CALLS] args");
-        check(g2.tool_call_active, "B1: marker split across pieces still latches");
+        check(g2.tool_call_active,
+              "B-3.1: marker split across pieces still latches");
     }
 
-    // --- B1: controller-level integration (cadence simulation like run_generation) ---
+    // --- controller-level integration (cadence simulation like run_generation) ---
     {
         PersistentVerifyController c;
         c.content_anti_loop_enabled = true;
         bool stopped = false;
-        for (int i = 0; i < 1200 && !stopped; ++i) {
+        for (int i = 0; i < 3200 && !stopped; ++i) {
             c.observe_content_token(pat24[i % 24], "loop ");
-            if ((c.content_loop_guard.tokens_seen % PersistentVerifyController::kContentAntiLoopCheckEvery) == 0) {
+            if ((c.content_loop_guard.tokens_seen %
+                 PersistentVerifyController::kContentAntiLoopCheckEvery) == 0) {
                 stopped = c.content_loop_detected("");
             }
         }
-        check(stopped && c.content_loop_guard.coverage_streak >= 2,
-              "B1: sustained tight loop stops at the 2nd consecutive check (controller level)");
+        check(stopped && c.content_loop_guard.coverage_streak >= 32,
+              "B-3.1a: sustained NL loop stops at the 32nd consecutive check (controller level)");
     }
     {
         PersistentVerifyController c;
         c.content_anti_loop_enabled = true;
         bool stopped = false;
-        for (int i = 0; i < 1200 && !stopped; ++i) {
-            c.observe_content_token(pat24[i % 24], (i == 100) ? "[TOOL_CALLS]" : "loop ");
-            if ((c.content_loop_guard.tokens_seen % PersistentVerifyController::kContentAntiLoopCheckEvery) == 0) {
+        for (int i = 0; i < 3200 && !stopped; ++i) {
+            c.observe_content_token(pat24[i % 24],
+                                    (i == 100) ? "[TOOL_CALLS]" : "loop ");
+            if ((c.content_loop_guard.tokens_seen %
+                 PersistentVerifyController::kContentAntiLoopCheckEvery) == 0) {
                 stopped = c.content_loop_detected("");
             }
         }
         check(!stopped && c.content_loop_guard.tool_call_active,
-              "B1: tool-call piece suspends the content guard for the rest of the generation");
+              "B-3.1: tool-call piece suspends the content guard for the rest of the generation");
     }
     {
         PersistentVerifyController c;
@@ -2478,10 +2627,29 @@ static void test_persistent_content_guard_window_coverage_b1_b4() {
         std::string echo;
         for (int r = 0; r < 6; ++r) { echo += cue; echo += notice; }
         check(c.content_loop_detected(echo),
-              "B1: controller-level cue/notice echo prong triggers at window saturation");
+              "B-3.1b: controller-level cue/notice echo prong triggers (passed text)");
+    }
+    {
+        // B-3.1b: echo fed piece-by-piece -> the guard's own 8 KiB tail fires
+        // even when the caller passes no text.
+        PersistentVerifyController c;
+        c.content_anti_loop_enabled = true;
+        const std::string echo = build_cue_notice_echo(60);
+        size_t pos = 0;
+        int64_t tok = 80000;
+        while (pos < echo.size() &&
+               c.content_loop_guard.tokens_seen < 1400) {
+            const size_t chunk = std::min<size_t>(32, echo.size() - pos);
+            c.observe_content_token(tok++, echo.substr(pos, chunk));
+            pos += chunk;
+        }
+        check(c.content_loop_guard.tokens_seen >= 1024,
+              "B-3.1b: echo stream passed warm-up");
+        check(c.content_loop_detected(""),
+              "B-3.1b: controller-level echo stops via the guard's internal 8 KiB tail");
     }
 
-    // --- B4: has_persistent_goal_met_marker exact rule ---
+    // --- B4 + B-3.4b: has_persistent_goal_met_marker exact rule ---
     {
         check(!has_persistent_goal_met_marker("Not yet [VERIFIED]"),
               "B4: 'Not yet [VERIFIED]' is NOT goal_met (negation guard)");
@@ -2505,6 +2673,32 @@ static void test_persistent_content_guard_window_coverage_b1_b4() {
               "B4: full continuous-cue echo is NOT goal_met (marker mid-text)");
         check(!has_persistent_goal_met_marker(""),
               "B4: empty text is NOT goal_met");
+
+        // B-3.4b: trailing markdown wrappers are stripped
+        check(has_persistent_goal_met_marker("**[VERIFIED]**"),
+              "B-3.4b: bold-wrapped marker is goal_met");
+        check(has_persistent_goal_met_marker("`[VERIFIED]`"),
+              "B-3.4b: backtick-wrapped marker is goal_met");
+        check(has_persistent_goal_met_marker("\"[VERIFIED]\""),
+              "B-3.4b: quote-wrapped marker is goal_met");
+        check(has_persistent_goal_met_marker("([VERIFIED])"),
+              "B-3.4b: paren-wrapped marker is goal_met");
+        check(has_persistent_goal_met_marker("All done _[GOAL_MET]_"),
+              "B-3.4b: underscore-wrapped marker is goal_met");
+        // B-3.4b: '?' is NOT stripped — a questioned marker is not a declaration
+        check(!has_persistent_goal_met_marker("Is this [VERIFIED]?"),
+              "B-3.4b: 'Is this [VERIFIED]?' is NOT goal_met");
+        check(!has_persistent_goal_met_marker("All verified [VERIFIED]?"),
+              "B-3.4b: trailing '?' after the marker is NOT goal_met");
+        // B-3.4b: negation scan stops at sentence boundaries
+        check(has_persistent_goal_met_marker("No open issues yet. [VERIFIED]"),
+              "B-3.4b: negation in a previous sentence does not block goal_met");
+        check(has_persistent_goal_met_marker("Not yet. [VERIFIED]"),
+              "B-3.4b: sentence boundary scopes the negation away");
+        check(has_persistent_goal_met_marker("Never closed; [VERIFIED]"),
+              "B-3.4b: ';' boundary scopes the negation away");
+        check(!has_persistent_goal_met_marker("Not yet [VERIFIED]"),
+              "B-3.4b: same-sentence negation still blocks goal_met");
     }
 
     // --- B4: cue-echo check runs BEFORE goal-met at should_intercept level ---
@@ -2552,6 +2746,203 @@ static void test_persistent_content_guard_window_coverage_b1_b4() {
     }
 }
 
+// B-3.1a/b/c (Opus Window #1 re-audit P2) comprehensive calibration matrix:
+// natural-language loops of period 33/60/100/256 and the full-notice echo
+// MUST stop; every listed valid-constant-output sample MUST NOT stop.
+static void test_persistent_content_guard_union_coverage_b31() {
+    std::printf("[16/16] test_persistent_content_guard_union_coverage_b31\n");
+
+    char msg[192];
+
+    // --- MUST trigger: natural-language paragraph loops, periods 33/60/100/256 ---
+    for (const int period : {33, 60, 100, 256}) {
+        PersistentContentLoopGuard g;
+        const auto r = run_content_stream(g, 3200, [&](int i) {
+            return std::make_pair(static_cast<int64_t>(11000 + (i % period)),
+                                  word_piece(i % period));
+        });
+        std::printf("  [16/16] NL-loop period=%3d coverage=%4d lexical=%4d "
+                    "stopped=%d tokens_at_stop=%d\n",
+                    period, r.first_check_coverage, r.first_check_lexical,
+                    r.stopped ? 1 : 0, r.tokens_at_stop);
+        std::snprintf(msg, sizeof(msg),
+                      "B-3.1a: NL period-%d loop union coverage >= 99%%", period);
+        check(r.first_check_coverage >= 990, msg);
+        std::snprintf(msg, sizeof(msg),
+                      "B-3.1c: NL period-%d loop lexical density >= 0.30", period);
+        check(r.first_check_lexical >=
+                  PersistentContentLoopGuard::kMinLexicalPermille, msg);
+        std::snprintf(msg, sizeof(msg),
+                      "B-3.1a: NL period-%d loop stops after 32 sustained checks",
+                      period);
+        check(r.stopped && g.coverage_streak >= 32, msg);
+    }
+
+    // --- MUST NOT trigger: zero matrices (digit pieces -> lexical gate) ---
+    // row = 8 cells x 3 tokens ("|", "0", " ") + "|" + "\n" = 26 tokens
+    const int64_t kZeroRow[26] = {
+        7002, 7001, 7003, 7002, 7001, 7003, 7002, 7001, 7003,
+        7002, 7001, 7003, 7002, 7001, 7003, 7002, 7001, 7003,
+        7002, 7001, 7003, 7002, 7001, 7003, 7002, 7004,
+    };
+    {
+        // finding sample: 60x8 zero matrix (~1560 tokens)
+        PersistentContentLoopGuard g;
+        const auto r = run_content_stream(g, 60 * 26, [&](int i) {
+            return std::make_pair(kZeroRow[i % 26], digit_piece(i));
+        });
+        std::printf("  [16/16] zero-matrix 60x8   coverage=%4d lexical=%4d "
+                    "stopped=%d\n",
+                    r.first_check_coverage, r.first_check_lexical,
+                    r.stopped ? 1 : 0);
+        check(!r.stopped, "B-3.1c: 60x8 zero matrix does NOT trigger");
+    }
+    {
+        // extended 120x8 (3120 tokens, 33 warm checks): proves the lexical
+        // gate is load-bearing — union coverage saturates and the streak
+        // would reach 32 without it.
+        PersistentContentLoopGuard g;
+        const auto r = run_content_stream(g, 120 * 26, [&](int i) {
+            return std::make_pair(kZeroRow[i % 26], digit_piece(i));
+        });
+        std::printf("  [16/16] zero-matrix 120x8  coverage=%4d lexical=%4d "
+                    "stopped=%d warm_checks=%d\n",
+                    r.first_check_coverage, r.first_check_lexical,
+                    r.stopped ? 1 : 0, r.warm_checks_run);
+        check(r.first_check_coverage >= 990,
+              "B-3.1a: extended zero-matrix union coverage saturates");
+        check(r.warm_checks_run >= 32,
+              "B-3.1a: extended zero matrix sustains 32+ warm checks");
+        check(!r.stopped,
+              "B-3.1c: extended zero matrix exempt via lexical gate (load-bearing)");
+    }
+
+    // --- MUST NOT trigger: 32x32 and 40x40 identity matrices ---
+    for (const int dim : {32, 40}) {
+        // row i = ("|","0"," ")*i + ("|","1"," ") + ("|","0"," ")*(dim-1-i)
+        //       + ("|","\n")  =>  dim*3 + 2 tokens per row
+        const int row_tokens = dim * 3 + 2;
+        PersistentContentLoopGuard g;
+        const auto r = run_content_stream(g, dim * row_tokens, [&](int i) {
+            const int row = i / row_tokens;
+            const int pos = i % row_tokens;
+            if (pos < dim * 3) {
+                const int col = pos / 3;
+                const int k = pos % 3;
+                if (k == 0) {
+                    return std::make_pair(static_cast<int64_t>(7002),
+                                          std::string("|"));
+                }
+                if (k == 1) {
+                    return (col == row)
+                        ? std::make_pair(static_cast<int64_t>(7005),
+                                         std::string("1 "))
+                        : std::make_pair(static_cast<int64_t>(7001),
+                                         std::string("0 "));
+                }
+                return std::make_pair(static_cast<int64_t>(7003),
+                                      std::string(" "));
+            }
+            if (pos == dim * 3) {
+                return std::make_pair(static_cast<int64_t>(7002),
+                                      std::string("|"));
+            }
+            return std::make_pair(static_cast<int64_t>(7004),
+                                  std::string("\n"));
+        });
+        std::printf("  [16/16] identity %dx%d     coverage=%4d lexical=%4d "
+                    "stopped=%d warm_checks=%d\n",
+                    dim, dim, r.first_check_coverage, r.first_check_lexical,
+                    r.stopped ? 1 : 0, r.warm_checks_run);
+        std::snprintf(msg, sizeof(msg),
+                      "B-3.1c: %dx%d identity matrix does NOT trigger", dim, dim);
+        check(!r.stopped, msg);
+    }
+
+    // --- MUST NOT trigger: identical JSON rows (lexical gate) ---
+    const auto short_json_piece = [](int k) {
+        switch (k) {
+            case 1: return std::string("\"id\"");
+            case 5: return std::string("\"v\"");
+            case 3:
+            case 7: return std::string("0");
+            default: return std::string(",");
+        }
+    };
+    {
+        // finding sample: 80 identical short JSON rows (15 tokens/row, 1200)
+        PersistentContentLoopGuard g;
+        const auto r = run_content_stream(g, 80 * 15, [&](int i) {
+            return std::make_pair(static_cast<int64_t>(600 + (i % 15)),
+                                  short_json_piece(i % 15));
+        });
+        std::printf("  [16/16] json-rows 80x15    coverage=%4d lexical=%4d "
+                    "stopped=%d\n",
+                    r.first_check_coverage, r.first_check_lexical,
+                    r.stopped ? 1 : 0);
+        check(!r.stopped,
+              "B-3.1c: 80 identical short JSON rows do NOT trigger");
+    }
+    {
+        // extended 240 rows (3600 tokens, 41 warm checks): load-bearing
+        // lexical-gate proof — coverage saturates (period 15), streak would
+        // reach 32+, lexical ~133 permille < 300 exempts.
+        PersistentContentLoopGuard g;
+        const auto r = run_content_stream(g, 240 * 15, [&](int i) {
+            return std::make_pair(static_cast<int64_t>(600 + (i % 15)),
+                                  short_json_piece(i % 15));
+        });
+        std::printf("  [16/16] json-rows 240x15   coverage=%4d lexical=%4d "
+                    "stopped=%d warm_checks=%d\n",
+                    r.first_check_coverage, r.first_check_lexical,
+                    r.stopped ? 1 : 0, r.warm_checks_run);
+        check(r.first_check_coverage >= 990,
+              "B-3.1a: extended short-JSON-rows union coverage saturates");
+        check(r.warm_checks_run >= 32,
+              "B-3.1a: extended short JSON rows sustain 32+ warm checks");
+        check(r.first_check_lexical <
+                  PersistentContentLoopGuard::kMinLexicalPermille,
+              "B-3.1c: short-JSON-row lexical density stays below threshold");
+        check(!r.stopped,
+              "B-3.1c: extended short JSON rows exempt via lexical gate (load-bearing)");
+    }
+
+    // --- MUST trigger: alternating cue + FULL Studio notice + extra sentence ---
+    // B-3.1b: the guard's internal 8 KiB tail sees >= 4 fragment repeats where
+    // the old 2048-byte caller tail saw < 4 (cycle ~743 bytes).
+    {
+        const std::string echo = build_cue_notice_echo(60);
+        const std::string tail2048 =
+            echo.size() > 2048 ? echo.substr(echo.size() - 2048) : echo;
+        const std::string tail8192 =
+            echo.size() > 8192 ? echo.substr(echo.size() - 8192) : echo;
+        const int repeats2048 = count_cue_notice_fragment_repeats(tail2048);
+        const int repeats8192 = count_cue_notice_fragment_repeats(tail8192);
+        std::printf("  [16/16] full-notice echo cycle=%zuB repeats@2048=%d "
+                    "repeats@8192=%d\n",
+                    echo.size() / 60, repeats2048, repeats8192);
+        check(repeats2048 < 4,
+              "B-3.1b: old 2048-byte tail sees < 4 repeats (would never stop)");
+        check(repeats8192 >= 4,
+              "B-3.1b: 8 KiB tail sees >= 4 repeats of the full notice echo");
+
+        PersistentContentLoopGuard g;
+        const auto r = run_content_stream(g, 1400, [&](int i) {
+            const size_t pos = (static_cast<size_t>(i) * 32) % echo.size();
+            return std::make_pair(static_cast<int64_t>(80000 + i),
+                                  echo.substr(pos, 32));
+        });
+        std::printf("  [16/16] full-notice echo   stopped=%d tokens_at_stop=%d "
+                    "tail_bytes=%zu\n",
+                    r.stopped ? 1 : 0, r.tokens_at_stop, g.cue_notice_tail.size());
+        check(r.stopped,
+              "B-3.1b: full-notice + extra-sentence echo MUST trigger via internal tail");
+        check(g.cue_notice_tail.size() <=
+                  PersistentContentLoopGuard::kCueNoticeTailCap,
+              "B-3.1b: internal cue/notice tail stays bounded at 8 KiB");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2571,6 +2962,7 @@ int main() {
     test_session_slots_p2c_http_integration();
     test_persistent_budget_notice_cue_echo_content_guard();
     test_persistent_content_guard_window_coverage_b1_b4();
+    test_persistent_content_guard_union_coverage_b31();
     std::printf("Sprint C summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

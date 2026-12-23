@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -876,6 +877,356 @@ static void test_apply_layernorm_f32_host() {
     }
 }
 
+// ============================================================================
+// Audit A-2.1: prefix-ring capture LRU model (pinned-foreign cap + root stamp)
+//
+// Pure model reproducing the engine's save_prefix_boundaries KV-capture rules:
+//  - ring capacity in blocks (max_ram_blocks from plan_prefix_capture_guard),
+//  - evict_prefix_kv_if_needed: LRU victim among non-pinned entries, with the
+//    engine's all-pinned fallback (LRU overall),
+//  - reverse-order touch of existing chain blocks before insert,
+//  - position-based candidate selection (prefix_capture_block_within_cap) against
+//    the A-2.1a effective cap (foreign pinned blocks subtracted),
+//  - inserts in increasing chain-position order with last_use = ++clock,
+//  - A-2.1b final reverse-order restamp mirroring stamp_chain_root_last
+//    (session_parking.hpp): positions high -> low so the root is stamped LAST
+//    and holds the newest last_use.
+// Hash ids are small ints; `resident` models ResidentMap (current-sequence hash
+// per position) for the own-chain predicate resident_.matches(block_idx, hash).
+// ============================================================================
+struct ModelRingEntry {
+    uint64_t last_use = 0;
+    int block_idx = -1;
+    bool pinned = false;
+};
+
+struct ModelRing {
+    std::map<int, ModelRingEntry> entries; // key = block hash id
+    uint64_t clock = 0;
+    size_t cap_blocks = 0;
+    bool disk_spill = false;
+    size_t evictions = 0;
+    size_t spilled = 0;
+
+    bool present(int h) const { return entries.find(h) != entries.end(); }
+
+    const ModelRingEntry* find_entry(int h) const {
+        const auto it = entries.find(h);
+        return it == entries.end() ? nullptr : &it->second;
+    }
+
+    // evict_prefix_kv_if_needed(1 block): LRU among non-pinned; all-pinned fallback.
+    void evict_if_needed() {
+        while (!entries.empty() && entries.size() + 1 > cap_blocks) {
+            auto victim = entries.end();
+            for (auto it = entries.begin(); it != entries.end(); ++it) {
+                if (it->second.pinned) continue;
+                if (victim == entries.end() || it->second.last_use < victim->second.last_use) {
+                    victim = it;
+                }
+            }
+            if (victim == entries.end()) {
+                victim = entries.begin();
+                for (auto it = entries.begin(); it != entries.end(); ++it) {
+                    if (it->second.last_use < victim->second.last_use) victim = it;
+                }
+            }
+            if (disk_spill) ++spilled;
+            entries.erase(victim);
+            ++evictions;
+        }
+    }
+
+    // Insert path of save_prefix_boundaries: evict first, then insert only if it fits.
+    bool insert(int h, int block_idx) {
+        if (present(h)) return false;
+        evict_if_needed();
+        if (entries.size() + 1 > cap_blocks) return false;
+        ModelRingEntry e;
+        e.last_use = ++clock;
+        e.block_idx = block_idx;
+        entries.emplace(h, e);
+        return true;
+    }
+
+    void pin(int h) {
+        const auto it = entries.find(h);
+        if (it != entries.end()) {
+            it->second.pinned = true;
+            it->second.last_use = ++clock;
+        }
+    }
+};
+
+struct ModelCaptureOut {
+    std::vector<int> selected_positions;
+    size_t pinned_foreign = 0;
+    hs::PrefixCaptureGuardPlan effective_guard{};
+};
+
+// Models one save_prefix_boundaries KV capture of `chain` (hash id per position,
+// position 0 = root). pinned_cap_fix / root_stamp_fix toggle the A-2.1a / A-2.1b
+// fixes so pre-fix behavior can be contrasted in the same model.
+static ModelCaptureOut model_capture(ModelRing& ring, const std::vector<int>& resident,
+                                     const std::vector<int>& chain, bool disk_spill,
+                                     bool pinned_cap_fix, bool root_stamp_fix) {
+    ModelCaptureOut out;
+    ring.disk_spill = disk_spill;
+    const hs::PrefixCaptureGuardPlan guard =
+        hs::plan_prefix_capture_guard(ring.cap_blocks, 1, disk_spill);
+
+    // Touch existing blocks in reverse order so the root stays newest (engine loop).
+    for (int idx = static_cast<int>(chain.size()) - 1; idx >= 0; --idx) {
+        const auto it = ring.entries.find(chain[size_t(idx)]);
+        if (it != ring.entries.end()) {
+            it->second.last_use = ++ring.clock;
+            it->second.block_idx = idx;
+        }
+    }
+    // need_save: chain positions whose hash is not in the ring.
+    std::vector<int> need_save;
+    for (int b = 0; b < static_cast<int>(chain.size()); ++b) {
+        if (!ring.present(chain[size_t(b)])) need_save.push_back(b);
+    }
+    // A-2.1a: foreign pinned blocks reduce the effective cap.
+    out.effective_guard = guard;
+    if (pinned_cap_fix) {
+        out.pinned_foreign = hs::count_pinned_foreign_prefix_blocks(
+            ring.entries,
+            [&](int h, int block_idx) {
+                return block_idx >= 0 && size_t(block_idx) < resident.size() &&
+                       resident[size_t(block_idx)] == h;
+            });
+        out.effective_guard =
+            hs::prefix_capture_guard_with_pinned_foreign(guard, out.pinned_foreign);
+    }
+    // Position-based selection (engine compaction loop).
+    if (guard.truncate_to_ram_cap) {
+        for (int b : need_save) {
+            if (hs::prefix_capture_block_within_cap(b, out.effective_guard)) {
+                out.selected_positions.push_back(b);
+            }
+        }
+    } else {
+        out.selected_positions = need_save;
+    }
+    // Inserts in increasing position order (engine batch loop preserves order).
+    for (int b : out.selected_positions) {
+        ring.insert(chain[size_t(b)], b);
+    }
+    // A-2.1b: final reverse-order restamp (stamp_chain_root_last semantics).
+    if (root_stamp_fix) {
+        for (int b = static_cast<int>(chain.size()) - 1; b >= 0; --b) {
+            const auto it = ring.entries.find(chain[size_t(b)]);
+            if (it != ring.entries.end()) it->second.last_use = ++ring.clock;
+        }
+    }
+    return out;
+}
+
+// ============================================================================
+// Audit A-2.1a helpers: foreign-pinned counting + effective-cap guard
+// ============================================================================
+static void test_pinned_foreign_cap_helpers() {
+    // count_pinned_foreign_prefix_blocks over a model ring.
+    {
+        ModelRing ring;
+        ring.cap_blocks = 8;
+        const std::vector<int> resident = {100, 101, 102, 7};
+        const auto own = [&](int h, int block_idx) {
+            return block_idx >= 0 && size_t(block_idx) < resident.size() &&
+                   resident[size_t(block_idx)] == h;
+        };
+        check(hs::count_pinned_foreign_prefix_blocks(ring.entries, own) == 0,
+              "A-2.1a count: empty ring -> 0");
+
+        ring.insert(1, 0); ring.pin(1);   // foreign pinned
+        ring.insert(2, 1); ring.pin(2);   // foreign pinned
+        ring.insert(7, 3); ring.pin(7);   // own-chain pinned (resident[3] == 7)
+        ring.insert(3, 2);                // foreign, NOT pinned
+        ring.insert(4, -1); ring.pin(4);  // pinned, unknown block_idx -> conservative foreign
+        check(hs::count_pinned_foreign_prefix_blocks(ring.entries, own) == 3,
+              "A-2.1a count: foreign+unknown pinned counted, own-chain pinned excluded");
+    }
+
+    // prefix_capture_guard_with_pinned_foreign.
+    const auto base = hs::plan_prefix_capture_guard(4000, 1000, false); // 4 blocks, truncate
+    check(base.max_ram_blocks == 4 && base.truncate_to_ram_cap,
+          "A-2.1a base guard 4 blocks / truncate on");
+    auto g = hs::prefix_capture_guard_with_pinned_foreign(base, 0);
+    check(g.max_ram_blocks == 4 && g.truncate_to_ram_cap &&
+          g.capture_batch_blocks == base.capture_batch_blocks,
+          "A-2.1a guard identity with 0 pinned foreign");
+    g = hs::prefix_capture_guard_with_pinned_foreign(base, 2);
+    check(g.max_ram_blocks == 2, "A-2.1a guard subtracts 2 pinned foreign (4->2)");
+    g = hs::prefix_capture_guard_with_pinned_foreign(base, 4);
+    check(g.max_ram_blocks == 0, "A-2.1a guard clamps at 0 when pinned == cap");
+    g = hs::prefix_capture_guard_with_pinned_foreign(base, 7);
+    check(g.max_ram_blocks == 0, "A-2.1a guard clamps at 0 when pinned > cap");
+
+    const auto spill = hs::plan_prefix_capture_guard(4000, 1000, true); // truncate off
+    g = hs::prefix_capture_guard_with_pinned_foreign(spill, 2);
+    check(g.max_ram_blocks == spill.max_ram_blocks && !g.truncate_to_ram_cap,
+          "A-2.1a disk-spill guard unchanged by pinned foreign");
+
+    const auto zero = hs::plan_prefix_capture_guard(0, 1000, false);
+    g = hs::prefix_capture_guard_with_pinned_foreign(zero, 3);
+    check(g.max_ram_blocks == 0 && g.truncate_to_ram_cap,
+          "A-2.1a zero-cap guard stays 0 with pinned foreign");
+}
+
+// ============================================================================
+// Audit A-2.1a/b: LRU model scenarios (a) foreign eviction, (b) pinned cap,
+// (c) root-stamp eviction order, (d) disk-spill unchanged
+// ============================================================================
+static void test_prefix_ring_lru_model() {
+    // ---- (a) full ring of foreign blocks: new chain selected, foreign evicted ----
+    {
+        ModelRing ring;
+        ring.cap_blocks = 4;
+        for (int h = 1; h <= 4; ++h) ring.insert(h, h - 1); // foreign, stamps 1..4
+        const std::vector<int> chain = {100, 101, 102, 103, 104, 105};
+        const std::vector<int> resident = chain;
+        const auto out = model_capture(ring, resident, chain, false, true, true);
+        check(out.selected_positions == std::vector<int>({0, 1, 2, 3}),
+              "(a) selects leading 4 of 6 chain positions");
+        check(out.pinned_foreign == 0, "(a) no pinned foreign blocks");
+        check(ring.present(100) && ring.present(101) && ring.present(102) && ring.present(103),
+              "(a) new chain leading blocks resident (incl. root)");
+        check(!ring.present(1) && !ring.present(2) && !ring.present(3) && !ring.present(4),
+              "(a) all foreign blocks evicted");
+        check(ring.evictions == 4, "(a) exactly 4 evictions, all foreign");
+        check(!ring.present(104) && !ring.present(105),
+              "(a) chain tail beyond cap not captured");
+        check(ring.entries.size() == 4, "(a) ring at cap after capture");
+    }
+
+    // ---- (b) pinned foreign blocks reduce the effective cap; no self-eviction ----
+    {
+        ModelRing ring;
+        ring.cap_blocks = 6;
+        for (int h = 1; h <= 6; ++h) ring.insert(h, h - 1);
+        ring.pin(1); ring.pin(2); // 2 pinned foreign + 4 evictable foreign (full)
+        const std::vector<int> chain = {100, 101, 102, 103, 104, 105, 106, 107};
+        const std::vector<int> resident = chain;
+
+        // Pre-fix (cap NOT reduced): selects 6 -> inserting evicts its own root.
+        ModelRing ring_bad = ring;
+        const auto bad = model_capture(ring_bad, resident, chain, false, false, true);
+        check(bad.selected_positions.size() == 6,
+              "(b) pre-fix selects 6 (cap ignores pinned foreign)");
+        check(!ring_bad.present(100),
+              "(b) pre-fix: own root block 0 evicted by own insert (the bug)");
+
+        // Fixed: effective cap 6-2=4 -> truncated to fit exactly, no self-eviction.
+        const auto out = model_capture(ring, resident, chain, false, true, true);
+        check(out.pinned_foreign == 2, "(b) pinned foreign counted == 2");
+        check(out.effective_guard.max_ram_blocks == 4, "(b) effective cap == 6-2 == 4");
+        check(out.selected_positions == std::vector<int>({0, 1, 2, 3}),
+              "(b) new chain truncated to fit exactly besides pinned foreign");
+        check(ring.present(100) && ring.present(101) && ring.present(102) && ring.present(103),
+              "(b) all selected blocks resident incl. root (no self-eviction)");
+        check(ring.present(1) && ring.present(2), "(b) pinned foreign blocks untouched");
+        check(!ring.present(3) && !ring.present(4) && !ring.present(5) && !ring.present(6),
+              "(b) evictable foreign blocks evicted");
+        check(ring.evictions == 4, "(b) exactly 4 evictions, all foreign");
+        check(ring.entries.size() == 6, "(b) ring full at cap, no overflow");
+    }
+
+    // ---- (b2) own-chain pinned blocks are NOT double-counted as foreign ----
+    {
+        ModelRing ring;
+        ring.cap_blocks = 6;
+        ring.insert(100, 0); ring.pin(100); // own-chain pinned root (position 0)
+        ring.insert(1, 0); ring.pin(1);     // foreign pinned
+        ring.insert(2, 1); ring.pin(2);     // foreign pinned
+        for (int h = 3; h <= 5; ++h) ring.insert(h, h - 1); // foreign non-pinned (full)
+        const std::vector<int> chain = {100, 101, 102, 103, 104, 105, 106, 107};
+        const std::vector<int> resident = chain; // position 0 owns hash 100
+        const auto out = model_capture(ring, resident, chain, false, true, true);
+        check(out.pinned_foreign == 2,
+              "(b2) own-chain pinned root excluded from foreign count");
+        check(out.effective_guard.max_ram_blocks == 4, "(b2) effective cap == 6-2 == 4");
+        check(out.selected_positions == std::vector<int>({1, 2, 3}),
+              "(b2) positions 1..3 selected (root already resident, not double-counted)");
+        check(ring.present(100) && ring.present(101) && ring.present(102) && ring.present(103),
+              "(b2) chain positions 0..3 resident after capture");
+        check(ring.entries.size() == 6, "(b2) ring at cap after capture");
+    }
+
+    // ---- (c) root stamped newest -> survives another chat's inserts longest ----
+    {
+        ModelRing ring;
+        ring.cap_blocks = 4;
+        const std::vector<int> chain_a = {100, 101, 102, 103};
+        const std::vector<int> resident_a = chain_a;
+        model_capture(ring, resident_a, chain_a, false, true, true);
+        const auto* e0 = ring.find_entry(100);
+        const auto* e1 = ring.find_entry(101);
+        const auto* e2 = ring.find_entry(102);
+        const auto* e3 = ring.find_entry(103);
+        check(e0 && e1 && e2 && e3, "(c) chain A fully resident after capture");
+        check(e0 && e1 && e2 && e3 &&
+              e0->last_use > e1->last_use && e1->last_use > e2->last_use &&
+              e2->last_use > e3->last_use,
+              "(c) root stamped newest (last_use strictly decreasing with position)");
+
+        // Another chat B inserts 3 blocks into the full ring: A's TAIL goes first.
+        ring.insert(200, 0);
+        ring.insert(201, 0);
+        ring.insert(202, 0);
+        check(!ring.present(103) && !ring.present(102) && !ring.present(101),
+              "(c) another chat evicts A's tail blocks first");
+        check(ring.present(100), "(c) root block 0 survives another chat's inserts");
+        check(ring.present(200) && ring.present(201) && ring.present(202),
+              "(c) chat B blocks resident");
+
+        // Pre-fix ordering (no final restamp): root is OLDEST -> evicted first.
+        ModelRing ring_bad;
+        ring_bad.cap_blocks = 4;
+        model_capture(ring_bad, resident_a, chain_a, false, true, false);
+        const auto* b0 = ring_bad.find_entry(100);
+        const auto* b3 = ring_bad.find_entry(103);
+        check(b0 && b3 && b0->last_use < b3->last_use,
+              "(c) pre-fix: root is oldest of its chain (the bug)");
+        ring_bad.insert(200, 0);
+        check(!ring_bad.present(100),
+              "(c) pre-fix: another chat evicts the root first");
+    }
+
+    // ---- (d) disk-spill enabled: no truncation, path unchanged by the fix ----
+    {
+        ModelRing ring;
+        ring.cap_blocks = 4;
+        ring.disk_spill = true;
+        for (int h = 1; h <= 4; ++h) ring.insert(h, h - 1);
+        ring.pin(1); ring.pin(2); // 2 pinned foreign + 2 evictable foreign (full)
+        const std::vector<int> chain = {100, 101, 102, 103, 104, 105, 106, 107};
+        const std::vector<int> resident = chain;
+
+        const auto out = model_capture(ring, resident, chain, true, true, true);
+        check(!out.effective_guard.truncate_to_ram_cap,
+              "(d) spill guard does not truncate");
+        check(out.effective_guard.max_ram_blocks == 4,
+              "(d) spill guard cap unchanged by pinned foreign");
+        check(out.selected_positions.size() == 8,
+              "(d) no truncation: all 8 candidates selected");
+        check(out.pinned_foreign == 2, "(d) pinned foreign counted (unused on spill path)");
+
+        // Selection identical with the A-2.1a fix disabled (spill path untouched).
+        ModelRing ring2;
+        ring2.cap_blocks = 4;
+        ring2.disk_spill = true;
+        for (int h = 1; h <= 4; ++h) ring2.insert(h, h - 1);
+        ring2.pin(1); ring2.pin(2);
+        const auto out2 = model_capture(ring2, resident, chain, true, false, true);
+        check(out2.selected_positions == out.selected_positions,
+              "(d) selection identical with/without pinned-cap fix on spill path");
+        check(ring.spilled > 0, "(d) evictions spill to disk (modeled as persisted)");
+        check(ring.present(1) && ring.present(2), "(d) pinned foreign never evicted");
+    }
+}
+
 int main() {
     test_constants();
     test_safe_arith();
@@ -890,6 +1241,8 @@ int main() {
     test_plan_prefix_capture_guard();
     test_select_prefix_capture_blocks();
     test_prefix_capture_full_ring_sim();
+    test_pinned_foreign_cap_helpers();
+    test_prefix_ring_lru_model();
     test_dsa_alpha_regime_bit();
     test_apply_layernorm_f32_host();
 

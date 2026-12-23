@@ -1676,26 +1676,36 @@ inline bool persistent_marker_word_is_negation(const char* word, size_t wlen) no
     return wlen >= 3 && word[wlen - 3] == 'n' && word[wlen - 2] == '\'' && word[wlen - 1] == 't';
 }
 
-// B4 (Opus Window #1): exact goal-met marker rule. A bracketed marker ([VERIFIED] /
-// [GOAL_MET], ASCII case-insensitive) counts ONLY when, after right-trimming trailing
-// whitespace and repeatedly stripping trailing sentence punctuation ('.', '!', '?', ',',
-// ';', ':') interleaved with whitespace, the text ENDS with the marker. This covers both
-// accepted shapes: the marker as the last token ("... all verified [VERIFIED]") and the
-// marker on a line by itself as the last non-empty line ("...\n[VERIFIED]\n"). A marker
-// embedded mid-sentence with text after it never counts, so restating the instructions
-// (both default cues contain "[VERIFIED]" mid-text) or writing "I will emit [VERIFIED]
-// later" cannot false-trigger goal_met. Negation guard: when one of the up-to-two words
-// preceding the marker on the SAME line is a negation (see
-// persistent_marker_word_is_negation), the marker does not count, so
-// "Not yet [VERIFIED]" is not a goal-met signal. (This end-anchored rule subsumes the
-// old 64-char tail-window substring check: an end-anchored marker always lies within it.)
+// B4 (Opus Window #1) + B-3.4b (Opus Window #1 re-audit P2): exact goal-met
+// marker rule. A bracketed marker ([VERIFIED] / [GOAL_MET], ASCII
+// case-insensitive) counts ONLY when, after right-trimming trailing whitespace
+// and repeatedly stripping trailing sentence punctuation ('.', '!', ',', ';',
+// ':') and markdown/emphasis wrappers ('*', '_', backtick, '"', '\'', ')')
+// interleaved with whitespace, the text ENDS with the marker. This covers both
+// accepted shapes: the marker as the last token ("... all verified [VERIFIED]")
+// and the marker on a line by itself as the last non-empty line ("...\n[VERIFIED]\n"),
+// plus wrapped forms ("**[VERIFIED]**", "`[VERIFIED]`", "\"[VERIFIED]\"").
+// B-3.4b: '?' is deliberately NOT stripped — "Is this [VERIFIED]?" asks about
+// the marker instead of declaring it, so it must NOT count as goal met. A marker
+// embedded mid-sentence with text after it never counts, so restating the
+// instructions (both default cues contain "[VERIFIED]" mid-text) or writing
+// "I will emit [VERIFIED] later" cannot false-trigger goal_met. Negation guard:
+// when one of the up-to-two words preceding the marker on the SAME line and the
+// SAME sentence is a negation (see persistent_marker_word_is_negation), the
+// marker does not count, so "Not yet [VERIFIED]" is not a goal-met signal;
+// B-3.4b: the backward scan stops at sentence boundaries ('.', '!', '?', ';',
+// ':'), so "No open issues yet. [VERIFIED]" IS accepted (the negation belongs
+// to the previous sentence). (This end-anchored rule subsumes the old 64-char
+// tail-window substring check: an end-anchored marker always lies within it.)
 inline bool has_persistent_goal_met_marker(const std::string& text) noexcept {
     size_t end = text.size();
     for (;;) {
         while (end > 0 && std::isspace(static_cast<unsigned char>(text[end - 1]))) --end;
         if (end == 0) return false;
         const char c = text[end - 1];
-        if (c == '.' || c == '!' || c == '?' || c == ',' || c == ';' || c == ':') {
+        if (c == '.' || c == '!' || c == ',' || c == ';' || c == ':' ||
+            c == '*' || c == '_' || c == '`' || c == '"' || c == '\'' ||
+            c == ')') {
             --end;
             continue;
         }
@@ -1716,14 +1726,24 @@ inline bool has_persistent_goal_met_marker(const std::string& text) noexcept {
             }
         }
         if (!eq) continue;
-        // Negation guard: scan back up to 2 words on the same line (never cross '\n').
+        // Negation guard: scan back up to 2 words on the same line (never cross
+        // '\n') and never across a sentence boundary ('.', '!', '?', ';', ':'),
+        // so "No open issues yet. [VERIFIED]" is accepted while
+        // "Not yet [VERIFIED]" is still rejected.
         size_t pos = mstart;
         for (int w = 0; w < 2; ++w) {
+            bool sentence_boundary = false;
             while (pos > 0 && text[pos - 1] != '\n' &&
                    !std::isalnum(static_cast<unsigned char>(text[pos - 1])) &&
                    text[pos - 1] != '\'') {
+                const char c = text[pos - 1];
+                if (c == '.' || c == '!' || c == '?' || c == ';' || c == ':') {
+                    sentence_boundary = true;
+                    break;
+                }
                 --pos;
             }
+            if (sentence_boundary) break;
             if (pos == 0 || text[pos - 1] == '\n') break;
             size_t wend = pos;
             while (pos > 0 && text[pos - 1] != '\n' &&
@@ -2014,10 +2034,14 @@ inline int count_cue_notice_fragment_repeats(const std::string& recent_content_t
     return best;
 }
 
-// B1 (Opus Window #1, Scope 3): content-phase anti-loop guard with window-coverage
-// semantics. Replaces the old "trailing 24-gram repeated 4x anywhere in the window"
+// B1 (Opus Window #1, Scope 3) + B-3.1a/b/c (Opus Window #1 re-audit P2):
+// content-phase anti-loop guard with UNION window-coverage semantics.
+// Replaces the old "trailing 24-gram repeated 4x anywhere in the window"
 // rule, which cut valid structured output (zero matrices, identical JSON rows,
-// Markdown tables, boilerplate test functions) once 1024 content tokens elapsed.
+// Markdown tables, boilerplate test functions) once 1024 content tokens elapsed,
+// and the first window-coverage version whose metric took the MAX coverage of a
+// SINGLE n-gram (~24/P for repeat period P), which missed longer-period loops
+// (P=33 -> 73%, P=100 -> 26%, P=256 -> 9% -> never stopped).
 //
 // Exact stop rule, evaluated at check points (callers gate the every-kCheckEvery
 // content-token cadence):
@@ -2027,41 +2051,70 @@ inline int count_cue_notice_fragment_repeats(const std::string& recent_content_t
 //  2. Warm-up: fewer than kMinTokensWarmup content tokens -> never stop.
 //  3. Cue/notice prong: any known cue/notice fragment occurring >= kMinRepeats
 //     times in the recent content text stops immediately once the window is
-//     saturated (no coverage or streak requirement). This catches the verifier
-//     echo loop, whose period (cue + notice text) is far longer than kNGramLen
-//     tokens, so the coverage prong below cannot see it.
-//  4. Coverage prong: stop when the window coverage metric (below) is
-//     >= kCoveragePermille at kConsecutiveChecks consecutive check points; the
-//     streak resets whenever a check falls below the threshold.
+//     saturated (no coverage or streak requirement). The scanned text is the
+//     guard's own bounded kCueNoticeTailCap (8 KiB) recent-content tail, fed
+//     from every observed piece (B-3.1b: the old 2048-byte caller tail held
+//     exactly 4 repeats of Studio's 265-byte STUDIO NOTICE, so one extra
+//     sentence per cycle dropped the count below threshold and the echo loop
+//     never stopped), plus any caller-passed text (max of both counts).
+//  4. Coverage prong (B-3.1a + B-3.1c): stop when the UNION window coverage
+//     metric (below) is >= kCoveragePermille AND the window's natural-language
+//     lexical density (alphabetic word-token ratio, below) is >=
+//     kMinLexicalPermille, sustained for kConsecutiveChecks consecutive check
+//     points (~2048 tokens); the streak resets whenever a check falls below
+//     either threshold. The lexical-density gate exempts valid constant
+//     structured output (matrices / identity rows / JSON rows are mostly
+//     digits and punctuation) from the coverage prong while still cutting
+//     natural-language paragraph loops of any period <= ~256 tokens.
 //
-// Window coverage metric (deterministic, O(window), zero-allocation): over the
-// sliding window of the last kWindowCap content tokens, hash every kNGramLen-token
-// n-gram (FNV-1a, ThinkLoopDetector::hash_ngram). For each distinct n-gram hash
-// occurring >= kMinRepeats times, compute how many window tokens are covered by
-// the union of its occurrence spans; the metric is the maximum coverage over all
-// hashes, in permille of the window size. A tight degenerate loop (repeat period
-// <= ~kNGramLen tokens) covers ~100% of the window; valid structured output whose
-// repeated rows are longer than ~32 tokens stays well below 75%. The metric never
-// consults prompt n-grams, so the old prompt-quote raise bypass (raise=false) is
-// inherent: echoed prompt text can never desensitize the guard. (64-bit FNV-1a
-// hash collisions are neglected; probability ~1e-19 per pair.)
+// Union window coverage metric (deterministic, O(window), zero-allocation):
+// over the sliding window of the last kWindowCap content tokens, hash every
+// kNGramLen-token n-gram (FNV-1a, ThinkLoopDetector::hash_ngram). For each
+// distinct n-gram hash occurring >= kMinRepeats times, mark every window token
+// position covered by ANY of its occurrence spans; the metric is the fraction
+// of window tokens covered by the union over ALL such repeated n-grams, in
+// permille of the window size. For a pure period-P loop every position is
+// covered whenever P <= ~kWindowCap/kMinRepeats (256 for 1024/4), so periods
+// 8..256 all read ~1000‰ (the old single-n-gram max read only ~24/P); the
+// coverage collapses for P > ~256, exactly recovering the period range the
+// original trailing-n-gram rule caught. The metric never consults prompt
+// n-grams, so the old prompt-quote raise bypass (raise=false) is inherent:
+// echoed prompt text can never desensitize the guard. (64-bit FNV-1a hash
+// collisions are neglected; probability ~1e-19 per pair.)
+//
+// Lexical density metric: fraction of window tokens whose decoded piece
+// contains at least one ASCII alphabetic character, in permille. Fed from the
+// same pieces as the token ring (observe()), so it stays aligned with the
+// coverage window; tokens pushed without text count as non-alphabetic.
 struct PersistentContentLoopGuard {
     static constexpr int kWindowCap = 1024;
     static constexpr int kNGramLen = 24;
     static constexpr int kMinRepeats = 4;
     static constexpr int kMinTokensWarmup = 1024;
     static constexpr int kCheckEvery = 64;
-    static constexpr int kCoveragePermille = 750; // 75.0%
-    static constexpr int kConsecutiveChecks = 2;
+    static constexpr int kCoveragePermille = 990; // 99.0% union coverage
+    static constexpr int kConsecutiveChecks = 32; // ~2048 sustained tokens
+    // B-3.1c: minimum alphabetic word-token ratio for the coverage prong
+    // (0.30); matrices/JSON rows sit well below, natural language well above.
+    static constexpr int kMinLexicalPermille = 300;
+    // B-3.1b: bounded recent-content text tail feeding the cue/notice prong.
+    static constexpr size_t kCueNoticeTailCap = 8192;
     static constexpr size_t kMaxMarkerLen = 12; // "[TOOL_CALLS]" / "</parameter>"
 
     std::array<int64_t, kWindowCap> ring{};
+    // B-3.1c: per-token flag — the token's decoded piece contains >= 1 ASCII
+    // alphabetic character (natural-language lexical density source). Kept in
+    // lockstep with ring (same head/count).
+    std::array<uint8_t, kWindowCap> alpha_ring{};
     int head = 0;
     int count = 0;
     int64_t tokens_seen = 0;
     int coverage_streak = 0;
     bool tool_call_active = false;
     std::string marker_probe;
+    // B-3.1b: bounded recent-content text tail (<= kCueNoticeTailCap bytes)
+    // feeding the cue/notice fragment prong, appended from observed pieces.
+    std::string cue_notice_tail;
 
     void reset() noexcept {
         head = 0;
@@ -2070,10 +2123,13 @@ struct PersistentContentLoopGuard {
         coverage_streak = 0;
         tool_call_active = false;
         marker_probe.clear();
+        alpha_ring.fill(0);
+        cue_notice_tail.clear();
     }
 
     void push(int64_t tok) noexcept {
         ring[static_cast<size_t>(head)] = tok;
+        alpha_ring[static_cast<size_t>(head)] = 0;
         head = (head + 1) % kWindowCap;
         if (count < kWindowCap) ++count;
         ++tokens_seen;
@@ -2111,8 +2167,25 @@ struct PersistentContentLoopGuard {
         }
     }
 
+    // Feeds one decoded content token: pushes the token id, records whether
+    // its piece is alphabetic (lexical density), appends the piece to the
+    // bounded cue/notice tail, and scans for tool-call start markers.
     void observe(int64_t tok, const std::string& piece) noexcept {
         push(tok);
+        if (!piece.empty()) {
+            const size_t slot =
+                static_cast<size_t>((head + kWindowCap - 1) % kWindowCap);
+            for (const unsigned char ch : piece) {
+                if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+                    alpha_ring[slot] = 1;
+                    break;
+                }
+            }
+            cue_notice_tail += piece;
+            if (cue_notice_tail.size() > kCueNoticeTailCap) {
+                cue_notice_tail.erase(0, cue_notice_tail.size() - kCueNoticeTailCap);
+            }
+        }
         observe_piece(piece);
     }
 
@@ -2125,20 +2198,21 @@ struct PersistentContentLoopGuard {
         return count;
     }
 
-    // Deterministic window coverage metric in permille [0, 1000] (see struct doc).
+    // Deterministic UNION window coverage metric in permille [0, 1000] (see
+    // struct doc): two passes over the window's n-gram positions. Pass 1 counts
+    // occurrences per distinct n-gram hash; pass 2 marks every token position
+    // covered by any occurrence span of a hash occurring >= kMinRepeats times.
+    // Fixed open-addressing table; 2048 slots > max 1001 distinct n-grams, so
+    // probing always terminates. Zero-initialized per call (count == 0 = empty).
     int window_coverage_permille() const noexcept {
         const int W = count;
         if (W < kNGramLen) return 0;
         int64_t linear[kWindowCap];
         linearize(linear);
         const int positions = W - kNGramLen + 1;
-        // Fixed open-addressing table; 2048 slots > max 1001 distinct n-grams, so
-        // probing always terminates. Zero-initialized per call (count == 0 = empty).
         struct Slot {
             uint64_t key;
             int count;
-            int covered;
-            int last_end;
         };
         Slot table[2048] = {};
         for (int i = 0; i < positions; ++i) {
@@ -2147,45 +2221,69 @@ struct PersistentContentLoopGuard {
             while (table[slot].count != 0 && table[slot].key != h) {
                 slot = (slot + 1) & 2047u;
             }
-            Slot& s = table[slot];
-            if (s.count == 0) {
-                s.key = h;
-                s.count = 1;
-                s.covered = kNGramLen;
-                s.last_end = i + kNGramLen;
+            if (table[slot].count == 0) {
+                table[slot].key = h;
+                table[slot].count = 1;
             } else {
-                ++s.count;
-                const int new_end = i + kNGramLen;
-                if (i >= s.last_end) {
-                    s.covered += kNGramLen;
-                    s.last_end = new_end;
-                } else if (new_end > s.last_end) {
-                    s.covered += new_end - s.last_end;
-                    s.last_end = new_end;
+                ++table[slot].count;
+            }
+        }
+        uint8_t covered[kWindowCap] = {};
+        for (int i = 0; i < positions; ++i) {
+            const uint64_t h = ThinkLoopDetector::hash_ngram(linear + i, kNGramLen);
+            size_t slot = static_cast<size_t>(h) & 2047u;
+            while (table[slot].count != 0 && table[slot].key != h) {
+                slot = (slot + 1) & 2047u;
+            }
+            if (table[slot].count >= kMinRepeats) {
+                for (int j = 0; j < kNGramLen; ++j) {
+                    covered[i + j] = 1;
                 }
             }
         }
-        int best = 0;
-        for (int i = 0; i < 2048; ++i) {
-            if (table[i].count >= kMinRepeats) {
-                const int permille = static_cast<int>(
-                    (static_cast<int64_t>(table[i].covered) * 1000) / W);
-                if (permille > best) best = permille;
-            }
+        int covered_tokens = 0;
+        for (int i = 0; i < W; ++i) {
+            covered_tokens += covered[i] != 0 ? 1 : 0;
         }
-        return best;
+        return static_cast<int>(
+            (static_cast<int64_t>(covered_tokens) * 1000) / W);
     }
 
-    // Check point (callers gate the every-kCheckEvery cadence). recent_content_text
-    // is the recent decoded content tail feeding the cue/notice prong; pass an empty
-    // string to disable that prong. Returns true when the guard demands a stop.
+    // B-3.1c: natural-language lexical density of the window in permille
+    // [0, 1000] — fraction of window tokens whose decoded piece contains at
+    // least one ASCII alphabetic character.
+    int window_lexical_permille() const noexcept {
+        const int W = count;
+        if (W <= 0) return 0;
+        const int start = (count < kWindowCap) ? 0 : head;
+        int alpha = 0;
+        for (int i = 0; i < count; ++i) {
+            alpha += alpha_ring[static_cast<size_t>((start + i) % kWindowCap)] != 0
+                         ? 1
+                         : 0;
+        }
+        return static_cast<int>((static_cast<int64_t>(alpha) * 1000) / W);
+    }
+
+    // Check point (callers gate the every-kCheckEvery cadence). Returns true
+    // when the guard demands a stop. The cue/notice prong scans the guard's own
+    // bounded kCueNoticeTailCap recent-content tail (fed from observed pieces)
+    // plus the caller-passed `recent_content_text` (max of both counts; pass an
+    // empty string to add nothing). The coverage prong requires BOTH union
+    // coverage >= kCoveragePermille AND lexical density >= kMinLexicalPermille,
+    // sustained for kConsecutiveChecks consecutive checks.
     bool check(const std::string& recent_content_text) noexcept {
         if (tool_call_active) return false; // never cut inside a tool call
         if (!warmed_up()) return false;
-        if (count_cue_notice_fragment_repeats(recent_content_text) >= kMinRepeats) {
+        const int tail_repeats =
+            count_cue_notice_fragment_repeats(cue_notice_tail);
+        const int passed_repeats =
+            count_cue_notice_fragment_repeats(recent_content_text);
+        if (std::max(tail_repeats, passed_repeats) >= kMinRepeats) {
             return true; // cue/notice echo: kMinRepeats repeats suffice at saturation
         }
-        if (window_coverage_permille() >= kCoveragePermille) {
+        if (window_coverage_permille() >= kCoveragePermille &&
+            window_lexical_permille() >= kMinLexicalPermille) {
             ++coverage_streak;
             return coverage_streak >= kConsecutiveChecks;
         }

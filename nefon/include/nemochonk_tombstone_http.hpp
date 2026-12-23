@@ -643,6 +643,8 @@ struct TombstoneHttpStats {
     size_t revidx_blocks = 0;
     size_t revidx_edges = 0;
     size_t revidx_host_ram_bytes = 0;
+    uint64_t revidx_truncated_queries = 0;
+    uint64_t revidx_out_of_range_src_blocks = 0;
     size_t total_host_bytes = 0;
 };
 
@@ -768,6 +770,14 @@ private:
         bool suffix_prefill_fallback = false;
         size_t attention_recorded = 0;
         size_t attention_rejected = 0;
+        // Opus Window #1 re-audit P2 (B-7): propagated from
+        // DownstreamImpactResult so a truncated / out-of-coverage reverse-
+        // attention query can never be reported as "nothing else affected".
+        // attention_coverage_ok == false whenever the downstream closure could
+        // not be fully covered (hop-budget truncation or out-of-range source
+        // blocks); the apply path then also forces suffix_prefill_fallback.
+        bool attention_coverage_ok = true;
+        bool attention_truncated = false;
     };
 
     // ---- unlocked core (mu_ held by callers, or operating on a private State)
@@ -841,7 +851,7 @@ inline const std::string& TombstoneHttpBridge::disabled_status_body() {
         "\"active_file_spans\":0,\"zero_change_certificate\":{\"checks\":0,"
         "\"certified\":0,\"mismatch\":0,\"last_certified\":false,"
         "\"last_unmasked_tombstone_hits\":0,\"last_compacted_mismatches\":0},"
-        "\"dsa_reverse_index\":{\"blocks\":0,\"edges\":0,\"host_ram_bytes\":0},"
+        "\"dsa_reverse_index\":{\"blocks\":0,\"edges\":0,\"host_ram_bytes\":0,\"truncated_queries\":0,\"out_of_range_src_blocks\":0},"
         "\"total_host_bytes\":0}";
     return body;
 }
@@ -854,7 +864,8 @@ inline const std::string& TombstoneHttpBridge::disabled_apply_body() {
         "\"appended_tokens\":0,\"commits\":0,\"journal_seq\":0,"
         "\"certificate_run\":false,\"certificate_ok\":true,"
         "\"downstream_blocks\":0,\"suffix_prefill_fallback\":false,"
-        "\"attention_recorded\":0,\"attention_rejected\":0}";
+        "\"attention_recorded\":0,\"attention_rejected\":0,"
+        "\"attention_coverage_ok\":true,\"attention_truncated\":false}";
     return body;
 }
 
@@ -1044,6 +1055,8 @@ inline TombstoneHttpStats TombstoneHttpBridge::stats_impl(
     s.revidx_blocks = st.revidx.num_blocks();
     s.revidx_edges = st.revidx.edge_count();
     s.revidx_host_ram_bytes = st.revidx.memory_bytes();
+    s.revidx_truncated_queries = st.revidx.total_truncated_queries();
+    s.revidx_out_of_range_src_blocks = st.revidx.total_out_of_range_src_blocks();
     s.total_host_bytes =
         j.bitmap().memory_bytes() + st.revidx.memory_bytes() +
         sizeof(tj::AppendOnlyHunkJournal) +
@@ -1260,6 +1273,19 @@ inline void TombstoneHttpBridge::exec_range(State& st, const std::string& file,
             tj::kDefaultRevIdxFallbackRatio);
     res.downstream_blocks += impact.downstream_block_count;
     if (impact.should_fallback_to_suffix_prefill) {
+        res.suffix_prefill_fallback = true;
+    }
+    // B-7 (Opus Window #1 re-audit P2): propagate the C5 fail-open guards.
+    // When the reverse-attention query could not cover the full downstream
+    // closure (hop-budget truncation or out-of-range source blocks), the
+    // affected-set is UNKNOWN, not empty — mark the response and fail safe by
+    // forcing the suffix-prefill fallback so the incomplete list is never
+    // consumed as "nothing else affected".
+    if (!impact.coverage_ok) {
+        res.attention_coverage_ok = false;
+        if (impact.truncated) {
+            res.attention_truncated = true;
+        }
         res.suffix_prefill_fallback = true;
     }
 }
@@ -1499,7 +1525,10 @@ inline TombstoneHttpResponse TombstoneHttpBridge::build_status_response() const 
     b += ",\"dsa_reverse_index\":{\"blocks\":" +
          std::to_string(s.revidx_blocks) +
          ",\"edges\":" + std::to_string(s.revidx_edges) +
-         ",\"host_ram_bytes\":" + std::to_string(s.revidx_host_ram_bytes) + "}";
+         ",\"host_ram_bytes\":" + std::to_string(s.revidx_host_ram_bytes) +
+         ",\"truncated_queries\":" + std::to_string(s.revidx_truncated_queries) +
+         ",\"out_of_range_src_blocks\":" +
+         std::to_string(s.revidx_out_of_range_src_blocks) + "}";
     b += ",\"total_host_bytes\":" + std::to_string(s.total_host_bytes);
     b += "}";
     TombstoneHttpResponse r;
@@ -1549,6 +1578,10 @@ inline TombstoneHttpResponse TombstoneHttpBridge::build_apply_response(
          detail::json_bool(res.suffix_prefill_fallback);
     b += ",\"attention_recorded\":" + std::to_string(res.attention_recorded);
     b += ",\"attention_rejected\":" + std::to_string(res.attention_rejected);
+    b += ",\"attention_coverage_ok\":" +
+         detail::json_bool(res.attention_coverage_ok);
+    b += ",\"attention_truncated\":" +
+         detail::json_bool(res.attention_truncated);
     if (!res.erratum.empty()) {
         b += ",\"erratum\":";
         detail::json_write_string(b, res.erratum);
