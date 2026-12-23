@@ -2,6 +2,7 @@
 
 #include "nemochonk_config.hpp"
 #include "mslot_arena_cache.hpp"
+#include "nemochonk_opdiag_shadow.hpp"
 #include "nemochonk_quant.cuh"
 #include "pure_lru.cuh"
 #include "safetensors_loader.hpp"
@@ -233,6 +234,15 @@ public:
     void set_exl3_moe_w2_red_10w(bool enabled) noexcept { exl3_moe_w2_red_10w_ = enabled; }
     size_t exl3_reclaimed_scratch_bytes() const noexcept { return exl3_reclaimed_scratch_bytes_; }
     bool layer_populated_for_topk(int layer_idx, int top_k) const noexcept;
+
+    // P2-A OP-Diag EXL3 FP32-Base-Shadow Hot-Swap (opt-in via NEFON_OPDIAG_SHADOW / MEGASLOT_*; default 0).
+    // Writes recomposed FP16 scales into existing resident w1_suh / w2_svh device buffers:
+    //   0.00 ms/step decode overhead, 0.0 MiB extra VRAM, 0 HIP graph recaptures.
+    void set_opdiag_shadow_enabled(bool on);
+    bool opdiag_shadow_ready() const noexcept;
+    size_t opdiag_shadow_host_bytes() const noexcept;
+    bool apply_opdiag_deltas(const OpDiagActiveSet& active, cudaStream_t stream);
+    bool reset_opdiag_to_base(cudaStream_t stream);
 
     // Synthetic 100%-VRAM (or partial when max_resident_per_layer >= 0) EXL3-v5 initializer for GPU tests.
     void init_exl3_synthetic(
@@ -490,6 +500,8 @@ private:
         int M,
         bool add_to_y,
         cudaStream_t compute_stream);
+    void capture_opdiag_shadow_from_device();
+    bool ensure_opdiag_pinned_stage(size_t need_elems) noexcept;
 
     static constexpr int EXL3_GPU_BATCH_MAX_M = 8;
 
@@ -548,6 +560,14 @@ private:
     std::vector<int> exl3_counts_;
     std::vector<int> exl3_offsets_;
     std::vector<int> exl3_cursors_;
+
+    // P2-A OP-Diag immutable base shadow state (0 extra Host RAM & 0 VRAM when disabled).
+    bool opdiag_shadow_enabled_ = false;
+    OpDiagShadowState opdiag_shadow_;
+    uint16_t* h_opdiag_stage_ = nullptr;
+    size_t h_opdiag_stage_elems_ = 0;
+    cudaEvent_t ev_opdiag_h2d_ = nullptr;
+    bool opdiag_h2d_recorded_ = false;
     std::vector<LayerDesc> layers_;
     std::unique_ptr<std::atomic<uint8_t>[]> layer_pinned_;
     int layer_pinned_count_ = 0;

@@ -12,6 +12,7 @@
 #include "prefix_telemetry.hpp"
 #include "server_helpers.hpp"
 #include "session_parking.hpp"
+#include "nemochonk_session_scheduler.hpp"
 #include "tekken_tokenizer.hpp"
 #include "think_budget.hpp"
 #include "web_ui.hpp"
@@ -1758,11 +1759,41 @@ inline int apply_speculative_phase_barrier(
 
 struct PersistentVerifyController {
     static constexpr size_t kThinkTailCap = 2048;
+    static constexpr int kDefaultMaxContinuousNudges = 6;
+    static constexpr int kDefaultMaxToolNudges = 2;
+    static constexpr size_t kSegmentDigestCap = 4;
+    static constexpr int kMinInterNudgeTokens = 16;
+    static constexpr size_t kMinInterNudgeNonWsBytes = 24;
+    static constexpr uint64_t kFnv1aOffsetBasis = 14695981039346656037ULL;
+    static constexpr uint64_t kFnv1aPrime = 1099511628211ULL;
+
+    struct SegmentDigest {
+        uint64_t text_hash = kFnv1aOffsetBasis;
+        uint64_t tok_hash = kFnv1aOffsetBasis;
+        size_t non_ws_bytes = 0;
+        int tokens = 0;
+        bool has_text = false;
+    };
+
+    static void fnv1a_byte(uint64_t& h, uint8_t b) noexcept {
+        h ^= static_cast<uint64_t>(b);
+        h *= kFnv1aPrime;
+    }
+
+    static void fnv1a_i64(uint64_t& h, int64_t v) noexcept {
+        const uint64_t u = static_cast<uint64_t>(v);
+        for (int shift = 0; shift < 64; shift += 8) {
+            fnv1a_byte(h, static_cast<uint8_t>((u >> shift) & 0xFFu));
+        }
+    }
 
     bool continuous = false;
+    bool has_active_tools = false;
+    bool disabled_for_turn = false;
     int passes_remaining = 0;
     int passes_used = 0;
     int max_checks = 8;
+    int max_continuous_nudges = kDefaultMaxContinuousNudges;
     int min_headroom = 256;
     int64_t think_close_id = 35;
     std::vector<int64_t> cue_ids;
@@ -1779,6 +1810,13 @@ struct PersistentVerifyController {
     size_t since_last_cue_chars = 0;
     bool in_cue_injection = false;
 
+    // O(1) inter-nudge repetition guard (catches arbitrary period lengths)
+    std::array<SegmentDigest, kSegmentDigestCap> recent_segment_digests{};
+    size_t segment_digest_head = 0;
+    size_t segment_digest_count = 0;
+    SegmentDigest current_segment{};
+    int consecutive_short_or_repeat_nudges = 0;
+
     // Zero-allocation degenerate loop guard
     bool anti_loop_enabled = false;
     ThinkLoopDetector loop_detector;
@@ -1787,9 +1825,80 @@ struct PersistentVerifyController {
     std::string stop_reason;
     double elapsed_s = 0.0;
 
+    int effective_max_checks() const noexcept {
+        int cap = std::min(std::max(0, max_checks), std::max(0, max_continuous_nudges));
+        if (has_active_tools) {
+            cap = std::min(cap, kDefaultMaxToolNudges);
+        }
+        return cap;
+    }
+
+    void disable_for_turn(const char* reason = "disabled") noexcept {
+        disabled_for_turn = true;
+        passes_remaining = 0;
+        if (stop_reason.empty() && reason && reason[0]) {
+            stop_reason = reason;
+        }
+    }
+
+    // One-way latch: once the initial thinking phase exits (normal [/THINK],
+    // close-think, budget close, or early exit), permanently disarm the
+    // verifier so a stray [THINK] inside delta.content can never inject a
+    // verification cue into the answer/tool-call stream.
+    void observe_think_phase(bool in_think) noexcept {
+        if (!in_think && !disabled_for_turn) {
+            disable_for_turn("think_closed");
+        }
+    }
+
+    void reset_current_segment() noexcept {
+        current_segment = SegmentDigest{};
+    }
+
+    void record_current_segment_digest() noexcept {
+        recent_segment_digests[segment_digest_head] = current_segment;
+        segment_digest_head = (segment_digest_head + 1) % kSegmentDigestCap;
+        if (segment_digest_count < kSegmentDigestCap) {
+            ++segment_digest_count;
+        }
+        reset_current_segment();
+    }
+
+    bool current_segment_is_near_empty() const noexcept {
+        if (current_segment.tokens == 0) return true;
+        if (current_segment.has_text) {
+            if (current_segment.non_ws_bytes == 0) return true;
+            return current_segment.tokens < kMinInterNudgeTokens &&
+                   current_segment.non_ws_bytes < kMinInterNudgeNonWsBytes;
+        }
+        return current_segment.tokens < kMinInterNudgeTokens;
+    }
+
+    bool current_segment_matches_recent() const noexcept {
+        if (segment_digest_count == 0 || current_segment.tokens == 0) return false;
+        if (current_segment.has_text && current_segment.non_ws_bytes == 0) return false;
+        for (size_t i = 0; i < segment_digest_count; ++i) {
+            const SegmentDigest& prev = recent_segment_digests[i];
+            if (prev.tokens == 0) continue;
+            if (current_segment.has_text && prev.has_text) {
+                if (prev.non_ws_bytes > 0 &&
+                    current_segment.non_ws_bytes == prev.non_ws_bytes &&
+                    current_segment.text_hash == prev.text_hash) {
+                    return true;
+                }
+            } else if (!current_segment.has_text && !prev.has_text) {
+                if (current_segment.tokens == prev.tokens &&
+                    current_segment.tok_hash == prev.tok_hash) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     bool active() const noexcept {
-        if (cue_ids.empty() || think_close_id < 0) return false;
-        return continuous ? (passes_used < max_checks) : (passes_remaining > 0);
+        if (disabled_for_turn || cue_ids.empty() || think_close_id < 0) return false;
+        return continuous ? (passes_used < effective_max_checks()) : (passes_remaining > 0);
     }
 
     void start_clock(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept {
@@ -1816,7 +1925,7 @@ struct PersistentVerifyController {
         const std::string& last_piece,
         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept
     {
-        if (!in_think || clock_interval_s <= 0.0 || !clock_started) return false;
+        if (disabled_for_turn || !in_think || clock_interval_s <= 0.0 || !clock_started) return false;
         const double el = update_elapsed(now);
         if (timeout_s > 0.0 && el >= timeout_s) return false;
         if (el < next_clock_reminder_s) return false;
@@ -1844,10 +1953,19 @@ struct PersistentVerifyController {
     }
 
     void observe_think_token(int64_t tok_id, const std::string& piece, int64_t think_open_id) {
-        if (in_cue_injection) return;
+        if (in_cue_injection || disabled_for_turn) return;
         if (tok_id == think_open_id || tok_id == think_close_id) return;
         loop_detector.push(tok_id);
+        ++current_segment.tokens;
+        fnv1a_i64(current_segment.tok_hash, tok_id);
         if (!piece.empty()) {
+            current_segment.has_text = true;
+            for (unsigned char ch : piece) {
+                if (!std::isspace(ch)) {
+                    fnv1a_byte(current_segment.text_hash, ch);
+                    ++current_segment.non_ws_bytes;
+                }
+            }
             think_tail += piece;
             since_last_cue_chars += piece.size();
             if (think_tail.size() > kThinkTailCap) {
@@ -1860,13 +1978,14 @@ struct PersistentVerifyController {
         bool in_think,
         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept
     {
-        if (!in_think) return false;
+        if (disabled_for_turn || !in_think) return false;
         if (deadline_exceeded(now)) {
             if (stop_reason.empty()) stop_reason = "deadline_exceeded";
             return true;
         }
         if ((continuous || anti_loop_enabled) && loop_detector.is_looping()) {
             if (stop_reason.empty()) stop_reason = "anti_loop";
+            disabled_for_turn = true;
             return true;
         }
         return false;
@@ -1878,8 +1997,29 @@ struct PersistentVerifyController {
         int remaining_output_budget,
         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept
     {
+        if (disabled_for_turn) return false;
         if (!in_think || candidate_tok != think_close_id) return false;
         if (cue_ids.empty() || think_close_id < 0) return false;
+
+        // Inter-nudge repetition / near-empty guard (O(1) memory, arbitrary period length).
+        if (passes_used > 0 && segment_digest_count > 0) {
+            if (continuous && has_persistent_goal_met_marker(think_tail)) {
+                stop_reason = "goal_met";
+                return false;
+            }
+            if (current_segment_matches_recent()) {
+                ++consecutive_short_or_repeat_nudges;
+                stop_reason = "inter_nudge_repeat";
+                disabled_for_turn = true;
+                return false;
+            }
+            if (current_segment_is_near_empty()) {
+                ++consecutive_short_or_repeat_nudges;
+                stop_reason = "inter_nudge_short";
+                disabled_for_turn = true;
+                return false;
+            }
+        }
 
         const int need = static_cast<int>(cue_ids.size()) + std::max(64, min_headroom);
 
@@ -1904,12 +2044,17 @@ struct PersistentVerifyController {
             stop_reason = "goal_met";
             return false;
         }
-        if (passes_used >= max_checks) {
-            if (stop_reason.empty()) stop_reason = "max_checks";
+        const int eff_max = effective_max_checks();
+        if (passes_used >= eff_max) {
+            if (stop_reason.empty()) {
+                const int base_max = std::min(std::max(0, max_checks), std::max(0, max_continuous_nudges));
+                stop_reason = (has_active_tools && eff_max < base_max) ? "max_checks_tools" : "max_checks";
+            }
             return false;
         }
         if (loop_detector.is_looping()) {
             if (stop_reason.empty()) stop_reason = "anti_loop";
+            disabled_for_turn = true;
             return false;
         }
         if (remaining_output_budget < need) {
@@ -1931,6 +2076,7 @@ struct PersistentVerifyController {
         if (!active()) return true;
         if (!continuous) --passes_remaining;
         ++passes_used;
+        record_current_segment_digest();
         think_tail.clear();
         since_last_cue_chars = 0;
 
@@ -1983,6 +2129,19 @@ struct PersistentVerifyController {
         return true;
     }
 };
+
+inline int resolve_persistent_max_nudges_from_env() noexcept {
+    const char* s = hf::env::get("NEFON_PERSISTENT_MAX_NUDGES");
+    if (!s || !s[0]) return PersistentVerifyController::kDefaultMaxContinuousNudges;
+    int v = 0;
+    bool any = false;
+    for (const char* p = s; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return PersistentVerifyController::kDefaultMaxContinuousNudges;
+        any = true;
+        v = std::min(32, v * 10 + (*p - '0'));
+    }
+    return any ? v : PersistentVerifyController::kDefaultMaxContinuousNudges;
+}
 
 struct NemoChonkGenParams {
     int max_tokens = 4096;
@@ -2107,8 +2266,10 @@ struct NemoChonkWarmResult {
     bool ok = false;
     bool aborted = false;
     bool cached = false;
+    bool chunk_preempted = false;
     size_t prompt_tokens = 0;
     size_t prefix_hit_tokens = 0;
+    size_t committed_tokens = 0;
     double prefill_ms = 0.0;
 };
 
@@ -2400,6 +2561,23 @@ inline bool check_active_ctl_bit(const std::atomic<uint64_t>& active_ctl,
     if (turn_seq == 0) return false;
     const uint64_t cur = active_ctl.load(std::memory_order_relaxed);
     return ((cur >> 2) == turn_seq) && ((cur & bit) != 0);
+}
+
+inline bool try_apply_close_think_override(
+    std::atomic<uint64_t>& active_ctl,
+    uint64_t live_turn_seq,
+    bool in_think,
+    bool persistent_enabled,
+    PersistentVerifyController& persistent_ctrl) noexcept
+{
+    if (!consume_active_ctl_bit(active_ctl, live_turn_seq, kActiveCtlCloseThinkBit)) {
+        return false;
+    }
+    if (persistent_enabled) {
+        persistent_ctrl.disable_for_turn("close_think");
+    }
+    if (!in_think) return false;
+    return true;
 }
 
 inline bool try_acquire_sse_viewer(std::atomic<int>& viewers, int max_viewers = kMaxSseViewers) noexcept {
@@ -2905,6 +3083,122 @@ inline EffortSwitchOutcome resolve_effort_switch_policy(
     return er;
 }
 
+// Pure testable helpers for Session-Slots Stufe 1 HTTP integration.
+inline std::string make_scheduler_session_key(
+    const std::string& client_name,
+    bool is_anthropic,
+    const std::vector<int64_t>& prompt_ids)
+{
+    const std::string base = client_name.empty()
+        ? (is_anthropic ? "anthropic-api" : "openai-api")
+        : client_name;
+    const size_t prefix_n = std::min(prompt_ids.size(), size_t{256});
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < prefix_n; ++i) {
+        uint64_t v = static_cast<uint64_t>(prompt_ids[i]);
+        for (int b = 0; b < 8; ++b) {
+            h ^= (v & 0xFFu);
+            h *= 1099511628211ULL;
+            v >>= 8;
+        }
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string suffix(16, '0');
+    for (int i = 15; i >= 0; --i) {
+        suffix[static_cast<size_t>(i)] = kHex[h & 0xFu];
+        h >>= 4;
+    }
+    return base + ":" + suffix;
+}
+
+struct ToolWaitGuestOutcome {
+    bool run_as_guest = false;
+    bool protect_primary = false;
+    bool is_primary_resume = false;
+    bool slot_admitted = false;
+    int slot_id = -1;
+    uint64_t evicted_primary_bytes = 0;
+    ArbitrateDecision decision = ArbitrateDecision::RunPrimary;
+};
+
+inline ToolWaitGuestOutcome evaluate_tool_wait_guest_policy(
+    ToolWaitArbitrator& arb,
+    const std::string& session_id,
+    bool is_primary_continuation,
+    bool is_guest_eligible,
+    uint64_t estimated_budget_bytes,
+    uint64_t now_ms)
+{
+    ToolWaitGuestOutcome out;
+    const auto pre = arb.status(now_ms);
+    if (!pre.enabled || !pre.tool_wait_hot || pre.primary_session_id.empty()) {
+        return out;
+    }
+    if (is_primary_continuation || session_id == pre.primary_session_id) {
+        out.is_primary_resume = true;
+        out.protect_primary = true;
+        out.evicted_primary_bytes = 0;
+        out.decision = ArbitrateDecision::ResumePrimary;
+        return out;
+    }
+    ToolWaitArbitrator::IncomingRequest req;
+    req.session_id = session_id;
+    req.label = session_id;
+    req.priority = is_guest_eligible ? SessionPriorityClass::Background : SessionPriorityClass::Interactive;
+    req.is_tool_continuation = false;
+    req.is_guest_eligible = is_guest_eligible;
+    req.estimated_budget_bytes = estimated_budget_bytes;
+    const auto ar = arb.admit_request(req, now_ms);
+    out.decision = ar.decision;
+    out.slot_id = ar.slot_id;
+    out.slot_admitted = (ar.slot_id >= 0);
+    out.protect_primary = ar.primary_protected;
+    out.evicted_primary_bytes = ar.evicted_primary_bytes;
+    // While primary is TOOL_WAIT_HOT, route secondary/background requests through guest
+    // protection rather than evicting the primary session (even for larger requests).
+    out.run_as_guest = (ar.decision == ArbitrateDecision::RunNonEvictingGuest ||
+                        ar.decision == ArbitrateDecision::ProtectPrimaryConstrained ||
+                        ar.primary_protected);
+    return out;
+}
+
+template <typename EvalChunkFn, typename CaptureFn>
+inline size_t run_chunk_granular_warm(
+    size_t start_pos,
+    size_t total_end,
+    size_t chunk_size,
+    const std::function<bool()>& cancel_check,
+    EvalChunkFn&& eval_chunk,
+    CaptureFn&& capture_boundary,
+    WarmChunkPreemptGuard* out_guard = nullptr)
+{
+    WarmChunkPreemptGuard local_guard(chunk_size);
+    WarmChunkPreemptGuard& g = out_guard ? *out_guard : local_guard;
+    g.begin(start_pos, total_end);
+    while (true) {
+        if (cancel_check && cancel_check()) {
+            g.request_cancel();
+        }
+        const size_t chunk_len = g.begin_next_chunk();
+        if (chunk_len == 0) {
+            break;
+        }
+        const size_t chunk_start = g.committed_end();
+        const bool ok = eval_chunk(chunk_start, chunk_len);
+        if (cancel_check && cancel_check()) {
+            g.request_cancel();
+        }
+        const WarmChunkAction act = g.on_chunk_completed(chunk_len, ok);
+        if (act == WarmChunkAction::CommitAndYield || act == WarmChunkAction::CommitAndFinish) {
+            break;
+        }
+    }
+    if (g.gdp_valid_at_boundary() && g.committed_end() > start_pos) {
+        capture_boundary(g.committed_end());
+    }
+    return g.committed_end();
+}
+
 // Standalone OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) HTTP/1.1 + SSE server
 // backed by NemoChonkEngine (Mistral-5 hybrid GDP + DSA + Shortcut-MoE + MTP).
 class NemoChonkHttpServer {
@@ -2952,6 +3246,57 @@ public:
         const char* v = hf::env::get("NEFON_GUEST_PREEMPT");
         if (!v || v[0] == '\0') return false;
         return std::string(v) == "1" || std::string(v) == "true" || std::string(v) == "on";
+    }
+
+    static bool toolwait_preempt_enabled() noexcept {
+        const char* v = hf::env::get("NEFON_TOOLWAIT_PREEMPT");
+        if (!v || v[0] == '\0') return true;
+        return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0);
+    }
+
+    static uint64_t toolwait_ttl_ms_from_env() noexcept {
+        const char* v = hf::env::get("NEFON_TOOLWAIT_TTL_MS");
+        if (!v || v[0] == '\0') return kDefaultToolWaitTtlMs;
+        char* end = nullptr;
+        const unsigned long long ms = std::strtoull(v, &end, 10);
+        if (end == v || ms == 0) return kDefaultToolWaitTtlMs;
+        return static_cast<uint64_t>(std::clamp<unsigned long long>(ms, 1000ULL, 300000ULL));
+    }
+
+    static bool warm_chunk_preempt_enabled() noexcept {
+        const char* v = hf::env::get("NEFON_WARM_CHUNK_PREEMPT");
+        if (!v || v[0] == '\0') return true;
+        return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0);
+    }
+
+    static uint64_t scheduler_now_ms() noexcept {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    ToolWaitArbitrator::Status tool_wait_status() const noexcept {
+        return tool_wait_arb_.status(scheduler_now_ms());
+    }
+
+    bool is_tool_wait_hot() const noexcept {
+        return tool_wait_arb_.status(scheduler_now_ms()).tool_wait_hot;
+    }
+
+    void record_tool_wait_finish(uint64_t rid, std::string_view finish_reason) {
+        std::string sess_key;
+        bool was_guest = false;
+        {
+            std::lock_guard<std::mutex> lk(last_turn_sess_mtx_);
+            auto it = last_turn_sess_.find(rid);
+            if (it == last_turn_sess_.end()) return;
+            sess_key = std::move(it->second.first);
+            was_guest = it->second.second;
+            last_turn_sess_.erase(it);
+        }
+        if (was_guest || !toolwait_preempt_enabled() || !is_tool_call_finish_reason(finish_reason)) {
+            return;
+        }
+        (void)tool_wait_arb_.promote_to_tool_wait(sess_key, scheduler_now_ms(), toolwait_ttl_ms_from_env());
     }
 
     // Helper for preemptible /api/warm checks (exposed for unit tests).
@@ -3062,6 +3407,9 @@ private:
 
     mutable std::mutex cfg_mut_mtx_;
     RuntimeConfigStore rt_cfg_;
+    mutable ToolWaitArbitrator tool_wait_arb_;
+    std::mutex last_turn_sess_mtx_;
+    std::unordered_map<uint64_t, std::pair<std::string, bool>> last_turn_sess_;
     std::atomic<uint64_t> active_ctl_{0};      // (turn_seq << 2) | bits (1=abort, 2=close_think)
     std::atomic<uint64_t> active_turn_seq_{0};
     std::atomic<int> sse_viewers_{0};

@@ -564,6 +564,47 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_turbov3_cpu COMMAND test_turbov3_cpu)
 
+    # CPU-only: Block-1 coalesced M-tiled transposed-B LoRA reference & loader parity.
+    add_executable(test_block1_slot0_lora_cpu
+        tests/test_block1_slot0_lora_cpu.cpp
+        csrc/nemochonk/nemochonk_lora.cpp)
+    target_include_directories(test_block1_slot0_lora_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_link_libraries(test_block1_slot0_lora_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_block1_slot0_lora_cpu COMMAND test_block1_slot0_lora_cpu)
+
+    # CPU-only: Block-2 StreamIndex sizing invariants, sortable keys & Partition-Merge parity.
+    add_executable(test_block2_stream_index_cpu tests/test_block2_stream_index_cpu.cpp)
+    target_include_directories(test_block2_stream_index_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_block2_stream_index_cpu COMMAND test_block2_stream_index_cpu)
+
+    # CPU-only: Block-3 Exact Union Verify (3A) & Trunk-Seeded MTP Candidate Union (3B).
+    add_executable(test_block3_exact_union_cpu tests/test_block3_exact_union_cpu.cpp)
+    target_include_directories(test_block3_exact_union_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_block3_exact_union_cpu COMMAND test_block3_exact_union_cpu)
+
+    # CPU-only: Block-4A W-BALSA / RQ-BALSA / Page-BALSA / GVR verification suite.
+    add_executable(test_block4_wbalsa_cpu tests/test_block4_wbalsa_cpu.cpp)
+    target_include_directories(test_block4_wbalsa_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_block4_wbalsa_cpu COMMAND test_block4_wbalsa_cpu)
+
+    # CPU-only: P2-A OP-Diag EXL3 FP32-base-shadow hot-swap verification suite.
+    add_executable(test_opdiag_shadow_cpu tests/test_opdiag_shadow_cpu.cpp)
+    target_include_directories(test_opdiag_shadow_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_opdiag_shadow_cpu COMMAND test_opdiag_shadow_cpu)
+
+    # CPU-only: P2-C Session-Slots Stage-1 scheduler & CoW prefix tree stress suite.
+    add_executable(test_session_scheduler_cpu tests/test_session_scheduler_cpu.cpp)
+    target_include_directories(test_session_scheduler_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_session_scheduler_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_session_scheduler_cpu COMMAND test_session_scheduler_cpu)
+
     # CPU-only: Pillar #2 .mslot hashed GPU-arena cache (fingerprint, reloc, corruption, atomic write).
     add_executable(test_mslot_arena_cache tests/test_mslot_arena_cache.cpp)
     target_include_directories(test_mslot_arena_cache PRIVATE

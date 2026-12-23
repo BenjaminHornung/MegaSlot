@@ -6695,6 +6695,15 @@ void NemoChonkMoePool::release() {
     if (exl3_tok_h2d_recorded_ && ev_exl3_tok_h2d_) {
         (void)cudaEventSynchronize(ev_exl3_tok_h2d_);
     }
+    if (opdiag_h2d_recorded_ && ev_opdiag_h2d_) {
+        (void)cudaEventSynchronize(ev_opdiag_h2d_);
+    }
+    if (ev_opdiag_h2d_)   { (void)cudaEventDestroy(ev_opdiag_h2d_); ev_opdiag_h2d_ = nullptr; }
+    if (h_opdiag_stage_)  { (void)cudaFreeHost(h_opdiag_stage_); h_opdiag_stage_ = nullptr; }
+    h_opdiag_stage_elems_ = 0;
+    opdiag_h2d_recorded_ = false;
+    opdiag_shadow_.clear();
+    opdiag_shadow_enabled_ = false;
     if (ev_exl3_stage_)   { (void)cudaEventDestroy(ev_exl3_stage_); ev_exl3_stage_ = nullptr; }
     if (ev_exl3_tok_h2d_) { (void)cudaEventDestroy(ev_exl3_tok_h2d_); ev_exl3_tok_h2d_ = nullptr; }
     if (h_exl3_stage_)    { (void)cudaFreeHost(h_exl3_stage_); h_exl3_stage_ = nullptr; }
@@ -6899,7 +6908,9 @@ void NemoChonkMoePool::init(
     size_t ext_exl3_ws_bytes,
     const std::vector<std::vector<float>>* router_biases_host)
 {
+    const bool keep_opdiag = opdiag_shadow_enabled_;
     release();
+    opdiag_shadow_enabled_ = keep_opdiag || parse_bool_env("NEFON_OPDIAG_SHADOW", false);
     hot_file_ = hot_file;
     if (hot_file_.empty()) {
         if (const char* hf_env = hf::env::get("NEFON_NEMOCHONK_HOT_FILE"); hf_env && hf_env[0] != '\0') {
@@ -8708,6 +8719,13 @@ void NemoChonkMoePool::init_exl3(
     // Upload resident experts into vram_base (256-byte aligned).
     // Round-robin across layers when partial so every layer gets balanced VRAM coverage.
     exl3_experts_rel_start_ = v_off;
+    if (opdiag_shadow_enabled_) {
+        std::vector<uint32_t> opdiag_e_per_layer(size_t(num_layers), 0u);
+        for (int l = 0; l < num_layers; ++l) {
+            opdiag_e_per_layer[size_t(l)] = static_cast<uint32_t>(layers_[size_t(l)].num_experts);
+        }
+        opdiag_shadow_.configure(opdiag_e_per_layer, static_cast<uint32_t>(L));
+    }
     std::vector<uint8_t> upload_buf(align256(exl3_max_expert_bytes_));
     size_t resident_bytes = 0;
     int resident_experts = 0;
@@ -8749,6 +8767,15 @@ void NemoChonkMoePool::init_exl3(
             reinterpret_cast<const half*>(dst_gpu + offs.off_w2_svh),
             FF_l, L, ex.w2_bits
         };
+        if (opdiag_shadow_enabled_) {
+            (void)opdiag_shadow_.capture_expert(
+                static_cast<uint32_t>(l),
+                static_cast<uint32_t>(e),
+                reinterpret_cast<const uint16_t*>(upload_buf.data() + offs.off_w1_suh),
+                reinterpret_cast<const uint16_t*>(upload_buf.data() + offs.off_w2_svh),
+                const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w1_gpu.suh)),
+                const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w2_gpu.svh)));
+        }
         ld.expert_to_slot[size_t(e)] = e;
         ++ld.num_vram_slots;
         resident_bytes += ex.vram_bytes;
@@ -8825,6 +8852,15 @@ void NemoChonkMoePool::init_exl3(
     }
 
     exl3_experts_rel_end_ = v_off;
+    if (opdiag_shadow_enabled_) {
+        opdiag_shadow_.finalize_capture();
+        std::printf(
+            "[NemoChonkMoE][OPDiag] Captured immutable base shadow: %zu/%zu experts, L=%d, base=%.3f MiB (0.0 MiB extra VRAM)\n",
+            opdiag_shadow_.captured_experts(),
+            opdiag_shadow_.total_experts(),
+            L,
+            double(opdiag_shadow_.base_shadow_bytes()) / (1024.0 * 1024.0));
+    }
     int trunk_resident = 0;
     int trunk_total = 0;
     trunk_full_vram_exl3_ = true;
@@ -9167,7 +9203,9 @@ bool NemoChonkMoePool::init_exl3_from_mslot(
         release();
         return false;
     };
+    const bool keep_opdiag = opdiag_shadow_enabled_;
     release();
+    opdiag_shadow_enabled_ = keep_opdiag || parse_bool_env("NEFON_OPDIAG_SHADOW", false);
     if (!meta.present || !meta.exl3_mode || !meta.full_vram_exl3 ||
         meta.stats_ram_experts != 0 || meta.stats_total_experts <= 0 ||
         meta.stats_vram_slots != meta.stats_total_experts) {
@@ -9413,6 +9451,207 @@ bool NemoChonkMoePool::init_exl3_from_mslot(
     stats_.total_experts = meta.stats_total_experts;
     stats_.vram_slots = meta.stats_vram_slots;
     stats_.ram_experts = 0;
+    if (opdiag_shadow_enabled_) {
+        capture_opdiag_shadow_from_device();
+    }
+    return true;
+}
+
+void NemoChonkMoePool::capture_opdiag_shadow_from_device() {
+    if (!exl3_mode_ || layers_.empty() || cfg_.moe_latent_dim <= 0) {
+        return;
+    }
+    const int L = cfg_.moe_latent_dim;
+    std::vector<uint32_t> e_per_layer(layers_.size(), 0u);
+    for (size_t l = 0; l < layers_.size(); ++l) {
+        e_per_layer[l] = static_cast<uint32_t>(layers_[l].num_experts);
+    }
+    opdiag_shadow_.configure(e_per_layer, static_cast<uint32_t>(L));
+    std::vector<uint16_t> tmp_suh1(static_cast<size_t>(L));
+    std::vector<uint16_t> tmp_svh2(static_cast<size_t>(L));
+    const size_t vec_bytes = static_cast<size_t>(L) * sizeof(uint16_t);
+    for (size_t l = 0; l < layers_.size(); ++l) {
+        const auto& ld = layers_[l];
+        for (size_t e = 0; e < ld.exl3_experts.size(); ++e) {
+            const auto& ex = ld.exl3_experts[e];
+            if (!ex.in_vram || ex.w1_gpu.suh == nullptr || ex.w2_gpu.svh == nullptr) {
+                continue;
+            }
+            HF_CUDA_CHECK(cudaMemcpy(tmp_suh1.data(), ex.w1_gpu.suh, vec_bytes, cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(tmp_svh2.data(), ex.w2_gpu.svh, vec_bytes, cudaMemcpyDeviceToHost));
+            (void)opdiag_shadow_.capture_expert(
+                static_cast<uint32_t>(l),
+                static_cast<uint32_t>(e),
+                tmp_suh1.data(),
+                tmp_svh2.data(),
+                const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w1_gpu.suh)),
+                const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w2_gpu.svh)));
+        }
+    }
+    opdiag_shadow_.finalize_capture();
+}
+
+bool NemoChonkMoePool::ensure_opdiag_pinned_stage(size_t need_elems) noexcept {
+    if (need_elems == 0) {
+        return true;
+    }
+    if (h_opdiag_stage_ != nullptr && h_opdiag_stage_elems_ >= need_elems) {
+        return true;
+    }
+    if (opdiag_h2d_recorded_ && ev_opdiag_h2d_ != nullptr) {
+        if (cudaEventSynchronize(ev_opdiag_h2d_) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        opdiag_h2d_recorded_ = false;
+    }
+    if (h_opdiag_stage_ != nullptr) {
+        (void)cudaFreeHost(h_opdiag_stage_);
+        h_opdiag_stage_ = nullptr;
+        h_opdiag_stage_elems_ = 0;
+    }
+    uint16_t* new_ptr = nullptr;
+    if (cudaHostAlloc(&new_ptr, need_elems * sizeof(uint16_t), cudaHostAllocDefault) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    h_opdiag_stage_ = new_ptr;
+    h_opdiag_stage_elems_ = need_elems;
+    return true;
+}
+
+void NemoChonkMoePool::set_opdiag_shadow_enabled(bool on) {
+    opdiag_shadow_enabled_ = on;
+    if (!on) {
+        if (opdiag_h2d_recorded_ && ev_opdiag_h2d_ != nullptr) {
+            (void)cudaEventSynchronize(ev_opdiag_h2d_);
+            opdiag_h2d_recorded_ = false;
+        }
+        if (ev_opdiag_h2d_ != nullptr) {
+            (void)cudaEventDestroy(ev_opdiag_h2d_);
+            ev_opdiag_h2d_ = nullptr;
+        }
+        if (h_opdiag_stage_ != nullptr) {
+            (void)cudaFreeHost(h_opdiag_stage_);
+            h_opdiag_stage_ = nullptr;
+            h_opdiag_stage_elems_ = 0;
+        }
+        opdiag_shadow_.clear();
+        return;
+    }
+    if (exl3_mode_ && !opdiag_shadow_.ready() && !layers_.empty()) {
+        capture_opdiag_shadow_from_device();
+    }
+}
+
+bool NemoChonkMoePool::opdiag_shadow_ready() const noexcept {
+    return opdiag_shadow_.ready();
+}
+
+size_t NemoChonkMoePool::opdiag_shadow_host_bytes() const noexcept {
+    if (!opdiag_shadow_enabled_) {
+        return 0;
+    }
+    return opdiag_shadow_.total_host_bytes() + h_opdiag_stage_elems_ * sizeof(uint16_t);
+}
+
+bool NemoChonkMoePool::apply_opdiag_deltas(const OpDiagActiveSet& active, cudaStream_t stream) {
+    if (!opdiag_shadow_enabled_ || !exl3_mode_ || !opdiag_shadow_.ready()) {
+        return false;
+    }
+    if (opdiag_h2d_recorded_ && ev_opdiag_h2d_ != nullptr) {
+        if (cudaEventSynchronize(ev_opdiag_h2d_) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        opdiag_h2d_recorded_ = false;
+    }
+    const size_t full_elems = opdiag_shadow_.base_shadow_bytes() / sizeof(uint16_t);
+    if (!ensure_opdiag_pinned_stage(full_elems)) {
+        return false;
+    }
+    if (ev_opdiag_h2d_ == nullptr) {
+        if (cudaEventCreateWithFlags(&ev_opdiag_h2d_, cudaEventDisableTiming) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+    }
+    std::vector<OpDiagShadowState::UploadItem> uploads;
+    std::string err;
+    if (!opdiag_shadow_.recompose_active(
+            active, uploads, h_opdiag_stage_, h_opdiag_stage_elems_, &err)) {
+        return false;
+    }
+    bool issued_any = false;
+    for (const auto& item : uploads) {
+        if (item.dev_dst == nullptr) {
+            continue;
+        }
+        if (cudaMemcpyAsync(item.dev_dst, item.host_src, item.bytes,
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        issued_any = true;
+    }
+    if (issued_any) {
+        if (cudaEventRecord(ev_opdiag_h2d_, stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        opdiag_h2d_recorded_ = true;
+    }
+    return true;
+}
+
+bool NemoChonkMoePool::reset_opdiag_to_base(cudaStream_t stream) {
+    if (!opdiag_shadow_enabled_ || !exl3_mode_ || !opdiag_shadow_.ready()) {
+        return false;
+    }
+    if (opdiag_h2d_recorded_ && ev_opdiag_h2d_ != nullptr) {
+        if (cudaEventSynchronize(ev_opdiag_h2d_) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        opdiag_h2d_recorded_ = false;
+    }
+    if (opdiag_shadow_.dirty_vector_count() == 0) {
+        return true;
+    }
+    const size_t full_elems = opdiag_shadow_.base_shadow_bytes() / sizeof(uint16_t);
+    if (!ensure_opdiag_pinned_stage(full_elems)) {
+        return false;
+    }
+    if (ev_opdiag_h2d_ == nullptr) {
+        if (cudaEventCreateWithFlags(&ev_opdiag_h2d_, cudaEventDisableTiming) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+    }
+    std::vector<OpDiagShadowState::UploadItem> uploads;
+    if (!opdiag_shadow_.build_reset_to_base(
+            uploads, h_opdiag_stage_, h_opdiag_stage_elems_, false)) {
+        return false;
+    }
+    bool issued_any = false;
+    for (const auto& item : uploads) {
+        if (item.dev_dst == nullptr) {
+            continue;
+        }
+        if (cudaMemcpyAsync(item.dev_dst, item.host_src, item.bytes,
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        issued_any = true;
+    }
+    if (issued_any) {
+        if (cudaEventRecord(ev_opdiag_h2d_, stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        opdiag_h2d_recorded_ = true;
+    }
     return true;
 }
 
@@ -9446,7 +9685,9 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
     int max_resident_per_layer,
     const std::vector<int>& ff_dim_per_layer)
 {
+    const bool keep_opdiag = opdiag_shadow_enabled_;
     release();
+    opdiag_shadow_enabled_ = keep_opdiag || parse_bool_env("NEFON_OPDIAG_SHADOW", false);
     cfg_ = cfg;
     HF_CUDA_CHECK(cudaGetDevice(&device_id_));
 
@@ -9700,6 +9941,9 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
     full_vram_exl3_ = (resident_experts == total_experts_all);
     trunk_full_vram_exl3_ = full_vram_exl3_;
     exl3_mode_ = true;
+    if (opdiag_shadow_enabled_) {
+        capture_opdiag_shadow_from_device();
+    }
     {
         bool grouped_pf = true;
         if (const char* env = hf::env::get("NEFON_EXL3_PREFILL_GROUPED"); env && env[0]) {

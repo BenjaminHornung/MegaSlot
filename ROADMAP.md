@@ -82,3 +82,26 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 - [ ] **[#38](https://github.com/catonooka/nefon/issues/38) — [P1] bench(quality): Publish unified automated quality and latency matrix (`KLD, Perplexity, RULER, LongCodeBench`)** *(PARTIAL in `v0.4.13`)*
   - **Labels:** `P1`, `benchmark`, `ci`, `documentation`
   - **Target:** Any contributor or CI GPU runner can execute **one command** to verify `CONTRIBUTING.md` PR quality gates and generate a reproducible release benchmark table covering KLD, PPL, RULER up to 256K+, and LongCodeBench.
+
+## 6. MegaSlot `Core v6` Live Status & `4M → 100M` Locked Blueprint
+
+### Live Silicon Verified `[M]` (1× RX 7900 XTX, 24 GB VRAM, WSL2 ROCm 10.3)
+
+- [x] **`Core v6` + `FastMTP-v6-256 v3` 100% VRAM residency:** `10,112 / 10,112` experts (`9,856` trunk + `256` MTP) in `19.52 GiB` (`23.70 / 24.52 GiB` total VRAM w/ Slot 0 `110.8 MiB` + Slot 2 `27.7 MiB` + Decensor + `8 MiB` StreamIndex). With `evict=OFF` (`temp=0.0`, `effort=low`): Code **`325.6`** / **`202.9 tok/s`** (Base / Slot 0), German **`199.8`** / **`122.5 tok/s`**, Math **`443.9`** / **`169.3 tok/s`** (warm CLM).
+- [x] **Block 0 (`probe_wsl2_pinned`):** `hipHostMallocMapped` zero-copy pinned DDR5 verified up to **`9.50 GiB` monolithic** and **`9.844 GiB` slabbed** with full GPU kernel XOR round-trip (`ZERO_COPY_4M_OK`, debunking the alleged `6.5 GiB` WSL2 cap).
+- [x] **Block 1 (`NEFON_LORA_COALESCED_MTILED=1`) + Block 2 (`NEFON_DSA_STREAM_INDEX=1`) + Persist-Loop Fix + `-7.5f` INT4 DC-bias fix:** `17/17` StreamIndex GPU parity (`852.4 µs/iter` decode stress), `57/57` LoRA (`=1` and `=0`), **`381/381`** full GPU regression PASS, live on `:4481` (`8 MiB` fixed score buffer, `>599K` overflow permanently eliminated).
+
+### Wave-2 `[CPU-verified / Pending GPU Gate]` (Pending Adversarial Review & Silicon Gate)
+
+- [ ] **Block 3 (`Exact Union Verify M≤11`):** `NEFON_DSA_EXACT_UNION_VERIFY=1` (`0.00 MiB` extra VRAM) + opt-in `NEFON_MTP_TRUNK_SEEDED_UNION=0` (`+0.173 MiB`). Bit-exact indirect remap preserving `k=2048` softmax parity; `5–40 VGPRs / 0 spills / 16 waves/SIMD` compile-checked on `gfx1100`.
+- [ ] **Block 4A (`W-BALSA-38` + `RQ-BALSA-28` + `Page-BALSA` + `GVR`):** SymPy-proven certified upper-bound pruning (`0` false negatives / `0` violations across `100K` pairs & `65K`-key sweeps, `+10.09 dB` prefix SQNR via subspace `R-WHT-64⊕64`).
+- [ ] **P2-A (`OP-Diag` EXL3 Scale-Shadow):** `NEFON_OPDIAG_SHADOW=0` opt-in (`~28.875 MiB` host binary16 base shadow embedded into FP32, `0` extra VRAM, `0` ULP drift across `10,000` random multi-slot swaps, `0.099 ms` sparse swap, `0.00 ms/step` decode overhead).
+- [ ] **P2-B (`Fused Vertical 3-Slot Runtime LoRA`):** `NEFON_LORA_FUSED_MULTISLOT=1`. Collapses Slot 0+1+2 from `912 → 304` graph nodes (`45/28 VGPRs`, `0` spills, `16 waves/SIMD` compile-checked on `gfx1100`), directly targeting the measured `~5.8 ms/step` Slot-0 launch-latency bottleneck.
+- [ ] **P2-C (`Session-Slots Stufe 1` + Post-Think Latch Fix):** `NEFON_TOOLWAIT_PREEMPT=1`, `NEFON_TOOLWAIT_TTL_MS=30000`, `NEFON_WARM_CHUNK_PREEMPT=1`. `4–8` DDR5 hot-slots (`30.19 MiB` GDP-H3 state, `ROCm/hip#3887` indirect pointer table), `TOOL_WAIT_HOT` (`0 B` primary eviction), `512`-tok chunk-preemptible warm, `HybridCowPrefixTree` (`105/105 ASan+UBSan PASS`), and one-way `observe_think_phase(false)` persistent-verifier latch fix.
+- [ ] **EVICT `FastMTP-v6-256 v3` Prior Calibration (`evict_planner.hpp`):** Replaces legacy `k_cap=3` prior starvation with calibrated `Mtp` priors (`0.74..0.28`) for next build.
+
+### Upcoming Blueprint (Locked)
+
+- [ ] **Horizontal Shared-`x` LoRA Fusion:** Further cut active Slot 0/1/2 launch overhead on `gfx1100` (complementing P2-B vertical fusion and `OP-Diag`).
+- [ ] **`4M` Native (`Block 4B–6`):** GPU kernels for `W-BALSA-38` / `RQ-BALSA-28` + `Page-BALSA` + `GVR` threshold seeding over slabbed zero-copy `hipHostMallocMapped` Host-KV (unblocked by Block 0 `ZERO_COPY_4M_OK`).
+- [ ] **`10M–100M` Zero-Stall Hybrid (`Block 7A/7B`):** Windows-native `corpus.db` + `chunks.szst` + 2-Step PPR + isolated `K_card=256..512` `.mcard` / `Delta-Seam` injection — strictly zero unload of active 4M chat, zero CPU-LLM contention, gated on the **40-layer `Delta-Seam` KL divergence gate**.

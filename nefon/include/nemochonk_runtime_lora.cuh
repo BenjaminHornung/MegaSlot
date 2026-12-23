@@ -1,10 +1,22 @@
 #pragma once
 
+#include "env_compat.hpp"
+
+#if !defined(NEFON_RUNTIME_LORA_CPU_ONLY) && \
+    (defined(__CUDACC__) || defined(__HIPCC__) || defined(NEFON_USE_HIP) || \
+     (__has_include(<cuda_runtime.h>) && __has_include(<cuda_bf16.h>)))
+#define NEFON_RUNTIME_LORA_HAS_GPU_HEADERS 1
+#else
+#define NEFON_RUNTIME_LORA_HAS_GPU_HEADERS 0
+#endif
+
+#if NEFON_RUNTIME_LORA_HAS_GPU_HEADERS
 #include "prefix_hash.hpp"
 #include "prefix_ring_cache.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +27,43 @@
 
 namespace hf {
 namespace nemochonk {
+
+// Pure (uncached) environment parser for P2-B fused vertical 3-slot Runtime LoRA.
+// Honors MEGASLOT_LORA_FUSED_MULTISLOT over NEFON_LORA_FUSED_MULTISLOT via hf::env::get().
+// Defaults to true (1). Production callers MUST use lora_fused_multislot_enabled().
+inline bool parse_lora_fused_multislot_env() noexcept {
+    const char* v = hf::env::get("NEFON_LORA_FUSED_MULTISLOT");
+    if (v == nullptr || v[0] == '\0') {
+        return true;
+    }
+    if (v[0] == '0' && v[1] == '\0') {
+        return false;
+    }
+    auto ieq_char = [](char a, char b) noexcept {
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        return a == b;
+    };
+    if (ieq_char(v[0], 'f') && ieq_char(v[1], 'a') && ieq_char(v[2], 'l') &&
+        ieq_char(v[3], 's') && ieq_char(v[4], 'e') && v[5] == '\0') {
+        return false;
+    }
+    if (ieq_char(v[0], 'o') && ieq_char(v[1], 'f') && ieq_char(v[2], 'f') && v[3] == '\0') {
+        return false;
+    }
+    if (ieq_char(v[0], 'n') && ieq_char(v[1], 'o') && v[2] == '\0') {
+        return false;
+    }
+    return true;
+}
+
+// Process-wide cached feature gate for fused vertical 3-slot Runtime LoRA
+// (Slot 0 + Slot 1 + Slot 2 in one Stage-1 + one Stage-2 kernel pair per target).
+// Defaults to true (1). Set NEFON_LORA_FUSED_MULTISLOT=0 (or MEGASLOT_*) to revert
+// byte-identically to 3 sequential single-slot launches.
+inline bool lora_fused_multislot_enabled() noexcept {
+    static const bool cached = parse_lora_fused_multislot_env();
+    return cached;
+}
 
 // Phase-gating mode for Runtime Multi-LoRA adapters.
 // Allows zero-cost conditional LoRA execution across [THINK] (Zone 1) vs Answer (Zone 2)
@@ -57,6 +106,7 @@ inline uint32_t quantize_slot0_alpha_u32(float alpha) noexcept {
     return static_cast<uint32_t>(std::clamp<long>(q, 0L, 1150L));
 }
 
+#if NEFON_RUNTIME_LORA_HAS_GPU_HEADERS
 // Combined adapter prefix-cache fingerprint over the full tuple:
 //   (slot0_id, quantized_alpha0, slot1_id, slot2_id[, decensor_hash])
 // When quantized_alpha0 == 0, Slot 0 contributes exact 0.0 (bit-exact Base parity),
@@ -87,6 +137,7 @@ inline Hash128 combine_3slot_adapter_hash(
     };
     return hf::blake3_128_chain(Hash128{}, words, 8);
 }
+#endif
 
 struct Slot0Status {
     bool loaded = false;
@@ -210,6 +261,7 @@ inline void apply_3slot_lora_cpu_ref(
     }
 }
 
+#if NEFON_RUNTIME_LORA_HAS_GPU_HEADERS
 // Device-side descriptor for a single target matrix slot in Runtime Multi-LoRA.
 // Stored in a pre-allocated table `d_active_slots_[num_target_slots]`.
 // Switching adapters copies a pre-built host descriptor table (a few KiB) into
@@ -221,7 +273,7 @@ inline void apply_3slot_lora_cpu_ref(
 // early-exit immediately and leave `y` bit-exact untouched.
 struct RuntimeLoRASlotDesc {
     const __nv_bfloat16* a = nullptr; // [rank, in_dim] row-major BF16
-    const __nv_bfloat16* b = nullptr; // [out_dim, rank] row-major BF16
+    const __nv_bfloat16* b = nullptr; // [rank, out_dim] BF16 when NEFON_LORA_COALESCED_MTILED!=0 (default); [out_dim, rank] when =0
     float scale = 0.0f;
     int rank = 0;
     int in_dim = 0;
@@ -231,7 +283,8 @@ struct RuntimeLoRASlotDesc {
 
 // Graph-safe 2-stage BF16 Runtime LoRA epilogue (CUDA + ROCm/HIP portable):
 //   Stage 1: h[m, r] = desc.scale * sum_i A[r, i] * x[m, i]          (in FP32)
-//   Stage 2: y[m, o] += sum_r B[o, r] * h[m, r]                      (in FP32)
+//   Stage 2: y[m, o] += sum_r B_T[r, o] * h[m, r]  (default, NEFON_LORA_COALESCED_MTILED!=0)
+//            y[m, o] += sum_r B[o, r] * h[m, r]    (legacy,  NEFON_LORA_COALESCED_MTILED=0)
 //
 // `tmp`: pre-allocated device scratch of at least `M * tmp_stride` floats
 //        where `tmp_stride >= max_rank` across all loaded runtime adapters.
@@ -272,6 +325,37 @@ void launch_nemochonk_runtime_lora_add_indirect(
     cudaStream_t stream,
     int y_stride = 0,
     const uint8_t* d_row_think_flags = nullptr);
+
+// Fused vertical 3-slot Runtime LoRA epilogue (P2-B, HIP-graph-capture-safe):
+// Collapses Slot 0 (direct) + Slot 1 (direct) + Slot 2 (indirect 0-us hot-pool pointer)
+// into ONE Stage-1 + ONE Stage-2 kernel pair per target (912 -> 304 graph nodes across
+// 152 targets, 1x `x` load per (m0, r0) block, 1x `y` RMW across all 3 active slots,
+// 0.0 MiB extra model VRAM).
+//
+// `d_tmp`: pre-allocated device scratch of at least `3 * M * tmp_stride_per_slot` floats,
+//          partitioned internally into 3 slot planes `[3, M, tmp_stride_per_slot]` where
+//          `tmp_stride_per_slot >= max(rank_0, rank_1, rank_2)`.
+// `d_early_stop`: optional device int32 early-exit flag honored via
+//          `MEGA_EARLY_EXIT_IF_STOPPED` on both Stage 1 and Stage 2.
+// When `NEFON_LORA_FUSED_MULTISLOT=0` or `NEFON_LORA_COALESCED_MTILED=0`, cleanly falls back
+// to the 3 individual single-slot launches using planes `d_tmp + s * M * tmp_stride_per_slot`.
+void launch_nemochonk_runtime_lora_add_3slot(
+    const RuntimeLoRASlotDesc* d_slot0_table,      // nullable (direct)
+    const RuntimeLoRASlotDesc* d_slot1_table,      // nullable (direct)
+    const RuntimeLoRASlotDesc* const* d_slot2_ptr, // nullable (indirect hot-pool pointer)
+    int slot_idx,
+    const float* x,
+    float* y,
+    int M,
+    int in_dim,
+    int out_dim,
+    float* d_tmp,
+    int tmp_stride_per_slot,
+    cudaStream_t stream,
+    int y_stride = 0,
+    const uint8_t* d_row_phase_flags = nullptr,
+    const int32_t* d_early_stop = nullptr);
+#endif // NEFON_RUNTIME_LORA_HAS_GPU_HEADERS
 
 } // namespace nemochonk
 } // namespace hf

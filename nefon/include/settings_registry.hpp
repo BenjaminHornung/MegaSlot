@@ -642,6 +642,27 @@ inline const std::vector<Spec>& registry() {
                         "Headless mode: disable /, /ui Web UI HTML routes (404 JSON) while keeping API routes active (--no-web-ui)"),
         detail::mk_str("NEFON_STUDIO_URL", "http://127.0.0.1:4482", nullptr,
                        "Base URL of megaslot-studio for the Web UI STUDIO CHAT link and health probe (--studio-url)"),
+        // ---- Long-Context 4M Blueprint (Blocks 1-3) & Multi-Slot / Session-Slots (P2-A/B/C) ----
+        detail::mk_bool("NEFON_LORA_COALESCED_MTILED", "1",
+                        "Block 1: enable coalesced M-tiled transposed-B HIP Runtime LoRA kernels (default 1)"),
+        detail::mk_bool("NEFON_LORA_FUSED_MULTISLOT", "1",
+                        "P2-B: enable fused vertical 3-slot Runtime LoRA dispatch (912 -> 304 launches; default 1)"),
+        detail::mk_bool("NEFON_DSA_STREAM_INDEX", "1",
+                        "Block 2: enable fixed 8 MiB StreamIndex DSA scorer + >599K overflow fix (default 1)"),
+        detail::mk_bool("NEFON_DSA_EXACT_UNION_VERIFY", "1",
+                        "Block 3A: enable Exact Union Verify M<=11 with bit-exact k=2048 indirect remap (default 1)"),
+        detail::mk_bool("NEFON_MTP_TRUNK_SEEDED_UNION", "0",
+                        "Block 3B: opt-in Trunk-Seeded MTP candidate union indexing (default 0)"),
+        detail::mk_bool("NEFON_OPDIAG_SHADOW", "0",
+                        "P2-A: opt-in 28.875 MiB FP32-base host shadow for 0-ULP-drift OP-Diag EXL3 scale hot-swap (default 0)"),
+        detail::mk_bool("NEFON_TOOLWAIT_PREEMPT", "1",
+                        "P2-C: keep active 4M primary session hot in DDR5 during tool waits with 0 B eviction (default 1)"),
+        detail::mk_int("NEFON_TOOLWAIT_TTL_MS", "30000", 1000, 300000,
+                       "P2-C: TOOL_WAIT_HOT crash-safety TTL in milliseconds before parking primary session (default 30000)"),
+        detail::mk_bool("NEFON_WARM_CHUNK_PREEMPT", "1",
+                        "P2-C: preempt /api/warm cleanly at 512-token chunk boundaries without losing progress (default 1)"),
+        detail::mk_int("NEFON_PERSISTENT_MAX_NUDGES", "6", 0, 32,
+                       "Maximum continuous persistent-reasoning verification nudges per turn (tool turns capped at 2; default 6)"),
     };
     return reg;
 }

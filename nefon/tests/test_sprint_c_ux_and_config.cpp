@@ -1158,6 +1158,397 @@ static void test_opus_signoff_regressions() {
           "kMaxClmIngestQueue >= kClmIngestMaxFiles so 65..256 file ingests do not always 429");
 }
 
+static void test_persistent_loop_and_close_think_guards() {
+    std::printf("[12/12] test_persistent_loop_and_close_think_guards\n");
+    struct FakeEngine {
+        int pos = 100;
+        int current_seq_len() const noexcept { return pos; }
+    };
+    auto feed_segment = [](PersistentVerifyController& ctrl, int64_t base_tok, int count,
+                           const std::string& prefix, bool trim_wrap = false) {
+        if (trim_wrap) ctrl.observe_think_token(base_tok, "\n  ", 34);
+        for (int i = 0; i < count; ++i) {
+            ctrl.observe_think_token(base_tok + i, prefix + std::to_string(i) + " ", 34);
+        }
+        if (trim_wrap) ctrl.observe_think_token(base_tok + count, "  \n", 34);
+    };
+    auto run_inject = [](PersistentVerifyController& ctrl, FakeEngine& eng) -> bool {
+        int64_t next_tok = 35;
+        return ctrl.inject_cue(
+            eng, next_tok, 65536,
+            [&](int64_t, int, bool is_last) -> int64_t {
+                eng.pos += 1;
+                return is_last ? 777 : 0;
+            },
+            [&](int64_t tok) -> bool {
+                ctrl.observe_think_token(tok, "Wait - before finalizing...", 34);
+                return true;
+            });
+    };
+
+    const auto t0 = Clock::now();
+
+    // 1. Long-period (~600-token, >2400-char) byte-identical inter-nudge loop caught on repeat #2.
+    {
+        PersistentVerifyController ctrl;
+        ctrl.continuous = true;
+        ctrl.anti_loop_enabled = true;
+        ctrl.max_checks = 32;
+        ctrl.min_headroom = 128;
+        ctrl.think_close_id = 35;
+        ctrl.cue_ids = {201, 202, 203};
+        ctrl.start_clock(t0);
+        FakeEngine eng;
+
+        feed_segment(ctrl, 1000, 600, "seg");
+        check(ctrl.should_intercept(true, 35, 8192, t0),
+              "PersistLoop: first 600-token segment allows initial nudge");
+        check(run_inject(ctrl, eng) && ctrl.passes_used == 1,
+              "PersistLoop: initial nudge injected cleanly");
+
+        // Repeat exact same 600-token paragraph (with extra outer whitespace).
+        feed_segment(ctrl, 1000, 600, "seg", /*trim_wrap=*/true);
+        // Confirm ThinkLoopDetector (kWindowCap=1024) alone cannot catch a 2x 600-token loop.
+        check(!ctrl.loop_detector.is_looping(),
+              "PersistLoop: ThinkLoopDetector alone misses 2x 600-token period");
+        check(!ctrl.should_intercept(true, 35, 8192, t0),
+              "PersistLoop: inter-nudge digest catches ~600-token loop on repeat #2");
+        check(ctrl.disabled_for_turn && !ctrl.active() &&
+                  ctrl.stop_reason == "inter_nudge_repeat" &&
+                  ctrl.consecutive_short_or_repeat_nudges == 1,
+              "PersistLoop: sets disabled_for_turn=true and stop_reason=inter_nudge_repeat");
+        check(run_inject(ctrl, eng) && ctrl.passes_used == 1,
+              "PersistLoop: inject_cue becomes a no-op once disabled_for_turn=true");
+        check(!ctrl.should_intercept(true, 35, 8192, t0),
+              "PersistLoop: verifier stays disabled for remainder of turn");
+    }
+
+    // 2. 4-segment cycle (A, B, C, D, A) caught by the 4-slot digest ring.
+    {
+        PersistentVerifyController ctrl;
+        ctrl.continuous = true;
+        ctrl.max_checks = 6;
+        ctrl.min_headroom = 64;
+        ctrl.think_close_id = 35;
+        ctrl.cue_ids = {201};
+        ctrl.start_clock(t0);
+        FakeEngine eng;
+
+        for (int r = 0; r < 4; ++r) {
+            feed_segment(ctrl, 2000 + r * 100, 32, "cyc" + std::to_string(r) + "_");
+            check(ctrl.should_intercept(true, 35, 4096, t0),
+                  "PersistCycle: distinct segment allowed before repeat");
+            check(run_inject(ctrl, eng), "PersistCycle: inject ok");
+        }
+        check(ctrl.passes_used == 4, "PersistCycle: 4 distinct nudges used");
+        feed_segment(ctrl, 2000, 32, "cyc0_");
+        check(!ctrl.should_intercept(true, 35, 4096, t0) &&
+                  ctrl.disabled_for_turn && ctrl.stop_reason == "inter_nudge_repeat",
+              "PersistCycle: period-4 repeat of A caught by last-4 hash ring");
+    }
+
+    // 3. Token-ID-only (empty piece) inter-nudge loop caught on repeat #2.
+    {
+        PersistentVerifyController ctrl;
+        ctrl.continuous = true;
+        ctrl.max_checks = 6;
+        ctrl.min_headroom = 64;
+        ctrl.think_close_id = 35;
+        ctrl.cue_ids = {201};
+        ctrl.start_clock(t0);
+        FakeEngine eng;
+
+        for (int i = 0; i < 600; ++i) ctrl.observe_think_token(5000 + i, "", 34);
+        check(ctrl.should_intercept(true, 35, 4096, t0) && run_inject(ctrl, eng),
+              "PersistTokOnly: first 600-token empty-piece segment nudged");
+        for (int i = 0; i < 600; ++i) ctrl.observe_think_token(5000 + i, "", 34);
+        check(!ctrl.should_intercept(true, 35, 4096, t0) &&
+                  ctrl.disabled_for_turn && ctrl.stop_reason == "inter_nudge_repeat",
+              "PersistTokOnly: repeated 600-token empty-piece segment caught");
+    }
+
+    // 4. Near-empty (<16 tokens) segment after nudge disables verifier immediately; [VERIFIED] still reports goal_met.
+    {
+        PersistentVerifyController ctrl;
+        ctrl.continuous = true;
+        ctrl.max_checks = 6;
+        ctrl.min_headroom = 64;
+        ctrl.think_close_id = 35;
+        ctrl.cue_ids = {201};
+        ctrl.start_clock(t0);
+        FakeEngine eng;
+
+        feed_segment(ctrl, 3000, 32, "init_");
+        check(ctrl.should_intercept(true, 35, 4096, t0) && run_inject(ctrl, eng),
+              "PersistShort: first nudge ok");
+        for (int i = 0; i < 5; ++i) ctrl.observe_think_token(900 + i, "ok ", 34);
+        check(!ctrl.should_intercept(true, 35, 4096, t0) &&
+                  ctrl.disabled_for_turn && ctrl.stop_reason == "inter_nudge_short",
+              "PersistShort: near-empty (<16 tok) post-nudge segment releases [/THINK] and disables");
+
+        PersistentVerifyController ctrl_empty;
+        ctrl_empty.continuous = true;
+        ctrl_empty.max_checks = 6;
+        ctrl_empty.min_headroom = 64;
+        ctrl_empty.think_close_id = 35;
+        ctrl_empty.cue_ids = {201};
+        ctrl_empty.start_clock(t0);
+        feed_segment(ctrl_empty, 3100, 32, "init2_");
+        check(ctrl_empty.should_intercept(true, 35, 4096, t0) && run_inject(ctrl_empty, eng),
+              "PersistEmpty: first nudge ok");
+        check(!ctrl_empty.should_intercept(true, 35, 4096, t0) &&
+                  ctrl_empty.disabled_for_turn && ctrl_empty.stop_reason == "inter_nudge_short",
+              "PersistEmpty: 0-token post-nudge segment releases [/THINK] and disables");
+
+        PersistentVerifyController ctrl_goal;
+        ctrl_goal.continuous = true;
+        ctrl_goal.max_checks = 6;
+        ctrl_goal.min_headroom = 64;
+        ctrl_goal.think_close_id = 35;
+        ctrl_goal.cue_ids = {201};
+        ctrl_goal.start_clock(t0);
+        feed_segment(ctrl_goal, 3200, 32, "init3_");
+        check(ctrl_goal.should_intercept(true, 35, 4096, t0) && run_inject(ctrl_goal, eng),
+              "PersistGoalShort: first nudge ok");
+        ctrl_goal.observe_think_token(777, "[VERIFIED]\n", 34);
+        check(!ctrl_goal.should_intercept(true, 35, 4096, t0) && ctrl_goal.stop_reason == "goal_met",
+              "PersistGoalShort: short [VERIFIED] still exits with goal_met");
+    }
+
+    // 5. Hard safety cap: default max_continuous_nudges=6 (no tools), 2 (has_active_tools=true), env override.
+    {
+        PersistentVerifyController ctrl;
+        ctrl.continuous = true;
+        ctrl.has_active_tools = false;
+        ctrl.max_checks = 32;
+        ctrl.min_headroom = 64;
+        ctrl.think_close_id = 35;
+        ctrl.cue_ids = {201};
+        ctrl.start_clock(t0);
+        FakeEngine eng;
+        int nudges = 0;
+        for (int r = 0; r < 62; ++r) {
+            feed_segment(ctrl, 4000 + r * 40, 24, "nt_" + std::to_string(r) + "_");
+            if (!ctrl.should_intercept(true, 35, 8192, t0)) break;
+            check(run_inject(ctrl, eng), "PersistCapNoTools: inject ok");
+            ++nudges;
+        }
+        check(nudges == 6 && ctrl.stop_reason == "max_checks",
+              "PersistCapNoTools: continuous mode hard-capped at 6 nudges even when max_checks=32");
+
+        PersistentVerifyController ctrl_tools;
+        ctrl_tools.continuous = true;
+        ctrl_tools.has_active_tools = true;
+        ctrl_tools.max_checks = 32;
+        ctrl_tools.min_headroom = 64;
+        ctrl_tools.think_close_id = 35;
+        ctrl_tools.cue_ids = {201};
+        ctrl_tools.start_clock(t0);
+        int tool_nudges = 0;
+        for (int r = 0; r < 62; ++r) {
+            feed_segment(ctrl_tools, 7000 + r * 40, 24, "tl_" + std::to_string(r) + "_");
+            if (!ctrl_tools.should_intercept(true, 35, 8192, t0)) break;
+            check(run_inject(ctrl_tools, eng), "PersistCapTools: inject ok");
+            ++tool_nudges;
+        }
+        check(tool_nudges == 2 && ctrl_tools.stop_reason == "max_checks_tools",
+              "PersistCapTools: active-tools request capped tightly at 2 nudges (never 62x)");
+
+        // Fixed explicit passes still honor user count on distinct segments, but break on repeat.
+        PersistentVerifyController ctrl_fixed;
+        ctrl_fixed.continuous = false;
+        ctrl_fixed.has_active_tools = true;
+        ctrl_fixed.passes_remaining = 8;
+        ctrl_fixed.min_headroom = 64;
+        ctrl_fixed.think_close_id = 35;
+        ctrl_fixed.cue_ids = {201};
+        int fixed_nudges = 0;
+        for (int r = 0; r < 10; ++r) {
+            feed_segment(ctrl_fixed, 10000 + r * 40, 24, "fx_" + std::to_string(r) + "_");
+            if (!ctrl_fixed.should_intercept(true, 35, 8192, t0)) break;
+            check(run_inject(ctrl_fixed, eng), "PersistFixed: inject ok");
+            ++fixed_nudges;
+        }
+        check(fixed_nudges == 8 && ctrl_fixed.stop_reason == "fixed_passes",
+              "PersistFixed: explicit persistent_verify_passes=8 respected on distinct segments");
+
+        // NEFON_PERSISTENT_MAX_NUDGES env parser checks.
+        hf::env::unset("NEFON_PERSISTENT_MAX_NUDGES");
+        check(resolve_persistent_max_nudges_from_env() == 6,
+              "PersistEnv: unset NEFON_PERSISTENT_MAX_NUDGES defaults to 6");
+        hf::env::set("NEFON_PERSISTENT_MAX_NUDGES", "4");
+        check(resolve_persistent_max_nudges_from_env() == 4,
+              "PersistEnv: valid value 4 parsed");
+        hf::env::set("NEFON_PERSISTENT_MAX_NUDGES", "0");
+        check(resolve_persistent_max_nudges_from_env() == 0,
+              "PersistEnv: 0 disables continuous nudges");
+        hf::env::set("NEFON_PERSISTENT_MAX_NUDGES", "999");
+        check(resolve_persistent_max_nudges_from_env() == 32,
+              "PersistEnv: oversized value clamped to 32");
+        hf::env::set("NEFON_PERSISTENT_MAX_NUDGES", "-3");
+        check(resolve_persistent_max_nudges_from_env() == 6,
+              "PersistEnv: negative value falls back to 6");
+        hf::env::set("NEFON_PERSISTENT_MAX_NUDGES", "abc");
+        check(resolve_persistent_max_nudges_from_env() == 6,
+              "PersistEnv: invalid string falls back to 6");
+        hf::env::unset("NEFON_PERSISTENT_MAX_NUDGES");
+    }
+
+    // 6. External /api/active/close-think (kActiveCtlCloseThinkBit) hard-disables persistent_ctrl.
+    {
+        std::atomic<uint64_t> active_ctl{901ULL << 2};
+        PersistentVerifyController ctrl;
+        ctrl.continuous = true;
+        ctrl.anti_loop_enabled = true;
+        ctrl.max_checks = 6;
+        ctrl.min_headroom = 64;
+        ctrl.think_close_id = 35;
+        ctrl.cue_ids = {201, 202};
+        ctrl.clock_interval_s = 1.0;
+        ctrl.timeout_s = 10.0;
+        ctrl.start_clock(t0);
+
+        check(ctrl.should_intercept(true, 35, 4096, t0),
+              "PersistCloseThink: intercepts [/THINK] before close_think arrives");
+        check(apply_active_ctl_command(active_ctl, 901, kActiveCtlCloseThinkBit),
+              "PersistCloseThink: close_think bit applied");
+        check(try_apply_close_think_override(active_ctl, 901, /*in_think=*/true, /*persistent_enabled=*/true, ctrl),
+              "PersistCloseThink: override fires in persistent mode even with think_budget.limit==0");
+        check(!try_apply_close_think_override(active_ctl, 901, /*in_think=*/true, /*persistent_enabled=*/true, ctrl),
+              "PersistCloseThink: bit consumed once");
+        check(ctrl.disabled_for_turn && !ctrl.active() && ctrl.stop_reason == "close_think",
+              "PersistCloseThink: persistent_ctrl hard-disabled for remainder of turn");
+        check(!ctrl.should_intercept(true, 35, 4096, t0),
+              "PersistCloseThink: [/THINK] passes straight through immediately");
+        check(!ctrl.should_force_close_mid_think(true, t0 + std::chrono::seconds(20)),
+              "PersistCloseThink: mid-think force close stays disabled");
+        check(!ctrl.clock_reminder_due(true, "done\n", t0 + std::chrono::seconds(5)),
+              "PersistCloseThink: clock reminders stay disabled");
+
+        // Outside [THINK], override consumes bit, still hard-disarms persistent_ctrl
+        // (preventing a later stray [THINK] in delta.content from re-arming nudges),
+        // and returns false so no redundant [/THINK] is injected.
+        PersistentVerifyController ctrl_out;
+        ctrl_out.continuous = true;
+        ctrl_out.cue_ids = {201};
+        ctrl_out.think_close_id = 35;
+        check(apply_active_ctl_command(active_ctl, 901, kActiveCtlCloseThinkBit),
+              "PersistCloseThink: re-apply bit outside [THINK]");
+        check(!try_apply_close_think_override(active_ctl, 901, /*in_think=*/false, /*persistent_enabled=*/true, ctrl_out),
+              "PersistCloseThink: returns false when not in_think");
+        check(ctrl_out.disabled_for_turn && ctrl_out.stop_reason == "close_think" &&
+                  !check_active_ctl_bit(active_ctl, 901, kActiveCtlCloseThinkBit),
+              "PersistCloseThink: outside [THINK] consumes bit and permanently disarms controller");
+        check(!ctrl_out.should_intercept(true, 35, 4096, t0),
+              "PersistCloseThink: stray [THINK] after close-think cannot re-trigger nudge");
+
+        // 7. seq=27 regression: leaving the initial thinking phase via normal [/THINK]
+        // permanently latches persistent_ctrl OFF so a stray [THINK]..[/THINK] in
+        // delta.content can never inject verification nudges into answer content.
+        PersistentVerifyController ctrl_post_think;
+        ctrl_post_think.continuous = true;
+        ctrl_post_think.anti_loop_enabled = true;
+        ctrl_post_think.max_checks = 6;
+        ctrl_post_think.min_headroom = 64;
+        ctrl_post_think.think_close_id = 35;
+        ctrl_post_think.cue_ids = {201, 202};
+        ctrl_post_think.clock_interval_s = 1.0;
+        ctrl_post_think.timeout_s = 10.0;
+        ctrl_post_think.start_clock(t0);
+        ctrl_post_think.observe_think_phase(true);
+        check(!ctrl_post_think.disabled_for_turn && ctrl_post_think.should_intercept(true, 35, 4096, t0),
+              "PersistPostThink: still active while in initial think phase");
+        // Model closes initial think phase normally -> enter Answer/Tool phase.
+        ctrl_post_think.observe_think_phase(false);
+        check(ctrl_post_think.disabled_for_turn && !ctrl_post_think.active() &&
+                  ctrl_post_think.stop_reason == "think_closed",
+              "PersistPostThink: exiting initial think phase permanently disarms controller");
+        // Even if a stray [THINK] flips think_budget.in_think back to true later:
+        ctrl_post_think.observe_think_phase(true);
+        check(ctrl_post_think.disabled_for_turn && !ctrl_post_think.should_intercept(true, 35, 4096, t0),
+              "PersistPostThink: stray [THINK] in delta.content never triggers cue injection");
+        check(!ctrl_post_think.should_force_close_mid_think(true, t0 + std::chrono::seconds(20)),
+              "PersistPostThink: stray [THINK] never triggers mid-think force close");
+        check(!ctrl_post_think.clock_reminder_due(true, "line\n", t0 + std::chrono::seconds(5)),
+              "PersistPostThink: stray [THINK] never triggers clock reminder");
+    }
+}
+
+static void test_session_slots_p2c_http_integration() {
+    std::printf("[13/13] test_session_slots_p2c_http_integration\n");
+
+    // Env feature gates honor MEGASLOT_* precedence over NEFON_* and default to enabled.
+    hf::env::unset("NEFON_TOOLWAIT_PREEMPT");
+    hf::env::unset("NEFON_TOOLWAIT_TTL_MS");
+    hf::env::unset("NEFON_WARM_CHUNK_PREEMPT");
+    check(NemoChonkHttpServer::toolwait_preempt_enabled(), "NEFON_TOOLWAIT_PREEMPT defaults to true");
+    check(NemoChonkHttpServer::toolwait_ttl_ms_from_env() == 30000ULL, "NEFON_TOOLWAIT_TTL_MS defaults to 30000");
+    check(NemoChonkHttpServer::warm_chunk_preempt_enabled(), "NEFON_WARM_CHUNK_PREEMPT defaults to true");
+
+    hf::env::set("NEFON_TOOLWAIT_PREEMPT", "0");
+    check(!NemoChonkHttpServer::toolwait_preempt_enabled(), "NEFON_TOOLWAIT_PREEMPT=0 disables");
+    hf::env::set("NEFON_TOOLWAIT_TTL_MS", "45000");
+    check(NemoChonkHttpServer::toolwait_ttl_ms_from_env() == 45000ULL, "NEFON_TOOLWAIT_TTL_MS parses 45000");
+    hf::env::set("NEFON_TOOLWAIT_TTL_MS", "9999999");
+    check(NemoChonkHttpServer::toolwait_ttl_ms_from_env() == 300000ULL, "NEFON_TOOLWAIT_TTL_MS clamps to 300000");
+    hf::env::set("NEFON_WARM_CHUNK_PREEMPT", "0");
+    check(!NemoChonkHttpServer::warm_chunk_preempt_enabled(), "NEFON_WARM_CHUNK_PREEMPT=0 disables");
+    hf::env::unset("NEFON_TOOLWAIT_PREEMPT");
+    hf::env::unset("NEFON_TOOLWAIT_TTL_MS");
+    hf::env::unset("NEFON_WARM_CHUNK_PREEMPT");
+
+    // Session key distinguishes different conversations even under same client label,
+    // while keeping tool-result continuations sharing the first 256 tokens identical!
+    std::vector<int64_t> conv_a(300, 11);
+    std::vector<int64_t> conv_a_tool_cont = conv_a;
+    conv_a_tool_cont.push_back(999);
+    std::vector<int64_t> conv_b(300, 22);
+    const std::string ka1 = make_scheduler_session_key("openai-api", false, conv_a);
+    const std::string ka2 = make_scheduler_session_key("openai-api", false, conv_a_tool_cont);
+    const std::string kb1 = make_scheduler_session_key("openai-api", false, conv_b);
+    check(ka1 == ka2, "tool continuation preserves scheduler session key");
+    check(ka1 != kb1, "distinct conversation gets distinct scheduler session key");
+
+    // TOOL_WAIT_HOT guest policy protects primary even for larger side/background requests.
+    ToolWaitArbitrator arb;
+    check(arb.promote_to_tool_wait(ka1, 1000, 30000, true, 8ULL << 30, 64ULL << 20),
+          "promote primary session into TOOL_WAIT_HOT");
+    const auto g_small = evaluate_tool_wait_guest_policy(arb, kb1, false, true, 8ULL << 20, 1100);
+    check(g_small.run_as_guest && g_small.protect_primary && g_small.evicted_primary_bytes == 0 &&
+              g_small.slot_admitted,
+          "small guest admitted as non-evicting with slot_admitted=true");
+    check(arb.finish_turn(kb1, "stop", 1200), "small guest finished cleanly");
+
+    const auto g_big = evaluate_tool_wait_guest_policy(arb, "big_side", false, false, 128ULL << 20, 1300);
+    check(g_big.run_as_guest && g_big.protect_primary && g_big.evicted_primary_bytes == 0 &&
+              g_big.decision == ArbitrateDecision::ProtectPrimaryConstrained,
+          "larger side request routed to guest protection with 0 B primary eviction");
+
+    const auto g_res = evaluate_tool_wait_guest_policy(arb, ka2, true, false, 0, 1400);
+    check(g_res.is_primary_resume && !g_res.run_as_guest && g_res.evicted_primary_bytes == 0,
+          "primary tool continuation resumes directly without guest wrapper");
+
+    // Chunk-granular /api/warm helper commits up to last completed 512-token boundary!
+    int cancel_after_chunks = 0;
+    size_t captured_end = 0;
+    std::vector<size_t> ran_lens;
+    WarmChunkPreemptGuard wg(512);
+    const size_t committed = run_chunk_granular_warm(
+        0, 3000, 512,
+        [&]() -> bool { return cancel_after_chunks >= 2; },
+        [&](size_t, size_t chunk_len) -> bool {
+            ran_lens.push_back(chunk_len);
+            ++cancel_after_chunks;
+            return true;
+        },
+        [&](size_t end_pos) { captured_end = end_pos; },
+        &wg);
+    check(committed == 1024 && captured_end == 1024 && ran_lens.size() == 2 &&
+              ran_lens[0] == 512 && ran_lens[1] == 512 &&
+              wg.yielded() && wg.gdp_valid_at_boundary() && wg.cold_restarts() == 0,
+          "chunk-granular warm preempts cleanly at 1024-tok boundary and preserves valid progress");
+}
+
 } // namespace
 
 int main() {
@@ -1173,6 +1564,8 @@ int main() {
     test_cached_vram_priority_and_registry();
     test_sse_10hz_coalescing();
     test_opus_signoff_regressions();
+    test_persistent_loop_and_close_think_guards();
+    test_session_slots_p2c_http_integration();
     std::printf("Sprint C summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

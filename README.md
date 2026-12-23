@@ -113,6 +113,16 @@ MegaSlot splits local frontier inference into four cleanly isolated hardware-ins
 | **176B MoE on One 24 GB GPU** | **`10,300 tok/s`** prefill (`245K`) · **`75–123 tok/s`** decode | `qwen4exp` GGUF 3-tier VRAM/RAM/NVMe offload |
 | **Drop-In Agent APIs & Live Observability** | OpenAI `/v1/chat/completions` + Anthropic `/v1/messages` + `/api/live-session` + `/v1/living-core/*` + Prometheus `/metrics` + SNES Web UI v4 | Drop-in for `pi`, Claude Code, Hermes, Cursor, Cline |
 
+### `Core v6` Live Silicon Snapshot & Wave-2 Readiness (1× RX 7900 XTX, WSL2 ROCm 10.3)
+
+- **Live Silicon Verified `[M]` — `Core v6` + `FastMTP-v6-256 v3` (`evict=OFF`, `temp=0.0`, `effort=low`):** `10,112 / 10,112` experts (`9,856` trunk + `256` MTP) `100%` VRAM-resident in `19.52 GiB` (`23.70 / 24.52 GiB` total VRAM incl. Slot 0 `110.8 MiB`, Slot 2 `27.7 MiB`, Decensor, and `8 MiB` StreamIndex):
+  - **Code:** Base (`a0=0.0`) **`325.6 tok/s`** (`74.4%` accept, `avg_acc=3.52`) · Active Slot 0 (`a0=1.0`) **`202.9 tok/s`** (`72.0%` accept, `avg_acc=2.84`)
+  - **German:** Base **`199.8 tok/s`** (`52.3%` accept, `avg_acc=1.38`) · Active Slot 0 **`122.5 tok/s`** (`44.2%` accept, `avg_acc=1.09`)
+  - **Math:** Base **`443.9 tok/s`** (`avg_acc=5.25` warm CLM) · Active Slot 0 **`169.3 tok/s`** (`avg_acc=2.39`)
+- **Live Silicon Verified `[M]` — Blocks 0–2:** `probe_wsl2_pinned` proves `hipHostMallocMapped` zero-copy DDR5 up to **`9.50 GiB` monolithic** / **`9.844 GiB` slabbed** (`ZERO_COPY_4M_OK`, debunking the alleged `6.5 GiB` WSL2 cap). **Block 1** (`NEFON_LORA_COALESCED_MTILED=1`), **Block 2** (`NEFON_DSA_STREAM_INDEX=1`, fixed `8 MiB` score buffer, `>599K` FP32 decode overflow eliminated), persist-loop fix, and `-7.5f` INT4 DC-bias fix passed **`17/17`** StreamIndex parity (`852.4 µs/iter`), **`57/57`** LoRA (`=1`/`=0`), and **`381/381`** full GPU regression — deployed live on `:4481`.
+- **Wave-2 `[CPU-verified / Pending GPU Gate]`:** Block 3 (`NEFON_DSA_EXACT_UNION_VERIFY=1`, opt-in `NEFON_MTP_TRUNK_SEEDED_UNION=0`), Block 4A (`W-BALSA-38` / `RQ-BALSA-28` / `Page-BALSA` / `GVR`, SymPy-proven `0` FN across `100K` pairs & `65K`-key sweeps, `+10.09 dB` prefix SQNR), P2-A (`OP-Diag` scale-shadow, `NEFON_OPDIAG_SHADOW=0`), P2-B (`NEFON_LORA_FUSED_MULTISLOT=1`, `912→304` graph nodes), P2-C (Session-Slots Stufe 1, `105/105 ASan+UBSan PASS`, post-think persistent-verifier latch fix), and `evict_planner.hpp` `FastMTP-v6-256 v3` prior calibration.
+- **Locked Roadmap Blueprint:** **`4M` Native** (`Block 4B–6`: `W-BALSA` / `RQ-BALSA-28` + `Page-BALSA` GPU kernels) + **`10M–100M` Zero-Stall Hybrid** (`Block 7A/7B`: Windows-native `corpus.db` + `chunks.szst` + 2-Step PPR + isolated `.mcard` / `Delta-Seam` injection, zero unload of active 4M chat).
+
 ---
 
 ## Supported Model Families (Single Binary)
@@ -221,7 +231,7 @@ Full technical guides live in [`docs/wiki/`](docs/wiki/Home.md) (and mirror clea
 - **[CLI & Environment Flags Reference](docs/wiki/CLI-and-Environment-Flags.md)** — Complete `megaslot-serve` flags (incl. `--mslot-cache`, `--lora-slot0/1`, `--no-web-ui`, `--studio-url`), HTTP endpoints (`GET/POST /api/slot0`), scripts & `MEGASLOT_*` / `NEFON_*` environment registry (`267` registered)
 - **[Troubleshooting (ROCm, HIP, WSL2 & 24 GB VRAM)](docs/wiki/Troubleshooting-ROCm-WSL2.md)** — Device ordinals, ROCm 10.3/7.2 libs, VRAM tuning, and `Swift-v5` think budgets
 
-> **Honest Opt-In Defaults & Limitations:** `NEFON_TURBOCHIP_V3=0` & `NEFON_NEMOCHONK_SPEC_ALWAYS_D0=0` (legacy scheduling won live RX 7900 XTX A/B: `200.94 / 208.56` vs. `194.32 / 202.25 wtd tok/s`), `.mslot` fast boot is bypassed while `--lora-slot0`/`--lora-slot1`/`--lora-runtime` is active, `MEGASLOT_EFFORT_SWITCH_MODE=exact` (legacy default; Studio `Core v6` verifies `cap`+Token-34 on `NONE` + `append` on `LOW..PERSIST` at `96.7%–99.6%` hit), `MEGASLOT_GUEST_PREEMPT=0` (mid-decode bypass disabled), and `MEGASLOT_DSA_IDX_SPLIT_HIST=0` (faster on RX 7900 XTX). Upcoming `Core v6` work covers length-bucketed Stage-1 effort tagging, Half-Bit EXL3 checkpoints, `LoopCart` Power Cartridges (`MAX_ACTIVE_LOOPERS=1`), long-prompt determinism, and standalone ROCm `RPATH` polish.
+> **Honest Opt-In Defaults & Limitations:** `NEFON_TURBOCHIP_V3=0` & `NEFON_NEMOCHONK_SPEC_ALWAYS_D0=0` (legacy scheduling won live RX 7900 XTX A/B: `200.94 / 208.56` vs. `194.32 / 202.25 wtd tok/s`), `NEFON_OPDIAG_SHADOW=0` & `NEFON_MTP_TRUNK_SEEDED_UNION=0` (opt-in Wave-2 paths pending GPU gate), active Slot 0 (`152` targets × 2 stages = `304` serialized HIP launches) currently costs `~5.8 ms/step` on `gfx1100` due to wave-drain launch latency (`~18 µs/launch`, not HBM bandwidth — targeted by P2-B `912→304` fusion, horizontal shared-`x` fusion, and `OP-Diag` `0.00 ms/step`), `.mslot` fast boot is bypassed while `--lora-slot0`/`--lora-slot1`/`--lora-runtime` is active, `MEGASLOT_EFFORT_SWITCH_MODE=exact` (legacy default; Studio `Core v6` verifies `cap`+Token-34 on `NONE` + `append` on `LOW..PERSIST` at `96.7%–99.6%` hit), `MEGASLOT_GUEST_PREEMPT=0` (mid-decode bypass disabled), and `MEGASLOT_DSA_IDX_SPLIT_HIST=0` (faster on RX 7900 XTX). Upcoming work covers Wave-2 GPU gates, horizontal shared-`x` LoRA fusion, `4M` Native (`Block 4B–6`), `10M–100M` Zero-Stall Hybrid (`Block 7A/7B` + 40-layer `Delta-Seam` KL gate), length-bucketed Stage-1 effort tagging, `LoopCart` Power Cartridges (`MAX_ACTIVE_LOOPERS=1`), long-prompt determinism, and standalone ROCm `RPATH` polish.
 
 ---
 
@@ -267,7 +277,12 @@ nefon/                       Active C++20/CUDA/HIP engine (builds `megaslot-serv
     living_core_api.hpp      Living Core status aggregator + atomic pending_action.json command queue
     exl3_format.hpp          Shared EXL3 integer + half-bit (1.5/2.5/3.5 bpw) tile geometry helpers
     gpu_telemetry.hpp        Cross-platform GPU silicon sensors (Linux sysfs, NVML, Windows/WSL2 ADL2 bridge)
-    serve_cli.hpp            Unified CLI parser & settings_registry.hpp (267 MEGASLOT_*/NEFON_* flags)
+    serve_cli.hpp            Unified CLI parser & settings_registry.hpp (MEGASLOT_*/NEFON_* flags)
+    nemochonk_stream_index.hpp  Block-2 fixed 8 MiB StreamIndex & >599K safe decode sizing
+    nemochonk_exact_union.hpp   Block-3 Exact Union Verify (M<=11) & MTP trunk-seeded union core
+    nemochonk_wbalsa.hpp     Block-4A W-BALSA-38 / RQ-BALSA-28 / Page-BALSA / GVR math core
+    nemochonk_opdiag_shadow.hpp P2-A OP-Diag EXL3 FP32-base-shadow hot-swap engine
+    nemochonk_session_scheduler.hpp P2-C HotSlotPool, ToolWaitArbitrator & HybridCowPrefixTree
     hip_compat/              RDNA3/4 HIP compatibility layer & kernels
   csrc/
     nemochonk/               Native NemoChonk-95B engine (GDP-H3, NoPE-DSA, EXL3-v5 + half-bit, FastMTP, EVICT, .clm, decensor)

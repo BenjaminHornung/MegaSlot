@@ -1,5 +1,6 @@
 #pragma once
 
+#include "env_compat.hpp"
 #include "nemochonk_config.hpp"
 
 #include <cstddef>
@@ -40,6 +41,45 @@ bool try_parse_lora_phase_gate(const std::string& raw, uint8_t& out_gate);
 
 const char* lora_phase_gate_cstr(uint8_t gate) noexcept;
 
+// Pure (uncached) environment parser for Block-1 coalesced M-tiled transposed-B LoRA.
+// Production callers MUST use lora_coalesced_mtiled_enabled() below so loader and
+// runtime dispatcher share a single immutable process-wide decision.
+inline bool parse_lora_coalesced_mtiled_env() noexcept {
+    const char* v = hf::env::get("NEFON_LORA_COALESCED_MTILED");
+    if (v == nullptr || v[0] == '\0') {
+        return true;
+    }
+    if (v[0] == '0' && v[1] == '\0') {
+        return false;
+    }
+    auto ieq_char = [](char a, char b) noexcept {
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        return a == b;
+    };
+    if (ieq_char(v[0], 'f') && ieq_char(v[1], 'a') && ieq_char(v[2], 'l') &&
+        ieq_char(v[3], 's') && ieq_char(v[4], 'e') && v[5] == '\0') {
+        return false;
+    }
+    if (ieq_char(v[0], 'o') && ieq_char(v[1], 'f') && ieq_char(v[2], 'f') && v[3] == '\0') {
+        return false;
+    }
+    if (ieq_char(v[0], 'n') && ieq_char(v[1], 'o') && v[2] == '\0') {
+        return false;
+    }
+    return true;
+}
+
+// Feature gate for Block-1 coalesced M-tiled transposed-B runtime LoRA kernels.
+// Cached once per process (inline static) so loader (nemochonk_lora.cpp) and
+// runtime dispatcher (nemochonk_runtime_lora.cu) share the exact same decision
+// and can never mismatch mid-process.
+// Defaults to true (1). Set NEFON_LORA_COALESCED_MTILED=0 (or MEGASLOT_*) to revert
+// byte-identically to the legacy [out_dim, rank] B layout and kernels.
+inline bool lora_coalesced_mtiled_enabled() noexcept {
+    static const bool cached = parse_lora_coalesced_mtiled_env();
+    return cached;
+}
+
 std::vector<NamedLoRASpec> parse_named_lora_specs(
     const std::string& raw_spec,
     float default_scale = 1.0f);
@@ -58,7 +98,8 @@ struct SwiftLoRAAdapter {
         int in_dim = 0;
         int rank = 0;
         std::vector<float> a; // [rank, in_dim] row-major FP32
-        std::vector<float> b; // [out_dim, rank] row-major FP32
+        std::vector<float> b; // [rank, out_dim] when b_transposed; [out_dim, rank] legacy
+        bool b_transposed = false;
     };
 
     SwiftLoRAAdapter() = default;

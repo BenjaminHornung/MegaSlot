@@ -97,3 +97,24 @@ Four fused MTP kernels (single-graph multi-step predicated draft with Scalar-L0 
 | **Opt-in `TurboChip v3` predicated draft** | `NEFON_TURBOCHIP_V3=1` (+ optional `_BELLMAN`, `_GATE_A=0.23`, `_GATE_B0=0.46`) | `194.32 / 202.25 wtd tok/s` | Opt-in (`0`) |
 
 Both `NEFON_TURBOCHIP_V3=0` and `NEFON_NEMOCHONK_SPEC_ALWAYS_D0=0` remain opt-in defaults for reproducible re-testing on future architectures (e.g. RDNA4 / Blackwell) and `Core v6` checkpoints. Enable `MEGASLOT_MTP_PROFILE=1` (alias `NEFON_MTP_PROFILE=1`) to log per-turn `draft / shortlist / verify / kv` timings to `stderr`.
+
+---
+
+## 7. `Core v6` + `FastMTP-v6-256 v3` Live Silicon Results & EVICT Prior Calibration
+
+### A. Live Silicon Verified `[M]` (`evict=OFF`, `temp=0.0`, `effort=low`, 1× RX 7900 XTX)
+
+`Core v6` keeps **`10,112 / 10,112` experts** (`9,856` trunk + `256` MTP) `100%` VRAM-resident in **`19.52 GiB`** (`23.70 / 24.52 GiB` total VRAM incl. Slot 0 `110.8 MiB`, Slot 2 `27.7 MiB`, Decensor, and `8 MiB` `StreamIndex`). With `evict=OFF` (unthrottling the legacy `k_cap=3` prior):
+
+| Workload | Base (`a0=0.0`) | Active Slot 0 (`a0=1.0`) |
+| :--- | :---: | :---: |
+| **Code** | **`325.6 tok/s`** (`74.4%` accept, `avg_acc=3.52`) | **`202.9 tok/s`** (`72.0%` accept, `avg_acc=2.84`) |
+| **German** | **`199.8 tok/s`** (`52.3%` accept, `avg_acc=1.38`) | **`122.5 tok/s`** (`44.2%` accept, `avg_acc=1.09`) |
+| **Math** | **`443.9 tok/s`** (`avg_acc=5.25` warm CLM) | **`169.3 tok/s`** (`avg_acc=2.39`) |
+
+> **Honest Slot-0 Bottleneck Note `[M]`:** Active Slot 0 (`152` targets × 2 stages = `304` serialized HIP launches) costs **`~5.8 ms/step`** on `gfx1100` due to wave-drain launch latency (`~18 µs/launch`, not HBM bandwidth). Targeted by **P2-B** vertical 3-slot fusion (`NEFON_LORA_FUSED_MULTISLOT=1`, `912 → 304` nodes), upcoming horizontal shared-`x` fusion, and **P2-A** `OP-Diag` (`0.00 ms/step`).
+
+### B. Wave-2 Speculative & Verifier Updates `[CPU-verified / Pending GPU Gate]`
+- **EVICT `FastMTP-v6-256 v3` Prior Calibration (`nefon/include/evict_planner.hpp`):** Updates `CostBasedDraftPlanner::init_source_priors(DraftSource::Mtp)` to `{0.74f, 0.62f, 0.52f, 0.44f, 0.36f, 0.28f}` (`MAX_K=6`, `t_m1_ms=7.03f`), fixing legacy `k_cap=3` turn-start starvation while continuing to adapt downward online via EMA.
+- **Trunk-Seeded MTP Candidate Union (`NEFON_MTP_TRUNK_SEEDED_UNION=0`, opt-in):** Reuses the deduplicated Block-3 trunk union (`U ∪ [eff_past+M-256, eff_past+M)`, `kMtpSeedMaxCap=45,312`, `+0.173 MiB` VRAM) to narrow MTP draft scoring at long context.
+- **Post-Think Persistent-Verifier Latch Fix (`nefon/include/nemochonk_http_server.hpp`):** `observe_think_phase(false)` permanently disarms the persistent verifier once the initial thinking phase exits, preventing stray `[THINK]` tokens inside `delta.content` from injecting verification cues into the answer/tool-call stream.

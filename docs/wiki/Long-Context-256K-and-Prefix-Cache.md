@@ -107,3 +107,25 @@ Saves the fully initialized GPU arena once (`NMGSLOT1` v1 header, `256 B`, `16 M
 | **`71K ↔ 71K`** | **`101.3–411.7 ms`** | **`100.0%`** | **`54×–222×` faster** | **`6/6` PASS** |
 
 In **[MegaSlot Studio (`:4482`)](MegaSlot-Studio-Chat.md)**, the same checkpoint layer delivers **`96.7%–99.6%`** cache hits across the 7-turn effort sequence (`HIGH → MAX → PERSIST → NONE → MAX → LOW → HIGH`, exact `0` think tokens on `NONE`) and **`99.0%`** cache hit on Turn 1 of a newly branched chat (`[BRANCH]`).
+
+---
+
+## 6. Path Beyond 256K: `4M` Native & `10M–100M` Zero-Stall Hybrid Blueprint
+
+### A. Live Silicon Verified Foundations `[M]` (1× RX 7900 XTX, WSL2 ROCm 10.3)
+- **Block 0 (`scripts/longctx_probes/probe_wsl2_pinned.cpp`):** Proved `hipHostMallocMapped` zero-copy pinned DDR5 up to **`9.50 GiB` monolithic** and **`9.844 GiB` slabbed** with full GPU kernel XOR round-trip (**`ZERO_COPY_4M_OK`**, debunking the alleged `~6.5 GiB` WSL2 cap). Unblocks slabbed zero-copy Host-KV up to `4M` in Block 6.
+- **Block 2 (`nemochonk_stream_index.hpp`, `NEFON_DSA_STREAM_INDEX=1`):** Fixed **`8 MiB`** BF16 (`<= 16 MiB` FP32) score buffer for **any** `max_seq_len >= 1` (`M_Q=64`, `B_K=65,536`, decode partition-merge Top-K `P <= 64`). Permanently eliminates the **`>599K` FP32 decode overflow** in both `=1` and legacy `=0` modes. Paired with the persist-loop fix and **`-7.5f` INT4 DC-bias fix**; passed **`17/17`** GPU parity (`852.4 µs/iter` decode stress) and **`381/381`** full GPU regression — live on `:4481`.
+
+### B. Wave-2 `[CPU-verified / Pending GPU Gate]`
+- **Block 3 (`nemochonk_exact_union.hpp`, `NEFON_DSA_EXACT_UNION_VERIFY=1`):** Bit-exact indirect remap over deduplicated DSA Top-K (`M ∈ [2..11]`, `K ∈ [1..4096]`, `3` radix passes `<= 16.78M` tok / `4` passes `<= 2^31 - 1`, `0.00 MiB` extra VRAM; opt-in `NEFON_MTP_TRUNK_SEEDED_UNION=0` adds `+0.173 MiB`). Compile-checked on `gfx1100`: `5–40 VGPRs`, `0` spills, `16 waves/SIMD`.
+- **Block 4A (`nemochonk_wbalsa.hpp`):** SymPy-proven certified upper-bound pruning core covering:
+  - **`W-BALSA-38`** (`38 B/tok`: INT4 prefix + FP8 E4M3FN ceil tail norm computed strictly from dequantized `k_hat_T` + flags),
+  - **`RQ-BALSA-28`** (`28 B/tok`: `16 B` `R-WHT-32` INT4 prefix + FP16 scale + FP16-ceil residual norm w/ **bit-15 free OOD Vault tag** + `8 B` residual sketch),
+  - **`Page-BALSA`** (`PageBalsa64` & `68 B` `PageBalsaBucket68`, radius around dequantized FP8 centroid `mu_hat`), and
+  - **`GVR`** lossless threshold seeding (`recent_256 ∪ sink_32 ∪ strided`).
+  - Subspace **`R-WHT-64⊕64`** yields **`+10.09 dB`** prefix SQNR with **`0` false negatives / `0` violations** across `100K` pairs & `65K`-key sweeps.
+- **P2-C (`nemochonk_session_scheduler.hpp`, `105/105 ASan+UBSan PASS`):** `HybridCowPrefixTree` (`256`/`512`-tok refcounted CoW KV/index pages decoupled from fixed `30.19 MiB` GDP-H3 checkpoints), `4–8` DDR5 hot-slots (`ROCm/hip#3887` indirect pointer table), `TOOL_WAIT_HOT` (`0 B` primary eviction), and `512`-tok chunk-preemptible `/api/warm`.
+
+### C. Locked Roadmap Blueprint
+- **`4M` Native (`Block 4B–6`):** GPU kernels for `W-BALSA-38` / `RQ-BALSA-28` + `Page-BALSA` + `GVR` over slabbed zero-copy `hipHostMallocMapped` Host-KV.
+- **`10M–100M` Zero-Stall Hybrid (`Block 7A/7B`):** Windows-native `corpus.db` + `chunks.szst` + 2-Step PPR + isolated `K_card=256..512` `.mcard` / `Delta-Seam` injection — strictly **zero unload of the active `4M` chat** and **zero CPU-LLM contention** (gated on the **40-layer `Delta-Seam` KL divergence gate**). See `scripts/longctx_probes/README.md` for offline probe commands and Go/No-Go gates.

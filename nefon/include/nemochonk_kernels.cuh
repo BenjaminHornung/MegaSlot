@@ -604,6 +604,56 @@ void launch_dsa_idx_score_topk_bf16(
 
 // Max rows supported by the multi-CTA hist11 fast top-K scratch pool (DsaFastScratch).
 constexpr int DSA_FAST_MAX_M_PUBLIC = 64;
+constexpr int DSA_STREAM_KEY_BLOCK_PUBLIC = 65536;
+constexpr int DSA_STREAM_MAX_K_PUBLIC = 2048;
+
+// StreamIndex (Key-Outer M_Q=64 x B_K=65536) DSA indexer launchers.
+// Work for arbitrary context lengths L (no 4M cap) with fixed score buffer bytes:
+//   - Prefill BF16: <= 8 MiB (64 x 65536 x 2 B)
+//   - Prefill FP32: <= 16 MiB (64 x 65536 x 4 B)
+//   - Decode M<=8:  0 score writes (partition-merge directly into d_scores_scratch!)
+// `scores_buf_bytes` is the exact byte capacity of `d_scores_scratch` / `d_scores_bf16_scratch`.
+void launch_dsa_idx_score_topk_stream(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    float* d_scores_scratch,
+    size_t scores_buf_bytes,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    int past_len, int M, int idx_h, int idx_d, int topk,
+    cudaStream_t stream,
+    bool idx_int4 = false,
+    bool already_flushed = false);
+
+void launch_dsa_idx_score_topk_stream_bf16(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    uint16_t* d_scores_bf16_scratch,
+    size_t scores_buf_bytes,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    int past_len, int M, int idx_h, int idx_d, int topk,
+    cudaStream_t stream,
+    bool idx_int4 = true,
+    bool already_flushed = false);
+
+void launch_dsa_idx_score_topk_stream_dpos(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    float* d_scores_scratch,
+    size_t scores_buf_bytes,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    const int32_t* d_past_len,
+    bool sparse_mode, bool use_hist11, int max_seq_cap,
+    int idx_h, int idx_d, int topk,
+    cudaStream_t stream,
+    int M = 1,
+    bool idx_int4 = false,
+    const int32_t* d_early_stop = nullptr);
 
 // Causal NoPE MQA (n_kv_heads=1) over FP8 KV cache with online softmax in FP32.
 // Dense when past_len + m + 1 <= topk_cap; otherwise attends over d_topk_idx[m, 0..topk_cap-1].
@@ -735,6 +785,134 @@ bool launch_dsa_stage_unique_host_kv(
     const uint8_t*& out_staged_kv,
     const int32_t*& out_remapped_topk,
     cudaStream_t stream);
+
+// Block-3A: Graph-Capture-Safe, Zero-Sync, Zero-Atomic Exact Union Verify
+// Supports M in [2..11], K in [1..4096], arbitrary int32_t context length (3 passes <= 16,777,215, 4 passes above).
+// Carves all buffers inside `staging_buf` (d_scratch_bf16_, 0.0 MiB extra VRAM).
+// Caller MUST guarantee every row m in [0..M-1] is strictly sparse (past_len >= topk_cap).
+// Returns false (zero kernels launched) if arguments are unsupported or `staging_bytes` is insufficient.
+bool launch_dsa_exact_union_host_kv_dpos(
+    const uint8_t* kv_cache_host_dev,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    const int32_t* d_past_len,
+    int max_seq_len,
+    int M,
+    int topk_cap,
+    size_t row_bytes,
+    void* staging_buf,
+    size_t staging_bytes,
+    const uint8_t*& out_staged_kv,
+    const int32_t*& out_remapped_topk,
+    cudaStream_t stream,
+    const int32_t** out_unique_pos = nullptr,
+    const int32_t** out_d_union_count = nullptr,
+    const int32_t* d_early_stop = nullptr);
+
+bool launch_dsa_exact_union_host_kv(
+    const uint8_t* kv_cache_host_dev,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    int past_len,
+    int max_seq_len,
+    int M,
+    int topk_cap,
+    size_t row_bytes,
+    void* staging_buf,
+    size_t staging_bytes,
+    const uint8_t*& out_staged_kv,
+    const int32_t*& out_remapped_topk,
+    cudaStream_t stream,
+    const int32_t** out_unique_pos = nullptr,
+    const int32_t** out_d_union_count = nullptr);
+
+// Block-3B: Opt-in Trunk-Seeded MTP Candidate Union (zero-sync, graph-capture-safe)
+// Builds strictly ascending deduplicated U union [max(0, eff_past + M - 256), eff_past + M).
+void launch_dsa_mtp_seed_build_from_union_dpos(
+    const int32_t* d_unique_pos,
+    const int32_t* d_union_count,
+    const int32_t* d_past_len,
+    int M,
+    int max_seed_cap,
+    int32_t* d_seed_idx,
+    int32_t* d_seed_cnt,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
+void launch_dsa_mtp_seed_build_from_union(
+    const int32_t* d_unique_pos,
+    const int32_t* d_union_count,
+    int past_len,
+    int M,
+    int max_seed_cap,
+    int32_t* d_seed_idx,
+    int32_t* d_seed_cnt,
+    cudaStream_t stream);
+
+// Deduplicates d_topk_idx[M, topk_cap] via `staging_buf` (no compact_kv needed) and appends recent 256 window tokens.
+bool launch_dsa_mtp_seed_build_from_topk_dpos(
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    const int32_t* d_past_len,
+    int max_seq_len,
+    int M,
+    int topk_cap,
+    void* staging_buf,
+    size_t staging_bytes,
+    int max_seed_cap,
+    int32_t* d_seed_idx,
+    int32_t* d_seed_cnt,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
+bool launch_dsa_mtp_seed_build_from_topk(
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    int past_len,
+    int max_seq_len,
+    int M,
+    int topk_cap,
+    void* staging_buf,
+    size_t staging_bytes,
+    int max_seed_cap,
+    int32_t* d_seed_idx,
+    int32_t* d_seed_cnt,
+    cudaStream_t stream);
+
+// Scores Layer-9 MTP indexer queries ONLY against `d_cand_idx[0..*d_cand_cnt-1]` (i4 uses -7.5f offset; fp8 uses LUT)
+// and selects exact Top-K (`topk`) under (score DESC, orig_token_idx ASC) with zero host syncs.
+void launch_dsa_idx_score_topk_candidates_dpos(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    const int32_t* d_cand_idx,
+    const int32_t* d_cand_cnt,
+    int max_cand_cap,
+    float* d_scores_scratch,
+    size_t scores_buf_bytes,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    const int32_t* d_past_len,
+    int idx_h, int idx_d, int topk,
+    cudaStream_t stream,
+    bool idx_int4 = false,
+    const int32_t* d_early_stop = nullptr);
+
+void launch_dsa_idx_score_topk_candidates(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    const int32_t* d_cand_idx,
+    const int32_t* d_cand_cnt,
+    int max_cand_cap,
+    float* d_scores_scratch,
+    size_t scores_buf_bytes,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    int past_len,
+    int idx_h, int idx_d, int topk,
+    cudaStream_t stream,
+    bool idx_int4 = false);
 
 // ============================================================================
 // 4b. Portable GPU Sampler & Lossless Speculative Verification (CUDA + HIP)

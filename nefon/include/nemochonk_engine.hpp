@@ -678,19 +678,36 @@ private:
     inline void apply_runtime_lora_if_targeted(
         int slot, const float* x, float* y, int M, int in_dim, int out_dim, int y_stride = 0) const
     {
-        if (slot0_slot_active(slot)) {
+        const bool s0 = slot0_slot_active(slot);
+        const bool s1 = slot1_slot_active(slot);
+        const bool s2 = slot2_slot_active(slot);
+        if ((int(s0) + int(s1) + int(s2)) >= 2 &&
+            lora_fused_multislot_enabled() &&
+            lora_coalesced_mtiled_enabled() &&
+            (!s2 || d_slot2_active_table_ptr_ != nullptr))
+        {
+            launch_nemochonk_runtime_lora_add_3slot(
+                s0 ? d_slot0_slots_ : nullptr,
+                s1 ? d_slot1_slots_ : nullptr,
+                s2 ? d_slot2_active_table_ptr_ : nullptr,
+                slot, x, y, M, in_dim, out_dim,
+                d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
+                active_lora_row_think_flags_, /*d_early_stop=*/nullptr);
+            return;
+        }
+        if (s0) {
             launch_nemochonk_runtime_lora_add(
                 d_slot0_slots_, slot, x, y, M, in_dim, out_dim,
                 d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
                 active_lora_row_think_flags_);
         }
-        if (slot1_slot_active(slot)) {
+        if (s1) {
             launch_nemochonk_runtime_lora_add(
                 d_slot1_slots_, slot, x, y, M, in_dim, out_dim,
                 d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
                 active_lora_row_think_flags_);
         }
-        if (slot2_slot_active(slot)) {
+        if (s2) {
             if (d_slot2_active_table_ptr_ != nullptr) {
                 launch_nemochonk_runtime_lora_add_indirect(
                     d_slot2_active_table_ptr_, slot, x, y, M, in_dim, out_dim,

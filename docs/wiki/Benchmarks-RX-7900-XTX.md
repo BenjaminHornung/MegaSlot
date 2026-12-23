@@ -82,6 +82,49 @@ Measured directly on **1× AMD Radeon RX 7900 XTX 24 GB (`gfx1100`, ROCm 10.3)**
 
 ---
 
+## 1c. `Core v6` + `FastMTP-v6-256 v3`, Block 0 & Block 1+2 Live Silicon Verification `[M]`
+
+Measured live on **1× AMD Radeon RX 7900 XTX 24 GB (`gfx1100`, WSL2 ROCm 10.3)**, deployed on `:4481`:
+- **VRAM Residency (`23.70 / 24.52 GiB` total):** `10,112 / 10,112` experts (`9,856` trunk + `256` MTP) `100%` VRAM-resident in **`19.52 GiB`**, plus Slot 0 (`110.8 MiB`), Slot 2 (`27.7 MiB`), Decensor (`288 KiB`), and fixed **`8 MiB`** `StreamIndex` score buffer.
+
+### A. `Core v6` Decode Throughput (`evict=OFF`, `temp=0.0`, `effort=low`)
+
+*(Unthrottled legacy `k_cap=3` prior; prior now also fixed in `evict_planner.hpp` for the next build.)*
+
+| Workload | Base (`a0=0.0`) | Active Slot 0 (`a0=1.0`) | Notes |
+| :--- | :---: | :---: | :--- |
+| **Code** | **`325.6 tok/s`** (`74.4%` acc, `avg_acc=3.52`) | **`202.9 tok/s`** (`72.0%` acc, `avg_acc=2.84`) | `temp=0.0`, `effort=low` |
+| **German** | **`199.8 tok/s`** (`52.3%` acc, `avg_acc=1.38`) | **`122.5 tok/s`** (`44.2%` acc, `avg_acc=1.09`) | `temp=0.0`, `effort=low` |
+| **Math** | **`443.9 tok/s`** (`avg_acc=5.25` warm CLM) | **`169.3 tok/s`** (`avg_acc=2.39`) | Warm `.clm` |
+
+> **Honest Bottleneck Note `[M]`:** Active Slot 0 (`152` targets × 2 stages = **`304` serialized HIP launches**) costs **`~5.8 ms/step`** on `gfx1100` due to wave-drain launch latency (`~18 µs/launch`, **not** HBM bandwidth). This is directly targeted by **P2-B** vertical 3-slot fusion (`912 → 304` nodes), upcoming horizontal shared-`x` LoRA fusion, and **P2-A** `OP-Diag` (`0.00 ms/step`).
+
+### B. Blocks 0–2 Silicon Gates (`[M]`)
+
+| Block / Fix | Result | Key Measurement |
+| :--- | :---: | :--- |
+| **Block 0 (`probe_wsl2_pinned`)** | **`ZERO_COPY_4M_OK`** | `hipHostMallocMapped` zero-copy pinned DDR5 proven up to **`9.50 GiB` monolithic** & **`9.844 GiB` slabbed** w/ full GPU kernel XOR round-trip (debunking the alleged `6.5 GiB` WSL2 cap) |
+| **Block 1 (`NEFON_LORA_COALESCED_MTILED=1`)** | **`57/57` PASS** | Both `=1` and `=0` verified; canonical `[out_dim, rank]` prefix-cache hashing |
+| **Block 2 (`NEFON_DSA_STREAM_INDEX=1`) + Persist-Loop + `-7.5f` DC-Bias** | **`17/17` PASS** | Fixed `8 MiB` score buffer (`>599K` FP32 decode overflow eliminated); **`852.4 µs/iter`** decode stress |
+| **Full GPU Regression Suite** | **`381/381` PASS** | Deployed live on `:4481` (`gfx1100`, WSL2 ROCm 10.3) |
+
+---
+
+## 1d. Wave-2 Verification Status `[CPU-verified / Pending GPU Gate]`
+
+Pending adversarial review and RX 7900 XTX silicon gate — **not yet counted as `[M]` GPU-verified**:
+
+| Work Item | Flag / Header | Verification Evidence (`[CPU-verified / Pending GPU Gate]`) |
+| :--- | :--- | :--- |
+| **Block 3 (`Exact Union Verify M≤11`)** | `NEFON_DSA_EXACT_UNION_VERIFY=1`, `NEFON_MTP_TRUNK_SEEDED_UNION=0` | Bit-exact indirect remap preserving `k=2048` softmax parity; `0.00 MiB` extra VRAM (`+0.173 MiB` opt-in MTP seed); **`5–40 VGPRs / 0 spills / 16 waves/SIMD`** compile-checked on `gfx1100` |
+| **Block 4A (`W-BALSA-38` / `RQ-BALSA-28` / `Page-BALSA` / `GVR`)** | `nemochonk_wbalsa.hpp` | SymPy-proven certified upper-bound pruning; **`0` FN / `0` violations** across `100K` pairs & `65K`-key sweeps; **`+10.09 dB`** prefix SQNR via subspace `R-WHT-64⊕64` |
+| **P2-A (`OP-Diag` EXL3 Scale-Shadow)** | `NEFON_OPDIAG_SHADOW=0` (opt-in) | `~28.875 MiB` host binary16 base shadow, `0` extra VRAM, **`0` ULP drift** across `10,000` random multi-slot swaps, **`0.099 ms`** sparse swap, **`0.00 ms/step`** decode overhead |
+| **P2-B (`Fused Vertical 3-Slot Runtime LoRA`)** | `NEFON_LORA_FUSED_MULTISLOT=1` | Collapses Slot 0+1+2 from **`912 → 304`** graph nodes; **`45/28 VGPRs / 0 spills / 16 waves/SIMD`** compile-checked on `gfx1100` |
+| **P2-C (`Session-Slots Stufe 1` + Post-Think Latch Fix)** | `NEFON_TOOLWAIT_PREEMPT=1`, `NEFON_TOOLWAIT_TTL_MS=30000`, `NEFON_WARM_CHUNK_PREEMPT=1` | `4–8` DDR5 hot-slots (`30.19 MiB` GDP-H3 state), `TOOL_WAIT_HOT` (`0 B` eviction), `512`-tok chunk-preemptible warm, `HybridCowPrefixTree` (**`105/105 ASan+UBSan PASS`**), `observe_think_phase(false)` latch fix |
+| **EVICT `FastMTP-v6-256 v3` Prior Fix** | `evict_planner.hpp` | Replaces legacy `k_cap=3` prior starvation with calibrated `Mtp` priors (`{0.74, 0.62, 0.52, 0.44, 0.36, 0.28}`) |
+
+---
+
 ## 2. Official Base `MXFP4` (`59 GiB`) vs. `Swift-NemoChonk-95B-v5-EXL3` (`23 GiB`)
 
 *(Measured at `feat/nemochonk-engine @ 63bbb84`, `--kv-cache k4v2 --max-context 262144 --no-prefix-ring --mtp --draft-k 3 --verify-k-max 6`, `cached_tokens = 0`.)*
@@ -137,8 +180,11 @@ Measured directly on **1× AMD Radeon RX 7900 XTX 24 GB (`gfx1100`, ROCm 10.3)**
 
 ---
 
-## 5. Post-`Core v6` Engineering Roadmap (Tracked Items)
+## 5. Post-`Core v6` Engineering Roadmap (Locked Blueprint & Tracked Items)
 
+- **`4M` Native (`Block 4B–6`):** Implement GPU kernels for `W-BALSA-38` / `RQ-BALSA-28` + `Page-BALSA` + `GVR` threshold seeding over slabbed zero-copy `hipHostMallocMapped` Host-KV (unblocked by Block 0 `ZERO_COPY_4M_OK`).
+- **`10M–100M` Zero-Stall Hybrid (`Block 7A/7B`):** Windows-native `corpus.db` + `chunks.szst` + 2-Step PPR + isolated `K_card=256..512` `.mcard` / `Delta-Seam` injection (strictly zero unload of active `4M` chat, zero CPU-LLM contention; gated on the **40-layer `Delta-Seam` KL divergence gate**).
+- **Horizontal Shared-`x` LoRA Fusion:** Complement **P2-B** vertical fusion (`912→304`) and **P2-A** `OP-Diag` (`0.00 ms/step`) to further shrink Slot 0's measured `~5.8 ms/step` launch-latency tax on `gfx1100`.
 - **Long-prompt greedy determinism & safe guest preemption:** Resolve `>= 1,120`-token uninterrupted baseline non-determinism (observed even on `T0 M=1`) and design a serialized, lock-safe token-boundary preemption path before re-introducing `MEGASLOT_GUEST_PREEMPT=1` (the unsafe lock-bypass path was removed; `TurnGate::Priority::High` queuing remains active).
 - **`EffortLog` `append` mode:** Legacy default remains `MEGASLOT_EFFORT_SWITCH_MODE=exact` (`4/4` PASS on `Swift-v5` vs. `2/4` on `none→high`). In **MegaSlot Studio** on **`Core v6`**, `cap` + Token-`34` mask on `NONE` paired with `append` on `LOW/HIGH/MAX/PERSIST` passed the full 7-turn effort gate at **`96.7%–99.6%`** hit with **exact `0` think tokens on `NONE`**.
 - **`.mslot` with active runtime LoRAs:** Extend `.mslot` warm boot to cover active `--lora-slot0`, `--lora-slot1`, and `--lora-runtime` combinations (currently cleanly bypassed to Safetensors load).

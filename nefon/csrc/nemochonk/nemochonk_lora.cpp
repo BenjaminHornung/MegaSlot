@@ -491,9 +491,14 @@ void fold_entries_into_buffer(
             if (e.scale == 0.0f) continue;
             const float sc = e.scale;
             const int rank = e.tp->rank;
-            const float* b_row = e.tp->b.data() + static_cast<size_t>(o) * static_cast<size_t>(rank);
+            const bool b_t = e.tp->b_transposed;
+            const size_t b_o_off = static_cast<size_t>(o) * static_cast<size_t>(rank);
+            const size_t b_k_stride = static_cast<size_t>(out_dim);
             for (int k = 0; k < rank; ++k) {
-                const float sc_b = sc * b_row[k];
+                const float bv = b_t
+                    ? e.tp->b[static_cast<size_t>(k) * b_k_stride + static_cast<size_t>(o)]
+                    : e.tp->b[b_o_off + static_cast<size_t>(k)];
+                const float sc_b = sc * bv;
                 const float* a_row = e.tp->a.data() + static_cast<size_t>(k) * static_cast<size_t>(in_dim);
                 for (int i = 0; i < in_dim; ++i) {
                     acc[static_cast<size_t>(i)] += sc_b * a_row[i];
@@ -1141,6 +1146,7 @@ void SwiftLoRAAdapter::load(
             "SwiftLoRA: adapter_model.safetensors contains 0 LoRA pairs in '" + adapter_dir + "'");
     }
 
+    const bool transpose_b = lora_coalesced_mtiled_enabled();
     targets_.reserve(pair_order.size());
     for (const std::string& canon : pair_order) {
         const auto& p = pending.at(canon);
@@ -1168,7 +1174,23 @@ void SwiftLoRAAdapter::load(
         tp.in_dim = in_dim;
         tp.rank = r;
         tp.a = std::move(a_vec);
-        tp.b = std::move(b_vec);
+        if (transpose_b) {
+            std::vector<float> b_t(b_vec.size());
+            const size_t out_sz = static_cast<size_t>(out_dim);
+            const size_t r_sz = static_cast<size_t>(r);
+            for (int o = 0; o < out_dim; ++o) {
+                const size_t src_row = static_cast<size_t>(o) * r_sz;
+                for (int k = 0; k < r; ++k) {
+                    b_t[static_cast<size_t>(k) * out_sz + static_cast<size_t>(o)] =
+                        b_vec[src_row + static_cast<size_t>(k)];
+                }
+            }
+            tp.b = std::move(b_t);
+            tp.b_transposed = true;
+        } else {
+            tp.b = std::move(b_vec);
+            tp.b_transposed = false;
+        }
 
         const size_t idx = targets_.size();
         index_by_name_.emplace(tp.mistral_weight_name, idx);

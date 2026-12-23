@@ -231,8 +231,9 @@ inline DraftSource clm_source_for_match_len(size_t match_len) noexcept {
 struct CostBasedDraftPlanner {
     static constexpr int   MAX_K       = 6;
     static constexpr int   NUM_SOURCES = static_cast<int>(DraftSource::Count);
-    static constexpr float MIN_SURV    = 0.01f;
-    static constexpr float MAX_SURV    = 0.99f;
+    static constexpr float MIN_SURV            = 0.01f;
+    static constexpr float MAX_SURV            = 0.99f;
+    static constexpr float DEFAULT_MTP_ABSTAIN = 0.08f;
 
     struct SourceState {
         float    prior_surv[MAX_K]    = {};
@@ -320,12 +321,13 @@ struct CostBasedDraftPlanner {
         st.rounds = 0;
         switch (s) {
             case DraftSource::Mtp: {
-                // Calibrated for confidence-gated MTP (k_cap=3; step 1..2 only execute when confident).
-                constexpr float p[MAX_K] = {0.62f, 0.50f, 0.40f, 0.22f, 0.14f, 0.08f};
+                // Calibrated for FastMTP-v6-256 v3 (~60-74% survival): start optimistic at k=5..6
+                // so turn starts are never starved at k<=3 while still adapting downward via EMA.
+                constexpr float p[MAX_K] = {0.74f, 0.62f, 0.52f, 0.44f, 0.36f, 0.28f};
                 for (int j = 0; j < MAX_K; ++j) st.prior_surv[j] = st.surv_ema[j] = p[j];
                 for (int k = 1; k <= MAX_K; ++k) st.draft_ms[k] = default_mtp_draft_cost(k);
-                st.abstain_ema = 0.20f;
-                st.prior_n = 3.0f;
+                st.abstain_ema = DEFAULT_MTP_ABSTAIN;
+                st.prior_n = 2.0f;
                 break;
             }
             case DraftSource::Suffix3: {
@@ -428,7 +430,7 @@ struct CostBasedDraftPlanner {
                 st.surv_ema[j] = st.prior_surv[j];
                 st.obs_cnt[j] = 0;
             }
-            st.abstain_ema = (i == static_cast<int>(DraftSource::Mtp)) ? 0.20f : 0.0f;
+            st.abstain_ema = (i == static_cast<int>(DraftSource::Mtp)) ? DEFAULT_MTP_ABSTAIN : 0.0f;
             st.abstain_obs = 0;
             st.rounds = 0;
         }

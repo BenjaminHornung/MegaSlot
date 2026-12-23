@@ -68,7 +68,7 @@ Environment variables accept **`MEGASLOT_*`** as the primary prefix and transpar
 
 ## 4. Key Runtime Environment Variables (`MEGASLOT_*` / `NEFON_*`)
 
-Run `./megaslot-serve` to see active non-default flags printed cleanly at startup (`267` `MEGASLOT_*`/`NEFON_*` flags registered in `settings_registry.hpp`).
+Run `./megaslot-serve` to see active non-default flags printed cleanly at startup (`settings_registry.hpp` holds core registered settings; newer `Core v6` / Wave-2 flags in Section 4b are read directly via `hf::env::get()`, honoring `MEGASLOT_*` → `NEFON_*`).
 
 | Variable (`MEGASLOT_*` or `NEFON_*`) | Default | Purpose |
 |---|---|---|
@@ -106,6 +106,25 @@ Run `./megaslot-serve` to see active non-default flags printed cleanly at startu
 | `MEGASLOT_UI_LIVE_MONITOR` | `1` | Passive live session text capture for `/api/live-session` (`0` strips prompt/reasoning/content/tool-arg text while preserving numeric telemetry & circuit breakers) |
 | `MEGASLOT_LIVING_CORE_DIR` | `data/living_core` | Env equivalent of `--living-core-dir` |
 | `MEGASLOT_LIVING_CORE_READONLY` | `0` | Env equivalent of `--living-core-readonly` (`1` locks out `POST /v1/living-core/*` with HTTP `403`) |
+
+### 4b. `Core v6` StreamIndex, Runtime LoRA, Exact Union, OP-Diag & Session-Slot Flags
+
+All flags below are read through `hf::env::get(...)`, so **`MEGASLOT_*`** takes precedence and transparently falls back to **`NEFON_*`**.
+
+| Variable (`NEFON_*` / `MEGASLOT_*`) | Default | Status | Behavior (Verified Against Headers) |
+| :--- | :---: | :---: | :--- |
+| `NEFON_LORA_COALESCED_MTILED` | `1` | **`[M]` Live** | Process-cached transposed-B `[rank, out_dim]` coalesced M-tiled Runtime LoRA kernels (`nemochonk_lora.hpp`). Set `=0` for byte-identical legacy `[out_dim, rank]` layout & kernels. Prefix-cache hash uses canonical `[out_dim, rank]` order in both modes |
+| `NEFON_DSA_STREAM_INDEX` | `1` | **`[M]` Live** | Key-outer `StreamIndex` (`nemochonk_stream_index.hpp`): fixed `M_Q=64`, `B_K=65,536` (`8 MiB` BF16 / `<= 16 MiB` FP32 score buffer for any `max_seq_len >= 1`), decode partition-merge Top-K (`P<=64`). Effective boolean is hashed into `.mslot` fingerprint. Permanent `>599K` FP32 decode overflow fix stays active in **both** `=1` and `=0` |
+| `NEFON_DSA_EXACT_UNION_VERIFY` | `1` | `[CPU-verified / Pending GPU Gate]` | Block-3 Exact Union Verify (`nemochonk_exact_union.hpp`): `M ∈ [2..11]`, `K ∈ [1..4096]`, `N <= 45,056`, 3 radix passes (`<= 16,777,215` tok) / 4 passes (`<= 2^31 - 1`), `0.00 MiB` extra VRAM (reuses `d_scratch_bf16_`) |
+| `NEFON_MTP_TRUNK_SEEDED_UNION` | `0` | `[CPU-verified / Pending GPU Gate]` | Opt-in Block-3B trunk-seeded MTP candidate union (`kMtpSeedWindowTokens=256`, `kMtpSeedMaxCap=45,312`, `+0.173 MiB` VRAM) |
+| `NEFON_OPDIAG_SHADOW` | `0` | `[CPU-verified / Pending GPU Gate]` | Opt-in P2-A `OP-Diag` EXL3 Hadamard-scale base shadow (`nemochonk_opdiag_shadow.hpp`): `~28.875 MiB` host binary16 shadow embedded into FP32, `kMaxOpDiagSlots=8`, `L_t=0.28f` soft cap, `0.0 MiB` extra VRAM, `0.00 ms/step` decode overhead |
+| `NEFON_LORA_FUSED_MULTISLOT` | `1` | `[CPU-verified / Pending GPU Gate]` | Process-cached P2-B fused vertical 3-slot Runtime LoRA (`nemochonk_runtime_lora.cuh`, `912 → 304` graph nodes across `152` targets). Falls back cleanly to 3 sequential launches when `=0` or `NEFON_LORA_COALESCED_MTILED=0` |
+| `NEFON_TOOLWAIT_PREEMPT` | `1` | `[CPU-verified / Pending GPU Gate]` | P2-C `ToolWaitArbitrator` (`nemochonk_http_server.hpp` / `nemochonk_session_scheduler.hpp`): promotes `tool_calls` / `tool_use` turns into `TOOL_WAIT_HOT` (`0 B` primary eviction, `16–32 MiB` non-evicting guest budget) |
+| `NEFON_TOOLWAIT_TTL_MS` | `30000` | `[CPU-verified / Pending GPU Gate]` | TTL in ms for `TOOL_WAIT_HOT` before demoting to `PARKED_DDR5` (clamped `[1000, 300000]`) |
+| `NEFON_WARM_CHUNK_PREEMPT` | `1` | `[CPU-verified / Pending GPU Gate]` | P2-C `WarmChunkPreemptGuard`: `512`-tok chunk-granular `/api/warm` cancellation (`<= 511` tok waste, valid GDP-H3 state at commit boundary) |
+| `NEFON_PERSISTENT_MAX_NUDGES` | `6` | **`[M]` Live** (`seq=27` latch `[CPU-verified]`) | Maximum continuous persistent-reasoning verification nudges per turn (`0..32`; active-tool turns strictly capped at `2`, plus one-way `observe_think_phase(false)` latch) |
+
+*(Additional compile-time / pool defaults inside `nemochonk_session_scheduler.hpp`: `kDefaultHotSlots=8` [range `1..16`], `kDefaultGuestBudgetBytes=32 MiB` [`16–32 MiB`], `kDefaultQuantumTokens=64` [`0 = off`], `kDefaultCowPageTokens=256` [`256`/`512`], `kDefaultSyncFallbackUs=1200` [`Strata-rdna3#14`].)*
 
 ---
 
