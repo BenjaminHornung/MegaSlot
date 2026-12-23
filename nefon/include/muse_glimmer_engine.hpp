@@ -153,6 +153,10 @@ public:
     hf::kvarn::KVarNMode kvarn_mode() const { return kvarn_mode_; }
     int last_prefill_compressed_from() const { return last_prefill_compressed_from_; }
     int swa_ckpt_raw_pos() const { return swa_ckpt_raw_pos_; }
+    int swa_slack() const {
+        const int sw = (cfg_.sliding_window > 0) ? cfg_.sliding_window : 2048;
+        return std::max(32, swa_cap_ - sw);
+    }
     int lora_rank() const { return lora_rank_; }
     int photon_min_tokens() const { return photon_min_tokens_; }
     bool try_reuse_prefix_slot(int slot, int new_pos);
@@ -244,7 +248,8 @@ private:
 
     int max_seq_len_ = 32768;
     int max_chunk_   = 256;
-    int swa_cap_     = 2048;
+    static constexpr int kSwaRingSlack = 160;
+    int swa_cap_     = 2048 + kSwaRingSlack;
     int max_batch_slots_ = 1;
     int num_global_pages_ = 0;
     int max_pages_per_slot_ = 0;

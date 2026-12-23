@@ -383,7 +383,7 @@ void MuseGlimmerDFlash2::init(const std::string& gguf_path, MuseGlimmerEngine& t
     head_dim_    = int(gguf_.get_int("dflash.attention.key_length", 128));
     conv_group_  = int(gguf_.get_int("dflash.conv_group_size", 16));
     swa_window_  = int(gguf_.get_int("dflash.attention.sliding_window", 2048));
-    ring_cap_    = swa_window_ + 32;
+    ring_cap_    = swa_window_ + 160;
     rope_theta_  = float(gguf_.get_float("dflash.rope.freq_base", 500000.0));
     rms_eps_     = float(gguf_.get_float("dflash.attention.layer_norm_rms_epsilon", 1e-5));
     mask_id_     = gguf_.get_int("tokenizer.ggml.mask_token_id", 201818);
@@ -536,6 +536,13 @@ void MuseGlimmerDFlash2::init(const std::string& gguf_path, MuseGlimmerEngine& t
 
 void MuseGlimmerDFlash2::reset() {
     ctx_pos_ = 0;
+    if (!initialized_ || target_ == nullptr) return;
+    cudaStream_t stream = target_->stream();
+    const size_t bytes = size_t(ring_cap_) * size_t(n_kv_heads_) * size_t(head_dim_) * sizeof(__half);
+    for (int l = 0; l < num_layers_; ++l) {
+        HF_CUDA_CHECK(cudaMemsetAsync(layers_[size_t(l)].k_cache, 0, bytes, stream));
+        HF_CUDA_CHECK(cudaMemsetAsync(layers_[size_t(l)].v_cache, 0, bytes, stream));
+    }
 }
 
 void MuseGlimmerDFlash2::save_checkpoint(int pos) {
@@ -570,9 +577,10 @@ void MuseGlimmerDFlash2::save_checkpoint(int pos) {
 
 bool MuseGlimmerDFlash2::restore_checkpoint(int pos) {
     if (!initialized_ || pos <= 0) return false;
+    const int slack = std::max(32, ring_cap_ - swa_window_);
     for (int ci = static_cast<int>(ckpts_.size()) - 1; ci >= 0; --ci) {
         const auto& ck = ckpts_[size_t(ci)];
-        if (ck.pos > 0 && pos <= ck.pos && (ck.pos - pos) <= 32) {
+        if (ck.pos > 0 && pos <= ck.pos && (ck.pos - pos) <= slack) {
             cudaStream_t stream = target_->stream();
             const size_t KVD = size_t(n_kv_heads_) * size_t(head_dim_);
             const size_t per_layer_bytes = size_t(ring_cap_) * KVD * sizeof(__half);
@@ -585,7 +593,7 @@ bool MuseGlimmerDFlash2::restore_checkpoint(int pos) {
                 off += per_layer_bytes;
             }
             ctx_pos_ = pos;
-            while (!ckpts_.empty() && ckpts_.back().pos > pos + 32) {
+            while (!ckpts_.empty() && ckpts_.back().pos > pos + slack) {
                 ckpts_.pop_back();
             }
             return true;
