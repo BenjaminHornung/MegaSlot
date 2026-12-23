@@ -8,9 +8,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cuda_runtime.h>
+#include <deque>
 #include <httplib.h>
 #include <json.hpp>
 #include <numeric>
@@ -567,6 +569,86 @@ static std::string resolve_session_id(const httplib::Request& req, const nlohman
         sid = body["user"].get<std::string>();
     }
     return sid.empty() ? std::string("default") : sid;
+}
+
+struct SseStreamBridge {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<std::string> chunks;
+    bool done = false;
+    std::atomic<bool> aborted{false};
+    std::atomic<bool> started{false};
+
+    void push(std::string frame) {
+        if (frame.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            chunks.push_back(std::move(frame));
+        }
+        cv.notify_one();
+    }
+
+    void finish() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            done = true;
+        }
+        cv.notify_one();
+    }
+};
+
+static bool drain_sse_bridge(
+    httplib::DataSink& sink,
+    SseStreamBridge& bridge,
+    const char* pre_start_ping,
+    const char* active_ping,
+    int64_t ping_interval_ms = 2000)
+{
+    auto last_write = std::chrono::steady_clock::now();
+    const auto ping_interval = std::chrono::milliseconds(ping_interval_ms);
+
+    while (!bridge.aborted.load(std::memory_order_acquire)) {
+        std::string batch;
+        bool need_ping = false;
+        {
+            std::unique_lock<std::mutex> lk(bridge.mtx);
+            if (bridge.chunks.empty() && !bridge.done) {
+                bridge.cv.wait_for(lk, std::chrono::milliseconds(50), [&] {
+                    return !bridge.chunks.empty() || bridge.done ||
+                           bridge.aborted.load(std::memory_order_acquire);
+                });
+            }
+            if (!bridge.chunks.empty()) {
+                while (!bridge.chunks.empty()) {
+                    batch += bridge.chunks.front();
+                    bridge.chunks.pop_front();
+                }
+            } else if (bridge.done) {
+                break;
+            } else if (!sink.is_writable()) {
+                bridge.aborted.store(true, std::memory_order_release);
+                break;
+            } else if (std::chrono::steady_clock::now() - last_write >= ping_interval) {
+                need_ping = true;
+            }
+        }
+        if (!batch.empty()) {
+            if (!sink.write(batch.data(), batch.size())) {
+                bridge.aborted.store(true, std::memory_order_release);
+                break;
+            }
+            last_write = std::chrono::steady_clock::now();
+        } else if (need_ping) {
+            const char* ping = bridge.started.load(std::memory_order_acquire) ? active_ping : pre_start_ping;
+            const size_t ping_len = std::char_traits<char>::length(ping);
+            if (!sink.write(ping, ping_len)) {
+                bridge.aborted.store(true, std::memory_order_release);
+                break;
+            }
+            last_write = std::chrono::steady_clock::now();
+        }
+    }
+    return !bridge.aborted.load(std::memory_order_acquire);
 }
 
 MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
@@ -1190,6 +1272,14 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
 }
 
 void MuseGlimmerHttpServer::run() {
+#if !defined(_WIN32)
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    svr_->set_read_timeout(600, 0);
+    svr_->set_write_timeout(600, 0);
+    svr_->set_keep_alive_timeout(30);
+    svr_->set_payload_max_length(64ULL << 20); // 64 MiB JSON body for long contexts
+
     std::string required_api_key;
     if (const char* ak = std::getenv("NEFON_API_KEY"); ak && ak[0] != 0) {
         required_api_key = ak;
@@ -1640,7 +1730,7 @@ void MuseGlimmerHttpServer::run() {
 
         res.set_chunked_content_provider(
             "text/event-stream",
-            [this, rid, model, prompt_ids, params, rng, sid](size_t, httplib::DataSink& sink) mutable {
+            [this, rid, model, prompt_ids, params, rng, sid, disable_thinking](size_t, httplib::DataSink& sink) mutable {
                 const std::string cid = "chatcmpl-muse-" + std::to_string(rid);
                 {
                     nlohmann::json first = {
@@ -1658,94 +1748,104 @@ void MuseGlimmerHttpServer::run() {
                     if (!sink.write(s.data(), s.size())) return false;
                 }
 
-                std::string raw_acc;
-                std::string sent_reasoning;
-                std::string sent_content;
+                SseStreamBridge bridge;
+                bridge.started.store(true, std::memory_order_release);
 
-                const auto gr = run_generation(rid, prompt_ids, params, rng, [&](int64_t tok_id) -> bool {
-                    if (svr_ && !svr_->is_running()) return false;
-                    raw_acc += tok_.decode_one(tok_id, false);
-                    const auto parsed = parse_muse_glimmer_response(raw_acc);
-
-                    nlohmann::json delta = nlohmann::json::object();
-                    if (parsed.reasoning_content.size() > sent_reasoning.size()) {
-                        std::string_view rem = std::string_view(parsed.reasoning_content).substr(sent_reasoning.size());
-                        const size_t safe_len = valid_utf8_prefix_len(rem);
-                        if (safe_len > 0) {
-                            delta["reasoning_content"] = std::string(rem.substr(0, safe_len));
-                            sent_reasoning.append(rem.substr(0, safe_len));
-                        }
-                    }
-                    if (parsed.content.size() > sent_content.size()) {
-                        std::string_view rem = std::string_view(parsed.content).substr(sent_content.size());
-                        const size_t safe_len = valid_utf8_prefix_len(rem);
-                        if (safe_len > 0) {
-                            delta["content"] = std::string(rem.substr(0, safe_len));
-                            sent_content.append(rem.substr(0, safe_len));
-                        }
-                    }
-                    if (!delta.empty()) {
-                        nlohmann::json chunk = {
-                            {"id", cid},
-                            {"object", "chat.completion.chunk"},
-                            {"created", 1735689600},
-                            {"model", model},
-                            {"choices", nlohmann::json::array({{
-                                {"index", 0},
-                                {"delta", delta},
-                                {"finish_reason", nullptr}
-                            }})}
+                std::thread worker([&]() {
+                    try {
+                        auto push_oai_delta = [&](const nlohmann::json& delta) {
+                            nlohmann::json chunk = {
+                                {"id", cid},
+                                {"object", "chat.completion.chunk"},
+                                {"created", 1735689600},
+                                {"model", model},
+                                {"choices", nlohmann::json::array({{
+                                    {"index", 0},
+                                    {"delta", delta},
+                                    {"finish_reason", nullptr}
+                                }})}
+                            };
+                            bridge.push(format_sse_data(chunk));
                         };
-                        const auto s = format_sse_data(chunk);
-                        if (!sink.write(s.data(), s.size())) return false;
-                    }
-                    return true;
-                }, true, {}, sid);
 
-                const auto final_parsed = parse_muse_glimmer_response(raw_acc);
-                if (!final_parsed.tool_calls.empty()) {
-                    total_tool_calls_.fetch_add(final_parsed.tool_calls.size());
-                    nlohmann::json tc_delta = nlohmann::json::array();
-                    for (size_t i = 0; i < final_parsed.tool_calls.size(); ++i) {
-                        auto tc = final_parsed.tool_calls[i];
-                        tc["index"] = i;
-                        tc_delta.push_back(tc);
-                    }
-                    nlohmann::json chunk = {
-                        {"id", cid},
-                        {"object", "chat.completion.chunk"},
-                        {"created", 1735689600},
-                        {"model", model},
-                        {"choices", nlohmann::json::array({{
-                            {"index", 0},
-                            {"delta", {{"tool_calls", tc_delta}}},
-                            {"finish_reason", nullptr}
-                        }})}
-                    };
-                    const auto s = format_sse_data(chunk);
-                    sink.write(s.data(), s.size());
-                }
+                        MuseGlimmerStreamCallbacks cbs;
+                        cbs.on_reasoning = [&](std::string_view sv) {
+                            push_oai_delta({{"reasoning_content", std::string(sv)}});
+                        };
+                        cbs.on_content = [&](std::string_view sv) {
+                            push_oai_delta({{"content", std::string(sv)}});
+                        };
+                        cbs.on_tool_call_start = [&](size_t idx, const std::string& id, const std::string& name) {
+                            push_oai_delta({{"tool_calls", nlohmann::json::array({{
+                                {"index", idx},
+                                {"id", id},
+                                {"type", "function"},
+                                {"function", {{"name", name}, {"arguments", ""}}}
+                            }})}});
+                        };
+                        cbs.on_tool_call_args = [&](size_t idx, std::string_view delta) {
+                            push_oai_delta({{"tool_calls", nlohmann::json::array({{
+                                {"index", idx},
+                                {"function", {{"arguments", std::string(delta)}}}
+                            }})}});
+                        };
 
-                const std::string finish_reason = !final_parsed.tool_calls.empty() ? "tool_calls" : gr.finish_reason;
-                nlohmann::json last = {
-                    {"id", cid},
-                    {"object", "chat.completion.chunk"},
-                    {"created", 1735689600},
-                    {"model", model},
-                    {"choices", nlohmann::json::array({{
-                        {"index", 0},
-                        {"delta", nlohmann::json::object()},
-                        {"finish_reason", finish_reason}
-                    }})},
-                    {"usage", {
-                        {"prompt_tokens", prompt_ids.size()},
-                        {"completion_tokens", gr.gen_ids.size()},
-                        {"total_tokens", prompt_ids.size() + gr.gen_ids.size()},
-                        {"prompt_tokens_details", {{"cached_tokens", gr.prefix_hit}}}
-                    }}
-                };
-                const auto s = format_sse_data(last) + "data: [DONE]\n\n";
-                sink.write(s.data(), s.size());
+                        MuseGlimmerStreamParser parser(std::move(cbs));
+                        if (disable_thinking) {
+                            parser.feed(" to=user<|message|>");
+                        }
+                        auto should_abort = [&]() -> bool {
+                            return bridge.aborted.load(std::memory_order_acquire) ||
+                                   (svr_ && !svr_->is_running());
+                        };
+
+                        const auto gr = run_generation(
+                            rid, prompt_ids, params, rng,
+                            [&](int64_t tok_id) -> bool {
+                                if (should_abort()) return false;
+                                parser.feed(tok_.decode_one(tok_id, false));
+                                return !bridge.aborted.load(std::memory_order_acquire);
+                            },
+                            true, should_abort, sid);
+
+                        if (!bridge.aborted.load(std::memory_order_acquire)) {
+                            parser.finish();
+                            if (parser.tool_call_count() > 0) {
+                                total_tool_calls_.fetch_add(parser.tool_call_count());
+                            }
+                            const std::string finish_reason =
+                                (parser.tool_call_count() > 0) ? "tool_calls" : gr.finish_reason;
+                            nlohmann::json last = {
+                                {"id", cid},
+                                {"object", "chat.completion.chunk"},
+                                {"created", 1735689600},
+                                {"model", model},
+                                {"choices", nlohmann::json::array({{
+                                    {"index", 0},
+                                    {"delta", nlohmann::json::object()},
+                                    {"finish_reason", finish_reason}
+                                }})},
+                                {"usage", {
+                                    {"prompt_tokens", prompt_ids.size()},
+                                    {"completion_tokens", gr.gen_ids.size()},
+                                    {"total_tokens", prompt_ids.size() + gr.gen_ids.size()},
+                                    {"prompt_tokens_details", {{"cached_tokens", gr.prefix_hit}}}
+                                }}
+                            };
+                            bridge.push(format_sse_data(last) + "data: [DONE]\n\n");
+                        }
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "[MuseGlimmerHttpServer] /v1/chat/completions stream error: %s\n", e.what());
+                    }
+                    bridge.finish();
+                });
+
+                drain_sse_bridge(
+                    sink, bridge,
+                    hf::SseKeepAlive::openai_ping_frame(),
+                    hf::SseKeepAlive::openai_ping_frame(),
+                    2000);
+                if (worker.joinable()) worker.join();
                 sink.done();
                 return true;
             });
@@ -1809,19 +1909,6 @@ void MuseGlimmerHttpServer::run() {
         if (tok_.bos_token_id() >= 0 && (prompt_ids.empty() || prompt_ids[0] != tok_.bos_token_id())) {
             prompt_ids.insert(prompt_ids.begin(), tok_.bos_token_id());
         }
-        if (static_cast<int>(prompt_ids.size()) >= engine_.max_seq_len()) {
-            res.status = 400;
-            res.set_content(nlohmann::json({{"error", {
-                {"type", "invalid_request_error"},
-                {"code", "context_length_exceeded"},
-                {"message", "Prompt exceeds max_context (" + std::to_string(prompt_ids.size()) + " >= " + std::to_string(engine_.max_seq_len()) + ")"},
-                {"prompt_tokens", prompt_ids.size()},
-                {"max_context", engine_.max_seq_len()}
-            }}}).dump(), "application/json");
-            return;
-        }
-        uint64_t rng = 0x517CC1B727220A95ULL ^ (rid * 0x9E3779B97F4A7C15ULL);
-
         if (prompt_ids.empty()) {
             res.status = 400;
             res.set_content(nlohmann::json({{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", "Empty prompt"}}}}).dump(), "application/json");
@@ -1838,41 +1925,46 @@ void MuseGlimmerHttpServer::run() {
             }}}).dump(), "application/json");
             return;
         }
-        if (req.is_connection_closed && req.is_connection_closed()) {
-            res.status = 499;
-            return;
-        }
-        const auto gr = run_generation(rid, prompt_ids, params, rng, nullptr, true,
-                                      [&req]() { return req.is_connection_closed && req.is_connection_closed(); }, sid);
-        const std::string raw = tok_.decode(gr.gen_ids, false);
-        const auto parsed = parse_muse_glimmer_response(raw);
-
-        nlohmann::json content = nlohmann::json::array();
-        if (!parsed.reasoning_content.empty()) {
-            content.push_back({{"type", "thinking"}, {"thinking", parsed.reasoning_content}});
-        }
-        if (!parsed.content.empty()) {
-            content.push_back({{"type", "text"}, {"text", parsed.content}});
-        }
-        for (const auto& tc : parsed.tool_calls) {
-            nlohmann::json inp = nlohmann::json::object();
-            try {
-                inp = nlohmann::json::parse(tc["function"]["arguments"].get<std::string>());
-            } catch (...) {}
-            content.push_back({
-                {"type", "tool_use"},
-                {"id", tc.value("id", "toolu_muse")},
-                {"name", tc["function"].value("name", "")},
-                {"input", inp}
-            });
-        }
-        const std::string stop_reason = !parsed.tool_calls.empty() ? "tool_use"
-                                      : (gr.finish_reason == "stop" ? "end_turn" : "max_tokens");
-
-        http_common::set_nefon_telemetry_headers(
-            res, gr.prefix_hit, gr.prefix_miss_reason, gr.spec_accepted, gr.spec_steps);
+        uint64_t rng = 0x517CC1B727220A95ULL ^ (rid * 0x9E3779B97F4A7C15ULL);
 
         if (!stream) {
+            if (req.is_connection_closed && req.is_connection_closed()) {
+                res.status = 499;
+                return;
+            }
+            const auto gr = run_generation(rid, prompt_ids, params, rng, nullptr, true,
+                                          [&req]() { return req.is_connection_closed && req.is_connection_closed(); }, sid);
+            const std::string raw = tok_.decode(gr.gen_ids, false);
+            const auto parsed = parse_muse_glimmer_response(raw);
+            if (!parsed.tool_calls.empty()) {
+                total_tool_calls_.fetch_add(parsed.tool_calls.size());
+            }
+
+            nlohmann::json content = nlohmann::json::array();
+            if (!parsed.reasoning_content.empty()) {
+                content.push_back({{"type", "thinking"}, {"thinking", parsed.reasoning_content}});
+            }
+            if (!parsed.content.empty()) {
+                content.push_back({{"type", "text"}, {"text", parsed.content}});
+            }
+            for (const auto& tc : parsed.tool_calls) {
+                nlohmann::json inp = nlohmann::json::object();
+                try {
+                    inp = nlohmann::json::parse(tc["function"]["arguments"].get<std::string>());
+                } catch (...) {}
+                content.push_back({
+                    {"type", "tool_use"},
+                    {"id", tc.value("id", "toolu_muse")},
+                    {"name", tc["function"].value("name", "")},
+                    {"input", inp}
+                });
+            }
+            const std::string stop_reason = !parsed.tool_calls.empty() ? "tool_use"
+                                          : (gr.finish_reason == "stop" ? "end_turn" : "max_tokens");
+
+            http_common::set_nefon_telemetry_headers(
+                res, gr.prefix_hit, gr.prefix_miss_reason, gr.spec_accepted, gr.spec_steps);
+
             nlohmann::json resp = {
                 {"id", "msg_muse_" + std::to_string(rid)},
                 {"type", "message"},
@@ -1891,57 +1983,160 @@ void MuseGlimmerHttpServer::run() {
             return;
         }
 
-        const std::string msg_id = "msg_muse_" + std::to_string(rid);
-        std::string sse;
-        sse += format_anthropic_sse("message_start", {
-            {"type", "message_start"},
-            {"message", {
-                {"id", msg_id}, {"type", "message"}, {"role", "assistant"},
-                {"model", model}, {"content", nlohmann::json::array()},
-                {"stop_reason", nullptr}, {"stop_sequence", nullptr},
-                {"usage", {{"input_tokens", prompt_ids.size()}, {"cache_read_input_tokens", gr.prefix_hit}, {"output_tokens", 0}}}
-            }}
-        });
-        for (size_t idx = 0; idx < content.size(); ++idx) {
-            const auto& blk = content[idx];
-            const std::string btype = blk.value("type", "text");
-            if (btype == "thinking") {
-                sse += format_anthropic_sse("content_block_start", {
-                    {"type", "content_block_start"}, {"index", idx},
-                    {"content_block", {{"type", "thinking"}, {"thinking", ""}}}
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [this, rid, model, prompt_ids, params, rng, sid](size_t, httplib::DataSink& sink) mutable {
+                const std::string msg_id = "msg_muse_" + std::to_string(rid);
+                // Flush HTTP 200 SSE headers immediately with an SSE comment so clients never stall on prefill
+                static constexpr char kInitComment[] = ": ok\n\n";
+                if (!sink.write(kInitComment, sizeof(kInitComment) - 1)) return false;
+
+                SseStreamBridge bridge;
+
+                std::thread worker([&]() {
+                    try {
+                        bool sent_msg_start = false;
+                        auto ensure_msg_start = [&](size_t cached_tokens) {
+                            if (sent_msg_start) return;
+                            sent_msg_start = true;
+                            bridge.push(format_anthropic_sse("message_start", {
+                                {"type", "message_start"},
+                                {"message", {
+                                    {"id", msg_id}, {"type", "message"}, {"role", "assistant"},
+                                    {"model", model}, {"content", nlohmann::json::array()},
+                                    {"stop_reason", nullptr}, {"stop_sequence", nullptr},
+                                    {"usage", {
+                                        {"input_tokens", prompt_ids.size()},
+                                        {"cache_read_input_tokens", cached_tokens},
+                                        {"output_tokens", 0}
+                                    }}
+                                }}
+                            }));
+                            bridge.started.store(true, std::memory_order_release);
+                        };
+
+                        enum class BlkKind { None, Thinking, Text, ToolUse };
+                        BlkKind cur_blk = BlkKind::None;
+                        size_t cur_blk_idx = 0;
+                        size_t next_blk_idx = 0;
+
+                        auto close_blk = [&]() {
+                            if (cur_blk == BlkKind::None) return;
+                            if (cur_blk == BlkKind::Thinking) {
+                                bridge.push(format_anthropic_sse("content_block_delta", {
+                                    {"type", "content_block_delta"}, {"index", cur_blk_idx},
+                                    {"delta", {{"type", "signature_delta"}, {"signature", "hf-local"}}}
+                                }));
+                            }
+                            bridge.push(format_anthropic_sse("content_block_stop", {
+                                {"type", "content_block_stop"}, {"index", cur_blk_idx}
+                            }));
+                            cur_blk = BlkKind::None;
+                        };
+
+                        MuseGlimmerStreamCallbacks cbs;
+                        cbs.on_reasoning = [&](std::string_view sv) {
+                            ensure_msg_start(active_prefix_hit_.load(std::memory_order_relaxed));
+                            if (cur_blk != BlkKind::Thinking) {
+                                close_blk();
+                                cur_blk_idx = next_blk_idx++;
+                                cur_blk = BlkKind::Thinking;
+                                bridge.push(format_anthropic_sse("content_block_start", {
+                                    {"type", "content_block_start"}, {"index", cur_blk_idx},
+                                    {"content_block", {{"type", "thinking"}, {"thinking", ""}}}
+                                }));
+                            }
+                            bridge.push(format_anthropic_sse("content_block_delta", {
+                                {"type", "content_block_delta"}, {"index", cur_blk_idx},
+                                {"delta", {{"type", "thinking_delta"}, {"thinking", std::string(sv)}}}
+                            }));
+                        };
+                        cbs.on_content = [&](std::string_view sv) {
+                            ensure_msg_start(active_prefix_hit_.load(std::memory_order_relaxed));
+                            if (cur_blk != BlkKind::Text) {
+                                close_blk();
+                                cur_blk_idx = next_blk_idx++;
+                                cur_blk = BlkKind::Text;
+                                bridge.push(format_anthropic_sse("content_block_start", {
+                                    {"type", "content_block_start"}, {"index", cur_blk_idx},
+                                    {"content_block", {{"type", "text"}, {"text", ""}}}
+                                }));
+                            }
+                            bridge.push(format_anthropic_sse("content_block_delta", {
+                                {"type", "content_block_delta"}, {"index", cur_blk_idx},
+                                {"delta", {{"type", "text_delta"}, {"text", std::string(sv)}}}
+                            }));
+                        };
+                        cbs.on_tool_call_start = [&](size_t, const std::string& id, const std::string& name) {
+                            ensure_msg_start(active_prefix_hit_.load(std::memory_order_relaxed));
+                            close_blk();
+                            cur_blk_idx = next_blk_idx++;
+                            cur_blk = BlkKind::ToolUse;
+                            bridge.push(format_anthropic_sse("content_block_start", {
+                                {"type", "content_block_start"}, {"index", cur_blk_idx},
+                                {"content_block", {{"type", "tool_use"}, {"id", id}, {"name", name}, {"input", nlohmann::json::object()}}}
+                            }));
+                        };
+                        cbs.on_tool_call_args = [&](size_t, std::string_view delta) {
+                            if (cur_blk != BlkKind::ToolUse) return;
+                            bridge.push(format_anthropic_sse("content_block_delta", {
+                                {"type", "content_block_delta"}, {"index", cur_blk_idx},
+                                {"delta", {{"type", "input_json_delta"}, {"partial_json", std::string(delta)}}}
+                            }));
+                        };
+                        cbs.on_tool_call_end = [&](size_t) {
+                            if (cur_blk == BlkKind::ToolUse) close_blk();
+                        };
+
+                        MuseGlimmerStreamParser parser(std::move(cbs));
+                        auto should_abort = [&]() -> bool {
+                            return bridge.aborted.load(std::memory_order_acquire) ||
+                                   (svr_ && !svr_->is_running());
+                        };
+
+                        const auto gr = run_generation(
+                            rid, prompt_ids, params, rng,
+                            [&](int64_t tok_id) -> bool {
+                                if (should_abort()) return false;
+                                ensure_msg_start(active_prefix_hit_.load(std::memory_order_relaxed));
+                                parser.feed(tok_.decode_one(tok_id, false));
+                                return !bridge.aborted.load(std::memory_order_acquire);
+                            },
+                            true, should_abort, sid);
+
+                        if (!bridge.aborted.load(std::memory_order_acquire)) {
+                            ensure_msg_start(gr.prefix_hit);
+                            parser.finish();
+                            close_blk();
+                            if (parser.tool_call_count() > 0) {
+                                total_tool_calls_.fetch_add(parser.tool_call_count());
+                            }
+                            const std::string stop_reason = (parser.tool_call_count() > 0)
+                                ? "tool_use"
+                                : (gr.finish_reason == "stop" ? "end_turn" : "max_tokens");
+                            bridge.push(
+                                format_anthropic_sse("message_delta", {
+                                    {"type", "message_delta"},
+                                    {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", nullptr}}},
+                                    {"usage", {{"output_tokens", gr.gen_ids.size()}}}
+                                }) +
+                                format_anthropic_sse("message_stop", {{"type", "message_stop"}}));
+                        }
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "[MuseGlimmerHttpServer] /v1/messages stream error: %s\n", e.what());
+                    }
+                    bridge.finish();
                 });
-                sse += format_anthropic_sse("content_block_delta", {
-                    {"type", "content_block_delta"}, {"index", idx},
-                    {"delta", {{"type", "thinking_delta"}, {"thinking", blk.value("thinking", "")}}}
-                });
-            } else if (btype == "tool_use") {
-                sse += format_anthropic_sse("content_block_start", {
-                    {"type", "content_block_start"}, {"index", idx},
-                    {"content_block", {{"type", "tool_use"}, {"id", blk["id"]}, {"name", blk["name"]}, {"input", nlohmann::json::object()}}}
-                });
-                sse += format_anthropic_sse("content_block_delta", {
-                    {"type", "content_block_delta"}, {"index", idx},
-                    {"delta", {{"type", "input_json_delta"}, {"partial_json", blk["input"].dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)}}}
-                });
-            } else {
-                sse += format_anthropic_sse("content_block_start", {
-                    {"type", "content_block_start"}, {"index", idx},
-                    {"content_block", {{"type", "text"}, {"text", ""}}}
-                });
-                sse += format_anthropic_sse("content_block_delta", {
-                    {"type", "content_block_delta"}, {"index", idx},
-                    {"delta", {{"type", "text_delta"}, {"text", blk.value("text", "")}}}
-                });
-            }
-            sse += format_anthropic_sse("content_block_stop", {{"type", "content_block_stop"}, {"index", idx}});
-        }
-        sse += format_anthropic_sse("message_delta", {
-            {"type", "message_delta"},
-            {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", nullptr}}},
-            {"usage", {{"output_tokens", gr.gen_ids.size()}}}
-        });
-        sse += format_anthropic_sse("message_stop", {{"type", "message_stop"}});
-        res.set_content(sse, "text/event-stream");
+
+                drain_sse_bridge(
+                    sink, bridge,
+                    hf::SseKeepAlive::openai_ping_frame(),
+                    hf::SseKeepAlive::anthropic_ping_frame(),
+                    2000);
+                if (worker.joinable()) worker.join();
+                sink.done();
+                return true;
+            });
     });
 
     svr_->Post("/v1/messages/count_tokens", [&](const httplib::Request& req, httplib::Response& res) {
@@ -2052,36 +2247,63 @@ void MuseGlimmerHttpServer::run() {
             "text/event-stream",
             [this, rid, model, prompt_ids, params, rng, sid](size_t, httplib::DataSink& sink) mutable {
                 const std::string cid = "cmpl-muse-" + std::to_string(rid);
-                const auto gr = run_generation(rid, prompt_ids, params, rng, [&](int64_t tok_id) -> bool {
-                    nlohmann::json chunk = {
-                        {"id", cid},
-                        {"object", "text_completion"},
-                        {"created", 1735689600},
-                        {"model", model},
-                        {"choices", nlohmann::json::array({{
-                            {"text", tok_.decode_one(tok_id, false)},
-                            {"index", 0},
-                            {"finish_reason", nullptr}
-                        }})}
-                    };
-                    const auto s = format_sse_data(chunk);
-                    return sink.write(s.data(), s.size());
-                }, true, {}, sid);
-                nlohmann::json fin = {
-                    {"id", cid},
-                    {"object", "text_completion"},
-                    {"created", 1735689600},
-                    {"model", model},
-                    {"choices", nlohmann::json::array({{
-                        {"text", ""},
-                        {"index", 0},
-                        {"finish_reason", gr.finish_reason}
-                    }})}
-                };
-                const auto s = format_sse_data(fin);
-                (void)sink.write(s.data(), s.size());
-                static constexpr char kDone[] = "data: [DONE]\n\n";
-                (void)sink.write(kDone, sizeof(kDone) - 1);
+                static constexpr char kInitComment[] = ": ok\n\n";
+                if (!sink.write(kInitComment, sizeof(kInitComment) - 1)) return false;
+
+                SseStreamBridge bridge;
+                bridge.started.store(true, std::memory_order_release);
+
+                std::thread worker([&]() {
+                    try {
+                        auto should_abort = [&]() -> bool {
+                            return bridge.aborted.load(std::memory_order_acquire) ||
+                                   (svr_ && !svr_->is_running());
+                        };
+                        const auto gr = run_generation(
+                            rid, prompt_ids, params, rng,
+                            [&](int64_t tok_id) -> bool {
+                                if (should_abort()) return false;
+                                nlohmann::json chunk = {
+                                    {"id", cid},
+                                    {"object", "text_completion"},
+                                    {"created", 1735689600},
+                                    {"model", model},
+                                    {"choices", nlohmann::json::array({{
+                                        {"text", tok_.decode_one(tok_id, false)},
+                                        {"index", 0},
+                                        {"finish_reason", nullptr}
+                                    }})}
+                                };
+                                bridge.push(format_sse_data(chunk));
+                                return !bridge.aborted.load(std::memory_order_acquire);
+                            },
+                            true, should_abort, sid);
+                        if (!bridge.aborted.load(std::memory_order_acquire)) {
+                            nlohmann::json fin = {
+                                {"id", cid},
+                                {"object", "text_completion"},
+                                {"created", 1735689600},
+                                {"model", model},
+                                {"choices", nlohmann::json::array({{
+                                    {"text", ""},
+                                    {"index", 0},
+                                    {"finish_reason", gr.finish_reason}
+                                }})}
+                            };
+                            bridge.push(format_sse_data(fin) + "data: [DONE]\n\n");
+                        }
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "[MuseGlimmerHttpServer] /v1/completions stream error: %s\n", e.what());
+                    }
+                    bridge.finish();
+                });
+
+                drain_sse_bridge(
+                    sink, bridge,
+                    hf::SseKeepAlive::openai_ping_frame(),
+                    hf::SseKeepAlive::openai_ping_frame(),
+                    2000);
+                if (worker.joinable()) worker.join();
                 sink.done();
                 return true;
             });
