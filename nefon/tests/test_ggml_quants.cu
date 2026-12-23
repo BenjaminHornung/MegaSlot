@@ -858,39 +858,39 @@ int main() {
                 if (mdb_k / mref > 1e-2f) { std::fprintf(stderr, "FAIL Q4K_T16_KMAJ linear_bf16_in!\n"); return 1; }
                 (void)cudaFree(dt16_km);
                 if (std::getenv("NEFON_BENCH_PREFILL") != nullptr) {
-                    const int Mp = 512;
-                    for (int shape = 0; shape < 2; ++shape) {
-                        const int Np = (shape == 0) ? 19968 : 6656;
-                        const int Kp = (shape == 0) ? 6656  : 19968;
-                        const size_t wbytes = size_t(Np / 16) * size_t(Kp / 256) * 2304ULL;
-                        void* dwp = nullptr;
-                        __nv_bfloat16 *dxp = nullptr, *dwsp = nullptr, *dysp = nullptr;
-                        float* dyp = nullptr;
-                        HF_CUDA_CHECK(cudaMalloc(&dwp, wbytes));
-                        HF_CUDA_CHECK(cudaMemset(dwp, 0x35, wbytes));
-                        HF_CUDA_CHECK(cudaMalloc(&dxp, size_t(Mp) * Kp * sizeof(__nv_bfloat16)));
-                        HF_CUDA_CHECK(cudaMemset(dxp, 0x3c, size_t(Mp) * Kp * sizeof(__nv_bfloat16)));
-                        HF_CUDA_CHECK(cudaMalloc(&dwsp, (64ULL << 20) * sizeof(__nv_bfloat16)));
-                        HF_CUDA_CHECK(cudaMalloc(&dysp, size_t(Mp) * Np * sizeof(__nv_bfloat16)));
-                        HF_CUDA_CHECK(cudaMalloc(&dyp, size_t(Mp) * Np * sizeof(float)));
-                        cudaEvent_t pe0, pe1;
-                        HF_CUDA_CHECK(cudaEventCreate(&pe0)); HF_CUDA_CHECK(cudaEventCreate(&pe1));
-                        for (size_t s_mb : {8ULL, 32ULL, 64ULL}) {
-                            const size_t elems = s_mb << 20;
+                    for (int Mp : {512, 2048}) {
+                        for (int shape = 0; shape < 2; ++shape) {
+                            const int Np = (shape == 0) ? 19968 : 6656;
+                            const int Kp = (shape == 0) ? 6656  : 19968;
+                            const size_t wbytes = size_t(Np / 16) * size_t(Kp / 256) * 2304ULL;
+                            void* dwp = nullptr;
+                            __nv_bfloat16 *dxp = nullptr, *dwsp = nullptr, *dysp = nullptr;
+                            float* dyp = nullptr;
+                            HF_CUDA_CHECK(cudaMalloc(&dwp, wbytes));
+                            HF_CUDA_CHECK(cudaMemset(dwp, 0x35, wbytes));
+                            HF_CUDA_CHECK(cudaMalloc(&dxp, size_t(Mp) * Kp * sizeof(__nv_bfloat16)));
+                            HF_CUDA_CHECK(cudaMemset(dxp, 0x3c, size_t(Mp) * Kp * sizeof(__nv_bfloat16)));
+                            HF_CUDA_CHECK(cudaMalloc(&dwsp, (32ULL << 20) * sizeof(__nv_bfloat16)));
+                            HF_CUDA_CHECK(cudaMalloc(&dysp, size_t(Mp) * Np * sizeof(__nv_bfloat16)));
+                            HF_CUDA_CHECK(cudaMalloc(&dyp, size_t(Mp) * Np * sizeof(float)));
+                            cudaEvent_t pe0, pe1;
+                            HF_CUDA_CHECK(cudaEventCreate(&pe0)); HF_CUDA_CHECK(cudaEventCreate(&pe1));
+                            const size_t elems = 32ULL << 20;
+                            const int nit = (Mp == 2048) ? 16 : 52;
                             for (int it = 0; it < 2; ++it)
                                 launch_ggml_q4k_t16_linear_bf16_in(dwp, dxp, dyp, Mp, Np, Kp, dwsp, elems, dysp, cublas, nullptr, true);
                             HF_CUDA_CHECK(cudaDeviceSynchronize());
                             HF_CUDA_CHECK(cudaEventRecord(pe0));
-                            for (int it = 0; it < 52; ++it)
+                            for (int it = 0; it < nit; ++it)
                                 launch_ggml_q4k_t16_linear_bf16_in(dwp, dxp, dyp, Mp, Np, Kp, dwsp, elems, dysp, cublas, nullptr, true);
                             HF_CUDA_CHECK(cudaEventRecord(pe1)); HF_CUDA_CHECK(cudaEventSynchronize(pe1));
                             float pms = 0.0f; HF_CUDA_CHECK(cudaEventElapsedTime(&pms, pe0, pe1));
-                            const double tflops = 52.0 * 2.0 * double(Mp) * double(Np) * double(Kp) / (pms * 1e9);
-                            std::printf("  PREFILL Q4K_T16_KMAJ (52x M=%d N=%d K=%d scratch=%zuM): %.2f ms (%.1f TFLOPS)\n",
-                                        Mp, Np, Kp, s_mb, pms, tflops);
+                            const double tflops = double(nit) * 2.0 * double(Mp) * double(Np) * double(Kp) / (pms * 1e9);
+                            std::printf("  PREFILL Q4K_T16_KMAJ (%dx M=%d N=%d K=%d): %.2f ms (%.1f TFLOPS)\n",
+                                        nit, Mp, Np, Kp, pms, tflops);
+                            HF_CUDA_CHECK(cudaEventDestroy(pe0)); HF_CUDA_CHECK(cudaEventDestroy(pe1));
+                            (void)cudaFree(dwp); (void)cudaFree(dxp); (void)cudaFree(dwsp); (void)cudaFree(dysp); (void)cudaFree(dyp);
                         }
-                        HF_CUDA_CHECK(cudaEventDestroy(pe0)); HF_CUDA_CHECK(cudaEventDestroy(pe1));
-                        (void)cudaFree(dwp); (void)cudaFree(dxp); (void)cudaFree(dwsp); (void)cudaFree(dysp); (void)cudaFree(dyp);
                     }
                 }
                 (void)cudaFree(dxb); (void)cudaFree(dyr); (void)cudaFree(dyt);
