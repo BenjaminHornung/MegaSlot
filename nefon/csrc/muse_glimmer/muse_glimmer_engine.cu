@@ -270,12 +270,16 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
             req_chunk = std::atoi(env_pc);
         }
     }
-    max_chunk_   = std::clamp(req_chunk > 0 ? req_chunk : 2048, 1, std::min(2048, max_seq_len_));
+    const int default_max_chunk = (enable_photon_ || is_exl3_) ? 2048 : 512;
+    max_chunk_   = std::clamp(req_chunk > 0 ? req_chunk : default_max_chunk, 1, std::min(2048, max_seq_len_));
     // Default dense GGUF prefill chunks to 512 so BF16 activation + weight tiles fit in RDNA3
     // 96 MiB Infinity Cache and incremental chunks stay within DoSA++ prefill (M <= 512), while
     // keeping max_chunk_ for PHOTON layer-0 pooling. Explicit --prefill-chunk / HF_PREFILL_CHUNK overrides.
     dense_chunk_ = (req_chunk > 0 || is_exl3_) ? max_chunk_ : std::min(max_chunk_, 512);
-    swa_cap_     = std::min(cfg_.sliding_window > 0 ? (cfg_.sliding_window + 32) : 2080, max_seq_len_);
+    const int sw_base = (cfg_.sliding_window > 0) ? cfg_.sliding_window : 2048;
+    // SWA ring capacity must be >= sliding_window + max_chunk_ (+ slack) so storing M <= max_chunk_
+    // KV tokens before attention never overwrites tokens still inside query m=0's sliding window.
+    swa_cap_     = std::min(sw_base + max_chunk_ + 32, max_seq_len_);
     max_batch_slots_ = use_kvarn_global_ ? 1 : std::clamp(opt.max_batch_slots, 1, 32);
     if (!use_kvarn_global_) {
         if (const char* mb_env = std::getenv("NEFON_MUSE_MAX_BATCH")) {
