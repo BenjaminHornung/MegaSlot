@@ -1719,7 +1719,9 @@ int32_t sample_logits_host(
         lptr = buf.data();
     }
 
-    if (params.temperature <= 1e-6f) {
+    // Greedy fast path (also exact when top_k == 1): single O(V) argmax scan,
+    // zero heap allocation, zero sort, zero exp().
+    if (params.temperature <= 1e-6f || params.top_k == 1) {
         int32_t best = -1;
         float best_v = -std::numeric_limits<float>::infinity();
         for (int i = 0; i < vocab_size; ++i) {
@@ -1733,28 +1735,93 @@ int32_t sample_logits_host(
         return (best >= 0) ? best : eos_id;
     }
 
-    std::vector<std::pair<float, int32_t>> top;
-    top.reserve(grammar_mask ? 1024u : static_cast<size_t>(vocab_size));
-    for (int i = 0; i < vocab_size; ++i) {
-        if (i == banned_tok || i == banned_tok2) continue;
-        if (!mask_allows(i)) continue;
-        top.emplace_back(lptr[i], i);
-    }
-    if (top.empty()) return eos_id;
-
-    const int avail = static_cast<int>(top.size());
-    const bool use_topk = (params.top_k > 0 && params.top_k < avail);
-    const int K = use_topk ? params.top_k : avail;
-    if (use_topk) {
-        std::nth_element(top.begin(), top.begin() + K, top.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
-        top.resize(static_cast<size_t>(K));
-    }
-    std::sort(top.begin(), top.end(),
-              [](const auto& a, const auto& b) { return a.first > b.first; });
-
-    const float max_l = top[0].first;
     const float inv_t = 1.0f / params.temperature;
+    std::vector<std::pair<float, int32_t>> top;
+    if (params.top_k > 1 && params.top_k <= 256) {
+        // Bounded min-heap single O(V) pass: avoids allocating/sorting 147K pairs.
+        const size_t target_k = static_cast<size_t>(params.top_k);
+        top.reserve(target_k);
+        auto worse = [](const auto& a, const auto& b) noexcept { return a.first > b.first; };
+        for (int i = 0; i < vocab_size; ++i) {
+            if (i == banned_tok || i == banned_tok2) continue;
+            if (!mask_allows(i)) continue;
+            const float v = lptr[i];
+            if (top.size() < target_k) {
+                top.emplace_back(v, i);
+                if (top.size() == target_k) {
+                    std::make_heap(top.begin(), top.end(), worse);
+                }
+            } else if (v > top[0].first) {
+                std::pop_heap(top.begin(), top.end(), worse);
+                top.back() = {v, i};
+                std::push_heap(top.begin(), top.end(), worse);
+            }
+        }
+        if (top.empty()) return eos_id;
+        std::sort(top.begin(), top.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+    } else {
+        // Pass 1: find max allowed logit so Pass 2 skips negligible tail tokens
+        // (avoids sorting & exp() over all 147K vocab entries).
+        float max_scan = -std::numeric_limits<float>::infinity();
+        bool any_allowed = false;
+        bool all_finite = true;
+        for (int i = 0; i < vocab_size; ++i) {
+            if (i == banned_tok || i == banned_tok2) continue;
+            if (!mask_allows(i)) continue;
+            const float v = lptr[i];
+            if (!std::isfinite(v)) {
+                all_finite = false;
+            }
+            if (!any_allowed || v > max_scan) {
+                max_scan = v;
+                any_allowed = true;
+            }
+        }
+        if (!any_allowed) return eos_id;
+
+        const bool can_prune = all_finite && std::isfinite(max_scan);
+        if (can_prune) {
+            float neg_cut = 25.0f; // exp(-25) = 1.39e-11 (max total tail < 2.1e-6 at V=147K)
+            if (params.min_p > 0.0f && params.min_p < 1.0f) {
+                const float min_p_neg = -std::log(params.min_p) + 1e-4f;
+                if (min_p_neg >= 0.0f && min_p_neg < neg_cut) {
+                    neg_cut = min_p_neg;
+                }
+            }
+            top.reserve(grammar_mask ? 256u : 1024u);
+            for (int i = 0; i < vocab_size; ++i) {
+                if (i == banned_tok || i == banned_tok2) continue;
+                if (!mask_allows(i)) continue;
+                const float v = lptr[i];
+                if ((v - max_scan) * inv_t >= -neg_cut) {
+                    top.emplace_back(v, i);
+                }
+            }
+        } else {
+            top.reserve(grammar_mask ? 1024u : static_cast<size_t>(vocab_size));
+            for (int i = 0; i < vocab_size; ++i) {
+                if (i == banned_tok || i == banned_tok2) continue;
+                if (!mask_allows(i)) continue;
+                top.emplace_back(lptr[i], i);
+            }
+        }
+        if (top.empty()) return eos_id;
+
+        const int avail = static_cast<int>(top.size());
+        const bool use_topk = (params.top_k > 0 && params.top_k < avail);
+        const int K_sel = use_topk ? params.top_k : avail;
+        if (use_topk) {
+            std::nth_element(top.begin(), top.begin() + K_sel, top.end(),
+                             [](const auto& a, const auto& b) { return a.first > b.first; });
+            top.resize(static_cast<size_t>(K_sel));
+        }
+        std::sort(top.begin(), top.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+    }
+
+    const int K = static_cast<int>(top.size());
+    const float max_l = top[0].first;
     std::vector<float> probs(static_cast<size_t>(K));
     double sum = 0.0;
     for (int i = 0; i < K; ++i) {

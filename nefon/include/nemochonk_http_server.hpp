@@ -5512,9 +5512,11 @@ inline std::vector<uint8_t> token_utf8_bytes(const std::string& s) {
     return out;
 }
 
-// Computes exact log-softmax log p(tok) = logit[tok] - logsumexp(logits) and optional
+// Computes log-softmax log p(tok) = logit[tok] - logsumexp(logits) and optional
 // top-K alternatives (sorted descending by logprob, capped at 5).
-// Uses double accumulation with max-shift for full numerical stability.
+// Fuses max + top-K selection into Pass 1 and skips expf() for tail logits
+// with (logit - max) < -24.0f (max possible tail mass < 5.6e-6 even at V=147K)
+// while accumulating surviving terms in double for high numerical accuracy.
 template <typename DecodeFn>
 inline TokenLogprobEntry compute_token_logprob_host(
     const float* logits,
@@ -5528,22 +5530,52 @@ inline TokenLogprobEntry compute_token_logprob_host(
     if (!logits || vocab_size <= 0) return entry;
     const int k = std::clamp(top_k, 0, std::min(5, vocab_size));
 
-    double max_l = -std::numeric_limits<double>::infinity();
-    for (int i = 0; i < vocab_size; ++i) {
-        const double v = static_cast<double>(logits[i]);
-        if (std::isfinite(v) && v > max_l) {
-            max_l = v;
+    // Pass 1: fused finite max + optional top-K (K <= 5) stack array.
+    std::array<std::pair<float, int32_t>, 5> best{};
+    int n_best = 0;
+    float max_f = -std::numeric_limits<float>::infinity();
+    if (k > 0) {
+        float thresh = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < vocab_size; ++i) {
+            const float v = logits[i];
+            if ((n_best < k || v > thresh) && std::isfinite(v)) {
+                int pos = (n_best < k) ? n_best++ : (k - 1);
+                while (pos > 0 && v > best[static_cast<size_t>(pos - 1)].first) {
+                    best[static_cast<size_t>(pos)] = best[static_cast<size_t>(pos - 1)];
+                    --pos;
+                }
+                best[static_cast<size_t>(pos)] = {v, i};
+                if (n_best == k) {
+                    thresh = best[static_cast<size_t>(k - 1)].first;
+                }
+            }
+        }
+        if (n_best > 0) {
+            max_f = best[0].first;
+        }
+    } else {
+        for (int i = 0; i < vocab_size; ++i) {
+            const float v = logits[i];
+            if (v > max_f && std::isfinite(v)) {
+                max_f = v;
+            }
         }
     }
-    if (!std::isfinite(max_l)) {
-        max_l = 0.0;
-    }
 
+    const bool has_finite = std::isfinite(max_f);
+    const double max_l = has_finite ? static_cast<double>(max_f) : 0.0;
+
+    // Pass 2: FP32 threshold skip + expf() accumulated in double.
+    // Checking (-kTailCutoff <= d <= 0.0f) rejects NaN, -inf, +inf, and tail terms.
+    // Worst-case omitted mass at V=147,456 with kTailCutoff=24.0f is < 5.6e-6.
+    constexpr float kTailCutoff = 24.0f;
     double sum_exp = 0.0;
-    for (int i = 0; i < vocab_size; ++i) {
-        const double v = static_cast<double>(logits[i]);
-        if (std::isfinite(v)) {
-            sum_exp += std::exp(v - max_l);
+    if (has_finite) {
+        for (int i = 0; i < vocab_size; ++i) {
+            const float d = logits[i] - max_f;
+            if (d >= -kTailCutoff && d <= 0.0f) {
+                sum_exp += static_cast<double>(std::exp(d));
+            }
         }
     }
     const double lse = (sum_exp > 0.0) ? (max_l + std::log(sum_exp)) : max_l;
@@ -5557,21 +5589,7 @@ inline TokenLogprobEntry compute_token_logprob_host(
         entry.bytes = token_utf8_bytes(entry.token);
     }
 
-    if (k > 0) {
-        std::array<std::pair<float, int32_t>, 5> best;
-        int n_best = 0;
-        for (int i = 0; i < vocab_size; ++i) {
-            const float v = logits[i];
-            if (!std::isfinite(v)) continue;
-            if (n_best < k || v > best[static_cast<size_t>(n_best - 1)].first) {
-                int pos = (n_best < k) ? n_best++ : (k - 1);
-                while (pos > 0 && v > best[static_cast<size_t>(pos - 1)].first) {
-                    best[static_cast<size_t>(pos)] = best[static_cast<size_t>(pos - 1)];
-                    --pos;
-                }
-                best[static_cast<size_t>(pos)] = {v, i};
-            }
-        }
+    if (n_best > 0) {
         entry.top_logprobs.reserve(static_cast<size_t>(n_best));
         for (int j = 0; j < n_best; ++j) {
             TopLogprobItem item;

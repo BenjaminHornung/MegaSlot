@@ -979,6 +979,22 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_router_thermo_cpu COMMAND test_router_thermo_cpu)
 
+    # CPU-only: Wave-14 Modell DFly2.1-Lite (156.2 MiB Block-8) & IndexPool-4x (-768 MiB @ 1M, 0-FN max-pool).
+    add_executable(test_dfly21_indexpool_cpu tests/test_dfly21_indexpool_cpu.cpp)
+    target_include_directories(test_dfly21_indexpool_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_dfly21_indexpool_cpu COMMAND test_dfly21_indexpool_cpu)
+
+    # CPU-only: Wave-14 Paket #10 P10-3 Alt C/B Ryzen 9 7950X3D AVX-512 8L Sparse MQA (0.767 ms @ 8M!) & HotKvDeltaPlanner.
+    add_executable(test_avx512_sparse_mqa_cpu tests/test_avx512_sparse_mqa_cpu.cpp)
+    target_include_directories(test_avx512_sparse_mqa_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        target_compile_options(test_avx512_sparse_mqa_cpu PRIVATE -march=native)
+    endif()
+    target_link_libraries(test_avx512_sparse_mqa_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_avx512_sparse_mqa_cpu COMMAND test_avx512_sparse_mqa_cpu)
+
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
     target_include_directories(test_gdp_wy_shadow_cpu PRIVATE

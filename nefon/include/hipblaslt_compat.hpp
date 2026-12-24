@@ -11,13 +11,17 @@
 //   - Clean no-op returning false on CUDA, Windows, or when libhipblaslt.so is absent.
 //   - Thread-safe per-stream hipblasLtHandle_t cache (hipBLASLt handles are not
 //     safe for concurrent use across distinct HIP streams).
-//   - Thread-safe heuristic algorithm cache keyed by shape/layout/SAV/workspace
-//     so steady-state matmul dispatch has ZERO per-call heuristic overhead.
+//   - Lock-free thread-local open-addressed LRU cache (128 live entries, 256 hash
+//     slots, zero tombstones) caching matmul/layout descriptors + heuristic algo
+//     so steady-state dispatch executes ZERO descriptor creates/destroys, ZERO
+//     heuristic queries, and ZERO global mutex locks.
 //   - Caller-provided workspace preferred (<= 32 MiB, 16B+ aligned); no hidden
 //     VRAM allocations unless explicitly requested.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace hf {
 namespace hipblaslt {
@@ -41,6 +45,263 @@ inline constexpr int32_t COMPUTE_32F = 2; // HIPBLAS_COMPUTE_32F
 
 inline constexpr size_t MAX_DEFAULT_WORKSPACE_BYTES = 32ULL << 20;
 
+namespace detail {
+
+struct AlgoCacheKey {
+    int32_t opA = OP_N;
+    int32_t opB = OP_N;
+    int32_t out_type = DATA_R_16F;
+    int32_t batch = 1;
+    int64_t m = 0;
+    int64_t n = 0;
+    int64_t k = 0;
+    int64_t lda = 0;
+    int64_t ldb = 0;
+    int64_t ldc = 0;
+    int64_t ldd = 0;
+    int64_t strideA = 0;
+    int64_t strideB = 0;
+    int64_t strideC = 0;
+    int64_t strideD = 0;
+    uint8_t has_sav = 0;
+    uint8_t c_is_d = 1;
+    size_t  max_ws_bytes = 0;
+
+    bool operator==(const AlgoCacheKey& o) const noexcept {
+        return opA == o.opA && opB == o.opB && out_type == o.out_type &&
+               batch == o.batch && m == o.m && n == o.n && k == o.k &&
+               lda == o.lda && ldb == o.ldb && ldc == o.ldc && ldd == o.ldd &&
+               strideA == o.strideA && strideB == o.strideB &&
+               strideC == o.strideC && strideD == o.strideD &&
+               has_sav == o.has_sav && c_is_d == o.c_is_d &&
+               max_ws_bytes == o.max_ws_bytes;
+    }
+};
+
+struct AlgoCacheKeyHash {
+    size_t operator()(const AlgoCacheKey& x) const noexcept {
+        auto mix = [](size_t h, uint64_t v) noexcept -> size_t {
+            v += 0x9e3779b97f4a7c15ULL;
+            v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
+            v = v ^ (v >> 31);
+            return h ^ (static_cast<size_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+        };
+        size_t h = 0;
+        h = mix(h, static_cast<uint64_t>(x.opA));
+        h = mix(h, static_cast<uint64_t>(x.opB));
+        h = mix(h, static_cast<uint64_t>(x.out_type));
+        h = mix(h, static_cast<uint64_t>(x.batch));
+        h = mix(h, static_cast<uint64_t>(x.m));
+        h = mix(h, static_cast<uint64_t>(x.n));
+        h = mix(h, static_cast<uint64_t>(x.k));
+        h = mix(h, static_cast<uint64_t>(x.lda));
+        h = mix(h, static_cast<uint64_t>(x.ldb));
+        h = mix(h, static_cast<uint64_t>(x.ldc));
+        h = mix(h, static_cast<uint64_t>(x.ldd));
+        h = mix(h, static_cast<uint64_t>(x.strideA));
+        h = mix(h, static_cast<uint64_t>(x.strideB));
+        h = mix(h, static_cast<uint64_t>(x.strideC));
+        h = mix(h, static_cast<uint64_t>(x.strideD));
+        h = mix(h, static_cast<uint64_t>(x.has_sav) | (static_cast<uint64_t>(x.c_is_d) << 1));
+        h = mix(h, static_cast<uint64_t>(x.max_ws_bytes));
+        return h;
+    }
+};
+
+// Fixed-capacity, allocation-free, open-addressed LRU cache with Knuth
+// backward-shift deletion (zero tombstones, load factor <= 0.50).
+// Intended for thread_local ownership: zero mutex locks on hot path and clean
+// destroy_fn teardown on LRU eviction, explicit erase, and thread exit.
+template <typename Key, typename Value, typename Hash, typename DestroyFn,
+          size_t MaxEntries = 128, size_t TableSize = 256>
+class OpenAddressedLruCache {
+    static_assert((TableSize & (TableSize - 1)) == 0, "TableSize must be a power of 2");
+    static_assert(MaxEntries > 0 && MaxEntries < TableSize, "MaxEntries must be in (0, TableSize)");
+    static_assert(MaxEntries <= 32767, "MaxEntries must fit in int16_t slot indices");
+
+    static constexpr size_t kTableMask = TableSize - 1;
+    static constexpr int16_t kEmpty = -1;
+    static constexpr int16_t kNullNode = -1;
+
+    struct Node {
+        Key key{};
+        Value value{};
+        uint16_t slot = 0;
+        int16_t prev = kNullNode;
+        int16_t next = kNullNode;
+        bool occupied = false;
+    };
+
+    std::array<int16_t, TableSize> slots_{};
+    std::array<Node, MaxEntries> nodes_{};
+    int16_t head_ = kNullNode;
+    int16_t tail_ = kNullNode;
+    int16_t free_head_ = 0;
+    size_t size_ = 0;
+    Hash hash_{};
+    DestroyFn destroy_{};
+
+    void unlink_lru(int16_t idx) noexcept {
+        Node& nd = nodes_[idx];
+        if (nd.prev != kNullNode) {
+            nodes_[nd.prev].next = nd.next;
+        } else {
+            head_ = nd.next;
+        }
+        if (nd.next != kNullNode) {
+            nodes_[nd.next].prev = nd.prev;
+        } else {
+            tail_ = nd.prev;
+        }
+        nd.prev = kNullNode;
+        nd.next = kNullNode;
+    }
+
+    void push_front_lru(int16_t idx) noexcept {
+        Node& nd = nodes_[idx];
+        nd.prev = kNullNode;
+        nd.next = head_;
+        if (head_ != kNullNode) {
+            nodes_[head_].prev = idx;
+        } else {
+            tail_ = idx;
+        }
+        head_ = idx;
+    }
+
+    void promote(int16_t idx) noexcept {
+        if (idx == head_) return;
+        unlink_lru(idx);
+        push_front_lru(idx);
+    }
+
+    void erase_slot(size_t pos) noexcept {
+        size_t hole = pos;
+        size_t cur = (hole + 1) & kTableMask;
+        while (slots_[cur] != kEmpty) {
+            const int16_t node_idx = slots_[cur];
+            const size_t ideal = hash_(nodes_[node_idx].key) & kTableMask;
+            const size_t d_ideal = (cur - ideal) & kTableMask;
+            const size_t d_hole  = (cur - hole) & kTableMask;
+            if (d_ideal >= d_hole) {
+                slots_[hole] = node_idx;
+                nodes_[node_idx].slot = static_cast<uint16_t>(hole);
+                hole = cur;
+            }
+            cur = (cur + 1) & kTableMask;
+        }
+        slots_[hole] = kEmpty;
+    }
+
+    int16_t find_slot_index(const Key& key, size_t& out_slot) const noexcept {
+        size_t pos = hash_(key) & kTableMask;
+        while (slots_[pos] != kEmpty) {
+            const int16_t idx = slots_[pos];
+            if (nodes_[idx].key == key) {
+                out_slot = pos;
+                return idx;
+            }
+            pos = (pos + 1) & kTableMask;
+        }
+        out_slot = pos;
+        return kNullNode;
+    }
+
+public:
+    explicit OpenAddressedLruCache(DestroyFn destroy_fn = DestroyFn{}) noexcept
+        : destroy_(std::move(destroy_fn)) {
+        slots_.fill(kEmpty);
+        for (size_t i = 0; i < MaxEntries; ++i) {
+            nodes_[i].next = (i + 1 < MaxEntries) ? static_cast<int16_t>(i + 1) : kNullNode;
+        }
+    }
+
+    OpenAddressedLruCache(const OpenAddressedLruCache&) = delete;
+    OpenAddressedLruCache& operator=(const OpenAddressedLruCache&) = delete;
+
+    ~OpenAddressedLruCache() noexcept {
+        clear();
+    }
+
+    size_t size() const noexcept { return size_; }
+
+    Value* find(const Key& key) noexcept {
+        size_t pos = 0;
+        const int16_t idx = find_slot_index(key, pos);
+        if (idx == kNullNode) return nullptr;
+        promote(idx);
+        return &nodes_[idx].value;
+    }
+
+    // Inserts or replaces key, promoting to MRU. Evicts LRU (invoking destroy_)
+    // when size() == MaxEntries. Returns pointer to stored Value.
+    Value* insert(const Key& key, Value val) noexcept {
+        size_t pos = 0;
+        int16_t idx = find_slot_index(key, pos);
+        if (idx != kNullNode) {
+            destroy_(nodes_[idx].value);
+            nodes_[idx].value = std::move(val);
+            promote(idx);
+            return &nodes_[idx].value;
+        }
+        if (size_ == MaxEntries) {
+            const int16_t evict = tail_;
+            unlink_lru(evict);
+            erase_slot(nodes_[evict].slot);
+            destroy_(nodes_[evict].value);
+            nodes_[evict].occupied = false;
+            nodes_[evict].next = free_head_;
+            free_head_ = evict;
+            --size_;
+            // Re-probe because erase_slot may have shifted keys across pos.
+            (void)find_slot_index(key, pos);
+        }
+        idx = free_head_;
+        free_head_ = nodes_[idx].next;
+        nodes_[idx].key = key;
+        nodes_[idx].value = std::move(val);
+        nodes_[idx].slot = static_cast<uint16_t>(pos);
+        nodes_[idx].occupied = true;
+        slots_[pos] = idx;
+        push_front_lru(idx);
+        ++size_;
+        return &nodes_[idx].value;
+    }
+
+    bool erase(const Key& key) noexcept {
+        size_t pos = 0;
+        const int16_t idx = find_slot_index(key, pos);
+        if (idx == kNullNode) return false;
+        unlink_lru(idx);
+        erase_slot(pos);
+        destroy_(nodes_[idx].value);
+        nodes_[idx].occupied = false;
+        nodes_[idx].next = free_head_;
+        free_head_ = idx;
+        --size_;
+        return true;
+    }
+
+    void clear() noexcept {
+        for (size_t i = 0; i < MaxEntries; ++i) {
+            if (nodes_[i].occupied) {
+                destroy_(nodes_[i].value);
+                nodes_[i].occupied = false;
+            }
+            nodes_[i].prev = kNullNode;
+            nodes_[i].next = (i + 1 < MaxEntries) ? static_cast<int16_t>(i + 1) : kNullNode;
+        }
+        slots_.fill(kEmpty);
+        head_ = kNullNode;
+        tail_ = kNullNode;
+        free_head_ = 0;
+        size_ = 0;
+    }
+};
+
+} // namespace detail
+
 } // namespace hipblaslt
 } // namespace hf
 
@@ -48,6 +309,7 @@ inline constexpr size_t MAX_DEFAULT_WORKSPACE_BYTES = 32ULL << 20;
 
 #include <dlfcn.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -223,68 +485,6 @@ inline ApiTable& get_api_table() noexcept {
     return api;
 }
 
-struct AlgoCacheKey {
-    int32_t opA = OP_N;
-    int32_t opB = OP_N;
-    int32_t out_type = DATA_R_16F;
-    int32_t batch = 1;
-    int64_t m = 0;
-    int64_t n = 0;
-    int64_t k = 0;
-    int64_t lda = 0;
-    int64_t ldb = 0;
-    int64_t ldc = 0;
-    int64_t ldd = 0;
-    int64_t strideA = 0;
-    int64_t strideB = 0;
-    int64_t strideC = 0;
-    int64_t strideD = 0;
-    uint8_t has_sav = 0;
-    uint8_t c_is_d = 1;
-    size_t  max_ws_bytes = 0;
-
-    bool operator==(const AlgoCacheKey& o) const noexcept {
-        return opA == o.opA && opB == o.opB && out_type == o.out_type &&
-               batch == o.batch && m == o.m && n == o.n && k == o.k &&
-               lda == o.lda && ldb == o.ldb && ldc == o.ldc && ldd == o.ldd &&
-               strideA == o.strideA && strideB == o.strideB &&
-               strideC == o.strideC && strideD == o.strideD &&
-               has_sav == o.has_sav && c_is_d == o.c_is_d &&
-               max_ws_bytes == o.max_ws_bytes;
-    }
-};
-
-struct AlgoCacheKeyHash {
-    size_t operator()(const AlgoCacheKey& x) const noexcept {
-        auto mix = [](size_t h, uint64_t v) noexcept -> size_t {
-            v += 0x9e3779b97f4a7c15ULL;
-            v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
-            v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
-            v = v ^ (v >> 31);
-            return h ^ (static_cast<size_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
-        };
-        size_t h = 0;
-        h = mix(h, static_cast<uint64_t>(x.opA));
-        h = mix(h, static_cast<uint64_t>(x.opB));
-        h = mix(h, static_cast<uint64_t>(x.out_type));
-        h = mix(h, static_cast<uint64_t>(x.batch));
-        h = mix(h, static_cast<uint64_t>(x.m));
-        h = mix(h, static_cast<uint64_t>(x.n));
-        h = mix(h, static_cast<uint64_t>(x.k));
-        h = mix(h, static_cast<uint64_t>(x.lda));
-        h = mix(h, static_cast<uint64_t>(x.ldb));
-        h = mix(h, static_cast<uint64_t>(x.ldc));
-        h = mix(h, static_cast<uint64_t>(x.ldd));
-        h = mix(h, static_cast<uint64_t>(x.strideA));
-        h = mix(h, static_cast<uint64_t>(x.strideB));
-        h = mix(h, static_cast<uint64_t>(x.strideC));
-        h = mix(h, static_cast<uint64_t>(x.strideD));
-        h = mix(h, static_cast<uint64_t>(x.has_sav) | (static_cast<uint64_t>(x.c_is_d) << 1));
-        h = mix(h, static_cast<uint64_t>(x.max_ws_bytes));
-        return h;
-    }
-};
-
 // sav_mode:
 //   0 = no SAV (host scalar alpha)
 //   1 = HIPBLASLT_POINTER_MODE_ALPHA_DEVICE_VECTOR_BETA_HOST (alpha = svh_f32 device vec, host beta)
@@ -295,6 +495,51 @@ struct CachedAlgo {
     MatmulAlgo algo{};
     size_t workspace_size = 0;
 };
+
+struct CachedEntry {
+    ApiTable* api = nullptr;
+    MatmulDesc mdesc = nullptr;
+    MatrixLayout Adesc = nullptr;
+    MatrixLayout Bdesc = nullptr;
+    MatrixLayout Cdesc = nullptr;
+    MatrixLayout Ddesc = nullptr;
+    const float* last_svh_f32 = nullptr;
+    CachedAlgo algo{};
+};
+
+inline std::atomic<bool>& process_exiting() noexcept {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+
+struct CachedEntryDestroy {
+    void operator()(CachedEntry& e) const noexcept {
+        if (e.api && !process_exiting().load(std::memory_order_acquire)) {
+            if (e.mdesc) e.api->desc_destroy(e.mdesc);
+            if (e.Cdesc && e.Cdesc != e.Ddesc) e.api->layout_destroy(e.Cdesc);
+            if (e.Ddesc) e.api->layout_destroy(e.Ddesc);
+            if (e.Bdesc) e.api->layout_destroy(e.Bdesc);
+            if (e.Adesc) e.api->layout_destroy(e.Adesc);
+        }
+        e = CachedEntry{};
+    }
+};
+
+using ThreadDescCache = OpenAddressedLruCache<
+    AlgoCacheKey, CachedEntry, AlgoCacheKeyHash, CachedEntryDestroy, 128, 256>;
+
+inline ThreadDescCache& get_thread_desc_cache() noexcept {
+    thread_local ThreadDescCache cache;
+    // Register exit guard AFTER the first thread_local cache is created so
+    // LIFO atexit marks process_exiting() before main's ~ThreadDescCache runs.
+    static std::once_flag atexit_once;
+    std::call_once(atexit_once, []() noexcept {
+        std::atexit([]() noexcept {
+            process_exiting().store(true, std::memory_order_release);
+        });
+    });
+    return cache;
+}
 
 struct State {
     std::mutex mtx;
@@ -319,6 +564,31 @@ inline Handle get_handle_locked(ApiTable& api, State& st, Stream stream) noexcep
         if (api.get_version(h, &v) == STATUS_SUCCESS) api.version = v;
     }
     st.stream_handles.emplace(stream, h);
+    return h;
+}
+
+// Lock-free thread-local fast-path for stream -> Handle lookup.
+inline Handle get_handle_tls(ApiTable& api, Stream stream) noexcept {
+    struct Slot {
+        Stream stream = nullptr;
+        Handle handle = nullptr;
+        bool valid = false;
+    };
+    thread_local Slot tls[8]{};
+    thread_local size_t rr = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (tls[i].valid && tls[i].stream == stream) return tls[i].handle;
+    }
+    Handle h = nullptr;
+    {
+        State& st = get_state();
+        std::lock_guard<std::mutex> lock(st.mtx);
+        h = get_handle_locked(api, st, stream);
+    }
+    if (h) {
+        tls[rr & 7] = Slot{stream, h, true};
+        ++rr;
+    }
     return h;
 }
 
@@ -490,127 +760,161 @@ inline bool matmul_impl(
     key.c_is_d = c_is_d ? 1 : 0;
     key.max_ws_bytes = ws_bucket;
 
-    MatrixLayout Adesc = nullptr, Bdesc = nullptr, Cdesc = nullptr, Ddesc = nullptr;
-    MatmulDesc mdesc = nullptr;
-    auto cleanup = [&]() noexcept {
-        if (mdesc) api.desc_destroy(mdesc);
-        if (Cdesc && Cdesc != Ddesc) api.layout_destroy(Cdesc);
-        if (Ddesc) api.layout_destroy(Ddesc);
-        if (Bdesc) api.layout_destroy(Bdesc);
-        if (Adesc) api.layout_destroy(Adesc);
-    };
+    Handle handle = get_handle_tls(api, stream);
+    if (!handle) return false;
 
-    if (!configure_layout(api, &Adesc, DATA_R_16F, a_rows, a_cols, lda, batch_count, strideA) ||
-        !configure_layout(api, &Bdesc, DATA_R_16F, b_rows, b_cols, ldb, batch_count, strideB) ||
-        !configure_layout(api, &Ddesc, out_type, static_cast<uint64_t>(m), static_cast<uint64_t>(n),
-                          ldd, batch_count, strideD)) {
-        cleanup();
-        return false;
-    }
-    if (c_is_d) {
-        Cdesc = Ddesc;
-    } else if (!configure_layout(api, &Cdesc, out_type, static_cast<uint64_t>(m),
-                                 static_cast<uint64_t>(n), eff_ldc, batch_count, eff_strideC)) {
-        cleanup();
-        return false;
-    }
+    ThreadDescCache& desc_cache = get_thread_desc_cache();
+    CachedEntry* entry = desc_cache.find(key);
 
-    State& st = get_state();
-    std::lock_guard<std::mutex> lock(st.mtx);
-    Handle handle = get_handle_locked(api, st, stream);
-    if (!handle) {
-        cleanup();
-        return false;
-    }
-
-    CachedAlgo chosen{};
-    auto it = st.algo_cache.find(key);
-    if (it != st.algo_cache.end()) {
-        chosen = it->second;
-        if (!chosen.valid || chosen.workspace_size > eff_ws_bytes) {
-            cleanup();
+    if (entry == nullptr) {
+        // Cache miss: build layouts + fetch/query algorithm, then store in TLS LRU cache.
+        CachedEntry cand{};
+        cand.api = &api;
+        if (!configure_layout(api, &cand.Adesc, DATA_R_16F, a_rows, a_cols, lda, batch_count, strideA) ||
+            !configure_layout(api, &cand.Bdesc, DATA_R_16F, b_rows, b_cols, ldb, batch_count, strideB) ||
+            !configure_layout(api, &cand.Ddesc, out_type, static_cast<uint64_t>(m), static_cast<uint64_t>(n),
+                              ldd, batch_count, strideD)) {
+            CachedEntryDestroy{}(cand);
             return false;
         }
-        if (!configure_desc(api, &mdesc, opA, opB, chosen.sav_mode, svh_f32)) {
-            cleanup();
-            return false;
-        }
-    } else {
-        MatmulPreference pref = nullptr;
-        if (api.pref_create(&pref) != STATUS_SUCCESS || !pref) {
-            cleanup();
-            return false;
-        }
-        const uint64_t max_ws = static_cast<uint64_t>(ws_bucket);
-        if (api.pref_set_attr(pref, MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws)) != STATUS_SUCCESS) {
-            api.pref_destroy(pref);
-            cleanup();
+        if (c_is_d) {
+            cand.Cdesc = cand.Ddesc;
+        } else if (!configure_layout(api, &cand.Cdesc, out_type, static_cast<uint64_t>(m),
+                                     static_cast<uint64_t>(n), eff_ldc, batch_count, eff_strideC)) {
+            CachedEntryDestroy{}(cand);
             return false;
         }
 
-        const uint8_t try_modes[2] = {
-            static_cast<uint8_t>(has_sav ? 1 : 0),
-            static_cast<uint8_t>(has_sav ? 2 : 0),
-        };
-        const int num_try = has_sav ? 2 : 1;
+        // First consult shared process-wide heuristic cache under lock so a
+        // new thread avoids re-running hipblasLtMatmulAlgoGetHeuristic.
+        bool found_algo = false;
+        CachedAlgo shared_algo{};
+        {
+            State& st = get_state();
+            std::lock_guard<std::mutex> lock(st.mtx);
+            auto it = st.algo_cache.find(key);
+            if (it != st.algo_cache.end()) {
+                shared_algo = it->second;
+                found_algo = true;
+            }
+        }
 
-        for (int ti = 0; ti < num_try; ++ti) {
-            const uint8_t sm = try_modes[ti];
-            MatmulDesc cand_desc = nullptr;
-            if (!configure_desc(api, &cand_desc, opA, opB, sm, svh_f32)) continue;
-            constexpr int kMaxResults = 8;
-            HeuristicResult results[kMaxResults]{};
-            int returned = 0;
-            const int32_t hst = api.get_heuristic(
-                handle, cand_desc, Adesc, Bdesc, Cdesc, Ddesc,
-                pref, kMaxResults, results, &returned);
-            if (hst == STATUS_SUCCESS && returned > 0) {
-                for (int r = 0; r < returned; ++r) {
-                    if (results[r].state == STATUS_SUCCESS &&
-                        results[r].workspaceSize <= eff_ws_bytes) {
-                        chosen.valid = true;
-                        chosen.sav_mode = sm;
-                        chosen.algo = results[r].algo;
-                        chosen.workspace_size = results[r].workspaceSize;
-                        mdesc = cand_desc;
-                        cand_desc = nullptr;
-                        break;
+        if (found_algo) {
+            cand.algo = shared_algo;
+            if (cand.algo.valid) {
+                if (!configure_desc(api, &cand.mdesc, opA, opB, cand.algo.sav_mode, svh_f32)) {
+                    CachedEntryDestroy{}(cand);
+                    return false;
+                }
+                cand.last_svh_f32 = (cand.algo.sav_mode == 2) ? svh_f32 : nullptr;
+            }
+        } else {
+            MatmulPreference pref = nullptr;
+            if (api.pref_create(&pref) != STATUS_SUCCESS || !pref) {
+                CachedEntryDestroy{}(cand);
+                return false;
+            }
+            const uint64_t max_ws = static_cast<uint64_t>(ws_bucket);
+            if (api.pref_set_attr(pref, MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws)) != STATUS_SUCCESS) {
+                api.pref_destroy(pref);
+                CachedEntryDestroy{}(cand);
+                return false;
+            }
+
+            const uint8_t try_modes[2] = {
+                static_cast<uint8_t>(has_sav ? 1 : 0),
+                static_cast<uint8_t>(has_sav ? 2 : 0),
+            };
+            const int num_try = has_sav ? 2 : 1;
+
+            for (int ti = 0; ti < num_try; ++ti) {
+                const uint8_t sm = try_modes[ti];
+                MatmulDesc cand_desc = nullptr;
+                if (!configure_desc(api, &cand_desc, opA, opB, sm, svh_f32)) continue;
+                constexpr int kMaxResults = 8;
+                HeuristicResult results[kMaxResults]{};
+                int returned = 0;
+                const int32_t hst = api.get_heuristic(
+                    handle, cand_desc, cand.Adesc, cand.Bdesc, cand.Cdesc, cand.Ddesc,
+                    pref, kMaxResults, results, &returned);
+                if (hst == STATUS_SUCCESS && returned > 0) {
+                    for (int r = 0; r < returned; ++r) {
+                        if (results[r].state == STATUS_SUCCESS &&
+                            results[r].workspaceSize <= eff_ws_bytes) {
+                            cand.algo.valid = true;
+                            cand.algo.sav_mode = sm;
+                            cand.algo.algo = results[r].algo;
+                            cand.algo.workspace_size = results[r].workspaceSize;
+                            cand.mdesc = cand_desc;
+                            cand.last_svh_f32 = (sm == 2) ? svh_f32 : nullptr;
+                            cand_desc = nullptr;
+                            break;
+                        }
                     }
                 }
+                if (cand_desc) api.desc_destroy(cand_desc);
+                if (cand.algo.valid) break;
             }
-            if (cand_desc) api.desc_destroy(cand_desc);
-            if (chosen.valid) break;
+            api.pref_destroy(pref);
+            {
+                State& st = get_state();
+                std::lock_guard<std::mutex> lock(st.mtx);
+                st.algo_cache.emplace(key, cand.algo);
+            }
         }
-        api.pref_destroy(pref);
-        st.algo_cache.emplace(key, chosen);
-        if (!chosen.valid) {
-            cleanup();
+
+        if (!cand.algo.valid) {
+            // Destroy unused layout descriptors before caching negative sentinel.
+            CachedEntryDestroy{}(cand);
+            cand.api = &api;
+            cand.algo.valid = false;
+            desc_cache.insert(key, cand);
             return false;
         }
+        entry = desc_cache.insert(key, cand);
+    }
+
+    if (!entry->algo.valid || entry->algo.workspace_size > eff_ws_bytes) {
+        return false;
+    }
+
+    // For sav_mode==2 (OUTER_VEC_32F), update A_SCALE_POINTER only if it changed.
+    if (entry->algo.sav_mode == 2 && entry->last_svh_f32 != svh_f32) {
+        const void* sptr = static_cast<const void*>(svh_f32);
+        if (api.desc_set_attr(entry->mdesc, MATMUL_DESC_A_SCALE_POINTER, &sptr, sizeof(sptr)) != STATUS_SUCCESS) {
+            desc_cache.erase(key);
+            return false;
+        }
+        entry->last_svh_f32 = svh_f32;
     }
 
     const float one_f32 = 1.0f;
-    const void* alpha_ptr = (chosen.sav_mode == 1)
+    const void* alpha_ptr = (entry->algo.sav_mode == 1)
         ? static_cast<const void*>(svh_f32)
-        : ((chosen.sav_mode == 2) ? static_cast<const void*>(&one_f32)
-                                  : static_cast<const void*>(&alpha_scalar));
+        : ((entry->algo.sav_mode == 2) ? static_cast<const void*>(&one_f32)
+                                       : static_cast<const void*>(&alpha_scalar));
     const void* beta_ptr = static_cast<const void*>(&beta_scalar);
 
     const int32_t st_mm = api.matmul(
-        handle, mdesc,
+        handle, entry->mdesc,
         alpha_ptr,
-        A, Adesc,
-        B, Bdesc,
+        A, entry->Adesc,
+        B, entry->Bdesc,
         beta_ptr,
-        eff_C, Cdesc,
-        D, Ddesc,
-        &chosen.algo,
-        (chosen.workspace_size > 0) ? eff_ws : nullptr,
-        chosen.workspace_size,
+        eff_C, entry->Cdesc,
+        D, entry->Ddesc,
+        &entry->algo.algo,
+        (entry->algo.workspace_size > 0) ? eff_ws : nullptr,
+        entry->algo.workspace_size,
         stream);
 
-    cleanup();
-    return (st_mm == STATUS_SUCCESS);
+    if (st_mm != STATUS_SUCCESS) {
+        // Evict stale descriptor entry on error so callers can cleanly fall back
+        // and subsequent calls re-query heuristic.
+        desc_cache.erase(key);
+        return false;
+    }
+    return true;
 }
 
 } // namespace detail

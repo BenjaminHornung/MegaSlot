@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
@@ -187,6 +188,103 @@ bool clm_token_valid(int32_t tok, uint32_t vocab_size) noexcept {
 
 void set_err(std::string* err_out, const std::string& msg) {
     if (err_out) *err_out = msg;
+}
+
+bool clm_env_truthy(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || v[0] == '\0') return false;
+    return (std::strcmp(v, "1") == 0 ||
+            std::strcmp(v, "true") == 0 ||
+            std::strcmp(v, "TRUE") == 0 ||
+            std::strcmp(v, "yes") == 0 ||
+            std::strcmp(v, "YES") == 0 ||
+            std::strcmp(v, "on") == 0 ||
+            std::strcmp(v, "ON") == 0);
+}
+
+#if defined(_WIN32)
+void clm_prefetch_sequential(const void* addr, size_t len) noexcept {
+    if (!addr || len == 0) return;
+    using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, void*, ULONG);
+    static PrefetchFn fn = reinterpret_cast<PrefetchFn>(
+        ::GetProcAddress(::GetModuleHandleA("kernel32.dll"), "PrefetchVirtualMemory"));
+    if (!fn) return;
+    struct MemRange {
+        PVOID VirtualAddress;
+        SIZE_T NumberOfBytes;
+    };
+    MemRange range{const_cast<void*>(addr), len};
+    (void)fn(::GetCurrentProcess(), 1, &range, 0);
+}
+#endif
+
+// Bit-exact 8-way unrolled FNV-1a 64-bit checksum fused with tag64 sortedness check
+// so cold Tier-2 attach traverses the mapped file in ONE sequential DRAM pass instead of two.
+uint64_t clm_compute_checksum_and_sorted(
+    const ClmHeader& hdr,
+    const ClmRecord* recs,
+    size_t count,
+    bool& out_sorted) noexcept
+{
+    constexpr uint64_t kFnvPrime = 0x100000001B3ULL;
+    uint64_t h = 0xCBF29CE484222325ULL;
+    const auto* hp = reinterpret_cast<const uint8_t*>(&hdr);
+    for (size_t i = 0; i < offsetof(ClmHeader, checksum_fnv64); ++i) {
+        h ^= static_cast<uint64_t>(hp[i]);
+        h *= kFnvPrime;
+    }
+
+    bool sorted = true;
+    uint64_t prev_tag = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const uint64_t cur_tag = recs[i].tag64;
+        if (i > 0 && prev_tag > cur_tag) {
+            sorted = false;
+        }
+        prev_tag = cur_tag;
+
+        const auto* p = reinterpret_cast<const uint8_t*>(&recs[i]);
+        for (size_t b = 0; b < sizeof(ClmRecord); b += 8) {
+            h ^= static_cast<uint64_t>(p[b + 0]); h *= kFnvPrime;
+            h ^= static_cast<uint64_t>(p[b + 1]); h *= kFnvPrime;
+            h ^= static_cast<uint64_t>(p[b + 2]); h *= kFnvPrime;
+            h ^= static_cast<uint64_t>(p[b + 3]); h *= kFnvPrime;
+            h ^= static_cast<uint64_t>(p[b + 4]); h *= kFnvPrime;
+            h ^= static_cast<uint64_t>(p[b + 5]); h *= kFnvPrime;
+            h ^= static_cast<uint64_t>(p[b + 6]); h *= kFnvPrime;
+            h ^= static_cast<uint64_t>(p[b + 7]); h *= kFnvPrime;
+        }
+    }
+    out_sorted = sorted;
+    return h;
+}
+
+bool clm_check_boundary_and_sample_sorted(const ClmRecord* recs, size_t count) noexcept {
+    if (count <= 1) return true;
+    if (recs[0].tag64 > recs[count - 1].tag64) return false;
+
+    const size_t head_n = std::min<size_t>(count, 64);
+    for (size_t i = 1; i < head_n; ++i) {
+        if (recs[i - 1].tag64 > recs[i].tag64) return false;
+    }
+
+    const size_t tail_start = (count > 64) ? (count - 64) : 0;
+    for (size_t i = tail_start + 1; i < count; ++i) {
+        if (recs[i - 1].tag64 > recs[i].tag64) return false;
+    }
+
+    constexpr size_t kSamples = 64;
+    if (count > kSamples * 2) {
+        uint64_t prev = recs[0].tag64;
+        for (size_t s = 1; s < kSamples; ++s) {
+            const size_t idx = (s * (count - 1)) / kSamples;
+            const uint64_t cur = recs[idx].tag64;
+            if (prev > cur) return false;
+            prev = cur;
+        }
+        if (prev > recs[count - 1].tag64) return false;
+    }
+    return true;
 }
 
 bool write_sorted_records_atomic(
@@ -1158,17 +1256,32 @@ bool ClmSidecar::attach_cold_tier2(const std::string& path, std::string* err_out
     }
 
     const uint8_t* payload_ptr = base_ptr + sizeof(ClmHeader);
-    const size_t payload_bytes = static_cast<size_t>(hdr.num_records) * sizeof(ClmRecord);
-    const uint64_t checksum = clm_compute_checksum(hdr, payload_ptr, payload_bytes);
-    if (checksum != hdr.checksum_fnv64) {
-        set_err(err_out, "Tier-2 CLM payload checksum mismatch: " + path);
-        return false;
-    }
-
     const auto* recs = reinterpret_cast<const ClmRecord*>(payload_ptr);
     const size_t count = static_cast<size_t>(hdr.num_records);
-    for (size_t i = 1; i < count; ++i) {
-        if (recs[i - 1].tag64 > recs[i].tag64) {
+    const bool fast_attach = clm_env_truthy("NEFON_CLM_COLD_FAST_ATTACH");
+
+    if (fast_attach) {
+        // Opt-in fast attach: header validation (magic/version/exact size) already ran above;
+        // verify head, tail, and strided tag64 monotonicity without scanning the full 300+ MB file.
+        if (!clm_check_boundary_and_sample_sorted(recs, count)) {
+            set_err(err_out, "Tier-2 CLM records are not sorted by tag64: " + path);
+            return false;
+        }
+    } else {
+        // Default: 100% bit-exact full FNV-1a checksum + full tag64 sortedness verification
+        // in a single fused sequential pass with OS readahead hints.
+#if defined(_WIN32)
+        clm_prefetch_sequential(base_ptr, static_cast<size_t>(file_size));
+#else
+        (void)::madvise(addr, static_cast<size_t>(file_size), MADV_SEQUENTIAL);
+#endif
+        bool is_sorted = true;
+        const uint64_t checksum = clm_compute_checksum_and_sorted(hdr, recs, count, is_sorted);
+        if (checksum != hdr.checksum_fnv64) {
+            set_err(err_out, "Tier-2 CLM payload checksum mismatch: " + path);
+            return false;
+        }
+        if (!is_sorted) {
             set_err(err_out, "Tier-2 CLM records are not sorted by tag64: " + path);
             return false;
         }

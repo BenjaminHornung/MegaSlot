@@ -66,6 +66,18 @@ inline bool parse_bool_env(const char* name, bool default_val) noexcept {
     return default_val;
 }
 
+inline bool parse_bool_env_dual(const char* primary, const char* alias, bool default_val) noexcept {
+    if (const char* s = hf::env::get(primary); s && s[0]) {
+        return parse_bool_env(primary, default_val);
+    }
+    if (alias != nullptr) {
+        if (const char* s = hf::env::get(alias); s && s[0]) {
+            return parse_bool_env(alias, default_val);
+        }
+    }
+    return default_val;
+}
+
 inline bool portable_host_register_readonly(void* ptr, size_t len, const char** err_out = nullptr) noexcept {
 #if defined(__HIP_PLATFORM_AMD__)
     const hipError_t rc = hipHostRegister(ptr, len, hipHostRegisterReadOnly);
@@ -550,6 +562,31 @@ void weighted_add_f32_kernel(
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         dst[i] = fmaf(weight, src[i], dst[i]);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void nc_exl3_gather_u16_vecs_kernel(
+    const uint16_t* const* __restrict__ src_ptrs, // [num_vecs]
+    uint16_t* __restrict__ dst_packed,            // [num_vecs, vec_elems]
+    int vec_elems)
+{
+    const int v = blockIdx.x;
+    const uint16_t* __restrict__ src = src_ptrs[v];
+    if (src == nullptr) return;
+    uint16_t* __restrict__ dst = dst_packed + static_cast<size_t>(v) * static_cast<size_t>(vec_elems);
+    if ((vec_elems & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u) {
+        const int n_u4 = vec_elems >> 3;
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        for (int i = threadIdx.x; i < n_u4; i += 256) {
+            d4[i] = __ldg(s4 + i);
+        }
+    } else {
+        for (int i = threadIdx.x; i < vec_elems; i += 256) {
+            dst[i] = src[i];
+        }
     }
 }
 
@@ -1803,6 +1840,44 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop(
         return;
     }
 
+    if constexpr (K_BITS == 25) {
+        const uint32_t p0 = hf::DqHalfLaneMeta<2>(lane).p0;
+        const uint32_t s7 = (p0 >> 10) & 31u;
+        const uint32_t s3 = (p0 >> 25) & 31u;
+        auto fetch_25 = [&](const uint32_t* p, uint32_t& a7, uint32_t& b7, uint32_t& a3w, uint32_t& b3w) {
+            a7  = hf::ld_weight<NT>(p + (p0 & 31u));
+            b7  = hf::ld_weight<NT>(p + ((p0 >> 5) & 31u));
+            a3w = hf::ld_weight<NT>(p + ((p0 >> 15) & 31u));
+            b3w = hf::ld_weight<NT>(p + ((p0 >> 20) & 31u));
+        };
+        const int n_tiles_k = k_end - k_start;
+        if (n_tiles_k > 0) {
+            uint32_t u0, u1, u2, u3;
+            fetch_25(wp, u0, u1, u2, u3);
+            wp += kt_stride;
+            for (int i = 0; i + 1 < n_tiles_k; ++i) {
+                uint32_t nu0, nu1, nu2, nu3;
+                fetch_25(wp, nu0, nu1, nu2, nu3);
+                wp += kt_stride;
+                const uint32_t x0 = __ldg(x_u32);
+                const uint32_t x1 = __ldg(x_u32 + 4);
+                uint32_t a0, a1, a2, a3;
+                nc_dq8_half_from_regs<2>(u0, u1, u2, u3, s7, s3, a0, a1, a2, a3);
+                acc0 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0));
+                acc1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1));
+                x_u32 += 8;
+                u0 = nu0; u1 = nu1; u2 = nu2; u3 = nu3;
+            }
+            const uint32_t x0 = __ldg(x_u32);
+            const uint32_t x1 = __ldg(x_u32 + 4);
+            uint32_t a0, a1, a2, a3;
+            nc_dq8_half_from_regs<2>(u0, u1, u2, u3, s7, s3, a0, a1, a2, a3);
+            acc0 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0));
+            acc1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1));
+        }
+        return;
+    }
+
     const hf::Dq5LaneMeta m5(lane);
     const hf::Dq6LaneMeta m6(lane);
     for (int kt = k_start; kt < k_end; ++kt) {
@@ -1944,6 +2019,43 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_m1(
         return;
     }
 
+    if constexpr (K_BITS == 25) {
+        const uint32_t p0 = hf::DqHalfLaneMeta<2>(lane).p0;
+        const uint32_t s7 = (p0 >> 10) & 31u;
+        const uint32_t s3 = (p0 >> 25) & 31u;
+        auto fetch_25 = [&](const uint32_t* p, uint32_t& a7, uint32_t& b7, uint32_t& a3w, uint32_t& b3w) {
+            a7  = hf::ld_weight<NT>(p + (p0 & 31u));
+            b7  = hf::ld_weight<NT>(p + ((p0 >> 5) & 31u));
+            a3w = hf::ld_weight<NT>(p + ((p0 >> 15) & 31u));
+            b3w = hf::ld_weight<NT>(p + ((p0 >> 20) & 31u));
+        };
+        if (total_kt > 0) {
+            uint32_t u0, u1, u2, u3;
+            fetch_25(wp, u0, u1, u2, u3);
+            wp += kt_stride;
+            for (int kt = 0; kt + 1 < total_kt; ++kt) {
+                uint32_t nu0, nu1, nu2, nu3;
+                fetch_25(wp, nu0, nu1, nu2, nu3);
+                wp += kt_stride;
+                uint32_t a0, a1, a2, a3;
+                nc_dq8_half_from_regs<2>(u0, u1, u2, u3, s7, s3, a0, a1, a2, a3);
+                const uint32_t x0 = xp[0];
+                const uint32_t x1 = xp[4];
+                acc0 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0));
+                acc1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1));
+                xp += 8;
+                u0 = nu0; u1 = nu1; u2 = nu2; u3 = nu3;
+            }
+            uint32_t a0, a1, a2, a3;
+            nc_dq8_half_from_regs<2>(u0, u1, u2, u3, s7, s3, a0, a1, a2, a3);
+            const uint32_t x0 = xp[0];
+            const uint32_t x1 = xp[4];
+            acc0 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0));
+            acc1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1));
+        }
+        return;
+    }
+
     const hf::Dq5LaneMeta m5(lane);
     const hf::Dq6LaneMeta m6(lane);
     for (int kt = 0; kt < total_kt; ++kt) {
@@ -2063,6 +2175,34 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_exact(
             }
             uint32_t a0, a1, a2, a3;
             nc_dq8_3bit_from_regs(u0, u1, u2, m3.sh, a0, a1, a2, a3);
+            dot_tile(a0, a1, a2, a3, x_off);
+        }
+    } else if constexpr (K_BITS == 25) {
+        const uint32_t p0 = hf::DqHalfLaneMeta<2>(lane).p0;
+        const uint32_t s7 = (p0 >> 10) & 31u;
+        const uint32_t s3 = (p0 >> 25) & 31u;
+        auto fetch_25 = [&](const uint32_t* p, uint32_t& a7, uint32_t& b7, uint32_t& a3w, uint32_t& b3w) {
+            a7  = hf::ld_weight<NT>(p + (p0 & 31u));
+            b7  = hf::ld_weight<NT>(p + ((p0 >> 5) & 31u));
+            a3w = hf::ld_weight<NT>(p + ((p0 >> 15) & 31u));
+            b3w = hf::ld_weight<NT>(p + ((p0 >> 20) & 31u));
+        };
+        if (total_kt > 0) {
+            uint32_t u0, u1, u2, u3;
+            fetch_25(wp, u0, u1, u2, u3);
+            wp += kt_stride;
+            for (int kt = 0; kt + 1 < total_kt; ++kt) {
+                uint32_t nu0, nu1, nu2, nu3;
+                fetch_25(wp, nu0, nu1, nu2, nu3);
+                wp += kt_stride;
+                uint32_t a0, a1, a2, a3;
+                nc_dq8_half_from_regs<2>(u0, u1, u2, u3, s7, s3, a0, a1, a2, a3);
+                dot_tile(a0, a1, a2, a3, x_off);
+                x_off += 8;
+                u0 = nu0; u1 = nu1; u2 = nu2; u3 = nu3;
+            }
+            uint32_t a0, a1, a2, a3;
+            nc_dq8_half_from_regs<2>(u0, u1, u2, u3, s7, s3, a0, a1, a2, a3);
             dot_tile(a0, a1, a2, a3, x_off);
         }
     } else {
@@ -2205,6 +2345,37 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_grouped(
             }
             uint32_t a0, a1, a2, a3;
             nc_dq8_3bit_from_regs(u0, u1, u2, m3.sh, a0, a1, a2, a3);
+            dot_tile(a0, a1, a2, a3, x_off);
+        }
+        return;
+    }
+
+    if constexpr (K_BITS == 25) {
+        const uint32_t p0 = hf::DqHalfLaneMeta<2>(lane).p0;
+        const uint32_t s7 = (p0 >> 10) & 31u;
+        const uint32_t s3 = (p0 >> 25) & 31u;
+        auto fetch_25 = [&](const uint32_t* p, uint32_t& a7, uint32_t& b7, uint32_t& a3w, uint32_t& b3w) {
+            a7  = hf::ld_weight<NT>(p + (p0 & 31u));
+            b7  = hf::ld_weight<NT>(p + ((p0 >> 5) & 31u));
+            a3w = hf::ld_weight<NT>(p + ((p0 >> 15) & 31u));
+            b3w = hf::ld_weight<NT>(p + ((p0 >> 20) & 31u));
+        };
+        if (total_kt > 0) {
+            uint32_t u0, u1, u2, u3;
+            fetch_25(wp, u0, u1, u2, u3);
+            wp += kt_stride;
+            for (int kt = 0; kt + 1 < total_kt; ++kt) {
+                uint32_t nu0, nu1, nu2, nu3;
+                fetch_25(wp, nu0, nu1, nu2, nu3);
+                wp += kt_stride;
+                uint32_t a0, a1, a2, a3;
+                nc_dq8_half_from_regs<2>(u0, u1, u2, u3, s7, s3, a0, a1, a2, a3);
+                dot_tile(a0, a1, a2, a3, x_off);
+                x_off += 8;
+                u0 = nu0; u1 = nu1; u2 = nu2; u3 = nu3;
+            }
+            uint32_t a0, a1, a2, a3;
+            nc_dq8_half_from_regs<2>(u0, u1, u2, u3, s7, s3, a0, a1, a2, a3);
             dot_tile(a0, a1, a2, a3, x_off);
         }
         return;
@@ -2387,6 +2558,34 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_exact(
             }
             uint32_t a0, a1, a2, a3;
             nc_dq8_3bit_from_regs(u0, u1, u2, m3.sh, a0, a1, a2, a3);
+            dot_tile_off(a0, a1, a2, a3, 0, false);
+        }
+    } else if constexpr (K_BITS == 25) {
+        const uint32_t p0 = hf::DqHalfLaneMeta<2>(lane).p0;
+        const uint32_t s7 = (p0 >> 10) & 31u;
+        const uint32_t s3 = (p0 >> 25) & 31u;
+        auto fetch_25 = [&](const uint32_t* p, uint32_t& a7, uint32_t& b7, uint32_t& a3w, uint32_t& b3w) {
+            a7  = hf::ld_weight<NT>(p + (p0 & 31u));
+            b7  = hf::ld_weight<NT>(p + ((p0 >> 5) & 31u));
+            a3w = hf::ld_weight<NT>(p + ((p0 >> 15) & 31u));
+            b3w = hf::ld_weight<NT>(p + ((p0 >> 20) & 31u));
+        };
+        if (n_kt > 0) {
+            uint32_t u0, u1, u2, u3;
+            fetch_25(wp, u0, u1, u2, u3);
+            wp += kt_stride;
+            for (int i = 0; i + 1 < n_kt; ++i) {
+                uint32_t nu0, nu1, nu2, nu3;
+                fetch_25(wp, nu0, nu1, nu2, nu3);
+                wp += kt_stride;
+                uint32_t a0, a1, a2, a3;
+                nc_dq8_half_from_regs<2>(u0, u1, u2, u3, s7, s3, a0, a1, a2, a3);
+                dot_tile_off(a0, a1, a2, a3, 0, true);
+                x_base += 8;
+                u0 = nu0; u1 = nu1; u2 = nu2; u3 = nu3;
+            }
+            uint32_t a0, a1, a2, a3;
+            nc_dq8_half_from_regs<2>(u0, u1, u2, u3, s7, s3, a0, a1, a2, a3);
             dot_tile_off(a0, a1, a2, a3, 0, false);
         }
     } else {
@@ -2633,6 +2832,44 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n_exact(
             uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
             nc_dq8_3bit_from_regs(u0_0, u1_0, u2_0, m3.sh, a0_0, a1_0, a2_0, a3_0);
             nc_dq8_3bit_from_regs(u0_1, u1_1, u2_1, m3.sh, a0_1, a1_1, a2_1, a3_1);
+            dot_2n_regs(a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1, b0, b1);
+        }
+    } else if constexpr (K_BITS == 25) {
+        const uint32_t p0 = hf::DqHalfLaneMeta<2>(lane).p0;
+        const uint32_t s7 = (p0 >> 10) & 31u;
+        const uint32_t s3 = (p0 >> 25) & 31u;
+        auto fetch_25 = [&](const uint32_t* p, uint32_t& a7, uint32_t& b7, uint32_t& a3w, uint32_t& b3w) {
+            a7  = hf::ld_weight<NT>(p + (p0 & 31u));
+            b7  = hf::ld_weight<NT>(p + ((p0 >> 5) & 31u));
+            a3w = hf::ld_weight<NT>(p + ((p0 >> 15) & 31u));
+            b3w = hf::ld_weight<NT>(p + ((p0 >> 20) & 31u));
+        };
+        if (n_kt > 0) {
+            const uint32_t* wp1 = wp0 + TILE_U32;
+            uint32_t u0_0, u1_0, u2_0, u3_0, u0_1, u1_1, u2_1, u3_1;
+            fetch_25(wp0, u0_0, u1_0, u2_0, u3_0);
+            fetch_25(wp1, u0_1, u1_1, u2_1, u3_1);
+            wp0 += kt_stride;
+            for (int kt = 0; kt + 1 < n_kt; ++kt) {
+                uint32_t b0[CNT], b1[CNT];
+                load_and_prefetch(b0, b1, true);
+                const uint32_t* np1 = wp0 + TILE_U32;
+                uint32_t nu0_0, nu1_0, nu2_0, nu3_0, nu0_1, nu1_1, nu2_1, nu3_1;
+                fetch_25(wp0, nu0_0, nu1_0, nu2_0, nu3_0);
+                fetch_25(np1, nu0_1, nu1_1, nu2_1, nu3_1);
+                wp0 += kt_stride;
+                uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+                nc_dq8_half_from_regs<2>(u0_0, u1_0, u2_0, u3_0, s7, s3, a0_0, a1_0, a2_0, a3_0);
+                nc_dq8_half_from_regs<2>(u0_1, u1_1, u2_1, u3_1, s7, s3, a0_1, a1_1, a2_1, a3_1);
+                dot_2n_regs(a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1, b0, b1);
+                u0_0 = nu0_0; u1_0 = nu1_0; u2_0 = nu2_0; u3_0 = nu3_0;
+                u0_1 = nu0_1; u1_1 = nu1_1; u2_1 = nu2_1; u3_1 = nu3_1;
+            }
+            uint32_t b0[CNT], b1[CNT];
+            load_and_prefetch(b0, b1, false);
+            uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+            nc_dq8_half_from_regs<2>(u0_0, u1_0, u2_0, u3_0, s7, s3, a0_0, a1_0, a2_0, a3_0);
+            nc_dq8_half_from_regs<2>(u0_1, u1_1, u2_1, u3_1, s7, s3, a0_1, a1_1, a2_1, a3_1);
             dot_2n_regs(a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1, b0, b1);
         }
     } else {
@@ -4265,7 +4502,8 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
     }
 }
 
-// BITS_MODE: 2 = 2b only, 3 = 3b only, 23 = {2b,3b} mixed (Aligned-REAM-448), 0 = all {1..8, 15, 25, 35}b.
+// BITS_MODE: 2 = 2b only, 3 = 3b only, 23 = {2b,3b} mixed (Aligned-REAM-448),
+//            253 = {2.5b,3b} mixed (Core-v6), 0 = all {1..8, 15, 25, 35}b.
 template <int BITS_MODE, bool NT, bool VARA2 = true>
 __global__ __launch_bounds__(256)
 void nemochonk_exl3_moe_w1_fused_m1_kernel(
@@ -4348,6 +4586,12 @@ void nemochonk_exl3_moe_w1_fused_m1_kernel(
     } else if constexpr (BITS_MODE == 23) {
         if (ex.w1_bits == 2) {
             nc_exl3_lds_tile_loop_m1<2, NT, true, VARA2>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1, pre_reg0, pre_reg1);
+        } else if (ex.w1_bits == 3) {
+            nc_exl3_lds_tile_loop_m1<3, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1);
+        }
+    } else if constexpr (BITS_MODE == 253) {
+        if (ex.w1_bits == 25) {
+            nc_exl3_lds_tile_loop_m1<25, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1);
         } else if (ex.w1_bits == 3) {
             nc_exl3_lds_tile_loop_m1<3, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1);
         }
@@ -4498,6 +4742,9 @@ void nemochonk_exl3_moe_w1_fused_uniq1_kernel(
         nc_exl3_lds_tile_loop_m1<3, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1);
     } else if constexpr (BITS_MODE == 23) {
         if (ex.w1_bits == 2)      nc_exl3_lds_tile_loop_m1<2, NT, true, VARA2>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1, pre_reg0, pre_reg1);
+        else if (ex.w1_bits == 3) nc_exl3_lds_tile_loop_m1<3, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1);
+    } else if constexpr (BITS_MODE == 253) {
+        if (ex.w1_bits == 25)     nc_exl3_lds_tile_loop_m1<25, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1);
         else if (ex.w1_bits == 3) nc_exl3_lds_tile_loop_m1<3, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0, acc1);
     } else {
         switch (ex.w1_bits) {
@@ -4670,6 +4917,9 @@ void nemochonk_exl3_moe_w1_fused_grouped_kernel(
         } else if constexpr (BITS_MODE == 23) {
             if (ex.w1_bits == 2)      nc_exl3_lds_tile_loop_m1<2, NT, true, VARA2>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0[0], acc1[0], pre_reg0, pre_reg1);
             else if (ex.w1_bits == 3) nc_exl3_lds_tile_loop_m1<3, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0[0], acc1[0]);
+        } else if constexpr (BITS_MODE == 253) {
+            if (ex.w1_bits == 25)     nc_exl3_lds_tile_loop_m1<25, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0[0], acc1[0]);
+            else if (ex.w1_bits == 3) nc_exl3_lds_tile_loop_m1<3, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0[0], acc1[0]);
         } else {
             switch (ex.w1_bits) {
                 case 1: nc_exl3_lds_tile_loop_m1<1, NT>(trellis_u32, s_x_u32, n_tiles, nt, total_kt, lane, acc0[0], acc1[0]); break;
@@ -4692,6 +4942,12 @@ void nemochonk_exl3_moe_w1_fused_grouped_kernel(
     } else if constexpr (BITS_MODE == 23) {
         if (ex.w1_bits == 2) {
             nc_exl3_lds_tile_loop_grouped<2, MAX_M, NT, true, VARA2>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1, pre_reg0, pre_reg1);
+        } else if (ex.w1_bits == 3) {
+            nc_exl3_lds_tile_loop_grouped<3, MAX_M, NT>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1);
+        }
+    } else if constexpr (BITS_MODE == 253) {
+        if (ex.w1_bits == 25) {
+            nc_exl3_lds_tile_loop_grouped<25, MAX_M, NT>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1);
         } else if (ex.w1_bits == 3) {
             nc_exl3_lds_tile_loop_grouped<3, MAX_M, NT>(trellis_u32, s_x_u32, x_stride_u32, cnt, n_tiles, nt, total_kt, lane, acc0, acc1);
         }
@@ -4836,6 +5092,9 @@ void nemochonk_exl3_moe_w2_splitk_grouped_kernel(
                     else if constexpr (BITS_MODE == 23) {
                         if (ex.w2_bits == 2)      run_1.template operator()<2>();
                         else if (ex.w2_bits == 3) run_1.template operator()<3>();
+                    } else if constexpr (BITS_MODE == 253) {
+                        if (ex.w2_bits == 25)     run_1.template operator()<25>();
+                        else if (ex.w2_bits == 3) run_1.template operator()<3>();
                     } else {
                         switch (ex.w2_bits) {
                             case 1: run_1.template operator()<1>(); break;
@@ -4860,6 +5119,9 @@ void nemochonk_exl3_moe_w2_splitk_grouped_kernel(
                     else if constexpr (BITS_MODE == 3) run_g.template operator()<3>();
                     else if constexpr (BITS_MODE == 23) {
                         if (ex.w2_bits == 2)      run_g.template operator()<2>();
+                        else if (ex.w2_bits == 3) run_g.template operator()<3>();
+                    } else if constexpr (BITS_MODE == 253) {
+                        if (ex.w2_bits == 25)     run_g.template operator()<25>();
                         else if (ex.w2_bits == 3) run_g.template operator()<3>();
                     } else {
                         switch (ex.w2_bits) {
@@ -5060,6 +5322,54 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n(
         return;
     }
 
+    if constexpr (K_BITS == 25) {
+        const uint32_t p0 = hf::DqHalfLaneMeta<2>(lane).p0;
+        const uint32_t s7 = (p0 >> 10) & 31u;
+        const uint32_t s3 = (p0 >> 25) & 31u;
+        auto fetch_25 = [&](const uint32_t* p, uint32_t& a7, uint32_t& b7, uint32_t& a3w, uint32_t& b3w) {
+            a7  = hf::ld_weight<NT>(p + (p0 & 31u));
+            b7  = hf::ld_weight<NT>(p + ((p0 >> 5) & 31u));
+            a3w = hf::ld_weight<NT>(p + ((p0 >> 15) & 31u));
+            b3w = hf::ld_weight<NT>(p + ((p0 >> 20) & 31u));
+        };
+        if (n_kt > 0) {
+            const uint32_t* wp1 = wp0 + TILE_U32;
+            uint32_t u0_0, u1_0, u2_0, u3_0, u0_1, u1_1, u2_1, u3_1;
+            fetch_25(wp0, u0_0, u1_0, u2_0, u3_0);
+            fetch_25(wp1, u0_1, u1_1, u2_1, u3_1);
+            wp0 += kt_stride;
+            for (int kt = 0; kt + 1 < n_kt; ++kt) {
+                const uint32_t x0 = __ldg(x_u32);
+                const uint32_t x1 = __ldg(x_u32 + 4);
+                x_u32 += 8;
+                const uint32_t* np1 = wp0 + TILE_U32;
+                uint32_t nu0_0, nu1_0, nu2_0, nu3_0, nu0_1, nu1_1, nu2_1, nu3_1;
+                fetch_25(wp0, nu0_0, nu1_0, nu2_0, nu3_0);
+                fetch_25(np1, nu0_1, nu1_1, nu2_1, nu3_1);
+                wp0 += kt_stride;
+                uint32_t a0, a1, a2, a3;
+                nc_dq8_half_from_regs<2>(u0_0, u1_0, u2_0, u3_0, s7, s3, a0, a1, a2, a3);
+                acc0_0 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0_0));
+                acc1_0 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1_0));
+                nc_dq8_half_from_regs<2>(u0_1, u1_1, u2_1, u3_1, s7, s3, a0, a1, a2, a3);
+                acc0_1 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0_1));
+                acc1_1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1_1));
+                u0_0 = nu0_0; u1_0 = nu1_0; u2_0 = nu2_0; u3_0 = nu3_0;
+                u0_1 = nu0_1; u1_1 = nu1_1; u2_1 = nu2_1; u3_1 = nu3_1;
+            }
+            const uint32_t x0 = __ldg(x_u32);
+            const uint32_t x1 = __ldg(x_u32 + 4);
+            uint32_t a0, a1, a2, a3;
+            nc_dq8_half_from_regs<2>(u0_0, u1_0, u2_0, u3_0, s7, s3, a0, a1, a2, a3);
+            acc0_0 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0_0));
+            acc1_0 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1_0));
+            nc_dq8_half_from_regs<2>(u0_1, u1_1, u2_1, u3_1, s7, s3, a0, a1, a2, a3);
+            acc0_1 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0_1));
+            acc1_1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1_1));
+        }
+        return;
+    }
+
     const hf::Dq5LaneMeta m5(lane);
     const hf::Dq6LaneMeta m6(lane);
     for (int kt = 0; kt < n_kt; ++kt) {
@@ -5157,6 +5467,9 @@ void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
                     else if constexpr (BITS_MODE == 23) {
                         if (ex.w2_bits == 2)      run_1.template operator()<2>();
                         else if (ex.w2_bits == 3) run_1.template operator()<3>();
+                    } else if constexpr (BITS_MODE == 253) {
+                        if (ex.w2_bits == 25)     run_1.template operator()<25>();
+                        else if (ex.w2_bits == 3) run_1.template operator()<3>();
                     } else {
                         switch (ex.w2_bits) {
                             case 1: run_1.template operator()<1>(); break;
@@ -5182,6 +5495,9 @@ void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
                     else if constexpr (BITS_MODE == 3) run_g.template operator()<3>();
                     else if constexpr (BITS_MODE == 23) {
                         if (ex.w2_bits == 2)      run_g.template operator()<2>();
+                        else if (ex.w2_bits == 3) run_g.template operator()<3>();
+                    } else if constexpr (BITS_MODE == 253) {
+                        if (ex.w2_bits == 25)     run_g.template operator()<25>();
                         else if (ex.w2_bits == 3) run_g.template operator()<3>();
                     } else {
                         switch (ex.w2_bits) {
@@ -5292,6 +5608,9 @@ void nemochonk_exl3_moe_w2_splitk_2n_kernel(
                 else if constexpr (BITS_MODE == 23) {
                     if (ex.w2_bits == 2)      run_b.template operator()<2>();
                     else if (ex.w2_bits == 3) run_b.template operator()<3>();
+                } else if constexpr (BITS_MODE == 253) {
+                    if (ex.w2_bits == 25)     run_b.template operator()<25>();
+                    else if (ex.w2_bits == 3) run_b.template operator()<3>();
                 } else {
                     switch (ex.w2_bits) {
                         case 1: run_b.template operator()<1>(); break;
@@ -5377,6 +5696,9 @@ void nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel(
     else if constexpr (BITS_MODE == 23) {
         if (ex.w2_bits == 2)      run_b.template operator()<2>();
         else if (ex.w2_bits == 3) run_b.template operator()<3>();
+    } else if constexpr (BITS_MODE == 253) {
+        if (ex.w2_bits == 25)     run_b.template operator()<25>();
+        else if (ex.w2_bits == 3) run_b.template operator()<3>();
     } else {
         switch (ex.w2_bits) {
             case 1: run_b.template operator()<1>(); break;
@@ -5451,6 +5773,9 @@ void nemochonk_exl3_moe_w2_splitk_uniq1_kernel(
     else if constexpr (BITS_MODE == 3) run_b.template operator()<3>();
     else if constexpr (BITS_MODE == 23) {
         if (ex.w2_bits == 2)      run_b.template operator()<2>();
+        else if (ex.w2_bits == 3) run_b.template operator()<3>();
+    } else if constexpr (BITS_MODE == 253) {
+        if (ex.w2_bits == 25)     run_b.template operator()<25>();
         else if (ex.w2_bits == 3) run_b.template operator()<3>();
     } else {
         switch (ex.w2_bits) {
@@ -5575,6 +5900,12 @@ void nemochonk_exl3_moe_splitk_kernel(
                     } else if constexpr (BITS_MODE == 23) {
                         if (bits == 2) {
                             nc_exl3_splitk_tile_loop<2, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
+                        } else if (bits == 3) {
+                            nc_exl3_splitk_tile_loop<3, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
+                        }
+                    } else if constexpr (BITS_MODE == 253) {
+                        if (bits == 25) {
+                            nc_exl3_splitk_tile_loop<25, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
                         } else if (bits == 3) {
                             nc_exl3_splitk_tile_loop<3, NT>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
                         }
@@ -10204,7 +10535,74 @@ void NemoChonkMoePool::init_exl3(
         }
         opdiag_shadow_.configure(opdiag_e_per_layer, static_cast<uint32_t>(L));
     }
-    std::vector<uint8_t> upload_buf(align256(exl3_max_expert_bytes_));
+    const bool fast_boot_h2d = parse_bool_env("NEFON_MOE_FAST_BOOT_H2D", true);
+    const size_t min_slab_bytes = align256(exl3_max_expert_bytes_);
+    const size_t target_slab_bytes = std::max<size_t>(32ULL << 20, min_slab_bytes);
+    struct FastBootSlabCtx {
+        uint8_t* h_slab[2] = {nullptr, nullptr};
+        cudaEvent_t ev[2]  = {nullptr, nullptr};
+        cudaStream_t stream = nullptr;
+        bool in_flight[2]  = {false, false};
+        size_t cap         = 0;
+        size_t used        = 0;
+        uint8_t* gpu_base  = nullptr;
+        int cur            = 0;
+        size_t flushes     = 0;
+        bool active        = false;
+        ~FastBootSlabCtx() {
+            if (stream) {
+                (void)cudaStreamSynchronize(stream);
+            }
+            for (int i = 0; i < 2; ++i) {
+                if (ev[i]) { (void)cudaEventDestroy(ev[i]); ev[i] = nullptr; }
+                if (h_slab[i]) { (void)cudaFreeHost(h_slab[i]); h_slab[i] = nullptr; }
+            }
+            if (stream) { (void)cudaStreamDestroy(stream); stream = nullptr; }
+        }
+    } boot_h2d;
+
+    if (fast_boot_h2d && target_slab_bytes > 0) {
+        if (cudaStreamCreateWithFlags(&boot_h2d.stream, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaEventCreateWithFlags(&boot_h2d.ev[0], cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&boot_h2d.ev[1], cudaEventDisableTiming) == cudaSuccess &&
+            cudaHostAlloc(&boot_h2d.h_slab[0], target_slab_bytes, cudaHostAllocDefault) == cudaSuccess &&
+            cudaHostAlloc(&boot_h2d.h_slab[1], target_slab_bytes, cudaHostAllocDefault) == cudaSuccess) {
+            boot_h2d.cap = target_slab_bytes;
+            boot_h2d.active = true;
+        } else {
+            (void)cudaGetLastError();
+            for (int i = 0; i < 2; ++i) {
+                if (boot_h2d.ev[i]) { (void)cudaEventDestroy(boot_h2d.ev[i]); boot_h2d.ev[i] = nullptr; }
+                if (boot_h2d.h_slab[i]) { (void)cudaFreeHost(boot_h2d.h_slab[i]); boot_h2d.h_slab[i] = nullptr; }
+            }
+            if (boot_h2d.stream) { (void)cudaStreamDestroy(boot_h2d.stream); boot_h2d.stream = nullptr; }
+        }
+    }
+
+    auto flush_boot_slab = [&]() {
+        if (!boot_h2d.active || boot_h2d.used == 0 || boot_h2d.gpu_base == nullptr) return;
+        const int s = boot_h2d.cur;
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            boot_h2d.gpu_base, boot_h2d.h_slab[s], boot_h2d.used,
+            cudaMemcpyHostToDevice, boot_h2d.stream));
+        HF_CUDA_CHECK(cudaEventRecord(boot_h2d.ev[s], boot_h2d.stream));
+        boot_h2d.in_flight[s] = true;
+        ++boot_h2d.flushes;
+
+        const int next = s ^ 1;
+        if (boot_h2d.in_flight[next]) {
+            HF_CUDA_CHECK(cudaEventSynchronize(boot_h2d.ev[next]));
+            boot_h2d.in_flight[next] = false;
+        }
+        boot_h2d.cur = next;
+        boot_h2d.used = 0;
+        boot_h2d.gpu_base = nullptr;
+    };
+
+    std::vector<uint8_t> upload_buf;
+    if (!boot_h2d.active) {
+        upload_buf.resize(min_slab_bytes);
+    }
     size_t resident_bytes = 0;
     int resident_experts = 0;
     size_t cold_bytes = 0;
@@ -10219,19 +10617,42 @@ void NemoChonkMoePool::init_exl3(
         const Exl3ExpertOffsets offs = compute_exl3_expert_offsets(
             ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF_l);
         uint8_t* dst_gpu = carve(ex.vram_bytes);
+        const size_t aligned_bytes = align256(ex.vram_bytes);
 
-        std::memcpy(upload_buf.data() + offs.off_w1_t, ex.w1_trellis_raw, ex.w1_trellis_bytes);
+        uint8_t* host_dst = nullptr;
+        if (boot_h2d.active) {
+            const bool contiguous =
+                (boot_h2d.gpu_base != nullptr && dst_gpu == boot_h2d.gpu_base + boot_h2d.used);
+            if (boot_h2d.used > 0 && (!contiguous || boot_h2d.used + aligned_bytes > boot_h2d.cap)) {
+                flush_boot_slab();
+            }
+            if (boot_h2d.gpu_base == nullptr) {
+                boot_h2d.gpu_base = dst_gpu;
+            }
+            host_dst = boot_h2d.h_slab[boot_h2d.cur] + boot_h2d.used;
+            if (aligned_bytes > ex.vram_bytes) {
+                std::memset(host_dst + ex.vram_bytes, 0, aligned_bytes - ex.vram_bytes);
+            }
+        } else {
+            host_dst = upload_buf.data();
+        }
+
+        std::memcpy(host_dst + offs.off_w1_t, ex.w1_trellis_raw, ex.w1_trellis_bytes);
         copy_scale_to_f16_host(ex.w1_suh_raw, ex.w1_suh_dtype, size_t(L),
-                               reinterpret_cast<half*>(upload_buf.data() + offs.off_w1_suh));
+                               reinterpret_cast<half*>(host_dst + offs.off_w1_suh));
         copy_scale_to_f16_host(ex.w1_svh_raw, ex.w1_svh_dtype, size_t(FF_l),
-                               reinterpret_cast<half*>(upload_buf.data() + offs.off_w1_svh));
-        std::memcpy(upload_buf.data() + offs.off_w2_t, ex.w2_trellis_raw, ex.w2_trellis_bytes);
+                               reinterpret_cast<half*>(host_dst + offs.off_w1_svh));
+        std::memcpy(host_dst + offs.off_w2_t, ex.w2_trellis_raw, ex.w2_trellis_bytes);
         copy_scale_to_f16_host(ex.w2_suh_raw, ex.w2_suh_dtype, size_t(FF_l),
-                               reinterpret_cast<half*>(upload_buf.data() + offs.off_w2_suh));
+                               reinterpret_cast<half*>(host_dst + offs.off_w2_suh));
         copy_scale_to_f16_host(ex.w2_svh_raw, ex.w2_svh_dtype, size_t(L),
-                               reinterpret_cast<half*>(upload_buf.data() + offs.off_w2_svh));
+                               reinterpret_cast<half*>(host_dst + offs.off_w2_svh));
 
-        HF_CUDA_CHECK(cudaMemcpy(dst_gpu, upload_buf.data(), ex.vram_bytes, cudaMemcpyHostToDevice));
+        if (boot_h2d.active) {
+            boot_h2d.used += aligned_bytes;
+        } else {
+            HF_CUDA_CHECK(cudaMemcpy(dst_gpu, host_dst, ex.vram_bytes, cudaMemcpyHostToDevice));
+        }
         ex.in_vram = true;
         ex.w1_gpu = hf::Exl3Linear{
             reinterpret_cast<const uint16_t*>(dst_gpu + offs.off_w1_t),
@@ -10249,8 +10670,8 @@ void NemoChonkMoePool::init_exl3(
             (void)opdiag_shadow_.capture_expert(
                 static_cast<uint32_t>(l),
                 static_cast<uint32_t>(e),
-                reinterpret_cast<const uint16_t*>(upload_buf.data() + offs.off_w1_suh),
-                reinterpret_cast<const uint16_t*>(upload_buf.data() + offs.off_w2_svh),
+                reinterpret_cast<const uint16_t*>(host_dst + offs.off_w1_suh),
+                reinterpret_cast<const uint16_t*>(host_dst + offs.off_w2_svh),
                 const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w1_gpu.suh)),
                 const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w2_gpu.svh)));
         }
@@ -10327,6 +10748,17 @@ void NemoChonkMoePool::init_exl3(
                 }
             }
         }
+    }
+
+    if (boot_h2d.active) {
+        flush_boot_slab();
+        HF_CUDA_CHECK(cudaStreamSynchronize(boot_h2d.stream));
+        boot_h2d.in_flight[0] = false;
+        boot_h2d.in_flight[1] = false;
+        std::printf(
+            "[NemoChonkMoE] Fast-boot async pinned H2D: %d experts in %zu chunks (2x %.1f MiB pinned slab, 0 extra VRAM)\n",
+            resident_experts, boot_h2d.flushes,
+            double(boot_h2d.cap) / (1024.0 * 1024.0));
     }
 
     exl3_experts_rel_end_ = v_off;
@@ -10453,10 +10885,10 @@ void NemoChonkMoePool::init_exl3(
         exl3_prefill_fused_w1w2_ = parse_bool_env("NEFON_EXL3_MOE_FUSED_W1W2", false);
         exl3_prefill_atomic_y_   = parse_bool_env("NEFON_EXL3_MOE_ATOMIC_Y", false);
         exl3_prefill_nt_         = parse_bool_env("NEFON_EXL3_MOE_PF_NT", false);
-        exl3_moe_twobucket_      = parse_bool_env("NEFON_EXL3_MOE_TWOBUCKET", false);
+        exl3_moe_twobucket_      = parse_bool_env_dual("NEFON_EXL3_MOE_TWOBUCKET", "NEFON_MOE_TWOBUCKET", false);
         exl3_moe_2b_vara_        = parse_bool_env("NEFON_EXL3_MOE_2B_VARA", false);
         exl3_moe_w2_red_10w_     = parse_bool_env("NEFON_EXL3_MOE_W2_RED_10W", false);
-        exl3_moe_w2_fused_sk_    = parse_bool_env("NEFON_EXL3_MOE_W2_FUSED_SK", false);
+        exl3_moe_w2_fused_sk_    = parse_bool_env_dual("NEFON_EXL3_MOE_W2_FUSED_SK", "NEFON_MOE_W2_FUSED_SK", false);
         exl3_moe_w2_a1_lds_      = parse_bool_env("NEFON_EXL3_MOE_W2_A1_LDS", true);
         exl3_moe_w2_xpref_       = parse_bool_env("NEFON_EXL3_MOE_W2_X_PREFETCH", false);
         exl3_moe_w2_2n_m1_       = parse_bool_env("NEFON_EXL3_W2_2N_M1", true);
@@ -10941,10 +11373,10 @@ bool NemoChonkMoePool::init_exl3_from_mslot(
         exl3_prefill_fused_w1w2_ = parse_bool_env("NEFON_EXL3_MOE_FUSED_W1W2", false);
         exl3_prefill_atomic_y_   = parse_bool_env("NEFON_EXL3_MOE_ATOMIC_Y", false);
         exl3_prefill_nt_         = parse_bool_env("NEFON_EXL3_MOE_PF_NT", false);
-        exl3_moe_twobucket_      = parse_bool_env("NEFON_EXL3_MOE_TWOBUCKET", false);
+        exl3_moe_twobucket_      = parse_bool_env_dual("NEFON_EXL3_MOE_TWOBUCKET", "NEFON_MOE_TWOBUCKET", false);
         exl3_moe_2b_vara_        = parse_bool_env("NEFON_EXL3_MOE_2B_VARA", false);
         exl3_moe_w2_red_10w_     = parse_bool_env("NEFON_EXL3_MOE_W2_RED_10W", false);
-        exl3_moe_w2_fused_sk_    = parse_bool_env("NEFON_EXL3_MOE_W2_FUSED_SK", false);
+        exl3_moe_w2_fused_sk_    = parse_bool_env_dual("NEFON_EXL3_MOE_W2_FUSED_SK", "NEFON_MOE_W2_FUSED_SK", false);
         exl3_moe_w2_a1_lds_      = parse_bool_env("NEFON_EXL3_MOE_W2_A1_LDS", true);
         exl3_moe_w2_xpref_       = parse_bool_env("NEFON_EXL3_MOE_W2_X_PREFETCH", false);
         exl3_moe_w2_2n_m1_       = parse_bool_env("NEFON_EXL3_W2_2N_M1", true);
@@ -10969,27 +11401,72 @@ void NemoChonkMoePool::capture_opdiag_shadow_from_device(bool include_ff) {
     }
     const int L = cfg_.moe_latent_dim;
     std::vector<uint32_t> e_per_layer(layers_.size(), 0u);
+    size_t max_e = 0;
     for (size_t l = 0; l < layers_.size(); ++l) {
         e_per_layer[l] = static_cast<uint32_t>(layers_[l].num_experts);
+        max_e = std::max(max_e, layers_[l].exl3_experts.size());
     }
     opdiag_shadow_.configure(e_per_layer, static_cast<uint32_t>(L));
     std::vector<uint16_t> tmp_suh1(static_cast<size_t>(L));
     std::vector<uint16_t> tmp_svh2(static_cast<size_t>(L));
     const size_t vec_bytes = static_cast<size_t>(L) * sizeof(uint16_t);
+    const size_t max_vecs = max_e * 2ULL;
+    const size_t max_packed_bytes = max_vecs * vec_bytes;
+
+    // Batched per-layer GPU gather + 1 bulk async D2H copy (20,224 sync D2H -> ~num_layers bulk D2H).
+    // Temporary pinned host + tiny device buffers are freed immediately on return (0 persistent VRAM).
+    const bool fast_d2h = parse_bool_env("NEFON_OPDIAG_FAST_D2H", true);
+    struct OpDiagBatchD2HCtx {
+        cudaStream_t stream = nullptr;
+        const uint16_t** h_ptrs = nullptr;
+        const uint16_t** d_ptrs = nullptr;
+        uint16_t* d_packed = nullptr;
+        uint16_t* h_packed = nullptr;
+        bool gather_ok = false;
+        bool pinned_ok = false;
+        ~OpDiagBatchD2HCtx() {
+            if (stream) { (void)cudaStreamSynchronize(stream); }
+            if (d_packed) { (void)cudaFree(d_packed); d_packed = nullptr; }
+            if (d_ptrs) { (void)cudaFree(d_ptrs); d_ptrs = nullptr; }
+            if (h_packed) { (void)cudaFreeHost(h_packed); h_packed = nullptr; }
+            if (h_ptrs) { (void)cudaFreeHost(h_ptrs); h_ptrs = nullptr; }
+            if (stream) { (void)cudaStreamDestroy(stream); stream = nullptr; }
+        }
+    } d2h;
+
+    if (fast_d2h && max_vecs > 0 && max_packed_bytes > 0) {
+        if (cudaStreamCreateWithFlags(&d2h.stream, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaHostAlloc(&d2h.h_packed, max_packed_bytes, cudaHostAllocDefault) == cudaSuccess) {
+            d2h.pinned_ok = true;
+            const size_t ptr_bytes = max_vecs * sizeof(const uint16_t*);
+            if (cudaHostAlloc(&d2h.h_ptrs, ptr_bytes, cudaHostAllocDefault) == cudaSuccess &&
+                cudaMalloc(&d2h.d_ptrs, ptr_bytes) == cudaSuccess &&
+                cudaMalloc(&d2h.d_packed, max_packed_bytes) == cudaSuccess) {
+                d2h.gather_ok = true;
+            } else {
+                (void)cudaGetLastError();
+                if (d2h.d_packed) { (void)cudaFree(d2h.d_packed); d2h.d_packed = nullptr; }
+                if (d2h.d_ptrs) { (void)cudaFree(d2h.d_ptrs); d2h.d_ptrs = nullptr; }
+                if (d2h.h_ptrs) { (void)cudaFreeHost(d2h.h_ptrs); d2h.h_ptrs = nullptr; }
+            }
+        } else {
+            (void)cudaGetLastError();
+            if (d2h.h_packed) { (void)cudaFreeHost(d2h.h_packed); d2h.h_packed = nullptr; }
+            if (d2h.stream) { (void)cudaStreamDestroy(d2h.stream); d2h.stream = nullptr; }
+        }
+    }
+
+    std::vector<size_t> vram_e_idx;
+    vram_e_idx.reserve(max_e);
+    size_t d2h_chunks = 0;
+    size_t vram_captured = 0;
     for (size_t l = 0; l < layers_.size(); ++l) {
         const auto& ld = layers_[l];
+        vram_e_idx.clear();
         for (size_t e = 0; e < ld.exl3_experts.size(); ++e) {
             const auto& ex = ld.exl3_experts[e];
             if (ex.in_vram && ex.w1_gpu.suh != nullptr && ex.w2_gpu.svh != nullptr) {
-                HF_CUDA_CHECK(cudaMemcpy(tmp_suh1.data(), ex.w1_gpu.suh, vec_bytes, cudaMemcpyDeviceToHost));
-                HF_CUDA_CHECK(cudaMemcpy(tmp_svh2.data(), ex.w2_gpu.svh, vec_bytes, cudaMemcpyDeviceToHost));
-                (void)opdiag_shadow_.capture_expert(
-                    static_cast<uint32_t>(l),
-                    static_cast<uint32_t>(e),
-                    tmp_suh1.data(),
-                    tmp_svh2.data(),
-                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w1_gpu.suh)),
-                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w2_gpu.svh)));
+                vram_e_idx.push_back(e);
             } else if (!ex.in_vram && ex.w1_suh_raw != nullptr && ex.w2_svh_raw != nullptr) {
                 copy_scale_to_f16_host(ex.w1_suh_raw, ex.w1_suh_dtype, size_t(L),
                                        reinterpret_cast<half*>(tmp_suh1.data()));
@@ -11004,6 +11481,86 @@ void NemoChonkMoePool::capture_opdiag_shadow_from_device(bool include_ff) {
                     nullptr);
             }
         }
+        const size_t n_vram = vram_e_idx.size();
+        if (n_vram == 0) continue;
+        vram_captured += n_vram;
+        if (d2h.gather_ok) {
+            for (size_t k = 0; k < n_vram; ++k) {
+                const auto& ex = ld.exl3_experts[vram_e_idx[k]];
+                d2h.h_ptrs[k * 2 + 0] = reinterpret_cast<const uint16_t*>(ex.w1_gpu.suh);
+                d2h.h_ptrs[k * 2 + 1] = reinterpret_cast<const uint16_t*>(ex.w2_gpu.svh);
+            }
+            const size_t n_vecs = n_vram * 2ULL;
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d2h.d_ptrs, d2h.h_ptrs, n_vecs * sizeof(const uint16_t*),
+                cudaMemcpyHostToDevice, d2h.stream));
+            nc_exl3_gather_u16_vecs_kernel<<<static_cast<unsigned int>(n_vecs), 256, 0, d2h.stream>>>(
+                d2h.d_ptrs, d2h.d_packed, L);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d2h.h_packed, d2h.d_packed, n_vecs * vec_bytes,
+                cudaMemcpyDeviceToHost, d2h.stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(d2h.stream));
+            ++d2h_chunks;
+            for (size_t k = 0; k < n_vram; ++k) {
+                const size_t e = vram_e_idx[k];
+                const auto& ex = ld.exl3_experts[e];
+                const uint16_t* p_suh1 = d2h.h_packed + (k * 2 + 0) * static_cast<size_t>(L);
+                const uint16_t* p_svh2 = d2h.h_packed + (k * 2 + 1) * static_cast<size_t>(L);
+                (void)opdiag_shadow_.capture_expert(
+                    static_cast<uint32_t>(l),
+                    static_cast<uint32_t>(e),
+                    p_suh1,
+                    p_svh2,
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w1_gpu.suh)),
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w2_gpu.svh)));
+            }
+        } else if (d2h.pinned_ok) {
+            for (size_t k = 0; k < n_vram; ++k) {
+                const auto& ex = ld.exl3_experts[vram_e_idx[k]];
+                uint16_t* p_suh1 = d2h.h_packed + (k * 2 + 0) * static_cast<size_t>(L);
+                uint16_t* p_svh2 = d2h.h_packed + (k * 2 + 1) * static_cast<size_t>(L);
+                HF_CUDA_CHECK(cudaMemcpyAsync(p_suh1, ex.w1_gpu.suh, vec_bytes, cudaMemcpyDeviceToHost, d2h.stream));
+                HF_CUDA_CHECK(cudaMemcpyAsync(p_svh2, ex.w2_gpu.svh, vec_bytes, cudaMemcpyDeviceToHost, d2h.stream));
+            }
+            HF_CUDA_CHECK(cudaStreamSynchronize(d2h.stream));
+            ++d2h_chunks;
+            for (size_t k = 0; k < n_vram; ++k) {
+                const size_t e = vram_e_idx[k];
+                const auto& ex = ld.exl3_experts[e];
+                const uint16_t* p_suh1 = d2h.h_packed + (k * 2 + 0) * static_cast<size_t>(L);
+                const uint16_t* p_svh2 = d2h.h_packed + (k * 2 + 1) * static_cast<size_t>(L);
+                (void)opdiag_shadow_.capture_expert(
+                    static_cast<uint32_t>(l),
+                    static_cast<uint32_t>(e),
+                    p_suh1,
+                    p_svh2,
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w1_gpu.suh)),
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w2_gpu.svh)));
+            }
+        } else {
+            for (size_t e : vram_e_idx) {
+                const auto& ex = ld.exl3_experts[e];
+                HF_CUDA_CHECK(cudaMemcpy(tmp_suh1.data(), ex.w1_gpu.suh, vec_bytes, cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(tmp_svh2.data(), ex.w2_gpu.svh, vec_bytes, cudaMemcpyDeviceToHost));
+                (void)opdiag_shadow_.capture_expert(
+                    static_cast<uint32_t>(l),
+                    static_cast<uint32_t>(e),
+                    tmp_suh1.data(),
+                    tmp_svh2.data(),
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w1_gpu.suh)),
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w2_gpu.svh)));
+            }
+        }
+    }
+    if (d2h.gather_ok && vram_captured > 0) {
+        std::printf(
+            "[NemoChonkMoE][OPDiag] Fast batched D2H shadow capture: %zu experts in %zu bulk layer syncs (vs %zu sync D2H, 0 persistent VRAM)\n",
+            vram_captured, d2h_chunks, vram_captured * size_t(2));
+    } else if (d2h.pinned_ok && vram_captured > 0) {
+        std::printf(
+            "[NemoChonkMoE][OPDiag] Async pinned D2H shadow capture: %zu experts in %zu layer syncs (vs %zu sync D2H, 0 persistent VRAM)\n",
+            vram_captured, d2h_chunks, vram_captured * size_t(2));
     }
     opdiag_shadow_.finalize_capture();
     if (include_ff) {
@@ -11017,33 +11574,77 @@ void NemoChonkMoePool::capture_opdiag_ff_shadow_from_device() {
     }
     std::vector<uint32_t> ff_per_layer(layers_.size(), 0u);
     size_t max_ff = 0;
+    size_t max_e = 0;
     for (size_t l = 0; l < layers_.size(); ++l) {
         const int ff_l = (layers_[l].ff_dim > 0) ? layers_[l].ff_dim : cfg_.moe_expert_hidden_dim;
         if (ff_l <= 0) return;
         ff_per_layer[l] = static_cast<uint32_t>(ff_l);
         max_ff = std::max(max_ff, static_cast<size_t>(ff_l));
+        max_e = std::max(max_e, layers_[l].exl3_experts.size());
     }
     if (!opdiag_shadow_.configure_ff_shadow(ff_per_layer)) {
         return;
     }
     std::vector<uint16_t> tmp_svh1(max_ff);
     std::vector<uint16_t> tmp_suh2(max_ff);
+    const size_t max_vecs = max_e * 2ULL;
+    const size_t max_packed_bytes = max_vecs * max_ff * sizeof(uint16_t);
+
+    // Batched per-layer GPU gather + 1 bulk async D2H copy (20,224 sync D2H -> ~num_layers bulk D2H).
+    const bool fast_d2h = parse_bool_env("NEFON_OPDIAG_FAST_D2H", true);
+    struct OpDiagBatchD2HCtx {
+        cudaStream_t stream = nullptr;
+        const uint16_t** h_ptrs = nullptr;
+        const uint16_t** d_ptrs = nullptr;
+        uint16_t* d_packed = nullptr;
+        uint16_t* h_packed = nullptr;
+        bool gather_ok = false;
+        bool pinned_ok = false;
+        ~OpDiagBatchD2HCtx() {
+            if (stream) { (void)cudaStreamSynchronize(stream); }
+            if (d_packed) { (void)cudaFree(d_packed); d_packed = nullptr; }
+            if (d_ptrs) { (void)cudaFree(d_ptrs); d_ptrs = nullptr; }
+            if (h_packed) { (void)cudaFreeHost(h_packed); h_packed = nullptr; }
+            if (h_ptrs) { (void)cudaFreeHost(h_ptrs); h_ptrs = nullptr; }
+            if (stream) { (void)cudaStreamDestroy(stream); stream = nullptr; }
+        }
+    } d2h;
+
+    if (fast_d2h && max_vecs > 0 && max_packed_bytes > 0) {
+        if (cudaStreamCreateWithFlags(&d2h.stream, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaHostAlloc(&d2h.h_packed, max_packed_bytes, cudaHostAllocDefault) == cudaSuccess) {
+            d2h.pinned_ok = true;
+            const size_t ptr_bytes = max_vecs * sizeof(const uint16_t*);
+            if (cudaHostAlloc(&d2h.h_ptrs, ptr_bytes, cudaHostAllocDefault) == cudaSuccess &&
+                cudaMalloc(&d2h.d_ptrs, ptr_bytes) == cudaSuccess &&
+                cudaMalloc(&d2h.d_packed, max_packed_bytes) == cudaSuccess) {
+                d2h.gather_ok = true;
+            } else {
+                (void)cudaGetLastError();
+                if (d2h.d_packed) { (void)cudaFree(d2h.d_packed); d2h.d_packed = nullptr; }
+                if (d2h.d_ptrs) { (void)cudaFree(d2h.d_ptrs); d2h.d_ptrs = nullptr; }
+                if (d2h.h_ptrs) { (void)cudaFreeHost(d2h.h_ptrs); d2h.h_ptrs = nullptr; }
+            }
+        } else {
+            (void)cudaGetLastError();
+            if (d2h.h_packed) { (void)cudaFreeHost(d2h.h_packed); d2h.h_packed = nullptr; }
+            if (d2h.stream) { (void)cudaStreamDestroy(d2h.stream); d2h.stream = nullptr; }
+        }
+    }
+
+    std::vector<size_t> vram_e_idx;
+    vram_e_idx.reserve(max_e);
+    size_t d2h_chunks = 0;
+    size_t vram_captured = 0;
     for (size_t l = 0; l < layers_.size(); ++l) {
         const auto& ld = layers_[l];
         const size_t ff_l = static_cast<size_t>(ff_per_layer[l]);
         const size_t vec_bytes = ff_l * sizeof(uint16_t);
+        vram_e_idx.clear();
         for (size_t e = 0; e < ld.exl3_experts.size(); ++e) {
             const auto& ex = ld.exl3_experts[e];
             if (ex.in_vram && ex.w1_gpu.svh != nullptr && ex.w2_gpu.suh != nullptr) {
-                HF_CUDA_CHECK(cudaMemcpy(tmp_svh1.data(), ex.w1_gpu.svh, vec_bytes, cudaMemcpyDeviceToHost));
-                HF_CUDA_CHECK(cudaMemcpy(tmp_suh2.data(), ex.w2_gpu.suh, vec_bytes, cudaMemcpyDeviceToHost));
-                (void)opdiag_shadow_.capture_expert_ff(
-                    static_cast<uint32_t>(l),
-                    static_cast<uint32_t>(e),
-                    tmp_svh1.data(),
-                    tmp_suh2.data(),
-                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w1_gpu.svh)),
-                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w2_gpu.suh)));
+                vram_e_idx.push_back(e);
             } else if (!ex.in_vram && ex.w1_svh_raw != nullptr && ex.w2_suh_raw != nullptr) {
                 copy_scale_to_f16_host(ex.w1_svh_raw, ex.w1_svh_dtype, ff_l,
                                        reinterpret_cast<half*>(tmp_svh1.data()));
@@ -11058,6 +11659,86 @@ void NemoChonkMoePool::capture_opdiag_ff_shadow_from_device() {
                     nullptr);
             }
         }
+        const size_t n_vram = vram_e_idx.size();
+        if (n_vram == 0) continue;
+        vram_captured += n_vram;
+        if (d2h.gather_ok) {
+            for (size_t k = 0; k < n_vram; ++k) {
+                const auto& ex = ld.exl3_experts[vram_e_idx[k]];
+                d2h.h_ptrs[k * 2 + 0] = reinterpret_cast<const uint16_t*>(ex.w1_gpu.svh);
+                d2h.h_ptrs[k * 2 + 1] = reinterpret_cast<const uint16_t*>(ex.w2_gpu.suh);
+            }
+            const size_t n_vecs = n_vram * 2ULL;
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d2h.d_ptrs, d2h.h_ptrs, n_vecs * sizeof(const uint16_t*),
+                cudaMemcpyHostToDevice, d2h.stream));
+            nc_exl3_gather_u16_vecs_kernel<<<static_cast<unsigned int>(n_vecs), 256, 0, d2h.stream>>>(
+                d2h.d_ptrs, d2h.d_packed, static_cast<int>(ff_l));
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d2h.h_packed, d2h.d_packed, n_vecs * vec_bytes,
+                cudaMemcpyDeviceToHost, d2h.stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(d2h.stream));
+            ++d2h_chunks;
+            for (size_t k = 0; k < n_vram; ++k) {
+                const size_t e = vram_e_idx[k];
+                const auto& ex = ld.exl3_experts[e];
+                const uint16_t* p_svh1 = d2h.h_packed + (k * 2 + 0) * ff_l;
+                const uint16_t* p_suh2 = d2h.h_packed + (k * 2 + 1) * ff_l;
+                (void)opdiag_shadow_.capture_expert_ff(
+                    static_cast<uint32_t>(l),
+                    static_cast<uint32_t>(e),
+                    p_svh1,
+                    p_suh2,
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w1_gpu.svh)),
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w2_gpu.suh)));
+            }
+        } else if (d2h.pinned_ok) {
+            for (size_t k = 0; k < n_vram; ++k) {
+                const auto& ex = ld.exl3_experts[vram_e_idx[k]];
+                uint16_t* p_svh1 = d2h.h_packed + (k * 2 + 0) * ff_l;
+                uint16_t* p_suh2 = d2h.h_packed + (k * 2 + 1) * ff_l;
+                HF_CUDA_CHECK(cudaMemcpyAsync(p_svh1, ex.w1_gpu.svh, vec_bytes, cudaMemcpyDeviceToHost, d2h.stream));
+                HF_CUDA_CHECK(cudaMemcpyAsync(p_suh2, ex.w2_gpu.suh, vec_bytes, cudaMemcpyDeviceToHost, d2h.stream));
+            }
+            HF_CUDA_CHECK(cudaStreamSynchronize(d2h.stream));
+            ++d2h_chunks;
+            for (size_t k = 0; k < n_vram; ++k) {
+                const size_t e = vram_e_idx[k];
+                const auto& ex = ld.exl3_experts[e];
+                const uint16_t* p_svh1 = d2h.h_packed + (k * 2 + 0) * ff_l;
+                const uint16_t* p_suh2 = d2h.h_packed + (k * 2 + 1) * ff_l;
+                (void)opdiag_shadow_.capture_expert_ff(
+                    static_cast<uint32_t>(l),
+                    static_cast<uint32_t>(e),
+                    p_svh1,
+                    p_suh2,
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w1_gpu.svh)),
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w2_gpu.suh)));
+            }
+        } else {
+            for (size_t e : vram_e_idx) {
+                const auto& ex = ld.exl3_experts[e];
+                HF_CUDA_CHECK(cudaMemcpy(tmp_svh1.data(), ex.w1_gpu.svh, vec_bytes, cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(tmp_suh2.data(), ex.w2_gpu.suh, vec_bytes, cudaMemcpyDeviceToHost));
+                (void)opdiag_shadow_.capture_expert_ff(
+                    static_cast<uint32_t>(l),
+                    static_cast<uint32_t>(e),
+                    tmp_svh1.data(),
+                    tmp_suh2.data(),
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w1_gpu.svh)),
+                    const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(ex.w2_gpu.suh)));
+            }
+        }
+    }
+    if (d2h.gather_ok && vram_captured > 0) {
+        std::printf(
+            "[NemoChonkMoE][OPDiag] Fast batched FF D2H shadow capture: %zu experts in %zu bulk layer syncs (vs %zu sync D2H, 0 persistent VRAM)\n",
+            vram_captured, d2h_chunks, vram_captured * size_t(2));
+    } else if (d2h.pinned_ok && vram_captured > 0) {
+        std::printf(
+            "[NemoChonkMoE][OPDiag] Async pinned FF D2H shadow capture: %zu experts in %zu layer syncs (vs %zu sync D2H, 0 persistent VRAM)\n",
+            vram_captured, d2h_chunks, vram_captured * size_t(2));
     }
     opdiag_shadow_.finalize_ff_capture();
 }
@@ -11837,10 +12518,10 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
         exl3_prefill_fused_w1w2_ = parse_bool_env("NEFON_EXL3_MOE_FUSED_W1W2", false);
         exl3_prefill_atomic_y_   = parse_bool_env("NEFON_EXL3_MOE_ATOMIC_Y", false);
         exl3_prefill_nt_         = parse_bool_env("NEFON_EXL3_MOE_PF_NT", false);
-        exl3_moe_twobucket_      = parse_bool_env("NEFON_EXL3_MOE_TWOBUCKET", false);
+        exl3_moe_twobucket_      = parse_bool_env_dual("NEFON_EXL3_MOE_TWOBUCKET", "NEFON_MOE_TWOBUCKET", false);
         exl3_moe_2b_vara_        = parse_bool_env("NEFON_EXL3_MOE_2B_VARA", false);
         exl3_moe_w2_red_10w_     = parse_bool_env("NEFON_EXL3_MOE_W2_RED_10W", false);
-        exl3_moe_w2_fused_sk_    = parse_bool_env("NEFON_EXL3_MOE_W2_FUSED_SK", false);
+        exl3_moe_w2_fused_sk_    = parse_bool_env_dual("NEFON_EXL3_MOE_W2_FUSED_SK", "NEFON_MOE_W2_FUSED_SK", false);
         exl3_moe_w2_a1_lds_      = parse_bool_env("NEFON_EXL3_MOE_W2_A1_LDS", true);
         exl3_moe_w2_xpref_       = parse_bool_env("NEFON_EXL3_MOE_W2_X_PREFETCH", false);
         exl3_moe_w2_2n_m1_       = parse_bool_env("NEFON_EXL3_W2_2N_M1", true);
@@ -11942,6 +12623,7 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
         if (mask == (uint64_t{1} << 2)) return 2;
         if (mask == (uint64_t{1} << 3)) return 3;
         if (mask != 0 && (mask & ~((uint64_t{1} << 2) | (uint64_t{1} << 3))) == 0) return 23;
+        if (mask != 0 && (mask & ~((uint64_t{1} << 25) | (uint64_t{1} << 3))) == 0) return 253;
         return 0;
     };
     const int w1_mode = pick_bits_mode(ld.exl3_w1_bits_mask);
@@ -11993,6 +12675,10 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                     nemochonk_exl3_moe_w1_fused_m1_kernel<23, NT, VARA2><<<g_w1, 256, smem_bytes, compute_stream>>>(
                         d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_early_stop);
                     break;
+                case 253:
+                    nemochonk_exl3_moe_w1_fused_m1_kernel<253, NT, true><<<g_w1, 256, smem_bytes, compute_stream>>>(
+                        d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_early_stop);
+                    break;
                 default:
                     nemochonk_exl3_moe_w1_fused_m1_kernel<0, NT, true><<<g_w1, 256, smem_bytes, compute_stream>>>(
                         d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_early_stop);
@@ -12018,6 +12704,11 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                             d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2,
                             d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y, d_early_stop);
                         break;
+                    case 253:
+                        nemochonk_exl3_moe_w2_splitk_2n_kernel<253, NT, FUSED, true><<<g_w2_2n, 128, 0, compute_stream>>>(
+                            d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2,
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y, d_early_stop);
+                        break;
                     default:
                         nemochonk_exl3_moe_w2_splitk_2n_kernel<0, NT, FUSED, true><<<g_w2_2n, 128, 0, compute_stream>>>(
                             d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2,
@@ -12039,6 +12730,11 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                         break;
                     case 23:
                         nemochonk_exl3_moe_splitk_kernel<true, 23, NT, FUSED><<<g_w2, 128, 0, compute_stream>>>(
+                            d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2,
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y, d_early_stop);
+                        break;
+                    case 253:
+                        nemochonk_exl3_moe_splitk_kernel<true, 253, NT, FUSED><<<g_w2, 128, 0, compute_stream>>>(
                             d_exl3_a1_rot_, d_topk_ids, d_experts, d_partials, FF, L, K, E, k_grid2,
                             d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, 1, K, add_to_y, d_early_stop);
                         break;
@@ -12135,6 +12831,11 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                             d_x_f32, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
                             d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_x_rot_verify);
                         break;
+                    case 253:
+                        nemochonk_exl3_moe_w1_fused_uniq1_kernel<253, NT, true, PREROT><<<g_w1_1, 256, u1_smem_bytes, compute_stream>>>(
+                            d_x_f32, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
+                            d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_x_rot_verify);
+                        break;
                     default:
                         nemochonk_exl3_moe_w1_fused_uniq1_kernel<0, NT, true, PREROT><<<g_w1_1, 256, u1_smem_bytes, compute_stream>>>(
                             d_x_f32, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
@@ -12162,6 +12863,10 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                             break;
                         case 23:
                             nemochonk_exl3_moe_w1_fused_grouped_kernel<23, MM, NT, VARA2, PREROT><<<g_w1, 256, grp_smem_bytes, compute_stream>>>(
+                                d_x_f32, pv, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_x_rot_verify);
+                            break;
+                        case 253:
+                            nemochonk_exl3_moe_w1_fused_grouped_kernel<253, MM, NT, true, PREROT><<<g_w1, 256, grp_smem_bytes, compute_stream>>>(
                                 d_x_f32, pv, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_x_rot_verify);
                             break;
                         default:
@@ -12194,6 +12899,11 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                                     d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
                                     d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
                                 break;
+                            case 253:
+                                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<253, MM, NT, FUSED, true><<<g_w2_2n, 128, w2_grp_smem, compute_stream>>>(
+                                    d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
+                                    d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                                break;
                             default:
                                 nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<0, MM, NT, FUSED, true><<<g_w2_2n, 128, w2_grp_smem, compute_stream>>>(
                                     d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
@@ -12216,6 +12926,11 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                         break;
                     case 23:
                         nemochonk_exl3_moe_w2_splitk_grouped_kernel<23, MM, NT, FUSED, VARA2><<<g_w2, 128, w2_grp_smem, compute_stream>>>(
+                            d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                        break;
+                    case 253:
+                        nemochonk_exl3_moe_w2_splitk_grouped_kernel<253, MM, NT, FUSED, true><<<g_w2, 128, w2_grp_smem, compute_stream>>>(
                             d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
                             d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
                         break;
@@ -12254,6 +12969,11 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
                                 d_partials, FF, L, total_pairs, E, k_grid2);
                             break;
+                        case 253:
+                            nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<253, NT, true><<<g_w2_1_2n, 128, 0, compute_stream>>>(
+                                d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
+                                d_partials, FF, L, total_pairs, E, k_grid2);
+                            break;
                         default:
                             nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<0, NT, true><<<g_w2_1_2n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
@@ -12274,6 +12994,11 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                             break;
                         case 23:
                             nemochonk_exl3_moe_w2_splitk_uniq1_kernel<23, NT, VARA2><<<g_w2_1_1n, 128, 0, compute_stream>>>(
+                                d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
+                                d_partials, FF, L, total_pairs, E, k_grid2);
+                            break;
+                        case 253:
+                            nemochonk_exl3_moe_w2_splitk_uniq1_kernel<253, NT, true><<<g_w2_1_1n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
                                 d_partials, FF, L, total_pairs, E, k_grid2);
                             break;

@@ -6981,7 +6981,7 @@ void dsa_idx_stream_merge_chunk_t_kernel(
 //   - Grid: (P, 1) -> reads each idx_k row ONCE across all M query rows!
 //   - ZERO global score buffer writes (eliminates 112 MiB write + 224 MiB read @ 4M!)
 //   - Exact (key > thresh_key) || (key == thresh_key && j < thresh_idx) pruning -> lossless & O(1) even on all-zero ties!
-//   - Static LDS <= 33,100 B i4 (34,124 B fp8) for <8, 128> (< 48 KiB CUDA static / < 64 KiB HIP LDS limit).
+//   - Static LDS <= 59,688 B (i4/fp8 @ M<=8) on HIP (< 64 KiB LDS) / <= 46,412 B on CUDA (< 48 KiB).
 template <int FIXED_M, int BATCH_CAP>
 __global__ __launch_bounds__(256)
 void dsa_idx_stream_decode_i4_kernel(
@@ -6997,6 +6997,19 @@ void dsa_idx_stream_decode_i4_kernel(
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 128;
     constexpr int H = 4;
+    static_assert(BATCH_CAP >= 64, "BATCH_CAP must be >= 64 for kFlushTrig = BATCH_CAP - 32");
+    constexpr size_t kEstLdsBytes =
+        static_cast<size_t>(FIXED_M) * (static_cast<size_t>(H * D) * sizeof(float) +
+                                        static_cast<size_t>(H) * sizeof(float) +
+                                        static_cast<size_t>(BATCH_CAP) * (sizeof(uint32_t) + sizeof(int32_t)) +
+                                        5ULL * sizeof(uint32_t)) +
+        static_cast<size_t>(DSA_IDX_HIST_BINS) * sizeof(uint32_t) +
+        sizeof(StreamSelectSmem) + 3ULL * sizeof(int32_t);
+#if defined(__HIP_PLATFORM_AMD__)
+    static_assert(kEstLdsBytes <= 65536ULL, "dsa_idx_stream_decode_i4_kernel exceeds 64 KiB HIP LDS");
+#else
+    static_assert(kEstLdsBytes <= 49152ULL, "dsa_idx_stream_decode_i4_kernel exceeds 48 KiB CUDA smem");
+#endif
     if (topk <= 0) return;
 
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
@@ -7232,6 +7245,20 @@ void dsa_idx_stream_decode_fp8_kernel(
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 128;
     constexpr int H = 4;
+    static_assert(BATCH_CAP >= 64, "BATCH_CAP must be >= 64 for kFlushTrig = BATCH_CAP - 32");
+    constexpr size_t kEstLdsBytes =
+        256ULL * sizeof(float) +
+        static_cast<size_t>(FIXED_M) * (static_cast<size_t>(H * D) * sizeof(float) +
+                                        static_cast<size_t>(H) * sizeof(float) +
+                                        static_cast<size_t>(BATCH_CAP) * (sizeof(uint32_t) + sizeof(int32_t)) +
+                                        5ULL * sizeof(uint32_t)) +
+        static_cast<size_t>(DSA_IDX_HIST_BINS) * sizeof(uint32_t) +
+        sizeof(StreamSelectSmem) + 3ULL * sizeof(int32_t);
+#if defined(__HIP_PLATFORM_AMD__)
+    static_assert(kEstLdsBytes <= 65536ULL, "dsa_idx_stream_decode_fp8_kernel exceeds 64 KiB HIP LDS");
+#else
+    static_assert(kEstLdsBytes <= 49152ULL, "dsa_idx_stream_decode_fp8_kernel exceeds 48 KiB CUDA smem");
+#endif
     if (topk <= 0) return;
 
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
@@ -14014,29 +14041,57 @@ void launch_dsa_idx_stream_decode_impl(
     const dim3 grid_p(static_cast<unsigned int>(P), 1u);
 
     if (idx_d == 128 && idx_h == 4 && M <= 8) {
+#if defined(__HIP_PLATFORM_AMD__)
+        // RDNA3 (64 KiB LDS/CU): P <= 64 on 96 CUs runs <= 1 CTA/CU, so raising BATCH_CAP
+        // avoids occupancy loss and cuts >131K flush_row radix storms up to 6.33x (M=7: 96->608).
         if (idx_int4) {
             switch (M) {
-                case 1: dsa_idx_stream_decode_i4_kernel<1, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 2: dsa_idx_stream_decode_i4_kernel<2,  256><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 3: dsa_idx_stream_decode_i4_kernel<3,  256><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 4: dsa_idx_stream_decode_i4_kernel<4,  256><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 5: dsa_idx_stream_decode_i4_kernel<5,  128><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 6: dsa_idx_stream_decode_i4_kernel<6,  128><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 7: dsa_idx_stream_decode_i4_kernel<7,  128><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                default: dsa_idx_stream_decode_i4_kernel<8, 128><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 1: dsa_idx_stream_decode_i4_kernel<1, 4096><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 2: dsa_idx_stream_decode_i4_kernel<2, 2048><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 3: dsa_idx_stream_decode_i4_kernel<3, 1536><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 4: dsa_idx_stream_decode_i4_kernel<4, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 5: dsa_idx_stream_decode_i4_kernel<5, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 6: dsa_idx_stream_decode_i4_kernel<6,  768><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 7: dsa_idx_stream_decode_i4_kernel<7,  640><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                default: dsa_idx_stream_decode_i4_kernel<8, 512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
             }
         } else {
             switch (M) {
-                case 1: dsa_idx_stream_decode_fp8_kernel<1, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 2: dsa_idx_stream_decode_fp8_kernel<2,  256><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 3: dsa_idx_stream_decode_fp8_kernel<3,  256><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 4: dsa_idx_stream_decode_fp8_kernel<4,  256><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 5: dsa_idx_stream_decode_fp8_kernel<5,  128><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 6: dsa_idx_stream_decode_fp8_kernel<6,  128><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 7: dsa_idx_stream_decode_fp8_kernel<7,  128><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                default: dsa_idx_stream_decode_fp8_kernel<8, 128><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 1: dsa_idx_stream_decode_fp8_kernel<1, 4096><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 2: dsa_idx_stream_decode_fp8_kernel<2, 2048><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 3: dsa_idx_stream_decode_fp8_kernel<3, 1536><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 4: dsa_idx_stream_decode_fp8_kernel<4, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 5: dsa_idx_stream_decode_fp8_kernel<5, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 6: dsa_idx_stream_decode_fp8_kernel<6,  768><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 7: dsa_idx_stream_decode_fp8_kernel<7,  640><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                default: dsa_idx_stream_decode_fp8_kernel<8, 512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
             }
         }
+#else
+        if (idx_int4) {
+            switch (M) {
+                case 1: dsa_idx_stream_decode_i4_kernel<1, 4096><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 2: dsa_idx_stream_decode_i4_kernel<2, 2048><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 3: dsa_idx_stream_decode_i4_kernel<3, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 4: dsa_idx_stream_decode_i4_kernel<4,  768><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 5: dsa_idx_stream_decode_i4_kernel<5,  512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 6: dsa_idx_stream_decode_i4_kernel<6,  512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 7: dsa_idx_stream_decode_i4_kernel<7,  384><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                default: dsa_idx_stream_decode_i4_kernel<8, 320><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+            }
+        } else {
+            switch (M) {
+                case 1: dsa_idx_stream_decode_fp8_kernel<1, 4096><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 2: dsa_idx_stream_decode_fp8_kernel<2, 2048><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 3: dsa_idx_stream_decode_fp8_kernel<3, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 4: dsa_idx_stream_decode_fp8_kernel<4,  768><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 5: dsa_idx_stream_decode_fp8_kernel<5,  512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 6: dsa_idx_stream_decode_fp8_kernel<6,  512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 7: dsa_idx_stream_decode_fp8_kernel<7,  384><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                default: dsa_idx_stream_decode_fp8_kernel<8, 320><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+            }
+        }
+#endif
     } else {
         dsa_idx_stream_decode_general_kernel<<<grid_p, 256, 0, stream>>>(
             iq, iw_scaled, idx_k_cache_bytes, all_k, all_j,
@@ -14069,6 +14124,28 @@ void dsa_idx_stream_copy_run_kernel(
         dst_idx[off + i]  = src_idx[off + i];
     }
     if (tid == 0) dst_cnt[m] = cnt;
+}
+
+// Host-side pointer residency check (0% GPU: queries driver pointer map only).
+inline bool is_ptr_host_memory(const void* ptr) noexcept {
+    if (!ptr) return false;
+#if defined(__HIP_PLATFORM_AMD__)
+    hipPointerAttribute_t attr{};
+    const hipError_t err = hipPointerGetAttributes(&attr, ptr);
+    if (err != hipSuccess) {
+        (void)hipGetLastError();
+        return false;
+    }
+    return attr.type == hipMemoryTypeHost;
+#else
+    cudaPointerAttributes attr{};
+    const cudaError_t err = cudaPointerGetAttributes(&attr, ptr);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return attr.type == cudaMemoryTypeHost;
+#endif
 }
 
 template <typename ScoreT>
@@ -14142,11 +14219,16 @@ void launch_dsa_idx_score_topk_stream_impl(
         const char* s = hf::env::get("NEFON_DSA_IDX_PRENORM_Q");
         return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
     }();
-    // R13-1: Opt-in wide Key-Outer (S_sb = 4096, B_K = 16384) StreamIndex prefill loop.
-    // Default OFF (0) for zero regression until live-verified.
-    static const bool use_key_outer = []() {
+    // R13-1 / R14-3: Opt-in wide Key-Outer StreamIndex prefill loop.
+    //   0/unset: OFF
+    //   1:       ON only when idx_k is in host memory OR total_pos >= 262144 (never slows VRAM <= 131K!)
+    //   2:       Force ON for testing (even on VRAM <= 131K)
+    static const int key_outer_mode = []() {
         const char* s = hf::env::get("NEFON_DSA_KEY_OUTER");
-        return s && s[0] && !(s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F');
+        if (!s || !s[0] || s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F') {
+            return 0;
+        }
+        return (s[0] == '2') ? 2 : 1;
     }();
     static const bool sync_each_chunk = []() {
         const char* s = hf::env::get("NEFON_DSA_IDX_SYNC_EACH_CHUNK");
@@ -14157,7 +14239,9 @@ void launch_dsa_idx_score_topk_stream_impl(
     constexpr int B_K = kStreamIndexKeyBlock;
     constexpr int kKeyOuterSsb = 4096;
     constexpr int kKeyOuterBK  = 16384;
+    constexpr int kKeyOuterFloorBK = 4096;
     static_assert(kKeyOuterBK % kKeyOuterSsb == 0, "kKeyOuterBK must be a multiple of kKeyOuterSsb");
+    static_assert(kKeyOuterFloorBK % kKeyOuterSsb == 0, "kKeyOuterFloorBK must be a multiple of kKeyOuterSsb");
 
     auto score_and_select_chunk = [&](const float* iq_q, const float* iw_q,
                                       int32_t* out_idx_q, int32_t* out_cnt_q,
@@ -14250,40 +14334,118 @@ void launch_dsa_idx_score_topk_stream_impl(
             nullptr, nullptr, k_start, k_end, d_row_lens_q);
     };
 
-    // R13-1: Opt-in Key-Outer prefill loop (0 extra VRAM; carves running group pairs from
-    // the unused tail of d_scores_scratch beyond the M_Q x B_K=16384 score tile).
-    if (use_key_outer && M >= 128 && (past_len + M) > kKeyOuterBK &&
+    // R13-1 / R14-3: Opt-in Key-Outer prefill loop (0 extra VRAM).
+    // Uses idle DsaFastScratch slices (stream_run_*[1] = 1 MiB, split_o = 2 MiB, split_m = 8 KiB)
+    // plus the tail of d_scores_scratch and sizes B_K dynamically so M <= 512 completes in a
+    // single idx_k sweep (eliminates the old M_group=320 -> 320+192 double sweep!).
+    const int total_pos_ko = past_len + M;
+    const bool ko_eligible = (key_outer_mode == 2) ||
+        (key_outer_mode == 1 && (total_pos_ko >= 262144 || is_ptr_host_memory(idx_k_cache_bytes)));
+    if (ko_eligible && M >= 128 && total_pos_ko > kKeyOuterBK &&
         topk > 0 && topk <= DSA_STREAM_MAX_K_PUBLIC && d_row_lens == nullptr) {
         auto align256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
-        const size_t score_tile_bytes = align256(static_cast<size_t>(M_Q) * static_cast<size_t>(kKeyOuterBK) * sizeof(ScoreT));
-        const size_t per_row_bytes = static_cast<size_t>(topk) * (sizeof(uint32_t) + sizeof(int32_t)) + sizeof(int32_t);
         DsaFastScratch* fast_sc_ko = get_dsa_fast_scratch(stream);
-        if (fast_sc_ko != nullptr && fast_sc_ko->stream_run_keys[0] != nullptr &&
-            scores_buf_bytes > score_tile_bytes + 512ULL) {
-            const size_t avail = scores_buf_bytes - score_tile_bytes - 512ULL;
-            const int max_tiles = static_cast<int>(avail / (static_cast<size_t>(M_Q) * per_row_bytes));
+        if (fast_sc_ko != nullptr && fast_sc_ko->stream_run_keys[0] != nullptr) {
+            const size_t tile_k_bytes  = align256(static_cast<size_t>(M_Q) * static_cast<size_t>(topk) * sizeof(uint32_t));
+            const size_t tile_i_bytes  = align256(static_cast<size_t>(M_Q) * static_cast<size_t>(topk) * sizeof(int32_t));
+            const size_t tile_kj_bytes = tile_k_bytes + tile_i_bytes;
+            const size_t kSplitOBytes  = static_cast<size_t>(DSA_FAST_MAX_SPLITS) * static_cast<size_t>(DSA_FAST_MAX_HEADS) * 256ULL * sizeof(float);
+            const size_t kSplitMBytes  = static_cast<size_t>(DSA_FAST_MAX_SPLITS) * static_cast<size_t>(DSA_FAST_MAX_HEADS) * sizeof(float);
+            const int t_run1 = (fast_sc_ko->stream_run_keys[1] != nullptr && fast_sc_ko->stream_run_idx[1] != nullptr) ? 1 : 0;
+            const int t_split_o = (fast_sc_ko->split_o != nullptr && tile_kj_bytes > 0)
+                ? static_cast<int>(kSplitOBytes / tile_kj_bytes) : 0;
+            const int extra_tiles = t_run1 + t_split_o;
             const int need_tiles = (M + M_Q - 1) / M_Q;
-            const int g_tiles = std::min(max_tiles, need_tiles);
-            if (g_tiles >= 2) {
+
+            auto compute_bk_for_tiles = [&](int gt, bool& use_split_m_rc, size_t& out_tail_bytes) -> int {
+                const int mg = gt * M_Q;
+                const int tail_tiles = std::max(0, gt - extra_tiles);
+                use_split_m_rc = (fast_sc_ko->split_m != nullptr) &&
+                                 (static_cast<size_t>(mg) * sizeof(int32_t) <= kSplitMBytes);
+                const size_t rc_bytes = use_split_m_rc ? 0ULL : align256(static_cast<size_t>(mg) * sizeof(int32_t));
+                out_tail_bytes = static_cast<size_t>(tail_tiles) * tile_kj_bytes + rc_bytes;
+                if (out_tail_bytes >= scores_buf_bytes) return 0;
+                const size_t score_avail = (scores_buf_bytes - out_tail_bytes) & ~255ULL;
+                const size_t raw_bk = score_avail / (static_cast<size_t>(M_Q) * sizeof(ScoreT));
+                size_t bk = (raw_bk >= static_cast<size_t>(kKeyOuterSsb))
+                    ? (raw_bk & ~static_cast<size_t>(kKeyOuterSsb - 1))
+                    : (raw_bk & ~static_cast<size_t>(127));
+                bk = std::min<size_t>(bk, static_cast<size_t>(B_K));
+                return static_cast<int>(bk);
+            };
+
+            int g_tiles = 0;
+            int ko_bk = 0;
+            bool use_split_m_rc = false;
+            size_t tail_bytes = 0;
+
+            // Priority 1: for M <= 512, keep single sweep (M_group >= M) down to kKeyOuterFloorBK.
+            if (need_tiles >= 2 && need_tiles <= 8) {
+                const int bk = compute_bk_for_tiles(need_tiles, use_split_m_rc, tail_bytes);
+                if (bk >= kKeyOuterFloorBK) {
+                    g_tiles = need_tiles;
+                    ko_bk = bk;
+                }
+            }
+            // Priority 2: largest group keeping B_K >= kKeyOuterBK (16384), then floor 4096.
+            if (g_tiles < 2) {
+                for (int min_bk : {kKeyOuterBK, kKeyOuterFloorBK}) {
+                    for (int gt = need_tiles; gt >= 2; --gt) {
+                        bool sm_rc = false;
+                        size_t tb = 0;
+                        const int bk = compute_bk_for_tiles(gt, sm_rc, tb);
+                        if (bk >= min_bk) {
+                            g_tiles = gt;
+                            ko_bk = bk;
+                            use_split_m_rc = sm_rc;
+                            tail_bytes = tb;
+                            break;
+                        }
+                    }
+                    if (g_tiles >= 2) break;
+                }
+            }
+
+            if (g_tiles >= 2 && ko_bk >= kKeyOuterFloorBK) {
                 const int M_group = g_tiles * M_Q;
-                uint8_t* tail_base = reinterpret_cast<uint8_t*>(d_scores_scratch) + score_tile_bytes;
-                const size_t sz_rk = align256(static_cast<size_t>(M_group) * static_cast<size_t>(topk) * sizeof(uint32_t));
-                const size_t sz_ri = align256(static_cast<size_t>(M_group) * static_cast<size_t>(topk) * sizeof(int32_t));
-                uint32_t* grp_rk = reinterpret_cast<uint32_t*>(tail_base);
-                int32_t*  grp_ri = reinterpret_cast<int32_t*>(tail_base + sz_rk);
-                int32_t*  grp_rc = reinterpret_cast<int32_t*>(tail_base + sz_rk + sz_ri);
+                const size_t tail_off = (scores_buf_bytes - tail_bytes) & ~255ULL;
+                const int tail_tiles = std::max(0, g_tiles - extra_tiles);
+                uint8_t* tail_base = reinterpret_cast<uint8_t*>(d_scores_scratch) + tail_off;
+                uint8_t* split_o_base = reinterpret_cast<uint8_t*>(fast_sc_ko->split_o);
+                int32_t* grp_rc = use_split_m_rc
+                    ? reinterpret_cast<int32_t*>(fast_sc_ko->split_m)
+                    : reinterpret_cast<int32_t*>(tail_base + static_cast<size_t>(tail_tiles) * tile_kj_bytes);
+
+                auto tile_k_ptr = [&](int tile_idx) -> uint32_t* {
+                    if (tile_idx < t_run1) return fast_sc_ko->stream_run_keys[1];
+                    const int s_idx = tile_idx - t_run1;
+                    if (s_idx < t_split_o) {
+                        return reinterpret_cast<uint32_t*>(split_o_base + static_cast<size_t>(s_idx) * tile_kj_bytes);
+                    }
+                    const int d_idx = s_idx - t_split_o;
+                    return reinterpret_cast<uint32_t*>(tail_base + static_cast<size_t>(d_idx) * tile_kj_bytes);
+                };
+                auto tile_i_ptr = [&](int tile_idx) -> int32_t* {
+                    if (tile_idx < t_run1) return fast_sc_ko->stream_run_idx[1];
+                    const int s_idx = tile_idx - t_run1;
+                    if (s_idx < t_split_o) {
+                        return reinterpret_cast<int32_t*>(split_o_base + static_cast<size_t>(s_idx) * tile_kj_bytes + tile_k_bytes);
+                    }
+                    const int d_idx = s_idx - t_split_o;
+                    return reinterpret_cast<int32_t*>(tail_base + static_cast<size_t>(d_idx) * tile_kj_bytes + tile_k_bytes);
+                };
 
                 for (int g_off = 0; g_off < M; g_off += M_group) {
                     const int g_end = std::min(g_off + M_group, M);
                     const int max_seq_g = past_len + g_end;
                     int chunk_idx = 0;
-                    for (int k_start = 0; k_start < max_seq_g; k_start += kKeyOuterBK, ++chunk_idx) {
+                    for (int k_start = 0; k_start < max_seq_g; k_start += ko_bk, ++chunk_idx) {
 #if defined(__HIP_PLATFORM_AMD__)
                         if (sync_each_chunk && chunk_idx > 0) {
                             maybe_sync_dsa_idx_amd(stream, M_Q, kBf16Out ? "launch_dsa_idx_score_topk_stream_bf16_ko" : "launch_dsa_idx_score_topk_stream_ko");
                         }
 #endif
-                        const int k_end_g = std::min(k_start + kKeyOuterBK, max_seq_g);
+                        const int k_end_g = std::min(k_start + ko_bk, max_seq_g);
                         for (int off = g_off; off < g_end; off += M_Q) {
                             const int sm = std::min(M_Q, g_end - off);
                             const int past_q = past_len + off;
@@ -14312,8 +14474,9 @@ void launch_dsa_idx_score_topk_stream_impl(
                                                    past_q, sm, k_start, k_end, fast_sc_ko, nullptr);
 
                             const int local_row = off - g_off;
-                            uint32_t* gr_k = grp_rk + static_cast<size_t>(local_row) * static_cast<size_t>(topk);
-                            int32_t*  gr_i = grp_ri + static_cast<size_t>(local_row) * static_cast<size_t>(topk);
+                            const int tile_idx  = local_row / M_Q;
+                            uint32_t* gr_k = tile_k_ptr(tile_idx);
+                            int32_t*  gr_i = tile_i_ptr(tile_idx);
                             int32_t*  gr_c = grp_rc + local_row;
 
                             if (is_first) {

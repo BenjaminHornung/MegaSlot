@@ -2792,6 +2792,22 @@ void exl3_splitk_reduce_wht128_svh_kernel(
 //     APPLY_WHT_SVH=true,  APPLY_SVH=false: mode=1-H128 — folds ONLY orthogonal H_128 into FP16 w_eff;
 //                                           svh is applied post-GEMM (zero WHT epilogue, zero FP16 svh overflow!).
 //     APPLY_WHT_SVH=false, APPLY_SVH=false: exact raw FP16 trellis weights (mode 3; FP32 WHT-128_out + svh post-GEMM).
+//
+// Bank-conflict-free packed half2 LDS swizzle for s_B_H2[32][128] (16 KiB exact):
+//   - Logical element s_B_H2[k2][r] stores half2{W[r, 2*k2], W[r, 2*k2+1]} as uint32_t.
+//   - Swizzled row index swaps r bits 2 and 4 (mapping group_id[2] to bank[4] while keeping
+//     bits [1:0] untouched for 16B-aligned uint4 WHT reads/writes) and XORs bits [4:2] with
+//     (k2 & 3) ^ (k2 >> 2).
+//   - Verified bijective over 32x128 with exact 1-way (0 bank conflicts) across ALL 3 phases:
+//       P1 dequant uint32 stores : 1-way (was 1-way)
+//       P2/3 WHT-128 uint4 r/w   : 1-way, 16B-aligned (was 16-way scalar u16!)
+//       P4 coalesced store loads : 1-way (was 4-way)
+//   - LDS footprint: 32 * 128 * 4 = 16,384 B (down from 18,432 B -> 4 CTAs/CU on gfx1100!).
+__device__ __forceinline__ int exl3_dq_wht_swz(int k2, int r) {
+    const int r_p = r ^ (((r ^ (r >> 2)) & 4) * 5); // swap bit 2 (4) and bit 4 (16)
+    return r_p ^ (((k2 & 3) ^ (k2 >> 2)) << 2);
+}
+
 template <int K_BITS, bool APPLY_WHT_SVH, bool APPLY_SVH = APPLY_WHT_SVH>
 __global__ __launch_bounds__(256)
 void exl3_dequant_wht_svh_f16_kernel(
@@ -2803,7 +2819,7 @@ void exl3_dequant_wht_svh_f16_kernel(
 ) {
     constexpr int BN = 128;
     constexpr int BK = 64;
-    constexpr int STRIDE_K = BK + 8;
+    constexpr int BK2 = BK >> 1; // 32 half2 pairs along K
     constexpr int TILE_U32 = exl3_tile_u32(K_BITS);
 
     const int bn_loc = blockIdx.x * BN;
@@ -2818,7 +2834,7 @@ void exl3_dequant_wht_svh_f16_kernel(
     const int group_id = lane_id >> 2;
     const int tid_in_g = lane_id & 3;
 
-    __shared__ half s_B[BN][STRIDE_K];
+    __shared__ alignas(16) uint32_t s_B_H2[BK2][BN];
 
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
     const int n_tiles_total = full_N >> 4;
@@ -2828,8 +2844,6 @@ void exl3_dequant_wht_svh_f16_kernel(
 
     const int n_loc0 = group_id;
     const int n_loc1 = group_id + 8;
-    const int k_loc0 = tid_in_g * 2;
-    const int k_loc1 = k_loc0 + 8;
     const int nt_loc = warp_id;
     const int bn0 = nt_loc * 16 + n_loc0;
     const int bn1 = nt_loc * 16 + n_loc1;
@@ -2848,12 +2862,12 @@ void exl3_dequant_wht_svh_f16_kernel(
         for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
             uint32_t a0, a1, a2, a3;
             dq8_mul1_4bit_reg_mma_a(bws[kt_loc], lane_id, a0, a1, a2, a3);
-            const int bk0 = kt_loc * 16 + k_loc0;
-            const int bk1 = kt_loc * 16 + k_loc1;
-            *reinterpret_cast<uint32_t*>(&s_B[bn0][bk0]) = a0;
-            *reinterpret_cast<uint32_t*>(&s_B[bn1][bk0]) = a1;
-            *reinterpret_cast<uint32_t*>(&s_B[bn0][bk1]) = a2;
-            *reinterpret_cast<uint32_t*>(&s_B[bn1][bk1]) = a3;
+            const int k2_0 = kt_loc * 8 + tid_in_g;
+            const int k2_1 = k2_0 + 4;
+            s_B_H2[k2_0][exl3_dq_wht_swz(k2_0, bn0)] = a0;
+            s_B_H2[k2_0][exl3_dq_wht_swz(k2_0, bn1)] = a1;
+            s_B_H2[k2_1][exl3_dq_wht_swz(k2_1, bn0)] = a2;
+            s_B_H2[k2_1][exl3_dq_wht_swz(k2_1, bn1)] = a3;
         }
     } else if constexpr (K_BITS == 5) {
         uint32_t lo0[4], hi0[4], lo1[4], hi1[4];
@@ -2869,12 +2883,12 @@ void exl3_dequant_wht_svh_f16_kernel(
         for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
             uint32_t a0, a1, a2, a3;
             dq8_mul1_5bit_from_regs(lo0[kt_loc], hi0[kt_loc], lo1[kt_loc], hi1[kt_loc], m5, a0, a1, a2, a3);
-            const int bk0 = kt_loc * 16 + k_loc0;
-            const int bk1 = kt_loc * 16 + k_loc1;
-            *reinterpret_cast<uint32_t*>(&s_B[bn0][bk0]) = a0;
-            *reinterpret_cast<uint32_t*>(&s_B[bn1][bk0]) = a1;
-            *reinterpret_cast<uint32_t*>(&s_B[bn0][bk1]) = a2;
-            *reinterpret_cast<uint32_t*>(&s_B[bn1][bk1]) = a3;
+            const int k2_0 = kt_loc * 8 + tid_in_g;
+            const int k2_1 = k2_0 + 4;
+            s_B_H2[k2_0][exl3_dq_wht_swz(k2_0, bn0)] = a0;
+            s_B_H2[k2_0][exl3_dq_wht_swz(k2_0, bn1)] = a1;
+            s_B_H2[k2_1][exl3_dq_wht_swz(k2_1, bn0)] = a2;
+            s_B_H2[k2_1][exl3_dq_wht_swz(k2_1, bn1)] = a3;
         }
     } else if constexpr (K_BITS == 6) {
         uint32_t c0[4], c1[4], c2[4];
@@ -2889,12 +2903,12 @@ void exl3_dequant_wht_svh_f16_kernel(
         for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
             uint32_t a0, a1, a2, a3;
             dq8_mul1_6bit_from_regs(c0[kt_loc], c1[kt_loc], c2[kt_loc], m6, a0, a1, a2, a3);
-            const int bk0 = kt_loc * 16 + k_loc0;
-            const int bk1 = kt_loc * 16 + k_loc1;
-            *reinterpret_cast<uint32_t*>(&s_B[bn0][bk0]) = a0;
-            *reinterpret_cast<uint32_t*>(&s_B[bn1][bk0]) = a1;
-            *reinterpret_cast<uint32_t*>(&s_B[bn0][bk1]) = a2;
-            *reinterpret_cast<uint32_t*>(&s_B[bn1][bk1]) = a3;
+            const int k2_0 = kt_loc * 8 + tid_in_g;
+            const int k2_1 = k2_0 + 4;
+            s_B_H2[k2_0][exl3_dq_wht_swz(k2_0, bn0)] = a0;
+            s_B_H2[k2_0][exl3_dq_wht_swz(k2_0, bn1)] = a1;
+            s_B_H2[k2_1][exl3_dq_wht_swz(k2_1, bn0)] = a2;
+            s_B_H2[k2_1][exl3_dq_wht_swz(k2_1, bn1)] = a3;
         }
     } else if constexpr (K_BITS == 8) {
         uint2 v8[4];
@@ -2920,29 +2934,30 @@ void exl3_dequant_wht_svh_f16_kernel(
             const half2 f01 = decode_mul1_2_u16(w2, w3);
             const half2 f10 = decode_mul1_2_u16(w4, w5);
             const half2 f11 = decode_mul1_2_u16(w6, w7);
-            const int bk0 = kt_loc * 16 + k_loc0;
-            const int bk1 = kt_loc * 16 + k_loc1;
-            *reinterpret_cast<uint32_t*>(&s_B[bn0][bk0]) = *reinterpret_cast<const uint32_t*>(&f00);
-            *reinterpret_cast<uint32_t*>(&s_B[bn1][bk0]) = *reinterpret_cast<const uint32_t*>(&f10);
-            *reinterpret_cast<uint32_t*>(&s_B[bn0][bk1]) = *reinterpret_cast<const uint32_t*>(&f01);
-            *reinterpret_cast<uint32_t*>(&s_B[bn1][bk1]) = *reinterpret_cast<const uint32_t*>(&f11);
+            const int k2_0 = kt_loc * 8 + tid_in_g;
+            const int k2_1 = k2_0 + 4;
+            s_B_H2[k2_0][exl3_dq_wht_swz(k2_0, bn0)] = *reinterpret_cast<const uint32_t*>(&f00);
+            s_B_H2[k2_0][exl3_dq_wht_swz(k2_0, bn1)] = *reinterpret_cast<const uint32_t*>(&f10);
+            s_B_H2[k2_1][exl3_dq_wht_swz(k2_1, bn0)] = *reinterpret_cast<const uint32_t*>(&f01);
+            s_B_H2[k2_1][exl3_dq_wht_swz(k2_1, bn1)] = *reinterpret_cast<const uint32_t*>(&f11);
         }
     } else {
         #pragma unroll
         for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
             uint32_t a0, a1, a2, a3;
             dq8_mul1_bits_mma_a<K_BITS>(tp + static_cast<size_t>(kt_loc) * kt_stride_u32, lane_id, m5, m6, a0, a1, a2, a3);
-            const int bk0 = kt_loc * 16 + k_loc0;
-            const int bk1 = kt_loc * 16 + k_loc1;
-            *reinterpret_cast<uint32_t*>(&s_B[bn0][bk0]) = a0;
-            *reinterpret_cast<uint32_t*>(&s_B[bn1][bk0]) = a1;
-            *reinterpret_cast<uint32_t*>(&s_B[bn0][bk1]) = a2;
-            *reinterpret_cast<uint32_t*>(&s_B[bn1][bk1]) = a3;
+            const int k2_0 = kt_loc * 8 + tid_in_g;
+            const int k2_1 = k2_0 + 4;
+            s_B_H2[k2_0][exl3_dq_wht_swz(k2_0, bn0)] = a0;
+            s_B_H2[k2_0][exl3_dq_wht_swz(k2_0, bn1)] = a1;
+            s_B_H2[k2_1][exl3_dq_wht_swz(k2_1, bn0)] = a2;
+            s_B_H2[k2_1][exl3_dq_wht_swz(k2_1, bn1)] = a3;
         }
     }
     if constexpr (APPLY_WHT_SVH) {
         __syncthreads();
-        // Apply WHT-128 along N (128 rows) [+ optional svh scaling] for all 64 K-columns (8 cols per warp)
+        // Apply WHT-128 along N (128 rows) [+ optional svh scaling] for all 64 K-columns
+        // (4 half2 column-pairs = 8 cols per warp) using 0-way conflict 16B-aligned uint4 LDS ops.
         const int row4 = lane_id << 2;
         float sv0 = 1.0f, sv1 = 1.0f, sv2 = 1.0f, sv3 = 1.0f;
         if constexpr (APPLY_SVH) {
@@ -2954,32 +2969,49 @@ void exl3_dequant_wht_svh_f16_kernel(
         }
 
         #pragma unroll
-        for (int cc = 0; cc < 8; ++cc) {
-            const int col = warp_id * 8 + cc;
-            float v0 = __half2float(s_B[row4 + 0][col]);
-            float v1 = __half2float(s_B[row4 + 1][col]);
-            float v2 = __half2float(s_B[row4 + 2][col]);
-            float v3 = __half2float(s_B[row4 + 3][col]);
-            wht128_warp_f32(v0, v1, v2, v3, lane_id);
+        for (int kk = 0; kk < 4; ++kk) {
+            const int k2 = warp_id * 4 + kk;
+            const int s_row = exl3_dq_wht_swz(k2, row4);
+            const uint4 v = *reinterpret_cast<const uint4*>(&s_B_H2[k2][s_row]);
+            const half2 h0 = *reinterpret_cast<const half2*>(&v.x);
+            const half2 h1 = *reinterpret_cast<const half2*>(&v.y);
+            const half2 h2 = *reinterpret_cast<const half2*>(&v.z);
+            const half2 h3 = *reinterpret_cast<const half2*>(&v.w);
+            float e0 = __low2float(h0),  e1 = __low2float(h1),  e2 = __low2float(h2),  e3 = __low2float(h3);
+            float o0 = __high2float(h0), o1 = __high2float(h1), o2 = __high2float(h2), o3 = __high2float(h3);
+            wht128_warp_f32(e0, e1, e2, e3, lane_id);
+            wht128_warp_f32(o0, o1, o2, o3, lane_id);
             if constexpr (APPLY_SVH) {
-                v0 *= sv0; v1 *= sv1; v2 *= sv2; v3 *= sv3;
+                e0 *= sv0; e1 *= sv1; e2 *= sv2; e3 *= sv3;
+                o0 *= sv0; o1 *= sv1; o2 *= sv2; o3 *= sv3;
             }
-            s_B[row4 + 0][col] = __float2half(v0);
-            s_B[row4 + 1][col] = __float2half(v1);
-            s_B[row4 + 2][col] = __float2half(v2);
-            s_B[row4 + 3][col] = __float2half(v3);
+            const half2 p0 = __floats2half2_rn(e0, o0);
+            const half2 p1 = __floats2half2_rn(e1, o1);
+            const half2 p2 = __floats2half2_rn(e2, o2);
+            const half2 p3 = __floats2half2_rn(e3, o3);
+            uint4 out_v;
+            out_v.x = *reinterpret_cast<const uint32_t*>(&p0);
+            out_v.y = *reinterpret_cast<const uint32_t*>(&p1);
+            out_v.z = *reinterpret_cast<const uint32_t*>(&p2);
+            out_v.w = *reinterpret_cast<const uint32_t*>(&p3);
+            *reinterpret_cast<uint4*>(&s_B_H2[k2][s_row]) = out_v;
         }
     }
     __syncthreads();
 
-    // Coalesced uint4 store to w_eff[bn_loc..bn_loc+127, bk..bk+63]
-    const int c_w = (tid & 7) << 3;
+    // Coalesced uint4 store to w_eff[bn_loc..bn_loc+127, bk..bk+63] with 1-way LDS gather.
+    const int k2_w = (tid & 7) << 2;
+    const int c_w = k2_w << 1;
     const int r_base = tid >> 3;
     #pragma unroll
     for (int rr = 0; rr < 4; ++rr) {
         const int r = r_base + rr * 32;
-        *reinterpret_cast<uint4*>(w_eff + static_cast<size_t>(bn_loc + r) * K + bk + c_w) =
-            *reinterpret_cast<const uint4*>(&s_B[r][c_w]);
+        uint4 out;
+        out.x = s_B_H2[k2_w + 0][exl3_dq_wht_swz(k2_w + 0, r)];
+        out.y = s_B_H2[k2_w + 1][exl3_dq_wht_swz(k2_w + 1, r)];
+        out.z = s_B_H2[k2_w + 2][exl3_dq_wht_swz(k2_w + 2, r)];
+        out.w = s_B_H2[k2_w + 3][exl3_dq_wht_swz(k2_w + 3, r)];
+        *reinterpret_cast<uint4*>(w_eff + static_cast<size_t>(bn_loc + r) * K + bk + c_w) = out;
     }
 }
 

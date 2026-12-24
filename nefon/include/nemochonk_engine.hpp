@@ -446,6 +446,8 @@ public:
     bool gdp_decode_fused_enabled() const noexcept { return gdp_decode_fused_; }
     bool dsa_idx_bf16_fused_enabled() const noexcept { return dsa_idx_bf16_fused_; }
     bool dsa_kv_cross_prefetch_enabled() const noexcept { return dsa_kv_cross_prefetch_; }
+    bool prefill_chunk_graph_enabled() const noexcept { return prefill_chunk_graph_enabled_; }
+    uint64_t prefill_chunk_graph_launches() const noexcept { return prefill_chunk_graph_launches_; }
     uint64_t dsa_prefill_flushes() const noexcept { return dsa_prefill_flushes_; }
     bool moe_shexp_parallel_dag_enabled() const noexcept { return moe_shexp_parallel_dag_; }
     int gdp_cder_mode() const noexcept { return gdp_cder_mode_; }
@@ -669,6 +671,22 @@ private:
         uint64_t last_use = 0;
     };
     static constexpr int VERIFY_GRAPH_CACHE_SLOTS = 8;
+
+    struct PrefillChunkGraphEntry {
+        cudaGraphExec_t exec = nullptr;
+        int start_block = -1;
+        int end_block = -1;        // exclusive
+        int batch_m = 0;           // M (forward_chunk) or M_wide (forward_prefill_superbatch)
+        bool is_superbatch = false;
+        int gdp_ring_slot = -1;    // covers host-side slot offset (e.g. gdp_wy_wmma_c16_)
+        int active_lora_idx = 0;   // active_runtime_lora_idx_
+        int lora_variant = 0;      // current_lora_graph_variant()
+        bool lora_batch_active = false;
+        bool has_lora_think_ptr = false;
+        uint32_t mb_lora_mask = 0; // per-microbatch active bitmask in superbatch mode
+        uint64_t last_use = 0;
+    };
+    static constexpr int PREFILL_CHUNK_GRAPH_CACHE_SLOTS = 32;
 
     void init_impl(const std::string& model_dir, const NemoChonkInitOptions& opt, bool allow_mslot);
     MatrixWeight upload_matrix(const std::string& name, int rows, int cols, bool quantize_fp8);
@@ -1012,6 +1030,11 @@ private:
     void destroy_m1_dsa_graphs();
     void destroy_mtp_graphs();
     void destroy_verify_graphs();
+    void destroy_prefill_chunk_graphs();
+    bool prefill_chunk_graph_segment_ok(int start_b, int end_b, int batch_m, int past_len) const noexcept;
+    uint32_t compute_superbatch_lora_mask(int M_wide, int S) const noexcept;
+    void run_prefill_gdp_segment_graphed(
+        int start_b, int end_b, int batch_m, int S, int past_len, bool is_superbatch);
     void check_cancelled(const std::function<bool()>& cancel_check);
 
     void prof_reset_totals() noexcept;
@@ -1347,6 +1370,8 @@ private:
     bool kv_eden_unbiased_ = false;
     bool dsa_kv_is_host_ = false;
     bool dsa_idx_is_host_ = false;
+    bool dsa_prefill_nosync_ = false;
+    bool prefill_chunk_graph_enabled_ = false;
     int dsa_host_stage_opt_ = 1; // 0=legacy full-prefix, 1=unique top-K stage, 2=direct zero-copy sparse
     bool idx_int4_ = false;
     bool has_per_head_alpha_ = false;
@@ -1615,6 +1640,9 @@ private:
     VerifyGraphEntry verify_graph_cache_[MAX_SPEC_K + 2][VERIFY_GRAPH_CACHE_SLOTS] = {};
     uint64_t verify_graph_clock_ = 0;
     uint64_t verify_graph_launches_ = 0;
+    PrefillChunkGraphEntry prefill_chunk_graph_cache_[PREFILL_CHUNK_GRAPH_CACHE_SLOTS] = {};
+    uint64_t prefill_chunk_graph_clock_ = 0;
+    uint64_t prefill_chunk_graph_launches_ = 0;
     int32_t greedy_banned_tok_ = -1;
     int32_t greedy_banned_tok2_ = -1;
     bool has_greedy_ban() const noexcept { return greedy_banned_tok_ >= 0 || greedy_banned_tok2_ >= 0; }
