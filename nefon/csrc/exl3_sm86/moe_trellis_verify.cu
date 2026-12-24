@@ -1876,9 +1876,23 @@ void launch_exl3_linear_f32(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
-void launch_exl3_linear_prerotated(
+void launch_exl3_linear_prefill_budget(
+    const half* x,
+    void* scratch,
+    size_t explicit_scratch_bytes,
+    const Exl3Linear& w,
+    float* y_f32,
+    half* y_f16,
+    int M,
+    cudaStream_t stream,
+    bool input_prerotated,
+    int y_row_stride
+);
+
+static void launch_exl3_linear_prerotated_budget(
     const half* x_rot,
     void* scratch,
+    size_t explicit_scratch_bytes,
     const Exl3Linear& w,
     float* y_f32,
     half* y_f16,
@@ -1886,13 +1900,18 @@ void launch_exl3_linear_prerotated(
     cudaStream_t stream,
     int nt_override,
     int y_row_stride,
-    const int32_t* d_early_stop
+    const int32_t* d_early_stop = nullptr
 ) {
     if (M > 8) {
-        launch_exl3_linear_prefill(x_rot, scratch, w, y_f32, y_f16, M, stream, true, y_row_stride);
+        launch_exl3_linear_prefill_budget(
+            x_rot, scratch, explicit_scratch_bytes, w, y_f32, y_f16, M, stream, true, y_row_stride);
         return;
     }
-    ScratchBumpAllocator sb(scratch, 32ULL << 20);
+    // R11-6 P1-2: clamp ScratchBumpAllocator when an explicit budget is passed.
+    const size_t sb_cap = (explicit_scratch_bytes > 0)
+        ? std::min<size_t>(explicit_scratch_bytes, 32ULL << 20)
+        : (32ULL << 20);
+    ScratchBumpAllocator sb(scratch, sb_cap);
     float* partials = (w.out_features <= 24576)
         ? sb.alloc_typed<float>(16ULL * static_cast<size_t>(EXL3_MAX_DECODE_M) * w.out_features)
         : nullptr;
@@ -1905,6 +1924,22 @@ void launch_exl3_linear_prerotated(
             xm, w, partials, ym_f32, ym_f16, mb, stream,
             nefon_nontemporal_weight_loads(mb, nt_override), d_early_stop);
     }
+}
+
+void launch_exl3_linear_prerotated(
+    const half* x_rot,
+    void* scratch,
+    const Exl3Linear& w,
+    float* y_f32,
+    half* y_f16,
+    int M,
+    cudaStream_t stream,
+    int nt_override,
+    int y_row_stride,
+    const int32_t* d_early_stop
+) {
+    launch_exl3_linear_prerotated_budget(
+        x_rot, scratch, 0ULL, w, y_f32, y_f16, M, stream, nt_override, y_row_stride, d_early_stop);
 }
 
 // ============================================================================
@@ -2979,7 +3014,8 @@ void launch_exl3_multi_linear_f32(
             }();
             if (cublas_mode > 0 && M >= 128) {
                 // Route multi_4out (gdp_wq/wk/wv/wo_gate, dsa_wq/wk/wv/idx_wk) through
-                // dequant-once + rocBLAS/cuBLAS reusing the single WHT-128 x_rot buffer.
+                // dequant-once + rocBLAS/cuBLAS/hipBLASLt (modes 1..5, incl. 5 = HH_HH+SAV)
+                // reusing the single WHT-128 x_rot buffer.
                 // Keep rest_bytes strictly within d_scratch_bf16_ (>= 64 MiB + M*2K*2 for Core-v6).
                 const size_t min_ws = (64ULL << 20) +
                     ((M > 1024) ? (static_cast<size_t>(M) * static_cast<size_t>(K) * 4ULL) : 0ULL);
@@ -2989,8 +3025,8 @@ void launch_exl3_multi_linear_f32(
                             x_ptrs[i], rest, rest_bytes, *spec.w[i],
                             spec.y_f32[i], spec.y_f16[i], M, stream,
                             spec.y_row_stride[i], 128)) {
-                        launch_exl3_linear_prerotated(
-                            x_ptrs[i], rest,
+                        launch_exl3_linear_prerotated_budget(
+                            x_ptrs[i], rest, rest_bytes,
                             *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream, nt_override,
                             spec.y_row_stride[i]);
                     }

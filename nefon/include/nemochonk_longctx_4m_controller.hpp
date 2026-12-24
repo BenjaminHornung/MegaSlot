@@ -124,9 +124,21 @@ inline constexpr int    kDefaultHotSlots           = 8;
 inline constexpr int    kMaxHotSlots               = 16;
 
 // Block-0 WSL2 zero-copy host-KV ceilings & pageable bounce-ring fallback.
-inline constexpr size_t kZeroCopyMonolithicMax     = 10200547328ULL;        // 9.500 GiB exact
-inline constexpr size_t kZeroCopySlabbedMax        = size_t(10080) * kMiB;  // 9.84375 GiB exact
+// Real WSL2 d3dkmthk pinned cap matches nemochonk_1m_safety.hpp (kWsl2ZeroCopyCapBytes = 6.000 GiB).
+inline constexpr size_t kWsl2RealZeroCopyCapBytes  = size_t(6144) * kMiB;   // 6.000 GiB exact (6,442,450,944 B)
+inline constexpr size_t kZeroCopyRealMax           = kWsl2RealZeroCopyCapBytes;
+// Legacy theoretical caps preserved for backwards compatibility with existing callers/tests.
+inline constexpr size_t kZeroCopyMonolithicMax     = 10200547328ULL;        // 9.500 GiB legacy alias
+inline constexpr size_t kZeroCopySlabbedMax        = size_t(10080) * kMiB;  // 9.84375 GiB legacy alias
 inline constexpr size_t kDefaultBounceRingBytes    = size_t(64) * kMiB;     // 2 x 32 MiB pinned staging
+
+inline constexpr bool fits_wsl2_real_zero_copy_cap(
+    size_t pinned_kv_bytes,
+    size_t fixed_pinned_bytes = 0ULL) noexcept
+{
+    return (fixed_pinned_bytes <= kWsl2RealZeroCopyCapBytes) &&
+           (pinned_kv_bytes <= (kWsl2RealZeroCopyCapBytes - fixed_pinned_bytes));
+}
 
 // Canonical context tiers supported by the controller.
 inline constexpr size_t kSeqTier256K               = 262144ULL;
@@ -190,8 +202,8 @@ inline const char* tier_name(LongCtx4MTier t) noexcept {
 }
 
 enum class KvHostBackingMode : uint8_t {
-    ZeroCopyMonolithic = 0, // wsl2_zero_copy_ok && k4v2 <= 9.500 GiB
-    ZeroCopySlabbed    = 1, // wsl2_zero_copy_ok && k4v2 <= 9.84375 GiB
+    ZeroCopyMonolithic = 0, // wsl2_zero_copy_ok && k4v2 <= cap (6.000 GiB real; 9.500 GiB legacy)
+    ZeroCopySlabbed    = 1, // wsl2_zero_copy_ok && k4v2 <= cap (6.000 GiB real; 9.84375 GiB legacy)
     PageableBounceRing = 2, // fallback pageable host K4V2 + pinned bounce ring
 };
 
@@ -400,9 +412,11 @@ struct LongCtx4MBudgetRequest {
     size_t free_vram_bytes          = size_t(3) * kGiB; // Headroom after Core v6 weights + activations
     size_t total_vram_bytes         = kGpuTotalVramBytesCoreV6;
     size_t available_host_ram_bytes = kHostDdr5BudgetBytes;
-    bool   wsl2_zero_copy_ok        = true;  // From Block-0 WSL2 zero-copy probe
-    bool   require_zero_copy_kv     = false; // If true, reject fallback to pageable bounce ring
-    size_t bounce_ring_bytes        = kDefaultBounceRingBytes;
+    bool   wsl2_zero_copy_ok             = true;  // From Block-0 WSL2 zero-copy probe
+    bool   require_zero_copy_kv          = false; // If true, reject fallback to pageable bounce ring
+    bool   enforce_real_wsl2_zero_copy_cap = false; // If true, enforce real 6.000 GiB d3dkmthk pinned cap
+    size_t fixed_pinned_bytes            = 0ULL;  // Optional fixed WSL2 pinned overhead (e.g. tok_emb + staging)
+    size_t bounce_ring_bytes             = kDefaultBounceRingBytes;
     size_t guest_scratch_bytes      = kGuestScratchDefaultBytes;
     int    hot_slots                = kDefaultHotSlots; // 1..16 (typical 4..8)
     int    max_chunk                = 512;
@@ -451,10 +465,12 @@ struct LongCtx4MBudgetPlan {
     size_t             preserved_fixed_vram_bytes = 0;
 
     // Host DDR5 line items
-    size_t             k4v2_9l_host_bytes         = 0;
-    size_t             host_tail_8l_bytes         = 0;
-    size_t             hot_slots_host_bytes       = 0;
-    size_t             bounce_ring_host_bytes     = 0;
+    size_t             k4v2_9l_host_bytes            = 0;
+    size_t             host_tail_8l_bytes            = 0;
+    size_t             hot_slots_host_bytes          = 0;
+    size_t             bounce_ring_host_bytes        = 0;
+    size_t             wsl2_real_zero_copy_cap_bytes = kWsl2RealZeroCopyCapBytes; // 6.000 GiB real WSL2 cap
+    bool               fits_wsl2_real_zero_copy_cap  = false;
 
     // Metadata
     int                idx_layers_in_vram         = kTotalDsaLayers;
@@ -511,11 +527,25 @@ inline bool compute_budget_for_tier(
     }
 
     // Zero-copy vs pageable bounce-ring selection from Block-0 probe.
+    // Always report honest real 6.000 GiB WSL2 d3dkmthk fit status.
+    p.wsl2_real_zero_copy_cap_bytes = kWsl2RealZeroCopyCapBytes;
+    p.fits_wsl2_real_zero_copy_cap =
+        fits_wsl2_real_zero_copy_cap(p.k4v2_9l_host_bytes, req.fixed_pinned_bytes);
+
+    const size_t zc_mono_cap = req.enforce_real_wsl2_zero_copy_cap
+        ? ((req.fixed_pinned_bytes <= kWsl2RealZeroCopyCapBytes)
+               ? (kWsl2RealZeroCopyCapBytes - req.fixed_pinned_bytes)
+               : 0ULL)
+        : kZeroCopyMonolithicMax;
+    const size_t zc_slab_cap = req.enforce_real_wsl2_zero_copy_cap
+        ? zc_mono_cap
+        : kZeroCopySlabbedMax;
+
     if (req.wsl2_zero_copy_ok) {
-        if (p.k4v2_9l_host_bytes <= kZeroCopyMonolithicMax) {
+        if (p.k4v2_9l_host_bytes <= zc_mono_cap) {
             p.kv_backing_mode = KvHostBackingMode::ZeroCopyMonolithic;
             p.bounce_ring_host_bytes = 0ULL;
-        } else if (p.k4v2_9l_host_bytes <= kZeroCopySlabbedMax) {
+        } else if (p.k4v2_9l_host_bytes <= zc_slab_cap) {
             p.kv_backing_mode = KvHostBackingMode::ZeroCopySlabbed;
             p.bounce_ring_host_bytes = 0ULL;
         } else {

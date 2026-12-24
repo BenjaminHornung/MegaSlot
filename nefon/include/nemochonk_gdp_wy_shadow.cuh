@@ -65,9 +65,11 @@ inline constexpr int    kGdpWyShadowQDim                 = kGdpWyShadowHQk * kGd
 inline constexpr int    kGdpWyShadowKDim                 = kGdpWyShadowHQk * kGdpWyShadowR * kGdpWyShadowDk; // 9216
 inline constexpr int    kGdpWyShadowVDim                 = kGdpWyShadowHV * kGdpWyShadowR * kGdpWyShadowDv; // 4608
 inline constexpr int    kGdpWyShadowC                    = kGdpWyShadowQDim + kGdpWyShadowKDim + kGdpWyShadowVDim; // 16896
-inline constexpr int    kGdpWyShadowMaxM                 = 11; // K=10 => M=K+1=11
-inline constexpr int    kGdpWyShadowMaxK                 = kGdpWyShadowMaxM - 1; // 10
-inline constexpr int    kGdpWyShadowMaxRank              = kGdpWyShadowMaxM * kGdpWyShadowR; // 33 < 64 (tight!)
+inline constexpr int    kGdpWyShadowMaxM                 = 17; // K=16 => M=K+1=17 (InfGram/CLM long chain)
+inline constexpr int    kGdpWyShadowMaxK                 = kGdpWyShadowMaxM - 1; // 16
+inline constexpr int    kGdpWyShadowMaxRank              = kGdpWyShadowMaxM * kGdpWyShadowR; // 51 < 64
+// Prep kernel now computes T_wy directly in global T_wy_f64_buf (LDS = 49,096 B = 47.95 KiB <= 48 KiB).
+inline constexpr int    kGdpWyShadowPrepLdsSafeMaxM      = 17;
 inline constexpr int    kGdpWyShadowSlots                = 2;
 inline constexpr size_t kGdpWyShadowSsmBytesPerSlot      =
     size_t(kGdpWyShadowNumLayers) * size_t(kGdpWyShadowHV) *
@@ -77,7 +79,7 @@ inline constexpr size_t kGdpWyShadowConvBytesPerSlot     =
     size_t(kGdpWyShadowConvStateLen) * sizeof(float); // 6,488,064 B (6.1875 MiB)
 inline constexpr size_t kGdpWyShadowStateBytesPerSlot    =
     kGdpWyShadowSsmBytesPerSlot + kGdpWyShadowConvBytesPerSlot; // 31,653,888 B (30.1875 MiB)
-inline constexpr size_t kGdpWyShadowPerLayerScratchCapBytes = size_t(1536) * 1024ULL; // 1.500 MiB
+inline constexpr size_t kGdpWyShadowPerLayerScratchCapBytes = size_t(2560) * 1024ULL; // 2.500 MiB (M=17 => 2.192 MiB)
 inline constexpr float  kGdpWyShadowInvSqrtDk            = 0.08838834764831845f; // 1 / sqrt(128)
 inline constexpr float  kGdpWyShadowNormEps              = 1e-6f;
 
@@ -286,7 +288,12 @@ static_assert(compute_gdp_wy_shadow_vram_savings(10).state_only_delta_bytes ==
                   -9LL * int64_t(kGdpWyShadowStateBytesPerSlot),
               "K=10 state-only savings must equal -9 slots (-271.6875 MiB)");
 static_assert(compute_gdp_wy_shadow_vram_savings(10).scratch_within_cap,
-              "K=10 per-layer WY scratch must fit within 1.5 MiB");
+              "K=10 per-layer WY scratch must fit within 2.5 MiB");
+static_assert(compute_gdp_wy_shadow_vram_savings(16).state_only_delta_bytes ==
+                  -15LL * int64_t(kGdpWyShadowStateBytesPerSlot),
+              "K=16 state-only savings must equal -15 slots (-452.8125 MiB)");
+static_assert(compute_gdp_wy_shadow_vram_savings(16).scratch_within_cap,
+              "K=16 per-layer WY scratch must fit within 2.5 MiB");
 
 // ============================================================================
 // Portable Scalar Activation Helpers (exact match to nemochonk_kernels.cu)

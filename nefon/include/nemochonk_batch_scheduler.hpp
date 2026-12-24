@@ -46,6 +46,7 @@ inline constexpr double kMoETopK = 10.0;            // Active experts per token
 inline constexpr double kLowAlphaB2Threshold = 0.45;
 inline constexpr uint32_t kDefaultFairnessAgeThreshold = 8;
 inline constexpr uint32_t kDefaultMaxPreemptions = 2;
+inline constexpr uint32_t kDefaultQuantumTokens = 64;  // R11-5: fairness rotation quantum (0 = disabled)
 
 // ============================================================================
 // Request Priority & Scheduling Types
@@ -90,10 +91,12 @@ struct BatchSlot {
     uint32_t max_new_tokens = 0;
     uint64_t enqueued_tick = 0;
     uint64_t admitted_tick = 0;
+    uint32_t tokens_since_yield = 0;
     uint32_t preemptions = 0;
     double alpha_est = 0.75;
     uint8_t slot_id = 0;
     uint8_t gdp_slot_idx = 0;  // 0 = FP32 anchor (30.19 MiB), 1..7 = FP16 shadow (16.10 MiB)
+    bool fairness_protected = false;  // True for the quantum after fairness-age promotion
     bool active = false;
 };
 
@@ -118,6 +121,7 @@ struct SchedulerConfig {
     bool enable_prefix_grouping = true;
     uint32_t fairness_age_threshold = kDefaultFairnessAgeThreshold;
     uint32_t max_preemptions = kDefaultMaxPreemptions;
+    uint32_t quantum_tokens = kDefaultQuantumTokens;  // R11-5: 0 disables voluntary quantum yield
     uint32_t max_active_slots = kMaxSlots;  // Clamped to [1..kMaxSlots]
     adaptive_mtp::AdaptiveMtpKConfig mtp_cfg{};
 };
@@ -129,6 +133,7 @@ struct SchedulerStats {
     uint64_t total_completed_len = 0;
     uint64_t total_aborted = 0;
     uint64_t total_preemptions = 0;
+    uint64_t total_quantum_yields = 0;
     uint64_t total_fairness_promotions = 0;
     uint64_t total_prefix_hits = 0;
     uint64_t total_decode_steps = 0;
@@ -346,6 +351,7 @@ struct BatchDecodeStepPlan {
     uint32_t prefix_cache_hits = 0;                     // Extra slots sharing a prefix hash
     uint32_t admitted_this_step = 0;
     uint32_t preempted_this_step = 0;
+    uint32_t quantum_yields_this_step = 0;
     bool valid = false;
 };
 
@@ -515,7 +521,7 @@ public:
             if (promoted_by_age) {
                 ++stats_.total_fairness_promotions;
             }
-            place_in_slot(static_cast<uint8_t>(free_idx), req, prefix_hit);
+            place_in_slot(static_cast<uint8_t>(free_idx), req, prefix_hit, promoted_by_age);
             ++plan.admitted_this_step;
         }
 
@@ -557,7 +563,60 @@ public:
                 ++plan.preempted_this_step;
 
                 const bool prefix_hit = check_prefix_active(incoming.prefix_hash);
-                place_in_slot(static_cast<uint8_t>(victim), incoming, prefix_hit);
+                place_in_slot(static_cast<uint8_t>(victim), incoming, prefix_hit, /*fairness_protected=*/false);
+                ++plan.admitted_this_step;
+            }
+        }
+
+        // 4. R11-5 quantum-yield fairness rotation: when active slots are saturated
+        //    and a slot has consumed >= quantum_tokens, rotate it fairly with a waiting
+        //    sequence of equal-or-higher priority (or any fairness-aged waiter).
+        //    Voluntary quantum yields do NOT count against max_preemptions so
+        //    all-Interactive saturation can never starve waiting sequences.
+        if (cfg_.quantum_tokens > 0u && queued_count_ > 0u &&
+            active_count_ >= cfg_.max_active_slots) {
+            std::array<bool, kMaxQueueDepth> just_yielded{};
+            while (true) {
+                bool waiter_aged = false;
+                const int waiter_q = find_quantum_yield_waiter_index(just_yielded, waiter_aged);
+                if (waiter_q < 0) {
+                    break;
+                }
+                const RequestPriority waiter_prio = queue_[static_cast<size_t>(waiter_q)].priority;
+                const int victim = find_quantum_yield_victim_slot(waiter_aged, waiter_prio);
+                if (victim < 0) {
+                    break;
+                }
+
+                const PendingRequest incoming = queue_[static_cast<size_t>(waiter_q)];
+                const BatchSlot vslot = slots_[static_cast<size_t>(victim)];
+                release_slot(static_cast<uint8_t>(victim));
+
+                PendingRequest parked{};
+                parked.request_id = vslot.request_id;
+                parked.priority = vslot.priority;
+                parked.prefix_hash = vslot.prefix_hash;
+                parked.prompt_len = vslot.prompt_len;
+                parked.seq_pos = vslot.seq_pos;
+                parked.tokens_generated = vslot.tokens_generated;
+                parked.max_new_tokens = vslot.max_new_tokens;
+                parked.enqueued_tick = vslot.enqueued_tick;
+                parked.wait_steps = 0u;
+                parked.preemptions = vslot.preemptions;  // Voluntary yield never counts against max_preemptions
+                parked.alpha_est = vslot.alpha_est;
+                parked.valid = true;
+
+                queue_[static_cast<size_t>(waiter_q)] = parked;
+                just_yielded[static_cast<size_t>(waiter_q)] = true;
+                ++stats_.total_quantum_yields;
+                ++plan.quantum_yields_this_step;
+                if (waiter_aged && incoming.priority == RequestPriority::Background) {
+                    ++stats_.total_fairness_promotions;
+                }
+
+                const bool prefix_hit = check_prefix_active(incoming.prefix_hash);
+                const bool protect_bg = waiter_aged && incoming.priority == RequestPriority::Background;
+                place_in_slot(static_cast<uint8_t>(victim), incoming, prefix_hit, protect_bg);
                 ++plan.admitted_this_step;
             }
         }
@@ -566,7 +625,7 @@ public:
             return plan;
         }
 
-        // 4. Populate compact dispatch arrays and compute batch acceptance estimate.
+        // 5. Populate compact dispatch arrays and compute batch acceptance estimate.
         //    For B==2 we use the conservative minimum alpha across active slots so we
         //    never over-draft a hard stream; for B>=3 policy forces M=1 regardless.
         double min_alpha = 1.0;
@@ -661,6 +720,7 @@ public:
             const uint32_t emitted = std::min(accepted_tokens_by_index[idx], remaining);
             s.seq_pos += emitted;
             s.tokens_generated += emitted;
+            s.tokens_since_yield += emitted;
             stats_.total_tokens_emitted += emitted;
 
             if (eos_by_index[idx]) {
@@ -936,7 +996,7 @@ private:
         int victim = -1;
         for (uint32_t i = 0; i < kMaxSlots; ++i) {
             const auto& s = slots_[i];
-            if (!s.active || s.priority != RequestPriority::Background) {
+            if (!s.active || s.priority != RequestPriority::Background || s.fairness_protected) {
                 continue;
             }
             if (s.preemptions >= cfg_.max_preemptions) {
@@ -953,7 +1013,89 @@ private:
         return victim;
     }
 
-    void place_in_slot(uint8_t slot_id, const PendingRequest& req, bool is_prefix_hit) noexcept {
+    int find_quantum_yield_waiter_index(
+        const std::array<bool, kMaxQueueDepth>& just_yielded,
+        bool& out_is_aged) const noexcept
+    {
+        out_is_aged = false;
+        int best_aged = -1;
+        int best_prio = -1;
+
+        for (uint32_t i = 0; i < kMaxQueueDepth; ++i) {
+            if (just_yielded[static_cast<size_t>(i)]) {
+                continue;
+            }
+            const auto& r = queue_[static_cast<size_t>(i)];
+            if (!r.valid) {
+                continue;
+            }
+            if (is_fairness_aged(r)) {
+                if (best_aged < 0) {
+                    best_aged = static_cast<int>(i);
+                } else {
+                    const auto& b = queue_[static_cast<size_t>(best_aged)];
+                    if (r.wait_steps > b.wait_steps ||
+                        (r.wait_steps == b.wait_steps && r.enqueued_tick < b.enqueued_tick) ||
+                        (r.wait_steps == b.wait_steps && r.enqueued_tick == b.enqueued_tick &&
+                         r.request_id < b.request_id)) {
+                        best_aged = static_cast<int>(i);
+                    }
+                }
+                continue;
+            }
+            if (best_prio < 0) {
+                best_prio = static_cast<int>(i);
+            } else {
+                const auto& b = queue_[static_cast<size_t>(best_prio)];
+                if (static_cast<uint8_t>(r.priority) > static_cast<uint8_t>(b.priority) ||
+                    (r.priority == b.priority && r.enqueued_tick < b.enqueued_tick) ||
+                    (r.priority == b.priority && r.enqueued_tick == b.enqueued_tick &&
+                     r.request_id < b.request_id)) {
+                    best_prio = static_cast<int>(i);
+                }
+            }
+        }
+
+        if (best_aged >= 0) {
+            out_is_aged = true;
+            return best_aged;
+        }
+        return best_prio;
+    }
+
+    int find_quantum_yield_victim_slot(bool waiter_is_aged, RequestPriority waiter_prio) const noexcept {
+        int victim = -1;
+        for (uint32_t i = 0; i < cfg_.max_active_slots; ++i) {
+            const auto& s = slots_[i];
+            if (!s.active || s.tokens_since_yield < cfg_.quantum_tokens) {
+                continue;
+            }
+            if (!waiter_is_aged &&
+                static_cast<uint8_t>(s.priority) > static_cast<uint8_t>(waiter_prio)) {
+                continue;
+            }
+            if (victim < 0) {
+                victim = static_cast<int>(i);
+                continue;
+            }
+            const auto& v = slots_[static_cast<size_t>(victim)];
+            if (s.tokens_since_yield > v.tokens_since_yield ||
+                (s.tokens_since_yield == v.tokens_since_yield &&
+                 static_cast<uint8_t>(s.priority) < static_cast<uint8_t>(v.priority)) ||
+                (s.tokens_since_yield == v.tokens_since_yield &&
+                 s.priority == v.priority &&
+                 s.admitted_tick < v.admitted_tick)) {
+                victim = static_cast<int>(i);
+            }
+        }
+        return victim;
+    }
+
+    void place_in_slot(
+        uint8_t slot_id,
+        const PendingRequest& req,
+        bool is_prefix_hit,
+        bool fairness_protected = false) noexcept {
         auto& s = slots_[slot_id];
         s.request_id = req.request_id;
         s.priority = req.priority;
@@ -964,10 +1106,12 @@ private:
         s.max_new_tokens = req.max_new_tokens;
         s.enqueued_tick = req.enqueued_tick;
         s.admitted_tick = tick_;
+        s.tokens_since_yield = 0u;
         s.preemptions = req.preemptions;
         s.alpha_est = req.alpha_est;
         s.slot_id = slot_id;
         s.gdp_slot_idx = slot_id;
+        s.fairness_protected = fairness_protected;
         s.active = true;
         gdp_slot_in_use_[slot_id] = true;
         ++active_count_;

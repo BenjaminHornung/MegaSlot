@@ -13,6 +13,7 @@
 #include "nemochonk_lora_singlepass.cuh"
 #include "nemochonk_lora_qkv_2stage.cuh"
 #include "nemochonk_gdp_wy_shadow.cuh"
+#include "nemochonk_lm_head_654_runtime.hpp"
 #include "nemochonk_page_balsa64.cuh"
 #include "prefix_disk_spill.hpp"
 #include "prefix_hash.hpp"
@@ -128,7 +129,9 @@ struct NemoChonkVerifyResult {
 
 class NemoChonkEngine {
 public:
-    static constexpr int MAX_SPEC_K = 6;
+    static constexpr int MAX_SPEC_K = 16;
+    static constexpr int DEFAULT_MAX_SPEC_K = 6;
+    static constexpr int MIN_VERIFY_BUF_ROWS = 8; // B=8 single-batch decode buffers (+0.5625 MiB d_logits_)
 
     NemoChonkEngine() = default;
     ~NemoChonkEngine();
@@ -158,14 +161,18 @@ public:
     int verify_k_max() const noexcept { return verify_k_max_; }
     int verify_capacity() const noexcept {
         if (!opt_.enable_spec_verify) return 0;
+        const int buf_k = std::max(0, verify_buf_rows_ - 1);
         if (gdp_wy_shadow_active_) {
-            return std::min({verify_k_max_, MAX_SPEC_K, kGdpWyShadowMaxM - 1});
+            const int wy_cap = (gdp_wy_max_m_ > 0 ? gdp_wy_max_m_ : kGdpWyShadowPrepLdsSafeMaxM) - 1;
+            return std::min({verify_k_max_, MAX_SPEC_K, wy_cap, buf_k});
         }
         return (gdp_ring_slots_ > 1)
-            ? std::min({verify_k_max_, MAX_SPEC_K, gdp_ring_slots_ - 1})
+            ? std::min({verify_k_max_, MAX_SPEC_K, gdp_ring_slots_ - 1, buf_k})
             : 0;
     }
     int max_chunk() const noexcept { return max_chunk_; }
+    static int resolve_runtime_max_spec_k(const char* max_spec_env = nullptr,
+                                          const char* infgram_env = nullptr) noexcept;
     static int resolve_mtp_draft_k(int opt_draft_k, int cfg_mtp_depth, const char* env_val = nullptr) noexcept;
     static int resolve_verify_k_max(int opt_verify_k_max, int mtp_draft_k, const char* env_val = nullptr) noexcept;
     void set_spec_thresholds(float spec_min, float spec_chain1, float spec_chain2) noexcept {
@@ -1179,6 +1186,10 @@ private:
     int32_t* d_mtp_idx_pos_ = nullptr; // [MAX_SPEC_K + 2] ring write + clamped score pos (only when dig_mtp_active())
     int mtp_draft_k_ = 3;
     int verify_k_max_ = 3;
+    int runtime_max_spec_k_ = DEFAULT_MAX_SPEC_K;
+    int verify_buf_rows_ = MIN_VERIFY_BUF_ROWS;
+    bool lm_head_654_active_ = false;
+    lm_head_654::Tiered654LmHeadRuntime lm_head_654_rt_;
     int psr_cap_ = 0;
     int psr_protect_ = 2;
     bool psr_strict_zero_ = false;
@@ -1477,6 +1488,7 @@ private:
     int last_verify_row_decensor_count_ = 0;
     bool gdp_decode_fused_ = true;
     bool gdp_wy_prefill_ = false;
+    bool gdp_wy_wmma_c16_ = false;
     bool dsa_idx_bf16_fused_ = true;
     bool dsa_kv_cross_prefetch_ = true;
     bool kv_prefetch_active_ = false;

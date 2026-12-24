@@ -415,12 +415,212 @@ void test_50_request_heterogeneous_simulation() {
     check(sched.verify_invariants(), "final invariants hold with zero leaks");
 }
 
+void test_all_interactive_saturation_quantum_yield() {
+    std::printf("=== Test 4: R11-5 500-Tick All-Interactive Saturation & Quantum-Yield Fairness ===\n");
+
+    // 4A. Legacy baseline (quantum_tokens = 0): proves the R11-5 saturation stall.
+    uint32_t legacy_wait = 0;
+    {
+        SchedulerConfig cfg{};
+        cfg.max_active_slots = kMaxSlots;
+        cfg.allow_background_preemption = true;
+        cfg.max_preemptions = 2;
+        cfg.fairness_age_threshold = 8;
+        cfg.quantum_tokens = 0;  // Disabled -> legacy stall
+        ContinuousBatchScheduler sched(cfg);
+
+        for (uint64_t id = 1; id <= 8; ++id) {
+            check(sched.submit_request({id, RequestPriority::Interactive, 0x100 + id, 128, 500, 0.75})
+                      == AdmitStatus::AdmittedImmediate,
+                  "legacy fill 8 long Interactive slots");
+        }
+        check(sched.submit_request({9, RequestPriority::Interactive, 0x209, 128, 16, 0.75})
+                  == AdmitStatus::Queued,
+              "legacy enqueue Interactive waiter #9");
+
+        bool waiter_seen = false;
+        for (uint32_t tick = 0; tick < 500; ++tick) {
+            auto plan = sched.plan_decode_step();
+            check(sched.verify_invariants(), "legacy saturation invariants hold");
+            for (uint32_t i = 0; i < plan.active_count; ++i) {
+                if (plan.request_ids[i] == 9) waiter_seen = true;
+            }
+            sched.commit_step(plan, 1);
+        }
+        legacy_wait = sched.stats().max_observed_wait_steps;
+        check(!waiter_seen, "legacy quantum=0 starves waiter #9 across all 500 ticks");
+        check(legacy_wait == 500u, "legacy quantum=0 max wait hits 500 ticks");
+        check(sched.stats().total_quantum_yields == 0u, "legacy quantum=0 performs 0 yields");
+    }
+
+    // 4B. Fixed (quantum_tokens = 64 default): zero starvation, max wait <= 70 (exact 65)!
+    uint32_t fixed_wait = 0;
+    {
+        SchedulerConfig cfg{};
+        cfg.max_active_slots = kMaxSlots;
+        cfg.allow_background_preemption = true;
+        cfg.max_preemptions = 2;
+        cfg.fairness_age_threshold = 8;
+        check(cfg.quantum_tokens == 64u, "default quantum_tokens == 64");
+        ContinuousBatchScheduler sched(cfg);
+
+        for (uint64_t id = 1; id <= 8; ++id) {
+            check(sched.submit_request({id, RequestPriority::Interactive, 0x100 + id, 128, 500, 0.75})
+                      == AdmitStatus::AdmittedImmediate,
+                  "fixed fill 8 long Interactive slots");
+        }
+        check(sched.submit_request({9, RequestPriority::Interactive, 0x209, 128, 16, 0.75})
+                  == AdmitStatus::Queued,
+              "fixed enqueue Interactive waiter #9");
+
+        uint32_t waiter_admitted_tick = 0;
+        bool waiter_seen = false;
+        for (uint32_t tick = 0; tick < 500; ++tick) {
+            auto plan = sched.plan_decode_step();
+            check(sched.verify_invariants(), "quantum-yield saturation invariants hold");
+            for (uint32_t i = 0; i < plan.active_count; ++i) {
+                if (plan.request_ids[i] == 9 && !waiter_seen) {
+                    waiter_seen = true;
+                    waiter_admitted_tick = tick + 1u;
+                }
+            }
+            for (uint32_t i = 0; i < kMaxSlots; ++i) {
+                check(sched.slot(static_cast<uint8_t>(i)).preemptions == 0u,
+                      "voluntary quantum yield never increments slot.preemptions");
+            }
+            sched.commit_step(plan, 1);
+        }
+        fixed_wait = sched.stats().max_observed_wait_steps;
+        std::printf("  all-Interactive 500-tick max_wait: legacy=%u -> quantum=64=%u (admitted@tick %u, yields=%llu)\n",
+                    legacy_wait, fixed_wait, waiter_admitted_tick,
+                    static_cast<unsigned long long>(sched.stats().total_quantum_yields));
+        check(waiter_seen, "waiter #9 admitted with quantum_tokens=64");
+        check(waiter_admitted_tick == 65u, "waiter #9 admitted at exact tick 65");
+        check(fixed_wait <= 70u, "max wait drops to <= 70 ticks (expected 65)");
+        check(sched.stats().total_quantum_yields >= 1u, "quantum yields occurred");
+        check(sched.stats().total_preemptions == 0u, "0 forced preemptions counted");
+        check(sched.stats().total_completed_len >= 1u, "short waiter #9 completed cleanly");
+    }
+
+    // 4C. Aged Background waiter blocked by 8 long Interactive slots with max_preemptions = 2.
+    {
+        SchedulerConfig cfg{};
+        cfg.max_active_slots = kMaxSlots;
+        cfg.allow_background_preemption = true;
+        cfg.max_preemptions = 2;
+        cfg.fairness_age_threshold = 8;
+        cfg.quantum_tokens = 64;
+        ContinuousBatchScheduler sched(cfg);
+
+        for (uint64_t id = 1; id <= 8; ++id) {
+            sched.submit_request({id, RequestPriority::Interactive, 0x300 + id, 128, 500, 0.75});
+        }
+        // Enqueue 1 Background waiter (#50) and 2 Interactive waiters (#51, #52).
+        sched.submit_request({50, RequestPriority::Background, 0x450, 128, 20, 0.75});
+        sched.submit_request({51, RequestPriority::Interactive, 0x451, 128, 500, 0.75});
+        sched.submit_request({52, RequestPriority::Interactive, 0x452, 128, 500, 0.75});
+
+        std::array<bool, 11> ever_active{};
+        for (uint32_t tick = 0; tick < 500; ++tick) {
+            auto plan = sched.plan_decode_step();
+            check(sched.verify_invariants(), "mixed saturation invariants hold");
+            for (uint32_t i = 0; i < plan.active_count; ++i) {
+                const uint64_t rid = plan.request_ids[i];
+                if (rid >= 1 && rid <= 8) ever_active[rid - 1] = true;
+                else if (rid == 50) ever_active[8] = true;
+                else if (rid == 51) ever_active[9] = true;
+                else if (rid == 52) ever_active[10] = true;
+            }
+            sched.commit_step(plan, 1);
+        }
+        bool all_served = true;
+        for (bool b : ever_active) all_served = all_served && b;
+        std::printf("  mixed 11-req saturation: max_wait=%u yields=%llu fairness_promotions=%llu preemptions=%llu\n",
+                    sched.stats().max_observed_wait_steps,
+                    static_cast<unsigned long long>(sched.stats().total_quantum_yields),
+                    static_cast<unsigned long long>(sched.stats().total_fairness_promotions),
+                    static_cast<unsigned long long>(sched.stats().total_preemptions));
+        check(all_served, "all 11 requests (incl. aged Background #50) served without starvation");
+        check(sched.stats().max_observed_wait_steps <= 70u, "mixed 11-req max wait <= 70 ticks");
+        check(sched.stats().total_fairness_promotions >= 1u, "aged Background promoted on quantum yield");
+        check(sched.stats().total_preemptions == 0u, "0 forced preemptions against max_preemptions");
+    }
+
+    // 4D. Un-aged Background does NOT rotate an Interactive slot before fairness_age_threshold.
+    {
+        SchedulerConfig cfg{};
+        cfg.max_active_slots = 4;
+        cfg.allow_background_preemption = false;
+        cfg.fairness_age_threshold = 200;
+        cfg.quantum_tokens = 64;
+        ContinuousBatchScheduler sched(cfg);
+
+        for (uint64_t id = 1; id <= 4; ++id) {
+            sched.submit_request({id, RequestPriority::Interactive, 0x1, 64, 500, 0.75});
+        }
+        sched.submit_request({99, RequestPriority::Background, 0x2, 64, 10, 0.75});
+
+        uint32_t bg_tick = 0;
+        for (uint32_t tick = 0; tick < 250; ++tick) {
+            auto plan = sched.plan_decode_step();
+            check(sched.verify_invariants(), "priority guard invariants hold");
+            for (uint32_t i = 0; i < plan.active_count; ++i) {
+                if (plan.request_ids[i] == 99 && bg_tick == 0) {
+                    bg_tick = tick + 1u;
+                }
+            }
+            sched.commit_step(plan, 1);
+            if (bg_tick > 0) break;
+        }
+        check(bg_tick == 200u, "un-aged Background waits until fairness_age_threshold (200) before rotating Interactive");
+    }
+
+    // 4E. Previously preempted slot at max_preemptions STILL yields voluntarily without exceeding cap.
+    {
+        SchedulerConfig cfg{};
+        cfg.max_active_slots = 2;
+        cfg.allow_background_preemption = true;
+        cfg.max_preemptions = 1;
+        cfg.fairness_age_threshold = 4;
+        cfg.quantum_tokens = 64;
+        ContinuousBatchScheduler sched(cfg);
+
+        // Preempt Background #1 once via Interactive #10, hitting max_preemptions == 1.
+        sched.submit_request({1, RequestPriority::Background, 0x1, 32, 200, 0.75});
+        sched.submit_request({2, RequestPriority::Background, 0x2, 32, 200, 0.75});
+        auto p0 = sched.plan_decode_step();
+        sched.commit_step(p0, 1);
+        sched.submit_request({10, RequestPriority::Interactive, 0xA, 32, 2, 0.75});
+        auto p1 = sched.plan_decode_step();
+        check(p1.preempted_this_step == 1u, "initial forced preemption succeeded");
+        sched.commit_step(p1, 1);
+
+        // Drain #10 so both Background #1 (preemptions=1) and #2 (preemptions=0) are active,
+        // then enqueue Background #3 and run 100 ticks.
+        auto p2 = sched.plan_decode_step();
+        sched.commit_step(p2, 1);
+        sched.submit_request({3, RequestPriority::Background, 0x3, 32, 200, 0.75});
+        for (int t = 0; t < 100; ++t) {
+            auto p = sched.plan_decode_step();
+            check(sched.verify_invariants(), "post-preemption yield invariants hold");
+            for (uint32_t i = 0; i < kMaxSlots; ++i) {
+                check(sched.slot(static_cast<uint8_t>(i)).preemptions <= cfg.max_preemptions,
+                      "slot.preemptions never exceeds max_preemptions during voluntary yields");
+            }
+            sched.commit_step(p, 1);
+        }
+        check(sched.stats().total_quantum_yields >= 1u, "voluntary yield succeeded after max_preemptions reached");
+        check(sched.stats().total_preemptions == 1u, "total_preemptions remained 1");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_adaptive_verify_width_and_union_table();
     test_prefix_grouping_priority_and_fairness();
     test_50_request_heterogeneous_simulation();
+    test_all_interactive_saturation_quantum_yield();
 
     std::printf("test_batch_scheduler_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -1110,7 +1110,7 @@ void launch_mask_reserved_logits_992_995(
     int V,
     cudaStream_t stream);
 
-// Exact GPU Sampler + Lossless Speculative Verification over d_logits [M, V] (1 <= M <= 8).
+// Exact GPU Sampler + Lossless Speculative Verification over d_logits [M, V] (1 <= M <= 17).
 // For each row m in [0..M-1]:
 //   - If d_draft_ids != nullptr && m < n_drafts: tests lossless acceptance u < p_m(x_m),
 //     emitting x_m on accept (out[m].accepted=1) or a sample from exact residual p'_m(v != x_m) on reject!

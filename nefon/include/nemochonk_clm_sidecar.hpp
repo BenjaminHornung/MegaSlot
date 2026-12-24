@@ -37,28 +37,35 @@ inline constexpr size_t kClmMinSuffixLen = 2;
 inline constexpr size_t kClmMaxSuffixLen = 16;
 inline constexpr size_t kClmSpecMinSuffixLen = 4;
 inline constexpr size_t kClmSpecMaxSuffixLen = 12;
-inline constexpr size_t kClmExactTailLen = 4;
-inline constexpr size_t kClmMaxSpecLen   = 6;
+inline constexpr size_t kClmExactTailLen       = 4;
+// Inline 64-byte ClmRecord::spec_tokens ABI cap is fixed at 6 (nemochonk_clm_sidecar.cpp
+// indexes spec_tokens[0..kClmMaxSpecLen-1] directly without an overflow continuation map).
+// Raising kClmMaxSpecLen above 6 requires adding a tag64 overflow table in .cpp first.
+inline constexpr size_t kClmRecordSpecLen      = 6;
+inline constexpr size_t kClmMaxSpecLen         = kClmRecordSpecLen;
+inline constexpr size_t kClmExtendedMaxSpecLen = 16; // Target K=12..16 ceiling (InfGram/server)
 
 // 64-byte cacheline-aligned unified record (Phase A + Phase B).
 struct alignas(64) ClmRecord {
-    uint64_t tag64 = 0;          // 8  (0..7)
-    uint32_t exact_tail[4]{};    // 16 (8..23)  right-aligned trailing 4 token IDs
-    uint32_t spec_tokens[6]{};   // 24 (24..47) speculative continuation (verify_k_max=6)
-    int32_t  target_token = -1;  // 4  (48..51) counterfactual residual target (-1 if none)
-    uint16_t spec_hits = 0;      // 2  (52..53) times drafted
-    uint16_t spec_accepts = 0;   // 2  (54..55) times accepted by target model
-    uint16_t clm_fires = 0;      // 2  (56..57) verified residual observations/trials
-    uint16_t clm_successes = 0;  // 2  (58..59) verified correct residual count
-    uint8_t  suffix_len = 0;     // 1  (60)     2..16 (0 marks empty Tier-1 slot)
-    uint8_t  spec_len = 0;       // 1  (61)     0..6
-    uint8_t  flags = 0;          // 1  (62)     kClmFlag* bitmask
-    uint8_t  scope_id = 0;       // 1  (63)     0=global/default, 1..255=namespace
+    uint64_t tag64 = 0;                       // 8  (0..7)
+    uint32_t exact_tail[4]{};                 // 16 (8..23)  right-aligned trailing 4 token IDs
+    uint32_t spec_tokens[kClmRecordSpecLen]{}; // 24 (24..47) inline speculative continuation (6 tok)
+    int32_t  target_token = -1;               // 4  (48..51) counterfactual residual target (-1 if none)
+    uint16_t spec_hits = 0;                   // 2  (52..53) times drafted
+    uint16_t spec_accepts = 0;                // 2  (54..55) times accepted by target model
+    uint16_t clm_fires = 0;                   // 2  (56..57) verified residual observations/trials
+    uint16_t clm_successes = 0;               // 2  (58..59) verified correct residual count
+    uint8_t  suffix_len = 0;                  // 1  (60)     2..16 (0 marks empty Tier-1 slot)
+    uint8_t  spec_len = 0;                    // 1  (61)     0..6
+    uint8_t  flags = 0;                       // 1  (62)     kClmFlag* bitmask
+    uint8_t  scope_id = 0;                    // 1  (63)     0=global/default, 1..255=namespace
 };
 
 static_assert(sizeof(ClmRecord) == 64, "ClmRecord must be exactly 64 bytes");
 static_assert(alignof(ClmRecord) == 64, "ClmRecord must be 64-byte aligned");
 static_assert(std::is_trivially_copyable_v<ClmRecord>, "ClmRecord must be trivially copyable");
+static_assert(sizeof(ClmRecord::spec_tokens) / sizeof(ClmRecord::spec_tokens[0]) == kClmMaxSpecLen,
+              "kClmMaxSpecLen must match ClmRecord::spec_tokens array bound");
 
 // 64-byte persistent binary header for .clm files (Tier-1 snapshot & Tier-2 cold table).
 struct alignas(64) ClmHeader {

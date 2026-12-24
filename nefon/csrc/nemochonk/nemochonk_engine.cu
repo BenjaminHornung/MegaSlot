@@ -8,6 +8,9 @@
 #include "nemochonk_exact_union.hpp"
 #include "nemochonk_longctx_4m_controller.hpp"
 #include "settings_registry.hpp"
+#ifdef NEFON_HAS_GDP_WY_WMMA
+#include "nemochonk_gdp_wy_wmma.cuh"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1573,35 +1576,56 @@ void launch_nemochonk_argmax_batch_for_test(
         mask_reserved_992_995, banned_tok2);
 }
 
+int NemoChonkEngine::resolve_runtime_max_spec_k(const char* max_spec_env, const char* infgram_env) noexcept {
+    if (max_spec_env != nullptr && max_spec_env[0] != '\0') {
+        char* end = nullptr;
+        const long v = std::strtol(max_spec_env, &end, 10);
+        if (end != max_spec_env && v > 0) {
+            return std::clamp(static_cast<int>(v), 1, MAX_SPEC_K);
+        }
+    }
+    if (infgram_env != nullptr && infgram_env[0] != '\0') {
+        const char c = infgram_env[0];
+        if (c == '1' || c == 'y' || c == 'Y' || c == 't' || c == 'T') {
+            return MAX_SPEC_K;
+        }
+    }
+    return DEFAULT_MAX_SPEC_K;
+}
+
 int NemoChonkEngine::resolve_mtp_draft_k(int opt_draft_k, int cfg_mtp_depth, const char* env_val) noexcept {
+    const int cap = resolve_runtime_max_spec_k(
+        hf::env::get("NEFON_MAX_SPEC_K"), hf::env::get("NEFON_INFGRAM_DRAFTER"));
     if (opt_draft_k > 0) {
-        return std::clamp(opt_draft_k, 1, MAX_SPEC_K);
+        return std::clamp(opt_draft_k, 1, cap);
     }
     if (env_val != nullptr && env_val[0] != '\0') {
         char* end = nullptr;
         const long v = std::strtol(env_val, &end, 10);
         if (end != env_val && v > 0) {
-            return std::clamp(static_cast<int>(v), 1, MAX_SPEC_K);
+            return std::clamp(static_cast<int>(v), 1, cap);
         }
     }
-    const int depth_cap = std::clamp((cfg_mtp_depth > 0) ? cfg_mtp_depth : 3, 1, MAX_SPEC_K);
+    const int depth_cap = std::clamp((cfg_mtp_depth > 0) ? cfg_mtp_depth : 3, 1, cap);
     return depth_cap;
 }
 
 int NemoChonkEngine::resolve_verify_k_max(int opt_verify_k_max, int mtp_draft_k, const char* env_val) noexcept {
+    const int cap = resolve_runtime_max_spec_k(
+        hf::env::get("NEFON_MAX_SPEC_K"), hf::env::get("NEFON_INFGRAM_DRAFTER"));
     if (opt_verify_k_max > 0) {
-        return std::clamp(opt_verify_k_max, 1, MAX_SPEC_K);
+        return std::clamp(opt_verify_k_max, 1, cap);
     }
     if (env_val != nullptr && env_val[0] != '\0') {
         char* end = nullptr;
         const long v = std::strtol(env_val, &end, 10);
         if (end != env_val && v > 0) {
-            return std::clamp(static_cast<int>(v), 1, MAX_SPEC_K);
+            return std::clamp(static_cast<int>(v), 1, cap);
         }
     }
     // Safe auto-sizing: default to mtp_draft_k so extra GDP ring slots (+30.19 MiB/slot)
     // never silently evict 100% MoE VRAM residency on 24 GB GPUs.
-    return std::clamp((mtp_draft_k > 0) ? mtp_draft_k : 3, 1, MAX_SPEC_K);
+    return std::clamp((mtp_draft_k > 0) ? mtp_draft_k : 3, 1, cap);
 }
 
 NemoChonkEngine::~NemoChonkEngine() {
@@ -2096,6 +2120,10 @@ void NemoChonkEngine::release() {
     mtp_kv_batch_cap_ = 1;
     mtp_draft_k_ = 3;
     verify_k_max_ = 3;
+    runtime_max_spec_k_ = DEFAULT_MAX_SPEC_K;
+    verify_buf_rows_ = MIN_VERIFY_BUF_ROWS;
+    lm_head_654_rt_.release();
+    lm_head_654_active_ = false;
     psr_cap_ = 0;
     psr_protect_ = 2;
     psr_strict_zero_ = false;
@@ -2138,6 +2166,7 @@ void NemoChonkEngine::release() {
     last_verify_row_decensor_count_ = 0;
     gdp_decode_fused_ = true;
     gdp_wy_prefill_ = false;
+    gdp_wy_wmma_c16_ = false;
     dsa_idx_bf16_fused_ = true;
     dsa_kv_cross_prefetch_ = true;
     moe_super_batch_ = 0;
@@ -2911,10 +2940,15 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     }
 
     opt_.enable_spec_verify = resolve_bool_env("NEFON_NEMOCHONK_SPEC_VERIFY", opt_.enable_spec_verify);
+    runtime_max_spec_k_ = resolve_runtime_max_spec_k(
+        hf::env::get("NEFON_MAX_SPEC_K"), hf::env::get("NEFON_INFGRAM_DRAFTER"));
     mtp_draft_k_ = resolve_mtp_draft_k(
         opt.mtp_draft_k, cfg_.mtp_depth, hf::env::get("NEFON_NEMOCHONK_DRAFT_K"));
     verify_k_max_ = resolve_verify_k_max(
         opt.verify_k_max, mtp_draft_k_, hf::env::get("NEFON_VERIFY_K_MAX"));
+    verify_buf_rows_ = std::max(
+        MIN_VERIFY_BUF_ROWS,
+        std::min(MAX_SPEC_K + 1, (opt_.enable_spec_verify ? verify_k_max_ : 0) + 1));
     psr_cap_ = std::max(0, resolve_int_env("NEFON_NEMOCHONK_PSR_CAP", 0));
     psr_protect_ = std::max(0, resolve_int_env("NEFON_NEMOCHONK_PSR_PROTECT", 2));
     psr_strict_zero_ = resolve_bool_env("NEFON_NEMOCHONK_PSR_STRICT_ZERO", false);
@@ -3028,6 +3062,17 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     vocab_ema_round_       = 0;
     gdp_decode_fused_      = resolve_bool_env("NEFON_GDP_DECODE_FUSED", true);
     gdp_wy_prefill_        = resolve_bool_env("NEFON_GDP_WY_PREFILL", false);
+    gdp_wy_wmma_c16_       = resolve_bool_env("NEFON_GDP_WY_WMMA_C16", false);
+    if (gdp_wy_wmma_c16_) {
+#ifdef NEFON_HAS_GDP_WY_WMMA
+        std::fprintf(stderr,
+            "[nemochonk] NEFON_GDP_WY_WMMA_C16=1 active (W8-10 Split-FP16-3 Block-WY C*=16 for M>=32, M%%16==0)\n");
+#else
+        std::fprintf(stderr,
+            "[nemochonk] NEFON_GDP_WY_WMMA_C16=1 requested, but built without NEFON_HAS_GDP_WY_WMMA; falling back\n");
+#endif
+        std::fflush(stderr);
+    }
     gdp_cder_mode_         = std::clamp(resolve_int_env("NEFON_GDP_CDER_MODE", 0), 0, 1);
     if (gdp_cder_mode_ != 0) {
         std::fprintf(stderr, "[nemochonk] NEFON_GDP_CDER_MODE=%d (selective slow-head CDER active for L > 262144)\n",
@@ -3048,7 +3093,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         dsa_stream_index_env, preview_dsa_kv_host, preview_max_idx_k);
 
     const char* env_sb_str = hf::env::get("NEFON_NEMOCHONK_MOE_SUPER_BATCH");
-    const int env_sb = (env_sb_str && env_sb_str[0]) ? std::clamp(std::atoi(env_sb_str), 0, 4096) : 1024;
+    const int env_sb = (env_sb_str && env_sb_str[0]) ? std::clamp(std::atoi(env_sb_str), 0, 8192) : 1024;
     const int env_prefill_chunk = resolve_int_env("NEFON_NEMOCHONK_PREFILL_CHUNK", 0);
     const bool auto_use_sb =
         checkpoint_has_exl3 && cfg_.num_moe_layers > 0 &&
@@ -3755,6 +3800,34 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     if (!mslot_hit) {
         d_final_read_logit_ = upload_f32("wide_residual_readout.read_logit", size_t(cfg_.num_residuals));
         d_final_norm_w_     = upload_f32("norm.weight", size_t(cfg_.dim));
+        if (lm_head_654::parse_lm_head_tiered_654_env()) {
+            const std::filesystem::path m654_path = std::filesystem::path(model_dir) / "output_654.m654";
+            if (!std::filesystem::exists(m654_path)) {
+                std::fprintf(stderr,
+                    "[nemochonk] NEFON_LM_HEAD_TIERED_654=1: '%s' not found; falling back to w_output_\n",
+                    m654_path.string().c_str());
+            } else {
+                try {
+                    const lm_head_654::Tiered654LmHeadHostImage m654_img =
+                        lm_head_654::load_m654_file(m654_path);
+                    if (!lm_head_654_rt_.upload(m654_img)) {
+                        std::fprintf(stderr,
+                            "[nemochonk] NEFON_LM_HEAD_TIERED_654=1: GPU upload unavailable/failed (requires HIP + NEFON_HAS_V7_RDNA3_KERNELS); falling back to w_output_\n");
+                    } else {
+                        lm_head_654_active_ = true;
+                        std::fprintf(stderr,
+                            "[nemochonk] NEFON_LM_HEAD_TIERED_654=1 loaded '%s' (%.2f MiB resident, -53.44 MiB weights+inv_perm vs 6 bpw output.trellis; keeping w_output_ for batched M>=2/MTP until M654 batched kernel lands)\n",
+                            m654_path.string().c_str(),
+                            double(lm_head_654_rt_.device_bytes()) / (1024.0 * 1024.0));
+                    }
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr,
+                        "[nemochonk] NEFON_LM_HEAD_TIERED_654=1: failed to load '%s' (%s); falling back to w_output_\n",
+                        m654_path.string().c_str(), ex.what());
+                }
+            }
+            std::fflush(stderr);
+        }
         w_output_           = upload_matrix_auto("output", cfg_.vocab_size, cfg_.dim, q_lm_head);
     }
 
@@ -4086,13 +4159,13 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     gdp_wy_shadow_active_ =
         opt_.enable_spec_verify &&
         gdp_wy_shadow_enabled() &&
-        (verify_k_max_ + 1 <= kGdpWyShadowMaxM) &&
+        (verify_k_max_ + 1 <= kGdpWyShadowPrepLdsSafeMaxM) &&
         (QK_H == V_H) &&
         (DK == kGdpWyShadowDk) &&
         (DV == kGdpWyShadowDv) &&
         (R_HH == kGdpWyShadowR) &&
         (cfg_.gdp_conv_kernel_size == kGdpWyShadowConvK);
-    gdp_wy_max_m_ = gdp_wy_shadow_active_ ? std::clamp(verify_k_max_ + 1, 2, kGdpWyShadowMaxM) : 0;
+    gdp_wy_max_m_ = gdp_wy_shadow_active_ ? std::clamp(verify_k_max_ + 1, 2, kGdpWyShadowPrepLdsSafeMaxM) : 0;
     gdp_wy_host_committed_idx_ = 0;
     gdp_ring_slots_ = opt_.enable_spec_verify
         ? (gdp_wy_shadow_active_ ? kGdpWyShadowSlots : std::clamp(verify_k_max_ + 1, 2, MAX_SPEC_K + 1))
@@ -4220,24 +4293,24 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             std::max<size_t>(1, size_t(pb64_max_pages_)), "page_balsa64_active_pages");
         d_pb64_active_count_ = arena_.alloc_typed<int32_t>(1, "page_balsa64_active_count");
         d_pb64_overflow_flag_ = arena_.alloc_typed<int32_t>(1, "page_balsa64_overflow_flag");
-        d_pb64_warm_tau_ = arena_.alloc_typed<float>(size_t(MAX_SPEC_K + 1), "page_balsa64_warm_tau");
-        d_pb64_tau_active_ = arena_.alloc_typed<int32_t>(size_t(MAX_SPEC_K + 1), "page_balsa64_tau_active");
+        d_pb64_warm_tau_ = arena_.alloc_typed<float>(size_t(verify_buf_rows_), "page_balsa64_warm_tau");
+        d_pb64_tau_active_ = arena_.alloc_typed<int32_t>(size_t(verify_buf_rows_), "page_balsa64_tau_active");
         const size_t pb64_prev_topk_elems =
-            size_t(MAX_SPEC_K + 1) * size_t(std::max<int>(1, cfg_.dsa_topk));
+            size_t(verify_buf_rows_) * size_t(std::max<int>(1, cfg_.dsa_topk));
         d_pb64_prev_topk_ = arena_.alloc_typed<int32_t>(pb64_prev_topk_elems, "page_balsa64_prev_topk");
-        d_pb64_prev_counts_ = arena_.alloc_typed<int32_t>(size_t(MAX_SPEC_K + 1), "page_balsa64_prev_counts");
+        d_pb64_prev_counts_ = arena_.alloc_typed<int32_t>(size_t(verify_buf_rows_), "page_balsa64_prev_counts");
         HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_pages_, 0, pb64_entries * sizeof(page_balsa64::PageBalsa64Entry), stream_));
         HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_active_count_, 0, sizeof(int32_t), stream_));
         HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_overflow_flag_, 0, sizeof(int32_t), stream_));
-        HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_warm_tau_, 0, size_t(MAX_SPEC_K + 1) * sizeof(float), stream_));
-        HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_tau_active_, 0, size_t(MAX_SPEC_K + 1) * sizeof(int32_t), stream_));
+        HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_warm_tau_, 0, size_t(verify_buf_rows_) * sizeof(float), stream_));
+        HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_tau_active_, 0, size_t(verify_buf_rows_) * sizeof(int32_t), stream_));
         HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_prev_topk_, 0, pb64_prev_topk_elems * sizeof(int32_t), stream_));
-        HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_prev_counts_, 0, size_t(MAX_SPEC_K + 1) * sizeof(int32_t), stream_));
+        HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_prev_counts_, 0, size_t(verify_buf_rows_) * sizeof(int32_t), stream_));
         const double pb64_mib =
             double(page_balsa64::page_balsa64_vram_bytes(static_cast<size_t>(max_seq_len_), pb64_num_layers_)) /
             (1024.0 * 1024.0);
         const double pb64_prev_kib =
-            double((pb64_prev_topk_elems + size_t(MAX_SPEC_K + 1)) * sizeof(int32_t)) / 1024.0;
+            double((pb64_prev_topk_elems + size_t(verify_buf_rows_)) * sizeof(int32_t)) / 1024.0;
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
         const longctx4m::LongCtx4MConfig lc_cfg = longctx4m::load_longctx_4m_config_from_env();
         longctx4m::LongCtx4MBudgetRequest lc_req{};
@@ -4318,7 +4391,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         d_mtp_normed_        = arena_.alloc_typed<float>(size_t(H), "mtp_normed");
         d_mtp_sc_in_         = arena_.alloc_typed<float>(size_t(H), "mtp_sc_in");
         if (opt_.enable_spec_verify) {
-            d_verify_hiddens_ = arena_.alloc_typed<float>(size_t(MAX_SPEC_K + 1) * size_t(H), "verify_hiddens");
+            d_verify_hiddens_ = arena_.alloc_typed<float>(size_t(verify_buf_rows_) * size_t(H), "verify_hiddens");
         }
     }
 
@@ -4497,14 +4570,14 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         // Size above worst-case M <= MAX_SPEC_K + 1 EXL3 Split-K bump allocator usage
         // (part_cap <= min(16 MiB, 32 * M * max(H, sh_ff) * 4 B) + a1_rot + alignment headroom).
         const size_t max_sh_dim = size_t(std::max(H, sh_ff));
-        const size_t max_sh_m = size_t(MAX_SPEC_K + 1);
+        const size_t max_sh_m = size_t(verify_buf_rows_);
         const size_t dag_sc_bytes = std::max<size_t>(
             8ULL << 20,
             std::min<size_t>(16ULL << 20, max_sh_m * max_sh_dim * sizeof(float) * 32ULL) +
                 max_sh_m * max_sh_dim * sizeof(uint16_t) + (1ULL << 20));
         shexp_scratch_bf16_elems_ = (dag_sc_bytes + sizeof(__nv_bfloat16) - 1) / sizeof(__nv_bfloat16);
         d_shexp_scratch_bf16_ = arena_.alloc_typed<__nv_bfloat16>(shexp_scratch_bf16_elems_, "shexp_dag_scratch_bf16");
-        d_shexp_routed_out_ = arena_.alloc_typed<float>(size_t(MAX_SPEC_K + 1) * size_t(H), "shexp_dag_routed_out");
+        d_shexp_routed_out_ = arena_.alloc_typed<float>(size_t(verify_buf_rows_) * size_t(H), "shexp_dag_routed_out");
     }
     const int max_moe_e = std::max(cfg_.max_moe_num_experts(), mtp_.num_experts);
     d_router_logits_ = arena_.alloc_typed<float>(size_t(MS) * size_t(std::max(1, max_moe_e)), "router_logits");
@@ -4528,7 +4601,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     //     (alloc_bytes >= (MAX_SPEC_K+1) * max_seq_len_ * 4 B always, so FP32 decode can never overflow!).
     const bool use_stream_index = dsa_stream_index_env && (max_idx_k <= kStreamIndexMaxTopK);
     const StreamIndexSizing idx_sz = compute_idx_score_sizing(
-        static_cast<size_t>(max_seq_len_), MS, MAX_SPEC_K, dsa_idx_bf16_fused_,
+        static_cast<size_t>(max_seq_len_), MS, verify_buf_rows_ - 1, dsa_idx_bf16_fused_,
         use_stream_index,
         need_gdp_qkv_tmp ? (qkv_buf_elems * sizeof(float)) : 0ULL,
         need_gdp_qkv_tmp);
@@ -4647,7 +4720,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                                     size_t(MS) * (size_t(max_moe_ff) + 2ULL * size_t(cfg_.moe_latent_dim));
         scratch_bf16_elems_ = std::max(gemm_scratch, moe_scratch);
         if (has_exl3_backbone_ || w_output_.is_exl3) {
-            const size_t lm_head_tmp = size_t(MAX_SPEC_K + 1) * size_t(cfg_.vocab_size) * sizeof(float);
+            const size_t lm_head_tmp = size_t(verify_buf_rows_) * size_t(cfg_.vocab_size) * sizeof(float);
             const size_t exl3_ws_bytes =
                 (64ULL << 20) +
                 size_t(MS) * size_t(max_k_lin) * sizeof(half) +
@@ -4705,23 +4778,24 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         argmax_sc_bytes = std::max(argmax_sc_bytes, NemoChonkMtpNanoSpec::SCRATCH_BYTES_MIN);
     }
     const size_t argmax_sc_floats = (argmax_sc_bytes + sizeof(float) - 1) / sizeof(float);
-    d_logits_           = arena_.alloc_typed<float>(size_t(MAX_SPEC_K + 1) * size_t(cfg_.vocab_size), "logits");
+    const int v_buf_k = std::max(1, verify_buf_rows_ - 1);
+    d_logits_           = arena_.alloc_typed<float>(size_t(verify_buf_rows_) * size_t(cfg_.vocab_size), "logits");
     d_argmax_scratch_    = arena_.alloc_typed<float>(argmax_sc_floats, "argmax_scratch");
-    d_argmax_stage_vals_ = arena_.alloc_typed<float>(size_t(MAX_SPEC_K + 1) * size_t(ARGMAX_STAGE1_CHUNKS), "argmax_stage_vals");
-    d_argmax_stage_idx_  = arena_.alloc_typed<int32_t>(size_t(MAX_SPEC_K + 1) * size_t(ARGMAX_STAGE1_CHUNKS), "argmax_stage_idx");
-    d_argmax_            = arena_.alloc_typed<int32_t>(MAX_SPEC_K + 1, "argmax");
-    d_draft_pairs_      = arena_.alloc_typed<uint32_t>(size_t(2 * MAX_SPEC_K), "draft_argmax_prob_pairs");
+    d_argmax_stage_vals_ = arena_.alloc_typed<float>(size_t(verify_buf_rows_) * size_t(ARGMAX_STAGE1_CHUNKS), "argmax_stage_vals");
+    d_argmax_stage_idx_  = arena_.alloc_typed<int32_t>(size_t(verify_buf_rows_) * size_t(ARGMAX_STAGE1_CHUNKS), "argmax_stage_idx");
+    d_argmax_            = arena_.alloc_typed<int32_t>(verify_buf_rows_, "argmax");
+    d_draft_pairs_      = arena_.alloc_typed<uint32_t>(size_t(2 * v_buf_k), "draft_argmax_prob_pairs");
     d_draft_pair_       = d_draft_pairs_;
-    d_dsa_ctrl_         = arena_.alloc_typed<int32_t>(size_t(MAX_SPEC_K + 2), "dsa_ctrl");
+    d_dsa_ctrl_         = arena_.alloc_typed<int32_t>(size_t(verify_buf_rows_ + 1), "dsa_ctrl");
     d_dsa_pos_          = d_dsa_ctrl_;
     d_dsa_toks_         = d_dsa_ctrl_ + 1;
-    d_sample_draft_ids_ = arena_.alloc_typed<int32_t>(MAX_SPEC_K, "sample_draft_ids");
-    d_sample_out_       = arena_.alloc_typed<GpuSampleRowOut>(MAX_SPEC_K + 1, "sample_out");
+    d_sample_draft_ids_ = arena_.alloc_typed<int32_t>(v_buf_k, "sample_draft_ids");
+    d_sample_out_       = arena_.alloc_typed<GpuSampleRowOut>(verify_buf_rows_, "sample_out");
     d_mtp_ctrl_         = arena_.alloc_typed<int32_t>(2, "mtp_draft_ctrl");
     d_mtp_tok_in_       = d_mtp_ctrl_;
     d_mtp_pos_          = d_mtp_ctrl_ + 1;
     d_turbo_v3_ctrl_    = arena_.alloc_typed<TurboV3DraftCtrl>(1, "turbo_v3_ctrl");
-    d_mtp_tok_ids_      = arena_.alloc_typed<int32_t>(size_t(MAX_SPEC_K + 1), "mtp_kv_tok_ids");
+    d_mtp_tok_ids_      = arena_.alloc_typed<int32_t>(size_t(verify_buf_rows_), "mtp_kv_tok_ids");
     if (w_output_.is_q4) {
         const size_t q4_sc = static_cast<size_t>(std::max(1, q4_trunk_argmax_scratch_elems(w_output_.rows)));
         d_q4_argmax_vals_   = arena_.alloc_typed<float>(q4_sc, "q4_argmax_vals");
@@ -5530,7 +5604,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     if (moe_shexp_parallel_dag_ && runtime_lora_max_rank_ > 0) {
         shexp_lora_tmp_rank_ = runtime_lora_max_rank_;
         d_shexp_lora_tmp_ = arena_.alloc_typed<float>(
-            3ULL * size_t(MAX_SPEC_K + 1) * size_t(shexp_lora_tmp_rank_), "shexp_dag_lora_tmp");
+            3ULL * size_t(verify_buf_rows_) * size_t(shexp_lora_tmp_rank_), "shexp_dag_lora_tmp");
     }
 
     // 6. Hand ALL remaining Static GPU Arena VRAM to NemoChonkMoePool (Tier-0 MXFP4 LRU+LFU)
@@ -5975,7 +6049,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     use_m1_graphs_ = (hf::env::get("NEFON_NEMOCHONK_NO_HIP_GRAPH") == nullptr);
     const bool mtp_default_graphs = use_m1_graphs_ && (!mtp_has_moe_experts || moe_pool_.is_full_vram_exl3());
     use_mtp_graphs_ = use_m1_graphs_ && resolve_bool_env("NEFON_NEMOCHONK_MTP_GRAPHS", mtp_default_graphs);
-    mtp_chain_k_ = std::clamp(resolve_int_env("NEFON_NEMOCHONK_MTP_CHAIN_K", 1), 0, MAX_SPEC_K);
+    mtp_chain_k_ = std::clamp(
+        resolve_int_env("NEFON_MTP_CHAIN_K", resolve_int_env("NEFON_NEMOCHONK_MTP_CHAIN_K", 1)),
+        0, runtime_max_spec_k_);
     turbochip_v3_enabled_ = resolve_bool_env("NEFON_TURBOCHIP_V3", false);
     turbochip_v3_bellman_ = resolve_bool_env("NEFON_TURBOCHIP_V3_BELLMAN", false);
     {
@@ -6036,7 +6112,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     m1_whole_graph_clock_ = 0;
 
     h_logits_.resize(size_t(cfg_.vocab_size), 0.0f);
-    h_verify_logits_.resize(size_t(MAX_SPEC_K + 1) * size_t(cfg_.vocab_size), 0.0f);
+    h_verify_logits_.resize(size_t(verify_buf_rows_) * size_t(cfg_.vocab_size), 0.0f);
 
     // 8. Setup Host-RAM Prefix Ring Cache + Disk Spill + CacheScout
     const size_t mtp_kv_block_bytes = has_mtp()
@@ -6790,7 +6866,7 @@ void NemoChonkEngine::refresh_page_balsa64_tail_pages(int start_tok, int count) 
     const bool log_pb64 = resolve_bool_env("NEFON_DSA_PAGE_BALSA64_LOG", false);
     const bool emit_diag =
         pb64_prune_consumer_ready_ && pb64_prune_calls_ > 0 &&
-        start_tok >= 65536 && count <= (MAX_SPEC_K + 1) &&
+        start_tok >= 65536 && count <= verify_buf_rows_ &&
         d_pb64_active_count_ != nullptr && d_pb64_overflow_flag_ != nullptr &&
         d_pb64_tau_active_ != nullptr &&
         (log_pb64 || pb64_mark_diag_logged(this));
@@ -7260,10 +7336,10 @@ void NemoChonkEngine::reset_sequence() {
             HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_overflow_flag_, 0, sizeof(int32_t), stream_));
         }
         if (d_pb64_tau_active_) {
-            HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_tau_active_, 0, size_t(MAX_SPEC_K + 1) * sizeof(int32_t), stream_));
+            HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_tau_active_, 0, size_t(verify_buf_rows_) * sizeof(int32_t), stream_));
         }
         if (d_pb64_prev_counts_) {
-            HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_prev_counts_, 0, size_t(MAX_SPEC_K + 1) * sizeof(int32_t), stream_));
+            HF_CUDA_CHECK(cudaMemsetAsync(d_pb64_prev_counts_, 0, size_t(verify_buf_rows_) * sizeof(int32_t), stream_));
         }
         pb64_last_active_count_ = 0;
         pb64_last_pruned_pages_ = 0;
@@ -7614,7 +7690,45 @@ void NemoChonkEngine::run_mixer(
                 d_buf_g_, d_buf_beta_sig_, M, V_H, R_HH, stream_,
                 gdp_decay_shift_, cder_ratio);
             if (prof_chunk_active_) prof_mark(kProfDense);
-            if (gdp_wy_prefill_ && M >= 32 && ssm_hist == nullptr && d_scratch_bf16_ != nullptr) {
+            bool wy_wmma_dispatched = false;
+#ifdef NEFON_HAS_GDP_WY_WMMA
+            if (gdp_wy_wmma_c16_ && M >= 32 && (M % gdp_wy_wmma::kChunkC) == 0 &&
+                QK_H == gdp_wy_wmma::kHeads && V_H == gdp_wy_wmma::kHeads &&
+                DK == gdp_wy_wmma::kDk && DV == gdp_wy_wmma::kDv && R_HH == gdp_wy_wmma::kR &&
+                ssm_hist == nullptr && d_scratch_bf16_ != nullptr) {
+                const size_t wy_wmma_need = gdp_wy_wmma::gdp_wy_wmma_scratch_bytes(M, V_H);
+                const uintptr_t sc_raw = reinterpret_cast<uintptr_t>(d_scratch_bf16_);
+                const uintptr_t sc_aln = (sc_raw + 15ULL) & ~uintptr_t(15ULL);
+                const size_t sc_pad = size_t(sc_aln - sc_raw);
+                if (wy_wmma_need > 0 && wy_wmma_need <= gdp_wy_wmma::kScratchBytesPerLayer &&
+                    sc_pad + wy_wmma_need <= avail_sc_bytes) {
+                    const int cur_slot = (d_gdp_ring_slot_ != nullptr)
+                        ? (gdp_ring_slot_ % std::max(1, gdp_ring_slots_))
+                        : 0;
+                    gdp_wy_wmma::GdpWyWmmaArgs wa{};
+                    wa.qkv_convolved = d_buf_qkv_;
+                    wa.g_f32         = d_buf_g_;
+                    wa.beta_f32      = d_buf_beta_sig_;
+                    wa.T_scratch     = reinterpret_cast<float*>(sc_aln);
+                    wa.scratch_bytes = avail_sc_bytes - sc_pad;
+                    wa.state_f32     = ssm_st + size_t(cur_slot) * gdp_state_elems_;
+                    wa.out_f32       = d_buf_gdp_out_;
+                    wa.M    = M;
+                    wa.H_QK = QK_H;
+                    wa.H_V  = V_H;
+                    wa.DK   = DK;
+                    wa.DV   = DV;
+                    if (!gdp_wy_wmma::launch_gdp_wy_stage1_T(wa, stream_) ||
+                        !gdp_wy_wmma::launch_gdp_wy_stage23_fused_wmma(wa, stream_)) {
+                        throw std::runtime_error("NemoChonkEngine: GDP-H3 WY WMMA C16 launch failed");
+                    }
+                    wy_wmma_dispatched = true;
+                }
+            }
+#endif
+            if (wy_wmma_dispatched) {
+                // Handled by W8-10 Split-FP16-3 Block-WY C*=16 kernels above.
+            } else if (gdp_wy_prefill_ && M >= 32 && ssm_hist == nullptr && d_scratch_bf16_ != nullptr) {
                 launch_gdp_recurrence_h3_wy_fp32(
                     d_buf_qkv_, d_buf_g_, d_buf_beta_sig_, ssm_st, d_buf_gdp_out_,
                     d_scratch_bf16_, avail_sc_bytes,
@@ -8465,7 +8579,7 @@ void NemoChonkEngine::run_block_multi(
         moe_shexp_parallel_dag_ && shexp_stream_ != nullptr &&
         has_shexp_events &&
         d_shexp_scratch_bf16_ != nullptr && d_shexp_routed_out_ != nullptr &&
-        M <= MAX_SPEC_K + 1 && !prof_chunk_active_ && !kv_prefetch_active_ &&
+        M <= verify_buf_rows_ && !prof_chunk_active_ && !kv_prefetch_active_ &&
         bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3 &&
         moe_pool_.is_exl3_mode() &&
         (!has_shexp_lora || (d_shexp_lora_tmp_ != nullptr && shexp_lora_tmp_rank_ >= runtime_lora_max_rank_));
@@ -9165,7 +9279,7 @@ void NemoChonkEngine::forward_chunk(
     const bool straddles_dsa_topk =
         (cfg_.num_dsa_layers > 0 && past_len < cfg_.dsa_topk && past_len + M > cfg_.dsa_topk);
     const bool can_verify_graph =
-        (M >= 2 && M <= MAX_SPEC_K + 1) &&
+        (M >= 2 && M <= verify_buf_rows_) &&
         use_verify_graphs_ && !audit_dumper_.enabled() && !cder_dynamic_active &&
         (cfg_.num_moe_layers == 0 || moe_pool_.is_full_vram_exl3()) &&
         save_spec_hist && compute_logits && all_token_logits &&
@@ -9176,7 +9290,7 @@ void NemoChonkEngine::forward_chunk(
         (can_m1_whole_graph || can_verify_graph) &&
         (d_tok_emb_mapped_ != nullptr) && !tok_emb_wide_ &&
         (d_dsa_ctrl_ != nullptr) && (h_dsa_ctrl_ != nullptr) && (d_dsa_toks_ != nullptr) &&
-        (M <= MAX_SPEC_K + 1);
+        (M <= verify_buf_rows_);
 
     const bool prof_this_chunk =
         prefill_profile_enabled_ && (M > 1) && !save_spec_hist && !all_token_logits && !can_verify_graph;
@@ -10089,7 +10203,7 @@ void NemoChonkEngine::forward_chunk(
 
     // Save trunk hidden state(s) for MTP-3 before LM head
     if (mtp_.loaded) {
-        if (save_spec_hist && d_verify_hiddens_ && M <= MAX_SPEC_K + 1) {
+        if (save_spec_hist && d_verify_hiddens_ && M <= verify_buf_rows_) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
                 d_verify_hiddens_, d_mixed_,
                 size_t(M) * size_t(H) * sizeof(float),
@@ -10107,7 +10221,7 @@ void NemoChonkEngine::forward_chunk(
         return;
     }
 
-    const int n_out = (all_token_logits && M <= MAX_SPEC_K + 1) ? M : 1;
+    const int n_out = (all_token_logits && M <= verify_buf_rows_) ? M : 1;
     if (n_out == 1) {
         const float* x_head = d_mixed_ + size_t(M - 1) * size_t(H);
         const bool want_d_logits = return_logits || skip_host_sync_if_no_copy;
@@ -10501,7 +10615,9 @@ void NemoChonkEngine::run_gpu_sampler(
     GpuSampleRowOut* out_host)
 {
     const int V = cfg_.vocab_size;
-    const int n_drafts = (draft_ids != nullptr && draft_k > 0) ? std::min(draft_k, MAX_SPEC_K) : 0;
+    const int n_drafts = (draft_ids != nullptr && draft_k > 0)
+        ? std::min({draft_k, MAX_SPEC_K, std::max(0, verify_buf_rows_ - 1)})
+        : 0;
     if (n_drafts > 0 && d_sample_draft_ids_ != nullptr && h_sample_draft_ids_ != nullptr) {
         for (int i = 0; i < n_drafts; ++i) h_sample_draft_ids_[i] = static_cast<int32_t>(draft_ids[i]);
         HF_CUDA_CHECK(cudaMemcpyAsync(
@@ -11245,7 +11361,7 @@ int NemoChonkEngine::draft_mtp(
     }
 
     const int k_cap = (mtp_draft_k_ > 0) ? mtp_draft_k_ : std::min(3, std::max(1, cfg_.mtp_depth));
-    const int k_steps = std::min({max_k, k_cap, MAX_SPEC_K, max_seq_len_ - mtp_kv_pos_});
+    const int k_steps = std::min({max_k, k_cap, MAX_SPEC_K, std::max(0, verify_buf_rows_ - 1), max_seq_len_ - mtp_kv_pos_});
     if (k_steps <= 0) return 0;
     const auto dprof_t0 = mtp_profile_enabled_
         ? std::chrono::steady_clock::now()

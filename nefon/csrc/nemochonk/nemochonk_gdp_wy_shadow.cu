@@ -125,16 +125,14 @@ void gdp_wy_shadow_prep_kernel(
     const bool save_raw = (do_conv && d_qkv_raw_hist != nullptr && d_qkv_raw_hist != qkv_in);
     const bool fused_gates = (a_log != nullptr);
 
-    // LDS budget:
-    //   s_q[11][128] f32    =  5,632 B
-    //   s_k[33][128] f32    = 16,896 B
-    //   s_v[33][64]  f32    =  8,448 B
-    //   s_AT[33][33] f64    =  8,712 B
-    //   s_a_row[33]  f64    =    264 B
-    //   s_G[33]      f64    =    264 B
-    //   s_b[33]      f64    =    264 B
-    //   Total               = 40,480 B (39.53 KiB <= 48 KiB)
-    __shared__ alignas(16) double s_AT[MAX_N][MAX_N];
+    // LDS budget (M<=17, N<=51; T_wy lives in global T_wy_f64_buf to stay <= 48 KiB on gfx1100):
+    //   s_q[17][128] f32    =  8,704 B
+    //   s_k[51][128] f32    = 26,112 B
+    //   s_v[51][64]  f32    = 13,056 B
+    //   s_a_row[51]  f64    =    408 B
+    //   s_G[51]      f64    =    408 B
+    //   s_b[51]      f64    =    408 B
+    //   Total               = 49,096 B (47.95 KiB <= 48 KiB)
     __shared__ alignas(16) double s_a_row[MAX_N];
     __shared__ alignas(16) double s_G[MAX_N];
     __shared__ alignas(16) double s_b[MAX_N];
@@ -285,7 +283,7 @@ void gdp_wy_shadow_prep_kernel(
         if (c_g_dst != nullptr) c_g_dst[tid] = s_G[tid];
     }
 
-    // 4. Build unit lower-triangular I + A in FP64: A[i,j] = beta_i * exp(G_i - G_j) * (k_i^T k_j).
+    // 4. Build unit lower-triangular I + A in FP64 directly in T_dst (stride N_cap).
     const int tot_pairs = N_cur * N_cur;
     for (int idx = tid; idx < tot_pairs; idx += 256) {
         const int i = idx / N_cur;
@@ -303,31 +301,24 @@ void gdp_wy_shadow_prep_kernel(
             }
             val = s_b[i] * exp(s_G[i] - s_G[j]) * dot;
         }
-        s_AT[i][j] = val;
+        T_dst[size_t(i) * size_t(N_cap) + size_t(j)] = val;
     }
     __syncthreads();
 
-    // 5. Exact in-place unit lower-triangular inversion T = (I + A)^(-1) in FP64.
+    // 5. Exact in-place unit lower-triangular inversion T = (I + A)^(-1) in FP64 in T_dst.
     //    Strictly CTA-uniform barrier outside threadIdx checks.
     for (int i = 1; i < N_cur; ++i) {
-        if (tid < i) s_a_row[tid] = s_AT[i][tid];
+        if (tid < i) s_a_row[tid] = T_dst[size_t(i) * size_t(N_cap) + size_t(tid)];
         __syncthreads();
         if (tid < i) {
             const int j = tid;
             double sum = 0.0;
             for (int k = j; k < i; ++k) {
-                sum = fma(s_a_row[k], s_AT[k][j], sum);
+                sum = fma(s_a_row[k], T_dst[size_t(k) * size_t(N_cap) + size_t(j)], sum);
             }
-            s_AT[i][j] = -sum;
+            T_dst[size_t(i) * size_t(N_cap) + size_t(j)] = -sum;
         }
         __syncthreads();
-    }
-
-    // Persist exact FP64 T_wy matrix [N_cur, N_cur] (stride N_cap).
-    for (int idx = tid; idx < tot_pairs; idx += 256) {
-        const int i = idx / N_cur;
-        const int j = idx - i * N_cur;
-        T_dst[size_t(i) * size_t(N_cap) + size_t(j)] = s_AT[i][j];
     }
 
     // 6. Compute W[i, d] = sum_{j<=i} T[i,j] * beta[j] * exp(G[j]) * Kn[j, d] (FP64 accum -> FP32)
@@ -344,7 +335,7 @@ void gdp_wy_shadow_prep_kernel(
         const int d = idx - i * DK;
         double acc = 0.0;
         for (int j = 0; j <= i; ++j) {
-            acc = fma(s_AT[i][j] * s_a_row[j], double(s_k[j][d]), acc);
+            acc = fma(T_dst[size_t(i) * size_t(N_cap) + size_t(j)] * s_a_row[j], double(s_k[j][d]), acc);
         }
         W_dst[size_t(i) * size_t(DK) + size_t(d)] = float(acc);
     }
@@ -353,7 +344,7 @@ void gdp_wy_shadow_prep_kernel(
         const int d = idx - i * DV;
         double acc = 0.0;
         for (int j = 0; j <= i; ++j) {
-            acc = fma(s_AT[i][j] * s_b[j], double(s_v[j][d]), acc);
+            acc = fma(T_dst[size_t(i) * size_t(N_cap) + size_t(j)] * s_b[j], double(s_v[j][d]), acc);
         }
         U_dst[size_t(i) * size_t(DV) + size_t(d)] = float(acc);
     }

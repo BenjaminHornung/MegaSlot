@@ -2580,7 +2580,7 @@ void test_weg1_part_a_cpu() {
                   NemoChonkEngine::resolve_mtp_draft_k(0, 3, "1") == 1 &&
                   NemoChonkEngine::resolve_mtp_draft_k(0, 3, "6") == 6 &&
                   NemoChonkEngine::resolve_mtp_draft_k(1, 3, "3") == 1 &&
-                  NemoChonkEngine::resolve_mtp_draft_k(9, 2, nullptr) == NemoChonkEngine::MAX_SPEC_K &&
+                  NemoChonkEngine::resolve_mtp_draft_k(9, 2, nullptr) == NemoChonkEngine::DEFAULT_MAX_SPEC_K &&
                   NemoChonkEngine::resolve_mtp_draft_k(0, 2, nullptr) == 2,
               "MTP draft_k resolution: default=mtp_depth, CLI/env support up to MAX_SPEC_K=6");
     }
@@ -3945,7 +3945,7 @@ void test_serving_quick_wins_cpu() {
         check(NemoChonkEngine::resolve_verify_k_max(0, 3, nullptr) == 3 &&
               NemoChonkEngine::resolve_verify_k_max(0, 3, "6") == 6 &&
               NemoChonkEngine::resolve_verify_k_max(5, 3, "6") == 5 &&
-              NemoChonkEngine::resolve_verify_k_max(9, 3, nullptr) == NemoChonkEngine::MAX_SPEC_K &&
+              NemoChonkEngine::resolve_verify_k_max(9, 3, nullptr) == NemoChonkEngine::DEFAULT_MAX_SPEC_K &&
               NemoChonkEngine::resolve_verify_k_max(0, 2, "0") == 2,
               "resolve_verify_k_max separates verify capacity from mtp_draft_k with safe auto default");
         const char* argv_vk[] = {"nefon-serve", "--model", "/tmp/m", "--verify-k-max", "6"};

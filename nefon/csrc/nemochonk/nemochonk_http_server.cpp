@@ -35,7 +35,7 @@ namespace nemochonk {
 
 namespace {
 
-constexpr int kMaxSpecDraft = 8;
+constexpr int kMaxSpecDraft = 16;
 
 static uint64_t splitmix64(uint64_t& x) {
     uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
@@ -112,6 +112,80 @@ static std::vector<std::string> parse_stops(const nlohmann::json& body, const ch
         }
     }
     return out;
+}
+
+// R11-1: Configurable HTTP read/write timeouts for 512K/1M/4M/8M cold prefills.
+// Default 3600s when max_ctx > 1048576, else 1800s; override via NEFON_HTTP_TIMEOUT_SEC (clamped [60, 86400]).
+static int resolve_http_timeout_sec(int max_ctx) noexcept {
+    const int default_sec = (max_ctx > kNative1MSeqLen) ? 3600 : 1800;
+    const char* raw = hf::env::get("NEFON_HTTP_TIMEOUT_SEC");
+    if (!raw || raw[0] == '\0') return default_sec;
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(raw, &end, 10);
+    if (errno != 0 || end == raw) return default_sec;
+    while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (*end != '\0' || v <= 0) return default_sec;
+    return static_cast<int>(std::clamp<long>(v, 60L, 86400L));
+}
+
+// R11-3: Opt-in NEFON_INFGRAM_LIVE_DRAFT=1 (default 0 = shadow-only telemetry).
+static bool resolve_infgram_live_draft_from_env() noexcept {
+    const char* s = hf::env::get("NEFON_INFGRAM_LIVE_DRAFT");
+    if (!s || !s[0]) return false;
+    return std::strcmp(s, "1") == 0 || std::strcmp(s, "true") == 0 ||
+           std::strcmp(s, "on") == 0 || std::strcmp(s, "yes") == 0;
+}
+
+// Chains lock-free RCU InfGramAdapter lookups into a multi-token continuation draft
+// when CLM misses and NEFON_INFGRAM_LIVE_DRAFT=1 is active.
+static int fill_infgram_continuation_draft(
+    const InfGramServerAdapter& adapter,
+    const int64_t* history,
+    size_t hist_len,
+    int max_k,
+    int32_t* out_buf,
+    size_t* out_matched_len = nullptr,
+    uint16_t min_scale = 8u) noexcept
+{
+    if (out_matched_len) *out_matched_len = 0;
+    if (!adapter.enabled() || !history || !out_buf || max_k <= 0) return 0;
+    if (hist_len < infgram::kScales[0]) return 0;
+
+    constexpr size_t kTailCap = 32;
+    uint32_t tail[kTailCap] = {};
+    size_t tail_len = std::min(hist_len, kTailCap);
+    const size_t base = hist_len - tail_len;
+    for (size_t i = 0; i < tail_len; ++i) {
+        const int64_t t = history[base + i];
+        if (t < 0 || t > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+            return 0;
+        }
+        tail[i] = static_cast<uint32_t>(t);
+    }
+
+    int written = 0;
+    uint16_t first_scale = 0;
+    for (int step = 0; step < max_k; ++step) {
+        const InfGramProposal prop = adapter.propose_next_token(tail, tail_len);
+        if (prop.decision != InfGramProposal::Decision::Hit) break;
+        if (step == 0 && prop.matched_scale < min_scale) break;
+        if (prop.proposed_token > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) break;
+        if (step == 0) first_scale = prop.matched_scale;
+
+        out_buf[written++] = static_cast<int32_t>(prop.proposed_token);
+        if (tail_len < kTailCap) {
+            tail[tail_len++] = prop.proposed_token;
+        } else {
+            std::memmove(tail, tail + 1, (kTailCap - 1) * sizeof(uint32_t));
+            tail[kTailCap - 1] = prop.proposed_token;
+        }
+    }
+    if (out_matched_len && written > 0) {
+        *out_matched_len = static_cast<size_t>(std::max<uint16_t>(
+            first_scale, static_cast<uint16_t>(kClmSpecMinSuffixLen)));
+    }
+    return written;
 }
 
 // W5-PersistV3: resolve NEFON_PERSIST_V3 (default 0) and NEFON_PERSIST_EXIT_LAMBDA
@@ -2665,14 +2739,16 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     }();
     const int eng_vcap_cfg = engine_.verify_capacity();
     const int eng_vk_max = engine_.verify_k_max();
-    const int eff_verify_k = std::min(6, (eng_vk_max > 0) ? eng_vk_max : ((eng_vcap_cfg > 0) ? eng_vcap_cfg : 6));
+    const int eff_verify_k = std::min(kMaxSpecDraft, (eng_vk_max > 0) ? eng_vk_max : ((eng_vcap_cfg > 0) ? eng_vcap_cfg : 6));
     const int adaedl_max_k = [&]() {
         const char* s = hf::env::get("NEFON_NEMOCHONK_ADAEDL_MAX_K");
-        if (s && s[0]) return std::clamp(std::atoi(s), 0, 6);
-        // Default AdaEDL burst up to verify_capacity (up to K=6 when engine ring allows it!)
-        if (eng_vcap_cfg > 0) return std::min(6, eng_vcap_cfg);
-        return (mtp_draft_k_ >= 3) ? 6 : mtp_draft_k_;
+        if (s && s[0]) return std::clamp(std::atoi(s), 0, eff_verify_k);
+        // Default AdaEDL burst up to verify_capacity (bounded by eff_verify_k!)
+        if (eng_vcap_cfg > 0) return std::min(eff_verify_k, eng_vcap_cfg);
+        return (mtp_draft_k_ >= 3) ? std::min(eff_verify_k, 6) : mtp_draft_k_;
     }();
+    const bool infgram_live_draft =
+        infgram_drafter_enabled_ && infgram_adapter_.enabled() && resolve_infgram_live_draft_from_env();
     const int eff_mtp_k = (eng_vcap_cfg > 0)
         ? std::min(std::max(mtp_draft_k_, adaedl_max_k), eng_vcap_cfg)
         : std::max(mtp_draft_k_, adaedl_max_k);
@@ -2929,14 +3005,15 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 if (can_ngram && max_dk >= 2 && tail_n >= 3) {
                     const int min_ng = (tail_n >= 4) ? 3 : 3;
                     suf_dk = suffix_idx.query_tail(
-                        history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, 6),
+                        history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, eff_verify_k),
                         suf_buf, min_ng, &suf_matched_len);
                     suf_dk = trim_draft_barrier(suf_buf, suf_dk);
                     suf_src = suffix_source_for_match_len(suf_matched_len);
                 }
 
-                int32_t clm_buf[kClmMaxSpecLen] = {};
+                int32_t clm_buf[kMaxSpecDraft] = {};
                 int clm_dk = 0;
+                bool clm_buf_from_infgram = false;
                 size_t clm_matched_len = 0;
                 uint8_t clm_matched_scope = params.clm_scope_id;
                 int32_t clm_ctx[kClmSpecMaxSuffixLen] = {};
@@ -2959,6 +3036,20 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                         }
                     } else {
                         clm_dk = 0;
+                    }
+                }
+                if (clm_dk == 0 && infgram_live_draft && max_dk >= 2) {
+                    size_t ig_matched_len = 0;
+                    const int ig_max_k = std::min(max_dk, eff_verify_k);
+                    clm_dk = fill_infgram_continuation_draft(
+                        infgram_adapter_, history.data(), history.size(),
+                        ig_max_k, clm_buf, &ig_matched_len);
+                    if (clm_dk > 0) {
+                        clm_dk = trim_draft_barrier(clm_buf, clm_dk);
+                        if (clm_dk > 0) {
+                            clm_buf_from_infgram = true;
+                            clm_matched_len = std::min<size_t>(ig_matched_len, kClmSpecMaxSuffixLen);
+                        }
                     }
                 }
 
@@ -3002,12 +3093,14 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 } else if (dec.source == clm_src && clm_dk >= 1 && dec.k >= 1) {
                     dk = std::min(dec.k, clm_dk);
                     for (int i = 0; i < dk; ++i) draft_buf[i] = clm_buf[i];
-                    clm_draft_used = true;
-                    clm_last_suffix_len = clm_matched_len;
-                    clm_last_scope = clm_matched_scope;
-                    const size_t soff = clm_ctx_len - clm_matched_len;
-                    for (size_t i = 0; i < clm_matched_len; ++i) {
-                        clm_last_suffix[i] = clm_ctx[soff + i];
+                    if (!clm_buf_from_infgram) {
+                        clm_draft_used = true;
+                        clm_last_suffix_len = clm_matched_len;
+                        clm_last_scope = clm_matched_scope;
+                        const size_t soff = clm_ctx_len - clm_matched_len;
+                        for (size_t i = 0; i < clm_matched_len; ++i) {
+                            clm_last_suffix[i] = clm_ctx[soff + i];
+                        }
                     }
                 } else if (dec.source == DraftSource::Gaad && gaad_dk >= 1 && dec.k >= 1) {
                     dk = std::min(dec.k, gaad_dk);
@@ -3059,14 +3152,14 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                         // Record abstain cost + failed pos-0 survival so planner adapts quickly on cold prose.
                         evict_planner.record_draft_only(DraftSource::Mtp, 0, static_cast<float>(chosen_draft_ms), chosen_is_probe);
                     } else if (!dec.is_probe && !mtp_hit_barrier && suffix_hybrid &&
-                               dk < (adaptive_mtp_k_enabled ? std::min({max_dk, 6, step_mtp_k_cap}) : std::min(max_dk, 6)) &&
+                               dk < (adaptive_mtp_k_enabled ? std::min({max_dk, eff_verify_k, step_mtp_k_cap}) : std::min(max_dk, eff_verify_k)) &&
                                n_hist >= 4) {
                         int64_t vtail[12];
                         int vn = 0;
                         const int keep_h = std::min(6, n_hist);
                         for (int i = n_hist - keep_h; i < n_hist; ++i) vtail[vn++] = history[static_cast<size_t>(i)];
                         for (int i = 0; i < dk && vn < 12; ++i) vtail[vn++] = static_cast<int64_t>(draft_buf[i]);
-                        const int hybrid_cap = adaptive_mtp_k_enabled ? std::min({max_dk, 6, step_mtp_k_cap}) : std::min(max_dk, 6);
+                        const int hybrid_cap = adaptive_mtp_k_enabled ? std::min({max_dk, eff_verify_k, step_mtp_k_cap}) : std::min(max_dk, eff_verify_k);
                         const int extra_cap = hybrid_cap - dk;
                         int ext_mlen = 0;
                         const int extra_k = suffix_idx.query_tail(
@@ -3081,9 +3174,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 // Legacy path (NEFON_NEMOCHONK_EVICT_PLANNER=0) for A/B comparison.
                 if (ngram_before_mtp && max_dk >= 2 && tail_n >= 4) {
                     // O(1) 4..6-gram lookup across the prompt+history (zero draft GPU cost; verify still costs ~1.02 ms/row).
-                    dk = suffix_idx.query_tail(history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, 6), draft_buf, /*min_ng=*/4);
+                    dk = suffix_idx.query_tail(history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, eff_verify_k), draft_buf, /*min_ng=*/4);
                     dk = trim_draft_barrier(draft_buf, dk);
                 }
+                int32_t clm_buf[kMaxSpecDraft] = {};
+                int clm_dk = 0;
                 if (dk < 2 && can_clm_spec && max_dk >= 2 && n_hist >= static_cast<int>(kClmSpecMinSuffixLen)) {
                     int32_t clm_ctx[kClmSpecMaxSuffixLen] = {};
                     const size_t clm_ctx_len = std::min<size_t>(kClmSpecMaxSuffixLen, static_cast<size_t>(n_hist));
@@ -3091,8 +3186,6 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                     for (size_t i = 0; i < clm_ctx_len; ++i) {
                         clm_ctx[i] = static_cast<int32_t>(history[clm_base + i]);
                     }
-                    int32_t clm_buf[kClmMaxSpecLen] = {};
-                    int clm_dk = 0;
                     size_t matched_len = 0;
                     uint8_t matched_scope = params.clm_scope_id;
                     const int clm_max_k = std::min({max_dk, static_cast<int>(kClmMaxSpecLen), eff_verify_k});
@@ -3112,6 +3205,21 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                             for (size_t i = 0; i < matched_len; ++i) {
                                 clm_last_suffix[i] = clm_ctx[soff + i];
                             }
+                        }
+                    } else {
+                        clm_dk = 0;
+                    }
+                }
+                if (dk < 2 && clm_dk == 0 && infgram_live_draft && max_dk >= 2) {
+                    const int ig_max_k = std::min(max_dk, eff_verify_k);
+                    int ig_dk = fill_infgram_continuation_draft(
+                        infgram_adapter_, history.data(), history.size(),
+                        ig_max_k, clm_buf);
+                    if (ig_dk > 0) {
+                        ig_dk = trim_draft_barrier(clm_buf, ig_dk);
+                        if (ig_dk > dk) {
+                            for (int i = 0; i < ig_dk; ++i) draft_buf[i] = clm_buf[i];
+                            dk = ig_dk;
                         }
                     }
                 }
@@ -3151,14 +3259,14 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                     dk = trim_draft_barrier(draft_buf, dk);
                     const bool mtp_hit_barrier = (dk < pre_ext_dk);
                     if (!mtp_hit_barrier && suffix_hybrid && dk >= 1 &&
-                        dk < (adaptive_mtp_k_enabled ? std::min({max_dk, 6, step_mtp_k_cap}) : std::min(max_dk, 6)) &&
+                        dk < (adaptive_mtp_k_enabled ? std::min({max_dk, eff_verify_k, step_mtp_k_cap}) : std::min(max_dk, eff_verify_k)) &&
                         n_hist >= 4) {
                         int64_t vtail[12];
                         int vn = 0;
                         const int keep_h = std::min(6, n_hist);
                         for (int i = n_hist - keep_h; i < n_hist; ++i) vtail[vn++] = history[static_cast<size_t>(i)];
                         for (int i = 0; i < dk && vn < 12; ++i) vtail[vn++] = static_cast<int64_t>(draft_buf[i]);
-                        const int hybrid_cap = adaptive_mtp_k_enabled ? std::min({max_dk, 6, step_mtp_k_cap}) : std::min(max_dk, 6);
+                        const int hybrid_cap = adaptive_mtp_k_enabled ? std::min({max_dk, eff_verify_k, step_mtp_k_cap}) : std::min(max_dk, eff_verify_k);
                         const int extra_cap = hybrid_cap - dk;
                         const int extra_k = suffix_idx.query_tail(
                             history, vtail, vn, n_hist - 1, extra_cap, draft_buf + dk, /*min_ng=*/4);
@@ -3166,7 +3274,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                     }
                 }
                 if (dk == 0 && can_ngram && max_dk >= 2 && tail_n >= 3) {
-                    dk = suffix_idx.query_tail(history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, 6), draft_buf, /*min_ng=*/3);
+                    dk = suffix_idx.query_tail(history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, eff_verify_k), draft_buf, /*min_ng=*/3);
                 }
                 if (dk == 0 && can_gaad && !think_budget.in_think) {
                     auto gd = gaad.draft(content_tail, max_dk, pos);
@@ -3864,8 +3972,9 @@ void NemoChonkHttpServer::run() {
     httplib::Server svr;
     svr_ptr_.store(&svr, std::memory_order_release);
 
-    svr.set_read_timeout(600, 0);
-    svr.set_write_timeout(600, 0);
+    const int http_timeout_sec = resolve_http_timeout_sec(effective_max_ctx());
+    svr.set_read_timeout(http_timeout_sec, 0);
+    svr.set_write_timeout(http_timeout_sec, 0);
     svr.set_keep_alive_max_count(128);
     const size_t http_payload_max_bytes =
         resolve_http_payload_max_bytes(hf::env::get("NEFON_HTTP_MAX_PAYLOAD_MIB"));

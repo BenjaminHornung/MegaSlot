@@ -89,9 +89,12 @@ static void test_8m_budget_report() {
 
     const auto rep196 = pipe.budget_report(8ULL * 1024ULL * 1024ULL);
     CHECK(rep196.valid, "8M EDEN 196B budget report valid");
+    CHECK(rep196.sid_cache_vram_mib == 2.25, "8M EDEN 196B SID-Cache exact 2.25 MiB (no 8x overcount)");
     CHECK(rep196.vram_safe, "8M EDEN 196B VRAM_extra <= 600 MiB");
     CHECK(rep196.ddr5_safe, "8M EDEN 196B DDR5 <= 16 GiB");
     CHECK(rep196.pinned_safe, "8M EDEN 196B Pinned <= 64 MiB");
+    CHECK(rep196.causal_prefill_index_safe && rep196.causal_prefill_index_ddr5_gib == 0.0,
+          "8M EDEN 196B causal_prefill_index disabled -> 0 GiB");
     CHECK(rep196.all_safe, "8M EDEN 196B all_safe");
 
     std::printf(
@@ -436,9 +439,10 @@ static void test_layer_adaptive_budget_report() {
           "legacy 196 B budget_report unchanged (12.25 GiB @ 8M)");
     CHECK(la.l1_split_orvq_vram_mib == eden_rep.l1_split_orvq_vram_mib &&
               la.sid_cache_vram_mib == eden_rep.sid_cache_vram_mib &&
+              la.sid_cache_vram_mib == 2.25 &&
               la.pinned_staging_mib == eden_rep.pinned_staging_mib &&
               la.tombstone_bitmap_mib == eden_rep.tombstone_bitmap_mib,
-          "L1/SID/pinned/tombstone models identical to budget_report");
+          "L1/SID(2.25 MiB)/pinned/tombstone models identical to budget_report");
     CHECK(la.hot_kv_vram_mib < eden_rep.hot_kv_vram_mib, "Hot-KV VRAM shrinks with 169 B rows");
 
     std::printf("[BUDGET 8M LAYER-ADAPTIVE] rows={%u,%u,%u,%u,%u,%u,%u,%u} B, mean=%.2f B/tok/L, "
@@ -1121,6 +1125,207 @@ static void test_nope_physical_kv_compaction() {
         hot_remapped_hits, k_fetch_before, k_fetch_after);
 }
 
+// ============================================================================
+// Test 10 (R11-6 P2-3): Sparse-Hole Zero-Fill in compact_live_kv_nope()
+// ============================================================================
+static void test_sparse_hole_compaction_zero_fill() {
+    std::printf("--- R11-6 P2-3: compact_live_kv_nope sparse-hole zero-fill ---\n");
+    using Pipe = rt8m::EightMRuntimePipeline;
+
+    rt8m::EightMRuntimeConfig cfg{};
+    cfg.num_dsa_layers       = 2;
+    cfg.max_seq_tokens       = 256ULL;
+    cfg.chunk_tokens         = 64ULL;
+    cfg.hot_slots_per_layer  = 128ULL;
+    cfg.max_verify_rows      = 2ULL;
+    cfg.max_topk_per_row     = 32ULL;
+    cfg.half_buffer_bytes    = 1ULL << 20;
+
+    // 10a. Destination new_pos had a prior occupant; src old_pos is a hole on layer 1.
+    {
+        Pipe pipe;
+        CHECK(pipe.init(cfg), "sparse-hole pipeline init (10a)");
+
+        std::array<float, eden::kHeadDim> k{}, v{};
+        std::vector<eden::EdenK4V2Slot> l0_orig(32);
+        for (uint32_t t = 0u; t < 32u; ++t) {
+            fill_deterministic_kv(t + 100u, k.data(), v.data());
+            CHECK(pipe.prefill_append_token(0, t, k.data(), v.data()), "prefill l0 [0,32)");
+            CHECK(pipe.read_eden_slot(0, t, l0_orig[t]), "snapshot l0 slot");
+        }
+        // Only write [0, 16) on layer 1 (non-zero sentinel values); [16, 32) remain unwritten holes.
+        for (uint32_t t = 0u; t < 16u; ++t) {
+            fill_deterministic_kv(t + 5000u, k.data(), v.data());
+            CHECK(pipe.prefill_append_token(1, t, k.data(), v.data()), "prefill l1 [0,16)");
+        }
+        // Confirm sparse holes exist on layer 1 before compaction.
+        for (uint32_t t = 16u; t < 32u; ++t) {
+            CHECK(pipe.pool().row_ptr(1, t) == nullptr, "l1 old_pos is sparse hole before compact");
+        }
+
+        // Tombstone [0, 16) -> old [16, 32) compacts into new [0, 16).
+        CHECK(pipe.tombstone_range(0u, 16u) == 16ULL, "tombstoned [0,16)");
+        const auto cs = pipe.compact_live_kv_nope();
+        CHECK(cs.ok && cs.live_tokens == 16u && cs.reclaimed_tokens == 16u,
+              "sparse-hole compaction succeeded (32 -> 16)");
+        // 16 moved on l0 + 16 zero-filled on l1 = 32 rows.
+        CHECK(cs.bytes_moved == 32ULL * cfg.row_bytes,
+              "bytes_moved counts both l0 moves and l1 zero-fills");
+
+        eden::EdenK4V2Slot zero_slot{};
+        bool l0_exact = true;
+        bool l1_zeroed = true;
+        for (uint32_t np = 0u; np < 16u; ++np) {
+            eden::EdenK4V2Slot s0{}, s1{};
+            CHECK(pipe.read_eden_slot(0, np, s0), "read compacted l0 slot");
+            CHECK(pipe.read_eden_slot(1, np, s1), "read zero-filled l1 slot");
+            if (std::memcmp(&s0, &l0_orig[np + 16u], sizeof(s0)) != 0) l0_exact = false;
+            if (std::memcmp(&s1, &zero_slot, sizeof(s1)) != 0) l1_zeroed = false;
+        }
+        CHECK(l0_exact, "l0 live rows [16,32) compacted bit-exact to [0,16)");
+        CHECK(l1_zeroed, "l1 sparse-hole destinations [0,16) zero-filled (0 stale bytes)");
+    }
+
+    // 10b. Empty destination remains nullptr (no spurious write/alloc for empty-to-empty hole).
+    {
+        Pipe pipe;
+        CHECK(pipe.init(cfg), "sparse-hole pipeline init (10b)");
+
+        std::array<float, eden::kHeadDim> k{}, v{};
+        for (uint32_t t = 0u; t < 32u; ++t) {
+            fill_deterministic_kv(t + 200u, k.data(), v.data());
+            CHECK(pipe.prefill_append_token(0, t, k.data(), v.data()), "prefill l0 [0,32)");
+        }
+        // Only write [0, 8) on layer 1; [8, 32) are unwritten holes.
+        for (uint32_t t = 0u; t < 8u; ++t) {
+            fill_deterministic_kv(t + 6000u, k.data(), v.data());
+            CHECK(pipe.prefill_append_token(1, t, k.data(), v.data()), "prefill l1 [0,8)");
+        }
+
+        CHECK(pipe.tombstone_range(0u, 16u) == 16ULL, "tombstoned [0,16)");
+        const auto cs = pipe.compact_live_kv_nope();
+        CHECK(cs.ok && cs.live_tokens == 16u, "10b compaction succeeded");
+        // 16 moved on l0 + 8 zero-filled on l1 (positions [0,8)) = 24 rows.
+        CHECK(cs.bytes_moved == 24ULL * cfg.row_bytes,
+              "bytes_moved skips empty-to-empty holes [8,16) on l1");
+
+        eden::EdenK4V2Slot zero_slot{};
+        for (uint32_t np = 0u; np < 8u; ++np) {
+            eden::EdenK4V2Slot s1{};
+            CHECK(pipe.read_eden_slot(1, np, s1) &&
+                      std::memcmp(&s1, &zero_slot, sizeof(s1)) == 0,
+                  "occupied l1 destination [0,8) zero-filled");
+        }
+        for (uint32_t np = 8u; np < 16u; ++np) {
+            CHECK(pipe.pool().row_ptr(1, np) == nullptr,
+                  "previously empty l1 destination [8,16) stays nullptr");
+        }
+    }
+}
+
+// ============================================================================
+// Test 11 (R11-1): Exact 8M Budget Closure & Causal Prefill Index FP32 Guard
+// ============================================================================
+static void test_8m_budget_closure_and_causal_index_guard() {
+    std::printf("--- R11-1: exact 8M budget closure & FP32 causal_prefill_index guard ---\n");
+    using Pipe = rt8m::EightMRuntimePipeline;
+    using Prec = rt8m::CausalPrefillIndexPrecision;
+    constexpr uint64_t k1M = 1ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t k8M = 8ULL * 1024ULL * 1024ULL;
+
+    // 11a. Exact 2.25 MiB SID-Cache & full 8M envelope closure (S=16K and S=32K).
+    {
+        rt8m::EightMRuntimeConfig cfg{};
+        cfg.num_dsa_layers      = 8;
+        cfg.max_seq_tokens      = k8M;
+        cfg.chunk_tokens        = 1024ULL;
+        cfg.hot_slots_per_layer = 32768ULL; // 60 MiB Hot-KV VRAM @ 240 B
+        cfg.max_verify_rows     = 7ULL;
+        cfg.max_topk_per_row    = 2048ULL;
+        cfg.use_eden_196b       = false;
+        cfg.row_bytes           = hf::nemochonk::kLazyKvBridgeK4V2RowBytes; // 240 B
+
+        Pipe pipe;
+        CHECK(pipe.init(cfg), "8M 240B S=32K pipeline init");
+        const auto r = pipe.budget_report(k8M);
+        CHECK(r.valid && r.all_safe, "8M 240B S=32K all_safe");
+        CHECK(r.sid_cache_vram_mib == 2.25, "SID-Cache exact 2.25 MiB (fixed from 18.0 MiB)");
+        CHECK(std::fabs(r.hot_kv_vram_mib - 60.0) < 1e-9, "Hot-KV S=32K == 60.0 MiB");
+        CHECK(r.total_vram_extra_mib <= 600.0, "VRAM extra <= 600 MiB @ 8M S=32K");
+        CHECK(r.pageable_ddr5_gib == 15.0 && r.pageable_ddr5_gib <= 22.0, "DDR5 == 15.0 GiB <= 22 GiB");
+        CHECK(r.pinned_staging_mib == 32.0, "bounce ring pinned == 32 MiB");
+
+        // R11-1 fixed WSL2 pinned allocations (excluding KV/idx which are paged):
+        // 864 (tok_emb) + 192 (idx_stage) + 30.2 (prefix_stage) + 12 (emb) + 1.5 (misc) + 32 (ring) = 1131.7 MiB
+        constexpr double kFixedNonRingPinnedMiB = 1099.7;
+        const double total_pinned_gib = (kFixedNonRingPinnedMiB + r.pinned_staging_mib) / 1024.0;
+        CHECK(total_pinned_gib <= 1.15, "total WSL2 fixed pinned <= 1.15 GiB");
+
+        const auto la = pipe.layer_adaptive_budget_report(k8M);
+        CHECK(la.valid && la.all_safe, "8M layer-adaptive S=32K all_safe");
+        CHECK(la.sid_cache_vram_mib == 2.25, "layer-adaptive SID-Cache exact 2.25 MiB");
+        CHECK(la.total_vram_extra_mib <= 600.0, "layer-adaptive VRAM extra <= 600 MiB");
+        CHECK(la.pageable_ddr5_gib == 10.5625 && la.pageable_ddr5_gib <= 22.0,
+              "layer-adaptive DDR5 == 10.5625 GiB <= 22 GiB");
+        std::printf("  [CLOSURE 8M 240B S=32K] SID=%.2f MiB, HotKV=%.2f MiB, VRAM_extra=%.2f MiB (<=600), "
+                    "DDR5=%.2f GiB (<=22), Pinned_total=%.3f GiB (<=1.15)\n",
+                    r.sid_cache_vram_mib, r.hot_kv_vram_mib, r.total_vram_extra_mib,
+                    r.pageable_ddr5_gib, total_pinned_gib);
+    }
+
+    // 11b. FP32 causal_prefill_index trap (32.25 GiB @ 8M) is rejected by init() above 1M.
+    {
+        rt8m::EightMRuntimeConfig cfg_trap{};
+        cfg_trap.num_dsa_layers       = 8;
+        cfg_trap.max_seq_tokens       = k8M;
+        cfg_trap.chunk_tokens         = 1024ULL;
+        cfg_trap.hot_slots_per_layer  = 16384ULL;
+        cfg_trap.max_verify_rows      = 7ULL;
+        cfg_trap.max_topk_per_row     = 2048ULL;
+        cfg_trap.causal_prefill_index = true;
+        cfg_trap.causal_prefill_index_precision = Prec::Fp32;
+        Pipe p_trap;
+        CHECK(!p_trap.init(cfg_trap), "init() rejects causal_prefill_index > 1M (blocks 32.25 GiB trap)");
+
+        cfg_trap.max_seq_tokens = k1M + 1ULL;
+        CHECK(!p_trap.init(cfg_trap), "init() rejects causal_prefill_index at 1M + 1");
+
+        // Exact accounting in budget_report() / layer_adaptive_budget_report() @ 8M.
+        cfg_trap.max_seq_tokens = k1M;
+        CHECK(p_trap.init(cfg_trap), "init() accepts FP32 causal_prefill_index at 1M cap");
+        const auto rf32 = p_trap.budget_report(k8M);
+        CHECK(rf32.causal_prefill_index_ddr5_gib == 32.25, "FP32 causal_prefill_index @ 8M == 32.25 GiB");
+        CHECK(!rf32.causal_prefill_index_safe && !rf32.ddr5_safe && !rf32.all_safe,
+              "FP32 causal_prefill_index @ 8M flagged unsafe");
+        const auto la_f32 = p_trap.layer_adaptive_budget_report(k8M);
+        CHECK(la_f32.causal_prefill_index_ddr5_gib == 32.25 &&
+                  !la_f32.causal_prefill_index_safe && !la_f32.ddr5_safe && !la_f32.all_safe,
+              "layer-adaptive flags FP32 32.25 GiB trap unsafe");
+
+        // Compact FP16 / INT8 projected index budgets.
+        cfg_trap.causal_prefill_index_precision = Prec::Fp16;
+        cfg_trap.max_ddr5_gib = 22.0;
+        CHECK(p_trap.init(cfg_trap), "init() with FP16 precision accounting");
+        const auto rf16 = p_trap.budget_report(k8M);
+        CHECK(std::fabs(rf16.causal_prefill_index_ddr5_gib - 16.25) < 1e-9,
+              "FP16 causal_prefill_index @ 8M == 16.25 GiB");
+        CHECK(!rf16.ddr5_safe && !rf16.all_safe, "FP16 12.25 + 16.25 = 28.50 GiB exceeds 22 GiB");
+
+        cfg_trap.causal_prefill_index_precision = Prec::Int8;
+        CHECK(p_trap.init(cfg_trap), "init() with INT8 precision accounting");
+        const auto la_i8 = p_trap.layer_adaptive_budget_report(k8M);
+        CHECK(std::fabs(la_i8.causal_prefill_index_ddr5_gib - 8.25) < 1e-9,
+              "INT8 causal_prefill_index @ 8M == 8.25 GiB");
+        CHECK(la_i8.causal_prefill_index_safe && la_i8.ddr5_safe && la_i8.all_safe,
+              "INT8 10.5625 + 8.25 = 18.8125 GiB fits <= 22 GiB DDR5 budget");
+        std::printf("  [CAUSAL IDX @ 8M] FP32=%.2f GiB (blocked), FP16=%.2f GiB, INT8=%.2f GiB (+10.56=%.2f GiB)\n",
+                    rf32.causal_prefill_index_ddr5_gib,
+                    rf16.causal_prefill_index_ddr5_gib,
+                    la_i8.causal_prefill_index_ddr5_gib,
+                    la_i8.pageable_ddr5_gib + la_i8.causal_prefill_index_ddr5_gib);
+    }
+}
+
 int main() {
     test_8m_budget_report();
     test_budget_240b_and_prefill_waves();
@@ -1129,6 +1334,8 @@ int main() {
     test_causal_prefill_screen();
     test_hot_kv_range_invalidation();
     test_nope_physical_kv_compaction();
+    test_sparse_hole_compaction_zero_fill();
+    test_8m_budget_closure_and_causal_index_guard();
     std::printf("\nSUMMARY: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

@@ -6232,6 +6232,189 @@ void nc_exl3_group_scatter_add_f32_kernel(
     atomicAdd(dst + 3, (yv.w * __high2float(s1)) * wt);
 }
 
+// Fused in-place W1 epilogue (FP16 -> FP16, d_h1_y == d_a1_rot):
+// H1 FP16 (already H_128-rotated via W1_eff) -> w1_svh (FP32) -> clamped_relu2
+// (clamped <= 256.0f, safe in FP16) -> w2_suh (FP32) -> WHT-128 -> A1_rot FP16 in-place.
+// Each warp exclusively owns one contiguous 128-half chunk (g, m, nb) and performs
+// the WHT-128 butterfly strictly in registers before writing back to the same address.
+__global__ __launch_bounds__(256)
+void nc_exl3_group_h1_f16_to_a1_rot_inplace_kernel(
+    half* __restrict__ h1_a1_f16,                 // [G, M_pad, FF] read/written in-place
+    const Exl3MoeExpertDev* __restrict__ experts, // [E]
+    const int32_t* __restrict__ group_e,          // [G]
+    const int32_t* __restrict__ group_cnt,        // [G]
+    int M_pad,
+    int m_off,
+    int FF,
+    int E,
+    float clamp_scale)
+{
+    const int nb   = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int m    = (blockIdx.y << 3) + warp;
+    const int g    = blockIdx.z;
+    if (m >= M_pad) return;
+
+    const int e = group_e[g];
+    if (e < 0 || e >= E) return;
+    const Exl3MoeExpertDev& ex = experts[e];
+    if (!ex.w1_svh || !ex.w2_suh) return;
+
+    const int cnt_rem = group_cnt[g] - m_off;
+    const int cnt_g   = (cnt_rem > M_pad) ? M_pad : ((cnt_rem > 0) ? cnt_rem : 0);
+    const int loc     = lane << 2;
+    const int col     = (nb << 7) + loc;
+    const size_t idx  = (static_cast<size_t>(g) * static_cast<size_t>(M_pad) + static_cast<size_t>(m)) * static_cast<size_t>(FF) + col;
+    half* ptr         = h1_a1_f16 + idx;
+
+    if (m >= cnt_g) {
+        *reinterpret_cast<uint2*>(ptr) = make_uint2(0u, 0u);
+        return;
+    }
+
+    const uint2 hv = *reinterpret_cast<const uint2*>(ptr);
+    const half2 h0 = *reinterpret_cast<const half2*>(&hv.x);
+    const half2 h1 = *reinterpret_cast<const half2*>(&hv.y);
+    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(ex.w1_svh + col));
+    const uint2 du = __ldg(reinterpret_cast<const uint2*>(ex.w2_suh + col));
+    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
+    const half2 u0 = *reinterpret_cast<const half2*>(&du.x), u1 = *reinterpret_cast<const half2*>(&du.y);
+
+    float d0 = nemochonk_clamped_relu2(__low2float(h0)  * __low2float(s0),  clamp_scale) * __low2float(u0);
+    float d1 = nemochonk_clamped_relu2(__high2float(h0) * __high2float(s0), clamp_scale) * __high2float(u0);
+    float d2 = nemochonk_clamped_relu2(__low2float(h1)  * __low2float(s1),  clamp_scale) * __low2float(u1);
+    float d3 = nemochonk_clamped_relu2(__high2float(h1) * __high2float(s1), clamp_scale) * __high2float(u1);
+    hf::wht128_warp_f32(d0, d1, d2, d3, lane);
+
+    const half2 o0 = __floats2half2_rn(d0, d1);
+    const half2 o1 = __floats2half2_rn(d2, d3);
+    uint2 ov;
+    ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+    ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(ptr) = ov;
+}
+
+// Weighted scatter-add Y [G, M_pad, L] FP16 (already H_128-rotated via W2_eff)
+// -> y_out_f32[tok] += router_w * (Y * w2_svh). Skips padding rows (m >= cnt_g).
+__global__ __launch_bounds__(256)
+void nc_exl3_group_scatter_add_f16_to_f32_kernel(
+    const half* __restrict__ y_f16,               // [G, M_pad, L]
+    const Exl3MoeExpertDev* __restrict__ experts, // [E]
+    const int32_t* __restrict__ group_e,          // [G]
+    const int32_t* __restrict__ group_cnt,        // [G]
+    const int32_t* __restrict__ group_off,        // [G]
+    const int32_t* __restrict__ hot_pairs,        // [total_hot_pairs]
+    const float* __restrict__ topk_w,             // [M * K]
+    float* __restrict__ y_out_f32,                // [M, L]
+    int M_pad,
+    int m_off,
+    int L,
+    int K,
+    int E)
+{
+    const int nb   = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int m    = (blockIdx.y << 3) + warp;
+    const int g    = blockIdx.z;
+    if (m >= M_pad) return;
+
+    const int e = group_e[g];
+    if (e < 0 || e >= E) return;
+    const Exl3MoeExpertDev& ex = experts[e];
+    if (!ex.w2_svh) return;
+
+    const int cnt_rem = group_cnt[g] - m_off;
+    const int cnt_g   = (cnt_rem > M_pad) ? M_pad : ((cnt_rem > 0) ? cnt_rem : 0);
+    if (m >= cnt_g) return;
+
+    const int loc  = lane << 2;
+    const int col  = (nb << 7) + loc;
+    const int pair = hot_pairs[group_off[g] + m_off + m];
+    const int tok  = pair / K;
+    const float wt = topk_w[pair];
+
+    const size_t idx = (static_cast<size_t>(g) * static_cast<size_t>(M_pad) + static_cast<size_t>(m)) * static_cast<size_t>(L) + col;
+    const uint2 yv   = *reinterpret_cast<const uint2*>(y_f16 + idx);
+    const half2 y0   = *reinterpret_cast<const half2*>(&yv.x);
+    const half2 y1   = *reinterpret_cast<const half2*>(&yv.y);
+    const uint2 sv   = __ldg(reinterpret_cast<const uint2*>(ex.w2_svh + col));
+    const half2 s0   = *reinterpret_cast<const half2*>(&sv.x);
+    const half2 s1   = *reinterpret_cast<const half2*>(&sv.y);
+
+    float* dst = y_out_f32 + static_cast<size_t>(tok) * static_cast<size_t>(L) + col;
+    atomicAdd(dst + 0, (__low2float(y0)  * __low2float(s0))  * wt);
+    atomicAdd(dst + 1, (__high2float(y0) * __high2float(s0)) * wt);
+    atomicAdd(dst + 2, (__low2float(y1)  * __low2float(s1))  * wt);
+    atomicAdd(dst + 3, (__high2float(y1) * __high2float(s1)) * wt);
+}
+
+// Per-pool lazily allocated 2-stream ping-pong state (destroyed in NemoChonkMoePool::release()).
+// Stored in an anonymous-namespace registry keyed by pool pointer so nemochonk_moe_pool.cuh
+// requires zero ABI/header changes.
+struct RocbPingPongState {
+    cudaStream_t dq_stream       = nullptr;
+    cudaEvent_t  ev_dq_done[2]   = {nullptr, nullptr};
+    cudaEvent_t  ev_gemm_done[2] = {nullptr, nullptr};
+    cudaEvent_t  ev_start        = nullptr;
+    cudaEvent_t  ev_join         = nullptr;
+};
+
+static std::mutex& rocb_pp_registry_mtx() {
+    static std::mutex mtx;
+    return mtx;
+}
+
+static std::vector<std::pair<const void*, RocbPingPongState>>& rocb_pp_registry() {
+    static std::vector<std::pair<const void*, RocbPingPongState>> reg;
+    return reg;
+}
+
+static RocbPingPongState ensure_rocb_pingpong_state(const void* pool_key) {
+    std::lock_guard<std::mutex> lk(rocb_pp_registry_mtx());
+    auto& reg = rocb_pp_registry();
+    for (auto& kv : reg) {
+        if (kv.first == pool_key) return kv.second;
+    }
+    RocbPingPongState st{};
+    HF_CUDA_CHECK(cudaStreamCreateWithFlags(&st.dq_stream, cudaStreamNonBlocking));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&st.ev_dq_done[0],   cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&st.ev_dq_done[1],   cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&st.ev_gemm_done[0], cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&st.ev_gemm_done[1], cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&st.ev_start,        cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&st.ev_join,         cudaEventDisableTiming));
+    reg.emplace_back(pool_key, st);
+    return st;
+}
+
+static void destroy_rocb_pingpong_state(const void* pool_key) noexcept {
+    RocbPingPongState st{};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(rocb_pp_registry_mtx());
+        auto& reg = rocb_pp_registry();
+        for (size_t i = 0; i < reg.size(); ++i) {
+            if (reg[i].first == pool_key) {
+                st = reg[i].second;
+                reg.erase(reg.begin() + static_cast<std::ptrdiff_t>(i));
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) return;
+    if (st.dq_stream)       (void)cudaStreamSynchronize(st.dq_stream);
+    if (st.ev_join)         (void)cudaEventDestroy(st.ev_join);
+    if (st.ev_start)        (void)cudaEventDestroy(st.ev_start);
+    if (st.ev_gemm_done[1]) (void)cudaEventDestroy(st.ev_gemm_done[1]);
+    if (st.ev_gemm_done[0]) (void)cudaEventDestroy(st.ev_gemm_done[0]);
+    if (st.ev_dq_done[1])   (void)cudaEventDestroy(st.ev_dq_done[1]);
+    if (st.ev_dq_done[0])   (void)cudaEventDestroy(st.ev_dq_done[0]);
+    if (st.dq_stream)       (void)cudaStreamDestroy(st.dq_stream);
+}
+
 struct Exl3PrefillCtx {
     int E = 0;
     int L = 0;
@@ -6250,6 +6433,7 @@ struct Exl3PrefillCtx {
 };
 
 static bool nc_exl3_rocb_g8_hybrid_dispatch(
+    const void* pool_key,
     const Exl3PrefillCtx& ctx,
     const float* d_x_f32,
     float* d_y_out_f32,
@@ -6271,6 +6455,8 @@ static bool nc_exl3_rocb_g8_hybrid_dispatch(
 
     static const bool env_rocb_g8 = parse_bool_env("NEFON_MOE_EXL3_ROCB_G8", false);
     if (!env_rocb_g8) return false;
+    static const bool env_rocb_fp16_out = parse_bool_env("NEFON_MOE_EXL3_ROCB_FP16_OUT", true);
+    static const bool env_rocb_pingpong = parse_bool_env("NEFON_MOE_EXL3_ROCB_PINGPONG", true);
     static const int env_rocb_mstar = []() {
         if (const char* s = hf::env::get("NEFON_MOE_EXL3_ROCB_MSTAR"); s && s[0]) {
             return std::clamp(std::atoi(s), 1, 4096);
@@ -6296,10 +6482,19 @@ static bool nc_exl3_rocb_g8_hybrid_dispatch(
     const size_t plan_max_bytes    = align256(static_cast<size_t>(E) * 5ULL * sizeof(int32_t));
     const size_t hot_pairs_max_b   = align256(tp * sizeof(int32_t));
     const size_t one_w_bytes       = align256(static_cast<size_t>(FF) * static_cast<size_t>(L) * sizeof(half));
-    const size_t per_tok_bytes =
-        static_cast<size_t>(L) * sizeof(half) +
-        static_cast<size_t>(std::max(FF, L)) * sizeof(float) +
-        static_cast<size_t>(FF) * sizeof(half);
+    // FP16-out (HH_HPA) path:
+    //   d_x_rot  [G, M_pad, L]  FP16 (reused as W2 output d_y_f16 after W1 GEMM finishes; no C==B aliasing!)
+    //   d_h1_a1  [G, M_pad, FF] FP16 (in-place H1 -> A1_rot via nc_exl3_group_h1_f16_to_a1_rot_inplace_kernel!)
+    // Legacy FP32-out (HS_HPA) path:
+    //   d_x_rot  [G, M_pad, L]  FP16
+    //   d_h1_y   [G, M_pad, max(FF, L)] FP32
+    //   d_a1_rot [G, M_pad, FF] FP16
+    const size_t per_tok_bytes = env_rocb_fp16_out
+        ? (static_cast<size_t>(L) * sizeof(half) +
+           static_cast<size_t>(FF) * sizeof(half))
+        : (static_cast<size_t>(L) * sizeof(half) +
+           static_cast<size_t>(std::max(FF, L)) * sizeof(float) +
+           static_cast<size_t>(FF) * sizeof(half));
     // Require room for cold_ids + plan + hot_pairs + >=1 expert (16 tokens) AND cold tail headroom.
     const size_t min_hot_arena = one_w_bytes + align256(16ULL * per_tok_bytes) + 1024ULL;
     const size_t hot_fixed_b   = cold_prefix_bytes + plan_max_bytes + hot_pairs_max_b;
@@ -6370,17 +6565,32 @@ static bool nc_exl3_rocb_g8_hybrid_dispatch(
     uint8_t* hot_arena = base + off;
     const size_t avail_hot_bytes = ws_bytes - off;
 
-    // Verify at least 1 expert (16-token slice) fits in avail_hot_bytes before mutating d_y_out_f32
+    auto calc_w_bytes = [&](int g_try) noexcept -> size_t {
+        return align256(static_cast<size_t>(g_try) * static_cast<size_t>(FF) * static_cast<size_t>(L) * sizeof(half));
+    };
+
+    auto calc_act_bytes = [&](int g_try, int m_pad_try,
+                              size_t& xr_b, size_t& hy_b, size_t& a1_b) noexcept -> size_t {
+        xr_b = align256(static_cast<size_t>(g_try) * static_cast<size_t>(m_pad_try) * static_cast<size_t>(L) * sizeof(half));
+        if (env_rocb_fp16_out) {
+            hy_b = align256(static_cast<size_t>(g_try) * static_cast<size_t>(m_pad_try) * static_cast<size_t>(FF) * sizeof(half));
+            a1_b = 0ULL;
+        } else {
+            const size_t h1_b = align256(static_cast<size_t>(g_try) * static_cast<size_t>(m_pad_try) * static_cast<size_t>(FF) * sizeof(float));
+            const size_t y_b  = align256(static_cast<size_t>(g_try) * static_cast<size_t>(m_pad_try) * static_cast<size_t>(L) * sizeof(float));
+            hy_b = std::max(h1_b, y_b);
+            a1_b = align256(static_cast<size_t>(g_try) * static_cast<size_t>(m_pad_try) * static_cast<size_t>(FF) * sizeof(half));
+        }
+        return xr_b + hy_b + a1_b;
+    };
+
     auto calc_group_bytes = [&](int g_try, int m_pad_try,
                                 size_t& w_b, size_t& xr_b, size_t& hy_b, size_t& a1_b) noexcept -> size_t {
-        w_b  = align256(static_cast<size_t>(g_try) * static_cast<size_t>(FF) * static_cast<size_t>(L) * sizeof(half));
-        xr_b = align256(static_cast<size_t>(g_try) * static_cast<size_t>(m_pad_try) * static_cast<size_t>(L) * sizeof(half));
-        const size_t h1_b = align256(static_cast<size_t>(g_try) * static_cast<size_t>(m_pad_try) * static_cast<size_t>(FF) * sizeof(float));
-        const size_t y_b  = align256(static_cast<size_t>(g_try) * static_cast<size_t>(m_pad_try) * static_cast<size_t>(L) * sizeof(float));
-        hy_b = std::max(h1_b, y_b);
-        a1_b = align256(static_cast<size_t>(g_try) * static_cast<size_t>(m_pad_try) * static_cast<size_t>(FF) * sizeof(half));
-        return w_b + xr_b + hy_b + a1_b;
+        w_b = calc_w_bytes(g_try);
+        return w_b + calc_act_bytes(g_try, m_pad_try, xr_b, hy_b, a1_b);
     };
+
+    // Verify at least 1 expert (16-token slice) fits in avail_hot_bytes before mutating d_y_out_f32
     {
         size_t w0, xr0, hy0, a10;
         if (calc_group_bytes(1, 16, w0, xr0, hy0, a10) > avail_hot_bytes) return false;
@@ -6428,119 +6638,313 @@ static bool nc_exl3_rocb_g8_hybrid_dispatch(
     const float alpha = 1.0f;
     const float beta  = 0.0f;
 
-    auto run_group_slice = [&](int h0, int g_cur, int m_pad, int m_off) {
-        size_t w_b = 0, xr_b = 0, hy_b = 0, a1_b = 0;
-        (void)calc_group_bytes(g_cur, m_pad, w_b, xr_b, hy_b, a1_b);
-        half*  d_w_eff  = reinterpret_cast<half*>(hot_arena);
-        half*  d_x_rot  = reinterpret_cast<half*>(hot_arena + w_b);
-        float* d_h1_y   = reinterpret_cast<float*>(hot_arena + w_b + xr_b);
-        half*  d_a1_rot = reinterpret_cast<half*>(hot_arena + w_b + xr_b + hy_b);
-
-        const int32_t* g_e   = d_hot_e   + h0;
-        const int32_t* g_cnt = d_hot_cnt + h0;
-        const int32_t* g_off = d_hot_off + h0;
-        const int my_blocks  = (m_pad + 7) >> 3;
-
-        // 1) Gather + pre-rotate X -> FP16 [G, M_pad, L]
-        nc_exl3_group_gather_prerot_x_f16_kernel<<<dim3(L >> 7, my_blocks, g_cur), 256, 0, compute_stream>>>(
-            d_x_f32, ctx.d_experts, g_e, g_cnt, g_off, d_hot_pairs,
+    auto launch_gather = [&](int h0, int g_cur, int m_pad, int m_off, half* d_x_rot, cudaStream_t st) {
+        const int my_blocks = (m_pad + 7) >> 3;
+        nc_exl3_group_gather_prerot_x_f16_kernel<<<dim3(L >> 7, my_blocks, g_cur), 256, 0, st>>>(
+            d_x_f32, ctx.d_experts, d_hot_e + h0, d_hot_cnt + h0, d_hot_off + h0, d_hot_pairs,
             d_x_rot, m_pad, m_off, L, K, E);
         HF_CUDA_CHECK(cudaPeekAtLastError());
+    };
 
-        // 2) Dequant W1 (2.5b/3b + H_128_N fold) -> FP16 [G, FF, L]
-        nc_exl3_dequant_group_f16_kernel<253, true, false, false><<<dim3(FF >> 7, L >> 6, g_cur), 256, 0, compute_stream>>>(
-            ctx.d_experts, g_e, d_w_eff, L, FF, E);
+    auto launch_dequant = [&](int h0, int g_cur, bool is_w2, half* d_w_slot, cudaStream_t st) {
+        if (!is_w2) {
+            nc_exl3_dequant_group_f16_kernel<253, true, false, false><<<dim3(FF >> 7, L >> 6, g_cur), 256, 0, st>>>(
+                ctx.d_experts, d_hot_e + h0, d_w_slot, L, FF, E);
+        } else {
+            nc_exl3_dequant_group_f16_kernel<253, true, false, true><<<dim3(L >> 7, FF >> 6, g_cur), 256, 0, st>>>(
+                ctx.d_experts, d_hot_e + h0, d_w_slot, FF, L, E);
+        }
         HF_CUDA_CHECK(cudaPeekAtLastError());
+    };
 
-        // 3) W1 StridedBatchedEx: H1[g]^T = W1_eff[g]^T * X_rot[g]  (FF x M_pad x L)
+    auto launch_w1_gemm = [&](int g_cur, int m_pad, const half* d_w_slot, const half* d_x_rot, void* d_h1_out) {
         const cublasStatus_t st1 = cublasGemmStridedBatchedEx(
             cublas,
             CUBLAS_OP_T, CUBLAS_OP_N,
             FF, m_pad, L,
             &alpha,
-            d_w_eff, CUDA_R_16F, L, static_cast<long long>(FF) * static_cast<long long>(L),
-            d_x_rot, CUDA_R_16F, L, static_cast<long long>(m_pad) * static_cast<long long>(L),
+            d_w_slot, CUDA_R_16F, L, static_cast<long long>(FF) * static_cast<long long>(L),
+            d_x_rot,  CUDA_R_16F, L, static_cast<long long>(m_pad) * static_cast<long long>(L),
             &beta,
-            d_h1_y,  CUDA_R_32F, FF, static_cast<long long>(m_pad) * static_cast<long long>(FF),
+            d_h1_out, env_rocb_fp16_out ? CUDA_R_16F : CUDA_R_32F, FF, static_cast<long long>(m_pad) * static_cast<long long>(FF),
             g_cur,
             CUBLAS_COMPUTE_32F,
             CUBLAS_GEMM_DEFAULT_TENSOR_OP);
         if (st1 != CUBLAS_STATUS_SUCCESS) {
             throw std::runtime_error("nc_exl3_rocb_g8_hybrid_dispatch: W1 cublasGemmStridedBatchedEx failed");
         }
+    };
 
-        // 4) Fused w1_svh -> clamped_relu2 -> w2_suh -> WHT-128 -> A1_rot FP16 [G, M_pad, FF]
-        nc_exl3_group_h1_to_a1_rot_f16_kernel<<<dim3(FF >> 7, my_blocks, g_cur), 256, 0, compute_stream>>>(
-            d_h1_y, ctx.d_experts, g_e, g_cnt, d_a1_rot,
-            m_pad, m_off, FF, E, ctx.clamp_scale);
+    auto launch_h1_to_a1 = [&](int h0, int g_cur, int m_pad, int m_off, void* d_h1_buf, half* d_a1_buf, cudaStream_t st) {
+        const int my_blocks = (m_pad + 7) >> 3;
+        if (env_rocb_fp16_out) {
+            nc_exl3_group_h1_f16_to_a1_rot_inplace_kernel<<<dim3(FF >> 7, my_blocks, g_cur), 256, 0, st>>>(
+                static_cast<half*>(d_h1_buf), ctx.d_experts, d_hot_e + h0, d_hot_cnt + h0,
+                m_pad, m_off, FF, E, ctx.clamp_scale);
+        } else {
+            nc_exl3_group_h1_to_a1_rot_f16_kernel<<<dim3(FF >> 7, my_blocks, g_cur), 256, 0, st>>>(
+                static_cast<const float*>(d_h1_buf), ctx.d_experts, d_hot_e + h0, d_hot_cnt + h0, d_a1_buf,
+                m_pad, m_off, FF, E, ctx.clamp_scale);
+        }
         HF_CUDA_CHECK(cudaPeekAtLastError());
+    };
 
-        // 5) Dequant W2 (2.5b/3b + H_128_N fold) -> FP16 [G, L, FF]
-        nc_exl3_dequant_group_f16_kernel<253, true, false, true><<<dim3(L >> 7, FF >> 6, g_cur), 256, 0, compute_stream>>>(
-            ctx.d_experts, g_e, d_w_eff, FF, L, E);
-        HF_CUDA_CHECK(cudaPeekAtLastError());
-
-        // 6) W2 StridedBatchedEx: Y[g]^T = W2_eff[g]^T * A1_rot[g]  (L x M_pad x FF)
+    auto launch_w2_gemm = [&](int g_cur, int m_pad, const half* d_w_slot, const half* d_a1_in, void* d_y_out) {
         const cublasStatus_t st2 = cublasGemmStridedBatchedEx(
             cublas,
             CUBLAS_OP_T, CUBLAS_OP_N,
             L, m_pad, FF,
             &alpha,
-            d_w_eff,  CUDA_R_16F, FF, static_cast<long long>(L) * static_cast<long long>(FF),
-            d_a1_rot, CUDA_R_16F, FF, static_cast<long long>(m_pad) * static_cast<long long>(FF),
+            d_w_slot, CUDA_R_16F, FF, static_cast<long long>(L) * static_cast<long long>(FF),
+            d_a1_in,  CUDA_R_16F, FF, static_cast<long long>(m_pad) * static_cast<long long>(FF),
             &beta,
-            d_h1_y,   CUDA_R_32F, L, static_cast<long long>(m_pad) * static_cast<long long>(L),
+            d_y_out,  env_rocb_fp16_out ? CUDA_R_16F : CUDA_R_32F, L, static_cast<long long>(m_pad) * static_cast<long long>(L),
             g_cur,
             CUBLAS_COMPUTE_32F,
             CUBLAS_GEMM_DEFAULT_TENSOR_OP);
         if (st2 != CUBLAS_STATUS_SUCCESS) {
             throw std::runtime_error("nc_exl3_rocb_g8_hybrid_dispatch: W2 cublasGemmStridedBatchedEx failed");
         }
+    };
 
-        // 7) Weighted scatter-add Y * w2_svh * router_w -> d_y_out_f32
-        nc_exl3_group_scatter_add_f32_kernel<<<dim3(L >> 7, my_blocks, g_cur), 256, 0, compute_stream>>>(
-            d_h1_y, ctx.d_experts, g_e, g_cnt, g_off, d_hot_pairs,
-            d_topk_weights, d_y_out_f32, m_pad, m_off, L, K, E);
+    auto launch_scatter = [&](int h0, int g_cur, int m_pad, int m_off, const void* d_y_buf, cudaStream_t st) {
+        const int my_blocks = (m_pad + 7) >> 3;
+        if (env_rocb_fp16_out) {
+            nc_exl3_group_scatter_add_f16_to_f32_kernel<<<dim3(L >> 7, my_blocks, g_cur), 256, 0, st>>>(
+                static_cast<const half*>(d_y_buf), ctx.d_experts, d_hot_e + h0, d_hot_cnt + h0, d_hot_off + h0, d_hot_pairs,
+                d_topk_weights, d_y_out_f32, m_pad, m_off, L, K, E);
+        } else {
+            nc_exl3_group_scatter_add_f32_kernel<<<dim3(L >> 7, my_blocks, g_cur), 256, 0, st>>>(
+                static_cast<const float*>(d_y_buf), ctx.d_experts, d_hot_e + h0, d_hot_cnt + h0, d_hot_off + h0, d_hot_pairs,
+                d_topk_weights, d_y_out_f32, m_pad, m_off, L, K, E);
+        }
         HF_CUDA_CHECK(cudaPeekAtLastError());
     };
 
-    // 6) Dispatch sorted-descending hot experts in groups of G in {8, 4, 2, 1}
-    int h0 = 0;
-    while (h0 < num_hot) {
-        const int rem   = num_hot - h0;
-        const int c_max = hot[size_t(h0)].cnt;
-        const int m_pad = ((c_max + 15) / 16) * 16;
+    // 6) Try 2-stream overlapped ping-pong with fixed disjoint W_eff slots:
+    //      buf[0]   = hot_arena
+    //      buf[1]   = hot_arena + w_slot_bytes
+    //      act_base = hot_arena + 2 * w_slot_bytes
+    //    Automatically steps G_pp down 8 -> 6 -> 4 -> 2 -> 1 to fit avail_hot_bytes (+0 MiB VRAM).
+    struct RocbGroupSlice {
+        int h0;
+        int g_cur;
+        int m_pad;
+        int m_off;
+    };
 
-        int g_chosen = 0;
-        for (int g_try : {8, 4, 2, 1}) {
-            if (g_try > rem) continue;
-            size_t wb, xrb, hyb, a1b;
-            if (calc_group_bytes(g_try, m_pad, wb, xrb, hyb, a1b) <= avail_hot_bytes) {
-                g_chosen = g_try;
+    bool ran_pingpong = false;
+    if (env_rocb_pingpong && pool_key != nullptr) {
+        std::vector<RocbGroupSlice> slices;
+        size_t w_slot_bytes = 0;
+        bool plan_ok = false;
+
+        for (int g_cap_raw : {8, 6, 4, 2, 1}) {
+            const int g_cap = std::min(g_cap_raw, num_hot);
+            if (g_cap <= 0) continue;
+            // Avoid duplicate trials when num_hot < g_cap_raw
+            const size_t cand_w_b = calc_w_bytes(g_cap);
+            if (2ULL * cand_w_b >= avail_hot_bytes) continue;
+            const size_t act_budget = avail_hot_bytes - 2ULL * cand_w_b;
+
+            // Only pick g_cap if it fits the hottest slice without forcing unnecessary token slicing
+            const int m_pad_0 = ((hot[0].cnt + 15) / 16) * 16;
+            size_t xr0 = 0, hy0 = 0, a10 = 0;
+            if (g_cap > 1 && calc_act_bytes(g_cap, m_pad_0, xr0, hy0, a10) > act_budget) {
+                continue;
+            }
+            if (g_cap == 1 && calc_act_bytes(1, 16, xr0, hy0, a10) > act_budget) {
+                continue;
+            }
+
+            slices.clear();
+            int actual_max_g = 0;
+            int h0 = 0;
+            bool ok = true;
+            while (h0 < num_hot) {
+                const int rem   = num_hot - h0;
+                const int c_max = hot[size_t(h0)].cnt;
+                const int m_pad = ((c_max + 15) / 16) * 16;
+
+                int g_chosen = 0;
+                const int g_hi = std::min(g_cap, rem);
+                size_t xr_b = 0, hy_b = 0, a1_b = 0;
+                if (calc_act_bytes(g_hi, m_pad, xr_b, hy_b, a1_b) <= act_budget) {
+                    g_chosen = g_hi;
+                } else {
+                    for (int g_try : {6, 4, 2, 1}) {
+                        if (g_try >= g_hi) continue;
+                        if (calc_act_bytes(g_try, m_pad, xr_b, hy_b, a1_b) <= act_budget) {
+                            g_chosen = g_try;
+                            break;
+                        }
+                    }
+                }
+
+                if (g_chosen > 0) {
+                    slices.push_back(RocbGroupSlice{h0, g_chosen, m_pad, 0});
+                    actual_max_g = std::max(actual_max_g, g_chosen);
+                    h0 += g_chosen;
+                } else {
+                    // Single expert exceeds act_budget -> slice its tokens by max_m_slice
+                    int max_m_slice = static_cast<int>(act_budget / std::max<size_t>(1ULL, per_tok_bytes + 64ULL));
+                    max_m_slice = (max_m_slice / 16) * 16;
+                    while (max_m_slice >= 16) {
+                        if (calc_act_bytes(1, max_m_slice, xr_b, hy_b, a1_b) <= act_budget) break;
+                        max_m_slice -= 16;
+                    }
+                    if (max_m_slice < 16) {
+                        ok = false;
+                        break;
+                    }
+                    for (int m_off = 0; m_off < c_max; m_off += max_m_slice) {
+                        const int m_rem = c_max - m_off;
+                        const int m_sl  = ((std::min(m_rem, max_m_slice) + 15) / 16) * 16;
+                        slices.push_back(RocbGroupSlice{h0, 1, m_sl, m_off});
+                    }
+                    actual_max_g = std::max(actual_max_g, 1);
+                    h0 += 1;
+                }
+            }
+
+            if (ok && !slices.empty()) {
+                w_slot_bytes = calc_w_bytes(actual_max_g);
+                plan_ok = true;
                 break;
             }
         }
-        if (g_chosen > 0) {
-            run_group_slice(h0, g_chosen, m_pad, 0);
-            h0 += g_chosen;
-        } else {
-            // Extreme skew fallback: single expert exceeds avail_hot_bytes -> slice its tokens by m_slice
-            const size_t w1_b = align256(static_cast<size_t>(FF) * static_cast<size_t>(L) * sizeof(half));
-            const size_t rem_b = (avail_hot_bytes > w1_b) ? (avail_hot_bytes - w1_b) : 0ULL;
-            int max_m_slice = static_cast<int>(rem_b / std::max<size_t>(1ULL, per_tok_bytes + 64ULL));
-            max_m_slice = (max_m_slice / 16) * 16;
-            while (max_m_slice >= 16) {
+
+        if (plan_ok) {
+            const RocbPingPongState pp = ensure_rocb_pingpong_state(pool_key);
+            half*    d_w_slot[2] = {
+                reinterpret_cast<half*>(hot_arena),
+                reinterpret_cast<half*>(hot_arena + w_slot_bytes)
+            };
+            uint8_t* act_base = hot_arena + 2ULL * w_slot_bytes;
+            const int S = static_cast<int>(slices.size());
+
+            // Strict fork fence: prior compute_stream work (scatter_hot_pairs/memset) happens-before first DQ
+            HF_CUDA_CHECK(cudaEventRecord(pp.ev_start, compute_stream));
+            HF_CUDA_CHECK(cudaStreamWaitEvent(pp.dq_stream, pp.ev_start, 0));
+
+            // Prologue: dequant W1 of slice 0 into slot 0 on dq_stream
+            launch_dequant(slices[0].h0, slices[0].g_cur, /*is_w2=*/false, d_w_slot[0], pp.dq_stream);
+            HF_CUDA_CHECK(cudaEventRecord(pp.ev_dq_done[0], pp.dq_stream));
+
+            for (int s = 0; s < S; ++s) {
+                const RocbGroupSlice& sl = slices[size_t(s)];
+                size_t xr_b = 0, hy_b = 0, a1_b = 0;
+                (void)calc_act_bytes(sl.g_cur, sl.m_pad, xr_b, hy_b, a1_b);
+                half* d_x_rot  = reinterpret_cast<half*>(act_base);
+                void* d_h1_buf = static_cast<void*>(act_base + xr_b);
+                half* d_a1_buf = env_rocb_fp16_out
+                    ? reinterpret_cast<half*>(d_h1_buf)
+                    : reinterpret_cast<half*>(act_base + xr_b + hy_b);
+                // In FP16-out mode, W2 writes into dead d_x_rot (exact shape [G, M_pad, L] FP16)
+                // to avoid C==B aliasing with d_a1_buf (== d_h1_buf).
+                void* d_w2_out = env_rocb_fp16_out ? static_cast<void*>(d_x_rot) : d_h1_buf;
+
+                // Dequant W2 of slice s into slot 1 on dq_stream (wait for previous W2 GEMM if s > 0)
+                if (s > 0) {
+                    HF_CUDA_CHECK(cudaStreamWaitEvent(pp.dq_stream, pp.ev_gemm_done[1], 0));
+                }
+                launch_dequant(sl.h0, sl.g_cur, /*is_w2=*/true, d_w_slot[1], pp.dq_stream);
+                HF_CUDA_CHECK(cudaEventRecord(pp.ev_dq_done[1], pp.dq_stream));
+
+                // 1) Gather + pre-rotate X -> d_x_rot (overlaps DQ(W1) for s==0, DQ(W2) for all s)
+                launch_gather(sl.h0, sl.g_cur, sl.m_pad, sl.m_off, d_x_rot, compute_stream);
+
+                // 2) Wait for W1 in slot 0 -> W1 GEMM -> release slot 0
+                HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, pp.ev_dq_done[0], 0));
+                launch_w1_gemm(sl.g_cur, sl.m_pad, d_w_slot[0], d_x_rot, d_h1_buf);
+                HF_CUDA_CHECK(cudaEventRecord(pp.ev_gemm_done[0], compute_stream));
+
+                // 3) Overlap next slice's W1 DQ into slot 0 with h1_to_a1 + W2 GEMM + scatter_add
+                if (s + 1 < S) {
+                    const RocbGroupSlice& sl_next = slices[size_t(s + 1)];
+                    HF_CUDA_CHECK(cudaStreamWaitEvent(pp.dq_stream, pp.ev_gemm_done[0], 0));
+                    launch_dequant(sl_next.h0, sl_next.g_cur, /*is_w2=*/false, d_w_slot[0], pp.dq_stream);
+                    HF_CUDA_CHECK(cudaEventRecord(pp.ev_dq_done[0], pp.dq_stream));
+                }
+
+                // 4) Fused w1_svh -> clamped_relu2 -> w2_suh -> WHT-128 -> A1_rot
+                launch_h1_to_a1(sl.h0, sl.g_cur, sl.m_pad, sl.m_off, d_h1_buf, d_a1_buf, compute_stream);
+
+                // 5) Wait for W2 in slot 1 -> W2 GEMM -> release slot 1
+                HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, pp.ev_dq_done[1], 0));
+                launch_w2_gemm(sl.g_cur, sl.m_pad, d_w_slot[1], d_a1_buf, d_w2_out);
+                HF_CUDA_CHECK(cudaEventRecord(pp.ev_gemm_done[1], compute_stream));
+
+                // 6) Weighted scatter-add -> d_y_out_f32
+                launch_scatter(sl.h0, sl.g_cur, sl.m_pad, sl.m_off, d_w2_out, compute_stream);
+            }
+
+            // Explicit final join fence on compute_stream before cold tail / return
+            HF_CUDA_CHECK(cudaEventRecord(pp.ev_join, pp.dq_stream));
+            HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, pp.ev_join, 0));
+            ran_pingpong = true;
+        }
+    }
+
+    // 7) Fallback 1-stream serial path (if NEFON_MOE_EXL3_ROCB_PINGPONG=0 or scratch < 2x W_eff + act)
+    if (!ran_pingpong) {
+        auto run_group_slice_serial = [&](int h0, int g_cur, int m_pad, int m_off) {
+            size_t w_b = 0, xr_b = 0, hy_b = 0, a1_b = 0;
+            (void)calc_group_bytes(g_cur, m_pad, w_b, xr_b, hy_b, a1_b);
+            half* d_w_eff  = reinterpret_cast<half*>(hot_arena);
+            half* d_x_rot  = reinterpret_cast<half*>(hot_arena + w_b);
+            void* d_h1_buf = static_cast<void*>(hot_arena + w_b + xr_b);
+            half* d_a1_buf = env_rocb_fp16_out
+                ? reinterpret_cast<half*>(d_h1_buf)
+                : reinterpret_cast<half*>(hot_arena + w_b + xr_b + hy_b);
+            void* d_w2_out = env_rocb_fp16_out ? static_cast<void*>(d_x_rot) : d_h1_buf;
+
+            launch_gather(h0, g_cur, m_pad, m_off, d_x_rot, compute_stream);
+            launch_dequant(h0, g_cur, /*is_w2=*/false, d_w_eff, compute_stream);
+            launch_w1_gemm(g_cur, m_pad, d_w_eff, d_x_rot, d_h1_buf);
+            launch_h1_to_a1(h0, g_cur, m_pad, m_off, d_h1_buf, d_a1_buf, compute_stream);
+            launch_dequant(h0, g_cur, /*is_w2=*/true, d_w_eff, compute_stream);
+            launch_w2_gemm(g_cur, m_pad, d_w_eff, d_a1_buf, d_w2_out);
+            launch_scatter(h0, g_cur, m_pad, m_off, d_w2_out, compute_stream);
+        };
+
+        int h0 = 0;
+        while (h0 < num_hot) {
+            const int rem   = num_hot - h0;
+            const int c_max = hot[size_t(h0)].cnt;
+            const int m_pad = ((c_max + 15) / 16) * 16;
+
+            int g_chosen = 0;
+            for (int g_try : {8, 6, 4, 2, 1}) {
+                if (g_try > rem) continue;
                 size_t wb, xrb, hyb, a1b;
-                if (calc_group_bytes(1, max_m_slice, wb, xrb, hyb, a1b) <= avail_hot_bytes) break;
-                max_m_slice -= 16;
+                if (calc_group_bytes(g_try, m_pad, wb, xrb, hyb, a1b) <= avail_hot_bytes) {
+                    g_chosen = g_try;
+                    break;
+                }
             }
-            if (max_m_slice < 16) max_m_slice = 16; // guaranteed fit by pre-check above
-            for (int m_off = 0; m_off < c_max; m_off += max_m_slice) {
-                const int m_rem = c_max - m_off;
-                const int m_sl  = ((std::min(m_rem, max_m_slice) + 15) / 16) * 16;
-                run_group_slice(h0, 1, m_sl, m_off);
+            if (g_chosen > 0) {
+                run_group_slice_serial(h0, g_chosen, m_pad, 0);
+                h0 += g_chosen;
+            } else {
+                // Extreme skew fallback: single expert exceeds avail_hot_bytes -> slice its tokens by m_slice
+                const size_t w1_b = calc_w_bytes(1);
+                const size_t rem_b = (avail_hot_bytes > w1_b) ? (avail_hot_bytes - w1_b) : 0ULL;
+                int max_m_slice = static_cast<int>(rem_b / std::max<size_t>(1ULL, per_tok_bytes + 64ULL));
+                max_m_slice = (max_m_slice / 16) * 16;
+                while (max_m_slice >= 16) {
+                    size_t wb, xrb, hyb, a1b;
+                    if (calc_group_bytes(1, max_m_slice, wb, xrb, hyb, a1b) <= avail_hot_bytes) break;
+                    max_m_slice -= 16;
+                }
+                if (max_m_slice < 16) max_m_slice = 16; // guaranteed fit by pre-check above
+                for (int m_off = 0; m_off < c_max; m_off += max_m_slice) {
+                    const int m_rem = c_max - m_off;
+                    const int m_sl  = ((std::min(m_rem, max_m_slice) + 15) / 16) * 16;
+                    run_group_slice_serial(h0, 1, m_sl, m_off);
+                }
+                h0 += 1;
             }
-            h0 += 1;
         }
     }
 
@@ -7593,6 +7997,7 @@ void NemoChonkMoePool::release() {
     if (copy_stream_) {
         (void)cudaStreamSynchronize(copy_stream_);
     }
+    destroy_rocb_pingpong_state(this);
     if (exl3_stage_busy_ && ev_exl3_stage_) {
         (void)cudaEventSynchronize(ev_exl3_stage_);
     }
@@ -13292,7 +13697,7 @@ void NemoChonkMoePool::finish_layer(
                 int32_t* d_cold_ids = nullptr;
                 size_t cold_prefix_bytes = 0;
                 if (nc_exl3_rocb_g8_hybrid_dispatch(
-                        pf_ctx, d_x_f32, d_y_out_f32,
+                        this, pf_ctx, d_x_f32, d_y_out_f32,
                         exl3_batch_topk_ids_ptr_, exl3_batch_topk_w_ptr_,
                         M, add_to_y, d_exl3_ws_, exl3_ws_bytes_, cublas, compute_stream,
                         has_cold, d_cold_ids, cold_prefix_bytes)) {

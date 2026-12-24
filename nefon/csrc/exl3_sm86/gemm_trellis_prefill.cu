@@ -2,6 +2,7 @@
 #include "env_compat.hpp"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
+#include "hipblaslt_compat.hpp"
 
 #include <cublas_v2.h>
 #include <algorithm>
@@ -3181,14 +3182,16 @@ void exl3_f16_to_f32_vec_kernel(const half* __restrict__ src, float* __restrict_
     }
 }
 
-// Explicit-budget rocBLAS/cuBLAS prefill path for prerotated inputs (shared by
+// Explicit-budget rocBLAS/cuBLAS/hipBLASLt prefill path for prerotated inputs (shared by
 // launch_exl3_linear_prefill, multi_4out routing, and FFN clamped-ReLU2).
 // Modes:
 //   1 = folded WHT-128 + svh, FP32-accum
 //   2 = folded WHT-128 + svh, FP16-accum
 //   3 = raw FP16 W_raw + FP32-accum + FP32 WHT-128 + svh epilogue
 //   4 = mode=1-H128: folded orthogonal H_128 only + FP32-accum + lightweight svh scale
-bool launch_exl3_linear_prefill_cublas_budget(
+//   5 = hipBLASLt HH_HH + ScaleAlphaVec (SAV): folded H_128 + fused FP32 svh -> FP16
+//       (single coalesced f16->f32 if out_fp32; falls back cleanly to mode 4 if unavailable)
+static bool launch_exl3_linear_prefill_cublas_budget_impl(
     const half* x_rot,
     void* scratch,
     size_t scratch_bytes,
@@ -3198,17 +3201,17 @@ bool launch_exl3_linear_prefill_cublas_budget(
     int M,
     cudaStream_t stream,
     int y_row_stride,
-    int min_m
+    int min_m,
+    int effective_mode
 ) {
-    static const int cublas_mode = []() {
-        const char* s = std::getenv("HF_EXL3_CUBLAS");
-        return s ? std::atoi(s) : 0;
-    }();
     static const int cublas_max_n = []() {
         const char* s = std::getenv("HF_EXL3_CUBLAS_MAX_N");
         return s ? std::atoi(s) : 12288;
     }();
-    if (cublas_mode <= 0 || g_exl3_prefill_cublas == nullptr || x_rot == nullptr || scratch == nullptr ||
+    const bool use_hipblaslt = (effective_mode == 5);
+    if (effective_mode <= 0 || (!use_hipblaslt && g_exl3_prefill_cublas == nullptr) ||
+        (use_hipblaslt && !hf::hipblaslt::available()) ||
+        x_rot == nullptr || scratch == nullptr ||
         M < min_m || w.out_features <= 0 || w.in_features <= 0 || w.out_features > cublas_max_n ||
         (w.in_features & 127) != 0 || (w.out_features & 127) != 0 ||
         w.trellis == nullptr || w.svh == nullptr || !exl3_is_valid_k_code(w.bits)) {
@@ -3216,23 +3219,27 @@ bool launch_exl3_linear_prefill_cublas_budget(
     }
     const bool out_fp32 = (y_f32 != nullptr && y_f16 == nullptr);
     const bool custom_stride = (y_row_stride > 0 && y_row_stride != w.out_features);
-    const bool cublas_ok_stride = (!custom_stride) || (cublas_mode == 3) || (cublas_mode == 4) ||
-                                  (cublas_mode == 1) || (cublas_mode == 2 && out_fp32);
+    const bool cublas_ok_stride = (!custom_stride) || (effective_mode == 3) || (effective_mode == 4) ||
+                                  (effective_mode == 5) || (effective_mode == 1) ||
+                                  (effective_mode == 2 && out_fp32);
     if (!cublas_ok_stride) return false;
 
     const int eff_y_stride = (y_row_stride > 0) ? y_row_stride : w.out_features;
     constexpr size_t kMaxMallWeightChunkBytes = 36ULL << 20; // <= 36 MiB FP16 weight slice (<= 6144 rows @ K=3072)
     const size_t row_w_bytes = static_cast<size_t>(w.in_features) * sizeof(half);
     const bool need_ytmp_f32 =
-        ((cublas_mode == 3) && (!out_fp32 || custom_stride)) ||
-        ((cublas_mode == 4) && !out_fp32);
-    const bool need_ytmp_f16 = (cublas_mode == 2 && out_fp32);
+        ((effective_mode == 3) && (!out_fp32 || custom_stride)) ||
+        ((effective_mode == 4) && !out_fp32);
+    const bool need_ytmp_f16 = ((effective_mode == 2 || effective_mode == 5) && out_fp32);
     const size_t row_y_bytes = need_ytmp_f32
         ? (static_cast<size_t>(M) * sizeof(float))
         : (need_ytmp_f16 ? (static_cast<size_t>(M) * sizeof(half)) : 0ULL);
 
-    if (scratch_bytes <= 4096ULL) return false;
-    const size_t avail = scratch_bytes - 4096ULL;
+    const size_t svh_reserve = use_hipblaslt
+        ? align_up(static_cast<size_t>(w.out_features) * sizeof(float), 256)
+        : 0ULL;
+    if (scratch_bytes <= 4096ULL + svh_reserve) return false;
+    const size_t avail = scratch_bytes - 4096ULL - svh_reserve;
     const size_t max_n_mall = (kMaxMallWeightChunkBytes / row_w_bytes) & ~127ULL;
     const size_t max_n_mem  = (avail / (row_w_bytes + row_y_bytes)) & ~127ULL;
     // Also require y_rot_f32 when mode==3 chunked with out_fp32 (single-chunk can write y_f32 directly).
@@ -3246,9 +3253,9 @@ bool launch_exl3_linear_prefill_cublas_budget(
     // For mode==3, when chunked and out_fp32, write directly to y_f32 + n0 ONLY if contiguous (ldc = eff_y_stride).
     // Wait: exl3_wht128_svh_f32_epilogue_kernel reads y_rot_f32 with row stride tn; if writing directly into
     // y_f32 + n0 with ldc = eff_y_stride, we need y_rot_f32 separate unless single-chunk contiguous!
-    const bool mode3_direct_y = (cublas_mode == 3 && out_fp32 && !custom_stride && !chunked);
-    const bool alloc_y_f32 = (cublas_mode == 3) ? !mode3_direct_y : (cublas_mode == 4 && !out_fp32);
-    const bool alloc_y_f16 = (cublas_mode == 2 && out_fp32);
+    const bool mode3_direct_y = (effective_mode == 3 && out_fp32 && !custom_stride && !chunked);
+    const bool alloc_y_f32 = (effective_mode == 3) ? !mode3_direct_y : (effective_mode == 4 && !out_fp32);
+    const bool alloc_y_f16 = ((effective_mode == 2 || effective_mode == 5) && out_fp32);
     const size_t final_row_y_bytes = alloc_y_f32
         ? (static_cast<size_t>(M) * sizeof(float))
         : (alloc_y_f16 ? (static_cast<size_t>(M) * sizeof(half)) : 0ULL);
@@ -3266,6 +3273,9 @@ bool launch_exl3_linear_prefill_cublas_budget(
 
     ScratchBumpAllocator sb(scratch, scratch_bytes);
     auto* w_eff = sb.alloc_typed<half>(static_cast<size_t>(eff_step_n) * static_cast<size_t>(w.in_features));
+    float* svh_f32 = use_hipblaslt
+        ? sb.alloc_typed<float>(static_cast<size_t>(eff_step_n))
+        : nullptr;
     float* y_tmp_f32 = alloc_y_f32
         ? sb.alloc_typed<float>(static_cast<size_t>(M) * static_cast<size_t>(eff_step_n))
         : nullptr;
@@ -3273,7 +3283,21 @@ bool launch_exl3_linear_prefill_cublas_budget(
         ? sb.alloc_typed<half>(static_cast<size_t>(M) * static_cast<size_t>(eff_step_n))
         : nullptr;
 
-    cublasSetStream(g_exl3_prefill_cublas, stream);
+    void* hlt_ws = nullptr;
+    size_t hlt_ws_bytes = 0;
+    if (use_hipblaslt) {
+        const size_t used_aligned = align_up(sb.used(), 256);
+        if (scratch_bytes > used_aligned) {
+            const size_t rem = (scratch_bytes - used_aligned) & ~255ULL;
+            hlt_ws_bytes = std::min(rem, hf::hipblaslt::MAX_DEFAULT_WORKSPACE_BYTES);
+            if (hlt_ws_bytes > 0) {
+                hlt_ws = sb.alloc(hlt_ws_bytes, 256);
+            }
+        }
+    } else {
+        cublasSetStream(g_exl3_prefill_cublas, stream);
+    }
+
     const float alpha = 1.0f, beta = 0.0f;
     const half alpha_h = __float2half(1.0f), beta_h = __float2half(0.0f);
 
@@ -3282,7 +3306,40 @@ bool launch_exl3_linear_prefill_cublas_budget(
         dim3 dq_grid(tn >> 7, w.in_features >> 6);
         dim3 epi_grid(tn >> 7, (M + 7) / 8);
 
-        if (cublas_mode == 4) {
+        if (effective_mode == 5) {
+            // Mode 5 (hipBLASLt HH_HH + ScaleAlphaVec): fold ONLY orthogonal H_128
+            // into FP16 w_eff and fuse FP32 svh[n] into the Tensile epilogue.
+            exl3_dispatch_bits(w.bits, [&]<int B>() {
+                exl3_dequant_wht_svh_f16_kernel<B, true, false><<<dq_grid, 256, 0, stream>>>(
+                    w.trellis, w.svh, w_eff, w.in_features, tn, n0, w.out_features);
+            });
+            const size_t svh_n = static_cast<size_t>(tn);
+            exl3_f16_to_f32_vec_kernel<<<((svh_n + 3) / 4 + 255) / 256, 256, 0, stream>>>(
+                w.svh + n0, svh_f32, svh_n);
+            half* dst_h = out_fp32 ? y_tmp_f16 : (y_f16 + n0);
+            const int ldc_h = out_fp32 ? tn : eff_y_stride;
+            if (!hf::hipblaslt::gemm_hh_sav(
+                    hf::hipblaslt::OP_T, hf::hipblaslt::OP_N,
+                    tn, M, w.in_features,
+                    w_eff, w.in_features,
+                    x_rot, w.in_features,
+                    dst_h, ldc_h,
+                    svh_f32,
+                    hlt_ws, hlt_ws_bytes,
+                    stream)) {
+                return false;
+            }
+            if (out_fp32) {
+                if (tn == w.out_features && !custom_stride) {
+                    const size_t n_tot = static_cast<size_t>(M) * w.out_features;
+                    exl3_f16_to_f32_vec_kernel<<<((n_tot + 3) / 4 + 255) / 256, 256, 0, stream>>>(
+                        y_tmp_f16, y_f32, n_tot);
+                } else {
+                    exl3_f16_to_f32_2d_kernel<<<epi_grid, 256, 0, stream>>>(
+                        y_tmp_f16, y_f32, M, tn, n0, eff_y_stride);
+                }
+            }
+        } else if (effective_mode == 4) {
             // Mode 4 (mode=1-H128): fold ONLY orthogonal H_128 into FP16 w_eff, apply svh post-GEMM!
             exl3_dispatch_bits(w.bits, [&]<int B>() {
                 exl3_dequant_wht_svh_f16_kernel<B, true, false><<<dq_grid, 256, 0, stream>>>(
@@ -3313,7 +3370,7 @@ bool launch_exl3_linear_prefill_cublas_budget(
                 exl3_svh_f32_to_f16_kernel<<<epi_grid, 256, 0, stream>>>(
                     y_tmp_f32, w.svh, y_f16, M, tn, n0, eff_y_stride);
             }
-        } else if (cublas_mode == 3) {
+        } else if (effective_mode == 3) {
             // Mode 3 (Bit-Exact Lossless): raw FP16 W_raw -> FP32-accum cuBLAS -> FP32 WHT128 + svh!
             float* y_rot_f32 = mode3_direct_y ? y_f32 : y_tmp_f32;
             exl3_dispatch_bits(w.bits, [&]<int B>() {
@@ -3341,7 +3398,7 @@ bool launch_exl3_linear_prefill_cublas_budget(
                 exl3_dequant_wht_svh_f16_kernel<B, true><<<dq_grid, 256, 0, stream>>>(
                     w.trellis, w.svh, w_eff, w.in_features, tn, n0, w.out_features);
             });
-            if (cublas_mode == 2) {
+            if (effective_mode == 2) {
                 half* dst_h = out_fp32 ? y_tmp_f16 : (y_f16 + n0);
                 const int ldc_h = out_fp32 ? tn : eff_y_stride;
                 cublasGemmEx(
@@ -3381,9 +3438,47 @@ bool launch_exl3_linear_prefill_cublas_budget(
     return true;
 }
 
-void launch_exl3_linear_prefill(
+bool launch_exl3_linear_prefill_cublas_budget(
+    const half* x_rot,
+    void* scratch,
+    size_t scratch_bytes,
+    const Exl3Linear& w,
+    float* y_f32,
+    half* y_f16,
+    int M,
+    cudaStream_t stream,
+    int y_row_stride,
+    int min_m
+) {
+    static const int cublas_mode = []() {
+        const char* s = std::getenv("HF_EXL3_CUBLAS");
+        return s ? std::atoi(s) : 0;
+    }();
+    if (cublas_mode <= 0) return false;
+    if (cublas_mode == 5) {
+        if (hf::hipblaslt::available() &&
+            launch_exl3_linear_prefill_cublas_budget_impl(
+                x_rot, scratch, scratch_bytes, w, y_f32, y_f16,
+                M, stream, y_row_stride, min_m, 5)) {
+            return true;
+        }
+        // Clean fallback to mode 4 (rocBLAS mode=1-H128) if hipBLASLt is unavailable or returns 0 algos.
+        if (g_exl3_prefill_cublas != nullptr) {
+            return launch_exl3_linear_prefill_cublas_budget_impl(
+                x_rot, scratch, scratch_bytes, w, y_f32, y_f16,
+                M, stream, y_row_stride, min_m, 4);
+        }
+        return false;
+    }
+    return launch_exl3_linear_prefill_cublas_budget_impl(
+        x_rot, scratch, scratch_bytes, w, y_f32, y_f16,
+        M, stream, y_row_stride, min_m, cublas_mode);
+}
+
+void launch_exl3_linear_prefill_budget(
     const half* x,
     void* scratch,
+    size_t explicit_scratch_bytes,
     const Exl3Linear& w,
     float* y_f32,
     half* y_f16,
@@ -3394,15 +3489,20 @@ void launch_exl3_linear_prefill(
 ) {
     static const int cublas_mode = []() {
         const char* s = std::getenv("HF_EXL3_CUBLAS");
-        return s ? std::atoi(s) : 0; // 1 = folded-WHT+svh FP32-accum, 2 = folded-WHT+svh FP16-accum, 3 = raw-W + FP32-WHT+svh epilogue, 4 = mode=1-H128 (folded H_128 + post-GEMM svh)!
+        return s ? std::atoi(s) : 0; // 1 = folded-WHT+svh FP32-accum, 2 = folded-WHT+svh FP16-accum, 3 = raw-W + FP32-WHT+svh epilogue, 4 = mode=1-H128, 5 = hipBLASLt HH_HH + ScaleAlphaVec!
     }();
     const bool out_fp32 = (y_f32 != nullptr && y_f16 == nullptr);
     const size_t x_bytes = input_prerotated ? 0ULL : (static_cast<size_t>(M) * w.in_features * sizeof(half));
-    const size_t scratch_lim = (!out_fp32 && w.out_features > 4096) ? (128ULL << 20)
-                             : ((M > 1024 && w.out_features > 512) ? (96ULL << 20)
-                             : ((w.out_features <= 512 && w.in_features <= 2048) ? (32ULL << 20) : (64ULL << 20)));
-    const int cublas_min_m = (cublas_mode == 4) ? 128 : 256;
-    if (cublas_mode > 0 && g_exl3_prefill_cublas != nullptr && M >= cublas_min_m &&
+    const size_t default_scratch_lim = (!out_fp32 && w.out_features > 4096) ? (128ULL << 20)
+                                     : ((M > 1024 && w.out_features > 512) ? (96ULL << 20)
+                                     : ((w.out_features <= 512 && w.in_features <= 2048) ? (32ULL << 20) : (64ULL << 20)));
+    const size_t scratch_lim = (explicit_scratch_bytes > 0)
+        ? std::min(explicit_scratch_bytes, default_scratch_lim)
+        : default_scratch_lim;
+    const int cublas_min_m = (cublas_mode == 4 || cublas_mode == 5) ? 128 : 256;
+    const bool cublas_handle_ok = (g_exl3_prefill_cublas != nullptr) ||
+                                  ((cublas_mode == 5) && hf::hipblaslt::available());
+    if (cublas_mode > 0 && cublas_handle_ok && M >= cublas_min_m &&
         scratch_lim > x_bytes + 4096ULL) {
         const auto align256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
         const size_t x_off = align256(x_bytes);
@@ -3429,7 +3529,11 @@ void launch_exl3_linear_prefill(
         }
     }
 
-    ScratchBumpAllocator sb(scratch, 64ULL << 20);
+    // R11-6 P1-2: clamp fallback ScratchBumpAllocator to explicit budget when provided.
+    const size_t fallback_scratch_lim = (explicit_scratch_bytes > 0)
+        ? std::min<size_t>(explicit_scratch_bytes, 64ULL << 20)
+        : (64ULL << 20);
+    ScratchBumpAllocator sb(scratch, fallback_scratch_lim);
     const half* x_rot = x;
     if (!input_prerotated) {
         auto* x_rot_buf = sb.alloc_typed<half>(static_cast<size_t>(M) * w.in_features);
@@ -3493,7 +3597,7 @@ void launch_exl3_linear_prefill(
             const int max_sk_k = (w.in_features >> 5) / 4; // >= 128 K per split
             split_k = std::min(split_k, std::max(1, max_sk_k));
             const size_t plane_bytes = static_cast<size_t>(M) * static_cast<size_t>(w.out_features) * sk_elem_bytes;
-            if (split_k >= 2 && (static_cast<size_t>(split_k) * plane_bytes + x_rot_bytes + 4096ULL) <= (64ULL << 20)) {
+            if (split_k >= 2 && (static_cast<size_t>(split_k) * plane_bytes + x_rot_bytes + 4096ULL) <= fallback_scratch_lim) {
                 const size_t part_elems = static_cast<size_t>(split_k) * static_cast<size_t>(M) * static_cast<size_t>(w.out_features);
                 void* partials = use_sk_fp16
                     ? static_cast<void*>(sb.alloc_typed<half>(part_elems))
@@ -3538,7 +3642,7 @@ void launch_exl3_linear_prefill(
                 const size_t plane_bytes = static_cast<size_t>(M) * static_cast<size_t>(w.out_features) * sk_elem_bytes;
                 const size_t max_sk_mem = (plane_bytes > 0) ? ((32ULL << 20) / plane_bytes) : 1ULL;
                 split_k = std::min(split_k, static_cast<int>(std::max<size_t>(1, max_sk_mem)));
-                if (split_k >= 2 && (static_cast<size_t>(split_k) * plane_bytes + x_rot_bytes + 4096ULL) <= (64ULL << 20)) {
+                if (split_k >= 2 && (static_cast<size_t>(split_k) * plane_bytes + x_rot_bytes + 4096ULL) <= fallback_scratch_lim) {
                     const size_t part_elems = static_cast<size_t>(split_k) * static_cast<size_t>(M) * static_cast<size_t>(w.out_features);
                     void* partials = use_sk_fp16
                         ? static_cast<void*>(sb.alloc_typed<half>(part_elems))
@@ -3627,6 +3731,21 @@ void launch_exl3_linear_prefill(
     };
     exl3_dispatch_bits(w.bits, launch_142t);
     HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_exl3_linear_prefill(
+    const half* x,
+    void* scratch,
+    const Exl3Linear& w,
+    float* y_f32,
+    half* y_f16,
+    int M,
+    cudaStream_t stream,
+    bool input_prerotated,
+    int y_row_stride
+) {
+    launch_exl3_linear_prefill_budget(
+        x, scratch, 0ULL, w, y_f32, y_f16, M, stream, input_prerotated, y_row_stride);
 }
 
 // Fused W1 prefill GEMM -> WHT128 -> w1.svh -> clampedReLU2 -> w2.suh -> WHT128 -> FP16(a1_rot).

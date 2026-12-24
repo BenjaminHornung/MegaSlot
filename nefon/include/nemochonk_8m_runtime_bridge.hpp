@@ -64,6 +64,29 @@ inline constexpr double kDefaultMaxVramExtraMiB    = 600.0;
 inline constexpr double kDefaultMaxDdr5GiB         = 16.0;
 inline constexpr double kDefaultMaxPinnedMiB       = 64.0;
 inline constexpr size_t kDefaultMaxPoolTotalBytes  = 16ULL * kLazyKvGiB;
+inline constexpr size_t kCausalPrefillIndexMaxFp32Tokens = 1048576ULL; // 1M cap (4.03 GiB @ 8L)
+
+// Storage precision model for the opt-in CausalContentBucketScreener index.
+// Note: the underlying CausalContentBucketScreener currently stores FP32 keys
+// (516 B/key/layer = 32.25 GiB @ 8M x 8L); Fp16/Int8 provide exact projected
+// budget accounting for the compact representation.
+enum class CausalPrefillIndexPrecision : uint8_t {
+    Fp32 = 0, // 128 * 4 + 4 = 516 B/key/layer (32.25 GiB @ 8M x 8L)
+    Fp16 = 1, // 128 * 2 + 4 = 260 B/key/layer (16.25 GiB @ 8M x 8L)
+    Int8 = 2, // 128 * 1 + 4 = 132 B/key/layer ( 8.25 GiB @ 8M x 8L)
+};
+
+inline constexpr size_t causal_prefill_index_bytes_per_key(
+    CausalPrefillIndexPrecision prec) noexcept
+{
+    constexpr size_t kDim = longctx_accel::SplitOrvqCertPruner::kHeadDim; // 128
+    switch (prec) {
+        case CausalPrefillIndexPrecision::Fp16: return kDim * 2ULL + sizeof(uint32_t); // 260 B
+        case CausalPrefillIndexPrecision::Int8: return kDim * 1ULL + sizeof(uint32_t); // 132 B
+        case CausalPrefillIndexPrecision::Fp32:
+        default:                                return kDim * 4ULL + sizeof(uint32_t); // 516 B
+    }
+}
 
 // ----------------------------------------------------------------------------
 // Paket #7 P1.8: Layer-Adaptive EDEN Row Budget (asymmetric 8-layer allocation)
@@ -108,11 +131,13 @@ struct EightMRuntimeConfig {
     // cert_prune_topk: >0 enables B*=4 + feasible-16-pattern certified Top-K pruning in plan_decode_wave
     //   (per row: tau_k = K-th largest certified lower bound; S_ub < tau_k => never staged, 0 FN).
     // causal_prefill_index: per-layer CausalContentBucketScreener (P6) for prefill_screen_causal_topk.
-    //   shortcut: the CPU index keeps float32 keys (512 B + 4 B id per key per layer) in host RAM and is
-    //             not part of the DDR5 KV budget; switch to FP8 key storage before enabling it above ~1M tok.
+    //   R11-1 guard: the CPU index currently stores float32 keys (516 B/key/layer = 32.25 GiB @ 8M x 8L),
+    //   so init() rejects enabling it when max_seq_tokens > kCausalPrefillIndexMaxFp32Tokens (1M).
+    //   causal_prefill_index_precision reports exact projected bytes for Fp32/Fp16/Int8 in budget reports.
     size_t   cert_prune_topk        = 0ULL;
     bool     causal_prefill_index   = false;
     size_t   causal_prefill_buckets = 0ULL;   // 0 -> ceil(sqrt(max_seq_tokens)) (M_c = sqrt(L))
+    CausalPrefillIndexPrecision causal_prefill_index_precision = CausalPrefillIndexPrecision::Fp32;
 };
 
 struct EightMBudgetReport {
@@ -126,10 +151,12 @@ struct EightMBudgetReport {
     double total_vram_extra_mib   = 0.0;
     double pinned_staging_mib     = 0.0;
     double tombstone_bitmap_mib   = 0.0;
+    double causal_prefill_index_ddr5_gib = 0.0;
     double pageable_ddr5_gib      = 0.0;
     bool   vram_safe              = false;
     bool   ddr5_safe              = false;
     bool   pinned_safe            = false;
+    bool   causal_prefill_index_safe = true;
     bool   all_safe               = false;
 };
 
@@ -142,6 +169,7 @@ struct EightMLayerAdaptiveBudgetReport {
     std::array<uint16_t, kLayerAdaptiveNumLayers> layer_row_bytes = kLayerAdaptiveRowBytes;
     double mean_row_bytes            = 0.0;                       // 169.00 B/tok/L @ 8 layers
     double pageable_ddr5_gib         = 0.0;                       // 10.5625 GiB @ 8M x 8 L
+    double causal_prefill_index_ddr5_gib = 0.0;
     double baseline_row_bytes        = static_cast<double>(kEdenK4V2RowBytes); // 196 B (cfg.row_bytes)
     double baseline_ddr5_gib         = 0.0;                       // 12.25 GiB @ 8M x 8 L
     double ddr5_saved_gib            = 0.0;                       // 1.6875 GiB
@@ -155,6 +183,7 @@ struct EightMLayerAdaptiveBudgetReport {
     bool   vram_safe                 = false;
     bool   ddr5_safe                 = false;
     bool   pinned_safe               = false;
+    bool   causal_prefill_index_safe = true;
     bool   all_safe                  = false;
 };
 
@@ -242,6 +271,13 @@ public:
             cfg.max_topk_per_row == 0ULL ||
             cfg.half_buffer_bytes == 0ULL ||
             cfg.pcie_bandwidth_gbs <= 0.0) {
+            return false;
+        }
+
+        // R11-1 guard: reject enabling the CPU FP32 causal prefill index above 1M tokens
+        // (8L x 8M x 516 B = 32.25 GiB host RAM trap).
+        if (cfg.causal_prefill_index &&
+            cfg.max_seq_tokens > kCausalPrefillIndexMaxFp32Tokens) {
             return false;
         }
 
@@ -1045,9 +1081,15 @@ public:
                 }
                 const uint8_t* src = pool_.row_ptr(li, static_cast<size_t>(old_pos));
                 if (src == nullptr) {
-                    continue;
+                    // R11-6 P2-3: zero-fill destination new_pos when a previous occupant
+                    // lived there so sparse holes on layer `li` never expose stale bytes.
+                    if (pool_.row_ptr(li, static_cast<size_t>(new_pos)) == nullptr) {
+                        continue;
+                    }
+                    std::memset(scratch_row_buf_.data(), 0, cfg_.row_bytes);
+                } else {
+                    std::memcpy(scratch_row_buf_.data(), src, cfg_.row_bytes);
                 }
-                std::memcpy(scratch_row_buf_.data(), src, cfg_.row_bytes);
                 if (!pool_.write_row(li, static_cast<size_t>(new_pos),
                                      scratch_row_buf_.data(), cfg_.row_bytes)) {
                     return stats;
@@ -1166,9 +1208,12 @@ public:
         const double hot_kv_mib =
             (L * static_cast<double>(cfg_.hot_slots_per_layer) *
              static_cast<double>(cfg_.row_bytes)) / mib;
-        const double sid_mib =
-            (L * static_cast<double>(
-                     longctx_accel::SidCacheWorkingSet::kTargetWorkingSetBytes)) / mib;
+        // R11-1: SidCacheWorkingSet::kTargetWorkingSetBytes (2.25 MiB = 4096 * 8L * 72 B)
+        // already spans all kDefaultNumLayers (8) layers; scale per-layer instead of 8x overcount.
+        const double sid_bytes_per_layer = static_cast<double>(
+            longctx_accel::SidCacheWorkingSet::kTargetWorkingSetBytes /
+            longctx_accel::SidCacheWorkingSet::kDefaultNumLayers);
+        const double sid_mib = (L * sid_bytes_per_layer) / mib;
         const double pinned_mib =
             (2.0 * static_cast<double>(cfg_.half_buffer_bytes)) / mib;
         const double tombstone_mib =
@@ -1177,6 +1222,15 @@ public:
                                 sizeof(uint64_t)) / mib;
         const double ddr5_gib =
             (L * static_cast<double>(max_ctx) * static_cast<double>(cfg_.row_bytes)) / gib;
+        const double causal_idx_gib = cfg_.causal_prefill_index
+            ? (L * static_cast<double>(max_ctx) *
+               static_cast<double>(causal_prefill_index_bytes_per_key(
+                   cfg_.causal_prefill_index_precision))) / gib
+            : 0.0;
+        const bool causal_idx_safe = !cfg_.causal_prefill_index ||
+            ((cfg_.causal_prefill_index_precision != CausalPrefillIndexPrecision::Fp32 ||
+              max_ctx <= kCausalPrefillIndexMaxFp32Tokens) &&
+             (causal_idx_gib <= cfg_.max_ddr5_gib));
 
         r.valid                  = true;
         r.max_ctx_tokens         = static_cast<size_t>(max_ctx);
@@ -1188,11 +1242,13 @@ public:
         r.total_vram_extra_mib   = l1_mib + hot_kv_mib + sid_mib;
         r.pinned_staging_mib     = pinned_mib;
         r.tombstone_bitmap_mib   = tombstone_mib;
+        r.causal_prefill_index_ddr5_gib = causal_idx_gib;
         r.pageable_ddr5_gib      = ddr5_gib;
         r.vram_safe              = (r.total_vram_extra_mib <= cfg_.max_vram_extra_mib);
-        r.ddr5_safe              = (r.pageable_ddr5_gib <= cfg_.max_ddr5_gib);
+        r.ddr5_safe              = (r.pageable_ddr5_gib + causal_idx_gib <= cfg_.max_ddr5_gib);
         r.pinned_safe            = (r.pinned_staging_mib <= cfg_.max_pinned_mib);
-        r.all_safe               = r.vram_safe && r.ddr5_safe && r.pinned_safe;
+        r.causal_prefill_index_safe = causal_idx_safe;
+        r.all_safe               = r.vram_safe && r.ddr5_safe && r.pinned_safe && r.causal_prefill_index_safe;
         return r;
     }
 
@@ -1222,9 +1278,12 @@ public:
             longctx_accel::SplitOrvqCertPruner::vram_mib_at_tokens(max_ctx);
         const double hot_kv_mib =
             (static_cast<double>(cfg_.hot_slots_per_layer) * layer_bytes_sum) / mib;
-        const double sid_mib =
-            (static_cast<double>(L) * static_cast<double>(
-                 longctx_accel::SidCacheWorkingSet::kTargetWorkingSetBytes)) / mib;
+        // R11-1: SidCacheWorkingSet::kTargetWorkingSetBytes (2.25 MiB = 4096 * 8L * 72 B)
+        // already spans all kDefaultNumLayers (8) layers; scale per-layer instead of 8x overcount.
+        const double sid_bytes_per_layer = static_cast<double>(
+            longctx_accel::SidCacheWorkingSet::kTargetWorkingSetBytes /
+            longctx_accel::SidCacheWorkingSet::kDefaultNumLayers);
+        const double sid_mib = (static_cast<double>(L) * sid_bytes_per_layer) / mib;
         const double pinned_mib =
             (2.0 * static_cast<double>(cfg_.half_buffer_bytes)) / mib;
         const double tombstone_mib =
@@ -1232,6 +1291,15 @@ public:
                                     static_cast<size_t>(max_ctx)) *
                                 sizeof(uint64_t)) / mib;
         const double ddr5_gib = (layer_bytes_sum * static_cast<double>(max_ctx)) / gib;
+        const double causal_idx_gib = cfg_.causal_prefill_index
+            ? (static_cast<double>(L) * static_cast<double>(max_ctx) *
+               static_cast<double>(causal_prefill_index_bytes_per_key(
+                   cfg_.causal_prefill_index_precision))) / gib
+            : 0.0;
+        const bool causal_idx_safe = !cfg_.causal_prefill_index ||
+            ((cfg_.causal_prefill_index_precision != CausalPrefillIndexPrecision::Fp32 ||
+              max_ctx <= kCausalPrefillIndexMaxFp32Tokens) &&
+             (causal_idx_gib <= cfg_.max_ddr5_gib));
         const double baseline_gib =
             (static_cast<double>(L) * static_cast<double>(max_ctx) *
              static_cast<double>(cfg_.row_bytes)) / gib;
@@ -1242,6 +1310,7 @@ public:
         r.layer_row_bytes        = kLayerAdaptiveRowBytes;
         r.mean_row_bytes         = layer_bytes_sum / static_cast<double>(L);
         r.pageable_ddr5_gib      = ddr5_gib;
+        r.causal_prefill_index_ddr5_gib = causal_idx_gib;
         r.baseline_row_bytes     = static_cast<double>(cfg_.row_bytes);
         r.baseline_ddr5_gib      = baseline_gib;
         r.ddr5_saved_gib         = baseline_gib - ddr5_gib;
@@ -1255,9 +1324,10 @@ public:
         r.pinned_staging_mib     = pinned_mib;
         r.tombstone_bitmap_mib   = tombstone_mib;
         r.vram_safe              = (r.total_vram_extra_mib <= cfg_.max_vram_extra_mib);
-        r.ddr5_safe              = (r.pageable_ddr5_gib <= cfg_.max_ddr5_gib);
+        r.ddr5_safe              = (r.pageable_ddr5_gib + causal_idx_gib <= cfg_.max_ddr5_gib);
         r.pinned_safe            = (r.pinned_staging_mib <= cfg_.max_pinned_mib);
-        r.all_safe               = r.vram_safe && r.ddr5_safe && r.pinned_safe;
+        r.causal_prefill_index_safe = causal_idx_safe;
+        r.all_safe               = r.vram_safe && r.ddr5_safe && r.pinned_safe && r.causal_prefill_index_safe;
         return r;
     }
 

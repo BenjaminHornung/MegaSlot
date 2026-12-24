@@ -151,6 +151,7 @@ if(NEFON_USE_HIP)
     )
     set_source_files_properties(
         csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu
+        csrc/nemochonk/nemochonk_gdp_wy_wmma.cu
         PROPERTIES
             LANGUAGE HIP
             COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0>"
@@ -166,10 +167,15 @@ if(LIBCURL_FOUND)
     target_link_libraries(nefon_core PUBLIC ${LIBCURL_LIBRARIES})
 endif()
 if(NEFON_USE_HIP)
-    target_sources(nefon_core PRIVATE csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu)
+    target_sources(nefon_core PRIVATE
+        csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu
+        csrc/nemochonk/nemochonk_gdp_wy_wmma.cu)
     target_include_directories(nefon_core BEFORE PUBLIC ${NEFON_HIP_COMPAT_DIR})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
-    target_compile_definitions(nefon_core PUBLIC NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1 NEFON_HAS_V7_RDNA3_KERNELS=1)
+    target_compile_definitions(nefon_core PUBLIC
+        NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1
+        NEFON_HAS_V7_RDNA3_KERNELS=1
+        NEFON_HAS_GDP_WY_WMMA=1)
     if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx12")
         target_compile_definitions(nefon_core PUBLIC NEFON_HIP_WMMA_GFX12=1)
     elseif(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
