@@ -876,10 +876,12 @@ struct OpenAiHttpServer::BatchScheduler {
                                 /*use_prefix_cache=*/true, next_job->system_prefix_len,
                                 next_job->tenant_salt);
                         } else {
-                            owner.engine_.reset_slot(s);
-                            owner.engine_.prefill_slot(
+                            restored = owner.engine_.prefill_slot_with_prefix_cache(
                                 s, next_job->prompt_ids.data(),
-                                static_cast<int>(next_job->prompt_ids.size()), true);
+                                static_cast<int>(next_job->prompt_ids.size()),
+                                /*compute_logits=*/true,
+                                next_job->system_prefix_len,
+                                next_job->tenant_salt);
                         }
                         const int64_t first_id = owner.engine_.sample_token_gpu(next_job->sp, 0);
                         const double prefill_ms = std::chrono::duration<double, std::milli>(

@@ -329,6 +329,14 @@ public:
     int slot_seq_len(int slot) const;
     void reset_slot(int slot);
     const float* prefill_slot(int slot, const int64_t* tokens, int M, bool compute_logits = true);
+    int prefill_slot_with_prefix_cache(
+        int slot,
+        const int64_t* tokens,
+        int M,
+        bool compute_logits = true,
+        int pinned_prefix = 0,
+        Hash128 tenant_salt = {}
+    );
     const float* forward_batch_decode_logits(const int32_t* slot_ids, const int64_t* tokens, int B);
     void forward_batch_decode(
         const int32_t* slot_ids,
