@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <random>
 #include <vector>
 
 using namespace hf::muse_glimmer;
@@ -1171,6 +1172,129 @@ int main() {
         if (!ok_1m) { std::fprintf(stderr, "FAIL: DoSA++ 1M select_pages mismatch\n"); return 1; }
         cudaFree(dq); cudaFree(dpk); cudaFree(dpt); cudaFree(dout_pt);
         cudaFree(dqf); cudaFree(dsc); cudaFree(depast); cudaFree(dpast_dev);
+    }
+
+    // 11. Parity test: Fused attn_combine -> int8 quantization vs unfused attn + launch_mg_f32_to_i8.
+    {
+        const int M = 16, HQ = 32, HKV = 2, D = 128, past = 256, cap = 512;
+        const int QD = HQ * D, KVD = HKV * D, ng = QD >> 5;
+        std::mt19937 rng(1601);
+        std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+        std::vector<float> hq(size_t(M) * QD), hg(size_t(M) * QD);
+        std::vector<__half> hk(size_t(cap) * KVD), hv(size_t(cap) * KVD);
+        for (auto& v : hq) v = ud(rng);
+        for (auto& v : hg) v = ud(rng);
+        for (auto& v : hk) v = __float2half(ud(rng));
+        for (auto& v : hv) v = __float2half(ud(rng));
+
+        float *dq = nullptr, *dg = nullptr, *dout = nullptr, *dpart = nullptr;
+        float *dsc_f = nullptr, *dsm_f = nullptr, *dsc_r = nullptr, *dsm_r = nullptr;
+        int8_t *di8_f = nullptr, *di8_r = nullptr;
+        __half *dk = nullptr, *dv = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&dq, hq.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dg, hg.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dk, hk.size() * sizeof(__half)));
+        HF_CUDA_CHECK(cudaMalloc(&dv, hv.size() * sizeof(__half)));
+        HF_CUDA_CHECK(cudaMalloc(&dout, size_t(M) * QD * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dpart, 16ULL * HQ * 32ULL * (D + 2) * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&di8_f, size_t(M) * QD));
+        HF_CUDA_CHECK(cudaMalloc(&dsc_f, size_t(M) * ng * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dsm_f, size_t(M) * ng * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&di8_r, size_t(M) * QD));
+        HF_CUDA_CHECK(cudaMalloc(&dsc_r, size_t(M) * ng * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dsm_r, size_t(M) * ng * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dg, hg.data(), hg.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dk, hk.data(), hk.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dv, hv.data(), hv.size() * sizeof(__half), cudaMemcpyHostToDevice));
+
+        launch_mg_gqa_attention(dq, dk, dv, dout, past, M, HQ, HKV, D, 2048, cap, stream,
+                                dg, dpart, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                di8_f, dsc_f, dsm_f);
+        launch_mg_gqa_attention(dq, dk, dv, dout, past, M, HQ, HKV, D, 2048, cap, stream,
+                                dg, dpart);
+        launch_mg_f32_to_i8(dout, di8_r, dsc_r, dsm_r, M, QD, stream);
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<int8_t> hi_f(size_t(M) * QD), hi_r(size_t(M) * QD);
+        std::vector<float> hs_f(size_t(M) * ng), hs_r(size_t(M) * ng), hm_f(size_t(M) * ng), hm_r(size_t(M) * ng);
+        HF_CUDA_CHECK(cudaMemcpy(hi_f.data(), di8_f, hi_f.size(), cudaMemcpyDeviceToHost));
+        HF_CUDA_CHECK(cudaMemcpy(hi_r.data(), di8_r, hi_r.size(), cudaMemcpyDeviceToHost));
+        HF_CUDA_CHECK(cudaMemcpy(hs_f.data(), dsc_f, hs_f.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        HF_CUDA_CHECK(cudaMemcpy(hs_r.data(), dsc_r, hs_r.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        HF_CUDA_CHECK(cudaMemcpy(hm_f.data(), dsm_f, hm_f.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        HF_CUDA_CHECK(cudaMemcpy(hm_r.data(), dsm_r, hm_r.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        int max_i8 = 0;
+        float max_sc = 0.0f, max_sm = 0.0f;
+        for (size_t i = 0; i < hi_f.size(); ++i) max_i8 = std::max(max_i8, std::abs(int(hi_f[i]) - int(hi_r[i])));
+        for (size_t i = 0; i < hs_f.size(); ++i) {
+            max_sc = std::max(max_sc, std::fabs(hs_f[i] - hs_r[i]));
+            max_sm = std::max(max_sm, std::fabs(hm_f[i] - hm_r[i]));
+        }
+        std::printf("[test_muse_glimmer] Fused attn->i8 combine (M=16, HQ=32): max_i8=%d max_sc=%.7f max_sm=%.6f\n",
+                    max_i8, max_sc, max_sm);
+        if (max_i8 > 1 || max_sc > 1e-6f || max_sm > 1e-3f) {
+            std::fprintf(stderr, "FAIL: Fused attn->i8 combine mismatch\n");
+            return 1;
+        }
+        cudaFree(dq); cudaFree(dg); cudaFree(dk); cudaFree(dv); cudaFree(dout); cudaFree(dpart);
+        cudaFree(di8_f); cudaFree(dsc_f); cudaFree(dsm_f); cudaFree(di8_r); cudaFree(dsc_r); cudaFree(dsm_r);
+    }
+
+    // 12. Parity test: DoSA++ prefill page selection at M=1024 (verifies 11 local pages + sink + hot pages).
+    {
+        const int M = 1024, HQ = 32, HKV = 2, D = 128, n_pages = 512, topk = 64;
+        const int past_len = n_pages * 128 + 29 - M;
+        std::vector<float> hq(size_t(M) * HQ * D, 0.0f);
+        for (int m = 0; m < M; ++m)
+            for (int h = 0; h < HQ; ++h)
+                hq[(size_t(m) * HQ + h) * D + 0] = 1.0f;
+        std::vector<__half> hpk(size_t(n_pages) * HKV * D, __float2half(0.01f));
+        const int hot[3] = {19, 177, 389};
+        for (int idx = 0; idx < 3; ++idx) {
+            for (int hk = 0; hk < HKV; ++hk) {
+                hpk[size_t(hot[idx]) * HKV * D + hk * D + 0] = __float2half(8.0f - float(idx));
+            }
+        }
+        std::vector<int32_t> hpt(n_pages);
+        for (int p = 0; p < n_pages; ++p) hpt[p] = p;
+        float *dq = nullptr, *dqf = nullptr, *dsc = nullptr;
+        __half *dpk = nullptr;
+        int32_t *dpt = nullptr, *dout_pt = nullptr, *depast = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&dq, hq.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dpk, hpk.size() * sizeof(__half)));
+        HF_CUDA_CHECK(cudaMalloc(&dpt, n_pages * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&dout_pt, topk * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&dqf, HKV * D * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dsc, n_pages * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&depast, sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dpk, hpk.data(), hpk.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dpt, hpt.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        launch_mg_dosa_select_pages(dq, dpk, dpt, dout_pt, dqf, dsc, depast, past_len, nullptr,
+                                    M, HQ, HKV, topk, stream);
+        std::vector<int32_t> got_pt(topk);
+        int32_t got_epast = 0;
+        HF_CUDA_CHECK(cudaMemcpyAsync(got_pt.data(), dout_pt, topk * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(&got_epast, depast, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        bool ok = (got_epast == (topk * 128 + 29 - M));
+        auto has_p = [&](int target) {
+            for (int p : got_pt) if (p == target) return true;
+            return false;
+        };
+        if (!has_p(0)) ok = false;
+        for (int idx = 0; idx < 3; ++idx) if (!has_p(hot[idx])) ok = false;
+        for (int r = n_pages - 11; r < n_pages; ++r) if (!has_p(r)) ok = false;
+        for (int i = 1; i < topk; ++i) if (got_pt[i] <= got_pt[i - 1]) ok = false;
+        std::printf("[test_muse_glimmer] DoSA++ prefill M=1024 (512->64): ok=%d epast=%d\n", int(ok), got_epast);
+        if (!ok) {
+            std::fprintf(stderr, "FAIL: DoSA++ prefill M=1024 mismatch\n");
+            return 1;
+        }
+        cudaFree(dq); cudaFree(dpk); cudaFree(dpt); cudaFree(dout_pt);
+        cudaFree(dqf); cudaFree(dsc); cudaFree(depast);
     }
 
     cudaStreamDestroy(stream);
