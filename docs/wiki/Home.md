@@ -50,6 +50,19 @@ Full log: [`docs/engine_overnight_log_2026_12_23.md`](../engine_overnight_log_20
 
 ---
 
+## Current Status Snapshot — Wave-5 (`d531123`, 2026-12-24) `[M]` on `:4481` (RX 7900 XTX `gfx1100`, ROCm 10.3)
+
+- **GPU Parity Gate:** **`944/944` PASS** (`460/460` VEC4=1 RELU2=1 QKV2=1 + `460/460` VEC4=0 RELU2=0 + `24/24` `K3` `NEFON_GDP_VGPR_FOLD=1` bit-exact `0/0` B1–B4, C1–C3 vs H3 `rel_l2 <= 2.16e-7`) · **CPU CTests:** **`61/61` (100%) PASS** (`test_nemochonk_cpu` `396/396`, `test_sprint_c_ux_and_config` `544/544`).
+- **Native `1M` (`max_ctx=1,048,576`) LIVE:** `10,112/10,112` experts (`100.0%` trunk `9,856/9,856` + `100.0%` `FastMTP v7b` `256/256`) in VRAM, `kv_host=ON` (`WHT K4V2` pinned host RAM), `idx_int4=ON` (`648 MiB` VRAM), **`24,158.7 / 24,516.8 MiB`** (`358.1 MiB` free at boot, `277.7 MiB` free at `131,351` tokens), `Slot 0` + `Slot 1 B1` + `Slot 2` (`c1_software`, `c3_terminal_code_specialist`, `c2a_ui_text`) + `OP-Diag` + `Decensor`.
+- **Native `1M` `131,351`-Tok Mixed Code+Docs+DE NIAH:** **`100%` exact PASS** (`VERIDIAN-COMPASS-91427` / `84.2 °C`), **`1,683.2 tok/s`** prefill (eager w/ audit dump), **`76.75 tok/s`** eager decode (`spec_avg=2.78`). Graphed live smoke: `EN_MATH` `145.1 tok/s`, `DE_PERSIST_V3` `110.4 tok/s`.
+- **Independent Live Suite (`d531123`, `Modell` team):** NVMe-KB Tool-Agent **`17/24` (`70.8%`)**, `58` tool calls / `0` errors · Best-of-8 Stop-on-First-Pass **`84.1%` wall-time saved** (`6.29×` faster, `7` streams cleanly cancelled) · `0/2` loops even at `low_top_p=0.5`.
+- **`W5-LoopFix` (`638e2d3`) + Opus P1/P2 (`d531123`):** `tool_choice="none"` keeps `[AVAILABLE_TOOLS]` in prompt prefix (`95.88%` OpenAI `full_hit`, `4,069 ms → 221.8 ms`, `0` tool calls, `0` leaks, `[ARGS]` post-think stop, `-1e30f` hard-ban after penalties on GPU+CPU); `ToolCallFloodGuard` (`3`/`16`/`1` non-parallel + malformed-JSON resync + incomplete-tail drop across stream/non-stream/Anthropic); universal `NEFON_CONTENT_LOOP_GUARD=1` (window `2048`, period `<=512`, Heading-Ordinal `#### 14..133`, Opus P1 disjoint-output prompt-echo guard, CLM skip strictly on loop/flood).
+- **`W5-PersistV3` (`d531123`):** `NEFON_PERSIST_V3=0` default, `NEFON_PERSIST_EXIT_LAMBDA=0.0` shadow-only, `persistent_tool_nudges=0`, `PersistV3ThinkExitTracker`, all `10` `timings` fields live, `4` pre-allocated checkpoint slots (`SessionParkingPolicy::kMaxParkedSlots=4`).
+- **Real `679 MB` Core-v6 `CV6DUMP1` 6-Gate Silicon Findings:** Gate 1: L5/L6/L7 `0-Plateau` (`79.7%`/`41.4%`/`69.1%`); Gate 2: `WHT K4V2` (`KL 0.0115–0.0259`) beats `QKLT-K32` (`0.0812–0.4425`) `8/8` (`NO_GO_KEEP_K4V2`); Gate 3: `R-QKLT` `14B ×16` `93.4–99.6%` mean recall (`Worst-Q 27.8–149.3×`); Gate 4: `39/128` sharp heads calibrated (`α_h ∈ [1.000, 2.001]`); Gate 6: `231,280` real MoE windows confirm `90.7–96.7%` cold `m_e<=3` at `M=4..8` (`U(4)=28.19, U(7)=41.83, U(8)=45.83`).
+- **Empirical Spike Kill Additions (`2026-12-24`):** Narmer Tier-1 Well-Merging (`KILL 8/8` on real Core-v6 `CV6DUMP1`: `16–33×` worse KL at 4×, needle absorbed in 7/8 layers); Periscope `arXiv:2610.04047` (`KILL`: `13.4 min` @ `1M` vs ~`10 min` native, `1.5–2.9 h` @ `8M`).
+
+---
+
 ## Documentation Index
 
 ### Getting Started
