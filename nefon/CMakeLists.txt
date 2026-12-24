@@ -769,6 +769,18 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_opticpak_reentry_cpu COMMAND test_opticpak_reentry_cpu)
 
+    # CPU-only: Wave-6B 4M-8M Zero-Kernel-Rewrite Slot-Indirection Adapter (Hot-KV LRU + W6-1 K_eff).
+    add_executable(test_lazy_kv_slot_remap_cpu tests/test_lazy_kv_slot_remap_cpu.cpp)
+    target_include_directories(test_lazy_kv_slot_remap_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_lazy_kv_slot_remap_cpu COMMAND test_lazy_kv_slot_remap_cpu)
+
+    # CPU-only: Wave-6B OpticPak 276-Tensor Zero-Copy ViT Manifest, 2x2 PDF Pruner & Ref Forward.
+    add_executable(test_opticpak_vit_cpu tests/test_opticpak_vit_cpu.cpp)
+    target_include_directories(test_opticpak_vit_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_opticpak_vit_cpu COMMAND test_opticpak_vit_cpu)
+
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
     target_include_directories(test_gdp_wy_shadow_cpu PRIVATE
