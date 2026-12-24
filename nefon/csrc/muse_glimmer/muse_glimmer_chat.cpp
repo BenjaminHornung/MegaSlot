@@ -614,8 +614,10 @@ ParsedMuseGlimmerResponse parse_muse_glimmer_response(std::string_view raw_text)
             if (!res.reasoning_content.empty()) res.reasoning_content += "\n";
             append_clean_streaming(res.reasoning_content, body);
         } else {
-            size_t atem_pos = std::min(body.find("<atem:"), body.find("<parameter"));
             const bool is_tool_recipient = (recipient != "user" && recipient != "commentary");
+            size_t atem_pos = is_tool_recipient
+                ? std::min(body.find("<atem:"), body.find("<parameter"))
+                : body.find("<atem:");
             if (atem_pos != std::string_view::npos) {
                 append_clean_streaming(res.content, body.substr(0, atem_pos));
                 parse_atem_calls(body.substr(atem_pos), res.tool_calls,
@@ -660,6 +662,814 @@ ParsedMuseGlimmerResponse parse_muse_glimmer_response(std::string_view raw_text)
     }
 
     return res;
+}
+
+namespace {
+
+constexpr std::string_view kStreamStartAsst = "<|start|>assistant";
+constexpr std::string_view kStreamMsgTag    = "<|message|>";
+constexpr std::string_view kStreamEom       = "<|eom|>";
+constexpr std::string_view kStreamEot       = "<|eot|>";
+constexpr std::string_view kStreamEndOfText = "<|end_of_text|>";
+
+// Splits `in` into valid UTF-8 written to `out_valid`, returning how many input bytes were consumed.
+// When `flush == false`, an incomplete trailing multi-byte sequence (1..3 bytes) is left unconsumed
+// so it can reassemble cleanly when the next token arrives. Truly invalid bytes (or truncated trailing
+// bytes when `flush == true`) are replaced with U+FFFD (\xEF\xBF\xBD) matching nlohmann::json::replace.
+void utf8_stream_split(std::string_view in, bool flush, std::string& out_valid, size_t& consumed) {
+    out_valid.clear();
+    out_valid.reserve(in.size());
+    size_t i = 0;
+    const size_t n = in.size();
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
+        if (c < 0x80) {
+            out_valid.push_back(static_cast<char>(c));
+            ++i;
+            continue;
+        }
+        if ((c & 0xE0) == 0xC0) {
+            if (c < 0xC2) {
+                out_valid.append("\xEF\xBF\xBD", 3);
+                ++i;
+                continue;
+            }
+            if (i + 2 > n) {
+                if (!flush) { consumed = i; return; }
+                out_valid.append("\xEF\xBF\xBD", 3);
+                consumed = n;
+                return;
+            }
+            const unsigned char b1 = static_cast<unsigned char>(in[i + 1]);
+            if ((b1 & 0xC0) == 0x80) {
+                out_valid.append(in.data() + i, 2);
+                i += 2;
+            } else {
+                out_valid.append("\xEF\xBF\xBD", 3);
+                ++i;
+            }
+            continue;
+        }
+        if ((c & 0xF0) == 0xE0) {
+            if (i + 1 < n) {
+                const unsigned char b1 = static_cast<unsigned char>(in[i + 1]);
+                const bool b1_ok = ((b1 & 0xC0) == 0x80) &&
+                                   !(c == 0xE0 && b1 < 0xA0) &&
+                                   !(c == 0xED && b1 >= 0xA0);
+                if (!b1_ok) {
+                    out_valid.append("\xEF\xBF\xBD", 3);
+                    ++i;
+                    continue;
+                }
+            }
+            if (i + 3 > n) {
+                if (!flush) { consumed = i; return; }
+                out_valid.append("\xEF\xBF\xBD", 3);
+                consumed = n;
+                return;
+            }
+            const unsigned char b2 = static_cast<unsigned char>(in[i + 2]);
+            if ((b2 & 0xC0) == 0x80) {
+                out_valid.append(in.data() + i, 3);
+                i += 3;
+            } else {
+                out_valid.append("\xEF\xBF\xBD", 3);
+                ++i;
+            }
+            continue;
+        }
+        if ((c & 0xF8) == 0xF0 && c <= 0xF4) {
+            if (i + 1 < n) {
+                const unsigned char b1 = static_cast<unsigned char>(in[i + 1]);
+                const bool b1_ok = ((b1 & 0xC0) == 0x80) &&
+                                   !(c == 0xF0 && b1 < 0x90) &&
+                                   !(c == 0xF4 && b1 >= 0x90);
+                if (!b1_ok) {
+                    out_valid.append("\xEF\xBF\xBD", 3);
+                    ++i;
+                    continue;
+                }
+            }
+            if (i + 2 < n) {
+                const unsigned char b2 = static_cast<unsigned char>(in[i + 2]);
+                if ((b2 & 0xC0) != 0x80) {
+                    out_valid.append("\xEF\xBF\xBD", 3);
+                    ++i;
+                    continue;
+                }
+            }
+            if (i + 4 > n) {
+                if (!flush) { consumed = i; return; }
+                out_valid.append("\xEF\xBF\xBD", 3);
+                consumed = n;
+                return;
+            }
+            const unsigned char b3 = static_cast<unsigned char>(in[i + 3]);
+            if ((b3 & 0xC0) == 0x80) {
+                out_valid.append(in.data() + i, 4);
+                i += 4;
+            } else {
+                out_valid.append("\xEF\xBF\xBD", 3);
+                ++i;
+            }
+            continue;
+        }
+        out_valid.append("\xEF\xBF\xBD", 3);
+        ++i;
+    }
+    consumed = n;
+}
+
+std::string json_escape_valid_utf8(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size() + 8);
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (unsigned char c : sv) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    out += "\\u00";
+                    out.push_back(kHex[(c >> 4) & 0xF]);
+                    out.push_back(kHex[c & 0xF]);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+std::string json_quote_str(std::string_view sv) {
+    std::string clean;
+    size_t consumed = 0;
+    utf8_stream_split(sv, true, clean, consumed);
+    std::string out;
+    out.reserve(clean.size() + 2);
+    out.push_back('"');
+    out += json_escape_valid_utf8(clean);
+    out.push_back('"');
+    return out;
+}
+
+std::string format_typed_param_value(std::string_view val_str) {
+    if (val_str == "true") return "true";
+    if (val_str == "false") return "false";
+    if (val_str == "null") return "null";
+    if (!val_str.empty() && (val_str.front() == '{' || val_str.front() == '[')) {
+        try {
+            auto j = nlohmann::json::parse(val_str);
+            return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        } catch (...) {
+            // Fall through to JSON string serialization
+        }
+    }
+    return json_quote_str(val_str);
+}
+
+bool could_be_scalar_literal(std::string_view sv) {
+    if (sv.empty() || sv.size() > 5) return false;
+    return std::string_view("true").starts_with(sv) ||
+           std::string_view("false").starts_with(sv) ||
+           std::string_view("null").starts_with(sv);
+}
+
+size_t holdback_for_tags(std::string_view sv, std::initializer_list<std::string_view> tags) {
+    size_t hold = 0;
+    for (std::string_view tag : tags) {
+        if (tag.size() <= 1) continue;
+        const size_t max_k = std::min(sv.size(), tag.size() - 1);
+        for (size_t k = max_k; k > hold; --k) {
+            if (sv.substr(sv.size() - k) == tag.substr(0, k)) {
+                hold = k;
+                break;
+            }
+        }
+    }
+    return hold;
+}
+
+struct TermMatch {
+    size_t pos = std::string_view::npos;
+    size_t consume = 0;
+};
+
+TermMatch find_msg_terminator(std::string_view sv) {
+    const size_t p_eom = sv.find(kStreamEom);
+    const size_t p_eot = sv.find(kStreamEot);
+    const size_t p_end = sv.find(kStreamEndOfText);
+    const size_t p_nxt = sv.find(kStreamStartAsst);
+    const size_t best = std::min({p_eom, p_eot, p_end, p_nxt});
+    if (best == std::string_view::npos) return {};
+    if (best == p_eom) return {best, kStreamEom.size()};
+    if (best == p_eot) return {best, kStreamEot.size()};
+    if (best == p_end) return {best, kStreamEndOfText.size()};
+    return {best, 0}; // leave <|start|>assistant for ExpectHeader
+}
+
+TermMatch find_param_end(std::string_view sv, bool is_atem) {
+    const std::string_view close_tag = is_atem
+        ? std::string_view("</atem:parameter>")
+        : std::string_view("</parameter>");
+    const size_t p_close = sv.find(close_tag);
+    const size_t p_inv   = sv.find("</atem:invoke>");
+    const size_t p_fc    = sv.find("</atem:function_calls>");
+    const auto   tm      = find_msg_terminator(sv);
+    const size_t best    = std::min({p_close, p_inv, p_fc, tm.pos});
+    if (best == std::string_view::npos) return {};
+    if (best == p_close) return {best, close_tag.size()};
+    // Emergency boundary: leave the outer closing tag / message terminator for InAtemBody
+    return {best, 0};
+}
+
+std::string_view strip_trailing_partial_tag(std::string_view sv) {
+    const size_t lt = sv.rfind('<');
+    if (lt == std::string_view::npos) return sv;
+    const std::string_view tail = sv.substr(lt);
+    if (tail == "<" || tail.starts_with("<|") || tail.starts_with("<atem") ||
+        std::string_view("<atem:function_calls>").starts_with(tail) ||
+        std::string_view("<parameter").starts_with(tail) ||
+        std::string_view("<|eom|>").starts_with(tail) ||
+        std::string_view("<|eot|>").starts_with(tail) ||
+        std::string_view("<|end_of_text|>").starts_with(tail) ||
+        std::string_view("<|start|>assistant").starts_with(tail)) {
+        return sv.substr(0, lt);
+    }
+    return sv;
+}
+
+std::string next_stream_call_id() {
+    static std::atomic<uint64_t> g_stream_call_seq{0};
+    return "call_muse_" + std::to_string(++g_stream_call_seq);
+}
+
+} // namespace
+
+MuseGlimmerStreamParser::MuseGlimmerStreamParser(MuseGlimmerStreamCallbacks cb)
+    : cb_(std::move(cb)) {}
+
+void MuseGlimmerStreamParser::feed(std::string_view chunk) {
+    if (chunk.empty()) return;
+    buf_.append(chunk);
+    process_(false);
+}
+
+void MuseGlimmerStreamParser::finish() {
+    process_(true);
+}
+
+void MuseGlimmerStreamParser::emit_reasoning_(std::string_view sv, bool flush_utf8) {
+    if (!sv.empty()) reasoning_utf8_pending_.append(sv);
+    if (reasoning_utf8_pending_.empty()) return;
+    std::string valid;
+    size_t consumed = 0;
+    utf8_stream_split(reasoning_utf8_pending_, flush_utf8, valid, consumed);
+    reasoning_utf8_pending_.erase(0, consumed);
+    if (!valid.empty()) {
+        if (need_reasoning_newline_) {
+            need_reasoning_newline_ = false;
+            if (cb_.on_reasoning) cb_.on_reasoning("\n");
+        }
+        emitted_any_reasoning_ = true;
+        if (cb_.on_reasoning) cb_.on_reasoning(valid);
+    }
+}
+
+void MuseGlimmerStreamParser::emit_content_(std::string_view sv, bool flush_utf8) {
+    if (!sv.empty()) content_utf8_pending_.append(sv);
+    if (content_utf8_pending_.empty()) return;
+    std::string valid;
+    size_t consumed = 0;
+    utf8_stream_split(content_utf8_pending_, flush_utf8, valid, consumed);
+    content_utf8_pending_.erase(0, consumed);
+    if (!valid.empty() && cb_.on_content) {
+        cb_.on_content(valid);
+    }
+}
+
+void MuseGlimmerStreamParser::begin_tool_call_(const std::string& fn_name) {
+    if (tool_open_) finish_tool_call_();
+    cur_tool_idx_ = tool_count_++;
+    cur_tool_params_ = 0;
+    tool_open_ = true;
+    const std::string id = next_stream_call_id();
+    if (cb_.on_tool_call_start) {
+        cb_.on_tool_call_start(cur_tool_idx_, id, fn_name);
+    }
+    if (cb_.on_tool_call_args) {
+        cb_.on_tool_call_args(cur_tool_idx_, "{");
+    }
+}
+
+void MuseGlimmerStreamParser::finish_tool_call_() {
+    if (!tool_open_) return;
+    if (cb_.on_tool_call_args) {
+        cb_.on_tool_call_args(cur_tool_idx_, "}");
+    }
+    if (cb_.on_tool_call_end) {
+        cb_.on_tool_call_end(cur_tool_idx_);
+    }
+    tool_open_ = false;
+    cur_tool_params_ = 0;
+}
+
+void MuseGlimmerStreamParser::emit_complete_param_(const std::string& name, std::string_view val) {
+    if (!tool_open_ || name.empty()) return;
+    std::string frag;
+    if (cur_tool_params_ > 0) frag.push_back(',');
+    frag += json_quote_str(name);
+    frag.push_back(':');
+    frag += format_typed_param_value(val);
+    ++cur_tool_params_;
+    if (cb_.on_tool_call_args) {
+        cb_.on_tool_call_args(cur_tool_idx_, frag);
+    }
+}
+
+void MuseGlimmerStreamParser::flush_param_string_utf8_(bool flush_utf8) {
+    if (param_utf8_pending_.empty()) return;
+    std::string valid;
+    size_t consumed = 0;
+    utf8_stream_split(param_utf8_pending_, flush_utf8, valid, consumed);
+    param_utf8_pending_.erase(0, consumed);
+    if (param_string_opened_ && !valid.empty() && cb_.on_tool_call_args) {
+        const std::string escaped = json_escape_valid_utf8(valid);
+        if (!escaped.empty()) {
+            cb_.on_tool_call_args(cur_tool_idx_, escaped);
+        }
+    }
+}
+
+void MuseGlimmerStreamParser::process_(bool flush) {
+    while (true) {
+        if (state_ == State::ExpectHeader) {
+            size_t ws = 0;
+            while (ws < buf_.size() && (buf_[ws] == ' ' || buf_[ws] == '\n' || buf_[ws] == '\r')) ++ws;
+            if (ws > 0) buf_.erase(0, ws);
+            if (buf_.empty()) break;
+
+            if (std::string_view(buf_).starts_with(kStreamStartAsst)) {
+                buf_.erase(0, kStreamStartAsst.size());
+                size_t sp = 0;
+                while (sp < buf_.size() && buf_[sp] == ' ') ++sp;
+                if (sp > 0) buf_.erase(0, sp);
+                if (buf_.empty()) break;
+            }
+
+            const size_t msg_pos = buf_.find(kStreamMsgTag);
+            if (msg_pos == std::string::npos) {
+                const std::string_view rem(buf_);
+                const bool maybe_hdr =
+                    rem[0] == '<' ||
+                    rem.starts_with("to") ||
+                    std::string_view("to=").starts_with(rem) ||
+                    kStreamStartAsst.starts_with(rem);
+                const bool hdr_too_long = (rem.size() > 160 || rem.find('\n') != std::string_view::npos);
+                if (!maybe_hdr || hdr_too_long) {
+                    state_ = State::InPlainFallback;
+                    continue;
+                }
+                if (flush) {
+                    if (!maybe_hdr) {
+                        emit_content_(rem, true);
+                    }
+                    buf_.clear();
+                }
+                break;
+            }
+
+            const std::string_view header(buf_.data(), msg_pos);
+            const size_t to_pos = header.find("to=");
+            if (to_pos == std::string_view::npos) {
+                if (!parsed_any_) {
+                    state_ = State::InPlainFallback;
+                    continue;
+                }
+                cur_recipient_ = "user";
+            } else {
+                std::string_view r = header.substr(to_pos + 3);
+                while (!r.empty() && (r.back() == ' ' || r.back() == '\t')) r.remove_suffix(1);
+                cur_recipient_ = std::string(r);
+            }
+
+            buf_.erase(0, msg_pos + kStreamMsgTag.size());
+            parsed_any_ = true;
+            if (cur_recipient_ == "self") {
+                if (emitted_any_reasoning_) need_reasoning_newline_ = true;
+                in_tool_recipient_ = false;
+                state_ = State::InReasoning;
+            } else if (cur_recipient_ == "user" || cur_recipient_ == "commentary") {
+                in_tool_recipient_ = false;
+                state_ = State::InContent;
+            } else {
+                in_tool_recipient_ = true;
+                state_ = State::InToolBody;
+            }
+            continue;
+        }
+
+        if (state_ == State::InPlainFallback) {
+            if (!buf_.empty()) {
+                emit_content_(buf_, flush);
+                buf_.clear();
+            } else if (flush) {
+                emit_content_({}, true);
+            }
+            break;
+        }
+
+        if (state_ == State::InReasoning) {
+            const auto tm = find_msg_terminator(buf_);
+            if (tm.pos != std::string_view::npos) {
+                emit_reasoning_(std::string_view(buf_.data(), tm.pos), true);
+                buf_.erase(0, tm.pos + tm.consume);
+                state_ = State::ExpectHeader;
+                continue;
+            }
+            if (flush) {
+                emit_reasoning_(strip_trailing_partial_tag(buf_), true);
+                buf_.clear();
+                break;
+            }
+            const size_t hold = holdback_for_tags(
+                buf_, {kStreamEom, kStreamEot, kStreamEndOfText, kStreamStartAsst, "<atem:function_calls>"});
+            const size_t safe = buf_.size() - hold;
+            if (safe > 0) {
+                emit_reasoning_(std::string_view(buf_.data(), safe), false);
+                buf_.erase(0, safe);
+            }
+            break;
+        }
+
+        if (state_ == State::InContent) {
+            const auto tm = find_msg_terminator(buf_);
+            const size_t p_atem = in_tool_recipient_
+                ? std::min(buf_.find("<atem:"), buf_.find("<parameter"))
+                : buf_.find("<atem:");
+            if (p_atem != std::string::npos && (tm.pos == std::string_view::npos || p_atem < tm.pos)) {
+                emit_content_(std::string_view(buf_.data(), p_atem), true);
+                buf_.erase(0, p_atem);
+                state_ = State::InAtemBody;
+                continue;
+            }
+            if (tm.pos != std::string_view::npos) {
+                emit_content_(std::string_view(buf_.data(), tm.pos), true);
+                buf_.erase(0, tm.pos + tm.consume);
+                state_ = State::ExpectHeader;
+                continue;
+            }
+            if (flush) {
+                emit_content_(strip_trailing_partial_tag(buf_), true);
+                buf_.clear();
+                break;
+            }
+            const size_t hold = in_tool_recipient_
+                ? holdback_for_tags(buf_, {kStreamEom, kStreamEot, kStreamEndOfText, kStreamStartAsst, "<atem:", "<parameter"})
+                : holdback_for_tags(buf_, {kStreamEom, kStreamEot, kStreamEndOfText, kStreamStartAsst, "<atem:"});
+            const size_t safe = buf_.size() - hold;
+            if (safe > 0) {
+                emit_content_(std::string_view(buf_.data(), safe), false);
+                buf_.erase(0, safe);
+            }
+            break;
+        }
+
+        if (state_ == State::InToolBody) {
+            const auto tm = find_msg_terminator(buf_);
+            const size_t limit = (tm.pos != std::string_view::npos) ? tm.pos : buf_.size();
+            size_t nonws = 0;
+            while (nonws < limit &&
+                   (buf_[nonws] == ' ' || buf_[nonws] == '\n' || buf_[nonws] == '\r' || buf_[nonws] == '\t')) {
+                ++nonws;
+            }
+            if (nonws == limit) {
+                if (tm.pos != std::string_view::npos) {
+                    buf_.erase(0, tm.pos + tm.consume);
+                    state_ = State::ExpectHeader;
+                    continue;
+                }
+                if (flush) {
+                    buf_.clear();
+                }
+                break;
+            }
+            const std::string_view rest(buf_.data() + nonws, limit - nonws);
+            if (rest.starts_with("<atem:") || rest.starts_with("<parameter")) {
+                buf_.erase(0, nonws);
+                state_ = State::InAtemBody;
+                continue;
+            }
+            if (tm.pos == std::string_view::npos && !flush &&
+                (std::string_view("<atem:").starts_with(rest) ||
+                 std::string_view("<parameter").starts_with(rest))) {
+                break;
+            }
+            if (rest.front() == '{') {
+                buf_.erase(0, nonws);
+                state_ = State::InToolJson;
+                continue;
+            }
+            // Fallback: non-tool text under a tool recipient (still watches for <atem: later)
+            state_ = State::InContent;
+            continue;
+        }
+
+        if (state_ == State::InToolJson) {
+            const auto tm = find_msg_terminator(buf_);
+            if (tm.pos == std::string_view::npos && !flush) {
+                break;
+            }
+            const size_t end_pos = (tm.pos != std::string_view::npos) ? tm.pos : buf_.size();
+            std::string_view body(buf_.data(), end_pos);
+            std::string_view trimmed = body;
+            while (!trimmed.empty() &&
+                   (trimmed.front() == ' ' || trimmed.front() == '\n' || trimmed.front() == '\r' || trimmed.front() == '\t')) {
+                trimmed.remove_prefix(1);
+            }
+            while (!trimmed.empty() &&
+                   (trimmed.back() == ' ' || trimmed.back() == '\n' || trimmed.back() == '\r' || trimmed.back() == '\t')) {
+                trimmed.remove_suffix(1);
+            }
+            bool parsed_json = false;
+            if (!trimmed.empty() && trimmed.front() == '{') {
+                try {
+                    auto j = nlohmann::json::parse(trimmed);
+                    if (j.is_object()) {
+                        cur_tool_idx_ = tool_count_++;
+                        const std::string id = next_stream_call_id();
+                        if (cb_.on_tool_call_start) cb_.on_tool_call_start(cur_tool_idx_, id, cur_recipient_);
+                        const std::string dumped = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                        if (cb_.on_tool_call_args) cb_.on_tool_call_args(cur_tool_idx_, dumped);
+                        if (cb_.on_tool_call_end) cb_.on_tool_call_end(cur_tool_idx_);
+                        parsed_json = true;
+                    }
+                } catch (...) {}
+            }
+            if (!parsed_json && !body.empty()) {
+                emit_content_(body, true);
+            }
+            if (tm.pos != std::string_view::npos) {
+                buf_.erase(0, tm.pos + tm.consume);
+                state_ = State::ExpectHeader;
+                continue;
+            }
+            buf_.clear();
+            break;
+        }
+
+        if (state_ == State::InAtemBody) {
+            const size_t lt = buf_.find('<');
+            if (lt == std::string::npos) {
+                buf_.clear();
+                if (flush) finish_tool_call_();
+                break;
+            }
+            if (lt > 0) buf_.erase(0, lt);
+
+            const std::string_view sv(buf_);
+            if (sv.starts_with(kStreamEom)) {
+                finish_tool_call_();
+                buf_.erase(0, kStreamEom.size());
+                state_ = State::ExpectHeader;
+                continue;
+            }
+            if (sv.starts_with(kStreamEot)) {
+                finish_tool_call_();
+                buf_.erase(0, kStreamEot.size());
+                state_ = State::ExpectHeader;
+                continue;
+            }
+            if (sv.starts_with(kStreamEndOfText)) {
+                finish_tool_call_();
+                buf_.erase(0, kStreamEndOfText.size());
+                state_ = State::ExpectHeader;
+                continue;
+            }
+            if (sv.starts_with(kStreamStartAsst)) {
+                finish_tool_call_();
+                state_ = State::ExpectHeader;
+                continue;
+            }
+            if (sv.starts_with("<atem:function_calls>")) {
+                buf_.erase(0, std::string_view("<atem:function_calls>").size());
+                continue;
+            }
+            if (sv.starts_with("</atem:invoke>")) {
+                finish_tool_call_();
+                buf_.erase(0, std::string_view("</atem:invoke>").size());
+                continue;
+            }
+            if (sv.starts_with("</atem:function_calls>")) {
+                finish_tool_call_();
+                buf_.erase(0, std::string_view("</atem:function_calls>").size());
+                continue;
+            }
+            if (sv.starts_with("<atem:invoke")) {
+                const size_t gt = sv.find('>');
+                if (gt == std::string_view::npos) {
+                    if (flush) { finish_tool_call_(); buf_.clear(); }
+                    break;
+                }
+                const std::string_view tag = sv.substr(0, gt);
+                std::string fn_name = extract_xml_attr(tag, "name");
+                if (fn_name.empty() && in_tool_recipient_) fn_name = cur_recipient_;
+                buf_.erase(0, gt + 1);
+                if (!fn_name.empty()) {
+                    begin_tool_call_(fn_name);
+                }
+                continue;
+            }
+            const bool is_atem_p = sv.starts_with("<atem:parameter");
+            const bool is_plain_p = !is_atem_p && sv.starts_with("<parameter");
+            if (is_atem_p || is_plain_p) {
+                const size_t kw_len = is_atem_p ? 15 : 10;
+                if (sv.size() == kw_len) {
+                    if (flush) { finish_tool_call_(); buf_.clear(); }
+                    break;
+                }
+                const char next_c = sv[kw_len];
+                if (next_c == ' ' || next_c == '\t' || next_c == '\n' || next_c == '\r' || next_c == '>' || next_c == '/') {
+                    const size_t gt = sv.find('>');
+                    if (gt == std::string_view::npos) {
+                        if (flush) { finish_tool_call_(); buf_.clear(); }
+                        break;
+                    }
+                    const std::string_view tag = sv.substr(0, gt);
+                    const bool self_closing = (!tag.empty() && tag.back() == '/');
+                    const std::string pname = extract_xml_attr(tag, "name");
+                    if (!tool_open_ && in_tool_recipient_ && !cur_recipient_.empty()) {
+                        begin_tool_call_(cur_recipient_);
+                    }
+                    if (self_closing) {
+                        const std::string val = extract_xml_attr(tag, "value");
+                        buf_.erase(0, gt + 1);
+                        emit_complete_param_(pname, val);
+                        continue;
+                    }
+                    buf_.erase(0, gt + 1);
+                    cur_param_name_ = pname;
+                    cur_param_is_atem_ = is_atem_p;
+                    cur_param_buf_.clear();
+                    param_utf8_pending_.clear();
+                    param_string_opened_ = false;
+                    state_ = State::InParamDecide;
+                    continue;
+                }
+            }
+
+            // Check if `sv` is a partial prefix of any recognized tag in InAtemBody
+            static constexpr std::string_view kAtemTags[] = {
+                kStreamEom, kStreamEot, kStreamEndOfText, kStreamStartAsst,
+                "<atem:function_calls>", "</atem:function_calls>",
+                "<atem:invoke", "</atem:invoke>",
+                "<atem:parameter", "<parameter"
+            };
+            bool is_prefix = false;
+            for (std::string_view t : kAtemTags) {
+                if (t.starts_with(sv)) { is_prefix = true; break; }
+            }
+            if (is_prefix && !flush) {
+                break;
+            }
+            if (flush) {
+                finish_tool_call_();
+                buf_.clear();
+                break;
+            }
+            // Unrecognized '<...' inside <atem:function_calls>: skip '<' and continue scanning
+            buf_.erase(0, 1);
+            continue;
+        }
+
+        if (state_ == State::InParamDecide) {
+            const auto pm = find_param_end(buf_, cur_param_is_atem_);
+            if (pm.pos != std::string_view::npos || flush) {
+                const size_t end_pos = (pm.pos != std::string_view::npos) ? pm.pos : buf_.size();
+                cur_param_buf_.append(buf_.data(), end_pos);
+                buf_.erase(0, end_pos + pm.consume);
+                emit_complete_param_(cur_param_name_, cur_param_buf_);
+                cur_param_buf_.clear();
+                state_ = State::InAtemBody;
+                if (flush && pm.pos == std::string_view::npos) {
+                    finish_tool_call_();
+                    buf_.clear();
+                    break;
+                }
+                continue;
+            }
+            const std::string_view close_tag = cur_param_is_atem_
+                ? std::string_view("</atem:parameter>")
+                : std::string_view("</parameter>");
+            const size_t hold = holdback_for_tags(
+                buf_, {close_tag, "</atem:invoke>", "</atem:function_calls>",
+                       kStreamEom, kStreamEot, kStreamEndOfText, kStreamStartAsst});
+            const size_t safe = buf_.size() - hold;
+            if (safe > 0) {
+                cur_param_buf_.append(buf_.data(), safe);
+                buf_.erase(0, safe);
+            }
+            if (cur_param_buf_.empty()) break;
+
+            if (cur_param_buf_.front() == '{' || cur_param_buf_.front() == '[') {
+                state_ = State::InParamJson;
+                continue;
+            }
+            if (could_be_scalar_literal(cur_param_buf_)) {
+                break;
+            }
+            // Guaranteed JSON string parameter -> stream live!
+            state_ = State::InParamString;
+            if (tool_open_ && !cur_param_name_.empty()) {
+                std::string hdr;
+                if (cur_tool_params_ > 0) hdr.push_back(',');
+                hdr += json_quote_str(cur_param_name_);
+                hdr += ":\"";
+                ++cur_tool_params_;
+                param_string_opened_ = true;
+                if (cb_.on_tool_call_args) cb_.on_tool_call_args(cur_tool_idx_, hdr);
+            } else {
+                param_string_opened_ = false;
+            }
+            param_utf8_pending_ = std::move(cur_param_buf_);
+            cur_param_buf_.clear();
+            flush_param_string_utf8_(false);
+            continue;
+        }
+
+        if (state_ == State::InParamString) {
+            const auto pm = find_param_end(buf_, cur_param_is_atem_);
+            if (pm.pos != std::string_view::npos || flush) {
+                const size_t end_pos = (pm.pos != std::string_view::npos) ? pm.pos : buf_.size();
+                if (end_pos > 0) {
+                    param_utf8_pending_.append(buf_.data(), end_pos);
+                }
+                buf_.erase(0, end_pos + pm.consume);
+                flush_param_string_utf8_(true);
+                if (param_string_opened_ && cb_.on_tool_call_args) {
+                    cb_.on_tool_call_args(cur_tool_idx_, "\"");
+                }
+                param_string_opened_ = false;
+                param_utf8_pending_.clear();
+                state_ = State::InAtemBody;
+                if (flush && pm.pos == std::string_view::npos) {
+                    finish_tool_call_();
+                    buf_.clear();
+                    break;
+                }
+                continue;
+            }
+            const std::string_view close_tag = cur_param_is_atem_
+                ? std::string_view("</atem:parameter>")
+                : std::string_view("</parameter>");
+            const size_t hold = holdback_for_tags(
+                buf_, {close_tag, "</atem:invoke>", "</atem:function_calls>",
+                       kStreamEom, kStreamEot, kStreamEndOfText, kStreamStartAsst});
+            const size_t safe = buf_.size() - hold;
+            if (safe > 0) {
+                param_utf8_pending_.append(buf_.data(), safe);
+                buf_.erase(0, safe);
+                flush_param_string_utf8_(false);
+            }
+            break;
+        }
+
+        if (state_ == State::InParamJson) {
+            const auto pm = find_param_end(buf_, cur_param_is_atem_);
+            if (pm.pos != std::string_view::npos || flush) {
+                const size_t end_pos = (pm.pos != std::string_view::npos) ? pm.pos : buf_.size();
+                if (end_pos > 0) cur_param_buf_.append(buf_.data(), end_pos);
+                buf_.erase(0, end_pos + pm.consume);
+                emit_complete_param_(cur_param_name_, cur_param_buf_);
+                cur_param_buf_.clear();
+                state_ = State::InAtemBody;
+                if (flush && pm.pos == std::string_view::npos) {
+                    finish_tool_call_();
+                    buf_.clear();
+                    break;
+                }
+                continue;
+            }
+            const std::string_view close_tag = cur_param_is_atem_
+                ? std::string_view("</atem:parameter>")
+                : std::string_view("</parameter>");
+            const size_t hold = holdback_for_tags(
+                buf_, {close_tag, "</atem:invoke>", "</atem:function_calls>",
+                       kStreamEom, kStreamEot, kStreamEndOfText, kStreamStartAsst});
+            const size_t safe = buf_.size() - hold;
+            if (safe > 0) {
+                cur_param_buf_.append(buf_.data(), safe);
+                buf_.erase(0, safe);
+            }
+            break;
+        }
+    }
 }
 
 MuseGlimmerTokenizer::~MuseGlimmerTokenizer() {

@@ -3,6 +3,7 @@
 #include "gguf_loader.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <json.hpp>
 #include <string>
 #include <string_view>
@@ -20,6 +21,74 @@ struct ParsedMuseGlimmerResponse {
     std::string reasoning_content;
     std::string content;
     nlohmann::json tool_calls = nlohmann::json::array();
+};
+
+// Callbacks invoked incrementally by MuseGlimmerStreamParser as tokens arrive.
+struct MuseGlimmerStreamCallbacks {
+    std::function<void(std::string_view)> on_reasoning;
+    std::function<void(std::string_view)> on_content;
+    std::function<void(size_t index, const std::string& id, const std::string& name)> on_tool_call_start;
+    std::function<void(size_t index, std::string_view args_delta)> on_tool_call_args;
+    std::function<void(size_t index)> on_tool_call_end;
+};
+
+// Stateful O(1)-amortized incremental parser for Muse-Glimmer-1.5 assistant output.
+// Streams reasoning_content, content, AND tool_calls (function name + incremental
+// JSON-escaped arguments deltas) token-by-token so SSE clients receive live tool
+// arguments without buffering multi-thousand-token calls until end-of-generation.
+class MuseGlimmerStreamParser {
+public:
+    explicit MuseGlimmerStreamParser(MuseGlimmerStreamCallbacks cb);
+
+    void feed(std::string_view chunk);
+    void finish();
+
+    size_t tool_call_count() const { return tool_count_; }
+    bool in_tool_call() const { return tool_open_ || state_ == State::InToolBody || state_ == State::InToolJson || state_ == State::InAtemBody || state_ == State::InParamDecide || state_ == State::InParamString || state_ == State::InParamJson; }
+
+private:
+    enum class State {
+        ExpectHeader,
+        InPlainFallback,
+        InReasoning,
+        InContent,
+        InToolBody,
+        InToolJson,
+        InAtemBody,
+        InParamDecide,
+        InParamString,
+        InParamJson,
+    };
+
+    void process_(bool flush);
+    void emit_reasoning_(std::string_view sv, bool flush_utf8);
+    void emit_content_(std::string_view sv, bool flush_utf8);
+    void begin_tool_call_(const std::string& fn_name);
+    void finish_tool_call_();
+    void emit_complete_param_(const std::string& name, std::string_view val);
+    void flush_param_string_utf8_(bool flush_utf8);
+
+    MuseGlimmerStreamCallbacks cb_;
+    State state_ = State::ExpectHeader;
+    std::string buf_;
+    std::string cur_recipient_;
+    bool parsed_any_ = false;
+    bool in_tool_recipient_ = false;
+    bool emitted_any_reasoning_ = false;
+    bool need_reasoning_newline_ = false;
+    std::string reasoning_utf8_pending_;
+    std::string content_utf8_pending_;
+
+    bool tool_open_ = false;
+    size_t tool_count_ = 0;
+    size_t cur_tool_idx_ = 0;
+    size_t cur_tool_params_ = 0;
+
+    std::string cur_param_name_;
+    bool cur_param_is_atem_ = true;
+    bool param_string_opened_ = false;
+    std::string cur_param_buf_;
+    std::string param_utf8_pending_;
 };
 
 // Format OpenAI-style messages + optional tools + reasoning_effort using the exact

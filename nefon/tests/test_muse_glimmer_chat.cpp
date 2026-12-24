@@ -207,6 +207,206 @@ int main() {
         assert(a2["content"] == "console.log(1)");
     }
 
+    // 9. Incremental MuseGlimmerStreamParser: live tool-call streaming (1-byte & multi-byte chunks)
+    {
+        auto check = [](bool cond, const char* expr, int line) {
+            if (!cond) {
+                std::fprintf(stderr, "[test_muse_glimmer_chat] FAIL line %d: %s\n", line, expr);
+                std::exit(1);
+            }
+        };
+#define MG_CHECK(x) check((x), #x, __LINE__)
+
+        struct StreamedTool {
+            std::string id;
+            std::string name;
+            std::string args;
+            size_t delta_chunks = 0;
+            bool ended = false;
+        };
+        auto run_stream = [&](std::string_view raw, size_t step, bool call_finish,
+                              std::string& out_reasoning, std::string& out_content,
+                              std::vector<StreamedTool>& out_tools) {
+            out_reasoning.clear();
+            out_content.clear();
+            out_tools.clear();
+            MuseGlimmerStreamCallbacks cbs;
+            cbs.on_reasoning = [&](std::string_view sv) { out_reasoning.append(sv); };
+            cbs.on_content = [&](std::string_view sv) { out_content.append(sv); };
+            cbs.on_tool_call_start = [&](size_t idx, const std::string& id, const std::string& name) {
+                MG_CHECK(idx == out_tools.size());
+                out_tools.push_back(StreamedTool{id, name, "", 0, false});
+            };
+            cbs.on_tool_call_args = [&](size_t idx, std::string_view delta) {
+                MG_CHECK(idx < out_tools.size());
+                MG_CHECK(!out_tools[idx].ended);
+                out_tools[idx].args.append(delta);
+                ++out_tools[idx].delta_chunks;
+            };
+            cbs.on_tool_call_end = [&](size_t idx) {
+                MG_CHECK(idx < out_tools.size());
+                MG_CHECK(!out_tools[idx].ended);
+                out_tools[idx].ended = true;
+            };
+            MuseGlimmerStreamParser parser(std::move(cbs));
+            for (size_t pos = 0; pos < raw.size(); pos += step) {
+                parser.feed(raw.substr(pos, std::min(step, raw.size() - pos)));
+            }
+            if (call_finish) parser.finish();
+            MG_CHECK(parser.tool_call_count() == out_tools.size());
+        };
+
+        // 9a. Reasoning + commentary + rich multi-line tool call (quotes, <iostream>, bool/null,
+        //     scalar-prefix string, JSON array/object, C++ braces fallback, split UTF-8 emoji)
+        const std::string rich_raw =
+            " to=self<|message|>Plan: write main.cpp 🚀<|eom|>"
+            "<|start|>assistant to=commentary<|message|>Writing file now.<|eom|>"
+            "<|start|>assistant to=write_file<|message|><atem:function_calls>\n"
+            "<atem:invoke name=\"write_file\">\n"
+            "<atem:parameter name=\"path\">src/main.cpp</atem:parameter>\n"
+            "<atem:parameter name=\"content\">#include <iostream>\n"
+            "int main() {\n"
+            "    std::cout << \"Hello 🚀\\n\";\n"
+            "    return 0;\n"
+            "}\n</atem:parameter>\n"
+            "<atem:parameter name=\"overwrite\">true</atem:parameter>\n"
+            "<atem:parameter name=\"dry_run\">false</atem:parameter>\n"
+            "<atem:parameter name=\"note\">null</atem:parameter>\n"
+            "<atem:parameter name=\"tag\">true_story</atem:parameter>\n"
+            "<atem:parameter name=\"labels\">[\"cpp\",\"stream\"]</atem:parameter>\n"
+            "<atem:parameter name=\"meta\">{\"v\":2}</atem:parameter>\n"
+            "<atem:parameter name=\"snippet\">{ return 1; }</atem:parameter>\n"
+            "<atem:parameter name=\"empty\"></atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls><|eot|>";
+
+        const auto ref = parse_muse_glimmer_response(rich_raw);
+        for (size_t step : {size_t(1), size_t(3), size_t(7), size_t(64)}) {
+            std::string r, c;
+            std::vector<StreamedTool> tools;
+            run_stream(rich_raw, step, true, r, c, tools);
+            MG_CHECK(r == ref.reasoning_content);
+            MG_CHECK(c == ref.content);
+            MG_CHECK(tools.size() == 1);
+            MG_CHECK(tools[0].name == "write_file");
+            MG_CHECK(tools[0].ended);
+            if (step <= 7) {
+                // Must have streamed multiple incremental argument deltas (not 1 buffered dump)
+                MG_CHECK(tools[0].delta_chunks > 15);
+            }
+            const auto got_args = nlohmann::json::parse(tools[0].args);
+            const auto ref_args = nlohmann::json::parse(ref.tool_calls[0]["function"]["arguments"].get<std::string>());
+            MG_CHECK(got_args == ref_args);
+            MG_CHECK(got_args["overwrite"] == true);
+            MG_CHECK(got_args["dry_run"] == false);
+            MG_CHECK(got_args["note"].is_null());
+            MG_CHECK(got_args["tag"] == "true_story");
+            MG_CHECK(got_args["labels"] == nlohmann::json::array({"cpp", "stream"}));
+            MG_CHECK(got_args["meta"] == nlohmann::json({{"v", 2}}));
+            MG_CHECK(got_args["snippet"] == "{ return 1; }");
+            MG_CHECK(got_args["empty"] == "");
+        }
+
+        // 9b. Multiple parallel tool calls + self-closing + plain <parameter> + zero-arg + raw JSON fallback
+        const std::string multi_raw =
+            " to=write<|message|><atem:function_calls>\n"
+            "<atem:invoke name='write'>\n"
+            "<atem:parameter name='path'>index.html</atem:parameter>\n"
+            "<atem:parameter name = \"content\"><h1>Hello</h1></atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls><|eom|>"
+            "<|start|>assistant to=write<|message|><atem:function_calls>\n"
+            "<atem:parameter name=\"path\" value=\"style.css\" />\n"
+            "<parameter name=\"content\">body {}</parameter>\n"
+            "</atem:function_calls><|eom|>"
+            "<|start|>assistant to=list_files<|message|><atem:function_calls>\n"
+            "<atem:invoke name=\"list_files\"></atem:invoke>\n"
+            "</atem:function_calls><|eom|>"
+            "<|start|>assistant to=write<|message|>{\"path\":\"app.js\",\"content\":\"console.log(1)\"}<|eot|>";
+        {
+            std::string r, c;
+            std::vector<StreamedTool> tools;
+            run_stream(multi_raw, 2, true, r, c, tools);
+            MG_CHECK(r.empty());
+            MG_CHECK(c.empty());
+            MG_CHECK(tools.size() == 4);
+            MG_CHECK(tools[0].name == "write" && nlohmann::json::parse(tools[0].args)["path"] == "index.html");
+            MG_CHECK(tools[1].name == "write" && nlohmann::json::parse(tools[1].args)["path"] == "style.css");
+            MG_CHECK(nlohmann::json::parse(tools[1].args)["content"] == "body {}");
+            MG_CHECK(tools[2].name == "list_files" && nlohmann::json::parse(tools[2].args) == nlohmann::json::object());
+            MG_CHECK(tools[3].name == "write" && nlohmann::json::parse(tools[3].args)["path"] == "app.js");
+        }
+
+        // 9c. Corrupt UTF-8 bytes inside streamed parameter must sanitize cleanly and parse as JSON
+        {
+            const std::string bad_utf8 =
+                " to=get_weather<|message|><atem:function_calls>\n"
+                "<atem:invoke name=\"get_weather\">\n"
+                "<atem:parameter name=\"city\">Helsinki \xF0\x9F</atem:parameter>\n"
+                "</atem:invoke>\n</atem:function_calls><|eot|>";
+            std::string r, c;
+            std::vector<StreamedTool> tools;
+            run_stream(bad_utf8, 1, true, r, c, tools);
+            MG_CHECK(tools.size() == 1);
+            const auto j = nlohmann::json::parse(tools[0].args);
+            MG_CHECK(j["city"].is_string());
+            // Re-dumping with strict UTF-8 handler must not throw
+            (void)j.dump();
+        }
+
+        // 9d. Truncated tool call (e.g. max_tokens mid-argument) still closes cleanly into valid JSON
+        {
+            const std::string trunc =
+                " to=write_file<|message|><atem:function_calls>\n"
+                "<atem:invoke name=\"write_file\">\n"
+                "<atem:parameter name=\"path\">a.py</atem:parameter>\n"
+                "<atem:parameter name=\"content\">print(\"hello";
+            std::string r, c;
+            std::vector<StreamedTool> tools;
+            run_stream(trunc, 3, true, r, c, tools);
+            MG_CHECK(tools.size() == 1);
+            MG_CHECK(tools[0].ended);
+            const auto j = nlohmann::json::parse(tools[0].args);
+            MG_CHECK(j["path"] == "a.py");
+            MG_CHECK(j["content"] == "print(\"hello");
+        }
+
+        // 9e. Partial headers and trailing <atem suppression while streaming
+        {
+            std::string r, c;
+            std::vector<StreamedTool> tools;
+            run_stream(" to=self<|message|>Checking<atem:function_calls", 2, false, r, c, tools);
+            MG_CHECK(r == "Checking" && c.empty() && tools.empty());
+            run_stream(" to=user<|message|>Hello<atem", 2, false, r, c, tools);
+            MG_CHECK(r.empty() && c == "Hello" && tools.empty());
+        }
+
+        // 9f. Literal <parameter> XML inside to=user prose must not trigger ATEM or drop text
+        {
+            const std::string xml_prose =
+                " to=user<|message|>Example: <parameter name=\"x\">42</parameter> and trailing text.<|eot|>";
+            std::string r, c;
+            std::vector<StreamedTool> tools;
+            run_stream(xml_prose, 3, true, r, c, tools);
+            MG_CHECK(r.empty());
+            MG_CHECK(tools.empty());
+            MG_CHECK(c == "Example: <parameter name=\"x\">42</parameter> and trailing text.");
+            const auto parsed = parse_muse_glimmer_response(xml_prose);
+            MG_CHECK(parsed.tool_calls.empty() && parsed.content == c);
+        }
+
+        // 9g. Post-reasoning malformed text without <|message|> header falls back to content instead of dropping
+        {
+            const std::string post_reason =
+                " to=self<|message|>Done thinking.<|eom|>Plain answer without header";
+            std::string r, c;
+            std::vector<StreamedTool> tools;
+            run_stream(post_reason, 4, true, r, c, tools);
+            MG_CHECK(r == "Done thinking.");
+            MG_CHECK(c == "Plain answer without header");
+            MG_CHECK(tools.empty());
+        }
+#undef MG_CHECK
+    }
+
     std::printf("[test_muse_glimmer_chat] ALL PASSED\n");
     return 0;
 }
