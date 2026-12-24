@@ -800,7 +800,10 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
                          "[Engine] KVarN KV mode (%s): disabling INT8-only Tier2/DFly2/ModeB (PrefixRing, PHOTON Mode-A & DFlash-2 supported)\n",
                          kvarn::kvarn_mode_name(kv_mode));
         }
-        cfg_.alloc_tier2_cold_kv = false;
+        if (cfg_.alloc_tier2_cold_kv) {
+            cfg_.alloc_tier2_cold_kv = false;
+            cfg_.vram_kv_cap_override = 0;
+        }
         cfg_.load_dfly2          = false;
         cfg_.photon_mode_b       = false;
         lazy_max_triggers_       = 0;
