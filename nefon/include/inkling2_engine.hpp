@@ -93,6 +93,16 @@ public:
 
     // Disk-backed session persistence (--session-resume): saves/restores active KV cache,
     // ShortConv states, kv_logit_bias, prefix snapshots, and token histories atomically.
+    struct SessionBlob {
+        std::vector<uint8_t> bytes;
+        std::vector<int32_t> cached_tokens;
+        int cur_pos = 0;
+    };
+    bool capture_session_blob(
+        const std::vector<int32_t>& cached_tokens,
+        const std::vector<int32_t> snap_tokens[NUM_PREFIX_SNAPS],
+        SessionBlob& out);
+    static bool write_session_blob_file(const std::string& path, const SessionBlob& blob);
     bool save_session(
         const std::string& path,
         const std::vector<int32_t>& cached_tokens,

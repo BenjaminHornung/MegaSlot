@@ -130,6 +130,9 @@ private:
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> err_count_{0};
     std::atomic<bool> busy_{false};
+    std::atomic<int64_t> last_activity_s_{0};
+    std::atomic<bool> spill_dirty_{false};
+    std::atomic<bool> stop_requested_{false};
     float calibrated_m1_ms_[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // [0]=<2K, [1]=2K..32K, [2]=32K..128K, [3]=>=128K; guarded by gen_mtx_
     // Cumulative totals for GET /metrics. Times are microseconds so they stay integral atomics.
     struct Stats {

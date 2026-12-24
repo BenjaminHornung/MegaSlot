@@ -2,12 +2,14 @@
 #include "photon_lexical_scorer.hpp"
 #include "tool_schema_index.hpp"
 #include "http_common.hpp"
+#include "server_helpers.hpp"
 #include "web_tools.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <ctime>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -983,8 +985,95 @@ struct Inkling2HttpServer::BatchScheduler {
     }
 };
 
+struct Inkling2HttpServer::DiskWriter {
+    struct Task {
+        std::string bin_path;
+        std::string tok_path; // optional sidecar token index file
+        std::shared_ptr<const Inkling2Engine::SessionBlob> blob;
+    };
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<Task> queue;
+    bool in_flight = false;
+    bool stop = false;
+    std::thread worker;
+
+    static void write_tok_file(const std::string& p, const std::vector<int32_t>& toks) {
+        if (p.empty()) return;
+        std::ofstream f(p + ".tmp", std::ios::binary | std::ios::trunc);
+        if (!f) return;
+        uint32_t cnt = uint32_t(toks.size());
+        f.write(reinterpret_cast<const char*>(&cnt), sizeof(cnt));
+        if (cnt > 0) f.write(reinterpret_cast<const char*>(toks.data()), std::streamsize(cnt * sizeof(int32_t)));
+        f.close();
+        std::error_code ec;
+        std::filesystem::rename(p + ".tmp", p, ec);
+    }
+
+    DiskWriter() {
+        worker = std::thread([this]() { loop(); });
+    }
+    ~DiskWriter() { stop_and_join(); }
+
+    void enqueue(std::string bin_path, std::string tok_path, std::shared_ptr<const Inkling2Engine::SessionBlob> blob) {
+        if (!blob || bin_path.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (stop) return;
+            // Coalesce superseded queued writes to the same destination path.
+            for (auto it = queue.begin(); it != queue.end(); ) {
+                if (it->bin_path == bin_path) it = queue.erase(it);
+                else ++it;
+            }
+            queue.push_back(Task{std::move(bin_path), std::move(tok_path), std::move(blob)});
+        }
+        cv.notify_one();
+    }
+
+    void flush() {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv.wait(lk, [&]() { return queue.empty() && !in_flight; });
+    }
+
+    void stop_and_join() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (stop) return;
+            stop = true;
+        }
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+
+    void loop() {
+        while (true) {
+            Task t;
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv.wait(lk, [&]() { return stop || !queue.empty(); });
+                if (queue.empty()) {
+                    if (stop) break;
+                    continue;
+                }
+                t = std::move(queue.front());
+                queue.pop_front();
+                in_flight = true;
+            }
+            if (Inkling2Engine::write_session_blob_file(t.bin_path, *t.blob) && !t.tok_path.empty()) {
+                write_tok_file(t.tok_path, t.blob->cached_tokens);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                in_flight = false;
+            }
+            cv.notify_all();
+        }
+    }
+};
+
 Inkling2HttpServer::~Inkling2HttpServer() {
     if (scheduler_) scheduler_->stop_and_join();
+    if (disk_writer_) disk_writer_->stop_and_join();
 }
 
 size_t Inkling2HttpServer::prefill_with_prefix_cache(
@@ -1086,6 +1175,7 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
 
         // 2b. Multi-slot NVMe disk session LRU (4 slots) when switching between workspaces:
         if (!session_file_.empty()) {
+            if (disk_writer_) disk_writer_->flush();
             constexpr int kDiskSlots = 4;
             auto slot_bin = [&](int i) { return session_file_ + ".slot" + std::to_string(i); };
             auto slot_tok = [&](int i) { return session_file_ + ".slot" + std::to_string(i) + ".tok"; };
@@ -1097,18 +1187,8 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
                 out.resize(cnt);
                 return bool(f.read(reinterpret_cast<char*>(out.data()), size_t(cnt) * sizeof(int32_t)));
             };
-            auto write_tok_file = [&](const std::string& p, const std::vector<int32_t>& toks) {
-                std::ofstream f(p + ".tmp", std::ios::binary | std::ios::trunc);
-                if (!f) return;
-                uint32_t cnt = uint32_t(toks.size());
-                f.write(reinterpret_cast<const char*>(&cnt), sizeof(cnt));
-                if (cnt > 0) f.write(reinterpret_cast<const char*>(toks.data()), size_t(cnt) * sizeof(int32_t));
-                f.close();
-                std::error_code ec;
-                std::filesystem::rename(p + ".tmp", p, ec);
-            };
 
-            // Spill the outgoing live session (>= 1024 tok) before resetting VRAM
+            // Spill the outgoing live session (>= 1024 tok) before resetting VRAM (async NVMe write!)
             if (cached_tokens_.size() >= 1024 && cached_tokens_.size() == size_t(engine_.seq_len())) {
                 int target_slot = -1;
                 std::filesystem::file_time_type oldest_ts = std::filesystem::file_time_type::max();
@@ -1132,8 +1212,10 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
                     }
                 }
                 if (target_slot < 0) target_slot = 0;
-                if (engine_.save_session(slot_bin(target_slot), cached_tokens_, snap_tokens_)) {
-                    write_tok_file(slot_tok(target_slot), cached_tokens_);
+                auto blob = std::make_shared<Inkling2Engine::SessionBlob>();
+                if (engine_.capture_session_blob(cached_tokens_, snap_tokens_, *blob)) {
+                    if (!disk_writer_) disk_writer_ = std::make_unique<DiskWriter>();
+                    disk_writer_->enqueue(slot_bin(target_slot), slot_tok(target_slot), std::move(blob));
                 }
             }
 
@@ -1221,6 +1303,8 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
 void Inkling2HttpServer::update_cached_tokens(const std::vector<int32_t>& history) {
     const size_t n = std::min(history.size(), size_t(std::max(0, engine_.seq_len())));
     cached_tokens_.assign(history.begin(), history.begin() + n);
+    last_activity_s_.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
+    if (n > 0) session_dirty_.store(true, std::memory_order_relaxed);
 }
 
 int32_t Inkling2HttpServer::sample_logits(
@@ -1546,6 +1630,12 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                 scheduler_->wake();
                 break;
             }
+            if (hf::has_token_repeat_loop(res.gen_ids)) {
+                res.finish_reason = "stop";
+                job->cancel.store(true, std::memory_order_release);
+                scheduler_->wake();
+                break;
+            }
         }
 
         const auto t_end = std::chrono::steady_clock::now();
@@ -1747,6 +1837,12 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                     scheduler_->wake();
                     break;
                 }
+                if (hf::has_token_repeat_loop(res.gen_ids)) {
+                    res.finish_reason = "stop";
+                    job->cancel.store(true, std::memory_order_release);
+                    scheduler_->wake();
+                    break;
+                }
             }
             {
                 std::lock_guard<std::mutex> jlk(job->mtx);
@@ -1768,6 +1864,25 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
             engine_.forward(&pending_tok, 1, logits.data());
             if (!force_close_thinking_if_needed(pending_tok)) break;
             continue;
+        }
+        if (hf::has_token_repeat_loop(res.gen_ids)) {
+            if (in_thinking && !think_closed_by_budget && !forced_close_think_.empty()) {
+                think_closed_by_budget = true;
+                in_thinking = false;
+                engine_.forward(&pending_tok, 1, logits.data());
+                if (!params.forced_after_think.empty() && !forced_tool_injected) {
+                    forced_tool_injected = true;
+                    std::vector<int32_t> seq;
+                    if (tok_end_msg_ >= 0) seq.push_back(tok_end_msg_);
+                    seq.insert(seq.end(), params.forced_after_think.begin(), params.forced_after_think.end());
+                    if (!inject_sequence(seq, pending_tok)) break;
+                } else {
+                    if (!inject_sequence(forced_close_think_, pending_tok)) break;
+                }
+                continue;
+            }
+            res.finish_reason = "stop";
+            break;
         }
 
         int32_t draft[Inkling2Engine::MAX_VERIFY_K];
@@ -2062,7 +2177,7 @@ void Inkling2HttpServer::run() {
     svr_ptr_ = &svr;
     svr.set_read_timeout(600, 0);
     svr.set_write_timeout(600, 0);
-    svr.set_keep_alive_timeout(5);
+    svr.set_keep_alive_timeout(30);
 
     if (engine_.max_batch_slots() > 1) {
         scheduler_ = std::make_unique<BatchScheduler>(*this);
@@ -2710,14 +2825,54 @@ void Inkling2HttpServer::run() {
             });
     });
 
+    int idle_spill_s = 30;
+    if (const char* is_env = std::getenv("NEFON_INK2_IDLE_SPILL_S"); is_env && is_env[0]) {
+        idle_spill_s = std::max(0, std::atoi(is_env));
+    } else if (const char* is_env2 = std::getenv("NEFON_IDLE_SPILL_S"); is_env2 && is_env2[0]) {
+        idle_spill_s = std::max(0, std::atoi(is_env2));
+    }
+    std::atomic<bool> idle_watcher_stop{false};
+    std::thread idle_watcher;
+    if (!session_file_.empty() && idle_spill_s > 0) {
+        if (!disk_writer_) disk_writer_ = std::make_unique<DiskWriter>();
+        idle_watcher = std::thread([this, idle_spill_s, &idle_watcher_stop]() {
+            (void)cudaSetDevice(cfg_.device_id);
+            while (!idle_watcher_stop.load(std::memory_order_relaxed) &&
+                   !stop_requested_.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                if (idle_watcher_stop.load(std::memory_order_relaxed)) break;
+                if (!session_dirty_.load(std::memory_order_relaxed) || busy_.load(std::memory_order_relaxed)) continue;
+                const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
+                const int64_t last_s = last_activity_s_.load(std::memory_order_relaxed);
+                if (last_s <= 0 || (now_s - last_s) < idle_spill_s) continue;
+                std::unique_lock<std::mutex> lk(gen_mtx_, std::try_to_lock);
+                if (!lk.owns_lock()) continue;
+                if (!session_dirty_.load(std::memory_order_relaxed) || engine_.seq_len() <= 0) continue;
+                auto blob = std::make_shared<Inkling2Engine::SessionBlob>();
+                if (engine_.capture_session_blob(cached_tokens_, snap_tokens_, *blob)) {
+                    session_dirty_.store(false, std::memory_order_relaxed);
+                    disk_writer_->enqueue(session_file_, {}, std::move(blob));
+                }
+            }
+        });
+    }
+
     std::printf("[Server] Nefon Inkling-2-Mini (48-pass Looped MoE) listening on http://%s:%d/v1 (OpenAI + Anthropic Messages API, Web UI: http://%s:%d/, model=%s)\n",
                 cfg_.host.c_str(), cfg_.port, cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str());
     svr.listen(cfg_.host, cfg_.port);
     svr_ptr_ = nullptr;
-    if (!session_file_.empty() && engine_.seq_len() > 0) {
+    idle_watcher_stop.store(true, std::memory_order_relaxed);
+    if (idle_watcher.joinable()) idle_watcher.join();
+    if (!session_file_.empty() && engine_.seq_len() > 0 && session_dirty_.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> lk(gen_mtx_);
-        (void)engine_.save_session(session_file_, cached_tokens_, snap_tokens_);
+        auto blob = std::make_shared<Inkling2Engine::SessionBlob>();
+        if (engine_.capture_session_blob(cached_tokens_, snap_tokens_, *blob)) {
+            if (!disk_writer_) disk_writer_ = std::make_unique<DiskWriter>();
+            disk_writer_->enqueue(session_file_, {}, std::move(blob));
+            session_dirty_.store(false, std::memory_order_relaxed);
+        }
     }
+    if (disk_writer_) disk_writer_->flush();
 }
 
 } // namespace inkling2

@@ -493,21 +493,13 @@ struct Ink2SessionHeader {
 };
 } // namespace
 
-bool Inkling2Engine::save_session(
-    const std::string& path,
+bool Inkling2Engine::capture_session_blob(
     const std::vector<int32_t>& cached_tokens,
-    const std::vector<int32_t> snap_tokens[NUM_PREFIX_SNAPS])
+    const std::vector<int32_t> snap_tokens[NUM_PREFIX_SNAPS],
+    SessionBlob& out)
 {
-    if (path.empty() || cur_pos_ <= 0) return false;
+    if (cur_pos_ <= 0) return false;
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
-
-    std::error_code ec;
-    const auto parent = std::filesystem::path(path).parent_path();
-    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
-
-    const std::string tmp_path = path + ".tmp";
-    std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
-    if (!f.is_open()) return false;
 
     Ink2SessionHeader hdr{};
     std::memcpy(hdr.magic, "INK2SESS", 8);
@@ -523,30 +515,61 @@ bool Inkling2Engine::save_session(
         hdr.snap_tok_len[s] = snap_tokens[s].size();
         hdr.snap_bytes[s] = (prefix_snaps_[s].pos >= 0 && prefix_snaps_[s].buf) ? prefix_snaps_[s].bytes : 0;
     }
-    f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
-    if (!cached_tokens.empty()) {
-        f.write(reinterpret_cast<const char*>(cached_tokens.data()), std::streamsize(cached_tokens.size() * sizeof(int32_t)));
-    }
-    for (int s = 0; s < NUM_PREFIX_SNAPS; ++s) {
-        if (!snap_tokens[s].empty()) {
-            f.write(reinterpret_cast<const char*>(snap_tokens[s].data()), std::streamsize(snap_tokens[s].size() * sizeof(int32_t)));
-        }
-    }
-
-    std::vector<uint8_t> hbuf;
-    auto write_dev = [&](const void* d_ptr, size_t bytes) -> bool {
-        if (bytes == 0) return true;
-        hbuf.resize(bytes);
-        HF_CUDA_CHECK(cudaMemcpy(hbuf.data(), d_ptr, bytes, cudaMemcpyDeviceToHost));
-        f.write(reinterpret_cast<const char*>(hbuf.data()), std::streamsize(bytes));
-        return bool(f);
-    };
-
-    if (!write_dev(d_kv_logit_bias_, size_t(cur_pos_) * sizeof(float))) return false;
 
     const auto& cfg = weights_.cfg;
     const size_t kv_conv_bytes = (size_t)cfg.num_key_value_heads * cfg.head_dim * 3 * sizeof(float);
     const size_t h_conv_bytes  = (size_t)cfg.hidden_size * 3 * sizeof(float);
+
+    size_t total_bytes = sizeof(hdr) + cached_tokens.size() * sizeof(int32_t) + size_t(cur_pos_) * sizeof(float);
+    for (int s = 0; s < NUM_PREFIX_SNAPS; ++s) {
+        total_bytes += snap_tokens[s].size() * sizeof(int32_t) + size_t(hdr.snap_bytes[s]);
+    }
+    for (const auto& st : logical_states_) {
+        if (st.is_global) {
+            const size_t kv_elems = (size_t)cur_pos_ * cfg.num_key_value_heads * cfg.head_dim;
+            if (st.use_kvarn_kv) {
+                const int num_tiles = cur_pos_ >> 7;
+                const size_t tile_bytes = (size_t)num_tiles * cfg.num_key_value_heads * st.kvarn_tile_bytes;
+                const size_t buf128_bytes = (size_t)kvarn::KVARN_GROUP * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+                total_bytes += tile_bytes + 6 * buf128_bytes;
+            } else if (st.use_int8_kv) {
+                const size_t sc_bytes = (size_t)cur_pos_ * cfg.num_key_value_heads * 4 * sizeof(__nv_bfloat16);
+                total_bytes += 2 * kv_elems + 2 * sc_bytes;
+            } else {
+                total_bytes += 2 * kv_elems * sizeof(__nv_bfloat16);
+            }
+        } else {
+            const size_t ring_bytes = (size_t)st.cache_slots * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+            total_bytes += 2 * ring_bytes;
+        }
+        total_bytes += 2 * kv_conv_bytes + 2 * h_conv_bytes;
+    }
+
+    out.bytes.resize(total_bytes);
+    out.cached_tokens = cached_tokens;
+    out.cur_pos = cur_pos_;
+    size_t off = 0;
+    auto append_host = [&](const void* src, size_t n) {
+        if (n == 0) return;
+        std::memcpy(out.bytes.data() + off, src, n);
+        off += n;
+    };
+    auto append_dev = [&](const void* d_ptr, size_t n) {
+        if (n == 0) return;
+        HF_CUDA_CHECK(cudaMemcpy(out.bytes.data() + off, d_ptr, n, cudaMemcpyDeviceToHost));
+        off += n;
+    };
+
+    append_host(&hdr, sizeof(hdr));
+    if (!cached_tokens.empty()) {
+        append_host(cached_tokens.data(), cached_tokens.size() * sizeof(int32_t));
+    }
+    for (int s = 0; s < NUM_PREFIX_SNAPS; ++s) {
+        if (!snap_tokens[s].empty()) {
+            append_host(snap_tokens[s].data(), snap_tokens[s].size() * sizeof(int32_t));
+        }
+    }
+    append_dev(d_kv_logit_bias_, size_t(cur_pos_) * sizeof(float));
 
     for (const auto& st : logical_states_) {
         if (st.is_global) {
@@ -556,39 +579,76 @@ bool Inkling2Engine::save_session(
                 const size_t tile_bytes = (size_t)num_tiles * cfg.num_key_value_heads * st.kvarn_tile_bytes;
                 const size_t buf128_bytes = (size_t)kvarn::KVARN_GROUP * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
                 const size_t buf256_bytes = 2 * buf128_bytes;
-                if (!write_dev(st.kvarn_tiles, tile_bytes) ||
-                    !write_dev(st.k_kvarn_sink, buf128_bytes) || !write_dev(st.v_kvarn_sink, buf128_bytes) ||
-                    !write_dev(st.k_kvarn_tail, buf256_bytes) || !write_dev(st.v_kvarn_tail, buf256_bytes)) return false;
+                append_dev(st.kvarn_tiles, tile_bytes);
+                append_dev(st.k_kvarn_sink, buf128_bytes);
+                append_dev(st.v_kvarn_sink, buf128_bytes);
+                append_dev(st.k_kvarn_tail, buf256_bytes);
+                append_dev(st.v_kvarn_tail, buf256_bytes);
             } else if (st.use_int8_kv) {
                 const size_t sc_bytes = (size_t)cur_pos_ * cfg.num_key_value_heads * 4 * sizeof(__nv_bfloat16);
-                if (!write_dev(st.k_cache_i8, kv_elems) || !write_dev(st.v_cache_i8, kv_elems) ||
-                    !write_dev(st.k_scale, sc_bytes)    || !write_dev(st.v_scale, sc_bytes)) return false;
+                append_dev(st.k_cache_i8, kv_elems);
+                append_dev(st.v_cache_i8, kv_elems);
+                append_dev(st.k_scale, sc_bytes);
+                append_dev(st.v_scale, sc_bytes);
             } else {
                 const size_t bytes = kv_elems * sizeof(__nv_bfloat16);
-                if (!write_dev(st.k_cache, bytes) || !write_dev(st.v_cache, bytes)) return false;
+                append_dev(st.k_cache, bytes);
+                append_dev(st.v_cache, bytes);
             }
         } else {
             const size_t ring_bytes = (size_t)st.cache_slots * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
-            if (!write_dev(st.k_cache, ring_bytes) || !write_dev(st.v_cache, ring_bytes)) return false;
+            append_dev(st.k_cache, ring_bytes);
+            append_dev(st.v_cache, ring_bytes);
         }
-        if (!write_dev(st.k_conv_state, kv_conv_bytes) || !write_dev(st.v_conv_state, kv_conv_bytes) ||
-            !write_dev(st.attn_conv_state, h_conv_bytes) || !write_dev(st.mlp_conv_state, h_conv_bytes)) return false;
+        append_dev(st.k_conv_state, kv_conv_bytes);
+        append_dev(st.v_conv_state, kv_conv_bytes);
+        append_dev(st.attn_conv_state, h_conv_bytes);
+        append_dev(st.mlp_conv_state, h_conv_bytes);
     }
 
     for (int s = 0; s < NUM_PREFIX_SNAPS; ++s) {
         if (hdr.snap_bytes[s] > 0) {
-            if (!write_dev(prefix_snaps_[s].buf, hdr.snap_bytes[s])) return false;
+            append_dev(prefix_snaps_[s].buf, size_t(hdr.snap_bytes[s]));
         }
     }
+    return (off == total_bytes);
+}
 
+bool Inkling2Engine::write_session_blob_file(const std::string& path, const SessionBlob& blob) {
+    if (path.empty() || blob.bytes.empty()) return false;
+    std::error_code ec;
+    const auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+
+    const std::string tmp_path = path + ".tmp";
+    std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
+    f.write(reinterpret_cast<const char*>(blob.bytes.data()), std::streamsize(blob.bytes.size()));
     f.flush();
-    const double mib = double(f.tellp()) / (1024.0 * 1024.0);
     f.close();
-    if (!f) return false;
+    if (!f) {
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
     std::filesystem::rename(tmp_path, path, ec);
-    if (ec) return false;
-    std::printf("[Inkling2Session] Saved %d tokens (%.1f MiB) to %s\n", cur_pos_, mib, path.c_str());
+    if (ec) {
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+    const double mib = double(blob.bytes.size()) / (1024.0 * 1024.0);
+    std::printf("[Inkling2Session] Saved %d tokens (%.1f MiB) to %s\n", blob.cur_pos, mib, path.c_str());
     return true;
+}
+
+bool Inkling2Engine::save_session(
+    const std::string& path,
+    const std::vector<int32_t>& cached_tokens,
+    const std::vector<int32_t> snap_tokens[NUM_PREFIX_SNAPS])
+{
+    if (path.empty() || cur_pos_ <= 0) return false;
+    SessionBlob blob;
+    if (!capture_session_blob(cached_tokens, snap_tokens, blob)) return false;
+    return write_session_blob_file(path, blob);
 }
 
 bool Inkling2Engine::load_session(

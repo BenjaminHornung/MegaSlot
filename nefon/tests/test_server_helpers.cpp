@@ -1236,6 +1236,13 @@ int main() {
             }
             check(has_token_repeat_loop(p16),
                   "has_token_repeat_loop detects 4 cycles of period-16");
+            // int32_t overload (Inkling-2 / 32-bit token vectors)
+            std::vector<int32_t> p3_i32 = {99, 98};
+            for (int i = 0; i < 7; ++i) { p3_i32.push_back(10); p3_i32.push_back(10); p3_i32.push_back(46); }
+            check(has_token_repeat_loop(p3_i32),
+                  "has_token_repeat_loop(int32_t) detects period-3 loop");
+            check(!has_token_repeat_loop(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}),
+                  "has_token_repeat_loop(int32_t) ignores non-repeating tokens");
         }
     }
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);

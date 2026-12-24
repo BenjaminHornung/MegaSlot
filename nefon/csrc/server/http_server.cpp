@@ -182,7 +182,9 @@ struct ThinkBudget {
     int used = 0;
     int64_t close_id = 0;
     std::vector<int64_t> forced;
+    std::vector<int64_t> loop_forced;
     bool fired = false; // force_close ran: the budget cut a reasoning pass short
+    bool force_now = false;
 
     // cfg_budget: server default, >0 fixed token budget, 0 = half of max_tokens, <0 disabled.
     // client_budget: >0 asked for by the request; see think_limit.
@@ -191,6 +193,7 @@ struct ThinkBudget {
         if (!start_in_think) return b;
         b.in_think = true; // tracked even with no limit: `used` feeds the reasoning-token metric
         b.close_id = tok.think_close_id();
+        b.loop_forced = tok.tokenize_segment("\n</think>\n", true);
         const int limit = think_limit(cfg_budget, client_budget, max_tokens);
         if (limit <= 0) return b;
         b.limit = limit;
@@ -204,7 +207,13 @@ struct ThinkBudget {
         if (!in_think) return;
         if (t == close_id) in_think = false; else ++used;
     }
-    bool due() const { return in_think && limit > 0 && used >= limit; }
+    bool trigger_loop_exit() {
+        if (!in_think || fired || loop_forced.empty()) return false;
+        if (forced.empty()) forced = loop_forced;
+        force_now = true;
+        return true;
+    }
+    bool due() const { return in_think && (force_now || (limit > 0 && used >= limit)); }
 
     // `pending` is the last emitted, not yet fed token. Feeds it plus the closing phrase in one pass, emits the
     // phrase, then samples and emits the first token of the answer. Returns false when generation must stop.
@@ -213,6 +222,7 @@ struct ThinkBudget {
                      int max_ctx, Emit&& emit, const std::vector<int64_t>* extra_after = nullptr) {
         in_think = false;
         fired = true;
+        force_now = false;
         std::vector<int64_t> seq;
         seq.reserve(forced.size() + 1 + (extra_after ? extra_after->size() : 0));
         seq.push_back(pending);
@@ -655,9 +665,12 @@ void OpenAiHttpServer::record_request(size_t in, int hit, int out, double prefil
     rec.finish_reason = reason;
     rec.stream = stream;
     telemetry_.record_history(std::move(rec));
+    last_activity_s_.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
+    spill_dirty_.store(true, std::memory_order_relaxed);
 }
 
 void OpenAiHttpServer::stop() {
+    stop_requested_.store(true, std::memory_order_relaxed);
     if (svr_ptr_) {
         static_cast<httplib::Server*>(svr_ptr_)->stop();
     }
@@ -1527,6 +1540,7 @@ void OpenAiHttpServer::run() {
                     if (prefill_forced_tool) acc_content = forced_tool_text;
                     std::string finish_reason = "length";
                     int out_tokens = 0;
+                    std::vector<int64_t> gen_ids;
                     auto t_prefill = t_start;
 
                     int64_t tok_id = 0;
@@ -1546,6 +1560,7 @@ void OpenAiHttpServer::run() {
                             scheduler_->wake();
                             break;
                         }
+                        gen_ids.push_back(tok_id);
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                         auto [dr, dc] = splitter.feed(piece);
                         acc_reasoning += dr;
@@ -1558,7 +1573,8 @@ void OpenAiHttpServer::run() {
                             scheduler_->wake();
                             break;
                         }
-                        if (out_tokens >= max_tokens) {
+                        if (out_tokens >= max_tokens || hf::has_token_repeat_loop(gen_ids)) {
+                            if (out_tokens < max_tokens) finish_reason = "stop";
                             job->cancel.store(true, std::memory_order_release);
                             scheduler_->wake();
                             break;
@@ -1679,6 +1695,7 @@ void OpenAiHttpServer::run() {
                 if (prefill_forced_tool) acc_content = forced_tool_text;
                 std::string finish_reason = "length";
                 int out_tokens = 0;
+                std::vector<int64_t> gen_ids;
 
                 SamplingParams sp{};
                 sp.temperature = temperature;
@@ -1697,6 +1714,7 @@ void OpenAiHttpServer::run() {
                         finish_reason = "stop";
                         return false;
                     }
+                    gen_ids.push_back(tok_id);
                     std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                     acc_raw += piece;
                     auto [dr, dc] = splitter.feed(piece);
@@ -1705,6 +1723,11 @@ void OpenAiHttpServer::run() {
                     size_t cut = std::string::npos;
                     if (!stops.empty() && has_stop_match(acc_content, stops, cut)) {
                         acc_content.resize(cut);
+                        finish_reason = "stop";
+                        return false;
+                    }
+                    if (hf::has_token_repeat_loop(gen_ids)) {
+                        if (think.trigger_loop_exit()) return out_tokens < max_tokens;
                         finish_reason = "stop";
                         return false;
                     }
@@ -1952,6 +1975,7 @@ void OpenAiHttpServer::run() {
 
                         int out_tokens = 0;
                         bool sent_role = false;
+                        std::vector<int64_t> gen_ids;
                         int64_t tok_id = 0;
                         while (job->pop_next(tok_id)) {
                             if (!sent_role) {
@@ -1980,6 +2004,7 @@ void OpenAiHttpServer::run() {
                                 scheduler_->wake();
                                 break;
                             }
+                            gen_ids.push_back(tok_id);
                             std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                             bool keep_going = (out_tokens < max_tokens);
                             if (!piece.empty()) {
@@ -1998,6 +2023,10 @@ void OpenAiHttpServer::run() {
                                     if (hit_stop) { finish_reason = "stop"; keep_going = false; }
                                     if (tc_parser.reached_tool_cap()) { finish_reason = "tool_calls"; keep_going = false; }
                                 }
+                            }
+                            if (keep_going && hf::has_token_repeat_loop(gen_ids)) {
+                                finish_reason = "stop";
+                                keep_going = false;
                             }
                             flush_sse();
                             if (!keep_going) {
@@ -2215,6 +2244,7 @@ void OpenAiHttpServer::run() {
                     sp.top_k = top_k;
                     sp.seed = seed;
 
+                    std::vector<int64_t> gen_ids;
                     auto emit_sse_tok = [&](int64_t tok_id) -> bool {
                         if (!sink.is_writable()) {
                             finish_reason = "stop";
@@ -2229,6 +2259,7 @@ void OpenAiHttpServer::run() {
                             finish_reason = "stop";
                             return false;
                         }
+                        gen_ids.push_back(tok_id);
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                         if (!piece.empty()) {
                             auto [dr, dc] = splitter.feed(piece);
@@ -2255,6 +2286,11 @@ void OpenAiHttpServer::run() {
                                     return false;
                                 }
                             }
+                        }
+                        if (hf::has_token_repeat_loop(gen_ids)) {
+                            if (think.trigger_loop_exit()) return out_tokens < max_tokens;
+                            finish_reason = "stop";
+                            return false;
                         }
                         return out_tokens < max_tokens;
                     };
@@ -2635,6 +2671,7 @@ void OpenAiHttpServer::run() {
 
                 std::string stop_reason = "max_tokens";
                 int out_tokens = 0;
+                std::vector<int64_t> gen_ids;
 
                 SamplingParams sp{};
                 sp.temperature = temperature;
@@ -2653,6 +2690,7 @@ void OpenAiHttpServer::run() {
                         stop_reason = "end_turn";
                         return false;
                     }
+                    gen_ids.push_back(tok_id);
                     std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                     auto [dr, dc] = splitter.feed(piece);
                     acc_reasoning += dr;
@@ -2661,6 +2699,11 @@ void OpenAiHttpServer::run() {
                     if (!stops.empty() && has_stop_match(acc_content, stops, cut)) {
                         acc_content.resize(cut);
                         stop_reason = "stop_sequence";
+                        return false;
+                    }
+                    if (hf::has_token_repeat_loop(gen_ids)) {
+                        if (think.trigger_loop_exit()) return out_tokens < max_tokens;
+                        stop_reason = "end_turn";
                         return false;
                     }
                     return out_tokens < max_tokens;
@@ -3024,6 +3067,7 @@ void OpenAiHttpServer::run() {
                     sp.top_k = top_k;
                     sp.seed = seed;
 
+                    std::vector<int64_t> gen_ids;
                     auto emit_sse_tok = [&](int64_t tok_id) -> bool {
                         if (!sink.is_writable()) { stop_reason = "end_turn"; return false; }
                         ++out_tokens;
@@ -3032,6 +3076,7 @@ void OpenAiHttpServer::run() {
                         cg->observe(tok_id);
                         force_tool.observe(tok_id);
                         if (tok_.is_stop_token(tok_id)) { stop_reason = "end_turn"; return false; }
+                        gen_ids.push_back(tok_id);
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                         if (!piece.empty()) {
                             auto [dr, dc] = splitter.feed(piece);
@@ -3052,6 +3097,11 @@ void OpenAiHttpServer::run() {
                                     return false;
                                 }
                             }
+                        }
+                        if (hf::has_token_repeat_loop(gen_ids)) {
+                            if (think.trigger_loop_exit()) return out_tokens < max_tokens;
+                            stop_reason = "end_turn";
+                            return false;
                         }
                         return out_tokens < max_tokens;
                     };
@@ -3554,10 +3604,39 @@ void OpenAiHttpServer::run() {
         }
     });
 
+    int idle_spill_s = 30;
+    if (const char* is_env = std::getenv("NEFON_IDLE_SPILL_S"); is_env && is_env[0]) {
+        idle_spill_s = std::max(0, std::atoi(is_env));
+    }
+    std::atomic<bool> idle_watcher_stop{false};
+    std::thread idle_watcher;
+    if (idle_spill_s > 0 && engine_.prefix_ring().enabled() && engine_.prefix_ring().disk_spill().enabled()) {
+        idle_watcher = std::thread([this, idle_spill_s, &idle_watcher_stop]() {
+            (void)cudaSetDevice(cfg_.device_id);
+            while (!idle_watcher_stop.load(std::memory_order_relaxed) &&
+                   !stop_requested_.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                if (idle_watcher_stop.load(std::memory_order_relaxed)) break;
+                if (!spill_dirty_.load(std::memory_order_relaxed) || busy_.load(std::memory_order_relaxed)) continue;
+                const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
+                const int64_t last_s = last_activity_s_.load(std::memory_order_relaxed);
+                if (last_s <= 0 || (now_s - last_s) < idle_spill_s) continue;
+                std::unique_lock<std::mutex> lk(gen_mtx_, std::try_to_lock);
+                if (!lk.owns_lock()) continue;
+                if (!spill_dirty_.load(std::memory_order_relaxed)) continue;
+                engine_.prefix_ring().spill_all_live_to_disk();
+                engine_.prefix_ring().flush_disk_spill();
+                spill_dirty_.store(false, std::memory_order_relaxed);
+            }
+        });
+    }
+
     std::fprintf(stderr, "[Server] HyperFold-3090 (100%% C++20/CUDA) listening on http://%s:%d/v1 (OpenAI + Anthropic Messages API, Web UI: http://%s:%d/, model=%s)\n",
                  cfg_.host.c_str(), cfg_.port, cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str());
     svr.listen(cfg_.host, cfg_.port);
     svr_ptr_ = nullptr;
+    idle_watcher_stop.store(true, std::memory_order_relaxed);
+    if (idle_watcher.joinable()) idle_watcher.join();
 }
 
 } // namespace hf

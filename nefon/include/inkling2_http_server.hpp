@@ -126,6 +126,8 @@ private:
     std::atomic<uint64_t> total_errors_{0};
     std::atomic<bool> busy_{false};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<int64_t> last_activity_s_{0};
+    std::atomic<bool> session_dirty_{false};
     LiveTelemetry telemetry_;
     void* svr_ptr_ = nullptr;
 
@@ -138,6 +140,8 @@ private:
     std::vector<int32_t> forced_close_think_;
     struct BatchScheduler;
     std::unique_ptr<BatchScheduler> scheduler_;
+    struct DiskWriter;
+    std::unique_ptr<DiskWriter> disk_writer_;
     std::atomic<int> exclusive_waiters_{0};
 };
 

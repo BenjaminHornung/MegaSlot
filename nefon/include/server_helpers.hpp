@@ -997,8 +997,8 @@ inline std::string classify_prefix_miss_reason(
 // - Period 1: >= 12 identical tokens in a row (avoids false positives on normal indentation)
 // - Period 2: >= 10 alternating tokens (5 full cycles, e.g. `.\n\n` x 5)
 // - Period 3..16: >= 4 full identical cycles and >= 20 total tokens
-inline bool has_token_repeat_loop(const std::vector<int64_t>& ids) {
-    const size_t n = ids.size();
+template <typename IntT>
+inline bool has_token_repeat_loop_impl(const IntT* ids, size_t n) {
     if (n < 10) return false;
     for (size_t p = 1; p <= 16; ++p) {
         if (p == 2 && ids[n - 1] == ids[n - 2]) continue;
@@ -1014,6 +1014,18 @@ inline bool has_token_repeat_loop(const std::vector<int64_t>& ids) {
         if (ok) return true;
     }
     return false;
+}
+
+inline bool has_token_repeat_loop(const std::vector<int64_t>& ids) {
+    return has_token_repeat_loop_impl(ids.data(), ids.size());
+}
+
+inline bool has_token_repeat_loop(const std::vector<int32_t>& ids) {
+    return has_token_repeat_loop_impl(ids.data(), ids.size());
+}
+
+inline bool has_token_repeat_loop(std::initializer_list<int64_t> ids) {
+    return has_token_repeat_loop_impl(ids.begin(), ids.size());
 }
 
 // Pure-logic selection/dedup/eviction policy for Host-RAM LRU prefix snapshot caches.
