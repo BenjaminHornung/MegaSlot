@@ -940,8 +940,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
                 req_batch = std::atoi(env_mb);
             }
         }
-        const bool batch_supported = (kv_mode == kvarn::KVarNMode::OFF) &&
-                                     !cfg_.photon_mode_b && !cfg_.alloc_tier2_cold_kv &&
+        const bool batch_supported = !cfg_.photon_mode_b && !cfg_.alloc_tier2_cold_kv &&
                                      host_dma_.has_disjoint_heads();
         if (!batch_supported) {
             max_batch_slots_ = 1;
@@ -953,7 +952,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
             }
             max_batch_slots_ = std::clamp(req_batch, 1, MAX_BATCH_SLOTS);
             const size_t scratch_needed = desired_scratch_bytes;
-            const size_t per_slot_bytes = 128ULL << 20; // ~123.1 MiB + alignment
+            const size_t per_slot_bytes = (kv_mode != kvarn::KVarNMode::OFF) ? (136ULL << 20) : (128ULL << 20); // ~123.1 MiB + optional 7.5 MiB KVarN sink/tail
             const size_t min_kv_bytes   = 512ULL << 20;
             while (max_batch_slots_ > 1) {
                 const size_t rem = arena_.capacity() - arena_.used();
@@ -1056,7 +1055,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     }
 
     // 7. Claim 100% of remaining GPU VRAM for Dedicated QSA Paged KV Cache Pool (Arena Partition 6)
-    kv_.init_from_remaining_arena(arena_, kv_mode);
+    kv_.init_from_remaining_arena(arena_, kv_mode, max_batch_slots_);
     if (cfg_.vram_kv_cap_override > 0 && cfg_.vram_kv_cap_override < kv_.max_tokens) {
         const int capped_pages = std::max(1, cfg_.vram_kv_cap_override / QsaPagedKvCache::PAGE_SIZE);
         kv_.num_pages  = capped_pages;
@@ -1197,6 +1196,7 @@ void HyperFoldEngine::capture_batch_graph(int B, int is_sparse) {
     qsa_bd.d_kv_base      = d_batch_pkt_->kv_base;
     qsa_bd.d_idx_raw_ptrs = d_batch_pkt_->idx_raw_ptrs;
     qsa_bd.slot_kv_cap    = slot_kv_cap_;
+    qsa_bd.d_slot_ids     = d_batch_pkt_->slot_ids;
 
     for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
         if (l == ModelConfig::PLE_LAYER_IDX) {
@@ -2369,7 +2369,7 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
                     d_mixed_, lw.qsa, ModelConfig::qsa_layer_ordinal(l),
                     kv_, past_len, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_,
                     nullptr, false, cublas_, false, nullptr, nullptr, nullptr,
-                    nullptr, kv_base_offset, es.qsa_idx_raw);
+                    nullptr, kv_base_offset, es.qsa_idx_raw, -1, slot);
             } else {
                 launch_gdn_forward(
                     d_mixed_, lw.gdn, ModelConfig::gdn_layer_ordinal(l),
@@ -2443,6 +2443,7 @@ const float* HyperFoldEngine::forward_batch_decode_logits(const int32_t* slot_id
 
         h_batch_pkt_->past_len[m]       = plen;
         h_batch_pkt_->kv_base[m]        = s * slot_kv_cap_;
+        h_batch_pkt_->slot_ids[m]       = s;
         h_batch_pkt_->gdn_state_ptrs[m] = (s == 0) ? state_.gdn_state[state_.committed] : extra_slots_[s - 1].gdn_state;
         h_batch_pkt_->gdn_conv_ptrs[m]  = (s == 0) ? state_.gdn_conv[state_.committed]  : extra_slots_[s - 1].gdn_conv;
         h_batch_pkt_->ple_conv_ptrs[m]  = (s == 0) ? state_.ple_conv[state_.committed]  : extra_slots_[s - 1].ple_conv;

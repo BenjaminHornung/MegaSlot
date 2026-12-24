@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -500,6 +501,152 @@ bool test_qwen4_prefix_ring_kvarn_roundtrip(KVarNMode mode) {
     return ok;
 }
 
+static bool test_qwen4_batched_kvarn(KVarNMode mode) {
+    constexpr int D = 256;
+    constexpr int KVH = 2;
+    constexpr int QH = 16;
+    constexpr int kv_stride = KVH * D;
+    constexpr int max_slots = 4;
+    constexpr int slot_cap = 512; // 4 tiles per slot (multiple of 256)
+    constexpr int slot_tiles = slot_cap >> 7;
+    const int v_bits = (mode == KVarNMode::K4V2) ? 2 : 4;
+    const KVarNTileLayout L = KVarNTileLayout::make(D, 4, v_bits);
+    const size_t slot_sink_stride = 128ULL * kv_stride;
+    const size_t slot_tail_stride = 256ULL * kv_stride;
+
+    // Heterogeneous positions: slot 1 at 127 (sink->tile1), slot 2 at 255 (tile1 flush!), slot 3 at 310
+    const int init_lens[max_slots] = {45, 127, 255, 310};
+    const int32_t h_slots[max_slots] = {2, 0, 3, 1};
+    const int32_t h_past[max_slots]  = {init_lens[2], init_lens[0], init_lens[3], init_lens[1]};
+    const int32_t h_kv_base[max_slots] = {2 * slot_cap, 0 * slot_cap, 3 * slot_cap, 1 * slot_cap};
+
+    half *d_ks = nullptr, *d_vs = nullptr, *d_kt = nullptr, *d_vt = nullptr;
+    uint8_t* d_tiles = nullptr;
+    float* d_rot = nullptr;
+    void* d_scratch = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&d_ks, max_slots * slot_sink_stride * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_vs, max_slots * slot_sink_stride * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_kt, max_slots * slot_tail_stride * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_vt, max_slots * slot_tail_stride * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_tiles, size_t(max_slots) * slot_tiles * KVH * L.tile_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&d_rot, size_t(max_slots) * KVH * 128 * D * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_scratch, 16ULL << 20));
+    HF_CUDA_CHECK(cudaMemset(d_ks, 0, max_slots * slot_sink_stride * sizeof(half)));
+    HF_CUDA_CHECK(cudaMemset(d_vs, 0, max_slots * slot_sink_stride * sizeof(half)));
+    HF_CUDA_CHECK(cudaMemset(d_kt, 0, max_slots * slot_tail_stride * sizeof(half)));
+    HF_CUDA_CHECK(cudaMemset(d_vt, 0, max_slots * slot_tail_stride * sizeof(half)));
+    HF_CUDA_CHECK(cudaMemset(d_tiles, 0, size_t(max_slots) * slot_tiles * KVH * L.tile_bytes));
+
+    std::vector<std::vector<half>> slot_k(max_slots), slot_v(max_slots);
+    for (int s = 0; s < max_slots; ++s) {
+        const int len = init_lens[s];
+        slot_k[s].resize(size_t(len + 1) * kv_stride);
+        slot_v[s].resize(size_t(len + 1) * kv_stride);
+        for (size_t i = 0; i < slot_k[s].size(); ++i) {
+            slot_k[s][i] = __float2half(0.2f * float(s + 1) + 0.5f * std::sin(0.023f * float(i + s * 97)));
+            slot_v[s][i] = __float2half(-0.15f * float(s + 1) + 0.5f * std::cos(0.019f * float(i + s * 61)));
+        }
+        half *dk = nullptr, *dv = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&dk, size_t(len) * kv_stride * sizeof(half)));
+        HF_CUDA_CHECK(cudaMalloc(&dv, size_t(len) * kv_stride * sizeof(half)));
+        HF_CUDA_CHECK(cudaMemcpy(dk, slot_k[s].data(), size_t(len) * kv_stride * sizeof(half), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dv, slot_v[s].data(), size_t(len) * kv_stride * sizeof(half), cudaMemcpyHostToDevice));
+        hf::launch_qsa_kvarn_write_and_flush(
+            dk, dv,
+            d_ks + size_t(s) * slot_sink_stride,
+            d_vs + size_t(s) * slot_sink_stride,
+            d_kt + size_t(s) * slot_tail_stride,
+            d_vt + size_t(s) * slot_tail_stride,
+            d_tiles + size_t(s) * slot_tiles * KVH * L.tile_bytes,
+            d_rot, len, 0, nullptr, slot_cap, mode, nullptr);
+        HF_CUDA_CHECK(cudaFree(dk));
+        HF_CUDA_CHECK(cudaFree(dv));
+    }
+
+    std::vector<half> h_bk(size_t(max_slots) * kv_stride), h_bv(size_t(max_slots) * kv_stride);
+    std::vector<float> h_bq(size_t(max_slots) * QH * D);
+    std::vector<half> h_bgate(size_t(max_slots) * QH * D), h_suh(QH * D);
+    for (int m = 0; m < max_slots; ++m) {
+        const int s = h_slots[m];
+        const int len = init_lens[s];
+        std::memcpy(h_bk.data() + size_t(m) * kv_stride, slot_k[s].data() + size_t(len) * kv_stride, kv_stride * sizeof(half));
+        std::memcpy(h_bv.data() + size_t(m) * kv_stride, slot_v[s].data() + size_t(len) * kv_stride, kv_stride * sizeof(half));
+        for (int i = 0; i < QH * D; ++i) {
+            h_bq[size_t(m) * QH * D + i] = 0.4f * std::sin(0.037f * float(i + m * 43));
+            h_bgate[size_t(m) * QH * D + i] = __float2half(0.3f * std::cos(0.029f * float(i + m * 19)));
+        }
+    }
+    for (int i = 0; i < QH * D; ++i) h_suh[i] = __float2half((i & 1) ? 1.0f : -1.0f);
+
+    half *d_bk = nullptr, *d_bv = nullptr, *d_bgate = nullptr, *d_suh = nullptr, *d_bout = nullptr;
+    float* d_bq = nullptr;
+    int32_t *d_slots = nullptr, *d_past = nullptr, *d_kv_base = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&d_bk, h_bk.size() * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_bv, h_bv.size() * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_bq, h_bq.size() * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_bgate, h_bgate.size() * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_suh, h_suh.size() * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_bout, size_t(max_slots) * QH * D * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_slots, sizeof(h_slots)));
+    HF_CUDA_CHECK(cudaMalloc(&d_past, sizeof(h_past)));
+    HF_CUDA_CHECK(cudaMalloc(&d_kv_base, sizeof(h_kv_base)));
+    HF_CUDA_CHECK(cudaMemcpy(d_bk, h_bk.data(), h_bk.size() * sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_bv, h_bv.data(), h_bv.size() * sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_bq, h_bq.data(), h_bq.size() * sizeof(float), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_bgate, h_bgate.data(), h_bgate.size() * sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_suh, h_suh.data(), h_suh.size() * sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_slots, h_slots, sizeof(h_slots), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_past, h_past, sizeof(h_past), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_kv_base, h_kv_base, sizeof(h_kv_base), cudaMemcpyHostToDevice));
+
+    hf::launch_qsa_kvarn_write_and_flush(
+        d_bk, d_bv, d_ks, d_vs, d_kt, d_vt, d_tiles, d_rot,
+        max_slots, 0, nullptr, max_slots * slot_cap, mode, nullptr, -1,
+        d_slots, d_past, d_kv_base, slot_cap, slot_sink_stride, slot_tail_stride);
+
+    hf::launch_qsa_kvarn_splitkv_attend_test(
+        d_bq, d_ks, d_vs, d_kt, d_vt, d_tiles, d_bgate, d_suh, d_bout, d_scratch,
+        max_slots, 0, 8, mode, nullptr, true,
+        d_slots, d_past, d_kv_base, slot_sink_stride, slot_tail_stride);
+
+    std::vector<half> h_bout(size_t(max_slots) * QH * D);
+    HF_CUDA_CHECK(cudaMemcpy(h_bout.data(), d_bout, h_bout.size() * sizeof(half), cudaMemcpyDeviceToHost));
+
+    float max_diff = 0.0f;
+    half* d_rout = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&d_rout, size_t(QH) * D * sizeof(half)));
+    for (int m = 0; m < max_slots; ++m) {
+        const int s = h_slots[m];
+        hf::launch_qsa_kvarn_splitkv_attend_test(
+            d_bq + size_t(m) * QH * D,
+            d_ks + size_t(s) * slot_sink_stride,
+            d_vs + size_t(s) * slot_sink_stride,
+            d_kt + size_t(s) * slot_tail_stride,
+            d_vt + size_t(s) * slot_tail_stride,
+            d_tiles + size_t(s) * slot_tiles * KVH * L.tile_bytes,
+            d_bgate + size_t(m) * QH * D,
+            d_suh, d_rout, d_scratch,
+            1, init_lens[s], 8, mode, nullptr, true);
+        std::vector<half> h_rout(size_t(QH) * D);
+        HF_CUDA_CHECK(cudaMemcpy(h_rout.data(), d_rout, h_rout.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < QH * D; ++i) {
+            max_diff = std::max(max_diff, std::fabs(__half2float(h_bout[size_t(m) * QH * D + i]) - __half2float(h_rout[i])));
+        }
+    }
+    HF_CUDA_CHECK(cudaFree(d_rout));
+    HF_CUDA_CHECK(cudaFree(d_ks)); HF_CUDA_CHECK(cudaFree(d_vs));
+    HF_CUDA_CHECK(cudaFree(d_kt)); HF_CUDA_CHECK(cudaFree(d_vt));
+    HF_CUDA_CHECK(cudaFree(d_tiles)); HF_CUDA_CHECK(cudaFree(d_rot)); HF_CUDA_CHECK(cudaFree(d_scratch));
+    HF_CUDA_CHECK(cudaFree(d_bk)); HF_CUDA_CHECK(cudaFree(d_bv)); HF_CUDA_CHECK(cudaFree(d_bq));
+    HF_CUDA_CHECK(cudaFree(d_bgate)); HF_CUDA_CHECK(cudaFree(d_suh)); HF_CUDA_CHECK(cudaFree(d_bout));
+    HF_CUDA_CHECK(cudaFree(d_slots)); HF_CUDA_CHECK(cudaFree(d_past)); HF_CUDA_CHECK(cudaFree(d_kv_base));
+
+    const bool ok = (max_diff < 5e-3f && !std::isnan(max_diff));
+    std::printf("[Qwen4 Batched KVarN %s] B=4 (tile flush @255) vs solo max_diff=%.6f: %s\n",
+                kvarn_mode_name(mode), max_diff, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     bool ok = true;
     ok &= test_fwht<128>();
@@ -512,6 +659,8 @@ int main() {
     ok &= test_inkling2_kvarn_end_to_end(KVarNMode::K4V2);
     ok &= test_qwen4_prefix_ring_kvarn_roundtrip(KVarNMode::K4V4);
     ok &= test_qwen4_prefix_ring_kvarn_roundtrip(KVarNMode::K4V2);
+    ok &= test_qwen4_batched_kvarn(KVarNMode::K4V4);
+    ok &= test_qwen4_batched_kvarn(KVarNMode::K4V2);
 
     KVarNMode m = KVarNMode::OFF;
     ok &= parse_kvarn_mode("kvarn-k4v2", m) && m == KVarNMode::K4V2;

@@ -458,6 +458,7 @@ private:
         int16_t       ngram_rows[MAX_BATCH_SLOTS * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS];
         int32_t       past_len[MAX_BATCH_SLOTS];
         int32_t       kv_base[MAX_BATCH_SLOTS];
+        int32_t       slot_ids[MAX_BATCH_SLOTS];
         float*        gdn_state_ptrs[MAX_BATCH_SLOTS];
         half*         gdn_conv_ptrs[MAX_BATCH_SLOTS];
         half*         ple_conv_ptrs[MAX_BATCH_SLOTS];
