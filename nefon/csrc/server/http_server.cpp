@@ -3615,8 +3615,12 @@ void OpenAiHttpServer::run() {
             (void)cudaSetDevice(cfg_.device_id);
             while (!idle_watcher_stop.load(std::memory_order_relaxed) &&
                    !stop_requested_.load(std::memory_order_relaxed)) {
-                std::this_thread::sleep_for(std::chrono::seconds(2));
-                if (idle_watcher_stop.load(std::memory_order_relaxed)) break;
+                for (int i = 0; i < 20 && !idle_watcher_stop.load(std::memory_order_relaxed) &&
+                                !stop_requested_.load(std::memory_order_relaxed); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                if (idle_watcher_stop.load(std::memory_order_relaxed) ||
+                    stop_requested_.load(std::memory_order_relaxed)) break;
                 if (!spill_dirty_.load(std::memory_order_relaxed) || busy_.load(std::memory_order_relaxed)) continue;
                 const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
                 const int64_t last_s = last_activity_s_.load(std::memory_order_relaxed);
