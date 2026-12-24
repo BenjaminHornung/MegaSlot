@@ -111,6 +111,23 @@ static std::vector<std::string> parse_stops(const nlohmann::json& body, const ch
     return out;
 }
 
+// W5-PersistV3: resolve NEFON_PERSIST_V3 (default 0) and NEFON_PERSIST_EXIT_LAMBDA
+// (default 0.0 = shadow telemetry only, clamped [0,1]).
+static bool resolve_persist_v3_from_env() noexcept {
+    const char* s = hf::env::get("NEFON_PERSIST_V3");
+    if (!s || !s[0]) return false;
+    return !(std::strcmp(s, "0") == 0 || std::strcmp(s, "off") == 0 ||
+             std::strcmp(s, "false") == 0 || std::strcmp(s, "no") == 0);
+}
+
+static float resolve_persist_exit_lambda_from_env() noexcept {
+    const char* s = hf::env::get("NEFON_PERSIST_EXIT_LAMBDA");
+    if (!s || !s[0]) return 0.0f;
+    const float v = std::strtof(s, nullptr);
+    if (!std::isfinite(v)) return 0.0f;
+    return std::clamp(v, 0.0f, 1.0f);
+}
+
 static bool configure_persistent_params(
     const nlohmann::json& body,
     bool req_persistent,
@@ -120,6 +137,33 @@ static bool configure_persistent_params(
 {
     if (!parse_persistent_tool_nudges_from_json(body, params.persistent_tool_nudges, out_err)) {
         return false;
+    }
+    // W5-PersistV3: resolve env defaults + per-request JSON overrides.
+    params.persist_v3 = resolve_persist_v3_from_env();
+    params.persist_exit_lambda = resolve_persist_exit_lambda_from_env();
+    params.persist_round = 0;
+    params.persist_difficulty_locked = false;
+    params.persist_tool_nudges_override = -1;
+    if (body.is_object()) {
+        auto it_v3 = body.find("persist_v3");
+        if (it_v3 != body.end() && it_v3->is_boolean()) {
+            params.persist_v3 = it_v3->get<bool>();
+        }
+        auto it_round = body.find("persist_round");
+        if (it_round != body.end() && it_round->is_number_integer()) {
+            params.persist_round = std::max(0, it_round->get<int>());
+        }
+        auto it_lock = body.find("persist_difficulty_locked");
+        if (it_lock != body.end() && it_lock->is_boolean()) {
+            params.persist_difficulty_locked = it_lock->get<bool>();
+        }
+        auto it_tn = body.find("persistent_tool_nudges");
+        if (it_tn != body.end() && !it_tn->is_null()) {
+            // Record the explicit override ([0,32]) so run_generation can set
+            // cues_suppressed when the client explicitly passed persistent_tool_nudges==0.
+            params.persist_tool_nudges_override =
+                std::clamp(params.persistent_tool_nudges, 0, PersistentVerifyController::kMaxToolNudgesCap);
+        }
     }
     // P1 (Opus Packet #8): detect client-side tool exhaustion up front so the persistent
     // verifier never keeps nudging "call the appropriate tool" after the client disabled
@@ -1372,11 +1416,9 @@ int32_t sample_logits_host(
     const float* lptr = logits;
     if (has_bias || has_penalties) {
         buf.assign(logits, logits + vocab_size);
-        if (!params.logit_bias.empty()) {
-            for (const auto& [tok, bias] : params.logit_bias) {
-                if (tok >= 0 && tok < vocab_size) buf[tok] += bias;
-            }
-        }
+        // P2-2: Apply repetition/presence/frequency penalties FIRST, then logit_bias /
+        // hard-bans SECOND — matching GPU launch_sampler_apply_penalties_bias so
+        // multiplicative penalties can never weaken or flip a hard ban.
         if (has_penalties) {
             std::unordered_map<int32_t, int> counts;
             counts.reserve(gen_ids.size());
@@ -1391,6 +1433,16 @@ int32_t sample_logits_host(
                 v -= params.presence_penalty;
                 v -= params.frequency_penalty * static_cast<float>(cnt);
                 buf[tok] = v;
+            }
+        }
+        if (!params.logit_bias.empty()) {
+            for (const auto& [tok, bias] : params.logit_bias) {
+                if (tok >= 0 && tok < vocab_size) {
+                    // Hard-ban sentinel (<= -1e29f): assign directly so large positive
+                    // logits or prior penalties can never lift a banned token (matches
+                    // GPU sampler_apply_bias_kernel: b <= -1e29f ? -1e30f : dst + b).
+                    buf[tok] = (bias <= -1e29f) ? -1e30f : (buf[tok] + bias);
+                }
             }
         }
         lptr = buf.data();
@@ -2089,6 +2141,14 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         persistent_ctrl.max_checks = std::clamp(params.persistent_max_checks, 0, 32);
         persistent_ctrl.max_tool_nudges = std::clamp(
             params.persistent_tool_nudges, 0, PersistentVerifyController::kMaxToolNudgesCap);
+        // W5-PersistV3: zero cue tokens injected when persist_v3 is on, the env max-nudges
+        // resolves to 0, or the request explicitly passed persistent_tool_nudges==0. The
+        // deadline, universal content loop guard, ToolCallFloodGuard and telemetry remain
+        // 100% active — only cue injection is suppressed.
+        persistent_ctrl.cues_suppressed =
+            params.persist_v3 ||
+            params.persist_tool_nudges_override == 0 ||
+            persistent_ctrl.max_continuous_nudges == 0;
         persistent_ctrl.passes_remaining = persistent_fixed
             ? std::clamp(params.persistent_verify_passes, 0, 32)
             : 0;
@@ -2130,6 +2190,13 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         }
     }
     bool prompt_echo_warn_notified = false;
+
+    // W5-PersistV3: think-exit tracker (shadow telemetry by default; lambda<=0 never triggers).
+    PersistV3ThinkExitTracker persist_v3_tracker;
+    persist_v3_tracker.configure(
+        params.persist_v3, params.persist_exit_lambda,
+        params.persist_round, params.persist_difficulty_locked);
+    persist_v3_tracker.set_in_think(think_budget.in_think);
 
     // PR 2: Lightweight streaming [TOOL_CALLS] flood / duplicate guard (runs on active-tool turns).
     ToolCallFloodGuard tc_flood_guard;
@@ -2200,6 +2267,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         ++emitted;
 
         think_budget.observe(tok_id);
+        // W5-PersistV3: track think-phase transitions + think tokens for the exit tracker.
+        if (persist_v3_tracker.persist_v3_enabled || params.persist_exit_lambda > 0.0f) {
+            persist_v3_tracker.set_in_think(think_budget.in_think);
+        }
         if (persistent_enabled) {
             persistent_ctrl.observe_think_phase(think_budget.in_think);
         }
@@ -2214,6 +2285,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             tok_id != tok_.think_close_id();
         if (think_budget.in_think) {
             last_think_piece = piece;
+            // W5-PersistV3: feed think tokens + text to the exit tracker (shadow-safe).
+            persist_v3_tracker.observe_think_token();
+            persist_v3_tracker.observe_think_piece(piece);
             if (persistent_enabled) {
                 persistent_ctrl.observe_think_token(tok_id, piece, tok_.think_open_id());
             }
@@ -2267,12 +2341,17 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             const auto flood_sr = tc_flood_guard.observe(piece);
             if (flood_sr != ToolCallFloodGuard::StopReason::None) {
                 res.finish_reason = "stop";
-                res.tool_flood_stopped = true;
-                res.loop_stop_reason = ToolCallFloodGuard::reason_name(flood_sr);
-                if (flood_sr != ToolCallFloodGuard::StopReason::NonParallel && live_turn_seq > 0) {
-                    live_monitor_.record_loop_guard(
-                        live_turn_seq, res.loop_stop_reason,
-                        tc_flood_guard.trigger_tool_name, /*alert=*/true);
+                // P2-3: NonParallel (stopping after the 1st valid call because
+                // parallel_tool_calls=false) is a NORMAL stop, NOT a flood error — do NOT
+                // set tool_flood_stopped / loop_stop_reason so CLM learning stays enabled.
+                if (flood_sr != ToolCallFloodGuard::StopReason::NonParallel) {
+                    res.tool_flood_stopped = true;
+                    res.loop_stop_reason = ToolCallFloodGuard::reason_name(flood_sr);
+                    if (live_turn_seq > 0) {
+                        live_monitor_.record_loop_guard(
+                            live_turn_seq, res.loop_stop_reason,
+                            tc_flood_guard.trigger_tool_name, /*alert=*/true);
+                    }
                 }
                 return false;
             }
@@ -2400,6 +2479,27 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             continue;
         }
         if (!emit_one(next_tok)) break;
+
+        // W5-PersistV3: think-exit tracker. Shadow mode (lambda<=0) never triggers — zero
+        // behavior change. Active mode injects tok_.think_close_id() cleanly once at a
+        // paragraph boundary when the bounded exit score crosses lambda.
+        if (persist_v3_tracker.should_force_think_close() && think_budget.in_think) {
+            persist_v3_tracker.mark_triggered();
+            res.think_exit_triggered = true;
+            const int64_t tc_id = tok_.think_close_id();
+            if (tc_id >= 0) {
+                const size_t gen_before = res.gen_ids.size();
+                // Feed the already-emitted pending token, then think_close; emit think_close.
+                int64_t cur = eval_next_fn(next_tok, engine_.current_seq_len(), false);
+                cur = eval_next_fn(tc_id, engine_.current_seq_len(), true);
+                req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                if (emit_one(tc_id)) {
+                    next_tok = cur;
+                    continue;
+                }
+                break;
+            }
+        }
 
         if (persistent_enabled && persistent_ctrl.should_force_close_mid_think(think_budget.in_think)) {
             if (persistent_ctrl.stop_reason == "anti_loop" && live_turn_seq > 0) {
@@ -3133,6 +3233,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     res.think_forced = think_budget.fired;
     res.mtp_accepted_tokens = static_cast<size_t>(req_mtp_accepted_toks);
     res.clm_accepted_tokens = static_cast<size_t>(req_clm_accepted_toks);
+    // W5-PersistV3: copy think-exit tracker telemetry to the result.
+    res.think_exit_score = persist_v3_tracker.think_exit_score;
+    res.think_entropy_32 = persist_v3_tracker.think_entropy_32;
+    res.draft_accept_rate = persist_v3_tracker.draft_accept_rate;
+    res.think_tokens = persist_v3_tracker.think_tokens;
 
     total_prompt_tokens_.fetch_add(prompt_ids.size());
     total_prefix_hit_tokens_.fetch_add(actual_reused);
@@ -5065,7 +5170,14 @@ void NemoChonkHttpServer::run() {
                     {"persistent_timeout_s", gres.persistent_timeout_s},
                     {"loop_stop_reason", gres.loop_stop_reason},
                     {"tool_flood_stopped", gres.tool_flood_stopped},
-                    {"prompt_echo_warn", gres.prompt_echo_warn}
+                    {"prompt_echo_warn", gres.prompt_echo_warn},
+                    {"think_exit_score", gres.think_exit_score},
+                    {"think_exit_triggered", gres.think_exit_triggered},
+                    {"think_entropy_32", gres.think_entropy_32},
+                    {"draft_accept_rate", gres.draft_accept_rate},
+                    {"think_tokens", gres.think_tokens},
+                    {"decode_tok_s", tps},
+                    {"prefill_tok_s", prompt_tps}
                 }}
             };
             set_prefix_hit_headers(res, prompt_ids.size(), gres.prefix_hit);
@@ -5259,7 +5371,14 @@ void NemoChonkHttpServer::run() {
                                 {"persistent_timeout_s", gres.persistent_timeout_s},
                                 {"loop_stop_reason", gres.loop_stop_reason},
                                 {"tool_flood_stopped", gres.tool_flood_stopped},
-                                {"prompt_echo_warn", gres.prompt_echo_warn}
+                                {"prompt_echo_warn", gres.prompt_echo_warn},
+                                {"think_exit_score", gres.think_exit_score},
+                                {"think_exit_triggered", gres.think_exit_triggered},
+                                {"think_entropy_32", gres.think_entropy_32},
+                                {"draft_accept_rate", gres.draft_accept_rate},
+                                {"think_tokens", gres.think_tokens},
+                                {"decode_tok_s", tps},
+                                {"prefill_tok_s", prompt_tps}
                             }}
                         };
                         std::string uline = "data: " + safe_json_dump(uj) + "\n\n";

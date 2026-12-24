@@ -1320,8 +1320,8 @@ static void test_persistent_loop_and_close_think_guards() {
     {
         check(PersistentVerifyController::kDefaultMaxToolNudges == 3,
               "PersistCapTools: kDefaultMaxToolNudges == 3");
-        check(PersistentVerifyController::kMaxToolNudgesCap == 8,
-              "PersistCapTools: kMaxToolNudgesCap == 8");
+        check(PersistentVerifyController::kMaxToolNudgesCap == 32,
+              "PersistCapTools: kMaxToolNudgesCap == 32");
 
         // JSON parsing, clamping, and strict validation for persistent_tool_nudges
         int ptn_val = -1;
@@ -1339,14 +1339,14 @@ static void test_persistent_loop_and_close_think_guards() {
                   ptn_val == 5 && ptn_err.empty(),
               "PersistToolNudgesJson: valid value 5 preserved");
         check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 99}}, ptn_val, ptn_err) &&
-                  ptn_val == 8 && ptn_err.empty(),
-              "PersistToolNudgesJson: oversized value clamped to 8");
+                  ptn_val == 32 && ptn_err.empty(),
+              "PersistToolNudgesJson: oversized value clamped to 32");
         check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", -2}}, ptn_val, ptn_err) &&
                   ptn_val == 0 && ptn_err.empty(),
               "PersistToolNudgesJson: negative value clamped to 0");
         check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", uint64_t{4294967296ULL}}}, ptn_val, ptn_err) &&
-                  ptn_val == 8 && ptn_err.empty(),
-              "PersistToolNudgesJson: huge unsigned value clamped to 8 without wrap");
+                  ptn_val == 32 && ptn_err.empty(),
+              "PersistToolNudgesJson: huge unsigned value clamped to 32 without wrap");
         check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 0.0}}, ptn_val, ptn_err) &&
                   ptn_val == 0 && ptn_err.empty(),
               "PersistToolNudgesJson: 0.0 accepted as valid opt-out 0");
@@ -1354,8 +1354,8 @@ static void test_persistent_loop_and_close_think_guards() {
                   ptn_val == 3 && ptn_err.empty(),
               "PersistToolNudgesJson: integral float 3.0 accepted as 3");
         check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", 99.0}}, ptn_val, ptn_err) &&
-                  ptn_val == 8 && ptn_err.empty(),
-              "PersistToolNudgesJson: integral float 99.0 clamped to 8");
+                  ptn_val == 32 && ptn_err.empty(),
+              "PersistToolNudgesJson: integral float 99.0 clamped to 32");
         check(parse_persistent_tool_nudges_from_json(nlohmann::json{{"persistent_tool_nudges", -2.0}}, ptn_val, ptn_err) &&
                   ptn_val == 0 && ptn_err.empty(),
               "PersistToolNudgesJson: integral float -2.0 clamped to 0");
@@ -1477,8 +1477,8 @@ static void test_persistent_loop_and_close_think_guards() {
         ctrl_tools_lower.max_checks = 32;
         ctrl_tools_lower.max_continuous_nudges = 12;
         ctrl_tools_lower.max_tool_nudges = 99;
-        check(ctrl_tools_lower.effective_max_checks() == 8,
-              "PersistToolAware: max_tool_nudges clamped to 8");
+        check(ctrl_tools_lower.effective_max_checks() == 12,
+              "PersistToolAware: max_tool_nudges clamped to 32 (cap), min with max_continuous_nudges=12 wins");
 
         // Explicit persistent_tool_nudges=0 disables tool-schema nudges while keeping
         // timeout_s and anti_loop live.

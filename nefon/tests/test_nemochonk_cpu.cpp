@@ -4927,7 +4927,377 @@ void test_w5_loop_and_cache_guards_cpu() {
             flood_res.loop_stop_reason = "tool_flood:identical";
             check(should_skip_clm_learning_for_result(flood_res),
                   "PR3 CLM: tool flood stop MUST skip CLM learning");
+
+            // P2-3: NonParallel stop is a NORMAL stop — CLM learning stays enabled.
+            NemoChonkGenResult np_res;
+            np_res.finish_reason = "stop";
+            np_res.tool_flood_stopped = false;  // P2-3: NOT set for NonParallel
+            np_res.loop_stop_reason.clear();     // P2-3: NOT set for NonParallel
+            check(!should_skip_clm_learning_for_result(np_res),
+                  "P2-3: NonParallel stop keeps CLM learning enabled (no flood flag, no loop reason)");
         }
+
+        // ---------------------------------------------------------------------
+        // Opus P1 negative tests: legitimate copy/rewrite MUST PASS (no hard stop)
+        // ---------------------------------------------------------------------
+        {
+            // (a) 2K file rewrite where the SOURCE FILE contains the same 300-tok block
+            // at two different positions -> model rewrites once -> MUST PASS (disjoint
+            // output spans, not a true double-copy of one prompt span).
+            {
+                std::vector<int64_t> big_prompt(2400);
+                for (size_t i = 0; i < big_prompt.size(); ++i) big_prompt[i] = 170000 + static_cast<int64_t>(i);
+                // Make positions [500..799] and [1100..1399] identical (repeated block in source).
+                for (size_t i = 0; i < 300; ++i) big_prompt[1100 + i] = big_prompt[500 + i];
+                PersistentContentLoopGuard g;
+                g.allow_tool_call_latch = false;
+                g.seed_prompt_echo(big_prompt.data(), big_prompt.size(), {0, 199, 200, 2399},
+                                   201, 2399, "Please rewrite this file cleanly:");
+                // Single rewrite: emit each source position exactly once.
+                for (size_t i = 201; i < 2399; ++i) g.observe(big_prompt[i], "code ");
+                check(!g.prompt_echo_hard_stop() && !g.check(""),
+                      "P1 NEG(a): 2K file rewrite with same 300-tok block twice in source MUST PASS");
+            }
+
+            // (b) 320-tok repeating array single rewrite -> MUST PASS
+            {
+                std::vector<int64_t> big_prompt(2400);
+                for (size_t i = 0; i < big_prompt.size(); ++i) big_prompt[i] = 180000 + static_cast<int64_t>(i);
+                PersistentContentLoopGuard g;
+                g.allow_tool_call_latch = false;
+                g.seed_prompt_echo(big_prompt.data(), big_prompt.size(), {0, 199, 200, 2399},
+                                   201, 2399, "Please rewrite this array cleanly:");
+                // Single rewrite of a 320-token repeating array (e.g. a lookup table).
+                for (size_t i = 0; i < 320; ++i) g.observe(big_prompt[300 + (i % 80)], "arr ");
+                check(!g.prompt_echo_hard_stop() && !g.check(""),
+                      "P1 NEG(b): 320-tok repeating array single rewrite MUST PASS");
+            }
+
+            // (c) 16 identical 20-tok rows single rewrite -> MUST PASS
+            {
+                std::vector<int64_t> big_prompt(2400);
+                for (size_t i = 0; i < big_prompt.size(); ++i) big_prompt[i] = 190000 + static_cast<int64_t>(i);
+                PersistentContentLoopGuard g;
+                g.allow_tool_call_latch = false;
+                g.seed_prompt_echo(big_prompt.data(), big_prompt.size(), {0, 199, 200, 2399},
+                                   201, 2399, "Please rewrite these rows cleanly:");
+                // 16 identical 20-token rows (e.g. a SQL INSERT with repeated values).
+                for (int row = 0; row < 16; ++row) {
+                    for (int t = 0; t < 20; ++t) g.observe(big_prompt[400 + static_cast<size_t>(t)], "row ");
+                }
+                check(!g.prompt_echo_hard_stop() && !g.check(""),
+                      "P1 NEG(c): 16 identical 20-tok rows single rewrite MUST PASS");
+            }
+
+            // (d) TRUE double-copy of the same >=256-token span -> MUST still hard-stop!
+            {
+                std::vector<int64_t> prompt(1800);
+                for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 100000 + static_cast<int64_t>(i);
+                const std::vector<size_t> bounds = {0, 299, 300, 1799};
+                PersistentContentLoopGuard g;
+                g.allow_tool_call_latch = false;
+                g.seed_prompt_echo(prompt.data(), prompt.size(), bounds, 301, 1799,
+                                   "Answer the question.");
+                // First copy of a 280-token span.
+                for (int i = 0; i < 280; ++i) g.observe(prompt[500 + static_cast<size_t>(i)], "tok ");
+                check(g.prompt_echo_warn() && !g.prompt_echo_hard_stop(),
+                      "P1 POS: 1st copy of 280-tok span only warns");
+                // Gap, then second copy of the SAME span -> hard stop.
+                for (int i = 0; i < 12; ++i) g.observe(250000 + i, "gap ");
+                for (int i = 0; i < 270; ++i) g.observe(prompt[500 + static_cast<size_t>(i)], "tok ");
+                check(g.prompt_echo_hard_stop() && g.check("") &&
+                          g.last_trigger == ContentLoopTrigger::PromptEcho,
+                      "P1 POS: true double-copy of same >=256-tok span STILL hard-stops");
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Opus P2 tests
+        // ---------------------------------------------------------------------
+        {
+            // P2-1: malformed 1st tool call followed by 3 identical calls STILL stops.
+            {
+                ToolCallFloodGuard g;
+                g.configure(16, 3, true);
+                // Malformed first call: unterminated args (no closing brace), then resync.
+                auto sr = g.observe("[TOOL_CALLS]broken[ARGS]{\"x\":");
+                check(sr == ToolCallFloodGuard::StopReason::None,
+                      "P2-1: malformed unterminated args does not stop immediately");
+                // Resync at next [TOOL_CALLS] — the broken call is counted with raw args.
+                sr = g.observe("[TOOL_CALLS]web_search[ARGS]{\"q\":\"a\"}");
+                check(sr == ToolCallFloodGuard::StopReason::None && g.total_calls == 2,
+                      "P2-1: resync at next [TOOL_CALLS] counts broken call + new call");
+                // 2 more identical web_search calls -> should hit Identical at 3rd identical.
+                sr = g.observe("[TOOL_CALLS]web_search[ARGS]{\"q\":\"a\"}");
+                check(sr == ToolCallFloodGuard::StopReason::None && g.total_calls == 3,
+                      "P2-1: 2nd identical web_search counted");
+                sr = g.observe("[TOOL_CALLS]web_search[ARGS]{\"q\":\"a\"}");
+                check(sr == ToolCallFloodGuard::StopReason::Identical,
+                      "P2-1: malformed 1st call + 3 identical calls STILL stops at Identical");
+            }
+
+            // P2-2: host sampler applies penalties BEFORE -1e30f hard ban.
+            {
+                constexpr int V = 1300;
+                const int32_t kBanTok = 100;
+                const int32_t kBestTok = 260;
+                const int32_t kEos = 2;
+                std::vector<float> logits(V, 0.0f);
+                logits[kBanTok] = 50.0f;   // high logit, would win without ban
+                logits[kBestTok] = 40.0f;
+                NemoChonkGenParams gp;
+                gp.temperature = 0.0f;
+                gp.repetition_penalty = 2.0f;  // would halve kBanTok's logit to 25
+                gp.logit_bias[kBanTok] = -1e30f;  // hard ban
+                uint64_t rng = 42;
+                std::vector<int64_t> hist = {kBanTok};  // kBanTok seen once -> rep penalty applies
+                const int32_t picked = sample_logits_host(
+                    logits.data(), V, gp, hist, rng, -1, -1, nullptr, false, kEos);
+                // With penalties FIRST: kBanTok 50/2=25, then hard-ban sets it to -1e30.
+                // kBestTok (40) wins. If bias were applied FIRST then penalties, the
+                // rep penalty could divide -1e30 and potentially lift the ban.
+                check(picked == kBestTok,
+                      "P2-2: host sampler applies penalties BEFORE -1e30f hard ban (ban holds)");
+            }
+
+            // P2-4: bare [TOOL_CALLS]ping</s> on clean EOS parses as valid zero-arg call.
+            {
+                std::string r, c;
+                nlohmann::json calls_j;
+                Mistral5StreamParser::parse_response(
+                    "[TOOL_CALLS]ping</s>", r, c, calls_j, "call_");
+                check(calls_j.is_array() && calls_j.size() == 1 &&
+                          calls_j[0]["function"]["name"] == "ping" &&
+                          calls_j[0]["function"]["arguments"] == "{}",
+                      "P2-4: bare [TOOL_CALLS]ping</s> on clean EOS parses as valid zero-arg call");
+            }
+
+            // P2-4 negative: bare [TOOL_CALLS]ping WITHOUT </s> at EOF is still dropped.
+            {
+                std::string r, c;
+                nlohmann::json calls_j;
+                Mistral5StreamParser::parse_response(
+                    "[TOOL_CALLS]ping", r, c, calls_j, "call_");
+                check(calls_j.is_array() && calls_j.size() == 0,
+                      "P2-4 NEG: bare [TOOL_CALLS]ping without </s> at EOF is dropped (truncated tail)");
+            }
+
+            // P2-5: no prompt_echo_warn inside an active tool call.
+            {
+                std::vector<int64_t> prompt(1800);
+                for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 100000 + static_cast<int64_t>(i);
+                const std::vector<size_t> bounds = {0, 299, 300, 1799};
+                PersistentContentLoopGuard g;
+                g.allow_tool_call_latch = true;
+                g.seed_prompt_echo(prompt.data(), prompt.size(), bounds, 301, 1799,
+                                   "Answer the question.");
+                // Enter a tool call, then emit prompt tokens inside it — must NOT warn.
+                g.observe(34, "[TOOL_CALLS]");  // tool_calls_id opens tool-call latch
+                for (int i = 0; i < 300; ++i) g.observe(prompt[500 + static_cast<size_t>(i)], "tok ");
+                check(!g.prompt_echo_warn(),
+                      "P2-5: no prompt_echo_warn inside an active tool call");
+            }
+        }
+    }
+}
+
+// ============================================================================
+// W5-PersistV3: cue-free persistent mode + think-exit tracker (CPU-only)
+// ============================================================================
+void test_w5_persist_v3_cpu() {
+    using namespace hf::nemochonk;
+    std::printf("\n=== W5-PersistV3 (cue-free persist + think-exit tracker) ===\n");
+
+    // (a) Settings registry validation: NEFON_PERSIST_V3 & NEFON_PERSIST_EXIT_LAMBDA
+    {
+        const auto rep_n = hf::settings::validate({
+            "NEFON_PERSIST_V3=1",
+            "NEFON_PERSIST_EXIT_LAMBDA=0.5",
+        });
+        check(rep_n.ok() && rep_n.warnings.empty() && rep_n.unknown.empty(),
+              "W5-V3: NEFON_PERSIST_V3 & NEFON_PERSIST_EXIT_LAMBDA registered (NEFON_*)");
+
+        const auto rep_m = hf::settings::validate({
+            "MEGASLOT_PERSIST_V3=1",
+            "MEGASLOT_PERSIST_EXIT_LAMBDA=0.5",
+        });
+        check(rep_m.ok() && rep_m.warnings.empty() && rep_m.unknown.empty(),
+              "W5-V3: MEGASLOT_PERSIST_V3 & MEGASLOT_PERSIST_EXIT_LAMBDA registered (MEGASLOT_*)");
+
+        // Out-of-range lambda must produce a warning/error.
+        const auto rep_bad = hf::settings::validate({
+            "NEFON_PERSIST_EXIT_LAMBDA=2.0",
+        });
+        check(!rep_bad.ok() || !rep_bad.warnings.empty(),
+              "W5-V3: NEFON_PERSIST_EXIT_LAMBDA=2.0 (out of [0,1]) rejected");
+    }
+
+    // (b) cues_suppressed: zero cue injections across 50 rounds; deadline & loop guard stay active.
+    {
+        PersistentVerifyController ctrl;
+        ctrl.continuous = true;
+        ctrl.cues_suppressed = true;  // W5-PersistV3: set when persist_v3 on / max_nudges==0 / override==0
+        ctrl.max_continuous_nudges = 6;
+        ctrl.max_checks = 8;
+        ctrl.max_tool_nudges = 3;
+        ctrl.has_active_tools = false;
+        ctrl.think_close_id = 35;
+        ctrl.timeout_s = 60.0;
+        ctrl.anti_loop_enabled = true;
+        ctrl.content_anti_loop_enabled = true;
+        ctrl.cue_ids = {100, 101, 102};  // would normally inject
+
+        check(ctrl.effective_max_checks() == 0,
+              "W5-V3: cues_suppressed -> effective_max_checks()==0 (zero cues)");
+
+        // should_intercept must NEVER fire when cues_suppressed.
+        int intercept_count = 0;
+        for (int round = 0; round < 50; ++round) {
+            if (ctrl.should_intercept(/*in_think=*/true, /*candidate_tok=*/35,
+                                      /*remaining_output_budget=*/4096)) {
+                ++intercept_count;
+            }
+        }
+        check(intercept_count == 0,
+              "W5-V3: 0 cue injections across 50 rounds with cues_suppressed");
+
+        // Deadline still active: should_force_close_mid_think fires on deadline.
+        ctrl.start_clock(std::chrono::steady_clock::now() - std::chrono::seconds(120));
+        check(ctrl.should_force_close_mid_think(/*in_think=*/true),
+              "W5-V3: deadline still active with cues_suppressed (should_force_close_mid_think fires)");
+
+        // effective_max_checks with cues_suppressed=false but max_tool_nudges==0 (non-tool turn)
+        // must still use max_continuous_nudges (line 3812 fix).
+        PersistentVerifyController ctrl2;
+        ctrl2.continuous = true;
+        ctrl2.cues_suppressed = false;
+        ctrl2.max_continuous_nudges = 6;
+        ctrl2.max_checks = 8;
+        ctrl2.max_tool_nudges = 0;  // zero tool nudges, but NOT cues_suppressed
+        ctrl2.has_active_tools = false;  // non-tool turn
+        check(ctrl2.effective_max_checks() == 6,
+              "W5-V3: max_tool_nudges==0 on non-tool turn still uses max_continuous_nudges (line 3812 fix)");
+
+        // Same but has_active_tools=true -> capped to 0 by effective_tool_nudge_cap.
+        PersistentVerifyController ctrl3;
+        ctrl3.continuous = true;
+        ctrl3.cues_suppressed = false;
+        ctrl3.max_continuous_nudges = 6;
+        ctrl3.max_checks = 8;
+        ctrl3.max_tool_nudges = 0;
+        ctrl3.has_active_tools = true;
+        check(ctrl3.effective_max_checks() == 0,
+              "W5-V3: max_tool_nudges==0 on tool turn caps effective_max_checks to 0");
+    }
+
+    // (c) PersistV3ThinkExitTracker: shadow (lambda=0) never triggers; active triggers once.
+    {
+        // Shadow mode: lambda=0.0 -> NEVER triggers, even with ideal conditions.
+        {
+            PersistV3ThinkExitTracker tr;
+            tr.configure(/*enabled=*/true, /*lambda=*/0.0f, /*round=*/0, /*locked=*/false);
+            tr.set_in_think(true);
+            for (int i = 0; i < 64; ++i) {
+                tr.observe_think_token();
+                tr.observe_entropy(3.0f);  // high entropy
+                tr.observe_think_piece("word ");
+            }
+            tr.observe_think_piece("\n\n");  // paragraph boundary
+            tr.set_p_think_close(0.99f);
+            tr.update_exit_score();
+            check(!tr.should_force_think_close(),
+                  "W5-V3: shadow mode (lambda=0.0) NEVER triggers should_force_think_close");
+            check(tr.think_tokens == 64 && tr.at_paragraph_boundary,
+                  "W5-V3: shadow mode still collects telemetry (think_tokens, paragraph boundary)");
+        }
+
+        // Active mode: lambda=0.5, all conditions met -> triggers exactly once.
+        {
+            PersistV3ThinkExitTracker tr;
+            tr.configure(/*enabled=*/true, /*lambda=*/0.5f, /*round=*/0, /*locked=*/false);
+            tr.set_in_think(true);
+            for (int i = 0; i < 64; ++i) {
+                tr.observe_think_token();
+                tr.observe_entropy(3.0f);
+                tr.observe_draft_accept(false);  // low accept rate -> high exit score
+                tr.observe_think_piece("word ");
+            }
+            tr.observe_think_piece("\n\n");
+            tr.set_p_think_close(0.99f);
+            tr.update_exit_score();
+            check(tr.should_force_think_close(),
+                  "W5-V3: active mode (lambda=0.5) triggers at paragraph boundary with high score");
+            tr.mark_triggered();
+            check(!tr.should_force_think_close(),
+                  "W5-V3: active mode triggers only ONCE (triggered_once latch)");
+        }
+
+        // Blocked on round>0.
+        {
+            PersistV3ThinkExitTracker tr;
+            tr.configure(/*enabled=*/true, /*lambda=*/0.5f, /*round=*/1, /*locked=*/false);
+            tr.set_in_think(true);
+            for (int i = 0; i < 64; ++i) { tr.observe_think_token(); tr.observe_entropy(3.0f); }
+            tr.observe_think_piece("\n\n");
+            tr.set_p_think_close(0.99f);
+            tr.update_exit_score();
+            check(!tr.should_force_think_close(),
+                  "W5-V3: blocked on persist_round>0");
+        }
+
+        // Blocked on difficulty_locked.
+        {
+            PersistV3ThinkExitTracker tr;
+            tr.configure(/*enabled=*/true, /*lambda=*/0.5f, /*round=*/0, /*locked=*/true);
+            tr.set_in_think(true);
+            for (int i = 0; i < 64; ++i) { tr.observe_think_token(); tr.observe_entropy(3.0f); }
+            tr.observe_think_piece("\n\n");
+            tr.set_p_think_close(0.99f);
+            tr.update_exit_score();
+            check(!tr.should_force_think_close(),
+                  "W5-V3: blocked on persist_difficulty_locked");
+        }
+
+        // Blocked on <32 think tokens.
+        {
+            PersistV3ThinkExitTracker tr;
+            tr.configure(/*enabled=*/true, /*lambda=*/0.5f, /*round=*/0, /*locked=*/false);
+            tr.set_in_think(true);
+            for (int i = 0; i < 16; ++i) { tr.observe_think_token(); tr.observe_entropy(3.0f); }
+            tr.observe_think_piece("\n\n");
+            tr.set_p_think_close(0.99f);
+            tr.update_exit_score();
+            check(!tr.should_force_think_close(),
+                  "W5-V3: blocked on think_tokens < 32");
+        }
+
+        // Blocked when persist_v3 not enabled.
+        {
+            PersistV3ThinkExitTracker tr;
+            tr.configure(/*enabled=*/false, /*lambda=*/0.5f, /*round=*/0, /*locked=*/false);
+            tr.set_in_think(true);
+            for (int i = 0; i < 64; ++i) { tr.observe_think_token(); tr.observe_entropy(3.0f); }
+            tr.observe_think_piece("\n\n");
+            tr.set_p_think_close(0.99f);
+            tr.update_exit_score();
+            check(!tr.should_force_think_close(),
+                  "W5-V3: blocked when persist_v3_enabled=false");
+        }
+    }
+
+    // (d) NemoChonkGenParams / NemoChonkGenResult W5 fields have correct defaults.
+    {
+        NemoChonkGenParams p;
+        check(p.persist_v3 == false && p.persist_exit_lambda == 0.0f &&
+              p.persist_round == 0 && p.persist_difficulty_locked == false &&
+              p.persist_tool_nudges_override == -1,
+              "W5-V3: NemoChonkGenParams W5 fields have correct defaults");
+
+        NemoChonkGenResult r;
+        check(r.think_exit_score == 0.0f && r.think_exit_triggered == false &&
+              r.think_entropy_32 == 0.0f && r.draft_accept_rate == 0.0f &&
+              r.think_tokens == 0,
+              "W5-V3: NemoChonkGenResult W5 fields have correct defaults");
     }
 }
 
@@ -4953,6 +5323,7 @@ int main(int argc, char** argv) {
     test_exl3_half_bit_format_cpu();
     test_turbochip_v3_gate_and_registry_cpu();
     test_w5_loop_and_cache_guards_cpu();
+    test_w5_persist_v3_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

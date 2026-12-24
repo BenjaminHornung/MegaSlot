@@ -730,6 +730,11 @@ inline const std::vector<Spec>& registry() {
                        "Maximum completed [TOOL_CALLS] blocks allowed in a single generation turn (default 16, clamped [1, 64])"),
         detail::mk_int("NEFON_MAX_IDENTICAL_TOOL_CALLS", "3", 2, 16,
                        "Stop cleanly at the balanced close of the N-th identical [TOOL_CALLS] block in one turn (default 3, clamped [2, 16])"),
+        // ---- W5-PersistV3: cue-free persistent mode + think-exit telemetry ----
+        detail::mk_bool("NEFON_PERSIST_V3", "0",
+                        "W5-PersistV3: cue-free persistent mode (zero verification cue tokens injected; deadline, loop guard, flood guard and telemetry stay active; default 0)"),
+        detail::mk_float("NEFON_PERSIST_EXIT_LAMBDA", "0.0", 0.0, 1.0,
+                         "W5-PersistV3 think-exit threshold lambda in [0,1]; 0.0 = shadow telemetry only (never forces think close; default 0.0)"),
         // ---- W14-1 Fast-Apply file-buffer drafter opt-in ----
         detail::mk_bool("NEFON_FAST_APPLY_DRAFT", "0",
                         "W14-1: opt-in Fast-Apply file-buffer drafter + unified lossless multi-source speculative scheduler (default 0)"),

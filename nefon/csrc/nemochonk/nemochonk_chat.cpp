@@ -808,8 +808,23 @@ void Mistral5StreamParser::parse_response(
             continue;
         }
         if (args_tag == std::string::npos) {
-            // Incomplete / truncated [TOOL_CALLS] without [ARGS]: drop tail cleanly
-            // (do not emit a bogus call and do not leak raw [TOOL_CALLS] into visible content).
+            // P2-4: a bare [TOOL_CALLS]name ending at clean EOS (no [ARGS]) is a valid
+            // zero-arg tool call. Without </s> at EOF it is a truncated tail -> drop cleanly
+            // (no bogus call, no raw [TOOL_CALLS] leak into visible content).
+            if (ended_with_eos) {
+                const std::string bare_fn = strip_ws(
+                    std::string_view(body).substr(name_start));
+                if (!bare_fn.empty()) {
+                    out_tool_calls.push_back({
+                        {"id", id_prefix + std::to_string(++call_idx)},
+                        {"type", "function"},
+                        {"function", {
+                            {"name", bare_fn},
+                            {"arguments", "{}"}
+                        }}
+                    });
+                }
+            }
             break;
         }
 

@@ -2398,6 +2398,14 @@ struct ToolCallFloodGuard {
                         if (record_completed(fn, "{}") != StopReason::None) return stop_reason;
                         continue;
                     }
+                    // P2-1: malformed / non-JSON / unterminated args. Count the call with its raw
+                    // args and resync at the next [TOOL_CALLS] marker, so one broken call can
+                    // never leave the state machine stuck (it used to swallow every later call).
+                    const std::string fn(buf.data() + kTc.size(), args_pos - kTc.size());
+                    const std::string args(buf.data() + after_args, next_tc - after_args);
+                    buf.erase(0, next_tc);
+                    if (record_completed(fn, args) != StopReason::None) return stop_reason;
+                    continue;
                 }
                 break;
             }
@@ -2806,11 +2814,12 @@ struct PersistentContentLoopGuard {
     };
 
     struct EchoSpan {
-        size_t start = 0;
-        size_t end = 0;
+        size_t prompt_start = 0;   // prompt range [prompt_start, prompt_end) copied by the cursor
+        size_t prompt_end = 0;
+        int64_t out_start = 0;     // output range [out_start, out_end) that holds that copy
+        int64_t out_end = 0;
         uint32_t cursor_id = 0;
     };
-
     // Prong 1 state (raw token ring + member hash table, zero per-check heap alloc)
     std::array<int64_t, kWindowCap> ring{};
     std::array<uint8_t, kWindowCap> alpha_ring{};
@@ -3515,9 +3524,34 @@ private:
         return it != echo_boundaries_.end() && *it < hi_exclusive;
     }
 
-    void record_and_check_echo_cursor(EchoCursor& c) noexcept {
+    // W5 sign-off P1: (re-)record the span of a >=256-token cursor. The OUTPUT range is kept
+    // next to the prompt range so a re-copy is only counted when the earlier copy sits at a
+    // DISJOINT output position (identical blocks inside ONE faithful copy share one output range).
+    void record_echo_span(const EchoCursor& c) noexcept {
+        const int64_t out_end = c.start_content_tok + static_cast<int64_t>(c.matched_len);
+        for (auto& sp : echo_spans_) {
+            if (sp.cursor_id == c.cursor_id) {
+                sp.prompt_start = c.start_prompt_idx;
+                sp.prompt_end = c.next_prompt_idx;
+                sp.out_start = c.start_content_tok;
+                sp.out_end = out_end;
+                return;
+            }
+        }
+        if (echo_spans_.size() >= 64) {
+            echo_spans_.erase(echo_spans_.begin());
+        }
+        echo_spans_.push_back(EchoSpan{c.start_prompt_idx, c.next_prompt_idx,
+                                       c.start_content_tok, out_end, c.cursor_id});
+    }
+
+    // `live_ge256` = number of live cursors that matched >= 256 tokens at this output token
+    // (including `c` itself). Callers record every span first (record_echo_span) so the check
+    // below sees the current output end of all sibling cursors.
+    void record_and_check_echo_cursor(const EchoCursor& c, int live_ge256) noexcept {
         if (c.matched_len < kPromptEchoWarnTokens) return;
-        prompt_echo_warn_ = true;
+        // P2-5: ordinary file-edit tool calls echo file content by design -> no loop_warn inside one.
+        if (!tool_call_active) prompt_echo_warn_ = true;
 
         // Condition (a): copy crosses a message/role boundary
         if (c.crossed_boundary) {
@@ -3525,27 +3559,28 @@ private:
             return;
         }
 
-        // Condition (b): same >= 256-token span copied a second time (distinct cursor)
-        bool updated_self = false;
-        for (auto& sp : echo_spans_) {
-            if (sp.cursor_id == c.cursor_id) {
-                sp.start = c.start_prompt_idx;
-                sp.end = c.next_prompt_idx;
-                updated_self = true;
-            } else {
-                const size_t ov_lo = std::max(sp.start, c.start_prompt_idx);
-                const size_t ov_hi = std::min(sp.end, c.next_prompt_idx);
-                if (ov_hi > ov_lo && (ov_hi - ov_lo) >= kPromptEchoWarnTokens) {
-                    prompt_echo_hard_stop_ = true;
-                    return;
-                }
-            }
+        // Condition (b): the SAME prompt region copied a second time at a DISJOINT output
+        // position. An earlier span counts only if ALL THREE hold:
+        //   (i)   it ended before this cursor's output began (earlier.out_end <= cur.out_start),
+        //   (ii)  it contains the prompt position we are at right now,
+        //   (iii) it overlaps this cursor's prompt range by >= 256 tokens.
+        // Stop only when that count reaches the number of live >=256-token cursors: several
+        // cursors may track one and the same output through different (identical) prompt
+        // occurrences; a faithful single copy then never has enough output-disjoint earlier
+        // copies, while a true re-copy (whole file / same span emitted twice) does.
+        const size_t cur_pos = (c.next_prompt_idx > 0) ? (c.next_prompt_idx - 1) : 0;
+        int recopy = 0;
+        for (const auto& sp : echo_spans_) {
+            if (sp.cursor_id == c.cursor_id) continue;
+            if (sp.out_end > c.start_content_tok) continue;                                 // (i)
+            if (!(sp.prompt_start <= cur_pos && cur_pos < sp.prompt_end)) continue;          // (ii)
+            const size_t ov_lo = std::max(sp.prompt_start, c.start_prompt_idx);
+            const size_t ov_hi = std::min(sp.prompt_end, c.next_prompt_idx);
+            if (ov_hi > ov_lo && (ov_hi - ov_lo) >= kPromptEchoWarnTokens) ++recopy;         // (iii)
         }
-        if (!updated_self) {
-            if (echo_spans_.size() >= 64) {
-                echo_spans_.erase(echo_spans_.begin());
-            }
-            echo_spans_.push_back(EchoSpan{c.start_prompt_idx, c.next_prompt_idx, c.cursor_id});
+        if (recopy >= live_ge256) {
+            prompt_echo_hard_stop_ = true;
+            return;
         }
 
         // Condition (c): full verbatim echo of last user message starting within first 32
@@ -3568,7 +3603,7 @@ private:
     void observe_prompt_echo_token(int64_t tok) noexcept {
         if (echo_anchors_.empty() || prompt_echo_hard_stop_) return;
 
-        // 1. Advance active cursors.
+        // 1. Advance active cursors (compaction keeps only the ones that matched this token).
         size_t w = 0;
         for (size_t i = 0; i < echo_cursors_.size(); ++i) {
             EchoCursor& c = echo_cursors_[i];
@@ -3581,15 +3616,25 @@ private:
                 ++c.next_prompt_idx;
                 ++c.matched_len;
                 if (in_code_fence_) c.ever_in_fence = true;
-                if (c.matched_len >= kPromptEchoWarnTokens) {
-                    record_and_check_echo_cursor(c);
-                }
                 echo_cursors_[w++] = c;
             }
         }
         echo_cursors_.resize(w);
-        if (prompt_echo_hard_stop_) return;
 
+        // 1b. Record every >=256-token cursor first (so all spans carry this token's output
+        //     end), then run the hard-stop checks (W5 sign-off P1).
+        int live_ge256 = 0;
+        for (const auto& c : echo_cursors_) {
+            if (c.matched_len < kPromptEchoWarnTokens) continue;
+            ++live_ge256;
+            record_echo_span(c);
+        }
+        for (const auto& c : echo_cursors_) {
+            if (c.matched_len < kPromptEchoWarnTokens) continue;
+            record_and_check_echo_cursor(c, live_ge256);
+            if (prompt_echo_hard_stop_) return;
+        }
+        if (prompt_echo_hard_stop_) return;
         // 2. Check trailing 16-token anchor against strided prompt anchor map.
         if (count < static_cast<int>(kPromptEchoAnchorLen)) return;
         int64_t tail16[kPromptEchoAnchorLen];
@@ -3651,7 +3696,7 @@ struct PersistentVerifyController {
     static constexpr size_t kThinkTailCap = 2048;
     static constexpr int kDefaultMaxContinuousNudges = 6;
     static constexpr int kDefaultMaxToolNudges = 3;
-    static constexpr int kMaxToolNudgesCap = 8;
+    static constexpr int kMaxToolNudgesCap = 32; // request clamp for persistent_tool_nudges [0, 32]
     static constexpr size_t kSegmentDigestCap = 4;
     static constexpr int kMinInterNudgeTokens = 16;
     static constexpr size_t kMinInterNudgeNonWsBytes = 24;
@@ -3681,6 +3726,11 @@ struct PersistentVerifyController {
     bool continuous = false;
     bool has_active_tools = false;
     bool disabled_for_turn = false;
+    // W5-PersistV3 cue-off safety: set by run_generation when PERSIST v3 is active,
+    // NEFON_PERSISTENT_MAX_NUDGES=0 or persistent_tool_nudges==0. NO cue is ever injected
+    // (effective_max_checks()==0, should_intercept() always false, cue_ids stays empty) while
+    // the deadline, think anti-loop and telemetry keep working.
+    bool cues_suppressed = false;
     int passes_remaining = 0;
     int passes_used = 0;
     int max_checks = 8;
@@ -3759,6 +3809,12 @@ struct PersistentVerifyController {
     }
 
     int effective_max_checks() const noexcept {
+        // W5-PersistV3: gate full cue suppression on cues_suppressed ONLY. max_tool_nudges==0
+        // alone must NOT zero non-tool turns (they still use max_continuous_nudges); it only
+        // caps tool turns via effective_tool_nudge_cap() below. cues_suppressed is set by
+        // run_generation when persist_v3 is on, NEFON_PERSISTENT_MAX_NUDGES==0, or the request
+        // explicitly passed persistent_tool_nudges==0.
+        if (cues_suppressed) return 0;
         int cap = std::min(std::max(0, max_checks), std::max(0, max_continuous_nudges));
         if (has_active_tools) {
             cap = std::min(cap, effective_tool_nudge_cap());
@@ -3977,6 +4033,7 @@ struct PersistentVerifyController {
         if (disabled_for_turn) return false;
         if (!in_think || candidate_tok != think_close_id) return false;
         if (cue_ids.empty() || think_close_id < 0) return false;
+        if (cues_suppressed) return false; // W5-PersistV3: never inject a cue (no side effects)
         if (has_raw_tool_markup_in_think_tail(think_tail)) {
             disable_for_turn("tool_xml_in_think");
             return false;
@@ -4231,6 +4288,143 @@ inline bool parse_persistent_tool_nudges_from_json(
     return false;
 }
 
+// W5-PersistV3: header-only think-exit tracker (zero heap allocs per token).
+// Tracks rolling 32-token sampling entropy, draft accept rate, think token count and
+// paragraph-boundary (\n\n inside [THINK]) detection. At each paragraph boundary it
+// updates a bounded think_exit_score in [0,1]. should_force_think_close() is true ONLY
+// when persist_v3_enabled && exit_lambda > 0 && persist_round == 0 && !difficulty_locked
+// && think_tokens >= 32 && at a paragraph boundary && score >= lambda && !triggered_once.
+// With exit_lambda <= 0 (default shadow mode) it NEVER triggers — zero behavior change.
+struct PersistV3ThinkExitTracker {
+    static constexpr int kEntropyWindow = 32;
+    static constexpr int kMinThinkTokens = 32;
+
+    bool persist_v3_enabled = false;
+    float exit_lambda = 0.0f;
+    int persist_round = 0;
+    bool difficulty_locked = false;
+
+    // Rolling 32-token sampling entropy (natural-log, normalized to [0,1] via / log(32)).
+    std::array<float, kEntropyWindow> entropy_ring{};
+    int entropy_head = 0;
+    int entropy_count = 0;
+    float think_entropy_32 = 0.0f;
+
+    // Rolling draft accept rate in [0,1] (exponential moving average, alpha = 1/32).
+    float draft_accept_rate = 0.0f;
+    int draft_observations = 0;
+
+    int think_tokens = 0;
+    bool in_think = false;
+    bool prev_was_newline = false;
+    bool at_paragraph_boundary = false;
+
+    float think_exit_score = 0.0f;
+    float p_think_close = 0.0f;
+    bool has_p_think_close = false;
+    bool triggered_once = false;
+
+    void configure(bool enabled, float lambda, int round, bool locked) noexcept {
+        persist_v3_enabled = enabled;
+        exit_lambda = lambda;
+        persist_round = round;
+        difficulty_locked = locked;
+    }
+
+    void reset() noexcept {
+        entropy_ring.fill(0.0f);
+        entropy_head = 0;
+        entropy_count = 0;
+        think_entropy_32 = 0.0f;
+        draft_accept_rate = 0.0f;
+        draft_observations = 0;
+        think_tokens = 0;
+        in_think = false;
+        prev_was_newline = false;
+        at_paragraph_boundary = false;
+        think_exit_score = 0.0f;
+        p_think_close = 0.0f;
+        has_p_think_close = false;
+        triggered_once = false;
+    }
+
+    // Feed one sampled token's entropy (natural log of the softmax entropy over the
+    // sampled distribution). Pass 0.0f on the GPU greedy fast-path (no D2H copy).
+    void observe_entropy(float entropy_nats) noexcept {
+        entropy_ring[static_cast<size_t>(entropy_head)] = entropy_nats;
+        entropy_head = (entropy_head + 1) % kEntropyWindow;
+        if (entropy_count < kEntropyWindow) ++entropy_count;
+        if (entropy_count > 0) {
+            float sum = 0.0f;
+            for (int i = 0; i < entropy_count; ++i) sum += entropy_ring[static_cast<size_t>(i)];
+            const float mean = sum / static_cast<float>(entropy_count);
+            // Normalize: log(kEntropyWindow) is the max entropy for a 32-way uniform.
+            const float norm = mean / 3.4657359027997265f; // ln(32)
+            think_entropy_32 = norm < 0.0f ? 0.0f : (norm > 1.0f ? 1.0f : norm);
+        }
+    }
+
+    void observe_draft_accept(bool accepted) noexcept {
+        ++draft_observations;
+        const float alpha = 1.0f / 32.0f;
+        const float target = accepted ? 1.0f : 0.0f;
+        draft_accept_rate += alpha * (target - draft_accept_rate);
+        if (draft_accept_rate < 0.0f) draft_accept_rate = 0.0f;
+        if (draft_accept_rate > 1.0f) draft_accept_rate = 1.0f;
+    }
+
+    void set_p_think_close(float p) noexcept {
+        p_think_close = p;
+        has_p_think_close = true;
+    }
+
+    // Feed one decoded text piece while inside [THINK]; detects \n\n paragraph boundaries.
+    void observe_think_piece(std::string_view piece) noexcept {
+        if (!in_think) return;
+        for (char c : piece) {
+            if (c == '\n') {
+                if (prev_was_newline) {
+                    at_paragraph_boundary = true;
+                    update_exit_score();
+                }
+                prev_was_newline = true;
+            } else {
+                prev_was_newline = false;
+            }
+        }
+    }
+
+    void observe_think_token() noexcept { ++think_tokens; }
+
+    void set_in_think(bool v) noexcept {
+        in_think = v;
+        if (!v) { prev_was_newline = false; at_paragraph_boundary = false; }
+    }
+
+    void update_exit_score() noexcept {
+        // Bounded blend: p_think_close (when available) + normalized entropy + (1 - accept).
+        float score = think_entropy_32 * 0.5f + (1.0f - draft_accept_rate) * 0.5f;
+        if (has_p_think_close) {
+            score = p_think_close * 0.5f + score * 0.5f;
+        }
+        think_exit_score = score < 0.0f ? 0.0f : (score > 1.0f ? 1.0f : score);
+    }
+
+    bool should_force_think_close() const noexcept {
+        if (!persist_v3_enabled) return false;
+        if (exit_lambda <= 0.0f) return false; // shadow mode: NEVER triggers
+        if (persist_round != 0) return false;
+        if (difficulty_locked) return false;
+        if (think_tokens < kMinThinkTokens) return false;
+        if (!at_paragraph_boundary) return false;
+        if (think_exit_score < exit_lambda) return false;
+        if (triggered_once) return false;
+        return true;
+    }
+
+    void mark_triggered() noexcept { triggered_once = true; at_paragraph_boundary = false; }
+};
+
 struct NemoChonkGenParams {
     int max_tokens = 4096;
     float temperature = 0.0f;
@@ -4272,6 +4466,12 @@ struct NemoChonkGenParams {
     // client sent tool_choice=="none". Both force the no-tool persistent cue in run_generation.
     bool persistent_tools_budget_exhausted = false;
     bool persistent_tool_choice_none = false;
+    // W5-PersistV3: cue-free persistent mode + think-exit telemetry.
+    bool persist_v3 = false;               // NEFON_PERSIST_V3 or per-request persist_v3
+    float persist_exit_lambda = 0.0f;      // NEFON_PERSIST_EXIT_LAMBDA [0,1]; 0 = shadow only
+    int persist_round = 0;                 // per-request persist_round (0 = first round)
+    bool persist_difficulty_locked = false; // per-request persist_difficulty_locked
+    int persist_tool_nudges_override = -1; // -1 = unset; [0,32] = explicit persistent_tool_nudges
     std::string prefill_forced_prefix; // PR 2: forced prefix prepended at effort=none (seeds ToolCallFloodGuard)
     std::string last_user_text;        // PR 3: last user message text (copy-intent check for prompt-echo guard)
     uint8_t clm_scope_id = 0;                 // optional per-request .clm namespace (0..255)
@@ -4350,6 +4550,12 @@ struct NemoChonkGenResult {
     std::string loop_stop_reason;
     bool tool_flood_stopped = false;
     bool prompt_echo_warn = false;
+    // W5-PersistV3 think-exit telemetry.
+    float think_exit_score = 0.0f;
+    bool think_exit_triggered = false;
+    float think_entropy_32 = 0.0f;
+    float draft_accept_rate = 0.0f;
+    int think_tokens = 0;
     // B2 (Opus Window #1): separate telemetry flag for the client tool-budget notice
     // (Studio budget notice / tool_choice=="none"). persistent_stop_reason itself is
     // never suffixed — Studio compares it exactly (e.g. == "deadline_exceeded").
