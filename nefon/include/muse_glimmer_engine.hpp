@@ -134,6 +134,7 @@ public:
     uint32_t output_type() const { return w_output_.type; }
     bool output_is_q4k_t16() const { return w_output_.is_q4k_t16; }
     bool output_is_q4k_t16_kmaj() const { return w_output_.is_q4k_t16_kmaj; }
+    bool output_is_iq_t32() const { return w_output_.is_iq_t32; }
     cudaStream_t stream() const { return stream_; }
     cublasHandle_t cublas() const { return cublas_; }
 
@@ -176,6 +177,7 @@ private:
         bool is_exl3  = false;
         bool is_q4k_t16 = false;
         bool is_q4k_t16_kmaj = false;
+        bool is_iq_t32  = false;
     };
 
     struct LoraProj {
