@@ -18,10 +18,11 @@
 //   merges in token space (2 -> 4 -> 8 -> 16 tokens) giving U = (I + M)^-1, T = U D.
 //   Writes ONLY the FP32 48x48 T (9 KiB / slot, 6.75 MiB / layer, 7.58x < 51.14 MiB legacy).
 // Stage 2+3 fused (one CTA per (head, 16-row d_v tile), 96 CTAs): builds Y = K_sc S0^T,
-//   U, Delta_dec in LDS, keeps the S0^T tile resident in VGPRs (8 x wmma_fv8), Split-FP16-3 WMMA
-//   (A_hi B_hi + A_hi B_lo + A_lo B_hi, ~22-bit mantissa) for every GEMM, zero U/W HBM
-//   round-trip. O_intra uses the exact identity  Gamma . Delta = (Gamma / c_j) . Delta_dec
-//   with Gamma'[t][j] = e^{G_{3t+2} - G_end} (mask j <= 3t+2), so only Delta_dec is stored.
+//   U, Delta = U - T Y in LDS, keeps the S0^T tile resident in VGPRs (8 x wmma_fv8), Split-FP16-3
+//   WMMA (A_hi B_hi + A_hi B_lo + A_lo B_hi, ~22-bit mantissa) for every GEMM, zero U/W HBM
+//   round-trip. O_intra multiplies P by the exact causal cocycle Gamma[t][j] = e^{G_{3t+2} - G_j}
+//   in (0, 1] directly (NEVER via e^{G_{3t+2} - G_end} which overflows FP16/FP32 on fast-decay heads),
+//   and Step 14 applies c_dec[j] = e^{G_end - G_j} in (0, 1] to K: (K^T diag(c_dec)) Delta.
 //
 // This header: exact constants, portable Split-FP16 helpers, pure C++20 CPU reference
 // (golden sequential recurrence, Stage-1 T, fused Stage-2+3 with simulated WMMA), and
@@ -182,11 +183,17 @@ inline float f16_bits_to_f32(uint16_t h) noexcept {
     return std::bit_cast<float>(sign | ((exp + 112u) << 23) | (man << 13));
 }
 
-// hi = f16(x), lo = f16(x - hi). x - hi is exact in FP32 (|lo| <= 2^-11 |x|).
+// hi = f16(clamp(x, +-65504)), lo = f16(clamp(x - hi, +-65504)).
+// Bit-identical to raw RNE split for |x| <= 65504; exact to 11 bits up to |x| <= 131008;
+// prevents (+inf) + (-inf) = NaN in Split-FP16-3 WMMA for outlier values > 65504.
+inline constexpr float kF16MaxFinite = 65504.0f;
+
 inline SplitFp16Pair split_fp16(float x) noexcept {
     SplitFp16Pair p;
-    p.hi = f32_to_f16_bits_rne(x);
-    p.lo = f32_to_f16_bits_rne(x - f16_bits_to_f32(p.hi));
+    const float xc = std::min(std::max(x, -kF16MaxFinite), kF16MaxFinite);
+    p.hi = f32_to_f16_bits_rne(xc);
+    const float rc = std::min(std::max(x - f16_bits_to_f32(p.hi), -kF16MaxFinite), kF16MaxFinite);
+    p.lo = f32_to_f16_bits_rne(rc);
     return p;
 }
 
@@ -434,11 +441,11 @@ void gdp_wy_stage1_compute_T_cpu(
 // rows at once since the 4 d_v CTAs are independent): per chunk of 16 tokens
 //   Y      = K_sc S^T              (K_sc = diag(beta e^G) K, row scaling after the GEMM)
 //   U      = T diag(beta) V
-//   Delta  = U - T Y               (= U - W S^T)
+//   Delta  = U - T Y               (= U - W S^T, stored un-decayed so Gamma in (0,1])
 //   O_inter = diag(e^{G_{3t+2}}) Q S^T
-//   P      = Q K^T,  GP = Gamma' . P with Gamma'[t][j] = e^{G_{3t+2} - G_end} 1[j <= 3t+2]
-//   O      = O_inter + GP Delta_dec        (exact: Gamma' Delta_dec = Gamma Delta)
-//   S      = e^{G_end} S + Delta_dec^T K,  Delta_dec = diag(e^{G_end - G}) Delta
+//   P      = Q K^T,  GP = Gamma . P with Gamma[t][j] = e^{G_{3t+2} - G_j} 1[j <= 3t+2] in (0, 1]
+//   O      = O_inter + GP Delta            (zero blow-up / zero underflow even for fast-decay heads)
+//   S      = e^{G_end} S + (diag(e^{G_end - G}) K)^T Delta
 // q [L][dk], k [L][R][dk], v [L][R][dv], g [L], beta [L][R], T_all [nc][48][48],
 // S0 [dv][dk] -> O [L][dv], S_out [dv][dk].
 // ============================================================================
@@ -492,10 +499,10 @@ void gdp_wy_stage23_fused_cpu(
         const Real g_end = G[size_t(n_cur - 1)];
         const Real ge   = std::exp(g_end);
         for (int j = 0; j < N; ++j) {
-            bg[size_t(j)]   = B[size_t(j)] * std::exp(G[size_t(j)]);
-            cdec[size_t(j)] = std::exp(g_end - G[size_t(j)]);
+            bg[size_t(j)]   = B[size_t(j)] * std::exp(std::min(G[size_t(j)], Real(0)));
+            cdec[size_t(j)] = std::exp(std::min(g_end - G[size_t(j)], Real(0)));
         }
-        for (int t = 0; t < C; ++t) egp[size_t(t)] = std::exp(G[size_t(t * R + R - 1)]);
+        for (int t = 0; t < C; ++t) egp[size_t(t)] = std::exp(std::min(G[size_t(t * R + R - 1)], Real(0)));
         for (int r = 0; r < dv; ++r) {
             for (int d = 0; d < dk; ++d) ST[size_t(d) * size_t(dv) + size_t(r)] = S[size_t(r) * size_t(dk) + size_t(d)];
         }
@@ -513,13 +520,13 @@ void gdp_wy_stage23_fused_cpu(
         for (size_t i = 0; i < V.size(); ++i) Vs[i] = V[i] * B[i / size_t(dv)];
         std::fill(U.begin(), U.end(), Real(0));
         wy_gemm_cpu<Real, kSplitFp16>(Tb, Vs.data(), U.data(), N, dv, N);
-        // Delta = U - T Y ; Delta_dec = diag(e^{G_end - G}) Delta.
+        // Delta = U - T Y (un-decayed so Gamma[t][j] = exp(G_{3t+2} - G_j) stays in (0, 1]).
         std::fill(TY.begin(), TY.end(), Real(0));
         wy_gemm_cpu<Real, kSplitFp16>(Tb, Y.data(), TY.data(), N, dv, N);
         for (int j = 0; j < N; ++j) {
             for (int r = 0; r < dv; ++r) {
                 const size_t i = size_t(j) * size_t(dv) + size_t(r);
-                Ddec[i] = cdec[size_t(j)] * (U[i] - TY[i]);
+                Ddec[i] = U[i] - TY[i];
                 DT[size_t(r) * size_t(N) + size_t(j)] = Ddec[i];
             }
         }
@@ -529,13 +536,14 @@ void gdp_wy_stage23_fused_cpu(
         for (int t = 0; t < C; ++t) {
             for (int r = 0; r < dv; ++r) Oint[size_t(t) * size_t(dv) + size_t(r)] *= egp[size_t(t)];
         }
-        // P = Q K^T ; GP = Gamma' . P with Gamma'[t][j] = e^{G_{3t+2} - G_end} 1[j <= 3t+2].
+        // P = Q K^T ; GP = Gamma . P with Gamma[t][j] = e^{G_{3t+2} - G_j} 1[j <= 3t+2] in (0, 1].
         std::fill(P.begin(), P.end(), Real(0));
         wy_gemm_cpu<Real, kSplitFp16>(Q.data(), KT.data(), P.data(), C, N, dk);
         for (int t = 0; t < C; ++t) {
-            const Real gam = std::exp(G[size_t(t * R + R - 1)] - g_end);
+            const Real g_t = G[size_t(t * R + R - 1)];
             for (int j = 0; j < N; ++j) {
-                GP[size_t(t) * size_t(N) + size_t(j)] = (j <= t * R + R - 1) ? gam * P[size_t(t) * size_t(N) + size_t(j)] : Real(0);
+                const Real gam = (j <= t * R + R - 1) ? std::exp(std::min(g_t - G[size_t(j)], Real(0))) : Real(0);
+                GP[size_t(t) * size_t(N) + size_t(j)] = gam * P[size_t(t) * size_t(N) + size_t(j)];
             }
         }
         std::fill(Ointra.begin(), Ointra.end(), Real(0));
@@ -546,7 +554,11 @@ void gdp_wy_stage23_fused_cpu(
                     Oint[size_t(t) * size_t(dv) + size_t(r)] + Ointra[size_t(t) * size_t(dv) + size_t(r)];
             }
         }
-        // S = e^{G_end} S + Delta_dec^T K.
+        // S = e^{G_end} S + Delta^T (diag(e^{G_end - G}) K)  (both factors unconditionally bounded).
+        for (int j = 0; j < N; ++j) {
+            const Real cj = cdec[size_t(j)];
+            for (int d = 0; d < dk; ++d) K[size_t(j) * size_t(dk) + size_t(d)] *= cj;
+        }
         std::fill(dS.begin(), dS.end(), Real(0));
         wy_gemm_cpu<Real, kSplitFp16>(DT.data(), K.data(), dS.data(), dv, dk, N);
         for (size_t i = 0; i < S.size(); ++i) S[i] = std::fma(S[i], ge, dS[i]);

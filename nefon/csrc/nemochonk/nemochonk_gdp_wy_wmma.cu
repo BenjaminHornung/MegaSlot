@@ -112,13 +112,21 @@ __device__ __forceinline__ float f16_val(uint16_t h) {
     return float(__builtin_bit_cast(_Float16, h));
 }
 
+// Scalar Split-FP16 with finite saturation at +-65504 so outlier operands (> 65504)
+// never form (+inf) + (-inf) = NaN in Split-FP16-3 WMMA. Bit-identical for |x| <= 65504.
+__device__ __forceinline__ void split1(float x, uint16_t& h, uint16_t& l) {
+    const float xc = fminf(fmaxf(x, -kF16MaxFinite), kF16MaxFinite);
+    h = f16_bits(xc);
+    const float rc = fminf(fmaxf(x - f16_val(h), -kF16MaxFinite), kF16MaxFinite);
+    l = f16_bits(rc);
+}
+
 // (x0, x1) -> hi = f16(x0) | f16(x1) << 16 ; lo = f16(x0 - hi0) | f16(x1 - hi1) << 16
 __device__ __forceinline__ void split2(float x0, float x1, uint32_t& hi, uint32_t& lo) {
-    const uint16_t h0 = f16_bits(x0);
-    const uint16_t h1 = f16_bits(x1);
+    uint16_t h0, l0, h1, l1;
+    split1(x0, h0, l0);
+    split1(x1, h1, l1);
     hi = uint32_t(h0) | (uint32_t(h1) << 16);
-    const uint16_t l0 = f16_bits(x0 - f16_val(h0));
-    const uint16_t l1 = f16_bits(x1 - f16_val(h1));
     lo = uint32_t(l0) | (uint32_t(l1) << 16);
 }
 
@@ -627,11 +635,11 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
 
         // (2) per-token scalars: bg = beta e^G, c = e^{G_end - G}, e^{G_{3t+2}}, e^{G_end}.
         if (tid < kN) {
-            s_bg[tid] = s_b[tid] * __expf(s_G[tid]);
-            s_c[tid]  = __expf(s_gend - s_G[tid]);
+            s_bg[tid] = s_b[tid] * __expf(fminf(s_G[tid], 0.0f));
+            s_c[tid]  = __expf(fminf(s_gend - s_G[tid], 0.0f));
         }
-        if (tid < kC) s_egp[tid] = __expf(s_G[tid * kRV + kRV - 1]);
-        if (tid == 0) s_ge = __expf(s_gend);
+        if (tid < kC) s_egp[tid] = __expf(fminf(s_G[tid * kRV + kRV - 1], 0.0f));
+        if (tid == 0) s_ge = __expf(fminf(s_gend, 0.0f));
 
         // (3) S0^T hi/lo B-operand for d_k contractions.
         wmma_hv_t s0_hi, s0_lo;
@@ -665,9 +673,8 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
                 _Float16* yh_dst = &s_y_hilo[jt][0][0][0];
                 _Float16* yl_dst = &s_y_hilo[jt][1][0][0];
                 for (int k = 0; k < 8; ++k) {
-                    const float y = ysum[k];
-                    const uint16_t yh = f16_bits(y);
-                    const uint16_t yl = f16_bits(y - f16_val(yh));
+                    uint16_t yh, yl;
+                    split1(ysum[k], yh, yl);
                     const int e = l16 * kC + 2 * k + hi;
                     yh_dst[e] = __builtin_bit_cast(_Float16, yh);
                     yl_dst[e] = __builtin_bit_cast(_Float16, yl);
@@ -677,8 +684,8 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
         __syncthreads();   // s_y_hilo[0..2] ready as Y^T hi/lo
 
         // (8) U = T diag(beta) V and T Y (warps 0..2 = T row tile i; T rows streamed from the Infinity Cache);
-        //     Delta_dec[i][dv] = e^{G_end - G_i} (U - T Y)[i][dv].
-        wmma_fv8_t ddec;
+        //     Delta[i][dv] = (U - T Y)[i][dv] (un-decayed so Gamma[t][j] = e^{G_{3t+2} - G_j} stays in (0, 1]!).
+        wmma_fv8_t delta_tile;
         if (warp < 3) {
             const int w = warp;
             const float* Trow = T_scratch + (size_t(c_idx) * size_t(H_V) + size_t(h)) * size_t(kN * kN) + size_t(16 * w + l16) * kN;
@@ -717,7 +724,7 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
                 const wmma_hv_t yl = ld_hv(&s_y_hilo[jt][1][l16][0]);
                 acc_ty = wmma_split3(__builtin_bit_cast(wmma_hv_t, th), __builtin_bit_cast(wmma_hv_t, tl), yh, yl, acc_ty);
             }
-            for (int k = 0; k < 8; ++k) ddec[k] = (acc_u[k] - acc_ty[k]) * s_c[16 * w + 2 * k + hi];
+            for (int k = 0; k < 8; ++k) delta_tile[k] = acc_u[k] - acc_ty[k];
         }
         __syncthreads();   // every warp is done reading s_y_hilo as Y
         if (warp < 3) {
@@ -725,14 +732,14 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
             _Float16* yh_dst = &s_y_hilo[w][0][0][0];
             _Float16* yl_dst = &s_y_hilo[w][1][0][0];
             for (int k = 0; k < 8; ++k) {
-                const uint16_t yh = f16_bits(ddec[k]);
-                const uint16_t yl = f16_bits(ddec[k] - f16_val(yh));
+                uint16_t yh, yl;
+                split1(delta_tile[k], yh, yl);
                 const int e = l16 * kC + 2 * k + hi;
                 yh_dst[e] = __builtin_bit_cast(_Float16, yh);
                 yl_dst[e] = __builtin_bit_cast(_Float16, yl);
             }
         }
-        __syncthreads();   // s_y_hilo[0..2] ready as Delta_dec^T hi/lo
+        __syncthreads();   // s_y_hilo[0..2] ready as Delta^T hi/lo
 
         // (12) O_inter = Q S0^T (moved before Step 9 so all 4,096 B of s_red are free for a 3-barrier binary tree!).
         //      Q is loaded once per chunk here and reused directly in Step 9.
@@ -774,21 +781,25 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
             acc_p[jt] = reduce_tile_tree(acc_p[jt], s_red, nullptr, jt < 2, warp, l16, hi);
         }
 
-        // (11+13) R12-4: WARP 0 ONLY computes Gamma' . P -> s_p_hilo (private, no barrier needed)
-        //         and O_intra = (Gamma' P) Delta_dec (9 WMMAs instead of 72 -> 285 total, -18.1%).
+        // (11+13) R12-4: WARP 0 ONLY computes Gamma . P -> s_p_hilo (private, no barrier needed)
+        //         using exact causal cocycle Gamma[t][j] = exp(G_{3t+2} - G_j) in (0, 1] (NEVER
+        //         exp(G_{3t+2} - G_end), which overflows FP16/FP32 -> NaN on fast-decay heads!),
+        //         and O_intra = (Gamma P) Delta (9 WMMAs instead of 72 -> 285 total, -18.1%).
         //         Warps 1..7 do not touch s_red / p_hilo until Step (12) of the next chunk.
         if (warp == 0) {
+            wave_lds_fence();   // ensure warp 0 finished reading s_red[1] from Step (10) jt=2 before overwriting p_hilo
             for (int jt = 0; jt < 3; ++jt) {
                 _Float16* ph_dst = p_hilo + jt * (2 * kC * kC);
                 _Float16* pl_dst = ph_dst + (kC * kC);
                 const int j = 16 * jt + l16;
+                const float g_j = s_G[j];
                 for (int k = 0; k < 8; ++k) {
                     const int t = 2 * k + hi;
                     const float p = (j <= t * kRV + kRV - 1)
-                        ? acc_p[jt][k] * __expf(s_G[t * kRV + kRV - 1] - s_gend)
+                        ? acc_p[jt][k] * __expf(fminf(s_G[t * kRV + kRV - 1] - g_j, 0.0f))
                         : 0.0f;
-                    const uint16_t ph = f16_bits(p);
-                    const uint16_t pl = f16_bits(p - f16_val(ph));
+                    uint16_t ph, pl;
+                    split1(p, ph, pl);
                     ph_dst[t * kC + l16] = __builtin_bit_cast(_Float16, ph);
                     pl_dst[t * kC + l16] = __builtin_bit_cast(_Float16, pl);
                 }
@@ -813,8 +824,9 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
             }
         }
 
-        // (14) S0^T <- e^{G_end} S0^T + K^T Delta_dec: A = K^T (lane dk along j), B = Delta_dec^T (lane dv along j).
-        //      Produces D[dk = 16w + 2k + hi][dv = dv0 + l16], matching resident S0T layout!
+        // (14) S0^T <- e^{G_end} S0^T + (K^T diag(c_dec)) Delta: A = (diag(c_dec) K)^T, B = Delta^T.
+        //      Applying c_dec[j] = e^{G_end - G_j} in (0, 1] here keeps BOTH Step (11) and Step (14)
+        //      unconditionally overflow-free and subnormal-free with zero extra LDS or barriers.
         comp_fence();
         for (int k = 0; k < 8; ++k) S0T[k] *= s_ge;
 #pragma unroll 1
@@ -830,8 +842,12 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
                 const unsigned short* kh1 = reinterpret_cast<const unsigned short*>(k_hi + j1 * kDK + k_block(16 * warp, j1) + l16);
                 const unsigned short* kl0 = reinterpret_cast<const unsigned short*>(k_lo + j0 * kDK + k_block(16 * warp, j0) + l16);
                 const unsigned short* kl1 = reinterpret_cast<const unsigned short*>(k_lo + j1 * kDK + k_block(16 * warp, j1) + l16);
-                kh[m] = uint32_t(*kh0) | (uint32_t(*kh1) << 16);
-                kl[m] = uint32_t(*kl0) | (uint32_t(*kl1) << 16);
+                const float k0 = (f16_val(*kh0) + f16_val(*kl0)) * s_c[j0];
+                const float k1 = (f16_val(*kh1) + f16_val(*kl1)) * s_c[j1];
+                uint32_t hm, lm;
+                split2(k0, k1, hm, lm);
+                kh[m] = hm;
+                kl[m] = lm;
             }
             S0T = wmma_split3(__builtin_bit_cast(wmma_hv_t, kh), __builtin_bit_cast(wmma_hv_t, kl), bh, bl, S0T);
         }

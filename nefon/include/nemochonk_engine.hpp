@@ -20,6 +20,8 @@
 #include "prefix_disk_spill.hpp"
 #include "prefix_hash.hpp"
 #include "nemochonk_audit_dump.hpp"
+#include "nemochonk_avx512_indexer.hpp"
+#include "nemochonk_router_thermo.hpp"
 #include "safetensors_loader.hpp"
 #include "session_parking.hpp"
 
@@ -154,6 +156,12 @@ public:
     bool dig_mtp_active() const noexcept { return mtp_idx_cap_ > 0 && mtp_idx_cap_ < max_seq_len_; }
     bool mtp_kv_is_ring() const noexcept { return mtp_kv_cap_ > 0 && mtp_kv_cap_ < max_seq_len_; }
     bool dsa_idx_is_host() const noexcept { return dsa_idx_is_host_; }
+    bool dsa_idx_cpu_avx512_enabled() const noexcept { return dsa_idx_cpu_avx512_; }
+    int dsa_idx_cpu_min_pos() const noexcept { return dsa_idx_cpu_min_pos_; }
+    int dsa_idx_cpu_threads() const noexcept { return dsa_idx_cpu_threads_; }
+    bool dsa_sid_gpu_enabled() const noexcept { return sid_gpu_active_; }
+    bool router_thermo_enabled() const noexcept { return router_thermo_active_; }
+    bool mslot_v3_lora_enabled() const noexcept { return mslot_v3_lora_; }
     bool has_per_head_alpha() const noexcept { return has_per_head_alpha_; }
     int dsa_per_head_alpha_n0() const noexcept { return dsa_per_head_alpha_n0_; }
     bool dsa_dynamic_pos_topk() const noexcept { return dsa_dynamic_pos_topk_; }
@@ -400,6 +408,13 @@ public:
         std::vector<int64_t>& out_draft_ids);
 
     const float* host_logits() const;
+    // W12-2: Per-row host verify logits [0..last_logits_rows_-1] for exact OpenAI logprobs + full MTP speed.
+    const float* host_verify_logits_row(int row) const noexcept {
+        if (row < 0 || row >= last_logits_rows_ || h_verify_logits_.empty()) return nullptr;
+        const size_t off = static_cast<size_t>(row) * static_cast<size_t>(cfg_.vocab_size);
+        return (off + static_cast<size_t>(cfg_.vocab_size) <= h_verify_logits_.size())
+            ? (h_verify_logits_.data() + off) : nullptr;
+    }
     NemoChonkPrefixCacheStats prefix_cache_stats() const;
     NemoChonkMoeStats moe_stats() const;
     // Refreshes cached MoE stats snapshot (blocking GPU->host copy inside moe_pool_).
@@ -692,6 +707,7 @@ private:
         float* d_y_out,
         uint32_t M) const;
     void refresh_page_balsa64_tail_pages(int start_tok, int count);
+    void invalidate_sid_block_summaries() noexcept;
     static constexpr uint8_t lora_phase_gate_bitmask(LoRAPhaseGate gate) noexcept {
         switch (gate) {
             case LoRAPhaseGate::ThinkOnly:  return 1u << 1;
@@ -1296,6 +1312,36 @@ private:
     int32_t pb64_last_active_count_ = 0;
     int32_t pb64_last_pruned_pages_ = 0;
     uint64_t pb64_prune_calls_ = 0;
+
+    // Wire A: Opt-in Ryzen 7950X3D AVX-512 0-FN SID-Cache CPU Co-Processor Indexer (NEFON_DSA_IDX_CPU_AVX512=1)
+    bool dsa_idx_cpu_avx512_ = false;
+    int dsa_idx_cpu_min_pos_ = 131072;
+    int dsa_idx_cpu_threads_ = 16;
+    std::unique_ptr<avx512_idx::Avx512SidIndexer> avx512_indexer_;
+    std::vector<std::vector<avx512_idx::Avx512BlockSummary>> cpu_idx_summaries_;
+    std::vector<int32_t> cpu_idx_built_blocks_;
+    float* h_cpu_idx_q_ = nullptr;
+    float* h_cpu_idx_w_ = nullptr;
+    int32_t* h_cpu_idx_topk_ = nullptr;
+    int32_t* h_cpu_idx_count_ = nullptr;
+
+    // Wire B: Opt-in Live GPU SID-Cache 2-stage 0-FN block-skip indexer (NEFON_DSA_SID_GPU=1)
+    bool sid_gpu_active_ = false;
+    int sid_gpu_block_size_ = 256;
+    int sid_gpu_max_blocks_ = 0;
+    int sid_gpu_num_layers_ = 0;
+    SidBlockSummary288* d_sid_gpu_summaries_ = nullptr;
+    int32_t* d_sid_gpu_active_blocks_ = nullptr;
+    int32_t* d_sid_gpu_active_count_ = nullptr;
+    std::vector<int32_t> sid_gpu_built_blocks_;
+
+    // Wire C: Opt-in MoE Router-Thermo boot-time folding overlay (NEFON_ROUTER_THERMO_PATH)
+    bool router_thermo_active_ = false;
+    size_t router_thermo_layers_folded_ = 0;
+    size_t router_thermo_experts_folded_ = 0;
+
+    // Wire D: Opt-in .mslot v3 3-LoRA identity-fingerprinted fast boot (NEFON_MSLOT_V3_LORA=1)
+    bool mslot_v3_lora_ = false;
 
     NemoChonkKvMode kv_mode_ = NemoChonkKvMode::FP8;
     bool kv_eden_unbiased_ = false;

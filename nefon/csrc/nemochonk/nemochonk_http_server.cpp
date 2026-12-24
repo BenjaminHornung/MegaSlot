@@ -642,6 +642,33 @@ VerifyOut engine_verify_draft(Eng& eng,
 }
 
 template <typename Eng>
+constexpr bool engine_has_verify_row_logits() noexcept {
+    return (requires(const Eng& e, int row) { e.host_verify_logits_row(row); }) ||
+           (requires(const Eng& e, int row) { e.host_logits_row(row); }) ||
+           (requires(const Eng& e, int row) { e.verify_logits_row(row); }) ||
+           (requires(const Eng& e) { e.host_verify_logits(); });
+}
+
+template <typename Eng>
+const float* engine_verify_row_logits(const Eng& eng, int row, int vocab_size) noexcept {
+    if (row < 0 || vocab_size <= 0) return nullptr;
+    if constexpr (requires { eng.host_verify_logits_row(row); }) {
+        return eng.host_verify_logits_row(row);
+    } else if constexpr (requires { eng.host_logits_row(row); }) {
+        return eng.host_logits_row(row);
+    } else if constexpr (requires { eng.verify_logits_row(row); }) {
+        return eng.verify_logits_row(row);
+    } else if constexpr (requires { eng.host_verify_logits(); }) {
+        const float* base = eng.host_verify_logits();
+        if (!base) return nullptr;
+        return base + static_cast<size_t>(row) * static_cast<size_t>(vocab_size);
+    } else {
+        (void)eng;
+        return nullptr;
+    }
+}
+
+template <typename Eng>
 void engine_try_load_session(Eng& eng, const std::string& path) {
     if (path.empty()) return;
     if constexpr (requires { eng.load_session(path); }) {
@@ -2972,8 +2999,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         const int step_mtp_k_cap = adaptive_mtp_k_enabled
             ? std::min({eff_mtp_k, eff_verify_k, adaptive_mtp_ctrl.current_k()})
             : eff_mtp_k;
+        const bool spec_logprobs_ok =
+            !params.return_logprobs ||
+            (step_greedy_fast && engine_has_verify_row_logits<std::decay_t<decltype(engine_)>>());
         if (!force_tool.active() && !step_grammar && !clm_residual_here &&
-            !params.return_logprobs &&
+            spec_logprobs_ok &&
             max_dk >= 1 && (can_mtp || can_ngram || can_gaad || can_clm_spec)) {
             int32_t draft_buf[kMaxSpecDraft] = {};
             int dk = 0;
@@ -3293,7 +3323,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 const auto vt0 = std::chrono::steady_clock::now();
                 if (step_greedy_fast) {
                     vr = engine_verify_draft(
-                        engine_, next_tok, draft_buf, dk, pos, /*return_logits=*/false);
+                        engine_, next_tok, draft_buf, dk, pos, /*return_logits=*/params.return_logprobs);
                 } else {
                     int64_t draft64[kMaxSpecDraft] = {};
                     for (int i = 0; i < dk; ++i) draft64[i] = static_cast<int64_t>(draft_buf[i]);
@@ -3386,6 +3416,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                     }
                     const bool was_in_think = think_budget.in_think;
                     const bool was_grammar_off = !rag.should_mask();
+                    if (params.return_logprobs) {
+                        capture_pending_logprob(acc_tok, engine_verify_row_logits(engine_, i, V));
+                    }
                     if (!emit_one(acc_tok)) {
                         done = true;
                         break;
@@ -3498,6 +3531,13 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                         if (rag.should_mask()) {
                             (void)engine_.eval_step(static_cast<int32_t>(next_tok), bpos, /*return_logits=*/true);
                             next_tok = sample_grammar_step(rag.current_mask(), /*allow_forced=*/true);
+                            capture_pending_logprob(next_tok, engine_.host_logits());
+                        } else if (params.return_logprobs) {
+                            (void)engine_.eval_step(static_cast<int32_t>(next_tok), bpos, /*return_logits=*/true);
+                            observe_think_brake_from_host_logits(engine_.host_logits());
+                            next_tok = static_cast<int64_t>(
+                                sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state, banned_tok, banned_tok2));
+                            capture_pending_logprob(next_tok, engine_.host_logits());
                         } else if (base_greedy_fast_path) {
                             next_tok = static_cast<int64_t>(engine_.eval_step(static_cast<int32_t>(next_tok), bpos, false));
                         } else {
@@ -3509,6 +3549,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                     continue;
                 }
                 next_tok = static_cast<int64_t>(vr.next_tok);
+                if (params.return_logprobs) {
+                    const float* bonus_lg = engine_verify_row_logits(engine_, vr.n_accepted, V);
+                    capture_pending_logprob(next_tok, bonus_lg ? bonus_lg : engine_.host_logits());
+                }
                 if (early_exit.entropy_think_exit > 0.0f &&
                     early_exit.eligible(think_budget.in_think, think_budget.used)) {
                     float p1 = engine_.last_logits_top1_prob();

@@ -5623,6 +5623,122 @@ inline nlohmann::json build_openai_logprobs_json(
     return {{"content", std::move(content)}};
 }
 
+// ============================================================================
+// Paket #9 G6-C: Deadline-Aware Dynamic Prefill Chunk C_pf*(B) QoS Helper
+// ============================================================================
+// Pure header-only, constexpr, zero-allocation chunk budget keeping mixed
+// decode+prefill step time under the 15.0 ms interactive deadline:
+//   B=0 -> max_chunk (1024), B=1 -> 99, B=2 -> 91, B=4 -> 75, B=6 -> 58, B=8 -> 42
+// Linearly interpolated between knot points and clamped to [32, max_chunk]
+// (or [1, max_chunk] if a caller passes max_chunk < 32).
+constexpr int compute_deadline_prefill_chunk(
+    int active_decode_b,
+    int max_chunk = 1024) noexcept
+{
+    const int hi = (max_chunk > 0) ? max_chunk : 1;
+    const int lo = (hi < 32) ? hi : 32;
+    if (active_decode_b <= 0) {
+        return hi;
+    }
+    struct Knot {
+        int b;
+        int chunk;
+    };
+    constexpr std::array<Knot, 5> kKnots{{
+        {1, 99},
+        {2, 91},
+        {4, 75},
+        {6, 58},
+        {8, 42},
+    }};
+    int raw = kKnots.back().chunk;
+    if (active_decode_b <= kKnots.front().b) {
+        raw = kKnots.front().chunk;
+    } else if (active_decode_b >= kKnots.back().b) {
+        const int extra = active_decode_b - kKnots.back().b;
+        raw = (extra >= 16) ? lo : (kKnots.back().chunk - 8 * extra);
+    } else {
+        for (size_t i = 0; i + 1 < kKnots.size(); ++i) {
+            const Knot a = kKnots[i];
+            const Knot b = kKnots[i + 1];
+            if (active_decode_b >= a.b && active_decode_b <= b.b) {
+                const int span = b.b - a.b;
+                const int num = a.chunk * (b.b - active_decode_b) +
+                                b.chunk * (active_decode_b - a.b);
+                // Round to nearest integer without floating point.
+                raw = (num + span / 2) / span;
+                break;
+            }
+        }
+    }
+    if (raw < lo) return lo;
+    if (raw > hi) return hi;
+    return raw;
+}
+
+// ============================================================================
+// Paket #9 G3-B: Zero-Allocation FSM Forced-Span Fast-Forward Planner (KL = 0)
+// ============================================================================
+// Collects a contiguous run of strictly deterministic forced tokens (e.g. from
+// ConstrainedGrammar::try_get_forced_token returning 1) into a caller-owned
+// buffer with zero heap allocations. Never touches ambiguous (0) or dead (-1)
+// transitions, preserving exact KL = 0 fidelity.
+struct FsmForcedSpanPlan {
+    static constexpr int kDefaultMaxSpan = 16;
+    int length = 0;
+    bool hit_cap = false;
+    bool hit_dead_end = false;
+    bool kl_zero = true;
+};
+
+template <typename QueryForcedFn, typename AdvanceFn>
+inline FsmForcedSpanPlan plan_fsm_forced_span(
+    int32_t* out_tokens,
+    int max_span,
+    QueryForcedFn&& query_forced,
+    AdvanceFn&& advance,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    int32_t eos_tok = -1)
+{
+    FsmForcedSpanPlan plan{};
+    if (!out_tokens || max_span <= 0) {
+        return plan;
+    }
+    constexpr int64_t kMaxTokId = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+    for (int i = 0; i < max_span; ++i) {
+        int64_t forced = -1;
+        const int32_t rc = static_cast<int32_t>(query_forced(forced));
+        if (rc < 0) {
+            plan.hit_dead_end = true;
+            break;
+        }
+        if (rc == 0) {
+            break;
+        }
+        if (forced < 0 || forced > kMaxTokId) {
+            break;
+        }
+        const int32_t tok = static_cast<int32_t>(forced);
+        if ((eos_tok >= 0 && tok == eos_tok) ||
+            (banned_tok >= 0 && tok == banned_tok) ||
+            (banned_tok2 >= 0 && tok == banned_tok2)) {
+            break;
+        }
+        out_tokens[plan.length++] = tok;
+        if (!advance(forced)) {
+            break;
+        }
+    }
+    if (plan.length == max_span) {
+        int64_t next_forced = -1;
+        if (static_cast<int32_t>(query_forced(next_forced)) > 0) {
+            plan.hit_cap = true;
+        }
+    }
+    return plan;
+}
+
 struct NemoChonkGenParams {
     int max_tokens = 4096;
     float temperature = 0.0f;

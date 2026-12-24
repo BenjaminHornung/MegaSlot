@@ -253,14 +253,12 @@ constexpr double kTolSplit = 1e-5;
 // Mirrors device k_block() in nemochonk_gdp_wy_wmma.cu.
 int sim_k_block(int dk0, int j) { return ((dk0 >> 4) ^ (j & 7)) * 16; }
 
-// Mirrors device split2() in nemochonk_gdp_wy_wmma.cu.
+// Mirrors device split2() in nemochonk_gdp_wy_wmma.cu (with +-65504 saturation).
 void sim_split2(float x0, float x1, uint32_t& hi, uint32_t& lo) {
-    const uint16_t h0 = f32_to_f16_bits_rne(x0);
-    const uint16_t h1 = f32_to_f16_bits_rne(x1);
-    hi = uint32_t(h0) | (uint32_t(h1) << 16);
-    const uint16_t l0 = f32_to_f16_bits_rne(x0 - f16_bits_to_f32(h0));
-    const uint16_t l1 = f32_to_f16_bits_rne(x1 - f16_bits_to_f32(h1));
-    lo = uint32_t(l0) | (uint32_t(l1) << 16);
+    const SplitFp16Pair p0 = split_fp16(x0);
+    const SplitFp16Pair p1 = split_fp16(x1);
+    hi = uint32_t(p0.hi) | (uint32_t(p1.hi) << 16);
+    lo = uint32_t(p0.lo) | (uint32_t(p1.lo) << 16);
 }
 
 using SimFragF = std::array<std::array<float, 8>, 32>;     // [lane][k] D-layout (2k+hi, l16)
@@ -594,10 +592,10 @@ void sim_stage23_gpu_cta(const float* qkv, const float* g_f32, const float* beta
         const float s_ge = std::exp(s_gend);
         for (int j = 0; j < N; ++j) {
             s_b[j] = (j < n_cur) ? beta_f32[(size_t(m0 + j / R) * size_t(H_V) + size_t(h)) * R + size_t(j % R)] : 0.0f;
-            s_bg[j] = s_b[j] * std::exp(s_G[j]);
-            s_c[j] = std::exp(s_gend - s_G[j]);
+            s_bg[j] = s_b[j] * std::exp(std::min(s_G[j], 0.0f));
+            s_c[j] = std::exp(std::min(s_gend - s_G[j], 0.0f));
         }
-        for (int t = 0; t < C; ++t) s_egp[t] = std::exp(s_G[t * R + R - 1]);
+        for (int t = 0; t < C; ++t) s_egp[t] = std::exp(std::min(s_G[t * R + R - 1], 0.0f));
 
         for (int j = 0; j < N; ++j) {
             float sq = 0.0f;
@@ -668,8 +666,8 @@ void sim_stage23_gpu_cta(const float* qkv, const float* g_f32, const float* beta
             }
         }
 
-        // (8) U = T diag(beta) V, T Y -> Delta_dec
-        std::array<SimFragF, 3> ddec{};
+        // (8) U = T diag(beta) V, T Y -> Delta (un-decayed so Gamma[t][j] in (0, 1])
+        std::array<SimFragF, 3> delta_tile{};
         for (int w = 0; w < 3; ++w) {
             SimFragF acc_u{}, acc_ty{};
             const float* Tblk = T_scratch + (size_t(c_idx) * size_t(H_V) + size_t(h)) * (size_t(N) * N);
@@ -696,14 +694,14 @@ void sim_stage23_gpu_cta(const float* qkv, const float* g_f32, const float* beta
                 acc_ty = sim_wmma_split3(th, tl, yh, yl, acc_ty);
             }
             for (int l = 0; l < 32; ++l) {
-                for (int k = 0; k < 8; ++k) ddec[w][l][k] = (acc_u[l][k] - acc_ty[l][k]) * s_c[16 * w + 2 * k + (l >> 4)];
+                for (int k = 0; k < 8; ++k) delta_tile[w][l][k] = acc_u[l][k] - acc_ty[l][k];
             }
         }
         for (int w = 0; w < 3; ++w) {
             for (int l = 0; l < 32; ++l) {
                 const int l16 = l & 15, hi = l >> 4;
                 for (int k = 0; k < 8; ++k) {
-                    const SplitFp16Pair p = split_fp16(ddec[w][l][k]);
+                    const SplitFp16Pair p = split_fp16(delta_tile[w][l][k]);
                     const size_t e = size_t(l16) * C + size_t(2 * k + hi);
                     s_y_hilo[size_t(w) * 512 + e] = p.hi;
                     s_y_hilo[size_t(w) * 512 + 256 + e] = p.lo;
@@ -759,15 +757,18 @@ void sim_stage23_gpu_cta(const float* qkv, const float* g_f32, const float* beta
         std::array<SimFragF, 3> acc_p{};
         for (int jt = 0; jt < 3; ++jt) acc_p[jt] = sim_reduce_tile_tree(acc_p_w[jt], s_red, nullptr);
 
-        // (11+13) Warp 0 only: Gamma' P -> p_hilo (in s_red[0..2]) -> O += (Gamma' P) Delta_dec
+        // (11+13) Warp 0 only: Gamma P -> p_hilo (in s_red[0..2]) -> O += (Gamma P) Delta
         std::vector<uint16_t> p_hilo(size_t(3) * 2 * C * C, 0);
         for (int jt = 0; jt < 3; ++jt) {
             for (int l = 0; l < 32; ++l) {
                 const int l16 = l & 15, hi = l >> 4;
                 const int j = 16 * jt + l16;
+                const float g_j = s_G[j];
                 for (int k = 0; k < 8; ++k) {
                     const int t = 2 * k + hi;
-                    const float p = (j <= t * R + R - 1) ? acc_p[jt][l][k] * std::exp(s_G[t * R + R - 1] - s_gend) : 0.0f;
+                    const float p = (j <= t * R + R - 1)
+                        ? acc_p[jt][l][k] * std::exp(std::min(s_G[t * R + R - 1] - g_j, 0.0f))
+                        : 0.0f;
                     const SplitFp16Pair pp = split_fp16(p);
                     p_hilo[size_t(jt) * 512 + size_t(t) * C + size_t(l16)] = pp.hi;
                     p_hilo[size_t(jt) * 512 + 256 + size_t(t) * C + size_t(l16)] = pp.lo;
@@ -790,7 +791,7 @@ void sim_stage23_gpu_cta(const float* qkv, const float* g_f32, const float* beta
             }
         }
 
-        // (14) S0T <- e^{G_end} S0T + K^T Delta_dec  (A = K^T, B = Delta_dec^T!)
+        // (14) S0T <- e^{G_end} S0T + (diag(c_dec) K)^T Delta
         for (int w = 0; w < 8; ++w) {
             for (int l = 0; l < 32; ++l) {
                 for (int k = 0; k < 8; ++k) S0T[w][l][k] *= s_ge;
@@ -802,8 +803,11 @@ void sim_stage23_gpu_cta(const float* qkv, const float* g_f32, const float* beta
                     const int l16 = l & 15;
                     for (int m = 0; m < 16; ++m) {
                         const int j = jb + m;
-                        kh[l][m] = s_k_hi[j * DK + sim_k_block(16 * w, j) + l16];
-                        kl[l][m] = s_k_lo[j * DK + sim_k_block(16 * w, j) + l16];
+                        const float ksc = (f16_bits_to_f32(s_k_hi[j * DK + sim_k_block(16 * w, j) + l16]) +
+                                           f16_bits_to_f32(s_k_lo[j * DK + sim_k_block(16 * w, j) + l16])) * s_c[j];
+                        const SplitFp16Pair kp = split_fp16(ksc);
+                        kh[l][m] = kp.hi;
+                        kl[l][m] = kp.lo;
                     }
                 }
                 const SimFragH bh = sim_ld_hv(&s_y_hilo[size_t(jt) * 512], C);
@@ -1138,6 +1142,198 @@ int main() {
                         M, worst_T, worst_O, worst_S);
             check_true(worst_T < 1e-5, "Stage-1 GPU-sim T matches FP64 ref < 1e-5");
             check_true(worst_O < kTolSplit && worst_S < kTolSplit, "Stage-2+3 GPU-sim O/S match FP64 golden < 1e-5");
+        }
+    }
+
+    // Exact mirror of gdp_recurrence_h3_cpu from nefon/csrc/nemochonk/nemochonk_kernels.cu
+    // (lines 17105-17205) for ground-truth Core-v6 end-to-end verification in Section [7].
+    auto gdp_recurrence_h3_ref_exact = [](
+        const float* qkv_convolved,
+        const float* g_f32,
+        const float* beta_f32,
+        float* state_f32,
+        float* out_f32,
+        int M, int H_QK, int H_V, int DK, int DV, int num_householder)
+    {
+        if (M <= 0 || H_QK <= 0 || H_V <= 0 || DK <= 0 || DV <= 0 || num_householder <= 0) return;
+        const size_t q_dim = static_cast<size_t>(H_QK) * static_cast<size_t>(DK);
+        const size_t k_dim = static_cast<size_t>(H_QK) * static_cast<size_t>(num_householder) * static_cast<size_t>(DK);
+        const size_t v_dim = static_cast<size_t>(H_V) * static_cast<size_t>(num_householder) * static_cast<size_t>(DV);
+        const size_t qkv_dim = q_dim + k_dim + v_dim;
+        const float inv_sqrt_dk = 1.0f / std::sqrt(static_cast<float>(DK));
+
+        std::vector<float> q_norm(static_cast<size_t>(DK));
+        std::vector<float> k_norm(static_cast<size_t>(DK));
+        std::vector<float> v_pred(static_cast<size_t>(DV));
+
+        for (int m = 0; m < M; ++m) {
+            const float* row = qkv_convolved + static_cast<size_t>(m) * qkv_dim;
+            for (int h = 0; h < H_V; ++h) {
+                const int h_qk = (h * H_QK) / H_V;
+                float* S = state_f32 + static_cast<size_t>(h) * static_cast<size_t>(DV) * static_cast<size_t>(DK);
+
+                const float* q_ptr = row + static_cast<size_t>(h_qk) * static_cast<size_t>(DK);
+                double q_sq = 0.0;
+                for (int j = 0; j < DK; ++j) q_sq += static_cast<double>(q_ptr[j]) * static_cast<double>(q_ptr[j]);
+                const float q_inv = (1.0f / std::sqrt(static_cast<float>(q_sq) + 1e-6f)) * inv_sqrt_dk;
+                for (int j = 0; j < DK; ++j) q_norm[static_cast<size_t>(j)] = q_ptr[j] * q_inv;
+
+                const float g_exp = std::exp(g_f32[static_cast<size_t>(m) * H_V + h]);
+
+                for (int u = 0; u < num_householder; ++u) {
+                    const float* k_ptr = row + q_dim + (static_cast<size_t>(h_qk) * num_householder + u) * static_cast<size_t>(DK);
+                    const float* v_ptr = row + q_dim + k_dim + (static_cast<size_t>(h) * num_householder + u) * static_cast<size_t>(DV);
+                    const float beta_u = beta_f32[(static_cast<size_t>(m) * H_V + h) * num_householder + u];
+
+                    double k_sq = 0.0;
+                    for (int j = 0; j < DK; ++j) k_sq += static_cast<double>(k_ptr[j]) * static_cast<double>(k_ptr[j]);
+                    const float k_inv = 1.0f / std::sqrt(static_cast<float>(k_sq) + 1e-6f);
+                    for (int j = 0; j < DK; ++j) k_norm[static_cast<size_t>(j)] = k_ptr[j] * k_inv;
+
+                    if (u == 0) {
+                        const size_t elems = static_cast<size_t>(DV) * static_cast<size_t>(DK);
+                        for (size_t idx = 0; idx < elems; ++idx) S[idx] *= g_exp;
+                    }
+
+                    for (int i = 0; i < DV; ++i) {
+                        float* s_row = S + static_cast<size_t>(i) * static_cast<size_t>(DK);
+                        float vp = 0.0f;
+                        for (int j = 0; j < DK; ++j) vp += s_row[j] * k_norm[static_cast<size_t>(j)];
+                        v_pred[static_cast<size_t>(i)] = vp;
+                    }
+
+                    for (int i = 0; i < DV; ++i) {
+                        float* s_row = S + static_cast<size_t>(i) * static_cast<size_t>(DK);
+                        const float dv = beta_u * (v_ptr[i] - v_pred[static_cast<size_t>(i)]);
+                        for (int j = 0; j < DK; ++j) s_row[j] += dv * k_norm[static_cast<size_t>(j)];
+                    }
+                }
+
+                float* o_ptr = out_f32 + (static_cast<size_t>(m) * H_V + h) * static_cast<size_t>(DV);
+                for (int i = 0; i < DV; ++i) {
+                    const float* s_row = S + static_cast<size_t>(i) * static_cast<size_t>(DK);
+                    float op = 0.0f;
+                    for (int j = 0; j < DK; ++j) op += s_row[j] * q_norm[static_cast<size_t>(j)];
+                    o_ptr[i] = op;
+                }
+            }
+        }
+    };
+
+    // ------------------------------------------------------------------------
+    // [7] W12-0 regression: exact launch_gdp_recurrence_h3 mirror @ Core-v6
+    //     (M=512, H=24, DK=128, DV=64, R=3) with fast-decay heads (g in [-20, 0]),
+    //     large non-zero initial state_f32, and >65504 outlier saturation check.
+    // ------------------------------------------------------------------------
+    std::printf("\n[7] W12-0 regression: exact gdp_recurrence_h3 mirror @ Core-v6 (M=512, H=24) fast-decay + large S0 + >65504 outliers\n");
+    {
+        constexpr int M = 512, H = kHeads, DK = kDk, DV = kDv, R = kR;
+        const int nc = int(gdp_wy_wmma_num_chunks(M));
+        const size_t q_dim = size_t(H) * DK;
+        const size_t k_dim = size_t(H) * R * DK;
+        const size_t qkv_dim = q_dim + k_dim + size_t(H) * R * DV;
+        std::vector<float> qkv(size_t(M) * qkv_dim, 0.0f);
+        std::vector<float> g(size_t(M) * H, 0.0f);
+        std::vector<float> beta(size_t(M) * H * R, 0.0f);
+        std::vector<float> state_ref(size_t(H) * DV * DK, 0.0f);
+        std::vector<float> out_ref(size_t(M) * H * DV, 0.0f);
+        std::vector<float> T_scratch(gdp_wy_wmma_scratch_bytes(M, H) / sizeof(float), 0.0f);
+
+        std::mt19937_64 rng(20261224ULL);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (float& x : qkv) x = nd(rng);
+        for (float& x : beta) x = 1.0f / (1.0f + std::exp(-nd(rng) * 2.0f));
+        // Realistic large non-zero initial state (std = 2.0, peaks ~ +-10).
+        for (float& x : state_ref) x = nd(rng) * 2.0f;
+
+        // Assign diverse decay regimes across ALL 24 heads:
+        //   0..3:   g = 0 (no decay)
+        //   4..7:   slow CDER heads g in [-2e-4, -1e-5]
+        //   8..11:  normal heads g in [-0.15, -0.005]
+        //   12..15: moderate fast heads g in [-1.5, -0.5]  (exp(G_t - G_end) up to ~6e9 -> old kernel NaN!)
+        //   16..19: fast heads g in [-6.0, -1.5]           (exp(G_t - G_end) up to ~1e39 -> old kernel FP32 INF/NaN!)
+        //   20..23: extreme fast heads g in [-20.0, -5.0]  (exp(G_t - G_end) up to ~1e130 -> old kernel total NaN!)
+        for (int t = 0; t < M; ++t) {
+            for (int h = 0; h < H; ++h) {
+                float gv = 0.0f;
+                const int grp = h / 4;
+                if (grp == 0)      gv = 0.0f;
+                else if (grp == 1) gv = -std::uniform_real_distribution<float>(1e-5f, 2e-4f)(rng);
+                else if (grp == 2) gv = -std::uniform_real_distribution<float>(0.005f, 0.15f)(rng);
+                else if (grp == 3) gv = -std::uniform_real_distribution<float>(0.5f, 1.5f)(rng);
+                else if (grp == 4) gv = -std::uniform_real_distribution<float>(1.5f, 6.0f)(rng);
+                else               gv = -std::uniform_real_distribution<float>(5.0f, 20.0f)(rng);
+                g[size_t(t) * H + h] = gv;
+            }
+        }
+
+        std::vector<float> state_got = state_ref;
+        std::vector<float> out_got(size_t(M) * H * DV, 0.0f);
+
+        gdp_recurrence_h3_ref_exact(qkv.data(), g.data(), beta.data(), state_ref.data(), out_ref.data(), M, H, H, DK, DV, R);
+        for (int h = 0; h < H; ++h) {
+            for (int c_idx = 0; c_idx < nc; ++c_idx) {
+                sim_stage1_gpu_cta(qkv.data(), g.data(), beta.data(), T_scratch.data(), M, H, H, c_idx, h);
+            }
+            for (int s = 0; s < kDvTiles; ++s) {
+                sim_stage23_gpu_cta(qkv.data(), g.data(), beta.data(), T_scratch.data(),
+                                    state_got.data(), out_got.data(), M, H, H, nc, (h << 2) | s);
+            }
+        }
+        check_true(all_finite(out_got) && all_finite(state_got), "W12-0 all 24 heads finite (0 NaN/Inf)");
+        std::vector<double> out_ref_d(out_ref.begin(), out_ref.end());
+        std::vector<double> state_ref_d(state_ref.begin(), state_ref.end());
+        const double o_rel = rel_err(out_got, out_ref_d);
+        const double s_rel = rel_err(state_got, state_ref_d);
+        double worst_h_o = 0.0, worst_h_s = 0.0;
+        for (int h = 0; h < H; ++h) {
+            double on = 0.0, od = 0.0, sn = 0.0, sd = 0.0;
+            for (int t = 0; t < M; ++t) {
+                for (int d = 0; d < DV; ++d) {
+                    const size_t idx = (size_t(t) * H + h) * DV + d;
+                    const double diff = double(out_got[idx]) - double(out_ref[idx]);
+                    on += diff * diff;
+                    od += double(out_ref[idx]) * double(out_ref[idx]);
+                }
+            }
+            for (size_t i = 0; i < size_t(DV) * DK; ++i) {
+                const size_t idx = size_t(h) * DV * DK + i;
+                const double diff = double(state_got[idx]) - double(state_ref[idx]);
+                sn += diff * diff;
+                sd += double(state_ref[idx]) * double(state_ref[idx]);
+            }
+            worst_h_o = std::max(worst_h_o, std::sqrt(on) / std::max(std::sqrt(od), 1e-300));
+            worst_h_s = std::max(worst_h_s, std::sqrt(sn) / std::max(std::sqrt(sd), 1e-300));
+        }
+        std::printf("  all 24 heads (g in [-20, 0], std(S0)=2.0): O_rel = %.3e (worst head %.3e)  S_rel = %.3e (worst head %.3e)\n",
+                    o_rel, worst_h_o, s_rel, worst_h_s);
+        check_true(o_rel < 1e-4 && worst_h_o < 1e-4, "W12-0 O rel_l2 < 1e-4 across all 24 heads");
+        check_true(s_rel < 1e-4 && worst_h_s < 1e-4, "W12-0 S rel_l2 < 1e-4 across all 24 heads");
+
+        // Fast-decay sweep through public header API (exact cases that previously exploded to NaN).
+        for (double g_val : {-0.15, -0.5, -0.75, -1.0, -1.2, -1.5, -2.0, -6.0, -20.0}) {
+            constexpr int L = 512;
+            Case c = make_case(CaseKind::kRealisticCoreV6, L, 7777);
+            std::fill(c.g.begin(), c.g.end(), g_val);
+            const auto [O_ref, S_ref] = run_golden(c);
+            const Errs e = run_wy<float, true>(c, O_ref, S_ref);
+            check_true(e.o < 1e-5 && e.s < 1e-5, "fast-decay sweep O_rel/S_rel < 1e-5 (0 NaN)");
+        }
+        std::printf("  fast-decay sweep g in {-0.15, -0.5, -0.75, -1.0, -1.2, -1.5, -2.0, -6.0, -20.0}: all O_rel, S_rel < 1e-5 (0 NaN)\n");
+
+        // Outlier > 65504 saturation check (no (+inf) + (-inf) = NaN).
+        {
+            const SplitFp16Pair p_pos = split_fp16(70000.0f);
+            const SplitFp16Pair p_neg = split_fp16(-70000.0f);
+            const SplitFp16Pair p_huge = split_fp16(500000.0f);
+            const float rec_pos = f16_bits_to_f32(p_pos.hi) + f16_bits_to_f32(p_pos.lo);
+            const float rec_neg = f16_bits_to_f32(p_neg.hi) + f16_bits_to_f32(p_neg.lo);
+            const float rec_huge = f16_bits_to_f32(p_huge.hi) + f16_bits_to_f32(p_huge.lo);
+            check_true(std::isfinite(rec_pos) && std::abs(rec_pos - 70000.0f) <= 4.0f, "split_fp16(+70000) exact finite");
+            check_true(std::isfinite(rec_neg) && std::abs(rec_neg + 70000.0f) <= 4.0f, "split_fp16(-70000) exact finite");
+            check_true(std::isfinite(rec_huge) && rec_huge > 0.0f, "split_fp16(+500000) finite positive");
+            std::printf("  split_fp16 >65504 saturation: 70000 -> %.1f, -70000 -> %.1f, 500000 -> %.1f (0 Inf/NaN)\n",
+                        rec_pos, rec_neg, rec_huge);
         }
     }
 
