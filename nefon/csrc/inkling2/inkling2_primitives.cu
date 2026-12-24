@@ -908,7 +908,7 @@ __global__ void __launch_bounds__(128) gemm_small_m_bf16_vec8_kernel(
     const int K8 = K >> 3;
     const uint4* w4 = reinterpret_cast<const uint4*>(B + (size_t)row * K);
 
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc[16] = {};
     for (int i = lane; i < K8; i += 32) {
         const uint4 wv = w4[i];
         const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&wv);
@@ -992,7 +992,7 @@ __global__ void __launch_bounds__(128) gemm_small_m_int8_vec16_kernel(
 
     const int K16 = K >> 4;
     const uint4* w16 = reinterpret_cast<const uint4*>(W_i8 + (size_t)row * K);
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc[16] = {};
 
     for (int i = lane; i < K16; i += 32) {
         const uint4 wv = w16[i];
@@ -1351,7 +1351,7 @@ __global__ void __launch_bounds__(128) gemm_small_m_q4_vec32_kernel(
     const int K32 = K >> 5;
     const uint4* w32 = reinterpret_cast<const uint4*>(W_q4 + (size_t)row * (K >> 1));
     const __nv_bfloat16* sc_row = blk_scale + (size_t)row * K32;
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc[16] = {};
 
     for (int blk = lane; blk < K32; blk += 32) {
         const uint4 wv = w32[blk];
@@ -1397,7 +1397,7 @@ __global__ void __launch_bounds__(128) gemm_dual_bf16_small_m_kernel(
     const uint4* w8 = reinterpret_cast<const uint4*>((is_second ? W2 : W1) + (size_t)row * K);
     const int K8 = K >> 3;
 
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc[16] = {};
     for (int blk = lane; blk < K8; blk += 32) {
         const uint4 wv = w8[blk];
         const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&wv);
@@ -1470,7 +1470,7 @@ __global__ void __launch_bounds__(128) gemm_bf16_wf32_to_f32_small_m_kernel(
     float* __restrict__ C,
     int M, int N, int K)
 {
-    __shared__ float s_w[4][8];
+    __shared__ float s_w[4][16];
     const int row  = blockIdx.x;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -1479,7 +1479,7 @@ __global__ void __launch_bounds__(128) gemm_bf16_wf32_to_f32_small_m_kernel(
 
     const float4* w4 = reinterpret_cast<const float4*>(W + (size_t)row * K);
     const int K8 = K >> 3;
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc[16] = {};
 
     for (int blk = tid; blk < K8; blk += 128) {
         const float4 wa = w4[blk * 2 + 0];
@@ -6973,7 +6973,7 @@ void launch_inkling2_attention_kvarn(
     }
 #endif
 
-    if (num_tokens <= 8 && gqa >= 1 && gqa <= 16 && (num_q_heads % num_kv_heads) == 0 && split_scratch != nullptr) {
+    if (num_tokens <= 16 && gqa >= 1 && gqa <= 16 && (num_q_heads % num_kv_heads) == 0 && split_scratch != nullptr) {
         const int S = (max_splits > 0) ? max_splits : 8;
         const bool hoist_wht = inkling2_kvarn_hoist_wht_enabled(hoist_wht_override);
         dim3 grid(num_kv_heads, S, num_tokens);
@@ -7263,7 +7263,7 @@ __global__ void __launch_bounds__(128) gemm_q4_qkv_small_m_kernel(
     const int K32 = K >> 5;
     const uint4* w32 = reinterpret_cast<const uint4*>(W + (size_t)row * (K >> 1));
     const __nv_bfloat16* sc_row = S + (size_t)row * K32;
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc[16] = {};
 
     for (int blk = lane; blk < K32; blk += 32) {
         const uint4 wv = w32[blk];

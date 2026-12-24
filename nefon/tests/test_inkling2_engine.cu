@@ -317,7 +317,95 @@ int main() {
         check(rb_diff < 5e-2f, "Speculative verify + partial conv/KV rollback matches sequential decode");
     }
 
+    // SlotHostSnapshot capture -> overwrite -> restore parity test (with SWA ring wrap-around > 24 slots)
+    {
+        const int V = engine.vocab_size();
+        std::vector<int32_t> long_prefix(28);
+        for (int i = 0; i < 28; ++i) long_prefix[i] = (i * 7 + 3) % V;
+        std::vector<int32_t> suffix = {4, 19, 27, 8};
+        std::vector<int32_t> full = long_prefix;
+        full.insert(full.end(), suffix.begin(), suffix.end());
+        std::vector<int32_t> noise(15, 2);
+
+        std::vector<float> ref_logits(V), restored_logits(V);
+        engine.reset_cache();
+        engine.forward(full.data(), int(full.size()), ref_logits.data());
+
+        engine.reset_cache();
+        engine.forward(long_prefix.data(), int(long_prefix.size()), nullptr);
+        hf::inkling2::Inkling2Engine::SlotHostSnapshot snap;
+        const bool cap_ok = engine.capture_slot_snapshot(0, long_prefix, false, snap);
+        check(cap_ok && snap.kv_len == 28 && !snap.data.empty(),
+              "capture_slot_snapshot succeeds with wrapped SWA ring");
+
+        // Clobber slot 0 completely with an unrelated short prompt
+        engine.reset_cache();
+        engine.forward(noise.data(), int(noise.size()), nullptr);
+
+        // Restore snapshot and continue with suffix
+        const bool res_ok = engine.restore_slot_snapshot(0, snap);
+        check(res_ok && engine.seq_len() == 28, "restore_slot_snapshot restores seq_len=28");
+        engine.forward(suffix.data(), int(suffix.size()), restored_logits.data());
+
+        float snap_diff = 0.0f;
+        for (int i = 0; i < V; ++i) {
+            snap_diff = std::max(snap_diff, std::fabs(ref_logits[i] - restored_logits[i]));
+        }
+        check(snap_diff < 1e-3f, "SlotHostSnapshot restore + suffix matches uninterrupted forward");
+    }
+
     engine.release();
+
+    // KVarN K4V4 split-prefill parity test: forward(139) vs forward(127) + save_prefix_snapshot(0) + forward(12)
+    // (Specifically exercises small-M Split-KV with 11 <= M <= 15 so d_attn_split_ never overflows into d_kv_logit_bias_.)
+    {
+        hf::inkling2::Inkling2Engine kv_eng;
+        hf::inkling2::Inkling2EngineOptions kv_opts;
+        kv_opts.max_seq_len = 256;
+        kv_opts.max_chunk_tokens = 256;
+        kv_opts.vram_budget_bytes = 256ULL << 20;
+        kv_opts.kvarn_mode = hf::kvarn::KVarNMode::K4V4;
+        kv_eng.init(dir, kv_opts);
+
+        const int V = kv_eng.vocab_size();
+        std::vector<int32_t> p139(139);
+        for (int i = 0; i < 139; ++i) p139[i] = (i * 11 + 5) % V;
+        std::vector<float> logits_full(V), logits_split(V);
+
+        kv_eng.reset_cache();
+        kv_eng.forward(p139.data(), 139, logits_full.data());
+
+        kv_eng.reset_cache();
+        kv_eng.forward(p139.data(), 127, nullptr);
+        kv_eng.save_prefix_snapshot(0);
+        kv_eng.forward(p139.data() + 127, 12, logits_split.data());
+
+        float sp_diff = 0.0f;
+        for (int i = 0; i < V; ++i) {
+            sp_diff = std::max(sp_diff, std::fabs(logits_full[i] - logits_split[i]));
+        }
+        std::printf("[INFO] KVarN split 127+12 vs full 139 max_diff=%.6f\n", sp_diff);
+        check(sp_diff < 5e-2f, "KVarN K4V4 split prefill (127+12) matches single-chunk prefill (139)");
+
+        // Also check next 3 decode tokens parity!
+        int32_t t_a[3], t_b[3];
+        kv_eng.reset_cache();
+        kv_eng.forward(p139.data(), 139, nullptr);
+        int32_t tok = 7;
+        for (int k = 0; k < 3; ++k) { tok = kv_eng.forward_greedy(&tok, 1); t_a[k] = tok; }
+
+        kv_eng.reset_cache();
+        kv_eng.forward(p139.data(), 127, nullptr);
+        kv_eng.save_prefix_snapshot(0);
+        kv_eng.forward(p139.data() + 127, 12, nullptr);
+        tok = 7;
+        for (int k = 0; k < 3; ++k) { tok = kv_eng.forward_greedy(&tok, 1); t_b[k] = tok; }
+        check(t_a[0] == t_b[0] && t_a[1] == t_b[1] && t_a[2] == t_b[2],
+              "KVarN K4V4 decode tokens match after 127+12 split");
+
+        kv_eng.release();
+    }
+
     fs::remove_all(dir);
     return g_fail ? 1 : 0;
 }

@@ -91,6 +91,22 @@ public:
     void save_prefix_snapshot(int slot);
     void restore_prefix_snapshot(int slot);
 
+    // Compact Host-RAM per-slot snapshot for instant LRU prefix switching & multi-slot reuse.
+    // Captures only active SWA window tokens (min(kv_len, sliding_window_size + 1)), active global KV,
+    // optional slot-0 PHOTON kv_logit_bias, and the 4 ShortConv states for `slot`.
+    struct SlotHostSnapshot {
+        std::vector<int32_t> raw_tokens;
+        int kv_len = 0;
+        bool has_photon_bias = false;
+        std::vector<uint8_t> data;
+    };
+    bool capture_slot_snapshot(
+        int slot,
+        const std::vector<int32_t>& raw_tokens,
+        bool has_photon_bias,
+        SlotHostSnapshot& out);
+    bool restore_slot_snapshot(int slot, const SlotHostSnapshot& snap);
+
     // Disk-backed session persistence (--session-resume): saves/restores active KV cache,
     // ShortConv states, kv_logit_bias, prefix snapshots, and token histories atomically.
     struct SessionBlob {
@@ -289,7 +305,7 @@ private:
     __nv_bfloat16* d_rel_log_   = nullptr; // [T, H_q * rel_extent]
     __nv_bfloat16* d_sinks_     = nullptr; // [T, H_q]
     __nv_bfloat16* d_attn_out_  = nullptr; // [T, H_q * D]
-    float* d_attn_split_        = nullptr; // [MAX_VERIFY_K, H_q, attn_max_splits_, 130] Split-KV decode scratch
+    float* d_attn_split_        = nullptr; // [max(MAX_VERIFY_K, 16), H_q, attn_max_splits_, 130] Split-KV scratch
     int attn_max_splits_        = 8;
     int32_t* d_sparse_blocks_   = nullptr; // [H_kv, 128] Quest sparse selected block indices
     bool sparse_global_kv_      = true;    // Quest Min-Max sparse block attention for global INT8 layers

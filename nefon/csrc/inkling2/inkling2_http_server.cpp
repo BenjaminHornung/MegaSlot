@@ -678,6 +678,138 @@ void strip_stop_sequence(std::string& text, const std::string& stop) {
 
 } // namespace
 
+struct Inkling2HttpServer::HostPrefixCache {
+    struct Entry {
+        uint64_t id = 0;
+        uint64_t last_use = 0;
+        bool is_prompt_boundary = false;
+        std::shared_ptr<Inkling2Engine::SlotHostSnapshot> snap;
+    };
+
+    mutable std::mutex mtx;
+    size_t budget_bytes = 0;
+    size_t used_bytes = 0;
+    uint64_t clock = 0;
+    uint64_t next_id = 1;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t evictions = 0;
+    std::vector<Entry> entries;
+
+    explicit HostPrefixCache(size_t budget) : budget_bytes(budget) {}
+
+    std::shared_ptr<const Inkling2Engine::SlotHostSnapshot> find_best_prefix(
+        const std::vector<int32_t>& prompt_ids,
+        int max_kv_len,
+        bool allow_photon,
+        uint64_t* out_id = nullptr)
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (budget_bytes == 0 || prompt_ids.size() <= 64) {
+            ++misses;
+            return nullptr;
+        }
+        Entry* best = nullptr;
+        size_t best_len = 63; // require >= 64 matching raw tokens
+        for (auto& e : entries) {
+            if (!e.snap) continue;
+            const auto& rt = e.snap->raw_tokens;
+            if (rt.size() <= best_len || rt.size() >= prompt_ids.size()) continue;
+            if (e.snap->kv_len <= 0 || e.snap->kv_len > max_kv_len) continue;
+            if (!allow_photon && e.snap->has_photon_bias) continue;
+            if (std::equal(rt.begin(), rt.end(), prompt_ids.begin())) {
+                best = &e;
+                best_len = rt.size();
+            }
+        }
+        if (!best) {
+            ++misses;
+            return nullptr;
+        }
+        best->last_use = ++clock;
+        ++hits;
+        if (out_id) *out_id = best->id;
+        return best->snap;
+    }
+
+    void insert(
+        std::shared_ptr<Inkling2Engine::SlotHostSnapshot> snap,
+        bool is_prompt_boundary,
+        uint64_t protect_id = 0)
+    {
+        if (!snap || snap->data.empty() || snap->raw_tokens.size() < 64) return;
+        std::lock_guard<std::mutex> lk(mtx);
+        const size_t nbytes = snap->data.size();
+        if (budget_bytes == 0 || nbytes > budget_bytes) return;
+
+        // Deduplicate exact matches and supersede older same-kind >=75% prefixes of the same conversation.
+        for (size_t i = entries.size(); i-- > 0;) {
+            auto& e = entries[i];
+            if (!e.snap) {
+                entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+            const auto& rt = e.snap->raw_tokens;
+            if (e.snap->has_photon_bias == snap->has_photon_bias && rt == snap->raw_tokens) {
+                const bool merged_boundary = e.is_prompt_boundary || is_prompt_boundary;
+                used_bytes -= e.snap->data.size();
+                entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(i));
+                is_prompt_boundary = merged_boundary;
+                continue;
+            }
+            if (e.id != protect_id &&
+                e.is_prompt_boundary == is_prompt_boundary &&
+                e.snap->has_photon_bias == snap->has_photon_bias &&
+                rt.size() < snap->raw_tokens.size() &&
+                rt.size() * 4 >= snap->raw_tokens.size() * 3 &&
+                std::equal(rt.begin(), rt.end(), snap->raw_tokens.begin())) {
+                used_bytes -= e.snap->data.size();
+                entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(i));
+            }
+        }
+
+        // Evict LRU entries (with +8 recency bonus for >=16K long threads) until new snapshot fits.
+        while (used_bytes + nbytes > budget_bytes) {
+            size_t victim = entries.size();
+            uint64_t worst_score = UINT64_MAX;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                if (entries[i].id == protect_id) continue;
+                const uint64_t bonus = (entries[i].snap->raw_tokens.size() >= 16384) ? 8ULL : 0ULL;
+                const uint64_t score = entries[i].last_use + bonus;
+                if (score < worst_score) {
+                    worst_score = score;
+                    victim = i;
+                }
+            }
+            if (victim >= entries.size()) return;
+            used_bytes -= entries[victim].snap->data.size();
+            entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(victim));
+            ++evictions;
+        }
+
+        Entry ent;
+        ent.id = next_id++;
+        ent.last_use = ++clock;
+        ent.is_prompt_boundary = is_prompt_boundary;
+        ent.snap = std::move(snap);
+        used_bytes += nbytes;
+        entries.push_back(std::move(ent));
+    }
+
+    nlohmann::json stats_json() const {
+        std::lock_guard<std::mutex> lk(mtx);
+        return {
+            {"enabled", budget_bytes > 0},
+            {"entries", entries.size()},
+            {"used_mib", std::round(used_bytes / 104857.6) / 10.0},
+            {"budget_mib", std::round(budget_bytes / 104857.6) / 10.0},
+            {"hits", hits},
+            {"misses", misses},
+            {"evictions", evictions}
+        };
+    }
+};
+
 Inkling2HttpServer::Inkling2HttpServer(
     Inkling2Engine& engine,
     const Inkling2Tokenizer& tokenizer,
@@ -686,7 +818,8 @@ Inkling2HttpServer::Inkling2HttpServer(
     DFlash2Drafter* dflash2,
     bool is_igpu,
     std::string session_file,
-    bool use_photon)
+    bool use_photon,
+    size_t host_cache_bytes)
     : engine_(engine), tok_(tokenizer), cfg_(cfg), dspark_(dspark), dflash2_(dflash2),
       is_igpu_(is_igpu), use_photon_(use_photon), session_file_(std::move(session_file))
 {
@@ -700,8 +833,24 @@ Inkling2HttpServer::Inkling2HttpServer(
     tok_end_msg_ = one_id("<|end_message|>");
     tok_model_   = one_id("<|message_model|>");
     forced_close_think_ = tok_.encode("<|end_message|><|message_model|><|content_text|>", true);
+    if (const char* env_hc = std::getenv("NEFON_INK2_HOST_CACHE_GIB"); env_hc && env_hc[0]) {
+        const long long gib = std::atoll(env_hc);
+        host_cache_bytes = (gib > 0) ? (static_cast<size_t>(gib) << 30) : 0;
+    }
+    if (host_cache_bytes > 0 && std::getenv("NEFON_NO_PREFIX_CACHE") == nullptr) {
+        host_cache_ = std::make_unique<HostPrefixCache>(host_cache_bytes);
+        std::printf("[Inkling2PrefixCache] Host-RAM LRU prefix cache enabled (budget=%.1f GiB, lazy)\n",
+                    double(host_cache_bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
     if (!session_file_.empty()) {
-        (void)engine_.load_session(session_file_, cached_tokens_, snap_tokens_);
+        if (engine_.load_session(session_file_, cached_tokens_, snap_tokens_)) {
+            cached_kv_len_ = engine_.seq_len();
+            cached_has_photon_ = (cached_tokens_.size() != size_t(cached_kv_len_));
+            for (int s = 0; s < Inkling2Engine::NUM_PREFIX_SNAPS; ++s) {
+                snap_kv_len_[s] = static_cast<int>(snap_tokens_[s].size());
+                snap_has_photon_[s] = false;
+            }
+        }
     }
 }
 
@@ -721,11 +870,13 @@ struct Ink2BatchJob {
     uint64_t rng = 1;
     bool adopted_slot0 = false;
     int32_t adopted_pending_tok = 0;
+    std::vector<int32_t> adopted_kv_history;
 
     std::mutex mtx;
     std::condition_variable cv;
     std::deque<int32_t> token_q;
     double prefill_ms = 0.0;
+    size_t prefix_hit = 0;
     bool done = false;
     std::string error_msg;
     int batch_steps = 0;
@@ -762,6 +913,8 @@ struct Inkling2HttpServer::BatchScheduler {
         int32_t pending_tok = 0;
         int emitted = 0;
         uint64_t rng = 1;
+        std::vector<int32_t> kv_history;
+        bool has_photon_bias = false;
     };
 
     explicit BatchScheduler(Inkling2HttpServer& o) : owner(o) {}
@@ -812,7 +965,7 @@ struct Inkling2HttpServer::BatchScheduler {
 
     void wait_until_idle() {
         std::unique_lock<std::mutex> lk(mtx);
-        idle_cv.wait(lk, [&]() { return stop_flag || (!sched_busy && pending.empty() && adopted_slot0 == nullptr); });
+        idle_cv.wait(lk, [&]() { return stop_flag || (!sched_busy && adopted_slot0 == nullptr); });
     }
 
     void wake() { cv.notify_all(); }
@@ -843,6 +996,14 @@ struct Inkling2HttpServer::BatchScheduler {
 
         auto evict_idx = [&](size_t idx, const std::string& err = {}) {
             auto& a = active[idx];
+            if (err.empty() && owner.host_cache_ && !a.has_photon_bias &&
+                a.kv_history.size() >= 512 &&
+                static_cast<int>(a.kv_history.size()) == owner.engine_.slot_seq_len(a.slot)) {
+                auto snap = std::make_shared<Inkling2Engine::SlotHostSnapshot>();
+                if (owner.engine_.capture_slot_snapshot(a.slot, a.kv_history, false, *snap)) {
+                    owner.host_cache_->insert(std::move(snap), /*is_prompt_boundary=*/false);
+                }
+            }
             finish_job(a.job, err);
             slot_used[static_cast<size_t>(a.slot)] = false;
             active.erase(active.begin() + static_cast<std::ptrdiff_t>(idx));
@@ -868,7 +1029,30 @@ struct Inkling2HttpServer::BatchScheduler {
                 std::atomic<bool>& b;
                 ~BusyClr() { b.store(false, std::memory_order_relaxed); }
             } bclr{owner.busy_};
+            {
+                bool has_adopted = false;
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    has_adopted = (adopted_slot0 != nullptr);
+                }
+                if (!has_adopted && owner.host_cache_ &&
+                    owner.cached_tokens_.size() >= 512 &&
+                    owner.cached_kv_len_ > 0 &&
+                    owner.cached_kv_len_ == owner.engine_.seq_len()) {
+                    auto snap = std::make_shared<Inkling2Engine::SlotHostSnapshot>();
+                    if (owner.engine_.capture_slot_snapshot(0, owner.cached_tokens_, owner.cached_has_photon_, *snap)) {
+                        owner.host_cache_->insert(std::move(snap), /*is_prompt_boundary=*/false);
+                    }
+                }
+            }
             owner.cached_tokens_.clear();
+            owner.cached_kv_len_ = 0;
+            owner.cached_has_photon_ = false;
+            for (int s = 0; s < Inkling2Engine::NUM_PREFIX_SNAPS; ++s) {
+                owner.snap_tokens_[s].clear();
+                owner.snap_kv_len_[s] = 0;
+                owner.snap_has_photon_[s] = false;
+            }
 
             while (true) {
                 // 0. Adopt handed-off live slot 0 if present
@@ -885,6 +1069,8 @@ struct Inkling2HttpServer::BatchScheduler {
                         as.pending_tok = ad->adopted_pending_tok;
                         as.emitted = 0;
                         as.rng = ad->rng;
+                        as.kv_history = std::move(ad->adopted_kv_history);
+                        as.has_photon_bias = false;
                         as.job = std::move(ad);
                         active.push_back(std::move(as));
                     }
@@ -922,10 +1108,29 @@ struct Inkling2HttpServer::BatchScheduler {
                     slot_used[static_cast<size_t>(s)] = true;
                     try {
                         auto tp0 = std::chrono::steady_clock::now();
-                        owner.engine_.reset_slot(s);
-                        owner.engine_.prefill_slot(
-                            s, next_job->prompt_ids.data(),
-                            static_cast<int>(next_job->prompt_ids.size()), single_logits.data());
+                        size_t hit = 0;
+                        std::shared_ptr<const Inkling2Engine::SlotHostSnapshot> best_snap;
+                        if (owner.host_cache_ && std::getenv("NEFON_NO_PREFIX_CACHE") == nullptr) {
+                            best_snap = owner.host_cache_->find_best_prefix(
+                                next_job->prompt_ids, slot_cap, /*allow_photon=*/false);
+                        }
+                        if (best_snap && owner.engine_.restore_slot_snapshot(s, *best_snap)) {
+                            hit = best_snap->raw_tokens.size();
+                            owner.engine_.prefill_slot(
+                                s, next_job->prompt_ids.data() + hit,
+                                static_cast<int>(next_job->prompt_ids.size() - hit), single_logits.data());
+                        } else {
+                            owner.engine_.reset_slot(s);
+                            owner.engine_.prefill_slot(
+                                s, next_job->prompt_ids.data(),
+                                static_cast<int>(next_job->prompt_ids.size()), single_logits.data());
+                        }
+                        if (owner.host_cache_ && next_job->prompt_ids.size() >= 512) {
+                            auto snap = std::make_shared<Inkling2Engine::SlotHostSnapshot>();
+                            if (owner.engine_.capture_slot_snapshot(s, next_job->prompt_ids, false, *snap)) {
+                                owner.host_cache_->insert(std::move(snap), /*is_prompt_boundary=*/true);
+                            }
+                        }
                         uint64_t jrng = next_job->rng;
                         const int32_t first_id = owner.sample_logits(
                             single_logits.data(), V, next_job->temperature, next_job->top_p, next_job->top_k, jrng);
@@ -935,6 +1140,7 @@ struct Inkling2HttpServer::BatchScheduler {
                         {
                             std::lock_guard<std::mutex> jlk(next_job->mtx);
                             next_job->prefill_ms = pms;
+                            next_job->prefix_hit = hit;
                             next_job->token_q.push_back(first_id);
                             if (stop_now) next_job->done = true;
                             next_job->cv.notify_all();
@@ -947,6 +1153,8 @@ struct Inkling2HttpServer::BatchScheduler {
                             as.pending_tok = first_id;
                             as.emitted = 1;
                             as.rng = jrng;
+                            as.kv_history = next_job->prompt_ids;
+                            as.has_photon_bias = false;
                             as.job = std::move(next_job);
                             active.push_back(std::move(as));
                         }
@@ -984,6 +1192,7 @@ struct Inkling2HttpServer::BatchScheduler {
                     std::vector<size_t> to_evict;
                     for (int m = 0; m < B; ++m) {
                         auto& a = active[m];
+                        a.kv_history.push_back(cur_toks[m]);
                         const int32_t tid = nxt_toks[m];
                         a.pending_tok = tid;
                         ++a.emitted;
@@ -1108,7 +1317,9 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
     float* logits_out)
 {
     const bool allow_cache = (std::getenv("NEFON_NO_PREFIX_CACHE") == nullptr);
-    const bool use_photon  = use_photon_ || (std::getenv("NEFON_INK2_PHOTON") != nullptr);
+    const bool batch_waiting = (scheduler_ != nullptr && scheduler_->has_pending() &&
+                                prompt_ids.size() <= static_cast<size_t>(engine_.slot_kv_cap()));
+    const bool use_photon  = (use_photon_ || (std::getenv("NEFON_INK2_PHOTON") != nullptr)) && !batch_waiting;
     size_t photon_thresh = 4096;
     if (const char* th_env = std::getenv("NEFON_INK2_PHOTON_THRESHOLD")) {
         int v = std::atoi(th_env);
@@ -1129,6 +1340,7 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
             const size_t mid_len = raw_mid & ~size_t(3);
             const size_t tail_start = start_idx + mid_len;
             engine_.forward_photon_middle(prompt_ids.data() + start_idx, int(mid_len));
+            cached_has_photon_ = true;
             if (photon_refresh_spans > 0) {
                 std::vector<int32_t> merged_refresh;
                 if (hf::atomic_tool_schema_enabled() && !prompt_text.empty()) {
@@ -1155,29 +1367,44 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
         }
     };
 
+    auto capture_prompt_boundary = [&]() {
+        if (allow_cache && N > 64) {
+            engine_.save_prefix_snapshot(1);
+            snap_tokens_[1] = prompt_ids;
+            snap_kv_len_[1] = engine_.seq_len();
+            snap_has_photon_[1] = cached_has_photon_;
+        }
+        if (allow_cache && host_cache_ && N >= 512) {
+            auto snap = std::make_shared<Inkling2Engine::SlotHostSnapshot>();
+            if (engine_.capture_slot_snapshot(0, prompt_ids, cached_has_photon_, *snap)) {
+                host_cache_->insert(std::move(snap), /*is_prompt_boundary=*/true);
+            }
+        }
+    };
+
     if (allow_cache && N > 1) {
         // 1. Exact multi-turn continuation: prompt_ids strictly extends cached_tokens_
         if (!cached_tokens_.empty() &&
-            cached_tokens_.size() == size_t(engine_.seq_len()) &&
+            cached_kv_len_ > 0 &&
+            cached_kv_len_ == engine_.seq_len() &&
             N > cached_tokens_.size() &&
             std::equal(cached_tokens_.begin(), cached_tokens_.end(), prompt_ids.begin()))
         {
             const size_t hit = cached_tokens_.size();
             run_suffix(hit);
-            if (!use_photon && N > 64) {
-                engine_.save_prefix_snapshot(1);
-                snap_tokens_[1] = prompt_ids;
-            }
+            capture_prompt_boundary();
             return hit;
         }
 
         // 2. Snapshot hit (slot 1 = last prefill, slot 0 = system/tools prefix).
-        // Valid iff global KV [0..snap_len-1] is intact (cached_tokens_ also begins with snap_tokens_[s]).
+        // Valid iff global KV [0..snap_kv_len-1] is intact (cached_tokens_ also begins with snap_tokens_[s]).
         int best_slot = -1;
         size_t best_len = 0;
         for (int s = 0; s < Inkling2Engine::NUM_PREFIX_SNAPS; ++s) {
             const auto& st = snap_tokens_[s];
             if (!st.empty() && st.size() > best_len && N > st.size() &&
+                snap_kv_len_[s] > 0 && cached_kv_len_ >= snap_kv_len_[s] &&
+                cached_kv_len_ == engine_.seq_len() &&
                 cached_tokens_.size() >= st.size() &&
                 std::equal(st.begin(), st.end(), cached_tokens_.begin()) &&
                 std::equal(st.begin(), st.end(), prompt_ids.begin()))
@@ -1188,19 +1415,52 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
         }
         if (best_slot >= 0) {
             engine_.restore_prefix_snapshot(best_slot);
+            cached_has_photon_ = snap_has_photon_[best_slot];
             run_suffix(best_len);
             // Advance slot 1 across multi-turn conversations (even when clients strip thinking
             // between turns), while avoiding clobbering a long session with a short sidecar request.
             const bool is_short_sidecar = (best_slot == 0 && snap_tokens_[1].size() >= 1024 && N * 2 < snap_tokens_[1].size());
-            if (!use_photon && N > 64 && !is_short_sidecar) {
-                engine_.save_prefix_snapshot(1);
-                snap_tokens_[1] = prompt_ids;
+            if (!is_short_sidecar) {
+                capture_prompt_boundary();
             }
             return best_len;
         }
 
-        // 2b. Multi-slot NVMe disk session LRU (4 slots) when switching between workspaces:
-        if (!session_file_.empty()) {
+        // 2a. Host-RAM LRU prefix snapshot cache (instant ~10ms PCIe restore across side-probes & multi-agent threads)
+        if (host_cache_) {
+            uint64_t best_host_id = 0;
+            auto best_host = host_cache_->find_best_prefix(
+                prompt_ids, engine_.max_seq_len(), /*allow_photon=*/true, &best_host_id);
+
+            // Stash outgoing live slot 0 before overwriting VRAM (protecting `best_host_id` from eviction).
+            if (cached_tokens_.size() >= 512 && cached_kv_len_ > 0 && cached_kv_len_ == engine_.seq_len()) {
+                auto out_snap = std::make_shared<Inkling2Engine::SlotHostSnapshot>();
+                if (engine_.capture_slot_snapshot(0, cached_tokens_, cached_has_photon_, *out_snap)) {
+                    host_cache_->insert(std::move(out_snap), /*is_prompt_boundary=*/false, best_host_id);
+                }
+            }
+
+            if (best_host && engine_.restore_slot_snapshot(0, *best_host)) {
+                if (dspark_) dspark_->reset();
+                if (dflash2_) dflash2_->reset();
+                cached_tokens_ = best_host->raw_tokens;
+                cached_kv_len_ = best_host->kv_len;
+                cached_has_photon_ = best_host->has_photon_bias;
+                for (int s = 0; s < Inkling2Engine::NUM_PREFIX_SNAPS; ++s) {
+                    snap_tokens_[s].clear();
+                    snap_kv_len_[s] = 0;
+                    snap_has_photon_[s] = false;
+                }
+                const size_t hit = cached_tokens_.size();
+                run_suffix(hit);
+                capture_prompt_boundary();
+                return hit;
+            }
+        }
+
+        // 2b. Multi-slot NVMe disk session LRU (4 slots) when switching between workspaces
+        // (only needed when Host-RAM LRU prefix cache is disabled; startup/idle/shutdown persistence remains active).
+        if (!host_cache_ && !session_file_.empty()) {
             if (disk_writer_) disk_writer_->flush();
             constexpr int kDiskSlots = 4;
             auto slot_bin = [&](int i) { return session_file_ + ".slot" + std::to_string(i); };
@@ -1215,7 +1475,7 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
             };
 
             // Spill the outgoing live session (>= 1024 tok) before resetting VRAM (async NVMe write!)
-            if (cached_tokens_.size() >= 1024 && cached_tokens_.size() == size_t(engine_.seq_len())) {
+            if (cached_tokens_.size() >= 1024 && cached_kv_len_ > 0 && cached_kv_len_ == engine_.seq_len()) {
                 int target_slot = -1;
                 std::filesystem::file_time_type oldest_ts = std::filesystem::file_time_type::max();
                 for (int i = 0; i < kDiskSlots; ++i) {
@@ -1261,19 +1521,24 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
                 std::vector<int32_t> loaded_toks;
                 std::vector<int32_t> loaded_snaps[Inkling2Engine::NUM_PREFIX_SNAPS];
                 if (engine_.load_session(slot_bin(hit_slot), loaded_toks, loaded_snaps) &&
-                    loaded_toks.size() == size_t(engine_.seq_len()) &&
+                    engine_.seq_len() > 0 &&
                     N > loaded_toks.size() &&
                     std::equal(loaded_toks.begin(), loaded_toks.end(), prompt_ids.begin()))
                 {
                     if (dspark_) dspark_->reset();
                     if (dflash2_) dflash2_->reset();
                     cached_tokens_ = std::move(loaded_toks);
+                    cached_kv_len_ = engine_.seq_len();
+                    cached_has_photon_ = (cached_tokens_.size() != size_t(cached_kv_len_));
                     for (int s = 0; s < Inkling2Engine::NUM_PREFIX_SNAPS; ++s) {
                         snap_tokens_[s] = std::move(loaded_snaps[s]);
+                        snap_kv_len_[s] = static_cast<int>(snap_tokens_[s].size());
+                        snap_has_photon_[s] = false;
                     }
                     const size_t hit = cached_tokens_.size();
                     std::printf("[Inkling2Session] Restored disk slot %d (%zu cached tokens)\n", hit_slot, hit);
                     run_suffix(hit);
+                    capture_prompt_boundary();
                     return hit;
                 }
             }
@@ -1285,7 +1550,13 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
     if (dspark_) dspark_->reset();
     if (dflash2_) dflash2_->reset();
     cached_tokens_.clear();
-    for (int s = 0; s < Inkling2Engine::NUM_PREFIX_SNAPS; ++s) snap_tokens_[s].clear();
+    cached_kv_len_ = 0;
+    cached_has_photon_ = false;
+    for (int s = 0; s < Inkling2Engine::NUM_PREFIX_SNAPS; ++s) {
+        snap_tokens_[s].clear();
+        snap_kv_len_[s] = 0;
+        snap_has_photon_[s] = false;
+    }
 
     size_t sys_toks = 0;
     if (allow_cache) {
@@ -1306,8 +1577,17 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
         if (sys_toks > 0) {
             engine_.save_prefix_snapshot(0);
             snap_tokens_[0].assign(prompt_ids.begin(), prompt_ids.begin() + sys_toks);
+            snap_kv_len_[0] = engine_.seq_len();
+            snap_has_photon_[0] = false;
+            if (host_cache_ && sys_toks >= 512) {
+                auto ssnap = std::make_shared<Inkling2Engine::SlotHostSnapshot>();
+                if (engine_.capture_slot_snapshot(0, snap_tokens_[0], false, *ssnap)) {
+                    host_cache_->insert(std::move(ssnap), /*is_prompt_boundary=*/true);
+                }
+            }
         }
         run_suffix(prefix_len);
+        capture_prompt_boundary();
         return 0;
     }
 
@@ -1315,22 +1595,27 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
         engine_.forward(prompt_ids.data(), int(sys_toks), nullptr);
         engine_.save_prefix_snapshot(0);
         snap_tokens_[0].assign(prompt_ids.begin(), prompt_ids.begin() + sys_toks);
+        snap_kv_len_[0] = engine_.seq_len();
+        snap_has_photon_[0] = false;
+        if (host_cache_ && sys_toks >= 512) {
+            auto ssnap = std::make_shared<Inkling2Engine::SlotHostSnapshot>();
+            if (engine_.capture_slot_snapshot(0, snap_tokens_[0], false, *ssnap)) {
+                host_cache_->insert(std::move(ssnap), /*is_prompt_boundary=*/true);
+            }
+        }
         engine_.forward(prompt_ids.data() + sys_toks, int(N - sys_toks), logits_out);
     } else {
         engine_.forward(prompt_ids.data(), int(N), logits_out);
     }
-    if (allow_cache && N > 64) {
-        engine_.save_prefix_snapshot(1);
-        snap_tokens_[1] = prompt_ids;
-    }
+    capture_prompt_boundary();
     return 0;
 }
 
 void Inkling2HttpServer::update_cached_tokens(const std::vector<int32_t>& history) {
-    const size_t n = std::min(history.size(), size_t(std::max(0, engine_.seq_len())));
-    cached_tokens_.assign(history.begin(), history.begin() + n);
+    cached_tokens_ = history;
+    cached_kv_len_ = std::max(0, engine_.seq_len());
     last_activity_s_.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
-    if (n > 0) session_dirty_.store(true, std::memory_order_relaxed);
+    if (cached_kv_len_ > 0) session_dirty_.store(true, std::memory_order_relaxed);
 }
 
 int32_t Inkling2HttpServer::sample_logits(
@@ -1668,12 +1953,14 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
         {
             std::lock_guard<std::mutex> jlk(job->mtx);
             res.batch_steps = job->batch_steps;
+            res.prefix_hit = job->prefix_hit;
             res.prefill_ms = job->prefill_ms > 0.0
                 ? job->prefill_ms
                 : std::chrono::duration<double, std::milli>(t_prefill - t0).count();
         }
         res.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
         total_prompt_tokens_.fetch_add(prompt_ids.size(), std::memory_order_relaxed);
+        total_prefix_hit_tokens_.fetch_add(res.prefix_hit, std::memory_order_relaxed);
         total_gen_tokens_.fetch_add(res.gen_ids.size(), std::memory_order_relaxed);
         total_prefill_us_.fetch_add(static_cast<uint64_t>(res.prefill_ms * 1000.0), std::memory_order_relaxed);
         if (res.gen_ids.size() > 1) {
@@ -1685,6 +1972,7 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
             rec.id = rid;
             rec.api = is_anthropic ? "anthropic" : "openai";
             rec.in_tokens = prompt_ids.size();
+            rec.prefix_hit = res.prefix_hit;
             rec.out_tokens = res.gen_ids.size();
             rec.prefill_ms = res.prefill_ms;
             rec.decode_ms = res.decode_ms;
@@ -1694,8 +1982,8 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
         }
         const double dec_tps = (res.decode_ms > 0.0 && res.gen_ids.size() > 1)
             ? (1000.0 * double(res.gen_ids.size() - 1) / res.decode_ms) : 0.0;
-        std::printf("[Inkling2 Req #%llu] in=%zu(hit=0) out=%zu%s | prefill=%.1fms | dec=%.2f tok/s | spec=0 bat=%d\n",
-                    static_cast<unsigned long long>(rid), prompt_ids.size(), res.gen_ids.size(),
+        std::printf("[Inkling2 Req #%llu] in=%zu(hit=%zu) out=%zu%s | prefill=%.1fms | dec=%.2f tok/s | spec=0 bat=%d\n",
+                    static_cast<unsigned long long>(rid), prompt_ids.size(), res.prefix_hit, res.gen_ids.size(),
                     res.aborted ? "(aborted)" : "", res.prefill_ms, dec_tps, res.batch_steps);
         std::fflush(stdout);
         return res;
@@ -1833,12 +2121,15 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
 
         // Dynamic mid-flight handoff: if another concurrent request arrived while we hold slot 0,
         // seamlessly hand off live slot 0 to BatchScheduler so all active requests batch together!
-        if (can_batch && scheduler_->has_pending() &&
+        if (can_batch && !cached_has_photon_ && scheduler_->has_pending() &&
             exclusive_waiters_.load(std::memory_order_acquire) == 0 &&
             engine_.seq_len() + (max_tokens - int(res.gen_ids.size())) + 8 <= engine_.slot_kv_cap()) {
             auto job = std::make_shared<Ink2BatchJob>();
             job->adopted_slot0       = true;
             job->adopted_pending_tok = pending_tok;
+            if (!history.empty()) {
+                job->adopted_kv_history.assign(history.begin(), history.end() - 1);
+            }
             job->temperature         = params.temperature;
             job->top_p               = params.top_p;
             job->top_k               = params.top_k;
@@ -2264,9 +2555,8 @@ void Inkling2HttpServer::run() {
                 {"seq_len", engine_.seq_len()},
                 {"max_context", engine_.max_seq_len()}
             }},
-            {"prefix_ring", {
-                {"enabled", false}
-            }},
+            {"prefix_ring", host_cache_ ? host_cache_->stats_json() : nlohmann::json{{"enabled", false}}},
+            {"host_prefix_cache", host_cache_ ? host_cache_->stats_json() : nlohmann::json{{"enabled", false}}},
             {"totals", {
                 {"requests", reqs},
                 {"completed", reqs},

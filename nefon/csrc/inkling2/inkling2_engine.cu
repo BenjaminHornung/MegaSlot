@@ -267,7 +267,8 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
             if (v >= 1 && v <= 32) attn_max_splits_ = v;
         }
     }
-    d_attn_split_    = arena_.alloc_typed<float>((size_t)MAX_VERIFY_K * H_q * attn_max_splits_ * 130, "attn_split");
+    const int attn_split_max_m = std::max(MAX_VERIFY_K, 16);
+    d_attn_split_    = arena_.alloc_typed<float>((size_t)attn_split_max_m * H_q * attn_max_splits_ * 130, "attn_split");
     d_sparse_blocks_ = arena_.alloc_typed<int32_t>((size_t)H_kv * 128, "sparse_blocks");
     d_kv_logit_bias_ = arena_.alloc_typed<float>((size_t)opts_.max_seq_len, "kv_logit_bias");
     d_gate_out_  = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H_q * D, "gate_out");
@@ -485,6 +486,254 @@ void Inkling2Engine::restore_prefix_snapshot(int slot) {
             d_kv_logit_bias_ + cur_pos_, 0,
             (size_t)(opts_.max_seq_len - cur_pos_) * sizeof(float), stream_));
     }
+}
+
+namespace {
+struct Ink2SlotSnapHeader {
+    char magic[8];
+    uint32_t version;
+    int32_t kv_len;
+    uint32_t num_logical;
+    uint32_t kv_mode;
+    uint32_t has_photon_bias;
+    uint32_t swa_live_max;
+};
+} // namespace
+
+bool Inkling2Engine::capture_slot_snapshot(
+    int slot,
+    const std::vector<int32_t>& raw_tokens,
+    bool has_photon_bias,
+    SlotHostSnapshot& out)
+{
+    if (slot < 0 || slot >= max_batch_slots_) return false;
+    const int kv_len = (slot == 0) ? cur_pos_ : slot_pos_[slot];
+    if (kv_len <= 0) return false;
+    if (has_photon_bias && slot != 0) return false;
+
+    const auto& cfg = weights_.cfg;
+    const int H = cfg.hidden_size;
+    const int H_kv = cfg.num_key_value_heads;
+    const int D = cfg.head_dim;
+    const uint32_t kv_mode = (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2u
+                           : (opts_.kvarn_mode == kvarn::KVarNMode::K4V4) ? 3u
+                           : (opts_.int8_global_kv ? 1u : 0u);
+    if (kv_mode == 0u && slot != 0) return false;
+
+    const size_t kv_conv_elems = (size_t)H_kv * D * 3;
+    const size_t h_conv_elems  = (size_t)H * 3;
+    const size_t kv_conv_bytes = kv_conv_elems * sizeof(float);
+    const size_t h_conv_bytes  = h_conv_elems * sizeof(float);
+    const size_t swa_tok_bytes = (size_t)H_kv * D * sizeof(__nv_bfloat16);
+    const int swa_live_max = cfg.sliding_window_size + 1;
+
+    Ink2SlotSnapHeader hdr{};
+    std::memcpy(hdr.magic, "INK2SLOT", 8);
+    hdr.version = 1;
+    hdr.kv_len = kv_len;
+    hdr.num_logical = uint32_t(logical_states_.size());
+    hdr.kv_mode = kv_mode;
+    hdr.has_photon_bias = has_photon_bias ? 1u : 0u;
+    hdr.swa_live_max = uint32_t(swa_live_max);
+
+    size_t total_bytes = sizeof(hdr) + (has_photon_bias ? size_t(kv_len) * sizeof(float) : 0ULL);
+    for (const auto& st : logical_states_) {
+        if (!st.is_global) {
+            const int swa_live = std::min(kv_len, std::min(st.cache_slots, swa_live_max));
+            total_bytes += 2ULL * size_t(swa_live) * swa_tok_bytes;
+        } else if (st.use_kvarn_kv) {
+            const int num_tiles = kv_len >> 7;
+            const size_t tile_bytes = (size_t)num_tiles * H_kv * st.kvarn_tile_bytes;
+            const size_t buf128_bytes = (size_t)kvarn::KVARN_GROUP * H_kv * D * sizeof(__nv_bfloat16);
+            total_bytes += tile_bytes + 6ULL * buf128_bytes;
+        } else if (st.use_int8_kv) {
+            const size_t kv_elems = (size_t)kv_len * H_kv * D;
+            const size_t sc_bytes = (size_t)kv_len * H_kv * 4 * sizeof(__nv_bfloat16);
+            total_bytes += 2ULL * kv_elems + 2ULL * sc_bytes;
+        } else {
+            total_bytes += 2ULL * (size_t)kv_len * H_kv * D * sizeof(__nv_bfloat16);
+        }
+        total_bytes += 2ULL * kv_conv_bytes + 2ULL * h_conv_bytes;
+    }
+
+    out.data.resize(total_bytes);
+    out.raw_tokens = raw_tokens;
+    out.kv_len = kv_len;
+    out.has_photon_bias = has_photon_bias;
+
+    size_t off = 0;
+    std::memcpy(out.data.data(), &hdr, sizeof(hdr));
+    off += sizeof(hdr);
+
+    auto copy_d2h = [&](const void* d_ptr, size_t n) {
+        if (n == 0) return;
+        HF_CUDA_CHECK(cudaMemcpyAsync(out.data.data() + off, d_ptr, n, cudaMemcpyDeviceToHost, stream_));
+        off += n;
+    };
+
+    if (has_photon_bias) {
+        copy_d2h(d_kv_logit_bias_, size_t(kv_len) * sizeof(float));
+    }
+
+    const size_t glob_tok_off = (size_t)slot * slot_kv_cap_;
+    for (const auto& st : logical_states_) {
+        if (!st.is_global) {
+            const int swa_live = std::min(kv_len, std::min(st.cache_slots, swa_live_max));
+            const int start_tok = kv_len - swa_live;
+            const int r0 = start_tok % st.cache_slots;
+            const int n1 = std::min(swa_live, st.cache_slots - r0);
+            const int n2 = swa_live - n1;
+            const size_t swa_slot_off = (size_t)slot * st.cache_slots * H_kv * D;
+            const __nv_bfloat16* k_base = st.k_cache + swa_slot_off;
+            const __nv_bfloat16* v_base = st.v_cache + swa_slot_off;
+            copy_d2h(k_base + (size_t)r0 * H_kv * D, (size_t)n1 * swa_tok_bytes);
+            if (n2 > 0) copy_d2h(k_base, (size_t)n2 * swa_tok_bytes);
+            copy_d2h(v_base + (size_t)r0 * H_kv * D, (size_t)n1 * swa_tok_bytes);
+            if (n2 > 0) copy_d2h(v_base, (size_t)n2 * swa_tok_bytes);
+        } else if (st.use_kvarn_kv) {
+            const size_t slot_tiles = (max_batch_slots_ > 1) ? size_t(slot_kv_cap_ >> 7) : size_t(st.kvarn_num_tiles);
+            const int num_tiles = kv_len >> 7;
+            const size_t tile_bytes = (size_t)num_tiles * H_kv * st.kvarn_tile_bytes;
+            const size_t buf128_elems = (size_t)kvarn::KVARN_GROUP * H_kv * D;
+            const size_t buf128_bytes = buf128_elems * sizeof(__nv_bfloat16);
+            const size_t buf256_bytes = 2ULL * buf128_bytes;
+            copy_d2h(st.kvarn_tiles  + (size_t)slot * slot_tiles * H_kv * st.kvarn_tile_bytes, tile_bytes);
+            copy_d2h(st.k_kvarn_sink + (size_t)slot * buf128_elems, buf128_bytes);
+            copy_d2h(st.v_kvarn_sink + (size_t)slot * buf128_elems, buf128_bytes);
+            copy_d2h(st.k_kvarn_tail + (size_t)slot * (2ULL * buf128_elems), buf256_bytes);
+            copy_d2h(st.v_kvarn_tail + (size_t)slot * (2ULL * buf128_elems), buf256_bytes);
+        } else if (st.use_int8_kv) {
+            const size_t kv_elems = (size_t)kv_len * H_kv * D;
+            const size_t sc_bytes = (size_t)kv_len * H_kv * 4 * sizeof(__nv_bfloat16);
+            copy_d2h(st.k_cache_i8 + glob_tok_off * H_kv * D, kv_elems);
+            copy_d2h(st.v_cache_i8 + glob_tok_off * H_kv * D, kv_elems);
+            copy_d2h(st.k_scale    + glob_tok_off * H_kv * 4, sc_bytes);
+            copy_d2h(st.v_scale    + glob_tok_off * H_kv * 4, sc_bytes);
+        } else {
+            const size_t bytes = (size_t)kv_len * H_kv * D * sizeof(__nv_bfloat16);
+            copy_d2h(st.k_cache, bytes);
+            copy_d2h(st.v_cache, bytes);
+        }
+        copy_d2h(st.k_conv_state    + (size_t)slot * kv_conv_elems, kv_conv_bytes);
+        copy_d2h(st.v_conv_state    + (size_t)slot * kv_conv_elems, kv_conv_bytes);
+        copy_d2h(st.attn_conv_state + (size_t)slot * h_conv_elems,  h_conv_bytes);
+        copy_d2h(st.mlp_conv_state  + (size_t)slot * h_conv_elems,  h_conv_bytes);
+    }
+
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    return (off == total_bytes);
+}
+
+bool Inkling2Engine::restore_slot_snapshot(int slot, const SlotHostSnapshot& snap) {
+    if (slot < 0 || slot >= max_batch_slots_) return false;
+    if (snap.data.size() < sizeof(Ink2SlotSnapHeader)) return false;
+
+    Ink2SlotSnapHeader hdr{};
+    std::memcpy(&hdr, snap.data.data(), sizeof(hdr));
+    if (std::memcmp(hdr.magic, "INK2SLOT", 8) != 0 || hdr.version != 1) return false;
+    const int cap = (slot == 0) ? opts_.max_seq_len : slot_kv_cap_;
+    if (hdr.kv_len <= 0 || hdr.kv_len > cap) return false;
+    if (hdr.num_logical != logical_states_.size()) return false;
+    const uint32_t expected_kv_mode = (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2u
+                                    : (opts_.kvarn_mode == kvarn::KVarNMode::K4V4) ? 3u
+                                    : (opts_.int8_global_kv ? 1u : 0u);
+    if (hdr.kv_mode != expected_kv_mode) return false;
+    if (hdr.kv_mode == 0u && slot != 0) return false;
+    const bool has_photon = (hdr.has_photon_bias != 0u);
+    if (has_photon && slot != 0) return false;
+
+    const auto& cfg = weights_.cfg;
+    const int H = cfg.hidden_size;
+    const int H_kv = cfg.num_key_value_heads;
+    const int D = cfg.head_dim;
+    const int kv_len = hdr.kv_len;
+    const int swa_live_max = int(hdr.swa_live_max);
+    const size_t kv_conv_elems = (size_t)H_kv * D * 3;
+    const size_t h_conv_elems  = (size_t)H * 3;
+    const size_t kv_conv_bytes = kv_conv_elems * sizeof(float);
+    const size_t h_conv_bytes  = h_conv_elems * sizeof(float);
+    const size_t swa_tok_bytes = (size_t)H_kv * D * sizeof(__nv_bfloat16);
+
+    size_t off = sizeof(hdr);
+    auto copy_h2d = [&](void* d_ptr, size_t n) -> bool {
+        if (n == 0) return true;
+        if (off + n > snap.data.size()) return false;
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_ptr, snap.data.data() + off, n, cudaMemcpyHostToDevice, stream_));
+        off += n;
+        return true;
+    };
+
+    if (slot == 0) {
+        if (has_photon) {
+            if (!copy_h2d(d_kv_logit_bias_, size_t(kv_len) * sizeof(float))) return false;
+            if (kv_len < opts_.max_seq_len) {
+                HF_CUDA_CHECK(cudaMemsetAsync(
+                    d_kv_logit_bias_ + kv_len, 0,
+                    size_t(opts_.max_seq_len - kv_len) * sizeof(float), stream_));
+            }
+        } else {
+            HF_CUDA_CHECK(cudaMemsetAsync(
+                d_kv_logit_bias_, 0, size_t(opts_.max_seq_len) * sizeof(float), stream_));
+        }
+    }
+
+    const size_t glob_tok_off = (size_t)slot * slot_kv_cap_;
+    for (auto& st : logical_states_) {
+        if (!st.is_global) {
+            const int swa_live = std::min(kv_len, std::min(st.cache_slots, swa_live_max));
+            const int start_tok = kv_len - swa_live;
+            const int r0 = start_tok % st.cache_slots;
+            const int n1 = std::min(swa_live, st.cache_slots - r0);
+            const int n2 = swa_live - n1;
+            const size_t swa_slot_off = (size_t)slot * st.cache_slots * H_kv * D;
+            __nv_bfloat16* k_base = st.k_cache + swa_slot_off;
+            __nv_bfloat16* v_base = st.v_cache + swa_slot_off;
+            if (!copy_h2d(k_base + (size_t)r0 * H_kv * D, (size_t)n1 * swa_tok_bytes)) return false;
+            if (n2 > 0 && !copy_h2d(k_base, (size_t)n2 * swa_tok_bytes)) return false;
+            if (!copy_h2d(v_base + (size_t)r0 * H_kv * D, (size_t)n1 * swa_tok_bytes)) return false;
+            if (n2 > 0 && !copy_h2d(v_base, (size_t)n2 * swa_tok_bytes)) return false;
+        } else if (st.use_kvarn_kv) {
+            const size_t slot_tiles = (max_batch_slots_ > 1) ? size_t(slot_kv_cap_ >> 7) : size_t(st.kvarn_num_tiles);
+            const int num_tiles = kv_len >> 7;
+            const size_t tile_bytes = (size_t)num_tiles * H_kv * st.kvarn_tile_bytes;
+            const size_t buf128_elems = (size_t)kvarn::KVARN_GROUP * H_kv * D;
+            const size_t buf128_bytes = buf128_elems * sizeof(__nv_bfloat16);
+            const size_t buf256_bytes = 2ULL * buf128_bytes;
+            if (!copy_h2d(st.kvarn_tiles  + (size_t)slot * slot_tiles * H_kv * st.kvarn_tile_bytes, tile_bytes)) return false;
+            if (!copy_h2d(st.k_kvarn_sink + (size_t)slot * buf128_elems, buf128_bytes)) return false;
+            if (!copy_h2d(st.v_kvarn_sink + (size_t)slot * buf128_elems, buf128_bytes)) return false;
+            if (!copy_h2d(st.k_kvarn_tail + (size_t)slot * (2ULL * buf128_elems), buf256_bytes)) return false;
+            if (!copy_h2d(st.v_kvarn_tail + (size_t)slot * (2ULL * buf128_elems), buf256_bytes)) return false;
+        } else if (st.use_int8_kv) {
+            const size_t kv_elems = (size_t)kv_len * H_kv * D;
+            const size_t sc_bytes = (size_t)kv_len * H_kv * 4 * sizeof(__nv_bfloat16);
+            int8_t* k_i8 = st.k_cache_i8 + glob_tok_off * H_kv * D;
+            int8_t* v_i8 = st.v_cache_i8 + glob_tok_off * H_kv * D;
+            __nv_bfloat16* k_sc = st.k_scale + glob_tok_off * H_kv * 4;
+            __nv_bfloat16* v_sc = st.v_scale + glob_tok_off * H_kv * 4;
+            if (!copy_h2d(k_i8, kv_elems) || !copy_h2d(v_i8, kv_elems) ||
+                !copy_h2d(k_sc, sc_bytes) || !copy_h2d(v_sc, sc_bytes)) return false;
+            if (st.k_blk_min && st.k_blk_max && kv_len > 0) {
+                const size_t blk_off = (glob_tok_off / 64) * H_kv * D;
+                launch_kv_update_k_minmax_int8(
+                    k_i8, k_sc, st.k_blk_min + blk_off, st.k_blk_max + blk_off,
+                    kv_len, 0, H_kv, (slot == 0) ? st.cache_slots : slot_kv_cap_, stream_);
+            }
+        } else {
+            const size_t bytes = (size_t)kv_len * H_kv * D * sizeof(__nv_bfloat16);
+            if (!copy_h2d(st.k_cache, bytes) || !copy_h2d(st.v_cache, bytes)) return false;
+        }
+        if (!copy_h2d(st.k_conv_state    + (size_t)slot * kv_conv_elems, kv_conv_bytes) ||
+            !copy_h2d(st.v_conv_state    + (size_t)slot * kv_conv_elems, kv_conv_bytes) ||
+            !copy_h2d(st.attn_conv_state + (size_t)slot * h_conv_elems,  h_conv_bytes) ||
+            !copy_h2d(st.mlp_conv_state  + (size_t)slot * h_conv_elems,  h_conv_bytes)) return false;
+    }
+
+    if (off != snap.data.size()) return false;
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    slot_pos_[slot] = kv_len;
+    if (slot == 0) cur_pos_ = kv_len;
+    return true;
 }
 
 namespace {
@@ -1313,12 +1562,13 @@ void Inkling2Engine::run_layer(
     const float* slot_bias_ptr = (lw.is_global && !batch_decode && d_kv_logit_bias_)
         ? (d_kv_logit_bias_ + ((max_batch_slots_ > 1) ? ((size_t)active_prefill_slot_ * (size_t)slot_kv_cap_) : 0ULL))
         : nullptr;
+    float* eff_attn_split = (num_tokens <= std::max(MAX_VERIFY_K, 16)) ? d_attn_split_ : nullptr;
     if (st.use_kvarn_kv) {
         launch_inkling2_attention_kvarn(
             d_q_, st.k_kvarn_sink, st.v_kvarn_sink, st.k_kvarn_tail, st.v_kvarn_tail, st.kvarn_tiles,
             d_rel_log_, d_sinks_, d_attn_out_,
             num_tokens, start_pos, H_q, H_kv, cfg.rel_extent, st.cache_slots,
-            opts_.kvarn_mode, stream_, d_pos, d_attn_split_,
+            opts_.kvarn_mode, stream_, d_pos, eff_attn_split,
             slot_bias_ptr, attn_max_splits_,
             (lw.is_global && !batch_decode && sparse_global_kv_) ? d_sparse_blocks_ : nullptr,
             bslots, bpos, slot_kv_cap_);
@@ -1326,7 +1576,7 @@ void Inkling2Engine::run_layer(
         launch_inkling2_attention_int8kv(
             d_q_, st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale, d_rel_log_, d_sinks_, d_attn_out_,
             num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
-            lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos, d_attn_split_,
+            lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos, eff_attn_split,
             slot_bias_ptr,
             lw.is_global ? st.k_blk_min : nullptr,
             lw.is_global ? st.k_blk_max : nullptr,
@@ -1336,7 +1586,7 @@ void Inkling2Engine::run_layer(
         launch_inkling2_attention_bf16(
             d_q_, st.k_cache, st.v_cache, d_rel_log_, d_sinks_, d_attn_out_,
             num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
-            lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos, d_attn_split_,
+            lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos, eff_attn_split,
             slot_bias_ptr, attn_max_splits_, bb_spec,
             bslots, bpos, slot_kv_cap_);
     }
@@ -2192,6 +2442,7 @@ void Inkling2Engine::forward_photon_middle(const int32_t* h_tokens, int num_toke
         }
 
         cur_pos_ += M_c;
+        slot_pos_[0] = cur_pos_;
         offset += chunk;
     }
 }
