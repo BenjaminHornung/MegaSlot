@@ -1514,6 +1514,116 @@ int main() {
         cudaFree(dy_gt); cudaFree(dy_ut); cudaFree(dy_fused); cudaFree(dg_ref); cudaFree(du_ref);
     }
 
+    // 13. Parity test: IQ_T32 M<=16 register-dequant linear_q8_in + mixed-type gate_up_silu_q8_in
+    //     (IQ3_XXS + IQ3_S, and IQ2_S + Q2_K exercising HAS_HALF_SCALE + HAS_MIN).
+    {
+        auto test_mixed_gu = [&](uint32_t T_g, uint32_t T_u, const char* label) -> bool {
+            const int M = 16, K = 512, N = 256;
+            const size_t rbg = ggml_q::row_bytes(T_g, K);
+            const size_t rbu = ggml_q::row_bytes(T_u, K);
+            auto make_w = [&](uint32_t T, size_t rb, uint32_t seed) {
+                std::vector<uint8_t> raw(size_t(N) * rb);
+                std::mt19937 rng(seed);
+                for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<uint8_t>(rng() & 0xFFu);
+                const __half sc = __float2half(0.015f);
+                uint16_t sch = 0;
+                std::memcpy(&sch, &sc, 2);
+                const size_t sbb = rb / size_t(K >> 8);
+                for (int r = 0; r < N; ++r) {
+                    for (int sb = 0; sb < (K >> 8); ++sb) {
+                        uint8_t* bp = raw.data() + size_t(r) * rb + size_t(sb) * sbb;
+                        if (T == uint32_t(GgmlType::Q2_K)) {
+                            bp[80] = uint8_t(sch & 0xFFu); bp[81] = uint8_t(sch >> 8);
+                            bp[82] = uint8_t(sch & 0xFFu); bp[83] = uint8_t(sch >> 8);
+                        } else if (T == uint32_t(GgmlType::Q3_K)) {
+                            bp[108] = uint8_t(sch & 0xFFu); bp[109] = uint8_t(sch >> 8);
+                        } else {
+                            bp[0] = uint8_t(sch & 0xFFu); bp[1] = uint8_t(sch >> 8);
+                        }
+                    }
+                }
+                std::vector<uint8_t> t32(raw.size());
+                ggml_q::repack_iq_to_t32_cpu(T, raw.data(), t32.data(), N, K);
+                return t32;
+            };
+            auto wg = make_w(T_g, rbg, 1401), wu = make_w(T_u, rbu, 1402);
+            std::vector<int8_t> hxi(size_t(M) * K);
+            std::vector<float> hxs(size_t(M) * (K >> 5));
+            std::mt19937 rng(1403);
+            for (auto& v : hxi) v = static_cast<int8_t>((int(rng() % 201) - 100));
+            for (auto& v : hxs) v = 0.01f * float(1 + (rng() % 9));
+
+            void *dwg = nullptr, *dwu = nullptr;
+            int8_t *dxi = nullptr, *dyi = nullptr;
+            float *dxs = nullptr, *dys = nullptr, *dg_ref = nullptr, *du_ref = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dwg, wg.size()));
+            HF_CUDA_CHECK(cudaMalloc(&dwu, wu.size()));
+            HF_CUDA_CHECK(cudaMalloc(&dxi, hxi.size()));
+            HF_CUDA_CHECK(cudaMalloc(&dxs, hxs.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dyi, size_t(M) * N));
+            HF_CUDA_CHECK(cudaMalloc(&dys, size_t(M) * (N >> 5) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dg_ref, size_t(M) * N * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&du_ref, size_t(M) * N * sizeof(float)));
+            HF_CUDA_CHECK(cudaMemcpy(dwg, wg.data(), wg.size(), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dwu, wu.data(), wu.size(), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dxi, hxi.data(), hxi.size(), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dxs, hxs.data(), hxs.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            const bool ok_f = ggml_q::launch_ggml_iq_t32_gate_up_silu_q8_in(
+                T_g, dwg, T_u, dwu, dxi, dxs, dyi, dys, M, N, K, stream);
+            if (ok_f) {
+                ggml_q::launch_ggml_iq_t32_linear_q8_in(T_g, dwg, dxi, dxs, dg_ref, M, N, K, stream);
+                ggml_q::launch_ggml_iq_t32_linear_q8_in(T_u, dwu, dxi, dxs, du_ref, M, N, K, stream);
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<int8_t> hyi(size_t(M) * N);
+                std::vector<float> hys(size_t(M) * (N >> 5)), hgr(size_t(M) * N), hur(size_t(M) * N);
+                HF_CUDA_CHECK(cudaMemcpy(hyi.data(), dyi, hyi.size(), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(hys.data(), dys, hys.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(hgr.data(), dg_ref, hgr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(hur.data(), du_ref, hur.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                int max_i8 = 0;
+                for (int m = 0; m < M; ++m) {
+                    for (int g = 0; g < (N >> 5); ++g) {
+                        float ref_v[32];
+                        float amax = 0.0f;
+                        for (int j = 0; j < 32; ++j) {
+                            const float gv = hgr[size_t(m) * N + g * 32 + j];
+                            const float uv = hur[size_t(m) * N + g * 32 + j];
+                            ref_v[j] = (gv / (1.0f + std::exp(-gv))) * uv;
+                            amax = std::max(amax, std::fabs(ref_v[j]));
+                        }
+                        const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                        const float sc_got = hys[size_t(m) * (N >> 5) + g];
+                        for (int j = 0; j < 32; ++j) {
+                            const int qi_ref = int(std::nearbyint(ref_v[j] * inv_s));
+                            const int qi_got = int(hyi[size_t(m) * N + g * 32 + j]);
+                            max_i8 = std::max(max_i8, std::abs(qi_got - qi_ref));
+                            const float vf = float(qi_got) * sc_got;
+                            dot += double(vf) * double(ref_v[j]);
+                            na += double(vf) * double(vf);
+                            nb += double(ref_v[j]) * double(ref_v[j]);
+                        }
+                    }
+                }
+                const double cos_v = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+                std::printf("[test_muse_glimmer] IQ_T32 W8 mixed GU (%s, M=16): max_i8=%d cos=%.6f\n", label, max_i8, cos_v);
+                if (cos_v < 0.9999 || max_i8 > 1) {
+                    std::fprintf(stderr, "FAIL: IQ_T32 W8 mixed GU (%s) mismatch\n", label);
+                    return false;
+                }
+            }
+            cudaFree(dwg); cudaFree(dwu); cudaFree(dxi); cudaFree(dxs);
+            cudaFree(dyi); cudaFree(dys); cudaFree(dg_ref); cudaFree(du_ref);
+            return true;
+        };
+        if (!test_mixed_gu(uint32_t(GgmlType::IQ3_XXS), uint32_t(GgmlType::IQ3_S), "IQ3_XXS+IQ3_S")) return 1;
+        if (!test_mixed_gu(uint32_t(GgmlType::IQ2_S), uint32_t(GgmlType::Q2_K), "IQ2_S+Q2_K")) return 1;
+        if (!test_mixed_gu(uint32_t(GgmlType::Q2_K), uint32_t(GgmlType::Q2_K), "Q2_K+Q2_K")) return 1;
+        if (!test_mixed_gu(uint32_t(GgmlType::IQ2_XXS), uint32_t(GgmlType::IQ2_S), "IQ2_XXS+IQ2_S")) return 1;
+        if (!test_mixed_gu(uint32_t(GgmlType::IQ1_M), uint32_t(GgmlType::Q3_K), "IQ1_M+Q3_K")) return 1;
+    }
+
     cudaStreamDestroy(stream);
     std::printf("[test_muse_glimmer] ALL PASSED\n");
     return 0;

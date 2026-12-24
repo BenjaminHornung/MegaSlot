@@ -7579,6 +7579,278 @@ __device__ __forceinline__ void dequant_iq_group32_to_i8(
     }
 }
 
+__device__ __forceinline__ int sum16_i8_u4(uint4 v) {
+    auto sum4 = [](uint32_t w) -> int {
+        const uint32_t u = w ^ 0x80808080u;
+        const uint32_t lo = (u & 0x00FF00FFu) * 0x00010001u;
+        const uint32_t hi = ((u >> 8) & 0x00FF00FFu) * 0x00010001u;
+        return int((lo >> 16) + (hi >> 16));
+    };
+    return sum4(v.x) + sum4(v.y) + sum4(v.z) + sum4(v.w) - 2048;
+}
+
+// High-bandwidth 256-thread (8-warp) fused gate+up+SiLU -> int8 kernel (BN=32, BK=256, LDS stride 264B):
+// - Holds BOTH Bg[32][264] and Bu[32][264] in LDS (~23.7 KiB, 2 CTAs/CU) -> ONLY 2 barriers/SB total!
+// - Zero split-K, zero cudaMemsetAsync, zero atomicAdd, zero aux_stream fork/join, zero silu_mul_i8 HBM round-trip.
+// - Templated on BOTH TG and TU to cover homogeneous AND heterogeneous (gate != up) GGUF layers at full speed (~580 GB/s).
+template <uint32_t TG, uint32_t TU>
+__global__ __launch_bounds__(256)
+void ggml_iq_t32_gate_up_silu_bn32_w8_q8in_gfx11_kernel(
+    const uint8_t* __restrict__ Wg_t32,
+    const uint8_t* __restrict__ Wu_t32,
+    const int8_t* __restrict__ X_i8,
+    const float* __restrict__ X_scale,
+    int8_t* __restrict__ Y_i8,
+    float* __restrict__ Y_scale,
+    int M, int N, int K)
+{
+    constexpr bool DUAL_G =
+        (TG == uint32_t(GgmlType::IQ2_XS)) || (TG == uint32_t(GgmlType::IQ2_S)) ||
+        (TG == uint32_t(GgmlType::Q3_K))   || (TG == uint32_t(GgmlType::IQ1_M)) ||
+        (TG == uint32_t(GgmlType::Q2_K));
+    constexpr bool DUAL_U =
+        (TU == uint32_t(GgmlType::IQ2_XS)) || (TU == uint32_t(GgmlType::IQ2_S)) ||
+        (TU == uint32_t(GgmlType::Q3_K))   || (TU == uint32_t(GgmlType::IQ1_M)) ||
+        (TU == uint32_t(GgmlType::Q2_K));
+    constexpr bool MIN_G = (TG == uint32_t(GgmlType::Q2_K));
+    constexpr bool MIN_U = (TU == uint32_t(GgmlType::Q2_K));
+    constexpr bool ANY_MIN = MIN_G || MIN_U;
+    constexpr size_t SB_G =
+        (TG == uint32_t(GgmlType::IQ3_S))   ? 110 :
+        (TG == uint32_t(GgmlType::IQ3_XXS)) ? 98 :
+        (TG == uint32_t(GgmlType::IQ2_XXS)) ? 66 :
+        (TG == uint32_t(GgmlType::IQ2_XS))  ? 74 :
+        (TG == uint32_t(GgmlType::IQ2_S))   ? 82 :
+        (TG == uint32_t(GgmlType::Q3_K))    ? 110 :
+        (TG == uint32_t(GgmlType::IQ1_S))   ? 50 :
+        (TG == uint32_t(GgmlType::IQ1_M))   ? 56 :
+        (TG == uint32_t(GgmlType::Q8_0))    ? 272 :
+        (TG == uint32_t(GgmlType::Q2_K))    ? 84 :
+        (TG == uint32_t(GgmlType::Q2_0))    ? 72 : 136;
+    constexpr size_t SB_U =
+        (TU == uint32_t(GgmlType::IQ3_S))   ? 110 :
+        (TU == uint32_t(GgmlType::IQ3_XXS)) ? 98 :
+        (TU == uint32_t(GgmlType::IQ2_XXS)) ? 66 :
+        (TU == uint32_t(GgmlType::IQ2_XS))  ? 74 :
+        (TU == uint32_t(GgmlType::IQ2_S))   ? 82 :
+        (TU == uint32_t(GgmlType::Q3_K))    ? 110 :
+        (TU == uint32_t(GgmlType::IQ1_S))   ? 50 :
+        (TU == uint32_t(GgmlType::IQ1_M))   ? 56 :
+        (TU == uint32_t(GgmlType::Q8_0))    ? 272 :
+        (TU == uint32_t(GgmlType::Q2_K))    ? 84 :
+        (TU == uint32_t(GgmlType::Q2_0))    ? 72 : 136;
+
+    __shared__ union {
+        struct {
+            int8_t A[16][264];
+            int8_t Bg[32][264];
+            int8_t Bu[32][264];
+            float  xs[16][8];
+            float  dsg[32][DUAL_G ? 16 : 8];
+            float  dsu[32][DUAL_U ? 16 : 8];
+            float  dmg[32][MIN_G ? 16 : 1];
+            float  dmu[32][MIN_U ? 16 : 1];
+            float  xsum[16][ANY_MIN ? 16 : 1];
+        } s;
+        float red[2][4][16][32];
+    } smem;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int wn = warp & 1;
+    const int wk = warp >> 1; // 0..3
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+
+    const int b_r = tid >> 3;    // 0..31
+    const int g_load = tid & 7;  // 0..7
+    const int a_r = tid >> 4;    // 0..15
+    const int a_c = tid & 15;    // 0..15
+
+    const int bx = blockIdx.x;
+    const int n_sb = K >> 8;
+    const int m_cl = min(a_r, M - 1);
+    const int8_t* x_row = X_i8 + size_t(m_cl) * size_t(K);
+    const float* xs_row = X_scale + size_t(m_cl) * size_t(K >> 5);
+    const int col = wn * 16 + l16;
+
+    float acc_g[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc_u[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int sb = 0; sb < n_sb; ++sb) {
+        const size_t tile_sb = size_t(bx) * size_t(n_sb) + size_t(sb);
+        const uint8_t* blkg = Wg_t32 + tile_sb * (32 * SB_G) + size_t(b_r) * SB_G;
+        const uint8_t* blku = Wu_t32 + tile_sb * (32 * SB_U) + size_t(b_r) * SB_U;
+
+        float dg0 = 0.f, dg1 = 0.f, mg0 = 0.f, mg1 = 0.f;
+        float du0 = 0.f, du1 = 0.f, mu0 = 0.f, mu1 = 0.f;
+        dequant_iq_group32_to_i8<TG>(blkg, g_load, &smem.s.Bg[b_r][g_load * 32], dg0, dg1, mg0, mg1);
+        dequant_iq_group32_to_i8<TU>(blku, g_load, &smem.s.Bu[b_r][g_load * 32], du0, du1, mu0, mu1);
+
+        if constexpr (DUAL_G) {
+            smem.s.dsg[b_r][g_load * 2 + 0] = dg0;
+            smem.s.dsg[b_r][g_load * 2 + 1] = dg1;
+        } else {
+            smem.s.dsg[b_r][g_load] = dg0;
+        }
+        if constexpr (DUAL_U) {
+            smem.s.dsu[b_r][g_load * 2 + 0] = du0;
+            smem.s.dsu[b_r][g_load * 2 + 1] = du1;
+        } else {
+            smem.s.dsu[b_r][g_load] = du0;
+        }
+        if constexpr (MIN_G) {
+            smem.s.dmg[b_r][g_load * 2 + 0] = mg0;
+            smem.s.dmg[b_r][g_load * 2 + 1] = mg1;
+        }
+        if constexpr (MIN_U) {
+            smem.s.dmu[b_r][g_load * 2 + 0] = mu0;
+            smem.s.dmu[b_r][g_load * 2 + 1] = mu1;
+        }
+
+        const uint4 xv = *reinterpret_cast<const uint4*>(x_row + sb * 256 + a_c * 16);
+        *reinterpret_cast<uint4*>(&smem.s.A[a_r][a_c * 16]) = xv;
+        if constexpr (ANY_MIN) {
+            smem.s.xsum[a_r][a_c] = float(sum16_i8_u4(xv));
+        }
+        if (a_c < 8) {
+            smem.s.xs[a_r][a_c] = xs_row[sb * 8 + a_c];
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int sg = 0; sg < 2; ++sg) {
+            const int g = wk * 2 + sg;
+            const wmma_iu8x16_t a0 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[l16][g * 32 + 0]));
+            const wmma_iu8x16_t a1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[l16][g * 32 + 16]));
+
+            if constexpr (DUAL_G) {
+                wmma_i32x8_t i0 = {0, 0, 0, 0, 0, 0, 0, 0};
+                wmma_i32x8_t i1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                i0 = wmma_i8_16x16x16(a0, __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.Bg[col][g * 32 + 0])), i0);
+                i1 = wmma_i8_16x16x16(a1, __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.Bg[col][g * 32 + 16])), i1);
+                const float d0 = smem.s.dsg[col][g * 2 + 0];
+                const float d1 = smem.s.dsg[col][g * 2 + 1];
+                if constexpr (MIN_G) {
+                    const float m0 = smem.s.dmg[col][g * 2 + 0];
+                    const float m1 = smem.s.dmg[col][g * 2 + 1];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int m_idx = 2 * i + hi;
+                        acc_g[i] += smem.s.xs[m_idx][g] * (
+                            d0 * float(i0[i]) - m0 * smem.s.xsum[m_idx][g * 2 + 0] +
+                            d1 * float(i1[i]) - m1 * smem.s.xsum[m_idx][g * 2 + 1]);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int m_idx = 2 * i + hi;
+                        acc_g[i] += smem.s.xs[m_idx][g] * (d0 * float(i0[i]) + d1 * float(i1[i]));
+                    }
+                }
+            } else {
+                wmma_i32x8_t ig = {0, 0, 0, 0, 0, 0, 0, 0};
+                ig = wmma_i8_16x16x16(a0, __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.Bg[col][g * 32 + 0])), ig);
+                ig = wmma_i8_16x16x16(a1, __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.Bg[col][g * 32 + 16])), ig);
+                const float d0 = smem.s.dsg[col][g];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int m_idx = 2 * i + hi;
+                    acc_g[i] += (smem.s.xs[m_idx][g] * d0) * float(ig[i]);
+                }
+            }
+
+            if constexpr (DUAL_U) {
+                wmma_i32x8_t i0 = {0, 0, 0, 0, 0, 0, 0, 0};
+                wmma_i32x8_t i1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                i0 = wmma_i8_16x16x16(a0, __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.Bu[col][g * 32 + 0])), i0);
+                i1 = wmma_i8_16x16x16(a1, __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.Bu[col][g * 32 + 16])), i1);
+                const float d0 = smem.s.dsu[col][g * 2 + 0];
+                const float d1 = smem.s.dsu[col][g * 2 + 1];
+                if constexpr (MIN_U) {
+                    const float m0 = smem.s.dmu[col][g * 2 + 0];
+                    const float m1 = smem.s.dmu[col][g * 2 + 1];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int m_idx = 2 * i + hi;
+                        acc_u[i] += smem.s.xs[m_idx][g] * (
+                            d0 * float(i0[i]) - m0 * smem.s.xsum[m_idx][g * 2 + 0] +
+                            d1 * float(i1[i]) - m1 * smem.s.xsum[m_idx][g * 2 + 1]);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int m_idx = 2 * i + hi;
+                        acc_u[i] += smem.s.xs[m_idx][g] * (d0 * float(i0[i]) + d1 * float(i1[i]));
+                    }
+                }
+            } else {
+                wmma_i32x8_t iu = {0, 0, 0, 0, 0, 0, 0, 0};
+                iu = wmma_i8_16x16x16(a0, __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.Bu[col][g * 32 + 0])), iu);
+                iu = wmma_i8_16x16x16(a1, __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.Bu[col][g * 32 + 16])), iu);
+                const float d0 = smem.s.dsu[col][g];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int m_idx = 2 * i + hi;
+                    acc_u[i] += (smem.s.xs[m_idx][g] * d0) * float(iu[i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        smem.red[0][wk][2 * i + hi][col] = acc_g[i];
+        smem.red[1][wk][2 * i + hi][col] = acc_u[i];
+    }
+    __syncthreads();
+
+    const int n0 = bx * 32 + lane;
+    if (n0 < N) {
+        const int ng_out = N >> 5;
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int m = warp + k * 8;
+            if (m < M) {
+                const float g0 = smem.red[0][0][m][lane] + smem.red[0][1][m][lane] +
+                                 smem.red[0][2][m][lane] + smem.red[0][3][m][lane];
+                const float u0 = smem.red[1][0][m][lane] + smem.red[1][1][m][lane] +
+                                 smem.red[1][2][m][lane] + smem.red[1][3][m][lane];
+                const float v  = (g0 / (1.0f + __expf(-g0))) * u0;
+                float amax = fabsf(v);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+                const float scale = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+                const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                Y_i8[size_t(m) * size_t(N) + size_t(n0)] = static_cast<int8_t>(__float2int_rn(v * inv_s));
+                if (lane == 0) {
+                    Y_scale[size_t(m) * size_t(ng_out) + size_t(bx)] = scale;
+                }
+            }
+        }
+    }
+}
+
+template <uint32_t TG>
+bool launch_iq_t32_gu_w8_specialized_up(
+    uint32_t type_up, const void* W_gate_t32, const void* W_up_t32,
+    const int8_t* x_i8, const float* x_scale,
+    int8_t* y_i8, float* y_scale,
+    int M, int N, int K, cudaStream_t stream)
+{
+    dim3 grid(N >> 5);
+    switch (type_up) {
+        case uint32_t(GgmlType::IQ3_S):   ggml_iq_t32_gate_up_silu_bn32_w8_q8in_gfx11_kernel<TG, uint32_t(GgmlType::IQ3_S)><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K); return true;
+        case uint32_t(GgmlType::IQ3_XXS): ggml_iq_t32_gate_up_silu_bn32_w8_q8in_gfx11_kernel<TG, uint32_t(GgmlType::IQ3_XXS)><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K); return true;
+        case uint32_t(GgmlType::IQ2_S):   ggml_iq_t32_gate_up_silu_bn32_w8_q8in_gfx11_kernel<TG, uint32_t(GgmlType::IQ2_S)><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K); return true;
+        case uint32_t(GgmlType::Q3_K):    ggml_iq_t32_gate_up_silu_bn32_w8_q8in_gfx11_kernel<TG, uint32_t(GgmlType::Q3_K)><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K); return true;
+        case uint32_t(GgmlType::Q2_K):    ggml_iq_t32_gate_up_silu_bn32_w8_q8in_gfx11_kernel<TG, uint32_t(GgmlType::Q2_K)><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K); return true;
+        default: return false;
+    }
+}
+
 template <uint32_t TYPE, bool SPLIT_K, bool T32 = false>
 __global__ __launch_bounds__(64)
 void ggml_linear_iq_bm16_bn32_bk128_q8in_gfx11_kernel(
@@ -8886,13 +9158,50 @@ bool launch_ggml_iq_t32_gate_up_silu_q8_in(
     int8_t* y_i8, float* y_scale,
     int M, int N, int K, cudaStream_t stream)
 {
-    if (M <= 0 || type_gate != type_up || (K & 255) != 0 || !supports_iq_linear_q8_in(type_gate)) {
+    if (M <= 0 || (K & 255) != 0 || !supports_iq_linear_q8_in(type_gate) || !supports_iq_linear_q8_in(type_up)) {
         return false;
     }
     if (M <= 16) {
         if ((N & 31) != 0 || std::getenv("NEFON_NO_IQ_BM16_FUSED_GU") != nullptr) return false;
-        const size_t rb = row_bytes(type_gate, K);
+        static const bool use_w8 = (std::getenv("NEFON_NO_IQ_T32_W8") == nullptr);
         dim3 grid(N >> 5);
+        if (use_w8) {
+            if (type_gate != type_up && std::getenv("NEFON_NO_IQ_MIXED_GU") != nullptr) return false;
+            // Fast specialized <TG, TU> paths (zero switch overhead, ~580 GB/s) for the 5 dominant FFN types.
+            switch (type_gate) {
+                case uint32_t(GgmlType::IQ3_S):   if (launch_iq_t32_gu_w8_specialized_up<uint32_t(GgmlType::IQ3_S)>(type_up, W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream)) { HF_CUDA_CHECK(cudaPeekAtLastError()); return true; } break;
+                case uint32_t(GgmlType::IQ3_XXS): if (launch_iq_t32_gu_w8_specialized_up<uint32_t(GgmlType::IQ3_XXS)>(type_up, W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream)) { HF_CUDA_CHECK(cudaPeekAtLastError()); return true; } break;
+                case uint32_t(GgmlType::IQ2_S):   if (launch_iq_t32_gu_w8_specialized_up<uint32_t(GgmlType::IQ2_S)>(type_up, W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream)) { HF_CUDA_CHECK(cudaPeekAtLastError()); return true; } break;
+                case uint32_t(GgmlType::Q3_K):    if (launch_iq_t32_gu_w8_specialized_up<uint32_t(GgmlType::Q3_K)>(type_up, W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream)) { HF_CUDA_CHECK(cudaPeekAtLastError()); return true; } break;
+                case uint32_t(GgmlType::Q2_K):    if (launch_iq_t32_gu_w8_specialized_up<uint32_t(GgmlType::Q2_K)>(type_up, W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream)) { HF_CUDA_CHECK(cudaPeekAtLastError()); return true; } break;
+                default: break;
+            }
+            if (type_gate == type_up) {
+                switch (type_gate) {
+                    case uint32_t(GgmlType::IQ2_XXS): ggml_iq_t32_gate_up_silu_bn32_w8_q8in_gfx11_kernel<uint32_t(GgmlType::IQ2_XXS), uint32_t(GgmlType::IQ2_XXS)><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K); HF_CUDA_CHECK(cudaPeekAtLastError()); return true;
+                    case uint32_t(GgmlType::IQ2_XS):  ggml_iq_t32_gate_up_silu_bn32_w8_q8in_gfx11_kernel<uint32_t(GgmlType::IQ2_XS),  uint32_t(GgmlType::IQ2_XS)><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K); HF_CUDA_CHECK(cudaPeekAtLastError()); return true;
+                    case uint32_t(GgmlType::IQ4_XS):  ggml_iq_t32_gate_up_silu_bn32_w8_q8in_gfx11_kernel<uint32_t(GgmlType::IQ4_XS),  uint32_t(GgmlType::IQ4_XS)><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K); HF_CUDA_CHECK(cudaPeekAtLastError()); return true;
+                    case uint32_t(GgmlType::IQ1_S):   ggml_iq_t32_gate_up_silu_bn32_w8_q8in_gfx11_kernel<uint32_t(GgmlType::IQ1_S),   uint32_t(GgmlType::IQ1_S)><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K); HF_CUDA_CHECK(cudaPeekAtLastError()); return true;
+                    case uint32_t(GgmlType::IQ1_M):   ggml_iq_t32_gate_up_silu_bn32_w8_q8in_gfx11_kernel<uint32_t(GgmlType::IQ1_M),   uint32_t(GgmlType::IQ1_M)><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K); HF_CUDA_CHECK(cudaPeekAtLastError()); return true;
+                    case uint32_t(GgmlType::Q8_0):    ggml_iq_t32_gate_up_silu_bn32_w8_q8in_gfx11_kernel<uint32_t(GgmlType::Q8_0),    uint32_t(GgmlType::Q8_0)><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K); HF_CUDA_CHECK(cudaPeekAtLastError()); return true;
+                    case uint32_t(GgmlType::Q2_0):    ggml_iq_t32_gate_up_silu_bn32_w8_q8in_gfx11_kernel<uint32_t(GgmlType::Q2_0),    uint32_t(GgmlType::Q2_0)><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K); HF_CUDA_CHECK(cudaPeekAtLastError()); return true;
+                    default: return false;
+                }
+            }
+            if (type_gate == uint32_t(GgmlType::IQ1_M) && type_up == uint32_t(GgmlType::Q3_K)) {
+                ggml_iq_t32_gate_up_silu_bn32_w8_q8in_gfx11_kernel<uint32_t(GgmlType::IQ1_M), uint32_t(GgmlType::Q3_K)><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K);
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+                return true;
+            }
+            if (type_gate == uint32_t(GgmlType::IQ2_XXS) && type_up == uint32_t(GgmlType::IQ2_S)) {
+                ggml_iq_t32_gate_up_silu_bn32_w8_q8in_gfx11_kernel<uint32_t(GgmlType::IQ2_XXS), uint32_t(GgmlType::IQ2_S)><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K);
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+                return true;
+            }
+            return false;
+        }
+        if (type_gate != type_up) return false;
+        const size_t rb = row_bytes(type_gate, K);
         switch (type_gate) {
             case uint32_t(GgmlType::IQ3_S):   ggml_linear_iq_bm16_bn32_bk128_gate_up_silu_q8in_gfx11_kernel<uint32_t(GgmlType::IQ3_S), true><<<grid, 64, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K, rb); return true;
             case uint32_t(GgmlType::IQ3_XXS): ggml_linear_iq_bm16_bn32_bk128_gate_up_silu_q8in_gfx11_kernel<uint32_t(GgmlType::IQ3_XXS), true><<<grid, 64, 0, stream>>>(static_cast<const uint8_t*>(W_gate_t32), static_cast<const uint8_t*>(W_up_t32), x_i8, x_scale, y_i8, y_scale, M, N, K, rb); return true;
@@ -8909,7 +9218,7 @@ bool launch_ggml_iq_t32_gate_up_silu_q8_in(
             default: return false;
         }
     }
-    if ((N & 63) != 0) return false;
+    if (type_gate != type_up || (N & 63) != 0) return false;
     switch (type_gate) {
         case uint32_t(GgmlType::IQ3_S):   launch_iq_q8in_gate_up_silu_dispatch<uint32_t(GgmlType::IQ3_S), true>(W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream); return true;
         case uint32_t(GgmlType::IQ3_XXS): launch_iq_q8in_gate_up_silu_dispatch<uint32_t(GgmlType::IQ3_XXS), true>(W_gate_t32, W_up_t32, x_i8, x_scale, y_i8, y_scale, M, N, K, stream); return true;

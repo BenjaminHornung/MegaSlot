@@ -2542,8 +2542,8 @@ void MuseGlimmerEngine::forward_layer_impl(
             if (fg_iq && fu_iq) {
                 launch_mg_rmsnorm_res_add_norm_i8(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,
                                                   d_x_i8_, d_x_scale_, d_x_sum_, M, H, cfg_.rms_norm_eps, stream_);
-                if (fd_iq && lw.ffn_gate.type == lw.ffn_up.type &&
-                    lw.ffn_gate.is_iq_t32 == lw.ffn_up.is_iq_t32 &&
+                if (fd_iq && lw.ffn_gate.is_iq_t32 == lw.ffn_up.is_iq_t32 &&
+                    (lw.ffn_gate.type == lw.ffn_up.type || (M <= 16 && lw.ffn_gate.is_iq_t32)) &&
                     (M > 16 || std::getenv("NEFON_NO_IQ_FUSED_GUS") == nullptr)) {
                     iq_gu_fused = lw.ffn_gate.is_iq_t32
                         ? ggml_q::launch_ggml_iq_t32_gate_up_silu_q8_in(
