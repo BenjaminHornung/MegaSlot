@@ -219,7 +219,7 @@ Configuration: **P2-B Fused 3-Slot LoRA=ON** + **`EVICT v3=ON`** + **`Block 3A E
 - **Wave-4 4-Model Consensus Plan:** `Direct-Epilogue W1 + Dual-Epilogue A2`, `K4V2` VRAM Hot-Tier / `Wave-Union DSA`, `WMMA-16` Dense Tile + `Zipf-Grouped MoE`, `Lazy Deferred LDS Left-Fold M<=32`, `W14-1 Fast-Apply + Unified k*`, and `Louver-GESR` + `0B Global / 4B Codebook Stein-MC-DSA` + `YaRN-lnN` + `Selective β-CDER`.
 - **Wave-14 Immediate Speed Candidates:** **GO #1** File-Buffer Speculative Edits / Fast-Apply (`k=16..32` draft tokens verified in normal target pass → `500–1,300 tok/s` lossless on code edits `[E]`); **GO #2** `XGrammar-2` / `DOMINO` FSM-Forced-Token-Jumps (`+10–60%` on JSON/tool-calls `[E]`).
 - **Wave-13 `PROVEN` Follow-Ups *(gated on `EXTERNAL_CARBON_REVIEW_WAVE13_4M_AND_SPEED.md`)*:** `R-WHT-32` on `K4V2-V` (`+2.9..+3.9 dB` free on outliers), Truncated-Gaussian `MC-DSA` (`0 B` VRAM / `128 MiB` INT8 DDR5, `8.6–229×` lower error at `L > 262K`), `CCVS` (`54 MiB` VRAM certified greedy `lm_head` shortlist), `CA-K4V2` multi-slot/fork dedup (`29.7–70.3%` savings), `FastMTP v7` (`Phase D`, unlocked by `Block-WY K=10`), `OpticPak` Vision & `5.74 KiB` Wide-Residual Steering (`Gate 0A` PASS).
-- **Explicit Kills (Never Re-Introduce):** Naive `MC-DSA` Jensen, uniform `CDER`, fixed `ENT-MATCH γ=2.30`, axis-aligned ellipsoid nesting, VOPD on ROCm 7.2 `gfx11`, cooperative `grid.sync()`, tiny diffusion sidecars, **Naive Ball-CCVS**, **Partial-Row-Fallback against full `lm_head`**, **Mid-Pass-Pruning**, **Multi-Tokenization Canonical FSM Jumps**, and **Backward Sherman-Morrison Rollback**. Overnight Wave-4C/4D additions (full list + context in [Architecture §5D](Architecture.md)): decode-time streaming E-value on self-generated tokens (session-level only), QKLT for V, static Bayes mixture, logit-norm check in hybrid gate, Route-Aware Leaf Pruning, Two-Pass-Fovea, Subspace-Projection Erasure, Infinity Cache on cyclic weights (`0 %`), Door-2 deferral by hot-tier residency (router weight only), bulk-SFT on weak teachers (curated strong-teacher Qwen4-Max/Kimi-K3 only on gaps), MTP v6 never overwritten.
+- **Explicit Kills (Never Re-Introduce):** Naive `MC-DSA` Jensen, uniform `CDER`, fixed `ENT-MATCH γ=2.30`, axis-aligned ellipsoid nesting, VOPD on ROCm 7.2 `gfx11`, cooperative `grid.sync()`, tiny diffusion sidecars, **Naive Ball-CCVS**, **Partial-Row-Fallback against full `lm_head`**, **Mid-Pass-Pruning**, **Multi-Tokenization Canonical FSM Jumps**, and **Backward Sherman-Morrison Rollback**. Overnight Wave-4C/4D additions (full list + context in [Architecture §5D](Architecture.md)): decode-time streaming E-value on self-generated tokens (session-level only), QKLT for V, static Bayes mixture, logit-norm check in hybrid gate, Route-Aware Leaf Pruning, Two-Pass-Fovea, Subspace-Projection Erasure, Infinity Cache on cyclic weights (`0 %`), Door-2 deferral by hot-tier residency (router weight only), bulk-SFT on weak teachers (curated strong-teacher Qwen4-Max/Kimi-K3 only on gaps), MTP v6 never overwritten. **Paket #7 (`a2cffbf`) additions:** unconditional `SpecFork (1+(3,3))` (beaten by adaptive chains under real `U(M)`), `had_k=16` on heavy tails (`+5.2..6.7 %` MSE → keep `H_in=128` on `w2`), and naive spherical `E_8-3.5b` on sharp heads (`2.02×` MSE vs `K4-LM`).
 - **Wave-3B / Block-7A Gate Status (`8b8ab59`):** `50/50` CPU CTests + **`436/436` 2-Pass RX 7900 XTX GPU Parity Gate PASS**; Block 1D, `Phase C-1 Software Full`, 4-scale `OP-Diag`, and 4 Block-7A HTTP routes are **live `[M]`**. `Page-BALSA-64` (`130.00 MiB @ 4M`), `Block-WY GDP-H3` (`−150.9 / −271.7 MiB`), and `Selective Slow-Head CDER` remain opt-in (`=0` default); `NEFON_MOE_SHEXP_PARALLEL_DAG=0` awaits a ROCm 7.2 scratch fix.
 - **Long-prompt greedy determinism & safe guest preemption:** Resolve `>= 1,120`-token uninterrupted baseline non-determinism (observed even on `T0 M=1`) and design a serialized, lock-safe token-boundary preemption path before re-introducing `MEGASLOT_GUEST_PREEMPT=1` (the unsafe lock-bypass path was removed; `TurnGate::Priority::High` queuing remains active).
 - **`EffortLog` `append` mode:** Legacy default remains `MEGASLOT_EFFORT_SWITCH_MODE=exact` (`4/4` PASS on `Swift-v5` vs. `2/4` on `none→high`). In **MegaSlot Studio** on **`Core v6`**, `cap` + Token-`34` mask on `NONE` paired with `append` on `LOW/HIGH/MAX/PERSIST` passed the full 7-turn effort gate at **`96.7%–99.6%`** hit with **exact `0` think tokens on `NONE`**.
@@ -383,3 +383,48 @@ Workload: **`41,689`-token Mixed NIAH** (`COBALT-ANCHOR-73915 / 67.8 C`) + real 
 | **`W7-8`** | `SpecFork-GDP` | `0 MiB` extra VRAM, `1.42M` ASan assertions, **`+12.15%`** hard-fork gain, `TVD=0.0027` |
 | **`W7-9`** | Unified `1M→8M` Runtime Pipeline | `547.19 MiB <= 600 MiB` VRAM, `12.25 GiB` DDR5, `73.2%` PCIe dedup, `93.4%` Hot-KV hit rate |
 | **`W7-10`** | `Superblock-4096` MoE Sorter + `DIG-MTP` + Preflight | `70.45% → 93.57%` WMMA in `0.249 ms` · `DIG-MTP -72 MiB` · `WorkstationPreflightDoctor` |
+
+---
+
+## 9. Wave-7E / 7F / 7G Verification & Paket #7 Lean-4 Proofs (`daa3574..a2cffbf`, 2026-12-24) `[C]` & `[M]`
+
+Verified, committed & pushed across **`daa3574` (Wave-7E)** and **`a2cffbf` (Wave-7F+7G)** (`0 %` GPU test gate; GPU parity binaries compiled offline, pending live GPU execution).
+
+### A. Offline CPU Test Gate & Build `[C]`
+
+| Gate | Result | Detail |
+| :--- | :--- | :--- |
+| **CPU CTests** | **`79 / 79` PASS (`100 %`)** | `17.73 s`, `0 %` GPU |
+| **Offline GPU Targets** | **Clean compile** | `megaslot-serve` + `test_v7_rdna3_gpu_parity` (`191K`, `4` kernels) |
+
+### B. Core-v7 `-286 MiB` VRAM Unlock Complete (Offline / Real-Weight Audited `[C]`/`[M]`)
+
+| Item | Component / Flag | Tag | Verified Evidence |
+| :--- | :--- | :---: | :--- |
+| **`W7-11`** | `NEFON_MTP_DIG_WINDOW=2048` | `[C]` | **`-71.86 MiB`** VRAM at Native `1M` (`idx_int4` `648.00 → 576.14 MiB`, `795/795` CPU checks) |
+| **`W7-16`+`W7-17`** | `NEFON_LORA_INT8_DEVICE` | `[C]` | Zero-expand `Int8Payload` + `RuntimeLoRAManager` `K1s_int8` device staging (**`-165.9 MiB`** VRAM vs BF16 3-slot `r=192`) |
+| **`W7-18`** | Tiered `6/5/4` `lm_head` | `[C]`/`[M]` | Real Core-v6 `output.trellis` (`324.00 MiB`, `mul1=0x83dcd12d`) audited on CPU → **`-53.44 MiB`** net VRAM, `511,006/511,006` ASan checks, `0`-bit error vs kernel, `mul1` tail-biting ring `28.32 / 24.26 / 19.42 dB` |
+
+### C. Paket #7 Lean-4 Verification & Wave-7G Landing (`a2cffbf`)
+
+Formal verification (External Gemini): **`Packet7Proofs.lean` `0 sorry`** + **`verify_packet7_math.py` `100 % PASS`** — landed immediately in **`a2cffbf`**:
+
+| Item | Component / Flag | Tag | Verified Evidence |
+| :--- | :--- | :---: | :--- |
+| **`W7-21`** | **`NEFON_MTP_ADAPTIVE_K=0`** | `[C]` / `[E]` | Unbiased dual-EMA geometric MLE `K*(α)` (`γ=0.7325`) wired into `run_generation` — analytical `[E]` **`+35.97 %`** DE (`α=0.468 → K*=1`) & **`+14.41 %`** Code (`α=0.655 → K*=3`), `100 %` lossless |
+| **`W7-22`** | `SplitOrvqCertPruner` + `CausalContentBucketScreener` | `[C]` | Upgraded to **`B*=4 {3,9,28,88}`** (`κ: 17.52 → 3.24`, `5.41×`) + Feasible-16-Pattern (`10,000/10,000 <= naive`, `0` FN) + `CausalContentBucketScreener` (`M_c=sqrt(L)`, `0` future leakage, `0` FN, `9.1× @ 1M`, `22.4× @ 4M`) |
+| **`W7-23`** | **`fused_dlc_gemv_lora_w32`** (`nemochonk_v7_rdna3_kernels.cu`) | `[C]` | Real ROCm `gfx1100` ISA: **`VGPR=17, SGPR=26, 0/0 spills, 0 B LDS, 0 VOPD, 2× global_load_b128 ... slc dlc`** (`-96.38 MiB/wave` MALL thrashing eliminated) |
+
+**Explicit Paket #7 Kills:**
+- **Unconditional `SpecFork (1+(3,3))`:** beaten by adaptive chains under real `U(M)`.
+- **`had_k=16` on heavy tails:** `+5.2..6.7 %` MSE → keep `H_in=128` on `w2`.
+- **Naive spherical `E_8-3.5b` on sharp heads:** `2.02×` MSE vs `K4-LM`.
+
+### D. Ops, Tooling & Audit Findings (`daa3574` / `a2cffbf`)
+
+| Item | Component | Tag | Verified Evidence |
+| :--- | :--- | :---: | :--- |
+| **`W7-14`** | `--preflight-doctor` | `[M]` | Live WSL2 JSON verified |
+| **`W7-15`** | `NEFON_INFGRAM_DRAFTER=0` + `POST /api/infgram/ingest` | `[C]` | Wired & CPU-tested (opt-in default `=0`) |
+| **`W7-20`** | `Superblock-4096` | `[C]` | **`91.27 %`** Core v6 / **`87.32 %`** Core v7 (`E=512`), **`-58.35 %`** padded FLOPs |
+| **`W7-19`** | `B=4/8` & `effort=max<high` Audit | `[C]` | `PriorityTurnGate` single-stream serialization confirmed; `effort=max<high` confirmed **`0` engine bug** |

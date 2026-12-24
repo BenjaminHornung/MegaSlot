@@ -77,6 +77,24 @@ Full log: [`docs/engine_overnight_log_2026_12_23.md`](../engine_overnight_log_20
 
 ---
 
+## Current Status Snapshot — Wave-7E / 7F / 7G (`daa3574..a2cffbf`, 2026-12-24) `[C]` & `[M]`
+
+Verified, committed & pushed across **`daa3574` (Wave-7E)** and **`a2cffbf` (Wave-7F+7G)** (`0 %` GPU test gate; GPU parity binaries compiled offline, pending live GPU run):
+
+- **CPU Test Gate `[C]`:** **`79 / 79` CPU CTests PASS (`100 %`, `17.73 s`, `0 %` GPU)** + `megaslot-serve` & `test_v7_rdna3_gpu_parity` (`191K`, `4` kernels) clean offline compile.
+- **Core-v7 `-286 MiB` VRAM Unlock Complete (Offline / Real-Weight Audited `[C]`/`[M]`):**
+  - `W7-11` `NEFON_MTP_DIG_WINDOW=2048` `[C]`: **`-71.86 MiB`** VRAM at Native `1M` (`idx_int4` `648.00 → 576.14 MiB`, `795/795` CPU checks).
+  - `W7-16`+`W7-17` `NEFON_LORA_INT8_DEVICE` `[C]`: Zero-expand `Int8Payload` + `RuntimeLoRAManager` `K1s_int8` device staging (**`-165.9 MiB`** VRAM vs BF16 3-slot `r=192`).
+  - `W7-18` Tiered `6/5/4` `lm_head` `[C]`/`[M]`: Real Core-v6 `output.trellis` (`324.00 MiB`, `mul1=0x83dcd12d`) audited on CPU → **`-53.44 MiB`** net VRAM, `511,006/511,006` ASan checks, `0`-bit error vs kernel, `mul1` tail-biting ring `28.32 / 24.26 / 19.42 dB`.
+- **Paket #7 (External Gemini, `Packet7Proofs.lean` `0 sorry`, `verify_packet7_math.py` `100 % PASS`) Landed in Wave-7G (`a2cffbf`) `[C]`:**
+  - `W7-21` **`NEFON_MTP_ADAPTIVE_K=0`**: Unbiased dual-EMA geometric MLE `K*(α)` (`γ=0.7325`) wired into `run_generation` — analytical `[E]` `+35.97 %` DE (`α=0.468 → K*=1`) & `+14.41 %` Code (`α=0.655 → K*=3`), `100 %` lossless.
+  - `W7-22`: `SplitOrvqCertPruner` upgraded to **`B*=4 {3,9,28,88}`** (`κ: 17.52 → 3.24`, `5.41×`) + Feasible-16-Pattern (`10,000/10,000 <= naive`, `0` FN) + `CausalContentBucketScreener` (`M_c=sqrt(L)`, `0` future leakage, `0` FN, `9.1× @ 1M`, `22.4× @ 4M`).
+  - `W7-23`: **`fused_dlc_gemv_lora_w32`** ported to `nemochonk_v7_rdna3_kernels.cu` — real ROCm `gfx1100` ISA: **`VGPR=17, SGPR=26, 0/0 spills, 0 B LDS, 0 VOPD, 2× global_load_b128 ... slc dlc`** (`-96.38 MiB/wave` MALL thrashing eliminated).
+  - **Explicit Paket #7 Kills:** unconditional `SpecFork (1+(3,3))` (beaten by adaptive chains under real `U(M)`), `had_k=16` on heavy tails (`+5.2..6.7 %` MSE → keep `H_in=128` on `w2`), naive spherical `E_8-3.5b` on sharp heads (`2.02×` MSE vs `K4-LM`).
+- **Ops & Tooling (`daa3574` / `a2cffbf`):** `W7-14` `--preflight-doctor` (live WSL2 JSON verified `[M]`), `W7-15` `NEFON_INFGRAM_DRAFTER=0` + `POST /api/infgram/ingest` `[C]`, `W7-20` `Superblock-4096` (`91.27 %` Core v6 / `87.32 %` Core v7 `E=512`, `-58.35 %` padded FLOPs) `[C]`, `W7-19` `B=4/8` (`PriorityTurnGate` single-stream) & `effort=max<high` (`0` engine bug) audit findings `[C]`.
+
+---
+
 ## Documentation Index
 
 ### Getting Started

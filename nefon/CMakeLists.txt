@@ -149,6 +149,12 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu
         PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0;-ffp-contract=off>"
     )
+    set_source_files_properties(
+        csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu
+        PROPERTIES
+            LANGUAGE HIP
+            COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0>"
+    )
 endif()
 
 add_library(nefon_core STATIC ${NEFON_CORE_SOURCES})
@@ -160,9 +166,10 @@ if(LIBCURL_FOUND)
     target_link_libraries(nefon_core PUBLIC ${LIBCURL_LIBRARIES})
 endif()
 if(NEFON_USE_HIP)
+    target_sources(nefon_core PRIVATE csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu)
     target_include_directories(nefon_core BEFORE PUBLIC ${NEFON_HIP_COMPAT_DIR})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
-    target_compile_definitions(nefon_core PUBLIC NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+    target_compile_definitions(nefon_core PUBLIC NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1 NEFON_HAS_V7_RDNA3_KERNELS=1)
     if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx12")
         target_compile_definitions(nefon_core PUBLIC NEFON_HIP_WMMA_GFX12=1)
     elseif(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
@@ -826,7 +833,7 @@ if(BUILD_TESTING)
 
     # GPU parity (Wave-7E #2): standalone RX 7900 XTX parity target for Core-v7
     # K1s_int8 (sudot4 / wmma_iu8) & 1-dispatch 6/5/4 lm_head. Links
-    # nemochonk_v7_rdna3_kernels.cu directly so nefon_core is untouched.
+    # nemochonk_v7_rdna3_kernels.cu directly (does not link nefon_core).
     if(NEFON_USE_HIP)
         set_source_files_properties(
             tests/test_v7_rdna3_gpu_parity.cu
@@ -882,6 +889,12 @@ if(BUILD_TESTING)
     target_include_directories(test_adaptive_mtp_k_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_adaptive_mtp_k_cpu COMMAND test_adaptive_mtp_k_cpu)
+
+    # CPU-only: Wave-7H Continuous Multi-Sequence (B=4/8, M=1) Batch Scheduler & Slot Table.
+    add_executable(test_batch_scheduler_cpu tests/test_batch_scheduler_cpu.cpp)
+    target_include_directories(test_batch_scheduler_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_batch_scheduler_cpu COMMAND test_batch_scheduler_cpu)
 
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
