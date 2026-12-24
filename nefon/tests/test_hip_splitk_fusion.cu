@@ -321,7 +321,12 @@ int main() {
                 d_t1.upload(make_trellis(twords, 311 + test_bits));
                 Exl3Linear w0{d_t0.ptr, d_suh0.ptr, d_svh0.ptr, Ke, Ne, test_bits};
                 Exl3Linear w1{d_t1.ptr, d_suh1.ptr, d_svh1.ptr, Ke, Ne, test_bits};
-                for (int Me : {1, 16}) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+                const int test_ms[] = {1, 8, 16};
+#else
+                const int test_ms[] = {1, 8};
+#endif
+                for (int Me : test_ms) {
                     launch_exl3_linear_full_decode(d_xe.ptr, d_xrot.ptr, w0, d_y0_k1.ptr, nullptr, Me, stream);
                     launch_exl3_linear(d_xe.ptr, d_scr.ptr, w0, d_y0_ref.ptr, nullptr, Me, stream);
                     launch_exl3_linear(d_xe.ptr, d_scr.ptr, w1, d_y1_ref.ptr, nullptr, Me, stream);
