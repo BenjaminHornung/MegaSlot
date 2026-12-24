@@ -1,6 +1,7 @@
 #include "nemochonk_tombstone_journal.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -833,6 +834,113 @@ void test_apply_edit_append_limits() {
     }
 }
 
+// ============================================================================
+// Suite 6: Audit2b A5a — geometric reserve growth (no per-edit realloc)
+// reserve_span_slot / apply_edit used to reserve(size()+1) on every edit,
+// reallocating the span/entry/checkpoint vectors each time (quadratic total
+// copy cost: 32k edits ~4.7 s vs ~14 ms). The fix grows geometrically when
+// full; this suite proves (a) capacity does NOT grow on every edit, (b) all
+// sizes stay correct, (c) growth stays bounded (~2x), and (d) prints a timing
+// comparison point with a generous regression bound.
+// ============================================================================
+void test_audit2b_geometric_reserve() {
+    // (a) FileSpanIndex: reserve_span_slot + register_span must not grow the
+    // span vector capacity on every registration.
+    {
+        tj::FileSpanIndex idx;
+        const size_t kN = 2000;
+        size_t capacity_growths = 0;
+        size_t last_cap = idx.all_spans().capacity();
+        for (size_t i = 0; i < kN; ++i) {
+            idx.reserve_span_slot("f.cpp");
+            idx.register_span("f.cpp", static_cast<uint32_t>(i + 1),
+                              static_cast<uint32_t>(i + 1), i, i + 1);
+            const size_t cap = idx.all_spans().capacity();
+            if (cap != last_cap) {
+                ++capacity_growths;
+                last_cap = cap;
+            }
+        }
+        CHECK(idx.total_span_count() == kN);
+        CHECK(idx.all_spans().size() == kN);
+        // Geometric growth: O(log n) capacity increases, not one per edit.
+        CHECK(capacity_growths <= 16);
+        CHECK(capacity_growths < kN / 4);
+        // Bounded over-allocation: capacity stays within ~2x of size.
+        CHECK(idx.all_spans().capacity() >= kN);
+        CHECK(idx.all_spans().capacity() <= 2 * kN + 16);
+        // reserve_span_slot on a non-full vector must not change capacity.
+        const size_t cap_before = idx.all_spans().capacity();
+        idx.reserve_span_slot("f.cpp");
+        CHECK(idx.all_spans().capacity() == cap_before);
+    }
+
+    // (b) AppendOnlyHunkJournal apply_edit loop: entries_/checkpoints_ grow
+    // geometrically and every size stays correct.
+    {
+        tj::AppendOnlyHunkJournal j;
+        const size_t kEdits = 2000;
+        size_t entry_growths = 0;
+        size_t ckpt_growths = 0;
+        size_t last_ecap = j.entries().capacity();
+        size_t last_ccap = j.checkpoints().capacity();
+        for (size_t i = 0; i < kEdits; ++i) {
+            // Disjoint single-line edits on one file; each appends 1 token and
+            // supersedes nothing (line i+1 is untouched by earlier spans).
+            const auto e = j.apply_edit("g.cpp",
+                                        static_cast<uint32_t>(i + 1),
+                                        static_cast<uint32_t>(i + 1),
+                                        1,
+                                        static_cast<uint32_t>(i + 1),
+                                        static_cast<uint32_t>(i + 1));
+            CHECK(e.commit_seq == i + 1);
+            CHECK(e.newly_tombstoned_tokens == 0);
+            const size_t ecap = j.entries().capacity();
+            const size_t ccap = j.checkpoints().capacity();
+            if (ecap != last_ecap) { ++entry_growths; last_ecap = ecap; }
+            if (ccap != last_ccap) { ++ckpt_growths; last_ccap = ccap; }
+        }
+        CHECK(j.entries().size() == kEdits);
+        CHECK(j.checkpoints().size() == kEdits);  // one anchor per apply_edit
+        CHECK(j.span_index().total_span_count() == kEdits);
+        CHECK(j.total_tokens() == kEdits);
+        CHECK(j.commit_seq() == kEdits);
+        CHECK(entry_growths <= 16);
+        CHECK(ckpt_growths <= 16);
+        CHECK(j.entries().capacity() >= kEdits);
+        CHECK(j.entries().capacity() <= 2 * kEdits + 16);
+        CHECK(j.checkpoints().capacity() >= kEdits);
+        CHECK(j.checkpoints().capacity() <= 2 * kEdits + 16);
+    }
+
+    // (c) Timing comparison point over 32k edits spread across 1024 files
+    // (keeps the per-edit span scan O(1) so the measurement isolates the
+    // reserve behavior). Printed, plus a generous bound that catches a
+    // quadratic reserve regression (old code: ~4.7 s non-ASan) without
+    // flaking on slow ASan/CI runs.
+    {
+        tj::AppendOnlyHunkJournal j;
+        const size_t kEdits = 32000;
+        const size_t kFiles = 1024;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < kEdits; ++i) {
+            const std::string file = "perf_" + std::to_string(i % kFiles) + ".cpp";
+            const uint32_t line = static_cast<uint32_t>(i / kFiles + 1);
+            j.apply_edit(file, line, line, 1, line, line);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms =
+            std::chrono::duration<double, std::milli>(t1 - t0).count();
+        std::printf("[Audit2b A5a] %zu edits across %zu files in %.1f ms "
+                    "(geometric reserve)\n",
+                    kEdits, kFiles, ms);
+        CHECK(j.entries().size() == kEdits);
+        CHECK(j.total_tokens() == kEdits);
+        CHECK(j.commit_seq() == kEdits);
+        CHECK(ms < 60000.0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -841,6 +949,7 @@ int main() {
     test_dsa_topk_masking_and_certificate();
     test_dsa_revidx_graph();
     test_apply_edit_append_limits();
+    test_audit2b_geometric_reserve();
 
     std::printf("SUMMARY: passed=%d failed=%d\n", g_passed, g_failed);
     return (g_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

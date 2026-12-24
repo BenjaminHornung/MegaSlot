@@ -893,9 +893,16 @@ static void test_apply_layernorm_f32_host() {
 //  - final reverse-order restamp mirroring stamp_chain_root_last
 //    (session_parking.hpp): positions high -> low so the root is stamped LAST
 //    and holds the newest last_use. B1: the engine restamps the ENTIRE chain
-//    (resolve_prefix_hashes_locked 0..last_blk-1 + touch_chain_root_last_locked),
-//    not just the newly captured blocks — modelled via ModelRootStampMode so the
-//    pre-B1 new-only behavior can be contrasted in the same model.
+//    (resolve_prefix_hashes_locked 0..last_blk-1), not just the newly captured
+//    blocks — modelled via ModelRootStampMode so the pre-B1 new-only behavior
+//    can be contrasted in the same model.
+// Audit2b B (Opus 5.6 re-audit P2): the capture tail now SPLITS the restamp by
+//    ring — the KV ring keeps the whole-chain root-newest restamp above, but
+//    the STATE ring is restamped for the NEW blocks (blk_entries) only, in
+//    ASCENDING position order (deepest checkpoint newest; the pre-Audit1b
+//    insertion-order LRU). The state ring is modelled separately below
+//    (ModelStateRing + model_state_capture + test_state_ring_eviction_model),
+//    where the pre-fix whole-chain root-last state order is contrasted.
 // Hash ids are small ints; `resident` models ResidentMap (current-sequence hash
 // per position) for the own-chain predicate resident_.matches(block_idx, hash).
 // ============================================================================
@@ -1055,6 +1062,97 @@ static ModelCaptureOut model_capture(ModelRing& ring, const std::vector<int>& re
         }
     }
     return out;
+}
+
+// ============================================================================
+// Audit2b B (Opus 5.6 re-audit P2): state-ring eviction-order model
+//
+// Models the STATE-ring side of the engine's save_prefix_boundaries tail
+// (nemochonk_engine.cu). After Audit2b B the two rings are restamped
+// differently at the capture site:
+//  - KV ring:    ENTIRE chain 0..last_blk-1, REVERSE order (root newest) — B1
+//                (modelled above via ModelRootStampMode).
+//  - State ring: NEW blocks (blk_entries, positions [first_blk, n)) only,
+//                ASCENDING order (deepest checkpoint newest) — the pre-Audit1b
+//                insertion-order LRU. The deepest checkpoint is the most
+//                useful resume point, so it must be evicted LAST.
+// ModelStateStampMode selects the state-ring restamp so the pre-fix behavior
+// (3b62808: touch_chain_root_last_locked restamped BOTH rings whole-chain
+// root-last, demoting the deepest checkpoint to oldest) can be contrasted.
+// ============================================================================
+enum ModelStateStampMode {
+    kModelStateNoRestamp = 0,           // pre-Audit1b: insertion order only
+    kModelStateRootLastWholeChain = 1,  // 3b62808 pre-fix: whole chain root-last (the bug)
+    kModelStateNewBlocksAscending = 2,  // Audit2b B fixed: new blocks ascending
+};
+
+struct ModelStateRing {
+    std::map<int, uint64_t> last_use; // key = block hash id
+    uint64_t clock = 0;
+    size_t cap = 0;
+    size_t evictions = 0;
+
+    bool present(int h) const { return last_use.find(h) != last_use.end(); }
+
+    uint64_t stamp_of(int h) const {
+        const auto it = last_use.find(h);
+        return it == last_use.end() ? 0 : it->second;
+    }
+
+    // evict_prefix_state_if_needed(1 entry): plain LRU victim (the model uses
+    // no pinned states).
+    void evict_if_needed() {
+        while (!last_use.empty() && last_use.size() + 1 > cap) {
+            auto victim = last_use.begin();
+            for (auto it = last_use.begin(); it != last_use.end(); ++it) {
+                if (it->second < victim->second) victim = it;
+            }
+            last_use.erase(victim);
+            ++evictions;
+        }
+    }
+
+    // State insert path (save_prefix_state_at_slot / exact-slot path): evict
+    // first, then insert only if it fits, last_use = ++clock; a re-save of an
+    // existing hash refreshes its stamp.
+    bool insert(int h) {
+        const auto it = last_use.find(h);
+        if (it != last_use.end()) {
+            it->second = ++clock;
+            return false;
+        }
+        evict_if_needed();
+        if (last_use.size() + 1 > cap) return false;
+        last_use.emplace(h, ++clock);
+        return true;
+    }
+};
+
+// Models one save_prefix_boundaries state capture of `chain` (hash id per
+// position, position 0 = root). States for the newly captured positions
+// [first_blk, n) are inserted in ascending position order, then the final
+// restamp runs per `mode`:
+//  - kModelStateRootLastWholeChain: whole chain 0..n-1 reverse (root newest,
+//    deepest oldest) — the pre-Audit2b-B engine behavior.
+//  - kModelStateNewBlocksAscending: only [first_blk, n) ascending (deepest
+//    newest) — the Audit2b B fixed behavior.
+//  - kModelStateNoRestamp: nothing (pre-Audit1b insertion order).
+static void model_state_capture(ModelStateRing& ring, const std::vector<int>& chain,
+                                ModelStateStampMode mode, int first_blk = 0) {
+    const int n = static_cast<int>(chain.size());
+    first_blk = std::max(0, std::min(first_blk, n));
+    for (int b = first_blk; b < n; ++b) ring.insert(chain[size_t(b)]);
+    if (mode == kModelStateRootLastWholeChain) {
+        for (int b = n - 1; b >= 0; --b) {
+            const auto it = ring.last_use.find(chain[size_t(b)]);
+            if (it != ring.last_use.end()) it->second = ++ring.clock;
+        }
+    } else if (mode == kModelStateNewBlocksAscending) {
+        for (int b = first_blk; b < n; ++b) {
+            const auto it = ring.last_use.find(chain[size_t(b)]);
+            if (it != ring.last_use.end()) it->second = ++ring.clock;
+        }
+    }
 }
 
 // ============================================================================
@@ -1310,6 +1408,151 @@ static void test_prefix_ring_lru_model() {
     }
 }
 
+// ============================================================================
+// Audit2b B (Opus 5.6 re-audit P2): state-ring eviction order — the deepest
+// checkpoint (most useful resume point) must survive; the pre-fix whole-chain
+// root-last restamp evicted it first (1M prompt resumable only at ~312K with a
+// 512 MiB state budget).
+// ============================================================================
+static void test_state_ring_eviction_model() {
+    // ---- (f1) chain fits the ring: fixed order evicts the SHALLOWEST state
+    //     first so the deepest checkpoint survives another chat's inserts;
+    //     the pre-fix root-last order evicts the DEEPEST first (the bug). ----
+    {
+        const std::vector<int> chain_a = {100, 101, 102, 103};
+
+        ModelStateRing fixed;
+        fixed.cap = 4;
+        model_state_capture(fixed, chain_a, kModelStateNewBlocksAscending);
+        check(fixed.stamp_of(100) < fixed.stamp_of(101) &&
+              fixed.stamp_of(101) < fixed.stamp_of(102) &&
+              fixed.stamp_of(102) < fixed.stamp_of(103),
+              "(f1) fixed: state stamps ascend with depth (deepest newest)");
+        fixed.insert(200); fixed.insert(201); fixed.insert(202);
+        check(!fixed.present(100) && !fixed.present(101) && !fixed.present(102),
+              "(f1) fixed: another chat evicts A's shallowest checkpoints first");
+        check(fixed.present(103),
+              "(f1) fixed: deepest checkpoint survives (resume point kept)");
+
+        ModelStateRing pre;
+        pre.cap = 4;
+        model_state_capture(pre, chain_a, kModelStateRootLastWholeChain);
+        check(pre.stamp_of(100) > pre.stamp_of(101) &&
+              pre.stamp_of(101) > pre.stamp_of(102) &&
+              pre.stamp_of(102) > pre.stamp_of(103),
+              "(f1) pre-fix: root-last restamp makes the deepest checkpoint oldest (the bug)");
+        pre.insert(200); pre.insert(201); pre.insert(202);
+        check(!pre.present(103) && !pre.present(102) && !pre.present(101),
+              "(f1) pre-fix: another chat evicts A's deepest checkpoints first");
+        check(pre.present(100),
+              "(f1) pre-fix: only the shallowest (root) checkpoint survives — resume starved");
+    }
+
+    // ---- (f2) 1M-style: chain longer than the state budget (8 checkpoints,
+    //     ring fits 4 — a 512 MiB budget vs a 1M prompt). The fixed order
+    //     keeps the deepest checkpoints; the pre-fix root-last order starves
+    //     the resume point (the 312K-of-1M analog). ----
+    {
+        const std::vector<int> chain = {100, 101, 102, 103, 104, 105, 106, 107};
+
+        ModelStateRing fixed;
+        fixed.cap = 4;
+        model_state_capture(fixed, chain, kModelStateNewBlocksAscending);
+        check(!fixed.present(100) && !fixed.present(101) &&
+              !fixed.present(102) && !fixed.present(103),
+              "(f2) fixed: capture evicts the shallowest checkpoints first");
+        check(fixed.present(104) && fixed.present(105) &&
+              fixed.present(106) && fixed.present(107),
+              "(f2) fixed: 4 deepest checkpoints resident after capture");
+        check(fixed.stamp_of(104) < fixed.stamp_of(105) &&
+              fixed.stamp_of(105) < fixed.stamp_of(106) &&
+              fixed.stamp_of(106) < fixed.stamp_of(107),
+              "(f2) fixed: deepest checkpoint newest after restamp");
+        fixed.insert(200); fixed.insert(201);
+        int deepest_fixed = -1;
+        for (int b = 0; b < 8; ++b) {
+            if (fixed.present(chain[size_t(b)])) deepest_fixed = b;
+        }
+        check(deepest_fixed == 7,
+              "(f2) fixed: deepest surviving checkpoint is block 7 (not starved)");
+        check(fixed.present(107) && fixed.present(106),
+              "(f2) fixed: two deepest checkpoints survive foreign inserts");
+
+        ModelStateRing pre;
+        pre.cap = 4;
+        model_state_capture(pre, chain, kModelStateRootLastWholeChain);
+        check(pre.present(104) && pre.present(105) &&
+              pre.present(106) && pre.present(107),
+              "(f2) pre-fix: same 4 deepest resident after capture");
+        check(pre.stamp_of(107) < pre.stamp_of(106) &&
+              pre.stamp_of(106) < pre.stamp_of(105) &&
+              pre.stamp_of(105) < pre.stamp_of(104),
+              "(f2) pre-fix: root-last restamp demotes the deepest to oldest (the bug)");
+        pre.insert(200); pre.insert(201);
+        int deepest_pre = -1;
+        for (int b = 0; b < 8; ++b) {
+            if (pre.present(chain[size_t(b)])) deepest_pre = b;
+        }
+        check(deepest_pre == 5,
+              "(f2) pre-fix: deepest surviving checkpoint drops to block 5 (resume starved)");
+        check(!pre.present(107) && !pre.present(106),
+              "(f2) pre-fix: deepest checkpoints evicted first by foreign inserts");
+    }
+
+    // ---- (f3) multi-turn: turn 1 captures blocks 0..1, turn 2 captures
+    //     blocks 2..3 (first_blk=2). Fixed restamps only the NEW blocks
+    //     ascending, so the turn-2 deepest checkpoint stays newest and
+    //     turn-1 checkpoints keep their older stamps; the pre-fix
+    //     whole-chain root-last restamp demotes the turn-2 deepest below the
+    //     turn-1 root. ----
+    {
+        const std::vector<int> chain_t1 = {100, 101};
+        const std::vector<int> chain_t2 = {100, 101, 102, 103};
+
+        ModelStateRing fixed;
+        fixed.cap = 4;
+        model_state_capture(fixed, chain_t1, kModelStateNewBlocksAscending, 0);
+        model_state_capture(fixed, chain_t2, kModelStateNewBlocksAscending, 2);
+        check(fixed.stamp_of(100) < fixed.stamp_of(101) &&
+              fixed.stamp_of(101) < fixed.stamp_of(102) &&
+              fixed.stamp_of(102) < fixed.stamp_of(103),
+              "(f3) fixed: stamps ascend across turns (deepest newest)");
+        fixed.insert(200); fixed.insert(201);
+        check(fixed.present(103) && fixed.present(102),
+              "(f3) fixed: deepest checkpoints survive foreign inserts");
+
+        ModelStateRing pre;
+        pre.cap = 4;
+        model_state_capture(pre, chain_t1, kModelStateRootLastWholeChain, 0);
+        model_state_capture(pre, chain_t2, kModelStateRootLastWholeChain, 2);
+        check(pre.stamp_of(103) < pre.stamp_of(100),
+              "(f3) pre-fix: whole-chain root-last demotes the turn-2 deepest below the root (the bug)");
+        pre.insert(200); pre.insert(201);
+        check(!pre.present(103),
+              "(f3) pre-fix: deepest checkpoint evicted first (resume starved)");
+    }
+
+    // ---- (f4) pre-Audit1b equivalence: no restamp vs new-blocks-ascending
+    //     restamp yield the same relative state order (insertion order), so
+    //     the fix preserves the original state-ring LRU order. ----
+    {
+        const std::vector<int> chain_t1 = {100, 101};
+        const std::vector<int> chain_t2 = {100, 101, 102, 103};
+        ModelStateRing a, b;
+        a.cap = 4; b.cap = 4;
+        model_state_capture(a, chain_t1, kModelStateNoRestamp, 0);
+        model_state_capture(a, chain_t2, kModelStateNoRestamp, 2);
+        model_state_capture(b, chain_t1, kModelStateNewBlocksAscending, 0);
+        model_state_capture(b, chain_t2, kModelStateNewBlocksAscending, 2);
+        const bool same_order =
+            (a.stamp_of(100) < a.stamp_of(101)) == (b.stamp_of(100) < b.stamp_of(101)) &&
+            (a.stamp_of(101) < a.stamp_of(102)) == (b.stamp_of(101) < b.stamp_of(102)) &&
+            (a.stamp_of(102) < a.stamp_of(103)) == (b.stamp_of(102) < b.stamp_of(103));
+        check(same_order && a.stamp_of(100) < a.stamp_of(103),
+              "(f4) new-blocks-ascending restamp preserves the pre-Audit1b relative order");
+    }
+}
+
 int main() {
     test_constants();
     test_safe_arith();
@@ -1326,6 +1569,7 @@ int main() {
     test_prefix_capture_full_ring_sim();
     test_pinned_foreign_cap_helpers();
     test_prefix_ring_lru_model();
+    test_state_ring_eviction_model();
     test_dsa_alpha_regime_bit();
     test_apply_layernorm_f32_host();
 

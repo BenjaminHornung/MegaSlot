@@ -2106,7 +2106,9 @@ inline bool piece_contains_letter(const std::string& piece) noexcept {
     return false;
 }
 
-// B1 (Opus Window #1, Scope 3) + B-3.1a/b/c (Opus Window #1 re-audit P2):
+// B1 (Opus Window #1, Scope 3) + B-3.1a/b/c (Opus Window #1 re-audit P2)
+// + Audit2b re-audit P1 (raw-token-id repeat detection; digit normalization
+// reverted):
 // content-phase anti-loop guard with UNION window-coverage semantics.
 // Replaces the old "trailing 24-gram repeated 4x anywhere in the window"
 // rule, which cut valid structured output (zero matrices, identical JSON rows,
@@ -2140,28 +2142,32 @@ inline bool piece_contains_letter(const std::string& piece) noexcept {
 //     loops of any period <= ~256 tokens. B3 (Opus Window #2 P2): the exemption
 //     is NOT absolute — identical JSON rows with alphabetic keys at >= 300‰
 //     letter ratio satisfy BOTH thresholds and are cut after the sustained
-//     window (documented behavior, pinned by tests). B3 also (a) normalizes
-//     ASCII digit runs before n-gram hashing so counter loops with incrementing
-//     numbers read as exact repeats, and (b) counts Unicode letters (Cyrillic,
-//     CJK, Hangul, kana, Latin-1, ...) toward the lexical density, so
-//     non-ASCII paragraph loops are cut too.
+//     window (documented behavior, pinned by tests). B3 keeps counting Unicode
+//     letters (Cyrillic, CJK, Hangul, kana, Latin-1, ...) toward the lexical
+//     density, so non-ASCII paragraph loops are cut too. B3's digit-run
+//     normalization was REVERTED (Audit2b re-audit of 3b62808, P1): repeat
+//     detection uses RAW token ids, so digit-varying periodic content —
+//     counter loops, training log lines, distinct SQL inserts, sentences with
+//     varying figures — is NOT cut (normalization had made rows that differ
+//     only in numbers hash identically, cutting valid output at ~row 115-176).
+//     A missed counter loop is acceptable; a false cut of valid output is not.
 //
 // Union window coverage metric (deterministic, O(window), zero-allocation):
 // over the sliding window of the last kWindowCap content tokens, hash every
 // kNGramLen-token n-gram (FNV-1a, ThinkLoopDetector::hash_ngram) of the ring's
-// token ids. B3 (Opus Window #2 P2): observe() stores digit-normalized ids —
-// any piece containing an ASCII digit is mapped to a placeholder id derived
-// from the piece with every maximal digit run collapsed to a single '#'
-// (normalized_ring_token), so a counter loop ("Step 1 ... Step 2 ...") reads
-// as an exact repeat instead of all-distinct ids; pieces without digits and
-// tokens pushed without text keep their raw ids. For each
-// distinct n-gram hash occurring >= kMinRepeats times, mark every window token
-// position covered by ANY of its occurrence spans; the metric is the fraction
-// of window tokens covered by the union over ALL such repeated n-grams, in
-// permille of the window size. For a pure period-P loop every position is
-// covered whenever P <= ~kWindowCap/kMinRepeats (256 for 1024/4), so periods
-// 8..256 all read ~1000‰ (the old single-n-gram max read only ~24/P); the
-// coverage collapses for P > ~256, exactly recovering the period range the
+// RAW token ids as pushed by observe() (Audit2b re-audit P1: the B3 digit
+// normalization — mapping every digit-containing piece to a placeholder id
+// with digit runs collapsed to '#' — was reverted because it made rows that
+// differ only in numbers read as exact repeats and cut valid output).
+// Digit-varying periodic content (counters, logs, SQL inserts, figures)
+// therefore keeps all-distinct ids, no n-gram repeats, and is NOT cut.
+// For each distinct n-gram hash occurring >= kMinRepeats times, mark every
+// window token position covered by ANY of its occurrence spans; the metric is
+// the fraction of window tokens covered by the union over ALL such repeated
+// n-grams, in permille of the window size. For a pure period-P loop every
+// position is covered whenever P <= ~kWindowCap/kMinRepeats (256 for 1024/4),
+// so periods 8..256 all read ~1000‰ (the old single-n-gram max read only
+// ~24/P); the coverage collapses for P > ~256, exactly recovering the period range the
 // original trailing-n-gram rule caught. The metric never consults prompt
 // n-grams, so the old prompt-quote raise bypass (raise=false) is inherent:
 // echoed prompt text can never desensitize the guard. (64-bit FNV-1a hash
@@ -2258,50 +2264,14 @@ struct PersistentContentLoopGuard {
         }
     }
 
-    // B3 (Opus Window #2 P2): digit-run normalization for the coverage metric.
-    // A counter loop ("Step 1 ... Step 2 ... Step 3 ...") emits a different
-    // token id per counter value, so no kNGramLen-gram ever repeats and union
-    // coverage stays ~0 — the loop would never stop. observe() therefore maps
-    // any piece containing an ASCII digit to a placeholder token id derived
-    // from the piece text with every maximal digit run collapsed to a single
-    // '#' (FNV-1a over the normalized bytes): counter values then hash
-    // identically (" 1" / " 42" -> " #") while pieces that differ in non-digit
-    // bytes still hash differently. Pieces without digits keep their raw token
-    // id, so ordinary text is unaffected. Placeholder ids are negative (vocab
-    // ids are >= 0) and can never collide with a raw id; two distinct
-    // normalized pieces collide with probability ~2^-63 per pair (same order
-    // as the accepted 64-bit n-gram hash collision risk). Tokens pushed
-    // without text (push()) are never normalized.
-    static int64_t normalized_ring_token(int64_t tok, const std::string& piece) noexcept {
-        bool has_digit = false;
-        for (const unsigned char ch : piece) {
-            if (ch >= '0' && ch <= '9') { has_digit = true; break; }
-        }
-        if (!has_digit) return tok;
-        uint64_t h = 14695981039346656037ULL;
-        bool in_digit_run = false;
-        for (const unsigned char ch : piece) {
-            if (ch >= '0' && ch <= '9') {
-                if (!in_digit_run) {
-                    h ^= static_cast<uint64_t>('#');
-                    h *= 1099511628211ULL;
-                    in_digit_run = true;
-                }
-            } else {
-                in_digit_run = false;
-                h ^= static_cast<uint64_t>(ch);
-                h *= 1099511628211ULL;
-            }
-        }
-        return -1 - static_cast<int64_t>(h & 0x7FFFFFFFFFFFFFFFULL);
-    }
-
-    // Feeds one decoded content token: pushes the (B3 digit-normalized) token
-    // id, records whether its piece contains a letter (lexical density),
+    // Feeds one decoded content token: pushes the RAW token id (repeat
+    // detection runs on raw token ids — see struct doc: digit-varying
+    // periodic content such as counters/logs/SQL inserts/figures is NOT
+    // cut), records whether its piece contains a letter (lexical density),
     // appends the piece to the bounded cue/notice tail, and scans for
     // tool-call start markers.
     void observe(int64_t tok, const std::string& piece) noexcept {
-        push(normalized_ring_token(tok, piece));
+        push(tok);
         if (!piece.empty()) {
             const size_t slot =
                 static_cast<size_t>((head + kWindowCap - 1) % kWindowCap);
@@ -2498,16 +2468,20 @@ struct PersistentVerifyController {
     std::string cue_text;
     static constexpr size_t kCueEchoWindow = 48;
 
-    // P3/B1 (Opus Packet #8 + Opus Window #1) + B3 (Opus Window #2 P2):
+    // P3/B1 (Opus Packet #8 + Opus Window #1) + B3 (Opus Window #2 P2)
+    // + Audit2b re-audit P1:
     // content-phase degenerate-loop guard (persistent mode only). The
     // think-phase loop_detector never sees answer tokens, so a model that moves
     // the echo loop into the visible content phase previously generated until
     // max_tokens. B1 refined the stop rule to window-coverage semantics (see
     // PersistentContentLoopGuard): structured output below the lexical gate is
     // no longer cut, tool-call streams suspend the guard, and cue/notice echo
-    // text still hard-stops. B3: digit runs are normalized before n-gram
-    // hashing (counter loops now stop) and Unicode letters count toward the
-    // lexical density (non-ASCII loops now stop); identical JSON rows with
+    // text still hard-stops. B3: Unicode letters count toward the lexical
+    // density (non-ASCII loops now stop). Audit2b re-audit P1: repeat detection
+    // uses RAW token ids — the B3 digit-run normalization was reverted, so
+    // counter loops and other digit-varying periodic content (logs, SQL
+    // inserts, figures) are NOT cut (a missed counter loop is acceptable, a
+    // false cut of valid output is not); identical JSON rows with
     // alphabetic keys at >= 300‰ letter ratio still satisfy both thresholds
     // and stop after the sustained window (documented behavior). The guard
     // never consults prompt n-grams, so the old prompt-quote raise bypass

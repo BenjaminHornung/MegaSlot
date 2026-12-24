@@ -2266,6 +2266,248 @@ void test_audit2_json_input() {
     CHECK(r->body.find("\"error\":\"missing_file\"") != std::string::npos);
 }
 
+// ============================================================================
+// Suite 21: Audit2b A5b/c/d — idempotency hardening
+//  A5b: same request_id with DIFFERENT request fields -> 409
+//       idempotency_conflict (was: silent old-success replay that did
+//       nothing), enforced across persist + reload via the persisted "rfp".
+//  A5c: at the kMaxIdempotencyKeys cap the oldest key is evicted (FIFO) so
+//       new keys stay idempotent (was: new keys silently dropped at the cap
+//       -> a retried revive appended a second live copy).
+//  A5d: request_id longer than kMaxRequestIdBytes (128) -> 400 invalid_field
+//       (was: accepted and persisted into the snapshot op log).
+// ============================================================================
+void test_audit2b_idempotency_hardening() {
+    EnvScope env;
+
+    // ---- A5b: fingerprint mismatch -> 409, no mutation --------------------
+    {
+        nh::TombstoneHttpBridge b;
+        CHECK(b.init(enabled_cfg()));
+        CHECK(b.ingest_file("a.cpp", 1000));  // [0,1000)
+
+        nh::TombstoneApplyRequest t;
+        t.file_path = "a.cpp";
+        t.start_offset = 0;
+        t.end_offset = 1000;
+        CHECK(b.handle_apply(t).http_status == 200);  // tombstone [0,1000)
+
+        nh::TombstoneApplyRequest r1;
+        r1.file_path = "a.cpp";
+        r1.start_offset = 0;
+        r1.end_offset = 1000;
+        r1.revive = true;
+        r1.request_id = "fp-1";
+        const auto resp1 = b.handle_apply(r1);
+        CHECK(resp1.http_status == 200);
+        const auto st1 = b.stats();
+
+        // Same key + same fields -> replay (unchanged behavior).
+        const auto resp2 = b.handle_apply(r1);
+        CHECK(resp2.http_status == 200);
+        CHECK(resp2.body.find("\"idempotent_replay\":true") != std::string::npos);
+        CHECK(b.stats().bitmap_tokens == st1.bitmap_tokens);
+
+        // Same key + DIFFERENT range -> 409 idempotency_conflict, no mutation.
+        nh::TombstoneApplyRequest r_diff = r1;
+        r_diff.end_offset = 500;
+        const auto resp3 = b.handle_apply(r_diff);
+        CHECK(resp3.http_status == 409);
+        CHECK(resp3.body.find("\"error\":\"idempotency_conflict\"") !=
+              std::string::npos);
+        CHECK(b.stats().bitmap_tokens == st1.bitmap_tokens);
+        CHECK(b.stats().journal_commits == st1.journal_commits);
+
+        // Same key + different revive flag -> 409.
+        nh::TombstoneApplyRequest r_flag = r1;
+        r_flag.revive = false;
+        const auto resp4 = b.handle_apply(r_flag);
+        CHECK(resp4.http_status == 409);
+        CHECK(resp4.body.find("idempotency_conflict") != std::string::npos);
+        CHECK(b.stats().bitmap_tokens == st1.bitmap_tokens);
+
+        // Same key + different file -> 409.
+        nh::TombstoneApplyRequest r_file = r1;
+        r_file.file_path = "b.cpp";
+        CHECK(b.handle_apply(r_file).http_status == 409);
+        CHECK(b.stats().bitmap_tokens == st1.bitmap_tokens);
+
+        // Same conflict via the JSON route.
+        const auto resp6 = b.route_dispatch(
+            "POST", nh::kTombstoneApplyPath,
+            "{\"file_path\":\"a.cpp\",\"start_offset\":0,\"end_offset\":500,"
+            "\"revive\":true,\"request_id\":\"fp-1\"}");
+        CHECK(resp6.has_value() && resp6->http_status == 409);
+        CHECK(resp6->body.find("idempotency_conflict") != std::string::npos);
+        CHECK(b.stats().bitmap_tokens == st1.bitmap_tokens);
+
+        // Matching retry via the JSON route still replays.
+        const auto resp7 = b.route_dispatch(
+            "POST", nh::kTombstoneApplyPath,
+            "{\"file_path\":\"a.cpp\",\"start_offset\":0,\"end_offset\":1000,"
+            "\"revive\":true,\"request_id\":\"fp-1\"}");
+        CHECK(resp7.has_value() && resp7->http_status == 200);
+        CHECK(resp7->body.find("\"idempotent_replay\":true") != std::string::npos);
+        CHECK(b.stats().bitmap_tokens == st1.bitmap_tokens);
+
+        // Fingerprint survives persist + reload ("rfp" in the op log): same
+        // fields replay, different fields still conflict after the round-trip.
+        const std::string dir = make_temp_dir("idem_fp_persist");
+        nh::TombstoneHttpBridge c;
+        nh::TombstoneHttpConfig cfg = enabled_cfg();
+        cfg.snapshot_path = dir;
+        CHECK(c.init(cfg));
+        CHECK(c.ingest_file("a.cpp", 1000));
+        CHECK(c.handle_apply(t).http_status == 200);
+        CHECK(c.handle_apply(r1).http_status == 200);
+        const auto cst = c.stats();
+        std::string err;
+        CHECK(c.persist(&err));
+
+        nh::TombstoneHttpBridge d;
+        nh::TombstoneHttpConfig dcfg = enabled_cfg();
+        dcfg.snapshot_path = dir;
+        dcfg.load_on_init = true;
+        CHECK(d.init(dcfg));
+        CHECK(d.enabled());
+        const auto dresp1 = d.handle_apply(r1);  // same fields after reload
+        CHECK(dresp1.http_status == 200);
+        CHECK(dresp1.body.find("\"idempotent_replay\":true") != std::string::npos);
+        CHECK(d.stats().bitmap_tokens == cst.bitmap_tokens);
+        const auto dresp2 = d.handle_apply(r_diff);  // different fields
+        CHECK(dresp2.http_status == 409);
+        CHECK(dresp2.body.find("idempotency_conflict") != std::string::npos);
+        CHECK(d.stats().bitmap_tokens == cst.bitmap_tokens);
+    }
+
+    // ---- A5d: request_id length cap (128 bytes) ----------------------------
+    {
+        nh::TombstoneHttpBridge b;
+        CHECK(b.init(enabled_cfg()));
+        CHECK(b.ingest_file("a.cpp", 100));
+
+        // Exactly 128 bytes: accepted end-to-end (execute + replay).
+        nh::TombstoneApplyRequest ok;
+        ok.file_path = "a.cpp";
+        ok.start_offset = 0;
+        ok.end_offset = 100;
+        ok.request_id = std::string(nh::kMaxRequestIdBytes, 'k');
+        CHECK(b.handle_apply(ok).http_status == 200);
+        const auto replay = b.handle_apply(ok);
+        CHECK(replay.http_status == 200);
+        CHECK(replay.body.find("\"idempotent_replay\":true") != std::string::npos);
+
+        // 129 bytes via the C++ API -> 400 invalid_field (defense in depth).
+        nh::TombstoneApplyRequest over = ok;
+        over.request_id = std::string(nh::kMaxRequestIdBytes + 1, 'k');
+        const auto r_over = b.handle_apply(over);
+        CHECK(r_over.http_status == 400);
+        CHECK(r_over.body.find("\"error\":\"invalid_field\"") != std::string::npos);
+
+        // 200 KB via the JSON route -> 400 invalid_field (was: accepted and
+        // saved into the snapshot op log).
+        const std::string big_id(200 * 1024, 'x');
+        const std::string big_body =
+            "{\"file_path\":\"a.cpp\",\"start_offset\":0,\"end_offset\":100,"
+            "\"request_id\":\"" + big_id + "\"}";
+        const auto r_big =
+            b.route_dispatch("POST", nh::kTombstoneApplyPath, big_body);
+        CHECK(r_big.has_value() && r_big->http_status == 400);
+        CHECK(r_big->body.find("\"error\":\"invalid_field\"") != std::string::npos);
+
+        // Exactly 128 via the JSON route is accepted.
+        const std::string id128(nh::kMaxRequestIdBytes, 'y');
+        const std::string body128 =
+            "{\"file_path\":\"a.cpp\",\"start_offset\":0,\"end_offset\":100,"
+            "\"request_id\":\"" + id128 + "\"}";
+        const auto r_128 =
+            b.route_dispatch("POST", nh::kTombstoneApplyPath, body128);
+        CHECK(r_128.has_value() && r_128->http_status == 200);
+    }
+
+    // ---- A5c: cap behavior — oldest key evicted (FIFO), new keys stay
+    //      idempotent --------------------------------------------------------
+    {
+        nh::TombstoneHttpBridge b;
+        CHECK(b.init(enabled_cfg()));
+        // 16 files x 512 tokens; ingest appends each file's span at the
+        // current journal tail, so file f owns [f*512, (f+1)*512). Tombstone
+        // each fully, then revive single tokens round-robin (local offsets
+        // 0..255 per file stay cheap to scan; local offsets 256..511 remain
+        // dead for the at-cap probes).
+        const size_t kFiles = 16;
+        const size_t kTokensPerFile = 512;
+        for (size_t f = 0; f < kFiles; ++f) {
+            const std::string file = "cap_" + std::to_string(f) + ".cpp";
+            CHECK(b.ingest_file(file, kTokensPerFile));
+            nh::TombstoneApplyRequest t;
+            t.file_path = file;
+            t.start_offset = f * kTokensPerFile;
+            t.end_offset = (f + 1) * kTokensPerFile;
+            CHECK(b.handle_apply(t).http_status == 200);
+        }
+        const size_t kCap = nh::kMaxIdempotencyKeys;  // 4096
+        const auto stats_before = b.stats();
+        for (size_t i = 0; i < kCap; ++i) {
+            const size_t f = i % kFiles;
+            const size_t local = i / kFiles;
+            nh::TombstoneApplyRequest r;
+            r.file_path = "cap_" + std::to_string(f) + ".cpp";
+            r.start_offset = f * kTokensPerFile + local;
+            r.end_offset = f * kTokensPerFile + local + 1;
+            r.revive = true;
+            r.request_id = "rk" + std::to_string(i);
+            CHECK(b.handle_apply(r).http_status == 200);
+        }
+        const auto st_full = b.stats();
+        CHECK(st_full.bitmap_tokens == stats_before.bitmap_tokens + kCap);
+
+        // One more key AT the cap: executes AND is cached (oldest key "rk0"
+        // evicted FIFO). Pre-fix the new key was silently dropped.
+        nh::TombstoneApplyRequest r_new;
+        r_new.file_path = "cap_0.cpp";  // ingested first -> owns [0,512)
+        r_new.start_offset = kCap / kFiles;  // 256: local 0..255 revived, 256 still dead
+        r_new.end_offset = kCap / kFiles + 1;
+        r_new.revive = true;
+        r_new.request_id = "rk" + std::to_string(kCap);
+        const auto resp_new = b.handle_apply(r_new);
+        CHECK(resp_new.http_status == 200);
+        CHECK(resp_new.body.find("\"idempotent_replay\":true") == std::string::npos);
+        const auto st_after_new = b.stats();
+        CHECK(st_after_new.bitmap_tokens == st_full.bitmap_tokens + 1);
+
+        // Retry of the NEW key: idempotent replay, no second live copy.
+        // (Pre-fix: not cached -> re-executed -> appended a second copy.)
+        const auto resp_retry = b.handle_apply(r_new);
+        CHECK(resp_retry.http_status == 200);
+        CHECK(resp_retry.body.find("\"idempotent_replay\":true") != std::string::npos);
+        CHECK(b.stats().bitmap_tokens == st_after_new.bitmap_tokens);
+
+        // Fingerprint still enforced at the cap: same key, different range.
+        nh::TombstoneApplyRequest r_new_diff = r_new;
+        r_new_diff.start_offset = kCap / kFiles + 1;
+        r_new_diff.end_offset = kCap / kFiles + 2;
+        const auto resp_conflict = b.handle_apply(r_new_diff);
+        CHECK(resp_conflict.http_status == 409);
+        CHECK(resp_conflict.body.find("idempotency_conflict") != std::string::npos);
+        CHECK(b.stats().bitmap_tokens == st_after_new.bitmap_tokens);
+
+        // Documented FIFO trade-off: the evicted oldest key "rk0" is forgotten,
+        // so its retry re-executes (revive appends again). This assertion
+        // proves the eviction actually happened (oldest-first).
+        nh::TombstoneApplyRequest r_evicted;
+        r_evicted.file_path = "cap_0.cpp";
+        r_evicted.start_offset = 0;
+        r_evicted.end_offset = 1;
+        r_evicted.revive = true;
+        r_evicted.request_id = "rk0";
+        const auto resp_evicted = b.handle_apply(r_evicted);
+        CHECK(resp_evicted.http_status == 200);
+        CHECK(resp_evicted.body.find("\"idempotent_replay\":true") == std::string::npos);
+        CHECK(b.stats().bitmap_tokens == st_after_new.bitmap_tokens + 1);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2301,6 +2543,7 @@ int main() {
     test_audit2_request_id_idempotency();
     test_audit2_snapshot_hardening();
     test_audit2_json_input();
+    test_audit2b_idempotency_hardening();
 
     // env cleanup between/after sub-tests
     CHECK(hf::env::get(nh::kTombstoneJournalEnvVar) == nullptr);

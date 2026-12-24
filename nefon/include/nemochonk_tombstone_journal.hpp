@@ -403,10 +403,19 @@ public:
     // Pre-allocates capacity for one more span registration for file_id so a
     // subsequent register_span cannot fail on vector/map growth. Call before
     // the mutation phase (Opus Audit Window #2 P1 exception safety).
+    // Audit2b A5a: grow GEOMETRICALLY when full (reserve(max(16, cap*2)))
+    // instead of reserve(size()+1) on every call — the old per-edit reserve
+    // reallocated the span vector on every edit (quadratic total copy cost:
+    // 32k edits took ~4.7 s instead of ~14 ms). Over-allocation stays bounded
+    // at ~2x capacity; no shrink/re-reserve per call.
     void reserve_span_slot(const std::string& file_id) {
-        spans_.reserve(spans_.size() + 1);
+        if (spans_.size() == spans_.capacity()) {
+            spans_.reserve(std::max<size_t>(16, spans_.capacity() * 2));
+        }
         auto& slots = file_to_slots_[file_id];
-        slots.reserve(slots.size() + 1);
+        if (slots.size() == slots.capacity()) {
+            slots.reserve(std::max<size_t>(16, slots.capacity() * 2));
+        }
     }
 
     std::vector<TokenSpan> supersede_all_for_file(const std::string& file_id) {
@@ -607,8 +616,18 @@ public:
 
         // ---- phase 2: remaining allocations, still pre-mutation ------------
         bitmap_.resize(app_end);  // grow-first: the only large allocation
-        entries_.reserve(entries_.size() + 1);
-        checkpoints_.reserve(checkpoints_.size() + 1);
+        // Audit2b A5a: geometric growth when full instead of
+        // reserve(size()+1) per edit — the old per-edit reserve reallocated
+        // entries_/checkpoints_ on every edit (quadratic total copy cost).
+        // Bounded at ~2x capacity; the +1 headroom the mutation phase needs
+        // is preserved either way.
+        if (entries_.size() == entries_.capacity()) {
+            entries_.reserve(std::max<size_t>(16, entries_.capacity() * 2));
+        }
+        if (checkpoints_.size() == checkpoints_.capacity()) {
+            checkpoints_.reserve(
+                std::max<size_t>(16, checkpoints_.capacity() * 2));
+        }
         if (new_token_count > 0) {
             index_.reserve_span_slot(file_id);
         }

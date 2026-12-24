@@ -935,9 +935,15 @@ void test_k_codec_vs_wht() {
       }
     }
     check_certified(codec, 0, K, n, d, Qeval, nq, 11);
-    // Audit2 P2-7: auto mode now counts overflow too (n - cap dropped tokens,
-    // saturating the 4-bit counter). Was: counter stayed 0 in auto mode.
-    CHECK(codec.overflow_counter(0) == 15);  // n=1024, cap=20 -> 1004 dropped -> saturates
+    // Audit2b A1: auto top-frac mode (default residual_tau <= 0) reports the
+    // overflow counter as NOT applicable — every token is a candidate, so
+    // "dropped" would be n - cap and the 4-bit counter would sit saturated at
+    // 15 for any normal-sized chunk, saying nothing (Audit2 P2-7 overcorrected
+    // the previous permanently-0 behavior). The counter stays 0 and
+    // overflow_counter_applicable() is false; explicit-tau mode (Suite 5) is
+    // where the counter is counted.
+    CHECK(!codec.overflow_counter_applicable());
+    CHECK(codec.overflow_counter(0) == 0);
   }
 }
 
@@ -1378,6 +1384,7 @@ void test_outlier_store() {
     CHECK(c1.fit_chunk_basis(0, K.data(), n));
     CHECK(c1.encode_keys(0, K.data(), n));
     CHECK(c1.outlier_count(0) == 15);      // capped at 2 %
+    CHECK(c1.overflow_counter_applicable());  // explicit tau -> counter counted
     CHECK(c1.overflow_counter(0) == 3);    // 18 candidates - 15 cap = 3 dropped
     // chunk tau = max residual OUTSIDE the table (dropped candidates included)
     double max_nonstored = 0.0;
@@ -1440,6 +1447,7 @@ void test_outlier_store() {
     CHECK(codec.encode_keys(0, Kflood.data(), n));
     const size_t cap = (size_t)(0.02 * (double)n);  // 40
     CHECK(codec.outlier_count(0) == cap);           // cap holds under the flood
+    CHECK(codec.overflow_counter_applicable());     // explicit tau -> counted
     CHECK(codec.overflow_counter(0) == 15);         // 4-bit counter saturated
     std::vector<float> Q(8 * d), buf(d);
     for (float& v : Q) v = static_cast<float>(rng.normal());
@@ -1455,7 +1463,7 @@ void test_outlier_store() {
                 cap, codec.overflow_counter(0));
   }
 
-  // --- auto mode (tau <= 0): top-2 % by residual, counter counts overflow ---
+  // --- auto mode (tau <= 0): top-2 % by residual, counter NOT applicable ---
   {
     TestRng rng(0xA070A0DEULL);
     const size_t n = 1024;
@@ -1470,12 +1478,14 @@ void test_outlier_store() {
     CHECK(codec.fit_chunk_basis(0, K.data(), n));
     CHECK(codec.encode_keys(0, K.data(), n));
     CHECK(codec.outlier_count(0) == (size_t)(0.02 * (double)n));
-    // Audit2 P2-7: auto mode counts overflow (n - cap = 1004 dropped -> saturates).
-    CHECK(codec.overflow_counter(0) == 15);
+    // Audit2b A1: auto mode leaves the counter at 0 and reports it N/A (was:
+    // P2-7 counted n - cap = 1004 dropped -> saturated at 15, uninformative).
+    CHECK(!codec.overflow_counter_applicable());
+    CHECK(codec.overflow_counter(0) == 0);
     CHECK(codec.chunk_tau(0) >= 0.0);
-    // Re-encode resets the counter (P2-7), then it saturates again.
+    // Re-encode keeps the counter at 0 in auto mode.
     CHECK(codec.encode_keys(0, K.data(), n));
-    CHECK(codec.overflow_counter(0) == 15);
+    CHECK(codec.overflow_counter(0) == 0);
   }
 
   // --- cap = 0: no store, tau = max residual, bound via sqrt(tau) ---

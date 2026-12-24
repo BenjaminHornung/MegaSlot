@@ -36,14 +36,24 @@
 //   the deterministic 200 "enabled":false body is returned BEFORE the body is
 //   looked at, so invalid/oversize JSON still gets the identical response.
 //
-// Idempotency (Opus Audit Window #2 P2-3): clients that retry POST apply MUST
-// send a unique "request_id" string. The first execution stores its response
-// under that key (cap kMaxIdempotencyKeys); any retry with the same key
-// returns the stored response with "idempotent_replay":true and performs NO
-// mutation — a retried revive can no longer append a second live copy. Keys
-// are persisted in the op log ("rid") and rebuilt on snapshot replay. dry_run
-// requests neither consult nor populate the key cache; without a request_id
-// the historical execute-every-time behavior is unchanged.
+// Idempotency (Opus Audit Window #2 P2-3 + Audit2b A5b/c/d): clients that
+// retry POST apply MUST send a unique "request_id" string (<= kMaxRequestIdBytes
+// = 128 bytes; longer ids are rejected with 400 invalid_field). The first
+// execution stores its response under that key together with a fingerprint of
+// the request fields (file/range/revive/dry_run/append/scores/attention); any
+// retry with the same key AND matching fingerprint returns the stored response
+// with "idempotent_replay":true and performs NO mutation — a retried revive can
+// no longer append a second live copy. A retry with the same key but DIFFERENT
+// fields is rejected with 409 idempotency_conflict and mutates nothing. The key
+// cache holds at most kMaxIdempotencyKeys entries; when full, the OLDEST key is
+// evicted (FIFO) so new keys stay idempotent — a retry of an evicted key
+// re-executes (documented trade-off; range-level idempotency still makes
+// re-applied tombstones no-ops, but a re-executed revive appends again).
+// Keys (and their fingerprints, as "rfp") are persisted in the op log and
+// rebuilt on snapshot replay; entries rebuilt from pre-Audit2b snapshots
+// without "rfp" accept any retry (legacy wildcard). dry_run requests neither
+// consult nor populate the key cache; without a request_id the historical
+// execute-every-time behavior is unchanged.
 //
 // dry_run honesty (Opus Audit Window #2 P2-2): a dry_run response reports the
 // would-be tombstoned/appended counts AND the computed downstream impact
@@ -101,6 +111,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -153,6 +164,9 @@ inline constexpr size_t kMaxJsonBodyBytes = 256ull << 10;     // route body cap
 inline constexpr size_t kMaxSnapshotBytes = 256ull << 20;     // snapshot file cap
 // Opus Audit Window #2 P2-3: cap on remembered request_id idempotency keys.
 inline constexpr size_t kMaxIdempotencyKeys = 4096;
+// Audit2b A5d: cap on the request_id (idempotency key) length in bytes so an
+// oversized key can never enter the key cache or the persisted op log.
+inline constexpr size_t kMaxRequestIdBytes = 128;
 inline constexpr int kJsonMaxDepth = 64;
 
 // ============================================================================
@@ -608,7 +622,12 @@ inline bool is_blank(std::string_view s) {
 // under the final name. Returns false with err set on failure.
 inline bool fsync_file(const std::string& path, std::string* err) {
 #if defined(_MSC_VER)
-    const int fd = _open(path.c_str(), _O_RDONLY | _O_BINARY);
+    // Audit2b A5e: _commit requires a handle opened FOR WRITING — on an
+    // _O_RDONLY handle it fails with EBADF, so the snapshot tmp file was
+    // never actually flushed to stable storage on Windows. Open read-write
+    // (no _O_TRUNC: the file already exists with its full contents) so
+    // _commit flushes. Not runtime-testable on non-Windows builds; documented.
+    const int fd = _open(path.c_str(), _O_RDWR | _O_BINARY);
     if (fd < 0) {
         if (err) *err = "fsync open failed";
         return false;
@@ -618,7 +637,13 @@ inline bool fsync_file(const std::string& path, std::string* err) {
     if (!ok && err) *err = "fsync failed";
     return ok;
 #else
-    const int fd = ::open(path.c_str(), O_RDONLY);
+    // Audit2b A5f: POSIX.1 requires the descriptor to be open for writing
+    // for fsync() (EBADF otherwise); Linux tolerates O_RDONLY. Open O_RDWR
+    // first and fall back to O_RDONLY for read-only files (best effort).
+    int fd = ::open(path.c_str(), O_RDWR);
+    if (fd < 0) {
+        fd = ::open(path.c_str(), O_RDONLY);
+    }
     if (fd < 0) {
         if (err) *err = "fsync open failed: " + std::string(std::strerror(errno));
         return false;
@@ -830,6 +855,11 @@ private:
         // request that produced this op (persisted as "rid", rebuilt on
         // replay so retried requests stay idempotent across restarts).
         std::string request_id;
+        // Audit2b A5b: fingerprint of the request fields (persisted as "rfp")
+        // so a replayed key-cache entry can reject same-key/different-field
+        // retries with 409 idempotency_conflict after a snapshot reload.
+        // 0 = legacy wildcard (op from a pre-Audit2b snapshot without "rfp").
+        uint64_t request_fp = 0;
     };
 
     struct ApplyResult {
@@ -875,9 +905,21 @@ private:
         tombstone_journal::ZeroChangeCertificate last_cert{};
         bool has_last_cert = false;
         std::vector<OpRecord> ops;  // append-only op log (persistence source)
-        // Opus Audit Window #2 P2-3: request_id -> stored first response.
-        // Capped at kMaxIdempotencyKeys; rebuilt from the op log on replay.
-        std::unordered_map<std::string, ApplyResult> idempotency;
+        // Opus Audit Window #2 P2-3 + Audit2b A5b/c: request_id -> stored
+        // first response + request fingerprint. Capped at kMaxIdempotencyKeys
+        // (oldest key evicted FIFO when full); rebuilt from the op log on
+        // replay.
+        struct IdempotencyEntry {
+            ApplyResult response;
+            // Audit2b A5b: fingerprint of the request fields that must match
+            // for a retry to be honored; 0 = legacy wildcard (accept any
+            // retry — entry rebuilt from a pre-Audit2b snapshot without rfp).
+            uint64_t fingerprint = 0;
+        };
+        std::unordered_map<std::string, IdempotencyEntry> idempotency;
+        // Audit2b A5c: FIFO insertion order of the idempotency keys, used for
+        // oldest-first eviction when the cache reaches kMaxIdempotencyKeys.
+        std::deque<std::string> idempotency_fifo;
     };
 
     struct RangePlan {
@@ -925,7 +967,17 @@ private:
     static void exec_range(State& st, const std::string& file,
                            const RangePlan& plan, size_t append_tokens,
                            bool revive, ApplyResult& res,
-                           const std::string& request_id = "");
+                           const std::string& request_id = "",
+                           uint64_t request_fp = 0);
+    // Audit2b A5b: FNV-1a 64 fingerprint over the request fields that define
+    // "the same request" for idempotency replays (file, ranges, revive,
+    // dry_run, append_tokens, top_k, scores, attention, reason).
+    static uint64_t fingerprint_request(const TombstoneApplyRequest& req);
+    // Audit2b A5b/c: insert (or replace) a key-cache entry, evicting the
+    // oldest key (FIFO) when the cache is at kMaxIdempotencyKeys so new keys
+    // stay idempotent instead of silently re-executing on retry.
+    static void store_idempotency(State& st, const std::string& rid,
+                                  const ApplyResult& res, uint64_t fingerprint);
     static void run_cert_impl(State& st, const std::vector<float>& scores,
                               size_t top_k, ApplyResult* res);
     static void apply_impl(State& st, const TombstoneHttpConfig& cfg,
@@ -1343,7 +1395,8 @@ inline void TombstoneHttpBridge::exec_range(State& st, const std::string& file,
                                             const RangePlan& plan,
                                             size_t append_tokens, bool revive,
                                             ApplyResult& res,
-                                            const std::string& request_id) {
+                                            const std::string& request_id,
+                                            uint64_t request_fp) {
     namespace tj = tombstone_journal;
     if (revive) {
         // Append-only restoration: supersede nothing (the covered spans are
@@ -1364,7 +1417,7 @@ inline void TombstoneHttpBridge::exec_range(State& st, const std::string& file,
         }
         grow_revidx(st);
         st.ops.push_back(OpRecord{OpKind::Revive, file, plan.start, plan.end, 0,
-                                  request_id});
+                                  request_id, request_fp});
         res.revived = true;
         ++res.commits;
         res.appended_tokens +=
@@ -1388,7 +1441,8 @@ inline void TombstoneHttpBridge::exec_range(State& st, const std::string& file,
     }
     grow_revidx(st);
     st.ops.push_back(OpRecord{OpKind::Apply, file, plan.start, plan.end,
-                              static_cast<uint64_t>(append_tokens), request_id});
+                              static_cast<uint64_t>(append_tokens), request_id,
+                              request_fp});
     ++res.commits;
     res.tombstoned_bits += entry.newly_tombstoned_tokens;
     res.appended_tokens += entry.appended_token_end - entry.appended_token_start;
@@ -1416,6 +1470,80 @@ inline void TombstoneHttpBridge::exec_range(State& st, const std::string& file,
     }
 }
 
+// Audit2b A5b: FNV-1a 64 over the canonical encoding of every request field
+// that defines "the same request" for an idempotency replay. A retried
+// request_id whose fields hash differently than the cached first request
+// conflicts (409 idempotency_conflict) instead of silently returning the old
+// response. schema_version is excluded (validation-only, no execution
+// semantics once accepted); request_id itself is the map key, not hashed.
+inline uint64_t TombstoneHttpBridge::fingerprint_request(
+    const TombstoneApplyRequest& req) {
+    uint64_t h = 14695981039346656037ULL;  // FNV-1a offset basis
+    auto mix_bytes = [&h](const void* p, size_t n) {
+        const auto* b = static_cast<const unsigned char*>(p);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= static_cast<uint64_t>(b[i]);
+            h *= 1099511628211ULL;  // FNV-1a prime
+        }
+    };
+    auto mix_u64 = [&](uint64_t v) { mix_bytes(&v, sizeof(v)); };
+    auto mix_str = [&](const std::string& s) {
+        mix_u64(s.size());
+        mix_bytes(s.data(), s.size());
+    };
+    mix_str(req.file_path);
+    mix_u64(req.start_offset);
+    mix_u64(req.end_offset);
+    mix_u64(req.dead_spans.size());
+    for (const auto& r : req.dead_spans) {
+        mix_u64(r.first);
+        mix_u64(r.second);
+    }
+    mix_u64(req.append_tokens);
+    mix_u64(req.revive ? 1 : 0);
+    mix_u64(req.dry_run ? 1 : 0);
+    mix_u64(req.top_k);
+    mix_u64(req.scores.size());
+    for (const float f : req.scores) {
+        mix_bytes(&f, sizeof(f));
+    }
+    mix_u64(req.attention.size());
+    for (const auto& kv : req.attention) {
+        mix_u64(kv.first);
+        mix_u64(kv.second);
+    }
+    mix_str(req.reason);
+    return h;
+}
+
+// Audit2b A5b/c: insert (or replace) a key-cache entry. When the cache is at
+// kMaxIdempotencyKeys the OLDEST key (FIFO insertion order) is evicted first,
+// so a new request_id is still remembered and its retries stay idempotent —
+// previously new keys were silently dropped at the cap and a retried revive
+// appended a second live copy. Trade-off (documented in the header docs): a
+// retry of an evicted key re-executes.
+inline void TombstoneHttpBridge::store_idempotency(State& st,
+                                                   const std::string& rid,
+                                                   const ApplyResult& res,
+                                                   uint64_t fingerprint) {
+    if (rid.empty()) {
+        return;
+    }
+    const auto it = st.idempotency.find(rid);
+    if (it != st.idempotency.end()) {
+        it->second.response = res;
+        it->second.fingerprint = fingerprint;
+        return;
+    }
+    while (st.idempotency.size() >= kMaxIdempotencyKeys &&
+           !st.idempotency_fifo.empty()) {
+        st.idempotency.erase(st.idempotency_fifo.front());
+        st.idempotency_fifo.pop_front();
+    }
+    st.idempotency.emplace(rid, State::IdempotencyEntry{res, fingerprint});
+    st.idempotency_fifo.push_back(rid);
+}
+
 inline void TombstoneHttpBridge::apply_impl(State& st,
                                             const TombstoneHttpConfig& cfg,
                                             const TombstoneApplyRequest& req,
@@ -1423,12 +1551,34 @@ inline void TombstoneHttpBridge::apply_impl(State& st,
     (void)cfg;
     namespace tj = tombstone_journal;
 
-    // Opus Audit Window #2 P2-3: idempotency key lookup (first write wins).
-    // A retried request returns the stored first response and mutates nothing.
+    // Audit2b A5d: defense-in-depth cap on the idempotency key length (the
+    // JSON parser enforces the same cap) so an oversized key can never enter
+    // the key cache or the persisted op log via the C++ API either.
+    if (req.request_id.size() > kMaxRequestIdBytes) {
+        res.http_status = 400;
+        res.error = "invalid_field";
+        res.message = "request_id exceeds kMaxRequestIdBytes (128 bytes)";
+        return;
+    }
+
+    // Opus Audit Window #2 P2-3 + Audit2b A5b: idempotency key lookup (first
+    // write wins). A retried request with the same key AND a matching request
+    // fingerprint returns the stored first response and mutates nothing; the
+    // same key with DIFFERENT fields is a conflict (409), not a replay.
+    // Fingerprint 0 is a legacy wildcard (entry rebuilt from a pre-Audit2b
+    // snapshot without "rfp") and accepts any retry.
     if (!req.request_id.empty() && !req.dry_run) {
         const auto it = st.idempotency.find(req.request_id);
         if (it != st.idempotency.end()) {
-            res = it->second;
+            const uint64_t fp = fingerprint_request(req);
+            if (it->second.fingerprint != 0 && it->second.fingerprint != fp) {
+                res.http_status = 409;
+                res.error = "idempotency_conflict";
+                res.message =
+                    "request_id was already used with different request fields";
+                return;
+            }
+            res = it->second.response;
             res.idempotent_replay = true;
             res.dry_run = false;
             return;
@@ -1643,11 +1793,21 @@ inline void TombstoneHttpBridge::apply_impl(State& st,
     // Pre-allocate everything the exec loop can grow (P1 strong guarantee):
     // op log, per-file span list, and the reverse-index block array sized for
     // the post-apply token space — so no allocation failure can strand a
-    // half-applied request.
-    st.ops.reserve(st.ops.size() + plans.size());
+    // half-applied request. Audit2b A5a: grow GEOMETRICALLY when full instead
+    // of reserve(size + plans) on every request — the old per-request reserve
+    // reallocated the op log / span list on every single-plan request
+    // (quadratic total copy cost over many edits). Growth stays bounded at
+    // ~2x capacity (no unbounded over-allocation).
+    if (st.ops.size() + plans.size() > st.ops.capacity()) {
+        st.ops.reserve(std::max(st.ops.size() + plans.size(),
+                                std::max<size_t>(16, st.ops.capacity() * 2)));
+    }
     const auto fspit = st.file_spans.find(req.file_path);
-    if (fspit != st.file_spans.end()) {
-        fspit->second.reserve(fspit->second.size() + plans.size());
+    if (fspit != st.file_spans.end() &&
+        fspit->second.size() + plans.size() > fspit->second.capacity()) {
+        fspit->second.reserve(
+            std::max(fspit->second.size() + plans.size(),
+                     std::max<size_t>(16, fspit->second.capacity() * 2)));
     }
     const size_t want_blocks =
         blocks_for_tokens(static_cast<size_t>(expected_total));
@@ -1655,13 +1815,17 @@ inline void TombstoneHttpBridge::apply_impl(State& st,
         st.revidx.resize_blocks(want_blocks);
     }
 
+    // Audit2b A5b: request fingerprint, computed once per request (only when
+    // a key is present) and carried into the op log ("rfp") and key cache.
+    const uint64_t req_fp =
+        req.request_id.empty() ? 0 : fingerprint_request(req);
     for (const RangePlan& p : plans) {
         if (p.idempotent) {
             res.idempotent_replay = true;
             continue;
         }
         exec_range(st, req.file_path, p, req.append_tokens, req.revive, res,
-                   req.request_id);
+                   req.request_id, req_fp);
         if (res.http_status >= 400) {
             return;  // unreachable: all failure modes pre-validated above
         }
@@ -1680,12 +1844,13 @@ inline void TombstoneHttpBridge::apply_impl(State& st,
     res.applied = (res.commits > 0);
     res.journal_seq = st.journal.commit_seq();
 
-    // Opus Audit Window #2 P2-3: remember the outcome under the client's
-    // request_id so a retried POST returns this response instead of
-    // re-executing (a retried revive can no longer append a second copy).
-    if (!req.request_id.empty() && res.http_status == 200 &&
-        st.idempotency.size() < kMaxIdempotencyKeys) {
-        st.idempotency[req.request_id] = res;
+    // Opus Audit Window #2 P2-3 + Audit2b A5b/c: remember the outcome under
+    // the client's request_id (with its request fingerprint) so a retried
+    // POST returns this response instead of re-executing (a retried revive
+    // can no longer append a second copy). At the kMaxIdempotencyKeys cap the
+    // oldest key is evicted (FIFO) so new keys stay idempotent.
+    if (!req.request_id.empty() && res.http_status == 200) {
+        store_idempotency(st, req.request_id, res, req_fp);
     }
 }
 
@@ -1979,6 +2144,14 @@ inline bool TombstoneHttpBridge::request_from_json(
             err = "request_id must be a string";
             return false;
         }
+        // Audit2b A5d: cap the idempotency key length so an oversized id can
+        // never enter the key cache or be persisted into the snapshot op log
+        // (previously a 200 KB id was accepted and saved). Surfaced by the
+        // caller as 400 invalid_field.
+        if (req.request_id.size() > kMaxRequestIdBytes) {
+            err = "request_id exceeds kMaxRequestIdBytes (128 bytes)";
+            return false;
+        }
     }
     if (const JsonValue* v = root.find("top_k")) {
         uint64_t n = 0;
@@ -2186,6 +2359,10 @@ inline bool TombstoneHttpBridge::persist_locked(const std::string& dir,
                 if (!op.request_id.empty()) {
                     json += ",\"rid\":";
                     detail::json_write_string(json, op.request_id);
+                    // Audit2b A5b: persist the request fingerprint so the
+                    // replayed key-cache entry can reject same-key /
+                    // different-field retries after a reload.
+                    json += ",\"rfp\":" + std::to_string(op.request_fp);
                 }
                 break;
             case OpKind::Revive:
@@ -2196,6 +2373,7 @@ inline bool TombstoneHttpBridge::persist_locked(const std::string& dir,
                 if (!op.request_id.empty()) {
                     json += ",\"rid\":";
                     detail::json_write_string(json, op.request_id);
+                    json += ",\"rfp\":" + std::to_string(op.request_fp);
                 }
                 break;
         }
@@ -2477,16 +2655,26 @@ inline bool TombstoneHttpBridge::replay_snapshot_text(State& fresh,
                 }
                 rid = p->text;
             }
+            // Audit2b A5b: optional request fingerprint ("rfp"); absent in
+            // pre-Audit2b snapshots -> 0 = legacy wildcard (accept any retry).
+            uint64_t rfp = 0;
+            if (const JsonValue* p = op.find("rfp")) {
+                if (!detail::json_as_u64(*p, rfp)) {
+                    return corrupt("op rfp");
+                }
+            }
             auto read_field = [&](const char* key, uint64_t& out) {
                 const JsonValue* p = op.find(key);
                 if (p == nullptr) return false;
                 return detail::json_as_u64(*p, out);
             };
             // Rebuild the stored response for an op that carried a request_id
-            // (P2-3): core fields the replay can know honestly.
-            auto store_idempotency = [&](const ApplyResult& dummy) {
-                if (rid.empty() ||
-                    fresh.idempotency.size() >= kMaxIdempotencyKeys) {
+            // (P2-3): core fields the replay can know honestly. Audit2b A5b/c:
+            // stored together with the op's request fingerprint via the same
+            // evict-oldest store path as the live code; over-long legacy rids
+            // (A5d, pre-cap snapshots) are not cached.
+            auto rebuild_idem_entry = [&](const ApplyResult& dummy) {
+                if (rid.empty() || rid.size() > kMaxRequestIdBytes) {
                     return;
                 }
                 ApplyResult stored;
@@ -2498,7 +2686,7 @@ inline bool TombstoneHttpBridge::replay_snapshot_text(State& fresh,
                 stored.appended_tokens = dummy.appended_tokens;
                 stored.erratum = dummy.erratum;
                 stored.journal_seq = fresh.journal.commit_seq();
-                fresh.idempotency[rid] = std::move(stored);
+                store_idempotency(fresh, rid, stored, rfp);
             };
             if (kindv->text == "ingest") {
                 if (!read_field("tokens", a)) return corrupt("op.tokens");
@@ -2535,12 +2723,12 @@ inline bool TombstoneHttpBridge::replay_snapshot_text(State& fresh,
                 }
                 ApplyResult dummy;
                 exec_range(fresh, file, plan, static_cast<size_t>(c),
-                           /*revive=*/false, dummy, rid);
+                           /*revive=*/false, dummy, rid, rfp);
                 if (dummy.http_status >= 400) {
                     if (err) *err = "replay apply failed: " + dummy.message;
                     return false;
                 }
-                store_idempotency(dummy);
+                rebuild_idem_entry(dummy);
             } else if (kindv->text == "revive") {
                 if (!read_field("start", a) || !read_field("end", b)) {
                     return corrupt("op revive fields");
@@ -2554,12 +2742,13 @@ inline bool TombstoneHttpBridge::replay_snapshot_text(State& fresh,
                     return false;
                 }
                 ApplyResult dummy;
-                exec_range(fresh, file, plan, 0, /*revive=*/true, dummy, rid);
+                exec_range(fresh, file, plan, 0, /*revive=*/true, dummy, rid,
+                           rfp);
                 if (dummy.http_status >= 400) {
                     if (err) *err = "replay revive failed: " + dummy.message;
                     return false;
                 }
-                store_idempotency(dummy);
+                rebuild_idem_entry(dummy);
             } else {
                 return corrupt("unknown op kind");
             }

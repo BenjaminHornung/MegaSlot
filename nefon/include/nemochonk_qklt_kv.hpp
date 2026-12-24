@@ -13,7 +13,10 @@
 //     256K chunk (A = (Sq + rho*tr(Sq)/d*I)^{1/2}, E = A*U, D = U^T*A^{-1}),
 //     plus an UNWEIGHTED residual outlier store (||k - k_hat||^2 > tau),
 //     capped at 2 % of tokens, with a 4-bit saturating overflow counter
-//     (robust against Base64/ASCII floods). Never weighted, never QKLT for V.
+//     (robust against Base64/ASCII floods). The counter is counted and
+//     applicable ONLY in explicit-tau mode (residual_tau > 0); in auto
+//     top-frac mode it is reported as not applicable (Audit2b A1 — see
+//     overflow_counter_applicable()). Never weighted, never QKLT for V.
 //   - WHT-V2 for V only: 96 B/token (randomized Hadamard H' = H*diag(s)/sqrt(128),
 //     8 groups x 32 dims, 2-bit codes + FP16 scale + FP16 zero-point per group;
 //     exact scheme from paket3/src/25_kv_k2v2.py `grp(V,2,true)`).
@@ -998,7 +1001,10 @@ struct QkltKVConfig {
   uint32_t key_code_bytes = kKeyCodeBytes;    // 32 (K32); 64 for the L2 code
   uint32_t max_bits_per_dim = 8;              // 8 (K32); 12 for L2
   float ridge_rho = 0.02f;                    // metric ridge (rank invariance)
-  float residual_tau = 0.0f;                  // >0: ||r||^2 threshold; <=0: auto top-frac
+  float residual_tau = 0.0f;                  // >0: ||r||^2 threshold (overflow
+                                              //   counter counted+applicable);
+                                              // <=0: auto top-frac (counter N/A,
+                                              //   Audit2b A1)
   float max_outlier_frac = 0.02f;             // 2 % cap
   bool store_residual_norms = true;           // Packet #7 guard (+1 B/tok)
   uint32_t value_bits = 2;                    // WHT-V2
@@ -1088,7 +1094,8 @@ constexpr double qklt_kv_exact_total_bytes(uint64_t tokens, uint32_t layers,
 
 // ---------------------------------------------------------------------------
 // HybridQkltKvCodec: chunk-local QKLT-K32 for K + WHT-V2 for V + unweighted
-// residual outlier store (2 % cap, 4-bit saturating overflow counter) +
+// residual outlier store (2 % cap, 4-bit saturating overflow counter — counted
+// only in explicit-tau mode, see overflow_counter_applicable(), Audit2b A1) +
 // per-token residual norms (Packet #7 Cauchy-Schwarz guard).
 // ---------------------------------------------------------------------------
 class HybridQkltKvCodec {
@@ -1215,10 +1222,16 @@ class HybridQkltKvCodec {
       });
       stored.assign(cand.begin(), cand.begin() + cap);
       // 4-bit saturating overflow counter: dropped candidates (flood proof).
-      // Audit2 P2-7: count in AUTO mode too (was: only when residual_tau > 0,
-      // which left the counter permanently 0 in the default config). In auto
-      // mode cand = all n tokens, so dropped = n - cap whenever the cap binds.
-      {
+      // Audit2b A1: count ONLY in explicit-tau mode (residual_tau > 0), where
+      // "dropped" means above-threshold outliers the cap could not store — a
+      // real flood signal. In auto top-frac mode (residual_tau <= 0, the
+      // default) cand is ALL n tokens, so dropped = n - cap whenever the cap
+      // binds: Audit2 P2-7's auto-mode counting made the counter sit
+      // saturated at 15 for any normal-sized chunk, saying nothing (the
+      // pre-P2-7 permanently-0 behavior was equally uninformative). Auto mode
+      // therefore leaves the counter at 0 and reports it as not applicable
+      // via overflow_counter_applicable().
+      if (cfg_.residual_tau > 0.0f) {
         const uint64_t dropped = static_cast<uint64_t>(cand.size() - cap);
         ch.overflow_counter = static_cast<uint8_t>(std::min<uint64_t>(
             15ull, static_cast<uint64_t>(ch.overflow_counter) + dropped));
@@ -1442,6 +1455,17 @@ class HybridQkltKvCodec {
   uint8_t overflow_counter(uint32_t chunk_idx) const {
     const KeyChunk* ch = find_chunk(chunk_idx);
     return ch ? ch->overflow_counter : 0;
+  }
+  // Audit2b A1: whether the overflow counter is meaningful for this config.
+  // True only in explicit-tau mode (residual_tau > 0): there the counter
+  // counts above-threshold outlier candidates the 2 % cap could not store.
+  // In auto top-frac mode (residual_tau <= 0, the default) every token is a
+  // candidate, so the counter would saturate at 15 for any normal-sized chunk
+  // and carry no information — consumers must treat overflow_counter() as
+  // N/A (not applicable), not as a flood signal. The counter is left at 0 in
+  // auto mode.
+  bool overflow_counter_applicable() const noexcept {
+    return cfg_.residual_tau > 0.0f;
   }
   double chunk_tau(uint32_t chunk_idx) const {
     const KeyChunk* ch = find_chunk(chunk_idx);

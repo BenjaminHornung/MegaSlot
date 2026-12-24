@@ -11392,6 +11392,14 @@ void NemoChonkEngine::set_pending_prefix_breakpoints(std::vector<int> offsets) {
     pending_prefix_breakpoints_ = std::move(offsets);
 }
 
+// Touch sites (live prefill hit, parked-session resume, restore_longest_prefix):
+// restamp the given chain in REVERSE position order (root last) across BOTH
+// rings, so the chain root holds the newest last_use and is evicted last.
+// NOTE (Audit2b B): the save_prefix_boundaries capture tail does NOT use this
+// helper anymore — it restamps the KV ring whole-chain root-newest but the
+// state ring only for the new blocks in ascending order (deepest checkpoint
+// newest), preserving the pre-Audit1b state-ring LRU order. The state-ring
+// root-last order at the touch sites below is unchanged from before Audit1b.
 void NemoChonkEngine::touch_chain_root_last_locked(const std::vector<Hash128>& hashes, int n_blocks) {
     const int lim = std::min(n_blocks, static_cast<int>(hashes.size()));
     stamp_chain_root_last(lim, [&](int b) {
@@ -12663,26 +12671,53 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
         }
     }
 
-    // Audit A-2.1b + B1 (Opus Window #2 P2): re-stamp the ENTIRE chain (blocks
-    // 0..last_blk-1) in REVERSE position order (root last) after the final capture
-    // batch, so the chain root holds the newest last_use and is evicted LAST by
-    // other chats' inserts. Blocks are inserted from block 0 upwards, so without
-    // this the root is the OLDEST block of its chain and a full ring evicts it
-    // first, stranding the rest (the chain is hash-chained: without block 0 no
-    // later block is restorable). B1: restamping only the newly captured
-    // blk_entries was insufficient — on later turns the new tail held a newer
-    // last_use than block 0 (captured on an earlier turn), so another chat's
-    // inserts evicted the root before the tail and stranded the tail blocks.
-    // resolve_prefix_hashes_locked rebuilds the whole chain's hashes (fast path:
-    // cached last_prefix_hashes_ + per-block token memcmp; otherwise blake3 from
-    // the seed) and touch_chain_root_last_locked stamps root-last across both
-    // rings. Only blocks present in the rings are restamped; no new blocks
-    // (blk_entries empty) keeps the previous behavior (no restamp).
+    // Audit A-2.1b + B1 (Opus Window #2 P2) + Audit2b B (Opus 5.6 re-audit P2):
+    // re-stamp after the final capture batch, but SPLIT by ring.
+    // KV ring: keep the B1 whole-chain root-newest restamp — blocks
+    // 0..last_blk-1 in REVERSE position order (root last), so the chain root
+    // holds the newest last_use and is evicted LAST by other chats' inserts.
+    // Without it the root is the OLDEST block of its chain and a full ring
+    // evicts it first, stranding the rest (the chain is hash-chained: without
+    // block 0 no later block is restorable). B1: restamping only the newly
+    // captured blk_entries was insufficient — on later turns the new tail held
+    // a newer last_use than block 0 (captured on an earlier turn), so another
+    // chat's inserts evicted the root before the tail and stranded the tail.
+    // State ring: do NOT restamp root-last. A checkpoint's usefulness grows
+    // with depth (the deepest checkpoint is the resume point closest to
+    // cur_pos_), so root-last stamping makes the deepest checkpoint the OLDEST
+    // entry and a full state ring (e.g. 512 MiB vs a 1M prompt) evicts it
+    // first — the prompt could then only resume at a shallow checkpoint
+    // (~312K of 1M). Audit2b B: restamp states for the NEW blocks
+    // (blk_entries) only, in normal ASCENDING block order (deepest newest) —
+    // the pre-Audit1b insertion-order LRU, which the insert loop already
+    // establishes; the explicit restamp keeps that order stable across the
+    // batch loop. Older checkpoints keep their previous last_use (unchanged
+    // from before Audit1b). resolve_prefix_hashes_locked rebuilds the whole
+    // chain's hashes (fast path: cached last_prefix_hashes_ + per-block token
+    // memcmp; otherwise blake3 from the seed). Only entries present in the
+    // rings are restamped; no new blocks (blk_entries empty) keeps the
+    // previous behavior (no restamp). touch_chain_root_last_locked (which
+    // restamps BOTH rings root-last) is intentionally not used here; it
+    // remains in use at the live-hit / parked-resume / restore touch sites,
+    // whose state-ring order is unchanged from before Audit1b.
     if (!blk_entries.empty()) {
         std::lock_guard<std::mutex> lk(prefix_mtx_);
         std::vector<Hash128> chain_hashes;
         resolve_prefix_hashes_locked(history_ids_.data(), last_blk, chain_hashes);
-        touch_chain_root_last_locked(chain_hashes, last_blk);
+        // KV ring: whole chain, root newest (reverse position order) — B1.
+        const int kv_lim = std::min(last_blk, static_cast<int>(chain_hashes.size()));
+        stamp_chain_root_last(kv_lim, [&](int b) {
+            if (auto kit = prefix_kv_ring_.find(chain_hashes[size_t(b)]); kit != prefix_kv_ring_.end()) {
+                kit->second.last_use = ++prefix_clock_;
+            }
+        });
+        // State ring: new blocks only, ascending block order (deepest newest) —
+        // Audit2b B; preserves the pre-Audit1b state-ring LRU order.
+        for (const auto& be : blk_entries) {
+            if (auto sit = prefix_state_ring_.find(be.h); sit != prefix_state_ring_.end()) {
+                sit->second.last_use = ++prefix_clock_;
+            }
+        }
     }
 
     if (kind != CkptKind::Decode && disk_spill_.enabled() && !blk_entries.empty()) {

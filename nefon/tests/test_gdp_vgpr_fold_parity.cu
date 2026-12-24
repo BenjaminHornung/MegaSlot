@@ -20,7 +20,13 @@
 //      the kernel (rsqrtf + warp reductions) and applies __expf(g_log), while
 //      the fold path consumes host-normalized k/q and a host-computed linear
 //      g = expf(g_log); the FP accumulation order also differs. Mathematically
-//      equivalent Householder recurrence => small relative tolerance:
+//      equivalent Householder recurrence => dual tolerance (Audit2b re-audit
+//      P2: an elementwise RELATIVE bound is meaningless for near-zero state
+//      values — the Opus FP32 model measured C2 1.8e-2 / C3 state 8.7e-3
+//      elementwise while the L2 norm error is ~1e-7). Section C requires
+//      BOTH criteria:
+//        1. norm-based:  ||a-b||_2 / max(||b||_2, 1e-6) < 1e-5
+//        2. absolute:    max_i |a_i - b_i| <= 1e-5 (per-element)
 //        C1 outputs       fold(mc=0,m=8) vs H3(M=8) from the same S0
 //        C2 commit state  fold(mc=5,m=0) vs H3(M=5) from the same S0
 //        C3 mixed         fold(mc=3,m=5) vs H3(M=3) then H3(M=5) carry-over
@@ -135,19 +141,42 @@ size_t count_deviating_words(const std::vector<float>& a,
     return bad;
 }
 
-// Max relative difference with a magnitude floor (tolerance check vs H3).
-float max_rel_diff(const std::vector<float>& a, const std::vector<float>& b,
-                   float* max_abs_out = nullptr) {
-    float max_rel = 0.0f, max_abs = 0.0f;
+// Section C cross-path tolerance (Audit2b re-audit P2): an elementwise
+// RELATIVE bound is meaningless for near-zero state values (Opus FP32 model:
+// C2 1.8e-2, C3 state 8.7e-3 elementwise, while the L2 norm error is ~1e-7),
+// so section C requires BOTH criteria:
+//   1. norm-based relative: ||a-b||_2 / max(||b||_2, kH3NormEps) < kH3TolNormRel
+//   2. per-element absolute: max_i |a_i - b_i| <= kH3TolAbs
+constexpr float kH3TolNormRel = 1e-5f;  // norm-based relative bound
+constexpr float kH3TolAbs = 1e-5f;      // per-element absolute bound
+constexpr float kH3NormEps = 1e-6f;     // floor for ||b||_2 in the denominator
+
+// Both section C tolerance metrics for one tensor pair. Norms accumulate in
+// double so the 196608-element state cannot overflow/underflow FP32.
+struct H3TolMetrics {
+    float rel_l2 = 0.0f;   // ||a-b||_2 / max(||b||_2, kH3NormEps)
+    float max_abs = 0.0f;  // max_i |a_i - b_i|
+};
+
+H3TolMetrics h3_tol_metrics(const std::vector<float>& a,
+                            const std::vector<float>& b) {
+    H3TolMetrics m;
     const size_t n = std::min(a.size(), b.size());
+    double diff_sq = 0.0, ref_sq = 0.0;
     for (size_t i = 0; i < n; ++i) {
-        const float d = std::fabs(a[i] - b[i]);
-        max_abs = std::max(max_abs, d);
-        const float denom = std::max(std::fabs(b[i]), 1e-6f);
-        max_rel = std::max(max_rel, d / denom);
+        const double d = std::fabs(static_cast<double>(a[i]) -
+                                   static_cast<double>(b[i]));
+        if (d > static_cast<double>(m.max_abs)) {
+            m.max_abs = static_cast<float>(d);
+        }
+        diff_sq += d * d;
+        const double bb = static_cast<double>(b[i]);
+        ref_sq += bb * bb;
     }
-    if (max_abs_out) *max_abs_out = max_abs;
-    return max_rel;
+    const double denom =
+        std::max(std::sqrt(ref_sq), static_cast<double>(kH3NormEps));
+    m.rel_l2 = static_cast<float>(std::sqrt(diff_sq) / denom);
+    return m;
 }
 
 // ---- shape constants (Core v6 GDP-H3: H_QK == H_V == 24, DK=128, DV=64, R=3) ----
@@ -168,8 +197,6 @@ constexpr size_t kFoldKStride  = size_t(kHeads) * kR * kDK;  // 9216
 constexpr size_t kFoldVStride  = size_t(kHeads) * kR * kDV;  // 4608
 constexpr size_t kFoldQStride  = size_t(kHeads) * kDK;       // 3072
 constexpr size_t kFoldBGStride = size_t(kHeads) * 4;         // 96
-
-constexpr float kH3TolRel = 1e-3f;  // cross-path tolerance (see header note)
 
 struct Inputs {
     // H3 path inputs.
@@ -432,11 +459,11 @@ void test_vs_h3_reference(const Inputs& in, Dev& d) {
         const std::vector<float> h3_out = d.get_out(d.out_h3, size_t(8) * kHeads * kDV);
         check(gpu_fold(d, in.S0, 0, 0, 8, d.out_fold), "C1: fold launch returns true");
         const std::vector<float> fold_out = d.get_out(d.out_fold, size_t(8) * kHeads * kDV);
-        float max_abs = 0.0f;
-        const float rel = max_rel_diff(fold_out, h3_out, &max_abs);
-        std::printf("[C1] outputs vs H3: max_rel=%.3e max_abs=%.3e (tol rel<%.0e)\n",
-                    rel, max_abs, kH3TolRel);
-        check(rel < kH3TolRel, "C1: fold outputs match H3 reference within tolerance");
+        const H3TolMetrics m = h3_tol_metrics(fold_out, h3_out);
+        std::printf("[C1] outputs vs H3: rel_l2=%.3e max_abs=%.3e (tol rel_l2<%.0e, max_abs<=%.0e)\n",
+                    m.rel_l2, m.max_abs, kH3TolNormRel, kH3TolAbs);
+        check(m.rel_l2 < kH3TolNormRel && m.max_abs <= kH3TolAbs,
+              "C1: fold outputs match H3 (norm-rel < 1e-5 AND max-abs <= 1e-5)");
     }
 
     // C2: committed state — fold(mc=5,m=0,out=null) vs H3(M=5), both from S0.
@@ -445,11 +472,11 @@ void test_vs_h3_reference(const Inputs& in, Dev& d) {
         const std::vector<float> h3_state = d.get_state(n_state);
         check(gpu_fold(d, in.S0, 0, 5, 0, nullptr), "C2: fold commit-only launch returns true");
         const std::vector<float> fold_state = d.get_state(n_state);
-        float max_abs = 0.0f;
-        const float rel = max_rel_diff(fold_state, h3_state, &max_abs);
-        std::printf("[C2] committed state vs H3: max_rel=%.3e max_abs=%.3e (tol rel<%.0e)\n",
-                    rel, max_abs, kH3TolRel);
-        check(rel < kH3TolRel, "C2: fold committed state matches H3 within tolerance");
+        const H3TolMetrics m = h3_tol_metrics(fold_state, h3_state);
+        std::printf("[C2] committed state vs H3: rel_l2=%.3e max_abs=%.3e (tol rel_l2<%.0e, max_abs<=%.0e)\n",
+                    m.rel_l2, m.max_abs, kH3TolNormRel, kH3TolAbs);
+        check(m.rel_l2 < kH3TolNormRel && m.max_abs <= kH3TolAbs,
+              "C2: fold committed state matches H3 (norm-rel < 1e-5 AND max-abs <= 1e-5)");
     }
 
     // C3: mixed — fold(mc=3,m=5) vs H3(M=3) then H3(M=5) carry-over from token 3.
@@ -473,13 +500,15 @@ void test_vs_h3_reference(const Inputs& in, Dev& d) {
         const std::vector<float> fold_out = d.get_out(d.out_fold, size_t(5) * kHeads * kDV);
         const std::vector<float> fold_state = d.get_state(n_state);
 
-        float abs_o = 0.0f, abs_s = 0.0f;
-        const float rel_o = max_rel_diff(fold_out, h3_out, &abs_o);
-        const float rel_s = max_rel_diff(fold_state, h3_state3, &abs_s);
-        std::printf("[C3] mixed vs H3: out max_rel=%.3e (abs %.3e), state max_rel=%.3e (abs %.3e)\n",
-                    rel_o, abs_o, rel_s, abs_s);
-        check(rel_o < kH3TolRel, "C3: fold mixed outputs match H3 within tolerance");
-        check(rel_s < kH3TolRel, "C3: fold committed state matches H3 within tolerance");
+        const H3TolMetrics m_o = h3_tol_metrics(fold_out, h3_out);
+        const H3TolMetrics m_s = h3_tol_metrics(fold_state, h3_state3);
+        std::printf("[C3] mixed vs H3: out rel_l2=%.3e max_abs=%.3e, state rel_l2=%.3e max_abs=%.3e (tol rel_l2<%.0e, max_abs<=%.0e)\n",
+                    m_o.rel_l2, m_o.max_abs, m_s.rel_l2, m_s.max_abs,
+                    kH3TolNormRel, kH3TolAbs);
+        check(m_o.rel_l2 < kH3TolNormRel && m_o.max_abs <= kH3TolAbs,
+              "C3: fold mixed outputs match H3 (norm-rel < 1e-5 AND max-abs <= 1e-5)");
+        check(m_s.rel_l2 < kH3TolNormRel && m_s.max_abs <= kH3TolAbs,
+              "C3: fold committed state matches H3 (norm-rel < 1e-5 AND max-abs <= 1e-5)");
     }
 }
 

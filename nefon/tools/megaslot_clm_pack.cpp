@@ -174,7 +174,11 @@ void print_usage(FILE* f) {
         "    are inert to the CLM sidecar (load_tier1 skips them, Tier-2 queries never\n"
         "    match them). ClmHeader.model_hash64 is 0 (adopt semantics); the content\n"
         "    hash lives in the NFPCK header. v1 containers are rejected; re-pack.\n"
-        "  - --verify/--extract load the whole payload in RAM (about the container size).\n"
+        "  - --verify/--extract need ~2.6x the container size in RAM, not just the\n"
+        "    container size: the whole payload is loaded and held while the record\n"
+        "    array, pack-payload copy and manifest parse buffers are also live\n"
+        "    (payload copy + manifest buffers). Plan memory accordingly for large\n"
+        "    containers (Audit2b A3 doc fix; no behavior change).\n"
         "  - Extract refuses unsafe entry paths (absolute/rooted/drive-letter/'..').\n"
         "  - Duplicate input relative paths and duplicate manifest entry paths are\n"
         "    hard errors (no silent data loss).\n",

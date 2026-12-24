@@ -2952,22 +2952,29 @@ static void test_persistent_content_guard_union_coverage_b31() {
     }
 }
 
-// B3 (Opus Window #2 P2): loop-guard gap fixes — digit-run normalization
-// (counter loops with incrementing numbers), Unicode letter counting
-// (Cyrillic/CJK/Hangul/kana/Latin-1 paragraph loops), and the documented
-// behavior for identical JSON rows with alphabetic keys (>= 300‰ letter ratio
-// satisfies both thresholds and stops after the sustained window).
+// B3 (Opus Window #2 P2) + Audit2b re-audit P1 (raw-token-id repeat
+// detection): Unicode letter counting (Cyrillic/CJK/Hangul/kana/Latin-1
+// paragraph loops still cut), the documented behavior for identical JSON rows
+// with alphabetic keys (>= 300‰ letter ratio satisfies both thresholds and
+// stops after the sustained window), and the REVERTED digit-run normalization:
+// repeat detection uses raw token ids, so digit-varying periodic content
+// (counter loops, 400 distinct SQL inserts, 400 training log lines, sentences
+// with varying figures, JSON records with varying numbers) MUST NOT be cut —
+// a missed counter loop is acceptable, a false cut of valid output is not.
 static void test_persistent_content_guard_b3_window2_p2() {
     std::printf("[17/17] test_persistent_content_guard_b3_window2_p2\n");
 
     int64_t pat24[24];
     for (int i = 0; i < 24; ++i) pat24[i] = 500 + i; // 24 distinct token ids
 
-    // (1) Counter loop: periodic 12-token paragraph whose only variation is an
-    //     incrementing counter. Raw ids differ per counter value (no 24-gram
-    //     repeats -> coverage ~0, the pre-fix gap); digit-run normalization
-    //     collapses the counter pieces so the loop reads as a period-12 repeat
-    //     and MUST stop after the sustained window.
+    // (1) Counter loop (Audit2b re-audit P1): periodic 12-token paragraph whose
+    //     only variation is an incrementing counter. Repeat detection uses RAW
+    //     token ids, so the counter pieces keep all-distinct ids, no 24-gram
+    //     ever repeats, union coverage stays ~0 and the loop MUST NOT be cut
+    //     (it runs to max_tokens; a missed counter loop is acceptable, a false
+    //     cut of valid output is not). The lexical gate does NOT exempt this
+    //     stream (word pieces keep lexical >= 300‰) — the raw-id coverage gate
+    //     is what protects it.
     {
         PersistentContentLoopGuard g;
         const auto r = run_content_stream(g, 3200, [&](int i) {
@@ -2979,28 +2986,18 @@ static void test_persistent_content_guard_b3_window2_p2() {
             }
             return std::make_pair(static_cast<int64_t>(31000 + k), word_piece(k));
         });
-        std::printf("  [17/17] counter-loop  coverage=%4d lexical=%4d stopped=%d tokens_at_stop=%d\n",
+        std::printf("  [17/17] counter-loop  coverage=%4d lexical=%4d stopped=%d warm_checks=%d\n",
                     r.first_check_coverage, r.first_check_lexical,
-                    r.stopped ? 1 : 0, r.tokens_at_stop);
-        check(r.first_check_coverage >= 990,
-              "B3: counter loop coverage saturates after digit-run normalization");
+                    r.stopped ? 1 : 0, r.warm_checks_run);
+        check(r.first_check_coverage < 990,
+              "Audit2b P1: counter loop raw ids keep union coverage low (no 24-gram repeats)");
         check(r.first_check_lexical >=
                   PersistentContentLoopGuard::kMinLexicalPermille,
-              "B3: counter loop lexical density >= threshold (word pieces)");
-        check(r.stopped && g.coverage_streak >= 32,
-              "B3: counter loop with incrementing numbers stops after 32 sustained checks");
-
-        // Pre-fix contrast: the same raw token-id sequence pushed without
-        // pieces (no normalization) never repeats a 24-gram -> coverage stays low.
-        PersistentContentLoopGuard raw;
-        for (int i = 0; i < 1024; ++i) {
-            const int k = i % 12;
-            const int cycle = i / 12;
-            raw.push(k == 11 ? static_cast<int64_t>(50000 + cycle)
-                             : static_cast<int64_t>(31000 + k));
-        }
-        check(raw.window_coverage_permille() < 990,
-              "B3: counter loop raw ids keep coverage low (the pre-fix gap)");
+              "Audit2b P1: counter loop lexical density >= threshold (lexical gate NOT the protector)");
+        check(r.warm_checks_run >= 32,
+              "Audit2b P1: counter loop sustains 32+ warm checks");
+        check(!r.stopped,
+              "Audit2b P1: counter loop with incrementing numbers is NOT cut (runs to max_tokens)");
     }
 
     // (2) Non-ASCII paragraph loops: the same repeating 24-token id loop as the
@@ -3113,24 +3110,10 @@ static void test_persistent_content_guard_b3_window2_p2() {
               "B3: identical JSON rows with alphabetic keys DO stop after the sustained window (documented)");
     }
 
-    // (5) Unit checks: digit-run normalization + Unicode letter detection.
+    // (5) Unit checks: Unicode letter detection. (The digit-normalization unit
+    //     checks were removed together with normalized_ring_token in the
+    //     Audit2b P1 revert — repeat detection uses raw token ids.)
     {
-        using G = PersistentContentLoopGuard;
-        check(G::normalized_ring_token(1, " 1") == G::normalized_ring_token(2, " 42"),
-              "B3: digit runs collapse to one placeholder (' 1' == ' 42')");
-        check(G::normalized_ring_token(1, " 1") != G::normalized_ring_token(2, " 1x"),
-              "B3: non-digit bytes still distinguish pieces");
-        check(G::normalized_ring_token(7, "word ") == 7,
-              "B3: pieces without digits keep their raw token id");
-        check(G::normalized_ring_token(7, "") == 7,
-              "B3: empty piece keeps the raw token id");
-        check(G::normalized_ring_token(1, " 1") < 0,
-              "B3: placeholder ids are negative (never collide with vocab ids)");
-        check(G::normalized_ring_token(1, "v1.2") == G::normalized_ring_token(2, "v9.9"),
-              "B3: embedded digit runs collapse ('v1.2' == 'v9.9')");
-        check(G::normalized_ring_token(1, "v1.2") != G::normalized_ring_token(2, "w1.2"),
-              "B3: differing non-digit bytes keep distinct placeholders");
-
         check(piece_contains_letter("hello"), "B3: ASCII letters detected");
         check(!piece_contains_letter("123 ,.:;"),
               "B3: digits/punctuation are not letters");
@@ -3150,6 +3133,163 @@ static void test_persistent_content_guard_b3_window2_p2() {
         check(!piece_contains_letter(""), "B3: empty piece has no letters");
         check(!piece_contains_letter("\xE6\xB1"),
               "B3: truncated UTF-8 sequence is NOT a letter (no OOB read)");
+    }
+
+    // (6) Audit2b re-audit P1 regression matrix: digit-varying periodic
+    //     content that the reverted digit normalization used to cut (400
+    //     distinct SQL inserts ~row 125, training log lines ~row 115,
+    //     sentences with varying figures ~row 176) MUST NOT be cut now.
+    //     Every stream keeps lexical density >= 300‰ (letter pieces), so the
+    //     LEXICAL gate does not exempt them — the raw-id coverage gate is what
+    //     protects them: the varying number tokens carry globally unique ids
+    //     at least every 8 tokens, so no 24-gram ever repeats and union
+    //     coverage stays ~0. (Under the reverted normalization every row
+    //     hashed identically -> coverage saturated -> cut; these tests fail
+    //     on that code.)
+    {
+        const auto expect_not_cut = [](const char* name, LoopRunResult r) {
+            std::printf("  [17/17] %-12s coverage=%4d lexical=%4d stopped=%d warm_checks=%d\n",
+                        name, r.first_check_coverage, r.first_check_lexical,
+                        r.stopped ? 1 : 0, r.warm_checks_run);
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                          "Audit2b P1: %s union coverage stays low (raw ids, no 24-gram repeats)", name);
+            check(r.first_check_coverage < 990, msg);
+            std::snprintf(msg, sizeof(msg),
+                          "Audit2b P1: %s lexical >= 300‰ (lexical gate NOT the protector)", name);
+            check(r.first_check_lexical >=
+                      PersistentContentLoopGuard::kMinLexicalPermille, msg);
+            std::snprintf(msg, sizeof(msg),
+                          "Audit2b P1: %s sustains 32+ warm checks", name);
+            check(r.warm_checks_run >= 32, msg);
+            std::snprintf(msg, sizeof(msg),
+                          "Audit2b P1: %s MUST NOT be cut", name);
+            check(!r.stopped, msg);
+        };
+
+        // (6a) 400 distinct SQL inserts, 16 tokens/row; number tokens at
+        //      k % 4 == 3 carry unique per-row ids (12/16 letter pieces).
+        {
+            static const char* kPieces[16] = {
+                "INSERT ", "INTO ", "logs ", nullptr,
+                "(id", "msg", "val", nullptr,
+                "VALUES ", "text", "num", nullptr,
+                "where ", "id=", "ok", nullptr,
+            };
+            PersistentContentLoopGuard g;
+            const auto r = run_content_stream(g, 400 * 16, [&](int i) {
+                const int row = i / 16;
+                const int k = i % 16;
+                if (k % 4 == 3) {
+                    return std::make_pair(static_cast<int64_t>(200000 + row * 4 + k / 4),
+                                          std::string(" ") + std::to_string(row * 7 + k) + " ");
+                }
+                return std::make_pair(static_cast<int64_t>(9100 + k),
+                                      std::string(kPieces[k]));
+            });
+            expect_not_cut("sql-inserts", r);
+        }
+
+        // (6b) 400 training log lines, 20 tokens/row; number tokens at
+        //      k % 4 == 2 carry unique per-row ids (15/20 letter pieces).
+        {
+            static const char* kPieces[20] = {
+                "train ", "epoch ", nullptr, "step ", "loss ",
+                "lr ", nullptr, "grad ", "norm ", "tok/s ",
+                nullptr, "batch ", "size ", "img/s ", nullptr,
+                "meter ", "top1 ", "acc ", nullptr, "done",
+            };
+            PersistentContentLoopGuard g;
+            const auto r = run_content_stream(g, 400 * 20, [&](int i) {
+                const int row = i / 20;
+                const int k = i % 20;
+                if (k % 4 == 2) {
+                    return std::make_pair(static_cast<int64_t>(300000 + row * 5 + k / 4),
+                                          std::string(" ") + std::to_string(row * 13 + k) + " ");
+                }
+                return std::make_pair(static_cast<int64_t>(9200 + k),
+                                      std::string(kPieces[k]));
+            });
+            expect_not_cut("log-lines", r);
+        }
+
+        // (6c) 400 sentences with varying figures, 14 tokens/row; figure
+        //      tokens at k % 4 == 3 carry unique per-row ids (11/14 letters).
+        {
+            static const char* kPieces[14] = {
+                "The ", "revenue ", "grew ", nullptr,
+                "percent ", "in ", "while ", nullptr,
+                "costs ", "fell ", "and ", nullptr,
+                "margin ", "stayed ",
+            };
+            PersistentContentLoopGuard g;
+            const auto r = run_content_stream(g, 400 * 14, [&](int i) {
+                const int row = i / 14;
+                const int k = i % 14;
+                if (k % 4 == 3) {
+                    return std::make_pair(static_cast<int64_t>(400000 + row * 3 + k / 4),
+                                          std::string(" ") + std::to_string(row * 5 + k) + " ");
+                }
+                return std::make_pair(static_cast<int64_t>(9300 + k),
+                                      std::string(kPieces[k]));
+            });
+            expect_not_cut("figures", r);
+        }
+
+        // (6d) 400 JSON records with varying numbers, 12 tokens/row; number
+        //      tokens at k in {4,8} carry unique per-row ids (4/12 letter
+        //      pieces = 333‰ — above the lexical gate, as in the re-audit
+        //      finding, so only the raw-id coverage gate protects them).
+        {
+            static const char* kPieces[12] = {
+                "\"id\"", ":", " ", "\"row\"", nullptr,
+                ",", "\"val\"", ":", nullptr, "\"ok\"",
+                "}", "\n",
+            };
+            PersistentContentLoopGuard g;
+            const auto r = run_content_stream(g, 400 * 12, [&](int i) {
+                const int row = i / 12;
+                const int k = i % 12;
+                if (k == 4 || k == 8) {
+                    return std::make_pair(static_cast<int64_t>(500000 + row * 2 + (k / 4 - 1)),
+                                          std::string(" ") + std::to_string(row * 11 + k) + " ");
+                }
+                return std::make_pair(static_cast<int64_t>(9400 + k),
+                                      std::string(kPieces[k]));
+            });
+            expect_not_cut("json-records", r);
+        }
+    }
+
+    // (7) Controls — what MUST still cut after the Audit2b P1 revert:
+    //     (a) a real tight natural-language paragraph loop (identical raw
+    //         token ids every 24 tokens).
+    {
+        PersistentContentLoopGuard g;
+        const auto r = run_content_stream(g, 3200, [&](int i) {
+            return std::make_pair(pat24[i % 24], word_piece(i % 24));
+        });
+        std::printf("  [17/17] nl-tight    coverage=%4d lexical=%4d stopped=%d tokens_at_stop=%d\n",
+                    r.first_check_coverage, r.first_check_lexical,
+                    r.stopped ? 1 : 0, r.tokens_at_stop);
+        check(r.first_check_coverage >= 990,
+              "Audit2b P1: tight NL loop union coverage still saturates");
+        check(r.stopped && g.coverage_streak >= 32,
+              "Audit2b P1: tight NL paragraph loop still stops after 32 sustained checks");
+    }
+    //     (b) cue/notice echo via the guard's own bounded 8 KiB tail.
+    {
+        PersistentContentLoopGuard g;
+        const std::string echo = build_cue_notice_echo(60);
+        const auto r = run_content_stream(g, 1400, [&](int i) {
+            const size_t pos = (static_cast<size_t>(i) * 32) % echo.size();
+            return std::make_pair(static_cast<int64_t>(80000 + i),
+                                  echo.substr(pos, 32));
+        });
+        std::printf("  [17/17] cue-echo    stopped=%d tokens_at_stop=%d\n",
+                    r.stopped ? 1 : 0, r.tokens_at_stop);
+        check(r.stopped,
+              "Audit2b P1: cue/notice echo still hard-stops via the internal 8 KiB tail");
     }
 }
 
