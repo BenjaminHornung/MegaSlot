@@ -65,12 +65,18 @@ __device__ __forceinline__ float nt_load_f32(const float* ptr) noexcept {
 }
 
 __device__ __forceinline__ float4 nt_load_f4(const float4* ptr) noexcept {
-    using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
-    const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ptr));
-    return make_float4(__builtin_bit_cast(float, v[0]),
-                       __builtin_bit_cast(float, v[1]),
-                       __builtin_bit_cast(float, v[2]),
-                       __builtin_bit_cast(float, v[3]));
+    // Use 4 explicit scalar uint32_t __builtin_nontemporal_load calls (ROCm 10.3 Clang
+    // miscompiles ext_vector_type(4) __builtin_nontemporal_load into a single broadcast
+    // global_load_b32). Scalar loads coalesce cleanly with guaranteed `dlc` on gfx1100.
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(ptr);
+    const uint32_t w0 = __builtin_nontemporal_load(p + 0);
+    const uint32_t w1 = __builtin_nontemporal_load(p + 1);
+    const uint32_t w2 = __builtin_nontemporal_load(p + 2);
+    const uint32_t w3 = __builtin_nontemporal_load(p + 3);
+    return make_float4(__builtin_bit_cast(float, w0),
+                       __builtin_bit_cast(float, w1),
+                       __builtin_bit_cast(float, w2),
+                       __builtin_bit_cast(float, w3));
 }
 
 __device__ __forceinline__ float f16_bits_to_f32_dev(uint16_t bits) noexcept {
