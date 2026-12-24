@@ -818,6 +818,30 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_lora_int8_cpu COMMAND test_lora_int8_cpu)
 
+    # CPU-only: Wave-7D Core-v7 K1s_int8 (sudot4/wmma_iu8) & 1-Dispatch 6/5/4 lm_head CPU Parity.
+    add_executable(test_v7_rdna3_kernels_cpu tests/test_v7_rdna3_kernels_cpu.cpp)
+    target_include_directories(test_v7_rdna3_kernels_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_v7_rdna3_kernels_cpu COMMAND test_v7_rdna3_kernels_cpu)
+
+    # CPU-only: Wave-7D Paket #6 SpecFork-GDP 7-Slot 2-Branch Lossless Verifier & EMA Auto-Shutoff.
+    add_executable(test_specfork_gdp_cpu tests/test_specfork_gdp_cpu.cpp)
+    target_include_directories(test_specfork_gdp_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_specfork_gdp_cpu COMMAND test_specfork_gdp_cpu)
+
+    # CPU-only: Wave-7D Unified 1M-8M Runtime Pipeline Bridge (EDEN + Lazy-KV + SID + SuccessorInj).
+    add_executable(test_8m_runtime_bridge_cpu tests/test_8m_runtime_bridge_cpu.cpp)
+    target_include_directories(test_8m_runtime_bridge_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_8m_runtime_bridge_cpu COMMAND test_8m_runtime_bridge_cpu)
+
+    # CPU-only: Wave-7D Paket #6 Superblock-4096 MoE Sorter, Layer-Stream H2D, DIG-MTP & Preflight Doctor.
+    add_executable(test_prefill_planner_cpu tests/test_prefill_planner_cpu.cpp)
+    target_include_directories(test_prefill_planner_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_prefill_planner_cpu COMMAND test_prefill_planner_cpu)
+
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
     target_include_directories(test_gdp_wy_shadow_cpu PRIVATE

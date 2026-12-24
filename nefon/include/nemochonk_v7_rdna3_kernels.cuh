@@ -1,0 +1,266 @@
+#pragma once
+
+// ============================================================================
+// Wave-7D #1: Core-v7 (-214 MiB VRAM Unlock) — RDNA3 (gfx1100) Kernel Header
+// ============================================================================
+// Typed host launch declarations, parameter structs, geometry constants, and
+// pure C++20 validation helpers for the standalone HIP gfx1100 Wave32 TU:
+//   csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu
+//
+// Kernels implemented strictly inside the single .cu TU (NO cross-TU __global__):
+//   1. k1s_int8_sudot4_kernel
+//        - M = 1..4 low-latency decode path via v_dot4_i32_iu8
+//          (__builtin_amdgcn_sudot4)
+//        - R = 160 = 5 x 32-element rank groups:
+//            Slot 0: groups 0..1 (r = 64), Slot 1: group 2 (r = 32),
+//            Slot 2: groups 3..4 (r = 64)
+//        - Live alpha_0 in [0, 1.15] costs 0 us (scalar multiply on groups 0..1)
+//        - Independent 2-accumulator OP-Diag/svh design:
+//            y = fma(WHT128(acc_base), svh, acc_lora)
+//        - Optional Dual-INT8 low residual for top-32 modes (group 0)
+//        - __builtin_nontemporal_load (DLC=1 MALL bypass) on streaming weights
+//   2. k1s_int8_wmma_iu8_kernel
+//        - M = 8..16 batched/speculative verify path via native RDNA3
+//          v_wmma_i32_16x16x16_iu8 (__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
+//        - Exact INT32 accumulation across each 32-element group (2 x K=16 tiles)
+//        - Live alpha_0 in [0, 1.15] and independent 2-accumulator OP-Diag/svh
+//        - __builtin_nontemporal_load (DLC=1 MALL bypass) on streaming weights
+//   3. lm_head_tiered_654_1dispatch_kernel
+//        - Single-dispatch 1,152 WGs x 128 rows = 147,456 vocab (0 extra launches)
+//        - Workgroup-uniform scalar tier selection (0 lane divergence):
+//            wg < g6_end_wg             : 6 bpw (48 u32 / 256-wt ring)
+//            g6_end_wg <= wg < g5_end_wg: 5 bpw (40 u32 / 256-wt ring)
+//            wg >= g5_end_wg            : 4 bpw (32 u32 / 256-wt ring)
+//        - Bit-exact EXL3 mul1 codebook decode (0x83DCD12Du + v_sad_u8 +
+//          FP16 FMA with 0x1eeeu / 0xc931u, matching mcg_codebook.cuh)
+//        - Writes logits through inv_perm[srow] with DLC=1 streaming loads
+//
+// Invariants:
+//   - Strictly NO __global__ or __device__ definitions in this header.
+//   - Zero VOPD (compiled with -mllvm -amdgpu-enable-vopd=0), zero grid.sync(),
+//     <= 96 VGPR target, 0/0 SGPR/VGPR spills.
+//   - Self-contained C++20 header: compiles cleanly under both hipcc and plain
+//     g++ (CPU-only tests) with -Wall -Wextra -Werror.
+// ============================================================================
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
+#include <hip/hip_runtime.h>
+#define NEFON_V7_RDNA3_HAS_HIP 1
+#else
+#define NEFON_V7_RDNA3_HAS_HIP 0
+#endif
+
+namespace hf {
+namespace nemochonk {
+namespace v7_rdna3 {
+
+#if NEFON_V7_RDNA3_HAS_HIP
+using StreamHandle = hipStream_t;
+#else
+using StreamHandle = void*;
+#endif
+
+// ----------------------------------------------------------------------------
+// Core-v7 Architectural & Kernel Geometry Constants
+// ----------------------------------------------------------------------------
+inline constexpr uint32_t kWaveSize = 32u;
+inline constexpr uint32_t kMaxVgprTarget = 96u;
+
+// K1s_int8 geometry (R = 160 = 64 + 32 + 64 = 5 x 32-element groups)
+inline constexpr uint32_t kK1sTotalRank = 160u;
+inline constexpr uint32_t kK1sGroupSize = 32u;
+inline constexpr uint32_t kK1sNumGroups = 5u;
+inline constexpr uint32_t kK1sSlot0Groups = 2u;   // groups 0..1 (r = 64)
+inline constexpr uint32_t kK1sSlot1Groups = 1u;   // group  2    (r = 32)
+inline constexpr uint32_t kK1sSlot2Groups = 2u;   // groups 3..4 (r = 64)
+inline constexpr uint32_t kK1sPackedI32PerRow = kK1sTotalRank / 4u;      // 40
+inline constexpr uint32_t kK1sPackedI32PerGroup = kK1sGroupSize / 4u;    // 8
+inline constexpr uint32_t kK1sSudot4ColsPerWg = 128u;
+inline constexpr uint32_t kK1sSudot4MaxM = 4u;
+inline constexpr uint32_t kK1sWmmaTileM = 16u;
+inline constexpr uint32_t kK1sWmmaTileN = 16u;
+inline constexpr uint32_t kK1sWmmaMinM = 8u;
+inline constexpr uint32_t kK1sWmmaMaxM = 16u;
+
+inline constexpr float kAlpha0Min = 0.0f;
+inline constexpr float kAlpha0Max = 1.15f;
+inline constexpr float kWht128InvSqrt = 0.08838834764831845f; // 1/sqrt(128)
+
+// Tiered 6/5/4 bpw lm_head geometry (1,152 WGs x 128 rows = 147,456 vocab)
+inline constexpr uint32_t kLmHeadHiddenDim = 3072u;
+inline constexpr uint32_t kLmHeadWeightsPerRing = 256u;
+inline constexpr uint32_t kLmHeadRingsPerRow = kLmHeadHiddenDim / kLmHeadWeightsPerRing; // 12
+inline constexpr uint32_t kLmHeadVocabSize = 147456u;
+inline constexpr uint32_t kLmHeadRowsPerWg = 128u;
+inline constexpr uint32_t kLmHeadTotalWgs = kLmHeadVocabSize / kLmHeadRowsPerWg; // 1,152
+inline constexpr uint32_t kLmHeadWavesPerWg = 4u;
+inline constexpr uint32_t kLmHeadRowsPerWave = kLmHeadRowsPerWg / kLmHeadWavesPerWg; // 32
+
+inline constexpr uint32_t kTier6Bpw = 6u;
+inline constexpr uint32_t kTier5Bpw = 5u;
+inline constexpr uint32_t kTier4Bpw = 4u;
+inline constexpr uint32_t kTier6WordsPerRing = 48u; // 256 * 6 / 32
+inline constexpr uint32_t kTier5WordsPerRing = 40u; // 256 * 5 / 32
+inline constexpr uint32_t kTier4WordsPerRing = 32u; // 256 * 4 / 32
+
+// Bit-exact EXL3 mul1 codebook constants (matches mcg_codebook.cuh & K1s_int8.cl)
+inline constexpr uint32_t kExl3Mul1Const = 0x83DCD12Du;
+inline constexpr uint32_t kExl3Mul1Acc = 0x6400u;
+inline constexpr uint16_t kExl3Mul1KInvF16Bits = 0x1eeeu;
+inline constexpr uint16_t kExl3Mul1KBiasF16Bits = 0xc931u;
+
+static_assert(kK1sNumGroups * kK1sGroupSize == kK1sTotalRank,
+              "R=160 must equal 5 x 32-element groups");
+static_assert(kK1sSlot0Groups + kK1sSlot1Groups + kK1sSlot2Groups == kK1sNumGroups,
+              "3-slot LoRA group partition must sum to 5");
+static_assert(kLmHeadRingsPerRow == 12u, "3072 hidden dim must equal 12 x 256 rings");
+static_assert(kLmHeadTotalWgs == 1152u, "lm_head must partition into 1,152 WGs");
+static_assert(kLmHeadTotalWgs * kLmHeadRowsPerWg == kLmHeadVocabSize,
+              "vocab must divide evenly by WG row count");
+
+// ----------------------------------------------------------------------------
+// Typed Kernel Parameter Structs
+// ----------------------------------------------------------------------------
+struct K1sSudot4Params {
+    const float* acc_base_in = nullptr;     // [M, N_out] pre-WHT base GEMV accumulator
+    const uint16_t* svh_f16 = nullptr;      // [N_out] OP-Diag / output scale (FP16 bits)
+    const int32_t* s_q8 = nullptr;          // [M, 40] packed int8x4 of s[160]
+    const float* s_scales = nullptr;        // [M, 5] per-(tok, group) scales of s
+    const int32_t* B_q8 = nullptr;          // [N_out, 40] packed int8x4 of B_cat
+    const uint16_t* B_scales_f16 = nullptr; // [N_out, 5] FP16 bits per-32-group scales
+    const int32_t* B_lo_q8 = nullptr;       // Optional [N_out, 8] Dual-INT8 low residual (g=0)
+    const uint16_t* B_lo_sc_f16 = nullptr;  // Optional [N_out] FP16 bits scale (g=0 low)
+    float* y_out = nullptr;                 // [M, N_out] final FP32 output
+    uint32_t N_out = 0u;                    // Must be > 0 and multiple of 128
+    uint32_t M = 1u;                        // Must be in [1, 4]
+    float alpha_0 = 1.0f;                   // Live Slot-0 gain in [0.0f, 1.15f]
+    uint32_t use_dual_hi = 0u;              // 0 = pure INT8, 1 = Dual-INT8 top-32 (g=0)
+};
+
+struct K1sWmmaIu8Params {
+    const float* acc_base_mat = nullptr;    // [M, N_out] post-WHT base (or pre-svh when svh_f16 != nullptr)
+    const uint16_t* svh_f16 = nullptr;      // Optional [N_out] OP-Diag / output scale (FP16 bits)
+    const int32_t* s_q8 = nullptr;          // [M, 40] packed int8x4 of s[160]
+    const float* s_scales = nullptr;        // [M, 5] per-(tok, group) scales of s
+    const int32_t* B_q8 = nullptr;          // [N_out, 40] packed int8x4 of B_cat
+    const uint16_t* B_scales_f16 = nullptr; // [N_out, 5] FP16 bits per-32-group scales
+    float* y_out = nullptr;                 // [M, N_out] final FP32 output
+    uint32_t N_out = 0u;                    // Must be > 0 and multiple of 16
+    uint32_t M = 16u;                       // Must be in [8, 16]
+    float alpha_0 = 1.0f;                   // Live Slot-0 gain in [0.0f, 1.15f]
+};
+
+struct LmHeadTiered654Params {
+    const uint16_t* h_in_f16 = nullptr;     // [3072] post-norm hidden state (FP16 bits)
+    const uint32_t* w6_buf = nullptr;       // [g6_end_wg * 128, 12 * 48] Tier-6 slab
+    const uint32_t* w5_buf = nullptr;       // [(g5_end_wg - g6_end_wg) * 128, 12 * 40] Tier-5 slab
+    const uint32_t* w4_buf = nullptr;       // [(1152 - g5_end_wg) * 128, 12 * 32] Tier-4 slab
+    const float* row_sc = nullptr;          // [147456] per-row scale (sorted order)
+    const uint32_t* inv_perm = nullptr;     // [147456] sorted_row -> original_vocab_id
+    float* logits = nullptr;                // [147456] output logits (original vocab order)
+    uint32_t g6_end_wg = 0u;                // Cumulative Tier-6 boundary (WG count in [0, 1152])
+    uint32_t g5_end_wg = 0u;                // Cumulative Tier-5 boundary (g6_end_wg <= g5_end_wg <= 1152)
+};
+
+// ----------------------------------------------------------------------------
+// Pure Host Parameter Validation Helpers
+// ----------------------------------------------------------------------------
+inline bool is_valid_alpha_0(float alpha_0) noexcept {
+    return std::isfinite(alpha_0) && alpha_0 >= kAlpha0Min && alpha_0 <= kAlpha0Max;
+}
+
+inline bool validate_k1s_sudot4_params(const K1sSudot4Params& p) noexcept {
+    if (!p.acc_base_in || !p.svh_f16 || !p.s_q8 || !p.s_scales ||
+        !p.B_q8 || !p.B_scales_f16 || !p.y_out) {
+        return false;
+    }
+    if (p.N_out == 0u || (p.N_out % kK1sSudot4ColsPerWg) != 0u) {
+        return false;
+    }
+    if (p.M < 1u || p.M > kK1sSudot4MaxM) {
+        return false;
+    }
+    if (!is_valid_alpha_0(p.alpha_0)) {
+        return false;
+    }
+    if (p.use_dual_hi > 1u) {
+        return false;
+    }
+    if (p.use_dual_hi == 1u && (!p.B_lo_q8 || !p.B_lo_sc_f16)) {
+        return false;
+    }
+    return true;
+}
+
+inline bool validate_k1s_wmma_iu8_params(const K1sWmmaIu8Params& p) noexcept {
+    if (!p.acc_base_mat || !p.s_q8 || !p.s_scales ||
+        !p.B_q8 || !p.B_scales_f16 || !p.y_out) {
+        return false;
+    }
+    if (p.N_out == 0u || (p.N_out % kK1sWmmaTileN) != 0u) {
+        return false;
+    }
+    if (p.M < kK1sWmmaMinM || p.M > kK1sWmmaMaxM) {
+        return false;
+    }
+    if (!is_valid_alpha_0(p.alpha_0)) {
+        return false;
+    }
+    return true;
+}
+
+inline bool validate_lm_head_tiered_654_params(const LmHeadTiered654Params& p) noexcept {
+    if (!p.h_in_f16 || !p.row_sc || !p.inv_perm || !p.logits) {
+        return false;
+    }
+    if (p.g6_end_wg > p.g5_end_wg || p.g5_end_wg > kLmHeadTotalWgs) {
+        return false;
+    }
+    const uint32_t w6_wgs = p.g6_end_wg;
+    const uint32_t w5_wgs = p.g5_end_wg - p.g6_end_wg;
+    const uint32_t w4_wgs = kLmHeadTotalWgs - p.g5_end_wg;
+    if (w6_wgs > 0u && !p.w6_buf) return false;
+    if (w5_wgs > 0u && !p.w5_buf) return false;
+    if (w4_wgs > 0u && !p.w4_buf) return false;
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Typed Host Launch Declarations (Graph-safe: stream arg, no sync, zero heap)
+// Defined ONLY in csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu on HIP builds.
+// ----------------------------------------------------------------------------
+#if NEFON_V7_RDNA3_HAS_HIP
+bool launch_k1s_int8_sudot4(const K1sSudot4Params& params, StreamHandle stream = nullptr);
+bool launch_k1s_int8_wmma_iu8(const K1sWmmaIu8Params& params, StreamHandle stream = nullptr);
+bool launch_lm_head_tiered_654_1dispatch(const LmHeadTiered654Params& params,
+                                         StreamHandle stream = nullptr);
+#else
+inline bool launch_k1s_int8_sudot4(const K1sSudot4Params& params,
+                                   StreamHandle stream = nullptr) noexcept {
+    (void)params;
+    (void)stream;
+    return false;
+}
+
+inline bool launch_k1s_int8_wmma_iu8(const K1sWmmaIu8Params& params,
+                                     StreamHandle stream = nullptr) noexcept {
+    (void)params;
+    (void)stream;
+    return false;
+}
+
+inline bool launch_lm_head_tiered_654_1dispatch(const LmHeadTiered654Params& params,
+                                                StreamHandle stream = nullptr) noexcept {
+    (void)params;
+    (void)stream;
+    return false;
+}
+#endif
+
+}  // namespace v7_rdna3
+}  // namespace nemochonk
+}  // namespace hf
