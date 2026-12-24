@@ -812,6 +812,12 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_longctx_accel_cpu COMMAND test_longctx_accel_cpu)
 
+    # CPU-only: Wave-7C Paket #5 INT8 LoRA Schema Validator, Gauge-Bal+WHT32 & K1s_int8 Ref.
+    add_executable(test_lora_int8_cpu tests/test_lora_int8_cpu.cpp)
+    target_include_directories(test_lora_int8_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_lora_int8_cpu COMMAND test_lora_int8_cpu)
+
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
     target_include_directories(test_gdp_wy_shadow_cpu PRIVATE
