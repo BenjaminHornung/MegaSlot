@@ -251,15 +251,35 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
 
     max_seq_len_ = std::min(opt.max_seq_len > 0 ? opt.max_seq_len : 32768, cfg_.context_length);
     max_seq_len_ = (max_seq_len_ + 31) & ~31;
+    if (use_kvarn_global_) {
+        if (const char* dt = std::getenv("NEFON_DOSA_TOPK"); dt && dt[0] != '\0') {
+            dosa_topk_ = std::max(0, std::atoi(dt));
+        } else if (max_seq_len_ > 32768) {
+            // Auto-enable DoSA++ sparse global page selection above 32K context (256 pages = 32K active).
+            // Lossless no-op while cur_pos <= 32K; set NEFON_DOSA_TOPK=0 to force dense global attention.
+            dosa_topk_ = 256;
+        }
+        if (dosa_topk_ > 0) {
+            fprintf(stderr, "[muse_glimmer] DoSA++ sparse global attention enabled (top_k=%d pages = %d tok, max_seq=%d)\n",
+                    dosa_topk_, dosa_topk_ * MG_KV_PAGE_SIZE, max_seq_len_);
+        }
+    }
     int req_chunk = opt.prefill_chunk;
     if (req_chunk <= 0) {
         if (const char* env_pc = std::getenv("HF_PREFILL_CHUNK")) {
             req_chunk = std::atoi(env_pc);
         }
     }
-    max_chunk_   = std::clamp(req_chunk > 0 ? req_chunk : 2048, 1, std::min(2048, max_seq_len_));
+    const int default_max_chunk = (enable_photon_ || is_exl3_) ? 2048 : 512;
+    max_chunk_   = std::clamp(req_chunk > 0 ? req_chunk : default_max_chunk, 1, std::min(2048, max_seq_len_));
+    // Default dense GGUF prefill chunks to 512 so BF16 activation + weight tiles fit in RDNA3
+    // 96 MiB Infinity Cache and incremental chunks stay within DoSA++ prefill (M <= 512), while
+    // keeping max_chunk_ for PHOTON layer-0 pooling. Explicit --prefill-chunk / HF_PREFILL_CHUNK overrides.
+    dense_chunk_ = (req_chunk > 0 || is_exl3_) ? max_chunk_ : std::min(max_chunk_, 512);
     const int sw_base = (cfg_.sliding_window > 0) ? cfg_.sliding_window : 2048;
-    swa_cap_     = std::min(sw_base + kSwaRingSlack, max_seq_len_);
+    // SWA ring capacity must be >= sliding_window + max_chunk_ (+ slack) so storing M <= max_chunk_
+    // KV tokens before attention never overwrites tokens still inside query m=0's sliding window.
+    swa_cap_     = std::min(sw_base + max_chunk_ + kSwaRingSlack, max_seq_len_);
     max_batch_slots_ = use_kvarn_global_ ? 1 : std::clamp(opt.max_batch_slots, 1, 32);
     if (!use_kvarn_global_) {
         if (const char* mb_env = std::getenv("NEFON_MUSE_MAX_BATCH")) {
@@ -317,10 +337,15 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
         : ((2ULL * size_t(max_chunk_) * size_t(max_act) + w_bf16_elems_) * sizeof(__nv_bfloat16) +
            2ULL * size_t(max_chunk_) * size_t(max_act) +
            4ULL * size_t(max_chunk_) * size_t(max_act / 32 + 1) * sizeof(float));
+    max_pages_per_slot_ = (max_seq_len_ + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE;
+    const size_t dosa_scratch_bytes = (dosa_topk_ > 0)
+        ? (size_t(max_pages_per_slot_) * (sizeof(int32_t) + sizeof(float)) + size_t(KVD) * sizeof(float) + 4096ULL)
+        : 0ULL;
     const size_t kvarn_scratch_bytes = use_kvarn_global_
         ? (2ULL * size_t(std::max(1, cfg_.num_global_layers)) * size_t(MG_KV_PAGE_SIZE) * size_t(KVD) * sizeof(__half) +
            2ULL * size_t(max_chunk_) * size_t(KVD) * sizeof(__half) +
-           size_t(cfg_.num_kv_heads) * size_t(MG_KV_PAGE_SIZE) * size_t(cfg_.head_dim) * sizeof(float) + 4096ULL)
+           size_t(cfg_.num_kv_heads) * size_t(MG_KV_PAGE_SIZE) * size_t(cfg_.head_dim) * sizeof(float) +
+           dosa_scratch_bytes + 4096ULL)
         : 0ULL;
     const size_t scratch_bytes =
         size_t(max_chunk_) * (3ULL * H + 3ULL * QD + 2ULL * KVD + 2ULL * FF) * sizeof(float) +
@@ -335,9 +360,10 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     size_t free_mem = 0, total_mem = 0;
     HF_CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
 
-    max_pages_per_slot_ = (max_seq_len_ + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE;
     const size_t kv_page_bytes = use_kvarn_global_
-        ? (size_t(std::max(1, cfg_.num_global_layers)) * size_t(cfg_.num_kv_heads) * size_t(kvarn_layout_.tile_bytes))
+        ? (size_t(std::max(1, cfg_.num_global_layers)) *
+           (size_t(cfg_.num_kv_heads) * size_t(kvarn_layout_.tile_bytes) +
+            ((dosa_topk_ > 0) ? (size_t(KVD) * sizeof(__half)) : 0ULL)))
         : (2ULL * size_t(std::max(1, cfg_.num_global_layers)) *
            size_t(MG_KV_PAGE_SIZE) * (kv_dim * kv_elem_bytes + kv_scale_extra));
     const size_t page_table_bytes = size_t(max_batch_slots_) * size_t(max_pages_per_slot_) * sizeof(int32_t);
@@ -544,6 +570,13 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
             d_global_kvarn_tail_v_ = arena_.alloc_typed<__half>(n_glob * size_t(MG_KV_PAGE_SIZE) * kv_dim, "mg_glob_tail_v", 256);
             d_kvarn_kv_f16_        = arena_.alloc_typed<__half>(2ULL * size_t(max_chunk_) * kv_dim, "mg_kvarn_kv16", 256);
             d_kvarn_rot_scratch_   = arena_.alloc_typed<float>(size_t(cfg_.num_kv_heads) * size_t(MG_KV_PAGE_SIZE) * size_t(cfg_.head_dim), "mg_kvarn_rot", 256);
+            if (dosa_topk_ > 0) {
+                d_global_kvarn_page_keys_ = arena_.alloc_typed<__half>(n_glob * size_t(num_global_pages_) * kv_dim, "mg_dosa_pkeys", 256);
+                d_dosa_page_table_        = arena_.alloc_typed<int32_t>(size_t(max_pages_per_slot_), "mg_dosa_pt", 256);
+                d_dosa_scores_            = arena_.alloc_typed<float>(size_t(max_pages_per_slot_), "mg_dosa_scores", 256);
+                d_dosa_q_fold_            = arena_.alloc_typed<float>(kv_dim, "mg_dosa_qfold", 256);
+                d_dosa_eff_past_len_      = arena_.alloc_typed<int32_t>(1, "mg_dosa_epast", 256);
+            }
         } else {
             d_global_k_cache_i8_ = arena_.alloc_typed<int8_t>(size_t(std::max(1, cfg_.num_global_layers)) * global_pool_tokens * kv_dim, "mg_glob_k_i8", 256);
             d_global_v_cache_i8_ = arena_.alloc_typed<int8_t>(size_t(std::max(1, cfg_.num_global_layers)) * global_pool_tokens * kv_dim, "mg_glob_v_i8", 256);
@@ -1565,15 +1598,34 @@ void MuseGlimmerEngine::forward_layer_impl(
             uint8_t* ktiles = d_global_kvarn_tiles_ + size_t(lw.cache_ord) * layer_tile_stride;
             __half* ktail = d_global_kvarn_tail_k_ + size_t(lw.cache_ord) * tail_layer_stride;
             __half* vtail = d_global_kvarn_tail_v_ + size_t(lw.cache_ord) * tail_layer_stride;
+            __half* pkeys = d_global_kvarn_page_keys_
+                ? (d_global_kvarn_page_keys_ + size_t(lw.cache_ord) * size_t(num_global_pages_) * size_t(KVD))
+                : nullptr;
             launch_mg_kv_store_kvarn(d_k_, d_v_, lw.k_norm, ktail, vtail, d_kvarn_kv_f16_, d_kvarn_rot_scratch_,
                                      ktiles, tile_bytes, slot_page_tables_[size_t(slot_id)].data(),
-                                     past_len, M, HKV, cfg_.rms_norm_eps, v_bits, stream_, d_past_len);
+                                     past_len, M, HKV, cfg_.rms_norm_eps, v_bits, stream_, d_past_len, pkeys);
+            const int32_t* eff_pt = page_table;
+            int eff_past = past_len;
+            const int32_t* eff_d_past = d_past_len;
+            const bool dosa_allow_m = (M <= 16) || (M <= 512 && std::getenv("NEFON_NO_DOSA_PREFILL") == nullptr);
+            if (pkeys != nullptr && dosa_topk_ > 0 && dosa_allow_m &&
+                (d_past_len != nullptr || ((past_len + M) >> 7) > dosa_topk_)) {
+                launch_mg_dosa_select_pages(d_q_, pkeys, page_table, d_dosa_page_table_,
+                                            d_dosa_q_fold_, d_dosa_scores_, d_dosa_eff_past_len_,
+                                            past_len, d_past_len, M, HQ, HKV, dosa_topk_, stream_);
+                eff_pt = d_dosa_page_table_;
+                if (d_past_len != nullptr) {
+                    eff_d_past = d_dosa_eff_past_len_;
+                } else {
+                    eff_past = (dosa_topk_ << 7) + ((past_len + M) & 127) - M;
+                }
+            }
             if (M > 1 && HQ / HKV == 16 && D == 128) {
                 if (use_q8in && lw.wo.type == uint32_t(GgmlType::Q4_K) && (QD & 255) == 0) {
-                    launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, page_table, d_attn_out_,
-                                                  past_len, M, HQ, HKV, v_bits, stream_,
+                    launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, eff_pt, d_attn_out_,
+                                                  eff_past, M, HQ, HKV, v_bits, stream_,
                                                   d_gate_, d_attn_partial_,
-                                                  nullptr, nullptr, d_past_len,
+                                                  nullptr, nullptr, eff_d_past,
                                                   verify_tree_active_ ? d_tree_mask_ : nullptr);
                     if (do_prof) cudaEventRecord(ev2, stream_);
                     launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, M, QD, stream_);
@@ -1592,11 +1644,11 @@ void MuseGlimmerEngine::forward_layer_impl(
                         ggml_q::launch_ggml_q4k_linear_q8_in(lw.wo.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_res_, M, H, QD, stream_);
                     }
                 } else {
-                    launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, page_table, d_attn_out_,
-                                                  past_len, M, HQ, HKV, v_bits, stream_,
+                    launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, eff_pt, d_attn_out_,
+                                                  eff_past, M, HQ, HKV, v_bits, stream_,
                                                   d_gate_, d_attn_partial_,
                                                   is_exl3_ ? nullptr : d_x_bf16_,
-                                                  is_exl3_ ? d_exl3_x_f16_ : nullptr, d_past_len,
+                                                  is_exl3_ ? d_exl3_x_f16_ : nullptr, eff_d_past,
                                                   verify_tree_active_ ? d_tree_mask_ : nullptr);
                     if (do_prof) cudaEventRecord(ev2, stream_);
                     if (is_exl3_) {
@@ -1606,10 +1658,10 @@ void MuseGlimmerEngine::forward_layer_impl(
                     }
                 }
             } else {
-                launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, page_table, d_attn_out_,
-                                              past_len, M, HQ, HKV, v_bits, stream_,
+                launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, eff_pt, d_attn_out_,
+                                              eff_past, M, HQ, HKV, v_bits, stream_,
                                               d_gate_, (M == 1) ? d_attn_partial_ : nullptr,
-                                              nullptr, nullptr, d_past_len);
+                                              nullptr, nullptr, eff_d_past);
                 if (do_prof) cudaEventRecord(ev2, stream_);
                 linear_f32(lw.wo, d_attn_out_, d_res_, M);
             }
@@ -2256,7 +2308,7 @@ int32_t MuseGlimmerEngine::prefill_slot(int slot, const int64_t* h_tokens, int n
         : 0;
     int offset = 0;
     while (offset < num_tokens) {
-        int chunk = std::min(max_chunk_, num_tokens - offset);
+        int chunk = std::min(dense_chunk_, num_tokens - offset);
         if (aligned_end > 0 && offset < aligned_end && offset + chunk > aligned_end) {
             chunk = aligned_end - offset;
         }
@@ -2488,9 +2540,12 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
             uint8_t* ktiles = d_global_kvarn_tiles_ + size_t(lw.cache_ord) * layer_tile_stride;
             __half* ktail = d_global_kvarn_tail_k_ + size_t(lw.cache_ord) * tail_layer_stride;
             __half* vtail = d_global_kvarn_tail_v_ + size_t(lw.cache_ord) * tail_layer_stride;
+            __half* pkeys = d_global_kvarn_page_keys_
+                ? (d_global_kvarn_page_keys_ + size_t(lw.cache_ord) * size_t(num_global_pages_) * size_t(KVD))
+                : nullptr;
             launch_mg_kv_store_kvarn(d_k_, d_v_, lw.k_norm, ktail, vtail, d_kvarn_kv_f16_, d_kvarn_rot_scratch_,
                                      ktiles, tile_bytes, slot_page_tables_[size_t(slot_id)].data(),
-                                     past_len, cur_m, HKV, cfg_.rms_norm_eps, v_bits, stream_);
+                                     past_len, cur_m, HKV, cfg_.rms_norm_eps, v_bits, stream_, nullptr, pkeys);
             if (cur_m > 1 && HQ / HKV == 16 && D == 128) {
                 launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, page_table, d_attn_out_,
                                               past_len, cur_m, HQ, HKV, v_bits, stream_,
@@ -2642,7 +2697,7 @@ int32_t MuseGlimmerEngine::prefill_with_taps(
     int32_t last_tok = 0;
     int offset = 0;
     while (offset < num_tokens) {
-        const int chunk = std::min(max_chunk_, num_tokens - offset);
+        const int chunk = std::min(dense_chunk_, num_tokens - offset);
         const bool is_last = (offset + chunk == num_tokens);
         const int past = cur_pos_;
         last_tok = forward_chunk(h_tokens + offset, chunk, is_last, is_last ? h_logits_out : nullptr,

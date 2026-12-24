@@ -248,6 +248,7 @@ private:
 
     int max_seq_len_ = 32768;
     int max_chunk_   = 256;
+    int dense_chunk_ = 256;
     static constexpr int kSwaRingSlack = 160;
     int swa_cap_     = 2048 + kSwaRingSlack;
     int max_batch_slots_ = 1;
@@ -280,6 +281,12 @@ private:
     __half* d_global_kvarn_tail_v_ = nullptr;
     __half* d_kvarn_kv_f16_        = nullptr;
     float* d_kvarn_rot_scratch_    = nullptr;
+    int dosa_topk_                 = 0;
+    __half* d_global_kvarn_page_keys_ = nullptr;
+    int32_t* d_dosa_page_table_       = nullptr;
+    float* d_dosa_scores_             = nullptr;
+    float* d_dosa_q_fold_             = nullptr;
+    int32_t* d_dosa_eff_past_len_     = nullptr;
 
     // Scratch buffers
     void verify_block_impl(

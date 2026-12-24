@@ -822,6 +822,176 @@ int main() {
                 std::fprintf(stderr, "FAIL: KVarN K4V%d verify(M=16) cosine %.6f < %.2f\n", v_bits, cos16, min_cos);
                 return 1;
             }
+
+            // Single-launch prefill KVarN parity: M=64 (split_k=8) and M=280 (DIRECT_OUT split_k=1)
+            for (int Mp : {64, 280}) {
+                launch_mg_gqa_attention(dq, dk_ref, dv_ref, dout_ref, T - Mp, Mp, HQ, HKV, D, 0, n_pages * 128, stream, dg, dpart, nullptr, nullptr, dpt);
+                launch_mg_gqa_attention_kvarn(dq, dtiles, tb, dk_tail, dv_tail, dpt, dout_kv, T - Mp, Mp, HQ, HKV, v_bits, stream, dg, dpart);
+                check_cuda(cudaStreamSynchronize(stream), "sync kv_kvarn_prefill");
+                std::vector<float> ref_mp(size_t(Mp) * QD), got_mp(size_t(Mp) * QD);
+                check_cuda(cudaMemcpy(ref_mp.data(), dout_ref, ref_mp.size() * sizeof(float), cudaMemcpyDeviceToHost), "cp_oref_mp");
+                check_cuda(cudaMemcpy(got_mp.data(), dout_kv, got_mp.size() * sizeof(float), cudaMemcpyDeviceToHost), "cp_okv_mp");
+                double dotp = 0.0, nrp = 0.0, ngp = 0.0;
+                for (size_t i = 0; i < ref_mp.size(); ++i) {
+                    dotp += double(ref_mp[i]) * double(got_mp[i]);
+                    nrp  += double(ref_mp[i]) * double(ref_mp[i]);
+                    ngp  += double(got_mp[i]) * double(got_mp[i]);
+                }
+                const double cosp = dotp / (std::sqrt(nrp * ngp) + 1e-12);
+                std::printf("[test_muse_glimmer] KVarN K4V%d prefill(M=%d) parity cosine=%.6f\n", v_bits, Mp, cosp);
+                if (cosp < min_cos) {
+                    std::fprintf(stderr, "FAIL: KVarN K4V%d prefill(M=%d) cosine %.6f < %.2f\n", v_bits, Mp, cosp, min_cos);
+                    return 1;
+                }
+            }
+        }
+
+        // SWA FP16 WMMA prefill parity (M=64 split-K and M=280 DIRECT_OUT, sliding_window=256) vs M=1 decode
+        for (int Mp : {64, 280}) {
+            launch_mg_gqa_attention(dq, dk_ref, dv_ref, dout_ref, T - Mp, Mp, HQ, HKV, D, 256, n_pages * 128, stream, dg, dpart, nullptr, nullptr, dpt);
+            launch_mg_gqa_attention(dq + size_t(Mp - 1) * QD, dk_ref, dv_ref, dout_kv, T - 1, 1, HQ, HKV, D, 256, n_pages * 128, stream, dg + size_t(Mp - 1) * QD, dpart, nullptr, nullptr, dpt);
+            check_cuda(cudaStreamSynchronize(stream), "sync swa_wmma_prefill");
+            std::vector<float> got_last(QD), ref_last(QD);
+            check_cuda(cudaMemcpy(got_last.data(), dout_ref + size_t(Mp - 1) * QD, QD * sizeof(float), cudaMemcpyDeviceToHost), "cp_swa_got");
+            check_cuda(cudaMemcpy(ref_last.data(), dout_kv, QD * sizeof(float), cudaMemcpyDeviceToHost), "cp_swa_ref");
+            float swa_diff = 0.0f;
+            for (int i = 0; i < QD; ++i) swa_diff = std::fmax(swa_diff, std::fabs(got_last[i] - ref_last[i]));
+            std::printf("[test_muse_glimmer] SWA FP16 WMMA prefill(M=%d, win=256) vs M=1 max_diff=%.6f\n", Mp, swa_diff);
+            if (swa_diff >= 2e-2f) {
+                std::fprintf(stderr, "FAIL: SWA FP16 WMMA prefill(M=%d) max_diff=%.6f >= 0.02\n", Mp, swa_diff);
+                return 1;
+            }
+        }
+
+        // SWA ring-buffer wrap-around parity (win=2048, M=512, past_len=2300, swa_cap=2720 vs linear)
+        // Verifies BOTH m=0 (oldest token in chunk whose window wraps around ring) and m=511!
+        {
+            const int W = 2048, Mc = 512, P0 = 2300, Ttot = P0 + Mc;
+            const int swa_cap = W + Mc + 160; // 2720: holds sliding_window + chunk + slack
+            std::vector<float> hk_w(size_t(Ttot) * KVD), hv_w(size_t(Ttot) * KVD);
+            std::vector<float> hq_w(size_t(Mc) * QD), hg_w(size_t(Mc) * QD, 0.3f);
+            for (int t = 0; t < Ttot; ++t) {
+                for (int d = 0; d < KVD; ++d) {
+                    hk_w[size_t(t) * KVD + d] = 0.5f * std::sin(0.09f * float(d) + 0.017f * float(t));
+                    hv_w[size_t(t) * KVD + d] = 0.5f * std::cos(0.13f * float(d) + 0.029f * float(t));
+                }
+            }
+            for (size_t i = 0; i < hq_w.size(); ++i) hq_w[i] = 0.4f * std::sin(0.07f * float(i % D) + 0.011f * float(i / QD));
+            float *dkw = nullptr, *dvw = nullptr, *dqw = nullptr, *dgw = nullptr, *dow_ring = nullptr, *dow_lin = nullptr;
+            __half *dk_ring = nullptr, *dv_ring = nullptr, *dk_lin = nullptr, *dv_lin = nullptr;
+            check_cuda(cudaMalloc(&dkw, hk_w.size() * sizeof(float)), "sw_dk");
+            check_cuda(cudaMalloc(&dvw, hv_w.size() * sizeof(float)), "sw_dv");
+            check_cuda(cudaMalloc(&dqw, hq_w.size() * sizeof(float)), "sw_dq");
+            check_cuda(cudaMalloc(&dgw, hg_w.size() * sizeof(float)), "sw_dg");
+            check_cuda(cudaMalloc(&dow_ring, size_t(Mc) * QD * sizeof(float)), "sw_or");
+            check_cuda(cudaMalloc(&dow_lin,  size_t(Mc) * QD * sizeof(float)), "sw_ol");
+            check_cuda(cudaMalloc(&dk_ring, size_t(swa_cap) * KVD * sizeof(__half)), "sw_kr");
+            check_cuda(cudaMalloc(&dv_ring, size_t(swa_cap) * KVD * sizeof(__half)), "sw_vr");
+            check_cuda(cudaMalloc(&dk_lin,  size_t(Ttot) * KVD * sizeof(__half)), "sw_kl");
+            check_cuda(cudaMalloc(&dv_lin,  size_t(Ttot) * KVD * sizeof(__half)), "sw_vl");
+            check_cuda(cudaMemcpy(dkw, hk_w.data(), hk_w.size() * sizeof(float), cudaMemcpyHostToDevice), "cp_swk");
+            check_cuda(cudaMemcpy(dvw, hv_w.data(), hv_w.size() * sizeof(float), cudaMemcpyHostToDevice), "cp_swv");
+            check_cuda(cudaMemcpy(dqw, hq_w.data(), hq_w.size() * sizeof(float), cudaMemcpyHostToDevice), "cp_swq");
+            check_cuda(cudaMemcpy(dgw, hg_w.data(), hg_w.size() * sizeof(float), cudaMemcpyHostToDevice), "cp_swg");
+
+            // Populate ring buffer in 512-tok chunks up to P0, then final 512-tok chunk P0..Ttot-1
+            for (int off = 0; off < P0; off += Mc) {
+                const int c = std::min(Mc, P0 - off);
+                launch_mg_kv_norm_rope_store(dkw + size_t(off) * KVD, dvw + size_t(off) * KVD, dkn,
+                                             dk_ring, dv_ring, off, c, HKV, D, D, 10000.0f, 1e-6f, true, true, swa_cap, stream);
+            }
+            launch_mg_kv_norm_rope_store(dkw + size_t(P0) * KVD, dvw + size_t(P0) * KVD, dkn,
+                                         dk_ring, dv_ring, P0, Mc, HKV, D, D, 10000.0f, 1e-6f, true, true, swa_cap, stream);
+            launch_mg_kv_norm_rope_store(dkw, dvw, dkn, dk_lin, dv_lin, 0, Ttot, HKV, D, D, 10000.0f, 1e-6f, true, true, Ttot, stream);
+
+            launch_mg_gqa_attention(dqw, dk_ring, dv_ring, dow_ring, P0, Mc, HQ, HKV, D, W, swa_cap, stream, dgw, dpart);
+            launch_mg_gqa_attention(dqw, dk_lin,  dv_lin,  dow_lin,  P0, Mc, HQ, HKV, D, W, Ttot,    stream, dgw, dpart);
+            check_cuda(cudaStreamSynchronize(stream), "sync swa_wrap");
+            std::vector<float> got_r(size_t(Mc) * QD), ref_l(size_t(Mc) * QD);
+            check_cuda(cudaMemcpy(got_r.data(), dow_ring, got_r.size() * sizeof(float), cudaMemcpyDeviceToHost), "cp_swr");
+            check_cuda(cudaMemcpy(ref_l.data(), dow_lin,  ref_l.size() * sizeof(float), cudaMemcpyDeviceToHost), "cp_swl");
+            float wrap_diff = 0.0f;
+            for (size_t i = 0; i < got_r.size(); ++i) wrap_diff = std::fmax(wrap_diff, std::fabs(got_r[i] - ref_l[i]));
+            std::printf("[test_muse_glimmer] SWA ring-wrap (P0=%d, M=%d, win=%d, cap=%d) max_diff=%.6f\n", P0, Mc, W, swa_cap, wrap_diff);
+            if (wrap_diff >= 1e-4f || std::isnan(wrap_diff)) {
+                std::fprintf(stderr, "FAIL: SWA ring-wrap max_diff=%.6f\n", wrap_diff);
+                return 1;
+            }
+            cudaFree(dkw); cudaFree(dvw); cudaFree(dqw); cudaFree(dgw);
+            cudaFree(dow_ring); cudaFree(dow_lin);
+            cudaFree(dk_ring); cudaFree(dv_ring); cudaFree(dk_lin); cudaFree(dv_lin);
+        }
+
+        // KVarN unaligned incremental prefill parity: past_len=571 (page boundary + 59 tail) with M=59 and M=512
+        {
+            const int P0 = 512, M1 = 59, M2 = 512, Ttot = P0 + M1 + M2;
+            const int np = (Ttot + 127) / 128;
+            std::vector<int32_t> pt_u(np);
+            for (int p = 0; p < np; ++p) pt_u[p] = np - 1 - p;
+            std::vector<float> hk_u(size_t(Ttot) * KVD), hv_u(size_t(Ttot) * KVD);
+            std::vector<float> hq_u(size_t(M2) * QD), hg_u(size_t(M2) * QD, 0.4f);
+            for (int t = 0; t < Ttot; ++t) {
+                for (int d = 0; d < KVD; ++d) {
+                    hk_u[size_t(t) * KVD + d] = 0.5f * std::sin(0.11f * float(d) + 0.03f * float(t));
+                    hv_u[size_t(t) * KVD + d] = 0.5f * std::cos(0.17f * float(d) + 0.05f * float(t));
+                }
+            }
+            for (size_t i = 0; i < hq_u.size(); ++i) hq_u[i] = 0.4f * std::sin(0.11f * float(i % D) + 0.03f * float((i / QD) % 31));
+            const size_t tb4 = size_t(hf::kvarn::KVarNTileLayout::make(128, 4, 4).tile_bytes);
+            float *dku = nullptr, *dvu = nullptr, *dqu = nullptr, *dgu = nullptr, *dor = nullptr, *dok = nullptr;
+            __half *dkr = nullptr, *dvr = nullptr, *dkt = nullptr, *dvt = nullptr, *dscr = nullptr;
+            uint8_t *dtl = nullptr;
+            int32_t *dptu = nullptr;
+            check_cuda(cudaMalloc(&dku, hk_u.size() * sizeof(float)), "ku_k");
+            check_cuda(cudaMalloc(&dvu, hv_u.size() * sizeof(float)), "ku_v");
+            check_cuda(cudaMalloc(&dqu, hq_u.size() * sizeof(float)), "ku_q");
+            check_cuda(cudaMalloc(&dgu, hg_u.size() * sizeof(float)), "ku_g");
+            check_cuda(cudaMalloc(&dor, size_t(M2) * QD * sizeof(float)), "ku_or");
+            check_cuda(cudaMalloc(&dok, size_t(M2) * QD * sizeof(float)), "ku_ok");
+            check_cuda(cudaMalloc(&dkr, size_t(np * 128) * KVD * sizeof(__half)), "ku_kr");
+            check_cuda(cudaMalloc(&dvr, size_t(np * 128) * KVD * sizeof(__half)), "ku_vr");
+            check_cuda(cudaMalloc(&dkt, 128ULL * KVD * sizeof(__half)), "ku_kt");
+            check_cuda(cudaMalloc(&dvt, 128ULL * KVD * sizeof(__half)), "ku_vt");
+            check_cuda(cudaMalloc(&dscr, 2ULL * size_t(M2) * KVD * sizeof(__half)), "ku_scr");
+            check_cuda(cudaMalloc(&dtl, size_t(np) * HKV * tb4), "ku_tl");
+            check_cuda(cudaMalloc(&dptu, size_t(np) * sizeof(int32_t)), "ku_pt");
+            check_cuda(cudaMemcpy(dku, hk_u.data(), hk_u.size() * sizeof(float), cudaMemcpyHostToDevice), "cp_kuk");
+            check_cuda(cudaMemcpy(dvu, hv_u.data(), hv_u.size() * sizeof(float), cudaMemcpyHostToDevice), "cp_kuv");
+            check_cuda(cudaMemcpy(dqu, hq_u.data(), hq_u.size() * sizeof(float), cudaMemcpyHostToDevice), "cp_kuq");
+            check_cuda(cudaMemcpy(dgu, hg_u.data(), hg_u.size() * sizeof(float), cudaMemcpyHostToDevice), "cp_kug");
+            check_cuda(cudaMemcpy(dptu, pt_u.data(), pt_u.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "cp_kupt");
+
+            launch_mg_kv_norm_rope_store(dku, dvu, dkn, dkr, dvr, 0, Ttot, HKV, D, D, 10000.0f, 1e-6f, false, true, np * 128, stream, nullptr, dptu);
+            // Store P0=512, then M1=59, check M1=59 split-K, then store M2=512 and check M2=512 DIRECT_OUT
+            launch_mg_kv_store_kvarn(dku, dvu, dkn, dkt, dvt, dscr, drot, dtl, tb4, pt_u.data(), 0, P0, HKV, 1e-6f, 4, stream);
+            launch_mg_kv_store_kvarn(dku + size_t(P0) * KVD, dvu + size_t(P0) * KVD, dkn, dkt, dvt, dscr, drot, dtl, tb4, pt_u.data(), P0, M1, HKV, 1e-6f, 4, stream);
+            launch_mg_gqa_attention(dqu, dkr, dvr, dor, P0, M1, HQ, HKV, D, 0, np * 128, stream, dgu, dpart, nullptr, nullptr, dptu);
+            launch_mg_gqa_attention_kvarn(dqu, dtl, tb4, dkt, dvt, dptu, dok, P0, M1, HQ, HKV, 4, stream, dgu, dpart);
+            check_cuda(cudaStreamSynchronize(stream), "sync ku_m59");
+            std::vector<float> r59(size_t(M1) * QD), g59(size_t(M1) * QD);
+            check_cuda(cudaMemcpy(r59.data(), dor, r59.size() * sizeof(float), cudaMemcpyDeviceToHost), "cp_ku59r");
+            check_cuda(cudaMemcpy(g59.data(), dok, g59.size() * sizeof(float), cudaMemcpyDeviceToHost), "cp_ku59g");
+            double d59 = 0.0, nr59 = 0.0, ng59 = 0.0;
+            for (size_t i = 0; i < r59.size(); ++i) { d59 += double(r59[i]) * g59[i]; nr59 += double(r59[i]) * r59[i]; ng59 += double(g59[i]) * g59[i]; }
+            const double cos59 = d59 / (std::sqrt(nr59 * ng59) + 1e-12);
+            std::printf("[test_muse_glimmer] KVarN unaligned prefill(past=%d, M=%d) cosine=%.6f\n", P0, M1, cos59);
+            if (cos59 < 0.995 || std::isnan(cos59)) { std::fprintf(stderr, "FAIL KVarN M=59 cos=%.6f\n", cos59); return 1; }
+
+            launch_mg_kv_store_kvarn(dku + size_t(P0 + M1) * KVD, dvu + size_t(P0 + M1) * KVD, dkn, dkt, dvt, dscr, drot, dtl, tb4, pt_u.data(), P0 + M1, M2, HKV, 1e-6f, 4, stream);
+            launch_mg_gqa_attention(dqu, dkr, dvr, dor, P0 + M1, M2, HQ, HKV, D, 0, np * 128, stream, dgu, dpart, nullptr, nullptr, dptu);
+            launch_mg_gqa_attention_kvarn(dqu, dtl, tb4, dkt, dvt, dptu, dok, P0 + M1, M2, HQ, HKV, 4, stream, dgu, dpart);
+            check_cuda(cudaStreamSynchronize(stream), "sync ku_m512");
+            std::vector<float> r512(size_t(M2) * QD), g512(size_t(M2) * QD);
+            check_cuda(cudaMemcpy(r512.data(), dor, r512.size() * sizeof(float), cudaMemcpyDeviceToHost), "cp_ku512r");
+            check_cuda(cudaMemcpy(g512.data(), dok, g512.size() * sizeof(float), cudaMemcpyDeviceToHost), "cp_ku512g");
+            double d512 = 0.0, nr512 = 0.0, ng512 = 0.0;
+            for (size_t i = 0; i < r512.size(); ++i) { d512 += double(r512[i]) * g512[i]; nr512 += double(r512[i]) * r512[i]; ng512 += double(g512[i]) * g512[i]; }
+            const double cos512 = d512 / (std::sqrt(nr512 * ng512) + 1e-12);
+            std::printf("[test_muse_glimmer] KVarN unaligned prefill(past=%d, M=%d) cosine=%.6f\n", P0 + M1, M2, cos512);
+            if (cos512 < 0.995 || std::isnan(cos512)) { std::fprintf(stderr, "FAIL KVarN M=512 cos=%.6f\n", cos512); return 1; }
+
+            cudaFree(dku); cudaFree(dvu); cudaFree(dqu); cudaFree(dgu); cudaFree(dor); cudaFree(dok);
+            cudaFree(dkr); cudaFree(dvr); cudaFree(dkt); cudaFree(dvt); cudaFree(dscr); cudaFree(dtl); cudaFree(dptu);
         }
 
         cudaFree(dk); cudaFree(dv); cudaFree(dkn); cudaFree(dq); cudaFree(dg);
@@ -870,6 +1040,137 @@ int main() {
             return 1;
         }
         cudaFree(de); cudaFree(dh); cudaFree(dwe); cudaFree(dwh); cudaFree(dcat);
+    }
+
+    // DoSA++ folded-query page selector test
+    {
+        const int M = 4, HQ = 32, HKV = 2, D = 128, n_pages = 64, topk = 8;
+        const int past_len = n_pages * 128 + 17 - M; // tail_len = 17
+        std::vector<float> hq(size_t(M) * HQ * D, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            for (int h = 0; h < HQ; ++h) hq[(size_t(m) * HQ + h) * D + 0] = 1.0f;
+        }
+        std::vector<__half> hpk(size_t(n_pages) * HKV * D, __float2half(0.0f));
+        // Spike page 23 so DoSA++ must select page 0 (sink), page 23 (high score), and pages 60..63 (recent).
+        for (int hk = 0; hk < HKV; ++hk) {
+            hpk[size_t(23) * HKV * D + hk * D + 0] = __float2half(5.0f);
+            hpk[size_t(11) * HKV * D + hk * D + 0] = __float2half(3.0f);
+            hpk[size_t(42) * HKV * D + hk * D + 0] = __float2half(2.0f);
+        }
+        std::vector<int32_t> hpt(n_pages);
+        for (int p = 0; p < n_pages; ++p) hpt[p] = p;
+        float *dq = nullptr, *dqf = nullptr, *dsc = nullptr;
+        __half *dpk = nullptr;
+        int32_t *dpt = nullptr, *dout_pt = nullptr, *depast = nullptr, *dpast_dev = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&dq, hq.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dpk, hpk.size() * sizeof(__half)));
+        HF_CUDA_CHECK(cudaMalloc(&dpt, n_pages * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&dout_pt, topk * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&dqf, HKV * D * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dsc, n_pages * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&depast, sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&dpast_dev, sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dpk, hpk.data(), hpk.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dpt, hpt.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dpast_dev, &past_len, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        launch_mg_dosa_select_pages(dq, dpk, dpt, dout_pt, dqf, dsc, depast, past_len, dpast_dev,
+                                    M, HQ, HKV, topk, stream);
+        std::vector<int32_t> got_pt(topk);
+        int32_t got_epast = 0;
+        HF_CUDA_CHECK(cudaMemcpyAsync(got_pt.data(), dout_pt, topk * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(&got_epast, depast, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        const int expected_epast = topk * 128 + 17 - M;
+        bool has_sink = false, has_23 = false, has_11 = false, has_42 = false, has_recent = true;
+        for (int p : got_pt) {
+            if (p == 0) has_sink = true;
+            if (p == 23) has_23 = true;
+            if (p == 11) has_11 = true;
+            if (p == 42) has_42 = true;
+        }
+        for (int r = 60; r < 64; ++r) {
+            bool found = false;
+            for (int p : got_pt) if (p == r) found = true;
+            if (!found) has_recent = false;
+        }
+        std::printf("[test_muse_glimmer] DoSA++ select_pages epast=%d (exp %d) sink=%d p23=%d p11=%d p42=%d recent=%d\n",
+                    got_epast, expected_epast, int(has_sink), int(has_23), int(has_11), int(has_42), int(has_recent));
+        if (got_epast != expected_epast || !has_sink || !has_23 || !has_11 || !has_42 || !has_recent) {
+            std::fprintf(stderr, "FAIL: DoSA++ select_pages mismatch\n");
+            return 1;
+        }
+        cudaFree(dq); cudaFree(dpk); cudaFree(dpt); cudaFree(dout_pt);
+        cudaFree(dqf); cudaFree(dsc); cudaFree(depast); cudaFree(dpast_dev);
+    }
+
+    // 1M-context DoSA++ (7812 pages -> topk=256) parity + 13-layer latency check
+    {
+        const int M = 16, HQ = 32, HKV = 2, D = 128, n_pages = 7812, topk = 256;
+        const int past_len = n_pages * 128 + 37 - M;
+        std::vector<float> hq(size_t(M) * HQ * D, 0.0f);
+        for (int m = 0; m < M; ++m)
+            for (int h = 0; h < HQ; ++h)
+                hq[(size_t(m) * HQ + h) * D + 0] = 1.0f;
+        std::vector<__half> hpk(size_t(n_pages) * HKV * D, __float2half(0.01f));
+        const int hot[4] = {137, 2501, 5119, 7003};
+        for (int idx = 0; idx < 4; ++idx) {
+            for (int hk = 0; hk < HKV; ++hk) {
+                hpk[size_t(hot[idx]) * HKV * D + hk * D + 0] = __float2half(10.0f - float(idx));
+            }
+        }
+        std::vector<int32_t> hpt(n_pages);
+        for (int p = 0; p < n_pages; ++p) hpt[p] = p;
+        float *dq = nullptr, *dqf = nullptr, *dsc = nullptr;
+        __half *dpk = nullptr;
+        int32_t *dpt = nullptr, *dout_pt = nullptr, *depast = nullptr, *dpast_dev = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&dq, hq.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dpk, hpk.size() * sizeof(__half)));
+        HF_CUDA_CHECK(cudaMalloc(&dpt, n_pages * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&dout_pt, topk * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&dqf, HKV * D * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dsc, n_pages * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&depast, sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&dpast_dev, sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dpk, hpk.data(), hpk.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dpt, hpt.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dpast_dev, &past_len, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        launch_mg_dosa_select_pages(dq, dpk, dpt, dout_pt, dqf, dsc, depast, past_len, dpast_dev,
+                                    M, HQ, HKV, topk, stream);
+        std::vector<int32_t> got_pt(topk);
+        int32_t got_epast = 0;
+        HF_CUDA_CHECK(cudaMemcpyAsync(got_pt.data(), dout_pt, topk * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(&got_epast, depast, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        bool ok_1m = (got_epast == (topk * 128 + 37 - M));
+        // Verify strictly increasing order (order-preserving compaction), sink 0, 4 hot pages, and 4 recent pages
+        for (int i = 1; i < topk; ++i) if (got_pt[i] <= got_pt[i - 1]) ok_1m = false;
+        auto has_p = [&](int target) {
+            for (int p : got_pt) if (p == target) return true;
+            return false;
+        };
+        if (!has_p(0)) ok_1m = false;
+        for (int idx = 0; idx < 4; ++idx) if (!has_p(hot[idx])) ok_1m = false;
+        for (int r = n_pages - 4; r < n_pages; ++r) if (!has_p(r)) ok_1m = false;
+
+        cudaEvent_t de0, de1;
+        HF_CUDA_CHECK(cudaEventCreate(&de0)); HF_CUDA_CHECK(cudaEventCreate(&de1));
+        for (int it = 0; it < 5; ++it)
+            launch_mg_dosa_select_pages(dq, dpk, dpt, dout_pt, dqf, dsc, depast, past_len, dpast_dev, M, HQ, HKV, topk, stream);
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        HF_CUDA_CHECK(cudaEventRecord(de0, stream));
+        for (int it = 0; it < 130; ++it) // 10 steps x 13 global layers
+            launch_mg_dosa_select_pages(dq, dpk, dpt, dout_pt, dqf, dsc, depast, past_len, dpast_dev, M, HQ, HKV, topk, stream);
+        HF_CUDA_CHECK(cudaEventRecord(de1, stream)); HF_CUDA_CHECK(cudaEventSynchronize(de1));
+        float dms = 0.0f; HF_CUDA_CHECK(cudaEventElapsedTime(&dms, de0, de1));
+        std::printf("[test_muse_glimmer] DoSA++ 1M (7812->256): ok=%d, 13-layer step=%.3f ms\n", int(ok_1m), dms / 10.0f);
+        HF_CUDA_CHECK(cudaEventDestroy(de0)); HF_CUDA_CHECK(cudaEventDestroy(de1));
+        if (!ok_1m) { std::fprintf(stderr, "FAIL: DoSA++ 1M select_pages mismatch\n"); return 1; }
+        cudaFree(dq); cudaFree(dpk); cudaFree(dpt); cudaFree(dout_pt);
+        cudaFree(dqf); cudaFree(dsc); cudaFree(depast); cudaFree(dpast_dev);
     }
 
     cudaStreamDestroy(stream);
