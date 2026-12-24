@@ -781,6 +781,19 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_opticpak_vit_cpu COMMAND test_opticpak_vit_cpu)
 
+    # CPU-only: Wave-6C Paket #5 InfGram Multi-Scale 4KiB Drafter, RCU Delta & Lossless Fixed-Share(1/T).
+    add_executable(test_infgram_drafter_cpu tests/test_infgram_drafter_cpu.cpp)
+    target_include_directories(test_infgram_drafter_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_infgram_drafter_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_infgram_drafter_cpu COMMAND test_infgram_drafter_cpu)
+
+    # CPU-only: Wave-6C Deep Research #1 PERSIST v3 ThinkBrake, CGRS, MTP Anomaly & Beta-Mixture E-Value.
+    add_executable(test_persist_early_exit_cpu tests/test_persist_early_exit_cpu.cpp)
+    target_include_directories(test_persist_early_exit_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_persist_early_exit_cpu COMMAND test_persist_early_exit_cpu)
+
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
     target_include_directories(test_gdp_wy_shadow_cpu PRIVATE

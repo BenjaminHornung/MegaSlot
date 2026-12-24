@@ -1,0 +1,932 @@
+#pragma once
+
+// ============================================================================
+// nemochonk_infgram_drafter.hpp — Paket #5 Problem 5
+//
+// Lock-free inf-Gram Suffix/Continuation Drafter + Lossless Fixed-Share(1/T)
+// Speculative Verification Contracts A & B.
+//
+// Components:
+//   1. ContinuationSlot (256 B, alignas(64)) & ContinuationPage (4096 B,
+//      alignas(4096), 16 slots/page).
+//   2. SplitMix64 context hashing across multi-scale k in {4, 8, 16, 32}.
+//   3. Prefilter8: in-memory blocked 8-bit Bloom prefilter (zero false
+//      negatives, O(1) single cache-line probe, >99% OOD rejection before I/O).
+//   4. InfGramIndex: 2-tier base index (in-memory or 4 KiB-aligned disk file
+//      with POSIX pread / portable Windows fallback) + lock-free RCU LSM-Delta
+//      via std::atomic<std::shared_ptr<const DeltaSnapshot>> with file-ID
+//      tombstones for incremental git-diff updates.
+//   5. FixedShareMixer: Herbster-Warmuth Fixed-Share(alpha = 1/T) over K <= 5
+//      experts with numerically stable log-space posterior updates:
+//        - Contract A (fixed_share_enabled == false): exact Leviathan
+//          speculative verification against p_LM (TVD(p_out, p_LM) == 0).
+//        - Contract B (fixed_share_enabled == true): causal sequential M-step
+//          Fixed-Share recursion across draft positions t+1..t+M BEFORE
+//          speculative rejection sampling against p_mix_{t+m}
+//          (TVD(p_out, p_mix) == 0 exact!), plus rollback_to_accepted(n) so
+//          rejected draft positions never pollute mixer weights.
+//
+// Pure C++20, zero external dependencies beyond stdlib (POSIX pread behind
+// #ifdef __unix__, portable fallback on Windows).
+// ============================================================================
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#ifdef __unix__
+#include <fcntl.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
+
+namespace hf {
+namespace nemochonk {
+namespace infgram {
+
+// ----------------------------------------------------------------------------
+// Constants & Packed 4 KiB Page Layout
+// ----------------------------------------------------------------------------
+
+inline constexpr uint32_t kPageBytes      = 4096;
+inline constexpr uint32_t kSlotsPerPage   = 16;
+inline constexpr uint32_t kSlotBytes      = 256;
+inline constexpr uint32_t kMaxNextTokens  = 16;
+inline constexpr uint32_t kMaxDraftTokens = 32;
+inline constexpr std::array<uint32_t, 4> kScales = {4, 8, 16, 32};
+
+// Exact 256-byte packed continuation slot (16 slots = exact 4096 B page).
+struct alignas(64) ContinuationSlot {
+    uint64_t key_hash;                       // 8 B: 64-bit SplitMix hash of (k, ctx[-k:])
+    uint32_t total_count;                    // 4 B: total occurrences across corpus
+    uint16_t scale_k;                        // 2 B: k in {4, 8, 16, 32}
+    uint16_t file_id;                        // 2 B: primary source file id (tombstone key)
+    uint32_t next_tok[kMaxNextTokens];       // 64 B: top-16 next tokens
+    uint16_t next_cnt[kMaxNextTokens];       // 32 B: empirical counts for top-16 next tokens
+    uint32_t draft_tok[kMaxDraftTokens];     // 128 B: up to 32 verbatim continuation tokens
+    uint16_t draft_len;                      // 2 B: valid draft length <= 32
+    uint16_t flags;                          // 2 B: metadata flags
+    uint32_t pad[3];                         // 12 B: pad to exact 256 B
+
+    // Empirical probability for a specific next token within top-K.
+    double empirical_prob(uint32_t tok) const noexcept {
+        uint64_t denom = 0;
+        uint64_t numer = 0;
+        for (uint32_t i = 0; i < kMaxNextTokens; ++i) {
+            if (next_cnt[i] == 0) break;
+            denom += next_cnt[i];
+            if (next_tok[i] == tok) numer = next_cnt[i];
+        }
+        return (denom > 0) ? (static_cast<double>(numer) / static_cast<double>(denom)) : 0.0;
+    }
+
+    // Returns number of populated top-K next-token entries.
+    uint32_t num_next() const noexcept {
+        uint32_t c = 0;
+        for (uint32_t i = 0; i < kMaxNextTokens; ++i) {
+            if (next_cnt[i] == 0) break;
+            ++c;
+        }
+        return c;
+    }
+
+    // Exact field-wise equality helper (ignores padding).
+    bool equals(const ContinuationSlot& o) const noexcept {
+        if (key_hash != o.key_hash || total_count != o.total_count ||
+            scale_k != o.scale_k || file_id != o.file_id ||
+            draft_len != o.draft_len || flags != o.flags) {
+            return false;
+        }
+        if (std::memcmp(next_tok, o.next_tok, sizeof(next_tok)) != 0) return false;
+        if (std::memcmp(next_cnt, o.next_cnt, sizeof(next_cnt)) != 0) return false;
+        if (std::memcmp(draft_tok, o.draft_tok, sizeof(draft_tok)) != 0) return false;
+        return true;
+    }
+};
+static_assert(sizeof(ContinuationSlot) == kSlotBytes, "ContinuationSlot must be exactly 256 bytes");
+
+struct alignas(4096) ContinuationPage {
+    ContinuationSlot slots[kSlotsPerPage];
+};
+static_assert(sizeof(ContinuationPage) == kPageBytes, "ContinuationPage must be exactly 4096 bytes");
+
+// ----------------------------------------------------------------------------
+// Deterministic SplitMix64 Context Hashing
+// ----------------------------------------------------------------------------
+
+inline uint64_t splitmix64(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+// Hashes the k-gram ending at `pos` (i.e. toks[pos - k .. pos - 1]).
+inline uint64_t hash_kgram(const uint32_t* toks, size_t pos, uint32_t k) noexcept {
+    uint64_t h = splitmix64(static_cast<uint64_t>(k) * 0x517cc1b727220a95ULL);
+    for (uint32_t i = 0; i < k; ++i) {
+        h = splitmix64(h ^ (static_cast<uint64_t>(toks[pos - k + i]) +
+                              0x9e3779b9ULL * static_cast<uint64_t>(i + 1)));
+    }
+    return h;
+}
+
+// ----------------------------------------------------------------------------
+// In-Memory Blocked 8-bit Bloom Prefilter (O(1) single cache-line OOD reject)
+// ----------------------------------------------------------------------------
+
+class Prefilter8 {
+public:
+    static constexpr size_t kBlockBytes = 64;             // 1 cache line = 512 bits
+    static constexpr size_t kBlockBits  = kBlockBytes * 8;
+
+    void clear() noexcept {
+        data_.clear();
+        num_blocks_ = 0;
+        block_mask_ = 0;
+    }
+
+    // Builds the filter using `bytes_per_key` bytes per key (default 2 B = 16 bits/key,
+    // 5 intra-block hash probes -> ~0.18% FP rate -> >99.8% OOD rejection, 0% FN rate).
+    void build(const std::vector<uint64_t>& keys, size_t bytes_per_key = 2) {
+        if (keys.empty()) {
+            clear();
+            return;
+        }
+        const size_t min_bytes = std::max<size_t>(kBlockBytes, keys.size() * std::max<size_t>(1, bytes_per_key));
+        size_t blocks = 1;
+        while (blocks * kBlockBytes < min_bytes) {
+            blocks <<= 1;
+        }
+        num_blocks_ = blocks;
+        block_mask_ = blocks - 1;
+        data_.assign(blocks * kBlockBytes, 0);
+
+        for (uint64_t k : keys) {
+            insert(k);
+        }
+    }
+
+    void insert(uint64_t key) noexcept {
+        if (num_blocks_ == 0) return;
+        const uint64_t h1 = splitmix64(key);
+        const uint64_t h2 = splitmix64(key ^ 0xd6e8feb86659fd93ULL);
+        const uint64_t step = (h2 >> 17) | 1ULL;
+        uint8_t* blk = data_.data() + (static_cast<size_t>(h1) & block_mask_) * kBlockBytes;
+        for (uint32_t i = 0; i < 5; ++i) {
+            const size_t bit = static_cast<size_t>((h2 + static_cast<uint64_t>(i) * step) & (kBlockBits - 1));
+            blk[bit >> 3] = static_cast<uint8_t>(blk[bit >> 3] | static_cast<uint8_t>(1u << (bit & 7u)));
+        }
+    }
+
+    bool may_contain(uint64_t key) const noexcept {
+        if (num_blocks_ == 0) return false;
+        const uint64_t h1 = splitmix64(key);
+        const uint64_t h2 = splitmix64(key ^ 0xd6e8feb86659fd93ULL);
+        const uint64_t step = (h2 >> 17) | 1ULL;
+        const uint8_t* blk = data_.data() + (static_cast<size_t>(h1) & block_mask_) * kBlockBytes;
+        for (uint32_t i = 0; i < 5; ++i) {
+            const size_t bit = static_cast<size_t>((h2 + static_cast<uint64_t>(i) * step) & (kBlockBits - 1));
+            if ((blk[bit >> 3] & static_cast<uint8_t>(1u << (bit & 7u))) == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    size_t bytes() const noexcept { return data_.size(); }
+    bool empty() const noexcept { return data_.empty(); }
+
+private:
+    std::vector<uint8_t> data_;
+    size_t num_blocks_ = 0;
+    size_t block_mask_ = 0;
+};
+
+// ----------------------------------------------------------------------------
+// Immutable RCU LSM-Delta Snapshot
+// ----------------------------------------------------------------------------
+
+struct DeltaSnapshot {
+    std::unordered_map<uint64_t, ContinuationSlot> map;
+    std::unordered_set<uint16_t> tombstoned_files;
+    uint64_t epoch = 0;
+};
+
+// ----------------------------------------------------------------------------
+// InfGramIndex: 2-Tier Base Index + Lock-Free RCU LSM-Delta
+// ----------------------------------------------------------------------------
+
+class InfGramIndex {
+public:
+    struct BuildOptions {
+        uint32_t stride_k4  = 1;
+        uint32_t stride_k8  = 1;
+        uint32_t stride_k16 = 1;
+        uint32_t stride_k32 = 1;
+        size_t   filter_bytes_per_key = 2; // 16 bits/key blocked Bloom (~0.18% FP)
+        bool     retain_in_memory = true;  // keep ContinuationPage copy for parity/RAM lookup
+        size_t   min_freq_small_k = 1;     // min frequency filter for k in {4, 8}
+    };
+
+    InfGramIndex() = default;
+    ~InfGramIndex() { close_disk(); }
+
+    InfGramIndex(const InfGramIndex&) = delete;
+    InfGramIndex& operator=(const InfGramIndex&) = delete;
+
+    // Builds the immutable base index from `(file_id, tokens)` pairs.
+    // If `disk_path` is non-empty, writes exact 4 KiB-aligned ContinuationPages
+    // and opens the file read-only for pread/seek lookups.
+    // Returns build latency in milliseconds.
+    double build(const std::vector<std::pair<uint16_t, std::vector<uint32_t>>>& files,
+                 const std::string& disk_path = "") {
+        return build(files, disk_path, BuildOptions{});
+    }
+
+    double build(const std::vector<std::pair<uint16_t, std::vector<uint32_t>>>& files,
+                 const std::string& disk_path,
+                 const BuildOptions& opts) {
+        const auto t0 = std::chrono::steady_clock::now();
+        close_disk();
+        delta_.store(std::shared_ptr<const DeltaSnapshot>{}, std::memory_order_release);
+
+        struct Accum {
+            uint16_t scale_k = 0;
+            uint16_t file_id = 0;
+            uint32_t total   = 0;
+            std::unordered_map<uint32_t, uint32_t> next_counts;
+            std::vector<uint32_t> best_draft;
+        };
+
+        std::unordered_map<uint64_t, Accum> agg;
+        size_t est_keys = 0;
+        for (const auto& [fid, toks] : files) {
+            (void)fid;
+            est_keys += toks.size();
+        }
+        agg.reserve(std::min<size_t>(est_keys * 2 + 16, 2000000));
+
+        const std::array<uint32_t, 4> strides = {
+            std::max<uint32_t>(1, opts.stride_k4),
+            std::max<uint32_t>(1, opts.stride_k8),
+            std::max<uint32_t>(1, opts.stride_k16),
+            std::max<uint32_t>(1, opts.stride_k32),
+        };
+
+        for (const auto& [fid, toks] : files) {
+            const size_t n = toks.size();
+            for (size_t si = 0; si < kScales.size(); ++si) {
+                const uint32_t k = kScales[si];
+                const uint32_t stride = strides[si];
+                if (n <= k) continue;
+                for (size_t pos = k; pos < n; pos += stride) {
+                    const uint64_t h = hash_kgram(toks.data(), pos, k);
+                    auto& a = agg[h];
+                    if (a.total == 0) {
+                        a.scale_k = static_cast<uint16_t>(k);
+                        a.file_id = fid;
+                        const size_t dlen = std::min<size_t>(kMaxDraftTokens, n - pos);
+                        a.best_draft.assign(toks.begin() + static_cast<std::ptrdiff_t>(pos),
+                                            toks.begin() + static_cast<std::ptrdiff_t>(pos + dlen));
+                    }
+                    ++a.total;
+                    ++a.next_counts[toks[pos]];
+                }
+            }
+        }
+
+        std::vector<ContinuationSlot> slots;
+        slots.reserve(agg.size());
+        for (auto& [h, a] : agg) {
+            if (a.scale_k <= 8 && a.total < opts.min_freq_small_k) continue;
+            ContinuationSlot sl{};
+            sl.key_hash    = h;
+            sl.total_count = a.total;
+            sl.scale_k     = a.scale_k;
+            sl.file_id     = a.file_id;
+
+            std::vector<std::pair<uint32_t, uint32_t>> nc(a.next_counts.begin(), a.next_counts.end());
+            std::sort(nc.begin(), nc.end(), [](const auto& x, const auto& y) {
+                if (x.second != y.second) return x.second > y.second;
+                return x.first < y.first;
+            });
+            const size_t m = std::min<size_t>(kMaxNextTokens, nc.size());
+            for (size_t i = 0; i < m; ++i) {
+                sl.next_tok[i] = nc[i].first;
+                sl.next_cnt[i] = static_cast<uint16_t>(std::min<uint32_t>(65535u, nc[i].second));
+            }
+            sl.draft_len = static_cast<uint16_t>(std::min<size_t>(kMaxDraftTokens, a.best_draft.size()));
+            for (uint16_t i = 0; i < sl.draft_len; ++i) {
+                sl.draft_tok[i] = a.best_draft[i];
+            }
+            slots.push_back(sl);
+        }
+
+        std::sort(slots.begin(), slots.end(), [](const ContinuationSlot& a, const ContinuationSlot& b) {
+            return a.key_hash < b.key_hash;
+        });
+
+        total_entries_ = slots.size();
+
+        std::vector<uint64_t> all_keys;
+        all_keys.reserve(slots.size());
+        for (const auto& s : slots) all_keys.push_back(s.key_hash);
+        prefilter_.build(all_keys, opts.filter_bytes_per_key);
+
+        num_pages_ = static_cast<uint32_t>((slots.size() + kSlotsPerPage - 1) / kSlotsPerPage);
+        page_max_hash_.assign(num_pages_, 0);
+        in_memory_pages_.clear();
+        if (opts.retain_in_memory || disk_path.empty()) {
+            in_memory_pages_.resize(num_pages_);
+        }
+
+        const bool write_disk = !disk_path.empty();
+        if (write_disk) {
+            disk_path_ = disk_path;
+        } else {
+            disk_path_.clear();
+        }
+
+#ifdef __unix__
+        int wfd = -1;
+        if (write_disk) {
+            wfd = ::open(disk_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+            if (wfd < 0) {
+                throw std::runtime_error("InfGramIndex: failed to open disk file for write: " + disk_path);
+            }
+        }
+#else
+        std::ofstream ofs;
+        if (write_disk) {
+            ofs.open(disk_path, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                throw std::runtime_error("InfGramIndex: failed to open disk file for write: " + disk_path);
+            }
+        }
+#endif
+
+        ContinuationPage tmp_page{};
+        for (uint32_t p = 0; p < num_pages_; ++p) {
+            ContinuationPage& pg = (opts.retain_in_memory || !write_disk) ? in_memory_pages_[p] : tmp_page;
+            std::memset(&pg, 0, sizeof(pg));
+            uint64_t last_h = 0;
+            for (uint32_t j = 0; j < kSlotsPerPage; ++j) {
+                const size_t idx = static_cast<size_t>(p) * kSlotsPerPage + j;
+                if (idx < slots.size()) {
+                    pg.slots[j] = slots[idx];
+                    last_h = slots[idx].key_hash;
+                } else {
+                    pg.slots[j].key_hash = std::numeric_limits<uint64_t>::max();
+                }
+            }
+            page_max_hash_[p] = last_h;
+
+            if (write_disk) {
+#ifdef __unix__
+                const char* ptr = reinterpret_cast<const char*>(&pg);
+                size_t rem = kPageBytes;
+                while (rem > 0) {
+                    const ssize_t wr = ::write(wfd, ptr, rem);
+                    if (wr <= 0) {
+                        ::close(wfd);
+                        throw std::runtime_error("InfGramIndex: short write to disk file: " + disk_path);
+                    }
+                    ptr += wr;
+                    rem -= static_cast<size_t>(wr);
+                }
+#else
+                ofs.write(reinterpret_cast<const char*>(&pg), static_cast<std::streamsize>(kPageBytes));
+                if (!ofs) {
+                    throw std::runtime_error("InfGramIndex: write failed: " + disk_path);
+                }
+#endif
+            }
+        }
+
+        if (write_disk) {
+#ifdef __unix__
+            ::close(wfd);
+#else
+            ofs.close();
+#endif
+            open_disk(disk_path);
+        }
+
+        const auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+
+    void open_disk(const std::string& disk_path) {
+        close_disk();
+        disk_path_ = disk_path;
+#ifdef __unix__
+        disk_fd_ = ::open(disk_path.c_str(), O_RDONLY);
+        if (disk_fd_ < 0) {
+            throw std::runtime_error("InfGramIndex: failed to open disk file for read: " + disk_path);
+        }
+#else
+        std::lock_guard<std::mutex> lock(fallback_io_mu_);
+        fallback_stream_.open(disk_path, std::ios::binary);
+        if (!fallback_stream_) {
+            throw std::runtime_error("InfGramIndex: failed to open disk file for read: " + disk_path);
+        }
+        disk_open_ = true;
+#endif
+    }
+
+    void close_disk() noexcept {
+#ifdef __unix__
+        if (disk_fd_ >= 0) {
+            ::close(disk_fd_);
+            disk_fd_ = -1;
+        }
+#else
+        std::lock_guard<std::mutex> lock(fallback_io_mu_);
+        if (fallback_stream_.is_open()) {
+            fallback_stream_.close();
+        }
+        disk_open_ = false;
+#endif
+    }
+
+    bool has_disk_backing() const noexcept {
+#ifdef __unix__
+        return disk_fd_ >= 0;
+#else
+        return disk_open_;
+#endif
+    }
+
+    // Lock-free incremental git-diff update:
+    //   - Tombstones `modified_file_id` so old base-index slots for that file
+    //     are immediately invalidated.
+    //   - Indexes all k in {4, 8, 16, 32} k-grams from `new_toks` into a new
+    //     immutable DeltaSnapshot and publishes it atomically.
+    // Returns update latency in milliseconds.
+    double apply_delta_update(uint16_t modified_file_id,
+                              const std::vector<uint32_t>& new_toks,
+                              uint32_t stride = 1) {
+        const auto t0 = std::chrono::steady_clock::now();
+        stride = std::max<uint32_t>(1, stride);
+
+        std::shared_ptr<const DeltaSnapshot> old_snap = delta_.load(std::memory_order_acquire);
+        auto next_snap = std::make_shared<DeltaSnapshot>();
+        if (old_snap) {
+            next_snap->map = old_snap->map;
+            next_snap->tombstoned_files = old_snap->tombstoned_files;
+            next_snap->epoch = old_snap->epoch + 1;
+        } else {
+            next_snap->epoch = 1;
+        }
+        next_snap->tombstoned_files.insert(modified_file_id);
+
+        // Remove any prior delta entries belonging to the modified file so old
+        // delta k-grams are also cleanly invalidated on repeated edits.
+        for (auto it = next_snap->map.begin(); it != next_snap->map.end(); ) {
+            if (it->second.file_id == modified_file_id) {
+                it = next_snap->map.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        const size_t n = new_toks.size();
+        for (uint32_t k : kScales) {
+            if (n <= k) continue;
+            for (size_t pos = k; pos < n; pos += stride) {
+                const uint64_t h = hash_kgram(new_toks.data(), pos, k);
+                auto& sl = next_snap->map[h];
+                if (sl.total_count == 0) {
+                    sl.key_hash  = h;
+                    sl.scale_k   = static_cast<uint16_t>(k);
+                    sl.file_id   = modified_file_id;
+                    sl.draft_len = static_cast<uint16_t>(std::min<size_t>(kMaxDraftTokens, n - pos));
+                    for (uint16_t i = 0; i < sl.draft_len; ++i) {
+                        sl.draft_tok[i] = new_toks[pos + i];
+                    }
+                }
+                ++sl.total_count;
+                const uint32_t nxt = new_toks[pos];
+                for (uint32_t j = 0; j < kMaxNextTokens; ++j) {
+                    if (sl.next_cnt[j] == 0) {
+                        sl.next_tok[j] = nxt;
+                        sl.next_cnt[j] = 1;
+                        break;
+                    }
+                    if (sl.next_tok[j] == nxt) {
+                        if (sl.next_cnt[j] < 65535u) ++sl.next_cnt[j];
+                        break;
+                    }
+                }
+            }
+        }
+
+        delta_.store(std::move(next_snap), std::memory_order_release);
+        const auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+
+    // Tombstones a file ID without inserting replacement tokens.
+    void tombstone_file(uint16_t file_id) {
+        std::shared_ptr<const DeltaSnapshot> old_snap = delta_.load(std::memory_order_acquire);
+        auto next_snap = std::make_shared<DeltaSnapshot>();
+        if (old_snap) {
+            next_snap->map = old_snap->map;
+            next_snap->tombstoned_files = old_snap->tombstoned_files;
+            next_snap->epoch = old_snap->epoch + 1;
+        } else {
+            next_snap->epoch = 1;
+        }
+        next_snap->tombstoned_files.insert(file_id);
+        for (auto it = next_snap->map.begin(); it != next_snap->map.end(); ) {
+            if (it->second.file_id == file_id) {
+                it = next_snap->map.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        delta_.store(std::move(next_snap), std::memory_order_release);
+    }
+
+    // Longest-scale lookup (k = 32, 16, 8, 4). Zero locks on POSIX pread path.
+    bool query_position(const uint32_t* ctx,
+                        size_t len,
+                        ContinuationSlot& out_slot,
+                        int* out_disk_reads = nullptr,
+                        bool force_in_memory = false) const {
+        if (out_disk_reads) *out_disk_reads = 0;
+        if (!ctx || len == 0) return false;
+
+        const std::shared_ptr<const DeltaSnapshot> snap = delta_.load(std::memory_order_acquire);
+
+        for (int si = static_cast<int>(kScales.size()) - 1; si >= 0; --si) {
+            const uint32_t k = kScales[static_cast<size_t>(si)];
+            if (len < k) continue;
+            const uint64_t h = hash_kgram(ctx, len, k);
+
+            // 1) Lock-free RAM LSM-Delta check.
+            if (snap) {
+                const auto it = snap->map.find(h);
+                if (it != snap->map.end()) {
+                    out_slot = it->second;
+                    return true;
+                }
+            }
+
+            // 2) O(1) in-memory Bloom prefilter (rejects >99% OOD queries with 0 I/O).
+            if (!prefilter_.may_contain(h)) continue;
+
+            // 3) Single-page separator lookup.
+            if (page_max_hash_.empty()) continue;
+            const auto it_p = std::lower_bound(page_max_hash_.begin(), page_max_hash_.end(), h);
+            if (it_p == page_max_hash_.end()) continue;
+            const uint32_t pid = static_cast<uint32_t>(it_p - page_max_hash_.begin());
+
+            // 4) Load exact single 4 KiB page.
+            ContinuationPage page_buf{};
+            const ContinuationPage* pg = nullptr;
+            if ((force_in_memory || !has_disk_backing()) && pid < in_memory_pages_.size()) {
+                pg = &in_memory_pages_[pid];
+            } else if (has_disk_backing()) {
+                if (!read_page_from_disk(pid, page_buf)) continue;
+                if (out_disk_reads) ++(*out_disk_reads);
+                pg = &page_buf;
+            } else {
+                continue;
+            }
+
+            // 5) Binary search 16 sorted slots inside the 4 KiB page.
+            int lo = 0;
+            int hi = static_cast<int>(kSlotsPerPage) - 1;
+            while (lo <= hi) {
+                const int mid = lo + ((hi - lo) >> 1);
+                const uint64_t mh = pg->slots[mid].key_hash;
+                if (mh == h) {
+                    if (snap && snap->tombstoned_files.count(pg->slots[mid].file_id) != 0) {
+                        break; // tombstoned file -> fall through to shorter scale / miss
+                    }
+                    out_slot = pg->slots[mid];
+                    return true;
+                }
+                if (mh < h) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+        }
+        return false;
+    }
+
+    uint32_t num_pages() const noexcept { return num_pages_; }
+    uint64_t total_entries() const noexcept { return total_entries_; }
+    size_t filter_bytes() const noexcept { return prefilter_.bytes(); }
+    size_t separator_bytes() const noexcept { return page_max_hash_.size() * sizeof(uint64_t); }
+    uint64_t delta_epoch() const noexcept {
+        const auto snap = delta_.load(std::memory_order_acquire);
+        return snap ? snap->epoch : 0;
+    }
+
+private:
+    bool read_page_from_disk(uint32_t pid, ContinuationPage& out_page) const noexcept {
+#ifdef __unix__
+        char* dst = reinterpret_cast<char*>(&out_page);
+        size_t rem = kPageBytes;
+        off_t off = static_cast<off_t>(pid) * static_cast<off_t>(kPageBytes);
+        while (rem > 0) {
+            const ssize_t rd = ::pread(disk_fd_, dst, rem, off);
+            if (rd <= 0) return false;
+            dst += rd;
+            off += static_cast<off_t>(rd);
+            rem -= static_cast<size_t>(rd);
+        }
+        return true;
+#else
+        std::lock_guard<std::mutex> lock(fallback_io_mu_);
+        if (!disk_open_) return false;
+        fallback_stream_.clear();
+        fallback_stream_.seekg(static_cast<std::streamoff>(static_cast<uint64_t>(pid) * kPageBytes),
+                               std::ios::beg);
+        fallback_stream_.read(reinterpret_cast<char*>(&out_page), static_cast<std::streamsize>(kPageBytes));
+        return fallback_stream_.gcount() == static_cast<std::streamsize>(kPageBytes);
+#endif
+    }
+
+    Prefilter8 prefilter_;
+    std::vector<uint64_t> page_max_hash_;
+    std::vector<ContinuationPage> in_memory_pages_;
+    std::string disk_path_;
+    uint32_t num_pages_ = 0;
+    uint64_t total_entries_ = 0;
+
+    std::atomic<std::shared_ptr<const DeltaSnapshot>> delta_{};
+
+#ifdef __unix__
+    int disk_fd_ = -1;
+#else
+    mutable std::mutex fallback_io_mu_;
+    mutable std::ifstream fallback_stream_;
+    bool disk_open_ = false;
+#endif
+};
+
+// ----------------------------------------------------------------------------
+// FixedShareMixer: Herbster-Warmuth Fixed-Share(alpha = 1/T) + Spec Contracts
+// ----------------------------------------------------------------------------
+// Expert convention:
+//   Expert 0 is always p_LM.
+//   Experts 1..K-1 can be e.g. {FastMTP, InfGram_local, InfGram_repo, Session}.
+//
+// Contract A (fixed_share_enabled == false):
+//   Target distribution is exact p_LM. Speculative rejection sampling verifies
+//   against p_LM -> exact TVD(p_out, p_LM) == 0.
+//
+// Contract B (fixed_share_enabled == true):
+//   Target distribution at draft position t+m is causal p_mix_{t+m} computed
+//   using weights updated strictly from emitted/accepted prefix tokens
+//   t..t+m-1. Calling begin_spec_round() + advance_spec_step(...) before/during
+//   verification and rollback_to_accepted(accepted_count) afterward guarantees
+//   exact TVD(p_out, p_mix) == 0 and zero weight pollution from rejected drafts.
+
+class FixedShareMixer {
+public:
+    static constexpr size_t kMaxExperts = 5;
+    static constexpr double kMinProb    = 1e-300;
+
+    explicit FixedShareMixer(size_t num_experts = 5,
+                             double horizon_T = 4096.0,
+                             bool fixed_share_enabled = true)
+        : num_experts_(std::clamp<size_t>(num_experts, 1, kMaxExperts)),
+          alpha_(horizon_T > 0.0 ? std::clamp(1.0 / horizon_T, 0.0, 1.0) : 0.0),
+          fixed_share_enabled_(fixed_share_enabled) {
+        reset();
+    }
+
+    void reset() noexcept {
+        w_.fill(0.0);
+        const double u = 1.0 / static_cast<double>(num_experts_);
+        for (size_t i = 0; i < num_experts_; ++i) {
+            w_[i] = u;
+        }
+        spec_history_.clear();
+    }
+
+    void set_enabled(bool enabled) noexcept { fixed_share_enabled_ = enabled; }
+    bool enabled() const noexcept { return fixed_share_enabled_; }
+    size_t num_experts() const noexcept { return num_experts_; }
+    double alpha() const noexcept { return alpha_; }
+    const std::array<double, kMaxExperts>& weights() const noexcept { return w_; }
+
+    // Predicts mixture distribution over `vocab_size`.
+    // `expert_probs_matrix` is row-major [num_experts_][vocab_size].
+    // Under Contract A (disabled), copies expert 0 (exact p_LM).
+    // Under Contract B (enabled), computes exact sum_k w_[k] * p_k(v).
+    void predict_mix(const double* expert_probs_matrix,
+                     size_t vocab_size,
+                     double* out_mix) const noexcept {
+        if (!fixed_share_enabled_ || num_experts_ == 1) {
+            std::copy(expert_probs_matrix, expert_probs_matrix + vocab_size, out_mix);
+            return;
+        }
+        for (size_t v = 0; v < vocab_size; ++v) {
+            double acc = 0.0;
+            for (size_t k = 0; k < num_experts_; ++k) {
+                acc += w_[k] * expert_probs_matrix[k * vocab_size + v];
+            }
+            out_mix[v] = acc;
+        }
+    }
+
+    // Numerically stable log-space Herbster-Warmuth Fixed-Share(alpha) update.
+    // `expert_probs_at_tok` holds K probabilities [p_0(tok), ..., p_{K-1}(tok)].
+    // Returns the causal mixture probability assigned to `tok` before updating.
+    double observe_token(size_t /*tok*/,
+                         const double* expert_probs_at_tok,
+                         bool save_snapshot = false) noexcept {
+        double p_mix_tok = 0.0;
+        for (size_t k = 0; k < num_experts_; ++k) {
+            p_mix_tok += w_[k] * std::max(0.0, expert_probs_at_tok[k]);
+        }
+
+        if (save_snapshot) {
+            spec_history_.push_back(w_);
+        }
+
+        if (num_experts_ == 1) {
+            w_[0] = 1.0;
+            return p_mix_tok;
+        }
+
+        // Log-space posterior update for numerical stability even when p_k ~ 1e-300.
+        std::array<double, kMaxExperts> log_post{};
+        double max_log = -std::numeric_limits<double>::infinity();
+        for (size_t k = 0; k < num_experts_; ++k) {
+            const double wk = std::max(w_[k], kMinProb);
+            const double pk = std::max(expert_probs_at_tok[k], kMinProb);
+            const double lp = std::log(wk) + std::log(pk);
+            log_post[k] = lp;
+            if (lp > max_log) max_log = lp;
+        }
+
+        std::array<double, kMaxExperts> w_post{};
+        double sum_exp = 0.0;
+        for (size_t k = 0; k < num_experts_; ++k) {
+            const double e = std::exp(log_post[k] - max_log);
+            w_post[k] = e;
+            sum_exp += e;
+        }
+        const double inv_sum = (sum_exp > 0.0) ? (1.0 / sum_exp) : 0.0;
+        for (size_t k = 0; k < num_experts_; ++k) {
+            w_post[k] *= inv_sum;
+        }
+
+        // Herbster-Warmuth Fixed-Share mixing step (exact mass conservation = 1.0).
+        const double share_other = alpha_ / static_cast<double>(num_experts_ - 1);
+        double w_sum = 0.0;
+        for (size_t k = 0; k < num_experts_; ++k) {
+            const double wn = (1.0 - alpha_) * w_post[k] + share_other * (1.0 - w_post[k]);
+            w_[k] = wn;
+            w_sum += wn;
+        }
+        if (w_sum > 0.0) {
+            const double inv_w = 1.0 / w_sum;
+            for (size_t k = 0; k < num_experts_; ++k) {
+                w_[k] *= inv_w;
+            }
+        }
+        return p_mix_tok;
+    }
+
+    double observe_token_from_matrix(size_t tok,
+                                     const double* expert_probs_matrix,
+                                     size_t vocab_size,
+                                     bool save_snapshot = false) noexcept {
+        std::array<double, kMaxExperts> pk{};
+        for (size_t k = 0; k < num_experts_; ++k) {
+            pk[k] = expert_probs_matrix[k * vocab_size + tok];
+        }
+        return observe_token(tok, pk.data(), save_snapshot);
+    }
+
+    // Speculative draft round checkpointing for Contract B.
+    // Call `begin_spec_round()` at round start (saves state index 0).
+    // For each draft position m = 0..M-1:
+    //   1. Call `predict_mix(...)` to get causal target p_mix_{t+m}.
+    //   2. Call `advance_spec_step(...)` with draft_tok[m]'s expert probs
+    //      (saves post-accept state index m+1).
+    // After verifying and accepting `accepted_count` prefix tokens, call
+    // `rollback_to_accepted(accepted_count)` to restore the exact mixer state
+    // matching the accepted prefix (zero pollution from rejected drafts).
+    void begin_spec_round() {
+        spec_history_.clear();
+        spec_history_.push_back(w_);
+    }
+
+    double advance_spec_step(size_t tok, const double* expert_probs_at_tok) {
+        if (spec_history_.empty()) {
+            spec_history_.push_back(w_);
+        }
+        const double p_mix = observe_token(tok, expert_probs_at_tok, false);
+        spec_history_.push_back(w_);
+        return p_mix;
+    }
+
+    double advance_spec_step_from_matrix(size_t tok,
+                                         const double* expert_probs_matrix,
+                                         size_t vocab_size) {
+        std::array<double, kMaxExperts> pk{};
+        for (size_t k = 0; k < num_experts_; ++k) {
+            pk[k] = expert_probs_matrix[k * vocab_size + tok];
+        }
+        return advance_spec_step(tok, pk.data());
+    }
+
+    void rollback_to_accepted(size_t accepted_count) noexcept {
+        if (spec_history_.empty()) return;
+        const size_t idx = std::min(accepted_count, spec_history_.size() - 1);
+        w_ = spec_history_[idx];
+        spec_history_.clear();
+    }
+
+    size_t spec_history_size() const noexcept { return spec_history_.size(); }
+
+    // ------------------------------------------------------------------------
+    // Exact Leviathan Speculative Sampling / Verification Helpers
+    // ------------------------------------------------------------------------
+
+    static size_t sample_categorical(const double* p, size_t vocab_size, double u) noexcept {
+        double cdf = 0.0;
+        for (size_t i = 0; i + 1 < vocab_size; ++i) {
+            cdf += p[i];
+            if (u < cdf) return i;
+        }
+        return (vocab_size > 0) ? (vocab_size - 1) : 0;
+    }
+
+    // Verifies a single draft token `draft_tok` proposed from `proposal_q`
+    // against target distribution `target_p`.
+    // `u_acc`, `u_res` must be independent Uniform[0, 1) draws.
+    static size_t verify_draft_token(size_t draft_tok,
+                                     const double* target_p,
+                                     const double* proposal_q,
+                                     size_t vocab_size,
+                                     double u_acc,
+                                     double u_res,
+                                     bool& accepted_out) noexcept {
+        const double qd = proposal_q[draft_tok];
+        const double pd = target_p[draft_tok];
+        const double acc_prob = (qd > 0.0) ? std::min(1.0, pd / qd) : 0.0;
+        if (u_acc < acc_prob) {
+            accepted_out = true;
+            return draft_tok;
+        }
+        accepted_out = false;
+        double res_sum = 0.0;
+        for (size_t i = 0; i < vocab_size; ++i) {
+            const double d = target_p[i] - proposal_q[i];
+            if (d > 0.0) res_sum += d;
+        }
+        if (res_sum <= 0.0) {
+            return sample_categorical(target_p, vocab_size, u_res);
+        }
+        double cdf = 0.0;
+        const double target = u_res * res_sum;
+        size_t last_pos = 0;
+        for (size_t i = 0; i < vocab_size; ++i) {
+            const double d = target_p[i] - proposal_q[i];
+            if (d > 0.0) {
+                last_pos = i;
+                cdf += d;
+                if (target < cdf) return i;
+            }
+        }
+        return last_pos;
+    }
+
+private:
+    size_t num_experts_;
+    double alpha_;
+    bool fixed_share_enabled_;
+    std::array<double, kMaxExperts> w_{};
+    std::vector<std::array<double, kMaxExperts>> spec_history_;
+};
+
+} // namespace infgram
+} // namespace nemochonk
+} // namespace hf

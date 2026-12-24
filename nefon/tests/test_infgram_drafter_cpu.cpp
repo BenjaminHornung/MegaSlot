@@ -1,0 +1,511 @@
+// ============================================================================
+// test_infgram_drafter_cpu.cpp — Paket #5 Problem 5 CPU Unit & Invariant Suite
+//
+// Tests:
+//   1. Multi-scale k in {4, 8, 16, 32} indexing, 4 KiB-aligned disk file
+//      serialization, and POSIX pread lookup parity vs in-memory.
+//   2. Lock-free incremental git-diff LSM-Delta update + file-ID tombstone
+//      invalidation (assert latency < 50 ms, new 32-gram immediately visible,
+//      old tombstoned 32-gram no longer returned).
+//   3. OOD fast-reject Prefilter8 check (> 98% OOD queries rejected with 0
+//      disk reads).
+//   4. Contract A Monte Carlo TVD test (100K samples, fixed_share_enabled=false,
+//      assert TVD < 0.015 vs exact p_LM).
+//   5. Contract B Monte Carlo TVD test (100K samples, fixed_share_enabled=true,
+//      assert TVD < 0.015 vs exact causal p_mix, AND negative test proving
+//      naive verify against p_LM breaks TVD > 0.10).
+//   6. Herbster-Warmuth OOD Regret Bound test (T = 4096, K = 5, adversarial
+//      p_infgram = 1e-4): stationary regret <= ln(5) + 1.0 nats AND mid-stream
+//      switch (S = 1) regret <= 2*ln(5) + ln(4096) + 1.0 nats.
+//   7. rollback_to_accepted exact state-parity test vs fresh sequential replay.
+//
+// Strict CPU-only test (0% GPU).
+// ============================================================================
+
+#include "nemochonk_infgram_drafter.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <random>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using namespace hf::nemochonk::infgram;
+
+namespace {
+
+int g_passed = 0;
+int g_failed = 0;
+
+void check(bool cond, const char* name, const std::string& detail = "") {
+    if (cond) {
+        ++g_passed;
+        std::cout << "  [PASS] " << name;
+        if (!detail.empty()) std::cout << " (" << detail << ")";
+        std::cout << "\n";
+    } else {
+        ++g_failed;
+        std::cerr << "  [FAIL] " << name;
+        if (!detail.empty()) std::cerr << " (" << detail << ")";
+        std::cerr << "\n";
+    }
+}
+
+std::vector<uint32_t> make_synthetic_file(uint64_t seed, size_t len, uint32_t base = 100, uint32_t span = 4096) {
+    std::mt19937_64 rng(seed);
+    std::vector<uint32_t> out(len);
+    for (size_t i = 0; i < len; ++i) {
+        out[i] = base + static_cast<uint32_t>(rng() % span);
+    }
+    return out;
+}
+
+double compute_tvd(const std::vector<double>& a, const std::vector<double>& b) {
+    double s = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        s += 0.5 * std::abs(a[i] - b[i]);
+    }
+    return s;
+}
+
+// ----------------------------------------------------------------------------
+// Test 1: Multi-scale indexing, 4 KiB disk serialization, pread vs RAM parity
+// ----------------------------------------------------------------------------
+void test_multiscale_and_disk_parity() {
+    std::cout << "\n[Test 1] Multi-scale {4,8,16,32} indexing & 4 KiB disk/RAM parity\n";
+
+    std::vector<std::pair<uint16_t, std::vector<uint32_t>>> files;
+    files.emplace_back(1, make_synthetic_file(101, 400, 10, 500));
+    files.emplace_back(2, make_synthetic_file(202, 400, 600, 500));
+    files.emplace_back(3, make_synthetic_file(303, 400, 1200, 500));
+
+    const std::string disk_path =
+        (std::filesystem::temp_directory_path() / "test_infgram_drafter_4k.bin").string();
+
+    InfGramIndex idx;
+    const double build_ms = idx.build(files, disk_path);
+    check(idx.num_pages() > 0 && idx.total_entries() > 0, "index populated",
+          "entries=" + std::to_string(idx.total_entries()) +
+          ", pages=" + std::to_string(idx.num_pages()) +
+          ", build_ms=" + std::to_string(build_ms));
+
+    // Verify exact 4 KiB file alignment.
+    const auto fsize = std::filesystem::file_size(disk_path);
+    check(fsize == static_cast<uintmax_t>(idx.num_pages()) * kPageBytes && (fsize % kPageBytes == 0),
+          "disk file exact 4 KiB multiple",
+          "bytes=" + std::to_string(fsize));
+
+    // Verify parity across all 4 scales {4, 8, 16, 32} + draft continuation tokens.
+    bool all_parity_ok = true;
+    int disk_reads_total = 0;
+    int queries = 0;
+    std::array<bool, 4> saw_scale = {false, false, false, false};
+
+    for (const auto& [fid, toks] : files) {
+        (void)fid;
+        for (size_t si = 0; si < kScales.size(); ++si) {
+            const uint32_t k = kScales[si];
+            for (size_t pos = k; pos + 1 < toks.size(); pos += 37) {
+                ContinuationSlot s_mem{};
+                ContinuationSlot s_disk{};
+                int dr_mem = 0;
+                int dr_disk = 0;
+                const uint32_t* ctx_ptr = toks.data() + (pos - k);
+                const bool hit_mem  = idx.query_position(ctx_ptr, k, s_mem,  &dr_mem,  true);
+                const bool hit_disk = idx.query_position(ctx_ptr, k, s_disk, &dr_disk, false);
+                ++queries;
+                disk_reads_total += dr_disk;
+
+                if (!hit_mem || !hit_disk || dr_mem != 0 || dr_disk != 1) {
+                    all_parity_ok = false;
+                } else if (!s_mem.equals(s_disk)) {
+                    all_parity_ok = false;
+                } else if (s_disk.scale_k == k && s_disk.draft_len > 0 && s_disk.draft_tok[0] == toks[pos]) {
+                    saw_scale[si] = true;
+                } else {
+                    all_parity_ok = false;
+                }
+            }
+        }
+    }
+
+    check(all_parity_ok, "disk pread parity == in-memory for all queries",
+          "queries=" + std::to_string(queries) + ", total_disk_reads=" + std::to_string(disk_reads_total));
+    check(saw_scale[0] && saw_scale[1] && saw_scale[2] && saw_scale[3],
+          "all scales {4,8,16,32} hit with exact draft token",
+          "k4=" + std::to_string(saw_scale[0]) + " k8=" + std::to_string(saw_scale[1]) +
+          " k16=" + std::to_string(saw_scale[2]) + " k32=" + std::to_string(saw_scale[3]));
+
+    idx.close_disk();
+    std::error_code ec;
+    std::filesystem::remove(disk_path, ec);
+}
+
+// ----------------------------------------------------------------------------
+// Test 2: Lock-free incremental git-diff LSM-Delta + file-ID tombstone
+// ----------------------------------------------------------------------------
+void test_lsm_delta_and_tombstone() {
+    std::cout << "\n[Test 2] Lock-free incremental LSM-Delta update & file-ID tombstones\n";
+
+    std::vector<std::pair<uint16_t, std::vector<uint32_t>>> files;
+    auto f1_old = make_synthetic_file(1111, 500, 1000, 5000);
+    auto f2_untouched = make_synthetic_file(2222, 500, 10000, 5000);
+    files.emplace_back(1, f1_old);
+    files.emplace_back(2, f2_untouched);
+
+    const std::string disk_path =
+        (std::filesystem::temp_directory_path() / "test_infgram_delta_4k.bin").string();
+
+    InfGramIndex idx;
+    idx.build(files, disk_path);
+
+    // Confirm old 32-gram in file 1 hits before update.
+    ContinuationSlot old_before{};
+    int dr = 0;
+    const bool hit_old_before = idx.query_position(f1_old.data() + 100, 32, old_before, &dr, false);
+    check(hit_old_before && old_before.scale_k == 32 && old_before.file_id == 1,
+          "old file 1 32-gram hits before delta");
+
+    // Concurrent reader smoke check while applying incremental delta updates.
+    std::atomic<bool> stop_readers{false};
+    std::atomic<uint64_t> reader_ops{0};
+    std::thread reader([&]() {
+        ContinuationSlot s{};
+        int r = 0;
+        while (!stop_readers.load(std::memory_order_relaxed)) {
+            (void)idx.query_position(f2_untouched.data() + 100, 32, s, &r, false);
+            reader_ops.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    // Apply incremental git-diff update replacing file 1 with disjoint tokens.
+    auto f1_new = make_synthetic_file(9999, 1000, 50000, 5000);
+    const double diff_ms = idx.apply_delta_update(1, f1_new, 1);
+
+    stop_readers.store(true, std::memory_order_relaxed);
+    reader.join();
+
+    check(diff_ms < 50.0, "delta update latency < 50 ms",
+          "diff_ms=" + std::to_string(diff_ms) + ", epoch=" + std::to_string(idx.delta_epoch()) +
+          ", concurrent_reads=" + std::to_string(reader_ops.load()));
+
+    // New 32-gram in file 1 must be immediately visible from RAM delta (0 disk reads).
+    ContinuationSlot new_slot{};
+    dr = 0;
+    const bool hit_new = idx.query_position(f1_new.data() + 200, 32, new_slot, &dr, false);
+    check(hit_new && new_slot.scale_k == 32 && new_slot.file_id == 1 && dr == 0 &&
+              new_slot.draft_len > 0 && new_slot.draft_tok[0] == f1_new[232],
+          "new file 1 32-gram immediately visible with 0 disk reads",
+          "scale=" + std::to_string(new_slot.scale_k) + ", dr=" + std::to_string(dr));
+
+    // Old 32-gram from tombstoned file 1 must NO LONGER be returned.
+    ContinuationSlot old_after{};
+    dr = 0;
+    const bool hit_old_after = idx.query_position(f1_old.data() + 100, 32, old_after, &dr, false);
+    check(!hit_old_after, "tombstoned old file 1 32-gram no longer returned",
+          "hit=" + std::to_string(hit_old_after));
+
+    // Untouched file 2 must still hit cleanly.
+    ContinuationSlot f2_slot{};
+    dr = 0;
+    const bool hit_f2 = idx.query_position(f2_untouched.data() + 100, 32, f2_slot, &dr, false);
+    check(hit_f2 && f2_slot.scale_k == 32 && f2_slot.file_id == 2,
+          "untouched file 2 32-gram still hits");
+
+    idx.close_disk();
+    std::error_code ec;
+    std::filesystem::remove(disk_path, ec);
+}
+
+// ----------------------------------------------------------------------------
+// Test 3: OOD fast-reject Prefilter8 (> 98% OOD queries rejected with 0 disk reads)
+// ----------------------------------------------------------------------------
+void test_ood_prefilter() {
+    std::cout << "\n[Test 3] OOD fast-reject Prefilter8 (0 disk reads)\n";
+
+    std::vector<std::pair<uint16_t, std::vector<uint32_t>>> files;
+    files.emplace_back(1, make_synthetic_file(31415, 2000, 0, 10000));
+    files.emplace_back(2, make_synthetic_file(27182, 2000, 10000, 10000));
+
+    const std::string disk_path =
+        (std::filesystem::temp_directory_path() / "test_infgram_ood_4k.bin").string();
+
+    InfGramIndex idx;
+    idx.build(files, disk_path);
+
+    constexpr int kOodQueries = 2000;
+    std::mt19937_64 rng(77777);
+    int zero_read_queries = 0;
+    int total_disk_reads = 0;
+    int false_hits = 0;
+
+    std::vector<uint32_t> ood_ctx(32);
+    for (int q = 0; q < kOodQueries; ++q) {
+        for (uint32_t& t : ood_ctx) {
+            t = 100000u + static_cast<uint32_t>(rng() % 47000u);
+        }
+        ContinuationSlot s{};
+        int dr = 0;
+        if (idx.query_position(ood_ctx.data(), 32, s, &dr, false)) {
+            ++false_hits;
+        }
+        total_disk_reads += dr;
+        if (dr == 0) ++zero_read_queries;
+    }
+
+    const double reject_pct = 100.0 * static_cast<double>(zero_read_queries) / kOodQueries;
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "reject_rate=" << reject_pct << "%, avg_disk_reads="
+        << (static_cast<double>(total_disk_reads) / kOodQueries)
+        << ", false_hits=" << false_hits;
+    check(reject_pct > 98.0 && false_hits == 0, "OOD fast-reject > 98% with 0 disk reads", oss.str());
+
+    idx.close_disk();
+    std::error_code ec;
+    std::filesystem::remove(disk_path, ec);
+}
+
+// ----------------------------------------------------------------------------
+// Test 4 & 5: Contract A & Contract B Monte Carlo TVD tests (100K samples)
+// ----------------------------------------------------------------------------
+void test_contracts_a_and_b_tvd() {
+    std::cout << "\n[Test 4 & 5] Exact Spec-Verify Contracts A & B (100K Monte Carlo samples)\n";
+
+    constexpr size_t V = 16;
+    constexpr size_t K = 2; // Expert 0 = p_LM, Expert 1 = p_InfGram
+    constexpr int N_SAMPLES = 100000;
+
+    // Build [K][V] expert probability matrix.
+    std::vector<double> mat(K * V, 0.0);
+    double s0 = 0.0, s1 = 0.0;
+    for (size_t v = 0; v < V; ++v) {
+        mat[0 * V + v] = std::exp(-0.32 * static_cast<double>(v)) + 0.03;
+        mat[1 * V + v] = (v == 2) ? 0.50 : ((v == 7) ? 0.30 : 0.20 / static_cast<double>(V - 2));
+        s0 += mat[0 * V + v];
+        s1 += mat[1 * V + v];
+    }
+    for (size_t v = 0; v < V; ++v) {
+        mat[0 * V + v] /= s0;
+        mat[1 * V + v] /= s1;
+    }
+
+    // Hybrid proposal distribution q_draft.
+    std::vector<double> q_draft(V, 0.0);
+    for (size_t v = 0; v < V; ++v) {
+        q_draft[v] = 0.45 * mat[0 * V + v] + 0.55 * mat[1 * V + v];
+    }
+
+    std::mt19937_64 rng(20261224ULL);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+    // Contract A: fixed_share_enabled == false -> target MUST be exact p_LM.
+    FixedShareMixer mixer_a(K, 4096.0, /*fixed_share_enabled=*/false);
+    std::vector<double> p_target_a(V, 0.0);
+    mixer_a.predict_mix(mat.data(), V, p_target_a.data());
+    std::vector<double> p_lm(mat.begin(), mat.begin() + static_cast<std::ptrdiff_t>(V));
+
+    std::vector<double> emp_a(V, 0.0);
+    for (int i = 0; i < N_SAMPLES; ++i) {
+        const size_t d = FixedShareMixer::sample_categorical(q_draft.data(), V, u01(rng));
+        bool acc = false;
+        const size_t y = FixedShareMixer::verify_draft_token(
+            d, p_target_a.data(), q_draft.data(), V, u01(rng), u01(rng), acc);
+        emp_a[y] += 1.0 / N_SAMPLES;
+    }
+    const double tvd_a = compute_tvd(emp_a, p_lm);
+    {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(5) << "TVD=" << tvd_a;
+        check(tvd_a < 0.015, "Contract A (Fixed-Share OFF) TVD < 0.015 vs exact p_LM", oss.str());
+    }
+
+    // Contract B: fixed_share_enabled == true -> causal M-step Fixed-Share recursion
+    // BEFORE speculative rejection sampling against p_mix_{t+m}.
+    constexpr size_t M = 3;
+    FixedShareMixer mixer_b(K, 64.0, /*fixed_share_enabled=*/true);
+
+    // Create a fixed M-step prior history of observed tokens so weights differ
+    // substantially from uniform 0.5/0.5 (makes the negative control unmistakable).
+    const std::array<size_t, 5> warmup_toks = {2, 2, 7, 2, 2};
+    for (size_t wt : warmup_toks) {
+        mixer_b.observe_token_from_matrix(wt, mat.data(), V);
+    }
+
+    // Snapshot weights right before draft round start.
+    const auto w_round_start = mixer_b.weights();
+
+    // Advance causally through M draft positions using deterministic context tokens
+    // and verify the last position t+M against exact causal p_mix_{t+M}.
+    const std::array<size_t, M> prefix_toks = {2, 7, 2};
+    mixer_b.begin_spec_round();
+    std::vector<double> p_target_b(V, 0.0);
+    for (size_t m = 0; m < M; ++m) {
+        mixer_b.predict_mix(mat.data(), V, p_target_b.data());
+        if (m + 1 < M) {
+            mixer_b.advance_spec_step_from_matrix(prefix_toks[m], mat.data(), V);
+        }
+    }
+
+    // Independently compute exact causal p_mix_{t+M-1} via fresh sequential replay.
+    FixedShareMixer ref_b(K, 64.0, true);
+    for (size_t wt : warmup_toks) ref_b.observe_token_from_matrix(wt, mat.data(), V);
+    for (size_t m = 0; m + 1 < M; ++m) ref_b.observe_token_from_matrix(prefix_toks[m], mat.data(), V);
+    std::vector<double> p_mix_exact(V, 0.0);
+    ref_b.predict_mix(mat.data(), V, p_mix_exact.data());
+
+    std::vector<double> emp_b(V, 0.0);
+    for (int i = 0; i < N_SAMPLES; ++i) {
+        const size_t d = FixedShareMixer::sample_categorical(q_draft.data(), V, u01(rng));
+        bool acc = false;
+        const size_t y = FixedShareMixer::verify_draft_token(
+            d, p_target_b.data(), q_draft.data(), V, u01(rng), u01(rng), acc);
+        emp_b[y] += 1.0 / N_SAMPLES;
+    }
+
+    const double tvd_b = compute_tvd(emp_b, p_mix_exact);
+    // Negative test: naive verify against p_LM while claiming target is p_mix.
+    const double tvd_naive = compute_tvd(emp_a, p_mix_exact);
+
+    {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(5)
+            << "TVD=" << tvd_b << ", w_inf=" << ref_b.weights()[1]
+            << " (start=" << w_round_start[1] << ")";
+        check(tvd_b < 0.015, "Contract B (Fixed-Share ON) TVD < 0.015 vs exact causal p_mix", oss.str());
+    }
+    {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(5) << "TVD_naive=" << tvd_naive;
+        check(tvd_naive > 0.10, "Negative test: naive verify vs p_LM breaks TVD > 0.10", oss.str());
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 6: Herbster-Warmuth OOD Regret Bound (T = 4096, K = 5)
+// ----------------------------------------------------------------------------
+void test_herbster_warmuth_regret() {
+    std::cout << "\n[Test 6] Herbster-Warmuth Fixed-Share(1/T) OOD Regret Bounds (T=4096, K=5)\n";
+
+    constexpr int T = 4096;
+    constexpr size_t K = 5;
+    const double bound_stat = std::log(static_cast<double>(K)) + 1.0;
+    const double bound_sw   = 2.0 * std::log(static_cast<double>(K)) + std::log(static_cast<double>(T)) + 1.0;
+
+    auto run_seq = [&](bool regime_switch) {
+        FixedShareMixer mixer(K, static_cast<double>(T), true);
+        double loss_mix = 0.0;
+        double loss_best = 0.0;
+        std::array<double, K> p_exp{};
+        for (int t = 0; t < T; ++t) {
+            const bool in_repo = regime_switch && (t < T / 2);
+            if (in_repo) {
+                p_exp = {0.45, 0.55, 0.68, 0.78, 0.85};
+            } else {
+                // Adversarial OOD: all 4 inf-gram experts assign 1e-4 to true token.
+                p_exp = {0.35, 1e-4, 1e-4, 1e-4, 1e-4};
+            }
+            const double p_m = mixer.observe_token(0, p_exp.data());
+            loss_mix  += -std::log(p_m);
+            loss_best += -std::log(in_repo ? p_exp[4] : p_exp[0]);
+        }
+        return std::make_pair(loss_mix - loss_best, mixer.weights()[0]);
+    };
+
+    const auto [reg_stat, w_lm_stat] = run_seq(false);
+    const auto [reg_sw,   w_lm_sw]   = run_seq(true);
+
+    {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(4)
+            << "regret=" << reg_stat << " <= " << bound_stat << ", final_w_LM=" << w_lm_stat;
+        check(reg_stat <= bound_stat, "Stationary OOD regret <= ln(5) + 1.0 nats", oss.str());
+    }
+    {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(4)
+            << "regret=" << reg_sw << " <= " << bound_sw << ", final_w_LM=" << w_lm_sw;
+        check(reg_sw <= bound_sw, "Mid-stream switch (S=1) regret <= 2*ln(5) + ln(4096) + 1.0 nats", oss.str());
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 7: rollback_to_accepted exact state parity vs fresh sequential replay
+// ----------------------------------------------------------------------------
+void test_rollback_exact_parity() {
+    std::cout << "\n[Test 7] rollback_to_accepted exact state parity vs fresh sequential replay\n";
+
+    constexpr size_t K = 5;
+    constexpr size_t M = 6;
+
+    std::mt19937_64 rng(424242);
+    std::uniform_real_distribution<double> dist(0.05, 0.95);
+
+    std::array<std::array<double, K>, M> step_probs{};
+    for (size_t m = 0; m < M; ++m) {
+        for (size_t k = 0; k < K; ++k) {
+            step_probs[m][k] = dist(rng);
+        }
+    }
+
+    bool all_ok = true;
+    double max_err = 0.0;
+
+    for (size_t accepted = 0; accepted <= M; ++accepted) {
+        // Speculative mixer: advance all M draft tokens, then roll back to `accepted`.
+        FixedShareMixer spec(K, 512.0, true);
+        spec.begin_spec_round();
+        for (size_t m = 0; m < M; ++m) {
+            spec.advance_spec_step(m, step_probs[m].data());
+        }
+        spec.rollback_to_accepted(accepted);
+
+        // Fresh sequential replay of only the `accepted` prefix tokens.
+        FixedShareMixer fresh(K, 512.0, true);
+        for (size_t m = 0; m < accepted; ++m) {
+            fresh.observe_token(m, step_probs[m].data());
+        }
+
+        for (size_t k = 0; k < K; ++k) {
+            const double err = std::abs(spec.weights()[k] - fresh.weights()[k]);
+            if (err > max_err) max_err = err;
+            if (err != 0.0) all_ok = false; // bitwise-identical replay expected
+        }
+        if (spec.spec_history_size() != 0) all_ok = false;
+    }
+
+    std::ostringstream oss;
+    oss << std::scientific << std::setprecision(3) << "max_abs_err=" << max_err;
+    check(all_ok, "rollback_to_accepted exact bitwise parity for accepted=0..M", oss.str());
+}
+
+} // namespace
+
+int main() {
+    std::cout << "====================================================================\n";
+    std::cout << "test_infgram_drafter_cpu — Paket #5 Problem 5 (CPU-Only, 0% GPU)\n";
+    std::cout << "====================================================================\n";
+
+    test_multiscale_and_disk_parity();
+    test_lsm_delta_and_tombstone();
+    test_ood_prefilter();
+    test_contracts_a_and_b_tvd();
+    test_herbster_warmuth_regret();
+    test_rollback_exact_parity();
+
+    std::cout << "\n====================================================================\n";
+    std::cout << "SUMMARY: " << g_passed << " passed, " << g_failed << " failed\n";
+    std::cout << "====================================================================\n";
+    return (g_failed == 0) ? 0 : 1;
+}
