@@ -4454,7 +4454,9 @@ void qsa_compact_branch_b_kernel(
     half* __restrict__ t2_vs,
     half* __restrict__ t2_idx,
     int t2_cap,
-    int t2_blocks
+    int t2_blocks,
+    half* __restrict__ k_kvarn_tail = nullptr,
+    half* __restrict__ v_kvarn_tail = nullptr
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM;     // 256
     constexpr int ID = ModelConfig::QSA_IDX_HEAD_DIM; // 128
@@ -4476,31 +4478,44 @@ void qsa_compact_branch_b_kernel(
         const int src_pos = past_len_before + src_slot;
         const int dst_pos = past_len_before + dst_slot;
 
-        const bool src_t2 = (t2_k != nullptr && src_pos >= vram_cap);
-        const bool dst_t2 = (t2_k != nullptr && dst_pos >= vram_cap);
-        const int src_eff = src_t2 ? (src_pos - vram_cap) : src_pos;
-        const int dst_eff = dst_t2 ? (dst_pos - vram_cap) : dst_pos;
+        if (k_kvarn_tail != nullptr && v_kvarn_tail != nullptr) {
+            const size_t l_tail_stride = 256ULL * 2ULL * D;
+            half* kt = k_kvarn_tail + static_cast<size_t>(l) * l_tail_stride;
+            half* vt = v_kvarn_tail + static_cast<size_t>(l) * l_tail_stride;
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const size_t soff = (static_cast<size_t>(src_pos & 255) * 2 + h) * D + d;
+                const size_t doff = (static_cast<size_t>(dst_pos & 255) * 2 + h) * D + d;
+                kt[doff] = kt[soff];
+                vt[doff] = vt[soff];
+            }
+        } else {
+            const bool src_t2 = (t2_k != nullptr && src_pos >= vram_cap);
+            const bool dst_t2 = (t2_k != nullptr && dst_pos >= vram_cap);
+            const int src_eff = src_t2 ? (src_pos - vram_cap) : src_pos;
+            const int dst_eff = dst_t2 ? (dst_pos - vram_cap) : dst_pos;
 
-        int8_t* sk = src_t2 ? (t2_k + l * t2_kv_stride) : (k_int8 + l * l_kv_stride);
-        int8_t* sv = src_t2 ? (t2_v + l * t2_kv_stride) : (v_int8 + l * l_kv_stride);
-        int8_t* dk = dst_t2 ? (t2_k + l * t2_kv_stride) : (k_int8 + l * l_kv_stride);
-        int8_t* dv = dst_t2 ? (t2_v + l * t2_kv_stride) : (v_int8 + l * l_kv_stride);
-        half* sks  = src_t2 ? (t2_ks + l * t2_sc_stride) : (k_scale + l * l_sc_stride);
-        half* svs  = src_t2 ? (t2_vs + l * t2_sc_stride) : (v_scale + l * l_sc_stride);
-        half* dks  = dst_t2 ? (t2_ks + l * t2_sc_stride) : (k_scale + l * l_sc_stride);
-        half* dvs  = dst_t2 ? (t2_vs + l * t2_sc_stride) : (v_scale + l * l_sc_stride);
+            int8_t* sk = src_t2 ? (t2_k + l * t2_kv_stride) : (k_int8 + l * l_kv_stride);
+            int8_t* sv = src_t2 ? (t2_v + l * t2_kv_stride) : (v_int8 + l * l_kv_stride);
+            int8_t* dk = dst_t2 ? (t2_k + l * t2_kv_stride) : (k_int8 + l * l_kv_stride);
+            int8_t* dv = dst_t2 ? (t2_v + l * t2_kv_stride) : (v_int8 + l * l_kv_stride);
+            half* sks  = src_t2 ? (t2_ks + l * t2_sc_stride) : (k_scale + l * l_sc_stride);
+            half* svs  = src_t2 ? (t2_vs + l * t2_sc_stride) : (v_scale + l * l_sc_stride);
+            half* dks  = dst_t2 ? (t2_ks + l * t2_sc_stride) : (k_scale + l * l_sc_stride);
+            half* dvs  = dst_t2 ? (t2_vs + l * t2_sc_stride) : (v_scale + l * l_sc_stride);
 
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const size_t soff = (static_cast<size_t>(src_eff) * 2 + h) * D + d;
-            const size_t doff = (static_cast<size_t>(dst_eff) * 2 + h) * D + d;
-            dk[doff] = sk[soff];
-            dv[doff] = sv[soff];
-            if (d < 8) {
-                const size_t ssc = (static_cast<size_t>(src_eff) * 2 + h) * 8 + d;
-                const size_t dsc = (static_cast<size_t>(dst_eff) * 2 + h) * 8 + d;
-                dks[dsc] = sks[ssc];
-                dvs[dsc] = svs[ssc];
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const size_t soff = (static_cast<size_t>(src_eff) * 2 + h) * D + d;
+                const size_t doff = (static_cast<size_t>(dst_eff) * 2 + h) * D + d;
+                dk[doff] = sk[soff];
+                dv[doff] = sv[soff];
+                if (d < 8) {
+                    const size_t ssc = (static_cast<size_t>(src_eff) * 2 + h) * 8 + d;
+                    const size_t dsc = (static_cast<size_t>(dst_eff) * 2 + h) * 8 + d;
+                    dks[dsc] = sks[ssc];
+                    dvs[dsc] = svs[ssc];
+                }
             }
         }
 
@@ -4578,6 +4593,7 @@ void launch_compact_qsa_branch_b(
     }
     const int vram_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
     const bool has_t2 = (tier2 && tier2->enabled);
+    const bool is_kvarn = (kv.kvarn_mode != kvarn::KVarNMode::OFF);
     qsa_compact_branch_b_kernel<<<ModelConfig::NUM_QSA_LAYERS, 256, 0, stream>>>(
         kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
         kv.idx_raw_saved, kv.idx_raw_replay, ptrs,
@@ -4588,7 +4604,9 @@ void launch_compact_qsa_branch_b(
         has_t2 ? tier2->d_v_scale : nullptr,
         has_t2 ? tier2->d_idx_pool : nullptr,
         has_t2 ? tier2->cold_max_tokens : 0,
-        has_t2 ? (tier2->cold_max_tokens / 4) : 0);
+        has_t2 ? (tier2->cold_max_tokens / 4) : 0,
+        is_kvarn ? kv.k_kvarn_tail : nullptr,
+        is_kvarn ? kv.v_kvarn_tail : nullptr);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

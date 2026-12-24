@@ -429,6 +429,95 @@ bool test_inkling2_kvarn_end_to_end(KVarNMode mode) {
     return (cos_c1 >= thr && cos_c2 >= thr && cos_dec >= thr);
 }
 
+bool test_inkling2_kvarn_split119(KVarNMode mode) {
+    using namespace hf::inkling2;
+    constexpr int H_Q = 24, H_KV = 8, D = 128, REL_EXT = 1024;
+    constexpr int T1 = 127, T2 = 12, T_TOT = T1 + T2;
+    const int v_bits = (mode == KVarNMode::K4V2) ? 2 : 4;
+    const KVarNTileLayout L = KVarNTileLayout::make(D, 4, v_bits);
+    const int max_tiles = (T_TOT + 256) / 128;
+
+    std::mt19937 rng(1234 + v_bits);
+    std::normal_distribution<float> nd(0.0f, 0.4f);
+
+    std::vector<__nv_bfloat16> h_q(T_TOT * H_Q * D), h_k(T_TOT * H_KV * D), h_v(T_TOT * H_KV * D);
+    std::vector<__nv_bfloat16> h_rel(T_TOT * H_Q * REL_EXT), h_sinks(T_TOT * H_Q);
+    for (auto& x : h_q) x = __float2bfloat16(nd(rng));
+    for (auto& x : h_k) x = __float2bfloat16(nd(rng));
+    for (auto& x : h_v) x = __float2bfloat16(nd(rng));
+    for (auto& x : h_rel) x = __float2bfloat16(nd(rng) * 0.1f);
+    for (auto& x : h_sinks) x = __float2bfloat16(nd(rng) * 0.5f);
+
+    __nv_bfloat16 *d_q, *d_k, *d_v, *d_rel, *d_sinks, *d_out_ref, *d_out_kv;
+    __nv_bfloat16 *d_k_bf16, *d_v_bf16, *d_k_sink, *d_v_sink, *d_k_tail, *d_v_tail;
+    uint8_t* d_tiles;
+    float *d_rot, *d_split;
+
+    HF_CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(__nv_bfloat16)));
+    HF_CUDA_CHECK(cudaMalloc(&d_k, h_k.size() * sizeof(__nv_bfloat16)));
+    HF_CUDA_CHECK(cudaMalloc(&d_v, h_v.size() * sizeof(__nv_bfloat16)));
+    HF_CUDA_CHECK(cudaMalloc(&d_rel, h_rel.size() * sizeof(__nv_bfloat16)));
+    HF_CUDA_CHECK(cudaMalloc(&d_sinks, h_sinks.size() * sizeof(__nv_bfloat16)));
+    HF_CUDA_CHECK(cudaMalloc(&d_out_ref, h_q.size() * sizeof(__nv_bfloat16)));
+    HF_CUDA_CHECK(cudaMalloc(&d_out_kv, h_q.size() * sizeof(__nv_bfloat16)));
+    HF_CUDA_CHECK(cudaMalloc(&d_k_bf16, T_TOT * H_KV * D * sizeof(__nv_bfloat16)));
+    HF_CUDA_CHECK(cudaMalloc(&d_v_bf16, T_TOT * H_KV * D * sizeof(__nv_bfloat16)));
+    HF_CUDA_CHECK(cudaMalloc(&d_k_sink, 128 * H_KV * D * sizeof(__nv_bfloat16)));
+    HF_CUDA_CHECK(cudaMalloc(&d_v_sink, 128 * H_KV * D * sizeof(__nv_bfloat16)));
+    HF_CUDA_CHECK(cudaMalloc(&d_k_tail, 256 * H_KV * D * sizeof(__nv_bfloat16)));
+    HF_CUDA_CHECK(cudaMalloc(&d_v_tail, 256 * H_KV * D * sizeof(__nv_bfloat16)));
+    HF_CUDA_CHECK(cudaMalloc(&d_tiles, max_tiles * H_KV * L.tile_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&d_rot, 8 * H_KV * 128 * D * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_split, 8 * H_Q * 8 * 130 * sizeof(float)));
+
+    HF_CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_rel, h_rel.data(), h_rel.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_sinks, h_sinks.data(), h_sinks.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+    launch_kv_cache_write_bf16(d_k, d_v, d_k_bf16, d_v_bf16, T1, 0, H_KV, D, T_TOT, false, 0);
+    launch_inkling2_attention_bf16(d_q, d_k_bf16, d_v_bf16, d_rel, d_sinks, d_out_ref, T1, 0, H_Q, H_KV, D, REL_EXT, T_TOT, 0, 0, nullptr, d_split);
+    launch_kv_cache_write_kvarn(d_k, d_v, d_k_sink, d_v_sink, d_k_tail, d_v_tail, d_tiles, d_rot, 8, T1, 0, H_KV, T_TOT, mode, 0);
+    launch_inkling2_attention_kvarn(d_q, d_k_sink, d_v_sink, d_k_tail, d_v_tail, d_tiles, d_rel, d_sinks, d_out_kv, T1, 0, H_Q, H_KV, REL_EXT, T_TOT, mode, 0, nullptr, d_split);
+
+    launch_kv_cache_write_bf16(d_k + T1 * H_KV * D, d_v + T1 * H_KV * D, d_k_bf16, d_v_bf16, T2, T1, H_KV, D, T_TOT, false, 0);
+    launch_inkling2_attention_bf16(d_q + T1 * H_Q * D, d_k_bf16, d_v_bf16, d_rel + T1 * H_Q * REL_EXT, d_sinks + T1 * H_Q, d_out_ref + T1 * H_Q * D, T2, T1, H_Q, H_KV, D, REL_EXT, T_TOT, 0, 0, nullptr, d_split);
+    launch_kv_cache_write_kvarn(d_k + T1 * H_KV * D, d_v + T1 * H_KV * D, d_k_sink, d_v_sink, d_k_tail, d_v_tail, d_tiles, d_rot, 8, T2, T1, H_KV, T_TOT, mode, 0);
+    launch_inkling2_attention_kvarn(d_q + T1 * H_Q * D, d_k_sink, d_v_sink, d_k_tail, d_v_tail, d_tiles, d_rel + T1 * H_Q * REL_EXT, d_sinks + T1 * H_Q, d_out_kv + T1 * H_Q * D, T2, T1, H_Q, H_KV, REL_EXT, T_TOT, mode, 0, nullptr, d_split);
+    HF_CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> o_ref(h_q.size()), o_kv(h_q.size());
+    HF_CUDA_CHECK(cudaMemcpy(o_ref.data(), d_out_ref, o_ref.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    HF_CUDA_CHECK(cudaMemcpy(o_kv.data(), d_out_kv, o_kv.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+    auto calc_cos = [&](int t_begin, int t_end) {
+        double dot = 0.0, nr = 0.0, ng = 0.0;
+        for (int t = t_begin; t < t_end; ++t) {
+            for (int c = 0; c < H_Q * D; ++c) {
+                double r = __bfloat162float(o_ref[t * H_Q * D + c]);
+                double g = __bfloat162float(o_kv[t * H_Q * D + c]);
+                dot += r * g; nr += r * r; ng += g * g;
+            }
+        }
+        return dot / (std::sqrt(nr * ng) + 1e-12);
+    };
+    const double cos_c1 = calc_cos(0, T1);
+    const double cos_c2 = calc_cos(T1, T_TOT);
+    std::printf("[Ink2 KVarN split119+20 %s] c1(119) cos=%.6f  c2(20) cos=%.6f\n",
+                kvarn_mode_name(mode), cos_c1, cos_c2);
+
+    HF_CUDA_CHECK(cudaFree(d_q)); HF_CUDA_CHECK(cudaFree(d_k)); HF_CUDA_CHECK(cudaFree(d_v));
+    HF_CUDA_CHECK(cudaFree(d_rel)); HF_CUDA_CHECK(cudaFree(d_sinks));
+    HF_CUDA_CHECK(cudaFree(d_out_ref)); HF_CUDA_CHECK(cudaFree(d_out_kv));
+    HF_CUDA_CHECK(cudaFree(d_k_bf16)); HF_CUDA_CHECK(cudaFree(d_v_bf16));
+    HF_CUDA_CHECK(cudaFree(d_k_sink)); HF_CUDA_CHECK(cudaFree(d_v_sink));
+    HF_CUDA_CHECK(cudaFree(d_k_tail)); HF_CUDA_CHECK(cudaFree(d_v_tail));
+    HF_CUDA_CHECK(cudaFree(d_tiles)); HF_CUDA_CHECK(cudaFree(d_rot));
+    HF_CUDA_CHECK(cudaFree(d_split));
+    return (cos_c1 >= 0.995 && cos_c2 >= 0.995);
+}
+
 bool test_qwen4_prefix_ring_kvarn_roundtrip(KVarNMode mode) {
     using namespace hf;
     const int v_bits = (mode == KVarNMode::K4V2) ? 2 : 4;
@@ -647,6 +736,92 @@ static bool test_qwen4_batched_kvarn(KVarNMode mode) {
     return ok;
 }
 
+bool test_qsa_kvarn_branch_b_compact() {
+    using namespace hf;
+    constexpr int L = ModelConfig::NUM_QSA_LAYERS; // 10
+    constexpr int D = ModelConfig::QSA_HEAD_DIM;   // 256
+    constexpr int ID = ModelConfig::QSA_IDX_HEAD_DIM; // 128
+    constexpr int past_len = 150;
+    constexpr int fork_d = 1;
+    constexpr int branch_b_idx = 6;
+    constexpr int count = 3;
+
+    QsaPagedKvCache kv{};
+    kv.kvarn_mode = KVarNMode::K4V4;
+    kv.num_pages = 4;
+    kv.max_tokens = 1024;
+    const size_t tail_elems = size_t(L) * 256 * 2 * D;
+    const size_t pool_elems = size_t(L) * 256 * ID;
+    const size_t sav_elems  = size_t(L) * 4 * ID;
+    const size_t rep_elems  = size_t(L) * DualSlotRecurrentState::MAX_VERIFY_TOK * ID;
+
+    HF_CUDA_CHECK(cudaMalloc(&kv.k_kvarn_tail, tail_elems * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&kv.v_kvarn_tail, tail_elems * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&kv.idx_pool, pool_elems * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&kv.idx_raw_saved, sav_elems * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&kv.idx_raw_replay, rep_elems * sizeof(half)));
+
+    std::vector<half> h_kt(tail_elems), h_vt(tail_elems), h_rep(rep_elems);
+    for (size_t i = 0; i < tail_elems; ++i) {
+        h_kt[i] = __float2half(float((i * 13 + 7) % 1021) * 0.01f);
+        h_vt[i] = __float2half(float((i * 17 + 3) % 1021) * 0.01f);
+    }
+    for (size_t i = 0; i < rep_elems; ++i) {
+        h_rep[i] = __float2half(float((i * 11 + 5) % 509) * 0.01f);
+    }
+    HF_CUDA_CHECK(cudaMemcpy(kv.k_kvarn_tail, h_kt.data(), tail_elems * sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(kv.v_kvarn_tail, h_vt.data(), tail_elems * sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemset(kv.idx_pool, 0, pool_elems * sizeof(half)));
+    HF_CUDA_CHECK(cudaMemset(kv.idx_raw_saved, 0, sav_elems * sizeof(half)));
+    HF_CUDA_CHECK(cudaMemcpy(kv.idx_raw_replay, h_rep.data(), rep_elems * sizeof(half), cudaMemcpyHostToDevice));
+
+    float* d_norm = nullptr;
+    std::vector<float> h_norm(ID, 1.0f);
+    HF_CUDA_CHECK(cudaMalloc(&d_norm, ID * sizeof(float)));
+    HF_CUDA_CHECK(cudaMemcpy(d_norm, h_norm.data(), ID * sizeof(float), cudaMemcpyHostToDevice));
+
+    Qwen4ModelWeights weights{};
+    for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
+        if (ModelConfig::is_qsa_layer(l)) weights.layers[l].is_qsa = true;
+        weights.layers[l].qsa.idx_k_norm_p1 = d_norm;
+    }
+
+    launch_compact_qsa_branch_b(kv, weights, past_len, branch_b_idx, nullptr, nullptr, fork_d, count);
+    HF_CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<half> out_kt(tail_elems), out_vt(tail_elems);
+    HF_CUDA_CHECK(cudaMemcpy(out_kt.data(), kv.k_kvarn_tail, tail_elems * sizeof(half), cudaMemcpyDeviceToHost));
+    HF_CUDA_CHECK(cudaMemcpy(out_vt.data(), kv.v_kvarn_tail, tail_elems * sizeof(half), cudaMemcpyDeviceToHost));
+
+    bool ok = true;
+    for (int l = 0; l < L && ok; ++l) {
+        const size_t l_off = size_t(l) * 256 * 2 * D;
+        for (int k = 0; k < count && ok; ++k) {
+            const int src_p = (past_len + branch_b_idx + k) & 255;
+            const int dst_p = (past_len + fork_d + 1 + k) & 255;
+            for (int i = 0; i < 2 * D; ++i) {
+                const size_t soff = l_off + size_t(src_p) * 2 * D + i;
+                const size_t doff = l_off + size_t(dst_p) * 2 * D + i;
+                if (__half2float(out_kt[doff]) != __half2float(h_kt[soff]) ||
+                    __half2float(out_vt[doff]) != __half2float(h_vt[soff])) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    HF_CUDA_CHECK(cudaFree(d_norm));
+    HF_CUDA_CHECK(cudaFree(kv.k_kvarn_tail));
+    HF_CUDA_CHECK(cudaFree(kv.v_kvarn_tail));
+    HF_CUDA_CHECK(cudaFree(kv.idx_pool));
+    HF_CUDA_CHECK(cudaFree(kv.idx_raw_saved));
+    HF_CUDA_CHECK(cudaFree(kv.idx_raw_replay));
+
+    std::printf("[Qwen4 KVarN Branch-B Compact] bit-exact tail copy (10 layers x 3 slots): %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     bool ok = true;
     ok &= test_fwht<128>();
@@ -657,10 +832,12 @@ int main() {
     ok &= test_kvarn_attention<256, 2>();
     ok &= test_inkling2_kvarn_end_to_end(KVarNMode::K4V4);
     ok &= test_inkling2_kvarn_end_to_end(KVarNMode::K4V2);
+    ok &= test_inkling2_kvarn_split119(KVarNMode::K4V4);
     ok &= test_qwen4_prefix_ring_kvarn_roundtrip(KVarNMode::K4V4);
     ok &= test_qwen4_prefix_ring_kvarn_roundtrip(KVarNMode::K4V2);
     ok &= test_qwen4_batched_kvarn(KVarNMode::K4V4);
     ok &= test_qwen4_batched_kvarn(KVarNMode::K4V2);
+    ok &= test_qsa_kvarn_branch_b_compact();
 
     KVarNMode m = KVarNMode::OFF;
     ok &= parse_kvarn_mode("kvarn-k4v2", m) && m == KVarNMode::K4V2;

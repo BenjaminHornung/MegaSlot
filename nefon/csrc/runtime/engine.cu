@@ -5620,11 +5620,13 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         if (ld <= fork_d) return tokens[ld];
         return tokens[branch_b + (ld - fork_d - 1)];
     };
-    // Keep persistent CUDA/HIP verify graphs for M <= 6 (hot DFlash2/MTP steady-state) and
-    // tree verify (branch_b > 0). Occasional long GaaD-lite linear drafts (M = 7..16) run
-    // via the eager path below so we never lazily instantiate up to 40 extra 40-layer graphs
-    // (~1.5+ GiB driver VRAM) and trigger OOM on 24 GiB GPUs.
-    const bool allow_ver_graph = (M <= 6 || branch_b > 0);
+    // Keep persistent CUDA/HIP verify graphs for M <= 6 (hot DFlash2/MTP steady-state),
+    // tree verify (branch_b > 0), and any pre-captured graph (e.g. DFlash-2 M=7..8).
+    // Occasional long GaaD-lite linear drafts (M = 9..16 without a pre-captured graph) run
+    // via the eager path below so we never lazily instantiate extra 40-layer graphs and OOM.
+    const int ver_slot = state_.committed;
+    const int ver_is_sparse = ((past_len + M - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
+    const bool allow_ver_graph = (M <= 6 || branch_b > 0 || graph_ver_exec_[ver_slot][M][ver_is_sparse] != nullptr);
     if (!do_prof_ver && use_m1_cuda_graph_ && allow_ver_graph && host_dma_.has_disjoint_heads() &&
         kv_.seq_len + M <= ver_graph_limit) {
         for (int i = 0; i < M; ++i) {
@@ -6176,8 +6178,17 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
     int64_t branch_b_toks[Qwen4DFlash2::MAX_DRAFT] = {};
     float   branch_b_confs[Qwen4DFlash2::MAX_DRAFT] = {};
 
+    // KVarN Branch-B tree verify is opt-in (NEFON_KVARN_TREE=1): on 256-expert top-8 MoE,
+    // expanding verify from M<=8 to M=9..10 adds ~15-25% more unique experts/layer for only
+    // ~8% more emitted tokens, so single-branch M<=8 with eff_min_yield=1.32 is faster by default.
+    static const bool kvarn_tree_en = []() {
+        const char* s = std::getenv("NEFON_KVARN_TREE");
+        return s ? (std::atoi(s) != 0) : false;
+    }();
+    const bool kvarn_tree_ok = (kv_.kvarn_mode == kvarn::KVarNMode::OFF) ||
+        (kvarn_tree_en && kv_.seq_len >= 128 && ((kv_.seq_len & 127) + tree_max_m < 128));
     const bool tree_infra_ok = tree_en && !diag_prof_df2 && use_m1_cuda_graph_ && host_dma_.has_disjoint_heads()
-        && (kv_.kvarn_mode == kvarn::KVarNMode::OFF)
+        && kvarn_tree_ok
         && (kv_.seq_len + tree_max_m <= kv_.max_tokens)
         && draft_k >= 2;
     if (tree_infra_ok) {
@@ -6254,16 +6265,19 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
 
     // Confidence-gated fast-skip to M=1: if expected accepted yield is too low to beat M=1,
     // skip multi-token verify and execute a 100%-lossless M=1 target step directly!
-    static const float min_verify_yield = []() {
+    static const float min_verify_yield_env = []() {
         if (const char* s = std::getenv("HF_DFLASH2_MIN_YIELD")) {
             return float(std::atof(s));
         }
-#if defined(__HIP_PLATFORM_AMD__)
-        return (tree_max_m > 8) ? 1.75f : 1.32f;
-#else
-        return 0.0f;
-#endif
+        return -1.0f;
     }();
+    const float min_verify_yield = (min_verify_yield_env >= 0.0f)
+        ? min_verify_yield_env
+#if defined(__HIP_PLATFORM_AMD__)
+        : ((nd_b > 0 && tree_max_m > 8) ? 1.75f : 1.32f);
+#else
+        : 0.0f;
+#endif
     if (min_verify_yield > 0.0f) {
         const float* confs = dflash2_.last_slot_confs();
         float cum_p = 1.0f;
