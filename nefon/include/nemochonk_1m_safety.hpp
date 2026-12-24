@@ -26,7 +26,7 @@ constexpr int      kNative1MSeqLen          = 1048576; // 1 Mi tokens (native ma
 constexpr int      kExtrap4MSeqLen          = 4194304; // 4 Mi tokens (NoPE / Page-BALSA-64)
 constexpr int      kExtrap8MSeqLen          = 8388608; // 8 Mi tokens (explicit NEFON_ALLOW_EXTRAP_CTX=1)
 constexpr int      kPerHeadAlphaDefaultN0   = 262144;  // Base context threshold N0 (matches GDP CDER)
-constexpr size_t   kWsl2ZeroCopyCapBytes    = 9728ULL * 1024ULL * 1024ULL; // 9.500 GiB verified WSL2 cap
+constexpr size_t   kWsl2ZeroCopyCapBytes    = 6144ULL * 1024ULL * 1024ULL; // 6.000 GiB real WSL2 d3dkmthk pinned cap
 constexpr size_t   kHttpMinPayloadMaxMiB    = 64ULL;
 constexpr size_t   kHttpMaxPayloadMaxMiB    = 512ULL;
 constexpr size_t   kPrefixCaptureBatchBlks  = 128ULL;  // ~90 MiB peak transient RAM per capture batch
@@ -183,7 +183,7 @@ struct LongCtxMemoryBudget {
     bool   overflow                = false;
 };
 
-inline LongCtxMemoryBudget compute_longctx_memory_budget(
+inline LongCtxMemoryBudget compute_longctx_memory_budget_dig(
     int max_seq_len,
     int num_dsa_layers,
     int num_idx_layers,
@@ -192,7 +192,10 @@ inline LongCtxMemoryBudget compute_longctx_memory_budget(
     size_t dsa_idx_row_bytes,
     size_t mtp_idx_row_bytes,
     bool kv_is_host,
-    bool idx_is_host) noexcept
+    bool idx_is_host,
+    int mtp_kv_cap = 0,
+    int mtp_idx_cap = 0,
+    bool mtp_kv_in_vram = false) noexcept
 {
     LongCtxMemoryBudget b{};
     b.max_seq_len = max_seq_len;
@@ -203,25 +206,39 @@ inline LongCtxMemoryBudget compute_longctx_memory_budget(
     }
 
     const size_t seq = static_cast<size_t>(max_seq_len);
+    const size_t eff_mtp_kv_cap = (mtp_kv_cap > 0 && mtp_kv_cap < max_seq_len)
+        ? static_cast<size_t>(mtp_kv_cap)
+        : seq;
+    const size_t eff_mtp_idx_cap = (mtp_idx_cap > 0 && mtp_idx_cap < max_seq_len)
+        ? static_cast<size_t>(mtp_idx_cap)
+        : seq;
+
     size_t kv_layer = 0, idx_layer = 0;
     bool ok = true;
     ok = ok && safe_mul_size(seq, kv_row_bytes, kv_layer);
     ok = ok && safe_mul_size(seq, dsa_idx_row_bytes, idx_layer);
     ok = ok && safe_mul_size(static_cast<size_t>(std::max(0, num_dsa_layers)), kv_layer, b.dsa_kv_bytes);
-    b.mtp_kv_bytes = has_mtp ? kv_layer : 0u;
+    if (has_mtp) {
+        ok = ok && safe_mul_size(eff_mtp_kv_cap, kv_row_bytes, b.mtp_kv_bytes);
+    }
     ok = ok && safe_add_size(b.dsa_kv_bytes, b.mtp_kv_bytes, b.total_kv_bytes);
 
     ok = ok && safe_mul_size(static_cast<size_t>(std::max(0, num_idx_layers)), idx_layer, b.dsa_idx_bytes);
     if (has_mtp) {
-        ok = ok && safe_mul_size(seq, mtp_idx_row_bytes, b.mtp_idx_bytes);
+        ok = ok && safe_mul_size(eff_mtp_idx_cap, mtp_idx_row_bytes, b.mtp_idx_bytes);
     }
     ok = ok && safe_add_size(b.dsa_idx_bytes, b.mtp_idx_bytes, b.total_idx_bytes);
 
     size_t vram = 0u, host = 0u;
     if (kv_is_host) {
-        ok = ok && safe_add_size(host, b.total_kv_bytes, host);
+        ok = ok && safe_add_size(host, b.dsa_kv_bytes, host);
     } else {
-        ok = ok && safe_add_size(vram, b.total_kv_bytes, vram);
+        ok = ok && safe_add_size(vram, b.dsa_kv_bytes, vram);
+    }
+    if (kv_is_host && !mtp_kv_in_vram) {
+        ok = ok && safe_add_size(host, b.mtp_kv_bytes, host);
+    } else {
+        ok = ok && safe_add_size(vram, b.mtp_kv_bytes, vram);
     }
     if (idx_is_host) {
         ok = ok && safe_add_size(host, b.total_idx_bytes, host);
@@ -234,6 +251,24 @@ inline LongCtxMemoryBudget compute_longctx_memory_budget(
     b.host_pinned_bytes = ok ? host : 0u;
     b.fits_wsl2_zero_copy_cap = ok && (b.host_pinned_bytes <= kWsl2ZeroCopyCapBytes);
     return b;
+}
+
+inline LongCtxMemoryBudget compute_longctx_memory_budget(
+    int max_seq_len,
+    int num_dsa_layers,
+    int num_idx_layers,
+    bool has_mtp,
+    size_t kv_row_bytes,
+    size_t dsa_idx_row_bytes,
+    size_t mtp_idx_row_bytes,
+    bool kv_is_host,
+    bool idx_is_host) noexcept
+{
+    return compute_longctx_memory_budget_dig(
+        max_seq_len, num_dsa_layers, num_idx_layers, has_mtp,
+        kv_row_bytes, dsa_idx_row_bytes, mtp_idx_row_bytes,
+        kv_is_host, idx_is_host,
+        /*mtp_kv_cap=*/0, /*mtp_idx_cap=*/0, /*mtp_kv_in_vram=*/false);
 }
 
 // ----------------------------------------------------------------------------

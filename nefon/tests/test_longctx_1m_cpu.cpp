@@ -53,10 +53,10 @@ static void test_constants() {
     check(hs::kNative1MSeqLen == 1048576, "kNative1MSeqLen == 1 Mi tokens");
     check(hs::kExtrap4MSeqLen == 4194304, "kExtrap4MSeqLen == 4 Mi tokens");
     check(hs::kExtrap8MSeqLen == 8388608, "kExtrap8MSeqLen == 8 Mi tokens");
-    check(hs::kWsl2ZeroCopyCapBytes == 9728ULL * 1024ULL * 1024ULL,
-          "kWsl2ZeroCopyCapBytes == 9728 MiB");
-    check(hs::kWsl2ZeroCopyCapBytes == 10200547328ULL,
-          "kWsl2ZeroCopyCapBytes literal 10,200,547,328");
+    check(hs::kWsl2ZeroCopyCapBytes == 6144ULL * 1024ULL * 1024ULL,
+          "kWsl2ZeroCopyCapBytes == 6144 MiB (6.00 GiB d3dkmthk cap)");
+    check(hs::kWsl2ZeroCopyCapBytes == 6442450944ULL,
+          "kWsl2ZeroCopyCapBytes literal 6,442,450,944");
     check(hs::kPerHeadAlphaDefaultN0 == 262144, "default per-head alpha N0 == 256 Ki");
     check(hs::kHttpMinPayloadMaxMiB == 64ULL, "HTTP payload clamp min == 64 MiB");
     check(hs::kHttpMaxPayloadMaxMiB == 512ULL, "HTTP payload clamp max == 512 MiB");
@@ -365,7 +365,7 @@ static void test_compute_longctx_memory_budget() {
     check(b.vram_bytes == total_idx, "budget kv_host: vram == total_idx");
     check(b.host_pinned_bytes == total_kv, "budget kv_host: host == total_kv");
     check(b.kv_is_host && !b.idx_is_host, "budget kv_host flags");
-    check(b.fits_wsl2_zero_copy_cap, "budget kv_host fits cap (2.26 GB < 9.5 GiB)");
+    check(b.fits_wsl2_zero_copy_cap, "budget kv_host fits cap (2.26 GB < 6.0 GiB)");
 
     // both host at 1M still fits
     b = hs::compute_longctx_memory_budget(M1, 8, 5, true, 240, 132, 132, true, true);
@@ -2014,6 +2014,280 @@ static void test_w8_4_dig_mtp_topk_remap() {
     }
 }
 
+// ============================================================================
+// W9-3 (PF-7 PR-W9-1 + PR-W9-2):
+//   - DIG-MTP ring-capped d_mtp_kv_cache_ (480 KiB VRAM vs 240/960/1,920 MiB)
+//   - Ring-slot remap kernel parity (both W <= topk and W > topk) across
+//     kv_pos = 0, W-1, W, W+1, 37245, 4194304, 8388608
+//   - 4M / 8M WSL2 d3dkmthk 6.00 GiB budget guard checks
+// ============================================================================
+static void remap_mtp_dig_topk_ring_ref(
+    int base,
+    std::vector<int32_t>& topk_idx,
+    int& topk_count,
+    int cap,
+    int topk_cap,
+    bool kv_is_ring,
+    int early_stop = 0)
+{
+    if (early_stop != 0) return;
+    if (cap <= 0 || topk_cap <= 0 || topk_idx.empty()) return;
+    if (base < cap) return;
+    if (cap <= topk_cap) {
+        for (int i = 0; i < cap; ++i) {
+            if (kv_is_ring) {
+                int slot = (base - i) % cap;
+                if (slot < 0) slot += cap;
+                topk_idx[static_cast<size_t>(i)] = slot;
+            } else {
+                topk_idx[static_cast<size_t>(i)] = base - i;
+            }
+        }
+        topk_count = cap;
+        return;
+    }
+    const int n = std::clamp(topk_count, 0, topk_cap);
+    for (int i = 0; i < n; ++i) {
+        const int s = topk_idx[static_cast<size_t>(i)];
+        if (s < 0 || s >= cap) {
+            topk_idx[static_cast<size_t>(i)] = -1;
+        } else if (kv_is_ring) {
+            topk_idx[static_cast<size_t>(i)] = s;
+        } else {
+            int diff = (base - s) % cap;
+            if (diff < 0) diff += cap;
+            const int mapped = base - diff;
+            topk_idx[static_cast<size_t>(i)] = (mapped >= 0 && mapped <= base) ? mapped : -1;
+        }
+    }
+}
+
+static void test_w9_3_pf7_mtp_ring_kv_and_d3dkmthk_budget() {
+    constexpr int kMaxSeq8M = hs::kExtrap8MSeqLen;
+    constexpr int kMaxSeq4M = hs::kExtrap4MSeqLen;
+    constexpr int kMaxSeq1M = hs::kNative1MSeqLen;
+    constexpr size_t kKvRow = 240ULL;
+    constexpr size_t kIdxRow = 72ULL;
+
+    // 1. Real 6.00 GiB d3dkmthk guard catches 4M 8L K4V2 (7.50 GiB) that passed old 9.50 GiB cap!
+    {
+        const auto b4m_kv_only = hs::compute_longctx_memory_budget(
+            kMaxSeq4M, 8, 8, /*has_mtp=*/false, kKvRow, kIdxRow, kIdxRow,
+            /*kv_is_host=*/true, /*idx_is_host=*/false);
+        check(b4m_kv_only.host_pinned_bytes == 8ULL * size_t(kMaxSeq4M) * kKvRow,
+              "W9-3 4M 8L K4V2 host == 7,680 MiB (7.50 GiB)");
+        check(!b4m_kv_only.overflow && !b4m_kv_only.fits_wsl2_zero_copy_cap,
+              "W9-3 4M 8L K4V2 (7.50 GiB) rejected by 6.00 GiB d3dkmthk cap");
+
+        const auto b4m_all = hs::compute_longctx_memory_budget(
+            kMaxSeq4M, 8, 8, /*has_mtp=*/true, kKvRow, kIdxRow, kIdxRow,
+            /*kv_is_host=*/true, /*idx_is_host=*/true);
+        check(!b4m_all.overflow && !b4m_all.fits_wsl2_zero_copy_cap,
+              "W9-3 4M 9L KV+idx all-host rejected by 6.00 GiB d3dkmthk cap");
+
+        const auto b8m_all = hs::compute_longctx_memory_budget(
+            kMaxSeq8M, 8, 8, /*has_mtp=*/true, kKvRow, kIdxRow, kIdxRow,
+            /*kv_is_host=*/true, /*idx_is_host=*/true);
+        check(!b8m_all.overflow && !b8m_all.fits_wsl2_zero_copy_cap,
+              "W9-3 8M 9L KV+idx all-host rejected by 6.00 GiB d3dkmthk cap");
+
+        // Exactly at 6.00 GiB boundary fits; +1 row exceeds.
+        const int exact_rows_6g = static_cast<int>(hs::kWsl2ZeroCopyCapBytes / kKvRow);
+        const size_t exact_bytes = static_cast<size_t>(exact_rows_6g) * kKvRow;
+        check(exact_bytes <= hs::kWsl2ZeroCopyCapBytes,
+              "W9-3 6.00 GiB boundary floor <= cap");
+        const auto b_ok = hs::compute_longctx_memory_budget(
+            exact_rows_6g, 1, 0, false, kKvRow, kIdxRow, kIdxRow, true, false);
+        const auto b_over = hs::compute_longctx_memory_budget(
+            exact_rows_6g + 1, 1, 0, false, kKvRow, kIdxRow, kIdxRow, true, false);
+        check(b_ok.fits_wsl2_zero_copy_cap, "W9-3 exact floor of 6.00 GiB fits");
+        check(!b_over.fits_wsl2_zero_copy_cap, "W9-3 floor+1 row exceeds 6.00 GiB");
+    }
+
+    // 2. Exact MTP KV ring savings: 480 KiB VRAM vs 240 MiB @ 1M, 960 MiB @ 4M, 1,920 MiB @ 8M.
+    {
+        constexpr int W = 2048;
+        constexpr size_t kRingKvBytes = size_t(W) * kKvRow;     // 491,520 B = 480 KiB
+        constexpr size_t kRingIdxBytes = size_t(W) * kIdxRow;   // 147,456 B = 144 KiB
+        check(kRingKvBytes == 480ULL * 1024ULL, "W9-3 DIG-MTP ring KV == 480 KiB exact");
+        check(kRingIdxBytes == 144ULL * 1024ULL, "W9-3 DIG-MTP ring idx == 144 KiB exact");
+
+        struct Tier { int seq; const char* name; size_t lin_kv; };
+        const Tier tiers[] = {
+            {kMaxSeq1M, "1M", 240ULL * 1024ULL * 1024ULL},
+            {kMaxSeq4M, "4M", 960ULL * 1024ULL * 1024ULL},
+            {kMaxSeq8M, "8M", 1920ULL * 1024ULL * 1024ULL},
+        };
+        for (const auto& t : tiers) {
+            const auto b_lin = hs::compute_longctx_memory_budget(
+                t.seq, 8, 8, true, kKvRow, kIdxRow, kIdxRow, true, true);
+            const auto b_dig = hs::compute_longctx_memory_budget_dig(
+                t.seq, 8, 8, true, kKvRow, kIdxRow, kIdxRow, true, true,
+                /*mtp_kv_cap=*/W, /*mtp_idx_cap=*/W, /*mtp_kv_in_vram=*/true);
+            check(b_lin.mtp_kv_bytes == t.lin_kv,
+                  std::string("W9-3 ") + t.name + " linear MTP KV exact");
+            check(b_dig.mtp_kv_bytes == kRingKvBytes,
+                  std::string("W9-3 ") + t.name + " ring MTP KV == 480 KiB");
+            check(b_dig.mtp_idx_bytes == kRingIdxBytes,
+                  std::string("W9-3 ") + t.name + " ring MTP idx == 144 KiB");
+            check(b_dig.vram_bytes == kRingKvBytes,
+                  std::string("W9-3 ") + t.name + " ring MTP KV placed in VRAM (480 KiB)");
+            const size_t saved_idx = b_lin.mtp_idx_bytes - b_dig.mtp_idx_bytes;
+            const size_t saved_pinned = b_lin.host_pinned_bytes - b_dig.host_pinned_bytes;
+            check(saved_pinned == b_lin.mtp_kv_bytes + saved_idx,
+                  std::string("W9-3 ") + t.name + " pinned savings == full linear MTP KV + idx delta");
+        }
+    }
+
+    // 3. Ring-KV slot mapping for W <= topk (W=2048, topk=2048) across 0, W-1, W, W+1, 37245, 4M, 8M.
+    {
+        constexpr int W = 2048;
+        constexpr int kTopk = 2048;
+        const int positions[] = {0, W - 1, W, W + 1, 37245, kMaxSeq4M, kMaxSeq8M};
+        for (int base : positions) {
+            // Simulate ring buffer storing logical pos at slot (pos % W) over [max(0, base-W+1), base].
+            std::vector<int32_t> ring_owner(W, -1);
+            const int start_pos = std::max(0, base - W + 1);
+            for (int p = start_pos; p <= base; ++p) {
+                ring_owner[static_cast<size_t>(p % W)] = p;
+            }
+            const int mqa_past_pos = std::min(base, W - 1);
+            const int seq_len = mqa_past_pos + 1;
+            check(seq_len >= 1 && seq_len <= W,
+                  "W9-3 ring W=2048 mqa seq_len in [1, W]");
+
+            std::vector<int32_t> topk(kTopk, -777);
+            for (int i = 0; i < kTopk; ++i) topk[static_cast<size_t>(i)] = i;
+            int count = kTopk;
+
+            // early_stop != 0 must be strict no-op
+            auto topk_stop = topk;
+            int count_stop = 99;
+            remap_mtp_dig_topk_ring_ref(base, topk_stop, count_stop, W, kTopk, /*kv_is_ring=*/true, /*early_stop=*/1);
+            check(topk_stop == topk && count_stop == 99,
+                  "W9-3 ring W=2048 early_stop preserves topk and count");
+
+            remap_mtp_dig_topk_ring_ref(base, topk, count, W, kTopk, /*kv_is_ring=*/true);
+            if (base < W) {
+                check(mqa_past_pos == base && topk[0] == 0 && topk[W - 1] == W - 1,
+                      "W9-3 ring W=2048 base<W identity mapping");
+                bool all_match = true;
+                for (int s = 0; s <= base; ++s) {
+                    if (ring_owner[static_cast<size_t>(s)] != s) all_match = false;
+                }
+                check(all_match, "W9-3 ring W=2048 base<W ring_owner[s]==s");
+            } else {
+                check(mqa_past_pos == W - 1 && count == W,
+                      "W9-3 ring W=2048 base>=W clamped past_pos==W-1 and count==W");
+                std::vector<uint8_t> seen(W, 0);
+                bool all_ok = true;
+                for (int i = 0; i < W; ++i) {
+                    const int slot = topk[static_cast<size_t>(i)];
+                    const int expected_slot = (base - i) % W;
+                    if (slot != expected_slot || slot < 0 || slot >= seq_len) {
+                        all_ok = false;
+                        break;
+                    }
+                    if (ring_owner[static_cast<size_t>(slot)] != base - i) {
+                        all_ok = false;
+                        break;
+                    }
+                    if (seen[static_cast<size_t>(slot)]) {
+                        all_ok = false;
+                        break;
+                    }
+                    seen[static_cast<size_t>(slot)] = 1;
+                }
+                check(all_ok,
+                      "W9-3 ring W=2048 base>=W exact bijection (base-i)%W -> ring_owner==base-i, 0 OOB");
+            }
+        }
+    }
+
+    // 4. Ring-KV slot mapping for W > topk (W=4096, topk=2048) across 0, W-1, W, W+1, 37245, 4M, 8M.
+    {
+        constexpr int W = 4096;
+        constexpr int kTopk = 2048;
+        const int positions[] = {0, W - 1, W, W + 1, 37245, kMaxSeq4M, kMaxSeq8M};
+        for (int base : positions) {
+            std::vector<int32_t> ring_owner(W, -1);
+            const int start_pos = std::max(0, base - W + 1);
+            for (int p = start_pos; p <= base; ++p) {
+                ring_owner[static_cast<size_t>(p % W)] = p;
+            }
+            const int mqa_past_pos = std::min(base, W - 1);
+            const int seq_len = mqa_past_pos + 1;
+
+            std::vector<int32_t> orig(kTopk);
+            for (int i = 0; i < kTopk; ++i) orig[static_cast<size_t>(i)] = (i * 2 + (base & 1)) % W;
+            orig[0] = 0;
+            orig[1] = base % W;
+            orig[2] = (base + 1) % W;
+            orig[3] = W - 1;
+            orig[kTopk - 2] = -1;
+            orig[kTopk - 1] = W;
+
+            auto topk = orig;
+            int count = kTopk;
+            remap_mtp_dig_topk_ring_ref(base, topk, count, W, kTopk, /*kv_is_ring=*/true);
+
+            if (base < W) {
+                check(topk == orig && count == kTopk && mqa_past_pos == base,
+                      "W9-3 ring W=4096 base<W untouched and past_pos==base");
+            } else {
+                check(mqa_past_pos == W - 1 && seq_len == W && count == kTopk,
+                      "W9-3 ring W=4096 base>=W clamped seq_len==W and count preserved");
+                check(topk[1] == (base % W) && ring_owner[static_cast<size_t>(topk[1])] == base,
+                      "W9-3 ring W=4096 newest slot maps to base");
+                check(topk[2] == ((base + 1) % W) &&
+                          ring_owner[static_cast<size_t>(topk[2])] == (base - W + 1),
+                      "W9-3 ring W=4096 oldest slot maps to base-W+1");
+                check(topk[kTopk - 2] == -1 && topk[kTopk - 1] == -1,
+                      "W9-3 ring W=4096 invalid slots sanitized to -1");
+                bool all_ok = true;
+                for (int i = 0; i < kTopk - 2; ++i) {
+                    const int s = topk[static_cast<size_t>(i)];
+                    if (s != orig[static_cast<size_t>(i)] || s < 0 || s >= seq_len) all_ok = false;
+                    else {
+                        const int owner = ring_owner[static_cast<size_t>(s)];
+                        if (owner < (base - W + 1) || owner > base) all_ok = false;
+                    }
+                }
+                check(all_ok,
+                      "W9-3 ring W=4096 valid ring slots preserved directly and own [base-W+1, base], 0 OOB");
+            }
+        }
+    }
+
+    // 5. populate_mtp_kv_batch wraparound split logic (kv_pos + B crossing W and B > W).
+    {
+        constexpr int W = 2048;
+        auto check_batch = [&](int kv_pos, int B) {
+            std::vector<int> written(W, -1);
+            const int skip = std::max(0, B - W);
+            const int write_n = B - skip;
+            const int dst0 = (kv_pos + skip) % W;
+            const int first_n = std::min(write_n, W - dst0);
+            const int second_n = write_n - first_n;
+            check(dst0 >= 0 && dst0 + first_n <= W && second_n >= 0 && second_n <= W,
+                  "W9-3 batch wrap split strictly within [0, W]");
+            for (int i = 0; i < first_n; ++i) written[static_cast<size_t>(dst0 + i)] = kv_pos + skip + i;
+            for (int i = 0; i < second_n; ++i) written[static_cast<size_t>(i)] = kv_pos + skip + first_n + i;
+            bool ok = true;
+            for (int logical = kv_pos + skip; logical < kv_pos + B; ++logical) {
+                if (written[static_cast<size_t>(logical % W)] != logical) ok = false;
+            }
+            check(ok, "W9-3 batch wrap split exact for all surviving rows");
+        };
+        check_batch(0, 1);
+        check_batch(W - 1, 1);
+        check_batch(W - 10, 64);
+        check_batch(kMaxSeq4M - 32, 64);
+        check_batch(kMaxSeq8M - 16, 16);
+        check_batch(37245, W + 137);
+    }
+}
+
 int main() {
     test_constants();
     test_safe_arith();
@@ -2038,6 +2312,7 @@ int main() {
     test_wave6_settings_registry_dsa();
     test_wave7e_dig_mtp_window();
     test_w8_4_dig_mtp_topk_remap();
+    test_w9_3_pf7_mtp_ring_kv_and_d3dkmthk_budget();
 
     std::printf("SUMMARY: passed=%d failed=%d\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

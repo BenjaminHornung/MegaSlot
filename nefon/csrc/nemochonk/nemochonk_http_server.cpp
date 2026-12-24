@@ -2,6 +2,7 @@
 #include "env_compat.hpp"
 #include "evict_planner.hpp"
 #include "gaad_lite_drafter.hpp"
+#include "nemochonk_2pass_prefill.hpp"
 #include "nemochonk_adaptive_mtp_k.hpp"
 #include "nemochonk_1m_safety.hpp"
 #include "server_helpers.hpp"
@@ -17,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -127,6 +129,143 @@ static float resolve_persist_exit_lambda_from_env() noexcept {
     const float v = std::strtof(s, nullptr);
     if (!std::isfinite(v)) return 0.0f;
     return std::clamp(v, 0.0f, 1.0f);
+}
+
+// W9-2 (PF-9 D1): resolve NEFON_2PASS_PREFILL (default 0) and
+// NEFON_2PASS_BUDGET_TOKENS (default 65536, clamped [8192, 262144]).
+static bool resolve_2pass_prefill_from_env() noexcept {
+    const char* s = hf::env::get("NEFON_2PASS_PREFILL");
+    if (!s || !s[0]) return false;
+    return !(std::strcmp(s, "0") == 0 || std::strcmp(s, "off") == 0 ||
+             std::strcmp(s, "false") == 0 || std::strcmp(s, "no") == 0);
+}
+
+static size_t resolve_2pass_budget_tokens_from_env() noexcept {
+    const char* s = hf::env::get("NEFON_2PASS_BUDGET_TOKENS");
+    if (!s || !s[0]) return prefill_2pass::kDefaultBudgetTokens;
+    char* end = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(s, &end, 10);
+    if (end == s || *end != '\0' || errno == ERANGE) {
+        return prefill_2pass::kDefaultBudgetTokens;
+    }
+    return prefill_2pass::clamp_budget_tokens(v);
+}
+
+// Extract tail query text when the longest context lives inside the final user message.
+static std::string extract_2pass_tail_query(std::string_view text) {
+    if (text.empty()) return {};
+    const size_t tail_len = std::min<size_t>(text.size(), 1024);
+    const std::string_view tail = text.substr(text.size() - tail_len);
+    std::string lo;
+    lo.resize(tail.size());
+    for (size_t i = 0; i < tail.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(tail[i]);
+        lo[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
+    }
+    static constexpr const char* kMarkers[] = {
+        "\nquestion:", "\nfrage:", "\nquery:", "\ntask:", "\naufgabe:",
+    };
+    size_t best_pos = std::string::npos;
+    for (const char* m : kMarkers) {
+        const size_t p = lo.rfind(m);
+        if (p != std::string::npos && (best_pos == std::string::npos || p > best_pos)) {
+            best_pos = p + 1;
+        }
+    }
+    if (best_pos != std::string::npos) return std::string(tail.substr(best_pos));
+    const size_t para = tail.rfind("\n\n");
+    if (para != std::string::npos && para + 2 < tail.size()) {
+        return std::string(tail.substr(para + 2));
+    }
+    const size_t fallback_len = std::min<size_t>(tail.size(), 512);
+    return std::string(tail.substr(tail.size() - fallback_len));
+}
+
+// Runs opt-in D1 2-pass coarse-to-fine compression on the largest non-system message.
+// System prompts, head 4K, tail 8K, and the final user question remain untouched.
+static bool try_compress_messages_2pass(
+    const nlohmann::json& messages,
+    size_t budget_tokens,
+    nlohmann::json& out_messages) {
+    if (!messages.is_array() || messages.empty()) return false;
+
+    size_t last_user_idx = messages.size();
+    size_t best_msg_idx = messages.size();
+    int best_part_idx = -1; // -1 means message["content"] is a string
+    size_t best_len = 0;
+
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const auto& m = messages[i];
+        if (!m.is_object()) continue;
+        const std::string role = m.value("role", "");
+        if (role == "user") last_user_idx = i;
+        if (role == "system" || role == "developer") continue;
+        const auto cit = m.find("content");
+        if (cit == m.end() || cit->is_null()) continue;
+        if (cit->is_string()) {
+            const size_t len = cit->get_ref<const std::string&>().size();
+            if (len > best_len) {
+                best_len = len;
+                best_msg_idx = i;
+                best_part_idx = -1;
+            }
+        } else if (cit->is_array()) {
+            for (size_t p = 0; p < cit->size(); ++p) {
+                const auto& part = (*cit)[p];
+                if (part.is_object() && part.contains("text") && part["text"].is_string()) {
+                    const size_t len = part["text"].get_ref<const std::string&>().size();
+                    if (len > best_len) {
+                        best_len = len;
+                        best_msg_idx = i;
+                        best_part_idx = static_cast<int>(p);
+                    }
+                }
+            }
+        }
+    }
+
+    if (best_msg_idx >= messages.size() || best_len == 0) return false;
+
+    const auto& target_msg = messages[best_msg_idx];
+    const std::string& target_text = (best_part_idx < 0)
+        ? target_msg["content"].get_ref<const std::string&>()
+        : target_msg["content"][static_cast<size_t>(best_part_idx)]["text"].get_ref<const std::string&>();
+
+    std::string query_text = extract_last_user_message_text(messages);
+    if (best_msg_idx == last_user_idx || query_text.size() > 2048) {
+        query_text = extract_2pass_tail_query(
+            (best_msg_idx == last_user_idx) ? std::string_view(target_text)
+                                            : std::string_view(query_text));
+    }
+
+    prefill_2pass::Config pcfg;
+    pcfg.budget_tokens = budget_tokens;
+    pcfg.force_enable = true; // caller already verified exact prompt_tokens > budget_tokens
+
+    const prefill_2pass::Result pr = prefill_2pass::TwoPassPrefillIndex::compress(
+        target_text, query_text, pcfg);
+    std::fprintf(stderr,
+                 "[2pass-prefill] D1 reduced %zu -> %zu chars (hops=%d, bypassed=%d, flags=%s, chunks=%zu/%zu, build=%.2fms, query=%.2fms)\n",
+                 pr.input_chars,
+                 pr.output_chars,
+                 pr.hop_rounds,
+                 pr.bypassed ? 1 : 0,
+                 pr.flags.to_string().c_str(),
+                 pr.selected_chunks,
+                 pr.total_chunks,
+                 pr.index_build_ms,
+                 pr.query_ms);
+    std::fflush(stderr);
+    if (pr.bypassed) return false;
+
+    out_messages = messages;
+    if (best_part_idx < 0) {
+        out_messages[best_msg_idx]["content"] = pr.output;
+    } else {
+        out_messages[best_msg_idx]["content"][static_cast<size_t>(best_part_idx)]["text"] = pr.output;
+    }
+    return true;
 }
 
 static bool configure_persistent_params(
@@ -5291,6 +5430,32 @@ void NemoChonkHttpServer::run() {
             return;
         }
         res.set_header("X-MegaSlot-Effort", eff_res.header_value);
+
+        // W9-2 (PF-9 D1): Opt-in 2-pass coarse-to-fine prompt compression BEFORE run_generation.
+        // Zero overhead & zero behavior change when NEFON_2PASS_PREFILL=0 (default).
+        if (resolve_2pass_prefill_from_env()) {
+            const size_t budget_tok = resolve_2pass_budget_tokens_from_env();
+            if (prompt_ids.size() > budget_tok) {
+                nlohmann::json compressed_msgs;
+                if (try_compress_messages_2pass(messages, budget_tok, compressed_msgs)) {
+                    try {
+                        std::vector<int64_t> comp_ids = chat_.render_tokens(compressed_msgs, prompt_tools, copts);
+                        if (tc_spec.forces_tool() && eff_res.effective_effort == "none") {
+                            std::vector<int64_t> comp_forced;
+                            (void)build_mistral5_forced_prefix(tc_spec, tok_, comp_forced);
+                            comp_ids.insert(comp_ids.end(), comp_forced.begin(), comp_forced.end());
+                        }
+                        if (comp_ids.size() < prompt_ids.size()) {
+                            prompt_ids = std::move(comp_ids);
+                            cache_break_offsets.clear();
+                        }
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "[2pass-prefill] D1 re-render skipped: %s\n", e.what());
+                        std::fflush(stderr);
+                    }
+                }
+            }
+        }
 
         if (static_cast<int>(prompt_ids.size()) >= effective_max_ctx() - 2) {
             err_count_.fetch_add(1);

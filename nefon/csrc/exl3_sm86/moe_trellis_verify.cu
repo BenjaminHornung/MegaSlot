@@ -2942,7 +2942,11 @@ void launch_exl3_multi_linear_f32(
         const size_t one_x_elems = static_cast<size_t>(M) * static_cast<size_t>(K);
         const size_t all_x_bytes = align256(static_cast<size_t>(spec.count) * one_x_elems * sizeof(half));
         const int in_warps = M * (K >> 7);
-        if (same_k && spec.count >= 2 && all_x_bytes <= (16ULL << 20)) {
+        // Core-v6 scratch (d_scratch_bf16_, nemochonk_engine.cu:4391) allocates
+        // >= 64 MiB + MS * max_k_lin * 2 + lm_head_tmp. Lifting cap from 16 -> 48 MiB
+        // keeps DSA_3out (18/36 MiB) and GDP_4out/DSA_4out (24/48 MiB) @ M=1024/2048
+        // on wht128_in_multi_f32_shared_x_kernel (reading d_mixed_ ONCE instead of 3x/4x).
+        if (same_k && spec.count >= 2 && all_x_bytes <= (48ULL << 20)) {
             Exl3MultiKernelArgs in_args{};
             in_args.count = spec.count;
             in_args.K = K;

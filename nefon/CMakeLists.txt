@@ -902,6 +902,24 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_batch_engine_adapter_cpu COMMAND test_batch_engine_adapter_cpu)
 
+    # CPU-only: Wave-8C PF-3 Wide Key-Outer StreamIndex, Adaptive PCA 0-FN & M=64 Tile-Union FA2.
+    add_executable(test_pca_dsa_prefill_cpu tests/test_pca_dsa_prefill_cpu.cpp)
+    target_include_directories(test_pca_dsa_prefill_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_pca_dsa_prefill_cpu COMMAND test_pca_dsa_prefill_cpu)
+
+    # CPU-only: Wave-9A PF-9 D1 2-Pass Coarse-to-Fine Prefill (3-Hop Bridge & Fail-Closed Gate).
+    add_executable(test_2pass_prefill_cpu tests/test_2pass_prefill_cpu.cpp)
+    target_include_directories(test_2pass_prefill_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_2pass_prefill_cpu COMMAND test_2pass_prefill_cpu)
+
+    # CPU-only: Wave-9A PF-6 0B DP-MTP Tree, Rank-r WY Delta & Online Loop e-Process.
+    add_executable(test_dp_mtp_tree_cpu tests/test_dp_mtp_tree_cpu.cpp)
+    target_include_directories(test_dp_mtp_tree_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_dp_mtp_tree_cpu COMMAND test_dp_mtp_tree_cpu)
+
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
     target_include_directories(test_gdp_wy_shadow_cpu PRIVATE

@@ -8612,7 +8612,11 @@ void dsa_sparse_mqa_fp8_general_kernel(
 // 4b. DSA Group-32 Packed K4V2 (4-bit sym K + 2-bit asym V, 240 B/tok for D=256)
 // ============================================================================
 
-__global__ __launch_bounds__(256)
+// 1 Wave32 per token (0 B LDS, 0 barriers, 0-bit layout change vs 256-thread store).
+// 8 group-32s x 4 lanes/group x 8 elements/lane = 256 elements.
+// Packs the full 240 B row in registers via warp shuffle and emits 15 contiguous
+// 16-byte (uint4) coalesced global_store_b128 writes (replaces 216 1B/2B stores/row).
+__global__ __launch_bounds__(32)
 void dsa_kv_quant_store_k4v2_d256_kernel(
     const float* __restrict__ k_in,
     const float* __restrict__ v_in,
@@ -8625,7 +8629,7 @@ void dsa_kv_quant_store_k4v2_d256_kernel(
     constexpr int D = 256;
     constexpr size_t ROW_BYTES = 240;
 
-    const int m = blockIdx.x;
+    const int m = static_cast<int>(blockIdx.x);
     if (m >= M) {
         return;
     }
@@ -8635,56 +8639,108 @@ void dsa_kv_quant_store_k4v2_d256_kernel(
         return;
     }
 
-    const int tid = threadIdx.x; // 0..255
-    const int g = tid >> 5;      // 0..7 (group-32)
-    const int lane = tid & 31;   // 0..31
+    const int lane = threadIdx.x & 31; // 0..31
+    const int sub = lane & 3;          // 0..3 within group-32
 
-    const float* k_src = k_in + static_cast<size_t>(m) * D;
-    const float* v_src = v_in + static_cast<size_t>(m) * D;
+    const float4* k4 = reinterpret_cast<const float4*>(k_in + static_cast<size_t>(m) * D);
+    const float4* v4 = reinterpret_cast<const float4*>(v_in + static_cast<size_t>(m) * D);
     uint8_t* row_dst = kv_cache_bytes + static_cast<size_t>(pos) * ROW_BYTES;
-    uint8_t* k_dst = row_dst;            // [128]
-    uint8_t* v_dst = row_dst + 128;      // [64]
-    uint8_t* ks_dst = row_dst + 192;     // [16]
-    uint8_t* vs_dst = row_dst + 208;     // [16]
-    uint8_t* vz_dst = row_dst + 224;     // [16]
 
     // 1. K: 4-bit symmetric [-7, +7] offset by +8 -> [1..15]
-    const float kv = k_src[tid];
-    const float amax = warp_allreduce_max(fabsf(kv));
+    const float4 ka = k4[lane * 2 + 0];
+    const float4 kb = k4[lane * 2 + 1];
+    const float kvals[8] = {ka.x, ka.y, ka.z, ka.w, kb.x, kb.y, kb.z, kb.w};
+
+    float amax = fmaxf(fmaxf(fabsf(ka.x), fabsf(ka.y)), fmaxf(fabsf(ka.z), fabsf(ka.w)));
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(kb.x), fabsf(kb.y)), fmaxf(fabsf(kb.z), fabsf(kb.w))));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+
     const float raw_ks = fminf(fmaxf(amax * (1.0f / 7.0f), 1e-6f), 65504.0f);
     const uint16_t ks_bits = nc_f32_to_fp16_bits(raw_ks);
     const float ks = nc_fp16_bits_to_f32(ks_bits);
     const float inv_ks = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
-    const uint32_t qk = static_cast<uint32_t>(nc_round_clamp_int(kv * inv_ks, -7.0f, 7.0f) + 8);
-    const uint32_t qk_hi = __shfl_down_sync(0xFFFFFFFFu, qk, 1);
-    if ((lane & 1) == 0) {
-        k_dst[tid >> 1] = static_cast<uint8_t>((qk & 0xFu) | ((qk_hi & 0xFu) << 4));
-    }
-    if (lane == 0) {
-        dev_memcpy(ks_dst + g * sizeof(uint16_t), &ks_bits, sizeof(uint16_t));
+
+    uint32_t k_packed = 0u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t qk = static_cast<uint32_t>(nc_round_clamp_int(kvals[i] * inv_ks, -7.0f, 7.0f) + 8) & 0xFu;
+        k_packed |= (qk << (i << 2));
     }
 
     // 2. V: 2-bit asymmetric [0..3] with FP16 scale + FP16 zero-point
-    const float vv = v_src[tid];
-    const float vmin = warp_allreduce_min(vv);
-    const float vmax = warp_allreduce_max(vv);
+    const float4 va = v4[lane * 2 + 0];
+    const float4 vb = v4[lane * 2 + 1];
+    const float vvals[8] = {va.x, va.y, va.z, va.w, vb.x, vb.y, vb.z, vb.w};
+
+    float vmin = fminf(fminf(va.x, va.y), fminf(va.z, va.w));
+    vmin = fminf(vmin, fminf(fminf(vb.x, vb.y), fminf(vb.z, vb.w)));
+    vmin = fminf(vmin, __shfl_xor_sync(0xFFFFFFFFu, vmin, 1));
+    vmin = fminf(vmin, __shfl_xor_sync(0xFFFFFFFFu, vmin, 2));
+
+    float vmax = fmaxf(fmaxf(va.x, va.y), fmaxf(va.z, va.w));
+    vmax = fmaxf(vmax, fmaxf(fmaxf(vb.x, vb.y), fmaxf(vb.z, vb.w)));
+    vmax = fmaxf(vmax, __shfl_xor_sync(0xFFFFFFFFu, vmax, 1));
+    vmax = fmaxf(vmax, __shfl_xor_sync(0xFFFFFFFFu, vmax, 2));
+
     const uint16_t vz_bits = nc_f32_to_fp16_bits(fminf(fmaxf(vmin, -65504.0f), 65504.0f));
     const float vz = nc_fp16_bits_to_f32(vz_bits);
     const float raw_vs = fminf(fmaxf((vmax - vz) * (1.0f / 3.0f), 1e-6f), 65504.0f);
     const uint16_t vs_bits = nc_f32_to_fp16_bits(raw_vs);
     const float vs = nc_fp16_bits_to_f32(vs_bits);
     const float inv_vs = (vs > 0.0f) ? (1.0f / vs) : 0.0f;
-    const uint32_t qv0 = static_cast<uint32_t>(nc_round_clamp_int((vv - vz) * inv_vs, 0.0f, 3.0f));
-    const uint32_t qv1 = __shfl_down_sync(0xFFFFFFFFu, qv0, 1);
-    const uint32_t qv2 = __shfl_down_sync(0xFFFFFFFFu, qv0, 2);
-    const uint32_t qv3 = __shfl_down_sync(0xFFFFFFFFu, qv0, 3);
-    if ((lane & 3) == 0) {
-        v_dst[tid >> 2] = static_cast<uint8_t>(
-            (qv0 & 3u) | ((qv1 & 3u) << 2) | ((qv2 & 3u) << 4) | ((qv3 & 3u) << 6));
+
+    uint32_t v_packed = 0u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t qv = static_cast<uint32_t>(nc_round_clamp_int((vvals[i] - vz) * inv_vs, 0.0f, 3.0f)) & 3u;
+        v_packed |= (qv << (i << 1));
     }
-    if (lane == 0) {
-        dev_memcpy(vs_dst + g * sizeof(uint16_t), &vs_bits, sizeof(uint16_t));
-        dev_memcpy(vz_dst + g * sizeof(uint16_t), &vz_bits, sizeof(uint16_t));
+
+    // Unconditional full-warp shuffles pack [128B K4 | 64B V2 | 16B ks | 16B vs | 16B vz]
+    // into 15 x uint4 across lanes 0..14 (ROW_BYTES = 240 = 15 * 16).
+    const int k_src_base = (lane & 7) << 2;
+    const uint32_t k0 = __shfl_sync(0xFFFFFFFFu, k_packed, k_src_base + 0);
+    const uint32_t k1 = __shfl_sync(0xFFFFFFFFu, k_packed, k_src_base + 1);
+    const uint32_t k2 = __shfl_sync(0xFFFFFFFFu, k_packed, k_src_base + 2);
+    const uint32_t k3 = __shfl_sync(0xFFFFFFFFu, k_packed, k_src_base + 3);
+
+    const int v_src_base = (lane & 3) << 3;
+    const uint32_t v0 = __shfl_sync(0xFFFFFFFFu, v_packed, v_src_base + 0)
+                      | (__shfl_sync(0xFFFFFFFFu, v_packed, v_src_base + 1) << 16);
+    const uint32_t v1 = __shfl_sync(0xFFFFFFFFu, v_packed, v_src_base + 2)
+                      | (__shfl_sync(0xFFFFFFFFu, v_packed, v_src_base + 3) << 16);
+    const uint32_t v2 = __shfl_sync(0xFFFFFFFFu, v_packed, v_src_base + 4)
+                      | (__shfl_sync(0xFFFFFFFFu, v_packed, v_src_base + 5) << 16);
+    const uint32_t v3 = __shfl_sync(0xFFFFFFFFu, v_packed, v_src_base + 6)
+                      | (__shfl_sync(0xFFFFFFFFu, v_packed, v_src_base + 7) << 16);
+
+    // Every group-32 (lanes 4*g + 0..3) shares identical ks_bits/vs_bits/vz_bits.
+    // Stage ks at sub==0, vs at sub==1, vz at sub==2 so lanes 12/13/14 gather all 8 groups in 8 shuffles.
+    const uint32_t my_meta = (sub == 0) ? static_cast<uint32_t>(ks_bits)
+                           : (sub == 1) ? static_cast<uint32_t>(vs_bits)
+                           : (sub == 2) ? static_cast<uint32_t>(vz_bits)
+                           : 0u;
+    const int m_off = (lane == 12) ? 0 : (lane == 13) ? 1 : 2;
+    const uint32_t m0 = __shfl_sync(0xFFFFFFFFu, my_meta,  0 + m_off)
+                      | (__shfl_sync(0xFFFFFFFFu, my_meta,  4 + m_off) << 16);
+    const uint32_t m1 = __shfl_sync(0xFFFFFFFFu, my_meta,  8 + m_off)
+                      | (__shfl_sync(0xFFFFFFFFu, my_meta, 12 + m_off) << 16);
+    const uint32_t m2 = __shfl_sync(0xFFFFFFFFu, my_meta, 16 + m_off)
+                      | (__shfl_sync(0xFFFFFFFFu, my_meta, 20 + m_off) << 16);
+    const uint32_t m3 = __shfl_sync(0xFFFFFFFFu, my_meta, 24 + m_off)
+                      | (__shfl_sync(0xFFFFFFFFu, my_meta, 28 + m_off) << 16);
+
+    if (lane < 15) {
+        uint4 out_u4;
+        if (lane < 8) {
+            out_u4 = make_uint4(k0, k1, k2, k3);
+        } else if (lane < 12) {
+            out_u4 = make_uint4(v0, v1, v2, v3);
+        } else {
+            out_u4 = make_uint4(m0, m1, m2, m3);
+        }
+        reinterpret_cast<uint4*>(row_dst)[lane] = out_u4;
     }
 }
 
@@ -11867,7 +11923,7 @@ void launch_dsa_kv_quant_store_k4v2(
             dsa_kv_quant_store_k4v2_eden_d256_kernel<<<M, 32, 0, stream>>>(
                 k_in, v_in, kv_cache_bytes, past_len, M, max_seq, layer_idx);
         } else {
-            dsa_kv_quant_store_k4v2_d256_kernel<<<M, 256, 0, stream>>>(
+            dsa_kv_quant_store_k4v2_d256_kernel<<<M, 32, 0, stream>>>(
                 k_in, v_in, kv_cache_bytes, past_len, M, max_seq);
         }
     } else {
@@ -11968,6 +12024,7 @@ void dsa_stage_mark_topk_kernel(
     const int32_t* __restrict__ d_topk_idx,
     const int32_t* __restrict__ d_topk_counts,
     uint8_t* __restrict__ d_mark,
+    int past_len,
     int total_pos,
     int M,
     int topk_cap)
@@ -11977,8 +12034,9 @@ void dsa_stage_mark_topk_kernel(
     if (m >= M || j >= topk_cap) return;
     const int n_sel = d_topk_counts ? min(d_topk_counts[m], topk_cap) : topk_cap;
     if (j >= n_sel) return;
+    const int seq_len = min(past_len + m + 1, total_pos);
     const int32_t p = d_topk_idx[static_cast<size_t>(m) * static_cast<size_t>(topk_cap) + static_cast<size_t>(j)];
-    if (p >= 0 && p < total_pos) {
+    if (p >= 0 && p < seq_len) {
         d_mark[p] = 1u;
     }
 }
@@ -12038,7 +12096,8 @@ void dsa_stage_assign_compact_kernel(
     const int32_t* __restrict__ d_block_offsets,
     int32_t* __restrict__ d_pos_to_compact,
     int32_t* __restrict__ d_unique_pos,
-    int total_pos)
+    int total_pos,
+    size_t max_unique_cap)
 {
     __shared__ int32_t s[256];
     const int tid = threadIdx.x;
@@ -12055,8 +12114,12 @@ void dsa_stage_assign_compact_kernel(
     if (p < static_cast<int64_t>(total_pos)) {
         if (mk != 0) {
             const int32_t slot = d_block_offsets[blockIdx.x] + ((tid > 0) ? s[tid - 1] : 0);
-            d_pos_to_compact[static_cast<size_t>(p)] = slot;
-            d_unique_pos[static_cast<size_t>(slot)] = static_cast<int32_t>(p);
+            if (slot >= 0 && static_cast<size_t>(slot) < max_unique_cap) {
+                d_pos_to_compact[static_cast<size_t>(p)] = slot;
+                d_unique_pos[static_cast<size_t>(slot)] = static_cast<int32_t>(p);
+            } else {
+                d_pos_to_compact[static_cast<size_t>(p)] = -1;
+            }
         } else {
             d_pos_to_compact[static_cast<size_t>(p)] = -1;
         }
@@ -12093,12 +12156,58 @@ void dsa_stage_gather_rows_kernel(
     }
 }
 
+// Fixed-grid, device-count grid-stride indirect gather (0 D2H readback, 0 stream sync).
+// Mirrors dsa_eu_gather_rows_dcount_kernel with optional current-chunk VRAM bypass.
+__global__ __launch_bounds__(32)
+void dsa_stage_unique_gather_dcount_kernel(
+    const uint8_t* __restrict__ kv_cache_host_dev,
+    const uint8_t* __restrict__ d_cur_kv,
+    int cur_kv_past,
+    int cur_kv_m,
+    const int32_t* __restrict__ d_unique_pos,
+    const int32_t* __restrict__ d_unique_cnt,
+    size_t max_unique_cap,
+    uint8_t* __restrict__ d_compact_kv,
+    size_t row_bytes)
+{
+    const int ucnt = *d_unique_cnt;
+    if (ucnt <= 0 || static_cast<size_t>(ucnt) > max_unique_cap) return;
+    const int lane = static_cast<int>(threadIdx.x);
+    const bool u4_row = ((row_bytes & 15ULL) == 0ULL) &&
+                        ((reinterpret_cast<uintptr_t>(kv_cache_host_dev) & 15u) == 0u) &&
+                        ((d_cur_kv == nullptr) || ((reinterpret_cast<uintptr_t>(d_cur_kv) & 15u) == 0u)) &&
+                        ((reinterpret_cast<uintptr_t>(d_compact_kv) & 15u) == 0u);
+    const int n_u4 = static_cast<int>(row_bytes >> 4);
+    for (int slot = static_cast<int>(blockIdx.x); slot < ucnt; slot += static_cast<int>(gridDim.x)) {
+        const int32_t src_p = d_unique_pos[slot];
+        const bool in_cur = (d_cur_kv != nullptr) &&
+                            (src_p >= cur_kv_past) &&
+                            ((src_p - cur_kv_past) < cur_kv_m);
+        const uint8_t* src = in_cur
+            ? (d_cur_kv + static_cast<size_t>(src_p - cur_kv_past) * row_bytes)
+            : (kv_cache_host_dev + static_cast<size_t>(src_p) * row_bytes);
+        uint8_t* dst = d_compact_kv + static_cast<size_t>(slot) * row_bytes;
+        if (u4_row) {
+            const uint4* s4 = reinterpret_cast<const uint4*>(src);
+            uint4* d4 = reinterpret_cast<uint4*>(dst);
+            for (int i = lane; i < n_u4; i += 32) {
+                d4[i] = s4[i];
+            }
+        } else {
+            for (size_t i = static_cast<size_t>(lane); i < row_bytes; i += 32ULL) {
+                dst[i] = src[i];
+            }
+        }
+    }
+}
+
 __global__ __launch_bounds__(256)
 void dsa_stage_remap_topk_kernel(
     const int32_t* __restrict__ d_topk_idx,
     const int32_t* __restrict__ d_topk_counts,
     const int32_t* __restrict__ d_pos_to_compact,
     int32_t* __restrict__ d_remapped_topk,
+    int past_len,
     int total_pos,
     int M,
     int topk_cap)
@@ -12107,17 +12216,66 @@ void dsa_stage_remap_topk_kernel(
     const int j = blockIdx.x * 256 + threadIdx.x;
     if (m >= M || j >= topk_cap) return;
     const int n_sel = d_topk_counts ? min(d_topk_counts[m], topk_cap) : topk_cap;
+    const int seq_len = min(past_len + m + 1, total_pos);
     const size_t idx = static_cast<size_t>(m) * static_cast<size_t>(topk_cap) + static_cast<size_t>(j);
     if (j < n_sel) {
         const int32_t p = d_topk_idx[idx];
-        d_remapped_topk[idx] = (p >= 0 && p < total_pos) ? d_pos_to_compact[p] : -1;
+        d_remapped_topk[idx] = (p >= 0 && p < seq_len) ? d_pos_to_compact[p] : -1;
     } else {
         d_remapped_topk[idx] = -1;
     }
 }
 
-bool launch_dsa_stage_unique_host_kv(
+int dsa_stage_unique_max_sub_m(
+    int total_pos, int topk_cap, size_t row_bytes, size_t staging_bytes)
+{
+    if (total_pos <= 0 || topk_cap <= 0 || row_bytes == 0 || staging_bytes <= 512ULL) {
+        return 0;
+    }
+    auto align256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
+    const int n_blocks = (total_pos + 255) / 256;
+    const size_t fixed_meta =
+        align256(static_cast<size_t>(total_pos)) +
+        align256(static_cast<size_t>(total_pos) * sizeof(int32_t)) +
+        align256(static_cast<size_t>(n_blocks + 1) * sizeof(int32_t));
+    if (fixed_meta + row_bytes + 512ULL >= staging_bytes) {
+        return 0;
+    }
+    const size_t avail = staging_bytes - fixed_meta;
+    if (avail <= 768ULL) {
+        return 0;
+    }
+    const size_t per_sel = row_bytes + 2ULL * sizeof(int32_t);
+    const size_t k = static_cast<size_t>(topk_cap);
+    if (k > (static_cast<size_t>(-1) / per_sel)) {
+        return 0;
+    }
+    const size_t per_m = k * per_sel;
+    size_t m_max = (avail - 768ULL) / per_m;
+    if (m_max > 0x7FFFFFFFULL) {
+        m_max = 0x7FFFFFFFULL;
+    }
+    // Verify exact aligned inequality to guarantee M_sub * topk_cap <= max_unique_cap.
+    while (m_max > 0) {
+        const size_t remap_bytes = align256(m_max * k * sizeof(int32_t));
+        const size_t meta_bytes = fixed_meta + remap_bytes;
+        if (meta_bytes + row_bytes + 512ULL < staging_bytes) {
+            const size_t rem_bytes = staging_bytes - meta_bytes - 256ULL;
+            const size_t max_unique_cap = rem_bytes / (row_bytes + sizeof(int32_t));
+            if (m_max <= max_unique_cap / k) {
+                break;
+            }
+        }
+        --m_max;
+    }
+    return static_cast<int>(m_max);
+}
+
+static bool launch_dsa_stage_unique_host_kv_impl(
     const uint8_t* kv_cache_host_dev,
+    const uint8_t* d_cur_kv,
+    int cur_kv_past,
+    int cur_kv_m,
     const int32_t* d_topk_idx,
     const int32_t* d_topk_counts,
     int past_len,
@@ -12126,6 +12284,7 @@ bool launch_dsa_stage_unique_host_kv(
     size_t row_bytes,
     void* staging_buf,
     size_t staging_bytes,
+    bool allow_sync_fallback,
     const uint8_t*& out_staged_kv,
     const int32_t*& out_remapped_topk,
     cudaStream_t stream)
@@ -12157,6 +12316,19 @@ bool launch_dsa_stage_unique_host_kv(
         return false;
     }
 
+    // Pigeonhole overflow-free guarantee: unique_cnt <= M * topk_cap <= max_unique_cap.
+    const bool pigeonhole_safe =
+        (static_cast<size_t>(M) <= max_unique_cap / static_cast<size_t>(topk_cap));
+    if (!allow_sync_fallback && !pigeonhole_safe) {
+        return false;
+    }
+
+    static const bool force_sync = []() {
+        const char* s = hf::env::get("NEFON_DSA_STAGE_UNIQUE_SYNC");
+        return (s && s[0] && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T'));
+    }();
+    const bool use_nosync = pigeonhole_safe && (!force_sync || !allow_sync_fallback);
+
     uint8_t* base = static_cast<uint8_t*>(staging_buf);
     size_t off = 0;
     uint8_t* d_mark          = base + off; off += mark_bytes;
@@ -12170,9 +12342,26 @@ bool launch_dsa_stage_unique_host_kv(
     HF_CUDA_CHECK(cudaMemsetAsync(d_mark, 0, static_cast<size_t>(total_pos), stream));
     const dim3 topk_grid((topk_cap + 255) / 256, M);
     dsa_stage_mark_topk_kernel<<<topk_grid, 256, 0, stream>>>(
-        d_topk_idx, d_topk_counts, d_mark, total_pos, M, topk_cap);
+        d_topk_idx, d_topk_counts, d_mark, past_len, total_pos, M, topk_cap);
     dsa_stage_block_count_kernel<<<n_blocks, 256, 0, stream>>>(d_mark, d_block_counts, total_pos);
     dsa_stage_block_prefix_kernel<<<1, 256, 0, stream>>>(d_block_counts, n_blocks);
+
+    if (use_nosync) {
+        dsa_stage_assign_compact_kernel<<<n_blocks, 256, 0, stream>>>(
+            d_mark, d_block_counts, d_pos_to_compact, d_unique_pos, total_pos, max_unique_cap);
+        const int gather_blocks = exact_union_gather_grid_blocks(
+            static_cast<int>(std::min<size_t>(static_cast<size_t>(M) * static_cast<size_t>(topk_cap), 2048ULL)));
+        dsa_stage_unique_gather_dcount_kernel<<<gather_blocks, 32, 0, stream>>>(
+            kv_cache_host_dev, d_cur_kv, cur_kv_past, cur_kv_m,
+            d_unique_pos, d_block_counts + n_blocks, max_unique_cap, d_compact_kv, row_bytes);
+        dsa_stage_remap_topk_kernel<<<topk_grid, 256, 0, stream>>>(
+            d_topk_idx, d_topk_counts, d_pos_to_compact, d_remapped_topk, past_len, total_pos, M, topk_cap);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+
+        out_staged_kv = d_compact_kv;
+        out_remapped_topk = d_remapped_topk;
+        return true;
+    }
 
     int32_t unique_cnt = 0;
     HF_CUDA_CHECK(cudaMemcpyAsync(
@@ -12184,16 +12373,61 @@ bool launch_dsa_stage_unique_host_kv(
     }
 
     dsa_stage_assign_compact_kernel<<<n_blocks, 256, 0, stream>>>(
-        d_mark, d_block_counts, d_pos_to_compact, d_unique_pos, total_pos);
+        d_mark, d_block_counts, d_pos_to_compact, d_unique_pos, total_pos, max_unique_cap);
     dsa_stage_gather_rows_kernel<<<unique_cnt, 32, 0, stream>>>(
         kv_cache_host_dev, d_unique_pos, d_compact_kv, unique_cnt, row_bytes);
     dsa_stage_remap_topk_kernel<<<topk_grid, 256, 0, stream>>>(
-        d_topk_idx, d_topk_counts, d_pos_to_compact, d_remapped_topk, total_pos, M, topk_cap);
+        d_topk_idx, d_topk_counts, d_pos_to_compact, d_remapped_topk, past_len, total_pos, M, topk_cap);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 
     out_staged_kv = d_compact_kv;
     out_remapped_topk = d_remapped_topk;
     return true;
+}
+
+bool launch_dsa_stage_unique_host_kv(
+    const uint8_t* kv_cache_host_dev,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    int past_len,
+    int M,
+    int topk_cap,
+    size_t row_bytes,
+    void* staging_buf,
+    size_t staging_bytes,
+    const uint8_t*& out_staged_kv,
+    const int32_t*& out_remapped_topk,
+    cudaStream_t stream)
+{
+    return launch_dsa_stage_unique_host_kv_impl(
+        kv_cache_host_dev, nullptr, 0, 0,
+        d_topk_idx, d_topk_counts, past_len, M, topk_cap, row_bytes,
+        staging_buf, staging_bytes, /*allow_sync_fallback=*/true,
+        out_staged_kv, out_remapped_topk, stream);
+}
+
+bool launch_dsa_stage_unique_host_kv_nosync(
+    const uint8_t* kv_cache_host_dev,
+    const uint8_t* d_cur_kv,
+    int cur_kv_past,
+    int cur_kv_m,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    int past_len,
+    int M,
+    int topk_cap,
+    size_t row_bytes,
+    void* staging_buf,
+    size_t staging_bytes,
+    const uint8_t*& out_staged_kv,
+    const int32_t*& out_remapped_topk,
+    cudaStream_t stream)
+{
+    return launch_dsa_stage_unique_host_kv_impl(
+        kv_cache_host_dev, d_cur_kv, cur_kv_past, cur_kv_m,
+        d_topk_idx, d_topk_counts, past_len, M, topk_cap, row_bytes,
+        staging_buf, staging_bytes, /*allow_sync_fallback=*/false,
+        out_staged_kv, out_remapped_topk, stream);
 }
 
 // ============================================================================
@@ -13314,7 +13548,7 @@ void launch_dsa_kv_quant_store_k4v2_dpos(
             dsa_kv_quant_store_k4v2_eden_d256_kernel<<<M, 32, 0, stream>>>(
                 k_in, v_in, kv_cache_bytes, 0, M, max_seq, layer_idx, d_past_len, d_early_stop);
         } else {
-            dsa_kv_quant_store_k4v2_d256_kernel<<<M, 256, 0, stream>>>(
+            dsa_kv_quant_store_k4v2_d256_kernel<<<M, 32, 0, stream>>>(
                 k_in, v_in, kv_cache_bytes, 0, M, max_seq, d_past_len, d_early_stop);
         }
     } else {

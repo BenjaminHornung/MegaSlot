@@ -821,9 +821,37 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
 // When total_pos * row_bytes > staging_bytes and all queries are sparse (past_len >= topk_cap),
 // gathers only the unique selected top-K KV rows into `staging_buf` in strictly ascending order
 // (guaranteeing remapped_slot <= orig_pos < seq_len) and remaps `d_topk_idx` -> `out_remapped_topk`.
+// Sync-free by default when pigeonhole-safe (M * topk_cap <= max_unique_cap): launches a fixed-grid
+// indirect gather reading *d_unique_cnt on GPU (0 D2H readback, 0 stream sync).
+// Falls back to the legacy synced path only when M * topk_cap > max_unique_cap or NEFON_DSA_STAGE_UNIQUE_SYNC=1.
 // Returns true on success (bit-exact vs direct host KV); returns false if unique rows exceed capacity.
 bool launch_dsa_stage_unique_host_kv(
     const uint8_t* kv_cache_host_dev,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    int past_len,
+    int M,
+    int topk_cap,
+    size_t row_bytes,
+    void* staging_buf,
+    size_t staging_bytes,
+    const uint8_t*& out_staged_kv,
+    const int32_t*& out_remapped_topk,
+    cudaStream_t stream);
+
+// Helper: compute pigeonhole-safe sub-batch size M_sub such that M_sub * topk_cap <= max_unique_cap.
+int dsa_stage_unique_max_sub_m(
+    int total_pos, int topk_cap, size_t row_bytes, size_t staging_bytes);
+
+// Sync-free GPU-only indirect gather with optional current-chunk VRAM bypass.
+// Caller guarantees M * topk_cap <= max_unique_cap (tile via dsa_stage_unique_max_sub_m).
+// Returns false (0 kernels launched) if arguments are invalid or pigeonhole condition fails.
+// Launches fixed-grid gather reading *d_unique_cnt directly on GPU (0 D2H, 0 stream sync).
+bool launch_dsa_stage_unique_host_kv_nosync(
+    const uint8_t* kv_cache_host_dev,
+    const uint8_t* d_cur_kv,     // nullable: VRAM tx buf covering [cur_kv_past, cur_kv_past + cur_kv_m)
+    int cur_kv_past,
+    int cur_kv_m,
     const int32_t* d_topk_idx,
     const int32_t* d_topk_counts,
     int past_len,

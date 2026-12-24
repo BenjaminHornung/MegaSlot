@@ -770,6 +770,11 @@ inline const std::vector<Spec>& registry() {
                         "W8-8 (PF-3): escape hatch to disable cross-layer host-KV prefetch across wide MoE superbatches (default 0)"),
         detail::mk_bool("NEFON_MOE_PF_LEGACY_MODE", "0",
                         "W8-6 (PF-1 GO #1): escape hatch to revert EXL3 MoE prefill to legacy 10-case switch / SW_SLOTS=1 path (default 0)"),
+        // ---- Wave-9: PF-9 D1 2-Pass Coarse-to-Fine Prefill (opt-in, default 0) ----
+        detail::mk_bool("NEFON_2PASS_PREFILL", "0",
+                        "W9-2 (PF-9 D1): opt-in 2-pass coarse-to-fine BM25 + DF-filtered 3-hop prefill compression with fail-closed fallback (default 0 = 0% overhead/change)"),
+        detail::mk_int("NEFON_2PASS_BUDGET_TOKENS", "65536", 8192, 262144,
+                       "W9-2 (PF-9 D1): target prompt token budget above which NEFON_2PASS_PREFILL=1 engages (default 65536, range [8192, 262144])"),
     };
     return reg;
 }
