@@ -142,7 +142,7 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
                 req_batch = std::atoi(env_mb);
             }
         }
-        const bool batch_supported = !use_kvarn_global && opts_.int8_global_kv && (D == 128) && (opts_.max_seq_len >= 4096);
+        const bool batch_supported = (use_kvarn_global || opts_.int8_global_kv) && (D == 128) && (opts_.max_seq_len >= 4096);
         if (!batch_supported) {
             max_batch_slots_ = 1;
         } else {
@@ -152,16 +152,18 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
                 req_batch = (prop.integrated == 0 && opts_.max_seq_len >= 8192) ? 4 : 1;
             }
             max_batch_slots_ = std::clamp(req_batch, 1, MAX_BATCH_SLOTS);
-            const int per_slot = (opts_.max_seq_len / max_batch_slots_) & ~63;
+            const int slot_align = use_kvarn_global ? 128 : 64;
+            const int per_slot = (opts_.max_seq_len / max_batch_slots_) & ~(slot_align - 1);
             if (per_slot < 1024) max_batch_slots_ = 1;
         }
-        slot_kv_cap_ = (max_batch_slots_ > 1) ? ((opts_.max_seq_len / max_batch_slots_) & ~63) : opts_.max_seq_len;
+        const int slot_align = use_kvarn_global ? 128 : 64;
+        slot_kv_cap_ = (max_batch_slots_ > 1) ? ((opts_.max_seq_len / max_batch_slots_) & ~(slot_align - 1)) : opts_.max_seq_len;
         for (int s = 0; s < MAX_BATCH_SLOTS; ++s) slot_pos_[s] = 0;
     }
     const int kvarn_v_bits = (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
     const kvarn::KVarNTileLayout kvarn_layout = kvarn::KVarNTileLayout::make(128, 4, kvarn_v_bits);
     if (use_kvarn_global) {
-        kvarn_max_batch_tiles_ = std::max(1, (T + 127) / 128);
+        kvarn_max_batch_tiles_ = std::max({1, (T + 127) / 128, max_batch_slots_});
         d_kvarn_rot_scratch_ = arena_.alloc_typed<float>(
             (size_t)kvarn_max_batch_tiles_ * H_kv * kvarn::KVARN_GROUP * D, "kvarn_rot_scratch");
     }
@@ -177,11 +179,15 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
 
         const size_t kv_elems = (size_t)st.cache_slots * H_kv * D;
         if (st.use_kvarn_kv) {
-            st.kvarn_num_tiles  = (st.cache_slots + kvarn::KVARN_GROUP - 1) / kvarn::KVARN_GROUP;
+            const size_t slot_mult = (max_batch_slots_ > 1) ? (size_t)max_batch_slots_ : 1ULL;
+            const int per_slot_tiles = (max_batch_slots_ > 1)
+                ? (slot_kv_cap_ >> 7)
+                : ((st.cache_slots + kvarn::KVARN_GROUP - 1) / kvarn::KVARN_GROUP);
+            st.kvarn_num_tiles  = int(slot_mult) * per_slot_tiles;
             st.kvarn_tile_bytes = kvarn_layout.tile_bytes;
             const size_t tile_pool_bytes = (size_t)st.kvarn_num_tiles * H_kv * st.kvarn_tile_bytes;
-            const size_t buf128_elems    = (size_t)kvarn::KVARN_GROUP * H_kv * D;
-            const size_t buf256_elems    = (size_t)(2 * kvarn::KVARN_GROUP) * H_kv * D;
+            const size_t buf128_elems    = (size_t)kvarn::KVARN_GROUP * H_kv * D * slot_mult;
+            const size_t buf256_elems    = (size_t)(2 * kvarn::KVARN_GROUP) * H_kv * D * slot_mult;
             st.kvarn_tiles  = arena_.alloc_typed<uint8_t>(tile_pool_bytes, "kv_global_kvarn");
             st.k_kvarn_sink = arena_.alloc_typed<__nv_bfloat16>(buf128_elems, "kv_kvarn_sink_k");
             st.v_kvarn_sink = arena_.alloc_typed<__nv_bfloat16>(buf128_elems, "kv_kvarn_sink_v");
@@ -1156,6 +1162,19 @@ void Inkling2Engine::run_layer(
             st.k_conv_state, st.v_conv_state, st.k_cache, st.v_cache,
             num_tokens, bslots, bpos, H_kv, st.cache_slots,
             cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
+    } else if (batch_decode && lw.is_global && st.use_kvarn_kv && D == 128) {
+        launch_sconv_dynamic_kv_batch_bf16(
+            k_in, v_in, lw.k_sconv_proj, lw.v_sconv_proj,
+            d_k_, d_v_, lw.k_sconv_static, lw.v_sconv_static,
+            st.k_conv_state, st.v_conv_state, d_dyn_w_,
+            d_k_conv_, d_v_conv_,
+            num_tokens, bslots, H, H_kv,
+            cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
+        launch_kv_cache_write_kvarn(
+            d_k_conv_, d_v_conv_, st.k_kvarn_sink, st.v_kvarn_sink, st.k_kvarn_tail, st.v_kvarn_tail,
+            st.kvarn_tiles, d_kvarn_rot_scratch_, kvarn_max_batch_tiles_,
+            num_tokens, 0, H_kv, st.cache_slots, opts_.kvarn_mode, stream_,
+            nullptr, -1, bslots, bpos, slot_kv_cap_);
     } else if (batch_decode && lw.is_global && !st.use_kvarn_kv && st.use_int8_kv && D == 128) {
         launch_sconv_dynamic_kv_write_int8_batch_bf16(
             k_in, v_in, lw.k_sconv_proj, lw.v_sconv_proj,
@@ -1299,7 +1318,8 @@ void Inkling2Engine::run_layer(
             num_tokens, start_pos, H_q, H_kv, cfg.rel_extent, st.cache_slots,
             opts_.kvarn_mode, stream_, d_pos, d_attn_split_,
             slot_bias_ptr, attn_max_splits_,
-            (lw.is_global && sparse_global_kv_) ? d_sparse_blocks_ : nullptr);
+            (lw.is_global && !batch_decode && sparse_global_kv_) ? d_sparse_blocks_ : nullptr,
+            bslots, bpos, slot_kv_cap_);
     } else if (st.use_int8_kv) {
         launch_inkling2_attention_int8kv(
             d_q_, st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale, d_rel_log_, d_sinks_, d_attn_out_,
@@ -2005,6 +2025,14 @@ void Inkling2Engine::prefill_slot(int slot, const int32_t* h_tokens, int num_tok
             const size_t swa_off = (size_t)slot * st.cache_slots * H_kv * D;
             st.k_cache += swa_off;
             st.v_cache += swa_off;
+        } else if (st.use_kvarn_kv) {
+            const size_t slot_tiles = size_t(slot_kv_cap_) >> 7;
+            st.kvarn_tiles  += size_t(slot) * slot_tiles * size_t(H_kv) * size_t(st.kvarn_tile_bytes);
+            st.k_kvarn_sink += size_t(slot) * size_t(kvarn::KVARN_GROUP) * size_t(H_kv) * size_t(D);
+            st.v_kvarn_sink += size_t(slot) * size_t(kvarn::KVARN_GROUP) * size_t(H_kv) * size_t(D);
+            st.k_kvarn_tail += size_t(slot) * size_t(2 * kvarn::KVARN_GROUP) * size_t(H_kv) * size_t(D);
+            st.v_kvarn_tail += size_t(slot) * size_t(2 * kvarn::KVARN_GROUP) * size_t(H_kv) * size_t(D);
+            st.cache_slots   = slot_kv_cap_;
         } else if (st.use_int8_kv) {
             st.k_cache_i8 += glob_tok_off * H_kv * D;
             st.v_cache_i8 += glob_tok_off * H_kv * D;
