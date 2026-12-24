@@ -2602,14 +2602,28 @@ enum class ContentLoopTrigger : uint8_t {
     CueNoticeEcho,
     Exact,
     HeadingOrdinal,
+    InlineOrdinal,
     PromptEcho,
 };
+
+inline const char* content_loop_trigger_suffix(ContentLoopTrigger t) noexcept {
+    switch (t) {
+        case ContentLoopTrigger::CueNoticeEcho:  return "cue_echo";
+        case ContentLoopTrigger::Exact:          return "exact";
+        case ContentLoopTrigger::HeadingOrdinal: return "heading_ordinal";
+        case ContentLoopTrigger::InlineOrdinal:  return "inline_ordinal";
+        case ContentLoopTrigger::PromptEcho:     return "prompt_echo";
+        case ContentLoopTrigger::None:
+        default:                                 return "";
+    }
+}
 
 inline const char* content_loop_trigger_reason(ContentLoopTrigger t) noexcept {
     switch (t) {
         case ContentLoopTrigger::CueNoticeEcho:  return "content_loop:cue_echo";
         case ContentLoopTrigger::Exact:          return "content_loop:exact";
         case ContentLoopTrigger::HeadingOrdinal: return "content_loop:heading_ordinal";
+        case ContentLoopTrigger::InlineOrdinal:  return "content_loop:inline_ordinal";
         case ContentLoopTrigger::PromptEcho:     return "content_loop:prompt_echo";
         case ContentLoopTrigger::None:
         default:                                 return "";
@@ -2778,6 +2792,11 @@ struct PersistentContentLoopGuard {
     static constexpr int kHeadingMinCycles = 6;
     static constexpr int kHeadingMinNonDigitRun = 48;
 
+    // Prong 2b (short inline-ordinal template loop) constants
+    static constexpr int kInlineOrdinalMinPeriod = 2;
+    static constexpr int kInlineOrdinalMaxPeriod = 32;
+    static constexpr int kInlineOrdinalMinCycles = 8;
+
     // Prong 3 (prompt echo) constants
     static constexpr size_t kPromptEchoWarnTokens = 256;
     static constexpr size_t kPromptEchoFullMinTokens = 1024;
@@ -2831,6 +2850,7 @@ struct PersistentContentLoopGuard {
     int64_t last_checked_tokens = 0;
     int coverage_streak = 0;
     bool allow_tool_call_latch = true; // set to `has_tools` in run_generation
+    bool inline_ordinal_enabled = false; // opt-in (enabled for think_loop_guard inside [THINK]; keeps content-phase SQL/JSON/counter loops protected)
     bool tool_call_active = false;
     std::string marker_probe;
     std::string cue_notice_tail;
@@ -3346,6 +3366,157 @@ struct PersistentContentLoopGuard {
         return false;
     }
 
+    // Prong 2b: Targeted short inline-ordinal periodic loop detector over the
+    // existing 4096-entry digit-stripped skeleton ring (catches loops such as
+    // "190 Cu (copper), 191 Cu (copper), ...").
+    bool check_inline_ordinal_loop() const noexcept {
+        const int N = skel_count_;
+        if (N < kInlineOrdinalMinPeriod * kInlineOrdinalMinCycles) return false;
+        if (num_run_count_ < kInlineOrdinalMinCycles) return false;
+
+        if (skel_ring_.size() < static_cast<size_t>(kHeadingRingCap)) return false;
+        if (num_runs_.size() < static_cast<size_t>(kHeadingNumRunCap)) return false;
+        if (skel_lin_.size() < static_cast<size_t>(kHeadingRingCap)) {
+            skel_lin_.resize(static_cast<size_t>(kHeadingRingCap));
+        }
+        if (nr_lin_.size() < static_cast<size_t>(kHeadingNumRunCap)) {
+            nr_lin_.resize(static_cast<size_t>(kHeadingNumRunCap));
+        }
+        const int s_start = (skel_count_ < kHeadingRingCap) ? 0 : skel_head_;
+        for (int i = 0; i < N; ++i) {
+            skel_lin_[static_cast<size_t>(i)] =
+                skel_ring_[static_cast<size_t>((s_start + i) % kHeadingRingCap)];
+        }
+        const int NR = num_run_count_;
+        const int nr_start = (num_run_count_ < kHeadingNumRunCap) ? 0 : num_run_head_;
+        for (int i = 0; i < NR; ++i) {
+            nr_lin_[static_cast<size_t>(i)] =
+                num_runs_[static_cast<size_t>((nr_start + i) % kHeadingNumRunCap)];
+        }
+
+        const uint64_t base_pos = skel_total_ - static_cast<uint64_t>(N);
+        const int max_p = std::min(kInlineOrdinalMaxPeriod, N / kInlineOrdinalMinCycles);
+
+        for (int P = kInlineOrdinalMinPeriod; P <= max_p; ++P) {
+            const int total_win = kInlineOrdinalMinCycles * P;
+            const int start = N - total_win;
+            const int last = N - 1;
+            if (skel_lin_[static_cast<size_t>(last)].id != skel_lin_[static_cast<size_t>(last - P)].id ||
+                skel_lin_[static_cast<size_t>(last - P)].id != skel_lin_[static_cast<size_t>(last - 2 * P)].id ||
+                skel_lin_[static_cast<size_t>(last - P / 2)].id != skel_lin_[static_cast<size_t>(last - P / 2 - P)].id ||
+                skel_lin_[static_cast<size_t>(start)].id != skel_lin_[static_cast<size_t>(start + P)].id) {
+                continue;
+            }
+
+            // (a) Exact skeleton identity across all 8 cycles.
+            bool skel_eq = true;
+            const int cmp_len = (kInlineOrdinalMinCycles - 1) * P;
+            for (int i = 0; i < cmp_len; ++i) {
+                if (skel_lin_[static_cast<size_t>(start + i)].id !=
+                    skel_lin_[static_cast<size_t>(start + i + P)].id) {
+                    skel_eq = false;
+                    break;
+                }
+            }
+            if (!skel_eq) continue;
+
+            // (b) Lexical density >= 300‰ and (c) majority of window not inside code fence.
+            int alpha_cnt = 0;
+            int fence_cnt = 0;
+            for (int i = start; i < N; ++i) {
+                const uint8_t f = skel_lin_[static_cast<size_t>(i)].flags;
+                if (f & kSkelFlagLetter) ++alpha_cnt;
+                if (f & kSkelFlagFence) ++fence_cnt;
+            }
+            if ((static_cast<int64_t>(alpha_cnt) * 1000) / total_win < kMinLexicalPermille) {
+                continue;
+            }
+            if (fence_cnt * 2 >= total_win) continue;
+
+            // (d) Partition numeric runs across all 8 consecutive cycles.
+            const uint64_t win_lo = base_pos + static_cast<uint64_t>(start);
+            int lo = 0, hi = NR;
+            while (lo < hi) {
+                const int mid = lo + (hi - lo) / 2;
+                if (nr_lin_[static_cast<size_t>(mid)].skel_pos < win_lo) lo = mid + 1;
+                else hi = mid;
+            }
+
+            int cyc_beg[kInlineOrdinalMinCycles];
+            int cyc_cnt[kInlineOrdinalMinCycles];
+            int cursor = lo;
+            bool counts_ok = true;
+            for (int c = 0; c < kInlineOrdinalMinCycles; ++c) {
+                const uint64_t c_lo = win_lo + static_cast<uint64_t>(c) * static_cast<uint64_t>(P);
+                const uint64_t c_hi = c_lo + static_cast<uint64_t>(P);
+                while (cursor < NR && nr_lin_[static_cast<size_t>(cursor)].skel_pos < c_lo) ++cursor;
+                cyc_beg[c] = cursor;
+                int cnt = 0;
+                while (cursor < NR && nr_lin_[static_cast<size_t>(cursor)].skel_pos < c_hi) {
+                    ++cursor;
+                    ++cnt;
+                }
+                cyc_cnt[c] = cnt;
+                if (c == 0) {
+                    if (cnt < 1) { counts_ok = false; break; }
+                } else if (cnt != cyc_cnt[0]) {
+                    counts_ok = false;
+                    break;
+                }
+            }
+            if (!counts_ok) continue;
+
+            const int K = cyc_cnt[0];
+            bool offsets_ok = true;
+            int varying_slots = 0;
+            int varying_j = -1;
+            for (int j = 0; j < K; ++j) {
+                const uint64_t rel0 =
+                    nr_lin_[static_cast<size_t>(cyc_beg[0] + j)].skel_pos - win_lo;
+                const uint64_t val0 = nr_lin_[static_cast<size_t>(cyc_beg[0] + j)].val;
+                bool any_diff = false;
+                for (int c = 1; c < kInlineOrdinalMinCycles; ++c) {
+                    const uint64_t c_lo =
+                        win_lo + static_cast<uint64_t>(c) * static_cast<uint64_t>(P);
+                    const auto& e = nr_lin_[static_cast<size_t>(cyc_beg[c] + j)];
+                    if (e.skel_pos - c_lo != rel0) {
+                        offsets_ok = false;
+                        break;
+                    }
+                    if (e.val != val0) any_diff = true;
+                }
+                if (!offsets_ok) break;
+                if (any_diff) {
+                    ++varying_slots;
+                    varying_j = j;
+                    if (varying_slots > 1) break;
+                }
+            }
+            if (!offsets_ok || varying_slots != 1 || varying_j < 0) continue;
+
+            // (c) Varying run not in fence or markdown table, and (e) strictly +1 across all 8 cycles.
+            bool inc_ok = true;
+            for (int c = 0; c < kInlineOrdinalMinCycles; ++c) {
+                const auto& e = nr_lin_[static_cast<size_t>(cyc_beg[c] + varying_j)];
+                if (e.in_fence || e.in_table) {
+                    inc_ok = false;
+                    break;
+                }
+                if (c > 0) {
+                    const auto& prev = nr_lin_[static_cast<size_t>(cyc_beg[c - 1] + varying_j)];
+                    if (e.val != prev.val + 1ULL) {
+                        inc_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!inc_ok) continue;
+
+            return true;
+        }
+        return false;
+    }
+
     // Check point (callers gate the every-kCheckEvery cadence). Returns true
     // when any prong demands a stop and records `last_trigger`.
     bool check(const std::string& recent_content_text) noexcept {
@@ -3358,6 +3529,14 @@ struct PersistentContentLoopGuard {
         // Prong 2: targeted Markdown heading-ordinal periodic loop (#### 14..133)
         if (check_heading_ordinal_loop()) {
             last_trigger = ContentLoopTrigger::HeadingOrdinal;
+            return true;
+        }
+        // Prong 2b: short inline-ordinal periodic loop (190 Cu (copper), 191 Cu (copper), ...)
+        // Opt-in via inline_ordinal_enabled (active inside [THINK] via think_loop_guard with
+        // graceful force_close_early recovery; off by default in content phase to preserve
+        // legitimate numbered SQL/JSON/counter-loop outputs guarded by Audit2b P1 & PR3).
+        if (inline_ordinal_enabled && check_inline_ordinal_loop()) {
+            last_trigger = ContentLoopTrigger::InlineOrdinal;
             return true;
         }
         if (!warmed_up()) return false;

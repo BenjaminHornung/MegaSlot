@@ -794,6 +794,24 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_persist_early_exit_cpu COMMAND test_persist_early_exit_cpu)
 
+    # CPU-only: Wave-6D Deep Research #1 EDEN-Unbiased Drop-In WHT K4V2 (+512B V-Mean & K3V3).
+    add_executable(test_eden_kv_cpu tests/test_eden_kv_cpu.cpp)
+    target_include_directories(test_eden_kv_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_eden_kv_cpu COMMAND test_eden_kv_cpu)
+
+    # CPU-only: Wave-6D Paket #5 Shared-Prefix FP16 GDP-H3 Pareto Planner & 6/5/4 lm_head Partitioner.
+    add_executable(test_batch_pareto_cpu tests/test_batch_pareto_cpu.cpp)
+    target_include_directories(test_batch_pareto_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_batch_pareto_cpu COMMAND test_batch_pareto_cpu)
+
+    # CPU-only: Wave-6E Paket #6 Successor-Injection, SID-Cache 1-Lip KV-Dedup & Split-ORVQ 0-FN Pruner.
+    add_executable(test_longctx_accel_cpu tests/test_longctx_accel_cpu.cpp)
+    target_include_directories(test_longctx_accel_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_longctx_accel_cpu COMMAND test_longctx_accel_cpu)
+
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
     target_include_directories(test_gdp_wy_shadow_cpu PRIVATE

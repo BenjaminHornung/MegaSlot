@@ -219,7 +219,18 @@ void strip_think_and_eos(std::string_view raw, std::string* out_reasoning, std::
         const size_t body_start = o + kTagThinkOpen.size();
         size_t c = raw.find(kTagThinkClose, body_start);
         if (c == std::string_view::npos) {
-            // Unclosed [THINK] (e.g. max_tokens cutoff)
+            // Unclosed [THINK]: if [TOOL_CALLS] appeared without [/THINK], keep prose before
+            // [TOOL_CALLS] in reasoning and preserve [TOOL_CALLS]... in body for tool parsing.
+            size_t tc = raw.find(kTagToolCalls, body_start);
+            if (tc != std::string_view::npos) {
+                if (out_reasoning) {
+                    if (!out_reasoning->empty()) out_reasoning->push_back('\n');
+                    out_reasoning->append(raw.substr(body_start, tc - body_start));
+                }
+                out_without_think.append(raw.substr(tc));
+                break;
+            }
+            // Normal unclosed [THINK] (e.g. max_tokens cutoff)
             if (out_reasoning) {
                 if (!out_reasoning->empty()) out_reasoning->push_back('\n');
                 out_reasoning->append(raw.substr(body_start));
@@ -638,12 +649,16 @@ void Mistral5StreamParser::reset(bool start_in_think) {
 }
 
 size_t Mistral5StreamParser::safe_close_prefix_len(std::string_view s) {
-    for (size_t k = std::min(kTagThinkClose.size() - 1, s.size()); k >= 1; --k) {
-        if (s.compare(s.size() - k, k, kTagThinkClose, 0, k) == 0) {
-            return s.size() - k;
+    size_t best_hold = 0;
+    for (std::string_view tag : {kTagThinkClose, kTagToolCalls}) {
+        for (size_t k = std::min(tag.size() - 1, s.size()); k >= 1; --k) {
+            if (s.compare(s.size() - k, k, tag, 0, k) == 0) {
+                if (k > best_hold) best_hold = k;
+                break;
+            }
         }
     }
-    return s.size();
+    return s.size() - best_hold;
 }
 
 std::pair<std::string, std::string> Mistral5StreamParser::feed(std::string_view delta) {
@@ -685,9 +700,16 @@ std::pair<std::string, std::string> Mistral5StreamParser::feed(std::string_view 
 
         if (state_ == State::InThink) {
             size_t close_pos = buf_.find(kTagThinkClose);
-            if (close_pos != std::string::npos) {
+            size_t tc_pos = buf_.find(kTagToolCalls);
+            if (close_pos != std::string::npos && (tc_pos == std::string::npos || close_pos < tc_pos)) {
                 out_reasoning.append(buf_, 0, close_pos);
                 buf_.erase(0, close_pos + kTagThinkClose.size());
+                state_ = State::InContent;
+                continue;
+            }
+            if (tc_pos != std::string::npos) {
+                out_reasoning.append(buf_, 0, tc_pos);
+                buf_.erase(0, tc_pos); // keep "[TOOL_CALLS]" in buf_ for InContent / tool parsing
                 state_ = State::InContent;
                 continue;
             }

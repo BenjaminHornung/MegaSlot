@@ -5301,6 +5301,195 @@ void test_w5_persist_v3_cpu() {
     }
 }
 
+// ============================================================================
+// W5B: Live :4481 bug fixes — InlineOrdinal loop guard + unclosed [THINK] + [TOOL_CALLS]
+// ============================================================================
+void test_w5b_live_bugfixes_cpu() {
+    using namespace hf::nemochonk;
+    std::printf("\n=== W5B Live :4481 Bug Fixes (InlineOrdinal + Unclosed [THINK]+[TOOL_CALLS]) ===\n");
+
+    auto fake_id = [](const std::string& s) -> int64_t {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : s) {
+            h ^= static_cast<uint64_t>(c);
+            h *= 1099511628211ULL;
+        }
+        return static_cast<int64_t>((h % 100000ULL) + 1000ULL);
+    };
+
+    // (1) InlineOrdinal positive: 189 Ar (argon), 190 Cu (copper), ..., 199 Cu (copper)
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        auto feed_tok = [&](const std::string& piece) {
+            g.observe(fake_id(piece), piece);
+        };
+        feed_tok("189");
+        feed_tok(" Ar");
+        feed_tok(" (");
+        feed_tok("argon");
+        feed_tok("), ");
+        for (int n = 190; n <= 199; ++n) {
+            feed_tok(std::to_string(n));
+            feed_tok(" Cu");
+            feed_tok(" (");
+            feed_tok("copper");
+            feed_tok("), ");
+        }
+        const bool hit = g.check("");
+        check(hit && g.last_trigger == ContentLoopTrigger::InlineOrdinal &&
+                  std::strcmp(content_loop_trigger_reason(g.last_trigger), "content_loop:inline_ordinal") == 0,
+              "W5B: InlineOrdinal catches '189 Ar (argon), 190 Cu (copper), ... 199 Cu (copper)'");
+    }
+
+    // (1b) InlineOrdinal default-off in content phase (preserves PR3 & Audit2b P1 negative controls)
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        for (int n = 190; n <= 199; ++n) {
+            const std::string num = std::to_string(n);
+            g.observe(fake_id(num), num);
+            g.observe(fake_id(" Cu"), " Cu");
+            g.observe(fake_id(" ("), " (");
+            g.observe(fake_id("copper"), "copper");
+            g.observe(fake_id("), "), "), ");
+        }
+        check(!g.check(""),
+              "W5B NEG: default content guard (inline_ordinal_enabled=false) does not trigger InlineOrdinal");
+    }
+
+    // (2a) InlineOrdinal negative: distinct chemical elements 1 H (hydrogen) .. 20 Ca (calcium)
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        auto feed_tok = [&](const std::string& piece) {
+            g.observe(fake_id(piece), piece);
+        };
+        const char* elems[][2] = {
+            {"H", "hydrogen"}, {"He", "helium"}, {"Li", "lithium"}, {"Be", "beryllium"},
+            {"B", "boron"}, {"C", "carbon"}, {"N", "nitrogen"}, {"O", "oxygen"},
+            {"F", "fluorine"}, {"Ne", "neon"}, {"Na", "sodium"}, {"Mg", "magnesium"},
+            {"Al", "aluminum"}, {"Si", "silicon"}, {"P", "phosphorus"}, {"S", "sulfur"},
+            {"Cl", "chlorine"}, {"Ar", "argon"}, {"K", "potassium"}, {"Ca", "calcium"},
+        };
+        for (int i = 0; i < 20; ++i) {
+            feed_tok(std::to_string(i + 1));
+            feed_tok(std::string(" ") + elems[i][0]);
+            feed_tok(" (");
+            feed_tok(elems[i][1]);
+            feed_tok("), ");
+        }
+        check(!g.check(""),
+              "W5B NEG: distinct chemical elements 1..20 do not trigger InlineOrdinal");
+    }
+
+    // (2b) InlineOrdinal negative: pure numeric list 1, 2, 3, ..., 12
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        for (int i = 1; i <= 12; ++i) {
+            const std::string num = std::to_string(i);
+            g.observe(fake_id(num), num);
+            g.observe(fake_id(", "), ", ");
+        }
+        check(!g.check(""),
+              "W5B NEG: pure numeric list 1..12 does not trigger InlineOrdinal");
+    }
+
+    // (2c) InlineOrdinal negative: incrementing lines inside a Markdown code fence
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.observe(fake_id("```\n"), "```\n");
+        for (int i = 1; i <= 12; ++i) {
+            const std::string num = std::to_string(i);
+            g.observe(fake_id(num), num);
+            g.observe(fake_id(" item"), " item");
+            g.observe(fake_id("\n"), "\n");
+        }
+        g.observe(fake_id("```\n"), "```\n");
+        check(!g.check(""),
+              "W5B NEG: incrementing lines inside Markdown code fence do not trigger InlineOrdinal");
+    }
+
+    // (2d) InlineOrdinal negative: Markdown table rows
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        for (int i = 1; i <= 12; ++i) {
+            const std::string num = std::to_string(i);
+            g.observe(fake_id("| "), "| ");
+            g.observe(fake_id(num), num);
+            g.observe(fake_id(" | "), " | ");
+            g.observe(fake_id("Cu"), "Cu");
+            g.observe(fake_id(" ("), " (");
+            g.observe(fake_id("copper"), "copper");
+            g.observe(fake_id(") |\n"), ") |\n");
+        }
+        check(!g.check(""),
+              "W5B NEG: Markdown table rows do not trigger InlineOrdinal");
+    }
+
+    // (3a) Non-stream unclosed [THINK] + [TOOL_CALLS]
+    {
+        std::string r, c;
+        nlohmann::json calls_j;
+        Mistral5StreamParser::parse_response(
+            "[THINK]#### Kurze Erklärung\n[TOOL_CALLS]python_exec[ARGS]{\"code\":\"os.umask(0o027)\"}</s>",
+            r, c, calls_j, "call_");
+        check(calls_j.is_array() && calls_j.size() == 1 &&
+                  calls_j[0]["function"]["name"] == "python_exec" &&
+                  r == "#### Kurze Erklärung" &&
+                  c.empty(),
+              "W5B: non-stream parse_response splits unclosed [THINK] at [TOOL_CALLS]");
+    }
+
+    // (3b) Streaming unclosed [THINK] + [TOOL_CALLS] across 1..3 char chunk boundaries
+    {
+        const std::string raw =
+            "[THINK]#### Kurze Erklärung\n[TOOL_CALLS]python_exec[ARGS]{\"code\":\"os.umask(0o027)\"}";
+        bool all_ok = true;
+        for (size_t step = 1; step <= 3; ++step) {
+            Mistral5StreamParser sp(false);
+            std::string r_acc, c_acc;
+            for (size_t i = 0; i < raw.size(); i += step) {
+                auto [r, c] = sp.feed(std::string_view(raw).substr(i, std::min(step, raw.size() - i)));
+                r_acc += r;
+                c_acc += c;
+            }
+            auto [rf, cf] = sp.finish();
+            r_acc += rf;
+            c_acc += cf;
+            const std::string expected_prefix = "[TOOL_CALLS]python_exec[ARGS]";
+            if (r_acc.find("#### Kurze Erklärung") == std::string::npos ||
+                r_acc.find("[TOOL_CALLS]") != std::string::npos ||
+                c_acc.compare(0, expected_prefix.size(), expected_prefix) != 0) {
+                all_ok = false;
+            }
+        }
+        check(all_ok,
+              "W5B: streaming Mistral5StreamParser splits unclosed [THINK] cleanly at [TOOL_CALLS] for 1..3 char chunks");
+    }
+
+    // (3c) Normal unclosed [THINK] WITHOUT [TOOL_CALLS] stays 100% in reasoning
+    {
+        std::string r, c;
+        nlohmann::json calls_j;
+        Mistral5StreamParser::parse_response(
+            "[THINK]truncated thinking without any tool calls",
+            r, c, calls_j, "call_");
+        check(r == "truncated thinking without any tool calls" &&
+                  c.empty() &&
+                  calls_j.is_array() && calls_j.empty(),
+              "W5B NEG: normal unclosed [THINK] without [TOOL_CALLS] stays 100% in reasoning");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5324,6 +5513,7 @@ int main(int argc, char** argv) {
     test_turbochip_v3_gate_and_registry_cpu();
     test_w5_loop_and_cache_guards_cpu();
     test_w5_persist_v3_cpu();
+    test_w5b_live_bugfixes_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
