@@ -1332,6 +1332,8 @@ void NemoChonkEngine::destroy_m1_dsa_graphs() {
         }
     }
     m1_dsa_graph_regime_ = -1;
+    m1_dsa_graph_dyn_pos_topk_ = false;
+    m1_dsa_graph_dyn_k_min_ = 256;
 }
 
 void NemoChonkEngine::destroy_m1_graphs() {
@@ -1366,6 +1368,8 @@ void NemoChonkEngine::destroy_m1_graphs() {
     }
     m1_whole_graph_clock_ = 0;
     m1_dsa_graph_regime_ = -1;
+    m1_dsa_graph_dyn_pos_topk_ = false;
+    m1_dsa_graph_dyn_k_min_ = 256;
     m1_gdp_graph_cder_dynamic_ = false;
     m1_lora_graph_variant_ = -1;
     destroy_mtp_graphs();
@@ -1519,6 +1523,8 @@ void NemoChonkEngine::release() {
     dsa_idx_is_host_ = false;
     has_per_head_alpha_ = false;
     d_dsa_per_head_alpha_ = nullptr;
+    dsa_dynamic_pos_topk_ = false;
+    dsa_dynamic_k_min_ = hf::settings::kDsaDynamicKMinDefault;
     (void)audit_dumper_.close();
     idx_int4_ = false;
     mtp_idx_k_row_bytes_ = 0;
@@ -1774,6 +1780,8 @@ void NemoChonkEngine::release() {
     dsa_host_stage_opt_ = 0;
     prefix_fast_lookup_ = true;
     m1_dsa_graph_regime_ = -1;
+    m1_dsa_graph_dyn_pos_topk_ = false;
+    m1_dsa_graph_dyn_k_min_ = 256;
     m1_gdp_graph_cder_dynamic_ = false;
     shortcut_overlaps_ = 0;
     dsa_prefill_flushes_ = 0;
@@ -3942,10 +3950,12 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         std::fflush(stderr);
     }
 
-    // Wave-4C: opt-in per-head alpha_h attention scales (NEFON_DSA_PER_HEAD_ALPHA; empty/1.0 = 0-ULP no-op)
+    // Wave-4C/6: opt-in per-head alpha_h attention scales (NEFON_DSA_PER_HEAD_ALPHA; preset 'core_v6_8m' or CSV; empty/1.0 = 0-ULP no-op)
     {
+        const std::string alpha_expanded =
+            hf::settings::expand_dsa_per_head_alpha_preset(hf::env::get("NEFON_DSA_PER_HEAD_ALPHA"));
         const PerHeadAlphaParseResult alpha_res = parse_dsa_per_head_alpha(
-            hf::env::get("NEFON_DSA_PER_HEAD_ALPHA"), cfg_.num_dsa_layers, cfg_.n_heads);
+            alpha_expanded.c_str(), cfg_.num_dsa_layers, cfg_.n_heads);
         if (!alpha_res.ok) {
             throw std::runtime_error("NemoChonkEngine: invalid NEFON_DSA_PER_HEAD_ALPHA: " + alpha_res.error);
         }
@@ -3964,6 +3974,18 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 alpha_elems, cfg_.num_dsa_layers, cfg_.n_heads, dsa_per_head_alpha_n0_);
             std::fflush(stderr);
         }
+    }
+    // Wave-6: opt-in DSA 0-Plateau dynamic positive-support top-K truncation (default 0 = 0-ULP no-op)
+    dsa_dynamic_pos_topk_ = resolve_bool_env("NEFON_DSA_DYNAMIC_POS_TOPK", false);
+    dsa_dynamic_k_min_ = std::clamp(
+        resolve_int_env("NEFON_DSA_DYNAMIC_K_MIN", hf::settings::kDsaDynamicKMinDefault),
+        hf::settings::kDsaDynamicKMinLo,
+        hf::settings::kDsaDynamicKMinHi);
+    if (dsa_dynamic_pos_topk_) {
+        std::fprintf(stderr,
+            "[nemochonk] NEFON_DSA_DYNAMIC_POS_TOPK ACTIVE: k_min=%d (sinks=<%d, recent=%d, score>0)\n",
+            dsa_dynamic_k_min_, hf::settings::kDsaDynamicSinkTokens, hf::settings::kDsaDynamicRecentWindow);
+        std::fflush(stderr);
     }
     // Wave-4C: opt-in Core-v6 activation dump (NEFON_COREV6_AUDIT_DUMP=<dir>; 0 B / 0.00 ms when unset)
     // Audit A5: seed the dumper with the ACTUAL model geometry from cfg_ (the built-in
@@ -5528,6 +5550,8 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     use_graph_cache_ = resolve_bool_env("NEFON_NEMOCHONK_GRAPH_CACHE", true);
     fuse_graph_ac_ = resolve_bool_env("NEFON_NEMOCHONK_FUSE_GRAPH_AC", true);
     m1_dsa_graph_regime_ = -1;
+    m1_dsa_graph_dyn_pos_topk_ = false;
+    m1_dsa_graph_dyn_k_min_ = 256;
     m1_gdp_graph_cder_dynamic_ = false;
     m1_graph_a_.assign(size_t(cfg_.num_blocks), nullptr);
     m1_graph_b_.assign(size_t(cfg_.num_blocks), nullptr);
@@ -7477,6 +7501,19 @@ void NemoChonkEngine::run_mixer(
                 }
             }
         }
+        // Wave-6: opt-in DSA 0-Plateau dynamic positive-support top-K truncation.
+        // Default OFF (0-ULP no-op). Runs after indexer top-K and before host-KV staging / sparse MQA.
+        if (dsa_dynamic_pos_topk_ && spec.use_sparse && cfg_.dsa_topk > 0 &&
+            d_idx_topk_ != nullptr && d_idx_counts_ != nullptr) {
+            if (!dsa_use_dpos || dsa_sparse_mode) {
+                launch_dsa_dynamic_pos_topk_truncate(
+                    d_idx_q_, d_idx_w_scaled_, idx_k_cache,
+                    d_idx_topk_, d_idx_counts_,
+                    dsa_use_dpos ? d_dsa_pos_ : nullptr,
+                    past_len, M, idx_h, idx_d, cfg_.dsa_topk,
+                    dsa_dynamic_k_min_, idx_int4_, stream_);
+            }
+        }
     }
 
     const EngineBlock3State b3_st = get_engine_block3_state(this);
@@ -8514,7 +8551,8 @@ void NemoChonkEngine::forward_chunk(
             auto& e = m1_whole_graph_cache_[slot][s];
             if (e.exec && e.regime == m1_regime &&
                 e.banned_tok == m1_key_banned && e.banned_tok2 == m1_key_banned2 && e.dev_emb == use_dev_emb_in_graph &&
-                e.lora_variant == cur_lora_var && e.skip_argmax == m1_skip_argmax) {
+                e.lora_variant == cur_lora_var && e.skip_argmax == m1_skip_argmax &&
+                e.dynamic_pos_topk == dsa_dynamic_pos_topk_ && e.dynamic_k_min == dsa_dynamic_k_min_) {
                 m1_entry = &e;
                 break;
             }
@@ -8645,6 +8683,8 @@ void NemoChonkEngine::forward_chunk(
             m1_entry->dev_emb = use_dev_emb_in_graph;
             m1_entry->lora_variant = cur_lora_var;
             m1_entry->skip_argmax = m1_skip_argmax;
+            m1_entry->dynamic_pos_topk = dsa_dynamic_pos_topk_;
+            m1_entry->dynamic_k_min = dsa_dynamic_k_min_;
         }
         m1_entry->last_use = ++m1_whole_graph_clock_;
         HF_CUDA_CHECK(cudaGraphLaunch(m1_entry->exec, stream_));
@@ -8744,7 +8784,8 @@ void NemoChonkEngine::forward_chunk(
             auto& e = verify_graph_cache_[M][s];
             if (e.exec && e.regime == v_regime &&
                 e.banned_tok == v_key_banned && e.banned_tok2 == v_key_banned2 && e.dev_emb == use_dev_emb_in_graph &&
-                e.lora_variant == cur_lora_var && e.skip_argmax == v_skip_argmax) {
+                e.lora_variant == cur_lora_var && e.skip_argmax == v_skip_argmax &&
+                e.dynamic_pos_topk == dsa_dynamic_pos_topk_ && e.dynamic_k_min == dsa_dynamic_k_min_) {
                 v_entry = &e;
                 break;
             }
@@ -8884,6 +8925,8 @@ void NemoChonkEngine::forward_chunk(
             v_entry->dev_emb = use_dev_emb_in_graph;
             v_entry->lora_variant = cur_lora_var;
             v_entry->skip_argmax = v_skip_argmax;
+            v_entry->dynamic_pos_topk = dsa_dynamic_pos_topk_;
+            v_entry->dynamic_k_min = dsa_dynamic_k_min_;
         }
         v_entry->last_use = ++verify_graph_clock_;
         HF_CUDA_CHECK(cudaGraphLaunch(v_entry->exec, stream_));
@@ -8956,9 +8999,13 @@ void NemoChonkEngine::forward_chunk(
             // Audit A2: record whether per-head alpha is active for this step
             // (M=1 -> past_len + 1); bit 21 is free in this key (bits 0..1, 4..10, 20 used).
             dsa_alpha_regime_bit(has_per_head_alpha_, past_len, 1, dsa_per_head_alpha_n0_);
-        if (dsa_regime != m1_dsa_graph_regime_) {
+        if (dsa_regime != m1_dsa_graph_regime_ ||
+            dsa_dynamic_pos_topk_ != m1_dsa_graph_dyn_pos_topk_ ||
+            dsa_dynamic_k_min_ != m1_dsa_graph_dyn_k_min_) {
             destroy_m1_dsa_graphs();
             m1_dsa_graph_regime_ = dsa_regime;
+            m1_dsa_graph_dyn_pos_topk_ = dsa_dynamic_pos_topk_;
+            m1_dsa_graph_dyn_k_min_ = dsa_dynamic_k_min_;
         }
         warmup_dsa_fast_scratch(stream_);
         *h_dsa_pos_ = static_cast<int32_t>(past_len);

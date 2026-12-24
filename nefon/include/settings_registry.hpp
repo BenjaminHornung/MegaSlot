@@ -682,8 +682,12 @@ inline const std::vector<Spec>& registry() {
                         "Wave 3B: opt-in Page-BALSA-64 certified DSA block pruning (default 0)"),
         detail::mk_bool("NEFON_DSA_PAGE_BALSA64_LOG", "0",
                         "Wave 4C: log Page-BALSA-64 refresh and Stage-2 telemetry diagnostics (default 0)"),
+        detail::mk_bool("NEFON_DSA_DYNAMIC_POS_TOPK", "0",
+                        "Wave 6: opt-in DSA 0-Plateau dynamic positive-support top-K truncation (keeps sinks pos<4, local window seq_len-128, score>0, floored at NEFON_DSA_DYNAMIC_K_MIN; default 0 = 0-ULP no-op)"),
+        detail::mk_int("NEFON_DSA_DYNAMIC_K_MIN", "256", 64, 2048,
+                       "Wave 6: minimum effective top-K floor when NEFON_DSA_DYNAMIC_POS_TOPK=1 (default 256, range 64..2048)"),
         detail::mk_str("NEFON_DSA_PER_HEAD_ALPHA", "", nullptr,
-                       "Wave 4C: opt-in CSV of 16 or 128 positive per-head alpha_h attention scales for DSA logits when L > 262144 (empty/1.0 = 0-ULP no-op)"),
+                       "Wave 4C/6: opt-in named preset ('core_v6_8m') or CSV of 16 or 128 positive per-head alpha_h attention scales for DSA logits when L > 262144 (empty/1.0 = 0-ULP no-op)"),
         detail::mk_str("NEFON_COREV6_AUDIT_DUMP", "", nullptr,
                        "Wave 4C: optional Core-v6 audit dump path or enable switch (empty/0 = off)"),
         detail::mk_bool("NEFON_ALLOW_EXTRAP_CTX", "0",
@@ -1281,6 +1285,46 @@ inline std::string banner(const Report& rep, size_t max_active_lines = 24) {
     for (const auto& u : rep.unknown) out += "[settings] unknown: " + u + "\n";
     return out;
 }
+
+// Real Core-v6 CV6DUMP1 Gate-4 per-head alpha_h(8M) calibration preset (8 x 16 = 128 DSA heads).
+// 39/128 sharp heads (> 1.0), 89/128 == 1.0, L4 all 1.0, max 2.0006 (L0 H2).
+inline constexpr const char* kDsaPerHeadAlphaCoreV68mCsv =
+    "1.0000,1.4651,2.0006,1.0000,1.0000,1.0000,1.0000,1.7286,1.0000,1.0000,1.6232,1.5246,1.0000,1.0000,1.9688,1.0000,"
+    "1.0000,1.0000,1.4541,1.5175,1.0000,1.5396,1.6016,1.0000,1.5511,1.4691,1.8227,1.7450,1.0000,1.0000,1.0000,1.0000,"
+    "1.0000,1.0000,1.0000,1.5359,1.5897,1.0000,1.0000,1.0000,1.5173,1.0000,1.4828,1.0000,1.4235,1.0000,1.4182,1.4413,"
+    "1.3664,1.0000,1.3766,1.0000,1.4726,1.5170,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,"
+    "1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,"
+    "1.0000,1.4324,1.0000,1.4877,1.0000,1.0000,1.0000,1.4005,1.0000,1.4300,1.0000,1.0000,1.4400,1.0000,1.0000,1.5879,"
+    "1.0000,1.4911,1.3950,1.0000,1.0000,1.0000,1.4133,1.4573,1.0000,1.4392,1.0000,1.3840,1.0000,1.0000,1.0000,1.5032,"
+    "1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.4892,1.0000,1.0000,1.0000,1.0000";
+
+// Expands named NEFON_DSA_PER_HEAD_ALPHA presets (case-insensitive, trimmed).
+// Empty/whitespace returns "", explicit CSV passes through unchanged, unknown preset
+// names pass through unchanged so parse_dsa_per_head_alpha rejects them cleanly.
+inline std::string expand_dsa_per_head_alpha_preset(const char* raw) {
+    if (raw == nullptr) return {};
+    const char* b = raw;
+    while (*b != '\0' && std::isspace(static_cast<unsigned char>(*b))) ++b;
+    const char* e = b;
+    while (*e != '\0') ++e;
+    while (e > b && std::isspace(static_cast<unsigned char>(*(e - 1)))) --e;
+    if (b == e) return {};
+    std::string trimmed(b, static_cast<size_t>(e - b));
+    std::string lower = trimmed;
+    for (char& c : lower) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (lower == "core_v6_8m") {
+        return std::string(kDsaPerHeadAlphaCoreV68mCsv);
+    }
+    return trimmed;
+}
+
+inline constexpr int kDsaDynamicKMinDefault = 256;
+inline constexpr int kDsaDynamicKMinLo = 64;
+inline constexpr int kDsaDynamicKMinHi = 2048;
+inline constexpr int kDsaDynamicSinkTokens = 4;
+inline constexpr int kDsaDynamicRecentWindow = 128;
 
 }  // namespace settings
 }  // namespace hf

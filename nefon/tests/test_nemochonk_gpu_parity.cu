@@ -15357,6 +15357,110 @@ static void test_gdp_cder_gpu_parity() {
     chk(cudaStreamDestroy(stream), "cder fstream dest");
 }
 
+// Wave-6: GPU parity test for DSA 0-Plateau Dynamic Positive-Support Top-K Truncation
+// (compile-verified offline; covers FP8 indexer keys, k_min floor, sink/recent preservation,
+// -1 sentinel tail, and HIP Graph capture/replay with d_past_len).
+void test_wave6_dynamic_pos_topk_gpu_parity() {
+    std::printf("\n=== test_wave6_dynamic_pos_topk_gpu_parity ===\n");
+    constexpr int M = 1;
+    constexpr int idx_h = 4;
+    constexpr int idx_d = 128;
+    constexpr int topk = 2048;
+    constexpr int past_len = 4096;
+    constexpr int seq_len = past_len + 1;
+    constexpr int k_min = 256;
+
+    // Host FP8 indexer key cache: row_bytes = idx_d + sizeof(float)
+    const size_t row_bytes = static_cast<size_t>(idx_d) + sizeof(float);
+    std::vector<uint8_t> h_ik(static_cast<size_t>(seq_len) * row_bytes, 0);
+    // Construct keys such that pos in [1000, 1300) have positive dot product, all others 0
+    std::vector<float> h_ik_raw(static_cast<size_t>(seq_len) * idx_d, 0.0f);
+    for (int p = 1000; p < 1300; ++p) {
+        h_ik_raw[static_cast<size_t>(p) * idx_d + 0] = 2.0f;
+    }
+    std::vector<float> h_ln_w(idx_d, 1.0f), h_ln_b(idx_d, 0.0f);
+    hf::nemochonk::cpu_ref::dsa_idx_k_quant_store_fp8_cpu(
+        h_ik_raw.data(), h_ln_w.data(), h_ln_b.data(), 1e-6f,
+        h_ik.data(), 0, seq_len, seq_len, idx_d);
+
+    std::vector<float> h_iq(static_cast<size_t>(M) * idx_h * idx_d, 0.0f);
+    std::vector<float> h_iw(static_cast<size_t>(M) * idx_h, 1.0f);
+    for (int h = 0; h < idx_h; ++h) {
+        h_iq[static_cast<size_t>(h) * idx_d + 0] = 1.0f;
+    }
+
+    // Build synthetic top-K with 4 sinks, 128 recent, 300 positive, rest zero
+    std::vector<int32_t> h_topk_init;
+    h_topk_init.reserve(topk);
+    for (int p = 0; p < 4; ++p) h_topk_init.push_back(p);
+    for (int p = seq_len - 128; p < seq_len; ++p) h_topk_init.push_back(p);
+    for (int p = 1000; p < 1300; ++p) h_topk_init.push_back(p);
+    for (int i = 0; static_cast<int>(h_topk_init.size()) < topk; ++i) {
+        h_topk_init.push_back(2000 + i);
+    }
+
+    float *d_iq = nullptr, *d_iw = nullptr;
+    uint8_t* d_ik = nullptr;
+    int32_t *d_topk = nullptr, *d_cnt = nullptr, *d_pos = nullptr;
+    chk(cudaMalloc(&d_iq, h_iq.size() * sizeof(float)), "w6 malloc d_iq");
+    chk(cudaMalloc(&d_iw, h_iw.size() * sizeof(float)), "w6 malloc d_iw");
+    chk(cudaMalloc(&d_ik, h_ik.size()), "w6 malloc d_ik");
+    chk(cudaMalloc(&d_topk, topk * sizeof(int32_t)), "w6 malloc d_topk");
+    chk(cudaMalloc(&d_cnt, sizeof(int32_t)), "w6 malloc d_cnt");
+    chk(cudaMalloc(&d_pos, sizeof(int32_t)), "w6 malloc d_pos");
+    chk(cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * sizeof(float), cudaMemcpyHostToDevice), "w6 H2D iq");
+    chk(cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * sizeof(float), cudaMemcpyHostToDevice), "w6 H2D iw");
+    chk(cudaMemcpy(d_ik, h_ik.data(), h_ik.size(), cudaMemcpyHostToDevice), "w6 H2D ik");
+    chk(cudaMemcpy(d_pos, &past_len, sizeof(int32_t), cudaMemcpyHostToDevice), "w6 H2D pos");
+
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "w6 stream");
+
+    // Test 1: direct host past_len
+    chk(cudaMemcpy(d_topk, h_topk_init.data(), topk * sizeof(int32_t), cudaMemcpyHostToDevice), "w6 H2D topk");
+    int32_t init_cnt = topk;
+    chk(cudaMemcpy(d_cnt, &init_cnt, sizeof(int32_t), cudaMemcpyHostToDevice), "w6 H2D cnt");
+    hf::nemochonk::launch_dsa_dynamic_pos_topk_truncate(
+        d_iq, d_iw, d_ik, d_topk, d_cnt, nullptr,
+        past_len, M, idx_h, idx_d, topk, k_min, false, stream);
+    chk(cudaStreamSynchronize(stream), "w6 sync direct");
+
+    std::vector<int32_t> h_out(topk, 0);
+    int32_t h_cnt_out = 0;
+    chk(cudaMemcpy(h_out.data(), d_topk, topk * sizeof(int32_t), cudaMemcpyDeviceToHost), "w6 D2H topk");
+    chk(cudaMemcpy(&h_cnt_out, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost), "w6 D2H cnt");
+    check(h_cnt_out == 432, "w6 direct: kept sinks(4)+recent(128)+pos(300)==432");
+    bool tail_ok = true;
+    for (int j = h_cnt_out; j < topk; ++j) if (h_out[j] != -1) tail_ok = false;
+    check(tail_ok, "w6 direct: truncated tail filled with -1");
+
+    // Test 2: HIP Graph capture & replay with d_past_len
+    chk(cudaMemcpy(d_topk, h_topk_init.data(), topk * sizeof(int32_t), cudaMemcpyHostToDevice), "w6g H2D topk");
+    chk(cudaMemcpy(d_cnt, &init_cnt, sizeof(int32_t), cudaMemcpyHostToDevice), "w6g H2D cnt");
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "w6g begin capture");
+    hf::nemochonk::launch_dsa_dynamic_pos_topk_truncate(
+        d_iq, d_iw, d_ik, d_topk, d_cnt, d_pos,
+        0, M, idx_h, idx_d, topk, k_min, false, stream);
+    chk(cudaStreamEndCapture(stream, &graph), "w6g end capture");
+    chk(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "w6g instantiate");
+    chk(cudaGraphDestroy(graph), "w6g destroy graph");
+    chk(cudaGraphLaunch(exec, stream), "w6g launch");
+    chk(cudaStreamSynchronize(stream), "w6g sync");
+
+    std::vector<int32_t> h_out_g(topk, 0);
+    int32_t h_cnt_g = 0;
+    chk(cudaMemcpy(h_out_g.data(), d_topk, topk * sizeof(int32_t), cudaMemcpyDeviceToHost), "w6g D2H topk");
+    chk(cudaMemcpy(&h_cnt_g, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost), "w6g D2H cnt");
+    check(h_cnt_g == h_cnt_out && h_out_g == h_out, "w6g graph replay matches direct bit-for-bit");
+
+    chk(cudaGraphExecDestroy(exec), "w6g destroy exec");
+    chk(cudaStreamDestroy(stream), "w6 destroy stream");
+    cudaFree(d_iq); cudaFree(d_iw); cudaFree(d_ik);
+    cudaFree(d_topk); cudaFree(d_cnt); cudaFree(d_pos);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -15432,6 +15536,7 @@ int main(int argc, char** argv) {
     run_if("test_page_balsa64_gpu_parity", test_page_balsa64_gpu_parity);
     run_if("test_gdp_wy_shadow_gpu_parity", test_gdp_wy_shadow_gpu_parity);
     run_if("test_gdp_cder_gpu_parity", test_gdp_cder_gpu_parity);
+    run_if("test_wave6_dynamic_pos_topk_gpu_parity", test_wave6_dynamic_pos_topk_gpu_parity);
 
     if (!filter.empty() && matched == 0) {
         std::fprintf(stderr, "[WARN] No tests matched --filter '%s'\n", filter.c_str());

@@ -8,6 +8,7 @@
 //       -o /tmp/test_longctx_1m_asan -lpthread && /tmp/test_longctx_1m_asan
 
 #include "nemochonk_1m_safety.hpp"
+#include "settings_registry.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -1553,6 +1554,220 @@ static void test_state_ring_eviction_model() {
     }
 }
 
+// Wave-6: pure-CPU reference for DSA 0-Plateau dynamic positive-support top-K truncation.
+// Mirrors dsa_dynamic_pos_topk_truncate_kernel bit-for-bit.
+static void dsa_dynamic_pos_topk_truncate_ref(
+    const std::vector<float>& scores_at_pos,
+    std::vector<int32_t>& topk_idx,
+    int32_t& topk_count,
+    int seq_len,
+    int topk,
+    int k_min,
+    bool enabled)
+{
+    if (!enabled) return;
+    if (seq_len <= topk || topk <= 0) return;
+    const int cnt = std::max(0, std::min<int>(topk_count, topk));
+    const int clamped_k_min = std::clamp(k_min,
+                                         hf::settings::kDsaDynamicKMinLo,
+                                         hf::settings::kDsaDynamicKMinHi);
+    const int k_floor = std::min(clamped_k_min, std::min(topk, seq_len));
+    const int sink_end = hf::settings::kDsaDynamicSinkTokens;
+    const int recent_start = std::max(0, seq_len - hf::settings::kDsaDynamicRecentWindow);
+
+    std::vector<uint8_t> keep(static_cast<size_t>(cnt), 0);
+    for (int j = 0; j < cnt; ++j) {
+        const int32_t p = topk_idx[static_cast<size_t>(j)];
+        if (p < 0 || p >= seq_len) {
+            keep[static_cast<size_t>(j)] = 0;
+        } else if (p < sink_end || p >= recent_start || scores_at_pos[static_cast<size_t>(p)] > 0.0f) {
+            keep[static_cast<size_t>(j)] = 2;
+        } else {
+            keep[static_cast<size_t>(j)] = 1;
+        }
+    }
+
+    std::vector<int32_t> out(static_cast<size_t>(topk), -1);
+    int w = 0;
+    for (int j = 0; j < cnt; ++j) {
+        if (keep[static_cast<size_t>(j)] == 2) {
+            out[static_cast<size_t>(w++)] = topk_idx[static_cast<size_t>(j)];
+        }
+    }
+    if (w < k_floor) {
+        for (int j = 0; j < cnt && w < k_floor; ++j) {
+            if (keep[static_cast<size_t>(j)] == 1) {
+                out[static_cast<size_t>(w++)] = topk_idx[static_cast<size_t>(j)];
+            }
+        }
+    }
+    topk_idx = std::move(out);
+    topk_count = w;
+}
+
+static void test_wave6_core_v6_8m_preset() {
+    constexpr int L = 8;
+    constexpr int H = 16;
+    constexpr int FULL = L * H;
+
+    // Empty / whitespace stays 0-ULP no-op
+    {
+        auto r0 = hs::parse_dsa_per_head_alpha(
+            hf::settings::expand_dsa_per_head_alpha_preset(nullptr).c_str(), L, H);
+        check(r0.ok && !r0.active, "preset(nullptr) is 0-ULP no-op");
+        auto r1 = hs::parse_dsa_per_head_alpha(
+            hf::settings::expand_dsa_per_head_alpha_preset("   \t ").c_str(), L, H);
+        check(r1.ok && !r1.active, "preset(whitespace) is 0-ULP no-op");
+    }
+
+    // Invalid preset rejects cleanly
+    {
+        auto r = hs::parse_dsa_per_head_alpha(
+            hf::settings::expand_dsa_per_head_alpha_preset("nonexistent_preset").c_str(), L, H);
+        check(!r.ok && !r.active, "unknown preset rejects cleanly");
+    }
+
+    // Case-insensitive + trimmed expansion of core_v6_8m
+    for (const char* name : {"core_v6_8m", "CORE_V6_8M", "  Core_V6_8m \t"}) {
+        const std::string expanded = hf::settings::expand_dsa_per_head_alpha_preset(name);
+        auto r = hs::parse_dsa_per_head_alpha(expanded.c_str(), L, H);
+        check(r.ok && r.active, std::string("preset(") + name + ") ok && active");
+        check(static_cast<int>(r.values.size()) == FULL, "preset has 128 floats");
+
+        int sharp = 0;
+        int ones = 0;
+        float max_v = 0.0f;
+        for (int i = 0; i < FULL; ++i) {
+            const float v = r.values[static_cast<size_t>(i)];
+            if (v > 1.0f) ++sharp;
+            if (v == 1.0f) ++ones;
+            if (v > max_v) max_v = v;
+        }
+        check(sharp == 39, "core_v6_8m has exactly 39 sharp heads (> 1.0)");
+        check(ones == 89, "core_v6_8m has exactly 89 heads == 1.0");
+        check(std::fabs(max_v - 2.0006f) < 1e-4f, "core_v6_8m max alpha == 2.0006");
+        check(std::fabs(r.values[2] - 2.0006f) < 1e-4f, "core_v6_8m L0 H2 == 2.0006");
+
+        bool l4_all_one = true;
+        for (int h = 0; h < H; ++h) {
+            if (r.values[static_cast<size_t>(4 * H + h)] != 1.0f) l4_all_one = false;
+        }
+        check(l4_all_one, "core_v6_8m L4 all heads == 1.0");
+    }
+}
+
+static void test_wave6_dynamic_pos_topk_ref() {
+    constexpr int seq_len = 8192;
+    constexpr int topk = 2048;
+
+    // 1. 0-plateau query: 300 positive scores + sinks (0..3) + recent (seq_len-128..seq_len-1)
+    {
+        std::vector<float> scores(seq_len, 0.0f);
+        std::vector<int32_t> idx;
+        idx.reserve(topk);
+        // Put 4 sinks, 128 recent, 300 positive mid-context tokens, and 1616 zero-score tokens
+        for (int p = 0; p < 4; ++p) idx.push_back(p);
+        for (int p = seq_len - 128; p < seq_len; ++p) idx.push_back(p);
+        for (int i = 0; i < 300; ++i) {
+            const int p = 1000 + i * 3;
+            scores[static_cast<size_t>(p)] = 1.0f + float(i) * 0.01f;
+            idx.push_back(p);
+        }
+        for (int i = 0; static_cast<int>(idx.size()) < topk; ++i) {
+            idx.push_back(3000 + i); // score == 0.0f
+        }
+        const std::vector<int32_t> orig_idx = idx;
+
+        // Disabled -> bit-identical no-op
+        int32_t cnt_off = topk;
+        dsa_dynamic_pos_topk_truncate_ref(scores, idx, cnt_off, seq_len, topk, 256, false);
+        check(cnt_off == topk && idx == orig_idx, "dynamic_pos_topk=0 is bit-identical no-op");
+
+        // Enabled -> keeps 4 + 128 + 300 = 432, skips 1616 zero-score rows
+        int32_t cnt_on = topk;
+        dsa_dynamic_pos_topk_truncate_ref(scores, idx, cnt_on, seq_len, topk, 256, true);
+        check(cnt_on == 432, "0-plateau keeps sinks(4)+recent(128)+positive(300)==432");
+        bool tail_neg1 = true;
+        for (int j = cnt_on; j < topk; ++j) {
+            if (idx[static_cast<size_t>(j)] != -1) tail_neg1 = false;
+        }
+        check(tail_neg1, "truncated tail filled with -1 sentinels");
+    }
+
+    // 2. All-positive query keeps full 2048 in exact original order
+    {
+        std::vector<float> scores(seq_len, 1.5f);
+        std::vector<int32_t> idx(topk);
+        for (int i = 0; i < topk; ++i) idx[static_cast<size_t>(i)] = 100 + i;
+        const std::vector<int32_t> orig = idx;
+        int32_t cnt = topk;
+        dsa_dynamic_pos_topk_truncate_ref(scores, idx, cnt, seq_len, topk, 256, true);
+        check(cnt == topk && idx == orig, "all-positive query preserves full 2048 in exact order");
+    }
+
+    // 3. All-zero query respects K_min=256 (sinks=4 + recent=128 + 124 padded = 256)
+    {
+        std::vector<float> scores(seq_len, 0.0f);
+        std::vector<int32_t> idx;
+        idx.reserve(topk);
+        for (int i = 0; i < topk; ++i) idx.push_back(500 + i);
+        idx[10] = 0; idx[11] = 1; idx[12] = 2; idx[13] = 3;
+        idx[20] = seq_len - 1;
+        int32_t cnt = topk;
+        dsa_dynamic_pos_topk_truncate_ref(scores, idx, cnt, seq_len, topk, 256, true);
+        check(cnt == 256, "all-zero query respects K_min=256");
+        check(idx[0] == 0 && idx[3] == 3 && idx[4] == seq_len - 1,
+              "all-zero query places sinks & recent tokens first");
+        check(idx[256] == -1 && idx[topk - 1] == -1, "all-zero query sentinels beyond K_min");
+    }
+
+    // 4. Dense mode (seq_len <= topk) is a no-op
+    {
+        std::vector<float> scores(1024, 0.0f);
+        std::vector<int32_t> idx(1024, 7);
+        int32_t cnt = 1024;
+        dsa_dynamic_pos_topk_truncate_ref(scores, idx, cnt, 1024, topk, 256, true);
+        check(cnt == 1024 && idx[0] == 7, "dense mode (seq_len<=topk) is a no-op");
+    }
+}
+
+static void test_wave6_settings_registry_dsa() {
+    const auto* f_dyn = hf::settings::find_spec("NEFON_DSA_DYNAMIC_POS_TOPK");
+    const auto* f_kmin = hf::settings::find_spec("NEFON_DSA_DYNAMIC_K_MIN");
+    const auto* f_alpha = hf::settings::find_spec("NEFON_DSA_PER_HEAD_ALPHA");
+    check(f_dyn != nullptr && std::string(f_dyn->default_value) == "0",
+          "NEFON_DSA_DYNAMIC_POS_TOPK registered with default 0");
+    check(f_kmin != nullptr && std::string(f_kmin->default_value) == "256" &&
+              f_kmin->has_range && f_kmin->min_value == 64.0 && f_kmin->max_value == 2048.0,
+          "NEFON_DSA_DYNAMIC_K_MIN registered with default 256 and range [64,2048]");
+    check(f_alpha != nullptr && std::string(f_alpha->doc).find("core_v6_8m") != std::string::npos,
+          "NEFON_DSA_PER_HEAD_ALPHA doc mentions core_v6_8m preset");
+
+    // Valid NEFON_* & MEGASLOT_* spellings pass without errors
+    {
+        const auto rep = hf::settings::validate({
+            "NEFON_DSA_DYNAMIC_POS_TOPK=1",
+            "NEFON_DSA_DYNAMIC_K_MIN=384",
+            "NEFON_DSA_PER_HEAD_ALPHA=core_v6_8m",
+        });
+        check(rep.errors.empty(), "valid NEFON_DSA_DYNAMIC_* & core_v6_8m pass validation");
+    }
+    {
+        const auto rep = hf::settings::validate({
+            "MEGASLOT_DSA_DYNAMIC_POS_TOPK=1",
+            "MEGASLOT_DSA_DYNAMIC_K_MIN=512",
+        });
+        check(rep.errors.empty(), "valid MEGASLOT_DSA_DYNAMIC_* pass validation");
+    }
+    // Out-of-range K_min produces a range warning (code clamps to [64, 2048])
+    {
+        const auto rep_lo = hf::settings::validate({"NEFON_DSA_DYNAMIC_K_MIN=32"});
+        check(!rep_lo.warnings.empty(), "NEFON_DSA_DYNAMIC_K_MIN=32 warns out-of-range");
+        const auto rep_hi = hf::settings::validate({"NEFON_DSA_DYNAMIC_K_MIN=4096"});
+        check(!rep_hi.warnings.empty(), "NEFON_DSA_DYNAMIC_K_MIN=4096 warns out-of-range");
+    }
+}
+
 int main() {
     test_constants();
     test_safe_arith();
@@ -1572,6 +1787,9 @@ int main() {
     test_state_ring_eviction_model();
     test_dsa_alpha_regime_bit();
     test_apply_layernorm_f32_host();
+    test_wave6_core_v6_8m_preset();
+    test_wave6_dynamic_pos_topk_ref();
+    test_wave6_settings_registry_dsa();
 
     std::printf("SUMMARY: passed=%d failed=%d\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

@@ -757,6 +757,18 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_tombstone_journal_cpu COMMAND test_tombstone_journal_cpu)
 
+    # CPU-only: Wave-6 Workstation 8M Pageable-DDR5 WHT K4V2 + 32 MiB Pinned-Staging Bridge.
+    add_executable(test_lazy_kv_bridge_cpu tests/test_lazy_kv_bridge_cpu.cpp)
+    target_include_directories(test_lazy_kv_bridge_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_lazy_kv_bridge_cpu COMMAND test_lazy_kv_bridge_cpu)
+
+    # CPU-only: Wave-6 OpticPak 756x756 Rank-64 Anchored Manifold Re-Entry & 208 MiB Streaming Planner.
+    add_executable(test_opticpak_reentry_cpu tests/test_opticpak_reentry_cpu.cpp)
+    target_include_directories(test_opticpak_reentry_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_opticpak_reentry_cpu COMMAND test_opticpak_reentry_cpu)
+
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
     target_include_directories(test_gdp_wy_shadow_cpu PRIVATE

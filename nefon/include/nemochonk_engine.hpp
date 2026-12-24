@@ -146,6 +146,8 @@ public:
     bool dsa_idx_is_host() const noexcept { return dsa_idx_is_host_; }
     bool has_per_head_alpha() const noexcept { return has_per_head_alpha_; }
     int dsa_per_head_alpha_n0() const noexcept { return dsa_per_head_alpha_n0_; }
+    bool dsa_dynamic_pos_topk() const noexcept { return dsa_dynamic_pos_topk_; }
+    int dsa_dynamic_k_min() const noexcept { return dsa_dynamic_k_min_; }
     bool has_mtp() const;
     int mtp_draft_k() const { return mtp_draft_k_; }
     int verify_k_max() const noexcept { return verify_k_max_; }
@@ -576,6 +578,8 @@ private:
         bool dev_emb = false;
         int lora_variant = 0; // 0=none/inactive fused path, 1+adapter_idx=active LoRA path
         bool skip_argmax = false; // true when sampled M=1 reads d_logits_ directly via GPU sampler
+        bool dynamic_pos_topk = false;
+        int dynamic_k_min = 256;
         uint64_t last_use = 0;
     };
     static constexpr int M1_WHOLE_GRAPH_CACHE_SLOTS = 6;
@@ -625,6 +629,8 @@ private:
         bool dev_emb = false;
         int lora_variant = 0; // 0=none/inactive fused path, 1+adapter_idx=active LoRA path
         bool skip_argmax = false; // true when sampled verify reads d_logits_ directly via GPU sampler
+        bool dynamic_pos_topk = false;
+        int dynamic_k_min = 256;
         uint64_t last_use = 0;
     };
     static constexpr int VERIFY_GRAPH_CACHE_SLOTS = 8;
@@ -1241,6 +1247,8 @@ private:
     bool has_per_head_alpha_ = false;
     int dsa_per_head_alpha_n0_ = 262144;
     float* d_dsa_per_head_alpha_ = nullptr; // [num_dsa_layers * n_heads] when opt-in NEFON_DSA_PER_HEAD_ALPHA active
+    bool dsa_dynamic_pos_topk_ = false;
+    int dsa_dynamic_k_min_ = 256;
     CoreV6AuditDumper audit_dumper_;
     size_t dsa_kv_row_bytes_ = 0;
     size_t dsa_idx_k_row_bytes_ = 0;
@@ -1466,6 +1474,8 @@ private:
     uint8_t* kv_prefetch_ptr_ = nullptr;
     size_t kv_prefetch_safe_bottom_ = 0;
     int m1_dsa_graph_regime_ = -1;
+    bool m1_dsa_graph_dyn_pos_topk_ = false;
+    int m1_dsa_graph_dyn_k_min_ = 256;
     bool m1_gdp_graph_cder_dynamic_ = false;
     std::vector<cudaGraphExec_t> m1_graph_a_; // Shortcut-MoE pre-dispatch
     std::vector<cudaGraphExec_t> m1_graph_b_; // GDP/DSA + FFN/SharedExp + LaunchM1Hits (+ optional next Graph A)

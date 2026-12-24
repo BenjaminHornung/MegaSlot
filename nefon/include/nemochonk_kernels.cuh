@@ -669,6 +669,28 @@ void launch_dsa_idx_score_topk_stream_dpos(
     bool idx_int4 = false,
     const int32_t* d_early_stop = nullptr);
 
+// Wave-6: DSA 0-Plateau Dynamic Positive-Support Top-K Truncation (NEFON_DSA_DYNAMIC_POS_TOPK=1).
+// Graph-safe, zero-sync per-row post-pass that rescores only the already-selected
+// d_topk_idx[m, 0..cnt-1] (cnt <= topk), keeps:
+//   - attention sinks (pos < 4),
+//   - recent local window (pos >= seq_len - 128), and
+//   - every selected entry with indexer score > 0.0f,
+// padded in stable order up to at least clamp(k_min, 64, 2048) (capped by min(topk, seq_len)).
+// Compacts kept indices into d_topk_idx[m, 0..K_eff-1], writes -1 sentinels to [K_eff, topk),
+// and updates d_topk_counts[m] = K_eff so sparse MQA / host-staging never fetch truncated rows.
+// When d_past_len != nullptr, reads seq_len = *d_past_len + m + 1 on device (HIP Graph safe).
+void launch_dsa_dynamic_pos_topk_truncate(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    const int32_t* d_past_len,
+    int past_len, int M, int idx_h, int idx_d, int topk,
+    int k_min, bool idx_int4,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
 // Causal NoPE MQA (n_kv_heads=1) over FP8 KV cache with online softmax in FP32.
 // Dense when past_len + m + 1 <= topk_cap; otherwise attends over d_topk_idx[m, 0..topk_cap-1].
 void launch_dsa_sparse_mqa_fp8(

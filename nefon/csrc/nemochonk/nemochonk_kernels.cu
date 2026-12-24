@@ -12933,6 +12933,156 @@ void launch_dsa_idx_score_topk_stream_dpos(
     throw std::runtime_error("launch_dsa_idx_score_topk_stream_dpos: insufficient scores_buf_bytes");
 }
 
+// Wave-6: DSA 0-Plateau Dynamic Positive-Support Top-K Truncation kernel.
+// Graph-safe, zero-sync, 1 CTA per query row m.
+// Shared memory layout: int32_t s_pos[topk] + uint8_t s_keep[topk].
+// s_keep codes: 0 = invalid (discard), 1 = valid with score <= 0 (pad-only for k_floor),
+//               2 = must-keep (sink pos<4, recent pos>=seq_len-128, or indexer score>0.0f).
+__global__ void dsa_dynamic_pos_topk_truncate_kernel(
+    const float* __restrict__ iq,
+    const float* __restrict__ iw_scaled,
+    const uint8_t* __restrict__ idx_k_cache_bytes,
+    int32_t* __restrict__ d_topk_idx,
+    int32_t* __restrict__ d_topk_counts,
+    const int32_t* __restrict__ d_past_len,
+    int past_len, int M, int idx_h, int idx_d, int topk,
+    int k_min, bool idx_int4,
+    const int32_t* __restrict__ d_early_stop)
+{
+    if (d_early_stop != nullptr && *d_early_stop != 0) return;
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M || topk <= 0) return;
+
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
+    // Dense mode does not use d_topk_idx; leave d_topk_counts untouched.
+    if (seq_len <= topk) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    int32_t* row_idx = d_topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk);
+    const int raw_cnt = (d_topk_counts != nullptr) ? d_topk_counts[m] : topk;
+    const int cnt = (raw_cnt < 0) ? 0 : ((raw_cnt > topk) ? topk : raw_cnt);
+    if (cnt <= 0) {
+        for (int j = tid; j < topk; j += 256) row_idx[j] = -1;
+        if (tid == 0 && d_topk_counts != nullptr) d_topk_counts[m] = 0;
+        return;
+    }
+
+    extern __shared__ uint8_t smem_raw[];
+    int32_t* s_pos = reinterpret_cast<int32_t*>(smem_raw);
+    uint8_t* s_keep = smem_raw + static_cast<size_t>(topk) * sizeof(int32_t);
+
+    for (int j = tid; j < cnt; j += 256) {
+        s_pos[j] = row_idx[j];
+    }
+    __syncthreads();
+
+    const int sink_end = 4;
+    const int recent_start = (seq_len > 128) ? (seq_len - 128) : 0;
+    const float* q_m = iq + static_cast<size_t>(m) * static_cast<size_t>(idx_h) * static_cast<size_t>(idx_d);
+    const float* w_m = iw_scaled + static_cast<size_t>(m) * static_cast<size_t>(idx_h);
+    const size_t row_bytes = idx_int4 ? dsa_idx_k_row_bytes_i4(idx_d) : dsa_idx_k_row_bytes(idx_d);
+
+    for (int j = warp; j < cnt; j += 8) {
+        const int p = s_pos[j];
+        if (p < 0 || p >= seq_len) {
+            if (lane == 0) s_keep[j] = 0;
+            continue;
+        }
+        if (p < sink_end || p >= recent_start) {
+            if (lane == 0) s_keep[j] = 2;
+            continue;
+        }
+        const uint8_t* k_row = idx_k_cache_bytes + static_cast<size_t>(p) * row_bytes;
+        float total = 0.0f;
+        if (idx_int4 && idx_d == 128) {
+            const int d0 = lane * 4;
+            const int g_off = 64 + (lane >> 3) * 2;
+            uint16_t packed, h_sc;
+            dev_memcpy(&packed, k_row + lane * 2, sizeof(uint16_t));
+            dev_memcpy(&h_sc, k_row + g_off, sizeof(uint16_t));
+            const float g_sc = nc_fp16_bits_to_f32(h_sc);
+            const float k0 = (static_cast<float>( packed        & 0xFu) - 7.5f) * g_sc;
+            const float k1 = (static_cast<float>((packed >>  4) & 0xFu) - 7.5f) * g_sc;
+            const float k2 = (static_cast<float>((packed >>  8) & 0xFu) - 7.5f) * g_sc;
+            const float k3 = (static_cast<float>((packed >> 12) & 0xFu) - 7.5f) * g_sc;
+            for (int h = 0; h < idx_h; ++h) {
+                const float4 qh = *reinterpret_cast<const float4*>(q_m + static_cast<size_t>(h) * 128 + d0);
+                float dot = warp_reduce_sum(fmaf(qh.x, k0, fmaf(qh.y, k1, fmaf(qh.z, k2, qh.w * k3))));
+                if (lane == 0) total = fmaf(w_m[h], fmaxf(0.0f, dot), total);
+            }
+        } else {
+            float k_scale;
+            dev_memcpy(&k_scale, k_row + idx_d, sizeof(float));
+            for (int h = 0; h < idx_h; ++h) {
+                const float* q_h = q_m + static_cast<size_t>(h) * static_cast<size_t>(idx_d);
+                float dot = 0.0f;
+                for (int d = lane; d < idx_d; d += 32) {
+                    dot = fmaf(q_h[d], nemochonk_fp8_e4m3fn_to_f32(k_row[d]), dot);
+                }
+                dot = warp_reduce_sum(dot);
+                if (lane == 0) total = fmaf(w_m[h], fmaxf(0.0f, dot * k_scale), total);
+            }
+        }
+        if (lane == 0) s_keep[j] = (total > 0.0f) ? 2 : 1;
+    }
+    __syncthreads();
+
+    __shared__ int s_final_w;
+    if (tid == 0) {
+        const int cap = (topk < seq_len) ? topk : seq_len;
+        const int k_floor = (k_min < cap) ? k_min : cap;
+        int w = 0;
+        for (int j = 0; j < cnt; ++j) {
+            if (s_keep[j] == 2) {
+                row_idx[w++] = s_pos[j];
+            }
+        }
+        if (w < k_floor) {
+            for (int j = 0; j < cnt && w < k_floor; ++j) {
+                if (s_keep[j] == 1) {
+                    row_idx[w++] = s_pos[j];
+                }
+            }
+        }
+        s_final_w = w;
+        if (d_topk_counts != nullptr) {
+            d_topk_counts[m] = w;
+        }
+    }
+    __syncthreads();
+
+    for (int j = s_final_w + tid; j < topk; j += 256) {
+        row_idx[j] = -1;
+    }
+}
+
+void launch_dsa_dynamic_pos_topk_truncate(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    const int32_t* d_past_len,
+    int past_len, int M, int idx_h, int idx_d, int topk,
+    int k_min, bool idx_int4,
+    cudaStream_t stream,
+    const int32_t* d_early_stop)
+{
+    if (M <= 0 || topk <= 0 || topk > 8192 || idx_h <= 0 || idx_d <= 0) return;
+    if (iq == nullptr || iw_scaled == nullptr || idx_k_cache_bytes == nullptr || d_topk_idx == nullptr) return;
+    const int clamped_k_min = std::clamp(k_min, 64, 2048);
+    const size_t smem_bytes = static_cast<size_t>(topk) * (sizeof(int32_t) + sizeof(uint8_t));
+    dsa_dynamic_pos_topk_truncate_kernel<<<M, 256, smem_bytes, stream>>>(
+        iq, iw_scaled, idx_k_cache_bytes,
+        d_topk_idx, d_topk_counts,
+        d_past_len, past_len, M, idx_h, idx_d, topk,
+        clamped_k_min, idx_int4, d_early_stop);
+}
+
 void launch_dsa_sparse_mqa_fp8_dpos(
     const float* q_in,
     const uint8_t* kv_cache_bytes,
