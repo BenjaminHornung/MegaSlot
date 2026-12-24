@@ -814,171 +814,6 @@ static GaaDLiteDrafter make_gaad_drafter(const TekkenTokenizer& tok,
         forced_tool_name);
 }
 
-// Incremental SSE parser for Mistral-5 [TOOL_CALLS]name[ARGS]{...} blocks.
-// Only active when tools are provided; otherwise passes all content straight through.
-class Mistral5ToolCallStreamParser {
-public:
-    Mistral5ToolCallStreamParser(const nlohmann::json& tools,
-                                 std::string id_prefix,
-                                 bool enabled,
-                                 int max_tools = 0)
-        : tools_(tools), id_prefix_(std::move(id_prefix)), enabled_(enabled), max_tools_(max_tools) {}
-
-    template <typename EmitContentFn, typename EmitToolFn>
-    void feed(const std::string& delta, EmitContentFn&& on_content, EmitToolFn&& on_tool) {
-        if (!enabled_) {
-            if (!delta.empty()) on_content(delta);
-            return;
-        }
-        if (reached_tool_cap()) return;
-
-        static constexpr std::string_view kTc = "[TOOL_CALLS]";
-        static constexpr std::string_view kArgs = "[ARGS]";
-        buf_ += delta;
-
-        while (!buf_.empty()) {
-            if (reached_tool_cap()) {
-                buf_.clear();
-                in_call_ = false;
-                break;
-            }
-            if (!in_call_) {
-                size_t pos = buf_.find(kTc);
-                if (pos != std::string::npos) {
-                    if (pos > 0) on_content(buf_.substr(0, pos));
-                    buf_.erase(0, pos);
-                    in_call_ = true;
-                    continue;
-                }
-                size_t safe = buf_.size();
-                for (size_t k = std::min(kTc.size() - 1, buf_.size()); k >= 1; --k) {
-                    if (buf_.compare(buf_.size() - k, k, kTc.data(), k) == 0) {
-                        safe = buf_.size() - k;
-                        break;
-                    }
-                }
-                if (safe > 0) {
-                    on_content(buf_.substr(0, safe));
-                    buf_.erase(0, safe);
-                }
-                break;
-            }
-
-            // in_call_: buf_ starts with "[TOOL_CALLS]"
-            size_t args_pos = buf_.find(kArgs, kTc.size());
-            if (args_pos == std::string::npos) {
-                size_t next_tc = buf_.find(kTc, kTc.size());
-                if (next_tc != std::string::npos) {
-                    on_content(buf_.substr(0, next_tc));
-                    buf_.erase(0, next_tc);
-                    continue;
-                }
-                break;
-            }
-
-            const size_t after_args = args_pos + kArgs.size();
-            size_t json_start = 0;
-            size_t json_end = find_balanced_json_end(buf_, after_args, json_start);
-            if (json_end == std::string::npos) {
-                size_t next_tc = buf_.find(kTc, after_args);
-                if (next_tc != std::string::npos) {
-                    std::string tail = trim_ascii_ws(buf_.substr(after_args, next_tc - after_args));
-                    if (tail.empty()) {
-                        emit_parsed_block(buf_.substr(0, next_tc), on_content, on_tool);
-                        buf_.erase(0, next_tc);
-                        continue;
-                    }
-                }
-                break;
-            }
-
-            std::string block = buf_.substr(0, json_end);
-            buf_.erase(0, json_end);
-            in_call_ = false;
-            emit_parsed_block(block, on_content, on_tool);
-        }
-    }
-
-    template <typename EmitContentFn, typename EmitToolFn>
-    void finish(EmitContentFn&& on_content, EmitToolFn&& on_tool) {
-        if (!enabled_ || buf_.empty() || reached_tool_cap()) {
-            buf_.clear();
-            in_call_ = false;
-            return;
-        }
-        if (!in_call_) {
-            on_content(buf_);
-        } else {
-            emit_parsed_block(buf_, on_content, on_tool);
-        }
-        buf_.clear();
-        in_call_ = false;
-    }
-
-    bool emitted_any_tool() const { return tool_idx_ > 0; }
-    bool reached_tool_cap() const { return max_tools_ > 0 && tool_idx_ >= max_tools_; }
-    bool is_buffering() const { return in_call_; }
-    void discard_pending() {
-        buf_.clear();
-        in_call_ = false;
-    }
-
-private:
-    static size_t find_balanced_json_end(std::string_view s, size_t start, size_t& out_json_start) {
-        size_t i = start;
-        while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
-        if (i >= s.size() || (s[i] != '{' && s[i] != '[')) return std::string::npos;
-        out_json_start = i;
-        const char open_ch = s[i];
-        const char close_ch = (open_ch == '{') ? '}' : ']';
-        int depth = 0;
-        bool in_str = false;
-        bool escape = false;
-        for (; i < s.size(); ++i) {
-            const char c = s[i];
-            if (in_str) {
-                if (escape) escape = false;
-                else if (c == '\\') escape = true;
-                else if (c == '"') in_str = false;
-                continue;
-            }
-            if (c == '"') in_str = true;
-            else if (c == open_ch) ++depth;
-            else if (c == close_ch) {
-                --depth;
-                if (depth == 0) return i + 1;
-            }
-        }
-        return std::string::npos;
-    }
-
-    template <typename EmitContentFn, typename EmitToolFn>
-    void emit_parsed_block(const std::string& block, EmitContentFn&& on_content, EmitToolFn&& on_tool) {
-        std::string clean;
-        nlohmann::json parsed;
-        Mistral5StreamParser::parse_tool_calls(block, clean, parsed, tools_, id_prefix_);
-        if (parsed.is_array() && !parsed.empty()) {
-            for (auto& tc : parsed) {
-                if (reached_tool_cap()) break;
-                tc["index"] = tool_idx_;
-                tc["id"] = id_prefix_ + std::to_string(tool_idx_ + 1);
-                ++tool_idx_;
-                on_tool(tc);
-            }
-        } else if (!clean.empty()) {
-            on_content(clean);
-        }
-    }
-
-    nlohmann::json tools_;
-    std::string id_prefix_;
-    bool enabled_ = true;
-    int max_tools_ = 0;
-    std::string buf_;
-    bool in_call_ = false;
-    int tool_idx_ = 0;
-};
-
 static std::string build_mistral5_forced_prefix(const ToolChoiceSpec& tc_spec,
                                                 const TekkenTokenizer& tok,
                                                 std::vector<int64_t>& out_ids) {
@@ -1005,10 +840,12 @@ static void parse_mistral5_non_stream(
     const std::string& id_prefix,
     std::string& out_reasoning,
     std::string& out_clean_content,
-    nlohmann::json& out_tool_calls)
+    nlohmann::json& out_tool_calls,
+    bool clean_eos = false)
 {
     if (tools_enabled) {
-        Mistral5StreamParser::parse_response(raw_text, out_reasoning, out_clean_content, out_tool_calls, id_prefix);
+        const std::string parse_in = clean_eos ? (raw_text + "</s>") : raw_text;
+        Mistral5StreamParser::parse_response(parse_in, out_reasoning, out_clean_content, out_tool_calls, id_prefix);
         enforce_tool_call_cap(out_tool_calls, allow_parallel_tools);
         (void)tools;
     } else {
@@ -2170,7 +2007,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     auto sample_grammar_step = [&](const uint32_t* gmask, bool allow_forced) -> int64_t {
         if (allow_forced) {
             int64_t forced = -1;
-            if (rag.try_forced_token(gmask, forced) && (banned_tok2 < 0 || forced != banned_tok2)) {
+            if (rag.try_forced_token(gmask, forced) &&
+                (banned_tok < 0 || forced != banned_tok) &&
+                (banned_tok2 < 0 || forced != banned_tok2)) {
                 return forced;
             }
         }
@@ -2268,13 +2107,39 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             persistent_ctrl.cue_ids = tok_.encode(cue_str, /*add_bos=*/false, /*add_eos=*/false);
             persistent_ctrl.cue_text = cue_str; // P2: verbatim cue-echo hard stop
         }
-        // P3 (Opus Packet #8): content-phase anti-loop, persistent mode only, env-gated
-        // (NEFON_PERSISTENT_CONTENT_ANTI_LOOP, default on). Non-persistent generations are
-        // never affected.
+        // Legacy flag kept for PersistentVerifyController telemetry; the actual universal
+        // content loop guard runs standalone below for ALL effort tiers.
         persistent_ctrl.content_anti_loop_enabled =
-            params.persistent_mode && resolve_persistent_content_anti_loop_from_env();
+            !rag.has_grammar() && resolve_content_loop_guard_from_env();
         if (think_budget.enabled) {
             think_budget.ensure_early_close_tokens(tok_);
+        }
+    }
+    // PR 3: Standalone universal content-phase anti-loop guard across ALL effort tiers
+    // (none/low/high/max/persist). Disabled when response_format grammar is active so
+    // structured JSON outputs are never cut. On no-tool turns (!has_tools), tool-call
+    // marker latching is disabled so literal "[ARGS]"/"<invoke" prose cannot disarm it.
+    const bool content_loop_guard_enabled =
+        !rag.has_grammar() && resolve_content_loop_guard_from_env();
+    PersistentContentLoopGuard content_loop_guard;
+    if (content_loop_guard_enabled) {
+        content_loop_guard.allow_tool_call_latch = has_tools;
+        if (!prompt_ids.empty()) {
+            content_loop_guard.seed_prompt_echo_from_mistral_prompt(
+                prompt_ids, tok_, params.last_user_text);
+        }
+    }
+    bool prompt_echo_warn_notified = false;
+
+    // PR 2: Lightweight streaming [TOOL_CALLS] flood / duplicate guard (runs on active-tool turns).
+    ToolCallFloodGuard tc_flood_guard;
+    if (has_tools) {
+        tc_flood_guard.configure(
+            resolve_max_tool_calls_per_turn_from_env(),
+            resolve_max_identical_tool_calls_from_env(),
+            params.allow_parallel_tools);
+        if (!params.prefill_forced_prefix.empty()) {
+            tc_flood_guard.seed_prefix(params.prefill_forced_prefix);
         }
     }
     ToolChoiceForce force_tool = ToolChoiceForce::make(
@@ -2324,7 +2189,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             res.finish_reason = "stop";
             return false;
         }
-        if (tok_.is_stop_token(tok_id)) {
+        if (tok_.is_stop_token(tok_id) ||
+            should_stop_on_args_token(has_tools, think_budget.in_think, tok_id, tok_.args_id())) {
             res.finish_reason = "stop";
             return false;
         }
@@ -2342,31 +2208,41 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
 
         const std::string piece = tok_.decode_one(tok_id, /*skip_special_tokens=*/false);
         raw_text += piece;
+        const bool is_content_token =
+            !think_budget.in_think &&
+            tok_id != tok_.think_open_id() &&
+            tok_id != tok_.think_close_id();
         if (think_budget.in_think) {
             last_think_piece = piece;
             if (persistent_enabled) {
                 persistent_ctrl.observe_think_token(tok_id, piece, tok_.think_open_id());
             }
-        } else if (tok_id != tok_.think_open_id() && tok_id != tok_.think_close_id()) {
+        } else if (is_content_token) {
             // content_tail stays capped at 2048 (it also feeds the GAAD drafter);
             // the content loop guard keeps its own bounded 8 KiB cue/notice tail
-            // (B-3.1b), appended from every piece via observe_content_token below.
+            // (B-3.1b), appended from every piece via observe below.
             content_tail += piece;
             if (content_tail.size() > 2048) {
                 content_tail.erase(0, content_tail.size() - 2048);
             }
-            if (persistent_enabled) {
-                // P3/B1: content-phase anti-loop; the decoded piece feeds the tool-call
-                // marker latch (never cut inside a tool call), the guard's lexical
-                // density ring, and its 8 KiB cue/notice tail.
-                persistent_ctrl.observe_content_token(tok_id, piece);
+            if (content_loop_guard_enabled) {
+                content_loop_guard.observe(tok_id, piece);
+                if (!prompt_echo_warn_notified && content_loop_guard.prompt_echo_warn()) {
+                    prompt_echo_warn_notified = true;
+                    res.prompt_echo_warn = true;
+                    if (live_turn_seq > 0) {
+                        live_monitor_.record_loop_guard(
+                            live_turn_seq, "prompt_echo_warn",
+                            ">=256 contiguous prompt tokens", /*alert=*/false);
+                    }
+                }
             }
         }
         telemetry_.add_output_tokens(1, think_budget.in_think ? 1 : 0);
         if (live_turn_seq > 0) {
             if (think_budget.in_think) {
                 live_batch.push(piece, {}, 1, 0);
-            } else if (tok_id != tok_.think_open_id() && tok_id != tok_.think_close_id()) {
+            } else if (is_content_token) {
                 live_batch.push({}, piece, 0, 1);
             }
         }
@@ -2385,27 +2261,46 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 return false;
             }
         }
-        // P3 (Opus Packet #8) + B1 (Opus Window #1): content-phase degenerate-loop guard
-        // (persistent mode only). The think-phase detectors never see answer tokens; without
-        // this stop, a model that moves the verifier echo loop into the visible content phase
-        // generates until max_tokens (2026-12-23 incident: 50K chars of cue/NOTICE echo
-        // persisted to the user). B1 + B-3.1a/b/c (Opus Window #1 re-audit P2): stop rule
-        // (see PersistentContentLoopGuard) — UNION window coverage >= 99% with
-        // natural-language lexical density >= 0.30 sustained for 32 consecutive checks
-        // cuts natural-language loops of any period <= ~256 tokens while valid constant
-        // structured output (matrices/JSON rows: digits/punctuation) is exempt; the
-        // cue/notice echo prong scans the guard's own bounded 8 KiB recent-content tail
-        // (fed from every observed piece here via observe_content_token) plus this
-        // content_tail, so a 265-byte STUDIO NOTICE plus an extra sentence per cycle
-        // still reaches the 4-repeat threshold; tool-call streams suspend the guard.
-        // Checked at most every kContentAntiLoopCheckEvery content tokens.
-        if (persistent_enabled && persistent_ctrl.content_anti_loop_enabled &&
-            persistent_ctrl.content_loop_guard.tokens_seen > 0 &&
-            (persistent_ctrl.content_loop_guard.tokens_seen % PersistentVerifyController::kContentAntiLoopCheckEvery) == 0 &&
-            persistent_ctrl.content_loop_detected(content_tail)) {
-            persistent_ctrl.stop_reason = "content_anti_loop";
-            res.finish_reason = "length";
-            return false;
+        // PR 2: [TOOL_CALLS] flood / duplicate guard runs AFTER on_token so the closing '}'
+        // of the last valid call still reaches SSE cleanly (never sets aborted=true).
+        if (has_tools && is_content_token && !piece.empty()) {
+            const auto flood_sr = tc_flood_guard.observe(piece);
+            if (flood_sr != ToolCallFloodGuard::StopReason::None) {
+                res.finish_reason = "stop";
+                res.tool_flood_stopped = true;
+                res.loop_stop_reason = ToolCallFloodGuard::reason_name(flood_sr);
+                if (flood_sr != ToolCallFloodGuard::StopReason::NonParallel && live_turn_seq > 0) {
+                    live_monitor_.record_loop_guard(
+                        live_turn_seq, res.loop_stop_reason,
+                        tc_flood_guard.trigger_tool_name, /*alert=*/true);
+                }
+                return false;
+            }
+        }
+        // PR 3: Universal content-phase anti-loop guard across ALL effort tiers
+        // (Prong 1 exact <=512, Prong 2 heading-ordinal 4096-ring, Prong 3 strict prompt echo).
+        // Gated on last_checked_tokens so non-content tokens cannot re-fire at the same tokens_seen.
+        if (content_loop_guard_enabled && is_content_token) {
+            bool loop_hit = false;
+            if (content_loop_guard.prompt_echo_hard_stop() && !content_loop_guard.tool_call_active) {
+                content_loop_guard.last_trigger = ContentLoopTrigger::PromptEcho;
+                loop_hit = true;
+            } else if (content_loop_guard.due_for_check()) {
+                content_loop_guard.mark_checked();
+                loop_hit = content_loop_guard.check(content_tail);
+            }
+            if (loop_hit) {
+                const std::string trig = content_loop_trigger_reason(content_loop_guard.last_trigger);
+                res.loop_stop_reason = trig.empty() ? std::string("content_loop:exact") : trig;
+                if (persistent_enabled && persistent_ctrl.stop_reason.empty()) {
+                    persistent_ctrl.stop_reason = res.loop_stop_reason;
+                }
+                res.finish_reason = "length";
+                if (live_turn_seq > 0) {
+                    live_monitor_.record_loop_guard(live_turn_seq, res.loop_stop_reason, {}, /*alert=*/true);
+                }
+                return false;
+            }
         }
         if (emitted >= max_new) {
             res.finish_reason = "length";
@@ -2480,7 +2375,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     uint64_t req_clm_accepted_toks = 0;
 
     auto is_barrier_stop = [&](int64_t tid) noexcept {
-        return tok_.is_stop_token(tid);
+        return tok_.is_stop_token(tid) ||
+               should_stop_on_args_token(has_tools, think_budget.in_think, tid, tok_.args_id());
     };
     auto trim_draft_barrier = [&](const int32_t* buf, int dk) noexcept -> int {
         return apply_speculative_phase_barrier(
@@ -2506,6 +2402,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         if (!emit_one(next_tok)) break;
 
         if (persistent_enabled && persistent_ctrl.should_force_close_mid_think(think_budget.in_think)) {
+            if (persistent_ctrl.stop_reason == "anti_loop" && live_turn_seq > 0) {
+                live_monitor_.record_loop_guard(live_turn_seq, "think_anti_loop", {}, /*alert=*/true);
+            }
             const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
             const size_t gen_before = res.gen_ids.size();
             persistent_ctrl.in_cue_injection = true;
@@ -3010,6 +2909,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                         }
                         req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
                     } else if (persistent_mid_close) {
+                        if (persistent_ctrl.stop_reason == "anti_loop" && live_turn_seq > 0) {
+                            live_monitor_.record_loop_guard(live_turn_seq, "think_anti_loop", {}, /*alert=*/true);
+                        }
                         const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
                         const size_t gen_before = res.gen_ids.size();
                         persistent_ctrl.in_cue_injection = true;
@@ -3183,7 +3085,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             (void)engine_.pin_prefix_boundaries(prompt_ids.data(), prompt_ids.size(), params.cache_breakpoints);
         }
     }
-    if (clm_ && can_clm_spec && res.gen_ids.size() >= 6) {
+    // PR 3: Skip CLM learning specifically on loop/tool-flood stops so degenerate cycles
+    // never pollute the sidecar — NEVER key on finish_reason == "length" (normal max_tokens learns).
+    if (clm_ && can_clm_spec && !should_skip_clm_learning_for_result(res) && res.gen_ids.size() >= 6) {
         // C4: Include last 12 prompt tokens as n-gram context so matches span the prompt boundary.
         const size_t p_ctx = std::min<size_t>(12u, prompt_ids.size());
         const size_t p_off = prompt_ids.size() - p_ctx;
@@ -3274,6 +3178,13 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     rec.finish_reason = res.console_aborted ? "console_abort" : res.finish_reason;
     rec.stream = is_stream;
     telemetry_.record_history(std::move(rec));
+    {
+        std::lock_guard<std::mutex> lk(recent_effort_mtx_);
+        if (recent_efforts_.size() >= 64) {
+            recent_efforts_.clear();
+        }
+        recent_efforts_[rid] = params.persistent_mode ? std::string("persistent") : params.reasoning_effort;
+    }
 
     res.clm_hit_pct = (req_clm_hits > 0)
         ? (double(req_clm_accepts) / double(req_clm_hits)) * 100.0
@@ -3904,7 +3815,19 @@ void NemoChonkHttpServer::run() {
                 {"spec_accepted", total_spec_accepted_.load()}
             }},
             {"active", telemetry_.active_json(static_cast<size_t>(std::max(0, engine_.current_seq_len())))},
-            {"recent", telemetry_.recent_json()}
+            {"recent", [&]() {
+                nlohmann::json arr = telemetry_.recent_json();
+                std::lock_guard<std::mutex> lk(recent_effort_mtx_);
+                for (auto& item : arr) {
+                    if (item.is_object() && item.contains("id") && item["id"].is_number_unsigned()) {
+                        auto it = recent_efforts_.find(item["id"].get<uint64_t>());
+                        if (it != recent_efforts_.end()) {
+                            item["reasoning_effort"] = it->second;
+                        }
+                    }
+                }
+                return arr;
+            }()}
         };
     };
 
@@ -4617,7 +4540,8 @@ void NemoChonkHttpServer::run() {
                 convert_anthropic_to_openai(body, o_msgs, o_tools, &msg_breaks);
                 preserve_anthropic_tool_input_order(req.body, o_msgs);
                 ToolChoiceSpec tc = parse_tool_choice(body, o_tools, true);
-                const nlohmann::json eff_tools = (tc.mode == ToolChoiceMode::None) ? nlohmann::json::array() : o_tools;
+                (void)tc;
+                const nlohmann::json& prompt_tools = prompt_tools_for_cache(o_tools);
                 ChatEncodeOptions copts = to_nemochonk_chat_opts(parse_anthropic_think_opts(body));
                 apply_live_default_effort(copts, rc_snap->default_effort);
                 const bool anth_persistent = is_persistent_reasoning_request(body, copts.reasoning_effort);
@@ -4632,18 +4556,19 @@ void NemoChonkHttpServer::run() {
                 const std::string eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
                     copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
                 eff_res = resolve_effort_for_request(
-                    o_msgs, eff_tools, copts, warm_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
+                    o_msgs, prompt_tools, copts, warm_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
                 has_effort_res = true;
                 std::vector<int> msg_ends;
                 int tools_end = 0;
-                prompt_ids = chat_.render_tokens_with_boundaries(o_msgs, eff_tools, copts, &msg_ends, &tools_end);
+                prompt_ids = chat_.render_tokens_with_boundaries(o_msgs, prompt_tools, copts, &msg_ends, &tools_end);
                 const auto cc = extract_anthropic_cache_control(body, msg_breaks);
                 cache_breaks = resolve_cache_control_offsets(cc, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
             } else {
                 const nlohmann::json messages = body.value("messages", nlohmann::json::array());
                 const nlohmann::json tools = body.value("tools", nlohmann::json::array());
                 ToolChoiceSpec tc = parse_tool_choice(body, tools, false);
-                const nlohmann::json eff_tools = (tc.mode == ToolChoiceMode::None) ? nlohmann::json::array() : tools;
+                (void)tc;
+                const nlohmann::json& prompt_tools = prompt_tools_for_cache(tools);
                 ChatEncodeOptions copts;
                 copts.add_generation_prompt = true;
                 if (body.contains("enable_thinking") && body["enable_thinking"].is_boolean()) {
@@ -4672,11 +4597,11 @@ void NemoChonkHttpServer::run() {
                 const std::string eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
                     copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
                 eff_res = resolve_effort_for_request(
-                    messages, eff_tools, copts, warm_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
+                    messages, prompt_tools, copts, warm_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
                 has_effort_res = true;
                 std::vector<int> msg_ends;
                 int tools_end = 0;
-                prompt_ids = chat_.render_tokens_with_boundaries(messages, eff_tools, copts, &msg_ends, &tools_end);
+                prompt_ids = chat_.render_tokens_with_boundaries(messages, prompt_tools, copts, &msg_ends, &tools_end);
                 const auto cc = extract_anthropic_cache_control(body);
                 cache_breaks = resolve_cache_control_offsets(cc, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
             }
@@ -4802,7 +4727,11 @@ void NemoChonkHttpServer::run() {
             res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}), "application/json");
             return;
         }
-        const nlohmann::json eff_tools = (tc_spec.mode == ToolChoiceMode::None) ? nlohmann::json::array() : tools;
+        // PR 1: Keep prompt_tools intact for KV-cache prefix parity & effort-key hashing even
+        // when tool_choice == "none"; eff_tools stays empty so run_generation hard-bans [TOOL_CALLS]
+        // and disables tool parsers/GaaD/persistent tool cues identically to no-tool turns.
+        const nlohmann::json& prompt_tools = prompt_tools_for_cache(tools);
+        const nlohmann::json eff_tools = active_tools_for_generation(tools, tc_spec);
         const bool allow_parallel = parse_allow_parallel_tool_calls(body, false);
 
         ChatEncodeOptions copts;
@@ -4855,15 +4784,15 @@ void NemoChonkHttpServer::run() {
             eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
                 copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
             eff_res = resolve_effort_for_request(
-                messages, eff_tools, copts, eff_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
+                messages, prompt_tools, copts, eff_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
             if (cc_info.has_any) {
                 std::vector<int> msg_ends;
                 int tools_end = 0;
-                prompt_ids = chat_.render_tokens_with_boundaries(messages, eff_tools, copts, &msg_ends, &tools_end);
+                prompt_ids = chat_.render_tokens_with_boundaries(messages, prompt_tools, copts, &msg_ends, &tools_end);
                 cache_break_offsets = resolve_cache_control_offsets(
                     cc_info, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
             } else {
-                prompt_ids = chat_.render_tokens(messages, eff_tools, copts);
+                prompt_ids = chat_.render_tokens(messages, prompt_tools, copts);
             }
             if (tc_spec.forces_tool()) {
                 forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
@@ -4958,6 +4887,8 @@ void NemoChonkHttpServer::run() {
         const bool tools_enabled = eff_tools.is_array() && !eff_tools.empty();
         const std::string forced_tool_name = (tc_spec.mode == ToolChoiceMode::Named) ? tc_spec.function_name : "";
         const std::string prefill_forced_prefix = (eff_res.effective_effort == "none") ? forced_prefix : std::string{};
+        params.prefill_forced_prefix = prefill_forced_prefix;
+        params.last_user_text = extract_last_user_message_text(messages);
 
         LiveSessionMonitor::BeginTurnInfo lt;
         lt.req_id = rid;
@@ -5039,10 +4970,15 @@ void NemoChonkHttpServer::run() {
             std::string reasoning;
             std::string clean_content;
             nlohmann::json parsed_calls;
+            const bool clean_eos = (gres.finish_reason == "stop" &&
+                                    gres.matched_stop_sequence.empty() &&
+                                    !gres.tool_flood_stopped &&
+                                    gres.loop_stop_reason.empty() &&
+                                    !gres.console_aborted);
             parse_mistral5_non_stream(
                 full_raw, tools_enabled && !gres.console_aborted, allow_parallel, eff_tools,
                 "call_" + std::to_string(rid) + "_",
-                reasoning, clean_content, parsed_calls);
+                reasoning, clean_content, parsed_calls, clean_eos);
             if (gres.console_aborted) {
                 parsed_calls = nlohmann::json::array();
                 clean_content += "\n[Stopped from MegaSlot console]";
@@ -5126,7 +5062,10 @@ void NemoChonkHttpServer::run() {
                     {"persistent_stop_reason", gres.persistent_stop_reason},
                     {"persistent_budget_notice", gres.persistent_budget_notice},
                     {"persistent_elapsed_s", gres.persistent_elapsed_s},
-                    {"persistent_timeout_s", gres.persistent_timeout_s}
+                    {"persistent_timeout_s", gres.persistent_timeout_s},
+                    {"loop_stop_reason", gres.loop_stop_reason},
+                    {"tool_flood_stopped", gres.tool_flood_stopped},
+                    {"prompt_echo_warn", gres.prompt_echo_warn}
                 }}
             };
             set_prefix_hit_headers(res, prompt_ids.size(), gres.prefix_hit);
@@ -5263,7 +5202,12 @@ void NemoChonkHttpServer::run() {
                             const std::string rem_stop = stop_win.flush();
                             if (!rem_stop.empty()) tc_parser.feed(rem_stop, emit_content, emit_tool);
                         }
-                        tc_parser.finish(emit_content, emit_tool);
+                        const bool clean_eos = (gres.finish_reason == "stop" &&
+                                                gres.matched_stop_sequence.empty() &&
+                                                !gres.tool_flood_stopped &&
+                                                gres.loop_stop_reason.empty() &&
+                                                !stop_cut);
+                        tc_parser.finish(emit_content, emit_tool, clean_eos);
                     }
 
                     const std::string finish = gres.console_aborted ? "stop" : (any_tool ? "tool_calls" : gres.finish_reason);
@@ -5312,7 +5256,10 @@ void NemoChonkHttpServer::run() {
                                 {"persistent_stop_reason", gres.persistent_stop_reason},
                                 {"persistent_budget_notice", gres.persistent_budget_notice},
                                 {"persistent_elapsed_s", gres.persistent_elapsed_s},
-                                {"persistent_timeout_s", gres.persistent_timeout_s}
+                                {"persistent_timeout_s", gres.persistent_timeout_s},
+                                {"loop_stop_reason", gres.loop_stop_reason},
+                                {"tool_flood_stopped", gres.tool_flood_stopped},
+                                {"prompt_echo_warn", gres.prompt_echo_warn}
                             }}
                         };
                         std::string uline = "data: " + safe_json_dump(uj) + "\n\n";
@@ -5375,10 +5322,11 @@ void NemoChonkHttpServer::run() {
             nlohmann::json o_msgs, o_tools;
             convert_anthropic_to_openai(body, o_msgs, o_tools);
             ToolChoiceSpec tc = parse_tool_choice(body, o_tools, true);
-            const nlohmann::json eff_tools = (tc.mode == ToolChoiceMode::None) ? nlohmann::json::array() : o_tools;
+            (void)tc;
+            const nlohmann::json& prompt_tools = prompt_tools_for_cache(o_tools);
             ChatEncodeOptions copts = to_nemochonk_chat_opts(parse_anthropic_think_opts(body));
             apply_live_default_effort(copts, rt_cfg_.load()->default_effort);
-            auto pids = chat_.render_tokens(o_msgs, eff_tools, copts);
+            auto pids = chat_.render_tokens(o_msgs, prompt_tools, copts);
             res.set_content(safe_json_dump(nlohmann::json{{"input_tokens", pids.size()}}), "application/json");
         } catch (const std::exception& e) {
             err_count_.fetch_add(1);
@@ -5428,7 +5376,10 @@ void NemoChonkHttpServer::run() {
             res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}), "application/json");
             return;
         }
-        const nlohmann::json eff_tools = (tc_spec.mode == ToolChoiceMode::None) ? nlohmann::json::array() : o_tools;
+        // PR 1: Preserve [AVAILABLE_TOOLS] in prompt encoding & effort-key hashing when
+        // tool_choice == "none"; eff_tools stays empty for generation & tool parsing.
+        const nlohmann::json& prompt_tools = prompt_tools_for_cache(o_tools);
+        const nlohmann::json eff_tools = active_tools_for_generation(o_tools, tc_spec);
         const bool allow_parallel = parse_allow_parallel_tool_calls(body, true);
 
         ChatEncodeOptions copts = to_nemochonk_chat_opts(parse_anthropic_think_opts(body));
@@ -5463,15 +5414,15 @@ void NemoChonkHttpServer::run() {
             eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
                 copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
             eff_res = resolve_effort_for_request(
-                o_msgs, eff_tools, copts, anth_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
+                o_msgs, prompt_tools, copts, anth_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
             if (cc_info.has_any) {
                 std::vector<int> msg_ends;
                 int tools_end = 0;
-                prompt_ids = chat_.render_tokens_with_boundaries(o_msgs, eff_tools, copts, &msg_ends, &tools_end);
+                prompt_ids = chat_.render_tokens_with_boundaries(o_msgs, prompt_tools, copts, &msg_ends, &tools_end);
                 cache_break_offsets = resolve_cache_control_offsets(
                     cc_info, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
             } else {
-                prompt_ids = chat_.render_tokens(o_msgs, eff_tools, copts);
+                prompt_ids = chat_.render_tokens(o_msgs, prompt_tools, copts);
             }
             if (tc_spec.forces_tool()) {
                 forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
@@ -5553,6 +5504,8 @@ void NemoChonkHttpServer::run() {
         const bool tools_enabled = eff_tools.is_array() && !eff_tools.empty();
         const std::string forced_tool_name = (tc_spec.mode == ToolChoiceMode::Named) ? tc_spec.function_name : "";
         const std::string prefill_forced_prefix = (eff_res.effective_effort == "none") ? forced_prefix : std::string{};
+        params.prefill_forced_prefix = prefill_forced_prefix;
+        params.last_user_text = extract_last_user_message_text(o_msgs);
 
         LiveSessionMonitor::BeginTurnInfo lt;
         lt.req_id = rid;
@@ -5626,10 +5579,15 @@ void NemoChonkHttpServer::run() {
             std::string reasoning;
             std::string clean_content;
             nlohmann::json parsed_calls;
+            const bool clean_eos = (gres.finish_reason == "stop" &&
+                                    gres.matched_stop_sequence.empty() &&
+                                    !gres.tool_flood_stopped &&
+                                    gres.loop_stop_reason.empty() &&
+                                    !gres.console_aborted);
             parse_mistral5_non_stream(
                 full_raw, tools_enabled && !gres.console_aborted, allow_parallel, eff_tools,
                 "toolu_" + std::to_string(rid) + "_",
-                reasoning, clean_content, parsed_calls);
+                reasoning, clean_content, parsed_calls, clean_eos);
             if (gres.console_aborted) {
                 parsed_calls = nlohmann::json::array();
                 clean_content += "\n[Stopped from MegaSlot console]";
@@ -5653,26 +5611,9 @@ void NemoChonkHttpServer::run() {
             if (!clean_content.empty()) {
                 blocks.push_back({{"type", "text"}, {"text", clean_content}});
             }
-            const bool has_tools = parsed_calls.is_array() && !parsed_calls.empty();
-            if (has_tools) {
-                for (const auto& tc : parsed_calls) {
-                    nlohmann::json input_obj = nlohmann::json::object();
-                    if (tc.contains("function") && tc["function"].is_object() &&
-                        tc["function"].contains("arguments") && tc["function"]["arguments"].is_string()) {
-                        try {
-                            input_obj = nlohmann::json::parse(tc["function"]["arguments"].get<std::string>());
-                        } catch (...) {
-                            input_obj = nlohmann::json::object();
-                        }
-                    }
-                    blocks.push_back({
-                        {"type", "tool_use"},
-                        {"id", tc.value("id", "toolu_1")},
-                        {"name", tc.contains("function") ? tc["function"].value("name", "") : ""},
-                        {"input", std::move(input_obj)}
-                    });
-                }
-            }
+            const size_t emitted_tool_blocks =
+                append_anthropic_tool_use_blocks(parsed_calls, blocks);
+            const bool has_tools = (emitted_tool_blocks > 0);
             if (blocks.empty()) {
                 blocks.push_back({{"type", "text"}, {"text", ""}});
             }
@@ -5910,7 +5851,12 @@ void NemoChonkHttpServer::run() {
                             const std::string rem_stop = stop_win.flush();
                             if (!rem_stop.empty()) tc_parser.feed(rem_stop, emit_text, emit_tool);
                         }
-                        tc_parser.finish(emit_text, emit_tool);
+                        const bool clean_eos = (gres.finish_reason == "stop" &&
+                                                gres.matched_stop_sequence.empty() &&
+                                                !gres.tool_flood_stopped &&
+                                                gres.loop_stop_reason.empty() &&
+                                                !stop_cut);
+                        tc_parser.finish(emit_text, emit_tool, clean_eos);
                     }
                     close_open();
 

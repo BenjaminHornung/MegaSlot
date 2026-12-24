@@ -721,6 +721,15 @@ inline const std::vector<Spec>& registry() {
                         "P2-C: preempt /api/warm cleanly at 512-token chunk boundaries without losing progress (default 1)"),
         detail::mk_int("NEFON_PERSISTENT_MAX_NUDGES", "6", 0, 32,
                        "Maximum continuous persistent-reasoning verification nudges per turn (tool turns capped at 3; default 6)"),
+        detail::mk_bool("NEFON_PERSISTENT_CONTENT_ANTI_LOOP", "1",
+                        "Legacy alias for NEFON_CONTENT_LOOP_GUARD (default 1; honored when NEFON_CONTENT_LOOP_GUARD is unset)"),
+        // ---- W5-LoopFix: universal content loop guard & tool-call stream flood guard ----
+        detail::mk_bool("NEFON_CONTENT_LOOP_GUARD", "1",
+                        "Universal content-phase anti-loop guard across all effort tiers (none/low/high/max/persist; default 1)"),
+        detail::mk_int("NEFON_MAX_TOOL_CALLS_PER_TURN", "16", 1, 64,
+                       "Maximum completed [TOOL_CALLS] blocks allowed in a single generation turn (default 16, clamped [1, 64])"),
+        detail::mk_int("NEFON_MAX_IDENTICAL_TOOL_CALLS", "3", 2, 16,
+                       "Stop cleanly at the balanced close of the N-th identical [TOOL_CALLS] block in one turn (default 3, clamped [2, 16])"),
         // ---- W14-1 Fast-Apply file-buffer drafter opt-in ----
         detail::mk_bool("NEFON_FAST_APPLY_DRAFT", "0",
                         "W14-1: opt-in Fast-Apply file-buffer drafter + unified lossless multi-source speculative scheduler (default 0)"),

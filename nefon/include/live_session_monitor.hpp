@@ -152,6 +152,9 @@ public:
         double spec_accept_pct = 0.0;
         double clm_hit_pct = 0.0;
         std::string finish_reason;
+        std::string loop_guard_reason;
+        std::string loop_guard_detail;
+        bool loop_guard_alert = false;
         bool think_open = false;
         bool think_closed = false;
         bool is_linear_followup = false;
@@ -752,6 +755,15 @@ public:
             cb.loop_warn.status = "alert";
             cb.loop_warn.detail = "high text repetition detected";
         }
+        if (!t->loop_guard_reason.empty()) {
+            const bool want_alert = t->loop_guard_alert;
+            if (want_alert || cb.loop_warn.status != "alert") {
+                cb.loop_warn.status = want_alert ? "alert" : "warn";
+                cb.loop_warn.detail = t->loop_guard_detail.empty()
+                    ? ("guard=" + t->loop_guard_reason)
+                    : (t->loop_guard_reason + " (" + t->loop_guard_detail + ")");
+            }
+        }
 
         return cb;
     }
@@ -1295,6 +1307,28 @@ public:
         notify_update_locked();
     }
 
+    void record_loop_guard(uint64_t turn_seq,
+                           std::string_view reason,
+                           std::string_view detail = {},
+                           bool alert = true) {
+        const int64_t tnow = now_ms();
+        std::lock_guard<std::mutex> lk(mtx_);
+        TurnSnapshot* t = find_turn_locked(turn_seq);
+        if (t) {
+            // Never downgrade an existing alert to a warn on the same turn.
+            if (alert || !t->loop_guard_alert) {
+                t->loop_guard_reason = std::string(reason);
+                t->loop_guard_detail = std::string(detail);
+                t->loop_guard_alert = alert;
+            }
+        }
+        const std::string msg = detail.empty()
+            ? std::string(reason)
+            : (std::string(reason) + ": " + std::string(detail));
+        add_trace_locked(tnow, "LOOP", msg, alert ? "GUARD" : "WARN", alert ? "alert" : "warn");
+        notify_update_locked();
+    }
+
     void finish_turn(uint64_t turn_seq,
                      const std::string& finish_reason,
                      double prefill_ms,
@@ -1574,6 +1608,7 @@ private:
             {"spec_accept_pct", std::round(t.spec_accept_pct * 10.0) / 10.0},
             {"clm_hit_pct", std::round(t.clm_hit_pct * 10.0) / 10.0},
             {"finish_reason", t.finish_reason},
+            {"loop_guard_reason", t.loop_guard_reason},
             {"session_key", t.session_key},
             {"prefix_xray", t.has_xray ? t.xray.to_json() : nlohmann::json(nullptr)},
             {"prefix_xray_banner", t.has_xray ? format_xray_banner(t.xray) : std::string{}}

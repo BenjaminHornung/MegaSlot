@@ -4307,6 +4307,630 @@ void test_turbochip_v3_gate_and_registry_cpu() {
     }
 }
 
+// ============================================================================
+// W5-LoopFix: PR 1 (tool_choice="none" KV-cache parity + [ARGS] stop),
+//             PR 2 (ToolCallFloodGuard + truncation bug fixes),
+//             PR 3 (Universal content loop guard: exact <=512, heading-ordinal,
+//                   prompt echo warn/strict hard-stop, monitor & CLM safety)
+// ============================================================================
+void test_w5_loop_and_cache_guards_cpu() {
+    using namespace hf::nemochonk;
+    std::printf("\n=== W5-LoopFix (PR1 KV-Cache, PR2 ToolFlood/Trunc, PR3 Universal LoopGuard) ===\n");
+
+    // -------------------------------------------------------------------------
+    // PR 1: tool_choice == "none" preserves [AVAILABLE_TOOLS] & EffortLog keys
+    // -------------------------------------------------------------------------
+    {
+        TekkenTokenizer tok;
+        tok.load_from_json_string(make_synthetic_tekken_json());
+        Mistral5ChatEncoder chat(tok);
+
+        const nlohmann::json tools = nlohmann::json::array({
+            {
+                {"type", "function"},
+                {"function", {
+                    {"name", "web_search"},
+                    {"description", "Search the web"},
+                    {"parameters", {{"type", "object"}, {"properties", {{"query", {{"type", "string"}}}}}}}
+                }}
+            }
+        });
+        const nlohmann::json msgs = nlohmann::json::array({
+            {{"role", "system"}, {"content", "You are a concise analyst."}},
+            {{"role", "user"}, {"content", "hello world"}},
+            {{"role", "assistant"}, {"content", ""}, {"tool_calls", nlohmann::json::array({
+                {{"id", "call_1"}, {"type", "function"},
+                 {"function", {{"name", "web_search"}, {"arguments", "{\"query\":\"hello\"}"}}}}
+            })}},
+            {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "result hello"}}
+        });
+
+        const hf::ToolChoiceSpec tc_auto = hf::parse_tool_choice(nlohmann::json{{"tool_choice", "auto"}}, tools, false);
+        const hf::ToolChoiceSpec tc_none = hf::parse_tool_choice(nlohmann::json{{"tool_choice", "none"}}, tools, false);
+        check(tc_auto.mode == hf::ToolChoiceMode::Auto && tc_none.mode == hf::ToolChoiceMode::None,
+              "PR1: OpenAI tool_choice auto vs none parsed cleanly");
+
+        const nlohmann::json& pt_auto = prompt_tools_for_cache(tools);
+        const nlohmann::json& pt_none = prompt_tools_for_cache(tools);
+        const nlohmann::json eff_auto = active_tools_for_generation(tools, tc_auto);
+        const nlohmann::json eff_none = active_tools_for_generation(tools, tc_none);
+        check(!eff_auto.empty() && eff_none.empty(),
+              "PR1: active_tools_for_generation keeps tools for auto and empties for none");
+
+        ChatEncodeOptions copts;
+        copts.reasoning_effort = "max";
+        const auto ids_auto = chat.render_tokens(msgs, pt_auto, copts);
+        const auto ids_none = chat.render_tokens(msgs, pt_none, copts);
+        std::vector<int> me_a, me_n;
+        int te_a = 0, te_n = 0;
+        const auto ids_auto_b = chat.render_tokens_with_boundaries(msgs, pt_auto, copts, &me_a, &te_a);
+        const auto ids_none_b = chat.render_tokens_with_boundaries(msgs, pt_none, copts, &me_n, &te_n);
+        check(ids_auto == ids_none && ids_auto_b == ids_none_b && te_a == te_n && te_a > 0,
+              "PR1: OpenAI seq=34->35 tool_choice=none keeps 100% bit-identical prompt_ids & [AVAILABLE_TOOLS]");
+
+        // EffortLog user-key parity (tools hashed inside compute_effort_user_keys!)
+        const auto keys_auto = hf::nemochonk::compute_effort_user_keys(msgs, pt_auto);
+        const auto keys_none = hf::nemochonk::compute_effort_user_keys(msgs, pt_none);
+        check(keys_auto == keys_none && !keys_auto.empty(),
+              "PR1: compute_effort_user_keys bit-identical between tool_choice=auto and tool_choice=none");
+
+        // Anthropic /v1/messages & /v1/messages/count_tokens parity
+        const nlohmann::json anth_body_auto = {
+            {"system", "You are a concise analyst."},
+            {"tools", nlohmann::json::array({
+                {{"name", "web_search"}, {"description", "Search"}, {"input_schema", {{"type", "object"}}}}
+            })},
+            {"tool_choice", {{"type", "auto"}}},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "hello world"}}})}
+        };
+        nlohmann::json anth_body_none = anth_body_auto;
+        anth_body_none["tool_choice"] = {{"type", "none"}};
+        nlohmann::json om_a, ot_a, om_n, ot_n;
+        hf::convert_anthropic_to_openai(anth_body_auto, om_a, ot_a);
+        hf::convert_anthropic_to_openai(anth_body_none, om_n, ot_n);
+        const hf::ToolChoiceSpec atc_none = hf::parse_tool_choice(anth_body_none, ot_n, true);
+        check(atc_none.mode == hf::ToolChoiceMode::None &&
+                  active_tools_for_generation(ot_n, atc_none).empty() &&
+                  chat.render_tokens(om_a, prompt_tools_for_cache(ot_a), copts) ==
+                      chat.render_tokens(om_n, prompt_tools_for_cache(ot_n), copts),
+              "PR1: Anthropic tool_choice={type:none} keeps 100% bit-identical prompt_ids while eff_tools is empty");
+
+        // Opus P1: [ARGS] post-think stop on no-tool turns (NEVER inside [THINK] or on tool turns)
+        const int64_t args_id = tok.args_id();
+        check(args_id == 32, "PR1: synthetic Tekken args_id == 32");
+        check(should_stop_on_args_token(/*has_tools=*/false, /*in_think=*/false, args_id, args_id),
+              "PR1: [ARGS] stops cleanly in post-think content phase when !has_tools");
+        check(!should_stop_on_args_token(/*has_tools=*/false, /*in_think=*/true, args_id, args_id),
+              "PR1: [ARGS] NEVER stops inside [THINK] even when !has_tools");
+        check(!should_stop_on_args_token(/*has_tools=*/true, /*in_think=*/false, args_id, args_id),
+              "PR1: [ARGS] NEVER stops when has_tools == true");
+        check(!should_stop_on_args_token(/*has_tools=*/false, /*in_think=*/false, 50, args_id),
+              "PR1: ordinary tokens do not trigger [ARGS] stop");
+
+        // [TOOL_CALLS] hard ban in host sampler + grammar fallback + GPU bias list
+        constexpr int V = 1300;
+        const int32_t kTcId = static_cast<int32_t>(tok.tool_calls_id());
+        const int32_t kBest = 260;
+        const int32_t kEos = static_cast<int32_t>(tok.eos_token_id());
+        std::vector<float> logits(V, 0.0f);
+        logits[kTcId] = 120.0f;
+        logits[kBest] = 40.0f;
+        NemoChonkGenParams gp;
+        gp.temperature = 0.0f;
+        gp.logit_bias[kTcId] = 1e6f;
+        gp.repetition_penalty = 1.5f;
+        uint64_t rng = 42;
+        std::vector<int64_t> hist = {kTcId};
+        const int32_t picked = sample_logits_host(logits.data(), V, gp, hist, rng, kTcId, -1, nullptr, true, kEos);
+        check(picked == kBest, "PR1: banned [TOOL_CALLS] skipped in sample_logits_host even with +1e6 client bias");
+        std::vector<uint32_t> only_tc((V + 31) / 32, 0u);
+        only_tc[static_cast<size_t>(kTcId >> 5)] = 1u << (kTcId & 31);
+        check(sample_logits_host(logits.data(), V, gp, hist, rng, kTcId, -1, only_tc.data(), true, kEos) == kEos,
+              "PR1: grammar allowing only banned [TOOL_CALLS] falls back to EOS");
+        std::vector<int32_t> bids;
+        std::vector<float> bvals;
+        build_base_logit_bias(gp.logit_bias, V, kTcId, -1, bids, bvals);
+        check(bids.size() == 1 && bids[0] == kTcId && bvals[0] == -1e30f,
+              "PR1: build_base_logit_bias strips client bias on banned [TOOL_CALLS] and sets -1e30f hard ban");
+    }
+
+    // -------------------------------------------------------------------------
+    // PR 2: ToolCallFloodGuard + Truncation Bug Fixes (non-stream, SSE, Anthropic)
+    // -------------------------------------------------------------------------
+    {
+        // (a) seq=23: 180x identical web_search (with JSON key-order & whitespace variance) stops at 3rd
+        ToolCallFloodGuard g;
+        g.configure(16, 3, true);
+        ToolCallFloodGuard::StopReason sr = ToolCallFloodGuard::StopReason::None;
+        int fed = 0;
+        const std::string calls[3] = {
+            "[TOOL_CALLS]web_search[ARGS]{\"a\":1,\"query\":\"nemochonk\"}",
+            "[TOOL_CALLS]web_search[ARGS]{\"query\": \"nemochonk\", \"a\": 1}",
+            "[TOOL_CALLS]web_search[ARGS]{\"a\":1,\"query\":\"nemochonk\"}",
+        };
+        for (int i = 0; i < 180 && sr == ToolCallFloodGuard::StopReason::None; ++i) {
+            const std::string& blk = calls[i % 3];
+            // Feed char-by-char to exercise streaming boundary handling
+            for (char ch : blk) {
+                sr = g.observe(std::string_view(&ch, 1));
+                if (sr != ToolCallFloodGuard::StopReason::None) break;
+            }
+            ++fed;
+        }
+        check(sr == ToolCallFloodGuard::StopReason::Identical &&
+                  g.total_calls == 3 && fed == 3 &&
+                  std::strcmp(ToolCallFloodGuard::reason_name(sr), "tool_flood:identical") == 0,
+              "PR2: seq=23 180x identical web_search (sorted-key canonical) stops at balanced close of 3rd call");
+
+        // (b) 20 distinct calls capped cleanly at 16
+        ToolCallFloodGuard gcap;
+        gcap.configure(16, 3, true);
+        ToolCallFloodGuard::StopReason sr_cap = ToolCallFloodGuard::StopReason::None;
+        for (int i = 0; i < 20 && sr_cap == ToolCallFloodGuard::StopReason::None; ++i) {
+            sr_cap = gcap.observe("[TOOL_CALLS]read_file[ARGS]{\"idx\":" + std::to_string(i) + "}");
+        }
+        check(sr_cap == ToolCallFloodGuard::StopReason::Cap &&
+                  gcap.total_calls == 16 &&
+                  std::strcmp(ToolCallFloodGuard::reason_name(sr_cap), "tool_flood:cap") == 0,
+              "PR2: distinct tool calls stop cleanly at balanced close of 16th call");
+
+        // (c) parallel_tool_calls == false stops at balanced close of 1st call
+        ToolCallFloodGuard gnp;
+        gnp.configure(16, 3, false);
+        const auto sr_np = gnp.observe("[TOOL_CALLS]web_search[ARGS]{\"q\":\"one\"}");
+        check(sr_np == ToolCallFloodGuard::StopReason::NonParallel &&
+                  gnp.total_calls == 1 &&
+                  std::strcmp(ToolCallFloodGuard::reason_name(sr_np), "tool_flood:nonparallel") == 0,
+              "PR2: parallel_tool_calls=false stops cleanly at balanced close of 1st call");
+
+        // (d) Empty-arg call ("[TOOL_CALLS]ping" without [ARGS]) counted when next [TOOL_CALLS] arrives
+        ToolCallFloodGuard gempty;
+        gempty.configure(16, 3, true);
+        check(gempty.observe("[TOOL_CALLS]ping") == ToolCallFloodGuard::StopReason::None && gempty.total_calls == 0,
+              "PR2: bare [TOOL_CALLS]ping waits until next [TOOL_CALLS]");
+        check(gempty.observe("[TOOL_CALLS]ping") == ToolCallFloodGuard::StopReason::None && gempty.total_calls == 1,
+              "PR2: 2nd [TOOL_CALLS] counts 1st bare ping");
+        check(gempty.observe("[TOOL_CALLS]ping") == ToolCallFloodGuard::StopReason::None && gempty.total_calls == 2,
+              "PR2: 3rd [TOOL_CALLS] counts 2nd bare ping");
+        check(gempty.observe("[TOOL_CALLS]ping") == ToolCallFloodGuard::StopReason::Identical && gempty.total_calls == 3,
+              "PR2: 4th [TOOL_CALLS] counts 3rd identical bare ping and stops");
+
+        // (e) Forced prefix seeding at effort=none counts call #1
+        ToolCallFloodGuard gseed;
+        gseed.configure(16, 2, true);
+        gseed.seed_prefix("[TOOL_CALLS]web_search[ARGS]");
+        check(gseed.observe("{\"q\":\"x\"}") == ToolCallFloodGuard::StopReason::None && gseed.total_calls == 1,
+              "PR2: seeded forced prefix counts call #1 upon balanced '}'");
+        check(gseed.observe("[TOOL_CALLS]web_search[ARGS]{\"q\":\"x\"}") == ToolCallFloodGuard::StopReason::Identical,
+              "PR2: identical call #2 after seeded forced prefix triggers Identical stop");
+
+        // (f) Truncation fixes — Non-stream parse_response
+        {
+            std::string r, c;
+            nlohmann::json calls_j;
+            // Cut right after [ARGS] (no </s>) -> drop tail cleanly, keep valid first call, NO bogus {}
+            Mistral5StreamParser::parse_response(
+                "Intro\n[TOOL_CALLS]web_search[ARGS]{\"q\":\"ok\"}[TOOL_CALLS]bad[ARGS]",
+                r, c, calls_j, "call_");
+            check(calls_j.size() == 1 && calls_j[0]["function"]["name"] == "web_search" &&
+                      c == "Intro" && c.find("[TOOL_CALLS]") == std::string::npos,
+                  "PR2: non-stream drops truncated tail right after [ARGS] (no bogus {}, no raw leak)");
+
+            // Cut mid-JSON -> drop tail cleanly, NO raw [TOOL_CALLS]...[ARGS] leaked into content
+            Mistral5StreamParser::parse_response(
+                "Preface\n[TOOL_CALLS]web_search[ARGS]{\"q\":\"unterminated",
+                r, c, calls_j, "call_");
+            check(calls_j.empty() && c == "Preface" && c.find("[TOOL_CALLS]") == std::string::npos,
+                  "PR2: non-stream drops mid-JSON truncated tool call with zero raw leak");
+
+            // Cut before [ARGS] -> drop tail cleanly
+            Mistral5StreamParser::parse_response(
+                "Preface\n[TOOL_CALLS]web_sea",
+                r, c, calls_j, "call_");
+            check(calls_j.empty() && c == "Preface" && c.find("[TOOL_CALLS]") == std::string::npos,
+                  "PR2: non-stream drops truncated [TOOL_CALLS] before [ARGS] with zero raw leak");
+
+            // Explicit EOS zero-arg call still valid
+            Mistral5StreamParser::parse_response("[TOOL_CALLS]ping[ARGS]</s>", r, c, calls_j, "call_");
+            check(calls_j.size() == 1 && calls_j[0]["function"]["name"] == "ping" &&
+                      calls_j[0]["function"]["arguments"] == "{}",
+                  "PR2: explicit EOS [TOOL_CALLS]ping[ARGS]</s> still parses as valid zero-arg call");
+
+            // Bare empty-arg call followed by another [TOOL_CALLS] parses both
+            Mistral5StreamParser::parse_response(
+                "[TOOL_CALLS]ping[TOOL_CALLS]web_search[ARGS]{\"q\":\"x\"}",
+                r, c, calls_j, "call_");
+            check(calls_j.size() == 2 && calls_j[0]["function"]["name"] == "ping" &&
+                      calls_j[1]["function"]["name"] == "web_search",
+                  "PR2: bare [TOOL_CALLS]ping followed by next [TOOL_CALLS] parses both cleanly");
+        }
+
+        // (g) Truncation fixes — Streaming Mistral5ToolCallStreamParser
+        {
+            const nlohmann::json dummy_tools = nlohmann::json::array({{{"type", "function"}}});
+            // Cut right after [ARGS] with clean_eos=false
+            Mistral5ToolCallStreamParser sp1(dummy_tools, "call_", true, 0);
+            std::string streamed_c1;
+            std::vector<nlohmann::json> streamed_t1;
+            auto on_c1 = [&](const std::string& s) { streamed_c1 += s; };
+            auto on_t1 = [&](const nlohmann::json& j) { streamed_t1.push_back(j); };
+            sp1.feed("Hi [TOOL_CALLS]web_search[ARGS]{\"q\":\"a\"}[TOOL_CALLS]cut[ARGS]", on_c1, on_t1);
+            sp1.finish(on_c1, on_t1, /*clean_eos=*/false);
+            check(streamed_t1.size() == 1 && streamed_t1[0]["function"]["name"] == "web_search" &&
+                      streamed_c1 == "Hi " && streamed_c1.find("[TOOL_CALLS]") == std::string::npos,
+                  "PR2: streaming parser drops tail cut right after [ARGS] on non-EOS finish");
+
+            // Cut mid-JSON with clean_eos=false
+            Mistral5ToolCallStreamParser sp2(dummy_tools, "call_", true, 0);
+            std::string streamed_c2;
+            std::vector<nlohmann::json> streamed_t2;
+            auto on_c2 = [&](const std::string& s) { streamed_c2 += s; };
+            auto on_t2 = [&](const nlohmann::json& j) { streamed_t2.push_back(j); };
+            sp2.feed("Hi [TOOL_CALLS]web_search[ARGS]{\"q\":\"cut", on_c2, on_t2);
+            sp2.finish(on_c2, on_t2, /*clean_eos=*/false);
+            check(streamed_t2.empty() && streamed_c2 == "Hi " &&
+                      streamed_c2.find("[TOOL_CALLS]") == std::string::npos,
+                  "PR2: streaming parser drops mid-JSON truncated tail without leaking raw text");
+
+            // Clean EOS zero-arg call still works
+            Mistral5ToolCallStreamParser sp3(dummy_tools, "call_", true, 0);
+            std::string streamed_c3;
+            std::vector<nlohmann::json> streamed_t3;
+            auto on_c3 = [&](const std::string& s) { streamed_c3 += s; };
+            auto on_t3 = [&](const nlohmann::json& j) { streamed_t3.push_back(j); };
+            sp3.feed("[TOOL_CALLS]ping[ARGS]", on_c3, on_t3);
+            sp3.finish(on_c3, on_t3, /*clean_eos=*/true);
+            check(streamed_t3.size() == 1 && streamed_t3[0]["function"]["name"] == "ping" &&
+                      streamed_t3[0]["function"]["arguments"] == "{}",
+                  "PR2: streaming parser still flushes zero-arg call on clean_eos=true");
+        }
+
+        // (h) Truncation fix — Anthropic non-stream never fabricates {} for unparseable args
+        {
+            const nlohmann::json mixed_calls = nlohmann::json::array({
+                {{"id", "toolu_1"}, {"function", {{"name", "ok_fn"}, {"arguments", "{\"k\":1}"}}}},
+                {{"id", "toolu_2"}, {"function", {{"name", "bad_json"}, {"arguments", "{\"k\":"}}}},
+                {{"id", "toolu_3"}, {"function", {{"name", "non_obj"}, {"arguments", "[1,2,3]"}}}},
+            });
+            nlohmann::json blocks = nlohmann::json::array();
+            const size_t n_ok = append_anthropic_tool_use_blocks(mixed_calls, blocks);
+            check(n_ok == 1 && blocks.size() == 1 && blocks[0]["name"] == "ok_fn" &&
+                      blocks[0]["input"]["k"] == 1,
+                  "PR2: Anthropic non-stream drops unparseable/non-object tool args instead of fabricating {}");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // PR 3: Universal Content Loop Guard (Prongs 1, 2, 3 + Safety Gates + Monitor + CLM)
+    // -------------------------------------------------------------------------
+    {
+        // (a) Settings registry + env flag resolution (NEFON_* and MEGASLOT_*)
+        const auto rep_n = hf::settings::validate({
+            "NEFON_CONTENT_LOOP_GUARD=1",
+            "NEFON_PERSISTENT_CONTENT_ANTI_LOOP=1",
+            "NEFON_MAX_TOOL_CALLS_PER_TURN=16",
+            "NEFON_MAX_IDENTICAL_TOOL_CALLS=3",
+        });
+        check(rep_n.ok() && rep_n.warnings.empty() && rep_n.unknown.empty(),
+              "PR3: all W5-LoopFix NEFON_* env flags registered with 0 errors/warnings/unknown");
+        const auto rep_m = hf::settings::validate({
+            "MEGASLOT_CONTENT_LOOP_GUARD=1",
+            "MEGASLOT_MAX_TOOL_CALLS_PER_TURN=24",
+            "MEGASLOT_MAX_IDENTICAL_TOOL_CALLS=4",
+        });
+        check(rep_m.ok() && rep_m.warnings.empty() && rep_m.unknown.empty(),
+              "PR3: all W5-LoopFix MEGASLOT_* env flags validate with 0 errors/warnings/unknown");
+
+        hf::env::unset("NEFON_CONTENT_LOOP_GUARD");
+        hf::env::unset("NEFON_PERSISTENT_CONTENT_ANTI_LOOP");
+        check(resolve_content_loop_guard_from_env(), "PR3: NEFON_CONTENT_LOOP_GUARD defaults to ON");
+        hf::env::set("NEFON_PERSISTENT_CONTENT_ANTI_LOOP", "0");
+        check(!resolve_content_loop_guard_from_env(), "PR3: legacy NEFON_PERSISTENT_CONTENT_ANTI_LOOP=0 disables when new flag unset");
+        hf::env::set("NEFON_CONTENT_LOOP_GUARD", "1");
+        check(resolve_content_loop_guard_from_env(), "PR3: explicit NEFON_CONTENT_LOOP_GUARD=1 overrides legacy 0");
+        hf::env::set("NEFON_CONTENT_LOOP_GUARD", "0");
+        check(!resolve_content_loop_guard_from_env(), "PR3: NEFON_CONTENT_LOOP_GUARD=0 disables universally");
+        hf::env::unset("NEFON_CONTENT_LOOP_GUARD");
+        hf::env::unset("NEFON_PERSISTENT_CONTENT_ANTI_LOOP");
+
+        hf::env::set("NEFON_MAX_TOOL_CALLS_PER_TURN", "999");
+        check(resolve_max_tool_calls_per_turn_from_env() == 64, "PR2: NEFON_MAX_TOOL_CALLS_PER_TURN clamps high to 64");
+        hf::env::set("NEFON_MAX_TOOL_CALLS_PER_TURN", "0");
+        check(resolve_max_tool_calls_per_turn_from_env() == 1, "PR2: NEFON_MAX_TOOL_CALLS_PER_TURN clamps low to 1");
+        hf::env::unset("NEFON_MAX_TOOL_CALLS_PER_TURN");
+        check(resolve_max_tool_calls_per_turn_from_env() == 16, "PR2: NEFON_MAX_TOOL_CALLS_PER_TURN defaults to 16");
+
+        hf::env::set("NEFON_MAX_IDENTICAL_TOOL_CALLS", "1");
+        check(resolve_max_identical_tool_calls_from_env() == 2, "PR2: NEFON_MAX_IDENTICAL_TOOL_CALLS clamps low to 2");
+        hf::env::set("NEFON_MAX_IDENTICAL_TOOL_CALLS", "99");
+        check(resolve_max_identical_tool_calls_from_env() == 16, "PR2: NEFON_MAX_IDENTICAL_TOOL_CALLS clamps high to 16");
+        hf::env::unset("NEFON_MAX_IDENTICAL_TOOL_CALLS");
+        check(resolve_max_identical_tool_calls_from_env() == 3, "PR2: NEFON_MAX_IDENTICAL_TOOL_CALLS defaults to 3");
+
+        // (b) Safety gates: no-tool turn MUST NOT latch on literal [ARGS]/<invoke; due_for_check deduplicates
+        {
+            PersistentContentLoopGuard g;
+            g.allow_tool_call_latch = false;
+            g.observe(100, "Explain [ARGS] and <invoke name=\"x\"> in prose.");
+            check(!g.tool_call_active, "PR3: no-tool turn ignores literal [ARGS]/<invoke (no latch)");
+            for (int i = 0; i < 63; ++i) g.observe(200 + i, "word ");
+            check(g.tokens_seen == 64 && g.due_for_check(), "PR3: due_for_check true at 64");
+            g.mark_checked();
+            check(!g.due_for_check(), "PR3: due_for_check stays false while tokens_seen stands still");
+        }
+
+        // (c) Prong 1: Exact repeats up to period 512 (window 2048) MUST stop
+        for (int period : {320, 512}) {
+            PersistentContentLoopGuard g;
+            g.allow_tool_call_latch = false;
+            bool stopped = false;
+            for (int i = 0; i < 4600 && !stopped; ++i) {
+                const int k = i % period;
+                g.observe(12000 + k, std::string("term") + static_cast<char>('a' + (k % 26)) + " ");
+                if (g.due_for_check()) {
+                    g.mark_checked();
+                    if (g.check("")) stopped = true;
+                }
+            }
+            check(stopped && g.last_trigger == ContentLoopTrigger::Exact,
+                  period == 320
+                      ? "PR3 Prong 1: exact period-320 NL loop stops via window-2048 union coverage"
+                      : "PR3 Prong 1: exact period-512 NL loop stops via window-2048 union coverage");
+        }
+
+        // (d) Prong 2: seq=35 #### 14..133 ZUSATZ-EMPFEHLUNG (~320-tok period, non-persistent) MUST stop
+        //     Including across digit-width boundaries 9->10 and 99->100 and with constant body numbers!
+        auto run_heading_loop = [](int start_ord, int body_tokens, bool split_digits,
+                                   bool in_fence, bool as_table, bool extra_varying_num,
+                                   bool atx_heading, bool unique_bodies) -> bool {
+            PersistentContentLoopGuard g;
+            g.allow_tool_call_latch = false;
+            int64_t uid = 900000;
+            if (in_fence) {
+                g.observe(500, "```markdown\n");
+            }
+            for (int cyc = 0; cyc < 8; ++cyc) {
+                const int ord = start_ord + cyc;
+                if (as_table) {
+                    g.observe(600, "| ");
+                } else if (atx_heading) {
+                    g.observe(601, "#### ");
+                } else {
+                    g.observe(602, "Item ");
+                }
+                const std::string ord_s = std::to_string(ord);
+                if (split_digits) {
+                    for (char d : ord_s) {
+                        g.observe(700 + (d - '0'), std::string(1, d));
+                    }
+                } else {
+                    g.observe(7000 + ord, ord_s);
+                }
+                g.observe(603, " ZUSATZ-EMPFEHLUNG\n");
+                // Constant body number inside every cycle (must still trigger!)
+                g.observe(604, "Prioritaet ");
+                g.observe(605, "3");
+                g.observe(606, " Prozent ");
+                if (extra_varying_num) {
+                    g.observe(8000 + cyc, std::to_string(100 + cyc * 7));
+                    g.observe(607, " ");
+                }
+                for (int t = 0; t < body_tokens; ++t) {
+                    const int64_t tid = unique_bodies ? (uid++) : (20000 + t);
+                    g.observe(tid, std::string("analyse") + static_cast<char>('a' + (t % 26)) + " ");
+                    if (g.due_for_check()) {
+                        g.mark_checked();
+                        if (g.check("")) return true;
+                    }
+                }
+                g.observe(608, "\n");
+                if (g.due_for_check()) {
+                    g.mark_checked();
+                    if (g.check("")) return true;
+                }
+            }
+            return g.check("");
+        };
+
+        check(run_heading_loop(/*start_ord=*/14, /*body_tokens=*/310, /*split_digits=*/false,
+                               false, false, false, true, false),
+              "PR3 Prong 2: seq=35 #### 14..21 ZUSATZ-EMPFEHLUNG (~320-tok period) MUST stop");
+        check(run_heading_loop(/*start_ord=*/8, /*body_tokens=*/80, /*split_digits=*/true,
+                               false, false, false, true, false),
+              "PR3 Prong 2: survives 9->10 digit-width & multi-token digit transition");
+        check(run_heading_loop(/*start_ord=*/98, /*body_tokens=*/80, /*split_digits=*/true,
+                               false, false, false, true, false),
+              "PR3 Prong 2: survives 99->100 digit-width & multi-token digit transition");
+
+        // Must-pass negative controls for Prong 2
+        check(!run_heading_loop(14, 80, false, /*in_fence=*/true, false, false, true, false),
+              "PR3 Prong 2 NEG: heading loop inside fenced code block MUST NOT stop");
+        check(!run_heading_loop(14, 80, false, false, /*as_table=*/true, false, false, false),
+              "PR3 Prong 2 NEG: numbered Markdown table rows MUST NOT stop");
+        check(!run_heading_loop(14, 80, false, false, false, /*extra_varying_num=*/true, true, false),
+              "PR3 Prong 2 NEG: headings with >1 varying numeric run per cycle MUST NOT stop");
+        check(!run_heading_loop(14, 80, false, false, false, false, /*atx_heading=*/false, false),
+              "PR3 Prong 2 NEG: non-heading numbered lines (logs/lists) MUST NOT stop");
+        check(!run_heading_loop(14, 80, false, false, false, false, true, /*unique_bodies=*/true),
+              "PR3 Prong 2 NEG: normal multi-section Markdown essay with distinct bodies MUST NOT stop");
+        check(!run_heading_loop(14, /*body_tokens=*/20, false, false, false, false, true, false),
+              "PR3 Prong 2 NEG: short heading cycle (<48 non-digit tokens) MUST NOT stop");
+
+        // Numbered SQL / JSON negative controls against full guard (Prongs 1+2+3)
+        {
+            PersistentContentLoopGuard g_sql;
+            g_sql.allow_tool_call_latch = false;
+            bool stopped_sql = false;
+            for (int r = 1; r <= 80 && !stopped_sql; ++r) {
+                g_sql.observe(30001, "INSERT INTO items VALUES (");
+                g_sql.observe(40000 + r, std::to_string(r));
+                g_sql.observe(30002, ", 'alpha beta gamma delta epsilon zeta eta theta');\n");
+                if (g_sql.due_for_check()) {
+                    g_sql.mark_checked();
+                    if (g_sql.check("")) stopped_sql = true;
+                }
+            }
+            check(!stopped_sql, "PR3 NEG: numbered SQL INSERT sequence MUST NOT stop");
+
+            PersistentContentLoopGuard g_json;
+            g_json.allow_tool_call_latch = false;
+            bool stopped_json = false;
+            for (int r = 1; r <= 80 && !stopped_json; ++r) {
+                g_json.observe(31001, "{\"id\": ");
+                g_json.observe(50000 + r, std::to_string(r));
+                g_json.observe(31002, ", \"status\": \"ok\", \"label\": \"record\"}\n");
+                if (g_json.due_for_check()) {
+                    g_json.mark_checked();
+                    if (g_json.check("")) stopped_json = true;
+                }
+            }
+            check(!stopped_json, "PR3 NEG: numbered JSON array sequence MUST NOT stop");
+        }
+
+        // (e) Prong 3: Prompt Echo — telemetry-only warn at 256, strict hard-stop on (a)/(b)/(c)
+        {
+            // Build a synthetic prompt: [0..299] system, boundary at 300, [301..1799] last user (1499 toks)
+            std::vector<int64_t> prompt(1800);
+            for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 100000 + static_cast<int64_t>(i);
+            const std::vector<size_t> bounds = {0, 299, 300, 1799};
+
+            // (e1) 300-token verbatim quote inside last user message -> WARN ONLY, NO hard stop!
+            {
+                PersistentContentLoopGuard g;
+                g.allow_tool_call_latch = false;
+                g.seed_prompt_echo(prompt.data(), prompt.size(), bounds, 301, 1799,
+                                   "Summarize the findings below.");
+                for (int i = 0; i < 40; ++i) g.observe(200000 + i, "intro ");
+                for (int i = 0; i < 300; ++i) g.observe(prompt[500 + static_cast<size_t>(i)], "tok ");
+                check(g.prompt_echo_warn() && !g.prompt_echo_hard_stop() && !g.check(""),
+                      "PR3 Prong 3: 300-tok single quote sets telemetry prompt_echo_warn ONLY (no hard stop)");
+            }
+
+            // (e2) 2K-token file rewrite with copy intent -> MUST PASS without hard stop!
+            {
+                std::vector<int64_t> big_prompt(2400);
+                for (size_t i = 0; i < big_prompt.size(); ++i) big_prompt[i] = 150000 + static_cast<int64_t>(i);
+                PersistentContentLoopGuard g;
+                g.allow_tool_call_latch = false;
+                g.seed_prompt_echo(big_prompt.data(), big_prompt.size(), {0, 199, 200, 2399},
+                                   201, 2399, "Please rewrite this C++ file cleanly:");
+                for (size_t i = 201; i < 2399; ++i) g.observe(big_prompt[i], "code ");
+                check(g.prompt_echo_warn() && !g.prompt_echo_hard_stop() && !g.check(""),
+                      "PR3 Prong 3 NEG: 2K-token file rewrite with copy intent MUST PASS");
+            }
+
+            // (e3) 2K-token file output inside fenced code block (even without copy-intent words) -> MUST PASS!
+            {
+                std::vector<int64_t> big_prompt(2400);
+                for (size_t i = 0; i < big_prompt.size(); ++i) big_prompt[i] = 160000 + static_cast<int64_t>(i);
+                PersistentContentLoopGuard g;
+                g.allow_tool_call_latch = false;
+                g.seed_prompt_echo(big_prompt.data(), big_prompt.size(), {0, 199, 200, 2399},
+                                   201, 2399, "Inspect the module below and apply the patch.");
+                g.observe(300000, "```cpp\n");
+                for (size_t i = 201; i < 2399; ++i) g.observe(big_prompt[i], "code ");
+                check(g.prompt_echo_warn() && !g.prompt_echo_hard_stop() && !g.check(""),
+                      "PR3 Prong 3 NEG: 2K-token verbatim output inside fenced code block MUST PASS");
+            }
+
+            // (e4) Condition (a): 256-token copy crossing role/message boundary -> MUST hard stop!
+            {
+                PersistentContentLoopGuard g;
+                g.allow_tool_call_latch = false;
+                g.seed_prompt_echo(prompt.data(), prompt.size(), bounds, 301, 1799,
+                                   "Answer the question.");
+                for (int i = 0; i < 270; ++i) g.observe(prompt[200 + static_cast<size_t>(i)], "tok ");
+                check(g.prompt_echo_hard_stop() && g.check("") &&
+                          g.last_trigger == ContentLoopTrigger::PromptEcho,
+                      "PR3 Prong 3(a): 256-tok copy crossing role/message boundary hard-stops");
+            }
+
+            // (e5) Condition (b): same >=256-token span copied a SECOND time -> MUST hard stop!
+            {
+                PersistentContentLoopGuard g;
+                g.allow_tool_call_latch = false;
+                g.seed_prompt_echo(prompt.data(), prompt.size(), bounds, 301, 1799,
+                                   "Answer the question.");
+                for (int i = 0; i < 280; ++i) g.observe(prompt[500 + static_cast<size_t>(i)], "tok ");
+                check(g.prompt_echo_warn() && !g.prompt_echo_hard_stop(),
+                      "PR3 Prong 3(b): 1st copy of 280-tok span only warns");
+                for (int i = 0; i < 12; ++i) g.observe(250000 + i, "gap ");
+                for (int i = 0; i < 270; ++i) g.observe(prompt[500 + static_cast<size_t>(i)], "tok ");
+                check(g.prompt_echo_hard_stop() && g.check("") &&
+                          g.last_trigger == ContentLoopTrigger::PromptEcho,
+                      "PR3 Prong 3(b): 2nd copy of same >=256-tok span hard-stops");
+            }
+
+            // (e6) Condition (c) (seq=22): full verbatim echo of 1200-tok last user message from start -> hard stop!
+            {
+                PersistentContentLoopGuard g;
+                g.allow_tool_call_latch = false;
+                g.seed_prompt_echo(prompt.data(), prompt.size(), bounds, 301, 1501,
+                                   "Analyze the market report and summarize risks.");
+                // 90% of 1200 = 1080 tokens (>= 1024)
+                for (int i = 0; i < 1070; ++i) g.observe(prompt[301 + static_cast<size_t>(i)], "tok ");
+                check(g.prompt_echo_warn() && !g.prompt_echo_hard_stop(),
+                      "PR3 Prong 3(c): below 90% threshold (1070/1200) does not hard-stop yet");
+                for (int i = 1070; i < 1090; ++i) g.observe(prompt[301 + static_cast<size_t>(i)], "tok ");
+                check(g.prompt_echo_hard_stop() && g.check("") &&
+                          g.last_trigger == ContentLoopTrigger::PromptEcho,
+                      "PR3 Prong 3(c): seq=22 full verbatim echo of last user message hard-stops at >=max(1024,90%)");
+            }
+
+            // Copy-intent cues (EN + DE, word-boundary safety on "prefix")
+            check(user_prompt_has_copy_intent("Bitte gib den Text exakt wieder.") &&
+                      user_prompt_has_copy_intent("Übersetze diesen Abschnitt") &&
+                      user_prompt_has_copy_intent("Bitte korrigiere diese Datei") &&
+                      user_prompt_has_copy_intent("Please fix this function") &&
+                      !user_prompt_has_copy_intent("Analyze the prefix cache hit ratio and suffix draft."),
+                  "PR3 Prong 3: EN/DE copy-intent detector matches intent cues without false-matching 'prefix'");
+        }
+
+        // (f) LiveSessionMonitor loop_warn wiring & preservation across finish_turn
+        {
+            hf::LiveSessionMonitor mon;
+            hf::LiveSessionMonitor::BeginTurnInfo bi;
+            bi.req_id = 1;
+            bi.client = "studio";
+            bi.endpoint = "/v1/chat/completions";
+            bi.model = "nemochonk";
+            bi.effort = "max";
+            bi.prompt_tokens = 18000;
+            const uint64_t seq = mon.begin_turn(bi);
+            mon.record_loop_guard(seq, "prompt_echo_warn", ">=256 contiguous prompt tokens", /*alert=*/false);
+            check(mon.to_json(0, 18500)["circuit_breakers"]["loop_warn"]["status"] == "warn",
+                  "PR3 Monitor: telemetry prompt_echo_warn sets loop_warn status=warn");
+            mon.record_loop_guard(seq, "content_loop:heading_ordinal", {}, /*alert=*/true);
+            mon.finish_turn(seq, "length", 100.0, 2000.0, 1920, 400, 0, 0);
+            const auto j = mon.to_json(0, 19920);
+            check(j["circuit_breakers"]["loop_warn"]["status"] == "alert" &&
+                      j["current"]["loop_guard_reason"] == "content_loop:heading_ordinal",
+                  "PR3 Monitor: loop guard alert preserved across finish_turn and exposed on turn snapshot");
+        }
+
+        // (g) CLM learning gate: skip on loop/flood stops, NEVER on normal finish_reason == "length"
+        {
+            NemoChonkGenResult normal_len;
+            normal_len.finish_reason = "length";
+            check(!should_skip_clm_learning_for_result(normal_len),
+                  "PR3 CLM: normal finish_reason=length MUST still learn");
+
+            NemoChonkGenResult loop_res;
+            loop_res.finish_reason = "length";
+            loop_res.loop_stop_reason = "content_loop:heading_ordinal";
+            check(should_skip_clm_learning_for_result(loop_res),
+                  "PR3 CLM: content loop stop MUST skip CLM learning");
+
+            NemoChonkGenResult flood_res;
+            flood_res.finish_reason = "stop";
+            flood_res.tool_flood_stopped = true;
+            flood_res.loop_stop_reason = "tool_flood:identical";
+            check(should_skip_clm_learning_for_result(flood_res),
+                  "PR3 CLM: tool flood stop MUST skip CLM learning");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4328,6 +4952,7 @@ int main(int argc, char** argv) {
     test_per_layer_ff_dim_cpu();
     test_exl3_half_bit_format_cpu();
     test_turbochip_v3_gate_and_registry_cpu();
+    test_w5_loop_and_cache_guards_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

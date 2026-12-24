@@ -34,6 +34,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -2172,6 +2173,556 @@ inline bool piece_contains_letter(const std::string& piece) noexcept {
 // n-grams, so the old prompt-quote raise bypass (raise=false) is inherent:
 // echoed prompt text can never desensitize the guard. (64-bit FNV-1a hash
 // collisions are neglected; probability ~1e-19 per pair.)
+// PR 1: Preserve [AVAILABLE_TOOLS] in prompt encoding & effort-key hashing when
+// tool_choice == "none" so multi-turn KV-cache prefixes stay 100% bit-identical
+// (zero cache bust), while eff_tools stays empty for generation & tool parsing.
+inline const nlohmann::json& prompt_tools_for_cache(const nlohmann::json& tools) noexcept {
+    return tools;
+}
+
+inline nlohmann::json active_tools_for_generation(
+    const nlohmann::json& tools, const ToolChoiceSpec& tc_spec)
+{
+    return (tc_spec.mode == ToolChoiceMode::None) ? nlohmann::json::array() : tools;
+}
+
+// PR 1 (Opus P1): On no-tool turns (!has_tools) in the post-think content phase
+// (!in_think), treat the [ARGS] special token as an immediate stop token so a model
+// whose [TOOL_CALLS] token is hard-banned cannot leak "tool_name[ARGS]{...}" as text.
+// Never stops while inside [THINK].
+inline bool should_stop_on_args_token(
+    bool has_tools, bool in_think, int64_t tok_id, int64_t args_id) noexcept
+{
+    return !has_tools && !in_think && args_id >= 0 && tok_id == args_id;
+}
+
+// Shared balanced JSON object/array scanner (reused by Mistral5ToolCallStreamParser
+// and ToolCallFloodGuard). Returns exclusive end index or std::string::npos.
+inline size_t find_balanced_json_end(std::string_view s, size_t start, size_t& out_json_start) noexcept {
+    size_t i = start;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
+    if (i >= s.size() || (s[i] != '{' && s[i] != '[')) return std::string::npos;
+    out_json_start = i;
+    const char open_ch = s[i];
+    const char close_ch = (open_ch == '{') ? '}' : ']';
+    int depth = 0;
+    bool in_str = false;
+    bool escape = false;
+    for (; i < s.size(); ++i) {
+        const char c = s[i];
+        if (in_str) {
+            if (escape) escape = false;
+            else if (c == '\\') escape = true;
+            else if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '"') in_str = true;
+        else if (c == open_ch) ++depth;
+        else if (c == close_ch) {
+            --depth;
+            if (depth == 0) return i + 1;
+        }
+    }
+    return std::string::npos;
+}
+
+// PR 2: Env flag resolvers for [TOOL_CALLS] flood guard.
+inline int resolve_max_tool_calls_per_turn_from_env() noexcept {
+    const char* s = hf::env::get("NEFON_MAX_TOOL_CALLS_PER_TURN");
+    if (!s || !s[0]) return 16;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s || *end != '\0') return 16;
+    return static_cast<int>(std::clamp<long>(v, 1L, 64L));
+}
+
+inline int resolve_max_identical_tool_calls_from_env() noexcept {
+    const char* s = hf::env::get("NEFON_MAX_IDENTICAL_TOOL_CALLS");
+    if (!s || !s[0]) return 3;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s || *end != '\0') return 3;
+    return static_cast<int>(std::clamp<long>(v, 2L, 16L));
+}
+
+// PR 2: Lightweight streaming [TOOL_CALLS] flood & duplicate guard.
+// Invoked in run_generation::emit_one AFTER on_token so the closing '}' of the
+// last valid call still reaches SSE cleanly (never aborts with HTTP 503).
+// Canonicalizes JSON args via nlohmann::json (sorted keys, not ordered_json) and
+// stops at the balanced close of the N-th identical call, M-th total call, or 1st
+// call when allow_parallel == false. Empty-argument calls ("[TOOL_CALLS]name" with
+// no "[ARGS]{...}") are counted when the next "[TOOL_CALLS]" arrives.
+struct ToolCallFloodGuard {
+    enum class StopReason : uint8_t {
+        None = 0,
+        Identical,
+        Cap,
+        NonParallel,
+    };
+
+    int max_total_calls = 16;
+    int max_identical_calls = 3;
+    bool allow_parallel = true;
+
+    std::string buf;
+    bool in_call = false;
+    int total_calls = 0;
+    std::unordered_map<std::string, int> identical_counts;
+    StopReason stop_reason = StopReason::None;
+    std::string trigger_tool_name;
+
+    static const char* reason_name(StopReason r) noexcept {
+        switch (r) {
+            case StopReason::Identical:   return "tool_flood:identical";
+            case StopReason::Cap:         return "tool_flood:cap";
+            case StopReason::NonParallel: return "tool_flood:nonparallel";
+            case StopReason::None:
+            default:                      return "";
+        }
+    }
+
+    static std::string canonical_key(std::string_view name, std::string_view args_slice) {
+        const std::string n = trim_ascii_ws(std::string(name));
+        const std::string a = trim_ascii_ws(std::string(args_slice));
+        if (a.empty()) {
+            return n + '\0' + "{}";
+        }
+        try {
+            auto parsed = nlohmann::json::parse(a);
+            return n + '\0' + parsed.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        } catch (...) {
+            return n + '\0' + a;
+        }
+    }
+
+    void configure(int max_total, int max_identical, bool parallel) noexcept {
+        max_total_calls = std::clamp(max_total, 1, 64);
+        max_identical_calls = std::clamp(max_identical, 2, 16);
+        allow_parallel = parallel;
+    }
+
+    void reset() {
+        buf.clear();
+        in_call = false;
+        total_calls = 0;
+        identical_counts.clear();
+        stop_reason = StopReason::None;
+        trigger_tool_name.clear();
+    }
+
+    void seed_prefix(std::string_view forced_prefix) {
+        if (!forced_prefix.empty()) {
+            (void)observe(forced_prefix);
+        }
+    }
+
+    StopReason observe(std::string_view piece) {
+        if (stop_reason != StopReason::None || piece.empty()) return stop_reason;
+        static constexpr std::string_view kTc = "[TOOL_CALLS]";
+        static constexpr std::string_view kArgs = "[ARGS]";
+
+        buf.append(piece.data(), piece.size());
+
+        auto record_completed = [&](std::string_view fn_raw, std::string_view args_raw) -> StopReason {
+            const std::string fn = trim_ascii_ws(std::string(fn_raw));
+            if (fn.empty()) return StopReason::None;
+            ++total_calls;
+            const std::string key = canonical_key(fn, args_raw);
+            const int cnt = ++identical_counts[key];
+            if (!allow_parallel && total_calls >= 1) {
+                stop_reason = StopReason::NonParallel;
+                trigger_tool_name = fn;
+                return stop_reason;
+            }
+            if (cnt >= max_identical_calls) {
+                stop_reason = StopReason::Identical;
+                trigger_tool_name = fn;
+                return stop_reason;
+            }
+            if (total_calls >= max_total_calls) {
+                stop_reason = StopReason::Cap;
+                trigger_tool_name = fn;
+                return stop_reason;
+            }
+            return StopReason::None;
+        };
+
+        while (!buf.empty()) {
+            if (!in_call) {
+                const size_t pos = buf.find(kTc);
+                if (pos != std::string::npos) {
+                    buf.erase(0, pos);
+                    in_call = true;
+                    continue;
+                }
+                size_t keep = 0;
+                for (size_t k = std::min(kTc.size() - 1, buf.size()); k >= 1; --k) {
+                    if (buf.compare(buf.size() - k, k, kTc.data(), k) == 0) {
+                        keep = k;
+                        break;
+                    }
+                }
+                if (keep > 0) {
+                    buf.erase(0, buf.size() - keep);
+                } else {
+                    buf.clear();
+                }
+                break;
+            }
+
+            // in_call: buf starts with "[TOOL_CALLS]"
+            const size_t next_tc_early = buf.find(kTc, kTc.size());
+            const size_t args_pos = buf.find(kArgs, kTc.size());
+            if (next_tc_early != std::string::npos &&
+                (args_pos == std::string::npos || next_tc_early < args_pos)) {
+                // Empty-argument call ("[TOOL_CALLS]name" with no [ARGS]) closed by next [TOOL_CALLS].
+                const std::string fn(buf.data() + kTc.size(), next_tc_early - kTc.size());
+                buf.erase(0, next_tc_early);
+                if (record_completed(fn, "{}") != StopReason::None) return stop_reason;
+                continue;
+            }
+            if (args_pos == std::string::npos) {
+                break;
+            }
+
+            const size_t after_args = args_pos + kArgs.size();
+            size_t json_start = 0;
+            const size_t json_end = find_balanced_json_end(buf, after_args, json_start);
+            if (json_end == std::string::npos) {
+                const size_t next_tc = buf.find(kTc, after_args);
+                if (next_tc != std::string::npos) {
+                    const std::string tail = trim_ascii_ws(buf.substr(after_args, next_tc - after_args));
+                    if (tail.empty()) {
+                        const std::string fn(buf.data() + kTc.size(), args_pos - kTc.size());
+                        buf.erase(0, next_tc);
+                        if (record_completed(fn, "{}") != StopReason::None) return stop_reason;
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            const std::string fn(buf.data() + kTc.size(), args_pos - kTc.size());
+            const std::string args(buf.data() + json_start, json_end - json_start);
+            buf.erase(0, json_end);
+            in_call = false;
+            if (record_completed(fn, args) != StopReason::None) return stop_reason;
+        }
+        return stop_reason;
+    }
+};
+
+// PR 2: Incremental SSE parser for Mistral-5 [TOOL_CALLS]name[ARGS]{...} blocks.
+// Promoted to header for direct CPU unit testing of streaming truncation & empty-arg rules.
+class Mistral5ToolCallStreamParser {
+public:
+    Mistral5ToolCallStreamParser(const nlohmann::json& tools,
+                                 std::string id_prefix,
+                                 bool enabled,
+                                 int max_tools = 0)
+        : tools_(tools), id_prefix_(std::move(id_prefix)), enabled_(enabled), max_tools_(max_tools) {}
+
+    template <typename EmitContentFn, typename EmitToolFn>
+    void feed(const std::string& delta, EmitContentFn&& on_content, EmitToolFn&& on_tool) {
+        if (!enabled_) {
+            if (!delta.empty()) on_content(delta);
+            return;
+        }
+        if (reached_tool_cap()) return;
+
+        static constexpr std::string_view kTc = "[TOOL_CALLS]";
+        static constexpr std::string_view kArgs = "[ARGS]";
+        buf_ += delta;
+
+        while (!buf_.empty()) {
+            if (reached_tool_cap()) {
+                buf_.clear();
+                in_call_ = false;
+                break;
+            }
+            if (!in_call_) {
+                size_t pos = buf_.find(kTc);
+                if (pos != std::string::npos) {
+                    if (pos > 0) on_content(buf_.substr(0, pos));
+                    buf_.erase(0, pos);
+                    in_call_ = true;
+                    continue;
+                }
+                size_t safe = buf_.size();
+                for (size_t k = std::min(kTc.size() - 1, buf_.size()); k >= 1; --k) {
+                    if (buf_.compare(buf_.size() - k, k, kTc.data(), k) == 0) {
+                        safe = buf_.size() - k;
+                        break;
+                    }
+                }
+                if (safe > 0) {
+                    on_content(buf_.substr(0, safe));
+                    buf_.erase(0, safe);
+                }
+                break;
+            }
+
+            // in_call_: buf_ starts with "[TOOL_CALLS]"
+            const size_t next_tc_early = buf_.find(kTc, kTc.size());
+            size_t args_pos = buf_.find(kArgs, kTc.size());
+            if (next_tc_early != std::string::npos &&
+                (args_pos == std::string::npos || next_tc_early < args_pos)) {
+                // Empty-argument call ("[TOOL_CALLS]name" with no [ARGS]) closed by next [TOOL_CALLS].
+                emit_parsed_block(buf_.substr(0, next_tc_early) + "[ARGS]</s>", on_content, on_tool);
+                buf_.erase(0, next_tc_early);
+                continue;
+            }
+            if (args_pos == std::string::npos) {
+                break;
+            }
+
+            const size_t after_args = args_pos + kArgs.size();
+            size_t json_start = 0;
+            size_t json_end = find_balanced_json_end(buf_, after_args, json_start);
+            if (json_end == std::string::npos) {
+                size_t next_tc = buf_.find(kTc, after_args);
+                if (next_tc != std::string::npos) {
+                    std::string tail = trim_ascii_ws(buf_.substr(after_args, next_tc - after_args));
+                    if (tail.empty()) {
+                        emit_parsed_block(buf_.substr(0, next_tc) + "</s>", on_content, on_tool);
+                        buf_.erase(0, next_tc);
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            std::string block = buf_.substr(0, json_end);
+            buf_.erase(0, json_end);
+            in_call_ = false;
+            emit_parsed_block(block, on_content, on_tool);
+        }
+    }
+
+    template <typename EmitContentFn, typename EmitToolFn>
+    void finish(EmitContentFn&& on_content, EmitToolFn&& on_tool, bool clean_eos = false) {
+        if (!enabled_ || buf_.empty() || reached_tool_cap()) {
+            buf_.clear();
+            in_call_ = false;
+            return;
+        }
+        if (!in_call_) {
+            on_content(buf_);
+        } else if (clean_eos) {
+            // Only an explicitly EOS-terminated zero-arg tool call may flush here;
+            // truncated [TOOL_CALLS]... tails are dropped cleanly without leaking markup.
+            emit_parsed_block(buf_ + "</s>", on_content, on_tool);
+        }
+        buf_.clear();
+        in_call_ = false;
+    }
+
+    bool emitted_any_tool() const { return tool_idx_ > 0; }
+    bool reached_tool_cap() const { return max_tools_ > 0 && tool_idx_ >= max_tools_; }
+    bool is_buffering() const { return in_call_; }
+    void discard_pending() {
+        buf_.clear();
+        in_call_ = false;
+    }
+
+private:
+    template <typename EmitContentFn, typename EmitToolFn>
+    void emit_parsed_block(const std::string& block, EmitContentFn&& on_content, EmitToolFn&& on_tool) {
+        std::string clean;
+        nlohmann::json parsed;
+        Mistral5StreamParser::parse_tool_calls(block, clean, parsed, tools_, id_prefix_);
+        if (parsed.is_array() && !parsed.empty()) {
+            for (auto& tc : parsed) {
+                if (reached_tool_cap()) break;
+                tc["index"] = tool_idx_;
+                tc["id"] = id_prefix_ + std::to_string(tool_idx_ + 1);
+                ++tool_idx_;
+                on_tool(tc);
+            }
+        } else if (!clean.empty()) {
+            on_content(clean);
+        }
+    }
+
+    nlohmann::json tools_;
+    std::string id_prefix_;
+    bool enabled_ = true;
+    int max_tools_ = 0;
+    std::string buf_;
+    bool in_call_ = false;
+    int tool_idx_ = 0;
+};
+
+// PR 2 (Opus P0): Append valid Anthropic tool_use blocks from parsed OpenAI-shaped calls.
+// Drops any call whose arguments fail to parse as a JSON object (never fabricates {}).
+// Returns the number of valid tool_use blocks appended.
+inline size_t append_anthropic_tool_use_blocks(
+    const nlohmann::json& parsed_calls,
+    nlohmann::json& out_blocks)
+{
+    size_t emitted = 0;
+    if (!parsed_calls.is_array() || parsed_calls.empty()) return 0;
+    for (const auto& tc : parsed_calls) {
+        if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object()) continue;
+        const std::string fn_name = tc["function"].value("name", "");
+        if (fn_name.empty()) continue;
+        nlohmann::json input_obj;
+        bool args_ok = false;
+        if (tc["function"].contains("arguments") && tc["function"]["arguments"].is_string()) {
+            try {
+                input_obj = nlohmann::json::parse(tc["function"]["arguments"].get<std::string>());
+                args_ok = input_obj.is_object();
+            } catch (...) {
+                args_ok = false;
+            }
+        }
+        if (!args_ok) continue;
+        out_blocks.push_back({
+            {"type", "tool_use"},
+            {"id", tc.value("id", "toolu_1")},
+            {"name", fn_name},
+            {"input", std::move(input_obj)}
+        });
+        ++emitted;
+    }
+    return emitted;
+}
+
+// PR 3: Universal content-loop guard trigger categories.
+enum class ContentLoopTrigger : uint8_t {
+    None = 0,
+    CueNoticeEcho,
+    Exact,
+    HeadingOrdinal,
+    PromptEcho,
+};
+
+inline const char* content_loop_trigger_reason(ContentLoopTrigger t) noexcept {
+    switch (t) {
+        case ContentLoopTrigger::CueNoticeEcho:  return "content_loop:cue_echo";
+        case ContentLoopTrigger::Exact:          return "content_loop:exact";
+        case ContentLoopTrigger::HeadingOrdinal: return "content_loop:heading_ordinal";
+        case ContentLoopTrigger::PromptEcho:     return "content_loop:prompt_echo";
+        case ContentLoopTrigger::None:
+        default:                                 return "";
+    }
+}
+
+// Extract text of the last role=="user" message from OpenAI-shaped messages array.
+inline std::string extract_last_user_message_text(const nlohmann::json& messages) {
+    if (!messages.is_array()) return {};
+    for (size_t i = messages.size(); i-- > 0;) {
+        const auto& m = messages[i];
+        if (!m.is_object() || m.value("role", "") != "user") continue;
+        const auto cit = m.find("content");
+        if (cit == m.end() || cit->is_null()) return {};
+        if (cit->is_string()) return cit->get<std::string>();
+        if (cit->is_array()) {
+            std::string acc;
+            for (const auto& part : *cit) {
+                if (part.is_string()) {
+                    acc += part.get<std::string>();
+                } else if (part.is_object() && part.contains("text") && part["text"].is_string()) {
+                    acc += part["text"].get<std::string>();
+                }
+            }
+            return acc;
+        }
+        return cit->dump();
+    }
+    return {};
+}
+
+// PR 3 Prong 3: Detect explicit copy/rewrite/translate intent in the last user message
+// so legitimate long rewrites/copies (e.g. a 2K-token file rewrite) are never hard-stopped
+// by condition (c) of the verbatim prompt-echo guard.
+inline bool user_prompt_has_copy_intent(std::string_view user_text) noexcept {
+    if (user_text.empty()) return false;
+    auto is_ascii_alnum = [](unsigned char c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    };
+    auto contains_word_ci = [&](std::string_view word) noexcept -> bool {
+        if (word.empty() || user_text.size() < word.size()) return false;
+        for (size_t i = 0; i + word.size() <= user_text.size(); ++i) {
+            bool eq = true;
+            for (size_t j = 0; j < word.size(); ++j) {
+                const unsigned char a = static_cast<unsigned char>(user_text[i + j]);
+                const unsigned char b = static_cast<unsigned char>(word[j]);
+                if (std::tolower(a) != std::tolower(b)) { eq = false; break; }
+            }
+            if (!eq) continue;
+            const bool left_ok = (i == 0) || !is_ascii_alnum(static_cast<unsigned char>(user_text[i - 1]));
+            const bool right_ok = (i + word.size() == user_text.size()) ||
+                                  !is_ascii_alnum(static_cast<unsigned char>(user_text[i + word.size()]));
+            if (left_ok && right_ok) return true;
+        }
+        return false;
+    };
+    auto contains_sub_ci = [&](std::string_view needle) noexcept -> bool {
+        if (needle.empty() || user_text.size() < needle.size()) return false;
+        for (size_t i = 0; i + needle.size() <= user_text.size(); ++i) {
+            bool eq = true;
+            for (size_t j = 0; j < needle.size(); ++j) {
+                const unsigned char a = static_cast<unsigned char>(user_text[i + j]);
+                const unsigned char b = static_cast<unsigned char>(needle[j]);
+                if (std::tolower(a) != std::tolower(b)) { eq = false; break; }
+            }
+            if (eq) return true;
+        }
+        return false;
+    };
+
+    // English word-boundary cues (prevents false matches like "prefix"/"copyright")
+    static constexpr std::string_view kWordCues[] = {
+        "quote", "repeat", "rewrite", "translate", "fix", "copy", "verbatim",
+        "reproduce", "refactor",
+    };
+    for (const auto w : kWordCues) {
+        if (contains_word_ci(w)) return true;
+    }
+
+    // German stem cues (both UTF-8 umlaut and ASCII transliteration)
+    static constexpr std::string_view kGermanSubCues[] = {
+        "wiederhole",
+        "\xC3\xBC""bersetze", // übersetze
+        "\xC3\x9C""bersetze", // Übersetze
+        "uebersetze",
+        "umschreib",
+        "korrigier",
+        "wortw\xC3\xB6rtlich", // wortwörtlich
+        "wortwoertlich",
+    };
+    for (const auto g : kGermanSubCues) {
+        if (contains_sub_ci(g)) return true;
+    }
+
+    // German "gib ... wieder" within a 96-byte window
+    for (size_t i = 0; i + 3 <= user_text.size(); ++i) {
+        const unsigned char c0 = static_cast<unsigned char>(user_text[i]);
+        const unsigned char c1 = static_cast<unsigned char>(user_text[i + 1]);
+        const unsigned char c2 = static_cast<unsigned char>(user_text[i + 2]);
+        if (std::tolower(c0) == 'g' && std::tolower(c1) == 'i' && std::tolower(c2) == 'b') {
+            const bool left_ok = (i == 0) || !is_ascii_alnum(static_cast<unsigned char>(user_text[i - 1]));
+            const bool right_ok = (i + 3 == user_text.size()) || !is_ascii_alnum(static_cast<unsigned char>(user_text[i + 3]));
+            if (!left_ok || !right_ok) continue;
+            const size_t win_end = std::min(user_text.size(), i + 96);
+            const std::string_view win = user_text.substr(i + 3, win_end - (i + 3));
+            for (size_t k = 0; k + 6 <= win.size(); ++k) {
+                static constexpr char kWieder[] = "wieder";
+                bool eq = true;
+                for (size_t j = 0; j < 6; ++j) {
+                    if (std::tolower(static_cast<unsigned char>(win[k + j])) != kWieder[j]) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) return true;
+            }
+        }
+    }
+    return false;
+}
+
 //
 // Lexical density metric: fraction of window tokens whose decoded piece
 // contains at least one letter — ASCII a-z/A-Z or a Unicode letter per
@@ -2179,8 +2730,26 @@ inline bool piece_contains_letter(const std::string& piece) noexcept {
 // kana, CJK, Hangul; B3) — in permille. Fed from the
 // same pieces as the token ring (observe()), so it stays aligned with the
 // coverage window; tokens pushed without text count as non-alphabetic.
+//
+// PR 3 (W5-LoopFix / Opus 5.6 High): universal content-phase anti-loop guard
+// covering ALL effort tiers (none/low/high/max/persist, disabled when a
+// response_format grammar is active) with three orthogonal prongs:
+//   - Prong 1 (exact repeats): raw token ids, kWindowCap=2048 (periods <=512),
+//     member 4096-slot hash table (zero per-check alloc), >=990‰ union coverage
+//     AND >=300‰ lexical density sustained for 32 checks.
+//   - Prong 2 (heading ordinal): separate 4096-entry digit-stripped skeleton
+//     ring catching periodic Markdown heading counter loops (#### 14..133,
+//     lag P in [48, 512], >=6 cycles, exactly 1 numeric run varying by +1/cycle
+//     on ^#{1,6}\s, >=48 contiguous non-digit tokens/cycle, >=300‰ lexical,
+//     not in code fence or table row).
+//   - Prong 3 (prompt echo): >=256 contiguous prompt tokens sets telemetry-only
+//     prompt_echo_warn; hard-stops ONLY on (a) role/message boundary crossing,
+//     (b) second emission of same >=256-token span, or (c) full last-user echo
+//     starting within first 32 content tokens covering >=max(1024, 90% of msg)
+//     outside a code fence with no copy intent.
 struct PersistentContentLoopGuard {
-    static constexpr int kWindowCap = 1024;
+    static constexpr int kWindowCap = 2048;
+    static constexpr int kHashTableSlots = 4096;
     static constexpr int kNGramLen = 24;
     static constexpr int kMinRepeats = 4;
     static constexpr int kMinTokensWarmup = 1024;
@@ -2188,40 +2757,265 @@ struct PersistentContentLoopGuard {
     static constexpr int kCoveragePermille = 990; // 99.0% union coverage
     static constexpr int kConsecutiveChecks = 32; // ~2048 sustained tokens
     // B-3.1c + B3: minimum letter-token ratio for the coverage prong (0.30).
-    // Digit/punctuation-heavy structured output (matrices, JSON rows with few
-    // alphabetic pieces) sits below; natural language — including Cyrillic,
-    // CJK, Hangul and kana text (B3 Unicode letter counting) — sits above.
-    // NOT an absolute exemption: identical JSON rows whose alphabetic-key ratio
-    // reaches 300‰ satisfy both thresholds and stop after the sustained window.
     static constexpr int kMinLexicalPermille = 300;
     // B-3.1b: bounded recent-content text tail feeding the cue/notice prong.
     static constexpr size_t kCueNoticeTailCap = 8192;
     static constexpr size_t kMaxMarkerLen = 12; // "[TOOL_CALLS]" / "</parameter>"
 
+    // Prong 2 (heading-ordinal template loop) constants
+    static constexpr int kHeadingRingCap = 4096;
+    static constexpr int kHeadingNumRunCap = 2048;
+    static constexpr int kHeadingMinPeriod = 48;
+    static constexpr int kHeadingMaxPeriod = 512;
+    static constexpr int kHeadingMinCycles = 6;
+    static constexpr int kHeadingMinNonDigitRun = 48;
+
+    // Prong 3 (prompt echo) constants
+    static constexpr size_t kPromptEchoWarnTokens = 256;
+    static constexpr size_t kPromptEchoFullMinTokens = 1024;
+    static constexpr size_t kPromptEchoAnchorLen = 16;
+    static constexpr size_t kPromptEchoAnchorStride = 16;
+    static constexpr size_t kPromptEchoMaxSeedTokens = 65536;
+    static constexpr int64_t kPromptEchoStartMaxContentTok = 32;
+
+    static constexpr uint8_t kSkelFlagLetter = 1u << 0;
+    static constexpr uint8_t kSkelFlagFence  = 1u << 1;
+    static constexpr uint8_t kSkelFlagTable  = 1u << 2;
+
+    struct SkelEntry {
+        int64_t id = 0;
+        uint8_t flags = 0;
+    };
+
+    struct NumRunEntry {
+        uint64_t skel_pos = 0;
+        uint64_t val = 0;
+        bool on_heading = false;
+        bool in_fence = false;
+        bool in_table = false;
+    };
+
+    struct EchoCursor {
+        size_t start_prompt_idx = 0;
+        size_t next_prompt_idx = 0;
+        size_t matched_len = 0;
+        int64_t start_content_tok = 0;
+        bool ever_in_fence = false;
+        bool crossed_boundary = false;
+        uint32_t cursor_id = 0;
+    };
+
+    struct EchoSpan {
+        size_t start = 0;
+        size_t end = 0;
+        uint32_t cursor_id = 0;
+    };
+
+    // Prong 1 state (raw token ring + member hash table, zero per-check heap alloc)
     std::array<int64_t, kWindowCap> ring{};
-    // B-3.1c + B3: per-token flag — the token's decoded piece contains >= 1
-    // letter (ASCII or Unicode, see piece_contains_letter; natural-language
-    // lexical density source). Kept in lockstep with ring (same head/count).
     std::array<uint8_t, kWindowCap> alpha_ring{};
+    mutable std::vector<uint64_t> cov_keys_;
+    mutable std::vector<uint16_t> cov_counts_;
     int head = 0;
     int count = 0;
     int64_t tokens_seen = 0;
+    int64_t last_checked_tokens = 0;
     int coverage_streak = 0;
+    bool allow_tool_call_latch = true; // set to `has_tools` in run_generation
     bool tool_call_active = false;
     std::string marker_probe;
-    // B-3.1b: bounded recent-content text tail (<= kCueNoticeTailCap bytes)
-    // feeding the cue/notice fragment prong, appended from observed pieces.
     std::string cue_notice_tail;
+    ContentLoopTrigger last_trigger = ContentLoopTrigger::None;
+
+    // Prong 2 state (separate 4096-entry digit-stripped skeleton ring + numeric runs,
+    // lazily sized once to keep stack footprint tiny with zero per-check heap alloc)
+    std::vector<SkelEntry> skel_ring_;
+    mutable std::vector<SkelEntry> skel_lin_;
+    int skel_head_ = 0;
+    int skel_count_ = 0;
+    uint64_t skel_total_ = 0;
+
+    std::vector<NumRunEntry> num_runs_;
+    mutable std::vector<NumRunEntry> nr_lin_;
+    int num_run_head_ = 0;
+    int num_run_count_ = 0;
+
+    bool in_code_fence_ = false;
+    bool line_toggled_fence_ = false;
+    std::string cur_line_prefix_; // first <= 24 bytes of current line
+    bool in_num_run_ = false;
+    uint64_t cur_num_skel_pos_ = 0;
+    uint64_t cur_num_val_ = 0;
+    int cur_num_digits_ = 0;
+    bool cur_num_on_heading_ = false;
+    bool cur_num_in_fence_ = false;
+    bool cur_num_in_table_ = false;
+
+    // Prong 3 state (prompt echo telemetry & strict hard-stop tracker)
+    std::vector<int64_t> echo_prompt_toks_;
+    std::vector<size_t> echo_boundaries_; // sorted token offsets where message/role changes
+    size_t echo_last_user_start_ = 0;
+    size_t echo_last_user_end_ = 0;
+    bool echo_copy_intent_ = false;
+    std::unordered_map<uint64_t, std::vector<size_t>> echo_anchors_;
+    std::vector<EchoCursor> echo_cursors_;
+    std::vector<EchoSpan> echo_spans_;
+    uint32_t echo_next_cursor_id_ = 1;
+    bool prompt_echo_warn_ = false;
+    bool prompt_echo_hard_stop_ = false;
 
     void reset() noexcept {
         head = 0;
         count = 0;
         tokens_seen = 0;
+        last_checked_tokens = 0;
         coverage_streak = 0;
         tool_call_active = false;
         marker_probe.clear();
         alpha_ring.fill(0);
         cue_notice_tail.clear();
+        last_trigger = ContentLoopTrigger::None;
+
+        skel_head_ = 0;
+        skel_count_ = 0;
+        skel_total_ = 0;
+        num_run_head_ = 0;
+        num_run_count_ = 0;
+        in_code_fence_ = false;
+        line_toggled_fence_ = false;
+        cur_line_prefix_.clear();
+        in_num_run_ = false;
+        cur_num_skel_pos_ = 0;
+        cur_num_val_ = 0;
+        cur_num_digits_ = 0;
+        cur_num_on_heading_ = false;
+        cur_num_in_fence_ = false;
+        cur_num_in_table_ = false;
+
+        echo_prompt_toks_.clear();
+        echo_boundaries_.clear();
+        echo_last_user_start_ = 0;
+        echo_last_user_end_ = 0;
+        echo_copy_intent_ = false;
+        echo_anchors_.clear();
+        echo_cursors_.clear();
+        echo_spans_.clear();
+        echo_next_cursor_id_ = 1;
+        prompt_echo_warn_ = false;
+        prompt_echo_hard_stop_ = false;
+    }
+
+    // Seed Prong 3 with prompt token IDs, sorted message/role boundary indices,
+    // last user message span [last_user_start, last_user_end), and last user text.
+    void seed_prompt_echo(
+        const int64_t* prompt_toks,
+        size_t n,
+        const std::vector<size_t>& msg_boundaries,
+        size_t last_user_start,
+        size_t last_user_end,
+        std::string_view last_user_text = {})
+    {
+        echo_prompt_toks_.clear();
+        echo_boundaries_.clear();
+        echo_anchors_.clear();
+        echo_cursors_.clear();
+        echo_spans_.clear();
+        echo_next_cursor_id_ = 1;
+        prompt_echo_warn_ = false;
+        prompt_echo_hard_stop_ = false;
+        echo_last_user_start_ = 0;
+        echo_last_user_end_ = 0;
+        echo_copy_intent_ = user_prompt_has_copy_intent(last_user_text);
+
+        if (!prompt_toks || n < kPromptEchoAnchorLen) return;
+        const size_t offset = (n > kPromptEchoMaxSeedTokens) ? (n - kPromptEchoMaxSeedTokens) : 0;
+        const size_t len = n - offset;
+        echo_prompt_toks_.assign(prompt_toks + offset, prompt_toks + n);
+
+        echo_boundaries_.reserve(msg_boundaries.size());
+        for (size_t b : msg_boundaries) {
+            if (b > offset && b < n) {
+                echo_boundaries_.push_back(b - offset);
+            }
+        }
+        std::sort(echo_boundaries_.begin(), echo_boundaries_.end());
+        echo_boundaries_.erase(std::unique(echo_boundaries_.begin(), echo_boundaries_.end()),
+                               echo_boundaries_.end());
+
+        if (last_user_end > last_user_start && last_user_end <= n && last_user_start >= offset) {
+            echo_last_user_start_ = last_user_start - offset;
+            echo_last_user_end_ = last_user_end - offset;
+        }
+
+        const size_t num_anchors = (len >= kPromptEchoAnchorLen)
+            ? ((len - kPromptEchoAnchorLen) / kPromptEchoAnchorStride + 1)
+            : 0;
+        echo_anchors_.reserve(num_anchors);
+        for (size_t p = 0; p + kPromptEchoAnchorLen <= len; p += kPromptEchoAnchorStride) {
+            const uint64_t h = ThinkLoopDetector::hash_ngram(
+                echo_prompt_toks_.data() + p, static_cast<int>(kPromptEchoAnchorLen));
+            auto& vec = echo_anchors_[h];
+            if (vec.size() < 8) {
+                vec.push_back(p);
+            }
+        }
+    }
+
+    // Convenience helper to extract message/role boundaries & last user span directly
+    // from rendered Mistral-5 prompt_ids using special delimiter token IDs.
+    void seed_prompt_echo_from_mistral_prompt(
+        const std::vector<int64_t>& prompt_ids,
+        const TekkenTokenizer& tok,
+        std::string_view last_user_text)
+    {
+        if (prompt_ids.size() < kPromptEchoAnchorLen) return;
+        const int64_t inst_o = tok.inst_open_id();
+        const int64_t inst_c = tok.inst_close_id();
+        const int64_t sys_o  = tok.system_prompt_open_id();
+        const int64_t sys_c  = tok.system_prompt_close_id();
+        const int64_t tr_o   = tok.tool_results_open_id();
+        const int64_t tr_c   = tok.tool_results_close_id();
+        const int64_t at_o   = tok.available_tools_open_id();
+        const int64_t at_c   = tok.available_tools_close_id();
+        const int64_t ms_o   = tok.model_settings_open_id();
+        const int64_t ms_c   = tok.model_settings_close_id();
+        const int64_t eos_id = tok.eos_token_id();
+
+        std::vector<size_t> boundaries;
+        size_t last_u_start = 0;
+        size_t last_u_end = 0;
+        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+            const int64_t id = prompt_ids[i];
+            const bool is_delim =
+                (inst_o >= 0 && id == inst_o) || (inst_c >= 0 && id == inst_c) ||
+                (sys_o >= 0 && id == sys_o)   || (sys_c >= 0 && id == sys_c)   ||
+                (tr_o >= 0 && id == tr_o)     || (tr_c >= 0 && id == tr_c)     ||
+                (at_o >= 0 && id == at_o)     || (at_c >= 0 && id == at_c)     ||
+                (ms_o >= 0 && id == ms_o)     || (ms_c >= 0 && id == ms_c)     ||
+                (eos_id >= 0 && id == eos_id);
+            if (is_delim) {
+                boundaries.push_back(i);
+            }
+            if (inst_o >= 0 && id == inst_o) {
+                last_u_start = i + 1;
+                last_u_end = 0;
+            } else if (inst_c >= 0 && id == inst_c && last_u_start > 0 && last_u_end == 0) {
+                last_u_end = i;
+            }
+        }
+        seed_prompt_echo(prompt_ids.data(), prompt_ids.size(),
+                         boundaries, last_u_start, last_u_end, last_user_text);
+    }
+
+    bool prompt_echo_warn() const noexcept { return prompt_echo_warn_; }
+    bool prompt_echo_hard_stop() const noexcept { return prompt_echo_hard_stop_; }
+
+    bool due_for_check() const noexcept {
+        return tokens_seen > last_checked_tokens && (tokens_seen % kCheckEvery) == 0;
+    }
+
+    void mark_checked() noexcept {
+        last_checked_tokens = tokens_seen;
     }
 
     void push(int64_t tok) noexcept {
@@ -2230,18 +3024,21 @@ struct PersistentContentLoopGuard {
         head = (head + 1) % kWindowCap;
         if (count < kWindowCap) ++count;
         ++tokens_seen;
+        observe_prompt_echo_token(tok);
     }
 
     bool warmed_up() const noexcept { return tokens_seen >= kMinTokensWarmup; }
 
-    // One-way latch: suspend the guard for the rest of the generation.
-    void note_tool_call_started() noexcept { tool_call_active = true; }
+    // One-way latch: suspend the guard for the rest of the generation (only when allowed).
+    void note_tool_call_started() noexcept {
+        if (allow_tool_call_latch) tool_call_active = true;
+    }
 
     // Scan one decoded content piece for tool-call start markers. Boundary-safe:
     // the last kMaxMarkerLen-1 chars of earlier content are prepended, so a marker
-    // split across two pieces is still seen. Fail-open: any marker latches.
+    // split across two pieces is still seen. No-op on no-tool turns (!allow_tool_call_latch).
     void observe_piece(const std::string& piece) noexcept {
-        if (tool_call_active || piece.empty()) return;
+        if (!allow_tool_call_latch || tool_call_active || piece.empty()) return;
         static constexpr const char* kMarkers[] = {
             "[TOOL_CALLS]", "[ARGS]", "<invoke", "</invoke>",
             "<tool_call", "</tool_call>", "<function=", "</parameter>",
@@ -2264,13 +3061,17 @@ struct PersistentContentLoopGuard {
         }
     }
 
-    // Feeds one decoded content token: pushes the RAW token id (repeat
-    // detection runs on raw token ids — see struct doc: digit-varying
-    // periodic content such as counters/logs/SQL inserts/figures is NOT
-    // cut), records whether its piece contains a letter (lexical density),
-    // appends the piece to the bounded cue/notice tail, and scans for
-    // tool-call start markers.
+    // Feeds one decoded content token: pushes RAW token id (Prong 1), records letter
+    // density, appends to bounded 8 KiB cue/notice tail, feeds Prong 2 skeleton ring
+    // & Prong 3 prompt-echo tracker, and scans for tool-call start markers (when allowed).
     void observe(int64_t tok, const std::string& piece) noexcept {
+        if (!piece.empty()) {
+            // Update line/fence/skeleton state BEFORE push() so echo fence flag is current.
+            observe_heading_skeleton(tok, piece);
+        } else {
+            flush_open_num_run();
+            push_skel_entry(tok, 0u);
+        }
         push(tok);
         if (!piece.empty()) {
             const size_t slot =
@@ -2295,44 +3096,43 @@ struct PersistentContentLoopGuard {
         return count;
     }
 
-    // Deterministic UNION window coverage metric in permille [0, 1000] (see
-    // struct doc): two passes over the window's n-gram positions. Pass 1 counts
-    // occurrences per distinct n-gram hash; pass 2 marks every token position
-    // covered by any occurrence span of a hash occurring >= kMinRepeats times.
-    // Fixed open-addressing table; 2048 slots > max 1001 distinct n-grams, so
-    // probing always terminates. Zero-initialized per call (count == 0 = empty).
+    // Deterministic UNION window coverage metric in permille [0, 1000] over RAW token ids
+    // (window up to 2048 -> catches exact repeats up to period 512). Uses member 4096-slot
+    // hash table (zero per-check heap allocation).
     int window_coverage_permille() const noexcept {
         const int W = count;
         if (W < kNGramLen) return 0;
         int64_t linear[kWindowCap];
         linearize(linear);
         const int positions = W - kNGramLen + 1;
-        struct Slot {
-            uint64_t key;
-            int count;
-        };
-        Slot table[2048] = {};
+        if (cov_keys_.size() < static_cast<size_t>(kHashTableSlots)) {
+            cov_keys_.assign(static_cast<size_t>(kHashTableSlots), 0ULL);
+            cov_counts_.assign(static_cast<size_t>(kHashTableSlots), 0u);
+        } else {
+            std::fill(cov_counts_.begin(), cov_counts_.end(), static_cast<uint16_t>(0u));
+        }
+        constexpr size_t kMask = static_cast<size_t>(kHashTableSlots - 1);
         for (int i = 0; i < positions; ++i) {
             const uint64_t h = ThinkLoopDetector::hash_ngram(linear + i, kNGramLen);
-            size_t slot = static_cast<size_t>(h) & 2047u;
-            while (table[slot].count != 0 && table[slot].key != h) {
-                slot = (slot + 1) & 2047u;
+            size_t slot = static_cast<size_t>(h) & kMask;
+            while (cov_counts_[slot] != 0 && cov_keys_[slot] != h) {
+                slot = (slot + 1) & kMask;
             }
-            if (table[slot].count == 0) {
-                table[slot].key = h;
-                table[slot].count = 1;
-            } else {
-                ++table[slot].count;
+            if (cov_counts_[slot] == 0) {
+                cov_keys_[slot] = h;
+                cov_counts_[slot] = 1;
+            } else if (cov_counts_[slot] < 65535u) {
+                ++cov_counts_[slot];
             }
         }
         uint8_t covered[kWindowCap] = {};
         for (int i = 0; i < positions; ++i) {
             const uint64_t h = ThinkLoopDetector::hash_ngram(linear + i, kNGramLen);
-            size_t slot = static_cast<size_t>(h) & 2047u;
-            while (table[slot].count != 0 && table[slot].key != h) {
-                slot = (slot + 1) & 2047u;
+            size_t slot = static_cast<size_t>(h) & kMask;
+            while (cov_counts_[slot] != 0 && cov_keys_[slot] != h) {
+                slot = (slot + 1) & kMask;
             }
-            if (table[slot].count >= kMinRepeats) {
+            if (cov_counts_[slot] >= static_cast<uint16_t>(kMinRepeats)) {
                 for (int j = 0; j < kNGramLen; ++j) {
                     covered[i + j] = 1;
                 }
@@ -2346,9 +3146,7 @@ struct PersistentContentLoopGuard {
             (static_cast<int64_t>(covered_tokens) * 1000) / W);
     }
 
-    // B-3.1c + B3: natural-language lexical density of the window in permille
-    // [0, 1000] — fraction of window tokens whose decoded piece contains at
-    // least one letter (ASCII or Unicode, see piece_contains_letter).
+    // B-3.1c + B3: natural-language lexical density of the window in permille [0, 1000].
     int window_lexical_permille() const noexcept {
         const int W = count;
         if (W <= 0) return 0;
@@ -2362,30 +3160,490 @@ struct PersistentContentLoopGuard {
         return static_cast<int>((static_cast<int64_t>(alpha) * 1000) / W);
     }
 
+    // Prong 2: Targeted Markdown heading-ordinal periodic loop detector over the
+    // separate 4096-entry digit-stripped skeleton ring.
+    bool check_heading_ordinal_loop() const noexcept {
+        const int N = skel_count_;
+        if (N < kHeadingMinPeriod * kHeadingMinCycles) return false;
+        if (num_run_count_ < kHeadingMinCycles) return false;
+
+        // Linearize skeleton ring into member buffer (zero per-check heap alloc).
+        if (skel_ring_.size() < static_cast<size_t>(kHeadingRingCap)) return false;
+        if (num_runs_.size() < static_cast<size_t>(kHeadingNumRunCap)) return false;
+        if (skel_lin_.size() < static_cast<size_t>(kHeadingRingCap)) {
+            skel_lin_.resize(static_cast<size_t>(kHeadingRingCap));
+        }
+        if (nr_lin_.size() < static_cast<size_t>(kHeadingNumRunCap)) {
+            nr_lin_.resize(static_cast<size_t>(kHeadingNumRunCap));
+        }
+        const int s_start = (skel_count_ < kHeadingRingCap) ? 0 : skel_head_;
+        for (int i = 0; i < N; ++i) {
+            skel_lin_[static_cast<size_t>(i)] =
+                skel_ring_[static_cast<size_t>((s_start + i) % kHeadingRingCap)];
+        }
+        // Linearize numeric-run ring into member buffer.
+        const int NR = num_run_count_;
+        const int nr_start = (num_run_count_ < kHeadingNumRunCap) ? 0 : num_run_head_;
+        for (int i = 0; i < NR; ++i) {
+            nr_lin_[static_cast<size_t>(i)] =
+                num_runs_[static_cast<size_t>((nr_start + i) % kHeadingNumRunCap)];
+        }
+
+        const uint64_t base_pos = skel_total_ - static_cast<uint64_t>(N);
+        const int max_p = std::min(kHeadingMaxPeriod, N / kHeadingMinCycles);
+
+        for (int P = kHeadingMinPeriod; P <= max_p; ++P) {
+            const int start = N - kHeadingMinCycles * P;
+            // Fast 4-probe rejection across cycles before full equality scan.
+            const int last = N - 1;
+            if (skel_lin_[static_cast<size_t>(last)].id != skel_lin_[static_cast<size_t>(last - P)].id ||
+                skel_lin_[static_cast<size_t>(last - P)].id != skel_lin_[static_cast<size_t>(last - 2 * P)].id ||
+                skel_lin_[static_cast<size_t>(last - P / 2)].id != skel_lin_[static_cast<size_t>(last - P / 2 - P)].id ||
+                skel_lin_[static_cast<size_t>(start)].id != skel_lin_[static_cast<size_t>(start + P)].id) {
+                continue;
+            }
+
+            // (1) Skeleton equal at lag P over >= 6 full cycles.
+            bool skel_eq = true;
+            const int cmp_len = (kHeadingMinCycles - 1) * P;
+            for (int i = 0; i < cmp_len; ++i) {
+                if (skel_lin_[static_cast<size_t>(start + i)].id !=
+                    skel_lin_[static_cast<size_t>(start + i + P)].id) {
+                    skel_eq = false;
+                    break;
+                }
+            }
+            if (!skel_eq) continue;
+
+            // (2) Lexical density >= 300‰ over the 6 cycles (and not inside code fence / table).
+            int alpha_cnt = 0;
+            int fence_cnt = 0;
+            for (int i = start; i < N; ++i) {
+                const uint8_t f = skel_lin_[static_cast<size_t>(i)].flags;
+                if (f & kSkelFlagLetter) ++alpha_cnt;
+                if (f & kSkelFlagFence) ++fence_cnt;
+            }
+            const int total_win = kHeadingMinCycles * P;
+            if ((static_cast<int64_t>(alpha_cnt) * 1000) / total_win < kMinLexicalPermille) {
+                continue;
+            }
+            if (fence_cnt * 2 >= total_win) continue;
+
+            // (3) Partition numeric runs across the 6 full cycles.
+            const uint64_t win_lo = base_pos + static_cast<uint64_t>(start);
+            // Binary search for first numeric run >= win_lo.
+            int lo = 0, hi = NR;
+            while (lo < hi) {
+                const int mid = lo + (hi - lo) / 2;
+                if (nr_lin_[static_cast<size_t>(mid)].skel_pos < win_lo) lo = mid + 1;
+                else hi = mid;
+            }
+
+            int cyc_beg[kHeadingMinCycles];
+            int cyc_cnt[kHeadingMinCycles];
+            int cursor = lo;
+            bool counts_ok = true;
+            for (int c = 0; c < kHeadingMinCycles; ++c) {
+                const uint64_t c_lo = win_lo + static_cast<uint64_t>(c) * static_cast<uint64_t>(P);
+                const uint64_t c_hi = c_lo + static_cast<uint64_t>(P);
+                while (cursor < NR && nr_lin_[static_cast<size_t>(cursor)].skel_pos < c_lo) ++cursor;
+                cyc_beg[c] = cursor;
+                int cnt = 0;
+                while (cursor < NR && nr_lin_[static_cast<size_t>(cursor)].skel_pos < c_hi) {
+                    ++cursor;
+                    ++cnt;
+                }
+                cyc_cnt[c] = cnt;
+                if (c == 0) {
+                    if (cnt < 1) { counts_ok = false; break; }
+                } else if (cnt != cyc_cnt[0]) {
+                    counts_ok = false;
+                    break;
+                }
+            }
+            if (!counts_ok) continue;
+
+            const int K = cyc_cnt[0];
+            // (4) Verify exact relative offsets and identify the SINGLE varying slot.
+            bool offsets_ok = true;
+            int varying_slots = 0;
+            int varying_j = -1;
+            for (int j = 0; j < K; ++j) {
+                const uint64_t rel0 =
+                    nr_lin_[static_cast<size_t>(cyc_beg[0] + j)].skel_pos - win_lo;
+                const uint64_t val0 = nr_lin_[static_cast<size_t>(cyc_beg[0] + j)].val;
+                bool any_diff = false;
+                for (int c = 1; c < kHeadingMinCycles; ++c) {
+                    const uint64_t c_lo =
+                        win_lo + static_cast<uint64_t>(c) * static_cast<uint64_t>(P);
+                    const auto& e = nr_lin_[static_cast<size_t>(cyc_beg[c] + j)];
+                    if (e.skel_pos - c_lo != rel0) {
+                        offsets_ok = false;
+                        break;
+                    }
+                    if (e.val != val0) any_diff = true;
+                }
+                if (!offsets_ok) break;
+                if (any_diff) {
+                    ++varying_slots;
+                    varying_j = j;
+                    if (varying_slots > 1) break;
+                }
+            }
+            if (!offsets_ok || varying_slots != 1 || varying_j < 0) continue;
+
+            // (5) That ONE varying run must sit on a ^#{1,6}\s line (not in fence / table)
+            //     and rise by EXACTLY +1 per cycle across all 6 cycles.
+            bool heading_inc_ok = true;
+            for (int c = 0; c < kHeadingMinCycles; ++c) {
+                const auto& e = nr_lin_[static_cast<size_t>(cyc_beg[c] + varying_j)];
+                if (!e.on_heading || e.in_fence || e.in_table) {
+                    heading_inc_ok = false;
+                    break;
+                }
+                if (c > 0) {
+                    const auto& prev = nr_lin_[static_cast<size_t>(cyc_beg[c - 1] + varying_j)];
+                    if (e.val != prev.val + 1ULL) {
+                        heading_inc_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!heading_inc_ok) continue;
+
+            // (6) >= 48 contiguous identical non-digit tokens per cycle.
+            int max_gap = 0;
+            uint64_t prev_rel = 0;
+            uint64_t first_rel = 0;
+            for (int j = 0; j < K; ++j) {
+                const uint64_t rel =
+                    nr_lin_[static_cast<size_t>(cyc_beg[0] + j)].skel_pos - win_lo;
+                if (j == 0) {
+                    first_rel = rel;
+                    if (static_cast<int>(rel) > max_gap) max_gap = static_cast<int>(rel);
+                } else {
+                    const int gap = static_cast<int>(rel - prev_rel);
+                    if (gap > max_gap) max_gap = gap;
+                }
+                prev_rel = rel;
+            }
+            const int tail_gap = P - static_cast<int>(prev_rel);
+            const int wrap_gap = std::min(P, tail_gap + static_cast<int>(first_rel));
+            if (wrap_gap > max_gap) max_gap = wrap_gap;
+            if (max_gap < kHeadingMinNonDigitRun) continue;
+
+            return true;
+        }
+        return false;
+    }
+
     // Check point (callers gate the every-kCheckEvery cadence). Returns true
-    // when the guard demands a stop. The cue/notice prong scans the guard's own
-    // bounded kCueNoticeTailCap recent-content tail (fed from observed pieces)
-    // plus the caller-passed `recent_content_text` (max of both counts; pass an
-    // empty string to add nothing). The coverage prong requires BOTH union
-    // coverage >= kCoveragePermille AND lexical density >= kMinLexicalPermille,
-    // sustained for kConsecutiveChecks consecutive checks.
+    // when any prong demands a stop and records `last_trigger`.
     bool check(const std::string& recent_content_text) noexcept {
-        if (tool_call_active) return false; // never cut inside a tool call
+        if (tool_call_active) return false; // never cut inside an active tool call
+        // Prong 3: strict prompt-echo hard stop (conditions a/b/c only; 256-tok warn alone never stops)
+        if (prompt_echo_hard_stop_) {
+            last_trigger = ContentLoopTrigger::PromptEcho;
+            return true;
+        }
+        // Prong 2: targeted Markdown heading-ordinal periodic loop (#### 14..133)
+        if (check_heading_ordinal_loop()) {
+            last_trigger = ContentLoopTrigger::HeadingOrdinal;
+            return true;
+        }
         if (!warmed_up()) return false;
         const int tail_repeats =
             count_cue_notice_fragment_repeats(cue_notice_tail);
         const int passed_repeats =
             count_cue_notice_fragment_repeats(recent_content_text);
         if (std::max(tail_repeats, passed_repeats) >= kMinRepeats) {
+            last_trigger = ContentLoopTrigger::CueNoticeEcho;
             return true; // cue/notice echo: kMinRepeats repeats suffice at saturation
         }
         if (window_coverage_permille() >= kCoveragePermille &&
             window_lexical_permille() >= kMinLexicalPermille) {
             ++coverage_streak;
-            return coverage_streak >= kConsecutiveChecks;
+            if (coverage_streak >= kConsecutiveChecks) {
+                last_trigger = ContentLoopTrigger::Exact;
+                return true;
+            }
+            return false;
         }
         coverage_streak = 0;
         return false;
+    }
+
+private:
+    static bool line_is_atx_heading(const std::string& prefix) noexcept {
+        size_t i = 0;
+        while (i < prefix.size() && (prefix[i] == ' ' || prefix[i] == '\t')) ++i;
+        int hashes = 0;
+        while (i < prefix.size() && prefix[i] == '#' && hashes < 7) {
+            ++hashes;
+            ++i;
+        }
+        return hashes >= 1 && hashes <= 6 && i < prefix.size() &&
+               (prefix[i] == ' ' || prefix[i] == '\t');
+    }
+
+    static bool line_is_md_table_row(const std::string& prefix) noexcept {
+        size_t i = 0;
+        while (i < prefix.size() && (prefix[i] == ' ' || prefix[i] == '\t')) ++i;
+        return i < prefix.size() && prefix[i] == '|';
+    }
+
+    static bool line_starts_code_fence(const std::string& prefix) noexcept {
+        size_t i = 0;
+        while (i < prefix.size() && (prefix[i] == ' ' || prefix[i] == '\t')) ++i;
+        if (i + 3 > prefix.size()) return false;
+        return (prefix[i] == '`' && prefix[i + 1] == '`' && prefix[i + 2] == '`') ||
+               (prefix[i] == '~' && prefix[i + 1] == '~' && prefix[i + 2] == '~');
+    }
+
+    static int64_t split_subpiece_id(std::string_view sub) noexcept {
+        uint64_t h = 14695981039346656037ULL ^ 0x53504C4954534B45ULL; // domain tag "SPLITSKE"
+        for (unsigned char c : sub) {
+            h ^= static_cast<uint64_t>(c);
+            h *= 1099511628211ULL;
+        }
+        // Negative id space guarantees disjointness from non-negative vocab token IDs.
+        return -static_cast<int64_t>((h & 0x7FFFFFFFFFFFFFFFULL) | 1ULL);
+    }
+
+    void advance_line_state_char(char ch) noexcept {
+        if (ch == '\n') {
+            cur_line_prefix_.clear();
+            line_toggled_fence_ = false;
+            return;
+        }
+        if (ch == '\r') return;
+        if (cur_line_prefix_.size() < 24) {
+            cur_line_prefix_.push_back(ch);
+            if (!line_toggled_fence_ && line_starts_code_fence(cur_line_prefix_)) {
+                in_code_fence_ = !in_code_fence_;
+                line_toggled_fence_ = true;
+            }
+        }
+    }
+
+    void push_skel_entry(int64_t id, uint8_t flags) noexcept {
+        if (skel_ring_.size() < static_cast<size_t>(kHeadingRingCap)) {
+            skel_ring_.resize(static_cast<size_t>(kHeadingRingCap));
+        }
+        skel_ring_[static_cast<size_t>(skel_head_)] = SkelEntry{id, flags};
+        skel_head_ = (skel_head_ + 1) % kHeadingRingCap;
+        if (skel_count_ < kHeadingRingCap) ++skel_count_;
+        ++skel_total_;
+    }
+
+    void flush_open_num_run() noexcept {
+        if (!in_num_run_) return;
+        if (num_runs_.size() < static_cast<size_t>(kHeadingNumRunCap)) {
+            num_runs_.resize(static_cast<size_t>(kHeadingNumRunCap));
+        }
+        num_runs_[static_cast<size_t>(num_run_head_)] = NumRunEntry{
+            cur_num_skel_pos_, cur_num_val_, cur_num_on_heading_,
+            cur_num_in_fence_, cur_num_in_table_
+        };
+        num_run_head_ = (num_run_head_ + 1) % kHeadingNumRunCap;
+        if (num_run_count_ < kHeadingNumRunCap) ++num_run_count_;
+        in_num_run_ = false;
+        cur_num_val_ = 0;
+        cur_num_digits_ = 0;
+    }
+
+    void observe_heading_skeleton(int64_t tok, const std::string& piece) noexcept {
+        bool has_digit = false;
+        for (unsigned char c : piece) {
+            if (c >= '0' && c <= '9') { has_digit = true; break; }
+        }
+        if (!has_digit) {
+            flush_open_num_run();
+            for (char c : piece) advance_line_state_char(c);
+            uint8_t flags = 0;
+            if (piece_contains_letter(piece)) flags |= kSkelFlagLetter;
+            if (in_code_fence_) flags |= kSkelFlagFence;
+            if (line_is_md_table_row(cur_line_prefix_)) flags |= kSkelFlagTable;
+            push_skel_entry(tok, flags);
+            return;
+        }
+        // Digit-containing piece: strip digit runs into NumRunEntry and push any
+        // surrounding non-digit segments into the skeleton ring.
+        size_t i = 0;
+        while (i < piece.size()) {
+            const unsigned char c = static_cast<unsigned char>(piece[i]);
+            if (c >= '0' && c <= '9') {
+                if (!in_num_run_) {
+                    in_num_run_ = true;
+                    cur_num_skel_pos_ = skel_total_;
+                    cur_num_val_ = 0;
+                    cur_num_digits_ = 0;
+                    cur_num_on_heading_ = line_is_atx_heading(cur_line_prefix_);
+                    cur_num_in_fence_ = in_code_fence_;
+                    cur_num_in_table_ = line_is_md_table_row(cur_line_prefix_);
+                }
+                while (i < piece.size() && piece[i] >= '0' && piece[i] <= '9') {
+                    if (cur_num_digits_ < 12) {
+                        cur_num_val_ = cur_num_val_ * 10ULL + static_cast<uint64_t>(piece[i] - '0');
+                    }
+                    ++cur_num_digits_;
+                    advance_line_state_char(piece[i]);
+                    ++i;
+                }
+            } else {
+                flush_open_num_run();
+                const size_t seg_start = i;
+                while (i < piece.size() && !(piece[i] >= '0' && piece[i] <= '9')) {
+                    advance_line_state_char(piece[i]);
+                    ++i;
+                }
+                const std::string sub = piece.substr(seg_start, i - seg_start);
+                uint8_t flags = 0;
+                if (piece_contains_letter(sub)) flags |= kSkelFlagLetter;
+                if (in_code_fence_) flags |= kSkelFlagFence;
+                if (line_is_md_table_row(cur_line_prefix_)) flags |= kSkelFlagTable;
+                push_skel_entry(split_subpiece_id(sub), flags);
+            }
+        }
+    }
+
+    bool range_crosses_boundary(size_t lo_inclusive, size_t hi_exclusive) const noexcept {
+        if (echo_boundaries_.empty() || hi_exclusive <= lo_inclusive + 1) return false;
+        // A boundary token inside [lo_inclusive, hi_exclusive) with tokens on both sides,
+        // or matching a delimiter token at idx in (lo_inclusive, hi_exclusive).
+        auto it = std::lower_bound(echo_boundaries_.begin(), echo_boundaries_.end(), lo_inclusive + 1);
+        return it != echo_boundaries_.end() && *it < hi_exclusive;
+    }
+
+    void record_and_check_echo_cursor(EchoCursor& c) noexcept {
+        if (c.matched_len < kPromptEchoWarnTokens) return;
+        prompt_echo_warn_ = true;
+
+        // Condition (a): copy crosses a message/role boundary
+        if (c.crossed_boundary) {
+            prompt_echo_hard_stop_ = true;
+            return;
+        }
+
+        // Condition (b): same >= 256-token span copied a second time (distinct cursor)
+        bool updated_self = false;
+        for (auto& sp : echo_spans_) {
+            if (sp.cursor_id == c.cursor_id) {
+                sp.start = c.start_prompt_idx;
+                sp.end = c.next_prompt_idx;
+                updated_self = true;
+            } else {
+                const size_t ov_lo = std::max(sp.start, c.start_prompt_idx);
+                const size_t ov_hi = std::min(sp.end, c.next_prompt_idx);
+                if (ov_hi > ov_lo && (ov_hi - ov_lo) >= kPromptEchoWarnTokens) {
+                    prompt_echo_hard_stop_ = true;
+                    return;
+                }
+            }
+        }
+        if (!updated_self) {
+            if (echo_spans_.size() >= 64) {
+                echo_spans_.erase(echo_spans_.begin());
+            }
+            echo_spans_.push_back(EchoSpan{c.start_prompt_idx, c.next_prompt_idx, c.cursor_id});
+        }
+
+        // Condition (c): full verbatim echo of last user message starting within first 32
+        // content tokens, covering >= max(1024, 90% of last user message), outside a code
+        // fence, and without copy intent.
+        if (!echo_copy_intent_ && !c.ever_in_fence && !in_code_fence_ &&
+            echo_last_user_end_ > echo_last_user_start_ &&
+            c.start_content_tok <= kPromptEchoStartMaxContentTok &&
+            c.start_prompt_idx >= echo_last_user_start_ &&
+            c.start_prompt_idx <= echo_last_user_start_ + 16) {
+            const size_t user_len = echo_last_user_end_ - echo_last_user_start_;
+            const size_t need = std::max<size_t>(
+                kPromptEchoFullMinTokens, (user_len * 90u + 99u) / 100u);
+            if (c.matched_len >= need) {
+                prompt_echo_hard_stop_ = true;
+            }
+        }
+    }
+
+    void observe_prompt_echo_token(int64_t tok) noexcept {
+        if (echo_anchors_.empty() || prompt_echo_hard_stop_) return;
+
+        // 1. Advance active cursors.
+        size_t w = 0;
+        for (size_t i = 0; i < echo_cursors_.size(); ++i) {
+            EchoCursor& c = echo_cursors_[i];
+            if (c.next_prompt_idx < echo_prompt_toks_.size() &&
+                echo_prompt_toks_[c.next_prompt_idx] == tok) {
+                if (!c.crossed_boundary &&
+                    std::binary_search(echo_boundaries_.begin(), echo_boundaries_.end(), c.next_prompt_idx)) {
+                    c.crossed_boundary = true;
+                }
+                ++c.next_prompt_idx;
+                ++c.matched_len;
+                if (in_code_fence_) c.ever_in_fence = true;
+                if (c.matched_len >= kPromptEchoWarnTokens) {
+                    record_and_check_echo_cursor(c);
+                }
+                echo_cursors_[w++] = c;
+            }
+        }
+        echo_cursors_.resize(w);
+        if (prompt_echo_hard_stop_) return;
+
+        // 2. Check trailing 16-token anchor against strided prompt anchor map.
+        if (count < static_cast<int>(kPromptEchoAnchorLen)) return;
+        int64_t tail16[kPromptEchoAnchorLen];
+        for (size_t k = 0; k < kPromptEchoAnchorLen; ++k) {
+            const int idx = (head + kWindowCap - static_cast<int>(kPromptEchoAnchorLen) + static_cast<int>(k)) % kWindowCap;
+            tail16[k] = ring[static_cast<size_t>(idx)];
+        }
+        const uint64_t h = ThinkLoopDetector::hash_ngram(tail16, static_cast<int>(kPromptEchoAnchorLen));
+        const auto it = echo_anchors_.find(h);
+        if (it == echo_anchors_.end()) return;
+
+        for (size_t p : it->second) {
+            const size_t next_p = p + kPromptEchoAnchorLen;
+            // Skip if an existing cursor is already tracking this exact alignment.
+            bool dup = false;
+            for (const auto& c : echo_cursors_) {
+                if (c.next_prompt_idx == next_p) { dup = true; break; }
+            }
+            if (dup) continue;
+            // Exact verification of all 16 anchor tokens (zero hash-collision false positives).
+            bool match = true;
+            for (size_t k = 0; k < kPromptEchoAnchorLen; ++k) {
+                if (echo_prompt_toks_[p + k] != tail16[k]) { match = false; break; }
+            }
+            if (!match) continue;
+            if (echo_cursors_.size() >= 16) break;
+
+            // Backward-extend up to 15 tokens into the ring to recover exact match start.
+            size_t back = 0;
+            const size_t max_back = std::min<size_t>(
+                std::min<size_t>(p, kPromptEchoAnchorStride - 1),
+                static_cast<size_t>(count) - kPromptEchoAnchorLen);
+            while (back < max_back) {
+                const int ring_off = (head + kWindowCap - static_cast<int>(kPromptEchoAnchorLen + back + 1)) % kWindowCap;
+                if (ring[static_cast<size_t>(ring_off)] == echo_prompt_toks_[p - back - 1]) {
+                    ++back;
+                } else {
+                    break;
+                }
+            }
+            const size_t start_p = p - back;
+            const size_t mlen = kPromptEchoAnchorLen + back;
+            EchoCursor nc;
+            nc.start_prompt_idx = start_p;
+            nc.next_prompt_idx = next_p;
+            nc.matched_len = mlen;
+            nc.start_content_tok = (tokens_seen >= static_cast<int64_t>(mlen))
+                ? (tokens_seen - static_cast<int64_t>(mlen))
+                : 0;
+            nc.ever_in_fence = in_code_fence_;
+            nc.crossed_boundary = range_crosses_boundary(start_p, next_p);
+            nc.cursor_id = echo_next_cursor_id_++;
+            echo_cursors_.push_back(nc);
+        }
     }
 };
 
@@ -2889,13 +4147,35 @@ inline int resolve_persistent_max_nudges_from_env() noexcept {
     return any ? v : PersistentVerifyController::kDefaultMaxContinuousNudges;
 }
 
-// P3 (Opus Packet #8): content-phase anti-loop gate. Default ON (applied only when
-// persistent mode is active); "0"/"off"/"false" (case-insensitive) disables.
-// Zero-allocation parse, read once per generation in run_generation.
+// P3 (Opus Packet #8): legacy content-phase anti-loop gate. Default ON;
+// "0"/"off"/"false" (case-insensitive) disables. Zero-allocation parse.
 inline bool resolve_persistent_content_anti_loop_from_env() noexcept
 {
     const char* s = hf::env::get("NEFON_PERSISTENT_CONTENT_ANTI_LOOP");
     if (!s || !s[0]) return true;
+    char buf[8];
+    int n = 0;
+    for (const char* p = s; *p != '\0' && n < 7; ++p) {
+        buf[n++] = static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
+    }
+    buf[n] = '\0';
+    const auto equals = [&](const char* lit) noexcept -> bool {
+        int i = 0;
+        while (i < n && lit[i] != '\0' && buf[i] == lit[i]) ++i;
+        return i == n && lit[i] == '\0';
+    };
+    return !(equals("0") || equals("off") || equals("false"));
+}
+
+// PR 3: Universal content-phase anti-loop gate across ALL effort tiers
+// (none/low/high/max/persist). Controlled by NEFON_CONTENT_LOOP_GUARD (default 1);
+// when unset, honors legacy NEFON_PERSISTENT_CONTENT_ANTI_LOOP=0 if set.
+inline bool resolve_content_loop_guard_from_env() noexcept
+{
+    const char* s = hf::env::get("NEFON_CONTENT_LOOP_GUARD");
+    if (!s || !s[0]) {
+        return resolve_persistent_content_anti_loop_from_env();
+    }
     char buf[8];
     int n = 0;
     for (const char* p = s; *p != '\0' && n < 7; ++p) {
@@ -2992,6 +4272,8 @@ struct NemoChonkGenParams {
     // client sent tool_choice=="none". Both force the no-tool persistent cue in run_generation.
     bool persistent_tools_budget_exhausted = false;
     bool persistent_tool_choice_none = false;
+    std::string prefill_forced_prefix; // PR 2: forced prefix prepended at effort=none (seeds ToolCallFloodGuard)
+    std::string last_user_text;        // PR 3: last user message text (copy-intent check for prompt-echo guard)
     uint8_t clm_scope_id = 0;                 // optional per-request .clm namespace (0..255)
 };
 
@@ -3064,6 +4346,10 @@ struct NemoChonkGenResult {
     int reasoning_tokens = 0;
     int persistent_verify_passes_used = 0;
     std::string persistent_stop_reason;
+    // PR 2 + PR 3: generic loop / tool-flood guard telemetry (all effort tiers).
+    std::string loop_stop_reason;
+    bool tool_flood_stopped = false;
+    bool prompt_echo_warn = false;
     // B2 (Opus Window #1): separate telemetry flag for the client tool-budget notice
     // (Studio budget notice / tool_choice=="none"). persistent_stop_reason itself is
     // never suffixed — Studio compares it exactly (e.g. == "deadline_exceeded").
@@ -3079,6 +4365,11 @@ struct NemoChonkGenResult {
     size_t clm_accepted_tokens = 0;
     size_t actual_reused_tokens = 0;
 };
+
+// PR 3: CLM sidecar learning must skip loop/tool-flood stops, NEVER normal finish_reason=="length".
+inline bool should_skip_clm_learning_for_result(const NemoChonkGenResult& res) noexcept {
+    return !res.loop_stop_reason.empty() || res.tool_flood_stopped;
+}
 
 struct NemoChonkWarmResult {
     bool ok = false;
@@ -4296,6 +5587,8 @@ private:
     mutable ToolWaitArbitrator tool_wait_arb_;
     std::mutex last_turn_sess_mtx_;
     std::unordered_map<uint64_t, std::pair<std::string, bool>> last_turn_sess_;
+    mutable std::mutex recent_effort_mtx_;
+    std::unordered_map<uint64_t, std::string> recent_efforts_;
     std::atomic<uint64_t> active_ctl_{0};      // (turn_seq << 2) | bits (1=abort, 2=close_think)
     std::atomic<uint64_t> active_turn_seq_{0};
     std::atomic<int> sse_viewers_{0};

@@ -760,6 +760,18 @@ void Mistral5StreamParser::parse_response(
     out_clean_content.clear();
     out_reasoning.clear();
 
+    // Detect whether the raw response ended with an explicit EOS token before stripping </s>.
+    // A bare "[TOOL_CALLS]name[ARGS]" followed by explicit </s> (or by another [TOOL_CALLS])
+    // is a complete zero-arg tool call; without </s> at EOF it is a truncated tail and must be dropped.
+    bool ended_with_eos = false;
+    {
+        std::string_view sv(raw_text);
+        if (sv.size() >= kTagEos.size() &&
+            sv.compare(sv.size() - kTagEos.size(), kTagEos.size(), kTagEos) == 0) {
+            ended_with_eos = true;
+        }
+    }
+
     std::string body;
     strip_think_and_eos(raw_text, &out_reasoning, body);
     out_reasoning = strip_ws(out_reasoning);
@@ -775,10 +787,29 @@ void Mistral5StreamParser::parse_response(
         out_clean_content.append(body, pos, tc_pos - pos);
 
         const size_t name_start = tc_pos + kTagToolCalls.size();
+        const size_t next_tc_before_args = body.find(kTagToolCalls, name_start);
         size_t args_tag = body.find(kTagArgs, name_start);
+        if (next_tc_before_args != std::string::npos &&
+            (args_tag == std::string::npos || next_tc_before_args < args_tag)) {
+            // Empty-arg [TOOL_CALLS]name closed by a following [TOOL_CALLS] (no [ARGS] tag).
+            const std::string empty_fn = strip_ws(
+                std::string_view(body).substr(name_start, next_tc_before_args - name_start));
+            if (!empty_fn.empty()) {
+                out_tool_calls.push_back({
+                    {"id", id_prefix + std::to_string(++call_idx)},
+                    {"type", "function"},
+                    {"function", {
+                        {"name", empty_fn},
+                        {"arguments", "{}"}
+                    }}
+                });
+            }
+            pos = next_tc_before_args;
+            continue;
+        }
         if (args_tag == std::string::npos) {
-            // Incomplete / malformed [TOOL_CALLS] without [ARGS]; preserve as content.
-            out_clean_content.append(body, tc_pos, body.size() - tc_pos);
+            // Incomplete / truncated [TOOL_CALLS] without [ARGS]: drop tail cleanly
+            // (do not emit a bogus call and do not leak raw [TOOL_CALLS] into visible content).
             break;
         }
 
@@ -789,12 +820,14 @@ void Mistral5StreamParser::parse_response(
         size_t json_start = 0;
         size_t json_end = find_balanced_json_end(body, args_start, json_start);
         if (json_end == std::string::npos) {
-            // Check if empty arguments before next [TOOL_CALLS] or end
+            // Empty arguments are valid ONLY when closed by a following [TOOL_CALLS] or explicit </s>.
+            // A stream cut right after [ARGS] (without </s>) or mid-JSON is a truncated tail -> drop cleanly.
             size_t next_tc = body.find(kTagToolCalls, args_start);
             std::string tail = strip_ws(
                 std::string_view(body).substr(args_start,
                     next_tc == std::string::npos ? std::string_view::npos : next_tc - args_start));
-            if (tail.empty() && !fn_name.empty()) {
+            if (tail.empty() && !fn_name.empty() &&
+                (next_tc != std::string::npos || ended_with_eos)) {
                 out_tool_calls.push_back({
                     {"id", id_prefix + std::to_string(++call_idx)},
                     {"type", "function"},
@@ -806,8 +839,7 @@ void Mistral5StreamParser::parse_response(
                 pos = (next_tc == std::string::npos) ? body.size() : next_tc;
                 continue;
             }
-            // Truncated JSON payload -> do not emit partial tool call
-            out_clean_content.append(body, tc_pos, body.size() - tc_pos);
+            // Truncated [TOOL_CALLS]... tail -> drop cleanly (no bogus {} call, no raw leak).
             break;
         }
 
@@ -833,7 +865,7 @@ void Mistral5StreamParser::parse_response(
             });
             pos = json_end;
         } else {
-            out_clean_content.append(body, tc_pos, body.size() - tc_pos);
+            // Malformed / unparseable [TOOL_CALLS] block -> drop tail cleanly (never leak raw markup).
             break;
         }
     }

@@ -13173,7 +13173,11 @@ void sampler_apply_bias_kernel(
     if (m >= M || i >= n_bias) return;
     const int32_t tok = bias_ids[i];
     if (tok >= 0 && tok < V) {
-        logits[static_cast<size_t>(m) * static_cast<size_t>(V) + tok] += bias_vals[i];
+        const float b = bias_vals[i];
+        float& dst = logits[static_cast<size_t>(m) * static_cast<size_t>(V) + tok];
+        // Hard-ban sentinel (<= -1e29f, e.g. [TOOL_CALLS] when forbid_tool_calls or [THINK] at effort=none):
+        // assign directly so large positive logits or prior penalties can never lift a banned token.
+        dst = (b <= -1e29f) ? -1e30f : (dst + b);
     }
 }
 
@@ -13904,11 +13908,8 @@ void launch_sampler_apply_penalties_bias(
     cudaStream_t stream)
 {
     if (M <= 0 || V <= 0 || d_logits == nullptr) return;
-    if (n_bias > 0 && d_bias_ids != nullptr && d_bias_vals != nullptr) {
-        const dim3 grid((n_bias + 255) / 256, M);
-        sampler_apply_bias_kernel<<<grid, 256, 0, stream>>>(
-            d_logits, M, V, d_bias_ids, d_bias_vals, n_bias);
-    }
+    // Apply repetition/presence/frequency penalties FIRST, then logit_bias / hard-bans (-1e30f)
+    // SECOND so multiplicative penalties (e.g. rep_penalty) can never weaken or flip a hard ban.
     const bool has_pen =
         (std::fabs(rep_penalty - 1.0f) > 1e-5f) ||
         (std::fabs(pres_penalty) > 1e-5f) ||
@@ -13919,6 +13920,11 @@ void launch_sampler_apply_penalties_bias(
         sampler_apply_penalties_kernel<<<grid, 256, 0, stream>>>(
             d_logits, M, V, d_pen_ids, d_pen_counts, n_pen,
             d_draft_ids, n_drafts, rep_penalty, pres_penalty, freq_penalty);
+    }
+    if (n_bias > 0 && d_bias_ids != nullptr && d_bias_vals != nullptr) {
+        const dim3 grid((n_bias + 255) / 256, M);
+        sampler_apply_bias_kernel<<<grid, 256, 0, stream>>>(
+            d_logits, M, V, d_bias_ids, d_bias_vals, n_bias);
     }
 }
 
