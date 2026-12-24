@@ -5,6 +5,7 @@
 //   1. k1s_int8_sudot4_kernel              (v_dot4_i32_iu8, M=1..4)
 //   2. k1s_int8_wmma_iu8_kernel            (v_wmma_i32_16x16x16_iu8, M=8..16)
 //   3. lm_head_tiered_654_1dispatch_kernel (1-dispatch 6/5/4 bpw, 1,152 WGs)
+//   4. fused_dlc_gemv_lora_w32_kernel      (DLC=1 + delta*=128 B, VGPR<=32)
 //
 // Compile target (offline ROCm 10.3, gfx1100, Wave32, VOPD=0):
 //   hipcc --offload-arch=gfx1100 -O3 -mllvm -amdgpu-enable-vopd=0 \
@@ -61,6 +62,15 @@ __device__ __forceinline__ float nt_load_f32(const float* ptr) noexcept {
     const uint32_t bits =
         __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(ptr));
     return __builtin_bit_cast(float, bits);
+}
+
+__device__ __forceinline__ float4 nt_load_f4(const float4* ptr) noexcept {
+    using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+    const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ptr));
+    return make_float4(__builtin_bit_cast(float, v[0]),
+                       __builtin_bit_cast(float, v[1]),
+                       __builtin_bit_cast(float, v[2]),
+                       __builtin_bit_cast(float, v[3]));
 }
 
 __device__ __forceinline__ float f16_bits_to_f32_dev(uint16_t bits) noexcept {
@@ -512,6 +522,89 @@ lm_head_tiered_654_1dispatch_kernel(
 }
 
 // ============================================================================
+// Kernel 4: fused_dlc_gemv_lora_w32_kernel (Paket #7 P3)
+//   Grid:  (ceil(M / 2), 1, 1)  -> 2 output rows per Wave32 WG
+//   Block: (32, 1, 1)           -> 1 Wave32, __launch_bounds__(32, 16)
+//
+//   - DLC=1 non-temporal float4 loads on W_stream (global_load_b128 ... dlc),
+//     bypassing the 96 MiB MALL cache so persistent state never thrashes.
+//   - Coprime stride padding k_stride_f4 = k_f4 + pad_f4 (delta*=128 B -> +8).
+//   - Register-only Wave32 butterfly sum reduction (0 B LDS).
+//   - Fused 2-accumulator rank-r LoRA epilogue: y = W_stream * x + B * (A * x).
+//   - Target: VGPR <= 32, 0/0 SGPR/VGPR spills, 0 B LDS, 0 VOPD.
+// ============================================================================
+__global__ void __launch_bounds__(32, 16)
+fused_dlc_gemv_lora_w32_kernel(
+    const float4* __restrict__ W_stream, // [M, k_stride_f4] (DLC=1 streaming!)
+    const float4* __restrict__ x_in,     // [k_f4]           (HOT, MALL-cached!)
+    const float* __restrict__ lora_z,    // [lora_r]         (precomputed A*x, HOT)
+    const float* __restrict__ lora_B,    // [M, lora_r]      (rank-r epilogue)
+    float* __restrict__ y_out,           // [M]
+    uint32_t M,
+    uint32_t k_f4,
+    uint32_t k_stride_f4,
+    uint32_t lora_r)
+{
+    const uint32_t wid = blockIdx.x;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t row0 = wid * kFusedDlcRowsPerWg;
+    const uint32_t row1 = row0 + 1u;
+    const bool valid0 = (row0 < M);
+    const bool valid1 = (row1 < M);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    const float4* w0 = W_stream + static_cast<size_t>(row0) * static_cast<size_t>(k_stride_f4);
+    const float4* w1 = W_stream + static_cast<size_t>(row1) * static_cast<size_t>(k_stride_f4);
+
+    // Main streaming loop: DLC=1 on weights, normal cached load on hot x_in
+    for (uint32_t i = lane; i < k_f4; i += kWaveSize) {
+        const float4 xv = x_in[i];
+        if (valid0) {
+            const float4 wv0 = nt_load_f4(w0 + i);
+            acc0 = __fmaf_rn(wv0.x, xv.x, acc0);
+            acc0 = __fmaf_rn(wv0.y, xv.y, acc0);
+            acc0 = __fmaf_rn(wv0.z, xv.z, acc0);
+            acc0 = __fmaf_rn(wv0.w, xv.w, acc0);
+        }
+        if (valid1) {
+            const float4 wv1 = nt_load_f4(w1 + i);
+            acc1 = __fmaf_rn(wv1.x, xv.x, acc1);
+            acc1 = __fmaf_rn(wv1.y, xv.y, acc1);
+            acc1 = __fmaf_rn(wv1.z, xv.z, acc1);
+            acc1 = __fmaf_rn(wv1.w, xv.w, acc1);
+        }
+    }
+
+    // Reduce both row accumulators in registers (0 B LDS)
+    const float s0 = wave32_sum_reduce(acc0);
+    const float s1 = wave32_sum_reduce(acc1);
+
+    // Fused 2-accumulator low-rank epilogue: B * (A * x)
+    float es0 = 0.0f;
+    float es1 = 0.0f;
+    if (lora_r > 0u) {
+        float e0 = 0.0f;
+        float e1 = 0.0f;
+        const float* b0 = lora_B + static_cast<size_t>(row0) * static_cast<size_t>(lora_r);
+        const float* b1 = lora_B + static_cast<size_t>(row1) * static_cast<size_t>(lora_r);
+        for (uint32_t j = lane; j < lora_r; j += kWaveSize) {
+            const float zj = lora_z[j];
+            if (valid0) e0 = __fmaf_rn(b0[j], zj, e0);
+            if (valid1) e1 = __fmaf_rn(b1[j], zj, e1);
+        }
+        es0 = wave32_sum_reduce(e0);
+        es1 = wave32_sum_reduce(e1);
+    }
+
+    if (lane == 0u) {
+        if (valid0) y_out[row0] = s0 + es0;
+        if (valid1) y_out[row1] = s1 + es1;
+    }
+}
+
+// ============================================================================
 // Graph-Safe Host Launchers (sole TU permitted to launch __global__ kernels)
 // ============================================================================
 bool launch_k1s_int8_sudot4(const K1sSudot4Params& p, StreamHandle stream) {
@@ -551,6 +644,25 @@ bool launch_lm_head_tiered_654_1dispatch(const LmHeadTiered654Params& p, StreamH
         lm_head_tiered_654_1dispatch_kernel, grid, block, 0, stream,
         p.h_in_f16, p.w6_buf, p.w5_buf, p.w4_buf,
         p.row_sc, p.inv_perm, p.logits, p.g6_end_wg, p.g5_end_wg);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& p, StreamHandle stream) {
+    if (!validate_fused_dlc_gemv_lora_params(p)) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(p.W_stream) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(p.x_in) & 15u) != 0u) {
+        return false;
+    }
+    const dim3 grid((p.M + kFusedDlcRowsPerWg - 1u) / kFusedDlcRowsPerWg, 1u, 1u);
+    const dim3 block(kWaveSize, 1u, 1u);
+    hipLaunchKernelGGL(
+        fused_dlc_gemv_lora_w32_kernel, grid, block, 0, stream,
+        reinterpret_cast<const float4*>(p.W_stream),
+        reinterpret_cast<const float4*>(p.x_in),
+        p.lora_z, p.lora_B, p.y_out,
+        p.M, p.k_f4, p.k_stride_f4, p.lora_r);
     return hipGetLastError() == hipSuccess;
 }
 

@@ -34,11 +34,19 @@
 //        - Bit-exact EXL3 mul1 codebook decode (0x83DCD12Du + v_sad_u8 +
 //          FP16 FMA with 0x1eeeu / 0xc931u, matching mcg_codebook.cuh)
 //        - Writes logits through inv_perm[srow] with DLC=1 streaming loads
+//   4. fused_dlc_gemv_lora_w32_kernel (Paket #7 P3)
+//        - Wave32 2-row-per-WG streaming GEMV + fused rank-r LoRA epilogue
+//        - DLC=1 (__builtin_nontemporal_load -> global_load_b128 ... dlc) on
+//          W_stream to bypass the 96 MiB MALL cache
+//        - Coprime stride padding k_stride_f4 = k_f4 + pad_f4 (delta*=128 B
+//          -> pad_f4=8 so gcd=1 across Core-v6 strides 768..4096 B)
+//        - Register-only Wave32 butterfly reduction (0 B LDS), VGPR <= 32,
+//          0/0 spills, __launch_bounds__(32, 16)
 //
 // Invariants:
 //   - Strictly NO __global__ or __device__ definitions in this header.
 //   - Zero VOPD (compiled with -mllvm -amdgpu-enable-vopd=0), zero grid.sync(),
-//     <= 96 VGPR target, 0/0 SGPR/VGPR spills.
+//     <= 96 VGPR target (<= 32 for fused_dlc_gemv_lora_w32), 0/0 SGPR/VGPR spills.
 //   - Self-contained C++20 header: compiles cleanly under both hipcc and plain
 //     g++ (CPU-only tests) with -Wall -Wextra -Werror.
 // ============================================================================
@@ -46,6 +54,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
 #include <hip/hip_runtime.h>
@@ -113,6 +122,12 @@ inline constexpr uint32_t kExl3Mul1Acc = 0x6400u;
 inline constexpr uint16_t kExl3Mul1KInvF16Bits = 0x1eeeu;
 inline constexpr uint16_t kExl3Mul1KBiasF16Bits = 0xc931u;
 
+// Fused DLC=1 GEMV + Rank-r LoRA (Paket #7 P3) geometry constants
+inline constexpr uint32_t kFusedDlcRowsPerWg = 2u;
+inline constexpr uint32_t kFusedDlcCoprimePadBytes = 128u;
+inline constexpr uint32_t kFusedDlcCoprimePadF4 = kFusedDlcCoprimePadBytes / 16u; // 8
+inline constexpr uint32_t kFusedDlcMaxVgprTarget = 32u;
+
 static_assert(kK1sNumGroups * kK1sGroupSize == kK1sTotalRank,
               "R=160 must equal 5 x 32-element groups");
 static_assert(kK1sSlot0Groups + kK1sSlot1Groups + kK1sSlot2Groups == kK1sNumGroups,
@@ -165,6 +180,41 @@ struct LmHeadTiered654Params {
     uint32_t g6_end_wg = 0u;                // Cumulative Tier-6 boundary (WG count in [0, 1152])
     uint32_t g5_end_wg = 0u;                // Cumulative Tier-5 boundary (g6_end_wg <= g5_end_wg <= 1152)
 };
+
+struct FusedDlcGemvLoraParams {
+    const float* W_stream = nullptr;        // [M, k_stride_f4 * 4] (16B-aligned float4 rows, DLC=1)
+    const float* x_in = nullptr;            // [k_f4 * 4] (16B-aligned float4, HOT MALL-cached)
+    const float* lora_z = nullptr;          // [lora_r] precomputed A*x (optional when lora_r == 0)
+    const float* lora_B = nullptr;          // [M, lora_r] rank-r epilogue (optional when lora_r == 0)
+    float* y_out = nullptr;                 // [M] FP32 output
+    uint32_t M = 0u;                        // Output rows (> 0; odd tail guarded)
+    uint32_t k_f4 = 0u;                     // K / 4 (> 0)
+    uint32_t k_stride_f4 = 0u;              // K / 4 + pad_f4 (>= k_f4; +8 for delta*=128 B)
+    uint32_t lora_r = 0u;                   // LoRA rank r (0 = pure GEMV)
+};
+
+// ----------------------------------------------------------------------------
+// Coprime Stride Padding Helper (Paket #7 P3: delta* = 128 B)
+// Returns the byte padding added to row_bytes so (padded_bytes / cache_line_bytes)
+// is coprime (gcd = 1) with num_sets for uniform TCC/MALL set distribution.
+// ----------------------------------------------------------------------------
+inline constexpr uint32_t coprime_stride_pad_bytes(uint32_t row_bytes,
+                                                   uint32_t cache_line_bytes = 128u,
+                                                   uint32_t num_sets = 64u) noexcept {
+    if (cache_line_bytes == 0u || num_sets <= 1u) {
+        return 0u;
+    }
+    const uint32_t lines = (row_bytes + cache_line_bytes - 1u) / cache_line_bytes;
+    const uint32_t base_aligned_bytes = lines * cache_line_bytes;
+    uint32_t pad_lines = 0u;
+    while (std::gcd(lines + pad_lines, num_sets) != 1u) {
+        ++pad_lines;
+        if (pad_lines > num_sets) {
+            break;
+        }
+    }
+    return (base_aligned_bytes - row_bytes) + pad_lines * cache_line_bytes;
+}
 
 // ----------------------------------------------------------------------------
 // Pure Host Parameter Validation Helpers
@@ -229,6 +279,45 @@ inline bool validate_lm_head_tiered_654_params(const LmHeadTiered654Params& p) n
     return true;
 }
 
+inline bool validate_fused_dlc_gemv_lora_params(const FusedDlcGemvLoraParams& p) noexcept {
+    if (!p.W_stream || !p.x_in || !p.y_out) {
+        return false;
+    }
+    if (p.M == 0u || p.k_f4 == 0u || p.k_stride_f4 < p.k_f4) {
+        return false;
+    }
+    if (p.lora_r > 0u && (!p.lora_z || !p.lora_B)) {
+        return false;
+    }
+    return true;
+}
+
+// Pure C++20 reference matching fused_dlc_gemv_lora_w32_kernel:
+//   y[row] = dot(W_stream[row, 0..K-1], x_in[0..K-1]) + dot(lora_B[row, 0..r-1], lora_z[0..r-1])
+inline bool fused_dlc_gemv_lora_cpu_ref(const FusedDlcGemvLoraParams& p) noexcept {
+    if (!validate_fused_dlc_gemv_lora_params(p)) {
+        return false;
+    }
+    const uint32_t K = p.k_f4 * 4u;
+    const size_t row_stride = static_cast<size_t>(p.k_stride_f4) * 4u;
+    for (uint32_t row = 0u; row < p.M; ++row) {
+        const float* w_row = p.W_stream + static_cast<size_t>(row) * row_stride;
+        float acc = 0.0f;
+        for (uint32_t k = 0u; k < K; ++k) {
+            acc = std::fma(w_row[k], p.x_in[k], acc);
+        }
+        float e = 0.0f;
+        if (p.lora_r > 0u) {
+            const float* b_row = p.lora_B + static_cast<size_t>(row) * p.lora_r;
+            for (uint32_t j = 0u; j < p.lora_r; ++j) {
+                e = std::fma(b_row[j], p.lora_z[j], e);
+            }
+        }
+        p.y_out[row] = acc + e;
+    }
+    return true;
+}
+
 // ----------------------------------------------------------------------------
 // Typed Host Launch Declarations (Graph-safe: stream arg, no sync, zero heap)
 // Defined ONLY in csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu on HIP builds.
@@ -238,6 +327,8 @@ bool launch_k1s_int8_sudot4(const K1sSudot4Params& params, StreamHandle stream =
 bool launch_k1s_int8_wmma_iu8(const K1sWmmaIu8Params& params, StreamHandle stream = nullptr);
 bool launch_lm_head_tiered_654_1dispatch(const LmHeadTiered654Params& params,
                                          StreamHandle stream = nullptr);
+bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& params,
+                                    StreamHandle stream = nullptr);
 #else
 inline bool launch_k1s_int8_sudot4(const K1sSudot4Params& params,
                                    StreamHandle stream = nullptr) noexcept {
@@ -255,6 +346,13 @@ inline bool launch_k1s_int8_wmma_iu8(const K1sWmmaIu8Params& params,
 
 inline bool launch_lm_head_tiered_654_1dispatch(const LmHeadTiered654Params& params,
                                                 StreamHandle stream = nullptr) noexcept {
+    (void)params;
+    (void)stream;
+    return false;
+}
+
+inline bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& params,
+                                           StreamHandle stream = nullptr) noexcept {
     (void)params;
     (void)stream;
     return false;

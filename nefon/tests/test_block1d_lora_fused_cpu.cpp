@@ -6,6 +6,7 @@
 //   /tmp/test_block1d_lora_fused_cpu
 
 #define NEFON_RUNTIME_LORA_CPU_ONLY 1
+#include "nemochonk_lora.hpp"
 #include "nemochonk_runtime_lora.cuh"
 
 #include <algorithm>
@@ -811,6 +812,440 @@ void test_degenerate_guards() {
     check(f32_bits(y_dummy) == f32_bits(-1.0f), "degenerate: M=0/out_dim=0/y=nullptr leave memory untouched");
 }
 
+// ----------------------------------------------------------------------------
+// W7-17: K1s_int8 3-Slot Pack + RuntimeLoRAManager + Gate-Off CPU Tests
+// ----------------------------------------------------------------------------
+void quantize_s_vec_i8(
+    const float* s_f32, // [M, 160]
+    uint32_t M,
+    std::vector<int32_t>& s_q8_i32,
+    std::vector<float>& s_scales)
+{
+    namespace kp = hf::nemochonk::k1s_pack;
+    s_q8_i32.assign(static_cast<size_t>(M) * static_cast<size_t>(kp::kPackedI32PerRow), 0);
+    s_scales.assign(static_cast<size_t>(M) * static_cast<size_t>(kp::kNumGroups), 0.0f);
+    for (uint32_t m = 0u; m < M; ++m) {
+        for (int g = 0; g < kp::kNumGroups; ++g) {
+            int8_t q[kp::kGroupSize];
+            const float* src = s_f32 + static_cast<size_t>(m) * kp::kTotalRank + static_cast<size_t>(g) * kp::kGroupSize;
+            const float sc = kp::quantize_group_sym_i8(src, q, kp::kGroupSize);
+            s_scales[static_cast<size_t>(m) * kp::kNumGroups + static_cast<size_t>(g)] = sc;
+            int32_t* dst = s_q8_i32.data() + static_cast<size_t>(m) * kp::kPackedI32PerRow + static_cast<size_t>(g) * kp::kPackedI32PerGrp;
+            std::memcpy(dst, q, kp::kGroupSize);
+        }
+    }
+}
+
+void test_k1s_pack_3slot_full_and_partial() {
+    namespace kp = hf::nemochonk::k1s_pack;
+    using TP = hf::nemochonk::SwiftLoRAAdapter::TargetPair;
+    uint64_t rng = 0x51A7BEEF12340001ULL;
+    constexpr int N_out = 128;
+    constexpr int in_dim = 64;
+    constexpr uint32_t M = 4;
+
+    // Build real SwiftLoRAAdapter::TargetPair slots:
+    //   Slot 0 (r=64): native INT8 PerGroup(32) payload (zero-requant path)
+    //   Slot 1 (r=32): native INT8 PerRow payload (zero-requant path at scale=1.0)
+    //   Slot 2 (r=64): FP32 transposed fallback [rank, N_out]
+    TP tp0;
+    tp0.out_dim = N_out;
+    tp0.in_dim = in_dim;
+    tp0.rank = 64;
+    tp0.int8_payload.rank = 64;
+    tp0.int8_payload.out_dim = N_out;
+    tp0.int8_payload.in_dim = in_dim;
+    tp0.int8_payload.int8_ranks = 64;
+    tp0.int8_payload.b_scale_mode = TP::Int8BScaleMode::PerGroup;
+    tp0.int8_payload.rank_group_size = 32;
+    tp0.int8_payload.populated = true;
+    tp0.int8_payload.a_q8.assign(static_cast<size_t>(64) * in_dim, 1);
+    tp0.int8_payload.a_scales_f16.assign(64, kp::f32_to_f16_bits(0.01f));
+    tp0.int8_payload.b_q8.resize(static_cast<size_t>(N_out) * 64);
+    tp0.int8_payload.b_scales_f16.resize(static_cast<size_t>(N_out) * 2);
+
+    std::vector<float> b_full_ref(static_cast<size_t>(N_out) * kp::kTotalRank, 0.0f);
+    for (int o = 0; o < N_out; ++o) {
+        for (int g = 0; g < 2; ++g) {
+            std::array<float, 32> grp{};
+            for (int j = 0; j < 32; ++j) grp[static_cast<size_t>(j)] = det_rand(rng, 0.4f);
+            int8_t* dq = tp0.int8_payload.b_q8.data() + static_cast<size_t>(o) * 64 + static_cast<size_t>(g) * 32;
+            const float sc = kp::quantize_group_sym_i8(grp.data(), dq, 32);
+            const uint16_t sc_h = kp::f32_to_f16_bits_clamped(sc);
+            tp0.int8_payload.b_scales_f16[static_cast<size_t>(o) * 2 + static_cast<size_t>(g)] = sc_h;
+            const float sc_dec = kp::f16_bits_to_f32(sc_h);
+            for (int j = 0; j < 32; ++j) {
+                b_full_ref[static_cast<size_t>(o) * kp::kTotalRank + static_cast<size_t>(g * 32 + j)] =
+                    static_cast<float>(dq[j]) * sc_dec;
+            }
+        }
+    }
+    check(tp0.int8_payload.valid(), "k1s_pack: tp0 native PerGroup(32) Int8Payload valid");
+
+    TP tp1;
+    tp1.out_dim = N_out;
+    tp1.in_dim = in_dim;
+    tp1.rank = 32;
+    tp1.int8_payload.rank = 32;
+    tp1.int8_payload.out_dim = N_out;
+    tp1.int8_payload.in_dim = in_dim;
+    tp1.int8_payload.int8_ranks = 32;
+    tp1.int8_payload.b_scale_mode = TP::Int8BScaleMode::PerRow;
+    tp1.int8_payload.populated = true;
+    tp1.int8_payload.a_q8.assign(static_cast<size_t>(32) * in_dim, 1);
+    tp1.int8_payload.a_scales_f16.assign(32, kp::f32_to_f16_bits(0.01f));
+    tp1.int8_payload.b_q8.resize(static_cast<size_t>(N_out) * 32);
+    tp1.int8_payload.b_scales_f16.resize(static_cast<size_t>(N_out));
+    for (int o = 0; o < N_out; ++o) {
+        std::array<float, 32> grp{};
+        for (int j = 0; j < 32; ++j) grp[static_cast<size_t>(j)] = det_rand(rng, 0.3f);
+        int8_t* dq = tp1.int8_payload.b_q8.data() + static_cast<size_t>(o) * 32;
+        const float sc = kp::quantize_group_sym_i8(grp.data(), dq, 32);
+        const uint16_t sc_h = kp::f32_to_f16_bits_clamped(sc);
+        tp1.int8_payload.b_scales_f16[static_cast<size_t>(o)] = sc_h;
+        const float sc_dec = kp::f16_bits_to_f32(sc_h);
+        for (int j = 0; j < 32; ++j) {
+            b_full_ref[static_cast<size_t>(o) * kp::kTotalRank + 64 + static_cast<size_t>(j)] =
+                static_cast<float>(dq[j]) * sc_dec;
+        }
+    }
+    check(tp1.int8_payload.valid(), "k1s_pack: tp1 native PerRow Int8Payload valid");
+
+    TP tp2;
+    tp2.out_dim = N_out;
+    tp2.in_dim = in_dim;
+    tp2.rank = 64;
+    tp2.b_transposed = true;
+    tp2.b.resize(static_cast<size_t>(64) * N_out);
+    const float sc2 = 0.75f;
+    for (int k = 0; k < 64; ++k) {
+        for (int o = 0; o < N_out; ++o) {
+            const float v = det_rand(rng, 0.35f);
+            tp2.b[static_cast<size_t>(k) * N_out + static_cast<size_t>(o)] = v;
+            b_full_ref[static_cast<size_t>(o) * kp::kTotalRank + 96 + static_cast<size_t>(k)] = v * sc2;
+        }
+    }
+
+    kp::K1sInt8Packed3SlotTarget packed;
+    std::string err;
+    const bool ok_pack = kp::pack_k1s_int8_3slot_pairs(
+        N_out, &tp0, 1.0f, &tp1, 1.0f, &tp2, sc2, packed, false, &err);
+    check(ok_pack, "k1s_pack: 64+32+64 build succeeds");
+    check(packed.b_q8.size() == static_cast<size_t>(N_out) * 160u, "k1s_pack: b_q8 size N_out*160");
+    check(packed.scale_b_f16.size() == static_cast<size_t>(N_out) * 5u, "k1s_pack: scale_b_f16 size N_out*5");
+    check(!packed.has_dual_hi && packed.b_lo_q8.empty() && packed.scale_b_lo_f16.empty(),
+          "k1s_pack: non-dual leaves b_lo empty");
+
+    // Verify zero-requant bit-exact copy on Slot 0 (PerGroup=32) and Slot 1 (PerRow).
+    bool exact_s0_s1 = true;
+    for (int o = 0; o < N_out; ++o) {
+        const size_t dst_off = static_cast<size_t>(o) * 160u;
+        if (std::memcmp(packed.b_q8.data() + dst_off,
+                        tp0.int8_payload.b_q8.data() + static_cast<size_t>(o) * 64u, 64u) != 0) {
+            exact_s0_s1 = false;
+        }
+        if (packed.scale_b_f16[static_cast<size_t>(o) * 5u + 0u] != tp0.int8_payload.b_scales_f16[static_cast<size_t>(o) * 2u + 0u] ||
+            packed.scale_b_f16[static_cast<size_t>(o) * 5u + 1u] != tp0.int8_payload.b_scales_f16[static_cast<size_t>(o) * 2u + 1u]) {
+            exact_s0_s1 = false;
+        }
+        if (std::memcmp(packed.b_q8.data() + dst_off + 64u,
+                        tp1.int8_payload.b_q8.data() + static_cast<size_t>(o) * 32u, 32u) != 0) {
+            exact_s0_s1 = false;
+        }
+        if (packed.scale_b_f16[static_cast<size_t>(o) * 5u + 2u] != tp1.int8_payload.b_scales_f16[static_cast<size_t>(o)]) {
+            exact_s0_s1 = false;
+        }
+    }
+    check(exact_s0_s1, "k1s_pack: Slot 0 PerGroup(32) & Slot 1 PerRow zero-requant bit-exact");
+
+    // Verify numerical parity + live alpha_0 = 0.0 / 1.0 / 1.15.
+    std::vector<float> s_f32(static_cast<size_t>(M) * kp::kTotalRank);
+    for (float& v : s_f32) v = det_rand(rng, 1.0f);
+    std::vector<int32_t> s_q8;
+    std::vector<float> s_scales;
+    quantize_s_vec_i8(s_f32.data(), M, s_q8, s_scales);
+
+    // Dequantized s for isolating B-packing error.
+    std::vector<float> s_dq(static_cast<size_t>(M) * kp::kTotalRank);
+    for (uint32_t m = 0u; m < M; ++m) {
+        const int8_t* sq = reinterpret_cast<const int8_t*>(s_q8.data() + static_cast<size_t>(m) * kp::kPackedI32PerRow);
+        for (int g = 0; g < kp::kNumGroups; ++g) {
+            const float sc = s_scales[static_cast<size_t>(m) * kp::kNumGroups + static_cast<size_t>(g)];
+            for (int j = 0; j < 32; ++j) {
+                s_dq[static_cast<size_t>(m) * kp::kTotalRank + static_cast<size_t>(g * 32 + j)] =
+                    static_cast<float>(sq[g * 32 + j]) * sc;
+            }
+        }
+    }
+
+    std::vector<float> y_a0(static_cast<size_t>(M) * N_out);
+    std::vector<float> y_a1(static_cast<size_t>(M) * N_out);
+    std::vector<float> y_a115(static_cast<size_t>(M) * N_out);
+    check(kp::eval_k1s_int8_packed_cpu_ref(packed, s_q8.data(), s_scales.data(), M, 0.0f, y_a0.data()),
+          "k1s_pack: eval alpha_0=0.0 succeeds");
+    check(kp::eval_k1s_int8_packed_cpu_ref(packed, s_q8.data(), s_scales.data(), M, 1.0f, y_a1.data()),
+          "k1s_pack: eval alpha_0=1.0 succeeds");
+    check(kp::eval_k1s_int8_packed_cpu_ref(packed, s_q8.data(), s_scales.data(), M, 1.15f, y_a115.data()),
+          "k1s_pack: eval alpha_0=1.15 succeeds");
+
+    // Reject out-of-range alpha_0.
+    check(!kp::eval_k1s_int8_packed_cpu_ref(packed, s_q8.data(), s_scales.data(), M, -0.01f, y_a0.data()),
+          "k1s_pack: rejects alpha_0 < 0.0");
+    check(!kp::eval_k1s_int8_packed_cpu_ref(packed, s_q8.data(), s_scales.data(), M, 1.16f, y_a0.data()),
+          "k1s_pack: rejects alpha_0 > 1.15");
+    check(!kp::eval_k1s_int8_packed_cpu_ref(packed, s_q8.data(), s_scales.data(), M,
+                                            std::numeric_limits<float>::quiet_NaN(), y_a0.data()),
+          "k1s_pack: rejects NaN alpha_0");
+
+    // Check max error vs reference across alpha_0 = 0.0 / 1.0 / 1.15 and linearity of Slot 0 gain.
+    auto max_err_for_alpha = [&](float alpha0, const std::vector<float>& got) -> float {
+        float me = 0.0f;
+        for (uint32_t m = 0u; m < M; ++m) {
+            for (int o = 0; o < N_out; ++o) {
+                float ref = 0.0f;
+                for (int k = 0; k < kp::kTotalRank; ++k) {
+                    const float gain = (k < 64) ? alpha0 : 1.0f;
+                    ref += b_full_ref[static_cast<size_t>(o) * kp::kTotalRank + static_cast<size_t>(k)] *
+                           s_dq[static_cast<size_t>(m) * kp::kTotalRank + static_cast<size_t>(k)] * gain;
+                }
+                me = std::max(me, std::fabs(got[static_cast<size_t>(m) * N_out + static_cast<size_t>(o)] - ref));
+            }
+        }
+        return me;
+    };
+    check(max_err_for_alpha(0.0f, y_a0) < 0.02f, "k1s_pack: alpha_0=0.0 matches ref");
+    check(max_err_for_alpha(1.0f, y_a1) < 0.03f, "k1s_pack: alpha_0=1.0 matches ref");
+    check(max_err_for_alpha(1.15f, y_a115) < 0.035f, "k1s_pack: alpha_0=1.15 matches ref");
+
+    // Exact linearity: (y_a115 - y_a0) == 1.15 * (y_a1 - y_a0).
+    bool alpha_linear = true;
+    for (size_t i = 0; i < y_a0.size(); ++i) {
+        const float lhs = y_a115[i] - y_a0[i];
+        const float rhs = 1.15f * (y_a1[i] - y_a0[i]);
+        if (!approx_eq(lhs, rhs, 1e-5f, 1e-5f)) alpha_linear = false;
+    }
+    check(alpha_linear, "k1s_pack: live alpha_0=1.15 scales Slot 0 linearly relative to alpha_0=0.0");
+
+    // Partial 64+0+32 packing: Slot 1 (group 2) and Slot 2 upper half (group 4) MUST be zero!
+    TP tp2_32;
+    tp2_32.out_dim = N_out;
+    tp2_32.in_dim = in_dim;
+    tp2_32.rank = 32;
+    tp2_32.b_transposed = false;
+    tp2_32.b.resize(static_cast<size_t>(N_out) * 32);
+    for (float& v : tp2_32.b) v = det_rand(rng, 0.3f);
+
+    kp::K1sInt8Packed3SlotTarget partial;
+    check(kp::pack_k1s_int8_3slot_pairs(
+              N_out, &tp0, 1.0f, static_cast<const TP*>(nullptr), 0.0f, &tp2_32, 1.0f, partial, false, &err),
+          "k1s_pack: partial 64+0+32 build succeeds");
+    check(partial.slot_ranks[0] == 64 && partial.slot_ranks[1] == 0 && partial.slot_ranks[2] == 32,
+          "k1s_pack: partial slot_ranks == {64, 0, 32}");
+    bool zero_pad_ok = true;
+    for (int o = 0; o < N_out; ++o) {
+        const size_t base = static_cast<size_t>(o) * 160u;
+        for (int k = 64; k < 96; ++k) {
+            if (partial.b_q8[base + static_cast<size_t>(k)] != 0) zero_pad_ok = false;
+        }
+        for (int k = 128; k < 160; ++k) {
+            if (partial.b_q8[base + static_cast<size_t>(k)] != 0) zero_pad_ok = false;
+        }
+        if (partial.scale_b_f16[static_cast<size_t>(o) * 5u + 2u] != 0u) zero_pad_ok = false;
+        if (partial.scale_b_f16[static_cast<size_t>(o) * 5u + 4u] != 0u) zero_pad_ok = false;
+    }
+    check(zero_pad_ok, "k1s_pack: partial 64+0+32 zero-pads groups 2 and 4 identically");
+
+    // alpha_0=0.0 on partial 64+0+32 must bit-exactly match 0+0+32!
+    kp::K1sInt8Packed3SlotTarget only_s2;
+    check(kp::pack_k1s_int8_3slot_pairs(
+              N_out, static_cast<const TP*>(nullptr), 0.0f,
+              static_cast<const TP*>(nullptr), 0.0f, &tp2_32, 1.0f, only_s2, false, &err),
+          "k1s_pack: 0+0+32 build succeeds");
+    std::vector<float> y_p0(static_cast<size_t>(M) * N_out);
+    std::vector<float> y_s2(static_cast<size_t>(M) * N_out);
+    check(kp::eval_k1s_int8_packed_cpu_ref(partial, s_q8.data(), s_scales.data(), M, 0.0f, y_p0.data()),
+          "k1s_pack: eval partial alpha_0=0.0 ok");
+    check(kp::eval_k1s_int8_packed_cpu_ref(only_s2, s_q8.data(), s_scales.data(), M, 1.0f, y_s2.data()),
+          "k1s_pack: eval 0+0+32 ok");
+    bool exact_zero_alpha = true;
+    for (size_t i = 0; i < y_p0.size(); ++i) {
+        if (f32_bits(y_p0[i]) != f32_bits(y_s2[i])) exact_zero_alpha = false;
+    }
+    check(exact_zero_alpha, "k1s_pack: partial 64+0+32 alpha_0=0.0 is bit-exact with 0+0+32");
+}
+
+void test_k1s_pack_dual_int8_and_vram_core_v6() {
+    namespace kp = hf::nemochonk::k1s_pack;
+    using TP = hf::nemochonk::SwiftLoRAAdapter::TargetPair;
+    uint64_t rng = 0xD0A11A78CAFE0002ULL;
+    constexpr int N_out = 128;
+    constexpr int in_dim = 64;
+    constexpr uint32_t M = 2;
+
+    // Strong outlier on group 0 so Dual-INT8 residual strictly cuts error.
+    TP tp0_f32;
+    tp0_f32.out_dim = N_out;
+    tp0_f32.in_dim = in_dim;
+    tp0_f32.rank = 64;
+    tp0_f32.b_transposed = false;
+    tp0_f32.b.resize(static_cast<size_t>(N_out) * 64);
+    for (int o = 0; o < N_out; ++o) {
+        for (int k = 0; k < 64; ++k) {
+            float v = det_rand(rng, 0.05f);
+            if (k == 0) v = (o & 1) ? 4.0f : -4.0f;
+            tp0_f32.b[static_cast<size_t>(o) * 64 + static_cast<size_t>(k)] = v;
+        }
+    }
+
+    kp::K1sInt8Packed3SlotTarget pk_single, pk_dual;
+    std::string err;
+    check(kp::pack_k1s_int8_3slot_pairs(
+              N_out, &tp0_f32, 1.0f, static_cast<const TP*>(nullptr), 0.0f,
+              static_cast<const TP*>(nullptr), 0.0f, pk_single, false, &err),
+          "k1s_pack: single-INT8 build ok");
+    check(kp::pack_k1s_int8_3slot_pairs(
+              N_out, &tp0_f32, 1.0f, static_cast<const TP*>(nullptr), 0.0f,
+              static_cast<const TP*>(nullptr), 0.0f, pk_dual, true, &err),
+          "k1s_pack: Dual-INT8 FP32 fallback build ok");
+    check(pk_dual.has_dual_hi &&
+          pk_dual.b_lo_q8.size() == static_cast<size_t>(N_out) * 32u &&
+          pk_dual.scale_b_lo_f16.size() == static_cast<size_t>(N_out),
+          "k1s_pack: Dual-INT8 allocates exact B_lo_q8/scale_B_lo_f16 shapes");
+    check(pk_dual.b_vram_bytes() == pk_single.b_vram_bytes() + static_cast<uint64_t>(N_out) * 34u,
+          "k1s_pack: Dual-INT8 exact +34*N_out byte accounting");
+
+    // Verify Dual-INT8 improves accuracy over single INT8 on group 0 outlier matrix.
+    std::vector<float> s_f32(static_cast<size_t>(M) * kp::kTotalRank, 0.0f);
+    for (uint32_t m = 0u; m < M; ++m) {
+        for (int k = 0; k < 32; ++k) s_f32[static_cast<size_t>(m) * kp::kTotalRank + static_cast<size_t>(k)] = det_rand(rng, 1.0f);
+    }
+    std::vector<int32_t> s_q8;
+    std::vector<float> s_scales;
+    quantize_s_vec_i8(s_f32.data(), M, s_q8, s_scales);
+
+    std::vector<float> y_single(static_cast<size_t>(M) * N_out);
+    std::vector<float> y_dual(static_cast<size_t>(M) * N_out);
+    check(kp::eval_k1s_int8_packed_cpu_ref(pk_single, s_q8.data(), s_scales.data(), M, 1.0f, y_single.data()),
+          "k1s_pack: eval single-INT8 ok");
+    check(kp::eval_k1s_int8_packed_cpu_ref(pk_dual, s_q8.data(), s_scales.data(), M, 1.0f, y_dual.data()),
+          "k1s_pack: eval Dual-INT8 ok");
+
+    double mse_single = 0.0, mse_dual = 0.0;
+    for (uint32_t m = 0u; m < M; ++m) {
+        const int8_t* sq = reinterpret_cast<const int8_t*>(s_q8.data() + static_cast<size_t>(m) * kp::kPackedI32PerRow);
+        const float sc0 = s_scales[static_cast<size_t>(m) * kp::kNumGroups];
+        for (int o = 0; o < N_out; ++o) {
+            double ref = 0.0;
+            for (int k = 0; k < 32; ++k) {
+                ref += static_cast<double>(tp0_f32.b[static_cast<size_t>(o) * 64 + static_cast<size_t>(k)]) *
+                       static_cast<double>(sq[k]) * static_cast<double>(sc0);
+            }
+            const double es = static_cast<double>(y_single[static_cast<size_t>(m) * N_out + static_cast<size_t>(o)]) - ref;
+            const double ed = static_cast<double>(y_dual[static_cast<size_t>(m) * N_out + static_cast<size_t>(o)]) - ref;
+            mse_single += es * es;
+            mse_dual += ed * ed;
+        }
+    }
+    check(mse_dual * 10.0 < mse_single, "k1s_pack: Dual-INT8 cuts outlier MSE by >10x vs single-INT8");
+
+    // Native Int8Payload Dual-INT8 copy path (b_hi_q8/b_hi_scales_f16 -> b_lo_q8/scale_b_lo_f16).
+    TP tp0_native;
+    tp0_native.out_dim = N_out;
+    tp0_native.in_dim = in_dim;
+    tp0_native.rank = 64;
+    tp0_native.int8_payload.rank = 64;
+    tp0_native.int8_payload.out_dim = N_out;
+    tp0_native.int8_payload.in_dim = in_dim;
+    tp0_native.int8_payload.int8_ranks = 64;
+    tp0_native.int8_payload.b_scale_mode = TP::Int8BScaleMode::PerGroup;
+    tp0_native.int8_payload.rank_group_size = 32;
+    tp0_native.int8_payload.populated = true;
+    tp0_native.int8_payload.a_q8.assign(static_cast<size_t>(64) * in_dim, 0);
+    tp0_native.int8_payload.a_scales_f16.assign(64, kp::f32_to_f16_bits(0.01f));
+    tp0_native.int8_payload.b_q8.assign(static_cast<size_t>(N_out) * 64, 3);
+    tp0_native.int8_payload.b_scales_f16.assign(static_cast<size_t>(N_out) * 2, kp::f32_to_f16_bits(0.02f));
+    tp0_native.int8_payload.b_hi_q8.assign(static_cast<size_t>(N_out) * 32, -5);
+    tp0_native.int8_payload.b_hi_scales_f16.assign(static_cast<size_t>(N_out), kp::f32_to_f16_bits(0.001f));
+    check(tp0_native.int8_payload.valid(), "k1s_pack: native Dual-INT8 Int8Payload valid");
+    kp::K1sInt8Packed3SlotTarget pk_native_dual;
+    check(kp::pack_k1s_int8_3slot_pairs(
+              N_out, &tp0_native, 1.0f, static_cast<const TP*>(nullptr), 0.0f,
+              static_cast<const TP*>(nullptr), 0.0f, pk_native_dual, false, &err),
+          "k1s_pack: native Dual-INT8 copy build ok");
+    check(pk_native_dual.has_dual_hi &&
+          pk_native_dual.b_lo_q8 == tp0_native.int8_payload.b_hi_q8 &&
+          pk_native_dual.scale_b_lo_f16 == tp0_native.int8_payload.b_hi_scales_f16,
+          "k1s_pack: native Dual-INT8 bit-exact copy of b_hi_q8/b_hi_scales_f16");
+
+    // Exact >=49% VRAM reduction across all 152 Core-v6 targets (3-slot r=192 BF16 -> R=160 K1s_int8).
+    uint64_t total_packed = 0u;
+    uint64_t total_bf16_192 = 0u;
+    uint64_t total_bf16_160 = 0u;
+    int total_targets = 0;
+    for (const auto& t : kp::kCoreV6Targets) {
+        total_targets += t.count;
+        std::vector<int8_t> dummy_q(static_cast<size_t>(t.d_out * 64), 0);
+        std::vector<uint16_t> dummy_sc(static_cast<size_t>(t.d_out * 2), 0u);
+        std::array<kp::K1sPackSlotInput, 3> slots;
+        slots[0] = {64, t.d_out, t.d_in, 1.0f, dummy_q.data(), dummy_sc.data(), nullptr, 2u, 32, nullptr, false, nullptr, nullptr, false};
+        slots[1] = {32, t.d_out, t.d_in, 1.0f, dummy_q.data(), dummy_sc.data(), nullptr, 2u, 32, nullptr, false, nullptr, nullptr, false};
+        slots[2] = {64, t.d_out, t.d_in, 1.0f, dummy_q.data(), dummy_sc.data(), nullptr, 2u, 32, nullptr, false, nullptr, nullptr, false};
+        kp::K1sInt8Packed3SlotTarget pk;
+        check(kp::K1sInt8Packed3SlotTarget::build(t.d_out, slots, pk, &err), "k1s_pack: Core-v6 target build ok");
+        total_packed += pk.vram_bytes() * static_cast<uint64_t>(t.count);
+        total_bf16_192 += pk.bf16_3slot_baseline_bytes(192) * static_cast<uint64_t>(t.count);
+        total_bf16_160 += pk.bf16_3slot_baseline_bytes() * static_cast<uint64_t>(t.count);
+    }
+    const double sav_vs_192 = 1.0 - static_cast<double>(total_packed) / static_cast<double>(total_bf16_192);
+    const double sav_vs_160 = 1.0 - static_cast<double>(total_packed) / static_cast<double>(total_bf16_160);
+    std::printf("[INFO] Core-v6 K1s_int8 (%d targets): packed=%.2f MiB vs BF16 r=192 %.2f MiB (saved %.2f MiB, %.2f%%) | vs BF16 R=160 %.2f MiB (saved %.2f%%)\n",
+                total_targets,
+                static_cast<double>(total_packed) / static_cast<double>(kp::kMiB),
+                static_cast<double>(total_bf16_192) / static_cast<double>(kp::kMiB),
+                static_cast<double>(total_bf16_192 - total_packed) / static_cast<double>(kp::kMiB),
+                sav_vs_192 * 100.0,
+                static_cast<double>(total_bf16_160) / static_cast<double>(kp::kMiB),
+                sav_vs_160 * 100.0);
+    check(total_targets == 152, "k1s_pack: Core-v6 has exactly 152 targets");
+    check(sav_vs_192 >= 0.49, "k1s_pack: Core-v6 152-target VRAM reduction >= 49% vs BF16 r=192");
+}
+
+void test_lora_int8_device_gate_default_off() {
+    using namespace hf::nemochonk;
+    hf::env::unset("NEFON_LORA_INT8_DEVICE");
+    unset_env_raw("MEGASLOT_LORA_INT8_DEVICE");
+
+    // Default MUST be off (strict opt-in).
+    check(!parse_lora_int8_device_env(), "int8_device gate: default unset -> false");
+    check(!lora_int8_device_enabled(), "int8_device gate: cached default -> false");
+
+    for (const char* f : {"0", "false", "FALSE", "off", "no", "maybe", ""}) {
+        set_env_raw("NEFON_LORA_INT8_DEVICE", f);
+        check(!parse_lora_int8_device_env(), "int8_device gate: falsy/non-optin -> false");
+    }
+    for (const char* t : {"1", "true", "TRUE", "on", "ON", "yes", "YES"}) {
+        set_env_raw("NEFON_LORA_INT8_DEVICE", t);
+        check(parse_lora_int8_device_env(), "int8_device gate: strict truthy -> true");
+    }
+
+    // Precedence check: MEGASLOT_LORA_INT8_DEVICE overrides NEFON_LORA_INT8_DEVICE.
+    set_env_raw("NEFON_LORA_INT8_DEVICE", "1");
+    set_env_raw("MEGASLOT_LORA_INT8_DEVICE", "0");
+    check(!parse_lora_int8_device_env(), "int8_device gate: MEGASLOT=0 overrides NEFON=1");
+    unset_env_raw("MEGASLOT_LORA_INT8_DEVICE");
+    unset_env_raw("NEFON_LORA_INT8_DEVICE");
+
+    // RuntimeLoRAManager CPU-only lifecycle & dispatch guard.
+    RuntimeLoRAManager mgr;
+    check(mgr.num_k1s_targets() == 0u, "RuntimeLoRAManager: starts empty");
+    check(mgr.total_k1s_int8_bytes() == 0u, "RuntimeLoRAManager: 0 bytes allocated");
+    check(mgr.find_k1s_target(0) == nullptr, "RuntimeLoRAManager: find_k1s_target(0) null");
+    DeviceK1sInt8Target invalid_t;
+    check(!invalid_t.valid(), "DeviceK1sInt8Target: default invalid");
+    check(!dispatch_k1s_int8_stage2(invalid_t, nullptr, nullptr, nullptr, nullptr, nullptr, 1u, 1.0f),
+          "dispatch_k1s_int8_stage2: CPU-only guard returns false");
+}
+
 } // namespace
 
 int main() {
@@ -820,6 +1255,9 @@ int main() {
     test_phase_gating_and_ystride_padding();
     test_vec4_alignment_and_unpack();
     test_degenerate_guards();
+    test_k1s_pack_3slot_full_and_partial();
+    test_k1s_pack_dual_int8_and_vram_core_v6();
+    test_lora_int8_device_gate_default_off();
 
     std::printf("test_block1d_lora_fused_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

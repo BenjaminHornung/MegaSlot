@@ -425,12 +425,424 @@ void test_split_orvq_cert_pruner() {
     }
 }
 
+// ============================================================================
+// Test D (W7-22 Upgrade A): B*=4 Spectral DP Layout {3,9,28,88}
+// ============================================================================
+void test_spectral_band4_layout() {
+    std::printf("--- Upgrade A: SpectralBand4Layout {3,9,28,88} ---\n");
+
+    using B4 = SplitOrvqCertPruner::SpectralBand4Layout;
+    CHECK(B4::is_valid());
+    CHECK(B4::kBandWidths[0] == 3);
+    CHECK(B4::kBandWidths[1] == 9);
+    CHECK(B4::kBandWidths[2] == 28);
+    CHECK(B4::kBandWidths[3] == 88);
+    CHECK(B4::kBandWidths[0] + B4::kBandWidths[1] + B4::kBandWidths[2] + B4::kBandWidths[3] == 128);
+
+    // Power-law singular-value spectrum for D=128, kappa=150.0 (Paket #7 P2.1)
+    std::array<double, 128> sv{};
+    const double alpha = std::log(150.0) / std::log(128.0);
+    for (size_t i = 0; i < 128; ++i) {
+        sv[i] = std::pow(static_cast<double>(i + 1), -alpha);
+    }
+
+    const double kappa_b3 = SplitOrvqCertPruner::max_band_condition_number_b3(sv);
+    const double kappa_b4 = SplitOrvqCertPruner::max_band_condition_number_b4(sv);
+    const double speedup = kappa_b3 / kappa_b4;
+    std::printf("  D=128, kappa=150: B=3 {16,32,80} max_kappa=%.2f -> B*=4 {3,9,28,88} max_kappa=%.2f (%.2fx tighter)\n",
+                kappa_b3, kappa_b4, speedup);
+    CHECK(kappa_b3 > 17.4 && kappa_b3 < 17.6);
+    CHECK(kappa_b4 > 3.2 && kappa_b4 < 3.3);
+    CHECK(speedup >= 5.0);
+
+    // Fail-closed checks for invalid spectra / bounds
+    auto bad_sv = sv;
+    bad_sv[10] = 0.0;
+    CHECK(std::isinf(SplitOrvqCertPruner::max_band_condition_number_b4(bad_sv)));
+    std::array<size_t, 5> bad_bounds = {0, 3, 12, 40, 127};
+    CHECK(std::isinf(SplitOrvqCertPruner::max_band_condition_number<4>(sv, bad_bounds)));
+
+    // 10,000 signed-w_h 4-head trials verifying 0 FN for 4-band residual accumulation
+    std::mt19937 rng(0xB4D00001u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> wd(-2.0f, 2.0f);
+    constexpr int kTrials = 10000;
+    int fn_fp8 = 0;
+    int fn_raw = 0;
+    for (int t = 0; t < kTrials; ++t) {
+        SplitOrvqCertPruner::QueryVec q{};
+        SplitOrvqCertPruner::WeightVec w{};
+        std::array<float, 128> k_hat{};
+        std::array<float, 128> k_res{};
+        std::array<float, 128> k_true{};
+        for (size_t d = 0; d < 128; ++d) {
+            const float scale = static_cast<float>(sv[d]);
+            k_hat[d] = nd(rng) * scale;
+            k_res[d] = nd(rng) * scale * 0.25f;
+            k_true[d] = k_hat[d] + k_res[d];
+        }
+        const auto r_fp8 = B4::compute_band_residual_norms(k_res, /*apply_fp8_ceil=*/true);
+        const auto r_raw = B4::compute_band_residual_norms(k_res, /*apply_fp8_ceil=*/false);
+
+        SplitOrvqCertPruner::ScoreVec d_hat{};
+        double s_true = 0.0;
+        for (size_t h = 0; h < 4; ++h) {
+            w[h] = wd(rng);
+            for (size_t d = 0; d < 128; ++d) {
+                q[h][d] = nd(rng) * 0.25f;
+            }
+            d_hat[h] = static_cast<float>(dot_f32(q[h], k_hat));
+            s_true += static_cast<double>(w[h]) * relu(dot_f32(q[h], k_true));
+        }
+        const float khat_norm = static_cast<float>(norm_f32(k_hat));
+        const double ub_fp8 = B4::compute_certified_upper_bound(q, w, d_hat, r_fp8, khat_norm);
+        const double ub_raw = B4::compute_certified_upper_bound(q, w, d_hat, r_raw, khat_norm);
+        if (ub_fp8 < s_true) ++fn_fp8;
+        if (ub_raw < s_true) ++fn_raw;
+    }
+    std::printf("  4-band certified UB (%d trials): FN_fp8=%d, FN_raw=%d\n",
+                kTrials, fn_fp8, fn_raw);
+    CHECK(fn_fp8 == 0);
+    CHECK(fn_raw == 0);
+}
+
+// ============================================================================
+// Test E (W7-22 Upgrade B): Feasible-Pruned 16-Pattern Joint Signed-ReLU Bound
+// ============================================================================
+void test_signed_relu_joint_feasible() {
+    std::printf("--- Upgrade B: Feasible-Pruned 16-Pattern Signed-ReLU Bound ---\n");
+
+    std::mt19937 rng(0x7022B002u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> wd(-2.0f, 2.0f);
+    std::uniform_real_distribution<float> rd(0.05f, 1.2f);
+    std::uniform_real_distribution<float> bias_d(-0.6f, 0.6f);
+
+    constexpr int kTrials = 10000;
+    int fn_joint = 0;
+    int fn_naive = 0;
+    int le_naive_count = 0;
+    int strictly_tighter_count = 0;
+    int64_t total_feasible_masks = 0;
+    double sum_ratio_when_pos = 0.0;
+    int count_pos_naive = 0;
+
+    for (int t = 0; t < kTrials; ++t) {
+        float q_vecs[4][128]{};
+        float q_norm[4]{};
+        float w[4]{};
+        float d[4]{};
+        std::array<float, 128> k_hat{};
+        std::array<float, 128> k_res{};
+        std::array<float, 128> k_true{};
+
+        // Mix correlated queries (realistic attention heads) and independent queries
+        std::array<float, 128> shared_dir{};
+        for (size_t i = 0; i < 128; ++i) {
+            shared_dir[i] = nd(rng) * 0.1f;
+            k_hat[i] = nd(rng) * 0.15f;
+            k_res[i] = nd(rng) * 0.05f;
+        }
+        // Rescale k_res to random exact norm <= r_bound
+        const float r_target = rd(rng);
+        const double res_raw_norm = norm_f32(k_res);
+        const double res_scale = (res_raw_norm > 0.0) ? (static_cast<double>(r_target) / res_raw_norm) : 0.0;
+        for (size_t i = 0; i < 128; ++i) {
+            k_res[i] = static_cast<float>(static_cast<double>(k_res[i]) * res_scale);
+            k_true[i] = k_hat[i] + k_res[i];
+        }
+        // Ensure r_bound >= true float norm of (k_true - k_hat)
+        std::array<float, 128> diff_res{};
+        for (size_t i = 0; i < 128; ++i) diff_res[i] = k_true[i] - k_hat[i];
+        const float r_bound = std::nextafter(static_cast<float>(norm_f32(diff_res)),
+                                             std::numeric_limits<float>::infinity());
+
+        const bool use_corr = (t % 2 == 0);
+        const float corr = use_corr ? 0.85f : 0.0f;
+        const float indep = std::sqrt(1.0f - corr * corr);
+        const float b = bias_d(rng);
+
+        // Enforce mixed-sign weights across heads
+        for (size_t h = 0; h < 4; ++h) {
+            w[h] = wd(rng);
+            if (h == 0 && w[h] <= 0.0f) w[h] = std::abs(w[h]) + 0.25f;
+            if (h == 1 && w[h] >= 0.0f) w[h] = -(std::abs(w[h]) + 0.25f);
+
+            double q_sq = 0.0;
+            for (size_t i = 0; i < 128; ++i) {
+                q_vecs[h][i] = corr * shared_dir[i] + indep * (nd(rng) * 0.1f) + (i == 0 ? b * 0.05f : 0.0f);
+                q_sq += static_cast<double>(q_vecs[h][i]) * static_cast<double>(q_vecs[h][i]);
+            }
+            const double qn_exact = std::sqrt(q_sq);
+            float qn_f32 = static_cast<float>(qn_exact);
+            if (static_cast<double>(qn_f32) < qn_exact) {
+                qn_f32 = std::nextafter(qn_f32, std::numeric_limits<float>::infinity());
+            }
+            q_norm[h] = qn_f32;
+        }
+
+        double s_true = 0.0;
+        for (size_t h = 0; h < 4; ++h) {
+            double dh = 0.0;
+            double dt = 0.0;
+            for (size_t i = 0; i < 128; ++i) {
+                dh += static_cast<double>(q_vecs[h][i]) * static_cast<double>(k_hat[i]);
+                dt += static_cast<double>(q_vecs[h][i]) * static_cast<double>(k_true[i]);
+            }
+            d[h] = static_cast<float>(dh);
+            s_true += static_cast<double>(w[h]) * relu(dt);
+        }
+
+        const float khat_norm = std::nextafter(static_cast<float>(norm_f32(k_hat)),
+                                               std::numeric_limits<float>::infinity());
+        int feasible_masks = 0;
+        const double ub_naive = SplitOrvqCertPruner::signed_relu_naive_upper_bound(
+            d, q_norm, w, r_bound, khat_norm);
+        const double ub_joint = SplitOrvqCertPruner::signed_relu_joint_upper_bound_feasible(
+            d, q_norm, w, r_bound, q_vecs, khat_norm, &feasible_masks);
+
+        total_feasible_masks += feasible_masks;
+        if (ub_joint < s_true) ++fn_joint;
+        if (ub_naive < s_true) ++fn_naive;
+        if (ub_joint <= ub_naive) ++le_naive_count;
+        if (ub_joint < ub_naive) ++strictly_tighter_count;
+        if (ub_naive > 1e-6) {
+            sum_ratio_when_pos += ub_joint / ub_naive;
+            ++count_pos_naive;
+        }
+    }
+
+    const double pct_strict = 100.0 * static_cast<double>(strictly_tighter_count) / static_cast<double>(kTrials);
+    const double avg_masks = static_cast<double>(total_feasible_masks) / static_cast<double>(kTrials);
+    const double avg_ratio = (count_pos_naive > 0) ? (sum_ratio_when_pos / count_pos_naive) : 1.0;
+
+    std::printf("  %d trials: FN_joint=%d, FN_naive=%d, UB_joint<=UB_naive=%d/%d (%.1f%%), strictly_tighter=%d (%.1f%%), avg_masks=%.2f/16, avg_ratio=%.3fx\n",
+                kTrials, fn_joint, fn_naive, le_naive_count, kTrials,
+                100.0 * le_naive_count / kTrials,
+                strictly_tighter_count, pct_strict, avg_masks, avg_ratio);
+
+    CHECK(fn_joint == 0);
+    CHECK(fn_naive == 0);
+    CHECK(le_naive_count == kTrials);
+    CHECK(strictly_tighter_count >= 4000); // >= 40%
+    CHECK(avg_masks < 16.0);
+
+    // Fail-closed checks
+    {
+        float d[4] = {0, 0, 0, 0};
+        float qn[4] = {1, 1, 1, 1};
+        float w[4] = {1, -1, 1, -1};
+        float qv[4][128]{};
+        CHECK(std::isinf(SplitOrvqCertPruner::signed_relu_joint_upper_bound_feasible(
+            d, qn, w, -0.1f, qv)));
+        CHECK(std::isinf(SplitOrvqCertPruner::signed_relu_joint_upper_bound_feasible(
+            d, qn, w, std::numeric_limits<float>::quiet_NaN(), qv)));
+        CHECK(std::isinf(SplitOrvqCertPruner::signed_relu_joint_upper_bound_feasible(
+            d, qn, w, 1.0f, nullptr)));
+    }
+}
+
+// ============================================================================
+// Test F (W7-22 Upgrade C): CausalContentBucketScreener (P6, 4096 tok / 64 bkt)
+// ============================================================================
+void test_causal_content_bucket_screener() {
+    std::printf("--- Upgrade C: CausalContentBucketScreener (4096 tok / 64 buckets) ---\n");
+
+    constexpr size_t kNumTokens = 4096;
+    constexpr size_t kNumBuckets = 64;
+    constexpr size_t kTopK = 16;
+
+    CHECK(CausalContentBucketScreener::recommended_bucket_count(kNumTokens) == kNumBuckets);
+
+    std::mt19937 rng(0xC0006464u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> wd(-1.5f, 1.5f);
+
+    // Build 64 well-separated content cluster centers
+    std::vector<CausalContentBucketScreener::KeyVec> centers(kNumBuckets);
+    for (size_t c = 0; c < kNumBuckets; ++c) {
+        for (size_t d = 0; d < 128; ++d) {
+            centers[c][d] = nd(rng) * 0.6f;
+        }
+    }
+
+    // Generate 4096 tokens cycling across clusters so early prefixes cover all clusters
+    std::vector<CausalContentBucketScreener::KeyVec> keys(kNumTokens);
+    for (size_t t = 0; t < kNumTokens; ++t) {
+        const auto& ctr = centers[t % kNumBuckets];
+        for (size_t d = 0; d < 128; ++d) {
+            keys[t][d] = ctr[d] + nd(rng) * 0.025f;
+        }
+    }
+
+    // Screener 1: Online causal seeding (zero future knowledge even in centroids)
+    CausalContentBucketScreener screener(kNumBuckets);
+    // Screener 2: Explicit pre-initialized centroids
+    CausalContentBucketScreener screener_fixed(kNumBuckets);
+    screener_fixed.init_centroids(centers);
+
+    const std::vector<uint32_t> query_ts = {64u, 512u, 1024u, 2048u, 4095u};
+    int fn_total = 0;
+    int future_leaks = 0;
+    int mutability_leaks = 0;
+    double skip_sum = 0.0;
+    int query_count = 0;
+
+    // Insert progressively and verify future invariance at each checkpoint!
+    size_t inserted_up_to = 0;
+    for (uint32_t t_q : query_ts) {
+        while (inserted_up_to <= static_cast<size_t>(t_q)) {
+            screener.insert(static_cast<uint32_t>(inserted_up_to), keys[inserted_up_to]);
+            screener_fixed.insert(static_cast<uint32_t>(inserted_up_to), keys[inserted_up_to]);
+            ++inserted_up_to;
+        }
+
+        // Test 5 mixed-sign queries at this t_q
+        for (int qi = 0; qi < 5; ++qi) {
+            CausalContentBucketScreener::QueryVec q{};
+            CausalContentBucketScreener::WeightVec w{};
+            const auto& target_ctr = centers[(t_q + qi * 13) % kNumBuckets];
+            for (size_t h = 0; h < 4; ++h) {
+                w[h] = wd(rng);
+                if (h == 0) w[h] = std::abs(w[h]) + 0.5f;
+                if (h == 1) w[h] = -(std::abs(w[h]) + 0.5f);
+                const float sign = (h == 1) ? -0.5f : 0.8f;
+                for (size_t d = 0; d < 128; ++d) {
+                    q[h][d] = sign * target_ctr[d] + nd(rng) * 0.08f;
+                }
+            }
+
+            // Brute-force exact causal Top-K over [0, t_q]
+            std::vector<CausalContentBucketScreener::ScoredToken> bf;
+            bf.reserve(static_cast<size_t>(t_q) + 1);
+            for (uint32_t t = 0; t <= t_q; ++t) {
+                bf.push_back({t, CausalContentBucketScreener::exact_relu_score(q, w, keys[t])});
+            }
+            std::sort(bf.begin(), bf.end(), [](const auto& a, const auto& b) {
+                return (a.score != b.score) ? (a.score > b.score) : (a.token_id < b.token_id);
+            });
+            if (bf.size() > kTopK) bf.resize(kTopK);
+
+            std::vector<CausalContentBucketScreener::ScoredToken> got;
+            CausalContentBucketScreener::QueryStats st{};
+            screener.query_topk(t_q, kTopK, q, w, got, &st);
+
+            // Check 0 future leakage
+            for (const auto& item : got) {
+                if (item.token_id > t_q) ++future_leaks;
+            }
+            // Check 0 FN vs brute force
+            CHECK(got.size() == bf.size());
+            std::unordered_set<uint32_t> got_ids;
+            for (const auto& item : got) got_ids.insert(item.token_id);
+            for (const auto& ref : bf) {
+                if (!got_ids.contains(ref.token_id)) {
+                    ++fn_total;
+                }
+            }
+
+            // Also verify fixed-centroid screener parity
+            std::vector<CausalContentBucketScreener::ScoredToken> got_fixed;
+            screener_fixed.query_topk(t_q, kTopK, q, w, got_fixed, nullptr);
+            CHECK(got_fixed.size() == bf.size());
+            for (size_t k = 0; k < bf.size(); ++k) {
+                if (got_fixed[k].token_id != bf[k].token_id) ++fn_total;
+            }
+
+            skip_sum += st.bucket_skip_ratio();
+            ++query_count;
+        }
+    }
+
+    // Verify strictly zero future leakage under future insertion:
+    // Query t_q=600 BEFORE and AFTER inserting 3495 extra future tokens.
+    {
+        CausalContentBucketScreener s_past(kNumBuckets);
+        for (uint32_t t = 0; t <= 600; ++t) {
+            s_past.insert(t, keys[t]);
+        }
+        CausalContentBucketScreener::QueryVec q{};
+        CausalContentBucketScreener::WeightVec w = {1.2f, -0.7f, 0.5f, -0.4f};
+        for (size_t h = 0; h < 4; ++h) {
+            for (size_t d = 0; d < 128; ++d) {
+                q[h][d] = centers[(h * 7) % kNumBuckets][d] + nd(rng) * 0.05f;
+            }
+        }
+        std::vector<CausalContentBucketScreener::ScoredToken> before, after;
+        CausalContentBucketScreener::QueryStats st_before{}, st_after{};
+        s_past.query_topk(600u, kTopK, q, w, before, &st_before);
+
+        for (uint32_t t = 601; t < kNumTokens; ++t) {
+            s_past.insert(t, keys[t]);
+        }
+        s_past.query_topk(600u, kTopK, q, w, after, &st_after);
+
+        if (before.size() != after.size() ||
+            st_before.buckets_skipped != st_after.buckets_skipped ||
+            st_before.keys_scanned != st_after.keys_scanned) {
+            ++mutability_leaks;
+        } else {
+            for (size_t i = 0; i < before.size(); ++i) {
+                if (before[i].token_id != after[i].token_id ||
+                    before[i].score != after[i].score) {
+                    ++mutability_leaks;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Verify out-of-order insertion matches brute-force causal Top-K
+    {
+        CausalContentBucketScreener s_ooo(16);
+        std::vector<uint32_t> order;
+        for (uint32_t t = 0; t < 256; ++t) order.push_back(t);
+        std::shuffle(order.begin(), order.end(), rng);
+        for (uint32_t t : order) s_ooo.insert(t, keys[t]);
+
+        CausalContentBucketScreener::QueryVec q{};
+        CausalContentBucketScreener::WeightVec w = {1.0f, -1.0f, 0.5f, -0.3f};
+        for (size_t h = 0; h < 4; ++h) {
+            for (size_t d = 0; d < 128; ++d) q[h][d] = nd(rng) * 0.2f;
+        }
+        std::vector<CausalContentBucketScreener::ScoredToken> got;
+        s_ooo.query_topk(127u, 8, q, w, got, nullptr);
+        for (const auto& item : got) {
+            if (item.token_id > 127u) ++future_leaks;
+        }
+        std::vector<CausalContentBucketScreener::ScoredToken> bf;
+        for (uint32_t t = 0; t <= 127u; ++t) {
+            bf.push_back({t, CausalContentBucketScreener::exact_relu_score(q, w, keys[t])});
+        }
+        std::sort(bf.begin(), bf.end(), [](const auto& a, const auto& b) {
+            return (a.score != b.score) ? (a.score > b.score) : (a.token_id < b.token_id);
+        });
+        bf.resize(8);
+        CHECK(got.size() == bf.size());
+        for (size_t i = 0; i < bf.size(); ++i) {
+            if (got[i].token_id != bf[i].token_id) ++fn_total;
+        }
+    }
+
+    const double avg_skip = skip_sum / static_cast<double>(query_count);
+    std::printf("  Causal screener (4096 tok / 64 bkt, %d queries): FN=%d, future_leaks=%d, mutability_leaks=%d, avg_bucket_skip=%.1f%%\n",
+                query_count, fn_total, future_leaks, mutability_leaks, avg_skip * 100.0);
+
+    CHECK(fn_total == 0);
+    CHECK(future_leaks == 0);
+    CHECK(mutability_leaks == 0);
+    CHECK(avg_skip >= 0.50);
+}
+
 } // namespace
 
 int main() {
     test_successor_injection_tracker();
     test_sid_cache_working_set();
     test_split_orvq_cert_pruner();
+    test_spectral_band4_layout();
+    test_signed_relu_joint_feasible();
+    test_causal_content_bucket_screener();
 
     std::printf("\nSUMMARY: %d passed, %d failed\n", g_checks_passed, g_checks_failed);
     return (g_checks_failed == 0) ? 0 : 1;

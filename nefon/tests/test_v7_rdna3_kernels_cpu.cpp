@@ -1064,6 +1064,139 @@ void test_alpha0_live_scaling() {
     std::printf("[PASS] test_alpha0_live_scaling (alphas=[0..1.15], max_lin_err=%.3e)\n", max_lin_err);
 }
 
+// ----------------------------------------------------------------------------
+// Test 8: Paket #7 P3 fused_dlc_gemv_lora_w32 CPU Reference & Coprime Pad
+// ----------------------------------------------------------------------------
+void test_fused_dlc_gemv_lora_cpu() {
+    // 1. Coprime stride padding verification for Core-v6 strides {768, 2048, 3072, 4096}
+    CHECK(kFusedDlcRowsPerWg == 2u);
+    CHECK(kFusedDlcCoprimePadBytes == 128u);
+    CHECK(kFusedDlcCoprimePadF4 == 8u);
+    CHECK(kFusedDlcMaxVgprTarget == 32u);
+
+    constexpr std::array<uint32_t, 4> kCoreV6Strides = {768u, 2048u, 3072u, 4096u};
+    for (uint32_t s : kCoreV6Strides) {
+        const uint32_t pad = coprime_stride_pad_bytes(s, 128u, 64u);
+        CHECK(pad == 128u);
+        const uint32_t padded_bytes = s + pad;
+        CHECK((padded_bytes % 128u) == 0u);
+        CHECK(std::gcd(padded_bytes / 128u, 64u) == 1u);
+    }
+    // Already-odd cache-line count (7 * 128 = 896 B) needs 0 B pad
+    CHECK(coprime_stride_pad_bytes(896u, 128u, 64u) == 0u);
+
+    // 2. Parameter validation & non-HIP stub check
+    float dummy = 0.0f;
+    FusedDlcGemvLoraParams vp{};
+    vp.W_stream = &dummy;
+    vp.x_in = &dummy;
+    vp.y_out = &dummy;
+    vp.M = 1u;
+    vp.k_f4 = 1u;
+    vp.k_stride_f4 = 1u;
+    vp.lora_r = 0u;
+    CHECK(validate_fused_dlc_gemv_lora_params(vp));
+    CHECK(!launch_fused_dlc_gemv_lora_w32(vp)); // CPU-only stub
+    vp.lora_r = 16u;
+    CHECK(!validate_fused_dlc_gemv_lora_params(vp)); // null lora_z/lora_B
+    vp.lora_z = &dummy;
+    vp.lora_B = &dummy;
+    CHECK(validate_fused_dlc_gemv_lora_params(vp));
+    vp.k_stride_f4 = 0u;
+    CHECK(!validate_fused_dlc_gemv_lora_params(vp)); // stride < k_f4
+
+    // 3. Numerical parity vs FP64: (M=128, K=768, pad=+128B, r=32), odd M=127 tail, r=0
+    std::mt19937 rng(20260723u);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    constexpr uint32_t kK = 768u;
+    constexpr uint32_t kKf4 = kK / 4u;
+    constexpr uint32_t kPadF4 = kFusedDlcCoprimePadF4; // +128 B = +8 float4 = +32 floats
+    constexpr uint32_t kStrideF4 = kKf4 + kPadF4;
+    constexpr uint32_t kStrideF = kStrideF4 * 4u;
+    constexpr uint32_t kR = 32u;
+
+    struct Case {
+        uint32_t M;
+        uint32_t r;
+        const char* name;
+    };
+    const std::array<Case, 3> cases = {{
+        {128u, kR, "M=128,K=768,pad=+128B,r=32"},
+        {127u, kR, "M=127(odd),K=768,pad=+128B,r=32"},
+        {128u, 0u, "M=128,K=768,pad=+128B,r=0"},
+    }};
+
+    double worst_rel_l2 = 0.0;
+    for (const auto& c : cases) {
+        // Fill padding region with NaN sentinel to prove padding is never read
+        std::vector<float> W(static_cast<size_t>(c.M) * kStrideF,
+                             std::numeric_limits<float>::quiet_NaN());
+        for (uint32_t row = 0u; row < c.M; ++row) {
+            float* wrow = W.data() + static_cast<size_t>(row) * kStrideF;
+            for (uint32_t k = 0u; k < kK; ++k) {
+                wrow[k] = dist(rng);
+            }
+        }
+        std::vector<float> x(kK);
+        for (float& v : x) v = dist(rng);
+
+        std::vector<float> z(c.r);
+        std::vector<float> B(static_cast<size_t>(c.M) * c.r);
+        for (float& v : z) v = dist(rng);
+        for (float& v : B) v = dist(rng);
+
+        std::vector<float> y(c.M, -9999.0f);
+        FusedDlcGemvLoraParams p{};
+        p.W_stream = W.data();
+        p.x_in = x.data();
+        p.lora_z = (c.r > 0u) ? z.data() : nullptr;
+        p.lora_B = (c.r > 0u) ? B.data() : nullptr;
+        p.y_out = y.data();
+        p.M = c.M;
+        p.k_f4 = kKf4;
+        p.k_stride_f4 = kStrideF4;
+        p.lora_r = c.r;
+
+        CHECK(fused_dlc_gemv_lora_cpu_ref(p));
+
+        double diff_sq = 0.0;
+        double ref_sq = 0.0;
+        double max_abs = 0.0;
+        double max_rel = 0.0;
+        for (uint32_t row = 0u; row < c.M; ++row) {
+            CHECK(std::isfinite(y[row]));
+            const float* wrow = W.data() + static_cast<size_t>(row) * kStrideF;
+            double acc = 0.0;
+            for (uint32_t k = 0u; k < kK; ++k) {
+                acc += static_cast<double>(wrow[k]) * static_cast<double>(x[k]);
+            }
+            double e = 0.0;
+            if (c.r > 0u) {
+                const float* brow = B.data() + static_cast<size_t>(row) * c.r;
+                for (uint32_t j = 0u; j < c.r; ++j) {
+                    e += static_cast<double>(brow[j]) * static_cast<double>(z[j]);
+                }
+            }
+            const double ref = acc + e;
+            const double abs_err = std::fabs(static_cast<double>(y[row]) - ref);
+            diff_sq += abs_err * abs_err;
+            ref_sq += ref * ref;
+            max_abs = std::max(max_abs, abs_err);
+            max_rel = std::max(max_rel, abs_err / std::max(std::fabs(ref), 1.0));
+        }
+        const double rel_l2 = std::sqrt(diff_sq) / std::max(std::sqrt(ref_sq), 1e-6);
+        worst_rel_l2 = std::max(worst_rel_l2, rel_l2);
+        CHECK(rel_l2 < 1e-5);
+        CHECK(max_rel < 1e-5);
+        std::printf("    case %s: rel_l2=%.3e max_rel=%.3e max_abs=%.3e\n",
+                    c.name, rel_l2, max_rel, max_abs);
+    }
+
+    std::printf("[PASS] test_fused_dlc_gemv_lora_cpu (coprime gcd=1, worst_rel_l2=%.3e)\n",
+                worst_rel_l2);
+}
+
 }  // namespace
 
 int main() {
@@ -1074,6 +1207,7 @@ int main() {
     test_k1s_wmma_iu8_parity();
     test_opdiag_100x_isolation();
     test_alpha0_live_scaling();
+    test_fused_dlc_gemv_lora_cpu();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);

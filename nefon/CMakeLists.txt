@@ -865,6 +865,24 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_prefill_planner_cpu COMMAND test_prefill_planner_cpu)
 
+    # CPU-only: Wave-7F Tiered 6/5/4 lm_head Quantizer, Bit-Exact Packer & Bijection Verifier.
+    add_executable(test_lm_head_654_cpu tests/test_lm_head_654_cpu.cpp)
+    target_include_directories(test_lm_head_654_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_lm_head_654_cpu COMMAND test_lm_head_654_cpu)
+
+    # CPU-only: Wave-7F Core-v6/v7 Superblock-4096 MoE Dispatch & SpecFork-GDP 7-Slot Adapter.
+    add_executable(test_superblock_router_cpu tests/test_superblock_router_cpu.cpp)
+    target_include_directories(test_superblock_router_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_superblock_router_cpu COMMAND test_superblock_router_cpu)
+
+    # CPU-only: Wave-7G Paket #7 P4 / Packet #14 P1 Adaptive MTP Draft Length K*(alpha) Controller.
+    add_executable(test_adaptive_mtp_k_cpu tests/test_adaptive_mtp_k_cpu.cpp)
+    target_include_directories(test_adaptive_mtp_k_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_adaptive_mtp_k_cpu COMMAND test_adaptive_mtp_k_cpu)
+
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
     target_include_directories(test_gdp_wy_shadow_cpu PRIVATE

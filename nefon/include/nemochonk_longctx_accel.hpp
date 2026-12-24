@@ -1,12 +1,14 @@
 #pragma once
 
 // nemochonk_longctx_accel.hpp
-// Paket #6 Long-Context (1M -> 8M) Three-Pillar Accelerator (header-only C++20, stdlib only).
+// Paket #6/#7 Long-Context (1M -> 8M) Accelerator (header-only C++20, stdlib only).
 //
 // Components:
-//   A) SuccessorInjectionTracker  (0 MiB VRAM, causal copy-chain recall recovery, recall_mono)
-//   B) SidCacheWorkingSet         (2.25 MiB K_ext=4096 + top-256 norm pins + 1-Lipschitz 0-FN gate + M=4 KV dedup)
-//   C) SplitOrvqCertPruner        (504.7 MiB <= 512 MiB @ 8M, B=3 orthogonal bands, signed-w_h 0-FN cert pruning)
+//   A) SuccessorInjectionTracker   (0 MiB VRAM, causal copy-chain recall recovery, recall_mono)
+//   B) SidCacheWorkingSet          (2.25 MiB K_ext=4096 + top-256 norm pins + 1-Lipschitz 0-FN gate + M=4 KV dedup)
+//   C) SplitOrvqCertPruner         (504.7 MiB <= 512 MiB @ 8M, B=3 legacy + B*=4 {3,9,28,88} spectral DP,
+//                                   feasible-pruned 16-pattern joint signed-ReLU 0-FN cert pruning)
+//   D) CausalContentBucketScreener (Paket #7 P6, M_c = sqrt(L) causal buckets, 0 future leakage, 0 FN)
 
 #include <algorithm>
 #include <array>
@@ -531,6 +533,772 @@ public:
         }
         return s_ub < tau_k;
     }
+
+    // ------------------------------------------------------------------------
+    // Paket #7 Upgrade A: B*=4 Exponential Spectral Band DP Layout {3,9,28,88}
+    // ------------------------------------------------------------------------
+    // For D=128, kappa=150, reduces max within-band condition number from
+    // 17.52 (fixed {16,32,80}) down to 3.24 ({3,9,28,88}) — 5.4x tighter!
+    struct SpectralBand4Layout {
+        static constexpr size_t kNumBands = 4;
+        static constexpr size_t kHeadDim = SplitOrvqCertPruner::kHeadDim;
+        static constexpr std::array<size_t, kNumBands> kBandWidths = {3, 9, 28, 88};
+        static constexpr std::array<size_t, kNumBands + 1> kBandBounds = {0, 3, 12, 40, 128};
+
+        using ResidualVec = std::array<float, kNumBands>;
+
+        static constexpr bool is_valid() noexcept {
+            if (kBandBounds[0] != 0 || kBandBounds[kNumBands] != kHeadDim) {
+                return false;
+            }
+            size_t sum = 0;
+            for (size_t b = 0; b < kNumBands; ++b) {
+                if (kBandWidths[b] == 0) {
+                    return false;
+                }
+                if (kBandBounds[b + 1] <= kBandBounds[b] ||
+                    (kBandBounds[b + 1] - kBandBounds[b]) != kBandWidths[b]) {
+                    return false;
+                }
+                sum += kBandWidths[b];
+            }
+            return sum == kHeadDim;
+        }
+
+        // Exact 4-band residual L2 norms ||r_b||_2 accumulated in double precision,
+        // rounded UP to float (and optionally FP8 E4M3FN ceiling) so bounds stay 0-FN.
+        static ResidualVec compute_band_residual_norms(
+            const std::array<float, kHeadDim>& residual,
+            bool apply_fp8_ceil = true) noexcept {
+            ResidualVec out{};
+            for (size_t b = 0; b < kNumBands; ++b) {
+                double sq = 0.0;
+                bool finite = true;
+                for (size_t d = kBandBounds[b]; d < kBandBounds[b + 1]; ++d) {
+                    const double v = static_cast<double>(residual[d]);
+                    if (!std::isfinite(v)) {
+                        finite = false;
+                        break;
+                    }
+                    sq += v * v;
+                }
+                if (!finite || !std::isfinite(sq)) {
+                    out[b] = std::numeric_limits<float>::infinity();
+                    continue;
+                }
+                const double exact_norm = std::sqrt(sq);
+                float r_f32 = static_cast<float>(exact_norm);
+                if (static_cast<double>(r_f32) < exact_norm) {
+                    r_f32 = std::nextafter(r_f32, std::numeric_limits<float>::infinity());
+                }
+                out[b] = apply_fp8_ceil ? SplitOrvqCertPruner::fp8_ceil_bound(r_f32) : r_f32;
+            }
+            return out;
+        }
+
+        // Exact 4-band per-head error bound:
+        //   delta_h = sum_{b=0..3} ||q_{h,b}||_2 * r_band[b] + gamma_128 * ||q_h||_2 * ||k_hat||_2
+        static double accumulate_head_error_bound(
+            const std::array<float, kHeadDim>& q_h,
+            const ResidualVec& r_band,
+            float k_hat_norm) noexcept {
+            if (!std::isfinite(k_hat_norm) || k_hat_norm < 0.0f) {
+                return std::numeric_limits<double>::infinity();
+            }
+            double q_sq_total = 0.0;
+            double band_term = 0.0;
+            for (size_t b = 0; b < kNumBands; ++b) {
+                if (!std::isfinite(r_band[b]) || r_band[b] < 0.0f) {
+                    return std::numeric_limits<double>::infinity();
+                }
+                double q_sq_b = 0.0;
+                for (size_t d = kBandBounds[b]; d < kBandBounds[b + 1]; ++d) {
+                    const double qd = static_cast<double>(q_h[d]);
+                    if (!std::isfinite(qd)) {
+                        return std::numeric_limits<double>::infinity();
+                    }
+                    q_sq_b += qd * qd;
+                }
+                q_sq_total += q_sq_b;
+                band_term += std::sqrt(q_sq_b) * static_cast<double>(r_band[b]);
+            }
+            const double q_norm = std::sqrt(q_sq_total);
+            const double delta_h = band_term + kGamma128 * q_norm * static_cast<double>(k_hat_norm);
+            return std::isfinite(delta_h) ? delta_h : std::numeric_limits<double>::infinity();
+        }
+
+        // 4-band signed-w_h certified upper bound (0 FN).
+        static double compute_certified_upper_bound(
+            const QueryVec& q,
+            const WeightVec& w,
+            const ScoreVec& d_hat,
+            const ResidualVec& r_ceil,
+            float k_hat_norm) noexcept {
+            double s_ub = 0.0;
+            for (size_t h = 0; h < kNumHeads; ++h) {
+                const double wh = static_cast<double>(w[h]);
+                const double dh = static_cast<double>(d_hat[h]);
+                if (!std::isfinite(wh) || !std::isfinite(dh)) {
+                    return std::numeric_limits<double>::infinity();
+                }
+                const double delta_h = accumulate_head_error_bound(q[h], r_ceil, k_hat_norm);
+                if (!std::isfinite(delta_h)) {
+                    return std::numeric_limits<double>::infinity();
+                }
+                if (wh >= 0.0) {
+                    s_ub += wh * std::max(0.0, dh + delta_h);
+                } else {
+                    s_ub += wh * std::max(0.0, dh - delta_h);
+                }
+            }
+            if (std::isfinite(s_ub)) {
+                s_ub = std::nextafter(s_ub, std::numeric_limits<double>::infinity());
+            }
+            return s_ub;
+        }
+    };
+
+    using Band4ResidualVec = SpectralBand4Layout::ResidualVec;
+
+    // Max within-band condition number max_b (max_{d in b} s_d / min_{d in b} s_d)
+    // for any valid partition bounds covering [0, kHeadDim). Fail-closed (+inf) on invalid input.
+    template <size_t B>
+    static double max_band_condition_number(const std::array<double, kHeadDim>& singular_values,
+                                            const std::array<size_t, B + 1>& bounds) noexcept {
+        if constexpr (B == 0) {
+            return std::numeric_limits<double>::infinity();
+        }
+        if (bounds[0] != 0 || bounds[B] != kHeadDim) {
+            return std::numeric_limits<double>::infinity();
+        }
+        double max_kappa = 0.0;
+        for (size_t b = 0; b < B; ++b) {
+            if (bounds[b + 1] <= bounds[b]) {
+                return std::numeric_limits<double>::infinity();
+            }
+            double s_max = 0.0;
+            double s_min = std::numeric_limits<double>::infinity();
+            for (size_t d = bounds[b]; d < bounds[b + 1]; ++d) {
+                const double v = singular_values[d];
+                if (!std::isfinite(v) || v <= 0.0) {
+                    return std::numeric_limits<double>::infinity();
+                }
+                s_max = std::max(s_max, v);
+                s_min = std::min(s_min, v);
+            }
+            max_kappa = std::max(max_kappa, s_max / s_min);
+        }
+        return max_kappa;
+    }
+
+    template <size_t B>
+    static double max_band_condition_number(const std::array<float, kHeadDim>& singular_values,
+                                            const std::array<size_t, B + 1>& bounds) noexcept {
+        std::array<double, kHeadDim> sv_d{};
+        for (size_t d = 0; d < kHeadDim; ++d) {
+            sv_d[d] = static_cast<double>(singular_values[d]);
+        }
+        return max_band_condition_number<B>(sv_d, bounds);
+    }
+
+    static double max_band_condition_number_b3(
+        const std::array<double, kHeadDim>& singular_values) noexcept {
+        return max_band_condition_number<kNumBands>(singular_values, kBandBounds);
+    }
+
+    static double max_band_condition_number_b4(
+        const std::array<double, kHeadDim>& singular_values) noexcept {
+        return max_band_condition_number<SpectralBand4Layout::kNumBands>(
+            singular_values, SpectralBand4Layout::kBandBounds);
+    }
+
+    // ------------------------------------------------------------------------
+    // Paket #7 Upgrade B: Feasible-Pruned 16-Pattern Joint Signed-ReLU Bound
+    // ------------------------------------------------------------------------
+    // Naive per-head signed-ReLU Cauchy-Schwarz upper bound with upward FP64 guard.
+    static double signed_relu_naive_upper_bound(const float d[kNumHeads],
+                                                const float q_norm[kNumHeads],
+                                                const float w[kNumHeads],
+                                                float r_bound,
+                                                float k_hat_norm = 0.0f) noexcept {
+        if (!d || !q_norm || !w || !std::isfinite(r_bound) || r_bound < 0.0f ||
+            !std::isfinite(k_hat_norm) || k_hat_norm < 0.0f) {
+            return std::numeric_limits<double>::infinity();
+        }
+        constexpr double kF64ErrGuard = 1.0 + 1e-13;
+        const double r = static_cast<double>(r_bound);
+        const double khat_n = static_cast<double>(k_hat_norm);
+
+        double s_ub = 0.0;
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            const double dh = static_cast<double>(d[h]);
+            const double qn = static_cast<double>(q_norm[h]);
+            const double wh = static_cast<double>(w[h]);
+            if (!std::isfinite(dh) || !std::isfinite(qn) || qn < 0.0 || !std::isfinite(wh)) {
+                return std::numeric_limits<double>::infinity();
+            }
+            const double delta_h = (r * qn + kGamma128 * qn * khat_n) * kF64ErrGuard;
+            if (wh >= 0.0) {
+                s_ub += wh * std::max(0.0, dh + delta_h);
+            } else {
+                s_ub += wh * std::max(0.0, dh - delta_h);
+            }
+        }
+        if (std::isfinite(s_ub)) {
+            s_ub = std::nextafter(s_ub, std::numeric_limits<double>::infinity());
+        }
+        return s_ub;
+    }
+
+    // Feasible-pruned 16-pattern joint signed-ReLU upper bound (Paket #7 P2.2 fix):
+    //   1. Pre-prune infeasible sign patterns:
+    //        if d_h + delta_h <= 0 -> s_h MUST be 0 (dead head)
+    //        if d_h - delta_h >= 0 -> s_h MUST be 1 (always-active head)
+    //        else                  -> s_h branches over {0, 1}
+    //   2. For every feasible mask S, evaluate joint Cauchy-Schwarz bound:
+    //        sum_{h in S} w_h * d_h
+    //        + sum_{h in S} |w_h| * gamma_128 * ||q_h||_2 * ||k_hat||_2
+    //        + r_bound * || sum_{h in S} w_h * q_h ||_2
+    //      in double precision with upward rounding guard.
+    //   3. Return min(max_{S feasible} UB(S), naive_per_head_ub).
+    //
+    // Guarantees:
+    //   - 0 False Negatives (Lean signed_relu_16_pattern_bound)
+    //   - <= signed_relu_naive_upper_bound(...) on 100% of inputs
+    static double signed_relu_joint_upper_bound_feasible(
+        const float d[kNumHeads],
+        const float q_norm[kNumHeads],
+        const float w[kNumHeads],
+        float r_bound,
+        const float q_vecs[kNumHeads][kHeadDim],
+        float k_hat_norm = 0.0f,
+        int* out_feasible_masks = nullptr) noexcept {
+        if (out_feasible_masks) {
+            *out_feasible_masks = 0;
+        }
+        if (!d || !q_norm || !w || !q_vecs ||
+            !std::isfinite(r_bound) || r_bound < 0.0f ||
+            !std::isfinite(k_hat_norm) || k_hat_norm < 0.0f) {
+            return std::numeric_limits<double>::infinity();
+        }
+
+        constexpr double kF64ErrGuard = 1.0 + 1e-13;
+        const double r = static_cast<double>(r_bound);
+        const double khat_n = static_cast<double>(k_hat_norm);
+
+        std::array<double, kNumHeads> qn_eff{};
+        std::array<double, kNumHeads> qn_caller{};
+        std::array<double, kNumHeads> eps_h{};
+        std::array<double, kNumHeads> delta_h{};
+        // forced_mask bits set heads forced to 1; ambig_mask bits set ambiguous heads.
+        uint32_t forced_mask = 0u;
+        uint32_t ambig_mask = 0u;
+        std::array<uint32_t, kNumHeads> ambig_heads{};
+        size_t num_ambig = 0;
+
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            const double dh = static_cast<double>(d[h]);
+            const double qn_in = static_cast<double>(q_norm[h]);
+            const double wh = static_cast<double>(w[h]);
+            if (!std::isfinite(dh) || !std::isfinite(qn_in) || qn_in < 0.0 || !std::isfinite(wh)) {
+                return std::numeric_limits<double>::infinity();
+            }
+            double q_sq = 0.0;
+            for (size_t i = 0; i < kHeadDim; ++i) {
+                const double qi = static_cast<double>(q_vecs[h][i]);
+                if (!std::isfinite(qi)) {
+                    return std::numeric_limits<double>::infinity();
+                }
+                q_sq += qi * qi;
+            }
+            const double qn_vec = std::sqrt(q_sq);
+            qn_caller[h] = qn_in;
+            qn_eff[h] = std::max(qn_in, qn_vec);
+            eps_h[h] = kGamma128 * qn_eff[h] * khat_n;
+            delta_h[h] = (r * qn_eff[h] + eps_h[h]) * kF64ErrGuard;
+
+            const double lo = dh - delta_h[h];
+            const double hi = dh + delta_h[h];
+            if (hi <= 0.0) {
+                // Dead head: s_h MUST be 0.
+            } else if (lo >= 0.0) {
+                // Always-active head: s_h MUST be 1.
+                forced_mask |= (1u << h);
+            } else {
+                // Ambiguous head: branch over {0, 1}.
+                ambig_mask |= (1u << h);
+                ambig_heads[num_ambig++] = static_cast<uint32_t>(h);
+            }
+        }
+        (void)ambig_mask;
+
+        // Compute naive per-head upper bound (using caller q_norm for strict <= parity).
+        double naive_ub = 0.0;
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            const double dh = static_cast<double>(d[h]);
+            const double wh = static_cast<double>(w[h]);
+            const double d_naive = (r * qn_caller[h] + kGamma128 * qn_caller[h] * khat_n) * kF64ErrGuard;
+            if (wh >= 0.0) {
+                naive_ub += wh * std::max(0.0, dh + d_naive);
+            } else {
+                naive_ub += wh * std::max(0.0, dh - d_naive);
+            }
+        }
+        if (std::isfinite(naive_ub)) {
+            naive_ub = std::nextafter(naive_ub, std::numeric_limits<double>::infinity());
+        }
+
+        const uint32_t num_feasible = 1u << num_ambig;
+        if (out_feasible_masks) {
+            *out_feasible_masks = static_cast<int>(num_feasible);
+        }
+
+        double joint_max = -std::numeric_limits<double>::infinity();
+        for (uint32_t combo = 0; combo < num_feasible; ++combo) {
+            uint32_t mask = forced_mask;
+            for (size_t b = 0; b < num_ambig; ++b) {
+                if ((combo >> b) & 1u) {
+                    mask |= (1u << ambig_heads[b]);
+                }
+            }
+
+            double linear_term = 0.0;
+            double eps_term = 0.0;
+            std::array<double, kHeadDim> wq_sum{};
+            for (size_t h = 0; h < kNumHeads; ++h) {
+                if (!((mask >> h) & 1u)) {
+                    continue;
+                }
+                const double wh = static_cast<double>(w[h]);
+                const double dh = static_cast<double>(d[h]);
+                linear_term += wh * dh;
+                eps_term += std::abs(wh) * eps_h[h];
+                for (size_t i = 0; i < kHeadDim; ++i) {
+                    wq_sum[i] += wh * static_cast<double>(q_vecs[h][i]);
+                }
+            }
+
+            double wq_sq = 0.0;
+            for (size_t i = 0; i < kHeadDim; ++i) {
+                wq_sq += wq_sum[i] * wq_sum[i];
+            }
+            const double wq_norm = std::sqrt(wq_sq);
+            const double err_term = (r * wq_norm + eps_term) * kF64ErrGuard;
+            const double abs_lin_guard = std::abs(linear_term) * 1e-14;
+            const double ub_s = linear_term + err_term + abs_lin_guard;
+            if (!std::isfinite(ub_s)) {
+                return std::numeric_limits<double>::infinity();
+            }
+            if (ub_s > joint_max) {
+                joint_max = ub_s;
+            }
+        }
+
+        if (std::isfinite(joint_max)) {
+            joint_max = std::nextafter(joint_max, std::numeric_limits<double>::infinity());
+        }
+        return std::min(joint_max, naive_ub);
+    }
+};
+
+static_assert(SplitOrvqCertPruner::SpectralBand4Layout::is_valid(),
+              "SpectralBand4Layout must partition 128 dims");
+
+// ============================================================================
+// Component D: CausalContentBucketScreener (Paket #7 P6)
+// ============================================================================
+// Sub-quadratic causal content-clustered bucket index (M_c = ceil(sqrt(L))).
+// Guarantees:
+//   - STRICT ZERO future leakage: queries at t_q only touch keys with t <= t_q
+//     and bucket radii r_b(<= t_q) computed strictly from the causal prefix
+//     (and centroids formed at t <= t_q under online causal seeding).
+//   - EXACT 0 False Negatives vs brute-force causal Top-K across mixed-sign w_h
+//     via SplitOrvqCertPruner::signed_relu_joint_upper_bound_feasible.
+class CausalContentBucketScreener {
+public:
+    static constexpr size_t kNumHeads = SplitOrvqCertPruner::kNumHeads;
+    static constexpr size_t kHeadDim = SplitOrvqCertPruner::kHeadDim;
+
+    using KeyVec = std::array<float, kHeadDim>;
+    using QueryVec = SplitOrvqCertPruner::QueryVec;
+    using WeightVec = SplitOrvqCertPruner::WeightVec;
+
+    struct ScoredToken {
+        uint32_t token_id = 0;
+        double score = 0.0;
+    };
+
+    struct QueryStats {
+        size_t buckets_total = 0;
+        size_t buckets_active = 0;    // buckets containing >= 1 key with t <= t_q
+        size_t buckets_visited = 0;   // active buckets scanned member-by-member
+        size_t buckets_skipped = 0;   // active buckets certified-pruned
+        size_t keys_causal_total = 0; // total keys with t <= t_q
+        size_t keys_scanned = 0;      // causal keys scored exactly
+
+        double bucket_skip_ratio() const noexcept {
+            return (buckets_active == 0)
+                       ? 0.0
+                       : static_cast<double>(buckets_skipped) /
+                             static_cast<double>(buckets_active);
+        }
+
+        double key_skip_ratio() const noexcept {
+            return (keys_causal_total == 0)
+                       ? 0.0
+                       : 1.0 - (static_cast<double>(keys_scanned) /
+                                static_cast<double>(keys_causal_total));
+        }
+    };
+
+    static constexpr size_t recommended_bucket_count(size_t seq_len) noexcept {
+        if (seq_len == 0) return 1;
+        size_t r = 1;
+        while (r < (seq_len / r)) {
+            ++r;
+        }
+        return (r * r < seq_len) ? (r + 1) : r;
+    }
+
+    explicit CausalContentBucketScreener(size_t num_buckets = 64)
+        : max_buckets_(std::max<size_t>(1, num_buckets)) {
+        buckets_.reserve(max_buckets_);
+    }
+
+    void clear() {
+        buckets_.clear();
+        total_keys_ = 0;
+        fixed_centroids_ = false;
+    }
+
+    // Optional explicit centroid initialization (must be called before insert).
+    // Centroids remain immutable across inserts so prefix_max_radius is exact and causal.
+    void init_centroids(const std::vector<KeyVec>& centroids) {
+        clear();
+        if (centroids.empty()) {
+            return;
+        }
+        max_buckets_ = centroids.size();
+        buckets_.reserve(max_buckets_);
+        for (const auto& c : centroids) {
+            Bucket b{};
+            b.centroid = c;
+            b.centroid_norm = compute_norm_ceil_f32(c);
+            b.centroid_t = 0;
+            b.has_centroid_t = false;
+            buckets_.push_back(std::move(b));
+        }
+        fixed_centroids_ = true;
+    }
+
+    // Insert (token_id, key). Maintains strictly ascending token_id order per bucket
+    // and exact upward-rounded prefix_max_radius so r_b(<= t_q) is retrieved in O(1).
+    void insert(uint32_t token_id, const KeyVec& key) {
+        size_t b_idx = 0;
+        if (!fixed_centroids_ && buckets_.size() < max_buckets_) {
+            bool exact_dup = false;
+            for (size_t i = 0; i < buckets_.size(); ++i) {
+                if (squared_dist_f64(key, buckets_[i].centroid) == 0.0) {
+                    b_idx = i;
+                    exact_dup = true;
+                    break;
+                }
+            }
+            if (!exact_dup) {
+                Bucket b{};
+                b.centroid = key;
+                b.centroid_norm = compute_norm_ceil_f32(key);
+                b.centroid_t = token_id;
+                b.has_centroid_t = true;
+                b_idx = buckets_.size();
+                buckets_.push_back(std::move(b));
+            }
+        } else {
+            double best_d2 = std::numeric_limits<double>::infinity();
+            for (size_t i = 0; i < buckets_.size(); ++i) {
+                const double d2 = squared_dist_f64(key, buckets_[i].centroid);
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    b_idx = i;
+                }
+            }
+        }
+
+        Bucket& b = buckets_[b_idx];
+        const float dist_ceil = dist_ceil_f32(key, b.centroid);
+
+        if (b.token_ids.empty() || token_id >= b.token_ids.back()) {
+            const float prev_r = b.prefix_max_radius.empty() ? 0.0f : b.prefix_max_radius.back();
+            b.token_ids.push_back(token_id);
+            b.keys.push_back(key);
+            b.prefix_max_radius.push_back(std::max(prev_r, dist_ceil));
+            if (b.token_ids.size() == 1) {
+                b.min_t = token_id;
+            }
+        } else {
+            // Out-of-order insertion fallback: keep bucket sorted by token_id.
+            auto it = std::upper_bound(b.token_ids.begin(), b.token_ids.end(), token_id);
+            const size_t pos = static_cast<size_t>(it - b.token_ids.begin());
+            b.token_ids.insert(it, token_id);
+            b.keys.insert(b.keys.begin() + static_cast<std::ptrdiff_t>(pos), key);
+            b.prefix_max_radius.insert(
+                b.prefix_max_radius.begin() + static_cast<std::ptrdiff_t>(pos), 0.0f);
+            float running = (pos == 0) ? 0.0f : b.prefix_max_radius[pos - 1];
+            for (size_t i = pos; i < b.token_ids.size(); ++i) {
+                const float d_i = dist_ceil_f32(b.keys[i], b.centroid);
+                running = std::max(running, d_i);
+                b.prefix_max_radius[i] = running;
+            }
+            b.min_t = b.token_ids.front();
+        }
+        ++total_keys_;
+    }
+
+    // Certify a single bucket strictly over its causal prefix t <= t_q.
+    // Returns true ONLY when the entire causal prefix of bucket_idx has UB < tau_k.
+    bool is_causal_bucket_certified(size_t bucket_idx,
+                                    uint32_t t_q,
+                                    const QueryVec& q_vecs,
+                                    const WeightVec& w,
+                                    double tau_k,
+                                    double* out_ub = nullptr) const noexcept {
+        if (bucket_idx >= buckets_.size()) {
+            return true;
+        }
+        const Bucket& b = buckets_[bucket_idx];
+        const size_t causal_count = causal_prefix_len(b, t_q);
+        if (causal_count == 0) {
+            if (out_ub) *out_ub = -std::numeric_limits<double>::infinity();
+            return true;
+        }
+        float q_norm[kNumHeads]{};
+        float q_raw[kNumHeads][kHeadDim]{};
+        float w_raw[kNumHeads]{};
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            q_norm[h] = compute_norm_ceil_f32(q_vecs[h]);
+            w_raw[h] = w[h];
+            for (size_t d = 0; d < kHeadDim; ++d) {
+                q_raw[h][d] = q_vecs[h][d];
+            }
+        }
+        const float r_causal = b.prefix_max_radius[causal_count - 1];
+        const double ub = compute_bucket_ub(b, r_causal, q_raw, q_norm, w_raw);
+        if (out_ub) *out_ub = ub;
+        return SplitOrvqCertPruner::can_safely_prune(ub, tau_k);
+    }
+
+    // Exact causal Top-K query at position t_q with 0 future leakage and 0 FN.
+    void query_topk(uint32_t t_q,
+                    size_t top_k,
+                    const QueryVec& q_vecs,
+                    const WeightVec& w,
+                    std::vector<ScoredToken>& out_topk,
+                    QueryStats* out_stats = nullptr) const {
+        out_topk.clear();
+        QueryStats stats{};
+        stats.buckets_total = buckets_.size();
+
+        if (top_k == 0 || buckets_.empty()) {
+            if (out_stats) *out_stats = stats;
+            return;
+        }
+
+        float q_norm[kNumHeads]{};
+        float q_raw[kNumHeads][kHeadDim]{};
+        float w_raw[kNumHeads]{};
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            q_norm[h] = compute_norm_ceil_f32(q_vecs[h]);
+            w_raw[h] = w[h];
+            for (size_t d = 0; d < kHeadDim; ++d) {
+                q_raw[h][d] = q_vecs[h][d];
+            }
+        }
+
+        struct ActiveBucket {
+            size_t bucket_idx = 0;
+            size_t causal_count = 0;
+            double ub = 0.0;
+        };
+        std::vector<ActiveBucket> active;
+        active.reserve(buckets_.size());
+
+        for (size_t i = 0; i < buckets_.size(); ++i) {
+            const Bucket& b = buckets_[i];
+            const size_t cnt = causal_prefix_len(b, t_q);
+            if (cnt == 0) {
+                continue;
+            }
+            const float r_causal = b.prefix_max_radius[cnt - 1];
+            const double ub = compute_bucket_ub(b, r_causal, q_raw, q_norm, w_raw);
+            active.push_back(ActiveBucket{i, cnt, ub});
+            stats.keys_causal_total += cnt;
+        }
+        stats.buckets_active = active.size();
+
+        // Visit highest-UB buckets first so tau_k rises rapidly for certified pruning.
+        std::sort(active.begin(), active.end(),
+                  [](const ActiveBucket& a, const ActiveBucket& b) {
+                      return a.ub > b.ub;
+                  });
+
+        // Min-heap comparator: top() holds the worst (smallest score, largest token_id) in Top-K.
+        auto worst_first = [](const ScoredToken& a, const ScoredToken& b) {
+            if (a.score != b.score) {
+                return a.score > b.score;
+            }
+            return a.token_id < b.token_id;
+        };
+
+        std::vector<ScoredToken> heap;
+        heap.reserve(top_k + 1);
+
+        for (size_t a_idx = 0; a_idx < active.size(); ++a_idx) {
+            const ActiveBucket& ab = active[a_idx];
+            if (heap.size() == top_k &&
+                SplitOrvqCertPruner::can_safely_prune(ab.ub, heap.front().score)) {
+                stats.buckets_skipped += (active.size() - a_idx);
+                break;
+            }
+
+            ++stats.buckets_visited;
+            const Bucket& b = buckets_[ab.bucket_idx];
+            for (size_t j = 0; j < ab.causal_count; ++j) {
+                const uint32_t tok = b.token_ids[j];
+                const double s = exact_relu_score(q_vecs, w, b.keys[j]);
+                ++stats.keys_scanned;
+
+                if (heap.size() < top_k) {
+                    heap.push_back(ScoredToken{tok, s});
+                    std::push_heap(heap.begin(), heap.end(), worst_first);
+                } else if (s > heap.front().score ||
+                           (s == heap.front().score && tok < heap.front().token_id)) {
+                    std::pop_heap(heap.begin(), heap.end(), worst_first);
+                    heap.back() = ScoredToken{tok, s};
+                    std::push_heap(heap.begin(), heap.end(), worst_first);
+                }
+            }
+        }
+
+        // Return sorted descending by score (ascending token_id on ties).
+        std::sort(heap.begin(), heap.end(),
+                  [](const ScoredToken& a, const ScoredToken& b) {
+                      if (a.score != b.score) {
+                          return a.score > b.score;
+                      }
+                      return a.token_id < b.token_id;
+                  });
+        out_topk = std::move(heap);
+        if (out_stats) {
+            *out_stats = stats;
+        }
+    }
+
+    static double exact_relu_score(const QueryVec& q_vecs,
+                                   const WeightVec& w,
+                                   const KeyVec& key) noexcept {
+        double total = 0.0;
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            double dot = 0.0;
+            for (size_t d = 0; d < kHeadDim; ++d) {
+                dot += static_cast<double>(q_vecs[h][d]) * static_cast<double>(key[d]);
+            }
+            if (dot > 0.0) {
+                total += static_cast<double>(w[h]) * dot;
+            }
+        }
+        return total;
+    }
+
+    size_t num_buckets() const noexcept { return buckets_.size(); }
+    size_t max_buckets() const noexcept { return max_buckets_; }
+    size_t num_keys() const noexcept { return total_keys_; }
+
+private:
+    struct Bucket {
+        KeyVec centroid{};
+        float centroid_norm = 0.0f;
+        uint32_t centroid_t = 0;
+        uint32_t min_t = 0;
+        bool has_centroid_t = false;
+        std::vector<uint32_t> token_ids;
+        std::vector<KeyVec> keys;
+        std::vector<float> prefix_max_radius; // non-decreasing, strictly upward-rounded
+    };
+
+    static size_t causal_prefix_len(const Bucket& b, uint32_t t_q) noexcept {
+        if (b.token_ids.empty() || b.min_t > t_q) {
+            return 0;
+        }
+        if (b.token_ids.back() <= t_q) {
+            return b.token_ids.size();
+        }
+        auto it = std::upper_bound(b.token_ids.begin(), b.token_ids.end(), t_q);
+        return static_cast<size_t>(it - b.token_ids.begin());
+    }
+
+    static double squared_dist_f64(const KeyVec& a, const KeyVec& b) noexcept {
+        double s = 0.0;
+        for (size_t d = 0; d < kHeadDim; ++d) {
+            const double diff = static_cast<double>(a[d]) - static_cast<double>(b[d]);
+            s += diff * diff;
+        }
+        return s;
+    }
+
+    static float compute_norm_ceil_f32(const KeyVec& v) noexcept {
+        double sq = 0.0;
+        for (size_t d = 0; d < kHeadDim; ++d) {
+            const double x = static_cast<double>(v[d]);
+            if (!std::isfinite(x)) {
+                return std::numeric_limits<float>::infinity();
+            }
+            sq += x * x;
+        }
+        if (!std::isfinite(sq)) {
+            return std::numeric_limits<float>::infinity();
+        }
+        const double exact = std::sqrt(sq);
+        float out = static_cast<float>(exact);
+        if (static_cast<double>(out) < exact) {
+            out = std::nextafter(out, std::numeric_limits<float>::infinity());
+        }
+        return out;
+    }
+
+    static float dist_ceil_f32(const KeyVec& a, const KeyVec& b) noexcept {
+        const double d2 = squared_dist_f64(a, b);
+        if (!std::isfinite(d2)) {
+            return std::numeric_limits<float>::infinity();
+        }
+        const double exact = std::sqrt(d2) * (1.0 + 1e-13);
+        float out = static_cast<float>(exact);
+        if (static_cast<double>(out) < exact) {
+            out = std::nextafter(out, std::numeric_limits<float>::infinity());
+        }
+        return std::isfinite(out) ? out : std::numeric_limits<float>::infinity();
+    }
+
+    static double compute_bucket_ub(const Bucket& b,
+                                    float r_causal,
+                                    const float q_raw[kNumHeads][kHeadDim],
+                                    const float q_norm[kNumHeads],
+                                    const float w_raw[kNumHeads]) noexcept {
+        float d_c[kNumHeads]{};
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            double dot = 0.0;
+            for (size_t d = 0; d < kHeadDim; ++d) {
+                dot += static_cast<double>(q_raw[h][d]) * static_cast<double>(b.centroid[d]);
+            }
+            d_c[h] = static_cast<float>(dot);
+        }
+        return SplitOrvqCertPruner::signed_relu_joint_upper_bound_feasible(
+            d_c, q_norm, w_raw, r_causal, q_raw, b.centroid_norm);
+    }
+
+    size_t max_buckets_ = 64;
+    size_t total_keys_ = 0;
+    bool fixed_centroids_ = false;
+    std::vector<Bucket> buckets_;
 };
 
 } // namespace hf::nemochonk::longctx_accel

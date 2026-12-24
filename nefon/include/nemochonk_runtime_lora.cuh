@@ -1,6 +1,7 @@
 #pragma once
 
 #include "env_compat.hpp"
+#include "nemochonk_lora_k1s_pack.hpp"
 
 #if !defined(NEFON_RUNTIME_LORA_CPU_ONLY) && \
     (defined(__CUDACC__) || defined(__HIPCC__) || defined(NEFON_USE_HIP) || \
@@ -559,6 +560,199 @@ void launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
     int y_stride = 0,
     const uint8_t* d_row_phase_flags = nullptr,
     const int32_t* d_early_stop = nullptr);
+#endif // NEFON_RUNTIME_LORA_HAS_GPU_HEADERS
+
+// ============================================================================
+// W7-17: Opt-In K1s_int8 Device Staging (NEFON_LORA_INT8_DEVICE=1 only)
+// When NEFON_LORA_INT8_DEVICE=0 (default), zero buffers are allocated and
+// existing BF16 Runtime LoRA paths remain 100% byte-identical and untouched.
+// ============================================================================
+struct DeviceK1sInt8Target {
+    int8_t*   d_b_q8 = nullptr;           // [n_out * 160] row-major (40 int32_t / row)
+    uint16_t* d_scale_b_f16 = nullptr;    // [n_out * 5]   IEEE-754 binary16 bits
+    int8_t*   d_b_lo_q8 = nullptr;        // Optional [n_out * 32] Dual-INT8 residual (g=0)
+    uint16_t* d_scale_b_lo_f16 = nullptr; // Optional [n_out] IEEE-754 binary16 bits
+    int64_t   n_out = 0;
+    bool      has_dual_hi = false;
+    size_t    b_int8_bytes = 0;           // Allocated device bytes for B (+ optional B_lo) + scales
+    size_t    vram_total_bytes = 0;       // b_int8_bytes + companion A-side accounting
+    size_t    bf16_baseline_bytes = 0;    // Equivalent BF16 3-slot baseline bytes
+
+    bool valid() const noexcept {
+        if (n_out <= 0 || !d_b_q8 || !d_scale_b_f16 || b_int8_bytes == 0u) {
+            return false;
+        }
+        if (has_dual_hi && (!d_b_lo_q8 || !d_scale_b_lo_f16)) {
+            return false;
+        }
+        return true;
+    }
+
+    const int32_t* b_q8_as_i32() const noexcept {
+        return d_b_q8 ? reinterpret_cast<const int32_t*>(d_b_q8) : nullptr;
+    }
+
+    const int32_t* b_lo_q8_as_i32() const noexcept {
+        return d_b_lo_q8 ? reinterpret_cast<const int32_t*>(d_b_lo_q8) : nullptr;
+    }
+};
+
+// Move-only lifecycle holder for opt-in K1s_int8 device-staged 3-slot targets.
+// On GPU builds, frees owned device buffers via hipFree/cudaFree in clear()/dtor.
+// Calling prepare_k1s_int8_3slot_target*() when NEFON_LORA_INT8_DEVICE=0 is a
+// strict no-op returning false (0 allocations, 0 GPU calls).
+struct RuntimeLoRAManager {
+    RuntimeLoRAManager() = default;
+    RuntimeLoRAManager(const RuntimeLoRAManager&) = delete;
+    RuntimeLoRAManager& operator=(const RuntimeLoRAManager&) = delete;
+    RuntimeLoRAManager(RuntimeLoRAManager&& other) noexcept;
+    RuntimeLoRAManager& operator=(RuntimeLoRAManager&& other) noexcept;
+    ~RuntimeLoRAManager();
+
+    void clear() noexcept;
+
+    bool prepare_k1s_int8_3slot_target(
+        int slot_idx,
+        const k1s_pack::K1sInt8Packed3SlotTarget& packed,
+        int64_t override_bf16_baseline_rank = 0,
+        std::string* err = nullptr);
+
+    bool prepare_k1s_int8_3slot_target_from_inputs(
+        int slot_idx,
+        int64_t n_out,
+        const std::array<k1s_pack::K1sPackSlotInput, 3>& slots,
+        int64_t override_bf16_baseline_rank = 0,
+        std::string* err = nullptr);
+
+    // Duck-typed convenience wrapper accepting nullable SwiftLoRAAdapter::TargetPair*.
+    template <typename TargetPairT>
+    bool prepare_k1s_int8_3slot_pairs(
+        int slot_idx,
+        int64_t n_out,
+        const TargetPairT* slot0,
+        float scale0,
+        const TargetPairT* slot1,
+        float scale1,
+        const TargetPairT* slot2,
+        float scale2,
+        bool enable_dual_hi = false,
+        int64_t override_bf16_baseline_rank = 0,
+        std::string* err = nullptr)
+    {
+        k1s_pack::K1sInt8Packed3SlotTarget packed;
+        if (!k1s_pack::pack_k1s_int8_3slot_pairs(
+                n_out, slot0, scale0, slot1, scale1, slot2, scale2,
+                packed, enable_dual_hi, err)) {
+            return false;
+        }
+        return prepare_k1s_int8_3slot_target(slot_idx, packed, override_bf16_baseline_rank, err);
+    }
+
+    void log_k1s_int8_staging_summary() const;
+
+    const DeviceK1sInt8Target* find_k1s_target(int slot_idx) const noexcept {
+        if (slot_idx < 0 || static_cast<size_t>(slot_idx) >= k1s_targets_.size()) {
+            return nullptr;
+        }
+        const DeviceK1sInt8Target& t = k1s_targets_[static_cast<size_t>(slot_idx)];
+        return t.valid() ? &t : nullptr;
+    }
+
+    size_t num_k1s_targets() const noexcept { return k1s_targets_.size(); }
+    size_t total_k1s_int8_bytes() const noexcept { return total_k1s_int8_bytes_; }
+    size_t total_k1s_vram_bytes() const noexcept { return total_k1s_vram_bytes_; }
+    size_t total_k1s_bf16_baseline_bytes() const noexcept { return total_k1s_bf16_baseline_bytes_; }
+
+private:
+    std::vector<DeviceK1sInt8Target> k1s_targets_;
+    size_t total_k1s_int8_bytes_ = 0;
+    size_t total_k1s_vram_bytes_ = 0;
+    size_t total_k1s_bf16_baseline_bytes_ = 0;
+};
+
+#if NEFON_RUNTIME_LORA_HAS_GPU_HEADERS
+// Opt-in K1s_int8 Stage-2 dispatch helper (W7-17):
+//   - M in [1, 4]  -> v7_rdna3::launch_k1s_int8_sudot4 (requires d_svh_f16 != nullptr, N_out % 128 == 0)
+//   - M in [8, 16] -> v7_rdna3::launch_k1s_int8_wmma_iu8 (N_out % 16 == 0)
+//   - M > 16       -> chunked 16-row v7_rdna3::launch_k1s_int8_wmma_iu8 when M % 16 == 0
+// Guarded by NEFON_HAS_V7_RDNA3_KERNELS on HIP builds so megaslot-serve links cleanly
+// with zero undefined symbols when nemochonk_v7_rdna3_kernels.cu is not linked into nefon_core.
+bool dispatch_k1s_int8_stage2(
+    const DeviceK1sInt8Target& target,
+    const float* d_acc_base_in,
+    const uint16_t* d_svh_f16,
+    const int32_t* d_s_q8,
+    const float* d_s_scales,
+    float* d_y_out,
+    uint32_t M,
+    float alpha_0,
+    cudaStream_t stream = nullptr);
+#else
+inline RuntimeLoRAManager::RuntimeLoRAManager(RuntimeLoRAManager&& other) noexcept
+    : k1s_targets_(std::move(other.k1s_targets_)),
+      total_k1s_int8_bytes_(other.total_k1s_int8_bytes_),
+      total_k1s_vram_bytes_(other.total_k1s_vram_bytes_),
+      total_k1s_bf16_baseline_bytes_(other.total_k1s_bf16_baseline_bytes_)
+{
+    other.total_k1s_int8_bytes_ = 0;
+    other.total_k1s_vram_bytes_ = 0;
+    other.total_k1s_bf16_baseline_bytes_ = 0;
+}
+
+inline RuntimeLoRAManager& RuntimeLoRAManager::operator=(RuntimeLoRAManager&& other) noexcept {
+    if (this != &other) {
+        clear();
+        k1s_targets_ = std::move(other.k1s_targets_);
+        total_k1s_int8_bytes_ = other.total_k1s_int8_bytes_;
+        total_k1s_vram_bytes_ = other.total_k1s_vram_bytes_;
+        total_k1s_bf16_baseline_bytes_ = other.total_k1s_bf16_baseline_bytes_;
+        other.total_k1s_int8_bytes_ = 0;
+        other.total_k1s_vram_bytes_ = 0;
+        other.total_k1s_bf16_baseline_bytes_ = 0;
+    }
+    return *this;
+}
+
+inline RuntimeLoRAManager::~RuntimeLoRAManager() {
+    clear();
+}
+
+inline void RuntimeLoRAManager::clear() noexcept {
+    k1s_targets_.clear();
+    total_k1s_int8_bytes_ = 0;
+    total_k1s_vram_bytes_ = 0;
+    total_k1s_bf16_baseline_bytes_ = 0;
+}
+
+inline bool RuntimeLoRAManager::prepare_k1s_int8_3slot_target(
+    int, const k1s_pack::K1sInt8Packed3SlotTarget&, int64_t, std::string* err)
+{
+    if (err) *err = "K1s_int8 device staging unavailable in CPU-only build";
+    return false;
+}
+
+inline bool RuntimeLoRAManager::prepare_k1s_int8_3slot_target_from_inputs(
+    int, int64_t, const std::array<k1s_pack::K1sPackSlotInput, 3>&, int64_t, std::string* err)
+{
+    if (err) *err = "K1s_int8 device staging unavailable in CPU-only build";
+    return false;
+}
+
+inline void RuntimeLoRAManager::log_k1s_int8_staging_summary() const {}
+
+inline bool dispatch_k1s_int8_stage2(
+    const DeviceK1sInt8Target&,
+    const float*,
+    const uint16_t*,
+    const int32_t*,
+    const float*,
+    float*,
+    uint32_t,
+    float,
+    void* = nullptr) noexcept
+{
+    return false;
+}
 #endif // NEFON_RUNTIME_LORA_HAS_GPU_HEADERS
 
 } // namespace nemochonk

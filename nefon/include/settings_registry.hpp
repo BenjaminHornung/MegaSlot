@@ -758,6 +758,9 @@ inline const std::vector<Spec>& registry() {
                         "W7-16: keep nemochonk_lora_int8_v1 weights packed in compact INT8+FP16 Int8Payload without FP32 expansion (default 0)"),
         detail::mk_bool("NEFON_INFGRAM_DRAFTER", "0",
                         "W7-15: opt-in InfGram 4KiB continuation-page + Fixed-Share(1/T) server shadow drafter & /api/infgram/ingest (default 0)"),
+        // ---- W7-21: Adaptive MTP draft length K*(alpha) opt-in ----
+        detail::mk_bool("NEFON_MTP_ADAPTIVE_K", "0",
+                        "W7-21: opt-in adaptive MTP draft length K*(alpha) controller calibrated to Core-v6 MoE expert-union scaling gamma=0.7325 (default 0 = disabled)"),
     };
     return reg;
 }

@@ -2,6 +2,7 @@
 #include "env_compat.hpp"
 #include "evict_planner.hpp"
 #include "gaad_lite_drafter.hpp"
+#include "nemochonk_adaptive_mtp_k.hpp"
 #include "nemochonk_1m_safety.hpp"
 #include "server_helpers.hpp"
 #include "think_budget.hpp"
@@ -2504,6 +2505,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     const int eff_mtp_k = (eng_vcap_cfg > 0)
         ? std::min(std::max(mtp_draft_k_, adaedl_max_k), eng_vcap_cfg)
         : std::max(mtp_draft_k_, adaedl_max_k);
+    const bool adaptive_mtp_k_enabled = adaptive_mtp::parse_adaptive_mtp_k_env();
+    adaptive_mtp::AdaptiveMtpKController adaptive_mtp_ctrl;
+    if (adaptive_mtp_k_enabled) {
+        const int adaptive_k_cap = std::min({eff_mtp_k, eff_verify_k, max_new});
+        adaptive_mtp_ctrl.reset(std::max(0, adaptive_k_cap));
+    }
     const bool can_gaad = (rt_turbo >= 1) && gaad.enabled();
     const bool use_evict_planner = rc ? rc->evict : []() {
         const char* s = hf::env::get("NEFON_NEMOCHONK_EVICT_PLANNER");
@@ -2715,6 +2722,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         }
 
         bool ran_mtp_this_step = false;
+        const int step_mtp_k_cap = adaptive_mtp_k_enabled
+            ? std::min({eff_mtp_k, eff_verify_k, adaptive_mtp_ctrl.current_k()})
+            : eff_mtp_k;
         if (!force_tool.active() && !step_grammar && !clm_residual_here &&
             max_dk >= 1 && (can_mtp || can_ngram || can_gaad || can_clm_spec)) {
             int32_t draft_buf[kMaxSpecDraft] = {};
@@ -2803,8 +2813,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                     // P2-7: Bucket CLM by matched suffix length (Clm4/6/8/12).
                     cands[n_cands++] = {clm_src, clm_dk};
                 }
-                if (can_mtp) {
-                    cands[n_cands++] = {DraftSource::Mtp, std::min(max_dk, eff_mtp_k)};
+                if (can_mtp && (!adaptive_mtp_k_enabled || step_mtp_k_cap >= 1)) {
+                    cands[n_cands++] = {DraftSource::Mtp, std::min(max_dk, step_mtp_k_cap)};
                 }
                 if (gaad_dk >= 1) {
                     cands[n_cands++] = {DraftSource::Gaad, gaad_dk};
@@ -2833,7 +2843,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                     used_gaad = true;
                 } else if (dec.source == DraftSource::Mtp && can_mtp && dec.k >= 1) {
                     ran_mtp_this_step = true;
-                    const int mtp_req_k = dec.is_probe ? 1 : std::min({max_dk, eff_mtp_k, dec.k});
+                    const int mtp_req_k = dec.is_probe ? 1 : std::min({max_dk, step_mtp_k_cap, dec.k});
                     const auto dm0 = std::chrono::steady_clock::now();
                     dk = engine_draft_mtp(engine_, next_tok, pos, mtp_req_k, draft_buf);
                     const auto dm1 = std::chrono::steady_clock::now();
@@ -2876,13 +2886,16 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                     if (dk == 0) {
                         // Record abstain cost + failed pos-0 survival so planner adapts quickly on cold prose.
                         evict_planner.record_draft_only(DraftSource::Mtp, 0, static_cast<float>(chosen_draft_ms), chosen_is_probe);
-                    } else if (!dec.is_probe && !mtp_hit_barrier && suffix_hybrid && dk < std::min(max_dk, 6) && n_hist >= 4) {
+                    } else if (!dec.is_probe && !mtp_hit_barrier && suffix_hybrid &&
+                               dk < (adaptive_mtp_k_enabled ? std::min({max_dk, 6, step_mtp_k_cap}) : std::min(max_dk, 6)) &&
+                               n_hist >= 4) {
                         int64_t vtail[12];
                         int vn = 0;
                         const int keep_h = std::min(6, n_hist);
                         for (int i = n_hist - keep_h; i < n_hist; ++i) vtail[vn++] = history[static_cast<size_t>(i)];
                         for (int i = 0; i < dk && vn < 12; ++i) vtail[vn++] = static_cast<int64_t>(draft_buf[i]);
-                        const int extra_cap = std::min(max_dk, 6) - dk;
+                        const int hybrid_cap = adaptive_mtp_k_enabled ? std::min({max_dk, 6, step_mtp_k_cap}) : std::min(max_dk, 6);
+                        const int extra_cap = hybrid_cap - dk;
                         int ext_mlen = 0;
                         const int extra_k = suffix_idx.query_tail(
                             history, vtail, vn, n_hist - 1, extra_cap, draft_buf + dk, /*min_ng=*/4, &ext_mlen);
@@ -2930,9 +2943,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                         }
                     }
                 }
-                if (dk == 0 && can_mtp) {
+                if (dk == 0 && can_mtp && (!adaptive_mtp_k_enabled || step_mtp_k_cap >= 1)) {
                     ran_mtp_this_step = true;
-                    dk = engine_draft_mtp(engine_, next_tok, pos, std::min(max_dk, eff_mtp_k), draft_buf);
+                    dk = engine_draft_mtp(engine_, next_tok, pos, std::min(max_dk, step_mtp_k_cap), draft_buf);
                     if (early_exit.check_mtp_draft(
                             think_budget.in_think, think_budget.used,
                             engine_.last_draft_d0_token(), engine_.last_draft_d0_prob()) &&
@@ -2965,13 +2978,16 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                     const int pre_ext_dk = dk;
                     dk = trim_draft_barrier(draft_buf, dk);
                     const bool mtp_hit_barrier = (dk < pre_ext_dk);
-                    if (!mtp_hit_barrier && suffix_hybrid && dk >= 1 && dk < std::min(max_dk, 6) && n_hist >= 4) {
+                    if (!mtp_hit_barrier && suffix_hybrid && dk >= 1 &&
+                        dk < (adaptive_mtp_k_enabled ? std::min({max_dk, 6, step_mtp_k_cap}) : std::min(max_dk, 6)) &&
+                        n_hist >= 4) {
                         int64_t vtail[12];
                         int vn = 0;
                         const int keep_h = std::min(6, n_hist);
                         for (int i = n_hist - keep_h; i < n_hist; ++i) vtail[vn++] = history[static_cast<size_t>(i)];
                         for (int i = 0; i < dk && vn < 12; ++i) vtail[vn++] = static_cast<int64_t>(draft_buf[i]);
-                        const int extra_cap = std::min(max_dk, 6) - dk;
+                        const int hybrid_cap = adaptive_mtp_k_enabled ? std::min({max_dk, 6, step_mtp_k_cap}) : std::min(max_dk, 6);
+                        const int extra_cap = hybrid_cap - dk;
                         const int extra_k = suffix_idx.query_tail(
                             history, vtail, vn, n_hist - 1, extra_cap, draft_buf + dk, /*min_ng=*/4);
                         dk += extra_k;
@@ -3046,6 +3062,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                         used_hybrid_ext && mtp_pre_ext_dk > 0
                             ? std::min(vr.n_accepted, mtp_pre_ext_dk)
                             : vr.n_accepted);
+                }
+                if (adaptive_mtp_k_enabled && ran_mtp_this_step) {
+                    const int obs_dk = (used_hybrid_ext && mtp_pre_ext_dk > 0) ? mtp_pre_ext_dk : dk;
+                    const int obs_acc = std::min(vr.n_accepted, obs_dk);
+                    (void)adaptive_mtp_ctrl.observe_verify_step(obs_dk, obs_acc);
                 }
 
                 auto rollback_verify_to = [&](int keep_drafts) {
@@ -3218,6 +3239,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         }
 
         // Standard M=1 step (zero-D2H greedy argmax fast-path, GPU sampler, OR grammar-masked host sample)
+        if (adaptive_mtp_k_enabled && can_mtp && adaptive_mtp_ctrl.current_k() == 0) {
+            (void)adaptive_mtp_ctrl.observe_verify_step(0, 0);
+        }
         ++req_m1_steps;
         const auto m1_t0 = std::chrono::steady_clock::now();
         // P2-8: Observe M=1 top-1 probability whenever MTP did not run this step (e.g. planner picked k=0).

@@ -25,6 +25,13 @@
 //         - Exact EXL3 mul1 codebook decode across 6b / 5b / 4b tiers
 //         - vs CPU FP64 reference on boundary WGs of all 3 tiers: rel_l2 < 1e-5
 //
+//   (d) launch_fused_dlc_gemv_lora_w32
+//         - M=128, K=768, pad=+128B (pad_f4=8), r=32
+//         - Odd M=127 tail guard (pad=+128B, r=32)
+//         - r=0 pure GEMV (lora_z=nullptr, lora_B=nullptr)
+//         - Poisoned +128B padding gap to verify coprime stride never leaks
+//         - vs CPU FP64 reference: max_rel < 1e-5
+//
 // Labelled "gpu" in CMake so CPU-safe `ctest -LE gpu` excludes it.
 // ============================================================================
 
@@ -38,6 +45,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -819,10 +827,108 @@ void test_lm_head_tiered_654_gpu_parity() {
     }
 }
 
+// ----------------------------------------------------------------------------
+// (d) launch_fused_dlc_gemv_lora_w32 GPU Parity (DLC=1 + delta*=128 B)
+// ----------------------------------------------------------------------------
+void test_fused_dlc_gemv_lora_gpu_parity() {
+    std::printf("\n=== (d) launch_fused_dlc_gemv_lora_w32 (DLC=1, pad=+128B, r=32/0) ===\n");
+    std::mt19937 rng(20260723u);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    constexpr uint32_t kK = 768u;
+    constexpr uint32_t kKf4 = kK / 4u;
+    constexpr uint32_t kPadF4 = kFusedDlcCoprimePadF4; // +128 B = +8 float4
+    constexpr uint32_t kStrideF4 = kKf4 + kPadF4;
+    constexpr uint32_t kStrideF = kStrideF4 * 4u;
+
+    struct Case {
+        uint32_t M;
+        uint32_t r;
+        const char* name;
+    };
+    const std::array<Case, 3> cases = {{
+        {128u, 32u, "M=128,K=768,pad=+128B,r=32"},
+        {127u, 32u, "M=127(odd),K=768,pad=+128B,r=32"},
+        {128u, 0u, "M=128,K=768,pad=+128B,r=0"},
+    }};
+
+    for (const auto& c : cases) {
+        std::vector<float> W(static_cast<size_t>(c.M) * kStrideF,
+                             std::numeric_limits<float>::quiet_NaN());
+        for (uint32_t row = 0u; row < c.M; ++row) {
+            float* wrow = W.data() + static_cast<size_t>(row) * kStrideF;
+            for (uint32_t k = 0u; k < kK; ++k) {
+                wrow[k] = dist(rng);
+            }
+        }
+        std::vector<float> x(kK);
+        for (float& v : x) v = dist(rng);
+
+        std::vector<float> z(c.r);
+        std::vector<float> B(static_cast<size_t>(c.M) * c.r);
+        for (float& v : z) v = dist(rng);
+        for (float& v : B) v = dist(rng);
+
+        DevBuf<float> d_W(W.size());
+        DevBuf<float> d_x(x.size());
+        DevBuf<float> d_z(z.size());
+        DevBuf<float> d_B(B.size());
+        DevBuf<float> d_y(c.M);
+
+        d_W.copy_from(W);
+        d_x.copy_from(x);
+        if (c.r > 0u) {
+            d_z.copy_from(z);
+            d_B.copy_from(B);
+        }
+
+        FusedDlcGemvLoraParams p{};
+        p.W_stream = d_W.ptr;
+        p.x_in = d_x.ptr;
+        p.lora_z = (c.r > 0u) ? d_z.ptr : nullptr;
+        p.lora_B = (c.r > 0u) ? d_B.ptr : nullptr;
+        p.y_out = d_y.ptr;
+        p.M = c.M;
+        p.k_f4 = kKf4;
+        p.k_stride_f4 = kStrideF4;
+        p.lora_r = c.r;
+
+        CHECK(launch_fused_dlc_gemv_lora_w32(p, nullptr));
+        HIP_CHECK(hipDeviceSynchronize());
+
+        const std::vector<float> got = d_y.copy_to_host();
+        std::vector<double> ref(c.M, 0.0);
+        double max_rel = 0.0;
+        for (uint32_t row = 0u; row < c.M; ++row) {
+            const float* wrow = W.data() + static_cast<size_t>(row) * kStrideF;
+            double acc = 0.0;
+            for (uint32_t k = 0u; k < kK; ++k) {
+                acc += static_cast<double>(wrow[k]) * static_cast<double>(x[k]);
+            }
+            double e = 0.0;
+            if (c.r > 0u) {
+                const float* brow = B.data() + static_cast<size_t>(row) * c.r;
+                for (uint32_t j = 0u; j < c.r; ++j) {
+                    e += static_cast<double>(brow[j]) * static_cast<double>(z[j]);
+                }
+            }
+            ref[row] = acc + e;
+            const double rel = std::fabs(static_cast<double>(got[row]) - ref[row]) /
+                               std::max(std::fabs(ref[row]), 1.0);
+            if (rel > max_rel) max_rel = rel;
+        }
+        const ErrorMetrics em = compute_metrics(got, ref);
+        std::printf("  %s: rel_l2=%.3e max_rel=%.3e max_abs=%.3e ulp_diffs=%zu\n",
+                    c.name, em.rel_l2, max_rel, em.max_abs, em.ulp_diffs);
+        CHECK(em.rel_l2 < 1e-5);
+        CHECK(max_rel < 1e-5);
+    }
+}
+
 }  // namespace
 
 int main() {
-    std::printf("test_v7_rdna3_gpu_parity: Core-v7 K1s_int8 & 6/5/4 lm_head GPU parity gate\n");
+    std::printf("test_v7_rdna3_gpu_parity: Core-v7 K1s_int8, 6/5/4 lm_head & DLC GEMV LoRA GPU parity gate\n");
 
     int dev = 0;
     hipDeviceProp_t prop{};
@@ -834,6 +940,7 @@ int main() {
     test_k1s_sudot4_gpu_parity();
     test_k1s_wmma_iu8_gpu_parity();
     test_lm_head_tiered_654_gpu_parity();
+    test_fused_dlc_gemv_lora_gpu_parity();
 
     std::printf("\nSUMMARY: passed=%d failed=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

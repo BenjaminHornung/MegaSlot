@@ -1,8 +1,17 @@
 #include "nemochonk_runtime_lora.cuh"
 #include "nemochonk_lora.hpp"
 
+#if defined(NEFON_HAS_V7_RDNA3_KERNELS) && \
+    (defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(NEFON_USE_HIP))
+#include "nemochonk_v7_rdna3_kernels.cuh"
+#define NEFON_RUNTIME_LORA_CAN_CALL_V7_RDNA3 1
+#else
+#define NEFON_RUNTIME_LORA_CAN_CALL_V7_RDNA3 0
+#endif
+
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 
 #ifndef MEGA_EARLY_EXIT_IF_STOPPED
 #if defined(__HIP_PLATFORM_AMD__)
@@ -1414,6 +1423,294 @@ void launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
         d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, y,
         M, in_dim, out_dim, clamp_scale, d_tmp, tmp_stride_per_slot,
         stream, y_stride, d_row_phase_flags, d_early_stop);
+}
+
+// ============================================================================
+// W7-17: Opt-In K1s_int8 Device Staging & Stage-2 Dispatch
+// Strictly inactive (0 allocations, 0 GPU calls, 0 behavior change) unless
+// NEFON_LORA_INT8_DEVICE=1.
+// ============================================================================
+namespace {
+
+void free_device_k1s_target(DeviceK1sInt8Target& t) noexcept {
+    if (t.d_b_q8) {
+        (void)cudaFree(t.d_b_q8);
+        t.d_b_q8 = nullptr;
+    }
+    if (t.d_scale_b_f16) {
+        (void)cudaFree(t.d_scale_b_f16);
+        t.d_scale_b_f16 = nullptr;
+    }
+    if (t.d_b_lo_q8) {
+        (void)cudaFree(t.d_b_lo_q8);
+        t.d_b_lo_q8 = nullptr;
+    }
+    if (t.d_scale_b_lo_f16) {
+        (void)cudaFree(t.d_scale_b_lo_f16);
+        t.d_scale_b_lo_f16 = nullptr;
+    }
+    t.n_out = 0;
+    t.has_dual_hi = false;
+    t.b_int8_bytes = 0;
+    t.vram_total_bytes = 0;
+    t.bf16_baseline_bytes = 0;
+}
+
+} // namespace
+
+RuntimeLoRAManager::RuntimeLoRAManager(RuntimeLoRAManager&& other) noexcept
+    : k1s_targets_(std::move(other.k1s_targets_)),
+      total_k1s_int8_bytes_(other.total_k1s_int8_bytes_),
+      total_k1s_vram_bytes_(other.total_k1s_vram_bytes_),
+      total_k1s_bf16_baseline_bytes_(other.total_k1s_bf16_baseline_bytes_)
+{
+    other.total_k1s_int8_bytes_ = 0;
+    other.total_k1s_vram_bytes_ = 0;
+    other.total_k1s_bf16_baseline_bytes_ = 0;
+}
+
+RuntimeLoRAManager& RuntimeLoRAManager::operator=(RuntimeLoRAManager&& other) noexcept {
+    if (this != &other) {
+        clear();
+        k1s_targets_ = std::move(other.k1s_targets_);
+        total_k1s_int8_bytes_ = other.total_k1s_int8_bytes_;
+        total_k1s_vram_bytes_ = other.total_k1s_vram_bytes_;
+        total_k1s_bf16_baseline_bytes_ = other.total_k1s_bf16_baseline_bytes_;
+        other.total_k1s_int8_bytes_ = 0;
+        other.total_k1s_vram_bytes_ = 0;
+        other.total_k1s_bf16_baseline_bytes_ = 0;
+    }
+    return *this;
+}
+
+RuntimeLoRAManager::~RuntimeLoRAManager() {
+    clear();
+}
+
+void RuntimeLoRAManager::clear() noexcept {
+    for (DeviceK1sInt8Target& t : k1s_targets_) {
+        free_device_k1s_target(t);
+    }
+    k1s_targets_.clear();
+    total_k1s_int8_bytes_ = 0;
+    total_k1s_vram_bytes_ = 0;
+    total_k1s_bf16_baseline_bytes_ = 0;
+}
+
+bool RuntimeLoRAManager::prepare_k1s_int8_3slot_target(
+    int slot_idx,
+    const k1s_pack::K1sInt8Packed3SlotTarget& packed,
+    int64_t override_bf16_baseline_rank,
+    std::string* err)
+{
+    if (!lora_int8_device_enabled()) {
+        return false;
+    }
+    if (slot_idx < 0) {
+        if (err) *err = "prepare_k1s_int8_3slot_target: negative slot_idx";
+        return false;
+    }
+    if (packed.empty()) {
+        if (err) *err = "prepare_k1s_int8_3slot_target: packed target is empty";
+        return false;
+    }
+    const size_t b_bytes = packed.b_q8.size();
+    const size_t sc_bytes = packed.scale_b_f16.size() * sizeof(uint16_t);
+    const size_t expected_b = static_cast<size_t>(packed.n_out) * static_cast<size_t>(k1s_pack::kTotalRank);
+    const size_t expected_sc = static_cast<size_t>(packed.n_out) * static_cast<size_t>(k1s_pack::kNumGroups) * sizeof(uint16_t);
+    if (b_bytes != expected_b || sc_bytes != expected_sc) {
+        if (err) *err = "prepare_k1s_int8_3slot_target: invalid packed B/scale buffer size";
+        return false;
+    }
+    const bool want_dual = packed.has_dual_hi;
+    const size_t lo_bytes = want_dual ? packed.b_lo_q8.size() : 0u;
+    const size_t lo_sc_bytes = want_dual ? (packed.scale_b_lo_f16.size() * sizeof(uint16_t)) : 0u;
+    if (want_dual) {
+        const size_t expected_lo = static_cast<size_t>(packed.n_out) * static_cast<size_t>(k1s_pack::kGroupSize);
+        const size_t expected_lo_sc = static_cast<size_t>(packed.n_out) * sizeof(uint16_t);
+        if (lo_bytes != expected_lo || lo_sc_bytes != expected_lo_sc) {
+            if (err) *err = "prepare_k1s_int8_3slot_target: invalid packed Dual-INT8 buffer size";
+            return false;
+        }
+    }
+
+    DeviceK1sInt8Target dev;
+    dev.n_out = packed.n_out;
+    dev.has_dual_hi = want_dual;
+    dev.b_int8_bytes = b_bytes + sc_bytes + lo_bytes + lo_sc_bytes;
+    dev.vram_total_bytes = static_cast<size_t>(packed.vram_bytes());
+    dev.bf16_baseline_bytes = static_cast<size_t>(packed.bf16_3slot_baseline_bytes(override_bf16_baseline_rank));
+
+    auto fail_cuda = [&](const char* stage, cudaError_t st) -> bool {
+        free_device_k1s_target(dev);
+        if (err) {
+            *err = std::string("prepare_k1s_int8_3slot_target: ") + stage +
+                   " failed: " + cudaGetErrorString(st);
+        }
+        return false;
+    };
+
+    cudaError_t st = cudaMalloc(reinterpret_cast<void**>(&dev.d_b_q8), b_bytes);
+    if (st != cudaSuccess) return fail_cuda("alloc d_b_q8", st);
+    st = cudaMalloc(reinterpret_cast<void**>(&dev.d_scale_b_f16), sc_bytes);
+    if (st != cudaSuccess) return fail_cuda("alloc d_scale_b_f16", st);
+
+    st = cudaMemcpy(dev.d_b_q8, packed.b_q8.data(), b_bytes, cudaMemcpyHostToDevice);
+    if (st != cudaSuccess) return fail_cuda("copy d_b_q8", st);
+    st = cudaMemcpy(dev.d_scale_b_f16, packed.scale_b_f16.data(), sc_bytes, cudaMemcpyHostToDevice);
+    if (st != cudaSuccess) return fail_cuda("copy d_scale_b_f16", st);
+
+    if (want_dual) {
+        st = cudaMalloc(reinterpret_cast<void**>(&dev.d_b_lo_q8), lo_bytes);
+        if (st != cudaSuccess) return fail_cuda("alloc d_b_lo_q8", st);
+        st = cudaMalloc(reinterpret_cast<void**>(&dev.d_scale_b_lo_f16), lo_sc_bytes);
+        if (st != cudaSuccess) return fail_cuda("alloc d_scale_b_lo_f16", st);
+        st = cudaMemcpy(dev.d_b_lo_q8, packed.b_lo_q8.data(), lo_bytes, cudaMemcpyHostToDevice);
+        if (st != cudaSuccess) return fail_cuda("copy d_b_lo_q8", st);
+        st = cudaMemcpy(dev.d_scale_b_lo_f16, packed.scale_b_lo_f16.data(), lo_sc_bytes, cudaMemcpyHostToDevice);
+        if (st != cudaSuccess) return fail_cuda("copy d_scale_b_lo_f16", st);
+    }
+
+    const size_t idx = static_cast<size_t>(slot_idx);
+    if (idx >= k1s_targets_.size()) {
+        k1s_targets_.resize(idx + 1u);
+    } else {
+        DeviceK1sInt8Target& old = k1s_targets_[idx];
+        total_k1s_int8_bytes_ -= old.b_int8_bytes;
+        total_k1s_vram_bytes_ -= old.vram_total_bytes;
+        total_k1s_bf16_baseline_bytes_ -= old.bf16_baseline_bytes;
+        free_device_k1s_target(old);
+    }
+
+    total_k1s_int8_bytes_ += dev.b_int8_bytes;
+    total_k1s_vram_bytes_ += dev.vram_total_bytes;
+    total_k1s_bf16_baseline_bytes_ += dev.bf16_baseline_bytes;
+    k1s_targets_[idx] = dev;
+    return true;
+}
+
+bool RuntimeLoRAManager::prepare_k1s_int8_3slot_target_from_inputs(
+    int slot_idx,
+    int64_t n_out,
+    const std::array<k1s_pack::K1sPackSlotInput, 3>& slots,
+    int64_t override_bf16_baseline_rank,
+    std::string* err)
+{
+    if (!lora_int8_device_enabled()) {
+        return false;
+    }
+    k1s_pack::K1sInt8Packed3SlotTarget packed;
+    if (!k1s_pack::K1sInt8Packed3SlotTarget::build(n_out, slots, packed, err)) {
+        return false;
+    }
+    return prepare_k1s_int8_3slot_target(slot_idx, packed, override_bf16_baseline_rank, err);
+}
+
+void RuntimeLoRAManager::log_k1s_int8_staging_summary() const {
+    if (!lora_int8_device_enabled() || total_k1s_int8_bytes_ == 0u) {
+        return;
+    }
+    const double mib = static_cast<double>(k1s_pack::kMiB);
+    const double packed_mib = static_cast<double>(total_k1s_vram_bytes_) / mib;
+    const double bf16_mib = static_cast<double>(total_k1s_bf16_baseline_bytes_) / mib;
+    const double saved_mib = (bf16_mib >= packed_mib) ? (bf16_mib - packed_mib) : 0.0;
+    const double saved_pct = (bf16_mib > 0.0) ? (100.0 * saved_mib / bf16_mib) : 0.0;
+    std::fprintf(
+        stderr,
+        "[runtime_lora] K1s_int8 device staging active: %.2f MiB vs BF16 %.2f MiB "
+        "(saved %.2f MiB, %.1f%%, B-buffers=%.2f MiB)\n",
+        packed_mib,
+        bf16_mib,
+        saved_mib,
+        saved_pct,
+        static_cast<double>(total_k1s_int8_bytes_) / mib);
+}
+
+bool dispatch_k1s_int8_stage2(
+    const DeviceK1sInt8Target& target,
+    const float* d_acc_base_in,
+    const uint16_t* d_svh_f16,
+    const int32_t* d_s_q8,
+    const float* d_s_scales,
+    float* d_y_out,
+    uint32_t M,
+    float alpha_0,
+    cudaStream_t stream)
+{
+    if (!target.valid() || !d_acc_base_in || !d_s_q8 || !d_s_scales || !d_y_out || M == 0u) {
+        return false;
+    }
+    if (!is_valid_slot0_alpha(alpha_0)) {
+        return false;
+    }
+#if NEFON_RUNTIME_LORA_CAN_CALL_V7_RDNA3
+    if (target.n_out <= 0 || target.n_out > static_cast<int64_t>(UINT32_MAX)) {
+        return false;
+    }
+    const uint32_t n_out = static_cast<uint32_t>(target.n_out);
+    if (M <= v7_rdna3::kK1sSudot4MaxM) {
+        v7_rdna3::K1sSudot4Params p;
+        p.acc_base_in = d_acc_base_in;
+        p.svh_f16 = d_svh_f16;
+        p.s_q8 = d_s_q8;
+        p.s_scales = d_s_scales;
+        p.B_q8 = target.b_q8_as_i32();
+        p.B_scales_f16 = target.d_scale_b_f16;
+        p.B_lo_q8 = target.has_dual_hi ? target.b_lo_q8_as_i32() : nullptr;
+        p.B_lo_sc_f16 = target.has_dual_hi ? target.d_scale_b_lo_f16 : nullptr;
+        p.y_out = d_y_out;
+        p.N_out = n_out;
+        p.M = M;
+        p.alpha_0 = alpha_0;
+        p.use_dual_hi = target.has_dual_hi ? 1u : 0u;
+        if (!v7_rdna3::validate_k1s_sudot4_params(p)) {
+            return false;
+        }
+        return v7_rdna3::launch_k1s_int8_sudot4(p, stream);
+    }
+    if (M >= v7_rdna3::kK1sWmmaMinM && M <= v7_rdna3::kK1sWmmaMaxM) {
+        v7_rdna3::K1sWmmaIu8Params p;
+        p.acc_base_mat = d_acc_base_in;
+        p.svh_f16 = d_svh_f16;
+        p.s_q8 = d_s_q8;
+        p.s_scales = d_s_scales;
+        p.B_q8 = target.b_q8_as_i32();
+        p.B_scales_f16 = target.d_scale_b_f16;
+        p.y_out = d_y_out;
+        p.N_out = n_out;
+        p.M = M;
+        p.alpha_0 = alpha_0;
+        if (!v7_rdna3::validate_k1s_wmma_iu8_params(p)) {
+            return false;
+        }
+        return v7_rdna3::launch_k1s_int8_wmma_iu8(p, stream);
+    }
+    if (M > v7_rdna3::kK1sWmmaMaxM && (M % v7_rdna3::kK1sWmmaTileM) == 0u) {
+        const uint32_t tile_m = v7_rdna3::kK1sWmmaTileM;
+        for (uint32_t m0 = 0u; m0 < M; m0 += tile_m) {
+            v7_rdna3::K1sWmmaIu8Params p;
+            p.acc_base_mat = d_acc_base_in + static_cast<size_t>(m0) * n_out;
+            p.svh_f16 = d_svh_f16;
+            p.s_q8 = d_s_q8 + static_cast<size_t>(m0) * v7_rdna3::kK1sPackedI32PerRow;
+            p.s_scales = d_s_scales + static_cast<size_t>(m0) * v7_rdna3::kK1sNumGroups;
+            p.B_q8 = target.b_q8_as_i32();
+            p.B_scales_f16 = target.d_scale_b_f16;
+            p.y_out = d_y_out + static_cast<size_t>(m0) * n_out;
+            p.N_out = n_out;
+            p.M = tile_m;
+            p.alpha_0 = alpha_0;
+            if (!v7_rdna3::validate_k1s_wmma_iu8_params(p) ||
+                !v7_rdna3::launch_k1s_int8_wmma_iu8(p, stream)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+#else
+    (void)stream;
+    return false;
+#endif
 }
 
 } // namespace nemochonk
