@@ -2092,9 +2092,9 @@ void MuseGlimmerEngine::forward_layer_impl(
                 }
             };
             const bool allow_iq_quad = (M <= 16 && std::getenv("NEFON_NO_IQ_QUAD_QKV") == nullptr);
+            const bool allow_mixed_quad_q8 = (allow_iq_quad && std::getenv("NEFON_IQ_MIXED_QUAD") != nullptr);
             const bool allow_kv_pair = (allow_iq_quad && std::getenv("NEFON_NO_IQ_KV_PAIR") == nullptr &&
-                                        wk_iq && wv_iq && lw.wk.is_iq_t32 && lw.wv.is_iq_t32 &&
-                                        lw.wk.type == lw.wv.type);
+                                        wk_iq && wv_iq && lw.wk.is_iq_t32 && lw.wv.is_iq_t32);
             const bool iq_quad_ok = (allow_iq_quad && wq_iq && wg_iq && wk_iq && wv_iq &&
                                      lw.wq.is_iq_t32 && lw.wgate.is_iq_t32 && lw.wk.is_iq_t32 && lw.wv.is_iq_t32 &&
                                      ((lw.wq.type == lw.wgate.type && lw.wq.type == lw.wk.type && lw.wq.type == lw.wv.type &&
@@ -2102,17 +2102,24 @@ void MuseGlimmerEngine::forward_layer_impl(
                                            lw.wq.type, lw.wq.ptr, lw.wgate.ptr, lw.wk.ptr, lw.wv.ptr,
                                            d_x_i8_, d_x_scale_, d_q_, d_gate_, d_k_, d_v_,
                                            M, QD, QD, KVD, KVD, H, stream_)) ||
-                                      ggml_q::launch_ggml_iq_t32_mixed_quad_q8_in(
-                                          lw.wq.type, lw.wq.ptr, lw.wgate.type, lw.wgate.ptr,
-                                          lw.wk.type, lw.wk.ptr, lw.wv.type, lw.wv.ptr,
-                                          d_x_i8_, d_x_scale_, d_q_, d_gate_, d_k_, d_v_,
-                                          M, QD, QD, KVD, KVD, H, stream_)));
+                                      (allow_mixed_quad_q8 &&
+                                       ggml_q::launch_ggml_iq_t32_mixed_quad_q8_in(
+                                           lw.wq.type, lw.wq.ptr, lw.wgate.type, lw.wgate.ptr,
+                                           lw.wk.type, lw.wk.ptr, lw.wv.type, lw.wv.ptr,
+                                           d_x_i8_, d_x_scale_, d_q_, d_gate_, d_k_, d_v_,
+                                           M, QD, QD, KVD, KVD, H, stream_))));
             auto run_kv_pair_or_sep = [&](cudaStream_t s_k, cudaStream_t s_v) {
                 if (allow_kv_pair &&
-                    ggml_q::launch_ggml_iq_t32_quad_q8_in(
-                        lw.wk.type, lw.wk.ptr, lw.wv.ptr, nullptr, nullptr,
-                        d_x_i8_, d_x_scale_, d_k_, d_v_, nullptr, nullptr,
-                        M, KVD, KVD, 0, 0, H, s_k)) {
+                    ((lw.wk.type == lw.wv.type &&
+                      ggml_q::launch_ggml_iq_t32_quad_q8_in(
+                          lw.wk.type, lw.wk.ptr, lw.wv.ptr, nullptr, nullptr,
+                          d_x_i8_, d_x_scale_, d_k_, d_v_, nullptr, nullptr,
+                          M, KVD, KVD, 0, 0, H, s_k)) ||
+                     (lw.wk.type != lw.wv.type &&
+                      ggml_q::launch_ggml_iq_t32_mixed_quad_q8_in(
+                          lw.wk.type, lw.wk.ptr, lw.wv.type, lw.wv.ptr, 0, nullptr, 0, nullptr,
+                          d_x_i8_, d_x_scale_, d_k_, d_v_, nullptr, nullptr,
+                          M, KVD, KVD, 0, 0, H, s_k)))) {
                     return;
                 }
                 if (wk_iq) iq_lin(lw.wk, d_k_, KVD, s_k);
@@ -2128,11 +2135,12 @@ void MuseGlimmerEngine::forward_layer_impl(
                              lw.wq.type, lw.wq.ptr, lw.wgate.ptr, nullptr, nullptr,
                              d_x_i8_, d_x_scale_, d_q_, d_gate_, nullptr, nullptr,
                              M, QD, QD, 0, 0, H, stream_)) ||
-                        ggml_q::launch_ggml_iq_t32_mixed_quad_q8_in(
-                            lw.wq.type, lw.wq.ptr, lw.wgate.type, lw.wgate.ptr,
-                            0, nullptr, 0, nullptr,
-                            d_x_i8_, d_x_scale_, d_q_, d_gate_, nullptr, nullptr,
-                            M, QD, QD, 0, 0, H, stream_))) {
+                        (allow_mixed_quad_q8 &&
+                         ggml_q::launch_ggml_iq_t32_mixed_quad_q8_in(
+                             lw.wq.type, lw.wq.ptr, lw.wgate.type, lw.wgate.ptr,
+                             0, nullptr, 0, nullptr,
+                             d_x_i8_, d_x_scale_, d_q_, d_gate_, nullptr, nullptr,
+                             M, QD, QD, 0, 0, H, stream_)))) {
                 run_kv_pair_or_sep(stream_, stream_);
             } else if (all_q8 && aux_stream_ != nullptr && std::getenv("NEFON_NO_PAR_STREAMS") == nullptr) {
                 (void)cudaEventRecord(fork_ev_, stream_);
