@@ -858,6 +858,306 @@ void test_real_core_v6_adapter(const std::string& label, const std::vector<fs::p
           "saving=" + std::to_string(total_sav.total_reduction()));
 }
 
+// ----------------------------------------------------------------------------
+// Test 8: Phase-1 Loader Helpers (path resolution, auto-detect, dequantize
+//         int8_per_rank + sensitivity_sliced_int8 with rank_order permutation)
+// ----------------------------------------------------------------------------
+void test_loader_resolution_and_dequant() {
+    // 8a: Env parser (strict opt-in)
+    check(!li8::parse_prefer_int8_env_value(nullptr), "env_null_false");
+    check(!li8::parse_prefer_int8_env_value(""), "env_empty_false");
+    check(!li8::parse_prefer_int8_env_value("0"), "env_0_false");
+    check(!li8::parse_prefer_int8_env_value("false"), "env_false_false");
+    check(!li8::parse_prefer_int8_env_value("off"), "env_off_false");
+    check(!li8::parse_prefer_int8_env_value("no"), "env_no_false");
+    check(li8::parse_prefer_int8_env_value("1"), "env_1_true");
+    check(li8::parse_prefer_int8_env_value("true"), "env_true_true");
+    check(li8::parse_prefer_int8_env_value("TRUE"), "env_TRUE_true");
+    check(li8::parse_prefer_int8_env_value("on"), "env_on_true");
+    check(li8::parse_prefer_int8_env_value("yes"), "env_yes_true");
+
+    // 8b: Directory & explicit file resolution
+    const fs::path tmp_root = fs::temp_directory_path() / "nemochonk_lora_int8_loader_test";
+    std::error_code ec;
+    fs::remove_all(tmp_root, ec);
+    const fs::path dir_both = tmp_root / "both";
+    const fs::path dir_bf16 = tmp_root / "bf16_only";
+    const fs::path dir_int8 = tmp_root / "int8_only";
+    const fs::path dir_empty = tmp_root / "empty";
+    fs::create_directories(dir_both);
+    fs::create_directories(dir_bf16);
+    fs::create_directories(dir_int8);
+    fs::create_directories(dir_empty);
+
+    auto touch = [](const fs::path& p) {
+        std::ofstream ofs(p, std::ios::binary);
+        ofs << "x";
+    };
+    touch(dir_both / li8::kSourceFileName);
+    touch(dir_both / li8::kPackedFileName);
+    touch(dir_bf16 / li8::kSourceFileName);
+    touch(dir_int8 / li8::kPackedFileName);
+
+    li8::ResolvedAdapterPaths rp;
+    std::string err;
+
+    // Both exist: default prefers BF16 (zero regression!)
+    check(li8::resolve_adapter_weights_path(dir_both, false, rp, &err), "resolve_both_default_ok", err);
+    check(rp.weights_path == dir_both / li8::kSourceFileName && !rp.is_int8_filename && !rp.is_explicit_file,
+          "resolve_both_default_picks_bf16");
+    // Both exist: prefer_int8=true picks INT8
+    check(li8::resolve_adapter_weights_path(dir_both, true, rp, &err), "resolve_both_prefer_int8_ok", err);
+    check(rp.weights_path == dir_both / li8::kPackedFileName && rp.is_int8_filename && !rp.is_explicit_file,
+          "resolve_both_prefer_int8_picks_int8");
+    // Only BF16 exists: prefer_int8=true falls back to BF16
+    check(li8::resolve_adapter_weights_path(dir_bf16, true, rp, &err), "resolve_bf16_only_ok", err);
+    check(rp.weights_path == dir_bf16 / li8::kSourceFileName && !rp.is_int8_filename,
+          "resolve_bf16_only_picks_bf16");
+    // Only INT8 exists: default falls back to INT8
+    check(li8::resolve_adapter_weights_path(dir_int8, false, rp, &err), "resolve_int8_only_ok", err);
+    check(rp.weights_path == dir_int8 / li8::kPackedFileName && rp.is_int8_filename,
+          "resolve_int8_only_picks_int8");
+    // Explicit .int8.safetensors file path
+    const fs::path explicit_i8 = dir_both / li8::kPackedFileName;
+    check(li8::resolve_adapter_weights_path(explicit_i8, false, rp, &err), "resolve_explicit_int8_ok", err);
+    check(rp.weights_path == explicit_i8 && rp.config_dir == dir_both && rp.is_explicit_file && rp.is_int8_filename,
+          "resolve_explicit_int8_fields");
+    // Empty dir and nonexistent path fail closed
+    check(!li8::resolve_adapter_weights_path(dir_empty, false, rp, &err), "resolve_empty_fails");
+    check(!li8::resolve_adapter_weights_path(tmp_root / "does_not_exist", false, rp, &err), "resolve_missing_fails");
+
+    fs::remove_all(tmp_root, ec);
+
+    // 8c: Auto-detect + dequantize_packed_module for int8_per_rank (rank axis)
+    const int64_t r = 6, d_in = 5, d_out = 4;
+    const std::string stem = "model.layers.0.self_attn.wq";
+    std::vector<int8_t> a_i8(static_cast<size_t>(r * d_in));
+    std::vector<float>  a_sc(static_cast<size_t>(r));
+    std::vector<int8_t> b_i8(static_cast<size_t>(d_out * r));
+    std::vector<float>  b_sc(static_cast<size_t>(r));
+    for (int64_t k = 0; k < r; ++k) {
+        a_sc[static_cast<size_t>(k)] = 0.01f * static_cast<float>(k + 1);
+        b_sc[static_cast<size_t>(k)] = 0.02f * static_cast<float>(k + 1);
+        for (int64_t i = 0; i < d_in; ++i) {
+            a_i8[static_cast<size_t>(k * d_in + i)] = static_cast<int8_t>((k * 7 + i * 3) % 25 - 12);
+        }
+        for (int64_t o = 0; o < d_out; ++o) {
+            b_i8[static_cast<size_t>(o * r + k)] = static_cast<int8_t>((o * 5 - k * 4) % 23);
+        }
+    }
+    std::vector<li8::SafetensorsWriteEntry> entries_pr = {
+        {stem + ".lora_A.weight.int8",  li8::TensorDType::I8,  {r, d_in},  reinterpret_cast<const uint8_t*>(a_i8.data()), a_i8.size()},
+        {stem + ".lora_A.weight.scale", li8::TensorDType::F32, {r},        reinterpret_cast<const uint8_t*>(a_sc.data()), a_sc.size() * 4},
+        {stem + ".lora_B.weight.int8",  li8::TensorDType::I8,  {d_out, r}, reinterpret_cast<const uint8_t*>(b_i8.data()), b_i8.size()},
+        {stem + ".lora_B.weight.scale", li8::TensorDType::F32, {r},        reinterpret_cast<const uint8_t*>(b_sc.data()), b_sc.size() * 4},
+    };
+    std::vector<uint8_t> buf_pr;
+    check(li8::serialize_safetensors(entries_pr, {}, buf_pr, &err), "deq_serialize_pr", err);
+    li8::SafetensorsHeaderView hdr_pr;
+    li8::ParsedInt8Adapter parsed_pr;
+    check(li8::parse_safetensors_header(buf_pr.data(), buf_pr.size(), hdr_pr, &err), "deq_parse_pr", err);
+    check(li8::is_int8_adapter_header(hdr_pr), "autodetect_int8_without_metadata");
+    check(li8::validate_int8_adapter_header(hdr_pr, parsed_pr, {}, &err), "deq_validate_pr", err);
+    std::vector<float> a_dec, b_dec;
+    check(li8::dequantize_packed_module(parsed_pr.modules[0], a_dec, b_dec, &err), "deq_module_pr", err);
+    double max_err_pr = 0.0;
+    std::string pr_diff_info;
+    for (int64_t k = 0; k < r; ++k) {
+        for (int64_t i = 0; i < d_in; ++i) {
+            const float got = a_dec[static_cast<size_t>(k * d_in + i)];
+            const float exp = static_cast<float>(a_i8[static_cast<size_t>(k * d_in + i)]) * a_sc[static_cast<size_t>(k)];
+            const double d = std::fabs(double(got) - double(exp));
+            if (d > max_err_pr) {
+                max_err_pr = d;
+                std::ostringstream oss;
+                oss << "A[" << k << "," << i << "] got=" << got << " exp=" << exp << " d=" << std::scientific << d;
+                pr_diff_info = oss.str();
+            }
+        }
+        for (int64_t o = 0; o < d_out; ++o) {
+            const float got = b_dec[static_cast<size_t>(o * r + k)];
+            const float exp = static_cast<float>(b_i8[static_cast<size_t>(o * r + k)]) * b_sc[static_cast<size_t>(k)];
+            const double d = std::fabs(double(got) - double(exp));
+            if (d > max_err_pr) {
+                max_err_pr = d;
+                std::ostringstream oss;
+                oss << "B[" << o << "," << k << "] got=" << got << " exp=" << exp << " d=" << std::scientific << d;
+                pr_diff_info = oss.str();
+            }
+        }
+    }
+    check(max_err_pr == 0.0, "deq_pr_exact_match", pr_diff_info);
+
+    // 8d: sensitivity_sliced_int8 with non-trivial lora_rank_order permutation (rank axis & row axis)
+    const int64_t k_hot = 2, cold = r - k_hot;
+    const std::array<int32_t, 6> perm = {4, 1, 0, 2, 3, 5}; // hot={4,1}, cold={0,2,3,5}
+    std::vector<float> a_orig(static_cast<size_t>(r * d_in));
+    std::vector<float> b_orig(static_cast<size_t>(d_out * r));
+    for (int64_t k = 0; k < r; ++k) {
+        for (int64_t i = 0; i < d_in; ++i) {
+            a_orig[static_cast<size_t>(k * d_in + i)] = 0.25f * static_cast<float>((k + 1) * (i + 2));
+        }
+        for (int64_t o = 0; o < d_out; ++o) {
+            b_orig[static_cast<size_t>(o * r + k)] = -0.125f * static_cast<float>((o + 1) * (k + 3));
+        }
+    }
+
+    auto test_sliced = [&](bool row_axis_b) {
+        std::vector<uint16_t> a_hot(static_cast<size_t>(k_hot * d_in));
+        std::vector<uint16_t> b_hot(static_cast<size_t>(d_out * k_hot));
+        std::vector<float> a_cold_f(static_cast<size_t>(cold * d_in));
+        std::vector<float> b_cold_f(static_cast<size_t>(d_out * cold));
+        for (int64_t p = 0; p < k_hot; ++p) {
+            const int64_t ok = perm[static_cast<size_t>(p)];
+            for (int64_t i = 0; i < d_in; ++i) {
+                a_hot[static_cast<size_t>(p * d_in + i)] = li8::f32_to_bf16_bits(a_orig[static_cast<size_t>(ok * d_in + i)]);
+            }
+            for (int64_t o = 0; o < d_out; ++o) {
+                b_hot[static_cast<size_t>(o * k_hot + p)] = li8::f32_to_bf16_bits(b_orig[static_cast<size_t>(o * r + ok)]);
+            }
+        }
+        for (int64_t c = 0; c < cold; ++c) {
+            const int64_t ok = perm[static_cast<size_t>(k_hot + c)];
+            for (int64_t i = 0; i < d_in; ++i) {
+                a_cold_f[static_cast<size_t>(c * d_in + i)] = a_orig[static_cast<size_t>(ok * d_in + i)];
+            }
+            for (int64_t o = 0; o < d_out; ++o) {
+                b_cold_f[static_cast<size_t>(o * cold + c)] = b_orig[static_cast<size_t>(o * r + ok)];
+            }
+        }
+        std::vector<int8_t> ac_q(static_cast<size_t>(cold * d_in));
+        std::vector<float>  ac_s(static_cast<size_t>(cold));
+        for (int64_t c = 0; c < cold; ++c) {
+            ac_s[static_cast<size_t>(c)] = li8::quantize_slice_sym_i8(
+                a_cold_f.data() + static_cast<size_t>(c * d_in),
+                ac_q.data() + static_cast<size_t>(c * d_in),
+                d_in);
+        }
+        std::vector<int8_t> bc_q(static_cast<size_t>(d_out * cold));
+        std::vector<float>  bc_s;
+        const int64_t b_d_out = row_axis_b ? (d_out + 1) : d_out; // avoid cold == d_out ambiguity
+        if (row_axis_b) {
+            // Re-pack b_cold_f and b_hot with b_d_out rows
+            b_hot.assign(static_cast<size_t>(b_d_out * k_hot), 0u);
+            b_cold_f.assign(static_cast<size_t>(b_d_out * cold), 0.0f);
+            for (int64_t o = 0; o < b_d_out; ++o) {
+                const int64_t src_o = (o < d_out) ? o : (d_out - 1);
+                for (int64_t p = 0; p < k_hot; ++p) {
+                    const int64_t ok = perm[static_cast<size_t>(p)];
+                    b_hot[static_cast<size_t>(o * k_hot + p)] = li8::f32_to_bf16_bits(b_orig[static_cast<size_t>(src_o * r + ok)]);
+                }
+                for (int64_t c = 0; c < cold; ++c) {
+                    const int64_t ok = perm[static_cast<size_t>(k_hot + c)];
+                    b_cold_f[static_cast<size_t>(o * cold + c)] = b_orig[static_cast<size_t>(src_o * r + ok)];
+                }
+            }
+            bc_q.resize(static_cast<size_t>(b_d_out * cold));
+            bc_s.resize(static_cast<size_t>(b_d_out));
+            for (int64_t o = 0; o < b_d_out; ++o) {
+                bc_s[static_cast<size_t>(o)] = li8::quantize_slice_sym_i8(
+                    b_cold_f.data() + static_cast<size_t>(o * cold),
+                    bc_q.data() + static_cast<size_t>(o * cold),
+                    cold);
+            }
+        } else {
+            bc_s.resize(static_cast<size_t>(cold));
+            std::vector<float> col_f(static_cast<size_t>(d_out));
+            std::vector<int8_t> col_q(static_cast<size_t>(d_out));
+            for (int64_t c = 0; c < cold; ++c) {
+                for (int64_t o = 0; o < d_out; ++o) col_f[static_cast<size_t>(o)] = b_cold_f[static_cast<size_t>(o * cold + c)];
+                bc_s[static_cast<size_t>(c)] = li8::quantize_slice_sym_i8(col_f.data(), col_q.data(), d_out);
+                for (int64_t o = 0; o < d_out; ++o) bc_q[static_cast<size_t>(o * cold + c)] = col_q[static_cast<size_t>(o)];
+            }
+        }
+
+        const int64_t use_out = row_axis_b ? b_d_out : d_out;
+        const int64_t bs_dim  = row_axis_b ? b_d_out : cold;
+        std::vector<li8::SafetensorsWriteEntry> entries_s = {
+            {stem + ".lora_rank_order.weight", li8::TensorDType::I32,  {r},             reinterpret_cast<const uint8_t*>(perm.data()), perm.size() * 4},
+            {stem + ".lora_A.weight.bf16",     li8::TensorDType::BF16, {k_hot, d_in},   reinterpret_cast<const uint8_t*>(a_hot.data()), a_hot.size() * 2},
+            {stem + ".lora_B.weight.bf16",     li8::TensorDType::BF16, {use_out, k_hot},reinterpret_cast<const uint8_t*>(b_hot.data()), b_hot.size() * 2},
+            {stem + ".lora_A.weight.int8",     li8::TensorDType::I8,   {cold, d_in},    reinterpret_cast<const uint8_t*>(ac_q.data()), ac_q.size()},
+            {stem + ".lora_A.weight.scale",    li8::TensorDType::F32,  {cold},          reinterpret_cast<const uint8_t*>(ac_s.data()), ac_s.size() * 4},
+            {stem + ".lora_B.weight.int8",     li8::TensorDType::I8,   {use_out, cold}, reinterpret_cast<const uint8_t*>(bc_q.data()), bc_q.size()},
+            {stem + ".lora_B.weight.scale",    li8::TensorDType::F32,  {bs_dim},        reinterpret_cast<const uint8_t*>(bc_s.data()), bc_s.size() * 4},
+        };
+        std::vector<std::pair<std::string, std::string>> meta = {{"schema", std::string(li8::kSchemaVersion)}};
+        std::vector<uint8_t> buf_s;
+        check(li8::serialize_safetensors(entries_s, meta, buf_s, &err), "deq_serialize_sliced", err);
+        li8::SafetensorsHeaderView hdr_s;
+        li8::ParsedInt8Adapter parsed_s;
+        check(li8::parse_and_validate_int8_adapter_buffer(buf_s.data(), buf_s.size(), parsed_s, hdr_s, {}, &err),
+              "deq_validate_sliced", err);
+        std::vector<float> a_out_s, b_out_s;
+        check(li8::dequantize_packed_module(parsed_s.modules[0], a_out_s, b_out_s, &err), "deq_module_sliced", err);
+
+        // Hot ranks (original indices 4 and 1) must match BF16 bit-exactly!
+        double hot_max_err = 0.0;
+        for (int64_t p = 0; p < k_hot; ++p) {
+            const int64_t ok = perm[static_cast<size_t>(p)];
+            for (int64_t i = 0; i < d_in; ++i) {
+                const float exp = li8::bf16_bits_to_f32(li8::f32_to_bf16_bits(a_orig[static_cast<size_t>(ok * d_in + i)]));
+                hot_max_err = std::max(hot_max_err, std::fabs(double(a_out_s[static_cast<size_t>(ok * d_in + i)] - exp)));
+            }
+            for (int64_t o = 0; o < d_out; ++o) {
+                const float exp = li8::bf16_bits_to_f32(li8::f32_to_bf16_bits(b_orig[static_cast<size_t>(o * r + ok)]));
+                hot_max_err = std::max(hot_max_err, std::fabs(double(b_out_s[static_cast<size_t>(o * r + ok)] - exp)));
+            }
+        }
+        check(hot_max_err == 0.0, row_axis_b ? "deq_sliced_row_hot_exact" : "deq_sliced_rank_hot_exact");
+
+        // Compare full reconstructed B @ A against original B @ A (perm invariance + low INT8 err!)
+        std::vector<double> a_ref_d(a_orig.begin(), a_orig.end());
+        std::vector<double> b_ref_d(static_cast<size_t>(d_out * r));
+        std::vector<double> b_got_d(static_cast<size_t>(d_out * r));
+        for (int64_t o = 0; o < d_out; ++o) {
+            for (int64_t k = 0; k < r; ++k) {
+                b_ref_d[static_cast<size_t>(o * r + k)] = b_orig[static_cast<size_t>(o * r + k)];
+                b_got_d[static_cast<size_t>(o * r + k)] = b_out_s[static_cast<size_t>(o * r + k)];
+            }
+        }
+        const std::vector<double> id(static_cast<size_t>(d_in), 1.0);
+        const auto s_ref = matmul_xa(1, d_in, r, id, a_ref_d);
+        const auto s_got = matmul_xa(1, d_in, r, id, to_double_vec(a_out_s));
+        const auto y_ref = matmul_bs(1, r, d_out, s_ref, b_ref_d);
+        const auto y_got = matmul_bs(1, r, d_out, s_got, b_got_d);
+        const double err_ba = rel_l2(y_ref, y_got);
+        check(err_ba < 0.03, row_axis_b ? "deq_sliced_row_ba_err" : "deq_sliced_rank_ba_err",
+              "rel_l2=" + std::to_string(err_ba));
+    };
+    test_sliced(false); // b_scale_axis=rank
+    test_sliced(true);  // b_scale_axis=row
+
+    // 8e: Plain BF16 header is NOT misclassified as INT8
+    std::vector<uint16_t> plain_a(4, 0x3F80u), plain_b(4, 0x3F80u);
+    std::vector<li8::SafetensorsWriteEntry> entries_bf16 = {
+        {stem + ".lora_A.weight", li8::TensorDType::BF16, {2, 2}, reinterpret_cast<const uint8_t*>(plain_a.data()), plain_a.size() * 2},
+        {stem + ".lora_B.weight", li8::TensorDType::BF16, {2, 2}, reinterpret_cast<const uint8_t*>(plain_b.data()), plain_b.size() * 2},
+    };
+    std::vector<uint8_t> buf_bf16;
+    check(li8::serialize_safetensors(entries_bf16, {}, buf_bf16, &err), "deq_serialize_bf16", err);
+    li8::SafetensorsHeaderView hdr_bf16;
+    check(li8::parse_safetensors_header(buf_bf16.data(), buf_bf16.size(), hdr_bf16, &err), "deq_parse_bf16", err);
+    check(!li8::is_int8_adapter_header(hdr_bf16), "plain_bf16_not_detected_as_int8");
+
+    // 8f: Non-finite scale rejected fail-closed in dequantize_packed_module
+    float nan_sc = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> bad_a_sc(static_cast<size_t>(r), nan_sc);
+    std::vector<li8::SafetensorsWriteEntry> entries_nan = {
+        {stem + ".lora_A.weight.int8",  li8::TensorDType::I8,  {r, d_in},  reinterpret_cast<const uint8_t*>(a_i8.data()), a_i8.size()},
+        {stem + ".lora_A.weight.scale", li8::TensorDType::F32, {r},        reinterpret_cast<const uint8_t*>(bad_a_sc.data()), bad_a_sc.size() * 4},
+        {stem + ".lora_B.weight.int8",  li8::TensorDType::I8,  {d_out, r}, reinterpret_cast<const uint8_t*>(b_i8.data()), b_i8.size()},
+        {stem + ".lora_B.weight.scale", li8::TensorDType::F32, {r},        reinterpret_cast<const uint8_t*>(b_sc.data()), b_sc.size() * 4},
+    };
+    std::vector<uint8_t> buf_nan;
+    check(li8::serialize_safetensors(entries_nan, {}, buf_nan, &err), "deq_serialize_nan", err);
+    li8::SafetensorsHeaderView hdr_nan;
+    li8::ParsedInt8Adapter parsed_nan;
+    check(li8::parse_and_validate_int8_adapter_buffer(buf_nan.data(), buf_nan.size(), parsed_nan, hdr_nan, {}, &err),
+          "deq_validate_nan_hdr", err);
+    check(!li8::dequantize_packed_module(parsed_nan.modules[0], a_dec, b_dec, &err), "deq_reject_nan_scale");
+}
+
 } // namespace
 
 int main() {
@@ -867,6 +1167,7 @@ int main() {
     test_wht_involution();
     test_k1s_fused_3slot_ref();
     test_gauge_wht32_rslora_skew_stress();
+    test_loader_resolution_and_dequant();
 
     const char* home = std::getenv("HOME");
     const std::string h = home ? std::string(home) : std::string();

@@ -27,6 +27,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <ctime>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -2782,9 +2783,19 @@ struct PersistentContentLoopGuard {
     static constexpr int kConsecutiveChecks = 32; // ~2048 sustained tokens
     // B-3.1c + B3: minimum letter-token ratio for the coverage prong (0.30).
     static constexpr int kMinLexicalPermille = 300;
-    // Prong 1b (fast exact short-period tail loop detector, opt-in for [THINK])
+    // Prong 1b (fast exact short/medium-period & digit-cycle tail loop detector, opt-in for [THINK])
     static constexpr int kFastShortLoopMinPeriod = 1;
-    static constexpr int kFastShortLoopMaxPeriod = 48;
+    static constexpr int kFastShortLoopMaxPeriod = 128;
+    static constexpr int kFastDigitLoopMaxPeriod = 8;
+    static constexpr int kFastDigitLoopRepeats = 24;
+    static constexpr int kFastDigitPermille = 800;
+    // Prong 1c (fast sliding 16-gram frequency guard for paraphrased [THINK] loops, opt-in)
+    static constexpr int kFastNGramWindow = 1024;
+    static constexpr int kFastNGramMinWindow = 96;
+    static constexpr int kFastNGramLen = 16;
+    static constexpr int kFastNGramMinAlpha = 5; // >= 5/16 = 312‰ >= 300‰ lexical density
+    static constexpr int kFastNGramMinRepeats = 5;
+    static constexpr int kFastNGramTableSlots = 2048;
     // B-3.1b: bounded recent-content text tail feeding the cue/notice prong.
     static constexpr size_t kCueNoticeTailCap = 8192;
     static constexpr size_t kMaxMarkerLen = 12; // "[TOOL_CALLS]" / "</parameter>"
@@ -2847,8 +2858,12 @@ struct PersistentContentLoopGuard {
     // Prong 1 state (raw token ring + member hash table, zero per-check heap alloc)
     std::array<int64_t, kWindowCap> ring{};
     std::array<uint8_t, kWindowCap> alpha_ring{};
+    std::array<uint8_t, kWindowCap> digit_ring_{};
     mutable std::vector<uint64_t> cov_keys_;
     mutable std::vector<uint16_t> cov_counts_;
+    mutable std::vector<uint64_t> fast_ng_keys_;
+    mutable std::vector<uint16_t> fast_ng_counts_;
+    mutable std::vector<uint16_t> fast_ng_last_pos_;
     int head = 0;
     int count = 0;
     int64_t tokens_seen = 0;
@@ -2908,6 +2923,7 @@ struct PersistentContentLoopGuard {
         tool_call_active = false;
         marker_probe.clear();
         alpha_ring.fill(0);
+        digit_ring_.fill(0);
         cue_notice_tail.clear();
         last_trigger = ContentLoopTrigger::None;
 
@@ -3057,6 +3073,7 @@ struct PersistentContentLoopGuard {
     void push(int64_t tok) noexcept {
         ring[static_cast<size_t>(head)] = tok;
         alpha_ring[static_cast<size_t>(head)] = 0;
+        digit_ring_[static_cast<size_t>(head)] = 0;
         head = (head + 1) % kWindowCap;
         if (count < kWindowCap) ++count;
         ++tokens_seen;
@@ -3114,6 +3131,9 @@ struct PersistentContentLoopGuard {
                 static_cast<size_t>((head + kWindowCap - 1) % kWindowCap);
             if (piece_contains_letter(piece)) {
                 alpha_ring[slot] = 1;
+            }
+            if (piece_contains_digit(piece)) {
+                digit_ring_[slot] = 1;
             }
             cue_notice_tail += piece;
             if (cue_notice_tail.size() > kCueNoticeTailCap) {
@@ -3527,9 +3547,10 @@ struct PersistentContentLoopGuard {
         return false;
     }
 
-    // Prong 1b: fast exact short-period tail loop detector over raw token ring.
-    // Opt-in via fast_short_loop_enabled (active inside [THINK] via think_loop_guard).
-    // Fires well before kMinTokensWarmup so tight phrase loops cannot poison GDP-H3 state.
+    // Prong 1b: fast exact short/medium-period & pure digit-cycle tail loop detector
+    // over raw token ring. Opt-in via fast_short_loop_enabled (active inside [THINK]
+    // via think_loop_guard). Fires well before kMinTokensWarmup so tight phrase loops
+    // and pure digit repeats cannot poison GDP-H3 state.
     bool check_fast_short_period_loop() const noexcept {
         if (in_code_fence_ || line_is_md_table_row(cur_line_prefix_)) return false;
         if (count < kFastShortLoopMinPeriod * 12) return false;
@@ -3541,10 +3562,45 @@ struct PersistentContentLoopGuard {
         auto alpha_at = [&](int idx) noexcept -> uint8_t {
             return alpha_ring[static_cast<size_t>((start_base + idx) % kWindowCap)];
         };
+        auto digit_at = [&](int idx) noexcept -> uint8_t {
+            return digit_ring_[static_cast<size_t>((start_base + idx) % kWindowCap)];
+        };
 
         const int last = count - 1;
+
+        // (a) Pure digit-cycle check (P in [1, 8], 24 consecutive identical cycles, >= 800‰ digit tokens).
+        for (int P = kFastShortLoopMinPeriod; P <= kFastDigitLoopMaxPeriod; ++P) {
+            const int total_win = kFastDigitLoopRepeats * P;
+            if (count < total_win) continue;
+
+            if (ring_at(last) != ring_at(last - P) ||
+                ring_at(last - P) != ring_at(last - 2 * P)) {
+                continue;
+            }
+
+            const int tail_start = count - total_win;
+            const int cmp_len = (kFastDigitLoopRepeats - 1) * P;
+            bool eq = true;
+            for (int i = 0; i < cmp_len; ++i) {
+                if (ring_at(tail_start + i) != ring_at(tail_start + i + P)) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (!eq) continue;
+
+            int digit_cnt = 0;
+            for (int i = tail_start; i < count; ++i) {
+                digit_cnt += digit_at(i) != 0 ? 1 : 0;
+            }
+            if ((static_cast<int64_t>(digit_cnt) * 1000) / total_win >= kFastDigitPermille) {
+                return true;
+            }
+        }
+
+        // (b) Exact lexical period check (P in [1, 48] with 12/8/6 repeats; P in [49, 128] with 4 repeats).
         for (int P = kFastShortLoopMinPeriod; P <= kFastShortLoopMaxPeriod; ++P) {
-            const int repeats = (P <= 2) ? 12 : ((P <= 6) ? 8 : 6);
+            const int repeats = (P <= 2) ? 12 : ((P <= 6) ? 8 : ((P <= 48) ? 6 : 4));
             const int total_win = repeats * P;
             if (count < total_win) continue;
 
@@ -3577,6 +3633,66 @@ struct PersistentContentLoopGuard {
         return false;
     }
 
+    // Prong 1c: sliding 16-gram frequency guard catching paraphrased [THINK] loops
+    // where exact periodicity is broken by tiny per-paragraph word swaps (seq=208).
+    // Opt-in via fast_short_loop_enabled; zero per-check heap allocation.
+    bool check_fast_ngram_loop() const noexcept {
+        if (in_code_fence_ || line_is_md_table_row(cur_line_prefix_)) return false;
+        const int W = std::min(count, kFastNGramWindow);
+        if (W < kFastNGramMinWindow) return false;
+
+        const int start_base = (count < kWindowCap) ? 0 : head;
+        const int win_start = count - W;
+        int64_t linear[kFastNGramWindow];
+        uint8_t alpha_lin[kFastNGramWindow];
+        for (int i = 0; i < W; ++i) {
+            const size_t slot = static_cast<size_t>((start_base + win_start + i) % kWindowCap);
+            linear[i] = ring[slot];
+            alpha_lin[i] = alpha_ring[slot];
+        }
+
+        if (fast_ng_keys_.size() < static_cast<size_t>(kFastNGramTableSlots)) {
+            fast_ng_keys_.assign(static_cast<size_t>(kFastNGramTableSlots), 0ULL);
+            fast_ng_counts_.assign(static_cast<size_t>(kFastNGramTableSlots), 0u);
+            fast_ng_last_pos_.assign(static_cast<size_t>(kFastNGramTableSlots), 0u);
+        } else {
+            std::fill(fast_ng_counts_.begin(), fast_ng_counts_.end(), static_cast<uint16_t>(0u));
+        }
+
+        int alpha_in_win = 0;
+        for (int j = 0; j < kFastNGramLen; ++j) {
+            alpha_in_win += alpha_lin[j] != 0 ? 1 : 0;
+        }
+
+        constexpr size_t kMask = static_cast<size_t>(kFastNGramTableSlots - 1);
+        const int positions = W - kFastNGramLen + 1;
+        for (int pos = 0; pos < positions; ++pos) {
+            if (alpha_in_win >= kFastNGramMinAlpha) {
+                const uint64_t h = ThinkLoopDetector::hash_ngram(linear + pos, kFastNGramLen);
+                size_t slot = static_cast<size_t>(h) & kMask;
+                while (fast_ng_counts_[slot] != 0 && fast_ng_keys_[slot] != h) {
+                    slot = (slot + 1) & kMask;
+                }
+                if (fast_ng_counts_[slot] == 0) {
+                    fast_ng_keys_[slot] = h;
+                    fast_ng_counts_[slot] = 1;
+                    fast_ng_last_pos_[slot] = static_cast<uint16_t>(pos);
+                } else if (pos - static_cast<int>(fast_ng_last_pos_[slot]) >= kFastNGramLen) {
+                    ++fast_ng_counts_[slot];
+                    fast_ng_last_pos_[slot] = static_cast<uint16_t>(pos);
+                    if (fast_ng_counts_[slot] >= static_cast<uint16_t>(kFastNGramMinRepeats)) {
+                        return true;
+                    }
+                }
+            }
+            if (pos + kFastNGramLen < W) {
+                alpha_in_win += (alpha_lin[pos + kFastNGramLen] != 0 ? 1 : 0) -
+                                (alpha_lin[pos] != 0 ? 1 : 0);
+            }
+        }
+        return false;
+    }
+
     // Check point (callers gate the every-kCheckEvery cadence). Returns true
     // when any prong demands a stop and records `last_trigger`.
     bool check(const std::string& recent_content_text) noexcept {
@@ -3599,8 +3715,13 @@ struct PersistentContentLoopGuard {
             last_trigger = ContentLoopTrigger::InlineOrdinal;
             return true;
         }
-        // Prong 1b: fast exact short-period tail loop detector (opt-in for [THINK]).
+        // Prong 1b: fast exact short/medium-period & digit-cycle tail loop detector (opt-in for [THINK]).
         if (fast_short_loop_enabled && check_fast_short_period_loop()) {
+            last_trigger = ContentLoopTrigger::Exact;
+            return true;
+        }
+        // Prong 1c: fast sliding 16-gram frequency guard for paraphrased [THINK] loops (opt-in).
+        if (fast_short_loop_enabled && check_fast_ngram_loop()) {
             last_trigger = ContentLoopTrigger::Exact;
             return true;
         }
@@ -3627,6 +3748,13 @@ struct PersistentContentLoopGuard {
     }
 
 private:
+    static bool piece_contains_digit(const std::string& piece) noexcept {
+        for (unsigned char c : piece) {
+            if (c >= '0' && c <= '9') return true;
+        }
+        return false;
+    }
+
     static bool line_is_atx_heading(const std::string& prefix) noexcept {
         size_t i = 0;
         while (i < prefix.size() && (prefix[i] == ' ' || prefix[i] == '\t')) ++i;
@@ -5845,6 +5973,166 @@ inline size_t run_chunk_granular_warm(
 
 // Standalone OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) HTTP/1.1 + SSE server
 // backed by NemoChonkEngine (Mistral-5 hybrid GDP + DSA + Shortcut-MoE + MTP).
+// ============================================================================
+// Upstream Ops Endpoints Helpers (/v1/tokenize, /api/logs, /api/queue)
+// ============================================================================
+
+inline constexpr size_t kDefaultServerLogCapacity = 256;
+
+class ServerLogRingBuffer {
+public:
+    explicit ServerLogRingBuffer(size_t capacity = kDefaultServerLogCapacity)
+        : cap_(std::max<size_t>(1, capacity)) {}
+
+    void push(const char* event_name, const nlohmann::json& fields = nlohmann::json::object()) {
+        nlohmann::json j = fields.is_object() ? fields : nlohmann::json::object();
+        j["event"] = (event_name && event_name[0] != '\0') ? event_name : "log";
+        std::lock_guard<std::mutex> lk(mtx_);
+        const uint64_t seq = ++next_seq_;
+        if (!j.contains("seq")) j["seq"] = seq;
+        if (!j.contains("ts")) j["ts"] = static_cast<int64_t>(std::time(nullptr));
+        if (entries_.size() >= cap_) entries_.pop_front();
+        entries_.push_back(std::move(j));
+    }
+
+    void push_line(std::string line, const char* event_name = "log") {
+        nlohmann::json f = {{"message", std::move(line)}};
+        push(event_name, f);
+    }
+
+    nlohmann::json snapshot(size_t limit = 0) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        nlohmann::json arr = nlohmann::json::array();
+        const size_t n = entries_.size();
+        const size_t take = (limit == 0 || limit >= n) ? n : std::min(limit, cap_);
+        const size_t start = n - take;
+        for (size_t i = start; i < n; ++i) {
+            arr.push_back(entries_[i]);
+        }
+        return arr;
+    }
+
+    size_t size() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return entries_.size();
+    }
+
+    size_t capacity() const noexcept { return cap_; }
+
+    uint64_t total_pushed() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return next_seq_;
+    }
+
+private:
+    size_t cap_;
+    mutable std::mutex mtx_;
+    std::deque<nlohmann::json> entries_;
+    uint64_t next_seq_ = 0;
+};
+
+inline size_t parse_logs_limit_param(const std::string& raw, size_t max_capacity = kDefaultServerLogCapacity) noexcept {
+    if (raw.empty() || max_capacity == 0) return 0;
+    char* end = nullptr;
+    const long long val = std::strtoll(raw.c_str(), &end, 10);
+    if (end == raw.c_str() || *end != '\0' || val <= 0) return 0;
+    return static_cast<size_t>(std::min<long long>(val, static_cast<long long>(max_capacity)));
+}
+
+struct TokenizeRequest {
+    std::string text;
+    bool add_special_tokens = false;
+    bool is_messages = false;
+    nlohmann::json messages = nlohmann::json::array();
+    nlohmann::json tools = nlohmann::json::array();
+};
+
+inline bool parse_tokenize_request(
+    const nlohmann::json& body,
+    TokenizeRequest& out,
+    std::string& out_error)
+{
+    out = TokenizeRequest{};
+    out_error.clear();
+    if (!body.is_object()) {
+        out_error = "Request body must be a JSON object";
+        return false;
+    }
+    if (body.contains("add_special_tokens")) {
+        if (!body["add_special_tokens"].is_boolean()) {
+            out_error = "\"add_special_tokens\" must be a boolean";
+            return false;
+        }
+        out.add_special_tokens = body["add_special_tokens"].get<bool>();
+    }
+    if (body.contains("messages")) {
+        if (!body["messages"].is_array()) {
+            out_error = "\"messages\" must be a JSON array";
+            return false;
+        }
+        out.is_messages = true;
+        out.messages = body["messages"];
+        if (body.contains("tools") && body["tools"].is_array()) {
+            out.tools = body["tools"];
+        }
+        return true;
+    }
+    for (const char* key : {"text", "content", "prompt"}) {
+        auto it = body.find(key);
+        if (it != body.end()) {
+            if (!it->is_string()) {
+                out_error = std::string("\"") + key + "\" must be a string";
+                return false;
+            }
+            out.text = it->get<std::string>();
+            return true;
+        }
+    }
+    out_error = "Missing required field: expected \"text\", \"content\", \"prompt\", or \"messages\"";
+    return false;
+}
+
+inline nlohmann::json build_tokenize_response(
+    const std::vector<int64_t>& ids,
+    const std::string& model_id)
+{
+    return {
+        {"tokens", ids},
+        {"count", ids.size()},
+        {"model", model_id}
+    };
+}
+
+struct ServerQueueSnapshot {
+    bool busy = false;
+    size_t queue_depth = 0;
+    size_t queue_high = 0;
+    size_t queue_normal = 0;
+    size_t queue_background = 0;
+    uint64_t active_req_id = 0;
+    std::string active_phase = "idle";
+    int waiting_real_requests = 0;
+};
+
+inline const char* server_phase_name(int phase) noexcept {
+    if (phase == 1) return "prefill";
+    if (phase == 2) return "decode";
+    return "idle";
+}
+
+inline nlohmann::json build_queue_snapshot_json(const ServerQueueSnapshot& s) {
+    return {
+        {"busy", s.busy},
+        {"queue_depth", s.queue_depth},
+        {"queue_high", s.queue_high},
+        {"queue_normal", s.queue_normal},
+        {"queue_background", s.queue_background},
+        {"active_req_id", s.active_req_id},
+        {"active_phase", s.active_phase},
+        {"waiting_real_requests", s.waiting_real_requests}
+    };
+}
+
 class NemoChonkHttpServer {
 public:
     NemoChonkHttpServer(NemoChonkEngine& engine,
@@ -6097,6 +6385,7 @@ private:
 
     PrefixHitTelemetry prefix_telemetry_;
     LiveTelemetry telemetry_;
+    ServerLogRingBuffer log_ring_{kDefaultServerLogCapacity};
     LiveSessionMonitor live_monitor_;
     LivingCoreApi living_core_;
     deltaseam_service::DeltaSeamService deltaseam_svc_{make_deltaseam_service_config()};

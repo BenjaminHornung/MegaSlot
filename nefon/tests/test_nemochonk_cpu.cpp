@@ -5784,6 +5784,437 @@ void test_w5c_fast_short_period_think_loop_cpu() {
     }
 }
 
+// ============================================================================
+// W5D: [THINK] loop shield (digit-cycle, P=49..128 exact, 16-gram paraphrased)
+// ============================================================================
+void test_w5d_think_loop_shield_cpu() {
+    using namespace hf::nemochonk;
+    std::printf("\n=== W5D [THINK] Loop Shield (Digit / Medium-Period / 16-Gram) ===\n");
+
+    auto fake_id = [](const std::string& s) -> int64_t {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : s) {
+            h ^= static_cast<uint64_t>(c);
+            h *= 1099511628211ULL;
+        }
+        return static_cast<int64_t>((h % 1000000ULL) + 2000ULL);
+    };
+
+    auto unique_tok = [](int idx) -> std::string {
+        return "wort" + std::string(1, static_cast<char>('a' + (idx % 26))) +
+               std::string(1, static_cast<char>('a' + ((idx / 26) % 26))) +
+               std::string(1, static_cast<char>('a' + ((idx / 676) % 26)));
+    };
+
+    // Positive 1a: Digit-cycle ("81" single-token) after 50 clean tokens -> <= 64 loop tokens
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+
+        for (int i = 0; i < 50; ++i) {
+            const std::string p = " " + unique_tok(i);
+            g.observe(fake_id(p), p);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                check(!g.check(""), "W5D POS1a: clean prefix does not trigger");
+            }
+        }
+        int triggered_at = -1;
+        for (int t = 0; t < 64; ++t) {
+            g.observe(fake_id("81"), "81");
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) {
+                    triggered_at = t + 1;
+                    break;
+                }
+            }
+        }
+        std::printf("  [W5D info] Digit-cycle \"81\" (P=1) triggered at %d loop tokens (total=%lld)\n",
+                    triggered_at, static_cast<long long>(g.tokens_seen));
+        check(triggered_at > 0 && triggered_at <= 64 &&
+                  g.last_trigger == ContentLoopTrigger::Exact,
+              "W5D POS1a: digit-cycle '81' (P=1) triggers in <= 64 loop tokens");
+    }
+
+    // Positive 1b: Digit-cycle ("8","1" two-token) after 50 clean tokens -> <= 64 loop tokens
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+
+        for (int i = 0; i < 50; ++i) {
+            const std::string p = " " + unique_tok(i);
+            g.observe(fake_id(p), p);
+            if (g.due_for_check()) g.mark_checked();
+        }
+        int triggered_at = -1;
+        const char* digits[2] = {"8", "1"};
+        for (int t = 0; t < 64; ++t) {
+            const std::string p = digits[t % 2];
+            g.observe(fake_id(p), p);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) {
+                    triggered_at = t + 1;
+                    break;
+                }
+            }
+        }
+        std::printf("  [W5D info] Digit-cycle \"8\",\"1\" (P=2) triggered at %d loop tokens (total=%lld)\n",
+                    triggered_at, static_cast<long long>(g.tokens_seen));
+        check(triggered_at > 0 && triggered_at <= 64 &&
+                  g.last_trigger == ContentLoopTrigger::Exact,
+              "W5D POS1b: digit-cycle '8','1' (P=2) triggers in <= 64 loop tokens");
+    }
+
+    // Positive 2: P=90 distinct lexical tokens repeated 4 times -> triggers on cycle 4
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+
+        std::vector<std::string> cyc90;
+        cyc90.reserve(90);
+        for (int i = 0; i < 90; ++i) {
+            cyc90.push_back(" " + unique_tok(i + 100));
+        }
+
+        int triggered_at = -1;
+        for (int rep = 0; rep < 4 && triggered_at < 0; ++rep) {
+            for (int i = 0; i < 90; ++i) {
+                const std::string& p = cyc90[static_cast<size_t>(i)];
+                g.observe(fake_id(p), p);
+                if (g.due_for_check()) {
+                    g.mark_checked();
+                    if (g.check("")) {
+                        triggered_at = rep * 90 + i + 1;
+                        break;
+                    }
+                }
+            }
+        }
+        std::printf("  [W5D info] P=90 exact loop triggered at %d tokens (cycle %d)\n",
+                    triggered_at, triggered_at > 0 ? ((triggered_at - 1) / 90 + 1) : -1);
+        check(triggered_at > 270 && triggered_at <= 360 &&
+                  g.last_trigger == ContentLoopTrigger::Exact,
+              "W5D POS2: P=90 exact lexical loop triggers on cycle 4");
+    }
+
+    // Positive 3: Paraphrased seq=208 16-gram loop (5 paragraphs sharing 18-token clause,
+    // unique trailing words per paragraph -> exact-period fails, 16-gram triggers at paragraph 5)
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+
+        const std::vector<std::string> shared_clause = {
+            "####", " socket", "\n", "AF", "_", "INET", " mit", " INADDR", "_",
+            "ANY", " binden", " und", " dann", " listen", " auf", " Port",
+            " aufrufen", "."
+        };
+        const std::vector<std::vector<std::string>> suffixes = {
+            {" Danach", " folgt", " bind", " ohne", " Fehler", " hier", " sofort", "\n"},
+            {" Anschliessend", " testen", " wir", " erneut", " das", " Signal", " Verhalten", " lokal", "\n"},
+            {" Sonst", " entsteht", " vielleicht", " ein", " Timeout", " beim", " Client", " Zugriff", " heute", "\n"},
+            {" Pruefe", " bitte", " parallel", " Firewall", " Regeln", " im", " Netzwerk", "\n"},
+            {" Abschliessend", " dokumentieren", " wir", " die", " Antwort", " fuer", " den", " Benutzer", " klar", "\n"},
+        };
+
+        int triggered_para = -1;
+        int triggered_tok = -1;
+        bool exact_ever_hit = false;
+        for (int para = 0; para < 5 && triggered_para < 0; ++para) {
+            std::vector<std::string> toks = shared_clause;
+            toks.insert(toks.end(), suffixes[static_cast<size_t>(para)].begin(),
+                        suffixes[static_cast<size_t>(para)].end());
+            for (const auto& p : toks) {
+                g.observe(fake_id(p), p);
+                if (g.check_fast_short_period_loop()) exact_ever_hit = true;
+                if (g.due_for_check()) {
+                    g.mark_checked();
+                    if (g.check("")) {
+                        triggered_para = para + 1;
+                        triggered_tok = static_cast<int>(g.tokens_seen);
+                        break;
+                    }
+                }
+            }
+        }
+        std::printf("  [W5D info] Paraphrased 16-gram triggered at paragraph %d (tok=%d, exact_hit=%d)\n",
+                    triggered_para, triggered_tok, exact_ever_hit ? 1 : 0);
+        check(!exact_ever_hit,
+              "W5D POS3: exact-period detector does NOT trigger on paraphrased seq=208 paragraphs");
+        check(triggered_para == 5 && g.last_trigger == ContentLoopTrigger::Exact,
+              "W5D POS3: 16-gram guard triggers at paragraph 5");
+    }
+
+    // Negative 1: Normal 10-digit number and 20 digits of pi -> false
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+        bool hit = false;
+        const std::vector<std::string> pi_toks = {
+            "3", ".", "141592653589793", " ", "oder", " ", "3", ".",
+            "1", "4", "1", "5", "9", "2", "6", "5", "3", "5", "8", "9",
+            "7", "9", "3", "2", "3", "8", "4", "6"
+        };
+        for (const auto& p : pi_toks) {
+            g.observe(fake_id(p), p);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) hit = true;
+            }
+        }
+        check(!hit && !g.check(""),
+              "W5D NEG1: normal 10-digit number / 20 digits of pi do not trigger");
+    }
+
+    // Negative 2: fast_short_loop_enabled = false (content phase) unaffected
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        bool hit = false;
+        for (int t = 0; t < 64; ++t) {
+            g.observe(fake_id("81"), "81");
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) hit = true;
+            }
+        }
+        const std::vector<std::string> shared_clause = {
+            "####", " socket", "\n", "AF", "_", "INET", " mit", " INADDR", "_",
+            "ANY", " binden", " und", " dann", " listen", " auf", " Port",
+            " aufrufen", "."
+        };
+        g.reset();
+        for (int para = 0; para < 5; ++para) {
+            for (const auto& p : shared_clause) {
+                g.observe(fake_id(p), p);
+            }
+            const std::string uniq = " " + unique_tok(para + 500);
+            g.observe(fake_id(uniq), uniq);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) hit = true;
+            }
+        }
+        check(!hit && !g.check(""),
+              "W5D NEG2: content phase (fast_short_loop_enabled=false) unaffected by W5D guards");
+    }
+
+    // Negative 3: Code fence containing repeated digits or repeated 16-grams -> false
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+        bool hit = false;
+        g.observe(fake_id("```\n"), "```\n");
+        for (int t = 0; t < 64; ++t) {
+            g.observe(fake_id("81"), "81");
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) hit = true;
+            }
+        }
+        const std::vector<std::string> shared_clause = {
+            "####", " socket", "\n", "AF", "_", "INET", " mit", " INADDR", "_",
+            "ANY", " binden", " und", " dann", " listen", " auf", " Port",
+            " aufrufen", "."
+        };
+        for (int para = 0; para < 6; ++para) {
+            for (const auto& p : shared_clause) {
+                g.observe(fake_id(p), p);
+            }
+            const std::string uniq = " " + unique_tok(para + 900);
+            g.observe(fake_id(uniq), uniq);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) hit = true;
+            }
+        }
+        check(!hit && !g.check(""),
+              "W5D NEG3: repeated digits and 16-grams inside code fence do not trigger");
+    }
+
+    // Negative 4: 1,000 tokens of varied reasoning mentioning a 4-token phrase 20 times -> false
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+        bool hit = false;
+        const char* phrase4[4] = {" the", " TCP", " port", " check"};
+        int emitted = 0;
+        int mentions = 0;
+        for (int seg = 0; emitted < 1000; ++seg) {
+            for (int w = 0; w < 46 && emitted < 1000; ++w) {
+                const std::string p = " " + unique_tok(seg * 60 + w);
+                g.observe(fake_id(p), p);
+                ++emitted;
+                if (g.due_for_check()) {
+                    g.mark_checked();
+                    if (g.check("")) hit = true;
+                }
+            }
+            if (mentions < 20 && emitted + 4 <= 1000) {
+                for (int k = 0; k < 4; ++k) {
+                    const std::string p = phrase4[k];
+                    g.observe(fake_id(p), p);
+                    ++emitted;
+                    if (g.due_for_check()) {
+                        g.mark_checked();
+                        if (g.check("")) hit = true;
+                    }
+                }
+                ++mentions;
+            }
+        }
+        check(mentions == 20 && emitted == 1000 && !hit && !g.check(""),
+              "W5D NEG4: 1000 varied reasoning tokens with 4-token phrase x20 do not trigger");
+    }
+}
+
+// ============================================================================
+// W7-6: Upstream Ops Endpoints (/v1/tokenize, /api/logs, /api/queue)
+// ============================================================================
+void test_w7_6_ops_endpoints_cpu() {
+    using namespace hf::nemochonk;
+
+    // 1. ServerLogRingBuffer: wrap-around, limit clamping, push_line, and capacity=1 guard
+    {
+        ServerLogRingBuffer ring(3);
+        check(ring.capacity() == 3 && ring.size() == 0 && ring.total_pushed() == 0,
+              "W7-6 LogRingBuffer: initial empty state");
+        ring.push("req", {{"id", 1}});
+        ring.push("req", {{"id", 2}});
+        ring.push("req", {{"id", 3}});
+        ring.push_line("hello world");
+        check(ring.size() == 3 && ring.total_pushed() == 4,
+              "W7-6 LogRingBuffer: caps size at capacity and tracks total_pushed");
+        const auto all = ring.snapshot();
+        check(all.size() == 3 &&
+              all[0]["event"] == "req" && all[0]["id"] == 2 && all[0]["seq"] == 2 &&
+              all[1]["event"] == "req" && all[1]["id"] == 3 && all[1]["seq"] == 3 &&
+              all[2]["event"] == "log" && all[2]["message"] == "hello world" && all[2]["seq"] == 4,
+              "W7-6 LogRingBuffer: wrap-around preserves newest entries in order");
+        const auto limited = ring.snapshot(2);
+        check(limited.size() == 2 && limited[0]["seq"] == 3 && limited[1]["seq"] == 4,
+              "W7-6 LogRingBuffer: snapshot(limit) returns newest N entries");
+        const auto over = ring.snapshot(999);
+        check(over.size() == 3,
+              "W7-6 LogRingBuffer: snapshot(limit > cap) clamps to buffer size");
+
+        check(parse_logs_limit_param("50", 256) == 50,
+              "W7-6 parse_logs_limit_param: valid value");
+        check(parse_logs_limit_param("9999", 256) == 256,
+              "W7-6 parse_logs_limit_param: clamps to capacity");
+        check(parse_logs_limit_param("0", 256) == 0 &&
+              parse_logs_limit_param("-5", 256) == 0 &&
+              parse_logs_limit_param("abc", 256) == 0 &&
+              parse_logs_limit_param("12x", 256) == 0,
+              "W7-6 parse_logs_limit_param: invalid/non-positive returns 0");
+
+        // Thread safety: 4 producers x 100 entries + concurrent snapshot reader
+        ServerLogRingBuffer mt_ring(32);
+        std::atomic<bool> readers_done{false};
+        std::atomic<bool> reader_ok{true};
+        std::thread reader([&]() {
+            while (!readers_done.load(std::memory_order_acquire)) {
+                const auto s = mt_ring.snapshot(16);
+                if (!s.is_array() || s.size() > 16) reader_ok.store(false);
+            }
+        });
+        std::vector<std::thread> writers;
+        for (int w = 0; w < 4; ++w) {
+            writers.emplace_back([&mt_ring, w]() {
+                for (int i = 0; i < 100; ++i) {
+                    mt_ring.push("req", {{"w", w}, {"i", i}});
+                }
+            });
+        }
+        for (auto& th : writers) th.join();
+        readers_done.store(true, std::memory_order_release);
+        reader.join();
+        check(reader_ok.load() && mt_ring.size() == 32 && mt_ring.total_pushed() == 400,
+              "W7-6 LogRingBuffer: concurrent multi-writer/reader is thread-safe");
+    }
+
+    // 2. /v1/tokenize request parsing & response formatting
+    {
+        TokenizeRequest out;
+        std::string err;
+
+        check(parse_tokenize_request({{"text", "hello"}}, out, err) &&
+              !out.is_messages && out.text == "hello" && !out.add_special_tokens,
+              "W7-6 /v1/tokenize: parses {\"text\": ...}");
+        check(parse_tokenize_request({{"content", "world"}, {"add_special_tokens", true}}, out, err) &&
+              !out.is_messages && out.text == "world" && out.add_special_tokens,
+              "W7-6 /v1/tokenize: parses {\"content\": ..., \"add_special_tokens\": true}");
+        check(parse_tokenize_request({{"prompt", "upstream compat"}}, out, err) &&
+              !out.is_messages && out.text == "upstream compat",
+              "W7-6 /v1/tokenize: parses {\"prompt\": ...}");
+        check(parse_tokenize_request({{"messages", nlohmann::json::array({{{"role", "user"}, {"content", "hi"}}})}}, out, err) &&
+              out.is_messages && out.messages.size() == 1,
+              "W7-6 /v1/tokenize: parses {\"messages\": [...]}");
+
+        // Invalid inputs -> must fail cleanly (HTTP 400)
+        check(!parse_tokenize_request(nlohmann::json::array(), out, err) && !err.empty(),
+              "W7-6 /v1/tokenize: rejects non-object JSON");
+        check(!parse_tokenize_request(nlohmann::json::object(), out, err) && !err.empty(),
+              "W7-6 /v1/tokenize: rejects missing text/content/prompt/messages");
+        check(!parse_tokenize_request({{"text", 123}}, out, err) && !err.empty(),
+              "W7-6 /v1/tokenize: rejects non-string text");
+        check(!parse_tokenize_request({{"content", nullptr}}, out, err) && !err.empty(),
+              "W7-6 /v1/tokenize: rejects non-string content");
+        check(!parse_tokenize_request({{"messages", "not-array"}}, out, err) && !err.empty(),
+              "W7-6 /v1/tokenize: rejects non-array messages");
+        check(!parse_tokenize_request({{"text", "ok"}, {"add_special_tokens", "yes"}}, out, err) && !err.empty(),
+              "W7-6 /v1/tokenize: rejects non-boolean add_special_tokens");
+
+        const auto resp = build_tokenize_response({1, 42, 7}, "nemochonk-nano");
+        check(resp["tokens"].is_array() && resp["tokens"].size() == 3 &&
+              resp["tokens"][1] == 42 && resp["count"] == 3 &&
+              resp["model"] == "nemochonk-nano",
+              "W7-6 /v1/tokenize: response JSON schema exact");
+    }
+
+    // 3. /api/queue snapshot JSON formatting
+    {
+        ServerQueueSnapshot snap;
+        snap.busy = true;
+        snap.queue_depth = 3;
+        snap.queue_high = 1;
+        snap.queue_normal = 1;
+        snap.queue_background = 1;
+        snap.active_req_id = 17;
+        snap.active_phase = server_phase_name(2);
+        snap.waiting_real_requests = 2;
+        const auto j = build_queue_snapshot_json(snap);
+        check(j["busy"] == true &&
+              j["queue_depth"] == 3 &&
+              j["queue_high"] == 1 &&
+              j["queue_normal"] == 1 &&
+              j["queue_background"] == 1 &&
+              j["active_req_id"] == 17 &&
+              j["active_phase"] == "decode" &&
+              j["waiting_real_requests"] == 2,
+              "W7-6 /api/queue: snapshot JSON schema exact");
+        check(std::string(server_phase_name(0)) == "idle" &&
+              std::string(server_phase_name(1)) == "prefill" &&
+              std::string(server_phase_name(2)) == "decode",
+              "W7-6 server_phase_name maps 0/1/2 cleanly");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5809,6 +6240,8 @@ int main(int argc, char** argv) {
     test_w5_persist_v3_cpu();
     test_w5b_live_bugfixes_cpu();
     test_w5c_fast_short_period_think_loop_cpu();
+    test_w5d_think_loop_shield_cpu();
+    test_w7_6_ops_endpoints_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

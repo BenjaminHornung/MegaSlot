@@ -3424,6 +3424,17 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     rec.spec_accepted = static_cast<int>(req_spec_consumed);
     rec.finish_reason = res.console_aborted ? "console_abort" : res.finish_reason;
     rec.stream = is_stream;
+    log_ring_.push("request", {
+        {"rid", rid},
+        {"api", is_anthropic ? "anthropic" : "openai"},
+        {"in_tokens", rec.in_tokens},
+        {"prefix_hit", rec.prefix_hit},
+        {"out_tokens", rec.out_tokens},
+        {"prefill_ms", rec.prefill_ms},
+        {"decode_ms", rec.decode_ms},
+        {"finish_reason", rec.finish_reason},
+        {"stream", is_stream}
+    });
     telemetry_.record_history(std::move(rec));
     {
         std::lock_guard<std::mutex> lk(recent_effort_mtx_);
@@ -3630,6 +3641,12 @@ void NemoChonkHttpServer::run() {
 
     register_web_ui_routes(svr, cfg_.no_web_ui);
     web_tools::register_web_tool_routes(svr, cfg_.web_fetch_enabled, cfg_.web_search_enabled);
+    log_ring_.push("server_start", {
+        {"model", cfg_.model_id},
+        {"host", cfg_.host},
+        {"port", cfg_.port},
+        {"max_ctx", effective_max_ctx()}
+    });
 
     svr.Get("/api/live-session", [&](const httplib::Request& req, httplib::Response& res) {
         uint64_t since_seq = 0;
@@ -4639,6 +4656,78 @@ void NemoChonkHttpServer::run() {
 
     svr.Get("/api/stats", [&](const httplib::Request&, httplib::Response& res) {
         res.set_content(safe_json_dump(build_stats_json()), "application/json");
+    });
+
+    svr.Get("/api/queue", [&](const httplib::Request&, httplib::Response& res) {
+        const auto qcounts = turn_gate_.queue_counts();
+        const bool is_busy = busy_.load(std::memory_order_relaxed);
+        ServerQueueSnapshot snap;
+        snap.busy = is_busy;
+        snap.queue_depth = qcounts.total();
+        snap.queue_high = qcounts.high;
+        snap.queue_normal = qcounts.normal;
+        snap.queue_background = qcounts.background;
+        snap.active_req_id = is_busy ? active_turn_seq_.load(std::memory_order_relaxed) : 0;
+        snap.active_phase = server_phase_name(telemetry_.active_phase());
+        snap.waiting_real_requests = waiting_real_requests_.load(std::memory_order_relaxed);
+        res.set_content(safe_json_dump(build_queue_snapshot_json(snap)), "application/json");
+    });
+
+    svr.Get("/api/logs", [&](const httplib::Request& req, httplib::Response& res) {
+        size_t limit = 0;
+        if (req.has_param("limit")) {
+            limit = parse_logs_limit_param(req.get_param_value("limit"), log_ring_.capacity());
+        }
+        const auto events = log_ring_.snapshot(limit);
+        nlohmann::json j = {
+            {"events", events},
+            {"count", events.size()},
+            {"capacity", log_ring_.capacity()},
+            {"total_pushed", log_ring_.total_pushed()}
+        };
+        res.set_content(safe_json_dump(j), "application/json");
+    });
+
+    svr.Post("/v1/tokenize", [&](const httplib::Request& req, httplib::Response& res) {
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{
+                {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}
+            }), "application/json");
+            return;
+        }
+        TokenizeRequest parsed;
+        std::string parse_err;
+        if (!parse_tokenize_request(body, parsed, parse_err)) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{
+                {"error", {{"type", "invalid_request_error"}, {"message", parse_err}}}
+            }), "application/json");
+            return;
+        }
+        try {
+            std::vector<int64_t> ids;
+            if (parsed.is_messages) {
+                ChatEncodeOptions copts;
+                apply_live_default_effort(copts, rt_cfg_.load()->default_effort);
+                ids = chat_.render_tokens(parsed.messages, parsed.tools, copts);
+            } else {
+                ids = tok_.tokenize_segment(parsed.text, parsed.add_special_tokens);
+            }
+            res.status = 200;
+            res.set_content(safe_json_dump(build_tokenize_response(ids, cfg_.model_id)), "application/json");
+        } catch (const std::exception& e) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{
+                {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}
+            }), "application/json");
+        }
     });
 
     svr.Get("/v1/status", [&](const httplib::Request&, httplib::Response& res) {

@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -2104,6 +2105,306 @@ inline bool k1s_int8_fused_3slot_fp16s_cpu_ref(
             y_out[row] = std::fma(base_blk[i], f16_bits_to_f32(svh_f16[row]), lora_acc);
         }
     }
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Phase-1 Loader Helpers (Header Detection, Path Resolution, Dequantization)
+// ----------------------------------------------------------------------------
+inline bool parse_prefer_int8_env_value(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') {
+        return false;
+    }
+    auto ieq_char = [](char a, char b) noexcept {
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        return a == b;
+    };
+    if (v[0] == '1' && v[1] == '\0') return true;
+    if (ieq_char(v[0], 't') && ieq_char(v[1], 'r') && ieq_char(v[2], 'u') &&
+        ieq_char(v[3], 'e') && v[4] == '\0') return true;
+    if (ieq_char(v[0], 'o') && ieq_char(v[1], 'n') && v[2] == '\0') return true;
+    if (ieq_char(v[0], 'y') && ieq_char(v[1], 'e') && ieq_char(v[2], 's') && v[3] == '\0') return true;
+    return false;
+}
+
+struct ResolvedAdapterPaths {
+    std::filesystem::path config_dir;
+    std::filesystem::path weights_path;
+    bool is_explicit_file = false;
+    bool is_int8_filename = false;
+};
+
+inline bool resolve_adapter_weights_path(
+    const std::filesystem::path& input_path,
+    bool prefer_int8,
+    ResolvedAdapterPaths& out,
+    std::string* err = nullptr)
+{
+    out = {};
+    namespace fs = std::filesystem;
+    if (fs::is_regular_file(input_path)) {
+        out.weights_path = input_path;
+        out.config_dir = input_path.has_parent_path() && !input_path.parent_path().empty()
+            ? input_path.parent_path()
+            : fs::path(".");
+        out.is_explicit_file = true;
+        out.is_int8_filename = input_path.filename().string().ends_with(".int8.safetensors");
+        return true;
+    }
+    if (fs::is_directory(input_path)) {
+        const fs::path bf16_path = input_path / std::string(kSourceFileName);
+        const fs::path int8_path = input_path / std::string(kPackedFileName);
+        const bool has_bf16 = fs::is_regular_file(bf16_path);
+        const bool has_int8 = fs::is_regular_file(int8_path);
+        out.config_dir = input_path;
+        out.is_explicit_file = false;
+
+        if (prefer_int8) {
+            if (has_int8) {
+                out.weights_path = int8_path;
+                out.is_int8_filename = true;
+                return true;
+            }
+            if (has_bf16) {
+                out.weights_path = bf16_path;
+                out.is_int8_filename = false;
+                return true;
+            }
+        } else {
+            if (has_bf16) {
+                out.weights_path = bf16_path;
+                out.is_int8_filename = false;
+                return true;
+            }
+            if (has_int8) {
+                out.weights_path = int8_path;
+                out.is_int8_filename = true;
+                return true;
+            }
+        }
+        return detail::set_err(
+            err,
+            "neither " + std::string(kSourceFileName) + " nor " + std::string(kPackedFileName) +
+            " found in '" + input_path.string() + "'");
+    }
+    return detail::set_err(
+        err,
+        "adapter path does not exist or is neither a directory nor a regular file: '" +
+        input_path.string() + "'");
+}
+
+inline bool is_int8_adapter_header(const SafetensorsHeaderView& header) noexcept {
+    if (const auto it = header.metadata.find("schema");
+        it != header.metadata.end() && it->second == kSchemaVersion) {
+        return true;
+    }
+    bool has_a_int8 = false;
+    bool has_a_scale = false;
+    bool has_b_int8 = false;
+    bool has_b_scale = false;
+    bool has_rank_order = false;
+    for (const auto& tv : header.tensors) {
+        const auto ck = detail::classify_packed_key(tv.name);
+        switch (ck.kind) {
+            case detail::ClassifiedPackedKey::Kind::AInt8:     has_a_int8 = true; break;
+            case detail::ClassifiedPackedKey::Kind::AScale:    has_a_scale = true; break;
+            case detail::ClassifiedPackedKey::Kind::BInt8:     has_b_int8 = true; break;
+            case detail::ClassifiedPackedKey::Kind::BScale:    has_b_scale = true; break;
+            case detail::ClassifiedPackedKey::Kind::RankOrder: has_rank_order = true; break;
+            default: break;
+        }
+    }
+    return (has_a_int8 && has_a_scale) || has_a_int8 || has_b_int8 || has_a_scale || has_b_scale || has_rank_order;
+}
+
+inline bool read_scale_elem_f32(
+    const SafetensorsTensorView& tv,
+    size_t idx,
+    float& out,
+    std::string* err = nullptr)
+{
+    const size_t elem_bytes = dtype_nbytes(tv.dtype);
+    if (elem_bytes == 0u || (idx + 1u) * elem_bytes > tv.nbytes()) {
+        return detail::set_err(err, "lora_int8: scale index out of bounds for '" + tv.name + "'");
+    }
+    const uint8_t* ptr = tv.data + idx * elem_bytes;
+    if (tv.dtype == TensorDType::F32) {
+        std::memcpy(&out, ptr, 4u);
+    } else if (tv.dtype == TensorDType::F16) {
+        uint16_t h = 0;
+        std::memcpy(&h, ptr, 2u);
+        out = f16_bits_to_f32(h);
+    } else if (tv.dtype == TensorDType::BF16) {
+        uint16_t b = 0;
+        std::memcpy(&b, ptr, 2u);
+        out = bf16_bits_to_f32(b);
+    } else {
+        return detail::set_err(err, "lora_int8: unsupported scale dtype for '" + tv.name + "'");
+    }
+    if (!std::isfinite(out)) {
+        return detail::set_err(err, "lora_int8: non-finite scale value in '" + tv.name + "'");
+    }
+    return true;
+}
+
+// Reconstructs full FP32 (A [r, d_in], B [d_out, r]) in the ORIGINAL rank order
+// for both int8_per_rank and sensitivity_sliced_int8 modules.
+inline bool dequantize_packed_module(
+    const PackedLoraModuleView& mv,
+    std::vector<float>& a_out,
+    std::vector<float>& b_out,
+    std::string* err = nullptr)
+{
+    a_out.clear();
+    b_out.clear();
+    const int64_t r     = mv.rank;
+    const int64_t d_in  = mv.d_in;
+    const int64_t d_out = mv.d_out;
+    const int64_t k_hot = mv.bf16_ranks;
+    const int64_t cold  = mv.int8_ranks;
+    if (r < 1 || d_in < 1 || d_out < 1 || k_hot < 0 || cold < 0 || k_hot + cold != r) {
+        return detail::set_err(err, "lora_int8: invalid module dimensions for '" + mv.module_name + "'");
+    }
+
+    const bool has_bf16 = (k_hot > 0);
+    const bool has_int8 = (cold > 0);
+    if (has_bf16 && (!mv.a_bf16 || !mv.b_bf16 || !mv.rank_order)) {
+        return detail::set_err(err, "lora_int8: missing BF16 hot-rank tensors for '" + mv.module_name + "'");
+    }
+    if (has_int8 && (!mv.a_int8 || !mv.a_scale || !mv.b_int8 || !mv.b_scale)) {
+        return detail::set_err(err, "lora_int8: missing INT8 cold-rank tensors for '" + mv.module_name + "'");
+    }
+
+    std::vector<int32_t> order(static_cast<size_t>(r));
+    if (mv.rank_order != nullptr) {
+        if (mv.rank_order->dtype != TensorDType::I32 || mv.rank_order->shape.size() != 1u ||
+            mv.rank_order->shape[0] != r || mv.rank_order->nbytes() != static_cast<uint64_t>(r) * 4u) {
+            return detail::set_err(err, "lora_int8: invalid rank_order tensor for '" + mv.module_name + "'");
+        }
+        std::vector<uint8_t> seen(static_cast<size_t>(r), 0u);
+        for (int64_t p = 0; p < r; ++p) {
+            int32_t orig_k = 0;
+            std::memcpy(&orig_k, mv.rank_order->data + static_cast<size_t>(p) * 4u, 4u);
+            if (orig_k < 0 || orig_k >= r || seen[static_cast<size_t>(orig_k)] != 0u) {
+                return detail::set_err(err, "lora_int8: rank_order is not a valid permutation for '" + mv.module_name + "'");
+            }
+            seen[static_cast<size_t>(orig_k)] = 1u;
+            order[static_cast<size_t>(p)] = orig_k;
+        }
+    } else {
+        for (int64_t p = 0; p < r; ++p) {
+            order[static_cast<size_t>(p)] = static_cast<int32_t>(p);
+        }
+    }
+
+    a_out.assign(static_cast<size_t>(r) * static_cast<size_t>(d_in), 0.0f);
+    b_out.assign(static_cast<size_t>(d_out) * static_cast<size_t>(r), 0.0f);
+
+    if (has_bf16) {
+        if (mv.a_bf16->dtype != TensorDType::BF16 || mv.b_bf16->dtype != TensorDType::BF16 ||
+            mv.a_bf16->shape.size() != 2u || mv.b_bf16->shape.size() != 2u ||
+            mv.a_bf16->shape[0] != k_hot || mv.a_bf16->shape[1] != d_in ||
+            mv.b_bf16->shape[0] != d_out || mv.b_bf16->shape[1] != k_hot) {
+            return detail::set_err(err, "lora_int8: hot BF16 tensor mismatch for '" + mv.module_name + "'");
+        }
+        for (int64_t p = 0; p < k_hot; ++p) {
+            const size_t orig_k = static_cast<size_t>(order[static_cast<size_t>(p)]);
+            const uint8_t* a_src = mv.a_bf16->data + static_cast<size_t>(p) * static_cast<size_t>(d_in) * 2u;
+            float* a_dst = a_out.data() + orig_k * static_cast<size_t>(d_in);
+            for (int64_t i = 0; i < d_in; ++i) {
+                uint16_t bits = 0;
+                std::memcpy(&bits, a_src + static_cast<size_t>(i) * 2u, 2u);
+                a_dst[static_cast<size_t>(i)] = bf16_bits_to_f32(bits);
+            }
+        }
+        for (int64_t o = 0; o < d_out; ++o) {
+            const uint8_t* b_src = mv.b_bf16->data + static_cast<size_t>(o) * static_cast<size_t>(k_hot) * 2u;
+            float* b_dst = b_out.data() + static_cast<size_t>(o) * static_cast<size_t>(r);
+            for (int64_t p = 0; p < k_hot; ++p) {
+                const size_t orig_k = static_cast<size_t>(order[static_cast<size_t>(p)]);
+                uint16_t bits = 0;
+                std::memcpy(&bits, b_src + static_cast<size_t>(p) * 2u, 2u);
+                b_dst[orig_k] = bf16_bits_to_f32(bits);
+            }
+        }
+    }
+
+    if (has_int8) {
+        if (mv.a_int8->dtype != TensorDType::I8 || mv.b_int8->dtype != TensorDType::I8 ||
+            mv.a_int8->shape.size() != 2u || mv.b_int8->shape.size() != 2u ||
+            mv.a_int8->shape[0] != cold || mv.a_int8->shape[1] != d_in ||
+            mv.b_int8->shape[0] != d_out || mv.b_int8->shape[1] != cold) {
+            return detail::set_err(err, "lora_int8: cold INT8 tensor mismatch for '" + mv.module_name + "'");
+        }
+        const int8_t* a_i8 = reinterpret_cast<const int8_t*>(mv.a_int8->data);
+        const int8_t* b_i8 = reinterpret_cast<const int8_t*>(mv.b_int8->data);
+
+        for (int64_t c = 0; c < cold; ++c) {
+            float a_sc = 0.0f;
+            if (!read_scale_elem_f32(*mv.a_scale, static_cast<size_t>(c), a_sc, err)) {
+                return false;
+            }
+            const size_t orig_k = static_cast<size_t>(order[static_cast<size_t>(k_hot + c)]);
+            const int8_t* a_src = a_i8 + static_cast<size_t>(c) * static_cast<size_t>(d_in);
+            float* a_dst = a_out.data() + orig_k * static_cast<size_t>(d_in);
+            for (int64_t i = 0; i < d_in; ++i) {
+                a_dst[static_cast<size_t>(i)] = static_cast<float>(a_src[static_cast<size_t>(i)]) * a_sc;
+            }
+        }
+
+        if (mv.b_scale_groups > 0) {
+            if ((cold % mv.b_scale_groups) != 0) {
+                return detail::set_err(err, "lora_int8: invalid group count for '" + mv.module_name + "'");
+            }
+            const int64_t gs = cold / mv.b_scale_groups;
+            for (int64_t o = 0; o < d_out; ++o) {
+                const int8_t* b_src = b_i8 + static_cast<size_t>(o) * static_cast<size_t>(cold);
+                float* b_dst = b_out.data() + static_cast<size_t>(o) * static_cast<size_t>(r);
+                for (int64_t g = 0; g < mv.b_scale_groups; ++g) {
+                    float b_sc = 0.0f;
+                    const size_t sc_idx = static_cast<size_t>(o * mv.b_scale_groups + g);
+                    if (!read_scale_elem_f32(*mv.b_scale, sc_idx, b_sc, err)) {
+                        return false;
+                    }
+                    const int64_t c0 = g * gs;
+                    for (int64_t j = 0; j < gs; ++j) {
+                        const int64_t c = c0 + j;
+                        const size_t orig_k = static_cast<size_t>(order[static_cast<size_t>(k_hot + c)]);
+                        b_dst[orig_k] = static_cast<float>(b_src[static_cast<size_t>(c)]) * b_sc;
+                    }
+                }
+            }
+        } else if (mv.b_scale_axis == BScaleAxis::Rank) {
+            std::vector<float> b_scales(static_cast<size_t>(cold));
+            for (int64_t c = 0; c < cold; ++c) {
+                if (!read_scale_elem_f32(*mv.b_scale, static_cast<size_t>(c), b_scales[static_cast<size_t>(c)], err)) {
+                    return false;
+                }
+            }
+            for (int64_t o = 0; o < d_out; ++o) {
+                const int8_t* b_src = b_i8 + static_cast<size_t>(o) * static_cast<size_t>(cold);
+                float* b_dst = b_out.data() + static_cast<size_t>(o) * static_cast<size_t>(r);
+                for (int64_t c = 0; c < cold; ++c) {
+                    const size_t orig_k = static_cast<size_t>(order[static_cast<size_t>(k_hot + c)]);
+                    b_dst[orig_k] = static_cast<float>(b_src[static_cast<size_t>(c)]) * b_scales[static_cast<size_t>(c)];
+                }
+            }
+        } else {
+            for (int64_t o = 0; o < d_out; ++o) {
+                float b_sc = 0.0f;
+                if (!read_scale_elem_f32(*mv.b_scale, static_cast<size_t>(o), b_sc, err)) {
+                    return false;
+                }
+                const int8_t* b_src = b_i8 + static_cast<size_t>(o) * static_cast<size_t>(cold);
+                float* b_dst = b_out.data() + static_cast<size_t>(o) * static_cast<size_t>(r);
+                for (int64_t c = 0; c < cold; ++c) {
+                    const size_t orig_k = static_cast<size_t>(order[static_cast<size_t>(k_hot + c)]);
+                    b_dst[orig_k] = static_cast<float>(b_src[static_cast<size_t>(c)]) * b_sc;
+                }
+            }
+        }
+    }
+
     return true;
 }
 

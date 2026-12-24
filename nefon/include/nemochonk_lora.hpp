@@ -113,6 +113,7 @@ struct SwiftLoRAAdapter {
     bool use_rslora = false;
     float user_scale = 1.0f;
     float effective_scale = 0.0f;
+    bool is_int8_quantized = false;
 
     void load(
         const std::string& adapter_dir,

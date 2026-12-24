@@ -1,4 +1,5 @@
 #include "nemochonk_lora.hpp"
+#include "nemochonk_lora_int8.hpp"
 #include "json.hpp"
 
 #if defined(_WIN32)
@@ -14,6 +15,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -979,6 +981,7 @@ SwiftLoRAAdapter::SwiftLoRAAdapter(SwiftLoRAAdapter&& other) noexcept {
     use_rslora = other.use_rslora;
     user_scale = other.user_scale;
     effective_scale = other.effective_scale;
+    is_int8_quantized = other.is_int8_quantized;
     targets_ = std::move(other.targets_);
     index_by_name_ = std::move(other.index_by_name_);
     applied_flags_ = std::move(other.applied_flags_);
@@ -992,6 +995,7 @@ SwiftLoRAAdapter& SwiftLoRAAdapter::operator=(SwiftLoRAAdapter&& other) noexcept
         use_rslora = other.use_rslora;
         user_scale = other.user_scale;
         effective_scale = other.effective_scale;
+        is_int8_quantized = other.is_int8_quantized;
         targets_ = std::move(other.targets_);
         index_by_name_ = std::move(other.index_by_name_);
         applied_flags_ = std::move(other.applied_flags_);
@@ -1005,6 +1009,7 @@ void SwiftLoRAAdapter::clear() {
     use_rslora = true;
     user_scale = 1.0f;
     effective_scale = 0.0f;
+    is_int8_quantized = false;
     targets_.clear();
     index_by_name_.clear();
     applied_flags_.clear();
@@ -1022,7 +1027,15 @@ void SwiftLoRAAdapter::load(
         throw std::runtime_error("SwiftLoRA: lora_scale must be finite and >= 0");
     }
 
-    const fs::path ad_path(adapter_dir);
+    const bool prefer_int8 = lora_int8::parse_prefer_int8_env_value(
+        hf::env::get("NEFON_LORA_PREFER_INT8"));
+    lora_int8::ResolvedAdapterPaths resolved;
+    std::string resolve_err;
+    if (!lora_int8::resolve_adapter_weights_path(fs::path(adapter_dir), prefer_int8, resolved, &resolve_err)) {
+        throw std::runtime_error("SwiftLoRA: " + resolve_err);
+    }
+
+    const fs::path& ad_path = resolved.config_dir;
     fs::path cfg_path = ad_path / "swift_lora_config.json";
     if (!fs::is_regular_file(cfg_path)) {
         cfg_path = ad_path / "adapter_config.json";
@@ -1030,7 +1043,7 @@ void SwiftLoRAAdapter::load(
     if (!fs::is_regular_file(cfg_path)) {
         throw std::runtime_error(
             "SwiftLoRA: neither swift_lora_config.json nor adapter_config.json found in '" +
-            adapter_dir + "'");
+            ad_path.string() + "'");
     }
 
     nlohmann::json acfg;
@@ -1083,14 +1096,114 @@ void SwiftLoRAAdapter::load(
         }
     }
 
-    const fs::path weights_path = ad_path / "adapter_model.safetensors";
-    if (!fs::is_regular_file(weights_path)) {
-        throw std::runtime_error(
-            "SwiftLoRA: adapter_model.safetensors not found in '" + adapter_dir + "'");
-    }
+    const fs::path& weights_path = resolved.weights_path;
+    const bool transpose_b = lora_coalesced_mtiled_enabled();
+    auto push_target = [&](const std::string& canon, int out_dim, int in_dim,
+                           std::vector<float>&& a_vec, std::vector<float>&& b_vec) {
+        TargetPair tp;
+        tp.mistral_weight_name = canon;
+        tp.out_dim = out_dim;
+        tp.in_dim = in_dim;
+        tp.rank = r;
+        tp.a = std::move(a_vec);
+        if (transpose_b) {
+            std::vector<float> b_t(b_vec.size());
+            const size_t out_sz = static_cast<size_t>(out_dim);
+            const size_t r_sz = static_cast<size_t>(r);
+            for (int o = 0; o < out_dim; ++o) {
+                const size_t src_row = static_cast<size_t>(o) * r_sz;
+                for (int k = 0; k < r; ++k) {
+                    b_t[static_cast<size_t>(k) * out_sz + static_cast<size_t>(o)] =
+                        b_vec[src_row + static_cast<size_t>(k)];
+                }
+            }
+            tp.b = std::move(b_t);
+            tp.b_transposed = true;
+        } else {
+            tp.b = std::move(b_vec);
+            tp.b_transposed = false;
+        }
+        const size_t idx = targets_.size();
+        index_by_name_.emplace(tp.mistral_weight_name, idx);
+        targets_.push_back(std::move(tp));
+    };
 
     CpuSafetensorsFile sf;
     sf.open(weights_path.string());
+
+    // Auto-detect nemochonk_lora_int8_v1 packed adapters from safetensors header.
+    lora_int8::SafetensorsHeaderView i8_hdr;
+    std::string i8_err;
+    const bool parsed_i8_hdr = lora_int8::parse_safetensors_header(
+        static_cast<const uint8_t*>(sf.addr), sf.size, i8_hdr, &i8_err);
+    if (!parsed_i8_hdr && resolved.is_int8_filename) {
+        throw std::runtime_error(
+            "SwiftLoRA: invalid INT8 safetensors file '" + weights_path.string() + "': " + i8_err);
+    }
+
+    if (parsed_i8_hdr && (lora_int8::is_int8_adapter_header(i8_hdr) || resolved.is_int8_filename)) {
+        lora_int8::ParsedInt8Adapter parsed;
+        lora_int8::SchemaValidationOptions vopts;
+        vopts.require_schema_metadata = false;
+        vopts.allow_lowp_scales = false;
+        vopts.allow_group_scales = false;
+        vopts.allow_passthrough = true;
+        if (!lora_int8::validate_int8_adapter_header(i8_hdr, parsed, vopts, &i8_err)) {
+            throw std::runtime_error(
+                "SwiftLoRA: invalid INT8 adapter '" + weights_path.string() + "': " + i8_err);
+        }
+
+        const auto* mod_map = module_to_ckpt.empty() ? nullptr : &module_to_ckpt;
+        int64_t cold_ranks_max = 0;
+        int64_t protected_ranks_max = 0;
+        targets_.reserve(parsed.modules.size());
+
+        for (const auto& mv : parsed.modules) {
+            if (mv.rank != static_cast<int64_t>(r)) {
+                throw std::runtime_error(
+                    "SwiftLoRA: INT8 rank mismatch for '" + mv.module_name + "': got r=" +
+                    std::to_string(mv.rank) + ", expected config r=" + std::to_string(r));
+            }
+            const std::string canon = canonicalize_target_key(mv.stem, cfg, mod_map, allow_gdp);
+            if (index_by_name_.find(canon) != index_by_name_.end()) {
+                throw std::runtime_error("SwiftLoRA: duplicate INT8 target for '" + canon + "'");
+            }
+            std::vector<float> a_vec;
+            std::vector<float> b_vec;
+            if (!lora_int8::dequantize_packed_module(mv, a_vec, b_vec, &i8_err)) {
+                throw std::runtime_error(
+                    "SwiftLoRA: failed to dequantize INT8 module '" + mv.module_name + "': " + i8_err);
+            }
+            cold_ranks_max = std::max(cold_ranks_max, mv.int8_ranks);
+            protected_ranks_max = std::max(protected_ranks_max, mv.bf16_ranks);
+            push_target(canon, static_cast<int>(mv.d_out), static_cast<int>(mv.d_in),
+                        std::move(a_vec), std::move(b_vec));
+        }
+
+        is_int8_quantized = true;
+        applied_flags_.assign(targets_.size(), 0);
+
+        const std::string_view sch = lora_int8::scheme_name(parsed.scheme);
+        const std::string_view baxis = lora_int8::b_scale_axis_name(parsed.b_scale_axis);
+        const double saved_mib = parsed.savings.saved_mib();
+        const double saved_pct = parsed.savings.total_reduction() * 100.0;
+        std::fprintf(
+            stderr,
+            "[nemochonk-lora] Loaded INT8 adapter '%s' (scheme=%.*s, cold_ranks=%lld, "
+            "protected_ranks=%lld, b_scale_axis=%.*s, modules=%zu, disk_saved=%.2f MiB / %.1f%%, "
+            "packed=%.2f MiB vs bf16_ref=%.2f MiB)\n",
+            weights_path.string().c_str(),
+            static_cast<int>(sch.size()), sch.data(),
+            static_cast<long long>(cold_ranks_max),
+            static_cast<long long>(protected_ranks_max),
+            static_cast<int>(baxis.size()), baxis.data(),
+            targets_.size(),
+            saved_mib,
+            saved_pct,
+            parsed.savings.packed_total_mib(),
+            parsed.savings.bf16_reference_mib());
+        return;
+    }
 
     struct PendingPair {
         std::string canonical_name;
@@ -1146,7 +1259,6 @@ void SwiftLoRAAdapter::load(
             "SwiftLoRA: adapter_model.safetensors contains 0 LoRA pairs in '" + adapter_dir + "'");
     }
 
-    const bool transpose_b = lora_coalesced_mtiled_enabled();
     targets_.reserve(pair_order.size());
     for (const std::string& canon : pair_order) {
         const auto& p = pending.at(canon);
@@ -1168,33 +1280,7 @@ void SwiftLoRAAdapter::load(
                 ", B has r=" + std::to_string(rb) + ", expected config r=" + std::to_string(r));
         }
 
-        TargetPair tp;
-        tp.mistral_weight_name = canon;
-        tp.out_dim = out_dim;
-        tp.in_dim = in_dim;
-        tp.rank = r;
-        tp.a = std::move(a_vec);
-        if (transpose_b) {
-            std::vector<float> b_t(b_vec.size());
-            const size_t out_sz = static_cast<size_t>(out_dim);
-            const size_t r_sz = static_cast<size_t>(r);
-            for (int o = 0; o < out_dim; ++o) {
-                const size_t src_row = static_cast<size_t>(o) * r_sz;
-                for (int k = 0; k < r; ++k) {
-                    b_t[static_cast<size_t>(k) * out_sz + static_cast<size_t>(o)] =
-                        b_vec[src_row + static_cast<size_t>(k)];
-                }
-            }
-            tp.b = std::move(b_t);
-            tp.b_transposed = true;
-        } else {
-            tp.b = std::move(b_vec);
-            tp.b_transposed = false;
-        }
-
-        const size_t idx = targets_.size();
-        index_by_name_.emplace(tp.mistral_weight_name, idx);
-        targets_.push_back(std::move(tp));
+        push_target(canon, out_dim, in_dim, std::move(a_vec), std::move(b_vec));
     }
 
     applied_flags_.assign(targets_.size(), 0);
