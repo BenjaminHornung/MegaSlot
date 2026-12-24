@@ -6,6 +6,7 @@
 #include "model_weights.cuh"
 #include "muse_glimmer_config.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cuda_bf16.h>
@@ -167,8 +168,8 @@ public:
 
     // Host-RAM LRU prefix snapshot cache (protects long conversations from eviction by short/side prompts).
     size_t host_prefix_budget_bytes() const { return host_prefix_budget_bytes_; }
-    size_t host_prefix_cache_bytes() const { return host_prefix_used_bytes_; }
-    size_t host_prefix_cache_count() const { return host_prefix_cache_.size(); }
+    size_t host_prefix_cache_bytes() const { return host_prefix_used_bytes_.load(std::memory_order_relaxed); }
+    size_t host_prefix_cache_count() const { return host_prefix_count_.load(std::memory_order_relaxed); }
     void clear_host_prefix_cache();
     bool stash_active_prefix(
         const std::vector<uint8_t>* df2_kv = nullptr, int df2_pos = 0,
@@ -383,6 +384,7 @@ private:
         std::vector<uint8_t> swa_ckpt_kv;
         std::vector<uint8_t> global_kv;
         std::vector<uint8_t> global_tail;
+        std::vector<uint8_t> global_page_keys;
         int df2_pos = 0;
         std::vector<uint8_t> df2_kv;
         int df2_ckpt_pos = 0;
@@ -391,12 +393,13 @@ private:
         size_t approx_bytes() const {
             return history_ids.size() * sizeof(int64_t) +
                    swa_kv.size() + swa_ckpt_kv.size() +
-                   global_kv.size() + global_tail.size() +
+                   global_kv.size() + global_tail.size() + global_page_keys.size() +
                    df2_kv.size() + df2_ckpt_kv.size();
         }
     };
     size_t host_prefix_budget_bytes_ = 0;
-    size_t host_prefix_used_bytes_ = 0;
+    std::atomic<size_t> host_prefix_used_bytes_{0};
+    std::atomic<size_t> host_prefix_count_{0};
     uint64_t host_prefix_next_id_ = 1;
     uint64_t host_prefix_use_seq_ = 0;
     std::vector<HostPrefixSnapshot> host_prefix_cache_;
