@@ -506,6 +506,248 @@ void test_roundtrip_relocation_and_corruption(const fs::path& root) {
     }
 }
 
+void test_v3_lora_identity_and_legacy_compat(const fs::path& root) {
+    using namespace hf::mslot;
+
+    static_assert(sizeof(MslotHeader) == 256, "MslotHeader must remain 256 bytes");
+    check(kMslotFormatVersion == 3u && sizeof(MslotHeader) == 256,
+          "mslot v3 format version is 3 and MslotHeader is 256 bytes");
+
+    const fs::path dir = root / "v3_compat";
+    fs::create_directories(dir);
+    const fs::path mdir = dir / "model";
+    write_file_bytes(mdir / "config.json", R"({"dim": 3072})");
+
+    auto fpi = make_base_fp_inputs(mdir);
+    fpi.has_slot0 = true;      fpi.slot0_fp = blake3_256("slot0_v1", 8);
+    fpi.has_slot1 = true;      fpi.slot1_fp = blake3_256("slot1_v1", 8);
+    fpi.has_slot2_cold = true; fpi.slot2_cold_fp = blake3_256("slot2_v1", 8);
+    fpi.has_opdiag1 = true;    fpi.opdiag1_fp = blake3_256("opd1_v1", 7);
+    fpi.has_opdiag2 = true;    fpi.opdiag2_fp = blake3_256("opd2_v1", 7);
+    fpi.has_decensor = true;   fpi.decensor_fp = blake3_256("dec_v1", 6);
+
+    const Hash256 fp_v3 = compute_mslot_fingerprint(fpi);
+    const MslotV3LoraIdentity id_v3 = build_v3_lora_identity(fpi);
+
+    // Every single one of the 6 fingerprints & flags must affect compute_mslot_fingerprint()
+    {
+        auto b = fpi; b.slot0_fp[0] ^= 1;
+        check(compute_mslot_fingerprint(b) != fp_v3, "Changing slot0_fp changes v3 fingerprint");
+    }
+    {
+        auto b = fpi; b.slot1_fp[0] ^= 1;
+        check(compute_mslot_fingerprint(b) != fp_v3, "Changing slot1_fp changes v3 fingerprint");
+    }
+    {
+        auto b = fpi; b.slot2_cold_fp[0] ^= 1;
+        check(compute_mslot_fingerprint(b) != fp_v3, "Changing slot2_cold_fp changes v3 fingerprint");
+    }
+    {
+        auto b = fpi; b.opdiag1_fp[0] ^= 1;
+        check(compute_mslot_fingerprint(b) != fp_v3, "Changing opdiag1_fp changes v3 fingerprint");
+    }
+    {
+        auto b = fpi; b.opdiag2_fp[0] ^= 1;
+        check(compute_mslot_fingerprint(b) != fp_v3, "Changing opdiag2_fp changes v3 fingerprint");
+    }
+    {
+        auto b = fpi; b.decensor_fp[0] ^= 1;
+        check(compute_mslot_fingerprint(b) != fp_v3, "Changing decensor_fp changes v3 fingerprint");
+    }
+    {
+        auto b = fpi; b.has_slot0 = false;
+        check(compute_mslot_fingerprint(b) != fp_v3, "Toggling has_slot0 changes v3 fingerprint");
+    }
+    {
+        auto b = fpi; b.has_slot1 = false;
+        check(compute_mslot_fingerprint(b) != fp_v3, "Toggling has_slot1 changes v3 fingerprint");
+    }
+    {
+        auto b = fpi; b.has_slot2_cold = false;
+        check(compute_mslot_fingerprint(b) != fp_v3, "Toggling has_slot2_cold changes v3 fingerprint");
+    }
+
+    constexpr uint64_t kCap = 64ULL * 1024ULL;
+    constexpr uint64_t kPay = 16ULL * 1024ULL;
+    std::vector<uint8_t> old_arena(kCap, 0x11);
+    std::vector<uint8_t> new_arena(kCap, 0x00);
+    for (uint64_t i = 0; i < kPay; ++i) old_arena[i] = static_cast<uint8_t>((i * 43 + 7) & 0xFF);
+
+    MslotEngineMeta meta;
+    meta.weights_end_off = kPay;
+    meta.arena_capacity = kCap;
+    meta.arena_used_end = kPay;
+    meta.rt_lora.present = 1u;
+    meta.rt_lora.num_slots = 1;
+    meta.rt_lora.max_rank = 8;
+    meta.rt_lora.row_think_cap = 8;
+    meta.rt_lora.has_slot0 = 1u;
+    meta.rt_lora.slot0_name = "opsdc";
+    meta.rt_lora.has_slot1 = 1u;
+    meta.rt_lora.slot1_name = "living";
+    meta.rt_lora.has_slot2_cold = 1u;
+    meta.rt_lora.slot2_resident = {1u};
+    meta.spans = {{0, kPay}};
+    meta.v3_lora_id = id_v3;
+
+    // 1. Save & reopen v3 with full 3-LoRA/OpDiag/Decensor identity
+    const std::string p_v3 = (dir / "v3.mslot").string();
+    auto sv3 = save_mslot_atomic(p_v3, fp_v3, meta, 32768, make_mem_callbacks(old_arena));
+    check(sv3.ok, "save_mslot_atomic writes v3 file cleanly");
+
+    auto op3 = open_and_validate_mslot(p_v3, fp_v3, kCap, &id_v3);
+    check(op3.status == MslotStatus::Hit &&
+              op3.header.format_version == 3u &&
+              op3.header.v3_ext_bytes == kMslotV3ExtBytes &&
+              op3.header.v3_flags == id_v3.flags &&
+              op3.header.v3_slot0_fp == hash256_tag64(id_v3.slot0_fp) &&
+              op3.header.v3_slot1_fp == hash256_tag64(id_v3.slot1_fp) &&
+              op3.header.v3_slot2_cold_fp == hash256_tag64(id_v3.slot2_cold_fp) &&
+              op3.header.v3_opdiag1_fp == hash256_tag64(id_v3.opdiag1_fp) &&
+              op3.header.v3_opdiag2_fp == hash256_tag64(id_v3.opdiag2_fp) &&
+              op3.header.v3_decensor_fp == hash256_tag64(id_v3.decensor_fp) &&
+              op3.meta.v3_lora_id == id_v3 &&
+              op3.meta.rt_lora.slot0_name == "opsdc" &&
+              op3.meta.rt_lora.slot1_name == "living",
+          "v3 header + full 256-bit 3-LoRA/OpDiag/Decensor identity roundtrips identically");
+
+    // 2. Verify mismatch rejection for every single v3 identity slot (even with matching outer fp!)
+    auto expect_v3_reject = [&](const MslotV3LoraIdentity& bad_id, const char* expected_reason, const char* msg) {
+        auto r = open_and_validate_mslot(p_v3, fp_v3, kCap, &bad_id);
+        check(r.status == MslotStatus::FingerprintMismatch && r.reason == expected_reason, msg);
+    };
+    { auto b = id_v3; b.slot0_fp[31] ^= 1;      expect_v3_reject(b, "slot0_fp_mismatch", "v3 rejects slot0_fp mismatch"); }
+    { auto b = id_v3; b.slot1_fp[31] ^= 1;      expect_v3_reject(b, "slot1_fp_mismatch", "v3 rejects slot1_fp mismatch"); }
+    { auto b = id_v3; b.slot2_cold_fp[31] ^= 1; expect_v3_reject(b, "slot2_cold_fp_mismatch", "v3 rejects slot2_cold_fp mismatch"); }
+    { auto b = id_v3; b.opdiag1_fp[31] ^= 1;    expect_v3_reject(b, "opdiag1_fp_mismatch", "v3 rejects opdiag1_fp mismatch"); }
+    { auto b = id_v3; b.opdiag2_fp[31] ^= 1;    expect_v3_reject(b, "opdiag2_fp_mismatch", "v3 rejects opdiag2_fp mismatch"); }
+    { auto b = id_v3; b.decensor_fp[31] ^= 1;   expect_v3_reject(b, "decensor_fp_mismatch", "v3 rejects decensor_fp mismatch"); }
+    { auto b = id_v3; b.flags &= ~v3_flag::kHasSlot0;     expect_v3_reject(b, "slot0_presence_mismatch", "v3 rejects slot0 presence mismatch"); }
+    { auto b = id_v3; b.flags &= ~v3_flag::kHasSlot1;     expect_v3_reject(b, "slot1_presence_mismatch", "v3 rejects slot1 presence mismatch"); }
+    { auto b = id_v3; b.flags &= ~v3_flag::kHasSlot2Cold; expect_v3_reject(b, "slot2_cold_presence_mismatch", "v3 rejects slot2_cold presence mismatch"); }
+    { auto b = id_v3; b.flags &= ~v3_flag::kHasOpdiag1;   expect_v3_reject(b, "opdiag1_presence_mismatch", "v3 rejects opdiag1 presence mismatch"); }
+    { auto b = id_v3; b.flags &= ~v3_flag::kHasOpdiag2;   expect_v3_reject(b, "opdiag2_presence_mismatch", "v3 rejects opdiag2 presence mismatch"); }
+    { auto b = id_v3; b.flags &= ~v3_flag::kHasDecensor;  expect_v3_reject(b, "decensor_presence_mismatch", "v3 rejects decensor presence mismatch"); }
+
+    // 3. Verify header v3 tag tampering is caught as MetaCorrupt
+    {
+        std::vector<uint8_t> raw;
+        std::ifstream ifs(p_v3, std::ios::binary | std::ios::ate);
+        raw.resize(static_cast<size_t>(ifs.tellg()));
+        ifs.seekg(0);
+        ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        raw[offsetof(MslotHeader, v3_slot0_fp)] ^= 0x42u;
+        const fs::path p_tamper = dir / "v3_tamper.mslot";
+        std::ofstream ofs(p_tamper, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        ofs.close();
+        auto rt = open_and_validate_mslot(p_tamper.string(), fp_v3, kCap, &id_v3);
+        check(rt.status == MslotStatus::MetaCorrupt, "Tampered v3 header tag caught as MetaCorrupt");
+    }
+
+    // 4. Verify 100% backward compatibility with authentic .mslot v1 and v2 files
+    const auto base_fpi = make_base_fp_inputs(mdir);
+    const Hash256 fp_v1 = compute_mslot_fingerprint_versioned(base_fpi, kMslotFormatVersionV1);
+    const Hash256 fp_v2 = compute_mslot_fingerprint_versioned(base_fpi, kMslotFormatVersionV2);
+
+    const std::string p_v1 = (dir / "legacy_v1.mslot").string();
+    const std::string p_v2 = (dir / "legacy_v2.mslot").string();
+    MslotEngineMeta legacy_meta = meta;
+    legacy_meta.v3_lora_id = {};
+    auto sv1 = save_mslot_atomic(p_v1, fp_v1, legacy_meta, 32768, make_mem_callbacks(old_arena),
+                                 std::numeric_limits<uint64_t>::max(), kMslotFormatVersionV1);
+    auto sv2 = save_mslot_atomic(p_v2, fp_v2, legacy_meta, 32768, make_mem_callbacks(old_arena),
+                                 std::numeric_limits<uint64_t>::max(), kMslotFormatVersionV2);
+    check(sv1.ok && sv2.ok, "save_mslot_atomic emits authentic v1 and v2 legacy files");
+
+    auto op1 = open_and_validate_mslot(p_v1, fp_v1, kCap);
+    auto op2 = open_and_validate_mslot(p_v2, fp_v2, kCap);
+    check(op1.status == MslotStatus::Hit && op1.header.format_version == 1u &&
+              op1.meta.rt_lora.has_slot0 == 0u && !op1.meta.v3_lora_id.has_any(),
+          "Legacy .mslot v1 opens cleanly (100% backward compatible)");
+    check(op2.status == MslotStatus::Hit && op2.header.format_version == 2u &&
+              op2.meta.rt_lora.has_slot0 == 1u && op2.meta.rt_lora.slot0_name == "opsdc" &&
+              !op2.meta.v3_lora_id.has_any(),
+          "Legacy .mslot v2 opens cleanly with v2 3-LoRA metadata preserved");
+
+    // Legacy v1/v2 must be rejected when caller requires active v3 3-LoRA identity
+    auto rej1 = open_and_validate_mslot(p_v1, fp_v1, kCap, &id_v3);
+    auto rej2 = open_and_validate_mslot(p_v2, fp_v2, kCap, &id_v3);
+    check(rej1.status == MslotStatus::FingerprintMismatch &&
+              rej1.reason == "legacy_mslot_missing_v3_lora_identity" &&
+              rej2.status == MslotStatus::FingerprintMismatch &&
+              rej2.reason == "legacy_mslot_missing_v3_lora_identity",
+          "Legacy v1/v2 rejected when v3 3-LoRA identity is requested");
+
+    // Payload loads cleanly through mincore + fast chunk reader with aligned staging buffer
+    MslotReadStats rstats{};
+    auto aligned_cb = make_mem_callbacks(new_arena);
+    aligned_cb.alloc_buf = [](size_t bytes) -> void* { return os_io::alloc_aligned_buf(bytes); };
+    aligned_cb.free_buf = [](void* p) { os_io::free_aligned_buf(p); };
+    auto ld3 = load_mslot_spans_overlapped(
+        op3.fd, op3.header, op3.meta.spans, 32768, /*verify_payload=*/true,
+        aligned_cb, op3.path, &rstats);
+    op3.close();
+    op1.close();
+    op2.close();
+    check(ld3.ok && std::memcmp(old_arena.data(), new_arena.data(), kPay) == 0,
+          "v3 overlapped load with aligned staging & direct_path is bit-exact");
+    check(rstats.direct_bytes + rstats.buffered_bytes == kPay,
+          "MslotReadStats accounts for exact payload byte count");
+#if defined(__linux__)
+    check(rstats.residency_probed, "mincore residency probe supported and executed on Linux");
+#endif
+}
+
+void test_mincore_and_fast_chunk_reader(const fs::path& root) {
+    using namespace hf::mslot;
+
+    const fs::path fpath = root / "chunk_test.bin";
+    constexpr size_t kSize = (32u << 10) + 1234u; // 32 KiB + unaligned 1234 B tail
+    std::vector<uint8_t> src(kSize);
+    for (size_t i = 0; i < kSize; ++i) src[i] = static_cast<uint8_t>((i * 29 + 11) & 0xFF);
+    {
+        std::ofstream ofs(fpath, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(src.data()), static_cast<std::streamsize>(src.size()));
+    }
+
+    int fd_buf = os_io::open_read(fpath.string());
+    int fd_dir = os_io::open_read_direct(fpath.string());
+    check(fd_buf >= 0, "open_read succeeds on chunk_test.bin");
+
+    // Aligned buffer + aligned offset + unaligned tail
+    void* abuf = os_io::alloc_aligned_buf(kSize);
+    check(abuf != nullptr && (reinterpret_cast<uintptr_t>(abuf) & 4095ULL) == 0,
+          "alloc_aligned_buf returns 4096-byte aligned buffer");
+    uint64_t d_bytes = 0, b_bytes = 0;
+    const bool ok1 = os_io::pread_chunk_fast(
+        fd_buf, fd_dir, abuf, kSize, 0, fd_dir >= 0, &d_bytes, &b_bytes, 16u << 10);
+    check(ok1 && std::memcmp(abuf, src.data(), kSize) == 0 && (d_bytes + b_bytes == kSize),
+          "pread_chunk_fast handles aligned head + unaligned tail bit-exact");
+
+    // Unaligned offset falls back transparently to buffered pread
+    uint64_t d2 = 0, b2 = 0;
+    std::vector<uint8_t> ubuf(4096, 0);
+    const bool ok2 = os_io::pread_chunk_fast(
+        fd_buf, fd_dir, ubuf.data(), 4096, 333, fd_dir >= 0, &d2, &b2, 16u << 10);
+    check(ok2 && d2 == 0 && b2 == 4096 && std::memcmp(ubuf.data(), src.data() + 333, 4096) == 0,
+          "pread_chunk_fast falls back cleanly to buffered on unaligned offset");
+
+    // Warm page-cache probe via mincore (just read the whole file via buffered path above)
+    auto res_info = os_io::probe_file_residency(fd_buf, 0, kSize, 0.50);
+#if defined(__linux__)
+    check(res_info.supported && res_info.total_pages >= 8,
+          "probe_file_residency reports valid Linux mincore page stats");
+#else
+    check(!res_info.supported && !res_info.is_warm,
+          "probe_file_residency returns clean unsupported fallback on non-Linux");
+#endif
+
+    os_io::free_aligned_buf(abuf);
+    os_io::close_fd(fd_dir);
+    os_io::close_fd(fd_buf);
+}
+
 } // namespace
 
 int main() {
@@ -518,6 +760,8 @@ int main() {
     test_fingerprint_and_path_resolution(root);
     test_chunked_hasher_invariance();
     test_roundtrip_relocation_and_corruption(root);
+    test_v3_lora_identity_and_legacy_compat(root);
+    test_mincore_and_fast_chunk_reader(root);
 
     fs::remove_all(root, ec);
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);

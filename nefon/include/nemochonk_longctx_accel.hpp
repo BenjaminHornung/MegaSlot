@@ -535,6 +535,141 @@ public:
     }
 
     // ------------------------------------------------------------------------
+    // R12-1 Opus 5.6: B=3 Exact 63-Bit Codebook Layout {16, 8, 104}
+    // ------------------------------------------------------------------------
+    // Enables 6 x 8-bit codebooks = 48b indices + 15b header = 63b exact budget,
+    // dropping candidate survival rate from 34.11% -> 12.85% while keeping
+    // legacy kBandBounds {0, 16, 48, 128} untouched for backward compatibility.
+    struct SpectralBand3Layout {
+        static constexpr size_t kNumBands = 3;
+        static constexpr size_t kHeadDim = SplitOrvqCertPruner::kHeadDim;
+        static constexpr std::array<size_t, kNumBands> kBandWidths = {16, 8, 104};
+        static constexpr std::array<size_t, kNumBands + 1> kBandBounds = {0, 16, 24, 128};
+        static constexpr size_t kNumCodebooks = 6;
+        static constexpr size_t kBitsPerCodebook = 8;
+        static constexpr size_t kCodebookIndexBits = kNumCodebooks * kBitsPerCodebook; // 48b
+        static constexpr size_t kMetaBits = 15;                                      // 15b
+        static constexpr size_t kTotalBits = kCodebookIndexBits + kMetaBits;         // 63b exact
+
+        using ResidualVec = std::array<float, kNumBands>;
+
+        static constexpr bool is_valid() noexcept {
+            if (kBandBounds[0] != 0 || kBandBounds[kNumBands] != kHeadDim) {
+                return false;
+            }
+            if (kCodebookIndexBits != 48 || kTotalBits != 63) {
+                return false;
+            }
+            size_t sum = 0;
+            for (size_t b = 0; b < kNumBands; ++b) {
+                if (kBandWidths[b] == 0) {
+                    return false;
+                }
+                if (kBandBounds[b + 1] <= kBandBounds[b] ||
+                    (kBandBounds[b + 1] - kBandBounds[b]) != kBandWidths[b]) {
+                    return false;
+                }
+                sum += kBandWidths[b];
+            }
+            return sum == kHeadDim;
+        }
+
+        // Exact 3-band residual L2 norms ||r_b||_2 accumulated in double precision,
+        // rounded UP to float (and optionally FP8 E4M3FN ceiling) so bounds stay 0-FN.
+        static ResidualVec compute_band_residual_norms(
+            const std::array<float, kHeadDim>& residual,
+            bool apply_fp8_ceil = true) noexcept {
+            ResidualVec out{};
+            for (size_t b = 0; b < kNumBands; ++b) {
+                double sq = 0.0;
+                bool finite = true;
+                for (size_t d = kBandBounds[b]; d < kBandBounds[b + 1]; ++d) {
+                    const double v = static_cast<double>(residual[d]);
+                    if (!std::isfinite(v)) {
+                        finite = false;
+                        break;
+                    }
+                    sq += v * v;
+                }
+                if (!finite || !std::isfinite(sq)) {
+                    out[b] = std::numeric_limits<float>::infinity();
+                    continue;
+                }
+                const double exact_norm = std::sqrt(sq);
+                float r_f32 = static_cast<float>(exact_norm);
+                if (static_cast<double>(r_f32) < exact_norm) {
+                    r_f32 = std::nextafter(r_f32, std::numeric_limits<float>::infinity());
+                }
+                out[b] = apply_fp8_ceil ? SplitOrvqCertPruner::fp8_ceil_bound(r_f32) : r_f32;
+            }
+            return out;
+        }
+
+        // Exact 3-band per-head error bound:
+        //   delta_h = sum_{b=0..2} ||q_{h,b}||_2 * r_band[b] + gamma_128 * ||q_h||_2 * ||k_hat||_2
+        static double accumulate_head_error_bound(
+            const std::array<float, kHeadDim>& q_h,
+            const ResidualVec& r_band,
+            float k_hat_norm) noexcept {
+            if (!std::isfinite(k_hat_norm) || k_hat_norm < 0.0f) {
+                return std::numeric_limits<double>::infinity();
+            }
+            double q_sq_total = 0.0;
+            double band_term = 0.0;
+            for (size_t b = 0; b < kNumBands; ++b) {
+                if (!std::isfinite(r_band[b]) || r_band[b] < 0.0f) {
+                    return std::numeric_limits<double>::infinity();
+                }
+                double q_sq_b = 0.0;
+                for (size_t d = kBandBounds[b]; d < kBandBounds[b + 1]; ++d) {
+                    const double qd = static_cast<double>(q_h[d]);
+                    if (!std::isfinite(qd)) {
+                        return std::numeric_limits<double>::infinity();
+                    }
+                    q_sq_b += qd * qd;
+                }
+                q_sq_total += q_sq_b;
+                band_term += std::sqrt(q_sq_b) * static_cast<double>(r_band[b]);
+            }
+            const double q_norm = std::sqrt(q_sq_total);
+            const double delta_h = band_term + kGamma128 * q_norm * static_cast<double>(k_hat_norm);
+            return std::isfinite(delta_h) ? delta_h : std::numeric_limits<double>::infinity();
+        }
+
+        // 3-band signed-w_h certified upper bound (0 FN).
+        static double compute_certified_upper_bound(
+            const QueryVec& q,
+            const WeightVec& w,
+            const ScoreVec& d_hat,
+            const ResidualVec& r_ceil,
+            float k_hat_norm) noexcept {
+            double s_ub = 0.0;
+            for (size_t h = 0; h < kNumHeads; ++h) {
+                const double wh = static_cast<double>(w[h]);
+                const double dh = static_cast<double>(d_hat[h]);
+                if (!std::isfinite(wh) || !std::isfinite(dh)) {
+                    return std::numeric_limits<double>::infinity();
+                }
+                const double delta_h = accumulate_head_error_bound(q[h], r_ceil, k_hat_norm);
+                if (!std::isfinite(delta_h)) {
+                    return std::numeric_limits<double>::infinity();
+                }
+                if (wh >= 0.0) {
+                    s_ub += wh * std::max(0.0, dh + delta_h);
+                } else {
+                    s_ub += wh * std::max(0.0, dh - delta_h);
+                }
+            }
+            if (std::isfinite(s_ub)) {
+                s_ub = std::nextafter(s_ub, std::numeric_limits<double>::infinity());
+            }
+            return s_ub;
+        }
+    };
+
+    using Band3CompactResidualVec = SpectralBand3Layout::ResidualVec;
+
+    // ------------------------------------------------------------------------
     // Paket #7 Upgrade A: B*=4 Exponential Spectral Band DP Layout {3,9,28,88}
     // ------------------------------------------------------------------------
     // For D=128, kappa=150, reduces max within-band condition number from
@@ -706,6 +841,12 @@ public:
         return max_band_condition_number<kNumBands>(singular_values, kBandBounds);
     }
 
+    static double max_band_condition_number_b3_63b(
+        const std::array<double, kHeadDim>& singular_values) noexcept {
+        return max_band_condition_number<SpectralBand3Layout::kNumBands>(
+            singular_values, SpectralBand3Layout::kBandBounds);
+    }
+
     static double max_band_condition_number_b4(
         const std::array<double, kHeadDim>& singular_values) noexcept {
         return max_band_condition_number<SpectralBand4Layout::kNumBands>(
@@ -750,20 +891,217 @@ public:
         return s_ub;
     }
 
-    // Feasible-pruned 16-pattern joint signed-ReLU upper bound (Paket #7 P2.2 fix):
-    //   1. Pre-prune infeasible sign patterns:
+    // Feasible Band Max-Min Joint Signed-ReLU Bound (R12-1 Opus 5.6 Paket #7 GO #1):
+    //   Partition heads into H+ = {h : w_h > 0} and H- = {h : w_h < 0}.
+    //   For any residual r in the feasible ball (per-band ||r_b||_2 <= r_band[b]):
+    //     - For h in H+: w_h * ReLU(x_h) = w_h * x_h iff x_h > 0, so we maximize
+    //       over P in Feas(H+) (pre-pruning dead/always-active heads in H+).
+    //     - For h in H-: w_h * ReLU(x_h) = min(0, w_h * x_h), so BOTH 0 and w_h * x_h
+    //       are valid upper bounds for ALL x_h. Thus EVERY subset N subseteq H- is
+    //       0-FN valid, and taking min_{N subseteq H-} UB_band(P U N) is strictly 0-FN
+    //       and <= max_{N in Feas(H-)} UB_band(P U N) on 100% of inputs!
+    //   Total evaluations: |Feas(H+)| * 2^|H-| <= 2^|H+| * 2^|H-| <= 2^4 = 16.
+    template <size_t B>
+    static double signed_relu_joint_band_upper_bound_feasible(
+        const float d[kNumHeads],
+        const float q_norm[kNumHeads],
+        const float w[kNumHeads],
+        const std::array<float, B>& r_band,
+        const std::array<size_t, B + 1>& bounds,
+        const float q_vecs[kNumHeads][kHeadDim],
+        float k_hat_norm = 0.0f,
+        int* out_eval_count = nullptr) noexcept {
+        if (out_eval_count) {
+            *out_eval_count = 0;
+        }
+        if constexpr (B == 0) {
+            return std::numeric_limits<double>::infinity();
+        }
+        if (!d || !q_norm || !w || !q_vecs ||
+            !std::isfinite(k_hat_norm) || k_hat_norm < 0.0f ||
+            bounds[0] != 0 || bounds[B] != kHeadDim) {
+            return std::numeric_limits<double>::infinity();
+        }
+        for (size_t b = 0; b < B; ++b) {
+            if (bounds[b + 1] <= bounds[b] || !std::isfinite(r_band[b]) || r_band[b] < 0.0f) {
+                return std::numeric_limits<double>::infinity();
+            }
+        }
+
+        constexpr double kF64ErrGuard = 1.0 + 1e-13;
+        const double khat_n = static_cast<double>(k_hat_norm);
+
+        std::array<double, kNumHeads> eps_h{};
+        std::array<double, kNumHeads> delta_h{};
+        uint32_t forced_pos_mask = 0u;
+        std::array<uint32_t, kNumHeads> ambig_pos_heads{};
+        size_t num_ambig_pos = 0;
+        std::array<uint32_t, kNumHeads> neg_heads{};
+        size_t num_neg = 0;
+
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            const double dh = static_cast<double>(d[h]);
+            const double qn_in = static_cast<double>(q_norm[h]);
+            const double wh = static_cast<double>(w[h]);
+            if (!std::isfinite(dh) || !std::isfinite(qn_in) || qn_in < 0.0 || !std::isfinite(wh)) {
+                return std::numeric_limits<double>::infinity();
+            }
+            double q_sq_total = 0.0;
+            double band_err = 0.0;
+            for (size_t b = 0; b < B; ++b) {
+                double q_sq_b = 0.0;
+                for (size_t i = bounds[b]; i < bounds[b + 1]; ++i) {
+                    const double qi = static_cast<double>(q_vecs[h][i]);
+                    if (!std::isfinite(qi)) {
+                        return std::numeric_limits<double>::infinity();
+                    }
+                    q_sq_b += qi * qi;
+                }
+                q_sq_total += q_sq_b;
+                band_err += std::sqrt(q_sq_b) * static_cast<double>(r_band[b]);
+            }
+            const double qn_vec = std::sqrt(q_sq_total);
+            const double qn_eff = std::max(qn_in, qn_vec);
+            eps_h[h] = kGamma128 * qn_eff * khat_n;
+            // Account for caller q_norm inflation if qn_in > qn_vec.
+            const double r_extra = (qn_in > qn_vec)
+                ? (qn_in - qn_vec) * static_cast<double>(*std::max_element(r_band.begin(), r_band.end()))
+                : 0.0;
+            delta_h[h] = (band_err + r_extra + eps_h[h]) * kF64ErrGuard;
+
+            if (wh > 0.0) {
+                if (dh + delta_h[h] <= 0.0) {
+                    // Dead positive head: s_h MUST be 0.
+                } else if (dh - delta_h[h] >= 0.0) {
+                    // Always-active positive head: s_h MUST be 1.
+                    forced_pos_mask |= (1u << h);
+                } else {
+                    // Ambiguous positive head: branch over {0, 1}.
+                    ambig_pos_heads[num_ambig_pos++] = static_cast<uint32_t>(h);
+                }
+            } else if (wh < 0.0) {
+                // Negative head: every subset N subseteq H- gives a valid 0-FN UB!
+                neg_heads[num_neg++] = static_cast<uint32_t>(h);
+            }
+        }
+
+        // Compute per-head band upper bound reference matching SpectralBand*Layout::compute_certified_upper_bound
+        // (no extra 1e-13 inflation factor or caller-q_norm slack) so output is 100% <= it and 0-FN.
+        double per_head_band_ub = 0.0;
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            const double dh = static_cast<double>(d[h]);
+            const double wh = static_cast<double>(w[h]);
+            double q_sq_total = 0.0;
+            double band_err = 0.0;
+            for (size_t b = 0; b < B; ++b) {
+                double q_sq_b = 0.0;
+                for (size_t i = bounds[b]; i < bounds[b + 1]; ++i) {
+                    const double qi = static_cast<double>(q_vecs[h][i]);
+                    q_sq_b += qi * qi;
+                }
+                q_sq_total += q_sq_b;
+                band_err += std::sqrt(q_sq_b) * static_cast<double>(r_band[b]);
+            }
+            const double d_ph = band_err + kGamma128 * std::sqrt(q_sq_total) * khat_n;
+            if (wh >= 0.0) {
+                per_head_band_ub += wh * std::max(0.0, dh + d_ph);
+            } else {
+                per_head_band_ub += wh * std::max(0.0, dh - d_ph);
+            }
+        }
+        if (std::isfinite(per_head_band_ub)) {
+            per_head_band_ub = std::nextafter(per_head_band_ub, std::numeric_limits<double>::infinity());
+        }
+
+        const uint32_t num_feas_pos = 1u << num_ambig_pos;
+        const uint32_t num_neg_subsets = 1u << num_neg;
+        if (out_eval_count) {
+            *out_eval_count = static_cast<int>(num_feas_pos * num_neg_subsets);
+        }
+
+        // Feasible Band Max-Min: max_{P in Feas(H+)} min_{N subseteq H-} UB_band(P U N)
+        double max_over_p = -std::numeric_limits<double>::infinity();
+        for (uint32_t p_combo = 0; p_combo < num_feas_pos; ++p_combo) {
+            uint32_t p_mask = forced_pos_mask;
+            for (size_t i = 0; i < num_ambig_pos; ++i) {
+                if ((p_combo >> i) & 1u) {
+                    p_mask |= (1u << ambig_pos_heads[i]);
+                }
+            }
+
+            double min_over_n = std::numeric_limits<double>::infinity();
+            for (uint32_t n_combo = 0; n_combo < num_neg_subsets; ++n_combo) {
+                uint32_t mask = p_mask;
+                for (size_t i = 0; i < num_neg; ++i) {
+                    if ((n_combo >> i) & 1u) {
+                        mask |= (1u << neg_heads[i]);
+                    }
+                }
+
+                double linear_term = 0.0;
+                double sum_abs_lin = 0.0;
+                double eps_term = 0.0;
+                std::array<double, kHeadDim> wq_sum{};
+                for (size_t h = 0; h < kNumHeads; ++h) {
+                    if (!((mask >> h) & 1u)) {
+                        continue;
+                    }
+                    const double wh = static_cast<double>(w[h]);
+                    const double dh = static_cast<double>(d[h]);
+                    const double term = wh * dh;
+                    linear_term += term;
+                    sum_abs_lin += std::abs(term);
+                    eps_term += std::abs(wh) * eps_h[h];
+                    for (size_t i = 0; i < kHeadDim; ++i) {
+                        wq_sum[i] += wh * static_cast<double>(q_vecs[h][i]);
+                    }
+                }
+
+                double band_wq_term = 0.0;
+                for (size_t b = 0; b < B; ++b) {
+                    double wq_sq_b = 0.0;
+                    for (size_t i = bounds[b]; i < bounds[b + 1]; ++i) {
+                        wq_sq_b += wq_sum[i] * wq_sum[i];
+                    }
+                    band_wq_term += static_cast<double>(r_band[b]) * std::sqrt(wq_sq_b);
+                }
+
+                const double err_term = (band_wq_term + eps_term) * kF64ErrGuard;
+                const double abs_lin_guard = sum_abs_lin * 1e-14;
+                const double ub_pn = linear_term + err_term + abs_lin_guard;
+                if (!std::isfinite(ub_pn)) {
+                    return std::numeric_limits<double>::infinity();
+                }
+                if (ub_pn < min_over_n) {
+                    min_over_n = ub_pn;
+                }
+            }
+
+            if (min_over_n > max_over_p) {
+                max_over_p = min_over_n;
+            }
+        }
+
+        if (std::isfinite(max_over_p)) {
+            max_over_p = std::nextafter(max_over_p, std::numeric_limits<double>::infinity());
+        }
+        return std::min(max_over_p, per_head_band_ub);
+    }
+
+    // Feasible Max-Min joint signed-ReLU upper bound (R12-1 Opus 5.6 Paket #7 GO #1):
+    //   1. Partition heads into H+ = {h : w_h > 0} and H- = {h : w_h < 0}.
+    //   2. Pre-prune infeasible sign patterns on H+:
     //        if d_h + delta_h <= 0 -> s_h MUST be 0 (dead head)
     //        if d_h - delta_h >= 0 -> s_h MUST be 1 (always-active head)
     //        else                  -> s_h branches over {0, 1}
-    //   2. For every feasible mask S, evaluate joint Cauchy-Schwarz bound:
-    //        sum_{h in S} w_h * d_h
-    //        + sum_{h in S} |w_h| * gamma_128 * ||q_h||_2 * ||k_hat||_2
-    //        + r_bound * || sum_{h in S} w_h * q_h ||_2
-    //      in double precision with upward rounding guard.
-    //   3. Return min(max_{S feasible} UB(S), naive_per_head_ub).
+    //   3. For negative heads H-, w_h * ReLU(x_h) = min(0, w_h * x_h) <= 0 and <= w_h * x_h,
+    //      so EVERY subset N subseteq H- yields a valid 0-FN upper bound.
+    //      Evaluate: max_{P in Feas(H+)} min_{N subseteq H-} UB(P U N) (<= 16 evals).
+    //   4. Return min(max_min_ub, naive_per_head_ub).
     //
     // Guarantees:
-    //   - 0 False Negatives (Lean signed_relu_16_pattern_bound)
+    //   - 0 False Negatives (strictly valid for every r with ||r||_2 <= r_bound)
+    //   - <= legacy max-over-N feasible bound on 100% of inputs
     //   - <= signed_relu_naive_upper_bound(...) on 100% of inputs
     static double signed_relu_joint_upper_bound_feasible(
         const float d[kNumHeads],
@@ -790,11 +1128,11 @@ public:
         std::array<double, kNumHeads> qn_caller{};
         std::array<double, kNumHeads> eps_h{};
         std::array<double, kNumHeads> delta_h{};
-        // forced_mask bits set heads forced to 1; ambig_mask bits set ambiguous heads.
-        uint32_t forced_mask = 0u;
-        uint32_t ambig_mask = 0u;
-        std::array<uint32_t, kNumHeads> ambig_heads{};
-        size_t num_ambig = 0;
+        uint32_t forced_pos_mask = 0u;
+        std::array<uint32_t, kNumHeads> ambig_pos_heads{};
+        size_t num_ambig_pos = 0;
+        std::array<uint32_t, kNumHeads> neg_heads{};
+        size_t num_neg = 0;
 
         for (size_t h = 0; h < kNumHeads; ++h) {
             const double dh = static_cast<double>(d[h]);
@@ -817,20 +1155,21 @@ public:
             eps_h[h] = kGamma128 * qn_eff[h] * khat_n;
             delta_h[h] = (r * qn_eff[h] + eps_h[h]) * kF64ErrGuard;
 
-            const double lo = dh - delta_h[h];
-            const double hi = dh + delta_h[h];
-            if (hi <= 0.0) {
-                // Dead head: s_h MUST be 0.
-            } else if (lo >= 0.0) {
-                // Always-active head: s_h MUST be 1.
-                forced_mask |= (1u << h);
-            } else {
-                // Ambiguous head: branch over {0, 1}.
-                ambig_mask |= (1u << h);
-                ambig_heads[num_ambig++] = static_cast<uint32_t>(h);
+            if (wh > 0.0) {
+                if (dh + delta_h[h] <= 0.0) {
+                    // Dead positive head: s_h MUST be 0.
+                } else if (dh - delta_h[h] >= 0.0) {
+                    // Always-active positive head: s_h MUST be 1.
+                    forced_pos_mask |= (1u << h);
+                } else {
+                    // Ambiguous positive head: branch over {0, 1}.
+                    ambig_pos_heads[num_ambig_pos++] = static_cast<uint32_t>(h);
+                }
+            } else if (wh < 0.0) {
+                // Negative head: every subset N subseteq H- is valid for 0-FN min.
+                neg_heads[num_neg++] = static_cast<uint32_t>(h);
             }
         }
-        (void)ambig_mask;
 
         // Compute naive per-head upper bound (using caller q_norm for strict <= parity).
         double naive_ub = 0.0;
@@ -848,59 +1187,80 @@ public:
             naive_ub = std::nextafter(naive_ub, std::numeric_limits<double>::infinity());
         }
 
-        const uint32_t num_feasible = 1u << num_ambig;
+        const uint32_t num_feas_pos = 1u << num_ambig_pos;
+        const uint32_t num_neg_subsets = 1u << num_neg;
         if (out_feasible_masks) {
-            *out_feasible_masks = static_cast<int>(num_feasible);
+            *out_feasible_masks = static_cast<int>(num_feas_pos * num_neg_subsets);
         }
 
-        double joint_max = -std::numeric_limits<double>::infinity();
-        for (uint32_t combo = 0; combo < num_feasible; ++combo) {
-            uint32_t mask = forced_mask;
-            for (size_t b = 0; b < num_ambig; ++b) {
-                if ((combo >> b) & 1u) {
-                    mask |= (1u << ambig_heads[b]);
+        // Feasible Max-Min: max_{P in Feas(H+)} min_{N subseteq H-} UB(P U N)
+        double max_over_p = -std::numeric_limits<double>::infinity();
+        for (uint32_t p_combo = 0; p_combo < num_feas_pos; ++p_combo) {
+            uint32_t p_mask = forced_pos_mask;
+            for (size_t b = 0; b < num_ambig_pos; ++b) {
+                if ((p_combo >> b) & 1u) {
+                    p_mask |= (1u << ambig_pos_heads[b]);
                 }
             }
 
-            double linear_term = 0.0;
-            double eps_term = 0.0;
-            std::array<double, kHeadDim> wq_sum{};
-            for (size_t h = 0; h < kNumHeads; ++h) {
-                if (!((mask >> h) & 1u)) {
-                    continue;
+            double min_over_n = std::numeric_limits<double>::infinity();
+            for (uint32_t n_combo = 0; n_combo < num_neg_subsets; ++n_combo) {
+                uint32_t mask = p_mask;
+                for (size_t b = 0; b < num_neg; ++b) {
+                    if ((n_combo >> b) & 1u) {
+                        mask |= (1u << neg_heads[b]);
+                    }
                 }
-                const double wh = static_cast<double>(w[h]);
-                const double dh = static_cast<double>(d[h]);
-                linear_term += wh * dh;
-                eps_term += std::abs(wh) * eps_h[h];
+
+                double linear_term = 0.0;
+                double sum_abs_lin = 0.0;
+                double eps_term = 0.0;
+                std::array<double, kHeadDim> wq_sum{};
+                for (size_t h = 0; h < kNumHeads; ++h) {
+                    if (!((mask >> h) & 1u)) {
+                        continue;
+                    }
+                    const double wh = static_cast<double>(w[h]);
+                    const double dh = static_cast<double>(d[h]);
+                    const double term = wh * dh;
+                    linear_term += term;
+                    sum_abs_lin += std::abs(term);
+                    eps_term += std::abs(wh) * eps_h[h];
+                    for (size_t i = 0; i < kHeadDim; ++i) {
+                        wq_sum[i] += wh * static_cast<double>(q_vecs[h][i]);
+                    }
+                }
+
+                double wq_sq = 0.0;
                 for (size_t i = 0; i < kHeadDim; ++i) {
-                    wq_sum[i] += wh * static_cast<double>(q_vecs[h][i]);
+                    wq_sq += wq_sum[i] * wq_sum[i];
+                }
+                const double wq_norm = std::sqrt(wq_sq);
+                const double err_term = (r * wq_norm + eps_term) * kF64ErrGuard;
+                const double abs_lin_guard = sum_abs_lin * 1e-14;
+                const double ub_pn = linear_term + err_term + abs_lin_guard;
+                if (!std::isfinite(ub_pn)) {
+                    return std::numeric_limits<double>::infinity();
+                }
+                if (ub_pn < min_over_n) {
+                    min_over_n = ub_pn;
                 }
             }
 
-            double wq_sq = 0.0;
-            for (size_t i = 0; i < kHeadDim; ++i) {
-                wq_sq += wq_sum[i] * wq_sum[i];
-            }
-            const double wq_norm = std::sqrt(wq_sq);
-            const double err_term = (r * wq_norm + eps_term) * kF64ErrGuard;
-            const double abs_lin_guard = std::abs(linear_term) * 1e-14;
-            const double ub_s = linear_term + err_term + abs_lin_guard;
-            if (!std::isfinite(ub_s)) {
-                return std::numeric_limits<double>::infinity();
-            }
-            if (ub_s > joint_max) {
-                joint_max = ub_s;
+            if (min_over_n > max_over_p) {
+                max_over_p = min_over_n;
             }
         }
 
-        if (std::isfinite(joint_max)) {
-            joint_max = std::nextafter(joint_max, std::numeric_limits<double>::infinity());
+        if (std::isfinite(max_over_p)) {
+            max_over_p = std::nextafter(max_over_p, std::numeric_limits<double>::infinity());
         }
-        return std::min(joint_max, naive_ub);
+        return std::min(max_over_p, naive_ub);
     }
 };
 
+static_assert(SplitOrvqCertPruner::SpectralBand3Layout::is_valid(),
+              "SpectralBand3Layout must partition 128 dims with exact 63-bit codebook budget");
 static_assert(SplitOrvqCertPruner::SpectralBand4Layout::is_valid(),
               "SpectralBand4Layout must partition 128 dims");
 
@@ -1299,6 +1659,115 @@ private:
     size_t total_keys_ = 0;
     bool fixed_centroids_ = false;
     std::vector<Bucket> buckets_;
+};
+
+// ============================================================================
+// Component E (R12-1 Opus 5.6): Beta-Binomial Mixture E-Value Gate
+// ============================================================================
+// Anytime-valid sequential e-process for H0: p = p0 (default 0.5) under a
+// symmetric Beta(alpha, alpha) mixture prior:
+//   E(s, f; a, p0) = [B(a + s, a + f) / B(a, a)] / [p0^s * (1 - p0)^f]
+//
+// - Legacy default alpha = 0.5 (Jeffreys prior): 6:0 -> E = 14.4375 < 20.
+// - R12-1 early-stop alpha = 0.2:               6:0 -> E = 21.7516 >= 20!
+class BetaBinomialEValue {
+public:
+    static constexpr double kDefaultAlpha = 0.5;     // Legacy Jeffreys prior (backward-compatible)
+    static constexpr double kEarlyStopAlpha = 0.2;   // R12-1 Opus 5.6 prior: 6:0 early stop (E = 21.75 >= 20)
+    static constexpr double kDefaultThreshold = 20.0; // Ville alpha = 1/20 = 0.05
+    static constexpr double kDefaultNullP = 0.5;
+
+    explicit BetaBinomialEValue(double alpha = kDefaultAlpha,
+                                double threshold = kDefaultThreshold,
+                                double null_p = kDefaultNullP) noexcept
+        : alpha_(alpha), threshold_(threshold), null_p_(null_p) {}
+
+    void reset() noexcept {
+        wins_ = 0;
+        losses_ = 0;
+        log_e_ = 0.0;
+        stopped_ = false;
+    }
+
+    static double compute_log_e_value(size_t wins,
+                                      size_t losses,
+                                      double alpha = kDefaultAlpha,
+                                      double null_p = kDefaultNullP) noexcept {
+        if (!std::isfinite(alpha) || alpha <= 0.0 ||
+            !std::isfinite(null_p) || null_p <= 0.0 || null_p >= 1.0) {
+            return -std::numeric_limits<double>::infinity();
+        }
+        const double s = static_cast<double>(wins);
+        const double f = static_cast<double>(losses);
+        const double log_beta_num =
+            std::lgamma(alpha + s) + std::lgamma(alpha + f) - std::lgamma(2.0 * alpha + s + f);
+        const double log_beta_den =
+            2.0 * std::lgamma(alpha) - std::lgamma(2.0 * alpha);
+        const double log_null = s * std::log(null_p) + f * std::log(1.0 - null_p);
+        return (log_beta_num - log_beta_den) - log_null;
+    }
+
+    static double compute_e_value(size_t wins,
+                                  size_t losses,
+                                  double alpha = kDefaultAlpha,
+                                  double null_p = kDefaultNullP) noexcept {
+        const double le = compute_log_e_value(wins, losses, alpha, null_p);
+        if (!std::isfinite(le)) {
+            return (le > 0.0) ? std::numeric_limits<double>::infinity() : 0.0;
+        }
+        if (le >= 709.0) {
+            return std::numeric_limits<double>::infinity();
+        }
+        return std::exp(le);
+    }
+
+    static bool should_early_stop(size_t wins,
+                                  size_t losses,
+                                  double alpha = kDefaultAlpha,
+                                  double threshold = kDefaultThreshold,
+                                  double null_p = kDefaultNullP) noexcept {
+        if (!std::isfinite(threshold) || threshold <= 0.0) {
+            return false;
+        }
+        return compute_log_e_value(wins, losses, alpha, null_p) >= std::log(threshold);
+    }
+
+    bool observe(bool win) noexcept {
+        if (win) {
+            ++wins_;
+        } else {
+            ++losses_;
+        }
+        log_e_ = compute_log_e_value(wins_, losses_, alpha_, null_p_);
+        if (!stopped_ && std::isfinite(threshold_) && threshold_ > 0.0 &&
+            log_e_ >= std::log(threshold_)) {
+            stopped_ = true;
+        }
+        return stopped_;
+    }
+
+    size_t wins() const noexcept { return wins_; }
+    size_t losses() const noexcept { return losses_; }
+    double alpha() const noexcept { return alpha_; }
+    double threshold() const noexcept { return threshold_; }
+    double null_p() const noexcept { return null_p_; }
+    double log_e_value() const noexcept { return log_e_; }
+    double e_value() const noexcept {
+        if (!std::isfinite(log_e_)) {
+            return (log_e_ > 0.0) ? std::numeric_limits<double>::infinity() : 0.0;
+        }
+        return (log_e_ >= 709.0) ? std::numeric_limits<double>::infinity() : std::exp(log_e_);
+    }
+    bool early_stopped() const noexcept { return stopped_; }
+
+private:
+    double alpha_ = kDefaultAlpha;
+    double threshold_ = kDefaultThreshold;
+    double null_p_ = kDefaultNullP;
+    size_t wins_ = 0;
+    size_t losses_ = 0;
+    double log_e_ = 0.0;
+    bool stopped_ = false;
 };
 
 } // namespace hf::nemochonk::longctx_accel

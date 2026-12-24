@@ -887,7 +887,7 @@ bool PrefixDiskSpill::init(const std::string& dir, size_t max_bytes,
 
     dir_ = dir;
     scan_siblings_ = scan_siblings;
-    fast_init_ = parse_env_bool("NEFON_SPILL_FAST_INIT", false);
+    fast_init_ = parse_env_bool("NEFON_SPILL_FAST_INIT", true);
     scan_threads_ = resolve_scan_threads(fast_init_);
     skip_sibling_scan_ = parse_env_bool("NEFON_SPILL_SKIP_SIBLING_SCAN", false);
     async_sibling_scan_ = parse_env_bool("NEFON_SPILL_ASYNC_SIBLING_SCAN", false);

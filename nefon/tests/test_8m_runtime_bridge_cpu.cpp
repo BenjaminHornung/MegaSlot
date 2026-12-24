@@ -1326,6 +1326,213 @@ static void test_8m_budget_closure_and_causal_index_guard() {
     }
 }
 
+// ============================================================================
+// Test 12 (R12-1 Opus 5.6): KL-Rebalanced L1 Preset & Per-Band Max-Min Bridge
+// ============================================================================
+static void test_opus7_layer_adaptive_and_band_pruner() {
+    std::printf("--- R12-1 Opus 5.6: kLayerAdaptiveRowBytesOpus7 & per-band Max-Min ---\n");
+    constexpr uint64_t k8M = 8ULL * 1024ULL * 1024ULL;
+    const rt8m::EightMRuntimePipeline pipe;
+
+    const auto legacy = pipe.layer_adaptive_budget_report(k8M);
+    const auto opus7  = pipe.layer_adaptive_budget_report_opus7(k8M);
+    CHECK(legacy.valid && legacy.layer_row_bytes == rt8m::kLayerAdaptiveRowBytes,
+          "legacy kLayerAdaptiveRowBytes untouched");
+    CHECK(opus7.valid && opus7.layer_row_bytes == rt8m::kLayerAdaptiveRowBytesOpus7,
+          "opus7 preset matches kLayerAdaptiveRowBytesOpus7");
+    CHECK(opus7.layer_row_bytes[1] == 180u && opus7.layer_row_bytes[1] > legacy.layer_row_bytes[1],
+          "opus7 boosts L1 allocation (172 -> 180 B)");
+    CHECK(opus7.mean_row_bytes == 169.0 && opus7.pageable_ddr5_gib == 10.5625,
+          "opus7 iso-budget mean == 169.00 B/tok/L (10.5625 GiB @ 8M)");
+    CHECK(opus7.all_safe && opus7.total_vram_extra_mib == legacy.total_vram_extra_mib,
+          "opus7 all_safe with identical VRAM envelope");
+
+    // Verify per-band 4-band radii routed through Feasible Band Max-Min stay 0-FN and tighter
+    // than collapsing r_b4 into scalar r_bound on anisotropic band residuals.
+    using B4 = accel::SplitOrvqCertPruner::SpectralBand4Layout;
+    std::mt19937 rng(0x0907B400u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> wd(-2.0f, 2.0f);
+    size_t fn = 0ULL, tighter = 0ULL;
+    for (int t = 0; t < 2000; ++t) {
+        std::array<float, 128> k_hat{}, k_res{}, k_true{};
+        for (size_t i = 0; i < 128; ++i) {
+            k_hat[i] = nd(rng) * 0.2f;
+            const float sc = (i < 3) ? 0.6f : (i < 12 ? 0.15f : (i < 40 ? 0.04f : 0.005f));
+            k_res[i] = nd(rng) * sc;
+            k_true[i] = k_hat[i] + k_res[i];
+        }
+        const auto r_b4 = B4::compute_band_residual_norms(k_res, true);
+        double r_sq = 0.0;
+        for (size_t b = 0; b < 4; ++b) r_sq += static_cast<double>(r_b4[b]) * static_cast<double>(r_b4[b]);
+        const float r_scalar = std::nextafter(static_cast<float>(std::sqrt(r_sq)),
+                                              std::numeric_limits<float>::infinity());
+        float q_raw[4][128]{}, q_norm[4]{}, w_raw[4]{}, d_hat[4]{};
+        double s_true = 0.0;
+        for (size_t h = 0; h < 4; ++h) {
+            w_raw[h] = wd(rng);
+            double q2 = 0.0, dh = 0.0, dt = 0.0;
+            for (size_t i = 0; i < 128; ++i) {
+                q_raw[h][i] = nd(rng) * 0.15f;
+                q2 += static_cast<double>(q_raw[h][i]) * static_cast<double>(q_raw[h][i]);
+                dh += static_cast<double>(q_raw[h][i]) * static_cast<double>(k_hat[i]);
+                dt += static_cast<double>(q_raw[h][i]) * static_cast<double>(k_true[i]);
+            }
+            q_norm[h] = std::nextafter(static_cast<float>(std::sqrt(q2)),
+                                       std::numeric_limits<float>::infinity());
+            d_hat[h] = static_cast<float>(dh);
+            s_true += static_cast<double>(w_raw[h]) * std::max(0.0, dt);
+        }
+        const float khat_n = std::nextafter(static_cast<float>(std::sqrt([&] {
+            double s = 0.0; for (float x : k_hat) s += static_cast<double>(x) * x; return s;
+        }())), std::numeric_limits<float>::infinity());
+        const double ub_band = accel::SplitOrvqCertPruner::signed_relu_joint_band_upper_bound_feasible<4>(
+            d_hat, q_norm, w_raw, r_b4, B4::kBandBounds, q_raw, khat_n);
+        const double ub_scalar = accel::SplitOrvqCertPruner::signed_relu_joint_upper_bound_feasible(
+            d_hat, q_norm, w_raw, r_scalar, q_raw, khat_n);
+        if (ub_band < s_true) ++fn;
+        if (ub_band < ub_scalar) ++tighter;
+    }
+    CHECK(fn == 0ULL, "per-band Feasible Max-Min 0 FN");
+    CHECK(tighter > 500ULL, "per-band Feasible Max-Min strictly tighter than scalar r_bound");
+    std::printf("  opus7 L1=%u B (mean=%.2f B), per-band Max-Min FN=%zu, tighter_vs_scalar=%zu/2000\n",
+                opus7.layer_row_bytes[1], opus7.mean_row_bytes, fn, tighter);
+}
+
+// ============================================================================
+// Test 13 (R13-2 Alt E2): Multiplicity-Weighted NoPE KV Deduplication (+ln(mult))
+// ============================================================================
+static void test_nope_multiplicity_dedup() {
+    std::printf("--- R13-2 Alt E2: multiplicity-weighted NoPE dedup (+ln(mult)) ---\n");
+    using Pipe = rt8m::EightMRuntimePipeline;
+
+    rt8m::EightMRuntimeConfig cfg{};
+    cfg.num_dsa_layers      = 2;
+    cfg.max_seq_tokens      = 512ULL;
+    cfg.chunk_tokens        = 64ULL;
+    cfg.hot_slots_per_layer = 256ULL;
+    cfg.max_verify_rows     = 2ULL;
+    cfg.max_topk_per_row    = 64ULL;
+    cfg.half_buffer_bytes   = 1ULL << 20;
+
+    Pipe pipe;
+    CHECK(pipe.init(cfg), "NoPE dedup pipeline init");
+
+    // Build 16 unique tokens with exact duplicate chunks:
+    //   slot 0..3 repeated 8x (mult=8), slot 4..7 repeated 3x (mult=3), slot 8..15 unique (mult=1)
+    //   total live tokens = 4*8 + 4*3 + 8*1 = 52 -> 16 unique slots!
+    std::array<std::vector<std::array<float, eden::kHeadDim>>, 2> uniq_k, uniq_v;
+    for (int l = 0; l < 2; ++l) {
+        uniq_k[l].resize(16);
+        uniq_v[l].resize(16);
+        for (uint32_t u = 0u; u < 16u; ++u) {
+            fill_deterministic_kv(u * 13u + static_cast<uint32_t>(l) * 101u,
+                                  uniq_k[l][u].data(), uniq_v[l][u].data());
+        }
+    }
+
+    std::vector<uint32_t> expected_mult = {8, 8, 8, 8, 3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1};
+    std::vector<uint32_t> seq_pattern;
+    for (uint32_t u = 0u; u < 16u; ++u) {
+        for (uint32_t c = 0u; c < expected_mult[u]; ++c) {
+            seq_pattern.push_back(u);
+        }
+    }
+    const uint32_t total_toks = static_cast<uint32_t>(seq_pattern.size());
+    CHECK(total_toks == 52u, "pattern has 52 total tokens (16 unique)");
+
+    // Prefill exact rows (duplicates copy the exact same K/V).
+    for (uint32_t t = 0u; t < total_toks; ++t) {
+        const uint32_t u = seq_pattern[t];
+        for (int l = 0; l < 2; ++l) {
+            CHECK(pipe.prefill_append_token(l, t, uniq_k[l][u].data(), uniq_v[l][u].data()),
+                  "prefill duplicate token");
+        }
+    }
+
+    // Warm some duplicate & canonical tokens into Hot-KV LRU to verify no collision wipe.
+    {
+        std::vector<std::vector<uint32_t>> req(1);
+        for (uint32_t t = 0u; t < total_toks; ++t) req[0].push_back(t);
+        rt8m::WavePlanResult wp{};
+        CHECK(pipe.plan_decode_wave(0, 1u, total_toks, QueryVec{}, WeightVec{}, req, wp,
+                                    -std::numeric_limits<float>::infinity(), 0u),
+              "warm all 52 tokens into Hot-KV");
+    }
+
+    // Snapshot FP64 unpacked K/V for exact full attention reference (before dedup).
+    std::vector<std::vector<double>> ref_k(total_toks, std::vector<double>(eden::kHeadDim));
+    std::vector<std::vector<double>> ref_v(total_toks, std::vector<double>(eden::kHeadDim));
+    for (uint32_t t = 0u; t < total_toks; ++t) {
+        std::array<float, eden::kHeadDim> kf{}, vf{};
+        CHECK(pipe.read_and_unpack_kv(0, t, kf.data(), vf.data()), "read ref KV before dedup");
+        for (size_t d = 0; d < eden::kHeadDim; ++d) {
+            ref_k[t][d] = kf[d];
+            ref_v[t][d] = vf[d];
+        }
+    }
+
+    // Execute R13-2 Alt E2 multiplicity-weighted NoPE dedup.
+    const auto ds = pipe.dedup_live_kv_nope_weighted();
+    CHECK(ds.ok, "dedup_live_kv_nope_weighted succeeded");
+    CHECK(ds.live_tokens == 52u && ds.unique_slots == 16u && ds.duplicates_merged == 36u,
+          "52 live -> 16 unique slots (36 duplicates merged)");
+    CHECK(ds.reprefill_tokens == 0ULL, "0 re-prefill tokens");
+    CHECK(ds.bytes_saved == 36ULL * 2ULL * cfg.row_bytes, "exact bytes saved accounted");
+    CHECK(ds.multiplicities == expected_mult, "exact per-slot multiplicities preserved");
+    CHECK(pipe.active_seq_len(0) == 16ULL && pipe.active_seq_len(1) == 16ULL,
+          "both layers compacted to 16 unique slots");
+    CHECK(pipe.tracker().validate_invariants(0) && pipe.tracker().validate_invariants(1),
+          "HotKvLruTracker invariants hold after dedup canonical remap");
+
+    for (uint32_t u = 0u; u < 16u; ++u) {
+        const double expected_bias = (expected_mult[u] <= 1u)
+            ? 0.0
+            : std::log(static_cast<double>(expected_mult[u]));
+        CHECK(std::fabs(ds.logit_biases[u] - expected_bias) == 0.0, "exact +ln(mult) logit bias");
+        CHECK(pipe.nope_slot_multiplicity(u) == expected_mult[u], "pipeline multiplicity accessor");
+        CHECK(pipe.nope_slot_logit_bias(u) == expected_bias, "pipeline logit bias accessor");
+    }
+
+    // Read deduped K/V and compare FP64 softmax attention:
+    //   ref (52 tokens, bias=0) vs weighted (16 slots, +ln(mult)) vs unweighted (16 slots, bias=0).
+    std::vector<std::vector<double>> ded_k(16, std::vector<double>(eden::kHeadDim));
+    std::vector<std::vector<double>> ded_v(16, std::vector<double>(eden::kHeadDim));
+    for (uint32_t u = 0u; u < 16u; ++u) {
+        std::array<float, eden::kHeadDim> kf{}, vf{};
+        CHECK(pipe.read_and_unpack_kv(0, u, kf.data(), vf.data()), "read deduped KV");
+        for (size_t d = 0; d < eden::kHeadDim; ++d) {
+            ded_k[u][d] = kf[d];
+            ded_v[u][d] = vf[d];
+        }
+    }
+
+    std::vector<double> q(eden::kHeadDim);
+    for (size_t d = 0; d < eden::kHeadDim; ++d) {
+        q[d] = 0.25 * std::sin(static_cast<double>(d) * 0.37);
+    }
+    std::vector<double> out_ref, out_weighted, out_unweighted;
+    Pipe::multiplicity_weighted_softmax_attention(q, ref_k, ref_v, {}, out_ref);
+    Pipe::multiplicity_weighted_softmax_attention(q, ded_k, ded_v, ds.logit_biases, out_weighted);
+    Pipe::multiplicity_weighted_softmax_attention(q, ded_k, ded_v, {}, out_unweighted);
+
+    double err_weighted = 0.0, err_unweighted = 0.0;
+    for (size_t d = 0; d < eden::kHeadDim; ++d) {
+        err_weighted   = std::max(err_weighted,   std::fabs(out_weighted[d]   - out_ref[d]));
+        err_unweighted = std::max(err_unweighted, std::fabs(out_unweighted[d] - out_ref[d]));
+    }
+    std::printf("  52->16 slots (bytes_saved=%zu): weighted_err=%.3e (<1e-15), unweighted_err=%.4f\n",
+                ds.bytes_saved, err_weighted, err_unweighted);
+    CHECK(err_weighted < 1e-15, "multiplicity-weighted NoPE dedup attention error < 1e-15");
+    CHECK(err_unweighted > 0.05, "unweighted dedup has large attention error");
+
+    // Idempotent second call preserves multiplicities and logit biases.
+    const auto ds2 = pipe.dedup_live_kv_nope_weighted();
+    CHECK(ds2.ok && ds2.unique_slots == 16u && ds2.duplicates_merged == 0u &&
+              ds2.multiplicities == expected_mult && ds2.logit_biases == ds.logit_biases,
+          "second dedup is idempotent and preserves multiplicities/biases");
+}
+
 int main() {
     test_8m_budget_report();
     test_budget_240b_and_prefill_waves();
@@ -1336,6 +1543,8 @@ int main() {
     test_nope_physical_kv_compaction();
     test_sparse_hole_compaction_zero_fill();
     test_8m_budget_closure_and_causal_index_guard();
+    test_opus7_layer_adaptive_and_band_pruner();
+    test_nope_multiplicity_dedup();
     std::printf("\nSUMMARY: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

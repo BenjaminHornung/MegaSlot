@@ -458,7 +458,8 @@ void launch_gdp_decode_fused_h3(
     float* qkv_tmp_f32 = nullptr,
     float* g_tmp_f32 = nullptr,
     float* beta_tmp_f32 = nullptr,
-    float gdp_cder_ratio = 1.0f);
+    float gdp_cder_ratio = 1.0f,
+    const int32_t* d_gdp_slot_ids = nullptr);
 
 // Pure-FP32 Chunkwise WY (BT=16) GDP-H3 prefill (0.00 MiB extra VRAM using caller-supplied d_scratch).
 // Scratch sizing helper returns required bytes for processing M tokens in one WY block (pass <= M to sub-chunk).
@@ -599,7 +600,8 @@ void launch_dsa_idx_score_topk(
     int past_len, int M, int idx_h, int idx_d, int topk,
     cudaStream_t stream,
     bool idx_int4 = false,
-    bool already_flushed = false); // WSL2: caller already drained the stream for this micro-batch
+    bool already_flushed = false, // WSL2: caller already drained the stream for this micro-batch
+    const int32_t* d_row_lens = nullptr);
 
 // BF16-score variant (uint16_t*): halves scores buffer traffic and doubles idx_score_rows_ in the same 16 MiB.
 // Fuses hist11 accumulation into the WMMA INT4 epilogue when NEFON_DSA_IDX_BF16_FUSED != 0 (default 1).
@@ -614,7 +616,8 @@ void launch_dsa_idx_score_topk_bf16(
     int past_len, int M, int idx_h, int idx_d, int topk,
     cudaStream_t stream,
     bool idx_int4 = true,
-    bool already_flushed = false);
+    bool already_flushed = false,
+    const int32_t* d_row_lens = nullptr);
 
 // Max rows supported by the multi-CTA hist11 fast top-K scratch pool (DsaFastScratch).
 constexpr int DSA_FAST_MAX_M_PUBLIC = 64;
@@ -638,7 +641,8 @@ void launch_dsa_idx_score_topk_stream(
     int past_len, int M, int idx_h, int idx_d, int topk,
     cudaStream_t stream,
     bool idx_int4 = false,
-    bool already_flushed = false);
+    bool already_flushed = false,
+    const int32_t* d_row_lens = nullptr);
 
 void launch_dsa_idx_score_topk_stream_bf16(
     const float* iq,
@@ -651,7 +655,8 @@ void launch_dsa_idx_score_topk_stream_bf16(
     int past_len, int M, int idx_h, int idx_d, int topk,
     cudaStream_t stream,
     bool idx_int4 = true,
-    bool already_flushed = false);
+    bool already_flushed = false,
+    const int32_t* d_row_lens = nullptr);
 
 void launch_dsa_idx_score_topk_stream_dpos(
     const float* iq,
@@ -787,7 +792,8 @@ void launch_dsa_idx_score_topk_dpos(
     cudaStream_t stream,
     int M = 1,
     bool idx_int4 = false,
-    const int32_t* d_early_stop = nullptr);
+    const int32_t* d_early_stop = nullptr,
+    const int32_t* d_row_lens = nullptr);
 
 void launch_dsa_sparse_mqa_fp8_dpos(
     const float* q_in,
@@ -1015,6 +1021,86 @@ void launch_dsa_idx_score_active_pages_pb64(
     const int32_t* d_past_len,
     const int32_t* d_early_stop,
     cudaStream_t stream);
+
+// ============================================================================
+// R12-2: Live GPU SID-Cache Two-Stage 0-FN Block-Skip Indexer (WHT-128 INT4)
+// ============================================================================
+
+static constexpr uint32_t kSidFlagNone        = 0u;
+static constexpr uint32_t kSidFlagVaultedInf  = 1u << 0; // Fail-closed: always keep block active
+static constexpr uint32_t kSidFlagMutableTail = 1u << 1; // Fail-closed: partial/mutable tail block
+
+struct alignas(16) SidBlockSummary288 {
+    half     centroid[128]; // 256 B: FP16 mean of dequantized WHT-128 INT4 keys in block
+    float    radius_l2;     //   4 B: max_{j in blk} ||k_j - c_half||_2 (measured vs stored FP16 centroid)
+    float    max_norm_l2;   //   4 B: max_{j in blk} ||k_j||_2
+    float    eps_i4_max;    //   4 B: max_{j in blk} sqrt(8 * sum_{g=0..3} s_g^2)
+    uint32_t valid_count;   //   4 B: valid token count in block [0..B_blk]
+    uint32_t flags;         //   4 B: bitmask of kSidFlag*
+    uint32_t pad[3];        //  12 B: reserved
+};
+static_assert(sizeof(SidBlockSummary288) == 288, "SidBlockSummary288 must be exactly 288 bytes");
+
+// Builds or updates SidBlockSummary288 summaries on GPU for newly written idx_int4 blocks
+// [first_block, first_block + num_blocks) with B_blk tokens/block (e.g. 256 or 8192).
+void launch_dsa_sid_build_block_summaries_i4(
+    const uint8_t* idx_k_cache_bytes,
+    SidBlockSummary288* summaries,
+    int first_block,
+    int num_blocks,
+    int B_blk,
+    int total_tokens,
+    cudaStream_t stream,
+    const uint8_t* block_vaulted_flags = nullptr,
+    const int32_t* d_total_tokens = nullptr);
+
+// Stage-1: Scores VRAM SidBlockSummary288 blocks against iq[M, 4, 128] + signed iw_scaled[M, 4],
+// computes exact 0-FN Cauchy-Schwarz upper/lower bounds (fail-closed on VAULTED_INF/MUTABLE_TAIL/NaN),
+// and compacts active block indices into d_active_blocks[0..*d_active_count).
+// If *d_active_count > max_active_blocks, Stage-2 detects overflow and fails closed to full scan.
+void launch_dsa_idx_score_sid_skip_stage1(
+    const float* iq,
+    const float* iw_scaled,
+    const SidBlockSummary288* summaries,
+    int32_t* d_active_blocks,
+    int32_t* d_active_count,
+    int max_active_blocks,
+    int num_blocks,
+    int B_blk,
+    int past_len,
+    int M,
+    int topk,
+    cudaStream_t stream,
+    const int32_t* d_past_len = nullptr,
+    const int32_t* d_early_stop = nullptr,
+    const int32_t* d_row_lens = nullptr,
+    const float* d_tau_override = nullptr,
+    bool include_eps_i4 = false,
+    float* d_block_ubs = nullptr);
+
+// Stage-2: Scores ONLY active blocks (d_active_blocks[0..*d_active_count)) using exact 72 B
+// WHT-128 INT4 keys into the existing d_scores_out buffer (0 extra score buffer; directly
+// compatible with dsa_idx_topk_*). Fails closed to full causal scan on overflow/invalid count.
+void launch_dsa_idx_score_sid_skip_i4(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    const int32_t* d_active_blocks,
+    const int32_t* d_active_count,
+    int max_active_blocks,
+    int num_blocks,
+    int B_blk,
+    float* d_scores_out,
+    size_t score_stride,
+    int past_len,
+    int M,
+    int idx_h,
+    int topk,
+    cudaStream_t stream,
+    const int32_t* d_past_len = nullptr,
+    const int32_t* d_early_stop = nullptr,
+    const int32_t* d_row_lens = nullptr,
+    bool clear_skipped_to_neg_inf = true);
 
 // ============================================================================
 // 4b. Portable GPU Sampler & Lossless Speculative Verification (CUDA + HIP)

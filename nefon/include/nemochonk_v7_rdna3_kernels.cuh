@@ -54,6 +54,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <numeric>
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
@@ -108,6 +109,7 @@ inline constexpr uint32_t kLmHeadRowsPerWg = 128u;
 inline constexpr uint32_t kLmHeadTotalWgs = kLmHeadVocabSize / kLmHeadRowsPerWg; // 1,152
 inline constexpr uint32_t kLmHeadWavesPerWg = 4u;
 inline constexpr uint32_t kLmHeadRowsPerWave = kLmHeadRowsPerWg / kLmHeadWavesPerWg; // 32
+inline constexpr uint32_t kLmHeadMaxBatchM = 17u;
 
 inline constexpr uint32_t kTier6Bpw = 6u;
 inline constexpr uint32_t kTier5Bpw = 5u;
@@ -191,6 +193,21 @@ struct FusedDlcGemvLoraParams {
     uint32_t k_f4 = 0u;                     // K / 4 (> 0)
     uint32_t k_stride_f4 = 0u;              // K / 4 + pad_f4 (>= k_f4; +8 for delta*=128 B)
     uint32_t lora_r = 0u;                   // LoRA rank r (0 = pure GEMV)
+};
+
+// FP16/BF16 streaming W/B overload (-50% DRAM bandwidth vs FP32).
+// Supports pad_f4 = 0 (k_stride_f4 == k_f4) on dense scans.
+struct FusedDlcGemvLoraF16Params {
+    const uint16_t* W_stream = nullptr;     // [M, k_stride_f4 * 4] FP16/BF16 bits (8B-aligned, DLC=1)
+    const float* x_in = nullptr;            // [k_f4 * 4] FP32 (16B-aligned float4, HOT MALL-cached)
+    const float* lora_z = nullptr;          // [lora_r] precomputed A*x FP32 (optional when lora_r == 0)
+    const uint16_t* lora_B = nullptr;       // [M, lora_r] FP16/BF16 bits rank-r epilogue (optional)
+    float* y_out = nullptr;                 // [M] FP32 output
+    uint32_t M = 0u;                        // Output rows (> 0; odd tail guarded)
+    uint32_t k_f4 = 0u;                     // K / 4 (> 0)
+    uint32_t k_stride_f4 = 0u;              // K / 4 + pad_f4 (>= k_f4; 0 pad allowed on dense scans)
+    uint32_t lora_r = 0u;                   // LoRA rank r (0 = pure GEMV)
+    uint32_t is_bf16 = 0u;                  // 0 = FP16, 1 = BF16
 };
 
 // ----------------------------------------------------------------------------
@@ -292,6 +309,83 @@ inline bool validate_fused_dlc_gemv_lora_params(const FusedDlcGemvLoraParams& p)
     return true;
 }
 
+inline bool validate_fused_dlc_gemv_lora_f16_params(const FusedDlcGemvLoraF16Params& p) noexcept {
+    if (!p.W_stream || !p.x_in || !p.y_out) {
+        return false;
+    }
+    if (p.M == 0u || p.k_f4 == 0u || p.k_stride_f4 < p.k_f4) {
+        return false;
+    }
+    if (p.is_bf16 > 1u) {
+        return false;
+    }
+    if (p.lora_r > 0u && (!p.lora_z || !p.lora_B)) {
+        return false;
+    }
+    return true;
+}
+
+inline float f16_bits_to_f32_host(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            exp = 1u;
+            while ((mant & 0x0400u) == 0u) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x03FFu;
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline float bf16_bits_to_f32_host(uint16_t b) noexcept {
+    const uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline bool fused_dlc_gemv_lora_f16_cpu_ref(const FusedDlcGemvLoraF16Params& p) noexcept {
+    if (!validate_fused_dlc_gemv_lora_f16_params(p)) {
+        return false;
+    }
+    const uint32_t K = p.k_f4 * 4u;
+    const size_t row_stride = static_cast<size_t>(p.k_stride_f4) * 4u;
+    const bool bf16 = (p.is_bf16 != 0u);
+    for (uint32_t row = 0u; row < p.M; ++row) {
+        const uint16_t* w_row = p.W_stream + static_cast<size_t>(row) * row_stride;
+        float acc = 0.0f;
+        for (uint32_t k = 0u; k < K; ++k) {
+            const float wv = bf16 ? bf16_bits_to_f32_host(w_row[k]) : f16_bits_to_f32_host(w_row[k]);
+            acc = std::fma(wv, p.x_in[k], acc);
+        }
+        float e = 0.0f;
+        if (p.lora_r > 0u) {
+            const uint16_t* b_row = p.lora_B + static_cast<size_t>(row) * p.lora_r;
+            for (uint32_t j = 0u; j < p.lora_r; ++j) {
+                const float bv = bf16 ? bf16_bits_to_f32_host(b_row[j]) : f16_bits_to_f32_host(b_row[j]);
+                e = std::fma(bv, p.lora_z[j], e);
+            }
+        }
+        p.y_out[row] = acc + e;
+    }
+    return true;
+}
+
 // Pure C++20 reference matching fused_dlc_gemv_lora_w32_kernel:
 //   y[row] = dot(W_stream[row, 0..K-1], x_in[0..K-1]) + dot(lora_B[row, 0..r-1], lora_z[0..r-1])
 inline bool fused_dlc_gemv_lora_cpu_ref(const FusedDlcGemvLoraParams& p) noexcept {
@@ -323,12 +417,32 @@ inline bool fused_dlc_gemv_lora_cpu_ref(const FusedDlcGemvLoraParams& p) noexcep
 // Defined ONLY in csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu on HIP builds.
 // ----------------------------------------------------------------------------
 #if NEFON_V7_RDNA3_HAS_HIP
+#ifndef NEFON_HAS_M654_BATCHED
+#define NEFON_HAS_M654_BATCHED 1
+#endif
 bool launch_k1s_int8_sudot4(const K1sSudot4Params& params, StreamHandle stream = nullptr);
 bool launch_k1s_int8_wmma_iu8(const K1sWmmaIu8Params& params, StreamHandle stream = nullptr);
 bool launch_lm_head_tiered_654_1dispatch(const LmHeadTiered654Params& params,
                                          StreamHandle stream = nullptr);
+#if defined(cudaError_t) || defined(__CUDACC__)
+cudaError_t launch_lm_head_tiered_654_batched(
+    const LmHeadTiered654Params& params,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    cudaStream_t stream);
+#else
+hipError_t launch_lm_head_tiered_654_batched(
+    const LmHeadTiered654Params& params,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    hipStream_t stream);
+#endif
 bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& params,
                                     StreamHandle stream = nullptr);
+bool launch_fused_dlc_gemv_lora_f16_w32(const FusedDlcGemvLoraF16Params& params,
+                                        StreamHandle stream = nullptr);
 #else
 inline bool launch_k1s_int8_sudot4(const K1sSudot4Params& params,
                                    StreamHandle stream = nullptr) noexcept {
@@ -351,8 +465,31 @@ inline bool launch_lm_head_tiered_654_1dispatch(const LmHeadTiered654Params& par
     return false;
 }
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__CUDACC__)
+inline int launch_lm_head_tiered_654_batched(
+    const LmHeadTiered654Params& params,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    StreamHandle stream = nullptr) noexcept {
+    (void)params;
+    (void)M;
+    (void)h_stride_elems;
+    (void)logits_stride_elems;
+    (void)stream;
+    return -1;
+}
+#endif
+
 inline bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& params,
                                            StreamHandle stream = nullptr) noexcept {
+    (void)params;
+    (void)stream;
+    return false;
+}
+
+inline bool launch_fused_dlc_gemv_lora_f16_w32(const FusedDlcGemvLoraF16Params& params,
+                                               StreamHandle stream = nullptr) noexcept {
     (void)params;
     (void)stream;
     return false;

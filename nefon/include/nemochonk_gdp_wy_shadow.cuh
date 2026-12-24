@@ -68,7 +68,7 @@ inline constexpr int    kGdpWyShadowC                    = kGdpWyShadowQDim + kG
 inline constexpr int    kGdpWyShadowMaxM                 = 17; // K=16 => M=K+1=17 (InfGram/CLM long chain)
 inline constexpr int    kGdpWyShadowMaxK                 = kGdpWyShadowMaxM - 1; // 16
 inline constexpr int    kGdpWyShadowMaxRank              = kGdpWyShadowMaxM * kGdpWyShadowR; // 51 < 64
-// Prep kernel now computes T_wy directly in global T_wy_f64_buf (LDS = 49,096 B = 47.95 KiB <= 48 KiB).
+// Prep kernel now computes T_wy directly in global T_wy_f64_buf (LDS = 49,120 B = 47.97 KiB <= 48 KiB, incl. alignas(16) padding on s_a_row/s_G/s_b).
 inline constexpr int    kGdpWyShadowPrepLdsSafeMaxM      = 17;
 inline constexpr int    kGdpWyShadowSlots                = 2;
 inline constexpr size_t kGdpWyShadowSsmBytesPerSlot      =
@@ -733,6 +733,41 @@ struct GdpWyShadowCommitArgs {
     int C = kGdpWyShadowC;
 };
 
+struct GdpWyShadowInGraphCommitArgs {
+    float* ssm_slot0 = nullptr;
+    float* ssm_slot1 = nullptr;
+    float* conv_slot0 = nullptr;               // Optional
+    float* conv_slot1 = nullptr;               // Optional
+    int num_layers = 0;
+    size_t ssm_layer_elems = 0;                // H_V * DV * DK
+    size_t conv_layer_elems = 0;               // C * (conv_k - 1)
+    const uint8_t* d_commit_cache_base = nullptr;
+    size_t commit_layer_bytes = 0;
+    size_t off_kn_f32 = 0;
+    size_t off_dv_f32 = 0;
+    size_t off_g_cum_f64 = 0;
+    const float* d_qkv_raw_hist_base = nullptr; // Optional
+    size_t qkv_raw_stride_elems = 0;
+    int32_t* d_committed_idx = nullptr;        // Read as base, flipped to base ^ 1 on device!
+    int32_t* d_old_idx = nullptr;              // Scratch scalar written with base
+    int32_t* d_accept_count = nullptr;         // Scratch scalar written with a = n_acc + 1
+    int32_t* d_gdp_ring_slot = nullptr;        // Optional legacy ring scalar synced to base ^ 1
+    const int32_t* d_argmax = nullptr;         // Optional [M] verify argmax tokens
+    const int32_t* d_toks = nullptr;           // Optional [M] verify input tokens (toks[1..K] are drafts)
+    const float* d_verify_hiddens = nullptr;   // Optional [M, H]
+    float* d_last_trunk_hidden = nullptr;      // Optional [H]
+    int K = 0;                                 // M - 1
+    int M = 0;
+    int max_m = kGdpWyShadowMaxM;
+    int H = 0;
+    int H_V = kGdpWyShadowHV;
+    int DK = kGdpWyShadowDk;
+    int DV = kGdpWyShadowDv;
+    int R = kGdpWyShadowR;
+    int conv_k = kGdpWyShadowConvK;
+    int C = kGdpWyShadowC;
+};
+
 // Launches Verify phase (reads committed slot READ-ONLY, writes S_M/conv_M to shadow slot,
 // computes O_0..O_{M-1}, populates WY scratch & optional compact commit cache).
 // Returns false on invalid dimensions / alignment / insufficient scratch.
@@ -745,6 +780,17 @@ bool launch_gdp_wy_shadow_verify_layer(
 // Does NOT modify d_committed_idx; call launch_gdp_wy_shadow_flip_slot once after all layers.
 bool launch_gdp_wy_shadow_commit_layer(
     const GdpWyShadowCommitArgs& args,
+    GdpWyShadowStream_t stream) noexcept;
+
+// In-graph device-side GDP-H3 Shadow WY Commit (Option 2C):
+//   1. Reads base = (*d_committed_idx & 1) and computes n_acc in [0..K] on device
+//      from (d_argmax, d_toks), writing *d_old_idx = base and *d_accept_count = a = n_acc + 1.
+//   2. Copies d_verify_hiddens[n_acc] -> d_last_trunk_hidden (float4 vectorized) when non-null.
+//   3. Launches prefix-3a commit for all layers (early-exits with 0 writes when a == M).
+//   4. Flips *d_committed_idx = base ^ 1 (fixes legacy (base + n_acc) % 2 corruption on even n_acc).
+// Eliminates all 66 post-sync host commit kernel launches when v_greedy_commit + shadow WY are active.
+bool launch_gdp_wy_shadow_commit_ingraph(
+    const GdpWyShadowInGraphCommitArgs& args,
     GdpWyShadowStream_t stream) noexcept;
 
 // Convenience overload for host-known accept_count: skips kernel launches completely

@@ -47,6 +47,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace hf {
@@ -105,6 +107,22 @@ inline constexpr double layer_adaptive_mean_row_bytes(size_t num_layers) noexcep
     return (num_layers == 0ULL) ? 0.0 : sum / static_cast<double>(num_layers);
 }
 static_assert(layer_adaptive_mean_row_bytes(8) == 169.0, "Paket #7 P1.8 mean must be 169.00 B/tok/L");
+
+// R12-1 Opus 5.6: KL-rebalanced L1 layer-adaptive row-bytes preset (iso-budget 169.00 B/tok/L).
+// Shifts +8 B to L1 (172 -> 180 B, highest KL sensitivity) from interior layers L3/L5 (172 -> 168 B).
+// Legacy kLayerAdaptiveRowBytes remains untouched for backward compatibility & existing static_asserts.
+inline constexpr std::array<uint16_t, 8> kLayerAdaptiveRowBytesOpus7 = {
+    172u, 180u, 172u, 168u, 156u, 168u, 172u, 164u};
+
+inline constexpr double layer_adaptive_opus7_mean_row_bytes(size_t num_layers) noexcept {
+    double sum = 0.0;
+    for (size_t l = 0; l < num_layers; ++l) {
+        sum += static_cast<double>(kLayerAdaptiveRowBytesOpus7[l % kLayerAdaptiveNumLayers]);
+    }
+    return (num_layers == 0ULL) ? 0.0 : sum / static_cast<double>(num_layers);
+}
+static_assert(layer_adaptive_opus7_mean_row_bytes(8) == 169.0, "Opus 7 KL-rebalanced mean must be 169.00 B/tok/L");
+static_assert(kLayerAdaptiveRowBytesOpus7[1] > kLayerAdaptiveRowBytes[1], "Opus 7 must increase L1 budget");
 
 struct EightMRuntimeConfig {
     int      num_dsa_layers        = kLazyKvDefaultTrunkDsaLayers; // 8 trunk DSA layers
@@ -425,6 +443,8 @@ public:
         scratch_row_buf_.clear();
         screeners_.clear();
         causal_prefill_buckets_ = 0ULL;
+        nope_slot_multiplicities_.clear();
+        nope_slot_logit_biases_.clear();
         epoch_       = 0ULL;
         active_buf_  = 0u;
         initialized_ = false;
@@ -956,6 +976,10 @@ public:
 
         // 2. Shrink tombstone bitmap to clear dead marks >= new_seq_len.
         tombstones_.resize(static_cast<size_t>(new_seq_len));
+        if (nope_slot_multiplicities_.size() > static_cast<size_t>(new_seq_len)) {
+            nope_slot_multiplicities_.resize(static_cast<size_t>(new_seq_len));
+            nope_slot_logit_biases_.resize(static_cast<size_t>(new_seq_len));
+        }
 
         // 2b. Rebuild the causal prefill bucket index per layer from the surviving pool rows:
         //     stale keys >= new_seq_len would otherwise collide with re-appended token ids.
@@ -1191,6 +1215,346 @@ public:
     }
 
     // ------------------------------------------------------------------------
+    // Step 3c (R13-2 Alt E2): Multiplicity-Weighted NoPE KV Deduplication
+    // ------------------------------------------------------------------------
+    // Exact duplicate live (K, V) rows across all DSA layers share a single
+    // physical KV slot with logit bias b_u = +ln(mult_u), yielding mathematically
+    // identical softmax attention (< 1e-15 FP64 error vs unweighted ~0.095 error).
+    static double nope_multiplicity_logit_bias(uint32_t mult) noexcept {
+        return (mult <= 1u) ? 0.0 : std::log(static_cast<double>(mult));
+    }
+
+    // Exact FP64 multiplicity-weighted softmax attention helper:
+    //   logits[u] = dot(q, keys[u]) / sqrt(dim) + logit_biases[u]
+    // Pass logit_biases[u] = ln(mult_u) for exact equivalence with un-deduped KV,
+    // or empty vector / zeros for unweighted deduplication.
+    static void multiplicity_weighted_softmax_attention(
+        const std::vector<double>& q,
+        const std::vector<std::vector<double>>& keys,
+        const std::vector<std::vector<double>>& vals,
+        const std::vector<double>& logit_biases,
+        std::vector<double>& out) {
+        const size_t n = keys.size();
+        const size_t dq = q.size();
+        const size_t dv = (n > 0ULL) ? vals[0].size() : 0ULL;
+        out.assign(dv, 0.0);
+        if (n == 0ULL || dq == 0ULL || dv == 0ULL) {
+            return;
+        }
+        const double inv_sqrt_d = 1.0 / std::sqrt(static_cast<double>(dq));
+        std::vector<double> logits(n, 0.0);
+        double max_logit = -std::numeric_limits<double>::infinity();
+        for (size_t u = 0ULL; u < n; ++u) {
+            double dot = 0.0;
+            for (size_t d = 0ULL; d < dq; ++d) {
+                dot += q[d] * keys[u][d];
+            }
+            const double bias = (u < logit_biases.size()) ? logit_biases[u] : 0.0;
+            logits[u] = dot * inv_sqrt_d + bias;
+            if (logits[u] > max_logit) {
+                max_logit = logits[u];
+            }
+        }
+        double denom = 0.0;
+        for (size_t u = 0ULL; u < n; ++u) {
+            const double w = std::exp(logits[u] - max_logit);
+            denom += w;
+            for (size_t d = 0ULL; d < dv; ++d) {
+                out[d] += w * vals[u][d];
+            }
+        }
+        if (denom > 0.0 && std::isfinite(denom)) {
+            const double inv_denom = 1.0 / denom;
+            for (size_t d = 0ULL; d < dv; ++d) {
+                out[d] *= inv_denom;
+            }
+        }
+    }
+
+    struct NopeDedupStats {
+        bool                  ok                = false;
+        uint32_t              old_seq_len       = 0u;
+        uint32_t              live_tokens       = 0u;
+        uint32_t              unique_slots      = 0u;
+        uint32_t              duplicates_merged = 0u;
+        size_t                bytes_saved       = 0ULL;
+        size_t                bytes_moved       = 0ULL;
+        size_t                released_slabs    = 0ULL;
+        uint64_t              new_epoch         = 0ULL;
+        size_t                reprefill_tokens  = 0ULL; // always 0 (NoPE invariance)
+        std::vector<uint32_t> multiplicities{};         // len = unique_slots (>= 1)
+        std::vector<double>   logit_biases{};           // len = unique_slots (+ln(mult))
+        std::vector<uint32_t> old_to_new{};             // len = old_seq_len; canonical slot ID
+        std::vector<uint32_t> new_to_old{};             // len = unique_slots; strictly ascending
+    };
+
+    NopeDedupStats dedup_live_kv_nope_weighted() {
+        NopeDedupStats stats{};
+        if (!initialized_) {
+            return stats;
+        }
+
+        const size_t L = static_cast<size_t>(cfg_.num_dsa_layers);
+        const size_t row_bytes = cfg_.row_bytes;
+        size_t max_len = 0ULL;
+        for (size_t l = 0ULL; l < L; ++l) {
+            max_len = std::max(max_len, pool_.active_seq_len(l));
+        }
+
+        stats.old_seq_len = static_cast<uint32_t>(max_len);
+        stats.new_epoch   = epoch_;
+        if (max_len == 0ULL) {
+            tombstones_.resize(0ULL);
+            tombstones_.clear_all();
+            nope_slot_multiplicities_.clear();
+            nope_slot_logit_biases_.clear();
+            stats.ok = true;
+            return stats;
+        }
+
+        auto hash_row_tuple = [&](size_t pos) -> uint64_t {
+            // FNV-1a 64-bit hash over layer presence bits + exact row bytes.
+            uint64_t h = 14695981039346656037ULL;
+            for (size_t l = 0ULL; l < L; ++l) {
+                const uint8_t* ptr = pool_.row_ptr(static_cast<int>(l), pos);
+                const uint8_t present = (ptr != nullptr) ? 1u : 0u;
+                h ^= static_cast<uint64_t>(present);
+                h *= 1099511628211ULL;
+                if (ptr != nullptr) {
+                    for (size_t b = 0ULL; b < row_bytes; ++b) {
+                        h ^= static_cast<uint64_t>(ptr[b]);
+                        h *= 1099511628211ULL;
+                    }
+                }
+            }
+            return h;
+        };
+
+        auto rows_equal = [&](size_t pos_a, size_t pos_b) -> bool {
+            for (size_t l = 0ULL; l < L; ++l) {
+                const int li = static_cast<int>(l);
+                const uint8_t* pa = pool_.row_ptr(li, pos_a);
+                const uint8_t* pb = pool_.row_ptr(li, pos_b);
+                if ((pa == nullptr) != (pb == nullptr)) {
+                    return false;
+                }
+                if (pa != nullptr && std::memcmp(pa, pb, row_bytes) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        stats.old_to_new.assign(max_len, kLazyKvInvalidToken);
+        std::unordered_map<uint64_t, std::vector<uint32_t>> buckets;
+        buckets.reserve(max_len);
+
+        for (size_t old_pos = 0ULL; old_pos < max_len; ++old_pos) {
+            if (tombstones_.is_dead(old_pos)) {
+                continue;
+            }
+            bool any_written = false;
+            for (size_t l = 0ULL; l < L; ++l) {
+                if (pool_.row_ptr(static_cast<int>(l), old_pos) != nullptr) {
+                    any_written = true;
+                    break;
+                }
+            }
+            if (!any_written) {
+                continue;
+            }
+            ++stats.live_tokens;
+
+            const uint64_t h = hash_row_tuple(old_pos);
+            auto& chain = buckets[h];
+            bool found = false;
+            for (uint32_t new_id : chain) {
+                const size_t canon_old = static_cast<size_t>(stats.new_to_old[new_id]);
+                if (rows_equal(canon_old, old_pos)) {
+                    stats.old_to_new[old_pos] = new_id;
+                    const uint32_t prev_mult = (canon_old < nope_slot_multiplicities_.size() &&
+                                                nope_slot_multiplicities_[canon_old] > 0u)
+                                                   ? nope_slot_multiplicities_[canon_old]
+                                                   : 1u;
+                    // Accumulate prior multiplicity if re-deduping already-weighted slots.
+                    const uint32_t add_mult = (old_pos < nope_slot_multiplicities_.size() &&
+                                               nope_slot_multiplicities_[old_pos] > 0u)
+                                                  ? nope_slot_multiplicities_[old_pos]
+                                                  : 1u;
+                    (void)prev_mult;
+                    stats.multiplicities[new_id] += add_mult;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                const uint32_t new_id = static_cast<uint32_t>(stats.new_to_old.size());
+                const uint32_t init_mult = (old_pos < nope_slot_multiplicities_.size() &&
+                                            nope_slot_multiplicities_[old_pos] > 0u)
+                                               ? nope_slot_multiplicities_[old_pos]
+                                               : 1u;
+                stats.old_to_new[old_pos] = new_id;
+                stats.new_to_old.push_back(static_cast<uint32_t>(old_pos));
+                stats.multiplicities.push_back(init_mult);
+                chain.push_back(new_id);
+            }
+        }
+
+        stats.unique_slots      = static_cast<uint32_t>(stats.new_to_old.size());
+        stats.duplicates_merged = stats.live_tokens - stats.unique_slots;
+        stats.bytes_saved       = static_cast<size_t>(stats.duplicates_merged) * L * row_bytes;
+        stats.logit_biases.resize(stats.unique_slots, 0.0);
+        for (uint32_t u = 0u; u < stats.unique_slots; ++u) {
+            stats.logit_biases[u] = nope_multiplicity_logit_bias(stats.multiplicities[u]);
+        }
+
+        const bool need_pack = (stats.unique_slots != stats.old_seq_len);
+        if (need_pack) {
+            if (scratch_row_buf_.size() < row_bytes) {
+                scratch_row_buf_.assign(row_bytes, 0u);
+            }
+            for (size_t l = 0ULL; l < L; ++l) {
+                const int li = static_cast<int>(l);
+                if (pool_.active_seq_len(l) == 0ULL) {
+                    continue;
+                }
+                for (uint32_t new_pos = 0u; new_pos < stats.unique_slots; ++new_pos) {
+                    const uint32_t old_pos = stats.new_to_old[new_pos];
+                    if (new_pos == old_pos) {
+                        continue;
+                    }
+                    const uint8_t* src = pool_.row_ptr(li, static_cast<size_t>(old_pos));
+                    if (src == nullptr) {
+                        if (pool_.row_ptr(li, static_cast<size_t>(new_pos)) == nullptr) {
+                            continue;
+                        }
+                        std::memset(scratch_row_buf_.data(), 0, row_bytes);
+                    } else {
+                        std::memcpy(scratch_row_buf_.data(), src, row_bytes);
+                    }
+                    if (!pool_.write_row(li, static_cast<size_t>(new_pos),
+                                         scratch_row_buf_.data(), row_bytes)) {
+                        return stats;
+                    }
+                    stats.bytes_moved += row_bytes;
+                }
+            }
+
+            stats.released_slabs = pool_.truncate_and_shrink(static_cast<size_t>(stats.unique_slots));
+            tombstones_.resize(static_cast<size_t>(stats.unique_slots));
+            tombstones_.clear_all();
+
+            // Build injective canonical map for HotKvLruTracker::remap_all_layers_tokens
+            // (so duplicate slots are evicted cleanly without triggering full-layer wipe).
+            std::vector<uint32_t> canon_old_to_new(max_len, kLazyKvInvalidToken);
+            for (uint32_t new_pos = 0u; new_pos < stats.unique_slots; ++new_pos) {
+                canon_old_to_new[stats.new_to_old[new_pos]] = new_pos;
+            }
+            (void)tracker_.remap_all_layers_tokens(canon_old_to_new);
+            remapper_.clear_remapped_table();
+
+            // Remap SID-Cache working set layer indices (deduping merged canonical IDs).
+            for (size_t l = 0ULL; l < L; ++l) {
+                if (!sid_layer_valid_[l]) continue;
+                const auto& st = sid_cache_.layer_state(l);
+                std::vector<uint32_t> new_cached;
+                std::unordered_set<uint32_t> seen_c;
+                bool dropped_cached = false;
+                for (uint32_t id : st.cached_indices) {
+                    if (static_cast<size_t>(id) < stats.old_to_new.size() &&
+                        stats.old_to_new[id] != kLazyKvInvalidToken) {
+                        const uint32_t nid = stats.old_to_new[id];
+                        if (seen_c.insert(nid).second) new_cached.push_back(nid);
+                    } else {
+                        dropped_cached = true;
+                    }
+                }
+                std::vector<uint32_t> new_pinned;
+                std::unordered_set<uint32_t> seen_p;
+                bool dropped_pinned = false;
+                for (uint32_t id : st.pinned_norm_ids) {
+                    if (static_cast<size_t>(id) < stats.old_to_new.size() &&
+                        stats.old_to_new[id] != kLazyKvInvalidToken) {
+                        const uint32_t nid = stats.old_to_new[id];
+                        if (seen_p.insert(nid).second) new_pinned.push_back(nid);
+                    } else {
+                        dropped_pinned = true;
+                    }
+                }
+                if (dropped_cached || dropped_pinned || new_cached.empty()) {
+                    sid_layer_valid_[l] = false;
+                } else {
+                    const float tau_ext = st.tau_ext;
+                    const float r_max_outside = st.r_max_outside;
+                    const auto q0 = st.q_0;
+                    const auto w0 = st.w_0;
+                    sid_cache_.configure_layer(
+                        l, new_cached, new_pinned, tau_ext, r_max_outside, q0, w0);
+                    sid_layer_valid_[l] = sid_cache_.layer_state(l).initialized;
+                }
+            }
+
+            // Remap SuccessorInjectionTracker peaks to deduplicated coordinates.
+            const size_t H = successor_.sharp_heads_per_layer();
+            std::vector<std::vector<uint32_t>> remapped_peaks(H);
+            for (size_t l = 0ULL; l < successor_.num_layers(); ++l) {
+                bool any_change = false;
+                for (size_t h = 0ULL; h < H; ++h) {
+                    const auto& peaks = successor_.tracked_peaks(l, h);
+                    remapped_peaks[h].clear();
+                    for (uint32_t p : peaks) {
+                        if (static_cast<size_t>(p) < stats.old_to_new.size() &&
+                            stats.old_to_new[p] != kLazyKvInvalidToken) {
+                            const uint32_t np = stats.old_to_new[p];
+                            remapped_peaks[h].push_back(np);
+                            if (np != p) any_change = true;
+                        } else {
+                            any_change = true;
+                        }
+                    }
+                }
+                if (any_change) {
+                    successor_.reset_layer(l);
+                    for (size_t h = 0ULL; h < H; ++h) {
+                        if (!remapped_peaks[h].empty()) {
+                            successor_.record_wave_peaks(l, h, remapped_peaks[h]);
+                        }
+                    }
+                }
+            }
+
+            for (size_t l = 0ULL; l < screeners_.size(); ++l) {
+                rebuild_screener(l);
+            }
+            active_buf_ = 0u;
+            ++epoch_;
+        }
+
+        nope_slot_multiplicities_ = stats.multiplicities;
+        nope_slot_logit_biases_   = stats.logit_biases;
+        stats.new_epoch = epoch_;
+        stats.ok = true;
+        return stats;
+    }
+
+    uint32_t nope_slot_multiplicity(uint32_t slot) const noexcept {
+        return (static_cast<size_t>(slot) < nope_slot_multiplicities_.size())
+                   ? nope_slot_multiplicities_[slot]
+                   : 1u;
+    }
+    double nope_slot_logit_bias(uint32_t slot) const noexcept {
+        return (static_cast<size_t>(slot) < nope_slot_logit_biases_.size())
+                   ? nope_slot_logit_biases_[slot]
+                   : 0.0;
+    }
+    const std::vector<uint32_t>& nope_slot_multiplicities() const noexcept {
+        return nope_slot_multiplicities_;
+    }
+    const std::vector<double>& nope_slot_logit_biases() const noexcept {
+        return nope_slot_logit_biases_;
+    }
+
+    // ------------------------------------------------------------------------
     // Step 4: Exact 1M -> 8M Workstation Memory Budget Report
     // ------------------------------------------------------------------------
     EightMBudgetReport budget_report(uint64_t max_ctx) const noexcept {
@@ -1260,6 +1624,18 @@ public:
     // (mean 169.00 B/tok/L): 8,388,608 tok x 8 L -> 10.5625 GiB vs 12.25 GiB @ 196 B (-13.8%).
     // Pure arithmetic over the config; valid on a default-constructed pipeline like budget_report().
     EightMLayerAdaptiveBudgetReport layer_adaptive_budget_report(uint64_t max_ctx) const noexcept {
+        return build_layer_adaptive_budget_report(max_ctx, kLayerAdaptiveRowBytes);
+    }
+
+    // R12-1 Opus 5.6: KL-rebalanced L1 layer-adaptive budget report (iso-budget 169.00 B/tok/L).
+    EightMLayerAdaptiveBudgetReport layer_adaptive_budget_report_opus7(uint64_t max_ctx) const noexcept {
+        return build_layer_adaptive_budget_report(max_ctx, kLayerAdaptiveRowBytesOpus7);
+    }
+
+private:
+    EightMLayerAdaptiveBudgetReport build_layer_adaptive_budget_report(
+        uint64_t max_ctx,
+        const std::array<uint16_t, kLayerAdaptiveNumLayers>& row_table) const noexcept {
         EightMLayerAdaptiveBudgetReport r{};
         if (max_ctx == 0ULL || cfg_.num_dsa_layers <= 0 || cfg_.row_bytes == 0ULL) {
             return r;
@@ -1271,7 +1647,7 @@ public:
 
         double layer_bytes_sum = 0.0;
         for (size_t l = 0ULL; l < L; ++l) {
-            layer_bytes_sum += static_cast<double>(kLayerAdaptiveRowBytes[l % kLayerAdaptiveNumLayers]);
+            layer_bytes_sum += static_cast<double>(row_table[l % kLayerAdaptiveNumLayers]);
         }
 
         const double l1_mib =
@@ -1307,7 +1683,7 @@ public:
         r.valid                  = true;
         r.max_ctx_tokens         = static_cast<size_t>(max_ctx);
         r.num_dsa_layers         = cfg_.num_dsa_layers;
-        r.layer_row_bytes        = kLayerAdaptiveRowBytes;
+        r.layer_row_bytes        = row_table;
         r.mean_row_bytes         = layer_bytes_sum / static_cast<double>(L);
         r.pageable_ddr5_gib      = ddr5_gib;
         r.causal_prefill_index_ddr5_gib = causal_idx_gib;
@@ -1331,7 +1707,6 @@ public:
         return r;
     }
 
-private:
     // ---- Paket #7 certified Top-K pruning helpers -------------------------------
     static float ceil_f32(double exact) noexcept {
         float v = static_cast<float>(exact);
@@ -1383,11 +1758,11 @@ private:
         double s_ub    = std::numeric_limits<double>::infinity();  // certified upper bound (0 FN)
         double s_lb    = -std::numeric_limits<double>::infinity(); // certified lower bound
         double s_naive = std::numeric_limits<double>::infinity();  // naive per-head UB (parity ref)
+        CertBandLayout::ResidualVec r_band{};                      // preserved 4-band residual radii
     };
 
-    // S_ub = min(B*=4 per-head band UB, feasible-16-pattern joint UB); both are 0-FN certified
-    // upper bounds on relu_score(q, w, k_true), so their min is too (and is <= the naive UB).
-    // Residual band norms are FP8-ceiled upward, which also absorbs the fp32 k_true - k_hat rounding.
+    // S_ub = min(B*=4 per-head band UB, B*=4 Feasible Band Max-Min UB, scalar feasible Max-Min UB);
+    // preserves exact per-band 4-band radii r_b4 instead of collapsing into scalar r_bound!
     CertBounds cert_bounds(const longctx_accel::SidCacheWorkingSet::QueryVec& q,
                            const longctx_accel::SidCacheWorkingSet::WeightVec& w,
                            const CertKeyVec& k_true) const noexcept {
@@ -1433,15 +1808,19 @@ private:
         for (size_t b = 0ULL; b < CertBandLayout::kNumBands; ++b) {
             r_sq += static_cast<double>(r_b4[b]) * static_cast<double>(r_b4[b]);
         }
-        const float r_bound = ceil_f32(std::sqrt(r_sq)); // >= ||k_true - k_hat||_2
+        const float r_bound = ceil_f32(std::sqrt(r_sq)); // >= ||k_true - k_hat||_2 (for naive ref)
 
         CertBounds out{};
+        out.r_band = r_b4;
         const double ub_b4 =
             CertBandLayout::compute_certified_upper_bound(q, w, d_hat, r_b4, k_hat_norm);
+        const double ub_band_mm =
+            Pruner::signed_relu_joint_band_upper_bound_feasible<CertBandLayout::kNumBands>(
+                d_hat.data(), q_norm, w_raw, r_b4, CertBandLayout::kBandBounds, q_raw, k_hat_norm);
         const double ub_joint = Pruner::signed_relu_joint_upper_bound_feasible(
             d_hat.data(), q_norm, w_raw, r_bound, q_raw, k_hat_norm);
         out.s_naive = Pruner::signed_relu_naive_upper_bound(d_hat.data(), q_norm, w_raw, r_bound, k_hat_norm);
-        out.s_ub    = std::min(ub_b4, ub_joint);
+        out.s_ub    = std::min({ub_b4, ub_band_mm, ub_joint});
 
         double s_lb = 0.0;
         for (size_t h = 0ULL; h < H; ++h) {
@@ -1534,6 +1913,9 @@ private:
     std::array<float, eden_kv::kHeadDim>             scratch_k_eden_{};
     std::vector<double>                              scratch_cert_ub_{};
     std::vector<double>                              scratch_cert_lb_{};
+    // R13-2 Alt E2: multiplicity-weighted NoPE deduplication metadata (+ln(mult) logit bias).
+    std::vector<uint32_t>                            nope_slot_multiplicities_{};
+    std::vector<double>                              nope_slot_logit_biases_{};
 };
 
 } // namespace rt8m

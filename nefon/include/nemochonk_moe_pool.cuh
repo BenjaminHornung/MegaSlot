@@ -526,7 +526,7 @@ private:
         std::string* err = nullptr);
     bool ensure_opdiag_pinned_stage(size_t need_elems) noexcept;
 
-    static constexpr int EXL3_GPU_BATCH_MAX_M = 8;
+    static constexpr int EXL3_GPU_BATCH_MAX_M = 17;
 
     NemoChonkConfig cfg_{};
     int max_num_experts_ = 0; // stride for d_exl3_expert_table_, d_expert_to_slot_, h_slot_sync_

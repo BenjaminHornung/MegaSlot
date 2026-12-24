@@ -14,17 +14,19 @@
 //   Kernel 2  gdp_wy_stage23_fused_wmma_c16_kernel grid (H_V * 4) = 96, 256 thr (8 warps)
 //             CTA (h, s) owns d_v rows [16s, 16s+16). Warp w owns S0^T[dk 16w..16w+16][dv rows]
 //             resident as one wmma_fv8_t (8 VGPR, D layout: lane l holds S0^T[16w+2k+(l>>4)][16s+(l&15)]).
-//             Per chunk (27 __syncthreads): (1) K -> hi/lo, Q norms, gates; (3) S0^T hi/lo B-operand
-//             via 8x __shfl_xor(.,16); (5) Y = K S0^T -> (6) 8-warp chain -> (7) hi/lo;
-//             (8) U = T diag(beta) V, T Y (warps 0..2, T rows streamed from the Infinity Cache)
-//             -> Delta_dec = e^{G_end-G} (U - T Y) -> hi/lo; (9) P = Q K^T -> (10) chain ->
-//             (11) Gamma'.P -> hi/lo; (12) O_inter = Q S0^T -> chain; (13) O = e^{G_p} O_inter
-//             + (Gamma' P) Delta_dec; (14) S0^T <- e^{G_end} S0^T + K^T Delta_dec.
-//             Every GEMM is Split-FP16-3 (A_hi B_hi + A_hi B_lo + A_lo B_hi, 3x v_wmma_f32_16x16x16_f16_w32),
-//             33 static / 348 dynamic WMMAs per chunk per CTA. Zero U/W HBM round-trip
-//             (W never materialized: W S0^T = T (K_sc S0^T); Gamma'.Delta_dec = Gamma.Delta exactly).
-//             LDS: K hi/lo [48][128] (24,576 B, XOR-swizzled 32 B blocks) + Y/Delta_dec hi/lo [16][48]
-//                  (3,072 B) + Gamma'P hi/lo [16][48] (3,072 B) + O_inter chain (1,024 B) + gates (776 B)
+//             Per chunk: (1) K -> hi/lo, Q norms, gates; (3) S0^T hi/lo B-operand
+//             via 8x __shfl_xor(.,16); (5) Y = K S0^T -> (6+7) 3-step binary-tree reduction
+//             into s_y_hilo; (8) U = T diag(beta) V, T Y (warps 0..2, T rows streamed from
+//             the Infinity Cache) -> Delta_dec = e^{G_end-G} (U - T Y) -> s_y_hilo;
+//             (12) O_inter = Q S0^T -> 3-step binary-tree reduction -> warp 0 writes e^{G_p} O_inter
+//             to out_f32; (9) P = Q K^T -> (10) 3-step binary-tree reduction into warp 0;
+//             (11+13) warp 0 ONLY: Gamma'.P -> s_p_hilo (private) -> O += (Gamma' P) Delta_dec
+//             (9 WMMAs instead of 72 -> 285 total WMMAs, -18.1%); (14) S0^T <- e^{G_end} S0^T + K^T Delta_dec.
+//             Every GEMM is Split-FP16-3 (A_hi B_hi + A_hi B_lo + A_lo B_hi, 3x v_wmma_f32_16x16x16_f16_w32).
+//             Zero U/W HBM round-trip (W never materialized: W S0^T = T (K_sc S0^T);
+//             Gamma'.Delta_dec = Gamma.Delta exactly).
+//             LDS: K hi/lo [48][128] (24,576 B, XOR-swizzled 32 B blocks) + Y/Delta_dec hi/lo [3][2][16][16]
+//                  (3,072 B) + reduction / Gamma'P hi/lo union [4][256] (4,096 B) + gates (904 B)
 //                  = 32,648 B (31.9 KiB <= 32 KiB). Q and T are streamed from the Infinity Cache.
 //             gfx1100 (ROCm 7.2 hipcc, -O3, VOPD off): 193 VGPR, 72 SGPR, 0/0 spills, 0 v_dual.
 //             (True per-phase liveness peaks at ~90 VGPR; LLVM's allocator fragments the 8-VGPR WMMA
@@ -145,6 +147,85 @@ __device__ __forceinline__ int k_block(int dk0, int j) { return ((dk0 >> 4) ^ (j
 // Scheduler fence (no instruction): keeps global/LDS loads of a later phase from being hoisted above a barrier chain.
 __device__ __forceinline__ void comp_fence() { asm volatile("" ::: "memory"); }
 
+// Wait for pending LDS stores from this wave before cross-lane LDS reads within the same wave.
+__device__ __forceinline__ void wave_lds_fence() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+}
+
+// 3-step binary-tree reduction of a D-layout 16x16 tile (8 floats/lane) across 8 warps into warp 0.
+// Uses s_red[4][256] (4,096 B). When `final_dst != nullptr`, warp 1 writes the last partial into
+// `final_dst` instead of `s_red[1]` so `s_red` can be reused immediately on the next tile without
+// an extra barrier. When `final_dst == nullptr && sync_after`, adds a trailing barrier before reuse.
+__device__ __forceinline__ wmma_fv8_t reduce_tile_tree(
+    wmma_fv8_t acc, float s_red[4][kC * kC], float* final_dst,
+    bool sync_after, int warp, int l16, int hi)
+{
+    const int base = l16 * kC + hi;   // bijection (l16, hi, k) -> 0..255
+    // Step 1 (8 -> 4): warps 4..7 store into slots 0..3.
+    if (warp >= 4) {
+        float* dst = s_red[warp - 4] + base;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) dst[2 * k] = acc[k];
+    }
+    __syncthreads();
+    // Step 2 (4 -> 2): warps 0..3 add their own slot; warps 2..3 write back to slots 2..3.
+    if (warp < 4) {
+        const float* src = s_red[warp] + base;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc[k] += src[2 * k];
+        if (warp >= 2) {
+            float* dst = s_red[warp] + base;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) dst[2 * k] = acc[k];
+        }
+    }
+    __syncthreads();
+    // Step 3 (2 -> 1): warps 0..1 add slot warp+2; warp 1 writes final slot.
+    float* last_slot = (final_dst != nullptr) ? final_dst : s_red[1];
+    if (warp < 2) {
+        const float* src = s_red[warp + 2] + base;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc[k] += src[2 * k];
+        if (warp == 1) {
+            float* dst = last_slot + base;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) dst[2 * k] = acc[k];
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const float* src = last_slot + base;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc[k] += src[2 * k];
+    }
+    if (final_dst == nullptr && sync_after) {
+        __syncthreads();
+    }
+    return acc;
+}
+
+// Pack resident S0^T D-layout register tile into (hi, lo) B-operand fragments via lane^16 shuffle.
+__device__ __forceinline__ void pack_s0t_to_b(
+    const wmma_fv8_t& S0T, int hi, wmma_hv_t& b_hi, wmma_hv_t& b_lo)
+{
+    wmma_u32x8_t bh, bl;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        uint32_t ph, pl;
+        split2(S0T[m], 0.0f, ph, pl);
+        const uint32_t own    = (ph << 16) | (pl & 0xFFFFu);   // (hi_own << 16) | lo_own
+        const uint32_t other  = __shfl_xor(own, 16, 32);
+        const uint32_t even_v = hi ? other : own;
+        const uint32_t odd_v  = hi ? own   : other;
+        bh[m] = (even_v >> 16) | (odd_v & 0xFFFF0000u);        // hi_even | (hi_odd << 16)
+        bl[m] = (even_v & 0x0000FFFFu) | (odd_v << 16);        // lo_even | (lo_odd << 16)
+    }
+    b_hi = __builtin_bit_cast(wmma_hv_t, bh);
+    b_lo = __builtin_bit_cast(wmma_hv_t, bl);
+}
+
 // ============================================================================
 // Kernel 1: Stage-1 T (FP32, exact), one CTA per (chunk, head)
 // ============================================================================
@@ -224,8 +305,8 @@ void gdp_wy_stage1_T_c16_kernel(
         a_idx[r] = idx;
         a_val[r] = 0.0f;
         if (idx < kPairs) {
-            const int i = int((1.0f + sqrtf(float(1 + 8 * idx))) * 0.5f);
-            const int j = idx - i * (i - 1) / 2;
+            int i, j;
+            tri_strict_lower_idx(idx, i, j);
             const float4* ki = reinterpret_cast<const float4*>(&s_mem[i * kKS]);
             const float4* kj = reinterpret_cast<const float4*>(&s_mem[j * kKS]);
             float dot = 0.0f;
@@ -248,8 +329,8 @@ void gdp_wy_stage1_T_c16_kernel(
     for (int r = 0; r < kPerThread; ++r) {
         const int idx = a_idx[r];
         if (idx < kPairs) {
-            const int i = int((1.0f + sqrtf(float(1 + 8 * idx))) * 0.5f);
-            const int j = idx - i * (i - 1) / 2;
+            int i, j;
+            tri_strict_lower_idx(idx, i, j);
             s_T[i * kN + j] = a_val[r];
         }
     }
@@ -269,7 +350,8 @@ void gdp_wy_stage1_T_c16_kernel(
     }
     __syncthreads();
 
-    // Phase 5: M = D A_off over 3x3 token blocks (t > s); adjacent blocks (s = t-1) are written as -M (= level-1 merge).
+    // Phase 5: M = D A_off over 3x3 token blocks (t > s); level-1 pairs (t odd, s = t-1) are written as -M (= width-2 merge).
+    //   Even-t adjacent blocks (e.g. (2,1), (4,3), (8,7)) belong to width-4/8/16 merges and MUST stay +M!
     //   block b = t(t-1)/2 + s, entry e = 9 b + 3 r + c ;  120 blocks x 9 = 1,080 entries.
     {
         constexpr int kBlocks = kC * (kC - 1) / 2;                       // 120
@@ -281,15 +363,15 @@ void gdp_wy_stage1_T_c16_kernel(
             m_val[r] = 0.0f;
             if (e < kEntries) {
                 const int b  = e / 9;
-                const int t  = int((1.0f + sqrtf(float(1 + 8 * b))) * 0.5f);
-                const int s  = b - t * (t - 1) / 2;
+                int t, s;
+                tri_strict_lower_idx(b, t, s);
                 const int rr = (e % 9) / 3;
                 const int cc = e % 3;
                 const float* d = s_D[t];
-                const float* arow = s_T + size_t(t * kRV + rr) * kN + size_t(s * kRV + cc);
+                const float* arow = s_T + size_t(t * kRV) * kN + size_t(s * kRV + cc);
                 float acc = 0.0f;
                 for (int m = 0; m < kRV; ++m) acc = fmaf(d[rr * 3 + m], arow[m * kN], acc);
-                m_val[r] = (s == t - 1) ? -acc : acc;
+                m_val[r] = (s == t - 1 && (t & 1) != 0) ? -acc : acc;
             }
         }
         __syncthreads();
@@ -297,18 +379,24 @@ void gdp_wy_stage1_T_c16_kernel(
             const int e = tid + r * kBlockThreads;
             if (e < kEntries) {
                 const int b  = e / 9;
-                const int t  = int((1.0f + sqrtf(float(1 + 8 * b))) * 0.5f);
-                const int s  = b - t * (t - 1) / 2;
+                int t, s;
+                tri_strict_lower_idx(b, t, s);
                 const int rr = (e % 9) / 3;
                 const int cc = e % 3;
                 s_T[size_t(t * kRV + rr) * kN + size_t(s * kRV + cc)] = m_val[r];
             }
         }
+        if (tid < kC) {
+            const int b = tid * kRV;
+            s_T[(b + 1) * kN + b]     = 0.0f;
+            s_T[(b + 2) * kN + b]     = 0.0f;
+            s_T[(b + 2) * kN + b + 1] = 0.0f;
+        }
         __syncthreads();
     }
 
     // Phase 6: 2x2 block Schur merges over token ranges [p, q), q - p = 4, 8, 16.
-    //   P[i][j] = sum_{m in [3p,3mid)} M[i][m] U[m][j]   (scratch: s_T[i - 3mid][24 + j - 3p], the unused upper-right block)
+    //   P[i][j] = sum_{m in [3p,3mid)} M[i][m] U[m][j]   (scratch: s_T[3p + r][3mid + c], disjoint strictly-upper blocks per merge)
     //   U[i][j] = -sum_{m in [3mid,3q)} U[i][m] P[m][j] (overwrites M_RL)
     for (int width = 4; width <= kC; width <<= 1) {
         const int n_merge = kC / width;
@@ -326,7 +414,7 @@ void gdp_wy_stage1_T_c16_kernel(
             const int j    = 3 * p + c;
             float acc = 0.0f;
             for (int m = 3 * p; m < 3 * mid; ++m) acc = fmaf(s_T[size_t(i) * kN + size_t(m)], s_T[size_t(m) * kN + size_t(j)], acc);
-            s_T[size_t(r) * kN + size_t(24 + c)] = acc;
+            s_T[size_t(3 * p + r) * kN + size_t(3 * mid + c)] = acc;
         }
         __syncthreads();
         for (int e = tid; e < total; e += kBlockThreads) {
@@ -340,11 +428,24 @@ void gdp_wy_stage1_T_c16_kernel(
             const int j    = 3 * p + c;
             float acc = 0.0f;
             for (int m = 3 * mid; m < 3 * (p + width); ++m) {
-                acc = fmaf(s_T[size_t(i) * kN + size_t(m)], s_T[size_t(m - 3 * mid) * kN + size_t(24 + c)], acc);
+                acc = fmaf(s_T[size_t(i) * kN + size_t(m)], s_T[size_t(3 * p + (m - 3 * mid)) * kN + size_t(3 * mid + c)], acc);
             }
             s_T[size_t(i) * kN + size_t(j)] = -acc;
         }
         __syncthreads();
+        if (width < kC) {
+            // Clear strictly-upper scratch before the next Schur level reads U_L / U_R.
+            for (int e = tid; e < total; e += kBlockThreads) {
+                const int mg  = e / (rows * cols);
+                const int rc  = e - mg * rows * cols;
+                const int r   = rc / cols;
+                const int c   = rc - r * cols;
+                const int p   = mg * width;
+                const int mid = p + width / 2;
+                s_T[size_t(3 * p + r) * kN + size_t(3 * mid + c)] = 0.0f;
+            }
+            __syncthreads();
+        }
     }
 
     // Phase 7: T = U D (block-diagonal D on the right); diagonal blocks become D_t.
@@ -358,8 +459,8 @@ void gdp_wy_stage1_T_c16_kernel(
             t_val[r] = 0.0f;
             if (e < kEntries) {
                 const int b  = e / 9;
-                const int t  = int((1.0f + sqrtf(float(1 + 8 * b))) * 0.5f);   // b = t(t+1)/2 + s  (s <= t)
-                const int s  = b - t * (t + 1) / 2;
+                int t, s;
+                tri_lower_idx(b, t, s);   // b = t(t+1)/2 + s  (0 <= s <= t)
                 const int rr = (e % 9) / 3;
                 const int cc = e % 3;
                 const float* urow = s_T + size_t(t * kRV + rr) * kN + size_t(s * kRV);
@@ -374,8 +475,8 @@ void gdp_wy_stage1_T_c16_kernel(
             const int e = tid + r * kBlockThreads;
             if (e < kEntries) {
                 const int b  = e / 9;
-                const int t  = int((1.0f + sqrtf(float(1 + 8 * b))) * 0.5f);
-                const int s  = b - t * (t + 1) / 2;
+                int t, s;
+                tri_lower_idx(b, t, s);
                 const int rr = (e % 9) / 3;
                 const int cc = e % 3;
                 s_T[size_t(t * kRV + rr) * kN + size_t(s * kRV + cc)] = t_val[r];
@@ -384,11 +485,18 @@ void gdp_wy_stage1_T_c16_kernel(
         __syncthreads();
     }
 
-    // Phase 8: write the dense FP32 48x48 T (upper triangle is zero) to the slot (chunk, head).
+    // Phase 8: write the dense FP32 48x48 T (masking strictly-upper Phase-6 scratch to 0) to slot (chunk, head).
     {
         float* dst = T_scratch + (size_t(c_idx) * size_t(H_V) + size_t(h)) * (size_t(kN) * kN);
         for (int i = tid; i < (kN * kN) / 4; i += kBlockThreads) {
-            reinterpret_cast<float4*>(dst)[i] = reinterpret_cast<const float4*>(s_T)[i];
+            float4 v = reinterpret_cast<const float4*>(s_T)[i];
+            const int row = (4 * i) / kN;
+            const int col = (4 * i) - row * kN;
+            if (col + 0 > row) v.x = 0.0f;
+            if (col + 1 > row) v.y = 0.0f;
+            if (col + 2 > row) v.z = 0.0f;
+            if (col + 3 > row) v.w = 0.0f;
+            reinterpret_cast<float4*>(dst)[i] = v;
         }
     }
 }
@@ -450,36 +558,24 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
     const int l16  = lane & 15;
     const int hi   = lane >> 4;        // D-layout row parity; lanes 16..31 mirror lanes 0..15 for operands
 
-    __shared__ alignas(16) _Float16 s_k_hi[kN][kDK];    // 12,288 B  K = hi + lo, XOR-swizzled 32 B blocks
-    __shared__ alignas(16) _Float16 s_k_lo[kN][kDK];    // 12,288 B
-    __shared__ alignas(16) _Float16 s_y_hi[kDVRows][kN];  // 1,536 B  Y (then Delta_dec)^T, [dv][j]
-    __shared__ alignas(16) _Float16 s_y_lo[kDVRows][kN];  // 1,536 B
-    __shared__ alignas(16) _Float16 s_p_hi[kC][kN];       // 1,536 B  Gamma' . (Q K^T), [t][j]
-    __shared__ alignas(16) _Float16 s_p_lo[kC][kN];       // 1,536 B
-    __shared__ float s_oint[kDVRows][kC];                 //  1,024 B  O_inter^T chain, [dv][t]
-    __shared__ float s_G[kN], s_b[kN], s_bg[kN], s_c[kN]; //    768 B
-    __shared__ float s_egp[kC];                           //     64 B
-    __shared__ float s_qinv[kC];                          //     64 B
-    __shared__ float s_gend, s_ge;                        //      8 B  (total 32,580 B = 31.8 KiB <= 32 KiB)
-    float* s_yf   = reinterpret_cast<float*>(&s_y_hi[0][0]);   // [16][48] FP32 Y chain (aliases s_y_hi + s_y_lo)
-    float* s_pf   = reinterpret_cast<float*>(&s_p_hi[0][0]);   // [16][48] FP32 P chain (aliases s_p_hi + s_p_lo)
-    float* s_ointf = &s_oint[0][0];
+    __shared__ alignas(16) _Float16 s_k_hi[kN][kDK];          // 12,288 B  K = hi + lo, XOR-swizzled 32 B blocks
+    __shared__ alignas(16) _Float16 s_k_lo[kN][kDK];          // 12,288 B
+    __shared__ alignas(16) _Float16 s_y_hilo[3][2][kC][kC];   //  3,072 B  Y / Delta_dec^T: [jt][0=hi,1=lo][dv][j]
+    __shared__ alignas(16) float    s_red[4][kC * kC];        //  4,096 B  binary-tree scratch (s_red[0..2] aliases s_p_hilo)
+    __shared__ float s_G[kN], s_b[kN], s_bg[kN], s_c[kN];     //    768 B
+    __shared__ float s_egp[kC];                               //     64 B
+    __shared__ float s_qinv[kC];                              //     64 B
+    __shared__ float s_gend, s_ge;                            //      8 B  (total 32,648 B = 31.88 KiB <= 32 KiB)
 
     const _Float16* k_hi = reinterpret_cast<const _Float16*>(&s_k_hi[0][0]);
     const _Float16* k_lo = reinterpret_cast<const _Float16*>(&s_k_lo[0][0]);
-    const _Float16* y_hi = reinterpret_cast<const _Float16*>(&s_y_hi[0][0]);
-    const _Float16* y_lo = reinterpret_cast<const _Float16*>(&s_y_lo[0][0]);
-    const _Float16* p_hi = reinterpret_cast<const _Float16*>(&s_p_hi[0][0]);
-    const _Float16* p_lo = reinterpret_cast<const _Float16*>(&s_p_lo[0][0]);
-    _Float16* y_hi_w = reinterpret_cast<_Float16*>(&s_y_hi[0][0]);
-    _Float16* y_lo_w = reinterpret_cast<_Float16*>(&s_y_lo[0][0]);
-    _Float16* p_hi_w = reinterpret_cast<_Float16*>(&s_p_hi[0][0]);
-    _Float16* p_lo_w = reinterpret_cast<_Float16*>(&s_p_lo[0][0]);
+    _Float16* p_hilo = reinterpret_cast<_Float16*>(&s_red[0][0]);   // [3][2][16][16] = 3,072 B inside s_red[0..2]
 
     // Resident S0^T tile: lane l holds S0^T[dk = 16w + 2k + hi][dv = dv0 + l16] (D layout, col = d_v).
+    // state_f32 layout is [H_V][DV][DK], so dk advances by +2*k (NOT +2*k*kDK!).
     float* st = state_f32 + (size_t(h) * kDV + size_t(dv0) + size_t(l16)) * kDK + size_t(16 * warp + hi);
     wmma_fv8_t S0T;
-    for (int k = 0; k < 8; ++k) S0T[k] = st[size_t(2 * k) * kDK];
+    for (int k = 0; k < 8; ++k) S0T[k] = st[2 * k];
 
     for (int c_idx = 0; c_idx < num_chunks; ++c_idx) {
         const int m0    = c_idx * kC;
@@ -537,23 +633,9 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
         if (tid < kC) s_egp[tid] = __expf(s_G[tid * kRV + kRV - 1]);
         if (tid == 0) s_ge = __expf(s_gend);
 
-        // (3) S0^T hi/lo B-operand for d_k contractions: lane dv = l16 needs S0^T[dk 16w .. +16][dv] along d_k.
-        //     Resident lane (dv, parity) holds even/odd d_k rows; the other parity is lane ^ 16.
+        // (3) S0^T hi/lo B-operand for d_k contractions.
         wmma_hv_t s0_hi, s0_lo;
-        {
-            wmma_u32x8_t bh, bl;
-#pragma unroll
-            for (int m = 0; m < 8; ++m) {
-                uint32_t ph, pl;
-                split2(S0T[m], 0.0f, ph, pl);
-                const uint32_t own   = (ph & 0xFFFF0000u) | (pl & 0xFFFFu);          // (hi_even << 16) | lo_even
-                const uint32_t other = __shfl_xor(own, 16, 32);                       // (hi_odd << 16) | lo_odd
-                bh[m] = (own >> 16) | (other & 0xFFFF0000u);
-                bl[m] = (own << 16) | (other & 0x0000FFFFu);
-            }
-            s0_hi = __builtin_bit_cast(wmma_hv_t, bh);
-            s0_lo = __builtin_bit_cast(wmma_hv_t, bl);
-        }
+        pack_s0t_to_b(S0T, hi, s0_hi, s0_lo);
         __syncthreads();   // s_bg, s_c, s_egp, s_ge ready
 
         // (5) Y = K S0^T (rows scaled by beta e^G afterwards), contracted over this warp's d_k tile.
@@ -561,7 +643,7 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
 #pragma unroll
         for (int jt = 0; jt < 3; ++jt) {
             for (int k = 0; k < 8; ++k) acc_y[jt][k] = 0.0f;
-            comp_fence();   // keep this iteration's K fragments from being batched with the other iterations'
+            comp_fence();
             const int j = 16 * jt + l16;
             const int off = j * kDK + k_block(16 * warp, j);
             const wmma_hv_t ah = ld_hv(k_hi + off);
@@ -572,29 +654,30 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
             for (int k = 0; k < 8; ++k) acc_y[jt][k] *= s_bg[16 * jt + 2 * k + hi];
         }
 
-        // (6) 8-warp FP32 chain: s_yf[dv][j] += Y[j][dv]  (Y^T layout, lane dv = l16, row j = 2k + hi).
-        for (int e = tid; e < kDVRows * kN; e += kBlockThreads) s_yf[e] = 0.0f;
-        __syncthreads();
-        for (int w = 0; w < 8; ++w) {
-            if (warp == w) {
-                for (int jt = 0; jt < 3; ++jt) {
-                    for (int k = 0; k < 8; ++k) s_yf[l16 * kN + 16 * jt + 2 * k + hi] += acc_y[jt][k];
+        // (6+7) 3-step binary-tree reduction per jt tile using s_red[4][256] + s_y_hilo[jt] as final slot
+        //       (zero pre-zero barrier, zero WAR race, zero alias). Warp 0 writes Y^T hi/lo directly.
+#pragma unroll 1
+        for (int jt = 0; jt < 3; ++jt) {
+            float* y_tmp = reinterpret_cast<float*>(&s_y_hilo[jt][0][0][0]);
+            const wmma_fv8_t ysum = reduce_tile_tree(acc_y[jt], s_red, y_tmp, false, warp, l16, hi);
+            if (warp == 0) {
+                wave_lds_fence();   // ensure warp 0 finished reading y_tmp before overwriting with hi/lo
+                _Float16* yh_dst = &s_y_hilo[jt][0][0][0];
+                _Float16* yl_dst = &s_y_hilo[jt][1][0][0];
+                for (int k = 0; k < 8; ++k) {
+                    const float y = ysum[k];
+                    const uint16_t yh = f16_bits(y);
+                    const uint16_t yl = f16_bits(y - f16_val(yh));
+                    const int e = l16 * kC + 2 * k + hi;
+                    yh_dst[e] = __builtin_bit_cast(_Float16, yh);
+                    yl_dst[e] = __builtin_bit_cast(_Float16, yl);
                 }
             }
-            __syncthreads();
         }
+        __syncthreads();   // s_y_hilo[0..2] ready as Y^T hi/lo
 
-        // (7) Y^T -> hi/lo in place.
-        for (int e = tid; e < kDVRows * kN; e += kBlockThreads) {
-            const float y = s_yf[e];
-            const float yh = f16_val(f16_bits(y));
-            y_hi_w[e] = __builtin_bit_cast(_Float16, f16_bits(y));
-            y_lo_w[e] = __builtin_bit_cast(_Float16, f16_bits(y - yh));
-        }
-        __syncthreads();
-
-        // (8) U = T diag(beta) V and T Y (warps 0..2 = T row tile i; T rows streamed from the Infinity Cache, two passes so
-        //     only two operand fragments are live at a time); Delta_dec[i][dv] = e^{G_end - G_i} (U - T Y)[i][dv].
+        // (8) U = T diag(beta) V and T Y (warps 0..2 = T row tile i; T rows streamed from the Infinity Cache);
+        //     Delta_dec[i][dv] = e^{G_end - G_i} (U - T Y)[i][dv].
         wmma_fv8_t ddec;
         if (warp < 3) {
             const int w = warp;
@@ -608,7 +691,7 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
                 wmma_u32x8_t th, tl, vh, vl;
                 for (int i = 0; i < 4; ++i) load4_split(Trow + 16 * jt + 4 * i, 1.0f, i, th, tl);
 #pragma unroll
-                for (int m = 0; m < 8; ++m) {           // V[j][dv] * beta_j for j = 16jt + 2m, +1 (lane dv = l16; 64 B lines)
+                for (int m = 0; m < 8; ++m) {
                     const int j0 = 16 * jt + 2 * m, j1 = j0 + 1;
                     float x0 = 0.0f, x1 = 0.0f;
                     if (j1 < n_cur) {
@@ -630,28 +713,48 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
                 comp_fence();
                 wmma_u32x8_t th, tl;
                 for (int i = 0; i < 4; ++i) load4_split(Trow + 16 * jt + 4 * i, 1.0f, i, th, tl);
-                const wmma_hv_t yh = ld_hv(y_hi + l16 * kN + 16 * jt);
-                const wmma_hv_t yl = ld_hv(y_lo + l16 * kN + 16 * jt);
+                const wmma_hv_t yh = ld_hv(&s_y_hilo[jt][0][l16][0]);
+                const wmma_hv_t yl = ld_hv(&s_y_hilo[jt][1][l16][0]);
                 acc_ty = wmma_split3(__builtin_bit_cast(wmma_hv_t, th), __builtin_bit_cast(wmma_hv_t, tl), yh, yl, acc_ty);
             }
             for (int k = 0; k < 8; ++k) ddec[k] = (acc_u[k] - acc_ty[k]) * s_c[16 * w + 2 * k + hi];
         }
-        __syncthreads();   // every warp is done reading s_y as Y
+        __syncthreads();   // every warp is done reading s_y_hilo as Y
         if (warp < 3) {
             const int w = warp;
+            _Float16* yh_dst = &s_y_hilo[w][0][0][0];
+            _Float16* yl_dst = &s_y_hilo[w][1][0][0];
             for (int k = 0; k < 8; ++k) {
-                const int e = l16 * kN + 16 * w + 2 * k + hi;
-                const float yh = f16_val(f16_bits(ddec[k]));
-                y_hi_w[e] = __builtin_bit_cast(_Float16, f16_bits(ddec[k]));
-                y_lo_w[e] = __builtin_bit_cast(_Float16, f16_bits(ddec[k] - yh));
+                const uint16_t yh = f16_bits(ddec[k]);
+                const uint16_t yl = f16_bits(ddec[k] - f16_val(yh));
+                const int e = l16 * kC + 2 * k + hi;
+                yh_dst[e] = __builtin_bit_cast(_Float16, yh);
+                yl_dst[e] = __builtin_bit_cast(_Float16, yl);
             }
         }
-        __syncthreads();
+        __syncthreads();   // s_y_hilo[0..2] ready as Delta_dec^T hi/lo
 
-        // (9) P = Q K^T (contracted over this warp's d_k tile): lane j = l16 reads K[j][16w .. +16]. Q is loaded once per chunk here.
+        // (12) O_inter = Q S0^T (moved before Step 9 so all 4,096 B of s_red are free for a 3-barrier binary tree!).
+        //      Q is loaded once per chunk here and reused directly in Step 9.
         comp_fence();
         wmma_hv_t q_hi, q_lo;
         load_q_row16(qkv, qkv_dim, q_off, m0, L, 16 * warp, l16, s_qinv[l16], q_hi, q_lo);
+        wmma_hv_t s0h, s0l;
+        pack_s0t_to_b(S0T, hi, s0h, s0l);
+        wmma_fv8_t acc_oi;
+        for (int k = 0; k < 8; ++k) acc_oi[k] = 0.0f;
+        acc_oi = wmma_split3(q_hi, q_lo, s0h, s0l, acc_oi);
+        acc_oi = reduce_tile_tree(acc_oi, s_red, nullptr, false, warp, l16, hi);
+        if (warp == 0) {
+            float* out = out_f32 + (size_t(m0) * size_t(H_V) + size_t(h)) * kDV + size_t(dv0 + l16);
+            for (int k = 0; k < 8; ++k) {
+                const int t = 2 * k + hi;
+                if (t < L) out[size_t(t) * size_t(H_V) * kDV] = s_egp[t] * acc_oi[k];
+            }
+        }
+
+        // (9) P = Q K^T (overlapped with warp 0's out_f32 write; does not touch s_red).
+        comp_fence();
         wmma_fv8_t acc_p[3];
 #pragma unroll
         for (int jt = 0; jt < 3; ++jt) {
@@ -663,89 +766,63 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
             const wmma_hv_t kl = ld_hv(k_lo + off);
             acc_p[jt] = wmma_split3(q_hi, q_lo, kh, kl, acc_p[jt]);
         }
+        __syncthreads();   // ensure warp 0 finished reading s_red[1] from Step (12) before Step (10)
 
-        // (10) 8-warp FP32 chain into s_pf[t][j] (D layout: lane j = l16, row t = 2k + hi).
-        for (int e = tid; e < kC * kN; e += kBlockThreads) s_pf[e] = 0.0f;
-        __syncthreads();
-        for (int w = 0; w < 8; ++w) {
-            if (warp == w) {
-                for (int jt = 0; jt < 3; ++jt) {
-                    for (int k = 0; k < 8; ++k) s_pf[(2 * k + hi) * kN + 16 * jt + l16] += acc_p[jt][k];
-                }
-            }
-            __syncthreads();
-        }
-
-        // (11) Gamma' . P -> hi/lo:  Gamma'[t][j] = e^{G_{3t+2} - G_end} 1[j <= 3t+2]   (exact: Gamma' Delta_dec = Gamma Delta).
-        for (int e = tid; e < kC * kN; e += kBlockThreads) {
-            const int t = e / kN;
-            const int j = e - t * kN;
-            const float p = (j <= t * kRV + kRV - 1) ? s_pf[e] * __expf(s_G[t * kRV + kRV - 1] - s_gend) : 0.0f;
-            const float ph = f16_val(f16_bits(p));
-            p_hi_w[e] = __builtin_bit_cast(_Float16, f16_bits(p));
-            p_lo_w[e] = __builtin_bit_cast(_Float16, f16_bits(p - ph));
-        }
-        __syncthreads();
-
-        // (12) O_inter = Q S0^T (contracted over this warp's d_k tile) -> 8-warp FP32 chain into s_oint[dv][t].
-        //      S0^T is unchanged since (3); the hi/lo fragment is rebuilt here so it need not stay live across the Y / Delta chains.
-        comp_fence();
-        wmma_hv_t s0h, s0l;
-        {
-            wmma_u32x8_t bh, bl;
-#pragma unroll
-            for (int m = 0; m < 8; ++m) {
-                uint32_t ph, pl;
-                split2(S0T[m], 0.0f, ph, pl);
-                const uint32_t own   = (ph & 0xFFFF0000u) | (pl & 0xFFFFu);
-                const uint32_t other = __shfl_xor(own, 16, 32);
-                bh[m] = (own >> 16) | (other & 0xFFFF0000u);
-                bl[m] = (own << 16) | (other & 0x0000FFFFu);
-            }
-            s0h = __builtin_bit_cast(wmma_hv_t, bh);
-            s0l = __builtin_bit_cast(wmma_hv_t, bl);
-        }
-        wmma_fv8_t acc_oi;
-        for (int k = 0; k < 8; ++k) acc_oi[k] = 0.0f;
-        acc_oi = wmma_split3(q_hi, q_lo, s0h, s0l, acc_oi);
-        for (int e = tid; e < kDVRows * kC; e += kBlockThreads) s_ointf[e] = 0.0f;
-        __syncthreads();
-        for (int w = 0; w < 8; ++w) {
-            if (warp == w) {
-                for (int k = 0; k < 8; ++k) s_oint[l16][2 * k + hi] += acc_oi[k];
-            }
-            __syncthreads();
-        }
-
-        // (13) O_intra = (Gamma' P) Delta_dec over j; O = e^{G_{3t+2}} O_inter + O_intra (warp 0 stores this CTA's 16 d_v rows).
-        comp_fence();
-        wmma_fv8_t acc_o;
-        for (int k = 0; k < 8; ++k) acc_o[k] = 0.0f;
+        // (10) 3-step binary-tree reduction of P[t][j] per jt tile into warp 0 registers (zero alias!).
 #pragma unroll 1
         for (int jt = 0; jt < 3; ++jt) {
-            const wmma_hv_t ph = ld_hv(p_hi + l16 * kN + 16 * jt);
-            const wmma_hv_t pl = ld_hv(p_lo + l16 * kN + 16 * jt);
-            const wmma_hv_t dh = ld_hv(y_hi + l16 * kN + 16 * jt);
-            const wmma_hv_t dl = ld_hv(y_lo + l16 * kN + 16 * jt);
-            acc_o = wmma_split3(ph, pl, dh, dl, acc_o);
+            acc_p[jt] = reduce_tile_tree(acc_p[jt], s_red, nullptr, jt < 2, warp, l16, hi);
         }
+
+        // (11+13) R12-4: WARP 0 ONLY computes Gamma' . P -> s_p_hilo (private, no barrier needed)
+        //         and O_intra = (Gamma' P) Delta_dec (9 WMMAs instead of 72 -> 285 total, -18.1%).
+        //         Warps 1..7 do not touch s_red / p_hilo until Step (12) of the next chunk.
         if (warp == 0) {
+            for (int jt = 0; jt < 3; ++jt) {
+                _Float16* ph_dst = p_hilo + jt * (2 * kC * kC);
+                _Float16* pl_dst = ph_dst + (kC * kC);
+                const int j = 16 * jt + l16;
+                for (int k = 0; k < 8; ++k) {
+                    const int t = 2 * k + hi;
+                    const float p = (j <= t * kRV + kRV - 1)
+                        ? acc_p[jt][k] * __expf(s_G[t * kRV + kRV - 1] - s_gend)
+                        : 0.0f;
+                    const uint16_t ph = f16_bits(p);
+                    const uint16_t pl = f16_bits(p - f16_val(ph));
+                    ph_dst[t * kC + l16] = __builtin_bit_cast(_Float16, ph);
+                    pl_dst[t * kC + l16] = __builtin_bit_cast(_Float16, pl);
+                }
+            }
+            wave_lds_fence();   // cross-lane visibility inside warp 0 before ld_hv reads transposed rows
+            wmma_fv8_t acc_o;
+            for (int k = 0; k < 8; ++k) acc_o[k] = 0.0f;
+#pragma unroll 1
+            for (int jt = 0; jt < 3; ++jt) {
+                const _Float16* ph_src = p_hilo + jt * (2 * kC * kC);
+                const _Float16* pl_src = ph_src + (kC * kC);
+                const wmma_hv_t ph = ld_hv(ph_src + l16 * kC);
+                const wmma_hv_t pl = ld_hv(pl_src + l16 * kC);
+                const wmma_hv_t dh = ld_hv(&s_y_hilo[jt][0][l16][0]);
+                const wmma_hv_t dl = ld_hv(&s_y_hilo[jt][1][l16][0]);
+                acc_o = wmma_split3(ph, pl, dh, dl, acc_o);
+            }
             float* out = out_f32 + (size_t(m0) * size_t(H_V) + size_t(h)) * kDV + size_t(dv0 + l16);
             for (int k = 0; k < 8; ++k) {
                 const int t = 2 * k + hi;
-                if (t < L) out[size_t(t) * size_t(H_V) * kDV] = s_egp[t] * s_oint[l16][t] + acc_o[k];
+                if (t < L) out[size_t(t) * size_t(H_V) * kDV] += acc_o[k];
             }
         }
 
-        // (14) S0^T <- e^{G_end} S0^T + K^T Delta_dec: A = K^T (lane dk gathers K[j][dk] along j), B = Delta_dec^T (lane dv along j).
+        // (14) S0^T <- e^{G_end} S0^T + K^T Delta_dec: A = K^T (lane dk along j), B = Delta_dec^T (lane dv along j).
+        //      Produces D[dk = 16w + 2k + hi][dv = dv0 + l16], matching resident S0T layout!
         comp_fence();
         for (int k = 0; k < 8; ++k) S0T[k] *= s_ge;
 #pragma unroll 1
         for (int jt = 0; jt < 3; ++jt) {
             wmma_u32x8_t kh, kl;
             const int jb = 16 * jt;
-            const wmma_hv_t ah = ld_hv(y_hi + l16 * kN + jb);
-            const wmma_hv_t al = ld_hv(y_lo + l16 * kN + jb);
+            const wmma_hv_t bh = ld_hv(&s_y_hilo[jt][0][l16][0]);
+            const wmma_hv_t bl = ld_hv(&s_y_hilo[jt][1][l16][0]);
 #pragma unroll
             for (int m = 0; m < 8; ++m) {
                 const int j0 = jb + 2 * m, j1 = j0 + 1;
@@ -756,12 +833,12 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
                 kh[m] = uint32_t(*kh0) | (uint32_t(*kh1) << 16);
                 kl[m] = uint32_t(*kl0) | (uint32_t(*kl1) << 16);
             }
-            S0T = wmma_split3(ah, al, __builtin_bit_cast(wmma_hv_t, kh), __builtin_bit_cast(wmma_hv_t, kl), S0T);
+            S0T = wmma_split3(__builtin_bit_cast(wmma_hv_t, kh), __builtin_bit_cast(wmma_hv_t, kl), bh, bl, S0T);
         }
-        __syncthreads();   // s_k / s_y / s_p / gates are overwritten by the next chunk
+        __syncthreads();   // s_k / s_y_hilo / s_red / gates are overwritten by the next chunk
     }
 
-    for (int k = 0; k < 8; ++k) st[size_t(2 * k) * kDK] = S0T[k];
+    for (int k = 0; k < 8; ++k) st[2 * k] = S0T[k];
 }
 
 }  // namespace

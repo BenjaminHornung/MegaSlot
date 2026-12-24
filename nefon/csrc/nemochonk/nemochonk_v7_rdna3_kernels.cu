@@ -79,8 +79,21 @@ __device__ __forceinline__ float4 nt_load_f4(const float4* ptr) noexcept {
                        __builtin_bit_cast(float, w3));
 }
 
+__device__ __forceinline__ uint2 nt_load_u2(const uint2* ptr) noexcept {
+    // Two explicit scalar uint32_t __builtin_nontemporal_load calls (ROCm 10.3
+    // workaround matching nt_load_f4; avoids vector __builtin_nontemporal_load bug).
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(ptr);
+    const uint32_t w0 = __builtin_nontemporal_load(p + 0);
+    const uint32_t w1 = __builtin_nontemporal_load(p + 1);
+    return make_uint2(w0, w1);
+}
+
 __device__ __forceinline__ float f16_bits_to_f32_dev(uint16_t bits) noexcept {
     return __half2float(__ushort_as_half(bits));
+}
+
+__device__ __forceinline__ float bf16_bits_to_f32_dev(uint16_t bits) noexcept {
+    return __builtin_bit_cast(float, static_cast<uint32_t>(bits) << 16);
 }
 
 // ----------------------------------------------------------------------------
@@ -528,6 +541,250 @@ lm_head_tiered_654_1dispatch_kernel(
 }
 
 // ============================================================================
+// Kernel 3B: lm_head_tiered_654_batched_kernel (M = 1..17, 1 weight read!)
+//   Grid:  (1152, 1, 1)  -> 1,152 WGs x 128 rows = 147,456 vocab
+//   Block: (128, 1, 1)   -> 4 Wave32s/WG, 32 rows/wave
+//
+//   Per-ring tiled LDS:
+//     h_lds[17][256]                 = 8,704 B
+//     ring_lds[4 * (48 + 1)]         =   784 B
+//     Total LDS                      = 9,488 B (fits easily in 64 KiB!)
+//
+//   All M in [1..17] rows share ONE DLC=1 read of the 271.125 MiB 6/5/4 lm_head!
+//   Compile-time unrolled acc[17] avoids scratch spills on AMDGPU.
+// ============================================================================
+__device__ __forceinline__ void lm_head_654_batched_accum_ring(
+    const uint32_t s[8],
+    const uint16_t h_lds[kLmHeadMaxBatchM][kLmHeadWeightsPerRing],
+    uint32_t col8,
+    uint32_t uM,
+    float acc[kLmHeadMaxBatchM]) noexcept
+{
+    float w[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        w[k] = decode_mul1_f32(s[k]);
+    }
+    #pragma unroll
+    for (uint32_t m = 0u; m < kLmHeadMaxBatchM; ++m) {
+        if (m < uM) {
+            const uint16_t* hr = &h_lds[m][col8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                acc[m] = __fmaf_rn(w[k], f16_bits_to_f32_dev(hr[k]), acc[m]);
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128)
+lm_head_tiered_654_batched_kernel(
+    const uint16_t* __restrict__ h_in_f16, // [M, h_stride_elems] hidden states (FP16 bits)
+    const uint32_t* __restrict__ w6_buf,   // Tier-6 slab: [g6_end_wg * 128, 12 * 48] u32
+    const uint32_t* __restrict__ w5_buf,   // Tier-5 slab: [(g5_end_wg - g6_end_wg) * 128, 12 * 40] u32
+    const uint32_t* __restrict__ w4_buf,   // Tier-4 slab: [(1152 - g5_end_wg) * 128, 12 * 32] u32
+    const float* __restrict__ row_sc,      // [147456] per-vocab-row scale (sorted order)
+    const uint32_t* __restrict__ inv_perm, // [147456] sorted_row -> original_vocab_id
+    float* __restrict__ logits,            // [M, logits_stride_elems] output logits (original order)
+    uint32_t g6_end_wg,
+    uint32_t g5_end_wg,
+    uint32_t uM,
+    uint32_t h_stride_elems,
+    uint32_t logits_stride_elems)
+{
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wg_id = blockIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t col8 = lane * 8u;
+    const size_t h_stride = static_cast<size_t>(h_stride_elems);
+    const size_t l_stride = static_cast<size_t>(logits_stride_elems);
+
+    __shared__ uint16_t h_lds[kLmHeadMaxBatchM][kLmHeadWeightsPerRing];       // 8,704 B
+    __shared__ uint32_t ring_lds[kLmHeadWavesPerWg * (kTier6WordsPerRing + 1u)]; // 784 B
+    // Total LDS = 9,488 B
+
+    uint32_t* my_ring = ring_lds + wave * (kTier6WordsPerRing + 1u);
+    const uint32_t row_base = wg_id * kLmHeadRowsPerWg + wave * kLmHeadRowsPerWave;
+
+    auto stage_ring = [&](uint32_t r) {
+        const uint32_t h_off = r * kLmHeadWeightsPerRing;
+        for (uint32_t m = 0u; m < uM; ++m) {
+            const uint16_t* hm = h_in_f16 + static_cast<size_t>(m) * h_stride + h_off;
+            h_lds[m][tid] = hm[tid];
+            h_lds[m][tid + 128u] = hm[tid + 128u];
+        }
+        __syncthreads();
+    };
+
+    auto store_row = [&](uint32_t srow, const float acc[kLmHeadMaxBatchM]) {
+        uint32_t orig_id = 0u;
+        float sc = 0.0f;
+        if (lane == 0u) {
+            orig_id = nt_load_u32(inv_perm + srow);
+            sc = nt_load_f32(row_sc + srow);
+        }
+        #pragma unroll
+        for (uint32_t m = 0u; m < kLmHeadMaxBatchM; ++m) {
+            if (m < uM) {
+                const float s_m = wave32_sum_reduce(acc[m]);
+                if (lane == 0u) {
+                    logits[static_cast<size_t>(m) * l_stride + orig_id] = s_m * sc;
+                }
+            }
+        }
+    };
+
+    if (wg_id < g6_end_wg) {
+        // ---- TIER 6: 6 bpw (48 u32 per 256-wt ring, 12 rings/row) ----
+        for (uint32_t j = 0u; j < kLmHeadRowsPerWave; ++j) {
+            const uint32_t srow = row_base + j;
+            float acc[kLmHeadMaxBatchM];
+            #pragma unroll
+            for (uint32_t m = 0u; m < kLmHeadMaxBatchM; ++m) acc[m] = 0.0f;
+
+            #pragma clang loop unroll(disable)
+            for (uint32_t r = 0u; r < kLmHeadRingsPerRow; ++r) {
+                stage_ring(r);
+                const uint32_t* rp = w6_buf + (static_cast<size_t>(srow) * kLmHeadRingsPerRow + r) *
+                                                  kTier6WordsPerRing;
+                const uint32_t w0 = nt_load_u32(rp + lane);
+                my_ring[lane] = w0;
+                if (lane < 16u) {
+                    my_ring[32u + lane] = nt_load_u32(rp + 32u + lane);
+                }
+                if (lane == 0u) {
+                    my_ring[48u] = w0;
+                }
+                __builtin_amdgcn_wave_barrier();
+
+                const uint32_t bit0 = lane * 48u;
+                const uint32_t idx0 = bit0 >> 5;
+                const uint32_t sh = bit0 & 31u;
+                const uint32_t u0 = my_ring[idx0];
+                const uint32_t u1 = my_ring[idx0 + 1u];
+                const uint32_t u2 = my_ring[idx0 + 2u];
+                const uint32_t lo = __builtin_amdgcn_alignbit(u1, u0, sh);
+                const uint32_t hi = __builtin_amdgcn_alignbit(u2, u1, sh);
+                const uint32_t m18 = __builtin_amdgcn_alignbit(hi, lo, 18u);
+                const uint32_t m36 = hi >> 4u;
+
+                uint32_t s[8];
+                s[0] = lo & 0xFFFFu;
+                s[1] = __builtin_amdgcn_ubfe(lo, 6u, 16u);
+                s[2] = __builtin_amdgcn_ubfe(lo, 12u, 16u);
+                s[3] = m18 & 0xFFFFu;
+                s[4] = __builtin_amdgcn_ubfe(m18, 6u, 16u);
+                s[5] = __builtin_amdgcn_ubfe(m18, 12u, 16u);
+                s[6] = m36 & 0xFFFFu;
+                s[7] = __builtin_amdgcn_ubfe(hi, 10u, 16u);
+
+                lm_head_654_batched_accum_ring(s, h_lds, col8, uM, acc);
+                if (r + 1u < kLmHeadRingsPerRow || j + 1u < kLmHeadRowsPerWave) {
+                    __syncthreads();
+                }
+            }
+            store_row(srow, acc);
+        }
+    } else if (wg_id < g5_end_wg) {
+        // ---- TIER 5: 5 bpw (40 u32 per 256-wt ring, 12 rings/row) ----
+        const uint32_t tier_base = g6_end_wg * kLmHeadRowsPerWg;
+        for (uint32_t j = 0u; j < kLmHeadRowsPerWave; ++j) {
+            const uint32_t srow = row_base + j;
+            const uint32_t lrow = srow - tier_base;
+            float acc[kLmHeadMaxBatchM];
+            #pragma unroll
+            for (uint32_t m = 0u; m < kLmHeadMaxBatchM; ++m) acc[m] = 0.0f;
+
+            #pragma clang loop unroll(disable)
+            for (uint32_t r = 0u; r < kLmHeadRingsPerRow; ++r) {
+                stage_ring(r);
+                const uint32_t* rp = w5_buf + (static_cast<size_t>(lrow) * kLmHeadRingsPerRow + r) *
+                                                  kTier5WordsPerRing;
+                const uint32_t w0 = nt_load_u32(rp + lane);
+                my_ring[lane] = w0;
+                if (lane < 8u) {
+                    my_ring[32u + lane] = nt_load_u32(rp + 32u + lane);
+                }
+                if (lane == 0u) {
+                    my_ring[40u] = w0;
+                }
+                __builtin_amdgcn_wave_barrier();
+
+                const uint32_t bit0 = lane * 40u;
+                const uint32_t idx0 = bit0 >> 5;
+                const uint32_t sh = bit0 & 31u;
+                const uint32_t u0 = my_ring[idx0];
+                const uint32_t u1 = my_ring[idx0 + 1u];
+                const uint32_t u2 = my_ring[idx0 + 2u];
+                const uint32_t lo = __builtin_amdgcn_alignbit(u1, u0, sh);
+                const uint32_t hi = __builtin_amdgcn_alignbit(u2, u1, sh);
+                const uint32_t m20 = __builtin_amdgcn_alignbit(hi, lo, 20u);
+
+                uint32_t s[8];
+                s[0] = lo & 0xFFFFu;
+                s[1] = __builtin_amdgcn_ubfe(lo, 5u, 16u);
+                s[2] = __builtin_amdgcn_ubfe(lo, 10u, 16u);
+                s[3] = __builtin_amdgcn_ubfe(lo, 15u, 16u);
+                s[4] = m20 & 0xFFFFu;
+                s[5] = __builtin_amdgcn_ubfe(m20, 5u, 16u);
+                s[6] = __builtin_amdgcn_ubfe(m20, 10u, 16u);
+                s[7] = __builtin_amdgcn_ubfe(m20, 15u, 16u);
+
+                lm_head_654_batched_accum_ring(s, h_lds, col8, uM, acc);
+                if (r + 1u < kLmHeadRingsPerRow || j + 1u < kLmHeadRowsPerWave) {
+                    __syncthreads();
+                }
+            }
+            store_row(srow, acc);
+        }
+    } else {
+        // ---- TIER 4: 4 bpw (32 u32 = 128 B per 256-wt ring, 12 rings/row) ----
+        const uint32_t tier_base = g5_end_wg * kLmHeadRowsPerWg;
+        for (uint32_t j = 0u; j < kLmHeadRowsPerWave; ++j) {
+            const uint32_t srow = row_base + j;
+            const uint32_t lrow = srow - tier_base;
+            float acc[kLmHeadMaxBatchM];
+            #pragma unroll
+            for (uint32_t m = 0u; m < kLmHeadMaxBatchM; ++m) acc[m] = 0.0f;
+
+            #pragma clang loop unroll(disable)
+            for (uint32_t r = 0u; r < kLmHeadRingsPerRow; ++r) {
+                stage_ring(r);
+                const uint32_t* rp = w4_buf + (static_cast<size_t>(lrow) * kLmHeadRingsPerRow + r) *
+                                                  kTier4WordsPerRing;
+                const uint32_t w0 = nt_load_u32(rp + lane);
+                my_ring[lane] = w0;
+                if (lane == 0u) {
+                    my_ring[32u] = w0;
+                }
+                __builtin_amdgcn_wave_barrier();
+
+                const uint32_t u0 = my_ring[lane];
+                const uint32_t u1 = my_ring[lane + 1u];
+                const uint32_t m16 = __builtin_amdgcn_alignbit(u1, u0, 16u);
+
+                uint32_t s[8];
+                s[0] = u0 & 0xFFFFu;
+                s[1] = __builtin_amdgcn_ubfe(u0, 4u, 16u);
+                s[2] = __builtin_amdgcn_ubfe(u0, 8u, 16u);
+                s[3] = __builtin_amdgcn_ubfe(u0, 12u, 16u);
+                s[4] = m16 & 0xFFFFu;
+                s[5] = __builtin_amdgcn_ubfe(m16, 4u, 16u);
+                s[6] = __builtin_amdgcn_ubfe(m16, 8u, 16u);
+                s[7] = __builtin_amdgcn_ubfe(m16, 12u, 16u);
+
+                lm_head_654_batched_accum_ring(s, h_lds, col8, uM, acc);
+                if (r + 1u < kLmHeadRingsPerRow || j + 1u < kLmHeadRowsPerWave) {
+                    __syncthreads();
+                }
+            }
+            store_row(srow, acc);
+        }
+    }
+}
+
+// ============================================================================
 // Kernel 4: fused_dlc_gemv_lora_w32_kernel (Paket #7 P3)
 //   Grid:  (ceil(M / 2), 1, 1)  -> 2 output rows per Wave32 WG
 //   Block: (32, 1, 1)           -> 1 Wave32, __launch_bounds__(32, 16)
@@ -561,8 +818,8 @@ fused_dlc_gemv_lora_w32_kernel(
     float acc0 = 0.0f;
     float acc1 = 0.0f;
 
-    const float4* w0 = W_stream + static_cast<size_t>(row0) * static_cast<size_t>(k_stride_f4);
-    const float4* w1 = W_stream + static_cast<size_t>(row1) * static_cast<size_t>(k_stride_f4);
+    const float4* w0 = valid0 ? (W_stream + static_cast<size_t>(row0) * static_cast<size_t>(k_stride_f4)) : nullptr;
+    const float4* w1 = valid1 ? (W_stream + static_cast<size_t>(row1) * static_cast<size_t>(k_stride_f4)) : nullptr;
 
     // Main streaming loop: DLC=1 on weights, normal cached load on hot x_in
     for (uint32_t i = lane; i < k_f4; i += kWaveSize) {
@@ -593,12 +850,104 @@ fused_dlc_gemv_lora_w32_kernel(
     if (lora_r > 0u) {
         float e0 = 0.0f;
         float e1 = 0.0f;
-        const float* b0 = lora_B + static_cast<size_t>(row0) * static_cast<size_t>(lora_r);
-        const float* b1 = lora_B + static_cast<size_t>(row1) * static_cast<size_t>(lora_r);
+        const float* b0 = valid0 ? (lora_B + static_cast<size_t>(row0) * static_cast<size_t>(lora_r)) : nullptr;
+        const float* b1 = valid1 ? (lora_B + static_cast<size_t>(row1) * static_cast<size_t>(lora_r)) : nullptr;
         for (uint32_t j = lane; j < lora_r; j += kWaveSize) {
             const float zj = lora_z[j];
             if (valid0) e0 = __fmaf_rn(b0[j], zj, e0);
             if (valid1) e1 = __fmaf_rn(b1[j], zj, e1);
+        }
+        es0 = wave32_sum_reduce(e0);
+        es1 = wave32_sum_reduce(e1);
+    }
+
+    if (lane == 0u) {
+        if (valid0) y_out[row0] = s0 + es0;
+        if (valid1) y_out[row1] = s1 + es1;
+    }
+}
+
+// ============================================================================
+// Kernel 4B: fused_dlc_gemv_lora_f16_w32_kernel (FP16/BF16 W/B, -50% DRAM BW)
+//   Grid:  (ceil(M / 2), 1, 1)  -> 2 output rows per Wave32 WG
+//   Block: (32, 1, 1)           -> 1 Wave32, __launch_bounds__(32, 16)
+//   - Scalar-2 uint32_t __builtin_nontemporal_load (ROCm 10.3 safe, NO u32x4!)
+//   - Supports pad_f4 = 0 (k_stride_f4 == k_f4) on dense scans.
+//   - Guards odd-M w1/b1 pointer formation (zero UB).
+// ============================================================================
+template <bool IS_BF16>
+__global__ void __launch_bounds__(32, 16)
+fused_dlc_gemv_lora_f16_w32_kernel(
+    const uint2* __restrict__ W_stream,    // [M, k_stride_f4] (4 x f16/bf16 per uint2, DLC=1)
+    const float4* __restrict__ x_in,       // [k_f4]           (HOT, MALL-cached)
+    const float* __restrict__ lora_z,      // [lora_r]         (precomputed A*x, HOT)
+    const uint16_t* __restrict__ lora_B,   // [M, lora_r]      (FP16/BF16 rank-r epilogue)
+    float* __restrict__ y_out,             // [M]
+    uint32_t M,
+    uint32_t k_f4,
+    uint32_t k_stride_f4,
+    uint32_t lora_r)
+{
+    const uint32_t wid = blockIdx.x;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t row0 = wid * kFusedDlcRowsPerWg;
+    const uint32_t row1 = row0 + 1u;
+    const bool valid0 = (row0 < M);
+    const bool valid1 = (row1 < M);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    const uint2* w0 = valid0 ? (W_stream + static_cast<size_t>(row0) * static_cast<size_t>(k_stride_f4)) : nullptr;
+    const uint2* w1 = valid1 ? (W_stream + static_cast<size_t>(row1) * static_cast<size_t>(k_stride_f4)) : nullptr;
+
+    auto accum4 = [&](float acc, const uint2 wv, const float4 xv) -> float {
+        if constexpr (IS_BF16) {
+            acc = __fmaf_rn(__builtin_bit_cast(float, (wv.x & 0xFFFFu) << 16), xv.x, acc);
+            acc = __fmaf_rn(__builtin_bit_cast(float, wv.x & 0xFFFF0000u),     xv.y, acc);
+            acc = __fmaf_rn(__builtin_bit_cast(float, (wv.y & 0xFFFFu) << 16), xv.z, acc);
+            acc = __fmaf_rn(__builtin_bit_cast(float, wv.y & 0xFFFF0000u),     xv.w, acc);
+        } else {
+            const float2 f01 = __half22float2(__builtin_bit_cast(__half2, wv.x));
+            const float2 f23 = __half22float2(__builtin_bit_cast(__half2, wv.y));
+            acc = __fmaf_rn(f01.x, xv.x, acc);
+            acc = __fmaf_rn(f01.y, xv.y, acc);
+            acc = __fmaf_rn(f23.x, xv.z, acc);
+            acc = __fmaf_rn(f23.y, xv.w, acc);
+        }
+        return acc;
+    };
+
+    for (uint32_t i = lane; i < k_f4; i += kWaveSize) {
+        const float4 xv = x_in[i];
+        if (valid0) {
+            acc0 = accum4(acc0, nt_load_u2(w0 + i), xv);
+        }
+        if (valid1) {
+            acc1 = accum4(acc1, nt_load_u2(w1 + i), xv);
+        }
+    }
+
+    const float s0 = wave32_sum_reduce(acc0);
+    const float s1 = wave32_sum_reduce(acc1);
+
+    float es0 = 0.0f;
+    float es1 = 0.0f;
+    if (lora_r > 0u) {
+        float e0 = 0.0f;
+        float e1 = 0.0f;
+        const uint16_t* b0 = valid0 ? (lora_B + static_cast<size_t>(row0) * static_cast<size_t>(lora_r)) : nullptr;
+        const uint16_t* b1 = valid1 ? (lora_B + static_cast<size_t>(row1) * static_cast<size_t>(lora_r)) : nullptr;
+        for (uint32_t j = lane; j < lora_r; j += kWaveSize) {
+            const float zj = lora_z[j];
+            if (valid0) {
+                const float bv0 = IS_BF16 ? bf16_bits_to_f32_dev(b0[j]) : f16_bits_to_f32_dev(b0[j]);
+                e0 = __fmaf_rn(bv0, zj, e0);
+            }
+            if (valid1) {
+                const float bv1 = IS_BF16 ? bf16_bits_to_f32_dev(b1[j]) : f16_bits_to_f32_dev(b1[j]);
+                e1 = __fmaf_rn(bv1, zj, e1);
+            }
         }
         es0 = wave32_sum_reduce(e0);
         es1 = wave32_sum_reduce(e1);
@@ -653,6 +1002,47 @@ bool launch_lm_head_tiered_654_1dispatch(const LmHeadTiered654Params& p, StreamH
     return hipGetLastError() == hipSuccess;
 }
 
+#if defined(cudaError_t) || defined(__CUDACC__)
+cudaError_t launch_lm_head_tiered_654_batched(
+    const LmHeadTiered654Params& p,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    cudaStream_t stream)
+#else
+hipError_t launch_lm_head_tiered_654_batched(
+    const LmHeadTiered654Params& p,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    hipStream_t stream)
+#endif
+{
+    if (!validate_lm_head_tiered_654_params(p)) {
+        return hipErrorInvalidValue;
+    }
+    if (M < 1 || M > static_cast<int>(kLmHeadMaxBatchM)) {
+        return hipErrorInvalidValue;
+    }
+    if (M == 1) {
+        return launch_lm_head_tiered_654_1dispatch(p, stream) ? hipSuccess : hipErrorLaunchFailure;
+    }
+    if (h_stride_elems < static_cast<int>(kLmHeadHiddenDim) ||
+        logits_stride_elems < static_cast<int>(kLmHeadVocabSize)) {
+        return hipErrorInvalidValue;
+    }
+    const dim3 grid(kLmHeadTotalWgs, 1u, 1u);
+    const dim3 block(kLmHeadRowsPerWg, 1u, 1u);
+    hipLaunchKernelGGL(
+        lm_head_tiered_654_batched_kernel, grid, block, 0, stream,
+        p.h_in_f16, p.w6_buf, p.w5_buf, p.w4_buf,
+        p.row_sc, p.inv_perm, p.logits, p.g6_end_wg, p.g5_end_wg,
+        static_cast<uint32_t>(M),
+        static_cast<uint32_t>(h_stride_elems),
+        static_cast<uint32_t>(logits_stride_elems));
+    return hipGetLastError();
+}
+
 bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& p, StreamHandle stream) {
     if (!validate_fused_dlc_gemv_lora_params(p)) {
         return false;
@@ -669,6 +1059,34 @@ bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& p, StreamHandl
         reinterpret_cast<const float4*>(p.x_in),
         p.lora_z, p.lora_B, p.y_out,
         p.M, p.k_f4, p.k_stride_f4, p.lora_r);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool launch_fused_dlc_gemv_lora_f16_w32(const FusedDlcGemvLoraF16Params& p, StreamHandle stream) {
+    if (!validate_fused_dlc_gemv_lora_f16_params(p)) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(p.W_stream) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(p.x_in) & 15u) != 0u) {
+        return false;
+    }
+    const dim3 grid((p.M + kFusedDlcRowsPerWg - 1u) / kFusedDlcRowsPerWg, 1u, 1u);
+    const dim3 block(kWaveSize, 1u, 1u);
+    if (p.is_bf16 != 0u) {
+        hipLaunchKernelGGL(
+            fused_dlc_gemv_lora_f16_w32_kernel<true>, grid, block, 0, stream,
+            reinterpret_cast<const uint2*>(p.W_stream),
+            reinterpret_cast<const float4*>(p.x_in),
+            p.lora_z, p.lora_B, p.y_out,
+            p.M, p.k_f4, p.k_stride_f4, p.lora_r);
+    } else {
+        hipLaunchKernelGGL(
+            fused_dlc_gemv_lora_f16_w32_kernel<false>, grid, block, 0, stream,
+            reinterpret_cast<const uint2*>(p.W_stream),
+            reinterpret_cast<const float4*>(p.x_in),
+            p.lora_z, p.lora_B, p.y_out,
+            p.M, p.k_f4, p.k_stride_f4, p.lora_r);
+    }
     return hipGetLastError() == hipSuccess;
 }
 

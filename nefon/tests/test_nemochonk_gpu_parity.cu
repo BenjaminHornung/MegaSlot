@@ -6077,8 +6077,8 @@ void test_phase3a3_exl3_resident_only_and_vram_reclaim() {
         const int test_m_route = 64;
         const size_t scratch_no_ws =
             a256(size_t(NUM_LAYERS) * E * sizeof(Exl3MoeExpertDev))
-            + a256(size_t(8 * K) * L * sizeof(half))
-            + a256(size_t(8 * K) * FF * sizeof(half))
+            + a256(size_t(17 * K) * L * sizeof(half))
+            + a256(size_t(17 * K) * FF * sizeof(half))
             + a256(size_t(test_m_route) * L * sizeof(half))
             + a256(size_t(test_m_route) * FF * sizeof(float))
             + a256(size_t(test_m_route) * FF * sizeof(half))

@@ -492,13 +492,23 @@ void test_parallel_and_async_init() {
         f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
     }
 
-    // Sequential baseline (NEFON_SPILL_FAST_INIT=0)
+    // Verify NEFON_SPILL_FAST_INIT defaults to 1 (ON) when unset
+    {
+        PrefixDiskSpill s;
+        check(s.init(cur_dir, 64ULL << 20, KV, ST, 0, 0x1111ULL, false), "default fast_init init");
+        check(s.fast_init_enabled(), "NEFON_SPILL_FAST_INIT defaults to 1 when unset");
+        s.release();
+    }
+
+    // Sequential baseline (explicit NEFON_SPILL_FAST_INIT=0 opt-out)
+    hf::env::set("NEFON_SPILL_FAST_INIT", "0");
     uint64_t seq_bytes = 0;
     size_t seq_kv = 0, seq_st = 0, seq_sess = 0;
     {
         auto t0 = std::chrono::steady_clock::now();
         PrefixDiskSpill s;
         check(s.init(cur_dir, 64ULL << 20, KV, ST, 0, 0x1111ULL, true), "seq init");
+        check(!s.fast_init_enabled(), "NEFON_SPILL_FAST_INIT=0 disables fast_init");
         auto t1 = std::chrono::steady_clock::now();
         seq_kv = s.num_kv_entries();
         seq_st = s.num_state_entries();

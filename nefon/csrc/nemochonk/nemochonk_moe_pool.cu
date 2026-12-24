@@ -591,16 +591,16 @@ void scatter_weighted_add_f32_rows_kernel(
 
 // ============================================================================
 // Portable CUDA+HIP GPU-Indexed Mixed-BPW EXL3-v5 MoE Kernels (Zero Host Syncs,
-// Zero Atomics, 100% Graph-Capturable across M=1 decode & M=2..8 MTP verify)
+// Zero Atomics, 100% Graph-Capturable across M=1 decode & M=2..17 verify)
 // ============================================================================
 
-static constexpr int EXL3_GRP_MAX_PAIRS = 128; // covers M <= 8, K <= 16
-static constexpr int EXL3_GRP_MAX_M     = 8;
+static constexpr int EXL3_GRP_MAX_PAIRS = 272; // covers M <= 17, K <= 16
+static constexpr int EXL3_GRP_MAX_M     = 8;   // keep grouped tile size at 8 to preserve occupancy
 static constexpr int EXL3_PF_TILE_M     = 64;  // WMMA/MMA grouped prefill tile size (up to 64 tokens/tile = 4x16 WMMA!)
 static constexpr int EXL3_PF_FUSED_TILE_M = 32; // Fused W1->W2 grouped prefill tile size (up to 32 tokens/tile = 2x16 WMMA!)
 static constexpr int EXL3_PF_MAX_GRP_PAIRS = 3072; // Bounded expert-tile group pair cap for real 2048-tok super-batching
 static constexpr int EXL3_PREFILL_LDS_MAX_E = 1024;
-static constexpr size_t EXL3_GRP_PLAN_BYTES = 8192ULL; // 256-aligned prefix carved from d_exl3_ws_
+static constexpr size_t EXL3_GRP_PLAN_BYTES = 16384ULL; // 256-aligned prefix carved from d_exl3_ws_
 
 struct Exl3GroupPlanDev {
     int32_t num_uniq;
@@ -610,13 +610,15 @@ struct Exl3GroupPlanDev {
     int32_t uniq_e[EXL3_GRP_MAX_PAIRS];
     int32_t uniq_cnt[EXL3_GRP_MAX_PAIRS];
     int32_t uniq_pairs[EXL3_GRP_MAX_PAIRS][EXL3_GRP_MAX_M];
-    // Two-bucket split arrays (fits inside 8192 B: 5136 + 512 + 512 + 256 = 6416 B)
+    // Two-bucket split arrays (fits inside 16384 B: 10896 + 1088 + 1088 + 544 = 13616 B)
     int32_t uniq1_e[EXL3_GRP_MAX_PAIRS];
     int32_t uniq1_pair[EXL3_GRP_MAX_PAIRS];
     int32_t uniq_m_idx[EXL3_GRP_MAX_PAIRS / 2];
 };
+static_assert(sizeof(Exl3GroupPlanDev) <= EXL3_GRP_PLAN_BYTES,
+              "Exl3GroupPlanDev must fit inside EXL3_GRP_PLAN_BYTES");
 
-// Lightweight view shared by M=2..8 (Exl3GroupPlanDev) and M>8 (tiled prefill plan).
+// Lightweight view shared by M=2..17 (Exl3GroupPlanDev) and M>17 (tiled prefill plan).
 struct Exl3GroupPlanView {
     const int32_t* num_uniq;
     const int32_t* uniq_e;
@@ -865,9 +867,9 @@ __device__ __forceinline__ void nc_exl3_w2_fused_epilogue_static(
         done_counters, nb, total_arrivals, L, M, K, E, k_grid, add_to_y);
 }
 
-// Single-warp register-resident parallel on-GPU expert grouping body for M=2..8 MTP verify:
-// Uses warp ballot across 32 lanes (4 register banks = up to 128 unique experts) to
-// collapse duplicate expert visits in O(total_pairs) warp ops (~2 us vs 20+ us serial!).
+// Single-warp register-resident parallel on-GPU expert grouping body for M=2..17 verify:
+// Uses warp ballot across 32 lanes (2 banks for <=64, 4 banks for <=128, 9 banks = 288 >= 272 slots)
+// to collapse duplicate expert visits in O(total_pairs) warp ops.
 // Zero host syncs, zero atomics, 100% Graph-safe and portable CUDA+HIP.
 __device__ __forceinline__ void nc_exl3_moe_group_experts_body(
     const int32_t* __restrict__ topk_ids, // [total_pairs]
@@ -878,20 +880,21 @@ __device__ __forceinline__ void nc_exl3_moe_group_experts_body(
     int max_group_m)
 {
     const int lane = threadIdx.x;
-    for (int i = lane; i < total_pairs; i += 32) {
+    const int safe_pairs = min(total_pairs, EXL3_GRP_MAX_PAIRS);
+    for (int i = lane; i < safe_pairs; i += 32) {
         s_ids[i] = topk_ids[i];
     }
     __syncthreads();
 
-    // For total_pairs <= 64 (covers M=2..6, K<=10, including M=4 verify!),
+    // For safe_pairs <= 64 (covers M=2..6, K<=10, including M=4 verify!),
     // 2 register banks (64 slots) suffice and cut dead branch checks in half.
-    if (total_pairs <= 64) {
+    if (safe_pairs <= 64) {
         int32_t my_e0 = -1, my_e1 = -1;
         int32_t my_c0 = 0,  my_c1 = 0;
         int32_t my_p0 = -1, my_p1 = -1;
         int num_u = 0;
 
-        for (int p = 0; p < total_pairs; ++p) {
+        for (int p = 0; p < safe_pairs; ++p) {
             const int e = s_ids[p];
             if (e < 0 || e >= E) continue;
 
@@ -950,7 +953,7 @@ __device__ __forceinline__ void nc_exl3_moe_group_experts_body(
             }
             if (valid && my_c0 >= 2) {
                 const int om = nm + __popc(mm & lower);
-                plan->uniq_m_idx[om] = lane;
+                if (om < (EXL3_GRP_MAX_PAIRS / 2)) plan->uniq_m_idx[om] = lane;
             }
             n1 += __popc(m1);
             nm += __popc(mm);
@@ -967,7 +970,7 @@ __device__ __forceinline__ void nc_exl3_moe_group_experts_body(
             }
             if (valid && my_c1 >= 2) {
                 const int om = nm + __popc(mm & lower);
-                plan->uniq_m_idx[om] = u;
+                if (om < (EXL3_GRP_MAX_PAIRS / 2)) plan->uniq_m_idx[om] = u;
             }
             n1 += __popc(m1);
             nm += __popc(mm);
@@ -980,56 +983,154 @@ __device__ __forceinline__ void nc_exl3_moe_group_experts_body(
         return;
     }
 
-    // 4 banks x 32 lanes = 128 unique-expert slots held purely in VGPRs!
-    int32_t my_e0 = -1, my_e1 = -1, my_e2 = -1, my_e3 = -1;
-    int32_t my_c0 = 0,  my_c1 = 0,  my_c2 = 0,  my_c3 = 0;
-    int32_t my_p0 = -1, my_p1 = -1, my_p2 = -1, my_p3 = -1;
-    int num_u = 0;
+    // 4 banks x 32 lanes = 128 unique-expert slots held purely in VGPRs for M=7..8 / K<=16.
+    if (safe_pairs <= 128) {
+        int32_t my_e0 = -1, my_e1 = -1, my_e2 = -1, my_e3 = -1;
+        int32_t my_c0 = 0,  my_c1 = 0,  my_c2 = 0,  my_c3 = 0;
+        int32_t my_p0 = -1, my_p1 = -1, my_p2 = -1, my_p3 = -1;
+        int num_u = 0;
 
-    for (int p = 0; p < total_pairs; ++p) {
-        const int e = s_ids[p];
-        if (e < 0 || e >= E) continue;
+        for (int p = 0; p < safe_pairs; ++p) {
+            const int e = s_ids[p];
+            if (e < 0 || e >= E) continue;
 
-        int found_u = -1;
-        uint32_t m0 = nc_warp_ballot32(my_e0 == e && my_c0 < max_group_m);
-        if (m0 != 0u) {
-            const int l = __ffs(static_cast<int>(m0)) - 1;
-            found_u = l;
-            if (lane == l) {
-                plan->uniq_pairs[found_u][my_c0] = p;
-                ++my_c0;
-            }
-        } else if (num_u > 32) {
-            uint32_t m1 = nc_warp_ballot32(my_e1 == e && my_c1 < max_group_m);
-            if (m1 != 0u) {
-                const int l = __ffs(static_cast<int>(m1)) - 1;
-                found_u = 32 + l;
+            int found_u = -1;
+            uint32_t m0 = nc_warp_ballot32(my_e0 == e && my_c0 < max_group_m);
+            if (m0 != 0u) {
+                const int l = __ffs(static_cast<int>(m0)) - 1;
+                found_u = l;
                 if (lane == l) {
-                    plan->uniq_pairs[found_u][my_c1] = p;
-                    ++my_c1;
+                    plan->uniq_pairs[found_u][my_c0] = p;
+                    ++my_c0;
                 }
-            } else if (num_u > 64) {
-                uint32_t m2 = nc_warp_ballot32(my_e2 == e && my_c2 < max_group_m);
-                if (m2 != 0u) {
-                    const int l = __ffs(static_cast<int>(m2)) - 1;
-                    found_u = 64 + l;
+            } else if (num_u > 32) {
+                uint32_t m1 = nc_warp_ballot32(my_e1 == e && my_c1 < max_group_m);
+                if (m1 != 0u) {
+                    const int l = __ffs(static_cast<int>(m1)) - 1;
+                    found_u = 32 + l;
                     if (lane == l) {
-                        plan->uniq_pairs[found_u][my_c2] = p;
-                        ++my_c2;
+                        plan->uniq_pairs[found_u][my_c1] = p;
+                        ++my_c1;
                     }
-                } else if (num_u > 96) {
-                    uint32_t m3 = nc_warp_ballot32(my_e3 == e && my_c3 < max_group_m);
-                    if (m3 != 0u) {
-                        const int l = __ffs(static_cast<int>(m3)) - 1;
-                        found_u = 96 + l;
+                } else if (num_u > 64) {
+                    uint32_t m2 = nc_warp_ballot32(my_e2 == e && my_c2 < max_group_m);
+                    if (m2 != 0u) {
+                        const int l = __ffs(static_cast<int>(m2)) - 1;
+                        found_u = 64 + l;
                         if (lane == l) {
-                            plan->uniq_pairs[found_u][my_c3] = p;
-                            ++my_c3;
+                            plan->uniq_pairs[found_u][my_c2] = p;
+                            ++my_c2;
+                        }
+                    } else if (num_u > 96) {
+                        uint32_t m3 = nc_warp_ballot32(my_e3 == e && my_c3 < max_group_m);
+                        if (m3 != 0u) {
+                            const int l = __ffs(static_cast<int>(m3)) - 1;
+                            found_u = 96 + l;
+                            if (lane == l) {
+                                plan->uniq_pairs[found_u][my_c3] = p;
+                                ++my_c3;
+                            }
                         }
                     }
                 }
             }
+
+            if (found_u < 0 && num_u < EXL3_GRP_MAX_PAIRS) {
+                const int bank = num_u >> 5;
+                const int l    = num_u & 31;
+                if (lane == l) {
+                    if (bank == 0)      { my_e0 = e; my_c0 = 1; my_p0 = p; }
+                    else if (bank == 1) { my_e1 = e; my_c1 = 1; my_p1 = p; }
+                    else if (bank == 2) { my_e2 = e; my_c2 = 1; my_p2 = p; }
+                    else                { my_e3 = e; my_c3 = 1; my_p3 = p; }
+                    plan->uniq_pairs[num_u][0] = p;
+                }
+                ++num_u;
+            }
         }
+
+        if (lane < num_u) {
+            plan->uniq_e[lane]   = my_e0;
+            plan->uniq_cnt[lane] = my_c0;
+        }
+        if (32 + lane < num_u) {
+            plan->uniq_e[32 + lane]   = my_e1;
+            plan->uniq_cnt[32 + lane] = my_c1;
+        }
+        if (64 + lane < num_u) {
+            plan->uniq_e[64 + lane]   = my_e2;
+            plan->uniq_cnt[64 + lane] = my_c2;
+        }
+        if (96 + lane < num_u) {
+            plan->uniq_e[96 + lane]   = my_e3;
+            plan->uniq_cnt[96 + lane] = my_c3;
+        }
+
+        const uint32_t lower = (1u << lane) - 1u;
+        int n1 = 0, nm = 0;
+        auto emit_bank = [&](int base_u, int32_t my_e, int32_t my_c, int32_t my_p) {
+            const int u = base_u + lane;
+            const bool valid = (u < num_u);
+            const uint32_t m1 = nc_warp_ballot32(valid && my_c == 1);
+            const uint32_t mm = nc_warp_ballot32(valid && my_c >= 2);
+            if (valid && my_c == 1) {
+                const int o1 = n1 + __popc(m1 & lower);
+                plan->uniq1_e[o1]    = my_e;
+                plan->uniq1_pair[o1] = my_p;
+            }
+            if (valid && my_c >= 2) {
+                const int om = nm + __popc(mm & lower);
+                if (om < (EXL3_GRP_MAX_PAIRS / 2)) plan->uniq_m_idx[om] = u;
+            }
+            n1 += __popc(m1);
+            nm += __popc(mm);
+        };
+        emit_bank(0, my_e0, my_c0, my_p0);
+        if (num_u > 32) emit_bank(32, my_e1, my_c1, my_p1);
+        if (num_u > 64) emit_bank(64, my_e2, my_c2, my_p2);
+        if (num_u > 96) emit_bank(96, my_e3, my_c3, my_p3);
+        if (lane == 0) {
+            plan->num_uniq   = num_u;
+            plan->num_uniq1  = n1;
+            plan->num_uniq_m = nm;
+        }
+        return;
+    }
+
+    // 9 banks x 32 lanes = 288 >= 272 unique-expert slots held purely in VGPRs (zero overflow)!
+    int32_t my_e0 = -1, my_e1 = -1, my_e2 = -1, my_e3 = -1, my_e4 = -1;
+    int32_t my_e5 = -1, my_e6 = -1, my_e7 = -1, my_e8 = -1;
+    int32_t my_c0 = 0,  my_c1 = 0,  my_c2 = 0,  my_c3 = 0,  my_c4 = 0;
+    int32_t my_c5 = 0,  my_c6 = 0,  my_c7 = 0,  my_c8 = 0;
+    int32_t my_p0 = -1, my_p1 = -1, my_p2 = -1, my_p3 = -1, my_p4 = -1;
+    int32_t my_p5 = -1, my_p6 = -1, my_p7 = -1, my_p8 = -1;
+    int num_u = 0;
+
+    auto try_match_bank = [&](int base_u, int32_t my_e, int32_t& my_c, int e, int p) -> int {
+        const uint32_t m = nc_warp_ballot32(my_e == e && my_c < max_group_m);
+        if (m == 0u) return -1;
+        const int l = __ffs(static_cast<int>(m)) - 1;
+        const int u = base_u + l;
+        if (lane == l) {
+            plan->uniq_pairs[u][my_c] = p;
+            ++my_c;
+        }
+        return u;
+    };
+
+    for (int p = 0; p < safe_pairs; ++p) {
+        const int e = s_ids[p];
+        if (e < 0 || e >= E) continue;
+
+        int found_u = try_match_bank(0, my_e0, my_c0, e, p);
+        if (found_u < 0 && num_u > 32)  found_u = try_match_bank(32,  my_e1, my_c1, e, p);
+        if (found_u < 0 && num_u > 64)  found_u = try_match_bank(64,  my_e2, my_c2, e, p);
+        if (found_u < 0 && num_u > 96)  found_u = try_match_bank(96,  my_e3, my_c3, e, p);
+        if (found_u < 0 && num_u > 128) found_u = try_match_bank(128, my_e4, my_c4, e, p);
+        if (found_u < 0 && num_u > 160) found_u = try_match_bank(160, my_e5, my_c5, e, p);
+        if (found_u < 0 && num_u > 192) found_u = try_match_bank(192, my_e6, my_c6, e, p);
+        if (found_u < 0 && num_u > 224) found_u = try_match_bank(224, my_e7, my_c7, e, p);
+        if (found_u < 0 && num_u > 256) found_u = try_match_bank(256, my_e8, my_c8, e, p);
 
         if (found_u < 0 && num_u < EXL3_GRP_MAX_PAIRS) {
             const int bank = num_u >> 5;
@@ -1038,29 +1139,33 @@ __device__ __forceinline__ void nc_exl3_moe_group_experts_body(
                 if (bank == 0)      { my_e0 = e; my_c0 = 1; my_p0 = p; }
                 else if (bank == 1) { my_e1 = e; my_c1 = 1; my_p1 = p; }
                 else if (bank == 2) { my_e2 = e; my_c2 = 1; my_p2 = p; }
-                else                { my_e3 = e; my_c3 = 1; my_p3 = p; }
+                else if (bank == 3) { my_e3 = e; my_c3 = 1; my_p3 = p; }
+                else if (bank == 4) { my_e4 = e; my_c4 = 1; my_p4 = p; }
+                else if (bank == 5) { my_e5 = e; my_c5 = 1; my_p5 = p; }
+                else if (bank == 6) { my_e6 = e; my_c6 = 1; my_p6 = p; }
+                else if (bank == 7) { my_e7 = e; my_c7 = 1; my_p7 = p; }
+                else                { my_e8 = e; my_c8 = 1; my_p8 = p; }
                 plan->uniq_pairs[num_u][0] = p;
             }
             ++num_u;
         }
     }
 
-    if (lane < num_u) {
-        plan->uniq_e[lane]   = my_e0;
-        plan->uniq_cnt[lane] = my_c0;
-    }
-    if (32 + lane < num_u) {
-        plan->uniq_e[32 + lane]   = my_e1;
-        plan->uniq_cnt[32 + lane] = my_c1;
-    }
-    if (64 + lane < num_u) {
-        plan->uniq_e[64 + lane]   = my_e2;
-        plan->uniq_cnt[64 + lane] = my_c2;
-    }
-    if (96 + lane < num_u) {
-        plan->uniq_e[96 + lane]   = my_e3;
-        plan->uniq_cnt[96 + lane] = my_c3;
-    }
+    auto flush_bank = [&](int base_u, int32_t my_e, int32_t my_c) {
+        if (base_u + lane < num_u) {
+            plan->uniq_e[base_u + lane]   = my_e;
+            plan->uniq_cnt[base_u + lane] = my_c;
+        }
+    };
+    flush_bank(0,   my_e0, my_c0);
+    flush_bank(32,  my_e1, my_c1);
+    flush_bank(64,  my_e2, my_c2);
+    flush_bank(96,  my_e3, my_c3);
+    flush_bank(128, my_e4, my_c4);
+    flush_bank(160, my_e5, my_c5);
+    flush_bank(192, my_e6, my_c6);
+    flush_bank(224, my_e7, my_c7);
+    flush_bank(256, my_e8, my_c8);
 
     const uint32_t lower = (1u << lane) - 1u;
     int n1 = 0, nm = 0;
@@ -1076,15 +1181,20 @@ __device__ __forceinline__ void nc_exl3_moe_group_experts_body(
         }
         if (valid && my_c >= 2) {
             const int om = nm + __popc(mm & lower);
-            plan->uniq_m_idx[om] = u;
+            if (om < (EXL3_GRP_MAX_PAIRS / 2)) plan->uniq_m_idx[om] = u;
         }
         n1 += __popc(m1);
         nm += __popc(mm);
     };
-    emit_bank(0, my_e0, my_c0, my_p0);
-    if (num_u > 32) emit_bank(32, my_e1, my_c1, my_p1);
-    if (num_u > 64) emit_bank(64, my_e2, my_c2, my_p2);
-    if (num_u > 96) emit_bank(96, my_e3, my_c3, my_p3);
+    emit_bank(0,   my_e0, my_c0, my_p0);
+    if (num_u > 32)  emit_bank(32,  my_e1, my_c1, my_p1);
+    if (num_u > 64)  emit_bank(64,  my_e2, my_c2, my_p2);
+    if (num_u > 96)  emit_bank(96,  my_e3, my_c3, my_p3);
+    if (num_u > 128) emit_bank(128, my_e4, my_c4, my_p4);
+    if (num_u > 160) emit_bank(160, my_e5, my_c5, my_p5);
+    if (num_u > 192) emit_bank(192, my_e6, my_c6, my_p6);
+    if (num_u > 224) emit_bank(224, my_e7, my_c7, my_p7);
+    if (num_u > 256) emit_bank(256, my_e8, my_c8, my_p8);
     if (lane == 0) {
         plan->num_uniq   = num_u;
         plan->num_uniq1  = n1;
@@ -5793,7 +5903,7 @@ inline void nc_launch_exl3_w2_reduce(
 // ============================================================================
 // R10-1 P1: Hybrid MoE G=8 Fused EXL3 Dequant + hipblasGemmStridedBatchedEx
 //   - Opt-in via NEFON_MOE_EXL3_ROCB_G8=1 (default 0 -> 100% zero regression).
-//   - Crossover threshold NEFON_MOE_EXL3_ROCB_MSTAR (default 48; c_e >= M* hot).
+//   - Crossover threshold NEFON_MOE_EXL3_ROCB_MSTAR (default 128; c_e >= M* hot).
 //   - Hot experts (c_e >= M*): sorted descending by c_e, grouped into batches
 //     of up to G=8 (auto-shrunk 8->4->2->1 to fit d_exl3_ws_, +0 MiB VRAM!).
 //   - Mode=1-H128 semantics (bit-exact Core-v6 mul1 + OP-Diag scales):
@@ -6462,7 +6572,7 @@ static bool nc_exl3_rocb_g8_hybrid_dispatch(
         if (const char* s = hf::env::get("NEFON_MOE_EXL3_ROCB_MSTAR"); s && s[0]) {
             return std::clamp(std::atoi(s), 1, 4096);
         }
-        return 48;
+        return 128;
     }();
 
     if (cublas == nullptr || ws_ptr == nullptr || M < 128) return false;
@@ -12197,7 +12307,7 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
         return;
     }
 
-    // Fallback 5-kernel (4-kernel with FUSED_SK=1) split-K path (for extraordinarily large L > 16384 or total_pairs > 128)
+    // Fallback 5-kernel (4-kernel with FUSED_SK=1) split-K path (for extraordinarily large L > 16384 or total_pairs > 272)
     if (d_exl3_x_rot_ == nullptr) {
         throw std::runtime_error("NemoChonkMoePool: fallback 5-kernel EXL3 MoE path reached with reclaimed d_exl3_x_rot_");
     }
@@ -13601,7 +13711,7 @@ void NemoChonkMoePool::begin_route_async(
         exl3_batch_topk_ids_ptr_ = d_topk_ids;
         exl3_batch_topk_w_ptr_ = d_topk_weights;
         if (is_full_vram_exl3() && (M <= EXL3_GPU_BATCH_MAX_M || can_use_exl3_prefill_grouped(layer_idx, M))) {
-            // Zero-sync GPU-indexed path for M=1..8 (MTP verify / M=1) and grouped tiled prefill (M > 8).
+            // Zero-sync GPU-indexed path for M=1..17 (verify / M=1) and grouped tiled prefill (M > 17).
             exl3_batch_used_gpu_route_ = true;
             return;
         }

@@ -90,6 +90,41 @@ inline constexpr size_t gdp_wy_wmma_num_chunks(int M) noexcept {
     return M > 0 ? size_t((M + kChunkC - 1) / kChunkC) : size_t(0);
 }
 
+// Exact triangular index inverses, immune to sqrtf rounding.
+#if HF_GDP_WY_WMMA_HAS_HIP
+__host__ __device__ inline void tri_strict_lower_idx(int idx, int& i, int& j) noexcept {
+    int r = int((1.0f + sqrtf(float(1 + 8 * idx))) * 0.5f);
+    if (r * (r - 1) / 2 > idx) --r;
+    else if ((r + 1) * r / 2 <= idx) ++r;
+    i = r;
+    j = idx - r * (r - 1) / 2;
+}
+
+__host__ __device__ inline void tri_lower_idx(int b, int& t, int& s) noexcept {
+    int r = int((sqrtf(float(1 + 8 * b)) - 1.0f) * 0.5f);
+    if (r * (r + 1) / 2 > b) --r;
+    else if ((r + 1) * (r + 2) / 2 <= b) ++r;
+    t = r;
+    s = b - r * (r + 1) / 2;
+}
+#else
+inline void tri_strict_lower_idx(int idx, int& i, int& j) noexcept {
+    int r = int((1.0f + std::sqrt(float(1 + 8 * idx))) * 0.5f);
+    if (r * (r - 1) / 2 > idx) --r;
+    else if ((r + 1) * r / 2 <= idx) ++r;
+    i = r;
+    j = idx - r * (r - 1) / 2;
+}
+
+inline void tri_lower_idx(int b, int& t, int& s) noexcept {
+    int r = int((std::sqrt(float(1 + 8 * b)) - 1.0f) * 0.5f);
+    if (r * (r + 1) / 2 > b) --r;
+    else if ((r + 1) * (r + 2) / 2 <= b) ++r;
+    t = r;
+    s = b - r * (r + 1) / 2;
+}
+#endif
+
 // Bytes of 16 B aligned FP32 T scratch required for M tokens of one layer.
 inline constexpr size_t gdp_wy_wmma_scratch_bytes(int M, int H_V) noexcept {
     if (M <= 0 || H_V <= 0) return 0;

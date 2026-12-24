@@ -126,13 +126,13 @@ void gdp_wy_shadow_prep_kernel(
     const bool fused_gates = (a_log != nullptr);
 
     // LDS budget (M<=17, N<=51; T_wy lives in global T_wy_f64_buf to stay <= 48 KiB on gfx1100):
+    //   s_a_row[51]  f64    =    408 B (+8 B alignas(16) pad -> 416 B)
+    //   s_G[51]      f64    =    408 B (+8 B alignas(16) pad -> 416 B)
+    //   s_b[51]      f64    =    408 B (+8 B alignas(16) pad -> 416 B)
     //   s_q[17][128] f32    =  8,704 B
     //   s_k[51][128] f32    = 26,112 B
     //   s_v[51][64]  f32    = 13,056 B
-    //   s_a_row[51]  f64    =    408 B
-    //   s_G[51]      f64    =    408 B
-    //   s_b[51]      f64    =    408 B
-    //   Total               = 49,096 B (47.95 KiB <= 48 KiB)
+    //   Total               = 49,120 B (47.97 KiB <= 48 KiB)
     __shared__ alignas(16) double s_a_row[MAX_N];
     __shared__ alignas(16) double s_G[MAX_N];
     __shared__ alignas(16) double s_b[MAX_N];
@@ -670,6 +670,76 @@ void gdp_wy_shadow_flip_slot_kernel(
     }
 }
 
+// ============================================================================
+// Kernel 6: In-Graph Device-Side Shadow WY Scalar Setup & Hidden Copy (Opt 2C)
+// Grid: 1, Block: 256 (Wave32).
+// Reads base = (*d_committed_idx & 1), computes exact n_acc in [0..K] from
+// (d_argmax, d_toks) on device, commits a = n_acc + 1 into *d_accept_count,
+// writes *d_old_idx = base, optionally syncs *d_gdp_ring_slot = base ^ 1, and
+// copies d_verify_hiddens[n_acc] -> d_last_trunk_hidden (float4 vectorized).
+// Does NOT modify d_committed_idx yet; layer commit kernels read d_old_idx and
+// d_accept_count, then gdp_wy_shadow_flip_slot_kernel flips d_committed_idx = base ^ 1.
+// ============================================================================
+
+__global__ __launch_bounds__(256)
+void nemochonk_verify_commit_wy_scalars_kernel(
+    const int32_t* __restrict__ d_committed_idx,
+    int32_t* __restrict__ d_old_idx,
+    int32_t* __restrict__ d_accept_count,
+    int32_t* __restrict__ d_gdp_ring_slot,
+    const int32_t* __restrict__ d_argmax,
+    const int32_t* __restrict__ d_toks,
+    const float* __restrict__ d_verify_hiddens,
+    float* __restrict__ d_last_trunk_hidden,
+    int K,
+    int H)
+{
+    __shared__ int s_n_acc;
+    if (threadIdx.x == 0) {
+        const int base = (d_committed_idx != nullptr) ? (*d_committed_idx & 1) : 0;
+        int n_acc = 0;
+        int a = 1;
+        if (d_argmax != nullptr && d_toks != nullptr) {
+            while (n_acc < K && d_argmax[n_acc] == d_toks[1 + n_acc]) {
+                ++n_acc;
+            }
+            a = n_acc + 1;
+        } else if (d_accept_count != nullptr) {
+            a = *d_accept_count;
+            n_acc = (a > 0) ? (a - 1) : 0;
+            if (n_acc > K) n_acc = K;
+        }
+        s_n_acc = n_acc;
+        if (d_old_idx != nullptr) {
+            *d_old_idx = base;
+        }
+        if (d_accept_count != nullptr) {
+            *d_accept_count = a;
+        }
+        if (d_gdp_ring_slot != nullptr && d_gdp_ring_slot != d_committed_idx) {
+            *d_gdp_ring_slot = (a > 0) ? (base ^ 1) : base;
+        }
+    }
+    __syncthreads();
+    if (d_verify_hiddens != nullptr && d_last_trunk_hidden != nullptr && H > 0) {
+        const float* src = d_verify_hiddens + size_t(s_n_acc) * size_t(H);
+        if (((H & 3) == 0) &&
+            ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(d_last_trunk_hidden) & 15u) == 0u)) {
+            const float4* s4 = reinterpret_cast<const float4*>(src);
+            float4* d4 = reinterpret_cast<float4*>(d_last_trunk_hidden);
+            const int H4 = H >> 2;
+            for (int i = threadIdx.x; i < H4; i += 256) {
+                d4[i] = s4[i];
+            }
+        } else {
+            for (int i = threadIdx.x; i < H; i += 256) {
+                d_last_trunk_hidden[i] = src[i];
+            }
+        }
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -789,6 +859,77 @@ bool launch_gdp_wy_shadow_commit_layer_host_a(
         gdp_wy_shadow_flip_slot_kernel<<<1, 32, 0, stream>>>(
             args.d_base_slot_idx, args.d_accept_count, d_committed_idx, /*force_flip=*/1);
     }
+    return true;
+}
+
+bool launch_gdp_wy_shadow_commit_ingraph(
+    const GdpWyShadowInGraphCommitArgs& args,
+    GdpWyShadowStream_t stream) noexcept
+{
+    if (args.M <= 0 || args.M > args.max_m || args.max_m > kGdpWyShadowMaxM) return false;
+    if (args.K < 0 || args.K > args.M - 1) return false;
+    if (args.num_layers < 0) return false;
+    if (args.d_committed_idx == nullptr || args.d_old_idx == nullptr ||
+        args.d_accept_count == nullptr) return false;
+    if (args.num_layers > 0) {
+        if (args.H_V <= 0 || args.DK != kGdpWyShadowDk ||
+            args.DV != kGdpWyShadowDv || args.R != kGdpWyShadowR) return false;
+        if (args.ssm_slot0 == nullptr || args.ssm_slot1 == nullptr ||
+            args.ssm_slot0 == args.ssm_slot1 ||
+            args.d_commit_cache_base == nullptr || args.commit_layer_bytes == 0 ||
+            args.ssm_layer_elems == 0) return false;
+    }
+
+    // 1. Capture base slot, compute n_acc and a = n_acc + 1 on-device, and copy trunk hidden.
+    nemochonk_verify_commit_wy_scalars_kernel<<<1, 256, 0, stream>>>(
+        args.d_committed_idx,
+        args.d_old_idx,
+        args.d_accept_count,
+        args.d_gdp_ring_slot,
+        args.d_argmax,
+        args.d_toks,
+        args.d_verify_hiddens,
+        args.d_last_trunk_hidden,
+        args.K,
+        args.H);
+
+    // 2. Device-side prefix-3a commit for all GDP layers (kernels early-exit with 0 writes when a == M).
+    const bool do_conv =
+        (args.conv_slot0 != nullptr && args.conv_slot1 != nullptr &&
+         args.conv_slot0 != args.conv_slot1 && args.d_qkv_raw_hist_base != nullptr &&
+         args.conv_k > 1 && args.C > 0 && args.conv_layer_elems > 0);
+    const unsigned int conv_blocks = do_conv
+        ? static_cast<unsigned int>((args.C + 255) / 256)
+        : 0u;
+
+    for (int g = 0; g < args.num_layers; ++g) {
+        float* ssm_s0 = args.ssm_slot0 + size_t(g) * args.ssm_layer_elems;
+        float* ssm_s1 = args.ssm_slot1 + size_t(g) * args.ssm_layer_elems;
+        const uint8_t* cc_base = args.d_commit_cache_base + size_t(g) * args.commit_layer_bytes;
+        const float* d_kn = reinterpret_cast<const float*>(cc_base + args.off_kn_f32);
+        const float* d_dv = reinterpret_cast<const float*>(cc_base + args.off_dv_f32);
+        const double* d_g = reinterpret_cast<const double*>(cc_base + args.off_g_cum_f64);
+
+        gdp_wy_shadow_commit_prefix_kernel<<<static_cast<unsigned int>(args.H_V * 4), 256, 0, stream>>>(
+            d_kn, d_dv, d_g,
+            ssm_s0, ssm_s1,
+            args.d_old_idx, args.d_accept_count,
+            args.M, args.max_m, args.H_V);
+
+        if (do_conv) {
+            float* conv_s0 = args.conv_slot0 + size_t(g) * args.conv_layer_elems;
+            float* conv_s1 = args.conv_slot1 + size_t(g) * args.conv_layer_elems;
+            const float* d_raw = args.d_qkv_raw_hist_base + size_t(g) * args.qkv_raw_stride_elems;
+            gdp_wy_shadow_commit_conv_kernel<<<conv_blocks, 256, 0, stream>>>(
+                conv_s0, conv_s1,
+                d_raw, args.d_old_idx, args.d_accept_count,
+                args.M, args.C, args.conv_k - 1);
+        }
+    }
+
+    // 3. Flip committed slot via base ^ 1 (never (base + n_acc) % 2!).
+    gdp_wy_shadow_flip_slot_kernel<<<1, 32, 0, stream>>>(
+        args.d_old_idx, args.d_accept_count, args.d_committed_idx, /*force_flip=*/-1);
     return true;
 }
 

@@ -963,6 +963,22 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_gdp_wy_wmma_cpu COMMAND test_gdp_wy_wmma_cpu)
 
+    # CPU-only: Wave-12A Megapaket #8 P3-D Ryzen 9 7950X3D AVX-512 VNNI 0-FN SID-Cache 8M Indexer.
+    add_executable(test_avx512_indexer_cpu tests/test_avx512_indexer_cpu.cpp)
+    target_include_directories(test_avx512_indexer_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        target_compile_options(test_avx512_indexer_cpu PRIVATE -march=native)
+    endif()
+    target_link_libraries(test_avx512_indexer_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_avx512_indexer_cpu COMMAND test_avx512_indexer_cpu)
+
+    # CPU-only: Wave-12A Modell Gap-C 28KiB MoE Router-Thermo Overlay & Packet #15 Specialist Gate.
+    add_executable(test_router_thermo_cpu tests/test_router_thermo_cpu.cpp)
+    target_include_directories(test_router_thermo_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_router_thermo_cpu COMMAND test_router_thermo_cpu)
+
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
     target_include_directories(test_gdp_wy_shadow_cpu PRIVATE

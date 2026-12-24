@@ -34,6 +34,7 @@
 #if defined(_WIN32)
 #include <fcntl.h>
 #include <io.h>
+#include <malloc.h>
 #include <process.h>
 #include <sys/stat.h>
 #ifndef WIN32_LEAN_AND_MEAN
@@ -42,6 +43,9 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -50,15 +54,70 @@ namespace hf {
 namespace mslot {
 
 constexpr uint64_t kMslotMagic          = 0x31544F4C53474D4EULL; // "NMGSLOT1"
-constexpr uint32_t kMslotFormatVersion  = 2u; // v2: adds 3-LoRA Slot-0/Slot-1/cold metadata in MslotRuntimeLoraMeta
-constexpr uint32_t kMslotEndianTag      = 0x01020304u;
-constexpr uint64_t kMslotPayloadAlign   = 4096ULL;
-constexpr uint32_t kMslotHashChunkBytes = 16u << 20; // 16 MiB chunked BLAKE3-256 Merkle leaves
+constexpr uint32_t kMslotFormatVersionV1 = 1u;
+constexpr uint32_t kMslotFormatVersionV2 = 2u; // v2: adds 3-LoRA Slot-0/Slot-1/cold metadata in MslotRuntimeLoraMeta
+constexpr uint32_t kMslotFormatVersion   = 3u; // v3: adds 3-LoRA / OpDiag / Decensor header & metadata identity fingerprints
+constexpr uint32_t kMslotV3ExtBytes      = 4u + 6u * 32u; // uint32 flags + 6 x 256-bit identity hashes
+constexpr uint32_t kMslotEndianTag       = 0x01020304u;
+constexpr uint64_t kMslotPayloadAlign    = 4096ULL;
+constexpr uint32_t kMslotHashChunkBytes  = 16u << 20; // 16 MiB chunked BLAKE3-256 Merkle leaves
 constexpr int      kMslotDefaultStagingMiB = 256;
 constexpr int      kMslotMinStagingMiB     = 32;
 constexpr int      kMslotMaxStagingMiB     = 768;
 
+inline bool is_supported_mslot_version(uint32_t ver) noexcept {
+    return ver == kMslotFormatVersionV1 ||
+           ver == kMslotFormatVersionV2 ||
+           ver == kMslotFormatVersion;
+}
+
 using Hash256 = std::array<uint8_t, 32>;
+
+namespace v3_flag {
+constexpr uint32_t kHasSlot0     = 1u << 0;
+constexpr uint32_t kHasSlot1     = 1u << 1;
+constexpr uint32_t kHasSlot2Cold = 1u << 2;
+constexpr uint32_t kHasOpdiag1   = 1u << 3;
+constexpr uint32_t kHasOpdiag2   = 1u << 4;
+constexpr uint32_t kHasDecensor  = 1u << 5;
+constexpr uint32_t kAllKnown     = kHasSlot0 | kHasSlot1 | kHasSlot2Cold |
+                                   kHasOpdiag1 | kHasOpdiag2 | kHasDecensor;
+} // namespace v3_flag
+
+struct MslotV3LoraIdentity {
+    uint32_t flags = 0; // bitmask of v3_flag::*
+    Hash256  slot0_fp{};
+    Hash256  slot1_fp{};
+    Hash256  slot2_cold_fp{};
+    Hash256  opdiag1_fp{};
+    Hash256  opdiag2_fp{};
+    Hash256  decensor_fp{};
+
+    bool has_slot0() const noexcept      { return (flags & v3_flag::kHasSlot0) != 0; }
+    bool has_slot1() const noexcept      { return (flags & v3_flag::kHasSlot1) != 0; }
+    bool has_slot2_cold() const noexcept { return (flags & v3_flag::kHasSlot2Cold) != 0; }
+    bool has_opdiag1() const noexcept    { return (flags & v3_flag::kHasOpdiag1) != 0; }
+    bool has_opdiag2() const noexcept    { return (flags & v3_flag::kHasOpdiag2) != 0; }
+    bool has_decensor() const noexcept   { return (flags & v3_flag::kHasDecensor) != 0; }
+    bool has_any() const noexcept        { return (flags & v3_flag::kAllKnown) != 0; }
+
+    bool operator==(const MslotV3LoraIdentity& o) const noexcept {
+        return flags == o.flags &&
+               slot0_fp == o.slot0_fp &&
+               slot1_fp == o.slot1_fp &&
+               slot2_cold_fp == o.slot2_cold_fp &&
+               opdiag1_fp == o.opdiag1_fp &&
+               opdiag2_fp == o.opdiag2_fp &&
+               decensor_fp == o.decensor_fp;
+    }
+    bool operator!=(const MslotV3LoraIdentity& o) const noexcept { return !(*this == o); }
+};
+
+inline uint64_t hash256_tag64(const Hash256& h) noexcept {
+    uint64_t v = 0;
+    std::memcpy(&v, h.data(), sizeof(v));
+    return v;
+}
 
 enum class MslotStatus : uint8_t {
     Hit = 0,
@@ -344,9 +403,120 @@ struct MslotHeader {
     uint8_t  fingerprint[32] = {};
     uint8_t  meta_hash[32] = {};
     uint8_t  payload_hash[32] = {};
-    uint8_t  reserved[72] = {};
+    // v3 3-LoRA / OpDiag / Decensor header extension (zeroed in v1/v2).
+    uint32_t v3_flags = 0;
+    uint32_t v3_ext_bytes = 0;
+    uint64_t v3_slot0_fp = 0;
+    uint64_t v3_slot1_fp = 0;
+    uint64_t v3_slot2_cold_fp = 0;
+    uint64_t v3_opdiag1_fp = 0;
+    uint64_t v3_opdiag2_fp = 0;
+    uint64_t v3_decensor_fp = 0;
+    uint8_t  reserved[16] = {};
 };
 static_assert(sizeof(MslotHeader) == 256, "MslotHeader must be exactly 256 bytes");
+
+inline void fill_v3_header_from_identity(MslotHeader& hdr, const MslotV3LoraIdentity& id) noexcept {
+    hdr.v3_flags = id.flags & v3_flag::kAllKnown;
+    hdr.v3_ext_bytes = kMslotV3ExtBytes;
+    hdr.v3_slot0_fp = id.has_slot0() ? hash256_tag64(id.slot0_fp) : 0ULL;
+    hdr.v3_slot1_fp = id.has_slot1() ? hash256_tag64(id.slot1_fp) : 0ULL;
+    hdr.v3_slot2_cold_fp = id.has_slot2_cold() ? hash256_tag64(id.slot2_cold_fp) : 0ULL;
+    hdr.v3_opdiag1_fp = id.has_opdiag1() ? hash256_tag64(id.opdiag1_fp) : 0ULL;
+    hdr.v3_opdiag2_fp = id.has_opdiag2() ? hash256_tag64(id.opdiag2_fp) : 0ULL;
+    hdr.v3_decensor_fp = id.has_decensor() ? hash256_tag64(id.decensor_fp) : 0ULL;
+}
+
+inline bool validate_v3_header_against_identity(
+    const MslotHeader& hdr, const MslotV3LoraIdentity& id, std::string& reason_out) noexcept
+{
+    if (hdr.v3_ext_bytes != kMslotV3ExtBytes) {
+        reason_out = "v3_ext_bytes_mismatch";
+        return false;
+    }
+    if ((hdr.v3_flags & ~v3_flag::kAllKnown) != 0 || (id.flags & ~v3_flag::kAllKnown) != 0) {
+        reason_out = "v3_unknown_flags";
+        return false;
+    }
+    if (hdr.v3_flags != id.flags) {
+        reason_out = "v3_flags_header_meta_mismatch";
+        return false;
+    }
+    if (hdr.v3_slot0_fp != (id.has_slot0() ? hash256_tag64(id.slot0_fp) : 0ULL) ||
+        hdr.v3_slot1_fp != (id.has_slot1() ? hash256_tag64(id.slot1_fp) : 0ULL) ||
+        hdr.v3_slot2_cold_fp != (id.has_slot2_cold() ? hash256_tag64(id.slot2_cold_fp) : 0ULL) ||
+        hdr.v3_opdiag1_fp != (id.has_opdiag1() ? hash256_tag64(id.opdiag1_fp) : 0ULL) ||
+        hdr.v3_opdiag2_fp != (id.has_opdiag2() ? hash256_tag64(id.opdiag2_fp) : 0ULL) ||
+        hdr.v3_decensor_fp != (id.has_decensor() ? hash256_tag64(id.decensor_fp) : 0ULL)) {
+        reason_out = "v3_fp_tag_header_meta_mismatch";
+        return false;
+    }
+    return true;
+}
+
+inline bool validate_v3_identity_match(
+    uint32_t file_version,
+    const MslotV3LoraIdentity& file_id,
+    const MslotV3LoraIdentity& expected,
+    std::string& reason_out)
+{
+    if (file_version < kMslotFormatVersion) {
+        if (expected.has_any()) {
+            reason_out = "legacy_mslot_missing_v3_lora_identity";
+            return false;
+        }
+        return true;
+    }
+    if (file_id.has_slot0() != expected.has_slot0()) {
+        reason_out = "slot0_presence_mismatch";
+        return false;
+    }
+    if (expected.has_slot0() && file_id.slot0_fp != expected.slot0_fp) {
+        reason_out = "slot0_fp_mismatch";
+        return false;
+    }
+    if (file_id.has_slot1() != expected.has_slot1()) {
+        reason_out = "slot1_presence_mismatch";
+        return false;
+    }
+    if (expected.has_slot1() && file_id.slot1_fp != expected.slot1_fp) {
+        reason_out = "slot1_fp_mismatch";
+        return false;
+    }
+    if (file_id.has_slot2_cold() != expected.has_slot2_cold()) {
+        reason_out = "slot2_cold_presence_mismatch";
+        return false;
+    }
+    if (expected.has_slot2_cold() && file_id.slot2_cold_fp != expected.slot2_cold_fp) {
+        reason_out = "slot2_cold_fp_mismatch";
+        return false;
+    }
+    if (file_id.has_opdiag1() != expected.has_opdiag1()) {
+        reason_out = "opdiag1_presence_mismatch";
+        return false;
+    }
+    if (expected.has_opdiag1() && file_id.opdiag1_fp != expected.opdiag1_fp) {
+        reason_out = "opdiag1_fp_mismatch";
+        return false;
+    }
+    if (file_id.has_opdiag2() != expected.has_opdiag2()) {
+        reason_out = "opdiag2_presence_mismatch";
+        return false;
+    }
+    if (expected.has_opdiag2() && file_id.opdiag2_fp != expected.opdiag2_fp) {
+        reason_out = "opdiag2_fp_mismatch";
+        return false;
+    }
+    if (file_id.has_decensor() != expected.has_decensor()) {
+        reason_out = "decensor_presence_mismatch";
+        return false;
+    }
+    if (expected.has_decensor() && file_id.decensor_fp != expected.decensor_fp) {
+        reason_out = "decensor_fp_mismatch";
+        return false;
+    }
+    return true;
+}
 
 struct MslotSpan {
     uint64_t arena_off = 0;
@@ -781,6 +951,7 @@ struct MslotEngineMeta {
     std::vector<std::vector<float>> moe_router_biases_host;
     MslotMoeMeta moe{};
     std::vector<MslotSpan> spans;
+    MslotV3LoraIdentity v3_lora_id{};
 };
 
 namespace detail {
@@ -860,12 +1031,34 @@ inline bool read_lora_slot_table(MetaReader& r, std::vector<MslotRuntimeLoraSlot
     return true;
 }
 
+inline void write_v3_identity(MetaWriter& w, const MslotV3LoraIdentity& id) {
+    w.write_u32(id.flags & v3_flag::kAllKnown);
+    w.write_bytes(id.slot0_fp.data(), id.slot0_fp.size());
+    w.write_bytes(id.slot1_fp.data(), id.slot1_fp.size());
+    w.write_bytes(id.slot2_cold_fp.data(), id.slot2_cold_fp.size());
+    w.write_bytes(id.opdiag1_fp.data(), id.opdiag1_fp.size());
+    w.write_bytes(id.opdiag2_fp.data(), id.opdiag2_fp.size());
+    w.write_bytes(id.decensor_fp.data(), id.decensor_fp.size());
+}
+
+inline bool read_v3_identity(MetaReader& r, MslotV3LoraIdentity& id) noexcept {
+    if (!r.read_u32(id.flags) || (id.flags & ~v3_flag::kAllKnown) != 0) return false;
+    return r.read_bytes(id.slot0_fp.data(), id.slot0_fp.size()) &&
+           r.read_bytes(id.slot1_fp.data(), id.slot1_fp.size()) &&
+           r.read_bytes(id.slot2_cold_fp.data(), id.slot2_cold_fp.size()) &&
+           r.read_bytes(id.opdiag1_fp.data(), id.opdiag1_fp.size()) &&
+           r.read_bytes(id.opdiag2_fp.data(), id.opdiag2_fp.size()) &&
+           r.read_bytes(id.decensor_fp.data(), id.decensor_fp.size());
+}
+
 } // namespace detail
 
-inline std::vector<uint8_t> serialize_engine_meta(const MslotEngineMeta& m) {
+inline std::vector<uint8_t> serialize_engine_meta(
+    const MslotEngineMeta& m, uint32_t format_version = kMslotFormatVersion)
+{
     MetaWriter w;
     w.buf.reserve(64u << 10);
-    w.write_u32(kMslotFormatVersion);
+    w.write_u32(format_version);
     w.write_u64(m.weights_end_off);
     w.write_u64(m.moe_vram_off);
     w.write_u64(m.moe_vram_rem);
@@ -1006,39 +1199,41 @@ inline std::vector<uint8_t> serialize_engine_meta(const MslotEngineMeta& m) {
             detail::write_lora_slot_table(w, tbl);
         }
         // v2 3-LoRA extensions (Slot 0 OPSDC, Slot 1 Living Core, Slot 2 cold staging)
-        w.write_u8(m.rt_lora.has_slot0);
-        if (m.rt_lora.has_slot0) {
-            w.write_str(m.rt_lora.slot0_name);
-            w.write_f32(m.rt_lora.slot0_alpha);
-            w.write_f32(m.rt_lora.slot0_base_scale);
-            w.write_hash128(m.rt_lora.slot0_content_hash);
-            w.write_u64(m.rt_lora.slot0_weights_arena_off);
-            w.write_u64(m.rt_lora.slot0_weights_bytes);
-            w.write_u64(m.rt_lora.slot0_slots_arena_off);
-            w.write_u64(m.rt_lora.slot0_vram_bytes);
-            detail::write_lora_slot_table(w, m.rt_lora.slot0_base_table);
-            detail::write_lora_slot_table(w, m.rt_lora.slot0_table);
-        }
-        w.write_u8(m.rt_lora.has_slot1);
-        if (m.rt_lora.has_slot1) {
-            w.write_str(m.rt_lora.slot1_name);
-            w.write_f32(m.rt_lora.slot1_scale);
-            w.write_hash128(m.rt_lora.slot1_hash);
-            w.write_u64(m.rt_lora.slot1_weights_arena_off);
-            w.write_u64(m.rt_lora.slot1_weights_bytes);
-            w.write_u64(m.rt_lora.slot1_slots_arena_off);
-            w.write_u64(m.rt_lora.slot1_vram_bytes);
-            detail::write_lora_slot_table(w, m.rt_lora.slot1_table);
-        }
-        w.write_u8(m.rt_lora.has_slot2_cold);
-        if (m.rt_lora.has_slot2_cold) {
-            w.write_u64(m.rt_lora.slot2_cold_weights_arena_off);
-            w.write_u64(m.rt_lora.slot2_cold_weights_bytes);
-            w.write_u64(m.rt_lora.slot2_cold_slots_arena_off);
-        }
-        w.write_u32(static_cast<uint32_t>(m.rt_lora.slot2_resident.size()));
-        if (!m.rt_lora.slot2_resident.empty()) {
-            w.write_bytes(m.rt_lora.slot2_resident.data(), m.rt_lora.slot2_resident.size());
+        if (format_version >= kMslotFormatVersionV2) {
+            w.write_u8(m.rt_lora.has_slot0);
+            if (m.rt_lora.has_slot0) {
+                w.write_str(m.rt_lora.slot0_name);
+                w.write_f32(m.rt_lora.slot0_alpha);
+                w.write_f32(m.rt_lora.slot0_base_scale);
+                w.write_hash128(m.rt_lora.slot0_content_hash);
+                w.write_u64(m.rt_lora.slot0_weights_arena_off);
+                w.write_u64(m.rt_lora.slot0_weights_bytes);
+                w.write_u64(m.rt_lora.slot0_slots_arena_off);
+                w.write_u64(m.rt_lora.slot0_vram_bytes);
+                detail::write_lora_slot_table(w, m.rt_lora.slot0_base_table);
+                detail::write_lora_slot_table(w, m.rt_lora.slot0_table);
+            }
+            w.write_u8(m.rt_lora.has_slot1);
+            if (m.rt_lora.has_slot1) {
+                w.write_str(m.rt_lora.slot1_name);
+                w.write_f32(m.rt_lora.slot1_scale);
+                w.write_hash128(m.rt_lora.slot1_hash);
+                w.write_u64(m.rt_lora.slot1_weights_arena_off);
+                w.write_u64(m.rt_lora.slot1_weights_bytes);
+                w.write_u64(m.rt_lora.slot1_slots_arena_off);
+                w.write_u64(m.rt_lora.slot1_vram_bytes);
+                detail::write_lora_slot_table(w, m.rt_lora.slot1_table);
+            }
+            w.write_u8(m.rt_lora.has_slot2_cold);
+            if (m.rt_lora.has_slot2_cold) {
+                w.write_u64(m.rt_lora.slot2_cold_weights_arena_off);
+                w.write_u64(m.rt_lora.slot2_cold_weights_bytes);
+                w.write_u64(m.rt_lora.slot2_cold_slots_arena_off);
+            }
+            w.write_u32(static_cast<uint32_t>(m.rt_lora.slot2_resident.size()));
+            if (!m.rt_lora.slot2_resident.empty()) {
+                w.write_bytes(m.rt_lora.slot2_resident.data(), m.rt_lora.slot2_resident.size());
+            }
         }
     }
 
@@ -1124,14 +1319,20 @@ inline std::vector<uint8_t> serialize_engine_meta(const MslotEngineMeta& m) {
         w.write_u64(sp.arena_off);
         w.write_u64(sp.size_bytes);
     }
+    if (format_version >= kMslotFormatVersion) {
+        detail::write_v3_identity(w, m.v3_lora_id);
+    }
     return w.buf;
 }
 
-inline bool deserialize_engine_meta(const uint8_t* data, size_t len, MslotEngineMeta& m) {
+inline bool deserialize_engine_meta(
+    const uint8_t* data, size_t len, MslotEngineMeta& m, uint32_t* out_version = nullptr)
+{
     m = {};
     MetaReader r(data, len);
     uint32_t ver = 0;
-    if (!r.read_u32(ver) || ver != kMslotFormatVersion) return false;
+    if (!r.read_u32(ver) || !is_supported_mslot_version(ver)) return false;
+    if (out_version) *out_version = ver;
     if (!r.read_u64(m.weights_end_off) ||
         !r.read_u64(m.moe_vram_off) ||
         !r.read_u64(m.moe_vram_rem) ||
@@ -1294,46 +1495,48 @@ inline bool deserialize_engine_meta(const uint8_t* data, size_t len, MslotEngine
                 return false;
             }
         }
-        if (!r.read_u8(m.rt_lora.has_slot0) || m.rt_lora.has_slot0 > 1u) return false;
-        if (m.rt_lora.has_slot0) {
-            if (!r.read_str(m.rt_lora.slot0_name, 1024u) ||
-                !r.read_f32(m.rt_lora.slot0_alpha) ||
-                !r.read_f32(m.rt_lora.slot0_base_scale) ||
-                !r.read_hash128(m.rt_lora.slot0_content_hash) ||
-                !r.read_u64(m.rt_lora.slot0_weights_arena_off) ||
-                !r.read_u64(m.rt_lora.slot0_weights_bytes) ||
-                !r.read_u64(m.rt_lora.slot0_slots_arena_off) ||
-                !r.read_u64(m.rt_lora.slot0_vram_bytes) ||
-                !detail::read_lora_slot_table(r, m.rt_lora.slot0_base_table) ||
-                !detail::read_lora_slot_table(r, m.rt_lora.slot0_table)) {
-                return false;
+        if (ver >= kMslotFormatVersionV2) {
+            if (!r.read_u8(m.rt_lora.has_slot0) || m.rt_lora.has_slot0 > 1u) return false;
+            if (m.rt_lora.has_slot0) {
+                if (!r.read_str(m.rt_lora.slot0_name, 1024u) ||
+                    !r.read_f32(m.rt_lora.slot0_alpha) ||
+                    !r.read_f32(m.rt_lora.slot0_base_scale) ||
+                    !r.read_hash128(m.rt_lora.slot0_content_hash) ||
+                    !r.read_u64(m.rt_lora.slot0_weights_arena_off) ||
+                    !r.read_u64(m.rt_lora.slot0_weights_bytes) ||
+                    !r.read_u64(m.rt_lora.slot0_slots_arena_off) ||
+                    !r.read_u64(m.rt_lora.slot0_vram_bytes) ||
+                    !detail::read_lora_slot_table(r, m.rt_lora.slot0_base_table) ||
+                    !detail::read_lora_slot_table(r, m.rt_lora.slot0_table)) {
+                    return false;
+                }
             }
-        }
-        if (!r.read_u8(m.rt_lora.has_slot1) || m.rt_lora.has_slot1 > 1u) return false;
-        if (m.rt_lora.has_slot1) {
-            if (!r.read_str(m.rt_lora.slot1_name, 1024u) ||
-                !r.read_f32(m.rt_lora.slot1_scale) ||
-                !r.read_hash128(m.rt_lora.slot1_hash) ||
-                !r.read_u64(m.rt_lora.slot1_weights_arena_off) ||
-                !r.read_u64(m.rt_lora.slot1_weights_bytes) ||
-                !r.read_u64(m.rt_lora.slot1_slots_arena_off) ||
-                !r.read_u64(m.rt_lora.slot1_vram_bytes) ||
-                !detail::read_lora_slot_table(r, m.rt_lora.slot1_table)) {
-                return false;
+            if (!r.read_u8(m.rt_lora.has_slot1) || m.rt_lora.has_slot1 > 1u) return false;
+            if (m.rt_lora.has_slot1) {
+                if (!r.read_str(m.rt_lora.slot1_name, 1024u) ||
+                    !r.read_f32(m.rt_lora.slot1_scale) ||
+                    !r.read_hash128(m.rt_lora.slot1_hash) ||
+                    !r.read_u64(m.rt_lora.slot1_weights_arena_off) ||
+                    !r.read_u64(m.rt_lora.slot1_weights_bytes) ||
+                    !r.read_u64(m.rt_lora.slot1_slots_arena_off) ||
+                    !r.read_u64(m.rt_lora.slot1_vram_bytes) ||
+                    !detail::read_lora_slot_table(r, m.rt_lora.slot1_table)) {
+                    return false;
+                }
             }
-        }
-        if (!r.read_u8(m.rt_lora.has_slot2_cold) || m.rt_lora.has_slot2_cold > 1u) return false;
-        if (m.rt_lora.has_slot2_cold) {
-            if (!r.read_u64(m.rt_lora.slot2_cold_weights_arena_off) ||
-                !r.read_u64(m.rt_lora.slot2_cold_weights_bytes) ||
-                !r.read_u64(m.rt_lora.slot2_cold_slots_arena_off)) {
-                return false;
+            if (!r.read_u8(m.rt_lora.has_slot2_cold) || m.rt_lora.has_slot2_cold > 1u) return false;
+            if (m.rt_lora.has_slot2_cold) {
+                if (!r.read_u64(m.rt_lora.slot2_cold_weights_arena_off) ||
+                    !r.read_u64(m.rt_lora.slot2_cold_weights_bytes) ||
+                    !r.read_u64(m.rt_lora.slot2_cold_slots_arena_off)) {
+                    return false;
+                }
             }
+            uint32_t n_res = 0;
+            if (!r.read_u32(n_res) || n_res > 257u) return false;
+            m.rt_lora.slot2_resident.resize(n_res);
+            if (n_res > 0 && !r.read_bytes(m.rt_lora.slot2_resident.data(), n_res)) return false;
         }
-        uint32_t n_res = 0;
-        if (!r.read_u32(n_res) || n_res > 257u) return false;
-        m.rt_lora.slot2_resident.resize(n_res);
-        if (n_res > 0 && !r.read_bytes(m.rt_lora.slot2_resident.data(), n_res)) return false;
     }
 
     uint32_t n_bias_layers = 0;
@@ -1437,6 +1640,9 @@ inline bool deserialize_engine_meta(const uint8_t* data, size_t len, MslotEngine
     for (uint32_t i = 0; i < n_spans; ++i) {
         if (!r.read_u64(m.spans[i].arena_off) || !r.read_u64(m.spans[i].size_bytes)) return false;
     }
+    if (ver >= kMslotFormatVersion) {
+        if (!detail::read_v3_identity(r, m.v3_lora_id)) return false;
+    }
     return r.remaining() == 0;
 }
 
@@ -1511,7 +1717,32 @@ struct MslotFingerprintInputs {
 
     // Sorted (KEY, VALUE) pairs for layout-affecting NEFON_EXL3_* / NEFON_NEMOCHONK_* env flags
     std::vector<std::pair<std::string, std::string>> env_flags;
+
+    // v3 3-LoRA / OpDiag / Decensor identity fingerprints (default empty/zero for backward compat).
+    bool    has_slot0 = false;
+    Hash256 slot0_fp{};
+    bool    has_slot1 = false;
+    Hash256 slot1_fp{};
+    bool    has_slot2_cold = false;
+    Hash256 slot2_cold_fp{};
+    bool    has_opdiag1 = false;
+    Hash256 opdiag1_fp{};
+    bool    has_opdiag2 = false;
+    Hash256 opdiag2_fp{};
+    bool    has_decensor = false;
+    Hash256 decensor_fp{};
 };
+
+inline MslotV3LoraIdentity build_v3_lora_identity(const MslotFingerprintInputs& in) noexcept {
+    MslotV3LoraIdentity id;
+    if (in.has_slot0)      { id.flags |= v3_flag::kHasSlot0;     id.slot0_fp = in.slot0_fp; }
+    if (in.has_slot1)      { id.flags |= v3_flag::kHasSlot1;     id.slot1_fp = in.slot1_fp; }
+    if (in.has_slot2_cold) { id.flags |= v3_flag::kHasSlot2Cold; id.slot2_cold_fp = in.slot2_cold_fp; }
+    if (in.has_opdiag1)    { id.flags |= v3_flag::kHasOpdiag1;   id.opdiag1_fp = in.opdiag1_fp; }
+    if (in.has_opdiag2)    { id.flags |= v3_flag::kHasOpdiag2;   id.opdiag2_fp = in.opdiag2_fp; }
+    if (in.has_decensor)   { id.flags |= v3_flag::kHasDecensor;  id.decensor_fp = in.decensor_fp; }
+    return id;
+}
 
 namespace detail {
 
@@ -1679,11 +1910,13 @@ inline std::vector<ManifestFileEntry> collect_lora_manifest(const std::string& l
     return out;
 }
 
-inline Hash256 compute_mslot_fingerprint(const MslotFingerprintInputs& in) {
+inline Hash256 compute_mslot_fingerprint_versioned(
+    const MslotFingerprintInputs& in, uint32_t format_version)
+{
     MetaWriter w;
     w.buf.reserve(4096);
     w.write_u64(kMslotMagic);
-    w.write_u32(kMslotFormatVersion);
+    w.write_u32(format_version);
     w.write_u32(static_cast<uint32_t>(sizeof(void*)));
     w.write_u32(kMslotEndianTag);
 
@@ -1767,7 +2000,14 @@ inline Hash256 compute_mslot_fingerprint(const MslotFingerprintInputs& in) {
         w.write_str(k);
         w.write_str(v);
     }
+    if (format_version >= kMslotFormatVersion) {
+        detail::write_v3_identity(w, build_v3_lora_identity(in));
+    }
     return blake3_256(w.buf.data(), w.buf.size());
+}
+
+inline Hash256 compute_mslot_fingerprint(const MslotFingerprintInputs& in) {
+    return compute_mslot_fingerprint_versioned(in, kMslotFormatVersion);
 }
 
 inline std::string resolve_mslot_path(const std::string& raw_path, const Hash256& fp) {
@@ -1882,6 +2122,120 @@ inline void advise_sequential(int fd, uint64_t size_bytes) noexcept {
 #endif
 }
 
+inline bool odirect_env_enabled() noexcept {
+    const char* v = hf::env::get("NEFON_MSLOT_ODIRECT");
+    if (!v || v[0] == '\0') return true;
+    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
+             std::strcmp(v, "FALSE") == 0 || std::strcmp(v, "off") == 0 ||
+             std::strcmp(v, "OFF") == 0 || std::strcmp(v, "no") == 0 ||
+             std::strcmp(v, "NO") == 0);
+}
+
+inline void* alloc_aligned_buf(size_t bytes, size_t align = kMslotPayloadAlign) noexcept {
+    if (bytes == 0) return nullptr;
+    if (align < sizeof(void*)) align = sizeof(void*);
+#if defined(_WIN32)
+    return ::_aligned_malloc(bytes, align);
+#else
+    void* p = nullptr;
+    if (::posix_memalign(&p, align, bytes) != 0) return nullptr;
+    return p;
+#endif
+}
+
+inline void free_aligned_buf(void* p) noexcept {
+    if (!p) return;
+#if defined(_WIN32)
+    ::_aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+
+inline bool is_aligned_for_direct(
+    const void* buf, uint64_t file_off, size_t len, size_t align = kMslotPayloadAlign) noexcept
+{
+    if (!buf || align == 0 || (align & (align - 1)) != 0) return false;
+    const size_t mask = align - 1;
+    return (reinterpret_cast<uintptr_t>(buf) & mask) == 0 &&
+           (file_off & mask) == 0 &&
+           (len & mask) == 0;
+}
+
+inline int open_read_direct(const std::string& path) noexcept {
+#if defined(__linux__) && defined(O_DIRECT)
+    if (path.empty()) return -1;
+    return ::open(path.c_str(), O_RDONLY | O_DIRECT);
+#else
+    (void)path;
+    return -1;
+#endif
+}
+
+struct MslotResidencyInfo {
+    bool     supported = false;
+    bool     is_warm = false;
+    uint64_t resident_pages = 0;
+    uint64_t total_pages = 0;
+    double   fraction = 0.0;
+};
+
+// Probes Linux page-cache residency via mincore() in bounded 256 MiB windows.
+// Clean portable fallback on Windows / non-Linux (supported=false, is_warm=false).
+inline MslotResidencyInfo probe_file_residency(
+    int fd, uint64_t offset, uint64_t length, double warm_threshold = 0.90) noexcept
+{
+    MslotResidencyInfo info;
+#if defined(__linux__)
+    if (fd < 0 || length == 0) return info;
+    const long ps_raw = ::sysconf(_SC_PAGESIZE);
+    const uint64_t page_sz = (ps_raw > 0) ? static_cast<uint64_t>(ps_raw) : 4096ULL;
+    const uint64_t map_start = offset & ~(page_sz - 1ULL);
+    const uint64_t end_off = offset + length;
+    if (end_off < offset) return info;
+    const uint64_t map_end = (end_off + page_sz - 1ULL) & ~(page_sz - 1ULL);
+    const uint64_t total_bytes = map_end - map_start;
+    constexpr uint64_t kWindowBytes = 256ULL << 20;
+
+    std::vector<unsigned char> vec;
+    uint64_t cur = map_start;
+    while (cur < map_end) {
+        const uint64_t win_len = std::min<uint64_t>(kWindowBytes, map_end - cur);
+        const size_t n_pages = static_cast<size_t>(win_len / page_sz);
+        if (n_pages == 0) break;
+        void* addr = ::mmap(nullptr, static_cast<size_t>(win_len), PROT_READ, MAP_PRIVATE,
+                            fd, static_cast<off_t>(cur));
+        if (addr == MAP_FAILED) {
+            return MslotResidencyInfo{};
+        }
+        vec.resize(n_pages);
+        const int rc = ::mincore(addr, static_cast<size_t>(win_len), vec.data());
+        (void)::munmap(addr, static_cast<size_t>(win_len));
+        if (rc != 0) {
+            return MslotResidencyInfo{};
+        }
+        uint64_t win_res = 0;
+        for (unsigned char b : vec) {
+            win_res += (b & 1u);
+        }
+        info.resident_pages += win_res;
+        info.total_pages += n_pages;
+        cur += win_len;
+    }
+    if (total_bytes > 0 && info.total_pages > 0) {
+        info.supported = true;
+        info.fraction = static_cast<double>(info.resident_pages) / static_cast<double>(info.total_pages);
+        info.is_warm = (info.fraction >= warm_threshold);
+    }
+#else
+    (void)fd;
+    (void)offset;
+    (void)length;
+    (void)warm_threshold;
+#endif
+    return info;
+}
+
 inline bool pread_all(int fd, void* dst, size_t nbytes, uint64_t off) noexcept {
     auto* p = static_cast<uint8_t*>(dst);
     size_t done = 0;
@@ -1903,6 +2257,77 @@ inline bool pread_all(int fd, void* dst, size_t nbytes, uint64_t off) noexcept {
         done += static_cast<size_t>(n);
 #endif
     }
+    return true;
+}
+
+// Fast sequential chunk reader: uses O_DIRECT on aligned head chunks when preferred
+// (e.g. cold VHDX cache miss), splits any unaligned tail onto fd_buffered, and falls
+// back transparently to buffered pread_all on alignment mismatch or unsupported FS.
+inline bool pread_chunk_fast(
+    int fd_buffered,
+    int fd_direct,
+    void* dst,
+    size_t nbytes,
+    uint64_t off,
+    bool prefer_direct,
+    uint64_t* direct_bytes_out = nullptr,
+    uint64_t* buffered_bytes_out = nullptr,
+    size_t direct_chunk_bytes = 8u << 20) noexcept
+{
+    if (nbytes == 0) return true;
+#if defined(__linux__) && defined(O_DIRECT)
+    if (prefer_direct && fd_direct >= 0 &&
+        (reinterpret_cast<uintptr_t>(dst) & (kMslotPayloadAlign - 1ULL)) == 0 &&
+        (off & (kMslotPayloadAlign - 1ULL)) == 0 &&
+        nbytes >= kMslotPayloadAlign)
+    {
+        const size_t aligned_len = nbytes & ~(kMslotPayloadAlign - 1ULL);
+        const size_t tail_len = nbytes - aligned_len;
+        const size_t step = std::max<size_t>(kMslotPayloadAlign, direct_chunk_bytes & ~(kMslotPayloadAlign - 1ULL));
+        auto* p = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        bool direct_ok = true;
+        while (done < aligned_len) {
+            const size_t req = std::min(step, aligned_len - done);
+            size_t sub_done = 0;
+            while (sub_done < req) {
+                const ssize_t n = ::pread(fd_direct, p + done + sub_done, req - sub_done,
+                                          static_cast<off_t>(off + done + sub_done));
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    direct_ok = false;
+                    break;
+                }
+                if (n == 0) {
+                    direct_ok = false;
+                    break;
+                }
+                sub_done += static_cast<size_t>(n);
+            }
+            if (!direct_ok) break;
+            done += req;
+        }
+        if (direct_ok) {
+            if (direct_bytes_out) *direct_bytes_out += done;
+            if (tail_len > 0) {
+                if (!pread_all(fd_buffered, p + aligned_len, tail_len, off + aligned_len)) return false;
+                if (buffered_bytes_out) *buffered_bytes_out += tail_len;
+            }
+            return true;
+        }
+        // Fallback: finish remaining range via buffered fd.
+        if (done > 0 && direct_bytes_out) *direct_bytes_out += done;
+        if (!pread_all(fd_buffered, p + done, nbytes - done, off + done)) return false;
+        if (buffered_bytes_out) *buffered_bytes_out += (nbytes - done);
+        return true;
+    }
+#else
+    (void)fd_direct;
+    (void)prefer_direct;
+    (void)direct_chunk_bytes;
+#endif
+    if (!pread_all(fd_buffered, dst, nbytes, off)) return false;
+    if (buffered_bytes_out) *buffered_bytes_out += nbytes;
     return true;
 }
 
@@ -1962,18 +2387,21 @@ inline bool atomic_rename(const std::string& tmp_path, const std::string& final_
 struct MslotOpenResult {
     MslotStatus status = MslotStatus::MissNotFound;
     std::string reason;
+    std::string path;
     int fd = -1;
     uint64_t file_bytes = 0;
     MslotHeader header{};
     MslotEngineMeta meta{};
+    os_io::MslotResidencyInfo residency{};
 
     MslotOpenResult() = default;
     ~MslotOpenResult() { close(); }
     MslotOpenResult(const MslotOpenResult&) = delete;
     MslotOpenResult& operator=(const MslotOpenResult&) = delete;
     MslotOpenResult(MslotOpenResult&& o) noexcept
-        : status(o.status), reason(std::move(o.reason)), fd(o.fd),
-          file_bytes(o.file_bytes), header(o.header), meta(std::move(o.meta)) {
+        : status(o.status), reason(std::move(o.reason)), path(std::move(o.path)), fd(o.fd),
+          file_bytes(o.file_bytes), header(o.header), meta(std::move(o.meta)),
+          residency(o.residency) {
         o.fd = -1;
     }
     MslotOpenResult& operator=(MslotOpenResult&& o) noexcept {
@@ -1981,10 +2409,12 @@ struct MslotOpenResult {
             close();
             status = o.status;
             reason = std::move(o.reason);
+            path = std::move(o.path);
             fd = o.fd;
             file_bytes = o.file_bytes;
             header = o.header;
             meta = std::move(o.meta);
+            residency = o.residency;
             o.fd = -1;
         }
         return *this;
@@ -2038,9 +2468,11 @@ inline bool validate_spans(
 inline MslotOpenResult open_and_validate_mslot(
     const std::string& path,
     const Hash256& expected_fp,
-    uint64_t expected_arena_capacity)
+    uint64_t expected_arena_capacity,
+    const MslotV3LoraIdentity* expected_v3 = nullptr)
 {
     MslotOpenResult res;
+    res.path = path;
     if (path.empty()) {
         res.status = MslotStatus::MissNotFound;
         res.reason = "empty_path";
@@ -2079,7 +2511,7 @@ inline MslotOpenResult open_and_validate_mslot(
         res.close();
         return res;
     }
-    if (h.format_version != kMslotFormatVersion) {
+    if (!is_supported_mslot_version(h.format_version)) {
         res.status = MslotStatus::VersionMismatch;
         res.reason = "version_mismatch";
         res.close();
@@ -2143,11 +2575,31 @@ inline MslotOpenResult open_and_validate_mslot(
         res.close();
         return res;
     }
-    if (!deserialize_engine_meta(meta_buf.data(), meta_buf.size(), res.meta)) {
+    uint32_t meta_ver = 0;
+    if (!deserialize_engine_meta(meta_buf.data(), meta_buf.size(), res.meta, &meta_ver) ||
+        meta_ver != h.format_version) {
         res.status = MslotStatus::MetaCorrupt;
         res.reason = "meta_deserialize_failed";
         res.close();
         return res;
+    }
+    if (h.format_version >= kMslotFormatVersion) {
+        std::string v3_hdr_err;
+        if (!validate_v3_header_against_identity(h, res.meta.v3_lora_id, v3_hdr_err)) {
+            res.status = MslotStatus::MetaCorrupt;
+            res.reason = v3_hdr_err;
+            res.close();
+            return res;
+        }
+    }
+    if (expected_v3 != nullptr) {
+        std::string v3_err;
+        if (!validate_v3_identity_match(h.format_version, res.meta.v3_lora_id, *expected_v3, v3_err)) {
+            res.status = MslotStatus::FingerprintMismatch;
+            res.reason = v3_err;
+            res.close();
+            return res;
+        }
     }
     if (res.meta.spans.size() != h.num_spans) {
         res.status = MslotStatus::MetaCorrupt;
@@ -2168,7 +2620,10 @@ inline MslotOpenResult open_and_validate_mslot(
         res.close();
         return res;
     }
-    os_io::advise_sequential(fd, res.file_bytes);
+    res.residency = os_io::probe_file_residency(fd, h.payload_offset, h.payload_bytes);
+    if (!res.residency.is_warm) {
+        os_io::advise_sequential(fd, res.file_bytes);
+    }
     res.status = MslotStatus::Hit;
     res.reason = "ok";
     return res;
@@ -2181,6 +2636,15 @@ struct MslotIoCallbacks {
     std::function<bool(void* dst, uint64_t arena_off, size_t bytes, int slot)> transfer_d2h;
     std::function<bool(int slot)> wait_slot;
     std::function<bool()> finalize_stream;
+};
+
+struct MslotReadStats {
+    bool     residency_probed = false;
+    bool     used_warm_cache = false;
+    bool     used_direct_io = false;
+    double   residency_fraction = 0.0;
+    uint64_t direct_bytes = 0;
+    uint64_t buffered_bytes = 0;
 };
 
 struct MslotIoResult {
@@ -2197,10 +2661,13 @@ inline MslotIoResult load_mslot_spans_overlapped(
     const std::vector<MslotSpan>& spans,
     size_t total_staging_bytes,
     bool verify_payload,
-    const MslotIoCallbacks& cb)
+    const MslotIoCallbacks& cb,
+    const std::string& direct_path = {},
+    MslotReadStats* stats_out = nullptr)
 {
     const auto t0 = std::chrono::steady_clock::now();
     MslotIoResult out;
+    if (stats_out) *stats_out = {};
     if (fd < 0 || !cb.alloc_buf || !cb.free_buf || !cb.transfer_h2d || !cb.wait_slot || !cb.finalize_stream) {
         out.status = MslotStatus::IoError;
         out.reason = "invalid_callbacks_or_fd";
@@ -2220,6 +2687,18 @@ inline MslotIoResult load_mslot_spans_overlapped(
         out.reason = "ok";
         return out;
     }
+
+    const os_io::MslotResidencyInfo res_info =
+        os_io::probe_file_residency(fd, hdr.payload_offset, hdr.payload_bytes);
+    const bool prefer_direct =
+        !res_info.is_warm && !direct_path.empty() && os_io::odirect_env_enabled();
+    int fd_direct = prefer_direct ? os_io::open_read_direct(direct_path) : -1;
+    struct DirectFdGuard {
+        int fd = -1;
+        ~DirectFdGuard() { if (fd >= 0) os_io::close_fd(fd); }
+    } direct_guard{fd_direct};
+    uint64_t direct_bytes = 0;
+    uint64_t buffered_bytes = 0;
 
     size_t per_buf = std::max<size_t>(4096ULL, (total_staging_bytes / 2ULL) & ~4095ULL);
     per_buf = std::min<size_t>(per_buf, static_cast<size_t>(std::min<uint64_t>(hdr.payload_bytes, size_t(512ULL << 20))));
@@ -2260,7 +2739,9 @@ inline MslotIoResult load_mslot_spans_overlapped(
                 if (abort_flag) return;
             }
             const size_t want = static_cast<size_t>(std::min<uint64_t>(rem, per_buf));
-            const bool rd_ok = os_io::pread_all(fd, bufs[s], want, file_off);
+            const bool rd_ok = os_io::pread_chunk_fast(
+                fd, fd_direct, bufs[s], want, file_off,
+                prefer_direct && fd_direct >= 0, &direct_bytes, &buffered_bytes);
             if (!rd_ok) {
                 std::lock_guard<std::mutex> lk(mtx);
                 slots[s].filled = true;
@@ -2392,6 +2873,14 @@ inline MslotIoResult load_mslot_spans_overlapped(
         cv.notify_all();
     }
     if (reader.joinable()) reader.join();
+    if (stats_out) {
+        stats_out->residency_probed = res_info.supported;
+        stats_out->used_warm_cache = res_info.is_warm;
+        stats_out->used_direct_io = (direct_bytes > 0);
+        stats_out->residency_fraction = res_info.fraction;
+        stats_out->direct_bytes = direct_bytes;
+        stats_out->buffered_bytes = buffered_bytes;
+    }
     cb.free_buf(bufs[0]);
     cb.free_buf(bufs[1]);
 
@@ -2410,12 +2899,14 @@ inline MslotIoResult save_mslot_atomic(
     const MslotEngineMeta& meta,
     size_t total_staging_bytes,
     const MslotIoCallbacks& cb,
-    uint64_t simulate_fail_after_bytes = std::numeric_limits<uint64_t>::max())
+    uint64_t simulate_fail_after_bytes = std::numeric_limits<uint64_t>::max(),
+    uint32_t format_version = kMslotFormatVersion)
 {
     const auto t0 = std::chrono::steady_clock::now();
     MslotIoResult out;
     if (final_path.empty() || !cb.alloc_buf || !cb.free_buf ||
-        !cb.transfer_d2h || !cb.wait_slot || !cb.finalize_stream) {
+        !cb.transfer_d2h || !cb.wait_slot || !cb.finalize_stream ||
+        !is_supported_mslot_version(format_version)) {
         out.status = MslotStatus::IoError;
         out.reason = "invalid_save_args";
         return out;
@@ -2427,7 +2918,7 @@ inline MslotIoResult save_mslot_atomic(
         std::filesystem::create_directories(fp_obj.parent_path(), ec);
     }
 
-    const std::vector<uint8_t> meta_buf = serialize_engine_meta(meta);
+    const std::vector<uint8_t> meta_buf = serialize_engine_meta(meta, format_version);
     uint64_t payload_bytes = 0;
     for (const auto& sp : meta.spans) {
         if (sp.arena_off > meta.arena_capacity || sp.size_bytes > meta.arena_capacity - sp.arena_off) {
@@ -2473,7 +2964,7 @@ inline MslotIoResult save_mslot_atomic(
 
     MslotHeader hdr{};
     hdr.magic = kMslotMagic;
-    hdr.format_version = kMslotFormatVersion;
+    hdr.format_version = format_version;
     hdr.header_bytes = sizeof(MslotHeader);
     hdr.pointer_size = static_cast<uint32_t>(sizeof(void*));
     hdr.endian_tag = kMslotEndianTag;
@@ -2489,6 +2980,9 @@ inline MslotIoResult save_mslot_atomic(
     std::memcpy(hdr.fingerprint, fingerprint.data(), 32);
     const Hash256 meta_hash = blake3_256(meta_buf.data(), meta_buf.size());
     std::memcpy(hdr.meta_hash, meta_hash.data(), 32);
+    if (format_version >= kMslotFormatVersion) {
+        fill_v3_header_from_identity(hdr, meta.v3_lora_id);
+    }
 
     // Placeholder header + metadata + zero padding to 4096-byte payload boundary.
     if (!os_io::pwrite_all(fd, &hdr, sizeof(hdr), 0)) {

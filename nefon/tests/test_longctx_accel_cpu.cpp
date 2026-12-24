@@ -834,6 +834,286 @@ void test_causal_content_bucket_screener() {
     CHECK(avg_skip >= 0.50);
 }
 
+// ============================================================================
+// Test G (R12-1 Opus 5.6 GO #1): Feasible Band Max-Min Joint Signed-ReLU Bound
+// ============================================================================
+void test_feasible_band_max_min() {
+    std::printf("--- R12-1 GO #1: Feasible Band Max-Min Signed-ReLU Bound ---\n");
+
+    // Helper: legacy max-over-all-feasible-masks bound (for strict <= comparison).
+    auto legacy_max_ub = [](const float d[4], const float q_norm[4], const float w[4],
+                            float r_bound, const float q_vecs[4][128], float k_hat_norm) -> double {
+        constexpr double kGuard = 1.0 + 1e-13;
+        uint32_t forced = 0u;
+        std::array<uint32_t, 4> ambig{};
+        size_t n_ambig = 0;
+        std::array<double, 4> eps_h{};
+        for (size_t h = 0; h < 4; ++h) {
+            eps_h[h] = SplitOrvqCertPruner::kGamma128 * static_cast<double>(q_norm[h]) * static_cast<double>(k_hat_norm);
+            const double dh = (static_cast<double>(r_bound) * static_cast<double>(q_norm[h]) + eps_h[h]) * kGuard;
+            if (static_cast<double>(d[h]) + dh <= 0.0) {
+                // forced 0
+            } else if (static_cast<double>(d[h]) - dh >= 0.0) {
+                forced |= (1u << h);
+            } else {
+                ambig[n_ambig++] = static_cast<uint32_t>(h);
+            }
+        }
+        double best = -std::numeric_limits<double>::infinity();
+        const uint32_t n_masks = 1u << n_ambig;
+        for (uint32_t c = 0; c < n_masks; ++c) {
+            uint32_t mask = forced;
+            for (size_t i = 0; i < n_ambig; ++i) {
+                if ((c >> i) & 1u) mask |= (1u << ambig[i]);
+            }
+            double lin = 0.0, abs_lin = 0.0, eps = 0.0;
+            std::array<double, 128> wq{};
+            for (size_t h = 0; h < 4; ++h) {
+                if (!((mask >> h) & 1u)) continue;
+                const double t = static_cast<double>(w[h]) * static_cast<double>(d[h]);
+                lin += t;
+                abs_lin += std::abs(t);
+                eps += std::abs(static_cast<double>(w[h])) * eps_h[h];
+                for (size_t i = 0; i < 128; ++i) wq[i] += static_cast<double>(w[h]) * static_cast<double>(q_vecs[h][i]);
+            }
+            double wq2 = 0.0;
+            for (size_t i = 0; i < 128; ++i) wq2 += wq[i] * wq[i];
+            const double ub = lin + (static_cast<double>(r_bound) * std::sqrt(wq2) + eps) * kGuard + abs_lin * 1e-14;
+            if (ub > best) best = ub;
+        }
+        if (std::isfinite(best)) best = std::nextafter(best, std::numeric_limits<double>::infinity());
+        return best;
+    };
+
+    std::mt19937 rng(0x1201A001u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> wd(-2.0f, 2.0f);
+    std::uniform_real_distribution<float> rd(0.05f, 1.2f);
+
+    using B4 = SplitOrvqCertPruner::SpectralBand4Layout;
+    constexpr int kTrials = 10000;
+    int fn_scalar = 0, fn_band = 0;
+    int le_legacy = 0, strictly_tighter_legacy = 0;
+    int le_band_per_head = 0, eval_over_16 = 0;
+    int all_neg_ok = 0, all_neg_count = 0;
+    int band_tighter_than_scalar = 0;
+
+    for (int t = 0; t < kTrials; ++t) {
+        float q_vecs[4][128]{};
+        float q_norm[4]{};
+        float w[4]{};
+        float d[4]{};
+        std::array<float, 128> k_hat{}, k_res{}, k_true{};
+        for (size_t i = 0; i < 128; ++i) {
+            k_hat[i] = (t % 50 == 0) ? 0.0f : (nd(rng) * 0.15f);
+            // Anisotropic residuals on odd trials (band 0 large, band 3 tiny)
+            const float band_scale = (t % 2 == 1)
+                ? (i < 3 ? 0.8f : (i < 12 ? 0.2f : (i < 40 ? 0.05f : 0.005f)))
+                : 0.05f;
+            k_res[i] = nd(rng) * band_scale;
+            k_true[i] = k_hat[i] + k_res[i];
+        }
+        std::array<float, 128> res{};
+        for (size_t i = 0; i < 128; ++i) res[i] = k_true[i] - k_hat[i];
+        const auto r_b4 = B4::compute_band_residual_norms(res, /*apply_fp8_ceil=*/true);
+        double r_sq = 0.0;
+        for (size_t b = 0; b < 4; ++b) r_sq += static_cast<double>(r_b4[b]) * static_cast<double>(r_b4[b]);
+        const float r_bound = std::nextafter(static_cast<float>(std::sqrt(r_sq)),
+                                             std::numeric_limits<float>::infinity());
+
+        const bool force_all_neg = (t % 25 == 0);
+        for (size_t h = 0; h < 4; ++h) {
+            w[h] = force_all_neg ? -std::abs(wd(rng)) - 0.1f : wd(rng);
+            double q2 = 0.0;
+            for (size_t i = 0; i < 128; ++i) {
+                q_vecs[h][i] = nd(rng) * 0.15f;
+                q2 += static_cast<double>(q_vecs[h][i]) * static_cast<double>(q_vecs[h][i]);
+            }
+            float qn = static_cast<float>(std::sqrt(q2));
+            if (static_cast<double>(qn) < std::sqrt(q2)) qn = std::nextafter(qn, std::numeric_limits<float>::infinity());
+            q_norm[h] = qn;
+        }
+
+        double s_true = 0.0;
+        SplitOrvqCertPruner::QueryVec q_arr{};
+        SplitOrvqCertPruner::WeightVec w_arr{};
+        SplitOrvqCertPruner::ScoreVec d_arr{};
+        for (size_t h = 0; h < 4; ++h) {
+            double dh = 0.0, dt = 0.0;
+            for (size_t i = 0; i < 128; ++i) {
+                q_arr[h][i] = q_vecs[h][i];
+                dh += static_cast<double>(q_vecs[h][i]) * static_cast<double>(k_hat[i]);
+                dt += static_cast<double>(q_vecs[h][i]) * static_cast<double>(k_true[i]);
+            }
+            d[h] = static_cast<float>(dh);
+            d_arr[h] = d[h];
+            w_arr[h] = w[h];
+            s_true += static_cast<double>(w[h]) * relu(dt);
+        }
+        const float khat_n = std::nextafter(static_cast<float>(norm_f32(k_hat)),
+                                            std::numeric_limits<float>::infinity());
+
+        int eval_s = 0, eval_b = 0;
+        const double ub_mm = SplitOrvqCertPruner::signed_relu_joint_upper_bound_feasible(
+            d, q_norm, w, r_bound, q_vecs, khat_n, &eval_s);
+        const double ub_leg = legacy_max_ub(d, q_norm, w, r_bound, q_vecs, khat_n);
+        const double ub_band_mm = SplitOrvqCertPruner::signed_relu_joint_band_upper_bound_feasible<4>(
+            d, q_norm, w, r_b4, B4::kBandBounds, q_vecs, khat_n, &eval_b);
+        const double ub_b4_ph = B4::compute_certified_upper_bound(q_arr, w_arr, d_arr, r_b4, khat_n);
+
+        if (ub_mm < s_true) ++fn_scalar;
+        if (ub_band_mm < s_true) ++fn_band;
+        if (ub_mm <= ub_leg) ++le_legacy;
+        if (ub_mm < ub_leg) ++strictly_tighter_legacy;
+        if (ub_band_mm <= ub_b4_ph) ++le_band_per_head;
+        if (eval_s > 16 || eval_b > 16) ++eval_over_16;
+        if (ub_band_mm < ub_mm) ++band_tighter_than_scalar;
+        if (force_all_neg) {
+            ++all_neg_count;
+            if (ub_mm <= 1e-12 && ub_band_mm <= 1e-12) ++all_neg_ok;
+        }
+    }
+
+    std::printf("  %d trials: FN_scalar=%d, FN_band=%d, UB_mm<=legacy=%d/%d, strictly_tighter=%d, "
+                "band<=per_head=%d/%d, band<scalar=%d, eval>16=%d, all_neg<=0=%d/%d\n",
+                kTrials, fn_scalar, fn_band, le_legacy, kTrials, strictly_tighter_legacy,
+                le_band_per_head, kTrials, band_tighter_than_scalar, eval_over_16,
+                all_neg_ok, all_neg_count);
+
+    CHECK(fn_scalar == 0);
+    CHECK(fn_band == 0);
+    CHECK(le_legacy == kTrials);
+    CHECK(strictly_tighter_legacy > 2000);
+    CHECK(le_band_per_head == kTrials);
+    CHECK(band_tighter_than_scalar > 1000);
+    CHECK(eval_over_16 == 0);
+    CHECK(all_neg_ok == all_neg_count);
+
+    // Fail-closed checks for band overload
+    {
+        float d[4]{}, qn[4] = {1, 1, 1, 1}, w[4] = {1, -1, 1, -1}, qv[4][128]{};
+        std::array<float, 4> bad_r = {0.1f, -0.1f, 0.1f, 0.1f};
+        std::array<float, 4> ok_r = {0.1f, 0.1f, 0.1f, 0.1f};
+        std::array<size_t, 5> bad_bounds = {0, 3, 12, 40, 127};
+        CHECK(std::isinf(SplitOrvqCertPruner::signed_relu_joint_band_upper_bound_feasible<4>(
+            d, qn, w, bad_r, B4::kBandBounds, qv)));
+        CHECK(std::isinf(SplitOrvqCertPruner::signed_relu_joint_band_upper_bound_feasible<4>(
+            d, qn, w, ok_r, bad_bounds, qv)));
+        CHECK(std::isinf(SplitOrvqCertPruner::signed_relu_joint_band_upper_bound_feasible<4>(
+            d, qn, w, ok_r, B4::kBandBounds, nullptr)));
+    }
+}
+
+// ============================================================================
+// Test H (R12-1 Opus 5.6 GO #2): SpectralBand3Layout {16,8,104} Exact 63b
+// ============================================================================
+void test_spectral_band3_63b_layout() {
+    std::printf("--- R12-1 GO #2: SpectralBand3Layout {16,8,104} exact 63-bit ---\n");
+    using B3 = SplitOrvqCertPruner::SpectralBand3Layout;
+    CHECK(B3::is_valid());
+    CHECK(B3::kBandWidths == (std::array<size_t, 3>{16, 8, 104}));
+    CHECK(B3::kBandBounds == (std::array<size_t, 4>{0, 16, 24, 128}));
+    CHECK(B3::kNumCodebooks == 6);
+    CHECK(B3::kBitsPerCodebook == 8);
+    CHECK(B3::kCodebookIndexBits == 48);
+    CHECK(B3::kMetaBits == 15);
+    CHECK(B3::kTotalBits == 63);
+    // Legacy B=3 layout untouched
+    CHECK(SplitOrvqCertPruner::kBandBounds == (std::array<size_t, 4>{0, 16, 48, 128}));
+
+    std::mt19937 rng(0xB30063B0u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> wd(-2.0f, 2.0f);
+    constexpr int kTrials = 5000;
+    int fn_fp8 = 0, fn_raw = 0, fn_mm = 0;
+    for (int t = 0; t < kTrials; ++t) {
+        SplitOrvqCertPruner::QueryVec q{};
+        SplitOrvqCertPruner::WeightVec w{};
+        std::array<float, 128> k_hat{}, k_res{}, k_true{};
+        for (size_t d = 0; d < 128; ++d) {
+            k_hat[d] = nd(rng) * 0.2f;
+            k_res[d] = nd(rng) * 0.04f;
+            k_true[d] = k_hat[d] + k_res[d];
+        }
+        const auto r_fp8 = B3::compute_band_residual_norms(k_res, true);
+        const auto r_raw = B3::compute_band_residual_norms(k_res, false);
+        SplitOrvqCertPruner::ScoreVec d_hat{};
+        float q_norm[4]{}, q_raw[4][128]{}, w_raw[4]{};
+        double s_true = 0.0;
+        for (size_t h = 0; h < 4; ++h) {
+            w[h] = wd(rng);
+            w_raw[h] = w[h];
+            for (size_t d = 0; d < 128; ++d) {
+                q[h][d] = nd(rng) * 0.2f;
+                q_raw[h][d] = q[h][d];
+            }
+            q_norm[h] = std::nextafter(static_cast<float>(norm_f32(q[h])),
+                                       std::numeric_limits<float>::infinity());
+            d_hat[h] = static_cast<float>(dot_f32(q[h], k_hat));
+            s_true += static_cast<double>(w[h]) * relu(dot_f32(q[h], k_true));
+        }
+        const float khat_n = std::nextafter(static_cast<float>(norm_f32(k_hat)),
+                                            std::numeric_limits<float>::infinity());
+        if (B3::compute_certified_upper_bound(q, w, d_hat, r_fp8, khat_n) < s_true) ++fn_fp8;
+        if (B3::compute_certified_upper_bound(q, w, d_hat, r_raw, khat_n) < s_true) ++fn_raw;
+        if (SplitOrvqCertPruner::signed_relu_joint_band_upper_bound_feasible<3>(
+                d_hat.data(), q_norm, w_raw, r_fp8, B3::kBandBounds, q_raw, khat_n) < s_true) {
+            ++fn_mm;
+        }
+    }
+    std::printf("  3-band 63b UB (%d trials): FN_fp8=%d, FN_raw=%d, FN_maxmin=%d\n",
+                kTrials, fn_fp8, fn_raw, fn_mm);
+    CHECK(fn_fp8 == 0);
+    CHECK(fn_raw == 0);
+    CHECK(fn_mm == 0);
+}
+
+// ============================================================================
+// Test I (R12-1 Opus 5.6): BetaBinomialEValue (legacy a=0.5 & early-stop a=0.2)
+// ============================================================================
+void test_beta_binomial_e_value() {
+    std::printf("--- R12-1: BetaBinomialEValue (a=0.5 legacy vs a=0.2 6:0 early stop) ---\n");
+    CHECK(BetaBinomialEValue::kDefaultAlpha == 0.5);
+    CHECK(BetaBinomialEValue::kEarlyStopAlpha == 0.2);
+
+    const double e60_legacy = BetaBinomialEValue::compute_e_value(6, 0); // default a=0.5
+    const double e60_fast   = BetaBinomialEValue::compute_e_value(6, 0, BetaBinomialEValue::kEarlyStopAlpha);
+    const double e50_fast   = BetaBinomialEValue::compute_e_value(5, 0, BetaBinomialEValue::kEarlyStopAlpha);
+    std::printf("  6:0 E(a=0.5)=%.4f (<20), 6:0 E(a=0.2)=%.4f (>=20), 5:0 E(a=0.2)=%.4f (<20)\n",
+                e60_legacy, e60_fast, e50_fast);
+
+    CHECK(std::abs(e60_legacy - 14.4375) < 1e-4);
+    CHECK(e60_legacy < 20.0);
+    CHECK(!BetaBinomialEValue::should_early_stop(6, 0));
+
+    CHECK(std::abs(e60_fast - 21.7516339869) < 1e-4);
+    CHECK(e60_fast >= 20.0);
+    CHECK(BetaBinomialEValue::should_early_stop(6, 0, 0.2));
+    CHECK(e50_fast < 20.0);
+    CHECK(!BetaBinomialEValue::should_early_stop(5, 0, 0.2));
+
+    // Stateful observe() check
+    BetaBinomialEValue gate_legacy;
+    BetaBinomialEValue gate_fast(BetaBinomialEValue::kEarlyStopAlpha);
+    for (int i = 0; i < 5; ++i) {
+        CHECK(!gate_legacy.observe(true));
+        CHECK(!gate_fast.observe(true));
+    }
+    CHECK(!gate_legacy.observe(true));
+    CHECK(gate_fast.observe(true)); // exact 6th win triggers early stop
+    CHECK(gate_fast.early_stopped() && gate_fast.wins() == 6 && gate_fast.losses() == 0);
+    gate_fast.reset();
+    CHECK(!gate_fast.early_stopped() && gate_fast.wins() == 0 && gate_fast.e_value() == 1.0);
+
+    // Fail-closed invalid parameters
+    CHECK(!BetaBinomialEValue::should_early_stop(10, 0, 0.0));
+    CHECK(!BetaBinomialEValue::should_early_stop(10, 0, -0.2));
+    CHECK(!BetaBinomialEValue::should_early_stop(10, 0, 0.2, 0.0));
+    CHECK(!BetaBinomialEValue::should_early_stop(10, 0, 0.2, 20.0, 0.0));
+    CHECK(!BetaBinomialEValue::should_early_stop(10, 0, 0.2, 20.0, 1.0));
+    CHECK(BetaBinomialEValue::compute_e_value(6, 0, std::numeric_limits<double>::quiet_NaN()) == 0.0);
+}
+
 } // namespace
 
 int main() {
@@ -843,6 +1123,9 @@ int main() {
     test_spectral_band4_layout();
     test_signed_relu_joint_feasible();
     test_causal_content_bucket_screener();
+    test_feasible_band_max_min();
+    test_spectral_band3_63b_layout();
+    test_beta_binomial_e_value();
 
     std::printf("\nSUMMARY: %d passed, %d failed\n", g_checks_passed, g_checks_failed);
     return (g_checks_failed == 0) ? 0 : 1;

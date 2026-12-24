@@ -14,6 +14,8 @@
 #include "nemochonk_lora_qkv_2stage.cuh"
 #include "nemochonk_gdp_wy_shadow.cuh"
 #include "nemochonk_lm_head_654_runtime.hpp"
+#include "nemochonk_dp_mtp_tree.hpp"
+#include "nemochonk_lazy_kv_ring.hpp"
 #include "nemochonk_page_balsa64.cuh"
 #include "prefix_disk_spill.hpp"
 #include "prefix_hash.hpp"
@@ -227,6 +229,11 @@ public:
         uint64_t mtp_kv_eager_calls = 0;
         double   mtp_kv_eager_ms = 0.0;
     };
+    bool dp_mtp_tree_enabled() const noexcept { return dp_mtp_tree_enabled_; }
+    dp_tree::DpTreeTopoId dp_mtp_tree_topo_id() const noexcept { return dp_mtp_tree_policy_.current_topo_id(); }
+    bool lora_int8_device_enabled() const noexcept { return lora_int8_device_enabled_; }
+    bool longctx_pageable_8m_active() const noexcept { return longctx_pageable_8m_active_; }
+    bool lm_head_654_active() const noexcept { return lm_head_654_active_; }
     bool mtp_profile_enabled() const noexcept { return mtp_profile_enabled_; }
     void reset_mtp_profile() noexcept { mtp_prof_ = {}; }
     MtpProfileStats mtp_profile_stats() const noexcept { return mtp_prof_; }
@@ -674,6 +681,16 @@ private:
         const int64_t* tokens, int M, bool save_spec_hist, int64_t peek_next_tok = -1);
     void sync_gdp_ring_slot_to_device();
     void commit_gdp_wy_shadow_verify(int old_slot, int M, int accept_count);
+    void dispatch_lm_head_m654(const float* x_f32, float* d_logits_out, int M) const;
+    void release_m654_slabs() noexcept;
+    bool apply_k1s_int8_stage2_if_active(
+        int slot,
+        const float* d_acc_base_in,
+        const uint16_t* d_svh_f16,
+        const int32_t* d_s_q8,
+        const float* d_s_scales,
+        float* d_y_out,
+        uint32_t M) const;
     void refresh_page_balsa64_tail_pages(int start_tok, int count);
     static constexpr uint8_t lora_phase_gate_bitmask(LoRAPhaseGate gate) noexcept {
         switch (gate) {
@@ -1190,6 +1207,25 @@ private:
     int verify_buf_rows_ = MIN_VERIFY_BUF_ROWS;
     bool lm_head_654_active_ = false;
     lm_head_654::Tiered654LmHeadRuntime lm_head_654_rt_;
+    // Direct M654 device slabs (avoids redundant rt_.d_logits_/d_h_ and duplicate w_output_ upload).
+    lm_head_654::Tiered654Header m654_header_{};
+    uint32_t* d_m654_w6_ = nullptr;
+    uint32_t* d_m654_w5_ = nullptr;
+    uint32_t* d_m654_w4_ = nullptr;
+    float*    d_m654_row_sc_ = nullptr;
+    uint32_t* d_m654_inv_perm_ = nullptr;
+    uint64_t  m654_device_bytes_ = 0u;
+    // W11-3 Blocker 5: opt-in INT8 LoRA Stage-2 runtime manager + DP-MTP Tree policy
+    bool lora_int8_device_enabled_ = false;
+    RuntimeLoRAManager rt_lora_;
+    bool dp_mtp_tree_enabled_ = false;
+    dp_tree::DpMtpTreePolicy dp_mtp_tree_policy_{};
+    // R12-2 Pre-Flight 4M/8M Pageable Router
+    bool longctx_pageable_8m_active_ = false;
+    LazyChunkedKvPool lazy_kv_pool_{};
+    LazyChunkedKvPool lazy_idx_pool_{};
+    size_t pageable_kv_stage_bytes_ = 0;
+    size_t pageable_idx_stage_bytes_ = 0;
     int psr_cap_ = 0;
     int psr_protect_ = 2;
     bool psr_strict_zero_ = false;

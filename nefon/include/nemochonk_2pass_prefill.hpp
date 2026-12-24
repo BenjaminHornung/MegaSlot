@@ -441,10 +441,110 @@ inline bool detect_bug_hunt(std::string_view lower_q) noexcept {
     return false;
 }
 
+inline bool is_numeric_anchor(std::string_view tok) noexcept {
+    if (tok.empty()) return false;
+    bool has_digit = false;
+    bool has_special = false;
+    for (char ch : tok) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (is_ascii_digit(c)) {
+            has_digit = true;
+        } else if (c == '.' || c == '+' || c == '-') {
+            has_special = true;
+        } else if (c != 'e' && c != 'E') {
+            return false;
+        }
+    }
+    return has_digit && has_special;
+}
+
+inline bool is_code_identifier(std::string_view tok) noexcept {
+    if (tok.size() < 4) return false;
+    if (tok.find('_') != std::string_view::npos) return true;
+    bool has_alpha = false;
+    bool has_digit = false;
+    for (char ch : tok) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (is_ascii_alpha(c)) has_alpha = true;
+        else if (is_ascii_digit(c)) has_digit = true;
+    }
+    return has_alpha && has_digit;
+}
+
+// Bug 4 fix: scan signed/decimal/scientific numeric token intact:
+//   [+-]?digits(.digits)?([eE][+-]?digits)?
+// Rejects leading sign glued to a preceding word char (e.g. COBALT-ANCHOR-73915, x-5)
+// and rejects dotted version strings like 1.2.3 or trailing word suffixes like 1e2abc.
+inline size_t try_scan_signed_number(std::string_view s, size_t i) noexcept {
+    const size_t n = s.size();
+    if (i >= n) return 0;
+
+    size_t j = i;
+    const unsigned char c0 = static_cast<unsigned char>(s[j]);
+    if (c0 == '-' || c0 == '+') {
+        if (i > 0 && is_ascii_word(static_cast<unsigned char>(s[i - 1]))) {
+            return 0;
+        }
+        ++j;
+        if (j >= n || !is_ascii_digit(static_cast<unsigned char>(s[j]))) {
+            return 0;
+        }
+    } else if (!is_ascii_digit(c0)) {
+        return 0;
+    } else {
+        // Must not start inside a preceding ASCII word (e.g. foo12.3).
+        if (i > 0 && is_ascii_word(static_cast<unsigned char>(s[i - 1]))) {
+            return 0;
+        }
+    }
+
+    // Integer part.
+    while (j < n && is_ascii_digit(static_cast<unsigned char>(s[j]))) ++j;
+
+    bool has_dot_or_exp_or_sign = (c0 == '-' || c0 == '+');
+
+    // Optional fractional part: .digits
+    if (j + 1 < n && s[j] == '.' && is_ascii_digit(static_cast<unsigned char>(s[j + 1]))) {
+        ++j;
+        while (j < n && is_ascii_digit(static_cast<unsigned char>(s[j]))) ++j;
+        // Reject multi-dot version tokens (e.g. 1.2.3).
+        if (j + 1 < n && s[j] == '.' && is_ascii_digit(static_cast<unsigned char>(s[j + 1]))) {
+            return 0;
+        }
+        has_dot_or_exp_or_sign = true;
+    }
+
+    // Optional exponent part: [eE][+-]?digits
+    if (j < n && (s[j] == 'e' || s[j] == 'E')) {
+        size_t k = j + 1;
+        if (k < n && (s[k] == '+' || s[k] == '-')) ++k;
+        if (k < n && is_ascii_digit(static_cast<unsigned char>(s[k]))) {
+            while (k < n && is_ascii_digit(static_cast<unsigned char>(s[k]))) ++k;
+            j = k;
+            has_dot_or_exp_or_sign = true;
+        }
+    }
+
+    if (!has_dot_or_exp_or_sign) {
+        return 0; // Plain unsigned integer: let standard word tokenizer handle it.
+    }
+    // Right boundary must not continue directly into an ASCII word char.
+    if (j < n && is_ascii_word(static_cast<unsigned char>(s[j]))) {
+        return 0;
+    }
+    return j - i;
+}
+
 inline void tokenize_lower(std::string_view lower_text, std::vector<std::string_view>& out) {
     out.clear();
     const size_t n = lower_text.size();
     for (size_t i = 0; i < n;) {
+        // Bug 4 fix: preserve signed/decimal/scientific numeric literals intact (e.g. -42.5, 3.14, 1e-5).
+        if (const size_t num_len = try_scan_signed_number(lower_text, i); num_len > 0) {
+            out.push_back(lower_text.substr(i, num_len));
+            i += num_len;
+            continue;
+        }
         const unsigned char c = static_cast<unsigned char>(lower_text[i]);
         if (is_ascii_word(c)) {
             size_t j = i + 1;
@@ -637,7 +737,15 @@ public:
         const size_t middle_budget = (cfg_.budget_tokens > reserved)
                                          ? (cfg_.budget_tokens - reserved)
                                          : cfg_.chunk_size_tokens;
-        return std::max<size_t>(1, middle_budget / std::max<size_t>(1, cfg_.chunk_size_tokens));
+        const size_t budget_fit =
+            std::max<size_t>(1, middle_budget / std::max<size_t>(1, cfg_.chunk_size_tokens));
+        // Bug 5 fix: size auto max_chunks so multi-hop bridge expansion (max_rounds * per_round_k)
+        // isn't starved at the default 65K budget (52 < 3 * 22 = 66).
+        const size_t min_multihop = cfg_.enable_multihop
+            ? static_cast<size_t>(std::max(1, cfg_.max_rounds)) *
+                  std::max<size_t>(1, cfg_.per_round_k)
+            : 1;
+        return std::max(budget_fit, min_multihop);
     }
 
     Result select(std::string_view query_text) const {
@@ -693,6 +801,7 @@ public:
             return s0[a] > s0[b];
         });
 
+        constexpr double kTieEps = 1e-12;
         const size_t pos_count = order.size();
         if (pos_count > 0) {
             res.top1_score = s0[order[0]];
@@ -705,15 +814,91 @@ public:
             res.margin = res.top1_score - res.cutoff_score;
         }
 
+        // Bug 1 fix: detect paraphrase + 1 rare distractor (low query coverage or
+        // single-token IDF concentration on top1 with no exact span / code identifier / numeric anchor).
+        bool paraphrase_distractor_risk = false;
+        if (pos_count > 0) {
+            const uint32_t top1_doc = order[0];
+            size_t content_count = 0;
+            size_t any_content_hits = 0;
+            size_t top1_content_hits = 0;
+            double top1_max_tok_contrib = 0.0;
+            bool top1_has_anchor = false;
+
+            std::unordered_set<std::string_view> seen_content;
+            for (std::string_view qt : q_toks) {
+                if (cfg_.use_df_filter && detail::is_stopword(qt)) continue;
+                if (qt.size() < 2) continue;
+                if (!seen_content.insert(qt).second) continue;
+                ++content_count;
+
+                auto pit = postings_.find(qt);
+                if (pit == postings_.end()) continue;
+                ++any_content_hits;
+
+                auto iit = idf_.find(qt);
+                const double idf = (iit != idf_.end()) ? iit->second : 0.0;
+                for (const Posting& p : pit->second) {
+                    if (p.doc_id == top1_doc) {
+                        ++top1_content_hits;
+                        const double tf = static_cast<double>(p.tf);
+                        const double denom =
+                            tf + cfg_.bm25_k1 * (1.0 - cfg_.bm25_b +
+                                                 cfg_.bm25_b * doc_len_[top1_doc] / avgdl_);
+                        const bool is_ident = detail::is_code_identifier(qt);
+                        const double boost =
+                            (qt.size() >= 4 && qt.find('_') != std::string_view::npos)
+                                ? cfg_.ident_boost
+                                : 1.0;
+                        const double contrib = boost * idf * (tf * (cfg_.bm25_k1 + 1.0)) / denom;
+                        if (contrib > top1_max_tok_contrib) {
+                            top1_max_tok_contrib = contrib;
+                        }
+                        if (is_ident || detail::is_numeric_anchor(qt)) {
+                            top1_has_anchor = true;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (!exact_spans.empty()) {
+                const ChunkSpan& cs = chunks_[top1_doc];
+                const std::string_view lo(middle_lower_.data() + cs.start_byte,
+                                          cs.end_byte - cs.start_byte);
+                for (const std::string& sp : exact_spans) {
+                    if (lo.find(sp) != std::string_view::npos) {
+                        top1_has_anchor = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!top1_has_anchor && content_count >= 2 && res.top1_score > 0.0) {
+                const double q_cov =
+                    static_cast<double>(any_content_hits) / static_cast<double>(content_count);
+                const double t1_cov =
+                    static_cast<double>(top1_content_hits) / static_cast<double>(content_count);
+                const double idf_dom = top1_max_tok_contrib / res.top1_score;
+                paraphrase_distractor_risk = (q_cov < 0.50) || (t1_cov < 0.50) || (idf_dom >= 0.80);
+            }
+        }
+
+        // Bug 3 fix: handle exact ties (top1 == cutoff) and boundary equality fail-closed (<= + eps).
+        const bool cutoff_tie =
+            (pos_count > cfg_.per_round_k) &&
+            (res.top1_score <= res.cutoff_score + kTieEps);
         const bool flat_spread = (pos_count >= 8 &&
                                   pos_count <= cfg_.per_round_k &&
                                   res.top1_score < cfg_.exact_span_boost &&
-                                  (res.top1_score - s0[order.back()]) <
-                                      std::max(0.5, 0.20 * res.top1_score));
+                                  (res.top1_score - s0[order.back()]) <=
+                                      std::max(0.5, 0.20 * res.top1_score) + kTieEps);
         res.flags.low_margin =
-            (res.top1_score < cfg_.min_top1_score) ||
-            (pos_count > cfg_.per_round_k && res.margin < cfg_.margin_tau) ||
-            flat_spread;
+            (res.top1_score <= cfg_.min_top1_score + kTieEps) ||
+            cutoff_tie ||
+            (pos_count > cfg_.per_round_k && res.margin <= cfg_.margin_tau + kTieEps) ||
+            flat_spread ||
+            paraphrase_distractor_risk;
 
         const size_t seed_take = std::min(pos_count, cfg_.per_round_k);
         std::vector<uint32_t> frontier;
@@ -780,12 +965,13 @@ public:
                     return s_hop[a] > s_hop[b];
                 });
 
-                const size_t take = std::min(cand.size(), cfg_.per_round_k);
+                // Bug 2 fix: retain ALL frontier bridge candidates above threshold (> 0.0)
+                // instead of hard-truncating at cfg_.per_round_k before merge.
                 next_frontier.clear();
-                next_frontier.reserve(take);
-                for (size_t i = 0; i < take; ++i) {
-                    selected.insert(cand[i]);
-                    next_frontier.push_back(cand[i]);
+                next_frontier.reserve(cand.size());
+                for (uint32_t doc_id : cand) {
+                    selected.insert(doc_id);
+                    next_frontier.push_back(doc_id);
                 }
                 frontier.swap(next_frontier);
                 ++res.hop_rounds;

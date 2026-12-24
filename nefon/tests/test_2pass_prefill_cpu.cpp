@@ -399,6 +399,192 @@ void run_tests() {
         CHECK(clamp_budget_tokens(999999) == 262144);
         std::printf("  [settings_registry] NEFON_2PASS_PREFILL=0, NEFON_2PASS_BUDGET_TOKENS=65536 [8192,262144] OK\n");
     }
+
+    // 10. R13-2 Alt A — All 5 Reproduced Silent-Drop Bug Regression Tests
+    {
+        // Bug 1: Paraphrase + 1 rare distractor must fail closed (low_margin = true).
+        {
+            std::string text;
+            for (int i = 0; i < 64; ++i) {
+                text += "normal monitoring log entry heartbeat status ok worker module " +
+                        std::to_string(i) + "\n";
+                if (i == 17) {
+                    text += "rare_unmatched_distractor_word appeared in an unrelated diagnostic note\n";
+                }
+                text.append(1024, ' ');
+                text.push_back('\n');
+            }
+            Config c1;
+            c1.chunk_size_tokens = 256;
+            c1.stride_tokens = 256;
+            c1.head_sink_tokens = 256;
+            c1.tail_sink_tokens = 256;
+            c1.max_chunks = 32;
+            c1.force_enable = true;
+            TwoPassPrefillIndex i1(text, c1);
+            // Only 1 natural content word ("unrelated") matches a distractor while 4 others miss.
+            const Result r_para = i1.select("Where does thermal throttling reduce clock frequency unrelated?");
+            CHECK(r_para.bypassed && r_para.flags.low_margin);
+            std::printf("  [R13-2 Bug 1]       paraphrase+1 rare distractor bypassed=%d flags=%s\n",
+                        r_para.bypassed ? 1 : 0, r_para.flags.to_string().c_str());
+        }
+
+        // Bug 2: Round-2 frontier with > per_round_k (26 > 22) valid bridge candidates
+        //        must retain ALL candidates above threshold instead of hard-truncating at 22.
+        {
+            std::string text;
+            // Head sink
+            text.append(256, 'H');
+            text.push_back('\n');
+            // Hop-1 chunk (chunk 0)
+            text += "seed_entry_xyz links_to bridge_hub_alpha\n";
+            text.append(1024, ' ');
+            text.push_back('\n');
+            // 26 Hop-2 bridge chunks (chunks 1..26); ONLY the last one links to Hop-3 answer!
+            for (int b = 0; b < 26; ++b) {
+                text += "bridge_hub_alpha worker_node_" + std::to_string(b);
+                if (b == 25) {
+                    text += " forwards_to final_hop3_target_99999";
+                }
+                text.push_back('\n');
+                text.append(1024, ' ');
+                text.push_back('\n');
+            }
+            // Hop-3 chunk (chunk 27)
+            text += "final_hop3_target_99999 payload=SUCCESS_ANSWER_42\n";
+            text.append(1024, ' ');
+            text.push_back('\n');
+            // Distractor filler chunks so compression reduces size and df_cap >= 28
+            for (int d = 0; d < 120; ++d) {
+                text += "filler normal status ok entry " + std::to_string(d) + "\n";
+                text.append(1024, ' ');
+                text.push_back('\n');
+            }
+            // Tail sink
+            text.append(256, 'T');
+            text.push_back('\n');
+
+            Config c2;
+            c2.chunk_size_tokens = 256;
+            c2.stride_tokens = 256;
+            c2.head_sink_tokens = 64;
+            c2.tail_sink_tokens = 64;
+            c2.per_round_k = 22;
+            c2.max_rounds = 3;
+            c2.df_bridge_cap_override = 30;
+            c2.max_chunks = 64;
+            c2.force_enable = true;
+            TwoPassPrefillIndex i2(text, c2);
+            const Result r_b2 = i2.select("Where does seed_entry_xyz route?");
+            const std::string out_b2 = i2.assemble(text, r_b2);
+            CHECK(!r_b2.bypassed);
+            CHECK(r_b2.selected_chunks >= 28); // 1 seed + all 26 hop-2 + 1 hop-3
+            CHECK(out_b2.find("SUCCESS_ANSWER_42") != std::string::npos);
+            std::printf("  [R13-2 Bug 2]       retained all %zu (> per_round_k=22) bridge chunks, hop3 hit OK\n",
+                        r_b2.selected_chunks);
+        }
+
+        // Bug 3: top1 - cutoff tie must fail closed (even when margin_tau = 0.0!).
+        {
+            std::string text;
+            text.append(256, 'H');
+            text.push_back('\n');
+            for (int i = 0; i < 40; ++i) {
+                text += (i < 25) ? "exact_tie_symbol_zz\n" : "background filler entry\n";
+                text.append(1024, ' ');
+                text.push_back('\n');
+            }
+            text.append(256, 'T');
+            text.push_back('\n');
+
+            Config c3;
+            c3.chunk_size_tokens = 256;
+            c3.stride_tokens = 256;
+            c3.head_sink_tokens = 64;
+            c3.tail_sink_tokens = 64;
+            c3.per_round_k = 22;
+            c3.margin_tau = 0.0; // old `<` bug allowed top1 == cutoff!
+            c3.max_chunks = 64;
+            c3.enable_multihop = false;
+            c3.force_enable = true;
+            TwoPassPrefillIndex i3(text, c3);
+            const Result r_tie = i3.select("exact_tie_symbol_zz");
+            CHECK(r_tie.bypassed && r_tie.flags.low_margin);
+            std::printf("  [R13-2 Bug 3]       top1==cutoff tie (margin=%.4f, tau=0.0) bypassed=%d flags=%s\n",
+                        r_tie.margin, r_tie.bypassed ? 1 : 0, r_tie.flags.to_string().c_str());
+        }
+
+        // Bug 4: Decimal/signed/scientific numeric tokenizer preservation.
+        {
+            std::vector<std::string_view> toks;
+            hf::nemochonk::prefill_2pass::detail::tokenize_lower(
+                "signal -42.5 dbm pi=3.14 tol 1e-5 gain +2.5e+3 ver 1.2.3", toks);
+            auto has_tok = [&](std::string_view t) {
+                for (auto x : toks) {
+                    if (x == t) return true;
+                }
+                return false;
+            };
+            CHECK(has_tok("-42.5"));
+            CHECK(has_tok("dbm"));
+            CHECK(has_tok("3.14"));
+            CHECK(has_tok("1e-5"));
+            CHECK(has_tok("+2.5e+3"));
+            CHECK(!has_tok("42"));
+            CHECK(!has_tok("5"));
+
+            // End-to-end signed decimal retrieval in corpus
+            std::string text;
+            text.append(256, 'H');
+            text.push_back('\n');
+            for (int i = 0; i < 60; ++i) {
+                if (i == 33) {
+                    text += "rf_sensor reading -42.5 dBm calibrated tolerance 1e-5\n";
+                } else {
+                    text += "rf_sensor reading +42.5 dBm nominal value 42 5\n";
+                }
+                text.append(1024, ' ');
+                text.push_back('\n');
+            }
+            text.append(256, 'T');
+            text.push_back('\n');
+
+            Config c4;
+            c4.chunk_size_tokens = 256;
+            c4.stride_tokens = 256;
+            c4.head_sink_tokens = 64;
+            c4.tail_sink_tokens = 64;
+            c4.max_chunks = 32;
+            c4.enable_multihop = false;
+            c4.force_enable = true;
+            TwoPassPrefillIndex i4(text, c4);
+            const Result r_num = i4.select("What reading has -42.5 dBm and 1e-5?");
+            const std::string out_num = i4.assemble(text, r_num);
+            CHECK(!r_num.bypassed);
+            CHECK(out_num.find("-42.5 dBm calibrated tolerance 1e-5") != std::string::npos);
+            CHECK(r_num.selected_chunks >= 1 && r_num.selected_chunks <= 22);
+            // Exact negative-decimal + scientific query selects the single exact chunk (0 false hits).
+            const Result r_exact_num = i4.select("-42.5 1e-5");
+            const std::string out_exact_num = i4.assemble(text, r_exact_num);
+            CHECK(!r_exact_num.bypassed);
+            CHECK(r_exact_num.selected_chunks == 1);
+            CHECK(out_exact_num.find("-42.5 dBm calibrated tolerance 1e-5") != std::string::npos);
+            std::printf("  [R13-2 Bug 4]       tokenizer keeps -42.5/3.14/1e-5/+2.5e+3 intact (sel=%zu, exact_sel=%zu)\n",
+                        r_num.selected_chunks, r_exact_num.selected_chunks);
+        }
+
+        // Bug 5: Default 65K effective_max_chunks must accommodate 3 * 22 = 66 chunks (not 52).
+        {
+            Config c5; // pure defaults: budget=65536, max_chunks=0, per_round_k=22, max_rounds=3
+            TwoPassPrefillIndex i5("default config check", c5);
+            const size_t emc = i5.effective_max_chunks();
+            CHECK(c5.budget_tokens == 65536);
+            CHECK(c5.max_chunks == 0);
+            CHECK(emc >= static_cast<size_t>(c5.max_rounds) * c5.per_round_k);
+            CHECK(emc == 66);
+            std::printf("  [R13-2 Bug 5]       default 65K effective_max_chunks=%zu (>= 3*22=66)\n", emc);
+        }
+    }
 }
 
 } // namespace

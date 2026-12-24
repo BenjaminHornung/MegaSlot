@@ -38,13 +38,14 @@
 namespace hf {
 
 // Streaming (non-temporal) weight loads for EXL3 decode kernels:
-// - HIP: enabled by default for M<=7 (verified +4.3% M=1 & +4.2% MTP, 4/4 bit-exact);
+// - HIP: enabled by default for M<=17 (verified +4.3% M=1 & +4.2% MTP, 4/4 bit-exact;
+//   extended to M<=17 so M=9..17 InfGram/spec verify keeps GDP-H3 state in 96 MiB MALL);
 //   set NEFON_HIP_NONTEMPORAL_W=0 to disable for A/B benchmarking. Optional
-//   NEFON_HIP_NONTEMPORAL_MAX_M (default 7, clamped [1, 8]) caps M.
+//   NEFON_HIP_NONTEMPORAL_MAX_M (default 17, clamped [1, 17]) caps M.
 // - CUDA: opt-in via NEFON_CUDA_NONTEMPORAL_W=1 (default 0) using __ldcs for M=1 only.
 // nt_override is a test hook: -1 = env + max-M rule, 0 = force cached, 1 = force NT.
 inline bool nefon_nontemporal_weight_loads(int M, int nt_override = -1) {
-    if (M <= 0 || M > 8) return false;
+    if (M <= 0 || M > 17) return false;
     if (nt_override >= 0) return nt_override != 0;
 #if defined(__HIP_PLATFORM_AMD__)
     static const bool enabled = []() {
@@ -54,9 +55,9 @@ inline bool nefon_nontemporal_weight_loads(int M, int nt_override = -1) {
     }();
     static const int max_m = []() {
         const char* s = hf::env::get("NEFON_HIP_NONTEMPORAL_MAX_M");
-        if (!s || !*s) return 7;
+        if (!s || !*s) return 17;
         int v = std::atoi(s);
-        return v < 1 ? 1 : (v > 8 ? 8 : v);
+        return v < 1 ? 1 : (v > 17 ? 17 : v);
     }();
     return enabled && M <= max_m;
 #else

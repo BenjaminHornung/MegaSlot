@@ -11,10 +11,16 @@
 //       (realistic Core v6 beta in (0,1), slow-head CDER g ~ -1e-4, adversarial beta -> 1, g = 0)
 //   [4] Split-FP16-3 WMMA accuracy (< 1e-5) over 512 and 2,048 tokens, zero exponential drift
 //   [5] Scratch accounting: 6.75 MiB T-only vs 51.14 MiB legacy (7.6x)
+//   [6] W11-6 regression: triangular index formulas (0..1127, 0..119, 0..135),
+//       exact Core-v6 (M=512, H=24, DK=128, DV=64, R=3) + tail (M=37) Stage-1
+//       and Stage-2+3 GPU-layout simulation (XOR swizzle, pack_s0t_to_b,
+//       reduce_tile_tree binary-tree parity, Step-12-before-9, Step-13 warp-0-only,
+//       Step-14 K^T*Delta_dec, ASan-checked state_f32/T_scratch/LDS bounds)
 
 #include "nemochonk_gdp_wy_wmma.cuh"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -244,6 +250,581 @@ std::pair<std::vector<double>, std::vector<double>> run_golden(const Case& c) {
 constexpr double kTolExact = 1e-13;
 constexpr double kTolSplit = 1e-5;
 
+// Mirrors device k_block() in nemochonk_gdp_wy_wmma.cu.
+int sim_k_block(int dk0, int j) { return ((dk0 >> 4) ^ (j & 7)) * 16; }
+
+// Mirrors device split2() in nemochonk_gdp_wy_wmma.cu.
+void sim_split2(float x0, float x1, uint32_t& hi, uint32_t& lo) {
+    const uint16_t h0 = f32_to_f16_bits_rne(x0);
+    const uint16_t h1 = f32_to_f16_bits_rne(x1);
+    hi = uint32_t(h0) | (uint32_t(h1) << 16);
+    const uint16_t l0 = f32_to_f16_bits_rne(x0 - f16_bits_to_f32(h0));
+    const uint16_t l1 = f32_to_f16_bits_rne(x1 - f16_bits_to_f32(h1));
+    lo = uint32_t(l0) | (uint32_t(l1) << 16);
+}
+
+using SimFragF = std::array<std::array<float, 8>, 32>;     // [lane][k] D-layout (2k+hi, l16)
+using SimFragH = std::array<std::array<uint16_t, 16>, 32>; // [lane][m] A/B operand (row l16, col m)
+
+SimFragH sim_ld_hv(const uint16_t* base, int row_stride) {
+    SimFragH out{};
+    for (int lane = 0; lane < 32; ++lane) {
+        const int l16 = lane & 15;
+        for (int m = 0; m < 16; ++m) out[lane][m] = base[l16 * row_stride + m];
+    }
+    return out;
+}
+
+SimFragF sim_wmma_split3(const SimFragH& ah, const SimFragH& al,
+                         const SimFragH& bh, const SimFragH& bl, SimFragF c) {
+    for (int lane = 0; lane < 32; ++lane) {
+        const int l16 = lane & 15;
+        const int hi  = lane >> 4;
+        for (int k = 0; k < 8; ++k) {
+            const int row = 2 * k + hi;
+            const int col = l16;
+            float acc = c[lane][k];
+            for (int m = 0; m < 16; ++m) {
+                const float a_h = f16_bits_to_f32(ah[row][m]);
+                const float b_h = f16_bits_to_f32(bh[col][m]);
+                acc = std::fma(a_h, b_h, acc);
+            }
+            for (int m = 0; m < 16; ++m) {
+                const float a_h = f16_bits_to_f32(ah[row][m]);
+                const float b_l = f16_bits_to_f32(bl[col][m]);
+                acc = std::fma(a_h, b_l, acc);
+            }
+            for (int m = 0; m < 16; ++m) {
+                const float a_l = f16_bits_to_f32(al[row][m]);
+                const float b_h = f16_bits_to_f32(bh[col][m]);
+                acc = std::fma(a_l, b_h, acc);
+            }
+            c[lane][k] = acc;
+        }
+    }
+    return c;
+}
+
+// Mirrors fixed pack_s0t_to_b() with exact lane^16 shuffle bit packing.
+void sim_pack_s0t_to_b(const SimFragF& s0t, SimFragH& b_hi, SimFragH& b_lo) {
+    std::array<std::array<uint32_t, 8>, 32> own{};
+    for (int lane = 0; lane < 32; ++lane) {
+        for (int m = 0; m < 8; ++m) {
+            uint32_t ph = 0, pl = 0;
+            sim_split2(s0t[lane][m], 0.0f, ph, pl);
+            own[lane][m] = (ph << 16) | (pl & 0xFFFFu);
+        }
+    }
+    for (int lane = 0; lane < 32; ++lane) {
+        const int hi = lane >> 4;
+        for (int m = 0; m < 8; ++m) {
+            const uint32_t o      = own[lane][m];
+            const uint32_t other  = own[lane ^ 16][m];
+            const uint32_t even_v = hi ? other : o;
+            const uint32_t odd_v  = hi ? o     : other;
+            const uint32_t hw = (even_v >> 16) | (odd_v & 0xFFFF0000u);
+            const uint32_t lw = (even_v & 0x0000FFFFu) | (odd_v << 16);
+            b_hi[lane][2 * m + 0] = uint16_t(hw & 0xFFFFu);
+            b_hi[lane][2 * m + 1] = uint16_t(hw >> 16);
+            b_lo[lane][2 * m + 0] = uint16_t(lw & 0xFFFFu);
+            b_lo[lane][2 * m + 1] = uint16_t(lw >> 16);
+        }
+    }
+}
+
+// Mirrors reduce_tile_tree() across 8 warps using s_red[4][256].
+SimFragF sim_reduce_tile_tree(std::array<SimFragF, 8> acc,
+                              std::vector<float>& s_red,
+                              float* final_dst) {
+    check_true(s_red.size() == 4 * 256, "s_red size == 4*256 floats");
+    auto slot = [&](int s) -> float* { return s_red.data() + size_t(s) * 256; };
+    for (int w = 4; w < 8; ++w) {
+        float* dst = slot(w - 4);
+        for (int l = 0; l < 32; ++l) {
+            const int base = (l & 15) * 16 + (l >> 4);
+            for (int k = 0; k < 8; ++k) dst[base + 2 * k] = acc[w][l][k];
+        }
+    }
+    for (int w = 0; w < 4; ++w) {
+        const float* src = slot(w);
+        for (int l = 0; l < 32; ++l) {
+            const int base = (l & 15) * 16 + (l >> 4);
+            for (int k = 0; k < 8; ++k) acc[w][l][k] += src[base + 2 * k];
+        }
+        if (w >= 2) {
+            float* dst = slot(w);
+            for (int l = 0; l < 32; ++l) {
+                const int base = (l & 15) * 16 + (l >> 4);
+                for (int k = 0; k < 8; ++k) dst[base + 2 * k] = acc[w][l][k];
+            }
+        }
+    }
+    float* last_slot = (final_dst != nullptr) ? final_dst : slot(1);
+    for (int w = 0; w < 2; ++w) {
+        const float* src = slot(w + 2);
+        for (int l = 0; l < 32; ++l) {
+            const int base = (l & 15) * 16 + (l >> 4);
+            for (int k = 0; k < 8; ++k) acc[w][l][k] += src[base + 2 * k];
+        }
+        if (w == 1) {
+            for (int l = 0; l < 32; ++l) {
+                const int base = (l & 15) * 16 + (l >> 4);
+                for (int k = 0; k < 8; ++k) last_slot[base + 2 * k] = acc[w][l][k];
+            }
+        }
+    }
+    for (int l = 0; l < 32; ++l) {
+        const int base = (l & 15) * 16 + (l >> 4);
+        for (int k = 0; k < 8; ++k) acc[0][l][k] += last_slot[base + 2 * k];
+    }
+    return acc[0];
+}
+
+// Simulates the fixed Stage-1 GPU kernel layout & indexing (bounds-checked by ASan).
+void sim_stage1_gpu_cta(const float* qkv, const float* g_f32, const float* beta_f32,
+                        float* T_scratch, int M, int H_QK, int H_V, int c_idx, int h) {
+    constexpr int C = kChunkC, N = kStepsN, DK = kDk, DV = kDv, R = kR, KS = DK + 4;
+    const int m0    = c_idx * C;
+    const int L     = std::min(C, M - m0);
+    const int n_cur = L * R;
+    const int h_qk  = (h * H_QK) / H_V;
+    const size_t q_dim   = size_t(H_QK) * DK;
+    const size_t k_dim   = size_t(H_QK) * R * DK;
+    const size_t qkv_dim = q_dim + k_dim + size_t(H_V) * R * DV;
+
+    std::vector<float> s_mem(size_t(N) * KS, 0.0f);
+    std::vector<float> s_D(size_t(C) * 9, 0.0f);
+    std::vector<float> s_G(size_t(N), 0.0f), s_b(size_t(N), 0.0f);
+    float* s_T = s_mem.data();
+
+    float g_acc = 0.0f;
+    for (int t = 0; t < L; ++t) {
+        g_acc += g_f32[size_t(m0 + t) * size_t(H_V) + size_t(h)];
+        s_G[t * R + 0] = g_acc; s_G[t * R + 1] = g_acc; s_G[t * R + 2] = g_acc;
+    }
+    for (int j = n_cur; j < N; ++j) s_G[j] = g_acc;
+    for (int j = 0; j < N; ++j) {
+        s_b[j] = (j < n_cur) ? beta_f32[(size_t(m0 + j / R) * size_t(H_V) + size_t(h)) * R + size_t(j % R)] : 0.0f;
+    }
+    const float* base = qkv + size_t(m0) * qkv_dim + q_dim + size_t(h_qk) * R * DK;
+    for (int j = 0; j < N; ++j) {
+        float sq = 0.0f;
+        std::array<float, DK> row{};
+        if (j < n_cur) {
+            const float* src = base + size_t(j / R) * qkv_dim + size_t(j % R) * DK;
+            for (int d = 0; d < DK; ++d) { row[d] = src[d]; sq = std::fma(row[d], row[d], sq); }
+        }
+        const float inv = 1.0f / std::sqrt(sq + kNormEps);
+        for (int d = 0; d < DK; ++d) s_mem[size_t(j) * KS + size_t(d)] = row[d] * inv;
+    }
+
+    constexpr int kPairs = N * (N - 1) / 2;
+    std::vector<float> a_val(kPairs, 0.0f);
+    for (int idx = 0; idx < kPairs; ++idx) {
+        int i = 0, j = 0;
+        tri_strict_lower_idx(idx, i, j);
+        check_true(i >= 1 && i < N && j >= 0 && j < i, "Stage-1 P2 tri_strict_lower_idx bounds");
+        float dot = 0.0f;
+        for (int d = 0; d < DK; ++d) dot = std::fma(s_mem[size_t(i) * KS + d], s_mem[size_t(j) * KS + d], dot);
+        a_val[idx] = s_b[i] * std::exp(s_G[i] - s_G[j]) * dot;
+    }
+    for (int e = 0; e < N * N; ++e) s_T[e] = (e / N == e % N) ? 1.0f : 0.0f;
+    for (int idx = 0; idx < kPairs; ++idx) {
+        int i = 0, j = 0;
+        tri_strict_lower_idx(idx, i, j);
+        s_T[size_t(i) * N + size_t(j)] = a_val[idx];
+    }
+    for (int t = 0; t < C; ++t) {
+        const int b = t * R;
+        const float a10 = s_T[(b + 1) * N + b];
+        const float a20 = s_T[(b + 2) * N + b];
+        const float a21 = s_T[(b + 2) * N + b + 1];
+        float* d = &s_D[size_t(t) * 9];
+        d[0] = 1.0f; d[1] = 0.0f; d[2] = 0.0f;
+        d[3] = -a10; d[4] = 1.0f; d[5] = 0.0f;
+        d[6] = std::fma(a21, a10, -a20); d[7] = -a21; d[8] = 1.0f;
+    }
+    // Phase 5 (fixed arow = t*R, NOT t*R + rr)
+    constexpr int kBlocks = C * (C - 1) / 2;
+    constexpr int kEntries5 = kBlocks * 9;
+    std::vector<float> m_val(kEntries5, 0.0f);
+    for (int e = 0; e < kEntries5; ++e) {
+        const int b = e / 9;
+        int t = 0, s = 0;
+        tri_strict_lower_idx(b, t, s);
+        check_true(t >= 1 && t < C && s >= 0 && s < t, "Stage-1 P5 tri_strict_lower_idx bounds");
+        const int rr = (e % 9) / 3, cc = e % 3;
+        const float* d = &s_D[size_t(t) * 9];
+        const float* arow = s_T + size_t(t * R) * N + size_t(s * R + cc);
+        float acc = 0.0f;
+        for (int m = 0; m < R; ++m) {
+            check_true(size_t(t * R + m) < size_t(N), "Stage-1 P5 arow in [0, 48)");
+            acc = std::fma(d[rr * 3 + m], arow[m * N], acc);
+        }
+        m_val[e] = (s == t - 1 && (t & 1) != 0) ? -acc : acc;
+    }
+    for (int e = 0; e < kEntries5; ++e) {
+        const int b = e / 9;
+        int t = 0, s = 0;
+        tri_strict_lower_idx(b, t, s);
+        const int rr = (e % 9) / 3, cc = e % 3;
+        s_T[size_t(t * R + rr) * N + size_t(s * R + cc)] = m_val[e];
+    }
+    for (int t = 0; t < C; ++t) {
+        const int b = t * R;
+        s_T[(b + 1) * N + b]     = 0.0f;
+        s_T[(b + 2) * N + b]     = 0.0f;
+        s_T[(b + 2) * N + b + 1] = 0.0f;
+    }
+    // Phase 6 (fixed disjoint scratch [3*p + r][3*mid + c])
+    for (int width = 4; width <= C; width <<= 1) {
+        const int n_merge = C / width;
+        const int rows = 3 * width / 2, cols = 3 * width / 2;
+        const int total = n_merge * rows * cols;
+        std::vector<uint8_t> written(size_t(N) * N, 0);
+        for (int e = 0; e < total; ++e) {
+            const int mg = e / (rows * cols), rc = e - mg * rows * cols;
+            const int r = rc / cols, c = rc - r * cols;
+            const int p = mg * width, mid = p + width / 2;
+            const int i = 3 * mid + r, j = 3 * p + c;
+            float acc = 0.0f;
+            for (int m = 3 * p; m < 3 * mid; ++m) acc = std::fma(s_T[size_t(i) * N + m], s_T[size_t(m) * N + j], acc);
+            const size_t sc = size_t(3 * p + r) * N + size_t(3 * mid + c);
+            check_true((3 * p + r) < (3 * mid + c) && written[sc] == 0, "Stage-1 P6 disjoint strictly-upper scratch");
+            written[sc] = 1;
+            s_T[sc] = acc;
+        }
+        for (int e = 0; e < total; ++e) {
+            const int mg = e / (rows * cols), rc = e - mg * rows * cols;
+            const int r = rc / cols, c = rc - r * cols;
+            const int p = mg * width, mid = p + width / 2;
+            const int i = 3 * mid + r, j = 3 * p + c;
+            float acc = 0.0f;
+            for (int m = 3 * mid; m < 3 * (p + width); ++m) {
+                acc = std::fma(s_T[size_t(i) * N + m], s_T[size_t(3 * p + (m - 3 * mid)) * N + size_t(3 * mid + c)], acc);
+            }
+            s_T[size_t(i) * N + j] = -acc;
+        }
+        if (width < C) {
+            for (int e = 0; e < total; ++e) {
+                const int mg = e / (rows * cols), rc = e - mg * rows * cols;
+                const int r = rc / cols, c = rc - r * cols;
+                const int p = mg * width, mid = p + width / 2;
+                s_T[size_t(3 * p + r) * N + size_t(3 * mid + c)] = 0.0f;
+            }
+        }
+    }
+    // Phase 7 (fixed tri_lower_idx)
+    constexpr int kBlocksT = C * (C + 1) / 2;
+    constexpr int kEntries7 = kBlocksT * 9;
+    std::vector<float> t_val(kEntries7, 0.0f);
+    for (int e = 0; e < kEntries7; ++e) {
+        const int b = e / 9;
+        int t = 0, s = 0;
+        tri_lower_idx(b, t, s);
+        check_true(t >= 0 && t < C && s >= 0 && s <= t, "Stage-1 P7 tri_lower_idx bounds");
+        const int rr = (e % 9) / 3, cc = e % 3;
+        const float* urow = s_T + size_t(t * R + rr) * N + size_t(s * R);
+        const float* d = &s_D[size_t(s) * 9];
+        float acc = 0.0f;
+        for (int m = 0; m < R; ++m) acc = std::fma(urow[m], d[m * 3 + cc], acc);
+        t_val[e] = acc;
+    }
+    for (int e = 0; e < kEntries7; ++e) {
+        const int b = e / 9;
+        int t = 0, s = 0;
+        tri_lower_idx(b, t, s);
+        const int rr = (e % 9) / 3, cc = e % 3;
+        s_T[size_t(t * R + rr) * N + size_t(s * R + cc)] = t_val[e];
+    }
+    float* dst = T_scratch + (size_t(c_idx) * size_t(H_V) + size_t(h)) * (size_t(N) * N);
+    for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < N; ++j) {
+            dst[size_t(i) * N + size_t(j)] = (j > i) ? 0.0f : s_T[size_t(i) * N + size_t(j)];
+        }
+    }
+}
+
+// Simulates the fixed Stage-2+3 GPU kernel (exact R12-4 execution order & layouts).
+void sim_stage23_gpu_cta(const float* qkv, const float* g_f32, const float* beta_f32,
+                         const float* T_scratch, float* state_f32, float* out_f32,
+                         int M, int H_QK, int H_V, int num_chunks, int cta_idx) {
+    constexpr int C = kChunkC, N = kStepsN, DK = kDk, DV = kDv, R = kR;
+    const int h = cta_idx >> 2;
+    const int s = cta_idx & 3;
+    const int dv0 = s * kDvRowsPerCta;
+    const int h_qk = (h * H_QK) / H_V;
+    const size_t q_dim = size_t(H_QK) * DK;
+    const size_t k_dim = size_t(H_QK) * R * DK;
+    const size_t qkv_dim = q_dim + k_dim + size_t(H_V) * R * DV;
+    const size_t q_off = size_t(h_qk) * DK;
+    const size_t k_off = q_dim + size_t(h_qk) * R * DK;
+    const size_t v_off = q_dim + k_dim + size_t(h) * R * DV + size_t(dv0);
+
+    std::vector<uint16_t> s_k_hi(size_t(N) * DK, 0), s_k_lo(size_t(N) * DK, 0);
+    std::vector<uint16_t> s_y_hilo(size_t(3) * 2 * C * C, 0);
+    std::vector<float> s_red(size_t(4) * C * C, 0.0f);
+    std::vector<float> s_G(N, 0.0f), s_b(N, 0.0f), s_bg(N, 0.0f), s_c(N, 0.0f), s_egp(C, 0.0f), s_qinv(C, 0.0f);
+
+    // Fixed state_f32 indexing: st[2*k] (NOT st[2*k*DK]).
+    std::array<SimFragF, 8> S0T{};
+    for (int w = 0; w < 8; ++w) {
+        for (int l = 0; l < 32; ++l) {
+            const int l16 = l & 15, hi = l >> 4;
+            const size_t base = (size_t(h) * DV + size_t(dv0) + size_t(l16)) * DK + size_t(16 * w + hi);
+            for (int k = 0; k < 8; ++k) {
+                check_true(base + size_t(2 * k) < size_t(H_V) * DV * DK, "state_f32 load in bounds");
+                S0T[w][l][k] = state_f32[base + size_t(2 * k)];
+            }
+        }
+    }
+
+    for (int c_idx = 0; c_idx < num_chunks; ++c_idx) {
+        const int m0 = c_idx * C;
+        const int L = std::min(C, M - m0);
+        const int n_cur = L * R;
+
+        float g_acc = 0.0f;
+        for (int t = 0; t < L; ++t) {
+            g_acc += g_f32[size_t(m0 + t) * size_t(H_V) + size_t(h)];
+            s_G[t * R + 0] = g_acc; s_G[t * R + 1] = g_acc; s_G[t * R + 2] = g_acc;
+        }
+        for (int j = n_cur; j < N; ++j) s_G[j] = g_acc;
+        const float s_gend = g_acc;
+        const float s_ge = std::exp(s_gend);
+        for (int j = 0; j < N; ++j) {
+            s_b[j] = (j < n_cur) ? beta_f32[(size_t(m0 + j / R) * size_t(H_V) + size_t(h)) * R + size_t(j % R)] : 0.0f;
+            s_bg[j] = s_b[j] * std::exp(s_G[j]);
+            s_c[j] = std::exp(s_gend - s_G[j]);
+        }
+        for (int t = 0; t < C; ++t) s_egp[t] = std::exp(s_G[t * R + R - 1]);
+
+        for (int j = 0; j < N; ++j) {
+            float sq = 0.0f;
+            std::array<float, DK> row{};
+            if (j < n_cur) {
+                const float* src = qkv + size_t(m0 + j / R) * qkv_dim + k_off + size_t(j % R) * DK;
+                for (int d = 0; d < DK; ++d) { row[d] = src[d]; sq = std::fma(row[d], row[d], sq); }
+            }
+            const float inv = 1.0f / std::sqrt(sq + kNormEps);
+            for (int lane = 0; lane < 32; ++lane) {
+                const int off = j * DK + sim_k_block(4 * lane, j) + 4 * (lane & 3);
+                check_true(off + 3 < N * DK, "s_k_hi/lo swizzle write in bounds");
+                uint32_t vh = 0, vl = 0;
+                sim_split2(row[4 * lane + 0] * inv, row[4 * lane + 1] * inv, vh, vl);
+                s_k_hi[off + 0] = uint16_t(vh & 0xFFFFu); s_k_hi[off + 1] = uint16_t(vh >> 16);
+                s_k_lo[off + 0] = uint16_t(vl & 0xFFFFu); s_k_lo[off + 1] = uint16_t(vl >> 16);
+                sim_split2(row[4 * lane + 2] * inv, row[4 * lane + 3] * inv, vh, vl);
+                s_k_hi[off + 2] = uint16_t(vh & 0xFFFFu); s_k_hi[off + 3] = uint16_t(vh >> 16);
+                s_k_lo[off + 2] = uint16_t(vl & 0xFFFFu); s_k_lo[off + 3] = uint16_t(vl >> 16);
+            }
+        }
+        for (int t = 0; t < C; ++t) {
+            float sq = 0.0f;
+            if (t < L) {
+                const float* src = qkv + size_t(m0 + t) * qkv_dim + q_off;
+                for (int d = 0; d < DK; ++d) sq = std::fma(src[d], src[d], sq);
+            }
+            s_qinv[t] = (t < L) ? (1.0f / std::sqrt(sq + kNormEps)) * kInvSqrtDk : 0.0f;
+        }
+
+        // (3) + (5) Y = K S0^T
+        std::array<std::array<SimFragF, 8>, 3> acc_y{};
+        for (int w = 0; w < 8; ++w) {
+            SimFragH s0h{}, s0l{};
+            sim_pack_s0t_to_b(S0T[w], s0h, s0l);
+            for (int jt = 0; jt < 3; ++jt) {
+                SimFragH ah{}, al{};
+                for (int l = 0; l < 32; ++l) {
+                    const int j = 16 * jt + (l & 15);
+                    const int off = j * DK + sim_k_block(16 * w, j);
+                    for (int m = 0; m < 16; ++m) { ah[l][m] = s_k_hi[off + m]; al[l][m] = s_k_lo[off + m]; }
+                }
+                SimFragF z{};
+                z = sim_wmma_split3(ah, al, s0h, s0l, z);
+                for (int l = 0; l < 32; ++l) {
+                    for (int k = 0; k < 8; ++k) z[l][k] *= s_bg[16 * jt + 2 * k + (l >> 4)];
+                }
+                acc_y[jt][w] = z;
+            }
+        }
+
+        // (6+7) Binary-tree reduction + parity check vs serial for(w=0..7)
+        std::vector<float> y_tmp(256, 0.0f);
+        for (int jt = 0; jt < 3; ++jt) {
+            const SimFragF tree = sim_reduce_tile_tree(acc_y[jt], s_red, y_tmp.data());
+            for (int l = 0; l < 32; ++l) {
+                const int l16 = l & 15, hi = l >> 4;
+                for (int k = 0; k < 8; ++k) {
+                    float ser = 0.0f;
+                    for (int w = 0; w < 8; ++w) ser += acc_y[jt][w][l][k];
+                    const float diff = std::abs(tree[l][k] - ser);
+                    check_true(diff <= 1e-5f * std::max(1.0f, std::abs(ser)), "Step 6 binary-tree == serial sum");
+                    const SplitFp16Pair p = split_fp16(tree[l][k]);
+                    const size_t e = size_t(l16) * C + size_t(2 * k + hi);
+                    s_y_hilo[size_t(jt) * 512 + e] = p.hi;
+                    s_y_hilo[size_t(jt) * 512 + 256 + e] = p.lo;
+                }
+            }
+        }
+
+        // (8) U = T diag(beta) V, T Y -> Delta_dec
+        std::array<SimFragF, 3> ddec{};
+        for (int w = 0; w < 3; ++w) {
+            SimFragF acc_u{}, acc_ty{};
+            const float* Tblk = T_scratch + (size_t(c_idx) * size_t(H_V) + size_t(h)) * (size_t(N) * N);
+            for (int jt = 0; jt <= w; ++jt) {
+                SimFragH th{}, tl{}, vh{}, vl{};
+                for (int l = 0; l < 32; ++l) {
+                    const int l16 = l & 15;
+                    const float* Trow = Tblk + size_t(16 * w + l16) * N + size_t(16 * jt);
+                    for (int m = 0; m < 16; ++m) {
+                        const SplitFp16Pair tp = split_fp16(Trow[m]);
+                        th[l][m] = tp.hi; tl[l][m] = tp.lo;
+                        const int j = 16 * jt + m;
+                        float xv = 0.0f;
+                        if (j < n_cur) {
+                            xv = qkv[size_t(m0 + j / R) * qkv_dim + v_off + size_t(j % R) * DV + size_t(l16)] * s_b[j];
+                        }
+                        const SplitFp16Pair vp = split_fp16(xv);
+                        vh[l][m] = vp.hi; vl[l][m] = vp.lo;
+                    }
+                }
+                acc_u = sim_wmma_split3(th, tl, vh, vl, acc_u);
+                const SimFragH yh = sim_ld_hv(&s_y_hilo[size_t(jt) * 512], C);
+                const SimFragH yl = sim_ld_hv(&s_y_hilo[size_t(jt) * 512 + 256], C);
+                acc_ty = sim_wmma_split3(th, tl, yh, yl, acc_ty);
+            }
+            for (int l = 0; l < 32; ++l) {
+                for (int k = 0; k < 8; ++k) ddec[w][l][k] = (acc_u[l][k] - acc_ty[l][k]) * s_c[16 * w + 2 * k + (l >> 4)];
+            }
+        }
+        for (int w = 0; w < 3; ++w) {
+            for (int l = 0; l < 32; ++l) {
+                const int l16 = l & 15, hi = l >> 4;
+                for (int k = 0; k < 8; ++k) {
+                    const SplitFp16Pair p = split_fp16(ddec[w][l][k]);
+                    const size_t e = size_t(l16) * C + size_t(2 * k + hi);
+                    s_y_hilo[size_t(w) * 512 + e] = p.hi;
+                    s_y_hilo[size_t(w) * 512 + 256 + e] = p.lo;
+                }
+            }
+        }
+
+        // Load Q once per chunk (reused in Steps 12 and 9).
+        std::array<SimFragH, 8> q_hi{}, q_lo{};
+        for (int w = 0; w < 8; ++w) {
+            for (int l = 0; l < 32; ++l) {
+                const int l16 = l & 15;
+                for (int m = 0; m < 16; ++m) {
+                    float xv = 0.0f;
+                    if (l16 < L) xv = qkv[size_t(m0 + l16) * qkv_dim + q_off + size_t(16 * w + m)] * s_qinv[l16];
+                    const SplitFp16Pair p = split_fp16(xv);
+                    q_hi[w][l][m] = p.hi; q_lo[w][l][m] = p.lo;
+                }
+            }
+        }
+
+        // (12) O_inter = Q S0^T -> binary tree -> out_f32
+        std::array<SimFragF, 8> acc_oi_w{};
+        for (int w = 0; w < 8; ++w) {
+            SimFragH s0h{}, s0l{};
+            sim_pack_s0t_to_b(S0T[w], s0h, s0l);
+            SimFragF z{};
+            acc_oi_w[w] = sim_wmma_split3(q_hi[w], q_lo[w], s0h, s0l, z);
+        }
+        const SimFragF acc_oi = sim_reduce_tile_tree(acc_oi_w, s_red, nullptr);
+        for (int l = 0; l < 32; ++l) {
+            const int l16 = l & 15, hi = l >> 4;
+            for (int k = 0; k < 8; ++k) {
+                const int t = 2 * k + hi;
+                if (t < L) out_f32[(size_t(m0 + t) * size_t(H_V) + size_t(h)) * DV + size_t(dv0 + l16)] = s_egp[t] * acc_oi[l][k];
+            }
+        }
+
+        // (9) + (10) P = Q K^T -> binary tree
+        std::array<std::array<SimFragF, 8>, 3> acc_p_w{};
+        for (int w = 0; w < 8; ++w) {
+            for (int jt = 0; jt < 3; ++jt) {
+                SimFragH kh{}, kl{};
+                for (int l = 0; l < 32; ++l) {
+                    const int j = 16 * jt + (l & 15);
+                    const int off = j * DK + sim_k_block(16 * w, j);
+                    for (int m = 0; m < 16; ++m) { kh[l][m] = s_k_hi[off + m]; kl[l][m] = s_k_lo[off + m]; }
+                }
+                SimFragF z{};
+                acc_p_w[jt][w] = sim_wmma_split3(q_hi[w], q_lo[w], kh, kl, z);
+            }
+        }
+        std::array<SimFragF, 3> acc_p{};
+        for (int jt = 0; jt < 3; ++jt) acc_p[jt] = sim_reduce_tile_tree(acc_p_w[jt], s_red, nullptr);
+
+        // (11+13) Warp 0 only: Gamma' P -> p_hilo (in s_red[0..2]) -> O += (Gamma' P) Delta_dec
+        std::vector<uint16_t> p_hilo(size_t(3) * 2 * C * C, 0);
+        for (int jt = 0; jt < 3; ++jt) {
+            for (int l = 0; l < 32; ++l) {
+                const int l16 = l & 15, hi = l >> 4;
+                const int j = 16 * jt + l16;
+                for (int k = 0; k < 8; ++k) {
+                    const int t = 2 * k + hi;
+                    const float p = (j <= t * R + R - 1) ? acc_p[jt][l][k] * std::exp(s_G[t * R + R - 1] - s_gend) : 0.0f;
+                    const SplitFp16Pair pp = split_fp16(p);
+                    p_hilo[size_t(jt) * 512 + size_t(t) * C + size_t(l16)] = pp.hi;
+                    p_hilo[size_t(jt) * 512 + 256 + size_t(t) * C + size_t(l16)] = pp.lo;
+                }
+            }
+        }
+        SimFragF acc_o{};
+        for (int jt = 0; jt < 3; ++jt) {
+            const SimFragH ph = sim_ld_hv(&p_hilo[size_t(jt) * 512], C);
+            const SimFragH pl = sim_ld_hv(&p_hilo[size_t(jt) * 512 + 256], C);
+            const SimFragH dh = sim_ld_hv(&s_y_hilo[size_t(jt) * 512], C);
+            const SimFragH dl = sim_ld_hv(&s_y_hilo[size_t(jt) * 512 + 256], C);
+            acc_o = sim_wmma_split3(ph, pl, dh, dl, acc_o);
+        }
+        for (int l = 0; l < 32; ++l) {
+            const int l16 = l & 15, hi = l >> 4;
+            for (int k = 0; k < 8; ++k) {
+                const int t = 2 * k + hi;
+                if (t < L) out_f32[(size_t(m0 + t) * size_t(H_V) + size_t(h)) * DV + size_t(dv0 + l16)] += acc_o[l][k];
+            }
+        }
+
+        // (14) S0T <- e^{G_end} S0T + K^T Delta_dec  (A = K^T, B = Delta_dec^T!)
+        for (int w = 0; w < 8; ++w) {
+            for (int l = 0; l < 32; ++l) {
+                for (int k = 0; k < 8; ++k) S0T[w][l][k] *= s_ge;
+            }
+            for (int jt = 0; jt < 3; ++jt) {
+                SimFragH kh{}, kl{};
+                const int jb = 16 * jt;
+                for (int l = 0; l < 32; ++l) {
+                    const int l16 = l & 15;
+                    for (int m = 0; m < 16; ++m) {
+                        const int j = jb + m;
+                        kh[l][m] = s_k_hi[j * DK + sim_k_block(16 * w, j) + l16];
+                        kl[l][m] = s_k_lo[j * DK + sim_k_block(16 * w, j) + l16];
+                    }
+                }
+                const SimFragH bh = sim_ld_hv(&s_y_hilo[size_t(jt) * 512], C);
+                const SimFragH bl = sim_ld_hv(&s_y_hilo[size_t(jt) * 512 + 256], C);
+                S0T[w] = sim_wmma_split3(kh, kl, bh, bl, S0T[w]);
+            }
+        }
+    }
+
+    for (int w = 0; w < 8; ++w) {
+        for (int l = 0; l < 32; ++l) {
+            const int l16 = l & 15, hi = l >> 4;
+            const size_t base = (size_t(h) * DV + size_t(dv0) + size_t(l16)) * DK + size_t(16 * w + hi);
+            for (int k = 0; k < 8; ++k) {
+                check_true(base + size_t(2 * k) < size_t(H_V) * DV * DK, "state_f32 store in bounds");
+                state_f32[base + size_t(2 * k)] = S0T[w][l][k];
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -439,6 +1020,126 @@ int main() {
     std::printf("  T-only FP32 scratch: %zu B = %.2f MiB/layer | legacy W+U+Kn+Qn+G: %zu B = %.2f MiB/layer | %.2fx smaller\n",
                 kScratchBytesPerLayer, double(kScratchBytesPerLayer) / 1048576.0,
                 kLegacyScratchBytesPerLayer, double(kLegacyScratchBytesPerLayer) / 1048576.0, kScratchReductionX);
+
+    // ------------------------------------------------------------------------
+    // [6] W11-6 regression: triangular index bounds + exact Core-v6 GPU layout sim
+    // ------------------------------------------------------------------------
+    std::printf("\n[6] W11-6 regression: triangular index formulas + exact Core-v6 (M=512, H=24) & tail (M=37) GPU-layout parity\n");
+    {
+        for (int i = 1; i < kStepsN; ++i) {
+            for (int j = 0; j < i; ++j) {
+                const int idx = i * (i - 1) / 2 + j;
+                int gi = -1, gj = -1;
+                tri_strict_lower_idx(idx, gi, gj);
+                check_true(gi == i && gj == j, "tri_strict_lower_idx exact for 0..1127");
+            }
+        }
+        for (int t = 1; t < kChunkC; ++t) {
+            for (int s = 0; s < t; ++s) {
+                const int b = t * (t - 1) / 2 + s;
+                int gt = -1, gs = -1;
+                tri_strict_lower_idx(b, gt, gs);
+                check_true(gt == t && gs == s, "tri_strict_lower_idx exact for 0..119");
+            }
+        }
+        for (int t = 0; t < kChunkC; ++t) {
+            for (int s = 0; s <= t; ++s) {
+                const int b = t * (t + 1) / 2 + s;
+                int gt = -1, gs = -1;
+                tri_lower_idx(b, gt, gs);
+                check_true(gt == t && gs == s, "tri_lower_idx exact for 0..135");
+            }
+        }
+        std::printf("  triangular inverses exact across P2 (0..1127), P5 (0..119), P7 (0..135)\n");
+
+        // Exact Core-v6 shape (M=512) + unaligned tail (M=37), H_QK=H_V=24, DK=128, DV=64, R=3.
+        for (int M : {512, 37}) {
+            constexpr int H = kHeads, DK = kDk, DV = kDv, R = kR;
+            const int nc = int(gdp_wy_wmma_num_chunks(M));
+            const size_t q_dim = size_t(H) * DK;
+            const size_t k_dim = size_t(H) * R * DK;
+            const size_t qkv_dim = q_dim + k_dim + size_t(H) * R * DV;
+            std::vector<float> qkv(size_t(M) * qkv_dim, 0.0f);
+            std::vector<float> g(size_t(M) * H, 0.0f);
+            std::vector<float> beta(size_t(M) * H * R, 0.0f);
+            std::vector<float> state(size_t(H) * DV * DK, 0.0f);
+            std::vector<float> out(size_t(M) * H * DV, 0.0f);
+            std::vector<float> T_scratch(gdp_wy_wmma_scratch_bytes(M, H) / sizeof(float), 0.0f);
+
+            std::mt19937_64 rng(9000 + uint64_t(M));
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            std::uniform_real_distribution<float> ud_g(0.005f, 0.15f);
+            for (float& x : qkv) x = nd(rng);
+            for (float& x : g) x = -ud_g(rng);
+            for (float& x : beta) x = 1.0f / (1.0f + std::exp(-nd(rng)));
+            for (float& x : state) x = nd(rng) * 0.05f;
+            const std::vector<float> state_init = state;
+
+            // Test head 0 and head 23 (boundary check on last head / last d_v tile 63, dk 127!)
+            // plus verify Stage-1 T matches CPU reference on all chunks for those heads.
+            double worst_T = 0.0, worst_O = 0.0, worst_S = 0.0;
+            for (int h : {0, 23}) {
+                for (int c_idx = 0; c_idx < nc; ++c_idx) {
+                    sim_stage1_gpu_cta(qkv.data(), g.data(), beta.data(), T_scratch.data(), M, H, H, c_idx, h);
+                }
+                for (int s = 0; s < kDvTiles; ++s) {
+                    sim_stage23_gpu_cta(qkv.data(), g.data(), beta.data(), T_scratch.data(),
+                                        state.data(), out.data(), M, H, H, nc, (h << 2) | s);
+                }
+                // Build per-head FP64 golden from exact normalized q, k, v, g, beta, S0.
+                std::vector<double> qh(size_t(M) * DK), kh(size_t(M) * R * DK), vh(size_t(M) * R * DV);
+                std::vector<double> gh(M), bh(size_t(M) * R), S0h(size_t(DV) * DK);
+                for (int t = 0; t < M; ++t) {
+                    gh[t] = double(g[size_t(t) * H + h]);
+                    double sq = 0.0;
+                    for (int d = 0; d < DK; ++d) {
+                        const double x = double(qkv[size_t(t) * qkv_dim + size_t(h) * DK + d]);
+                        qh[size_t(t) * DK + d] = x; sq += x * x;
+                    }
+                    const double qinv = 1.0 / std::sqrt(sq + double(kNormEps)) * double(kInvSqrtDk);
+                    for (int d = 0; d < DK; ++d) qh[size_t(t) * DK + d] *= qinv;
+                    for (int u = 0; u < R; ++u) {
+                        bh[size_t(t) * R + u] = double(beta[(size_t(t) * H + h) * R + u]);
+                        sq = 0.0;
+                        for (int d = 0; d < DK; ++d) {
+                            const double x = double(qkv[size_t(t) * qkv_dim + q_dim + (size_t(h) * R + u) * DK + d]);
+                            kh[(size_t(t) * R + u) * DK + d] = x; sq += x * x;
+                        }
+                        const double kinv = 1.0 / std::sqrt(sq + double(kNormEps));
+                        for (int d = 0; d < DK; ++d) kh[(size_t(t) * R + u) * DK + d] *= kinv;
+                        for (int d = 0; d < DV; ++d) {
+                            vh[(size_t(t) * R + u) * DV + d] = double(qkv[size_t(t) * qkv_dim + q_dim + k_dim + (size_t(h) * R + u) * DV + d]);
+                        }
+                    }
+                }
+                for (size_t i = 0; i < S0h.size(); ++i) S0h[i] = double(state_init[size_t(h) * DV * DK + i]);
+                for (int c_idx = 0; c_idx < nc; ++c_idx) {
+                    const int m0 = c_idx * kChunkC, Lc = std::min(kChunkC, M - m0);
+                    std::vector<double> Tref(size_t(kStepsN) * kStepsN, 0.0);
+                    gdp_wy_stage1_compute_T_cpu<double>(
+                        kh.data() + size_t(m0) * R * DK, gh.data() + m0, bh.data() + size_t(m0) * R, Tref.data(), Lc, DK);
+                    const float* Tgot = T_scratch.data() + (size_t(c_idx) * H + h) * kTSlotFloats;
+                    for (size_t i = 0; i < kTSlotFloats; ++i) {
+                        worst_T = std::max(worst_T, std::abs(double(Tgot[i]) - Tref[i]));
+                    }
+                }
+                std::vector<double> Oref(size_t(M) * DV, 0.0), Sref(size_t(DV) * DK, 0.0);
+                gdp_h3_sequential_fp64_ref<double>(qh.data(), kh.data(), vh.data(), gh.data(), bh.data(), S0h.data(), Oref.data(), Sref.data(), M);
+                std::vector<float> Ogot(size_t(M) * DV, 0.0f), Sgot(size_t(DV) * DK, 0.0f);
+                for (int t = 0; t < M; ++t) {
+                    for (int d = 0; d < DV; ++d) Ogot[size_t(t) * DV + d] = out[(size_t(t) * H + h) * DV + d];
+                }
+                for (size_t i = 0; i < Sgot.size(); ++i) Sgot[i] = state[size_t(h) * DV * DK + i];
+                check_true(all_finite(Ogot) && all_finite(Sgot), "Core-v6 GPU-sim outputs finite");
+                worst_O = std::max(worst_O, rel_err(Ogot, Oref));
+                worst_S = std::max(worst_S, rel_err(Sgot, Sref));
+            }
+            std::printf("  Core-v6 M=%-3d H=24 DK=128 DV=64 R=3 (heads 0,23): max|T-Tref| = %.3e  O_rel = %.3e  S_rel = %.3e\n",
+                        M, worst_T, worst_O, worst_S);
+            check_true(worst_T < 1e-5, "Stage-1 GPU-sim T matches FP64 ref < 1e-5");
+            check_true(worst_O < kTolSplit && worst_S < kTolSplit, "Stage-2+3 GPU-sim O/S match FP64 golden < 1e-5");
+        }
+    }
 
     std::printf("\n[OK] all %d checks passed\n", g_checks);
     return 0;

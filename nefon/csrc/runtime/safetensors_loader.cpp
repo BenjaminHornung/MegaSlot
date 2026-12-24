@@ -1,5 +1,6 @@
 #include "safetensors_loader.hpp"
 #include "arena_allocator.cuh"
+#include "env_compat.hpp"
 #include "hyperfold_config.hpp"
 
 #if defined(_WIN32)
@@ -68,6 +69,15 @@ void SafetensorsLoader::close() {
 }
 
 namespace {
+
+bool loader_async_h2d_enabled() noexcept {
+    const char* v = hf::env::get("NEFON_LOADER_ASYNC_H2D");
+    if (!v || v[0] == '\0') return true;
+    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
+             std::strcmp(v, "FALSE") == 0 || std::strcmp(v, "off") == 0 ||
+             std::strcmp(v, "OFF") == 0 || std::strcmp(v, "no") == 0 ||
+             std::strcmp(v, "NO") == 0);
+}
 
 struct ParsedShard {
     std::string path;
@@ -353,6 +363,7 @@ void SafetensorsLoader::copy_to_gpu(const std::string& name, void* d_dst, size_t
         throw std::runtime_error("SafetensorsLoader: GPU size mismatch for '" + name + "': got " +
                                  std::to_string(info.nbytes) + ", expected " + std::to_string(expected_bytes));
     }
+    const bool async_h2d = loader_async_h2d_enabled();
     const uint8_t* src = static_cast<const uint8_t*>(raw_ptr(name));
     uint8_t* dst = static_cast<uint8_t*>(d_dst);
     size_t remaining = info.nbytes;
@@ -372,7 +383,9 @@ void SafetensorsLoader::copy_to_gpu(const std::string& name, void* d_dst, size_t
         off += chunk;
         remaining -= chunk;
     }
-    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (!async_h2d) {
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
 }
 
 void SafetensorsLoader::load_ngram_shards_to_host(int16_t* dst_base, size_t dst_bytes) const {
