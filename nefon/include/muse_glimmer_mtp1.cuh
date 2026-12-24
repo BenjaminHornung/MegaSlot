@@ -79,6 +79,9 @@ private:
     __nv_bfloat16* d_x_bf16_ = nullptr;
     __nv_bfloat16* d_w_bf16_ = nullptr;
     __nv_bfloat16* d_y_bf16_ = nullptr;
+    int8_t* d_x_i8_ = nullptr;
+    float* d_x_scale_ = nullptr;
+    float* d_x_sum_ = nullptr;
     size_t w_bf16_elems_ = 0;
 };
 
