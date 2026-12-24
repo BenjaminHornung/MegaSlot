@@ -761,6 +761,15 @@ inline const std::vector<Spec>& registry() {
         // ---- W7-21: Adaptive MTP draft length K*(alpha) opt-in ----
         detail::mk_bool("NEFON_MTP_ADAPTIVE_K", "0",
                         "W7-21: opt-in adaptive MTP draft length K*(alpha) controller calibrated to Core-v6 MoE expert-union scaling gamma=0.7325 (default 0 = disabled)"),
+        // ---- Wave-8A/8B: Core-v7 lm_head 6/5/4 & PF-1/PF-3 Prefill Turbos ----
+        detail::mk_bool("NEFON_LM_HEAD_TIERED_654", "0",
+                        "W8-1: opt-in Tiered 6/5/4 lm_head runtime loader (-53.44 MiB VRAM vs 6.0 bpw; default 0)"),
+        detail::mk_bool("NEFON_SHEXP_HOIST", "1",
+                        "W8-8 (PF-1 GO #2): hoist shexp_w1/w2 + routed_up from 2x512 to 1xM_wide=1024 reusing d_shared_big_ (+0 MiB VRAM; default 1)"),
+        detail::mk_bool("NEFON_DISABLE_SUPERBATCH_KV_PREFETCH_FIX", "0",
+                        "W8-8 (PF-3): escape hatch to disable cross-layer host-KV prefetch across wide MoE superbatches (default 0)"),
+        detail::mk_bool("NEFON_MOE_PF_LEGACY_MODE", "0",
+                        "W8-6 (PF-1 GO #1): escape hatch to revert EXL3 MoE prefill to legacy 10-case switch / SW_SLOTS=1 path (default 0)"),
     };
     return reg;
 }

@@ -633,7 +633,7 @@ void test_part_d_preflight_doctor_cli_json() {
         CHECK(json.find("\"warn_count\": 1") != std::string::npos);
         CHECK(json.find("\"fail_count\": 0") != std::string::npos);
         CHECK(json.find("\"eden_unbiased\": true") != std::string::npos);
-        CHECK(json.find("\"kv_bytes_per_tok\": 196") != std::string::npos);
+        CHECK(json.find("\"kv_bytes_per_tok\": 240") != std::string::npos);
     }
 
     // 4) Synthetic FAIL snapshot (empty HIP_VISIBLE_DEVICES + low RAM @ 8M + JSON escaping) -> exit 2

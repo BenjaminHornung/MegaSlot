@@ -14,6 +14,14 @@
 //        - 0 stale KV reads
 //        - 0 DMA on tombstoned tokens
 //        - Clean re-append after rollback
+//   5. (W8-2 / Paket #7) layer_adaptive_budget_report: exact 169.00 B/tok/L, 10.56 GiB @ 8M,
+//      -13.8% vs 12.25 GiB @ 196 B; legacy budget_report unchanged.
+//   6. (W8-2 / Paket #7) plan_decode_wave certified Top-K pruning (B*=4 {3,9,28,88} residuals +
+//      feasible-16-pattern joint signed-ReLU bound): 0 FN vs brute force over mixed-sign w_h waves,
+//      S_ub <= naive UB on 100% of scored candidates, pruning active.
+//   7. (W8-2 / Paket #7) prefill_screen_causal_topk (CausalContentBucketScreener, M_c = sqrt(L)):
+//      0 future leakage, 0 FN vs brute-force causal Top-K, exact through tombstone_range,
+//      rollback_to (index rebuilt) and re-append.
 // ============================================================================
 
 #include "nemochonk_8m_runtime_bridge.hpp"
@@ -24,6 +32,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <random>
 #include <unordered_set>
 #include <vector>
 
@@ -335,9 +344,465 @@ static void test_budget_240b_and_prefill_waves() {
     }
 }
 
+// ============================================================================
+// W8-2 (Paket #7) shared helpers: clustered keys, indexer-key mapping, brute force
+// ============================================================================
+using QueryVec   = accel::SidCacheWorkingSet::QueryVec;
+using WeightVec  = accel::SidCacheWorkingSet::WeightVec;
+using CertKeyVec = rt8m::EightMRuntimePipeline::CertKeyVec;
+using ScoredTok  = rt8m::EightMRuntimePipeline::CertScoredTok;
+
+static void make_cluster_centers(size_t num_clusters, std::vector<CertKeyVec>& centers, std::mt19937& rng) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    centers.assign(num_clusters, CertKeyVec{});
+    for (auto& c : centers) {
+        for (size_t d = 0; d < c.size(); ++d) c[d] = nd(rng) * 0.6f;
+    }
+}
+
+// Clustered 256-d K with identical halves (half-fold recovers sqrt(2) * center) + deterministic V.
+static void fill_clustered_kv(uint32_t tok, const std::vector<CertKeyVec>& centers,
+                              std::mt19937& rng, float* k, float* v) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const CertKeyVec& c = centers[tok % centers.size()];
+    for (size_t d = 0; d < c.size(); ++d) {
+        const float kd = c[d] + nd(rng) * 0.025f;
+        k[d] = kd;
+        k[d + c.size()] = kd;
+    }
+    for (size_t d = 0; d < eden::kHeadDim; ++d) {
+        v[d] = 0.1f * std::sin(static_cast<float>(d) * 0.125f + static_cast<float>(tok) * 0.03125f);
+    }
+}
+
+// Exact 128-d indexer key exactly as the pipeline sees it (EDEN K4 dequantized row -> half-fold).
+static bool read_index_key(const rt8m::EightMRuntimePipeline& pipe, int layer, uint32_t tok,
+                           CertKeyVec& k_idx) {
+    std::array<float, eden::kHeadDim> k256{}, v256{};
+    if (!pipe.read_and_unpack_kv(layer, tok, k256.data(), v256.data())) return false;
+    rt8m::EightMRuntimePipeline::index_key_from_eden(k256.data(), k_idx);
+    return true;
+}
+
+static double exact_index_score(const QueryVec& q, const WeightVec& w, const CertKeyVec& k) {
+    return accel::CausalContentBucketScreener::exact_relu_score(q, w, k);
+}
+
+// Mixed-sign w (h0 > 0, h1 < 0) with a query aligned to a target cluster. aligned == false uses
+// random per-head polarity (all 4 sign combinations of (w_h, q_h.k): active/dead x pos/neg weight);
+// aligned == true keeps positive-weight heads active and negative-weight heads dead (high, positive
+// cluster scores -> large certified gaps).
+static void make_mixed_sign_query(const std::vector<CertKeyVec>& centers, size_t target_cluster,
+                                  std::mt19937& rng, QueryVec& q, WeightVec& w, bool aligned = false) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> wd(-1.5f, 1.5f);
+    std::uniform_real_distribution<float> coin(0.0f, 1.0f);
+    const CertKeyVec& c = centers[target_cluster % centers.size()];
+    for (size_t h = 0; h < w.size(); ++h) {
+        w[h] = wd(rng);
+        if (h == 0 && w[h] <= 0.0f) w[h] = std::fabs(w[h]) + 0.25f;
+        if (h == 1 && w[h] >= 0.0f) w[h] = -(std::fabs(w[h]) + 0.25f);
+        const float s = aligned ? ((w[h] > 0.0f) ? 0.8f : -0.5f)
+                                : ((coin(rng) < 0.5f) ? 0.8f : -0.5f);
+        for (size_t d = 0; d < c.size(); ++d) q[h][d] = s * c[d] + nd(rng) * 0.08f;
+    }
+}
+
+// ============================================================================
+// Test 5 (W8-2): Paket #7 P1.8 Layer-Adaptive 169 B Budget Report
+// ============================================================================
+static void test_layer_adaptive_budget_report() {
+    std::printf("--- W8-2: layer_adaptive_budget_report (P1.8 asymmetric 8-layer rows) ---\n");
+    constexpr uint64_t k8M = 8ULL * 1024ULL * 1024ULL;
+
+    // Default-constructed pipeline mirrors serve_cli.hpp usage (pure arithmetic, 0 heap, 0% GPU).
+    const rt8m::EightMRuntimePipeline rt_pipe;
+    const auto la = rt_pipe.layer_adaptive_budget_report(k8M);
+    CHECK(la.valid, "layer-adaptive 8M report valid on default-constructed pipeline");
+    CHECK(la.max_ctx_tokens == k8M && la.num_dsa_layers == 8, "layer-adaptive report is 8M x 8L");
+    CHECK(la.layer_row_bytes == rt8m::kLayerAdaptiveRowBytes, "rows == {172,172,172,172,156,172,172,164} B");
+    CHECK(la.layer_row_bytes[4] == 156u && la.layer_row_bytes[7] == 164u, "L4 = 156 B, L7 = 164 B");
+    CHECK(la.mean_row_bytes == 169.0, "mean == 169.00 B/tok/L (exact)");
+    CHECK(la.pageable_ddr5_gib == 10.5625, "8M x 8L @ 169 B == 10.5625 GiB");
+    CHECK(static_cast<long long>(la.pageable_ddr5_gib * 100.0 + 0.5) == 1056LL, "DDR5 reports as 10.56 GiB");
+    CHECK(la.baseline_row_bytes == 196.0 && la.baseline_ddr5_gib == 12.25, "baseline 196 B -> 12.25 GiB");
+    CHECK(la.ddr5_saved_gib == 1.6875, "DDR5 saved == 1.6875 GiB");
+    CHECK(std::fabs(la.ddr5_reduction_pct - (100.0 * 1.6875 / 12.25)) < 1e-9, "reduction == 13.78 %");
+    CHECK(static_cast<long long>(la.ddr5_reduction_pct * 10.0 + 0.5) == 138LL, "reduction reports as -13.8 %");
+    CHECK(la.all_safe && la.vram_safe && la.ddr5_safe && la.pinned_safe, "layer-adaptive 8M all_safe");
+
+    const auto eden_rep = rt_pipe.budget_report(k8M);
+    CHECK(eden_rep.valid && eden_rep.row_bytes == 196u && eden_rep.pageable_ddr5_gib == 12.25,
+          "legacy 196 B budget_report unchanged (12.25 GiB @ 8M)");
+    CHECK(la.l1_split_orvq_vram_mib == eden_rep.l1_split_orvq_vram_mib &&
+              la.sid_cache_vram_mib == eden_rep.sid_cache_vram_mib &&
+              la.pinned_staging_mib == eden_rep.pinned_staging_mib &&
+              la.tombstone_bitmap_mib == eden_rep.tombstone_bitmap_mib,
+          "L1/SID/pinned/tombstone models identical to budget_report");
+    CHECK(la.hot_kv_vram_mib < eden_rep.hot_kv_vram_mib, "Hot-KV VRAM shrinks with 169 B rows");
+
+    std::printf("[BUDGET 8M LAYER-ADAPTIVE] rows={%u,%u,%u,%u,%u,%u,%u,%u} B, mean=%.2f B/tok/L, "
+                "DDR5=%.2f GiB vs %.2f GiB @ 196 B (-%.1f%%, saved %.4f GiB), HotKV=%.2f MiB, "
+                "VRAM_extra=%.2f MiB, Pinned=%.2f MiB\n",
+                la.layer_row_bytes[0], la.layer_row_bytes[1], la.layer_row_bytes[2], la.layer_row_bytes[3],
+                la.layer_row_bytes[4], la.layer_row_bytes[5], la.layer_row_bytes[6], la.layer_row_bytes[7],
+                la.mean_row_bytes, la.pageable_ddr5_gib, la.baseline_ddr5_gib, la.ddr5_reduction_pct,
+                la.ddr5_saved_gib, la.hot_kv_vram_mib, la.total_vram_extra_mib, la.pinned_staging_mib);
+
+    CHECK(!rt_pipe.layer_adaptive_budget_report(0ULL).valid, "max_ctx == 0 -> invalid report");
+
+    // 4-layer pipeline: table applied cyclically -> mean of {172,172,172,172}.
+    rt8m::EightMRuntimeConfig cfg4{};
+    cfg4.num_dsa_layers      = 4;
+    cfg4.max_seq_tokens      = 1024ULL;
+    cfg4.chunk_tokens        = 256ULL;
+    cfg4.hot_slots_per_layer = 256ULL;
+    cfg4.max_verify_rows     = 2ULL;
+    cfg4.max_topk_per_row    = 64ULL;
+    cfg4.half_buffer_bytes   = 1ULL << 20;
+    rt8m::EightMRuntimePipeline p4;
+    CHECK(p4.init(cfg4), "4-layer pipeline init");
+    const auto la4 = p4.layer_adaptive_budget_report(1024ULL);
+    CHECK(la4.valid && la4.num_dsa_layers == 4 && la4.mean_row_bytes == 172.0,
+          "4-layer cyclic table mean == 172 B/tok/L");
+}
+
+// ============================================================================
+// Test 6 (W8-2): B*=4 Split-ORVQ + Feasible-16-Pattern Certified Top-K Pruning
+// ============================================================================
+static void test_certified_topk_pruning_mixed_sign() {
+    std::printf("--- W8-2: certified Top-K pruning, B*=4 + feasible-16-pattern (mixed-sign w_h) ---\n");
+    using Pipe   = rt8m::EightMRuntimePipeline;
+    using Pruner = accel::SplitOrvqCertPruner;
+
+    CHECK(Pipe::CertBandLayout::kBandBounds == (std::array<size_t, 5>{0, 3, 12, 40, 128}),
+          "pipeline uses B*=4 {3,9,28,88} band bounds");
+    std::array<double, 128> sv{};
+    const double alpha = std::log(150.0) / std::log(128.0);
+    for (size_t i = 0; i < sv.size(); ++i) sv[i] = std::pow(static_cast<double>(i + 1), -alpha);
+    const double kappa_b3 = Pruner::max_band_condition_number_b3(sv);
+    const double kappa_b4 = Pruner::max_band_condition_number_b4(sv);
+    CHECK(kappa_b3 > 17.4 && kappa_b3 < 17.6, "B=3 {16,32,80} max kappa ~ 17.52");
+    CHECK(kappa_b4 > 3.2 && kappa_b4 < 3.3, "B*=4 {3,9,28,88} max kappa ~ 3.24");
+    std::printf("  B*=4 layout: max within-band kappa %.2f -> %.2f (%.2fx tighter)\n",
+                kappa_b3, kappa_b4, kappa_b3 / kappa_b4);
+
+    rt8m::EightMRuntimeConfig cfg{};
+    cfg.num_dsa_layers      = 1;
+    cfg.max_seq_tokens      = 2048ULL;
+    cfg.chunk_tokens        = 512ULL;
+    cfg.hot_slots_per_layer = 1024ULL;
+    cfg.max_verify_rows     = 4ULL;
+    cfg.max_topk_per_row    = 128ULL;
+    cfg.row_bytes           = rt8m::kEdenK4V2RowBytes;
+    cfg.half_buffer_bytes   = 1ULL << 20;
+    cfg.cert_prune_topk     = 32ULL; // opt-in: certified prune to each row's Top-32
+    Pipe pipe;
+    CHECK(pipe.init(cfg), "certified-pruning pipeline init");
+
+    std::mt19937 rng(0x8B4F0027u);
+    std::vector<CertKeyVec> centers;
+    make_cluster_centers(64, centers, rng);
+
+    constexpr uint32_t kTokens = 1024u;
+    std::array<float, eden::kHeadDim> k{}, v{};
+    for (uint32_t t = 0u; t < kTokens; ++t) {
+        fill_clustered_kv(t, centers, rng, k.data(), v.data());
+        CHECK(pipe.prefill_append_token(0, t, k.data(), v.data()), "prefill_append_token (pruning test)");
+    }
+
+    constexpr uint32_t kWaveM   = 4u;
+    constexpr size_t   kTargetK = 32u;
+    constexpr size_t   kCands   = 96u; // 48 cluster-mates (3 clusters) + 48 distractors, <= max_topk_per_row
+    constexpr int      kWaves   = 24;
+
+    size_t total_fn       = 0ULL;
+    size_t total_truth    = 0ULL;
+    size_t total_pruned   = 0ULL;
+    size_t total_scored   = 0ULL;
+    size_t total_le_naive = 0ULL;
+    size_t total_fetch    = 0ULL;
+
+    for (int wv = 0; wv < kWaves; ++wv) {
+        QueryVec q{};
+        WeightVec w{};
+        const uint32_t base_cluster = (rng() % 16u) * 4u; // % 4 == 0
+        // Even waves: weight-aligned polarity (large certified gaps). Odd waves: random polarity.
+        make_mixed_sign_query(centers, base_cluster, rng, q, w, (wv % 2) == 0);
+
+        // Row m only proposes tokens with id % 4 == m, so rows are disjoint and the wave's
+        // unique_fetch_tokens is exactly the union of per-row certified survivors.
+        std::vector<std::vector<uint32_t>> raw(kWaveM);
+        for (uint32_t m = 0u; m < kWaveM; ++m) {
+            std::unordered_set<uint32_t> chosen;
+            const uint32_t c0 = (base_cluster + m) % 64u;
+            for (uint32_t t = m; t < kTokens; t += 4u) {
+                const uint32_t c = t % 64u;
+                if (c == c0 || c == (c0 + 4u) % 64u || c == (c0 + 8u) % 64u) {
+                    raw[m].push_back(t);
+                    chosen.insert(t);
+                }
+            }
+            while (raw[m].size() < kCands) {
+                const uint32_t t = (rng() % (kTokens / 4u)) * 4u + m;
+                if (chosen.insert(t).second) raw[m].push_back(t);
+            }
+            std::shuffle(raw[m].begin(), raw[m].end(), rng);
+        }
+
+        rt8m::WavePlanResult plan{};
+        CHECK(pipe.plan_decode_wave(0, kWaveM, kTokens, q, w, raw, plan,
+                                    -std::numeric_limits<float>::infinity(), 0u),
+              "plan_decode_wave with certified pruning succeeded");
+        CHECK(plan.ok && plan.cert_prune_target_k == kTargetK, "certified pruning enabled with K = 32");
+        CHECK(plan.cert_candidates_scored == kWaveM * kCands, "every candidate scored (4 x 96)");
+        CHECK(plan.cert_ub_le_naive_count == plan.cert_candidates_scored,
+              "S_ub <= naive per-head UB on 100% of candidates");
+        CHECK(plan.unique_fetch_tokens.size() >= kWaveM * kTargetK,
+              ">= K certified survivors per row (tau_k = K-th largest lower bound)");
+        CHECK(plan.merged_candidates == plan.unique_fetch_tokens, "merged == unique fetch");
+
+        // Brute force: exact Top-K over each row's candidates under the same indexer-key mapping.
+        for (uint32_t m = 0u; m < kWaveM; ++m) {
+            std::vector<ScoredTok> bf;
+            bf.reserve(raw[m].size());
+            for (uint32_t tok : raw[m]) {
+                CertKeyVec kidx{};
+                CHECK(read_index_key(pipe, 0, tok, kidx), "brute-force key read");
+                bf.push_back(ScoredTok{tok, exact_index_score(q, w, kidx)});
+            }
+            std::sort(bf.begin(), bf.end(), [](const ScoredTok& a, const ScoredTok& b) {
+                return (a.score != b.score) ? (a.score > b.score) : (a.token_id < b.token_id);
+            });
+            if (bf.size() > kTargetK) bf.resize(kTargetK);
+            for (const auto& s : bf) {
+                ++total_truth;
+                if (!std::binary_search(plan.unique_fetch_tokens.begin(),
+                                        plan.unique_fetch_tokens.end(), s.token_id)) {
+                    ++total_fn;
+                }
+            }
+        }
+        total_pruned   += plan.cert_pruned_count;
+        total_scored   += plan.cert_candidates_scored;
+        total_le_naive += plan.cert_ub_le_naive_count;
+        total_fetch    += plan.unique_fetch_tokens.size();
+    }
+
+    std::printf("  %d mixed-sign M=%u waves: truth Top-%zu checked=%zu, FN=%zu, scored=%zu, "
+                "pruned=%zu (%.1f%%), S_ub<=naive=%zu/%zu, avg staged/wave=%.1f of %zu\n",
+                kWaves, kWaveM, kTargetK, total_truth, total_fn, total_scored, total_pruned,
+                100.0 * static_cast<double>(total_pruned) / static_cast<double>(total_scored),
+                total_le_naive, total_scored,
+                static_cast<double>(total_fetch) / static_cast<double>(kWaves),
+                static_cast<size_t>(kWaveM) * kCands);
+    CHECK(total_fn == 0ULL, "0 FN: every brute-force Top-32 token survives certified pruning");
+    CHECK(total_le_naive == total_scored, "S_ub <= naive UB on 100% across all waves");
+    CHECK(total_pruned > 0ULL, "certified pruning is active (some candidates certified out)");
+}
+
+// ============================================================================
+// Test 7 (W8-2): CausalContentBucketScreener prefill_screen_causal_topk
+// ============================================================================
+static void test_causal_prefill_screen() {
+    std::printf("--- W8-2: prefill_screen_causal_topk (M_c = sqrt(L), tombstone + rollback) ---\n");
+    using Pipe = rt8m::EightMRuntimePipeline;
+
+    rt8m::EightMRuntimeConfig cfg{};
+    cfg.num_dsa_layers       = 2;
+    cfg.max_seq_tokens       = 4096ULL;
+    cfg.chunk_tokens         = 512ULL;
+    cfg.hot_slots_per_layer  = 1024ULL;
+    cfg.max_verify_rows      = 2ULL;
+    cfg.max_topk_per_row     = 64ULL;
+    cfg.half_buffer_bytes    = 1ULL << 20;
+    cfg.causal_prefill_index = true; // buckets = ceil(sqrt(4096)) = 64
+
+    Pipe pipe;
+    CHECK(pipe.init(cfg), "causal-index pipeline init");
+    CHECK(pipe.causal_prefill_index_enabled(), "causal prefill index enabled");
+    CHECK(pipe.causal_prefill_bucket_count() == 64ULL, "M_c = ceil(sqrt(4096)) = 64 buckets");
+
+    // Opt-in is honored: a pipeline without the index fails closed.
+    rt8m::EightMRuntimeConfig cfg_off = cfg;
+    cfg_off.causal_prefill_index = false;
+    Pipe pipe_off;
+    CHECK(pipe_off.init(cfg_off), "index-disabled pipeline init");
+    {
+        std::vector<ScoredTok> o{};
+        CHECK(!pipe_off.prefill_screen_causal_topk(0, 10u, 5u, QueryVec{}, WeightVec{}, o),
+              "disabled index returns false (opt-in)");
+        CHECK(!pipe.prefill_screen_causal_topk(7, 10u, 5u, QueryVec{}, WeightVec{}, o),
+              "invalid layer -> false");
+    }
+
+    std::mt19937 rng(0xC0008D02u);
+    std::vector<CertKeyVec> centers;
+    make_cluster_centers(64, centers, rng);
+    std::array<float, eden::kHeadDim> k{}, v{};
+    constexpr uint32_t kTokens = 1024u;
+    for (uint32_t t = 0u; t < kTokens; ++t) {
+        fill_clustered_kv(t, centers, rng, k.data(), v.data());
+        CHECK(pipe.prefill_append_token(0, t, k.data(), v.data()), "prefill_append_token (causal test)");
+    }
+    CHECK(pipe.causal_prefill_index_keys(0) == kTokens, "layer 0 index holds 1024 keys");
+    CHECK(pipe.causal_prefill_index_keys(1) == 0ULL, "layer 1 index empty");
+
+    size_t fn_total            = 0ULL;
+    size_t leaks               = 0ULL;
+    size_t dead_returned       = 0ULL;
+    size_t dead_filtered_total = 0ULL;
+    size_t queries             = 0ULL;
+    size_t skipped_total       = 0ULL;
+    double skip_ratio_sum      = 0.0;
+
+    auto brute_force = [&](uint32_t t_q, size_t top_k, const QueryVec& q, const WeightVec& w) {
+        std::vector<ScoredTok> bf;
+        for (uint32_t t = 0u; t <= t_q; ++t) {
+            CertKeyVec kidx{};
+            if (!read_index_key(pipe, 0, t, kidx)) continue; // dead / unwritten rows are not candidates
+            bf.push_back(ScoredTok{t, exact_index_score(q, w, kidx)});
+        }
+        std::sort(bf.begin(), bf.end(), [](const ScoredTok& a, const ScoredTok& b) {
+            return (a.score != b.score) ? (a.score > b.score) : (a.token_id < b.token_id);
+        });
+        if (bf.size() > top_k) bf.resize(top_k);
+        return bf;
+    };
+
+    auto verify = [&](const char* tag, uint32_t t_q, size_t top_k, const QueryVec& q, const WeightVec& w) {
+        std::vector<ScoredTok> got;
+        Pipe::CertQueryStats st{};
+        size_t dead_filtered = 0ULL;
+        CHECK(pipe.prefill_screen_causal_topk(0, t_q, top_k, q, w, got, &st, &dead_filtered), tag);
+        const std::vector<ScoredTok> bf = brute_force(t_q, top_k, q, w);
+        if (got.size() != bf.size()) {
+            std::fprintf(stderr, "  size mismatch @t_q=%u: got=%zu bf=%zu\n", t_q, got.size(), bf.size());
+        }
+        CHECK(got.size() == bf.size(), "top-k size matches brute force");
+        std::unordered_set<uint32_t> got_ids;
+        for (const auto& s : got) {
+            got_ids.insert(s.token_id);
+            if (s.token_id > t_q) ++leaks;
+            if (pipe.tombstones().is_dead(s.token_id)) ++dead_returned;
+        }
+        for (const auto& s : bf) {
+            if (!got_ids.contains(s.token_id)) ++fn_total;
+        }
+        // Exact id+score parity (same key mapping, same exact score) catches stale keys.
+        const size_t n = std::min(got.size(), bf.size());
+        for (size_t i = 0; i < n; ++i) {
+            if (got[i].token_id != bf[i].token_id || got[i].score != bf[i].score) {
+                std::fprintf(stderr, "  order/score mismatch @t_q=%u i=%zu: got=(%u,%.6f) bf=(%u,%.6f)\n",
+                             t_q, i, got[i].token_id, got[i].score, bf[i].token_id, bf[i].score);
+                CHECK(false, "exact id+score parity vs brute force");
+            }
+        }
+        skip_ratio_sum       += st.bucket_skip_ratio();
+        skipped_total        += st.buckets_skipped;
+        dead_filtered_total  += dead_filtered;
+        ++queries;
+    };
+
+    // (a) Causal queries across the prefix: 0 future leakage, 0 FN.
+    for (uint32_t t_q : {0u, 1u, 63u, 200u, 511u, 1023u}) {
+        for (int qi = 0; qi < 4; ++qi) {
+            QueryVec q{};
+            WeightVec w{};
+            make_mixed_sign_query(centers, static_cast<size_t>(t_q) + static_cast<uint32_t>(qi) * 13u, rng, q, w);
+            verify("prefill_screen_causal_topk (clean prefix)", t_q, 16u, q, w);
+        }
+    }
+    CHECK(fn_total == 0ULL && leaks == 0ULL, "clean prefix: 0 FN, 0 future leakage");
+    CHECK(skipped_total > 0ULL, "sub-quadratic: buckets certified-skipped");
+
+    // (b) tombstone_range [100,160): dead tokens never returned; exactness holds inside/after.
+    CHECK(pipe.tombstone_range(100u, 160u) == 60ULL, "tombstone_range(100,160) marked 60 dead");
+    const size_t fn_before = fn_total;
+    for (uint32_t t_q : {99u, 100u, 150u, 159u, 160u, 511u, 1023u}) {
+        for (int qi = 0; qi < 3; ++qi) {
+            QueryVec q{};
+            WeightVec w{};
+            make_mixed_sign_query(centers, static_cast<size_t>(t_q) + static_cast<uint32_t>(qi) * 29u, rng, q, w);
+            verify("prefill_screen_causal_topk (tombstoned range)", t_q, 16u, q, w);
+        }
+    }
+    CHECK(fn_total == fn_before && dead_returned == 0ULL,
+          "tombstoned: 0 FN vs live brute force, 0 dead returned");
+
+    // (c) rollback_to(300): index rebuilt from surviving rows (300 keys), no stale keys >= 300.
+    (void)pipe.rollback_to(300u);
+    CHECK(pipe.active_seq_len(0) == 300ULL, "rollback_to(300) active_seq_len");
+    CHECK(pipe.causal_prefill_index_keys(0) == 300ULL, "index rebuilt to 300 keys after rollback");
+    const size_t fn_rb = fn_total;
+    for (uint32_t t_q : {200u, 299u, 300u, 350u, 1023u}) {
+        for (int qi = 0; qi < 3; ++qi) {
+            QueryVec q{};
+            WeightVec w{};
+            make_mixed_sign_query(centers, static_cast<size_t>(t_q) + static_cast<uint32_t>(qi) * 11u, rng, q, w);
+            verify("prefill_screen_causal_topk (after rollback)", t_q, 16u, q, w);
+        }
+    }
+    CHECK(fn_total == fn_rb && dead_returned == 0ULL, "rollback: 0 FN, 0 dead, no stale keys >= 300");
+
+    // (d) re-append [300,420) with NEW keys -> index grows; stale keys would change scores.
+    for (uint32_t t = 300u; t < 420u; ++t) {
+        fill_clustered_kv(t + 7777u, centers, rng, k.data(), v.data());
+        CHECK(pipe.prefill_append_token(0, t, k.data(), v.data()), "re-append after rollback");
+    }
+    CHECK(pipe.active_seq_len(0) == 420ULL && pipe.causal_prefill_index_keys(0) == 420ULL,
+          "index has 420 keys after re-append");
+    const size_t fn_ra = fn_total;
+    for (uint32_t t_q : {299u, 350u, 419u}) {
+        for (int qi = 0; qi < 3; ++qi) {
+            QueryVec q{};
+            WeightVec w{};
+            make_mixed_sign_query(centers, static_cast<size_t>(t_q) + static_cast<uint32_t>(qi) * 7u, rng, q, w);
+            verify("prefill_screen_causal_topk (after re-append)", t_q, 16u, q, w);
+        }
+    }
+    CHECK(fn_total == fn_ra && leaks == 0ULL, "re-append: 0 FN, 0 future leakage");
+
+    // (e) in-place overwrite of a live row rebuilds the layer index (no duplicate ids).
+    (void)pipe.rollback_to(100u);
+    CHECK(pipe.causal_prefill_index_keys(0) == 100ULL, "rollback_to(100) -> 100 keys");
+    fill_clustered_kv(5u + 9999u, centers, rng, k.data(), v.data());
+    CHECK(pipe.prefill_append_token(0, 5u, k.data(), v.data()), "in-place overwrite");
+    CHECK(pipe.causal_prefill_index_keys(0) == 100ULL, "overwrite keeps 100 keys (index rebuilt, no dup)");
+    const size_t fn_ow = fn_total;
+    for (int qi = 0; qi < 3; ++qi) {
+        QueryVec q{};
+        WeightVec w{};
+        make_mixed_sign_query(centers, 5u + static_cast<uint32_t>(qi) * 3u, rng, q, w);
+        verify("prefill_screen_causal_topk (after overwrite)", 99u, 16u, q, w);
+    }
+    CHECK(fn_total == fn_ow, "overwrite: 0 FN vs brute force on new key");
+
+    // (f) rollback_to(0) -> empty index.
+    (void)pipe.rollback_to(0u);
+    CHECK(pipe.causal_prefill_index_keys(0) == 0ULL, "rollback_to(0) -> 0 keys");
+    {
+        QueryVec q{};
+        WeightVec w{};
+        make_mixed_sign_query(centers, 3u, rng, q, w);
+        verify("prefill_screen_causal_topk (empty index)", 5u, 8u, q, w);
+    }
+
+    std::printf("  %zu queries (K=16): FN=%zu, future_leaks=%zu, dead_returned=%zu, dead_filtered=%zu, "
+                "buckets_skipped=%zu, avg_bucket_skip=%.1f%%\n",
+                queries, fn_total, leaks, dead_returned, dead_filtered_total, skipped_total,
+                100.0 * skip_ratio_sum / static_cast<double>(queries));
+    CHECK(fn_total == 0ULL, "0 FN vs brute-force causal Top-K across all phases");
+    CHECK(leaks == 0ULL, "0 future leakage across all phases");
+    CHECK(dead_returned == 0ULL, "0 tombstoned tokens returned across all phases");
+}
+
 int main() {
     test_8m_budget_report();
     test_budget_240b_and_prefill_waves();
+    test_layer_adaptive_budget_report();
+    test_certified_topk_pruning_mixed_sign();
+    test_causal_prefill_screen();
     std::printf("\nSUMMARY: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

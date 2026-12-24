@@ -38,7 +38,7 @@ struct PreflightDoctorHostSnapshot {
     bool        hip_env_set         = false;
     uint32_t    hw_threads          = 0u;
     uint32_t    cpu_threads_checked = hf::nemochonk::prefill_plan::kRyzen7950X3DCcdCores;
-    bool        eden_unbiased       = false; // NEFON_KV_EDEN_UNBIASED (true -> 196 B/tok/layer)
+    bool        eden_unbiased       = false; // NEFON_KV_EDEN_UNBIASED (live 1M K4V2 slot allocates 240 B/tok/layer)
     bool        enable_dig_mtp      = true;
     uint32_t    dig_mtp_window      = hf::nemochonk::prefill_plan::kDefaultDigMtpWindow;
     uint32_t    target_ctx          = hf::nemochonk::prefill_plan::kNative1MContext;
@@ -210,8 +210,10 @@ inline hf::nemochonk::prefill_plan::WorkstationProbeMetrics to_probe_metrics(
     m.pinned_budget_gib   = snap.pinned_budget_gib;
     m.vram_total_mib      = snap.vram_total_mib;
     m.target_ctx          = snap.target_ctx;
+    // Live engine allocates 240 B/tok/layer in the K4V2 slot even when eden_unbiased=true;
+    // the 8M EightMRuntimePipeline packed 196 B budget is reported separately below.
     m.kv_bytes_per_tok    = snap.eden_unbiased
-        ? static_cast<uint32_t>(hf::nemochonk::rt8m::kEdenK4V2RowBytes)
+        ? kDefaultKvBytesPerTokPerLayer
         : kDefaultKvBytesPerTokPerLayer;
     m.enable_door2        = snap.enable_door2;
     m.hip_visible_devices = snap.hip_visible_devices;

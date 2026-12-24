@@ -5806,7 +5806,7 @@ void test_w5d_think_loop_shield_cpu() {
                std::string(1, static_cast<char>('a' + ((idx / 676) % 26)));
     };
 
-    // Positive 1a: Digit-cycle ("81" single-token) after 50 clean tokens -> <= 64 loop tokens
+    // Positive 1a: Digit-cycle ("81" single-token) after 50 clean tokens -> triggers cleanly within 136 loop tokens
     {
         PersistentContentLoopGuard g;
         g.allow_tool_call_latch = false;
@@ -5822,7 +5822,7 @@ void test_w5d_think_loop_shield_cpu() {
             }
         }
         int triggered_at = -1;
-        for (int t = 0; t < 64; ++t) {
+        for (int t = 0; t < 136; ++t) {
             g.observe(fake_id("81"), "81");
             if (g.due_for_check()) {
                 g.mark_checked();
@@ -5834,12 +5834,12 @@ void test_w5d_think_loop_shield_cpu() {
         }
         std::printf("  [W5D info] Digit-cycle \"81\" (P=1) triggered at %d loop tokens (total=%lld)\n",
                     triggered_at, static_cast<long long>(g.tokens_seen));
-        check(triggered_at > 0 && triggered_at <= 64 &&
+        check(triggered_at >= 128 && triggered_at <= 136 &&
                   g.last_trigger == ContentLoopTrigger::Exact,
-              "W5D POS1a: digit-cycle '81' (P=1) triggers in <= 64 loop tokens");
+              "W5D POS1a: digit-cycle '81' (P=1) triggers in [128, 136] loop tokens");
     }
 
-    // Positive 1b: Digit-cycle ("8","1" two-token) after 50 clean tokens -> <= 64 loop tokens
+    // Positive 1b: Digit-cycle ("8","1" two-token) after 50 clean tokens -> triggers cleanly within 136 loop tokens
     {
         PersistentContentLoopGuard g;
         g.allow_tool_call_latch = false;
@@ -5853,7 +5853,7 @@ void test_w5d_think_loop_shield_cpu() {
         }
         int triggered_at = -1;
         const char* digits[2] = {"8", "1"};
-        for (int t = 0; t < 64; ++t) {
+        for (int t = 0; t < 136; ++t) {
             const std::string p = digits[t % 2];
             g.observe(fake_id(p), p);
             if (g.due_for_check()) {
@@ -5866,9 +5866,9 @@ void test_w5d_think_loop_shield_cpu() {
         }
         std::printf("  [W5D info] Digit-cycle \"8\",\"1\" (P=2) triggered at %d loop tokens (total=%lld)\n",
                     triggered_at, static_cast<long long>(g.tokens_seen));
-        check(triggered_at > 0 && triggered_at <= 64 &&
+        check(triggered_at >= 128 && triggered_at <= 136 &&
                   g.last_trigger == ContentLoopTrigger::Exact,
-              "W5D POS1b: digit-cycle '8','1' (P=2) triggers in <= 64 loop tokens");
+              "W5D POS1b: digit-cycle '8','1' (P=2) triggers in [128, 136] loop tokens");
     }
 
     // Positive 2: P=90 distinct lexical tokens repeated 4 times -> triggers on cycle 4
@@ -6081,6 +6081,138 @@ void test_w5d_think_loop_shield_cpu() {
         check(mentions == 20 && emitted == 1000 && !hit && !g.check(""),
               "W5D NEG4: 1000 varied reasoning tokens with 4-token phrase x20 do not trigger");
     }
+
+    // Negative 1b: 24 repeated '0' tokens (memory address / binary / decimal) -> false
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+        bool hit = false;
+        for (int i = 0; i < 50; ++i) {
+            const std::string p = " " + unique_tok(i + 200);
+            g.observe(fake_id(p), p);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) hit = true;
+            }
+        }
+        for (int t = 0; t < 24; ++t) {
+            g.observe(fake_id("0"), "0");
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) hit = true;
+            }
+        }
+        check(!hit && !g.check(""),
+              "W5D NEG1b: 24 repeated '0' tokens do not trigger digit-cycle guard");
+    }
+
+    // Negative 5: Short 5-row numbered list "Check row N: ..." with 16+ shared words -> false
+    // (while 8 repeated rows DO trigger at the elevated digit-varied threshold)
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+        const std::vector<std::string> row_tail = {
+            ":", " verify", " that", " the", " database", " column", " value",
+            " matches", " the", " expected", " schema", " type", " and",
+            " constraints", " cleanly", ".", "\n"
+        };
+        bool hit_5 = false;
+        bool hit_8 = false;
+        for (int row = 1; row <= 8; ++row) {
+            g.observe(fake_id("Check"), "Check");
+            g.observe(fake_id(" row"), " row");
+            g.observe(fake_id(" "), " ");
+            const std::string num = std::to_string(row);
+            g.observe(fake_id(num), num);
+            for (const auto& p : row_tail) {
+                g.observe(fake_id(p), p);
+                if (g.due_for_check()) {
+                    g.mark_checked();
+                    if (g.check("")) {
+                        if (row <= 5) hit_5 = true;
+                        else hit_8 = true;
+                    }
+                }
+            }
+        }
+        if (g.check("")) hit_8 = true;
+        check(!hit_5,
+              "W5D NEG5a: 5-row 'Check row N: ...' numbered list does not false-trigger");
+        check(hit_8,
+              "W5D NEG5b: 8-row 'Check row N: ...' numbered list triggers at elevated threshold");
+    }
+
+    // Negative 6: 5 repeated JSON code-fence blocks -> closing the fence MUST NOT trigger
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+        const std::vector<std::string> json_block = {
+            "```json\n", "{", "\n", "  ", "\"status\"", ":", " \"ok\"", ",",
+            "\n", "  ", "\"service\"", ":", " \"auth\"", ",", "\n", "  ",
+            "\"region\"", ":", " \"eu\"", ",", "\n", "  ", "\"healthy\"", ":",
+            " true", "\n", "}", "\n", "```\n"
+        };
+        bool hit = false;
+        for (int rep = 0; rep < 5; ++rep) {
+            for (const auto& p : json_block) {
+                g.observe(fake_id(p), p);
+                if (g.due_for_check()) {
+                    g.mark_checked();
+                    if (g.check("")) hit = true;
+                }
+            }
+        }
+        // Emit prose outside the closed fence so check_fast_ngram_loop actually runs.
+        for (int i = 0; i < 16; ++i) {
+            const std::string p = " " + unique_tok(i + 1200);
+            g.observe(fake_id(p), p);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) hit = true;
+            }
+        }
+        check(!hit && !g.check(""),
+              "W5D NEG6: 5 repeated JSON code-fence blocks do not trigger after fence closes");
+    }
+
+    // Negative 7: 5 repeated Markdown table rows -> prose after table MUST NOT trigger
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+        const std::vector<std::string> table_row = {
+            "|", " status", " |", " ok", " |", " service", " |", " auth",
+            " |", " region", " |", " eu", " |", " healthy", " |", " true",
+            " |", " retry", " |", " none", " |\n"
+        };
+        bool hit = false;
+        for (int rep = 0; rep < 5; ++rep) {
+            for (const auto& p : table_row) {
+                g.observe(fake_id(p), p);
+                if (g.due_for_check()) {
+                    g.mark_checked();
+                    if (g.check("")) hit = true;
+                }
+            }
+        }
+        for (int i = 0; i < 16; ++i) {
+            const std::string p = " " + unique_tok(i + 1300);
+            g.observe(fake_id(p), p);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) hit = true;
+            }
+        }
+        check(!hit && !g.check(""),
+              "W5D NEG7: 5 repeated Markdown table rows do not trigger after table ends");
+    }
 }
 
 // ============================================================================
@@ -6215,6 +6347,122 @@ void test_w7_6_ops_endpoints_cpu() {
     }
 }
 
+void test_w8_11_openai_logprobs_cpu() {
+    using namespace hf::nemochonk;
+    std::printf("[test_w8_11_openai_logprobs_cpu]\n");
+
+    // 1. Request parsing: logprobs default false + top_logprobs clamping [0, 5]
+    {
+        auto o0 = parse_openai_logprobs_options(nlohmann::json::object());
+        check(!o0.enabled && o0.top_logprobs == 0,
+              "W8-11 logprobs default: enabled=false, top_logprobs=0");
+
+        auto o1 = parse_openai_logprobs_options({{"logprobs", true}, {"top_logprobs", 3}});
+        check(o1.enabled && o1.top_logprobs == 3,
+              "W8-11 logprobs explicit true + top_logprobs=3");
+
+        auto o2 = parse_openai_logprobs_options({{"logprobs", false}, {"top_logprobs", 2}});
+        check(!o2.enabled && o2.top_logprobs == 2,
+              "W8-11 logprobs explicit false");
+
+        auto o_low = parse_openai_logprobs_options({{"logprobs", true}, {"top_logprobs", -7}});
+        check(o_low.enabled && o_low.top_logprobs == 0,
+              "W8-11 top_logprobs clamps negative -> 0");
+
+        auto o_hi = parse_openai_logprobs_options({{"logprobs", true}, {"top_logprobs", 99}});
+        check(o_hi.enabled && o_hi.top_logprobs == 5,
+              "W8-11 top_logprobs clamps >5 -> 5");
+
+        auto o_bad = parse_openai_logprobs_options({{"logprobs", "yes"}, {"top_logprobs", 2.5}});
+        check(!o_bad.enabled && o_bad.top_logprobs == 0,
+              "W8-11 ignores non-boolean logprobs and non-integer top_logprobs");
+    }
+
+    // 2. Exact log_softmax numerical correctness + ordering + UTF-8 bytes
+    {
+        const std::vector<std::string> vocab = {"a", "b", "c", "d", "e", "f", "\xC3\xA9"}; // "é"
+        auto dec = [&](int64_t id) -> std::string {
+            return (id >= 0 && id < static_cast<int64_t>(vocab.size())) ? vocab[static_cast<size_t>(id)] : "";
+        };
+        const float logits[7] = {1.0f, 3.0f, 2.0f, 0.5f, 4.0f, -1.0f, 2.5f};
+
+        double prob_sum = 0.0;
+        bool all_non_pos = true;
+        bool all_finite = true;
+        for (int i = 0; i < 7; ++i) {
+            auto e = compute_token_logprob_host(logits, 7, i, 0, dec);
+            if (!std::isfinite(e.logprob)) all_finite = false;
+            if (e.logprob > 0.0) all_non_pos = false;
+            prob_sum += std::exp(e.logprob);
+        }
+        check(all_finite && all_non_pos,
+              "W8-11 log_softmax entries are all finite and <= 0.0");
+        check(std::fabs(prob_sum - 1.0) < 1e-6,
+              "W8-11 exp(logprob) sums to 1.0 across full vocab");
+
+        // top_logprobs = 5 -> strictly sorted descending, exact match with logits order {4, 1, 6, 2, 0}
+        auto e_top = compute_token_logprob_host(logits, 7, 6, 5, dec);
+        check(e_top.token == "\xC3\xA9" && e_top.bytes.size() == 2 &&
+              e_top.bytes[0] == 0xC3 && e_top.bytes[1] == 0xA9,
+              "W8-11 multi-byte UTF-8 token bytes encoded accurately");
+        check(e_top.top_logprobs.size() == 5,
+              "W8-11 top_logprobs returns exact requested count (5)");
+        bool descending = true;
+        for (size_t i = 1; i < e_top.top_logprobs.size(); ++i) {
+            if (e_top.top_logprobs[i].logprob > e_top.top_logprobs[i - 1].logprob) {
+                descending = false;
+            }
+        }
+        check(descending &&
+              e_top.top_logprobs[0].token == "e" &&
+              e_top.top_logprobs[1].token == "b" &&
+              e_top.top_logprobs[2].token == "\xC3\xA9" &&
+              e_top.top_logprobs[3].token == "c" &&
+              e_top.top_logprobs[4].token == "a",
+              "W8-11 top_logprobs ordered strictly descending by logprob");
+
+        // Numerical stability: shifted by +1000.0f yields identical logprobs
+        float shifted[7];
+        for (int i = 0; i < 7; ++i) shifted[i] = logits[i] + 1000.0f;
+        auto e_shift = compute_token_logprob_host(shifted, 7, 6, 0, dec);
+        check(std::isfinite(e_shift.logprob) &&
+              std::fabs(e_shift.logprob - e_top.logprob) < 1e-6,
+              "W8-11 log_softmax shift-invariant & overflow-safe (+1000)");
+    }
+
+    // 3. OpenAI JSON serialization schema (null when off, exact content[] when on)
+    {
+        auto dec = [](int64_t id) -> std::string { return (id == 0) ? "Hello" : "!"; };
+        const float logits[2] = {2.0f, 1.0f};
+        auto e0 = compute_token_logprob_host(logits, 2, 0, 2, dec);
+        std::vector<TokenLogprobEntry> entries = {e0};
+
+        const nlohmann::json j_off = build_openai_logprobs_json(false, entries);
+        check(j_off.is_null(),
+              "W8-11 OpenAI JSON logprobs is null when logprobs=false");
+
+        const nlohmann::json j_on = build_openai_logprobs_json(true, entries);
+        check(j_on.is_object() &&
+              j_on.contains("content") &&
+              j_on["content"].is_array() &&
+              j_on["content"].size() == 1,
+              "W8-11 OpenAI JSON logprobs has content[] array when logprobs=true");
+        const auto& c0 = j_on["content"][0];
+        check(c0["token"] == "Hello" &&
+              c0["logprob"].is_number() &&
+              c0["logprob"].get<double>() <= 0.0 &&
+              c0["bytes"].is_array() &&
+              c0["bytes"].size() == 5 &&
+              c0["bytes"][0] == static_cast<int>('H') &&
+              c0["top_logprobs"].is_array() &&
+              c0["top_logprobs"].size() == 2 &&
+              c0["top_logprobs"][0]["token"] == "Hello" &&
+              c0["top_logprobs"][0]["bytes"].is_array() &&
+              c0["top_logprobs"][1]["token"] == "!",
+              "W8-11 OpenAI JSON content[0] matches {token, logprob, bytes, top_logprobs}");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -6242,6 +6490,7 @@ int main(int argc, char** argv) {
     test_w5c_fast_short_period_think_loop_cpu();
     test_w5d_think_loop_shield_cpu();
     test_w7_6_ops_endpoints_cpu();
+    test_w8_11_openai_logprobs_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

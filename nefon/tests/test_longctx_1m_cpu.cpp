@@ -1856,6 +1856,164 @@ static void test_wave7e_dig_mtp_window() {
     check(wrap_ok, "DIG-MTP wrap sequence at 2045 M=7 exact");
 }
 
+// Pure C++20 reference mirror of nemochonk_remap_mtp_dig_topk_kernel (W8-4 FIX 1).
+static void remap_mtp_dig_topk_ref(
+    int base,
+    std::vector<int32_t>& topk_idx,
+    int& topk_count,
+    int cap,
+    int topk_cap,
+    int early_stop = 0)
+{
+    if (early_stop != 0) return;
+    if (cap <= 0 || topk_cap <= 0 || topk_idx.empty()) return;
+    if (base < cap) return;
+    if (cap <= topk_cap) {
+        for (int i = 0; i < cap; ++i) {
+            topk_idx[static_cast<size_t>(i)] = base - i;
+        }
+        topk_count = cap;
+        return;
+    }
+    const int n = std::clamp(topk_count, 0, topk_cap);
+    for (int i = 0; i < n; ++i) {
+        const int s = topk_idx[static_cast<size_t>(i)];
+        if (s < 0 || s >= cap) {
+            topk_idx[static_cast<size_t>(i)] = -1;
+        } else {
+            int diff = (base - s) % cap;
+            if (diff < 0) diff += cap;
+            const int mapped = base - diff;
+            topk_idx[static_cast<size_t>(i)] = (mapped >= 0 && mapped <= base) ? mapped : -1;
+        }
+    }
+}
+
+static void test_w8_4_dig_mtp_topk_remap() {
+    constexpr int kMaxSeq = 1048576;
+
+    // 1. W=2048, topk=2048 (W <= topk): kv_pos = W-1, W, W+1, 37245, 524288
+    {
+        constexpr int W = 2048;
+        constexpr int kTopk = 2048;
+        const int mqa_topk = std::min(kTopk, W);
+        check(mqa_topk == 2048, "W8-4 DIG-MTP W=2048 mqa_topk == 2048");
+
+        const int positions[] = {W - 1, W, W + 1, 37245, 524288};
+        for (int base : positions) {
+            const bool sp = (base + 1 > mqa_topk);
+            std::vector<int32_t> topk(kTopk, -777);
+            for (int i = 0; i < kTopk; ++i) topk[static_cast<size_t>(i)] = i;
+            int count = kTopk;
+
+            // early_stop != 0 must be a strict no-op.
+            std::vector<int32_t> topk_stop = topk;
+            int count_stop = 123;
+            remap_mtp_dig_topk_ref(base, topk_stop, count_stop, W, kTopk, /*early_stop=*/1);
+            check(topk_stop == topk && count_stop == 123,
+                  "W8-4 DIG-MTP W=2048 early_stop preserves topk and count");
+
+            // Corrupt ring-slot values before calling remap when base >= W to prove zero ring dependence.
+            if (base >= W) {
+                for (int i = 0; i < kTopk; ++i) topk[static_cast<size_t>(i)] = (i * 13 + 7) % W;
+                count = 17;
+            }
+            remap_mtp_dig_topk_ref(base, topk, count, W, kTopk);
+
+            if (base < W) {
+                check(!sp, "W8-4 DIG-MTP W=2048 base=W-1 stays dense");
+                check(topk[0] == 0 && topk[W - 1] == W - 1 && count == kTopk,
+                      "W8-4 DIG-MTP W=2048 base<W leaves linear indices untouched");
+            } else {
+                check(sp, "W8-4 DIG-MTP W=2048 base>=W forces sparse MQA");
+                check(count == W, "W8-4 DIG-MTP W=2048 count == W");
+                bool exact = true;
+                bool in_bounds = true;
+                for (int i = 0; i < W; ++i) {
+                    const int v = topk[static_cast<size_t>(i)];
+                    if (v != base - i) exact = false;
+                    if (v < (base - W + 1) || v > base || v < 0 || v >= kMaxSeq) in_bounds = false;
+                }
+                check(exact, "W8-4 DIG-MTP W=2048 fills exact [base-W+1, base] descending");
+                check(in_bounds, "W8-4 DIG-MTP W=2048 all indices in [base-W+1, base] and < max_seq");
+            }
+        }
+    }
+
+    // 2. W=1024, topk=2048 (W < topk): rolling window capped by mqa_topk = W
+    {
+        constexpr int W = 1024;
+        constexpr int kTopk = 2048;
+        const int mqa_topk = std::min(kTopk, W);
+        check(mqa_topk == 1024, "W8-4 DIG-MTP W=1024 mqa_topk == 1024");
+        for (int base : {W - 1, W, W + 1, 37245, 524288}) {
+            const bool sp = (base + 1 > mqa_topk);
+            std::vector<int32_t> topk(kTopk, -999);
+            int count = 0;
+            remap_mtp_dig_topk_ref(base, topk, count, W, kTopk);
+            if (base < W) {
+                check(!sp && topk[0] == -999, "W8-4 DIG-MTP W=1024 base<W dense & untouched");
+            } else {
+                check(sp && count == W && topk[0] == base && topk[W - 1] == base - W + 1,
+                      "W8-4 DIG-MTP W=1024 base>=W exact rolling window");
+            }
+        }
+    }
+
+    // 3. W=4096, topk=2048 (W > topk): kv_pos = W-1, W, W+1, 37245, 524288
+    {
+        constexpr int W = 4096;
+        constexpr int kTopk = 2048;
+        const int mqa_topk = std::min(kTopk, W);
+        check(mqa_topk == 2048, "W8-4 DIG-MTP W=4096 mqa_topk == 2048");
+
+        const int positions[] = {W - 1, W, W + 1, 37245, 524288};
+        for (int base : positions) {
+            const bool sp = (base + 1 > mqa_topk);
+            check(sp, "W8-4 DIG-MTP W=4096 always sparse for base >= W-1");
+
+            std::vector<int32_t> orig(kTopk);
+            for (int i = 0; i < kTopk; ++i) {
+                orig[static_cast<size_t>(i)] = (i * 2 + (base & 1)) % W;
+            }
+            // Also inject critical boundary slots: 0, 1, base%W, (base+1)%W, W-1.
+            orig[0] = 0;
+            orig[1] = 1;
+            orig[2] = base % W;
+            orig[3] = (base + 1) % W;
+            orig[4] = W - 1;
+            // Inject invalid ring slots to verify safe -1 sanitization (no OOB, no duplication).
+            orig[kTopk - 2] = -1;
+            orig[kTopk - 1] = W;
+
+            std::vector<int32_t> topk = orig;
+            int count = kTopk;
+            remap_mtp_dig_topk_ref(base, topk, count, W, kTopk);
+
+            if (base < W) {
+                check(topk == orig && count == kTopk,
+                      "W8-4 DIG-MTP W=4096 base=W-1 leaves indices untouched");
+            } else {
+                check(count == kTopk, "W8-4 DIG-MTP W=4096 preserves count");
+                check(topk[2] == base, "W8-4 DIG-MTP W=4096 ring slot (base%W) maps to base");
+                check(topk[3] == base - W + 1,
+                      "W8-4 DIG-MTP W=4096 ring slot ((base+1)%W) maps to oldest retained base-W+1");
+                check(topk[kTopk - 2] == -1 && topk[kTopk - 1] == -1,
+                      "W8-4 DIG-MTP W=4096 invalid ring slots sanitize to -1");
+                bool all_ok = true;
+                for (int i = 0; i < kTopk - 2; ++i) {
+                    const int s = orig[static_cast<size_t>(i)];
+                    const int p = topk[static_cast<size_t>(i)];
+                    if (p < (base - W + 1) || p > base || p < 0 || p >= kMaxSeq) all_ok = false;
+                    if ((p % W) != s) all_ok = false;
+                }
+                check(all_ok,
+                      "W8-4 DIG-MTP W=4096 every remapped ring slot satisfies p%W==s and p in [base-W+1, base]");
+            }
+        }
+    }
+}
+
 int main() {
     test_constants();
     test_safe_arith();
@@ -1879,6 +2037,7 @@ int main() {
     test_wave6_dynamic_pos_topk_ref();
     test_wave6_settings_registry_dsa();
     test_wave7e_dig_mtp_window();
+    test_w8_4_dig_mtp_topk_remap();
 
     std::printf("SUMMARY: passed=%d failed=%d\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

@@ -1626,6 +1626,98 @@ void RuntimeLoRAManager::log_k1s_int8_staging_summary() const {
         static_cast<double>(total_k1s_int8_bytes_) / mib);
 }
 
+namespace {
+
+// W8-4 (FIX 2): Homogeneous Stage-2 slice plan for arbitrary M >= 1.
+// Kernel WHT contract (MUST NEVER be mixed on the same d_acc_base_in buffer):
+//   - M in [1, 7]  : pure k1s_int8_sudot4 slices (m_count in [1, 4]).
+//                    d_acc_base_in MUST be pre-WHT (kernel applies WHT-128).
+//                    Requires d_svh_f16 != nullptr and N_out % 128 == 0.
+//                    Supports Dual-INT8 residual (use_dual_hi == 1).
+//   - M >= 8       : pure k1s_int8_wmma_iu8 slices (m_count in [8, 16]).
+//                    d_acc_base_in MUST be post-WHT (or pre-svh if d_svh_f16 != nullptr).
+//                    Requires N_out % 16 == 0.
+//                    Does NOT support Dual-INT8 (fail-closed if use_dual_hi == true).
+struct K1sStage2Slice {
+    bool use_wmma = false;
+    uint32_t m_offset = 0u;
+    uint32_t m_count = 0u;
+};
+
+bool plan_k1s_int8_stage2_slices(
+    uint32_t M,
+    bool use_dual_hi,
+    uint32_t sudot4_max_m,
+    uint32_t wmma_min_m,
+    uint32_t wmma_max_m,
+    std::vector<K1sStage2Slice>& out_slices)
+{
+    out_slices.clear();
+    if (M == 0u || sudot4_max_m == 0u || wmma_min_m == 0u || wmma_max_m < wmma_min_m) {
+        return false;
+    }
+    // Fail-closed: k1s_int8_wmma_iu8 has no Dual-INT8 residual inputs; never drop silently.
+    if (use_dual_hi && M >= wmma_min_m) {
+        return false;
+    }
+    if (M < wmma_min_m) {
+        uint32_t m0 = 0u;
+        while (m0 < M) {
+            const uint32_t chunk = std::min(sudot4_max_m, M - m0);
+            out_slices.push_back(K1sStage2Slice{false, m0, chunk});
+            m0 += chunk;
+        }
+        return true;
+    }
+    // M >= wmma_min_m and !use_dual_hi: decompose into pure WMMA slices in [wmma_min_m, wmma_max_m]
+    // so every row shares the exact same post-WHT d_acc_base_in convention.
+    uint32_t q = M / wmma_max_m;
+    const uint32_t r = M % wmma_max_m;
+    uint32_t m0 = 0u;
+    if (r == 0u) {
+        for (uint32_t i = 0u; i < q; ++i) {
+            out_slices.push_back(K1sStage2Slice{true, m0, wmma_max_m});
+            m0 += wmma_max_m;
+        }
+        return true;
+    }
+    if (r >= wmma_min_m) {
+        for (uint32_t i = 0u; i < q; ++i) {
+            out_slices.push_back(K1sStage2Slice{true, m0, wmma_max_m});
+            m0 += wmma_max_m;
+        }
+        out_slices.push_back(K1sStage2Slice{true, m0, r});
+        return true;
+    }
+    // 1 <= r < wmma_min_m: borrow one wmma_max_m tile (guaranteed q >= 1 if M >= wmma_max_m,
+    // else M in [wmma_min_m, wmma_max_m) was already covered by r >= wmma_min_m with q == 0).
+    if (q == 0u || (wmma_max_m + r) < (2u * wmma_min_m)) {
+        return false;
+    }
+    for (uint32_t i = 0u; i + 1u < q; ++i) {
+        out_slices.push_back(K1sStage2Slice{true, m0, wmma_max_m});
+        m0 += wmma_max_m;
+    }
+    const uint32_t first_tail = wmma_min_m;
+    const uint32_t second_tail = (wmma_max_m + r) - first_tail;
+    if (second_tail < wmma_min_m || second_tail > wmma_max_m) {
+        return false;
+    }
+    out_slices.push_back(K1sStage2Slice{true, m0, first_tail});
+    m0 += first_tail;
+    out_slices.push_back(K1sStage2Slice{true, m0, second_tail});
+    return true;
+}
+
+} // namespace
+
+// W8-4 (FIX 2): Stage-2 dispatch with pre-validated homogeneous chunk decomposition.
+// d_acc_base_in convention:
+//   - M in [1, 7] : pre-WHT base accumulator (k1s_int8_sudot4 applies WHT-128; Dual-INT8 supported).
+//   - M >= 8      : post-WHT base accumulator (or pre-svh when d_svh_f16 != nullptr;
+//                   k1s_int8_wmma_iu8 does NOT apply WHT-128 and does NOT support Dual-INT8).
+// Fail-closed (returns false without launching any kernel) if target.has_dual_hi && M >= 8,
+// or if any slice fails parameter validation.
 bool dispatch_k1s_int8_stage2(
     const DeviceK1sInt8Target& target,
     const float* d_acc_base_in,
@@ -1647,66 +1739,75 @@ bool dispatch_k1s_int8_stage2(
     if (target.n_out <= 0 || target.n_out > static_cast<int64_t>(UINT32_MAX)) {
         return false;
     }
+    if (target.has_dual_hi && M >= v7_rdna3::kK1sWmmaMinM) {
+        return false;
+    }
+    std::vector<K1sStage2Slice> slices;
+    if (!plan_k1s_int8_stage2_slices(
+            M, target.has_dual_hi,
+            v7_rdna3::kK1sSudot4MaxM, v7_rdna3::kK1sWmmaMinM, v7_rdna3::kK1sWmmaMaxM,
+            slices)) {
+        return false;
+    }
     const uint32_t n_out = static_cast<uint32_t>(target.n_out);
-    if (M <= v7_rdna3::kK1sSudot4MaxM) {
-        v7_rdna3::K1sSudot4Params p;
-        p.acc_base_in = d_acc_base_in;
-        p.svh_f16 = d_svh_f16;
-        p.s_q8 = d_s_q8;
-        p.s_scales = d_s_scales;
-        p.B_q8 = target.b_q8_as_i32();
-        p.B_scales_f16 = target.d_scale_b_f16;
-        p.B_lo_q8 = target.has_dual_hi ? target.b_lo_q8_as_i32() : nullptr;
-        p.B_lo_sc_f16 = target.has_dual_hi ? target.d_scale_b_lo_f16 : nullptr;
-        p.y_out = d_y_out;
-        p.N_out = n_out;
-        p.M = M;
-        p.alpha_0 = alpha_0;
-        p.use_dual_hi = target.has_dual_hi ? 1u : 0u;
-        if (!v7_rdna3::validate_k1s_sudot4_params(p)) {
-            return false;
-        }
-        return v7_rdna3::launch_k1s_int8_sudot4(p, stream);
-    }
-    if (M >= v7_rdna3::kK1sWmmaMinM && M <= v7_rdna3::kK1sWmmaMaxM) {
-        v7_rdna3::K1sWmmaIu8Params p;
-        p.acc_base_mat = d_acc_base_in;
-        p.svh_f16 = d_svh_f16;
-        p.s_q8 = d_s_q8;
-        p.s_scales = d_s_scales;
-        p.B_q8 = target.b_q8_as_i32();
-        p.B_scales_f16 = target.d_scale_b_f16;
-        p.y_out = d_y_out;
-        p.N_out = n_out;
-        p.M = M;
-        p.alpha_0 = alpha_0;
-        if (!v7_rdna3::validate_k1s_wmma_iu8_params(p)) {
-            return false;
-        }
-        return v7_rdna3::launch_k1s_int8_wmma_iu8(p, stream);
-    }
-    if (M > v7_rdna3::kK1sWmmaMaxM && (M % v7_rdna3::kK1sWmmaTileM) == 0u) {
-        const uint32_t tile_m = v7_rdna3::kK1sWmmaTileM;
-        for (uint32_t m0 = 0u; m0 < M; m0 += tile_m) {
+
+    // Pre-validate every slice BEFORE launching any kernel so mid-chunk errors leave zero partial output.
+    std::vector<v7_rdna3::K1sSudot4Params> sudot4_jobs;
+    std::vector<v7_rdna3::K1sWmmaIu8Params> wmma_jobs;
+    if (!slices.empty() && slices[0].use_wmma) {
+        wmma_jobs.reserve(slices.size());
+        for (const auto& sl : slices) {
             v7_rdna3::K1sWmmaIu8Params p;
-            p.acc_base_mat = d_acc_base_in + static_cast<size_t>(m0) * n_out;
+            p.acc_base_mat = d_acc_base_in + static_cast<size_t>(sl.m_offset) * n_out;
             p.svh_f16 = d_svh_f16;
-            p.s_q8 = d_s_q8 + static_cast<size_t>(m0) * v7_rdna3::kK1sPackedI32PerRow;
-            p.s_scales = d_s_scales + static_cast<size_t>(m0) * v7_rdna3::kK1sNumGroups;
+            p.s_q8 = d_s_q8 + static_cast<size_t>(sl.m_offset) * v7_rdna3::kK1sPackedI32PerRow;
+            p.s_scales = d_s_scales + static_cast<size_t>(sl.m_offset) * v7_rdna3::kK1sNumGroups;
             p.B_q8 = target.b_q8_as_i32();
             p.B_scales_f16 = target.d_scale_b_f16;
-            p.y_out = d_y_out + static_cast<size_t>(m0) * n_out;
+            p.y_out = d_y_out + static_cast<size_t>(sl.m_offset) * n_out;
             p.N_out = n_out;
-            p.M = tile_m;
+            p.M = sl.m_count;
             p.alpha_0 = alpha_0;
-            if (!v7_rdna3::validate_k1s_wmma_iu8_params(p) ||
-                !v7_rdna3::launch_k1s_int8_wmma_iu8(p, stream)) {
+            if (!v7_rdna3::validate_k1s_wmma_iu8_params(p)) {
+                return false;
+            }
+            wmma_jobs.push_back(p);
+        }
+        for (const auto& p : wmma_jobs) {
+            if (!v7_rdna3::launch_k1s_int8_wmma_iu8(p, stream)) {
                 return false;
             }
         }
         return true;
     }
-    return false;
+
+    sudot4_jobs.reserve(slices.size());
+    for (const auto& sl : slices) {
+        v7_rdna3::K1sSudot4Params p;
+        p.acc_base_in = d_acc_base_in + static_cast<size_t>(sl.m_offset) * n_out;
+        p.svh_f16 = d_svh_f16;
+        p.s_q8 = d_s_q8 + static_cast<size_t>(sl.m_offset) * v7_rdna3::kK1sPackedI32PerRow;
+        p.s_scales = d_s_scales + static_cast<size_t>(sl.m_offset) * v7_rdna3::kK1sNumGroups;
+        p.B_q8 = target.b_q8_as_i32();
+        p.B_scales_f16 = target.d_scale_b_f16;
+        p.B_lo_q8 = target.has_dual_hi ? target.b_lo_q8_as_i32() : nullptr;
+        p.B_lo_sc_f16 = target.has_dual_hi ? target.d_scale_b_lo_f16 : nullptr;
+        p.y_out = d_y_out + static_cast<size_t>(sl.m_offset) * n_out;
+        p.N_out = n_out;
+        p.M = sl.m_count;
+        p.alpha_0 = alpha_0;
+        p.use_dual_hi = target.has_dual_hi ? 1u : 0u;
+        if (!v7_rdna3::validate_k1s_sudot4_params(p)) {
+            return false;
+        }
+        sudot4_jobs.push_back(p);
+    }
+    for (const auto& p : sudot4_jobs) {
+        if (!v7_rdna3::launch_k1s_int8_sudot4(p, stream)) {
+            return false;
+        }
+    }
+    return true;
 #else
     (void)stream;
     return false;

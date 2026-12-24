@@ -3396,7 +3396,7 @@ struct PersistentContentLoopGuard {
     static constexpr int kFastShortLoopMinPeriod = 1;
     static constexpr int kFastShortLoopMaxPeriod = 128;
     static constexpr int kFastDigitLoopMaxPeriod = 8;
-    static constexpr int kFastDigitLoopRepeats = 24;
+    static constexpr int kFastDigitLoopMinWindow = 128;
     static constexpr int kFastDigitPermille = 800;
     // Prong 1c (fast sliding 16-gram frequency guard for paraphrased [THINK] loops, opt-in)
     static constexpr int kFastNGramWindow = 1024;
@@ -3404,7 +3404,10 @@ struct PersistentContentLoopGuard {
     static constexpr int kFastNGramLen = 16;
     static constexpr int kFastNGramMinAlpha = 5; // >= 5/16 = 312‰ >= 300‰ lexical density
     static constexpr int kFastNGramMinRepeats = 5;
+    static constexpr int kFastNGramDigitVariedMinRepeats = 8;
     static constexpr int kFastNGramTableSlots = 2048;
+    static constexpr uint8_t kFastNgFlagHasGapFp = 1u << 0;
+    static constexpr uint8_t kFastNgFlagDigitVaried = 1u << 1;
     // B-3.1b: bounded recent-content text tail feeding the cue/notice prong.
     static constexpr size_t kCueNoticeTailCap = 8192;
     static constexpr size_t kMaxMarkerLen = 12; // "[TOOL_CALLS]" / "</parameter>"
@@ -3468,11 +3471,14 @@ struct PersistentContentLoopGuard {
     std::array<int64_t, kWindowCap> ring{};
     std::array<uint8_t, kWindowCap> alpha_ring{};
     std::array<uint8_t, kWindowCap> digit_ring_{};
+    std::array<uint8_t, kWindowCap> fence_or_table_ring_{};
     mutable std::vector<uint64_t> cov_keys_;
     mutable std::vector<uint16_t> cov_counts_;
     mutable std::vector<uint64_t> fast_ng_keys_;
     mutable std::vector<uint16_t> fast_ng_counts_;
     mutable std::vector<uint16_t> fast_ng_last_pos_;
+    mutable std::vector<uint64_t> fast_ng_gap_fp_;
+    mutable std::vector<uint8_t> fast_ng_flags_;
     int head = 0;
     int count = 0;
     int64_t tokens_seen = 0;
@@ -3533,6 +3539,7 @@ struct PersistentContentLoopGuard {
         marker_probe.clear();
         alpha_ring.fill(0);
         digit_ring_.fill(0);
+        fence_or_table_ring_.fill(0);
         cue_notice_tail.clear();
         last_trigger = ContentLoopTrigger::None;
 
@@ -3683,6 +3690,7 @@ struct PersistentContentLoopGuard {
         ring[static_cast<size_t>(head)] = tok;
         alpha_ring[static_cast<size_t>(head)] = 0;
         digit_ring_[static_cast<size_t>(head)] = 0;
+        fence_or_table_ring_[static_cast<size_t>(head)] = 0;
         head = (head + 1) % kWindowCap;
         if (count < kWindowCap) ++count;
         ++tokens_seen;
@@ -3727,6 +3735,8 @@ struct PersistentContentLoopGuard {
     // density, appends to bounded 8 KiB cue/notice tail, feeds Prong 2 skeleton ring
     // & Prong 3 prompt-echo tracker, and scans for tool-call start markers (when allowed).
     void observe(int64_t tok, const std::string& piece) noexcept {
+        const bool was_in_fence_or_table =
+            in_code_fence_ || line_is_md_table_row(cur_line_prefix_);
         if (!piece.empty()) {
             // Update line/fence/skeleton state BEFORE push() so echo fence flag is current.
             observe_heading_skeleton(tok, piece);
@@ -3735,9 +3745,12 @@ struct PersistentContentLoopGuard {
             push_skel_entry(tok, 0u);
         }
         push(tok);
+        const size_t slot =
+            static_cast<size_t>((head + kWindowCap - 1) % kWindowCap);
+        if (was_in_fence_or_table || in_code_fence_ || line_is_md_table_row(cur_line_prefix_)) {
+            fence_or_table_ring_[slot] = 1;
+        }
         if (!piece.empty()) {
-            const size_t slot =
-                static_cast<size_t>((head + kWindowCap - 1) % kWindowCap);
             if (piece_contains_letter(piece)) {
                 alpha_ring[slot] = 1;
             }
@@ -4177,9 +4190,11 @@ struct PersistentContentLoopGuard {
 
         const int last = count - 1;
 
-        // (a) Pure digit-cycle check (P in [1, 8], 24 consecutive identical cycles, >= 800‰ digit tokens).
+        // (a) Pure digit-cycle check (P in [1, 8], >= kFastDigitLoopMinWindow tokens of
+        //     consecutive identical cycles, >= 800‰ digit tokens).
         for (int P = kFastShortLoopMinPeriod; P <= kFastDigitLoopMaxPeriod; ++P) {
-            const int total_win = kFastDigitLoopRepeats * P;
+            const int reps = (kFastDigitLoopMinWindow + P - 1) / P;
+            const int total_win = reps * P;
             if (count < total_win) continue;
 
             if (ring_at(last) != ring_at(last - P) ||
@@ -4188,7 +4203,7 @@ struct PersistentContentLoopGuard {
             }
 
             const int tail_start = count - total_win;
-            const int cmp_len = (kFastDigitLoopRepeats - 1) * P;
+            const int cmp_len = (reps - 1) * P;
             bool eq = true;
             for (int i = 0; i < cmp_len; ++i) {
                 if (ring_at(tail_start + i) != ring_at(tail_start + i + P)) {
@@ -4254,29 +4269,37 @@ struct PersistentContentLoopGuard {
         const int win_start = count - W;
         int64_t linear[kFastNGramWindow];
         uint8_t alpha_lin[kFastNGramWindow];
+        uint8_t digit_lin[kFastNGramWindow];
+        uint8_t fence_lin[kFastNGramWindow];
         for (int i = 0; i < W; ++i) {
             const size_t slot = static_cast<size_t>((start_base + win_start + i) % kWindowCap);
             linear[i] = ring[slot];
             alpha_lin[i] = alpha_ring[slot];
+            digit_lin[i] = digit_ring_[slot];
+            fence_lin[i] = fence_or_table_ring_[slot];
         }
 
         if (fast_ng_keys_.size() < static_cast<size_t>(kFastNGramTableSlots)) {
             fast_ng_keys_.assign(static_cast<size_t>(kFastNGramTableSlots), 0ULL);
             fast_ng_counts_.assign(static_cast<size_t>(kFastNGramTableSlots), 0u);
             fast_ng_last_pos_.assign(static_cast<size_t>(kFastNGramTableSlots), 0u);
+            fast_ng_gap_fp_.assign(static_cast<size_t>(kFastNGramTableSlots), 0ULL);
+            fast_ng_flags_.assign(static_cast<size_t>(kFastNGramTableSlots), 0u);
         } else {
             std::fill(fast_ng_counts_.begin(), fast_ng_counts_.end(), static_cast<uint16_t>(0u));
         }
 
         int alpha_in_win = 0;
+        int fence_in_win = 0;
         for (int j = 0; j < kFastNGramLen; ++j) {
             alpha_in_win += alpha_lin[j] != 0 ? 1 : 0;
+            fence_in_win += fence_lin[j] != 0 ? 1 : 0;
         }
 
         constexpr size_t kMask = static_cast<size_t>(kFastNGramTableSlots - 1);
         const int positions = W - kFastNGramLen + 1;
         for (int pos = 0; pos < positions; ++pos) {
-            if (alpha_in_win >= kFastNGramMinAlpha) {
+            if (fence_in_win == 0 && alpha_in_win >= kFastNGramMinAlpha) {
                 const uint64_t h = ThinkLoopDetector::hash_ngram(linear + pos, kFastNGramLen);
                 size_t slot = static_cast<size_t>(h) & kMask;
                 while (fast_ng_counts_[slot] != 0 && fast_ng_keys_[slot] != h) {
@@ -4286,10 +4309,36 @@ struct PersistentContentLoopGuard {
                     fast_ng_keys_[slot] = h;
                     fast_ng_counts_[slot] = 1;
                     fast_ng_last_pos_[slot] = static_cast<uint16_t>(pos);
+                    fast_ng_gap_fp_[slot] = 0ULL;
+                    fast_ng_flags_[slot] = 0u;
                 } else if (pos - static_cast<int>(fast_ng_last_pos_[slot]) >= kFastNGramLen) {
+                    const int gap_start = static_cast<int>(fast_ng_last_pos_[slot]) + kFastNGramLen;
+                    uint64_t gap_fp = 14695981039346656037ULL;
+                    bool saw_digit = false;
+                    for (int j = gap_start; j < pos; ++j) {
+                        if (digit_lin[j] != 0) {
+                            saw_digit = true;
+                            gap_fp ^= static_cast<uint64_t>(linear[j]);
+                            gap_fp *= 1099511628211ULL;
+                        }
+                    }
+                    uint8_t flags = fast_ng_flags_[slot];
+                    if (saw_digit) {
+                        if ((flags & kFastNgFlagHasGapFp) == 0u) {
+                            flags |= kFastNgFlagHasGapFp;
+                            fast_ng_gap_fp_[slot] = gap_fp;
+                        } else if (gap_fp != fast_ng_gap_fp_[slot]) {
+                            flags |= kFastNgFlagDigitVaried;
+                        }
+                        fast_ng_flags_[slot] = flags;
+                    }
                     ++fast_ng_counts_[slot];
                     fast_ng_last_pos_[slot] = static_cast<uint16_t>(pos);
-                    if (fast_ng_counts_[slot] >= static_cast<uint16_t>(kFastNGramMinRepeats)) {
+                    const uint16_t min_reps =
+                        (flags & kFastNgFlagDigitVaried) != 0u
+                            ? static_cast<uint16_t>(kFastNGramDigitVariedMinRepeats)
+                            : static_cast<uint16_t>(kFastNGramMinRepeats);
+                    if (fast_ng_counts_[slot] >= min_reps) {
                         return true;
                     }
                 }
@@ -4297,6 +4346,8 @@ struct PersistentContentLoopGuard {
             if (pos + kFastNGramLen < W) {
                 alpha_in_win += (alpha_lin[pos + kFastNGramLen] != 0 ? 1 : 0) -
                                 (alpha_lin[pos] != 0 ? 1 : 0);
+                fence_in_win += (fence_lin[pos + kFastNGramLen] != 0 ? 1 : 0) -
+                                (fence_lin[pos] != 0 ? 1 : 0);
             }
         }
         return false;
@@ -5418,6 +5469,160 @@ struct PersistV3ThinkExitTracker {
     void mark_triggered() noexcept { triggered_once = true; at_paragraph_boundary = false; }
 };
 
+// OpenAI-compatible logprobs request options (/v1/chat/completions).
+struct OpenAILogprobsOptions {
+    bool enabled = false;
+    int top_logprobs = 0; // clamped [0, 5]
+};
+
+inline OpenAILogprobsOptions parse_openai_logprobs_options(const nlohmann::json& body) noexcept {
+    OpenAILogprobsOptions opts;
+    if (!body.is_object()) return opts;
+    auto it_lp = body.find("logprobs");
+    if (it_lp != body.end() && it_lp->is_boolean()) {
+        opts.enabled = it_lp->get<bool>();
+    }
+    auto it_top = body.find("top_logprobs");
+    if (it_top != body.end() && it_top->is_number_integer()) {
+        opts.top_logprobs = std::clamp(it_top->get<int>(), 0, 5);
+    }
+    return opts;
+}
+
+struct TopLogprobItem {
+    std::string token;
+    double logprob = 0.0;
+    std::vector<uint8_t> bytes;
+};
+
+struct TokenLogprobEntry {
+    int64_t token_id = -1;
+    std::string token;
+    double logprob = 0.0;
+    std::vector<uint8_t> bytes;
+    std::vector<TopLogprobItem> top_logprobs;
+};
+
+inline std::vector<uint8_t> token_utf8_bytes(const std::string& s) {
+    std::vector<uint8_t> out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        out.push_back(static_cast<uint8_t>(c));
+    }
+    return out;
+}
+
+// Computes exact log-softmax log p(tok) = logit[tok] - logsumexp(logits) and optional
+// top-K alternatives (sorted descending by logprob, capped at 5).
+// Uses double accumulation with max-shift for full numerical stability.
+template <typename DecodeFn>
+inline TokenLogprobEntry compute_token_logprob_host(
+    const float* logits,
+    int vocab_size,
+    int64_t chosen_tok,
+    int top_k,
+    DecodeFn&& decode_token)
+{
+    TokenLogprobEntry entry;
+    entry.token_id = chosen_tok;
+    if (!logits || vocab_size <= 0) return entry;
+    const int k = std::clamp(top_k, 0, std::min(5, vocab_size));
+
+    double max_l = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i < vocab_size; ++i) {
+        const double v = static_cast<double>(logits[i]);
+        if (std::isfinite(v) && v > max_l) {
+            max_l = v;
+        }
+    }
+    if (!std::isfinite(max_l)) {
+        max_l = 0.0;
+    }
+
+    double sum_exp = 0.0;
+    for (int i = 0; i < vocab_size; ++i) {
+        const double v = static_cast<double>(logits[i]);
+        if (std::isfinite(v)) {
+            sum_exp += std::exp(v - max_l);
+        }
+    }
+    const double lse = (sum_exp > 0.0) ? (max_l + std::log(sum_exp)) : max_l;
+
+    if (chosen_tok >= 0 && chosen_tok < vocab_size) {
+        const double cv = static_cast<double>(logits[chosen_tok]);
+        double lp = std::isfinite(cv) ? (cv - lse) : -std::numeric_limits<double>::infinity();
+        if (std::isfinite(lp) && lp > 0.0) lp = 0.0;
+        entry.logprob = lp;
+        entry.token = decode_token(chosen_tok);
+        entry.bytes = token_utf8_bytes(entry.token);
+    }
+
+    if (k > 0) {
+        std::array<std::pair<float, int32_t>, 5> best;
+        int n_best = 0;
+        for (int i = 0; i < vocab_size; ++i) {
+            const float v = logits[i];
+            if (!std::isfinite(v)) continue;
+            if (n_best < k || v > best[static_cast<size_t>(n_best - 1)].first) {
+                int pos = (n_best < k) ? n_best++ : (k - 1);
+                while (pos > 0 && v > best[static_cast<size_t>(pos - 1)].first) {
+                    best[static_cast<size_t>(pos)] = best[static_cast<size_t>(pos - 1)];
+                    --pos;
+                }
+                best[static_cast<size_t>(pos)] = {v, i};
+            }
+        }
+        entry.top_logprobs.reserve(static_cast<size_t>(n_best));
+        for (int j = 0; j < n_best; ++j) {
+            TopLogprobItem item;
+            const int32_t tid = best[static_cast<size_t>(j)].second;
+            double lp = static_cast<double>(best[static_cast<size_t>(j)].first) - lse;
+            if (std::isfinite(lp) && lp > 0.0) lp = 0.0;
+            item.logprob = lp;
+            item.token = decode_token(static_cast<int64_t>(tid));
+            item.bytes = token_utf8_bytes(item.token);
+            entry.top_logprobs.push_back(std::move(item));
+        }
+    }
+    return entry;
+}
+
+inline nlohmann::json token_logprob_entry_to_json(const TokenLogprobEntry& e) {
+    nlohmann::json bytes_arr = nlohmann::json::array();
+    for (uint8_t b : e.bytes) bytes_arr.push_back(static_cast<int>(b));
+
+    nlohmann::json top_arr = nlohmann::json::array();
+    for (const auto& t : e.top_logprobs) {
+        nlohmann::json tb = nlohmann::json::array();
+        for (uint8_t b : t.bytes) tb.push_back(static_cast<int>(b));
+        top_arr.push_back({
+            {"token", t.token},
+            {"logprob", t.logprob},
+            {"bytes", std::move(tb)}
+        });
+    }
+    return {
+        {"token", e.token},
+        {"logprob", e.logprob},
+        {"bytes", std::move(bytes_arr)},
+        {"top_logprobs", std::move(top_arr)}
+    };
+}
+
+inline nlohmann::json build_openai_logprobs_json(
+    bool enabled,
+    const std::vector<TokenLogprobEntry>& entries)
+{
+    if (!enabled) {
+        return nullptr;
+    }
+    nlohmann::json content = nlohmann::json::array();
+    for (const auto& e : entries) {
+        content.push_back(token_logprob_entry_to_json(e));
+    }
+    return {{"content", std::move(content)}};
+}
+
 struct NemoChonkGenParams {
     int max_tokens = 4096;
     float temperature = 0.0f;
@@ -5468,6 +5673,8 @@ struct NemoChonkGenParams {
     std::string prefill_forced_prefix; // PR 2: forced prefix prepended at effort=none (seeds ToolCallFloodGuard)
     std::string last_user_text;        // PR 3: last user message text (copy-intent check for prompt-echo guard)
     uint8_t clm_scope_id = 0;                 // optional per-request .clm namespace (0..255)
+    bool return_logprobs = false;             // W8-11: OpenAI logprobs: true (0 overhead when false)
+    int top_logprobs = 0;                     // W8-11: OpenAI top_logprobs clamped [0, 5]
 };
 
 // [THINK] opener to hard-ban for this request, or -1. Keyed on the REQUESTED effort, so a
@@ -5573,6 +5780,8 @@ struct NemoChonkGenResult {
     uint64_t infgram_hits = 0;
     uint64_t infgram_ood_skips = 0;
     double infgram_hit_rate = 0.0;
+    // W8-11: OpenAI-compatible token logprobs (empty / zero allocations when disabled).
+    std::vector<TokenLogprobEntry> logprobs;
 };
 
 // PR 3: CLM sidecar learning must skip loop/tool-flood stops, NEVER normal finish_reason=="length".
@@ -6892,7 +7101,8 @@ private:
         const std::function<bool(size_t)>& on_prefill_done = nullptr,
         uint64_t live_turn_seq = 0,
         const std::shared_ptr<const RuntimeConfig>& rc = nullptr,
-        const std::string& client_name = {});
+        const std::string& client_name = {},
+        const std::function<void(const TokenLogprobEntry&)>& on_logprob = nullptr);
 
     NemoChonkWarmResult run_prefill_only(
         uint64_t rid,

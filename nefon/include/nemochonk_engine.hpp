@@ -1140,6 +1140,7 @@ private:
     std::vector<RuntimeLoRASlotDesc> scratch_slot2_cold_table_;
 
     bool mask_reserved_992_995_ = true;
+    bool shexp_hoist_ = true;
     bool disable_sb_kv_prefetch_fix_ = false;
     bool disable_session_checksum_ = false;
     StaticGpuArena arena_;

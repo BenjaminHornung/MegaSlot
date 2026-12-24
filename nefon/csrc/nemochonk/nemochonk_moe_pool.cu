@@ -1525,6 +1525,37 @@ __device__ __forceinline__ void nc_dq8_3bit_from_regs(
     a3 = *reinterpret_cast<const uint32_t*>(&f11);
 }
 
+// Decode half-integer EXL3 tile (KA=2 -> 2.5 bpw) from already-prefetched (u_a7, u_b7, u_a3, u_b3) registers.
+// Bit-exact with hf::dq8_half_mul1_mma_a<KA, NT>.
+template <int KA>
+__device__ __forceinline__ void nc_dq8_half_from_regs(
+    uint32_t u_a7, uint32_t u_b7, uint32_t u_a3, uint32_t u_b3,
+    uint32_t s7, uint32_t s3,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3)
+{
+    const uint32_t t7 = __funnelshift_r(u_b7, u_a7, s7);
+    const uint32_t w7 = t7 & 0xFFFFu;
+    const uint32_t w6 = hf::exl3_bfe16_const<KA + 1>(t7);
+    const uint32_t w5 = hf::exl3_bfe16_const<2 * KA + 1>(t7);
+    const uint32_t w4 = hf::exl3_bfe16_const<3 * KA + 2>(t7);
+
+    const uint32_t t3 = __funnelshift_r(u_b3, u_a3, s3);
+    const uint32_t w3 = t3 & 0xFFFFu;
+    const uint32_t w2 = hf::exl3_bfe16_const<KA + 1>(t3);
+    const uint32_t w1 = hf::exl3_bfe16_const<2 * KA + 1>(t3);
+    const uint32_t w0 = hf::exl3_bfe16_const<3 * KA + 2>(t3);
+
+    const half2 f00 = hf::decode_mul1_2_u16(w0, w1);
+    const half2 f01 = hf::decode_mul1_2_u16(w2, w3);
+    const half2 f10 = hf::decode_mul1_2_u16(w4, w5);
+    const half2 f11 = hf::decode_mul1_2_u16(w6, w7);
+
+    a0 = *reinterpret_cast<const uint32_t*>(&f00);
+    a1 = *reinterpret_cast<const uint32_t*>(&f10);
+    a2 = *reinterpret_cast<const uint32_t*>(&f01);
+    a3 = *reinterpret_cast<const uint32_t*>(&f11);
+}
+
 // Branchless software-pipelined single-token split-K tile loop (2b 2-deep + optional VarA direct-L1, 3b 1-deep).
 template <int K_BITS, bool NT, bool VARA2 = true>
 __device__ __forceinline__ void nc_exl3_splitk_tile_loop(
@@ -2864,6 +2895,94 @@ __device__ __forceinline__ void nc_exl3_hip_wmma16_tile_loop_1n(
         return;
     }
 
+    if constexpr (K_BITS == 25) {
+        // Software-pipelined 2.5 bpw (71.9% of Core-v6 experts):
+        //   - Keeps DqHalfLaneMeta<2> packed in 1 VGPR (p0) to stay off gfx1100 VGPR cliffs.
+        //   - 1-deep global prefetch overlaps 4x u32 trellis loads with dequant + WMMA.
+        //   - Cross-iteration SW_SLOTS==2 LDS ping-pong eliminates 2x lgkmcnt(0) drains.
+        const uint32_t p0 = hf::DqHalfLaneMeta<2>(lane).p0;
+        const uint32_t s7 = (p0 >> 10) & 31u;
+        const uint32_t s3 = (p0 >> 25) & 31u;
+        auto fetch_25 = [&](const uint32_t* p, uint32_t& a7, uint32_t& b7, uint32_t& a3w, uint32_t& b3w) {
+            a7  = hf::ld_weight<NT>(p + (p0 & 31u));
+            b7  = hf::ld_weight<NT>(p + ((p0 >> 5) & 31u));
+            a3w = hf::ld_weight<NT>(p + ((p0 >> 15) & 31u));
+            b3w = hf::ld_weight<NT>(p + ((p0 >> 20) & 31u));
+        };
+
+        uint32_t u0, u1, u2, u3;
+        fetch_25(wp, u0, u1, u2, u3);
+        wp += kt_stride;
+        uint32_t pu0 = 0u, pu1 = 0u, pu2 = 0u, pu3 = 0u;
+        if (n_kt > 1) {
+            fetch_25(wp, pu0, pu1, pu2, pu3);
+            wp += kt_stride;
+        }
+        int rem_fetch = n_kt - 2;
+
+        uint32_t a0, a1, a2, a3;
+        nc_dq8_half_from_regs<2>(u0, u1, u2, u3, s7, s3, a0, a1, a2, a3);
+        u0 = pu0; u1 = pu1; u2 = pu2; u3 = pu3;
+        const half* xb0 = x_ptr_for(0, 0, false);
+        const half* xl0 = x_ptr_for(0, 0, true);
+        hf::wmma_hv_t b_cur = hf::ld_wmma_hv((NM == 1) ? xl0 : xb0, whi);
+        store_sw(0, a0, a1, a2, a3);
+#if defined(NEFON_HIP_WMMA_GFX11)
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        hf::wmma_hv_t a_cur = hf::ld_wmma_hv(&s_w_warp[0][l16][0], whi);
+        if constexpr (SW_SLOTS == 1) asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+        hf::wmma_hv_t a_cur = hf::mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
+#endif
+        int cur = 0;
+        for (int kb = 0; kb < n_kb; ++kb) {
+            for (int sub = 0; sub < 8; ++sub) {
+                const half* xb = x_ptr_for(kb, sub, false);
+                const half* xl = x_ptr_for(kb, sub, true);
+                const bool has_nxt = (kb + 1 < n_kb) || (sub < 7);
+                if (has_nxt) {
+                    const int n_kb_i  = (sub < 7) ? kb : (kb + 1);
+                    const int n_sub_i = (sub < 7) ? (sub + 1) : 0;
+                    const half* nxb = x_ptr_for(n_kb_i, n_sub_i, false);
+                    const half* nxl = x_ptr_for(n_kb_i, n_sub_i, true);
+                    const hf::wmma_hv_t b_nxt = hf::ld_wmma_hv((NM == 1) ? nxl : nxb, whi);
+                    uint32_t nu0 = 0u, nu1 = 0u, nu2 = 0u, nu3 = 0u;
+                    if (rem_fetch > 0) {
+                        fetch_25(wp, nu0, nu1, nu2, nu3);
+                        wp += kt_stride;
+                        --rem_fetch;
+                    }
+                    const int nxt = cur ^ 1;
+                    uint32_t na0, na1, na2, na3;
+                    nc_dq8_half_from_regs<2>(u0, u1, u2, u3, s7, s3, na0, na1, na2, na3);
+                    u0 = nu0; u1 = nu1; u2 = nu2; u3 = nu3;
+#if defined(NEFON_HIP_WMMA_GFX11)
+                    if constexpr (SW_SLOTS == 2) {
+                        store_sw(nxt, na0, na1, na2, na3);
+                        wmma_from_ahv(a_cur, b_cur, xb, xl);
+                        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                        a_cur = hf::ld_wmma_hv(&s_w_warp[nxt][l16][0], whi);
+                    } else {
+                        wmma_from_ahv(a_cur, b_cur, xb, xl);
+                        store_sw(0, na0, na1, na2, na3);
+                        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                        a_cur = hf::ld_wmma_hv(&s_w_warp[0][l16][0], whi);
+                        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                    }
+#else
+                    wmma_from_ahv(a_cur, b_cur, xb, xl);
+                    a_cur = hf::mma_a_to_wmma_hv(na0, na1, na2, na3, lane);
+#endif
+                    b_cur = b_nxt;
+                    cur = nxt;
+                } else {
+                    wmma_from_ahv(a_cur, b_cur, xb, xl);
+                }
+            }
+        }
+        return;
+    }
+
     const hf::Dq5LaneMeta m5(lane);
     const hf::Dq6LaneMeta m6(lane);
     uint32_t a0, a1, a2, a3;
@@ -3019,7 +3138,7 @@ void nemochonk_exl3_moe_w1_wmma_prefill_kernel(
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
 #if defined(NEFON_HIP_WMMA_GFX11)
     union W1WmmaSmem {
-        uint32_t s_w[8][1][16][12]; //  6,144 B (SW_SLOTS=1: 4 CTAs/WGP occupancy on gfx1100)
+        uint32_t s_w[8][2][16][12]; // 12,288 B (SW_SLOTS=2: 8 CTAs/WGP on 128 KiB WGP LDS)
         float    s_out[16][128];    //  8,192 B (processed 16 tokens at a time!)
     };
     __shared__ W1WmmaSmem smem;
@@ -3040,7 +3159,7 @@ void nemochonk_exl3_moe_w1_wmma_prefill_kernel(
         hf::wmma_fv8_t acc_tmp[NM];
 #pragma unroll
         for (int mb = 0; mb < NM; ++mb) acc_tmp[mb] = wacc[mb];
-        nc_exl3_hip_wmma16_tile_loop_1n<B, NM, NT, VARA2, 1>(
+        nc_exl3_hip_wmma16_tile_loop_1n<B, NM, NT, VARA2, 2>(
             trellis_u32, x_base, x_last, cnt, whi, n_tiles, nt, 0, total_kt, lane,
 #if defined(NEFON_HIP_WMMA_GFX11)
             smem.s_w[warp],
@@ -3067,6 +3186,9 @@ void nemochonk_exl3_moe_w1_wmma_prefill_kernel(
     else if constexpr (BITS_MODE == 3) run_b.template operator()<3>();
     else if constexpr (BITS_MODE == 23) {
         if (ex.w1_bits == 2)      run_b.template operator()<2>();
+        else if (ex.w1_bits == 3) run_b.template operator()<3>();
+    } else if constexpr (BITS_MODE == 253) {
+        if (ex.w1_bits == 25)     run_b.template operator()<25>();
         else if (ex.w1_bits == 3) run_b.template operator()<3>();
     } else {
         switch (ex.w1_bits) {
@@ -3172,6 +3294,9 @@ void nemochonk_exl3_moe_w1_wmma_prefill_kernel(
     else if constexpr (BITS_MODE == 3) run_b.template operator()<3>();
     else if constexpr (BITS_MODE == 23) {
         if (ex.w1_bits == 2)      run_b.template operator()<2>();
+        else if (ex.w1_bits == 3) run_b.template operator()<3>();
+    } else if constexpr (BITS_MODE == 253) {
+        if (ex.w1_bits == 25)     run_b.template operator()<25>();
         else if (ex.w1_bits == 3) run_b.template operator()<3>();
     } else {
         switch (ex.w1_bits) {
@@ -3280,7 +3405,7 @@ void nemochonk_exl3_moe_w2_wmma_prefill_kernel(
 
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
 #if defined(NEFON_HIP_WMMA_GFX11)
-    __shared__ uint32_t s_w[8][1][16][12]; // 6,144 B/CTA (SW_SLOTS=1: peak gfx1100 occupancy)
+    __shared__ uint32_t s_w[8][2][16][12]; // 12,288 B/CTA (SW_SLOTS=2: 8 CTAs/WGP on 128 KiB WGP LDS)
 #endif
     const int wcol = lane & 15;
     const int whi  = lane >> 4;
@@ -3296,7 +3421,7 @@ void nemochonk_exl3_moe_w2_wmma_prefill_kernel(
         hf::wmma_fv8_t acc_tmp[NM];
 #pragma unroll
         for (int mb = 0; mb < NM; ++mb) acc_tmp[mb] = wacc[mb];
-        nc_exl3_hip_wmma16_tile_loop_1n<B, NM, NT, VARA2, 1>(
+        nc_exl3_hip_wmma16_tile_loop_1n<B, NM, NT, VARA2, 2>(
             trellis_u32, x_base, x_last, cnt, whi, n_tiles, nt, k_start, k_end, lane,
 #if defined(NEFON_HIP_WMMA_GFX11)
             s_w[warp],
@@ -3324,6 +3449,9 @@ void nemochonk_exl3_moe_w2_wmma_prefill_kernel(
         else if constexpr (BITS_MODE == 3) run_b.template operator()<3>();
         else if constexpr (BITS_MODE == 23) {
             if (ex.w2_bits == 2)      run_b.template operator()<2>();
+            else if (ex.w2_bits == 3) run_b.template operator()<3>();
+        } else if constexpr (BITS_MODE == 253) {
+            if (ex.w2_bits == 25)     run_b.template operator()<25>();
             else if (ex.w2_bits == 3) run_b.template operator()<3>();
         } else {
             switch (ex.w2_bits) {
@@ -3392,6 +3520,9 @@ void nemochonk_exl3_moe_w2_wmma_prefill_kernel(
         else if constexpr (BITS_MODE == 3) run_b.template operator()<3>();
         else if constexpr (BITS_MODE == 23) {
             if (ex.w2_bits == 2)      run_b.template operator()<2>();
+            else if (ex.w2_bits == 3) run_b.template operator()<3>();
+        } else if constexpr (BITS_MODE == 253) {
+            if (ex.w2_bits == 25)     run_b.template operator()<25>();
             else if (ex.w2_bits == 3) run_b.template operator()<3>();
         } else {
             switch (ex.w2_bits) {
@@ -3599,6 +3730,9 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
             else if constexpr (BITS_MODE == 23) {
                 if (ex.w1_bits == 2)      pick_nm.template operator()<2>();
                 else if (ex.w1_bits == 3) pick_nm.template operator()<3>();
+            } else if constexpr (BITS_MODE == 253) {
+                if (ex.w1_bits == 25)     pick_nm.template operator()<25>();
+                else if (ex.w1_bits == 3) pick_nm.template operator()<3>();
             } else {
                 switch (ex.w1_bits) {
                     case 1: pick_nm.template operator()<1>(); break;
@@ -3641,6 +3775,9 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
             else if constexpr (BITS_MODE == 3) pick_nm.template operator()<3>();
             else if constexpr (BITS_MODE == 23) {
                 if (ex.w2_bits == 2)      pick_nm.template operator()<2>();
+                else if (ex.w2_bits == 3) pick_nm.template operator()<3>();
+            } else if constexpr (BITS_MODE == 253) {
+                if (ex.w2_bits == 25)     pick_nm.template operator()<25>();
                 else if (ex.w2_bits == 3) pick_nm.template operator()<3>();
             } else {
                 switch (ex.w2_bits) {
@@ -3816,6 +3953,9 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
             else if constexpr (BITS_MODE == 23) {
                 if (ex.w1_bits == 2)      pick_nm.template operator()<2>();
                 else if (ex.w1_bits == 3) pick_nm.template operator()<3>();
+            } else if constexpr (BITS_MODE == 253) {
+                if (ex.w1_bits == 25)     pick_nm.template operator()<25>();
+                else if (ex.w1_bits == 3) pick_nm.template operator()<3>();
             } else {
                 switch (ex.w1_bits) {
                     case 1: pick_nm.template operator()<1>(); break;
@@ -3860,6 +4000,9 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
             else if constexpr (BITS_MODE == 3) pick_nm.template operator()<3>();
             else if constexpr (BITS_MODE == 23) {
                 if (ex.w2_bits == 2)      pick_nm.template operator()<2>();
+                else if (ex.w2_bits == 3) pick_nm.template operator()<3>();
+            } else if constexpr (BITS_MODE == 253) {
+                if (ex.w2_bits == 25)     pick_nm.template operator()<25>();
                 else if (ex.w2_bits == 3) pick_nm.template operator()<3>();
             } else {
                 switch (ex.w2_bits) {
@@ -10938,10 +11081,13 @@ void NemoChonkMoePool::launch_exl3_gpu_routed_prefill(
     const int K = cfg_.moe_top_k;
     const Exl3MoeExpertDev* d_experts = d_exl3_expert_table_ + size_t(layer_idx) * size_t(max_num_experts_);
 
+    static const bool env_pf_legacy_mode = parse_bool_env("NEFON_MOE_PF_LEGACY_MODE", false);
     auto pick_bits_mode = [](uint64_t mask) noexcept -> int {
         if (mask == (uint64_t{1} << 2)) return 2;
         if (mask == (uint64_t{1} << 3)) return 3;
         if (mask != 0 && (mask & ~((uint64_t{1} << 2) | (uint64_t{1} << 3))) == 0) return 23;
+        if (!env_pf_legacy_mode && mask != 0 &&
+            (mask & ~((uint64_t{1} << 25) | (uint64_t{1} << 3))) == 0) return 253;
         return 0;
     };
     const int w1_mode = pick_bits_mode(ld.exl3_w1_bits_mask);
@@ -11150,6 +11296,12 @@ void NemoChonkMoePool::launch_exl3_gpu_routed_prefill(
                                     x_slice, d_x_rot_pf, pv, d_experts, w_slice, d_partials, y_slice,
                                     FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
                             break;
+                        case 253:
+                            nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel<253, MNM, NT, ATOMIC, INP_SX, true>
+                                <<<grid_u, 512, sx_smem, compute_stream>>>(
+                                    x_slice, d_x_rot_pf, pv, d_experts, w_slice, d_partials, y_slice,
+                                    FF, K, E, cfg_.squared_relu_tanh_clamp_scale);
+                            break;
                         default:
                             nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel<0, MNM, NT, ATOMIC, INP_SX, true>
                                 <<<grid_u, 512, sx_smem, compute_stream>>>(
@@ -11253,6 +11405,10 @@ void NemoChonkMoePool::launch_exl3_gpu_routed_prefill(
                         nemochonk_exl3_moe_w1_wmma_prefill_kernel<23, 4, NT, VARA2><<<g1, 256, 0, compute_stream>>>(
                             d_x_rot_grp, pv_g, d_experts, d_a1_rot_grp, L, FF, E, cfg_.squared_relu_tanh_clamp_scale);
                         break;
+                    case 253:
+                        nemochonk_exl3_moe_w1_wmma_prefill_kernel<253, 4, NT, true><<<g1, 256, 0, compute_stream>>>(
+                            d_x_rot_grp, pv_g, d_experts, d_a1_rot_grp, L, FF, E, cfg_.squared_relu_tanh_clamp_scale);
+                        break;
                     default:
                         nemochonk_exl3_moe_w1_wmma_prefill_kernel<0, 4, NT, true><<<g1, 256, 0, compute_stream>>>(
                             d_x_rot_grp, pv_g, d_experts, d_a1_rot_grp, L, FF, E, cfg_.squared_relu_tanh_clamp_scale);
@@ -11272,6 +11428,10 @@ void NemoChonkMoePool::launch_exl3_gpu_routed_prefill(
                         break;
                     case 23:
                         nemochonk_exl3_moe_w2_wmma_prefill_kernel<23, 4, NT, VARA2><<<g2, 256, 0, compute_stream>>>(
+                            d_a1_rot_grp, pv_g, d_experts, d_partials, FF, L, tp, E, k_grid2);
+                        break;
+                    case 253:
+                        nemochonk_exl3_moe_w2_wmma_prefill_kernel<253, 4, NT, true><<<g2, 256, 0, compute_stream>>>(
                             d_a1_rot_grp, pv_g, d_experts, d_partials, FF, L, tp, E, k_grid2);
                         break;
                     default:
@@ -11343,6 +11503,10 @@ void NemoChonkMoePool::launch_exl3_gpu_routed_prefill(
                             nemochonk_exl3_moe_w1_wmma_prefill_kernel<23, MNM, NT, VARA2><<<g1, 256, 0, compute_stream>>>(
                                 d_x_rot_pf, pv, d_experts, d_a1_rot, L, FF, E, cfg_.squared_relu_tanh_clamp_scale);
                             break;
+                        case 253:
+                            nemochonk_exl3_moe_w1_wmma_prefill_kernel<253, MNM, NT, true><<<g1, 256, 0, compute_stream>>>(
+                                d_x_rot_pf, pv, d_experts, d_a1_rot, L, FF, E, cfg_.squared_relu_tanh_clamp_scale);
+                            break;
                         default:
                             nemochonk_exl3_moe_w1_wmma_prefill_kernel<0, MNM, NT, true><<<g1, 256, 0, compute_stream>>>(
                                 d_x_rot_pf, pv, d_experts, d_a1_rot, L, FF, E, cfg_.squared_relu_tanh_clamp_scale);
@@ -11366,6 +11530,10 @@ void NemoChonkMoePool::launch_exl3_gpu_routed_prefill(
                             nemochonk_exl3_moe_w2_wmma_prefill_kernel<23, MNM, NT, VARA2><<<g2, 256, 0, compute_stream>>>(
                                 d_a1_rot, pv, d_experts, d_partials, FF, L, tp, E, k_grid2);
                             break;
+                        case 253:
+                            nemochonk_exl3_moe_w2_wmma_prefill_kernel<253, MNM, NT, true><<<g2, 256, 0, compute_stream>>>(
+                                d_a1_rot, pv, d_experts, d_partials, FF, L, tp, E, k_grid2);
+                            break;
                         default:
                             nemochonk_exl3_moe_w2_wmma_prefill_kernel<0, MNM, NT, true><<<g2, 256, 0, compute_stream>>>(
                                 d_a1_rot, pv, d_experts, d_partials, FF, L, tp, E, k_grid2);
@@ -11374,11 +11542,29 @@ void NemoChonkMoePool::launch_exl3_gpu_routed_prefill(
                     HF_CUDA_CHECK(cudaPeekAtLastError());
                 };
 
-                // 3) Single-pass W1 -> compact a1_rot_blk (2 kernels/layer, 0 extra dead-CTA launches)
-                launch_w1_nm(plan_view, mt, std::integral_constant<int, 4>{});
+                if (env_pf_legacy_mode) {
+                    // Legacy escape hatch (NEFON_MOE_PF_LEGACY_MODE=1): single-pass MAX_NM=4
+                    launch_w1_nm(plan_view, mt, std::integral_constant<int, 4>{});
+                    launch_w2_nm(plan_view, mt, std::integral_constant<int, 4>{});
+                } else {
+                    // Bucketed NM=1 / NM=2 / NM=4 dispatch (exact grid upper bounds:
+                    //   nm1: t_cnt >= 1 -> <= mt; nm2: t_cnt >= 17 -> <= tp/17; nm34: t_cnt >= 33 -> <= tp/33)
+                    launch_w1_nm(plan_nm1, mt, std::integral_constant<int, 1>{});
+                    if (tp >= 17) {
+                        launch_w1_nm(plan_nm2, std::min(mt, tp / 17), std::integral_constant<int, 2>{});
+                    }
+                    if (tp >= 33) {
+                        launch_w1_nm(plan_nm34, std::min(mt, tp / 33), std::integral_constant<int, 4>{});
+                    }
 
-                // 4) Single-pass Split-K W2 -> d_partials
-                launch_w2_nm(plan_view, mt, std::integral_constant<int, 4>{});
+                    launch_w2_nm(plan_nm1, mt, std::integral_constant<int, 1>{});
+                    if (tp >= 17) {
+                        launch_w2_nm(plan_nm2, std::min(mt, tp / 17), std::integral_constant<int, 2>{});
+                    }
+                    if (tp >= 33) {
+                        launch_w2_nm(plan_nm34, std::min(mt, tp / 33), std::integral_constant<int, 4>{});
+                    }
+                }
             };
             if (use_pf_nt) {
                 if (use_2b_vara) launch_wmma_buckets.template operator()<true, true>();

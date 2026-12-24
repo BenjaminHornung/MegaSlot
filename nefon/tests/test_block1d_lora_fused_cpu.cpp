@@ -1246,6 +1246,136 @@ void test_lora_int8_device_gate_default_off() {
           "dispatch_k1s_int8_stage2: CPU-only guard returns false");
 }
 
+// Pure C++20 reference mirror of plan_k1s_int8_stage2_slices in nemochonk_runtime_lora.cu (W8-4 FIX 2).
+struct K1sStage2SliceRef {
+    bool use_wmma = false;
+    uint32_t m_offset = 0u;
+    uint32_t m_count = 0u;
+};
+
+bool plan_k1s_int8_stage2_slices_ref(
+    uint32_t M,
+    bool use_dual_hi,
+    std::vector<K1sStage2SliceRef>& out_slices,
+    uint32_t sudot4_max_m = 4u,
+    uint32_t wmma_min_m = 8u,
+    uint32_t wmma_max_m = 16u)
+{
+    out_slices.clear();
+    if (M == 0u || sudot4_max_m == 0u || wmma_min_m == 0u || wmma_max_m < wmma_min_m) {
+        return false;
+    }
+    if (use_dual_hi && M >= wmma_min_m) {
+        return false;
+    }
+    if (M < wmma_min_m) {
+        uint32_t m0 = 0u;
+        while (m0 < M) {
+            const uint32_t chunk = std::min(sudot4_max_m, M - m0);
+            out_slices.push_back(K1sStage2SliceRef{false, m0, chunk});
+            m0 += chunk;
+        }
+        return true;
+    }
+    uint32_t q = M / wmma_max_m;
+    const uint32_t r = M % wmma_max_m;
+    uint32_t m0 = 0u;
+    if (r == 0u) {
+        for (uint32_t i = 0u; i < q; ++i) {
+            out_slices.push_back(K1sStage2SliceRef{true, m0, wmma_max_m});
+            m0 += wmma_max_m;
+        }
+        return true;
+    }
+    if (r >= wmma_min_m) {
+        for (uint32_t i = 0u; i < q; ++i) {
+            out_slices.push_back(K1sStage2SliceRef{true, m0, wmma_max_m});
+            m0 += wmma_max_m;
+        }
+        out_slices.push_back(K1sStage2SliceRef{true, m0, r});
+        return true;
+    }
+    if (q == 0u || (wmma_max_m + r) < (2u * wmma_min_m)) {
+        return false;
+    }
+    for (uint32_t i = 0u; i + 1u < q; ++i) {
+        out_slices.push_back(K1sStage2SliceRef{true, m0, wmma_max_m});
+        m0 += wmma_max_m;
+    }
+    const uint32_t first_tail = wmma_min_m;
+    const uint32_t second_tail = (wmma_max_m + r) - first_tail;
+    if (second_tail < wmma_min_m || second_tail > wmma_max_m) {
+        return false;
+    }
+    out_slices.push_back(K1sStage2SliceRef{true, m0, first_tail});
+    m0 += first_tail;
+    out_slices.push_back(K1sStage2SliceRef{true, m0, second_tail});
+    return true;
+}
+
+void test_w8_4_k1s_stage2_slice_decomposition() {
+    std::vector<K1sStage2SliceRef> sl;
+
+    // M = 0 must fail closed.
+    check(!plan_k1s_int8_stage2_slices_ref(0u, false, sl), "k1s_stage2: M=0 fails closed");
+    check(!plan_k1s_int8_stage2_slices_ref(0u, true, sl), "k1s_stage2: M=0 dual_hi fails closed");
+
+    // Explicit cases: M = 5, 7 (pure pre-WHT sudot4), M = 17, 20 (pure post-WHT WMMA).
+    check(plan_k1s_int8_stage2_slices_ref(5u, false, sl) &&
+          sl.size() == 2u && !sl[0].use_wmma && sl[0].m_offset == 0u && sl[0].m_count == 4u &&
+          !sl[1].use_wmma && sl[1].m_offset == 4u && sl[1].m_count == 1u,
+          "k1s_stage2: M=5 -> sudot4 [4, 1]");
+    check(plan_k1s_int8_stage2_slices_ref(7u, false, sl) &&
+          sl.size() == 2u && !sl[0].use_wmma && sl[0].m_offset == 0u && sl[0].m_count == 4u &&
+          !sl[1].use_wmma && sl[1].m_offset == 4u && sl[1].m_count == 3u,
+          "k1s_stage2: M=7 -> sudot4 [4, 3]");
+    check(plan_k1s_int8_stage2_slices_ref(7u, true, sl) &&
+          sl.size() == 2u && !sl[0].use_wmma && !sl[1].use_wmma &&
+          sl[0].m_count == 4u && sl[1].m_count == 3u,
+          "k1s_stage2: M=7 dual_hi -> pure sudot4 [4, 3]");
+    check(plan_k1s_int8_stage2_slices_ref(17u, false, sl) &&
+          sl.size() == 2u && sl[0].use_wmma && sl[0].m_offset == 0u && sl[0].m_count == 8u &&
+          sl[1].use_wmma && sl[1].m_offset == 8u && sl[1].m_count == 9u,
+          "k1s_stage2: M=17 -> pure wmma [8, 9] (no mixed WHT)");
+    check(plan_k1s_int8_stage2_slices_ref(20u, false, sl) &&
+          sl.size() == 2u && sl[0].use_wmma && sl[0].m_offset == 0u && sl[0].m_count == 8u &&
+          sl[1].use_wmma && sl[1].m_offset == 8u && sl[1].m_count == 12u,
+          "k1s_stage2: M=20 -> pure wmma [8, 12] (no mixed WHT)");
+    check(plan_k1s_int8_stage2_slices_ref(33u, false, sl) &&
+          sl.size() == 3u && sl[0].use_wmma && sl[0].m_count == 16u &&
+          sl[1].use_wmma && sl[1].m_count == 8u &&
+          sl[2].use_wmma && sl[2].m_count == 9u,
+          "k1s_stage2: M=33 -> pure wmma [16, 8, 9]");
+
+    // Fail-closed: use_dual_hi && M >= 8 must always return false.
+    for (uint32_t M : {8u, 9u, 12u, 16u, 17u, 20u, 32u, 64u}) {
+        check(!plan_k1s_int8_stage2_slices_ref(M, true, sl) && sl.empty(),
+              "k1s_stage2: use_dual_hi && M>=8 fails closed");
+    }
+
+    // Exhaustive invariant sweep for M = 1..128.
+    for (uint32_t M = 1u; M <= 128u; ++M) {
+        const bool ok_single = plan_k1s_int8_stage2_slices_ref(M, false, sl);
+        check(ok_single && !sl.empty(), "k1s_stage2: single-INT8 plan succeeds for M in [1,128]");
+        const bool want_wmma = (M >= 8u);
+        uint32_t cursor = 0u;
+        for (const auto& s : sl) {
+            check(s.use_wmma == want_wmma, "k1s_stage2: homogeneous kernel kind (no WHT mixing)");
+            check(s.m_offset == cursor, "k1s_stage2: contiguous non-overlapping offset");
+            if (want_wmma) {
+                check(s.m_count >= 8u && s.m_count <= 16u, "k1s_stage2: WMMA slice in [8, 16]");
+            } else {
+                check(s.m_count >= 1u && s.m_count <= 4u, "k1s_stage2: sudot4 slice in [1, 4]");
+            }
+            cursor += s.m_count;
+        }
+        check(cursor == M, "k1s_stage2: exact coverage of [0, M)");
+
+        const bool ok_dual = plan_k1s_int8_stage2_slices_ref(M, true, sl);
+        check(ok_dual == (M < 8u), "k1s_stage2: dual-INT8 allowed iff M < 8");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1258,6 +1388,7 @@ int main() {
     test_k1s_pack_3slot_full_and_partial();
     test_k1s_pack_dual_int8_and_vram_core_v6();
     test_lora_int8_device_gate_default_off();
+    test_w8_4_k1s_stage2_slice_decomposition();
 
     std::printf("test_block1d_lora_fused_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

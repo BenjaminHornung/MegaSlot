@@ -1640,7 +1640,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     const std::function<bool(size_t)>& on_prefill_done,
     uint64_t live_turn_seq,
     const std::shared_ptr<const RuntimeConfig>& rc_in,
-    const std::string& client_name)
+    const std::string& client_name,
+    const std::function<void(const TokenLogprobEntry&)>& on_logprob)
 {
     // Request-entry timestamp: the persistent wall-clock deadline must include prefill
     // (and any in-server queueing), not just the decode loop (Astra-style absolute deadline).
@@ -1908,7 +1909,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
          params.presence_penalty == 0.0f &&
          params.frequency_penalty == 0.0f &&
          params.logit_bias.empty());
-    const bool return_logits = !base_greedy_fast_path || rag.has_grammar();
+    const bool return_logits = !base_greedy_fast_path || rag.has_grammar() || params.return_logprobs;
 
     telemetry_.begin_prefill(rid, is_anthropic, prompt_ids.size());
 
@@ -2100,10 +2101,27 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state, banned_tok, banned_tok2, gmask));
     };
 
+    TokenLogprobEntry pending_logprob;
+    bool has_pending_logprob = false;
+    auto capture_pending_logprob = [&](int64_t tok_id, const float* logits) {
+        if (!params.return_logprobs || !logits) {
+            has_pending_logprob = false;
+            return;
+        }
+        pending_logprob = compute_token_logprob_host(
+            logits, V, tok_id, params.top_logprobs,
+            [this](int64_t tid) { return tok_.decode_one(tid, /*skip_special_tokens=*/false); });
+        has_pending_logprob = true;
+    };
+
     int64_t next_tok = 0;
     if (rag.should_mask()) {
         const uint32_t* gm = rag.current_mask();
         next_tok = sample_grammar_step(gm, /*allow_forced=*/true);
+        capture_pending_logprob(next_tok, engine_.host_logits());
+    } else if (params.return_logprobs) {
+        next_tok = static_cast<int64_t>(sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state, banned_tok, banned_tok2));
+        capture_pending_logprob(next_tok, engine_.host_logits());
     } else if (base_greedy_fast_path && !got_prefill_logits && first_argmax >= 0) {
         next_tok = static_cast<int64_t>(first_argmax);
     } else if (!base_greedy_fast_path && suf_len > 0) {
@@ -2284,8 +2302,17 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             if (rag.should_mask() || closing_think_to_body) {
                 (void)engine_.eval_step(static_cast<int32_t>(tok_in), pos_in, /*return_logits=*/true);
                 const uint32_t* gm = closing_think_to_body ? rag.body_mask_preview() : rag.current_mask();
-                return sample_grammar_step(gm, /*allow_forced=*/!closing_think_to_body);
+                const int64_t picked = sample_grammar_step(gm, /*allow_forced=*/!closing_think_to_body);
+                capture_pending_logprob(picked, engine_.host_logits());
+                return picked;
             }
+        }
+        if (is_last && params.return_logprobs) {
+            (void)engine_.eval_step(static_cast<int32_t>(tok_in), pos_in, /*return_logits=*/true);
+            const int64_t picked = static_cast<int64_t>(
+                sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state, banned_tok, banned_tok2));
+            capture_pending_logprob(picked, engine_.host_logits());
+            return picked;
         }
         if (is_last && !base_greedy_fast_path) {
             return static_cast<int64_t>(engine_.eval_step_sampled(tok_in, pos_in, make_sample_params(false, 0, 0)));
@@ -2317,6 +2344,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             return false;
         }
         res.gen_ids.push_back(tok_id);
+        if (params.return_logprobs && has_pending_logprob && pending_logprob.token_id == tok_id) {
+            res.logprobs.push_back(pending_logprob);
+            if (on_logprob) on_logprob(pending_logprob);
+            has_pending_logprob = false;
+        }
         record_pen_token(tok_id);
         history.push_back(tok_id);
         if (infgram_drafter_enabled_) {
@@ -2726,6 +2758,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             ? std::min({eff_mtp_k, eff_verify_k, adaptive_mtp_ctrl.current_k()})
             : eff_mtp_k;
         if (!force_tool.active() && !step_grammar && !clm_residual_here &&
+            !params.return_logprobs &&
             max_dk >= 1 && (can_mtp || can_ngram || can_gaad || can_clm_spec)) {
             int32_t draft_buf[kMaxSpecDraft] = {};
             int dk = 0;
@@ -3063,10 +3096,18 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                             ? std::min(vr.n_accepted, mtp_pre_ext_dk)
                             : vr.n_accepted);
                 }
-                if (adaptive_mtp_k_enabled && ran_mtp_this_step) {
+                if (ran_mtp_this_step) {
                     const int obs_dk = (used_hybrid_ext && mtp_pre_ext_dk > 0) ? mtp_pre_ext_dk : dk;
                     const int obs_acc = std::min(vr.n_accepted, obs_dk);
-                    (void)adaptive_mtp_ctrl.observe_verify_step(obs_dk, obs_acc);
+                    if (adaptive_mtp_k_enabled) {
+                        (void)adaptive_mtp_ctrl.observe_verify_step(obs_dk, obs_acc);
+                    }
+                    for (int i = 0; i < obs_acc; ++i) {
+                        persist_v3_tracker.observe_draft_accept(true);
+                    }
+                    if (obs_acc < obs_dk) {
+                        persist_v3_tracker.observe_draft_accept(false);
+                    }
                 }
 
                 auto rollback_verify_to = [&](int keep_drafts) {
@@ -3315,10 +3356,32 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 next_tok = static_cast<int64_t>(
                     sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state, banned_tok, banned_tok2));
             }
+            capture_pending_logprob(next_tok, engine_.host_logits());
         } else if (step_grammar) {
             (void)engine_.eval_step(static_cast<int32_t>(next_tok), pos, /*return_logits=*/true);
             observe_think_brake_from_host_logits(engine_.host_logits());
             next_tok = sample_grammar_step(rag.current_mask(), /*allow_forced=*/true);
+            capture_pending_logprob(next_tok, engine_.host_logits());
+        } else if (params.return_logprobs) {
+            (void)engine_.eval_step(static_cast<int32_t>(next_tok), pos, /*return_logits=*/true);
+            observe_think_brake_from_host_logits(engine_.host_logits());
+            if (step_nowait) {
+                NemoChonkGenParams tmp_params = params;
+                std::vector<int32_t> nw_ids;
+                std::vector<float> nw_vals;
+                nowait.append_active_biases(
+                    think_budget.in_think, think_budget.used, think_budget.limit,
+                    V, banned_tok, nw_ids, nw_vals);
+                for (size_t i = 0; i < nw_ids.size(); ++i) {
+                    tmp_params.logit_bias[nw_ids[i]] += nw_vals[i];
+                }
+                next_tok = static_cast<int64_t>(
+                    sample_logits(engine_.host_logits(), V, tmp_params, res.gen_ids, rng_state, banned_tok, banned_tok2));
+            } else {
+                next_tok = static_cast<int64_t>(
+                    sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state, banned_tok, banned_tok2));
+            }
+            capture_pending_logprob(next_tok, engine_.host_logits());
         } else if (step_greedy_fast && !need_m1_top1) {
             next_tok = static_cast<int64_t>(engine_.eval_step(static_cast<int32_t>(next_tok), pos, false));
         } else {
@@ -3415,7 +3478,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     // W5-PersistV3: copy think-exit tracker telemetry to the result.
     res.think_exit_score = persist_v3_tracker.think_exit_score;
     res.think_entropy_32 = persist_v3_tracker.think_entropy_32;
-    res.draft_accept_rate = persist_v3_tracker.draft_accept_rate;
+    res.draft_accept_rate = (req_spec_verified > 0)
+        ? (static_cast<float>(req_spec_accepted) / static_cast<float>(req_spec_verified))
+        : 0.0f;
     res.think_tokens = persist_v3_tracker.think_tokens;
     // W7B: populate shadow-only ThinkBrake telemetry when observed with finite values.
     {
@@ -5245,6 +5310,11 @@ void NemoChonkHttpServer::run() {
         params.frequency_penalty = json_float_or(body, "frequency_penalty", 0.0f);
         params.stop_sequences = parse_stops(body, "stop");
         params.allow_parallel_tools = allow_parallel;
+        {
+            const OpenAILogprobsOptions lp_opts = parse_openai_logprobs_options(body);
+            params.return_logprobs = lp_opts.enabled;
+            params.top_logprobs = lp_opts.top_logprobs;
+        }
         params.reasoning_effort = eff_norm;
         const auto req_rc = rt_cfg_.load();
         params.start_in_think = (eff_res.effective_effort != "none");
@@ -5456,6 +5526,7 @@ void NemoChonkHttpServer::run() {
                 {"choices", {{
                     {"index", 0},
                     {"message", std::move(msg)},
+                    {"logprobs", build_openai_logprobs_json(params.return_logprobs, gres.logprobs)},
                     {"finish_reason", finish}
                 }}},
                 {"usage", std::move(usage_j)},
@@ -5513,7 +5584,8 @@ void NemoChonkHttpServer::run() {
             [=, this](size_t, httplib::DataSink& sink) mutable -> bool {
                 try {
                     auto send_chunk = [&](const nlohmann::json& delta, const nlohmann::json& finish_reason,
-                                          const nlohmann::json* usage = nullptr) -> bool {
+                                          const nlohmann::json* usage = nullptr,
+                                          const nlohmann::json* logprobs = nullptr) -> bool {
                         nlohmann::json j = {
                             {"id", req_id},
                             {"object", "chat.completion.chunk"},
@@ -5522,6 +5594,7 @@ void NemoChonkHttpServer::run() {
                             {"choices", {{
                                 {"index", 0},
                                 {"delta", delta},
+                                {"logprobs", logprobs ? *logprobs : nlohmann::json(nullptr)},
                                 {"finish_reason", finish_reason}
                             }}}
                         };
@@ -5544,9 +5617,24 @@ void NemoChonkHttpServer::run() {
                     bool any_tool = false;
                     bool stop_cut = false;
 
+                    std::optional<TokenLogprobEntry> cur_tok_lp;
+                    auto take_cur_lp_json = [&]() -> nlohmann::json {
+                        if (!params.return_logprobs || !cur_tok_lp.has_value()) {
+                            return nullptr;
+                        }
+                        nlohmann::json lp = build_openai_logprobs_json(true, {*cur_tok_lp});
+                        cur_tok_lp.reset();
+                        return lp;
+                    };
+
                     auto emit_content = [&](const std::string& s) {
                         if (!s.empty()) {
-                            (void)send_chunk(nlohmann::json{{"content", s}}, nullptr);
+                            if (params.return_logprobs && cur_tok_lp.has_value()) {
+                                const nlohmann::json lp = take_cur_lp_json();
+                                (void)send_chunk(nlohmann::json{{"content", s}}, nullptr, nullptr, &lp);
+                            } else {
+                                (void)send_chunk(nlohmann::json{{"content", s}}, nullptr);
+                            }
                             keepalive.mark_emitted(LiveTelemetry::now_ms());
                         }
                     };
@@ -5565,7 +5653,12 @@ void NemoChonkHttpServer::run() {
                         if (piece.empty() || stop_cut) return true;
                         auto [rd, cd] = sp.feed(piece);
                         if (!rd.empty()) {
-                            if (!send_chunk(nlohmann::json{{"reasoning_content", rd}}, nullptr)) return false;
+                            if (params.return_logprobs && cur_tok_lp.has_value()) {
+                                const nlohmann::json lp = take_cur_lp_json();
+                                if (!send_chunk(nlohmann::json{{"reasoning_content", rd}}, nullptr, nullptr, &lp)) return false;
+                            } else {
+                                if (!send_chunk(nlohmann::json{{"reasoning_content", rd}}, nullptr)) return false;
+                            }
                             keepalive.mark_emitted(LiveTelemetry::now_ms());
                         }
                         if (!cd.empty()) {
@@ -5601,7 +5694,11 @@ void NemoChonkHttpServer::run() {
                         nullptr,
                         live_turn_seq,
                         req_rc,
-                        lt.client);
+                        lt.client,
+                        params.return_logprobs
+                            ? std::function<void(const TokenLogprobEntry&)>(
+                                  [&](const TokenLogprobEntry& e) { cur_tok_lp = e; })
+                            : nullptr);
 
                     if (gres.preempted) {
                         stream_turn_guard->set_reason("preempted");

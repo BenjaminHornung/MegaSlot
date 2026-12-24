@@ -1,5 +1,6 @@
 // ============================================================================
 // W7-18: Tiered 6/5/4 lm_head Quantizer & Bit-Exact Packer CPU Test Suite
+// W8-1:  + Runtime Manager (env gate, M654 container, CPU fallback dispatch)
 // ============================================================================
 // Standalone C++20, 0% GPU, ASan + UBSan -Wall -Wextra -Werror:
 //   HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -I nefon/include nefon/tests/test_lm_head_654_cpu.cpp -o /tmp/test_lm_head_654_cpu
@@ -8,6 +9,7 @@
 
 #include "nemochonk_batch_pareto.hpp"
 #include "nemochonk_lm_head_654.hpp"
+#include "nemochonk_lm_head_654_runtime.hpp"
 #include "nemochonk_v7_rdna3_kernels.cuh"
 
 #include <algorithm>
@@ -17,9 +19,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <stdexcept>
+#include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -49,6 +58,62 @@ bool throws_invalid_arg(Fn&& fn) {
     } catch (const std::invalid_argument&) {
         return true;
     }
+}
+
+template <typename Fn>
+bool throws_runtime_error(Fn&& fn) {
+    try {
+        fn();
+        return false;
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+}
+
+std::vector<uint8_t> read_bytes(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) throw std::runtime_error("read_bytes: cannot open " + p.string());
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+void write_bytes(const std::filesystem::path& p, const std::vector<uint8_t>& bytes) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    if (!f) throw std::runtime_error("write_bytes: cannot open " + p.string());
+    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (!f) throw std::runtime_error("write_bytes: write failed " + p.string());
+}
+
+// In-place single-byte XOR at `off` (no full-file read/rewrite for 284 MB cases).
+void xor_byte_at(const std::filesystem::path& p, uint64_t off, uint8_t mask) {
+    std::fstream f(p, std::ios::binary | std::ios::in | std::ios::out);
+    if (!f) throw std::runtime_error("xor_byte_at: cannot open " + p.string());
+    f.seekp(static_cast<std::streamoff>(off));
+    uint8_t b = 0u;
+    f.read(reinterpret_cast<char*>(&b), 1);
+    b ^= mask;
+    f.seekp(static_cast<std::streamoff>(off));
+    f.write(reinterpret_cast<const char*>(&b), 1);
+    if (!f) throw std::runtime_error("xor_byte_at: write failed " + p.string());
+}
+
+// Scaled synthetic image with ALL three tiers populated and a non-identity
+// bijective inv_perm (first `pin` tokens pinned at the front of Tier-6).
+l654::Tiered654LmHeadHostImage make_scaled_image(uint32_t vocab, uint32_t rows_per_wg,
+                                                 uint32_t g6, uint32_t g5, uint32_t pin,
+                                                 std::mt19937& rng) {
+    auto img = l654::Tiered654LmHeadHostImage::allocate(
+        l654::Tiered654Header::from_geometry(vocab, l654::kHiddenDim, g6, g5, pin, rows_per_wg));
+    std::uniform_int_distribution<uint32_t> w32(0u, 0xFFFFFFFFu);
+    std::uniform_real_distribution<float> rsc(0.005f, 0.25f);
+    std::generate(img.w6_buf.begin(), img.w6_buf.end(), [&] { return w32(rng); });
+    std::generate(img.w5_buf.begin(), img.w5_buf.end(), [&] { return w32(rng); });
+    std::generate(img.w4_buf.begin(), img.w4_buf.end(), [&] { return w32(rng); });
+    std::generate(img.row_sc.begin(), img.row_sc.end(), [&] { return rsc(rng); });
+    std::vector<float> importance(vocab);
+    std::uniform_real_distribution<float> imp(0.0f, 1.0f);
+    for (float& v : importance) v = imp(rng);
+    img.inv_perm = l654::build_vocab_tier_permutation(importance, g6, g5, pin, rows_per_wg).inv_perm;
+    return img;
 }
 
 // Direct copy of the kernel's exact bit-extraction logic from
@@ -520,6 +585,484 @@ void test_symmetric_code_pack_roundtrip() {
     std::printf("[PASS] test_symmetric_code_pack_roundtrip (6/5/4b exact code recovery)\n");
 }
 
+// ----------------------------------------------------------------------------
+// Test 7: NEFON_LM_HEAD_TIERED_654 Env Gate (default OFF, MEGASLOT_* precedence)
+// ----------------------------------------------------------------------------
+void test_env_gate_default_off() {
+    hf::env::unset(l654::kEnvTiered654);
+    CHECK(!l654::parse_lm_head_tiered_654_env());  // unset -> OFF (pure opt-in)
+
+    for (const char* v : {"", "0", "false", "FALSE", "off", "no", "garbage", "2", "-1", "01", "enabled"}) {
+        hf::env::set(l654::kEnvTiered654, v);
+        CHECK(!l654::parse_lm_head_tiered_654_env());
+    }
+    for (const char* v : {"1", "true", "TRUE", "Yes", "on", " true "}) {
+        hf::env::set(l654::kEnvTiered654, v);
+        CHECK(l654::parse_lm_head_tiered_654_env());
+    }
+    CHECK(!l654::parse_lm_head_tiered_654_flag(nullptr));
+    CHECK(!l654::parse_lm_head_tiered_654_flag("00000000000000000000000000000001"));  // over-long -> OFF
+
+    // MEGASLOT_LM_HEAD_TIERED_654 wins over NEFON_LM_HEAD_TIERED_654 (both directions)
+    hf::env::set(l654::kEnvTiered654, "1");
+#if defined(_WIN32)
+    _putenv_s("MEGASLOT_LM_HEAD_TIERED_654", "0");
+#else
+    setenv("MEGASLOT_LM_HEAD_TIERED_654", "0", 1);
+#endif
+    CHECK(!l654::parse_lm_head_tiered_654_env());
+#if defined(_WIN32)
+    _putenv_s("MEGASLOT_LM_HEAD_TIERED_654", "1");
+    _putenv_s("NEFON_LM_HEAD_TIERED_654", "0");
+#else
+    setenv("MEGASLOT_LM_HEAD_TIERED_654", "1", 1);
+    setenv("NEFON_LM_HEAD_TIERED_654", "0", 1);
+#endif
+    CHECK(l654::parse_lm_head_tiered_654_env());
+    hf::env::unset(l654::kEnvTiered654);
+    CHECK(!l654::parse_lm_head_tiered_654_env());  // both spellings cleared
+
+    std::printf("[PASS] test_env_gate_default_off (NEFON_LM_HEAD_TIERED_654 unset/invalid -> OFF, MEGASLOT_* wins)\n");
+}
+
+// ----------------------------------------------------------------------------
+// Test 8: M654 Container Save -> Load Round-Trip (scaled, all 3 tiers) +
+//         Fail-Closed Corruption Matrix
+// ----------------------------------------------------------------------------
+void test_m654_file_roundtrip_and_corruption() {
+    namespace fs = std::filesystem;
+
+    // Known-answer + streaming-vs-one-shot checks for both checksums.
+    CHECK(l654::crc32_ieee("123456789", 9u) == 0xCBF43926u);
+    CHECK(l654::fnv1a64_append(l654::kFnv1a64OffsetBasis, "", 0u) == 0xcbf29ce484222325ull);
+    CHECK(l654::fnv1a64_append(l654::kFnv1a64OffsetBasis, "a", 1u) == 0xaf63dc4c8601ec8cull);
+    {
+        std::mt19937 rng(7u);
+        std::vector<uint8_t> buf(100000u);
+        for (uint8_t& b : buf) b = static_cast<uint8_t>(rng() & 0xFFu);
+        const uint32_t one_shot = l654::crc32_ieee(buf.data(), buf.size());
+        uint32_t crc = 0xFFFFFFFFu;
+        crc = l654::crc32_append(crc, buf.data(), 12345u);
+        crc = l654::crc32_append(crc, buf.data() + 12345u, buf.size() - 12345u);
+        CHECK(~crc == one_shot);
+        const uint64_t f_one = l654::fnv1a64_append(l654::kFnv1a64OffsetBasis, buf.data(), buf.size());
+        uint64_t fv = l654::fnv1a64_append(l654::kFnv1a64OffsetBasis, buf.data(), 12345u);
+        fv = l654::fnv1a64_append(fv, buf.data() + 12345u, buf.size() - 12345u);
+        CHECK(fv == f_one);
+    }
+
+    // Scaled image: V=1,536 (12 WGs x 128), g6=3 (384 rows), g5=8 (640 rows), 512 Tier-4 rows.
+    std::mt19937 rng(20261226u);
+    auto img = make_scaled_image(1536u, 128u, 3u, 8u, 7u, rng);
+    CHECK(img.header.is_valid());
+    CHECK(img.validate_buffers());
+    const uint64_t w6 = 384ull * 12u * 48u * 4u;    // 884,736
+    const uint64_t w5 = 640ull * 12u * 40u * 4u;    // 1,228,800
+    const uint64_t w4 = 512ull * 12u * 32u * 4u;    // 786,432
+    CHECK(img.header.w6_bytes == w6 && img.header.w5_bytes == w5 && img.header.w4_bytes == w4);
+    CHECK(img.weights_bytes() == w6 + w5 + w4);
+    CHECK(img.total_vram_bytes() == w6 + w5 + w4 + 1536u * 4u + 1536u * 4u);
+    const uint64_t uniform6 = 1536ull * 3072ull * 6u / 8u;  // 3,538,944 B at 6 bpw
+    CHECK(std::fabs(img.savings_vs_6bpw_mib() -
+                    static_cast<double>(uniform6 - (w6 + w5 + w4) - 1536u * 4u) / 1048576.0) < 1e-12);  // 632,832 B
+    CHECK(std::fabs(img.savings_vs_6bpw_incl_sc_mib() -
+                    static_cast<double>(uniform6 - (w6 + w5 + w4) - 2u * 1536u * 4u) / 1048576.0) < 1e-12);
+    // inv_perm is a non-identity bijection with the 7 pinned tokens at rows 0..6
+    {
+        std::vector<uint8_t> seen(1536u, 0u);
+        uint32_t fixed = 0u;
+        for (uint32_t i = 0u; i < 1536u; ++i) {
+            seen[img.inv_perm[i]] = 1u;
+            if (img.inv_perm[i] == i) ++fixed;
+        }
+        CHECK(std::accumulate(seen.begin(), seen.end(), 0u) == 1536u);
+        CHECK(fixed < 1536u / 2u);
+        for (uint32_t t = 0u; t < 7u; ++t) CHECK(img.inv_perm[t] == t);
+    }
+
+    const fs::path dir = fs::temp_directory_path() / "nefon_m654_cpu_test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    const fs::path good = dir / "scaled.m654";
+
+    // ---- Save -> load round-trip (byte-exact) ----
+    l654::save_m654_file(good, img);
+    CHECK(fs::file_size(good) == l654::kM654HeaderSize + img.total_vram_bytes());
+    const auto back = l654::load_m654_file(good);
+    CHECK(back.header.is_valid());
+    CHECK(back.header.magic == l654::kFormatMagic && back.header.version == l654::kFormatVersion);
+    CHECK(back.header.vocab_size == 1536u && back.header.hidden_dim == 3072u && back.header.rows_per_wg == 128u);
+    CHECK(back.header.weights_per_ring == 256u && back.header.rings_per_row == 12u);
+    CHECK(back.header.g6_end_wg == 3u && back.header.g5_end_wg == 8u && back.header.pin_special_count == 7u);
+    CHECK(back.header.mul1_const == img.header.mul1_const && back.header.flags == img.header.flags);
+    CHECK(back.header.w6_bytes == img.header.w6_bytes && back.header.w5_bytes == img.header.w5_bytes &&
+          back.header.w4_bytes == img.header.w4_bytes && back.header.row_sc_bytes == img.header.row_sc_bytes &&
+          back.header.inv_perm_bytes == img.header.inv_perm_bytes);
+    CHECK(back.w6_buf.size() == img.w6_buf.size() && back.w5_buf.size() == img.w5_buf.size() &&
+          back.w4_buf.size() == img.w4_buf.size() && back.row_sc.size() == img.row_sc.size() &&
+          back.inv_perm.size() == img.inv_perm.size());
+    CHECK(std::memcmp(back.w6_buf.data(), img.w6_buf.data(), static_cast<size_t>(w6)) == 0);
+    CHECK(std::memcmp(back.w5_buf.data(), img.w5_buf.data(), static_cast<size_t>(w5)) == 0);
+    CHECK(std::memcmp(back.w4_buf.data(), img.w4_buf.data(), static_cast<size_t>(w4)) == 0);
+    CHECK(std::memcmp(back.row_sc.data(), img.row_sc.data(), 1536u * 4u) == 0);
+    CHECK(std::memcmp(back.inv_perm.data(), img.inv_perm.data(), 1536u * 4u) == 0);
+    CHECK(back.total_vram_bytes() == img.total_vram_bytes());
+
+    // Raw header decode path + zero padding [104, 128)
+    const std::vector<uint8_t> raw = read_bytes(good);
+    CHECK(raw.size() == l654::kM654HeaderSize + img.total_vram_bytes());
+    l654::M654HeaderBytes hb{};
+    std::copy(raw.begin(), raw.begin() + static_cast<ptrdiff_t>(l654::kM654HeaderSize), hb.begin());
+    const auto meta = l654::decode_m654_header(hb);
+    CHECK(meta.header.is_valid() && meta.payload_bytes() == img.total_vram_bytes());
+    CHECK(meta.header_crc32 == l654::crc32_ieee(raw.data(), l654::kM654HeaderCrcOffset));
+    CHECK(std::all_of(raw.begin() + 104, raw.begin() + 128, [](uint8_t b) { return b == 0u; }));
+
+    // ---- Corruption matrix: every case must fail closed ----
+    auto expect_reject = [&](const char* name, std::vector<uint8_t> bytes) {
+        const fs::path q = dir / (std::string(name) + ".m654");
+        write_bytes(q, bytes);
+        CHECK(throws_runtime_error([&] { l654::load_m654_file(q); }));
+        fs::remove(q);
+    };
+    auto mutated = [&](size_t off, uint8_t mask) {
+        std::vector<uint8_t> v = raw;
+        v[off] ^= mask;
+        return v;
+    };
+    expect_reject("bad_magic", mutated(0u, 0xFFu));
+    expect_reject("bad_magic_2", mutated(1u, 0x10u));
+    expect_reject("bad_version", mutated(4u, 0x7Fu));
+    expect_reject("header_geom_tamper_no_crc_fix", mutated(28u, 0x01u));  // g6_end_wg
+    expect_reject("header_crc_tamper", mutated(88u, 0x01u));
+    expect_reject("payload_crc_field_tamper", mutated(92u, 0x01u));
+    expect_reject("payload_fnv_field_tamper", mutated(96u, 0x01u));
+    expect_reject("payload_bit_w6", mutated(l654::kM654HeaderSize + 12345u, 0x01u));
+    expect_reject("payload_bit_rowsc", mutated(l654::kM654HeaderSize + static_cast<size_t>(w6 + w5 + w4 + 4u), 0x01u));
+    expect_reject("payload_bit_invperm_tail", mutated(raw.size() - 1u, 0x80u));
+    {
+        std::vector<uint8_t> v = raw;
+        v.resize(64u);
+        expect_reject("truncated_header", v);
+    }
+    {
+        std::vector<uint8_t> v = raw;
+        v.resize(l654::kM654HeaderSize + 100u);
+        expect_reject("truncated_payload", v);
+    }
+    {
+        std::vector<uint8_t> v = raw;
+        v.resize(v.size() - 1u);
+        expect_reject("truncated_last_byte", v);
+    }
+    {
+        std::vector<uint8_t> v = raw;
+        v.push_back(0u);
+        expect_reject("trailing_byte", v);
+    }
+    {
+        std::vector<uint8_t> v = raw;
+        v.resize(0u);
+        expect_reject("empty_file", v);
+    }
+    // Crafted header with a VALID CRC but inconsistent geometry (w6_bytes+4):
+    // proves the geometry checks are enforced independently of the checksums.
+    {
+        auto bad = img.header;
+        bad.w6_bytes += 4u;
+        const l654::M654HeaderBytes bad_hb = l654::encode_m654_header(bad, 0u, 0u);
+        CHECK(throws_runtime_error([&] { l654::decode_m654_header(bad_hb); }));
+        std::vector<uint8_t> v = raw;
+        std::copy(bad_hb.begin(), bad_hb.end(), v.begin());
+        expect_reject("valid_crc_bad_geometry", v);
+        bad = img.header;
+        bad.g5_end_wg = 2u;  // g5 < g6
+        CHECK(throws_runtime_error([&] { l654::decode_m654_header(l654::encode_m654_header(bad, 0u, 0u)); }));
+        bad = img.header;
+        bad.pin_special_count = 385u;  // exceeds Tier-6 rows (384)
+        CHECK(throws_runtime_error([&] { l654::decode_m654_header(l654::encode_m654_header(bad, 0u, 0u)); }));
+    }
+    CHECK(throws_runtime_error([&] { l654::load_m654_file(dir / "does_not_exist.m654"); }));
+    CHECK(throws_runtime_error([&] { l654::save_m654_file(dir / "", img); }));  // open failure
+
+    // Slab/header size disagreement is rejected before any I/O or evaluation.
+    {
+        auto bad = l654::Tiered654LmHeadHostImage::allocate(img.header);
+        std::vector<uint16_t> h(l654::kHiddenDim, 0u);
+        std::vector<float> out(1536u, 0.0f);
+        bad.w5_buf.pop_back();
+        CHECK(!bad.validate_buffers());
+        CHECK(throws_invalid_arg([&] { l654::save_m654_file(good, bad); }));
+        CHECK(!l654::eval_logits_cpu(bad, h.data(), out.data()));
+        bad = l654::Tiered654LmHeadHostImage::allocate(img.header);
+        bad.row_sc.push_back(1.0f);
+        CHECK(!bad.validate_buffers());
+        auto bad_hdr = img.header;
+        bad_hdr.magic = 0u;
+        CHECK(throws_invalid_arg([&] { l654::Tiered654LmHeadHostImage::allocate(bad_hdr); }));
+    }
+
+    fs::remove_all(dir, ec);
+    CHECK(!fs::exists(dir));
+    std::printf(
+        "[PASS] test_m654_file_roundtrip_and_corruption "
+        "(V=1536 scaled, %llu B payload byte-exact, 18 fail-closed cases)\n",
+        static_cast<unsigned long long>(img.total_vram_bytes()));
+}
+
+// ----------------------------------------------------------------------------
+// Test 9: Full-Tier Core-v6 Host Image: Exact Byte Accounting (-53.44 MiB) +
+//         Full-Size M654 Round-Trip
+// ----------------------------------------------------------------------------
+void test_full_tier_host_image_and_roundtrip() {
+    namespace fs = std::filesystem;
+    const auto img = l654::Tiered654LmHeadHostImage::allocate(l654::Tiered654Header::from_geometry());
+    CHECK(img.header.is_valid());
+    CHECK(img.validate_buffers());
+    CHECK(img.header.vocab_size == 147456u && img.header.g6_end_wg == 230u && img.header.g5_end_wg == 922u);
+    CHECK(img.w6_buf.size() * 4u == 67829760ull);      // 64.6875 MiB
+    CHECK(img.w5_buf.size() * 4u == 170065920ull);     // 162.1875 MiB
+    CHECK(img.w4_buf.size() * 4u == 45219840ull);      // 43.1250 MiB
+    CHECK(img.row_sc.size() == 147456u && img.inv_perm.size() == 147456u);
+    CHECK(img.weights_bytes() == 283115520ull);        // 270.0000 MiB
+    CHECK(img.total_vram_bytes() == 284295168ull);     // 271.1250 MiB resident
+    CHECK(std::fabs(img.savings_vs_6bpw_mib() - 53.4375) < 1e-12);          // -53.44 MiB
+    CHECK(std::fabs(img.savings_vs_6bpw_incl_sc_mib() - 52.875) < 1e-12);
+    const auto fp = l654::compute_footprint();
+    CHECK(img.total_vram_bytes() == fp.total_with_perm_and_sc_bytes);
+    CHECK(std::fabs(img.savings_vs_6bpw_mib() - fp.net_savings_vs_6bpw_mib) < 1e-12);
+
+    // Full-size container round-trip: exact file size + checksums over 284 MB.
+    // Weight slabs stay zero (header/size/CRC path is what matters at this size).
+    std::mt19937 rng(0x654u);
+    std::uniform_real_distribution<float> rsc(0.01f, 0.1f);
+    std::vector<float> importance(147456u);
+    for (float& v : importance) v = static_cast<float>(rng() >> 8) * (1.0f / 16777216.0f);
+    auto full = l654::Tiered654LmHeadHostImage::allocate(img.header);
+    std::generate(full.row_sc.begin(), full.row_sc.end(), [&] { return rsc(rng); });
+    full.inv_perm = l654::build_vocab_tier_permutation(importance, 230u, 922u, 1000u).inv_perm;
+
+    const fs::path dir = fs::temp_directory_path() / "nefon_m654_cpu_test_full";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    const fs::path p = dir / "full_core_v6.m654";
+    l654::save_m654_file(p, full);
+    CHECK(fs::file_size(p) == l654::kM654HeaderSize + 284295168ull);
+    const auto back = l654::load_m654_file(p);
+    CHECK(back.header.is_valid() && back.validate_buffers());
+    CHECK(back.total_vram_bytes() == 284295168ull);
+    CHECK(std::memcmp(back.row_sc.data(), full.row_sc.data(), 589824u) == 0);
+    CHECK(std::memcmp(back.inv_perm.data(), full.inv_perm.data(), 589824u) == 0);
+    CHECK(back.inv_perm[999] == 999u && back.inv_perm[29440u] != 29440u);
+    // Any single-bit flip anywhere in the 284 MB payload is caught (in-place mutation).
+    {
+        const fs::path q = dir / "full_flipped.m654";
+        fs::copy_file(p, q, fs::copy_options::overwrite_existing);
+        xor_byte_at(q, fs::file_size(q) - 1u, 0x01u);  // last byte of inv_perm
+        CHECK(throws_runtime_error([&] { l654::load_m654_file(q); }));
+        fs::copy_file(p, q, fs::copy_options::overwrite_existing);
+        xor_byte_at(q, static_cast<uint64_t>(l654::kM654HeaderSize) + 67829760ull / 2u, 0x80u);  // mid Tier-6
+        CHECK(throws_runtime_error([&] { l654::load_m654_file(q); }));
+        fs::copy_file(p, q, fs::copy_options::overwrite_existing);
+        xor_byte_at(q, static_cast<uint64_t>(l654::kM654HeaderSize) + 283115520ull + 100u, 0x01u);  // row_sc
+        CHECK(throws_runtime_error([&] { l654::load_m654_file(q); }));
+    }
+    fs::remove_all(dir, ec);
+    CHECK(!fs::exists(dir));
+    std::printf(
+        "[PASS] test_full_tier_host_image_and_roundtrip "
+        "(resident=%llu B, -%.4f MiB / -%.3f MiB incl. row_sc, 284 MB file round-trip + 2 flips caught)\n",
+        static_cast<unsigned long long>(img.total_vram_bytes()),
+        img.savings_vs_6bpw_mib(), img.savings_vs_6bpw_incl_sc_mib());
+}
+
+// ----------------------------------------------------------------------------
+// Test 10: eval_logits_cpu Scatter (non-identity inv_perm) vs FP64 +
+//          Move-only Runtime CPU Stub & Fallback Dispatch
+// ----------------------------------------------------------------------------
+void test_runtime_cpu_fallback_and_eval_logits_cpu() {
+    using RT = l654::Tiered654LmHeadRuntime;
+    static_assert(!std::is_copy_constructible_v<RT> && !std::is_copy_assignable_v<RT>, "runtime is move-only");
+    static_assert(std::is_nothrow_move_constructible_v<RT> && std::is_nothrow_move_assignable_v<RT>);
+    static_assert(std::is_nothrow_destructible_v<RT>);
+
+    std::mt19937 rng(0x654u);
+    auto img = make_scaled_image(1536u, 128u, 3u, 8u, 7u, rng);
+    const uint32_t V = img.header.vocab_size;
+    const uint32_t rpw = img.header.rows_per_wg;
+    const uint32_t rings = img.header.rings_per_row;
+    const uint32_t t6_rows = img.header.g6_end_wg * rpw;
+    const uint32_t t5_rows = (img.header.g5_end_wg - img.header.g6_end_wg) * rpw;
+    CHECK(t6_rows == 384u && t5_rows == 640u && V - t6_rows - t5_rows == 512u);
+
+    std::normal_distribution<float> h_dist(0.0f, 0.2f);
+    std::vector<uint16_t> h_f16(l654::kHiddenDim);
+    for (uint16_t& hb : h_f16) hb = l654::f32_to_f16_bits(h_dist(rng));
+
+    // ---- eval_logits_cpu: NaN sentinel pre-fill proves full scatter coverage ----
+    std::vector<float> logits(V, std::numeric_limits<float>::quiet_NaN());
+    CHECK(l654::eval_logits_cpu(img, h_f16.data(), logits.data()));
+    int sentinel_hits = 0;
+    float max_abs = 0.0f;
+    for (float v : logits) {
+        if (std::isnan(v)) ++sentinel_hits;
+        max_abs = std::max(max_abs, std::fabs(v));
+    }
+    CHECK(sentinel_hits == 0);          // every original vocab id written
+    CHECK(max_abs > 1e-3f);             // non-trivial outputs
+    {
+        std::vector<uint8_t> seen(V, 0u);
+        for (uint32_t srow = 0u; srow < V; ++srow) seen[img.inv_perm[srow]] = 1u;
+        CHECK(std::accumulate(seen.begin(), seen.end(), 0u) == V);  // written exactly once each
+    }
+
+    // ---- FP64 reference with independent tier / slab indexing ----
+    std::vector<double> ref(V, 0.0);
+    for (uint32_t srow = 0u; srow < V; ++srow) {
+        double acc = 0.0;
+        if (srow < t6_rows) {
+            acc = l654::dequant_dot_row_fp64(img.w6_buf.data() + static_cast<size_t>(srow) * rings * 48u,
+                                             img.row_sc[srow], h_f16.data(), l654::Tier::Tier6, rings);
+        } else if (srow < t6_rows + t5_rows) {
+            acc = l654::dequant_dot_row_fp64(img.w5_buf.data() + static_cast<size_t>(srow - t6_rows) * rings * 40u,
+                                             img.row_sc[srow], h_f16.data(), l654::Tier::Tier5, rings);
+        } else {
+            acc = l654::dequant_dot_row_fp64(img.w4_buf.data() + static_cast<size_t>(srow - t6_rows - t5_rows) * rings * 32u,
+                                             img.row_sc[srow], h_f16.data(), l654::Tier::Tier4, rings);
+        }
+        ref[img.inv_perm[srow]] = acc;
+    }
+    double sq_err = 0.0, sq_ref = 0.0;
+    for (uint32_t i = 0u; i < V; ++i) {
+        const double d = static_cast<double>(logits[i]) - ref[i];
+        sq_err += d * d;
+        sq_ref += ref[i] * ref[i];
+    }
+    const double rel_l2 = std::sqrt(sq_err / std::max(sq_ref, 1e-30));
+    CHECK(rel_l2 < 1e-6);
+
+    // ---- Tier/slab indexing proof: row_sc = 0 on Tiers 6 and 4 makes exactly
+    // those rows +-0.0f (acc * 0.0f) while every Tier-5 row stays bit-identical ----
+    {
+        auto img2 = img;
+        std::fill(img2.row_sc.begin(), img2.row_sc.begin() + t6_rows, 0.0f);
+        std::fill(img2.row_sc.begin() + t6_rows + t5_rows, img2.row_sc.end(), 0.0f);
+        std::vector<float> lg(V, std::numeric_limits<float>::quiet_NaN());
+        CHECK(l654::eval_logits_cpu(img2, h_f16.data(), lg.data()));
+        int tier5_checked = 0;
+        for (uint32_t srow = 0u; srow < V; ++srow) {
+            const uint32_t orig = img2.inv_perm[srow];
+            if (srow < t6_rows || srow >= t6_rows + t5_rows) {
+                CHECK(lg[orig] == 0.0f);
+            } else {
+                CHECK(std::bit_cast<uint32_t>(lg[orig]) == std::bit_cast<uint32_t>(logits[orig]));
+                ++tier5_checked;
+            }
+        }
+        CHECK(tier5_checked == static_cast<int>(t5_rows));
+        // Single-row row_sc = 0 affects exactly that original vocab id
+        auto img3 = img;
+        img3.row_sc[5u] = 0.0f;
+        std::vector<float> lg3(V, 0.0f);
+        CHECK(l654::eval_logits_cpu(img3, h_f16.data(), lg3.data()));
+        CHECK(lg3[img3.inv_perm[5u]] == 0.0f);
+        int changed = 0;
+        for (uint32_t i = 0u; i < V; ++i) {
+            if (std::bit_cast<uint32_t>(lg3[i]) != std::bit_cast<uint32_t>(logits[i])) ++changed;
+        }
+        CHECK(changed == 1);
+    }
+
+    // ---- Runtime: CPU-only stub (0% GPU), move-only lifecycle ----
+    RT rt;
+    CHECK(!rt.loaded());
+    CHECK(rt.device_bytes() == 0u);
+    CHECK(rt.device_logits() == nullptr && rt.device_hidden() == nullptr);
+    rt.release();
+    rt.release();  // idempotent
+    CHECK(!rt.eval_logits_gpu(h_f16.data()));  // no resident image -> false, no deref
+    float dummy = 123.0f;
+    CHECK(!rt.copy_logits_to_host(&dummy));
+    CHECK(dummy == 123.0f);
+    CHECK(!rt.copy_hidden_to_device(h_f16.data()));
+#if !NEFON_V7_RDNA3_HAS_HIP
+    CHECK(!rt.upload(img));  // CPU-only build: never uploads, allocates nothing
+    CHECK(!rt.loaded() && rt.device_bytes() == 0u);
+    {
+        const auto full = l654::Tiered654LmHeadHostImage::allocate(l654::Tiered654Header::from_geometry());
+        CHECK(!rt.upload(full));
+        CHECK(!rt.loaded() && rt.device_bytes() == 0u);
+    }
+#endif
+    {
+        RT a;
+        RT b(std::move(a));
+        RT c;
+        c = std::move(b);
+        CHECK(!a.loaded() && !b.loaded() && !c.loaded());
+        CHECK(a.device_bytes() == 0u && b.device_bytes() == 0u && c.device_bytes() == 0u);
+    }  // ASan: no double free
+
+    // ---- v7 params validation used by the GPU dispatch path ----
+    v7::LmHeadTiered654Params p{};
+    CHECK(!v7::validate_lm_head_tiered_654_params(p));
+    CHECK(!v7::launch_lm_head_tiered_654_1dispatch(p));  // null params rejected (stub or real)
+    p.h_in_f16 = h_f16.data();
+    p.w6_buf = img.w6_buf.data();
+    p.w5_buf = img.w5_buf.data();
+    p.w4_buf = img.w4_buf.data();
+    p.row_sc = img.row_sc.data();
+    p.inv_perm = img.inv_perm.data();
+    p.logits = logits.data();
+    p.g6_end_wg = img.header.g6_end_wg;
+    p.g5_end_wg = img.header.g5_end_wg;
+    CHECK(v7::validate_lm_head_tiered_654_params(p));
+    {
+        auto q = p;
+        q.w5_buf = nullptr;
+        CHECK(!v7::validate_lm_head_tiered_654_params(q));  // Tier-5 rows exist -> slab required
+        q = p;
+        q.g5_end_wg = 2u;
+        CHECK(!v7::validate_lm_head_tiered_654_params(q));  // g5 < g6
+        q = p;
+        q.g5_end_wg = v7::kLmHeadTotalWgs + 1u;
+        CHECK(!v7::validate_lm_head_tiered_654_params(q));  // beyond 1,152 WGs
+        q = p;
+        q.inv_perm = nullptr;
+        CHECK(!v7::validate_lm_head_tiered_654_params(q));
+    }
+
+    // ---- Fallback dispatch: no resident device image -> CPU path, bit-identical ----
+    std::vector<float> lg2(V, 0.0f);
+    bool used_gpu = true;
+    CHECK(l654::eval_logits_auto(rt, img, h_f16.data(), lg2.data(), &used_gpu));
+    CHECK(!used_gpu);
+    CHECK(std::memcmp(lg2.data(), logits.data(), V * sizeof(float)) == 0);
+    CHECK(l654::eval_logits_auto(rt, img, h_f16.data(), lg2.data()));  // used_gpu optional
+    CHECK(std::memcmp(lg2.data(), logits.data(), V * sizeof(float)) == 0);
+    {
+        auto bad = img;
+        bad.w5_buf.pop_back();
+        bool ug = true;
+        std::vector<float> lg3(V, 7.0f);
+        CHECK(!l654::eval_logits_auto(rt, bad, h_f16.data(), lg3.data(), &ug));  // fails closed
+        CHECK(!ug);
+        CHECK(lg3[0] == 7.0f);  // untouched output
+    }
+    CHECK(!l654::eval_logits_cpu(img, nullptr, logits.data()));
+    CHECK(!l654::eval_logits_cpu(img, h_f16.data(), nullptr));
+    CHECK(!l654::eval_logits_auto(rt, img, nullptr, logits.data()));
+    CHECK(!l654::eval_logits_auto(rt, img, h_f16.data(), nullptr));
+
+    std::printf(
+        "[PASS] test_runtime_cpu_fallback_and_eval_logits_cpu "
+        "(V=%u non-identity inv_perm, sentinel_hits=%d, rel_l2=%.3e < 1e-6, CPU fallback used_gpu=%d)\n",
+        V, sentinel_hits, rel_l2, static_cast<int>(used_gpu));
+}
+
+
 }  // namespace
 
 int main() {
@@ -529,6 +1072,10 @@ int main() {
     test_dequant_dot_vs_fp64();
     test_mul1_quantizer_monotonicity();
     test_symmetric_code_pack_roundtrip();
+    test_env_gate_default_off();
+    test_m654_file_roundtrip_and_corruption();
+    test_full_tier_host_image_and_roundtrip();
+    test_runtime_cpu_fallback_and_eval_logits_cpu();
 
     std::printf("SUMMARY: %d checks, %d failures\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;

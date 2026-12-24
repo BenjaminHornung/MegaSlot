@@ -23,6 +23,16 @@
 //   - rollback_to(new_seq_len) & tombstone_range(lo, hi) atomically advance
 //     epoch, invalidate Hot-KV LRU slots, clear stale SID-Cache state, and
 //     prune SuccessorInjectionTracker peaks >= new_seq_len (or in [lo, hi)).
+//   - rollback_to() rebuilds the opt-in causal prefill bucket index from the
+//     surviving pool rows; tombstoned tokens are filtered at query time.
+//
+// Paket #7 (W8-2) upgrades:
+//   - plan_decode_wave: opt-in certified Top-K pruning (cert_prune_topk > 0) using
+//     SpectralBand4Layout {3,9,28,88} residuals + the feasible-16-pattern joint
+//     signed-ReLU bound (0 FN, <= naive UB) -> pruned rows are never staged.
+//   - prefill_screen_causal_topk: opt-in CausalContentBucketScreener (M_c = sqrt(L))
+//     sub-quadratic causal Top-K with 0 future leakage / 0 FN.
+//   - layer_adaptive_budget_report: P1.8 asymmetric 8-layer rows (mean 169.00 B/tok/L).
 // ============================================================================
 
 #include "nemochonk_eden_kv.hpp"
@@ -55,6 +65,24 @@ inline constexpr double kDefaultMaxDdr5GiB         = 16.0;
 inline constexpr double kDefaultMaxPinnedMiB       = 64.0;
 inline constexpr size_t kDefaultMaxPoolTotalBytes  = 16ULL * kLazyKvGiB;
 
+// ----------------------------------------------------------------------------
+// Paket #7 P1.8: Layer-Adaptive EDEN Row Budget (asymmetric 8-layer allocation)
+// ----------------------------------------------------------------------------
+// L0-L3, L5-L6: 172 B | L4: 156 B | L7: 164 B  ->  mean 1352/8 = 169.00 B/tok/L
+//   8,388,608 tok x 8 L x 169 B = 11,348,871,168 B = 10.5625 GiB (vs 12.25 GiB @ 196 B, -13.8%)
+inline constexpr std::array<uint16_t, 8> kLayerAdaptiveRowBytes = {
+    172u, 172u, 172u, 172u, 156u, 172u, 172u, 164u};
+inline constexpr size_t kLayerAdaptiveNumLayers = kLayerAdaptiveRowBytes.size();
+
+inline constexpr double layer_adaptive_mean_row_bytes(size_t num_layers) noexcept {
+    double sum = 0.0;
+    for (size_t l = 0; l < num_layers; ++l) {
+        sum += static_cast<double>(kLayerAdaptiveRowBytes[l % kLayerAdaptiveNumLayers]);
+    }
+    return (num_layers == 0ULL) ? 0.0 : sum / static_cast<double>(num_layers);
+}
+static_assert(layer_adaptive_mean_row_bytes(8) == 169.0, "Paket #7 P1.8 mean must be 169.00 B/tok/L");
+
 struct EightMRuntimeConfig {
     int      num_dsa_layers        = kLazyKvDefaultTrunkDsaLayers; // 8 trunk DSA layers
     size_t   max_seq_tokens        = kLazyKvSeqTier8M;             // 8,388,608 tokens
@@ -76,6 +104,15 @@ struct EightMRuntimeConfig {
     size_t   max_pool_total_bytes  = kDefaultMaxPoolTotalBytes;    // 16 GiB hard cap
     bool     use_thp_hint          = false;                        // Safe in tests & containers
     bool     init_tombstone_bitmap = true;
+    // Paket #7 (W8-2) opt-ins (0/false -> byte-identical legacy behavior).
+    // cert_prune_topk: >0 enables B*=4 + feasible-16-pattern certified Top-K pruning in plan_decode_wave
+    //   (per row: tau_k = K-th largest certified lower bound; S_ub < tau_k => never staged, 0 FN).
+    // causal_prefill_index: per-layer CausalContentBucketScreener (P6) for prefill_screen_causal_topk.
+    //   shortcut: the CPU index keeps float32 keys (512 B + 4 B id per key per layer) in host RAM and is
+    //             not part of the DDR5 KV budget; switch to FP8 key storage before enabling it above ~1M tok.
+    size_t   cert_prune_topk        = 0ULL;
+    bool     causal_prefill_index   = false;
+    size_t   causal_prefill_buckets = 0ULL;   // 0 -> ceil(sqrt(max_seq_tokens)) (M_c = sqrt(L))
 };
 
 struct EightMBudgetReport {
@@ -94,6 +131,31 @@ struct EightMBudgetReport {
     bool   ddr5_safe              = false;
     bool   pinned_safe            = false;
     bool   all_safe               = false;
+};
+
+// Paket #7 P1.8 layer-adaptive DDR5 model (companion to EightMBudgetReport; VRAM/pinned
+// fields mirror budget_report() except Hot-KV, which stages the same shorter rows).
+struct EightMLayerAdaptiveBudgetReport {
+    bool   valid                     = false;
+    size_t max_ctx_tokens            = 0;
+    int    num_dsa_layers            = 0;
+    std::array<uint16_t, kLayerAdaptiveNumLayers> layer_row_bytes = kLayerAdaptiveRowBytes;
+    double mean_row_bytes            = 0.0;                       // 169.00 B/tok/L @ 8 layers
+    double pageable_ddr5_gib         = 0.0;                       // 10.5625 GiB @ 8M x 8 L
+    double baseline_row_bytes        = static_cast<double>(kEdenK4V2RowBytes); // 196 B (cfg.row_bytes)
+    double baseline_ddr5_gib         = 0.0;                       // 12.25 GiB @ 8M x 8 L
+    double ddr5_saved_gib            = 0.0;                       // 1.6875 GiB
+    double ddr5_reduction_pct        = 0.0;                       // 13.78 %
+    double l1_split_orvq_vram_mib    = 0.0;
+    double hot_kv_vram_mib           = 0.0;
+    double sid_cache_vram_mib        = 0.0;
+    double total_vram_extra_mib      = 0.0;
+    double pinned_staging_mib        = 0.0;
+    double tombstone_bitmap_mib      = 0.0;
+    bool   vram_safe                 = false;
+    bool   ddr5_safe                 = false;
+    bool   pinned_safe               = false;
+    bool   all_safe                  = false;
 };
 
 // ----------------------------------------------------------------------------
@@ -117,6 +179,11 @@ struct WavePlanResult {
     size_t   hot_kv_misses             = 0ULL;
     size_t   pcie_bytes_staged         = 0ULL;
     double   hot_kv_hit_rate           = 0.0;
+    // Paket #7 certified Top-K pruning accounting (all zero when cert_prune_topk == 0).
+    size_t   cert_prune_target_k       = 0ULL;
+    size_t   cert_candidates_scored    = 0ULL;
+    size_t   cert_pruned_count         = 0ULL;   // provably outside the row's exact Top-K (0 FN), never staged
+    size_t   cert_ub_le_naive_count    = 0ULL;   // S_ub <= naive per-head UB (must equal cert_candidates_scored)
 
     std::vector<uint32_t>        merged_candidates;   // Deduplicated after inject + filter
     std::vector<uint32_t>        unique_fetch_tokens; // Sorted ascending across M-token wave
@@ -131,6 +198,32 @@ struct WavePlanResult {
 
 class EightMRuntimePipeline {
 public:
+    // Paket #7 certified-pruning band layout: B*=4 {3,9,28,88} (max within-band condition
+    // number 17.52 -> 3.24 on the D=128 power-law spectrum) drives the Split-ORVQ residual
+    // norms used by plan_decode_wave's certified Top-K pruning path.
+    using CertBandLayout = longctx_accel::SplitOrvqCertPruner::SpectralBand4Layout;
+    using CertKeyVec     = longctx_accel::CausalContentBucketScreener::KeyVec;
+    using CertScoredTok  = longctx_accel::CausalContentBucketScreener::ScoredToken;
+    using CertQueryStats = longctx_accel::CausalContentBucketScreener::QueryStats;
+    static_assert(CertBandLayout::is_valid(), "B*=4 {3,9,28,88} band layout must partition 128 dims");
+    static_assert(CertBandLayout::kBandWidths == std::array<size_t, 4>{3, 9, 28, 88});
+    static_assert(eden_kv::kHeadDim == 2ULL * longctx_accel::SplitOrvqCertPruner::kHeadDim,
+                  "EDEN K row (256-d) must fold onto the 128-d DSA indexer key");
+    // 128-d DSA indexer key (4 heads x 128, the key space of the longctx_accel components)
+    // derived from the 256-d EDEN K row by an energy-preserving half-fold:
+    //   k128[d] = (k256[d] + k256[d + 128]) / sqrt(2)
+    // All certified bounds and causal screens are defined on this key, so 0-FN holds exactly
+    // against brute force over the same mapping.
+    // shortcut: indexer key = half-fold of the EDEN K row; replace with the real DSA indexer K
+    //           (128-d) once the kernel-side indexer path is wired (bounds are mapping-agnostic).
+    static void index_key_from_eden(const float* k_eden, CertKeyVec& k_idx) noexcept {
+        constexpr size_t H = longctx_accel::SplitOrvqCertPruner::kHeadDim; // 128
+        constexpr float kInvSqrt2 = 0.70710678118654752440f;
+        for (size_t d = 0ULL; d < H; ++d) {
+            k_idx[d] = (k_eden[d] + k_eden[d + H]) * kInvSqrt2;
+        }
+    }
+
     EightMRuntimePipeline() = default;
 
     EightMRuntimePipeline(const EightMRuntimePipeline&) = delete;
@@ -263,6 +356,20 @@ public:
         }
         scratch_row_buf_.assign(cfg_.row_bytes, 0u);
 
+        scratch_k_idx_.fill(0.0f);
+
+        // 9. Paket #7 P6 opt-in causal content-clustered prefill index (M_c = ceil(sqrt(L)) buckets/layer).
+        screeners_.clear();
+        causal_prefill_buckets_ = 0ULL;
+        if (cfg_.causal_prefill_index) {
+            causal_prefill_buckets_ = (cfg_.causal_prefill_buckets > 0ULL)
+                ? cfg_.causal_prefill_buckets
+                : longctx_accel::CausalContentBucketScreener::recommended_bucket_count(cfg_.max_seq_tokens);
+            screeners_.reserve(L);
+            for (size_t l = 0ULL; l < L; ++l) {
+                screeners_.emplace_back(causal_prefill_buckets_);
+            }
+        }
         epoch_       = 1ULL;
         active_buf_  = 0u;
         initialized_ = true;
@@ -280,6 +387,8 @@ public:
         scratch_row_merged_.clear();
         scratch_wave_lists_.clear();
         scratch_row_buf_.clear();
+        screeners_.clear();
+        causal_prefill_buckets_ = 0ULL;
         epoch_       = 0ULL;
         active_buf_  = 0u;
         initialized_ = false;
@@ -323,6 +432,9 @@ public:
 
         eden_kv::EdenK4V2Slot slot{};
         const size_t l_idx = static_cast<size_t>(layer);
+        // Overwriting an already-present row invalidates this layer's causal prefill index
+        // (stale key under the same token id) -> it is rebuilt from the pool below.
+        const bool had_row = (pool_.row_ptr(layer, static_cast<size_t>(tok_pos)) != nullptr);
         eden_kv::pack_k4(k_fp32, slot, k_signs_[l_idx]);
         eden_kv::pack_v2(v_fp32, slot, v_signs_[l_idx]);
 
@@ -341,6 +453,17 @@ public:
         // Ensure TombstoneBitmap covers [0, tok_pos + 1). Newly grown bits are 0 (live).
         if (static_cast<size_t>(tok_pos) >= tombstones_.num_tokens()) {
             tombstones_.resize(static_cast<size_t>(tok_pos) + 1ULL);
+        }
+        if (!screeners_.empty()) {
+            if (had_row) {
+                rebuild_screener(l_idx);
+            } else {
+                // Index the exact key the indexer will score: the 128-d DSA indexer key
+                // derived from the EDEN K4 dequantized row.
+                eden_kv::unpack_k4(slot, k_signs_[l_idx], scratch_k_eden_.data());
+                index_key_from_eden(scratch_k_eden_.data(), scratch_k_idx_);
+                screeners_[l_idx].insert(tok_pos, scratch_k_idx_);
+            }
         }
         return true;
     }
@@ -376,6 +499,62 @@ public:
         eden_kv::unpack_k4(slot, k_signs_[l_idx], k_out);
         eden_kv::unpack_v2(slot, v_signs_[l_idx], v_out);
         return true;
+    }
+
+    // ------------------------------------------------------------------------
+    // Step 1b (Paket #7 P6): Causal Content-Clustered Prefill Screening (opt-in)
+    // ------------------------------------------------------------------------
+    // Exact causal Top-K over live tokens t <= t_q via the per-layer
+    // CausalContentBucketScreener (M_c = ceil(sqrt(L)) buckets, certified bucket pruning,
+    // sub-quadratic scans). 0 future leakage, 0 FN vs brute force. Tombstoned tokens are
+    // never returned: the query over-fetches by exactly count_dead_in_range([0, t_q]) so a
+    // single bucket query is sufficient, then dead ids are dropped in order.
+    // Returns false if the index is disabled (cfg.causal_prefill_index == false) or args are invalid.
+    bool prefill_screen_causal_topk(
+        int layer,
+        uint32_t t_q,
+        size_t top_k,
+        const longctx_accel::SidCacheWorkingSet::QueryVec& q,
+        const longctx_accel::SidCacheWorkingSet::WeightVec& w,
+        std::vector<CertScoredTok>& out_topk,
+        CertQueryStats* out_stats = nullptr,
+        size_t* out_dead_filtered = nullptr) const {
+        out_topk.clear();
+        if (out_stats) *out_stats = CertQueryStats{};
+        if (out_dead_filtered) *out_dead_filtered = 0ULL;
+        if (!initialized_ || layer < 0 || layer >= cfg_.num_dsa_layers ||
+            static_cast<size_t>(layer) >= screeners_.size()) {
+            return false;
+        }
+
+        const size_t causal_avail = static_cast<size_t>(t_q) + 1ULL;
+        const size_t k = std::min(top_k, causal_avail);
+        if (k == 0ULL) {
+            return true;
+        }
+
+        const size_t prefix = std::min(causal_avail, tombstones_.num_tokens());
+        const size_t dead_in_prefix = tombstones_.count_dead_in_range(0ULL, prefix);
+        const size_t k_fetch = std::min(k + dead_in_prefix, causal_avail);
+
+        screeners_[static_cast<size_t>(layer)].query_topk(t_q, k_fetch, q, w, out_topk, out_stats);
+
+        size_t w_idx = 0ULL;
+        for (size_t i = 0ULL; i < out_topk.size(); ++i) {
+            if (!tombstones_.is_dead(static_cast<size_t>(out_topk[i].token_id))) {
+                out_topk[w_idx++] = out_topk[i];
+            }
+        }
+        if (out_dead_filtered) *out_dead_filtered = out_topk.size() - w_idx;
+        out_topk.resize(std::min(w_idx, k));
+        return true;
+    }
+
+    bool causal_prefill_index_enabled() const noexcept { return !screeners_.empty(); }
+    size_t causal_prefill_bucket_count() const noexcept { return causal_prefill_buckets_; }
+    size_t causal_prefill_index_keys(int layer) const noexcept {
+        if (layer < 0 || static_cast<size_t>(layer) >= screeners_.size()) return 0ULL;
+        return screeners_[static_cast<size_t>(layer)].num_keys();
     }
 
     // ------------------------------------------------------------------------
@@ -490,6 +669,54 @@ public:
                     continue;
                 }
                 filtered_row.push_back(tok);
+            }
+        }
+
+        // 3b. Paket #7 certified Top-K pruning (opt-in, cert_prune_topk > 0):
+        //     k_true := EDEN-dequantized pool row (exactly what the attention kernel scores),
+        //     k_hat  := B*=4 {3,9,28,88} band-wise FP8 sketch proxy,
+        //     S_ub   := min(SpectralBand4Layout per-head UB, feasible-16-pattern joint UB)   (0 FN),
+        //     S_lb   := certified lower bound (ReLU(d_h -/+ delta_h), sign-matched),
+        //     tau_k  := K-th largest S_lb over the row's candidates. Every candidate with
+        //     S_ub < tau_k is provably outside the row's exact Top-K -> never staged (0 DMA).
+        out_wave_plan.cert_prune_target_k = cfg_.cert_prune_topk;
+        if (cfg_.cert_prune_topk > 0ULL) {
+            for (size_t m = 0ULL; m < static_cast<size_t>(wave_m); ++m) {
+                auto& row = scratch_wave_lists_[m];
+                const size_t K = std::min(cfg_.cert_prune_topk, row.size());
+                if (row.size() <= K) {
+                    continue; // fewer than K+1 candidates: nothing can be certified out.
+                }
+                scratch_cert_ub_.clear();
+                scratch_cert_lb_.clear();
+                for (uint32_t tok : row) {
+                    CertBounds cb{}; // fail-closed defaults: UB = +inf (never pruned), LB = -inf.
+                    eden_kv::EdenK4V2Slot slot{};
+                    if (read_eden_slot(layer, tok, slot)) {
+                        eden_kv::unpack_k4(slot, k_signs_[l_idx], scratch_k_eden_.data());
+                        index_key_from_eden(scratch_k_eden_.data(), scratch_k_idx_);
+                        cb = cert_bounds(q_idx, w_idx, scratch_k_idx_);
+                    }
+                    scratch_cert_ub_.push_back(cb.s_ub);
+                    scratch_cert_lb_.push_back(cb.s_lb);
+                    ++out_wave_plan.cert_candidates_scored;
+                    if (cb.s_ub <= cb.s_naive) {
+                        ++out_wave_plan.cert_ub_le_naive_count;
+                    }
+                }
+                std::nth_element(scratch_cert_lb_.begin(),
+                                 scratch_cert_lb_.begin() + static_cast<std::ptrdiff_t>(K - 1ULL),
+                                 scratch_cert_lb_.end(), std::greater<double>());
+                const double tau_k = scratch_cert_lb_[K - 1ULL];
+                size_t w = 0ULL;
+                for (size_t i = 0ULL; i < row.size(); ++i) {
+                    if (longctx_accel::SplitOrvqCertPruner::can_safely_prune(scratch_cert_ub_[i], tau_k)) {
+                        ++out_wave_plan.cert_pruned_count;
+                        continue;
+                    }
+                    row[w++] = row[i];
+                }
+                row.resize(w);
             }
         }
 
@@ -658,6 +885,11 @@ public:
         // 2. Shrink tombstone bitmap to clear dead marks >= new_seq_len.
         tombstones_.resize(static_cast<size_t>(new_seq_len));
 
+        // 2b. Rebuild the causal prefill bucket index per layer from the surviving pool rows:
+        //     stale keys >= new_seq_len would otherwise collide with re-appended token ids.
+        for (size_t l = 0ULL; l < screeners_.size(); ++l) {
+            rebuild_screener(l);
+        }
         // 3. Clear all stale SidCacheWorkingSet layer state.
         sid_cache_ = longctx_accel::SidCacheWorkingSet(
             static_cast<size_t>(cfg_.num_dsa_layers));
@@ -720,7 +952,216 @@ public:
         return r;
     }
 
+    // ------------------------------------------------------------------------
+    // Step 4b (Paket #7 P1.8): Layer-Adaptive 1M -> 8M Workstation Memory Budget Report
+    // ------------------------------------------------------------------------
+    // Same VRAM/pinned/tombstone model as budget_report(), but pageable DDR5 (and the Hot-KV
+    // VRAM row copies) use the asymmetric 8-layer row sizes {172,172,172,172,156,172,172,164} B
+    // (mean 169.00 B/tok/L): 8,388,608 tok x 8 L -> 10.5625 GiB vs 12.25 GiB @ 196 B (-13.8%).
+    // Pure arithmetic over the config; valid on a default-constructed pipeline like budget_report().
+    EightMLayerAdaptiveBudgetReport layer_adaptive_budget_report(uint64_t max_ctx) const noexcept {
+        EightMLayerAdaptiveBudgetReport r{};
+        if (max_ctx == 0ULL || cfg_.num_dsa_layers <= 0 || cfg_.row_bytes == 0ULL) {
+            return r;
+        }
+
+        const double mib = static_cast<double>(kLazyKvMiB);
+        const double gib = static_cast<double>(kLazyKvGiB);
+        const size_t L   = static_cast<size_t>(cfg_.num_dsa_layers);
+
+        double layer_bytes_sum = 0.0;
+        for (size_t l = 0ULL; l < L; ++l) {
+            layer_bytes_sum += static_cast<double>(kLayerAdaptiveRowBytes[l % kLayerAdaptiveNumLayers]);
+        }
+
+        const double l1_mib =
+            longctx_accel::SplitOrvqCertPruner::vram_mib_at_tokens(max_ctx);
+        const double hot_kv_mib =
+            (static_cast<double>(cfg_.hot_slots_per_layer) * layer_bytes_sum) / mib;
+        const double sid_mib =
+            (static_cast<double>(L) * static_cast<double>(
+                 longctx_accel::SidCacheWorkingSet::kTargetWorkingSetBytes)) / mib;
+        const double pinned_mib =
+            (2.0 * static_cast<double>(cfg_.half_buffer_bytes)) / mib;
+        const double tombstone_mib =
+            static_cast<double>(tombstone_journal::TombstoneBitmap::words_for_tokens(
+                                    static_cast<size_t>(max_ctx)) *
+                                sizeof(uint64_t)) / mib;
+        const double ddr5_gib = (layer_bytes_sum * static_cast<double>(max_ctx)) / gib;
+        const double baseline_gib =
+            (static_cast<double>(L) * static_cast<double>(max_ctx) *
+             static_cast<double>(cfg_.row_bytes)) / gib;
+
+        r.valid                  = true;
+        r.max_ctx_tokens         = static_cast<size_t>(max_ctx);
+        r.num_dsa_layers         = cfg_.num_dsa_layers;
+        r.layer_row_bytes        = kLayerAdaptiveRowBytes;
+        r.mean_row_bytes         = layer_bytes_sum / static_cast<double>(L);
+        r.pageable_ddr5_gib      = ddr5_gib;
+        r.baseline_row_bytes     = static_cast<double>(cfg_.row_bytes);
+        r.baseline_ddr5_gib      = baseline_gib;
+        r.ddr5_saved_gib         = baseline_gib - ddr5_gib;
+        r.ddr5_reduction_pct     = (baseline_gib > 0.0)
+                                        ? (100.0 * (baseline_gib - ddr5_gib) / baseline_gib)
+                                        : 0.0;
+        r.l1_split_orvq_vram_mib = l1_mib;
+        r.hot_kv_vram_mib        = hot_kv_mib;
+        r.sid_cache_vram_mib     = sid_mib;
+        r.total_vram_extra_mib   = l1_mib + hot_kv_mib + sid_mib;
+        r.pinned_staging_mib     = pinned_mib;
+        r.tombstone_bitmap_mib   = tombstone_mib;
+        r.vram_safe              = (r.total_vram_extra_mib <= cfg_.max_vram_extra_mib);
+        r.ddr5_safe              = (r.pageable_ddr5_gib <= cfg_.max_ddr5_gib);
+        r.pinned_safe            = (r.pinned_staging_mib <= cfg_.max_pinned_mib);
+        r.all_safe               = r.vram_safe && r.ddr5_safe && r.pinned_safe;
+        return r;
+    }
+
 private:
+    // ---- Paket #7 certified Top-K pruning helpers -------------------------------
+    static float ceil_f32(double exact) noexcept {
+        float v = static_cast<float>(exact);
+        if (static_cast<double>(v) < exact) {
+            v = std::nextafter(v, std::numeric_limits<float>::infinity());
+        }
+        return v;
+    }
+
+    // E4M3FN round-to-nearest (half-away) proxy for the L1 Split-ORVQ sketch key.
+    static float fp8_e4m3_round_nearest(float x) noexcept {
+        const double ax = std::fabs(static_cast<double>(x));
+        if (!(ax <= 448.0)) {
+            return (ax > 448.0) ? std::copysign(448.0f, x) : x;
+        }
+        double step;
+        if (ax < (1.0 / 64.0)) {
+            step = 1.0 / 512.0; // subnormal grid 2^-9
+        } else {
+            int e = 0;
+            (void)std::frexp(ax, &e);
+            step = std::ldexp(1.0, e - 4); // 3 mantissa bits: ulp = 2^(e-4) for x in [2^(e-1), 2^e)
+        }
+        const double q = std::floor(ax / step + 0.5) * step;
+        return static_cast<float>(std::copysign(q, static_cast<double>(x)));
+    }
+
+    // shortcut: L1 k_hat is modeled as per-band FP8 E4M3 over the B*=4 bands (per-band max-abs
+    //           scale). Swap for the real Split-ORVQ codebook dequant once the GPU L1 layout is
+    //           wired; the certified bounds stay 0-FN for any k_hat because r = k_true - k_hat is exact.
+    static void quantize_band4_fp8(const float* k_true, float* k_hat) noexcept {
+        for (size_t b = 0ULL; b < CertBandLayout::kNumBands; ++b) {
+            const size_t lo = CertBandLayout::kBandBounds[b];
+            const size_t hi = CertBandLayout::kBandBounds[b + 1];
+            float amax = 0.0f;
+            for (size_t d = lo; d < hi; ++d) {
+                amax = std::max(amax, std::fabs(k_true[d]));
+            }
+            const float scale = amax * (1.0f / 448.0f);
+            for (size_t d = lo; d < hi; ++d) {
+                k_hat[d] = (scale > 0.0f && std::isfinite(scale))
+                               ? fp8_e4m3_round_nearest(k_true[d] / scale) * scale
+                               : 0.0f;
+            }
+        }
+    }
+
+    struct CertBounds {
+        double s_ub    = std::numeric_limits<double>::infinity();  // certified upper bound (0 FN)
+        double s_lb    = -std::numeric_limits<double>::infinity(); // certified lower bound
+        double s_naive = std::numeric_limits<double>::infinity();  // naive per-head UB (parity ref)
+    };
+
+    // S_ub = min(B*=4 per-head band UB, feasible-16-pattern joint UB); both are 0-FN certified
+    // upper bounds on relu_score(q, w, k_true), so their min is too (and is <= the naive UB).
+    // Residual band norms are FP8-ceiled upward, which also absorbs the fp32 k_true - k_hat rounding.
+    CertBounds cert_bounds(const longctx_accel::SidCacheWorkingSet::QueryVec& q,
+                           const longctx_accel::SidCacheWorkingSet::WeightVec& w,
+                           const CertKeyVec& k_true) const noexcept {
+        using Pruner = longctx_accel::SplitOrvqCertPruner;
+        constexpr size_t H = Pruner::kNumHeads;
+        constexpr size_t D = Pruner::kHeadDim;
+
+        std::array<float, D> k_hat{};
+        quantize_band4_fp8(k_true.data(), k_hat.data());
+
+        double khat_sq = 0.0;
+        for (size_t d = 0ULL; d < D; ++d) {
+            khat_sq += static_cast<double>(k_hat[d]) * static_cast<double>(k_hat[d]);
+        }
+        const float k_hat_norm = ceil_f32(std::sqrt(khat_sq));
+
+        Pruner::ScoreVec d_hat{};
+        float q_norm[H]{};
+        float q_raw[H][D]{};
+        float w_raw[H]{};
+        for (size_t h = 0ULL; h < H; ++h) {
+            double dot = 0.0;
+            double q_sq = 0.0;
+            for (size_t d = 0ULL; d < D; ++d) {
+                const double qd = static_cast<double>(q[h][d]);
+                dot += qd * static_cast<double>(k_hat[d]);
+                q_sq += qd * qd;
+                q_raw[h][d] = q[h][d];
+            }
+            d_hat[h]  = static_cast<float>(dot);
+            q_norm[h] = ceil_f32(std::sqrt(q_sq));
+            w_raw[h]  = w[h];
+        }
+
+        std::array<float, D> res{};
+        for (size_t d = 0ULL; d < D; ++d) {
+            res[d] = k_true[d] - k_hat[d];
+        }
+        const CertBandLayout::ResidualVec r_b4 =
+            CertBandLayout::compute_band_residual_norms(res, /*apply_fp8_ceil=*/true);
+
+        double r_sq = 0.0;
+        for (size_t b = 0ULL; b < CertBandLayout::kNumBands; ++b) {
+            r_sq += static_cast<double>(r_b4[b]) * static_cast<double>(r_b4[b]);
+        }
+        const float r_bound = ceil_f32(std::sqrt(r_sq)); // >= ||k_true - k_hat||_2
+
+        CertBounds out{};
+        const double ub_b4 =
+            CertBandLayout::compute_certified_upper_bound(q, w, d_hat, r_b4, k_hat_norm);
+        const double ub_joint = Pruner::signed_relu_joint_upper_bound_feasible(
+            d_hat.data(), q_norm, w_raw, r_bound, q_raw, k_hat_norm);
+        out.s_naive = Pruner::signed_relu_naive_upper_bound(d_hat.data(), q_norm, w_raw, r_bound, k_hat_norm);
+        out.s_ub    = std::min(ub_b4, ub_joint);
+
+        double s_lb = 0.0;
+        for (size_t h = 0ULL; h < H; ++h) {
+            const double delta_h = CertBandLayout::accumulate_head_error_bound(q[h], r_b4, k_hat_norm);
+            const double wh      = static_cast<double>(w[h]);
+            const double dh      = static_cast<double>(d_hat[h]);
+            s_lb += (wh >= 0.0) ? wh * std::max(0.0, dh - delta_h)
+                                : wh * std::max(0.0, dh + delta_h);
+        }
+        // Fail-closed: a non-finite lower bound must never raise tau_k.
+        out.s_lb = std::isfinite(s_lb)
+                       ? std::nextafter(s_lb, -std::numeric_limits<double>::infinity())
+                       : -std::numeric_limits<double>::infinity();
+        return out;
+    }
+
+    // Rebuild layer l's causal prefill index from the pool's written rows [0, active_seq_len(l)).
+    // Used after rollback_to() and on in-place row overwrite so stale keys never outlive their ids.
+    void rebuild_screener(size_t l) {
+        if (l >= screeners_.size()) return;
+        longctx_accel::CausalContentBucketScreener fresh(causal_prefill_buckets_);
+        const size_t len = pool_.active_seq_len(l);
+        for (size_t t = 0ULL; t < len; ++t) {
+            const uint8_t* ptr = pool_.row_ptr(static_cast<int>(l), t);
+            if (ptr == nullptr) continue; // never-written gap rows are not indexed
+            eden_kv::EdenK4V2Slot slot{};
+            std::memcpy(&slot, ptr, kEdenK4V2RowBytes);
+            eden_kv::unpack_k4(slot, k_signs_[l], scratch_k_eden_.data());
+            index_key_from_eden(scratch_k_eden_.data(), scratch_k_idx_);
+            fresh.insert(static_cast<uint32_t>(t), scratch_k_idx_);
+        }
+        screeners_[l] = std::move(fresh);
+    }
+
     template <typename KeepPred>
     void prune_successor_peaks(KeepPred&& keep) {
         const size_t L = successor_.num_layers();
@@ -771,6 +1212,14 @@ private:
     std::vector<uint32_t>                       scratch_row_merged_{};
     std::vector<std::vector<uint32_t>>          scratch_wave_lists_{};
     std::vector<uint8_t>                        scratch_row_buf_{};
+
+    // Paket #7 (W8-2) state: opt-in causal prefill index + certified-pruning scratch.
+    std::vector<longctx_accel::CausalContentBucketScreener> screeners_{};
+    size_t                                           causal_prefill_buckets_ = 0ULL;
+    CertKeyVec                                       scratch_k_idx_{};
+    std::array<float, eden_kv::kHeadDim>             scratch_k_eden_{};
+    std::vector<double>                              scratch_cert_ub_{};
+    std::vector<double>                              scratch_cert_lb_{};
 };
 
 } // namespace rt8m

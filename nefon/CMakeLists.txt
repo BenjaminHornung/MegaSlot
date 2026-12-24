@@ -896,6 +896,12 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_batch_scheduler_cpu COMMAND test_batch_scheduler_cpu)
 
+    # CPU-only: Wave-8A Multi-Sequence (B=8, M=1) Engine Batch Adapter & GDP State Bank.
+    add_executable(test_batch_engine_adapter_cpu tests/test_batch_engine_adapter_cpu.cpp)
+    target_include_directories(test_batch_engine_adapter_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_batch_engine_adapter_cpu COMMAND test_batch_engine_adapter_cpu)
+
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)
     target_include_directories(test_gdp_wy_shadow_cpu PRIVATE
