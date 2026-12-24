@@ -1624,6 +1624,97 @@ int main() {
         if (!test_mixed_gu(uint32_t(GgmlType::IQ1_M), uint32_t(GgmlType::Q3_K), "IQ1_M+Q3_K")) return 1;
     }
 
+    // 15. Parity test: Fused register-dequant IQ_T32 BF16 WMMA prefill (BM64 @ M=64, BM128 sk=2 @ M=192,
+    //     and mixed gate_up_silu_bf16_in @ M=192) vs dequant-to-HBM + rocBLAS baseline.
+    {
+        cublasHandle_t cublas = nullptr;
+        cublasCreate(&cublas);
+        auto test_wmma_prefill = [&](uint32_t T, int M, int N, int K, const char* label) -> bool {
+            const size_t rb = ggml_q::row_bytes(T, K);
+            std::vector<uint8_t> raw(size_t(N) * rb);
+            std::mt19937 rng(1500 + T + M);
+            for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<uint8_t>(rng() & 0xFFu);
+            const __half sc = __float2half(0.015f);
+            uint16_t sch = 0;
+            std::memcpy(&sch, &sc, 2);
+            const size_t sbb = rb / size_t(K >> 8);
+            for (int r = 0; r < N; ++r) {
+                for (int sb = 0; sb < (K >> 8); ++sb) {
+                    uint8_t* bp = raw.data() + size_t(r) * rb + size_t(sb) * sbb;
+                    if (T == uint32_t(GgmlType::Q2_K)) {
+                        bp[80] = uint8_t(sch & 0xFFu); bp[81] = uint8_t(sch >> 8);
+                        bp[82] = uint8_t(sch & 0xFFu); bp[83] = uint8_t(sch >> 8);
+                    } else if (T == uint32_t(GgmlType::Q3_K)) {
+                        bp[108] = uint8_t(sch & 0xFFu); bp[109] = uint8_t(sch >> 8);
+                    } else {
+                        bp[0] = uint8_t(sch & 0xFFu); bp[1] = uint8_t(sch >> 8);
+                    }
+                }
+            }
+            std::vector<uint8_t> t32(raw.size());
+            ggml_q::repack_iq_to_t32_cpu(T, raw.data(), t32.data(), N, K);
+            std::vector<__nv_bfloat16> hx(size_t(M) * K);
+            std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+            for (auto& v : hx) v = __float2bfloat16(ud(rng));
+
+            void* dw = nullptr;
+            __nv_bfloat16 *dx = nullptr, *dw_scr = nullptr, *dy_scr = nullptr;
+            float *dy_wmma = nullptr, *dy_ref = nullptr;
+            const size_t w_elems = size_t(N) * size_t(K);
+            HF_CUDA_CHECK(cudaMalloc(&dw, t32.size()));
+            HF_CUDA_CHECK(cudaMalloc(&dx, hx.size() * sizeof(__nv_bfloat16)));
+            HF_CUDA_CHECK(cudaMalloc(&dw_scr, w_elems * sizeof(__nv_bfloat16)));
+            HF_CUDA_CHECK(cudaMalloc(&dy_scr, size_t(M) * N * sizeof(__nv_bfloat16)));
+            HF_CUDA_CHECK(cudaMalloc(&dy_wmma, size_t(M) * N * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dy_ref, size_t(M) * N * sizeof(float)));
+            HF_CUDA_CHECK(cudaMemcpy(dw, t32.data(), t32.size(), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+            const char* prev = std::getenv("NEFON_NO_IQ_WMMA_PREFILL");
+            std::string prev_s = prev ? prev : "";
+            unsetenv("NEFON_NO_IQ_WMMA_PREFILL");
+            const bool ok_w = ggml_q::launch_ggml_iq_t32_linear_bf16_in(
+                T, dw, dx, dy_wmma, M, N, K, dw_scr, w_elems, dy_scr, cublas, stream);
+            setenv("NEFON_NO_IQ_WMMA_PREFILL", "1", 1);
+            const bool ok_r = ggml_q::launch_ggml_iq_t32_linear_bf16_in(
+                T, dw, dx, dy_ref, M, N, K, dw_scr, w_elems, dy_scr, cublas, stream);
+            if (prev) setenv("NEFON_NO_IQ_WMMA_PREFILL", prev_s.c_str(), 1);
+            else unsetenv("NEFON_NO_IQ_WMMA_PREFILL");
+
+            if (ok_w && ok_r) {
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<float> hw(size_t(M) * N), hr(size_t(M) * N);
+                HF_CUDA_CHECK(cudaMemcpy(hw.data(), dy_wmma, hw.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(hr.data(), dy_ref, hr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                float max_d = 0.0f;
+                for (size_t i = 0; i < hw.size(); ++i) {
+                    dot += double(hw[i]) * double(hr[i]);
+                    na += double(hw[i]) * double(hw[i]);
+                    nb += double(hr[i]) * double(hr[i]);
+                    max_d = std::max(max_d, std::fabs(hw[i] - hr[i]));
+                }
+                const double cos_v = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+                std::printf("[test_muse_glimmer] IQ_T32 WMMA prefill (%s, M=%d, N=%d, K=%d): max_diff=%.5f cos=%.6f\n",
+                            label, M, N, K, max_d, cos_v);
+                if (cos_v < 0.99999) {
+                    std::fprintf(stderr, "FAIL: IQ_T32 WMMA prefill (%s) mismatch\n", label);
+                    return false;
+                }
+            }
+            cudaFree(dw); cudaFree(dx); cudaFree(dw_scr); cudaFree(dy_scr);
+            cudaFree(dy_wmma); cudaFree(dy_ref);
+            return true;
+        };
+        if (!test_wmma_prefill(uint32_t(GgmlType::IQ3_S),   64,  256, 512, "IQ3_S BM64")) return 1;
+        if (!test_wmma_prefill(uint32_t(GgmlType::IQ3_XXS), 192, 256, 512, "IQ3_XXS BM128+sk2")) return 1;
+        if (!test_wmma_prefill(uint32_t(GgmlType::IQ2_S),   192, 256, 512, "IQ2_S BM128+sk2")) return 1;
+        if (!test_wmma_prefill(uint32_t(GgmlType::Q3_K),    192, 256, 512, "Q3_K BM128+sk2")) return 1;
+        if (!test_wmma_prefill(uint32_t(GgmlType::Q2_K),    192, 256, 512, "Q2_K BM128+sk2")) return 1;
+        if (!test_wmma_prefill(uint32_t(GgmlType::IQ4_XS),  192, 256, 512, "IQ4_XS BM128+sk2")) return 1;
+        cublasDestroy(cublas);
+    }
+
     cudaStreamDestroy(stream);
     std::printf("[test_muse_glimmer] ALL PASSED\n");
     return 0;

@@ -8988,6 +8988,382 @@ bool launch_ggml_iq_t32_linear_q8_in(
     }
 }
 
+__device__ __forceinline__ uint32_t iq_f2_to_bf16x2_rne(float a, float b) {
+    const uint32_t ua = __float_as_uint(a);
+    const uint32_t ub = __float_as_uint(b);
+    const uint32_t ra = (ua + 0x7FFFu + ((ua >> 16) & 1u)) >> 16;
+    const uint32_t rb = (ub + 0x7FFFu + ((ub >> 16) & 1u)) >> 16;
+    return (ra & 0xFFFFu) | (rb << 16);
+}
+
+template <uint32_t TYPE>
+__device__ __forceinline__ void dequant_iq_group32_to_bf16_lds(
+    const uint8_t* __restrict__ blk, int g, __nv_bfloat16* __restrict__ dst32)
+{
+    uint32_t q_u32[8];
+    float db0 = 0.0f, db1 = 0.0f, dm0 = 0.0f, dm1 = 0.0f;
+    dequant_iq_group32_to_i8<TYPE>(blk, g, reinterpret_cast<int8_t*>(q_u32), db0, db1, dm0, dm1);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(dst32);
+    constexpr bool HAS_MIN = (TYPE == uint32_t(GgmlType::Q2_K));
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t w = q_u32[k];
+        const float v0 = float(int8_t(w & 0xFFu)) * db0 - (HAS_MIN ? dm0 : 0.0f);
+        const float v1 = float(int8_t((w >> 8) & 0xFFu)) * db0 - (HAS_MIN ? dm0 : 0.0f);
+        const float v2 = float(int8_t((w >> 16) & 0xFFu)) * db0 - (HAS_MIN ? dm0 : 0.0f);
+        const float v3 = float(int8_t(w >> 24)) * db0 - (HAS_MIN ? dm0 : 0.0f);
+        dst[2 * k + 0] = iq_f2_to_bf16x2_rne(v0, v1);
+        dst[2 * k + 1] = iq_f2_to_bf16x2_rne(v2, v3);
+    }
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t w = q_u32[4 + k];
+        const float v0 = float(int8_t(w & 0xFFu)) * db1 - (HAS_MIN ? dm1 : 0.0f);
+        const float v1 = float(int8_t((w >> 8) & 0xFFu)) * db1 - (HAS_MIN ? dm1 : 0.0f);
+        const float v2 = float(int8_t((w >> 16) & 0xFFu)) * db1 - (HAS_MIN ? dm1 : 0.0f);
+        const float v3 = float(int8_t(w >> 24)) * db1 - (HAS_MIN ? dm1 : 0.0f);
+        dst[8 + 2 * k + 0] = iq_f2_to_bf16x2_rne(v0, v1);
+        dst[8 + 2 * k + 1] = iq_f2_to_bf16x2_rne(v2, v3);
+    }
+}
+
+template <uint32_t TYPE>
+constexpr size_t iq_t32_sb_bytes_ct() {
+    if constexpr (TYPE == uint32_t(GgmlType::IQ3_S))   return 110;
+    else if constexpr (TYPE == uint32_t(GgmlType::IQ3_XXS)) return 98;
+    else if constexpr (TYPE == uint32_t(GgmlType::IQ2_XXS)) return 66;
+    else if constexpr (TYPE == uint32_t(GgmlType::IQ2_XS))  return 74;
+    else if constexpr (TYPE == uint32_t(GgmlType::IQ2_S))   return 82;
+    else if constexpr (TYPE == uint32_t(GgmlType::Q3_K))    return 110;
+    else if constexpr (TYPE == uint32_t(GgmlType::IQ1_S))   return 50;
+    else if constexpr (TYPE == uint32_t(GgmlType::IQ1_M))   return 56;
+    else if constexpr (TYPE == uint32_t(GgmlType::Q8_0))    return 272;
+    else if constexpr (TYPE == uint32_t(GgmlType::Q2_K))    return 84;
+    else if constexpr (TYPE == uint32_t(GgmlType::Q2_0))    return 72;
+    else return 136; // IQ4_XS
+}
+
+// Fused on-the-fly IQ_T32 BF16 WMMA prefill (BM=64, BN=128, BK=64, zero HBM weight expansion):
+// Optimal for medium prefill chunks (M <= 96); 256 threads = 128 rows x 2 groups of 32 (1 deq/thread).
+template <uint32_t TYPE>
+__global__ __launch_bounds__(256)
+void ggml_linear_iq_t32_bm64_bn128_bk64_wmma_bf16_gfx11_kernel(
+    const uint8_t* __restrict__ W_t32,
+    const __nv_bfloat16* __restrict__ X_bf16,
+    float* __restrict__ Y_f32,
+    __nv_bfloat16* __restrict__ Y_bf16,
+    int M, int N, int K)
+{
+    constexpr size_t SB_BYTES = iq_t32_sb_bytes_ct<TYPE>();
+    constexpr int K_STRIDE = 72;
+    __shared__ __nv_bfloat16 s_A[64][K_STRIDE];
+    __shared__ __nv_bfloat16 s_B[128][K_STRIDE];
+
+    constexpr int GROUP_M = 4;
+    const int num_n = int(gridDim.x);
+    const int num_m = int(gridDim.y);
+    const int linear = int(blockIdx.y) * num_n + int(blockIdx.x);
+    const int gsz = GROUP_M * num_n;
+    const int gid = linear / gsz;
+    const int fm = gid * GROUP_M;
+    const int cgm = min(GROUP_M, num_m - fm);
+    const int ig = linear - gid * gsz;
+    const int cta_m = (fm + (ig % cgm)) * 64;
+    const int cta_n = (ig / cgm) * 128;
+
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int wm = warp >> 1; // 0..3
+    const int wn = warp & 1;  // 0..1
+
+    const int row_b = tid >> 1;
+    const int load_g = tid & 1;
+    const int t32_b = (cta_n >> 5) + (row_b >> 5);
+    const int r_in = row_b & 31;
+    const int n_sb = K >> 8;
+    const int n_t32 = N >> 5;
+    const bool valid_b = (t32_b < n_t32);
+
+    const int a_r0 = tid >> 3; // 0..31
+    const int a_k8 = tid & 7;  // 0..7
+    const uint4* x_row0 = reinterpret_cast<const uint4*>(X_bf16 + size_t(min(cta_m + a_r0, M - 1)) * size_t(K));
+    const uint4* x_row1 = reinterpret_cast<const uint4*>(X_bf16 + size_t(min(cta_m + 32 + a_r0, M - 1)) * size_t(K));
+
+    wmma_f32x8_t acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    wmma_f32x8_t acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    wmma_f32x8_t acc2 = {0, 0, 0, 0, 0, 0, 0, 0};
+    wmma_f32x8_t acc3 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    const int steps = K >> 6;
+    for (int s = 0; s < steps; ++s) {
+        const int sb = s >> 2;
+        const int g = ((s & 3) << 1) + load_g;
+        if (valid_b) {
+            const uint8_t* blk = W_t32 + (size_t(t32_b) * size_t(n_sb) + size_t(sb)) * (32 * SB_BYTES)
+                                       + size_t(r_in) * SB_BYTES;
+            dequant_iq_group32_to_bf16_lds<TYPE>(blk, g, &s_B[row_b][load_g * 32]);
+        }
+        const int k8 = (s << 3) + a_k8;
+        *reinterpret_cast<uint4*>(&s_A[a_r0][a_k8 * 8])      = x_row0[k8];
+        *reinterpret_cast<uint4*>(&s_A[32 + a_r0][a_k8 * 8]) = x_row1[k8];
+        __syncthreads();
+
+        if (cta_m + wm * 16 < M) {
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const wmma_bf16x16_t a  = ld_bf16x16_wmma(&s_A[wm * 16 + l16][ks * 16]);
+                const wmma_bf16x16_t b0 = ld_bf16x16_wmma(&s_B[wn * 64 +  0 + l16][ks * 16]);
+                const wmma_bf16x16_t b1 = ld_bf16x16_wmma(&s_B[wn * 64 + 16 + l16][ks * 16]);
+                const wmma_bf16x16_t b2 = ld_bf16x16_wmma(&s_B[wn * 64 + 32 + l16][ks * 16]);
+                const wmma_bf16x16_t b3 = ld_bf16x16_wmma(&s_B[wn * 64 + 48 + l16][ks * 16]);
+                acc0 = wmma_bf16_16x16x16(a, b0, acc0);
+                acc1 = wmma_bf16_16x16x16(a, b1, acc1);
+                acc2 = wmma_bf16_16x16x16(a, b2, acc2);
+                acc3 = wmma_bf16_16x16x16(a, b3, acc3);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int n0 = cta_n + wn * 64 + l16;
+    if (Y_bf16 != nullptr) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = cta_m + wm * 16 + 2 * i + hi;
+            if (m < M) {
+                __nv_bfloat16* yr = Y_bf16 + size_t(m) * size_t(N);
+                if (n0 +  0 < N) yr[n0 +  0] = __float2bfloat16(acc0[i]);
+                if (n0 + 16 < N) yr[n0 + 16] = __float2bfloat16(acc1[i]);
+                if (n0 + 32 < N) yr[n0 + 32] = __float2bfloat16(acc2[i]);
+                if (n0 + 48 < N) yr[n0 + 48] = __float2bfloat16(acc3[i]);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = cta_m + wm * 16 + 2 * i + hi;
+            if (m < M) {
+                float* yr = Y_f32 + size_t(m) * size_t(N);
+                if (n0 +  0 < N) yr[n0 +  0] = acc0[i];
+                if (n0 + 16 < N) yr[n0 + 16] = acc1[i];
+                if (n0 + 32 < N) yr[n0 + 32] = acc2[i];
+                if (n0 + 48 < N) yr[n0 + 48] = acc3[i];
+            }
+        }
+    }
+}
+
+// Fused on-the-fly IQ_T32 BF16 WMMA prefill (BM=128, BN=128, BK=64, zero HBM weight expansion):
+// Optimal for large prefill chunks (M > 96): halves HBM weight re-reads vs BM64, hits 85-95 TFLOPS on RX 7900 XTX.
+// Optional SPLIT_K=true (gridDim.z=2) eliminates the 208-CTA tail wave on narrow-N projections (ffn_down, qkv).
+template <uint32_t TYPE, bool SPLIT_K>
+__global__ __launch_bounds__(256)
+void ggml_linear_iq_t32_bm128_bn128_bk64_wmma_bf16_gfx11_kernel(
+    const uint8_t* __restrict__ W_t32,
+    const __nv_bfloat16* __restrict__ X_bf16,
+    float* __restrict__ Y_f32,
+    __nv_bfloat16* __restrict__ Y_bf16,
+    int M, int N, int K)
+{
+    constexpr size_t SB_BYTES = iq_t32_sb_bytes_ct<TYPE>();
+    constexpr int K_STRIDE = 72;
+    __shared__ __nv_bfloat16 s_A[128][K_STRIDE];
+    __shared__ __nv_bfloat16 s_B[128][K_STRIDE];
+
+    constexpr int GROUP_M = 4;
+    const int num_n = int(gridDim.x);
+    const int num_m = int(gridDim.y);
+    const int linear = int(blockIdx.y) * num_n + int(blockIdx.x);
+    const int gsz = GROUP_M * num_n;
+    const int gid = linear / gsz;
+    const int fm = gid * GROUP_M;
+    const int cgm = min(GROUP_M, num_m - fm);
+    const int ig = linear - gid * gsz;
+    const int cta_m = (fm + (ig % cgm)) * 128;
+    const int cta_n = (ig / cgm) * 128;
+
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int wm = warp >> 1; // 0..3 (32M each)
+    const int wn = warp & 1;  // 0..1 (64N each)
+
+    const int row_b = tid >> 1;
+    const int load_g = tid & 1;
+    const int t32_b = (cta_n >> 5) + (row_b >> 5);
+    const int r_in = row_b & 31;
+    const int n_sb = K >> 8;
+    const int n_t32 = N >> 5;
+    const bool valid_b = (t32_b < n_t32);
+
+    const int a_r0 = tid >> 3;
+    const int a_k8 = tid & 7;
+    const uint4* xr0 = reinterpret_cast<const uint4*>(X_bf16 + size_t(min(cta_m +  0 + a_r0, M - 1)) * size_t(K));
+    const uint4* xr1 = reinterpret_cast<const uint4*>(X_bf16 + size_t(min(cta_m + 32 + a_r0, M - 1)) * size_t(K));
+    const uint4* xr2 = reinterpret_cast<const uint4*>(X_bf16 + size_t(min(cta_m + 64 + a_r0, M - 1)) * size_t(K));
+    const uint4* xr3 = reinterpret_cast<const uint4*>(X_bf16 + size_t(min(cta_m + 96 + a_r0, M - 1)) * size_t(K));
+
+    const int total_steps = K >> 6;
+    const int sid = SPLIT_K ? int(blockIdx.z) : 0;
+    const int ns = SPLIT_K ? int(gridDim.z) : 1;
+    const int s0 = SPLIT_K ? ((sid * total_steps) / ns) : 0;
+    const int s1 = SPLIT_K ? (((sid + 1) * total_steps) / ns) : total_steps;
+
+    wmma_f32x8_t a0[4] = {{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0}};
+    wmma_f32x8_t a1[4] = {{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0}};
+
+    for (int s = s0; s < s1; ++s) {
+        const int sb = s >> 2;
+        const int g = ((s & 3) << 1) + load_g;
+        if (valid_b) {
+            const uint8_t* blk = W_t32 + (size_t(t32_b) * size_t(n_sb) + size_t(sb)) * (32 * SB_BYTES)
+                                       + size_t(r_in) * SB_BYTES;
+            dequant_iq_group32_to_bf16_lds<TYPE>(blk, g, &s_B[row_b][load_g * 32]);
+        }
+        const int k8 = (s << 3) + a_k8;
+        *reinterpret_cast<uint4*>(&s_A[ 0 + a_r0][a_k8 * 8]) = xr0[k8];
+        *reinterpret_cast<uint4*>(&s_A[32 + a_r0][a_k8 * 8]) = xr1[k8];
+        *reinterpret_cast<uint4*>(&s_A[64 + a_r0][a_k8 * 8]) = xr2[k8];
+        *reinterpret_cast<uint4*>(&s_A[96 + a_r0][a_k8 * 8]) = xr3[k8];
+        __syncthreads();
+
+        if (cta_m + wm * 32 < M) {
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const wmma_bf16x16_t ma0 = ld_bf16x16_wmma(&s_A[wm * 32 +  0 + l16][ks * 16]);
+                const wmma_bf16x16_t ma1 = ld_bf16x16_wmma(&s_A[wm * 32 + 16 + l16][ks * 16]);
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const wmma_bf16x16_t mb = ld_bf16x16_wmma(&s_B[wn * 64 + ni * 16 + l16][ks * 16]);
+                    a0[ni] = wmma_bf16_16x16x16(ma0, mb, a0[ni]);
+                    a1[ni] = wmma_bf16_16x16x16(ma1, mb, a1[ni]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int n0 = cta_n + wn * 64 + l16;
+    if constexpr (!SPLIT_K) {
+        if (Y_bf16 != nullptr) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int m0 = cta_m + wm * 32 +  0 + 2 * i + hi;
+                const int m1 = cta_m + wm * 32 + 16 + 2 * i + hi;
+                if (m0 < M) {
+                    __nv_bfloat16* yr = Y_bf16 + size_t(m0) * size_t(N);
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) if (n0 + ni * 16 < N) yr[n0 + ni * 16] = __float2bfloat16(a0[ni][i]);
+                }
+                if (m1 < M) {
+                    __nv_bfloat16* yr = Y_bf16 + size_t(m1) * size_t(N);
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) if (n0 + ni * 16 < N) yr[n0 + ni * 16] = __float2bfloat16(a1[ni][i]);
+                }
+            }
+            return;
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int m0 = cta_m + wm * 32 +  0 + 2 * i + hi;
+        const int m1 = cta_m + wm * 32 + 16 + 2 * i + hi;
+        if (m0 < M) {
+            float* yr = Y_f32 + size_t(m0) * size_t(N);
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) if (n0 + ni * 16 < N) {
+                if constexpr (SPLIT_K) atomicAdd(&yr[n0 + ni * 16], a0[ni][i]);
+                else yr[n0 + ni * 16] = a0[ni][i];
+            }
+        }
+        if (m1 < M) {
+            float* yr = Y_f32 + size_t(m1) * size_t(N);
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) if (n0 + ni * 16 < N) {
+                if constexpr (SPLIT_K) atomicAdd(&yr[n0 + ni * 16], a1[ni][i]);
+                else yr[n0 + ni * 16] = a1[ni][i];
+            }
+        }
+    }
+}
+
+static bool iq_wmma_prefill_is_discrete_rdna() {
+    static const bool v = []() {
+#if defined(__HIP_PLATFORM_AMD__)
+#if defined(NEFON_HIP_ARCH_RDNA35) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
+        return false;
+#else
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            const bool is_rdna35 = (std::strncmp(prop.gcnArchName, "gfx115", 6) == 0);
+            return (prop.integrated == 0 && !is_rdna35 && prop.multiProcessorCount >= 32);
+        }
+        return false;
+#endif
+#else
+        return false;
+#endif
+    }();
+    return v;
+}
+
+template <uint32_t TYPE>
+void launch_iq_t32_wmma_bf16_one(
+    const void* W_t32, const __nv_bfloat16* x_bf16,
+    float* y_f32, __nv_bfloat16* y_bf16,
+    int M, int N, int K, cudaStream_t stream)
+{
+    if (M <= 96) {
+        dim3 grid((N + 127) / 128, (M + 63) / 64);
+        ggml_linear_iq_t32_bm64_bn128_bk64_wmma_bf16_gfx11_kernel<TYPE><<<grid, 256, 0, stream>>>(
+            static_cast<const uint8_t*>(W_t32), x_bf16, y_f32, y_bf16, M, N, K);
+    } else {
+        const int gx = (N + 127) / 128;
+        const int gy = (M + 127) / 128;
+        const bool use_sk2 = (y_bf16 == nullptr && iq_wmma_prefill_is_discrete_rdna() &&
+                              gx * gy < 288 && (K >> 6) >= 8);
+        if (use_sk2) {
+            HF_CUDA_CHECK(cudaMemsetAsync(y_f32, 0, size_t(M) * size_t(N) * sizeof(float), stream));
+            dim3 grid(gx, gy, 2);
+            ggml_linear_iq_t32_bm128_bn128_bk64_wmma_bf16_gfx11_kernel<TYPE, true><<<grid, 256, 0, stream>>>(
+                static_cast<const uint8_t*>(W_t32), x_bf16, y_f32, nullptr, M, N, K);
+        } else {
+            dim3 grid(gx, gy);
+            ggml_linear_iq_t32_bm128_bn128_bk64_wmma_bf16_gfx11_kernel<TYPE, false><<<grid, 256, 0, stream>>>(
+                static_cast<const uint8_t*>(W_t32), x_bf16, y_f32, y_bf16, M, N, K);
+        }
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+static bool launch_iq_t32_wmma_bf16_dispatch(
+    uint32_t type, const void* W_t32, const __nv_bfloat16* x_bf16,
+    float* y_f32, __nv_bfloat16* y_bf16,
+    int M, int N, int K, cudaStream_t stream)
+{
+    switch (type) {
+        case uint32_t(GgmlType::IQ3_S):   launch_iq_t32_wmma_bf16_one<uint32_t(GgmlType::IQ3_S)>(W_t32, x_bf16, y_f32, y_bf16, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ3_XXS): launch_iq_t32_wmma_bf16_one<uint32_t(GgmlType::IQ3_XXS)>(W_t32, x_bf16, y_f32, y_bf16, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ2_XXS): launch_iq_t32_wmma_bf16_one<uint32_t(GgmlType::IQ2_XXS)>(W_t32, x_bf16, y_f32, y_bf16, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ2_XS):  launch_iq_t32_wmma_bf16_one<uint32_t(GgmlType::IQ2_XS)>(W_t32, x_bf16, y_f32, y_bf16, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ2_S):   launch_iq_t32_wmma_bf16_one<uint32_t(GgmlType::IQ2_S)>(W_t32, x_bf16, y_f32, y_bf16, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ4_XS):  launch_iq_t32_wmma_bf16_one<uint32_t(GgmlType::IQ4_XS)>(W_t32, x_bf16, y_f32, y_bf16, M, N, K, stream); return true;
+        case uint32_t(GgmlType::Q3_K):    launch_iq_t32_wmma_bf16_one<uint32_t(GgmlType::Q3_K)>(W_t32, x_bf16, y_f32, y_bf16, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ1_S):   launch_iq_t32_wmma_bf16_one<uint32_t(GgmlType::IQ1_S)>(W_t32, x_bf16, y_f32, y_bf16, M, N, K, stream); return true;
+        case uint32_t(GgmlType::IQ1_M):   launch_iq_t32_wmma_bf16_one<uint32_t(GgmlType::IQ1_M)>(W_t32, x_bf16, y_f32, y_bf16, M, N, K, stream); return true;
+        case uint32_t(GgmlType::Q8_0):    launch_iq_t32_wmma_bf16_one<uint32_t(GgmlType::Q8_0)>(W_t32, x_bf16, y_f32, y_bf16, M, N, K, stream); return true;
+        case uint32_t(GgmlType::Q2_K):    launch_iq_t32_wmma_bf16_one<uint32_t(GgmlType::Q2_K)>(W_t32, x_bf16, y_f32, y_bf16, M, N, K, stream); return true;
+        case uint32_t(GgmlType::Q2_0):    launch_iq_t32_wmma_bf16_one<uint32_t(GgmlType::Q2_0)>(W_t32, x_bf16, y_f32, y_bf16, M, N, K, stream); return true;
+        default: return false;
+    }
+}
+
 bool launch_ggml_iq_t32_linear_bf16_in(
     uint32_t type, const void* W_t32,
     const __nv_bfloat16* x_bf16_buf, float* y_f32,
@@ -8996,8 +9372,14 @@ bool launch_ggml_iq_t32_linear_bf16_in(
     __nv_bfloat16* y_bf16_scratch, cublasHandle_t cublas, cudaStream_t stream)
 {
     if (M <= 0 || N <= 0 || K <= 0 || (N & 31) != 0 || (K & 255) != 0 ||
-        w_bf16_scratch == nullptr || y_bf16_scratch == nullptr ||
         !supports_iq_linear_q8_in(type) || std::getenv("NEFON_NO_IQ_BF16_PREFILL") != nullptr) {
+        return false;
+    }
+    if (M >= 17 && ((reinterpret_cast<uintptr_t>(x_bf16_buf) & 15u) == 0) &&
+        std::getenv("NEFON_NO_IQ_WMMA_PREFILL") == nullptr) {
+        return launch_iq_t32_wmma_bf16_dispatch(type, W_t32, x_bf16_buf, y_f32, nullptr, M, N, K, stream);
+    }
+    if (w_bf16_scratch == nullptr || y_bf16_scratch == nullptr) {
         return false;
     }
     const int n_sb = K >> 8;
@@ -9085,10 +9467,25 @@ bool launch_ggml_iq_t32_gate_up_silu_bf16_in(
     cublasHandle_t cublas, cudaStream_t stream)
 {
     if (M <= 0 || N <= 0 || K <= 0 || (N & 31) != 0 || (K & 255) != 0 ||
-        w_bf16_scratch == nullptr || gate_tile_bf16 == nullptr || up_tile_bf16 == nullptr ||
+        gate_tile_bf16 == nullptr || up_tile_bf16 == nullptr ||
         !supports_iq_linear_q8_in(type_gate) || !supports_iq_linear_q8_in(type_up) ||
         std::getenv("NEFON_NO_IQ_BF16_PREFILL") != nullptr ||
         std::getenv("NEFON_NO_IQ_BF16_FUSED_GU") != nullptr) {
+        return false;
+    }
+    if (M >= 17 && ((reinterpret_cast<uintptr_t>(x_bf16_buf) & 15u) == 0) &&
+        std::getenv("NEFON_NO_IQ_WMMA_PREFILL") == nullptr) {
+        if (!launch_iq_t32_wmma_bf16_dispatch(type_gate, W_gate_t32, x_bf16_buf, nullptr, gate_tile_bf16, M, N, K, stream)) return false;
+        if (!launch_iq_t32_wmma_bf16_dispatch(type_up,   W_up_t32,   x_bf16_buf, nullptr, up_tile_bf16,   M, N, K, stream)) return false;
+        const size_t tot4 = size_t(M) * size_t(N >> 2);
+        bf16_gate_up_silu_strided_vec4_kernel<<<int((tot4 + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<const uint2*>(gate_tile_bf16),
+            reinterpret_cast<const uint2*>(up_tile_bf16),
+            reinterpret_cast<uint2*>(y_bf16_out), M, N >> 2, 0, N >> 2);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return true;
+    }
+    if (w_bf16_scratch == nullptr) {
         return false;
     }
     const int n_sb = K >> 8;

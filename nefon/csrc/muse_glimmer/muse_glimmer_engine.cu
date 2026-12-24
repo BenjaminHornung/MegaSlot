@@ -175,7 +175,7 @@ static int muse_iq_rocblas_min_m() {
         if (const char* e = std::getenv("NEFON_IQ_ROCBLAS_MIN_M"); e && e[0]) {
             return std::max(17, std::atoi(e));
         }
-        return 128;
+        return (std::getenv("NEFON_NO_IQ_WMMA_PREFILL") == nullptr) ? 48 : 128;
     }();
     return v;
 }
