@@ -219,7 +219,7 @@ Configuration: **P2-B Fused 3-Slot LoRA=ON** + **`EVICT v3=ON`** + **`Block 3A E
 - **Wave-4 4-Model Consensus Plan:** `Direct-Epilogue W1 + Dual-Epilogue A2`, `K4V2` VRAM Hot-Tier / `Wave-Union DSA`, `WMMA-16` Dense Tile + `Zipf-Grouped MoE`, `Lazy Deferred LDS Left-Fold M<=32`, `W14-1 Fast-Apply + Unified k*`, and `Louver-GESR` + `0B Global / 4B Codebook Stein-MC-DSA` + `YaRN-lnN` + `Selective β-CDER`.
 - **Wave-14 Immediate Speed Candidates:** **GO #1** File-Buffer Speculative Edits / Fast-Apply (`k=16..32` draft tokens verified in normal target pass → `500–1,300 tok/s` lossless on code edits `[E]`); **GO #2** `XGrammar-2` / `DOMINO` FSM-Forced-Token-Jumps (`+10–60%` on JSON/tool-calls `[E]`).
 - **Wave-13 `PROVEN` Follow-Ups *(gated on `EXTERNAL_CARBON_REVIEW_WAVE13_4M_AND_SPEED.md`)*:** `R-WHT-32` on `K4V2-V` (`+2.9..+3.9 dB` free on outliers), Truncated-Gaussian `MC-DSA` (`0 B` VRAM / `128 MiB` INT8 DDR5, `8.6–229×` lower error at `L > 262K`), `CCVS` (`54 MiB` VRAM certified greedy `lm_head` shortlist), `CA-K4V2` multi-slot/fork dedup (`29.7–70.3%` savings), `FastMTP v7` (`Phase D`, unlocked by `Block-WY K=10`), `OpticPak` Vision & `5.74 KiB` Wide-Residual Steering (`Gate 0A` PASS).
-- **Explicit Kills (Never Re-Introduce):** Naive `MC-DSA` Jensen, uniform `CDER`, fixed `ENT-MATCH γ=2.30`, axis-aligned ellipsoid nesting, VOPD on ROCm 7.2 `gfx11`, cooperative `grid.sync()`, tiny diffusion sidecars, **Naive Ball-CCVS**, **Partial-Row-Fallback against full `lm_head`**, **Mid-Pass-Pruning**, **Multi-Tokenization Canonical FSM Jumps**, and **Backward Sherman-Morrison Rollback**.
+- **Explicit Kills (Never Re-Introduce):** Naive `MC-DSA` Jensen, uniform `CDER`, fixed `ENT-MATCH γ=2.30`, axis-aligned ellipsoid nesting, VOPD on ROCm 7.2 `gfx11`, cooperative `grid.sync()`, tiny diffusion sidecars, **Naive Ball-CCVS**, **Partial-Row-Fallback against full `lm_head`**, **Mid-Pass-Pruning**, **Multi-Tokenization Canonical FSM Jumps**, and **Backward Sherman-Morrison Rollback**. Overnight Wave-4C/4D additions (full list + context in [Architecture §5D](Architecture.md)): decode-time streaming E-value on self-generated tokens (session-level only), QKLT for V, static Bayes mixture, logit-norm check in hybrid gate, Route-Aware Leaf Pruning, Two-Pass-Fovea, Subspace-Projection Erasure, Infinity Cache on cyclic weights (`0 %`), Door-2 deferral by hot-tier residency (router weight only), bulk-SFT on weak teachers (curated strong-teacher Qwen4-Max/Kimi-K3 only on gaps), MTP v6 never overwritten.
 - **Wave-3B / Block-7A Gate Status (`8b8ab59`):** `50/50` CPU CTests + **`436/436` 2-Pass RX 7900 XTX GPU Parity Gate PASS**; Block 1D, `Phase C-1 Software Full`, 4-scale `OP-Diag`, and 4 Block-7A HTTP routes are **live `[M]`**. `Page-BALSA-64` (`130.00 MiB @ 4M`), `Block-WY GDP-H3` (`−150.9 / −271.7 MiB`), and `Selective Slow-Head CDER` remain opt-in (`=0` default); `NEFON_MOE_SHEXP_PARALLEL_DAG=0` awaits a ROCm 7.2 scratch fix.
 - **Long-prompt greedy determinism & safe guest preemption:** Resolve `>= 1,120`-token uninterrupted baseline non-determinism (observed even on `T0 M=1`) and design a serialized, lock-safe token-boundary preemption path before re-introducing `MEGASLOT_GUEST_PREEMPT=1` (the unsafe lock-bypass path was removed; `TurnGate::Priority::High` queuing remains active).
 - **`EffortLog` `append` mode:** Legacy default remains `MEGASLOT_EFFORT_SWITCH_MODE=exact` (`4/4` PASS on `Swift-v5` vs. `2/4` on `none→high`). In **MegaSlot Studio** on **`Core v6`**, `cap` + Token-`34` mask on `NONE` paired with `append` on `LOW/HIGH/MAX/PERSIST` passed the full 7-turn effort gate at **`96.7%–99.6%`** hit with **exact `0` think tokens on `NONE`**.
@@ -227,3 +227,51 @@ Configuration: **P2-B Fused 3-Slot LoRA=ON** + **`EVICT v3=ON`** + **`Block 3A E
 - **`TurboChip v3` re-evaluation:** Kept opt-in (`NEFON_TURBOCHIP_V3=0`, `NEFON_NEMOCHONK_SPEC_ALWAYS_D0=0`) after live RX 7900 XTX A/B favored legacy scheduling (`200.94 / 208.56` vs. `194.32 / 202.25 wtd tok/s`); re-test on RDNA4 / Blackwell and future `Core` releases.
 - **Stage-1 length-bucketed effort tagging & `LoopCart`:** Ship bucketed effort labels (`0t→none`, `1..550t→low`, `551..1800t→high`, `>1800t→max`), Half-Bit EXL3 `Core v6` checkpoints, and `Slot 2` Power LoopCarts (`MAX_ACTIVE_LOOPERS=1`). See **[Build Your Own Cartridges](Build-Your-Own-Cartridges.md)** to train custom adapters today.
 - **Standalone ROCm `RPATH` polish:** Align `megaslot-serve`'s embedded ROCm `RPATH` with `test_nemochonk_gpu_parity` on dual-ROCm hosts so `LD_LIBRARY_PATH` overrides aren't needed.
+
+---
+
+## 6. Overnight Wave-4C/4D CPU Verification (`04b5ff2..3b62808`) & Morning GPU-GO Checklist
+
+All results below are **CPU-only `[C]`** from the isolated swarm build (`/home/hornung/AI/nemochonk/builds/feat-nemochonk-swarm`), 0 % GPU overnight. **No GPU test was executed** — GPU binaries (incl. new `gdp_vgpr_fold_parity`) are **compiled only, NOT RUN**; morning GPU gate pending. Full log: [`docs/engine_overnight_log_2026_12_23.md`](../engine_overnight_log_2026_12_23.md).
+
+### A. CPU-Safe CTest Status (GPU-safe filter)
+
+`ctest -LE gpu -E "gpu_parity|half_bit_parity|probe|exl3_half_bit_cpu"` → **61/62 PASS**. Sole failure: **`no_fork_or_shell` — pre-existing** (`nefon/csrc/server/main_serve.cpp:93 fork()` in `rocm_wsl_gpu_wakeup`, committed before this wave; not caused by Engine Wave-4C/4D).
+
+### B. New/Updated CPU Test Evidence `[C]`
+
+| Test | Checks | Notes |
+| :--- | :---: | :--- |
+| `test_longctx_1m_cpu` | 519 | 1M/8M safety, prefix capture guard (chain-position cap, pinned-foreign effective cap, whole-chain root restamp), alpha regime bit, LRU model |
+| `test_corev6_audit_dump_cpu` | 48 | `CV6DUMP1` dump + `scripts/eval_core_v6_dump.py` 6-gate evaluator E2E |
+| `test_tombstone_journal_cpu` | 50,524 | bitmap / journal / 0-change certificate / reverse index |
+| `test_ghost_looper_gate_cpu` | 347,987 | Ville session-only + `RunningProductClamp` `M_cur <= 1.25` |
+| `test_lazy_kv_ring_cpu` | 24,788 | unwritten-gap validation |
+| `test_mc_dsa_stein_cpu` | 276 | Stein-MC-DSA |
+| `test_qklt_kv_cpu` | 89,965 | QKLT-K32 / WHT-V2 / V-mean / outlier store / R-QKLT sketch / fail-closed cert bound; exact `204.335 B/tok/layer` → `12.771 GiB` @ `8M×8` |
+| `test_gdp_vgpr_fold_cpu` | 51 | bit-exact `0/8,515,584` over `a=0..32` |
+| `test_tombstone_http_cpu` | 1,537 | bridge caps, `request_id` idempotency, snapshot fsync/ENOENT |
+| `test_fast_apply_optin_cpu` | 59 | W14-1 `NEFON_FAST_APPLY_DRAFT` opt-in |
+| `test_sprint_c_ux_and_config` | 532 | persist P1/P2/P3 guards (`[17/17]`) |
+| `test_nemochonk_cpu` | 291 | early goal-met + `req_start_tp` deadline |
+| `megaslot-clm-pack` | py 16/16 + self-test 73/73 | NFPCK v2 lossless, extraction/hardening fixes |
+
+### C. Morning GPU-GO Checklist (pending — do not claim verified before these run)
+
+1. `test_nemochonk_gpu_parity` 2-pass gate.
+2. 1M native NIAH.
+3. `FastMTP v7` A/B (expected drop pending from G4).
+4. 512K Core-v6 Activation Dump (`NEFON_COREV6_AUDIT_DUMP=dir` + `scripts/eval_core_v6_dump.py`).
+5. `gdp_vgpr_fold_parity` with `NEFON_GDP_VGPR_FOLD=1` (toggle on; init-once, never flip mid-session).
+6. Alpha checks: unset = `0`-ULP vs pre-Wave-4C baseline; set short→`>262144` matches `NEFON_NEMOCHONK_NO_HIP_GRAPH=1` (graph-regime bit).
+7. Prefix-ring gate: small KV budget + full ring → new chat gets prefix hit on 2nd request; dump-enabled decode finishes without capture error.
+8. B2/C3 companion launches on non-live ports `4483`/`4484` (launchers prepared, never executed; Slot 2 unmerged via `--lora-runtime` + `--opdiag-slot2`).
+
+### D. HF Companion Drops (CPU-verified `[C]`, launchers NOT executed)
+
+| Companion | Slot | Config | Training | Held-Out Eval | Verification |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `slot1_b2_living_core_verified/` | 1 (`--lora-slot1`, EMA `adapter_ema/`) | r=64 α=32, SSL arena slot1 stride 3 | 255 steps, avg_loss `0.7135` | heldout_loss **`0.491648`**, ppl **`1.635`** | 0 NaN/Inf, LFS sha256 match; `B2_SUMMARY.json` absent; elapsed `51.69` vs claimed `52.9` min; launcher port `4483` |
+| `slot2_c3_terminal_code_specialist/` | 2 (`--lora-runtime`, unmerged, EMA `adapter_ema/`) | r=64 α=24, slot2 stride 3 | 316 steps, 3,784/6,100 traces, avg_loss **`0.5947`** | slot2 `1.052791`/`2.866` · b1_val `0.501639`/`1.651` · persist_val `0.088229`/`1.092` | 0 NaN/Inf, 19 files; teachers Kimi-K3 2,628 + Qwen4-Max 22 (curated strong-teacher only); launcher port `4484` |
+
+C-4 Science **not trained** (no clean verified strong-teacher science source). Companion dirs under `/home/hornung/AI/nemochonk/models/Core-v6-NemoChonk-95B-REAP352-EXL3-2.675bpw/companion/`.

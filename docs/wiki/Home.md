@@ -35,6 +35,20 @@ MegaSlot organizes local frontier inference into four cleanly separated, zero-fo
 
 ---
 
+## Overnight Engine Sync — Wave-4C/4D + Persist/Audit Fixes (`04b5ff2..3b62808`, CPU-verified `[C]` — morning GPU gate pending)
+
+Pushed overnight to `fork/feat/nemochonk-engine` (0 % GPU, isolated swarm build): `04b5ff2` → `1484f3a` (Wave-4C) → `1551b52` (W4-B3 v2 / Opus Packet #8) → `a0e9547` + `c6093e7` (persistent-chat fixes) → `7b16e47` (Wave-4D) → `364b941` (Audit #1) → `ce21ae2` (Audit1b) → `3b62808` (Audit #2).
+
+- **Wave-4C `[C]`:** native `1M/8M` addressing safety (`nemochonk_1m_safety.hpp`, 140 64-bit `size_t` promotions, `NEFON_NEMOCHONK_IDX_HOST` auto policy VRAM `≤1M` / pinned-host `>1M`, `NEFON_ALLOW_EXTRAP_CTX`), opt-in `NEFON_DSA_PER_HEAD_ALPHA` (`0`-ULP no-op when unset; regime bit in graph keys), opt-in `CoreV6AuditDumper` `CV6DUMP1` + `scripts/eval_core_v6_dump.py` 6-gate evaluator, prefix capture guard (chain-position cap, pinned-foreign effective cap, whole-chain root restamp), `nemochonk_tombstone_journal.hpp`, `NEFON_HTTP_MAX_PAYLOAD_MIB 64..512`.
+- **W4-B3 v2 + persist fixes `[C]`:** `VilleEValueGate` session-level-only (decode-time streaming E-value killed), `RunningProductClamp` `M_cur <= 1.25` over blocks `{17,22,27,32}`, Fixed-Share(`1/T`); budget-notice → no-tool cue + separate `persistent_budget_notice` field, cue-echo hard-stop (48-char window), content anti-loop (union `≥990‰` + lexical `≥300‰` sustained 32 checks, 8 KiB tail, tool-call latch), early goal-met `[VERIFIED]/[GOAL_MET]` rule, request-entry deadline `req_start_tp`.
+- **Wave-4D `[C]`:** `nemochonk_qklt_kv.hpp` (exact **`204.335 B/tok/layer` → `12.771 GiB` @ `8M×8`**; header-only, not yet wired), K3 GDP-fold HIP port (**`145 VGPR, 0/0 spills, 0 LDS, 0 v_dual`**, opt-in `NEFON_GDP_VGPR_FOLD=0`), `megaslot-clm-pack` NFPCK v2 (hardened; server reader open), `NEFON_FAST_APPLY_DRAFT=0`, `nemochonk_tombstone_http.hpp` (routes not yet wired).
+- **Status `[C]`:** CPU-safe ctest **61/62 PASS** (sole fail `no_fork_or_shell` pre-existing, `main_serve.cpp:93`). Opus Window #1 re-audit: Wave-4C + Persist **APPROVE FOR GPU GATE**; Window #2: no P0/P1 in currently-running code (new toggles default off). **GPU tests compiled only, NOT RUN — pending morning GPU gate** (checklist: [Benchmarks §6](Benchmarks-RX-7900-XTX.md)).
+- **HF companions (CPU-verified, launchers NOT executed):** `slot1_b2_living_core_verified/` (Phase B2 Living-Core, Slot 1, r=64 α=32, 255 steps, heldout_loss `0.491648`/ppl `1.635`, port `4483`) + `slot2_c3_terminal_code_specialist/` (Phase C-3 Terminal & Coding, Slot 2, r=64 α=24, 316 steps, avg_loss `0.5947`, curated Kimi-K3 2,628 + Qwen4-Max 22, unmerged, port `4484`). C-4 Science not trained (no clean verified source).
+
+Full log: [`docs/engine_overnight_log_2026_12_23.md`](../engine_overnight_log_2026_12_23.md) · Engine detail: [Architecture §5D](Architecture.md) · Tests & GPU-GO checklist: [Benchmarks §6](Benchmarks-RX-7900-XTX.md)
+
+---
+
 ## Documentation Index
 
 ### Getting Started
