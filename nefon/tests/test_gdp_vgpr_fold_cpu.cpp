@@ -2,8 +2,9 @@
 // W4D-2: K3 GDP-Left-Fold — pure-CPU + ASan/UBSan bit-exactness test
 // ============================================================================
 // Validates the CPU reference implementation (nemochonk_gdp_vgpr_fold.cuh,
-// a bit-exact port of Opus Paket #3's k3_gdp_fold.cl math + cpu_shim semantics)
-// and the NEFON_GDP_VGPR_FOLD opt-in toggle.
+// a bit-exact port of Opus Paket #3's k3_gdp_fold.cl math + cpu_shim semantics),
+// the NEFON_GDP_VGPR_FOLD opt-in toggle (init-once semantics, Audit #2
+// finding 5) and the launcher argument contract (Audit #2 finding 4).
 //
 // Reproduces Paket #3's K3 bit-exactness protocol (src/31_kernel_numerics.py
 // :: k3()): over all accepted-prefix lengths a = 0..32, the fold result must
@@ -28,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -63,47 +65,16 @@ void unset_env_direct(const char* name) {
     unsetenv(name);
 #endif
 }
+void unset_both_spellings() {
+    unset_env_direct("MEGASLOT_GDP_VGPR_FOLD");
+    unset_env_direct("NEFON_GDP_VGPR_FOLD");
+}
 
 // ============================================================================
-// Test 1: toggle / env / default-off behavior
+// Test 1: toggle / env / default-off / init-once semantics (Audit #2 #5)
 // ============================================================================
 void test_toggle() {
-    // Default off: both spellings unset.
-    unset_env_direct("MEGASLOT_GDP_VGPR_FOLD");
-    unset_env_direct("NEFON_GDP_VGPR_FOLD");
-    check_true(!gdp_vgpr_fold_enabled(), "default (unset) must be OFF");
-
-    // NEFON_ legacy spelling.
-    set_env_direct("NEFON_GDP_VGPR_FOLD", "1");
-    check_true(gdp_vgpr_fold_enabled(), "NEFON_GDP_VGPR_FOLD=1 must be ON");
-    set_env_direct("NEFON_GDP_VGPR_FOLD", "0");
-    check_true(!gdp_vgpr_fold_enabled(), "NEFON_GDP_VGPR_FOLD=0 must be OFF");
-    set_env_direct("NEFON_GDP_VGPR_FOLD", "yes");
-    check_true(gdp_vgpr_fold_enabled(), "NEFON_GDP_VGPR_FOLD=yes must be ON");
-    set_env_direct("NEFON_GDP_VGPR_FOLD", "true");
-    check_true(gdp_vgpr_fold_enabled(), "NEFON_GDP_VGPR_FOLD=true must be ON");
-    set_env_direct("NEFON_GDP_VGPR_FOLD", "");
-    check_true(!gdp_vgpr_fold_enabled(), "NEFON_GDP_VGPR_FOLD='' must be OFF");
-    set_env_direct("NEFON_GDP_VGPR_FOLD", "2");
-    check_true(!gdp_vgpr_fold_enabled(), "NEFON_GDP_VGPR_FOLD=2 must be OFF (only 1/y/t accepted)");
-    unset_env_direct("NEFON_GDP_VGPR_FOLD");
-
-    // MEGASLOT_ primary spelling.
-    set_env_direct("MEGASLOT_GDP_VGPR_FOLD", "1");
-    check_true(gdp_vgpr_fold_enabled(), "MEGASLOT_GDP_VGPR_FOLD=1 must be ON");
-    unset_env_direct("MEGASLOT_GDP_VGPR_FOLD");
-
-    // Precedence: MEGASLOT_ wins over NEFON_ when both are set.
-    set_env_direct("NEFON_GDP_VGPR_FOLD", "1");
-    set_env_direct("MEGASLOT_GDP_VGPR_FOLD", "0");
-    check_true(!gdp_vgpr_fold_enabled(), "MEGASLOT=0 must override NEFON=1");
-    set_env_direct("NEFON_GDP_VGPR_FOLD", "0");
-    set_env_direct("MEGASLOT_GDP_VGPR_FOLD", "1");
-    check_true(gdp_vgpr_fold_enabled(), "MEGASLOT=1 must override NEFON=0");
-    unset_env_direct("MEGASLOT_GDP_VGPR_FOLD");
-    unset_env_direct("NEFON_GDP_VGPR_FOLD");
-
-    // parse helper unit checks.
+    // --- parse helper unit checks (pure function, no caching involved) ---
     check_true(!parse_gdp_vgpr_fold_env(nullptr), "parse(nullptr) == false");
     check_true(!parse_gdp_vgpr_fold_env(""), "parse('') == false");
     check_true(parse_gdp_vgpr_fold_env("1"), "parse('1') == true");
@@ -112,29 +83,156 @@ void test_toggle() {
     check_true(!parse_gdp_vgpr_fold_env("0"), "parse('0') == false");
     check_true(!parse_gdp_vgpr_fold_env("no"), "parse('no') == false");
 
-    // Launcher returns false when toggle is off (CPU build: always false).
+    // --- fresh (uncached) resolution: value parsing + MEGASLOT_ precedence ---
+    unset_both_spellings();
+    check_true(!gdp_vgpr_fold_resolve_env(), "resolve: default (unset) must be OFF");
+
+    set_env_direct("NEFON_GDP_VGPR_FOLD", "1");
+    check_true(gdp_vgpr_fold_resolve_env(), "resolve: NEFON_GDP_VGPR_FOLD=1 must be ON");
+    set_env_direct("NEFON_GDP_VGPR_FOLD", "0");
+    check_true(!gdp_vgpr_fold_resolve_env(), "resolve: NEFON_GDP_VGPR_FOLD=0 must be OFF");
+    set_env_direct("NEFON_GDP_VGPR_FOLD", "yes");
+    check_true(gdp_vgpr_fold_resolve_env(), "resolve: NEFON_GDP_VGPR_FOLD=yes must be ON");
+    set_env_direct("NEFON_GDP_VGPR_FOLD", "true");
+    check_true(gdp_vgpr_fold_resolve_env(), "resolve: NEFON_GDP_VGPR_FOLD=true must be ON");
+    set_env_direct("NEFON_GDP_VGPR_FOLD", "");
+    check_true(!gdp_vgpr_fold_resolve_env(), "resolve: NEFON_GDP_VGPR_FOLD='' must be OFF");
+    set_env_direct("NEFON_GDP_VGPR_FOLD", "2");
+    check_true(!gdp_vgpr_fold_resolve_env(), "resolve: NEFON_GDP_VGPR_FOLD=2 must be OFF (only 1/y/t accepted)");
+    unset_env_direct("NEFON_GDP_VGPR_FOLD");
+
+    set_env_direct("MEGASLOT_GDP_VGPR_FOLD", "1");
+    check_true(gdp_vgpr_fold_resolve_env(), "resolve: MEGASLOT_GDP_VGPR_FOLD=1 must be ON");
+    unset_env_direct("MEGASLOT_GDP_VGPR_FOLD");
+
+    // Precedence: MEGASLOT_ wins over NEFON_ when both are set.
+    set_env_direct("NEFON_GDP_VGPR_FOLD", "1");
+    set_env_direct("MEGASLOT_GDP_VGPR_FOLD", "0");
+    check_true(!gdp_vgpr_fold_resolve_env(), "resolve: MEGASLOT=0 must override NEFON=1");
+    set_env_direct("NEFON_GDP_VGPR_FOLD", "0");
+    set_env_direct("MEGASLOT_GDP_VGPR_FOLD", "1");
+    check_true(gdp_vgpr_fold_resolve_env(), "resolve: MEGASLOT=1 must override NEFON=0");
+    unset_both_spellings();
+
+    // --- init-once cache semantics of gdp_vgpr_fold_enabled() ---
+    // First call resolves and caches; later env changes must NOT affect it
+    // (mid-session flip would mix the two incompatible state contracts).
+    gdp_vgpr_fold_reset_toggle_for_testing();
+    unset_both_spellings();
+    check_true(!gdp_vgpr_fold_enabled(), "enabled(): default (unset) must be OFF");
+    set_env_direct("NEFON_GDP_VGPR_FOLD", "1");
+    check_true(!gdp_vgpr_fold_enabled(), "enabled(): cached OFF must ignore later env=1 (parse-once)");
+    gdp_vgpr_fold_reset_toggle_for_testing();
+    check_true(gdp_vgpr_fold_enabled(), "enabled(): after test reset, env=1 must resolve ON");
+    set_env_direct("NEFON_GDP_VGPR_FOLD", "0");
+    check_true(gdp_vgpr_fold_enabled(), "enabled(): cached ON must ignore later env=0 (parse-once)");
+    // MEGASLOT_ precedence is honored at resolve time.
+    set_env_direct("MEGASLOT_GDP_VGPR_FOLD", "0");
+    gdp_vgpr_fold_reset_toggle_for_testing();
+    check_true(!gdp_vgpr_fold_enabled(), "enabled(): MEGASLOT=0 must override NEFON=1 at resolve");
+    // Leave the process in the default-off state for any later tests.
+    unset_both_spellings();
+    gdp_vgpr_fold_reset_toggle_for_testing();
+    check_true(!gdp_vgpr_fold_enabled(), "enabled(): final state must be default OFF");
+
+    // Launcher stub on CPU-only builds always returns false (no GPU).
     std::vector<float> dummy(16, 0.0f);
     check_true(!launch_gdp_vgpr_fold(dummy.data(), dummy.data(), dummy.data(),
                                      dummy.data(), dummy.data(), dummy.data(),
                                      0, 1, nullptr),
-               "launcher must return false when toggle is off");
-    // Invalid shapes also return false.
-    set_env_direct("NEFON_GDP_VGPR_FOLD", "1");
-    check_true(!launch_gdp_vgpr_fold(dummy.data(), dummy.data(), dummy.data(),
-                                     dummy.data(), dummy.data(), dummy.data(),
-                                     0, 0, nullptr),
-               "launcher must return false for mc+m==0");
-    check_true(!launch_gdp_vgpr_fold(nullptr, dummy.data(), dummy.data(),
-                                     dummy.data(), dummy.data(), dummy.data(),
-                                     0, 1, nullptr),
-               "launcher must return false for null state");
-    unset_env_direct("NEFON_GDP_VGPR_FOLD");
+               "CPU stub launcher must return false");
 
-    std::printf("[toggle] env/default-off/precedence checks done\n");
+    std::printf("[toggle] env/default-off/precedence/init-once checks done\n");
 }
 
 // ============================================================================
-// Test 2: bit-exactness over a = 0..32 (Paket #3 protocol, 8,515,584 words)
+// Test 2: launcher argument contract (Audit #2 finding 4)
+// ============================================================================
+// gdp_vgpr_fold_args_valid is the exact gate used by the HIP launcher, so
+// these checks pin the contract without needing a GPU:
+//   - out is required only when m > 0 (commit-only launches pass nullptr),
+//   - mc+m is summed in 64-bit (no int overflow) and bounded by
+//     kGdpVgprFoldMaxTokens (kernel 32-bit index safety),
+//   - negative dimensions and empty launches are rejected,
+//   - state/k/q/bg must be 16-byte aligned (float4 access); v/out are scalar.
+void test_args_contract() {
+    alignas(16) float buf_state[8] = {};
+    alignas(16) float buf_k[8] = {};
+    alignas(16) float buf_v[8] = {};
+    alignas(16) float buf_q[8] = {};
+    alignas(16) float buf_bg[8] = {};
+    alignas(16) float buf_out[8] = {};
+    const float* S = buf_state;
+    const float* K = buf_k;
+    const float* V = buf_v;
+    const float* Q = buf_q;
+    const float* BG = buf_bg;
+    const float* O = buf_out;
+
+    // Valid shapes.
+    check_true(gdp_vgpr_fold_args_valid(S, K, V, Q, BG, O, 0, 1),
+               "contract: mc=0,m=1 with out must be valid");
+    check_true(gdp_vgpr_fold_args_valid(S, K, V, Q, BG, O, 3, 5),
+               "contract: mc=3,m=5 with out must be valid");
+    check_true(gdp_vgpr_fold_args_valid(S, K, V, Q, BG, nullptr, 3, 0),
+               "contract: commit-only mc=3,m=0 with out=nullptr must be valid");
+    check_true(gdp_vgpr_fold_args_valid(S, K, V, Q, BG, nullptr, 0, 0) == false,
+               "contract: mc=0,m=0 (empty launch) must be invalid");
+    check_true(gdp_vgpr_fold_args_valid(S, K, V, Q, BG, O, 466033, 0),
+               "contract: total == kGdpVgprFoldMaxTokens must be valid (boundary)");
+    check_true(gdp_vgpr_fold_args_valid(S, K, V, Q, BG, O, 466032, 1),
+               "contract: total == kGdpVgprFoldMaxTokens via mc+m must be valid");
+
+    // Null buffers.
+    check_true(!gdp_vgpr_fold_args_valid(nullptr, K, V, Q, BG, O, 0, 1),
+               "contract: null state must be invalid");
+    check_true(!gdp_vgpr_fold_args_valid(S, nullptr, V, Q, BG, O, 0, 1),
+               "contract: null k must be invalid");
+    check_true(!gdp_vgpr_fold_args_valid(S, K, nullptr, Q, BG, O, 0, 1),
+               "contract: null v must be invalid");
+    check_true(!gdp_vgpr_fold_args_valid(S, K, V, nullptr, BG, O, 0, 1),
+               "contract: null q must be invalid");
+    check_true(!gdp_vgpr_fold_args_valid(S, K, V, Q, nullptr, O, 0, 1),
+               "contract: null bg must be invalid");
+    check_true(!gdp_vgpr_fold_args_valid(S, K, V, Q, BG, nullptr, 0, 1),
+               "contract: null out with m>0 must be invalid");
+    check_true(gdp_vgpr_fold_args_valid(S, K, V, Q, BG, nullptr, 5, 0),
+               "contract: null out with m==0 (commit-only) must be valid");
+
+    // Dimension guards / overflow (mc+m computed in 64-bit).
+    check_true(!gdp_vgpr_fold_args_valid(S, K, V, Q, BG, O, -1, 1),
+               "contract: negative mc must be invalid");
+    check_true(!gdp_vgpr_fold_args_valid(S, K, V, Q, BG, O, 0, -1),
+               "contract: negative m must be invalid");
+    check_true(!gdp_vgpr_fold_args_valid(S, K, V, Q, BG, O,
+                                         std::numeric_limits<int>::max(),
+                                         std::numeric_limits<int>::max()),
+               "contract: mc+m int overflow must be invalid (64-bit sum)");
+    check_true(!gdp_vgpr_fold_args_valid(S, K, V, Q, BG, O, 466034, 0),
+               "contract: total > kGdpVgprFoldMaxTokens must be invalid");
+    check_true(!gdp_vgpr_fold_args_valid(S, K, V, Q, BG, O, 466033, 1),
+               "contract: total == kGdpVgprFoldMaxTokens+1 must be invalid");
+
+    // Alignment guards: state/k/q/bg are float4-accessed (16B required);
+    // v and out are scalar-accessed (no alignment requirement).
+    check_true(!gdp_vgpr_fold_args_valid(S + 1, K, V, Q, BG, O, 0, 1),
+               "contract: misaligned state must be invalid");
+    check_true(!gdp_vgpr_fold_args_valid(S, K + 1, V, Q, BG, O, 0, 1),
+               "contract: misaligned k must be invalid");
+    check_true(!gdp_vgpr_fold_args_valid(S, K, V, Q + 1, BG, O, 0, 1),
+               "contract: misaligned q must be invalid");
+    check_true(!gdp_vgpr_fold_args_valid(S, K, V, Q, BG + 1, O, 0, 1),
+               "contract: misaligned bg must be invalid");
+    check_true(gdp_vgpr_fold_args_valid(S, K, V + 1, Q, BG, O, 0, 1),
+               "contract: misaligned v must be valid (scalar access)");
+    check_true(gdp_vgpr_fold_args_valid(S, K, V, Q, BG, O + 1, 0, 1),
+               "contract: misaligned out must be valid (scalar access)");
+
+    std::printf("[contract] launcher argument contract checks done\n");
+}
+
+// ============================================================================
+// Test 3: bit-exactness over a = 0..32 (Paket #3 protocol, 8,515,584 words)
 // ============================================================================
 
 // Input tensors for the fold, laid out exactly as the kernel expects.
@@ -291,7 +389,7 @@ void test_bit_exact() {
 }
 
 // ============================================================================
-// Test 3: FP64 oracle sanity (online mode vs FP64 reference)
+// Test 4: FP64 oracle sanity (online mode vs FP64 reference)
 // ============================================================================
 // Independent FP64 implementation of the same fold math. The FP32 CPU
 // reference should match to within FP32 rounding error (~1e-6 relative).
@@ -408,6 +506,7 @@ void test_fp64_oracle() {
 
 int main() {
     test_toggle();
+    test_args_contract();
     test_bit_exact();
     test_fp64_oracle();
 

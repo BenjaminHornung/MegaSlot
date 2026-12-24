@@ -84,6 +84,22 @@ double dot_d(const float* a, const float* b, uint32_t n) {
 }
 double norm_d(const float* a, uint32_t n) { return std::sqrt(dot_d(a, a, n)); }
 
+// Recompute the v3 CRC32 trailer after deliberately corrupting a blob field,
+// so that field-specific validation (not the checksum) is what rejects it.
+void fix_crc(std::vector<uint8_t>& blob) {
+  const uint32_t crc =
+      qk::HybridQkltKvCodec::crc32(blob.data(), blob.size() - qk::HybridQkltKvCodec::kSerChecksumBytes);
+  std::memcpy(blob.data() + blob.size() - qk::HybridQkltKvCodec::kSerChecksumBytes, &crc, 4);
+}
+// Write a u32 into a blob at a byte offset (little-endian, matches the header).
+void poke_u32(std::vector<uint8_t>& blob, size_t off, uint32_t v) {
+  std::memcpy(blob.data() + off, &v, 4);
+}
+// Write an f64 into a blob at a byte offset.
+void poke_f64(std::vector<uint8_t>& blob, size_t off, double v) {
+  std::memcpy(blob.data() + off, &v, 8);
+}
+
 // Low-rank data: out[i*d+:] = sum_{j<r} c[i*r+j] * U[j*d+:] (+ optional noise).
 void make_lowrank(std::vector<float>& out, size_t n, uint32_t d, uint32_t r, TestRng& rng,
                   double noise = 0.0, double mean_shift = 0.0) {
@@ -919,7 +935,9 @@ void test_k_codec_vs_wht() {
       }
     }
     check_certified(codec, 0, K, n, d, Qeval, nq, 11);
-    CHECK(codec.overflow_counter(0) == 0);  // auto mode: cap is the rule
+    // Audit2 P2-7: auto mode now counts overflow too (n - cap dropped tokens,
+    // saturating the 4-bit counter). Was: counter stayed 0 in auto mode.
+    CHECK(codec.overflow_counter(0) == 15);  // n=1024, cap=20 -> 1004 dropped -> saturates
   }
 }
 
@@ -1299,9 +1317,12 @@ void test_v_centering() {
     }
     // truncated blob (mean cut off) is rejected
     CHECK(!c2.read_chunk(0, blob.data(), blob.size() - 1));
-    // flags: mean bit set without the has-value bit -> rejected as malformed
+    // flags: mean bit set without the has-value bit -> rejected as malformed.
+    // (v3: flags at kSerOffFlags; fix_crc so the flags check — not the CRC —
+    // is what rejects the blob.)
     std::vector<uint8_t> bad = blob;
-    bad[32] &= ~0x04u;  // clear flags bit 2 (has_value), keep bit 3 (mean)
+    bad[qk::HybridQkltKvCodec::kSerOffFlags] &= ~0x04u;  // clear has_value, keep mean
+    fix_crc(bad);
     CHECK(!c2.read_chunk(0, bad.data(), bad.size()));
   }
 }
@@ -1384,9 +1405,10 @@ void test_outlier_store() {
       for (uint32_t j = 0; j < d; ++j) K2[i * d + j] *= 200.0f;
     CHECK(c1.encode_keys(0, K2.data(), n));
     CHECK(c1.outlier_count(0) == 15);
-    CHECK(c1.overflow_counter(0) == 15);  // min(15, 3 + 25)
+    // P2-7: counter resets on re-encode, then 40-15=25 dropped -> saturates.
+    CHECK(c1.overflow_counter(0) == 15);  // min(15, 0 + 25)
     CHECK(c1.encode_keys(0, K2.data(), n));
-    CHECK(c1.overflow_counter(0) == 15);  // stays saturated, never wraps
+    CHECK(c1.overflow_counter(0) == 15);  // reset + re-saturate, never wraps
     CHECK(c1.outlier_count(0) == 15);
 
     std::vector<float> Q(8 * d);
@@ -1433,7 +1455,7 @@ void test_outlier_store() {
                 cap, codec.overflow_counter(0));
   }
 
-  // --- auto mode (tau <= 0): top-2 % by residual, counter stays 0 ---
+  // --- auto mode (tau <= 0): top-2 % by residual, counter counts overflow ---
   {
     TestRng rng(0xA070A0DEULL);
     const size_t n = 1024;
@@ -1448,8 +1470,12 @@ void test_outlier_store() {
     CHECK(codec.fit_chunk_basis(0, K.data(), n));
     CHECK(codec.encode_keys(0, K.data(), n));
     CHECK(codec.outlier_count(0) == (size_t)(0.02 * (double)n));
-    CHECK(codec.overflow_counter(0) == 0);
+    // Audit2 P2-7: auto mode counts overflow (n - cap = 1004 dropped -> saturates).
+    CHECK(codec.overflow_counter(0) == 15);
     CHECK(codec.chunk_tau(0) >= 0.0);
+    // Re-encode resets the counter (P2-7), then it saturates again.
+    CHECK(codec.encode_keys(0, K.data(), n));
+    CHECK(codec.overflow_counter(0) == 15);
   }
 
   // --- cap = 0: no store, tau = max residual, bound via sqrt(tau) ---
@@ -1647,8 +1673,9 @@ void test_certified_bound() {
     float kh[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const double b = qk::certified_score_bound(q, kh, 2.0, 4);
     CHECK(std::fabs(b - 5.0 * 2.0 * 1.000001) < 1e-9);  // ||q||=5, guard 1e-6
-    CHECK(qk::certified_score_bound(nullptr, kh, 1.0, 4) == 0.0);
-    CHECK(qk::certified_score_bound(q, kh, 1.0, 0) == 0.0);
+    // Audit2 P2-1: null q / dim==0 fail closed with +inf (was: returned 0.0).
+    CHECK(std::isinf(qk::certified_score_bound(nullptr, kh, 1.0, 4)));
+    CHECK(std::isinf(qk::certified_score_bound(q, kh, 1.0, 0)));
     CHECK(std::isinf(qk::certified_score_bound(
         q, kh, std::numeric_limits<double>::quiet_NaN(), 4)));  // NaN -> +inf
     CHECK(qk::certified_score_bound(q, kh, -1.0, 4) >= 0.0);   // negative -> clamped
@@ -2018,27 +2045,102 @@ void test_serialization() {
   CHECK(!c2.read_chunk(0, buf.data(), 0));                   // empty
   CHECK(!c2.read_chunk(0, nullptr, buf.size()));             // null
   {
+    using C = qk::HybridQkltKvCodec;
     std::vector<uint8_t> bad = buf;
     bad[0] ^= 0xFF;                                           // bad magic
     CHECK(!c2.read_chunk(0, bad.data(), bad.size()));
     bad = buf;
-    std::memset(bad.data() + 4, 0xFF, 4);                     // bad version
+    std::memset(bad.data() + C::kSerOffVersion, 0xFF, 4);     // bad version
     CHECK(!c2.read_chunk(0, bad.data(), bad.size()));
     bad = buf;
-    std::memset(bad.data() + 8, 0xFF, 4);                     // bad dim
+    // Corrupt one payload byte WITHOUT fixing the CRC -> checksum must reject.
+    bad[C::kSerHeaderBytes] ^= 0xFF;
     CHECK(!c2.read_chunk(0, bad.data(), bad.size()));
     bad = buf;
-    std::memset(bad.data() + 56, 0xFF, 4);                    // outlier_count huge
+    poke_u32(bad, C::kSerOffDim, 0xFFFFFFFFu);                // bad dim
+    fix_crc(bad);
+    CHECK(!c2.read_chunk(0, bad.data(), bad.size()));
+    bad = buf;
+    poke_u32(bad, C::kSerOffNoc, 0xFFFFFFFFu);                // outlier_count huge
+    fix_crc(bad);
     CHECK(!c2.read_chunk(0, bad.data(), bad.size()));
     bad = buf;
     bad.push_back(0x00);                                      // trailing garbage
     CHECK(!c2.read_chunk(0, bad.data(), bad.size()));
     bad = buf;
-    bad[32] &= ~0x04u;                                        // mean flag w/o has-value
+    bad[C::kSerOffFlags] &= ~0x04u;                           // mean flag w/o has-value
+    fix_crc(bad);
     CHECK(!c2.read_chunk(0, bad.data(), bad.size()));
     bad = buf;
-    std::memset(bad.data() + 24, 0xFF, 4);                    // n > chunk_tokens
+    bad[C::kSerOffFlags] |= 0x10u;                            // unknown flag bit
+    fix_crc(bad);
     CHECK(!c2.read_chunk(0, bad.data(), bad.size()));
+    bad = buf;
+    poke_u32(bad, C::kSerOffN, 0xFFFFFFFFu);                  // n > chunk_tokens
+    fix_crc(bad);
+    CHECK(!c2.read_chunk(0, bad.data(), bad.size()));
+    // P2-6: NaN tau rejected
+    bad = buf;
+    poke_f64(bad, C::kSerOffTau, std::numeric_limits<double>::quiet_NaN());
+    fix_crc(bad);
+    CHECK(!c2.read_chunk(0, bad.data(), bad.size()));
+    // P2-6: negative tau rejected
+    bad = buf;
+    poke_f64(bad, C::kSerOffTau, -1.0);
+    fix_crc(bad);
+    CHECK(!c2.read_chunk(0, bad.data(), bad.size()));
+    // P2-6: negative norm_log_scale rejected
+    bad = buf;
+    poke_f64(bad, C::kSerOffNormLogScale, -0.5);
+    fix_crc(bad);
+    CHECK(!c2.read_chunk(0, bad.data(), bad.size()));
+    // P2-6: NaN norm_log_scale rejected
+    bad = buf;
+    poke_f64(bad, C::kSerOffNormLogScale, std::numeric_limits<double>::quiet_NaN());
+    fix_crc(bad);
+    CHECK(!c2.read_chunk(0, bad.data(), bad.size()));
+  }
+  // P2-6: seed mismatch -> fingerprint mismatch -> rejected (same stride!)
+  {
+    qk::QkltKVConfig cfg_seed = cfg;
+    cfg_seed.wht_seed = cfg.wht_seed + 1;  // different Hadamard signs, same vstride
+    qk::HybridQkltKvCodec c_seed(cfg_seed);
+    CHECK(c_seed.valid());
+    CHECK(c_seed.value_code_stride() == c1.value_code_stride());  // same stride
+    CHECK(!c_seed.read_chunk(0, buf.data(), buf.size()));
+  }
+  // P2-6: value-codec param mismatch -> fingerprint mismatch -> rejected
+  {
+    qk::QkltKVConfig cfg_vb = cfg;
+    cfg_vb.value_bits = 4;  // different value codec
+    // keep the config valid: 128 dims / 8 groups = 16 dims/group * 4 bits = 64 bits = 8 B
+    qk::HybridQkltKvCodec c_vb(cfg_vb);
+    if (c_vb.valid()) {
+      CHECK(!c_vb.read_chunk(0, buf.data(), buf.size()));
+    }
+  }
+  // P2-6: duplicate outlier indices rejected (strictly increasing required)
+  {
+    using C = qk::HybridQkltKvCodec;
+    if (c1.outlier_count(0) >= 2) {
+      std::vector<uint8_t> bad = buf;
+      // Find the first outlier index in the payload and duplicate the second.
+      // Outlier entries start after: header + mu + lambda + bits + E + D + codes + norms.
+      const size_t d_ = d;
+      const size_t header = C::kSerHeaderBytes;
+      const size_t basis_bytes = d_ * 4 + d_ * 4 + d_ + d_ * d_ * 2 + d_ * d_ * 2;
+      const size_t codes_bytes = n * c1.key_code_stride();
+      const size_t norms_bytes = c1.config().store_residual_norms ? n : 0;
+      const size_t out_off = header + basis_bytes + codes_bytes + norms_bytes;
+      // Read the first two outlier indices, then overwrite the second with the first.
+      uint32_t idx0, idx1;
+      std::memcpy(&idx0, bad.data() + out_off, 4);
+      std::memcpy(&idx1, bad.data() + out_off + 4 + d_ * 2, 4);
+      CHECK(idx0 < idx1);  // original is strictly increasing
+      std::memcpy(bad.data() + out_off + 4 + d_ * 2, &idx0, 4);  // duplicate idx0
+      fix_crc(bad);
+      CHECK(!c2.read_chunk(0, bad.data(), bad.size()));
+    }
   }
   // config mismatch: different chunk_tokens rejects
   {
@@ -2095,6 +2197,417 @@ void test_l2_monotonic() {
 
 }  // namespace
 
+namespace {
+
+// ===========================================================================
+// Suite 11: Audit2 Window #2 P2 regression tests (findings 1-5, 8)
+// ===========================================================================
+void test_audit2_p2() {
+  std::printf("[S11] Audit2 P2 regressions\n");
+  const uint32_t d = 128;
+  const uint32_t CT = 2048;
+  const double inf = std::numeric_limits<double>::infinity();
+
+  // ---- P2-1: certificate fails closed (+inf) for missing/unfitted/out-of-range ----
+  {
+    TestRng rng(0xA22011ULL);
+    const size_t n = 256;
+    std::vector<float> K, Q(4 * d), buf(d);
+    make_lowrank(K, n, d, 16, rng, 0.05);
+    for (float& v : Q) v = static_cast<float>(rng.normal());
+
+    qk::QkltKVConfig cfg;
+    cfg.head_dim = d;
+    cfg.chunk_tokens = CT;
+    qk::HybridQkltKvCodec codec(cfg);
+
+    // invalid codec -> +inf
+    qk::QkltKVConfig bad_cfg = cfg;
+    bad_cfg.chunk_tokens = 0;
+    qk::HybridQkltKvCodec bad_codec(bad_cfg);
+    CHECK(!bad_codec.valid());
+    CHECK(std::isinf(bad_codec.certified_score_bound(Q.data(), 0, 0)));
+
+    // null q -> +inf
+    CHECK(std::isinf(codec.certified_score_bound(nullptr, 0, 0)));
+
+    // missing chunk (never fitted) -> +inf (was: residual 0 -> bound ~1e-30)
+    CHECK(std::isinf(codec.certified_score_bound(Q.data(), 0, 0)));
+    CHECK(std::isinf(codec.certified_score_bound(Q.data(), 7, 0)));
+    CHECK(std::isinf(codec.residual_norm(0, 0)));
+    CHECK(std::isinf(codec.residual_norm(7, 0)));
+
+    // fitted but token out of range -> +inf
+    CHECK(codec.fit_chunk_basis(0, K.data(), n));
+    CHECK(codec.encode_keys(0, K.data(), n));
+    CHECK(std::isinf(codec.certified_score_bound(Q.data(), 0, (uint32_t)n)));
+    CHECK(std::isinf(codec.certified_score_bound(Q.data(), 0, 0xFFFFFFFFu)));
+    CHECK(std::isinf(codec.residual_norm(0, (uint32_t)n)));
+
+    // valid token -> finite bound
+    const double b_ok = codec.certified_score_bound(Q.data(), 0, 0);
+    CHECK(std::isfinite(b_ok) && b_ok >= 0.0);
+
+    // unfitted chunk after fit on a different chunk -> +inf
+    CHECK(std::isinf(codec.certified_score_bound(Q.data(), 3, 0)));
+  }
+
+  // ---- P2-2: outlier without stored norms -> +inf (FP16 clamp unsound) ----
+  {
+    TestRng rng(0xA22022ULL);
+    const size_t n = 512;
+    std::vector<float> K, Q(4 * d);
+    make_lowrank(K, n, d, 16, rng, 0.05);
+    // Force outliers with key components far above the FP16 max 65504.
+    // f32_to_f16_sat clamps the stored key to 65504, so the true residual
+    // ||k - fp16(k)|| can be ~1e5 while 0.01*||k_hat|| ~ 1e3: the old fallback
+    // under-bounded by ~100x. Now: +inf (fail closed).
+    for (size_t i = 0; i < n; i += 32)
+      for (uint32_t j = 0; j < d; ++j) K[i * d + j] = 200000.0f + 1000.0f * j;
+    for (float& v : Q) v = static_cast<float>(rng.normal());
+
+    qk::QkltKVConfig cfg;
+    cfg.head_dim = d;
+    cfg.chunk_tokens = CT;
+    cfg.store_residual_norms = false;  // no stored norms -> fallback path
+    cfg.max_outlier_frac = 0.10f;      // ensure the huge keys become outliers
+    qk::HybridQkltKvCodec codec(cfg);
+    CHECK(codec.fit_chunk_basis(0, K.data(), n));
+    CHECK(codec.encode_keys(0, K.data(), n));
+    CHECK(codec.outlier_count(0) > 0);
+
+    // Find an outlier token and verify the bound is +inf (not the old heuristic).
+    bool found_outlier = false;
+    for (size_t i = 0; i < n; ++i) {
+      if (!codec.is_outlier(0, (uint32_t)i)) continue;
+      found_outlier = true;
+      CHECK(std::isinf(codec.residual_norm(0, (uint32_t)i)));
+      CHECK(std::isinf(codec.certified_score_bound(Q.data(), 0, (uint32_t)i)));
+      break;
+    }
+    CHECK(found_outlier);
+
+    // Non-outlier tokens still get a finite bound via sqrt(tau).
+    bool found_nonoutlier = false;
+    for (size_t i = 0; i < n; ++i) {
+      if (codec.is_outlier(0, (uint32_t)i)) continue;
+      found_nonoutlier = true;
+      const double rn = codec.residual_norm(0, (uint32_t)i);
+      CHECK(std::isfinite(rn) && rn >= 0.0);
+      const double b = codec.certified_score_bound(Q.data(), 0, (uint32_t)i);
+      CHECK(std::isfinite(b) && b >= 0.0);
+      break;
+    }
+    CHECK(found_nonoutlier);
+
+    // With stored norms (default), the same data gives finite bounds everywhere.
+    qk::QkltKVConfig cfg2 = cfg;
+    cfg2.store_residual_norms = true;
+    qk::HybridQkltKvCodec codec2(cfg2);
+    CHECK(codec2.fit_chunk_basis(0, K.data(), n));
+    CHECK(codec2.encode_keys(0, K.data(), n));
+    for (size_t i = 0; i < n; i += 17) {
+      const double b = codec2.certified_score_bound(Q.data(), 0, (uint32_t)i);
+      CHECK(std::isfinite(b) && b >= 0.0);
+    }
+  }
+
+  // ---- P2-3: bound includes the FP32 score-rounding term ----
+  {
+    TestRng rng(0xA22033ULL);
+    const size_t n = 256;
+    std::vector<float> K, Q(4 * d), khat(d);
+    make_lowrank(K, n, d, 16, rng, 0.05);
+    for (float& v : Q) v = static_cast<float>(rng.normal());
+
+    qk::QkltKVConfig cfg;
+    cfg.head_dim = d;
+    cfg.chunk_tokens = CT;
+    qk::HybridQkltKvCodec codec(cfg);
+    CHECK(codec.fit_chunk_basis(0, K.data(), n));
+    CHECK(codec.encode_keys(0, K.data(), n));
+
+    // For every sampled token: bound >= ||q||*||r||*(1+1e-6) + FLT_EPSILON*|score|
+    // (the round_guard term must be present and non-negative).
+    for (size_t qi = 0; qi < 4; ++qi) {
+      for (size_t i = 0; i < n; i += 13) {
+        CHECK(codec.decode_key(0, (uint32_t)i, khat.data()));
+        double nq = 0.0, score = 0.0, r2 = 0.0;
+        for (uint32_t j = 0; j < d; ++j) {
+          const double qv = qk::detail::sanitize_d(Q[qi * d + j]);
+          nq += qv * qv;
+          score += qv * khat[j];
+          const double r = static_cast<double>(K[i * d + j]) - khat[j];
+          r2 += r * r;
+        }
+        nq = std::sqrt(nq);
+        const double rn = std::sqrt(r2);
+        const double bound = codec.certified_score_bound(&Q[qi * d], 0, (uint32_t)i);
+        const double cs_only = nq * rn * (1.0 + 1e-6) + 1e-30;
+        const double flt_eps = static_cast<double>(std::numeric_limits<float>::epsilon());
+        // bound must be >= pure C-S (round_guard >= 0) and must cover the
+        // FP32 cast error: |float(score) - score| <= FLT_EPSILON*|score|.
+        CHECK(bound >= cs_only);
+        const float score_f32 = static_cast<float>(score);
+        const double cast_err = std::fabs(static_cast<double>(score_f32) - score);
+        CHECK(cast_err <= flt_eps * std::fabs(score) + 1e-30);
+        // The total error vs the FP32 score must be within the bound.
+        const double true_score = dot_d(&Q[qi * d], &K[i * d], d);
+        const double total_err = std::fabs(true_score - static_cast<double>(score_f32));
+        CHECK(total_err <= bound + 1e-18 * (1.0 + std::fabs(true_score)));
+      }
+    }
+
+    // Free function: same FP32 guard term.
+    {
+      float q4[4] = {3.0f, 4.0f, 0.0f, 0.0f};
+      float kh4[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+      const double b = qk::certified_score_bound(q4, kh4, 0.0, 4);
+      // ||q||=5, rn=0 -> C-S term ~1e-30; score = 7; guard = FLT_EPS*7.
+      const double flt_eps = static_cast<double>(std::numeric_limits<float>::epsilon());
+      CHECK(b >= flt_eps * 7.0 - 1e-30);
+      CHECK(b <= flt_eps * 7.0 + 1e-20);
+    }
+  }
+
+  // ---- P2-4: basis fit is scale-invariant (relative eigenvalue floor) ----
+  {
+    // For small-scale keys the old absolute 1e-12 clamp flattened the M =
+    // A*Sk*A spectrum (eigenvalues ~ sigma^4): at sigma=1e-3, 124/128 dims
+    // were clamped. With the relative floor (max_ev * 1e-12) the bit
+    // allocation must be identical across scales.
+    auto fit_and_count_clamped = [&](double sigma, uint32_t& clamped, std::vector<uint8_t>& bits) {
+      TestRng rng(0xA22044ULL);
+      const size_t n = 512;
+      std::vector<float> K;
+      make_lowrank(K, n, d, 32, rng, 0.05);
+      for (float& v : K) v = static_cast<float>(static_cast<double>(v) * sigma);
+      qk::QkltKVConfig cfg;
+      cfg.head_dim = d;
+      cfg.chunk_tokens = CT;
+      qk::HybridQkltKvCodec codec(cfg);
+      CHECK(codec.fit_chunk_basis(0, K.data(), n));
+      const qk::QkltBasis* B = codec.chunk_basis(0);
+      CHECK(B != nullptr);
+      if (!B) { clamped = 0; bits.clear(); return; }
+      // Count dims whose lambda sits exactly at the relative floor.
+      float lmax = 0.0f;
+      for (float v : B->lambda) lmax = std::max(lmax, v);
+      const float floor_val = lmax * 1e-12f;
+      clamped = 0;
+      for (float v : B->lambda)
+        if (v <= floor_val * (1.0f + 1e-6f)) ++clamped;
+      bits = B->bits;
+    };
+
+    uint32_t clamped_1 = 0, clamped_3 = 0, clamped_2 = 0;
+    std::vector<uint8_t> bits_1, bits_2, bits_3;
+    fit_and_count_clamped(1.0, clamped_1, bits_1);    // sigma = 1
+    fit_and_count_clamped(0.01, clamped_2, bits_2);   // sigma = 0.01
+    fit_and_count_clamped(0.001, clamped_3, bits_3);  // sigma = 0.001
+
+    std::printf("[S11] P2-4 clamped dims: sigma=1 -> %u, sigma=0.01 -> %u, sigma=0.001 -> %u (d=%u)\n",
+                clamped_1, clamped_2, clamped_3, d);
+    // With the relative floor, small-scale keys must NOT mass-clamp.
+    // (Old code: 7 clamped at sigma=0.01, 124 at sigma=0.001 for d=128.)
+    CHECK(clamped_2 < d / 4);
+    CHECK(clamped_3 < d / 4);
+    // Bit allocation is scale-invariant: identical bits across scales.
+    CHECK(bits_1 == bits_2);
+    CHECK(bits_1 == bits_3);
+
+    // Reconstruction quality at small scale matches the sigma=1 relative error.
+    auto rel_err_at_scale = [&](double sigma) {
+      TestRng rng(0xA22044ULL);
+      const size_t n = 512;
+      std::vector<float> K;
+      make_lowrank(K, n, d, 32, rng, 0.05);
+      for (float& v : K) v = static_cast<float>(static_cast<double>(v) * sigma);
+      qk::QkltKVConfig cfg;
+      cfg.head_dim = d;
+      cfg.chunk_tokens = CT;
+      qk::HybridQkltKvCodec codec(cfg);
+      CHECK(codec.fit_chunk_basis(0, K.data(), n));
+      CHECK(codec.encode_keys(0, K.data(), n));
+      std::vector<float> Khat;
+      decode_all_keys(codec, 0, n, d, Khat);
+      double se = 0.0, st = 0.0;
+      for (size_t i = 0; i < n * d; ++i) {
+        const double diff = static_cast<double>(K[i]) - Khat[i];
+        se += diff * diff;
+        st += static_cast<double>(K[i]) * K[i];
+      }
+      return std::sqrt(se / std::max(st, 1e-300));
+    };
+    const double rel_1 = rel_err_at_scale(1.0);
+    const double rel_small = rel_err_at_scale(0.001);
+    std::printf("[S11] P2-4 rel reconstruction error: sigma=1 -> %.4f, sigma=0.001 -> %.4f\n",
+                rel_1, rel_small);
+    // Scale-invariance: relative error at sigma=0.001 within 2x of sigma=1.
+    // (Old code degraded badly because the clamped spectrum mis-allocated bits.)
+    CHECK(rel_small < 2.0 * rel_1 + 0.05);
+
+    // L2-normalised keys remain safe (the original use case for the floor).
+    {
+      TestRng rng(0xA22044BULL);
+      const size_t n = 256;
+      std::vector<float> K(n * d);
+      for (size_t i = 0; i < n; ++i) {
+        double nrm = 0.0;
+        for (uint32_t j = 0; j < d; ++j) {
+          K[i * d + j] = static_cast<float>(rng.normal());
+          nrm += static_cast<double>(K[i * d + j]) * K[i * d + j];
+        }
+        nrm = std::sqrt(nrm);
+        for (uint32_t j = 0; j < d; ++j) K[i * d + j] = static_cast<float>(K[i * d + j] / nrm);
+      }
+      qk::QkltKVConfig cfg;
+      cfg.head_dim = d;
+      cfg.chunk_tokens = CT;
+      qk::HybridQkltKvCodec codec(cfg);
+      CHECK(codec.fit_chunk_basis(0, K.data(), n));
+      CHECK(codec.encode_keys(0, K.data(), n));
+      std::vector<float> buf(d);
+      for (size_t i = 0; i < n; i += 31) {
+        CHECK(codec.decode_key(0, (uint32_t)i, buf.data()));
+        for (uint32_t j = 0; j < d; ++j) CHECK(std::isfinite(buf[j]));
+      }
+      std::vector<float> Q(4 * d);
+      for (float& v : Q) v = static_cast<float>(rng.normal());
+      check_certified(codec, 0, K, n, d, Q, 4, 7);
+    }
+  }
+
+  // ---- P2-5: extreme chunk indices rejected (no uint32 wrap, no huge alloc) ----
+  {
+    TestRng rng(0xA22055ULL);
+    const size_t n = 64;
+    std::vector<float> K, V(n * d), buf(d);
+    make_lowrank(K, n, d, 8, rng, 0.05);
+    for (float& v : V) v = static_cast<float>(rng.normal());
+
+    qk::QkltKVConfig cfg;
+    cfg.head_dim = d;
+    cfg.chunk_tokens = CT;
+    qk::HybridQkltKvCodec codec(cfg);
+
+    const uint32_t kMax = qk::kMaxChunks;
+    // UINT32_MAX (would wrap idx+1 to 0 -> OOB write without the bound)
+    CHECK(!codec.fit_chunk_basis(0xFFFFFFFFu, K.data(), n));
+    CHECK(!codec.encode_values(0xFFFFFFFFu, V.data(), n));
+    // kMaxChunks itself (first rejected index)
+    CHECK(!codec.fit_chunk_basis(kMax, K.data(), n));
+    CHECK(!codec.encode_values(kMax, V.data(), n));
+    // kMaxChunks - 1 is also rejected in practice only if >= kMaxChunks; it is
+    // allowed by the bound but would allocate ~1M chunks — verify the bound
+    // constant is sane and that exactly kMaxChunks is rejected.
+    CHECK(kMax == (1u << 20));
+    // Large but sub-bound index would force a huge allocation; verify the
+    // accessors are safe (return false/nullptr) without allocating.
+    CHECK(!codec.decode_key(kMax, 0, buf.data()));
+    CHECK(!codec.decode_key(0x7FFFFFFFu, 0, buf.data()));
+    CHECK(codec.certified_score_bound(&K[0], kMax, 0) == inf ||
+          std::isinf(codec.certified_score_bound(&K[0], kMax, 0)));
+    CHECK(std::isinf(codec.residual_norm(kMax, 0)));
+    CHECK(codec.key_codes(kMax) == nullptr);
+    CHECK(codec.outlier_count(kMax) == 0);
+    CHECK(codec.overflow_counter(kMax) == 0);
+
+    // read_chunk with extreme chunk_idx must reject before resizing.
+    // Build a valid blob first, then try to read it at an extreme index.
+    CHECK(codec.fit_chunk_basis(0, K.data(), n));
+    CHECK(codec.encode_keys(0, K.data(), n));
+    CHECK(codec.encode_values(0, V.data(), n));
+    std::vector<uint8_t> blob;
+    CHECK(codec.write_chunk(0, blob));
+    CHECK(!codec.read_chunk(0xFFFFFFFFu, blob.data(), blob.size()));
+    CHECK(!codec.read_chunk(kMax, blob.data(), blob.size()));
+    // And a valid read still works.
+    qk::HybridQkltKvCodec codec2(cfg);
+    CHECK(codec2.read_chunk(0, blob.data(), blob.size()));
+  }
+
+  // ---- P2-8: exact budget formula ----
+  {
+    qk::QkltKVConfig cfg;  // default: d=256, chunk=256K, norms on, center on
+    CHECK(cfg.valid());
+
+    // Exact per-token/layer bytes (norms on, L2 on):
+    //   32 (K) + 96 (V) + 1 (norm) + 64 (L2) + frac*(4+2*d) (outlier)
+    //   + basis/chunk (amortized) + V mean/chunk (amortized)
+    // NB: max_outlier_frac is a float, so use the same float->double value.
+    const double exact = qk::qklt_kv_exact_bytes_per_token_layer(cfg, true);
+    const double frac = static_cast<double>(cfg.max_outlier_frac);
+    const double expected = 32.0 + 96.0 + 1.0 + 64.0 + frac * (4.0 + 2.0 * 256.0) +
+                            265536.0 / 262144.0 + 512.0 / 262144.0;
+    std::printf("[S11] P2-8 exact B/tok/layer (L2+norms) = %.6f (expected %.6f)\n", exact,
+                expected);
+    CHECK(std::fabs(exact - expected) < 1e-6);
+    // Real value ~204.34, clearly above the nominal 202 design target.
+    CHECK(exact > 204.0 && exact < 205.0);
+    CHECK(exact > static_cast<double>(qk::kBytesPerTokenLayerWithL2));
+
+    // Without L2:
+    const double exact_nol2 = qk::qklt_kv_exact_bytes_per_token_layer(cfg, false);
+    CHECK(std::fabs(exact_nol2 - (exact - 64.0)) < 1e-6);
+
+    // Without residual norms:
+    qk::QkltKVConfig cfg_nonorm = cfg;
+    cfg_nonorm.store_residual_norms = false;
+    const double exact_nonorm = qk::qklt_kv_exact_bytes_per_token_layer(cfg_nonorm, true);
+    CHECK(std::fabs(exact_nonorm - (exact - 1.0)) < 1e-6);
+
+    // Without V centering:
+    qk::QkltKVConfig cfg_nocenter = cfg;
+    cfg_nocenter.center_values = false;
+    const double exact_nocenter = qk::qklt_kv_exact_bytes_per_token_layer(cfg_nocenter, true);
+    CHECK(std::fabs(exact_nocenter - (exact - 512.0 / 262144.0)) < 1e-6);
+
+    // 8M x 8 total in GiB (exact formula vs projected_size_bytes source of truth).
+    const double exact_total = qk::qklt_kv_exact_total_bytes(qk::kTokens8M, 8, cfg, true);
+    const double exact_gib = exact_total / 1073741824.0;
+    const size_t proj = qk::HybridQkltKvCodec::projected_size_bytes(qk::kTokens8M, 8, cfg, true);
+    const double proj_gib = qk::qklt_kv_bytes_to_gib(proj);
+    std::printf("[S11] P2-8 8M x 8: exact=%.4f GiB (%.1f B/tok/L), projected=%.4f GiB, nominal=%.4f GiB\n",
+                exact_gib, exact, proj_gib,
+                qk::qklt_kv_bytes_to_gib(qk::qklt_kv_total_bytes(qk::kTokens8M, 8, true)));
+    // Exact formula and projected_size_bytes agree to within 0.1 % (the
+    // projected formula rounds the outlier count down to an integer).
+    CHECK(std::fabs(exact_gib - proj_gib) / proj_gib < 0.001);
+    // Both are well above the nominal 12.625 GiB design target.
+    CHECK(proj_gib > 12.7);
+    CHECK(exact_gib > 12.7);
+    // Nominal target documented as such (Packet #9: ~202 nominal).
+    CHECK(qk::kBytesPerTokenLayerWithL2 == 202);
+    CHECK(qk::kBytesPerTokenLayer == 138);
+
+    // projected_size_bytes is consistent with the exact per-token formula:
+    // per-layer = tokens*per_tok + chunks*basis + outliers*entry + v_means.
+    {
+      const uint64_t tokens = qk::kTokens8M;
+      const uint64_t chunks = tokens / cfg.chunk_tokens;
+      const uint64_t per_tok = cfg.key_code_bytes + cfg.value_code_bytes() +
+                               (cfg.store_residual_norms ? 1u : 0u) + qk::kL2CodeBytes;
+      const uint64_t outliers = static_cast<uint64_t>(0.02 * static_cast<double>(tokens));
+      const uint64_t per_layer = tokens * per_tok +
+                                 chunks * qk::qklt_kv_basis_bytes_per_chunk(cfg.head_dim) +
+                                 outliers * (4ull + 2ull * cfg.head_dim) +
+                                 chunks * cfg.head_dim * 2ull;
+      const uint64_t half = cfg.head_dim / 2;
+      const uint64_t fixed = 2ull * cfg.head_dim * cfg.head_dim * 4 +
+                             5ull * cfg.head_dim * 4 + half * half * 4;
+      const uint64_t manual = 8ull * per_layer + fixed;
+      CHECK(proj == static_cast<size_t>(manual));
+    }
+
+    // basis_bytes helper matches the static member.
+    CHECK(qk::qklt_kv_basis_bytes_per_chunk(256) == qk::HybridQkltKvCodec::basis_bytes(256));
+    CHECK(qk::qklt_kv_basis_bytes_per_chunk(128) == qk::HybridQkltKvCodec::basis_bytes(128));
+  }
+}
+
+}  // namespace
+
 int main() {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);  // line-buffered: keep prints on crash
   test_primitives();
@@ -2109,6 +2622,7 @@ int main() {
   test_sketch();
   test_serialization();
   test_l2_monotonic();
+  test_audit2_p2();
 
   std::printf("[cert] max |q.k-q.k_hat|/(||q||*||r||_true) = %.12f\n", g_max_ratio_true);
   std::printf("[cert] max |q.k-q.k_hat|/certified_bound   = %.12f\n", g_max_ratio_bound);

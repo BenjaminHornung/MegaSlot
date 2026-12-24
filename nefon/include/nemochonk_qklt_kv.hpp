@@ -68,6 +68,10 @@ inline constexpr uint32_t kSketchDim = 128;
 inline constexpr uint32_t kDefaultChunkTokens = 262144;  // 256K-token chunks
 inline constexpr uint32_t kDsaLayers = 8;
 inline constexpr uint64_t kTokens8M = 8ull << 20;        // 8,388,608
+// Audit2 P2-5: explicit cap on chunk indices. Without it, `chunks_.resize(idx+1)`
+// wraps idx+1 to 0 at UINT32_MAX (OOB write) and large idx force huge allocations.
+// 1M chunks x 256K tokens = 256G tokens of headroom — far beyond any deployment.
+inline constexpr uint32_t kMaxChunks = 1u << 20;
 
 inline constexpr size_t kKeyCodeBytes = 32;    // QKLT-K32: 256 bits/token
 inline constexpr size_t kValueCodeBytes = 96;  // WHT-V2 (8 x (32x2bit + fp16 s + fp16 zp))
@@ -78,9 +82,17 @@ inline constexpr size_t kResidualNormBytes = 1;   // uint8 log-quantized residua
 // Report §3.4: 32 + 96 + 10.3 = 138.3 -> budgeted as 138; +64 L2 = 202.3 -> 202.
 // Packet #9: 138 B/tok/layer is the PAYLOAD (K32 + WHT-V2 + 2 % outlier) and
 // excludes the 64 B L2 indexer code; 202 B/tok/layer = 138 + 64 L2.
+//
+// Audit2 P2-8: the constants below are the NOMINAL design target (Packet #9:
+// "138 payload = K32+WHT-V2(96)+2% Outlier, +64 B L2 = ~202 nominal"). They
+// under-count the real footprint (~204.3 B/tok/layer) because they exclude the
+// per-token residual norm (1 B), the exact outlier amortization (10.32 vs 10),
+// the FP16 V chunk-mean (+0.002 B/tok) and the per-chunk FP16 basis (~1.01
+// B/tok). Use qklt_kv_exact_bytes_per_token_layer() / projected_size_bytes()
+// for allocation decisions; projected_size_bytes() is the source of truth.
 inline constexpr size_t kOutlierOverheadNominalBytes = 10;
-inline constexpr size_t kBytesPerTokenLayer = 138;        // payload: 32 + 96 + 10 (NO L2)
-inline constexpr size_t kBytesPerTokenLayerWithL2 = 202;  // payload 138 + 64 B L2
+inline constexpr size_t kBytesPerTokenLayer = 138;        // NOMINAL payload: 32 + 96 + 10 (NO L2)
+inline constexpr size_t kBytesPerTokenLayerWithL2 = 202;  // NOMINAL payload 138 + 64 B L2
 inline constexpr double kSketchOutlierFrac = 0.001;       // 0.1 % sketch outlier table
 inline constexpr size_t kSketchOutlierEntryBytes = 260;   // u32 + 128 x fp16
 inline constexpr size_t kSketchMaxBytes8M = 600ull * 1024ull * 1024ull;  // hard cap
@@ -139,6 +151,13 @@ constexpr size_t qklt_kv_total_bytes(uint64_t tokens, uint32_t layers, bool incl
 // (report §3.4 rounds this to "10,3 B" and budgets 138/202 B).
 constexpr double qklt_kv_outlier_amortized_bytes_exact() noexcept {
   return kOutlierMaxFrac * static_cast<double>(kOutlierEntryBytes);
+}
+
+// Per-chunk FP16 QKLT basis bytes (must match HybridQkltKvCodec::basis_bytes):
+// mu(d*4) + lambda(d*4) + scales(d*4) + bits(d) + E(d*d*2) + D(d*d*2) + 64.
+constexpr size_t qklt_kv_basis_bytes_per_chunk(uint32_t head_dim) noexcept {
+  const size_t d = head_dim;
+  return 4u * d + 4u * d + 4u * d + d + 2u * d * d + 2u * d * d + 64u;
 }
 
 constexpr double qklt_kv_bytes_to_gib(size_t bytes) noexcept {
@@ -554,7 +573,7 @@ struct BitReader {
 struct QkltBasis {
   uint32_t dim = 0;
   std::vector<float> mu;      // dim
-  std::vector<float> lambda;  // dim, descending, >= 1e-12
+  std::vector<float> lambda;  // dim, descending, >= max(lambda)*1e-12 (relative floor)
   std::vector<float> scales;  // dim, sqrt(lambda[j]) * STEP[bits[j]] (0 if bits==0)
   std::vector<uint8_t> bits;  // dim
   std::vector<uint16_t> e_fp16;  // dim*dim row-major
@@ -649,10 +668,21 @@ inline bool fit_basis(QkltBasis& B, const float* keys, size_t n, uint32_t dim,
   // eigh(Sq) -> Q, ev (ascending)
   std::vector<double> SqCopy = Sq, ev, Q;
   if (!sym_eigh(SqCopy, dim, ev, Q)) return false;
-  // A = Q diag(sqrt(ev)) Q^T ; Ai = Q diag(1/sqrt(ev)) Q^T (ev clamped >= 1e-12)
+  // Audit2 P2-4: RELATIVE eigenvalue floor (was absolute 1e-12). M = A*Sk*A has
+  // eigenvalues ~ sigma^4 in the key scale sigma, so an absolute 1e-12 clamp
+  // flattened the spectrum for small-scale keys (124/128 dims clamped at
+  // sigma=1e-3, d=128), degrading the greedy bit allocation. A relative floor
+  // (max_ev * 1e-12) is scale-invariant: L2-normalised keys (ev ~ 1/d) and
+  // tiny keys (ev ~ 1e-12) get identical relative spectra and identical bit
+  // allocations. The certificate is unaffected: residual norms/tau are
+  // measured from the actual encode/decode, whatever the basis.
+  double ev_max = 0.0;
+  for (uint32_t j = 0; j < dim; ++j) ev_max = std::max(ev_max, ev[j]);
+  const double ev_floor = (ev_max > 0.0) ? ev_max * 1e-12 : 1e-300;
+  // A = Q diag(sqrt(ev)) Q^T ; Ai = Q diag(1/sqrt(ev)) Q^T (ev clamped >= ev_floor)
   std::vector<double> A(dd, 0.0), Ai(dd, 0.0);
   for (uint32_t j = 0; j < dim; ++j) {
-    const double e = std::max(ev[j], 1e-12);
+    const double e = std::max(ev[j], ev_floor);
     const double sq = std::sqrt(e);
     const double isq = 1.0 / sq;
     for (uint32_t i = 0; i < dim; ++i) {
@@ -679,12 +709,15 @@ inline bool fit_basis(QkltBasis& B, const float* keys, size_t n, uint32_t dim,
   // eigh(M) -> l ascending, U columns
   std::vector<double> l, U;
   if (!sym_eigh(M, dim, l, U)) return false;
-  // descending order
+  // descending order (relative floor: scale-invariant, see Audit2 P2-4 above)
+  double l_max = 0.0;
+  for (uint32_t j = 0; j < dim; ++j) l_max = std::max(l_max, l[j]);
+  const double l_floor = (l_max > 0.0) ? l_max * 1e-12 : 1e-300;
   std::vector<double> ldesc(dim);
   std::vector<double> Udesc(dd);
   for (uint32_t j = 0; j < dim; ++j) {
     const uint32_t src = dim - 1 - j;
-    ldesc[j] = std::max(l[src], 1e-12);
+    ldesc[j] = std::max(l[src], l_floor);
     for (uint32_t i = 0; i < dim; ++i)
       Udesc[static_cast<size_t>(i) * dim + j] = U[static_cast<size_t>(i) * dim + src];
   }
@@ -1003,6 +1036,57 @@ struct QkltKVConfig {
 };
 
 // ---------------------------------------------------------------------------
+// Audit2 P2-8: EXACT per-token/layer byte accounting (allocation source of
+// truth alongside HybridQkltKvCodec::projected_size_bytes). The nominal
+// 138/202 B constants are the Packet-#9 design target; the real footprint
+// additionally includes the per-token residual norm (1 B), the exact outlier
+// amortization (10.32 B, not the nominal 10), the Packet-#9 FP16 V chunk-mean
+// (head_dim*2 B per chunk) and the per-chunk FP16 QKLT basis.
+//
+// Formula (per token per layer, default d=256, chunk=256K, norms on, L2 on):
+//   K codes          32 B
+//   V codes (WHT-V2) 96 B
+//   residual norm     1 B
+//   outlier table    0.02 * 516 = 10.32 B    (amortized at the full cap)
+//   V chunk-mean     512 / 262144 = 0.00195 B (amortized)
+//   QKLT basis       265536 / 262144 = 1.0129 B (amortized)
+//   L2 code          64 B
+//   ------------------------------------------------
+//   total           ~204.34 B/tok/layer  ->  8M x 8 = ~12.77 GiB
+// ---------------------------------------------------------------------------
+
+// Exact amortized bytes per token per layer for the given config. Per-chunk
+// costs (basis, V mean) are amortized over chunk_tokens; the outlier table is
+// charged at the full max_outlier_frac cap.
+constexpr double qklt_kv_exact_bytes_per_token_layer(const QkltKVConfig& cfg,
+                                                     bool include_l2) noexcept {
+  if (cfg.chunk_tokens == 0 || cfg.head_dim == 0) return 0.0;
+  const double d = static_cast<double>(cfg.head_dim);
+  const double ct = static_cast<double>(cfg.chunk_tokens);
+  double per_tok = static_cast<double>(cfg.key_code_bytes) +
+                   static_cast<double>(cfg.value_code_bytes());
+  if (cfg.store_residual_norms) per_tok += static_cast<double>(kResidualNormBytes);
+  if (include_l2) per_tok += static_cast<double>(kL2CodeBytes);
+  // outlier table at the full cap: frac * (u32 idx + d*fp16 key)
+  per_tok += static_cast<double>(cfg.max_outlier_frac) * (4.0 + 2.0 * d);
+  // per-chunk costs amortized over the chunk
+  per_tok += static_cast<double>(qklt_kv_basis_bytes_per_chunk(cfg.head_dim)) / ct;
+  if (cfg.center_values) per_tok += d * 2.0 / ct;
+  return per_tok;
+}
+
+// Exact total bytes for `tokens` x `layers` (per-chunk fixed costs are
+// amortized into the per-token rate, so this is exact when `tokens` is a
+// multiple of chunk_tokens). For the allocation source of truth use
+// HybridQkltKvCodec::projected_size_bytes.
+constexpr double qklt_kv_exact_total_bytes(uint64_t tokens, uint32_t layers,
+                                           const QkltKVConfig& cfg,
+                                           bool include_l2) noexcept {
+  return static_cast<double>(tokens) * static_cast<double>(layers) *
+         qklt_kv_exact_bytes_per_token_layer(cfg, include_l2);
+}
+
+// ---------------------------------------------------------------------------
 // HybridQkltKvCodec: chunk-local QKLT-K32 for K + WHT-V2 for V + unweighted
 // residual outlier store (2 % cap, 4-bit saturating overflow counter) +
 // per-token residual norms (Packet #7 Cauchy-Schwarz guard).
@@ -1030,6 +1114,7 @@ class HybridQkltKvCodec {
                        const float* queries = nullptr, const float* qweights = nullptr,
                        size_t nq = 0) {
     if (!valid_ || (n > 0 && !keys) || n > cfg_.chunk_tokens) return false;
+    if (chunk_idx >= kMaxChunks) return false;  // Audit2 P2-5
     const uint32_t d = cfg_.head_dim;
     std::vector<double> metric;
     const double* mp = nullptr;
@@ -1054,7 +1139,9 @@ class HybridQkltKvCodec {
         }
       mp = metric.data();
     }
-    KeyChunk& ch = ensure_chunk(chunk_idx);
+    KeyChunk* chp = ensure_chunk(chunk_idx);
+    if (!chp) return false;
+    KeyChunk& ch = *chp;
     if (!detail::fit_basis(ch.basis, keys, n, d, mp, cfg_.ridge_rho,
                            8u * cfg_.key_code_bytes, cfg_.max_bits_per_dim))
       return false;
@@ -1090,6 +1177,7 @@ class HybridQkltKvCodec {
     ch.outlier_keys.clear();
     ch.tau = 0.0;
     ch.norm_log_scale = 0.0;
+    ch.overflow_counter = 0;  // Audit2 P2-7: reset on every re-encode (was: only on fit)
     if (n == 0) return true;
 
     std::vector<double> err(n, 0.0);
@@ -1126,8 +1214,11 @@ class HybridQkltKvCodec {
         return a < b;
       });
       stored.assign(cand.begin(), cand.begin() + cap);
-      if (cfg_.residual_tau > 0.0f) {
-        // 4-bit saturating overflow counter: dropped candidates (flood proof).
+      // 4-bit saturating overflow counter: dropped candidates (flood proof).
+      // Audit2 P2-7: count in AUTO mode too (was: only when residual_tau > 0,
+      // which left the counter permanently 0 in the default config). In auto
+      // mode cand = all n tokens, so dropped = n - cap whenever the cap binds.
+      {
         const uint64_t dropped = static_cast<uint64_t>(cand.size() - cap);
         ch.overflow_counter = static_cast<uint8_t>(std::min<uint64_t>(
             15ull, static_cast<uint64_t>(ch.overflow_counter) + dropped));
@@ -1190,7 +1281,10 @@ class HybridQkltKvCodec {
   // halves the WHT-V2 error on common-mode-heavy V (report: 11.7 % -> 4.6 %).
   bool encode_values(uint32_t chunk_idx, const float* values, size_t n) {
     if (!valid_ || (n > 0 && !values) || n > cfg_.chunk_tokens) return false;
-    KeyChunk& ch = ensure_chunk(chunk_idx);
+    if (chunk_idx >= kMaxChunks) return false;  // Audit2 P2-5
+    KeyChunk* chp = ensure_chunk(chunk_idx);
+    if (!chp) return false;
+    KeyChunk& ch = *chp;
     const uint32_t d = cfg_.head_dim;
     const size_t stride = wht_.code_bytes_per_token();
     ch.value_n = static_cast<uint32_t>(n);
@@ -1275,32 +1369,44 @@ class HybridQkltKvCodec {
   }
 
   // Dequantized per-token residual norm (>= true norm up to fp rounding; the
-  // certified bound adds a guard). Without stored norms: sqrt(tau) for
-  // non-outliers, conservative FP16 bound 0.01*||k_hat||+1e-6 for outliers.
+  // certified bound adds a guard). Audit2 P2-1/P2-2: returns +inf (fail closed)
+  // for missing/unfitted chunks, out-of-range tokens, and for outlier tokens
+  // when residual norms are not stored — the old 0.01*||k_hat||+1e-6 fallback
+  // is unsound once a key component exceeds the FP16 max 65504, because
+  // f32_to_f16_sat clamps the stored key and the true residual ||k - fp16(k)||
+  // can then be arbitrarily larger than 1 % of ||k_hat||.
   double residual_norm(uint32_t chunk_idx, uint32_t token) const {
+    const double inf = std::numeric_limits<double>::infinity();
     const KeyChunk* ch = find_chunk(chunk_idx);
-    if (!ch || !ch->fitted || token >= ch->n) return 0.0;
+    if (!ch || !ch->fitted || token >= ch->n) return inf;  // P2-1: fail closed
     if (!ch->norms.empty()) {
-      if (ch->norm_log_scale <= 0.0) return 0.0;
+      if (std::isnan(ch->norm_log_scale) || ch->norm_log_scale < 0.0) return inf;
+      if (ch->norm_log_scale == 0.0) return 0.0;  // max residual was exactly 0
       const double q = ch->norms[token];
       return std::expm1(q / 255.0 * ch->norm_log_scale);
     }
     const auto it = std::lower_bound(ch->outlier_idx.begin(), ch->outlier_idx.end(), token);
     if (it != ch->outlier_idx.end() && *it == token) {
-      const uint32_t d = cfg_.head_dim;
-      if (score_buf_.size() != d) score_buf_.resize(d);
-      if (!decode_key(chunk_idx, token, score_buf_.data())) return 0.0;
-      double n2 = 0.0;
-      for (uint32_t j = 0; j < d; ++j)
-        n2 += static_cast<double>(score_buf_[j]) * score_buf_[j];
-      return 0.01 * std::sqrt(n2) + 1e-6;
+      // P2-2: outlier without a stored norm -> residual unbounded (FP16 clamp)
+      // -> fail closed with +inf rather than an unsound heuristic.
+      return inf;
     }
+    // Non-outlier without stored norms: ||r||^2 <= tau by construction.
     return std::sqrt(std::max(0.0, ch->tau));
   }
 
-  // Packet #7 guard: |q.k - q.k_hat| <= ||q||_2 * ||r|| (Cauchy-Schwarz).
+  // Packet #7 guard: |q.k - q.k_hat| <= ||q||_2 * ||r|| (Cauchy-Schwarz),
+  // plus an FP32 score-rounding term (Audit2 P2-3): approx_score casts the
+  // double-accumulated dot product to FP32, adding up to ~FLT_EPSILON*|score|
+  // of error that pure Cauchy-Schwarz does not cover (visible for exactly
+  // FP16-representable outliers where ||r||=0 but the FP32 cast still rounds).
+  // Audit2 P2-1: returns +inf (fail closed) for invalid codec, null q,
+  // missing/unfitted chunk, or out-of-range token — never a tight fake bound.
   double certified_score_bound(const float* q, uint32_t chunk_idx, uint32_t token) const {
-    if (!valid_ || !q) return 0.0;
+    const double inf = std::numeric_limits<double>::infinity();
+    if (!valid_ || !q) return inf;  // P2-1: fail closed
+    const KeyChunk* ch = find_chunk(chunk_idx);
+    if (!ch || !ch->fitted || token >= ch->n) return inf;  // P2-1
     const uint32_t d = cfg_.head_dim;
     double nq = 0.0;
     for (uint32_t j = 0; j < d; ++j) {
@@ -1309,8 +1415,18 @@ class HybridQkltKvCodec {
     }
     nq = std::sqrt(nq);
     const double rn = residual_norm(chunk_idx, token);
-    if (std::isnan(rn)) return std::numeric_limits<double>::infinity();
-    return nq * rn * (1.0 + 1e-6) + 1e-30;
+    if (!std::isfinite(rn)) return inf;  // NaN or +inf -> fail closed
+    // P2-3: FP32 score-rounding guard. Compute q.k_hat with the same double
+    // accumulation approx_score uses, then add FLT_EPSILON*|score|.
+    double score = 0.0;
+    if (score_buf_.size() != d) score_buf_.resize(d);
+    if (decode_key(chunk_idx, token, score_buf_.data())) {
+      for (uint32_t j = 0; j < d; ++j)
+        score += static_cast<double>(detail::sanitize_f(q[j])) * score_buf_[j];
+    }
+    const double round_guard =
+        static_cast<double>(std::numeric_limits<float>::epsilon()) * std::fabs(score);
+    return nq * rn * (1.0 + 1e-6) + 1e-30 + round_guard;
   }
 
   bool is_outlier(uint32_t chunk_idx, uint32_t token) const {
@@ -1415,10 +1531,74 @@ class HybridQkltKvCodec {
   }
 
   // ---- serialization (bounded, UB-free, native little-endian) ----
-  // v2: + Packet #9 FP16 V chunk-mean (flags bit 3, head_dim*2 B after the
-  // value codes). v1 blobs are rejected (version mismatch).
-  static constexpr uint32_t kSerVersion = 2;
+  // Audit2 P2-6: v3 adds (a) a config fingerprint (FNV-1a/64 over wht_seed +
+  // value-codec params + dims + flags-affecting config) so a blob written with
+  // a different Hadamard seed or value codec is rejected instead of silently
+  // decoding wrong V; (b) a CRC32 checksum over the whole blob; (c) strict
+  // validation: NaN/negative tau, negative/NaN norm_log_scale, unknown flag
+  // bits, and duplicate/unsorted outlier indices are all rejected.
+  // v1/v2 blobs are rejected (version mismatch).
+  static constexpr uint32_t kSerVersion = 3;
   static constexpr char kSerMagic[4] = {'Q', 'K', 'L', '1'};
+  // v3 header layout (offsets in bytes):
+  //   0  magic[4] | 4 version | 8 fingerprint(u64) | 16 dim | 20 chunk_tokens
+  //  24  kstride  | 28 vstride | 32 n | 36 vn | 40 flags | 44 noc
+  //  48  tau(f64) | 56 norm_log_scale(f64) | 64 overflow(u8) | 65 reserved[3]
+  //  68  payload... | size-4 crc32(u32, over bytes [0, size-4))
+  static constexpr size_t kSerOffVersion = 4;
+  static constexpr size_t kSerOffFingerprint = 8;
+  static constexpr size_t kSerOffDim = 16;
+  static constexpr size_t kSerOffChunkTokens = 20;
+  static constexpr size_t kSerOffKstride = 24;
+  static constexpr size_t kSerOffVstride = 28;
+  static constexpr size_t kSerOffN = 32;
+  static constexpr size_t kSerOffVn = 36;
+  static constexpr size_t kSerOffFlags = 40;
+  static constexpr size_t kSerOffNoc = 44;
+  static constexpr size_t kSerOffTau = 48;
+  static constexpr size_t kSerOffNormLogScale = 56;
+  static constexpr size_t kSerOffOverflow = 64;
+  static constexpr size_t kSerHeaderBytes = 68;
+  static constexpr size_t kSerChecksumBytes = 4;
+  static constexpr uint32_t kSerFlagsKnown = 0x0Fu;  // bits 0..3 only
+
+  // FNV-1a/64 over every config field that changes how a blob is decoded.
+  static uint64_t config_fingerprint(const QkltKVConfig& cfg) noexcept {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&h](uint64_t v) {
+      for (int i = 0; i < 8; ++i) {
+        h ^= (v >> (i * 8)) & 0xFFull;
+        h *= 1099511628211ull;
+      }
+    };
+    mix(cfg.wht_seed);
+    mix(cfg.value_bits);
+    mix(cfg.value_groups);
+    mix(cfg.value_zero_point ? 1ull : 0ull);
+    mix(cfg.center_values ? 1ull : 0ull);
+    mix(cfg.head_dim);
+    mix(cfg.chunk_tokens);
+    mix(cfg.key_code_bytes);
+    mix(cfg.max_bits_per_dim);
+    mix(cfg.store_residual_norms ? 1ull : 0ull);
+    uint32_t fbits = 0;
+    static_assert(sizeof(fbits) == sizeof(cfg.max_outlier_frac));
+    std::memcpy(&fbits, &cfg.max_outlier_frac, 4);
+    mix(fbits);
+    return h;
+  }
+
+  // CRC32 (IEEE 802.3 reflected, poly 0xEDB88320), bitwise — serialization is
+  // not a hot path, so the table-free variant keeps the header self-contained.
+  static uint32_t crc32(const uint8_t* data, size_t len) noexcept {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+      crc ^= data[i];
+      for (int k = 0; k < 8; ++k)
+        crc = (crc & 1u) ? (0xEDB88320u ^ (crc >> 1)) : (crc >> 1);
+    }
+    return crc ^ 0xFFFFFFFFu;
+  }
 
   bool write_chunk(uint32_t chunk_idx, std::vector<uint8_t>& out) const {
     const KeyChunk* ch = find_chunk(chunk_idx);
@@ -1435,9 +1615,11 @@ class HybridQkltKvCodec {
       out.insert(out.end(), b, b + len);
     };
     auto put_u32 = [&](uint32_t v) { put(&v, 4); };
+    auto put_u64 = [&](uint64_t v) { put(&v, 8); };
     auto put_f64 = [&](double v) { put(&v, 8); };
     put(kSerMagic, 4);
     put_u32(kSerVersion);
+    put_u64(config_fingerprint(cfg_));  // P2-6: config fingerprint
     put_u32(d);
     put_u32(cfg_.chunk_tokens);
     put_u32(static_cast<uint32_t>(kstride));
@@ -1449,13 +1631,13 @@ class HybridQkltKvCodec {
     if (ch->has_value) flags |= 4u;
     if (ch->has_value && !ch->value_mean_fp16.empty()) flags |= 8u;  // Packet #9 V mean
     put_u32(flags);
+    put_u32(noc);
     put_f64(ch->tau);
     put_f64(ch->norm_log_scale);
     const uint8_t ovf = ch->overflow_counter;
     put(&ovf, 1);
     const uint8_t res[3] = {0, 0, 0};
     put(res, 3);
-    put_u32(noc);
     put(ch->basis.mu.data(), static_cast<size_t>(d) * 4);
     put(ch->basis.lambda.data(), static_cast<size_t>(d) * 4);
     put(ch->basis.bits.data(), d);
@@ -1470,17 +1652,31 @@ class HybridQkltKvCodec {
     if (vn > 0) put(ch->value_codes.data(), static_cast<size_t>(vn) * vstride);
     if (flags & 8u)  // Packet #9: FP16 V chunk-mean follows the value codes
       put(ch->value_mean_fp16.data(), static_cast<size_t>(d) * 2);
+    // P2-6: CRC32 over the entire blob so far, appended as the last 4 bytes.
+    const uint32_t crc = crc32(out.data(), out.size());
+    put_u32(crc);
     return true;
   }
 
   bool read_chunk(uint32_t chunk_idx, const uint8_t* data, size_t size) {
     if (!valid_ || !data) return false;
+    if (chunk_idx >= kMaxChunks) return false;  // P2-5: reject before any alloc
+    if (size < kSerHeaderBytes + kSerChecksumBytes) return false;
+    // P2-6: verify the CRC32 checksum first — any corruption anywhere in the
+    // blob (header or payload) is rejected before a single field is trusted.
+    {
+      uint32_t stored_crc;
+      std::memcpy(&stored_crc, data + size - kSerChecksumBytes, 4);
+      if (crc32(data, size - kSerChecksumBytes) != stored_crc) return false;
+    }
     const uint32_t d = cfg_.head_dim;
     const size_t kstride = cfg_.key_code_bytes;
     const size_t vstride = wht_.code_bytes_per_token();
+    // The checksum covers the trailer; parse only the header+payload region.
+    const size_t payload_end = size - kSerChecksumBytes;
     size_t pos = 0;
     auto take = [&](size_t len) -> const uint8_t* {
-      if (pos > size || len > size - pos) return nullptr;
+      if (pos > payload_end || len > payload_end - pos) return nullptr;
       const uint8_t* p = data + pos;
       pos += len;
       return p;
@@ -1489,6 +1685,12 @@ class HybridQkltKvCodec {
       const uint8_t* p = take(4);
       if (!p) return false;
       std::memcpy(&v, p, 4);
+      return true;
+    };
+    auto rd_u64 = [&](uint64_t& v) -> bool {
+      const uint8_t* p = take(8);
+      if (!p) return false;
+      std::memcpy(&v, p, 8);
       return true;
     };
     auto rd_f64 = [&](double& v) -> bool {
@@ -1500,20 +1702,31 @@ class HybridQkltKvCodec {
     const uint8_t* magic = take(4);
     if (!magic || std::memcmp(magic, kSerMagic, 4) != 0) return false;
     uint32_t version, dim, chunk_tokens, kstr, vstr, n, vn, flags, noc;
+    uint64_t fingerprint;
     if (!rd_u32(version) || version != kSerVersion) return false;
+    if (!rd_u64(fingerprint) || fingerprint != config_fingerprint(cfg_))
+      return false;  // P2-6: seed/codec/dim mismatch -> reject, never silent
     if (!rd_u32(dim) || dim != d) return false;
     if (!rd_u32(chunk_tokens) || chunk_tokens != cfg_.chunk_tokens) return false;
     if (!rd_u32(kstr) || kstr != kstride) return false;
     if (!rd_u32(vstr) || vstr != vstride) return false;
     if (!rd_u32(n) || n > cfg_.chunk_tokens) return false;
     if (!rd_u32(vn) || vn > cfg_.chunk_tokens) return false;
-    if (!rd_u32(flags) || !(flags & 1u)) return false;
+    // P2-6: reject unknown flag bits; bit 0 (fitted) must be set.
+    if (!rd_u32(flags) || !(flags & 1u) || (flags & ~kSerFlagsKnown)) return false;
+    if (!rd_u32(noc)) return false;
     double tau, nls;
     if (!rd_f64(tau) || !rd_f64(nls)) return false;
+    // P2-6: tau must be finite and non-negative (NaN/negative -> reject).
+    if (!std::isfinite(tau) || tau < 0.0) return false;
+    // P2-6: norm_log_scale must be finite and non-negative. Zero is valid only
+    // when every stored norm byte is also zero (encode writes exactly that);
+    // a zero scale with non-zero norm bytes would dequantize everything to 0
+    // (fail-open), so it is rejected after the norms are read below.
+    if (!std::isfinite(nls) || nls < 0.0) return false;
     const uint8_t* ovf = take(1);
     if (!ovf) return false;
     if (!take(3)) return false;
-    if (!rd_u32(noc)) return false;
     const size_t cap = static_cast<size_t>(std::floor(
         static_cast<double>(cfg_.max_outlier_frac) * static_cast<double>(n)));
     if (noc > cap) return false;  // bounded: reject over-cap tables
@@ -1527,6 +1740,11 @@ class HybridQkltKvCodec {
     if (n && !codes) return false;
     const uint8_t* norms = (flags & 2u) ? take(n) : nullptr;
     if ((flags & 2u) && n && !norms) return false;
+    // P2-6: norm_log_scale == 0 is only consistent with all-zero norm bytes.
+    if ((flags & 2u) && n > 0 && nls == 0.0) {
+      for (uint32_t i = 0; i < n; ++i)
+        if (norms[i] != 0) return false;
+    }
     KeyChunk ch;
     ch.fitted = true;
     ch.n = n;
@@ -1538,16 +1756,25 @@ class HybridQkltKvCodec {
     ch.basis.lambda.resize(d);
     std::memcpy(ch.basis.mu.data(), mu, static_cast<size_t>(d) * 4);
     std::memcpy(ch.basis.lambda.data(), lam, static_cast<size_t>(d) * 4);
+    // P2-6: basis mu/lambda must be finite (corrupt FP32 -> reject).
+    for (uint32_t j = 0; j < d; ++j) {
+      if (!std::isfinite(ch.basis.mu[j]) || !std::isfinite(ch.basis.lambda[j]))
+        return false;
+    }
     ch.basis.bits.assign(bits, bits + d);
     ch.basis.scales.assign(d, 0.0f);
     for (uint32_t j = 0; j < d; ++j) {
       const uint32_t b = ch.basis.bits[j];
       if (b > 12) return false;
       if (b == 0) continue;
-      const float lam = std::min(std::max(ch.basis.lambda[j], 1e-12f), 1e30f);
-      ch.basis.lambda[j] = lam;
+      // Validate (not clamp) the stored FP32 lambda: fit_basis stores
+      // min(ldesc,1e30) with no lower clamp, so read must not invent one
+      // (the old 1e-12f floor broke round-trip for small-eigenvalue bases,
+      // Audit2 P2-4). NaN/negative lambda in the blob is corruption -> reject.
+      const float lamv = ch.basis.lambda[j];
+      if (!std::isfinite(lamv) || lamv < 0.0f) return false;
       ch.basis.scales[j] =
-          std::sqrt(lam) * static_cast<float>(detail::kLloydMaxStep[b]);
+          std::sqrt(lamv) * static_cast<float>(detail::kLloydMaxStep[b]);
     }
     ch.basis.e_fp16.resize(static_cast<size_t>(d) * d);
     ch.basis.d_fp16.resize(static_cast<size_t>(d) * d);
@@ -1560,13 +1787,15 @@ class HybridQkltKvCodec {
     for (uint32_t s = 0; s < noc; ++s) {
       uint32_t idx;
       if (!rd_u32(idx) || idx >= n) return false;
+      // P2-6: strictly increasing => sorted AND duplicate-free (the old code
+      // accepted duplicate outlier indices via std::is_sorted alone).
+      if (s > 0 && idx <= ch.outlier_idx[s - 1]) return false;
       const uint8_t* kb = take(static_cast<size_t>(d) * 2);
       if (!kb) return false;
       ch.outlier_idx[s] = idx;
       std::memcpy(ch.outlier_keys.data() + static_cast<size_t>(s) * d, kb,
                   static_cast<size_t>(d) * 2);
     }
-    if (!std::is_sorted(ch.outlier_idx.begin(), ch.outlier_idx.end())) return false;
     if (flags & 4u) {
       const uint8_t* vc = vn ? take(static_cast<size_t>(vn) * vstride) : nullptr;
       if (vn && !vc) return false;
@@ -1582,8 +1811,8 @@ class HybridQkltKvCodec {
       ch.value_mean_fp16.resize(d);
       std::memcpy(ch.value_mean_fp16.data(), vm, static_cast<size_t>(d) * 2);
     }
-    if (pos != size) return false;  // exact size: reject trailing garbage
-    if (chunk_idx >= chunks_.size()) chunks_.resize(chunk_idx + 1);
+    if (pos != payload_end) return false;  // exact size: reject trailing garbage
+    if (chunk_idx >= chunks_.size()) chunks_.resize(static_cast<size_t>(chunk_idx) + 1u);
     chunks_[chunk_idx] = std::move(ch);
     scratch_.src = nullptr;
     return true;
@@ -1607,9 +1836,12 @@ class HybridQkltKvCodec {
     std::vector<uint16_t> value_mean_fp16;  // Packet #9: dim FP16 chunk mean for V
   };
 
-  KeyChunk& ensure_chunk(uint32_t idx) {
-    if (idx >= chunks_.size()) chunks_.resize(idx + 1);
-    return chunks_[idx];
+  // Audit2 P2-5: nullptr when idx >= kMaxChunks (rejects UINT32_MAX wrap and
+  // huge-allocation indices before any resize). Callers must null-check.
+  KeyChunk* ensure_chunk(uint32_t idx) {
+    if (idx >= kMaxChunks) return nullptr;
+    if (idx >= chunks_.size()) chunks_.resize(static_cast<size_t>(idx) + 1u);
+    return &chunks_[idx];
   }
   const KeyChunk* find_chunk(uint32_t idx) const {
     return idx < chunks_.size() ? &chunks_[idx] : nullptr;
@@ -1632,23 +1864,33 @@ class HybridQkltKvCodec {
 
 // ---------------------------------------------------------------------------
 // Packet #7 Cauchy-Schwarz certified score bound (free function):
-//   |q.k - q.k_hat| = |q.r| <= ||q||_2 * ||r||
-// `k_hat` is accepted for API symmetry (the bound is independent of it).
-// NaN residual norm -> +inf (conservative, never violated).
+//   |q.k - q.k_hat| <= ||q||_2 * ||r|| + FLT_EPSILON*|q.k_hat|
+// The FLT_EPSILON term (Audit2 P2-3) covers the FP32 rounding of the score
+// itself when downstream consumes an FP32 cast of the dot product.
+// `k_hat` is used only for the score-rounding term; null is accepted (term=0).
+// Audit2 P2-1: null q / dim==0 / NaN residual norm -> +inf (fail closed).
 // ---------------------------------------------------------------------------
 inline double certified_score_bound(const float* q, const float* k_hat, double residual_norm,
                                     uint32_t dim) noexcept {
-  (void)k_hat;
-  if (!q || dim == 0) return 0.0;
+  const double inf = std::numeric_limits<double>::infinity();
+  if (!q || dim == 0) return inf;  // P2-1: fail closed (was 0.0)
   double nq = 0.0;
   for (uint32_t i = 0; i < dim; ++i) {
     const double v = detail::sanitize_d(q[i]);
     nq += v * v;
   }
   nq = std::sqrt(nq);
-  if (std::isnan(residual_norm)) return std::numeric_limits<double>::infinity();
+  if (std::isnan(residual_norm)) return inf;
   if (residual_norm < 0.0) residual_norm = 0.0;
-  return nq * residual_norm * (1.0 + 1e-6) + 1e-30;
+  double score = 0.0;
+  if (k_hat) {
+    for (uint32_t i = 0; i < dim; ++i)
+      score += static_cast<double>(detail::sanitize_f(q[i])) *
+               static_cast<double>(detail::sanitize_f(k_hat[i]));
+  }
+  const double round_guard =
+      static_cast<double>(std::numeric_limits<float>::epsilon()) * std::fabs(score);
+  return nq * residual_norm * (1.0 + 1e-6) + 1e-30 + round_guard;
 }
 
 // ---------------------------------------------------------------------------

@@ -694,6 +694,11 @@ inline const std::vector<Spec>& registry() {
                         "Wave 3B: opt-in GDP-H3 chunkwise WY shadow-slot recurrence (default 0)"),
         detail::mk_int("NEFON_GDP_CDER_MODE", "0", 0, 1,
                        "Wave 3B: GDP-H3 CDER mode (0=off, 1=selective slow-head smooth alpha_ref=0.99)"),
+        detail::mk_bool("NEFON_GDP_VGPR_FOLD", "0",
+                        "Wave 4D: opt-in K3 GDP-Left-Fold 0-LDS VGPR-state HIP kernel for "
+                        "MegaSlot Core v6 (gfx1100). Resolved ONCE at init: input preparation "
+                        "and lazy-commit semantics are incompatible with the default GDP-H3 "
+                        "recurrence path, so toggling requires a restart with fresh state"),
         detail::mk_bool("NEFON_LORA_FUSED_CLAMPED_RELU2", "1",
                         "Block 1D: enable fused clamped-ReLU2 in Runtime LoRA (default 1)"),
         detail::mk_bool("NEFON_LORA_VEC4", "1",

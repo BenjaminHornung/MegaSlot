@@ -878,19 +878,24 @@ static void test_apply_layernorm_f32_host() {
 }
 
 // ============================================================================
-// Audit A-2.1: prefix-ring capture LRU model (pinned-foreign cap + root stamp)
+// Audit A-2.1 + B1 (Opus Window #2 P2): prefix-ring capture LRU model
+// (pinned-foreign cap + root stamp)
 //
 // Pure model reproducing the engine's save_prefix_boundaries KV-capture rules:
 //  - ring capacity in blocks (max_ram_blocks from plan_prefix_capture_guard),
 //  - evict_prefix_kv_if_needed: LRU victim among non-pinned entries, with the
 //    engine's all-pinned fallback (LRU overall),
-//  - reverse-order touch of existing chain blocks before insert,
+//  - reverse-order touch of this call's NEW blocks (the engine's blk_entries,
+//    positions [first_blk, chain.size())) before insert,
 //  - position-based candidate selection (prefix_capture_block_within_cap) against
 //    the A-2.1a effective cap (foreign pinned blocks subtracted),
 //  - inserts in increasing chain-position order with last_use = ++clock,
-//  - A-2.1b final reverse-order restamp mirroring stamp_chain_root_last
+//  - final reverse-order restamp mirroring stamp_chain_root_last
 //    (session_parking.hpp): positions high -> low so the root is stamped LAST
-//    and holds the newest last_use.
+//    and holds the newest last_use. B1: the engine restamps the ENTIRE chain
+//    (resolve_prefix_hashes_locked 0..last_blk-1 + touch_chain_root_last_locked),
+//    not just the newly captured blocks — modelled via ModelRootStampMode so the
+//    pre-B1 new-only behavior can be contrasted in the same model.
 // Hash ids are small ints; `resident` models ResidentMap (current-sequence hash
 // per position) for the own-chain predicate resident_.matches(block_idx, hash).
 // ============================================================================
@@ -964,28 +969,49 @@ struct ModelCaptureOut {
     hs::PrefixCaptureGuardPlan effective_guard{};
 };
 
+// Root-restamp modes modeling the engine's save_prefix_boundaries tail:
+//  - kModelNoRestamp:         pre-A-2.1b engine (no final restamp at all)
+//  - kModelRestampNewOnly:    Audit1b engine, pre-B1: restamp only the newly
+//                             captured positions [first_blk, chain.size())
+//  - kModelRestampWholeChain: B1-fixed engine: resolve_prefix_hashes_locked over
+//                             0..last_blk-1 + touch_chain_root_last_locked, i.e.
+//                             restamp the ENTIRE chain root-last.
+enum ModelRootStampMode {
+    kModelNoRestamp = 0,
+    kModelRestampNewOnly = 1,
+    kModelRestampWholeChain = 2,
+};
+
 // Models one save_prefix_boundaries KV capture of `chain` (hash id per position,
-// position 0 = root). pinned_cap_fix / root_stamp_fix toggle the A-2.1a / A-2.1b
-// fixes so pre-fix behavior can be contrasted in the same model.
+// position 0 = root). Positions [0, first_blk) were captured on earlier turns;
+// [first_blk, chain.size()) are the blocks newly captured by this call (the
+// engine's blk_entries). pinned_cap_fix toggles the A-2.1a effective cap;
+// root_stamp_mode selects the final-restamp behavior so pre-fix behavior can be
+// contrasted in the same model.
 static ModelCaptureOut model_capture(ModelRing& ring, const std::vector<int>& resident,
                                      const std::vector<int>& chain, bool disk_spill,
-                                     bool pinned_cap_fix, bool root_stamp_fix) {
+                                     bool pinned_cap_fix, ModelRootStampMode root_stamp_mode,
+                                     int first_blk = 0) {
     ModelCaptureOut out;
     ring.disk_spill = disk_spill;
     const hs::PrefixCaptureGuardPlan guard =
         hs::plan_prefix_capture_guard(ring.cap_blocks, 1, disk_spill);
+    const int n = static_cast<int>(chain.size());
+    first_blk = std::max(0, std::min(first_blk, n));
 
-    // Touch existing blocks in reverse order so the root stays newest (engine loop).
-    for (int idx = static_cast<int>(chain.size()) - 1; idx >= 0; --idx) {
+    // Touch existing NEW blocks in reverse order (engine loop over blk_entries):
+    // among this call's blocks the lower position stays newest.
+    for (int idx = n - 1; idx >= first_blk; --idx) {
         const auto it = ring.entries.find(chain[size_t(idx)]);
         if (it != ring.entries.end()) {
             it->second.last_use = ++ring.clock;
             it->second.block_idx = idx;
         }
     }
-    // need_save: chain positions whose hash is not in the ring.
+    // need_save: NEW chain positions whose hash is not in the ring (the engine
+    // never re-captures positions below first_blk, even if they were evicted).
     std::vector<int> need_save;
-    for (int b = 0; b < static_cast<int>(chain.size()); ++b) {
+    for (int b = first_blk; b < n; ++b) {
         if (!ring.present(chain[size_t(b)])) need_save.push_back(b);
     }
     // A-2.1a: foreign pinned blocks reduce the effective cap.
@@ -1014,9 +1040,16 @@ static ModelCaptureOut model_capture(ModelRing& ring, const std::vector<int>& re
     for (int b : out.selected_positions) {
         ring.insert(chain[size_t(b)], b);
     }
-    // A-2.1b: final reverse-order restamp (stamp_chain_root_last semantics).
-    if (root_stamp_fix) {
-        for (int b = static_cast<int>(chain.size()) - 1; b >= 0; --b) {
+    // Final reverse-order restamp (stamp_chain_root_last semantics), mode-dependent.
+    if (root_stamp_mode == kModelRestampWholeChain) {
+        // B1-fixed engine: whole chain 0..n-1, root stamped last (newest).
+        for (int b = n - 1; b >= 0; --b) {
+            const auto it = ring.entries.find(chain[size_t(b)]);
+            if (it != ring.entries.end()) it->second.last_use = ++ring.clock;
+        }
+    } else if (root_stamp_mode == kModelRestampNewOnly) {
+        // Audit1b engine (pre-B1): only this call's newly captured positions.
+        for (int b = n - 1; b >= first_blk; --b) {
             const auto it = ring.entries.find(chain[size_t(b)]);
             if (it != ring.entries.end()) it->second.last_use = ++ring.clock;
         }
@@ -1087,7 +1120,7 @@ static void test_prefix_ring_lru_model() {
         for (int h = 1; h <= 4; ++h) ring.insert(h, h - 1); // foreign, stamps 1..4
         const std::vector<int> chain = {100, 101, 102, 103, 104, 105};
         const std::vector<int> resident = chain;
-        const auto out = model_capture(ring, resident, chain, false, true, true);
+        const auto out = model_capture(ring, resident, chain, false, true, kModelRestampWholeChain);
         check(out.selected_positions == std::vector<int>({0, 1, 2, 3}),
               "(a) selects leading 4 of 6 chain positions");
         check(out.pinned_foreign == 0, "(a) no pinned foreign blocks");
@@ -1112,14 +1145,14 @@ static void test_prefix_ring_lru_model() {
 
         // Pre-fix (cap NOT reduced): selects 6 -> inserting evicts its own root.
         ModelRing ring_bad = ring;
-        const auto bad = model_capture(ring_bad, resident, chain, false, false, true);
+        const auto bad = model_capture(ring_bad, resident, chain, false, false, kModelRestampWholeChain);
         check(bad.selected_positions.size() == 6,
               "(b) pre-fix selects 6 (cap ignores pinned foreign)");
         check(!ring_bad.present(100),
               "(b) pre-fix: own root block 0 evicted by own insert (the bug)");
 
         // Fixed: effective cap 6-2=4 -> truncated to fit exactly, no self-eviction.
-        const auto out = model_capture(ring, resident, chain, false, true, true);
+        const auto out = model_capture(ring, resident, chain, false, true, kModelRestampWholeChain);
         check(out.pinned_foreign == 2, "(b) pinned foreign counted == 2");
         check(out.effective_guard.max_ram_blocks == 4, "(b) effective cap == 6-2 == 4");
         check(out.selected_positions == std::vector<int>({0, 1, 2, 3}),
@@ -1143,7 +1176,7 @@ static void test_prefix_ring_lru_model() {
         for (int h = 3; h <= 5; ++h) ring.insert(h, h - 1); // foreign non-pinned (full)
         const std::vector<int> chain = {100, 101, 102, 103, 104, 105, 106, 107};
         const std::vector<int> resident = chain; // position 0 owns hash 100
-        const auto out = model_capture(ring, resident, chain, false, true, true);
+        const auto out = model_capture(ring, resident, chain, false, true, kModelRestampWholeChain);
         check(out.pinned_foreign == 2,
               "(b2) own-chain pinned root excluded from foreign count");
         check(out.effective_guard.max_ram_blocks == 4, "(b2) effective cap == 6-2 == 4");
@@ -1160,7 +1193,7 @@ static void test_prefix_ring_lru_model() {
         ring.cap_blocks = 4;
         const std::vector<int> chain_a = {100, 101, 102, 103};
         const std::vector<int> resident_a = chain_a;
-        model_capture(ring, resident_a, chain_a, false, true, true);
+        model_capture(ring, resident_a, chain_a, false, true, kModelRestampWholeChain);
         const auto* e0 = ring.find_entry(100);
         const auto* e1 = ring.find_entry(101);
         const auto* e2 = ring.find_entry(102);
@@ -1184,7 +1217,7 @@ static void test_prefix_ring_lru_model() {
         // Pre-fix ordering (no final restamp): root is OLDEST -> evicted first.
         ModelRing ring_bad;
         ring_bad.cap_blocks = 4;
-        model_capture(ring_bad, resident_a, chain_a, false, true, false);
+        model_capture(ring_bad, resident_a, chain_a, false, true, kModelNoRestamp);
         const auto* b0 = ring_bad.find_entry(100);
         const auto* b3 = ring_bad.find_entry(103);
         check(b0 && b3 && b0->last_use < b3->last_use,
@@ -1204,7 +1237,7 @@ static void test_prefix_ring_lru_model() {
         const std::vector<int> chain = {100, 101, 102, 103, 104, 105, 106, 107};
         const std::vector<int> resident = chain;
 
-        const auto out = model_capture(ring, resident, chain, true, true, true);
+        const auto out = model_capture(ring, resident, chain, true, true, kModelRestampWholeChain);
         check(!out.effective_guard.truncate_to_ram_cap,
               "(d) spill guard does not truncate");
         check(out.effective_guard.max_ram_blocks == 4,
@@ -1219,11 +1252,61 @@ static void test_prefix_ring_lru_model() {
         ring2.disk_spill = true;
         for (int h = 1; h <= 4; ++h) ring2.insert(h, h - 1);
         ring2.pin(1); ring2.pin(2);
-        const auto out2 = model_capture(ring2, resident, chain, true, false, true);
+        const auto out2 = model_capture(ring2, resident, chain, true, false, kModelRestampWholeChain);
         check(out2.selected_positions == out.selected_positions,
               "(d) selection identical with/without pinned-cap fix on spill path");
         check(ring.spilled > 0, "(d) evictions spill to disk (modeled as persisted)");
         check(ring.present(1) && ring.present(2), "(d) pinned foreign never evicted");
+    }
+
+    // ---- (e) B1 multi-turn: turn 1 captures blocks 0..1, turn 2 captures blocks
+    //     2..3 (first_blk=2), then another chat inserts. Whole-chain restamp keeps
+    //     the root newest across turns so the root survives and the tail is never
+    //     stranded; the pre-B1 new-only restamp lets the turn-2 tail become newer
+    //     than the turn-1 root, so the other chat evicts the root first and
+    //     strands the tail (the B1 bug). ----
+    {
+        const std::vector<int> chain_t1 = {100, 101};
+        const std::vector<int> chain_t2 = {100, 101, 102, 103};
+        const std::vector<int> resident_t2 = chain_t2;
+
+        // Fixed engine (whole-chain restamp on both turns).
+        ModelRing ring;
+        ring.cap_blocks = 4;
+        model_capture(ring, chain_t1, chain_t1, false, true, kModelRestampWholeChain, 0);
+        model_capture(ring, resident_t2, chain_t2, false, true, kModelRestampWholeChain, 2);
+        const auto* f0 = ring.find_entry(100);
+        const auto* f1 = ring.find_entry(101);
+        const auto* f2 = ring.find_entry(102);
+        const auto* f3 = ring.find_entry(103);
+        check(f0 && f1 && f2 && f3, "(e) fixed: chain fully resident after turn 2");
+        check(f0 && f1 && f2 && f3 &&
+              f0->last_use > f1->last_use && f1->last_use > f2->last_use &&
+              f2->last_use > f3->last_use,
+              "(e) fixed: whole-chain restamp keeps the root newest across turns");
+        ring.insert(200, 0);
+        ring.insert(201, 0);
+        check(ring.present(100) && ring.present(101),
+              "(e) fixed: root block 0 (and block 1) survive another chat's inserts");
+        check(!ring.present(102) && !ring.present(103),
+              "(e) fixed: tail evicted first — surviving leading prefix stays restorable");
+        check(ring.present(200) && ring.present(201), "(e) fixed: chat B blocks resident");
+
+        // Audit1b engine (pre-B1): restamp only the newly captured positions.
+        ModelRing ring_bad;
+        ring_bad.cap_blocks = 4;
+        model_capture(ring_bad, chain_t1, chain_t1, false, true, kModelRestampNewOnly, 0);
+        model_capture(ring_bad, resident_t2, chain_t2, false, true, kModelRestampNewOnly, 2);
+        const auto* b0 = ring_bad.find_entry(100);
+        const auto* b2 = ring_bad.find_entry(102);
+        check(b0 && b2 && b2->last_use > b0->last_use,
+              "(e) pre-B1: turn-2 tail is newer than the turn-1 root (the bug)");
+        ring_bad.insert(200, 0);
+        ring_bad.insert(201, 0);
+        check(!ring_bad.present(100),
+              "(e) pre-B1: another chat evicts the root before the tail");
+        check(ring_bad.present(102) && ring_bad.present(103),
+              "(e) pre-B1: tail stranded without its root (hash-chained, unrestorable)");
     }
 }
 

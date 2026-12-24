@@ -140,6 +140,17 @@ else()
     )
 endif()
 
+# Audit2 A2: ship the GDP-fold kernel with VOPD dual-issue disabled and FP
+# contraction off. The audited envelope (0 v_dual, 145 VGPR, 0/0 spills, 0 LDS)
+# only holds with -amdgpu-enable-vopd=0; without it the shipped object emits
+# 138 v_dual instructions. Genex guards the flags to HIP compilation only.
+if(NEFON_USE_HIP)
+    set_source_files_properties(
+        csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu
+        PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0;-ffp-contract=off>"
+    )
+endif()
+
 add_library(nefon_core STATIC ${NEFON_CORE_SOURCES})
 target_compile_definitions(nefon_core PUBLIC NEFON_VERSION="${PROJECT_VERSION}")
 target_compile_definitions(nefon_core PUBLIC MEGASLOT_VERSION="${PROJECT_VERSION}")
@@ -685,6 +696,24 @@ if(BUILD_TESTING)
     target_include_directories(test_gdp_vgpr_fold_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_gdp_vgpr_fold_cpu COMMAND test_gdp_vgpr_fold_cpu)
+
+    # GPU parity (Audit2 A2): shipped GDP-fold kernel vs CPU reference (bit-exact)
+    # and vs the H3 recurrence path (tolerance). Labelled "gpu" so CPU-safe
+    # ctest -LE gpu excludes it; compiles here, runs only in the GPU gate.
+    if(NEFON_USE_HIP)
+        set_source_files_properties(tests/test_gdp_vgpr_fold_parity.cu PROPERTIES LANGUAGE HIP)
+        add_executable(test_gdp_vgpr_fold_parity tests/test_gdp_vgpr_fold_parity.cu)
+        target_link_libraries(test_gdp_vgpr_fold_parity PRIVATE nefon_core)
+        add_test(NAME gdp_vgpr_fold_parity COMMAND test_gdp_vgpr_fold_parity)
+        set_tests_properties(gdp_vgpr_fold_parity PROPERTIES LABELS "gpu")
+    endif()
+
+    # Audit2 A3: NFPCK v2 CLM packer Python contract test (drives the built binary).
+    if(Python3_FOUND AND TARGET megaslot-clm-pack)
+        add_test(NAME megaslot_clm_pack_py
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_megaslot_clm_pack.py
+                         $<TARGET_FILE:megaslot-clm-pack>)
+    endif()
 
     # CPU-only: Wave-4D tombstone-journal HTTP/state bridge contract suite.
     add_executable(test_tombstone_http_cpu tests/test_tombstone_http_cpu.cpp)

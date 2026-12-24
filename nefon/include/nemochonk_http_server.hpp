@@ -1693,9 +1693,11 @@ inline bool persistent_marker_word_is_negation(const char* word, size_t wlen) no
 // when one of the up-to-two words preceding the marker on the SAME line and the
 // SAME sentence is a negation (see persistent_marker_word_is_negation), the
 // marker does not count, so "Not yet [VERIFIED]" is not a goal-met signal;
-// B-3.4b: the backward scan stops at sentence boundaries ('.', '!', '?', ';',
-// ':'), so "No open issues yet. [VERIFIED]" IS accepted (the negation belongs
-// to the previous sentence). (This end-anchored rule subsumes the old 64-char
+// B-3.4b: the backward scan stops at sentence boundaries ('.', '!', '?', ';'),
+// so "No open issues yet. [VERIFIED]" IS accepted (the negation belongs
+// to the previous sentence). B4 (Opus Window #2 P2): ':' is deliberately NOT
+// a boundary — "Not yet: [VERIFIED]" keeps the negation in the SAME sentence
+// and must NOT count as goal met. (This end-anchored rule subsumes the old 64-char
 // tail-window substring check: an end-anchored marker always lies within it.)
 inline bool has_persistent_goal_met_marker(const std::string& text) noexcept {
     size_t end = text.size();
@@ -1727,7 +1729,8 @@ inline bool has_persistent_goal_met_marker(const std::string& text) noexcept {
         }
         if (!eq) continue;
         // Negation guard: scan back up to 2 words on the same line (never cross
-        // '\n') and never across a sentence boundary ('.', '!', '?', ';', ':'),
+        // '\n') and never across a sentence boundary ('.', '!', '?', ';' — B4:
+        // ':' is NOT a boundary, so "Not yet: [VERIFIED]" stays negated),
         // so "No open issues yet. [VERIFIED]" is accepted while
         // "Not yet [VERIFIED]" is still rejected.
         size_t pos = mstart;
@@ -1737,7 +1740,9 @@ inline bool has_persistent_goal_met_marker(const std::string& text) noexcept {
                    !std::isalnum(static_cast<unsigned char>(text[pos - 1])) &&
                    text[pos - 1] != '\'') {
                 const char c = text[pos - 1];
-                if (c == '.' || c == '!' || c == '?' || c == ';' || c == ':') {
+                // B4 (Opus Window #2 P2): ':' is NOT a sentence boundary here —
+                // "Not yet: [VERIFIED]" must keep its negation (same sentence).
+                if (c == '.' || c == '!' || c == '?' || c == ';') {
                     sentence_boundary = true;
                     break;
                 }
@@ -2034,6 +2039,73 @@ inline int count_cue_notice_fragment_repeats(const std::string& recent_content_t
     return best;
 }
 
+// B3 (Opus Window #2 P2): Unicode-aware letter detection for the content loop
+// guard's lexical-density metric. The old byte scan counted only ASCII a-z/A-Z,
+// so paragraph loops in Cyrillic, CJK, Hangul, kana or Latin-1 text never
+// reached the 300‰ lexical gate and were never cut. Decodes UTF-8 properly
+// (invalid/truncated sequences are skipped and never count as letters) and
+// treats these code-point ranges as alphabetic:
+//   - ASCII A-Z / a-z
+//   - Latin-1 letters U+00C0..U+00D6, U+00D8..U+00F6, U+00F8..U+00FF (excl. x/div)
+//   - Latin Extended-A/B U+0100..U+024F
+//   - Greek U+0391..U+03A9, U+03B1..U+03C9
+//   - Cyrillic U+0400..U+04FF
+//   - Armenian U+0531..U+0556, Hebrew U+05D0..U+05EA, Arabic U+0621..U+064A
+//   - Hangul Jamo U+1100..U+11FF, Hangul syllables U+AC00..U+D7AF
+//   - Hiragana U+3041..U+3096, Katakana U+30A1..U+30FA
+//   - CJK Ext-A U+3400..U+4DBF, CJK unified ideographs U+4E00..U+9FFF
+inline bool is_unicode_letter_cp(uint32_t cp) noexcept {
+    if (cp < 0x80) {
+        return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z');
+    }
+    return (cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00F6) ||
+           (cp >= 0x00F8 && cp <= 0x00FF) || (cp >= 0x0100 && cp <= 0x024F) ||
+           (cp >= 0x0391 && cp <= 0x03A9) || (cp >= 0x03B1 && cp <= 0x03C9) ||
+           (cp >= 0x0400 && cp <= 0x04FF) || (cp >= 0x0531 && cp <= 0x0556) ||
+           (cp >= 0x05D0 && cp <= 0x05EA) || (cp >= 0x0621 && cp <= 0x064A) ||
+           (cp >= 0x1100 && cp <= 0x11FF) || (cp >= 0x3041 && cp <= 0x3096) ||
+           (cp >= 0x30A1 && cp <= 0x30FA) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+           (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF);
+}
+
+// True when the decoded piece contains at least one letter (ASCII or Unicode;
+// see is_unicode_letter_cp). UTF-8 is decoded sequence by sequence; malformed
+// bytes are skipped and never count as letters (fail-open per byte).
+inline bool piece_contains_letter(const std::string& piece) noexcept {
+    for (size_t i = 0; i < piece.size();) {
+        const unsigned char c = static_cast<unsigned char>(piece[i]);
+        if (c < 0x80) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return true;
+            ++i;
+            continue;
+        }
+        uint32_t cp = 0;
+        size_t len = 0;
+        if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; len = 2; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; len = 3; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; len = 4; }
+        else { ++i; continue; } // stray continuation byte: not a letter
+        if (i + len > piece.size()) break; // truncated sequence at piece end
+        bool ok = true;
+        for (size_t j = 1; j < len; ++j) {
+            const unsigned char cc = static_cast<unsigned char>(piece[i + j]);
+            if ((cc & 0xC0) != 0x80) { ok = false; break; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (!ok) { ++i; continue; }
+        // Reject overlong forms, surrogates and out-of-range code points.
+        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
+            (len == 4 && cp < 0x10000) || cp > 0x10FFFF ||
+            (cp >= 0xD800 && cp <= 0xDFFF)) {
+            ++i;
+            continue;
+        }
+        if (is_unicode_letter_cp(cp)) return true;
+        i += len;
+    }
+    return false;
+}
+
 // B1 (Opus Window #1, Scope 3) + B-3.1a/b/c (Opus Window #1 re-audit P2):
 // content-phase anti-loop guard with UNION window-coverage semantics.
 // Replaces the old "trailing 24-gram repeated 4x anywhere in the window"
@@ -2057,19 +2129,32 @@ inline int count_cue_notice_fragment_repeats(const std::string& recent_content_t
 //     exactly 4 repeats of Studio's 265-byte STUDIO NOTICE, so one extra
 //     sentence per cycle dropped the count below threshold and the echo loop
 //     never stopped), plus any caller-passed text (max of both counts).
-//  4. Coverage prong (B-3.1a + B-3.1c): stop when the UNION window coverage
+//  4. Coverage prong (B-3.1a + B-3.1c + B3): stop when the UNION window coverage
 //     metric (below) is >= kCoveragePermille AND the window's natural-language
-//     lexical density (alphabetic word-token ratio, below) is >=
-//     kMinLexicalPermille, sustained for kConsecutiveChecks consecutive check
-//     points (~2048 tokens); the streak resets whenever a check falls below
-//     either threshold. The lexical-density gate exempts valid constant
-//     structured output (matrices / identity rows / JSON rows are mostly
-//     digits and punctuation) from the coverage prong while still cutting
-//     natural-language paragraph loops of any period <= ~256 tokens.
+//     lexical density (letter-token ratio, below) is >= kMinLexicalPermille,
+//     sustained for kConsecutiveChecks consecutive check points (~2048 tokens);
+//     the streak resets whenever a check falls below either threshold. The
+//     lexical-density gate exempts digit/punctuation-heavy structured output
+//     (zero/identity matrices, JSON rows whose letter ratio stays below 300‰)
+//     from the coverage prong while still cutting natural-language paragraph
+//     loops of any period <= ~256 tokens. B3 (Opus Window #2 P2): the exemption
+//     is NOT absolute — identical JSON rows with alphabetic keys at >= 300‰
+//     letter ratio satisfy BOTH thresholds and are cut after the sustained
+//     window (documented behavior, pinned by tests). B3 also (a) normalizes
+//     ASCII digit runs before n-gram hashing so counter loops with incrementing
+//     numbers read as exact repeats, and (b) counts Unicode letters (Cyrillic,
+//     CJK, Hangul, kana, Latin-1, ...) toward the lexical density, so
+//     non-ASCII paragraph loops are cut too.
 //
 // Union window coverage metric (deterministic, O(window), zero-allocation):
 // over the sliding window of the last kWindowCap content tokens, hash every
-// kNGramLen-token n-gram (FNV-1a, ThinkLoopDetector::hash_ngram). For each
+// kNGramLen-token n-gram (FNV-1a, ThinkLoopDetector::hash_ngram) of the ring's
+// token ids. B3 (Opus Window #2 P2): observe() stores digit-normalized ids —
+// any piece containing an ASCII digit is mapped to a placeholder id derived
+// from the piece with every maximal digit run collapsed to a single '#'
+// (normalized_ring_token), so a counter loop ("Step 1 ... Step 2 ...") reads
+// as an exact repeat instead of all-distinct ids; pieces without digits and
+// tokens pushed without text keep their raw ids. For each
 // distinct n-gram hash occurring >= kMinRepeats times, mark every window token
 // position covered by ANY of its occurrence spans; the metric is the fraction
 // of window tokens covered by the union over ALL such repeated n-grams, in
@@ -2083,7 +2168,9 @@ inline int count_cue_notice_fragment_repeats(const std::string& recent_content_t
 // collisions are neglected; probability ~1e-19 per pair.)
 //
 // Lexical density metric: fraction of window tokens whose decoded piece
-// contains at least one ASCII alphabetic character, in permille. Fed from the
+// contains at least one letter — ASCII a-z/A-Z or a Unicode letter per
+// piece_contains_letter (Latin-1, Greek, Cyrillic, Hebrew/Arabic/Armenian,
+// kana, CJK, Hangul; B3) — in permille. Fed from the
 // same pieces as the token ring (observe()), so it stays aligned with the
 // coverage window; tokens pushed without text count as non-alphabetic.
 struct PersistentContentLoopGuard {
@@ -2094,17 +2181,21 @@ struct PersistentContentLoopGuard {
     static constexpr int kCheckEvery = 64;
     static constexpr int kCoveragePermille = 990; // 99.0% union coverage
     static constexpr int kConsecutiveChecks = 32; // ~2048 sustained tokens
-    // B-3.1c: minimum alphabetic word-token ratio for the coverage prong
-    // (0.30); matrices/JSON rows sit well below, natural language well above.
+    // B-3.1c + B3: minimum letter-token ratio for the coverage prong (0.30).
+    // Digit/punctuation-heavy structured output (matrices, JSON rows with few
+    // alphabetic pieces) sits below; natural language — including Cyrillic,
+    // CJK, Hangul and kana text (B3 Unicode letter counting) — sits above.
+    // NOT an absolute exemption: identical JSON rows whose alphabetic-key ratio
+    // reaches 300‰ satisfy both thresholds and stop after the sustained window.
     static constexpr int kMinLexicalPermille = 300;
     // B-3.1b: bounded recent-content text tail feeding the cue/notice prong.
     static constexpr size_t kCueNoticeTailCap = 8192;
     static constexpr size_t kMaxMarkerLen = 12; // "[TOOL_CALLS]" / "</parameter>"
 
     std::array<int64_t, kWindowCap> ring{};
-    // B-3.1c: per-token flag — the token's decoded piece contains >= 1 ASCII
-    // alphabetic character (natural-language lexical density source). Kept in
-    // lockstep with ring (same head/count).
+    // B-3.1c + B3: per-token flag — the token's decoded piece contains >= 1
+    // letter (ASCII or Unicode, see piece_contains_letter; natural-language
+    // lexical density source). Kept in lockstep with ring (same head/count).
     std::array<uint8_t, kWindowCap> alpha_ring{};
     int head = 0;
     int count = 0;
@@ -2167,19 +2258,55 @@ struct PersistentContentLoopGuard {
         }
     }
 
-    // Feeds one decoded content token: pushes the token id, records whether
-    // its piece is alphabetic (lexical density), appends the piece to the
-    // bounded cue/notice tail, and scans for tool-call start markers.
+    // B3 (Opus Window #2 P2): digit-run normalization for the coverage metric.
+    // A counter loop ("Step 1 ... Step 2 ... Step 3 ...") emits a different
+    // token id per counter value, so no kNGramLen-gram ever repeats and union
+    // coverage stays ~0 — the loop would never stop. observe() therefore maps
+    // any piece containing an ASCII digit to a placeholder token id derived
+    // from the piece text with every maximal digit run collapsed to a single
+    // '#' (FNV-1a over the normalized bytes): counter values then hash
+    // identically (" 1" / " 42" -> " #") while pieces that differ in non-digit
+    // bytes still hash differently. Pieces without digits keep their raw token
+    // id, so ordinary text is unaffected. Placeholder ids are negative (vocab
+    // ids are >= 0) and can never collide with a raw id; two distinct
+    // normalized pieces collide with probability ~2^-63 per pair (same order
+    // as the accepted 64-bit n-gram hash collision risk). Tokens pushed
+    // without text (push()) are never normalized.
+    static int64_t normalized_ring_token(int64_t tok, const std::string& piece) noexcept {
+        bool has_digit = false;
+        for (const unsigned char ch : piece) {
+            if (ch >= '0' && ch <= '9') { has_digit = true; break; }
+        }
+        if (!has_digit) return tok;
+        uint64_t h = 14695981039346656037ULL;
+        bool in_digit_run = false;
+        for (const unsigned char ch : piece) {
+            if (ch >= '0' && ch <= '9') {
+                if (!in_digit_run) {
+                    h ^= static_cast<uint64_t>('#');
+                    h *= 1099511628211ULL;
+                    in_digit_run = true;
+                }
+            } else {
+                in_digit_run = false;
+                h ^= static_cast<uint64_t>(ch);
+                h *= 1099511628211ULL;
+            }
+        }
+        return -1 - static_cast<int64_t>(h & 0x7FFFFFFFFFFFFFFFULL);
+    }
+
+    // Feeds one decoded content token: pushes the (B3 digit-normalized) token
+    // id, records whether its piece contains a letter (lexical density),
+    // appends the piece to the bounded cue/notice tail, and scans for
+    // tool-call start markers.
     void observe(int64_t tok, const std::string& piece) noexcept {
-        push(tok);
+        push(normalized_ring_token(tok, piece));
         if (!piece.empty()) {
             const size_t slot =
                 static_cast<size_t>((head + kWindowCap - 1) % kWindowCap);
-            for (const unsigned char ch : piece) {
-                if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
-                    alpha_ring[slot] = 1;
-                    break;
-                }
+            if (piece_contains_letter(piece)) {
+                alpha_ring[slot] = 1;
             }
             cue_notice_tail += piece;
             if (cue_notice_tail.size() > kCueNoticeTailCap) {
@@ -2249,9 +2376,9 @@ struct PersistentContentLoopGuard {
             (static_cast<int64_t>(covered_tokens) * 1000) / W);
     }
 
-    // B-3.1c: natural-language lexical density of the window in permille
+    // B-3.1c + B3: natural-language lexical density of the window in permille
     // [0, 1000] — fraction of window tokens whose decoded piece contains at
-    // least one ASCII alphabetic character.
+    // least one letter (ASCII or Unicode, see piece_contains_letter).
     int window_lexical_permille() const noexcept {
         const int W = count;
         if (W <= 0) return 0;
@@ -2371,14 +2498,20 @@ struct PersistentVerifyController {
     std::string cue_text;
     static constexpr size_t kCueEchoWindow = 48;
 
-    // P3/B1 (Opus Packet #8 + Opus Window #1): content-phase degenerate-loop guard
-    // (persistent mode only). The think-phase loop_detector never sees answer tokens,
-    // so a model that moves the echo loop into the visible content phase previously
-    // generated until max_tokens. B1 refined the stop rule to window-coverage
-    // semantics (see PersistentContentLoopGuard): valid structured output is no
-    // longer cut, tool-call streams suspend the guard, and cue/notice echo text
-    // still hard-stops. The guard never consults prompt n-grams, so the old
-    // prompt-quote raise bypass (raise=false) is inherent.
+    // P3/B1 (Opus Packet #8 + Opus Window #1) + B3 (Opus Window #2 P2):
+    // content-phase degenerate-loop guard (persistent mode only). The
+    // think-phase loop_detector never sees answer tokens, so a model that moves
+    // the echo loop into the visible content phase previously generated until
+    // max_tokens. B1 refined the stop rule to window-coverage semantics (see
+    // PersistentContentLoopGuard): structured output below the lexical gate is
+    // no longer cut, tool-call streams suspend the guard, and cue/notice echo
+    // text still hard-stops. B3: digit runs are normalized before n-gram
+    // hashing (counter loops now stop) and Unicode letters count toward the
+    // lexical density (non-ASCII loops now stop); identical JSON rows with
+    // alphabetic keys at >= 300‰ letter ratio still satisfy both thresholds
+    // and stop after the sustained window (documented behavior). The guard
+    // never consults prompt n-grams, so the old prompt-quote raise bypass
+    // (raise=false) is inherent.
     bool content_anti_loop_enabled = false;
     PersistentContentLoopGuard content_loop_guard;
     static constexpr int kContentAntiLoopMinTokens = PersistentContentLoopGuard::kMinTokensWarmup;

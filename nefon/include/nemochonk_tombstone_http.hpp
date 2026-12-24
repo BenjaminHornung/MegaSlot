@@ -27,10 +27,30 @@
 //   POST /api/tombstone/apply  -> 200 apply JSON, or 4xx error JSON:
 //       400 invalid request (bad JSON, bad field types, empty/reversed/
 //           oversize/out-of-range/unaligned spans, unknown schema_version,
-//           invalid field combinations),
+//           invalid field combinations, append_tokens over kMaxAppendTokens,
+//           missing start_offset/end_offset when dead_spans is not given),
 //       404 unknown_file (file_path was never ingested),
 //       405 method_not_allowed (wrong method on a known route).
 //   Any other path -> route_dispatch returns std::nullopt (caller's own 404).
+//   Body cap: kMaxJsonBodyBytes (256 KiB). Disabled bridge: strict no-op —
+//   the deterministic 200 "enabled":false body is returned BEFORE the body is
+//   looked at, so invalid/oversize JSON still gets the identical response.
+//
+// Idempotency (Opus Audit Window #2 P2-3): clients that retry POST apply MUST
+// send a unique "request_id" string. The first execution stores its response
+// under that key (cap kMaxIdempotencyKeys); any retry with the same key
+// returns the stored response with "idempotent_replay":true and performs NO
+// mutation — a retried revive can no longer append a second live copy. Keys
+// are persisted in the op log ("rid") and rebuilt on snapshot replay. dry_run
+// requests neither consult nor populate the key cache; without a request_id
+// the historical execute-every-time behavior is unchanged.
+//
+// dry_run honesty (Opus Audit Window #2 P2-2): a dry_run response reports the
+// would-be tombstoned/appended counts AND the computed downstream impact
+// (evaluated on a throwaway copy of the reverse-attention index) and the
+// certificate result (via the pure verify_zero_change_certificate against the
+// CURRENT bitmap). No state, no certificate counter, and no revidx counter is
+// mutated by a dry_run.
 //
 // Token model: files are registered through ingest_file() (C++ API, called by
 // the engine at repository load time). Each ingest appends one journal span at
@@ -55,6 +75,16 @@
 // so a round-trip is bit-exact and a corrupt/missing snapshot fails cleanly
 // without touching live state.
 //
+// Snapshot hardening (Opus Audit Window #2 P2-5): only a genuine ENOENT means
+// "no snapshot" — any other status error (permission denied, ENOTDIR, ...) is
+// surfaced so a load failure can never be mistaken for a fresh start that
+// close() would then overwrite. Saves enforce kMaxSnapshotBytes BEFORE
+// writing (a pre-existing good snapshot is never clobbered), fsync the tmp
+// file before the rename, and fsync the directory after it. Loads size-check
+// the file before reading, bound revidx edge block ids by the replayed token
+// space before allocating, apply the same ingest/append limits as the live
+// path during replay, and convert any replay exception into a clean failure.
+//
 // Thread safety: an atomic enabled flag gives a lock-free disabled fast path;
 // all enabled operations serialize on an internal mutex.
 // ============================================================================
@@ -64,6 +94,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -82,6 +113,15 @@
 #include <utility>
 #include <vector>
 
+// fsync helpers for the snapshot rename dance (Opus Audit Window #2 P2-5).
+#if defined(_MSC_VER)
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace hf {
 namespace nemochonk {
 
@@ -96,11 +136,23 @@ inline constexpr const char* kTombstoneJournalEnvVar = "NEFON_TOMBSTONE_JOURNAL"
 inline constexpr const char* kTombstoneSnapshotFileName =
     "tombstone_http_snapshot.json";
 
-inline constexpr uint64_t kMaxApplySpanTokens = 1ull << 20;   // per range
-inline constexpr uint64_t kMaxIngestTokens = 1ull << 30;      // per ingest call
+// Opus Audit Window #2 P1 + P2-4: ONE shared per-call token limit used by
+// ingest_file token counts, apply span lengths, and append_tokens — the three
+// limits must never disagree. 1 Mi tokens per call bounds the per-request
+// bitmap growth to 128 KiB and keeps every allocation attacker-bounded.
+inline constexpr uint64_t kMaxSpanTokens = 1ull << 20;
+// Backward-compatible aliases; single source of truth is kMaxSpanTokens.
+inline constexpr uint64_t kMaxIngestTokens = kMaxSpanTokens;
+inline constexpr uint64_t kMaxApplySpanTokens = kMaxSpanTokens;
+inline constexpr uint64_t kMaxAppendTokens = kMaxSpanTokens;
 inline constexpr size_t kMaxCertScores = 1ull << 20;          // certificate input
-inline constexpr size_t kMaxJsonBodyBytes = 64ull << 20;      // route body cap
+// Opus Audit Window #2 P2-6: route body cap lowered from 64 MiB to 256 KiB so
+// a small body can no longer expand into a multi-GB parser tree. Large score
+// vectors must go through the C++ API (run_certificate), not the JSON route.
+inline constexpr size_t kMaxJsonBodyBytes = 256ull << 10;     // route body cap
 inline constexpr size_t kMaxSnapshotBytes = 256ull << 20;     // snapshot file cap
+// Opus Audit Window #2 P2-3: cap on remembered request_id idempotency keys.
+inline constexpr size_t kMaxIdempotencyKeys = 4096;
 inline constexpr int kJsonMaxDepth = 64;
 
 // ============================================================================
@@ -549,6 +601,50 @@ inline bool is_blank(std::string_view s) {
     return true;
 }
 
+// ---- durability helpers (Opus Audit Window #2 P2-5) -------------------------
+
+// fsync a file's contents to stable storage. Used on the snapshot tmp file
+// BEFORE the rename so a crash can never leave a partial/zero-length snapshot
+// under the final name. Returns false with err set on failure.
+inline bool fsync_file(const std::string& path, std::string* err) {
+#if defined(_MSC_VER)
+    const int fd = _open(path.c_str(), _O_RDONLY | _O_BINARY);
+    if (fd < 0) {
+        if (err) *err = "fsync open failed";
+        return false;
+    }
+    const bool ok = (_commit(fd) == 0);
+    _close(fd);
+    if (!ok && err) *err = "fsync failed";
+    return ok;
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        if (err) *err = "fsync open failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    const bool ok = (::fsync(fd) == 0);
+    const int saved_errno = errno;
+    ::close(fd);
+    if (!ok && err) {
+        *err = "fsync failed: " + std::string(std::strerror(saved_errno));
+    }
+    return ok;
+#endif
+}
+
+// Best-effort directory fsync after the snapshot rename so the rename itself
+// survives a crash (POSIX only; no-op on platforms without O_DIRECTORY).
+inline void fsync_dir_best_effort(const std::string& dir) {
+#if !defined(_MSC_VER) && defined(O_DIRECTORY)
+    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (fd >= 0) {
+        ::fsync(fd);
+        ::close(fd);
+    }
+#endif
+}
+
 }  // namespace tombstone_http_detail
 
 // ============================================================================
@@ -605,10 +701,16 @@ struct TombstoneApplyRequest {
     std::vector<std::pair<uint64_t, uint64_t>> dead_spans;
     std::string reason;         // optional free-form, echoed in the response
     std::string schema_version; // optional: "" | "v1" | kTombstoneHttpSchema
+    // Optional idempotency key (Opus Audit Window #2 P2-3). A retried request
+    // with the same non-empty request_id returns the stored first response
+    // (idempotent_replay=true) instead of re-executing. Not consulted or
+    // stored for dry_run requests.
+    std::string request_id;
     bool dry_run = false;       // validate only, never mutate
     bool revive = false;        // append-only restore of a tombstoned range
     size_t append_tokens = 0;   // replacement hunk tokens (single range only,
-                                // not valid together with revive/dead_spans)
+                                // not valid together with revive/dead_spans;
+                                // capped at kMaxAppendTokens)
     std::vector<float> scores;  // optional 0-Change Certificate input
     size_t top_k = 0;           // required when scores is non-empty
     // Optional reverse-attention edges [dst_token, src_token] recorded after
@@ -724,29 +826,10 @@ private:
         uint64_t a = 0;  // ingest: tokens; apply/revive: start
         uint64_t b = 0;  // apply/revive: end
         uint64_t c = 0;  // apply: append_tokens
-    };
-
-    struct State {
-        tombstone_journal::AppendOnlyHunkJournal journal;
-        tombstone_journal::DsaReverseAttentionIndex revidx;
-        // file_path -> span ids in registration order (== token order per file)
-        std::unordered_map<std::string, std::vector<uint64_t>> file_spans;
-        std::unordered_map<std::string, uint32_t> line_counter;
-        uint64_t cert_checks = 0;
-        uint64_t cert_certified = 0;
-        uint64_t cert_mismatch = 0;
-        tombstone_journal::ZeroChangeCertificate last_cert{};
-        bool has_last_cert = false;
-        std::vector<OpRecord> ops;  // append-only op log (persistence source)
-    };
-
-    struct RangePlan {
-        uint64_t start = 0;
-        uint64_t end = 0;
-        uint32_t ord_lo = 0;  // min internal line ordinal of covered spans
-        uint32_t ord_hi = 0;  // max internal line ordinal of covered spans
-        bool idempotent = false;
-        size_t live_bits = 0;  // bits that would be newly tombstoned
+        // Opus Audit Window #2 P2-3: idempotency key of the apply/revive
+        // request that produced this op (persisted as "rid", rebuilt on
+        // replay so retried requests stay idempotent across restarts).
+        std::string request_id;
     };
 
     struct ApplyResult {
@@ -780,14 +863,48 @@ private:
         bool attention_truncated = false;
     };
 
+    struct State {
+        tombstone_journal::AppendOnlyHunkJournal journal;
+        tombstone_journal::DsaReverseAttentionIndex revidx;
+        // file_path -> span ids in registration order (== token order per file)
+        std::unordered_map<std::string, std::vector<uint64_t>> file_spans;
+        std::unordered_map<std::string, uint32_t> line_counter;
+        uint64_t cert_checks = 0;
+        uint64_t cert_certified = 0;
+        uint64_t cert_mismatch = 0;
+        tombstone_journal::ZeroChangeCertificate last_cert{};
+        bool has_last_cert = false;
+        std::vector<OpRecord> ops;  // append-only op log (persistence source)
+        // Opus Audit Window #2 P2-3: request_id -> stored first response.
+        // Capped at kMaxIdempotencyKeys; rebuilt from the op log on replay.
+        std::unordered_map<std::string, ApplyResult> idempotency;
+    };
+
+    struct RangePlan {
+        uint64_t start = 0;
+        uint64_t end = 0;
+        uint32_t ord_lo = 0;  // min internal line ordinal of covered spans
+        uint32_t ord_hi = 0;  // max internal line ordinal of covered spans
+        bool idempotent = false;
+        size_t live_bits = 0;  // bits that would be newly tombstoned
+        // Token ranges of the live spans this plan would tombstone (used by
+        // the dry_run path to compute the downstream impact honestly).
+        std::vector<std::pair<size_t, size_t>> live_ranges;
+    };
+
     // ---- unlocked core (mu_ held by callers, or operating on a private State)
 
     static size_t blocks_for_tokens(size_t n) {
         return (n == 0) ? 0 : ((n - 1) / tombstone_journal::kRevIdxBlockTokens) + 1;
     }
 
+    // Grow-only: the token space never shrinks within a State, so the reverse
+    // index only ever grows (a shrink would discard valid edges).
     static void grow_revidx(State& st) {
-        st.revidx.resize_blocks(blocks_for_tokens(st.journal.total_tokens()));
+        const size_t want = blocks_for_tokens(st.journal.total_tokens());
+        if (want > st.revidx.num_blocks()) {
+            st.revidx.resize_blocks(want);
+        }
     }
 
     static bool next_ordinal(State& st, const std::string& file, uint32_t& ord) {
@@ -807,7 +924,8 @@ private:
                            std::string& err_msg);
     static void exec_range(State& st, const std::string& file,
                            const RangePlan& plan, size_t append_tokens,
-                           bool revive, ApplyResult& res);
+                           bool revive, ApplyResult& res,
+                           const std::string& request_id = "");
     static void run_cert_impl(State& st, const std::vector<float>& scores,
                               size_t top_k, ApplyResult* res);
     static void apply_impl(State& st, const TombstoneHttpConfig& cfg,
@@ -828,6 +946,10 @@ private:
     bool persist_locked(const std::string& dir, std::string* err) const;
     bool load_into(State& fresh, const std::string& dir, std::string* err,
                    bool missing_ok) const;
+    // Replays a snapshot's JSON text into `fresh` (called inside a try/catch
+    // by load_into so any replay exception becomes a clean failure).
+    bool replay_snapshot_text(State& fresh, const std::string& text,
+                              std::string* err) const;
 
     static const std::string& disabled_status_body();
     static const std::string& disabled_apply_body();
@@ -931,7 +1053,7 @@ inline bool TombstoneHttpBridge::ingest_impl(State& st, const std::string& file,
     st.file_spans[file].push_back(sid);
     grow_revidx(st);
     st.ops.push_back(OpRecord{OpKind::Ingest, file, static_cast<uint64_t>(tokens),
-                              0, 0});
+                              0, 0, ""});
     return true;
 }
 
@@ -1167,6 +1289,8 @@ inline bool TombstoneHttpBridge::plan_range(const State& st,
             any_live = true;
             ord_lo = std::min(ord_lo, s->line_start);
             ord_hi = std::max(ord_hi, s->line_start);
+            // Remember the exact token range for the dry_run impact query.
+            plan.live_ranges.emplace_back(s->token_start, s->token_end);
         }
         if (!any_live) {
             if (st.journal.bitmap().count_dead_in_range(s_start, s_end) == len) {
@@ -1218,7 +1342,8 @@ inline bool TombstoneHttpBridge::plan_range(const State& st,
 inline void TombstoneHttpBridge::exec_range(State& st, const std::string& file,
                                             const RangePlan& plan,
                                             size_t append_tokens, bool revive,
-                                            ApplyResult& res) {
+                                            ApplyResult& res,
+                                            const std::string& request_id) {
     namespace tj = tombstone_journal;
     if (revive) {
         // Append-only restoration: supersede nothing (the covered spans are
@@ -1238,7 +1363,8 @@ inline void TombstoneHttpBridge::exec_range(State& st, const std::string& file,
             st.file_spans[file].push_back(entry.new_span_id);
         }
         grow_revidx(st);
-        st.ops.push_back(OpRecord{OpKind::Revive, file, plan.start, plan.end, 0});
+        st.ops.push_back(OpRecord{OpKind::Revive, file, plan.start, plan.end, 0,
+                                  request_id});
         res.revived = true;
         ++res.commits;
         res.appended_tokens +=
@@ -1262,7 +1388,7 @@ inline void TombstoneHttpBridge::exec_range(State& st, const std::string& file,
     }
     grow_revidx(st);
     st.ops.push_back(OpRecord{OpKind::Apply, file, plan.start, plan.end,
-                              static_cast<uint64_t>(append_tokens)});
+                              static_cast<uint64_t>(append_tokens), request_id});
     ++res.commits;
     res.tombstoned_bits += entry.newly_tombstoned_tokens;
     res.appended_tokens += entry.appended_token_end - entry.appended_token_start;
@@ -1295,6 +1421,20 @@ inline void TombstoneHttpBridge::apply_impl(State& st,
                                             const TombstoneApplyRequest& req,
                                             ApplyResult& res) {
     (void)cfg;
+    namespace tj = tombstone_journal;
+
+    // Opus Audit Window #2 P2-3: idempotency key lookup (first write wins).
+    // A retried request returns the stored first response and mutates nothing.
+    if (!req.request_id.empty() && !req.dry_run) {
+        const auto it = st.idempotency.find(req.request_id);
+        if (it != st.idempotency.end()) {
+            res = it->second;
+            res.idempotent_replay = true;
+            res.dry_run = false;
+            return;
+        }
+    }
+
     res.journal_seq = st.journal.commit_seq();
     res.reason = req.reason;
 
@@ -1332,6 +1472,15 @@ inline void TombstoneHttpBridge::apply_impl(State& st,
             "append_tokens requires a single start_offset/end_offset range";
         return;
     }
+    // Opus Audit Window #2 P1: cap append_tokens BEFORE any mutation so a
+    // near-2^64 value can never wrap the token-space arithmetic or force a
+    // huge bitmap allocation inside the journal.
+    if (req.append_tokens > kMaxAppendTokens) {
+        res.http_status = 400;
+        res.error = "oversize_append";
+        res.message = "append_tokens exceeds kMaxAppendTokens";
+        return;
+    }
 
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
     if (!req.dead_spans.empty()) {
@@ -1362,13 +1511,50 @@ inline void TombstoneHttpBridge::apply_impl(State& st,
         }
     }
 
+    // Opus Audit Window #2 P1: pre-check the per-file line-ordinal space for
+    // every span this request would register, so exec_range can never fail
+    // mid-mutation (atomicity across multi-range requests).
+    uint64_t needed_ordinals = 0;
+    for (const RangePlan& p : plans) {
+        if (p.idempotent) {
+            continue;
+        }
+        if (req.revive || req.append_tokens > 0) {
+            ++needed_ordinals;
+        }
+    }
+    if (needed_ordinals > 0) {
+        uint64_t cur = 0;
+        const auto cit = st.line_counter.find(req.file_path);
+        if (cit != st.line_counter.end()) {
+            cur = cit->second;
+        }
+        if (cur + needed_ordinals >
+            std::numeric_limits<uint32_t>::max()) {
+            res.http_status = 400;
+            res.error = "too_many_spans";
+            res.message = "too many spans for file";
+            return;
+        }
+    }
+
+    // Overflow-checked post-apply token-space size (P1: a wrapping sum would
+    // bypass the attention/scores range validation).
     uint64_t expected_total = st.journal.total_tokens();
     for (const RangePlan& p : plans) {
         if (p.idempotent) {
             continue;
         }
-        expected_total += req.revive ? (p.end - p.start)
-                                     : static_cast<uint64_t>(req.append_tokens);
+        const uint64_t add =
+            req.revive ? (p.end - p.start)
+                       : static_cast<uint64_t>(req.append_tokens);
+        if (add > std::numeric_limits<uint64_t>::max() - expected_total) {
+            res.http_status = 400;
+            res.error = "token_space_overflow";
+            res.message = "request would overflow the token space";
+            return;
+        }
+        expected_total += add;
     }
 
     for (const auto& kv : req.attention) {
@@ -1402,8 +1588,15 @@ inline void TombstoneHttpBridge::apply_impl(State& st,
 
     // Phase 2: execute.
     if (req.dry_run) {
+        // Opus Audit Window #2 P2-2: honest, mutation-free dry run. The
+        // would-be counts are reported, the downstream impact is COMPUTED on
+        // a throwaway copy of the reverse-attention index (the live index's
+        // CSR cache and cumulative counters stay untouched), and the
+        // certificate runs through the pure free function against the current
+        // bitmap — no state and no counter of any kind is mutated.
         res.dry_run = true;
         res.applied = false;
+        std::vector<std::pair<size_t, size_t>> would_be_dead;
         for (const RangePlan& p : plans) {
             if (p.idempotent) {
                 res.idempotent_replay = true;
@@ -1413,13 +1606,53 @@ inline void TombstoneHttpBridge::apply_impl(State& st,
                 res.appended_tokens += static_cast<size_t>(p.end - p.start);
             } else {
                 res.tombstoned_bits += p.live_bits;
+                for (const auto& r : p.live_ranges) {
+                    would_be_dead.push_back(r);
+                }
+            }
+        }
+        if (!would_be_dead.empty()) {
+            tj::DsaReverseAttentionIndex revidx_copy = st.revidx;
+            const tj::DownstreamImpactResult impact =
+                revidx_copy.affected_downstream_blocks_for_ranges(
+                    would_be_dead, tj::kDefaultRevIdxMaxHops,
+                    tj::kDefaultRevIdxFallbackRatio);
+            res.downstream_blocks = impact.downstream_block_count;
+            if (impact.should_fallback_to_suffix_prefill) {
+                res.suffix_prefill_fallback = true;
+            }
+            if (!impact.coverage_ok) {
+                res.attention_coverage_ok = false;
+                if (impact.truncated) {
+                    res.attention_truncated = true;
+                }
+                res.suffix_prefill_fallback = true;
             }
         }
         if (!req.scores.empty()) {
-            run_cert_impl(st, req.scores, req.top_k, &res);  // read-only
+            res.certificate_run = true;
+            res.cert = tj::verify_zero_change_certificate(
+                req.scores.data(), req.scores.size(), req.top_k,
+                st.journal.bitmap());
+            res.certificate_ok = res.cert.certified;
         }
         res.journal_seq = st.journal.commit_seq();
         return;
+    }
+
+    // Pre-allocate everything the exec loop can grow (P1 strong guarantee):
+    // op log, per-file span list, and the reverse-index block array sized for
+    // the post-apply token space — so no allocation failure can strand a
+    // half-applied request.
+    st.ops.reserve(st.ops.size() + plans.size());
+    const auto fspit = st.file_spans.find(req.file_path);
+    if (fspit != st.file_spans.end()) {
+        fspit->second.reserve(fspit->second.size() + plans.size());
+    }
+    const size_t want_blocks =
+        blocks_for_tokens(static_cast<size_t>(expected_total));
+    if (want_blocks > st.revidx.num_blocks()) {
+        st.revidx.resize_blocks(want_blocks);
     }
 
     for (const RangePlan& p : plans) {
@@ -1427,9 +1660,10 @@ inline void TombstoneHttpBridge::apply_impl(State& st,
             res.idempotent_replay = true;
             continue;
         }
-        exec_range(st, req.file_path, p, req.append_tokens, req.revive, res);
+        exec_range(st, req.file_path, p, req.append_tokens, req.revive, res,
+                   req.request_id);
         if (res.http_status >= 400) {
-            return;  // defensive; planning guarantees execution succeeds
+            return;  // unreachable: all failure modes pre-validated above
         }
     }
     for (const auto& kv : req.attention) {
@@ -1445,6 +1679,14 @@ inline void TombstoneHttpBridge::apply_impl(State& st,
     }
     res.applied = (res.commits > 0);
     res.journal_seq = st.journal.commit_seq();
+
+    // Opus Audit Window #2 P2-3: remember the outcome under the client's
+    // request_id so a retried POST returns this response instead of
+    // re-executing (a retried revive can no longer append a second copy).
+    if (!req.request_id.empty() && res.http_status == 200 &&
+        st.idempotency.size() < kMaxIdempotencyKeys) {
+        st.idempotency[req.request_id] = res;
+    }
 }
 
 // ---- HTTP handlers ------------------------------------------------------------
@@ -1642,28 +1884,37 @@ inline bool TombstoneHttpBridge::request_from_json(
     std::string& err) {
     namespace detail = tombstone_http_detail;
     using detail::JsonValue;
+    // Opus Audit Window #2 P2-6: track field presence so a missing
+    // start_offset/end_offset can be rejected instead of silently becoming 0.
+    bool has_file = false;
+    bool has_start = false;
+    bool has_end = false;
     if (const JsonValue* v = root.find("file_path")) {
         if (!detail::json_as_string(*v, req.file_path)) {
             err = "file_path must be a string";
             return false;
         }
+        has_file = true;
     } else if (const JsonValue* v = root.find("file_id")) {
         if (!detail::json_as_string(*v, req.file_path)) {
             err = "file_id must be a string";
             return false;
         }
+        has_file = true;
     }
     if (const JsonValue* v = root.find("start_offset")) {
         if (!detail::json_as_u64(*v, req.start_offset)) {
             err = "start_offset must be a non-negative integer";
             return false;
         }
+        has_start = true;
     }
     if (const JsonValue* v = root.find("end_offset")) {
         if (!detail::json_as_u64(*v, req.end_offset)) {
             err = "end_offset must be a non-negative integer";
             return false;
         }
+        has_end = true;
     }
     if (const JsonValue* v = root.find("dead_spans")) {
         if (v->type != JsonValue::Type::Array) {
@@ -1715,7 +1966,19 @@ inline bool TombstoneHttpBridge::request_from_json(
             err = "append_tokens must be a non-negative integer";
             return false;
         }
+        // Opus Audit Window #2 P1: cap before the size_t cast so a near-2^64
+        // value is rejected here (400 invalid_field) instead of wrapping.
+        if (n > kMaxAppendTokens) {
+            err = "append_tokens exceeds kMaxAppendTokens";
+            return false;
+        }
         req.append_tokens = static_cast<size_t>(n);
+    }
+    if (const JsonValue* v = root.find("request_id")) {
+        if (!detail::json_as_string(*v, req.request_id)) {
+            err = "request_id must be a string";
+            return false;
+        }
     }
     if (const JsonValue* v = root.find("top_k")) {
         uint64_t n = 0;
@@ -1759,6 +2022,14 @@ inline bool TombstoneHttpBridge::request_from_json(
             req.attention.emplace_back(a, b);
         }
     }
+    // Opus Audit Window #2 P2-6: explicit offsets are required — a missing
+    // start_offset must never silently become 0. Precedence: a request with
+    // no file identifier at all still reports missing_file from apply_impl.
+    if (has_file && req.dead_spans.empty() && (!has_start || !has_end)) {
+        err = "start_offset and end_offset are required when dead_spans is "
+              "not provided";
+        return false;
+    }
     return true;
 }
 
@@ -1774,6 +2045,16 @@ inline std::optional<TombstoneHttpResponse> TombstoneHttpBridge::route_dispatch(
     if (path == kTombstoneApplyPath) {
         if (method != "POST") {
             return method_not_allowed_response("POST");
+        }
+        // Opus Audit Window #2 P2-1: a disabled bridge is a STRICT no-op —
+        // answer deterministically before the body is looked at (no size
+        // check, no JSON parse), so invalid or oversize bodies still get the
+        // identical 200 "enabled":false response.
+        if (!enabled()) {
+            TombstoneHttpResponse r;
+            r.http_status = 200;
+            r.body = disabled_apply_body();
+            return r;
         }
         if (body_json.size() > kMaxJsonBodyBytes) {
             return error_response(400, "body_too_large",
@@ -1873,6 +2154,13 @@ inline bool TombstoneHttpBridge::persist_locked(const std::string& dir,
             first_edge = false;
             json += "[" + std::to_string(s) + "," + std::to_string(d) + "]";
         }
+        // Opus Audit Window #2 P2-5: enforce the load size limit on SAVE so
+        // a snapshot that could never be loaded again is never written (and
+        // a pre-existing good snapshot is never clobbered).
+        if (json.size() > kMaxSnapshotBytes) {
+            if (err) *err = "snapshot exceeds kMaxSnapshotBytes";
+            return false;
+        }
     }
     json += "]}";
 
@@ -1895,17 +2183,34 @@ inline bool TombstoneHttpBridge::persist_locked(const std::string& dir,
                 json += ",\"start\":" + std::to_string(op.a) +
                         ",\"end\":" + std::to_string(op.b) +
                         ",\"append\":" + std::to_string(op.c);
+                if (!op.request_id.empty()) {
+                    json += ",\"rid\":";
+                    detail::json_write_string(json, op.request_id);
+                }
                 break;
             case OpKind::Revive:
                 json += "\"revive\",\"file\":";
                 detail::json_write_string(json, op.file);
                 json += ",\"start\":" + std::to_string(op.a) +
                         ",\"end\":" + std::to_string(op.b);
+                if (!op.request_id.empty()) {
+                    json += ",\"rid\":";
+                    detail::json_write_string(json, op.request_id);
+                }
                 break;
         }
         json += "}";
+        if (json.size() > kMaxSnapshotBytes) {
+            if (err) *err = "snapshot exceeds kMaxSnapshotBytes";
+            return false;
+        }
     }
     json += "]}";
+
+    if (json.size() > kMaxSnapshotBytes) {
+        if (err) *err = "snapshot exceeds kMaxSnapshotBytes";
+        return false;
+    }
 
     const fs::path final_path = fs::path(dir) / kTombstoneSnapshotFileName;
     const fs::path tmp_path =
@@ -1923,6 +2228,13 @@ inline bool TombstoneHttpBridge::persist_locked(const std::string& dir,
             return false;
         }
     }
+    // Opus Audit Window #2 P2-5: fsync the tmp file BEFORE the rename so a
+    // crash cannot leave a partial/zero-length snapshot under the final name.
+    if (!detail::fsync_file(tmp_path.string(), err)) {
+        std::error_code ignored;
+        fs::remove(tmp_path, ignored);
+        return false;
+    }
     fs::rename(tmp_path, final_path, ec);
     if (ec) {
         std::error_code ignored;
@@ -1930,6 +2242,7 @@ inline bool TombstoneHttpBridge::persist_locked(const std::string& dir,
         if (err) *err = "snapshot rename failed: " + ec.message();
         return false;
     }
+    detail::fsync_dir_best_effort(dir);  // persist the rename itself
     return true;
 }
 
@@ -1962,17 +2275,67 @@ inline bool TombstoneHttpBridge::load_into(State& fresh, const std::string& dir,
                                            bool missing_ok) const {
     namespace detail = tombstone_http_detail;
     namespace fs = std::filesystem;
-    namespace tj = tombstone_journal;
-    using detail::JsonValue;
 
     const fs::path path = fs::path(dir) / kTombstoneSnapshotFileName;
     std::error_code ec;
     const bool exists = fs::exists(path, ec);
+    // Opus Audit Window #2 P2-5: ONLY a genuine not-found (ENOENT) means "no
+    // snapshot". Any other status error (permission denied, ENOTDIR, ...) is
+    // surfaced so a load failure can never be mistaken for a fresh start
+    // that close() would then overwrite with an empty snapshot.
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        if (err) *err = "snapshot status failed: " + ec.message();
+        return false;
+    }
     if (!exists) {
+        // Some standard libraries report ENOTDIR (a path component that is
+        // not a directory) as plain "not found" with NO error code, which
+        // would be indistinguishable from a genuine ENOENT. Walk the ancestor
+        // chain of the snapshot directory: an existing ancestor that is not
+        // a directory means the path can never hold a snapshot — surface it
+        // as an error, never as a fresh start that close() would overwrite.
+        for (fs::path p = fs::path(dir); !p.empty();) {
+            std::error_code ec2;
+            const bool pexists = fs::exists(p, ec2);
+            if (ec2 && ec2 != std::errc::no_such_file_or_directory) {
+                if (err) *err = "snapshot status failed: " + ec2.message();
+                return false;
+            }
+            if (pexists) {
+                const bool isdir = fs::is_directory(p, ec2);
+                if (ec2) {
+                    if (err) *err = "snapshot status failed: " + ec2.message();
+                    return false;
+                }
+                if (!isdir) {
+                    if (err) {
+                        *err = "snapshot path crosses a non-directory "
+                               "component: " + p.string();
+                    }
+                    return false;
+                }
+            }
+            const fs::path parent = p.parent_path();
+            if (parent == p) {
+                break;  // filesystem root
+            }
+            p = parent;
+        }
         if (missing_ok) {
             return true;  // fresh start
         }
         if (err) *err = "missing snapshot: " + path.string();
+        return false;
+    }
+    // Size-check BEFORE reading so an oversize file is rejected without
+    // being slurped into memory.
+    const uint64_t fsize = fs::file_size(path, ec);
+    if (ec) {
+        if (err) *err = "snapshot size check failed: " + ec.message();
+        return false;
+    }
+    if (fsize > kMaxSnapshotBytes) {
+        if (err) *err = "snapshot exceeds kMaxSnapshotBytes";
         return false;
     }
     std::ifstream in(path, std::ios::binary);
@@ -1986,6 +2349,24 @@ inline bool TombstoneHttpBridge::load_into(State& fresh, const std::string& dir,
         if (err) *err = "snapshot exceeds kMaxSnapshotBytes";
         return false;
     }
+    try {
+        return replay_snapshot_text(fresh, text, err);
+    } catch (const std::exception& e) {
+        // Replay must fail cleanly (the caller's state is untouched), never
+        // propagate — e.g. bad_alloc from a corrupt snapshot's expansions or
+        // std::length_error from a journal limit check.
+        if (err) *err = std::string("snapshot replay failed: ") + e.what();
+        return false;
+    }
+}
+
+inline bool TombstoneHttpBridge::replay_snapshot_text(State& fresh,
+                                                      const std::string& text,
+                                                      std::string* err) const {
+    namespace detail = tombstone_http_detail;
+    namespace tj = tombstone_journal;
+    using detail::JsonValue;
+
     JsonValue root;
     detail::JsonParser parser(text);
     if (!parser.parse(root) || root.type != JsonValue::Type::Object) {
@@ -2087,13 +2468,45 @@ inline bool TombstoneHttpBridge::load_into(State& fresh, const std::string& dir,
             uint64_t a = 0;
             uint64_t b = 0;
             uint64_t c = 0;
+            // Opus Audit Window #2 P2-3: optional idempotency key, rebuilt
+            // into the fresh state's key cache after the op replays.
+            std::string rid;
+            if (const JsonValue* p = op.find("rid")) {
+                if (p->type != JsonValue::Type::String) {
+                    return corrupt("op rid");
+                }
+                rid = p->text;
+            }
             auto read_field = [&](const char* key, uint64_t& out) {
                 const JsonValue* p = op.find(key);
                 if (p == nullptr) return false;
                 return detail::json_as_u64(*p, out);
             };
+            // Rebuild the stored response for an op that carried a request_id
+            // (P2-3): core fields the replay can know honestly.
+            auto store_idempotency = [&](const ApplyResult& dummy) {
+                if (rid.empty() ||
+                    fresh.idempotency.size() >= kMaxIdempotencyKeys) {
+                    return;
+                }
+                ApplyResult stored;
+                stored.http_status = 200;
+                stored.applied = (dummy.commits > 0);
+                stored.revived = dummy.revived;
+                stored.commits = dummy.commits;
+                stored.tombstoned_bits = dummy.tombstoned_bits;
+                stored.appended_tokens = dummy.appended_tokens;
+                stored.erratum = dummy.erratum;
+                stored.journal_seq = fresh.journal.commit_seq();
+                fresh.idempotency[rid] = std::move(stored);
+            };
             if (kindv->text == "ingest") {
                 if (!read_field("tokens", a)) return corrupt("op.tokens");
+                // Opus Audit Window #2 P1: same limit as the live path,
+                // checked BEFORE the size_t cast and before any mutation.
+                if (a > kMaxIngestTokens) {
+                    return corrupt("op tokens exceed kMaxIngestTokens");
+                }
                 std::string e;
                 if (!ingest_impl(fresh, file, static_cast<size_t>(a), &e)) {
                     if (err) *err = "replay ingest failed: " + e;
@@ -2103,6 +2516,10 @@ inline bool TombstoneHttpBridge::load_into(State& fresh, const std::string& dir,
                 if (!read_field("start", a) || !read_field("end", b) ||
                     !read_field("append", c)) {
                     return corrupt("op apply fields");
+                }
+                // Opus Audit Window #2 P1: same append cap as the live path.
+                if (c > kMaxAppendTokens) {
+                    return corrupt("op append exceeds kMaxAppendTokens");
                 }
                 RangePlan plan;
                 std::string code;
@@ -2118,11 +2535,12 @@ inline bool TombstoneHttpBridge::load_into(State& fresh, const std::string& dir,
                 }
                 ApplyResult dummy;
                 exec_range(fresh, file, plan, static_cast<size_t>(c),
-                           /*revive=*/false, dummy);
+                           /*revive=*/false, dummy, rid);
                 if (dummy.http_status >= 400) {
                     if (err) *err = "replay apply failed: " + dummy.message;
                     return false;
                 }
+                store_idempotency(dummy);
             } else if (kindv->text == "revive") {
                 if (!read_field("start", a) || !read_field("end", b)) {
                     return corrupt("op revive fields");
@@ -2136,11 +2554,12 @@ inline bool TombstoneHttpBridge::load_into(State& fresh, const std::string& dir,
                     return false;
                 }
                 ApplyResult dummy;
-                exec_range(fresh, file, plan, 0, /*revive=*/true, dummy);
+                exec_range(fresh, file, plan, 0, /*revive=*/true, dummy, rid);
                 if (dummy.http_status >= 400) {
                     if (err) *err = "replay revive failed: " + dummy.message;
                     return false;
                 }
+                store_idempotency(dummy);
             } else {
                 return corrupt("unknown op kind");
             }
@@ -2160,7 +2579,6 @@ inline bool TombstoneHttpBridge::load_into(State& fresh, const std::string& dir,
                 uint32_t dst;
             };
             std::vector<Edge> edge_list;
-            uint32_t max_block = 0;
             for (const JsonValue& e : edges->elements) {
                 if (e.type != JsonValue::Type::Array || e.elements.size() != 2) {
                     return corrupt("revidx edge entry");
@@ -2175,12 +2593,20 @@ inline bool TombstoneHttpBridge::load_into(State& fresh, const std::string& dir,
                 }
                 edge_list.push_back(Edge{static_cast<uint32_t>(s),
                                          static_cast<uint32_t>(d)});
-                max_block = std::max(max_block, static_cast<uint32_t>(s));
-                max_block = std::max(max_block, static_cast<uint32_t>(d));
             }
+            // Opus Audit Window #2 P2-5: bound every edge block id by the
+            // replayed token space BEFORE allocating. Live edges always
+            // reference blocks inside blocks_for_tokens(total_tokens), so an
+            // edge outside that bound is corrupt — and must never force a
+            // multi-GiB csr_offsets_ allocation (uint32 max id ~ 16 GiB).
             const size_t need =
-                std::max(blocks_for_tokens(fresh.journal.total_tokens()),
-                         static_cast<size_t>(max_block) + 1);
+                blocks_for_tokens(fresh.journal.total_tokens());
+            for (const Edge& e : edge_list) {
+                if (static_cast<size_t>(e.src) >= need ||
+                    static_cast<size_t>(e.dst) >= need) {
+                    return corrupt("revidx edge block out of range");
+                }
+            }
             fresh.revidx = tj::DsaReverseAttentionIndex(
                 need, tj::kRevIdxBlockTokens, /*enforce_causal=*/true);
             for (const Edge& e : edge_list) {

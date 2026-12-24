@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -36,6 +37,14 @@ inline constexpr size_t kRevIdxBlockTokens = 512;
 inline constexpr double kDefaultCompactionDeadRatio = 0.25;
 inline constexpr double kDefaultRevIdxFallbackRatio = 0.20;
 inline constexpr uint32_t kDefaultRevIdxMaxHops = 2;
+
+// Opus Audit Window #2 P1: hard cap on the tokens a single apply_edit may
+// append. Bounds the per-call bitmap growth (2^20 tokens == 128 KiB) and,
+// together with the overflow check inside apply_edit, makes a wrap-around
+// SHRINK of the bitmap (which would erase existing tombstones) impossible.
+// apply_edit throws std::length_error when the cap or the overflow check is
+// violated — before any mutation, so the journal state is left unchanged.
+inline constexpr size_t kMaxJournalAppendTokens = size_t{1} << 20;
 
 // ============================================================================
 // 1. TombstoneBitmap
@@ -371,6 +380,35 @@ public:
         return superseded;
     }
 
+    // Marks the spans with the given ids inactive when currently active.
+    // noexcept and allocation-free (pure id lookups + flag updates); used by
+    // AppendOnlyHunkJournal::apply_edit so its mutation phase performs no
+    // allocating bookkeeping (Opus Audit Window #2 P1 exception safety).
+    size_t mark_spans_inactive(const std::vector<uint64_t>& span_ids) noexcept {
+        size_t marked = 0;
+        for (const uint64_t id : span_ids) {
+            if (id == 0 || id > spans_.size()) {
+                continue;
+            }
+            TokenSpan& s = spans_[static_cast<size_t>(id - 1)];
+            if (s.span_id == id && s.active) {
+                s.active = false;
+                --active_count_;
+                ++marked;
+            }
+        }
+        return marked;
+    }
+
+    // Pre-allocates capacity for one more span registration for file_id so a
+    // subsequent register_span cannot fail on vector/map growth. Call before
+    // the mutation phase (Opus Audit Window #2 P1 exception safety).
+    void reserve_span_slot(const std::string& file_id) {
+        spans_.reserve(spans_.size() + 1);
+        auto& slots = file_to_slots_[file_id];
+        slots.reserve(slots.size() + 1);
+    }
+
     std::vector<TokenSpan> supersede_all_for_file(const std::string& file_id) {
         std::vector<TokenSpan> superseded;
         const auto it = file_to_slots_.find(file_id);
@@ -487,6 +525,28 @@ public:
     // range AND the line ranges of all fully-tombstoned spans — never just the
     // edited lines. A consumer reading the header can therefore never miss
     // tombstoned lines that lie outside the edited range.
+    //
+    // Opus Audit Window #2 P1 (overflow + exception safety): the function is
+    // structured in phases so that NO mutation happens until every validation
+    // and every large allocation has succeeded:
+    //   phase 0 — validate new_token_count against kMaxJournalAppendTokens and
+    //             against size_t overflow of app_start + new_token_count.
+    //             Violation throws std::length_error with the journal
+    //             completely unchanged (a near-2^64 value can no longer wrap
+    //             and SHRINK the bitmap, erasing existing tombstones).
+    //   phase 1 — compute the supersede set through const queries and build
+    //             all entry metadata (strings/vectors) plus the returned
+    //             copy; every allocation here precedes any mutation.
+    //   phase 2 — grow the bitmap FIRST (the only large allocation) and
+    //             reserve the entry/checkpoint/span bookkeeping vectors.
+    //   phase 3 — mutate: bump commit_seq, mark spans inactive (noexcept),
+    //             tombstone ranges (noexcept), record the GDP anchor, register
+    //             the appended span, log the entry.
+    // Strong guarantee: on std::length_error or on bad_alloc from the bitmap
+    // growth / reserves / metadata builds, the journal state is unchanged.
+    // Residual: a bad_alloc inside register_span's small string copy (only
+    // when new_token_count > 0) can still strand a committed edit; callers
+    // that need hard atomicity must pre-validate sizes (the HTTP bridge does).
     HunkJournalEntry apply_edit(const std::string& file_id,
                                 uint32_t line_start, uint32_t line_end,
                                 size_t new_token_count,
@@ -503,50 +563,91 @@ public:
                 ? hi
                 : std::max(new_line_start, new_line_end);
 
-        ++commit_seq_;
+        // ---- phase 0: validation, no mutation ------------------------------
+        const size_t app_start = bitmap_.num_tokens();
+        if (new_token_count > kMaxJournalAppendTokens ||
+            app_start >
+                std::numeric_limits<size_t>::max() - new_token_count) {
+            throw std::length_error(
+                "apply_edit: new_token_count exceeds kMaxJournalAppendTokens "
+                "or overflows the token space");
+        }
+        const size_t app_end = app_start + new_token_count;
 
-        HunkJournalEntry entry{};
-        entry.commit_seq = commit_seq_;
-        entry.file_id = file_id;
-        entry.new_line_start = eff_new_lo;
-        entry.new_line_end = eff_new_hi;
-
-        const auto superseded =
-            index_.supersede_overlapping_spans(file_id, lo, hi);
-        entry.tombstoned_ranges.reserve(superseded.size());
+        // ---- phase 1: const supersede set + all metadata (allocations) -----
+        const std::vector<TokenSpan> overlapping =
+            index_.find_overlapping_active_spans(file_id, lo, hi);
+        std::vector<uint64_t> supersede_ids;
+        supersede_ids.reserve(overlapping.size());
         // C5: union of the edited range and ALL fully-tombstoned spans.
         uint32_t full_lo = lo;
         uint32_t full_hi = hi;
-        for (const auto& s : superseded) {
+        std::vector<std::pair<size_t, size_t>> tombstoned_ranges;
+        tombstoned_ranges.reserve(overlapping.size());
+        for (const auto& s : overlapping) {
+            supersede_ids.push_back(s.span_id);
             full_lo = std::min(full_lo, s.line_start);
             full_hi = std::max(full_hi, s.line_end);
             if (s.token_end > s.token_start) {
-                entry.tombstoned_ranges.emplace_back(s.token_start,
-                                                     s.token_end);
-                entry.newly_tombstoned_tokens +=
-                    bitmap_.mark_range_dead(s.token_start, s.token_end);
+                tombstoned_ranges.emplace_back(s.token_start, s.token_end);
             }
         }
+        HunkJournalEntry entry{};
+        entry.file_id = file_id;
+        entry.new_line_start = eff_new_lo;
+        entry.new_line_end = eff_new_hi;
+        entry.tombstoned_ranges = std::move(tombstoned_ranges);
         entry.superseded_line_start = full_lo;
         entry.superseded_line_end = full_hi;
-
-        // Capture GDP checkpoint anchor immediately before appending new hunk.
-        entry.gdp_anchor = record_gdp_checkpoint();
-
-        const size_t app_start = bitmap_.num_tokens();
-        const size_t app_end = app_start + new_token_count;
-        bitmap_.resize(app_end);
+        entry.erratum_header = format_erratum_header(file_id, full_lo, full_hi);
         entry.appended_token_start = app_start;
         entry.appended_token_end = app_end;
+        // The returned copy is built now, while no mutation has happened yet.
+        HunkJournalEntry out = entry;
+
+        // ---- phase 2: remaining allocations, still pre-mutation ------------
+        bitmap_.resize(app_end);  // grow-first: the only large allocation
+        entries_.reserve(entries_.size() + 1);
+        checkpoints_.reserve(checkpoints_.size() + 1);
+        if (new_token_count > 0) {
+            index_.reserve_span_slot(file_id);
+        }
+
+        // ---- phase 3: mutation ----------------------------------------------
+        ++commit_seq_;
+        entry.commit_seq = commit_seq_;
+        out.commit_seq = commit_seq_;
+        index_.mark_spans_inactive(supersede_ids);
+        size_t newly_tombstoned = 0;
+        for (const auto& r : entry.tombstoned_ranges) {
+            newly_tombstoned += bitmap_.mark_range_dead(r.first, r.second);
+        }
+        entry.newly_tombstoned_tokens = newly_tombstoned;
+        out.newly_tombstoned_tokens = newly_tombstoned;
+
+        // GDP checkpoint anchor immediately before the appended hunk. Built
+        // manually (instead of record_gdp_checkpoint()) because the bitmap was
+        // already grown in phase 2: anchor_pos must be the PRE-append tail and
+        // live/dead must be measured against the pre-append extent, exactly as
+        // record_gdp_checkpoint() would have reported them.
+        GdpCheckpointAnchor anchor{};
+        anchor.anchor_pos = app_start;
+        anchor.commit_seq = commit_seq_;
+        anchor.dead_tokens_before = bitmap_.dead_count();
+        anchor.live_tokens_before = app_start - anchor.dead_tokens_before;
+        latest_anchor_ = anchor;
+        checkpoints_.push_back(anchor);
+        entry.gdp_anchor = anchor;
+        out.gdp_anchor = anchor;
 
         if (new_token_count > 0) {
             entry.new_span_id =
                 index_.register_span(file_id, eff_new_lo, eff_new_hi,
                                      app_start, app_end, commit_seq_);
+            out.new_span_id = entry.new_span_id;
         }
-        entry.erratum_header = format_erratum_header(file_id, full_lo, full_hi);
-        entries_.push_back(entry);
-        return entry;
+        entries_.push_back(std::move(entry));
+        return out;
     }
 
     // Tombstone all active spans for a deleted file without appending live tokens

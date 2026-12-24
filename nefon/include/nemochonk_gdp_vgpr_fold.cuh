@@ -8,13 +8,14 @@
 // (RX 7900 XTX, Wave32, VOPD off).
 //
 // Register result (offline `clang -x hip --offload-arch=gfx1100 -O3
-// --cuda-device-only -mllvm -amdgpu-enable-vopd=0 -ffp-contract=off -S`):
+// --cuda-device-only -mllvm -amdgpu-enable-vopd=0 -ffp-contract=off -S` on
+// csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu, the sole TU defining the kernel):
 //
 //   | source                              | frontend | clang | VGPR | SGPR | spills | LDS | v_dual |
 //   |-------------------------------------|----------|-------|------|------|--------|-----|--------|
 //   | Paket #3 k3_gdp_fold.cl (reported)   | OpenCL   | 18    | 176  | 48   | 0/0    | 0   | 0      |
 //   | Paket #4 recompile of same .cl       | OpenCL   | 24    | 248  | 67   | 0/0    | 0   | 0      |
-//   | this HIP port (nemochonk_gdp_vgpr_fold.cuh) | HIP C++ | 24 | 145 | 25 | 0/0 | 0 | 0 |
+//   | this HIP port (nemochonk_gdp_vgpr_fold.cu) | HIP C++ | 24 | 145 | 25 | 0/0 | 0 | 0 |
 //
 // The 248->145 VGPR reduction comes from the HIP C++ frontend (vs OpenCL C),
 // explicit `__fmaf_rn`/`__fmul_rn`/`__fadd_rn`/`__fsub_rn` intrinsics (which
@@ -27,6 +28,21 @@
 // split (32 rows/lane, 4-way shuffle reduction, 2 WGs per (head,col-group)),
 // which changes the dot-product FP order — left as a future option.
 //
+// IMPORTANT (Audit #2 finding 3): re-measured offline on the .cu TU with
+// -Rpass-analysis=kernel-resource-usage (AMD clang 24.0.0git, gfx1100, -O3):
+//
+//   | flags                              | VGPR | SGPR | spills | LDS | v_dual | v_permlanex16 |
+//   |------------------------------------|------|------|--------|-----|--------|---------------|
+//   | shipped CMake flags only           | 145  | 25   | 0/0    | 0   | 138    | 4             |
+//   | + -mllvm -amdgpu-enable-vopd=0     | 145  | 25   | 0/0    | 0   | 0      | 4             |
+//   | + -ffp-contract=off (both flags)   | 145  | 25   | 0/0    | 0   | 0      | 4             |
+//
+// VGPR/SGPR/spill/LDS are identical in every combination (the explicit
+// __fmaf_rn/__fmul_rn/__fadd_rn/__fsub_rn intrinsics pin the FP order), but
+// the "0 v_dual" claim holds ONLY with `-mllvm -amdgpu-enable-vopd=0`:
+// without it the shipped object emits 138 v_dual instructions. The per-source
+// flags must be added to the build (set_source_files_properties
+// COMPILE_OPTIONS — exact CMake snippet in the Audit #2 report).
 // Algorithm (identical to Paket #3 k3_gdp_fold.cl):
 //   1 WG = 1 Wave32 = (head h, col-group cg); 24*4 = 96 WGs.
 //   Lane L: column col = L & 15, row-half hf = L >> 4 -> 64 state floats/lane.
@@ -48,21 +64,62 @@
 //   are split across launches (mc/m decomposition) — verified bit-exact over
 //   a = 0..32 (0 deviating words out of 8,515,584) in
 //   tests/test_gdp_vgpr_fold_cpu.cpp, matching Paket #3's reported result.
+//   tests/test_gdp_vgpr_fold_parity.cu re-verifies the same 0-ULP contract
+//   on GPU (kernel vs CPU reference) in the morning GPU gate.
 //
 // Feature gate: MEGASLOT_GDP_VGPR_FOLD > NEFON_GDP_VGPR_FOLD (default 0,
-// opt-in). When disabled or on non-HIP builds, launch_gdp_vgpr_fold returns
-// false and the caller falls back to the existing GDP recurrence path.
+// opt-in). The toggle is resolved ONCE per process (first call to
+// gdp_vgpr_fold_enabled()) and never re-read: see the state/input contract
+// note below. When disabled or on non-HIP builds, launch_gdp_vgpr_fold
+// returns false and the caller falls back to the existing GDP recurrence path.
+//
+// ============================================================================
+// STATE / INPUT CONTRACT — layout & commit-semantics incompatibility
+// (Audit #2 finding 5)
+// ============================================================================
+// This fold path is NOT drop-in compatible with the default GDP-H3 recurrence
+// path (launch_gdp_recurrence_h3). A mid-session toggle flip would silently
+// mix the two contracts, so the toggle is init-once (above) and callers must
+// choose the path once per session / state allocation:
+//
+//   1. Input preparation differs. The H3 path takes raw qkv_convolved plus
+//      log-decay g and L2-normalizes q (x 1/sqrt(DK)) and k (unit) INSIDE the
+//      kernel (rsqrtf) and applies __expf(g). This fold path takes already
+//      normalized k [T][24][3][128] (unit L2), q [T][24][128] (L2-normalized,
+//      scaled 1/sqrt(128)), v [T][24][3][64], and bg [T][24][4] =
+//      {beta0,beta1,beta2,g} with g as the LINEAR decay multiplier
+//      (g_fold = exp(g_h3_log)) — no normalization/exp on device.
+//   2. Commit semantics differ. The H3 path commits every processed token to
+//      the global state. This fold path uses lazy deferred commit: only the
+//      mc accepted tokens are written back (at t+1==mc); the m speculative
+//      tokens live purely in VGPRs and are discarded when the launch ends.
+//      After a fold launch the global state therefore reflects mc tokens,
+//      not mc+m.
+//   3. Element ordering of the persistent state coincides
+//      (fold[(h*4+cg)*16+col][row] == h3[h][cg*16+col][row], both are
+//      [h][dv][dk] with dv = cg*16+col, dk = row), but (1) and (2) mean the
+//      state CONTENT and the input buffers are produced/consumed under
+//      different rules. Never point one path at state written by the other.
+//
+// Requirement: resolve the toggle once at init (gdp_vgpr_fold_enabled()),
+// allocate/prepare state and inputs matching the resolved path, and require
+// FRESH state when the toggle changes between runs (restart the process or
+// re-allocate; there is no supported mid-session flip).
 //
 // Invariants (repo AGENTS.md):
 //   - HIP-only device code guarded by #if defined(__HIP_PLATFORM_AMD__);
 //     clean CUDA fallback (launcher returns false).
-//   - No raw __global__ launch across TUs: the kernel is defined here but
-//     only launched from csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu.
+//   - No raw __global__ launch across TUs: the __global__ kernel is defined
+//     ONLY in csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu (single-TU launcher
+//     contract). This header intentionally contains NO __global__/__device__
+//     definitions — including it from a second HIP TU cannot cause duplicate
+//     symbols at link (Audit #2 finding 2).
 //   - Graph-safe launcher: stream parameter, no sync, zero heap.
 // ============================================================================
 
 #include "env_compat.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -70,8 +127,9 @@
 
 // --- GPU support detection ---
 // __HIP_PLATFORM_AMD__ is defined by <hip/hip_runtime.h> (not predefined by
-// the compiler), so we detect HIP via __HIPCC__/__HIP__ first, include the
-// HIP runtime header, and only then test __HIP_PLATFORM_AMD__ for the kernel.
+// the compiler), so we detect HIP via __HIPCC__/__HIP__ first and include the
+// HIP runtime header here; the .cu then tests __HIP_PLATFORM_AMD__ for its
+// device code (the kernel itself lives only in the .cu).
 #if defined(__HIPCC__) || defined(__HIP__) || defined(__CUDACC__)
 #define NEFON_GDP_VGPR_FOLD_HAS_GPU 1
 #if defined(__HIPCC__) || defined(__HIP__)
@@ -109,9 +167,23 @@ inline constexpr size_t kGdpVgprFoldStateElems =
     size_t(kGdpVgprFoldHeads) * size_t(kGdpVgprFoldColGroups) *
     size_t(kGdpVgprFoldCols) * size_t(kGdpVgprFoldDk);
 
+// Maximum mc+m accepted by the launcher. The kernel indexes K/Q/V/BG with
+// 32-bit unsigned arithmetic; the binding constraint is the K row index
+//   (((total-1)*24 + 23)*3 + 2)*128 + 64 + 63  <  2^32
+// which holds exactly up to total = 466033 (at 466034 the K index wraps).
+// Validated in 64-bit by gdp_vgpr_fold_args_valid so the int mc+m sum can
+// never overflow (Audit #2 finding 4).
+inline constexpr int64_t kGdpVgprFoldMaxTokens = 466033;
+
 // ============================================================================
 // Feature gate (MEGASLOT_GDP_VGPR_FOLD > NEFON_GDP_VGPR_FOLD, default 0)
 // ============================================================================
+// Resolved ONCE per process: the first gdp_vgpr_fold_enabled() call reads the
+// environment and caches the result; later calls never re-read it. Rationale:
+// the fold path's input preparation and lazy-commit semantics differ from the
+// default GDP-H3 recurrence path (see the STATE / INPUT CONTRACT note at the
+// top of this file), so a mid-session flip would mix incompatible state.
+// Changing the toggle requires a process restart with fresh state.
 
 inline bool parse_gdp_vgpr_fold_env(const char* s) noexcept {
     if (s == nullptr || s[0] == '\0') return false;
@@ -119,10 +191,89 @@ inline bool parse_gdp_vgpr_fold_env(const char* s) noexcept {
     return c == '1' || c == 'y' || c == 'Y' || c == 't' || c == 'T';
 }
 
-// Reads the toggle fresh on every call (testable; getenv cost is negligible
-// next to a kernel launch and this path is opt-in / default-off).
-inline bool gdp_vgpr_fold_enabled() noexcept {
+namespace detail {
+
+// Init-once cache slot: -1 = unresolved, 0 = off, 1 = on. Inline function
+// local static => exactly one instance program-wide (vague linkage).
+inline std::atomic<int>& gdp_vgpr_fold_toggle_cache() noexcept {
+    static std::atomic<int> cache{-1};
+    return cache;
+}
+
+}  // namespace detail
+
+// Fresh (uncached) read of the toggle, honoring the MEGASLOT_* > NEFON_*
+// precedence via hf::env::get. Exposed for init code and tests; production
+// launch paths must use gdp_vgpr_fold_enabled() (cached) instead.
+inline bool gdp_vgpr_fold_resolve_env() noexcept {
     return parse_gdp_vgpr_fold_env(hf::env::get("NEFON_GDP_VGPR_FOLD"));
+}
+
+// Toggle value resolved once at first call and cached for the process
+// lifetime (thread-safe; first resolver wins). Later environment changes are
+// deliberately ignored — see the STATE / INPUT CONTRACT note above.
+inline bool gdp_vgpr_fold_enabled() noexcept {
+    std::atomic<int>& cache = detail::gdp_vgpr_fold_toggle_cache();
+    int v = cache.load(std::memory_order_acquire);
+    if (v < 0) {
+        const int resolved = gdp_vgpr_fold_resolve_env() ? 1 : 0;
+        int expected = -1;
+        cache.compare_exchange_strong(expected, resolved,
+                                      std::memory_order_acq_rel,
+                                      std::memory_order_acquire);
+        v = cache.load(std::memory_order_acquire);
+    }
+    return v == 1;
+}
+
+// TEST-ONLY hook: forget the cached resolution so a test process can
+// re-resolve after changing the environment. Production code must never call
+// this mid-session — the whole point of the init-once cache is that the
+// toggle cannot flip while state created under the old value is live.
+inline void gdp_vgpr_fold_reset_toggle_for_testing() noexcept {
+    detail::gdp_vgpr_fold_toggle_cache().store(-1, std::memory_order_release);
+}
+
+// ============================================================================
+// Launcher argument contract (Audit #2 finding 4)
+// ============================================================================
+// Shared by the HIP launcher (csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu) and
+// the CPU test so the contract is verifiable without a GPU. Returns true when
+// the launch request is well-formed:
+//   - state/k/v/q/bg must be non-null; out is required ONLY when m > 0
+//     (commit-only launches with m == 0 pass out == nullptr),
+//   - mc, m >= 0 and 1 <= mc+m <= kGdpVgprFoldMaxTokens, with the sum computed
+//     in 64-bit so the int addition cannot overflow,
+//   - state/k/q/bg must be 16-byte aligned (the kernel moves them as float4;
+//     v and out are accessed scalar and need no alignment).
+inline bool gdp_vgpr_fold_args_valid(
+    const float* state,
+    const float* k,
+    const float* v,
+    const float* q,
+    const float* bg,
+    const float* out,
+    int mc, int m) noexcept {
+    if (state == nullptr || k == nullptr || v == nullptr || q == nullptr ||
+        bg == nullptr) {
+        return false;
+    }
+    if (m > 0 && out == nullptr) {
+        return false;
+    }
+    if (mc < 0 || m < 0) {
+        return false;
+    }
+    const int64_t total = static_cast<int64_t>(mc) + static_cast<int64_t>(m);
+    if (total <= 0 || total > kGdpVgprFoldMaxTokens) {
+        return false;
+    }
+    constexpr uintptr_t kAlignMask = uintptr_t(15);
+    if ((reinterpret_cast<uintptr_t>(state) & kAlignMask) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(k) & kAlignMask) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(q) & kAlignMask) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(bg) & kAlignMask) != 0) return false;
+    return true;
 }
 
 // ============================================================================
@@ -176,7 +327,7 @@ inline float gdp_vgpr_fold_dot128_ref(const float* __restrict a,
 //   v:     [mc+m][24][3][64]  (t, h, j, cg*16+col)
 //   q:     [mc+m][24][128]    (t, h, row)
 //   bg:    [mc+m][24][4]      (t, h, {beta0,beta1,beta2,g})
-//   out:   [m][24][64]        (t-mc, h, cg*16+col)
+//   out:   [m][24][64]        (t-mc, h, cg*16+col); may be nullptr when m==0
 inline void gdp_vgpr_fold_cpu_reference(
     float* __restrict state,
     const float* __restrict k,
@@ -228,131 +379,26 @@ inline void gdp_vgpr_fold_cpu_reference(
 }
 
 // ============================================================================
-// HIP device kernel (gfx1100, Wave32, 0 LDS, 0 v_dual, 145 VGPR on clang 24)
-// ============================================================================
-// Defined here (header) per W4D-2 deliverable spec; launched ONLY from
-// csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu (repo invariant: no raw __global__
-// launches across TUs). Guarded so CUDA / CPU-only builds compile cleanly.
-// ============================================================================
-#if defined(__HIP_PLATFORM_AMD__)
-
-namespace detail {
-
-// Cross-lane half-wave swap (lane L <-> L^16). Generates v_permlanex16_b32
-// (NOT v_dual, NOT LDS). HIP requires a 64-bit mask literal.
-__device__ __forceinline__ float gdp_vgpr_fold_swap16(float x) noexcept {
-    return __shfl_xor_sync(0xffffffffull, x, 16, 32);
-}
-
-}  // namespace detail
-
-// K3 GDP-Left-Fold: state completely in VGPRs (0 LDS). 1 WG = 1 Wave32 =
-// (head h, col-group cg); gridDim.x = 96. Lane L: col = L&15, hf = L>>4.
-__global__ void __launch_bounds__(kGdpVgprFoldWaveSize)
-k3_gdp_vgpr_fold_kernel(
-    float* __restrict__ S,          // [24][4][16][128] committed state (in/out)
-    const float* __restrict__ Kk,   // [mc+m][24][3][128]
-    const float* __restrict__ V,    // [mc+m][24][3][64]
-    const float* __restrict__ Q,    // [mc+m][24][128]
-    const float* __restrict__ BG,   // [mc+m][24][4]  beta0..2, g
-    float* __restrict__ O,          // [m][24][64]
-    uint32_t mc, uint32_t m) {
-    const uint32_t lane = threadIdx.x;
-    const uint32_t col = lane & 15u;
-    const uint32_t hf  = lane >> 4;
-    const uint32_t h   = blockIdx.x >> 2;
-    const uint32_t cg  = blockIdx.x & 3u;
-
-    float s[64], k[64];
-    float* sp = S + ((h * 4u + cg) * 16u + col) * 128u + hf * 64u;
-
-    // Load this lane's 64 state rows as float4 chunks.
-    #pragma unroll
-    for (int r = 0; r < 64; r += 4) {
-        const float4 f = *reinterpret_cast<const float4*>(sp + r);
-        s[r] = f.x; s[r + 1] = f.y; s[r + 2] = f.z; s[r + 3] = f.w;
-    }
-
-    for (uint32_t t = 0; t < mc + m; ++t) {
-        const float4 bg = *reinterpret_cast<const float4*>(BG + (t * 24u + h) * 4u);
-        // Decay: s[r] = s[r] * g (explicit __fmul_rn: one rounding, no contraction).
-        #pragma unroll
-        for (int r = 0; r < 64; ++r) s[r] = __fmul_rn(s[r], bg.w);
-        #pragma unroll
-        for (int j = 0; j < 3; ++j) {
-            const float* kp = Kk + ((t * 24u + h) * 3u + j) * 128u + hf * 64u;
-            #pragma unroll
-            for (int r = 0; r < 64; r += 4) {
-                const float4 f = *reinterpret_cast<const float4*>(kp + r);
-                k[r] = f.x; k[r + 1] = f.y; k[r + 2] = f.z; k[r + 3] = f.w;
-            }
-            // dot64: 4 independent FMA chains, fixed order (bit-exact vs CPU ref).
-            float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
-            #pragma unroll
-            for (int r = 0; r < 64; r += 4) {
-                t0 = __fmaf_rn(k[r],     s[r],     t0);
-                t1 = __fmaf_rn(k[r + 1], s[r + 1], t1);
-                t2 = __fmaf_rn(k[r + 2], s[r + 2], t2);
-                t3 = __fmaf_rn(k[r + 3], s[r + 3], t3);
-            }
-            const float x = __fadd_rn(__fadd_rn(t0, t1), __fadd_rn(t2, t3));
-            const float p = __fadd_rn(x, detail::gdp_vgpr_fold_swap16(x));
-            const float vv = V[((t * 24u + h) * 3u + j) * 64u + cg * 16u + col];
-            const float b = (j == 0) ? bg.x : (j == 1 ? bg.y : bg.z);
-            const float tmp = __fsub_rn(vv, p);   // one rounding
-            const float e = __fmul_rn(b, tmp);    // one rounding (NOT fma)
-            #pragma unroll
-            for (int r = 0; r < 64; ++r) s[r] = __fmaf_rn(k[r], e, s[r]);
-        }
-        // Lazy deferred commit: write state after the mc accepted tokens.
-        if (t + 1u == mc) {
-            #pragma unroll
-            for (int r = 0; r < 64; r += 4) {
-                float4 f;
-                f.x = s[r]; f.y = s[r + 1]; f.z = s[r + 2]; f.w = s[r + 3];
-                *reinterpret_cast<float4*>(sp + r) = f;
-            }
-        }
-        // Output projection for speculative tokens (t >= mc). Both half-waves
-        // compute identical bits (commutative add); only hf==0 writes.
-        if (t >= mc) {
-            const float* qp = Q + (t * 24u + h) * 128u + hf * 64u;
-            #pragma unroll
-            for (int r = 0; r < 64; r += 4) {
-                const float4 f = *reinterpret_cast<const float4*>(qp + r);
-                k[r] = f.x; k[r + 1] = f.y; k[r + 2] = f.z; k[r + 3] = f.w;
-            }
-            float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
-            #pragma unroll
-            for (int r = 0; r < 64; r += 4) {
-                t0 = __fmaf_rn(k[r],     s[r],     t0);
-                t1 = __fmaf_rn(k[r + 1], s[r + 1], t1);
-                t2 = __fmaf_rn(k[r + 2], s[r + 2], t2);
-                t3 = __fmaf_rn(k[r + 3], s[r + 3], t3);
-            }
-            const float x = __fadd_rn(__fadd_rn(t0, t1), __fadd_rn(t2, t3));
-            const float o = __fadd_rn(x, detail::gdp_vgpr_fold_swap16(x));
-            if (!hf) O[((t - mc) * 24u + h) * 64u + cg * 16u + col] = o;
-        }
-    }
-}
-
-#endif  // defined(__HIP_PLATFORM_AMD__)
-
-// ============================================================================
 // Host launcher declaration
 // ============================================================================
 // Graph-safe: stream parameter, no device sync, zero heap allocation.
 // Returns true if the HIP kernel was launched; false if the toggle is off,
-// the shape is invalid, or the build is non-HIP (CUDA fallback: caller uses
-// the existing launch_gdp_recurrence_h3 path instead).
+// the arguments violate gdp_vgpr_fold_args_valid, or the build is non-HIP
+// (CUDA fallback: caller uses the existing launch_gdp_recurrence_h3 path
+// instead).
+//
+// The __global__ kernel itself is defined ONLY in
+// csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu (single-TU launcher contract,
+// repo AGENTS.md invariant 2); this header deliberately contains no device
+// code so including it from additional HIP TUs is link-safe.
 //
 //   state: [24][4][16][128] FP32 committed GDP state (in/out)
-//   k:     [mc+m][24][3][128] FP32 Householder keys
+//   k:     [mc+m][24][3][128] FP32 Householder keys (unit L2 norm)
 //   v:     [mc+m][24][3][64]  FP32 Householder values
-//   q:     [mc+m][24][128]    FP32 queries
-//   bg:    [mc+m][24][4]      FP32 {beta0,beta1,beta2,g} per (t,h)
-//   out:   [m][24][64]        FP32 outputs for the m speculative tokens
+//   q:     [mc+m][24][128]    FP32 queries (L2-normalized, x 1/sqrt(128))
+//   bg:    [mc+m][24][4]      FP32 {beta0,beta1,beta2,g_linear} per (t,h)
+//   out:   [m][24][64]        FP32 outputs for the m speculative tokens;
+//                             may be nullptr when m == 0 (commit-only launch)
 //   mc:    number of accepted (committed) tokens from the previous step
 //   m:     number of new speculative tokens to process
 #if NEFON_GDP_VGPR_FOLD_HAS_GPU
@@ -369,7 +415,8 @@ bool launch_gdp_vgpr_fold(
     GdpVgprFoldStream_t stream);
 #else
 // CPU-only builds (e.g. tests compiled with plain g++): inline stub so the
-// test links without the .cu. Always returns false (no GPU available).
+// test links without the .cu. Always returns false (no GPU available); the
+// argument contract itself is tested via gdp_vgpr_fold_args_valid above.
 inline bool launch_gdp_vgpr_fold(
     float* state,
     const float* k,

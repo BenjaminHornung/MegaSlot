@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -752,6 +753,86 @@ void test_dsa_revidx_graph() {
     }
 }
 
+// ============================================================================
+// Suite 5: apply_edit append limits (Opus Audit Window #2 P1)
+// Huge / overflowing new_token_count must throw std::length_error BEFORE any
+// mutation (strong exception guarantee): no wrap-around bitmap shrink, no
+// erased tombstones, no half-superseded spans, no phantom commit_seq.
+// ============================================================================
+void test_apply_edit_append_limits() {
+    {
+        tj::AppendOnlyHunkJournal j;
+        j.ingest_span("a.cpp", 1, 10, 100);
+        // Tombstone the span so we can prove rejections preserve dead bits.
+        // (lines 1..5 overlap the span's lines 1..10 -> superseded IN FULL)
+        const auto c0 = j.apply_edit("a.cpp", 1, 5, 0);
+        CHECK(c0.newly_tombstoned_tokens == 100);
+        CHECK(j.dead_tokens() == 100);
+        const auto before_entries = j.entries().size();
+        const auto before_commits = j.commit_seq();
+        const auto before_total = j.total_tokens();
+        const auto before_dead = j.dead_tokens();
+        const auto before_active = j.span_index().active_span_count();
+
+        auto expect_length_error = [&](size_t n) {
+            bool threw = false;
+            try {
+                j.apply_edit("a.cpp", 1, 10, n);
+            } catch (const std::length_error&) {
+                threw = true;
+            }
+            CHECK(threw);
+            CHECK(j.entries().size() == before_entries);
+            CHECK(j.commit_seq() == before_commits);
+            CHECK(j.total_tokens() == before_total);
+            CHECK(j.dead_tokens() == before_dead);
+            CHECK(j.span_index().active_span_count() == before_active);
+        };
+
+        // 2^64-1 (wraps app_start + n), 2^63, limit+1, and a near-SIZE_MAX
+        // value (limit and overflow checks both reject it; either way the
+        // journal must be untouched).
+        expect_length_error(std::numeric_limits<size_t>::max());
+        expect_length_error(size_t{1} << 63);
+        expect_length_error(tj::kMaxJournalAppendTokens + 1);
+        expect_length_error(std::numeric_limits<size_t>::max() -
+                            (before_total - 1));
+
+        // Boundary: exactly kMaxJournalAppendTokens is accepted.
+        const auto ok = j.apply_edit(
+            "a.cpp", 1, 10, static_cast<size_t>(tj::kMaxJournalAppendTokens));
+        CHECK(ok.commit_seq == before_commits + 1);
+        CHECK(ok.appended_token_end - ok.appended_token_start ==
+              tj::kMaxJournalAppendTokens);
+        CHECK(j.total_tokens() == before_total + tj::kMaxJournalAppendTokens);
+        // The journal still functions normally afterwards.
+        const auto c2 = j.apply_edit("a.cpp", 1, 10, 5);
+        CHECK(c2.commit_seq == before_commits + 2);
+        CHECK(c2.appended_token_end - c2.appended_token_start == 5);
+    }
+
+    // Rejected huge appends must not erase existing tombstones (wrap-shrink).
+    {
+        tj::AppendOnlyHunkJournal j;
+        j.ingest_span("a.cpp", 1, 10, 100);
+        const auto c1 = j.apply_edit("a.cpp", 1, 10, 0);  // tombstones [0,100)
+        CHECK(c1.newly_tombstoned_tokens == 100);
+        CHECK(j.dead_tokens() == 100);
+        bool threw = false;
+        try {
+            j.apply_edit("a.cpp", 1, 10, std::numeric_limits<size_t>::max());
+        } catch (const std::length_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK(j.total_tokens() == 100);   // bitmap NOT shrunk
+        CHECK(j.dead_tokens() == 100);    // tombstones intact
+        CHECK(j.bitmap().is_dead(0) && j.bitmap().is_dead(99));
+        CHECK(j.commit_seq() == 1);       // no phantom commit
+        CHECK(j.entries().size() == 1);   // no phantom entry
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -759,6 +840,7 @@ int main() {
     test_file_span_index_and_journal();
     test_dsa_topk_masking_and_certificate();
     test_dsa_revidx_graph();
+    test_apply_edit_append_limits();
 
     std::printf("SUMMARY: passed=%d failed=%d\n", g_passed, g_failed);
     return (g_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

@@ -2699,6 +2699,15 @@ static void test_persistent_content_guard_window_coverage_b1_b4() {
               "B-3.4b: ';' boundary scopes the negation away");
         check(!has_persistent_goal_met_marker("Not yet [VERIFIED]"),
               "B-3.4b: same-sentence negation still blocks goal_met");
+        // B4 (Opus Window #2 P2): ':' is NOT a negation boundary
+        check(!has_persistent_goal_met_marker("Not yet: [VERIFIED]"),
+              "B4: 'Not yet: [VERIFIED]' is NOT goal_met (':' is not a sentence boundary)");
+        check(!has_persistent_goal_met_marker("Not yet: [GOAL_MET]"),
+              "B4: 'Not yet: [GOAL_MET]' is NOT goal_met");
+        check(!has_persistent_goal_met_marker("Never closed: [VERIFIED]"),
+              "B4: 'Never closed: [VERIFIED]' is NOT goal_met (':' no longer scopes the negation away)");
+        check(has_persistent_goal_met_marker("No open issues yet. [VERIFIED]"),
+              "B4: 'No open issues yet. [VERIFIED]' is still goal_met ('.' boundary)");
     }
 
     // --- B4: cue-echo check runs BEFORE goal-met at should_intercept level ---
@@ -2943,6 +2952,207 @@ static void test_persistent_content_guard_union_coverage_b31() {
     }
 }
 
+// B3 (Opus Window #2 P2): loop-guard gap fixes — digit-run normalization
+// (counter loops with incrementing numbers), Unicode letter counting
+// (Cyrillic/CJK/Hangul/kana/Latin-1 paragraph loops), and the documented
+// behavior for identical JSON rows with alphabetic keys (>= 300‰ letter ratio
+// satisfies both thresholds and stops after the sustained window).
+static void test_persistent_content_guard_b3_window2_p2() {
+    std::printf("[17/17] test_persistent_content_guard_b3_window2_p2\n");
+
+    int64_t pat24[24];
+    for (int i = 0; i < 24; ++i) pat24[i] = 500 + i; // 24 distinct token ids
+
+    // (1) Counter loop: periodic 12-token paragraph whose only variation is an
+    //     incrementing counter. Raw ids differ per counter value (no 24-gram
+    //     repeats -> coverage ~0, the pre-fix gap); digit-run normalization
+    //     collapses the counter pieces so the loop reads as a period-12 repeat
+    //     and MUST stop after the sustained window.
+    {
+        PersistentContentLoopGuard g;
+        const auto r = run_content_stream(g, 3200, [&](int i) {
+            const int k = i % 12;
+            const int cycle = i / 12;
+            if (k == 11) {
+                return std::make_pair(static_cast<int64_t>(50000 + cycle),
+                                      std::string(" ") + std::to_string(cycle) + " ");
+            }
+            return std::make_pair(static_cast<int64_t>(31000 + k), word_piece(k));
+        });
+        std::printf("  [17/17] counter-loop  coverage=%4d lexical=%4d stopped=%d tokens_at_stop=%d\n",
+                    r.first_check_coverage, r.first_check_lexical,
+                    r.stopped ? 1 : 0, r.tokens_at_stop);
+        check(r.first_check_coverage >= 990,
+              "B3: counter loop coverage saturates after digit-run normalization");
+        check(r.first_check_lexical >=
+                  PersistentContentLoopGuard::kMinLexicalPermille,
+              "B3: counter loop lexical density >= threshold (word pieces)");
+        check(r.stopped && g.coverage_streak >= 32,
+              "B3: counter loop with incrementing numbers stops after 32 sustained checks");
+
+        // Pre-fix contrast: the same raw token-id sequence pushed without
+        // pieces (no normalization) never repeats a 24-gram -> coverage stays low.
+        PersistentContentLoopGuard raw;
+        for (int i = 0; i < 1024; ++i) {
+            const int k = i % 12;
+            const int cycle = i / 12;
+            raw.push(k == 11 ? static_cast<int64_t>(50000 + cycle)
+                             : static_cast<int64_t>(31000 + k));
+        }
+        check(raw.window_coverage_permille() < 990,
+              "B3: counter loop raw ids keep coverage low (the pre-fix gap)");
+    }
+
+    // (2) Non-ASCII paragraph loops: the same repeating 24-token id loop as the
+    //     NL control, but every piece is Cyrillic / CJK / Hangul / kana /
+    //     Latin-1 text. Pre-fix the lexical metric counted ASCII letters only
+    //     -> lexical 0 -> exempt forever; with Unicode letter counting these
+    //     loops MUST stop. (UTF-8 byte escapes; every \xXX is followed by a
+    //     non-hex-digit character.)
+    {
+        const std::vector<std::string> cyr = {
+            "\xD1\x81\xD0\xBB\xD0\xBE\xD0\xB2\xD0\xBE ",             // слово
+            "\xD0\xBF\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBA\xD0\xB0 ", // проверка
+            "\xD1\x82\xD0\xB5\xD0\xBA\xD1\x81\xD1\x82 ",             // текст
+            "\xD0\xBE\xD1\x88\xD0\xB8\xD0\xB1\xD0\xBA\xD0\xB0 ",     // ошибка
+        };
+        const std::vector<std::string> cjk = {
+            "\xE6\xB1\x89\xE5\xAD\x97 ", // 汉字
+            "\xE6\xB5\x8B\xE8\xAF\x95 ", // 测试
+            "\xE6\x97\xA5\xE6\x9C\xAC ", // 日本
+            "\xE4\xB8\xAD\xE6\x96\x87 ", // 中文
+        };
+        const std::vector<std::string> hangul = {
+            "\xED\x95\x9C\xEA\xB8\x80 ", // 한글
+            "\xEC\x95\x88\xEB\x85\x95 ", // 안녕
+        };
+        const std::vector<std::string> kana = {
+            "\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86 ", // あいう
+            "\xE3\x82\xA2\xE3\x82\xA4\xE3\x82\xA6 ", // アイウ
+        };
+        const std::vector<std::string> latin1 = {
+            "caf\xC3\xA9 ",  // café
+            "na\xC3\xAFve ", // naïve
+        };
+        const auto run_sample = [&](const char* name,
+                                    const std::vector<std::string>& words) {
+            PersistentContentLoopGuard g;
+            const auto r = run_content_stream(g, 3200, [&](int i) {
+                return std::make_pair(pat24[i % 24],
+                                      words[size_t(i % 24) % words.size()]);
+            });
+            std::printf("  [17/17] %-8s coverage=%4d lexical=%4d stopped=%d\n",
+                        name, r.first_check_coverage, r.first_check_lexical,
+                        r.stopped ? 1 : 0);
+            char msg[128];
+            std::snprintf(msg, sizeof(msg),
+                          "B3: %s loop union coverage saturates", name);
+            check(r.first_check_coverage >= 990, msg);
+            std::snprintf(msg, sizeof(msg),
+                          "B3: %s loop lexical density >= 300‰ (Unicode letters)", name);
+            check(r.first_check_lexical >=
+                      PersistentContentLoopGuard::kMinLexicalPermille, msg);
+            std::snprintf(msg, sizeof(msg),
+                          "B3: %s repeated paragraph loop stops after 32 sustained checks", name);
+            check(r.stopped && g.coverage_streak >= 32, msg);
+        };
+        run_sample("cyrillic", cyr);
+        run_sample("cjk", cjk);
+        run_sample("hangul", hangul);
+        run_sample("kana", kana);
+        run_sample("latin1", latin1);
+    }
+
+    // (3) Negative control: non-letter Unicode pieces (em dash U+2014, CJK full
+    //     stop U+3002) must NOT count as alphabetic — the lexical gate stays
+    //     load-bearing for non-ASCII text too.
+    {
+        PersistentContentLoopGuard g;
+        const std::string punct[2] = { "\xE2\x80\x94 ", "\xE3\x80\x82 " }; // — 。
+        const auto r = run_content_stream(g, 3200, [&](int i) {
+            return std::make_pair(pat24[i % 24], punct[size_t(i % 2)]);
+        });
+        check(r.first_check_coverage >= 990,
+              "B3: Unicode punctuation loop coverage saturates");
+        check(r.first_check_lexical <
+                  PersistentContentLoopGuard::kMinLexicalPermille,
+              "B3: Unicode punctuation is NOT counted as letters (lexical stays low)");
+        check(r.warm_checks_run >= 32,
+              "B3: Unicode punctuation loop sustains 32+ warm checks");
+        check(!r.stopped,
+              "B3: Unicode punctuation loop does NOT trigger (lexical gate)");
+    }
+
+    // (4) B3.3 documented behavior: identical JSON rows whose alphabetic-key
+    //     ratio reaches >= 300‰ satisfy BOTH thresholds and DO stop after the
+    //     sustained window. (The old "JSON rows are exempt" comment was only
+    //     true for below-threshold lexical ratios — the MUST-NOT-trigger JSON
+    //     samples in test_persistent_content_guard_union_coverage_b31 stay
+    //     green because their letter ratio stays below 300‰.)
+    {
+        // row = 10 tokens: 4 alphabetic key pieces (400‰) + punctuation/digits
+        PersistentContentLoopGuard g;
+        const auto row_piece = [](int k) {
+            if (k <= 3) return std::string("\"key\"");
+            if (k == 4) return std::string(":");
+            if (k == 5 || k == 6) return std::string("0");
+            return std::string(",");
+        };
+        const auto r = run_content_stream(g, 3200, [&](int i) {
+            return std::make_pair(static_cast<int64_t>(600 + (i % 10)),
+                                  row_piece(i % 10));
+        });
+        std::printf("  [17/17] json-alpha  coverage=%4d lexical=%4d stopped=%d\n",
+                    r.first_check_coverage, r.first_check_lexical, r.stopped ? 1 : 0);
+        check(r.first_check_coverage >= 990,
+              "B3: alphabetic-key JSON rows union coverage saturates (period 10)");
+        check(r.first_check_lexical >=
+                  PersistentContentLoopGuard::kMinLexicalPermille,
+              "B3: alphabetic-key JSON rows lexical density >= 300‰ (4/10 key pieces)");
+        check(r.stopped && g.coverage_streak >= 32,
+              "B3: identical JSON rows with alphabetic keys DO stop after the sustained window (documented)");
+    }
+
+    // (5) Unit checks: digit-run normalization + Unicode letter detection.
+    {
+        using G = PersistentContentLoopGuard;
+        check(G::normalized_ring_token(1, " 1") == G::normalized_ring_token(2, " 42"),
+              "B3: digit runs collapse to one placeholder (' 1' == ' 42')");
+        check(G::normalized_ring_token(1, " 1") != G::normalized_ring_token(2, " 1x"),
+              "B3: non-digit bytes still distinguish pieces");
+        check(G::normalized_ring_token(7, "word ") == 7,
+              "B3: pieces without digits keep their raw token id");
+        check(G::normalized_ring_token(7, "") == 7,
+              "B3: empty piece keeps the raw token id");
+        check(G::normalized_ring_token(1, " 1") < 0,
+              "B3: placeholder ids are negative (never collide with vocab ids)");
+        check(G::normalized_ring_token(1, "v1.2") == G::normalized_ring_token(2, "v9.9"),
+              "B3: embedded digit runs collapse ('v1.2' == 'v9.9')");
+        check(G::normalized_ring_token(1, "v1.2") != G::normalized_ring_token(2, "w1.2"),
+              "B3: differing non-digit bytes keep distinct placeholders");
+
+        check(piece_contains_letter("hello"), "B3: ASCII letters detected");
+        check(!piece_contains_letter("123 ,.:;"),
+              "B3: digits/punctuation are not letters");
+        check(piece_contains_letter("\xD1\x81\xD0\xBB\xD0\xBE\xD0\xB2\xD0\xBE"),
+              "B3: Cyrillic letters detected");
+        check(piece_contains_letter("\xE6\xB1\x89\xE5\xAD\x97"),
+              "B3: CJK letters detected");
+        check(piece_contains_letter("\xED\x95\x9C\xEA\xB8\x80"),
+              "B3: Hangul letters detected");
+        check(piece_contains_letter("\xE3\x81\x82"), "B3: Hiragana letters detected");
+        check(piece_contains_letter("\xE3\x82\xA2"), "B3: Katakana letters detected");
+        check(piece_contains_letter("caf\xC3\xA9"), "B3: Latin-1 letters detected");
+        check(!piece_contains_letter("\xE2\x80\x94"), "B3: em dash is NOT a letter");
+        check(!piece_contains_letter("\xE3\x80\x82"), "B3: CJK full stop is NOT a letter");
+        check(!piece_contains_letter("\xFF\xFE"),
+              "B3: invalid UTF-8 bytes are NOT letters");
+        check(!piece_contains_letter(""), "B3: empty piece has no letters");
+        check(!piece_contains_letter("\xE6\xB1"),
+              "B3: truncated UTF-8 sequence is NOT a letter (no OOB read)");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2963,6 +3173,7 @@ int main() {
     test_persistent_budget_notice_cue_echo_content_guard();
     test_persistent_content_guard_window_coverage_b1_b4();
     test_persistent_content_guard_union_coverage_b31();
+    test_persistent_content_guard_b3_window2_p2();
     std::printf("Sprint C summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
