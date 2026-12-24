@@ -715,13 +715,21 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     bool swa_clamped = false;
     if (engine_.swa_ckpt_raw_pos() > 0 &&
         static_cast<int>(lcp) > engine_.swa_ckpt_raw_pos() &&
-        (static_cast<int>(hist.size()) - static_cast<int>(lcp)) > 32) {
+        (static_cast<int>(hist.size()) - static_cast<int>(lcp)) > engine_.swa_slack()) {
         lcp = static_cast<size_t>(engine_.swa_ckpt_raw_pos());
         swa_clamped = true;
     }
-    if (engine_.use_kvarn_global() && (lcp & 127u) != 0 &&
-        (engine_.cur_pos() >> 7) != (static_cast<int>(lcp) >> 7)) {
-        lcp &= ~size_t(127u);
+    if (engine_.use_kvarn_global() && lcp > 0) {
+        // Align the compressed KV position (not raw token position) to a 128-token KVarN page
+        // boundary when rewinding across pages, so PHOTON-compressed turns still hit the cache.
+        const int compressed_delta = static_cast<int>(hist.size()) - engine_.cur_pos();
+        const int target_pos = static_cast<int>(lcp) - compressed_delta;
+        if (target_pos <= 0) {
+            lcp = 0;
+        } else if ((target_pos & 127) != 0 && (engine_.cur_pos() >> 7) != (target_pos >> 7)) {
+            const int aligned_pos = target_pos & ~127;
+            lcp = (aligned_pos > 0) ? static_cast<size_t>(aligned_pos + compressed_delta) : 0;
+        }
     }
     bool reuse_failed = false;
     const bool no_cache = no_cache_req_.load(std::memory_order_relaxed);

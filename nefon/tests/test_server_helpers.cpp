@@ -1132,8 +1132,10 @@ int main() {
               "classify_prefix_miss_reason reports cold_empty");
         check(classify_prefix_miss_reason(1024, 1024, 1024, false, false, false) == "hit",
               "classify_prefix_miss_reason reports hit");
-        check(classify_prefix_miss_reason(4096, 2048, 512, true, false, false) == "swa_window_miss",
-              "classify_prefix_miss_reason reports swa_window_miss when clamped");
+        check(classify_prefix_miss_reason(4096, 2048, 512, true, false, false) == "hit_swa_clamped",
+              "classify_prefix_miss_reason reports hit_swa_clamped when clamped with hit > 0");
+        check(classify_prefix_miss_reason(4096, 2048, 0, false, false, true) == "swa_window_miss",
+              "classify_prefix_miss_reason reports swa_window_miss when reuse fails");
         check(classify_prefix_miss_reason(2048, 128, 0, false, true, false) == "photon_min_tokens",
               "classify_prefix_miss_reason reports photon_min_tokens");
         check(classify_prefix_miss_reason(2048, 37, 0, false, false, false) == "mismatch_at_37",

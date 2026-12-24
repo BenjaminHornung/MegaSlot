@@ -80,7 +80,7 @@ nefon-serve --model /path/to/model --preset long-context
 
 HTTP responses from `/v1/chat/completions` and `/v1/messages` include diagnostic headers:
 - `X-Nefon-Prefix-Hit`: number of prompt tokens reused from prefix cache
-- `X-Nefon-Prefix-Miss-Reason`: `hit`, `cold_empty`, `swa_window_miss`, `photon_min_tokens`, or `mismatch_at_<pos>`
+- `X-Nefon-Prefix-Miss-Reason`: `hit`, `hit_swa_clamped`, `cold_empty`, `swa_window_miss`, `photon_min_tokens`, or `mismatch_at_<pos>`
 - `X-Nefon-Spec-Acc`: average speculative tokens accepted per step
 
 Use the unified benchmark and needle recall script to verify a running server:

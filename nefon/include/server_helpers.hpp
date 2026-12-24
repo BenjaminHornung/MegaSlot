@@ -980,7 +980,7 @@ inline std::string classify_prefix_miss_reason(
     bool session_switched = false)
 {
     if (prefix_hit > 0) {
-        return swa_clamped ? "swa_window_miss" : "hit";
+        return swa_clamped ? "hit_swa_clamped" : "hit";
     }
     if (hist_size == 0) return "cold_empty";
     if (session_switched) return "session_switched";

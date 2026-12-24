@@ -29,7 +29,8 @@ Pinned hugepage DMA (`cudaHostRegister`) requires sufficient locked-memory limit
 Check the `X-Nefon-Prefix-Miss-Reason` HTTP response header or `/api/stats`:
 - `hit`: full prefix reused.
 - `cold_empty`: first request after startup or reset.
-- `swa_window_miss`: sliding-window attention checkpoint forced a partial/full re-prefill.
+- `hit_swa_clamped`: prefix hit clamped back to the last sliding-window attention checkpoint (reuses prior prompt KV, re-prefills only the post-checkpoint suffix).
+- `swa_window_miss`: sliding-window attention checkpoint reuse failed, forcing a full re-prefill.
 - `photon_min_tokens`: short prefix (`<512`) skipped so PHOTON compresses cleanly.
 - `session_switched`: a different `X-Nefon-Session-Id` overwrote the active KV history.
 - `mismatch_at_<pos>`: prompt diverged at token `<pos>`. Start with `--log-prefix-diff` and inspect `last_prefix_diff` in `/api/stats` or stderr.

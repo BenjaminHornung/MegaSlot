@@ -258,7 +258,8 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
         }
     }
     max_chunk_   = std::clamp(req_chunk > 0 ? req_chunk : 2048, 1, std::min(2048, max_seq_len_));
-    swa_cap_     = std::min(cfg_.sliding_window > 0 ? (cfg_.sliding_window + 32) : 2080, max_seq_len_);
+    const int sw_base = (cfg_.sliding_window > 0) ? cfg_.sliding_window : 2048;
+    swa_cap_     = std::min(sw_base + kSwaRingSlack, max_seq_len_);
     max_batch_slots_ = use_kvarn_global_ ? 1 : std::clamp(opt.max_batch_slots, 1, 32);
     if (!use_kvarn_global_) {
         if (const char* mb_env = std::getenv("NEFON_MUSE_MAX_BATCH")) {
@@ -811,7 +812,7 @@ void MuseGlimmerEngine::save_prefill_checkpoint() {
     if (!initialized_) return;
     const int pos = cur_pos_;
     const int raw_pos = static_cast<int>(history_ids_.size());
-    if (pos <= swa_cap_ - 32) {
+    if (pos < 128) {
         swa_ckpt_pos_ = 0;
         swa_ckpt_raw_pos_ = 0;
         return;
@@ -853,10 +854,11 @@ bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_raw_pos) {
         return false;
     }
     if (new_pos < 0 || new_pos > cur) return false;
-    bool ok = (new_pos == cur || cur <= swa_cap_ - 32 || (cur - new_pos) <= 32);
+    const int slack = swa_slack();
+    bool ok = (new_pos == cur || cur <= swa_cap_ || (cur - new_pos) <= slack);
     bool need_swa_restore = false;
     std::vector<uint8_t>* restore_buf = nullptr;
-    if (!ok && slot == 0 && swa_ckpt_pos_ > 0 && new_pos <= swa_ckpt_pos_ && (swa_ckpt_pos_ - new_pos) <= 32) {
+    if (!ok && slot == 0 && swa_ckpt_pos_ > 0 && new_pos <= swa_ckpt_pos_ && (swa_ckpt_pos_ - new_pos) <= slack) {
         ok = true;
         need_swa_restore = true;
         restore_buf = &swa_ckpt_buf_;
@@ -864,7 +866,7 @@ bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_raw_pos) {
     if (!ok && slot == 0 && !swa_ckpts_.empty()) {
         for (int ci = static_cast<int>(swa_ckpts_.size()) - 1; ci >= 0; --ci) {
             const auto& ck = swa_ckpts_[size_t(ci)];
-            if (ck.pos > 0 && new_pos <= ck.pos && (ck.pos - new_pos) <= 32) {
+            if (ck.pos > 0 && new_pos <= ck.pos && (ck.pos - new_pos) <= slack) {
                 ok = true;
                 need_swa_restore = true;
                 restore_buf = &swa_ckpts_[size_t(ci)].buf;
@@ -877,7 +879,7 @@ bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_raw_pos) {
             swa_slot0_copy(false, *restore_buf);
         }
         if (slot == 0) {
-            while (!swa_ckpts_.empty() && swa_ckpts_.back().pos > new_pos + 32) {
+            while (!swa_ckpts_.empty() && swa_ckpts_.back().pos > new_pos + slack) {
                 swa_ckpts_.pop_back();
             }
         }
@@ -1200,10 +1202,18 @@ void MuseGlimmerEngine::commit_tree_slots(
     }
 
     if (accepted_tokens != nullptr) {
+        const size_t appended = (cur_pos_ >= base_pos) ? size_t(cur_pos_ - base_pos) : 0;
+        const size_t raw_base = (history_ids_.size() >= appended)
+            ? (history_ids_.size() - appended)
+            : size_t(base_pos);
+        const size_t slot_raw_base = (!slot_history_.empty() && slot_history_[0].size() >= appended)
+            ? (slot_history_[0].size() - appended)
+            : size_t(base_pos);
         for (int i = 0; i < k_acc; ++i) {
-            const size_t pos = size_t(base_pos + i);
+            const size_t pos = raw_base + size_t(i);
             if (pos < history_ids_.size()) history_ids_[pos] = accepted_tokens[i];
-            if (!slot_history_.empty() && pos < slot_history_[0].size()) slot_history_[0][pos] = accepted_tokens[i];
+            const size_t spos = slot_raw_base + size_t(i);
+            if (!slot_history_.empty() && spos < slot_history_[0].size()) slot_history_[0][spos] = accepted_tokens[i];
         }
     }
 }
@@ -1969,6 +1979,7 @@ void MuseGlimmerEngine::verify_block_impl(
         for (int i = 0; i < B; ++i) {
             int64_t t = h_tokens[i];
             history_ids_.push_back(t);
+            if (!slot_history_.empty()) slot_history_[0].push_back(t);
             if (t < 0 || t >= V) t = 0;
             tok32[i] = static_cast<int32_t>(t);
         }
