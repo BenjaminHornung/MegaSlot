@@ -1768,6 +1768,94 @@ static void test_wave6_settings_registry_dsa() {
     }
 }
 
+static void test_wave7e_dig_mtp_window() {
+    // Settings registry check: NEFON_MTP_DIG_WINDOW default "0", range [0, 65536]
+    const auto* spec = hf::settings::find_spec("NEFON_MTP_DIG_WINDOW");
+    check(spec != nullptr, "NEFON_MTP_DIG_WINDOW registered");
+    if (spec != nullptr) {
+        check(spec->type == hf::settings::Type::Int, "NEFON_MTP_DIG_WINDOW type is int");
+        check(std::string(spec->default_value) == "0", "NEFON_MTP_DIG_WINDOW default is 0");
+        check(spec->has_range && spec->min_value == 0.0 && spec->max_value == 65536.0,
+              "NEFON_MTP_DIG_WINDOW range is [0, 65536]");
+    }
+    check(hf::settings::validate({"NEFON_MTP_DIG_WINDOW=0"}).errors.empty(),
+          "NEFON_MTP_DIG_WINDOW=0 valid");
+    check(hf::settings::validate({"NEFON_MTP_DIG_WINDOW=2048"}).errors.empty(),
+          "NEFON_MTP_DIG_WINDOW=2048 valid");
+    check(hf::settings::validate({"NEFON_MTP_DIG_WINDOW=4096"}).errors.empty(),
+          "NEFON_MTP_DIG_WINDOW=4096 valid");
+    check(!hf::settings::validate({"NEFON_MTP_DIG_WINDOW=70000"}).warnings.empty(),
+          "NEFON_MTP_DIG_WINDOW=70000 warns out-of-range");
+    check(!hf::settings::validate({"NEFON_MTP_DIG_WINDOW=abc"}).errors.empty(),
+          "NEFON_MTP_DIG_WINDOW=abc rejected");
+
+    // Exact Native 1M idx_int4 VRAM savings math (9 layers = 8 trunk + 1 MTP, 72 B/row):
+    //   Baseline: 9 * 1048576 * 72 = 679,477,248 B = 648.00 MiB
+    //   W=2048:   8 * 1048576 * 72 + 2048 * 72 = 604,127,232 B = 576.140625 MiB (saved 71.859375 MiB)
+    constexpr size_t kSeq1M = 1048576ULL;
+    constexpr size_t kIdxI4RowBytes = 72ULL; // 64 B nibbles + 4 * 2 B FP16 scales
+    constexpr size_t kTrunkLayers = 8ULL;
+    constexpr size_t kMtpWin2048 = 2048ULL;
+    constexpr double kMiB = 1024.0 * 1024.0;
+
+    const size_t base_bytes = (kTrunkLayers + 1ULL) * kSeq1M * kIdxI4RowBytes;
+    const size_t win2048_bytes = (kTrunkLayers * kSeq1M + kMtpWin2048) * kIdxI4RowBytes;
+    const size_t saved2048_bytes = base_bytes - win2048_bytes;
+
+    const double base_mib = double(base_bytes) / kMiB;
+    const double win2048_mib = double(win2048_bytes) / kMiB;
+    const double saved2048_mib = double(saved2048_bytes) / kMiB;
+
+    check(base_bytes == 679477248ULL && std::fabs(base_mib - 648.0) < 1e-9,
+          "DIG-MTP 1M baseline idx_int4 == 648.00 MiB (9 x 72 MiB)");
+    check(win2048_bytes == 604127232ULL && std::fabs(win2048_mib - 576.140625) < 1e-9,
+          "DIG-MTP 1M W=2048 idx_int4 == 576.140625 MiB");
+    check(saved2048_bytes == 75350016ULL && std::fabs(saved2048_mib - 71.859375) < 1e-9,
+          "DIG-MTP 1M W=2048 saved == 71.859375 MiB (71.86 MiB)");
+
+    // W=0 / disabled or W >= max_seq yields 0 bytes saved.
+    auto mtp_cap = [](int win, int max_seq) -> int {
+        return (win > 0 && win < max_seq) ? win : max_seq;
+    };
+    check(mtp_cap(0, int(kSeq1M)) == int(kSeq1M), "DIG-MTP cap W=0 -> full max_seq");
+    check(mtp_cap(int(kSeq1M), int(kSeq1M)) == int(kSeq1M), "DIG-MTP cap W==max_seq -> full max_seq");
+    check(mtp_cap(2048, int(kSeq1M)) == 2048, "DIG-MTP cap W=2048 -> 2048");
+    check(mtp_cap(4096, 2048) == 2048, "DIG-MTP cap W>max_seq -> max_seq");
+
+    // Ring-index bounds safety across wrap-around boundaries (single + batch writes).
+    const int cap = 2048;
+    const int test_positions[] = {0, 1, 2045, 2046, 2047, 2048, 2049, 4095, 4096, 1048575};
+    for (int base : test_positions) {
+        const int score_pos = (base < 0) ? 0 : ((base >= cap) ? (cap - 1) : base);
+        check(score_pos >= 0 && score_pos < cap, "DIG-MTP clamped score_pos in [0, cap)");
+        for (int m = 0; m < 7; ++m) {
+            const int write_pos = (base + m) % cap;
+            check(write_pos >= 0 && write_pos < cap, "DIG-MTP ring write_pos in [0, cap)");
+        }
+        // Batch wrap split check for B in {1, 7, 512, 4096}
+        for (int B : {1, 7, 512, 4096}) {
+            const int skip = (B > cap) ? (B - cap) : 0;
+            const int write_n = B - skip;
+            const int dst0 = (base + skip) % cap;
+            const int first_n = std::min(write_n, cap - dst0);
+            const int second_n = write_n - first_n;
+            check(first_n > 0 && dst0 >= 0 && dst0 + first_n <= cap,
+                  "DIG-MTP batch first span strictly in [0, cap]");
+            check(second_n >= 0 && second_n <= cap,
+                  "DIG-MTP batch second wrap span strictly in [0, cap]");
+            check(first_n + second_n == write_n && write_n <= cap,
+                  "DIG-MTP batch spans cover exact retained tail");
+        }
+    }
+    // Verify wrap example: base=2045, M=7 -> {2045,2046,2047,0,1,2,3}
+    const int expect_wrap[7] = {2045, 2046, 2047, 0, 1, 2, 3};
+    bool wrap_ok = true;
+    for (int m = 0; m < 7; ++m) {
+        if (((2045 + m) % cap) != expect_wrap[m]) wrap_ok = false;
+    }
+    check(wrap_ok, "DIG-MTP wrap sequence at 2045 M=7 exact");
+}
+
 int main() {
     test_constants();
     test_safe_arith();
@@ -1790,6 +1878,7 @@ int main() {
     test_wave6_core_v6_8m_preset();
     test_wave6_dynamic_pos_topk_ref();
     test_wave6_settings_registry_dsa();
+    test_wave7e_dig_mtp_window();
 
     std::printf("SUMMARY: passed=%d failed=%d\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

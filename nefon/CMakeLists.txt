@@ -824,6 +824,29 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_v7_rdna3_kernels_cpu COMMAND test_v7_rdna3_kernels_cpu)
 
+    # GPU parity (Wave-7E #2): standalone RX 7900 XTX parity target for Core-v7
+    # K1s_int8 (sudot4 / wmma_iu8) & 1-dispatch 6/5/4 lm_head. Links
+    # nemochonk_v7_rdna3_kernels.cu directly so nefon_core is untouched.
+    if(NEFON_USE_HIP)
+        set_source_files_properties(
+            tests/test_v7_rdna3_gpu_parity.cu
+            csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu
+            PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(
+            csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu
+            PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0>")
+        add_executable(test_v7_rdna3_gpu_parity
+            tests/test_v7_rdna3_gpu_parity.cu
+            csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu)
+        target_include_directories(test_v7_rdna3_gpu_parity PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_definitions(test_v7_rdna3_gpu_parity PRIVATE
+            NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_v7_rdna3_gpu_parity PRIVATE hip::host)
+        add_test(NAME v7_rdna3_gpu_parity COMMAND test_v7_rdna3_gpu_parity)
+        set_tests_properties(v7_rdna3_gpu_parity PROPERTIES LABELS "gpu")
+    endif()
+
     # CPU-only: Wave-7D Paket #6 SpecFork-GDP 7-Slot 2-Branch Lossless Verifier & EMA Auto-Shutoff.
     add_executable(test_specfork_gdp_cpu tests/test_specfork_gdp_cpu.cpp)
     target_include_directories(test_specfork_gdp_cpu PRIVATE

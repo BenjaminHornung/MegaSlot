@@ -143,6 +143,9 @@ public:
     int max_seq_len() const;
     int current_seq_len() const;
     int mtp_kv_pos() const { return mtp_kv_pos_; }
+    int mtp_dig_window() const noexcept { return mtp_dig_window_; }
+    int mtp_idx_cap() const noexcept { return mtp_idx_cap_; }
+    bool dig_mtp_active() const noexcept { return mtp_idx_cap_ > 0 && mtp_idx_cap_ < max_seq_len_; }
     bool dsa_idx_is_host() const noexcept { return dsa_idx_is_host_; }
     bool has_per_head_alpha() const noexcept { return has_per_head_alpha_; }
     int dsa_per_head_alpha_n0() const noexcept { return dsa_per_head_alpha_n0_; }
@@ -1167,6 +1170,9 @@ private:
         cur_pos_atomic_.store(p, std::memory_order_relaxed);
     }
     int mtp_kv_pos_ = 0;
+    int mtp_dig_window_ = 0;
+    int mtp_idx_cap_ = 0;
+    int32_t* d_mtp_idx_pos_ = nullptr; // [MAX_SPEC_K + 2] ring write + clamped score pos (only when dig_mtp_active())
     int mtp_draft_k_ = 3;
     int verify_k_max_ = 3;
     int psr_cap_ = 0;

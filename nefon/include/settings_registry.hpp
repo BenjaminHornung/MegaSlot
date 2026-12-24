@@ -169,6 +169,10 @@ inline const std::vector<Spec>& registry() {
                        "Windowed-MTP sink tokens kept outside the ring"),
         detail::mk_int("NEFON_MTP_IDX_REUSE", "0", 0, 3,
                        "MTP step-0 QSA indexer selection reuse mode"),
+        detail::mk_int("NEFON_MTP_DIG_WINDOW", "0", 0, 65536,
+                       "Wave-7E: opt-in DIG-MTP rolling ring window for MTP DSA indexer K cache "
+                       "(0 = disabled / full max_seq; valid positive [256, 65536]; "
+                       "W=2048 saves 71.86 MiB VRAM at 1M INT4)"),
         // ---- DFlash-2 / DSpark drafters ----
         detail::mk_bool("NEFON_DF2_FUSED_KV", "1",
                         "Fused Q8 K/V projection in the DFlash-2 tap ingest"),
@@ -747,6 +751,13 @@ inline const std::vector<Spec>& registry() {
         // ---- W4D-4 tombstone-journal HTTP bridge opt-in ----
         detail::mk_str("NEFON_TOMBSTONE_JOURNAL", "0", nullptr,
                        "Opt-in tombstone-journal HTTP bridge (W4D-4): 0/off/false/no/empty = disabled (zero overhead); 1/on/true/yes = enabled in-memory; any other value = enabled with that directory as snapshot_path (load_on_init + persist_on_close)"),
+        // ---- Wave-7E: INT8 LoRA & InfGram 4KiB drafter opt-in switches ----
+        detail::mk_bool("NEFON_LORA_PREFER_INT8", "0",
+                        "W7-5: prefer adapter_model.int8.safetensors over BF16 when both exist in an adapter directory (default 0)"),
+        detail::mk_bool("NEFON_LORA_INT8_DEVICE", "0",
+                        "W7-16: keep nemochonk_lora_int8_v1 weights packed in compact INT8+FP16 Int8Payload without FP32 expansion (default 0)"),
+        detail::mk_bool("NEFON_INFGRAM_DRAFTER", "0",
+                        "W7-15: opt-in InfGram 4KiB continuation-page + Fixed-Share(1/T) server shadow drafter & /api/infgram/ingest (default 0)"),
     };
     return reg;
 }

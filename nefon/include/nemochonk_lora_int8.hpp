@@ -2408,6 +2408,326 @@ inline bool dequantize_packed_module(
     return true;
 }
 
+// ----------------------------------------------------------------------------
+// W7-16: Native K1s_int8 Device-Ready 3-Slot Packer (Pure C++20, Zero HIP/CUDA)
+//
+// Matches nefon/include/nemochonk_v7_rdna3_kernels.cuh exact layouts for both
+//   - launch_k1s_int8_sudot4   (M = 1..4, v_dot4_i32_iu8)
+//   - launch_k1s_int8_wmma_iu8 (M = 8..16, v_wmma_i32_16x16x16_iu8)
+//
+// Unified R = 160 = 5 x 32-element rank groups:
+//   Slot 0: groups 0..1 (ranks   0..63, cap = 64)
+//   Slot 1: group  2    (ranks  64..95, cap = 32)
+//   Slot 2: groups 3..4 (ranks  96..159, cap = 64)
+//
+// B_q8 is stored row-major [N_out, 160] (reinterpretable as [N_out, 40] LE int32).
+// scale_b_f16 is stored row-major [N_out, 5] IEEE FP16 bits, absorbing each slot's
+// effective_scale cleanly into its rank-group scales.
+// Optional Dual-INT8 top-32 residual (Slot 0, group 0):
+//   b_hi_q8[N_out, 32] (LE int32 [N_out, 8]) + b_hi_scales_f16[N_out]
+//   (maps to K1sSudot4Params::B_lo_q8 / B_lo_sc_f16).
+// ----------------------------------------------------------------------------
+inline constexpr int kK1sSlotRankCaps[3]    = {64, 32, 64};
+inline constexpr int kK1sSlotGroupOffs[3]   = {0,  2,  3};
+inline constexpr int kK1sSlotGroupCounts[3] = {2,  1,  2};
+
+struct K1sSlotInput {
+    int64_t rank = 0;               // 0 = empty slot; else 1..slot_cap (64, 32, 64)
+    int64_t n_out = 0;              // Must match target n_out when rank > 0
+    int64_t in_dim = 0;             // Optional input dim (used for full A+B VRAM accounting)
+    float   effective_scale = 1.0f; // Absorbed cleanly into this slot's rank-group scales
+
+    // Source A: already-quantized INT8 B [n_out, rank] row-major
+    const int8_t*   b_q8 = nullptr;
+    const uint16_t* b_scales_f16 = nullptr; // optional IEEE FP16 scales
+    const float*    b_scales_f32 = nullptr; // optional exact FP32 scales (preferred when non-null)
+    uint8_t         b_scale_mode = 0u;      // 0=PerRank [rank], 1=PerRow [n_out], 2=PerGroup [n_out, rank/gs]
+    int64_t         b_group_size = 0;       // required when b_scale_mode == 2
+
+    // Source B: FP32 B ([n_out, rank] when !b_f32_transposed, else [rank, n_out])
+    const float* b_f32 = nullptr;
+    bool         b_f32_transposed = false;
+
+    // Optional Dual-INT8 low residual for Slot 0 group 0 ([n_out, 32] + [n_out])
+    const int8_t*   b_hi_q8 = nullptr;
+    const uint16_t* b_hi_scales_f16 = nullptr;
+};
+
+// Duck-typed adapter from SwiftLoRAAdapter::TargetPair (no header coupling!).
+template <typename TargetPairT>
+inline K1sSlotInput k1s_slot_from_target_pair(const TargetPairT& tp, float effective_scale) noexcept {
+    K1sSlotInput in;
+    in.rank = static_cast<int64_t>(tp.rank);
+    in.n_out = static_cast<int64_t>(tp.out_dim);
+    in.in_dim = static_cast<int64_t>(tp.in_dim);
+    in.effective_scale = effective_scale;
+    if (tp.int8_payload.valid() && tp.int8_payload.bf16_ranks == 0) {
+        in.b_q8 = tp.int8_payload.b_q8.data();
+        in.b_scales_f16 = tp.int8_payload.b_scales_f16.data();
+        in.b_scales_f32 = tp.int8_payload.b_scales_f32.empty()
+            ? nullptr
+            : tp.int8_payload.b_scales_f32.data();
+        in.b_scale_mode = static_cast<uint8_t>(tp.int8_payload.b_scale_mode);
+        in.b_group_size = static_cast<int64_t>(tp.int8_payload.rank_group_size);
+        if (!tp.int8_payload.b_hi_q8.empty() && !tp.int8_payload.b_hi_scales_f16.empty()) {
+            in.b_hi_q8 = tp.int8_payload.b_hi_q8.data();
+            in.b_hi_scales_f16 = tp.int8_payload.b_hi_scales_f16.data();
+        }
+    } else if (!tp.b.empty()) {
+        in.b_f32 = tp.b.data();
+        in.b_f32_transposed = tp.b_transposed;
+    }
+    return in;
+}
+
+struct K1sInt8Packed3SlotTarget {
+    int64_t n_out = 0;
+    std::array<int64_t, 3> slot_ranks = {0, 0, 0};
+    std::array<int64_t, 3> slot_in_dims = {0, 0, 0};
+    std::array<float, 3>   slot_effective_scales = {0.0f, 0.0f, 0.0f};
+    bool has_dual_hi = false;
+
+    // Unified device-ready buffers (matching K1sSudot4Params / K1sWmmaIu8Params):
+    std::vector<int8_t>   b_q8;        // [n_out * 160] row-major (40 int32/row)
+    std::vector<uint16_t> scale_b_f16; // [n_out * 5]   row-major IEEE FP16 bits
+
+    // Optional Dual-INT8 residual on Slot 0 group 0 (top-32 modes):
+    std::vector<int8_t>   b_hi_q8;         // [n_out * 32] (8 int32/row)
+    std::vector<uint16_t> b_hi_scales_f16; // [n_out] IEEE FP16 bits
+
+    // Companion A-side byte accounting for full 3-slot VRAM reporting
+    uint64_t a_int8_bytes  = 0u;
+    uint64_t a_scale_bytes = 0u;
+
+    const int32_t* b_q8_as_i32() const noexcept {
+        return b_q8.empty() ? nullptr : reinterpret_cast<const int32_t*>(b_q8.data());
+    }
+    const int32_t* b_hi_q8_as_i32() const noexcept {
+        return b_hi_q8.empty() ? nullptr : reinterpret_cast<const int32_t*>(b_hi_q8.data());
+    }
+
+    uint64_t b_vram_bytes() const noexcept {
+        return static_cast<uint64_t>(b_q8.size())
+             + static_cast<uint64_t>(scale_b_f16.size()) * sizeof(uint16_t)
+             + static_cast<uint64_t>(b_hi_q8.size())
+             + static_cast<uint64_t>(b_hi_scales_f16.size()) * sizeof(uint16_t);
+    }
+
+    // Total device VRAM bytes for this packed 3-slot target (B + companion INT8 A + F16 A scales).
+    uint64_t vram_bytes() const noexcept {
+        return b_vram_bytes() + a_int8_bytes + a_scale_bytes;
+    }
+
+    // BF16 3-slot baseline for the same active target shapes (or explicit total_baseline_rank,
+    // e.g. 192 for 3 x r=64 Core-v6 adapters packed into unified R=160).
+    uint64_t bf16_3slot_baseline_bytes(int64_t override_total_rank = 0) const noexcept {
+        uint64_t total = 0u;
+        if (override_total_rank > 0) {
+            int64_t ref_in = 0;
+            for (int s = 0; s < 3; ++s) {
+                if (slot_in_dims[s] > 0) { ref_in = slot_in_dims[s]; break; }
+            }
+            return static_cast<uint64_t>(2 * override_total_rank * (ref_in + n_out));
+        }
+        for (int s = 0; s < 3; ++s) {
+            if (slot_ranks[s] <= 0) continue;
+            total += static_cast<uint64_t>(2 * slot_ranks[s] * (slot_in_dims[s] + n_out));
+        }
+        return total;
+    }
+
+    double vram_savings_ratio(int64_t override_total_rank = 0) const noexcept {
+        const uint64_t base = bf16_3slot_baseline_bytes(override_total_rank);
+        if (base == 0u) return 0.0;
+        const uint64_t packed = vram_bytes();
+        return (packed <= base) ? (1.0 - static_cast<double>(packed) / static_cast<double>(base)) : 0.0;
+    }
+
+    // Packs up to 3 TargetPair slots into unified R=160 (64 + 32 + 64) K1s_int8 layout.
+    static bool build(
+        int64_t target_n_out,
+        const std::array<K1sSlotInput, 3>& slots,
+        K1sInt8Packed3SlotTarget& out,
+        std::string* err = nullptr)
+    {
+        out = {};
+        if (target_n_out <= 0) {
+            return detail::set_err(err, "K1sInt8Packed3SlotTarget: n_out must be > 0");
+        }
+        out.n_out = target_n_out;
+        out.b_q8.assign(static_cast<size_t>(target_n_out) * static_cast<size_t>(kK1sTotalRank), 0);
+        out.scale_b_f16.assign(static_cast<size_t>(target_n_out) * static_cast<size_t>(kK1sNumGroups), 0u);
+
+        for (int s = 0; s < 3; ++s) {
+            const K1sSlotInput& sl = slots[static_cast<size_t>(s)];
+            if (sl.rank == 0) {
+                continue;
+            }
+            if (sl.rank < 0 || sl.rank > kK1sSlotRankCaps[s]) {
+                return detail::set_err(
+                    err,
+                    "K1sInt8Packed3SlotTarget: slot " + std::to_string(s) +
+                    " rank " + std::to_string(sl.rank) + " exceeds cap " +
+                    std::to_string(kK1sSlotRankCaps[s]));
+            }
+            if (sl.n_out != target_n_out) {
+                return detail::set_err(
+                    err,
+                    "K1sInt8Packed3SlotTarget: slot " + std::to_string(s) +
+                    " n_out mismatch (got " + std::to_string(sl.n_out) +
+                    ", expected " + std::to_string(target_n_out) + ")");
+            }
+            if (!std::isfinite(sl.effective_scale)) {
+                return detail::set_err(
+                    err,
+                    "K1sInt8Packed3SlotTarget: slot " + std::to_string(s) +
+                    " has non-finite effective_scale");
+            }
+            const bool has_i8 = (sl.b_q8 != nullptr);
+            const bool has_f32 = (sl.b_f32 != nullptr);
+            if (!has_i8 && !has_f32) {
+                return detail::set_err(
+                    err,
+                    "K1sInt8Packed3SlotTarget: slot " + std::to_string(s) +
+                    " has neither b_q8 nor b_f32 source data");
+            }
+            if (has_i8) {
+                if (!sl.b_scales_f16 && !sl.b_scales_f32) {
+                    return detail::set_err(
+                        err,
+                        "K1sInt8Packed3SlotTarget: slot " + std::to_string(s) +
+                        " b_q8 requires b_scales_f16 or b_scales_f32");
+                }
+                if (sl.b_scale_mode == 2u) {
+                    if (sl.b_group_size <= 0 || (sl.rank % sl.b_group_size) != 0) {
+                        return detail::set_err(
+                            err,
+                            "K1sInt8Packed3SlotTarget: slot " + std::to_string(s) +
+                            " invalid PerGroup b_group_size=" + std::to_string(sl.b_group_size));
+                    }
+                } else if (sl.b_scale_mode > 2u) {
+                    return detail::set_err(
+                        err,
+                        "K1sInt8Packed3SlotTarget: slot " + std::to_string(s) +
+                        " unsupported b_scale_mode");
+                }
+            }
+
+            out.slot_ranks[static_cast<size_t>(s)] = sl.rank;
+            out.slot_in_dims[static_cast<size_t>(s)] = std::max<int64_t>(0, sl.in_dim);
+            out.slot_effective_scales[static_cast<size_t>(s)] = sl.effective_scale;
+            if (sl.in_dim > 0) {
+                out.a_int8_bytes += static_cast<uint64_t>(sl.rank * sl.in_dim);
+                out.a_scale_bytes += static_cast<uint64_t>(sl.rank) * sizeof(uint16_t);
+            }
+
+            const int g_off = kK1sSlotGroupOffs[s];
+            const int g_cnt = kK1sSlotGroupCounts[s];
+            const bool direct_group32 =
+                has_i8 && (sl.b_scale_mode == 2u) && (sl.b_group_size == kK1sGroupSize);
+
+            auto read_slot_scale = [&](int64_t o, int64_t k, int64_t lg) -> float {
+                size_t idx = 0u;
+                if (sl.b_scale_mode == 0u) {
+                    idx = static_cast<size_t>(k);
+                } else if (sl.b_scale_mode == 1u) {
+                    idx = static_cast<size_t>(o);
+                } else {
+                    const int64_t ng = sl.rank / sl.b_group_size;
+                    const int64_t sg = (sl.b_group_size == kK1sGroupSize) ? lg : (k / sl.b_group_size);
+                    idx = static_cast<size_t>(o * ng + sg);
+                }
+                return sl.b_scales_f32 ? sl.b_scales_f32[idx] : f16_bits_to_f32(sl.b_scales_f16[idx]);
+            };
+
+            std::array<float, kK1sGroupSize> grp_f32{};
+            for (int64_t o = 0; o < target_n_out; ++o) {
+                for (int lg = 0; lg < g_cnt; ++lg) {
+                    const int g = g_off + lg;
+                    const int64_t k0 = static_cast<int64_t>(lg) * kK1sGroupSize;
+                    if (k0 >= sl.rank) {
+                        // Entire 32-rank group is unused -> remains zero-padded
+                        continue;
+                    }
+                    const int64_t k_cnt = std::min<int64_t>(kK1sGroupSize, sl.rank - k0);
+                    int8_t* dst_q = out.b_q8.data()
+                        + static_cast<size_t>(o) * static_cast<size_t>(kK1sTotalRank)
+                        + static_cast<size_t>(g) * static_cast<size_t>(kK1sGroupSize);
+                    uint16_t& dst_sc = out.scale_b_f16[
+                        static_cast<size_t>(o) * static_cast<size_t>(kK1sNumGroups) + static_cast<size_t>(g)];
+
+                    if (direct_group32 && k_cnt == kK1sGroupSize) {
+                        // Zero-requant exact copy of INT8 payload, absorbing effective_scale into FP16 group scale
+                        const int8_t* src_q = sl.b_q8
+                            + static_cast<size_t>(o) * static_cast<size_t>(sl.rank)
+                            + static_cast<size_t>(k0);
+                        std::memcpy(dst_q, src_q, static_cast<size_t>(kK1sGroupSize));
+                        const float raw_sc = read_slot_scale(o, k0, lg);
+                        if (!std::isfinite(raw_sc)) {
+                            return detail::set_err(err, "K1sInt8Packed3SlotTarget: non-finite B scale");
+                        }
+                        dst_sc = f32_to_f16_bits_clamped(raw_sc * sl.effective_scale);
+                    } else {
+                        grp_f32.fill(0.0f);
+                        for (int64_t j = 0; j < k_cnt; ++j) {
+                            const int64_t k = k0 + j;
+                            float val = 0.0f;
+                            if (has_i8) {
+                                const int8_t q = sl.b_q8[static_cast<size_t>(o * sl.rank + k)];
+                                const float raw_sc = read_slot_scale(o, k, lg);
+                                if (!std::isfinite(raw_sc)) {
+                                    return detail::set_err(err, "K1sInt8Packed3SlotTarget: non-finite B scale");
+                                }
+                                val = static_cast<float>(q) * raw_sc * sl.effective_scale;
+                            } else {
+                                const float raw_b = sl.b_f32_transposed
+                                    ? sl.b_f32[static_cast<size_t>(k * target_n_out + o)]
+                                    : sl.b_f32[static_cast<size_t>(o * sl.rank + k)];
+                                if (!std::isfinite(raw_b)) {
+                                    return detail::set_err(err, "K1sInt8Packed3SlotTarget: non-finite B weight");
+                                }
+                                val = raw_b * sl.effective_scale;
+                            }
+                            grp_f32[static_cast<size_t>(j)] = val;
+                        }
+                        const float qsc = quantize_slice_sym_i8(grp_f32.data(), dst_q, kK1sGroupSize);
+                        dst_sc = f32_to_f16_bits_clamped(qsc);
+                        // Ensure exact zero scale when slice is identically zero
+                        bool all_zero = true;
+                        for (int j = 0; j < kK1sGroupSize; ++j) {
+                            if (dst_q[j] != 0) { all_zero = false; break; }
+                        }
+                        if (all_zero) dst_sc = 0u;
+                    }
+                }
+            }
+
+            // Optional Dual-INT8 top-32 residual on Slot 0, group 0
+            if (s == 0 && (sl.b_hi_q8 != nullptr || sl.b_hi_scales_f16 != nullptr)) {
+                if (!sl.b_hi_q8 || !sl.b_hi_scales_f16) {
+                    return detail::set_err(
+                        err,
+                        "K1sInt8Packed3SlotTarget: slot 0 Dual-INT8 requires both b_hi_q8 and b_hi_scales_f16");
+                }
+                out.has_dual_hi = true;
+                out.b_hi_q8.resize(static_cast<size_t>(target_n_out) * static_cast<size_t>(kK1sGroupSize));
+                out.b_hi_scales_f16.resize(static_cast<size_t>(target_n_out));
+                std::memcpy(
+                    out.b_hi_q8.data(),
+                    sl.b_hi_q8,
+                    static_cast<size_t>(target_n_out) * static_cast<size_t>(kK1sGroupSize));
+                for (int64_t o = 0; o < target_n_out; ++o) {
+                    const float hi_sc = f16_bits_to_f32(sl.b_hi_scales_f16[static_cast<size_t>(o)]);
+                    out.b_hi_scales_f16[static_cast<size_t>(o)] =
+                        f32_to_f16_bits_clamped(hi_sc * sl.effective_scale);
+                }
+            }
+        }
+
+        return true;
+    }
+};
+
 } // namespace lora_int8
 } // namespace nemochonk
 } // namespace hf

@@ -12,6 +12,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -451,6 +452,235 @@ struct FoldEntry {
     const SwiftLoRAAdapter::TargetPair* tp;
 };
 
+void stage_int8_scales(
+    const lora_int8::SafetensorsTensorView& tv,
+    std::vector<uint16_t>& dst_f16,
+    std::vector<float>& dst_f32,
+    const std::string& module_name)
+{
+    uint64_t nel_u64 = 0u;
+    if (!tv.numel(nel_u64)) {
+        throw std::runtime_error("SwiftLoRA: scale numel overflow for '" + module_name + "'");
+    }
+    const size_t nel = static_cast<size_t>(nel_u64);
+    dst_f16.resize(nel);
+    if (tv.dtype == lora_int8::TensorDType::F32) {
+        dst_f32.resize(nel);
+        std::memcpy(dst_f32.data(), tv.data, nel * sizeof(float));
+        for (size_t i = 0; i < nel; ++i) {
+            if (!std::isfinite(dst_f32[i])) {
+                throw std::runtime_error("SwiftLoRA: non-finite F32 scale in '" + tv.name + "'");
+            }
+            dst_f16[i] = lora_int8::f32_to_f16_bits_clamped(dst_f32[i]);
+        }
+    } else if (tv.dtype == lora_int8::TensorDType::F16) {
+        dst_f32.clear();
+        std::memcpy(dst_f16.data(), tv.data, nel * sizeof(uint16_t));
+        for (size_t i = 0; i < nel; ++i) {
+            if (!std::isfinite(lora_int8::f16_bits_to_f32(dst_f16[i]))) {
+                throw std::runtime_error("SwiftLoRA: non-finite F16 scale in '" + tv.name + "'");
+            }
+        }
+    } else if (tv.dtype == lora_int8::TensorDType::BF16) {
+        dst_f32.clear();
+        for (size_t i = 0; i < nel; ++i) {
+            uint16_t bits = 0u;
+            std::memcpy(&bits, tv.data + i * sizeof(uint16_t), sizeof(uint16_t));
+            const float f = lora_int8::bf16_bits_to_f32(bits);
+            if (!std::isfinite(f)) {
+                throw std::runtime_error("SwiftLoRA: non-finite BF16 scale in '" + tv.name + "'");
+            }
+            dst_f16[i] = lora_int8::f32_to_f16_bits_clamped(f);
+        }
+    } else {
+        throw std::runtime_error("SwiftLoRA: unsupported scale dtype in '" + tv.name + "'");
+    }
+}
+
+bool header_wht_rotated_flag(const lora_int8::SafetensorsHeaderView& hdr) noexcept {
+    for (const char* key : {"wht_rotated", "wht32_applied", "wht32"}) {
+        const auto it = hdr.metadata.find(key);
+        if (it != hdr.metadata.end() &&
+            lora_int8::parse_prefer_int8_env_value(it->second.c_str())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+SwiftLoRAAdapter::TargetPair::Int8Payload stage_packed_module_int8(
+    const lora_int8::PackedLoraModuleView& mv,
+    bool wht_rotated)
+{
+    using Mode = SwiftLoRAAdapter::TargetPair::Int8BScaleMode;
+    SwiftLoRAAdapter::TargetPair::Int8Payload p;
+    p.rank = static_cast<int>(mv.rank);
+    p.out_dim = static_cast<int>(mv.d_out);
+    p.in_dim = static_cast<int>(mv.d_in);
+    p.bf16_ranks = static_cast<int>(mv.bf16_ranks);
+    p.int8_ranks = static_cast<int>(mv.int8_ranks);
+    p.wht_rotated = wht_rotated;
+
+    if (mv.bf16_ranks > 0) {
+        if (!mv.rank_order || !mv.a_bf16 || !mv.b_bf16) {
+            throw std::runtime_error("SwiftLoRA: missing BF16 hot-rank tensors for '" + mv.module_name + "'");
+        }
+        p.rank_order.resize(static_cast<size_t>(mv.rank));
+        std::memcpy(p.rank_order.data(), mv.rank_order->data, static_cast<size_t>(mv.rank) * sizeof(int32_t));
+        const size_t a_hot_cnt = static_cast<size_t>(mv.bf16_ranks) * static_cast<size_t>(mv.d_in);
+        const size_t b_hot_cnt = static_cast<size_t>(mv.d_out) * static_cast<size_t>(mv.bf16_ranks);
+        p.a_hot_bf16.resize(a_hot_cnt);
+        p.b_hot_bf16.resize(b_hot_cnt);
+        std::memcpy(p.a_hot_bf16.data(), mv.a_bf16->data, a_hot_cnt * sizeof(uint16_t));
+        std::memcpy(p.b_hot_bf16.data(), mv.b_bf16->data, b_hot_cnt * sizeof(uint16_t));
+    }
+
+    if (mv.int8_ranks > 0) {
+        if (!mv.a_int8 || !mv.a_scale || !mv.b_int8 || !mv.b_scale) {
+            throw std::runtime_error("SwiftLoRA: missing INT8 cold tensors for '" + mv.module_name + "'");
+        }
+        const size_t a_n = static_cast<size_t>(mv.int8_ranks) * static_cast<size_t>(mv.d_in);
+        const size_t b_n = static_cast<size_t>(mv.d_out) * static_cast<size_t>(mv.int8_ranks);
+        p.a_q8.resize(a_n);
+        p.b_q8.resize(b_n);
+        std::memcpy(p.a_q8.data(), mv.a_int8->data, a_n);
+        std::memcpy(p.b_q8.data(), mv.b_int8->data, b_n);
+        stage_int8_scales(*mv.a_scale, p.a_scales_f16, p.a_scales_f32, mv.module_name);
+        stage_int8_scales(*mv.b_scale, p.b_scales_f16, p.b_scales_f32, mv.module_name);
+
+        if (mv.b_scale_groups > 0) {
+            p.b_scale_mode = Mode::PerGroup;
+            p.rank_group_size = static_cast<int>(mv.int8_ranks / mv.b_scale_groups);
+        } else if (mv.b_scale_axis == lora_int8::BScaleAxis::Row) {
+            p.b_scale_mode = Mode::PerRow;
+            p.rank_group_size = 0;
+        } else {
+            p.b_scale_mode = Mode::PerRank;
+            p.rank_group_size = 0;
+        }
+    }
+
+    p.populated = true;
+    if (!p.valid()) {
+        throw std::runtime_error("SwiftLoRA: staged INT8 payload failed validation for '" + mv.module_name + "'");
+    }
+    return p;
+}
+
+// Reconstructs FP32 A [rank, in_dim] and B [out_dim, rank] on demand for CPU fallback folding.
+void dequantize_payload_for_fold(
+    const SwiftLoRAAdapter::TargetPair::Int8Payload& p,
+    const std::string& name,
+    std::vector<float>& a_out,
+    std::vector<float>& b_out)
+{
+    using Mode = SwiftLoRAAdapter::TargetPair::Int8BScaleMode;
+    if (!p.valid()) {
+        throw std::runtime_error("SwiftLoRA: invalid staged INT8 payload during fallback fold for '" + name + "'");
+    }
+    const int r = p.rank;
+    const int d_in = p.in_dim;
+    const int d_out = p.out_dim;
+    const int k_hot = p.bf16_ranks;
+    const int cold = p.int8_ranks;
+
+    a_out.assign(static_cast<size_t>(r) * static_cast<size_t>(d_in), 0.0f);
+    b_out.assign(static_cast<size_t>(d_out) * static_cast<size_t>(r), 0.0f);
+
+    if (k_hot > 0) {
+        for (int h = 0; h < k_hot; ++h) {
+            const size_t src_row = static_cast<size_t>(h) * static_cast<size_t>(d_in);
+            const size_t dst_row = static_cast<size_t>(h) * static_cast<size_t>(d_in);
+            for (int i = 0; i < d_in; ++i) {
+                a_out[dst_row + static_cast<size_t>(i)] = bf16_bits_to_f32(p.a_hot_bf16[src_row + static_cast<size_t>(i)]);
+            }
+        }
+        for (int o = 0; o < d_out; ++o) {
+            const size_t src_row = static_cast<size_t>(o) * static_cast<size_t>(k_hot);
+            const size_t dst_row = static_cast<size_t>(o) * static_cast<size_t>(r);
+            for (int h = 0; h < k_hot; ++h) {
+                b_out[dst_row + static_cast<size_t>(h)] = bf16_bits_to_f32(p.b_hot_bf16[src_row + static_cast<size_t>(h)]);
+            }
+        }
+    }
+
+    if (cold > 0) {
+        auto read_a_sc = [&](size_t c) noexcept -> float {
+            return p.a_scales_f32.empty() ? lora_int8::f16_bits_to_f32(p.a_scales_f16[c]) : p.a_scales_f32[c];
+        };
+        auto read_b_sc = [&](size_t idx) noexcept -> float {
+            return p.b_scales_f32.empty() ? lora_int8::f16_bits_to_f32(p.b_scales_f16[idx]) : p.b_scales_f32[idx];
+        };
+
+        for (int c = 0; c < cold; ++c) {
+            const float asc = read_a_sc(static_cast<size_t>(c));
+            const int8_t* src = p.a_q8.data() + static_cast<size_t>(c) * static_cast<size_t>(d_in);
+            float* dst = a_out.data() + static_cast<size_t>(k_hot + c) * static_cast<size_t>(d_in);
+            for (int i = 0; i < d_in; ++i) {
+                dst[static_cast<size_t>(i)] = static_cast<float>(src[static_cast<size_t>(i)]) * asc;
+            }
+        }
+
+        const bool has_hi = !p.b_hi_q8.empty();
+        const int hi_grp = (p.rank_group_size > 0) ? p.rank_group_size : 32;
+        for (int o = 0; o < d_out; ++o) {
+            const int8_t* src = p.b_q8.data() + static_cast<size_t>(o) * static_cast<size_t>(cold);
+            float* dst = b_out.data() + static_cast<size_t>(o) * static_cast<size_t>(r) + static_cast<size_t>(k_hot);
+            if (p.b_scale_mode == Mode::PerRank) {
+                for (int c = 0; c < cold; ++c) {
+                    dst[static_cast<size_t>(c)] = static_cast<float>(src[static_cast<size_t>(c)]) * read_b_sc(static_cast<size_t>(c));
+                }
+            } else if (p.b_scale_mode == Mode::PerRow) {
+                const float bsc = read_b_sc(static_cast<size_t>(o));
+                for (int c = 0; c < cold; ++c) {
+                    dst[static_cast<size_t>(c)] = static_cast<float>(src[static_cast<size_t>(c)]) * bsc;
+                }
+            } else {
+                const int gs = p.rank_group_size;
+                const int ng = cold / gs;
+                for (int g = 0; g < ng; ++g) {
+                    const float bsc = read_b_sc(static_cast<size_t>(o * ng + g));
+                    const int c0 = g * gs;
+                    for (int j = 0; j < gs; ++j) {
+                        dst[static_cast<size_t>(c0 + j)] = static_cast<float>(src[static_cast<size_t>(c0 + j)]) * bsc;
+                    }
+                }
+            }
+            if (has_hi) {
+                const float hi_sc = lora_int8::f16_bits_to_f32(p.b_hi_scales_f16[static_cast<size_t>(o)]);
+                const int8_t* hi_src = p.b_hi_q8.data() + static_cast<size_t>(o) * static_cast<size_t>(hi_grp);
+                const int n_hi = std::min(hi_grp, cold);
+                for (int c = 0; c < n_hi; ++c) {
+                    dst[static_cast<size_t>(c)] += static_cast<float>(hi_src[static_cast<size_t>(c)]) * hi_sc;
+                }
+            }
+        }
+
+        if (p.wht_rotated) {
+            if ((cold % 32) != 0) {
+                throw std::runtime_error("SwiftLoRA: wht_rotated payload requires int8_ranks % 32 == 0 for '" + name + "'");
+            }
+            const int ng = cold / 32;
+            std::array<float, 32> tmp{};
+            for (int g = 0; g < ng; ++g) {
+                const int c0 = g * 32;
+                for (int i = 0; i < d_in; ++i) {
+                    for (int k = 0; k < 32; ++k) {
+                        tmp[static_cast<size_t>(k)] = a_out[static_cast<size_t>(k_hot + c0 + k) * static_cast<size_t>(d_in) + static_cast<size_t>(i)];
+                    }
+                    lora_int8::wht32_inplace(tmp.data());
+                    for (int k = 0; k < 32; ++k) {
+                        a_out[static_cast<size_t>(k_hot + c0 + k) * static_cast<size_t>(d_in) + static_cast<size_t>(i)] = tmp[static_cast<size_t>(k)];
+                    }
+                }
+                for (int o = 0; o < d_out; ++o) {
+                    lora_int8::wht32_inplace(b_out.data() + static_cast<size_t>(o) * static_cast<size_t>(r) + static_cast<size_t>(k_hot + c0));
+                }
+            }
+        }
+    }
+}
+
 void fold_entries_into_buffer(
     const std::string& mistral_weight_name,
     const std::vector<FoldEntry>& entries,
@@ -486,22 +716,57 @@ void fold_entries_into_buffer(
         return;
     }
 
+    // On-demand CPU fallback dequantization for zero-expand INT8 device-staged targets.
+    struct ResolvedFoldView {
+        float scale = 0.0f;
+        int rank = 0;
+        const float* a = nullptr;
+        const float* b = nullptr;
+        bool b_transposed = false;
+    };
+    struct DequantScratch {
+        std::vector<float> a;
+        std::vector<float> b;
+    };
+    std::vector<DequantScratch> scratches;
+    std::vector<ResolvedFoldView> views;
+    views.reserve(entries.size());
+    scratches.reserve(entries.size());
+    for (const auto& e : entries) {
+        if (e.scale == 0.0f) continue;
+        ResolvedFoldView rv;
+        rv.scale = e.scale;
+        rv.rank = e.tp->rank;
+        if (e.tp->a.empty() && e.tp->b.empty() && e.tp->int8_payload.valid()) {
+            scratches.emplace_back();
+            auto& sc = scratches.back();
+            dequantize_payload_for_fold(e.tp->int8_payload, mistral_weight_name, sc.a, sc.b);
+            rv.a = sc.a.data();
+            rv.b = sc.b.data();
+            rv.b_transposed = false;
+        } else {
+            rv.a = e.tp->a.data();
+            rv.b = e.tp->b.data();
+            rv.b_transposed = e.tp->b_transposed;
+        }
+        views.push_back(rv);
+    }
+
     const int eff_threads = resolve_thread_count(out_dim, in_dim, num_threads);
     parallel_rows(out_dim, eff_threads, [&](int o) {
         std::vector<float> acc(static_cast<size_t>(in_dim), 0.0f);
-        for (const auto& e : entries) {
-            if (e.scale == 0.0f) continue;
-            const float sc = e.scale;
-            const int rank = e.tp->rank;
-            const bool b_t = e.tp->b_transposed;
+        for (const auto& rv : views) {
+            const float sc = rv.scale;
+            const int rank = rv.rank;
+            const bool b_t = rv.b_transposed;
             const size_t b_o_off = static_cast<size_t>(o) * static_cast<size_t>(rank);
             const size_t b_k_stride = static_cast<size_t>(out_dim);
             for (int k = 0; k < rank; ++k) {
                 const float bv = b_t
-                    ? e.tp->b[static_cast<size_t>(k) * b_k_stride + static_cast<size_t>(o)]
-                    : e.tp->b[b_o_off + static_cast<size_t>(k)];
+                    ? rv.b[static_cast<size_t>(k) * b_k_stride + static_cast<size_t>(o)]
+                    : rv.b[b_o_off + static_cast<size_t>(k)];
                 const float sc_b = sc * bv;
-                const float* a_row = e.tp->a.data() + static_cast<size_t>(k) * static_cast<size_t>(in_dim);
+                const float* a_row = rv.a + static_cast<size_t>(k) * static_cast<size_t>(in_dim);
                 for (int i = 0; i < in_dim; ++i) {
                     acc[static_cast<size_t>(i)] += sc_b * a_row[i];
                 }
@@ -982,6 +1247,7 @@ SwiftLoRAAdapter::SwiftLoRAAdapter(SwiftLoRAAdapter&& other) noexcept {
     user_scale = other.user_scale;
     effective_scale = other.effective_scale;
     is_int8_quantized = other.is_int8_quantized;
+    device_int8_staged = other.device_int8_staged;
     targets_ = std::move(other.targets_);
     index_by_name_ = std::move(other.index_by_name_);
     applied_flags_ = std::move(other.applied_flags_);
@@ -996,6 +1262,7 @@ SwiftLoRAAdapter& SwiftLoRAAdapter::operator=(SwiftLoRAAdapter&& other) noexcept
         user_scale = other.user_scale;
         effective_scale = other.effective_scale;
         is_int8_quantized = other.is_int8_quantized;
+        device_int8_staged = other.device_int8_staged;
         targets_ = std::move(other.targets_);
         index_by_name_ = std::move(other.index_by_name_);
         applied_flags_ = std::move(other.applied_flags_);
@@ -1010,6 +1277,7 @@ void SwiftLoRAAdapter::clear() {
     user_scale = 1.0f;
     effective_scale = 0.0f;
     is_int8_quantized = false;
+    device_int8_staged = false;
     targets_.clear();
     index_by_name_.clear();
     applied_flags_.clear();
@@ -1142,11 +1410,15 @@ void SwiftLoRAAdapter::load(
     }
 
     if (parsed_i8_hdr && (lora_int8::is_int8_adapter_header(i8_hdr) || resolved.is_int8_filename)) {
+        const bool device_int8 = parse_lora_int8_device_env();
+        const bool wht_rot = header_wht_rotated_flag(i8_hdr);
+
         lora_int8::ParsedInt8Adapter parsed;
         lora_int8::SchemaValidationOptions vopts;
         vopts.require_schema_metadata = false;
-        vopts.allow_lowp_scales = false;
-        vopts.allow_group_scales = false;
+        // When NEFON_LORA_INT8_DEVICE=0 (default), keep validation 100% identical to W7-5.
+        vopts.allow_lowp_scales = device_int8;
+        vopts.allow_group_scales = device_int8;
         vopts.allow_passthrough = true;
         if (!lora_int8::validate_int8_adapter_header(i8_hdr, parsed, vopts, &i8_err)) {
             throw std::runtime_error(
@@ -1168,19 +1440,35 @@ void SwiftLoRAAdapter::load(
             if (index_by_name_.find(canon) != index_by_name_.end()) {
                 throw std::runtime_error("SwiftLoRA: duplicate INT8 target for '" + canon + "'");
             }
-            std::vector<float> a_vec;
-            std::vector<float> b_vec;
-            if (!lora_int8::dequantize_packed_module(mv, a_vec, b_vec, &i8_err)) {
-                throw std::runtime_error(
-                    "SwiftLoRA: failed to dequantize INT8 module '" + mv.module_name + "': " + i8_err);
-            }
             cold_ranks_max = std::max(cold_ranks_max, mv.int8_ranks);
             protected_ranks_max = std::max(protected_ranks_max, mv.bf16_ranks);
-            push_target(canon, static_cast<int>(mv.d_out), static_cast<int>(mv.d_in),
-                        std::move(a_vec), std::move(b_vec));
+
+            if (device_int8) {
+                // Zero-expand native INT8 device-ready staging: keep a/b empty!
+                TargetPair tp;
+                tp.mistral_weight_name = canon;
+                tp.out_dim = static_cast<int>(mv.d_out);
+                tp.in_dim = static_cast<int>(mv.d_in);
+                tp.rank = r;
+                tp.b_transposed = false;
+                tp.int8_payload = stage_packed_module_int8(mv, wht_rot);
+                const size_t idx = targets_.size();
+                index_by_name_.emplace(tp.mistral_weight_name, idx);
+                targets_.push_back(std::move(tp));
+            } else {
+                std::vector<float> a_vec;
+                std::vector<float> b_vec;
+                if (!lora_int8::dequantize_packed_module(mv, a_vec, b_vec, &i8_err)) {
+                    throw std::runtime_error(
+                        "SwiftLoRA: failed to dequantize INT8 module '" + mv.module_name + "': " + i8_err);
+                }
+                push_target(canon, static_cast<int>(mv.d_out), static_cast<int>(mv.d_in),
+                            std::move(a_vec), std::move(b_vec));
+            }
         }
 
         is_int8_quantized = true;
+        device_int8_staged = device_int8;
         applied_flags_.assign(targets_.size(), 0);
 
         const std::string_view sch = lora_int8::scheme_name(parsed.scheme);
@@ -1190,13 +1478,14 @@ void SwiftLoRAAdapter::load(
         std::fprintf(
             stderr,
             "[nemochonk-lora] Loaded INT8 adapter '%s' (scheme=%.*s, cold_ranks=%lld, "
-            "protected_ranks=%lld, b_scale_axis=%.*s, modules=%zu, disk_saved=%.2f MiB / %.1f%%, "
+            "protected_ranks=%lld, b_scale_axis=%.*s, device_int8=%d, modules=%zu, disk_saved=%.2f MiB / %.1f%%, "
             "packed=%.2f MiB vs bf16_ref=%.2f MiB)\n",
             weights_path.string().c_str(),
             static_cast<int>(sch.size()), sch.data(),
             static_cast<long long>(cold_ranks_max),
             static_cast<long long>(protected_ranks_max),
             static_cast<int>(baxis.size()), baxis.data(),
+            device_int8 ? 1 : 0,
             targets_.size(),
             saved_mib,
             saved_pct,

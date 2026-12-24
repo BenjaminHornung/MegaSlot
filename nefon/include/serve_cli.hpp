@@ -1,18 +1,326 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
+#include "env_compat.hpp"
+#include "nemochonk_8m_runtime_bridge.hpp"
+#include "nemochonk_prefill_planner.hpp"
+
+namespace hf {
+
+// ============================================================================
+// Pure CPU / Stdlib-only Workstation Preflight Doctor & 8M Budget CLI helpers
+// (0% GPU, no CUDA/HIP calls, no model load)
+// ============================================================================
+
+struct PreflightDoctorHostSnapshot {
+    double      mem_total_gib       = 0.0;
+    double      mem_available_gib   = 0.0;
+    bool        meminfo_ok          = false;
+    std::string hip_visible_devices;
+    bool        hip_env_set         = false;
+    uint32_t    hw_threads          = 0u;
+    uint32_t    cpu_threads_checked = hf::nemochonk::prefill_plan::kRyzen7950X3DCcdCores;
+    bool        eden_unbiased       = false; // NEFON_KV_EDEN_UNBIASED (true -> 196 B/tok/layer)
+    bool        enable_dig_mtp      = true;
+    uint32_t    dig_mtp_window      = hf::nemochonk::prefill_plan::kDefaultDigMtpWindow;
+    uint32_t    target_ctx          = hf::nemochonk::prefill_plan::kNative1MContext;
+    bool        enable_door2        = false;
+    double      pinned_budget_gib   = hf::nemochonk::prefill_plan::kWsl2PinnedCapGiB;
+    double      vram_total_mib      = hf::nemochonk::prefill_plan::kRx7900XtxVramMiB;
+    double      vram_arena_mib      = 23300.0;
+    bool        igpu_present        = true;
+};
+
+namespace preflight_detail {
+
+inline std::string json_escape(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size() + 8u);
+    for (unsigned char c : sv) {
+        switch (c) {
+            case '\"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+inline bool parse_env_bool_truthy(const char* val) noexcept {
+    if (val == nullptr || val[0] == '\0') return false;
+    std::string s(val);
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return (s == "1" || s == "true" || s == "on" || s == "yes");
+}
+
+inline void write_budget_json(std::ostringstream& oss,
+                              const char* label,
+                              const hf::nemochonk::rt8m::EightMBudgetReport& b,
+                              bool trailing_comma) {
+    oss << "    \"" << label << "\": {\n"
+        << "      \"max_ctx_tokens\": " << b.max_ctx_tokens << ",\n"
+        << "      \"num_dsa_layers\": " << b.num_dsa_layers << ",\n"
+        << "      \"row_bytes\": " << b.row_bytes << ",\n"
+        << std::fixed << std::setprecision(3)
+        << "      \"l1_split_orvq_vram_mib\": " << b.l1_split_orvq_vram_mib << ",\n"
+        << "      \"hot_kv_vram_mib\": " << b.hot_kv_vram_mib << ",\n"
+        << "      \"sid_cache_vram_mib\": " << b.sid_cache_vram_mib << ",\n"
+        << "      \"total_vram_extra_mib\": " << b.total_vram_extra_mib << ",\n"
+        << "      \"pinned_staging_mib\": " << b.pinned_staging_mib << ",\n"
+        << "      \"tombstone_bitmap_mib\": " << b.tombstone_bitmap_mib << ",\n"
+        << "      \"pageable_ddr5_gib\": " << b.pageable_ddr5_gib << ",\n"
+        << "      \"vram_safe\": " << (b.vram_safe ? "true" : "false") << ",\n"
+        << "      \"ddr5_safe\": " << (b.ddr5_safe ? "true" : "false") << ",\n"
+        << "      \"pinned_safe\": " << (b.pinned_safe ? "true" : "false") << ",\n"
+        << "      \"all_safe\": " << (b.all_safe ? "true" : "false") << "\n"
+        << "    }" << (trailing_comma ? "," : "") << "\n";
+}
+
+} // namespace preflight_detail
+
+// Lightweight pure flag scanner (callable without pulling in http_server.hpp / GPU headers).
+inline bool has_preflight_doctor_flag(int argc, const char* const* argv) noexcept {
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] != nullptr && std::string_view(argv[i]) == "--preflight-doctor") {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline int preflight_doctor_exit_code(
+    const hf::nemochonk::prefill_plan::PreflightReport& report) noexcept {
+    return (report.fail_count == 0u) ? 0 : 2;
+}
+
+inline PreflightDoctorHostSnapshot probe_preflight_host_snapshot() {
+    using namespace hf::nemochonk::prefill_plan;
+
+    PreflightDoctorHostSnapshot snap{};
+
+#if defined(__linux__)
+    {
+        std::ifstream meminfo("/proc/meminfo");
+        if (meminfo.is_open()) {
+            std::string line;
+            uint64_t total_kb = 0u;
+            uint64_t avail_kb = 0u;
+            bool got_total = false;
+            bool got_avail = false;
+            while (std::getline(meminfo, line)) {
+                if (!got_total && line.rfind("MemTotal:", 0) == 0) {
+                    std::istringstream iss(line.substr(9));
+                    if (iss >> total_kb) got_total = true;
+                } else if (!got_avail && line.rfind("MemAvailable:", 0) == 0) {
+                    std::istringstream iss(line.substr(13));
+                    if (iss >> avail_kb) got_avail = true;
+                }
+                if (got_total && got_avail) break;
+            }
+            if (got_total) {
+                snap.mem_total_gib = static_cast<double>(total_kb) / (1024.0 * 1024.0);
+                snap.mem_available_gib = got_avail
+                    ? (static_cast<double>(avail_kb) / (1024.0 * 1024.0))
+                    : 0.0;
+                snap.meminfo_ok = true;
+            }
+        }
+    }
+#elif defined(_WIN32)
+    {
+        MEMORYSTATUSEX msx{};
+        msx.dwLength = sizeof(msx);
+        if (GlobalMemoryStatusEx(&msx)) {
+            snap.mem_total_gib = static_cast<double>(msx.ullTotalPhys) / kBytesPerGiB;
+            snap.mem_available_gib = static_cast<double>(msx.ullAvailPhys) / kBytesPerGiB;
+            snap.meminfo_ok = true;
+        }
+    }
+#endif
+
+    if (const char* hip_env = std::getenv("HIP_VISIBLE_DEVICES"); hip_env != nullptr) {
+        snap.hip_env_set = true;
+        snap.hip_visible_devices = hip_env;
+    }
+
+    snap.hw_threads = std::thread::hardware_concurrency();
+    if (snap.hw_threads > 0u) {
+        snap.cpu_threads_checked = std::min(snap.hw_threads, kRyzen7950X3DCcdCores);
+    }
+
+    if (const char* eden_env = hf::env::get("NEFON_KV_EDEN_UNBIASED"); eden_env != nullptr) {
+        snap.eden_unbiased = preflight_detail::parse_env_bool_truthy(eden_env);
+    }
+
+    if (const char* dig_env = hf::env::get("NEFON_MTP_DIG_WINDOW"); dig_env != nullptr && dig_env[0] != '\0') {
+        char* end = nullptr;
+        const long v = std::strtol(dig_env, &end, 10);
+        if (end != dig_env && v >= 0L) {
+            if (v == 0L) {
+                snap.enable_dig_mtp = false;
+                snap.dig_mtp_window = 0u;
+            } else {
+                snap.enable_dig_mtp = true;
+                snap.dig_mtp_window = static_cast<uint32_t>(v);
+            }
+        }
+    }
+
+    return snap;
+}
+
+inline hf::nemochonk::prefill_plan::WorkstationProbeMetrics to_probe_metrics(
+    const PreflightDoctorHostSnapshot& snap) {
+    using namespace hf::nemochonk::prefill_plan;
+
+    WorkstationProbeMetrics m{};
+    m.wsl_ram_gib         = snap.mem_total_gib;
+    m.pinned_budget_gib   = snap.pinned_budget_gib;
+    m.vram_total_mib      = snap.vram_total_mib;
+    m.target_ctx          = snap.target_ctx;
+    m.kv_bytes_per_tok    = snap.eden_unbiased
+        ? static_cast<uint32_t>(hf::nemochonk::rt8m::kEdenK4V2RowBytes)
+        : kDefaultKvBytesPerTokPerLayer;
+    m.enable_door2        = snap.enable_door2;
+    m.hip_visible_devices = snap.hip_visible_devices;
+    m.cpu_threads         = snap.cpu_threads_checked;
+    m.vram_arena_mib      = snap.vram_arena_mib;
+    m.enable_dig_mtp      = snap.enable_dig_mtp;
+    m.igpu_present        = snap.igpu_present;
+    return m;
+}
+
+inline std::string build_preflight_doctor_json(
+    const PreflightDoctorHostSnapshot& snap,
+    int* out_exit_code = nullptr) {
+    using namespace hf::nemochonk::prefill_plan;
+
+    const WorkstationProbeMetrics metrics = to_probe_metrics(snap);
+    const PreflightReport report = WorkstationPreflightDoctor::evaluate(metrics);
+    const int exit_code = preflight_doctor_exit_code(report);
+    if (out_exit_code != nullptr) {
+        *out_exit_code = exit_code;
+    }
+
+    const DigMtpVramDelta dig_delta = LayerStreamKvH2DSchedule::compute_dig_mtp_vram_delta(
+        kNative1MContext, kDsaLayersTrunk, true, snap.enable_dig_mtp,
+        snap.dig_mtp_window, kDefaultDigMtpWindow, kDefaultIdxInt4BytesPerTokPerLayer);
+
+    LayerStreamConfig h2d_1m_cfg{};
+    h2d_1m_cfg.seq_len = kNative1MContext;
+    h2d_1m_cfg.max_ctx_len = kNative1MContext;
+    h2d_1m_cfg.kv_bytes_per_tok_per_layer = metrics.kv_bytes_per_tok;
+    const auto h2d_1m = LayerStreamKvH2DSchedule::plan(h2d_1m_cfg);
+
+    LayerStreamConfig h2d_131k_cfg = h2d_1m_cfg;
+    h2d_131k_cfg.seq_len = 131072u;
+    const auto h2d_131k = LayerStreamKvH2DSchedule::plan(h2d_131k_cfg);
+
+    // Default-constructed EightMRuntimePipeline performs zero heap allocation and 0% GPU work;
+    // budget_report() is pure arithmetic over default 8-layer EDEN-196B workstation constants.
+    const hf::nemochonk::rt8m::EightMRuntimePipeline rt_pipe;
+    const auto b1m = rt_pipe.budget_report(static_cast<uint64_t>(kNative1MContext));
+    const auto b4m = rt_pipe.budget_report(static_cast<uint64_t>(kExtrap4MContext));
+    const auto b8m = rt_pipe.budget_report(static_cast<uint64_t>(kExtrap8MContext));
+
+    std::ostringstream oss;
+    oss << "{\n"
+        << "  \"overall_status\": \"" << to_string(report.overall_status) << "\",\n"
+        << "  \"exit_code\": " << exit_code << ",\n"
+        << "  \"pass_count\": " << report.pass_count << ",\n"
+        << "  \"warn_count\": " << report.warn_count << ",\n"
+        << "  \"fail_count\": " << report.fail_count << ",\n"
+        << "  \"host\": {\n"
+        << "    \"meminfo_ok\": " << (snap.meminfo_ok ? "true" : "false") << ",\n"
+        << std::fixed << std::setprecision(2)
+        << "    \"mem_total_gib\": " << snap.mem_total_gib << ",\n"
+        << "    \"mem_available_gib\": " << snap.mem_available_gib << ",\n"
+        << "    \"hip_visible_devices\": \"" << preflight_detail::json_escape(snap.hip_visible_devices) << "\",\n"
+        << "    \"hip_env_set\": " << (snap.hip_env_set ? "true" : "false") << ",\n"
+        << "    \"hw_threads\": " << snap.hw_threads << ",\n"
+        << "    \"cpu_threads_checked\": " << snap.cpu_threads_checked << ",\n"
+        << "    \"eden_unbiased\": " << (snap.eden_unbiased ? "true" : "false") << ",\n"
+        << "    \"kv_bytes_per_tok\": " << metrics.kv_bytes_per_tok << ",\n"
+        << "    \"dig_mtp_enabled\": " << (snap.enable_dig_mtp ? "true" : "false") << ",\n"
+        << "    \"dig_mtp_window\": " << snap.dig_mtp_window << ",\n"
+        << "    \"target_ctx\": " << snap.target_ctx << ",\n"
+        << "    \"enable_door2\": " << (snap.enable_door2 ? "true" : "false") << ",\n"
+        << "    \"pinned_budget_gib\": " << snap.pinned_budget_gib << ",\n"
+        << "    \"vram_total_mib\": " << snap.vram_total_mib << ",\n"
+        << "    \"vram_arena_mib\": " << snap.vram_arena_mib << "\n"
+        << "  },\n"
+        << "  \"estimates\": {\n"
+        << "    \"vram_mib\": " << report.estimated_vram_mib << ",\n"
+        << "    \"host_pageable_gib\": " << report.estimated_host_pageable_gib << ",\n"
+        << "    \"host_pinned_gib\": " << report.estimated_host_pinned_gib << ",\n"
+        << "    \"dig_mtp_vram_saved_mib\": " << dig_delta.idx_vram_saved_mib << ",\n"
+        << "    \"h2d_1m_ms\": " << h2d_1m.streamed_total_h2d_ms << ",\n"
+        << "    \"h2d_131k_ms\": " << h2d_131k.streamed_total_h2d_ms << "\n"
+        << "  },\n"
+        << "  \"checks\": [\n";
+
+    for (size_t i = 0; i < report.checks.size(); ++i) {
+        const auto& c = report.checks[i];
+        oss << "    {\n"
+            << "      \"id\": \"" << preflight_detail::json_escape(c.id) << "\",\n"
+            << "      \"status\": \"" << to_string(c.status) << "\",\n"
+            << "      \"summary\": \"" << preflight_detail::json_escape(c.summary) << "\",\n"
+            << "      \"remediation\": \"" << preflight_detail::json_escape(c.remediation) << "\"\n"
+            << "    }" << (i + 1u < report.checks.size() ? "," : "") << "\n";
+    }
+
+    oss << "  ],\n"
+        << "  \"context_budgets\": {\n";
+    preflight_detail::write_budget_json(oss, "1M", b1m, true);
+    preflight_detail::write_budget_json(oss, "4M", b4m, true);
+    preflight_detail::write_budget_json(oss, "8M", b8m, false);
+    oss << "  }\n"
+        << "}\n";
+
+    return oss.str();
+}
+
+} // namespace hf
+
+#if !defined(NEFON_SERVE_CLI_PREFLIGHT_ONLY)
 
 #include "http_server.hpp"
 #include "hyperfold_config.hpp"
 #if defined(_WIN32)
 #include "win_compat.hpp"
 #endif
-#include "env_compat.hpp"
 
 namespace hf {
 
@@ -74,6 +382,7 @@ struct ServeCliOptions {
     int draft_head_q4_rows = 0;         // --draft-head-q4-rows: 0 = unset (registry default)
     int verify_k_max = 0;               // --verify-k-max: 0 = auto (NEFON_VERIFY_K_MAX or mtp_draft_k); 1..6
     bool dump_settings = false;         // --dump-settings: print the NEFON_* registry JSON and exit
+    bool preflight_doctor = false;      // --preflight-doctor: run CPU-only host preflight + 1M/4M/8M budget JSON and exit
     bool clm_spec_explicit = false;     // tracks whether --clm-spec or --no-clm-spec was explicitly passed
     bool living_core_dir_explicit = false;
     bool living_core_readonly_explicit = false;
@@ -420,6 +729,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.draft_head_q4_rows = n;
         }
         else if (a == "--dump-settings") opt.dump_settings = true;
+        else if (a == "--preflight-doctor") opt.preflight_doctor = true;
         else if (a == "--mmproj") opt.mmproj_path = next();
         else if (a == "--max-context") opt.scfg.max_context_override = std::stoi(next());
         else if (a == "--default-max-tokens") {
@@ -671,6 +981,7 @@ inline void print_serve_usage() {
                 "       [--draft-vocab-file <draft_vocab.bin> (= MEGASLOT_DRAFT_VOCAB_FILE)] "
                 "[--draft-head-q4 (= MEGASLOT_DRAFT_HEAD_Q4=1)] [--draft-head-q4-rows 106496]\n"
                 "       [--dump-settings] prints the MEGASLOT_*/NEFON_* settings registry as JSON and exits\n"
+                "       [--preflight-doctor] runs CPU-only host preflight + 1M/4M/8M budget JSON and exits (0=PASS/WARN, 2=FAIL)\n"
                 "       Living Core & UI: [--living-core-dir <path> (= MEGASLOT_LIVING_CORE_DIR)] "
                 "[--living-core-readonly (= MEGASLOT_LIVING_CORE_READONLY=1)] "
                 "[--gpu-telemetry-file <path> (= MEGASLOT_GPU_TELEMETRY_FILE)]\n"
@@ -689,3 +1000,5 @@ inline void print_serve_usage() {
 }
 
 } // namespace hf
+
+#endif // !defined(NEFON_SERVE_CLI_PREFLIGHT_ONLY)

@@ -25,6 +25,8 @@
 //      - Clean PASS on RX 7900 XTX + 47 GiB WSL2 1M & 8M profiles
 // ============================================================================
 
+#define NEFON_SERVE_CLI_PREFLIGHT_ONLY 1
+#include "serve_cli.hpp"
 #include "nemochonk_prefill_planner.hpp"
 
 #include <chrono>
@@ -541,6 +543,136 @@ void test_part_c_preflight_doctor() {
     CHECK(text.find("hip_visible_devices") != std::string::npos);
 }
 
+void test_part_d_preflight_doctor_cli_json() {
+    // 1) --preflight-doctor CLI flag detection (positive & negative, no unknown-flag match)
+    {
+        const char* argv_with[] = {"megaslot-serve", "--preflight-doctor"};
+        CHECK(hf::has_preflight_doctor_flag(2, argv_with));
+
+        const char* argv_mixed[] = {"megaslot-serve", "--max-context", "8388608", "--preflight-doctor", "--dsa-kv-host"};
+        CHECK(hf::has_preflight_doctor_flag(5, argv_mixed));
+
+        const char* argv_without[] = {"megaslot-serve", "--model", "/tmp/m", "--dump-settings"};
+        CHECK(!hf::has_preflight_doctor_flag(4, argv_without));
+
+        const char* argv_typo[] = {"megaslot-serve", "--preflight-doctr"};
+        CHECK(!hf::has_preflight_doctor_flag(2, argv_typo));
+    }
+
+    // 2) Synthetic PASS snapshot (RX 7900 XTX + 47.04 GiB WSL2, 1M) -> exit 0 + 1M/4M/8M budgets
+    {
+        hf::PreflightDoctorHostSnapshot snap{};
+        snap.meminfo_ok          = true;
+        snap.mem_total_gib       = 47.04;
+        snap.mem_available_gib   = 42.50;
+        snap.hip_visible_devices = "1";
+        snap.hip_env_set         = true;
+        snap.hw_threads          = 32u;
+        snap.cpu_threads_checked = 8u;
+        snap.eden_unbiased       = false;
+        snap.enable_dig_mtp      = true;
+        snap.dig_mtp_window      = 2048u;
+        snap.target_ctx          = kNative1MContext;
+        snap.enable_door2        = false;
+        snap.pinned_budget_gib   = kWsl2PinnedCapGiB;
+        snap.vram_total_mib      = kRx7900XtxVramMiB;
+        snap.vram_arena_mib      = 23300.0;
+        snap.igpu_present        = true;
+
+        int exit_code = -1;
+        const std::string json = hf::build_preflight_doctor_json(snap, &exit_code);
+        CHECK(exit_code == 0);
+        CHECK(json.find("\"overall_status\": \"PASS\"") != std::string::npos);
+        CHECK(json.find("\"exit_code\": 0") != std::string::npos);
+        CHECK(json.find("\"pass_count\": 6") != std::string::npos);
+        CHECK(json.find("\"warn_count\": 0") != std::string::npos);
+        CHECK(json.find("\"fail_count\": 0") != std::string::npos);
+        CHECK(json.find("\"checks\": [") != std::string::npos);
+        CHECK(json.find("\"id\": \"hip_visible_devices\"") != std::string::npos);
+        CHECK(json.find("\"id\": \"wsl2_ram_cap\"") != std::string::npos);
+        CHECK(json.find("\"id\": \"pinned_budget\"") != std::string::npos);
+        CHECK(json.find("\"id\": \"cpu_ccd_affinity\"") != std::string::npos);
+        CHECK(json.find("\"id\": \"vram_arena_budget\"") != std::string::npos);
+        CHECK(json.find("\"id\": \"kv_format_efficiency\"") != std::string::npos);
+        CHECK(json.find("\"context_budgets\": {") != std::string::npos);
+        CHECK(json.find("\"1M\": {") != std::string::npos);
+        CHECK(json.find("\"max_ctx_tokens\": 1048576") != std::string::npos);
+        CHECK(json.find("\"4M\": {") != std::string::npos);
+        CHECK(json.find("\"max_ctx_tokens\": 4194304") != std::string::npos);
+        CHECK(json.find("\"8M\": {") != std::string::npos);
+        CHECK(json.find("\"max_ctx_tokens\": 8388608") != std::string::npos);
+        CHECK(json.find("\"pageable_ddr5_gib\": 12.250") != std::string::npos);
+        CHECK(json.find("\"pinned_staging_mib\": 32.000") != std::string::npos);
+        CHECK(json.find("\"dig_mtp_vram_saved_mib\": 72.00") != std::string::npos);
+
+        // Deterministic output check
+        int exit_code_2 = -1;
+        const std::string json_2 = hf::build_preflight_doctor_json(snap, &exit_code_2);
+        CHECK(exit_code_2 == exit_code);
+        CHECK(json_2 == json);
+    }
+
+    // 3) Synthetic WARN snapshot (16 threads crossing 7950X3D CCD boundary) -> exit 0
+    {
+        hf::PreflightDoctorHostSnapshot snap{};
+        snap.meminfo_ok          = true;
+        snap.mem_total_gib       = 47.04;
+        snap.mem_available_gib   = 40.00;
+        snap.hip_visible_devices = "1";
+        snap.hip_env_set         = true;
+        snap.hw_threads          = 32u;
+        snap.cpu_threads_checked = 16u;
+        snap.eden_unbiased       = true;
+        snap.target_ctx          = kNative1MContext;
+
+        int exit_code = -1;
+        const std::string json = hf::build_preflight_doctor_json(snap, &exit_code);
+        CHECK(exit_code == 0);
+        CHECK(json.find("\"overall_status\": \"WARN\"") != std::string::npos);
+        CHECK(json.find("\"exit_code\": 0") != std::string::npos);
+        CHECK(json.find("\"warn_count\": 1") != std::string::npos);
+        CHECK(json.find("\"fail_count\": 0") != std::string::npos);
+        CHECK(json.find("\"eden_unbiased\": true") != std::string::npos);
+        CHECK(json.find("\"kv_bytes_per_tok\": 196") != std::string::npos);
+    }
+
+    // 4) Synthetic FAIL snapshot (empty HIP_VISIBLE_DEVICES + low RAM @ 8M + JSON escaping) -> exit 2
+    {
+        hf::PreflightDoctorHostSnapshot snap{};
+        snap.meminfo_ok          = true;
+        snap.mem_total_gib       = 32.00;
+        snap.mem_available_gib   = 28.00;
+        snap.hip_visible_devices = "";
+        snap.hip_env_set         = false;
+        snap.hw_threads          = 16u;
+        snap.cpu_threads_checked = 8u;
+        snap.target_ctx          = kExtrap8MContext;
+        snap.enable_door2        = false;
+
+        int exit_code = -1;
+        const std::string json = hf::build_preflight_doctor_json(snap, &exit_code);
+        CHECK(exit_code == 2);
+        CHECK(json.find("\"overall_status\": \"FAIL\"") != std::string::npos);
+        CHECK(json.find("\"exit_code\": 2") != std::string::npos);
+        CHECK(json.find("\"fail_count\": 3") != std::string::npos);
+
+        // Ensure special characters in HIP_VISIBLE_DEVICES are properly escaped in JSON output
+        snap.hip_visible_devices = "bad\"val\\x";
+        const std::string escaped = hf::build_preflight_doctor_json(snap, nullptr);
+        CHECK(escaped.find("\"hip_visible_devices\": \"bad\\\"val\\\\x\"") != std::string::npos);
+    }
+
+    // 5) Live host probe smoke check (0% GPU, never throws)
+    {
+        const hf::PreflightDoctorHostSnapshot live = hf::probe_preflight_host_snapshot();
+        int live_exit = -1;
+        const std::string live_json = hf::build_preflight_doctor_json(live, &live_exit);
+        CHECK(live_exit == 0 || live_exit == 2);
+        CHECK(live_json.find("\"context_budgets\": {") != std::string::npos);
+        CHECK(live_json.find("\"overall_status\": ") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -548,6 +680,7 @@ int main() {
     test_part_a_superblock_sorter(bm);
     test_part_b_layer_stream_h2d();
     test_part_c_preflight_doctor();
+    test_part_d_preflight_doctor_cli_json();
 
     const auto r1m = WorkstationPreflightDoctor::evaluate(
         WorkstationPreflightDoctor::rx7900xtx_wsl2_1m_profile());

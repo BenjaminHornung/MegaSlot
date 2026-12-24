@@ -333,3 +333,53 @@ All results below measured live on **1× AMD Radeon RX 7900 XTX 24 GB (`gfx1100`
 
 - **Narmer Tier-1 Well-Merging:** **`KILL 8/8`** on real Core-v6 `CV6DUMP1` — `16–33×` worse KL at 4×, needle absorbed in `7/8` layers.
 - **Periscope (`arXiv:2610.04047`):** **`KILL`** — `13.4 min` @ `1M` vs ~`10 min` native, `1.5–2.9 h` @ `8M`.
+
+---
+
+## 8. Wave-6 / Wave-7 Live Silicon Verification (`d2a2da4`, 2026-12-24) `[M]` & `[C]` on `:4481`
+
+All live silicon (`[M]`) results below were measured on **1× AMD Radeon RX 7900 XTX 24 GB (`gfx1100`, ROCm 10.3)** at HEAD **`d2a2da4`**; Core-v7 & `8M` building blocks verified at CPU/compiler level are explicitly tagged `[C]`.
+
+### A. Live `:4481` Verification Gates `[M]`
+
+| Gate | Result | Detail |
+| :--- | :--- | :--- |
+| **RX 7900 XTX GPU Parity** | **`479/479` PASS** | Incl. `W6-1` dynamic pos top-K & `W7-1` `EDEN-unbiased` bit-exact pack + `<1e-4` attention parity across `M=1/4/16`, dense/sparse/Split-KV |
+| **CPU CTests** | **`76/76` (`100%`) PASS** | Full CPU verification suite |
+| **VRAM Residency (`NEFON_KV_EDEN_UNBIASED=1`)** | **`24,158.8 / 24,516.8 MiB`** | `358.0 MiB` free · **`0.0 MiB`** extra VRAM |
+
+### B. Live `NEFON_KV_EDEN_UNBIASED=1` (`W7-1`) Real-Silicon A/B `[M]`
+
+Workload: **`41,689`-token Mixed NIAH** (`COBALT-ANCHOR-73915 / 67.8 C`) + real **`679 MB` `Core v6` `CV6DUMP1`** 8-layer audit:
+
+| Metric | Result | Δ / Notes |
+| :--- | :--- | :--- |
+| **Extra VRAM** | **`0.0 MiB`** | `24,158.8 / 24,516.8 MiB`, `358.0 MiB` free |
+| **NIAH Recall (`41,689` tok)** | **`100%` exact PASS** | `COBALT-ANCHOR-73915 / 67.8 C` |
+| **`41.7K` Decode** | **`134.5 → 164.5 tok/s`** | **`+22.3%` faster** |
+| **Short Math** | **`150.2 → 300.0 tok/s`** | Live silicon A/B |
+| **8-Layer Audit `KL`** (`679 MB` `CV6DUMP1`) | **`0.0238 → 0.0157`** | **`-34.0%`** |
+| **8-Layer Audit `Out-L2`** (`679 MB` `CV6DUMP1`) | **`0.1718 → 0.1169`** | **`-32.0%`** |
+
+### C. Live Loop & Parser Fixes (`W5B` + `W5C` + `W5D`) `[M]`
+
+| Suite / Guard | Verified Result | Detail |
+| :--- | :--- | :--- |
+| **`Base native low`** (`50` DE+EN tasks, independent `Modell` suite) | **`54% → 74.0%` (`+20 pp`)** | **`coding_patch 100% (10/10)`**, **`1.75×`** faster than `high` |
+| **`Base native high`** (`50` DE+EN tasks, independent `Modell` suite) | **`54% → 66.0%` (`+12 pp`)** | Independent `Modell` suite |
+| **Universal `[THINK]` Loop Shield** | **LIVE** | Short exact `<60` tok (`48` tok trigger), digit-cycles `"818181..."` (`30–54` tok), medium `P<=128` (`4×`), sliding `16`-gram `>=5×` (paraphrased loops), multi-slot inline ordinals (`107 Element 107...`), and `[TOOL_CALLS]` implicit `[/THINK]` transition across stream/non-stream/FloodGuard |
+
+### D. Live Ops & CLM Tier-2 (`W6-2`, `W7-5`, `W7-6`, `W7-2`) `[M]`
+
+- **CLM Tier-2 Cold Pack (`--clm-cold-path workspaces_dev_ai_cai_cold.clm`) LIVE:** `tier2 = 4,741,854` NFPCK-v2 records from `32,675` clean files in `E:\DEV`+`E:\AI`+`C:\AI`, `0` secrets, `--verify 39,548 OK, 0 FAILED`.
+- **Native `INT8` LoRA Loader:** `nemochonk_lora_int8_v1` (`int8_per_rank` & `sensitivity_sliced_int8`).
+- **Observability & Ops:** `ThinkBrake` live in `timings`; upstream ops endpoints (`/v1/tokenize`, `/api/queue`, `/api/logs`).
+
+### E. Core-v7 & `8M` Verified Building Blocks (`[C]` in `d2a2da4`)
+
+| Block | Component | Verified `[C]` Evidence |
+| :--- | :--- | :--- |
+| **`W7-7`** | ROCm 10.3 `gfx1100` `K1s_int8` + 1-Dispatch `6/5/4 lm_head` | `sudot4` `40` VGPR, `wmma_iu8` `62` VGPR, 1-Dispatch `6/5/4 lm_head` `32` VGPR — all `0/0` spills, `16` waves/SIMD, `DLC=1` MALL bypass (**`-214 MiB` VRAM unlock**) |
+| **`W7-8`** | `SpecFork-GDP` | `0 MiB` extra VRAM, `1.42M` ASan assertions, **`+12.15%`** hard-fork gain, `TVD=0.0027` |
+| **`W7-9`** | Unified `1M→8M` Runtime Pipeline | `547.19 MiB <= 600 MiB` VRAM, `12.25 GiB` DDR5, `73.2%` PCIe dedup, `93.4%` Hot-KV hit rate |
+| **`W7-10`** | `Superblock-4096` MoE Sorter + `DIG-MTP` + Preflight | `70.45% → 93.57%` WMMA in `0.249 ms` · `DIG-MTP -72 MiB` · `WorkstationPreflightDoctor` |

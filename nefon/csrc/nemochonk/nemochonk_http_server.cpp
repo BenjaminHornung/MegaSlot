@@ -1181,6 +1181,13 @@ NemoChonkHttpServer::NemoChonkHttpServer(
                      clm_denylist_.size());
         std::fflush(stdout);
     }
+    if (infgram_drafter_enabled_) {
+        std::fprintf(stdout,
+                     "[NemoChonkServer] InfGram 4 KiB shadow drafter enabled (max_corpus_tokens=%zu, max_file_slots=%zu)\n",
+                     infgram_adapter_.config().max_corpus_tokens,
+                     infgram_adapter_.config().max_file_slots);
+        std::fflush(stdout);
+    }
 }
 
 NemoChonkHttpServer::~NemoChonkHttpServer() {
@@ -2267,6 +2274,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     std::string content_tail;
     std::string last_think_piece;
     int emitted = 0;
+    InfGramRequestShadow infgram_shadow;
 
     auto eval_next_fn = [&](int64_t tok_in, int pos_in, bool is_last) -> int64_t {
         if (is_last && rag.has_grammar()) {
@@ -2310,6 +2318,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         res.gen_ids.push_back(tok_id);
         record_pen_token(tok_id);
         history.push_back(tok_id);
+        if (infgram_drafter_enabled_) {
+            infgram_shadow.verify_actual(tok_id);
+            infgram_shadow.prepare_next(infgram_adapter_, history.data(), history.size());
+        }
         ++emitted;
 
         const bool was_in_think_before_obs = think_budget.in_think;
@@ -2505,6 +2517,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     PromptSuffixIndex suffix_idx;
     if (can_ngram) {
         suffix_idx.build(history);
+    }
+    if (infgram_drafter_enabled_) {
+        if (prompt_ids.size() >= 5) {
+            (void)infgram_adapter_.ingest_tokens_i64(prompt_ids);
+        }
+        infgram_shadow.prepare_next(infgram_adapter_, history.data(), history.size());
     }
 
     const auto td0 = std::chrono::steady_clock::now();
@@ -3364,6 +3382,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     res.think_forced = think_budget.fired;
     res.mtp_accepted_tokens = static_cast<size_t>(req_mtp_accepted_toks);
     res.clm_accepted_tokens = static_cast<size_t>(req_clm_accepted_toks);
+    if (infgram_drafter_enabled_) {
+        res.infgram_queries = infgram_shadow.queries;
+        res.infgram_hits = infgram_shadow.hits;
+        res.infgram_ood_skips = infgram_shadow.ood_skips;
+        res.infgram_hit_rate = infgram_shadow.hit_rate();
+    }
     // W5-PersistV3: copy think-exit tracker telemetry to the result.
     res.think_exit_score = persist_v3_tracker.think_exit_score;
     res.think_entropy_32 = persist_v3_tracker.think_entropy_32;
@@ -3716,6 +3740,40 @@ void NemoChonkHttpServer::run() {
         const auto out = deltaseam_service::handle_mcard_detach_json(deltaseam_svc_, req.body);
         res.status = out.http_status;
         res.set_content(safe_json_dump(out.body), "application/json");
+    });
+    svr.Post("/api/infgram/ingest", [this](const httplib::Request& req, httplib::Response& res) {
+        if (!infgram_drafter_enabled_) {
+            res.status = 503;
+            res.set_content(safe_json_dump(build_infgram_disabled_response_json()), "application/json");
+            return;
+        }
+        InfGramIngestRequest ireq;
+        std::string err;
+        if (!parse_infgram_ingest_request_json(req.body, ireq, err)) {
+            res.status = 400;
+            res.set_content(safe_json_dump({{"error", err}}), "application/json");
+            return;
+        }
+        std::vector<uint32_t> toks;
+        if (ireq.has_text) {
+            const auto enc = tok_.encode(ireq.text, /*add_bos=*/false, /*add_eos=*/false);
+            toks.reserve(enc.size());
+            for (int64_t t : enc) {
+                if (t >= 0 && t <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+                    toks.push_back(static_cast<uint32_t>(t));
+                }
+            }
+        } else {
+            toks = std::move(ireq.token_ids);
+        }
+        if (toks.empty()) {
+            res.status = 400;
+            res.set_content(safe_json_dump({{"error", "No valid tokens to ingest"}}), "application/json");
+            return;
+        }
+        const auto st = infgram_adapter_.ingest_tokens(toks, ireq.file_id, ireq.stride);
+        res.status = 200;
+        res.set_content(safe_json_dump(build_infgram_ingest_response_json(st)), "application/json");
     });
 
     auto decensor_status_json = [&]() -> nlohmann::json {
@@ -5413,6 +5471,9 @@ void NemoChonkHttpServer::run() {
                     {"prefill_tok_s", prompt_tps}
                 }}
             };
+            append_infgram_timings_json(
+                resp["timings"], gres.infgram_queries, gres.infgram_hits,
+                gres.infgram_ood_skips, gres.infgram_hit_rate);
             set_prefix_hit_headers(res, prompt_ids.size(), gres.prefix_hit);
             set_cache_breakpoint_header(res, cache_break_offsets);
             res.set_content(safe_json_dump(resp), "application/json");
@@ -5616,6 +5677,9 @@ void NemoChonkHttpServer::run() {
                                 {"prefill_tok_s", prompt_tps}
                             }}
                         };
+                        append_infgram_timings_json(
+                            uj["timings"], gres.infgram_queries, gres.infgram_hits,
+                            gres.infgram_ood_skips, gres.infgram_hit_rate);
                         std::string uline = "data: " + safe_json_dump(uj) + "\n\n";
                         (void)sink.write(uline.data(), uline.size());
                     }

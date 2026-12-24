@@ -145,6 +145,18 @@ Overnight engine lane pushed to `fork/feat/nemochonk-engine` (0 % GPU, isolated 
 - **Real `679 MB` Core-v6 `CV6DUMP1` 6-Gate Silicon Findings:** Gate 1: L5/L6/L7 `0-Plateau` (`79.7%`/`41.4%`/`69.1%`); Gate 2: `WHT K4V2` (`KL 0.0115–0.0259`) beats `QKLT-K32` (`0.0812–0.4425`) `8/8` (`NO_GO_KEEP_K4V2`); Gate 3: `R-QKLT` `14B ×16` `93.4–99.6%` mean recall (`Worst-Q 27.8–149.3×`); Gate 4: `39/128` sharp heads calibrated (`α_h ∈ [1.000, 2.001]`); Gate 6: `231,280` real MoE windows confirm `90.7–96.7%` cold `m_e<=3` at `M=4..8` (`U(4)=28.19, U(7)=41.83, U(8)=45.83`).
 - **Empirical Spike Kill Additions (`2026-12-24`):** Narmer Tier-1 Well-Merging (`KILL 8/8` on real Core-v6 `CV6DUMP1`: `16–33×` worse KL at 4×, needle absorbed in 7/8 layers); Periscope `arXiv:2610.04047` (`KILL`: `13.4 min` @ `1M` vs ~`10 min` native, `1.5–2.9 h` @ `8M`).
 
+### `Core v6` Live Silicon Snapshot — Wave-6 / Wave-7 (`d2a2da4`, 2026-12-24) `[M]` & `[C]` on `:4481`
+
+- **Gates (`d2a2da4`, RX 7900 XTX `gfx1100`, ROCm 10.3) `[M]`:** **`479/479` RX 7900 XTX GPU parity PASS** (incl. `W6-1` dynamic pos top-K & `W7-1` `EDEN-unbiased` bit-exact pack + `<1e-4` attention parity across `M=1/4/16`, dense/sparse/Split-KV) + **`76/76` (`100%`) CPU CTests PASS**.
+- **Live `NEFON_KV_EDEN_UNBIASED=1` (`W7-1`) Real-Silicon A/B (`41,689`-tok Mixed NIAH `COBALT-ANCHOR-73915 / 67.8 C`) `[M]`:** **`0.0 MiB`** extra VRAM (`24,158.8 / 24,516.8 MiB`, `358.0 MiB` free), **`100%`** exact NIAH recall, `41.7K` Decode **`134.5 → 164.5 tok/s` (`+22.3%` faster)**, Short Math **`150.2 → 300.0 tok/s`**, and real `679 MB` `Core v6` `CV6DUMP1` 8-layer audit: **`KL -34.0%` (`0.0238 → 0.0157`)**, **`Out-L2 -32.0%` (`0.1718 → 0.1169`)**.
+- **Live Loop & Parser Fixes (`W5B` + `W5C` + `W5D`) `[M]`:** `Base native low` (`50` DE+EN tasks, independent `Modell` suite): **`54% → 74.0%` (`+20 pp`)**, **`coding_patch 100% (10/10)`**, **`1.75×`** faster than `high`; `Base native high`: **`54% → 66.0%` (`+12 pp`)**. Universal `[THINK]` Loop Shield: short exact `<60` tok (`48` tok trigger), digit-cycles `"818181..."` (`30–54` tok), medium `P<=128` (`4×`), sliding `16`-gram `>=5×` (paraphrased loops), multi-slot inline ordinals (`107 Element 107...`), and `[TOOL_CALLS]` implicit `[/THINK]` transition across stream/non-stream/FloodGuard.
+- **Live Ops & CLM Tier-2 (`W6-2`, `W7-5`, `W7-6`, `W7-2`) `[M]`:** `--clm-cold-path workspaces_dev_ai_cai_cold.clm` LIVE (`tier2 = 4,741,854` NFPCK-v2 records from `32,675` clean files in `E:\DEV`+`E:\AI`+`C:\AI`, `0` secrets, `--verify 39,548 OK, 0 FAILED`); native `INT8` LoRA loader (`nemochonk_lora_int8_v1`, `int8_per_rank` & `sensitivity_sliced_int8`); `ThinkBrake` live in `timings`; upstream ops endpoints (`/v1/tokenize`, `/api/queue`, `/api/logs`).
+- **Core-v7 & `8M` Verified Building Blocks (`[C]` in `d2a2da4`):**
+  - `W7-7` ROCm 10.3 `gfx1100` `K1s_int8` (`sudot4` `40` VGPR, `wmma_iu8` `62` VGPR) + 1-Dispatch `6/5/4 lm_head` (`32` VGPR), all `0/0` spills, `16` waves/SIMD, `DLC=1` MALL bypass (**`-214 MiB` VRAM unlock**).
+  - `W7-8` `SpecFork-GDP` (`0 MiB` extra VRAM, `1.42M` ASan assertions, `+12.15%` hard-fork gain, `TVD=0.0027`).
+  - `W7-9` Unified `1M→8M` Runtime Pipeline (`547.19 MiB <= 600 MiB` VRAM, `12.25 GiB` DDR5, `73.2%` PCIe dedup, `93.4%` Hot-KV hit rate).
+  - `W7-10` `Superblock-4096` MoE sorter (`70.45% → 93.57%` WMMA in `0.249 ms`) + `DIG-MTP -72 MiB` + `WorkstationPreflightDoctor`.
+
 ---
 
 ## Supported Model Families (Single Binary)

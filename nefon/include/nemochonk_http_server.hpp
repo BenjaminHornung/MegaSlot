@@ -1,5 +1,8 @@
 #pragma once
 
+#include "env_compat.hpp"
+#include "nemochonk_infgram_drafter.hpp"
+#ifndef NEFON_INFGRAM_ADAPTER_ONLY
 #include "constrained_grammar.hpp"
 #include "effort_log.hpp"
 #include "evict_planner.hpp"
@@ -18,6 +21,7 @@
 #include "tekken_tokenizer.hpp"
 #include "think_budget.hpp"
 #include "web_ui.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -27,10 +31,12 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <deque>
 #include <functional>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -43,6 +49,609 @@
 
 namespace hf {
 namespace nemochonk {
+
+// ============================================================================
+// 0. Opt-In InfGram 4 KiB + Fixed-Share(1/T) Server Drafter Adapter (W7-15)
+// ============================================================================
+
+inline bool parse_infgram_drafter_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_INFGRAM_DRAFTER");
+    if (!v || v[0] == '\0') return false;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        while (*a && *b) {
+            if (std::tolower(static_cast<unsigned char>(*a)) !=
+                std::tolower(static_cast<unsigned char>(*b))) {
+                return false;
+            }
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes");
+}
+
+struct InfGramProposal {
+    enum class Decision : uint8_t {
+        Disabled = 0,
+        OodSkip  = 1,
+        Miss     = 2,
+        Hit      = 3,
+    };
+    Decision decision = Decision::Disabled;
+    uint32_t proposed_token = 0;
+    uint16_t matched_scale = 0;
+};
+
+struct InfGramIngestStats {
+    uint64_t ingested_tokens = 0;
+    uint64_t total_tokens = 0;
+    double update_ms = 0.0;
+    uint64_t epoch = 0;
+    uint16_t file_id = 0;
+};
+
+struct InfGramIngestRequest {
+    bool has_text = false;
+    std::string text;
+    std::vector<uint32_t> token_ids;
+    uint16_t file_id = 0;
+    uint32_t stride = 1;
+};
+
+inline bool parse_infgram_ingest_request_json(
+    const std::string& raw_body,
+    InfGramIngestRequest& out,
+    std::string& out_err)
+{
+    out = InfGramIngestRequest{};
+    out_err.clear();
+    nlohmann::json body;
+    try {
+        body = nlohmann::json::parse(raw_body);
+    } catch (const std::exception& e) {
+        out_err = std::string("Invalid JSON: ") + e.what();
+        return false;
+    }
+    if (!body.is_object()) {
+        out_err = "POST /api/infgram/ingest expects a JSON object";
+        return false;
+    }
+    if (body.contains("file_id")) {
+        if (!body["file_id"].is_number_integer()) {
+            out_err = "\"file_id\" must be an integer in [0, 65535]";
+            return false;
+        }
+        const int64_t fid = body["file_id"].get<int64_t>();
+        if (fid < 0 || fid > 65535) {
+            out_err = "\"file_id\" must be in [0, 65535]";
+            return false;
+        }
+        out.file_id = static_cast<uint16_t>(fid);
+    }
+    if (body.contains("stride")) {
+        if (!body["stride"].is_number_integer()) {
+            out_err = "\"stride\" must be a positive integer";
+            return false;
+        }
+        const int64_t st = body["stride"].get<int64_t>();
+        if (st < 1 || st > 64) {
+            out_err = "\"stride\" must be in [1, 64]";
+            return false;
+        }
+        out.stride = static_cast<uint32_t>(st);
+    }
+    const bool has_ids = body.contains("token_ids");
+    const bool has_txt = body.contains("text");
+    if (!has_ids && !has_txt) {
+        out_err = "POST /api/infgram/ingest requires \"token_ids\" or \"text\"";
+        return false;
+    }
+    if (has_ids) {
+        if (!body["token_ids"].is_array()) {
+            out_err = "\"token_ids\" must be an array of non-negative integers";
+            return false;
+        }
+        out.token_ids.reserve(body["token_ids"].size());
+        for (const auto& item : body["token_ids"]) {
+            if (!item.is_number_integer()) {
+                out_err = "\"token_ids\" entries must be integers";
+                return false;
+            }
+            const int64_t tid = item.get<int64_t>();
+            if (tid < 0 || tid > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+                out_err = "\"token_ids\" entries must be in [0, UINT32_MAX]";
+                return false;
+            }
+            out.token_ids.push_back(static_cast<uint32_t>(tid));
+        }
+        if (out.token_ids.empty()) {
+            out_err = "\"token_ids\" must not be empty";
+            return false;
+        }
+        return true;
+    }
+    if (!body["text"].is_string()) {
+        out_err = "\"text\" must be a string";
+        return false;
+    }
+    out.text = body["text"].get<std::string>();
+    if (out.text.empty()) {
+        out_err = "\"text\" must not be empty";
+        return false;
+    }
+    out.has_text = true;
+    return true;
+}
+
+inline nlohmann::json build_infgram_ingest_response_json(const InfGramIngestStats& st) {
+    return {
+        {"status", "ok"},
+        {"ingested_tokens", st.ingested_tokens},
+        {"total_tokens", st.total_tokens},
+        {"update_ms", st.update_ms},
+        {"epoch", st.epoch},
+        {"file_id", st.file_id}
+    };
+}
+
+inline nlohmann::json build_infgram_disabled_response_json() {
+    return {
+        {"status", "disabled"},
+        {"error", "InfGram drafter disabled (set NEFON_INFGRAM_DRAFTER=1 to enable)"}
+    };
+}
+
+inline void append_infgram_timings_json(
+    nlohmann::json& timings,
+    uint64_t queries,
+    uint64_t hits,
+    uint64_t ood_skips,
+    double hit_rate)
+{
+    if (queries == 0 || !timings.is_object()) return;
+    timings["infgram_queries"] = queries;
+    timings["infgram_hits"] = hits;
+    timings["infgram_ood_skips"] = ood_skips;
+    timings["infgram_hit_rate"] = hit_rate;
+}
+
+// Bounded, RCU lock-free reader server adapter around infgram::InfGramIndex.
+// When `enabled == false`, performs ZERO heap allocations and ZERO atomic ops.
+class InfGramServerAdapter {
+public:
+    struct Config {
+        size_t max_corpus_tokens = 2000000;   // bounded 2M-token corpus cap
+        size_t max_file_slots = 64;           // rotating file slots for prompt/context ingest
+        size_t compact_delta_tokens = 16384;  // compact RCU delta -> 4 KiB base pages beyond this
+        size_t initial_bloom_keys = 32768;    // 64 KiB starter blocked Bloom filter
+        size_t bloom_bytes_per_key = 2;       // 16 bits/key (~0.18% FP -> >99.8% OOD reject)
+        size_t max_prompt_ingest_tokens = 16384;
+    };
+
+    explicit InfGramServerAdapter(bool enabled = false)
+        : enabled_(enabled), cfg_() {}
+
+    InfGramServerAdapter(bool enabled, Config cfg)
+        : enabled_(enabled), cfg_(cfg) {}
+
+    InfGramServerAdapter(const InfGramServerAdapter&) = delete;
+    InfGramServerAdapter& operator=(const InfGramServerAdapter&) = delete;
+
+    bool enabled() const noexcept { return enabled_; }
+    const Config& config() const noexcept { return cfg_; }
+
+    InfGramIngestStats ingest_tokens(
+        const std::vector<uint32_t>& raw_tokens,
+        uint16_t explicit_file_id = 0,
+        uint32_t stride = 1)
+    {
+        InfGramIngestStats st{};
+        if (!enabled_ || raw_tokens.empty()) return st;
+        stride = std::max<uint32_t>(1, stride);
+
+        std::lock_guard<std::mutex> lk(write_mu_);
+        const auto t0 = std::chrono::steady_clock::now();
+
+        const size_t max_toks = std::max<size_t>(1, cfg_.max_corpus_tokens);
+        const std::vector<uint32_t>* toks_ptr = &raw_tokens;
+        std::vector<uint32_t> capped;
+        if (raw_tokens.size() > max_toks) {
+            capped.assign(
+                raw_tokens.end() - static_cast<std::ptrdiff_t>(max_toks),
+                raw_tokens.end());
+            toks_ptr = &capped;
+        }
+        const auto& toks = *toks_ptr;
+
+        const uint16_t fid = (explicit_file_id > 0) ? explicit_file_id : allocate_auto_file_id_locked();
+        bool replaced_existing = false;
+        auto it_old = files_.find(fid);
+        if (it_old != files_.end()) {
+            replaced_existing = true;
+            total_tokens_ -= it_old->second.tokens.size();
+            lru_order_.erase(it_old->second.lru_it);
+            it_old->second.tokens = toks;
+            lru_order_.push_back(fid);
+            it_old->second.lru_it = std::prev(lru_order_.end());
+        } else {
+            lru_order_.push_back(fid);
+            files_.emplace(fid, FileEntry{toks, std::prev(lru_order_.end())});
+        }
+        total_tokens_ += toks.size();
+
+        bool evicted = false;
+        const size_t max_slots = std::max<size_t>(1, cfg_.max_file_slots);
+        while (lru_order_.size() > max_slots || (total_tokens_ > max_toks && lru_order_.size() > 1)) {
+            const uint16_t victim = lru_order_.front();
+            if (victim == fid && lru_order_.size() > 1) {
+                lru_order_.pop_front();
+                lru_order_.push_back(fid);
+                files_.at(fid).lru_it = std::prev(lru_order_.end());
+                continue;
+            }
+            if (victim == fid) break;
+            lru_order_.pop_front();
+            auto vit = files_.find(victim);
+            if (vit != files_.end()) {
+                total_tokens_ -= vit->second.tokens.size();
+                files_.erase(vit);
+                evicted = true;
+            }
+        }
+
+        const size_t new_keys_est = estimate_kgram_keys(toks.size(), stride);
+        const bool need_compact =
+            !active_index_ ||
+            evicted ||
+            (replaced_existing && delta_tokens_since_compact_ + toks.size() >= cfg_.compact_delta_tokens) ||
+            (delta_tokens_since_compact_ + toks.size() > cfg_.compact_delta_tokens) ||
+            (bloom_inserted_keys_ + new_keys_est > bloom_capacity_keys_);
+
+        if (need_compact) {
+            compact_locked();
+        } else {
+            // Incremental lock-free RCU LSM-Delta update: publish delta FIRST so
+            // readers never observe a key in Bloom before it exists in the index.
+            const auto cur_view = view_.load(std::memory_order_acquire);
+            (void)active_index_->apply_delta_update(fid, toks, stride);
+
+            auto next_bloom = std::make_shared<infgram::Prefilter8>(*cur_view->bloom);
+            size_t inserted = 0;
+            const size_t n = toks.size();
+            for (uint32_t k : infgram::kScales) {
+                if (n <= k) continue;
+                for (size_t pos = k; pos < n; pos += stride) {
+                    next_bloom->insert(infgram::hash_kgram(toks.data(), pos, k));
+                    ++inserted;
+                }
+            }
+            bloom_inserted_keys_ += inserted;
+            delta_tokens_since_compact_ += toks.size();
+            ++logical_epoch_;
+
+            auto next_view = std::make_shared<ReadView>();
+            next_view->index = active_index_;
+            next_view->bloom = std::move(next_bloom);
+            next_view->total_tokens = total_tokens_;
+            next_view->epoch = logical_epoch_;
+            view_.store(std::move(next_view), std::memory_order_release);
+        }
+
+        const auto t1 = std::chrono::steady_clock::now();
+        st.ingested_tokens = static_cast<uint64_t>(toks.size());
+        st.total_tokens = static_cast<uint64_t>(total_tokens_);
+        st.update_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        st.epoch = logical_epoch_;
+        st.file_id = fid;
+        return st;
+    }
+
+    InfGramIngestStats ingest_tokens_i64(
+        const std::vector<int64_t>& tokens,
+        uint16_t explicit_file_id = 0,
+        uint32_t stride = 1,
+        bool tail_cap_for_prompt = true)
+    {
+        if (!enabled_ || tokens.empty()) return InfGramIngestStats{};
+        const size_t cap = tail_cap_for_prompt
+            ? std::min(cfg_.max_prompt_ingest_tokens, cfg_.max_corpus_tokens)
+            : cfg_.max_corpus_tokens;
+        const size_t start = (tokens.size() > cap) ? (tokens.size() - cap) : 0;
+        std::vector<uint32_t> u32;
+        u32.reserve(tokens.size() - start);
+        for (size_t i = start; i < tokens.size(); ++i) {
+            const int64_t t = tokens[i];
+            if (t >= 0 && t <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+                u32.push_back(static_cast<uint32_t>(t));
+            }
+        }
+        if (u32.size() < 5) return InfGramIngestStats{};
+        return ingest_tokens(u32, explicit_file_id, stride);
+    }
+
+    void tombstone_file(uint16_t file_id) {
+        if (!enabled_ || file_id == 0) return;
+        std::lock_guard<std::mutex> lk(write_mu_);
+        auto it = files_.find(file_id);
+        if (it != files_.end()) {
+            total_tokens_ -= it->second.tokens.size();
+            lru_order_.erase(it->second.lru_it);
+            files_.erase(it);
+        }
+        if (!active_index_) return;
+        active_index_->tombstone_file(file_id);
+        ++logical_epoch_;
+        const auto cur_view = view_.load(std::memory_order_acquire);
+        auto next_view = std::make_shared<ReadView>();
+        next_view->index = active_index_;
+        next_view->bloom = cur_view ? cur_view->bloom : std::make_shared<infgram::Prefilter8>();
+        next_view->total_tokens = total_tokens_;
+        next_view->epoch = logical_epoch_;
+        view_.store(std::move(next_view), std::memory_order_release);
+    }
+
+    // Lock-free RCU query path: single atomic shared_ptr load, O(1) blocked Bloom
+    // OOD prefilter across {32,16,8,4}, zero allocations, zero locks.
+    InfGramProposal propose_next_token(const uint32_t* ctx, size_t len) const noexcept {
+        InfGramProposal out{};
+        if (!enabled_) return out;
+        if (!ctx || len < infgram::kScales[0]) {
+            out.decision = InfGramProposal::Decision::OodSkip;
+            return out;
+        }
+        const std::shared_ptr<const ReadView> snap = view_.load(std::memory_order_acquire);
+        if (!snap || !snap->index || !snap->bloom || snap->bloom->empty()) {
+            out.decision = InfGramProposal::Decision::OodSkip;
+            return out;
+        }
+
+        // O(1) Bloom prefilter check across all scales before touching delta map / pages.
+        bool any_may_contain = false;
+        for (int si = static_cast<int>(infgram::kScales.size()) - 1; si >= 0; --si) {
+            const uint32_t k = infgram::kScales[static_cast<size_t>(si)];
+            if (len < k) continue;
+            const uint64_t h = infgram::hash_kgram(ctx, len, k);
+            if (snap->bloom->may_contain(h)) {
+                any_may_contain = true;
+                break;
+            }
+        }
+        if (!any_may_contain) {
+            out.decision = InfGramProposal::Decision::OodSkip;
+            return out;
+        }
+
+        infgram::ContinuationSlot slot{};
+        if (snap->index->query_position(ctx, len, slot, nullptr, /*force_in_memory=*/true)) {
+            if (slot.num_next() > 0) {
+                out.decision = InfGramProposal::Decision::Hit;
+                out.proposed_token = slot.next_tok[0];
+                out.matched_scale = slot.scale_k;
+                return out;
+            }
+            if (slot.draft_len > 0) {
+                out.decision = InfGramProposal::Decision::Hit;
+                out.proposed_token = slot.draft_tok[0];
+                out.matched_scale = slot.scale_k;
+                return out;
+            }
+        }
+        out.decision = InfGramProposal::Decision::Miss;
+        return out;
+    }
+
+    // Zero-allocation int64_t wrapper for NemoChonk decode history.
+    InfGramProposal propose_next_token_i64(const int64_t* ctx, size_t len) const noexcept {
+        InfGramProposal out{};
+        if (!enabled_) return out;
+        if (!ctx || len < infgram::kScales[0]) {
+            out.decision = InfGramProposal::Decision::OodSkip;
+            return out;
+        }
+        constexpr size_t kMaxK = 32;
+        uint32_t tail[kMaxK];
+        const size_t take = std::min(len, kMaxK);
+        const size_t base = len - take;
+        for (size_t i = 0; i < take; ++i) {
+            const int64_t t = ctx[base + i];
+            if (t < 0 || t > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+                out.decision = InfGramProposal::Decision::OodSkip;
+                return out;
+            }
+            tail[i] = static_cast<uint32_t>(t);
+        }
+        return propose_next_token(tail, take);
+    }
+
+    uint64_t total_tokens() const noexcept {
+        if (!enabled_) return 0;
+        const auto snap = view_.load(std::memory_order_acquire);
+        return snap ? snap->total_tokens : 0;
+    }
+
+    uint64_t delta_epoch() const noexcept {
+        if (!enabled_) return 0;
+        const auto snap = view_.load(std::memory_order_acquire);
+        return snap ? snap->epoch : 0;
+    }
+
+    size_t bloom_bytes() const noexcept {
+        if (!enabled_) return 0;
+        const auto snap = view_.load(std::memory_order_acquire);
+        return (snap && snap->bloom) ? snap->bloom->bytes() : 0;
+    }
+
+    size_t num_pages() const noexcept {
+        if (!enabled_) return 0;
+        const auto snap = view_.load(std::memory_order_acquire);
+        return (snap && snap->index) ? snap->index->num_pages() : 0;
+    }
+
+    size_t total_entries() const noexcept {
+        if (!enabled_) return 0;
+        const auto snap = view_.load(std::memory_order_acquire);
+        return (snap && snap->index) ? static_cast<size_t>(snap->index->total_entries()) : 0;
+    }
+
+private:
+    struct FileEntry {
+        std::vector<uint32_t> tokens;
+        std::list<uint16_t>::iterator lru_it;
+    };
+
+    struct ReadView {
+        std::shared_ptr<const infgram::InfGramIndex> index;
+        std::shared_ptr<const infgram::Prefilter8> bloom;
+        uint64_t total_tokens = 0;
+        uint64_t epoch = 0;
+    };
+
+    static size_t estimate_kgram_keys(size_t n, uint32_t stride) noexcept {
+        size_t est = 0;
+        for (uint32_t k : infgram::kScales) {
+            if (n > k) est += (n - k + stride - 1) / stride;
+        }
+        return est;
+    }
+
+    uint16_t allocate_auto_file_id_locked() noexcept {
+        const uint16_t cap = static_cast<uint16_t>(std::clamp<size_t>(cfg_.max_file_slots, 1, 65000));
+        uint16_t fid = next_auto_file_id_;
+        next_auto_file_id_ = (fid >= cap) ? 1 : static_cast<uint16_t>(fid + 1);
+        return fid;
+    }
+
+    void compact_locked() {
+        std::vector<std::pair<uint16_t, std::vector<uint32_t>>> all_files;
+        all_files.reserve(files_.size());
+        std::vector<uint64_t> all_keys;
+        size_t est_keys = 0;
+        for (const auto& kv : files_) {
+            est_keys += estimate_kgram_keys(kv.second.tokens.size(), 1);
+        }
+        all_keys.reserve(est_keys);
+        for (const auto& kv : files_) {
+            all_files.emplace_back(kv.first, kv.second.tokens);
+            const auto& toks = kv.second.tokens;
+            const size_t n = toks.size();
+            for (uint32_t k : infgram::kScales) {
+                if (n <= k) continue;
+                for (size_t pos = k; pos < n; ++pos) {
+                    all_keys.push_back(infgram::hash_kgram(toks.data(), pos, k));
+                }
+            }
+        }
+        std::sort(all_keys.begin(), all_keys.end());
+        all_keys.erase(std::unique(all_keys.begin(), all_keys.end()), all_keys.end());
+
+        auto next_idx = std::make_shared<infgram::InfGramIndex>();
+        infgram::InfGramIndex::BuildOptions opts;
+        opts.filter_bytes_per_key = cfg_.bloom_bytes_per_key;
+        opts.retain_in_memory = true;
+        if (!all_files.empty()) {
+            (void)next_idx->build(all_files, "", opts);
+        }
+
+        auto next_bloom = std::make_shared<infgram::Prefilter8>();
+        const size_t target_cap = std::max(cfg_.initial_bloom_keys, all_keys.size() * 2);
+        const size_t max_bloom_bytes = 32ULL * 1024ULL * 1024ULL; // 32 MiB hard cap
+        const size_t desired_bpk = (!all_keys.empty())
+            ? std::max<size_t>(cfg_.bloom_bytes_per_key,
+                               (target_cap * cfg_.bloom_bytes_per_key + all_keys.size() - 1) / all_keys.size())
+            : cfg_.bloom_bytes_per_key;
+        const size_t cap_bpk = (!all_keys.empty())
+            ? std::max<size_t>(cfg_.bloom_bytes_per_key, max_bloom_bytes / all_keys.size())
+            : cfg_.bloom_bytes_per_key;
+        const size_t effective_bpk = std::min(desired_bpk, cap_bpk);
+        if (!all_keys.empty()) {
+            next_bloom->build(all_keys, effective_bpk);
+        }
+
+        active_index_ = std::move(next_idx);
+        bloom_inserted_keys_ = all_keys.size();
+        bloom_capacity_keys_ = (!all_keys.empty())
+            ? std::max(all_keys.size(), next_bloom->bytes() / std::max<size_t>(1, cfg_.bloom_bytes_per_key))
+            : 0;
+        delta_tokens_since_compact_ = 0;
+        ++logical_epoch_;
+
+        auto next_view = std::make_shared<ReadView>();
+        next_view->index = active_index_;
+        next_view->bloom = std::move(next_bloom);
+        next_view->total_tokens = total_tokens_;
+        next_view->epoch = logical_epoch_;
+        view_.store(std::move(next_view), std::memory_order_release);
+    }
+
+    const bool enabled_ = false;
+    Config cfg_{};
+
+    // Writers serialize on write_mu_; readers load view_ atomically (zero locks).
+    std::mutex write_mu_;
+    std::list<uint16_t> lru_order_;
+    std::unordered_map<uint16_t, FileEntry> files_;
+    std::shared_ptr<infgram::InfGramIndex> active_index_;
+    size_t total_tokens_ = 0;
+    size_t delta_tokens_since_compact_ = 0;
+    size_t bloom_inserted_keys_ = 0;
+    size_t bloom_capacity_keys_ = 0;
+    uint16_t next_auto_file_id_ = 1;
+    uint64_t logical_epoch_ = 0;
+
+    std::atomic<std::shared_ptr<const ReadView>> view_{};
+};
+
+// Lightweight per-request shadow/proposal telemetry tracker (Contract B Fixed-Share(1/T)).
+// Zero heap allocations; only invoked when InfGramServerAdapter::enabled() is true.
+struct InfGramRequestShadow {
+    uint64_t queries = 0;
+    uint64_t hits = 0;
+    uint64_t ood_skips = 0;
+    InfGramProposal::Decision pending_decision = InfGramProposal::Decision::Disabled;
+    uint32_t pending_tok = 0;
+    bool has_pending = false;
+    infgram::FixedShareMixer mixer{2, 4096.0, true};
+
+    void prepare_next(const InfGramServerAdapter& adapter, const int64_t* history, size_t len) noexcept {
+        if (len < infgram::kScales[0]) {
+            has_pending = false;
+            return;
+        }
+        const InfGramProposal p = adapter.propose_next_token_i64(history, len);
+        pending_decision = p.decision;
+        pending_tok = p.proposed_token;
+        has_pending = (p.decision != InfGramProposal::Decision::Disabled);
+    }
+
+    void verify_actual(int64_t actual_tok) noexcept {
+        if (!has_pending) return;
+        has_pending = false;
+        ++queries;
+        if (pending_decision == InfGramProposal::Decision::OodSkip) {
+            ++ood_skips;
+            const double probs[2] = {0.5, 0.5};
+            (void)mixer.observe_token(0, probs);
+        } else if (pending_decision == InfGramProposal::Decision::Hit) {
+            const bool matched =
+                (actual_tok >= 0 &&
+                 actual_tok <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) &&
+                 static_cast<uint32_t>(actual_tok) == pending_tok);
+            if (matched) ++hits;
+            const double probs[2] = {0.5, matched ? 0.9 : 0.05};
+            (void)mixer.observe_token(0, probs);
+        } else {
+            const double probs[2] = {0.5, 0.25};
+            (void)mixer.observe_token(0, probs);
+        }
+    }
+
+    double hit_rate() const noexcept {
+        return (queries > 0) ? (static_cast<double>(hits) / static_cast<double>(queries)) : 0.0;
+    }
+};
+
+#ifndef NEFON_INFGRAM_ADAPTER_ONLY
 
 // ============================================================================
 // 1. Anthropic cache_control: ephemeral & Usage Helpers (Pi, Claude Code, Cline, OpenCode)
@@ -4959,6 +5568,11 @@ struct NemoChonkGenResult {
     size_t mtp_accepted_tokens = 0;
     size_t clm_accepted_tokens = 0;
     size_t actual_reused_tokens = 0;
+    // W7-15: Opt-in InfGram 4 KiB shadow/proposal telemetry (zero when disabled).
+    uint64_t infgram_queries = 0;
+    uint64_t infgram_hits = 0;
+    uint64_t infgram_ood_skips = 0;
+    double infgram_hit_rate = 0.0;
 };
 
 // PR 3: CLM sidecar learning must skip loop/tool-flood stops, NEVER normal finish_reason=="length".
@@ -6389,9 +7003,16 @@ private:
     LiveSessionMonitor live_monitor_;
     LivingCoreApi living_core_;
     deltaseam_service::DeltaSeamService deltaseam_svc_{make_deltaseam_service_config()};
+    const bool infgram_drafter_enabled_{parse_infgram_drafter_env()};
+    InfGramServerAdapter infgram_adapter_{infgram_drafter_enabled_};
     GpuTelemetryMonitor gpu_telemetry_;
     std::atomic<void*> svr_ptr_{nullptr};
 };
 
 } // namespace nemochonk
 } // namespace hf
+
+#else
+} // namespace nemochonk
+} // namespace hf
+#endif // NEFON_INFGRAM_ADAPTER_ONLY

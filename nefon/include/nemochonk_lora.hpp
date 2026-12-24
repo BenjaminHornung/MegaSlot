@@ -80,6 +80,32 @@ inline bool lora_coalesced_mtiled_enabled() noexcept {
     return cached;
 }
 
+// Pure (uncached) opt-in environment parser for W7-16 native INT8 device-ready staging.
+// Honors MEGASLOT_LORA_INT8_DEVICE first, then NEFON_LORA_INT8_DEVICE via hf::env::get().
+// Default is false (0): 100% byte-identical to existing W7-5 FP32 dequantized loading.
+// Strict opt-in: returns true only for "1", "true", "on", "yes" (case-insensitive).
+inline bool parse_lora_int8_device_env() noexcept {
+    const char* v = hf::env::get("NEFON_LORA_INT8_DEVICE");
+    if (v == nullptr || v[0] == '\0') {
+        return false;
+    }
+    auto ieq_char = [](char a, char b) noexcept {
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        return a == b;
+    };
+    if (v[0] == '1' && v[1] == '\0') return true;
+    if (ieq_char(v[0], 't') && ieq_char(v[1], 'r') && ieq_char(v[2], 'u') &&
+        ieq_char(v[3], 'e') && v[4] == '\0') return true;
+    if (ieq_char(v[0], 'o') && ieq_char(v[1], 'n') && v[2] == '\0') return true;
+    if (ieq_char(v[0], 'y') && ieq_char(v[1], 'e') && ieq_char(v[2], 's') && v[3] == '\0') return true;
+    return false;
+}
+
+inline bool lora_int8_device_enabled() noexcept {
+    static const bool cached = parse_lora_int8_device_env();
+    return cached;
+}
+
 std::vector<NamedLoRASpec> parse_named_lora_specs(
     const std::string& raw_spec,
     float default_scale = 1.0f);
@@ -93,13 +119,110 @@ std::vector<NamedLoRASpec> parse_named_lora_specs(
 // host weight buffers before MXFP8 quantization and GPU upload.
 struct SwiftLoRAAdapter {
     struct TargetPair {
+        // Pure POD/STL INT8 device-staging payload (NO JsonValue; safe for hipcc/.cuh TUs).
+        // Populated when NEFON_LORA_INT8_DEVICE=1 and loading nemochonk_lora_int8_v1
+        // adapters without expanding to full FP32 `a`/`b`.
+        enum class Int8BScaleMode : uint8_t {
+            PerRank  = 0, // [int8_ranks]
+            PerRow   = 1, // [out_dim]
+            PerGroup = 2, // [out_dim, int8_ranks / rank_group_size]
+        };
+
+        struct Int8Payload {
+            int rank = 0;
+            int out_dim = 0;
+            int in_dim = 0;
+            int bf16_ranks = 0;
+            int int8_ranks = 0;
+            Int8BScaleMode b_scale_mode = Int8BScaleMode::PerRank;
+            int rank_group_size = 0; // 0 for PerRank/PerRow, e.g. 32 for PerGroup
+            bool wht_rotated = false;
+            bool populated = false;
+
+            // Compact INT8 cold payload (original shapes: A [int8_ranks, in_dim],
+            // B [out_dim, int8_ranks] row-major).
+            std::vector<int8_t>   a_q8;
+            std::vector<uint16_t> a_scales_f16;
+            std::vector<int8_t>   b_q8;
+            std::vector<uint16_t> b_scales_f16;
+
+            // Optional exact FP32 scale sidecars when safetensors provides F32 scales
+            // (~0.07% overhead) for lossless CPU fallback fold_into_* dequantization.
+            std::vector<float>    a_scales_f32;
+            std::vector<float>    b_scales_f32;
+
+            // Optional Dual-INT8 top-32 residual (group 0):
+            // b_hi_q8 [out_dim, 32], b_hi_scales_f16 [out_dim]
+            // (maps to v7_rdna3::K1sSudot4Params::B_lo_q8 / B_lo_sc_f16).
+            std::vector<int8_t>   b_hi_q8;
+            std::vector<uint16_t> b_hi_scales_f16;
+
+            // Optional sensitivity-sliced BF16 hot ranks (empty for pure int8_per_rank).
+            std::vector<int32_t>  rank_order;
+            std::vector<uint16_t> a_hot_bf16;
+            std::vector<uint16_t> b_hot_bf16;
+
+            bool valid() const noexcept {
+                if (!populated || rank <= 0 || out_dim <= 0 || in_dim <= 0) return false;
+                if (bf16_ranks < 0 || int8_ranks < 0 || bf16_ranks + int8_ranks != rank) return false;
+                if (bf16_ranks > 0) {
+                    if (rank_order.size() != static_cast<size_t>(rank)) return false;
+                    if (a_hot_bf16.size() != static_cast<size_t>(bf16_ranks) * static_cast<size_t>(in_dim)) return false;
+                    if (b_hot_bf16.size() != static_cast<size_t>(out_dim) * static_cast<size_t>(bf16_ranks)) return false;
+                }
+                if (int8_ranks > 0) {
+                    const size_t a_need = static_cast<size_t>(int8_ranks) * static_cast<size_t>(in_dim);
+                    const size_t b_need = static_cast<size_t>(out_dim) * static_cast<size_t>(int8_ranks);
+                    if (a_q8.size() != a_need || b_q8.size() != b_need) return false;
+                    if (a_scales_f16.size() != static_cast<size_t>(int8_ranks)) return false;
+                    size_t b_sc_need = 0u;
+                    if (b_scale_mode == Int8BScaleMode::PerRank) {
+                        b_sc_need = static_cast<size_t>(int8_ranks);
+                    } else if (b_scale_mode == Int8BScaleMode::PerRow) {
+                        b_sc_need = static_cast<size_t>(out_dim);
+                    } else if (b_scale_mode == Int8BScaleMode::PerGroup) {
+                        if (rank_group_size <= 0 || (int8_ranks % rank_group_size) != 0) return false;
+                        b_sc_need = static_cast<size_t>(out_dim) * static_cast<size_t>(int8_ranks / rank_group_size);
+                    } else {
+                        return false;
+                    }
+                    if (b_scales_f16.size() != b_sc_need) return false;
+                    if (!a_scales_f32.empty() && a_scales_f32.size() != a_scales_f16.size()) return false;
+                    if (!b_scales_f32.empty() && b_scales_f32.size() != b_scales_f16.size()) return false;
+                }
+                if (!b_hi_q8.empty() || !b_hi_scales_f16.empty()) {
+                    if (b_hi_scales_f16.size() != static_cast<size_t>(out_dim)) return false;
+                    const size_t hi_grp = (rank_group_size > 0) ? static_cast<size_t>(rank_group_size) : 32u;
+                    if (b_hi_q8.size() != static_cast<size_t>(out_dim) * hi_grp) return false;
+                }
+                return true;
+            }
+
+            size_t payload_bytes() const noexcept {
+                return a_q8.size()
+                     + a_scales_f16.size() * sizeof(uint16_t)
+                     + b_q8.size()
+                     + b_scales_f16.size() * sizeof(uint16_t)
+                     + b_hi_q8.size()
+                     + b_hi_scales_f16.size() * sizeof(uint16_t)
+                     + rank_order.size() * sizeof(int32_t)
+                     + a_hot_bf16.size() * sizeof(uint16_t)
+                     + b_hot_bf16.size() * sizeof(uint16_t);
+            }
+
+            void clear() noexcept {
+                *this = Int8Payload{};
+            }
+        };
+
         std::string mistral_weight_name;
         int out_dim = 0;
         int in_dim = 0;
         int rank = 0;
-        std::vector<float> a; // [rank, in_dim] row-major FP32
-        std::vector<float> b; // [rank, out_dim] when b_transposed; [out_dim, rank] legacy
+        std::vector<float> a; // [rank, in_dim] row-major FP32 (empty when device_int8_staged)
+        std::vector<float> b; // [rank, out_dim] when b_transposed; [out_dim, rank] legacy (empty when device_int8_staged)
         bool b_transposed = false;
+        Int8Payload int8_payload;
     };
 
     SwiftLoRAAdapter() = default;
@@ -114,6 +237,7 @@ struct SwiftLoRAAdapter {
     float user_scale = 1.0f;
     float effective_scale = 0.0f;
     bool is_int8_quantized = false;
+    bool device_int8_staged = false;
 
     void load(
         const std::string& adapter_dir,

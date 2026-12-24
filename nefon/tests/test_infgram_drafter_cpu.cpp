@@ -22,7 +22,9 @@
 // Strict CPU-only test (0% GPU).
 // ============================================================================
 
-#include "nemochonk_infgram_drafter.hpp"
+#define NEFON_INFGRAM_ADAPTER_ONLY
+#include "../third_party/json.hpp"
+#include "nemochonk_http_server.hpp"
 
 #include <algorithm>
 #include <array>
@@ -490,6 +492,244 @@ void test_rollback_exact_parity() {
     check(all_ok, "rollback_to_accepted exact bitwise parity for accepted=0..M", oss.str());
 }
 
+// ----------------------------------------------------------------------------
+// Test 8: Env resolver & default-off zero-overhead contract (NEFON_INFGRAM_DRAFTER=0)
+// ----------------------------------------------------------------------------
+void test_server_adapter_default_off() {
+    std::cout << "\n[Test 8] parse_infgram_drafter_env() & default-off zero-overhead contract\n";
+
+    using hf::nemochonk::InfGramProposal;
+    using hf::nemochonk::InfGramRequestShadow;
+    using hf::nemochonk::InfGramServerAdapter;
+    using hf::nemochonk::append_infgram_timings_json;
+    using hf::nemochonk::parse_infgram_drafter_env;
+
+    // Default / falsy env values
+    check(!parse_infgram_drafter_env(""), "env empty -> false");
+    check(!parse_infgram_drafter_env("0"), "env '0' -> false");
+    check(!parse_infgram_drafter_env("false"), "env 'false' -> false");
+    check(!parse_infgram_drafter_env("FALSE"), "env 'FALSE' -> false");
+    check(!parse_infgram_drafter_env("off"), "env 'off' -> false");
+    check(!parse_infgram_drafter_env("no"), "env 'no' -> false");
+    // Truthy env values
+    check(parse_infgram_drafter_env("1"), "env '1' -> true");
+    check(parse_infgram_drafter_env("true"), "env 'true' -> true");
+    check(parse_infgram_drafter_env("TRUE"), "env 'TRUE' -> true");
+    check(parse_infgram_drafter_env("On"), "env 'On' -> true");
+    check(parse_infgram_drafter_env("yes"), "env 'yes' -> true");
+
+    // Disabled adapter: zero ingest, zero allocations, zero queries, zero hits.
+    InfGramServerAdapter off(false);
+    check(!off.enabled(), "adapter reports disabled");
+    auto corpus = make_synthetic_file(1234, 512, 100, 300);
+    const auto st = off.ingest_tokens(corpus);
+    check(st.ingested_tokens == 0 && st.total_tokens == 0 && st.epoch == 0,
+          "disabled ingest is no-op");
+    check(off.total_tokens() == 0 && off.bloom_bytes() == 0 &&
+              off.num_pages() == 0 && off.total_entries() == 0,
+          "disabled adapter holds zero memory/state");
+
+    const auto prop = off.propose_next_token(corpus.data(), 32);
+    check(prop.decision == InfGramProposal::Decision::Disabled,
+          "disabled propose returns Decision::Disabled");
+
+    std::vector<int64_t> hist(corpus.begin(), corpus.begin() + 64);
+    InfGramRequestShadow shadow;
+    shadow.prepare_next(off, hist.data(), hist.size());
+    shadow.verify_actual(hist[0]);
+    check(shadow.queries == 0 && shadow.hits == 0 && shadow.ood_skips == 0 && shadow.hit_rate() == 0.0,
+          "disabled shadow records zero queries/hits/skips");
+
+    // Timings JSON stays 100% unchanged when queries == 0.
+    nlohmann::json timings = {{"prompt_ms", 1.5}, {"decode_ms", 2.5}};
+    append_infgram_timings_json(timings, 0, 0, 0, 0.0);
+    check(!timings.contains("infgram_queries") && !timings.contains("infgram_hits") &&
+              !timings.contains("infgram_ood_skips") && !timings.contains("infgram_hit_rate"),
+          "timings JSON omits infgram_* keys when queries == 0");
+
+    // Test actual env read path (default unset/0) using hf::env::set/unset.
+    const char* prev_ms = std::getenv("MEGASLOT_INFGRAM_DRAFTER");
+    const char* prev_nf = std::getenv("NEFON_INFGRAM_DRAFTER");
+    const std::string saved_ms = prev_ms ? prev_ms : "";
+    const std::string saved_nf = prev_nf ? prev_nf : "";
+    hf::env::set("NEFON_INFGRAM_DRAFTER", "0");
+    check(!parse_infgram_drafter_env(), "hf::env NEFON_INFGRAM_DRAFTER=0 -> false");
+    hf::env::set("NEFON_INFGRAM_DRAFTER", "1");
+    check(parse_infgram_drafter_env(), "hf::env NEFON_INFGRAM_DRAFTER=1 -> true");
+    if (prev_ms) hf::env::set("MEGASLOT_INFGRAM_DRAFTER", saved_ms.c_str());
+    else unsetenv("MEGASLOT_INFGRAM_DRAFTER");
+    if (prev_nf) hf::env::set("NEFON_INFGRAM_DRAFTER", saved_nf.c_str());
+    else unsetenv("NEFON_INFGRAM_DRAFTER");
+}
+
+// ----------------------------------------------------------------------------
+// Test 9: Enabled server adapter — hit rate >= 0.70, OOD prefilter, RCU & eviction
+// ----------------------------------------------------------------------------
+void test_server_adapter_enabled_shadow_and_rcu() {
+    std::cout << "\n[Test 9] Enabled InfGramServerAdapter (hit rate, OOD skip, RCU, eviction)\n";
+
+    using hf::nemochonk::InfGramProposal;
+    using hf::nemochonk::InfGramRequestShadow;
+    using hf::nemochonk::InfGramServerAdapter;
+
+    InfGramServerAdapter::Config cfg;
+    cfg.max_corpus_tokens = 2048;
+    cfg.max_file_slots = 4;
+    cfg.compact_delta_tokens = 1024;
+    cfg.initial_bloom_keys = 4096;
+    InfGramServerAdapter adapter(true, cfg);
+    check(adapter.enabled(), "adapter reports enabled");
+
+    // Build a synthetic code/text corpus with unique deterministic pattern.
+    auto code_corpus = make_synthetic_file(20260715ULL, 400, 1000, 4000);
+    const auto st1 = adapter.ingest_tokens(code_corpus, /*explicit_file_id=*/1);
+    check(st1.ingested_tokens == 400 && st1.total_tokens == 400 && st1.epoch >= 1,
+          "initial corpus ingest succeeded",
+          "total=" + std::to_string(st1.total_tokens) + ", ms=" + std::to_string(st1.update_ms));
+
+    // Replay a repeated suffix from code_corpus through InfGramRequestShadow.
+    std::vector<int64_t> hist(code_corpus.begin() + 50, code_corpus.begin() + 82);
+    InfGramRequestShadow shadow;
+    shadow.prepare_next(adapter, hist.data(), hist.size());
+    for (size_t i = 82; i < 200; ++i) {
+        const int64_t actual = static_cast<int64_t>(code_corpus[i]);
+        shadow.verify_actual(actual);
+        hist.push_back(actual);
+        shadow.prepare_next(adapter, hist.data(), hist.size());
+    }
+    std::ostringstream hr_oss;
+    hr_oss << std::fixed << std::setprecision(4)
+           << "queries=" << shadow.queries << ", hits=" << shadow.hits
+           << ", ood_skips=" << shadow.ood_skips << ", hit_rate=" << shadow.hit_rate();
+    check(shadow.queries == 118 && shadow.hit_rate() >= 0.70 && shadow.ood_skips == 0,
+          "repeated suffix hit rate >= 0.70", hr_oss.str());
+
+    // OOD prefilter skips unrelated queries (token space disjoint from [1000, 5000)).
+    std::mt19937_64 rng(888888ULL);
+    uint64_t ood_total = 1000;
+    uint64_t ood_skipped = 0;
+    uint64_t ood_false_hits = 0;
+    std::vector<uint32_t> ood_ctx(32);
+    for (uint64_t q = 0; q < ood_total; ++q) {
+        for (uint32_t& t : ood_ctx) {
+            t = 90000u + static_cast<uint32_t>(rng() % 30000u);
+        }
+        const auto p = adapter.propose_next_token(ood_ctx.data(), ood_ctx.size());
+        if (p.decision == InfGramProposal::Decision::OodSkip) ++ood_skipped;
+        if (p.decision == InfGramProposal::Decision::Hit) ++ood_false_hits;
+    }
+    const double ood_skip_pct = 100.0 * static_cast<double>(ood_skipped) / static_cast<double>(ood_total);
+    std::ostringstream ood_oss;
+    ood_oss << std::fixed << std::setprecision(2)
+            << "skip_rate=" << ood_skip_pct << "%, false_hits=" << ood_false_hits;
+    check(ood_skip_pct >= 98.0 && ood_false_hits == 0,
+          "OOD prefilter skips >= 98% unrelated queries with 0 false hits", ood_oss.str());
+
+    // Incremental RCU update visibility under concurrent reader thread.
+    auto delta_new = make_synthetic_file(314159ULL, 250, 20000, 4000);
+    std::atomic<bool> stop_r{false};
+    std::atomic<uint64_t> reads{0};
+    std::thread reader([&]() {
+        while (!stop_r.load(std::memory_order_relaxed)) {
+            (void)adapter.propose_next_token(code_corpus.data() + 100, 32);
+            reads.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    const auto st2 = adapter.ingest_tokens(delta_new, /*explicit_file_id=*/2);
+    stop_r.store(true, std::memory_order_relaxed);
+    reader.join();
+
+    const auto p_new = adapter.propose_next_token(delta_new.data() + 60, 32);
+    check(st2.epoch > st1.epoch &&
+              p_new.decision == InfGramProposal::Decision::Hit &&
+              p_new.proposed_token == delta_new[92],
+          "incremental RCU update immediately visible to readers",
+          "epoch=" + std::to_string(st2.epoch) + ", scale=" + std::to_string(p_new.matched_scale) +
+          ", concurrent_reads=" + std::to_string(reads.load()));
+
+    // Tombstone invalidation: file 1 old k-grams no longer hit.
+    adapter.tombstone_file(1);
+    const auto p_tomb = adapter.propose_next_token(code_corpus.data() + 100, 32);
+    check(p_tomb.decision != InfGramProposal::Decision::Hit,
+          "tombstoned file 1 no longer returns Hit");
+
+    // Bounded slot eviction & corpus cap enforcement (max_file_slots = 4).
+    for (uint16_t fid = 10; fid <= 16; ++fid) {
+        auto f = make_synthetic_file(5000ULL + fid, 300, 40000u + fid * 5000u, 2000);
+        (void)adapter.ingest_tokens(f, fid);
+    }
+    check(adapter.total_tokens() <= cfg.max_corpus_tokens && adapter.total_tokens() == 1200,
+          "bounded max_file_slots=4 evicts oldest files cleanly",
+          "total_tokens=" + std::to_string(adapter.total_tokens()));
+}
+
+// ----------------------------------------------------------------------------
+// Test 10: InfGram ingest request/response & timings JSON helpers
+// ----------------------------------------------------------------------------
+void test_infgram_json_helpers() {
+    std::cout << "\n[Test 10] InfGram JSON request/response & timings helpers\n";
+
+    using hf::nemochonk::InfGramIngestRequest;
+    using hf::nemochonk::InfGramIngestStats;
+    using hf::nemochonk::append_infgram_timings_json;
+    using hf::nemochonk::build_infgram_disabled_response_json;
+    using hf::nemochonk::build_infgram_ingest_response_json;
+    using hf::nemochonk::parse_infgram_ingest_request_json;
+
+    InfGramIngestRequest req;
+    std::string err;
+
+    // Valid token_ids request
+    check(parse_infgram_ingest_request_json(
+              R"({"token_ids":[10,20,30,40,50],"file_id":7,"stride":2})", req, err) &&
+              !req.has_text && req.token_ids.size() == 5 && req.file_id == 7 && req.stride == 2,
+          "parse valid token_ids JSON");
+
+    // Valid text request
+    check(parse_infgram_ingest_request_json(
+              R"({"text":"int main() { return 0; }"})", req, err) &&
+              req.has_text && req.text == "int main() { return 0; }" && req.file_id == 0 && req.stride == 1,
+          "parse valid text JSON");
+
+    // Invalid requests
+    check(!parse_infgram_ingest_request_json("{bad json", req, err), "reject malformed JSON");
+    check(!parse_infgram_ingest_request_json("[]", req, err), "reject non-object JSON");
+    check(!parse_infgram_ingest_request_json("{}", req, err), "reject missing text/token_ids");
+    check(!parse_infgram_ingest_request_json(R"({"token_ids":[]})", req, err), "reject empty token_ids");
+    check(!parse_infgram_ingest_request_json(R"({"token_ids":[-1,5]})", req, err), "reject negative token_id");
+    check(!parse_infgram_ingest_request_json(R"({"text":""})", req, err), "reject empty text");
+    check(!parse_infgram_ingest_request_json(R"({"text":"ok","file_id":70000})", req, err), "reject out-of-range file_id");
+    check(!parse_infgram_ingest_request_json(R"({"text":"ok","stride":0})", req, err), "reject zero stride");
+
+    // Response builders
+    InfGramIngestStats st{256, 1024, 1.25, 3, 7};
+    const auto ok_j = build_infgram_ingest_response_json(st);
+    check(ok_j.value("status", "") == "ok" &&
+              ok_j.value("ingested_tokens", 0u) == 256u &&
+              ok_j.value("total_tokens", 0u) == 1024u &&
+              std::abs(ok_j.value("update_ms", 0.0) - 1.25) < 1e-9 &&
+              ok_j.value("epoch", 0u) == 3u &&
+              ok_j.value("file_id", 0u) == 7u,
+          "build_infgram_ingest_response_json fields match");
+
+    const auto dis_j = build_infgram_disabled_response_json();
+    check(dis_j.value("status", "") == "disabled" && dis_j.contains("error"),
+          "build_infgram_disabled_response_json fields match");
+
+    // Timings helper emits keys ONLY when queries > 0
+    nlohmann::json t0 = {{"prompt_ms", 1.0}};
+    append_infgram_timings_json(t0, 0, 0, 0, 0.0);
+    check(t0.size() == 1, "append_infgram_timings_json no-op when queries == 0");
+
+    nlohmann::json t1 = {{"prompt_ms", 1.0}};
+    append_infgram_timings_json(t1, 100, 82, 5, 0.82);
+    check(t1.value("infgram_queries", 0u) == 100u &&
+              t1.value("infgram_hits", 0u) == 82u &&
+              t1.value("infgram_ood_skips", 0u) == 5u &&
+              std::abs(t1.value("infgram_hit_rate", 0.0) - 0.82) < 1e-9,
+          "append_infgram_timings_json populates all 4 fields when queries > 0");
+}
+
 } // namespace
 
 int main() {
@@ -503,6 +743,9 @@ int main() {
     test_contracts_a_and_b_tvd();
     test_herbster_warmuth_regret();
     test_rollback_exact_parity();
+    test_server_adapter_default_off();
+    test_server_adapter_enabled_shadow_and_rcu();
+    test_infgram_json_helpers();
 
     std::cout << "\n====================================================================\n";
     std::cout << "SUMMARY: " << g_passed << " passed, " << g_failed << " failed\n";

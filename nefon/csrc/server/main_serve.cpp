@@ -142,6 +142,22 @@ int main(int argc, char** argv) {
         std::fputs(settings::to_json(settings_report, /*include_registry=*/true).c_str(), stdout);
         return 0;
     }
+    if (opt.preflight_doctor) {
+        PreflightDoctorHostSnapshot snap = probe_preflight_host_snapshot();
+        if (opt.scfg.max_context_override > 0) {
+            snap.target_ctx = static_cast<uint32_t>(opt.scfg.max_context_override);
+        }
+        if (opt.vram_arena_explicit && opt.ecfg.vram_arena_mib > 0) {
+            snap.vram_arena_mib = static_cast<double>(opt.ecfg.vram_arena_mib);
+        }
+        if (opt.dsa_kv_host == 1) {
+            snap.enable_door2 = true;
+        }
+        int exit_code = 0;
+        const std::string json = build_preflight_doctor_json(snap, &exit_code);
+        std::fputs(json.c_str(), stdout);
+        return exit_code;
+    }
     std::fputs(settings::banner(settings_report).c_str(), stderr);
     if (!settings_report.errors.empty()) {
         std::fprintf(stderr,
