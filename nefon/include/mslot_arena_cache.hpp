@@ -45,6 +45,8 @@
 #include <fcntl.h>
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #endif
 #include <sys/stat.h>
 #include <unistd.h>
@@ -2132,6 +2134,119 @@ inline bool odirect_env_enabled() noexcept {
              std::strcmp(v, "NO") == 0);
 }
 
+inline bool pagecache_warmup_env_enabled() noexcept {
+    const char* v = hf::env::get("NEFON_MSLOT_PAGECACHE_WARMUP");
+    if (!v || v[0] == '\0') return true;
+    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
+             std::strcmp(v, "FALSE") == 0 || std::strcmp(v, "off") == 0 ||
+             std::strcmp(v, "OFF") == 0 || std::strcmp(v, "no") == 0 ||
+             std::strcmp(v, "NO") == 0);
+}
+
+inline bool has_mem_for_pagecache_warmup(uint64_t mem_avail_bytes, uint64_t file_bytes) noexcept {
+    const uint64_t quarter_ceil = (file_bytes / 4ULL) + ((file_bytes & 3ULL) ? 1ULL : 0ULL);
+    if (mem_avail_bytes < file_bytes) return false;
+    return (mem_avail_bytes - file_bytes) >= quarter_ceil;
+}
+
+#if defined(__linux__)
+inline bool read_proc_mem_available_bytes(uint64_t& out_bytes) noexcept {
+    out_bytes = 0;
+    std::FILE* fp = std::fopen("/proc/meminfo", "r");
+    if (!fp) return false;
+    char line[256];
+    bool found = false;
+    while (std::fgets(line, sizeof(line), fp) != nullptr) {
+        unsigned long long kb = 0;
+        if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+            out_bytes = static_cast<uint64_t>(kb) * 1024ULL;
+            found = true;
+            break;
+        }
+    }
+    std::fclose(fp);
+    return found;
+}
+
+inline std::string path_from_fd(int fd) {
+    if (fd < 0) return {};
+    char proc_path[64];
+    std::snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+    char buf[4096];
+    const ssize_t n = ::readlink(proc_path, buf, sizeof(buf) - 1);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf) - 1) return {};
+    buf[n] = '\0';
+    std::string p(buf, static_cast<size_t>(n));
+    constexpr const char* kDeletedSuffix = " (deleted)";
+    const size_t slen = std::strlen(kDeletedSuffix);
+    if (p.size() > slen && p.compare(p.size() - slen, slen, kDeletedSuffix) == 0) {
+        return {};
+    }
+    return p;
+}
+#endif
+
+inline std::atomic<bool>& pagecache_warmup_inflight() noexcept {
+    static std::atomic<bool> inflight{false};
+    return inflight;
+}
+
+// Spawns a detached low-priority Linux/POSIX thread that opens `path` read-only
+// buffered (NOT O_DIRECT) and issues POSIX_FADV_WILLNEED in 1 GiB chunks while
+// /proc/meminfo MemAvailable >= 1.25 * file_bytes. Atomic guard prevents stacking.
+inline bool maybe_spawn_pagecache_warmup(const std::string& path) {
+#if defined(__linux__)
+    if (path.empty() || !pagecache_warmup_env_enabled()) return false;
+    std::atomic<bool>& inflight = pagecache_warmup_inflight();
+    bool expected = false;
+    if (!inflight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return false;
+    }
+    try {
+        std::thread([p = path, &inflight]() noexcept {
+            struct InflightGuard {
+                std::atomic<bool>& flag;
+                ~InflightGuard() { flag.store(false, std::memory_order_release); }
+            } guard{inflight};
+            (void)::setpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)), 10);
+            const int fd = ::open(p.c_str(), O_RDONLY);
+            if (fd < 0) return;
+            struct FdGuard {
+                int fd = -1;
+                ~FdGuard() { if (fd >= 0) (void)::close(fd); }
+            } fd_guard{fd};
+            uint64_t file_bytes = 0;
+            if (!file_size_fd(fd, file_bytes) || file_bytes == 0 ||
+                file_bytes > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+                return;
+            }
+            constexpr uint64_t kWarmupChunkBytes = 1ULL << 30; // 1 GiB
+            for (uint64_t off = 0; off < file_bytes; off += kWarmupChunkBytes) {
+                uint64_t mem_avail = 0;
+                if (!read_proc_mem_available_bytes(mem_avail) ||
+                    !has_mem_for_pagecache_warmup(mem_avail, file_bytes)) {
+                    break;
+                }
+                const uint64_t chunk = std::min<uint64_t>(kWarmupChunkBytes, file_bytes - off);
+#if defined(POSIX_FADV_WILLNEED)
+                (void)::posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(chunk),
+                                      POSIX_FADV_WILLNEED);
+#else
+                (void)chunk;
+#endif
+            }
+        }).detach();
+        return true;
+    } catch (...) {
+        inflight.store(false, std::memory_order_release);
+        return false;
+    }
+#else
+    (void)path;
+    return false;
+#endif
+}
+
 inline void* alloc_aligned_buf(size_t bytes, size_t align = kMslotPayloadAlign) noexcept {
     if (bytes == 0) return nullptr;
     if (align < sizeof(void*)) align = sizeof(void*);
@@ -3046,6 +3161,17 @@ inline MslotIoResult load_mslot_spans_overlapped(
         out.ok = true;
         out.status = MslotStatus::Hit;
         out.reason = "ok";
+        if (!used_mmap && !res_info.is_warm) {
+            std::string warmup_path = direct_path;
+#if defined(__linux__)
+            if (warmup_path.empty()) {
+                warmup_path = os_io::path_from_fd(fd);
+            }
+#endif
+            if (!warmup_path.empty()) {
+                (void)os_io::maybe_spawn_pagecache_warmup(warmup_path);
+            }
+        }
     }
     return out;
 }
@@ -3335,6 +3461,10 @@ inline MslotIoResult save_mslot_atomic(
         out.reason = "atomic_rename_failed_errno_" + std::to_string(errno);
         out.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return out;
+    }
+
+    if (payload_bytes > 0) {
+        (void)os_io::maybe_spawn_pagecache_warmup(final_path);
     }
 
     out.ok = true;

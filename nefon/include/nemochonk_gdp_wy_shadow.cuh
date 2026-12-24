@@ -766,6 +766,16 @@ struct GdpWyShadowInGraphCommitArgs {
     int R = kGdpWyShadowR;
     int conv_k = kGdpWyShadowConvK;
     int C = kGdpWyShadowC;
+    // Sampled T > 0 in-graph commit (W19-5, optional; default nullptr = 100% the greedy
+    // d_argmax/d_toks path above). When non-null, n_acc is the number of contiguous
+    // `accepted != 0` flag BYTES starting at row 0 (draft rows 0..K-1), read as
+    //   flag[row] = d_accepted_flags[row * accepted_stride_bytes]
+    // so the caller passes &d_sample_out[0].accepted with sizeof(GpuSampleRowOut) and
+    // this header needs zero coupling to the sampler layout. Non-zero stride required
+    // (the launcher fails closed otherwise). The sampler writing these flags MUST be
+    // ordered before launch_gdp_wy_shadow_commit_ingraph on the same stream / graph.
+    const uint8_t* d_accepted_flags = nullptr;
+    int accepted_stride_bytes = 0;
 };
 
 // Launches Verify phase (reads committed slot READ-ONLY, writes S_M/conv_M to shadow slot,
@@ -783,12 +793,20 @@ bool launch_gdp_wy_shadow_commit_layer(
     GdpWyShadowStream_t stream) noexcept;
 
 // In-graph device-side GDP-H3 Shadow WY Commit (Option 2C):
-//   1. Reads base = (*d_committed_idx & 1) and computes n_acc in [0..K] on device
-//      from (d_argmax, d_toks), writing *d_old_idx = base and *d_accept_count = a = n_acc + 1.
+//   1. Reads base = (*d_committed_idx & 1) and computes n_acc in [0..K] on device,
+//      writing *d_old_idx = base and *d_accept_count = a = n_acc + 1.
+//        - args.d_accepted_flags == nullptr (greedy): n_acc from the (d_argmax, d_toks)
+//          prefix match (unchanged legacy behaviour).
+//        - args.d_accepted_flags != nullptr (sampled T > 0, W19-5): n_acc = number of
+//          contiguous `accepted != 0` flags from GPU sampling, read directly on device
+//          inside the graph (flag byte at row * accepted_stride_bytes) -> removes the
+//          32 out-of-graph host commits of verify_draft_tokens_sampled.
 //   2. Copies d_verify_hiddens[n_acc] -> d_last_trunk_hidden (float4 vectorized) when non-null.
 //   3. Launches prefix-3a commit for all layers (early-exits with 0 writes when a == M).
 //   4. Flips *d_committed_idx = base ^ 1 (fixes legacy (base + n_acc) % 2 corruption on even n_acc).
 // Eliminates all 66 post-sync host commit kernel launches when v_greedy_commit + shadow WY are active.
+// Returns false (nothing launched) for invalid args, including d_accepted_flags != nullptr
+// with accepted_stride_bytes <= 0.
 bool launch_gdp_wy_shadow_commit_ingraph(
     const GdpWyShadowInGraphCommitArgs& args,
     GdpWyShadowStream_t stream) noexcept;

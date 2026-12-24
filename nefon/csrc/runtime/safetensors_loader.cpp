@@ -230,6 +230,7 @@ void SafetensorsLoader::close() {
     }
     files_.clear();
     tensors_.clear();
+    shards_prefetched_ = false;
 }
 
 namespace {
@@ -303,7 +304,7 @@ struct ParsedShard {
     }
 };
 
-void parse_shard_into(const std::string& path, int fidx, ParsedShard& out) {
+void parse_shard_into(const std::string& path, int fidx, ParsedShard& out, bool advise_seq = true) {
     out.path = path;
     try {
 #if defined(_WIN32)
@@ -340,7 +341,9 @@ void parse_shard_into(const std::string& path, int fidx, ParsedShard& out) {
             throw std::runtime_error("SafetensorsLoader: mmap failed for " + path);
         }
         out.addr = addr;
-        advise_shard_sequential(out.fd, out.addr, out.fsize);
+        if (advise_seq) {
+            advise_shard_sequential(out.fd, out.addr, out.fsize);
+        }
 #endif
 
         uint64_t hdr_len = 0;
@@ -377,10 +380,10 @@ void parse_shard_into(const std::string& path, int fidx, ParsedShard& out) {
 
 } // namespace
 
-void SafetensorsLoader::add_file(const std::string& path) {
+void SafetensorsLoader::add_file(const std::string& path, bool advise_seq) {
     ParsedShard shard;
     const int fidx = static_cast<int>(files_.size());
-    parse_shard_into(path, fidx, shard);
+    parse_shard_into(path, fidx, shard, advise_seq);
     if (shard.err) {
         std::rethrow_exception(shard.err);
     }
@@ -406,7 +409,7 @@ void SafetensorsLoader::init_stage() {
     stage_idx_ = 0;
 }
 
-void SafetensorsLoader::open_directory(const std::string& model_dir) {
+void SafetensorsLoader::open_directory(const std::string& model_dir, bool prefetch_shards) {
     close();
     std::vector<std::string> shard_paths;
     for (const auto& entry : fs::directory_iterator(model_dir)) {
@@ -422,7 +425,7 @@ void SafetensorsLoader::open_directory(const std::string& model_dir) {
     }
     if (shard_paths.size() == 1) {
         tensors_.reserve(100000);
-        add_file(shard_paths[0]);
+        add_file(shard_paths[0], prefetch_shards);
     } else {
         // Parse shard JSON headers in parallel; each worker writes only to its
         // disjoint ParsedShard slot. Merge deterministically in sorted shard order.
@@ -437,7 +440,7 @@ void SafetensorsLoader::open_directory(const std::string& model_dir) {
                 for (;;) {
                     const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
                     if (i >= shard_paths.size()) break;
-                    parse_shard_into(shard_paths[i], static_cast<int>(i), parsed[i]);
+                    parse_shard_into(shard_paths[i], static_cast<int>(i), parsed[i], prefetch_shards);
                 }
             };
             for (size_t t = 0; t + 1 < n_workers; ++t) {
@@ -449,7 +452,7 @@ void SafetensorsLoader::open_directory(const std::string& model_dir) {
             }
         } else {
             for (size_t i = 0; i < shard_paths.size(); ++i) {
-                parse_shard_into(shard_paths[i], static_cast<int>(i), parsed[i]);
+                parse_shard_into(shard_paths[i], static_cast<int>(i), parsed[i], prefetch_shards);
             }
         }
 
@@ -482,23 +485,37 @@ void SafetensorsLoader::open_directory(const std::string& model_dir) {
     }
     init_stage();
     size_t total_shard_bytes = 0;
+    for (const auto& f : files_) {
+        total_shard_bytes += f.size;
+    }
+    const char* mode_tag = "";
+    if (prefetch_shards) {
+        prefetch_all_shards();
+        mode_tag = loader_prefetch_shards_enabled() ? " [async prefetch]" : "";
+    } else {
+        mode_tag = " [no prefetch]";
+    }
+    std::fprintf(stderr, "[Loader] Indexed %zu safetensors files (%zu tensors, %.2f GiB) from %s%s\n",
+                 files_.size(), tensors_.size(), double(total_shard_bytes) / double(1ULL << 30),
+                 model_dir.c_str(), mode_tag);
+}
+
+void SafetensorsLoader::prefetch_all_shards() {
+    if (shards_prefetched_ || files_.empty()) return;
+    shards_prefetched_ = true;
     std::vector<ShardPrefetchSlice> prefetch_slices;
     prefetch_slices.reserve(files_.size());
     for (const auto& f : files_) {
-        total_shard_bytes += f.size;
+        advise_shard_sequential(f.fd, f.addr, f.size);
         prefetch_slices.push_back(ShardPrefetchSlice{f.fd, f.addr, f.size});
     }
-    const bool prefetch_async = loader_prefetch_shards_enabled();
-    if (prefetch_async) {
+    if (loader_prefetch_shards_enabled()) {
         start_prefetch_for(this, std::move(prefetch_slices));
     } else {
         for (const auto& s : prefetch_slices) {
             advise_shard_willneed_range(s.fd, s.addr, 0, s.size);
         }
     }
-    std::fprintf(stderr, "[Loader] Indexed %zu safetensors files (%zu tensors, %.2f GiB) from %s%s\n",
-                 files_.size(), tensors_.size(), double(total_shard_bytes) / double(1ULL << 30),
-                 model_dir.c_str(), prefetch_async ? " [async prefetch]" : "");
 }
 
 bool SafetensorsLoader::has_tensor(const std::string& name) const {

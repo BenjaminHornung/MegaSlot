@@ -26,6 +26,12 @@
 //   (clamped cap kSpecialistDeltaMax = 0.215). Experts exceeding |delta| > 0.215
 //   (or below the equivalent cosine similarity threshold) have b_e gated to 0.
 //
+// Packet #15 Post-Top-k Wiener Gate (Opus 5.6 verified theorem `wiener_gate_optimal`):
+//   Exact Bayes-optimal shrinkage of the Top-k MIXING weights (c = 1, v_0 = ||f_e||^2):
+//     w_e' = w_e * (1.0f / (1.0f + v_e / f_norm2_e))  ==  w_e * f_norm2_e / (f_norm2_e + v_e)
+//   Applied STRICTLY AFTER Top-k selection, on the mixing weights only. Biasing the
+//   selection key / logits instead hurts specialist experts (+15.8% to +39.4% error)!
+//
 // Header-only C++20, stdlib + env_compat.hpp, hipcc-safe, zero JsonValue.
 
 #include <algorithm>
@@ -41,6 +47,14 @@
 #include <vector>
 
 #include "env_compat.hpp"
+
+// Host + device annotation for the Post-Top-k Wiener gate helpers (same inline body is
+// called from CUDA/HIP router kernels and from the CPU unit test, see q4_0_planar.hpp).
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP__)
+#define ROUTER_THERMO_HD __host__ __device__
+#else
+#define ROUTER_THERMO_HD
+#endif
 
 namespace hf::nemochonk::router_thermo {
 
@@ -787,6 +801,111 @@ inline double moe_specialist_optimal_weight(double v1, double v2, double delta) 
     return (v1 + delta * delta) / denom;
 }
 
+// =============================================================================
+// Packet #15 Post-Top-k Wiener Gate (Opus 5.6 verified theorem `wiener_gate_optimal`)
+// =============================================================================
+//
+// Exact Bayes-optimal shrinkage of the Top-k mixing weights (c = 1, v_0 = ||f_e||^2):
+//     w_e' = w_e * (1.0f / (1.0f + v_e / f_norm2_e))  ==  w_e * f_norm2_e / (f_norm2_e + v_e)
+// Applied STRICTLY AFTER Top-k selection, on the mixing weights only. Biasing the
+// selection key / logits instead hurts specialist experts (+15.8% to +39.4% error)!
+// =============================================================================
+
+// Lower bound on ||f_e||^2 for a well-posed shrinkage ratio.
+inline constexpr float kWienerMinSignalNorm2 = 1e-12f;
+
+// IEEE-754 finiteness test on the raw bit pattern: no libm, host + device safe.
+ROUTER_THERMO_HD inline bool wiener_f32_is_finite(float v) noexcept {
+    union { float f; uint32_t u; } c;
+    c.f = v;
+    return (c.u & 0x7F800000u) != 0x7F800000u;
+}
+
+// Exact Bayes-optimal Wiener shrinkage multiplier for one selected expert:
+//     s_e = f_norm2_e / (f_norm2_e + v_e)  ==  1 / (1 + v_e / f_norm2_e)
+// In (0, 1] for finite v_e > 0 and f_norm2_e > kWienerMinSignalNorm2 (an unrepresentably
+// small optimum underflows to +0). Fails closed to exactly 1.0f (identity) for v_e <= 0,
+// NaN/Inf v_e, or NaN/Inf/non-positive/too-small f_norm2_e. Overflow-safe: a norm2 + v_e
+// that would round to +Inf falls back to the ratio form, so s_e never collapses to 0.
+ROUTER_THERMO_HD inline float post_topk_wiener_multiplier(float v_e, float f_norm2_e) noexcept {
+    if (!(v_e > 0.0f) || !wiener_f32_is_finite(v_e)) return 1.0f;
+    if (!(f_norm2_e > kWienerMinSignalNorm2) || !wiener_f32_is_finite(f_norm2_e)) return 1.0f;
+    const float denom = f_norm2_e + v_e;
+    if (wiener_f32_is_finite(denom)) {
+        return f_norm2_e / denom;
+    }
+    // f_norm2_e + v_e overflowed to +Inf: evaluate 1 / (1 + r) with r = min/max ratio in (0, 1].
+    if (v_e > f_norm2_e) {
+        const float r = f_norm2_e / v_e;
+        return r / (1.0f + r);
+    }
+    return 1.0f / (1.0f + v_e / f_norm2_e);
+}
+
+// Packet #15 Post-Top-k Wiener Gate. MUST be applied strictly AFTER Top-k selection,
+// on the mixing weights only -- NEVER on the selection logits / keys.
+//
+// For each selected slot i in [0, k): e = topk_ids[i],
+//     topk_weights[i] *= post_topk_wiener_multiplier(v_e, ||f_e||^2)
+// The selection (topk_ids contents and slot order) is never touched.
+//
+// topk_weights          : [k] in/out mixing weights of the selected experts.
+// topk_ids              : [k] selected expert ids (read only).
+// expert_noise_var      : [num_experts] v_e, or nullptr (=> v_e = 0 => exact identity).
+// expert_signal_norm2   : [num_experts] ||f_e||^2, or nullptr (=> fails closed, identity).
+// renormalize           : divide the k shrunk weights by their sum (sum -> 1). Skipped
+//                         unless that sum is finite and > 0. With the default (false)
+//                         the exact Bayes-optimal shrinkage mass is preserved.
+// num_experts           : exclusive upper bound for valid topk_ids (E = 352 or 512).
+//                         <= 0 selects the largest supported expert count (512).
+// Fail closed (multiplier exactly 1.0f, weight left unchanged) for any out-of-range id
+// and any NaN/Inf/negative weight, v_e or ||f_e||^2.
+//
+// Returns the number of slots whose weight was shrunk (multiplier < 1.0f applied to a
+// positive weight), or -1 when the arguments are invalid (null topk_weights / topk_ids or
+// k <= 0; nothing is touched).
+ROUTER_THERMO_HD inline int apply_post_topk_wiener_weights(
+    float* topk_weights,
+    const int32_t* topk_ids,
+    int k,
+    const float* expert_noise_var,
+    const float* expert_signal_norm2,
+    bool renormalize = false,
+    int num_experts = 0) noexcept
+{
+    if (topk_weights == nullptr || topk_ids == nullptr || k <= 0) {
+        return -1;
+    }
+    // Both statistics are required: any missing table fails closed (exact identity).
+    const bool have_stats = (expert_noise_var != nullptr && expert_signal_norm2 != nullptr);
+    const int e_cap = (num_experts > 0) ? num_experts : static_cast<int>(kNumExpertsDefault);
+    int shrunk = 0;
+    for (int i = 0; i < k; ++i) {
+        const int32_t e = topk_ids[i];
+        const float w = topk_weights[i];
+        if (!have_stats || e < 0 || e >= e_cap || !wiener_f32_is_finite(w) || w < 0.0f) {
+            continue;  // fail closed: multiplier 1.0f
+        }
+        const float mult = post_topk_wiener_multiplier(expert_noise_var[e], expert_signal_norm2[e]);
+        if (mult < 1.0f && w > 0.0f) {
+            topk_weights[i] = w * mult;
+            ++shrunk;
+        }
+    }
+    if (renormalize) {
+        float sum = 0.0f;
+        for (int i = 0; i < k; ++i) {
+            sum += topk_weights[i];
+        }
+        if (sum > 0.0f && wiener_f32_is_finite(sum)) {
+            for (int i = 0; i < k; ++i) {
+                topk_weights[i] = topk_weights[i] / sum;
+            }
+        }
+    }
+    return shrunk;
+}
+
 // Applies the Packet #15 T11 Cosine-Gate in place across all [28 * E] entries.
 // Returns the number of protected (zeroed) experts.
 inline std::size_t apply_specialist_cosine_gate(
@@ -1293,6 +1412,16 @@ inline bool fold_router_thermo_into_gate_weights(
     }
     if (num_experts > std::numeric_limits<std::size_t>::max() / hidden_dim) {
         detail::set_err(err, "fold_router_thermo_into_gate_weights: matrix size overflow");
+        return false;
+    }
+    // Policy bounds must be sane, else the range test below is vacuous (NaN compares false).
+    if (!std::isfinite(policy.inv_tau_min) || !std::isfinite(policy.inv_tau_max) ||
+        !(0.0f < policy.inv_tau_min && policy.inv_tau_min <= 1.0f && 1.0f <= policy.inv_tau_max)) {
+        detail::set_err(err, "fold_router_thermo_into_gate_weights: invalid inv_tau policy bounds");
+        return false;
+    }
+    if (!std::isfinite(policy.specialist_delta_max) || policy.specialist_delta_max < 0.0f) {
+        detail::set_err(err, "fold_router_thermo_into_gate_weights: invalid specialist_delta_max policy");
         return false;
     }
     if (!std::isfinite(inv_tau_l) ||

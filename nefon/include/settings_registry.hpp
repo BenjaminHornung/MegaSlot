@@ -848,6 +848,15 @@ inline const std::vector<Spec>& registry() {
                         "W13-2: opt-in skip of prefill maybe_sync_dsa_idx_amd when dsa_kv_is_host && !dsa_idx_is_host (default 0)"),
         detail::mk_bool("NEFON_PREFILL_CHUNK_GRAPH", "0",
                         "W14-2 (R14-4): opt-in cached HIP graph capture/replay for position-independent contiguous GDP-H3 + MoE/Dense prefill segments between DSA layers (default 0)"),
+        // ---- Wave-19: B=4..8 shared-prefix continuous batching & .mslot page-cache warm-up ----
+        detail::mk_int("NEFON_NEMOCHONK_MAX_BATCH", "1", 1, 8,
+                       "Wave-19: max concurrent shared-prefix batch decode slots (default 1 = untouched single-stream, clamp [1, 8])"),
+        detail::mk_int("NEFON_BATCH_SUFFIX_CAP", "4096", 256, 32768,
+                       "Wave-19: per-slot suffix KV/indexer row capacity when max_batch_slots > 1 (default 4096, clamp [256, 32768])"),
+        detail::mk_int("NEFON_BATCH_COALESCE_MS", "0", 0, 20,
+                       "Wave-19: HTTP micro-batch coalescing window in ms for shared-prefix requests (default 0, clamp [0, 20])"),
+        detail::mk_bool("NEFON_MSLOT_PAGECACHE_WARMUP", "1",
+                        "Wave-19: opt-out background POSIX_FADV_WILLNEED warm-up for .mslot page cache after save/cold load (default 1)"),
     };
     return reg;
 }

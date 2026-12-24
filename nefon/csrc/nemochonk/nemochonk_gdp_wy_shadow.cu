@@ -673,12 +673,19 @@ void gdp_wy_shadow_flip_slot_kernel(
 // ============================================================================
 // Kernel 6: In-Graph Device-Side Shadow WY Scalar Setup & Hidden Copy (Opt 2C)
 // Grid: 1, Block: 256 (Wave32).
-// Reads base = (*d_committed_idx & 1), computes exact n_acc in [0..K] from
-// (d_argmax, d_toks) on device, commits a = n_acc + 1 into *d_accept_count,
-// writes *d_old_idx = base, optionally syncs *d_gdp_ring_slot = base ^ 1, and
-// copies d_verify_hiddens[n_acc] -> d_last_trunk_hidden (float4 vectorized).
+// Reads base = (*d_committed_idx & 1), computes exact n_acc in [0..K] on device:
+//   - d_accepted_flags != nullptr (sampled T > 0 path, W19-5): n_acc = number of
+//     contiguous `accepted != 0` flag bytes starting at row 0 (draft rows 0..K-1) with
+//     flag[row] = d_accepted_flags[row * accepted_stride_bytes] (the low byte of the
+//     int32 GpuSampleRowOut::accepted on little-endian GPUs: zero header coupling).
+//   - else greedy: n_acc from the (d_argmax, d_toks) prefix match (unchanged).
+// Commits a = n_acc + 1 into *d_accept_count, writes *d_old_idx = base, optionally syncs
+// *d_gdp_ring_slot = base ^ 1, and copies d_verify_hiddens[n_acc] -> d_last_trunk_hidden
+// (float4 vectorized).
 // Does NOT modify d_committed_idx yet; layer commit kernels read d_old_idx and
 // d_accept_count, then gdp_wy_shadow_flip_slot_kernel flips d_committed_idx = base ^ 1.
+// The caller must order the sampler that writes d_accepted_flags BEFORE this kernel
+// (same stream / earlier graph node), otherwise stale flags would be counted.
 // ============================================================================
 
 __global__ __launch_bounds__(256)
@@ -692,14 +699,35 @@ void nemochonk_verify_commit_wy_scalars_kernel(
     const float* __restrict__ d_verify_hiddens,
     float* __restrict__ d_last_trunk_hidden,
     int K,
-    int H)
+    int H,
+    const uint8_t* __restrict__ d_accepted_flags,
+    int accepted_stride_bytes)
 {
     __shared__ int s_n_acc;
+    // Sampled path: the <= K flag bytes are independent loads, so the whole block
+    // prefetches them into LDS (one memory round trip instead of a dependent K-long
+    // scalar chain on thread 0) before thread 0 counts the contiguous prefix.
+    __shared__ uint8_t s_flags[kGdpWyShadowMaxK];
+    const bool use_flags = (d_accepted_flags != nullptr && accepted_stride_bytes > 0);
+    int k_flags = 0;
+    if (use_flags) {
+        k_flags = (K <= 0) ? 0 : ((K < kGdpWyShadowMaxK) ? K : kGdpWyShadowMaxK);
+        if (threadIdx.x < static_cast<uint32_t>(k_flags)) {
+            s_flags[threadIdx.x] =
+                d_accepted_flags[size_t(threadIdx.x) * size_t(accepted_stride_bytes)];
+        }
+    }
+    __syncthreads();
     if (threadIdx.x == 0) {
         const int base = (d_committed_idx != nullptr) ? (*d_committed_idx & 1) : 0;
         int n_acc = 0;
         int a = 1;
-        if (d_argmax != nullptr && d_toks != nullptr) {
+        if (use_flags) {
+            while (n_acc < k_flags && s_flags[n_acc] != 0u) {
+                ++n_acc;
+            }
+            a = n_acc + 1;
+        } else if (d_argmax != nullptr && d_toks != nullptr) {
             while (n_acc < K && d_argmax[n_acc] == d_toks[1 + n_acc]) {
                 ++n_acc;
             }
@@ -879,6 +907,9 @@ bool launch_gdp_wy_shadow_commit_ingraph(
             args.d_commit_cache_base == nullptr || args.commit_layer_bytes == 0 ||
             args.ssm_layer_elems == 0) return false;
     }
+    // Sampled path must be well-formed: a flag pointer without a positive stride would
+    // otherwise silently count the wrong (greedy) prefix -> fail closed, nothing launched.
+    if (args.d_accepted_flags != nullptr && args.accepted_stride_bytes <= 0) return false;
 
     // 1. Capture base slot, compute n_acc and a = n_acc + 1 on-device, and copy trunk hidden.
     nemochonk_verify_commit_wy_scalars_kernel<<<1, 256, 0, stream>>>(
@@ -891,7 +922,9 @@ bool launch_gdp_wy_shadow_commit_ingraph(
         args.d_verify_hiddens,
         args.d_last_trunk_hidden,
         args.K,
-        args.H);
+        args.H,
+        args.d_accepted_flags,
+        args.accepted_stride_bytes);
 
     // 2. Device-side prefix-3a commit for all GDP layers (kernels early-exit with 0 writes when a == M).
     const bool do_conv =

@@ -42,6 +42,10 @@
 //          -> pad_f4=8 so gcd=1 across Core-v6 strides 768..4096 B)
 //        - Register-only Wave32 butterfly reduction (0 B LDS), VGPR <= 32,
 //          0/0 spills, __launch_bounds__(32, 16)
+//   5. lm_head_tiered_654_batched_kernel<BM> (M654 dynamic batch cap, W19-5)
+//        - M = 2..17 rows share ONE DLC=1 read of the 6/5/4 lm_head
+//        - Compile-time accumulator cap BM in {4, 8, 17} dispatched from the runtime M
+//        - Also launched Tier-6-only (grid = g6_end_wg) by the hot-vocab draft head
 //
 // Invariants:
 //   - Strictly NO __global__ or __device__ definitions in this header.
@@ -439,6 +443,36 @@ hipError_t launch_lm_head_tiered_654_batched(
     int logits_stride_elems,
     hipStream_t stream);
 #endif
+// M654 Dynamic Batch Cap (W19-5): the batched kernel is dispatched as
+// lm_head_tiered_654_batched_kernel<BM> with the compile-time accumulator cap
+//   M <= 4 -> BM = 4, M <= 8 -> BM = 8, else (M <= 17) -> BM = 17,
+// removing the dead acc iterations (and their VGPRs) for small M. Signature and
+// bit-exact logits are unchanged; M == 17 keeps the original ISA.
+//
+// Tier-6 Hot-Vocab Draft Head (W19-5): runs ONLY the Tier-6 hot-vocabulary workgroups
+// [0, g6_end_wg) of the same batched kernel (0 B extra VRAM) for fast draft_mtp
+// shortlist logits. Same contract as launch_lm_head_tiered_654_batched (1 <= M <= 17,
+// strides >= 3072 / 147456) except:
+//   - only the Tier-6 logits rows are written; all other vocab entries of
+//     logits[0..M-1] are left UNMODIFIED -> the caller must mask them (e.g. -inf)
+//     before sampling / top-k on the shortlist;
+//   - M == 1 uses the BM = 4 batched kernel (not the 1,152-WG single-row kernel);
+//   - g6_end_wg == 0 fails closed with InvalidValue (no hot rows).
+#if defined(cudaError_t) || defined(__CUDACC__)
+cudaError_t launch_lm_head_tiered_654_top6_only(
+    const LmHeadTiered654Params& params,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    cudaStream_t stream);
+#else
+hipError_t launch_lm_head_tiered_654_top6_only(
+    const LmHeadTiered654Params& params,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    hipStream_t stream);
+#endif
 bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& params,
                                     StreamHandle stream = nullptr);
 bool launch_fused_dlc_gemv_lora_f16_w32(const FusedDlcGemvLoraF16Params& params,
@@ -467,6 +501,20 @@ inline bool launch_lm_head_tiered_654_1dispatch(const LmHeadTiered654Params& par
 
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(__CUDACC__)
 inline int launch_lm_head_tiered_654_batched(
+    const LmHeadTiered654Params& params,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    StreamHandle stream = nullptr) noexcept {
+    (void)params;
+    (void)M;
+    (void)h_stride_elems;
+    (void)logits_stride_elems;
+    (void)stream;
+    return -1;
+}
+
+inline int launch_lm_head_tiered_654_top6_only(
     const LmHeadTiered654Params& params,
     int M,
     int h_stride_elems,

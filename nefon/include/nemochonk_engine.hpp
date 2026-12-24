@@ -136,6 +136,7 @@ public:
     static constexpr int MAX_SPEC_K = 16;
     static constexpr int DEFAULT_MAX_SPEC_K = 6;
     static constexpr int MIN_VERIFY_BUF_ROWS = 8; // B=8 single-batch decode buffers (+0.5625 MiB d_logits_)
+    static constexpr int MAX_BATCH_SLOTS = 8;
 
     NemoChonkEngine();
     ~NemoChonkEngine();
@@ -149,6 +150,20 @@ public:
     const NemoChonkConfig& config() const;
     int max_seq_len() const;
     int current_seq_len() const;
+    int max_batch_slots() const noexcept { return max_batch_slots_; }
+    int batch_suffix_cap() const noexcept { return slot_suffix_cap_; }
+    void fork_batch_slots_from_live(const int32_t* slot_ids, int B);
+    void set_batch_slot_phase(int slot, uint8_t phase);
+    void forward_batch_decode(
+        const int32_t* slot_ids,
+        const int64_t* tokens,
+        const int32_t* suffix_lens,
+        int shared_prefix_len,
+        int B,
+        bool all_greedy,
+        const NemoChonkSampleParams* row_sp,
+        int32_t* out_tokens,
+        bool return_logits = false);
     int mtp_kv_pos() const { return mtp_kv_pos_; }
     int mtp_dig_window() const noexcept { return mtp_dig_window_; }
     int mtp_idx_cap() const noexcept { return mtp_idx_cap_; }
@@ -620,7 +635,7 @@ private:
         int dynamic_k_min = 256;
         uint64_t last_use = 0;
     };
-    static constexpr int M1_WHOLE_GRAPH_CACHE_SLOTS = 6;
+    static constexpr int M1_WHOLE_GRAPH_CACHE_SLOTS = 16;
 
     struct MtpDraftGraphEntry {
         cudaGraphExec_t exec = nullptr;
@@ -671,7 +686,45 @@ private:
         int dynamic_k_min = 256;
         uint64_t last_use = 0;
     };
-    static constexpr int VERIFY_GRAPH_CACHE_SLOTS = 8;
+    static constexpr int VERIFY_GRAPH_CACHE_SLOTS = 16;
+
+    struct alignas(256) BatchDecodePacket {
+        int32_t  token_ids[MAX_BATCH_SLOTS];
+        int32_t  gdp_slots[MAX_BATCH_SLOTS];
+        int32_t  write_pos[MAX_BATCH_SLOTS];      // S_base + slot * S_cap + suffix_len[b]
+        int32_t  row_lens[MAX_BATCH_SLOTS];       // P + suffix_len[b] + 1
+        int32_t  prefix_lens[MAX_BATCH_SLOTS];    // P (shared prompt len)
+        int32_t  slot_phys_base[MAX_BATCH_SLOTS]; // S_base + slot * S_cap
+        int32_t  suffix_lens[MAX_BATCH_SLOTS];    // suffix_len[b] + 1
+        int32_t  shared_prefix_pos;               // P - 1 (for StreamIndex prefix scan)
+        uint64_t row_seeds[MAX_BATCH_SLOTS];
+    };
+
+    struct BatchGraphEntry {
+        cudaGraphExec_t exec = nullptr;
+        int regime = -1;
+        int prefix_k = 0;
+        int max_suf_append = 0;
+        int lora_variant = 0;
+        bool lora_active = false;
+        bool mask_reserved = true;
+        uint64_t last_use = 0;
+    };
+    static constexpr int BATCH_GRAPH_CACHE_SLOTS = 4;
+
+    struct EngineStreamIndexState {
+        bool   enabled          = true;
+        size_t scores_buf_bytes = 0;
+    };
+
+    struct EngineBlock3State {
+        bool     exact_union_enabled      = true;  // NEFON_DSA_EXACT_UNION_VERIFY (default 1)
+        bool     dsa_all_sparse_ctx       = false; // mixed-row guard (past_len >= cfg_.dsa_topk)
+        bool     mtp_trunk_seeded_enabled = false; // NEFON_MTP_TRUNK_SEEDED_UNION (default 0)
+        int32_t* d_mtp_seed_idx           = nullptr;
+        int32_t* d_mtp_seed_cnt           = nullptr;
+        int      mtp_seed_cap             = 0;
+    };
 
     struct PrefillChunkGraphEntry {
         cudaGraphExec_t exec = nullptr;
@@ -1031,6 +1084,7 @@ private:
     void destroy_m1_dsa_graphs();
     void destroy_mtp_graphs();
     void destroy_verify_graphs();
+    void destroy_batch_graphs();
     void destroy_prefill_chunk_graphs();
     bool prefill_chunk_graph_segment_ok(int start_b, int end_b, int batch_m, int past_len) const noexcept;
     uint32_t compute_superbatch_lora_mask(int M_wide, int S) const noexcept;
@@ -1051,14 +1105,22 @@ private:
         bool dsa_use_dpos = false, bool dsa_sparse_mode = false,
         bool dsa_use_hist11 = false, int dsa_mqa_splits = 1,
         int next_dsa_qo = -1, bool sb_first_mb = true, bool sb_last_mb = true,
-        int sb_total_m = 0);
+        int sb_total_m = 0,
+        const BatchDecodePacket* d_batch_pkt = nullptr,
+        int batch_prefix_k = 0,
+        int batch_max_suf_append = 0,
+        int batch_max_row_len = 0);
     void run_block_multi(
         int b, int M, int past_len, bool save_spec_hist, bool read_already_done,
         const float* next_r1, const float* next_nw1, float* next_out1,
         const float* next_r2, const float* next_nw2, float* next_out2,
         bool dsa_use_dpos = false, bool dsa_sparse_mode = false,
         bool dsa_use_hist11 = false, int dsa_mqa_splits = 1,
-        int next_dsa_qo = -1);
+        int next_dsa_qo = -1,
+        const BatchDecodePacket* d_batch_pkt = nullptr,
+        int batch_prefix_k = 0,
+        int batch_max_suf_append = 0,
+        int batch_max_row_len = 0);
     void run_block_superbatch(
         int b, int M_wide, int S, int past_len, int next_dsa_qo);
     void forward_prefill_superbatch(
@@ -1228,6 +1290,12 @@ private:
     cublasHandle_t cublas_ = nullptr;
     bool initialized_ = false;
     int max_seq_len_ = 0;
+    int max_batch_slots_ = 1;
+    int slot_suffix_cap_ = 4096;
+    int kv_row_cap_ = 0;
+    BatchDecodePacket* h_batch_pkt_ = nullptr;
+    BatchDecodePacket* d_batch_pkt_ = nullptr;
+    uint8_t batch_slot_phase_[MAX_BATCH_SLOTS] = {};
     int max_chunk_ = 512;
     int moe_super_batch_ = 0;
     int cur_pos_ = 0;
@@ -1669,6 +1737,10 @@ private:
     VerifyGraphEntry verify_graph_cache_[MAX_SPEC_K + 2][VERIFY_GRAPH_CACHE_SLOTS] = {};
     uint64_t verify_graph_clock_ = 0;
     uint64_t verify_graph_launches_ = 0;
+    BatchGraphEntry batch_graph_cache_[MAX_BATCH_SLOTS + 1][BATCH_GRAPH_CACHE_SLOTS] = {};
+    uint64_t batch_graph_clock_ = 0;
+    EngineStreamIndexState stream_idx_state_{};
+    EngineBlock3State block3_state_{};
     PrefillChunkGraphEntry prefill_chunk_graph_cache_[PREFILL_CHUNK_GRAPH_CACHE_SLOTS] = {};
     uint64_t prefill_chunk_graph_clock_ = 0;
     uint64_t prefill_chunk_graph_launches_ = 0;

@@ -177,6 +177,11 @@ inline int compute_dsa_mqa_splits_bucketed(int est_sel, int M, int head_dim, int
     return max_s_for_m;
 }
 
+__device__ __forceinline__ int batch_logical_to_phys(
+    int logical_pos, int prefix_len, int slot_phys_base) noexcept {
+    return (logical_pos < prefix_len) ? logical_pos : (slot_phys_base + (logical_pos - prefix_len));
+}
+
 // ============================================================================
 // 1. Wide Residual (num_residuals=3, max_forget=0.1f)
 // ============================================================================
@@ -744,7 +749,8 @@ void launch_dsa_kv_quant_store_fp8_dpos(
     const int32_t* d_past_len, int max_seq, int D,
     cudaStream_t stream,
     int M = 1,
-    const int32_t* d_early_stop = nullptr);
+    const int32_t* d_early_stop = nullptr,
+    const int32_t* d_write_pos = nullptr);
 
 void launch_dsa_kv_quant_store_k4v2_dpos(
     const float* k_in,
@@ -755,7 +761,8 @@ void launch_dsa_kv_quant_store_k4v2_dpos(
     int M = 1,
     const int32_t* d_early_stop = nullptr,
     bool eden_unbiased = false,
-    uint32_t layer_idx = 0);
+    uint32_t layer_idx = 0,
+    const int32_t* d_write_pos = nullptr);
 
 void launch_dsa_idx_k_quant_store_fp8_dpos(
     const float* ik_in,
@@ -766,7 +773,8 @@ void launch_dsa_idx_k_quant_store_fp8_dpos(
     const int32_t* d_past_len, int max_seq, int idx_d,
     cudaStream_t stream,
     int M = 1,
-    const int32_t* d_early_stop = nullptr);
+    const int32_t* d_early_stop = nullptr,
+    const int32_t* d_write_pos = nullptr);
 
 void launch_dsa_idx_k_quant_store_i4_dpos(
     const float* ik_in,
@@ -777,7 +785,16 @@ void launch_dsa_idx_k_quant_store_i4_dpos(
     const int32_t* d_past_len, int max_seq, int idx_d,
     cudaStream_t stream,
     int M = 1,
-    const int32_t* d_early_stop = nullptr);
+    const int32_t* d_early_stop = nullptr,
+    const int32_t* d_write_pos = nullptr);
+
+void launch_dsa_append_batch_suffix_topk(
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    const int32_t* d_prefix_lens,
+    const int32_t* d_suffix_lens,
+    int B, int topk_cap, int max_suffix_append,
+    cudaStream_t stream);
 
 void launch_dsa_idx_score_topk_dpos(
     const float* iq,
@@ -806,7 +823,11 @@ void launch_dsa_sparse_mqa_fp8_dpos(
     cudaStream_t stream,
     int M = 1,
     const int32_t* d_early_stop = nullptr,
-    const float* d_head_alpha = nullptr);
+    const float* d_head_alpha = nullptr,
+    const int32_t* d_row_lens = nullptr,
+    const int32_t* d_prefix_lens = nullptr,
+    const int32_t* d_slot_phys_base = nullptr,
+    int kv_row_cap = 0);
 
 void launch_dsa_sparse_mqa_k4v2_dpos(
     const float* q_in,
@@ -821,7 +842,11 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     const int32_t* d_early_stop = nullptr,
     const float* d_head_alpha = nullptr,
     bool eden_unbiased = false,
-    uint32_t layer_idx = 0);
+    uint32_t layer_idx = 0,
+    const int32_t* d_row_lens = nullptr,
+    const int32_t* d_prefix_lens = nullptr,
+    const int32_t* d_slot_phys_base = nullptr,
+    int kv_row_cap = 0);
 
 // Ultra-Long Prefill Host-KV Staging (Zero-Extra-VRAM):
 // When total_pos * row_bytes > staging_bytes and all queries are sparse (past_len >= topk_cap),
@@ -1214,7 +1239,21 @@ void launch_nemochonk_gpu_sample_verify(
     int n_drafts,
     GpuSampleRowOut* d_out,     // [M] on device
     cudaStream_t stream,
-    bool mask_reserved_992_995 = false);
+    bool mask_reserved_992_995 = false,
+    const uint64_t* d_row_seeds = nullptr);
+
+struct alignas(16) TopKLogprobRowOut {
+    int32_t target_id;
+    float   target_logprob;
+    int32_t top_ids[20];
+    float   top_logprobs[20];
+};
+void launch_extract_topk_logprobs(
+    const float* d_logits,
+    int M, int V, int top_k,
+    const int32_t* d_target_ids,
+    TopKLogprobRowOut* d_out_rows,
+    cudaStream_t stream);
 
 // Exact single-row softmax top-1 probability reduction (zero 1-MB D2H).
 // Writes top1_prob in [0, 1] into d_out_prob (1 float).

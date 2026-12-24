@@ -3723,15 +3723,17 @@ void dsa_kv_quant_store_fp8_kernel(
     uint8_t* __restrict__ kv_cache_bytes,
     int past_len, int M, int max_seq, int D,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    const int32_t* __restrict__ d_write_pos = nullptr)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
     if (m >= M) {
         return;
     }
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int pos = eff_past + m;
+    const int pos = (d_write_pos != nullptr)
+        ? d_write_pos[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m);
     if (pos < 0 || pos >= max_seq) {
         return;
     }
@@ -3824,15 +3826,17 @@ void dsa_idx_k_quant_store_fp8_kernel(
     uint8_t* __restrict__ idx_k_cache_bytes,
     int past_len, int M, int max_seq, int idx_d,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    const int32_t* __restrict__ d_write_pos = nullptr)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
     if (m >= M) {
         return;
     }
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int pos = eff_past + m;
+    const int pos = (d_write_pos != nullptr)
+        ? d_write_pos[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m);
     if (pos < 0 || pos >= max_seq) {
         return;
     }
@@ -4017,7 +4021,8 @@ void dsa_idx_k_quant_store_i4_d128_kernel(
     uint8_t* __restrict__ idx_k_cache_bytes,
     int past_len, int M, int max_seq,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    const int32_t* __restrict__ d_write_pos = nullptr)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 128;
@@ -4026,8 +4031,9 @@ void dsa_idx_k_quant_store_i4_d128_kernel(
     const int m = static_cast<int>(blockIdx.x) * 8 + warp;
     if (m >= M) return;
 
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int pos = eff_past + m;
+    const int pos = (d_write_pos != nullptr)
+        ? d_write_pos[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m);
     if (pos < 0 || pos >= max_seq) return;
 
     const int d0 = lane * 4;
@@ -4099,6 +4105,34 @@ void dsa_idx_dense_counts_kernel(
     if (m < M) {
         const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
         topk_counts[m] = eff_past + m + 1;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void dsa_append_batch_suffix_topk_kernel(
+    int32_t* __restrict__ d_topk_idx,
+    int32_t* __restrict__ d_topk_counts,
+    const int32_t* __restrict__ d_prefix_lens,
+    const int32_t* __restrict__ d_suffix_lens,
+    int B, int topk_cap, int max_suffix_append)
+{
+    const int b = static_cast<int>(blockIdx.x);
+    if (b >= B) return;
+
+    const int P = max(0, d_prefix_lens[b]);
+    const int S = max(0, d_suffix_lens[b]);
+    const int prev_cnt = (P == 0) ? 0 : max(0, min(d_topk_counts[b], P));
+    const int eff_max_app = max(0, min(max_suffix_append, topk_cap));
+    const int app = min(S, eff_max_app);
+    const int keep = min(prev_cnt, topk_cap - app);
+
+    int32_t* row = d_topk_idx + static_cast<size_t>(b) * static_cast<size_t>(topk_cap);
+    const int base_logical = P + (S - app);
+    for (int j = threadIdx.x; j < app; j += blockDim.x) {
+        row[keep + j] = base_logical + j;
+    }
+    if (threadIdx.x == 0) {
+        d_topk_counts[b] = keep + app;
     }
 }
 
@@ -7781,7 +7815,11 @@ void dsa_sparse_mqa_fp8_d256_kvreuse_kernel(
     int past_len, int M, int n_heads, int topk_cap, float scale, int num_splits,
     const int32_t* __restrict__ d_past_len = nullptr,
     const int32_t* __restrict__ d_early_stop = nullptr,
-    const float* __restrict__ d_head_alpha = nullptr)
+    const float* __restrict__ d_head_alpha = nullptr,
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    const int32_t* __restrict__ d_prefix_lens = nullptr,
+    const int32_t* __restrict__ d_slot_phys_base = nullptr,
+    int kv_row_cap = 0)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
@@ -7830,8 +7868,12 @@ void dsa_sparse_mqa_fp8_d256_kvreuse_kernel(
         q1_4 = qb.x * s1; q1_5 = qb.y * s1; q1_6 = qb.z * s1; q1_7 = qb.w * s1;
     }
 
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = eff_past + m + 1;
+    const int seq_len = (d_row_lens != nullptr)
+        ? d_row_lens[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m + 1);
+    const bool use_remap = (d_slot_phys_base != nullptr && d_prefix_lens != nullptr);
+    const int prefix_len_m = use_remap ? d_prefix_lens[m] : 0;
+    const int slot_base_m  = use_remap ? d_slot_phys_base[m] : 0;
     const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
     const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
     const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
@@ -7848,10 +7890,11 @@ void dsa_sparse_mqa_fp8_d256_kvreuse_kernel(
         const int n_tile = min(8, k_end - kb);
         if (warp < n_tile) {
             const int p = use_sparse ? idx_row[kb + warp] : (kb + warp);
-            const bool ok = (p >= 0 && p < seq_len);
+            const int phys_p = use_remap ? batch_logical_to_phys(p, prefix_len_m, slot_base_m) : p;
+            const bool ok = (p >= 0 && p < seq_len && phys_p >= 0 && (kv_row_cap <= 0 || phys_p < kv_row_cap));
             if (lane == 0) s_valid[warp] = ok ? 1 : 0;
             if (ok) {
-                const uint8_t* row = kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES;
+                const uint8_t* row = kv_cache_bytes + static_cast<size_t>(phys_p) * ROW_BYTES;
                 uint2 k_raw, v_raw;
                 dev_memcpy(&k_raw, row + d0, sizeof(uint2));
                 dev_memcpy(&v_raw, row + 256 + d0, sizeof(uint2));
@@ -7958,7 +8001,11 @@ void dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel(
     float* __restrict__ out_f32,
     int past_len, int M, int n_heads, int topk_cap, float scale,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const float* __restrict__ d_head_alpha = nullptr)
+    const float* __restrict__ d_head_alpha = nullptr,
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    const int32_t* __restrict__ d_prefix_lens = nullptr,
+    const int32_t* __restrict__ d_slot_phys_base = nullptr,
+    int kv_row_cap = 0)
 {
 #if (defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800))
     constexpr int D = 256;
@@ -8028,8 +8075,12 @@ void dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel(
     }
     __syncthreads();
 
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = eff_past + m + 1;
+    const int seq_len = (d_row_lens != nullptr)
+        ? d_row_lens[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m + 1);
+    const bool use_remap = (d_slot_phys_base != nullptr && d_prefix_lens != nullptr);
+    const int prefix_len_m = use_remap ? d_prefix_lens[m] : 0;
+    const int slot_base_m  = use_remap ? d_slot_phys_base[m] : 0;
     const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
     const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
     const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
@@ -8069,7 +8120,10 @@ void dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel(
         int32_t p = -1;
         if (k_idx < n_sel) {
             const int32_t raw_p = use_sparse ? idx_row[k_idx] : k_idx;
-            if (raw_p >= 0 && raw_p < seq_len) p = raw_p;
+            if (raw_p >= 0 && raw_p < seq_len) {
+                const int32_t phys_p = use_remap ? batch_logical_to_phys(raw_p, prefix_len_m, slot_base_m) : raw_p;
+                if (phys_p >= 0 && (kv_row_cap <= 0 || phys_p < kv_row_cap)) p = phys_p;
+            }
         }
         if (hi == 0) s_pos[t_loc] = p;
         const bool k_valid = (p >= 0);
@@ -8126,7 +8180,10 @@ void dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel(
             int32_t p = -1;
             if (k_idx < n_sel) {
                 const int32_t raw_p = use_sparse ? idx_row[k_idx] : k_idx;
-                if (raw_p >= 0 && raw_p < seq_len) p = raw_p;
+                if (raw_p >= 0 && raw_p < seq_len) {
+                    const int32_t phys_p = use_remap ? batch_logical_to_phys(raw_p, prefix_len_m, slot_base_m) : raw_p;
+                    if (phys_p >= 0 && (kv_row_cap <= 0 || phys_p < kv_row_cap)) p = phys_p;
+                }
             }
             s_pos[t_loc] = p;
         }
@@ -8357,6 +8414,7 @@ void dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel(
     (void)q_in; (void)kv_cache_bytes; (void)topk_idx; (void)topk_counts;
     (void)out_f32; (void)past_len; (void)M; (void)n_heads; (void)topk_cap;
     (void)scale; (void)d_past_len; (void)d_head_alpha;
+    (void)d_row_lens; (void)d_prefix_lens; (void)d_slot_phys_base; (void)kv_row_cap;
 #endif
 }
 #else
@@ -8399,7 +8457,11 @@ void dsa_sparse_mqa_k4v2_d256_kvreuse_kernel(
     int past_len, int M, int n_heads, int topk_cap, float scale, int num_splits,
     const int32_t* __restrict__ d_past_len = nullptr,
     const int32_t* __restrict__ d_early_stop = nullptr,
-    const float* __restrict__ d_head_alpha = nullptr)
+    const float* __restrict__ d_head_alpha = nullptr,
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    const int32_t* __restrict__ d_prefix_lens = nullptr,
+    const int32_t* __restrict__ d_slot_phys_base = nullptr,
+    int kv_row_cap = 0)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
@@ -8444,8 +8506,12 @@ void dsa_sparse_mqa_k4v2_d256_kvreuse_kernel(
         q1_4 = qb.x * s1; q1_5 = qb.y * s1; q1_6 = qb.z * s1; q1_7 = qb.w * s1;
     }
 
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = eff_past + m + 1;
+    const int seq_len = (d_row_lens != nullptr)
+        ? d_row_lens[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m + 1);
+    const bool use_remap = (d_slot_phys_base != nullptr && d_prefix_lens != nullptr);
+    const int prefix_len_m = use_remap ? d_prefix_lens[m] : 0;
+    const int slot_base_m  = use_remap ? d_slot_phys_base[m] : 0;
     const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
     const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
     const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
@@ -8462,10 +8528,11 @@ void dsa_sparse_mqa_k4v2_d256_kvreuse_kernel(
         const int n_tile = min(8, k_end - kb);
         if (warp < n_tile) {
             const int p = use_sparse ? idx_row[kb + warp] : (kb + warp);
-            const bool ok = (p >= 0 && p < seq_len);
+            const int phys_p = use_remap ? batch_logical_to_phys(p, prefix_len_m, slot_base_m) : p;
+            const bool ok = (p >= 0 && p < seq_len && phys_p >= 0 && (kv_row_cap <= 0 || phys_p < kv_row_cap));
             if (lane == 0) s_valid[warp] = ok ? 1 : 0;
             if (ok) {
-                const uint8_t* row = kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES;
+                const uint8_t* row = kv_cache_bytes + static_cast<size_t>(phys_p) * ROW_BYTES;
                 uint32_t k_raw;
                 uint16_t v_raw, ks_bits, vs_bits, vz_bits;
                 dev_memcpy(&k_raw, row + (lane << 2), sizeof(uint32_t));
@@ -8739,7 +8806,11 @@ void dsa_sparse_mqa_fp8_general_kernel(
     int past_len, int M, int n_heads, int D, int topk_cap, float scale,
     const int32_t* __restrict__ d_past_len = nullptr,
     const int32_t* __restrict__ d_early_stop = nullptr,
-    const float* __restrict__ d_head_alpha = nullptr)
+    const float* __restrict__ d_head_alpha = nullptr,
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    const int32_t* __restrict__ d_prefix_lens = nullptr,
+    const int32_t* __restrict__ d_slot_phys_base = nullptr,
+    int kv_row_cap = 0)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
@@ -8759,8 +8830,12 @@ void dsa_sparse_mqa_fp8_general_kernel(
     const float* q_ptr = q_in + q_base;
     float* o_ptr = out_f32 + q_base;
 
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = eff_past + m + 1;
+    const int seq_len = (d_row_lens != nullptr)
+        ? d_row_lens[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m + 1);
+    const bool use_remap = (d_slot_phys_base != nullptr && d_prefix_lens != nullptr);
+    const int prefix_len_m = use_remap ? d_prefix_lens[m] : 0;
+    const int slot_base_m  = use_remap ? d_slot_phys_base[m] : 0;
     const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
     const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
     const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
@@ -8774,10 +8849,11 @@ void dsa_sparse_mqa_fp8_general_kernel(
     float local_max = -FLT_MAX;
     for (int k = 0; k < n_sel; ++k) {
         const int p = use_sparse ? idx_row[k] : k;
-        if (p < 0 || p >= seq_len) {
+        const int phys_p = use_remap ? batch_logical_to_phys(p, prefix_len_m, slot_base_m) : p;
+        if (p < 0 || p >= seq_len || phys_p < 0 || (kv_row_cap > 0 && phys_p >= kv_row_cap)) {
             continue;
         }
-        const uint8_t* row = kv_cache_bytes + static_cast<size_t>(p) * row_bytes;
+        const uint8_t* row = kv_cache_bytes + static_cast<size_t>(phys_p) * row_bytes;
         const uint8_t* sc_ptr = row + 2 * static_cast<size_t>(D);
         float dot = 0.0f;
         for (int d = tid; d < D; d += 256) {
@@ -8814,10 +8890,11 @@ void dsa_sparse_mqa_fp8_general_kernel(
 
     for (int k = 0; k < n_sel; ++k) {
         const int p = use_sparse ? idx_row[k] : k;
-        if (p < 0 || p >= seq_len) {
+        const int phys_p = use_remap ? batch_logical_to_phys(p, prefix_len_m, slot_base_m) : p;
+        if (p < 0 || p >= seq_len || phys_p < 0 || (kv_row_cap > 0 && phys_p >= kv_row_cap)) {
             continue;
         }
-        const uint8_t* row = kv_cache_bytes + static_cast<size_t>(p) * row_bytes;
+        const uint8_t* row = kv_cache_bytes + static_cast<size_t>(phys_p) * row_bytes;
         const uint8_t* v_row = row + D;
         const uint8_t* sc_ptr = row + 2 * static_cast<size_t>(D);
 
@@ -8875,7 +8952,8 @@ void dsa_kv_quant_store_k4v2_d256_kernel(
     uint8_t* __restrict__ kv_cache_bytes,
     int past_len, int M, int max_seq,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    const int32_t* __restrict__ d_write_pos = nullptr)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
@@ -8885,8 +8963,9 @@ void dsa_kv_quant_store_k4v2_d256_kernel(
     if (m >= M) {
         return;
     }
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int pos = eff_past + m;
+    const int pos = (d_write_pos != nullptr)
+        ? d_write_pos[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m);
     if (pos < 0 || pos >= max_seq) {
         return;
     }
@@ -9003,15 +9082,17 @@ void dsa_kv_quant_store_k4v2_general_kernel(
     uint8_t* __restrict__ kv_cache_bytes,
     int past_len, int M, int max_seq, int D,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    const int32_t* __restrict__ d_write_pos = nullptr)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
     if (m >= M) {
         return;
     }
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int pos = eff_past + m;
+    const int pos = (d_write_pos != nullptr)
+        ? d_write_pos[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m);
     if (pos < 0 || pos >= max_seq) {
         return;
     }
@@ -9222,7 +9303,11 @@ void dsa_sparse_mqa_k4v2_general_kernel(
     int past_len, int M, int n_heads, int D, int topk_cap, float scale,
     const int32_t* __restrict__ d_past_len = nullptr,
     const int32_t* __restrict__ d_early_stop = nullptr,
-    const float* __restrict__ d_head_alpha = nullptr)
+    const float* __restrict__ d_head_alpha = nullptr,
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    const int32_t* __restrict__ d_prefix_lens = nullptr,
+    const int32_t* __restrict__ d_slot_phys_base = nullptr,
+    int kv_row_cap = 0)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
@@ -9244,8 +9329,12 @@ void dsa_sparse_mqa_k4v2_general_kernel(
     const float* q_ptr = q_in + q_base;
     float* o_ptr = out_f32 + q_base;
 
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = eff_past + m + 1;
+    const int seq_len = (d_row_lens != nullptr)
+        ? d_row_lens[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m + 1);
+    const bool use_remap = (d_slot_phys_base != nullptr && d_prefix_lens != nullptr);
+    const int prefix_len_m = use_remap ? d_prefix_lens[m] : 0;
+    const int slot_base_m  = use_remap ? d_slot_phys_base[m] : 0;
     const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
     const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
     const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
@@ -9257,10 +9346,11 @@ void dsa_sparse_mqa_k4v2_general_kernel(
     float local_max = -FLT_MAX;
     for (int k = 0; k < n_sel; ++k) {
         const int p = use_sparse ? idx_row[k] : k;
-        if (p < 0 || p >= seq_len) {
+        const int phys_p = use_remap ? batch_logical_to_phys(p, prefix_len_m, slot_base_m) : p;
+        if (p < 0 || p >= seq_len || phys_p < 0 || (kv_row_cap > 0 && phys_p >= kv_row_cap)) {
             continue;
         }
-        const uint8_t* row = kv_cache_bytes + static_cast<size_t>(p) * row_bytes;
+        const uint8_t* row = kv_cache_bytes + static_cast<size_t>(phys_p) * row_bytes;
         const uint8_t* ks_ptr = row + k_packed_bytes + v_packed_bytes;
         float dot = 0.0f;
         for (int d = tid; d < D; d += 256) {
@@ -9300,10 +9390,11 @@ void dsa_sparse_mqa_k4v2_general_kernel(
 
     for (int k = 0; k < n_sel; ++k) {
         const int p = use_sparse ? idx_row[k] : k;
-        if (p < 0 || p >= seq_len) {
+        const int phys_p = use_remap ? batch_logical_to_phys(p, prefix_len_m, slot_base_m) : p;
+        if (p < 0 || p >= seq_len || phys_p < 0 || (kv_row_cap > 0 && phys_p >= kv_row_cap)) {
             continue;
         }
-        const uint8_t* row = kv_cache_bytes + static_cast<size_t>(p) * row_bytes;
+        const uint8_t* row = kv_cache_bytes + static_cast<size_t>(phys_p) * row_bytes;
         const uint8_t* v_row = row + k_packed_bytes;
         const uint8_t* ks_ptr = v_row + v_packed_bytes;
         const uint8_t* vs_ptr = ks_ptr + static_cast<size_t>(n_groups) * sizeof(uint16_t);
@@ -9581,7 +9672,8 @@ void dsa_kv_quant_store_k4v2_eden_d256_kernel(
     uint8_t* __restrict__ kv_cache_bytes,
     int past_len, int M, int max_seq, uint32_t layer_idx,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    const int32_t* __restrict__ d_write_pos = nullptr)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
@@ -9591,8 +9683,9 @@ void dsa_kv_quant_store_k4v2_eden_d256_kernel(
     if (m >= M) {
         return;
     }
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int pos = eff_past + m;
+    const int pos = (d_write_pos != nullptr)
+        ? d_write_pos[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m);
     if (pos < 0 || pos >= max_seq) {
         return;
     }
@@ -9663,7 +9756,11 @@ void dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel(
     uint32_t layer_idx,
     const int32_t* __restrict__ d_past_len = nullptr,
     const int32_t* __restrict__ d_early_stop = nullptr,
-    const float* __restrict__ d_head_alpha = nullptr)
+    const float* __restrict__ d_head_alpha = nullptr,
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    const int32_t* __restrict__ d_prefix_lens = nullptr,
+    const int32_t* __restrict__ d_slot_phys_base = nullptr,
+    int kv_row_cap = 0)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
@@ -9714,8 +9811,12 @@ void dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel(
         wht256_warp_inplace(q1, lane);
     }
 
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = eff_past + m + 1;
+    const int seq_len = (d_row_lens != nullptr)
+        ? d_row_lens[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m + 1);
+    const bool use_remap = (d_slot_phys_base != nullptr && d_prefix_lens != nullptr);
+    const int prefix_len_m = use_remap ? d_prefix_lens[m] : 0;
+    const int slot_base_m  = use_remap ? d_slot_phys_base[m] : 0;
     const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
     const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
     const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
@@ -9732,10 +9833,11 @@ void dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel(
         const int n_tile = min(8, k_end - kb);
         if (warp < n_tile) {
             const int p = use_sparse ? idx_row[kb + warp] : (kb + warp);
-            const bool ok = (p >= 0 && p < seq_len);
+            const int phys_p = use_remap ? batch_logical_to_phys(p, prefix_len_m, slot_base_m) : p;
+            const bool ok = (p >= 0 && p < seq_len && phys_p >= 0 && (kv_row_cap <= 0 || phys_p < kv_row_cap));
             if (lane == 0) s_valid[warp] = ok ? 1 : 0;
             if (ok) {
-                const uint8_t* row = kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES;
+                const uint8_t* row = kv_cache_bytes + static_cast<size_t>(phys_p) * ROW_BYTES;
                 uint32_t k_raw;
                 uint16_t v_raw, ks_bits, vs_bits;
                 dev_memcpy(&k_raw, row + (lane << 2), sizeof(uint32_t));
@@ -9857,7 +9959,11 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
     uint32_t layer_idx,
     const int32_t* __restrict__ d_past_len = nullptr,
     const int32_t* __restrict__ d_early_stop = nullptr,
-    const float* __restrict__ d_head_alpha = nullptr)
+    const float* __restrict__ d_head_alpha = nullptr,
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    const int32_t* __restrict__ d_prefix_lens = nullptr,
+    const int32_t* __restrict__ d_slot_phys_base = nullptr,
+    int kv_row_cap = 0)
 {
 #if (defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800))
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
@@ -9941,8 +10047,12 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
     }
     __syncthreads();
 
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = eff_past + m + 1;
+    const int seq_len = (d_row_lens != nullptr)
+        ? d_row_lens[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m + 1);
+    const bool use_remap = (d_slot_phys_base != nullptr && d_prefix_lens != nullptr);
+    const int prefix_len_m = use_remap ? d_prefix_lens[m] : 0;
+    const int slot_base_m  = use_remap ? d_slot_phys_base[m] : 0;
     const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
     const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
     const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
@@ -9982,7 +10092,10 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
         int32_t p = -1;
         if (k_idx < n_sel) {
             const int32_t raw_p = use_sparse ? idx_row[k_idx] : k_idx;
-            if (raw_p >= 0 && raw_p < seq_len) p = raw_p;
+            if (raw_p >= 0 && raw_p < seq_len) {
+                const int32_t phys_p = use_remap ? batch_logical_to_phys(raw_p, prefix_len_m, slot_base_m) : raw_p;
+                if (phys_p >= 0 && (kv_row_cap <= 0 || phys_p < kv_row_cap)) p = phys_p;
+            }
         }
         const bool k_valid = (p >= 0);
         const uint8_t* k_row = k_valid ? (kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES) : nullptr;
@@ -10035,9 +10148,12 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
             if (k_idx < n_sel) {
                 const int32_t raw_p = use_sparse ? idx_row[k_idx] : k_idx;
                 if (raw_p >= 0 && raw_p < seq_len) {
-                    p = raw_p;
-                    dev_memcpy(&vs_bits, kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES + 208, sizeof(uint16_t));
-                    if ((vs_bits & 0x7C00u) == 0x7C00u) vs_bits = 0u;
+                    const int32_t phys_p = use_remap ? batch_logical_to_phys(raw_p, prefix_len_m, slot_base_m) : raw_p;
+                    if (phys_p >= 0 && (kv_row_cap <= 0 || phys_p < kv_row_cap)) {
+                        p = phys_p;
+                        dev_memcpy(&vs_bits, kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES + 208, sizeof(uint16_t));
+                        if ((vs_bits & 0x7C00u) == 0x7C00u) vs_bits = 0u;
+                    }
                 }
             }
             s_pos[t_loc] = p;
@@ -10277,6 +10393,7 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
     (void)q_in; (void)kv_cache_bytes; (void)topk_idx; (void)topk_counts;
     (void)out_f32; (void)past_len; (void)M; (void)n_heads; (void)topk_cap;
     (void)scale; (void)layer_idx; (void)d_past_len; (void)d_early_stop; (void)d_head_alpha;
+    (void)d_row_lens; (void)d_prefix_lens; (void)d_slot_phys_base; (void)kv_row_cap;
 #endif
 }
 #endif // NEFON_HAS_DSA_MQA_FA2
@@ -14249,11 +14366,12 @@ void launch_dsa_kv_quant_store_fp8_dpos(
     const int32_t* d_past_len, int max_seq, int D,
     cudaStream_t stream,
     int M,
-    const int32_t* d_early_stop)
+    const int32_t* d_early_stop,
+    const int32_t* d_write_pos)
 {
     if (M <= 0 || D <= 0) return;
     dsa_kv_quant_store_fp8_kernel<<<M, 256, 0, stream>>>(
-        k_in, v_in, kv_cache_bytes, 0, M, max_seq, D, d_past_len, d_early_stop);
+        k_in, v_in, kv_cache_bytes, 0, M, max_seq, D, d_past_len, d_early_stop, d_write_pos);
 }
 
 void launch_dsa_kv_quant_store_k4v2_dpos(
@@ -14265,20 +14383,21 @@ void launch_dsa_kv_quant_store_k4v2_dpos(
     int M,
     const int32_t* d_early_stop,
     bool eden_unbiased,
-    uint32_t layer_idx)
+    uint32_t layer_idx,
+    const int32_t* d_write_pos)
 {
     if (M <= 0 || D <= 0) return;
     if (D == 256) {
         if (eden_unbiased) {
             dsa_kv_quant_store_k4v2_eden_d256_kernel<<<M, 32, 0, stream>>>(
-                k_in, v_in, kv_cache_bytes, 0, M, max_seq, layer_idx, d_past_len, d_early_stop);
+                k_in, v_in, kv_cache_bytes, 0, M, max_seq, layer_idx, d_past_len, d_early_stop, d_write_pos);
         } else {
             dsa_kv_quant_store_k4v2_d256_kernel<<<M, 32, 0, stream>>>(
-                k_in, v_in, kv_cache_bytes, 0, M, max_seq, d_past_len, d_early_stop);
+                k_in, v_in, kv_cache_bytes, 0, M, max_seq, d_past_len, d_early_stop, d_write_pos);
         }
     } else {
         dsa_kv_quant_store_k4v2_general_kernel<<<M, 256, 0, stream>>>(
-            k_in, v_in, kv_cache_bytes, 0, M, max_seq, D, d_past_len, d_early_stop);
+            k_in, v_in, kv_cache_bytes, 0, M, max_seq, D, d_past_len, d_early_stop, d_write_pos);
     }
 }
 
@@ -14291,11 +14410,12 @@ void launch_dsa_idx_k_quant_store_fp8_dpos(
     const int32_t* d_past_len, int max_seq, int idx_d,
     cudaStream_t stream,
     int M,
-    const int32_t* d_early_stop)
+    const int32_t* d_early_stop,
+    const int32_t* d_write_pos)
 {
     if (M <= 0 || idx_d <= 0) return;
     dsa_idx_k_quant_store_fp8_kernel<<<M, 256, 0, stream>>>(
-        ik_in, k_norm_w, k_norm_b, norm_eps, idx_k_cache_bytes, 0, M, max_seq, idx_d, d_past_len, d_early_stop);
+        ik_in, k_norm_w, k_norm_b, norm_eps, idx_k_cache_bytes, 0, M, max_seq, idx_d, d_past_len, d_early_stop, d_write_pos);
 }
 
 void launch_dsa_idx_k_quant_store_i4_dpos(
@@ -14307,12 +14427,28 @@ void launch_dsa_idx_k_quant_store_i4_dpos(
     const int32_t* d_past_len, int max_seq, int idx_d,
     cudaStream_t stream,
     int M,
-    const int32_t* d_early_stop)
+    const int32_t* d_early_stop,
+    const int32_t* d_write_pos)
 {
     if (M <= 0 || idx_d != 128) return;
     const unsigned int blocks = static_cast<unsigned int>((M + 7) / 8);
     dsa_idx_k_quant_store_i4_d128_kernel<<<blocks, 256, 0, stream>>>(
-        ik_in, k_norm_w, k_norm_b, norm_eps, idx_k_cache_bytes, 0, M, max_seq, d_past_len, d_early_stop);
+        ik_in, k_norm_w, k_norm_b, norm_eps, idx_k_cache_bytes, 0, M, max_seq, d_past_len, d_early_stop, d_write_pos);
+}
+
+void launch_dsa_append_batch_suffix_topk(
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    const int32_t* d_prefix_lens,
+    const int32_t* d_suffix_lens,
+    int B, int topk_cap, int max_suffix_append,
+    cudaStream_t stream)
+{
+    if (!d_topk_idx || !d_topk_counts || !d_prefix_lens || !d_suffix_lens || B <= 0 || topk_cap <= 0) {
+        return;
+    }
+    dsa_append_batch_suffix_topk_kernel<<<B, 256, 0, stream>>>(
+        d_topk_idx, d_topk_counts, d_prefix_lens, d_suffix_lens, B, topk_cap, max_suffix_append);
 }
 
 void launch_dsa_idx_score_topk_dpos(
@@ -16127,7 +16263,11 @@ void launch_dsa_sparse_mqa_fp8_dpos(
     cudaStream_t stream,
     int M,
     const int32_t* d_early_stop,
-    const float* d_head_alpha)
+    const float* d_head_alpha,
+    const int32_t* d_row_lens,
+    const int32_t* d_prefix_lens,
+    const int32_t* d_slot_phys_base,
+    int kv_row_cap)
 {
     if (M <= 0 || n_heads <= 0 || D <= 0) return;
     if (D == 256) {
@@ -16141,7 +16281,8 @@ void launch_dsa_sparse_mqa_fp8_dpos(
             dsa_sparse_mqa_fp8_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
                 q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                 fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
-                0, M, n_heads, topk_cap, scale, want_s, d_past_len, d_early_stop, d_head_alpha);
+                0, M, n_heads, topk_cap, scale, want_s, d_past_len, d_early_stop, d_head_alpha,
+                d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
             dsa_mqa_split_reduce_d256_kernel<<<dim3(M, n_heads), 256, 0, stream>>>(
                 fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
                 M, n_heads, want_s, d_early_stop);
@@ -16149,13 +16290,15 @@ void launch_dsa_sparse_mqa_fp8_dpos(
             dsa_sparse_mqa_fp8_d256_kvreuse_kernel<false><<<dim3(M, q_groups, 1), 256, 0, stream>>>(
                 q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                 nullptr, nullptr, nullptr,
-                0, M, n_heads, topk_cap, scale, 1, d_past_len, d_early_stop, d_head_alpha);
+                0, M, n_heads, topk_cap, scale, 1, d_past_len, d_early_stop, d_head_alpha,
+                d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
         }
     } else {
         const dim3 grid(M, n_heads);
         dsa_sparse_mqa_fp8_general_kernel<<<grid, 256, 0, stream>>>(
             q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-            0, M, n_heads, D, topk_cap, scale, d_past_len, d_early_stop, d_head_alpha);
+            0, M, n_heads, D, topk_cap, scale, d_past_len, d_early_stop, d_head_alpha,
+            d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
     }
 }
 
@@ -16172,7 +16315,11 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     const int32_t* d_early_stop,
     const float* d_head_alpha,
     bool eden_unbiased,
-    uint32_t layer_idx)
+    uint32_t layer_idx,
+    const int32_t* d_row_lens,
+    const int32_t* d_prefix_lens,
+    const int32_t* d_slot_phys_base,
+    int kv_row_cap)
 {
     if (M <= 0 || n_heads <= 0 || D <= 0) return;
     if (D == 256) {
@@ -16187,7 +16334,8 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
                 dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
                     q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                     fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
-                    0, M, n_heads, topk_cap, scale, want_s, layer_idx, d_past_len, d_early_stop, d_head_alpha);
+                    0, M, n_heads, topk_cap, scale, want_s, layer_idx, d_past_len, d_early_stop, d_head_alpha,
+                    d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
                 dsa_mqa_split_reduce_d256_kernel<<<dim3(M, n_heads), 256, 0, stream>>>(
                     fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
                     M, n_heads, want_s, d_early_stop);
@@ -16200,14 +16348,16 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
                 if (use_mqa_wmma && M >= 16 && nefon_gpu_supports_tensor_f16()) {
                     dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel<<<dim3(M, q_groups), 256, 0, stream>>>(
                         q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                        0, M, n_heads, topk_cap, scale, layer_idx, d_past_len, d_early_stop, d_head_alpha);
+                        0, M, n_heads, topk_cap, scale, layer_idx, d_past_len, d_early_stop, d_head_alpha,
+                        d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
                 } else
 #endif
                 {
                     dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<false><<<dim3(M, q_groups, 1), 256, 0, stream>>>(
                         q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                         nullptr, nullptr, nullptr,
-                        0, M, n_heads, topk_cap, scale, 1, layer_idx, d_past_len, d_early_stop, d_head_alpha);
+                        0, M, n_heads, topk_cap, scale, 1, layer_idx, d_past_len, d_early_stop, d_head_alpha,
+                        d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
                 }
             }
             return;
@@ -16216,7 +16366,8 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
             dsa_sparse_mqa_k4v2_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
                 q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                 fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
-                0, M, n_heads, topk_cap, scale, want_s, d_past_len, d_early_stop, d_head_alpha);
+                0, M, n_heads, topk_cap, scale, want_s, d_past_len, d_early_stop, d_head_alpha,
+                d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
             dsa_mqa_split_reduce_d256_kernel<<<dim3(M, n_heads), 256, 0, stream>>>(
                 fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
                 M, n_heads, want_s, d_early_stop);
@@ -16229,21 +16380,24 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
             if (use_mqa_wmma && M >= 16 && nefon_gpu_supports_tensor_f16()) {
                 dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel<<<dim3(M, q_groups), 256, 0, stream>>>(
                     q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                    0, M, n_heads, topk_cap, scale, d_past_len, d_head_alpha);
+                    0, M, n_heads, topk_cap, scale, d_past_len, d_head_alpha,
+                    d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
             } else
 #endif
             {
                 dsa_sparse_mqa_k4v2_d256_kvreuse_kernel<false><<<dim3(M, q_groups, 1), 256, 0, stream>>>(
                     q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                     nullptr, nullptr, nullptr,
-                    0, M, n_heads, topk_cap, scale, 1, d_past_len, d_early_stop, d_head_alpha);
+                    0, M, n_heads, topk_cap, scale, 1, d_past_len, d_early_stop, d_head_alpha,
+                    d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
             }
         }
     } else {
         const dim3 grid(M, n_heads);
         dsa_sparse_mqa_k4v2_general_kernel<<<grid, 256, 0, stream>>>(
             q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-            0, M, n_heads, D, topk_cap, scale, d_past_len, d_early_stop, d_head_alpha);
+            0, M, n_heads, D, topk_cap, scale, d_past_len, d_early_stop, d_head_alpha,
+            d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
     }
 }
 
@@ -16934,11 +17088,13 @@ void sampler_gumbel_stage1_kernel(
     int32_t* __restrict__ blk_t_all,
     float* __restrict__ blk_g_ex,
     int32_t* __restrict__ blk_t_ex,
-    bool mask_reserved_992_995)
+    bool mask_reserved_992_995,
+    const uint64_t* __restrict__ d_row_seeds = nullptr)
 {
     const int m = blockIdx.y;
     const int b = blockIdx.x;
     if (m >= M) return;
+    const uint64_t row_seed = (d_row_seeds != nullptr) ? d_row_seeds[m] : rng_seed;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -16969,7 +17125,7 @@ void sampler_gumbel_stage1_kernel(
             if (v == draft_m) {
                 meta[m].draft_exp = e;
             }
-            const float g = scaled + sampler_hash_gumbel(rng_seed, m, static_cast<uint32_t>(v));
+            const float g = scaled + sampler_hash_gumbel(row_seed, m, static_cast<uint32_t>(v));
             if (g > ga || (g == ga && (ta < 0 || v < ta))) {
                 ga = g;
                 ta = v;
@@ -17041,10 +17197,12 @@ void sampler_gumbel_finalize_kernel(
     int n_drafts,
     int M, int num_blks,
     uint64_t rng_seed,
-    GpuSampleRowOut* __restrict__ out)
+    GpuSampleRowOut* __restrict__ out,
+    const uint64_t* __restrict__ d_row_seeds = nullptr)
 {
     const int m = blockIdx.x;
     if (m >= M || threadIdx.x != 0) return;
+    const uint64_t row_seed = (d_row_seeds != nullptr) ? d_row_seeds[m] : rng_seed;
 
     const int base = m * num_blks;
     float z_surv = 0.0f;
@@ -17068,7 +17226,7 @@ void sampler_gumbel_finalize_kernel(
     const int32_t draft_m = (draft_ids != nullptr && m < n_drafts) ? draft_ids[m] : -1;
     if (draft_m >= 0) {
         const float p_draft = (z_surv > 0.0f) ? (rm.draft_exp / z_surv) : 0.0f;
-        const float u_acc = sampler_hash_u01(rng_seed, m, 0xFFFFFFFEu);
+        const float u_acc = sampler_hash_u01(row_seed, m, 0xFFFFFFFEu);
         if (u_acc < p_draft || fte < 0) {
             out[m].token = draft_m;
             out[m].accepted = 1;
@@ -17155,7 +17313,8 @@ void launch_nemochonk_gpu_sample_verify(
     int n_drafts,
     GpuSampleRowOut* d_out,
     cudaStream_t stream,
-    bool mask_reserved_992_995)
+    bool mask_reserved_992_995,
+    const uint64_t* d_row_seeds)
 {
     if (M <= 0 || V <= 0 || d_logits == nullptr || d_out == nullptr) return;
     if (M > SAMPLER_MAX_M) {
@@ -17215,10 +17374,214 @@ void launch_nemochonk_gpu_sample_verify(
 
     sampler_gumbel_stage1_kernel<<<dim3(num_b, M), 256, 0, stream>>>(
         d_logits, sc->meta, d_draft_ids, n_drafts, M, V, inv_t, rng_seed,
-        sc->blk_sum, sc->blk_g_all, sc->blk_t_all, sc->blk_g_ex, sc->blk_t_ex, mask_reserved_992_995);
+        sc->blk_sum, sc->blk_g_all, sc->blk_t_all, sc->blk_g_ex, sc->blk_t_ex, mask_reserved_992_995,
+        d_row_seeds);
     sampler_gumbel_finalize_kernel<<<M, 1, 0, stream>>>(
         sc->meta, sc->blk_sum, sc->blk_g_all, sc->blk_t_all, sc->blk_g_ex, sc->blk_t_ex,
-        d_draft_ids, n_drafts, M, num_b, rng_seed, d_out);
+        d_draft_ids, n_drafts, M, num_b, rng_seed, d_out, d_row_seeds);
+}
+
+namespace {
+
+__global__ __launch_bounds__(256)
+void extract_topk_logprobs_kernel(
+    const float* __restrict__ d_logits,
+    int M, int V, int k,
+    const int32_t* __restrict__ d_target_ids,
+    TopKLogprobRowOut* __restrict__ d_out_rows)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* row = d_logits + static_cast<size_t>(m) * static_cast<size_t>(V);
+
+    constexpr int kMaxTopK = 20;
+    constexpr int32_t kIdSentinel = 0x7FFFFFFF;
+
+    __shared__ float   s_wval[8][kMaxTopK];
+    __shared__ int32_t s_wid[8][kMaxTopK];
+    __shared__ float   s_m[8];
+    __shared__ float   s_s[8];
+    __shared__ int     s_cur[8];
+
+    if (k > 0 && lane == 0) {
+        for (int i = 0; i < k; ++i) {
+            s_wval[warp][i] = -INFINITY;
+            s_wid[warp][i]  = kIdSentinel;
+        }
+    }
+    if (tid < 8) {
+        s_cur[tid] = 0;
+    }
+
+    float m_run = -INFINITY;
+    float s_run = 0.0f;
+    float w_th_val = -INFINITY;
+    int32_t w_th_id = kIdSentinel;
+
+    // Coalesced single pass over V: exact FP32 online (max, sumexp) + per-warp sorted top-k.
+    for (int base = warp * 32; base < V; base += 256) {
+        const int v = base + lane;
+        const bool in_bounds = (v < V);
+        const float raw_lv = in_bounds ? row[v] : -INFINITY;
+        const bool valid_lv = in_bounds && !isnan(raw_lv);
+
+        if (valid_lv && raw_lv > -INFINITY) {
+            if (isfinite(raw_lv)) {
+                if (raw_lv > m_run) {
+                    s_run = (m_run > -INFINITY) ? (s_run * expf(m_run - raw_lv) + 1.0f) : 1.0f;
+                    m_run = raw_lv;
+                } else if (isfinite(m_run)) {
+                    s_run += expf(raw_lv - m_run);
+                }
+            } else {
+                m_run = INFINITY;
+                s_run = INFINITY;
+            }
+        }
+
+        if (k > 0) {
+            const bool cand = valid_lv &&
+                (raw_lv > w_th_val || (raw_lv == w_th_val && v < w_th_id));
+            uint32_t mask = __ballot_sync(0xFFFFFFFFu, cand);
+            if (mask != 0u) {
+                while (mask != 0u) {
+                    const int src_lane = 31 - __clz(mask);
+                    mask &= ~(1u << src_lane);
+                    const float cv = __shfl_sync(0xFFFFFFFFu, raw_lv, src_lane);
+                    const int32_t ci = __shfl_sync(0xFFFFFFFFu, v, src_lane);
+                    if (lane == 0) {
+                        if (cv > s_wval[warp][k - 1] ||
+                            (cv == s_wval[warp][k - 1] && ci < s_wid[warp][k - 1])) {
+                            int pos = k - 1;
+                            while (pos > 0 &&
+                                   (cv > s_wval[warp][pos - 1] ||
+                                    (cv == s_wval[warp][pos - 1] && ci < s_wid[warp][pos - 1]))) {
+                                s_wval[warp][pos] = s_wval[warp][pos - 1];
+                                s_wid[warp][pos]  = s_wid[warp][pos - 1];
+                                --pos;
+                            }
+                            s_wval[warp][pos] = cv;
+                            s_wid[warp][pos]  = ci;
+                        }
+                    }
+                }
+                w_th_val = __shfl_sync(0xFFFFFFFFu, s_wval[warp][k - 1], 0);
+                w_th_id  = __shfl_sync(0xFFFFFFFFu, s_wid[warp][k - 1], 0);
+            }
+        }
+    }
+
+    // Exact FP32 online (m, s) warp reduction
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float om = __shfl_xor_sync(0xFFFFFFFFu, m_run, off);
+        const float os = __shfl_xor_sync(0xFFFFFFFFu, s_run, off);
+        const float nm = fmaxf(m_run, om);
+        if (nm > -INFINITY) {
+            if (isfinite(nm)) {
+                const float a = (m_run > -INFINITY) ? (s_run * expf(m_run - nm)) : 0.0f;
+                const float c = (om > -INFINITY) ? (os * expf(om - nm)) : 0.0f;
+                s_run = a + c;
+            } else {
+                s_run = ((m_run == nm) ? s_run : 0.0f) + ((om == nm) ? os : 0.0f);
+            }
+            m_run = nm;
+        }
+    }
+    if (lane == 0) {
+        s_m[warp] = m_run;
+        s_s[warp] = s_run;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float fm = s_m[0];
+        float fs = s_s[0];
+        for (int w = 1; w < 8; ++w) {
+            const float om = s_m[w];
+            const float os = s_s[w];
+            const float nm = fmaxf(fm, om);
+            if (nm > -INFINITY) {
+                if (isfinite(nm)) {
+                    const float a = (fm > -INFINITY) ? (fs * expf(fm - nm)) : 0.0f;
+                    const float c = (om > -INFINITY) ? (os * expf(om - nm)) : 0.0f;
+                    fs = a + c;
+                } else {
+                    fs = ((fm == nm) ? fs : 0.0f) + ((om == nm) ? os : 0.0f);
+                }
+                fm = nm;
+            }
+        }
+        const float lse = (isfinite(fm) && fs > 0.0f) ? (fm + logf(fs)) : fm;
+
+        TopKLogprobRowOut& out = d_out_rows[m];
+        if (d_target_ids != nullptr) {
+            const int32_t tgt = d_target_ids[m];
+            out.target_id = tgt;
+            if (tgt >= 0 && tgt < V) {
+                const float tv = row[tgt];
+                out.target_logprob = (tv == -INFINITY) ? -INFINITY : (tv - lse);
+            } else {
+                out.target_logprob = -INFINITY;
+            }
+        } else {
+            out.target_id = -1;
+            out.target_logprob = -INFINITY;
+        }
+
+        for (int i = 0; i < kMaxTopK; ++i) {
+            if (i < k) {
+                int best_w = -1;
+                float best_v = -INFINITY;
+                int32_t best_id = kIdSentinel;
+                for (int w = 0; w < 8; ++w) {
+                    const int c = s_cur[w];
+                    if (c < k) {
+                        const float cv = s_wval[w][c];
+                        const int32_t ci = s_wid[w][c];
+                        if (ci != kIdSentinel &&
+                            (best_w < 0 || cv > best_v || (cv == best_v && ci < best_id))) {
+                            best_w = w;
+                            best_v = cv;
+                            best_id = ci;
+                        }
+                    }
+                }
+                if (best_w >= 0) {
+                    out.top_ids[i] = best_id;
+                    out.top_logprobs[i] = (best_v == -INFINITY) ? -INFINITY : (best_v - lse);
+                    ++s_cur[best_w];
+                } else {
+                    out.top_ids[i] = -1;
+                    out.top_logprobs[i] = -INFINITY;
+                }
+            } else {
+                out.top_ids[i] = -1;
+                out.top_logprobs[i] = -INFINITY;
+            }
+        }
+    }
+}
+
+} // namespace
+
+void launch_extract_topk_logprobs(
+    const float* d_logits,
+    int M, int V, int top_k,
+    const int32_t* d_target_ids,
+    TopKLogprobRowOut* d_out_rows,
+    cudaStream_t stream)
+{
+    if (!d_logits || !d_out_rows || M <= 0 || V <= 0) {
+        return;
+    }
+    const int k = std::max(0, std::min(20, std::min(top_k, V)));
+    extract_topk_logprobs_kernel<<<M, 256, 0, stream>>>(
+        d_logits, M, V, k, d_target_ids, d_out_rows);
 }
 
 namespace {

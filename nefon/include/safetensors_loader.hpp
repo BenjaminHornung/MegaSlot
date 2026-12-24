@@ -29,7 +29,11 @@ public:
     SafetensorsLoader& operator=(const SafetensorsLoader&) = delete;
 
     // Index all model-*.safetensors and optional ngram_embedding.safetensors in `model_dir`.
-    void open_directory(const std::string& model_dir);
+    // When `prefetch_shards` is false, maps headers/tensors without issuing all-shard
+    // MADV_SEQUENTIAL/MADV_WILLNEED or starting the background prefetch thread.
+    void open_directory(const std::string& model_dir, bool prefetch_shards = true);
+    // Trigger shard readahead hints (MADV_WILLNEED + optional async prefetch thread) on demand.
+    void prefetch_all_shards();
     void close();
 
     bool has_tensor(const std::string& name) const;
@@ -69,11 +73,12 @@ private:
 #endif
     };
 
-    void add_file(const std::string& path);
+    void add_file(const std::string& path, bool advise_seq = true);
     void init_stage();
 
     std::vector<MappedFile> files_;
     std::unordered_map<std::string, TensorInfo> tensors_;
+    bool shards_prefetched_ = false;
     void* h_stage_[2] = {nullptr, nullptr};
     cudaEvent_t stage_ev_[2] = {nullptr, nullptr};
     mutable bool stage_ev_armed_[2] = {false, false};

@@ -541,24 +541,31 @@ lm_head_tiered_654_1dispatch_kernel(
 }
 
 // ============================================================================
-// Kernel 3B: lm_head_tiered_654_batched_kernel (M = 1..17, 1 weight read!)
+// Kernel 3B: lm_head_tiered_654_batched_kernel<BM> (M = 1..17, 1 weight read!)
 //   Grid:  (1152, 1, 1)  -> 1,152 WGs x 128 rows = 147,456 vocab
 //   Block: (128, 1, 1)   -> 4 Wave32s/WG, 32 rows/wave
 //
 //   Per-ring tiled LDS:
-//     h_lds[17][256]                 = 8,704 B
+//     h_lds[BM][256]                 <= 8,704 B
 //     ring_lds[4 * (48 + 1)]         =   784 B
-//     Total LDS                      = 9,488 B (fits easily in 64 KiB!)
+//     Total LDS                      <= 9,488 B (fits easily in 64 KiB!)
 //
 //   All M in [1..17] rows share ONE DLC=1 read of the 271.125 MiB 6/5/4 lm_head!
-//   Compile-time unrolled acc[17] avoids scratch spills on AMDGPU.
+//   Compile-time unrolled acc[BM] avoids scratch spills on AMDGPU.
+//
+//   M654 dynamic batch cap (W19-5): BM is the compile-time accumulator cap chosen by
+//   the launcher from the runtime M (M <= 4 -> BM=4, M <= 8 -> BM=8, else BM=17).
+//   BM=17 is the original kernel verbatim (bit-exact ISA); smaller BM drop the dead
+//   accumulator iterations (10-13 fewer live VGPRs per row) while every row m < uM runs
+//   the identical FMA chain in the identical order => bit-exact logits for all BM.
 // ============================================================================
+template <int BM>
 __device__ __forceinline__ void lm_head_654_batched_accum_ring(
     const uint32_t s[8],
-    const uint16_t h_lds[kLmHeadMaxBatchM][kLmHeadWeightsPerRing],
+    const uint16_t h_lds[BM][kLmHeadWeightsPerRing],
     uint32_t col8,
     uint32_t uM,
-    float acc[kLmHeadMaxBatchM]) noexcept
+    float acc[BM]) noexcept
 {
     float w[8];
     #pragma unroll
@@ -566,7 +573,7 @@ __device__ __forceinline__ void lm_head_654_batched_accum_ring(
         w[k] = decode_mul1_f32(s[k]);
     }
     #pragma unroll
-    for (uint32_t m = 0u; m < kLmHeadMaxBatchM; ++m) {
+    for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
         if (m < uM) {
             const uint16_t* hr = &h_lds[m][col8];
             #pragma unroll
@@ -577,6 +584,7 @@ __device__ __forceinline__ void lm_head_654_batched_accum_ring(
     }
 }
 
+template <int BM>
 __global__ void __launch_bounds__(128)
 lm_head_tiered_654_batched_kernel(
     const uint16_t* __restrict__ h_in_f16, // [M, h_stride_elems] hidden states (FP16 bits)
@@ -592,6 +600,9 @@ lm_head_tiered_654_batched_kernel(
     uint32_t h_stride_elems,
     uint32_t logits_stride_elems)
 {
+    static_assert(BM > 0 && BM <= static_cast<int>(kLmHeadMaxBatchM),
+                  "lm_head_tiered_654_batched_kernel: BM must be in [1, kLmHeadMaxBatchM]");
+
     const uint32_t tid = threadIdx.x;
     const uint32_t wg_id = blockIdx.x;
     const uint32_t wave = tid >> 5;
@@ -600,9 +611,9 @@ lm_head_tiered_654_batched_kernel(
     const size_t h_stride = static_cast<size_t>(h_stride_elems);
     const size_t l_stride = static_cast<size_t>(logits_stride_elems);
 
-    __shared__ uint16_t h_lds[kLmHeadMaxBatchM][kLmHeadWeightsPerRing];       // 8,704 B
+    __shared__ uint16_t h_lds[BM][kLmHeadWeightsPerRing];       // <= 8,704 B (BM=17)
     __shared__ uint32_t ring_lds[kLmHeadWavesPerWg * (kTier6WordsPerRing + 1u)]; // 784 B
-    // Total LDS = 9,488 B
+    // Total LDS = 9,488 B (BM=17)
 
     uint32_t* my_ring = ring_lds + wave * (kTier6WordsPerRing + 1u);
     const uint32_t row_base = wg_id * kLmHeadRowsPerWg + wave * kLmHeadRowsPerWave;
@@ -617,7 +628,7 @@ lm_head_tiered_654_batched_kernel(
         __syncthreads();
     };
 
-    auto store_row = [&](uint32_t srow, const float acc[kLmHeadMaxBatchM]) {
+    auto store_row = [&](uint32_t srow, const float acc[BM]) {
         uint32_t orig_id = 0u;
         float sc = 0.0f;
         if (lane == 0u) {
@@ -625,7 +636,7 @@ lm_head_tiered_654_batched_kernel(
             sc = nt_load_f32(row_sc + srow);
         }
         #pragma unroll
-        for (uint32_t m = 0u; m < kLmHeadMaxBatchM; ++m) {
+        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
             if (m < uM) {
                 const float s_m = wave32_sum_reduce(acc[m]);
                 if (lane == 0u) {
@@ -639,9 +650,9 @@ lm_head_tiered_654_batched_kernel(
         // ---- TIER 6: 6 bpw (48 u32 per 256-wt ring, 12 rings/row) ----
         for (uint32_t j = 0u; j < kLmHeadRowsPerWave; ++j) {
             const uint32_t srow = row_base + j;
-            float acc[kLmHeadMaxBatchM];
+            float acc[BM];
             #pragma unroll
-            for (uint32_t m = 0u; m < kLmHeadMaxBatchM; ++m) acc[m] = 0.0f;
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) acc[m] = 0.0f;
 
             #pragma clang loop unroll(disable)
             for (uint32_t r = 0u; r < kLmHeadRingsPerRow; ++r) {
@@ -679,7 +690,7 @@ lm_head_tiered_654_batched_kernel(
                 s[6] = m36 & 0xFFFFu;
                 s[7] = __builtin_amdgcn_ubfe(hi, 10u, 16u);
 
-                lm_head_654_batched_accum_ring(s, h_lds, col8, uM, acc);
+                lm_head_654_batched_accum_ring<BM>(s, h_lds, col8, uM, acc);
                 if (r + 1u < kLmHeadRingsPerRow || j + 1u < kLmHeadRowsPerWave) {
                     __syncthreads();
                 }
@@ -692,9 +703,9 @@ lm_head_tiered_654_batched_kernel(
         for (uint32_t j = 0u; j < kLmHeadRowsPerWave; ++j) {
             const uint32_t srow = row_base + j;
             const uint32_t lrow = srow - tier_base;
-            float acc[kLmHeadMaxBatchM];
+            float acc[BM];
             #pragma unroll
-            for (uint32_t m = 0u; m < kLmHeadMaxBatchM; ++m) acc[m] = 0.0f;
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) acc[m] = 0.0f;
 
             #pragma clang loop unroll(disable)
             for (uint32_t r = 0u; r < kLmHeadRingsPerRow; ++r) {
@@ -731,7 +742,7 @@ lm_head_tiered_654_batched_kernel(
                 s[6] = __builtin_amdgcn_ubfe(m20, 10u, 16u);
                 s[7] = __builtin_amdgcn_ubfe(m20, 15u, 16u);
 
-                lm_head_654_batched_accum_ring(s, h_lds, col8, uM, acc);
+                lm_head_654_batched_accum_ring<BM>(s, h_lds, col8, uM, acc);
                 if (r + 1u < kLmHeadRingsPerRow || j + 1u < kLmHeadRowsPerWave) {
                     __syncthreads();
                 }
@@ -744,9 +755,9 @@ lm_head_tiered_654_batched_kernel(
         for (uint32_t j = 0u; j < kLmHeadRowsPerWave; ++j) {
             const uint32_t srow = row_base + j;
             const uint32_t lrow = srow - tier_base;
-            float acc[kLmHeadMaxBatchM];
+            float acc[BM];
             #pragma unroll
-            for (uint32_t m = 0u; m < kLmHeadMaxBatchM; ++m) acc[m] = 0.0f;
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) acc[m] = 0.0f;
 
             #pragma clang loop unroll(disable)
             for (uint32_t r = 0u; r < kLmHeadRingsPerRow; ++r) {
@@ -774,7 +785,7 @@ lm_head_tiered_654_batched_kernel(
                 s[6] = __builtin_amdgcn_ubfe(m16, 8u, 16u);
                 s[7] = __builtin_amdgcn_ubfe(m16, 12u, 16u);
 
-                lm_head_654_batched_accum_ring(s, h_lds, col8, uM, acc);
+                lm_head_654_batched_accum_ring<BM>(s, h_lds, col8, uM, acc);
                 if (r + 1u < kLmHeadRingsPerRow || j + 1u < kLmHeadRowsPerWave) {
                     __syncthreads();
                 }
@@ -989,6 +1000,60 @@ bool launch_k1s_int8_wmma_iu8(const K1sWmmaIu8Params& p, StreamHandle stream) {
     return hipGetLastError() == hipSuccess;
 }
 
+// ============================================================================
+// M654 Dynamic Batch Cap + Tier-6 Hot-Vocab Draft Head (W19-5)
+//   Shared dispatch for the full-vocab and the Tier-6-only batched heads. Both run the
+//   same lm_head_tiered_654_batched_kernel<BM>; only the grid (number of Tier-6-leading
+//   WGs) differs, so the hot rows are bit-identical between the two heads.
+// ============================================================================
+namespace {
+
+template <int BM>
+inline hipError_t launch_lm_head_654_batched_bm(
+    const LmHeadTiered654Params& p,
+    uint32_t grid_wgs,
+    uint32_t uM,
+    uint32_t h_stride_elems,
+    uint32_t logits_stride_elems,
+    hipStream_t stream) noexcept
+{
+    const dim3 grid(grid_wgs, 1u, 1u);
+    const dim3 block(kLmHeadRowsPerWg, 1u, 1u);
+    hipLaunchKernelGGL(
+        lm_head_tiered_654_batched_kernel<BM>, grid, block, 0, stream,
+        p.h_in_f16, p.w6_buf, p.w5_buf, p.w4_buf,
+        p.row_sc, p.inv_perm, p.logits, p.g6_end_wg, p.g5_end_wg,
+        uM, h_stride_elems, logits_stride_elems);
+    return hipGetLastError();
+}
+
+// Compile-time accumulator cap from the runtime M (caller guarantees 1 <= M <= 17):
+//   M <= 4  -> BM = 4  (13 dead acc iterations removed)
+//   M <= 8  -> BM = 8  ( 9 dead acc iterations removed)
+//   else    -> BM = 17 (original kernel verbatim)
+inline hipError_t launch_lm_head_654_batched_dispatch(
+    const LmHeadTiered654Params& p,
+    uint32_t grid_wgs,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    hipStream_t stream) noexcept
+{
+    const uint32_t uM = static_cast<uint32_t>(M);
+    const uint32_t hs = static_cast<uint32_t>(h_stride_elems);
+    const uint32_t ls = static_cast<uint32_t>(logits_stride_elems);
+    if (M <= 4) {
+        return launch_lm_head_654_batched_bm<4>(p, grid_wgs, uM, hs, ls, stream);
+    }
+    if (M <= 8) {
+        return launch_lm_head_654_batched_bm<8>(p, grid_wgs, uM, hs, ls, stream);
+    }
+    return launch_lm_head_654_batched_bm<static_cast<int>(kLmHeadMaxBatchM)>(
+        p, grid_wgs, uM, hs, ls, stream);
+}
+
+}  // namespace
+
 bool launch_lm_head_tiered_654_1dispatch(const LmHeadTiered654Params& p, StreamHandle stream) {
     if (!validate_lm_head_tiered_654_params(p)) {
         return false;
@@ -1031,16 +1096,52 @@ hipError_t launch_lm_head_tiered_654_batched(
         logits_stride_elems < static_cast<int>(kLmHeadVocabSize)) {
         return hipErrorInvalidValue;
     }
-    const dim3 grid(kLmHeadTotalWgs, 1u, 1u);
-    const dim3 block(kLmHeadRowsPerWg, 1u, 1u);
-    hipLaunchKernelGGL(
-        lm_head_tiered_654_batched_kernel, grid, block, 0, stream,
-        p.h_in_f16, p.w6_buf, p.w5_buf, p.w4_buf,
-        p.row_sc, p.inv_perm, p.logits, p.g6_end_wg, p.g5_end_wg,
-        static_cast<uint32_t>(M),
-        static_cast<uint32_t>(h_stride_elems),
-        static_cast<uint32_t>(logits_stride_elems));
-    return hipGetLastError();
+    return launch_lm_head_654_batched_dispatch(
+        p, kLmHeadTotalWgs, M, h_stride_elems, logits_stride_elems, stream);
+}
+
+// Tier-6 Hot-Vocab Draft Head: fast shortlist logits for draft_mtp.
+// Launches ONLY the Tier-6 hot-vocabulary workgroups [0, g6_end_wg) of the identical
+// batched kernel (0 B extra VRAM, 0 extra kernels): every launched WG takes the Tier-6
+// branch, so the hot rows are bit-identical to the full 1,152-WG launch.
+// Only the Tier-6 logits rows (scattered through inv_perm) are written; every other vocab
+// entry of logits[0..M-1] is left UNMODIFIED. The caller MUST mask the non-hot entries
+// (e.g. to -inf) before sampling / top-k on the shortlist.
+//   M == 1          -> batched kernel with BM = 4, uM = 1 (the single-row 1dispatch kernel
+//                      always scans all 1,152 WGs, so it is not used here).
+//   g6_end_wg == 0  -> hipErrorInvalidValue (no hot rows; fail closed instead of an
+//                      all-stale shortlist).
+#if defined(cudaError_t) || defined(__CUDACC__)
+cudaError_t launch_lm_head_tiered_654_top6_only(
+    const LmHeadTiered654Params& p,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    cudaStream_t stream)
+#else
+hipError_t launch_lm_head_tiered_654_top6_only(
+    const LmHeadTiered654Params& p,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    hipStream_t stream)
+#endif
+{
+    if (!validate_lm_head_tiered_654_params(p)) {
+        return hipErrorInvalidValue;
+    }
+    if (M < 1 || M > static_cast<int>(kLmHeadMaxBatchM)) {
+        return hipErrorInvalidValue;
+    }
+    if (p.g6_end_wg == 0u) {
+        return hipErrorInvalidValue;
+    }
+    if (h_stride_elems < static_cast<int>(kLmHeadHiddenDim) ||
+        logits_stride_elems < static_cast<int>(kLmHeadVocabSize)) {
+        return hipErrorInvalidValue;
+    }
+    return launch_lm_head_654_batched_dispatch(
+        p, p.g6_end_wg, M, h_stride_elems, logits_stride_elems, stream);
 }
 
 bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& p, StreamHandle stream) {

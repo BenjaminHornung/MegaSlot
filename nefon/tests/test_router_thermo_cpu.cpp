@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -392,6 +393,427 @@ static void test_packet15_specialist_cosine_gate() {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Packet #15 Post-Top-k Wiener Gate (Opus 5.6 verified theorem `wiener_gate_optimal`)
+// -----------------------------------------------------------------------------
+
+// FP64 reference: exact Bayes-optimal shrinkage 1 / (1 + v_e / ||f_e||^2) rounded to FP32.
+static float wiener_ref_f64(float v_e, float norm2_e) {
+    return static_cast<float>(1.0 / (1.0 + static_cast<double>(v_e) / static_cast<double>(norm2_e)));
+}
+
+static bool rel_close(float a, float b, float rel_tol) {
+    if (a == b) return true;
+    const float diff = std::fabs(a - b);
+    return diff <= rel_tol * std::max(std::fabs(a), std::fabs(b));
+}
+
+static void test_packet15_post_topk_wiener_multiplier() {
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    const float inf_v = std::numeric_limits<float>::infinity();
+    const float flt_max = std::numeric_limits<float>::max();
+    CHECK(rt::kWienerMinSignalNorm2 == 1e-12f);
+
+    // v_e = 0 is an exact identity, regardless of the signal norm.
+    CHECK(rt::post_topk_wiener_multiplier(0.0f, 1.0f) == 1.0f);
+    CHECK(rt::post_topk_wiener_multiplier(-0.0f, 1.0f) == 1.0f);
+    CHECK(rt::post_topk_wiener_multiplier(0.0f, flt_max) == 1.0f);
+    CHECK(rt::post_topk_wiener_multiplier(0.0f, 1e-6f) == 1.0f);
+
+    // Negative variance is invalid: fail closed.
+    CHECK(rt::post_topk_wiener_multiplier(-1.0f, 1.0f) == 1.0f);
+    CHECK(rt::post_topk_wiener_multiplier(-1e-30f, 1.0f) == 1.0f);
+    CHECK(rt::post_topk_wiener_multiplier(-inf_v, 1.0f) == 1.0f);
+
+    // NaN / +Inf variance fails closed to exactly 1.0f (never collapses to 0).
+    CHECK(rt::post_topk_wiener_multiplier(nan_v, 1.0f) == 1.0f);
+    CHECK(rt::post_topk_wiener_multiplier(inf_v, 1.0f) == 1.0f);
+
+    // ||f_e||^2 guards: NaN / Inf / negative / zero / below the 1e-12 floor fail closed.
+    for (float bad_norm2 : {nan_v, inf_v, -inf_v, -1.0f, 0.0f, -0.0f, 1e-13f, -1e-13f}) {
+        CHECK(rt::post_topk_wiener_multiplier(0.5f, bad_norm2) == 1.0f);
+    }
+    CHECK(rt::post_topk_wiener_multiplier(0.5f, rt::kWienerMinSignalNorm2) == 1.0f);
+    CHECK(rt::post_topk_wiener_multiplier(
+              0.5f, std::nextafter(rt::kWienerMinSignalNorm2, 1.0f)) < 1.0f);
+
+    // Exact values: bit-identical to norm2 / (norm2 + v_e) and to the exact 1 / (1 + v_e / norm2_e)
+    // within float rounding. Always in (0, 1] (an unrepresentably small optimum may round to 1 or +0).
+    const float vs[] = {1e-6f, 0.01f, 0.25f, 1.0f, 3.0f, 10.0f, 1e3f, 1e6f, 1e20f};
+    const float n2s[] = {1e-6f, 0.02f, 0.5f, 1.0f, 2.0f, 7.5f, 100.0f, 1e4f, 1e12f, 1e30f};
+    for (float v : vs) {
+        for (float n2 : n2s) {
+            const float m = rt::post_topk_wiener_multiplier(v, n2);
+            CHECK(m == n2 / (n2 + v));
+            CHECK(rel_close(m, wiener_ref_f64(v, n2), 3e-7f));
+            CHECK(m > 0.0f && m <= 1.0f);
+        }
+    }
+
+    // Monotone in v_e and (up to rounding) a pure function of the ratio v_e / norm2_e.
+    for (float r : {0.1f, 1.0f, 4.0f}) {
+        for (float s : {1e-6f, 1.0f, 1e6f, 1e20f}) {
+            CHECK(rel_close(rt::post_topk_wiener_multiplier(r * s, s), 1.0f / (1.0f + r), 3e-7f));
+        }
+    }
+    float prev = 1.0f;
+    for (float v : {0.01f, 0.1f, 1.0f, 10.0f, 100.0f, 1e4f}) {
+        const float m = rt::post_topk_wiener_multiplier(v, 1.0f);
+        CHECK(m < prev);
+        prev = m;
+    }
+
+    // Large v_e shrinks toward 0 (never negative, never NaN).
+    CHECK(rel_close(rt::post_topk_wiener_multiplier(1e6f, 1.0f), 9.99999e-7f, 3e-7f));
+    CHECK(rt::post_topk_wiener_multiplier(1e6f, 1.0f) < rt::post_topk_wiener_multiplier(1.0f, 1.0f));
+    const float m_huge = rt::post_topk_wiener_multiplier(flt_max, 1.0f);
+    CHECK(m_huge > 0.0f);
+    CHECK(m_huge < 1e-37f);
+    CHECK(m_huge == 1.0f / flt_max);
+    CHECK(rt::post_topk_wiener_multiplier(flt_max, 1e-11f) == 0.0f);  // optimum unrepresentable -> +0
+
+    // Overflow safety: when norm2 + v_e would round to +Inf the multiplier must NOT collapse to 0.
+    CHECK(rel_close(rt::post_topk_wiener_multiplier(flt_max, flt_max), 0.5f, 3e-7f));
+    CHECK(rel_close(rt::post_topk_wiener_multiplier(flt_max, 0.5f * flt_max), 1.0f / 3.0f, 3e-7f));
+    CHECK(rel_close(rt::post_topk_wiener_multiplier(0.5f * flt_max, flt_max), 2.0f / 3.0f, 3e-7f));
+
+    // Bayes-optimality: s* minimizes MSE(s) = s^2 v + (1 - s)^2 ||f||^2 (c = 1, v_0 = ||f||^2),
+    // i.e. s* is the exact stationary point ||f||^2 / (||f||^2 + v) with MSE(s*) < v = MSE(1).
+    {
+        std::mt19937 rng(20261226u);
+        std::uniform_real_distribution<float> v_dist(1e-4f, 1e3f);
+        std::uniform_real_distribution<float> n2_dist(1e-3f, 1e3f);
+        for (int t = 0; t < 2000; ++t) {
+            const float v = v_dist(rng);
+            const float n2 = n2_dist(rng);
+            const float s = rt::post_topk_wiener_multiplier(v, n2);
+            const double vd = static_cast<double>(v);
+            const double n2d = static_cast<double>(n2);
+            auto mse = [&](double x) { return x * x * vd + (1.0 - x) * (1.0 - x) * n2d; };
+            const double mse_star = mse(static_cast<double>(s));
+            CHECK(mse_star < mse(1.0));
+            CHECK(mse_star <= mse(static_cast<double>(std::nextafter(s, 0.0f))) + 1e-9);
+            CHECK(mse_star <= mse(static_cast<double>(std::nextafter(s, 1.0f))) + 1e-9);
+        }
+    }
+}
+
+static void test_packet15_post_topk_wiener_apply() {
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    const float inf_v = std::numeric_limits<float>::infinity();
+    constexpr int kK = static_cast<int>(rt::kTopK);
+
+    // 1) Exact Top-k mixing-weight shrinkage with an untouched selection for E = 512 and E = 352.
+    for (std::size_t n_exp : {rt::kNumExpertsDefault, rt::kNumExpertsCompact}) {
+        std::mt19937 rng(20261227u + static_cast<uint32_t>(n_exp));
+        std::normal_distribution<float> logit_dist(0.0f, 1.0f);
+        std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+        std::vector<float> logits(n_exp), noise(n_exp), norm2(n_exp);
+        for (std::size_t e = 0u; e < n_exp; ++e) {
+            logits[e] = logit_dist(rng);
+            noise[e] = (uni(rng) < 0.25f) ? 0.0f : uni(rng) * 0.5f;
+            norm2[e] = std::exp(6.0f * uni(rng) - 3.0f);
+        }
+
+        // Exact Top-10 by raw router logit (stable on expert index).
+        std::vector<int32_t> order(n_exp);
+        for (std::size_t e = 0u; e < n_exp; ++e) order[e] = static_cast<int32_t>(e);
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+            return logits[static_cast<std::size_t>(a)] > logits[static_cast<std::size_t>(b)];
+        });
+        std::vector<int32_t> ids(order.begin(), order.begin() + kK);
+        const std::vector<int32_t> ids0 = ids;
+
+        // Softmax over the selected logits = un-gated mixing weights.
+        float zmax = -inf_v;
+        for (int i = 0; i < kK; ++i) {
+            zmax = std::max(zmax, logits[ids[i]]);
+        }
+        std::vector<float> w(kK, 0.0f);
+        double zsum = 0.0;
+        for (int i = 0; i < kK; ++i) {
+            w[i] = std::exp(logits[ids[i]] - zmax);
+            zsum += static_cast<double>(w[i]);
+        }
+        for (int i = 0; i < kK; ++i) {
+            w[i] = static_cast<float>(w[i] / zsum);
+        }
+        const std::vector<float> w0 = w;
+
+        int expected_shrunk = 0;
+        for (int i = 0; i < kK; ++i) {
+            if (norm2[ids[i]] / (norm2[ids[i]] + noise[ids[i]]) < 1.0f) ++expected_shrunk;
+        }
+
+        const int shrunk = rt::apply_post_topk_wiener_weights(
+            w.data(), ids.data(), kK, noise.data(), norm2.data(), /*renormalize=*/false,
+            static_cast<int>(n_exp));
+        CHECK(shrunk == expected_shrunk);
+        CHECK(shrunk > 0);
+        CHECK(ids == ids0);  // selection identity: ids and slot order untouched
+        for (int i = 0; i < kK; ++i) {
+            const std::size_t e = static_cast<std::size_t>(ids[i]);
+            CHECK(w[i] == w0[i] * (norm2[e] / (norm2[e] + noise[e])));
+            CHECK(rel_close(w[i], w0[i] * wiener_ref_f64(noise[e], norm2[e]), 3e-7f));
+            CHECK(w[i] > 0.0f);
+            CHECK(w[i] <= w0[i]);
+            if (noise[e] == 0.0f) {
+                CHECK(w[i] == w0[i]);  // v_e = 0 identity
+            }
+        }
+
+        // Default num_experts (0 -> cap 512) gives bit-identical results.
+        std::vector<float> w_def = w0;
+        std::vector<int32_t> ids_def = ids0;
+        CHECK(rt::apply_post_topk_wiener_weights(
+                  w_def.data(), ids_def.data(), kK, noise.data(), norm2.data()) == shrunk);
+        CHECK(w_def == w);
+        CHECK(ids_def == ids0);
+    }
+
+    // 2) Missing statistics tables and an all-zero variance table => exact identity.
+    {
+        const int32_t ids[kK] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        std::vector<float> noise(kK, 1.0f), norm2(kK, 1.0f);
+        std::vector<float> w(kK, 0.1f);
+        const std::vector<float> w0 = w;
+        CHECK(rt::apply_post_topk_wiener_weights(w.data(), ids, kK, nullptr, nullptr) == 0);
+        CHECK(w == w0);
+        CHECK(rt::apply_post_topk_wiener_weights(w.data(), ids, kK, nullptr, norm2.data()) == 0);
+        CHECK(w == w0);
+        CHECK(rt::apply_post_topk_wiener_weights(w.data(), ids, kK, noise.data(), nullptr) == 0);
+        CHECK(w == w0);
+        std::fill(noise.begin(), noise.end(), 0.0f);
+        CHECK(rt::apply_post_topk_wiener_weights(w.data(), ids, kK, noise.data(), norm2.data()) == 0);
+        CHECK(w == w0);
+    }
+
+    // 3) Bounds: out-of-range ids fail closed for E = 512 (default + explicit) and E = 352.
+    {
+        const int32_t ids[5] = {511, 512, 700, -1, 0};
+        const std::vector<float> w_shrunk = {0.1f, 0.2f, 0.2f, 0.2f, 0.1f};
+        std::vector<float> tab(512, 1.0f);  // v_e = norm2_e = 1 => multiplier exactly 0.5
+        std::vector<float> w(5, 0.2f);
+        CHECK(rt::apply_post_topk_wiener_weights(w.data(), ids, 5, tab.data(), tab.data()) == 2);
+        CHECK(w == w_shrunk);
+        w.assign(5, 0.2f);
+        CHECK(rt::apply_post_topk_wiener_weights(w.data(), ids, 5, tab.data(), tab.data(), false, 512) == 2);
+        CHECK(w == w_shrunk);
+        w.assign(5, 0.2f);
+        CHECK(rt::apply_post_topk_wiener_weights(w.data(), ids, 5, tab.data(), tab.data(), false, 352) == 1);
+        CHECK(w == (std::vector<float>{0.2f, 0.2f, 0.2f, 0.2f, 0.1f}));
+    }
+
+        // 4) NaN / Inf / negative / zero weights fail closed (multiplier 1.0f, weight left unchanged).
+    {
+        const int32_t ids[5] = {0, 1, 2, 3, 4};
+        std::vector<float> w = {nan_v, inf_v, -0.5f, 0.25f, 0.0f};
+        const std::vector<float> tab(8, 1.0f);
+        CHECK(rt::apply_post_topk_wiener_weights(w.data(), ids, 5, tab.data(), tab.data()) == 1);
+        CHECK(std::isnan(w[0]));
+        CHECK(w[1] == inf_v);
+        CHECK(w[2] == -0.5f);
+        CHECK(w[3] == 0.125f);
+        CHECK(w[4] == 0.0f);
+    }
+
+    // 5) Invalid arguments => -1 and nothing is touched.
+    {
+        const int32_t ids[2] = {0, 1};
+        std::vector<float> w = {0.6f, 0.4f};
+        const std::vector<float> tab(8, 1.0f);
+        CHECK(rt::apply_post_topk_wiener_weights(nullptr, ids, 2, tab.data(), tab.data()) == -1);
+        CHECK(rt::apply_post_topk_wiener_weights(w.data(), nullptr, 2, tab.data(), tab.data()) == -1);
+        CHECK(rt::apply_post_topk_wiener_weights(w.data(), ids, 0, tab.data(), tab.data()) == -1);
+        CHECK(rt::apply_post_topk_wiener_weights(w.data(), ids, -7, tab.data(), tab.data()) == -1);
+        CHECK(w == (std::vector<float>{0.6f, 0.4f}));
+    }
+
+    // 6) Large v_e shrinks toward 0 but stays finite and non-negative; single-slot k = 1.
+    {
+        const int32_t ids[3] = {0, 1, 2};
+        const float noise[8] = {1e6f, 1e12f, std::numeric_limits<float>::max(),
+                                1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        const float norm2[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        std::vector<float> w = {1.0f, 1.0f, 1.0f};
+        CHECK(rt::apply_post_topk_wiener_weights(w.data(), ids, 3, noise, norm2) == 3);
+        CHECK(rel_close(w[0], 9.99999e-7f, 3e-7f));
+        CHECK(rel_close(w[1], 9.99999999997e-13f, 3e-7f));
+        CHECK(w[2] >= 0.0f && w[2] < 1e-37f);
+        float w1 = 0.75f;
+        const int32_t id1 = 0;
+        CHECK(rt::apply_post_topk_wiener_weights(&w1, &id1, 1, noise, norm2) == 1);
+        CHECK(rel_close(w1, 0.75f * wiener_ref_f64(1e6f, 1.0f), 3e-7f));
+        // Exact table bound: with num_experts = 3 the id 7 is rejected (fail closed, no table read).
+        w1 = 0.75f;
+        const int32_t id_oob = 7;
+        CHECK(rt::apply_post_topk_wiener_weights(&w1, &id_oob, 1, noise, norm2, false, 3) == 0);
+        CHECK(w1 == 0.75f);
+    }
+
+    // 7) Renormalization (opt-in): sum -> 1 with the relative shrinkage ratios preserved.
+    {
+        const int32_t ids[3] = {0, 1, 2};
+        const float noise[3] = {0.0f, 1.0f, 3.0f};
+        const float norm2[3] = {1.0f, 1.0f, 1.0f};  // multipliers {1, 0.5, 0.25}
+        std::vector<float> w = {0.5f, 0.3f, 0.2f};
+        CHECK(rt::apply_post_topk_wiener_weights(w.data(), ids, 3, noise, norm2) == 2);
+        CHECK(w == (std::vector<float>{0.5f, 0.15f, 0.05f}));  // default keeps the exact shrinkage mass
+        w = {0.5f, 0.3f, 0.2f};
+        CHECK(rt::apply_post_topk_wiener_weights(w.data(), ids, 3, noise, norm2, /*renormalize=*/true) == 2);
+        const float sum = (w[0] + w[1]) + w[2];
+        CHECK(std::fabs(sum - 1.0f) < 1e-6f);
+        CHECK(rel_close(w[0], 5.0f / 7.0f, 1e-6f));
+        CHECK(rel_close(w[1], 1.5f / 7.0f, 1e-6f));
+        CHECK(rel_close(w[2], 0.5f / 7.0f, 1e-6f));
+        CHECK(rel_close(w[1] / w[0], 0.3f, 1e-6f));
+        CHECK(rel_close(w[2] / w[0], 0.1f, 1e-6f));
+
+        // Fail-closed renormalize: zero / NaN-contaminated sums are skipped (no NaN/Inf written).
+        std::vector<float> wz = {0.0f, 0.0f, 0.0f};
+        CHECK(rt::apply_post_topk_wiener_weights(wz.data(), ids, 3, noise, norm2, true) == 0);
+        CHECK(wz == (std::vector<float>{0.0f, 0.0f, 0.0f}));
+        std::vector<float> wn = {nan_v, 0.3f, 0.2f};
+        CHECK(rt::apply_post_topk_wiener_weights(wn.data(), ids, 3, noise, norm2, true) == 2);
+        CHECK(std::isnan(wn[0]));
+        CHECK(wn[1] == 0.15f);
+        CHECK(wn[2] == 0.05f);
+    }
+}
+
+// The gate must run AFTER Top-k on the mixing weights only: biasing the selection key
+// drops rare low-norm specialists from the selection (+15.8% to +39.4% error).
+static void test_packet15_wiener_gate_after_topk_never_on_key() {
+    constexpr int E = 12;
+    constexpr int kK = 10;
+    // 10 hot generalists + 2 rare low-norm specialists A (idx 9, last Top-k slot) and B (idx 11, out).
+    float logits[E] = {3.0f, 2.9f, 2.8f, 2.7f, 2.6f, 2.5f, 2.4f, 2.3f, 2.2f, 2.0f, 1.0f, 1.9f};
+    float noise[E];
+    float norm2[E];
+    for (int e = 0; e < E; ++e) {
+        noise[e] = 0.015625f;  // generalists: v = 1/64
+        norm2[e] = 4.0f;       // ||f||^2 = 4  => multiplier 4 / 4.015625
+    }
+    noise[9] = 0.1875f;
+    norm2[9] = 0.0625f;       // specialist A: multiplier exactly 0.0625 / 0.25 = 0.25
+    noise[11] = 0.1875f;
+    norm2[11] = 0.0625f;      // specialist B
+
+    auto topk = [&](const float* key, std::vector<int32_t>& out_ids) {
+        std::vector<int32_t> order(static_cast<std::size_t>(E));
+        for (int e = 0; e < E; ++e) order[static_cast<std::size_t>(e)] = static_cast<int32_t>(e);
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+            return key[static_cast<std::size_t>(a)] > key[static_cast<std::size_t>(b)];
+        });
+        out_ids.assign(order.begin(), order.begin() + kK);
+    };
+
+    std::vector<int32_t> ids;
+    topk(logits, ids);
+    const std::vector<int32_t> ids0 = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    CHECK(ids == ids0);  // specialist A is selected by the raw logits, B is not
+
+    std::vector<float> w(kK, 0.0f);
+    double zsum = 0.0;
+    for (int i = 0; i < kK; ++i) {
+        w[i] = std::exp(logits[ids[i]] - 3.0f);
+        zsum += static_cast<double>(w[i]);
+    }
+    for (int i = 0; i < kK; ++i) {
+        w[i] = static_cast<float>(w[i] / zsum);
+    }
+    const std::vector<float> w0 = w;
+
+    // Correct usage (post-Top-k): weights shrink, the Top-k selection identity is preserved.
+    CHECK(rt::apply_post_topk_wiener_weights(w.data(), ids.data(), kK, noise, norm2) == kK);
+    CHECK(ids == ids0);
+    CHECK(w[9] == w0[9] * 0.25f);  // specialist A keeps its slot, only its mixing weight shrinks
+    for (int i = 0; i < 9; ++i) {
+        CHECK(rel_close(w[i], w0[i] * wiener_ref_f64(0.015625f, 4.0f), 3e-7f));
+    }
+
+    // Theorem hazard: the same multiplier on the SELECTION KEY drops specialist A
+    // (2.0 * 0.25 = 0.5 < 1.0 * 0.9961) in favour of the 11th generalist.
+    float key[E];
+    for (int e = 0; e < E; ++e) {
+        key[e] = logits[e] * rt::post_topk_wiener_multiplier(noise[e], norm2[e]);
+    }
+    std::vector<int32_t> ids_misuse;
+    topk(key, ids_misuse);
+    CHECK(ids_misuse != ids0);
+    CHECK(std::find(ids_misuse.begin(), ids_misuse.end(), 9) == ids_misuse.end());
+    CHECK(std::find(ids_misuse.begin(), ids_misuse.end(), 10) != ids_misuse.end());
+}
+
+static void test_fold_policy_bounds_fail_closed() {
+    std::string err;
+    const std::vector<float> w_orig = {1.0f, 2.0f, 3.0f, 4.0f};
+    const uint16_t ok_bias[2] = {0u, rt::f32_to_bf16_rne(-0.05f)};
+    std::vector<float> W;
+    std::vector<float> b;
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+
+    auto run = [&](const rt::ValidationPolicy& pol) {
+        W = w_orig;
+        b = {0.0f, 0.0f};
+        return rt::fold_router_thermo_into_gate_weights(
+            W.data(), b.data(), nullptr, ok_bias, 1.0f, 2u, 2u, &err, pol);
+    };
+
+    // NaN policy bounds used to make the inv_tau range check vacuous: must fail closed now.
+    {
+        rt::ValidationPolicy pol;
+        pol.inv_tau_max = nan_v;
+        CHECK(!run(pol));
+        CHECK(W == w_orig);
+        CHECK(b == (std::vector<float>{0.0f, 0.0f}));
+        CHECK(!err.empty());
+    }
+    {
+        rt::ValidationPolicy pol;
+        pol.inv_tau_min = nan_v;
+        CHECK(!run(pol));
+        CHECK(W == w_orig);
+    }
+    {
+        rt::ValidationPolicy pol;
+        pol.inv_tau_max = std::numeric_limits<float>::infinity();
+        CHECK(!run(pol));
+        CHECK(W == w_orig);
+    }
+    {
+        rt::ValidationPolicy pol;
+        pol.inv_tau_min = 0.0f;  // outside the hard (0, 1] safety bound
+        CHECK(!run(pol));
+        CHECK(W == w_orig);
+    }
+    {
+        rt::ValidationPolicy pol;
+        pol.specialist_delta_max = nan_v;
+        CHECK(!run(pol));
+        CHECK(W == w_orig);
+    }
+    {
+        rt::ValidationPolicy pol;
+        pol.specialist_delta_max = -1.0f;
+        CHECK(!run(pol));
+        CHECK(W == w_orig);
+    }
+
+    // A sane wider policy still folds (inv_tau_l = 1.0 leaves the weights bit-identical).
+    {
+        rt::ValidationPolicy pol;
+        pol.inv_tau_min = 0.25f;
+        pol.inv_tau_max = 4.0f;
+        err.clear();
+        CHECK(run(pol));
+        CHECK(W == w_orig);
+        CHECK(b[0] == 0.0f);
+        CHECK(b[1] == rt::bf16_to_f32(ok_bias[1]));
+        CHECK(err.empty());
+    }
+}
+
 static void test_apply_and_weight_fold_equivalence() {
     std::mt19937 rng(20261224u);
     std::normal_distribution<float> dist(0.0f, 0.35f);
@@ -608,6 +1030,10 @@ int main() {
     test_safetensors_validation();
     test_nan_inf_and_bounds_fail_closed();
     test_packet15_specialist_cosine_gate();
+    test_packet15_post_topk_wiener_multiplier();
+    test_packet15_post_topk_wiener_apply();
+    test_packet15_wiener_gate_after_topk_never_on_key();
+    test_fold_policy_bounds_fail_closed();
     test_apply_and_weight_fold_equivalence();
     test_env_toggle_defaults_and_overrides();
     test_real_dryrun_artifact_if_present();

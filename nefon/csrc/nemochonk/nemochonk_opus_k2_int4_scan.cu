@@ -21,6 +21,13 @@
 //        Zero barriers inside the key loop; single __syncthreads after Q load.
 //        Warm-threshold candidate filter uses ballot_w32 early skip + atomicAdd
 //        with overflow detection (*d_overflow = 1 when cand_cnt[q] > cand_cap).
+//        Ties (score == tau) are admitted deterministically by lowest key index
+//        (W19-6): only ties inside the first topk keys of the scanned range are
+//        kept (tie rank(k) <= k - key_base < topk), so the admitted ties are
+//        always the lowest-index ties of the row regardless of workgroup order
+//        (0 atomics, 0 cross-wave state). Rows that still hold fewer than topk
+//        candidates under-fill cand_cnt and are recomputed exactly (and again
+//        index-deterministically) by the overflow rescue.
 //
 // Offline compile (0% GPU):
 //   HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" \
@@ -1577,6 +1584,10 @@ void opus_k2_hist_tau_from_samples_kernel(
 //     - Each Wave32 processes a disjoint key slab with ZERO barriers in loop!
 //     - Keys streamed zero-copy directly from 72 B/tok idx_k_cache_bytes via
 //       8-byte aligned uint2 loads (safe since 72 % 8 == 0, 72 % 16 == 8).
+//     - Candidate filter: strict `score > tau` plus the lowest-index ties
+//       (score == tau) inside the first topk keys of [key_base, key_end):
+//       deterministic (score DESC, idx ASC) top-K preselection with ZERO
+//       atomics on the tie path.
 // ============================================================================
 template <int Q_BITS>
 constexpr int k2_lds_bytes() {
@@ -1584,7 +1595,7 @@ constexpr int k2_lds_bytes() {
 }
 
 template <int Q_BITS, bool CAUSAL, bool EMIT_DENSE>
-__global__ __launch_bounds__(128, EMIT_DENSE ? 8 : ((Q_BITS == 8) ? 7 : 5))
+__global__ __launch_bounds__(128, EMIT_DENSE ? 8 : ((Q_BITS == 8) ? 6 : 5))
 void opus_k2_int4_wmma_scan_kernel(
     const uint8_t*  __restrict__ qn_base,
     const float*    __restrict__ q_half_sc_base,
@@ -1602,7 +1613,6 @@ void opus_k2_int4_wmma_scan_kernel(
     float           tau_margin,
     OpusK2Cand*     __restrict__ out_cands,
     uint32_t*       __restrict__ cand_cnt,
-    uint32_t*       __restrict__ tie_cnt,
     uint32_t*       __restrict__ overflow_flag,
     uint32_t        cand_cap,
     uint32_t        topk_u,
@@ -1655,7 +1665,9 @@ void opus_k2_int4_wmma_scan_kernel(
     const float raw_tq = (q_active && tau_in != nullptr) ? tau_in[q_global] : -FLT_MAX;
     const float tq = (raw_tq == -FLT_MAX || tau_margin == 0.0f) ? raw_tq : (raw_tq - tau_margin);
     const uint32_t key_end_abs = key_base + n_keys;
-    uint32_t tie_closed = (topk_u == 0u) ? 1u : 0u;
+    // Ties (score == tq) are admitted only inside the first topk keys of the scanned range
+    // (see kernel header): tie rank(k) <= k - key_base < topk for every such key.
+    const uint32_t tie_win_end = key_base + topk_u;
     uint32_t staged = 0u;
 
     // Must be entered by the full wave (callers gate on a ballot). Lanes l and l+16 share one reservation.
@@ -1704,10 +1716,18 @@ void opus_k2_int4_wmma_scan_kernel(
                 }
             }
         } else {
-            // Strict `>` + bounded tie admission (0-FN guaranteed even when 500K+ keys tie at tau!).
+            // Strict `>` + deterministic lowest-index tie admission (W19-6).
+            // A tie (sv == tq) is kept iff its key index lies inside the first topk keys of the
+            // scanned range: every tie with rank < topk has index < key_base + topk, so the kept
+            // ties are exactly the lowest-index ties of the row no matter which workgroup gets
+            // there first (the former global tie_cnt budget admitted whichever topk ties won the
+            // atomic race, e.g. an arbitrary subset on all_equal / all_zero score rows). Rows
+            // still short of topk candidates under-fill cand_cnt and are recomputed exactly by
+            // the index-deterministic overflow rescue. 0 atomics on the tie path.
             uint32_t mask_gt = 0u;
-            uint32_t mask_eq = 0u;
+            uint32_t mask_eq_keep = 0u;
             if (q_active) {
+                const bool tile_in_tie_win = tile_abs < tie_win_end;
                 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
                     const uint32_t key_abs = tile_abs + static_cast<uint32_t>((v << 1) | hi16);
@@ -1715,54 +1735,8 @@ void opus_k2_int4_wmma_scan_kernel(
                         const float sv = sum[v];
                         if (sv > tq) {
                             mask_gt |= (1u << v);
-                        } else if (sv == tq) {
-                            mask_eq |= (1u << v);
-                        }
-                    }
-                }
-            }
-            uint32_t mask_eq_keep = 0u;
-            if (k2_ballot_nonzero(mask_eq)) {
-                if (tie_cnt == nullptr) {
-                    mask_eq_keep = mask_eq;
-                } else {
-                    const uint32_t n_eq    = static_cast<uint32_t>(__popc(mask_eq));
-                    const uint32_t peer_eq = static_cast<uint32_t>(__shfl_xor(static_cast<int>(n_eq), 16, 32));
-                    const uint32_t pair_eq = n_eq + peer_eq;
-                    uint32_t allow = 0u;
-                    if (hi16 == 0 && pair_eq != 0u && tie_closed == 0u) {
-                        const uint32_t cur_t = __hip_atomic_load(
-                            tie_cnt + q_global, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                        if (cur_t >= topk_u) {
-                            tie_closed = 1u;
-                        } else {
-                            const uint32_t prev = atomicAdd(tie_cnt + q_global, pair_eq);
-                            if (prev >= topk_u) {
-                                tie_closed = 1u;
-                            } else {
-                                allow = topk_u - prev;
-                                if (allow <= pair_eq) tie_closed = 1u;
-                            }
-                        }
-                    }
-                    const uint32_t peer_allow = static_cast<uint32_t>(__shfl_xor(static_cast<int>(allow), 16, 32));
-                    const uint32_t pair_allow = (hi16 == 0) ? allow : peer_allow;
-                    uint32_t my_allow = 0u;
-                    if (hi16 == 0) {
-                        my_allow = (pair_allow < n_eq) ? pair_allow : n_eq;
-                    } else if (pair_allow > peer_eq) {
-                        const uint32_t rem_a = pair_allow - peer_eq;
-                        my_allow = (rem_a < n_eq) ? rem_a : n_eq;
-                    }
-                    if (my_allow >= n_eq) {
-                        mask_eq_keep = mask_eq;
-                    } else {
-                        uint32_t m_tmp = mask_eq;
-                        while (my_allow > 0u && m_tmp != 0u) {
-                            const uint32_t bit = m_tmp & (0u - m_tmp);
-                            mask_eq_keep |= bit;
-                            m_tmp ^= bit;
-                            --my_allow;
+                        } else if (tile_in_tie_win && key_abs < tie_win_end && sv == tq) {
+                            mask_eq_keep |= (1u << v);
                         }
                     }
                 }
@@ -2442,6 +2416,68 @@ void opus_k2_overflow_row_fallback_kernel(
 }
 
 // ============================================================================
+// W19-6: index-deterministic exact-tie emission helpers for the overflow rescue
+// (opus_k2_overflow_qblock_fallback_wmma_kernel). Pure integer logic without lane
+// intrinsics so the offline CPU parity harness compiles the very same source.
+// ============================================================================
+
+// Tile-position ranks of this lane's exact-tie matches inside one 16-key tile.
+// Bit v of `m8` = the key at tile position p = 2v + hi16 tied; `peer_m8` = the partner
+// lane's (hi16 ^ 1) 8 match bits. A match is one of the lowest `take` tied keys of the
+// tile iff fewer than `take` matches sit at smaller tile positions. Returns the kept subset
+// of `m8` and packs each kept bit's tile rank into 4 bits at `4 * v` of `rank_pack`.
+__device__ __forceinline__ uint32_t k2_tile_lowest_take_bits(
+    uint32_t m8, uint32_t peer_m8, int hi16, uint32_t take, uint32_t& rank_pack)
+{
+    auto spread8 = [](uint32_t x) -> uint32_t {
+        x &= 0xFFu;
+        x = (x | (x << 4)) & 0x0F0Fu;
+        x = (x | (x << 2)) & 0x3333u;
+        x = (x | (x << 1)) & 0x5555u;
+        return x;
+    };
+    const uint32_t even_m = spread8((hi16 == 0) ? m8 : peer_m8);
+    const uint32_t odd_m  = spread8((hi16 == 0) ? peer_m8 : m8);
+    const uint32_t tile_m = even_m | (odd_m << 1);
+    uint32_t keep = 0u;
+    rank_pack = 0u;
+    uint32_t rest = m8;
+    while (rest != 0u) {
+        const uint32_t bit = rest & (0u - rest);
+        rest ^= bit;
+        const int      v = __ffs(static_cast<int>(bit)) - 1;
+        const uint32_t p = (static_cast<uint32_t>(v) << 1) | static_cast<uint32_t>(hi16);
+        const uint32_t r = static_cast<uint32_t>(__popc(tile_m & ((1u << p) - 1u)));
+        if (r < take) {
+            rank_pack |= r << (v << 2);
+            keep |= bit;
+        }
+    }
+    return keep;
+}
+
+// Grants `need` tie slots across the 4 tiles a workgroup scored for one monotone group in
+// ascending tile order (= ascending key order): s_cnt_take[(w << 4) + row] holds the tie count
+// of tile w on entry and the granted slot count on exit; s_base[(w << 4) + row] receives the
+// tie rank of tile w's first slot. `emitted` = ties already collected by earlier groups.
+// Returns the new emitted count.
+__device__ __forceinline__ uint32_t k2_group_tie_alloc(
+    uint32_t need, uint32_t emitted, int row, uint32_t* s_cnt_take, uint32_t* s_base)
+{
+    uint32_t acc = 0u;
+    #pragma unroll
+    for (int w = 0; w < kWavesPerWg; ++w) {
+        const uint32_t cnt  = s_cnt_take[(w << 4) + row];
+        const uint32_t room = (need > emitted + acc) ? (need - emitted - acc) : 0u;
+        const uint32_t take = (room < cnt) ? room : cnt;
+        s_base[(w << 4) + row]     = emitted + acc;
+        s_cnt_take[(w << 4) + row] = take;
+        acc += take;
+    }
+    return emitted + acc;
+}
+
+// ============================================================================
 // Kernel 5b: opus_k2_overflow_qblock_fallback_wmma_kernel<Q_BITS, CAUSAL>
 //   Grid:  (n_qblocks, 1, 1), Block: (128, 1, 1)
 //   Zero-host-sync, 100% INT4-WMMA exact row rescue (ZERO scalar score calls!):
@@ -2451,8 +2487,10 @@ void opus_k2_overflow_row_fallback_kernel(
 //       cand_cap >= 1024) for its 2048-bin histogram (0 extra VRAM!).
 //     - tie11 <= cand_cap: 2 WMMA passes + exact 3-pass 8/8/5-bit + exact
 //       ascending-key radix over d_cands[q_global].
-//     - tie11 > cand_cap: <= 5 WMMA passes (8/8/5-bit refinement + bounded
-//       exact-tie emission -> exact topk score multiset even on 100% ties!).
+//     - tie11 > cand_cap: 3 refinement WMMA passes (8/8/5-bit) + 1 monotone
+//       pass emitting the lowest-index exact ties in ascending tile order
+//       (W19-6: deterministic (score DESC, idx ASC) top-K even on 100% ties;
+//       early-exits as soon as every rescued row is complete).
 // ============================================================================
 template <int Q_BITS, bool CAUSAL>
 __global__ __launch_bounds__(128, 4)
@@ -2843,7 +2881,6 @@ void opus_k2_overflow_qblock_fallback_wmma_kernel(
         const uint32_t cpfx = s_cur_prefix[row];
         const uint32_t cmsk = s_cur_mask[row];
         const uint32_t cb   = s_cut[row];
-        const uint32_t need_r = static_cast<uint32_t>(s_rem[row] > 0 ? s_rem[row] : 0);
 
         for (uint32_t t = static_cast<uint32_t>(wave); t < n_tiles; t += 4u) {
             const uint32_t tile_abs = key_base + (t << 4);
@@ -2864,15 +2901,9 @@ void opus_k2_overflow_qblock_fallback_wmma_kernel(
                             if (b > cb) {
                                 const int pos = atomicAdd(&s_out[row], 1);
                                 if (pos < topk) my_out_idx[pos] = static_cast<int32_t>(key_abs);
-                            } else if (b == cb) {
-                                if (pass < 2) {
-                                    atomicAdd(&my_rh[(sk >> nsh) & nbm], 1u);
-                                } else {
-                                    if (atomicAdd(&s_tie_cnt[row], 1u) < need_r) {
-                                        const int pos = atomicAdd(&s_out[row], 1);
-                                        if (pos < topk) my_out_idx[pos] = static_cast<int32_t>(key_abs);
-                                    }
-                                }
+                            } else if (b == cb && pass < 2) {
+                                // (pass 2 exact ties are emitted by the monotone pass below.)
+                                atomicAdd(&my_rh[(sk >> nsh) & nbm], 1u);
                             }
                         }
                     }
@@ -2880,6 +2911,85 @@ void opus_k2_overflow_qblock_fallback_wmma_kernel(
             }
         }
         __threadfence_block();
+        __syncthreads();
+    }
+
+    // W19-6: emit the exact-cut ties of multi_mask rows in strictly ascending key order.
+    // The workgroup advances over the key range in 4-tile groups (wave w scores tile
+    // 4*g + w), so after one barrier every row knows the tie count of all 4 tiles and can
+    // grant its remaining tie slots to the lowest tiles first, lowest tile positions first.
+    // Ties are written straight into the tail of the output row (the strictly-greater keys
+    // occupy [0, topk - need)), which replaces the former atomic-arrival-order emission
+    // (a nondeterministic subset on 100%-tied rows) by the deterministic lowest-index ties.
+    if (multi_mask != 0u) {
+        // W19-6 monotone exact-tie pass reuses dead s_hist_lds[256] (0 extra LDS bytes).
+        uint32_t* s_gtake = s_hist_lds;
+        uint32_t* s_gbase = s_hist_lds + (kWavesPerWg * kQBlockRows);
+        const bool q_m = q_active && (((multi_mask >> row) & 1u) != 0u);
+        const uint32_t target_sk = s_prefix[row];
+        const uint32_t need_r = static_cast<uint32_t>(s_rem[row] > 0 ? s_rem[row] : 0);
+        auto ties_pending = [&]() -> bool {
+            for (int r = 0; r < kQBlockRows; ++r) {
+                if (((multi_mask >> r) & 1u) != 0u) {
+                    const uint32_t need = static_cast<uint32_t>(s_rem[r] > 0 ? s_rem[r] : 0);
+                    if (s_tie_cnt[r] < need) return true;
+                }
+            }
+            return false;
+        };
+        for (uint32_t t0 = 0u; t0 < n_tiles && ties_pending(); t0 += 4u) {
+            const uint32_t t = t0 + static_cast<uint32_t>(wave);
+            const uint32_t tile_abs = key_base + (t << 4);
+            uint32_t m8 = 0u;
+            if (t < n_tiles) {
+                const uint32_t k_abs = tile_abs + static_cast<uint32_t>(row);
+                float sum[8];
+                k2_wmma_score_tile<Q_BITS>(
+                    s_q, idx_k_i4,
+                    k_abs, k_abs < key_end, key_base, row, hi16, sum);
+                if (q_m) {
+                    #pragma unroll
+                    for (int v = 0; v < 8; ++v) {
+                        const uint32_t key_abs = tile_abs + static_cast<uint32_t>((v << 1) | hi16);
+                        if (key_abs < key_end && (!CAUSAL || key_abs < vq) &&
+                            k2_f32_to_sortable_u32(sum[v]) == target_sk) {
+                            m8 |= (1u << v);
+                        }
+                    }
+                }
+            }
+            const uint32_t n8 = static_cast<uint32_t>(__popc(m8));
+            const uint32_t pair_n = n8 + static_cast<uint32_t>(__shfl_xor(static_cast<int>(n8), 16, 32));
+            const uint32_t peer_m8 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(m8), 16, 32));
+            if (hi16 == 0) s_gtake[(wave << 4) + row] = pair_n;
+            __syncthreads();
+            if (tid < kQBlockRows && ((multi_mask >> tid) & 1u) != 0u) {
+                s_tie_cnt[tid] = k2_group_tie_alloc(
+                    static_cast<uint32_t>(s_rem[tid] > 0 ? s_rem[tid] : 0), s_tie_cnt[tid],
+                    tid, s_gtake, s_gbase);
+            }
+            __syncthreads();
+            const uint32_t take = s_gtake[(wave << 4) + row];
+            if (take != 0u) {
+                uint32_t rank_pack = 0u;
+                uint32_t keep = k2_tile_lowest_take_bits(m8, peer_m8, hi16, take, rank_pack);
+                // Ties own the output tail [topk - need, topk); strictly-greater keys never enter it.
+                const uint32_t base = static_cast<uint32_t>(topk - static_cast<int32_t>(need_r)) +
+                                      s_gbase[(wave << 4) + row];
+                while (keep != 0u) {
+                    const uint32_t bit = keep & (0u - keep);
+                    keep ^= bit;
+                    const int v = __ffs(static_cast<int>(bit)) - 1;
+                    const uint32_t rank = (rank_pack >> (v << 2)) & 0xFu;
+                    my_out_idx[base + rank] =
+                        static_cast<int32_t>(tile_abs + static_cast<uint32_t>((v << 1) | hi16));
+                }
+            }
+            __syncthreads();
+        }
+        if (tid < kQBlockRows && ((multi_mask >> tid) & 1u) != 0u) {
+            s_out[tid] += static_cast<int32_t>(s_tie_cnt[tid]);
+        }
         __syncthreads();
     }
 
@@ -3126,7 +3236,6 @@ int launch_scan_impl(
     float           tau_margin,
     OpusK2Cand*     d_out_cands,
     uint32_t*       d_cand_cnt,
-    uint32_t*       d_tie_cnt,
     uint32_t*       d_overflow,
     uint32_t        cand_cap,
     uint32_t        topk_u,
@@ -3158,7 +3267,7 @@ int launch_scan_impl(
         stream,
         d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau, d_vis, d_idx_k_i4,
         M, past_len, key_base, n_keys, tiles_per_wave, wgs_per_qb, tau_margin,
-        d_out_cands, d_cand_cnt, d_tie_cnt, d_overflow, cand_cap, topk_u,
+        d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
         d_dense_scores, score_stride);
     return static_cast<int>(hipGetLastError());
 }
@@ -3594,7 +3703,7 @@ int launch_opus_k2_int4_wmma_dsa_scan(
     }
 
     const uint32_t topk_u = (params.topk > 0) ? static_cast<uint32_t>(params.topk) : 0u;
-    uint32_t* d_tie_eff = params.emit_dense_scores ? nullptr : d_tie_cnt;
+    // (tie_cnt scratch slot stays zero-initialized by prep; the scan kernel no longer needs it.)
 
     if (params.q_bits == 8) {
         if (params.causal) {
@@ -3602,24 +3711,24 @@ int launch_opus_k2_int4_wmma_dsa_scan(
                 ? launch_scan_impl<8, true, true>(
                     d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau_eff, params.d_vis_limit,
                     params.d_idx_k_i4, params.M, params.past_len, params.key_base, params.n_keys,
-                    eff_margin, d_cands, d_cand_cnt, d_tie_eff, d_overflow, params.cand_cap, topk_u,
+                    eff_margin, d_cands, d_cand_cnt, d_overflow, params.cand_cap, topk_u,
                     params.d_dense_scores, params.score_stride, stream)
                 : launch_scan_impl<8, true, false>(
                     d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau_eff, params.d_vis_limit,
                     params.d_idx_k_i4, params.M, params.past_len, params.key_base, params.n_keys,
-                    eff_margin, d_cands, d_cand_cnt, d_tie_eff, d_overflow, params.cand_cap, topk_u,
+                    eff_margin, d_cands, d_cand_cnt, d_overflow, params.cand_cap, topk_u,
                     params.d_dense_scores, params.score_stride, stream);
         } else {
             rc = params.emit_dense_scores
                 ? launch_scan_impl<8, false, true>(
                     d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau_eff, params.d_vis_limit,
                     params.d_idx_k_i4, params.M, params.past_len, params.key_base, params.n_keys,
-                    eff_margin, d_cands, d_cand_cnt, d_tie_eff, d_overflow, params.cand_cap, topk_u,
+                    eff_margin, d_cands, d_cand_cnt, d_overflow, params.cand_cap, topk_u,
                     params.d_dense_scores, params.score_stride, stream)
                 : launch_scan_impl<8, false, false>(
                     d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau_eff, params.d_vis_limit,
                     params.d_idx_k_i4, params.M, params.past_len, params.key_base, params.n_keys,
-                    eff_margin, d_cands, d_cand_cnt, d_tie_eff, d_overflow, params.cand_cap, topk_u,
+                    eff_margin, d_cands, d_cand_cnt, d_overflow, params.cand_cap, topk_u,
                     params.d_dense_scores, params.score_stride, stream);
         }
     } else {
@@ -3628,24 +3737,24 @@ int launch_opus_k2_int4_wmma_dsa_scan(
                 ? launch_scan_impl<12, true, true>(
                     d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau_eff, params.d_vis_limit,
                     params.d_idx_k_i4, params.M, params.past_len, params.key_base, params.n_keys,
-                    eff_margin, d_cands, d_cand_cnt, d_tie_eff, d_overflow, params.cand_cap, topk_u,
+                    eff_margin, d_cands, d_cand_cnt, d_overflow, params.cand_cap, topk_u,
                     params.d_dense_scores, params.score_stride, stream)
                 : launch_scan_impl<12, true, false>(
                     d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau_eff, params.d_vis_limit,
                     params.d_idx_k_i4, params.M, params.past_len, params.key_base, params.n_keys,
-                    eff_margin, d_cands, d_cand_cnt, d_tie_eff, d_overflow, params.cand_cap, topk_u,
+                    eff_margin, d_cands, d_cand_cnt, d_overflow, params.cand_cap, topk_u,
                     params.d_dense_scores, params.score_stride, stream);
         } else {
             rc = params.emit_dense_scores
                 ? launch_scan_impl<12, false, true>(
                     d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau_eff, params.d_vis_limit,
                     params.d_idx_k_i4, params.M, params.past_len, params.key_base, params.n_keys,
-                    eff_margin, d_cands, d_cand_cnt, d_tie_eff, d_overflow, params.cand_cap, topk_u,
+                    eff_margin, d_cands, d_cand_cnt, d_overflow, params.cand_cap, topk_u,
                     params.d_dense_scores, params.score_stride, stream)
                 : launch_scan_impl<12, false, false>(
                     d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau_eff, params.d_vis_limit,
                     params.d_idx_k_i4, params.M, params.past_len, params.key_base, params.n_keys,
-                    eff_margin, d_cands, d_cand_cnt, d_tie_eff, d_overflow, params.cand_cap, topk_u,
+                    eff_margin, d_cands, d_cand_cnt, d_overflow, params.cand_cap, topk_u,
                     params.d_dense_scores, params.score_stride, stream);
         }
     }

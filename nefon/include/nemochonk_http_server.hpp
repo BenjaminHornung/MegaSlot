@@ -5489,6 +5489,33 @@ inline OpenAILogprobsOptions parse_openai_logprobs_options(const nlohmann::json&
     return opts;
 }
 
+// W19-R4 (2b): OpenAI `n` validation. `n` absent/null/1 is accepted; `n > 1` is rejected with an
+// actionable 400 instead of being silently ignored (`n < 1` is rejected like OpenAI does).
+inline bool validate_openai_n_param(const nlohmann::json& body, std::string& out_error) {
+    out_error.clear();
+    if (!body.is_object()) return true;
+    const auto it = body.find("n");
+    if (it == body.end() || it->is_null()) return true;
+    if (it->is_boolean() || !it->is_number()) {
+        out_error = "Invalid 'n': expected an integer >= 1";
+        return false;
+    }
+    const double n = it->get<double>();
+    if (!std::isfinite(n) || std::floor(n) != n) {
+        out_error = "Invalid 'n': expected an integer >= 1";
+        return false;
+    }
+    if (n > 1.0) {
+        out_error = "n > 1 is not supported; send parallel requests to use continuous batching";
+        return false;
+    }
+    if (n < 1.0) {
+        out_error = "Invalid 'n': expected an integer >= 1";
+        return false;
+    }
+    return true;
+}
+
 struct TopLogprobItem {
     std::string token;
     double logprob = 0.0;
@@ -5916,6 +5943,12 @@ struct NemoChonkGenResult {
     double infgram_hit_rate = 0.0;
     // W8-11: OpenAI-compatible token logprobs (empty / zero allocations when disabled).
     std::vector<TokenLogprobEntry> logprobs;
+    // W19-R4: scheduler observability + W19-B3 coalesced-batch provenance.
+    double queue_ms = 0.0;                    // wall time waiting for the PriorityTurnGate lease
+    double park_ms = 0.0;                     // wall time parked in the coalescing rendezvous
+    int batch_size = 1;                       // 1 = plain B=1 generation
+    uint64_t batch_steps = 0;                 // forward_batch_decode steps this row took part in
+    size_t batch_shared_prefix_len = 0;       // shared prompt length P of the coalesced prefill
 };
 
 // PR 3: CLM sidecar learning must skip loop/tool-flood stops, NEVER normal finish_reason=="length".
@@ -7090,6 +7123,225 @@ inline nlohmann::json build_queue_snapshot_json(const ServerQueueSnapshot& s) {
     };
 }
 
+// ============================================================================
+// W19-B3: Shared-Prefix Micro-Batch Coalescing (identical-prompt cohorts, B = 2..8)
+// ============================================================================
+inline constexpr int kBatchCoalesceMaxMs = 20;
+inline constexpr int kBatchCoalesceMaxSlots = 8;
+inline constexpr size_t kLiveExactReuseMinPromptTokens = 16;
+
+inline int resolve_batch_coalesce_ms(const char* raw = nullptr) noexcept {
+    const char* s = raw ? raw : hf::env::get("NEFON_BATCH_COALESCE_MS");
+    if (!s || !s[0]) return 0;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s || v <= 0) return 0;
+    return static_cast<int>(std::min<long>(v, static_cast<long>(kBatchCoalesceMaxMs)));
+}
+
+inline uint64_t batch_cohort_mix64(uint64_t h, uint64_t v) noexcept {
+    h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+    h *= 0xBF58476D1CE4E5B9ULL;
+    return h ^ (h >> 29);
+}
+
+inline uint64_t batch_cohort_key(const std::vector<int64_t>& prompt_tokens,
+                                 const std::string& lora_name,
+                                 int lora_phase,
+                                 int decensor_mode,
+                                 int priority,
+                                 bool start_in_think,
+                                 const std::string& reasoning_effort) noexcept {
+    uint64_t h = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(prompt_tokens.size());
+    for (size_t i = 0; i < prompt_tokens.size(); ++i) {
+        h = batch_cohort_mix64(
+            h, static_cast<uint64_t>(prompt_tokens[i]) ^ (static_cast<uint64_t>(i) * 0xD6E8FEB86659FD93ULL));
+    }
+    h = batch_cohort_mix64(h, static_cast<uint64_t>(lora_name.size()));
+    for (unsigned char c : lora_name) h = batch_cohort_mix64(h, c);
+    h = batch_cohort_mix64(h, static_cast<uint64_t>(lora_phase));
+    h = batch_cohort_mix64(h, static_cast<uint64_t>(decensor_mode));
+    h = batch_cohort_mix64(h, static_cast<uint64_t>(priority));
+    h = batch_cohort_mix64(h, start_in_think ? 1u : 0u);
+    for (unsigned char c : reasoning_effort) h = batch_cohort_mix64(h, c);
+    return h;
+}
+
+inline bool batch_coalesce_request_eligible(const NemoChonkGenParams& params,
+                                            size_t prompt_tokens,
+                                            bool has_tools,
+                                            bool forced_generation,
+                                            bool is_stream,
+                                            bool has_on_token,
+                                            bool clm_residual_active) {
+    if (prompt_tokens == 0 || is_stream || has_on_token) return false;
+    if (has_tools || forced_generation) return false;
+    if (params.response_format.active() || params.return_logprobs || params.persistent_mode) return false;
+    if (!params.logit_bias.empty() || !params.forced_after_think.empty()) return false;
+    if (!params.prefill_forced_prefix.empty() || !params.cache_breakpoints.empty()) return false;
+    if (params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f ||
+        params.repetition_penalty != 1.0f) {
+        return false;
+    }
+    if (params.nowait_bias > 0.0f || params.think_close_ramp > 0.0f ||
+        params.mtp_think_exit_prob > 0.0f || params.entropy_think_exit > 0.0f) {
+        return false;
+    }
+    if (clm_residual_active) return false;
+    return true;
+}
+
+struct BatchCoalesceJob {
+    uint64_t rid = 0;
+    const std::vector<int64_t>* prompt_ids = nullptr;
+    NemoChonkGenParams params;
+    uint64_t* rng_state = nullptr;
+    std::function<bool()> cancel_check;
+    uint64_t live_turn_seq = 0;
+    std::shared_ptr<const RuntimeConfig> rc;
+    std::string client_name;
+    bool is_anthropic = false;
+    std::chrono::steady_clock::time_point join_tp{};
+    NemoChonkGenResult result;
+    std::string error;
+    bool done = false;
+};
+
+// Single-mutex rendezvous registry. The leader never holds `mtx_` while acquiring the turn gate
+// or touching the engine, so there is no lock-order edge to the rest of the server.
+class BatchCohortRegistry {
+public:
+    struct Cohort {
+        uint64_t key = 0;
+        const std::vector<int64_t>* anchor_prompt = nullptr;
+        std::vector<BatchCoalesceJob*> members;
+        std::chrono::steady_clock::time_point deadline{};
+        std::chrono::steady_clock::time_point close_tp{};
+        bool closed = false;
+    };
+
+    std::shared_ptr<Cohort> join(uint64_t key,
+                                 const std::vector<int64_t>& prompt,
+                                 BatchCoalesceJob* job,
+                                 int max_slots,
+                                 int coalesce_ms,
+                                 bool& out_is_leader) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        const auto now = std::chrono::steady_clock::now();
+        auto it = cohorts_.find(key);
+        if (it != cohorts_.end()) {
+            const std::shared_ptr<Cohort>& c = it->second;
+            if (c && !c->closed && now < c->deadline &&
+                static_cast<int>(c->members.size()) < max_slots &&
+                c->anchor_prompt && *c->anchor_prompt == prompt) {
+                c->members.push_back(job);
+                out_is_leader = false;
+                cv_.notify_all();
+                return c;
+            }
+        }
+        auto c = std::make_shared<Cohort>();
+        c->key = key;
+        c->anchor_prompt = &prompt;
+        c->members.push_back(job);
+        c->deadline = now + std::chrono::milliseconds(std::max(1, coalesce_ms));
+        cohorts_[key] = c;
+        out_is_leader = true;
+        return c;
+    }
+
+    bool leave_if_open(const std::shared_ptr<Cohort>& c, BatchCoalesceJob* job) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!c || c->closed) return false;
+        auto& m = c->members;
+        auto it = std::find(m.begin(), m.end(), job);
+        if (it != m.end()) m.erase(it);
+        if (m.empty()) cohorts_.erase(c->key);
+        cv_.notify_all();
+        return true;
+    }
+
+    std::vector<BatchCoalesceJob*> wait_and_close(const std::shared_ptr<Cohort>& c,
+                                                  int max_slots,
+                                                  const std::function<bool()>& leader_cancel,
+                                                  const std::atomic<bool>& stop_flag) {
+        std::unique_lock<std::mutex> lk(mtx_);
+        cv_.wait_until(lk, c->deadline, [&] {
+            return c->closed ||
+                   static_cast<int>(c->members.size()) >= max_slots ||
+                   stop_flag.load(std::memory_order_acquire) ||
+                   (leader_cancel && leader_cancel());
+        });
+        c->closed = true;
+        c->close_tp = std::chrono::steady_clock::now();
+        auto it = cohorts_.find(c->key);
+        if (it != cohorts_.end() && it->second == c) cohorts_.erase(it);
+        cv_.notify_all();
+        return c->members;
+    }
+
+    // true: `job.done` is set and `job.result` / `job.error` may be read.
+    // false: the job left its still-open cohort (cancelled / server stop) and must run standalone.
+    bool wait_peer(const std::shared_ptr<Cohort>& c,
+                   BatchCoalesceJob& job,
+                   const std::function<bool()>& cancel_check,
+                   const std::atomic<bool>& stop_flag) {
+        std::unique_lock<std::mutex> lk(mtx_);
+        cv_.wait(lk, [&] {
+            return job.done ||
+                   (!c->closed &&
+                    (stop_flag.load(std::memory_order_acquire) || (cancel_check && cancel_check())));
+        });
+        if (!job.done && c->closed) {
+            cv_.wait(lk, [&] { return job.done; });
+        }
+        if (job.done) return true;
+        auto& m = c->members;
+        auto it = std::find(m.begin(), m.end(), &job);
+        if (it != m.end()) m.erase(it);
+        if (m.empty()) cohorts_.erase(c->key);
+        cv_.notify_all();
+        return false;
+    }
+
+    void complete(const std::shared_ptr<Cohort>& c, const char* incomplete_error) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (c) {
+            for (BatchCoalesceJob* j : c->members) {
+                if (!j->done) {
+                    if (j->error.empty() && incomplete_error) j->error = incomplete_error;
+                    j->done = true;
+                }
+            }
+        }
+        cv_.notify_all();
+    }
+
+    void notify_all() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        cv_.notify_all();
+    }
+
+    size_t open_cohorts() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return cohorts_.size();
+    }
+
+private:
+    mutable std::mutex mtx_;
+    std::condition_variable cv_;
+    std::unordered_map<uint64_t, std::shared_ptr<Cohort>> cohorts_;
+};
+
+// W19-R4 (2d): scheduler / batch provenance fields shared by every `timings` JSON object.
+inline void append_batch_timing_json(nlohmann::json& timings, const NemoChonkGenResult& res) {
+    timings["queue_ms"] = res.queue_ms;
+    timings["park_ms"] = res.park_ms;
+    timings["batch_size"] = res.batch_size;
+    timings["batch_steps"] = res.batch_steps;
+    timings["batch_shared_prefix_len"] = res.batch_shared_prefix_len;
+}
+
 class NemoChonkHttpServer {
 public:
     NemoChonkHttpServer(NemoChonkEngine& engine,
@@ -7247,6 +7499,36 @@ private:
         const std::string& lora_adapter = {},
         int lora_phase_override = -1);
 
+    NemoChonkGenResult run_generation_impl(
+        uint64_t rid,
+        const std::vector<int64_t>& prompt_ids,
+        const NemoChonkGenParams& params,
+        const nlohmann::json& tools,
+        const std::string& forced_tool_name,
+        uint64_t& rng_state,
+        const std::function<bool(int64_t)>& on_token,
+        bool is_anthropic,
+        bool is_stream,
+        const std::function<bool()>& cancel_check,
+        const std::function<bool(size_t)>& on_prefill_done,
+        uint64_t live_turn_seq,
+        const std::shared_ptr<const RuntimeConfig>& rc,
+        const std::string& client_name,
+        const std::function<void(const TokenLogprobEntry&)>& on_logprob,
+        bool allow_coalesce);
+
+    bool batch_coalesce_active() const;
+    int batch_cohort_cap() const noexcept;
+    void run_cohort_batch(const std::vector<BatchCoalesceJob*>& members,
+                          std::chrono::steady_clock::time_point cohort_close_tp);
+    void record_batch_row_stats(const BatchCoalesceJob& job,
+                                const NemoChonkGenResult& res,
+                                size_t actual_reused,
+                                bool count_prefill_time);
+    bool live_exact_reusable(const std::vector<int64_t>& prompt_ids, const NemoChonkGenParams& params);
+    void live_exact_record(const std::vector<int64_t>& prompt_ids, bool expect_think);
+    void live_exact_clear();
+
     int effective_max_ctx() const;
     void save_clm_tier1_on_shutdown();
     struct ClmIngestJob {
@@ -7271,6 +7553,19 @@ private:
     int mtp_draft_k_ = 3;
     PriorityTurnGate turn_gate_;
     std::atomic<int> waiting_real_requests_{0};
+    BatchCohortRegistry batch_cohorts_;
+    std::atomic<uint64_t> batch_fail_streak_{0};
+    std::atomic<bool> batch_coalesce_disabled_{false};
+    std::atomic<bool> last_expect_think_{false};
+    mutable std::mutex live_exact_mtx_;
+    bool live_exact_valid_ = false;
+    std::vector<int64_t> live_exact_tokens_;
+    std::vector<float> live_exact_logits_;
+    std::string live_exact_lora_name_;
+    LoRAPhaseGate live_exact_lora_phase_ = LoRAPhaseGate::All;
+    Hash128 live_exact_decensor_{};
+    int live_exact_ring_slot_ = 0;
+    bool live_exact_expect_think_ = false;
     mutable std::mutex pinned_lora_mtx_;
     std::string pinned_lora_;
     std::atomic<float> slot0_saved_alpha_{1.0f};
