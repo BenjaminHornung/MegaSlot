@@ -1908,7 +1908,7 @@ int32_t MuseGlimmerEngine::forward_chunk(
     }
     launch_mg_rmsnorm(d_x_, nullptr, d_x_, M, H, cfg_.rms_norm_eps, stream_);
 
-    const bool do_prof = (M == 16 && d_past_len == nullptr && std::getenv("NEFON_MUSE_PROFILE") != nullptr);
+    const bool do_prof = ((M == 16 || M >= 256) && d_past_len == nullptr && std::getenv("NEFON_MUSE_PROFILE") != nullptr);
     double prof_qkv = 0, prof_attn = 0, prof_wo = 0, prof_ffn_gu = 0, prof_ffn_dn = 0;
     cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev2 = nullptr, ev3 = nullptr, ev4 = nullptr, ev5 = nullptr;
     if (do_prof) {
@@ -1941,10 +1941,10 @@ int32_t MuseGlimmerEngine::forward_chunk(
     }
     if (do_prof) {
         static int prof_cnt = 0;
-        if ((prof_cnt++ & 7) == 0) {
+        if (M >= 256 || (prof_cnt++ & 7) == 0) {
             std::fprintf(stderr,
-                         "[VerifyProfile M=16 past=%d] qkv=%.2fms attn=%.2fms wo=%.2fms ffn_gu=%.2fms ffn_dn=%.2fms sum=%.2fms\n",
-                         past_len, prof_qkv, prof_attn, prof_wo, prof_ffn_gu, prof_ffn_dn,
+                         "[LayerProfile M=%d past=%d] qkv=%.2fms attn=%.2fms wo=%.2fms ffn_gu=%.2fms ffn_dn=%.2fms sum=%.2fms\n",
+                         M, past_len, prof_qkv, prof_attn, prof_wo, prof_ffn_gu, prof_ffn_dn,
                          prof_qkv + prof_attn + prof_wo + prof_ffn_gu + prof_ffn_dn);
         }
         cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2);
@@ -2097,11 +2097,16 @@ void MuseGlimmerEngine::forward_layer_impl(
                                         lw.wk.type == lw.wv.type);
             const bool iq_quad_ok = (allow_iq_quad && wq_iq && wg_iq && wk_iq && wv_iq &&
                                      lw.wq.is_iq_t32 && lw.wgate.is_iq_t32 && lw.wk.is_iq_t32 && lw.wv.is_iq_t32 &&
-                                     lw.wq.type == lw.wgate.type && lw.wq.type == lw.wk.type && lw.wq.type == lw.wv.type &&
-                                     ggml_q::launch_ggml_iq_t32_quad_q8_in(
-                                         lw.wq.type, lw.wq.ptr, lw.wgate.ptr, lw.wk.ptr, lw.wv.ptr,
-                                         d_x_i8_, d_x_scale_, d_q_, d_gate_, d_k_, d_v_,
-                                         M, QD, QD, KVD, KVD, H, stream_));
+                                     ((lw.wq.type == lw.wgate.type && lw.wq.type == lw.wk.type && lw.wq.type == lw.wv.type &&
+                                       ggml_q::launch_ggml_iq_t32_quad_q8_in(
+                                           lw.wq.type, lw.wq.ptr, lw.wgate.ptr, lw.wk.ptr, lw.wv.ptr,
+                                           d_x_i8_, d_x_scale_, d_q_, d_gate_, d_k_, d_v_,
+                                           M, QD, QD, KVD, KVD, H, stream_)) ||
+                                      ggml_q::launch_ggml_iq_t32_mixed_quad_q8_in(
+                                          lw.wq.type, lw.wq.ptr, lw.wgate.type, lw.wgate.ptr,
+                                          lw.wk.type, lw.wk.ptr, lw.wv.type, lw.wv.ptr,
+                                          d_x_i8_, d_x_scale_, d_q_, d_gate_, d_k_, d_v_,
+                                          M, QD, QD, KVD, KVD, H, stream_)));
             auto run_kv_pair_or_sep = [&](cudaStream_t s_k, cudaStream_t s_v) {
                 if (allow_kv_pair &&
                     ggml_q::launch_ggml_iq_t32_quad_q8_in(
@@ -2118,11 +2123,16 @@ void MuseGlimmerEngine::forward_layer_impl(
             if (iq_quad_ok) {
                 // All 4 QKV+Gate projections computed in one fused launch.
             } else if (allow_iq_quad && wq_iq && wg_iq && lw.wq.is_iq_t32 && lw.wgate.is_iq_t32 &&
-                       lw.wq.type == lw.wgate.type &&
-                       ggml_q::launch_ggml_iq_t32_quad_q8_in(
-                           lw.wq.type, lw.wq.ptr, lw.wgate.ptr, nullptr, nullptr,
-                           d_x_i8_, d_x_scale_, d_q_, d_gate_, nullptr, nullptr,
-                           M, QD, QD, 0, 0, H, stream_)) {
+                       ((lw.wq.type == lw.wgate.type &&
+                         ggml_q::launch_ggml_iq_t32_quad_q8_in(
+                             lw.wq.type, lw.wq.ptr, lw.wgate.ptr, nullptr, nullptr,
+                             d_x_i8_, d_x_scale_, d_q_, d_gate_, nullptr, nullptr,
+                             M, QD, QD, 0, 0, H, stream_)) ||
+                        ggml_q::launch_ggml_iq_t32_mixed_quad_q8_in(
+                            lw.wq.type, lw.wq.ptr, lw.wgate.type, lw.wgate.ptr,
+                            0, nullptr, 0, nullptr,
+                            d_x_i8_, d_x_scale_, d_q_, d_gate_, nullptr, nullptr,
+                            M, QD, QD, 0, 0, H, stream_))) {
                 run_kv_pair_or_sep(stream_, stream_);
             } else if (all_q8 && aux_stream_ != nullptr && std::getenv("NEFON_NO_PAR_STREAMS") == nullptr) {
                 (void)cudaEventRecord(fork_ev_, stream_);
@@ -2152,7 +2162,15 @@ void MuseGlimmerEngine::forward_layer_impl(
             if (!has_pre_bf16) {
                 launch_mg_rmsnorm_bf16(d_x_, lw.attn_norm, d_x_bf16_, M, H, cfg_.rms_norm_eps, stream_);
             }
-            if (lw.wq.is_q4k_t16 || lw.wgate.is_q4k_t16 || lw.wk.is_q4k_t16 || lw.wv.is_q4k_t16 ||
+            if (lw.wq.is_iq_t32 && lw.wgate.is_iq_t32 && lw.wk.is_iq_t32 && lw.wv.is_iq_t32 &&
+                M >= muse_iq_rocblas_min_m() && (QD & 127) == 0 && (KVD & 127) == 0 &&
+                ggml_q::launch_ggml_iq_t32_mixed_quad_bf16_in(
+                    lw.wq.type, lw.wq.ptr, lw.wgate.type, lw.wgate.ptr,
+                    lw.wk.type, lw.wk.ptr, lw.wv.type, lw.wv.ptr,
+                    d_x_bf16_, d_q_, d_gate_, d_k_, d_v_,
+                    M, QD, QD, KVD, KVD, H, stream_)) {
+                // All 4 BF16 WMMA QKV+Gate projections computed in one fused launch (zero memsets/atomics).
+            } else if (lw.wq.is_q4k_t16 || lw.wgate.is_q4k_t16 || lw.wk.is_q4k_t16 || lw.wv.is_q4k_t16 ||
                 lw.wq.is_iq_t32 || lw.wgate.is_iq_t32 || lw.wk.is_iq_t32 || lw.wv.is_iq_t32) {
                 linear_bf16_in(lw.wq, d_x_bf16_, d_q_, M);
                 linear_bf16_in(lw.wgate, d_x_bf16_, d_gate_, M);

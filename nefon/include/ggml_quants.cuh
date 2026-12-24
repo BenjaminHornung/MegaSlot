@@ -228,6 +228,24 @@ bool launch_ggml_iq_t32_quad_q8_in(
     float* y0_f32, float* y1_f32, float* y2_f32, float* y3_f32,
     int M, int N0, int N1, int N2, int N3, int K, cudaStream_t stream);
 
+bool launch_ggml_iq_t32_mixed_quad_q8_in(
+    uint32_t t0, const void* W0_t32,
+    uint32_t t1, const void* W1_t32,
+    uint32_t t2, const void* W2_t32,
+    uint32_t t3, const void* W3_t32,
+    const int8_t* x_i8, const float* x_scale,
+    float* y0_f32, float* y1_f32, float* y2_f32, float* y3_f32,
+    int M, int N0, int N1, int N2, int N3, int K, cudaStream_t stream);
+
+bool launch_ggml_iq_t32_mixed_quad_bf16_in(
+    uint32_t t0, const void* W0_t32,
+    uint32_t t1, const void* W1_t32,
+    uint32_t t2, const void* W2_t32,
+    uint32_t t3, const void* W3_t32,
+    const __nv_bfloat16* x_bf16,
+    float* y0_f32, float* y1_f32, float* y2_f32, float* y3_f32,
+    int M, int N0, int N1, int N2, int N3, int K, cudaStream_t stream);
+
 void repack_iq_to_t32_cpu(uint32_t type, const void* src, void* dst, int N, int K);
 
 bool launch_ggml_iq_gate_up_silu_q8_in(

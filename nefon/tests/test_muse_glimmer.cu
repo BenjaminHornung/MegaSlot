@@ -1799,6 +1799,168 @@ int main() {
         cublasDestroy(cublas);
     }
 
+    // 16 & 17. Parity tests: mixed-type IQ_T32 quad Q8-in (M=16) and WMMA BF16 prefill (M=192, M=48)
+    // vs separate single-matrix IQ_T32 launches across heterogeneous types (IQ3_XXS, IQ2_XXS, IQ1_M, Q8_0).
+    {
+        const uint32_t types[4] = {
+            uint32_t(GgmlType::IQ3_XXS),
+            uint32_t(GgmlType::IQ2_XXS),
+            uint32_t(GgmlType::Q8_0),
+            uint32_t(GgmlType::IQ1_M)
+        };
+        const int Ns[4] = {256, 256, 128, 128};
+        const int K = 512;
+        const size_t sb_bytes[4] = {98, 66, 272, 56};
+        std::mt19937 rng20(2026);
+        void* d_W[4] = {nullptr, nullptr, nullptr, nullptr};
+        for (int i = 0; i < 4; ++i) {
+            const size_t nbytes = size_t(Ns[i]) * size_t(K >> 8) * sb_bytes[i];
+            std::vector<uint8_t> raw(nbytes), t32(nbytes);
+            for (size_t b = 0; b < nbytes; ++b) raw[b] = uint8_t(rng20() & 0xFFu);
+            // Make half-precision scales small finite numbers to prevent NaN/Inf in random bit patterns.
+            const int n_sb_tot = Ns[i] * (K >> 8);
+            for (int sb = 0; sb < n_sb_tot; ++sb) {
+                uint8_t* p = raw.data() + size_t(sb) * sb_bytes[i];
+                const __half hsmall = __float2half(0.05f);
+                uint16_t hbits = 0;
+                std::memcpy(&hbits, &hsmall, sizeof(hbits));
+                if (types[i] == uint32_t(GgmlType::Q8_0)) {
+                    for (int g = 0; g < 8; ++g) std::memcpy(p + g * 34, &hbits, 2);
+                } else if (types[i] == uint32_t(GgmlType::IQ1_M)) {
+                    // IQ1_M packs FP16 d across the top 4 bits of each uint16_t in scales[0..3] (bytes 48..55).
+                    for (int s = 0; s < 4; ++s) {
+                        p[48 + s * 2 + 1] = uint8_t((p[48 + s * 2 + 1] & 0x0Fu) | (((hbits >> (s * 4)) & 0x0Fu) << 4));
+                    }
+                } else {
+                    std::memcpy(p, &hbits, 2);
+                }
+            }
+            ggml_q::repack_iq_to_t32_cpu(types[i], raw.data(), t32.data(), Ns[i], K);
+            HF_CUDA_CHECK(cudaMalloc(&d_W[i], nbytes));
+            HF_CUDA_CHECK(cudaMemcpy(d_W[i], t32.data(), nbytes, cudaMemcpyHostToDevice));
+        }
+
+        // Test 20: M=16 mixed-type quad Q8-in
+        {
+            const int M = 16;
+            std::vector<int8_t> hx_i8(size_t(M) * K);
+            std::vector<float> hx_sc(size_t(M) * (K >> 5));
+            std::uniform_int_distribution<int> idist(-120, 120);
+            std::uniform_real_distribution<float> fdist(0.01f, 0.2f);
+            for (auto& v : hx_i8) v = int8_t(idist(rng20));
+            for (auto& v : hx_sc) v = fdist(rng20);
+
+            int8_t* dx_i8 = nullptr;
+            float* dx_sc = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dx_i8, hx_i8.size()));
+            HF_CUDA_CHECK(cudaMalloc(&dx_sc, hx_sc.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMemcpy(dx_i8, hx_i8.data(), hx_i8.size(), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dx_sc, hx_sc.data(), hx_sc.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            float* dy_quad[4] = {};
+            float* dy_ref[4]  = {};
+            for (int i = 0; i < 4; ++i) {
+                HF_CUDA_CHECK(cudaMalloc(&dy_quad[i], size_t(M) * Ns[i] * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&dy_ref[i],  size_t(M) * Ns[i] * sizeof(float)));
+            }
+            const bool ran_q = ggml_q::launch_ggml_iq_t32_mixed_quad_q8_in(
+                types[0], d_W[0], types[1], d_W[1], types[2], d_W[2], types[3], d_W[3],
+                dx_i8, dx_sc, dy_quad[0], dy_quad[1], dy_quad[2], dy_quad[3],
+                M, Ns[0], Ns[1], Ns[2], Ns[3], K, stream);
+            if (ran_q) {
+                for (int i = 0; i < 4; ++i) {
+                    const bool ok_ref = ggml_q::launch_ggml_iq_t32_linear_q8_in(
+                        types[i], d_W[i], dx_i8, dx_sc, dy_ref[i], M, Ns[i], K, stream);
+                    if (!ok_ref) { std::fprintf(stderr, "FAIL: iq_t32_linear_q8_in ref failed\n"); return 1; }
+                }
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                float max_diff = 0.0f, max_abs = 1e-6f;
+                double dot = 0.0, ng = 0.0, nr = 0.0;
+                for (int i = 0; i < 4; ++i) {
+                    std::vector<float> g(size_t(M) * Ns[i]), r(size_t(M) * Ns[i]);
+                    HF_CUDA_CHECK(cudaMemcpy(g.data(), dy_quad[i], g.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    HF_CUDA_CHECK(cudaMemcpy(r.data(), dy_ref[i],  r.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    for (size_t j = 0; j < g.size(); ++j) {
+                        if (std::isnan(g[j]) || std::isinf(g[j])) { max_diff = 999.0f; break; }
+                        max_diff = std::max(max_diff, std::fabs(g[j] - r[j]));
+                        max_abs  = std::max(max_abs,  std::fabs(r[j]));
+                        dot += double(g[j]) * double(r[j]);
+                        ng  += double(g[j]) * double(g[j]);
+                        nr  += double(r[j]) * double(r[j]);
+                    }
+                }
+                const float rel_err = max_diff / max_abs;
+                const double cos_sim = dot / (std::sqrt(ng) * std::sqrt(nr) + 1e-30);
+                std::printf("[test_muse_glimmer] IQ_T32 mixed-quad Q8-in (M=16): max_diff=%.7f rel=%.2e cos=%.7f\n",
+                            max_diff, rel_err, cos_sim);
+                if (rel_err > 1e-4f || cos_sim < 0.999999) {
+                    std::fprintf(stderr, "FAIL: IQ_T32 mixed-quad Q8-in max_diff=%.7f rel=%.2e cos=%.7f\n",
+                                 max_diff, rel_err, cos_sim);
+                    return 1;
+                }
+            }
+            for (int i = 0; i < 4; ++i) { cudaFree(dy_quad[i]); cudaFree(dy_ref[i]); }
+            cudaFree(dx_i8); cudaFree(dx_sc);
+        }
+
+        // Test 21: M=48 (BM64) and M=192 (BM128) mixed-type quad WMMA BF16 prefill
+        for (int M : {48, 192}) {
+            std::vector<__nv_bfloat16> hx_bf(size_t(M) * K);
+            std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+            for (auto& v : hx_bf) v = __float2bfloat16(fdist(rng20));
+            __nv_bfloat16* dx_bf = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dx_bf, hx_bf.size() * sizeof(__nv_bfloat16)));
+            HF_CUDA_CHECK(cudaMemcpy(dx_bf, hx_bf.data(), hx_bf.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+            float* dy_quad[4] = {};
+            float* dy_ref[4]  = {};
+            for (int i = 0; i < 4; ++i) {
+                HF_CUDA_CHECK(cudaMalloc(&dy_quad[i], size_t(M) * Ns[i] * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&dy_ref[i],  size_t(M) * Ns[i] * sizeof(float)));
+            }
+            const bool ran_bf = ggml_q::launch_ggml_iq_t32_mixed_quad_bf16_in(
+                types[0], d_W[0], types[1], d_W[1], types[2], d_W[2], types[3], d_W[3],
+                dx_bf, dy_quad[0], dy_quad[1], dy_quad[2], dy_quad[3],
+                M, Ns[0], Ns[1], Ns[2], Ns[3], K, stream);
+            if (ran_bf) {
+                for (int i = 0; i < 4; ++i) {
+                    const bool ok_ref = ggml_q::launch_ggml_iq_t32_linear_bf16_in(
+                        types[i], d_W[i], dx_bf, dy_ref[i], M, Ns[i], K,
+                        nullptr, 0, nullptr, nullptr, stream);
+                    if (!ok_ref) { std::fprintf(stderr, "FAIL: iq_t32_linear_bf16_in ref failed\n"); return 1; }
+                }
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                float max_diff = 0.0f, max_abs = 1e-6f;
+                double dot = 0.0, ng = 0.0, nr = 0.0;
+                for (int i = 0; i < 4; ++i) {
+                    std::vector<float> g(size_t(M) * Ns[i]), r(size_t(M) * Ns[i]);
+                    HF_CUDA_CHECK(cudaMemcpy(g.data(), dy_quad[i], g.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    HF_CUDA_CHECK(cudaMemcpy(r.data(), dy_ref[i],  r.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    for (size_t j = 0; j < g.size(); ++j) {
+                        if (std::isnan(g[j]) || std::isinf(g[j])) { max_diff = 999.0f; break; }
+                        max_diff = std::max(max_diff, std::fabs(g[j] - r[j]));
+                        max_abs  = std::max(max_abs,  std::fabs(r[j]));
+                        dot += double(g[j]) * double(r[j]);
+                        ng  += double(g[j]) * double(g[j]);
+                        nr  += double(r[j]) * double(r[j]);
+                    }
+                }
+                const float rel_err = max_diff / max_abs;
+                const double cos_sim = dot / (std::sqrt(ng) * std::sqrt(nr) + 1e-30);
+                std::printf("[test_muse_glimmer] IQ_T32 mixed-quad WMMA BF16 (M=%d): max_diff=%.7f rel=%.2e cos=%.7f\n",
+                            M, max_diff, rel_err, cos_sim);
+                if (rel_err > 1e-4f || cos_sim < 0.999999) {
+                    std::fprintf(stderr, "FAIL: IQ_T32 mixed-quad WMMA BF16 (M=%d) max_diff=%.7f rel=%.2e cos=%.7f\n",
+                                 M, max_diff, rel_err, cos_sim);
+                    return 1;
+                }
+            }
+            for (int i = 0; i < 4; ++i) { cudaFree(dy_quad[i]); cudaFree(dy_ref[i]); }
+            cudaFree(dx_bf);
+        }
+        for (int i = 0; i < 4; ++i) cudaFree(d_W[i]);
+    }
+
     cudaStreamDestroy(stream);
     std::printf("[test_muse_glimmer] ALL PASSED\n");
     return 0;
