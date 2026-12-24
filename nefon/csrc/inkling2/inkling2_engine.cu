@@ -175,7 +175,9 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
         st.is_global    = !sl.is_local;
         st.use_kvarn_kv = st.is_global && use_kvarn_global;
         st.use_int8_kv  = st.is_global && !st.use_kvarn_kv && opts_.int8_global_kv && (D == 128);
-        st.cache_slots  = st.is_global ? opts_.max_seq_len : cfg.sliding_window_size;
+        // SWA ring must hold `sliding_window_size + max_chunk_tokens` so writing a chunk of up to
+        // `max_chunk_tokens` tokens never overwrites keys still inside query 0's sliding window.
+        st.cache_slots  = st.is_global ? opts_.max_seq_len : (cfg.sliding_window_size + opts_.max_chunk_tokens);
 
         const size_t kv_elems = (size_t)st.cache_slots * H_kv * D;
         if (st.use_kvarn_kv) {
@@ -509,7 +511,7 @@ bool Inkling2Engine::capture_session_blob(
 
     Ink2SessionHeader hdr{};
     std::memcpy(hdr.magic, "INK2SESS", 8);
-    hdr.version = 1;
+    hdr.version = 2;
     hdr.cur_pos = cur_pos_;
     hdr.num_logical = uint32_t(logical_states_.size());
     hdr.int8_global_kv = (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2u
@@ -668,7 +670,7 @@ bool Inkling2Engine::load_session(
 
     Ink2SessionHeader hdr{};
     f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-    if (!f || std::memcmp(hdr.magic, "INK2SESS", 8) != 0 || hdr.version != 1) return false;
+    if (!f || std::memcmp(hdr.magic, "INK2SESS", 8) != 0 || hdr.version != 2) return false;
     if (hdr.cur_pos <= 0 || hdr.cur_pos > opts_.max_seq_len) return false;
     if (hdr.num_logical != logical_states_.size()) return false;
     const uint32_t expected_kv_mode = (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2u

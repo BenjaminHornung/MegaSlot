@@ -36,25 +36,31 @@ uint64_t xorshift64(uint64_t& state) {
 }
 
 // Stage-3 Question-Probed Sparse Exact Span Refresh for PHOTON C=4:
-// Scores 64-token spans in `middle` [mid_begin .. mid_end) against the query at the end of `tail`
-// using IDF-weighted unigram + bigram overlap, returning up to `max_tokens` exact tokens.
+// Scores overlapping 64-token spans (stride 32) in `middle` [mid_begin .. mid_end) against
+// the final user query tokens using squared-IDF + rare-identifier unigram/bigram overlap,
+// returning up to `max_tokens` exact tokens (prioritizing top-scoring spans before doc sort).
 std::vector<int32_t> select_photon_refresh_tokens(
     const std::vector<int32_t>& prompt_ids,
     size_t mid_begin,
     size_t mid_end,
     size_t max_spans,
-    size_t max_tokens = 320)
+    size_t max_tokens = 640)
 {
     if (max_spans == 0 || mid_end <= mid_begin + 64 || mid_end >= prompt_ids.size()) return {};
+    max_tokens = std::max(max_tokens, max_spans * 96);
 
     constexpr int32_t kSpecialStart = 200000;
-    const size_t tail_len = prompt_ids.size() - mid_end;
-    const size_t q_begin = prompt_ids.size() - std::min(tail_len, size_t(160));
+    // Focus query extraction on the final ~128 non-special tokens (the user's actual question)
+    // so preceding filler/code chunks inside `tail` do not drown out rare query identifiers.
+    size_t q_end = prompt_ids.size();
+    while (q_end > mid_end && prompt_ids[q_end - 1] >= kSpecialStart) --q_end;
+    const size_t q_window = std::min<size_t>(q_end - mid_end, size_t(128));
+    const size_t q_begin = q_end - q_window;
 
     std::unordered_set<int32_t> q_unigrams;
     std::unordered_set<uint64_t> q_bigrams;
     int32_t prev_tok = -1;
-    for (size_t i = q_begin; i < prompt_ids.size(); ++i) {
+    for (size_t i = q_begin; i < q_end; ++i) {
         const int32_t tok = prompt_ids[i];
         if (tok < 0 || tok >= kSpecialStart) {
             prev_tok = -1;
@@ -140,6 +146,8 @@ std::vector<int32_t> select_photon_refresh_tokens(
 
     std::unordered_map<int32_t, uint32_t> df;
     df.reserve(q_unigrams.size() * 2);
+    std::unordered_map<uint64_t, uint32_t> bdf;
+    bdf.reserve(q_bigrams.size() * 2);
 
     std::vector<std::vector<int32_t>> span_uni(num_spans);
     std::vector<std::vector<uint64_t>> span_bi(num_spans);
@@ -147,7 +155,7 @@ std::vector<int32_t> select_photon_refresh_tokens(
     std::unordered_set<uint64_t> seen_b;
 
     for (size_t s = 0; s < num_spans; ++s) {
-        const size_t sb = mid_begin + s * kSpanSize;
+        const size_t sb = mid_begin + s * kSpanStride;
         const size_t se = std::min(mid_end, sb + kSpanSize);
         seen_u.clear();
         seen_b.clear();
@@ -166,16 +174,27 @@ std::vector<int32_t> select_photon_refresh_tokens(
                 const uint64_t bg = (uint64_t(uint32_t(prev)) << 32) | uint32_t(tok);
                 if (q_bigrams.count(bg) && seen_b.insert(bg).second) {
                     span_bi[s].push_back(bg);
+                    bdf[bg] += 1;
                 }
             }
             prev = tok;
         }
     }
 
-    auto idf_of = [&](int32_t tok) -> float {
+    // Because spans overlap 2x, a unique occurrence in middle appears in <= 2 spans (rare_cap = 3).
+    auto weight_uni = [&](int32_t tok) -> float {
         auto it = df.find(tok);
         if (it == df.end() || it->second == 0 || it->second >= num_spans) return 0.0f;
-        return std::log((float(num_spans) + 1.0f) / (float(it->second) + 1.0f));
+        const float idf = std::log((float(num_spans) + 1.0f) / (float(it->second) + 1.0f));
+        const float rare_boost = (it->second <= 2) ? 4.0f : ((it->second <= 4) ? 2.0f : 1.0f);
+        return idf * idf * rare_boost;
+    };
+    auto weight_bi = [&](uint64_t bg) -> float {
+        auto it = bdf.find(bg);
+        if (it == bdf.end() || it->second == 0 || it->second >= num_spans) return 0.0f;
+        const float idf = std::log((float(num_spans) + 1.0f) / (float(it->second) + 1.0f));
+        const float rare_boost = (it->second <= 2) ? 6.0f : ((it->second <= 4) ? 2.5f : 1.0f);
+        return 2.0f * idf * idf * rare_boost;
     };
 
     std::vector<std::pair<float, size_t>> scored;
@@ -183,30 +202,37 @@ std::vector<int32_t> select_photon_refresh_tokens(
     for (size_t s = 0; s < num_spans; ++s) {
         if (span_uni[s].empty()) continue;
         float sc = 0.0f;
-        for (int32_t tok : span_uni[s]) sc += idf_of(tok);
-        for (uint64_t bg : span_bi[s]) {
-            const int32_t a = int32_t(uint32_t(bg >> 32));
-            const int32_t b = int32_t(uint32_t(bg & 0xFFFFFFFFu));
-            sc += 2.0f * (idf_of(a) + idf_of(b));
-        }
-        if (sc > 1.5f) scored.emplace_back(sc, s);
+        for (int32_t tok : span_uni[s]) sc += weight_uni(tok);
+        for (uint64_t bg : span_bi[s]) sc += weight_bi(bg);
+        if (sc > 2.0f) scored.emplace_back(sc, s);
     }
     if (scored.empty()) return {};
 
-    const size_t take = std::min(max_spans, scored.size());
-    std::partial_sort(scored.begin(), scored.begin() + take, scored.end(),
+    // Sort top candidates and greedily deduplicate overlapping windows so `max_spans` covers distinct regions.
+    const size_t cand_k = std::min(scored.size(), max_spans * 4);
+    std::partial_sort(scored.begin(), scored.begin() + cand_k, scored.end(),
                       [](const auto& a, const auto& b) { return a.first > b.first; });
 
     std::vector<std::pair<size_t, size_t>> intervals;
-    intervals.reserve(take);
-    for (size_t i = 0; i < take; ++i) {
+    intervals.reserve(max_spans);
+    size_t budgeted = 0;
+    for (size_t i = 0; i < cand_k && intervals.size() < max_spans; ++i) {
         const size_t s = scored[i].second;
-        const size_t sb = mid_begin + s * kSpanSize;
+        const size_t sb = mid_begin + s * kSpanStride;
         const size_t se = std::min(mid_end, sb + kSpanSize);
         const size_t eb = (sb >= mid_begin + 16) ? (sb - 16) : mid_begin;
         const size_t ee = std::min(mid_end, se + 16);
+        bool overlaps = false;
+        for (const auto& iv : intervals) {
+            if (eb < iv.second && ee > iv.first) { overlaps = true; break; }
+        }
+        if (overlaps) continue;
+        const size_t span_len = ee - eb;
+        if (budgeted + span_len > max_tokens && !intervals.empty()) continue;
         intervals.emplace_back(eb, ee);
+        budgeted += span_len;
     }
+    if (intervals.empty()) return {};
     std::sort(intervals.begin(), intervals.end());
 
     std::vector<int32_t> out;
@@ -1088,7 +1114,7 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
         int v = std::atoi(th_env);
         if (v >= 1024) photon_thresh = size_t(v);
     }
-    size_t photon_refresh_spans = 4;
+    size_t photon_refresh_spans = 6;
     if (const char* rs_env = std::getenv("NEFON_INK2_PHOTON_REFRESH_SPANS")) {
         int v = std::atoi(rs_env);
         photon_refresh_spans = (v <= 0) ? 0 : size_t(std::min(v, 16));
