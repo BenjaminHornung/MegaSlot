@@ -230,31 +230,33 @@ Configuration: **P2-B Fused 3-Slot LoRA=ON** + **`EVICT v3=ON`** + **`Block 3A E
 
 ---
 
-## 6. Overnight Wave-4C/4D CPU Verification (`04b5ff2..3b62808`) & Morning GPU-GO Checklist
+## 6. Overnight Wave-4C/4D CPU Verification (`04b5ff2..46e906b`) & Morning GPU-GO Checklist
 
-All results below are **CPU-only `[C]`** from the isolated swarm build (`/home/hornung/AI/nemochonk/builds/feat-nemochonk-swarm`), 0 % GPU overnight. **No GPU test was executed** — GPU binaries (incl. new `gdp_vgpr_fold_parity`) are **compiled only, NOT RUN**; morning GPU gate pending. Full log: [`docs/engine_overnight_log_2026_12_23.md`](../engine_overnight_log_2026_12_23.md).
+All results below are **CPU-only `[C]`** from the isolated swarm build (`/home/hornung/AI/nemochonk/builds/feat-nemochonk-swarm`), 0 % GPU overnight. **No GPU test was executed** — GPU binaries (incl. new `gdp_vgpr_fold_parity`) are **compiled only, NOT RUN**. Opus audit gate **CLEAR** at `46e906b` with `NEFON_GDP_VGPR_FOLD` / `NEFON_FAST_APPLY_DRAFT` / `NEFON_TOMBSTONE_JOURNAL` off (no further audit round needed); GPU execution itself still pending — morning checklist below. Full log: [`docs/engine_overnight_log_2026_12_23.md`](../engine_overnight_log_2026_12_23.md).
 
 ### A. CPU-Safe CTest Status (GPU-safe filter)
 
-`ctest -LE gpu -E "gpu_parity|half_bit_parity|probe|exl3_half_bit_cpu"` → **61/62 PASS**. Sole failure: **`no_fork_or_shell` — pre-existing** (`nefon/csrc/server/main_serve.cpp:93 fork()` in `rocm_wsl_gpu_wakeup`, committed before this wave; not caused by Engine Wave-4C/4D).
+`ctest -LE gpu -E "gpu_parity|half_bit_parity|probe|exl3_half_bit_cpu"` → **61/62 PASS**. Sole failure: **`no_fork_or_shell` — pre-existing** (`nefon/csrc/server/main_serve.cpp:93 fork()` in `rocm_wsl_gpu_wakeup`, committed before this wave; not caused by Engine Wave-4C/4D) — re-confirmed final at `46e906b` (61.42 s).
 
 ### B. New/Updated CPU Test Evidence `[C]`
 
 | Test | Checks | Notes |
 | :--- | :---: | :--- |
-| `test_longctx_1m_cpu` | 519 | 1M/8M safety, prefix capture guard (chain-position cap, pinned-foreign effective cap, whole-chain root restamp), alpha regime bit, LRU model |
+| `test_longctx_1m_cpu` | 539 | 1M/8M safety, prefix capture guard (chain-position cap, pinned-foreign effective cap, whole-chain root restamp), alpha regime bit, LRU model; Audit2b state-ring restamp split (KV whole-chain root-newest; state checkpoints new-blocks ascending) |
 | `test_corev6_audit_dump_cpu` | 48 | `CV6DUMP1` dump + `scripts/eval_core_v6_dump.py` 6-gate evaluator E2E |
-| `test_tombstone_journal_cpu` | 50,524 | bitmap / journal / 0-change certificate / reverse index |
+| `test_tombstone_journal_cpu` | 54,546 | bitmap / journal / 0-change certificate / reverse index; Audit2b geometric reserve (32k edits ~103 ms) |
 | `test_ghost_looper_gate_cpu` | 347,987 | Ville session-only + `RunningProductClamp` `M_cur <= 1.25` |
 | `test_lazy_kv_ring_cpu` | 24,788 | unwritten-gap validation |
 | `test_mc_dsa_stein_cpu` | 276 | Stein-MC-DSA |
-| `test_qklt_kv_cpu` | 89,965 | QKLT-K32 / WHT-V2 / V-mean / outlier store / R-QKLT sketch / fail-closed cert bound; exact `204.335 B/tok/layer` → `12.771 GiB` @ `8M×8` |
-| `test_gdp_vgpr_fold_cpu` | 51 | bit-exact `0/8,515,584` over `a=0..32` |
-| `test_tombstone_http_cpu` | 1,537 | bridge caps, `request_id` idempotency, snapshot fsync/ENOENT |
+| `test_qklt_kv_cpu` | 89,972 | QKLT-K32 / WHT-V2 / V-mean / outlier store / R-QKLT sketch / fail-closed cert bound; exact `204.335 B/tok/layer` → `12.771 GiB` @ `8M×8`; overflow counter N/A in auto mode |
+| `test_gdp_vgpr_fold_cpu` | 51 | bit-exact `0/8,515,584` over `a=0..32`; parity test (compiled only) dual tolerance norm `||a-b||/||b|| < 1e-5` AND max-abs ≤ `1e-5`, B1–B4 bit-exact |
+| `test_tombstone_http_cpu` | 5,724 | bridge caps, snapshot fsync/ENOENT; Audit2b geometric pre-reserve, `request_id` fingerprint → `409` + 128-B cap, idempotency cap handling |
 | `test_fast_apply_optin_cpu` | 59 | W14-1 `NEFON_FAST_APPLY_DRAFT` opt-in |
-| `test_sprint_c_ux_and_config` | 532 | persist P1/P2/P3 guards (`[17/17]`) |
+| `test_sprint_c_ux_and_config` | 544 | persist P1/P2/P3 guards (`[17/17]`); Audit2b loop-guard raw-token-ID revert (digit-varying content must-NOT-cut) |
 | `test_nemochonk_cpu` | 291 | early goal-met + `req_start_tp` deadline |
-| `megaslot-clm-pack` | py 16/16 + self-test 73/73 | NFPCK v2 lossless, extraction/hardening fixes |
+| `megaslot-clm-pack` | py 16/16 + self-test OK | NFPCK v2 lossless, extraction/hardening fixes |
+
+**Audit2b `46e906b` (final):** loop-guard digit normalisation reverted — raw token IDs for repeat detection; digit-varying periodic content (counters/logs/SQL/figures/JSON records) NOT cut (missed counter loops acceptable); Unicode letter lexical counting (Cyrillic/CJK/Hangul/kana/Latin-1) kept; union `≥990‰` + lexical `≥300‰` sustained 32 checks, 8 KiB cue/notice tail, tool-call latch, `NEFON_PERSISTENT_CONTENT_ANTI_LOOP` toggle. State-ring restamp split, tombstone geometric reserve, `request_id` fingerprint → `409` + 128-B cap, QKLT overflow N/A, parity dual tolerance — per-row notes above.
 
 ### C. Morning GPU-GO Checklist (pending — do not claim verified before these run)
 

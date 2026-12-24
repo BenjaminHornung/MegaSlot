@@ -383,3 +383,45 @@ Adopted into Wave-4C/4D scope + kill list (80/80 checks):
 - Staged = exactly 18 Engine paths; UI/docs WIP untouched.
 - **Docs sync worker `7d0f24ad-8f94-4445-aeda-9236866fd285`** running (README + Engine wiki Home/Architecture/Benchmarks + commit `docs/engine_overnight_log_2026_12_23.md`).
 - **Opus `90660e76` re-audit of `3b62808` requested** (confirm Audit2 P1/P2 fixes + final per-area gate verdicts).
+
+## 05:15 CET — Docs sync COMMITTED & PUSHED: `a0afddb`
+
+- **Commit `a0afddb`** (`3b62808..a0afddb` on `fork/feat/nemochonk-engine`), 5 doc files, +474/−2:
+  `docs(wave4cd): sync README + Engine wiki with Wave-4C/4D, persist/Audit fixes & B2/C3 companions`
+  - `README.md` (+10/−1 Core v6 Overnight Engine Sync subsection + opt-in defaults/kills), `docs/wiki/Home.md` (+14), `docs/wiki/Architecture.md` (+16 §5D), `docs/wiki/Benchmarks-RX-7900-XTX.md` (+49/−1 §6 CPU test evidence table, 8-item morning GPU-GO checklist, B2/C3 companion table), `docs/engine_overnight_log_2026_12_23.md` (+385, now committed).
+- All claims marked CPU-verified `[C]`; GPU tests explicitly "compiled only, NOT RUN — pending morning GPU gate"; UI WIP untouched/unstaged.
+- Push-Stand: `04b5ff2 → 1484f3a → 1551b52 → a0e9547 → c6093e7 → 7b16e47 → 364b941 → ce21ae2 → 3b62808 → a0afddb`.
+- Remaining before wake-up: Opus re-audit of `3b62808` (in flight), then 08:25 CET heartbeat `cv6-morning-wakeup-0825` → one structured morning handover prompt to `Engine` `db509c56-646b-4ef0-af90-f78d893b6690`.
+
+## 05:25 CET — Opus re-audit of `3b62808`: A1/A2/A3/A5 APPROVE; B REJECT until loop-guard revert (+2 gate-affecting fixes)
+
+- **Re-audit verdicts:** A1 QKLT-KV **APPROVE**; A2 GDP-fold **APPROVE** toggle off (fix parity tolerance before relying); A3 CLM packer **APPROVE**; A5 tombstone bridge **APPROVE as unwired code** (fix P2s before wiring); B Audit1b **REJECT** until loop-guard revert. All earlier P1s confirmed fixed (A3 5 P1s, A5 append_tokens wrap/exception safety; CMake flag confirmed in generated build command + built object: v_dual 0, v_permlanex16 4, 0 LDS/scratch, 145 VGPR, 24 SGPR, 0 spills).
+- **P1 (must):** Audit2-B digit normalisation cuts valid output (400 distinct SQL inserts cut ~row 125, training logs ~row 115, sentences with varying figures ~row 176; old ce21ae2 didn't cut). Fix: revert `push(normalized_ring_token(tok,piece))` → `push(tok)`, drop counter-loop must-stop test, keep Unicode letter fix; add negative tests varying numbers. Workaround if no rebuild: `NEFON_PERSISTENT_CONTENT_ANTI_LOOP=0`.
+- **P2 gate-affecting:** `test_gdp_vgpr_fold_parity.cu` elementwise 1e-3 vs H3 impossible near zero (Opus FP32 model C2 1.8e-2, C3 state 8.7e-3; norm err ~1e-7). Fix: norm `||a-b||/max(||b||,eps) < 1e-5` + abs per-element ~1e-5; keep bit-exact B1–B4.
+- **Remaining P2s:** (B) state-ring eviction order — whole-chain restamp right for KV but wrong for state checkpoints (deepest evicted first; 512 MiB state → 1M resumes at 312K); fix KV whole-chain, states new-blocks only. (A5) quadratic journal reserve(size()+1) each edit (32k edits 4,699 ms vs 14 ms) → geometric growth; reused request_id → 409 fingerprint; idempotency cap 4096 → evict oldest or reject; request_id 128-B limit; Windows fsync on read-only handle. (A1) overflow counter meaningless in auto mode → report N/A. (A3) verify RAM ~2.6× not ~1×. Nits: `NEFON_GDP_VGPR_FOLD=1` no caller in server yet.
+- **Gate decision:** NOT clear as committed (default settings). After loop-guard revert + parity tolerance fix → **clear** with `NEFON_GDP_VGPR_FOLD`, `NEFON_FAST_APPLY_DRAFT`, `NEFON_TOMBSTONE_JOURNAL` off; **no further audit round needed for those two**. Fallback without rebuild: gate with `NEFON_PERSISTENT_CONTENT_ANTI_LOOP=0` and judge fold kernel on B1–B4 only; keep fold toggle off until B1–B4 GPU pass + engine caller exists.
+- **Audit2b workers dispatched:** W1 `2bb025b3-eda8-4c5e-b23a-c89201a22a21` (loop-guard revert + tests, parity tolerance); W2 `cf9b9c6d-9e74-4ca8-930d-f18bbbf58d9b` (state-ring order, tombstone P2s, QKLT overflow N/A, CLM RAM note). Then integration build/commit/push + final 08:25 wake-up.
+
+## 05:50 CET — Audit2b workers done; final integration running
+
+- **W1 done:** loop guard `push(tok)` revert (removed `normalized_ring_token`, docs updated; Unicode letters/8 KiB tail/tool-call latch kept); `[17/17]`: counter loop now must-NOT-cut + new 400-row SQL inserts/log lines/figure sentences/JSON records must-NOT-cut (raw-id/lexical protected), tight NL loop + cue/notice echo + Unicode loops still cut; extraction harness **160/0** (old digit-normalising hpp: 10 fails — bug reproduced). Parity test section C now dual criteria norm `||a-b||/||b|| < 1e-5` AND max-abs ≤ 1e-5; B1–B4 bit-exact untouched; offline `.cu` compile clean (host+device).
+- **W2 done:** state-ring restamp split (KV whole-chain root-newest; state ring only new `blk_entries` ascending = deepest newest; doc on `touch_chain_root_last_locked`), `test_longctx_1m_cpu` **539/0** (+20 state-ring checks f1–f4); tombstone journal geometric reserve (`reserve_span_slot`/`apply_edit`, 32k edits 102.6 ms vs >60 s pre-fix under ASan), HTTP geometric pre-reserve, request fingerprint → 409 `idempotency_conflict`, idempotency cap handling, request_id 128-B cap, Windows fsync handling; `test_tombstone_journal_cpu` **54546/0**, `test_tombstone_http_cpu` **5724/0**; QKLT overflow counter reported N/A in auto mode (`test_qklt_kv_cpu` **89972/0**, fail-closed cert still 0.99997); CLM `--help` RAM note 2.6×; `megaslot-clm-pack --self-test` OK.
+- **Integration worker `509807a0-79c2-4cdf-8c88-ea8c0e807e72`** running: build `megaslot-serve` + 8 targets (parity compile-only), direct tests, CPU-safe ctest (expect 61/62), commit 12 files, push. Then 08:25 wake-up handover to `Engine` `db509c56`.
+
+## 06:05 CET — Audit2b COMMITTED & PUSHED: `46e906b` — FINAL GATE-CLEAR STATE
+
+- **Commit `46e906b`** (`a0afddb..46e906b` on `fork/feat/nemochonk-engine`), 12 Engine files, +1239/−219:
+  `fix(audit2b): revert loop-guard digit normalization, fix parity tolerance, state-ring order & P2 follow-ups`
+- Build: `megaslot-serve`, `megaslot-clm-pack`, `test_sprint_c_ux_and_config`, `test_gdp_vgpr_fold_parity` (built only, NEVER executed), `test_longctx_1m_cpu`, `test_tombstone_journal_cpu`, `test_tombstone_http_cpu`, `test_qklt_kv_cpu`, `test_nemochonk_cpu` → BUILD_EXIT=0, zero compile fixes (one pre-existing `-Wclass-memaccess` warning left).
+- Direct CPU tests: sprint_c **544/0**; longctx **539/0**; tomb_journal **54546/0**; tomb_http **5724/0**; qklt **89972/0**; nemochonk_cpu **291/0**; CLM `--self-test` OK.
+- CPU-safe ctest: **`98% tests passed, 1 tests failed out of 62`** (61.42 s) — only pre-existing `no_fork_or_shell`; GPU parity test excluded via `-LE gpu`, never executed.
+- Staged list = exactly 12 Engine paths; UI/docs WIP untouched.
+- **Opus gate status (per re-audit of 3b62808):** after loop-guard revert + parity tolerance fix the GPU gate is **CLEAR** with `NEFON_GDP_VGPR_FOLD`, `NEFON_FAST_APPLY_DRAFT`, `NEFON_TOMBSTONE_JOURNAL` off; **no further audit round needed** for those two fixes. A1/A2/A3/A5 all APPROVE; B REJECT was solely the loop-guard regression now reverted.
+- Full pushed range overnight: `04b5ff2 → 1484f3a → 1551b52 → a0e9547 → c6093e7 → 7b16e47 → 364b941 → ce21ae2 → 3b62808 → a0afddb → 46e906b`.
+- Final docs touch-up worker spawned (update README/wiki to `46e906b` + final counts + gate-clear status). Next: `08:25 CET` heartbeat `cv6-morning-wakeup-0825` → ONE structured handover to `Engine` `db509c56-646b-4ef0-af90-f78d893b6690`.
+
+## 06:20 CET — Final docs touch-up COMMITTED & PUSHED: `docs(wave4cd): finalize to 46e906b — Audit2b fixes, counts & gate-clear status`
+
+- Docs-only commit on top of `46e906b`; staged = exactly 5 doc paths: `README.md`, `docs/wiki/Home.md`, `docs/wiki/Architecture.md`, `docs/wiki/Benchmarks-RX-7900-XTX.md`, `docs/engine_overnight_log_2026_12_23.md` (this log's 05:15–06:05 entries committed alongside).
+- Updated to final: commit range `04b5ff2..46e906b`; loop-guard final behavior (raw token IDs; digit-varying periodic content NOT cut; Unicode letter lexical counting kept); Audit2b fixes (state-ring restamp split, tombstone geometric reserve, `request_id` 409 fingerprint + 128-B cap, QKLT overflow N/A, parity dual tolerance); final CPU counts (sprint_c 544/0, longctx 539/0, tomb_journal 54,546/0, tomb_http 5,724/0, qklt 89,972/0, nemochonk 291/0, ghost_looper 347,987/0, gdp_fold 51/0, CLM self-test OK + py 16/16; ctest 61/62); Opus gate-CLEAR status (toggles off, no further audit round).
+- UI WIP (`studio/*`, `nefon/include/web_ui.hpp`, `nefon/tests/*`, UI wiki files) still untouched/unstaged. Next: `08:25 CET` heartbeat `cv6-morning-wakeup-0825` → ONE structured handover to `Engine` `db509c56-646b-4ef0-af90-f78d893b6690`.
