@@ -1164,6 +1164,40 @@ int main() {
         auto o_pc = parse_serve_cli(7, const_cast<char**>(av_pc));
         check(o_pc.scfg.idle_exit_s == 300 && o_pc.scfg.max_queue == 4,
               "CLI --idle-exit-s and --max-queue parsed cleanly");
+
+        // Generalized periodic token-loop detector (periods 1..16)
+        {
+            check(!has_token_repeat_loop({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}),
+                  "has_token_repeat_loop ignores non-repeating tokens");
+            check(!has_token_repeat_loop(std::vector<int64_t>(11, 42)),
+                  "has_token_repeat_loop requires >=12 tokens for period-1");
+            check(has_token_repeat_loop(std::vector<int64_t>(12, 42)),
+                  "has_token_repeat_loop detects period-1 at 12 tokens");
+            check(has_token_repeat_loop({9, 10, 11, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2}),
+                  "has_token_repeat_loop detects period-2 at 10 tokens (5 cycles)");
+            // Period-3: ['\n', '\n', '.'] x 7 = 21 tokens
+            std::vector<int64_t> p3 = {99, 98};
+            for (int i = 0; i < 7; ++i) { p3.push_back(10); p3.push_back(10); p3.push_back(46); }
+            check(has_token_repeat_loop(p3),
+                  "has_token_repeat_loop detects period-3 loop");
+            // Period-6 phrase repeated 3 times (18 tok) must NOT trigger; 4 times (24 tok) MUST trigger
+            std::vector<int64_t> p6 = {500, 501};
+            for (int i = 0; i < 3; ++i) {
+                for (int64_t t : {101, 102, 103, 104, 105, 106}) p6.push_back(t);
+            }
+            check(!has_token_repeat_loop(p6),
+                  "has_token_repeat_loop ignores 3 cycles of period-6");
+            for (int64_t t : {101, 102, 103, 104, 105, 106}) p6.push_back(t);
+            check(has_token_repeat_loop(p6),
+                  "has_token_repeat_loop detects 4 cycles of period-6");
+            // Period-16 repeated 4 times (64 tok) MUST trigger
+            std::vector<int64_t> p16 = {777};
+            for (int i = 0; i < 4; ++i) {
+                for (int64_t t = 1; t <= 16; ++t) p16.push_back(t);
+            }
+            check(has_token_repeat_loop(p16),
+                  "has_token_repeat_loop detects 4 cycles of period-16");
+        }
     }
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;

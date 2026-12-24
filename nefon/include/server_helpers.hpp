@@ -989,4 +989,27 @@ inline std::string classify_prefix_miss_reason(
     return "mismatch_at_" + std::to_string(raw_lcp);
 }
 
+// Detect degenerate periodic token loops at the tail of `ids` (periods 1..16):
+// - Period 1: >= 12 identical tokens in a row (avoids false positives on normal indentation)
+// - Period 2: >= 10 alternating tokens (5 full cycles, e.g. `.\n\n` x 5)
+// - Period 3..16: >= 4 full identical cycles and >= 20 total tokens
+inline bool has_token_repeat_loop(const std::vector<int64_t>& ids) {
+    const size_t n = ids.size();
+    if (n < 10) return false;
+    for (size_t p = 1; p <= 16; ++p) {
+        if (p == 2 && ids[n - 1] == ids[n - 2]) continue;
+        const size_t need = (p == 1) ? 12 : ((p == 2) ? 10 : std::max<size_t>(20, p * 4));
+        if (n < need) continue;
+        bool ok = true;
+        for (size_t k = p; k < need; ++k) {
+            if (ids[n - 1 - k] != ids[n - 1 - (k % p)]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
 } // namespace hf

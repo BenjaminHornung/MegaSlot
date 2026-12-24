@@ -895,27 +895,14 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             think_budget_hit = true;
             return 4;
         }
-        // Degenerate token-loop breaker (e.g., ", , , , ..." or "A B A B ..." >= 16 tokens)
-        if (res.gen_ids.size() >= 16) {
-            const size_t n = res.gen_ids.size();
-            const int64_t t0_id = res.gen_ids[n - 1];
-            const int64_t t1_id = res.gen_ids[n - 2];
-            bool loop = true;
-            for (size_t k = 2; k < 16; ++k) {
-                const int64_t expect = (k & 1) ? t1_id : t0_id;
-                if (res.gen_ids[n - 1 - k] != expect) { loop = false; break; }
+        // Degenerate periodic token-loop breaker (periods 1..16, e.g. `.\n\n` x N or repeated phrases)
+        if (hf::has_token_repeat_loop(res.gen_ids)) {
+            if (!think_budget_hit && in_reasoning) {
+                think_budget_hit = true;
+                return 4;
             }
-            if (loop) {
-                if (!think_budget_hit &&
-                    generated_text.find("to=user<|message|>") == std::string::npos &&
-                    generated_text.find("<atem:function_calls>") == std::string::npos &&
-                    generated_text.find("<|call|>") == std::string::npos) {
-                    think_budget_hit = true;
-                    return 4;
-                }
-                res.finish_reason = "stop";
-                return 1;
-            }
+            res.finish_reason = "stop";
+            return 1;
         }
         return 0;
     };
