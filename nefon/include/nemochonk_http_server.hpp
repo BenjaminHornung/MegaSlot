@@ -10,6 +10,7 @@
 #include "nemochonk_clm_sidecar.hpp"
 #include "nemochonk_deltaseam_service.hpp"
 #include "nemochonk_engine.hpp"
+#include "nemochonk_persist_early_exit.hpp"
 #include "prefix_telemetry.hpp"
 #include "server_helpers.hpp"
 #include "session_parking.hpp"
@@ -2776,10 +2777,14 @@ struct PersistentContentLoopGuard {
     static constexpr int kMinRepeats = 4;
     static constexpr int kMinTokensWarmup = 1024;
     static constexpr int kCheckEvery = 64;
+    static constexpr int kFastCheckEvery = 8;
     static constexpr int kCoveragePermille = 990; // 99.0% union coverage
     static constexpr int kConsecutiveChecks = 32; // ~2048 sustained tokens
     // B-3.1c + B3: minimum letter-token ratio for the coverage prong (0.30).
     static constexpr int kMinLexicalPermille = 300;
+    // Prong 1b (fast exact short-period tail loop detector, opt-in for [THINK])
+    static constexpr int kFastShortLoopMinPeriod = 1;
+    static constexpr int kFastShortLoopMaxPeriod = 48;
     // B-3.1b: bounded recent-content text tail feeding the cue/notice prong.
     static constexpr size_t kCueNoticeTailCap = 8192;
     static constexpr size_t kMaxMarkerLen = 12; // "[TOOL_CALLS]" / "</parameter>"
@@ -2851,6 +2856,7 @@ struct PersistentContentLoopGuard {
     int coverage_streak = 0;
     bool allow_tool_call_latch = true; // set to `has_tools` in run_generation
     bool inline_ordinal_enabled = false; // opt-in (enabled for think_loop_guard inside [THINK]; keeps content-phase SQL/JSON/counter loops protected)
+    bool fast_short_loop_enabled = false; // opt-in (enabled ONLY for think_loop_guard inside [THINK]; keeps content-phase behavior unchanged)
     bool tool_call_active = false;
     std::string marker_probe;
     std::string cue_notice_tail;
@@ -3040,7 +3046,8 @@ struct PersistentContentLoopGuard {
     bool prompt_echo_hard_stop() const noexcept { return prompt_echo_hard_stop_; }
 
     bool due_for_check() const noexcept {
-        return tokens_seen > last_checked_tokens && (tokens_seen % kCheckEvery) == 0;
+        const int every = fast_short_loop_enabled ? kFastCheckEvery : kCheckEvery;
+        return tokens_seen > last_checked_tokens && (tokens_seen % every) == 0;
     }
 
     void mark_checked() noexcept {
@@ -3469,7 +3476,7 @@ struct PersistentContentLoopGuard {
             const int K = cyc_cnt[0];
             bool offsets_ok = true;
             int varying_slots = 0;
-            int varying_j = -1;
+            int varying_js[4] = {-1, -1, -1, -1};
             for (int j = 0; j < K; ++j) {
                 const uint64_t rel0 =
                     nr_lin_[static_cast<size_t>(cyc_beg[0] + j)].skel_pos - win_lo;
@@ -3487,31 +3494,84 @@ struct PersistentContentLoopGuard {
                 }
                 if (!offsets_ok) break;
                 if (any_diff) {
+                    if (varying_slots < 4) varying_js[varying_slots] = j;
                     ++varying_slots;
-                    varying_j = j;
-                    if (varying_slots > 1) break;
+                    if (varying_slots > 4) break;
                 }
             }
-            if (!offsets_ok || varying_slots != 1 || varying_j < 0) continue;
+            if (!offsets_ok || varying_slots < 1 || varying_slots > 4) continue;
 
-            // (c) Varying run not in fence or markdown table, and (e) strictly +1 across all 8 cycles.
+            // (c) Every varying run not in fence or markdown table, and (e) strictly +1 across all 8 cycles.
             bool inc_ok = true;
-            for (int c = 0; c < kInlineOrdinalMinCycles; ++c) {
-                const auto& e = nr_lin_[static_cast<size_t>(cyc_beg[c] + varying_j)];
-                if (e.in_fence || e.in_table) {
-                    inc_ok = false;
-                    break;
-                }
-                if (c > 0) {
-                    const auto& prev = nr_lin_[static_cast<size_t>(cyc_beg[c - 1] + varying_j)];
-                    if (e.val != prev.val + 1ULL) {
+            for (int v = 0; v < varying_slots && inc_ok; ++v) {
+                const int vj = varying_js[v];
+                for (int c = 0; c < kInlineOrdinalMinCycles; ++c) {
+                    const auto& e = nr_lin_[static_cast<size_t>(cyc_beg[c] + vj)];
+                    if (e.in_fence || e.in_table) {
                         inc_ok = false;
                         break;
+                    }
+                    if (c > 0) {
+                        const auto& prev = nr_lin_[static_cast<size_t>(cyc_beg[c - 1] + vj)];
+                        if (e.val != prev.val + 1ULL) {
+                            inc_ok = false;
+                            break;
+                        }
                     }
                 }
             }
             if (!inc_ok) continue;
 
+            return true;
+        }
+        return false;
+    }
+
+    // Prong 1b: fast exact short-period tail loop detector over raw token ring.
+    // Opt-in via fast_short_loop_enabled (active inside [THINK] via think_loop_guard).
+    // Fires well before kMinTokensWarmup so tight phrase loops cannot poison GDP-H3 state.
+    bool check_fast_short_period_loop() const noexcept {
+        if (in_code_fence_ || line_is_md_table_row(cur_line_prefix_)) return false;
+        if (count < kFastShortLoopMinPeriod * 12) return false;
+
+        const int start_base = (count < kWindowCap) ? 0 : head;
+        auto ring_at = [&](int idx) noexcept -> int64_t {
+            return ring[static_cast<size_t>((start_base + idx) % kWindowCap)];
+        };
+        auto alpha_at = [&](int idx) noexcept -> uint8_t {
+            return alpha_ring[static_cast<size_t>((start_base + idx) % kWindowCap)];
+        };
+
+        const int last = count - 1;
+        for (int P = kFastShortLoopMinPeriod; P <= kFastShortLoopMaxPeriod; ++P) {
+            const int repeats = (P <= 2) ? 12 : ((P <= 6) ? 8 : 6);
+            const int total_win = repeats * P;
+            if (count < total_win) continue;
+
+            // Fast 2-lag probe on the newest token before full cycle scan.
+            if (ring_at(last) != ring_at(last - P) ||
+                ring_at(last - P) != ring_at(last - 2 * P)) {
+                continue;
+            }
+
+            const int tail_start = count - total_win;
+            const int cmp_len = (repeats - 1) * P;
+            bool eq = true;
+            for (int i = 0; i < cmp_len; ++i) {
+                if (ring_at(tail_start + i) != ring_at(tail_start + i + P)) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (!eq) continue;
+
+            int alpha_cnt = 0;
+            for (int i = tail_start; i < count; ++i) {
+                alpha_cnt += alpha_at(i) != 0 ? 1 : 0;
+            }
+            if ((static_cast<int64_t>(alpha_cnt) * 1000) / total_win < kMinLexicalPermille) {
+                continue;
+            }
             return true;
         }
         return false;
@@ -3537,6 +3597,11 @@ struct PersistentContentLoopGuard {
         // legitimate numbered SQL/JSON/counter-loop outputs guarded by Audit2b P1 & PR3).
         if (inline_ordinal_enabled && check_inline_ordinal_loop()) {
             last_trigger = ContentLoopTrigger::InlineOrdinal;
+            return true;
+        }
+        // Prong 1b: fast exact short-period tail loop detector (opt-in for [THINK]).
+        if (fast_short_loop_enabled && check_fast_short_period_loop()) {
+            last_trigger = ContentLoopTrigger::Exact;
             return true;
         }
         if (!warmed_up()) return false;
@@ -4477,11 +4542,16 @@ inline bool parse_persistent_tool_nudges_from_json(
 struct PersistV3ThinkExitTracker {
     static constexpr int kEntropyWindow = 32;
     static constexpr int kMinThinkTokens = 32;
+    // Paket #6 Lean-4 safety floor: suppress early-exit when p(</think>) < 0.04.
+    static constexpr float kMinPCloseFloor = 0.04f;
 
     bool persist_v3_enabled = false;
     float exit_lambda = 0.0f;
     int persist_round = 0;
     bool difficulty_locked = false;
+    // Paket #6 Lean-4 safety veto: NEVER fire early-exit while loop guard /
+    // MtpAnomalyState::LoopSuspected is active (avoids 47-56% copy-loop false exit).
+    bool loop_veto_active = false;
 
     // Rolling 32-token sampling entropy (natural-log, normalized to [0,1] via / log(32)).
     std::array<float, kEntropyWindow> entropy_ring{};
@@ -4511,6 +4581,7 @@ struct PersistV3ThinkExitTracker {
     }
 
     void reset() noexcept {
+        loop_veto_active = false;
         entropy_ring.fill(0.0f);
         entropy_head = 0;
         entropy_count = 0;
@@ -4557,6 +4628,10 @@ struct PersistV3ThinkExitTracker {
         has_p_think_close = true;
     }
 
+    void set_loop_veto(bool veto) noexcept {
+        loop_veto_active = veto;
+    }
+
     // Feed one decoded text piece while inside [THINK]; detects \n\n paragraph boundaries.
     void observe_think_piece(std::string_view piece) noexcept {
         if (!in_think) return;
@@ -4594,6 +4669,8 @@ struct PersistV3ThinkExitTracker {
         if (exit_lambda <= 0.0f) return false; // shadow mode: NEVER triggers
         if (persist_round != 0) return false;
         if (difficulty_locked) return false;
+        if (loop_veto_active) return false; // Paket #6 hard loop-guard veto
+        if (has_p_think_close && p_think_close < kMinPCloseFloor) return false; // Paket #6 p_close floor
         if (think_tokens < kMinThinkTokens) return false;
         if (!at_paragraph_boundary) return false;
         if (think_exit_score < exit_lambda) return false;
@@ -4735,6 +4812,11 @@ struct NemoChonkGenResult {
     float think_entropy_32 = 0.0f;
     float draft_accept_rate = 0.0f;
     int think_tokens = 0;
+    // W7B: shadow-only ThinkBrake (</think> logit-margin) & MTP anomaly state.
+    float think_brake_margin = -1.0f;
+    float think_brake_ema_margin = -1.0f;
+    bool think_brake_ready = false;
+    int mtp_anomaly_state = 0; // 0=Normal, 1=LoopSuspected, 2=HighDifficulty
     // B2 (Opus Window #1): separate telemetry flag for the client tool-budget notice
     // (Studio budget notice / tool_choice=="none"). persistent_stop_reason itself is
     // never suffixed — Studio compares it exactly (e.g. == "deadline_exceeded").

@@ -5296,8 +5296,65 @@ void test_w5_persist_v3_cpu() {
         NemoChonkGenResult r;
         check(r.think_exit_score == 0.0f && r.think_exit_triggered == false &&
               r.think_entropy_32 == 0.0f && r.draft_accept_rate == 0.0f &&
-              r.think_tokens == 0,
-              "W5-V3: NemoChonkGenResult W5 fields have correct defaults");
+              r.think_tokens == 0 &&
+              r.think_brake_margin == -1.0f && r.think_brake_ema_margin == -1.0f &&
+              r.think_brake_ready == false && r.mtp_anomaly_state == 0,
+              "W5-V3: NemoChonkGenResult W5+W7B fields have correct defaults");
+    }
+
+    // (e) W7B: Paket #6 Lean-4 safety invariants + ThinkBrakeMonitor shadow telemetry.
+    {
+        // (1) Hard Loop-Guard Veto blocks early exit even when score > lambda and p_close is high.
+        PersistV3ThinkExitTracker tr_veto;
+        tr_veto.configure(/*enabled=*/true, /*lambda=*/0.5f, /*round=*/0, /*locked=*/false);
+        tr_veto.set_in_think(true);
+        for (int i = 0; i < 64; ++i) {
+            tr_veto.observe_think_token();
+            tr_veto.observe_entropy(3.0f);
+            tr_veto.observe_draft_accept(false);
+        }
+        tr_veto.observe_think_piece("\n\n");
+        tr_veto.set_p_think_close(0.99f);
+        tr_veto.update_exit_score();
+        check(tr_veto.think_exit_score > 0.5f,
+              "W7B: setup score > lambda before loop veto");
+        tr_veto.set_loop_veto(true);
+        check(!tr_veto.should_force_think_close(),
+              "W7B: hard Loop-Guard Veto blocks early exit even when score > lambda");
+        tr_veto.set_loop_veto(false);
+        check(tr_veto.should_force_think_close(),
+              "W7B: clearing Loop-Guard Veto restores eligibility when other invariants hold");
+
+        // (2) Hard p_close >= 0.04f floor blocks p_close=0.001 and allows p_close=0.05.
+        PersistV3ThinkExitTracker tr_floor;
+        tr_floor.configure(/*enabled=*/true, /*lambda=*/0.2f, /*round=*/0, /*locked=*/false);
+        tr_floor.set_in_think(true);
+        for (int i = 0; i < 64; ++i) {
+            tr_floor.observe_think_token();
+            tr_floor.observe_entropy(3.0f);
+            tr_floor.observe_draft_accept(false);
+        }
+        tr_floor.observe_think_piece("\n\n");
+        tr_floor.set_p_think_close(0.001f);
+        tr_floor.update_exit_score();
+        check(tr_floor.think_exit_score >= 0.2f && !tr_floor.should_force_think_close(),
+              "W7B: p_close=0.001 (< 0.04 floor) blocks early exit");
+        tr_floor.set_p_think_close(0.05f);
+        tr_floor.update_exit_score();
+        check(tr_floor.should_force_think_close(),
+              "W7B: p_close=0.05 (>= 0.04 floor) allows early exit");
+
+        // (3) ThinkBrakeMonitor shadow telemetry produces finite margin and ema_margin.
+        nefon::nemochonk::persist::ThinkBrakeMonitor tb;
+        const auto d1 = tb.observe(5.0, 4.7);
+        const auto d2 = tb.observe(4.2, 4.0);
+        const auto snap = tb.snapshot();
+        check(snap.has_observation &&
+              std::isfinite(d1.margin) && std::isfinite(d1.ema_margin) &&
+              std::isfinite(d2.margin) && std::isfinite(d2.ema_margin) &&
+              std::isfinite(snap.last_margin) && std::isfinite(snap.ema_margin) &&
+              !d2.should_exit && d2.shadow_only,
+              "W7B: ThinkBrakeMonitor shadow telemetry populates finite margin & ema_margin without exiting");
     }
 }
 
@@ -5341,6 +5398,27 @@ void test_w5b_live_bugfixes_cpu() {
         check(hit && g.last_trigger == ContentLoopTrigger::InlineOrdinal &&
                   std::strcmp(content_loop_trigger_reason(g.last_trigger), "content_loop:inline_ordinal") == 0,
               "W5B: InlineOrdinal catches '189 Ar (argon), 190 Cu (copper), ... 199 Cu (copper)'");
+    }
+
+    // (1a) InlineOrdinal dual-varying positive: '107 Element 107\n108 Element 108\n...116 Element 116'
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        auto feed_tok = [&](const std::string& piece) {
+            g.observe(fake_id(piece), piece);
+        };
+        for (int n = 107; n <= 116; ++n) {
+            const std::string num = std::to_string(n);
+            feed_tok(num);
+            feed_tok(" Element ");
+            feed_tok(num);
+            feed_tok("\n");
+        }
+        const bool hit = g.check("");
+        check(hit && g.last_trigger == ContentLoopTrigger::InlineOrdinal &&
+                  std::strcmp(content_loop_trigger_reason(g.last_trigger), "content_loop:inline_ordinal") == 0,
+              "W5B: InlineOrdinal catches dual-varying '107 Element 107\\n...116 Element 116'");
     }
 
     // (1b) InlineOrdinal default-off in content phase (preserves PR3 & Audit2b P1 negative controls)
@@ -5490,6 +5568,222 @@ void test_w5b_live_bugfixes_cpu() {
     }
 }
 
+// ============================================================================
+// W5C: Fast exact short-period [THINK] loop detector (live :4481 latency fix)
+// ============================================================================
+void test_w5c_fast_short_period_think_loop_cpu() {
+    using namespace hf::nemochonk;
+    std::printf("\n=== W5C Fast Short-Period [THINK] Loop Detector ===\n");
+
+    auto fake_id = [](const std::string& s) -> int64_t {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : s) {
+            h ^= static_cast<uint64_t>(c);
+            h *= 1099511628211ULL;
+        }
+        return static_cast<int64_t>((h % 100000ULL) + 1000ULL);
+    };
+
+    const std::vector<std::string> loop_cycle = {
+        "\"", "Stimm", "ungs", "analyse", "\", ", "\"", "Emotions", "analyse", "\", "
+    }; // P = 9 (also test P = 8 below via combined quote)
+
+    const char* german_words[] = {
+        "Zuerst", " analysiere", " ich", " die", " Aufgabe", " des", " Nutzers",
+        " sorgfältig", " und", " prüfe", " alle", " genannten", " Anforderungen",
+        " im", " Kontext", " der", " vorgegebenen", " Struktur", ".", " Dabei",
+        " fällt", " auf", ",", " dass", " mehrere", " Aspekte", " wichtig", " sind",
+        ":", " Klarheit", ",", " Präzision", ",", " Tonfall", ",", " Lesbarkeit",
+        " sowie", " eine", " nachvollziehbare", " Gliederung", " ohne", " unnötige",
+        " Wiederholungen", ".", " Anschließend", " formuliere", " ich", " den",
+        " Entwurf", " so", " um", ",", " dass", " jede", " Zielgruppe", " sofort",
+        " versteht", ",", " welches", " Ergebnis", " erwartet", " wird", ".", " Zum",
+        " Schluss", " kontrolliere", " ich", " Grammatik", ",", " Stil", " und",
+        " Vollständigkeit", " anhand", " eines", " konkreten", " Beispiels", " aus",
+        " dem", " Alltag", ".", " Wenn", " einzelne", " Begriffe", " mehrdeutig",
+        " erscheinen", ",", " ergänze", " ich", " kurze", " Erläuterungen", " oder",
+        " trenne", " die", " Gedanken", " sauber", " in", " eigene", " Absätze",
+        "."
+    };
+    const size_t n_words = sizeof(german_words) / sizeof(german_words[0]);
+    auto german_tok_at = [&](int i) -> std::string {
+        // Vary sentence endings and word ordering across cycles so text is genuinely non-repeating.
+        const int cycle = i / static_cast<int>(n_words);
+        const int idx = (i + cycle * 7) % static_cast<int>(n_words);
+        return (cycle % 2 == 0) ? std::string(german_words[idx])
+                                : (std::string(german_words[idx]) + (idx % 5 == 0 ? "," : ""));
+    };
+
+    // (1a) Positive: 200 clean German reasoning tokens followed by
+    //      "Stimmungsanalyse", "Emotionsanalyse", ... (P=8, expected trigger <= 80 loop tokens)
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+
+        std::string tail;
+        for (int i = 0; i < 200; ++i) {
+            const std::string p = german_tok_at(i);
+            g.observe(fake_id(p), p);
+            tail += p;
+            if (tail.size() > 2048) tail.erase(0, tail.size() - 2048);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                check(!g.check(tail), "W5C: clean German reasoning prefix does not trigger");
+            }
+        }
+
+        const std::vector<std::string> cycle_p8 = {
+            "\"St", "imm", "ungs", "analyse", "\", \"", "Emotions", "analyse", "\", "
+        };
+        int triggered_at_loop_tok = -1;
+        for (int t = 0; t < 200; ++t) {
+            const std::string& p = cycle_p8[static_cast<size_t>(t) % cycle_p8.size()];
+            g.observe(fake_id(p), p);
+            tail += p;
+            if (tail.size() > 2048) tail.erase(0, tail.size() - 2048);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check(tail)) {
+                    triggered_at_loop_tok = t + 1;
+                    break;
+                }
+            }
+        }
+        std::printf("  [W5C info] P=8 \"Stimmungsanalyse\", \"Emotionsanalyse\", triggered at %d loop tokens (total=%lld)\n",
+                    triggered_at_loop_tok, static_cast<long long>(g.tokens_seen));
+        check(triggered_at_loop_tok > 0 && triggered_at_loop_tok <= 80 &&
+                  g.last_trigger == ContentLoopTrigger::Exact,
+              "W5C: fast_short_loop catches 'Stimmungsanalyse', 'Emotionsanalyse' (P=8) in <= 80 loop tokens");
+    }
+
+    // (1b) Positive: 200 clean tokens + P=9 variant also triggers in <= 80 loop tokens
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+        for (int i = 0; i < 200; ++i) {
+            const std::string p = german_tok_at(i);
+            g.observe(fake_id(p), p);
+            if (g.due_for_check()) g.mark_checked();
+        }
+        int triggered_at = -1;
+        for (int t = 0; t < 200; ++t) {
+            const std::string& p = loop_cycle[static_cast<size_t>(t) % loop_cycle.size()];
+            g.observe(fake_id(p), p);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) {
+                    triggered_at = t + 1;
+                    break;
+                }
+            }
+        }
+        std::printf("  [W5C info] P=9 variant triggered at %d loop tokens\n", triggered_at);
+        check(triggered_at > 0 && triggered_at <= 80 &&
+                  g.last_trigger == ContentLoopTrigger::Exact,
+              "W5C: fast_short_loop catches 'Stimmungsanalyse', 'Emotionsanalyse' (P=9) in <= 80 loop tokens");
+    }
+
+    // (2a) Negative: default content guard (fast_short_loop_enabled=false) does NOT trigger at 48 loop tokens
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        const std::vector<std::string> cycle_p8 = {
+            "\"St", "imm", "ungs", "analyse", "\", \"", "Emotions", "analyse", "\", "
+        };
+        for (int i = 0; i < 200; ++i) {
+            const std::string p = german_tok_at(i);
+            g.observe(fake_id(p), p);
+        }
+        bool hit_48 = false;
+        for (int t = 0; t < 48; ++t) {
+            const std::string& p = cycle_p8[static_cast<size_t>(t) % cycle_p8.size()];
+            g.observe(fake_id(p), p);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) hit_48 = true;
+            }
+        }
+        check(!hit_48 && !g.check(""),
+              "W5C NEG: default content guard (fast_short_loop_enabled=false) does not trigger at 48 loop tokens");
+    }
+
+    // (2b) Negative: repeated punctuation/newlines/formatting (lexical density < 300‰)
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+        bool hit = false;
+        const std::vector<std::string> dash_cycle = {"---", "\n"};
+        for (int t = 0; t < 120; ++t) {
+            const std::string& p = dash_cycle[static_cast<size_t>(t) % dash_cycle.size()];
+            g.observe(fake_id(p), p);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) hit = true;
+            }
+        }
+        const std::vector<std::string> ws_cycle = {"    ", "\n"};
+        g.reset();
+        for (int t = 0; t < 120; ++t) {
+            const std::string& p = ws_cycle[static_cast<size_t>(t) % ws_cycle.size()];
+            g.observe(fake_id(p), p);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) hit = true;
+            }
+        }
+        check(!hit && !g.check(""),
+              "W5C NEG: repeated punctuation/dashes/whitespace/newlines do not trigger fast_short_loop");
+    }
+
+    // (2c) Negative: repeated tokens inside a Markdown code fence do NOT trigger
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+        g.observe(fake_id("```\n"), "```\n");
+        const std::vector<std::string> cycle_p8 = {
+            "\"St", "imm", "ungs", "analyse", "\", \"", "Emotions", "analyse", "\", "
+        };
+        bool hit = false;
+        for (int t = 0; t < 120; ++t) {
+            const std::string& p = cycle_p8[static_cast<size_t>(t) % cycle_p8.size()];
+            g.observe(fake_id(p), p);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) hit = true;
+            }
+        }
+        check(!hit && !g.check(""),
+              "W5C NEG: repeated tokens inside Markdown code fence do not trigger fast_short_loop");
+    }
+
+    // (2d) Negative: normal non-repeating reasoning text (500 tokens) does NOT trigger
+    {
+        PersistentContentLoopGuard g;
+        g.allow_tool_call_latch = false;
+        g.inline_ordinal_enabled = true;
+        g.fast_short_loop_enabled = true;
+        bool hit = false;
+        for (int i = 0; i < 500; ++i) {
+            const std::string p = german_tok_at(i);
+            g.observe(fake_id(p), p);
+            if (g.due_for_check()) {
+                g.mark_checked();
+                if (g.check("")) hit = true;
+            }
+        }
+        check(!hit && !g.check(""),
+              "W5C NEG: normal non-repeating reasoning text (500 tokens) does not trigger fast_short_loop");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5514,6 +5808,7 @@ int main(int argc, char** argv) {
     test_w5_loop_and_cache_guards_cpu();
     test_w5_persist_v3_cpu();
     test_w5b_live_bugfixes_cpu();
+    test_w5c_fast_short_period_think_loop_cpu();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

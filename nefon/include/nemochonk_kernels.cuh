@@ -704,12 +704,16 @@ void launch_dsa_sparse_mqa_fp8(
     const float* d_head_alpha = nullptr);
 
 // Group-32 packed K4V2 (4-bit symmetric K + 2-bit asymmetric V, 240 B/tok for D=256) DSA KV store.
+// When eden_unbiased=true (and D==256), uses opt-in EDEN-unbiased (arXiv:2604.18555) WHT-256
+// Max-1960 Lloyd-Max + exact unbiased scale stored in the same 240 B/tok slot (0 extra bytes).
 void launch_dsa_kv_quant_store_k4v2(
     const float* k_in,
     const float* v_in,
     uint8_t* kv_cache_bytes,
     int past_len, int M, int max_seq, int D,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool eden_unbiased = false,
+    uint32_t layer_idx = 0);
 
 // Causal NoPE MQA (n_kv_heads=1) over group-32 packed K4V2 KV cache with online softmax in FP32.
 void launch_dsa_sparse_mqa_k4v2(
@@ -720,7 +724,9 @@ void launch_dsa_sparse_mqa_k4v2(
     float* out_f32,
     int past_len, int M, int n_heads, int D, int topk_cap, float scale,
     cudaStream_t stream,
-    const float* d_head_alpha = nullptr);
+    const float* d_head_alpha = nullptr,
+    bool eden_unbiased = false,
+    uint32_t layer_idx = 0);
 
 // Device-position (M=1..8 Graph-Capturable) DSA overloads: read past_len from *d_past_len on GPU.
 // Call warmup_dsa_fast_scratch(stream) once outside graph capture before capturing sparse/split-KV graphs.
@@ -742,7 +748,9 @@ void launch_dsa_kv_quant_store_k4v2_dpos(
     const int32_t* d_past_len, int max_seq, int D,
     cudaStream_t stream,
     int M = 1,
-    const int32_t* d_early_stop = nullptr);
+    const int32_t* d_early_stop = nullptr,
+    bool eden_unbiased = false,
+    uint32_t layer_idx = 0);
 
 void launch_dsa_idx_k_quant_store_fp8_dpos(
     const float* ik_in,
@@ -805,7 +813,9 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     cudaStream_t stream,
     int M = 1,
     const int32_t* d_early_stop = nullptr,
-    const float* d_head_alpha = nullptr);
+    const float* d_head_alpha = nullptr,
+    bool eden_unbiased = false,
+    uint32_t layer_idx = 0);
 
 // Ultra-Long Prefill Host-KV Staging (Zero-Extra-VRAM):
 // When total_pos * row_bytes > staging_bytes and all queries are sparse (past_len >= topk_cap),

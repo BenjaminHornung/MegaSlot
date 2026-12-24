@@ -1525,6 +1525,7 @@ void NemoChonkEngine::release() {
     d_dsa_per_head_alpha_ = nullptr;
     dsa_dynamic_pos_topk_ = false;
     dsa_dynamic_k_min_ = hf::settings::kDsaDynamicKMinDefault;
+    kv_eden_unbiased_ = false;
     (void)audit_dumper_.close();
     idx_int4_ = false;
     mtp_idx_k_row_bytes_ = 0;
@@ -1841,6 +1842,7 @@ void NemoChonkEngine::release() {
     q4_trunk_vram_bytes_ = 0;
     q4_trunk_mxfp8_equiv_bytes_ = 0;
     kv_mode_ = NemoChonkKvMode::FP8;
+    kv_eden_unbiased_ = false;
     initialized_ = false;
 }
 
@@ -3781,6 +3783,20 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     }
 
     kv_mode_ = resolve_kv_mode(opt.kv_cache_mode, max_seq_len_);
+    {
+        const bool want_eden_kv = resolve_bool_env("NEFON_KV_EDEN_UNBIASED", false);
+        kv_eden_unbiased_ = want_eden_kv && (kv_mode_ == NemoChonkKvMode::K4V2) && (cfg_.head_dim == 256);
+        if (kv_eden_unbiased_) {
+            std::fprintf(stderr,
+                "[nemochonk] NEFON_KV_EDEN_UNBIASED ACTIVE: WHT-256 Max-1960 Lloyd-Max + unbiased scale in 240 B/tok K4V2 slot (0 B extra)\n");
+            std::fflush(stderr);
+        } else if (want_eden_kv) {
+            std::fprintf(stderr,
+                "[nemochonk] NEFON_KV_EDEN_UNBIASED=1 ignored (requires kv_mode=k4v2 and head_dim=256; got kv_mode=%d head_dim=%d)\n",
+                static_cast<int>(kv_mode_), cfg_.head_dim);
+            std::fflush(stderr);
+        }
+    }
     const bool auto_long_ctx =
         (checkpoint_has_exl3 && (max_seq_len_ >= 131072)) || (max_seq_len_ > 262144);
     dsa_kv_is_host_ = resolve_auto_bool_env("NEFON_NEMOCHONK_KV_HOST", opt.dsa_kv_host, auto_long_ctx);
@@ -5685,7 +5701,8 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         (statetier_int8_ ? 0x38u : 0u) |
         ((kv_mode_ == NemoChonkKvMode::K4V2) ? 0x4200u : 0u) |
         (has_mtp() ? 0x10000u : 0u) |
-        (idx_int4_ ? 0x20000u : 0u);
+        (idx_int4_ ? 0x20000u : 0u) |
+        (kv_eden_unbiased_ ? 0x40000u : 0u);
     {
         namespace fs = std::filesystem;
         std::vector<uint8_t> fp_bytes;
@@ -5741,6 +5758,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         push_u32(spill_tag);
         // Effective inference settings that alter KV/state representation or values
         push_u32(static_cast<uint32_t>(kv_mode_));
+        push_u32(kv_eden_unbiased_ ? 1u : 0u);
         push_u32(statetier_int8_ ? 1u : 0u);
         push_u32(idx_int4_ ? 1u : 0u);
         push_f32(gdp_decay_shift_);
@@ -7207,13 +7225,17 @@ void NemoChonkEngine::run_mixer(
     }
     if (dsa_use_dpos) {
         if (kv_mode_ == NemoChonkKvMode::K4V2) {
-            launch_dsa_kv_quant_store_k4v2_dpos(d_dsa_k_, d_dsa_v_, kv_cache, d_dsa_pos_, max_seq_len_, D, stream_, M);
+            launch_dsa_kv_quant_store_k4v2_dpos(
+                d_dsa_k_, d_dsa_v_, kv_cache, d_dsa_pos_, max_seq_len_, D, stream_, M,
+                nullptr, kv_eden_unbiased_, static_cast<uint32_t>(qo));
         } else {
             launch_dsa_kv_quant_store_fp8_dpos(d_dsa_k_, d_dsa_v_, kv_cache, d_dsa_pos_, max_seq_len_, D, stream_, M);
         }
     } else {
         if (kv_mode_ == NemoChonkKvMode::K4V2) {
-            launch_dsa_kv_quant_store_k4v2(d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, max_seq_len_, D, stream_);
+            launch_dsa_kv_quant_store_k4v2(
+                d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, max_seq_len_, D, stream_,
+                kv_eden_unbiased_, static_cast<uint32_t>(qo));
         } else {
             launch_dsa_kv_quant_store_fp8(d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, max_seq_len_, D, stream_);
         }
@@ -7545,7 +7567,8 @@ void NemoChonkEngine::run_mixer(
                 d_dsa_q_, mqa_kv_ptr,
                 mqa_topk_ptr,
                 spec.use_sparse ? d_idx_counts_ : nullptr,
-                d_dsa_attn_out_, d_dsa_pos_, dsa_mqa_splits, n_heads, D, cfg_.dsa_topk, dsa_scale, stream_, M, nullptr, dsa_head_alpha);
+                d_dsa_attn_out_, d_dsa_pos_, dsa_mqa_splits, n_heads, D, cfg_.dsa_topk, dsa_scale, stream_, M, nullptr, dsa_head_alpha,
+                kv_eden_unbiased_, static_cast<uint32_t>(qo));
         } else {
             launch_dsa_sparse_mqa_fp8_dpos(
                 d_dsa_q_, mqa_kv_ptr,
@@ -7579,7 +7602,8 @@ void NemoChonkEngine::run_mixer(
             if (kv_mode_ == NemoChonkKvMode::K4V2) {
                 launch_dsa_kv_quant_store_k4v2(
                     d_dsa_k_, d_dsa_v_, kv_prefetch_ptr_, past_len, M,
-                    kv_prefetch_past_len_ + kv_prefetch_m_, D, stream_);
+                    kv_prefetch_past_len_ + kv_prefetch_m_, D, stream_,
+                    kv_eden_unbiased_, static_cast<uint32_t>(qo));
             } else {
                 launch_dsa_kv_quant_store_fp8(
                     d_dsa_k_, d_dsa_v_, kv_prefetch_ptr_, past_len, M,
@@ -7631,7 +7655,8 @@ void NemoChonkEngine::run_mixer(
                 d_dsa_q_, mqa_kv_ptr,
                 mqa_topk_ptr,
                 spec.use_sparse ? d_idx_counts_ : nullptr,
-                d_dsa_attn_out_, past_len, M, n_heads, D, cfg_.dsa_topk, dsa_scale, stream_, dsa_head_alpha);
+                d_dsa_attn_out_, past_len, M, n_heads, D, cfg_.dsa_topk, dsa_scale, stream_, dsa_head_alpha,
+                kv_eden_unbiased_, static_cast<uint32_t>(qo));
         } else {
             launch_dsa_sparse_mqa_fp8(
                 d_dsa_q_, mqa_kv_ptr,
@@ -8894,7 +8919,8 @@ void NemoChonkEngine::forward_chunk(
                 const int idx_d = cfg_.mtp_dsa_head_dim;
                 if (kv_mode_ == NemoChonkKvMode::K4V2) {
                     launch_dsa_kv_quant_store_k4v2_dpos(
-                        d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_pos_, max_seq_len_, D, stream_, M);
+                        d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_pos_, max_seq_len_, D, stream_, M,
+                        nullptr, kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers));
                 } else {
                     launch_dsa_kv_quant_store_fp8_dpos(
                         d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_pos_, max_seq_len_, D, stream_, M);
@@ -10258,7 +10284,9 @@ void NemoChonkEngine::populate_mtp_kv_batch(
             launch_linear(mtp_.idx_wk, d_sublayer_y_, d_idx_k_, B, false, d_scratch_bf16_, cublas_, stream_);
         }
         if (kv_mode_ == NemoChonkKvMode::K4V2) {
-            launch_dsa_kv_quant_store_k4v2(d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, kv_pos, B, max_seq_len_, D, stream_);
+            launch_dsa_kv_quant_store_k4v2(
+                d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, kv_pos, B, max_seq_len_, D, stream_,
+                kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers));
         } else {
             launch_dsa_kv_quant_store_fp8(d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, kv_pos, B, max_seq_len_, D, stream_);
         }
@@ -10553,14 +10581,16 @@ int NemoChonkEngine::draft_mtp(
         if (graph_mode) {
             if (kv_mode_ == NemoChonkKvMode::K4V2) {
                 launch_dsa_kv_quant_store_k4v2_dpos(d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_pos_ptr,
-                                                    max_seq_len_, D, stream_, 1, d_early_stop);
+                                                    max_seq_len_, D, stream_, 1, d_early_stop,
+                                                    kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers));
             } else {
                 launch_dsa_kv_quant_store_fp8_dpos(d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_pos_ptr,
                                                    max_seq_len_, D, stream_, 1, d_early_stop);
             }
         } else {
             if (kv_mode_ == NemoChonkKvMode::K4V2) {
-                launch_dsa_kv_quant_store_k4v2(d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, kv_pos_eager, 1, max_seq_len_, D, stream_);
+                launch_dsa_kv_quant_store_k4v2(d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, kv_pos_eager, 1, max_seq_len_, D, stream_,
+                                               kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers));
             } else {
                 launch_dsa_kv_quant_store_fp8(d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, kv_pos_eager, 1, max_seq_len_, D, stream_);
             }
@@ -10615,7 +10645,8 @@ int NemoChonkEngine::draft_mtp(
                 launch_dsa_sparse_mqa_k4v2_dpos(
                     d_dsa_q_, d_mtp_kv_cache_, d_idx_topk_, d_idx_counts_,
                     d_dsa_attn_out_, d_pos_ptr, mqa_splits, n_heads, D, topk, dsa_scale,
-                    stream_, 1, d_early_stop);
+                    stream_, 1, d_early_stop, nullptr,
+                    kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers));
             } else {
                 launch_dsa_sparse_mqa_fp8_dpos(
                     d_dsa_q_, d_mtp_kv_cache_, d_idx_topk_, d_idx_counts_,
@@ -10651,7 +10682,8 @@ int NemoChonkEngine::draft_mtp(
             if (kv_mode_ == NemoChonkKvMode::K4V2) {
                 launch_dsa_sparse_mqa_k4v2(
                     d_dsa_q_, d_mtp_kv_cache_, d_idx_topk_, d_idx_counts_,
-                    d_dsa_attn_out_, kv_pos_eager, 1, n_heads, D, topk, dsa_scale, stream_);
+                    d_dsa_attn_out_, kv_pos_eager, 1, n_heads, D, topk, dsa_scale, stream_, nullptr,
+                    kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers));
             } else {
                 launch_dsa_sparse_mqa_fp8(
                     d_dsa_q_, d_mtp_kv_cache_, d_idx_topk_, d_idx_counts_,
@@ -13176,10 +13208,11 @@ void NemoChonkEngine::save_session(const std::string& path) const {
 
     const bool save_i8_gdp = (statetier_int8_ && gdp_state_elems_ > 0 && d_gdp_state_q_ && d_gdp_state_s_);
     const bool save_k4v2   = (kv_mode_ == NemoChonkKvMode::K4V2);
+    const bool save_eden_kv = (save_k4v2 && kv_eden_unbiased_);
 
     SessionHeader hdr{};
     hdr.magic          = write_checksum ? kSessionMagicV4 : kSessionMagic;
-    hdr.version        = ((save_k4v2 ? 3u : 1u) + (save_i8_gdp ? 1u : 0u)) + (idx_int4_ ? 4u : 0u);
+    hdr.version        = ((save_k4v2 ? 3u : 1u) + (save_i8_gdp ? 1u : 0u)) + (idx_int4_ ? 4u : 0u) + (save_eden_kv ? 8u : 0u);
     hdr.dim            = uint32_t(cfg_.dim);
     hdr.num_blocks     = uint32_t(cfg_.num_blocks);
     hdr.num_gdp_layers = uint32_t(cfg_.num_gdp_layers);
@@ -13281,13 +13314,16 @@ bool NemoChonkEngine::load_session(const std::string& path) {
     const bool has_trailer_v3 = (hdr.magic == kSessionMagicV3);
     const bool has_trailer = has_trailer_v4 || has_trailer_v3;
     const bool magic_ok = (hdr.magic == kSessionMagic || has_trailer);
-    const bool file_idx_int4 = (hdr.version >= 5u && hdr.version <= 8u);
-    const uint32_t base_ver  = file_idx_int4 ? (hdr.version - 4u) : hdr.version;
+    const bool file_eden_kv  = (hdr.version >= 9u && hdr.version <= 16u);
+    const uint32_t ver_no_eden = file_eden_kv ? (hdr.version - 8u) : hdr.version;
+    const bool file_idx_int4 = (ver_no_eden >= 5u && ver_no_eden <= 8u);
+    const uint32_t base_ver  = file_idx_int4 ? (ver_no_eden - 4u) : ver_no_eden;
     const bool file_k4v2     = (base_ver == 3u || base_ver == 4u);
     const bool file_i8_gdp   = (base_ver == 2u || base_ver == 4u);
-    if (!is || !magic_ok || hdr.version < 1u || hdr.version > 8u ||
+    if (!is || !magic_ok || hdr.version < 1u || hdr.version > 16u ||
         file_idx_int4 != idx_int4_ ||
         file_k4v2 != (kv_mode_ == NemoChonkKvMode::K4V2) ||
+        file_eden_kv != (kv_mode_ == NemoChonkKvMode::K4V2 && kv_eden_unbiased_) ||
         hdr.dim != uint32_t(cfg_.dim) ||
         hdr.num_blocks != uint32_t(cfg_.num_blocks) ||
         hdr.num_gdp_layers != uint32_t(cfg_.num_gdp_layers) ||

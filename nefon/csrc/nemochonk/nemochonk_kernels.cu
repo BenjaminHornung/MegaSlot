@@ -9048,6 +9048,467 @@ void dsa_sparse_mqa_k4v2_general_kernel(
 }
 
 // ============================================================================
+// 4c. Opt-In EDEN-Unbiased (arXiv:2604.18555) WHT-256 Lloyd-Max K4V2 (D=256)
+//     Drop-in 240 B/tok layout (0 extra bytes):
+//       [0..127]   : 4-bit Max-1960 Lloyd-Max K (2 nibbles/byte, low=even)
+//       [128..191] : 2-bit Max-1960 Lloyd-Max V (4 crumbs/byte, LSB-first)
+//       [192..207] : 8x FP16 k_scale_eff = clamp((u.u)/(u.u_hat), 0.5, 2.0) * sigma
+//       [208..223] : 8x FP16 v_scale_eff = clamp((u.u)/(u.u_hat), 0.5, 2.0) * sigma
+//       [224..239] : 8x FP16 0 (zero-centered symmetric Lloyd-Max V2)
+//     Strictly opt-in via eden_unbiased=true; 0-ULP/0-cycle impact when false.
+// ============================================================================
+
+namespace {
+
+constexpr uint32_t kEdenRoleKey     = 0x4B455931u; // "KEY1"
+constexpr uint32_t kEdenRoleValue   = 0x56414C31u; // "VAL1"
+constexpr uint64_t kEdenDefaultSeed = 0x4544454E5F4B5631ULL; // "EDEN_KV1"
+
+__device__ __constant__ float c_eden_lloyd_max_2b[4] = {
+    -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f
+};
+
+__device__ __constant__ float c_eden_lloyd_max_4b[16] = {
+    -2.7325896f, -2.0690172f, -1.6180464f, -1.2562312f,
+    -0.9423405f, -0.6567591f, -0.3880483f, -0.1283950f,
+     0.1283950f,  0.3880483f,  0.6567591f,  0.9423405f,
+     1.2562312f,  1.6180464f,  2.0690172f,  2.7325896f
+};
+
+__device__ __forceinline__ uint64_t eden_splitmix64(uint64_t& state) noexcept {
+    uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+// Returns the 8 deterministic Rademacher sign bits for dims [lane*8 .. lane*8+7].
+__device__ __forceinline__ uint8_t eden_rademacher_byte(
+    uint32_t layer_idx, uint32_t role_tag, int lane) noexcept
+{
+    uint64_t state = kEdenDefaultSeed
+                   ^ (static_cast<uint64_t>(layer_idx) * 0xD1B54A32D192ED03ULL)
+                   ^ (static_cast<uint64_t>(role_tag) * 0x94D049BB133111EBULL);
+    const int target_chunk = lane >> 3; // 0..3
+    uint64_t chosen = 0ULL;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const uint64_t bits = eden_splitmix64(state);
+        if (c == target_chunk) {
+            chosen = bits;
+        }
+    }
+    return static_cast<uint8_t>((chosen >> ((lane & 7) << 3)) & 0xFFULL);
+}
+
+__device__ __forceinline__ void eden_apply_signs_8(float v[8], uint8_t sign_byte) noexcept {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float s = ((sign_byte >> j) & 1u) ? 1.0f : -1.0f;
+        v[j] *= s;
+    }
+}
+
+// Exact self-inverse orthonormal FWHT-256 across one Wave32 (8 dims/lane, 0 B LDS).
+__device__ __forceinline__ void wht256_warp_inplace(float v[8], int lane) noexcept {
+    // Stage 0 (len = 1)
+    {
+        const float a0 = v[0], b0 = v[1]; v[0] = a0 + b0; v[1] = a0 - b0;
+        const float a1 = v[2], b1 = v[3]; v[2] = a1 + b1; v[3] = a1 - b1;
+        const float a2 = v[4], b2 = v[5]; v[4] = a2 + b2; v[5] = a2 - b2;
+        const float a3 = v[6], b3 = v[7]; v[6] = a3 + b3; v[7] = a3 - b3;
+    }
+    // Stage 1 (len = 2)
+    {
+        const float a0 = v[0], b0 = v[2]; v[0] = a0 + b0; v[2] = a0 - b0;
+        const float a1 = v[1], b1 = v[3]; v[1] = a1 + b1; v[3] = a1 - b1;
+        const float a2 = v[4], b2 = v[6]; v[4] = a2 + b2; v[6] = a2 - b2;
+        const float a3 = v[5], b3 = v[7]; v[5] = a3 + b3; v[7] = a3 - b3;
+    }
+    // Stage 2 (len = 4)
+    {
+        const float a0 = v[0], b0 = v[4]; v[0] = a0 + b0; v[4] = a0 - b0;
+        const float a1 = v[1], b1 = v[5]; v[1] = a1 + b1; v[5] = a1 - b1;
+        const float a2 = v[2], b2 = v[6]; v[2] = a2 + b2; v[6] = a2 - b2;
+        const float a3 = v[3], b3 = v[7]; v[3] = a3 + b3; v[7] = a3 - b3;
+    }
+    // Stages 3..7 (len = 8, 16, 32, 64, 128 across 32 warp lanes)
+#pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        const float sign = ((lane & mask) == 0) ? 1.0f : -1.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float peer = __shfl_xor_sync(0xFFFFFFFFu, v[j], mask);
+            v[j] = peer + sign * v[j];
+        }
+    }
+    constexpr float kInvSqrt256 = 0.0625f; // 1 / 16 (exact power of 2)
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        v[j] *= kInvSqrt256;
+    }
+}
+
+__device__ __forceinline__ uint32_t eden_quantize_2b(float u) noexcept {
+    if (u < 0.0f) {
+        return (u < -0.9815988f) ? 0u : 1u;
+    }
+    return (u < 0.9815988f) ? 2u : 3u;
+}
+
+__device__ __forceinline__ uint32_t eden_quantize_4b(float u) noexcept {
+    if (u < 0.0f) {
+        if (u < -1.0992858f) {
+            if (u < -1.8435318f) {
+                return (u < -2.4008034f) ? 0u : 1u;
+            }
+            return (u < -1.4371388f) ? 2u : 3u;
+        }
+        if (u < -0.5224037f) {
+            return (u < -0.7995498f) ? 4u : 5u;
+        }
+        return (u < -0.2582217f) ? 6u : 7u;
+    }
+    if (u < 1.0992858f) {
+        if (u < 0.5224037f) {
+            return (u < 0.2582217f) ? 8u : 9u;
+        }
+        return (u < 0.7995498f) ? 10u : 11u;
+    }
+    if (u < 1.8435318f) {
+        return (u < 1.4371388f) ? 12u : 13u;
+    }
+    return (u < 2.4008034f) ? 14u : 15u;
+}
+
+template <bool IS_KEY>
+__device__ __forceinline__ uint16_t eden_pack_vec_d256(
+    const float* __restrict__ src,
+    uint8_t* __restrict__ dst_packed,
+    uint32_t layer_idx,
+    int lane) noexcept
+{
+    const int d0 = lane << 3;
+    const float4 a = *reinterpret_cast<const float4*>(src + d0);
+    const float4 b = *reinterpret_cast<const float4*>(src + d0 + 4);
+    float y[8] = {
+        isfinite(a.x) ? a.x : 0.0f,
+        isfinite(a.y) ? a.y : 0.0f,
+        isfinite(a.z) ? a.z : 0.0f,
+        isfinite(a.w) ? a.w : 0.0f,
+        isfinite(b.x) ? b.x : 0.0f,
+        isfinite(b.y) ? b.y : 0.0f,
+        isfinite(b.z) ? b.z : 0.0f,
+        isfinite(b.w) ? b.w : 0.0f
+    };
+
+    const uint8_t sign_byte = eden_rademacher_byte(
+        layer_idx, IS_KEY ? kEdenRoleKey : kEdenRoleValue, lane);
+    eden_apply_signs_8(y, sign_byte);
+    wht256_warp_inplace(y, lane);
+
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        ss = fmaf(y[j], y[j], ss);
+    }
+    ss = warp_allreduce_sum(ss);
+    const float sigma = sqrtf(ss) * 0.0625f;
+
+    if (!(sigma > 1.0e-12f) || !isfinite(sigma)) {
+        if constexpr (IS_KEY) {
+            const uint32_t zero_k = 0u;
+            dev_memcpy(dst_packed + (lane << 2), &zero_k, sizeof(uint32_t));
+        } else {
+            const uint16_t zero_v = 0u;
+            dev_memcpy(dst_packed + (lane << 1), &zero_v, sizeof(uint16_t));
+        }
+        return 0u;
+    }
+
+    const float inv_sigma = 1.0f / sigma;
+    float uu = 0.0f;
+    float u_uhat = 0.0f;
+    uint32_t packed = 0u;
+
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float u = y[j] * inv_sigma;
+        uu = fmaf(u, u, uu);
+        if constexpr (IS_KEY) {
+            const uint32_t c = eden_quantize_4b(u);
+            packed |= (c & 0x0Fu) << (j << 2);
+            u_uhat = fmaf(u, c_eden_lloyd_max_4b[c], u_uhat);
+        } else {
+            const uint32_t c = eden_quantize_2b(u);
+            packed |= (c & 0x03u) << (j << 1);
+            u_uhat = fmaf(u, c_eden_lloyd_max_2b[c], u_uhat);
+        }
+    }
+
+    if constexpr (IS_KEY) {
+        dev_memcpy(dst_packed + (lane << 2), &packed, sizeof(uint32_t));
+    } else {
+        const uint16_t v_word = static_cast<uint16_t>(packed & 0xFFFFu);
+        dev_memcpy(dst_packed + (lane << 1), &v_word, sizeof(uint16_t));
+    }
+
+    uu = warp_allreduce_sum(uu);
+    u_uhat = warp_allreduce_sum(u_uhat);
+
+    float alpha = 1.0f;
+    if (isfinite(uu) && isfinite(u_uhat) && u_uhat > 1.0e-12f) {
+        alpha = uu / u_uhat;
+    }
+    if (!isfinite(alpha)) {
+        alpha = 1.0f;
+    }
+    alpha = fminf(fmaxf(alpha, 0.5f), 2.0f);
+    float s_eff = alpha * sigma;
+    if (!isfinite(s_eff)) {
+        s_eff = 0.0f;
+    }
+    s_eff = fminf(fmaxf(s_eff, 0.0f), 65504.0f);
+    return nc_f32_to_fp16_bits(s_eff);
+}
+
+} // namespace
+
+// 1 Wave32 per token (0 B LDS, 0 barriers, 0 extra bytes vs uniform K4V2).
+__global__ __launch_bounds__(32)
+void dsa_kv_quant_store_k4v2_eden_d256_kernel(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    uint8_t* __restrict__ kv_cache_bytes,
+    int past_len, int M, int max_seq, uint32_t layer_idx,
+    const int32_t* __restrict__ d_past_len = nullptr,
+    const int32_t* __restrict__ d_early_stop = nullptr)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    constexpr int D = 256;
+    constexpr size_t ROW_BYTES = 240;
+
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) {
+        return;
+    }
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int pos = eff_past + m;
+    if (pos < 0 || pos >= max_seq) {
+        return;
+    }
+
+    const int lane = threadIdx.x & 31;
+    const float* k_src = k_in + static_cast<size_t>(m) * D;
+    const float* v_src = v_in + static_cast<size_t>(m) * D;
+    uint8_t* row_dst = kv_cache_bytes + static_cast<size_t>(pos) * ROW_BYTES;
+
+    const uint16_t ks_bits = eden_pack_vec_d256<true>(k_src, row_dst, layer_idx, lane);
+    const uint16_t vs_bits = eden_pack_vec_d256<false>(v_src, row_dst + 128, layer_idx, lane);
+
+    if (lane < 8) {
+        const uint16_t vz_zero = 0u;
+        dev_memcpy(row_dst + 192 + lane * sizeof(uint16_t), &ks_bits, sizeof(uint16_t));
+        dev_memcpy(row_dst + 208 + lane * sizeof(uint16_t), &vs_bits, sizeof(uint16_t));
+        dev_memcpy(row_dst + 224 + lane * sizeof(uint16_t), &vz_zero, sizeof(uint16_t));
+    }
+}
+
+// EDEN-unbiased DSA Sparse MQA K4V2 kernel for D=256.
+// Exploits FWHT orthogonality:
+//   - Q rotated ONCE per (m, qh) -> ZERO inverse FWHT on K during KV scan!
+//   - Weighted V accumulated in rotated space -> ONE inverse FWHT on output!
+template <bool SPLIT_KV>
+__global__ __launch_bounds__(256)
+void dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel(
+    const float* __restrict__ q_in,
+    const uint8_t* __restrict__ kv_cache_bytes,
+    const int32_t* __restrict__ topk_idx,
+    const int32_t* __restrict__ topk_counts,
+    float* __restrict__ out_f32,
+    float* __restrict__ split_m,
+    float* __restrict__ split_l,
+    float* __restrict__ split_o,
+    int past_len, int M, int n_heads, int topk_cap, float scale, int num_splits,
+    uint32_t layer_idx,
+    const int32_t* __restrict__ d_past_len = nullptr,
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    const float* __restrict__ d_head_alpha = nullptr)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    constexpr int D = 256;
+    constexpr size_t ROW_BYTES = 240;
+
+    const int m = blockIdx.x;
+    const int q_grp = blockIdx.y;
+    const int split_id = blockIdx.z;
+    if (m >= M) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = lane << 3;
+
+    __shared__ float s_k[8][8][32];
+    __shared__ float s_v[8][8][32];
+    __shared__ int s_valid[8];
+
+    const int qh0 = q_grp * 16 + warp * 2;
+    const int qh1 = qh0 + 1;
+    const bool has_h0 = (qh0 < n_heads);
+    const bool has_h1 = (qh1 < n_heads);
+
+    const uint8_t k_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleKey, lane);
+    const uint8_t v_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleValue, lane);
+
+    float q0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float q1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (has_h0) {
+        const float s0 = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh0]) : scale;
+        const size_t qb0 = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh0)) * D + static_cast<size_t>(d0);
+        const float4 qa = *reinterpret_cast<const float4*>(q_in + qb0);
+        const float4 qb = *reinterpret_cast<const float4*>(q_in + qb0 + 4);
+        q0[0] = qa.x * s0; q0[1] = qa.y * s0; q0[2] = qa.z * s0; q0[3] = qa.w * s0;
+        q0[4] = qb.x * s0; q0[5] = qb.y * s0; q0[6] = qb.z * s0; q0[7] = qb.w * s0;
+        eden_apply_signs_8(q0, k_sign_byte);
+        wht256_warp_inplace(q0, lane);
+    }
+    if (has_h1) {
+        const float s1 = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh1]) : scale;
+        const size_t qb1 = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh1)) * D + static_cast<size_t>(d0);
+        const float4 qa = *reinterpret_cast<const float4*>(q_in + qb1);
+        const float4 qb = *reinterpret_cast<const float4*>(q_in + qb1 + 4);
+        q1[0] = qa.x * s1; q1[1] = qa.y * s1; q1[2] = qa.z * s1; q1[3] = qa.w * s1;
+        q1[4] = qb.x * s1; q1[5] = qb.y * s1; q1[6] = qb.z * s1; q1[7] = qb.w * s1;
+        eden_apply_signs_8(q1, k_sign_byte);
+        wht256_warp_inplace(q1, lane);
+    }
+
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
+    const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
+    const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
+    const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
+
+    const int k_begin = SPLIT_KV ? static_cast<int>((static_cast<int64_t>(n_sel) * split_id) / num_splits) : 0;
+    const int k_end   = SPLIT_KV ? static_cast<int>((static_cast<int64_t>(n_sel) * (split_id + 1)) / num_splits) : n_sel;
+
+    float m0 = -FLT_MAX, l0 = 0.0f;
+    float a0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float m1 = -FLT_MAX, l1 = 0.0f;
+    float a1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int kb = k_begin; kb < k_end; kb += 8) {
+        const int n_tile = min(8, k_end - kb);
+        if (warp < n_tile) {
+            const int p = use_sparse ? idx_row[kb + warp] : (kb + warp);
+            const bool ok = (p >= 0 && p < seq_len);
+            if (lane == 0) s_valid[warp] = ok ? 1 : 0;
+            if (ok) {
+                const uint8_t* row = kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES;
+                uint32_t k_raw;
+                uint16_t v_raw, ks_bits, vs_bits;
+                dev_memcpy(&k_raw, row + (lane << 2), sizeof(uint32_t));
+                dev_memcpy(&v_raw, row + 128 + (lane << 1), sizeof(uint16_t));
+                dev_memcpy(&ks_bits, row + 192, sizeof(uint16_t));
+                dev_memcpy(&vs_bits, row + 208, sizeof(uint16_t));
+                float ks = nc_fp16_bits_to_f32(ks_bits);
+                float vs = nc_fp16_bits_to_f32(vs_bits);
+                if (!isfinite(ks)) ks = 0.0f;
+                if (!isfinite(vs)) vs = 0.0f;
+
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    s_k[warp][i][lane] = c_eden_lloyd_max_4b[(k_raw >> (i * 4)) & 0xFu] * ks;
+                    s_v[warp][i][lane] = c_eden_lloyd_max_2b[(v_raw >> (i * 2)) & 3u] * vs;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (has_h0 || has_h1) {
+            for (int t = 0; t < n_tile; ++t) {
+                if (!s_valid[t]) continue;
+                const float k0 = s_k[t][0][lane], k1 = s_k[t][1][lane], k2 = s_k[t][2][lane], k3 = s_k[t][3][lane];
+                const float k4 = s_k[t][4][lane], k5 = s_k[t][5][lane], k6 = s_k[t][6][lane], k7 = s_k[t][7][lane];
+                const float v0 = s_v[t][0][lane], v1 = s_v[t][1][lane], v2 = s_v[t][2][lane], v3 = s_v[t][3][lane];
+                const float v4 = s_v[t][4][lane], v5 = s_v[t][5][lane], v6 = s_v[t][6][lane], v7 = s_v[t][7][lane];
+
+                if (has_h0) {
+                    float p0 = fmaf(q0[0], k0, fmaf(q0[1], k1, fmaf(q0[2], k2, fmaf(q0[3], k3,
+                               fmaf(q0[4], k4, fmaf(q0[5], k5, fmaf(q0[6], k6, q0[7] * k7)))))));
+                    p0 = warp_allreduce_sum(p0);
+                    const float mn = fmaxf(m0, p0);
+                    const float al = (l0 > 0.0f) ? __expf(m0 - mn) : 0.0f;
+                    const float pw = __expf(p0 - mn);
+                    l0 = l0 * al + pw;
+                    a0[0] = fmaf(pw, v0, a0[0] * al); a0[1] = fmaf(pw, v1, a0[1] * al);
+                    a0[2] = fmaf(pw, v2, a0[2] * al); a0[3] = fmaf(pw, v3, a0[3] * al);
+                    a0[4] = fmaf(pw, v4, a0[4] * al); a0[5] = fmaf(pw, v5, a0[5] * al);
+                    a0[6] = fmaf(pw, v6, a0[6] * al); a0[7] = fmaf(pw, v7, a0[7] * al);
+                    m0 = mn;
+                }
+                if (has_h1) {
+                    float p1 = fmaf(q1[0], k0, fmaf(q1[1], k1, fmaf(q1[2], k2, fmaf(q1[3], k3,
+                               fmaf(q1[4], k4, fmaf(q1[5], k5, fmaf(q1[6], k6, q1[7] * k7)))))));
+                    p1 = warp_allreduce_sum(p1);
+                    const float mn = fmaxf(m1, p1);
+                    const float al = (l1 > 0.0f) ? __expf(m1 - mn) : 0.0f;
+                    const float pw = __expf(p1 - mn);
+                    l1 = l1 * al + pw;
+                    a1[0] = fmaf(pw, v0, a1[0] * al); a1[1] = fmaf(pw, v1, a1[1] * al);
+                    a1[2] = fmaf(pw, v2, a1[2] * al); a1[3] = fmaf(pw, v3, a1[3] * al);
+                    a1[4] = fmaf(pw, v4, a1[4] * al); a1[5] = fmaf(pw, v5, a1[5] * al);
+                    a1[6] = fmaf(pw, v6, a1[6] * al); a1[7] = fmaf(pw, v7, a1[7] * al);
+                    m1 = mn;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // By linearity, unrotate once per (m, qh) (or per split when SPLIT_KV=true so split_reduce stays unchanged).
+    if (has_h0) {
+        wht256_warp_inplace(a0, lane);
+        eden_apply_signs_8(a0, v_sign_byte);
+    }
+    if (has_h1) {
+        wht256_warp_inplace(a1, lane);
+        eden_apply_signs_8(a1, v_sign_byte);
+    }
+
+    if constexpr (!SPLIT_KV) {
+        if (has_h0) {
+            const float inv = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+            float* dst = out_f32 + (static_cast<size_t>(m) * n_heads + qh0) * D + d0;
+            *reinterpret_cast<float4*>(dst)     = make_float4(a0[0] * inv, a0[1] * inv, a0[2] * inv, a0[3] * inv);
+            *reinterpret_cast<float4*>(dst + 4) = make_float4(a0[4] * inv, a0[5] * inv, a0[6] * inv, a0[7] * inv);
+        }
+        if (has_h1) {
+            const float inv = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+            float* dst = out_f32 + (static_cast<size_t>(m) * n_heads + qh1) * D + d0;
+            *reinterpret_cast<float4*>(dst)     = make_float4(a1[0] * inv, a1[1] * inv, a1[2] * inv, a1[3] * inv);
+            *reinterpret_cast<float4*>(dst + 4) = make_float4(a1[4] * inv, a1[5] * inv, a1[6] * inv, a1[7] * inv);
+        }
+    } else {
+        if (has_h0) {
+            const size_t slot = (static_cast<size_t>(m) * n_heads + qh0) * static_cast<size_t>(num_splits) + split_id;
+            if (lane == 0) { split_m[slot] = m0; split_l[slot] = l0; }
+            float* dst = split_o + slot * D + d0;
+            *reinterpret_cast<float4*>(dst)     = make_float4(a0[0], a0[1], a0[2], a0[3]);
+            *reinterpret_cast<float4*>(dst + 4) = make_float4(a0[4], a0[5], a0[6], a0[7]);
+        }
+        if (has_h1) {
+            const size_t slot = (static_cast<size_t>(m) * n_heads + qh1) * static_cast<size_t>(num_splits) + split_id;
+            if (lane == 0) { split_m[slot] = m1; split_l[slot] = l1; }
+            float* dst = split_o + slot * D + d0;
+            *reinterpret_cast<float4*>(dst)     = make_float4(a1[0], a1[1], a1[2], a1[3]);
+            *reinterpret_cast<float4*>(dst + 4) = make_float4(a1[4], a1[5], a1[6], a1[7]);
+        }
+    }
+}
+
+// ============================================================================
 // 5. Latent-MoE Router Kernels (NORMALIZED_SIGMOID + router_biases)
 // ============================================================================
 
@@ -10951,14 +11412,21 @@ void launch_dsa_kv_quant_store_k4v2(
     const float* v_in,
     uint8_t* kv_cache_bytes,
     int past_len, int M, int max_seq, int D,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool eden_unbiased,
+    uint32_t layer_idx)
 {
     if (M <= 0 || D <= 0) {
         return;
     }
     if (D == 256) {
-        dsa_kv_quant_store_k4v2_d256_kernel<<<M, 256, 0, stream>>>(
-            k_in, v_in, kv_cache_bytes, past_len, M, max_seq);
+        if (eden_unbiased) {
+            dsa_kv_quant_store_k4v2_eden_d256_kernel<<<M, 32, 0, stream>>>(
+                k_in, v_in, kv_cache_bytes, past_len, M, max_seq, layer_idx);
+        } else {
+            dsa_kv_quant_store_k4v2_d256_kernel<<<M, 256, 0, stream>>>(
+                k_in, v_in, kv_cache_bytes, past_len, M, max_seq);
+        }
     } else {
         dsa_kv_quant_store_k4v2_general_kernel<<<M, 256, 0, stream>>>(
             k_in, v_in, kv_cache_bytes, past_len, M, max_seq, D);
@@ -10973,7 +11441,9 @@ void launch_dsa_sparse_mqa_k4v2(
     float* out_f32,
     int past_len, int M, int n_heads, int D, int topk_cap, float scale,
     cudaStream_t stream,
-    const float* d_head_alpha)
+    const float* d_head_alpha,
+    bool eden_unbiased,
+    uint32_t layer_idx)
 {
     if (M <= 0 || n_heads <= 0 || D <= 0) {
         return;
@@ -10985,6 +11455,23 @@ void launch_dsa_sparse_mqa_k4v2(
             : (past_len + M);
         const int want_s = compute_dsa_mqa_splits_bucketed(est_sel, M, D, n_heads);
         DsaFastScratch* fast_sc = (want_s > 1) ? get_dsa_fast_scratch(stream) : nullptr;
+        if (eden_unbiased) {
+            if (fast_sc != nullptr && want_s > 1) {
+                dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
+                    q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                    fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
+                    past_len, M, n_heads, topk_cap, scale, want_s, layer_idx, nullptr, nullptr, d_head_alpha);
+                dsa_mqa_split_reduce_d256_kernel<<<dim3(M, n_heads), 256, 0, stream>>>(
+                    fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
+                    M, n_heads, want_s);
+            } else {
+                dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<false><<<dim3(M, q_groups, 1), 256, 0, stream>>>(
+                    q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                    nullptr, nullptr, nullptr,
+                    past_len, M, n_heads, topk_cap, scale, 1, layer_idx, nullptr, nullptr, d_head_alpha);
+            }
+            return;
+        }
         if (fast_sc != nullptr && want_s > 1) {
             dsa_sparse_mqa_k4v2_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
                 q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
@@ -12361,12 +12848,19 @@ void launch_dsa_kv_quant_store_k4v2_dpos(
     const int32_t* d_past_len, int max_seq, int D,
     cudaStream_t stream,
     int M,
-    const int32_t* d_early_stop)
+    const int32_t* d_early_stop,
+    bool eden_unbiased,
+    uint32_t layer_idx)
 {
     if (M <= 0 || D <= 0) return;
     if (D == 256) {
-        dsa_kv_quant_store_k4v2_d256_kernel<<<M, 256, 0, stream>>>(
-            k_in, v_in, kv_cache_bytes, 0, M, max_seq, d_past_len, d_early_stop);
+        if (eden_unbiased) {
+            dsa_kv_quant_store_k4v2_eden_d256_kernel<<<M, 32, 0, stream>>>(
+                k_in, v_in, kv_cache_bytes, 0, M, max_seq, layer_idx, d_past_len, d_early_stop);
+        } else {
+            dsa_kv_quant_store_k4v2_d256_kernel<<<M, 256, 0, stream>>>(
+                k_in, v_in, kv_cache_bytes, 0, M, max_seq, d_past_len, d_early_stop);
+        }
     } else {
         dsa_kv_quant_store_k4v2_general_kernel<<<M, 256, 0, stream>>>(
             k_in, v_in, kv_cache_bytes, 0, M, max_seq, D, d_past_len, d_early_stop);
@@ -13137,7 +13631,9 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     cudaStream_t stream,
     int M,
     const int32_t* d_early_stop,
-    const float* d_head_alpha)
+    const float* d_head_alpha,
+    bool eden_unbiased,
+    uint32_t layer_idx)
 {
     if (M <= 0 || n_heads <= 0 || D <= 0) return;
     if (D == 256) {
@@ -13147,6 +13643,23 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
             ? std::clamp(mqa_splits, 1, max_s_for_m)
             : 1;
         DsaFastScratch* fast_sc = (want_s > 1) ? get_dsa_fast_scratch(stream) : nullptr;
+        if (eden_unbiased) {
+            if (fast_sc != nullptr && want_s > 1) {
+                dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
+                    q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                    fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
+                    0, M, n_heads, topk_cap, scale, want_s, layer_idx, d_past_len, d_early_stop, d_head_alpha);
+                dsa_mqa_split_reduce_d256_kernel<<<dim3(M, n_heads), 256, 0, stream>>>(
+                    fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
+                    M, n_heads, want_s, d_early_stop);
+            } else {
+                dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<false><<<dim3(M, q_groups, 1), 256, 0, stream>>>(
+                    q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                    nullptr, nullptr, nullptr,
+                    0, M, n_heads, topk_cap, scale, 1, layer_idx, d_past_len, d_early_stop, d_head_alpha);
+            }
+            return;
+        }
         if (fast_sc != nullptr && want_s > 1) {
             dsa_sparse_mqa_k4v2_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
                 q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,

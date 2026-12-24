@@ -395,6 +395,7 @@ public:
     bool q4_trunk() const { return use_q4_trunk_; }
     bool is_moe_exl3() const { return moe_pool_.is_exl3_mode(); }
     NemoChonkKvMode kv_mode() const { return kv_mode_; }
+    bool kv_eden_unbiased() const noexcept { return kv_eden_unbiased_; }
     bool dsa_kv_is_host() const noexcept { return dsa_kv_is_host_; }
     bool idx_int4() const noexcept { return idx_int4_; }
     bool idx_scores_aliased() const noexcept {
@@ -1240,6 +1241,7 @@ private:
     uint64_t pb64_prune_calls_ = 0;
 
     NemoChonkKvMode kv_mode_ = NemoChonkKvMode::FP8;
+    bool kv_eden_unbiased_ = false;
     bool dsa_kv_is_host_ = false;
     bool dsa_idx_is_host_ = false;
     int dsa_host_stage_opt_ = 1; // 0=legacy full-prefix, 1=unique top-K stage, 2=direct zero-copy sparse

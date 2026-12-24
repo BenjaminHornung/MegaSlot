@@ -359,6 +359,8 @@ inline const std::vector<Spec>& registry() {
         // ---- NemoChonk-Nano-95B engine ----
         detail::mk_str("NEFON_NEMOCHONK_KV_MODE", "auto", "auto|fp8|k4v2",
                        "NemoChonk DSA KV-cache mode (auto switches to k4v2 >= 64K)"),
+        detail::mk_bool("NEFON_KV_EDEN_UNBIASED", "0",
+                        "Wave-7A: opt-in EDEN-unbiased (arXiv:2604.18555) WHT-256 Max-1960 Lloyd-Max + unbiased scale inside K4V2 (0 B extra; default 0 = 0-ULP uniform K4V2)"),
         detail::mk_float("NEFON_NEMOCHONK_MOE_RAM_GIB", "0", 0.0, 512.0,
                          "NemoChonk host-RAM MoE budget override in GiB (0 = auto)"),
         detail::mk_int("NEFON_NEMOCHONK_PIN_SUPER_EXPERTS", "32", 0, 512,

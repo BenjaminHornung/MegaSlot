@@ -1,5 +1,6 @@
 #include "env_compat.hpp"
 #include "json.hpp"
+#include "nemochonk_eden_kv.hpp"
 #include "nemochonk_engine.hpp"
 #include "nemochonk_http_server.hpp"
 #include "nemochonk_kernels.cuh"
@@ -15461,6 +15462,237 @@ void test_wave6_dynamic_pos_topk_gpu_parity() {
     cudaFree(d_topk); cudaFree(d_cnt); cudaFree(d_pos);
 }
 
+// ============================================================================
+// Wave-7A #1: EDEN-Unbiased WHT-256 Lloyd-Max K4V2 GPU Parity vs CPU Reference
+// ============================================================================
+void test_wave7_eden_kv_gpu_parity() {
+    using namespace hf::nemochonk;
+    namespace eden = hf::nemochonk::eden_kv;
+
+    constexpr int D = 256;
+    constexpr size_t ROW_BYTES = 240;
+    constexpr int max_seq = 640;
+    constexpr int n_heads = 16;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "w7 eden create stream");
+    warmup_dsa_fast_scratch(stream);
+
+    auto rel_l2 = [](const std::vector<float>& got, const std::vector<float>& ref) -> float {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+            num += d * d;
+            den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+        }
+        return static_cast<float>(std::sqrt(num / std::max(den, 1.0e-20)));
+    };
+
+    auto run_cpu_eden_ref = [&](const std::vector<float>& q,
+                                const std::vector<uint8_t>& kv_bytes,
+                                const std::vector<int32_t>& topk_idx,
+                                const std::vector<int32_t>& topk_cnt,
+                                const std::vector<float>& head_alpha,
+                                int past_len, int M, int topk_cap, uint32_t layer_idx) {
+        const auto signs_k = eden::make_rademacher_signs(layer_idx, eden::kRoleKey);
+        const auto signs_v = eden::make_rademacher_signs(layer_idx, eden::kRoleValue);
+        std::vector<float> out(static_cast<size_t>(M) * n_heads * D, 0.0f);
+        std::vector<float> k_hat(D), v_hat(D);
+        for (int m = 0; m < M; ++m) {
+            const int seq_len = past_len + m + 1;
+            const bool use_sparse = (seq_len > topk_cap) && !topk_idx.empty();
+            const int n_sel = use_sparse ? std::min(topk_cnt[m], topk_cap) : seq_len;
+            for (int h = 0; h < n_heads; ++h) {
+                const float eff_scale = head_alpha.empty() ? scale : (scale * head_alpha[h]);
+                const float* q_ptr = q.data() + (static_cast<size_t>(m) * n_heads + h) * D;
+                std::vector<float> scores(static_cast<size_t>(n_sel), -FLT_MAX);
+                std::vector<int> pos_list(static_cast<size_t>(n_sel), -1);
+                float max_s = -FLT_MAX;
+                for (int k = 0; k < n_sel; ++k) {
+                    const int p = use_sparse ? topk_idx[static_cast<size_t>(m) * topk_cap + k] : k;
+                    if (p < 0 || p >= seq_len) continue;
+                    pos_list[k] = p;
+                    const uint8_t* row = kv_bytes.data() + static_cast<size_t>(p) * ROW_BYTES;
+                    uint16_t ks_bits = 0u;
+                    std::memcpy(&ks_bits, row + 192, sizeof(uint16_t));
+                    eden::unpack_k4(row, ks_bits, signs_k, k_hat.data());
+                    float dot = 0.0f;
+                    for (int d = 0; d < D; ++d) dot += q_ptr[d] * k_hat[d];
+                    scores[k] = dot * eff_scale;
+                    if (scores[k] > max_s) max_s = scores[k];
+                }
+                float denom = 0.0f;
+                float* o_ptr = out.data() + (static_cast<size_t>(m) * n_heads + h) * D;
+                for (int k = 0; k < n_sel; ++k) {
+                    const int p = pos_list[k];
+                    if (p < 0) continue;
+                    const float w = std::exp(scores[k] - max_s);
+                    denom += w;
+                    const uint8_t* row = kv_bytes.data() + static_cast<size_t>(p) * ROW_BYTES;
+                    uint16_t vs_bits = 0u;
+                    std::memcpy(&vs_bits, row + 208, sizeof(uint16_t));
+                    eden::unpack_v2(row + 128, vs_bits, signs_v, v_hat.data());
+                    for (int d = 0; d < D; ++d) o_ptr[d] += w * v_hat[d];
+                }
+                const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+                for (int d = 0; d < D; ++d) o_ptr[d] *= inv;
+            }
+        }
+        return out;
+    };
+
+    std::mt19937 rng(0xEDEA2604u);
+    std::normal_distribution<float> dist(0.0f, 1.25f);
+
+    std::vector<float> h_k(static_cast<size_t>(max_seq) * D);
+    std::vector<float> h_v(static_cast<size_t>(max_seq) * D);
+    for (size_t i = 0; i < h_k.size(); ++i) {
+        h_k[i] = dist(rng);
+        h_v[i] = dist(rng);
+    }
+    // Include one zero vector row and one sharp outlier row to exercise edge clamping.
+    for (int d = 0; d < D; ++d) {
+        h_k[5 * D + d] = 0.0f;
+        h_v[5 * D + d] = 0.0f;
+    }
+    h_k[11 * D + 17] = 35.0f;
+    h_v[11 * D + 31] = -28.0f;
+
+    float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr, *d_out = nullptr, *d_alpha = nullptr;
+    uint8_t* d_kv = nullptr;
+    int32_t *d_pos = nullptr, *d_topk = nullptr, *d_cnt = nullptr;
+    chk(cudaMalloc(&d_k, h_k.size() * sizeof(float)), "w7 malloc k");
+    chk(cudaMalloc(&d_v, h_v.size() * sizeof(float)), "w7 malloc v");
+    chk(cudaMalloc(&d_kv, static_cast<size_t>(max_seq) * ROW_BYTES), "w7 malloc kv");
+    chk(cudaMalloc(&d_q, static_cast<size_t>(16) * n_heads * D * sizeof(float)), "w7 malloc q");
+    chk(cudaMalloc(&d_out, static_cast<size_t>(16) * n_heads * D * sizeof(float)), "w7 malloc out");
+    chk(cudaMalloc(&d_alpha, n_heads * sizeof(float)), "w7 malloc alpha");
+    chk(cudaMalloc(&d_pos, sizeof(int32_t)), "w7 malloc pos");
+    chk(cudaMalloc(&d_topk, static_cast<size_t>(16) * 320 * sizeof(int32_t)), "w7 malloc topk");
+    chk(cudaMalloc(&d_cnt, static_cast<size_t>(16) * sizeof(int32_t)), "w7 malloc cnt");
+    chk(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice), "w7 h2d k");
+    chk(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice), "w7 h2d v");
+
+    std::vector<float> h_alpha(n_heads, 1.0f);
+    h_alpha[2] = 1.75f;
+    h_alpha[11] = 1.35f;
+    chk(cudaMemcpy(d_alpha, h_alpha.data(), n_heads * sizeof(float), cudaMemcpyHostToDevice), "w7 h2d alpha");
+
+    for (uint32_t layer_idx : {0u, 3u}) {
+        chk(cudaMemsetAsync(d_kv, 0xA5, static_cast<size_t>(max_seq) * ROW_BYTES, stream), "w7 poison kv");
+        // First half packed with direct launcher, second half with _dpos launcher.
+        launch_dsa_kv_quant_store_k4v2(d_k, d_v, d_kv, 0, 512, max_seq, D, stream, true, layer_idx);
+        const int32_t pos512 = 512;
+        chk(cudaMemcpyAsync(d_pos, &pos512, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w7 pos 512");
+        launch_dsa_kv_quant_store_k4v2_dpos(
+            d_k + static_cast<size_t>(512) * D,
+            d_v + static_cast<size_t>(512) * D,
+            d_kv, d_pos, max_seq, D, stream, max_seq - 512, nullptr, true, layer_idx);
+        chk(cudaStreamSynchronize(stream), "w7 pack sync");
+
+        std::vector<uint8_t> h_kv_gpu(static_cast<size_t>(max_seq) * ROW_BYTES, 0);
+        chk(cudaMemcpy(h_kv_gpu.data(), d_kv, h_kv_gpu.size(), cudaMemcpyDeviceToHost), "w7 d2h kv");
+
+        // Compare GPU-packed slots against CPU reference (eden_kv::pack_k4 / pack_v2)
+        const auto signs_k = eden::make_rademacher_signs(layer_idx, eden::kRoleKey);
+        const auto signs_v = eden::make_rademacher_signs(layer_idx, eden::kRoleValue);
+        int code_mismatches = 0;
+        int scale_mismatches = 0;
+        int vz_nonzero = 0;
+        std::vector<uint8_t> h_kv_cpu(static_cast<size_t>(max_seq) * ROW_BYTES, 0);
+        for (int p = 0; p < max_seq; ++p) {
+            eden::EdenK4V2Slot ref_slot{};
+            eden::pack_k4(h_k.data() + static_cast<size_t>(p) * D, ref_slot, signs_k);
+            eden::pack_v2(h_v.data() + static_cast<size_t>(p) * D, ref_slot, signs_v);
+            uint8_t* ref_row = h_kv_cpu.data() + static_cast<size_t>(p) * ROW_BYTES;
+            std::memcpy(ref_row, ref_slot.k4.data(), eden::kK4PackedBytes);
+            std::memcpy(ref_row + 128, ref_slot.v2.data(), eden::kV2PackedBytes);
+            for (int g = 0; g < 8; ++g) {
+                std::memcpy(ref_row + 192 + g * 2, &ref_slot.k_scale_eff, sizeof(uint16_t));
+                std::memcpy(ref_row + 208 + g * 2, &ref_slot.v_scale_eff, sizeof(uint16_t));
+            }
+            const uint8_t* gpu_row = h_kv_gpu.data() + static_cast<size_t>(p) * ROW_BYTES;
+            if (std::memcmp(gpu_row, ref_row, 192) != 0) ++code_mismatches;
+            for (int g = 0; g < 8; ++g) {
+                uint16_t gks = 0u, gvs = 0u, gvz = 0u;
+                std::memcpy(&gks, gpu_row + 192 + g * 2, sizeof(uint16_t));
+                std::memcpy(&gvs, gpu_row + 208 + g * 2, sizeof(uint16_t));
+                std::memcpy(&gvz, gpu_row + 224 + g * 2, sizeof(uint16_t));
+                if (gvz != 0u) ++vz_nonzero;
+                const float dk = std::fabs(eden::fp16_to_fp32(gks) - eden::fp16_to_fp32(ref_slot.k_scale_eff));
+                const float dv = std::fabs(eden::fp16_to_fp32(gvs) - eden::fp16_to_fp32(ref_slot.v_scale_eff));
+                if (dk > 1e-3f * std::max(1.0f, std::fabs(eden::fp16_to_fp32(ref_slot.k_scale_eff))) ||
+                    dv > 1e-3f * std::max(1.0f, std::fabs(eden::fp16_to_fp32(ref_slot.v_scale_eff)))) {
+                    ++scale_mismatches;
+                }
+            }
+        }
+        check(vz_nonzero == 0, "w7 eden pack writes zero v_zp across all groups");
+        check(scale_mismatches == 0, "w7 eden pack FP16 scales match CPU reference");
+        check(code_mismatches == 0, "w7 eden pack K4/V2 codes match CPU reference bit-for-bit");
+
+        auto check_attn = [&](int past_len, int M, int topk_cap, bool use_dpos, int splits, bool use_alpha, const char* tag) {
+            std::vector<float> h_q(static_cast<size_t>(M) * n_heads * D);
+            for (float& x : h_q) x = dist(rng);
+            chk(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice), "w7 h2d q");
+
+            const bool sparse = (past_len + M) > topk_cap;
+            std::vector<int32_t> h_topk, h_cnt;
+            if (sparse) {
+                h_topk.assign(static_cast<size_t>(M) * topk_cap, -1);
+                h_cnt.assign(static_cast<size_t>(M), topk_cap);
+                for (int m = 0; m < M; ++m) {
+                    const int sl = past_len + m + 1;
+                    for (int k = 0; k < topk_cap; ++k) {
+                        h_topk[static_cast<size_t>(m) * topk_cap + k] = (k * 3 + m * 7) % sl;
+                    }
+                }
+                chk(cudaMemcpy(d_topk, h_topk.data(), h_topk.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "w7 h2d topk");
+                chk(cudaMemcpy(d_cnt, h_cnt.data(), h_cnt.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "w7 h2d cnt");
+            }
+            const int32_t* t_ptr = sparse ? d_topk : nullptr;
+            const int32_t* c_ptr = sparse ? d_cnt : nullptr;
+            const float* a_ptr = use_alpha ? d_alpha : nullptr;
+
+            if (use_dpos) {
+                chk(cudaMemcpyAsync(d_pos, &past_len, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w7 attn pos");
+                launch_dsa_sparse_mqa_k4v2_dpos(
+                    d_q, d_kv, t_ptr, c_ptr, d_out, d_pos, splits,
+                    n_heads, D, topk_cap, scale, stream, M, nullptr, a_ptr, true, layer_idx);
+            } else {
+                launch_dsa_sparse_mqa_k4v2(
+                    d_q, d_kv, t_ptr, c_ptr, d_out, past_len,
+                    M, n_heads, D, topk_cap, scale, stream, a_ptr, true, layer_idx);
+            }
+            chk(cudaStreamSynchronize(stream), "w7 attn sync");
+
+            std::vector<float> h_got(static_cast<size_t>(M) * n_heads * D);
+            chk(cudaMemcpy(h_got.data(), d_out, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost), "w7 d2h out");
+            const std::vector<float> h_ref = run_cpu_eden_ref(
+                h_q, h_kv_cpu, h_topk, h_cnt, use_alpha ? h_alpha : std::vector<float>{},
+                past_len, M, topk_cap, layer_idx);
+            const float err = rel_l2(h_got, h_ref);
+            if (!(err < 1.0e-4f)) {
+                std::fprintf(stderr, "  [DETAIL] %s (layer=%u): rel_l2=%.6g\n", tag, layer_idx, err);
+            }
+            check(err < 1.0e-4f, tag);
+        };
+
+        // Dense, sparse single-CTA, sparse Split-KV, M=1/4/16, dpos + direct + head_alpha
+        check_attn(31,  1,  512, false, 1, false, "w7 eden M=1 dense direct rel_l2 < 1e-4");
+        check_attn(63,  4,  512, true,  1, true,  "w7 eden M=4 dense dpos+alpha rel_l2 < 1e-4");
+        check_attn(600, 1,  288, true,  8, true,  "w7 eden M=1 sparse split8 dpos+alpha rel_l2 < 1e-4");
+        check_attn(600, 4,  288, false, 1, false, "w7 eden M=4 sparse direct (auto split) rel_l2 < 1e-4");
+        check_attn(600, 16, 288, false, 1, true,  "w7 eden M=16 sparse direct+alpha rel_l2 < 1e-4");
+    }
+
+    chk(cudaStreamDestroy(stream), "w7 eden destroy stream");
+    cudaFree(d_k); cudaFree(d_v); cudaFree(d_kv); cudaFree(d_q);
+    cudaFree(d_out); cudaFree(d_alpha); cudaFree(d_pos);
+    cudaFree(d_topk); cudaFree(d_cnt);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -15537,6 +15769,7 @@ int main(int argc, char** argv) {
     run_if("test_gdp_wy_shadow_gpu_parity", test_gdp_wy_shadow_gpu_parity);
     run_if("test_gdp_cder_gpu_parity", test_gdp_cder_gpu_parity);
     run_if("test_wave6_dynamic_pos_topk_gpu_parity", test_wave6_dynamic_pos_topk_gpu_parity);
+    run_if("test_wave7_eden_kv_gpu_parity", test_wave7_eden_kv_gpu_parity);
 
     if (!filter.empty() && matched == 0) {
         std::fprintf(stderr, "[WARN] No tests matched --filter '%s'\n", filter.c_str());

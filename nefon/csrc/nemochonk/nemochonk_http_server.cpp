@@ -546,6 +546,7 @@ struct ThinkBudget {
     int64_t tool_calls_id = -1;
     std::vector<int64_t> forced;
     std::vector<int64_t> early_close_forced;
+    std::vector<int64_t> think_loop_close_forced;
     bool fired = false;
 
     static ThinkBudget make(bool thinking_enabled,
@@ -573,6 +574,9 @@ struct ThinkBudget {
     void ensure_early_close_tokens(const TekkenTokenizer& tok) {
         if (early_close_forced.empty()) {
             early_close_forced = tok.tokenize_segment("\n[/THINK]", /*allow_special=*/true);
+        }
+        if (think_loop_close_forced.empty()) {
+            think_loop_close_forced = tok.tokenize_segment("\n\n[/THINK]", /*allow_special=*/true);
         }
     }
 
@@ -644,6 +648,20 @@ struct ThinkBudget {
                            EmitFn&& emit,
                            const std::vector<int64_t>* extra_after = nullptr) {
         const auto& toks = early_close_forced.empty() ? forced : early_close_forced;
+        return force_close_with(eng, pending, max_ctx, std::forward<EvalNextFn>(eval_next),
+                                std::forward<EmitFn>(emit), toks, extra_after);
+    }
+
+    template <class EvalNextFn, class EmitFn>
+    bool force_close_think_loop(NemoChonkEngine& eng,
+                                int64_t& pending,
+                                int max_ctx,
+                                EvalNextFn&& eval_next,
+                                EmitFn&& emit,
+                                const std::vector<int64_t>* extra_after = nullptr) {
+        const auto& toks = !think_loop_close_forced.empty()
+            ? think_loop_close_forced
+            : (early_close_forced.empty() ? forced : early_close_forced);
         return force_close_with(eng, pending, max_ctx, std::forward<EvalNextFn>(eval_next),
                                 std::forward<EmitFn>(emit), toks, extra_after);
     }
@@ -2198,6 +2216,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     PersistentContentLoopGuard think_loop_guard;
     think_loop_guard.allow_tool_call_latch = false;
     think_loop_guard.inline_ordinal_enabled = true;
+    think_loop_guard.fast_short_loop_enabled = true;
     std::string think_tail;
     bool think_loop_force_close = false;
     bool think_loop_recovered = false;
@@ -2212,6 +2231,18 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         params.persist_v3, params.persist_exit_lambda,
         params.persist_round, params.persist_difficulty_locked);
     persist_v3_tracker.set_in_think(think_budget.in_think);
+    // W7B: shadow-only ThinkBrake monitor (observes existing host_logits only — zero extra D2H).
+    nefon::nemochonk::persist::ThinkBrakeMonitor think_brake;
+    auto observe_think_brake_from_host_logits = [&](const float* lg) {
+        if (!lg || !think_budget.in_think) return;
+        const int64_t tc_id = tok_.think_close_id();
+        if (tc_id < 0 || tc_id >= V) return;
+        float top1 = lg[0];
+        for (int i = 1; i < V; ++i) {
+            if (lg[i] > top1) top1 = lg[i];
+        }
+        (void)think_brake.observe(static_cast<double>(top1), static_cast<double>(lg[tc_id]));
+    };
 
     // PR 2: Lightweight streaming [TOOL_CALLS] flood / duplicate guard (runs on active-tool turns).
     ToolCallFloodGuard tc_flood_guard;
@@ -2534,7 +2565,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
             const size_t gen_before = res.gen_ids.size();
             persistent_ctrl.in_cue_injection = true;
-            const bool fc_ok = think_budget.force_close_early(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra);
+            const bool fc_ok = think_budget.force_close_think_loop(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra);
             persistent_ctrl.in_cue_injection = false;
             req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
             if (!fc_ok) {
@@ -2550,6 +2581,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         // W5-PersistV3: think-exit tracker. Shadow mode (lambda<=0) never triggers — zero
         // behavior change. Active mode injects tok_.think_close_id() cleanly once at a
         // paragraph boundary when the bounded exit score crosses lambda.
+        persist_v3_tracker.set_loop_veto(think_loop_force_close || think_loop_recovered);
         if (persist_v3_tracker.should_force_think_close() && think_budget.in_think) {
             persist_v3_tracker.mark_triggered();
             res.think_exit_triggered = true;
@@ -3095,7 +3127,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                         const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
                         const size_t gen_before = res.gen_ids.size();
                         persistent_ctrl.in_cue_injection = true;
-                        const bool fc_ok = think_budget.force_close_early(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra);
+                        const bool fc_ok = think_budget.force_close_think_loop(engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra);
                         persistent_ctrl.in_cue_injection = false;
                         req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
                         if (!fc_ok) {
@@ -3216,6 +3248,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             }
         }
         if (clm_eval_ran) {
+            observe_think_brake_from_host_logits(engine_.host_logits());
             const uint32_t* gm = step_grammar ? rag.current_mask() : nullptr;
             if (clm_override_fired || step_nowait) {
                 NemoChonkGenParams tmp_params = params;
@@ -3242,6 +3275,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
             }
         } else if (step_grammar) {
             (void)engine_.eval_step(static_cast<int32_t>(next_tok), pos, /*return_logits=*/true);
+            observe_think_brake_from_host_logits(engine_.host_logits());
             next_tok = sample_grammar_step(rag.current_mask(), /*allow_forced=*/true);
         } else if (step_greedy_fast && !need_m1_top1) {
             next_tok = static_cast<int64_t>(engine_.eval_step(static_cast<int32_t>(next_tok), pos, false));
@@ -3335,6 +3369,17 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
     res.think_entropy_32 = persist_v3_tracker.think_entropy_32;
     res.draft_accept_rate = persist_v3_tracker.draft_accept_rate;
     res.think_tokens = persist_v3_tracker.think_tokens;
+    // W7B: populate shadow-only ThinkBrake telemetry when observed with finite values.
+    {
+        const auto tb_snap = think_brake.snapshot();
+        if (tb_snap.has_observation &&
+            std::isfinite(tb_snap.last_margin) &&
+            std::isfinite(tb_snap.ema_margin)) {
+            res.think_brake_margin = static_cast<float>(tb_snap.last_margin);
+            res.think_brake_ema_margin = static_cast<float>(tb_snap.ema_margin);
+            res.think_brake_ready = tb_snap.triggered_ever;
+        }
+    }
 
     total_prompt_tokens_.fetch_add(prompt_ids.size());
     total_prefix_hit_tokens_.fetch_add(actual_reused);
@@ -5273,6 +5318,8 @@ void NemoChonkHttpServer::run() {
                     {"think_entropy_32", gres.think_entropy_32},
                     {"draft_accept_rate", gres.draft_accept_rate},
                     {"think_tokens", gres.think_tokens},
+                    {"think_brake_margin", gres.think_brake_margin},
+                    {"think_brake_ema_margin", gres.think_brake_ema_margin},
                     {"decode_tok_s", tps},
                     {"prefill_tok_s", prompt_tps}
                 }}
@@ -5474,6 +5521,8 @@ void NemoChonkHttpServer::run() {
                                 {"think_entropy_32", gres.think_entropy_32},
                                 {"draft_accept_rate", gres.draft_accept_rate},
                                 {"think_tokens", gres.think_tokens},
+                                {"think_brake_margin", gres.think_brake_margin},
+                                {"think_brake_ema_margin", gres.think_brake_ema_margin},
                                 {"decode_tok_s", tps},
                                 {"prefill_tok_s", prompt_tps}
                             }}
