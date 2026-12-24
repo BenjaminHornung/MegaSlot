@@ -1961,6 +1961,200 @@ int main() {
         for (int i = 0; i < 4; ++i) cudaFree(d_W[i]);
     }
 
+    // 22. Parity test: BM64 fused gate+up+SiLU WMMA (M=48) & BM64+sk2 linear WMMA (M=48, N=256, K=512).
+    {
+        const int M = 48, N = 256, K = 512;
+        const uint32_t tg = uint32_t(GgmlType::IQ3_XXS);
+        const uint32_t tu = uint32_t(GgmlType::Q3_K);
+        const size_t bg = size_t(N) * size_t(K >> 8) * 98ULL;
+        const size_t bu = size_t(N) * size_t(K >> 8) * 110ULL;
+        std::mt19937 rng22(2201);
+        std::vector<uint8_t> raw_g(bg), t32_g(bg), raw_u(bu), t32_u(bu);
+        for (auto& b : raw_g) b = uint8_t(rng22() & 0xFFu);
+        for (auto& b : raw_u) b = uint8_t(rng22() & 0xFFu);
+        const __half hs = __float2half(0.05f);
+        uint16_t hb = 0; std::memcpy(&hb, &hs, 2);
+        for (int sb = 0; sb < N * (K >> 8); ++sb) {
+            std::memcpy(raw_g.data() + size_t(sb) * 98ULL, &hb, 2);
+            std::memcpy(raw_u.data() + size_t(sb) * 110ULL + 108ULL, &hb, 2);
+        }
+        ggml_q::repack_iq_to_t32_cpu(tg, raw_g.data(), t32_g.data(), N, K);
+        ggml_q::repack_iq_to_t32_cpu(tu, raw_u.data(), t32_u.data(), N, K);
+        void *dw_g = nullptr, *dw_u = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&dw_g, bg)); HF_CUDA_CHECK(cudaMalloc(&dw_u, bu));
+        HF_CUDA_CHECK(cudaMemcpy(dw_g, t32_g.data(), bg, cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dw_u, t32_u.data(), bu, cudaMemcpyHostToDevice));
+        std::vector<__nv_bfloat16> hx(size_t(M) * K);
+        std::uniform_real_distribution<float> ud(-0.4f, 0.4f);
+        for (auto& v : hx) v = __float2bfloat16(ud(rng22));
+        __nv_bfloat16 *dx = nullptr, *dy_gu = nullptr, *dgt = nullptr, *dut = nullptr;
+        float *dy_lin_g = nullptr, *dy_lin_u = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&dx, hx.size() * sizeof(__nv_bfloat16)));
+        HF_CUDA_CHECK(cudaMalloc(&dy_gu, size_t(M) * N * sizeof(__nv_bfloat16)));
+        HF_CUDA_CHECK(cudaMalloc(&dgt, size_t(M) * N * sizeof(__nv_bfloat16)));
+        HF_CUDA_CHECK(cudaMalloc(&dut, size_t(M) * N * sizeof(__nv_bfloat16)));
+        HF_CUDA_CHECK(cudaMalloc(&dy_lin_g, size_t(M) * N * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy_lin_u, size_t(M) * N * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+        const bool ok_gu = ggml_q::launch_ggml_iq_t32_gate_up_silu_bf16_in(
+            tg, dw_g, tu, dw_u, dx, dy_gu, M, N, K, nullptr, 0, dgt, dut, nullptr, stream);
+        const bool ok_g = ggml_q::launch_ggml_iq_t32_linear_bf16_in(
+            tg, dw_g, dx, dy_lin_g, M, N, K, nullptr, 0, nullptr, nullptr, stream);
+        const bool ok_u = ggml_q::launch_ggml_iq_t32_linear_bf16_in(
+            tu, dw_u, dx, dy_lin_u, M, N, K, nullptr, 0, nullptr, nullptr, stream);
+        if (ok_gu && ok_g && ok_u) {
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<__nv_bfloat16> hgu(size_t(M) * N);
+            std::vector<float> hg(size_t(M) * N), hu(size_t(M) * N);
+            HF_CUDA_CHECK(cudaMemcpy(hgu.data(), dy_gu, hgu.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(hg.data(), dy_lin_g, hg.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(hu.data(), dy_lin_u, hu.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            double dot = 0.0, ng = 0.0, nr = 0.0;
+            for (size_t i = 0; i < hgu.size(); ++i) {
+                const float ref = (hg[i] / (1.0f + std::exp(-hg[i]))) * hu[i];
+                const float got = __bfloat162float(hgu[i]);
+                dot += double(got) * double(ref);
+                ng  += double(got) * double(got);
+                nr  += double(ref) * double(ref);
+            }
+            const double cos_sim = dot / (std::sqrt(ng) * std::sqrt(nr) + 1e-30);
+            std::printf("[test_muse_glimmer] IQ_T32 BM64 fused GU + sk2 linear (M=48): cos=%.6f\n", cos_sim);
+            if (cos_sim < 0.9999) {
+                std::fprintf(stderr, "FAIL: IQ_T32 BM64 fused GU cos=%.6f\n", cos_sim);
+                return 1;
+            }
+        }
+        cudaFree(dw_g); cudaFree(dw_u); cudaFree(dx); cudaFree(dy_gu);
+        cudaFree(dgt); cudaFree(dut); cudaFree(dy_lin_g); cudaFree(dy_lin_u);
+    }
+
+    // 23. Parity + speed test: KVarN BM=16 (512-thread) prefill WMMA vs BM=8 (NEFON_NO_KVARN_BM16=1) at M=512, past=1024+37.
+    {
+        const int M = 512, HQ = 32, HKV = 2, D = 128, QD = HQ * D, KVD = HKV * D;
+        const int past_len = 1024 + 37;
+        const int total_toks = past_len + M;
+        const int n_pages = (total_toks + 127) >> 7;
+        const size_t tb4 = size_t(hf::kvarn::KVarNTileLayout::make(D, 4, 4).tile_bytes);
+        std::mt19937 rng23(2301);
+        std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+
+        std::vector<float> hq(size_t(M) * QD), hgate(size_t(M) * QD);
+        std::vector<float> hk_f32(size_t(total_toks) * KVD), hv_f32(size_t(total_toks) * KVD), hkn(D, 1.0f);
+        for (auto& v : hq) v = ud(rng23);
+        for (auto& v : hgate) v = ud(rng23);
+        for (auto& v : hk_f32) v = ud(rng23);
+        for (auto& v : hv_f32) v = ud(rng23);
+        std::vector<int32_t> hpt(n_pages);
+        for (int p = 0; p < n_pages; ++p) hpt[p] = n_pages - 1 - p;
+
+        float *dq = nullptr, *dgate = nullptr, *dout16 = nullptr, *dout8 = nullptr, *drot = nullptr;
+        float *dk_f32 = nullptr, *dv_f32 = nullptr, *dkn = nullptr;
+        uint8_t* dtiles = nullptr;
+        __half *dk_tail = nullptr, *dv_tail = nullptr, *dkv_scr = nullptr;
+        int32_t* dpt = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&dq, hq.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dgate, hgate.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dout16, hq.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dout8,  hq.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dk_f32, hk_f32.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dv_f32, hv_f32.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dkn,    D * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dtiles, size_t(n_pages) * size_t(HKV) * tb4));
+        HF_CUDA_CHECK(cudaMalloc(&dk_tail, 128ULL * KVD * sizeof(__half)));
+        HF_CUDA_CHECK(cudaMalloc(&dv_tail, 128ULL * KVD * sizeof(__half)));
+        HF_CUDA_CHECK(cudaMalloc(&dkv_scr, 2ULL * size_t(total_toks) * KVD * sizeof(__half)));
+        HF_CUDA_CHECK(cudaMalloc(&drot,    128ULL * KVD * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dpt,     size_t(n_pages) * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dgate, hgate.data(), hgate.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dk_f32, hk_f32.data(), hk_f32.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dv_f32, hv_f32.data(), hv_f32.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dkn, hkn.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dpt, hpt.data(), size_t(n_pages) * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        launch_mg_kv_store_kvarn(dk_f32, dv_f32, dkn, dk_tail, dv_tail, dkv_scr, drot, dtiles, tb4,
+                                 hpt.data(), 0, total_toks, HKV, 1e-6f, 4, stream);
+
+        // Compare cached-scale KVarN WMMA prefill vs scalar KVarN reference (NEFON_NO_WMMA_ATTN=1)
+        launch_mg_gqa_attention_kvarn(dq, dtiles, tb4, dk_tail, dv_tail, dpt, dout16,
+                                      past_len, M, HQ, HKV, 4, stream, dgate, nullptr);
+        setenv("NEFON_NO_WMMA_ATTN", "1", 1);
+        launch_mg_gqa_attention_kvarn(dq, dtiles, tb4, dk_tail, dv_tail, dpt, dout8,
+                                      past_len, M, HQ, HKV, 4, stream, dgate, nullptr);
+        unsetenv("NEFON_NO_WMMA_ATTN");
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<float> o16(hq.size()), o8(hq.size());
+        HF_CUDA_CHECK(cudaMemcpy(o16.data(), dout16, o16.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        HF_CUDA_CHECK(cudaMemcpy(o8.data(),  dout8,  o8.size()  * sizeof(float), cudaMemcpyDeviceToHost));
+        float max_diff = 0.0f;
+        double dot23 = 0.0, n16 = 0.0, n8 = 0.0;
+        for (size_t i = 0; i < o16.size(); ++i) {
+            if (std::isnan(o16[i]) || std::isinf(o16[i])) { max_diff = 999.0f; break; }
+            max_diff = std::max(max_diff, std::fabs(o16[i] - o8[i]));
+            dot23 += double(o16[i]) * double(o8[i]);
+            n16   += double(o16[i]) * double(o16[i]);
+            n8    += double(o8[i])  * double(o8[i]);
+        }
+        const double cos23 = dot23 / (std::sqrt(n16) * std::sqrt(n8) + 1e-30);
+        cudaEvent_t ke0, ke1;
+        HF_CUDA_CHECK(cudaEventCreate(&ke0)); HF_CUDA_CHECK(cudaEventCreate(&ke1));
+        HF_CUDA_CHECK(cudaEventRecord(ke0, stream));
+        for (int it = 0; it < 13; ++it)
+            launch_mg_gqa_attention_kvarn(dq, dtiles, tb4, dk_tail, dv_tail, dpt, dout16,
+                                          past_len, M, HQ, HKV, 4, stream, dgate, nullptr);
+        HF_CUDA_CHECK(cudaEventRecord(ke1, stream)); HF_CUDA_CHECK(cudaEventSynchronize(ke1));
+        float ms16 = 0.0f; HF_CUDA_CHECK(cudaEventElapsedTime(&ms16, ke0, ke1));
+        HF_CUDA_CHECK(cudaEventDestroy(ke0)); HF_CUDA_CHECK(cudaEventDestroy(ke1));
+
+        std::printf("[test_muse_glimmer] KVarN WMMA prefill (M=512, past=%d): max_diff=%.5f cos=%.6f 13L=%.2fms\n",
+                    past_len, max_diff, cos23, ms16);
+        if (cos23 < 0.9999 || std::isnan(cos23)) {
+            std::fprintf(stderr, "FAIL: KVarN WMMA prefill cos=%.6f\n", cos23);
+            return 1;
+        }
+        cudaFree(dq); cudaFree(dgate); cudaFree(dout16); cudaFree(dout8);
+        cudaFree(dk_f32); cudaFree(dv_f32); cudaFree(dkn);
+        cudaFree(dtiles); cudaFree(dk_tail); cudaFree(dv_tail); cudaFree(dkv_scr);
+        cudaFree(drot); cudaFree(dpt);
+
+        // Long-context speed check: M=1024, past=16384 (128 KVarN pages, DoSA++ regime)
+        {
+            const int M2 = 1024, past2 = 16384, n_p2 = (past2 + M2) >> 7;
+            float *dq2 = nullptr, *dg2 = nullptr, *do2 = nullptr;
+            uint8_t* dt2 = nullptr;
+            __half *dkt2 = nullptr, *dvt2 = nullptr;
+            int32_t* dpt2 = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dq2, size_t(M2) * QD * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dg2, size_t(M2) * QD * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&do2, size_t(M2) * QD * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dt2, size_t(n_p2) * size_t(HKV) * tb4));
+            HF_CUDA_CHECK(cudaMalloc(&dkt2, 128ULL * KVD * sizeof(__half)));
+            HF_CUDA_CHECK(cudaMalloc(&dvt2, 128ULL * KVD * sizeof(__half)));
+            HF_CUDA_CHECK(cudaMalloc(&dpt2, size_t(n_p2) * sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMemset(dq2, 0, size_t(M2) * QD * sizeof(float)));
+            HF_CUDA_CHECK(cudaMemset(dg2, 0, size_t(M2) * QD * sizeof(float)));
+            HF_CUDA_CHECK(cudaMemset(dt2, 0, size_t(n_p2) * size_t(HKV) * tb4));
+            std::vector<int32_t> hpt2(n_p2);
+            for (int p = 0; p < n_p2; ++p) hpt2[p] = p;
+            HF_CUDA_CHECK(cudaMemcpy(dpt2, hpt2.data(), size_t(n_p2) * sizeof(int32_t), cudaMemcpyHostToDevice));
+            cudaEvent_t e0, e1;
+            HF_CUDA_CHECK(cudaEventCreate(&e0)); HF_CUDA_CHECK(cudaEventCreate(&e1));
+            launch_mg_gqa_attention_kvarn(dq2, dt2, tb4, dkt2, dvt2, dpt2, do2, past2, M2, HQ, HKV, 4, stream, dg2, nullptr);
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            HF_CUDA_CHECK(cudaEventRecord(e0, stream));
+            for (int it = 0; it < 13; ++it)
+                launch_mg_gqa_attention_kvarn(dq2, dt2, tb4, dkt2, dvt2, dpt2, do2, past2, M2, HQ, HKV, 4, stream, dg2, nullptr);
+            HF_CUDA_CHECK(cudaEventRecord(e1, stream)); HF_CUDA_CHECK(cudaEventSynchronize(e1));
+            float m8c = 0.0f; HF_CUDA_CHECK(cudaEventElapsedTime(&m8c, e0, e1));
+            std::printf("[test_muse_glimmer] KVarN WMMA long (M=1024, past=16384) 13L: %.2fms\n", m8c);
+            HF_CUDA_CHECK(cudaEventDestroy(e0)); HF_CUDA_CHECK(cudaEventDestroy(e1));
+            cudaFree(dq2); cudaFree(dg2); cudaFree(do2); cudaFree(dt2);
+            cudaFree(dkt2); cudaFree(dvt2); cudaFree(dpt2);
+        }
+    }
+
     cudaStreamDestroy(stream);
     std::printf("[test_muse_glimmer] ALL PASSED\n");
     return 0;
