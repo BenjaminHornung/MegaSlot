@@ -2,6 +2,7 @@
 #include "env_compat.hpp"
 #include "arena_allocator.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
+#include "hipblaslt_compat.hpp"
 #include "nemochonk_mxfp4_cpu.hpp"
 
 #include <algorithm>
@@ -6563,7 +6564,7 @@ static bool nc_exl3_rocb_g8_hybrid_dispatch(
     off = align256(off);
     if (off >= ws_bytes) return false;
     uint8_t* hot_arena = base + off;
-    const size_t avail_hot_bytes = ws_bytes - off;
+    size_t avail_hot_bytes = ws_bytes - off;
 
     auto calc_w_bytes = [&](int g_try) noexcept -> size_t {
         return align256(static_cast<size_t>(g_try) * static_cast<size_t>(FF) * static_cast<size_t>(L) * sizeof(half));
@@ -6657,7 +6658,32 @@ static bool nc_exl3_rocb_g8_hybrid_dispatch(
         HF_CUDA_CHECK(cudaPeekAtLastError());
     };
 
+    static const bool env_rocb_hipblaslt = parse_bool_env("NEFON_MOE_EXL3_HIPBLASLT", true);
+    const bool use_hlt_moe = env_rocb_fp16_out && env_rocb_hipblaslt && hf::hipblaslt::available();
+
+    // Reserve optional 4 MiB aligned hipBLASLt workspace at the tail of hot_arena if ample room exists
+    void* hlt_ws = nullptr;
+    size_t hlt_ws_bytes = 0;
+    if (use_hlt_moe && avail_hot_bytes > (76ULL << 20)) {
+        hlt_ws_bytes = 4ULL << 20;
+        avail_hot_bytes = (avail_hot_bytes - hlt_ws_bytes) & ~255ULL;
+        hlt_ws = static_cast<void*>(hot_arena + avail_hot_bytes);
+    }
+
     auto launch_w1_gemm = [&](int g_cur, int m_pad, const half* d_w_slot, const half* d_x_rot, void* d_h1_out) {
+        if (use_hlt_moe &&
+            hf::hipblaslt::strided_batched_hh(
+                hf::hipblaslt::OP_T, hf::hipblaslt::OP_N,
+                FF, m_pad, L,
+                d_w_slot, L, static_cast<int64_t>(FF) * static_cast<int64_t>(L),
+                d_x_rot,  L, static_cast<int64_t>(m_pad) * static_cast<int64_t>(L),
+                static_cast<half*>(d_h1_out), FF, static_cast<int64_t>(m_pad) * static_cast<int64_t>(FF),
+                g_cur,
+                /*svh_f32=*/nullptr,
+                hlt_ws, hlt_ws_bytes,
+                compute_stream)) {
+            return;
+        }
         const cublasStatus_t st1 = cublasGemmStridedBatchedEx(
             cublas,
             CUBLAS_OP_T, CUBLAS_OP_N,
@@ -6690,6 +6716,19 @@ static bool nc_exl3_rocb_g8_hybrid_dispatch(
     };
 
     auto launch_w2_gemm = [&](int g_cur, int m_pad, const half* d_w_slot, const half* d_a1_in, void* d_y_out) {
+        if (use_hlt_moe &&
+            hf::hipblaslt::strided_batched_hh(
+                hf::hipblaslt::OP_T, hf::hipblaslt::OP_N,
+                L, m_pad, FF,
+                d_w_slot, FF, static_cast<int64_t>(L) * static_cast<int64_t>(FF),
+                d_a1_in,  FF, static_cast<int64_t>(m_pad) * static_cast<int64_t>(FF),
+                static_cast<half*>(d_y_out), L, static_cast<int64_t>(m_pad) * static_cast<int64_t>(L),
+                g_cur,
+                /*svh_f32=*/nullptr,
+                hlt_ws, hlt_ws_bytes,
+                compute_stream)) {
+            return;
+        }
         const cublasStatus_t st2 = cublasGemmStridedBatchedEx(
             cublas,
             CUBLAS_OP_T, CUBLAS_OP_N,
@@ -6739,7 +6778,8 @@ static bool nc_exl3_rocb_g8_hybrid_dispatch(
         size_t w_slot_bytes = 0;
         bool plan_ok = false;
 
-        for (int g_cap_raw : {8, 6, 4, 2, 1}) {
+        // R12-4 MALL-resident cap: G_pp=4 uses 2*24 MiB + 9.5 MiB = 57.5 MiB <= 96 MiB MALL!
+        for (int g_cap_raw : {4, 2, 1}) {
             const int g_cap = std::min(g_cap_raw, num_hot);
             if (g_cap <= 0) continue;
             // Avoid duplicate trials when num_hot < g_cap_raw
