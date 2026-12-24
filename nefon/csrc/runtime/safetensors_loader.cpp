@@ -12,10 +12,13 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <stdexcept>
+#include <thread>
 
 #include "json.hpp"
 
@@ -64,73 +67,167 @@ void SafetensorsLoader::close() {
     tensors_.clear();
 }
 
-void SafetensorsLoader::add_file(const std::string& path) {
-#if defined(_WIN32)
-    hf::win::FileMap fm;
-    std::string err;
-    if (!hf::win::map_file_read(path, fm, err)) {
-        throw std::runtime_error("SafetensorsLoader: " + err);
-    }
+namespace {
+
+struct ParsedShard {
+    std::string path;
     int fd = -1;
-    size_t fsize = fm.size;
-    void* addr = fm.addr;
-    if (fsize < 8) {
-        hf::win::unmap_file(fm);
-        throw std::runtime_error("SafetensorsLoader: invalid file size " + path);
-    }
-#else
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        throw std::runtime_error("SafetensorsLoader: failed to open " + path);
-    }
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || st.st_size < 8) {
-        ::close(fd);
-        throw std::runtime_error("SafetensorsLoader: invalid file size " + path);
-    }
-    size_t fsize = static_cast<size_t>(st.st_size);
-    void* addr = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (addr == MAP_FAILED) {
-        ::close(fd);
-        throw std::runtime_error("SafetensorsLoader: mmap failed for " + path);
-    }
-#endif
-
-    uint64_t hdr_len = 0;
-    std::memcpy(&hdr_len, addr, sizeof(uint64_t));
-    if (8 + hdr_len > fsize) {
+    void* addr = nullptr;
+    size_t fsize = 0;
 #if defined(_WIN32)
-        hf::win::unmap_file(fm);
-#else
-        munmap(addr, fsize);
-        ::close(fd);
+    void* win_file = nullptr;
+    void* win_mapping = nullptr;
 #endif
-        throw std::runtime_error("SafetensorsLoader: corrupt header length in " + path);
+    std::vector<TensorInfo> tensors;
+    std::exception_ptr err;
+
+    ParsedShard() = default;
+    ~ParsedShard() { release(); }
+    ParsedShard(const ParsedShard&) = delete;
+    ParsedShard& operator=(const ParsedShard&) = delete;
+    ParsedShard(ParsedShard&& o) noexcept
+        : path(std::move(o.path)), fd(o.fd), addr(o.addr), fsize(o.fsize),
+#if defined(_WIN32)
+          win_file(o.win_file), win_mapping(o.win_mapping),
+#endif
+          tensors(std::move(o.tensors)), err(std::move(o.err)) {
+        o.fd = -1;
+        o.addr = nullptr;
+        o.fsize = 0;
+#if defined(_WIN32)
+        o.win_file = nullptr;
+        o.win_mapping = nullptr;
+#endif
     }
 
-    const char* hdr_ptr = static_cast<const char*>(addr) + 8;
-    auto j = nlohmann::json::parse(hdr_ptr, hdr_ptr + hdr_len);
-    const size_t data_base = 8 + static_cast<size_t>(hdr_len);
-
-    int fidx = static_cast<int>(files_.size());
+    void release() noexcept {
 #if defined(_WIN32)
-    files_.push_back(MappedFile{path, fd, addr, fsize, fm.file, fm.mapping});
+        if (addr != nullptr || win_file != nullptr || win_mapping != nullptr) {
+            hf::win::FileMap fm;
+            fm.addr    = addr;
+            fm.size    = fsize;
+            fm.file    = static_cast<HANDLE>(win_file);
+            fm.mapping = static_cast<HANDLE>(win_mapping);
+            hf::win::unmap_file(fm);
+            addr = nullptr;
+            fsize = 0;
+            win_file = nullptr;
+            win_mapping = nullptr;
+        }
 #else
-    files_.push_back(MappedFile{path, fd, addr, fsize});
+        if (addr != nullptr && addr != MAP_FAILED) {
+            munmap(addr, fsize);
+            addr = nullptr;
+            fsize = 0;
+        }
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+#endif
+    }
+
+    void detach_mapping() noexcept {
+        fd = -1;
+        addr = nullptr;
+        fsize = 0;
+#if defined(_WIN32)
+        win_file = nullptr;
+        win_mapping = nullptr;
+#endif
+    }
+};
+
+void parse_shard_into(const std::string& path, int fidx, ParsedShard& out) {
+    out.path = path;
+    try {
+#if defined(_WIN32)
+        hf::win::FileMap fm;
+        std::string err;
+        if (!hf::win::map_file_read(path, fm, err)) {
+            throw std::runtime_error("SafetensorsLoader: " + err);
+        }
+        out.fd          = -1;
+        out.addr        = fm.addr;
+        out.fsize       = fm.size;
+        out.win_file    = fm.file;
+        out.win_mapping = fm.mapping;
+        if (out.fsize < 8) {
+            out.release();
+            throw std::runtime_error("SafetensorsLoader: invalid file size " + path);
+        }
+#else
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            throw std::runtime_error("SafetensorsLoader: failed to open " + path);
+        }
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || st.st_size < 8) {
+            ::close(fd);
+            throw std::runtime_error("SafetensorsLoader: invalid file size " + path);
+        }
+        out.fd    = fd;
+        out.fsize = static_cast<size_t>(st.st_size);
+        void* addr = mmap(nullptr, out.fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (addr == MAP_FAILED) {
+            out.fd = -1;
+            ::close(fd);
+            throw std::runtime_error("SafetensorsLoader: mmap failed for " + path);
+        }
+        out.addr = addr;
 #endif
 
-    for (auto it = j.begin(); it != j.end(); ++it) {
-        if (it.key() == "__metadata__") continue;
-        const auto& val = it.value();
-        TensorInfo info;
-        info.name = it.key();
-        info.dtype = val.at("dtype").get<std::string>();
-        info.shape = val.at("shape").get<std::vector<int64_t>>();
-        auto offs = val.at("data_offsets").get<std::vector<size_t>>();
-        info.file_idx = fidx;
-        info.data_offset = data_base + offs[0];
-        info.nbytes = offs[1] - offs[0];
-        tensors_.emplace(info.name, std::move(info));
+        uint64_t hdr_len = 0;
+        std::memcpy(&hdr_len, out.addr, sizeof(uint64_t));
+        if (out.fsize < 8 || hdr_len > out.fsize - 8) {
+            out.release();
+            throw std::runtime_error("SafetensorsLoader: corrupt header length in " + path);
+        }
+
+        const char* hdr_ptr = static_cast<const char*>(out.addr) + 8;
+        auto j = nlohmann::json::parse(hdr_ptr, hdr_ptr + hdr_len);
+        const size_t data_base = 8 + static_cast<size_t>(hdr_len);
+
+        out.tensors.reserve(j.size());
+        for (auto it = j.begin(); it != j.end(); ++it) {
+            if (it.key() == "__metadata__") continue;
+            const auto& val = it.value();
+            TensorInfo info;
+            info.name = it.key();
+            info.dtype = val.at("dtype").get<std::string>();
+            info.shape = val.at("shape").get<std::vector<int64_t>>();
+            auto offs = val.at("data_offsets").get<std::vector<size_t>>();
+            info.file_idx = fidx;
+            info.data_offset = data_base + offs[0];
+            info.nbytes = offs[1] - offs[0];
+            out.tensors.push_back(std::move(info));
+        }
+    } catch (...) {
+        out.release();
+        out.tensors.clear();
+        out.err = std::current_exception();
+    }
+}
+
+} // namespace
+
+void SafetensorsLoader::add_file(const std::string& path) {
+    ParsedShard shard;
+    const int fidx = static_cast<int>(files_.size());
+    parse_shard_into(path, fidx, shard);
+    if (shard.err) {
+        std::rethrow_exception(shard.err);
+    }
+#if defined(_WIN32)
+    files_.push_back(MappedFile{shard.path, shard.fd, shard.addr, shard.fsize, shard.win_file, shard.win_mapping});
+#else
+    files_.push_back(MappedFile{shard.path, shard.fd, shard.addr, shard.fsize});
+#endif
+    shard.detach_mapping();
+    tensors_.reserve(tensors_.size() + shard.tensors.size());
+    for (auto& info : shard.tensors) {
+        std::string key = info.name;
+        tensors_.emplace(std::move(key), std::move(info));
     }
 }
 
@@ -157,8 +254,65 @@ void SafetensorsLoader::open_directory(const std::string& model_dir) {
     if (shard_paths.empty()) {
         throw std::runtime_error("SafetensorsLoader: no .safetensors files in " + model_dir);
     }
-    for (const auto& p : shard_paths) {
-        add_file(p);
+    if (shard_paths.size() == 1) {
+        tensors_.reserve(100000);
+        add_file(shard_paths[0]);
+    } else {
+        // Parse shard JSON headers in parallel; each worker writes only to its
+        // disjoint ParsedShard slot. Merge deterministically in sorted shard order.
+        std::vector<ParsedShard> parsed(shard_paths.size());
+        const size_t hw = std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
+        const size_t n_workers = std::min(shard_paths.size(), std::min<size_t>(hw, 16));
+        if (n_workers >= 2) {
+            std::atomic<size_t> next_idx{0};
+            std::vector<std::thread> workers;
+            workers.reserve(n_workers);
+            auto worker_fn = [&]() {
+                for (;;) {
+                    const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= shard_paths.size()) break;
+                    parse_shard_into(shard_paths[i], static_cast<int>(i), parsed[i]);
+                }
+            };
+            for (size_t t = 0; t + 1 < n_workers; ++t) {
+                workers.emplace_back(worker_fn);
+            }
+            worker_fn();
+            for (auto& th : workers) {
+                th.join();
+            }
+        } else {
+            for (size_t i = 0; i < shard_paths.size(); ++i) {
+                parse_shard_into(shard_paths[i], static_cast<int>(i), parsed[i]);
+            }
+        }
+
+        // Propagate the first error in deterministic shard order (RAII unmaps all others).
+        for (auto& s : parsed) {
+            if (s.err) {
+                std::rethrow_exception(s.err);
+            }
+        }
+
+        size_t total_tensors = 0;
+        for (const auto& s : parsed) {
+            total_tensors += s.tensors.size();
+        }
+        // Pre-reserve for Core-v6 (82,918 tensors) to eliminate repeated hash-table rehashes.
+        tensors_.reserve(std::max<size_t>(100000, total_tensors));
+        files_.reserve(parsed.size());
+        for (auto& s : parsed) {
+#if defined(_WIN32)
+            files_.push_back(MappedFile{s.path, s.fd, s.addr, s.fsize, s.win_file, s.win_mapping});
+#else
+            files_.push_back(MappedFile{s.path, s.fd, s.addr, s.fsize});
+#endif
+            s.detach_mapping();
+            for (auto& info : s.tensors) {
+                std::string key = info.name;
+                tensors_.emplace(std::move(key), std::move(info));
+            }
+        }
     }
     init_stage();
     std::fprintf(stderr, "[Loader] Indexed %zu safetensors files (%zu tensors) from %s\n",

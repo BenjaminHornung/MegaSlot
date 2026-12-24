@@ -797,12 +797,338 @@ static void test_causal_prefill_screen() {
     CHECK(dead_returned == 0ULL, "0 tombstoned tokens returned across all phases");
 }
 
+// ============================================================================
+// Test 8 (R10-2): Range-Scoped Hot-KV LRU Invalidation (No Prefix/Suffix Wipe)
+// ============================================================================
+static void test_hot_kv_range_invalidation() {
+    std::printf("--- R10-2: HotKvLruTracker::invalidate_range & tombstone_range preservation ---\n");
+
+    // 8a. Direct HotKvLruTracker unit test across 2 layers (including pinned tokens).
+    {
+        hf::nemochonk::HotKvLruConfig lcfg{};
+        lcfg.num_layers           = 2;
+        lcfg.slots_per_layer      = 256ULL;
+        lcfg.max_pinned_per_layer = 16ULL;
+        lcfg.row_bytes            = rt8m::kEdenK4V2RowBytes;
+
+        hf::nemochonk::HotKvLruTracker trk;
+        CHECK(trk.init(lcfg), "HotKvLruTracker init (range invalidation)");
+        CHECK(trk.pin_token(0, 5u) && trk.pin_token(0, 45u) && trk.pin_token(0, 110u),
+              "pinned tokens inside & outside [40,60)");
+        CHECK(trk.pin_token(1, 50u) && trk.pin_token(1, 100u),
+              "layer 1 pinned tokens");
+
+        std::vector<std::vector<uint32_t>> req(1);
+        for (uint32_t t = 0u; t < 128u; ++t) req[0].push_back(t);
+        std::vector<uint32_t> u, miss;
+        std::vector<int32_t> slots;
+        std::vector<uint64_t> masks;
+        uint64_t wid0 = 0ULL, wid1 = 0ULL;
+        CHECK(trk.plan_wave_union_delta(0, req, u, miss, slots, masks, nullptr, &wid0) &&
+              trk.commit_wave(0, wid0), "warm layer 0 tokens [0,128)");
+        CHECK(trk.plan_wave_union_delta(1, req, u, miss, slots, masks, nullptr, &wid1) &&
+              trk.commit_wave(1, wid1), "warm layer 1 tokens [0,128)");
+
+        // Edge cases: empty / inverted range is a no-op.
+        CHECK(trk.invalidate_range(0, 60u, 40u) == 0ULL, "inverted range is no-op");
+        CHECK(trk.invalidate_range(0, 50u, 50u) == 0ULL, "empty range is no-op");
+        CHECK(trk.invalidate_all_layers_range(500u, 600u) == 0ULL, "out-of-range is no-op");
+
+        const size_t removed = trk.invalidate_all_layers_range(40u, 60u);
+        CHECK(removed == 40ULL, "invalidate_all_layers_range(40,60) evicted exact 20*2 slots");
+        CHECK(trk.validate_invariants(0) && trk.validate_invariants(1),
+              "HotKvLruTracker invariants hold after range invalidation");
+
+        for (int l = 0; l < 2; ++l) {
+            for (uint32_t t = 0u; t < 128u; ++t) {
+                const bool in_range = (t >= 40u && t < 60u);
+                CHECK(trk.is_resident(l, t) == !in_range,
+                      "only [40,60) evicted; [0,40) and [60,128) stay resident");
+            }
+        }
+        CHECK(trk.is_pinned(0, 5u) && !trk.is_pinned(0, 45u) && trk.is_pinned(0, 110u),
+              "layer 0 pinned tokens preserved outside [40,60), evicted inside");
+        CHECK(!trk.is_pinned(1, 50u) && trk.is_pinned(1, 100u),
+              "layer 1 pinned tokens preserved outside [40,60), evicted inside");
+    }
+
+    // 8b. End-to-end EightMRuntimePipeline::tombstone_range preserves Hot-KV hit rate.
+    rt8m::EightMRuntimeConfig cfg{};
+    cfg.num_dsa_layers      = 2;
+    cfg.max_seq_tokens      = 2048ULL;
+    cfg.chunk_tokens        = 256ULL;
+    cfg.hot_slots_per_layer = 1024ULL;
+    cfg.max_verify_rows     = 1ULL;
+    cfg.max_topk_per_row    = 512ULL;
+    cfg.half_buffer_bytes   = 1ULL << 20;
+
+    rt8m::EightMRuntimePipeline pipe;
+    CHECK(pipe.init(cfg), "range-invalidation pipeline init");
+
+    std::array<float, eden::kHeadDim> k{}, v{};
+    for (uint32_t t = 0u; t < 512u; ++t) {
+        fill_deterministic_kv(t, k.data(), v.data());
+        CHECK(pipe.prefill_append_token(0, t, k.data(), v.data()), "prefill [0,512)");
+    }
+
+    // Warm all 512 tokens into Hot-KV VRAM cache.
+    std::vector<std::vector<uint32_t>> warm(1);
+    for (uint32_t t = 0u; t < 512u; ++t) warm[0].push_back(t);
+    rt8m::WavePlanResult wp{};
+    CHECK(pipe.plan_decode_wave(0, 1u, 512u, QueryVec{}, WeightVec{}, warm, wp,
+                                -std::numeric_limits<float>::infinity(), 0u),
+          "warm wave [0,512)");
+    CHECK(pipe.tracker().resident_count(0) == 512ULL, "all 512 tokens resident before tombstone");
+
+    // Tombstone an EARLY span [10, 20): legacy invalidate_all_layers_from(10) would wipe 502/512!
+    const size_t dead = pipe.tombstone_range(10u, 20u);
+    CHECK(dead == 10ULL, "tombstone_range(10,20) marked 10 tokens dead");
+    CHECK(pipe.tracker().validate_invariants(0), "tracker invariants hold post tombstone_range");
+
+    size_t preserved_outside = 0ULL;
+    for (uint32_t t = 0u; t < 512u; ++t) {
+        if (t >= 10u && t < 20u) {
+            CHECK(!pipe.tracker().is_cached(0, t), "tombstoned token evicted from Hot-KV");
+        } else if (pipe.tracker().is_resident(0, t)) {
+            ++preserved_outside;
+        }
+    }
+    CHECK(preserved_outside == 502ULL, "100% (502/502) of Hot-KV slots outside [10,20) preserved");
+
+    // Subsequent wave requesting all 512 tokens gets 100% Hot-KV hit rate on the 502 live tokens.
+    rt8m::WavePlanResult post{};
+    CHECK(pipe.plan_decode_wave(0, 1u, 512u, QueryVec{}, WeightVec{}, warm, post,
+                                -std::numeric_limits<float>::infinity(), 0u),
+          "post-tombstone wave");
+    CHECK(post.hot_kv_hits == 502ULL && post.hot_kv_misses == 0ULL && post.hot_kv_hit_rate == 1.0,
+          "502/502 Hot-KV hits, 0 PCIe misses after early-span tombstone_range");
+    std::printf("  early tombstone [10,20) preserved %zu/502 (100.0%%) Hot-KV slots (hit_rate=%.3f)\n",
+                preserved_outside, post.hot_kv_hit_rate);
+}
+
+// ============================================================================
+// Test 9 (R10-2): Zero-Re-Prefill NoPE Physical KV Compaction
+// ============================================================================
+static void test_nope_physical_kv_compaction() {
+    std::printf("--- R10-2: compact_live_kv_nope (0 re-prefill, bit-exact, k_fetch=1.0x) ---\n");
+    using Pipe = rt8m::EightMRuntimePipeline;
+
+    rt8m::EightMRuntimeConfig cfg{};
+    cfg.num_dsa_layers       = 2;
+    cfg.max_seq_tokens       = 2048ULL;
+    cfg.chunk_tokens         = 128ULL; // Small chunk so compaction releases real slabs!
+    cfg.hot_slots_per_layer  = 1024ULL;
+    cfg.max_pinned_per_layer = 16ULL;
+    cfg.max_verify_rows      = 2ULL;
+    cfg.max_topk_per_row     = 256ULL;
+    cfg.half_buffer_bytes    = 1ULL << 20;
+    cfg.causal_prefill_index = true;
+
+    Pipe pipe;
+    CHECK(pipe.init(cfg), "compaction pipeline init");
+
+    // Empty compaction is a clean no-op.
+    const auto empty_st = pipe.compact_live_kv_nope();
+    CHECK(empty_st.ok && empty_st.live_tokens == 0u && empty_st.reclaimed_tokens == 0u &&
+              empty_st.bytes_moved == 0ULL && empty_st.reprefill_tokens == 0ULL,
+          "empty pipeline compaction is safe no-op");
+
+    std::mt19937 rng(0x102A909Eu);
+    std::vector<CertKeyVec> centers;
+    make_cluster_centers(32, centers, rng);
+
+    constexpr uint32_t kTokens = 512u;
+    std::array<std::vector<eden::EdenK4V2Slot>, 2> orig_slots;
+    std::array<std::vector<std::array<float, eden::kHeadDim>>, 2> orig_k, orig_v;
+    for (int l = 0; l < 2; ++l) {
+        orig_slots[static_cast<size_t>(l)].resize(kTokens);
+        orig_k[static_cast<size_t>(l)].resize(kTokens);
+        orig_v[static_cast<size_t>(l)].resize(kTokens);
+    }
+
+    for (uint32_t t = 0u; t < kTokens; ++t) {
+        for (int l = 0; l < 2; ++l) {
+            std::array<float, eden::kHeadDim> kin{}, vin{};
+            fill_clustered_kv(t + static_cast<uint32_t>(l) * 17u, centers, rng, kin.data(), vin.data());
+            CHECK(pipe.prefill_append_token(l, t, kin.data(), vin.data()), "prefill 2 layers");
+            CHECK(pipe.read_eden_slot(l, t, orig_slots[static_cast<size_t>(l)][t]),
+                  "snapshot raw EDEN slot");
+            CHECK(pipe.read_and_unpack_kv(l, t,
+                                          orig_k[static_cast<size_t>(l)][t].data(),
+                                          orig_v[static_cast<size_t>(l)][t].data()),
+                  "snapshot unpacked KV");
+        }
+    }
+
+    // Warm Hot-KV cache across [0, 512) on layer 0 & record peaks & SID layer.
+    QueryVec q0{};
+    WeightVec w0{};
+    make_mixed_sign_query(centers, 3u, rng, q0, w0, /*aligned=*/true);
+    {
+        std::vector<std::vector<uint32_t>> req(1);
+        for (uint32_t t = 0u; t < 256u; ++t) req[0].push_back(t * 2u); // even tokens cached
+        rt8m::WavePlanResult wp{};
+        CHECK(pipe.plan_decode_wave(0, 1u, kTokens, q0, w0, req, wp,
+                                    -std::numeric_limits<float>::infinity(), 0u),
+              "warm even tokens into Hot-KV");
+    }
+    pipe.record_wave_peaks(0, 0, {10u, 120u, 470u});
+    // SID layer 0 caches live tokens {0, 1, 2, 130, 480}; layer 1 caches {100 (will die), 480}.
+    pipe.configure_sid_layer(0, {0u, 1u, 2u, 130u, 480u}, {0u, 1u}, 0.5f, 1.0f, q0, w0);
+    pipe.configure_sid_layer(1, {100u, 480u}, {100u}, 0.5f, 1.0f, q0, w0);
+
+    // Tombstone 384/512 = 75.0% in 3 fragmented ranges: live = 128 tokens.
+    const size_t d1 = pipe.tombstone_range(16u, 112u);   // 96
+    const size_t d2 = pipe.tombstone_range(140u, 260u);  // 120
+    const size_t d3 = pipe.tombstone_range(290u, 458u);  // 168
+    CHECK(d1 + d2 + d3 == 384ULL, "tombstoned 384/512 (75.0%)");
+
+    // Pre-compaction causal Top-16 check: adaptive k_fetch cap prevents 16+384=400 blowup
+    // while keeping 0 FN and exact id+score parity vs brute force!
+    auto bf_live_topk = [&](uint32_t t_q, size_t top_k, const QueryVec& q, const WeightVec& w) {
+        std::vector<ScoredTok> bf;
+        for (uint32_t t = 0u; t <= t_q; ++t) {
+            CertKeyVec kidx{};
+            if (!read_index_key(pipe, 0, t, kidx)) continue;
+            bf.push_back(ScoredTok{t, exact_index_score(q, w, kidx)});
+        }
+        std::sort(bf.begin(), bf.end(), [](const ScoredTok& a, const ScoredTok& b) {
+            return (a.score != b.score) ? (a.score > b.score) : (a.token_id < b.token_id);
+        });
+        if (bf.size() > top_k) bf.resize(top_k);
+        return bf;
+    };
+
+    size_t k_fetch_before = 0ULL;
+    size_t dead_filt_before = 0ULL;
+    std::vector<ScoredTok> pre_got;
+    CHECK(pipe.prefill_screen_causal_topk(0, kTokens - 1u, 16u, q0, w0, pre_got, nullptr,
+                                          &dead_filt_before, &k_fetch_before),
+          "pre-compaction causal Top-16");
+    const auto pre_bf = bf_live_topk(kTokens - 1u, 16u, q0, w0);
+    CHECK(pre_got.size() == pre_bf.size(), "pre-compaction Top-16 size == 16");
+    for (size_t i = 0; i < pre_bf.size(); ++i) {
+        CHECK(pre_got[i].token_id == pre_bf[i].token_id && pre_got[i].score == pre_bf[i].score,
+              "pre-compaction adaptive k_fetch exact parity");
+    }
+    CHECK(k_fetch_before < 16ULL + 384ULL, "adaptive k_fetch strictly lower than naive k+dead_in_prefix");
+
+    // Capture expected live old token list & epoch before compaction.
+    const uint64_t ep_before = pipe.epoch();
+    const auto cs = pipe.compact_live_kv_nope();
+    CHECK(cs.ok, "compact_live_kv_nope succeeded");
+    CHECK(cs.old_seq_len == 512u, "old_seq_len == 512");
+    CHECK(cs.live_tokens == 128u, "live_tokens == 128");
+    CHECK(cs.reclaimed_tokens == 384u, "reclaimed_tokens == 384");
+    CHECK(cs.reprefill_tokens == 0ULL, "0 re-prefill tokens (NoPE invariance)");
+    CHECK(cs.bytes_moved > 0ULL, "physical bytes moved during compaction");
+    CHECK(cs.released_slabs > 0ULL, "trailing DDR5 slabs released after compaction");
+    CHECK(std::fabs(cs.dead_ratio_before - 0.75) < 1e-9, "dead_ratio_before == 0.75");
+    CHECK(cs.dead_ratio_after == 0.0, "dead_ratio_after == 0.0");
+    CHECK(cs.new_epoch == ep_before + 1ULL, "epoch incremented");
+    CHECK(pipe.active_seq_len(0) == 128ULL && pipe.active_seq_len(1) == 128ULL,
+          "both layers shrunk to 128 active tokens");
+    CHECK(pipe.tombstones().dead_count() == 0ULL && pipe.tombstones().num_tokens() == 128ULL,
+          "TombstoneBitmap reset to 128 live / 0 dead");
+
+    // Verify exact bijection & BIT-EXACT live EDEN K/V rows across BOTH layers!
+    CHECK(cs.old_to_new.size() == 512ULL && cs.new_to_old.size() == 128ULL,
+          "mapping vector sizes exact");
+    bool all_bit_exact = true;
+    for (uint32_t np = 0u; np < cs.live_tokens; ++np) {
+        const uint32_t op = cs.new_to_old[np];
+        CHECK(op < 512u && cs.old_to_new[op] == np, "bijection old_to_new[new_to_old[np]] == np");
+        for (int l = 0; l < 2; ++l) {
+            eden::EdenK4V2Slot got_slot{};
+            std::array<float, eden::kHeadDim> got_k{}, got_v{};
+            CHECK(pipe.read_eden_slot(l, np, got_slot), "read compacted EDEN slot");
+            CHECK(pipe.read_and_unpack_kv(l, np, got_k.data(), got_v.data()),
+                  "unpack compacted KV");
+            if (std::memcmp(&got_slot, &orig_slots[static_cast<size_t>(l)][op],
+                            sizeof(eden::EdenK4V2Slot)) != 0 ||
+                std::memcmp(got_k.data(), orig_k[static_cast<size_t>(l)][op].data(),
+                            sizeof(got_k)) != 0 ||
+                std::memcmp(got_v.data(), orig_v[static_cast<size_t>(l)][op].data(),
+                            sizeof(got_v)) != 0) {
+                all_bit_exact = false;
+            }
+        }
+    }
+    CHECK(all_bit_exact, "100% bit-exact live EDEN K/V rows across both layers after compaction");
+
+    // Verify Hot-KV LRU invariants + live even tokens remained resident at remapped new_pos!
+    CHECK(pipe.tracker().validate_invariants(0) && pipe.tracker().validate_invariants(1),
+          "HotKvLruTracker invariants hold after remap_tokens");
+    size_t hot_remapped_hits = 0ULL;
+    for (uint32_t op = 0u; op < kTokens; op += 2u) {
+        const uint32_t np = cs.old_to_new[op];
+        if (np != hf::nemochonk::kLazyKvInvalidToken) {
+            CHECK(pipe.tracker().is_resident(0, np),
+                  "live cached token remained resident at remapped new_pos");
+            ++hot_remapped_hits;
+        }
+    }
+    CHECK(hot_remapped_hits > 0ULL, "live Hot-KV slots survived compaction without re-staging");
+
+    // Verify SuccessorInjectionTracker peaks were remapped (10->10, 120->24, 470->86).
+    const auto& peaks = pipe.successor_tracker().tracked_peaks(0, 0);
+    CHECK(peaks.size() == 3ULL &&
+              peaks[0] == cs.old_to_new[10u] &&
+              peaks[1] == cs.old_to_new[120u] &&
+              peaks[2] == cs.old_to_new[470u],
+          "SuccessorInjectionTracker peaks remapped exactly");
+
+    // Verify SID-Cache layer 0 was remapped (all cached/pinned ids survived),
+    // and layer 1 was invalidated fail-closed (100 was tombstoned).
+    const auto& sid0 = pipe.sid_cache().layer_state(0);
+    CHECK(sid0.initialized && sid0.cached_indices.size() == 5ULL &&
+              sid0.cached_indices[3] == cs.old_to_new[130u] &&
+              sid0.cached_indices[4] == cs.old_to_new[480u],
+          "SID-Cache layer 0 indices remapped accurately");
+
+    // Post-compaction causal screener: 128 keys, k_fetch == 16 (1.0x blowup!), 0 dead, exact parity!
+    CHECK(pipe.causal_prefill_index_keys(0) == 128ULL, "rebuilt screener has exact 128 live keys");
+    size_t k_fetch_after = 0ULL;
+    size_t dead_filt_after = 0ULL;
+    std::vector<ScoredTok> post_got;
+    CHECK(pipe.prefill_screen_causal_topk(0, cs.live_tokens - 1u, 16u, q0, w0, post_got, nullptr,
+                                          &dead_filt_after, &k_fetch_after),
+          "post-compaction causal Top-16");
+    CHECK(k_fetch_after == 16ULL, "k_fetch == K (1.0x blowup eliminated!)");
+    CHECK(dead_filt_after == 0ULL, "0 dead tokens filtered after compaction");
+    const auto post_bf = bf_live_topk(cs.live_tokens - 1u, 16u, q0, w0);
+    CHECK(post_got.size() == post_bf.size() && post_got.size() == 16ULL,
+          "post-compaction Top-16 size == 16");
+    for (size_t i = 0; i < post_bf.size(); ++i) {
+        CHECK(post_got[i].token_id == cs.old_to_new[pre_bf[i].token_id] &&
+                  post_got[i].token_id == post_bf[i].token_id &&
+                  post_got[i].score == pre_bf[i].score,
+              "post-compaction Top-16 exact remapped id & bit-exact score parity");
+    }
+
+    // Idempotent second compaction: 0 reclaimed, 0 bytes moved, identity map.
+    const auto cs2 = pipe.compact_live_kv_nope();
+    CHECK(cs2.ok && cs2.reclaimed_tokens == 0u && cs2.bytes_moved == 0ULL &&
+              cs2.live_tokens == 128u && cs2.reprefill_tokens == 0ULL,
+          "second compaction is idempotent no-op");
+
+    std::printf(
+        "  compacted %u -> %u live (reclaimed=%u, dead=%.1f%%->%.1f%%, bytes_moved=%zu, "
+        "released_slabs=%zu, reprefill=%zu, hot_remapped=%zu, k_fetch=%zu->%zu)\n",
+        cs.old_seq_len, cs.live_tokens, cs.reclaimed_tokens,
+        cs.dead_ratio_before * 100.0, cs.dead_ratio_after * 100.0,
+        cs.bytes_moved, cs.released_slabs, cs.reprefill_tokens,
+        hot_remapped_hits, k_fetch_before, k_fetch_after);
+}
+
 int main() {
     test_8m_budget_report();
     test_budget_240b_and_prefill_waves();
     test_layer_adaptive_budget_report();
     test_certified_topk_pruning_mixed_sign();
     test_causal_prefill_screen();
+    test_hot_kv_range_invalidation();
+    test_nope_physical_kv_compaction();
     std::printf("\nSUMMARY: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

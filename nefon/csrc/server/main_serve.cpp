@@ -23,7 +23,10 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <exception>
 #include <filesystem>
+#include <future>
 #include <string>
 #include <thread>
 #if !defined(_WIN32)
@@ -87,8 +90,20 @@ struct SignalWatcher {
 };
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+static bool env_flag_enabled(const char* name) noexcept {
+    const char* v = hf::env::get(name);
+    if (!v || v[0] == '\0') return false;
+    return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+           std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
+           std::strcmp(v, "yes") == 0;
+}
+
 static void rocm_wsl_gpu_wakeup(int device_id) noexcept {
     if (hf::env::get("NEFON_NO_HIP_WAKEUP") != nullptr) return;
+    if (env_flag_enabled("NEFON_SKIP_WSL_FORK_WAKEUP")) {
+        std::fprintf(stderr, "[megaslot-serve] Skipping WSL fork GPU wakeup (NEFON_SKIP_WSL_FORK_WAKEUP=1)\n");
+        return;
+    }
     if (access("/dev/dxg", F_OK) != 0) return;
     const pid_t pid = fork();
     if (pid == 0) {
@@ -381,10 +396,32 @@ int main(int argc, char** argv) {
                     nopt.prefix_disk_spill_gib = static_cast<float>(opt.ecfg.prefix_spill_gib);
                 }
             }
-            engine.init(opt.model_dir, nopt);
-
+            // Overlap CPU-only TekkenTokenizer loading with engine.init() so ~0.75 s
+            // of tekken.json parsing/decoding is hidden behind GPU/IO initialization.
             nemochonk::TekkenTokenizer tok;
-            tok.load(opt.model_dir);
+            const std::string tok_model_dir = opt.model_dir;
+            std::future<void> tok_future = std::async(std::launch::async, [&tok, tok_model_dir]() {
+                tok.load(tok_model_dir);
+            });
+            std::exception_ptr init_err;
+            try {
+                engine.init(opt.model_dir, nopt);
+            } catch (...) {
+                init_err = std::current_exception();
+            }
+            // Always join the tokenizer thread before returning/unwinding so `tok` stays alive.
+            std::exception_ptr tok_err;
+            try {
+                tok_future.get();
+            } catch (...) {
+                tok_err = std::current_exception();
+            }
+            if (init_err) {
+                std::rethrow_exception(init_err);
+            }
+            if (tok_err) {
+                std::rethrow_exception(tok_err);
+            }
 
             std::string session_file;
             if (opt.ecfg.session_resume) {

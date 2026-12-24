@@ -730,6 +730,129 @@ void test_infgram_json_helpers() {
           "append_infgram_timings_json populates all 4 fields when queries > 0");
 }
 
+// ----------------------------------------------------------------------------
+// Test 11: R10-6 uint32_t file_id (>65,535) & O(|diff|) RCU Delta Overlay
+// ----------------------------------------------------------------------------
+void test_u32_file_id_and_rcu_overlay() {
+    std::cout << "\n[Test 11] R10-6 uint32_t file_id (>65,535) & O(|diff|) RCU Delta Overlay\n";
+
+    static_assert(sizeof(ContinuationSlot) == 256, "ContinuationSlot must remain 256 bytes");
+    static_assert(sizeof(ContinuationPage) == 4096, "ContinuationPage must remain 4096 bytes");
+    static_assert(sizeof(ContinuationSlot::file_id) == sizeof(uint32_t), "file_id must be uint32_t");
+    check(sizeof(ContinuationSlot::file_id) == 4 && sizeof(ContinuationSlot) == 256,
+          "ContinuationSlot::file_id upgraded to uint32_t with exact 256B layout");
+
+    constexpr uint32_t kFidBaseA = 70000u;       // > uint16_t max (65,535)
+    constexpr uint32_t kFidBaseB = 120000u;      // 100M-token repo target file count
+    constexpr uint32_t kFidHuge  = 0x12345678u;  // arbitrary 32-bit file_id
+
+    auto fa = make_synthetic_file(70001, 200, 1000, 5000);
+    auto fb = make_synthetic_file(120001, 200, 10000, 5000);
+    auto fc_old = make_synthetic_file(90001, 150, 20000, 5000);
+    auto fc_new = make_synthetic_file(90002, 150, 30000, 5000);
+    auto fc_v3  = make_synthetic_file(90003, 150, 40000, 5000);
+
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> files;
+    files.emplace_back(kFidBaseA, fa);
+    files.emplace_back(kFidBaseB, fb);
+    files.emplace_back(kFidHuge,  fc_old);
+
+    const std::string disk_path =
+        (std::filesystem::temp_directory_path() / "test_infgram_u32_4k.bin").string();
+
+    InfGramIndex idx;
+    idx.build(files, disk_path);
+
+    // Base lookup preserves full uint32_t file_id across disk serialization.
+    ContinuationSlot sa{}, sb{}, sc{};
+    int dr = 0;
+    const bool ha = idx.query_position(fa.data() + 50, 32, sa, &dr, false);
+    const bool hb = idx.query_position(fb.data() + 50, 32, sb, &dr, false);
+    const bool hc = idx.query_position(fc_old.data() + 50, 32, sc, &dr, false);
+    check(ha && sa.file_id == kFidBaseA &&
+              hb && sb.file_id == kFidBaseB &&
+              hc && sc.file_id == kFidHuge,
+          "uint32_t file_ids (>65,535) round-trip intact through 4 KiB disk pages",
+          "a=" + std::to_string(sa.file_id) + ", b=" + std::to_string(sb.file_id) +
+          ", c=" + std::to_string(sc.file_id));
+
+    // Distinct high file_ids sharing lower 16 bits MUST NOT collide on tombstone!
+    constexpr uint32_t kFidAliasLo = kFidBaseA + 65536u; // same low 16 bits as 70000
+    auto f_alias = make_synthetic_file(135537, 160, 50000, 5000);
+    idx.apply_delta_overlay_update(kFidAliasLo, f_alias, 1);
+    check(idx.delta_is_overlay() && idx.delta_chain_depth() == 1,
+          "overlay publish creates depth-1 O(|diff|) delta node");
+
+    // Repeated overlay edits on kFidHuge invalidate prior versions without copying old maps.
+    idx.apply_delta_overlay_update(kFidHuge, fc_new, 1);
+    idx.apply_delta_overlay_update(kFidHuge, fc_v3, 1);
+    ContinuationSlot s_old{}, s_new{}, s_v3{}, s_alias{};
+    check(!idx.query_position(fc_old.data() + 50, 32, s_old, &dr, false),
+          "overlay tombstones base kFidHuge 32-gram");
+    check(!idx.query_position(fc_new.data() + 50, 32, s_new, &dr, false),
+          "newer overlay shadows prior overlay edit of same file_id");
+    check(idx.query_position(fc_v3.data() + 50, 32, s_v3, &dr, false) && s_v3.file_id == kFidHuge,
+          "latest overlay edit of kFidHuge visible with exact uint32_t file_id");
+
+    // Tombstoning kFidAliasLo must NOT tombstone kFidBaseA (same low 16 bits!).
+    idx.tombstone_file_overlay(kFidAliasLo);
+    check(!idx.query_position(f_alias.data() + 40, 32, s_alias, &dr, false),
+          "tombstoned kFidAliasLo no longer hits");
+    check(idx.query_position(fa.data() + 50, 32, sa, &dr, false) && sa.file_id == kFidBaseA,
+          "kFidBaseA unaffected by tombstone of kFidBaseA+65536 (no uint16 truncation)");
+
+    // Bounded overlay chain depth + automatic flattening across > kMaxOverlayDepth edits.
+    std::atomic<bool> stop_r{false};
+    std::atomic<uint64_t> reads{0};
+    std::thread reader([&]() {
+        ContinuationSlot s{};
+        int r = 0;
+        while (!stop_r.load(std::memory_order_relaxed)) {
+            (void)idx.query_position(fb.data() + 50, 32, s, &r, false);
+            reads.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    bool depth_bounded = true;
+    std::vector<uint32_t> last_toks;
+    for (uint32_t step = 0; step < InfGramIndex::kMaxOverlayDepth + 20; ++step) {
+        const uint32_t fid = 200000u + step;
+        auto f = make_synthetic_file(500000ULL + step, 64, 70000u + step * 200u, 100);
+        idx.apply_delta_overlay_update(fid, f, 1);
+        if (idx.delta_chain_depth() > InfGramIndex::kMaxOverlayDepth) {
+            depth_bounded = false;
+        }
+        if (step == InfGramIndex::kMaxOverlayDepth + 19) last_toks = std::move(f);
+    }
+
+    stop_r.store(true, std::memory_order_relaxed);
+    reader.join();
+
+    ContinuationSlot s_last{}, s_tomb_check{};
+    check(depth_bounded, "overlay chain depth strictly <= kMaxOverlayDepth",
+          "final_depth=" + std::to_string(idx.delta_chain_depth()) +
+          ", concurrent_reads=" + std::to_string(reads.load()));
+    check(idx.query_position(last_toks.data() + 10, 32, s_last, &dr, false) &&
+              s_last.file_id == 200000u + InfGramIndex::kMaxOverlayDepth + 19,
+          "latest post-flatten uint32_t entry visible");
+    check(!idx.query_position(fc_old.data() + 50, 32, s_tomb_check, &dr, false) &&
+              !idx.query_position(f_alias.data() + 40, 32, s_tomb_check, &dr, false),
+          "tombstones persist across automatic overlay flattening (zero resurrection)");
+
+    // Explicit compact_delta_overlays resets depth to 0 and preserves exact results.
+    idx.compact_delta_overlays();
+    check(!idx.delta_is_overlay() && idx.delta_chain_depth() == 0,
+          "compact_delta_overlays flattens to root snapshot");
+    check(idx.query_position(fb.data() + 50, 32, sb, &dr, false) && sb.file_id == kFidBaseB &&
+              !idx.query_position(fc_old.data() + 50, 32, s_tomb_check, &dr, false) &&
+              idx.query_position(last_toks.data() + 10, 32, s_last, &dr, false),
+          "post-compaction lookup parity exact");
+
+    idx.close_disk();
+    std::error_code ec;
+    std::filesystem::remove(disk_path, ec);
+}
+
 } // namespace
 
 int main() {
@@ -746,6 +869,7 @@ int main() {
     test_server_adapter_default_off();
     test_server_adapter_enabled_shadow_and_rcu();
     test_infgram_json_helpers();
+    test_u32_file_id_and_rcu_overlay();
 
     std::cout << "\n====================================================================\n";
     std::cout << "SUMMARY: " << g_passed << " passed, " << g_failed << " failed\n";

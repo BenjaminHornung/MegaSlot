@@ -2922,6 +2922,19 @@ bool launch_exl3_prefill_multi_4out(
     cudaStream_t stream
 );
 
+bool launch_exl3_linear_prefill_cublas_budget(
+    const half* x_rot,
+    void* scratch,
+    size_t scratch_bytes,
+    const Exl3Linear& w,
+    float* y_f32,
+    half* y_f16,
+    int M,
+    cudaStream_t stream,
+    int y_row_stride,
+    int min_m
+);
+
 void launch_exl3_multi_linear_f32(
     const float* x_f32,
     void* scratch,
@@ -2959,6 +2972,30 @@ void launch_exl3_multi_linear_f32(
             const half* x_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
             for (int i = 0; i < spec.count; ++i) {
                 x_ptrs[i] = x_rot_all + static_cast<size_t>(i) * one_x_elems;
+            }
+            static const int cublas_mode = []() {
+                const char* s = std::getenv("HF_EXL3_CUBLAS");
+                return s ? std::atoi(s) : 0;
+            }();
+            if (cublas_mode > 0 && M >= 128) {
+                // Route multi_4out (gdp_wq/wk/wv/wo_gate, dsa_wq/wk/wv/idx_wk) through
+                // dequant-once + rocBLAS/cuBLAS reusing the single WHT-128 x_rot buffer.
+                // Keep rest_bytes strictly within d_scratch_bf16_ (>= 64 MiB + M*2K*2 for Core-v6).
+                const size_t min_ws = (64ULL << 20) +
+                    ((M > 1024) ? (static_cast<size_t>(M) * static_cast<size_t>(K) * 4ULL) : 0ULL);
+                const size_t rest_bytes = (min_ws > all_x_bytes) ? (min_ws - all_x_bytes) : 0ULL;
+                for (int i = 0; i < spec.count; ++i) {
+                    if (!launch_exl3_linear_prefill_cublas_budget(
+                            x_ptrs[i], rest, rest_bytes, *spec.w[i],
+                            spec.y_f32[i], spec.y_f16[i], M, stream,
+                            spec.y_row_stride[i], 128)) {
+                        launch_exl3_linear_prerotated(
+                            x_ptrs[i], rest,
+                            *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream, nt_override,
+                            spec.y_row_stride[i]);
+                    }
+                }
+                return;
             }
             if (launch_exl3_prefill_multi_4out(
                     x_ptrs, spec.w, spec.y_f32, spec.y_f16, spec.y_row_stride,

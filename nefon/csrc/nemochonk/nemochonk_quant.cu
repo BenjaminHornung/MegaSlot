@@ -37,6 +37,18 @@ bool launch_exl3_linear_clamped_relu2_wht128_f16(
     int M,
     cudaStream_t stream);
 
+bool launch_exl3_linear_prefill_cublas_budget(
+    const half* x_rot,
+    void* scratch,
+    size_t scratch_bytes,
+    const Exl3Linear& w,
+    float* y_f32,
+    half* y_f16,
+    int M,
+    cudaStream_t stream,
+    int y_row_stride,
+    int min_m);
+
 namespace nemochonk {
 
 namespace {
@@ -2134,6 +2146,45 @@ void nemochonk_clamped_relu2_wht128_in_f32_to_f16_kernel(
     *reinterpret_cast<uint2*>(a1_rot + static_cast<size_t>(m) * K + col) = out_v;
 }
 
+__global__ __launch_bounds__(256)
+void nemochonk_clamped_relu2_wht128_in_f16_inplace_kernel(
+    half* __restrict__ a1_io,
+    const half* __restrict__ suh,
+    int M,
+    int K,
+    float clamp_scale)
+{
+    const int k_blocks = K >> 7;
+    const int warp_g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (warp_g >= M * k_blocks) return;
+
+    const int m = warp_g / k_blocks;
+    const int kb = warp_g - m * k_blocks;
+    const int lane = threadIdx.x & 31;
+    const int col = (kb << 7) + (lane << 2);
+    const size_t off = static_cast<size_t>(m) * K + col;
+
+    const uint2 xv = *reinterpret_cast<const uint2*>(a1_io + off);
+    const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&xv.x));
+    const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&xv.y));
+    const uint2 sv = *reinterpret_cast<const uint2*>(suh + col);
+    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+    const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+
+    float v0 = nemochonk_clamped_relu2(x0.x, clamp_scale) * __low2float(s0);
+    float v1 = nemochonk_clamped_relu2(x0.y, clamp_scale) * __high2float(s0);
+    float v2 = nemochonk_clamped_relu2(x1.x, clamp_scale) * __low2float(s1);
+    float v3 = nemochonk_clamped_relu2(x1.y, clamp_scale) * __high2float(s1);
+    hf::wht128_warp_f32(v0, v1, v2, v3, lane);
+
+    uint2 out_v;
+    const half2 o0 = __floats2half2_rn(v0, v1);
+    const half2 o1 = __floats2half2_rn(v2, v3);
+    out_v.x = *reinterpret_cast<const uint32_t*>(&o0);
+    out_v.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(a1_io + off) = out_v;
+}
+
 void launch_exl3_matrix_linear(
     const hf::Exl3Linear& w,
     const float* x_f32,
@@ -2282,6 +2333,41 @@ void launch_exl3_ffn_clamped_relu2(
                     x_rot, w1_scratch, w1_scratch_bytes, w1, w2.suh, clamp_scale, a1_rot, M, stream)) {
                 void* w2_scratch = static_cast<void*>(base + a1_off);
                 hf::launch_exl3_linear_prerotated(a1_rot, w2_scratch, w2, y_f32, nullptr, M, stream, nt_override);
+                return;
+            }
+        }
+    }
+    if (use_fused_ffn_prefill && cublas_mode > 0 && M >= 128 &&
+        clamp_scale > 0.0f && clamp_scale <= 255.0f &&
+        (w1.in_features & 127) == 0 && (w1.out_features & 127) == 0 &&
+        w2.in_features == w1.out_features && (w2.out_features & 127) == 0 &&
+        w1.suh != nullptr && w1.svh != nullptr && w2.suh != nullptr && w2.svh != nullptr) {
+        // FP16 intermediate clamped-ReLU2 + rocBLAS/cuBLAS path (avoids FP32 d_inter_f32 materialization!).
+        uint8_t* base = static_cast<uint8_t*>(d_scratch);
+        half* a1_rot = reinterpret_cast<half*>(base);
+        const size_t a1_off = align256(static_cast<size_t>(M) * static_cast<size_t>(w1.out_features) * sizeof(half));
+        half* x_rot = reinterpret_cast<half*>(base + a1_off);
+        const size_t x_off = align256(static_cast<size_t>(M) * static_cast<size_t>(w1.in_features) * sizeof(half));
+        const size_t kCublasScratchBudget = std::min<size_t>(128ULL << 20, scratch_budget_bytes);
+        if (a1_off + x_off + 4096ULL < kCublasScratchBudget) {
+            void* w1_scratch = static_cast<void*>(base + a1_off + x_off);
+            const size_t w1_scratch_bytes = kCublasScratchBudget - (a1_off + x_off);
+            const int in_warps = M * (w1.in_features >> 7);
+            nemochonk_wht128_in_f32_to_f16_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
+                x_f32, w1.suh, x_rot, M, w1.in_features);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            if (hf::launch_exl3_linear_prefill_cublas_budget(
+                    x_rot, w1_scratch, w1_scratch_bytes, w1, nullptr, a1_rot, M, stream, 0, 128)) {
+                const int mid_warps = M * (w1.out_features >> 7);
+                nemochonk_clamped_relu2_wht128_in_f16_inplace_kernel<<<(mid_warps + 7) / 8, 256, 0, stream>>>(
+                    a1_rot, w2.suh, M, w1.out_features, clamp_scale);
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+                void* w2_scratch = static_cast<void*>(base + a1_off);
+                const size_t w2_scratch_bytes = kCublasScratchBudget - a1_off;
+                if (!hf::launch_exl3_linear_prefill_cublas_budget(
+                        a1_rot, w2_scratch, w2_scratch_bytes, w2, y_f32, nullptr, M, stream, 0, 128)) {
+                    hf::launch_exl3_linear_prerotated(a1_rot, w2_scratch, w2, y_f32, nullptr, M, stream, nt_override);
+                }
                 return;
             }
         }

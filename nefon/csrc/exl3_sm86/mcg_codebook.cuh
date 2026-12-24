@@ -12,6 +12,7 @@ namespace hf {
 // Bit-exact EXL3 mul1 (cb == 2) codebook constants from ExLlamaV3 codebook.cuh
 static constexpr uint32_t EXL3_MUL1_CONST  = 0x83DCD12Du;
 static constexpr uint32_t EXL3_MUL1_ACC    = 0x6400u;     // fp16 1024.0 .. 2047.0
+static constexpr uint32_t EXL3_MUL1_ACC_PACKED = (EXL3_MUL1_ACC << 16) | EXL3_MUL1_ACC; // 0x64006400u
 static constexpr uint32_t EXL3_MUL1_KINV2  = 0x1eee1eeeu; // fp16 0.00677 = 1/147.7
 static constexpr uint32_t EXL3_MUL1_KBIAS2 = 0xc931c931u; // fp16 -10.39
 static constexpr float    WHT128_RSCALE    = 0.08838834764831845f; // 2^(-7/2) = 1/sqrt(128)
@@ -42,6 +43,29 @@ static constexpr float    WHT128_RSCALE    = 0.08838834764831845f; // 2^(-7/2) =
 __device__ __forceinline__ half2 decode_mul1_2_u16(uint32_t w0, uint32_t w1) {
     uint32_t x0 = w0 * EXL3_MUL1_CONST;
     uint32_t x1 = w1 * EXL3_MUL1_CONST;
+    uint32_t h01;
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_SAD_U8 && !defined(NEFON_EXL3_DISABLE_VSAD_HI) && \
+    defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(NEFON_HIP_WMMA_GFX11))
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_amdgcn_sad_u8) && __has_builtin(__builtin_amdgcn_sad_hi_u8)
+    // R10-1 P4 Win A: pack both u16 byte-sums directly into one uint32_t without v_perm_b32 0x05040100.
+    // Proof: bsum(x) <= 4*255 = 1020 (0x3FC) for all uint32_t x, and <= 1005 (0x3ED) over all 65,536
+    // 16-bit trellis states w*EXL3_MUL1_CONST, so 0x6400 + bsum <= 0x67ED < 0x10000 (zero carry across bit 16).
+    uint32_t t0 = __builtin_amdgcn_sad_u8(x0, 0u, EXL3_MUL1_ACC_PACKED);
+    h01 = __builtin_amdgcn_sad_hi_u8(x1, 0u, t0);
+#else
+    uint32_t sum0 = __dp4a(x0, 0x01010101u, EXL3_MUL1_ACC);
+    uint32_t sum1 = __dp4a(x1, 0x01010101u, EXL3_MUL1_ACC);
+    h01 = __byte_perm(sum0, sum1, 0x5410u);
+#endif
+#else
+    uint32_t sum0 = __dp4a(x0, 0x01010101u, EXL3_MUL1_ACC);
+    uint32_t sum1 = __dp4a(x1, 0x01010101u, EXL3_MUL1_ACC);
+    h01 = __byte_perm(sum0, sum1, 0x5410u);
+#endif
+#else
     uint32_t sum0, sum1;
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_SAD_U8 && defined(__HIP_DEVICE_COMPILE__)
 #if defined(__has_builtin)
@@ -60,7 +84,8 @@ __device__ __forceinline__ half2 decode_mul1_2_u16(uint32_t w0, uint32_t w1) {
     sum0 = __dp4a(x0, 0x01010101u, EXL3_MUL1_ACC);
     sum1 = __dp4a(x1, 0x01010101u, EXL3_MUL1_ACC);
 #endif
-    uint32_t h01  = __byte_perm(sum0, sum1, 0x5410u);
+    h01 = __byte_perm(sum0, sum1, 0x5410u);
+#endif
     uint32_t ki   = EXL3_MUL1_KINV2;
     uint32_t kb   = EXL3_MUL1_KBIAS2;
     return __hfma2(*reinterpret_cast<const half2*>(&h01),
@@ -631,7 +656,64 @@ __device__ __forceinline__ int wmma_acc_row(int i, int hi) { return 8 * hi + i; 
 #define NEFON_HIP_HAS_WMMA 0
 #endif
 
+// R10-1 P4 Win B opt-in lane bijection for zero-LDS 6-ds_bpermute m16n8k16 -> wmma_hv_t transpose.
+// Inverse: ((d & 3) << 3) | (d >> 2). When dq8 decodes at dl = exl3_perm_lane_r10(lane),
+// lane l holds (a0=(g,c), a1=(g+8,c), a2=(g,c+4), a3=(g+8,c+4)) with g = l&7, c = l>>3.
+__host__ __device__ __forceinline__ int exl3_perm_lane_r10(int l) {
+    return ((l & 7) << 2) | (l >> 3);
+}
+
 #if NEFON_HIP_HAS_WMMA
+// Optimal zero-LDS transpose for m16n8k16 Operand-A registers pre-loaded under exl3_perm_lane_r10(lane)
+// into native RDNA3/3.5/4 Wave32 16x16x16 WMMA operand layout:
+//   - gfx11 (8 u32/lane): 6 ds_bpermute + 14 v_cndmask (info-theoretic lower bound (256-64)/32 = 6 vs 16).
+//   - gfx12 (4 u32/lane): 4 ds_bpermute (2x xor(8) + 2x xor(16)).
+// Caller MUST pass hardware lane id (threadIdx.x & 31) as `lane`, and MUST decode (a0,a1,a2,a3)
+// using permuted lane index exl3_perm_lane_r10(lane).
+__device__ __forceinline__ wmma_hv_t exl3_m16n8k16_to_wmma_6bpermute(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int lane
+) {
+    const bool c0 = ((lane & 8) != 0);
+    const bool c1 = ((lane & 16) != 0);
+    // Step 1: 2x shfl_xor(8) + 6x v_cndmask (send polarity: c0==0 ? a1 : a0, c0==0 ? a3 : a2).
+    const uint32_t send_lo = c0 ? a0 : a1;
+    const uint32_t send_hi = c0 ? a2 : a3;
+    const uint32_t recv_lo = __shfl_xor(send_lo, 8, 32);
+    const uint32_t recv_hi = __shfl_xor(send_hi, 8, 32);
+    const uint32_t s0 = c0 ? recv_lo : a0;
+    const uint32_t s1 = c0 ? a1      : recv_lo;
+    const uint32_t s2 = c0 ? recv_hi : a2;
+    const uint32_t s3 = c0 ? a3      : recv_hi;
+#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
+    const uint32_t p0 = __shfl_xor(c1 ? s0 : s2, 16, 32);
+    const uint32_t p1 = __shfl_xor(c1 ? s1 : s3, 16, 32);
+    uint4 u = make_uint4(
+        c1 ? p0 : s0,
+        c1 ? p1 : s1,
+        c1 ? s2 : p0,
+        c1 ? s3 : p1
+    );
+    return __builtin_bit_cast(wmma_hv_t, u);
+#else
+    // Step 2: 4x shfl_xor(16) + 8x v_cndmask -> exact cols 0..7 of row (lane & 15).
+    const uint32_t p0 = __shfl_xor(s0, 16, 32);
+    const uint32_t p1 = __shfl_xor(s1, 16, 32);
+    const uint32_t p2 = __shfl_xor(s2, 16, 32);
+    const uint32_t p3 = __shfl_xor(s3, 16, 32);
+    wmma_u32x8_t v = {
+        c1 ? p0 : s0,
+        c1 ? p1 : s1,
+        c1 ? s0 : p0,
+        c1 ? s1 : p1,
+        c1 ? p2 : s2,
+        c1 ? p3 : s3,
+        c1 ? s2 : p2,
+        c1 ? s3 : p3
+    };
+    return __builtin_bit_cast(wmma_hv_t, v);
+#endif
+}
+
 // Convert Ampere m16n8k16 Operand-A registers (a0,a1,a2,a3 holding W[16][16] across the warp)
 // into native RDNA3/3.5/4 Wave32 16x16x16 WMMA operand layout (zero shared memory).
 // Note: use an opaque mask barrier so LLVM -O3 cannot sink __shfl (ds_bpermute) into a
@@ -639,6 +721,7 @@ __device__ __forceinline__ int wmma_acc_row(int i, int hi) { return 8 * hi + i; 
 __device__ __forceinline__ wmma_hv_t mma_a_to_wmma_hv(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int lane
 ) {
+#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
     const int l16 = lane & 15;
     const int g_src = l16 & 7;
     const int base = g_src << 2;
@@ -649,7 +732,6 @@ __device__ __forceinline__ wmma_hv_t mma_a_to_wmma_hv(
     auto sel = [m](uint32_t lo, uint32_t hi_v) -> uint32_t {
         return (lo & ~m) | (hi_v & m);
     };
-#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
     const int hi = lane >> 4;
     const uint32_t s0_lo = hi ? a2 : a0;
     const uint32_t s0_hi = hi ? a3 : a1;
@@ -659,7 +741,28 @@ __device__ __forceinline__ wmma_hv_t mma_a_to_wmma_hv(
     uint32_t h2 = __shfl(s0_hi, base | 2, 32), h3 = __shfl(s0_hi, base | 3, 32);
     uint4 u = make_uint4(sel(r0, h0), sel(r1, h1), sel(r2, h2), sel(r3, h3));
     return __builtin_bit_cast(wmma_hv_t, u);
+#elif !defined(NEFON_EXL3_DISABLE_6BPERMUTE)
+    // R10-1 P4: Gather into exl3_perm_lane_r10 order (4 ds_bpermute) then run optimal 6-ds_bpermute
+    // transpose -> 10 ds_bpermute total vs 16 (-37.5%), bit-exact drop-in for unpermuted callers.
+    const int src = exl3_perm_lane_r10(lane);
+    return exl3_m16n8k16_to_wmma_6bpermute(
+        __shfl(a0, src, 32),
+        __shfl(a1, src, 32),
+        __shfl(a2, src, 32),
+        __shfl(a3, src, 32),
+        lane
+    );
 #else
+    const int l16 = lane & 15;
+    const int g_src = l16 & 7;
+    const int base = g_src << 2;
+    uint32_t m = (l16 >= 8) ? 0xFFFFFFFFu : 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(m));
+#endif
+    auto sel = [m](uint32_t lo, uint32_t hi_v) -> uint32_t {
+        return (lo & ~m) | (hi_v & m);
+    };
     uint32_t r0 = __shfl(a0, base | 0, 32), r1 = __shfl(a0, base | 1, 32);
     uint32_t r2 = __shfl(a0, base | 2, 32), r3 = __shfl(a0, base | 3, 32);
     uint32_t h0 = __shfl(a1, base | 0, 32), h1 = __shfl(a1, base | 1, 32);

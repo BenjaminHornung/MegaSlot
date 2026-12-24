@@ -74,14 +74,15 @@ inline constexpr std::array<uint32_t, 4> kScales = {4, 8, 16, 32};
 struct alignas(64) ContinuationSlot {
     uint64_t key_hash;                       // 8 B: 64-bit SplitMix hash of (k, ctx[-k:])
     uint32_t total_count;                    // 4 B: total occurrences across corpus
-    uint16_t scale_k;                        // 2 B: k in {4, 8, 16, 32}
-    uint16_t file_id;                        // 2 B: primary source file id (tombstone key)
+    uint32_t file_id;                        // 4 B: primary source file id (tombstone key, >65535 files)
     uint32_t next_tok[kMaxNextTokens];       // 64 B: top-16 next tokens
     uint16_t next_cnt[kMaxNextTokens];       // 32 B: empirical counts for top-16 next tokens
     uint32_t draft_tok[kMaxDraftTokens];     // 128 B: up to 32 verbatim continuation tokens
     uint16_t draft_len;                      // 2 B: valid draft length <= 32
     uint16_t flags;                          // 2 B: metadata flags
-    uint32_t pad[3];                         // 12 B: pad to exact 256 B
+    uint16_t scale_k;                        // 2 B: k in {4, 8, 16, 32}
+    uint16_t reserved;                       // 2 B: reserved (0)
+    uint32_t pad[2];                         // 8 B: pad to exact 256 B
 
     // Empirical probability for a specific next token within top-K.
     double empirical_prob(uint32_t tok) const noexcept {
@@ -224,8 +225,20 @@ private:
 
 struct DeltaSnapshot {
     std::unordered_map<uint64_t, ContinuationSlot> map;
-    std::unordered_set<uint16_t> tombstoned_files;
+    std::unordered_set<uint32_t> tombstoned_files;
     uint64_t epoch = 0;
+
+    // O(|diff|) incremental RCU overlay metadata (bounded chain depth).
+    // When is_overlay == true, this node stores ONLY the keys inserted/updated
+    // and the optional single tombstoned file_id introduced at `epoch`.
+    // Walking `parent` newest-to-oldest gives exact latest-writer-wins lookup
+    // without copying prior snapshot maps on every single-file edit.
+    std::shared_ptr<const DeltaSnapshot> parent{};
+    uint32_t overlay_tombstone_file = 0;
+    bool has_overlay_tombstone = false;
+    bool is_overlay = false;
+    uint32_t chain_depth = 0;
+    size_t total_delta_entries = 0;
 };
 
 // ----------------------------------------------------------------------------
@@ -250,10 +263,19 @@ public:
     InfGramIndex(const InfGramIndex&) = delete;
     InfGramIndex& operator=(const InfGramIndex&) = delete;
 
-    // Builds the immutable base index from `(file_id, tokens)` pairs.
+    static constexpr uint32_t kMaxOverlayDepth = 64;
+
+    // Builds the immutable base index from `(file_id, tokens)` pairs (uint32_t file_id).
+    // Supports > 65,535 files (up to 4,294,967,295).
     // If `disk_path` is non-empty, writes exact 4 KiB-aligned ContinuationPages
     // and opens the file read-only for pread/seek lookups.
     // Returns build latency in milliseconds.
+    double build(const std::vector<std::pair<uint32_t, std::vector<uint32_t>>>& files,
+                 const std::string& disk_path = "") {
+        return build(files, disk_path, BuildOptions{});
+    }
+
+    // Backward-compatible uint16_t overloads for existing callers (e.g. nemochonk_http_server.hpp).
     double build(const std::vector<std::pair<uint16_t, std::vector<uint32_t>>>& files,
                  const std::string& disk_path = "") {
         return build(files, disk_path, BuildOptions{});
@@ -262,13 +284,24 @@ public:
     double build(const std::vector<std::pair<uint16_t, std::vector<uint32_t>>>& files,
                  const std::string& disk_path,
                  const BuildOptions& opts) {
+        std::vector<std::pair<uint32_t, std::vector<uint32_t>>> wide;
+        wide.reserve(files.size());
+        for (const auto& [fid, toks] : files) {
+            wide.emplace_back(static_cast<uint32_t>(fid), toks);
+        }
+        return build(wide, disk_path, opts);
+    }
+
+    double build(const std::vector<std::pair<uint32_t, std::vector<uint32_t>>>& files,
+                 const std::string& disk_path,
+                 const BuildOptions& opts) {
         const auto t0 = std::chrono::steady_clock::now();
         close_disk();
         delta_.store(std::shared_ptr<const DeltaSnapshot>{}, std::memory_order_release);
 
         struct Accum {
             uint16_t scale_k = 0;
-            uint16_t file_id = 0;
+            uint32_t file_id = 0;
             uint32_t total   = 0;
             std::unordered_map<uint32_t, uint32_t> next_counts;
             std::vector<uint32_t> best_draft;
@@ -473,40 +506,78 @@ public:
 #endif
     }
 
-    // Lock-free incremental git-diff update:
-    //   - Tombstones `modified_file_id` so old base-index slots for that file
-    //     are immediately invalidated.
-    //   - Indexes all k in {4, 8, 16, 32} k-grams from `new_toks` into a new
-    //     immutable DeltaSnapshot and publishes it atomically.
+    // Flattens a DeltaSnapshot overlay chain into a single compacted root snapshot.
+    // Walks newest-to-oldest, preserving latest-writer-wins semantics and exact
+    // tombstone shadowing (zero resurrection).
+    static std::shared_ptr<DeltaSnapshot> flatten_delta_snapshot(
+        const std::shared_ptr<const DeltaSnapshot>& snap) {
+        auto flat = std::make_shared<DeltaSnapshot>();
+        if (!snap) return flat;
+
+        flat->epoch = snap->epoch;
+        flat->is_overlay = false;
+        flat->chain_depth = 0;
+        flat->parent.reset();
+        flat->map.reserve(std::max<size_t>(16, snap->total_delta_entries));
+
+        std::unordered_set<uint32_t> seen_tombs;
+        const DeltaSnapshot* cur = snap.get();
+        while (cur) {
+            for (const auto& [h, slot] : cur->map) {
+                if (seen_tombs.count(slot.file_id) != 0) continue;
+                if (flat->map.find(h) == flat->map.end()) {
+                    flat->map.emplace(h, slot);
+                }
+            }
+            if (cur->has_overlay_tombstone) {
+                seen_tombs.insert(cur->overlay_tombstone_file);
+                flat->tombstoned_files.insert(cur->overlay_tombstone_file);
+            }
+            if (!cur->tombstoned_files.empty()) {
+                for (uint32_t tf : cur->tombstoned_files) {
+                    seen_tombs.insert(tf);
+                    flat->tombstoned_files.insert(tf);
+                }
+            }
+            cur = cur->parent.get();
+        }
+        flat->total_delta_entries = flat->map.size();
+        return flat;
+    }
+
+    // O(|diff|) incremental RCU overlay helper:
+    //   - Publishes an immutable overlay node containing ONLY `new_toks` k-grams
+    //     and tombstoning `modified_file_id` (no full `old_snap->map` copy!).
+    //   - Automatically flattens once `chain_depth >= kMaxOverlayDepth` to bound
+    //     reader lookup depth and avoid deep destructor chains.
     // Returns update latency in milliseconds.
-    double apply_delta_update(uint16_t modified_file_id,
-                              const std::vector<uint32_t>& new_toks,
-                              uint32_t stride = 1) {
+    double apply_delta_overlay_update(uint32_t modified_file_id,
+                                      const std::vector<uint32_t>& new_toks,
+                                      uint32_t stride = 1) {
         const auto t0 = std::chrono::steady_clock::now();
         stride = std::max<uint32_t>(1, stride);
 
         std::shared_ptr<const DeltaSnapshot> old_snap = delta_.load(std::memory_order_acquire);
         auto next_snap = std::make_shared<DeltaSnapshot>();
-        if (old_snap) {
-            next_snap->map = old_snap->map;
-            next_snap->tombstoned_files = old_snap->tombstoned_files;
-            next_snap->epoch = old_snap->epoch + 1;
-        } else {
-            next_snap->epoch = 1;
-        }
-        next_snap->tombstoned_files.insert(modified_file_id);
 
-        // Remove any prior delta entries belonging to the modified file so old
-        // delta k-grams are also cleanly invalidated on repeated edits.
-        for (auto it = next_snap->map.begin(); it != next_snap->map.end(); ) {
-            if (it->second.file_id == modified_file_id) {
-                it = next_snap->map.erase(it);
-            } else {
-                ++it;
-            }
+        if (old_snap && old_snap->chain_depth >= kMaxOverlayDepth) {
+            old_snap = flatten_delta_snapshot(old_snap);
         }
+
+        next_snap->epoch = old_snap ? (old_snap->epoch + 1) : 1;
+        next_snap->parent = old_snap;
+        next_snap->is_overlay = true;
+        next_snap->has_overlay_tombstone = true;
+        next_snap->overlay_tombstone_file = modified_file_id;
+        next_snap->chain_depth = old_snap ? (old_snap->chain_depth + 1) : 1;
 
         const size_t n = new_toks.size();
+        size_t est_keys = 0;
+        for (uint32_t k : kScales) {
+            if (n > k) est_keys += (n - k + stride - 1) / stride;
+        }
+        next_snap->map.reserve(std::max<size_t>(16, est_keys));
+
         for (uint32_t k : kScales) {
             if (n <= k) continue;
             for (size_t pos = k; pos < n; pos += stride) {
@@ -537,31 +608,49 @@ public:
             }
         }
 
+        next_snap->total_delta_entries =
+            (old_snap ? old_snap->total_delta_entries : 0) + next_snap->map.size();
+
         delta_.store(std::move(next_snap), std::memory_order_release);
         const auto t1 = std::chrono::steady_clock::now();
         return std::chrono::duration<double, std::milli>(t1 - t0).count();
     }
 
-    // Tombstones a file ID without inserting replacement tokens.
-    void tombstone_file(uint16_t file_id) {
+    // Lock-free incremental git-diff update (delegates to O(|diff|) RCU overlay).
+    // Supports full uint32_t file_id (> 65,535 files).
+    double apply_delta_update(uint32_t modified_file_id,
+                              const std::vector<uint32_t>& new_toks,
+                              uint32_t stride = 1) {
+        return apply_delta_overlay_update(modified_file_id, new_toks, stride);
+    }
+
+    // O(1) incremental RCU tombstone overlay helper (zero full-map copy).
+    void tombstone_file_overlay(uint32_t file_id) {
         std::shared_ptr<const DeltaSnapshot> old_snap = delta_.load(std::memory_order_acquire);
+        if (old_snap && old_snap->chain_depth >= kMaxOverlayDepth) {
+            old_snap = flatten_delta_snapshot(old_snap);
+        }
         auto next_snap = std::make_shared<DeltaSnapshot>();
-        if (old_snap) {
-            next_snap->map = old_snap->map;
-            next_snap->tombstoned_files = old_snap->tombstoned_files;
-            next_snap->epoch = old_snap->epoch + 1;
-        } else {
-            next_snap->epoch = 1;
-        }
-        next_snap->tombstoned_files.insert(file_id);
-        for (auto it = next_snap->map.begin(); it != next_snap->map.end(); ) {
-            if (it->second.file_id == file_id) {
-                it = next_snap->map.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        next_snap->epoch = old_snap ? (old_snap->epoch + 1) : 1;
+        next_snap->parent = old_snap;
+        next_snap->is_overlay = true;
+        next_snap->has_overlay_tombstone = true;
+        next_snap->overlay_tombstone_file = file_id;
+        next_snap->chain_depth = old_snap ? (old_snap->chain_depth + 1) : 1;
+        next_snap->total_delta_entries = old_snap ? old_snap->total_delta_entries : 0;
         delta_.store(std::move(next_snap), std::memory_order_release);
+    }
+
+    // Tombstones a file ID without inserting replacement tokens (O(1) RCU overlay).
+    void tombstone_file(uint32_t file_id) {
+        tombstone_file_overlay(file_id);
+    }
+
+    // Explicitly flattens the live RCU overlay chain into a single compacted root snapshot.
+    void compact_delta_overlays() {
+        std::shared_ptr<const DeltaSnapshot> old_snap = delta_.load(std::memory_order_acquire);
+        if (!old_snap || !old_snap->is_overlay) return;
+        delta_.store(flatten_delta_snapshot(old_snap), std::memory_order_release);
     }
 
     // Longest-scale lookup (k = 32, 16, 8, 4). Zero locks on POSIX pread path.
@@ -575,17 +664,108 @@ public:
 
         const std::shared_ptr<const DeltaSnapshot> snap = delta_.load(std::memory_order_acquire);
 
+        // Stack-resident tombstone shadow buffer for zero-allocation RCU overlay walks.
+        // Holds at most kMaxOverlayDepth + 1 overlay tombstones (<= 260 bytes on stack).
+        std::array<uint32_t, kMaxOverlayDepth + 2> overlay_tombs{};
+        size_t num_overlay_tombs = 0;
+        const DeltaSnapshot* root_snap = nullptr;
+        bool overlay_tombs_overflow = false;
+
+        if (snap) {
+            const DeltaSnapshot* cur = snap.get();
+            while (cur) {
+                if (cur->has_overlay_tombstone) {
+                    if (num_overlay_tombs < overlay_tombs.size()) {
+                        overlay_tombs[num_overlay_tombs++] = cur->overlay_tombstone_file;
+                    } else {
+                        overlay_tombs_overflow = true;
+                    }
+                }
+                if (!cur->parent) {
+                    root_snap = cur;
+                    break;
+                }
+                cur = cur->parent.get();
+            }
+        }
+
+        auto is_tombstoned_in_chain = [&](uint32_t fid, const DeltaSnapshot* from_node) -> bool {
+            // Fast check for overlay tombstones strictly newer than `from_node` (or all if null).
+            const DeltaSnapshot* cur = snap.get();
+            size_t idx = 0;
+            while (cur && cur != from_node) {
+                if (cur->has_overlay_tombstone && cur->overlay_tombstone_file == fid) {
+                    return true;
+                }
+                if (!cur->tombstoned_files.empty() && cur->tombstoned_files.count(fid) != 0) {
+                    return true;
+                }
+                cur = cur->parent.get();
+                ++idx;
+            }
+            (void)idx;
+            return false;
+        };
+
+        auto is_tombstoned_for_base = [&](uint32_t fid) -> bool {
+            if (!snap) return false;
+            if (!overlay_tombs_overflow) {
+                for (size_t i = 0; i < num_overlay_tombs; ++i) {
+                    if (overlay_tombs[i] == fid) return true;
+                }
+                if (root_snap && !root_snap->tombstoned_files.empty() &&
+                    root_snap->tombstoned_files.count(fid) != 0) {
+                    return true;
+                }
+                return false;
+            }
+            return is_tombstoned_in_chain(fid, nullptr);
+        };
+
         for (int si = static_cast<int>(kScales.size()) - 1; si >= 0; --si) {
             const uint32_t k = kScales[static_cast<size_t>(si)];
             if (len < k) continue;
             const uint64_t h = hash_kgram(ctx, len, k);
 
-            // 1) Lock-free RAM LSM-Delta check.
+            // 1) Lock-free RAM LSM-Delta overlay walk (newest-to-oldest).
             if (snap) {
-                const auto it = snap->map.find(h);
-                if (it != snap->map.end()) {
-                    out_slot = it->second;
-                    return true;
+                const DeltaSnapshot* cur = snap.get();
+                // Track overlay tombstones seen strictly above `cur` (zero-alloc).
+                std::array<uint32_t, kMaxOverlayDepth + 2> seen_above{};
+                size_t num_above = 0;
+                bool above_overflow = false;
+                while (cur) {
+                    const auto it = cur->map.find(h);
+                    if (it != cur->map.end()) {
+                        const uint32_t cand_fid = it->second.file_id;
+                        bool shadowed = false;
+                        if (!above_overflow) {
+                            for (size_t i = 0; i < num_above; ++i) {
+                                if (seen_above[i] == cand_fid) {
+                                    shadowed = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            shadowed = is_tombstoned_in_chain(cand_fid, cur);
+                        }
+                        if (!shadowed) {
+                            out_slot = it->second;
+                            return true;
+                        }
+                    }
+                    if (cur->has_overlay_tombstone) {
+                        if (num_above < seen_above.size()) {
+                            seen_above[num_above++] = cur->overlay_tombstone_file;
+                        } else {
+                            above_overflow = true;
+                        }
+                    }
+                    if (!cur->tombstoned_files.empty() && !cur->is_overlay) {
+                        // Compacted root node: its own `tombstoned_files` apply only to base index.
+                        break;
+                    }
+                    cur = cur->parent.get();
                 }
             }
 
@@ -618,7 +798,7 @@ public:
                 const int mid = lo + ((hi - lo) >> 1);
                 const uint64_t mh = pg->slots[mid].key_hash;
                 if (mh == h) {
-                    if (snap && snap->tombstoned_files.count(pg->slots[mid].file_id) != 0) {
+                    if (is_tombstoned_for_base(pg->slots[mid].file_id)) {
                         break; // tombstoned file -> fall through to shorter scale / miss
                     }
                     out_slot = pg->slots[mid];
@@ -641,6 +821,14 @@ public:
     uint64_t delta_epoch() const noexcept {
         const auto snap = delta_.load(std::memory_order_acquire);
         return snap ? snap->epoch : 0;
+    }
+    uint32_t delta_chain_depth() const noexcept {
+        const auto snap = delta_.load(std::memory_order_acquire);
+        return snap ? snap->chain_depth : 0;
+    }
+    bool delta_is_overlay() const noexcept {
+        const auto snap = delta_.load(std::memory_order_acquire);
+        return snap ? snap->is_overlay : false;
     }
 
 private:

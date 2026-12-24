@@ -26,15 +26,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <new>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -678,9 +681,21 @@ struct OpDiagPoolStatus {
 inline uint64_t opdiag_fnv1a_64(const void* data, size_t n) noexcept {
     const auto* bytes = static_cast<const uint8_t*>(data);
     uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < n; ++i) {
+    constexpr uint64_t kPrime = 1099511628211ULL;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        h ^= static_cast<uint64_t>(bytes[i + 0]); h *= kPrime;
+        h ^= static_cast<uint64_t>(bytes[i + 1]); h *= kPrime;
+        h ^= static_cast<uint64_t>(bytes[i + 2]); h *= kPrime;
+        h ^= static_cast<uint64_t>(bytes[i + 3]); h *= kPrime;
+        h ^= static_cast<uint64_t>(bytes[i + 4]); h *= kPrime;
+        h ^= static_cast<uint64_t>(bytes[i + 5]); h *= kPrime;
+        h ^= static_cast<uint64_t>(bytes[i + 6]); h *= kPrime;
+        h ^= static_cast<uint64_t>(bytes[i + 7]); h *= kPrime;
+    }
+    for (; i < n; ++i) {
         h ^= static_cast<uint64_t>(bytes[i]);
-        h *= 1099511628211ULL;
+        h *= kPrime;
     }
     return h;
 }
@@ -735,6 +750,51 @@ inline uint64_t compute_opdiag_prefix_seed_xor(const OpDiagPoolStatus& st) noexc
 // ============================================================================
 
 namespace opdiag_detail {
+
+// Portable parallel range executor (OpenMP when enabled, otherwise std::thread).
+// Calls fn(begin, end) on disjoint half-open ranges partitioning [0, count).
+template <typename Func>
+inline void opdiag_parallel_ranges(size_t count, size_t min_parallel, Func&& fn) {
+    if (count == 0) return;
+    if (count < min_parallel) {
+        fn(size_t{0}, count);
+        return;
+    }
+#if defined(_OPENMP)
+    const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    const size_t max_threads = std::min<size_t>(count, std::min<size_t>(static_cast<size_t>(hw), 16));
+    const size_t n_chunks = std::max<size_t>(1, max_threads);
+    const size_t chunk = (count + n_chunks - 1) / n_chunks;
+    #pragma omp parallel for schedule(static) if(n_chunks >= 2)
+    for (ptrdiff_t c = 0; c < static_cast<ptrdiff_t>(n_chunks); ++c) {
+        const size_t begin = static_cast<size_t>(c) * chunk;
+        if (begin < count) {
+            const size_t end = std::min(count, begin + chunk);
+            fn(begin, end);
+        }
+    }
+#else
+    const size_t hw = std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
+    const size_t n_threads = std::min<size_t>(count, std::min<size_t>(hw, 16));
+    if (n_threads <= 1) {
+        fn(size_t{0}, count);
+        return;
+    }
+    const size_t chunk = (count + n_threads - 1) / n_threads;
+    std::vector<std::thread> workers;
+    workers.reserve(n_threads - 1);
+    for (size_t t = 1; t < n_threads; ++t) {
+        const size_t begin = t * chunk;
+        if (begin >= count) break;
+        const size_t end = std::min(count, begin + chunk);
+        workers.emplace_back([&fn, begin, end]() { fn(begin, end); });
+    }
+    fn(size_t{0}, std::min(count, chunk));
+    for (auto& th : workers) {
+        th.join();
+    }
+#endif
+}
 
 inline bool read_exact(const uint8_t* data, size_t size, size_t& off, void* dst, size_t n) noexcept {
     if (n > size || off > size - n) return false;
@@ -1740,10 +1800,22 @@ inline bool load_opdiag_delta_safetensors_bytes(
     size_t total_bytes = 0;
     std::unordered_map<uint64_t, bool> seen_lk;
     std::unordered_map<uint32_t, uint32_t> layer_ff_dim;
+    struct TensorJob {
+        uint32_t layer_idx = 0;
+        OpDiagScaleKind kind = OpDiagScaleKind::Suh1;
+        uint32_t E = 0;
+        uint32_t D = 0;
+        size_t count = 0;
+        size_t nbytes = 0;
+        const uint8_t* raw = nullptr;
+        const ParsedTensor* pt = nullptr;
+    };
+    std::vector<TensorJob> jobs;
+    jobs.reserve(parsed.size());
     std::vector<uint32_t> unique_layers;
     unique_layers.reserve(parsed.size());
 
-    out.tensors.reserve(parsed.size());
+    // Fast serial pass validates tensor names, shapes, dtypes, and byte bounds.
     for (const auto& pt : parsed) {
         uint32_t layer_idx = 0;
         OpDiagScaleKind kind = OpDiagScaleKind::Suh1;
@@ -1806,65 +1878,100 @@ inline bool load_opdiag_delta_safetensors_bytes(
                         ", expected " + std::to_string(expect_bytes) + ")");
         }
 
-        const uint8_t* raw = payload + static_cast<size_t>(pt.off_begin);
-        OpDiagLayerScaleDelta td{};
-        td.layer_idx = layer_idx;
-        td.kind = kind;
-        td.num_experts = E;
-        td.dim = D;
-        td.dtype = pt.dtype;
-
-        float mn = std::numeric_limits<float>::infinity();
-        float mx = -std::numeric_limits<float>::infinity();
-        float ma = 0.0f;
-        if (pt.dtype == "F16") {
-            td.values_f16.resize(count);
-            std::memcpy(td.values_f16.data(), raw, nbytes);
-            for (size_t i = 0; i < count; ++i) {
-                const uint16_t bits = td.values_f16[i];
-                if ((bits & 0x7C00u) == 0x7C00u) {
-                    return fail("opdiag-delta: non-finite FP16 value (NaN/Inf) in " + pt.name);
-                }
-                const float v = fp16_bits_to_f32(bits);
-                mn = std::min(mn, v);
-                mx = std::max(mx, v);
-                ma = std::max(ma, std::fabs(v));
-            }
-        } else if (pt.dtype == "BF16") {
-            td.values_f32.resize(count);
-            for (size_t i = 0; i < count; ++i) {
-                uint16_t b = 0;
-                std::memcpy(&b, raw + i * 2, 2);
-                if ((b & 0x7F80u) == 0x7F80u) {
-                    return fail("opdiag-delta: non-finite BF16 value (NaN/Inf) in " + pt.name);
-                }
-                const float v = opdiag_bf16_bits_to_f32(b);
-                td.values_f32[i] = v;
-                mn = std::min(mn, v);
-                mx = std::max(mx, v);
-                ma = std::max(ma, std::fabs(v));
-            }
-        } else {
-            td.values_f32.resize(count);
-            std::memcpy(td.values_f32.data(), raw, nbytes);
-            for (size_t i = 0; i < count; ++i) {
-                const float v = td.values_f32[i];
-                if (!std::isfinite(v)) {
-                    return fail("opdiag-delta: non-finite FP32 value (NaN/Inf) in " + pt.name);
-                }
-                mn = std::min(mn, v);
-                mx = std::max(mx, v);
-                ma = std::max(ma, std::fabs(v));
-            }
-        }
-        td.min_val = mn;
-        td.max_val = mx;
-        td.max_abs = ma;
-        global_max_abs = std::max(global_max_abs, ma);
-        total_params += count;
-        total_bytes += td.payload_bytes();
         unique_layers.push_back(layer_idx);
-        out.tensors.push_back(std::move(td));
+        jobs.push_back(TensorJob{
+            layer_idx, kind, E, D, count, nbytes,
+            payload + static_cast<size_t>(pt.off_begin), &pt
+        });
+    }
+
+    // Overlap exact bit-identical FNV-1a payload hashing with parallel tensor validation on large files.
+    const bool async_hash = (payload_size >= (4ULL << 20));
+    std::future<uint64_t> hash_future;
+    if (async_hash) {
+        hash_future = std::async(std::launch::async, [payload, payload_size]() noexcept {
+            return opdiag_fnv1a_64(payload, payload_size);
+        });
+    }
+
+    out.tensors.resize(jobs.size());
+    std::vector<uint8_t> job_err_flag(jobs.size(), 0u);
+    std::vector<std::string> job_err_msg(jobs.size());
+
+    opdiag_detail::opdiag_parallel_ranges(jobs.size(), size_t{4}, [&](size_t begin, size_t end) {
+        for (size_t ji = begin; ji < end; ++ji) {
+            const TensorJob& jb = jobs[ji];
+            const ParsedTensor& pt = *jb.pt;
+            OpDiagLayerScaleDelta& td = out.tensors[ji];
+            td = {};
+            td.layer_idx = jb.layer_idx;
+            td.kind = jb.kind;
+            td.num_experts = jb.E;
+            td.dim = jb.D;
+            td.dtype = pt.dtype;
+
+            float mn = std::numeric_limits<float>::infinity();
+            float mx = -std::numeric_limits<float>::infinity();
+            float ma = 0.0f;
+            if (pt.dtype == "F16") {
+                td.values_f16.resize(jb.count);
+                std::memcpy(td.values_f16.data(), jb.raw, jb.nbytes);
+                for (size_t i = 0; i < jb.count; ++i) {
+                    const uint16_t bits = td.values_f16[i];
+                    if ((bits & 0x7C00u) == 0x7C00u) {
+                        job_err_flag[ji] = 1u;
+                        job_err_msg[ji] = "opdiag-delta: non-finite FP16 value (NaN/Inf) in " + pt.name;
+                        break;
+                    }
+                    const float v = fp16_bits_to_f32(bits);
+                    mn = std::min(mn, v);
+                    mx = std::max(mx, v);
+                    ma = std::max(ma, std::fabs(v));
+                }
+            } else if (pt.dtype == "BF16") {
+                td.values_f32.resize(jb.count);
+                for (size_t i = 0; i < jb.count; ++i) {
+                    uint16_t b = 0;
+                    std::memcpy(&b, jb.raw + i * 2, 2);
+                    if ((b & 0x7F80u) == 0x7F80u) {
+                        job_err_flag[ji] = 1u;
+                        job_err_msg[ji] = "opdiag-delta: non-finite BF16 value (NaN/Inf) in " + pt.name;
+                        break;
+                    }
+                    const float v = opdiag_bf16_bits_to_f32(b);
+                    td.values_f32[i] = v;
+                    mn = std::min(mn, v);
+                    mx = std::max(mx, v);
+                    ma = std::max(ma, std::fabs(v));
+                }
+            } else {
+                td.values_f32.resize(jb.count);
+                std::memcpy(td.values_f32.data(), jb.raw, jb.nbytes);
+                for (size_t i = 0; i < jb.count; ++i) {
+                    const float v = td.values_f32[i];
+                    if (!std::isfinite(v)) {
+                        job_err_flag[ji] = 1u;
+                        job_err_msg[ji] = "opdiag-delta: non-finite FP32 value (NaN/Inf) in " + pt.name;
+                        break;
+                    }
+                    mn = std::min(mn, v);
+                    mx = std::max(mx, v);
+                    ma = std::max(ma, std::fabs(v));
+                }
+            }
+            td.min_val = mn;
+            td.max_val = mx;
+            td.max_abs = ma;
+        }
+    });
+
+    for (size_t ji = 0; ji < jobs.size(); ++ji) {
+        if (job_err_flag[ji]) {
+            return fail(job_err_msg[ji]);
+        }
+        global_max_abs = std::max(global_max_abs, out.tensors[ji].max_abs);
+        total_params += jobs[ji].count;
+        total_bytes += out.tensors[ji].payload_bytes();
     }
 
     std::sort(unique_layers.begin(), unique_layers.end());
@@ -1880,7 +1987,7 @@ inline bool load_opdiag_delta_safetensors_bytes(
     out.max_abs = global_max_abs;
     out.total_params = total_params;
     out.payload_bytes = total_bytes;
-    out.content_hash = opdiag_fnv1a_64(payload, payload_size);
+    out.content_hash = async_hash ? hash_future.get() : opdiag_fnv1a_64(payload, payload_size);
     out.rebuild_index();
     return true;
 }
@@ -2350,8 +2457,11 @@ public:
             float scale = 0.0f;
             float slot_clamp = 0.0f;
         };
-        std::unordered_map<uint64_t, std::array<ActiveTensorView, kMaxOpDiagSlots>> active_map;
-        std::unordered_map<uint64_t, uint8_t> active_counts;
+        // Dense O(1) lookup table indexed by (layer_ordinal * 4 + scale_kind),
+        // eliminating per-vector unordered_map hashing on up to 39,424 vectors.
+        const size_t lk_slots = static_cast<size_t>(num_layers_) * 4u;
+        std::vector<std::array<ActiveTensorView, kMaxOpDiagSlots>> active_table(lk_slots);
+        std::vector<uint8_t> active_counts(lk_slots, 0u);
         std::vector<uint64_t> work_keys = active_dirty_keys_;
 
         for (size_t s = 0; s < kMaxOpDiagSlots; ++s) {
@@ -2371,12 +2481,15 @@ public:
                 if (is_ff && !ff_ready_) {
                     return fail("opdiag: 4-scale FF shadow has not been captured yet");
                 }
-                const uint64_t lk = opdiag_pack_layer_kind_key(ord, t.kind);
-                uint8_t& cnt = active_counts[lk];
+                const size_t lk_idx = static_cast<size_t>(ord) * 4u + static_cast<size_t>(static_cast<uint8_t>(t.kind) & 3u);
+                uint8_t& cnt = active_counts[lk_idx];
+                if (cnt >= kMaxOpDiagSlots) {
+                    return fail("opdiag: active slot count exceeds kMaxOpDiagSlots");
+                }
                 const float sl_clamp = (std::isfinite(d->clamp_limit) && d->clamp_limit > 0.0f)
                     ? d->clamp_limit
                     : clamp_limit;
-                active_map[lk][cnt++] = ActiveTensorView{&t, sc, sl_clamp};
+                active_table[lk_idx][cnt++] = ActiveTensorView{&t, sc, sl_clamp};
                 for (uint32_t e = 0; e < t.num_experts; ++e) {
                     const ExpertSlot& es = entries_[layer_expert_offset_[ord] + e];
                     if (is_ff ? !es.captured_ff : !es.captured) continue;
@@ -2391,16 +2504,18 @@ public:
         std::sort(work_keys.begin(), work_keys.end());
         work_keys.erase(std::unique(work_keys.begin(), work_keys.end()), work_keys.end());
 
+        std::vector<size_t> stage_offs(work_keys.size(), 0u);
         size_t need_elems = 0;
         size_t max_vec_dim = 0;
-        for (uint64_t key : work_keys) {
+        for (size_t wi = 0; wi < work_keys.size(); ++wi) {
             uint32_t l = 0, e = 0;
             OpDiagScaleKind kind = OpDiagScaleKind::Suh1;
-            opdiag_unpack_key(key, l, e, kind);
+            opdiag_unpack_key(work_keys[wi], l, e, kind);
             const size_t dim = dim_for_kind(l, kind);
             if (dim == 0) {
                 return fail("opdiag: missing dim metadata for dirty/active vector");
             }
+            stage_offs[wi] = need_elems;
             need_elems += dim;
             max_vec_dim = std::max(max_vec_dim, dim);
         }
@@ -2416,122 +2531,143 @@ public:
             staging_base = staging_ptr_;
         }
 
-        if (delta_scratch_.size() < max_vec_dim) {
-            delta_scratch_.assign(max_vec_dim, 0.0f);
+        std::vector<UploadItem> staged_uploads(work_keys.size());
+        std::vector<uint8_t> new_dirty_flags(work_keys.size(), 0u);
+        std::vector<uint8_t> err_flags(work_keys.size(), 0u);
+        std::vector<std::string> err_msgs(work_keys.size());
+
+        // Parallel recomposition over disjoint (work_index, staging_slice) ranges.
+        // Each worker owns a thread-local delta scratch buffer and writes only to its
+        // disjoint output slots — zero contention, deterministic output.
+        opdiag_detail::opdiag_parallel_ranges(work_keys.size(), size_t{64}, [&](size_t begin, size_t end) {
+            std::vector<float> local_delta(max_vec_dim, 0.0f);
+            for (size_t wi = begin; wi < end; ++wi) {
+                const uint64_t key = work_keys[wi];
+                uint32_t l = 0, e = 0;
+                OpDiagScaleKind kind = OpDiagScaleKind::Suh1;
+                opdiag_unpack_key(key, l, e, kind);
+                const size_t dim = dim_for_kind(l, kind);
+                const uint16_t* base_ptr = base_scale_ptr(l, e, kind);
+                if (base_ptr == nullptr) {
+                    err_flags[wi] = 1u;
+                    err_msgs[wi] = "opdiag: missing base shadow vector for layer " + std::to_string(l);
+                    continue;
+                }
+                uint16_t* dev_dst = dev_scale_ptr(l, e, kind);
+                uint16_t* dst_ptr = staging_base + stage_offs[wi];
+
+                const size_t lk_idx = static_cast<size_t>(l) * 4u + static_cast<size_t>(static_cast<uint8_t>(kind) & 3u);
+                const size_t n_match = active_counts[lk_idx];
+                const auto& views = active_table[lk_idx];
+
+                bool any_nonzero = false;
+                bool touched_any_expert = false;
+                bool vec_ok = true;
+                if (n_match > 0) {
+                    std::fill_n(local_delta.data(), dim, 0.0f);
+                    for (size_t m = 0; m < n_match && vec_ok; ++m) {
+                        const OpDiagLayerScaleDelta& td = *views[m].tensor;
+                        if (e >= td.num_experts) continue;
+                        touched_any_expert = true;
+                        const float sc = views[m].scale;
+                        const float sl_clamp = views[m].slot_clamp;
+                        if (td.is_fp16()) {
+                            const uint16_t* row = td.row_f16(e);
+                            for (size_t i = 0; i < dim; ++i) {
+                                const float raw_term = sc * fp16_bits_to_f32(row[i]);
+                                float clamped_term = 0.0f;
+                                if (!opdiag_clamp_delta(raw_term, sl_clamp, clamped_term)) {
+                                    err_flags[wi] = 1u;
+                                    err_msgs[wi] = "opdiag: non-finite scaled delta term";
+                                    vec_ok = false;
+                                    break;
+                                }
+                                const float sum = local_delta[i] + clamped_term;
+                                if (!std::isfinite(sum)) {
+                                    err_flags[wi] = 1u;
+                                    err_msgs[wi] = "opdiag: non-finite accumulated delta sum";
+                                    vec_ok = false;
+                                    break;
+                                }
+                                local_delta[i] = sum;
+                            }
+                        } else {
+                            const float* row = td.row_f32(e);
+                            for (size_t i = 0; i < dim; ++i) {
+                                const float raw_term = sc * row[i];
+                                float clamped_term = 0.0f;
+                                if (!opdiag_clamp_delta(raw_term, sl_clamp, clamped_term)) {
+                                    err_flags[wi] = 1u;
+                                    err_msgs[wi] = "opdiag: non-finite scaled delta term";
+                                    vec_ok = false;
+                                    break;
+                                }
+                                const float sum = local_delta[i] + clamped_term;
+                                if (!std::isfinite(sum)) {
+                                    err_flags[wi] = 1u;
+                                    err_msgs[wi] = "opdiag: non-finite accumulated delta sum";
+                                    vec_ok = false;
+                                    break;
+                                }
+                                local_delta[i] = sum;
+                            }
+                        }
+                    }
+                }
+                if (!vec_ok) {
+                    continue;
+                }
+
+                if (!touched_any_expert) {
+                    std::memcpy(dst_ptr, base_ptr, dim * sizeof(uint16_t));
+                } else {
+                    for (size_t i = 0; i < dim; ++i) {
+                        const float d_raw = local_delta[i];
+                        if (d_raw == 0.0f) {
+                            dst_ptr[i] = base_ptr[i];
+                        } else {
+                            const uint16_t v = opdiag_recompose_scalar_clamped(base_ptr[i], d_raw, clamp_limit);
+                            dst_ptr[i] = v;
+                            if (v != base_ptr[i]) any_nonzero = true;
+                        }
+                    }
+                }
+
+                new_dirty_flags[wi] = any_nonzero ? 1u : 0u;
+                UploadItem item{};
+                item.dev_dst = dev_dst;
+                item.host_src = dst_ptr;
+                item.bytes = dim * sizeof(uint16_t);
+                item.layer_idx = l;
+                item.expert_idx = e;
+                item.kind = kind;
+                staged_uploads[wi] = item;
+            }
+        });
+
+        // Deterministic error propagation before mutating any dirty state.
+        for (size_t wi = 0; wi < work_keys.size(); ++wi) {
+            if (err_flags[wi]) {
+                return fail(err_msgs[wi]);
+            }
         }
 
-        std::vector<UploadItem> staged_uploads;
-        staged_uploads.reserve(work_keys.size());
-        std::vector<uint8_t> new_dirty_flags(work_keys.size(), 0u);
         std::vector<uint64_t> next_dirty_keys;
         next_dirty_keys.reserve(work_keys.size());
         std::vector<std::pair<uint64_t, std::vector<uint16_t>>> ram_updates;
         std::vector<uint64_t> ram_clears;
-
-        size_t stage_off = 0;
         for (size_t wi = 0; wi < work_keys.size(); ++wi) {
             const uint64_t key = work_keys[wi];
-            uint32_t l = 0, e = 0;
-            OpDiagScaleKind kind = OpDiagScaleKind::Suh1;
-            opdiag_unpack_key(key, l, e, kind);
-            const size_t dim = dim_for_kind(l, kind);
-            const uint16_t* base_ptr = base_scale_ptr(l, e, kind);
-            if (base_ptr == nullptr) {
-                return fail("opdiag: missing base shadow vector for layer " + std::to_string(l));
-            }
-            uint16_t* dev_dst = dev_scale_ptr(l, e, kind);
-            uint16_t* dst_ptr = staging_base + stage_off;
-            stage_off += dim;
-
-            const uint64_t lk = opdiag_pack_layer_kind_key(l, kind);
-            const auto cnt_it = active_counts.find(lk);
-            size_t n_match = 0;
-            const std::array<ActiveTensorView, kMaxOpDiagSlots>* views = nullptr;
-            if (cnt_it != active_counts.end()) {
-                n_match = cnt_it->second;
-                views = &active_map.at(lk);
-            }
-
-            bool any_nonzero = false;
-            bool touched_any_expert = false;
-            if (n_match > 0) {
-                std::fill_n(delta_scratch_.data(), dim, 0.0f);
-                for (size_t m = 0; m < n_match; ++m) {
-                    const OpDiagLayerScaleDelta& td = *(*views)[m].tensor;
-                    if (e >= td.num_experts) continue;
-                    touched_any_expert = true;
-                    const float sc = (*views)[m].scale;
-                    const float sl_clamp = (*views)[m].slot_clamp;
-                    if (td.is_fp16()) {
-                        const uint16_t* row = td.row_f16(e);
-                        for (size_t i = 0; i < dim; ++i) {
-                            const float raw_term = sc * fp16_bits_to_f32(row[i]);
-                            float clamped_term = 0.0f;
-                            if (!opdiag_clamp_delta(raw_term, sl_clamp, clamped_term)) {
-                                std::fill_n(delta_scratch_.data(), dim, 0.0f);
-                                return fail("opdiag: non-finite scaled delta term");
-                            }
-                            const float sum = delta_scratch_[i] + clamped_term;
-                            if (!std::isfinite(sum)) {
-                                std::fill_n(delta_scratch_.data(), dim, 0.0f);
-                                return fail("opdiag: non-finite accumulated delta sum");
-                            }
-                            delta_scratch_[i] = sum;
-                        }
-                    } else {
-                        const float* row = td.row_f32(e);
-                        for (size_t i = 0; i < dim; ++i) {
-                            const float raw_term = sc * row[i];
-                            float clamped_term = 0.0f;
-                            if (!opdiag_clamp_delta(raw_term, sl_clamp, clamped_term)) {
-                                std::fill_n(delta_scratch_.data(), dim, 0.0f);
-                                return fail("opdiag: non-finite scaled delta term");
-                            }
-                            const float sum = delta_scratch_[i] + clamped_term;
-                            if (!std::isfinite(sum)) {
-                                std::fill_n(delta_scratch_.data(), dim, 0.0f);
-                                return fail("opdiag: non-finite accumulated delta sum");
-                            }
-                            delta_scratch_[i] = sum;
-                        }
-                    }
-                }
-            }
-
-            if (!touched_any_expert) {
-                std::memcpy(dst_ptr, base_ptr, dim * sizeof(uint16_t));
-            } else {
-                for (size_t i = 0; i < dim; ++i) {
-                    const float d_raw = delta_scratch_[i];
-                    if (d_raw == 0.0f) {
-                        dst_ptr[i] = base_ptr[i];
-                    } else {
-                        const uint16_t v = opdiag_recompose_scalar_clamped(base_ptr[i], d_raw, clamp_limit);
-                        dst_ptr[i] = v;
-                        if (v != base_ptr[i]) any_nonzero = true;
-                    }
-                    delta_scratch_[i] = 0.0f;
-                }
-            }
-
-            new_dirty_flags[wi] = any_nonzero ? 1u : 0u;
-            if (any_nonzero) {
+            const UploadItem& item = staged_uploads[wi];
+            if (new_dirty_flags[wi]) {
                 next_dirty_keys.push_back(key);
-                if (dev_dst == nullptr) {
-                    ram_updates.emplace_back(key, std::vector<uint16_t>(dst_ptr, dst_ptr + dim));
+                if (item.dev_dst == nullptr) {
+                    const size_t dim = item.bytes / sizeof(uint16_t);
+                    ram_updates.emplace_back(key, std::vector<uint16_t>(item.host_src, item.host_src + dim));
                 }
-            } else if (dev_dst == nullptr) {
+            } else if (item.dev_dst == nullptr) {
                 ram_clears.push_back(key);
             }
-
-            UploadItem item{};
-            item.dev_dst = dev_dst;
-            item.host_src = dst_ptr;
-            item.bytes = dim * sizeof(uint16_t);
-            item.layer_idx = l;
-            item.expert_idx = e;
-            item.kind = kind;
-            staged_uploads.push_back(item);
         }
 
         if (out_pending != nullptr) {

@@ -9,6 +9,7 @@
 #include <process.h>
 #include "win_compat.hpp"
 #else
+#include <dlfcn.h>
 #include <sys/file.h>
 #include <unistd.h>
 #endif
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <unordered_set>
 #include <utility>
 
@@ -217,6 +219,205 @@ bool is_16_hex_dirname(const std::string& name) noexcept {
 bool has_suffix(const std::string& s, const char* suffix) noexcept {
     const size_t slen = std::strlen(suffix);
     return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
+}
+
+bool parse_env_bool(const char* name, bool default_val = false) noexcept {
+    const char* v = hf::env::get(name);
+    if (!v || v[0] == '\0') return default_val;
+    if (v[0] == '0' && v[1] == '\0') return false;
+    if ((v[0] == 'f' || v[0] == 'F') || (v[0] == 'n' || v[0] == 'N')) return false;
+    if (std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) return false;
+    return true;
+}
+
+int64_t parse_env_i64_clamped(const char* name, int64_t default_val, int64_t lo, int64_t hi) noexcept {
+    const char* v = hf::env::get(name);
+    if (!v || v[0] == '\0') return default_val;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v) return default_val;
+    return std::clamp<int64_t>(static_cast<int64_t>(parsed), lo, hi);
+}
+
+size_t resolve_scan_threads(bool fast_init) noexcept {
+    if (!fast_init) return 1;
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int64_t def_threads = std::clamp<int64_t>(hw == 0 ? 4 : static_cast<int64_t>(hw), 1, 8);
+    return static_cast<size_t>(parse_env_i64_clamped("NEFON_SPILL_SCAN_THREADS", def_threads, 1, 16));
+}
+
+void put_u32_le(uint8_t* dst, uint32_t v) noexcept {
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    dst[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    dst[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+void put_u64_le(uint8_t* dst, uint64_t v) noexcept {
+    for (int i = 0; i < 8; ++i) {
+        dst[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+    }
+}
+
+uint32_t get_u32_le(const uint8_t* src) noexcept {
+    return static_cast<uint32_t>(src[0]) |
+           (static_cast<uint32_t>(src[1]) << 8) |
+           (static_cast<uint32_t>(src[2]) << 16) |
+           (static_cast<uint32_t>(src[3]) << 24);
+}
+
+uint64_t max_comp_blob_bytes(size_t raw_bytes) noexcept {
+    return static_cast<uint64_t>(PrefixDiskSpill::COMP_ENVELOPE_BYTES) +
+           static_cast<uint64_t>(raw_bytes) +
+           static_cast<uint64_t>(raw_bytes >> 3) + 256ULL;
+}
+
+class SpillZstdDynLib {
+public:
+    using CompressBoundFn = size_t (*)(size_t);
+    using CompressFn      = size_t (*)(void*, size_t, const void*, size_t, int);
+    using DecompressFn    = size_t (*)(void*, size_t, const void*, size_t);
+    using IsErrorFn       = unsigned (*)(size_t);
+
+    static const SpillZstdDynLib& instance() noexcept {
+        static const SpillZstdDynLib kLib;
+        return kLib;
+    }
+
+    bool available() const noexcept { return loaded_; }
+
+    bool compress(const uint8_t* src, size_t src_size, int level, std::vector<uint8_t>& dst) const {
+        if (!loaded_) return false;
+        const size_t bound = fn_compress_bound_(src_size);
+        dst.resize(bound);
+        const size_t n = fn_compress_(dst.data(), bound, src, src_size, level);
+        if (fn_is_error_(n) != 0u) {
+            dst.clear();
+            return false;
+        }
+        dst.resize(n);
+        return true;
+    }
+
+    bool decompress(const uint8_t* src, size_t src_size, uint8_t* dst, size_t expected_raw_size) const {
+        if (!loaded_) return false;
+        if (expected_raw_size == 0) return true;
+        const size_t n = fn_decompress_(dst, expected_raw_size, src, src_size);
+        return fn_is_error_(n) == 0u && n == expected_raw_size;
+    }
+
+private:
+    SpillZstdDynLib() noexcept {
+#if !defined(_WIN32)
+        static constexpr const char* kCandidates[] = {
+            "libzstd.so.1",
+            "libzstd.so",
+            "libzstd.1.dylib",
+            "libzstd.dylib",
+        };
+        for (const char* name : kCandidates) {
+            void* h = ::dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+            if (!h) continue;
+            auto cb = reinterpret_cast<CompressBoundFn>(::dlsym(h, "ZSTD_compressBound"));
+            auto c  = reinterpret_cast<CompressFn>(::dlsym(h, "ZSTD_compress"));
+            auto d  = reinterpret_cast<DecompressFn>(::dlsym(h, "ZSTD_decompress"));
+            auto ie = reinterpret_cast<IsErrorFn>(::dlsym(h, "ZSTD_isError"));
+            if (cb && c && d && ie) {
+                handle_            = h;
+                fn_compress_bound_ = cb;
+                fn_compress_       = c;
+                fn_decompress_     = d;
+                fn_is_error_       = ie;
+                loaded_            = true;
+                break;
+            }
+            ::dlclose(h);
+        }
+#endif
+    }
+
+    bool            loaded_            = false;
+    void*           handle_            = nullptr;
+    CompressBoundFn fn_compress_bound_ = nullptr;
+    CompressFn      fn_compress_       = nullptr;
+    DecompressFn    fn_decompress_     = nullptr;
+    IsErrorFn       fn_is_error_       = nullptr;
+};
+
+struct CompEnvelope {
+    uint32_t magic = 0;
+    uint8_t  codec = 0;
+    uint8_t  reserved0 = 0;
+    uint16_t flags = 0;
+    uint64_t raw_bytes = 0;
+    uint64_t trimmed_bytes = 0;
+    uint32_t stored_bytes = 0;
+    uint32_t stored_checksum = 0;
+};
+
+void encode_comp_envelope(uint8_t out[PrefixDiskSpill::COMP_ENVELOPE_BYTES], const CompEnvelope& env) noexcept {
+    put_u32_le(out + 0, env.magic);
+    out[4] = env.codec;
+    out[5] = env.reserved0;
+    out[6] = static_cast<uint8_t>(env.flags & 0xFFu);
+    out[7] = static_cast<uint8_t>((env.flags >> 8) & 0xFFu);
+    put_u64_le(out + 8, env.raw_bytes);
+    put_u64_le(out + 16, env.trimmed_bytes);
+    put_u32_le(out + 24, env.stored_bytes);
+    put_u32_le(out + 28, env.stored_checksum);
+}
+
+bool decode_comp_envelope(const uint8_t in[PrefixDiskSpill::COMP_ENVELOPE_BYTES],
+                          uint64_t expect_raw_bytes,
+                          CompEnvelope& out) noexcept {
+    out.magic = get_u32_le(in + 0);
+    out.codec = in[4];
+    out.reserved0 = in[5];
+    out.flags = static_cast<uint16_t>(in[6]) | (static_cast<uint16_t>(in[7]) << 8);
+    out.raw_bytes = load_le64(in + 8);
+    out.trimmed_bytes = load_le64(in + 16);
+    out.stored_bytes = get_u32_le(in + 24);
+    out.stored_checksum = get_u32_le(in + 28);
+    if (out.magic != PrefixDiskSpill::COMP_ENVELOPE_MAGIC) return false;
+    if (out.codec != static_cast<uint8_t>(PrefixDiskSpill::CompCodec::Raw) &&
+        out.codec != static_cast<uint8_t>(PrefixDiskSpill::CompCodec::Zstd)) {
+        return false;
+    }
+    if (out.raw_bytes != expect_raw_bytes) return false;
+    if (out.trimmed_bytes > out.raw_bytes) return false;
+    if (static_cast<uint64_t>(PrefixDiskSpill::COMP_ENVELOPE_BYTES) + out.stored_bytes >
+        max_comp_blob_bytes(static_cast<size_t>(expect_raw_bytes))) {
+        return false;
+    }
+    if (out.codec == static_cast<uint8_t>(PrefixDiskSpill::CompCodec::Raw) &&
+        out.stored_bytes != out.trimmed_bytes) {
+        return false;
+    }
+    return true;
+}
+
+bool validate_comp_envelope_fd(int fd, uint64_t file_size, uint64_t hdr_size, uint64_t expect_raw_bytes) {
+    if (file_size < hdr_size + PrefixDiskSpill::COMP_ENVELOPE_BYTES) return false;
+    uint8_t raw_env[PrefixDiskSpill::COMP_ENVELOPE_BYTES]{};
+    if (!pread_all_fd(fd, raw_env, sizeof(raw_env), static_cast<int64_t>(hdr_size))) return false;
+    CompEnvelope env{};
+    if (!decode_comp_envelope(raw_env, expect_raw_bytes, env)) return false;
+    return file_size == hdr_size + PrefixDiskSpill::COMP_ENVELOPE_BYTES + env.stored_bytes;
+}
+
+size_t strip_trailing_zeros(const uint8_t* data, size_t len) noexcept {
+    if (!data || len == 0) return 0;
+    size_t n = len;
+    while (n >= 8) {
+        uint64_t word = 0;
+        std::memcpy(&word, data + n - 8, 8);
+        if (word != 0) break;
+        n -= 8;
+    }
+    while (n > 0 && data[n - 1] == 0) {
+        --n;
+    }
+    return n;
 }
 
 size_t resolve_max_pending_bytes() noexcept {
@@ -435,6 +636,97 @@ uint64_t PrefixDiskSpill::compute_payload_checksum(const void* data, size_t byte
     return avalanche64(h);
 }
 
+bool PrefixDiskSpill::spill_zstd_available() noexcept {
+    return SpillZstdDynLib::instance().available();
+}
+
+bool PrefixDiskSpill::compress_payload(const void* data, size_t payload_bytes,
+                                       std::vector<uint8_t>& out_blob,
+                                       int zstd_level,
+                                       bool allow_zstd,
+                                       bool force_envelope) {
+    out_blob.clear();
+    if (!data && payload_bytes > 0) return false;
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    const size_t trimmed = strip_trailing_zeros(p, payload_bytes);
+
+    CompCodec chosen_codec = CompCodec::Raw;
+    const uint8_t* chosen_ptr = p;
+    size_t chosen_len = trimmed;
+    std::vector<uint8_t> zbuf;
+
+    if (trimmed > 0 && allow_zstd && SpillZstdDynLib::instance().available()) {
+        const int lvl = std::clamp(zstd_level, 1, 22);
+        if (SpillZstdDynLib::instance().compress(p, trimmed, lvl, zbuf) &&
+            zbuf.size() < trimmed) {
+            chosen_codec = CompCodec::Zstd;
+            chosen_ptr = zbuf.data();
+            chosen_len = zbuf.size();
+        }
+    }
+
+    if (chosen_len > std::numeric_limits<uint32_t>::max()) {
+        return false;
+    }
+    const size_t total_out = COMP_ENVELOPE_BYTES + chosen_len;
+    if (!force_envelope && total_out >= payload_bytes) {
+        return false;
+    }
+
+    CompEnvelope env{};
+    env.magic = COMP_ENVELOPE_MAGIC;
+    env.codec = static_cast<uint8_t>(chosen_codec);
+    env.raw_bytes = static_cast<uint64_t>(payload_bytes);
+    env.trimmed_bytes = static_cast<uint64_t>(trimmed);
+    env.stored_bytes = static_cast<uint32_t>(chosen_len);
+    env.stored_checksum = static_cast<uint32_t>(
+        compute_payload_checksum(chosen_len > 0 ? chosen_ptr : nullptr, chosen_len) & 0xFFFFFFFFULL);
+
+    out_blob.resize(total_out);
+    encode_comp_envelope(out_blob.data(), env);
+    if (chosen_len > 0) {
+        std::memcpy(out_blob.data() + COMP_ENVELOPE_BYTES, chosen_ptr, chosen_len);
+    }
+    return true;
+}
+
+bool PrefixDiskSpill::decompress_payload(const void* blob, size_t blob_bytes,
+                                         void* dst_payload, size_t expected_raw_bytes,
+                                         CompCodec* out_codec) {
+    if (!blob || blob_bytes < COMP_ENVELOPE_BYTES) return false;
+    if (!dst_payload && expected_raw_bytes > 0) return false;
+
+    const uint8_t* src = static_cast<const uint8_t*>(blob);
+    CompEnvelope env{};
+    if (!decode_comp_envelope(src, static_cast<uint64_t>(expected_raw_bytes), env)) return false;
+    if (blob_bytes != COMP_ENVELOPE_BYTES + static_cast<size_t>(env.stored_bytes)) return false;
+
+    const uint8_t* body = src + COMP_ENVELOPE_BYTES;
+    const uint32_t got_ck = static_cast<uint32_t>(
+        compute_payload_checksum(env.stored_bytes > 0 ? body : nullptr, env.stored_bytes) & 0xFFFFFFFFULL);
+    if (got_ck != env.stored_checksum) return false;
+
+    uint8_t* dst = static_cast<uint8_t*>(dst_payload);
+    const size_t trimmed = static_cast<size_t>(env.trimmed_bytes);
+    const CompCodec codec = static_cast<CompCodec>(env.codec);
+
+    if (trimmed > 0) {
+        if (codec == CompCodec::Raw) {
+            std::memcpy(dst, body, trimmed);
+        } else if (codec == CompCodec::Zstd) {
+            if (!SpillZstdDynLib::instance().available()) return false;
+            if (!SpillZstdDynLib::instance().decompress(body, env.stored_bytes, dst, trimmed)) return false;
+        } else {
+            return false;
+        }
+    }
+    if (trimmed < expected_raw_bytes) {
+        std::memset(dst + trimmed, 0, expected_raw_bytes - trimmed);
+    }
+    if (out_codec) *out_codec = codec;
+    return true;
+}
+
 PrefixDiskSpill::~PrefixDiskSpill() {
     release();
 }
@@ -595,6 +887,14 @@ bool PrefixDiskSpill::init(const std::string& dir, size_t max_bytes,
 
     dir_ = dir;
     scan_siblings_ = scan_siblings;
+    fast_init_ = parse_env_bool("NEFON_SPILL_FAST_INIT", false);
+    scan_threads_ = resolve_scan_threads(fast_init_);
+    skip_sibling_scan_ = parse_env_bool("NEFON_SPILL_SKIP_SIBLING_SCAN", false);
+    async_sibling_scan_ = parse_env_bool("NEFON_SPILL_ASYNC_SIBLING_SCAN", false);
+    zstd_enabled_ = parse_env_bool("NEFON_SPILL_ZSTD", false);
+    zstd_level_ = static_cast<int>(parse_env_i64_clamped("NEFON_SPILL_ZSTD_LEVEL", DEFAULT_ZSTD_LEVEL, 1, 22));
+    const bool prune_stale_fp = parse_env_bool("NEFON_SPILL_PRUNE_STALE_FP", false);
+    bg_stop_.store(false, std::memory_order_release);
     max_bytes_ = max_bytes;
     uint64_t persisted_limit = 0;
     if (load_settings_limit(persisted_limit) && persisted_limit > 0) {
@@ -627,22 +927,50 @@ bool PrefixDiskSpill::init(const std::string& dir, size_t max_bytes,
         protect_epoch_ = 0;
     }
 
+    if (prune_stale_fp) {
+        const StaleFpPruneResult pr = prune_stale_sibling_fps_impl(
+            /*keep_max_bytes=*/0, /*max_age_hours=*/-1, /*now_unix_override=*/0, /*require_enabled=*/false);
+        if (pr.dirs_pruned > 0) {
+            std::fprintf(stderr,
+                         "[PrefixSpill] Pruned %zu/%zu stale model_fp sibling dir(s), reclaimed %.2f GiB\n",
+                         pr.dirs_pruned, pr.dirs_scanned,
+                         static_cast<double>(pr.bytes_reclaimed) / static_cast<double>(1ULL << 30));
+        }
+    }
+
     scan_existing();
     writer_ = std::thread(&PrefixDiskSpill::writer_loop, this);
     enabled_.store(true, std::memory_order_release);
+    if (scan_siblings_ && !skip_sibling_scan_ && async_sibling_scan_) {
+        sibling_thread_ = std::thread(&PrefixDiskSpill::scan_sibling_fp_dirs_async_worker, this);
+    }
 
     std::fprintf(stderr,
-                 "[PrefixSpill] L3 NVMe spillover ready at %s (fp=%016llx, budget=%.1f GiB, loaded %zu KV + %zu state + %zu sessions, %.2f GiB on disk)\n",
+                 "[PrefixSpill] L3 NVMe spillover ready at %s (fp=%016llx, budget=%.1f GiB, loaded %zu KV + %zu state + %zu sessions, %.2f GiB on disk, fast_init=%d threads=%zu skip_sib=%d async_sib=%d zstd=%d/%d)\n",
                  dir_.c_str(),
                  static_cast<unsigned long long>(model_fp_),
                  static_cast<double>(max_bytes_) / static_cast<double>(1ULL << 30),
                  kv_index_.size(), st_index_.size(), sessions_.size(),
-                 static_cast<double>(total_bytes_.load()) / static_cast<double>(1ULL << 30));
+                 static_cast<double>(total_bytes_.load()) / static_cast<double>(1ULL << 30),
+                 fast_init_ ? 1 : 0, scan_threads_,
+                 skip_sibling_scan_ ? 1 : 0,
+                 async_sibling_scan_ ? 1 : 0,
+                 zstd_enabled_ ? 1 : 0,
+                 zstd_level_);
     return true;
 }
 
+void PrefixDiskSpill::wait_background_tasks() {
+    std::lock_guard<std::mutex> jlk(bg_join_mtx_);
+    if (sibling_thread_.joinable()) {
+        sibling_thread_.join();
+    }
+}
+
 void PrefixDiskSpill::release() {
+    bg_stop_.store(true, std::memory_order_release);
     const bool was_enabled = enabled_.exchange(false, std::memory_order_acq_rel);
+    wait_background_tasks();
     if (was_enabled || writer_.joinable()) {
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -911,6 +1239,8 @@ void PrefixDiskSpill::scan_sessions_from_dir_locked(
     std::error_code ec;
     if (sess_dir.empty() || !fs::exists(sess_dir, ec) || ec || !fs::is_directory(sess_dir, ec)) return;
     const bool is_sibling = !sib_lock_path.empty();
+
+    std::vector<std::string> sess_paths;
     for (const auto& ent : fs::directory_iterator(sess_dir, ec)) {
         if (ec || !ent.is_regular_file(ec)) continue;
         const std::string p = ent.path().string();
@@ -919,61 +1249,113 @@ void PrefixDiskSpill::scan_sessions_from_dir_locked(
             continue;
         }
         if (!has_suffix(ent.path().filename().string(), ".sess")) continue;
-        int fd = spill_open(p, O_RDONLY);
-        if (fd < 0) continue;
-        DiskSessionHeader hdr{};
-        struct stat st{};
-        const bool hdr_read = (::fstat(fd, &st) == 0) &&
-                              pread_all_fd(fd, &hdr, sizeof(hdr), 0);
-        if (!hdr_read || hdr.magic != SESSION_MAGIC || hdr.version != SESSION_VER) {
+        sess_paths.push_back(p);
+    }
+    if (sess_paths.empty()) return;
+
+    const bool use_parallel = fast_init_ && scan_threads_ > 1 && sess_paths.size() >= 16;
+    if (use_parallel) {
+        std::sort(sess_paths.begin(), sess_paths.end());
+    }
+
+    const size_t n_workers = use_parallel
+        ? std::min(scan_threads_, std::max<size_t>(1, sess_paths.size() / 8))
+        : 1;
+
+    struct SessWorkerOut {
+        std::vector<SessionRecord> recs;
+        std::vector<std::string>   unlinks;
+    };
+    std::vector<SessWorkerOut> outs(n_workers);
+
+    const uint64_t cur_fp = model_fp_;
+    const uint32_t cur_tag = kv_layout_tag_;
+
+    auto run_slice = [&](size_t w, size_t begin, size_t end) {
+        auto& out = outs[w];
+        for (size_t idx = begin; idx < end; ++idx) {
+            if (is_sibling && bg_stop_.load(std::memory_order_acquire)) return;
+            const std::string& p = sess_paths[idx];
+            int fd = spill_open(p, O_RDONLY);
+            if (fd < 0) continue;
+            DiskSessionHeader hdr{};
+            struct stat st{};
+            const bool hdr_read = (::fstat(fd, &st) == 0) &&
+                                  pread_all_fd(fd, &hdr, sizeof(hdr), 0);
+            if (!hdr_read || hdr.magic != SESSION_MAGIC || hdr.version != SESSION_VER) {
+                ::close(fd);
+                // Never delete foreign-magic files or newer/unknown session manifest versions.
+                continue;
+            }
+            const uint64_t n_total = uint64_t(hdr.n_blocks) + uint64_t(hdr.n_states);
+            const uint64_t payload_bytes = n_total * sizeof(Hash128);
+            if (static_cast<uint64_t>(st.st_size) != sizeof(hdr) + payload_bytes ||
+                n_total > (1ULL << 20)) {
+                ::close(fd);
+                if (!is_sibling) out.unlinks.push_back(p);
+                continue;
+            }
+            std::vector<uint64_t> words(size_t(n_total * 2));
+            const bool body_ok = payload_bytes == 0 ||
+                pread_all_fd(fd, words.data(), size_t(payload_bytes), static_cast<int64_t>(sizeof(hdr)));
             ::close(fd);
-            // Never delete foreign-magic files or newer/unknown session manifest versions.
-            continue;
+            if (!body_ok ||
+                compute_payload_checksum(words.empty() ? nullptr : words.data(), size_t(payload_bytes)) != hdr.payload_checksum) {
+                if (!is_sibling) out.unlinks.push_back(p);
+                continue;
+            }
+            SessionRecord rec;
+            rec.leaf = Hash128{hdr.leaf_hi, hdr.leaf_lo};
+            rec.manifest_path = p;
+            rec.sib_lock_path = sib_lock_path;
+            rec.last_used_unix = hdr.last_used_unix;
+            rec.model_fp = hdr.model_fp;
+            rec.kv_layout_tag = hdr.kv_layout_tag;
+            rec.is_foreign = is_sibling || (hdr.model_fp != cur_fp || hdr.kv_layout_tag != cur_tag);
+            rec.blocks.reserve(hdr.n_blocks);
+            for (uint32_t i = 0; i < hdr.n_blocks; ++i) {
+                rec.blocks.push_back(Hash128{words[size_t(i) * 2], words[size_t(i) * 2 + 1]});
+            }
+            rec.states.reserve(hdr.n_states);
+            const size_t st_base = size_t(hdr.n_blocks) * 2;
+            for (uint32_t i = 0; i < hdr.n_states; ++i) {
+                rec.states.push_back(Hash128{words[st_base + size_t(i) * 2], words[st_base + size_t(i) * 2 + 1]});
+            }
+            dedup_hashes(rec.blocks);
+            dedup_hashes(rec.states);
+            out.recs.push_back(std::move(rec));
         }
-        const uint64_t n_total = uint64_t(hdr.n_blocks) + uint64_t(hdr.n_states);
-        const uint64_t payload_bytes = n_total * sizeof(Hash128);
-        if (static_cast<uint64_t>(st.st_size) != sizeof(hdr) + payload_bytes ||
-            n_total > (1ULL << 20)) {
-            ::close(fd);
-            if (!is_sibling) (void)unlink_spill_file(p);
-            continue;
+    };
+
+    if (n_workers == 1) {
+        run_slice(0, 0, sess_paths.size());
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(n_workers);
+        const size_t total = sess_paths.size();
+        for (size_t w = 0; w < n_workers; ++w) {
+            const size_t begin = (total * w) / n_workers;
+            const size_t end   = (total * (w + 1)) / n_workers;
+            workers.emplace_back(run_slice, w, begin, end);
         }
-        std::vector<uint64_t> words(size_t(n_total * 2));
-        const bool body_ok = payload_bytes == 0 ||
-            pread_all_fd(fd, words.data(), size_t(payload_bytes), static_cast<int64_t>(sizeof(hdr)));
-        ::close(fd);
-        if (!body_ok || compute_payload_checksum(words.empty() ? nullptr : words.data(), size_t(payload_bytes)) != hdr.payload_checksum) {
-            if (!is_sibling) (void)unlink_spill_file(p);
-            continue;
+        for (auto& t : workers) t.join();
+    }
+
+    for (auto& out : outs) {
+        for (const std::string& up : out.unlinks) {
+            (void)unlink_spill_file(up);
         }
-        SessionRecord rec;
-        rec.leaf = Hash128{hdr.leaf_hi, hdr.leaf_lo};
-        rec.manifest_path = p;
-        rec.sib_lock_path = sib_lock_path;
-        rec.last_used_unix = hdr.last_used_unix;
-        rec.seq = ++next_session_seq_;
-        rec.model_fp = hdr.model_fp;
-        rec.kv_layout_tag = hdr.kv_layout_tag;
-        rec.is_foreign = is_sibling || (hdr.model_fp != model_fp_ || hdr.kv_layout_tag != kv_layout_tag_);
-        rec.blocks.reserve(hdr.n_blocks);
-        for (uint32_t i = 0; i < hdr.n_blocks; ++i) {
-            rec.blocks.push_back(Hash128{words[size_t(i) * 2], words[size_t(i) * 2 + 1]});
-        }
-        rec.states.reserve(hdr.n_states);
-        const size_t st_base = size_t(hdr.n_blocks) * 2;
-        for (uint32_t i = 0; i < hdr.n_states; ++i) {
-            rec.states.push_back(Hash128{words[st_base + size_t(i) * 2], words[st_base + size_t(i) * 2 + 1]});
-        }
-        dedup_hashes(rec.blocks);
-        dedup_hashes(rec.states);
-        auto it = sessions_.find(rec.leaf);
-        if (it != sessions_.end()) {
-            sub_session_refs_locked(it->second);
-            it->second = std::move(rec);
-            add_session_refs_locked(it->second);
-        } else {
-            add_session_refs_locked(rec);
-            sessions_.emplace(rec.leaf, std::move(rec));
+        for (SessionRecord& rec : out.recs) {
+            rec.seq = ++next_session_seq_;
+            auto it = sessions_.find(rec.leaf);
+            if (it != sessions_.end()) {
+                sub_session_refs_locked(it->second);
+                it->second = std::move(rec);
+                add_session_refs_locked(it->second);
+            } else {
+                add_session_refs_locked(rec);
+                sessions_.emplace(rec.leaf, std::move(rec));
+            }
         }
     }
 }
@@ -984,120 +1366,229 @@ void PrefixDiskSpill::scan_sessions_locked() {
 
 void PrefixDiskSpill::scan_existing() {
     std::error_code ec;
-    uint64_t bytes = 0;
 
-    // Scan KV chunks
-    for (const auto& ent : fs::directory_iterator(kv_dir_, ec)) {
-        if (!ent.is_regular_file()) continue;
-        const std::string p = ent.path().string();
-        if (is_temp_spill_file(ent.path())) {
-            (void)unlink_spill_file(p);
-            continue;
+    // 1. Collect & scan KV chunks (parallel header pread() when NEFON_SPILL_FAST_INIT=1).
+    {
+        std::vector<std::string> kv_paths;
+        for (const auto& ent : fs::directory_iterator(kv_dir_, ec)) {
+            if (!ent.is_regular_file()) continue;
+            const std::string p = ent.path().string();
+            if (is_temp_spill_file(ent.path())) {
+                (void)unlink_spill_file(p);
+                continue;
+            }
+            if (!has_suffix(ent.path().filename().string(), ".kv")) continue;
+            kv_paths.push_back(p);
         }
-        if (!has_suffix(ent.path().filename().string(), ".kv")) continue;
-        int fd = spill_open(p, O_RDONLY);
-        if (fd < 0) continue;
-        DiskKvHeader hdr{};
-        struct stat st{};
-        const bool hdr_ok = (::fstat(fd, &st) == 0) &&
-                            pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
-                            hdr.magic == KV_MAGIC &&
-                            hdr.version == FORMAT_VER;
-        if (!hdr_ok) {
-            ::close(fd);
-            // Never delete non-MegaSlot files; only unlink corrupt/truncated MegaSlot files.
-            continue;
+        const bool use_parallel = fast_init_ && scan_threads_ > 1 && kv_paths.size() >= 32;
+        if (use_parallel) std::sort(kv_paths.begin(), kv_paths.end());
+        const size_t n_workers = use_parallel
+            ? std::min(scan_threads_, std::max<size_t>(1, kv_paths.size() / 16))
+            : 1;
+
+        struct KvWorkerOut {
+            std::vector<std::pair<Hash128, KvDiskMeta>> ok;
+            std::vector<ForeignFile> foreign;
+            std::vector<std::string> unlinks;
+        };
+        std::vector<KvWorkerOut> outs(n_workers);
+        const uint32_t cur_tag = kv_layout_tag_;
+        const uint64_t cur_fp = model_fp_;
+        const size_t expect_kv_bytes = kv_payload_bytes_;
+
+        auto run_kv = [&](size_t w, size_t begin, size_t end) {
+            auto& out = outs[w];
+            for (size_t idx = begin; idx < end; ++idx) {
+                const std::string& p = kv_paths[idx];
+                int fd = spill_open(p, O_RDONLY);
+                if (fd < 0) continue;
+                DiskKvHeader hdr{};
+                struct stat st{};
+                const bool hdr_ok = (::fstat(fd, &st) == 0) &&
+                                    pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
+                                    hdr.magic == KV_MAGIC &&
+                                    (hdr.version == FORMAT_VER || hdr.version == FORMAT_VER_ZSTD);
+                if (!hdr_ok) {
+                    ::close(fd);
+                    // Never delete non-MegaSlot files; only unlink corrupt/truncated MegaSlot files.
+                    continue;
+                }
+                const bool is_zstd = (hdr.version == FORMAT_VER_ZSTD);
+                const uint64_t fsz = static_cast<uint64_t>(st.st_size);
+                const uint32_t file_layout = (hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK;
+                if (file_layout != cur_tag || hdr.model_fp != cur_fp) {
+                    const bool valid_foreign = !is_zstd
+                        ? (fsz == sizeof(hdr) + hdr.payload_bytes)
+                        : validate_comp_envelope_fd(fd, fsz, sizeof(hdr), hdr.payload_bytes);
+                    const int64_t f_mtime = static_cast<int64_t>(st.st_mtime);
+                    ::close(fd);
+                    if (!valid_foreign) continue;
+                    const Hash128 fh{hdr.hash_hi, hdr.hash_lo};
+                    out.foreign.push_back(ForeignFile{p, std::string{}, fh, false, fsz, f_mtime});
+                    continue;
+                }
+                const bool ok = (hdr.payload_bytes == expect_kv_bytes) &&
+                                (!is_zstd
+                                    ? (fsz == sizeof(hdr) + expect_kv_bytes)
+                                    : validate_comp_envelope_fd(fd, fsz, sizeof(hdr), expect_kv_bytes));
+                ::close(fd);
+                if (!ok) {
+                    out.unlinks.push_back(p);
+                    continue;
+                }
+                Hash128 h{hdr.hash_hi, hdr.hash_lo};
+                KvDiskMeta m{};
+                m.parent_hash = Hash128{hdr.parent_hi, hdr.parent_lo};
+                m.prefix_tokens = hdr.prefix_tokens;
+                std::memcpy(m.exact_mask, hdr.exact_mask, sizeof(m.exact_mask));
+                m.has_exact_mask = (hdr.flags & 1u) != 0;
+                m.file_bytes = fsz;
+                out.ok.emplace_back(h, m);
+            }
+        };
+
+        if (n_workers == 1) {
+            run_kv(0, 0, kv_paths.size());
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(n_workers);
+            const size_t total = kv_paths.size();
+            for (size_t w = 0; w < n_workers; ++w) {
+                workers.emplace_back(run_kv, w, (total * w) / n_workers, (total * (w + 1)) / n_workers);
+            }
+            for (auto& t : workers) t.join();
         }
-        const uint32_t file_layout = (hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK;
-        if (file_layout != kv_layout_tag_ || hdr.model_fp != model_fp_) {
-            const uint64_t fsz = static_cast<uint64_t>(st.st_size);
-            const int64_t f_mtime = static_cast<int64_t>(st.st_mtime);
-            ::close(fd);
-            const Hash128 fh{hdr.hash_hi, hdr.hash_lo};
-            const size_t idx = foreign_files_.size();
-            foreign_files_.push_back(ForeignFile{p, std::string{}, fh, false, fsz, f_mtime});
-            foreign_kv_idx_[fh] = idx;
-            foreign_bytes_ += fsz;
-            bytes += fsz;
-            continue;
+
+        for (auto& out : outs) {
+            for (const std::string& up : out.unlinks) (void)unlink_spill_file(up);
+            for (auto& ff : out.foreign) {
+                const size_t idx = foreign_files_.size();
+                const uint64_t fsz = ff.file_bytes;
+                const Hash128 fh = ff.hash;
+                foreign_files_.push_back(std::move(ff));
+                foreign_kv_idx_[fh] = idx;
+                foreign_bytes_ += fsz;
+            }
+            for (auto& kv : out.ok) {
+                kv.second.last_epoch = ++epoch_;
+                kv_index_[kv.first] = kv.second;
+                kv_gen_[kv.first] = next_gen_++;
+            }
         }
-        const bool ok = hdr.payload_bytes == kv_payload_bytes_ &&
-                        static_cast<uint64_t>(st.st_size) == sizeof(hdr) + kv_payload_bytes_;
-        ::close(fd);
-        if (!ok) {
-            (void)unlink_spill_file(p);
-            continue;
-        }
-        Hash128 h{hdr.hash_hi, hdr.hash_lo};
-        KvDiskMeta m{};
-        m.parent_hash = Hash128{hdr.parent_hi, hdr.parent_lo};
-        m.prefix_tokens = hdr.prefix_tokens;
-        std::memcpy(m.exact_mask, hdr.exact_mask, sizeof(m.exact_mask));
-        m.has_exact_mask = (hdr.flags & 1u) != 0;
-        m.last_epoch = ++epoch_;
-        m.file_bytes = static_cast<uint64_t>(st.st_size);
-        kv_index_[h] = m;
-        kv_gen_[h] = next_gen_++;
-        bytes += m.file_bytes;
     }
 
-    // Scan State files
-    for (const auto& ent : fs::directory_iterator(st_dir_, ec)) {
-        if (!ent.is_regular_file()) continue;
-        const std::string p = ent.path().string();
-        if (is_temp_spill_file(ent.path())) {
-            (void)unlink_spill_file(p);
-            continue;
+    // 2. Collect & scan State files (parallel header pread() when NEFON_SPILL_FAST_INIT=1).
+    {
+        std::vector<std::string> st_paths;
+        for (const auto& ent : fs::directory_iterator(st_dir_, ec)) {
+            if (!ent.is_regular_file()) continue;
+            const std::string p = ent.path().string();
+            if (is_temp_spill_file(ent.path())) {
+                (void)unlink_spill_file(p);
+                continue;
+            }
+            if (!has_suffix(ent.path().filename().string(), ".st")) continue;
+            st_paths.push_back(p);
         }
-        if (!has_suffix(ent.path().filename().string(), ".st")) continue;
-        int fd = spill_open(p, O_RDONLY);
-        if (fd < 0) continue;
-        DiskStateHeader hdr{};
-        struct stat st{};
-        const bool hdr_ok = (::fstat(fd, &st) == 0) &&
-                            pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
-                            hdr.magic == STATE_MAGIC &&
-                            hdr.version == FORMAT_VER;
-        if (!hdr_ok) {
-            ::close(fd);
-            continue;
+        const bool use_parallel = fast_init_ && scan_threads_ > 1 && st_paths.size() >= 32;
+        if (use_parallel) std::sort(st_paths.begin(), st_paths.end());
+        const size_t n_workers = use_parallel
+            ? std::min(scan_threads_, std::max<size_t>(1, st_paths.size() / 16))
+            : 1;
+
+        struct StWorkerOut {
+            std::vector<std::pair<Hash128, StateDiskMeta>> ok;
+            std::vector<ForeignFile> foreign;
+            std::vector<std::string> unlinks;
+        };
+        std::vector<StWorkerOut> outs(n_workers);
+        const uint32_t cur_tag = kv_layout_tag_;
+        const uint64_t cur_fp = model_fp_;
+        const size_t expect_st_bytes = state_payload_bytes_;
+
+        auto run_st = [&](size_t w, size_t begin, size_t end) {
+            auto& out = outs[w];
+            for (size_t idx = begin; idx < end; ++idx) {
+                const std::string& p = st_paths[idx];
+                int fd = spill_open(p, O_RDONLY);
+                if (fd < 0) continue;
+                DiskStateHeader hdr{};
+                struct stat st{};
+                const bool hdr_ok = (::fstat(fd, &st) == 0) &&
+                                    pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
+                                    hdr.magic == STATE_MAGIC &&
+                                    (hdr.version == FORMAT_VER || hdr.version == FORMAT_VER_ZSTD);
+                if (!hdr_ok) {
+                    ::close(fd);
+                    continue;
+                }
+                const bool is_zstd = (hdr.version == FORMAT_VER_ZSTD);
+                const uint64_t fsz = static_cast<uint64_t>(st.st_size);
+                const uint32_t file_layout = (hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK;
+                if (file_layout != cur_tag || hdr.model_fp != cur_fp) {
+                    const bool valid_foreign = !is_zstd
+                        ? (fsz == sizeof(hdr) + hdr.payload_bytes)
+                        : validate_comp_envelope_fd(fd, fsz, sizeof(hdr), hdr.payload_bytes);
+                    const int64_t f_mtime = static_cast<int64_t>(st.st_mtime);
+                    ::close(fd);
+                    if (!valid_foreign) continue;
+                    const Hash128 fh{hdr.hash_hi, hdr.hash_lo};
+                    out.foreign.push_back(ForeignFile{p, std::string{}, fh, true, fsz, f_mtime});
+                    continue;
+                }
+                const bool ok = (hdr.payload_bytes == expect_st_bytes) &&
+                                (!is_zstd
+                                    ? (fsz == sizeof(hdr) + expect_st_bytes)
+                                    : validate_comp_envelope_fd(fd, fsz, sizeof(hdr), expect_st_bytes));
+                ::close(fd);
+                if (!ok) {
+                    out.unlinks.push_back(p);
+                    continue;
+                }
+                Hash128 h{hdr.hash_hi, hdr.hash_lo};
+                StateDiskMeta m{};
+                m.parent_hash = Hash128{hdr.parent_hi, hdr.parent_lo};
+                m.prefix_tokens = hdr.prefix_tokens;
+                m.comp_start = hdr.comp_start;
+                m.comp_end = hdr.comp_end;
+                m.n_tiles = std::clamp(hdr.n_tiles, 0, MAX_HDR_TILES);
+                std::memcpy(m.tiles, hdr.tiles, static_cast<size_t>(m.n_tiles) * sizeof(int));
+                m.ple_last_ids[0] = hdr.ple_last_ids[0];
+                m.ple_last_ids[1] = hdr.ple_last_ids[1];
+                m.kv_has_exact_mask = (hdr.flags & 1u) != 0;
+                m.file_bytes = fsz;
+                out.ok.emplace_back(h, m);
+            }
+        };
+
+        if (n_workers == 1) {
+            run_st(0, 0, st_paths.size());
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(n_workers);
+            const size_t total = st_paths.size();
+            for (size_t w = 0; w < n_workers; ++w) {
+                workers.emplace_back(run_st, w, (total * w) / n_workers, (total * (w + 1)) / n_workers);
+            }
+            for (auto& t : workers) t.join();
         }
-        const uint32_t file_layout = (hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK;
-        if (file_layout != kv_layout_tag_ || hdr.model_fp != model_fp_) {
-            const uint64_t fsz = static_cast<uint64_t>(st.st_size);
-            const int64_t f_mtime = static_cast<int64_t>(st.st_mtime);
-            ::close(fd);
-            const Hash128 fh{hdr.hash_hi, hdr.hash_lo};
-            const size_t idx = foreign_files_.size();
-            foreign_files_.push_back(ForeignFile{p, std::string{}, fh, true, fsz, f_mtime});
-            foreign_st_idx_[fh] = idx;
-            foreign_bytes_ += fsz;
-            bytes += fsz;
-            continue;
+
+        for (auto& out : outs) {
+            for (const std::string& up : out.unlinks) (void)unlink_spill_file(up);
+            for (auto& ff : out.foreign) {
+                const size_t idx = foreign_files_.size();
+                const uint64_t fsz = ff.file_bytes;
+                const Hash128 fh = ff.hash;
+                foreign_files_.push_back(std::move(ff));
+                foreign_st_idx_[fh] = idx;
+                foreign_bytes_ += fsz;
+            }
+            for (auto& kv : out.ok) {
+                kv.second.last_epoch = ++epoch_;
+                st_index_[kv.first] = kv.second;
+                st_gen_[kv.first] = next_gen_++;
+            }
         }
-        const bool ok = hdr.payload_bytes == state_payload_bytes_ &&
-                        static_cast<uint64_t>(st.st_size) == sizeof(hdr) + state_payload_bytes_;
-        ::close(fd);
-        if (!ok) {
-            (void)unlink_spill_file(p);
-            continue;
-        }
-        Hash128 h{hdr.hash_hi, hdr.hash_lo};
-        StateDiskMeta m{};
-        m.parent_hash = Hash128{hdr.parent_hi, hdr.parent_lo};
-        m.prefix_tokens = hdr.prefix_tokens;
-        m.comp_start = hdr.comp_start;
-        m.comp_end = hdr.comp_end;
-        m.n_tiles = std::clamp(hdr.n_tiles, 0, MAX_HDR_TILES);
-        std::memcpy(m.tiles, hdr.tiles, static_cast<size_t>(m.n_tiles) * sizeof(int));
-        m.ple_last_ids[0] = hdr.ple_last_ids[0];
-        m.ple_last_ids[1] = hdr.ple_last_ids[1];
-        m.kv_has_exact_mask = (hdr.flags & 1u) != 0;
-        m.last_epoch = ++epoch_;
-        m.file_bytes = static_cast<uint64_t>(st.st_size);
-        st_index_[h] = m;
-        st_gen_[h] = next_gen_++;
-        bytes += m.file_bytes;
     }
 
     // Prune stale pre-restart GDN checkpoints (.f16 only).
@@ -1108,7 +1599,7 @@ void PrefixDiskSpill::scan_existing() {
         }
     }
 
-    if (scan_siblings_) {
+    if (scan_siblings_ && !skip_sibling_scan_ && !async_sibling_scan_) {
         scan_sibling_fp_dirs();
     }
     scan_sessions_locked();
@@ -1150,47 +1641,549 @@ void PrefixDiskSpill::scan_sibling_fp_dirs() {
                 const fs::path sd = sib / sub;
                 std::error_code sec;
                 if (!fs::exists(sd, sec) || sec || !fs::is_directory(sd, sec)) continue;
+                std::vector<std::string> paths;
                 for (const auto& fe : fs::directory_iterator(sd, sec)) {
                     if (sec || !fe.is_regular_file(sec)) continue;
                     if (is_temp_spill_file(fe.path())) continue;
                     const std::string fname = fe.path().filename().string();
                     if (!has_suffix(fname, expected_ext)) continue;
-                    const std::string p = fe.path().string();
+                    paths.push_back(fe.path().string());
+                }
+                const bool use_parallel = fast_init_ && scan_threads_ > 1 && paths.size() >= 32;
+                if (use_parallel) std::sort(paths.begin(), paths.end());
+                const size_t n_workers = use_parallel
+                    ? std::min(scan_threads_, std::max<size_t>(1, paths.size() / 16))
+                    : 1;
+                std::vector<std::vector<ForeignFile>> outs(n_workers);
+                auto run_sib = [&](size_t w, size_t begin, size_t end) {
+                    auto& out = outs[w];
+                    for (size_t idx = begin; idx < end; ++idx) {
+                        const std::string& p = paths[idx];
+                        int fd = spill_open(p, O_RDONLY);
+                        if (fd < 0) continue;
+                        struct stat st{};
+                        bool valid_hdr = false;
+                        Hash128 fh{};
+                        if (::fstat(fd, &st) == 0 && st.st_size > 0) {
+                            const uint64_t fsz = static_cast<uint64_t>(st.st_size);
+                            if (is_st) {
+                                DiskStateHeader hdr{};
+                                const bool base_ok = pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
+                                                     hdr.magic == STATE_MAGIC &&
+                                                     (hdr.version == FORMAT_VER || hdr.version == FORMAT_VER_ZSTD);
+                                if (base_ok) {
+                                    valid_hdr = (hdr.version == FORMAT_VER)
+                                        ? (fsz == sizeof(hdr) + hdr.payload_bytes)
+                                        : validate_comp_envelope_fd(fd, fsz, sizeof(hdr), hdr.payload_bytes);
+                                    fh = Hash128{hdr.hash_hi, hdr.hash_lo};
+                                }
+                            } else {
+                                DiskKvHeader hdr{};
+                                const bool base_ok = pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
+                                                     hdr.magic == KV_MAGIC &&
+                                                     (hdr.version == FORMAT_VER || hdr.version == FORMAT_VER_ZSTD);
+                                if (base_ok) {
+                                    valid_hdr = (hdr.version == FORMAT_VER)
+                                        ? (fsz == sizeof(hdr) + hdr.payload_bytes)
+                                        : validate_comp_envelope_fd(fd, fsz, sizeof(hdr), hdr.payload_bytes);
+                                    fh = Hash128{hdr.hash_hi, hdr.hash_lo};
+                                }
+                            }
+                        }
+                        ::close(fd);
+                        if (!valid_hdr) continue;
+                        out.push_back(ForeignFile{p, sib_lock, fh, is_st,
+                                                  static_cast<uint64_t>(st.st_size),
+                                                  static_cast<int64_t>(st.st_mtime)});
+                    }
+                };
+                if (n_workers == 1) {
+                    run_sib(0, 0, paths.size());
+                } else {
+                    std::vector<std::thread> workers;
+                    workers.reserve(n_workers);
+                    const size_t total = paths.size();
+                    for (size_t w = 0; w < n_workers; ++w) {
+                        workers.emplace_back(run_sib, w, (total * w) / n_workers, (total * (w + 1)) / n_workers);
+                    }
+                    for (auto& t : workers) t.join();
+                }
+                for (auto& out : outs) {
+                    for (auto& ff : out) {
+                        const size_t idx = foreign_files_.size();
+                        const uint64_t fsz = ff.file_bytes;
+                        const Hash128 fh = ff.hash;
+                        foreign_files_.push_back(std::move(ff));
+                        if (is_st) foreign_st_idx_[fh] = idx;
+                        else       foreign_kv_idx_[fh] = idx;
+                        foreign_bytes_ += fsz;
+                    }
+                }
+            }
+            scan_sessions_from_dir_locked((sib / "sessions").string(), sib_lock);
+        }
+    }
+}
+
+void PrefixDiskSpill::scan_sibling_fp_dirs_async_worker() {
+    std::error_code ec;
+    const fs::path cur_dir = fs::path(dir_);
+    const fs::path parent = cur_dir.parent_path();
+    if (parent.empty() || !fs::exists(parent, ec) || ec) return;
+    const fs::path cur_canon = fs::weakly_canonical(cur_dir, ec);
+    if (ec) return;
+
+    std::vector<ForeignFile> discovered_files;
+    std::vector<SessionRecord> discovered_sessions;
+
+    for (const auto& ent : fs::directory_iterator(parent, ec)) {
+        if (bg_stop_.load(std::memory_order_acquire)) return;
+        if (ec || !ent.is_directory(ec)) continue;
+        std::error_code cec;
+        const fs::path sib = ent.path();
+        if (!is_16_hex_dirname(sib.filename().string())) continue;
+        if (fs::weakly_canonical(sib, cec) == cur_canon || cec) continue;
+
+        const std::string sib_lock = (sib / ".lock").string();
+        SiblingLockGuard guard;
+        if (!guard.try_lock_if_exists(sib_lock)) continue;
+
+        for (const char* sub : {"kv", "st"}) {
+            if (bg_stop_.load(std::memory_order_acquire)) return;
+            const bool is_st = (std::strcmp(sub, "st") == 0);
+            const char* expected_ext = is_st ? ".st" : ".kv";
+            const fs::path sd = sib / sub;
+            std::error_code sec;
+            if (!fs::exists(sd, sec) || sec || !fs::is_directory(sd, sec)) continue;
+            std::vector<std::string> paths;
+            for (const auto& fe : fs::directory_iterator(sd, sec)) {
+                if (sec || !fe.is_regular_file(sec)) continue;
+                if (is_temp_spill_file(fe.path())) continue;
+                if (!has_suffix(fe.path().filename().string(), expected_ext)) continue;
+                paths.push_back(fe.path().string());
+            }
+            const bool use_parallel = fast_init_ && scan_threads_ > 1 && paths.size() >= 32;
+            if (use_parallel) std::sort(paths.begin(), paths.end());
+            const size_t n_workers = use_parallel
+                ? std::min(scan_threads_, std::max<size_t>(1, paths.size() / 16))
+                : 1;
+            std::vector<std::vector<ForeignFile>> outs(n_workers);
+            auto run_sib = [&](size_t w, size_t begin, size_t end) {
+                auto& out = outs[w];
+                for (size_t idx = begin; idx < end; ++idx) {
+                    if (bg_stop_.load(std::memory_order_acquire)) return;
+                    const std::string& p = paths[idx];
                     int fd = spill_open(p, O_RDONLY);
                     if (fd < 0) continue;
                     struct stat st{};
                     bool valid_hdr = false;
                     Hash128 fh{};
                     if (::fstat(fd, &st) == 0 && st.st_size > 0) {
+                        const uint64_t fsz = static_cast<uint64_t>(st.st_size);
                         if (is_st) {
                             DiskStateHeader hdr{};
-                            valid_hdr = pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
-                                        hdr.magic == STATE_MAGIC &&
-                                        hdr.version == FORMAT_VER &&
-                                        static_cast<uint64_t>(st.st_size) == sizeof(hdr) + hdr.payload_bytes;
-                            fh = Hash128{hdr.hash_hi, hdr.hash_lo};
+                            const bool base_ok = pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
+                                                 hdr.magic == STATE_MAGIC &&
+                                                 (hdr.version == FORMAT_VER || hdr.version == FORMAT_VER_ZSTD);
+                            if (base_ok) {
+                                valid_hdr = (hdr.version == FORMAT_VER)
+                                    ? (fsz == sizeof(hdr) + hdr.payload_bytes)
+                                    : validate_comp_envelope_fd(fd, fsz, sizeof(hdr), hdr.payload_bytes);
+                                fh = Hash128{hdr.hash_hi, hdr.hash_lo};
+                            }
                         } else {
                             DiskKvHeader hdr{};
-                            valid_hdr = pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
-                                        hdr.magic == KV_MAGIC &&
-                                        hdr.version == FORMAT_VER &&
-                                        static_cast<uint64_t>(st.st_size) == sizeof(hdr) + hdr.payload_bytes;
-                            fh = Hash128{hdr.hash_hi, hdr.hash_lo};
+                            const bool base_ok = pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
+                                                 hdr.magic == KV_MAGIC &&
+                                                 (hdr.version == FORMAT_VER || hdr.version == FORMAT_VER_ZSTD);
+                            if (base_ok) {
+                                valid_hdr = (hdr.version == FORMAT_VER)
+                                    ? (fsz == sizeof(hdr) + hdr.payload_bytes)
+                                    : validate_comp_envelope_fd(fd, fsz, sizeof(hdr), hdr.payload_bytes);
+                                fh = Hash128{hdr.hash_hi, hdr.hash_lo};
+                            }
                         }
                     }
                     ::close(fd);
                     if (!valid_hdr) continue;
-                    const uint64_t fsz = static_cast<uint64_t>(st.st_size);
-                    const size_t idx = foreign_files_.size();
-                    foreign_files_.push_back(ForeignFile{p, sib_lock, fh, is_st, fsz, static_cast<int64_t>(st.st_mtime)});
-                    if (is_st) foreign_st_idx_[fh] = idx;
-                    else       foreign_kv_idx_[fh] = idx;
-                    foreign_bytes_ += fsz;
+                    out.push_back(ForeignFile{p, sib_lock, fh, is_st,
+                                              static_cast<uint64_t>(st.st_size),
+                                              static_cast<int64_t>(st.st_mtime)});
                 }
+            };
+            if (n_workers == 1) {
+                run_sib(0, 0, paths.size());
+            } else {
+                std::vector<std::thread> workers;
+                workers.reserve(n_workers);
+                const size_t total = paths.size();
+                for (size_t w = 0; w < n_workers; ++w) {
+                    workers.emplace_back(run_sib, w, (total * w) / n_workers, (total * (w + 1)) / n_workers);
+                }
+                for (auto& t : workers) t.join();
             }
-            scan_sessions_from_dir_locked((sib / "sessions").string(), sib_lock);
+            for (auto& out : outs) {
+                for (auto& ff : out) discovered_files.push_back(std::move(ff));
+            }
+        }
+
+        // Parse sibling session manifests completely outside mtx_.
+        const fs::path sess_dir = sib / "sessions";
+        std::error_code sec;
+        if (fs::exists(sess_dir, sec) && !sec && fs::is_directory(sess_dir, sec)) {
+            std::vector<std::string> sess_paths;
+            for (const auto& fe : fs::directory_iterator(sess_dir, sec)) {
+                if (sec || !fe.is_regular_file(sec)) continue;
+                if (is_temp_spill_file(fe.path())) continue;
+                if (!has_suffix(fe.path().filename().string(), ".sess")) continue;
+                sess_paths.push_back(fe.path().string());
+            }
+            std::sort(sess_paths.begin(), sess_paths.end());
+            for (const std::string& p : sess_paths) {
+                if (bg_stop_.load(std::memory_order_acquire)) return;
+                int fd = spill_open(p, O_RDONLY);
+                if (fd < 0) continue;
+                DiskSessionHeader hdr{};
+                struct stat st{};
+                const bool hdr_read = (::fstat(fd, &st) == 0) && pread_all_fd(fd, &hdr, sizeof(hdr), 0);
+                if (!hdr_read || hdr.magic != SESSION_MAGIC || hdr.version != SESSION_VER) {
+                    ::close(fd);
+                    continue;
+                }
+                const uint64_t n_total = uint64_t(hdr.n_blocks) + uint64_t(hdr.n_states);
+                const uint64_t payload_bytes = n_total * sizeof(Hash128);
+                if (static_cast<uint64_t>(st.st_size) != sizeof(hdr) + payload_bytes || n_total > (1ULL << 20)) {
+                    ::close(fd);
+                    continue;
+                }
+                std::vector<uint64_t> words(size_t(n_total * 2));
+                const bool body_ok = payload_bytes == 0 ||
+                    pread_all_fd(fd, words.data(), size_t(payload_bytes), static_cast<int64_t>(sizeof(hdr)));
+                ::close(fd);
+                if (!body_ok ||
+                    compute_payload_checksum(words.empty() ? nullptr : words.data(), size_t(payload_bytes)) != hdr.payload_checksum) {
+                    continue;
+                }
+                SessionRecord rec;
+                rec.leaf = Hash128{hdr.leaf_hi, hdr.leaf_lo};
+                rec.manifest_path = p;
+                rec.sib_lock_path = sib_lock;
+                rec.last_used_unix = hdr.last_used_unix;
+                rec.model_fp = hdr.model_fp;
+                rec.kv_layout_tag = hdr.kv_layout_tag;
+                rec.is_foreign = true;
+                rec.blocks.reserve(hdr.n_blocks);
+                for (uint32_t i = 0; i < hdr.n_blocks; ++i) {
+                    rec.blocks.push_back(Hash128{words[size_t(i) * 2], words[size_t(i) * 2 + 1]});
+                }
+                rec.states.reserve(hdr.n_states);
+                const size_t st_base = size_t(hdr.n_blocks) * 2;
+                for (uint32_t i = 0; i < hdr.n_states; ++i) {
+                    rec.states.push_back(Hash128{words[st_base + size_t(i) * 2], words[st_base + size_t(i) * 2 + 1]});
+                }
+                dedup_hashes(rec.blocks);
+                dedup_hashes(rec.states);
+                discovered_sessions.push_back(std::move(rec));
+            }
         }
     }
+
+    if (bg_stop_.load(std::memory_order_acquire)) return;
+
+    std::vector<UnlinkItem> manifests;
+    std::vector<UnlinkItem> files;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (stop_ || bg_stop_.load(std::memory_order_acquire)) return;
+        std::unordered_set<std::string> existing_paths;
+        existing_paths.reserve(foreign_files_.size() + discovered_files.size());
+        for (const auto& ef : foreign_files_) existing_paths.insert(ef.path);
+
+        for (auto& ff : discovered_files) {
+            if (existing_paths.find(ff.path) != existing_paths.end()) continue;
+            const size_t idx = foreign_files_.size();
+            const uint64_t fsz = ff.file_bytes;
+            const Hash128 fh = ff.hash;
+            const bool is_st = ff.is_state;
+            existing_paths.insert(ff.path);
+            foreign_files_.push_back(std::move(ff));
+            if (is_st) foreign_st_idx_[fh] = idx;
+            else       foreign_kv_idx_[fh] = idx;
+            foreign_bytes_ += fsz;
+            total_bytes_.fetch_add(fsz, std::memory_order_relaxed);
+        }
+        for (auto& rec : discovered_sessions) {
+            if (sessions_.find(rec.leaf) != sessions_.end()) continue;
+            rec.seq = ++next_session_seq_;
+            add_session_refs_locked(rec);
+            sessions_.emplace(rec.leaf, std::move(rec));
+        }
+        collect_trim_locked(static_cast<uint64_t>(max_bytes_), /*use_headroom=*/true, manifests, files);
+    }
+    if (!manifests.empty() || !files.empty()) {
+        execute_unlinks(manifests, files);
+    }
+}
+
+PrefixDiskSpill::StaleFpPruneResult PrefixDiskSpill::prune_stale_sibling_fps(
+    uint64_t keep_max_bytes,
+    int64_t max_age_hours,
+    int64_t now_unix_override)
+{
+    return prune_stale_sibling_fps_impl(keep_max_bytes, max_age_hours, now_unix_override,
+                                        /*require_enabled=*/true);
+}
+
+PrefixDiskSpill::StaleFpPruneResult PrefixDiskSpill::prune_stale_sibling_fps_impl(
+    uint64_t keep_max_bytes,
+    int64_t max_age_hours,
+    int64_t now_unix_override,
+    bool require_enabled)
+{
+    StaleFpPruneResult res{};
+    if (require_enabled) {
+        if (!enabled()) return res;
+        wait_background_tasks();
+    }
+    if (dir_.empty()) return res;
+
+    const int64_t eff_age_hours = (max_age_hours >= 0)
+        ? max_age_hours
+        : parse_env_i64_clamped("NEFON_SPILL_STALE_MAX_AGE_HOURS", DEFAULT_STALE_MAX_AGE_HOURS, 0, 87600);
+    const int64_t now_unix = (now_unix_override > 0) ? now_unix_override : now_unix_sec();
+    const int64_t max_age_sec = eff_age_hours * 3600LL;
+
+    std::error_code ec;
+    const fs::path cur_dir = fs::path(dir_);
+    const fs::path parent = cur_dir.parent_path();
+    if (parent.empty() || !fs::exists(parent, ec) || ec) return res;
+    const fs::path cur_canon = fs::weakly_canonical(cur_dir, ec);
+    if (ec) return res;
+
+    struct SibStat {
+        fs::path path;
+        std::string canon_prefix;
+        uint64_t bytes = 0;
+        int64_t newest_mtime_sec = 0;
+        bool pruned = false;
+    };
+
+    auto stat_mtime_sec = [](const std::string& p, int64_t fallback) noexcept -> int64_t {
+        struct stat st{};
+        if (::stat(p.c_str(), &st) == 0) {
+            return static_cast<int64_t>(st.st_mtime);
+        }
+        return fallback;
+    };
+
+    auto is_spill_file_name = [](const std::string& fname, const char* sub) noexcept -> bool {
+        if (fname.find(".tmp") != std::string::npos) return true;
+        if (std::strcmp(sub, "kv") == 0) return has_suffix(fname, ".kv");
+        if (std::strcmp(sub, "st") == 0) return has_suffix(fname, ".st");
+        if (std::strcmp(sub, "gdn") == 0) return has_suffix(fname, ".f16");
+        if (std::strcmp(sub, "sessions") == 0) return has_suffix(fname, ".sess");
+        return false;
+    };
+
+    std::vector<SibStat> cands;
+    uint64_t total_sib_bytes = 0;
+    for (const auto& ent : fs::directory_iterator(parent, ec)) {
+        if (ec) break;
+        std::error_code cec;
+        if (ent.is_symlink(cec) || cec) continue;
+        if (!ent.is_directory(cec) || cec) continue;
+        const fs::path sib = ent.path();
+        if (!is_16_hex_dirname(sib.filename().string())) continue;
+        const fs::path sib_canon = fs::weakly_canonical(sib, cec);
+        if (cec || sib_canon == cur_canon) continue;
+
+        ++res.dirs_scanned;
+        SibStat info{};
+        info.path = sib;
+        info.canon_prefix = sib_canon.string();
+        if (!info.canon_prefix.empty() && info.canon_prefix.back() != '/' && info.canon_prefix.back() != '\\') {
+            info.canon_prefix.push_back(fs::path::preferred_separator);
+        }
+        info.newest_mtime_sec = stat_mtime_sec(sib.string(), 0);
+
+        for (const char* sub : {"kv", "st", "gdn", "sessions"}) {
+            const fs::path sd = sib / sub;
+            std::error_code sec;
+            if (!fs::exists(sd, sec) || sec || !fs::is_directory(sd, sec)) continue;
+            info.newest_mtime_sec = std::max(info.newest_mtime_sec, stat_mtime_sec(sd.string(), 0));
+            for (const auto& fe : fs::directory_iterator(sd, sec)) {
+                if (sec) break;
+                std::error_code fec;
+                if (fe.is_symlink(fec) || fec || !fe.is_regular_file(fec) || fec) continue;
+                const std::string fname = fe.path().filename().string();
+                if (!is_spill_file_name(fname, sub)) continue;
+                struct stat st{};
+                if (::stat(fe.path().string().c_str(), &st) == 0) {
+                    info.bytes += static_cast<uint64_t>(st.st_size);
+                    info.newest_mtime_sec = std::max(info.newest_mtime_sec, static_cast<int64_t>(st.st_mtime));
+                }
+            }
+        }
+        const fs::path sjson = sib / "settings.json";
+        std::error_code sjec;
+        if (fs::exists(sjson, sjec) && !sjec && fs::is_regular_file(sjson, sjec)) {
+            struct stat st{};
+            if (::stat(sjson.string().c_str(), &st) == 0) {
+                info.bytes += static_cast<uint64_t>(st.st_size);
+                info.newest_mtime_sec = std::max(info.newest_mtime_sec, static_cast<int64_t>(st.st_mtime));
+            }
+        }
+        total_sib_bytes += info.bytes;
+        cands.push_back(std::move(info));
+    }
+
+    if (cands.empty()) return res;
+
+    // Sort oldest-first for deterministic age + keep_max_bytes pruning.
+    std::sort(cands.begin(), cands.end(), [](const SibStat& a, const SibStat& b) {
+        if (a.newest_mtime_sec != b.newest_mtime_sec) return a.newest_mtime_sec < b.newest_mtime_sec;
+        return a.path.string() < b.path.string();
+    });
+
+    uint64_t active_bytes = 0;
+    if (keep_max_bytes > 0) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (const auto& kv : kv_index_) active_bytes += kv.second.file_bytes;
+        for (const auto& st : st_index_) active_bytes += st.second.file_bytes;
+        for (const auto& gf : gdn_files_) active_bytes += gf.second;
+    }
+
+    auto prune_one = [&](SibStat& info) -> bool {
+        const std::string sib_lock = (info.path / ".lock").string();
+        SiblingLockGuard guard;
+        if (!guard.try_lock_if_exists(sib_lock)) {
+            return false; // active sibling held by another process; never touch!
+        }
+
+        // Remove known spill files only (never blindly delete unrelated user files).
+        uint64_t freed = 0;
+        for (const char* sub : {"sessions", "kv", "st", "gdn"}) {
+            const fs::path sd = info.path / sub;
+            std::error_code sec;
+            if (!fs::exists(sd, sec) || sec || !fs::is_directory(sd, sec)) continue;
+            std::vector<std::pair<std::string, uint64_t>> to_rm;
+            for (const auto& fe : fs::directory_iterator(sd, sec)) {
+                if (sec) break;
+                std::error_code fec;
+                if (fe.is_symlink(fec) || fec || !fe.is_regular_file(fec) || fec) continue;
+                const std::string fname = fe.path().filename().string();
+                if (!is_spill_file_name(fname, sub)) continue;
+                uint64_t fsz = 0;
+                struct stat st{};
+                if (::stat(fe.path().string().c_str(), &st) == 0) fsz = static_cast<uint64_t>(st.st_size);
+                to_rm.emplace_back(fe.path().string(), fsz);
+            }
+            for (const auto& item : to_rm) {
+                if (::unlink(item.first.c_str()) == 0) {
+                    freed += item.second;
+                }
+            }
+            std::error_code rmec;
+            (void)fs::remove(sd, rmec); // removes only if empty
+        }
+        const fs::path sjson = info.path / "settings.json";
+        std::error_code sjec;
+        if (fs::exists(sjson, sjec) && !sjec && fs::is_regular_file(sjson, sjec)) {
+            uint64_t fsz = 0;
+            struct stat st{};
+            if (::stat(sjson.string().c_str(), &st) == 0) fsz = static_cast<uint64_t>(st.st_size);
+            if (::unlink(sjson.string().c_str()) == 0) freed += fsz;
+        }
+        bool dir_removed = false;
+#if !defined(_WIN32)
+        // Check if only .lock remains; unlink it while still holding flock before removing sib dir.
+        bool only_lock = true;
+        std::error_code dec;
+        for (const auto& fe : fs::directory_iterator(info.path, dec)) {
+            if (dec) { only_lock = false; break; }
+            if (fe.path().filename().string() != ".lock") {
+                only_lock = false;
+                break;
+            }
+        }
+        if (only_lock) {
+            (void)::unlink(sib_lock.c_str());
+            std::error_code rmec;
+            dir_removed = fs::remove(info.path, rmec) && !rmec;
+        }
+#endif
+        if (freed == 0 && !dir_removed) {
+            return false; // nothing reclaimed (e.g. already-cleaned dir holding unrelated user files)
+        }
+
+        // Drop pruned sibling's cached references from internal indexes (outside SiblingLockGuard? No, same order: lock -> mtx_).
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            const std::string raw_prefix = info.path.string() + fs::path::preferred_separator;
+            auto matches_sib = [&](const std::string& p) {
+                if (p.compare(0, raw_prefix.size(), raw_prefix) == 0) return true;
+                if (!info.canon_prefix.empty() && p.compare(0, info.canon_prefix.size(), info.canon_prefix) == 0) {
+                    return true;
+                }
+                return false;
+            };
+            for (auto it = sessions_.begin(); it != sessions_.end(); ) {
+                if (it->second.is_foreign && matches_sib(it->second.manifest_path)) {
+                    sub_session_refs_locked(it->second);
+                    it = sessions_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            std::vector<ForeignFile> kept;
+            kept.reserve(foreign_files_.size());
+            foreign_kv_idx_.clear();
+            foreign_st_idx_.clear();
+            foreign_bytes_ = 0;
+            for (auto& ff : foreign_files_) {
+                if (matches_sib(ff.path)) continue;
+                const size_t ni = kept.size();
+                if (ff.is_state) foreign_st_idx_[ff.hash] = ni;
+                else             foreign_kv_idx_[ff.hash] = ni;
+                foreign_bytes_ += ff.file_bytes;
+                kept.push_back(std::move(ff));
+            }
+            foreign_files_.swap(kept);
+            uint64_t act = 0;
+            for (const auto& kv : kv_index_) act += kv.second.file_bytes;
+            for (const auto& st : st_index_) act += st.second.file_bytes;
+            for (const auto& gf : gdn_files_) act += gf.second;
+            total_bytes_.store(act + foreign_bytes_, std::memory_order_relaxed);
+        }
+
+        info.pruned = true;
+        ++res.dirs_pruned;
+        res.bytes_reclaimed += freed;
+        return true;
+    };
+
+    // Pass 1: prune all unlocked sibling dirs strictly older than max_age_hours.
+    uint64_t remaining_sib_bytes = total_sib_bytes;
+    for (auto& info : cands) {
+        const bool is_stale = (info.newest_mtime_sec + max_age_sec) < now_unix;
+        if (!is_stale) continue;
+        if (prune_one(info)) {
+            remaining_sib_bytes = (remaining_sib_bytes > info.bytes) ? (remaining_sib_bytes - info.bytes) : 0;
+        }
+    }
+
+    // Pass 2: if keep_max_bytes > 0 and remaining bytes still exceed cap, prune oldest unlocked siblings.
+    if (keep_max_bytes > 0) {
+        for (auto& info : cands) {
+            if (info.pruned) continue;
+            if (active_bytes + remaining_sib_bytes <= keep_max_bytes) break;
+            if (prune_one(info)) {
+                remaining_sib_bytes = (remaining_sib_bytes > info.bytes) ? (remaining_sib_bytes - info.bytes) : 0;
+            }
+        }
+    }
+
+    return res;
 }
 
 void PrefixDiskSpill::remove_foreign_file_locked(const std::string& path) {
@@ -1386,8 +2379,19 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
         hdr.payload_checksum = compute_payload_checksum(data, dsz);
         hdr.model_fp = model_fp_;
 
+        std::vector<uint8_t> comp_blob;
+        const bool use_comp = zstd_enabled_ &&
+                              compress_payload(data, dsz, comp_blob, zstd_level_,
+                                               /*allow_zstd=*/true, /*force_envelope=*/false);
+        const void* write_ptr = use_comp ? static_cast<const void*>(comp_blob.data())
+                                         : static_cast<const void*>(data);
+        const size_t write_sz = use_comp ? comp_blob.size() : dsz;
+        if (use_comp) {
+            hdr.version = FORMAT_VER_ZSTD;
+        }
+
         const std::string path = kv_path(pw.hash);
-        const WriteFileResult wres = atomic_write_file(path, &hdr, sizeof(hdr), data, dsz);
+        const WriteFileResult wres = atomic_write_file(path, &hdr, sizeof(hdr), write_ptr, write_sz);
         if (!wres.committed) {
             write_errors_.fetch_add(1, std::memory_order_relaxed);
             last_write_failed_.store(true, std::memory_order_relaxed);
@@ -1406,7 +2410,7 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
             if (!wres.dir_synced) last_error_ = wres.error;
             remove_foreign_file_locked(path);
             auto it = kv_index_.find(pw.hash);
-            uint64_t new_sz = sizeof(hdr) + dsz;
+            uint64_t new_sz = sizeof(hdr) + write_sz;
             if (it == kv_index_.end()) {
                 total_bytes_.fetch_add(new_sz, std::memory_order_relaxed);
             } else {
@@ -1447,8 +2451,19 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
         hdr.model_fp = model_fp_;
         std::memcpy(hdr.tiles, pw.st_meta.tiles, static_cast<size_t>(hdr.n_tiles) * sizeof(int));
 
+        std::vector<uint8_t> comp_blob;
+        const bool use_comp = zstd_enabled_ &&
+                              compress_payload(data, dsz, comp_blob, zstd_level_,
+                                               /*allow_zstd=*/true, /*force_envelope=*/false);
+        const void* write_ptr = use_comp ? static_cast<const void*>(comp_blob.data())
+                                         : static_cast<const void*>(data);
+        const size_t write_sz = use_comp ? comp_blob.size() : dsz;
+        if (use_comp) {
+            hdr.version = FORMAT_VER_ZSTD;
+        }
+
         const std::string path = state_path(pw.hash);
-        const WriteFileResult wres = atomic_write_file(path, &hdr, sizeof(hdr), data, dsz);
+        const WriteFileResult wres = atomic_write_file(path, &hdr, sizeof(hdr), write_ptr, write_sz);
         if (!wres.committed) {
             write_errors_.fetch_add(1, std::memory_order_relaxed);
             last_write_failed_.store(true, std::memory_order_relaxed);
@@ -1467,7 +2482,7 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
             if (!wres.dir_synced) last_error_ = wres.error;
             remove_foreign_file_locked(path);
             auto it = st_index_.find(pw.hash);
-            uint64_t new_sz = sizeof(hdr) + dsz;
+            uint64_t new_sz = sizeof(hdr) + write_sz;
             if (it == st_index_.end()) {
                 total_bytes_.fetch_add(new_sz, std::memory_order_relaxed);
             } else {
@@ -2121,20 +3136,33 @@ bool PrefixDiskSpill::read_kv(Hash128 hash, void* dst_payload, size_t payload_by
     const bool hdr_read = pread_all_fd(fd, &hdr, sizeof(hdr), 0);
     const bool hdr_base_ok = stat_ok && hdr_read &&
                              hdr.magic == KV_MAGIC &&
-                             hdr.version == FORMAT_VER &&
+                             (hdr.version == FORMAT_VER || hdr.version == FORMAT_VER_ZSTD) &&
                              hdr.hash_hi == hash.hi &&
                              hdr.hash_lo == hash.lo &&
                              hdr.payload_bytes == payload_bytes;
+    const bool is_zstd = hdr_base_ok && (hdr.version == FORMAT_VER_ZSTD);
     const bool foreign_scope = hdr_base_ok &&
                                ((((hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK) != kv_layout_tag_) ||
                                 (hdr.model_fp != model_fp_));
+    const uint64_t fsz = stat_ok ? static_cast<uint64_t>(st.st_size) : 0;
     const bool size_ok = hdr_base_ok &&
-                         (static_cast<uint64_t>(st.st_size) == sizeof(DiskKvHeader) + payload_bytes);
+                         (!is_zstd
+                             ? (fsz == sizeof(DiskKvHeader) + payload_bytes)
+                             : (fsz >= sizeof(DiskKvHeader) + COMP_ENVELOPE_BYTES &&
+                                (fsz - sizeof(DiskKvHeader)) <= max_comp_blob_bytes(payload_bytes)));
     const bool hdr_struct_ok = hdr_base_ok && size_ok;
     bool payload_ok = false;
     if (hdr_struct_ok && !foreign_scope) {
-        payload_ok = pread_all_fd(fd, dst_payload, payload_bytes, static_cast<int64_t>(sizeof(DiskKvHeader))) &&
-                     compute_payload_checksum(dst_payload, payload_bytes) == hdr.payload_checksum;
+        if (!is_zstd) {
+            payload_ok = pread_all_fd(fd, dst_payload, payload_bytes, static_cast<int64_t>(sizeof(DiskKvHeader))) &&
+                         compute_payload_checksum(dst_payload, payload_bytes) == hdr.payload_checksum;
+        } else {
+            const size_t comp_bytes = static_cast<size_t>(fsz - sizeof(DiskKvHeader));
+            std::vector<uint8_t> comp_buf(comp_bytes);
+            payload_ok = pread_all_fd(fd, comp_buf.data(), comp_bytes, static_cast<int64_t>(sizeof(DiskKvHeader))) &&
+                         decompress_payload(comp_buf.data(), comp_bytes, dst_payload, payload_bytes) &&
+                         compute_payload_checksum(dst_payload, payload_bytes) == hdr.payload_checksum;
+        }
     }
     ::close(fd);
     if (!hdr_struct_ok || foreign_scope || !payload_ok) {
@@ -2207,20 +3235,33 @@ bool PrefixDiskSpill::read_state(Hash128 hash, void* dst_payload, size_t payload
     const bool hdr_read = pread_all_fd(fd, &hdr, sizeof(hdr), 0);
     const bool hdr_base_ok = stat_ok && hdr_read &&
                              hdr.magic == STATE_MAGIC &&
-                             hdr.version == FORMAT_VER &&
+                             (hdr.version == FORMAT_VER || hdr.version == FORMAT_VER_ZSTD) &&
                              hdr.hash_hi == hash.hi &&
                              hdr.hash_lo == hash.lo &&
                              hdr.payload_bytes == payload_bytes;
+    const bool is_zstd = hdr_base_ok && (hdr.version == FORMAT_VER_ZSTD);
     const bool foreign_scope = hdr_base_ok &&
                                ((((hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK) != kv_layout_tag_) ||
                                 (hdr.model_fp != model_fp_));
+    const uint64_t fsz = stat_ok ? static_cast<uint64_t>(st.st_size) : 0;
     const bool size_ok = hdr_base_ok &&
-                         (static_cast<uint64_t>(st.st_size) == sizeof(DiskStateHeader) + payload_bytes);
+                         (!is_zstd
+                             ? (fsz == sizeof(DiskStateHeader) + payload_bytes)
+                             : (fsz >= sizeof(DiskStateHeader) + COMP_ENVELOPE_BYTES &&
+                                (fsz - sizeof(DiskStateHeader)) <= max_comp_blob_bytes(payload_bytes)));
     const bool hdr_struct_ok = hdr_base_ok && size_ok;
     bool payload_ok = false;
     if (hdr_struct_ok && !foreign_scope) {
-        payload_ok = pread_all_fd(fd, dst_payload, payload_bytes, static_cast<int64_t>(sizeof(DiskStateHeader))) &&
-                     compute_payload_checksum(dst_payload, payload_bytes) == hdr.payload_checksum;
+        if (!is_zstd) {
+            payload_ok = pread_all_fd(fd, dst_payload, payload_bytes, static_cast<int64_t>(sizeof(DiskStateHeader))) &&
+                         compute_payload_checksum(dst_payload, payload_bytes) == hdr.payload_checksum;
+        } else {
+            const size_t comp_bytes = static_cast<size_t>(fsz - sizeof(DiskStateHeader));
+            std::vector<uint8_t> comp_buf(comp_bytes);
+            payload_ok = pread_all_fd(fd, comp_buf.data(), comp_bytes, static_cast<int64_t>(sizeof(DiskStateHeader))) &&
+                         decompress_payload(comp_buf.data(), comp_bytes, dst_payload, payload_bytes) &&
+                         compute_payload_checksum(dst_payload, payload_bytes) == hdr.payload_checksum;
+        }
     }
     ::close(fd);
     if (!hdr_struct_ok || foreign_scope || !payload_ok) {

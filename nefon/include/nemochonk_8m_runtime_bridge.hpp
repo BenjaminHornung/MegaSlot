@@ -507,8 +507,9 @@ public:
     // Exact causal Top-K over live tokens t <= t_q via the per-layer
     // CausalContentBucketScreener (M_c = ceil(sqrt(L)) buckets, certified bucket pruning,
     // sub-quadratic scans). 0 future leakage, 0 FN vs brute force. Tombstoned tokens are
-    // never returned: the query over-fetches by exactly count_dead_in_range([0, t_q]) so a
-    // single bucket query is sufficient, then dead ids are dropped in order.
+    // never returned: when dead_in_prefix > 0, query_topk uses adaptive widening capped at
+    // max(4*k, k+64) initially (doubling only if fewer than k live tokens appear in the top
+    // slice) to avoid the 114.5x-367x k_fetch blowup while remaining mathematically exact.
     // Returns false if the index is disabled (cfg.causal_prefill_index == false) or args are invalid.
     bool prefill_screen_causal_topk(
         int layer,
@@ -518,10 +519,12 @@ public:
         const longctx_accel::SidCacheWorkingSet::WeightVec& w,
         std::vector<CertScoredTok>& out_topk,
         CertQueryStats* out_stats = nullptr,
-        size_t* out_dead_filtered = nullptr) const {
+        size_t* out_dead_filtered = nullptr,
+        size_t* out_k_fetch = nullptr) const {
         out_topk.clear();
         if (out_stats) *out_stats = CertQueryStats{};
         if (out_dead_filtered) *out_dead_filtered = 0ULL;
+        if (out_k_fetch) *out_k_fetch = 0ULL;
         if (!initialized_ || layer < 0 || layer >= cfg_.num_dsa_layers ||
             static_cast<size_t>(layer) >= screeners_.size()) {
             return false;
@@ -535,18 +538,50 @@ public:
 
         const size_t prefix = std::min(causal_avail, tombstones_.num_tokens());
         const size_t dead_in_prefix = tombstones_.count_dead_in_range(0ULL, prefix);
-        const size_t k_fetch = std::min(k + dead_in_prefix, causal_avail);
-
-        screeners_[static_cast<size_t>(layer)].query_topk(t_q, k_fetch, q, w, out_topk, out_stats);
-
-        size_t w_idx = 0ULL;
-        for (size_t i = 0ULL; i < out_topk.size(); ++i) {
-            if (!tombstones_.is_dead(static_cast<size_t>(out_topk[i].token_id))) {
-                out_topk[w_idx++] = out_topk[i];
-            }
+        const size_t live_in_prefix = causal_avail - dead_in_prefix;
+        const size_t k_eff = std::min(k, live_in_prefix);
+        if (k_eff == 0ULL) {
+            if (out_dead_filtered) *out_dead_filtered = dead_in_prefix;
+            return true;
         }
-        if (out_dead_filtered) *out_dead_filtered = out_topk.size() - w_idx;
-        out_topk.resize(std::min(w_idx, k));
+
+        const size_t max_needed = std::min(k_eff + dead_in_prefix, causal_avail);
+        const auto& screener = screeners_[static_cast<size_t>(layer)];
+        if (dead_in_prefix == 0ULL) {
+            screener.query_topk(t_q, k_eff, q, w, out_topk, out_stats);
+            if (out_k_fetch) *out_k_fetch = k_eff;
+            return true;
+        }
+
+        // Safe adaptive k_fetch cap: start small to eliminate dead-ratio blowup,
+        // widen geometrically only if the top-k_try window did not yield k_eff live tokens.
+        const size_t soft_cap = std::max<size_t>(k_eff * 4ULL, k_eff + 64ULL);
+        size_t k_try = std::min(max_needed, soft_cap);
+        size_t dead_filtered = 0ULL;
+        size_t last_k_fetch = 0ULL;
+        for (;;) {
+            last_k_fetch = k_try;
+            screener.query_topk(t_q, k_try, q, w, out_topk, out_stats);
+            const size_t raw_returned = out_topk.size();
+
+            size_t w_idx = 0ULL;
+            for (size_t i = 0ULL; i < raw_returned; ++i) {
+                if (!tombstones_.is_dead(static_cast<size_t>(out_topk[i].token_id))) {
+                    out_topk[w_idx++] = out_topk[i];
+                }
+            }
+            dead_filtered = raw_returned - w_idx;
+            out_topk.resize(std::min(w_idx, k_eff));
+
+            if (w_idx >= k_eff || k_try >= max_needed || raw_returned < k_try ||
+                out_topk.size() == live_in_prefix) {
+                break;
+            }
+            const size_t next_try = (k_try > max_needed / 2ULL) ? max_needed : (k_try * 2ULL);
+            k_try = (next_try <= k_try) ? max_needed : next_try;
+        }
+        if (out_dead_filtered) *out_dead_filtered = dead_filtered;
+        if (out_k_fetch) *out_k_fetch = last_k_fetch;
         return true;
     }
 
@@ -836,9 +871,10 @@ public:
         const size_t newly_dead = tombstones_.mark_range_dead(
             static_cast<size_t>(lo), static_cast<size_t>(hi));
 
-        // Conservatively invalidate Hot-KV LRU slots >= lo across all layers so
-        // no tombstoned row can ever be served as a stale VRAM hit.
-        (void)tracker_.invalidate_all_layers_from(lo);
+        // Range-scoped Hot-KV LRU invalidation: ONLY evicts slots inside [lo, hi)
+        // across all layers so cached slots outside [lo, hi) remain warm hits
+        // (fixes R10-2 Hot-KV hit-rate drop 97.7% -> 80.0%).
+        (void)tracker_.invalidate_all_layers_range(lo, hi);
         remapper_.clear_remapped_table();
 
         // Clear any SidCacheWorkingSet layer whose cached/pinned ids overlap [lo, hi).
@@ -902,6 +938,214 @@ public:
         active_buf_ = 0u;
         ++epoch_;
         return released_slabs;
+    }
+
+    // ------------------------------------------------------------------------
+    // Step 3b (R10-2): Zero-Re-Prefill NoPE Physical KV Compaction
+    // ------------------------------------------------------------------------
+    // Because NemoChonk's 8 backbone DSA layers use NoPE (no rotary position
+    // embedding), surviving live (K, V) rows remain bit-exact valid after physical
+    // repacking in DDR5 with ZERO KV re-prefill.
+    //
+    // Compacts all live (non-tombstoned) written rows contiguously into
+    // [0, live_tokens), shrinks unused trailing slabs, clears TombstoneBitmap,
+    // remaps HotKvLruTracker (preserving resident VRAM hits & LRU order),
+    // remaps SidCacheWorkingSet & SuccessorInjectionTracker, and rebuilds any
+    // enabled CausalContentBucketScreener so dead_in_prefix == 0 (k_fetch == K).
+    struct CompactStats {
+        bool                  ok                = false;
+        uint32_t              old_seq_len       = 0u;
+        uint32_t              live_tokens       = 0u;
+        uint32_t              reclaimed_tokens  = 0u;
+        size_t                bytes_moved       = 0ULL;
+        size_t                released_slabs    = 0ULL;
+        double                dead_ratio_before = 0.0;
+        double                dead_ratio_after  = 0.0;
+        uint64_t              new_epoch         = 0ULL;
+        size_t                reprefill_tokens  = 0ULL; // always 0 (NoPE invariance)
+        std::vector<uint32_t> old_to_new{};             // len = old_seq_len; kLazyKvInvalidToken if reclaimed
+        std::vector<uint32_t> new_to_old{};             // len = live_tokens; strictly ascending old IDs
+    };
+
+    CompactStats compact_live_kv_nope() {
+        CompactStats stats{};
+        if (!initialized_) {
+            return stats;
+        }
+
+        const size_t L = static_cast<size_t>(cfg_.num_dsa_layers);
+        size_t max_len = 0ULL;
+        for (size_t l = 0ULL; l < L; ++l) {
+            max_len = std::max(max_len, pool_.active_seq_len(l));
+        }
+
+        stats.old_seq_len = static_cast<uint32_t>(max_len);
+        stats.new_epoch   = epoch_;
+        if (max_len == 0ULL) {
+            tombstones_.resize(0ULL);
+            tombstones_.clear_all();
+            stats.ok = true;
+            return stats;
+        }
+
+        const size_t ts_prefix = std::min(max_len, tombstones_.num_tokens());
+        const size_t dead_before = tombstones_.count_dead_in_range(0ULL, ts_prefix);
+        stats.dead_ratio_before =
+            static_cast<double>(dead_before) / static_cast<double>(max_len);
+
+        // Build exact old_pos -> new_pos and new_pos -> old_pos bijective maps on live rows.
+        stats.old_to_new.assign(max_len, kLazyKvInvalidToken);
+        stats.new_to_old.reserve(max_len - std::min(dead_before, max_len));
+
+        for (size_t old_pos = 0ULL; old_pos < max_len; ++old_pos) {
+            if (tombstones_.is_dead(old_pos)) {
+                continue;
+            }
+            bool any_written = false;
+            for (size_t l = 0ULL; l < L; ++l) {
+                if (pool_.row_ptr(static_cast<int>(l), old_pos) != nullptr) {
+                    any_written = true;
+                    break;
+                }
+            }
+            if (!any_written) {
+                continue;
+            }
+            const uint32_t new_pos = static_cast<uint32_t>(stats.new_to_old.size());
+            stats.old_to_new[old_pos] = new_pos;
+            stats.new_to_old.push_back(static_cast<uint32_t>(old_pos));
+        }
+
+        stats.live_tokens      = static_cast<uint32_t>(stats.new_to_old.size());
+        stats.reclaimed_tokens = stats.old_seq_len - stats.live_tokens;
+
+        if (stats.reclaimed_tokens == 0u) {
+            // Already dense and live; clear any dead marks past active length.
+            tombstones_.resize(max_len);
+            tombstones_.clear_all();
+            stats.dead_ratio_after = 0.0;
+            stats.ok = true;
+            return stats;
+        }
+
+        // Physically pack live EDEN rows contiguously in DDR5.
+        // new_to_old is strictly ascending (new_pos <= old_pos), so ascending copy is overlap-safe.
+        if (scratch_row_buf_.size() < cfg_.row_bytes) {
+            scratch_row_buf_.assign(cfg_.row_bytes, 0u);
+        }
+        for (size_t l = 0ULL; l < L; ++l) {
+            const int li = static_cast<int>(l);
+            if (pool_.active_seq_len(l) == 0ULL) {
+                continue;
+            }
+            for (uint32_t new_pos = 0u; new_pos < stats.live_tokens; ++new_pos) {
+                const uint32_t old_pos = stats.new_to_old[new_pos];
+                if (new_pos == old_pos) {
+                    continue;
+                }
+                const uint8_t* src = pool_.row_ptr(li, static_cast<size_t>(old_pos));
+                if (src == nullptr) {
+                    continue;
+                }
+                std::memcpy(scratch_row_buf_.data(), src, cfg_.row_bytes);
+                if (!pool_.write_row(li, static_cast<size_t>(new_pos),
+                                     scratch_row_buf_.data(), cfg_.row_bytes)) {
+                    return stats;
+                }
+                stats.bytes_moved += cfg_.row_bytes;
+            }
+        }
+
+        // Shrink trailing slabs beyond live_tokens.
+        stats.released_slabs = pool_.truncate_and_shrink(static_cast<size_t>(stats.live_tokens));
+
+        // Reset TombstoneBitmap to exact live_tokens with 0 dead bits.
+        tombstones_.resize(static_cast<size_t>(stats.live_tokens));
+        tombstones_.clear_all();
+        stats.dead_ratio_after = 0.0;
+
+        // Remap HotKvLruTracker (preserving resident VRAM slots, pinned bits, and LRU order).
+        (void)tracker_.remap_all_layers_tokens(stats.old_to_new);
+        remapper_.clear_remapped_table();
+
+        // Remap SidCacheWorkingSet layer indices; fail-closed invalidate if any cached id was dropped.
+        for (size_t l = 0ULL; l < L; ++l) {
+            if (!sid_layer_valid_[l]) continue;
+            const auto& st = sid_cache_.layer_state(l);
+            std::vector<uint32_t> new_cached;
+            new_cached.reserve(st.cached_indices.size());
+            bool dropped_cached = false;
+            for (uint32_t id : st.cached_indices) {
+                if (static_cast<size_t>(id) < stats.old_to_new.size() &&
+                    stats.old_to_new[static_cast<size_t>(id)] != kLazyKvInvalidToken) {
+                    new_cached.push_back(stats.old_to_new[static_cast<size_t>(id)]);
+                } else {
+                    dropped_cached = true;
+                }
+            }
+            std::vector<uint32_t> new_pinned;
+            new_pinned.reserve(st.pinned_norm_ids.size());
+            bool dropped_pinned = false;
+            for (uint32_t id : st.pinned_norm_ids) {
+                if (static_cast<size_t>(id) < stats.old_to_new.size() &&
+                    stats.old_to_new[static_cast<size_t>(id)] != kLazyKvInvalidToken) {
+                    new_pinned.push_back(stats.old_to_new[static_cast<size_t>(id)]);
+                } else {
+                    dropped_pinned = true;
+                }
+            }
+            if (dropped_cached || dropped_pinned || new_cached.empty()) {
+                sid_layer_valid_[l] = false;
+            } else {
+                const float tau_ext = st.tau_ext;
+                const float r_max_outside = st.r_max_outside;
+                const auto q0 = st.q_0;
+                const auto w0 = st.w_0;
+                sid_cache_.configure_layer(
+                    l, new_cached, new_pinned, tau_ext, r_max_outside, q0, w0);
+                sid_layer_valid_[l] = sid_cache_.layer_state(l).initialized;
+            }
+        }
+
+        // Remap SuccessorInjectionTracker peaks to compacted coordinates.
+        const size_t H = successor_.sharp_heads_per_layer();
+        std::vector<std::vector<uint32_t>> remapped_peaks(H);
+        for (size_t l = 0ULL; l < successor_.num_layers(); ++l) {
+            bool any_change = false;
+            for (size_t h = 0ULL; h < H; ++h) {
+                const auto& peaks = successor_.tracked_peaks(l, h);
+                remapped_peaks[h].clear();
+                for (uint32_t p : peaks) {
+                    if (static_cast<size_t>(p) < stats.old_to_new.size() &&
+                        stats.old_to_new[static_cast<size_t>(p)] != kLazyKvInvalidToken) {
+                        const uint32_t np = stats.old_to_new[static_cast<size_t>(p)];
+                        remapped_peaks[h].push_back(np);
+                        if (np != p) any_change = true;
+                    } else {
+                        any_change = true;
+                    }
+                }
+            }
+            if (any_change) {
+                successor_.reset_layer(l);
+                for (size_t h = 0ULL; h < H; ++h) {
+                    if (!remapped_peaks[h].empty()) {
+                        successor_.record_wave_peaks(l, h, remapped_peaks[h]);
+                    }
+                }
+            }
+        }
+
+        // Rebuild enabled CausalContentBucketScreener from compacted live rows (0 dead keys).
+        for (size_t l = 0ULL; l < screeners_.size(); ++l) {
+            rebuild_screener(l);
+        }
+
+        active_buf_ = 0u;
+        ++epoch_;
+        stats.new_epoch = epoch_;
+        stats.ok = true;
+        return stats;
     }
 
     // ------------------------------------------------------------------------

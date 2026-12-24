@@ -33,9 +33,19 @@ public:
     static constexpr uint32_t KV_MAGIC      = 0x4E464B56u; // "NFKV"
     static constexpr uint32_t STATE_MAGIC   = 0x4E465354u; // "NFST"
     static constexpr uint32_t SESSION_MAGIC = 0x4E465345u; // "NFSE"
-    static constexpr uint32_t FORMAT_VER    = 2u;
-    static constexpr uint32_t SESSION_VER   = 1u;
+    static constexpr uint32_t FORMAT_VER          = 2u;
+    static constexpr uint32_t FORMAT_VER_ZSTD     = 3u;
+    static constexpr uint32_t SESSION_VER         = 1u;
+    static constexpr uint32_t COMP_ENVELOPE_MAGIC = 0x4E465A54u; // "NFZT"
+    static constexpr size_t   COMP_ENVELOPE_BYTES = 32u;
+    static constexpr int      DEFAULT_ZSTD_LEVEL  = 1;
+    static constexpr int64_t  DEFAULT_STALE_MAX_AGE_HOURS = 48;
     static constexpr uint32_t KV_LAYOUT_SHIFT = 1u;
+
+    enum class CompCodec : uint8_t {
+        Raw  = 0u, // trailing zero elision only
+        Zstd = 1u, // trailing zero elision + dynamic libzstd.so.1
+    };
     // Full 31-bit tag mask in bits [31:1] of flags (bit 0 = has_exact_mask) so
     // NemoChonk K4V2 (0x4200), MTP (0x10000), and INT4-idx (0x20000) tags are never truncated.
     static constexpr uint32_t KV_LAYOUT_MASK  = 0x7FFFFFFFu;
@@ -75,6 +85,12 @@ public:
         uint64_t would_free_bytes = 0;
     };
 
+    struct StaleFpPruneResult {
+        size_t   dirs_scanned = 0;
+        size_t   dirs_pruned = 0;
+        uint64_t bytes_reclaimed = 0;
+    };
+
     PrefixDiskSpill() = default;
     ~PrefixDiskSpill();
 
@@ -92,11 +108,31 @@ public:
     void clear();
 
     bool enabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
+    bool zstd_enabled() const noexcept { return zstd_enabled_; }
+    bool fast_init_enabled() const noexcept { return fast_init_; }
+    bool skip_sibling_scan() const noexcept { return skip_sibling_scan_; }
     uint64_t model_fp() const noexcept { return model_fp_; }
     const std::string& dir() const { return dir_; }
 
+    // Wait for any background sibling scan started by NEFON_SPILL_ASYNC_SIBLING_SCAN=1.
+    void wait_background_tasks();
+
     // Fast deterministic 64-bit payload checksum (zero external deps, identical layout on MSVC & GCC).
     static uint64_t compute_payload_checksum(const void* data, size_t bytes) noexcept;
+
+    // R10-3 lossless payload compression (zero-link dlopen("libzstd.so.1") + trailing-zero elision).
+    static bool spill_zstd_available() noexcept;
+    // Encodes payload into a 32-byte COMP_ENVELOPE_MAGIC envelope + compressed/zero-stripped body.
+    // Returns true if encoded bytes are strictly smaller than payload_bytes (or force_envelope is true).
+    static bool compress_payload(const void* data, size_t payload_bytes,
+                                 std::vector<uint8_t>& out_blob,
+                                 int zstd_level = DEFAULT_ZSTD_LEVEL,
+                                 bool allow_zstd = true,
+                                 bool force_envelope = false);
+    // Decodes a 32-byte-enveloped payload back to exact expected_raw_bytes with full integrity checks.
+    static bool decompress_payload(const void* blob, size_t blob_bytes,
+                                   void* dst_payload, size_t expected_raw_bytes,
+                                   CompCodec* out_codec = nullptr);
 
     // Non-blocking async spill of a KV chunk or recurrent state.
     // The *_shared overloads retain existing shared_ptr buffers with zero copy.
@@ -127,6 +163,14 @@ public:
     bool set_budget_bytes(uint64_t new_limit_bytes, bool persist = true);
     uint64_t budget_bytes() const noexcept { return max_bytes_atomic_.load(std::memory_order_relaxed); }
     void trim(uint64_t limit_bytes, std::vector<std::string>* out_unlinked = nullptr);
+
+    // R10-3: Prune stale/orphaned non-active 16-hex model_fp sibling directories older than
+    // max_age_hours (default: NEFON_SPILL_STALE_MAX_AGE_HOURS or 48h). If keep_max_bytes > 0
+    // and total remaining bytes still exceed keep_max_bytes, prunes additional unlocked sibling
+    // directories oldest-first. NEVER touches the active dir_ or locked sibling directories.
+    StaleFpPruneResult prune_stale_sibling_fps(uint64_t keep_max_bytes = 0,
+                                               int64_t max_age_hours = -1,
+                                               int64_t now_unix_override = 0);
 
     // Index queries (metadata only, no disk I/O).
     bool has_kv(Hash128 hash, KvDiskMeta* out_meta = nullptr) const;
@@ -287,12 +331,25 @@ private:
     void scan_sessions_from_dir_locked(const std::string& sess_dir, const std::string& sib_lock_path);
     void scan_sessions_locked();
     void scan_sibling_fp_dirs();
+    void scan_sibling_fp_dirs_async_worker();
+    StaleFpPruneResult prune_stale_sibling_fps_impl(uint64_t keep_max_bytes,
+                                                    int64_t max_age_hours,
+                                                    int64_t now_unix_override,
+                                                    bool require_enabled);
     void remove_foreign_file_locked(const std::string& path);
     void release_lock() noexcept;
 
     std::atomic<bool> enabled_{false};
     std::atomic<bool> writes_deferred_{false};
+    std::atomic<bool> bg_stop_{false};
     bool scan_siblings_ = false;
+    bool fast_init_ = false;
+    bool skip_sibling_scan_ = false;
+    bool async_sibling_scan_ = false;
+    bool zstd_enabled_ = false;
+    int  zstd_level_ = DEFAULT_ZSTD_LEVEL;
+    size_t scan_threads_ = 1;
+    std::thread sibling_thread_;
     std::string dir_;
     std::string kv_dir_;
     std::string st_dir_;
@@ -309,6 +366,7 @@ private:
     void* lock_handle_ = nullptr;
 
     mutable std::mutex mtx_;
+    std::mutex bg_join_mtx_;
     std::condition_variable cv_;
     std::condition_variable cv_done_;
     std::condition_variable cv_space_;

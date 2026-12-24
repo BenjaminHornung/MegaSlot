@@ -184,6 +184,7 @@ if(NEFON_USE_HIP)
         roc::hipblas
         ${PCRE2_LIBRARIES}
         Threads::Threads
+        ${CMAKE_DL_LIBS}
       OpenMP::OpenMP_CXX
     )
 else()
@@ -194,6 +195,7 @@ else()
         CUDA::cublas
         ${PCRE2_LIBRARIES}
         Threads::Threads
+        ${CMAKE_DL_LIBS}
       OpenMP::OpenMP_CXX
     )
 endif()
@@ -919,6 +921,41 @@ if(BUILD_TESTING)
     target_include_directories(test_dp_mtp_tree_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_dp_mtp_tree_cpu COMMAND test_dp_mtp_tree_cpu)
+
+    # CPU-only: Wave-9B R10-1 P4 Bit-Exact gfx1100 v_sad_hi_u8 & Optimal 6-ds_bpermute Zero-LDS.
+    add_executable(test_exl3_gfx1100_bitexact_cpu tests/test_exl3_gfx1100_bitexact_cpu.cpp)
+    target_include_directories(test_exl3_gfx1100_bitexact_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_exl3_gfx1100_bitexact_cpu COMMAND test_exl3_gfx1100_bitexact_cpu)
+
+    # CPU-only: Wave-9B R10-3 7.26x Lossless .clm v2 Zstd-3 Framed Container & Dedup.
+    add_executable(test_clm_zstd_cpu tests/test_clm_zstd_cpu.cpp)
+    target_include_directories(test_clm_zstd_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_clm_zstd_cpu PRIVATE ${CMAKE_DL_LIBS})
+    add_test(NAME test_clm_zstd_cpu COMMAND test_clm_zstd_cpu)
+
+    # CPU-only: Wave-9B R10-6 100M-Token Zero-Forget Memory Algebra & CRDT Tombstones.
+    add_executable(test_memory_algebra_100m_cpu tests/test_memory_algebra_100m_cpu.cpp)
+    target_include_directories(test_memory_algebra_100m_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_memory_algebra_100m_cpu COMMAND test_memory_algebra_100m_cpu)
+
+    # CPU-only: Wave-9B R10-3/4 PrefixDiskSpill 9x Zstd-1/Dead-Zero Elision, Stale FP Pruner & Parallel Boot.
+    add_executable(test_prefix_disk_spill_opt_cpu
+        tests/test_prefix_disk_spill_opt_cpu.cpp
+        csrc/runtime/prefix_disk_spill.cpp)
+    target_include_directories(test_prefix_disk_spill_opt_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_link_libraries(test_prefix_disk_spill_opt_cpu PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    add_test(NAME test_prefix_disk_spill_opt_cpu COMMAND test_prefix_disk_spill_opt_cpu)
+
+    # CPU-only: Wave-8C PF-2 C*=16 T-only Split-FP16-3 GDP-H3 Block-WY WMMA CPU Reference & Parity.
+    add_executable(test_gdp_wy_wmma_cpu tests/test_gdp_wy_wmma_cpu.cpp)
+    target_include_directories(test_gdp_wy_wmma_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_gdp_wy_wmma_cpu COMMAND test_gdp_wy_wmma_cpu)
 
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)

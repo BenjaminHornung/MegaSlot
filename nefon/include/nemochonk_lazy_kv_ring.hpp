@@ -1393,6 +1393,128 @@ public:
         return total;
     }
 
+    // Invalidates and removes ONLY entries on `layer` with tok_id in [lo, hi),
+    // INCLUDING pinned entries. Preserves all cached/pinned slots outside [lo, hi)
+    // (fixes prefix/suffix Hot-KV wipe on mid-context tombstoning).
+    // In-flight slots are detached from tok_to_slot and quarantined until refs hit 0.
+    size_t invalidate_range(size_t layer, uint32_t lo, uint32_t hi) {
+        if (!valid_layer_sz(layer) || lo >= hi) {
+            return 0ULL;
+        }
+        LayerState& st = layers_[layer];
+        size_t removed = 0ULL;
+        for (auto it = st.tok_to_slot.begin(); it != st.tok_to_slot.end(); ) {
+            if (it->first < lo || it->first >= hi) {
+                ++it;
+                continue;
+            }
+            const int32_t s = it->second;
+            it = st.tok_to_slot.erase(it);
+            SlotEntry& e = st.slots[static_cast<size_t>(s)];
+            if (e.pinned) {
+                e.pinned = false;
+                --st.pinned_count;
+            } else {
+                unlink_lru(st, s);
+                --st.unpinned_count;
+            }
+            e.tok_id       = kLazyKvInvalidToken;
+            e.occupied     = false;
+            e.resident     = false;
+            e.last_wave_id = 0ULL;
+            e.slot_gen    += 1ULL;
+            if (e.in_flight_refs == 0u) {
+                st.free_slots.push_back(s);
+            } else {
+                ++st.quarantined_count;
+            }
+            ++removed;
+        }
+        st.total_invalidations += removed;
+        return removed;
+    }
+
+    // Invalidates every entry with tok_id in [lo, hi) across ALL layers (including pinned).
+    // Pair with TombstoneBitmap::mark_range_dead(lo, hi) for range tombstoning.
+    size_t invalidate_all_layers_range(uint32_t lo, uint32_t hi) {
+        if (!initialized_ || lo >= hi) return 0ULL;
+        size_t total = 0ULL;
+        for (size_t l = 0ULL; l < layers_.size(); ++l) {
+            total += invalidate_range(l, lo, hi);
+        }
+        return total;
+    }
+
+    // Remaps surviving cached token IDs through `old_to_new` after physical NoPE
+    // KV compaction. Entries with old_tok >= old_to_new.size() or
+    // old_to_new[old_tok] == kLazyKvInvalidToken are evicted (or quarantined if
+    // in-flight). Surviving entries retain their exact VRAM slot, resident bit,
+    // pinned status, and MRU->LRU ordering with zero redundant PCIe re-staging.
+    // Returns the number of entries evicted/removed.
+    size_t remap_tokens(size_t layer, const std::vector<uint32_t>& old_to_new) {
+        if (!valid_layer_sz(layer)) {
+            return 0ULL;
+        }
+        LayerState& st = layers_[layer];
+        std::unordered_map<uint32_t, int32_t> next_map;
+        next_map.reserve(st.tok_to_slot.size());
+
+        // Pre-validate injectivity on currently cached live tokens so we never
+        // partially mutate state if a caller passes a colliding mapping.
+        for (const auto& kv : st.tok_to_slot) {
+            const uint32_t old_tok = kv.first;
+            if (static_cast<size_t>(old_tok) >= old_to_new.size()) continue;
+            const uint32_t new_tok = old_to_new[static_cast<size_t>(old_tok)];
+            if (new_tok == kLazyKvInvalidToken) continue;
+            if (!next_map.emplace(new_tok, kv.second).second) {
+                return invalidate_from(layer, 0u);
+            }
+        }
+
+        size_t removed = 0ULL;
+        for (const auto& kv : st.tok_to_slot) {
+            const uint32_t old_tok = kv.first;
+            const int32_t s = kv.second;
+            SlotEntry& e = st.slots[static_cast<size_t>(s)];
+            const bool keep = (static_cast<size_t>(old_tok) < old_to_new.size()) &&
+                              (old_to_new[static_cast<size_t>(old_tok)] != kLazyKvInvalidToken);
+            if (keep) {
+                e.tok_id = old_to_new[static_cast<size_t>(old_tok)];
+            } else {
+                if (e.pinned) {
+                    e.pinned = false;
+                    --st.pinned_count;
+                } else {
+                    unlink_lru(st, s);
+                    --st.unpinned_count;
+                }
+                e.tok_id       = kLazyKvInvalidToken;
+                e.occupied     = false;
+                e.resident     = false;
+                e.last_wave_id = 0ULL;
+                e.slot_gen    += 1ULL;
+                if (e.in_flight_refs == 0u) {
+                    st.free_slots.push_back(s);
+                } else {
+                    ++st.quarantined_count;
+                }
+                ++removed;
+            }
+        }
+        st.tok_to_slot = std::move(next_map);
+        st.total_invalidations += removed;
+        return removed;
+    }
+
+    size_t remap_all_layers_tokens(const std::vector<uint32_t>& old_to_new) {
+        if (!initialized_) return 0ULL;
+        size_t total = 0ULL;
+        for (size_t l = 0ULL; l < layers_.size(); ++l) {
+            total += remap_tokens(l, old_to_new);
+        }
+        return total;
+    }
+
     // Commits a previously planned wave after DMA uploads for out_miss_tokens succeed.
     // Marks the wave's miss slots resident = true (unless invalidated mid-flight),
     // decrements in_flight_refs on all slots of the wave, and reclaims any slots
