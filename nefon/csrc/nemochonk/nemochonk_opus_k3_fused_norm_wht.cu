@@ -1,0 +1,667 @@
+// ============================================================================
+// Opus 5.6 Top-12 #11 (K3): Fused Wide-Residual + RMSNorm + suh + WHT-128
+// Standalone RDNA3 (gfx1100, Wave32) HIP Translation Unit
+// ============================================================================
+// Sole translation unit defining and launching K3 kernels:
+//   - opus_k3_fused_res_rmsnorm_wht128_fast_kernel<...>
+//       Specialized zero-loop-bound fast path for dim=3072 (3 blocks/wave)
+//       and dim=4096 (4 blocks/wave), R_RES in {1, 3, 4, 0=runtime},
+//       FP32 / FP16 / BF16 streams, FP16 / BF16 coalesced uint4 outputs,
+//       optional dual FP32 x_norm output, optional xsum row sum for K1.
+//   - opus_k3_fused_res_rmsnorm_wht128_generic_kernel<...>
+//       General path for any dim >= 128 && (dim % 128 == 0), any num_res >= 1,
+//       any pointer alignment, and optional raw_read_weights mode.
+//
+// Design properties (gfx1100 Wave32, VOPD=0):
+//   - 256 threads/CTA (8 x Wave32): 1 WHT-128 block per Wave32 per step.
+//   - Exact in-register WHT-128 via ds_swizzle_b32 XOR shuffles (0 B LDS,
+//     zero LDS bank conflicts, matches hf::wht128_warp_f32).
+//   - Only 32 B LDS (s_red[8]) for cross-wave RMSNorm reduction (+ 32 B when
+//     WRITE_XSUM == true). Read weights live in SGPRs.
+//   - Coalesced uint4 (16 B = 8 FP16/BF16) global_store_b128 write via single
+//     ds_swizzle_b32 (xor 1) lane-pair pack (256 B contiguous per wave).
+//   - Target: 0 errors, 0 SGPR/VGPR spills, <= 64 VGPR (16 waves/SIMD!).
+//
+// Offline compile check (0% GPU):
+//   HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" hipcc
+//     --offload-arch=gfx1100 -O3 -std=c++20 -mllvm -amdgpu-enable-vopd=0
+//     -Inefon/include -S --cuda-device-only
+//     nefon/csrc/nemochonk/nemochonk_opus_k3_fused_norm_wht.cu -o /tmp/k3.s
+// ============================================================================
+
+#include "nemochonk_opus_k3_fused_norm_wht.cuh"
+
+#if NEFON_OPUS_K3_HAS_HIP
+
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <cstdint>
+
+namespace hf {
+namespace nemochonk {
+namespace opus_k3 {
+
+namespace {
+
+// ----------------------------------------------------------------------------
+// Device Math & Wave32 Primitives (Zero LDS Bank Conflicts)
+// ----------------------------------------------------------------------------
+__device__ __forceinline__ float k3_dev_sigmoid_safe(float x) noexcept {
+    return (x >= 0.0f) ? (1.0f / (1.0f + __expf(-x)))
+                       : (__expf(x) / (1.0f + __expf(x)));
+}
+
+__device__ __forceinline__ uint32_t k3_ds_swizzle_xor_u32(uint32_t val, int mask) noexcept {
+    switch (mask) {
+        case 1:  return __builtin_amdgcn_ds_swizzle(val, 0x041Fu);
+        case 2:  return __builtin_amdgcn_ds_swizzle(val, 0x081Fu);
+        case 4:  return __builtin_amdgcn_ds_swizzle(val, 0x101Fu);
+        case 8:  return __builtin_amdgcn_ds_swizzle(val, 0x201Fu);
+        default: return __builtin_amdgcn_ds_swizzle(val, 0x401Fu); // mask == 16
+    }
+}
+
+__device__ __forceinline__ float k3_ds_swizzle_xor_f32(float val, int mask) noexcept {
+    const uint32_t r = k3_ds_swizzle_xor_u32(__builtin_bit_cast(uint32_t, val), mask);
+    return __builtin_bit_cast(float, r);
+}
+
+__device__ __forceinline__ float k3_wave32_sum(float v) noexcept {
+    v += k3_ds_swizzle_xor_f32(v, 1);
+    v += k3_ds_swizzle_xor_f32(v, 2);
+    v += k3_ds_swizzle_xor_f32(v, 4);
+    v += k3_ds_swizzle_xor_f32(v, 8);
+    v += k3_ds_swizzle_xor_f32(v, 16);
+    return v;
+}
+
+// Exact orthonormal WHT-128 across 1 Wave32 (4 contiguous floats per lane).
+// Matches hf::wht128_warp_f32 & Opus 5.6 K3 butterfly order with 0 B LDS.
+template <bool APPLY_FINAL_SCALE>
+__device__ __forceinline__ void k3_wht128_wave32(
+    float& v0, float& v1, float& v2, float& v3, int lane, float scale = 1.0f) noexcept
+{
+    // Stages 0 & 1 (strides 1, 2) inside thread registers.
+    const float a0 = v0 + v1;
+    const float a1 = v0 - v1;
+    const float a2 = v2 + v3;
+    const float a3 = v2 - v3;
+    float h0 = a0 + a2;
+    float h1 = a1 + a3;
+    float h2 = a0 - a2;
+    float h3 = a1 - a3;
+
+    // Stages 2..6 (strides 4, 8, 16, 32, 64) via Wave32 ds_swizzle XOR shuffles.
+    #pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        const bool neg = (lane & mask) != 0;
+        const float p0 = k3_ds_swizzle_xor_f32(h0, mask);
+        const float p1 = k3_ds_swizzle_xor_f32(h1, mask);
+        const float p2 = k3_ds_swizzle_xor_f32(h2, mask);
+        const float p3 = k3_ds_swizzle_xor_f32(h3, mask);
+        h0 = neg ? (p0 - h0) : (h0 + p0);
+        h1 = neg ? (p1 - h1) : (h1 + p1);
+        h2 = neg ? (p2 - h2) : (h2 + p2);
+        h3 = neg ? (p3 - h3) : (h3 + p3);
+    }
+
+    if constexpr (APPLY_FINAL_SCALE) {
+        v0 = h0 * scale;
+        v1 = h1 * scale;
+        v2 = h2 * scale;
+        v3 = h3 * scale;
+    } else {
+        v0 = h0;
+        v1 = h1;
+        v2 = h2;
+        v3 = h3;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Vectorized Load / Convert / Coalesced uint4 Store Helpers
+// ----------------------------------------------------------------------------
+template <K3Dtype STREAM_DT>
+__device__ __forceinline__ float4 k3_load_stream_f4(const void* row_base, size_t elem_off) noexcept {
+    if constexpr (STREAM_DT == K3Dtype::FP32) {
+        return *reinterpret_cast<const float4*>(static_cast<const float*>(row_base) + elem_off);
+    } else if constexpr (STREAM_DT == K3Dtype::FP16) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(row_base) + elem_off);
+        const __half2 h0 = __builtin_bit_cast(__half2, raw.x);
+        const __half2 h1 = __builtin_bit_cast(__half2, raw.y);
+        const float2 f0 = __half22float2(h0);
+        const float2 f1 = __half22float2(h1);
+        return make_float4(f0.x, f0.y, f1.x, f1.y);
+    } else {
+        const uint2 raw = *reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(row_base) + elem_off);
+        const float f0 = __builtin_bit_cast(float, (raw.x & 0x0000FFFFu) << 16);
+        const float f1 = __builtin_bit_cast(float, raw.x & 0xFFFF0000u);
+        const float f2 = __builtin_bit_cast(float, (raw.y & 0x0000FFFFu) << 16);
+        const float f3 = __builtin_bit_cast(float, raw.y & 0xFFFF0000u);
+        return make_float4(f0, f1, f2, f3);
+    }
+}
+
+__device__ __forceinline__ float k3_load_stream_scalar(
+    const void* base, size_t idx, K3Dtype dt) noexcept
+{
+    if (dt == K3Dtype::FP32) {
+        return static_cast<const float*>(base)[idx];
+    }
+    const uint16_t bits = static_cast<const uint16_t*>(base)[idx];
+    if (dt == K3Dtype::FP16) {
+        return __half2float(__ushort_as_half(bits));
+    }
+    return __builtin_bit_cast(float, static_cast<uint32_t>(bits) << 16);
+}
+
+__device__ __forceinline__ float4 k3_load_suh_f4(const uint16_t* suh_f16, int col) noexcept {
+    const uint2 raw = *reinterpret_cast<const uint2*>(suh_f16 + col);
+    const float2 f0 = __half22float2(__builtin_bit_cast(__half2, raw.x));
+    const float2 f1 = __half22float2(__builtin_bit_cast(__half2, raw.y));
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
+template <K3Dtype OUT_DT>
+__device__ __forceinline__ uint2 k3_pack4_out_u2(float v0, float v1, float v2, float v3) noexcept {
+    if constexpr (OUT_DT == K3Dtype::FP16) {
+        const __half2 h0 = __floats2half2_rn(v0, v1);
+        const __half2 h1 = __floats2half2_rn(v2, v3);
+        return make_uint2(__builtin_bit_cast(uint32_t, h0), __builtin_bit_cast(uint32_t, h1));
+    } else {
+        const __hip_bfloat162 b0 = __float22bfloat162_rn(make_float2(v0, v1));
+        const __hip_bfloat162 b1 = __float22bfloat162_rn(make_float2(v2, v3));
+        uint32_t u0, u1;
+        __builtin_memcpy(&u0, &b0, sizeof(u0));
+        __builtin_memcpy(&u1, &b1, sizeof(u1));
+        return make_uint2(u0, u1);
+    }
+}
+
+template <K3Dtype OUT_DT>
+__device__ __forceinline__ float k3_sum_packed_u2(uint2 p) noexcept {
+    if constexpr (OUT_DT == K3Dtype::FP16) {
+        const float2 f0 = __half22float2(__builtin_bit_cast(__half2, p.x));
+        const float2 f1 = __half22float2(__builtin_bit_cast(__half2, p.y));
+        return (f0.x + f0.y) + (f1.x + f1.y);
+    } else {
+        const float f0 = __builtin_bit_cast(float, (p.x & 0x0000FFFFu) << 16);
+        const float f1 = __builtin_bit_cast(float, p.x & 0xFFFF0000u);
+        const float f2 = __builtin_bit_cast(float, (p.y & 0x0000FFFFu) << 16);
+        const float f3 = __builtin_bit_cast(float, p.y & 0xFFFF0000u);
+        return (f0 + f1) + (f2 + f3);
+    }
+}
+
+// Coalesced 16-byte (uint4 = 8 FP16/BF16) store across lane pairs (2k, 2k+1).
+// Wave writes one contiguous 256-byte WHT-128 block (2 x 128 B cache lines).
+__device__ __forceinline__ void k3_store_wht128_uint4(
+    uint16_t* __restrict__ dst_row, int col, int lane, uint2 p) noexcept
+{
+    const uint32_t qx = k3_ds_swizzle_xor_u32(p.x, 1);
+    const uint32_t qy = k3_ds_swizzle_xor_u32(p.y, 1);
+    if ((lane & 1) == 0) {
+        *reinterpret_cast<uint4*>(dst_row + col) = make_uint4(p.x, p.y, qx, qy);
+    }
+}
+
+} // namespace
+
+// ============================================================================
+// Fast Specialized Kernel: dim = BLOCKS_PER_WAVE * 8 * 128 (3072, 4096)
+//   Grid:  (M, 1, 1)
+//   Block: (256, 1, 1) -> 8 x Wave32, 32 B LDS (64 B when WRITE_XSUM == true)
+//   Each Wave32 reads BLOCKS_PER_WAVE contiguous 128-element blocks ONCE,
+//   reduces sum-of-squares via ds_swizzle + 32 B LDS, optionally writes FP32
+//   x_norm, folds suh, applies in-register WHT-128, and emits coalesced uint4
+//   FP16/BF16 output writes directly into HBM for EXL3-WMMA / hipBLASLt.
+// ============================================================================
+template <
+    K3Dtype STREAM_DT,
+    K3Dtype OUT_DT,
+    int BLOCKS_PER_WAVE,
+    int R_RES,
+    bool WRITE_NORM,
+    bool WRITE_XSUM>
+__global__ __launch_bounds__(kBlockThreads, 4)
+void opus_k3_fused_res_rmsnorm_wht128_fast_kernel(
+    const void* __restrict__ streams,
+    const float* __restrict__ read_logit,
+    const float* __restrict__ norm_w,
+    const uint16_t* __restrict__ suh_f16,
+    uint16_t* __restrict__ x_wht_out,
+    float* __restrict__ x_norm_out,
+    float* __restrict__ xsum_out,
+    int32_t M,
+    int32_t num_res,
+    float eps,
+    int32_t raw_read_weights)
+{
+    constexpr int D = BLOCKS_PER_WAVE * kWavesPerBlock * kWhtBlockSize;
+    constexpr float kInvD = 1.0f / static_cast<float>(D);
+
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= M) {
+        return;
+    }
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_red[kWavesPerBlock];
+    __shared__ float s_red_sum[WRITE_XSUM ? kWavesPerBlock : 1];
+
+    const int32_t r_cnt = (R_RES > 0) ? R_RES : num_res;
+    const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(r_cnt) * static_cast<size_t>(D);
+    const size_t tok_off = static_cast<size_t>(row) * static_cast<size_t>(D);
+    const size_t elem_stride = static_cast<size_t>(D);
+    const size_t stream_byte_off = row_off * ((STREAM_DT == K3Dtype::FP32) ? 4u : 2u);
+    const char* row_bytes = static_cast<const char*>(streams) + stream_byte_off;
+
+    // Step 1: Coalesced wide-residual stream accumulation (read each stream ONCE).
+    float4 mix[BLOCKS_PER_WAVE];
+    #pragma unroll
+    for (int b = 0; b < BLOCKS_PER_WAVE; ++b) {
+        mix[b] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    if constexpr (R_RES > 0) {
+        if constexpr (BLOCKS_PER_WAVE >= 4 && R_RES >= 4 && STREAM_DT == K3Dtype::FP32) {
+            #pragma unroll 1
+            for (int s = 0; s < R_RES; ++s) {
+                const float rl = read_logit[s];
+                const float w_s = raw_read_weights ? rl : k3_dev_sigmoid_safe(rl);
+                const size_t s_base = static_cast<size_t>(s) * elem_stride;
+                #pragma unroll
+                for (int b = 0; b < BLOCKS_PER_WAVE; ++b) {
+                    const int col = ((b * kWavesPerBlock + wave) << 7) + (lane << 2);
+                    const float4 sv = k3_load_stream_f4<STREAM_DT>(row_bytes, s_base + static_cast<size_t>(col));
+                    mix[b].x = fmaf(w_s, sv.x, mix[b].x);
+                    mix[b].y = fmaf(w_s, sv.y, mix[b].y);
+                    mix[b].z = fmaf(w_s, sv.z, mix[b].z);
+                    mix[b].w = fmaf(w_s, sv.w, mix[b].w);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int s = 0; s < R_RES; ++s) {
+                const float rl = read_logit[s];
+                const float w_s = raw_read_weights ? rl : k3_dev_sigmoid_safe(rl);
+                const size_t s_base = static_cast<size_t>(s) * elem_stride;
+                #pragma unroll
+                for (int b = 0; b < BLOCKS_PER_WAVE; ++b) {
+                    const int col = ((b * kWavesPerBlock + wave) << 7) + (lane << 2);
+                    const float4 sv = k3_load_stream_f4<STREAM_DT>(row_bytes, s_base + static_cast<size_t>(col));
+                    mix[b].x = fmaf(w_s, sv.x, mix[b].x);
+                    mix[b].y = fmaf(w_s, sv.y, mix[b].y);
+                    mix[b].z = fmaf(w_s, sv.z, mix[b].z);
+                    mix[b].w = fmaf(w_s, sv.w, mix[b].w);
+                }
+            }
+        }
+    } else {
+        for (int32_t s = 0; s < num_res; ++s) {
+            const float rl = read_logit[s];
+            const float w_s = raw_read_weights ? rl : k3_dev_sigmoid_safe(rl);
+            const size_t s_base = static_cast<size_t>(s) * elem_stride;
+            #pragma unroll
+            for (int b = 0; b < BLOCKS_PER_WAVE; ++b) {
+                const int col = ((b * kWavesPerBlock + wave) << 7) + (lane << 2);
+                const float4 sv = k3_load_stream_f4<STREAM_DT>(row_bytes, s_base + static_cast<size_t>(col));
+                mix[b].x = fmaf(w_s, sv.x, mix[b].x);
+                mix[b].y = fmaf(w_s, sv.y, mix[b].y);
+                mix[b].z = fmaf(w_s, sv.z, mix[b].z);
+                mix[b].w = fmaf(w_s, sv.w, mix[b].w);
+            }
+        }
+    }
+
+    // Step 2: Block-wide RMSNorm reduction (Wave32 ds_swizzle + 32 B LDS).
+    float sq = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < BLOCKS_PER_WAVE; ++b) {
+        sq = fmaf(mix[b].x, mix[b].x, sq);
+        sq = fmaf(mix[b].y, mix[b].y, sq);
+        sq = fmaf(mix[b].z, mix[b].z, sq);
+        sq = fmaf(mix[b].w, mix[b].w, sq);
+    }
+    sq = k3_wave32_sum(sq);
+    if (lane == 0) {
+        s_red[wave] = sq;
+    }
+    __syncthreads();
+
+    float tot = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < kWavesPerBlock; ++w) {
+        tot += s_red[w];
+    }
+    const float inv_rms = rsqrtf(tot * kInvD + eps);
+    // In single-output mode fold 1/sqrt(128) into inv_rms before linear WHT-128.
+    const float scale_pre = WRITE_NORM ? inv_rms : (inv_rms * kWhtInvSqrt128);
+
+    // Step 3 + 4 + 5: Optional x_norm write, suh fold, in-register WHT-128, coalesced uint4 write.
+    uint16_t* dst_wht_row = x_wht_out + tok_off;
+    float* dst_norm_row   = WRITE_NORM ? (x_norm_out + tok_off) : nullptr;
+    float row_sum         = 0.0f;
+
+    #pragma unroll
+    for (int b = 0; b < BLOCKS_PER_WAVE; ++b) {
+        const int col = ((b * kWavesPerBlock + wave) << 7) + (lane << 2);
+        const float4 nw = norm_w
+                              ? *reinterpret_cast<const float4*>(norm_w + col)
+                              : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        float v0 = mix[b].x * (scale_pre * nw.x);
+        float v1 = mix[b].y * (scale_pre * nw.y);
+        float v2 = mix[b].z * (scale_pre * nw.z);
+        float v3 = mix[b].w * (scale_pre * nw.w);
+
+        if constexpr (WRITE_NORM) {
+            *reinterpret_cast<float4*>(dst_norm_row + col) = make_float4(v0, v1, v2, v3);
+        }
+
+        if (suh_f16 != nullptr) {
+            const float4 su = k3_load_suh_f4(suh_f16, col);
+            v0 *= su.x;
+            v1 *= su.y;
+            v2 *= su.z;
+            v3 *= su.w;
+        }
+
+        k3_wht128_wave32<WRITE_NORM>(v0, v1, v2, v3, lane, kWhtInvSqrt128);
+        const uint2 packed = k3_pack4_out_u2<OUT_DT>(v0, v1, v2, v3);
+        k3_store_wht128_uint4(dst_wht_row, col, lane, packed);
+
+        if constexpr (WRITE_XSUM) {
+            row_sum += k3_sum_packed_u2<OUT_DT>(packed);
+        }
+    }
+
+    if constexpr (WRITE_XSUM) {
+        row_sum = k3_wave32_sum(row_sum);
+        if (lane == 0) {
+            s_red_sum[wave] = row_sum;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float total_sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < kWavesPerBlock; ++w) {
+                total_sum += s_red_sum[w];
+            }
+            xsum_out[row] = total_sum;
+        }
+    }
+}
+
+// ============================================================================
+// Generic Kernel: Arbitrary dim >= 128 && (dim % 128 == 0), any num_res >= 1,
+// any alignment (uses coalesced uint4 store when 16B-aligned).
+// ============================================================================
+template <K3Dtype STREAM_DT, K3Dtype OUT_DT>
+__global__ __launch_bounds__(kBlockThreads, 4)
+void opus_k3_fused_res_rmsnorm_wht128_generic_kernel(
+    const void* __restrict__ streams,
+    const float* __restrict__ read_logit,
+    const float* __restrict__ norm_w,
+    const uint16_t* __restrict__ suh_f16,
+    uint16_t* __restrict__ x_wht_out,
+    float* __restrict__ x_norm_out,
+    float* __restrict__ xsum_out,
+    int32_t M,
+    int32_t dim,
+    int32_t num_res,
+    float eps,
+    int32_t raw_read_weights,
+    int32_t aligned16)
+{
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= M) {
+        return;
+    }
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int32_t n_blocks = dim >> 7;
+    const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(num_res) * static_cast<size_t>(dim);
+    const size_t tok_off = static_cast<size_t>(row) * static_cast<size_t>(dim);
+
+    __shared__ float s_red[kWavesPerBlock];
+    __shared__ float s_red_sum[kWavesPerBlock];
+
+    float sq = 0.0f;
+    for (int32_t kb = wave; kb < n_blocks; kb += kWavesPerBlock) {
+        const int32_t col = (kb << 7) + (lane << 2);
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int32_t s = 0; s < num_res; ++s) {
+            const float rl  = read_logit[s];
+            const float w_s = raw_read_weights ? rl : k3_dev_sigmoid_safe(rl);
+            const size_t base_idx = row_off + static_cast<size_t>(s) * static_cast<size_t>(dim) + static_cast<size_t>(col);
+            acc.x = fmaf(w_s, k3_load_stream_scalar(streams, base_idx + 0u, STREAM_DT), acc.x);
+            acc.y = fmaf(w_s, k3_load_stream_scalar(streams, base_idx + 1u, STREAM_DT), acc.y);
+            acc.z = fmaf(w_s, k3_load_stream_scalar(streams, base_idx + 2u, STREAM_DT), acc.z);
+            acc.w = fmaf(w_s, k3_load_stream_scalar(streams, base_idx + 3u, STREAM_DT), acc.w);
+        }
+        sq = fmaf(acc.x, acc.x, sq);
+        sq = fmaf(acc.y, acc.y, sq);
+        sq = fmaf(acc.z, acc.z, sq);
+        sq = fmaf(acc.w, acc.w, sq);
+    }
+
+    sq = k3_wave32_sum(sq);
+    if (lane == 0) {
+        s_red[wave] = sq;
+    }
+    __syncthreads();
+
+    float tot = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < kWavesPerBlock; ++w) {
+        tot += s_red[w];
+    }
+    const float inv_rms = rsqrtf(tot / static_cast<float>(dim) + eps);
+    uint16_t* dst_wht_row = x_wht_out + tok_off;
+    float* dst_norm_row   = x_norm_out ? (x_norm_out + tok_off) : nullptr;
+    float row_sum         = 0.0f;
+
+    for (int32_t kb = wave; kb < n_blocks; kb += kWavesPerBlock) {
+        const int32_t col = (kb << 7) + (lane << 2);
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int32_t s = 0; s < num_res; ++s) {
+            const float rl  = read_logit[s];
+            const float w_s = raw_read_weights ? rl : k3_dev_sigmoid_safe(rl);
+            const size_t base_idx = row_off + static_cast<size_t>(s) * static_cast<size_t>(dim) + static_cast<size_t>(col);
+            acc.x = fmaf(w_s, k3_load_stream_scalar(streams, base_idx + 0u, STREAM_DT), acc.x);
+            acc.y = fmaf(w_s, k3_load_stream_scalar(streams, base_idx + 1u, STREAM_DT), acc.y);
+            acc.z = fmaf(w_s, k3_load_stream_scalar(streams, base_idx + 2u, STREAM_DT), acc.z);
+            acc.w = fmaf(w_s, k3_load_stream_scalar(streams, base_idx + 3u, STREAM_DT), acc.w);
+        }
+        const float n0 = norm_w ? norm_w[col + 0] : 1.0f;
+        const float n1 = norm_w ? norm_w[col + 1] : 1.0f;
+        const float n2 = norm_w ? norm_w[col + 2] : 1.0f;
+        const float n3 = norm_w ? norm_w[col + 3] : 1.0f;
+        float v0 = acc.x * (inv_rms * n0);
+        float v1 = acc.y * (inv_rms * n1);
+        float v2 = acc.z * (inv_rms * n2);
+        float v3 = acc.w * (inv_rms * n3);
+
+        if (dst_norm_row != nullptr) {
+            dst_norm_row[col + 0] = v0;
+            dst_norm_row[col + 1] = v1;
+            dst_norm_row[col + 2] = v2;
+            dst_norm_row[col + 3] = v3;
+        }
+        if (suh_f16 != nullptr) {
+            v0 *= __half2float(__ushort_as_half(suh_f16[col + 0]));
+            v1 *= __half2float(__ushort_as_half(suh_f16[col + 1]));
+            v2 *= __half2float(__ushort_as_half(suh_f16[col + 2]));
+            v3 *= __half2float(__ushort_as_half(suh_f16[col + 3]));
+        }
+
+        k3_wht128_wave32<true>(v0, v1, v2, v3, lane, kWhtInvSqrt128);
+        const uint2 packed = k3_pack4_out_u2<OUT_DT>(v0, v1, v2, v3);
+        if (aligned16) {
+            k3_store_wht128_uint4(dst_wht_row, col, lane, packed);
+        } else {
+            dst_wht_row[col + 0] = static_cast<uint16_t>(packed.x & 0xFFFFu);
+            dst_wht_row[col + 1] = static_cast<uint16_t>(packed.x >> 16);
+            dst_wht_row[col + 2] = static_cast<uint16_t>(packed.y & 0xFFFFu);
+            dst_wht_row[col + 3] = static_cast<uint16_t>(packed.y >> 16);
+        }
+        if (xsum_out != nullptr) {
+            row_sum += k3_sum_packed_u2<OUT_DT>(packed);
+        }
+    }
+
+    if (xsum_out != nullptr) {
+        row_sum = k3_wave32_sum(row_sum);
+        if (lane == 0) {
+            s_red_sum[wave] = row_sum;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float total_sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < kWavesPerBlock; ++w) {
+                total_sum += s_red_sum[w];
+            }
+            xsum_out[row] = total_sum;
+        }
+    }
+}
+
+namespace {
+
+template <K3Dtype STREAM_DT, K3Dtype OUT_DT, int BLOCKS_PER_WAVE, int R_RES>
+bool dispatch_fast_flags(const OpusK3Params& p, hipStream_t stream) noexcept {
+    const dim3 grid(static_cast<unsigned int>(p.M), 1u, 1u);
+    const dim3 block(static_cast<unsigned int>(kBlockThreads), 1u, 1u);
+    const int32_t raw_w = p.raw_read_weights ? 1 : 0;
+    const bool wn = (p.x_norm_out != nullptr);
+    const bool xs = (p.xsum_out != nullptr);
+    if (!wn && !xs) {
+        opus_k3_fused_res_rmsnorm_wht128_fast_kernel<STREAM_DT, OUT_DT, BLOCKS_PER_WAVE, R_RES, false, false>
+            <<<grid, block, 0, stream>>>(
+                p.streams, p.read_logit, p.norm_w, p.suh_f16,
+                p.x_wht_out, p.x_norm_out, p.xsum_out, p.M, p.num_res, p.eps, raw_w);
+    } else if (wn && !xs) {
+        opus_k3_fused_res_rmsnorm_wht128_fast_kernel<STREAM_DT, OUT_DT, BLOCKS_PER_WAVE, R_RES, true, false>
+            <<<grid, block, 0, stream>>>(
+                p.streams, p.read_logit, p.norm_w, p.suh_f16,
+                p.x_wht_out, p.x_norm_out, p.xsum_out, p.M, p.num_res, p.eps, raw_w);
+    } else if (!wn && xs) {
+        opus_k3_fused_res_rmsnorm_wht128_fast_kernel<STREAM_DT, OUT_DT, BLOCKS_PER_WAVE, R_RES, false, true>
+            <<<grid, block, 0, stream>>>(
+                p.streams, p.read_logit, p.norm_w, p.suh_f16,
+                p.x_wht_out, p.x_norm_out, p.xsum_out, p.M, p.num_res, p.eps, raw_w);
+    } else {
+        opus_k3_fused_res_rmsnorm_wht128_fast_kernel<STREAM_DT, OUT_DT, BLOCKS_PER_WAVE, R_RES, true, true>
+            <<<grid, block, 0, stream>>>(
+                p.streams, p.read_logit, p.norm_w, p.suh_f16,
+                p.x_wht_out, p.x_norm_out, p.xsum_out, p.M, p.num_res, p.eps, raw_w);
+    }
+    return hipGetLastError() == hipSuccess;
+}
+
+template <K3Dtype STREAM_DT, K3Dtype OUT_DT, int BLOCKS_PER_WAVE>
+bool dispatch_fast_r(const OpusK3Params& p, hipStream_t stream) noexcept {
+    switch (p.num_res) {
+        case 1:  return dispatch_fast_flags<STREAM_DT, OUT_DT, BLOCKS_PER_WAVE, 1>(p, stream);
+        case 3:  return dispatch_fast_flags<STREAM_DT, OUT_DT, BLOCKS_PER_WAVE, 3>(p, stream);
+        case 4:  return dispatch_fast_flags<STREAM_DT, OUT_DT, BLOCKS_PER_WAVE, 4>(p, stream);
+        default: return dispatch_fast_flags<STREAM_DT, OUT_DT, BLOCKS_PER_WAVE, 0>(p, stream);
+    }
+}
+
+template <K3Dtype STREAM_DT, K3Dtype OUT_DT>
+bool dispatch_typed(const OpusK3Params& p, hipStream_t stream) noexcept {
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(p.streams) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(p.x_wht_out) & 15u) == 0u) &&
+        (p.x_norm_out == nullptr || (reinterpret_cast<uintptr_t>(p.x_norm_out) & 15u) == 0u) &&
+        (p.norm_w == nullptr || (reinterpret_cast<uintptr_t>(p.norm_w) & 15u) == 0u) &&
+        (p.suh_f16 == nullptr || (reinterpret_cast<uintptr_t>(p.suh_f16) & 7u) == 0u);
+
+    if (aligned16 && p.dim == 3072) {
+        return dispatch_fast_r<STREAM_DT, OUT_DT, 3>(p, stream);
+    }
+    if (aligned16 && p.dim == 4096) {
+        return dispatch_fast_r<STREAM_DT, OUT_DT, 4>(p, stream);
+    }
+
+    const dim3 grid(static_cast<unsigned int>(p.M), 1u, 1u);
+    const dim3 block(static_cast<unsigned int>(kBlockThreads), 1u, 1u);
+    const int32_t out_aligned16 = ((reinterpret_cast<uintptr_t>(p.x_wht_out) & 15u) == 0u) ? 1 : 0;
+    opus_k3_fused_res_rmsnorm_wht128_generic_kernel<STREAM_DT, OUT_DT>
+        <<<grid, block, 0, stream>>>(
+            p.streams, p.read_logit, p.norm_w, p.suh_f16,
+            p.x_wht_out, p.x_norm_out, p.xsum_out,
+            p.M, p.dim, p.num_res, p.eps, p.raw_read_weights ? 1 : 0, out_aligned16);
+    return hipGetLastError() == hipSuccess;
+}
+
+} // namespace
+
+// ============================================================================
+// Public Launcher API
+// ============================================================================
+bool launch_opus_k3_fused_res_rmsnorm_wht128(
+    const OpusK3Params& params,
+    StreamHandle stream,
+    bool force_enable)
+{
+    if (!force_enable && !opus_k3_fused_wht_enabled()) {
+        return false;
+    }
+    if (!validate_opus_k3_params(params)) {
+        return false;
+    }
+
+    if (params.stream_dtype == K3Dtype::FP32 && params.out_dtype == K3Dtype::FP16) {
+        return dispatch_typed<K3Dtype::FP32, K3Dtype::FP16>(params, stream);
+    }
+    if (params.stream_dtype == K3Dtype::FP32 && params.out_dtype == K3Dtype::BF16) {
+        return dispatch_typed<K3Dtype::FP32, K3Dtype::BF16>(params, stream);
+    }
+    if (params.stream_dtype == K3Dtype::FP16 && params.out_dtype == K3Dtype::FP16) {
+        return dispatch_typed<K3Dtype::FP16, K3Dtype::FP16>(params, stream);
+    }
+    if (params.stream_dtype == K3Dtype::FP16 && params.out_dtype == K3Dtype::BF16) {
+        return dispatch_typed<K3Dtype::FP16, K3Dtype::BF16>(params, stream);
+    }
+    if (params.stream_dtype == K3Dtype::BF16 && params.out_dtype == K3Dtype::FP16) {
+        return dispatch_typed<K3Dtype::BF16, K3Dtype::FP16>(params, stream);
+    }
+    return dispatch_typed<K3Dtype::BF16, K3Dtype::BF16>(params, stream);
+}
+
+} // namespace opus_k3
+} // namespace nemochonk
+} // namespace hf
+
+#else  // !NEFON_OPUS_K3_HAS_HIP
+
+namespace hf {
+namespace nemochonk {
+namespace opus_k3 {
+
+bool launch_opus_k3_fused_res_rmsnorm_wht128(
+    const OpusK3Params& params,
+    StreamHandle /*stream*/,
+    bool force_enable)
+{
+    if (!force_enable && !opus_k3_fused_wht_enabled()) {
+        return false;
+    }
+    return opus_k3_fused_res_rmsnorm_wht128_cpu(params);
+}
+
+} // namespace opus_k3
+} // namespace nemochonk
+} // namespace hf
+
+#endif

@@ -5,8 +5,12 @@
 #include "nemochonk_quant.cuh"
 #include "nontemporal_load.cuh"
 #include "../exl3_sm86/mcg_codebook.cuh"
+#if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
+#include "nemochonk_opus_k2_int4_scan.cuh"
+#endif
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
@@ -10154,11 +10158,33 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
                     const uint8_t* v_row = kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES;
                     uint2 v_raw;
                     dev_memcpy(&v_raw, v_row + 128 + warp * 8, sizeof(uint2));
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+                    // Two codes per v_perm_b32: the 4 FP16 centroids are an 8-byte table (same bits as eden_v2_half).
+                    auto v2_pair = [](uint32_t w, int i) -> uint32_t {
+                        const uint32_t n = (w >> (i * 4)) & 0xFu;
+                        const uint32_t sel = ((n | (n << 14)) & 0x00030003u) * 0x0202u + 0x01000100u;
+                        return __builtin_amdgcn_perm(0x3E0B373Fu, 0xB73FBE0Bu, sel);
+                    };
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const uint32_t px = v2_pair(v_raw.x, i);
+                        const uint32_t py = v2_pair(v_raw.y, i);
+                        auto put = [&](int r, uint32_t bits) {
+                            const uint16_t b16 = static_cast<uint16_t>(bits);
+                            dev_memcpy(&u_buf.s_vt[warp][r][l16], &b16, sizeof(half));
+                        };
+                        put(2 * i,      px);
+                        put(2 * i + 1,  px >> 16);
+                        put(2 * i + 16, py);
+                        put(2 * i + 17, py >> 16);
+                    }
+#else
 #pragma unroll
                     for (int i = 0; i < 16; ++i) {
                         u_buf.s_vt[warp][i][l16]      = eden_v2_half((v_raw.x >> (i * 2)) & 3u);
                         u_buf.s_vt[warp][16 + i][l16] = eden_v2_half((v_raw.y >> (i * 2)) & 3u);
                     }
+#endif
                 } else {
                     const half hz = __float2half_rn(0.0f);
 #pragma unroll
@@ -11793,7 +11819,386 @@ static bool dsa_idx_use_mt4() {
     return on;
 }
 
-void launch_dsa_idx_score_topk(
+#if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
+static int get_opus_k2_qbits() {
+    static const int k2_qbits = []() {
+        const char* s = hf::env::get("NEFON_DSA_OPUS_K2_QBITS");
+        if (s && s[0]) {
+            const int v = std::atoi(s);
+            if (v == 8 || v == 12) return v;
+        }
+        return opus_k2::kDefaultQBits;
+    }();
+    return k2_qbits;
+}
+
+static bool get_opus_k2_warm_tau_enabled() {
+    static const bool on = []() {
+        const char* s = hf::env::get("NEFON_DSA_OPUS_K2_WARM_TAU");
+        return s && s[0] && (s[0] == '1' || s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y');
+    }();
+    return on;
+}
+
+static bool get_opus_k2_debug() {
+    static const bool on = []() {
+        const char* s = hf::env::get("NEFON_DSA_OPUS_K2_DEBUG");
+        return s && s[0] && (s[0] == '1' || s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y');
+    }();
+    return on;
+}
+
+static uint32_t get_opus_k2_cand_cap_env() {
+    static const uint32_t cap = []() -> uint32_t {
+        const char* s = hf::env::get("NEFON_DSA_OPUS_K2_CAND_CAP");
+        if (s && s[0]) {
+            const int v = std::atoi(s);
+            if (v >= 2048 && v <= 32768) return static_cast<uint32_t>(v);
+        }
+        return 0u;  // auto: sized from the context length
+    }();
+    return cap;
+}
+
+// Sizes the warm-tau sample, per-row candidate capacity and query group for up to max_seq keys.
+static bool pick_opus_k2_warm_shape(
+    int rem_m,
+    int topk,
+    int q_bits,
+    int max_seq,
+    size_t buf_bytes,
+    int& out_m_group,
+    uint32_t& out_cand_cap,
+    int& out_sample_k)
+{
+    if (rem_m <= 8 || topk <= 0 || max_seq <= topk) return false;
+    const int sample_k = opus_k2::opus_k2_pick_sample_k(static_cast<uint32_t>(max_seq));
+    uint32_t want_cap = opus_k2::opus_k2_pick_cand_cap(static_cast<uint32_t>(max_seq), topk, sample_k);
+    if (want_cap == 0u) return false;
+    if (const uint32_t env_cap = get_opus_k2_cand_cap_env(); env_cap != 0u) {
+        want_cap = std::max({env_cap, static_cast<uint32_t>(topk), static_cast<uint32_t>(sample_k / 2)});
+    }
+    const int cap_m = std::min(rem_m, 2048);
+    const int max_aligned = ((cap_m + 15) / 16) * 16;
+
+    for (int m_try = max_aligned; m_try >= 16; m_try -= 16) {
+        const auto lay = opus_k2::compute_opus_k2_scratch_layout(
+            static_cast<size_t>(m_try), static_cast<size_t>(want_cap), q_bits);
+        if (lay.valid && lay.total_bytes <= buf_bytes) {
+            out_m_group = std::min(cap_m, m_try);
+            out_cand_cap = want_cap;
+            out_sample_k = sample_k;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool try_launch_opus_k2_dense_scores(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    float* d_scores_scratch,
+    size_t score_stride,
+    int past_len,
+    int M,
+    int k_start,
+    int k_end,
+    int topk,
+    cudaStream_t stream)
+{
+    if (!opus_k2::opus_k2_env_enabled() || M <= 0 || k_end <= k_start) return false;
+    const int k2_qbits = get_opus_k2_qbits();
+    const auto lay = opus_k2::compute_opus_k2_scratch_layout(
+        static_cast<size_t>(M), /*cand_cap=*/0ULL, k2_qbits);
+    if (!lay.valid || !lay.fits_8mib) return false;
+
+    static std::mutex k2_mtx;
+    static void* k2_scratch = nullptr;
+    static size_t k2_scratch_cap = 0;
+    void* buf = nullptr;
+    size_t buf_cap = 0;
+    {
+        std::lock_guard<std::mutex> lock(k2_mtx);
+        if (k2_scratch_cap < lay.total_bytes) {
+            const size_t want = std::max<size_t>(lay.total_bytes, 512ULL << 10);
+            void* next_buf = nullptr;
+            if (cudaMalloc(&next_buf, want) != cudaSuccess) return false;
+            k2_scratch = next_buf;
+            k2_scratch_cap = want;
+        }
+        buf = k2_scratch;
+        buf_cap = k2_scratch_cap;
+    }
+
+    opus_k2::OpusK2ScanParams p{};
+    p.d_iq = iq;
+    p.d_iw_scaled = iw_scaled;
+    p.d_idx_k_i4 = idx_k_cache_bytes;
+    p.topk = topk;
+    p.M = M;
+    p.past_len = past_len;
+    p.key_base = static_cast<uint32_t>(k_start);
+    p.n_keys = static_cast<uint32_t>(k_end - k_start);
+    p.cand_cap = 0u;
+    p.q_bits = k2_qbits;
+    p.causal = true;
+    p.emit_dense_scores = true;
+    p.d_dense_scores = d_scores_scratch;
+    p.score_stride = score_stride;
+    p.d_scratch = buf;
+    p.scratch_bytes = buf_cap;
+    return opus_k2::launch_opus_k2_int4_wmma_dsa_scan(p, stream) == 0;
+}
+
+static bool try_launch_opus_k2_dense_topk_chunked(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    float* d_scores_scratch,
+    size_t scores_buf_bytes,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    int past_len,
+    int M,
+    int topk,
+    cudaStream_t stream)
+{
+    if (!opus_k2::opus_k2_env_enabled() || !iq || !iw_scaled || !idx_k_cache_bytes ||
+        !d_scores_scratch || !d_topk_idx || !d_topk_counts || M <= 8 || topk <= 0) {
+        return false;
+    }
+    DsaFastScratch* fast_sc = (topk <= DSA_STREAM_MAX_K_PUBLIC) ? get_dsa_fast_scratch(stream) : nullptr;
+    if (fast_sc == nullptr || fast_sc->stream_run_keys[0] == nullptr) return false;
+
+    const int sub_m_cap = std::min(M, 64);
+    const size_t max_k_raw = (scores_buf_bytes / (static_cast<size_t>(sub_m_cap) * sizeof(float))) & ~static_cast<size_t>(127);
+    const int k_chunk_cap = static_cast<int>(std::min<size_t>(max_k_raw, static_cast<size_t>(kStreamIndexKeyBlock)));
+    if (k_chunk_cap < 256) return false;
+
+    for (int off = 0; off < M; off += sub_m_cap) {
+        const int sm = std::min(sub_m_cap, M - off);
+        const int past_q = past_len + off;
+        const int max_seq_q = past_q + sm;
+        const float* iq_q = iq + static_cast<size_t>(off) * static_cast<size_t>(4 * 128);
+        const float* iw_q = iw_scaled + static_cast<size_t>(off) * 4ULL;
+        int32_t* out_idx_q = d_topk_idx + static_cast<size_t>(off) * static_cast<size_t>(topk);
+        int32_t* out_cnt_q = d_topk_counts + off;
+
+        if (max_seq_q <= topk) {
+            const int blocks = (sm + 255) / 256;
+            dsa_idx_dense_counts_kernel<<<blocks, 256, 0, stream>>>(out_cnt_q, past_q, sm);
+            continue;
+        }
+        if (max_seq_q <= k_chunk_cap) {
+            const size_t stride = static_cast<size_t>(max_seq_q);
+            if (!try_launch_opus_k2_dense_scores(
+                    iq_q, iw_q, idx_k_cache_bytes, d_scores_scratch, stride,
+                    past_q, sm, 0, max_seq_q, topk, stream)) {
+                return false;
+            }
+            const int num_b = std::max(1, std::min(32, (max_seq_q + 511) / 512));
+            dsa_idx_topk_hist11_t_kernel<float><<<dim3(num_b, sm), 256, 0, stream>>>(
+                d_scores_scratch, fast_sc->idx_hist, past_q, sm, topk, stride,
+                nullptr, nullptr, 0, max_seq_q, nullptr);
+            dsa_idx_topk_find_cut11_kernel<<<sm, 256, 0, stream>>>(
+                fast_sc->idx_hist, fast_sc->idx_meta, out_cnt_q, past_q, sm, topk,
+                nullptr, nullptr, 0, max_seq_q, nullptr);
+            dsa_idx_topk_partition11_t_kernel<float><<<dim3(num_b, sm), 256, 0, stream>>>(
+                d_scores_scratch, fast_sc->idx_meta, out_idx_q,
+                fast_sc->cand_keys, fast_sc->cand_idx, past_q, sm, topk, stride,
+                nullptr, nullptr, 0, max_seq_q, nullptr);
+            dsa_idx_topk_finish_cut_t_kernel<float><<<sm, 256, 0, stream>>>(
+                d_scores_scratch, fast_sc->idx_meta, fast_sc->cand_keys, fast_sc->cand_idx,
+                out_idx_q, out_cnt_q, past_q, sm, topk, stride,
+                nullptr, nullptr, 0, max_seq_q, nullptr);
+            continue;
+        }
+
+        int cur_slot = 0;
+        int chunk_idx = 0;
+        for (int k_start = 0; k_start < max_seq_q; k_start += k_chunk_cap, ++chunk_idx) {
+            const int k_end = std::min(k_start + k_chunk_cap, max_seq_q);
+            const int k_len = k_end - k_start;
+            const bool is_first = (chunk_idx == 0);
+            const bool is_last  = (k_end >= max_seq_q);
+            const size_t stride = static_cast<size_t>(k_len);
+            if (!try_launch_opus_k2_dense_scores(
+                    iq_q, iw_q, idx_k_cache_bytes, d_scores_scratch, stride,
+                    past_q, sm, k_start, k_end, topk, stream)) {
+                return false;
+            }
+            const int num_b = std::max(1, std::min(32, (k_len + 511) / 512));
+            dsa_idx_topk_hist11_t_kernel<float><<<dim3(num_b, sm), 256, 0, stream>>>(
+                d_scores_scratch, fast_sc->idx_hist, past_q, sm, topk, stride,
+                nullptr, nullptr, k_start, k_end, nullptr);
+            dsa_idx_topk_find_cut11_kernel<<<sm, 256, 0, stream>>>(
+                fast_sc->idx_hist, fast_sc->idx_meta, out_cnt_q, past_q, sm, topk,
+                nullptr, nullptr, k_start, k_end, nullptr);
+            dsa_idx_topk_partition11_t_kernel<float><<<dim3(num_b, sm), 256, 0, stream>>>(
+                d_scores_scratch, fast_sc->idx_meta, out_idx_q,
+                fast_sc->cand_keys, fast_sc->cand_idx, past_q, sm, topk, stride,
+                nullptr, nullptr, k_start, k_end, nullptr);
+            dsa_idx_topk_finish_cut_t_kernel<float><<<sm, 256, 0, stream>>>(
+                d_scores_scratch, fast_sc->idx_meta, fast_sc->cand_keys, fast_sc->cand_idx,
+                out_idx_q, out_cnt_q, past_q, sm, topk, stride,
+                nullptr, nullptr, k_start, k_end, nullptr);
+            const int in_slot  = is_first ? 0 : cur_slot;
+            const int out_slot = is_first ? 0 : (cur_slot ^ 1);
+            dsa_idx_stream_merge_chunk_t_kernel<float><<<sm, 256, 0, stream>>>(
+                d_scores_scratch,
+                fast_sc->stream_run_keys[in_slot],
+                fast_sc->stream_run_idx[in_slot],
+                fast_sc->stream_run_cnt[in_slot],
+                fast_sc->stream_run_keys[out_slot],
+                fast_sc->stream_run_idx[out_slot],
+                fast_sc->stream_run_cnt[out_slot],
+                out_idx_q, out_cnt_q,
+                past_q, sm, topk, stride,
+                k_start, k_end, is_first, is_last, nullptr);
+            if (!is_first) cur_slot ^= 1;
+        }
+    }
+    return true;
+}
+
+static bool try_launch_opus_k2_warm_topk(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    void* d_scores_scratch,
+    size_t scores_buf_bytes,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    int past_len,
+    int M,
+    int max_seq,
+    int topk,
+    uint32_t cand_cap,
+    int sample_k,
+    cudaStream_t stream)
+{
+    if (!opus_k2::opus_k2_env_enabled() || !get_opus_k2_warm_tau_enabled()) return false;
+    if (!iq || !iw_scaled || !idx_k_cache_bytes || !d_scores_scratch || !d_topk_idx || !d_topk_counts) {
+        return false;
+    }
+    if (M <= 8 || M > 2048 || topk <= 0 || max_seq <= topk * 2) return false;
+    if (((reinterpret_cast<uintptr_t>(iq) & 15ULL) != 0ULL) ||
+        ((reinterpret_cast<uintptr_t>(d_scores_scratch) & 15ULL) != 0ULL)) {
+        return false;
+    }
+
+    const int q_bits = get_opus_k2_qbits();
+    const auto lay = opus_k2::compute_opus_k2_scratch_layout(
+        static_cast<size_t>(M), static_cast<size_t>(cand_cap), q_bits);
+    if (!lay.valid || scores_buf_bytes < lay.total_bytes) return false;
+
+    static const bool strict_fallback = opus_k2::opus_k2_strict_fallback_env_enabled();
+    const bool debug_on = get_opus_k2_debug();
+
+    opus_k2::OpusK2ScanParams p{};
+    p.d_iq = iq;
+    p.d_iw_scaled = iw_scaled;
+    p.d_idx_k_i4 = idx_k_cache_bytes;
+    // Estimated tau: keeps ~topk + slack keys per row. The guaranteed bounds (topk-th of 4096 samples,
+    // previous row's top-k minimum) kept ~max_seq/2 keys and overflowed cand_cap on nearly every row.
+    // Rows with cand_cnt < topk are recomputed exactly by the overflow rescue below.
+    p.strided_sample_k = sample_k;
+    p.strided_rank_z = opus_k2::kWarmRankZ;
+    p.topk = topk;
+    p.M = M;
+    p.past_len = past_len;
+    p.key_base = 0u;
+    p.n_keys = static_cast<uint32_t>(max_seq);
+    p.cand_cap = cand_cap;
+    p.q_bits = q_bits;
+    p.causal = true;
+    p.emit_dense_scores = false;
+    p.tau_margin = 0.0f;
+    p.allow_large_scratch = (lay.total_bytes > opus_k2::kMaxScratchBytes);
+    p.d_scratch = d_scores_scratch;
+    p.scratch_bytes = scores_buf_bytes;
+
+    if (opus_k2::launch_opus_k2_int4_wmma_dsa_scan(p, stream) != 0) return false;
+
+    uint8_t* base = static_cast<uint8_t*>(d_scores_scratch);
+    uint8_t* d_qn = base + lay.qn_offset;
+    float* d_q_half_sc = reinterpret_cast<float*>(base + lay.q_half_sc_offset);
+    int32_t* d_q_bias = reinterpret_cast<int32_t*>(base + lay.q_bias_offset);
+    float* d_w_copy = reinterpret_cast<float*>(base + lay.w_offset);
+    uint32_t* d_cand_cnt = reinterpret_cast<uint32_t*>(base + lay.cand_cnt_offset);
+    uint32_t* d_overflow = reinterpret_cast<uint32_t*>(base + lay.overflow_offset);
+    opus_k2::OpusK2Cand* d_cands = reinterpret_cast<opus_k2::OpusK2Cand*>(base + lay.cands_offset);
+
+    auto log_debug = [&](uint32_t h_ov) {
+        if (!debug_on) return;
+        std::vector<uint32_t> h_cnt(static_cast<size_t>(M), 0u);
+        if (cudaMemcpyAsync(h_cnt.data(), d_cand_cnt, static_cast<size_t>(M) * sizeof(uint32_t),
+                            cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+            cudaStreamSynchronize(stream) == cudaSuccess) {
+            uint32_t mn = 0xFFFFFFFFu, mx = 0u, n_ov_rows = 0u;
+            uint64_t sum = 0u;
+            for (int i = 0; i < M; ++i) {
+                const uint32_t c = h_cnt[i];
+                if (c == 0xFFFFFFFFu || c > cand_cap) {
+                    ++n_ov_rows;
+                } else {
+                    mn = std::min(mn, c);
+                    mx = std::max(mx, c);
+                    sum += c;
+                }
+            }
+            static std::atomic<int> dbg_prints{0};
+            if (h_ov != 0u || n_ov_rows != 0u || dbg_prints.fetch_add(1) < 16) {
+                const uint32_t ok_rows = static_cast<uint32_t>(M) - n_ov_rows;
+                std::fprintf(stderr,
+                    "[opus_k2_debug] M=%d max_seq=%d cap=%u sample=%d ov=%u ov_rows=%u cand_min=%u cand_avg=%llu cand_max=%u\n",
+                    M, max_seq, cand_cap, sample_k,
+                    h_ov, n_ov_rows, (ok_rows ? mn : 0u),
+                    static_cast<unsigned long long>(ok_rows ? (sum / ok_rows) : 0ULL), mx);
+            }
+        }
+    };
+
+    if (strict_fallback) {
+        if (opus_k2::launch_opus_k2_select_topk_from_cands(
+                d_cands, d_cand_cnt, d_overflow, cand_cap, topk, past_len, M,
+                d_topk_idx, d_topk_counts, stream, nullptr, /*mark_overflow_rows=*/false) != 0) {
+            return false;
+        }
+        uint32_t h_ov = 0u;
+        if (cudaMemcpyAsync(&h_ov, d_overflow, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            return false;
+        }
+        if (debug_on) log_debug(h_ov);
+        return h_ov == 0u;
+    }
+
+    if (opus_k2::launch_opus_k2_select_topk_from_cands(
+            d_cands, d_cand_cnt, d_overflow, cand_cap, topk, past_len, M,
+            d_topk_idx, d_topk_counts, stream, nullptr, /*mark_overflow_rows=*/true) != 0) {
+        return false;
+    }
+    if (debug_on) {
+        uint32_t h_ov = 0u;
+        if (cudaMemcpyAsync(&h_ov, d_overflow, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+            cudaStreamSynchronize(stream) == cudaSuccess) {
+            log_debug(h_ov);
+        }
+    }
+    if (opus_k2::launch_opus_k2_overflow_row_fallback(
+            d_qn, d_q_half_sc, d_q_bias, d_w_copy, idx_k_cache_bytes, nullptr,
+            d_cands, d_cand_cnt, d_overflow, cand_cap, M, past_len,
+            0u, static_cast<uint32_t>(max_seq), topk, q_bits, true,
+            d_topk_idx, d_topk_counts, stream) != 0) {
+        return false;
+    }
+    return true;
+}
+#endif
+
+static void launch_dsa_idx_score_topk_impl(
     const float* iq,
     const float* iw_scaled,
     const uint8_t* idx_k_cache_bytes,
@@ -11804,7 +12209,8 @@ void launch_dsa_idx_score_topk(
     cudaStream_t stream,
     bool idx_int4,
     bool already_flushed,
-    const int32_t* d_row_lens)
+    const int32_t* d_row_lens,
+    bool allow_k2_warm)
 {
     if (M <= 0) {
         return;
@@ -11817,17 +12223,23 @@ void launch_dsa_idx_score_topk(
 
     const int max_seq = past_len + M;
     const size_t score_stride = static_cast<size_t>(max_seq);
-    // Keep M=1 decode wide across key tiles (up to 256 CTAs), while bounding M>1 prefill
-    // grid width to 32 tiles/token (up to 16K CTAs at M=512 instead of 131K CTAs).
-    const int tile_cap = (M > 1) ? 32 : 256;
-    const int num_k_tiles = std::max(1, std::min((max_seq + 7) / 8, tile_cap));
-    const dim3 score_grid(num_k_tiles, M);
 
 #if defined(__HIP_PLATFORM_AMD__)
     if (!already_flushed) maybe_sync_dsa_idx_amd(stream, M, "launch_dsa_idx_score_topk");
 #else
     (void)already_flushed;
 #endif
+
+    // Non-streaming launch_dsa_idx_score_topk_impl guarantees populated dense d_scores_scratch
+    // (used by parity tests and callers inspecting raw scores); K2 warm-tau (zero-dense-score)
+    // runs exclusively in launch_dsa_idx_score_topk_stream_impl where d_scores_scratch is scratch.
+    (void)allow_k2_warm;
+
+    // Keep M=1 decode wide across key tiles (up to 256 CTAs), while bounding M>1 prefill
+    // grid width to 32 tiles/token (up to 16K CTAs at M=512 instead of 131K CTAs).
+    const int tile_cap = (M > 1) ? 32 : 256;
+    const int num_k_tiles = std::max(1, std::min((max_seq + 7) / 8, tile_cap));
+    const dim3 score_grid(num_k_tiles, M);
 
     DsaFastScratch* fast_sc = (M <= DSA_FAST_MAX_M && max_seq >= 2048)
         ? get_dsa_fast_scratch(stream) : nullptr;
@@ -11876,6 +12288,12 @@ void launch_dsa_idx_score_topk(
                     break;
             }
         } else if (idx_h == 4 && M > 8) {
+#if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
+            const bool k2_done = try_launch_opus_k2_dense_scores(
+                iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, score_stride,
+                past_len, M, 0, max_seq, topk, stream);
+            if (!k2_done) {
+#endif
             static const bool use_tiled16_i4 = []() {
                 const char* s = hf::env::get("NEFON_DSA_IDX_TILED");
                 return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
@@ -11941,6 +12359,9 @@ void launch_dsa_idx_score_topk(
                     iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch,
                     past_len, M, idx_h, topk, score_stride);
             }
+#if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
+            }
+#endif
         } else {
             dsa_idx_score_d128_i4_kernel<<<score_grid, 256, 0, stream>>>(
                 iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch,
@@ -12032,6 +12453,25 @@ void launch_dsa_idx_score_topk(
             d_scores_scratch, d_topk_idx, d_topk_counts, past_len, M, topk, score_stride,
             nullptr, nullptr, d_row_lens);
     }
+}
+
+void launch_dsa_idx_score_topk(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    float* d_scores_scratch,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    int past_len, int M, int idx_h, int idx_d, int topk,
+    cudaStream_t stream,
+    bool idx_int4,
+    bool already_flushed,
+    const int32_t* d_row_lens)
+{
+    launch_dsa_idx_score_topk_impl(
+        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, d_topk_idx, d_topk_counts,
+        past_len, M, idx_h, idx_d, topk, stream, idx_int4, already_flushed, d_row_lens,
+        /*allow_k2_warm=*/true);
 }
 
 void launch_dsa_idx_score_topk_bf16(
@@ -14251,6 +14691,21 @@ void launch_dsa_idx_score_topk_stream_impl(
         const int k_len = k_end - k_start;
         const size_t score_stride = static_cast<size_t>(k_len);
         bool hist_already_fused = false;
+#if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
+        bool k2_done = false;
+        if constexpr (!kBf16Out) {
+            if (idx_int4 && idx_d == 128 && idx_h == 4 && sm > 8 &&
+                try_launch_opus_k2_dense_scores(
+                    iq_q, iw_q, idx_k_cache_bytes,
+                    reinterpret_cast<float*>(d_scores_scratch), score_stride,
+                    past_q, sm, k_start, k_end, topk, stream)) {
+                k2_done = true;
+            }
+        }
+        if (k2_done) {
+            hist_already_fused = false;
+        } else
+#endif
 #if NEFON_HAS_IDX_WMMA_I4
         if (idx_int4 && idx_d == 128 && idx_h == 4 && sm > 8 && use_wmma_i4 && nefon_gpu_supports_tensor_f16()) {
             const half* iq_q16 = nullptr;
@@ -14339,8 +14794,15 @@ void launch_dsa_idx_score_topk_stream_impl(
     // plus the tail of d_scores_scratch and sizes B_K dynamically so M <= 512 completes in a
     // single idx_k sweep (eliminates the old M_group=320 -> 320+192 double sweep!).
     const int total_pos_ko = past_len + M;
-    const bool ko_eligible = (key_outer_mode == 2) ||
-        (key_outer_mode == 1 && (total_pos_ko >= 262144 || is_ptr_host_memory(idx_k_cache_bytes)));
+    bool skip_ko_for_k2 = false;
+#if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
+    skip_ko_for_k2 = opus_k2::opus_k2_env_enabled() && (key_outer_mode != 2) &&
+                     idx_int4 && idx_d == 128 && idx_h == 4 && d_row_lens == nullptr &&
+                     (total_pos_ko > topk * 2) && (scores_buf_bytes >= opus_k2::kMaxScratchBytes);
+#endif
+    const bool ko_eligible = !skip_ko_for_k2 &&
+        ((key_outer_mode == 2) ||
+         (key_outer_mode == 1 && (total_pos_ko >= 262144 || is_ptr_host_memory(idx_k_cache_bytes))));
     if (ko_eligible && M >= 128 && total_pos_ko > kKeyOuterBK &&
         topk > 0 && topk <= DSA_STREAM_MAX_K_PUBLIC && d_row_lens == nullptr) {
         auto align256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
@@ -14513,7 +14975,72 @@ void launch_dsa_idx_score_topk_stream_impl(
         }
     }
 
-    for (int off = 0; off < M; off += M_Q) {
+    int stream_start_off = 0;
+#if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
+    // Zero-dense-score K2 warm-tau candidate Top-K: groups are independent (tau comes from a key sample,
+    // not from the previous group), with graceful streaming fallback if the buffer is too tight.
+    if (opus_k2::opus_k2_env_enabled() && get_opus_k2_warm_tau_enabled() &&
+        idx_int4 && idx_d == 128 && idx_h == 4 && M > 8 &&
+        d_row_lens == nullptr && (past_len + M) > topk * 2) {
+        int k2_m_grp = 0;
+        uint32_t k2_cap = 0u;
+        int k2_sample = 0;
+        if (pick_opus_k2_warm_shape(M, topk, get_opus_k2_qbits(), past_len + M, scores_buf_bytes,
+                                    k2_m_grp, k2_cap, k2_sample)) {
+            bool k2_completed = true;
+            int step_m = 0;
+            for (int off = 0; off < M; off += step_m) {
+                step_m = std::min(k2_m_grp, M - off);
+                const int sm = step_m;
+                const int past_q = past_len + off;
+                const int max_seq_q = past_q + sm;
+                const float* iq_q = iq + static_cast<size_t>(off) * static_cast<size_t>(idx_h * idx_d);
+                const float* iw_q = iw_scaled + static_cast<size_t>(off) * static_cast<size_t>(idx_h);
+                int32_t* out_idx_q = d_topk_idx + static_cast<size_t>(off) * static_cast<size_t>(topk);
+                int32_t* out_cnt_q = d_topk_counts + off;
+                if (max_seq_q <= topk) {
+                    const int blocks = (sm + 255) / 256;
+                    dsa_idx_dense_counts_kernel<<<blocks, 256, 0, stream>>>(out_cnt_q, past_q, sm);
+                    continue;
+                }
+                if (!try_launch_opus_k2_warm_topk(
+                        iq_q, iw_q, idx_k_cache_bytes,
+                        d_scores_scratch, scores_buf_bytes,
+                        out_idx_q, out_cnt_q,
+                        past_q, sm, max_seq_q, topk,
+                        k2_cap, k2_sample, stream)) {
+                    if (!try_launch_opus_k2_dense_topk_chunked(
+                            iq_q, iw_q, idx_k_cache_bytes,
+                            reinterpret_cast<float*>(d_scores_scratch), scores_buf_bytes,
+                            out_idx_q, out_cnt_q,
+                            past_q, sm, topk, stream)) {
+                        const size_t need_bytes = static_cast<size_t>(sm) * static_cast<size_t>(max_seq_q) * sizeof(ScoreT);
+                        if (max_seq_q <= B_K && need_bytes <= scores_buf_bytes) {
+                            if constexpr (kBf16Out) {
+                                launch_dsa_idx_score_topk_bf16(
+                                    iq_q, iw_q, idx_k_cache_bytes, reinterpret_cast<uint16_t*>(d_scores_scratch),
+                                    out_idx_q, out_cnt_q, past_q, sm, idx_h, idx_d, topk, stream, idx_int4, true, nullptr);
+                            } else {
+                                launch_dsa_idx_score_topk_impl(
+                                    iq_q, iw_q, idx_k_cache_bytes, reinterpret_cast<float*>(d_scores_scratch),
+                                    out_idx_q, out_cnt_q, past_q, sm, idx_h, idx_d, topk, stream, idx_int4, true, nullptr,
+                                    /*allow_k2_warm=*/false);
+                            }
+                        } else {
+                            stream_start_off = off;
+                            k2_completed = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (k2_completed) return;
+        }
+    }
+#endif
+
+    bool prev_tile_valid = false;
+    for (int off = stream_start_off; off < M; off += M_Q) {
         const int sm = std::min(M_Q, M - off);
         const int past_q = past_len + off;
         const int max_seq_q = past_q + sm;
@@ -14540,10 +15067,12 @@ void launch_dsa_idx_score_topk_stream_impl(
                     iq_q, iw_q, idx_k_cache_bytes, reinterpret_cast<uint16_t*>(d_scores_scratch),
                     out_idx_q, out_cnt_q, past_q, sm, idx_h, idx_d, topk, stream, idx_int4, true, d_row_lens_q);
             } else {
-                launch_dsa_idx_score_topk(
+                launch_dsa_idx_score_topk_impl(
                     iq_q, iw_q, idx_k_cache_bytes, reinterpret_cast<float*>(d_scores_scratch),
-                    out_idx_q, out_cnt_q, past_q, sm, idx_h, idx_d, topk, stream, idx_int4, true, d_row_lens_q);
+                    out_idx_q, out_cnt_q, past_q, sm, idx_h, idx_d, topk, stream, idx_int4, true, d_row_lens_q,
+                    /*allow_k2_warm=*/false);
             }
+            prev_tile_valid = (d_row_lens_q == nullptr);
             continue;
         }
 
@@ -14557,10 +15086,12 @@ void launch_dsa_idx_score_topk_stream_impl(
                         iq_q, iw_q, idx_k_cache_bytes, reinterpret_cast<uint16_t*>(d_scores_scratch),
                         out_idx_q, out_cnt_q, past_q, sm, idx_h, idx_d, topk, stream, idx_int4, true, d_row_lens_q);
                 } else {
-                    launch_dsa_idx_score_topk(
+                    launch_dsa_idx_score_topk_impl(
                         iq_q, iw_q, idx_k_cache_bytes, reinterpret_cast<float*>(d_scores_scratch),
-                        out_idx_q, out_cnt_q, past_q, sm, idx_h, idx_d, topk, stream, idx_int4, true, d_row_lens_q);
+                        out_idx_q, out_cnt_q, past_q, sm, idx_h, idx_d, topk, stream, idx_int4, true, d_row_lens_q,
+                        /*allow_k2_warm=*/false);
                 }
+                prev_tile_valid = (d_row_lens_q == nullptr);
                 continue;
             }
             throw std::runtime_error("launch_dsa_idx_score_topk_stream_impl: DsaFastScratch unavailable for StreamIndex merge");
@@ -14602,6 +15133,7 @@ void launch_dsa_idx_score_topk_stream_impl(
                 k_start, k_end, is_first, is_last, d_row_lens_q);
             if (!is_first) cur_slot ^= 1;
         }
+        prev_tile_valid = (d_row_lens_q == nullptr);
     }
 }
 

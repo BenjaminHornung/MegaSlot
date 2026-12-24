@@ -650,6 +650,33 @@ constexpr bool engine_has_verify_row_logits() noexcept {
 }
 
 template <typename Eng>
+constexpr bool engine_verify_draft_sampled_supports_logits() noexcept {
+    return requires(Eng& e,
+                    int64_t pending,
+                    const int64_t* draft64,
+                    int k,
+                    const NemoChonkSampleParams& sp,
+                    bool return_logits) {
+        e.verify_draft_tokens_sampled(pending, draft64, k, sp, return_logits);
+    };
+}
+
+template <typename Eng>
+NemoChonkVerifyResult engine_verify_draft_sampled(Eng& eng,
+                                                  int64_t pending,
+                                                  const int64_t* draft64,
+                                                  int k,
+                                                  const NemoChonkSampleParams& sp,
+                                                  bool return_logits) {
+    if constexpr (engine_verify_draft_sampled_supports_logits<Eng>()) {
+        return eng.verify_draft_tokens_sampled(pending, draft64, k, sp, return_logits);
+    } else {
+        (void)return_logits;
+        return eng.verify_draft_tokens_sampled(pending, draft64, k, sp);
+    }
+}
+
+template <typename Eng>
 const float* engine_verify_row_logits(const Eng& eng, int row, int vocab_size) noexcept {
     if (row < 0 || vocab_size <= 0) return nullptr;
     if constexpr (requires { eng.host_verify_logits_row(row); }) {
@@ -3066,9 +3093,14 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
         const int step_mtp_k_cap = adaptive_mtp_k_enabled
             ? std::min({eff_mtp_k, eff_verify_k, adaptive_mtp_ctrl.current_k()})
             : eff_mtp_k;
+        using EngT = std::decay_t<decltype(engine_)>;
+        const bool has_verify_row_logits = engine_has_verify_row_logits<EngT>();
         const bool spec_logprobs_ok =
             !params.return_logprobs ||
-            (step_greedy_fast && engine_has_verify_row_logits<std::decay_t<decltype(engine_)>>());
+            (has_verify_row_logits &&
+             (step_greedy_fast ||
+              (!step_grammar && !step_nowait && !has_penalties && params.logit_bias.empty() &&
+               engine_verify_draft_sampled_supports_logits<EngT>())));
         if (!force_tool.active() && !step_grammar && !clm_residual_here &&
             spec_logprobs_ok &&
             max_dk >= 1 && (can_mtp || can_ngram || can_gaad || can_clm_spec)) {
@@ -3394,9 +3426,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation(
                 } else {
                     int64_t draft64[kMaxSpecDraft] = {};
                     for (int i = 0; i < dk; ++i) draft64[i] = static_cast<int64_t>(draft_buf[i]);
-                    const NemoChonkVerifyResult svr = engine_.verify_draft_tokens_sampled(
-                        next_tok, draft64, dk,
-                        make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit));
+                    const NemoChonkVerifyResult svr = engine_verify_draft_sampled(
+                        engine_, next_tok, draft64, dk,
+                        make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit),
+                        /*return_logits=*/params.return_logprobs);
                     vr.n_accepted = std::clamp(svr.accepted, 0, dk);
                     for (int i = 0; i < vr.n_accepted; ++i) vr.accepted[i] = draft_buf[i];
                     vr.next_tok = svr.next_token;

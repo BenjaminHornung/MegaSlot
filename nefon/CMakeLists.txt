@@ -152,10 +152,22 @@ if(NEFON_USE_HIP)
     set_source_files_properties(
         csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu
         csrc/nemochonk/nemochonk_gdp_wy_wmma.cu
+        csrc/nemochonk/nemochonk_opus_k1_moe_wmma.cu
+        csrc/nemochonk/nemochonk_opus_k2_int4_scan.cu
+        csrc/nemochonk/nemochonk_opus_k3_fused_norm_wht.cu
         PROPERTIES
             LANGUAGE HIP
             COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0>"
     )
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        # W12-1 / W14-1 / W14-4: Enable host-only AVX-512 + VNNI + F16C for the
+        # Ryzen 9 7950X3D co-processor DSA indexer & Sparse MQA inside nemochonk_engine.cu.
+        set_source_files_properties(
+            csrc/nemochonk/nemochonk_engine.cu
+            PROPERTIES
+                COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-Xarch_host;-mavx512f;-Xarch_host;-mavx512dq;-Xarch_host;-mavx512vl;-Xarch_host;-mavx512bw;-Xarch_host;-mavx512vnni;-Xarch_host;-mf16c>"
+        )
+    endif()
 endif()
 
 add_library(nefon_core STATIC ${NEFON_CORE_SOURCES})
@@ -169,13 +181,17 @@ endif()
 if(NEFON_USE_HIP)
     target_sources(nefon_core PRIVATE
         csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu
-        csrc/nemochonk/nemochonk_gdp_wy_wmma.cu)
+        csrc/nemochonk/nemochonk_gdp_wy_wmma.cu
+        csrc/nemochonk/nemochonk_opus_k1_moe_wmma.cu
+        csrc/nemochonk/nemochonk_opus_k2_int4_scan.cu
+        csrc/nemochonk/nemochonk_opus_k3_fused_norm_wht.cu)
     target_include_directories(nefon_core BEFORE PUBLIC ${NEFON_HIP_COMPAT_DIR})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
     target_compile_definitions(nefon_core PUBLIC
         NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1
         NEFON_HAS_V7_RDNA3_KERNELS=1
-        NEFON_HAS_GDP_WY_WMMA=1)
+        NEFON_HAS_GDP_WY_WMMA=1
+        NEFON_HAS_OPUS_K1_K2_K3=1)
     if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx12")
         target_compile_definitions(nefon_core PUBLIC NEFON_HIP_WMMA_GFX12=1)
     elseif(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
@@ -994,6 +1010,30 @@ if(BUILD_TESTING)
     endif()
     target_link_libraries(test_avx512_sparse_mqa_cpu PRIVATE Threads::Threads)
     add_test(NAME test_avx512_sparse_mqa_cpu COMMAND test_avx512_sparse_mqa_cpu)
+
+    # CPU-only: Wave-15 Opus 5.6 K1 Fused EXL3-WMMA MoE Prefill & W2 2^-3/2^6 Overflow Safety.
+    add_executable(test_opus_k1_moe_wmma_cpu tests/test_opus_k1_moe_wmma_cpu.cpp)
+    target_include_directories(test_opus_k1_moe_wmma_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_opus_k1_moe_wmma_cpu COMMAND test_opus_k1_moe_wmma_cpu)
+
+    # CPU-only: Wave-15 Opus 5.6 K2 INT4-WMMA DSA Prefill Scan & Warm Threshold.
+    add_executable(test_opus_k2_int4_scan_cpu tests/test_opus_k2_int4_scan_cpu.cpp)
+    target_include_directories(test_opus_k2_int4_scan_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_opus_k2_int4_scan_cpu COMMAND test_opus_k2_int4_scan_cpu)
+
+    # CPU-only: Wave-15 Opus 5.6 K3 Fused Wide-Res + RMSNorm + suh + WHT-128.
+    add_executable(test_opus_k3_fused_norm_wht_cpu tests/test_opus_k3_fused_norm_wht_cpu.cpp)
+    target_include_directories(test_opus_k3_fused_norm_wht_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_opus_k3_fused_norm_wht_cpu COMMAND test_opus_k3_fused_norm_wht_cpu)
+
+    # CPU-only: Wave-15 Opus 5.6 15-Subset-Norm 0-FN, 8M Index-Speculation, KKT VRAM & W2 Rescaler.
+    add_executable(test_opus_prefill_bridge_cpu tests/test_opus_prefill_bridge_cpu.cpp)
+    target_include_directories(test_opus_prefill_bridge_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_opus_prefill_bridge_cpu COMMAND test_opus_prefill_bridge_cpu)
 
     # CPU-only: Wave-3B GDP-H3 chunkwise WY shadow-slot recurrence suite.
     add_executable(test_gdp_wy_shadow_cpu tests/test_gdp_wy_shadow_cpu.cpp)

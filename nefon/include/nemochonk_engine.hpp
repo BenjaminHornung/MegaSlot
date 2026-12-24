@@ -137,7 +137,7 @@ public:
     static constexpr int DEFAULT_MAX_SPEC_K = 6;
     static constexpr int MIN_VERIFY_BUF_ROWS = 8; // B=8 single-batch decode buffers (+0.5625 MiB d_logits_)
 
-    NemoChonkEngine() = default;
+    NemoChonkEngine();
     ~NemoChonkEngine();
 
     NemoChonkEngine(const NemoChonkEngine&) = delete;
@@ -399,7 +399,8 @@ public:
         int64_t pending_token,
         const int64_t* draft_ids,
         int draft_k,
-        const NemoChonkSampleParams& sp);
+        const NemoChonkSampleParams& sp,
+        bool return_logits = false);
 
     int draft_mtp(
         int64_t last_token,
@@ -1259,12 +1260,24 @@ private:
     RuntimeLoRAManager rt_lora_;
     bool dp_mtp_tree_enabled_ = false;
     dp_tree::DpMtpTreePolicy dp_mtp_tree_policy_{};
-    // R12-2 Pre-Flight 4M/8M Pageable Router
+    // R12-2 / W14-4 Pre-Flight 4M/8M Unpinned DDR5 Router (NEFON_LONGCTX_PAGEABLE_8M=1)
     bool longctx_pageable_8m_active_ = false;
     LazyChunkedKvPool lazy_kv_pool_{};
     LazyChunkedKvPool lazy_idx_pool_{};
     size_t pageable_kv_stage_bytes_ = 0;
     size_t pageable_idx_stage_bytes_ = 0;
+    uint8_t* h_dsa_kv_pageable_ = nullptr;       // mmap+THP unpinned DDR5 (0 B pinned!)
+    size_t dsa_kv_pageable_bytes_ = 0;
+    uint8_t* h_dsa_idx_k_pageable_ = nullptr;    // mmap+THP unpinned DDR5 (0 B pinned!)
+    size_t dsa_idx_k_pageable_bytes_ = 0;
+    uint8_t* h_pageable_kv_bounce_ = nullptr;    // <= 16 MiB pinned staging bounce
+    uint8_t* d_pageable_kv_bounce_ = nullptr;    // mapped device view of h_pageable_kv_bounce_
+    size_t pageable_kv_bounce_bytes_ = 0;
+    int pageable_kv_bounce_rows_ = 0;
+    uint8_t* h_pageable_idx_bounce_ = nullptr;   // <= 16 MiB pinned staging bounce
+    uint8_t* d_pageable_idx_bounce_ = nullptr;   // mapped device view of h_pageable_idx_bounce_
+    size_t pageable_idx_bounce_bytes_ = 0;
+    int pageable_idx_bounce_rows_ = 0;
     int psr_cap_ = 0;
     int psr_protect_ = 2;
     bool psr_strict_zero_ = false;
@@ -1347,6 +1360,22 @@ private:
     float* h_cpu_idx_w_ = nullptr;
     int32_t* h_cpu_idx_topk_ = nullptr;
     int32_t* h_cpu_idx_count_ = nullptr;
+    // W14-4: W14-1 AVX-512 EDEN-K4V2 CPU Sparse MQA (NEFON_DSA_MQA_CPU_AVX512=0/1; auto-ON for 4M/8M unpinned DDR5)
+    bool dsa_mqa_cpu_avx512_ = false;
+    struct CpuMqaState;
+    std::unique_ptr<CpuMqaState> cpu_mqa_state_;
+    float* h_cpu_mqa_q_ = nullptr;         // [n_heads * head_dim] pinned
+    float* h_cpu_mqa_out_ = nullptr;       // [n_heads * head_dim] pinned
+    int32_t* h_cpu_mqa_topk_ = nullptr;    // [dsa_topk] pinned
+    int32_t* h_cpu_mqa_count_ = nullptr;   // [1] pinned
+    std::vector<int32_t> h_cpu_mqa_dense_ids_;
+    std::vector<float> h_cpu_mqa_prefill_q_;
+    std::vector<float> h_cpu_mqa_prefill_out_;
+    std::vector<float> h_cpu_mqa_prefill_idx_q_;
+    std::vector<float> h_cpu_mqa_prefill_idx_w_;
+    std::vector<int32_t> h_cpu_mqa_prefill_topk_;
+    std::vector<int32_t> h_cpu_mqa_prefill_counts_;
+    std::vector<float> h_dsa_per_head_alpha_;
 
     // Wire B: Opt-in Live GPU SID-Cache 2-stage 0-FN block-skip indexer (NEFON_DSA_SID_GPU=1)
     bool sid_gpu_active_ = false;

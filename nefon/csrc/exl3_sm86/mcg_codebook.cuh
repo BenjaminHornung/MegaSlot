@@ -2,6 +2,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <cmath>
 #include <cstdint>
 
 #include "nontemporal_load.cuh"
@@ -15,7 +16,17 @@ static constexpr uint32_t EXL3_MUL1_ACC    = 0x6400u;     // fp16 1024.0 .. 2047
 static constexpr uint32_t EXL3_MUL1_ACC_PACKED = (EXL3_MUL1_ACC << 16) | EXL3_MUL1_ACC; // 0x64006400u
 static constexpr uint32_t EXL3_MUL1_KINV2  = 0x1eee1eeeu; // fp16 0.00677 = 1/147.7
 static constexpr uint32_t EXL3_MUL1_KBIAS2 = 0xc931c931u; // fp16 -10.39
-static constexpr float    WHT128_RSCALE    = 0.08838834764831845f; // 2^(-7/2) = 1/sqrt(128)
+static constexpr float    EXL3_MUL1_KINV_F32  = 0.0067672729492187500f; // exact FP16 0x1eee
+static constexpr float    EXL3_MUL1_KBIAS_F32 = -10.3828125f;           // exact FP16 0xc931
+static constexpr float    WHT128_RSCALE       = 0.08838834764831845f;   // 2^(-7/2) = 1/sqrt(128)
+// Opus 5.6 Section 4.4 / Lean Packet8.P1_bias_only_in_column_zero:
+// Unnormalized WHT-128 of constant c over 128 cols is 128*c*e_0.
+//   Pre-K_INV domain (raw = 1024 + s, K_INV folded into svh): add xsum * (128 * K_BIAS / K_INV) to col 0.
+//   Post-K_INV domain (before WHT128_RSCALE):                  add xsum * (128 * K_BIAS) = xsum * -1329.0f to col 0.
+static constexpr float    EXL3_MUL1_WHT128_BIAS_UNSCALED =
+    128.0f * EXL3_MUL1_KBIAS_F32 / EXL3_MUL1_KINV_F32;
+static constexpr float    EXL3_MUL1_WHT128_BIAS_SCALED =
+    128.0f * EXL3_MUL1_KBIAS_F32; // -1329.0f exact
 
 #if defined(__HIP_PLATFORM_AMD__)
 #define HF_FSHF_IMM(dst, lo, hi, imm) \
@@ -35,15 +46,40 @@ static constexpr float    WHT128_RSCALE    = 0.08838834764831845f; // 2^(-7/2) =
 #define NEFON_HIP_SAD_U8 1
 #endif
 
-// Decode two 16-bit trellis states using EXL3 mul1 codebook -> half2 (bit-exact with ExLlamaV3).
-// Fast variant when caller guarantees w0, w1 are already zero-extended 16-bit values (<= 0xFFFFu).
-// Unsigned byte range proof: x0, x1 are arbitrary uint32_t; unsigned __dp4a(x, 0x01010101u, 0x6400u)
-// computes sum_{i=0..3} byte_i(x) + 0x6400u in [0x6400u..0x67FCu], which is bit-exact with AMDGPU
-// 1-cycle v_sad_u8(x, 0u, 0x6400u) = sum_{i=0..3} |byte_i(x) - 0| + 0x6400u.
-__device__ __forceinline__ half2 decode_mul1_2_u16(uint32_t w0, uint32_t w1) {
-    uint32_t x0 = w0 * EXL3_MUL1_CONST;
-    uint32_t x1 = w1 * EXL3_MUL1_CONST;
-    uint32_t h01;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    !defined(NEFON_EXL3_DISABLE_OPUS_BIASFREE) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(NEFON_HIP_WMMA_GFX11))
+#define NEFON_EXL3_OPUS_BIASFREE_GFX11 1
+#else
+#define NEFON_EXL3_OPUS_BIASFREE_GFX11 0
+#endif
+
+// Opus 5.6 Section 4.4 full-rate 16-bit hash: (w * 0x83DCD12D) mod 2^32.
+// On gfx11 (RDNA3/3.5), replaces 1 quarter-rate v_mul_lo_u32 with 2 full-rate ops:
+//   v_pk_mul_lo_u16 + v_mad_u32_u16 (strictly 0-ULP bit-exact over all 65,536 16-bit states).
+// When HI=false reads bits [15:0]; when HI=true reads bits [31:16] with zero shift/mask.
+template <bool HI = false>
+__device__ __forceinline__ uint32_t exl3_mul1_hash_u16(uint32_t s) {
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    uint32_t r, p;
+    if constexpr (HI) {
+        asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(r) : "v"(s), "s"(0x83DC0000u));
+        asm("v_mad_u32_u16 %0, %1, %2, %3 op_sel:[1,0,0,0]" : "=v"(p) : "v"(s), "s"(0xD12Du), "v"(r));
+    } else {
+        asm("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(r) : "v"(s), "s"(0x83DC0000u));
+        asm("v_mad_u32_u16 %0, %1, %2, %3" : "=v"(p) : "v"(s), "s"(0xD12Du), "v"(r));
+    }
+    return p;
+#else
+    const uint32_t w = HI ? (s >> 16) : (s & 0xFFFFu);
+    return w * EXL3_MUL1_CONST;
+#endif
+}
+
+// Pack byte-sums of two EXL3 mul1 hashes into exact FP16x2 bit pattern [1024+s0 | 1024+s1]
+// = [0x6400+s0 | 0x6400+s1]. Zero FP ops.
+__device__ __forceinline__ uint32_t pack_mul1_hash_pair_u32(uint32_t x0, uint32_t x1) {
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_SAD_U8 && !defined(NEFON_EXL3_DISABLE_VSAD_HI) && \
     defined(__HIP_DEVICE_COMPILE__) && \
     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
@@ -54,16 +90,16 @@ __device__ __forceinline__ half2 decode_mul1_2_u16(uint32_t w0, uint32_t w1) {
     // Proof: bsum(x) <= 4*255 = 1020 (0x3FC) for all uint32_t x, and <= 1005 (0x3ED) over all 65,536
     // 16-bit trellis states w*EXL3_MUL1_CONST, so 0x6400 + bsum <= 0x67ED < 0x10000 (zero carry across bit 16).
     uint32_t t0 = __builtin_amdgcn_sad_u8(x0, 0u, EXL3_MUL1_ACC_PACKED);
-    h01 = __builtin_amdgcn_sad_hi_u8(x1, 0u, t0);
+    return __builtin_amdgcn_sad_hi_u8(x1, 0u, t0);
 #else
     uint32_t sum0 = __dp4a(x0, 0x01010101u, EXL3_MUL1_ACC);
     uint32_t sum1 = __dp4a(x1, 0x01010101u, EXL3_MUL1_ACC);
-    h01 = __byte_perm(sum0, sum1, 0x5410u);
+    return __byte_perm(sum0, sum1, 0x5410u);
 #endif
 #else
     uint32_t sum0 = __dp4a(x0, 0x01010101u, EXL3_MUL1_ACC);
     uint32_t sum1 = __dp4a(x1, 0x01010101u, EXL3_MUL1_ACC);
-    h01 = __byte_perm(sum0, sum1, 0x5410u);
+    return __byte_perm(sum0, sum1, 0x5410u);
 #endif
 #else
     uint32_t sum0, sum1;
@@ -84,22 +120,93 @@ __device__ __forceinline__ half2 decode_mul1_2_u16(uint32_t w0, uint32_t w1) {
     sum0 = __dp4a(x0, 0x01010101u, EXL3_MUL1_ACC);
     sum1 = __dp4a(x1, 0x01010101u, EXL3_MUL1_ACC);
 #endif
-    h01 = __byte_perm(sum0, sum1, 0x5410u);
+    return __byte_perm(sum0, sum1, 0x5410u);
 #endif
-    uint32_t ki   = EXL3_MUL1_KINV2;
-    uint32_t kb   = EXL3_MUL1_KBIAS2;
+}
+
+// Opus 5.6 Section 4.4 Zero-FP-Op Bias-Free EXL3 mul1 pair decode -> packed FP16x2 raw bits.
+// Outputs [1024 + s0 | 1024 + s1] exactly (0x6400 + s in FP16, 0 FP instructions, 0 int->float conv).
+// Fold K_INV (0x1eee) into svh and compensate K_BIAS (0xc931) once per row per 128-col WHT block
+// at column 0 via col0_wht_bias_compensation(acc_col0, xsum).
+template <bool H0 = false, bool H1 = false>
+__device__ __forceinline__ uint32_t decode_mul1_biasfree_pair_u32(uint32_t w0, uint32_t w1) {
+    const uint32_t x0 = exl3_mul1_hash_u16<H0>(w0);
+    const uint32_t x1 = exl3_mul1_hash_u16<H1>(w1);
+    return pack_mul1_hash_pair_u32(x0, x1);
+}
+
+__device__ __forceinline__ half2 decode_mul1_biasfree_u16(uint32_t w0, uint32_t w1) {
+    const uint32_t h01 = decode_mul1_biasfree_pair_u32<false, false>(w0, w1);
+    return *reinterpret_cast<const half2*>(&h01);
+}
+
+// Exact column-0 WHT-128 bias compensation (Opus 5.6 K1 / Lean Packet8.P1_bias_only_in_column_zero):
+// Pre-K_INV domain: caller computed y = WHT128_unnorm(Xhat * (1024 + s)) and multiplies all
+// 128 cols by svh[col] * (EXL3_MUL1_KINV_F32 * WHT128_RSCALE). Pass xsum = sum_k xhat[row][k].
+__host__ __device__ __forceinline__ float col0_wht_bias_compensation(float acc_col0, float xsum) {
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    return fmaf(xsum, EXL3_MUL1_WHT128_BIAS_UNSCALED, acc_col0);
+#else
+    return std::fmaf(xsum, EXL3_MUL1_WHT128_BIAS_UNSCALED, acc_col0);
+#endif
+}
+
+// Post-K_INV domain: caller already multiplied y by EXL3_MUL1_KINV_F32 (unnormalized WHT-128).
+// Uses exact integer constant 128 * (-10.3828125) = -1329.0f.
+__host__ __device__ __forceinline__ float col0_wht_bias_compensation_scaled(float acc_col0, float xsum) {
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    return fmaf(xsum, EXL3_MUL1_WHT128_BIAS_SCALED, acc_col0);
+#else
+    return std::fmaf(xsum, EXL3_MUL1_WHT128_BIAS_SCALED, acc_col0);
+#endif
+}
+
+// Internal helper: full K_INV*(1024+s) + K_BIAS decode selecting low or high 16-bit half directly.
+template <bool H0, bool H1>
+__device__ __forceinline__ half2 decode_mul1_2_u16_hi(uint32_t w0, uint32_t w1) {
+    const uint32_t h01 = decode_mul1_biasfree_pair_u32<H0, H1>(w0, w1);
+    const uint32_t ki  = EXL3_MUL1_KINV2;
+    const uint32_t kb  = EXL3_MUL1_KBIAS2;
     return __hfma2(*reinterpret_cast<const half2*>(&h01),
                    *reinterpret_cast<const half2*>(&ki),
                    *reinterpret_cast<const half2*>(&kb));
 }
 
+// Decode two 16-bit trellis states using EXL3 mul1 codebook -> half2 (bit-exact with ExLlamaV3).
+// Fast variant when caller guarantees w0, w1 are already zero-extended 16-bit values (<= 0xFFFFu).
+// Unsigned byte range proof: x0, x1 are arbitrary uint32_t; unsigned __dp4a(x, 0x01010101u, 0x6400u)
+// computes sum_{i=0..3} byte_i(x) + 0x6400u in [0x6400u..0x67FCu], which is bit-exact with AMDGPU
+// 1-cycle v_sad_u8(x, 0u, 0x6400u) = sum_{i=0..3} |byte_i(x) - 0| + 0x6400u.
+__device__ __forceinline__ half2 decode_mul1_2_u16(uint32_t w0, uint32_t w1) {
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    return decode_mul1_2_u16_hi<false, false>(w0, w1);
+#else
+    uint32_t x0 = w0 * EXL3_MUL1_CONST;
+    uint32_t x1 = w1 * EXL3_MUL1_CONST;
+    uint32_t h01 = pack_mul1_hash_pair_u32(x0, x1);
+    uint32_t ki  = EXL3_MUL1_KINV2;
+    uint32_t kb  = EXL3_MUL1_KBIAS2;
+    return __hfma2(*reinterpret_cast<const half2*>(&h01),
+                   *reinterpret_cast<const half2*>(&ki),
+                   *reinterpret_cast<const half2*>(&kb));
+#endif
+}
+
 __device__ __forceinline__ half2 decode_mul1_2(uint32_t w0, uint32_t w1) {
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    return decode_mul1_2_u16_hi<false, false>(w0, w1);
+#else
     return decode_mul1_2_u16(w0 & 0xFFFFu, w1 & 0xFFFFu);
+#endif
 }
 
 // Single-value EXL3 mul1 decode (used by PLE tail-biting ring dequant).
 __device__ __forceinline__ half decode_mul1_1(uint32_t w) {
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    uint32_t x = exl3_mul1_hash_u16<false>(w);
+#else
     uint32_t x = (w & 0xFFFFu) * EXL3_MUL1_CONST;
+#endif
     uint32_t sum;
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_SAD_U8 && defined(__HIP_DEVICE_COMPILE__)
 #if defined(__has_builtin)
@@ -175,8 +282,15 @@ __device__ __forceinline__ void dq8_mul1_4bit_reg_mma_a(
     uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
 ) {
     uint32_t a = __shfl_sync(0xFFFFFFFFu, b, (lane_id + 31) & 31);
-    uint32_t s, w0, w1, w2, w3, w4, w5, w6, w7;
+    uint32_t s;
     HF_FSHF_IMM(s, b, a, 20);
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    half2 f00 = decode_mul1_2_u16_hi<false, false>(s >> 8, s >> 4);
+    half2 f01 = decode_mul1_2_u16_hi<false, true>(s, b);
+    half2 f10 = decode_mul1_2_u16_hi<false, false>(b >> 12, b >> 8);
+    half2 f11 = decode_mul1_2_u16_hi<false, false>(b >> 4, b);
+#else
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     // Reuse b_sh4 = b >> 4 so w4 uses single-instruction PRMT instead of SHF+SGXT!
     uint32_t b_sh4 = b >> 4;
     w7 = b & 0xFFFFu;
@@ -192,6 +306,7 @@ __device__ __forceinline__ void dq8_mul1_4bit_reg_mma_a(
     half2 f01 = decode_mul1_2_u16(w2, w3);
     half2 f10 = decode_mul1_2_u16(w4, w5);
     half2 f11 = decode_mul1_2_u16(w6, w7);
+#endif
 
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
@@ -207,8 +322,15 @@ __device__ __forceinline__ void dq8_mul1_6bit_from_regs(
 ) {
     uint32_t lo  = __funnelshift_r(u2, u1, m.sh);
     uint32_t mid = __funnelshift_r(u1, u0, m.sh);
-    uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+    uint32_t m0;
     HF_FSHF_IMM(m0, lo, mid, 18);
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    half2 f00 = decode_mul1_2_u16_hi<false, false>(mid >> 10, mid >> 4);
+    half2 f01 = decode_mul1_2_u16_hi<false, false>(m0 >> 12, m0 >> 6);
+    half2 f10 = decode_mul1_2_u16_hi<false, false>(m0, lo >> 12);
+    half2 f11 = decode_mul1_2_u16_hi<false, false>(lo >> 6, lo);
+#else
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     w7 = lo & 0xFFFFu;
     HF_BFE16_IMM(w6, lo, 6);
     HF_BFE16_IMM(w5, lo, 12);
@@ -222,6 +344,7 @@ __device__ __forceinline__ void dq8_mul1_6bit_from_regs(
     half2 f01 = decode_mul1_2_u16(w2, w3);
     half2 f10 = decode_mul1_2_u16(w4, w5);
     half2 f11 = decode_mul1_2_u16(w6, w7);
+#endif
 
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
@@ -259,8 +382,15 @@ __device__ __forceinline__ void dq8_mul1_6bit_reg_mma_a(
     uint32_t u2 = fetch48(m.idx2);
     uint32_t lo  = __funnelshift_r(u2, u1, m.sh);
     uint32_t mid = __funnelshift_r(u1, u0, m.sh);
-    uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+    uint32_t m0;
     HF_FSHF_IMM(m0, lo, mid, 18);
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    half2 f00 = decode_mul1_2_u16_hi<false, false>(mid >> 10, mid >> 4);
+    half2 f01 = decode_mul1_2_u16_hi<false, false>(m0 >> 12, m0 >> 6);
+    half2 f10 = decode_mul1_2_u16_hi<false, false>(m0, lo >> 12);
+    half2 f11 = decode_mul1_2_u16_hi<false, false>(lo >> 6, lo);
+#else
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     w7 = lo & 0xFFFFu;
     HF_BFE16_IMM(w6, lo, 6);
     HF_BFE16_IMM(w5, lo, 12);
@@ -274,6 +404,7 @@ __device__ __forceinline__ void dq8_mul1_6bit_reg_mma_a(
     half2 f01 = decode_mul1_2_u16(w2, w3);
     half2 f10 = decode_mul1_2_u16(w4, w5);
     half2 f11 = decode_mul1_2_u16(w6, w7);
+#endif
 
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
@@ -286,6 +417,12 @@ __device__ __forceinline__ void dq8_mul1_1bit_decode(
     uint32_t val,
     uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
 ) {
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    half2 f00 = decode_mul1_2_u16_hi<false, false>(val >> 7, val >> 6);
+    half2 f01 = decode_mul1_2_u16_hi<false, false>(val >> 5, val >> 4);
+    half2 f10 = decode_mul1_2_u16_hi<false, false>(val >> 3, val >> 2);
+    half2 f11 = decode_mul1_2_u16_hi<false, false>(val >> 1, val);
+#else
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     w7 = val & 0xFFFFu;
     HF_BFE16_IMM(w6, val, 1);
@@ -299,6 +436,7 @@ __device__ __forceinline__ void dq8_mul1_1bit_decode(
     half2 f01 = decode_mul1_2_u16(w2, w3);
     half2 f10 = decode_mul1_2_u16(w4, w5);
     half2 f11 = decode_mul1_2_u16(w6, w7);
+#endif
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
     a2 = *reinterpret_cast<const uint32_t*>(&f01);
@@ -335,6 +473,12 @@ __device__ __forceinline__ void dq8_mul1_2bit_decode(
     uint32_t val,
     uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
 ) {
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    half2 f00 = decode_mul1_2_u16_hi<false, false>(val >> 14, val >> 12);
+    half2 f01 = decode_mul1_2_u16_hi<false, false>(val >> 10, val >> 8);
+    half2 f10 = decode_mul1_2_u16_hi<false, false>(val >> 6, val >> 4);
+    half2 f11 = decode_mul1_2_u16_hi<false, false>(val >> 2, val);
+#else
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     w7 = val & 0xFFFFu;
     HF_BFE16_IMM(w6, val, 2);
@@ -348,6 +492,7 @@ __device__ __forceinline__ void dq8_mul1_2bit_decode(
     half2 f01 = decode_mul1_2_u16(w2, w3);
     half2 f10 = decode_mul1_2_u16(w4, w5);
     half2 f11 = decode_mul1_2_u16(w6, w7);
+#endif
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
     a2 = *reinterpret_cast<const uint32_t*>(&f01);
@@ -391,8 +536,15 @@ __device__ __forceinline__ void dq8_mul1_3bit_reg_mma_a(
     const uint32_t u2 = ld_weight<NT>(tile_u32 + m.idx2);
     const uint32_t lo  = __funnelshift_r(u2, u1, m.sh);
     const uint32_t mid = __funnelshift_r(u1, u0, m.sh);
-    uint32_t s, w0, w1, w2, w3, w4, w5, w6, w7;
+    uint32_t s;
     HF_FSHF_IMM(s, lo, mid, 18);
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    half2 f00 = decode_mul1_2_u16_hi<false, false>(s >> 3, s);
+    half2 f01 = decode_mul1_2_u16_hi<false, false>(lo >> 15, lo >> 12);
+    half2 f10 = decode_mul1_2_u16_hi<false, false>(lo >> 9, lo >> 6);
+    half2 f11 = decode_mul1_2_u16_hi<false, false>(lo >> 3, lo);
+#else
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     w7 = lo & 0xFFFFu;
     HF_BFE16_IMM(w6, lo, 3);
     HF_BFE16_IMM(w5, lo, 6);
@@ -405,6 +557,7 @@ __device__ __forceinline__ void dq8_mul1_3bit_reg_mma_a(
     half2 f01 = decode_mul1_2_u16(w2, w3);
     half2 f10 = decode_mul1_2_u16(w4, w5);
     half2 f11 = decode_mul1_2_u16(w6, w7);
+#endif
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
     a2 = *reinterpret_cast<const uint32_t*>(&f01);
@@ -430,8 +583,15 @@ __device__ __forceinline__ void dq8_mul1_4bit_mma_a(
     uint32_t i0 = (i1 + 31u) & 31u;
     uint32_t a = tile_u32[i0];
     uint32_t b = tile_u32[i1];
-    uint32_t s, w0, w1, w2, w3, w4, w5, w6, w7;
+    uint32_t s;
     HF_FSHF_IMM(s, b, a, 20);
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    half2 f00 = decode_mul1_2_u16_hi<false, false>(s >> 8, s >> 4);
+    half2 f01 = decode_mul1_2_u16_hi<false, true>(s, b);
+    half2 f10 = decode_mul1_2_u16_hi<false, false>(b >> 12, b >> 8);
+    half2 f11 = decode_mul1_2_u16_hi<false, false>(b >> 4, b);
+#else
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     w7 = b & 0xFFFFu;
     HF_BFE16_IMM(w6, b, 4);
     HF_BFE16_IMM(w5, b, 8);
@@ -445,6 +605,7 @@ __device__ __forceinline__ void dq8_mul1_4bit_mma_a(
     half2 f01 = decode_mul1_2(w2, w3);
     half2 f10 = decode_mul1_2(w4, w5);
     half2 f11 = decode_mul1_2(w6, w7);
+#endif
 
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
@@ -462,8 +623,15 @@ __device__ __forceinline__ void dq8_mul1_6bit_mma_a(
     uint32_t u2 = tile_u32[m.idx2];
     uint32_t lo  = __funnelshift_r(u2, u1, m.sh);
     uint32_t mid = __funnelshift_r(u1, u0, m.sh);
-    uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+    uint32_t m0;
     HF_FSHF_IMM(m0, lo, mid, 18);
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    half2 f00 = decode_mul1_2_u16_hi<false, false>(mid >> 10, mid >> 4);
+    half2 f01 = decode_mul1_2_u16_hi<false, false>(m0 >> 12, m0 >> 6);
+    half2 f10 = decode_mul1_2_u16_hi<false, false>(m0, lo >> 12);
+    half2 f11 = decode_mul1_2_u16_hi<false, false>(lo >> 6, lo);
+#else
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     w7 = lo & 0xFFFFu;
     HF_BFE16_IMM(w6, lo, 6);
     HF_BFE16_IMM(w5, lo, 12);
@@ -477,6 +645,7 @@ __device__ __forceinline__ void dq8_mul1_6bit_mma_a(
     half2 f01 = decode_mul1_2(w2, w3);
     half2 f10 = decode_mul1_2(w4, w5);
     half2 f11 = decode_mul1_2(w6, w7);
+#endif
 
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
@@ -1128,6 +1297,12 @@ __device__ __forceinline__ void dq8_mul1_5bit_from_regs(
     // span only 31 bits ([sh .. sh+30]), so one 32-bit funnel shift suffices per half.
     const uint32_t v0 = __funnelshift_r(hi0, lo0, m.sh[0]);
     const uint32_t v1 = __funnelshift_r(hi1, lo1, m.sh[1]);
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    const half2 f00 = decode_mul1_2_u16_hi<false, false>(v0 >> 15, v0 >> 10);
+    const half2 f01 = decode_mul1_2_u16_hi<false, false>(v0 >> 5, v0);
+    const half2 f10 = decode_mul1_2_u16_hi<false, false>(v1 >> 15, v1 >> 10);
+    const half2 f11 = decode_mul1_2_u16_hi<false, false>(v1 >> 5, v1);
+#else
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     HF_BFE16_IMM(w0, v0, 15);
     HF_BFE16_IMM(w1, v0, 10);
@@ -1141,6 +1316,7 @@ __device__ __forceinline__ void dq8_mul1_5bit_from_regs(
     const half2 f01 = decode_mul1_2_u16(w2, w3);
     const half2 f10 = decode_mul1_2_u16(w4, w5);
     const half2 f11 = decode_mul1_2_u16(w6, w7);
+#endif
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
     a2 = *reinterpret_cast<const uint32_t*>(&f01);
@@ -1171,6 +1347,12 @@ __device__ __forceinline__ void dq8_exl3_8bit_vara_mma_a(
     const uint32_t u1 = v.x;
     const uint32_t u2 = v.y;
     const uint32_t u0 = __shfl_sync(0xFFFFFFFFu, u2, (lane_id + 31) & 31);
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    half2 f00 = decode_mul1_2_u16_hi<false, true>(__funnelshift_r(u1, u0, 24u), u1);
+    half2 f01 = decode_mul1_2_u16_hi<false, false>(u1 >> 8, u1);
+    half2 f10 = decode_mul1_2_u16_hi<false, true>(__funnelshift_r(u2, u1, 24u), u2);
+    half2 f11 = decode_mul1_2_u16_hi<false, false>(u2 >> 8, u2);
+#else
     uint32_t w0 = __funnelshift_r(u1, u0, 24u) & 0xFFFFu;
     uint32_t w1 = u1 >> 16;
     uint32_t w2 = (u1 >> 8) & 0xFFFFu;
@@ -1184,6 +1366,7 @@ __device__ __forceinline__ void dq8_exl3_8bit_vara_mma_a(
     half2 f01 = decode_mul1_2_u16(w2, w3);
     half2 f10 = decode_mul1_2_u16(w4, w5);
     half2 f11 = decode_mul1_2_u16(w6, w7);
+#endif
 
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
@@ -1250,14 +1433,21 @@ __device__ __forceinline__ void dq8_half_mul1_mma_a(
     const uint32_t a7 = ld_weight<NT>(tile_ptr + lo7);
     const uint32_t b7 = ld_weight<NT>(tile_ptr + hi7);
     const uint32_t t7 = __funnelshift_r(b7, a7, s7);
+    const uint32_t a3w = ld_weight<NT>(tile_ptr + lo3);
+    const uint32_t b3w = ld_weight<NT>(tile_ptr + hi3);
+    const uint32_t t3  = __funnelshift_r(b3w, a3w, s3);
+
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    const half2 f00 = decode_mul1_2_u16_hi<false, false>(t3 >> (3 * KA + 2), t3 >> (2 * KA + 1));
+    const half2 f01 = decode_mul1_2_u16_hi<false, false>(t3 >> (KA + 1), t3);
+    const half2 f10 = decode_mul1_2_u16_hi<false, false>(t7 >> (3 * KA + 2), t7 >> (2 * KA + 1));
+    const half2 f11 = decode_mul1_2_u16_hi<false, false>(t7 >> (KA + 1), t7);
+#else
     const uint32_t w7 = t7 & 0xFFFFu;
     const uint32_t w6 = exl3_bfe16_const<KA + 1>(t7);
     const uint32_t w5 = exl3_bfe16_const<2 * KA + 1>(t7);
     const uint32_t w4 = exl3_bfe16_const<3 * KA + 2>(t7);
 
-    const uint32_t a3w = ld_weight<NT>(tile_ptr + lo3);
-    const uint32_t b3w = ld_weight<NT>(tile_ptr + hi3);
-    const uint32_t t3  = __funnelshift_r(b3w, a3w, s3);
     const uint32_t w3 = t3 & 0xFFFFu;
     const uint32_t w2 = exl3_bfe16_const<KA + 1>(t3);
     const uint32_t w1 = exl3_bfe16_const<2 * KA + 1>(t3);
@@ -1267,11 +1457,235 @@ __device__ __forceinline__ void dq8_half_mul1_mma_a(
     const half2 f01 = decode_mul1_2_u16(w2, w3);
     const half2 f10 = decode_mul1_2_u16(w4, w5);
     const half2 f11 = decode_mul1_2_u16(w6, w7);
+#endif
 
     a0 = *reinterpret_cast<const uint32_t*>(&f00);
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
     a2 = *reinterpret_cast<const uint32_t*>(&f01);
     a3 = *reinterpret_cast<const uint32_t*>(&f11);
+}
+
+// ============================================================================
+// Opus 5.6 Section 4.4: Zero-FP-Op Bias-Free EXL3 Tile Decoder
+// ============================================================================
+// 3-DWORD window plan (eliminates 64-bit shifts, v_bfe_u32 masks, and all FP ops
+// in the inner tile loop). Decodes 8 raw FP16 weights [1024 + s] (0x6400 + s)
+// directly into Ampere m16n8k16 Operand-A register layout:
+//   a0 = (w0, w1)  row n = lane>>2,     k = (lane&3)*2 + 0..1
+//   a1 = (w4, w5)  row n = lane>>2 + 8, k = (lane&3)*2 + 0..1
+//   a2 = (w2, w3)  row n = lane>>2,     k = (lane&3)*2 + 8..9
+//   a3 = (w6, w7)  row n = lane>>2 + 8, k = (lane&3)*2 + 8..9
+// Supported BITS: 1, 15 (1.5), 2, 25 (2.5), 3, 35 (3.5), 4, 5, 6, 8.
+// Fold EXL3_MUL1_KINV_F32 into svh and call col0_wht_bias_compensation(...) once
+// per row per 128-column WHT block at column 0.
+
+template <int BITS>
+struct BiasFreeTileWidth {
+    static_assert(BITS == 1 || BITS == 15 || BITS == 2 || BITS == 25 ||
+                  BITS == 3 || BITS == 35 || BITS == 4 || BITS == 5 ||
+                  BITS == 6 || BITS == 8,
+                  "EXL3 bit width must be 1, 15, 2, 25, 3, 35, 4, 5, 6, or 8");
+    static constexpr int half_bits =
+        (BITS == 15) ? 3 :
+        (BITS == 25) ? 5 :
+        (BITS == 35) ? 7 : (2 * BITS);
+    static constexpr int dwords = 4 * half_bits;
+};
+
+template <int BITS>
+struct BiasFreeLanePlan {
+    static constexpr int R =
+        (BITS == 5) ? 4 :
+        (BITS == 25 || BITS == 3 || BITS == 35 || BITS == 6 || BITS == 8) ? 3 : 2;
+    uint32_t off[R]; // uint32 word indices in the tile ring
+    uint32_t sh[2];  // funnel-shift counts (sh[1] reused by 35/5/6 bpw)
+};
+
+template <int BITS>
+__host__ __device__ __forceinline__ BiasFreeLanePlan<BITS> make_biasfree_lane_plan(int lane_id) {
+    BiasFreeLanePlan<BITS> p{};
+    constexpr int W  = BiasFreeTileWidth<BITS>::dwords;
+    constexpr int HB = BiasFreeTileWidth<BITS>::half_bits;
+    if constexpr (BITS == 8) {
+        p.off[0] = static_cast<uint32_t>((2 * lane_id + W - 1) % W);
+        p.off[1] = static_cast<uint32_t>(2 * lane_id);
+        p.off[2] = static_cast<uint32_t>(2 * lane_id + 1);
+        p.sh[0] = 0u;
+        p.sh[1] = 0u;
+        return p;
+    } else if constexpr (BITS == 5) {
+        const int t_offset = lane_id << 3;
+        const int b0_lo = (t_offset + 257) * 5 - 16;
+        const int b2_lo = b0_lo + 3 * 5 + 16;
+        const int i0_lo = b0_lo >> 5;
+        const int i2_lo = (b2_lo - 1) >> 5;
+        const int b0_hi = (t_offset + 4 + 257) * 5 - 16;
+        const int b2_hi = b0_hi + 3 * 5 + 16;
+        const int i0_hi = b0_hi >> 5;
+        const int i2_hi = (b2_hi - 1) >> 5;
+        p.off[0] = static_cast<uint32_t>(i0_lo % W);
+        p.off[1] = static_cast<uint32_t>(i2_lo % W);
+        p.off[2] = static_cast<uint32_t>(i0_hi % W);
+        p.off[3] = static_cast<uint32_t>(i2_hi % W);
+        p.sh[0]  = static_cast<uint32_t>((i2_lo + 1) * 32 - b2_lo);
+        p.sh[1]  = static_cast<uint32_t>((i2_hi + 1) * 32 - b2_hi);
+        return p;
+    } else if constexpr (BITS == 6) {
+        const uint32_t idx2 = static_cast<uint32_t>(((48 * lane_id + 1583) >> 5) - 48);
+        const uint32_t idx1 = idx2 - 1u;
+        const uint32_t idx0 = idx1 ? (idx1 - 1u) : 47u;
+        p.off[0] = idx0;
+        p.off[1] = idx1;
+        p.off[2] = idx2;
+        p.sh[0]  = (lane_id & 1) ? 0u : 16u;
+        p.sh[1]  = 0u;
+        return p;
+    } else if constexpr (BITS == 35) {
+        const int e  = 4 * (lane_id + 1) * HB;
+        const int hi = (e - 1) >> 5;
+        const int s  = (-e) & 31;
+        p.off[0] = static_cast<uint32_t>((hi + W - 2) % W);
+        p.off[1] = static_cast<uint32_t>((hi + W - 1) % W);
+        p.off[2] = static_cast<uint32_t>(hi % W);
+        p.sh[0]  = static_cast<uint32_t>(s);
+        // s in {0,4,8,12,16,20,24,28}: s1 = (s + 14) & 31 is in [14..30] when s<=16
+        // (window [e-41..e-14) fits in raw[1],raw[2]), and in [2..10] when s>=20 (fits in raw[0],raw[1]).
+        p.sh[1]  = static_cast<uint32_t>((s + 14) & 31);
+        return p;
+    } else {
+        const int e  = 4 * (lane_id + 1) * HB;
+        const int hi = (e - 1) >> 5;
+        const int s  = (-e) & 31;
+        p.off[0] = static_cast<uint32_t>((hi + W - 1) % W);
+        p.off[1] = static_cast<uint32_t>(hi % W);
+        p.sh[0]  = static_cast<uint32_t>(s);
+        p.sh[1]  = 0u;
+        if constexpr (BiasFreeLanePlan<BITS>::R == 3) {
+            const int s1 = s + 18;
+            p.sh[1]  = static_cast<uint32_t>(s1 & 31);
+            p.off[2] = (s1 >= 32) ? p.off[0] : p.off[1];
+        }
+        return p;
+    }
+}
+
+template <int BITS>
+__device__ __forceinline__ void dq8_biasfree_from_regs(
+    const uint32_t* raw,
+    const BiasFreeLanePlan<BITS>& pl,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    if constexpr (BITS == 8) {
+        a0 = decode_mul1_biasfree_pair_u32<false, true>(__funnelshift_r(raw[1], raw[0], 24u), raw[1]);
+        a2 = decode_mul1_biasfree_pair_u32<false, false>(raw[1] >> 8, raw[1]);
+        a1 = decode_mul1_biasfree_pair_u32<false, true>(__funnelshift_r(raw[2], raw[1], 24u), raw[2]);
+        a3 = decode_mul1_biasfree_pair_u32<false, false>(raw[2] >> 8, raw[2]);
+    } else if constexpr (BITS == 1) {
+        const uint32_t u = __funnelshift_r(raw[1], raw[0], pl.sh[0]);
+        a0 = decode_mul1_biasfree_pair_u32<false, false>(u >> 7, u >> 6);
+        a2 = decode_mul1_biasfree_pair_u32<false, false>(u >> 5, u >> 4);
+        a1 = decode_mul1_biasfree_pair_u32<false, false>(u >> 3, u >> 2);
+        a3 = decode_mul1_biasfree_pair_u32<false, false>(u >> 1, u);
+    } else if constexpr (BITS == 15) {
+        const uint32_t u = __funnelshift_r(raw[1], raw[0], pl.sh[0]);
+        a0 = decode_mul1_biasfree_pair_u32<false, false>(u >> 11, u >> 9);
+        a2 = decode_mul1_biasfree_pair_u32<false, false>(u >> 8, u >> 6);
+        a1 = decode_mul1_biasfree_pair_u32<false, false>(u >> 5, u >> 3);
+        a3 = decode_mul1_biasfree_pair_u32<false, false>(u >> 2, u);
+    } else if constexpr (BITS == 2) {
+        const uint32_t u = __funnelshift_r(raw[1], raw[0], pl.sh[0]);
+        a0 = decode_mul1_biasfree_pair_u32<false, false>(u >> 14, u >> 12);
+        a2 = decode_mul1_biasfree_pair_u32<false, false>(u >> 10, u >> 8);
+        a1 = decode_mul1_biasfree_pair_u32<false, false>(u >> 6, u >> 4);
+        a3 = decode_mul1_biasfree_pair_u32<false, false>(u >> 2, u);
+    } else if constexpr (BITS == 4) {
+        const uint32_t u = raw[1];
+        const uint32_t v = __funnelshift_r(u, raw[0], 20u);
+        a0 = decode_mul1_biasfree_pair_u32<false, false>(v >> 8, v >> 4);
+        a2 = decode_mul1_biasfree_pair_u32<false, true>(v, u);
+        a1 = decode_mul1_biasfree_pair_u32<false, false>(u >> 12, u >> 8);
+        a3 = decode_mul1_biasfree_pair_u32<false, false>(u >> 4, u);
+    } else if constexpr (BITS == 25) {
+        const uint32_t u = __funnelshift_r(raw[1], raw[0], pl.sh[0]);
+        const uint32_t v = __funnelshift_r(raw[2], raw[0], pl.sh[1]);
+        a0 = decode_mul1_biasfree_pair_u32<false, false>(v, u >> 15);
+        a2 = decode_mul1_biasfree_pair_u32<false, false>(u >> 13, u >> 10);
+        a1 = decode_mul1_biasfree_pair_u32<false, false>(u >> 8, u >> 5);
+        a3 = decode_mul1_biasfree_pair_u32<false, false>(u >> 3, u);
+    } else if constexpr (BITS == 3) {
+        const uint32_t u = __funnelshift_r(raw[1], raw[0], pl.sh[0]);
+        const uint32_t v = __funnelshift_r(raw[2], raw[0], pl.sh[1]);
+        a0 = decode_mul1_biasfree_pair_u32<false, false>(v >> 3, v);
+        a2 = decode_mul1_biasfree_pair_u32<false, false>(u >> 15, u >> 12);
+        a1 = decode_mul1_biasfree_pair_u32<false, false>(u >> 9, u >> 6);
+        a3 = decode_mul1_biasfree_pair_u32<false, false>(u >> 3, u);
+    } else if constexpr (BITS == 35) {
+        const uint32_t u = __funnelshift_r(raw[2], raw[1], pl.sh[0]);
+        const bool hi_pair = (pl.sh[1] >= 14u);
+        const uint32_t v = __funnelshift_r(hi_pair ? raw[2] : raw[1],
+                                           hi_pair ? raw[1] : raw[0],
+                                           pl.sh[1]);
+        a0 = decode_mul1_biasfree_pair_u32<false, false>(v >> 11, v >> 7);
+        a2 = decode_mul1_biasfree_pair_u32<false, false>(v >> 4, v);
+        a1 = decode_mul1_biasfree_pair_u32<false, false>(u >> 11, u >> 7);
+        a3 = decode_mul1_biasfree_pair_u32<false, false>(u >> 4, u);
+    } else if constexpr (BITS == 5) {
+        const uint32_t v0 = __funnelshift_r(raw[1], raw[0], pl.sh[0]);
+        const uint32_t v1 = __funnelshift_r(raw[3], raw[2], pl.sh[1]);
+        a0 = decode_mul1_biasfree_pair_u32<false, false>(v0 >> 15, v0 >> 10);
+        a2 = decode_mul1_biasfree_pair_u32<false, false>(v0 >> 5, v0);
+        a1 = decode_mul1_biasfree_pair_u32<false, false>(v1 >> 15, v1 >> 10);
+        a3 = decode_mul1_biasfree_pair_u32<false, false>(v1 >> 5, v1);
+    } else { // BITS == 6
+        const uint32_t lo  = __funnelshift_r(raw[2], raw[1], pl.sh[0]);
+        const uint32_t mid = __funnelshift_r(raw[1], raw[0], pl.sh[0]);
+        uint32_t m0;
+        HF_FSHF_IMM(m0, lo, mid, 18);
+        a0 = decode_mul1_biasfree_pair_u32<false, false>(mid >> 10, mid >> 4);
+        a2 = decode_mul1_biasfree_pair_u32<false, false>(m0 >> 12, m0 >> 6);
+        a1 = decode_mul1_biasfree_pair_u32<false, false>(m0, lo >> 12);
+        a3 = decode_mul1_biasfree_pair_u32<false, false>(lo >> 6, lo);
+    }
+}
+
+template <int BITS, bool NT = false>
+__device__ __forceinline__ void dq8_biasfree_mma_a(
+    const uint32_t* __restrict__ tile_ptr,
+    const BiasFreeLanePlan<BITS>& pl,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    uint32_t raw[BiasFreeLanePlan<BITS>::R];
+    #pragma unroll
+    for (int i = 0; i < BiasFreeLanePlan<BITS>::R; ++i) {
+        raw[i] = ld_weight<NT>(tile_ptr + pl.off[i]);
+    }
+    dq8_biasfree_from_regs<BITS>(raw, pl, a0, a1, a2, a3);
+}
+
+template <int BITS, bool NT = false>
+__device__ __forceinline__ void dq8_biasfree_mma_a(
+    const uint32_t* __restrict__ tile_ptr,
+    int lane_id,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    if constexpr (BITS == 8) {
+        const uint2 v = ld_weight<NT>(reinterpret_cast<const uint2*>(tile_ptr) + lane_id);
+        const uint32_t u1 = v.x;
+        const uint32_t u2 = v.y;
+        const uint32_t u0 = __shfl_sync(0xFFFFFFFFu, u2, (lane_id + 31) & 31);
+        const uint32_t raw[3] = {u0, u1, u2};
+        const BiasFreeLanePlan<8> pl{};
+        dq8_biasfree_from_regs<8>(raw, pl, a0, a1, a2, a3);
+    } else if constexpr (BITS == 4) {
+        const uint32_t u1 = ld_weight<NT>(tile_ptr + lane_id);
+        const uint32_t u0 = __shfl_sync(0xFFFFFFFFu, u1, (lane_id + 31) & 31);
+        const uint32_t raw[2] = {u0, u1};
+        const BiasFreeLanePlan<4> pl{};
+        dq8_biasfree_from_regs<4>(raw, pl, a0, a1, a2, a3);
+    } else {
+        const BiasFreeLanePlan<BITS> pl = make_biasfree_lane_plan<BITS>(lane_id);
+        dq8_biasfree_mma_a<BITS, NT>(tile_ptr, pl, a0, a1, a2, a3);
+    }
 }
 
 template <int BITS, bool NT>

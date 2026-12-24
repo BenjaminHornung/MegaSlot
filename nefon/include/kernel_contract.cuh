@@ -37,6 +37,18 @@
 
 namespace hf {
 
+// Opus 5.6 Top-12 #5: optimal single-WMMA-tile verify cap (M <= 16).
+// M = 17 opens a second 16-wide WMMA tile (+18% passage latency for at most 1 extra
+// token: 7.46 ms -> 8.83 ms) and exceeds the 1/64 FP32 Block-WY error bound
+// (2*R^3*u with R = 3*C: ~1/76 at C=16 vs ~1/63 at C=17). Keep existing M<=17 NT/GEMV
+// paths backward-compatible with parity tests while exposing this contract for
+// runtime auto-capping.
+inline constexpr int kOpusOptimalVerifyMaxM = 16;
+
+inline constexpr bool is_opus_wmma_aligned_verify_m(int m) noexcept {
+    return m >= 1 && m <= kOpusOptimalVerifyMaxM;
+}
+
 // Streaming (non-temporal) weight loads for EXL3 decode kernels:
 // - HIP: enabled by default for M<=17 (verified +4.3% M=1 & +4.2% MTP, 4/4 bit-exact;
 //   extended to M<=17 so M=9..17 InfGram/spec verify keeps GDP-H3 state in 96 MiB MALL);

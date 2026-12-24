@@ -18,8 +18,11 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 
 #include "json.hpp"
 
@@ -31,7 +34,168 @@ SafetensorsLoader::~SafetensorsLoader() {
     close();
 }
 
+namespace {
+
+bool loader_async_h2d_enabled() noexcept {
+    const char* v = hf::env::get("NEFON_LOADER_ASYNC_H2D");
+    if (!v || v[0] == '\0') return true;
+    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
+             std::strcmp(v, "FALSE") == 0 || std::strcmp(v, "off") == 0 ||
+             std::strcmp(v, "OFF") == 0 || std::strcmp(v, "no") == 0 ||
+             std::strcmp(v, "NO") == 0);
+}
+
+bool loader_prefetch_shards_enabled() noexcept {
+    const char* v = hf::env::get("NEFON_LOADER_PREFETCH_SHARDS");
+    if (!v || v[0] == '\0') return false;
+    return (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+            std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
+            std::strcmp(v, "ON") == 0 || std::strcmp(v, "yes") == 0 ||
+            std::strcmp(v, "YES") == 0);
+}
+
+// Separate syscalls: POSIX_FADV_* and MADV_* are integer enums, NOT bitmasks.
+void advise_shard_sequential(int fd, void* addr, size_t len) noexcept {
+#if !defined(_WIN32)
+    if (len == 0) return;
+#if defined(POSIX_FADV_SEQUENTIAL)
+    if (fd >= 0) {
+        (void)::posix_fadvise(fd, 0, static_cast<off_t>(len), POSIX_FADV_SEQUENTIAL);
+    }
+#else
+    (void)fd;
+#endif
+#if defined(MADV_SEQUENTIAL)
+    if (addr != nullptr && addr != MAP_FAILED) {
+        (void)::madvise(addr, len, MADV_SEQUENTIAL);
+    }
+#else
+    (void)addr;
+#endif
+#else
+    (void)fd;
+    (void)addr;
+    (void)len;
+#endif
+}
+
+void advise_shard_willneed_range(int fd, void* addr, size_t off, size_t len) noexcept {
+#if !defined(_WIN32)
+    if (len == 0) return;
+#if defined(POSIX_FADV_WILLNEED)
+    if (fd >= 0) {
+        (void)::posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(len), POSIX_FADV_WILLNEED);
+    }
+#else
+    (void)fd;
+    (void)off;
+#endif
+#if defined(MADV_WILLNEED)
+    if (addr != nullptr && addr != MAP_FAILED) {
+        (void)::madvise(static_cast<uint8_t*>(addr) + off, len, MADV_WILLNEED);
+    }
+#else
+    (void)addr;
+    (void)off;
+#endif
+#else
+    (void)fd;
+    (void)addr;
+    (void)off;
+    (void)len;
+#endif
+}
+
+struct ShardPrefetchSlice {
+    int    fd = -1;
+    void*  addr = nullptr;
+    size_t size = 0;
+};
+
+struct PrefetchTask {
+    std::atomic<bool> stop{false};
+    std::thread       worker;
+};
+
+struct PrefetchRegistry {
+    std::mutex mtx;
+    std::unordered_map<const SafetensorsLoader*, std::unique_ptr<PrefetchTask>> tasks;
+};
+
+// Leaky singleton avoids static destruction order issues if a loader outlives translation-unit statics.
+PrefetchRegistry& prefetch_registry() {
+    static PrefetchRegistry* reg = new PrefetchRegistry();
+    return *reg;
+}
+
+void stop_prefetch_for(const SafetensorsLoader* self) noexcept {
+    std::unique_ptr<PrefetchTask> task;
+    {
+        auto& reg = prefetch_registry();
+        std::lock_guard<std::mutex> lk(reg.mtx);
+        auto it = reg.tasks.find(self);
+        if (it != reg.tasks.end()) {
+            task = std::move(it->second);
+            reg.tasks.erase(it);
+        }
+    }
+    if (task) {
+        task->stop.store(true, std::memory_order_release);
+        if (task->worker.joinable()) {
+            task->worker.join();
+        }
+    }
+}
+
+void start_prefetch_for(const SafetensorsLoader* self, std::vector<ShardPrefetchSlice> slices) {
+    stop_prefetch_for(self);
+    if (slices.empty()) return;
+
+    auto task = std::make_unique<PrefetchTask>();
+    PrefetchTask* task_ptr = task.get();
+    try {
+        task->worker = std::thread([task_ptr, slices = std::move(slices)]() noexcept {
+            constexpr size_t kPrefetchWindowBytes = 64ULL << 20; // 64 MiB sequential NVMe readahead window
+            constexpr size_t kTouchCheckBytes     = 16ULL << 20; // check stop flag every 16 MiB
+            size_t page_sz = 4096ULL;
+#if !defined(_WIN32)
+            const long ps = ::sysconf(_SC_PAGESIZE);
+            if (ps > 0) page_sz = static_cast<size_t>(ps);
+#endif
+            volatile uint8_t sink = 0;
+            for (const auto& s : slices) {
+                if (task_ptr->stop.load(std::memory_order_acquire)) return;
+                if (s.addr == nullptr || s.size < 4096ULL) continue;
+                const auto* base = static_cast<const volatile uint8_t*>(s.addr);
+                for (size_t off = 0; off < s.size; off += kPrefetchWindowBytes) {
+                    if (task_ptr->stop.load(std::memory_order_acquire)) return;
+                    const size_t win = std::min(kPrefetchWindowBytes, s.size - off);
+                    advise_shard_willneed_range(s.fd, s.addr, off, win);
+                    for (size_t sub = 0; sub < win; sub += kTouchCheckBytes) {
+                        if (task_ptr->stop.load(std::memory_order_acquire)) return;
+                        const size_t sub_end = std::min(win, sub + kTouchCheckBytes);
+                        for (size_t p = sub; p < sub_end; p += page_sz) {
+                            sink = static_cast<uint8_t>(sink ^ base[off + p]);
+                        }
+                    }
+                }
+            }
+            (void)sink;
+        });
+    } catch (...) {
+        return;
+    }
+
+    auto& reg = prefetch_registry();
+    std::lock_guard<std::mutex> lk(reg.mtx);
+    reg.tasks.emplace(self, std::move(task));
+}
+
+} // namespace
+
 void SafetensorsLoader::close() {
+    // Stop any background readahead worker before unmapping files or closing fds.
+    stop_prefetch_for(this);
     for (int i = 0; i < 2; ++i) {
         if (stage_ev_[i] != nullptr) {
             if (stage_ev_armed_[i]) {
@@ -69,15 +233,6 @@ void SafetensorsLoader::close() {
 }
 
 namespace {
-
-bool loader_async_h2d_enabled() noexcept {
-    const char* v = hf::env::get("NEFON_LOADER_ASYNC_H2D");
-    if (!v || v[0] == '\0') return true;
-    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
-             std::strcmp(v, "FALSE") == 0 || std::strcmp(v, "off") == 0 ||
-             std::strcmp(v, "OFF") == 0 || std::strcmp(v, "no") == 0 ||
-             std::strcmp(v, "NO") == 0);
-}
 
 struct ParsedShard {
     std::string path;
@@ -185,6 +340,7 @@ void parse_shard_into(const std::string& path, int fidx, ParsedShard& out) {
             throw std::runtime_error("SafetensorsLoader: mmap failed for " + path);
         }
         out.addr = addr;
+        advise_shard_sequential(out.fd, out.addr, out.fsize);
 #endif
 
         uint64_t hdr_len = 0;
@@ -325,8 +481,24 @@ void SafetensorsLoader::open_directory(const std::string& model_dir) {
         }
     }
     init_stage();
-    std::fprintf(stderr, "[Loader] Indexed %zu safetensors files (%zu tensors) from %s\n",
-                 files_.size(), tensors_.size(), model_dir.c_str());
+    size_t total_shard_bytes = 0;
+    std::vector<ShardPrefetchSlice> prefetch_slices;
+    prefetch_slices.reserve(files_.size());
+    for (const auto& f : files_) {
+        total_shard_bytes += f.size;
+        prefetch_slices.push_back(ShardPrefetchSlice{f.fd, f.addr, f.size});
+    }
+    const bool prefetch_async = loader_prefetch_shards_enabled();
+    if (prefetch_async) {
+        start_prefetch_for(this, std::move(prefetch_slices));
+    } else {
+        for (const auto& s : prefetch_slices) {
+            advise_shard_willneed_range(s.fd, s.addr, 0, s.size);
+        }
+    }
+    std::fprintf(stderr, "[Loader] Indexed %zu safetensors files (%zu tensors, %.2f GiB) from %s%s\n",
+                 files_.size(), tensors_.size(), double(total_shard_bytes) / double(1ULL << 30),
+                 model_dir.c_str(), prefetch_async ? " [async prefetch]" : "");
 }
 
 bool SafetensorsLoader::has_tensor(const std::string& name) const {

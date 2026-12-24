@@ -60,6 +60,7 @@ constexpr uint32_t kMslotFormatVersion   = 3u; // v3: adds 3-LoRA / OpDiag / Dec
 constexpr uint32_t kMslotV3ExtBytes      = 4u + 6u * 32u; // uint32 flags + 6 x 256-bit identity hashes
 constexpr uint32_t kMslotEndianTag       = 0x01020304u;
 constexpr uint64_t kMslotPayloadAlign    = 4096ULL;
+constexpr size_t   kMslotDirectChunkBytes = 64ULL << 20; // 64 MiB aligned O_DIRECT sequential chunks
 constexpr uint32_t kMslotHashChunkBytes  = 16u << 20; // 16 MiB chunked BLAKE3-256 Merkle leaves
 constexpr int      kMslotDefaultStagingMiB = 256;
 constexpr int      kMslotMinStagingMiB     = 32;
@@ -2172,6 +2173,28 @@ inline int open_read_direct(const std::string& path) noexcept {
 #endif
 }
 
+inline int open_read_direct_from_fd(int fd) noexcept {
+#if defined(__linux__) && defined(O_DIRECT)
+    if (fd < 0) return -1;
+    char proc_path[64];
+    std::snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+    return ::open(proc_path, O_RDONLY | O_DIRECT);
+#else
+    (void)fd;
+    return -1;
+#endif
+}
+
+inline int open_write_direct(const std::string& path) noexcept {
+#if defined(__linux__) && defined(O_DIRECT)
+    if (path.empty()) return -1;
+    return ::open(path.c_str(), O_WRONLY | O_DIRECT);
+#else
+    (void)path;
+    return -1;
+#endif
+}
+
 struct MslotResidencyInfo {
     bool     supported = false;
     bool     is_warm = false;
@@ -2272,7 +2295,7 @@ inline bool pread_chunk_fast(
     bool prefer_direct,
     uint64_t* direct_bytes_out = nullptr,
     uint64_t* buffered_bytes_out = nullptr,
-    size_t direct_chunk_bytes = 8u << 20) noexcept
+    size_t direct_chunk_bytes = kMslotDirectChunkBytes) noexcept
 {
     if (nbytes == 0) return true;
 #if defined(__linux__) && defined(O_DIRECT)
@@ -2352,6 +2375,78 @@ inline bool pwrite_all(int fd, const void* src, size_t nbytes, uint64_t off) noe
         done += static_cast<size_t>(n);
 #endif
     }
+    return true;
+}
+
+// Fast sequential chunk writer: uses O_DIRECT on 64 MiB aligned chunks to avoid
+// polluting page cache during .mslot snapshots, splits any unaligned tail onto
+// fd_buffered, and falls back transparently to buffered pwrite_all on mismatch.
+inline bool pwrite_chunk_fast(
+    int fd_buffered,
+    int fd_direct,
+    const void* src,
+    size_t nbytes,
+    uint64_t off,
+    bool prefer_direct,
+    uint64_t* direct_bytes_out = nullptr,
+    uint64_t* buffered_bytes_out = nullptr,
+    size_t direct_chunk_bytes = kMslotDirectChunkBytes) noexcept
+{
+    if (nbytes == 0) return true;
+#if defined(__linux__) && defined(O_DIRECT)
+    if (prefer_direct && fd_direct >= 0 &&
+        (reinterpret_cast<uintptr_t>(src) & (kMslotPayloadAlign - 1ULL)) == 0 &&
+        (off & (kMslotPayloadAlign - 1ULL)) == 0 &&
+        nbytes >= kMslotPayloadAlign)
+    {
+        const size_t aligned_len = nbytes & ~(kMslotPayloadAlign - 1ULL);
+        const size_t tail_len = nbytes - aligned_len;
+        const size_t step = std::max<size_t>(
+            kMslotPayloadAlign, direct_chunk_bytes & ~(kMslotPayloadAlign - 1ULL));
+        const auto* p = static_cast<const uint8_t*>(src);
+        size_t done = 0;
+        bool direct_ok = true;
+        while (done < aligned_len) {
+            const size_t req = std::min(step, aligned_len - done);
+            size_t sub_done = 0;
+            while (sub_done < req) {
+                const ssize_t n = ::pwrite(fd_direct, p + done + sub_done, req - sub_done,
+                                           static_cast<off_t>(off + done + sub_done));
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    direct_ok = false;
+                    break;
+                }
+                if (n == 0) {
+                    direct_ok = false;
+                    break;
+                }
+                sub_done += static_cast<size_t>(n);
+            }
+            if (!direct_ok) break;
+            done += req;
+        }
+        if (direct_ok) {
+            if (direct_bytes_out) *direct_bytes_out += done;
+            if (tail_len > 0) {
+                if (!pwrite_all(fd_buffered, p + aligned_len, tail_len, off + aligned_len)) return false;
+                if (buffered_bytes_out) *buffered_bytes_out += tail_len;
+            }
+            return true;
+        }
+        // Fallback: finish remaining range via buffered fd.
+        if (done > 0 && direct_bytes_out) *direct_bytes_out += done;
+        if (!pwrite_all(fd_buffered, p + done, nbytes - done, off + done)) return false;
+        if (buffered_bytes_out) *buffered_bytes_out += (nbytes - done);
+        return true;
+    }
+#else
+    (void)fd_direct;
+    (void)prefer_direct;
+    (void)direct_chunk_bytes;
+#endif
+    if (!pwrite_all(fd_buffered, src, nbytes, off)) return false;
+    if (buffered_bytes_out) *buffered_bytes_out += nbytes;
     return true;
 }
 
@@ -2621,7 +2716,7 @@ inline MslotOpenResult open_and_validate_mslot(
         return res;
     }
     res.residency = os_io::probe_file_residency(fd, h.payload_offset, h.payload_bytes);
-    if (!res.residency.is_warm) {
+    if (!res.residency.is_warm && !os_io::odirect_env_enabled()) {
         os_io::advise_sequential(fd, res.file_bytes);
     }
     res.status = MslotStatus::Hit;
@@ -2645,6 +2740,7 @@ struct MslotReadStats {
     double   residency_fraction = 0.0;
     uint64_t direct_bytes = 0;
     uint64_t buffered_bytes = 0;
+    bool     used_mmap = false;
 };
 
 struct MslotIoResult {
@@ -2690,15 +2786,68 @@ inline MslotIoResult load_mslot_spans_overlapped(
 
     const os_io::MslotResidencyInfo res_info =
         os_io::probe_file_residency(fd, hdr.payload_offset, hdr.payload_bytes);
-    const bool prefer_direct =
-        !res_info.is_warm && !direct_path.empty() && os_io::odirect_env_enabled();
-    int fd_direct = prefer_direct ? os_io::open_read_direct(direct_path) : -1;
+    const bool prefer_direct = !res_info.is_warm && os_io::odirect_env_enabled();
+    int fd_direct = -1;
+    if (prefer_direct) {
+        fd_direct = !direct_path.empty() ? os_io::open_read_direct(direct_path)
+                                         : os_io::open_read_direct_from_fd(fd);
+    }
     struct DirectFdGuard {
         int fd = -1;
         ~DirectFdGuard() { if (fd >= 0) os_io::close_fd(fd); }
     } direct_guard{fd_direct};
+    if (!res_info.is_warm && fd_direct < 0) {
+        os_io::advise_sequential(fd, hdr.total_file_bytes);
+    }
+
+    // Warm page-cache fast-path: mmap the payload region once and memcpy directly
+    // into the double-buffered pinned H2D staging buffers (> 15 GB/s, zero read syscalls).
+    void* map_base = nullptr;
+    size_t map_len = 0;
+    const uint8_t* mapped_payload = nullptr;
+#if defined(__linux__)
+    if (res_info.is_warm) {
+        const long ps_raw = ::sysconf(_SC_PAGESIZE);
+        const uint64_t page_sz = (ps_raw > 0) ? static_cast<uint64_t>(ps_raw) : 4096ULL;
+        const uint64_t map_off = hdr.payload_offset & ~(page_sz - 1ULL);
+        const uint64_t map_lead = hdr.payload_offset - map_off;
+        if (hdr.payload_bytes <= std::numeric_limits<uint64_t>::max() - map_lead) {
+            const uint64_t raw_len = map_lead + hdr.payload_bytes;
+            const uint64_t aligned_len = os_io::align_up_u64(raw_len, page_sz);
+            if (aligned_len >= raw_len &&
+                aligned_len <= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+                void* m = ::mmap(nullptr, static_cast<size_t>(aligned_len), PROT_READ, MAP_PRIVATE,
+                                 fd, static_cast<off_t>(map_off));
+                if (m != MAP_FAILED) {
+#if defined(MADV_SEQUENTIAL)
+                    (void)::madvise(m, static_cast<size_t>(aligned_len), MADV_SEQUENTIAL);
+#endif
+                    map_base = m;
+                    map_len = static_cast<size_t>(aligned_len);
+                    mapped_payload = static_cast<const uint8_t*>(m) + map_lead;
+                }
+            }
+        }
+    }
+#endif
+    struct MmapGuard {
+        void* addr = nullptr;
+        size_t len = 0;
+        ~MmapGuard() {
+#if defined(__linux__)
+            if (addr != nullptr && len > 0) {
+                (void)::munmap(addr, len);
+            }
+#else
+            (void)addr;
+            (void)len;
+#endif
+        }
+    } mmap_guard{map_base, map_len};
+
     uint64_t direct_bytes = 0;
     uint64_t buffered_bytes = 0;
+    const bool used_mmap = (mapped_payload != nullptr);
 
     size_t per_buf = std::max<size_t>(4096ULL, (total_staging_bytes / 2ULL) & ~4095ULL);
     per_buf = std::min<size_t>(per_buf, static_cast<size_t>(std::min<uint64_t>(hdr.payload_bytes, size_t(512ULL << 20))));
@@ -2739,9 +2888,16 @@ inline MslotIoResult load_mslot_spans_overlapped(
                 if (abort_flag) return;
             }
             const size_t want = static_cast<size_t>(std::min<uint64_t>(rem, per_buf));
-            const bool rd_ok = os_io::pread_chunk_fast(
-                fd, fd_direct, bufs[s], want, file_off,
-                prefer_direct && fd_direct >= 0, &direct_bytes, &buffered_bytes);
+            bool rd_ok = true;
+            if (mapped_payload != nullptr) {
+                std::memcpy(bufs[s], mapped_payload + (file_off - hdr.payload_offset), want);
+                buffered_bytes += want;
+            } else {
+                rd_ok = os_io::pread_chunk_fast(
+                    fd, fd_direct, bufs[s], want, file_off,
+                    prefer_direct && fd_direct >= 0, &direct_bytes, &buffered_bytes,
+                    kMslotDirectChunkBytes);
+            }
             if (!rd_ok) {
                 std::lock_guard<std::mutex> lk(mtx);
                 slots[s].filled = true;
@@ -2880,6 +3036,7 @@ inline MslotIoResult load_mslot_spans_overlapped(
         stats_out->residency_fraction = res_info.fraction;
         stats_out->direct_bytes = direct_bytes;
         stats_out->buffered_bytes = buffered_bytes;
+        stats_out->used_mmap = used_mmap;
     }
     cb.free_buf(bufs[0]);
     cb.free_buf(bufs[1]);
@@ -3025,9 +3182,18 @@ inline MslotIoResult save_mslot_atomic(
         std::string writer_reason;
         ChunkedPayloadHasher hasher(hdr.hash_chunk_bytes);
 
+        const bool writer_prefer_direct =
+            (payload_bytes >= kMslotPayloadAlign) && os_io::odirect_env_enabled();
         std::thread writer([&]() {
+            int fd_direct_w = writer_prefer_direct ? os_io::open_write_direct(tmp_path) : -1;
+            struct DirectWriteFdGuard {
+                int fd = -1;
+                ~DirectWriteFdGuard() { if (fd >= 0) os_io::close_fd(fd); }
+            } direct_w_guard{fd_direct_w};
             uint64_t file_off = payload_offset;
             uint64_t written = 0;
+            uint64_t w_direct_bytes = 0;
+            uint64_t w_buffered_bytes = 0;
             int s = 0;
             for (;;) {
                 size_t len = 0;
@@ -3048,7 +3214,10 @@ inline MslotIoResult save_mslot_atomic(
                     return;
                 }
                 hasher.update(bufs[s], len);
-                if (!os_io::pwrite_all(fd, bufs[s], len, file_off)) {
+                if (!os_io::pwrite_chunk_fast(
+                        fd, fd_direct_w, bufs[s], len, file_off,
+                        fd_direct_w >= 0, &w_direct_bytes, &w_buffered_bytes,
+                        kMslotDirectChunkBytes)) {
                     std::lock_guard<std::mutex> lk(mtx);
                     writer_err = true;
                     writer_reason = "payload_pwrite_failed_errno_" + std::to_string(errno);

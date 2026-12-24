@@ -377,6 +377,457 @@ private:
 };
 
 // ============================================================================
+// Component B2 (Opus 5.6 Section 5.3): SubsetNorm15Bound
+// ============================================================================
+// Exact 0-FN block upper bound over 4 ReLU-DSA heads using a SINGLE (c_b, R_b)
+// summary per 256-token block (Lean: P3_subset_bound, P3_subset_block_bound).
+//
+// Instead of summing 4 separate norms sum_h |w_h| * ||q_h||_2 * R_b, evaluates
+// the 15 non-empty subsets S subseteq {0,1,2,3}, S != empty (plus g(empty)=0):
+//   g(S) = sum_{h in S} w_h * (q_h . c_b) + ||sum_{h in S} w_h * q_h||_2 * R_b
+// and reduces head-by-head with negative weights FIRST (innermost min, then
+// outermost max) so positive-head max and negative-head min form the tightest
+// valid max-min bound from (c_b, R_b).
+//
+// Zero heap allocations in hot path; 100% compatible with existing helpers.
+class SubsetNorm15Bound {
+public:
+    static constexpr size_t kNumHeads = 4;
+    static constexpr size_t kHeadDim = 128;
+    static constexpr size_t kBlockSize = 256;
+    static constexpr size_t kNumSubsets = 16;
+    static constexpr size_t kNumNonEmptySubsets = 15;
+
+    static constexpr double kUnitRoundoffF32 = 1.0 / 16777216.0; // 2^-24
+    static constexpr double kGamma128 =
+        (128.0 * kUnitRoundoffF32) / (1.0 - 128.0 * kUnitRoundoffF32);
+
+    using QueryVec = std::array<std::array<float, kHeadDim>, kNumHeads>;
+    using WeightVec = std::array<float, kNumHeads>;
+
+    struct BlockSummary {
+        std::array<float, kHeadDim> center{}; // c_b
+        float radius = 0.0f;                  // R_b (upward-rounded max ||k - c_b||_2)
+        float center_norm = 0.0f;             // ||c_b||_2 (upward-rounded)
+        float scale_min = 1.0f;               // min key scale in block (>= 0 for certified skip)
+        float scale_max = 1.0f;               // max key scale in block
+    };
+
+    struct PreparedQuery {
+        QueryVec q{};
+        WeightVec w{};
+        // subset_norms[mask - 1] = ||sum_{h : (mask >> h) & 1} w_h * q_h||_2 (upward-rounded)
+        std::array<double, kNumNonEmptySubsets> subset_norms{};
+        std::array<double, kNumHeads> head_norms{}; // ||q_h||_2 (upward-rounded)
+        double weighted_norm_sum = 0.0;             // sum_h |w_h| * ||q_h||_2 (upward-rounded)
+        // Negative weights first (innermost min), then non-negative weights (outermost max).
+        std::array<uint8_t, kNumHeads> reduction_order{0, 1, 2, 3};
+        bool valid = false;
+    };
+
+    static PreparedQuery prepare_query(const QueryVec& q, const WeightVec& w) noexcept {
+        PreparedQuery pq{};
+        pq.q = q;
+        pq.w = w;
+
+        double wn_sum = 0.0;
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            const double wh = static_cast<double>(w[h]);
+            if (!std::isfinite(wh)) {
+                pq.valid = false;
+                return pq;
+            }
+            double sq = 0.0;
+            for (size_t d = 0; d < kHeadDim; ++d) {
+                const double qd = static_cast<double>(q[h][d]);
+                if (!std::isfinite(qd)) {
+                    pq.valid = false;
+                    return pq;
+                }
+                sq += qd * qd;
+            }
+            const double hn = round_up_f64(std::sqrt(sq) * (1.0 + 1e-13));
+            if (!std::isfinite(hn)) {
+                pq.valid = false;
+                return pq;
+            }
+            pq.head_norms[h] = hn;
+            wn_sum += std::abs(wh) * hn;
+        }
+        pq.weighted_norm_sum = round_up_f64(wn_sum * (1.0 + 1e-13));
+        if (!std::isfinite(pq.weighted_norm_sum)) {
+            pq.valid = false;
+            return pq;
+        }
+
+        // Compute the 15 non-empty subset norms ||sum_{h in S} w_h * q_h||_2.
+        for (size_t mask = 1; mask < kNumSubsets; ++mask) {
+            double n2 = 0.0;
+            for (size_t d = 0; d < kHeadDim; ++d) {
+                double acc = 0.0;
+                for (size_t h = 0; h < kNumHeads; ++h) {
+                    if ((mask >> h) & 1u) {
+                        acc += static_cast<double>(w[h]) * static_cast<double>(q[h][d]);
+                    }
+                }
+                n2 += acc * acc;
+            }
+            const double sn = round_up_f64(std::sqrt(n2) * (1.0 + 1e-13));
+            if (!std::isfinite(sn)) {
+                pq.valid = false;
+                return pq;
+            }
+            pq.subset_norms[mask - 1] = sn;
+        }
+
+        // Order: negative weights first (innermost min), non-negative after (outermost max).
+        size_t o = 0;
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            if (w[h] < 0.0f) {
+                pq.reduction_order[o++] = static_cast<uint8_t>(h);
+            }
+        }
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            if (!(w[h] < 0.0f)) {
+                pq.reduction_order[o++] = static_cast<uint8_t>(h);
+            }
+        }
+
+        pq.valid = true;
+        return pq;
+    }
+
+    // Build a single (c_b, R_b) summary for up to kBlockSize keys (float row-major [count][128]).
+    static BlockSummary build_block_summary(const float* keys_row_major,
+                                            size_t count,
+                                            const float* scales = nullptr) noexcept {
+        BlockSummary s{};
+        if (keys_row_major == nullptr || count == 0) {
+            s.radius = std::numeric_limits<float>::infinity();
+            s.center_norm = std::numeric_limits<float>::infinity();
+            s.scale_min = 0.0f;
+            s.scale_max = 0.0f;
+            return s;
+        }
+
+        std::array<double, kHeadDim> mean{};
+        float smin = std::numeric_limits<float>::infinity();
+        float smax = -std::numeric_limits<float>::infinity();
+
+        for (size_t i = 0; i < count; ++i) {
+            const float* k = keys_row_major + i * kHeadDim;
+            for (size_t d = 0; d < kHeadDim; ++d) {
+                const double kd = static_cast<double>(k[d]);
+                if (!std::isfinite(kd)) {
+                    s.radius = std::numeric_limits<float>::infinity();
+                    s.center_norm = std::numeric_limits<float>::infinity();
+                    return s;
+                }
+                mean[d] += kd;
+            }
+            const float sc = scales ? scales[i] : 1.0f;
+            if (!std::isfinite(sc)) {
+                s.radius = std::numeric_limits<float>::infinity();
+                s.center_norm = std::numeric_limits<float>::infinity();
+                return s;
+            }
+            smin = std::min(smin, sc);
+            smax = std::max(smax, sc);
+        }
+
+        const double inv_n = 1.0 / static_cast<double>(count);
+        double c_sq = 0.0;
+        for (size_t d = 0; d < kHeadDim; ++d) {
+            s.center[d] = static_cast<float>(mean[d] * inv_n);
+            const double cd = static_cast<double>(s.center[d]);
+            c_sq += cd * cd;
+        }
+        s.center_norm = ceil_f32(std::sqrt(c_sq) * (1.0 + 1e-13));
+
+        // Measure radius strictly against the stored float center c_b.
+        double max_r2 = 0.0;
+        for (size_t i = 0; i < count; ++i) {
+            const float* k = keys_row_major + i * kHeadDim;
+            double r2 = 0.0;
+            for (size_t d = 0; d < kHeadDim; ++d) {
+                const double diff = static_cast<double>(k[d]) - static_cast<double>(s.center[d]);
+                r2 += diff * diff;
+            }
+            if (r2 > max_r2) {
+                max_r2 = r2;
+            }
+        }
+        s.radius = ceil_f32(std::sqrt(max_r2) * (1.0 + 1e-12));
+        s.scale_min = smin;
+        s.scale_max = smax;
+        return s;
+    }
+
+    // Build a single (c_b, R_b) summary for INT4 keys stored as int8_t in [-8, 7],
+    // matching packet8_avx512_indexer.hpp's 1/16-step quantized center layout.
+    static BlockSummary build_block_summary_i8(const int8_t* keys_row_major,
+                                               size_t count,
+                                               const float* scales = nullptr) noexcept {
+        BlockSummary s{};
+        if (keys_row_major == nullptr || count == 0) {
+            s.radius = std::numeric_limits<float>::infinity();
+            s.center_norm = std::numeric_limits<float>::infinity();
+            s.scale_min = 0.0f;
+            s.scale_max = 0.0f;
+            return s;
+        }
+
+        std::array<double, kHeadDim> mean{};
+        float smin = std::numeric_limits<float>::infinity();
+        float smax = -std::numeric_limits<float>::infinity();
+        for (size_t i = 0; i < count; ++i) {
+            const int8_t* k = keys_row_major + i * kHeadDim;
+            for (size_t d = 0; d < kHeadDim; ++d) {
+                mean[d] += static_cast<double>(k[d]);
+            }
+            const float sc = scales ? scales[i] : 1.0f;
+            if (!std::isfinite(sc)) {
+                s.radius = std::numeric_limits<float>::infinity();
+                s.center_norm = std::numeric_limits<float>::infinity();
+                return s;
+            }
+            smin = std::min(smin, sc);
+            smax = std::max(smax, sc);
+        }
+
+        const double inv_n = 1.0 / static_cast<double>(count);
+        double c_sq = 0.0;
+        for (size_t d = 0; d < kHeadDim; ++d) {
+            const long q_c = std::lround(mean[d] * inv_n * 16.0);
+            const long clamped = std::max(-128L, std::min(127L, q_c));
+            const float cd = static_cast<float>(clamped) * (1.0f / 16.0f);
+            s.center[d] = cd;
+            c_sq += static_cast<double>(cd) * static_cast<double>(cd);
+        }
+        s.center_norm = ceil_f32(std::sqrt(c_sq) * (1.0 + 1e-13));
+
+        double max_r2 = 0.0;
+        for (size_t i = 0; i < count; ++i) {
+            const int8_t* k = keys_row_major + i * kHeadDim;
+            double r2 = 0.0;
+            for (size_t d = 0; d < kHeadDim; ++d) {
+                const double diff = static_cast<double>(k[d]) - static_cast<double>(s.center[d]);
+                r2 += diff * diff;
+            }
+            if (r2 > max_r2) {
+                max_r2 = r2;
+            }
+        }
+        s.radius = ceil_f32(std::sqrt(max_r2) * (1.0 + 1e-12));
+        s.scale_min = smin;
+        s.scale_max = smax;
+        return s;
+    }
+
+    // Core 15-subset upper bound given precomputed head dot products x[h] = q_h . c_b.
+    static double upper_bound_from_dots(const std::array<double, kNumHeads>& head_dots,
+                                        float radius,
+                                        float center_norm,
+                                        float scale_min,
+                                        float scale_max,
+                                        const PreparedQuery& pq,
+                                        bool fp32_score_guard = true) noexcept {
+        if (!pq.valid ||
+            !std::isfinite(radius) || radius < 0.0f ||
+            !std::isfinite(center_norm) || center_norm < 0.0f ||
+            !std::isfinite(scale_min) || !std::isfinite(scale_max) ||
+            scale_min > scale_max || scale_min < 0.0f) {
+            return std::numeric_limits<double>::infinity();
+        }
+        double abs_lin_sum = 0.0;
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            if (!std::isfinite(head_dots[h])) {
+                return std::numeric_limits<double>::infinity();
+            }
+            abs_lin_sum += std::abs(static_cast<double>(pq.w[h]) * head_dots[h]);
+        }
+
+        const double r = static_cast<double>(radius);
+        const double cn = static_cast<double>(center_norm);
+        const double dot_guard_factor = fp32_score_guard ? kGamma128 : 1e-12;
+        const double global_guard =
+            dot_guard_factor * pq.weighted_norm_sum * (cn + r) +
+            1e-12 * abs_lin_sum + 1e-30;
+
+        std::array<double, kNumSubsets> g{};
+        g[0] = 0.0; // Empty subset S = {} contributes exact 0.
+        for (size_t mask = 1; mask < kNumSubsets; ++mask) {
+            double lin = 0.0;
+            for (size_t h = 0; h < kNumHeads; ++h) {
+                if ((mask >> h) & 1u) {
+                    lin += static_cast<double>(pq.w[h]) * head_dots[h];
+                }
+            }
+            g[mask] = lin + pq.subset_norms[mask - 1] * r;
+            if (!std::isfinite(g[mask])) {
+                return std::numeric_limits<double>::infinity();
+            }
+        }
+
+        // Reduce head-by-head: negative weights first (innermost min), then non-negative (outermost max).
+        size_t active_bits = (1u << kNumHeads) - 1u;
+        for (size_t i = 0; i < kNumHeads; ++i) {
+            const size_t h = pq.reduction_order[i];
+            const size_t bit = size_t{1} << h;
+            const bool is_neg = (pq.w[h] < 0.0f);
+            for (size_t mask = 0; mask < kNumSubsets; ++mask) {
+                if ((mask & active_bits) == mask && (mask & bit) == 0) {
+                    const double a = g[mask];
+                    const double b = g[mask | bit];
+                    g[mask] = is_neg ? std::min(a, b) : std::max(a, b);
+                }
+            }
+            active_bits &= ~bit;
+        }
+
+        // Also compute per-head bound from the same head_dots so 1-2 ULP FP64
+        // summation order differences can never leave subset_ub > per_head_ub.
+        double per_head_u = 0.0;
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            const double wh = static_cast<double>(pq.w[h]);
+            const double delta = pq.head_norms[h] * r;
+            if (wh >= 0.0) {
+                per_head_u += wh * std::max(0.0, head_dots[h] + delta);
+            } else {
+                per_head_u += wh * std::max(0.0, head_dots[h] - delta);
+            }
+        }
+        const double best_u = std::min(g[0], per_head_u);
+        return apply_scale_upper_bound(best_u + global_guard, scale_min, scale_max);
+    }
+
+    static std::array<double, kNumHeads> compute_head_dots(const BlockSummary& blk,
+                                                           const PreparedQuery& pq) noexcept {
+        std::array<double, kNumHeads> head_dots{};
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            double acc = 0.0;
+            for (size_t d = 0; d < kHeadDim; ++d) {
+                acc += static_cast<double>(pq.q[h][d]) * static_cast<double>(blk.center[d]);
+            }
+            head_dots[h] = acc;
+        }
+        return head_dots;
+    }
+
+    static double per_head_sum_from_dots(const std::array<double, kNumHeads>& head_dots,
+                                         double r,
+                                         const PreparedQuery& pq) noexcept {
+        double total = 0.0;
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            const double wh = static_cast<double>(pq.w[h]);
+            const double delta = pq.head_norms[h] * r;
+            if (wh >= 0.0) {
+                total += wh * std::max(0.0, head_dots[h] + delta);
+            } else {
+                total += wh * std::max(0.0, head_dots[h] - delta);
+            }
+        }
+        return total;
+    }
+
+    static double upper_bound(const BlockSummary& blk,
+                              const PreparedQuery& pq,
+                              bool fp32_score_guard = true) noexcept {
+        if (!pq.valid) {
+            return std::numeric_limits<double>::infinity();
+        }
+        const auto head_dots = compute_head_dots(blk, pq);
+        const double ub_sub = upper_bound_from_dots(
+            head_dots, blk.radius, blk.center_norm, blk.scale_min, blk.scale_max, pq, fp32_score_guard);
+        const double ub_ph = per_head_upper_bound(blk, pq, fp32_score_guard);
+        return std::min(ub_sub, ub_ph);
+    }
+
+    // Naive per-head sum-of-norms baseline: sum_h w_h * relu(q_h . c_b + ||q_h|| * R_b)
+    // (negative heads use relu(q_h . c_b - ||q_h|| * R_b)).
+    // Uses the exact same head_dots & global rounding guard so subset UB <= per-head UB always holds.
+    static double per_head_upper_bound(const BlockSummary& blk,
+                                       const PreparedQuery& pq,
+                                       bool fp32_score_guard = true) noexcept {
+        if (!pq.valid ||
+            !std::isfinite(blk.radius) || blk.radius < 0.0f ||
+            !std::isfinite(blk.center_norm) || blk.center_norm < 0.0f ||
+            !std::isfinite(blk.scale_min) || !std::isfinite(blk.scale_max) ||
+            blk.scale_min > blk.scale_max || blk.scale_min < 0.0f) {
+            return std::numeric_limits<double>::infinity();
+        }
+        const auto head_dots = compute_head_dots(blk, pq);
+        const double r = static_cast<double>(blk.radius);
+        const double cn = static_cast<double>(blk.center_norm);
+        double abs_lin_sum = 0.0;
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            abs_lin_sum += std::abs(static_cast<double>(pq.w[h]) * head_dots[h]);
+        }
+        const double total = per_head_sum_from_dots(head_dots, r, pq);
+        const double dot_guard_factor = fp32_score_guard ? kGamma128 : 1e-12;
+        const double global_guard =
+            dot_guard_factor * pq.weighted_norm_sum * (cn + r) +
+            1e-12 * abs_lin_sum + 1e-30;
+        return apply_scale_upper_bound(total + global_guard, blk.scale_min, blk.scale_max);
+    }
+
+    // Fail-closed certified block skip predicate (0 False Negatives).
+    static bool can_skip_block(const BlockSummary& blk,
+                               const PreparedQuery& pq,
+                               double tau_k,
+                               bool fp32_score_guard = true) noexcept {
+        if (!std::isfinite(tau_k)) {
+            return false;
+        }
+        const double ub = upper_bound(blk, pq, fp32_score_guard);
+        return std::isfinite(ub) && (ub < tau_k);
+    }
+
+    static double exact_relu_score(const QueryVec& q,
+                                   const WeightVec& w,
+                                   const float* key,
+                                   float scale = 1.0f) noexcept {
+        double total = 0.0;
+        for (size_t h = 0; h < kNumHeads; ++h) {
+            double dot = 0.0;
+            for (size_t d = 0; d < kHeadDim; ++d) {
+                dot += static_cast<double>(q[h][d]) * static_cast<double>(key[d]);
+            }
+            if (dot > 0.0) {
+                total += static_cast<double>(w[h]) * dot;
+            }
+        }
+        return total * static_cast<double>(scale);
+    }
+
+private:
+    static double round_up_f64(double v) noexcept {
+        return std::isfinite(v) ? std::nextafter(v, std::numeric_limits<double>::infinity()) : v;
+    }
+
+    static float ceil_f32(double v) noexcept {
+        if (!std::isfinite(v)) {
+            return std::numeric_limits<float>::infinity();
+        }
+        float out = static_cast<float>(v);
+        if (static_cast<double>(out) < v) {
+            out = std::nextafter(out, std::numeric_limits<float>::infinity());
+        }
+        return out;
+    }
+
+    static double apply_scale_upper_bound(double u, float scale_min, float scale_max) noexcept {
+        if (!std::isfinite(u)) {
+            return std::numeric_limits<double>::infinity();
+        }
+        const double scaled = (u >= 0.0)
+            ? (u * static_cast<double>(scale_max))
+            : (u * static_cast<double>(scale_min));
+        return round_up_f64(scaled);
+    }
+};
+
+// ============================================================================
 // Component C: SplitOrvqCertPruner
 // ============================================================================
 class SplitOrvqCertPruner {

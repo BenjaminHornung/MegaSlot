@@ -217,12 +217,17 @@ inline void unpack_i4_row(const uint8_t row[kRowBytesI4], float out_vals[kHeadDi
 }
 
 // ============================================================================
-// Scoring Modes & Determinism
+// Scoring Modes, Bound Modes & Determinism
 // ============================================================================
 enum class ScoreMode : uint8_t {
     ExactF32 = 0,              // Exact AVX-512 FP32 (parity < 1e-4, identical top-K)
     VnniScreenExactRefine = 1, // VPDPBUSD certified 0-FN screen + ExactF32 refine
     VnniApprox = 2,            // Pure VPDPBUSD INT8xUINT4 (benchmarking raw VNNI)
+};
+
+enum class BoundMode : uint8_t {
+    SubsetNorm15 = 0,          // Opus 5.6 15-subset-norm (+ empty) feasible max-min (0-FN)
+    PerHead      = 1,          // Legacy per-head Cauchy-Schwarz sum (A/B benchmarking)
 };
 
 struct ScoredToken {
@@ -502,6 +507,25 @@ struct alignas(64) PreparedQuery {
     alignas(64) float q_lo[kNumHeads][kNumGroups][16]{};
     alignas(64) float q_hi[kNumHeads][kNumGroups][16]{};
 
+    // Precomputed 16-subset (empty + 15 non-empty subsets S subseteq {0,1,2,3})
+    // vectors for Opus 5.6 Teilmengen-Schranke in a single 512-bit ZMM register:
+    //   sub_norm[t]      >= ||sum_{h in T} w_h * q_h||_2  (FP64 -> ceil FP32)
+    //   sub_qnorm_sum[t] >= sum_{h in T} |w_h| * ||q_h||_2 (Higham gamma_128 slack)
+    //   sub_w[h][t]       = ((t >> h) & 1) ? w[h] : 0.0f
+    //   sub_w_abs[h][t]   = ((t >> h) & 1) ? |w[h]| : 0.0f
+    alignas(64) float sub_norm[16]{};
+    alignas(64) float sub_qnorm_sum[16]{};
+    alignas(64) float sub_w[kNumHeads][16]{};
+    alignas(64) float sub_w_abs[kNumHeads][16]{};
+    float   q_norm_f32[kNumHeads]{};
+    float   w_abs_qnorm_sum = 0.0f;
+    float   w_abs_max = 0.0f;
+    int32_t neg_heads[kNumHeads]{};
+    int32_t pos_heads[kNumHeads]{};
+    int32_t n_neg_heads = 0;
+    int32_t n_pos_heads = 0;
+    bool    has_neg_weight = false;
+
     // Quantized INT8 for VPDPBUSD (_mm512_dpbusd_epi32) fast path:
     //   q_i8_lo[h][g*16 + i] = round(q_lo[h][g][i] / q_i8_scale[h])
     //   q_i8_hi[h][g*16 + i] = round(q_hi[h][g][i] / q_i8_scale[h])
@@ -512,18 +536,45 @@ struct alignas(64) PreparedQuery {
     float  q_i8_scale[kNumHeads]{};
     float  q_i8_bias[kNumHeads][kNumGroups]{};
     double q_i8_err_l1[kNumHeads][kNumGroups]{};
+    alignas(16) float q_i8_err_l1_f32[kNumGroups][kNumHeads]{}; // [g][h] transposed for XMM FMA
 
     bool all_finite = true;
 };
+
+inline float ceil_f32_safe(double x) noexcept {
+    if (!std::isfinite(x) || x < 0.0) return std::numeric_limits<float>::infinity();
+    float f = static_cast<float>(x);
+    if (static_cast<double>(f) < x) {
+        f = std::nextafter(f, std::numeric_limits<float>::infinity());
+    }
+    return f;
+}
 
 inline void prepare_query(const float* q_in,
                           const float* iw_scaled,
                           PreparedQuery& pq) noexcept {
     pq.all_finite = true;
+    pq.n_neg_heads = 0;
+    pq.n_pos_heads = 0;
+    pq.has_neg_weight = false;
+    pq.w_abs_max = 0.0f;
+    double wq_sum_all = 0.0;
+
     for (int h = 0; h < kNumHeads; ++h) {
         const float wh = iw_scaled[h];
         pq.w[h] = wh;
-        if (!std::isfinite(wh)) pq.all_finite = false;
+        if (!std::isfinite(wh)) {
+            pq.all_finite = false;
+        } else {
+            const float aw = std::fabs(wh);
+            if (aw > pq.w_abs_max) pq.w_abs_max = aw;
+            if (wh < 0.0f) {
+                pq.neg_heads[pq.n_neg_heads++] = h;
+                pq.has_neg_weight = true;
+            } else if (wh > 0.0f) {
+                pq.pos_heads[pq.n_pos_heads++] = h;
+            }
+        }
 
         double q_sq = 0.0;
         float amax = 0.0f;
@@ -539,7 +590,14 @@ inline void prepare_query(const float* q_in,
                 if (av > amax) amax = av;
             }
         }
-        pq.q_norm[h] = std::sqrt(q_sq);
+        const double qn = std::sqrt(q_sq);
+        pq.q_norm[h] = qn;
+        pq.q_norm_f32[h] = ceil_f32_safe(qn * (1.0 + 1e-7));
+        if (!std::isfinite(qn) || !std::isfinite(pq.q_norm_f32[h])) {
+            pq.all_finite = false;
+        } else if (std::isfinite(wh)) {
+            wq_sum_all += std::fabs(static_cast<double>(wh)) * qn;
+        }
 
         for (int g = 0; g < kNumGroups; ++g) {
             const int base = g * kGroupSize;
@@ -576,8 +634,12 @@ inline void prepare_query(const float* q_in,
             }
             pq.q_i8_bias[h][g]   = static_cast<float>(-7.5 * sum_qhat);
             pq.q_i8_err_l1[h][g] = err_l1;
+            pq.q_i8_err_l1_f32[g][h] = ceil_f32_safe(err_l1 * (1.0 + 1e-6));
         }
     }
+
+    pq.w_abs_qnorm_sum = ceil_f32_safe(wq_sum_all * (1.0 + 1e-7));
+    if (!std::isfinite(pq.w_abs_qnorm_sum)) pq.all_finite = false;
 
     // Precompute exact 4x4 signed Gram matrix in FP64 (once per query).
     for (int h = 0; h < kNumHeads; ++h) {
@@ -597,6 +659,54 @@ inline void prepare_query(const float* q_in,
             pq.wq_gram[k][h] = g_val;
             pq.wq_gram_abs_bound[h][k] = g_abs;
             pq.wq_gram_abs_bound[k][h] = g_abs;
+        }
+    }
+
+    // Precompute 16-subset (empty + 15 non-empty) exact combined norms ||sum_{h in T} w_h q_h||_2
+    // directly in FP64 (immune to Gram-matrix cancellation) for AVX-512 Teilmengen-Schranke!
+    for (int h = 0; h < kNumHeads; ++h) {
+        const float wh = pq.w[h];
+        const float aw = std::fabs(wh);
+        for (int t = 0; t < 16; ++t) {
+            const bool in_t = ((t >> h) & 1) != 0;
+            pq.sub_w[h][t]     = in_t ? wh : 0.0f;
+            pq.sub_w_abs[h][t] = in_t ? aw : 0.0f;
+        }
+    }
+    pq.sub_norm[0]      = 0.0f;
+    pq.sub_qnorm_sum[0] = 0.0f;
+    if (pq.all_finite) {
+        for (int t = 1; t < 16; ++t) {
+            double qns = 0.0;
+            double n2  = 0.0;
+            double wq_vec[kHeadDim]{};
+            for (int h = 0; h < kNumHeads; ++h) {
+                if (!((t >> h) & 1)) continue;
+                const double wh = static_cast<double>(pq.w[h]);
+                qns += std::fabs(wh) * pq.q_norm[h];
+                for (int d = 0; d < kHeadDim; ++d) {
+                    wq_vec[d] += wh * static_cast<double>(pq.q_raw[h][d]);
+                }
+            }
+            for (int d = 0; d < kHeadDim; ++d) {
+                n2 += wq_vec[d] * wq_vec[d];
+            }
+            const double sn = std::sqrt(std::max(0.0, n2)) * (1.0 + 1e-7) + 1e-12 * qns;
+            const float sn_f  = ceil_f32_safe(sn);
+            const float qns_f = ceil_f32_safe(qns * (1.0 + 1e-7));
+            if (!std::isfinite(sn_f) || !std::isfinite(qns_f)) {
+                pq.all_finite = false;
+                pq.sub_norm[t]      = std::numeric_limits<float>::infinity();
+                pq.sub_qnorm_sum[t] = std::numeric_limits<float>::infinity();
+            } else {
+                pq.sub_norm[t]      = sn_f;
+                pq.sub_qnorm_sum[t] = qns_f;
+            }
+        }
+    } else {
+        for (int t = 1; t < 16; ++t) {
+            pq.sub_norm[t]      = std::numeric_limits<float>::infinity();
+            pq.sub_qnorm_sum[t] = std::numeric_limits<float>::infinity();
         }
     }
 }
@@ -850,8 +960,8 @@ inline float score_row_vnni_dpbusd(const PreparedQuery& pq,
 }
 
 // Single-pass batch scorer for ExactF32 (up to kBlockSize = 256 tokens).
-// Streams each 72 B row exactly ONCE with 8-row prefetching and bit-identical
-// hsum4_ps group accumulation matching score_row_exact_avx512.
+// Streams each 72 B row exactly ONCE with register-only FP16 scale broadcast,
+// fmadd-fused (u - 7.5) * sc dequant, 8-row prefetching, and bit-identical hsum4_ps.
 inline void score_block_exact_avx512(const PreparedQuery& pq,
                                      const uint8_t* block_rows,
                                      int32_t count,
@@ -859,7 +969,7 @@ inline void score_block_exact_avx512(const PreparedQuery& pq,
 #if NEMOCHONK_HAS_AVX512_IDX
     if (count <= 0) return;
     const __m512i mask0f = _mm512_set1_epi32(0x0F);
-    const __m512  v75    = _mm512_set1_ps(7.5f);
+    const __m512  vn75   = _mm512_set1_ps(-7.5f);
     const __m128  vw     = _mm_loadu_ps(pq.w);
     const __m128  vz     = _mm_setzero_ps();
 
@@ -870,22 +980,19 @@ inline void score_block_exact_avx512(const PreparedQuery& pq,
 #endif
         uint64_t sc_bits = 0;
         std::memcpy(&sc_bits, row + kPackedBytes, sizeof(uint64_t));
-        alignas(16) float g_sc[4];
-        _mm_store_ps(g_sc, _mm_cvtph_ps(_mm_cvtsi64_si128(static_cast<int64_t>(sc_bits))));
+        const __m128 sc4 = _mm_cvtph_ps(_mm_cvtsi64_si128(static_cast<int64_t>(sc_bits)));
 
         __m512 vd0 = _mm512_setzero_ps();
         __m512 vd1 = _mm512_setzero_ps();
         __m512 vd2 = _mm512_setzero_ps();
         __m512 vd3 = _mm512_setzero_ps();
-        for (int g = 0; g < kNumGroups; ++g) {
+
+        auto accum_group = [&](int g, const __m512& vsc) noexcept {
             const __m128i b16  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + g * 16));
             const __m512i u32  = _mm512_cvtepu8_epi32(b16);
-            const __m512  vsc  = _mm512_set1_ps(g_sc[g]);
-            const __m512  k_lo = _mm512_mul_ps(
-                _mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_and_si512(u32, mask0f)), v75), vsc);
-            const __m512  k_hi = _mm512_mul_ps(
-                _mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_srli_epi32(u32, 4)), v75), vsc);
-
+            const __m512  vb   = _mm512_mul_ps(vn75, vsc);
+            const __m512  k_lo = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_and_si512(u32, mask0f)), vsc, vb);
+            const __m512  k_hi = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_srli_epi32(u32, 4)), vsc, vb);
             vd0 = _mm512_fmadd_ps(_mm512_load_ps(pq.q_lo[0][g]), k_lo,
                   _mm512_fmadd_ps(_mm512_load_ps(pq.q_hi[0][g]), k_hi, vd0));
             vd1 = _mm512_fmadd_ps(_mm512_load_ps(pq.q_lo[1][g]), k_lo,
@@ -894,7 +1001,12 @@ inline void score_block_exact_avx512(const PreparedQuery& pq,
                   _mm512_fmadd_ps(_mm512_load_ps(pq.q_hi[2][g]), k_hi, vd2));
             vd3 = _mm512_fmadd_ps(_mm512_load_ps(pq.q_lo[3][g]), k_lo,
                   _mm512_fmadd_ps(_mm512_load_ps(pq.q_hi[3][g]), k_hi, vd3));
-        }
+        };
+        accum_group(0, _mm512_broadcastss_ps(sc4));
+        accum_group(1, _mm512_broadcastss_ps(_mm_shuffle_ps(sc4, sc4, 0x55)));
+        accum_group(2, _mm512_broadcastss_ps(_mm_shuffle_ps(sc4, sc4, 0xAA)));
+        accum_group(3, _mm512_broadcastss_ps(_mm_shuffle_ps(sc4, sc4, 0xFF)));
+
         const __m128 acc_d = hsum4_ps(vd0, vd1, vd2, vd3);
         const __m128 r     = _mm_mul_ps(vw, _mm_max_ps(vz, acc_d));
         const __m128 s1    = _mm_add_ps(r, _mm_movehl_ps(r, r));
@@ -905,6 +1017,86 @@ inline void score_block_exact_avx512(const PreparedQuery& pq,
     for (int32_t t = 0; t < count; ++t) {
         out_scores[t] = score_row_scalar(&pq.q_raw[0][0], pq.w,
                                          block_rows + static_cast<size_t>(t) * kRowBytesI4);
+    }
+#endif
+}
+
+// Multi-query ExactF32 block scorer (NQ = 1..4): unpacks each 72 B row ONCE and
+// keeps k_lo/k_hi in ZMM registers across all NQ queries, amortizing DRAM reads NQ x!
+template <int NQ>
+inline void score_block_multi_exact_avx512(const PreparedQuery* const* pqs,
+                                           const uint8_t* block_rows,
+                                           int32_t count,
+                                           float* out_scores_stride_blk) noexcept {
+    static_assert(NQ >= 1 && NQ <= 4, "NQ must be in [1, 4]");
+#if NEMOCHONK_HAS_AVX512_IDX
+    if (count <= 0) return;
+    if constexpr (NQ == 1) {
+        score_block_exact_avx512(*pqs[0], block_rows, count, out_scores_stride_blk);
+        return;
+    } else {
+        const __m512i mask0f = _mm512_set1_epi32(0x0F);
+        const __m512  v75    = _mm512_set1_ps(7.5f);
+        const __m128  vz     = _mm_setzero_ps();
+        __m128 vw[NQ];
+        for (int i = 0; i < NQ; ++i) vw[i] = _mm_loadu_ps(pqs[i]->w);
+
+        const uint8_t* row = block_rows;
+        for (int32_t t = 0; t < count; ++t, row += kRowBytesI4) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (t + 8 < count) {
+                __builtin_prefetch(row + 8 * kRowBytesI4, 0, 1);
+                __builtin_prefetch(row + 8 * kRowBytesI4 + 64, 0, 1);
+            }
+#endif
+            uint64_t sc_bits = 0;
+            std::memcpy(&sc_bits, row + kPackedBytes, sizeof(uint64_t));
+            const __m128 sc4 = _mm_cvtph_ps(_mm_cvtsi64_si128(static_cast<int64_t>(sc_bits)));
+
+            __m512 vd[NQ][kNumHeads];
+            for (int i = 0; i < NQ; ++i) {
+                vd[i][0] = _mm512_setzero_ps();
+                vd[i][1] = _mm512_setzero_ps();
+                vd[i][2] = _mm512_setzero_ps();
+                vd[i][3] = _mm512_setzero_ps();
+            }
+
+            auto accum_g = [&](int g, const __m512& vsc) noexcept {
+                const __m128i b16  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + g * 16));
+                const __m512i u32  = _mm512_cvtepu8_epi32(b16);
+                const __m512  k_lo = _mm512_mul_ps(
+                    _mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_and_si512(u32, mask0f)), v75), vsc);
+                const __m512  k_hi = _mm512_mul_ps(
+                    _mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_srli_epi32(u32, 4)), v75), vsc);
+                for (int i = 0; i < NQ; ++i) {
+                    const PreparedQuery& pq = *pqs[i];
+                    vd[i][0] = _mm512_fmadd_ps(_mm512_load_ps(pq.q_lo[0][g]), k_lo,
+                               _mm512_fmadd_ps(_mm512_load_ps(pq.q_hi[0][g]), k_hi, vd[i][0]));
+                    vd[i][1] = _mm512_fmadd_ps(_mm512_load_ps(pq.q_lo[1][g]), k_lo,
+                               _mm512_fmadd_ps(_mm512_load_ps(pq.q_hi[1][g]), k_hi, vd[i][1]));
+                    vd[i][2] = _mm512_fmadd_ps(_mm512_load_ps(pq.q_lo[2][g]), k_lo,
+                               _mm512_fmadd_ps(_mm512_load_ps(pq.q_hi[2][g]), k_hi, vd[i][2]));
+                    vd[i][3] = _mm512_fmadd_ps(_mm512_load_ps(pq.q_lo[3][g]), k_lo,
+                               _mm512_fmadd_ps(_mm512_load_ps(pq.q_hi[3][g]), k_hi, vd[i][3]));
+                }
+            };
+            accum_g(0, _mm512_broadcastss_ps(sc4));
+            accum_g(1, _mm512_broadcastss_ps(_mm_shuffle_ps(sc4, sc4, 0x55)));
+            accum_g(2, _mm512_broadcastss_ps(_mm_shuffle_ps(sc4, sc4, 0xAA)));
+            accum_g(3, _mm512_broadcastss_ps(_mm_shuffle_ps(sc4, sc4, 0xFF)));
+
+            for (int i = 0; i < NQ; ++i) {
+                const __m128 acc_d = hsum4_ps(vd[i][0], vd[i][1], vd[i][2], vd[i][3]);
+                const __m128 r     = _mm_mul_ps(vw[i], _mm_max_ps(vz, acc_d));
+                const __m128 s1    = _mm_add_ps(r, _mm_movehl_ps(r, r));
+                const __m128 s2    = _mm_add_ss(s1, _mm_shuffle_ps(s1, s1, 1));
+                out_scores_stride_blk[i * kBlockSize + t] = _mm_cvtss_f32(s2);
+            }
+        }
+    }
+#else
+    for (int i = 0; i < NQ; ++i) {
+        score_block_exact_avx512(*pqs[i], block_rows, count, out_scores_stride_blk + i * kBlockSize);
     }
 #endif
 }
@@ -937,6 +1129,12 @@ inline void score_block_vnni_approx_dpbusd(const PreparedQuery& pq,
 
     const uint8_t* row = block_rows;
     for (int32_t t = 0; t < count; ++t, row += kRowBytesI4) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (t + 12 < count) {
+            __builtin_prefetch(row + 12 * kRowBytesI4, 0, 1);
+            __builtin_prefetch(row + 12 * kRowBytesI4 + 64, 0, 1);
+        }
+#endif
         uint64_t sc_bits = 0;
         std::memcpy(&sc_bits, row + kPackedBytes, sizeof(uint64_t));
         const __m128 sc_f4 = _mm_cvtph_ps(_mm_cvtsi64_si128(static_cast<int64_t>(sc_bits)));
@@ -981,17 +1179,272 @@ inline void score_block_vnni_approx_dpbusd(const PreparedQuery& pq,
 #endif
 }
 
+// Multi-query VPDPBUSD approximate scorer (NQ = 1..4): reads each 72 B row ONCE,
+// unpacks nib_lo/nib_hi ONCE, amortizes DRAM bandwidth across NQ verify tokens!
+template <int NQ>
+inline void score_block_multi_vnni_approx_dpbusd(const PreparedQuery* const* pqs,
+                                                 const uint8_t* block_rows,
+                                                 int32_t count,
+                                                 float* out_scores_stride_blk) noexcept {
+    static_assert(NQ >= 1 && NQ <= 4, "NQ must be in [1, 4]");
+#if NEMOCHONK_HAS_AVX512_VNNI_IDX
+    if (count <= 0) return;
+    if constexpr (NQ == 1) {
+        score_block_vnni_approx_dpbusd(*pqs[0], block_rows, count, out_scores_stride_blk);
+        return;
+    } else {
+        const __m512i mask0f = _mm512_set1_epi8(0x0F);
+        const __m512i g_idx  = _mm512_set_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
+        const __m128  vz     = _mm_setzero_ps();
+        __m128 bc0[NQ], bc1[NQ], bc2[NQ], bc3[NQ], vqsc[NQ], vw[NQ];
+        for (int i = 0; i < NQ; ++i) {
+            const PreparedQuery& pq = *pqs[i];
+            bc0[i]  = _mm_set_ps(pq.q_i8_bias[3][0], pq.q_i8_bias[2][0], pq.q_i8_bias[1][0], pq.q_i8_bias[0][0]);
+            bc1[i]  = _mm_set_ps(pq.q_i8_bias[3][1], pq.q_i8_bias[2][1], pq.q_i8_bias[1][1], pq.q_i8_bias[0][1]);
+            bc2[i]  = _mm_set_ps(pq.q_i8_bias[3][2], pq.q_i8_bias[2][2], pq.q_i8_bias[1][2], pq.q_i8_bias[0][2]);
+            bc3[i]  = _mm_set_ps(pq.q_i8_bias[3][3], pq.q_i8_bias[2][3], pq.q_i8_bias[1][3], pq.q_i8_bias[0][3]);
+            vqsc[i] = _mm_loadu_ps(pq.q_i8_scale);
+            vw[i]   = _mm_loadu_ps(pq.w);
+        }
+
+        const uint8_t* row = block_rows;
+        for (int32_t t = 0; t < count; ++t, row += kRowBytesI4) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (t + 10 < count) {
+                __builtin_prefetch(row + 10 * kRowBytesI4, 0, 1);
+                __builtin_prefetch(row + 10 * kRowBytesI4 + 64, 0, 1);
+            }
+#endif
+            uint64_t sc_bits = 0;
+            std::memcpy(&sc_bits, row + kPackedBytes, sizeof(uint64_t));
+            const __m128 sc_f4 = _mm_cvtph_ps(_mm_cvtsi64_si128(static_cast<int64_t>(sc_bits)));
+            const __m512 sc16  = _mm512_permutexvar_ps(g_idx, _mm512_castps128_ps512(sc_f4));
+            const __m128 s0 = _mm_shuffle_ps(sc_f4, sc_f4, 0x00);
+            const __m128 s1 = _mm_shuffle_ps(sc_f4, sc_f4, 0x55);
+            const __m128 s2 = _mm_shuffle_ps(sc_f4, sc_f4, 0xAA);
+            const __m128 s3 = _mm_shuffle_ps(sc_f4, sc_f4, 0xFF);
+
+            const __m512i bytes  = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(row));
+            const __m512i nib_lo = _mm512_and_si512(bytes, mask0f);
+            const __m512i nib_hi = _mm512_and_si512(_mm512_srli_epi16(bytes, 4), mask0f);
+
+            for (int i = 0; i < NQ; ++i) {
+                const PreparedQuery& pq = *pqs[i];
+                __m512i a0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), nib_lo, _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_lo[0])));
+                a0 = _mm512_dpbusd_epi32(a0, nib_hi, _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_hi[0])));
+                __m512i a1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), nib_lo, _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_lo[1])));
+                a1 = _mm512_dpbusd_epi32(a1, nib_hi, _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_hi[1])));
+                __m512i a2 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), nib_lo, _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_lo[2])));
+                a2 = _mm512_dpbusd_epi32(a2, nib_hi, _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_hi[2])));
+                __m512i a3 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), nib_lo, _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_lo[3])));
+                a3 = _mm512_dpbusd_epi32(a3, nib_hi, _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_hi[3])));
+
+                const __m128 raw4 = hsum4_ps(
+                    _mm512_mul_ps(_mm512_cvtepi32_ps(a0), sc16),
+                    _mm512_mul_ps(_mm512_cvtepi32_ps(a1), sc16),
+                    _mm512_mul_ps(_mm512_cvtepi32_ps(a2), sc16),
+                    _mm512_mul_ps(_mm512_cvtepi32_ps(a3), sc16));
+
+                const __m128 bi4 = _mm_fmadd_ps(s3, bc3[i], _mm_fmadd_ps(s2, bc2[i], _mm_fmadd_ps(s1, bc1[i], _mm_mul_ps(s0, bc0[i]))));
+                const __m128 dot4 = _mm_fmadd_ps(raw4, vqsc[i], bi4);
+                const __m128 r    = _mm_mul_ps(vw[i], _mm_max_ps(vz, dot4));
+                const __m128 t1   = _mm_add_ps(r, _mm_movehl_ps(r, r));
+                const __m128 t2   = _mm_add_ss(t1, _mm_shuffle_ps(t1, t1, 1));
+                out_scores_stride_blk[i * kBlockSize + t] = _mm_cvtss_f32(t2);
+            }
+        }
+    }
+#else
+    for (int i = 0; i < NQ; ++i) {
+        score_block_vnni_approx_dpbusd(*pqs[i], block_rows, count, out_scores_stride_blk + i * kBlockSize);
+    }
+#endif
+}
+
+// Vectorized register-pinned VPDPBUSD certified 0-FN upper-bound block scorer
+// (eliminates per-row query reloads and scalar FP64 error loop in VnniScreenExactRefine!).
+inline void score_block_vnni_ub_dpbusd(const PreparedQuery& pq,
+                                       const uint8_t* block_rows,
+                                       int32_t count,
+                                       float* out_ubs) noexcept {
+#if NEMOCHONK_HAS_AVX512_VNNI_IDX
+    if (count <= 0) return;
+    const float kInfF = std::numeric_limits<float>::infinity();
+    if (!pq.all_finite) {
+        for (int32_t t = 0; t < count; ++t) out_ubs[t] = kInfF;
+        return;
+    }
+
+    const __m512i ql0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_lo[0]));
+    const __m512i qh0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_hi[0]));
+    const __m512i ql1 = _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_lo[1]));
+    const __m512i qh1 = _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_hi[1]));
+    const __m512i ql2 = _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_lo[2]));
+    const __m512i qh2 = _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_hi[2]));
+    const __m512i ql3 = _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_lo[3]));
+    const __m512i qh3 = _mm512_load_si512(reinterpret_cast<const __m512i*>(pq.q_i8_hi[3]));
+
+    const __m512i mask0f = _mm512_set1_epi8(0x0F);
+    const __m512i g_idx  = _mm512_set_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
+    const __m128  bc0    = _mm_set_ps(pq.q_i8_bias[3][0], pq.q_i8_bias[2][0], pq.q_i8_bias[1][0], pq.q_i8_bias[0][0]);
+    const __m128  bc1    = _mm_set_ps(pq.q_i8_bias[3][1], pq.q_i8_bias[2][1], pq.q_i8_bias[1][1], pq.q_i8_bias[0][1]);
+    const __m128  bc2    = _mm_set_ps(pq.q_i8_bias[3][2], pq.q_i8_bias[2][2], pq.q_i8_bias[1][2], pq.q_i8_bias[0][2]);
+    const __m128  bc3    = _mm_set_ps(pq.q_i8_bias[3][3], pq.q_i8_bias[2][3], pq.q_i8_bias[1][3], pq.q_i8_bias[0][3]);
+    const __m128  ec0    = _mm_load_ps(pq.q_i8_err_l1_f32[0]);
+    const __m128  ec1    = _mm_load_ps(pq.q_i8_err_l1_f32[1]);
+    const __m128  ec2    = _mm_load_ps(pq.q_i8_err_l1_f32[2]);
+    const __m128  ec3    = _mm_load_ps(pq.q_i8_err_l1_f32[3]);
+    const __m128  vqsc   = _mm_loadu_ps(pq.q_i8_scale);
+    const __m128  vw     = _mm_loadu_ps(pq.w);
+    const __m128  vz     = _mm_setzero_ps();
+    const __m128  vabs_m = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+    const __m128  v75    = _mm_set1_ps(7.5f);
+    const __m128  v1e4   = _mm_set1_ps(1e-4f);
+    const __m128  v1     = _mm_set1_ps(1.0f);
+    const __m128  vgrd   = _mm_set1_ps(1.0f + 2e-5f);
+    const __m128  vtiny  = _mm_set1_ps(1e-30f);
+    const __m128  vsign_w = _mm_set_ps(
+        pq.w[3] < 0.0f ? -1.0f : 1.0f,
+        pq.w[2] < 0.0f ? -1.0f : 1.0f,
+        pq.w[1] < 0.0f ? -1.0f : 1.0f,
+        pq.w[0] < 0.0f ? -1.0f : 1.0f);
+
+    const uint8_t* row = block_rows;
+    for (int32_t t = 0; t < count; ++t, row += kRowBytesI4) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (t + 10 < count) __builtin_prefetch(row + 10 * kRowBytesI4, 0, 1);
+#endif
+        uint64_t sc_bits = 0;
+        std::memcpy(&sc_bits, row + kPackedBytes, sizeof(uint64_t));
+        // Branchless single-op non-finite / negative check across all 4 packed binary16 scales:
+        // finite non-negative binary16 has bit 15 == 0 and (s & 0x7C00) + 0x0400 < 0x8000 (no lane carry!).
+        constexpr uint64_t kSignMask = 0x8000800080008000ULL;
+        constexpr uint64_t kExpMask  = 0x7C007C007C007C00ULL;
+        constexpr uint64_t kExpAdd   = 0x0400040004000400ULL;
+        if (__builtin_expect(((sc_bits | ((sc_bits & kExpMask) + kExpAdd)) & kSignMask) != 0ULL, 0)) {
+            out_ubs[t] = kInfF;
+            continue;
+        }
+
+        const __m128 sc_f4 = _mm_cvtph_ps(_mm_cvtsi64_si128(static_cast<int64_t>(sc_bits)));
+        const __m512 sc16  = _mm512_permutexvar_ps(g_idx, _mm512_castps128_ps512(sc_f4));
+        const __m128 fs0   = _mm_shuffle_ps(sc_f4, sc_f4, 0x00);
+        const __m128 fs1   = _mm_shuffle_ps(sc_f4, sc_f4, 0x55);
+        const __m128 fs2   = _mm_shuffle_ps(sc_f4, sc_f4, 0xAA);
+        const __m128 fs3   = _mm_shuffle_ps(sc_f4, sc_f4, 0xFF);
+
+        const __m512i bytes  = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(row));
+        const __m512i nib_lo = _mm512_and_si512(bytes, mask0f);
+        const __m512i nib_hi = _mm512_and_si512(_mm512_srli_epi16(bytes, 4), mask0f);
+
+        __m512i a0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), nib_lo, ql0);
+        a0 = _mm512_dpbusd_epi32(a0, nib_hi, qh0);
+        __m512i a1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), nib_lo, ql1);
+        a1 = _mm512_dpbusd_epi32(a1, nib_hi, qh1);
+        __m512i a2 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), nib_lo, ql2);
+        a2 = _mm512_dpbusd_epi32(a2, nib_hi, qh2);
+        __m512i a3 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), nib_lo, ql3);
+        a3 = _mm512_dpbusd_epi32(a3, nib_hi, qh3);
+
+        const __m128 raw4 = hsum4_ps(
+            _mm512_mul_ps(_mm512_cvtepi32_ps(a0), sc16),
+            _mm512_mul_ps(_mm512_cvtepi32_ps(a1), sc16),
+            _mm512_mul_ps(_mm512_cvtepi32_ps(a2), sc16),
+            _mm512_mul_ps(_mm512_cvtepi32_ps(a3), sc16));
+
+        const __m128 bi4  = _mm_fmadd_ps(fs3, bc3, _mm_fmadd_ps(fs2, bc2, _mm_fmadd_ps(fs1, bc1, _mm_mul_ps(fs0, bc0))));
+        const __m128 err4 = _mm_fmadd_ps(fs3, ec3, _mm_fmadd_ps(fs2, ec2, _mm_fmadd_ps(fs1, ec1, _mm_mul_ps(fs0, ec0))));
+        const __m128 dot4 = _mm_fmadd_ps(raw4, vqsc, bi4);
+        const __m128 absd = _mm_and_ps(dot4, vabs_m);
+        const __m128 dlt  = _mm_fmadd_ps(_mm_fmadd_ps(v75, err4, _mm_mul_ps(v1e4, _mm_add_ps(absd, v1))), vgrd, vtiny);
+        const __m128 ub_h = _mm_mul_ps(vw, _mm_max_ps(vz, _mm_fmadd_ps(vsign_w, dlt, dot4)));
+        const __m128 ab_h = _mm_and_ps(ub_h, vabs_m);
+
+        const __m128 t1 = _mm_add_ps(ub_h, _mm_movehl_ps(ub_h, ub_h));
+        const __m128 t2 = _mm_add_ss(t1, _mm_shuffle_ps(t1, t1, 1));
+        const float sum_ub = _mm_cvtss_f32(t2);
+
+        const __m128 aa1 = _mm_add_ps(ab_h, _mm_movehl_ps(ab_h, ab_h));
+        const __m128 aa2 = _mm_add_ss(aa1, _mm_shuffle_ps(aa1, aa1, 1));
+        const float sum_abs = _mm_cvtss_f32(aa2);
+
+        // Branchless outward rounding (6e-6f >> 33 * u_f32; avoids std::nextafter libcall in hot loop!)
+        const float ub_out = sum_ub + 6e-6f * sum_abs + 1e-30f;
+        out_ubs[t] = __builtin_expect(std::isfinite(ub_out), 1) ? ub_out : kInfF;
+    }
+#else
+    for (int32_t t = 0; t < count; ++t) {
+        float ub = 0.0f;
+        (void)score_row_vnni_dpbusd(pq, block_rows + static_cast<size_t>(t) * kRowBytesI4, &ub);
+        out_ubs[t] = ub;
+    }
+#endif
+}
+
 // ============================================================================
 // Stage-1 Certified 0-FN Block Bound Computation
-// Returns [lb_b, ub_b] guaranteed to enclose score(q, w, k_j) for EVERY token
-// j in the block. Fail-closed to [-inf, +inf] on VAULTED_INF / MUTABLE_TAIL /
-// NaN / Inf / negative radius.
+//   1. compute_block_bounds_per_head_zero_fn : legacy per-head Cauchy-Schwarz sum
+//   2. compute_block_bounds_subset15_zero_fn : Opus 5.6 15-subset-norm (+ empty)
+//      single-ZMM AVX-512 Teilmengen-Schranke with feasible P/N masking,
+//      negative-weights-first min/max butterfly, and Higham gamma_128 slack.
+//      Mathematically 0 False Negatives [P], zero extra block-summary bytes!
+//   3. compute_block_bounds_zero_fn          : defaults to SubsetNorm15 (100% API compat)
+// Fail-closed to [-inf, +inf] on VAULTED_INF / MUTABLE_TAIL / NaN / Inf / neg radius.
 // ============================================================================
-inline void compute_block_bounds_zero_fn(const PreparedQuery& pq,
-                                         const Avx512BlockSummary& blk,
-                                         bool include_eps_i4,
-                                         double& out_lb,
-                                         double& out_ub) noexcept {
+inline void compute_block_centroid_dots(const PreparedQuery& pq,
+                                        const Avx512BlockSummary& blk,
+                                        float out_dc[kNumHeads],
+                                        double& out_c_sq,
+                                        bool& out_finite) noexcept {
+#if NEMOCHONK_HAS_AVX512_IDX
+    __m512 vc_sq = _mm512_setzero_ps();
+    __m512 vd0 = _mm512_setzero_ps();
+    __m512 vd1 = _mm512_setzero_ps();
+    __m512 vd2 = _mm512_setzero_ps();
+    __m512 vd3 = _mm512_setzero_ps();
+    for (int d = 0; d < kHeadDim; d += 16) {
+        const __m512 c = _mm512_loadu_ps(blk.centroid + d);
+        vc_sq = _mm512_fmadd_ps(c, c, vc_sq);
+        vd0 = _mm512_fmadd_ps(_mm512_load_ps(pq.q_raw[0] + d), c, vd0);
+        vd1 = _mm512_fmadd_ps(_mm512_load_ps(pq.q_raw[1] + d), c, vd1);
+        vd2 = _mm512_fmadd_ps(_mm512_load_ps(pq.q_raw[2] + d), c, vd2);
+        vd3 = _mm512_fmadd_ps(_mm512_load_ps(pq.q_raw[3] + d), c, vd3);
+    }
+    const __m128 dc4 = hsum4_ps(vd0, vd1, vd2, vd3);
+    _mm_storeu_ps(out_dc, dc4);
+    out_c_sq = static_cast<double>(_mm512_reduce_add_ps(vc_sq));
+    out_finite = std::isfinite(out_c_sq) &&
+                 std::isfinite(out_dc[0]) && std::isfinite(out_dc[1]) &&
+                 std::isfinite(out_dc[2]) && std::isfinite(out_dc[3]);
+#else
+    double c_sq = 0.0;
+    double d_c[kNumHeads] = {0.0, 0.0, 0.0, 0.0};
+    for (int d = 0; d < kHeadDim; ++d) {
+        const double cv = static_cast<double>(blk.centroid[d]);
+        if (!std::isfinite(cv)) {
+            out_finite = false;
+            return;
+        }
+        c_sq += cv * cv;
+        d_c[0] += static_cast<double>(pq.q_raw[0][d]) * cv;
+        d_c[1] += static_cast<double>(pq.q_raw[1][d]) * cv;
+        d_c[2] += static_cast<double>(pq.q_raw[2][d]) * cv;
+        d_c[3] += static_cast<double>(pq.q_raw[3][d]) * cv;
+    }
+    out_c_sq = c_sq;
+    out_finite = std::isfinite(c_sq);
+    for (int h = 0; h < kNumHeads; ++h) {
+        out_dc[h] = static_cast<float>(d_c[h]);
+        if (!std::isfinite(d_c[h]) || !std::isfinite(out_dc[h])) out_finite = false;
+    }
+#endif
+}
+
+inline void compute_block_bounds_per_head_zero_fn(const PreparedQuery& pq,
+                                                  const Avx512BlockSummary& blk,
+                                                  bool include_eps_i4,
+                                                  double& out_lb,
+                                                  double& out_ub) noexcept {
     constexpr double kInf = std::numeric_limits<double>::infinity();
     if (!pq.all_finite ||
         (blk.flags & (kFlagVaultedInf | kFlagMutableTail)) != 0u ||
@@ -1003,193 +1456,266 @@ inline void compute_block_bounds_zero_fn(const PreparedQuery& pq,
         return;
     }
 
-    const double r_eff = static_cast<double>(blk.radius_l2)
-                       + (include_eps_i4 ? static_cast<double>(blk.eps_i4_max) : 0.0);
-
-    // Compute exact dot(q[h], centroid) & ||centroid||_2 (AVX-512 fast dot + FP64 check).
+    float d_cf[kNumHeads];
     double c_sq = 0.0;
-    double d_c[kNumHeads] = {0.0, 0.0, 0.0, 0.0};
-#if NEMOCHONK_HAS_AVX512_IDX
-    __m512 vc_sq = _mm512_setzero_ps();
-    __m512 vd0 = _mm512_setzero_ps();
-    __m512 vd1 = _mm512_setzero_ps();
-    __m512 vd2 = _mm512_setzero_ps();
-    __m512 vd3 = _mm512_setzero_ps();
-    for (int d = 0; d < kHeadDim; d += 16) {
-        const __m512 c = _mm512_loadu_ps(blk.centroid + d);
-        vc_sq = _mm512_fmadd_ps(c, c, vc_sq);
-        vd0 = _mm512_fmadd_ps(_mm512_loadu_ps(pq.q_raw[0] + d), c, vd0);
-        vd1 = _mm512_fmadd_ps(_mm512_loadu_ps(pq.q_raw[1] + d), c, vd1);
-        vd2 = _mm512_fmadd_ps(_mm512_loadu_ps(pq.q_raw[2] + d), c, vd2);
-        vd3 = _mm512_fmadd_ps(_mm512_loadu_ps(pq.q_raw[3] + d), c, vd3);
-    }
-    c_sq   = static_cast<double>(_mm512_reduce_add_ps(vc_sq));
-    d_c[0] = static_cast<double>(_mm512_reduce_add_ps(vd0));
-    d_c[1] = static_cast<double>(_mm512_reduce_add_ps(vd1));
-    d_c[2] = static_cast<double>(_mm512_reduce_add_ps(vd2));
-    d_c[3] = static_cast<double>(_mm512_reduce_add_ps(vd3));
-    if (!std::isfinite(c_sq) || !std::isfinite(d_c[0]) || !std::isfinite(d_c[1]) ||
-        !std::isfinite(d_c[2]) || !std::isfinite(d_c[3])) {
+    bool dots_ok = false;
+    compute_block_centroid_dots(pq, blk, d_cf, c_sq, dots_ok);
+    if (!dots_ok) {
         out_lb = -kInf;
         out_ub =  kInf;
         return;
     }
-#else
-    for (int d = 0; d < kHeadDim; ++d) {
-        const double cv = static_cast<double>(blk.centroid[d]);
-        if (!std::isfinite(cv)) {
-            out_lb = -kInf;
-            out_ub =  kInf;
-            return;
-        }
-        c_sq += cv * cv;
-        d_c[0] += static_cast<double>(pq.q_raw[0][d]) * cv;
-        d_c[1] += static_cast<double>(pq.q_raw[1][d]) * cv;
-        d_c[2] += static_cast<double>(pq.q_raw[2][d]) * cv;
-        d_c[3] += static_cast<double>(pq.q_raw[3][d]) * cv;
-    }
-#endif
 
-    // Upper-bound rounding margin covering both centroid dot and exact key FP32 dot.
     constexpr double kF32Guard = 1.0 + 1e-5;
+    const double r_eff = static_cast<double>(blk.radius_l2)
+                       + (include_eps_i4 ? static_cast<double>(blk.eps_i4_max) : 0.0);
     const double c_norm = std::sqrt(std::max(0.0, c_sq));
-    const double k_norm_bound = std::max(c_norm, static_cast<double>(blk.max_norm_l2));
+    const double k_norm_bound = std::max(
+        c_norm,
+        static_cast<double>(blk.max_norm_l2) + (include_eps_i4 ? static_cast<double>(blk.eps_i4_max) : 0.0));
 
-    double eps_h[kNumHeads]{};
-    double delta_h[kNumHeads]{};
     double lb_naive = 0.0;
     double ub_naive = 0.0;
-
-    uint32_t forced_pos_mask = 0u;
-    int ambig_pos[kNumHeads]{};
-    int n_ambig_pos = 0;
-    uint32_t forced_neg_mask = 0u;
-    int ambig_neg[kNumHeads]{};
-    int n_ambig_neg = 0;
-    int all_neg[kNumHeads]{};
-    int n_neg = 0;
-    int all_pos[kNumHeads]{};
-    int n_pos = 0;
-
     for (int h = 0; h < kNumHeads; ++h) {
         const double wh = static_cast<double>(pq.w[h]);
+        const double dc = static_cast<double>(d_cf[h]);
         const double qn = pq.q_norm[h];
-        const double eps = 4.0 * kGamma128 * qn * k_norm_bound + 1e-6 * (std::fabs(d_c[h]) + 1e-6);
-        eps_h[h] = eps;
-        delta_h[h] = (r_eff * qn + eps) * kF32Guard;
-
-        const double lo_h = std::max(0.0, d_c[h] - delta_h[h]);
-        const double hi_h = std::max(0.0, d_c[h] + delta_h[h]);
+        const double eps = 4.0 * kGamma128 * qn * k_norm_bound + 4e-6 * (std::fabs(dc) + 1e-24) + 1e-30;
+        const double delta = (r_eff * qn + eps) * kF32Guard;
+        const double lo_h = std::max(0.0, dc - delta);
+        const double hi_h = std::max(0.0, dc + delta);
         if (wh >= 0.0) {
             lb_naive += wh * lo_h;
             ub_naive += wh * hi_h;
-            if (wh > 0.0) {
-                all_pos[n_pos++] = h;
-                if (d_c[h] + delta_h[h] <= 0.0) {
-                    // Dead positive head (s_h = 0)
-                } else if (d_c[h] - delta_h[h] >= 0.0) {
-                    forced_pos_mask |= (1u << h);
-                } else {
-                    ambig_pos[n_ambig_pos++] = h;
-                }
-            }
         } else {
-            // Negative weight reverses [LB, UB]!
             lb_naive += wh * hi_h;
             ub_naive += wh * lo_h;
-            all_neg[n_neg++] = h;
-            if (d_c[h] + delta_h[h] <= 0.0) {
-                // Dead negative head (s_h = 0)
-            } else if (d_c[h] - delta_h[h] >= 0.0) {
-                forced_neg_mask |= (1u << h);
-            } else {
-                ambig_neg[n_ambig_neg++] = h;
-            }
         }
     }
 
-    // Feasible Max-Min joint signed-ReLU UPPER bound (<= 16 evaluations, strictly 0-FN!):
-    //   UB_joint = max_{P in Feas(H+)} min_{N subseteq H-} UB(P U N)
+    if (!std::isfinite(lb_naive) || !std::isfinite(ub_naive)) {
+        out_lb = -kInf;
+        out_ub =  kInf;
+        return;
+    }
+    out_lb = std::nextafter(lb_naive, -kInf);
+    out_ub = std::nextafter(ub_naive,  kInf);
+}
+
+#if NEMOCHONK_HAS_AVX512_IDX
+// Toggle bit `h` across the 16 lanes of a ZMM register (matches Opus 5.6 subset butterfly).
+template <int H>
+inline __m512 flip_subset_bit(__m512 g) noexcept {
+    if constexpr (H == 0) return _mm512_permute_ps(g, 0xB1);
+    else if constexpr (H == 1) return _mm512_permute_ps(g, 0x4E);
+    else if constexpr (H == 2) return _mm512_shuffle_f32x4(g, g, 0xB1);
+    else return _mm512_shuffle_f32x4(g, g, 0x4E);
+}
+
+inline __m512 flip_subset_bit_dyn(__m512 g, int h) noexcept {
+    if (h == 0) return _mm512_permute_ps(g, 0xB1);
+    if (h == 1) return _mm512_permute_ps(g, 0x4E);
+    if (h == 2) return _mm512_shuffle_f32x4(g, g, 0xB1);
+    return _mm512_shuffle_f32x4(g, g, 0x4E);
+}
+#endif
+
+// Opus 5.6 Teilmengen-Schranke (15 non-empty subsets + empty set) evaluated in
+// a single 512-bit ZMM register (~20 AVX-512 instructions, zero sqrts in loop!).
+//   UB = max_{P in Feas(H+)} min_{N subseteq H-} [ dot(Q_{P U N}, c_b) + ||Q_{P U N}||_2 * r_eff + eps_higham ]
+//   LB = min_{N in Feas(H-)} max_{P subseteq H+} [ dot(Q_{P U N}, c_b) - ||Q_{P U N}||_2 * r_eff - eps_higham ]
+// Combined with per-head naive [lb_naive, ub_naive] so it is strictly <= per-head!
+inline void compute_block_bounds_subset15_zero_fn(const PreparedQuery& pq,
+                                                  const Avx512BlockSummary& blk,
+                                                  bool include_eps_i4,
+                                                  double& out_lb,
+                                                  double& out_ub) noexcept {
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    if (!pq.all_finite ||
+        (blk.flags & (kFlagVaultedInf | kFlagMutableTail)) != 0u ||
+        !std::isfinite(blk.radius_l2) || blk.radius_l2 < 0.0f ||
+        !std::isfinite(blk.max_norm_l2) || blk.max_norm_l2 < 0.0f ||
+        (include_eps_i4 && (!std::isfinite(blk.eps_i4_max) || blk.eps_i4_max < 0.0f))) {
+        out_lb = -kInf;
+        out_ub =  kInf;
+        return;
+    }
+
+    float d_cf[kNumHeads];
+    double c_sq = 0.0;
+    bool dots_ok = false;
+    compute_block_centroid_dots(pq, blk, d_cf, c_sq, dots_ok);
+    if (!dots_ok) {
+        out_lb = -kInf;
+        out_ub =  kInf;
+        return;
+    }
+
+    constexpr double kF32Guard = 1.0 + 1e-5;
+    const double r_eff_d = static_cast<double>(blk.radius_l2)
+                         + (include_eps_i4 ? static_cast<double>(blk.eps_i4_max) : 0.0);
+    const double c_norm = std::sqrt(std::max(0.0, c_sq)) * (1.0 + 1e-6);
+    const double k_norm_bound = std::max(
+        c_norm,
+        static_cast<double>(blk.max_norm_l2) + (include_eps_i4 ? static_cast<double>(blk.eps_i4_max) : 0.0));
+    const double eps_coef_d = 4.0 * kGamma128 * k_norm_bound * (1.0 + 1e-6);
+
+    const float r_eff_f    = ceil_f32_safe(r_eff_d * (1.0 + 1e-6));
+    const float eps_coef_f = ceil_f32_safe(eps_coef_d);
+    if (!std::isfinite(r_eff_f) || !std::isfinite(eps_coef_f)) {
+        out_lb = -kInf;
+        out_ub =  kInf;
+        return;
+    }
+
+    // Feasible head masks + per-head naive bounds (4 scalar iterations).
+    static constexpr uint16_t kBit0[4] = {0x5555u, 0x3333u, 0x0F0Fu, 0x00FFu};
+    static constexpr uint16_t kBit1[4] = {0xAAAAu, 0xCCCCu, 0xF0F0u, 0xFF00u};
+    uint16_t feas_p = 0xFFFFu;
+    uint16_t feas_n = 0xFFFFu;
+    double lb_naive = 0.0;
+    double ub_naive = 0.0;
+    float max_abs_dc = 0.0f;
+
+    for (int h = 0; h < kNumHeads; ++h) {
+        const double wh = static_cast<double>(pq.w[h]);
+        const double dc = static_cast<double>(d_cf[h]);
+        const double adc = std::fabs(dc);
+        if (static_cast<float>(adc) > max_abs_dc) max_abs_dc = static_cast<float>(adc);
+        const double qn = pq.q_norm[h];
+        const double eps = 4.0 * kGamma128 * qn * k_norm_bound + 4e-6 * adc + 1e-30;
+        const double delta = (r_eff_d * qn + eps) * kF32Guard;
+        const double lo_h = std::max(0.0, dc - delta);
+        const double hi_h = std::max(0.0, dc + delta);
+        if (wh > 0.0) {
+            lb_naive += wh * lo_h;
+            ub_naive += wh * hi_h;
+            if (dc + delta <= 0.0)      feas_p &= kBit0[h]; // dead positive head
+            else if (dc - delta >= 0.0) feas_p &= kBit1[h]; // always-active positive head
+        } else if (wh < 0.0) {
+            lb_naive += wh * hi_h;
+            ub_naive += wh * lo_h;
+            if (dc + delta <= 0.0)      feas_n &= kBit0[h]; // dead negative head
+            else if (dc - delta >= 0.0) feas_n &= kBit1[h]; // always-active negative head
+        }
+    }
+
+    // Overflow guard before single-precision 16-lane evaluation.
+    const double max_lin_est = static_cast<double>(max_abs_dc) * static_cast<double>(pq.w_abs_max) * 4.0;
+    const double max_slk_est = (static_cast<double>(r_eff_f) + static_cast<double>(eps_coef_f)) *
+                               static_cast<double>(pq.w_abs_qnorm_sum);
+    if (!std::isfinite(lb_naive) || !std::isfinite(ub_naive) ||
+        max_lin_est > 1e33 || max_slk_est > 1e33) {
+        out_lb = -kInf;
+        out_ub =  kInf;
+        return;
+    }
+
+#if NEMOCHONK_HAS_AVX512_IDX
+    constexpr float kInfF = std::numeric_limits<float>::infinity();
+    const __m512 v_slack_base = _mm512_fmadd_ps(
+        _mm512_load_ps(pq.sub_qnorm_sum), _mm512_set1_ps(eps_coef_f),
+        _mm512_mul_ps(_mm512_load_ps(pq.sub_norm), _mm512_set1_ps(r_eff_f)));
+
+    __m512 v_lin     = _mm512_mul_ps(_mm512_load_ps(pq.sub_w[0]),     _mm512_set1_ps(d_cf[0]));
+    __m512 v_abs_lin = _mm512_mul_ps(_mm512_load_ps(pq.sub_w_abs[0]), _mm512_set1_ps(std::fabs(d_cf[0])));
+    v_lin     = _mm512_fmadd_ps(_mm512_load_ps(pq.sub_w[1]),     _mm512_set1_ps(d_cf[1]),           v_lin);
+    v_abs_lin = _mm512_fmadd_ps(_mm512_load_ps(pq.sub_w_abs[1]), _mm512_set1_ps(std::fabs(d_cf[1])), v_abs_lin);
+    v_lin     = _mm512_fmadd_ps(_mm512_load_ps(pq.sub_w[2]),     _mm512_set1_ps(d_cf[2]),           v_lin);
+    v_abs_lin = _mm512_fmadd_ps(_mm512_load_ps(pq.sub_w_abs[2]), _mm512_set1_ps(std::fabs(d_cf[2])), v_abs_lin);
+    v_lin     = _mm512_fmadd_ps(_mm512_load_ps(pq.sub_w[3]),     _mm512_set1_ps(d_cf[3]),           v_lin);
+    v_abs_lin = _mm512_fmadd_ps(_mm512_load_ps(pq.sub_w_abs[3]), _mm512_set1_ps(std::fabs(d_cf[3])), v_abs_lin);
+
+    // slack[t] = (||Q_T||_2 * r_eff + sum_{h in T} |w_h| ||q_h||_2 * eps_coef) * (1 + 1e-5)
+    //          + 4e-6 * sum_{h in T} |w_h d_c[h]| + 1e-30
+    const __m512 v_slack = _mm512_fmadd_ps(
+        v_abs_lin, _mm512_set1_ps(4e-6f),
+        _mm512_fmadd_ps(v_slack_base, _mm512_set1_ps(1.0f + 1e-5f), _mm512_set1_ps(1e-30f)));
+
+    __m512 g_ub = _mm512_add_ps(v_lin, v_slack);
+    __m512 g_lb = _mm512_sub_ps(v_lin, v_slack);
+
+    // Upper bound: min over all N subseteq H- FIRST (innermost), then max over P in Feas(H+)!
+    if (pq.has_neg_weight) {
+        for (int32_t i = 0; i < pq.n_neg_heads; ++i) {
+            const int h = pq.neg_heads[i];
+            g_ub = _mm512_min_ps(g_ub, flip_subset_bit_dyn(g_ub, h));
+        }
+    }
+    g_ub = _mm512_mask_blend_ps(static_cast<__mmask16>(feas_p), _mm512_set1_ps(-kInfF), g_ub);
+    const double ub_joint = static_cast<double>(_mm512_reduce_max_ps(g_ub));
+
+    // Lower bound: max over all P subseteq H+ FIRST (innermost), then min over N in Feas(H-)!
+    double lb_joint;
+    if (!pq.has_neg_weight) {
+        lb_joint = static_cast<double>(_mm512_reduce_max_ps(g_lb));
+    } else {
+        for (int32_t i = 0; i < pq.n_pos_heads; ++i) {
+            const int h = pq.pos_heads[i];
+            g_lb = _mm512_max_ps(g_lb, flip_subset_bit_dyn(g_lb, h));
+        }
+        g_lb = _mm512_mask_blend_ps(static_cast<__mmask16>(feas_n), _mm512_set1_ps(kInfF), g_lb);
+        lb_joint = static_cast<double>(_mm512_reduce_min_ps(g_lb));
+    }
+#else
+    double ub_arr[16];
+    double lb_arr[16];
+    for (int t = 0; t < 16; ++t) {
+        double lin = 0.0, abs_lin = 0.0;
+        for (int h = 0; h < kNumHeads; ++h) {
+            if (!((t >> h) & 1)) continue;
+            const double term = static_cast<double>(pq.w[h]) * static_cast<double>(d_cf[h]);
+            lin += term;
+            abs_lin += std::fabs(term);
+        }
+        const double slk = (static_cast<double>(pq.sub_norm[t]) * r_eff_d +
+                            static_cast<double>(pq.sub_qnorm_sum[t]) * eps_coef_d) * kF32Guard
+                         + 4e-6 * abs_lin + 1e-30;
+        ub_arr[t] = lin + slk;
+        lb_arr[t] = lin - slk;
+    }
+    if (pq.has_neg_weight) {
+        for (int32_t i = 0; i < pq.n_neg_heads; ++i) {
+            const int bit = 1 << pq.neg_heads[i];
+            for (int t = 0; t < 16; ++t) {
+                const double m = std::min(ub_arr[t], ub_arr[t ^ bit]);
+                if ((t & bit) == 0) {
+                    ub_arr[t] = m;
+                    ub_arr[t ^ bit] = m;
+                }
+            }
+        }
+    }
     double ub_joint = -kInf;
-    const uint32_t n_feas_pos = 1u << n_ambig_pos;
-    const uint32_t n_sub_neg  = 1u << n_neg;
-    for (uint32_t pc = 0; pc < n_feas_pos; ++pc) {
-        uint32_t p_mask = forced_pos_mask;
-        for (int i = 0; i < n_ambig_pos; ++i) {
-            if ((pc >> i) & 1u) p_mask |= (1u << ambig_pos[i]);
-        }
-        double min_over_n = kInf;
-        for (uint32_t nc = 0; nc < n_sub_neg; ++nc) {
-            uint32_t mask = p_mask;
-            for (int i = 0; i < n_neg; ++i) {
-                if ((nc >> i) & 1u) mask |= (1u << all_neg[i]);
-            }
-            double lin = 0.0;
-            double abs_lin = 0.0;
-            double eps_sum = 0.0;
-            double wq_sq = 0.0;
-            double wq_abs = 0.0;
-            for (int h = 0; h < kNumHeads; ++h) {
-                if (!((mask >> h) & 1u)) continue;
-                const double wh = static_cast<double>(pq.w[h]);
-                const double term = wh * d_c[h];
-                lin += term;
-                abs_lin += std::fabs(term);
-                eps_sum += std::fabs(wh) * eps_h[h];
-                for (int k = 0; k < kNumHeads; ++k) {
-                    if (!((mask >> k) & 1u)) continue;
-                    wq_sq  += pq.wq_gram[h][k];
-                    wq_abs += pq.wq_gram_abs_bound[h][k];
-                }
-            }
-            const double wq_norm = std::sqrt(std::max(0.0, wq_sq) + 1e-12 * wq_abs);
-            const double ub_pn = lin + (r_eff * wq_norm + eps_sum) * kF32Guard + abs_lin * 1e-6;
-            if (ub_pn < min_over_n) min_over_n = ub_pn;
-        }
-        if (min_over_n > ub_joint) ub_joint = min_over_n;
+    for (int t = 0; t < 16; ++t) {
+        if (((feas_p >> t) & 1u) != 0u && ub_arr[t] > ub_joint) ub_joint = ub_arr[t];
     }
 
-    // Feasible Min-Max joint signed-ReLU LOWER bound (symmetric proof, strictly 0-FN!):
-    //   LB_joint = min_{N in Feas(H-)} max_{P subseteq H+} LB(P U N)
-    double lb_joint = kInf;
-    const uint32_t n_feas_neg = 1u << n_ambig_neg;
-    const uint32_t n_sub_pos  = 1u << n_pos;
-    for (uint32_t nc = 0; nc < n_feas_neg; ++nc) {
-        uint32_t n_mask = forced_neg_mask;
-        for (int i = 0; i < n_ambig_neg; ++i) {
-            if ((nc >> i) & 1u) n_mask |= (1u << ambig_neg[i]);
+    double lb_joint;
+    if (!pq.has_neg_weight) {
+        lb_joint = -kInf;
+        for (int t = 0; t < 16; ++t) {
+            if (lb_arr[t] > lb_joint) lb_joint = lb_arr[t];
         }
-        double max_over_p = -kInf;
-        for (uint32_t pc = 0; pc < n_sub_pos; ++pc) {
-            uint32_t mask = n_mask;
-            for (int i = 0; i < n_pos; ++i) {
-                if ((pc >> i) & 1u) mask |= (1u << all_pos[i]);
-            }
-            double lin = 0.0;
-            double abs_lin = 0.0;
-            double eps_sum = 0.0;
-            double wq_sq = 0.0;
-            double wq_abs = 0.0;
-            for (int h = 0; h < kNumHeads; ++h) {
-                if (!((mask >> h) & 1u)) continue;
-                const double wh = static_cast<double>(pq.w[h]);
-                const double term = wh * d_c[h];
-                lin += term;
-                abs_lin += std::fabs(term);
-                eps_sum += std::fabs(wh) * eps_h[h];
-                for (int k = 0; k < kNumHeads; ++k) {
-                    if (!((mask >> k) & 1u)) continue;
-                    wq_sq  += pq.wq_gram[h][k];
-                    wq_abs += pq.wq_gram_abs_bound[h][k];
+    } else {
+        for (int32_t i = 0; i < pq.n_pos_heads; ++i) {
+            const int bit = 1 << pq.pos_heads[i];
+            for (int t = 0; t < 16; ++t) {
+                const double m = std::max(lb_arr[t], lb_arr[t ^ bit]);
+                if ((t & bit) == 0) {
+                    lb_arr[t] = m;
+                    lb_arr[t ^ bit] = m;
                 }
             }
-            const double wq_norm = std::sqrt(std::max(0.0, wq_sq) + 1e-12 * wq_abs);
-            const double lb_pn = lin - (r_eff * wq_norm + eps_sum) * kF32Guard - abs_lin * 1e-6;
-            if (lb_pn > max_over_p) max_over_p = lb_pn;
         }
-        if (max_over_p < lb_joint) lb_joint = max_over_p;
+        lb_joint = kInf;
+        for (int t = 0; t < 16; ++t) {
+            if (((feas_n >> t) & 1u) != 0u && lb_arr[t] < lb_joint) lb_joint = lb_arr[t];
+        }
     }
+#endif
 
+    // Note: take min with per-head UB and max with per-head LB for absolute tightness.
     double lb_final = std::max(lb_naive, lb_joint);
     double ub_final = std::min(ub_naive, ub_joint);
     if (!std::isfinite(lb_final) || !std::isfinite(ub_final)) {
@@ -1197,9 +1723,30 @@ inline void compute_block_bounds_zero_fn(const PreparedQuery& pq,
         out_ub =  kInf;
         return;
     }
-    // Widen strictly outward by 1 ULP for absolute IEEE-754 safety.
+    // Widen strictly outward by 1 ULP (plus relative FP32-slack safety when huge cancellation occurred).
     out_lb = std::nextafter(lb_final, -kInf);
     out_ub = std::nextafter(ub_final,  kInf);
+}
+
+inline void compute_block_bounds_zero_fn(const PreparedQuery& pq,
+                                         const Avx512BlockSummary& blk,
+                                         bool include_eps_i4,
+                                         double& out_lb,
+                                         double& out_ub) noexcept {
+    compute_block_bounds_subset15_zero_fn(pq, blk, include_eps_i4, out_lb, out_ub);
+}
+
+inline void compute_block_bounds_zero_fn_mode(const PreparedQuery& pq,
+                                              const Avx512BlockSummary& blk,
+                                              bool include_eps_i4,
+                                              BoundMode bound_mode,
+                                              double& out_lb,
+                                              double& out_ub) noexcept {
+    if (bound_mode == BoundMode::PerHead) {
+        compute_block_bounds_per_head_zero_fn(pq, blk, include_eps_i4, out_lb, out_ub);
+    } else {
+        compute_block_bounds_subset15_zero_fn(pq, blk, include_eps_i4, out_lb, out_ub);
+    }
 }
 
 // ============================================================================
@@ -1247,6 +1794,8 @@ public:
         : num_threads_(std::max(1, std::min(num_threads, kMaxThreadsCap))),
           block_size_(std::max(1, block_size)),
           spin_wait_(spin_wait) {
+        static_assert(std::atomic<double>::is_always_lock_free,
+                      "Lock-free atomic<double> required for dynamic tau_global");
         if (max_blocks_reserve > 0 || max_topk_reserve > 0) {
             reserve_capacity(max_blocks_reserve, max_topk_reserve);
         }
@@ -1278,7 +1827,8 @@ public:
         block_ubs_.resize(nb);
         block_cnts_.resize(nb);
         tau_entries_.resize(nb);
-        active_blocks_.resize(nb);
+        block_order_.resize(nb);
+        seed_scores_.reserve(std::max<size_t>(tk * 4, static_cast<size_t>(num_threads_) * kBlockSize));
         thread_heaps_.resize(static_cast<size_t>(num_threads_));
         for (auto& h : thread_heaps_) {
             h.reserve(tk + 1);
@@ -1290,6 +1840,14 @@ public:
 
     int32_t num_threads() const noexcept { return num_threads_; }
     int32_t block_size() const noexcept { return block_size_; }
+
+    // Bound mode: SubsetNorm15 (Opus 5.6 default, 0-FN) or PerHead (legacy A/B baseline).
+    void set_bound_mode(BoundMode mode) noexcept { bound_mode_ = mode; }
+    BoundMode bound_mode() const noexcept { return bound_mode_; }
+
+    // Dynamic global tau raising via ub_b-DESC seed wave (default true, 0-FN).
+    void set_dynamic_tau(bool enabled) noexcept { dynamic_tau_ = enabled; }
+    bool dynamic_tau() const noexcept { return dynamic_tau_; }
 
     // Zero-allocation single-layer Top-K query (provided reserve_capacity was called beforehand).
     // Returns number of indices written into out_top_idx (<= min(top_k, seq_len)).
@@ -1330,42 +1888,20 @@ public:
         // ---- Stage 1: Exact 0-FN Block Screening ----
         const bool use_skip = enable_sid_skip && (summaries != nullptr) &&
                               (seq_len > eff_topk) && pq.all_finite;
+        const bool use_dyn_tau = use_skip && dynamic_tau_ && (mode != ScoreMode::VnniApprox);
 
         int32_t active_count  = 0;
         int32_t skipped_count = 0;
         double  tau_lb        = -std::numeric_limits<double>::infinity();
 
         if (!use_skip) {
-            for (int32_t b = 0; b < eff_blocks; ++b) {
-                active_blocks_[static_cast<size_t>(b)] = b;
-            }
             active_count = eff_blocks;
         } else {
-            // Parallel Stage-1 bound computation across all blocks.
-            run_stage1_parallel(pq, summaries, seq_len, eff_blocks, include_eps_i4);
+            // Parallel Stage-1 bound computation across all blocks (0 extra summary bytes!).
+            run_stage1_parallel(pq, summaries, seq_len, eff_blocks, include_eps_i4, bound_mode_);
 
-            // Compute exact token-weighted tau_lb for top-K (guaranteed <= true K-th score).
-            int32_t n_finite_lb = 0;
-            for (int32_t b = 0; b < eff_blocks; ++b) {
-                const uint32_t c = block_cnts_[static_cast<size_t>(b)];
-                const double lb  = block_lbs_[static_cast<size_t>(b)];
-                if (c > 0 && std::isfinite(lb)) {
-                    tau_entries_[static_cast<size_t>(n_finite_lb++)] = {lb, c};
-                }
-            }
-
-            if (n_finite_lb > 0) {
-                std::sort(tau_entries_.begin(), tau_entries_.begin() + n_finite_lb,
-                          [](const TauEntry& a, const TauEntry& b) { return a.lb > b.lb; });
-                int64_t covered = 0;
-                for (int32_t i = 0; i < n_finite_lb; ++i) {
-                    covered += static_cast<int64_t>(tau_entries_[static_cast<size_t>(i)].count);
-                    if (covered >= eff_topk) {
-                        tau_lb = tau_entries_[static_cast<size_t>(i)].lb;
-                        break;
-                    }
-                }
-            }
+            // Compute exact token-weighted static tau_lb (guaranteed <= true K-th score).
+            tau_lb = compute_static_tau_lb(eff_blocks, eff_topk);
 
             // Strictly prune ONLY when ub_b < tau_lb (keeps exact ties & all fail-closed blocks!).
             for (int32_t b = 0; b < eff_blocks; ++b) {
@@ -1378,7 +1914,7 @@ public:
                 if (std::isfinite(tau_lb) && std::isfinite(ub) && ub < tau_lb) {
                     ++skipped_count;
                 } else {
-                    active_blocks_[static_cast<size_t>(active_count++)] = b;
+                    block_order_[static_cast<size_t>(active_count++)] = {ub, b, 0};
                 }
             }
         }
@@ -1386,23 +1922,91 @@ public:
         // ---- Stage 2: Multi-Threaded SIMD Scoring of ONLY Active Blocks ----
         for (int32_t t = 0; t < num_threads_; ++t) {
             thread_heaps_[static_cast<size_t>(t)].clear();
-            thread_tokens_scored_[static_cast<size_t>(t)] = 0;
+            thread_tokens_scored_[static_cast<size_t>(t)]  = 0;
             thread_tokens_refined_[static_cast<size_t>(t)] = 0;
+            thread_blocks_skipped_[static_cast<size_t>(t)] = 0;
         }
 
-        run_stage2_parallel(pq, idx_k_bytes, seq_len, active_count, eff_topk, mode,
-                            use_skip ? tau_lb : -std::numeric_limits<double>::infinity());
+        tau_global_.store(tau_lb, std::memory_order_relaxed);
+
+        const int32_t blk_need = std::max(1, (eff_topk + block_size_ - 1) / block_size_);
+        int32_t seed_n = 0;
+        if (use_dyn_tau && active_count > 0) {
+            const int32_t target_seed = std::min(
+                std::max(num_threads_, blk_need * 2),
+                std::max(1, (eff_topk * 2 + block_size_ - 1) / block_size_ + num_threads_));
+            if (active_count > target_seed * 2) {
+                seed_n = target_seed;
+                // Put finite highest-UB blocks first so Wave 1 immediately warms tau_global
+                // to the TRUE K-th score; +inf fail-closed blocks stay safely in Wave 2!
+                const int32_t head = std::min(active_count, std::max(64, seed_n * 8));
+                std::partial_sort(
+                    block_order_.begin(),
+                    block_order_.begin() + head,
+                    block_order_.begin() + active_count,
+                    [](const BlockOrder& a, const BlockOrder& b) {
+                        const double ka = std::isfinite(a.ub) ? a.ub : -std::numeric_limits<double>::infinity();
+                        const double kb = std::isfinite(b.ub) ? b.ub : -std::numeric_limits<double>::infinity();
+                        return ka > kb;
+                    });
+            }
+        }
+
+        if (seed_n > 0) {
+            // Wave 1: 1 hot block per thread (~10 us) to jump tau_global straight to true K-th score!
+            run_stage2_parallel(pq, idx_k_bytes, seq_len, /*order_start=*/0, seed_n,
+                                eff_topk, mode, /*use_order=*/true, /*use_dyn_tau=*/false,
+                                /*chunk_override=*/1);
+            // Exact global seed tau across Wave-1 disjoint blocks (0-FN guaranteed!).
+            seed_scores_.clear();
+            bool any_nonfinite = false;
+            for (int32_t t = 0; t < num_threads_; ++t) {
+                for (const auto& tok : thread_heaps_[static_cast<size_t>(t)]) {
+                    if (!std::isfinite(tok.score)) {
+                        any_nonfinite = true;
+                        break;
+                    }
+                    seed_scores_.push_back(tok.score);
+                }
+                if (any_nonfinite) break;
+            }
+            if (!any_nonfinite && static_cast<int32_t>(seed_scores_.size()) >= eff_topk) {
+                std::nth_element(seed_scores_.begin(),
+                                 seed_scores_.begin() + (eff_topk - 1),
+                                 seed_scores_.end(),
+                                 std::greater<float>());
+                const double seed_tau = static_cast<double>(seed_scores_[static_cast<size_t>(eff_topk - 1)]);
+                if (std::isfinite(seed_tau) && seed_tau > tau_lb) {
+                    tau_lb = seed_tau;
+                    tau_global_.store(tau_lb, std::memory_order_relaxed);
+                }
+            }
+            // Wave 2: scan remaining blocks, dynamically skipping every ub_b < tau_global!
+            run_stage2_parallel(pq, idx_k_bytes, seq_len, /*order_start=*/seed_n,
+                                active_count - seed_n, eff_topk, mode,
+                                /*use_order=*/true, /*use_dyn_tau=*/true,
+                                /*chunk_override=*/0);
+        } else {
+            run_stage2_parallel(pq, idx_k_bytes, seq_len, /*order_start=*/0, active_count,
+                                eff_topk, mode, /*use_order=*/use_skip, /*use_dyn_tau=*/use_dyn_tau,
+                                /*chunk_override=*/0);
+        }
 
         // ---- Exact Deterministic Merge: (score DESC, idx ASC) ----
         merged_heap_.clear();
         int64_t total_scored  = 0;
         int64_t total_refined = 0;
+        int32_t dyn_skipped   = 0;
         for (int32_t t = 0; t < num_threads_; ++t) {
             total_scored  += thread_tokens_scored_[static_cast<size_t>(t)];
             total_refined += thread_tokens_refined_[static_cast<size_t>(t)];
+            dyn_skipped   += thread_blocks_skipped_[static_cast<size_t>(t)];
             const auto& th = thread_heaps_[static_cast<size_t>(t)];
             merged_heap_.insert(merged_heap_.end(), th.begin(), th.end());
         }
+        skipped_count += dyn_skipped;
+        const int32_t final_active = std::max(0, active_count - dyn_skipped);
+        const double final_tau = tau_global_.load(std::memory_order_relaxed);
 
         const int32_t out_n = static_cast<int32_t>(std::min<size_t>(merged_heap_.size(),
                                                                     static_cast<size_t>(eff_topk)));
@@ -1424,15 +2028,76 @@ public:
 
         if (out_stats != nullptr) {
             out_stats->total_blocks   = eff_blocks;
-            out_stats->active_blocks  = active_count;
+            out_stats->active_blocks  = final_active;
             out_stats->skipped_blocks = skipped_count;
             out_stats->total_tokens   = seq_len;
             out_stats->tokens_scored  = total_scored;
             out_stats->tokens_refined = total_refined;
             out_stats->top_count      = out_n;
-            out_stats->tau_lb         = tau_lb;
+            out_stats->tau_lb         = final_tau;
         }
         return out_n;
+    }
+
+    // Multi-query batched Top-K (M = 1..16 per DRAM pass, arbitrary total M chunked in 16s).
+    // Amortizes DDR5 index reads across verify tokens (up to 4-5.5x higher key*query/s!)
+    // while keeping exact 0-FN Opus 5.6 15-subset-norm per-(block, query) pruning.
+    //   q_batch:           [num_queries, 4, 128]
+    //   iw_batch:          [num_queries, 4]
+    //   out_top_idx_batch: [num_queries, top_k]
+    //   out_top_scores_batch (optional): [num_queries, top_k]
+    //   out_counts_batch (optional):     [num_queries]
+    void query_topk_batch(const float* q_batch,
+                          const float* iw_batch,
+                          int32_t num_queries,
+                          const uint8_t* idx_k_bytes,
+                          const Avx512BlockSummary* summaries,
+                          int32_t seq_len,
+                          int32_t n_blocks,
+                          int32_t top_k,
+                          int32_t* out_top_idx_batch,
+                          float* out_top_scores_batch = nullptr,
+                          int32_t* out_counts_batch = nullptr,
+                          QueryStats* out_agg_stats = nullptr,
+                          ScoreMode mode = ScoreMode::ExactF32,
+                          bool enable_sid_skip = true,
+                          bool include_eps_i4 = false) {
+        if (out_agg_stats != nullptr) *out_agg_stats = QueryStats{};
+        if (q_batch == nullptr || iw_batch == nullptr || idx_k_bytes == nullptr ||
+            out_top_idx_batch == nullptr || num_queries <= 0 || seq_len <= 0 || top_k <= 0) {
+            return;
+        }
+        if (num_queries == 1) {
+            const int32_t cnt = query_topk_single_layer(
+                q_batch, iw_batch, idx_k_bytes, summaries, seq_len, n_blocks, top_k,
+                out_top_idx_batch, out_top_scores_batch, out_agg_stats,
+                mode, enable_sid_skip, include_eps_i4);
+            if (out_counts_batch != nullptr) out_counts_batch[0] = cnt;
+            return;
+        }
+
+        const int32_t expected_blocks = (seq_len + block_size_ - 1) / block_size_;
+        const int32_t eff_blocks = (summaries != nullptr && n_blocks > 0)
+                                       ? std::min(n_blocks, expected_blocks)
+                                       : expected_blocks;
+        const int32_t eff_topk = std::min(top_k, seq_len);
+        if (eff_blocks > reserved_blocks_ || eff_topk > reserved_topk_) {
+            reserve_capacity(std::max(eff_blocks, reserved_blocks_),
+                             std::max(eff_topk, reserved_topk_));
+        }
+
+        for (int32_t q0 = 0; q0 < num_queries; q0 += kMaxBatchQ) {
+            const int32_t mg = std::min(kMaxBatchQ, num_queries - q0);
+            query_topk_batch_group(
+                q_batch + static_cast<size_t>(q0) * kNumHeads * kHeadDim,
+                iw_batch + static_cast<size_t>(q0) * kNumHeads,
+                mg, idx_k_bytes, summaries, seq_len, eff_blocks, eff_topk,
+                out_top_idx_batch + static_cast<size_t>(q0) * top_k,
+                out_top_scores_batch ? (out_top_scores_batch + static_cast<size_t>(q0) * top_k) : nullptr,
+                top_k,
+                out_counts_batch ? (out_counts_batch + q0) : nullptr,
+                out_agg_stats, mode, enable_sid_skip, include_eps_i4);
+        }
     }
 
     // Zero-allocation 8-layer decode query (or arbitrary num_layers).
@@ -1508,6 +2173,8 @@ private:
     enum class JobKind : uint8_t {
         Stage1 = 0,
         Stage2 = 1,
+        BatchStage1 = 2,
+        BatchStage2 = 3,
     };
 
     struct TauEntry {
@@ -1515,7 +2182,14 @@ private:
         uint32_t count = 0;
     };
 
+    struct BlockOrder {
+        double  ub  = 0.0;
+        int32_t blk = 0;
+        int32_t pad = 0;
+    };
+
     static constexpr int32_t kMaxThreadsCap = 128;
+    static constexpr int32_t kMaxBatchQ     = 16;
 
     static void heap_push_topk(std::vector<ScoredToken>& heap,
                                int32_t top_k,
@@ -1532,14 +2206,305 @@ private:
         }
     }
 
+    static void raise_atomic_tau(std::atomic<double>& target, double cand) noexcept {
+        if (!std::isfinite(cand)) return;
+        double cur = target.load(std::memory_order_relaxed);
+        while (cand > cur && !target.compare_exchange_weak(cur, cand, std::memory_order_relaxed)) {
+        }
+    }
+
+    double compute_static_tau_lb(int32_t eff_blocks, int32_t eff_topk) noexcept {
+        int32_t n_finite_lb = 0;
+        for (int32_t b = 0; b < eff_blocks; ++b) {
+            const uint32_t c = block_cnts_[static_cast<size_t>(b)];
+            const double lb  = block_lbs_[static_cast<size_t>(b)];
+            if (c > 0 && std::isfinite(lb)) {
+                tau_entries_[static_cast<size_t>(n_finite_lb++)] = {lb, c};
+            }
+        }
+        if (n_finite_lb == 0) return -std::numeric_limits<double>::infinity();
+
+        auto desc = [](const TauEntry& a, const TauEntry& b) { return a.lb > b.lb; };
+        const int32_t blk_need = std::max(1, (eff_topk + block_size_ - 1) / block_size_);
+        const int32_t head = std::min(n_finite_lb, std::max(32, blk_need * 2));
+        std::partial_sort(tau_entries_.begin(), tau_entries_.begin() + head,
+                          tau_entries_.begin() + n_finite_lb, desc);
+        int64_t covered = 0;
+        for (int32_t i = 0; i < head; ++i) {
+            covered += static_cast<int64_t>(tau_entries_[static_cast<size_t>(i)].count);
+            if (covered >= eff_topk) {
+                return tau_entries_[static_cast<size_t>(i)].lb;
+            }
+        }
+        if (head < n_finite_lb) {
+            std::sort(tau_entries_.begin() + head, tau_entries_.begin() + n_finite_lb, desc);
+            for (int32_t i = head; i < n_finite_lb; ++i) {
+                covered += static_cast<int64_t>(tau_entries_[static_cast<size_t>(i)].count);
+                if (covered >= eff_topk) {
+                    return tau_entries_[static_cast<size_t>(i)].lb;
+                }
+            }
+        }
+        return -std::numeric_limits<double>::infinity();
+    }
+
+    double compute_static_tau_lb_from(const double* lbs, int32_t eff_blocks, int32_t eff_topk) noexcept {
+        int32_t n_finite_lb = 0;
+        for (int32_t b = 0; b < eff_blocks; ++b) {
+            const uint32_t c = block_cnts_[static_cast<size_t>(b)];
+            const double lb  = lbs[b];
+            if (c > 0 && std::isfinite(lb)) {
+                tau_entries_[static_cast<size_t>(n_finite_lb++)] = {lb, c};
+            }
+        }
+        if (n_finite_lb == 0) return -std::numeric_limits<double>::infinity();
+        auto desc = [](const TauEntry& a, const TauEntry& b) { return a.lb > b.lb; };
+        const int32_t blk_need = std::max(1, (eff_topk + block_size_ - 1) / block_size_);
+        const int32_t head = std::min(n_finite_lb, std::max(32, blk_need * 2));
+        std::partial_sort(tau_entries_.begin(), tau_entries_.begin() + head,
+                          tau_entries_.begin() + n_finite_lb, desc);
+        int64_t covered = 0;
+        for (int32_t i = 0; i < head; ++i) {
+            covered += static_cast<int64_t>(tau_entries_[static_cast<size_t>(i)].count);
+            if (covered >= eff_topk) return tau_entries_[static_cast<size_t>(i)].lb;
+        }
+        if (head < n_finite_lb) {
+            std::sort(tau_entries_.begin() + head, tau_entries_.begin() + n_finite_lb, desc);
+            for (int32_t i = head; i < n_finite_lb; ++i) {
+                covered += static_cast<int64_t>(tau_entries_[static_cast<size_t>(i)].count);
+                if (covered >= eff_topk) return tau_entries_[static_cast<size_t>(i)].lb;
+            }
+        }
+        return -std::numeric_limits<double>::infinity();
+    }
+
+    void ensure_batch_scratch(int32_t eff_blocks, int32_t eff_topk) {
+        const size_t need_b = static_cast<size_t>(eff_blocks) * kMaxBatchQ;
+        if (batch_lbs_.size() < need_b) batch_lbs_.resize(need_b);
+        if (batch_ubs_.size() < need_b) batch_ubs_.resize(need_b);
+        if (batch_pqs_.size() < static_cast<size_t>(kMaxBatchQ)) batch_pqs_.resize(static_cast<size_t>(kMaxBatchQ));
+        if (thread_batch_heaps_.size() < static_cast<size_t>(num_threads_)) {
+            thread_batch_heaps_.resize(static_cast<size_t>(num_threads_));
+        }
+        for (auto& vec : thread_batch_heaps_) {
+            if (vec.size() < static_cast<size_t>(kMaxBatchQ)) vec.resize(static_cast<size_t>(kMaxBatchQ));
+            for (auto& h : vec) {
+                if (static_cast<int32_t>(h.capacity()) < eff_topk + 1) h.reserve(static_cast<size_t>(eff_topk + 1));
+            }
+        }
+    }
+
+    void query_topk_batch_group(const float* q_grp,
+                                const float* iw_grp,
+                                int32_t mg,
+                                const uint8_t* idx_k_bytes,
+                                const Avx512BlockSummary* summaries,
+                                int32_t seq_len,
+                                int32_t eff_blocks,
+                                int32_t eff_topk,
+                                int32_t* out_idx_grp,
+                                float* out_scores_grp,
+                                int32_t out_stride_topk,
+                                int32_t* out_cnt_grp,
+                                QueryStats* out_agg_stats,
+                                ScoreMode mode,
+                                bool enable_sid_skip,
+                                bool include_eps_i4) {
+        ensure_batch_scratch(eff_blocks, eff_topk);
+
+        bool any_finite = false;
+        for (int32_t qi = 0; qi < mg; ++qi) {
+            prepare_query(q_grp + static_cast<size_t>(qi) * kNumHeads * kHeadDim,
+                          iw_grp + static_cast<size_t>(qi) * kNumHeads,
+                          batch_pqs_[static_cast<size_t>(qi)]);
+            if (batch_pqs_[static_cast<size_t>(qi)].all_finite) any_finite = true;
+        }
+
+        const bool use_skip = enable_sid_skip && (summaries != nullptr) && (seq_len > eff_topk) && any_finite;
+        const bool use_dyn_tau = use_skip && dynamic_tau_ && (mode != ScoreMode::VnniApprox);
+
+        int32_t active_blocks_cnt = 0;
+        for (int32_t qi = 0; qi < mg; ++qi) {
+            batch_tau_global_[static_cast<size_t>(qi)].store(
+                -std::numeric_limits<double>::infinity(), std::memory_order_relaxed);
+            batch_static_skipped_[static_cast<size_t>(qi)] = 0;
+        }
+
+        if (!use_skip) {
+            active_blocks_cnt = eff_blocks;
+            for (int32_t qi = 0; qi < mg; ++qi) {
+                for (int32_t b = 0; b < eff_blocks; ++b) {
+                    batch_ubs_[static_cast<size_t>(qi) * eff_blocks + b] =
+                        std::numeric_limits<double>::infinity();
+                }
+            }
+        } else {
+            job_batch_q_        = mg;
+            job_summaries_      = summaries;
+            job_seq_len_        = seq_len;
+            job_include_eps_i4_ = include_eps_i4;
+            job_bound_mode_     = bound_mode_;
+            dispatch_and_wait(JobKind::BatchStage1, eff_blocks);
+
+            double static_taus[kMaxBatchQ];
+            for (int32_t qi = 0; qi < mg; ++qi) {
+                const double t = batch_pqs_[static_cast<size_t>(qi)].all_finite
+                                     ? compute_static_tau_lb_from(
+                                           batch_lbs_.data() + static_cast<size_t>(qi) * eff_blocks,
+                                           eff_blocks, eff_topk)
+                                     : -std::numeric_limits<double>::infinity();
+                static_taus[qi] = t;
+                batch_tau_global_[static_cast<size_t>(qi)].store(t, std::memory_order_relaxed);
+            }
+
+            for (int32_t b = 0; b < eff_blocks; ++b) {
+                if (block_cnts_[static_cast<size_t>(b)] == 0) {
+                    for (int32_t qi = 0; qi < mg; ++qi) ++batch_static_skipped_[static_cast<size_t>(qi)];
+                    continue;
+                }
+                bool any_needed = false;
+                double max_fin_ub = -std::numeric_limits<double>::infinity();
+                for (int32_t qi = 0; qi < mg; ++qi) {
+                    const double ub = batch_ubs_[static_cast<size_t>(qi) * eff_blocks + b];
+                    const double t  = static_taus[qi];
+                    if (std::isfinite(t) && std::isfinite(ub) && ub < t) {
+                        ++batch_static_skipped_[static_cast<size_t>(qi)];
+                    } else {
+                        any_needed = true;
+                        if (std::isfinite(ub) && ub > max_fin_ub) max_fin_ub = ub;
+                    }
+                }
+                if (any_needed) {
+                    block_order_[static_cast<size_t>(active_blocks_cnt++)] = {max_fin_ub, b, 0};
+                }
+            }
+        }
+
+        for (int32_t t = 0; t < num_threads_; ++t) {
+            for (int32_t qi = 0; qi < mg; ++qi) {
+                thread_batch_heaps_[static_cast<size_t>(t)][static_cast<size_t>(qi)].clear();
+                thread_batch_skipped_[static_cast<size_t>(t)][static_cast<size_t>(qi)] = 0;
+            }
+            thread_tokens_scored_[static_cast<size_t>(t)]  = 0;
+            thread_tokens_refined_[static_cast<size_t>(t)] = 0;
+        }
+
+        const int32_t blk_need = std::max(1, (eff_topk + block_size_ - 1) / block_size_);
+        int32_t seed_n = 0;
+        if (use_dyn_tau && active_blocks_cnt > 0) {
+            const int32_t target_seed = std::min(
+                std::max(num_threads_, blk_need * 2),
+                std::max(1, (eff_topk * 2 + block_size_ - 1) / block_size_ + num_threads_));
+            if (active_blocks_cnt > target_seed * 2) {
+                seed_n = target_seed;
+                const int32_t head = std::min(active_blocks_cnt, std::max(64, seed_n * 8));
+                std::partial_sort(
+                    block_order_.begin(), block_order_.begin() + head,
+                    block_order_.begin() + active_blocks_cnt,
+                    [](const BlockOrder& a, const BlockOrder& b) { return a.ub > b.ub; });
+            }
+        }
+
+        job_batch_q_     = mg;
+        job_eff_blocks_  = eff_blocks;
+        job_idx_k_bytes_ = idx_k_bytes;
+        job_seq_len_     = seq_len;
+        job_topk_        = eff_topk;
+        job_mode_        = mode;
+        job_use_order_   = use_skip;
+
+        if (seed_n > 0) {
+            job_order_start_    = 0;
+            job_use_dyn_tau_    = false;
+            job_chunk_override_ = 1;
+            dispatch_and_wait(JobKind::BatchStage2, seed_n);
+
+            for (int32_t qi = 0; qi < mg; ++qi) {
+                if (!batch_pqs_[static_cast<size_t>(qi)].all_finite) continue;
+                seed_scores_.clear();
+                bool bad = false;
+                for (int32_t t = 0; t < num_threads_; ++t) {
+                    for (const auto& tok : thread_batch_heaps_[static_cast<size_t>(t)][static_cast<size_t>(qi)]) {
+                        if (!std::isfinite(tok.score)) { bad = true; break; }
+                        seed_scores_.push_back(tok.score);
+                    }
+                    if (bad) break;
+                }
+                if (!bad && static_cast<int32_t>(seed_scores_.size()) >= eff_topk) {
+                    std::nth_element(seed_scores_.begin(), seed_scores_.begin() + (eff_topk - 1),
+                                     seed_scores_.end(), std::greater<float>());
+                    const double stau = static_cast<double>(seed_scores_[static_cast<size_t>(eff_topk - 1)]);
+                    raise_atomic_tau(batch_tau_global_[static_cast<size_t>(qi)], stau);
+                }
+            }
+
+            job_order_start_    = seed_n;
+            job_use_dyn_tau_    = true;
+            job_chunk_override_ = 0;
+            dispatch_and_wait(JobKind::BatchStage2, active_blocks_cnt - seed_n);
+        } else {
+            job_order_start_    = 0;
+            job_use_dyn_tau_    = use_dyn_tau;
+            job_chunk_override_ = 0;
+            dispatch_and_wait(JobKind::BatchStage2, active_blocks_cnt);
+        }
+
+        int64_t total_scored  = 0;
+        int64_t total_refined = 0;
+        for (int32_t t = 0; t < num_threads_; ++t) {
+            total_scored  += thread_tokens_scored_[static_cast<size_t>(t)];
+            total_refined += thread_tokens_refined_[static_cast<size_t>(t)];
+        }
+
+        for (int32_t qi = 0; qi < mg; ++qi) {
+            merged_heap_.clear();
+            int32_t skip_qi = batch_static_skipped_[static_cast<size_t>(qi)];
+            for (int32_t t = 0; t < num_threads_; ++t) {
+                skip_qi += thread_batch_skipped_[static_cast<size_t>(t)][static_cast<size_t>(qi)];
+                const auto& th = thread_batch_heaps_[static_cast<size_t>(t)][static_cast<size_t>(qi)];
+                merged_heap_.insert(merged_heap_.end(), th.begin(), th.end());
+            }
+            const int32_t out_n = static_cast<int32_t>(
+                std::min<size_t>(merged_heap_.size(), static_cast<size_t>(eff_topk)));
+            if (static_cast<size_t>(out_n) < merged_heap_.size()) {
+                std::partial_sort(merged_heap_.begin(), merged_heap_.begin() + out_n,
+                                  merged_heap_.end(), is_better_token);
+            } else {
+                std::sort(merged_heap_.begin(), merged_heap_.end(), is_better_token);
+            }
+            int32_t* dst_i = out_idx_grp + static_cast<size_t>(qi) * out_stride_topk;
+            float*   dst_s = out_scores_grp ? (out_scores_grp + static_cast<size_t>(qi) * out_stride_topk) : nullptr;
+            for (int32_t i = 0; i < out_n; ++i) {
+                dst_i[i] = merged_heap_[static_cast<size_t>(i)].idx;
+                if (dst_s) dst_s[i] = merged_heap_[static_cast<size_t>(i)].score;
+            }
+            if (out_cnt_grp) out_cnt_grp[qi] = out_n;
+            if (out_agg_stats) {
+                out_agg_stats->total_blocks   += eff_blocks;
+                out_agg_stats->skipped_blocks += skip_qi;
+                out_agg_stats->active_blocks  += std::max(0, eff_blocks - skip_qi);
+                out_agg_stats->total_tokens   += seq_len;
+                out_agg_stats->top_count      += out_n;
+            }
+        }
+        if (out_agg_stats) {
+            out_agg_stats->tokens_scored  += total_scored;
+            out_agg_stats->tokens_refined += total_refined;
+        }
+    }
+
     void execute_stage1_worker(int32_t /*tid*/) noexcept {
         const int32_t total = job_total_items_;
         const int32_t chunk = std::max(16, total / (num_threads_ * 4 + 1));
+        const BoundMode bmode = job_bound_mode_;
         for (;;) {
             const int32_t start = work_cursor_.fetch_add(chunk, std::memory_order_relaxed);
             if (start >= total) break;
             const int32_t end = std::min(total, start + chunk);
             for (int32_t b = start; b < end; ++b) {
+#if defined(__GNUC__) || defined(__clang__)
+                if (b + 2 < end) __builtin_prefetch(job_summaries_ + b + 2, 0, 1);
+#endif
                 const int64_t tok_start = static_cast<int64_t>(b) * block_size_;
                 const int64_t tok_rem   = static_cast<int64_t>(job_seq_len_) - tok_start;
                 const uint32_t valid_c  = tok_rem > 0
@@ -1552,35 +2517,95 @@ private:
                     continue;
                 }
                 double lb = 0.0, ub = 0.0;
-                compute_block_bounds_zero_fn(*job_pq_, job_summaries_[b], job_include_eps_i4_, lb, ub);
+                compute_block_bounds_zero_fn_mode(*job_pq_, job_summaries_[b], job_include_eps_i4_, bmode, lb, ub);
                 block_lbs_[static_cast<size_t>(b)] = lb;
                 block_ubs_[static_cast<size_t>(b)] = ub;
             }
         }
     }
 
+    void execute_batch_stage1_worker(int32_t /*tid*/) noexcept {
+        const int32_t total = job_total_items_;
+        const int32_t mg    = job_batch_q_;
+        const int32_t chunk = std::max(16, total / (num_threads_ * 4 + 1));
+        const BoundMode bmode = job_bound_mode_;
+        for (;;) {
+            const int32_t start = work_cursor_.fetch_add(chunk, std::memory_order_relaxed);
+            if (start >= total) break;
+            const int32_t end = std::min(total, start + chunk);
+            for (int32_t b = start; b < end; ++b) {
+#if defined(__GNUC__) || defined(__clang__)
+                if (b + 2 < end) __builtin_prefetch(job_summaries_ + b + 2, 0, 1);
+#endif
+                const int64_t tok_start = static_cast<int64_t>(b) * block_size_;
+                const int64_t tok_rem   = static_cast<int64_t>(job_seq_len_) - tok_start;
+                const uint32_t valid_c  = tok_rem > 0
+                                              ? static_cast<uint32_t>(std::min<int64_t>(tok_rem, block_size_))
+                                              : 0u;
+                block_cnts_[static_cast<size_t>(b)] = valid_c;
+                if (valid_c == 0) {
+                    for (int32_t qi = 0; qi < mg; ++qi) {
+                        batch_lbs_[static_cast<size_t>(qi) * total + b] = -std::numeric_limits<double>::infinity();
+                        batch_ubs_[static_cast<size_t>(qi) * total + b] = -std::numeric_limits<double>::infinity();
+                    }
+                    continue;
+                }
+                const Avx512BlockSummary& sum = job_summaries_[b];
+                for (int32_t qi = 0; qi < mg; ++qi) {
+                    double lb = 0.0, ub = 0.0;
+                    compute_block_bounds_zero_fn_mode(batch_pqs_[static_cast<size_t>(qi)], sum,
+                                                      job_include_eps_i4_, bmode, lb, ub);
+                    batch_lbs_[static_cast<size_t>(qi) * total + b] = lb;
+                    batch_ubs_[static_cast<size_t>(qi) * total + b] = ub;
+                }
+            }
+        }
+    }
+
     void execute_stage2_worker(int32_t tid) noexcept {
         auto& heap = thread_heaps_[static_cast<size_t>(tid)];
-        const int32_t total_active = job_total_items_;
+        const int32_t total_items  = job_total_items_;
+        const int32_t order_start  = job_order_start_;
         const int32_t top_k        = job_topk_;
         const int32_t seq_len      = job_seq_len_;
         const uint8_t* base        = job_idx_k_bytes_;
         const PreparedQuery& pq    = *job_pq_;
         const ScoreMode mode       = job_mode_;
-        const double tau_lb        = job_tau_lb_;
-        const int32_t chunk        = std::max(1, (total_active + num_threads_ * 4 - 1) / (num_threads_ * 4));
+        const bool use_order       = job_use_order_;
+        const bool use_dyn_tau     = job_use_dyn_tau_;
+        const int32_t chunk = (job_chunk_override_ > 0)
+                                  ? job_chunk_override_
+                                  : (use_dyn_tau
+                                         ? std::max(1, std::min(64, total_items / (num_threads_ * 8 + 1)))
+                                         : std::max(1, (total_items + num_threads_ * 4 - 1) / (num_threads_ * 4)));
 
         int64_t scored_local  = 0;
         int64_t refined_local = 0;
+        int32_t skipped_local = 0;
         alignas(64) float blk_scores[kBlockSize];
 
         for (;;) {
             const int32_t start = work_cursor_.fetch_add(chunk, std::memory_order_relaxed);
-            if (start >= total_active) break;
-            const int32_t end = std::min(total_active, start + chunk);
+            if (start >= total_items) break;
+            const int32_t end = std::min(total_items, start + chunk);
 
-            for (int32_t ai = start; ai < end; ++ai) {
-                const int32_t b = active_blocks_[static_cast<size_t>(ai)];
+            for (int32_t off = start; off < end; ++off) {
+                const int32_t ai = order_start + off;
+                int32_t b;
+                if (use_order) {
+                    const BlockOrder& ord = block_order_[static_cast<size_t>(ai)];
+                    if (use_dyn_tau) {
+                        const double cur_tau = tau_global_.load(std::memory_order_relaxed);
+                        if (std::isfinite(cur_tau) && std::isfinite(ord.ub) && ord.ub < cur_tau) {
+                            ++skipped_local;
+                            continue;
+                        }
+                    }
+                    b = ord.blk;
+                } else {
+                    b = ai;
+                }
+
                 const int64_t tok_start = static_cast<int64_t>(b) * block_size_;
                 const int64_t tok_end   = std::min<int64_t>(seq_len, tok_start + block_size_);
                 const int32_t cnt       = static_cast<int32_t>(tok_end - tok_start);
@@ -1602,6 +2627,9 @@ private:
                                 worst = heap.front().score;
                             }
                         }
+                    }
+                    if (use_dyn_tau && static_cast<int32_t>(heap.size()) >= top_k) {
+                        raise_atomic_tau(tau_global_, static_cast<double>(heap.front().score));
                     }
                 } else if (mode == ScoreMode::VnniApprox && cnt <= kBlockSize) {
                     score_block_vnni_approx_dpbusd(pq, row, cnt, blk_scores);
@@ -1626,18 +2654,44 @@ private:
                         heap_push_topk(heap, top_k, sc, static_cast<int32_t>(j));
                         ++scored_local;
                     }
+                    if (use_dyn_tau && static_cast<int32_t>(heap.size()) >= top_k) {
+                        raise_atomic_tau(tau_global_, static_cast<double>(heap.front().score));
+                    }
                 } else if (mode == ScoreMode::VnniApprox) {
                     for (int64_t j = tok_start; j < tok_end; ++j, row += kRowBytesI4) {
                         const float sc = score_row_vnni_dpbusd(pq, row, nullptr);
                         heap_push_topk(heap, top_k, sc, static_cast<int32_t>(j));
                         ++scored_local;
                     }
+                } else if (cnt <= kBlockSize) {
+                    // Vectorized VPDPBUSD certified 0-FN screen + ExactF32 refinement
+                    score_block_vnni_ub_dpbusd(pq, row, cnt, blk_scores);
+                    scored_local += cnt;
+                    const double global_tau = tau_global_.load(std::memory_order_relaxed);
+                    double dyn_tau = (static_cast<int32_t>(heap.size()) >= top_k)
+                                         ? std::max(global_tau, static_cast<double>(heap.front().score))
+                                         : global_tau;
+                    for (int32_t t = 0; t < cnt; ++t) {
+                        const float ub_row = blk_scores[t];
+                        if (!std::isfinite(dyn_tau) || !std::isfinite(ub_row) ||
+                            static_cast<double>(ub_row) >= dyn_tau) {
+                            const float sc = score_row_exact_avx512(
+                                pq, row + static_cast<size_t>(t) * kRowBytesI4);
+                            heap_push_topk(heap, top_k, sc, static_cast<int32_t>(tok_start + t));
+                            ++refined_local;
+                            if (static_cast<int32_t>(heap.size()) >= top_k) {
+                                dyn_tau = std::max(dyn_tau, static_cast<double>(heap.front().score));
+                            }
+                        }
+                    }
+                    if (use_dyn_tau && static_cast<int32_t>(heap.size()) >= top_k) {
+                        raise_atomic_tau(tau_global_, static_cast<double>(heap.front().score));
+                    }
                 } else {
-                    // VnniScreenExactRefine: 0-FN VPDPBUSD screen + ExactF32 refinement
-                    const double cur_tau = (static_cast<int32_t>(heap.size()) >= top_k)
-                                               ? std::max(tau_lb, static_cast<double>(heap.front().score))
-                                               : tau_lb;
-                    double dyn_tau = cur_tau;
+                    const double global_tau = tau_global_.load(std::memory_order_relaxed);
+                    double dyn_tau = (static_cast<int32_t>(heap.size()) >= top_k)
+                                         ? std::max(global_tau, static_cast<double>(heap.front().score))
+                                         : global_tau;
                     for (int64_t j = tok_start; j < tok_end; ++j, row += kRowBytesI4) {
                         float ub_row = 0.0f;
                         score_row_vnni_dpbusd(pq, row, &ub_row);
@@ -1648,7 +2702,185 @@ private:
                             heap_push_topk(heap, top_k, sc, static_cast<int32_t>(j));
                             ++refined_local;
                             if (static_cast<int32_t>(heap.size()) >= top_k) {
-                                dyn_tau = std::max(tau_lb, static_cast<double>(heap.front().score));
+                                dyn_tau = std::max(dyn_tau, static_cast<double>(heap.front().score));
+                            }
+                        }
+                    }
+                    if (use_dyn_tau && static_cast<int32_t>(heap.size()) >= top_k) {
+                        raise_atomic_tau(tau_global_, static_cast<double>(heap.front().score));
+                    }
+                }
+            }
+        }
+
+        thread_tokens_scored_[static_cast<size_t>(tid)]  = scored_local;
+        thread_tokens_refined_[static_cast<size_t>(tid)] = refined_local;
+        thread_blocks_skipped_[static_cast<size_t>(tid)] = skipped_local;
+    }
+
+    void execute_batch_stage2_worker(int32_t tid) noexcept {
+        auto& heaps = thread_batch_heaps_[static_cast<size_t>(tid)];
+        auto& skips = thread_batch_skipped_[static_cast<size_t>(tid)];
+        const int32_t total_items = job_total_items_;
+        const int32_t order_start = job_order_start_;
+        const int32_t mg          = job_batch_q_;
+        const int32_t eff_blocks  = job_eff_blocks_;
+        const int32_t top_k       = job_topk_;
+        const int32_t seq_len     = job_seq_len_;
+        const uint8_t* base       = job_idx_k_bytes_;
+        const ScoreMode mode      = job_mode_;
+        const bool use_order      = job_use_order_;
+        const bool use_dyn_tau    = job_use_dyn_tau_;
+        const int32_t chunk = (job_chunk_override_ > 0)
+                                  ? job_chunk_override_
+                                  : (use_dyn_tau
+                                         ? std::max(1, std::min(64, total_items / (num_threads_ * 8 + 1)))
+                                         : std::max(1, (total_items + num_threads_ * 4 - 1) / (num_threads_ * 4)));
+
+        int64_t scored_local  = 0;
+        int64_t refined_local = 0;
+        alignas(64) float blk_scores[4 * kBlockSize];
+
+        for (;;) {
+            const int32_t start = work_cursor_.fetch_add(chunk, std::memory_order_relaxed);
+            if (start >= total_items) break;
+            const int32_t end = std::min(total_items, start + chunk);
+
+            for (int32_t off = start; off < end; ++off) {
+                const int32_t ai = order_start + off;
+                const int32_t b = use_order ? block_order_[static_cast<size_t>(ai)].blk : ai;
+
+                const PreparedQuery* active_pqs[kMaxBatchQ];
+                int32_t who[kMaxBatchQ];
+                int32_t m = 0;
+                for (int32_t qi = 0; qi < mg; ++qi) {
+                    if (use_order) {
+                        const double ub = batch_ubs_[static_cast<size_t>(qi) * eff_blocks + b];
+                        const double cur_tau = batch_tau_global_[static_cast<size_t>(qi)].load(std::memory_order_relaxed);
+                        if (std::isfinite(cur_tau) && std::isfinite(ub) && ub < cur_tau) {
+                            ++skips[static_cast<size_t>(qi)];
+                            continue;
+                        }
+                    }
+                    active_pqs[m] = &batch_pqs_[static_cast<size_t>(qi)];
+                    who[m++] = qi;
+                }
+                if (m == 0) continue;
+
+                const int64_t tok_start = static_cast<int64_t>(b) * block_size_;
+                const int64_t tok_end   = std::min<int64_t>(seq_len, tok_start + block_size_);
+                const int32_t cnt       = static_cast<int32_t>(tok_end - tok_start);
+                const uint8_t* row      = base + static_cast<size_t>(tok_start) * kRowBytesI4;
+
+                if (cnt <= kBlockSize && mode == ScoreMode::ExactF32) {
+                    // Query-outer over the 18 KiB block (stays hot in 32 KiB L1D cache!):
+                    // DDR5 is read ONCE by query 0; queries 1..m-1 hit L1D with zero query reload!
+                    for (int32_t i = 0; i < m; ++i) {
+                        const int32_t qi = who[i];
+                        score_block_exact_avx512(*active_pqs[i], row, cnt, blk_scores);
+                        scored_local += cnt;
+                        auto& h = heaps[static_cast<size_t>(qi)];
+                        if (static_cast<int32_t>(h.size()) < top_k) {
+                            for (int32_t t = 0; t < cnt; ++t) {
+                                heap_push_topk(h, top_k, blk_scores[t], static_cast<int32_t>(tok_start + t));
+                            }
+                        } else {
+                            float worst = h.front().score;
+                            for (int32_t t = 0; t < cnt; ++t) {
+                                if (blk_scores[t] >= worst) {
+                                    heap_push_topk(h, top_k, blk_scores[t], static_cast<int32_t>(tok_start + t));
+                                    worst = h.front().score;
+                                }
+                            }
+                        }
+                        if (use_dyn_tau && batch_pqs_[static_cast<size_t>(qi)].all_finite &&
+                            static_cast<int32_t>(h.size()) >= top_k) {
+                            raise_atomic_tau(batch_tau_global_[static_cast<size_t>(qi)],
+                                             static_cast<double>(h.front().score));
+                        }
+                    }
+                } else if (cnt <= kBlockSize && mode == ScoreMode::VnniApprox) {
+                    // Query-outer register-pinned VPDPBUSD over the 18 KiB L1D-resident block!
+                    // All 8 query ZMMs stay pinned in registers (151.7 Mrow/s/core -> ~2.4 GKq/s @ 16T!).
+                    for (int32_t i = 0; i < m; ++i) {
+                        score_block_vnni_approx_dpbusd(*active_pqs[i], row, cnt, blk_scores);
+                        scored_local += cnt;
+                        auto& h = heaps[static_cast<size_t>(who[i])];
+                        if (static_cast<int32_t>(h.size()) < top_k) {
+                            for (int32_t t = 0; t < cnt; ++t) {
+                                heap_push_topk(h, top_k, blk_scores[t], static_cast<int32_t>(tok_start + t));
+                            }
+                        } else {
+                            float worst = h.front().score;
+                            for (int32_t t = 0; t < cnt; ++t) {
+                                if (blk_scores[t] >= worst) {
+                                    heap_push_topk(h, top_k, blk_scores[t], static_cast<int32_t>(tok_start + t));
+                                    worst = h.front().score;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (int32_t i = 0; i < m; ++i) {
+                        const int32_t qi = who[i];
+                        const PreparedQuery& pq = *active_pqs[i];
+                        auto& h = heaps[static_cast<size_t>(qi)];
+                        if (mode == ScoreMode::VnniScreenExactRefine && cnt <= kBlockSize) {
+                            score_block_vnni_ub_dpbusd(pq, row, cnt, blk_scores);
+                            scored_local += cnt;
+                            const double global_tau = batch_tau_global_[static_cast<size_t>(qi)].load(std::memory_order_relaxed);
+                            double dyn_tau = (static_cast<int32_t>(h.size()) >= top_k)
+                                                 ? std::max(global_tau, static_cast<double>(h.front().score))
+                                                 : global_tau;
+                            for (int32_t t = 0; t < cnt; ++t) {
+                                if (!std::isfinite(dyn_tau) || !std::isfinite(blk_scores[t]) ||
+                                    static_cast<double>(blk_scores[t]) >= dyn_tau) {
+                                    const float sc = score_row_exact_avx512(
+                                        pq, row + static_cast<size_t>(t) * kRowBytesI4);
+                                    heap_push_topk(h, top_k, sc, static_cast<int32_t>(tok_start + t));
+                                    ++refined_local;
+                                    if (static_cast<int32_t>(h.size()) >= top_k) {
+                                        dyn_tau = std::max(dyn_tau, static_cast<double>(h.front().score));
+                                    }
+                                }
+                            }
+                            if (use_dyn_tau && batch_pqs_[static_cast<size_t>(qi)].all_finite &&
+                                static_cast<int32_t>(h.size()) >= top_k) {
+                                raise_atomic_tau(batch_tau_global_[static_cast<size_t>(qi)],
+                                                 static_cast<double>(h.front().score));
+                            }
+                        } else {
+                            for (int64_t j = tok_start; j < tok_end; ++j) {
+                                const uint8_t* rj = base + static_cast<size_t>(j) * kRowBytesI4;
+                                float sc = 0.0f;
+                                if (mode == ScoreMode::VnniApprox) {
+                                    sc = score_row_vnni_dpbusd(pq, rj, nullptr);
+                                    ++scored_local;
+                                    heap_push_topk(h, top_k, sc, static_cast<int32_t>(j));
+                                } else if (mode == ScoreMode::ExactF32) {
+                                    sc = score_row_exact_avx512(pq, rj);
+                                    ++scored_local;
+                                    heap_push_topk(h, top_k, sc, static_cast<int32_t>(j));
+                                } else {
+                                    float ub_row = 0.0f;
+                                    score_row_vnni_dpbusd(pq, rj, &ub_row);
+                                    ++scored_local;
+                                    const double global_tau = batch_tau_global_[static_cast<size_t>(qi)].load(std::memory_order_relaxed);
+                                    const double dyn_tau = (static_cast<int32_t>(h.size()) >= top_k)
+                                                               ? std::max(global_tau, static_cast<double>(h.front().score))
+                                                               : global_tau;
+                                    if (!std::isfinite(dyn_tau) || !std::isfinite(ub_row) ||
+                                        static_cast<double>(ub_row) >= dyn_tau) {
+                                        sc = score_row_exact_avx512(pq, rj);
+                                        ++refined_local;
+                                        heap_push_topk(h, top_k, sc, static_cast<int32_t>(j));
+                                    }
+                                }
+                            }
+                            if (use_dyn_tau && mode != ScoreMode::VnniApprox &&
+                                static_cast<int32_t>(h.size()) >= top_k) {
+                                raise_atomic_tau(batch_tau_global_[static_cast<size_t>(qi)],
+                                                 static_cast<double>(h.front().score));
                             }
                         }
                     }
@@ -1660,6 +2892,15 @@ private:
         thread_tokens_refined_[static_cast<size_t>(tid)] = refined_local;
     }
 
+    void run_worker_job(JobKind kind, int32_t tid) noexcept {
+        switch (kind) {
+            case JobKind::Stage1:      execute_stage1_worker(tid); break;
+            case JobKind::Stage2:      execute_stage2_worker(tid); break;
+            case JobKind::BatchStage1: execute_batch_stage1_worker(tid); break;
+            case JobKind::BatchStage2: execute_batch_stage2_worker(tid); break;
+        }
+    }
+
     void dispatch_and_wait(JobKind kind, int32_t total_items) noexcept {
         if (total_items <= 0) return;
         job_kind_        = kind;
@@ -1668,8 +2909,7 @@ private:
 
         const int32_t active_workers = static_cast<int32_t>(workers_.size());
         if (active_workers == 0 || total_items < 8) {
-            if (kind == JobKind::Stage1) execute_stage1_worker(0);
-            else                         execute_stage2_worker(0);
+            run_worker_job(kind, 0);
             return;
         }
 
@@ -1680,8 +2920,7 @@ private:
         }
 
         // Main thread participates as tid 0.
-        if (kind == JobKind::Stage1) execute_stage1_worker(0);
-        else                         execute_stage2_worker(0);
+        run_worker_job(kind, 0);
 
         while (workers_done_.load(std::memory_order_acquire) < active_workers) {
             if (spin_wait_) {
@@ -1698,28 +2937,36 @@ private:
                              const Avx512BlockSummary* summaries,
                              int32_t seq_len,
                              int32_t n_blocks,
-                             bool include_eps_i4) noexcept {
+                             bool include_eps_i4,
+                             BoundMode bmode) noexcept {
         job_pq_             = &pq;
         job_summaries_      = summaries;
         job_seq_len_        = seq_len;
         job_include_eps_i4_ = include_eps_i4;
+        job_bound_mode_     = bmode;
         dispatch_and_wait(JobKind::Stage1, n_blocks);
     }
 
     void run_stage2_parallel(const PreparedQuery& pq,
                              const uint8_t* idx_k_bytes,
                              int32_t seq_len,
-                             int32_t active_count,
+                             int32_t order_start,
+                             int32_t total_items,
                              int32_t top_k,
                              ScoreMode mode,
-                             double tau_lb) noexcept {
-        job_pq_          = &pq;
-        job_idx_k_bytes_ = idx_k_bytes;
-        job_seq_len_     = seq_len;
-        job_topk_        = top_k;
-        job_mode_        = mode;
-        job_tau_lb_      = tau_lb;
-        dispatch_and_wait(JobKind::Stage2, active_count);
+                             bool use_order,
+                             bool use_dyn_tau,
+                             int32_t chunk_override) noexcept {
+        job_pq_             = &pq;
+        job_idx_k_bytes_    = idx_k_bytes;
+        job_seq_len_        = seq_len;
+        job_order_start_    = order_start;
+        job_topk_           = top_k;
+        job_mode_           = mode;
+        job_use_order_      = use_order;
+        job_use_dyn_tau_    = use_dyn_tau;
+        job_chunk_override_ = chunk_override;
+        dispatch_and_wait(JobKind::Stage2, total_items);
     }
 
     void worker_loop(int32_t tid) noexcept {
@@ -1746,45 +2993,64 @@ private:
 
             if (shutdown_.load(std::memory_order_acquire)) break;
 
-            if (job_kind_ == JobKind::Stage1) execute_stage1_worker(tid);
-            else                              execute_stage2_worker(tid);
+            run_worker_job(job_kind_, tid);
 
             workers_done_.fetch_add(1, std::memory_order_release);
         }
     }
 
-    int32_t num_threads_     = 1;
-    int32_t block_size_      = kBlockSize;
-    int32_t reserved_blocks_ = 0;
-    int32_t reserved_topk_   = 0;
-    bool    spin_wait_       = false;
+    int32_t   num_threads_     = 1;
+    int32_t   block_size_      = kBlockSize;
+    int32_t   reserved_blocks_ = 0;
+    int32_t   reserved_topk_   = 0;
+    bool      spin_wait_       = false;
+    bool      dynamic_tau_     = true;
+    BoundMode bound_mode_      = BoundMode::SubsetNorm15;
 
     // Pre-allocated scratch buffers (zero allocations in steady-state decode!)
-    std::vector<double>                   block_lbs_;
-    std::vector<double>                   block_ubs_;
-    std::vector<uint32_t>                 block_cnts_;
-    std::vector<TauEntry>                 tau_entries_;
-    std::vector<int32_t>                  active_blocks_;
-    std::vector<std::vector<ScoredToken>> thread_heaps_;
-    std::vector<ScoredToken>              merged_heap_;
-    std::array<int64_t, kMaxThreadsCap>   thread_tokens_scored_{};
-    std::array<int64_t, kMaxThreadsCap>   thread_tokens_refined_{};
+    std::vector<double>                                block_lbs_;
+    std::vector<double>                                block_ubs_;
+    std::vector<uint32_t>                              block_cnts_;
+    std::vector<TauEntry>                              tau_entries_;
+    std::vector<BlockOrder>                            block_order_;
+    std::vector<float>                                 seed_scores_;
+    std::vector<std::vector<ScoredToken>>              thread_heaps_;
+    std::vector<ScoredToken>                           merged_heap_;
+    std::array<int64_t, kMaxThreadsCap>                thread_tokens_scored_{};
+    std::array<int64_t, kMaxThreadsCap>                thread_tokens_refined_{};
+    std::array<int32_t, kMaxThreadsCap>                thread_blocks_skipped_{};
+
+    // Lazy-allocated scratch buffers for multi-query batching (M = 1..16).
+    std::vector<PreparedQuery>                         batch_pqs_;
+    std::vector<double>                                batch_lbs_;
+    std::vector<double>                                batch_ubs_;
+    std::vector<std::vector<std::vector<ScoredToken>>> thread_batch_heaps_;
+    std::array<std::array<int32_t, kMaxBatchQ>, kMaxThreadsCap> thread_batch_skipped_{};
+    std::array<int32_t, kMaxBatchQ>                    batch_static_skipped_{};
+    alignas(64) std::array<std::atomic<double>, kMaxBatchQ> batch_tau_global_{};
 
     // Thread-pool coordination
     std::vector<std::thread> workers_;
     alignas(64) std::atomic<uint64_t> job_epoch_{0};
     alignas(64) std::atomic<int32_t>  work_cursor_{0};
     alignas(64) std::atomic<int32_t>  workers_done_{0};
+    alignas(64) std::atomic<double>   tau_global_{-std::numeric_limits<double>::infinity()};
     std::atomic<bool>                 shutdown_{false};
 
     // Current job descriptor (immutable during worker execution)
     JobKind                   job_kind_           = JobKind::Stage1;
     int32_t                   job_total_items_    = 0;
+    int32_t                   job_order_start_    = 0;
     int32_t                   job_seq_len_        = 0;
     int32_t                   job_topk_           = 0;
+    int32_t                   job_batch_q_        = 0;
+    int32_t                   job_eff_blocks_     = 0;
+    int32_t                   job_chunk_override_ = 0;
     bool                      job_include_eps_i4_ = false;
+    bool                      job_use_order_      = false;
+    bool                      job_use_dyn_tau_    = false;
+    BoundMode                 job_bound_mode_     = BoundMode::SubsetNorm15;
     ScoreMode                 job_mode_           = ScoreMode::ExactF32;
-    double                    job_tau_lb_         = -std::numeric_limits<double>::infinity();
     const PreparedQuery*      job_pq_             = nullptr;
     const uint8_t*            job_idx_k_bytes_    = nullptr;
     const Avx512BlockSummary* job_summaries_      = nullptr;

@@ -2090,8 +2090,8 @@ void nemochonk_wht128_in_f32_to_f16_kernel(
     const int lane = threadIdx.x & 31;
     const int col = (kb << 7) + (lane << 2);
 
-    const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m) * K + col);
-    const uint2 sv = *reinterpret_cast<const uint2*>(suh + col);
+    const float4 xf = __ldg(reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m) * K + col));
+    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(suh + col));
     const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
     const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
 
@@ -2127,8 +2127,8 @@ void nemochonk_clamped_relu2_wht128_in_f32_to_f16_kernel(
     const int lane = threadIdx.x & 31;
     const int col = (kb << 7) + (lane << 2);
 
-    const float4 xf = *reinterpret_cast<const float4*>(inter_f32 + static_cast<size_t>(m) * K + col);
-    const uint2 sv = *reinterpret_cast<const uint2*>(suh + col);
+    const float4 xf = __ldg(reinterpret_cast<const float4*>(inter_f32 + static_cast<size_t>(m) * K + col));
+    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(suh + col));
     const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
     const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
 
@@ -2167,7 +2167,7 @@ void nemochonk_clamped_relu2_wht128_in_f16_inplace_kernel(
     const uint2 xv = *reinterpret_cast<const uint2*>(a1_io + off);
     const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&xv.x));
     const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&xv.y));
-    const uint2 sv = *reinterpret_cast<const uint2*>(suh + col);
+    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(suh + col));
     const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
     const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
 
@@ -2348,7 +2348,7 @@ void launch_exl3_ffn_clamped_relu2(
         const size_t a1_off = align256(static_cast<size_t>(M) * static_cast<size_t>(w1.out_features) * sizeof(half));
         half* x_rot = reinterpret_cast<half*>(base + a1_off);
         const size_t x_off = align256(static_cast<size_t>(M) * static_cast<size_t>(w1.in_features) * sizeof(half));
-        const size_t kCublasScratchBudget = std::min<size_t>(128ULL << 20, scratch_budget_bytes);
+        const size_t kCublasScratchBudget = scratch_budget_bytes;
         if (a1_off + x_off + 4096ULL < kCublasScratchBudget) {
             void* w1_scratch = static_cast<void*>(base + a1_off + x_off);
             const size_t w1_scratch_bytes = kCublasScratchBudget - (a1_off + x_off);
@@ -2356,12 +2356,22 @@ void launch_exl3_ffn_clamped_relu2(
             nemochonk_wht128_in_f32_to_f16_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
                 x_f32, w1.suh, x_rot, M, w1.in_features);
             HF_CUDA_CHECK(cudaPeekAtLastError());
+            bool w1_done = false;
             if (hf::launch_exl3_linear_prefill_cublas_budget(
                     x_rot, w1_scratch, w1_scratch_bytes, w1, nullptr, a1_rot, M, stream, 0, 128)) {
                 const int mid_warps = M * (w1.out_features >> 7);
                 nemochonk_clamped_relu2_wht128_in_f16_inplace_kernel<<<(mid_warps + 7) / 8, 256, 0, stream>>>(
                     a1_rot, w2.suh, M, w1.out_features, clamp_scale);
                 HF_CUDA_CHECK(cudaPeekAtLastError());
+                w1_done = true;
+            } else if (cublas_mode == 6 &&
+                       hf::launch_exl3_linear_clamped_relu2_wht128_f16(
+                           x_rot, w1_scratch, w1_scratch_bytes, w1, w2.suh, clamp_scale, a1_rot, M, stream)) {
+                // W17-2: Mode-6 fallback when w1 does not fit single-chunk + 4 MiB hlt_ws (e.g. dense_w1 @ M=2048):
+                // stay on 1-pass fused ReLU2+WHT128 BM=256 instead of spilling to FP32 d_inter_f32!
+                w1_done = true;
+            }
+            if (w1_done) {
                 void* w2_scratch = static_cast<void*>(base + a1_off);
                 const size_t w2_scratch_bytes = kCublasScratchBudget - a1_off;
                 if (!hf::launch_exl3_linear_prefill_cublas_budget(
@@ -2786,6 +2796,322 @@ void bf16_linear_direct_small_n_pair_kernel(
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11) && !defined(NEFON_HIP_WMMA_GFX12)
+#define NEMO_HAS_BF16_WMMA 1
+// W18-1/W18-1B: rocBLAS has no WMMA kernel for BF16 x BF16 -> FP32 on gfx1100: Type_BS_HPA ships
+// only the *_fallback_gfx1100 source kernels (ISA000, scalar v_fmac_f32). The optimized Type_BB_HPA
+// kernels need a BF16 output. This kernel replaces that path for prefill BF16 projections
+// (gate N=352, idx_wq_b N=512, routed_up/down, etc.) and the scalar FP32 kernel for idx_wk (N=128)
+// and GDP decay+beta (N=24+72).
+using nemo_bf16x16_t = short __attribute__((ext_vector_type(16)));
+using nemo_f32x8_t   = float __attribute__((ext_vector_type(8)));
+using nemo_u32x8_t   = uint32_t __attribute__((ext_vector_type(8)));
+using nemo_u32x4_t   = uint32_t __attribute__((ext_vector_type(4)));
+using nemo_f32x4_t   = float __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ nemo_f32x8_t nemo_wmma_bf16_f32(nemo_bf16x16_t a, nemo_bf16x16_t b, nemo_f32x8_t c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#else
+    (void)a; (void)b; return c;
+#endif
+}
+
+// Workgroup barrier for LDS only: global inputs are read-only, so L0 needs no buffer_gl0_inv.
+__device__ __forceinline__ void nemo_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+// Branchless bit-exact match with launch_f32_to_bf16 (nemochonk_f32_to_bf16_bits), including NaN quietening.
+__device__ __forceinline__ uint32_t nemo_bf16_rne(float f) {
+    const uint32_t u = __float_as_uint(f);
+    const uint32_t rne = (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+    const uint32_t qnan = (u >> 16) | 0x0040u;
+    const uint32_t mask = 0u - static_cast<uint32_t>((u & 0x7FFFFFFFu) > 0x7F800000u);
+    return rne ^ ((rne ^ qnan) & mask);
+}
+
+// 16-byte chunk swizzle: spreads the 16 rows of one WMMA operand over the LDS banks (0-way load conflicts).
+__device__ __forceinline__ int nemo_lds_swz(int row, int c8) {
+    return (c8 ^ ((row >> 1) & 3)) << 3;
+}
+
+__device__ __forceinline__ nemo_bf16x16_t nemo_ld_bf16x16(const uint16_t* row_ptr, int row, int ks) {
+    const nemo_u32x4_t a = *reinterpret_cast<const nemo_u32x4_t*>(row_ptr + nemo_lds_swz(row, ks * 2));
+    const nemo_u32x4_t b = *reinterpret_cast<const nemo_u32x4_t*>(row_ptr + nemo_lds_swz(row, ks * 2 + 1));
+    const nemo_u32x8_t v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(nemo_bf16x16_t, v);
+}
+
+// y0[M,N0] = x @ W0^T, y1[M,N1] = x @ W1^T for arbitrary N0 >= 1, N1 >= 0, M >= 1, K % 32 == 0.
+// Double-buffered LDS; WGP-mode occupancy >= 8 waves/SIMD with 0 scratch spills.
+//   SPLIT_X=false, 64x128 (256t, 2x4 waves, 32x32/wave): 24 KiB LDS -> 10 waves/SIMD.
+//   SPLIT_X=false, 32x64  (128t, 2x2 waves, 16x32/wave): 12 KiB LDS -> 10 waves/SIMD.
+//   SPLIT_X=true,  32x64  (128t, 2x2 waves, 16x32/wave): 16 KiB LDS ->  8 waves/SIMD.
+// SPLIT_X=false: x is rounded to BF16 bit-identically to launch_f32_to_bf16 (matches rocBLAS operands).
+// SPLIT_X=true:  x = bf16(x) + bf16(x - bf16(x)) for ~16-17 significant bits (Inf/NaN/overflow safe).
+template <bool SPLIT_X, int BM, int BN, int WM_WAVES, int WN_WAVES>
+__global__ __launch_bounds__(WM_WAVES * WN_WAVES * 32)
+void bf16_linear_wmma_pair_kernel(
+    const uint16_t* __restrict__ W0_bf16, int N0, float* __restrict__ y0_f32,
+    const uint16_t* __restrict__ W1_bf16, int N1, float* __restrict__ y1_f32,
+    const float* __restrict__ x_f32,
+    int M,
+    int K,
+    bool add_to_y)
+{
+    constexpr int BK = 32;
+    constexpr int THREADS = WM_WAVES * WN_WAVES * 32;
+    constexpr int WM = BM / WM_WAVES;
+    constexpr int WN = BN / WN_WAVES;
+    constexpr int TM = WM / 16;
+    constexpr int TN = WN / 16;
+    constexpr int NX = SPLIT_X ? 2 : 1;
+    constexpr int X_ROWS_PER_PASS = THREADS / (BK / 4);
+    constexpr int XJ = BM / X_ROWS_PER_PASS;
+    constexpr int W_ROWS_PER_PASS = THREADS / (BK / 8);
+    constexpr int WJ = BN / W_ROWS_PER_PASS;
+
+    static_assert(BM % (WM_WAVES * 16) == 0, "BM must divide evenly across WM_WAVES x 16");
+    static_assert(BN % (WN_WAVES * 16) == 0, "BN must divide evenly across WN_WAVES x 16");
+    static_assert(BM % X_ROWS_PER_PASS == 0 && (X_ROWS_PER_PASS & 7) == 0, "X tile load alignment");
+    static_assert(BN % W_ROWS_PER_PASS == 0 && (W_ROWS_PER_PASS & 7) == 0, "W tile load alignment");
+
+    const int N_tot = N0 + N1;
+    const int bn = blockIdx.x * BN;
+    const int bm = blockIdx.y * BM;
+    if (bn >= N_tot || bm >= M) return;
+
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int l16    = lane & 15;
+    const int hi     = lane >> 4;
+    const int warp_m = warp / WN_WAVES;
+    const int warp_n = warp % WN_WAVES;
+
+    __shared__ alignas(16) uint16_t s_x[2][NX][BM][BK];
+    __shared__ alignas(16) uint16_t s_w[2][BN][BK];
+
+    // Rows past M or N_tot alias the first row of the tile: their results are never stored.
+    const int xr0 = tid >> 3;
+    const int xc4 = tid & 7;
+    const int x_col = nemo_lds_swz(xr0, xc4 >> 1) + ((xc4 & 1) << 2);
+    const int wr0 = tid >> 2;
+    const int wc8 = tid & 3;
+    const int w_col = nemo_lds_swz(wr0, wc8);
+    const float* xp[XJ];
+    const uint16_t* wp[WJ];
+#pragma unroll
+    for (int j = 0; j < XJ; ++j) {
+        const int m = bm + xr0 + j * X_ROWS_PER_PASS;
+        xp[j] = x_f32 + size_t(m < M ? m : bm) * size_t(K) + size_t(xc4 << 2);
+    }
+#pragma unroll
+    for (int j = 0; j < WJ; ++j) {
+        const int gr = bn + wr0 + j * W_ROWS_PER_PASS;
+        const int g = (gr < N_tot) ? gr : bn;
+        wp[j] = ((g < N0) ? (W0_bf16 + size_t(g) * size_t(K))
+                          : (W1_bf16 + size_t(g - N0) * size_t(K))) + size_t(wc8 << 3);
+    }
+
+    nemo_f32x4_t xv[XJ];
+    nemo_u32x4_t wv[WJ];
+    auto store_tile = [&](int buf) {
+#pragma unroll
+        for (int j = 0; j < XJ; ++j) {
+            const uint32_t h0 = nemo_bf16_rne(xv[j].x), h1 = nemo_bf16_rne(xv[j].y);
+            const uint32_t h2 = nemo_bf16_rne(xv[j].z), h3 = nemo_bf16_rne(xv[j].w);
+            *reinterpret_cast<uint2*>(&s_x[buf][0][xr0 + j * X_ROWS_PER_PASS][x_col]) =
+                make_uint2(h0 | (h1 << 16), h2 | (h3 << 16));
+            if constexpr (SPLIT_X) {
+                const float r0 = ((h0 & 0x7F80u) == 0x7F80u) ? 0.0f : (xv[j].x - __uint_as_float(h0 << 16));
+                const float r1 = ((h1 & 0x7F80u) == 0x7F80u) ? 0.0f : (xv[j].y - __uint_as_float(h1 << 16));
+                const float r2 = ((h2 & 0x7F80u) == 0x7F80u) ? 0.0f : (xv[j].z - __uint_as_float(h2 << 16));
+                const float r3 = ((h3 & 0x7F80u) == 0x7F80u) ? 0.0f : (xv[j].w - __uint_as_float(h3 << 16));
+                const uint32_t l0 = nemo_bf16_rne(r0), l1 = nemo_bf16_rne(r1);
+                const uint32_t l2 = nemo_bf16_rne(r2), l3 = nemo_bf16_rne(r3);
+                *reinterpret_cast<uint2*>(&s_x[buf][1][xr0 + j * X_ROWS_PER_PASS][x_col]) =
+                    make_uint2(l0 | (l1 << 16), l2 | (l3 << 16));
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < WJ; ++j) {
+            *reinterpret_cast<nemo_u32x4_t*>(&s_w[buf][wr0 + j * W_ROWS_PER_PASS][w_col]) = wv[j];
+        }
+    };
+
+    nemo_f32x8_t acc[TM][TN];
+#pragma unroll
+    for (int mi = 0; mi < TM; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < TN; ++ni) {
+            acc[mi][ni] = nemo_f32x8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        }
+    }
+    const int ar0 = warp_m * WM + l16;
+    const int br0 = warp_n * WN + l16;
+    auto mma_step = [&](int buf, int ks) {
+#pragma unroll
+        for (int xi = 0; xi < NX; ++xi) {
+            nemo_bf16x16_t a[TM];
+#pragma unroll
+            for (int mi = 0; mi < TM; ++mi) {
+                a[mi] = nemo_ld_bf16x16(&s_x[buf][xi][ar0 + mi * 16][0], l16, ks);
+            }
+#pragma unroll
+            for (int ni = 0; ni < TN; ++ni) {
+                const nemo_bf16x16_t b = nemo_ld_bf16x16(&s_w[buf][br0 + ni * 16][0], l16, ks);
+#pragma unroll
+                for (int mi = 0; mi < TM; ++mi) {
+                    acc[mi][ni] = nemo_wmma_bf16_f32(a[mi], b, acc[mi][ni]);
+                }
+            }
+        }
+    };
+
+    auto load_tile = [&](int k0) {
+#pragma unroll
+        for (int j = 0; j < XJ; ++j) {
+            xv[j] = *reinterpret_cast<const nemo_f32x4_t*>(xp[j] + k0);
+        }
+#pragma unroll
+        for (int j = 0; j < WJ; ++j) {
+            wv[j] = *reinterpret_cast<const nemo_u32x4_t*>(wp[j] + k0);
+        }
+    };
+
+    load_tile(0);
+    store_tile(0);
+    nemo_lds_barrier();
+    int buf = 0;
+    for (int k0 = BK; k0 < K; k0 += BK) {
+        load_tile(k0);
+        mma_step(buf, 0);
+        store_tile(buf ^ 1);
+        mma_step(buf, 1);
+        nemo_lds_barrier();
+        buf ^= 1;
+    }
+    mma_step(buf, 0);
+    mma_step(buf, 1);
+
+    const int m0_base = bm + warp_m * WM + hi;
+    if (add_to_y) {
+#pragma unroll
+        for (int ni = 0; ni < TN; ++ni) {
+            const int g = bn + br0 + ni * 16;
+            if (g < N_tot) {
+                const bool is_w1 = (g >= N0);
+                float* y_col = is_w1 ? (y1_f32 + (g - N0)) : (y0_f32 + g);
+                const size_t stride = size_t(is_w1 ? N1 : N0);
+                float* dst = y_col + size_t(m0_base) * stride;
+                int m = m0_base;
+#pragma unroll
+                for (int mi = 0; mi < TM; ++mi) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        if (m < M) *dst += acc[mi][ni][i];
+                        dst += 2 * stride;
+                        m += 2;
+                    }
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int ni = 0; ni < TN; ++ni) {
+            const int g = bn + br0 + ni * 16;
+            if (g < N_tot) {
+                const bool is_w1 = (g >= N0);
+                float* y_col = is_w1 ? (y1_f32 + (g - N0)) : (y0_f32 + g);
+                const size_t stride = size_t(is_w1 ? N1 : N0);
+                float* dst = y_col + size_t(m0_base) * stride;
+                int m = m0_base;
+#pragma unroll
+                for (int mi = 0; mi < TM; ++mi) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        if (m < M) *dst = acc[mi][ni][i];
+                        dst += 2 * stride;
+                        m += 2;
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
+// Returns false when the caller must use its previous path.
+// Opt-out: NEFON_BF16_WMMA_PREFILL=0 (fallback alias: NEFON_BF16_WMMA=0). Default: 1 on gfx1100.
+static bool try_launch_bf16_linear_wmma(
+    const uint16_t* W0_bf16, int N0, float* y0_f32,
+    const uint16_t* W1_bf16, int N1, float* y1_f32,
+    const float* x_f32,
+    int M,
+    int K,
+    bool add_to_y,
+    bool split_x,
+    cudaStream_t stream)
+{
+#if defined(NEMO_HAS_BF16_WMMA)
+    static const bool enabled = []() {
+        const char* s = hf::env::get("NEFON_BF16_WMMA_PREFILL");
+        if (!s || !s[0]) s = hf::env::get("NEFON_BF16_WMMA");
+        return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
+    }();
+    if (!enabled || M <= 8 || K < 32 || (K & 31) != 0 || N0 <= 0 || N1 < 0 ||
+        W0_bf16 == nullptr || y0_f32 == nullptr || x_f32 == nullptr ||
+        (N1 > 0 && (W1_bf16 == nullptr || y1_f32 == nullptr)) ||
+        ((reinterpret_cast<uintptr_t>(W0_bf16) | reinterpret_cast<uintptr_t>(x_f32) |
+          (N1 > 0 ? reinterpret_cast<uintptr_t>(W1_bf16) : uintptr_t(0))) & 15u) != 0u) {
+        return false;
+    }
+    static const int wgp_count = []() {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            prop.multiProcessorCount > 0) {
+            return prop.multiProcessorCount;
+        }
+        return 48;
+    }();
+    const int N_tot = N0 + N1;
+    if (split_x) {
+        dim3 grid((N_tot + 63) / 64, (M + 31) / 32);
+        bf16_linear_wmma_pair_kernel<true, 32, 64, 2, 2><<<grid, 128, 0, stream>>>(
+            W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K, add_to_y);
+    } else {
+        const int ctas_large = ((N_tot + 127) / 128) * ((M + 63) / 64);
+        const bool use_large = (M >= 64 && N_tot >= 128 &&
+                                (ctas_large >= wgp_count * 3 ||
+                                 (ctas_large >= wgp_count && (ctas_large % wgp_count) == 0)));
+        if (use_large) {
+            dim3 grid((N_tot + 127) / 128, (M + 63) / 64);
+            bf16_linear_wmma_pair_kernel<false, 64, 128, 2, 4><<<grid, 256, 0, stream>>>(
+                W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K, add_to_y);
+        } else {
+            dim3 grid((N_tot + 63) / 64, (M + 31) / 32);
+            bf16_linear_wmma_pair_kernel<false, 32, 64, 2, 2><<<grid, 128, 0, stream>>>(
+                W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K, add_to_y);
+        }
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    return true;
+#else
+    (void)W0_bf16; (void)N0; (void)y0_f32; (void)W1_bf16; (void)N1; (void)y1_f32;
+    (void)x_f32; (void)M; (void)K; (void)add_to_y; (void)split_x; (void)stream;
+    return false;
+#endif
+}
+
 static bool nefon_bf16_direct_small_n_enabled() noexcept {
     static const bool enabled = []() {
         const char* s = hf::env::get("NEFON_BF16_DIRECT_SMALL_N");
@@ -2904,6 +3230,16 @@ void launch_bf16_linear(
     const int32_t* d_early_stop)
 {
     if (M <= 0 || N <= 0 || K <= 0) return;
+    // N > 128: BF16-rounded x (bit-identical to launch_f32_to_bf16 + rocBLAS), replaces Type_BS fallback.
+    // 24 <= N <= 128 (e.g. idx_wk N=128): hi+lo split-x BF16 WMMA, replaces scalar FP32 kernel.
+    // N <= 8 (e.g. idx_weights_proj N=4): stays on bandwidth-bound FP32-exact bf16_linear_direct_n8_kernel.
+    if (((M > 8 && N > 128) ||
+         (((M >= 256 && N >= 24) || (M >= 128 && N >= 64)) && N <= 128 &&
+          nefon_bf16_direct_small_n_enabled())) &&
+        try_launch_bf16_linear_wmma(W_bf16, N, y_f32, nullptr, 0, nullptr, x_f32, M, K, add_to_y,
+                                    /*split_x=*/N <= 128, stream)) {
+        return;
+    }
     if (M > 8 && N <= 128 && (K & 7) == 0 && nefon_bf16_direct_small_n_enabled() &&
         ((reinterpret_cast<uintptr_t>(W_bf16) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(x_f32) & 15u) == 0u)) {
@@ -3017,11 +3353,44 @@ void launch_bf16_linear_pair(
         HF_CUDA_CHECK(cudaPeekAtLastError());
         return;
     }
+    if (((M >= 256 && (N0 + N1) >= 24) || (M >= 128 && (N0 + N1) >= 64)) &&
+        (N0 + N1) <= 128 && nefon_bf16_direct_small_n_enabled() &&
+        try_launch_bf16_linear_wmma(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K,
+                                    /*add_to_y=*/false, /*split_x=*/true, stream)) {
+        return;
+    }
     if (M > 8 && (N0 + N1) <= 128 && (K & 7) == 0 && nefon_bf16_direct_small_n_enabled() &&
         ((reinterpret_cast<uintptr_t>(W0_bf16) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(W1_bf16) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(x_f32) & 15u) == 0u)) {
         launch_bf16_linear_pair_direct_small_n(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K, stream, nt_override);
+        return;
+    }
+    if (M > 8 && cublas != nullptr && d_scratch_bf16 != nullptr) {
+        // W17-2: Convert x_f32 -> x_bf16 once and reuse across both GEMMs.
+        __nv_bfloat16* x_bf16 = d_scratch_bf16;
+        launch_f32_to_bf16(x_f32, x_bf16, size_t(M) * size_t(K), stream);
+        NEMO_CUBLAS_CHECK(cublasSetStream(cublas, stream));
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        if (N0 > 0 && W0_bf16 != nullptr && y0_f32 != nullptr) {
+            NEMO_CUBLAS_CHECK(cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                N0, M, K, &alpha,
+                reinterpret_cast<const __nv_bfloat16*>(W0_bf16), CUDA_R_16BF, K,
+                x_bf16, CUDA_R_16BF, K, &beta,
+                y0_f32, CUDA_R_32F, N0,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+        if (N1 > 0 && W1_bf16 != nullptr && y1_f32 != nullptr) {
+            NEMO_CUBLAS_CHECK(cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                N1, M, K, &alpha,
+                reinterpret_cast<const __nv_bfloat16*>(W1_bf16), CUDA_R_16BF, K,
+                x_bf16, CUDA_R_16BF, K, &beta,
+                y1_f32, CUDA_R_32F, N1,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
         return;
     }
     launch_bf16_linear(W0_bf16, x_f32, y0_f32, M, N0, K, false, d_scratch_bf16, cublas, stream, nt_override);
