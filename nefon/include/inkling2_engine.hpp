@@ -82,6 +82,21 @@ public:
         int B,
         float* h_logits_out,
         int32_t* h_argmax_out = nullptr);
+    // Multi-slot batched speculative verification (num_groups <= MAX_BATCH_SLOTS,
+    // sum(group_lens) = total_M <= MAX_VERIFY_K). Caller MUST follow with commit_batch_verify().
+    void forward_batch_verify(
+        const int32_t* group_slots,
+        const int32_t* group_lens,
+        int num_groups,
+        const int32_t* h_tokens,
+        int total_M,
+        float* h_logits_out,
+        int32_t* h_argmax_out = nullptr);
+    void commit_batch_verify(
+        const int32_t* group_slots,
+        const int32_t* group_offs,
+        const int32_t* group_accepted,
+        int num_groups);
     bool int8_global_kv() const { return opts_.int8_global_kv; }
     kvarn::KVarNMode kvarn_mode() const { return opts_.kvarn_mode; }
     int vocab_size() const { return weights_.cfg.unpadded_vocab_size; }
@@ -143,7 +158,9 @@ public:
 
     // Register a callback invoked after each chunk with (d_taps[4], start_pos, num_tokens).
     using TapCallback = std::function<void(float* const taps[4], int start_pos, int num_tokens)>;
+    using SlotTapCallback = std::function<void(int slot, float* const taps[4], int start_pos, int num_tokens)>;
     void set_tap_callback(TapCallback cb) { tap_cb_ = std::move(cb); }
+    void set_slot_tap_callback(SlotTapCallback cb) { slot_tap_cb_ = std::move(cb); }
     void enable_tap_capture(bool en) { capture_taps_ = en; }
 
 private:
@@ -194,11 +211,13 @@ private:
         int& num_blocks,
         const __nv_bfloat16* d_messages,  // nullable [4, T, H] BF16 (q, k, v, mlp)
         bool record_conv_hist = false,
-        bool batch_decode = false);
+        bool batch_decode = false,
+        int batch_verify_groups = 0);
 
     void run_decode_step_body();
     void run_verify_step_body(int K);
     void run_batch_decode_step_body(int B);
+    void run_batch_verify_step_body(int num_groups, int total_M);
 
     void apply_message_gate_norm(
         const MessageGateWeights& gw,
@@ -258,12 +277,19 @@ private:
     cudaGraphExec_t verify_graph_execs_[MAX_VERIFY_K + 1] = {};
     cudaGraph_t batch_graphs_[MAX_BATCH_SLOTS + 1] = {};
     cudaGraphExec_t batch_graph_execs_[MAX_BATCH_SLOTS + 1] = {};
+    cudaGraph_t batch_verify_graphs_[MAX_BATCH_SLOTS + 1][MAX_VERIFY_K + 1] = {};
+    cudaGraphExec_t batch_verify_graph_execs_[MAX_BATCH_SLOTS + 1][MAX_VERIFY_K + 1] = {};
     int max_batch_slots_ = 1;
     int slot_kv_cap_ = 0;
     int slot_pos_[MAX_BATCH_SLOTS] = {};
+    int batch_verify_saved_pos_[MAX_BATCH_SLOTS] = {};
     int active_prefill_slot_ = 0;
-    int32_t* d_batch_slot_ids_ = nullptr; // [MAX_BATCH_SLOTS]
-    int32_t* d_batch_pos_      = nullptr; // [MAX_BATCH_SLOTS]
+    int32_t* d_batch_slot_ids_ = nullptr; // [max(MAX_BATCH_SLOTS, MAX_VERIFY_K)]
+    int32_t* d_batch_pos_      = nullptr; // [max(MAX_BATCH_SLOTS, MAX_VERIFY_K)]
+    int32_t* d_group_slots_    = nullptr; // [MAX_BATCH_SLOTS]
+    int32_t* d_group_offs_     = nullptr; // [MAX_BATCH_SLOTS]
+    int32_t* d_group_lens_     = nullptr; // [MAX_BATCH_SLOTS]
+    int32_t* d_group_acc_      = nullptr; // [MAX_BATCH_SLOTS]
     int cur_pos_ = 0;
     int verify_saved_pos_ = 0;
     int verify_k_ = 0;
@@ -348,6 +374,7 @@ private:
     float* d_taps_[4]           = {nullptr, nullptr, nullptr, nullptr};
     bool capture_taps_          = false;
     TapCallback tap_cb_;
+    SlotTapCallback slot_tap_cb_;
 };
 
 } // namespace inkling2

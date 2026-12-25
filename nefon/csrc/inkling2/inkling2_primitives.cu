@@ -9992,5 +9992,588 @@ void launch_sconv_static_add_batch_f32(
         x, weight, state_slots, residual_f32, out_f32, B, d_batch_slot_ids, channels);
 }
 
+// ============================================================================
+// Multi-Slot Batched Speculative Verify ShortConv + KV + Rollback Kernels
+// ============================================================================
+namespace {
+
+__global__ void __launch_bounds__(128) sconv_kv_write_batch_verify_bf16_kernel(
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const float* __restrict__ k_sconv_w,
+    const float* __restrict__ v_sconv_w,
+    float* __restrict__ k_conv_state_slots,
+    float* __restrict__ v_conv_state_slots,
+    float* __restrict__ k_conv_pre_slots,
+    float* __restrict__ v_conv_pre_slots,
+    float* __restrict__ k_conv_hist,
+    float* __restrict__ v_conv_hist,
+    __nv_bfloat16* __restrict__ k_cache_slots,
+    __nv_bfloat16* __restrict__ v_cache_slots,
+    int num_groups,
+    const int32_t* __restrict__ d_group_slots,
+    const int32_t* __restrict__ d_group_offs,
+    const int32_t* __restrict__ d_group_lens,
+    const int32_t* __restrict__ d_batch_pos,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps)
+{
+    __shared__ float smem[4];
+    const int h    = blockIdx.x;
+    const int is_v = blockIdx.y;
+    const int g    = blockIdx.z;
+    if (g >= num_groups) return;
+    const int d    = threadIdx.x;
+    const int channels = num_kv_heads * 128;
+    const int c    = h * 128 + d;
+    const int slot_id = d_group_slots[g];
+    const int off     = d_group_offs[g];
+    const int len     = d_group_lens[g];
+
+    const __nv_bfloat16* x_in = is_v ? v_in : k_in;
+    const float* w = is_v ? v_sconv_w : k_sconv_w;
+    float* state   = (is_v ? v_conv_state_slots : k_conv_state_slots) + (size_t)slot_id * channels * 3;
+    float* pre     = (is_v ? v_conv_pre_slots : k_conv_pre_slots) + (size_t)slot_id * channels * 3;
+    float* hist    = is_v ? v_conv_hist : k_conv_hist;
+    __nv_bfloat16* cache = is_v ? v_cache_slots : k_cache_slots;
+
+    const float w0 = w[c * 4 + 0];
+    const float w1 = w[c * 4 + 1];
+    const float w2 = w[c * 4 + 2];
+    const float w3 = w[c * 4 + 3];
+    float s0 = state[c * 3 + 0];
+    float s1 = state[c * 3 + 1];
+    float s2 = state[c * 3 + 2];
+    pre[c * 3 + 0] = s0;
+    pre[c * 3 + 1] = s1;
+    pre[c * 3 + 2] = s2;
+
+    constexpr float INV_SQRT5 = 0.44721359549995793928f;
+    for (int k = 0; k < len; ++k) {
+        const int m = off + k;
+        const int pos = d_batch_pos[m];
+        const float cur = bf16_to_f32(x_in[(size_t)m * channels + c]);
+        hist[(size_t)m * channels + c] = cur;
+        const float conv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
+        s0 = s1; s1 = s2; s2 = cur;
+
+        const float val = bf16_to_f32(f32_to_bf16((conv + cur) * INV_SQRT5));
+        const float sum_sq = block_sum<128>(val * val, smem);
+        __nv_bfloat16 out_v;
+        if (!is_v) {
+            float clip = qk_clip_threshold / (sqrtf(sum_sq) + 1e-6f);
+            if (clip > 1.0f) clip = 1.0f;
+            out_v = f32_to_bf16(val * clip);
+        } else {
+            const float inv_rms = rsqrtf(sum_sq / 128.0f + rms_eps);
+            out_v = f32_to_bf16(val * inv_rms);
+        }
+        const int kv_slot = slot_id * cache_slots + (pos % cache_slots);
+        cache[((size_t)kv_slot * num_kv_heads + h) * 128 + d] = out_v;
+    }
+    state[c * 3 + 0] = s0;
+    state[c * 3 + 1] = s1;
+    state[c * 3 + 2] = s2;
+}
+
+__global__ void __launch_bounds__(128) sconv_dynamic_kv_batch_verify_bf16_kernel(
+    const __nv_bfloat16* __restrict__ k_raw,
+    const __nv_bfloat16* __restrict__ v_raw,
+    const float* __restrict__ k_sconv_static,
+    const float* __restrict__ v_sconv_static,
+    const __nv_bfloat16* __restrict__ dyn_w_kv,
+    float* __restrict__ k_conv_state_slots,
+    float* __restrict__ v_conv_state_slots,
+    float* __restrict__ k_conv_pre_slots,
+    float* __restrict__ v_conv_pre_slots,
+    float* __restrict__ k_conv_hist,
+    float* __restrict__ v_conv_hist,
+    __nv_bfloat16* __restrict__ k_out_bf16,
+    __nv_bfloat16* __restrict__ v_out_bf16,
+    int total_M,
+    int num_groups,
+    const int32_t* __restrict__ d_group_slots,
+    const int32_t* __restrict__ d_group_offs,
+    const int32_t* __restrict__ d_group_lens,
+    int num_kv_heads,
+    float qk_clip_threshold,
+    float rms_eps)
+{
+    __shared__ float smem[4];
+    const int h    = blockIdx.x;
+    const int is_v = blockIdx.y;
+    const int g    = blockIdx.z;
+    if (g >= num_groups) return;
+    const int d    = threadIdx.x;
+    const int channels = num_kv_heads * 128;
+    const int out_rows = num_kv_heads * 4;
+    const int c    = h * 128 + d;
+    const int slot_id = d_group_slots[g];
+    const int off     = d_group_offs[g];
+    const int len     = d_group_lens[g];
+
+    const __nv_bfloat16* x_in = is_v ? v_raw : k_raw;
+    const float* sw = is_v ? v_sconv_static : k_sconv_static;
+    float* state = (is_v ? v_conv_state_slots : k_conv_state_slots) + (size_t)slot_id * channels * 3;
+    float* pre   = (is_v ? v_conv_pre_slots : k_conv_pre_slots) + (size_t)slot_id * channels * 3;
+    float* hist  = is_v ? v_conv_hist : k_conv_hist;
+    __nv_bfloat16* y_out = is_v ? v_out_bf16 : k_out_bf16;
+
+    const float sw0 = sw[0 * channels + c];
+    const float sw1 = sw[1 * channels + c];
+    const float sw2 = sw[2 * channels + c];
+    const float sw3 = sw[3 * channels + c];
+    float s0 = state[c * 3 + 0];
+    float s1 = state[c * 3 + 1];
+    float s2 = state[c * 3 + 2];
+    pre[c * 3 + 0] = s0;
+    pre[c * 3 + 1] = s1;
+    pre[c * 3 + 2] = s2;
+
+    constexpr float INV_3 = 1.0f / 3.0f;
+    for (int k = 0; k < len; ++k) {
+        const int m = off + k;
+        const __nv_bfloat16* dw = dyn_w_kv + (size_t)(is_v * total_M + m) * out_rows + h * 4;
+        const float cur = bf16_to_f32(x_in[(size_t)m * channels + c]);
+        hist[(size_t)m * channels + c] = cur;
+        const float conv = (sw0 + bf16_to_f32(dw[0])) * cur +
+                           (sw1 + bf16_to_f32(dw[1])) * s2  +
+                           (sw2 + bf16_to_f32(dw[2])) * s1  +
+                           (sw3 + bf16_to_f32(dw[3])) * s0;
+        s0 = s1; s1 = s2; s2 = cur;
+
+        const float val = bf16_to_f32(f32_to_bf16((conv + cur) * INV_3));
+        const float sum_sq = block_sum<128>(val * val, smem);
+        __nv_bfloat16 out_bf;
+        if (!is_v) {
+            float clip = qk_clip_threshold / (sqrtf(sum_sq) + 1e-6f);
+            if (clip > 1.0f) clip = 1.0f;
+            out_bf = f32_to_bf16(val * clip);
+        } else {
+            const float inv_rms = rsqrtf(sum_sq / 128.0f + rms_eps);
+            out_bf = f32_to_bf16(val * inv_rms);
+        }
+        y_out[(size_t)m * channels + c] = out_bf;
+    }
+    state[c * 3 + 0] = s0;
+    state[c * 3 + 1] = s1;
+    state[c * 3 + 2] = s2;
+}
+
+__global__ void __launch_bounds__(128) sconv_dynamic_kv_write_int8_batch_verify_kernel(
+    const __nv_bfloat16* __restrict__ k_raw,
+    const __nv_bfloat16* __restrict__ v_raw,
+    const float* __restrict__ k_sconv_static,
+    const float* __restrict__ v_sconv_static,
+    const __nv_bfloat16* __restrict__ dyn_w_kv,
+    float* __restrict__ k_conv_state_slots,
+    float* __restrict__ v_conv_state_slots,
+    float* __restrict__ k_conv_pre_slots,
+    float* __restrict__ v_conv_pre_slots,
+    float* __restrict__ k_conv_hist,
+    float* __restrict__ v_conv_hist,
+    int8_t* __restrict__ k_cache_i8,
+    int8_t* __restrict__ v_cache_i8,
+    __nv_bfloat16* __restrict__ k_scale,
+    __nv_bfloat16* __restrict__ v_scale,
+    __nv_bfloat16* __restrict__ k_blk_min,
+    __nv_bfloat16* __restrict__ k_blk_max,
+    int total_M,
+    int num_groups,
+    const int32_t* __restrict__ d_group_slots,
+    const int32_t* __restrict__ d_group_offs,
+    const int32_t* __restrict__ d_group_lens,
+    const int32_t* __restrict__ d_batch_pos,
+    int slot_kv_cap,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps)
+{
+    __shared__ float smem[4];
+    const int h    = blockIdx.x;
+    const int is_v = blockIdx.y;
+    const int g    = blockIdx.z;
+    if (g >= num_groups) return;
+    const int d    = threadIdx.x;
+    const int grp  = d >> 5;
+    const int lane = d & 31;
+    const int channels = num_kv_heads * 128;
+    const int out_rows = num_kv_heads * 4;
+    const int c    = h * 128 + d;
+    const int slot_id = d_group_slots[g];
+    const int off     = d_group_offs[g];
+    const int len     = d_group_lens[g];
+
+    const __nv_bfloat16* x_in = is_v ? v_raw : k_raw;
+    const float* sw = is_v ? v_sconv_static : k_sconv_static;
+    float* state = (is_v ? v_conv_state_slots : k_conv_state_slots) + (size_t)slot_id * channels * 3;
+    float* pre   = (is_v ? v_conv_pre_slots : k_conv_pre_slots) + (size_t)slot_id * channels * 3;
+    float* hist  = is_v ? v_conv_hist : k_conv_hist;
+    int8_t* cache_i8     = is_v ? v_cache_i8 : k_cache_i8;
+    __nv_bfloat16* scale = is_v ? v_scale : k_scale;
+
+    const float sw0 = sw[0 * channels + c];
+    const float sw1 = sw[1 * channels + c];
+    const float sw2 = sw[2 * channels + c];
+    const float sw3 = sw[3 * channels + c];
+    float s0 = state[c * 3 + 0];
+    float s1 = state[c * 3 + 1];
+    float s2 = state[c * 3 + 2];
+    pre[c * 3 + 0] = s0;
+    pre[c * 3 + 1] = s1;
+    pre[c * 3 + 2] = s2;
+
+    constexpr float INV_3 = 1.0f / 3.0f;
+    for (int k = 0; k < len; ++k) {
+        const int m = off + k;
+        const int pos = d_batch_pos[m];
+        const int phys_pos = slot_id * slot_kv_cap + pos;
+        const __nv_bfloat16* dw = dyn_w_kv + (size_t)(is_v * total_M + m) * out_rows + h * 4;
+        const float cur = bf16_to_f32(x_in[(size_t)m * channels + c]);
+        hist[(size_t)m * channels + c] = cur;
+        const float conv = (sw0 + bf16_to_f32(dw[0])) * cur +
+                           (sw1 + bf16_to_f32(dw[1])) * s2  +
+                           (sw2 + bf16_to_f32(dw[2])) * s1  +
+                           (sw3 + bf16_to_f32(dw[3])) * s0;
+        s0 = s1; s1 = s2; s2 = cur;
+
+        const float val = bf16_to_f32(f32_to_bf16((conv + cur) * INV_3));
+        const float sum_sq = block_sum<128>(val * val, smem);
+        float out_f;
+        if (!is_v) {
+            float clip = qk_clip_threshold / (sqrtf(sum_sq) + 1e-6f);
+            if (clip > 1.0f) clip = 1.0f;
+            out_f = bf16_to_f32(f32_to_bf16(val * clip));
+        } else {
+            const float inv_rms = rsqrtf(sum_sq / 128.0f + rms_eps);
+            out_f = bf16_to_f32(f32_to_bf16(val * inv_rms));
+        }
+        const float amax = warp_max(fabsf(out_f));
+        const float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+        const float inv  = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+        const int qv     = static_cast<int>(rintf(fminf(fmaxf(out_f * inv, -127.0f), 127.0f)));
+        if (phys_pos < cache_slots) {
+            const size_t dst_head = (size_t)phys_pos * num_kv_heads + h;
+            cache_i8[dst_head * 128 + d] = static_cast<int8_t>(qv);
+            if (lane == 0) scale[dst_head * 4 + grp] = f32_to_bf16(sc);
+            if (!is_v && k_blk_min != nullptr && k_blk_max != nullptr) {
+                const int blk = phys_pos / INK2_SPARSE_BLK;
+                const size_t out_off = ((size_t)blk * num_kv_heads + h) * 128 + d;
+                const float dq = float(qv) * bf16_to_f32(f32_to_bf16(sc));
+                if ((pos % INK2_SPARSE_BLK) == 0) {
+                    k_blk_min[out_off] = f32_to_bf16(dq);
+                    k_blk_max[out_off] = f32_to_bf16(dq);
+                } else {
+                    const float cur_mn = bf16_to_f32(k_blk_min[out_off]);
+                    const float cur_mx = bf16_to_f32(k_blk_max[out_off]);
+                    if (dq < cur_mn) k_blk_min[out_off] = f32_to_bf16(dq);
+                    if (dq > cur_mx) k_blk_max[out_off] = f32_to_bf16(dq);
+                }
+            }
+        }
+    }
+    state[c * 3 + 0] = s0;
+    state[c * 3 + 1] = s1;
+    state[c * 3 + 2] = s2;
+}
+
+__global__ void __launch_bounds__(256) sconv_static_batch_verify_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ weight,
+    float* __restrict__ state_slots,
+    float* __restrict__ pre_slots,
+    float* __restrict__ hist,
+    __nv_bfloat16* __restrict__ out,
+    int num_groups,
+    const int32_t* __restrict__ d_group_slots,
+    const int32_t* __restrict__ d_group_offs,
+    const int32_t* __restrict__ d_group_lens,
+    int channels)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int g = blockIdx.y;
+    if (c >= channels || g >= num_groups) return;
+    const int slot_id = d_group_slots[g];
+    const int off     = d_group_offs[g];
+    const int len     = d_group_lens[g];
+    float* st  = state_slots + ((size_t)slot_id * channels + c) * 3;
+    float* pre = pre_slots   + ((size_t)slot_id * channels + c) * 3;
+    const float w0 = weight[c * 4 + 0];
+    const float w1 = weight[c * 4 + 1];
+    const float w2 = weight[c * 4 + 2];
+    const float w3 = weight[c * 4 + 3];
+    float s0 = st[0], s1 = st[1], s2 = st[2];
+    pre[0] = s0; pre[1] = s1; pre[2] = s2;
+    constexpr float INV_SQRT5 = 0.44721359549995793928f;
+    for (int k = 0; k < len; ++k) {
+        const int m = off + k;
+        const float cur = bf16_to_f32(x[(size_t)m * channels + c]);
+        hist[(size_t)m * channels + c] = cur;
+        const float conv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
+        out[(size_t)m * channels + c] = f32_to_bf16((conv + cur) * INV_SQRT5);
+        s0 = s1; s1 = s2; s2 = cur;
+    }
+    st[0] = s0; st[1] = s1; st[2] = s2;
+}
+
+__global__ void __launch_bounds__(256) sconv_static_add_batch_verify_f32_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ weight,
+    float* __restrict__ state_slots,
+    float* __restrict__ pre_slots,
+    float* __restrict__ hist,
+    const float* __restrict__ residual_f32,
+    float* __restrict__ out_f32,
+    int num_groups,
+    const int32_t* __restrict__ d_group_slots,
+    const int32_t* __restrict__ d_group_offs,
+    const int32_t* __restrict__ d_group_lens,
+    int channels)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int g = blockIdx.y;
+    if (c >= channels || g >= num_groups) return;
+    const int slot_id = d_group_slots[g];
+    const int off     = d_group_offs[g];
+    const int len     = d_group_lens[g];
+    float* st  = state_slots + ((size_t)slot_id * channels + c) * 3;
+    float* pre = pre_slots   + ((size_t)slot_id * channels + c) * 3;
+    const float w0 = weight[c * 4 + 0];
+    const float w1 = weight[c * 4 + 1];
+    const float w2 = weight[c * 4 + 2];
+    const float w3 = weight[c * 4 + 3];
+    float s0 = st[0], s1 = st[1], s2 = st[2];
+    pre[0] = s0; pre[1] = s1; pre[2] = s2;
+    constexpr float INV_SQRT5 = 0.44721359549995793928f;
+    for (int k = 0; k < len; ++k) {
+        const int m = off + k;
+        const size_t moff = (size_t)m * channels + c;
+        const float cur = bf16_to_f32(x[moff]);
+        hist[moff] = cur;
+        const float conv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
+        const float y = bf16_to_f32(f32_to_bf16((conv + cur) * INV_SQRT5));
+        out_f32[moff] = residual_f32[moff] + y;
+        s0 = s1; s1 = s2; s2 = cur;
+    }
+    st[0] = s0; st[1] = s1; st[2] = s2;
+}
+
+__global__ void __launch_bounds__(256) sconv_commit_state_multi_slot_kernel(
+    const SconvCommitEntry* __restrict__ entries,
+    int num_entries,
+    const int32_t* __restrict__ d_group_slots,
+    const int32_t* __restrict__ d_group_offs,
+    const int32_t* __restrict__ d_group_accepted,
+    int num_groups)
+{
+    const int e_idx = blockIdx.y;
+    const int g     = blockIdx.z;
+    if (e_idx >= num_entries || g >= num_groups) return;
+    const SconvCommitEntry e = entries[e_idx];
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= e.channels) return;
+    const int slot_id = d_group_slots[g];
+    const int row_off = d_group_offs[g];
+    const int num_acc = d_group_accepted[g];
+    float* dst       = e.state_out + ((size_t)slot_id * e.channels + c) * 3;
+    const float* pre = e.pre_state + ((size_t)slot_id * e.channels + c) * 3;
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int idx = num_acc + k;
+        dst[k] = (idx < 3) ? pre[idx]
+                           : e.hist[static_cast<size_t>(row_off + idx - 3) * e.channels + c];
+    }
+}
+
+} // namespace
+
+void launch_sconv_kv_write_batch_verify_bf16(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const float* k_sconv_w,
+    const float* v_sconv_w,
+    float* k_conv_state_slots,
+    float* v_conv_state_slots,
+    float* k_conv_pre_slots,
+    float* v_conv_pre_slots,
+    float* k_conv_hist,
+    float* v_conv_hist,
+    __nv_bfloat16* k_cache_slots,
+    __nv_bfloat16* v_cache_slots,
+    int num_groups,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_lens,
+    const int32_t* d_batch_pos,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream)
+{
+    if (num_groups <= 0 || num_kv_heads <= 0) return;
+    sconv_kv_write_batch_verify_bf16_kernel<<<dim3(num_kv_heads, 2, num_groups), 128, 0, stream>>>(
+        k_in, v_in, k_sconv_w, v_sconv_w,
+        k_conv_state_slots, v_conv_state_slots,
+        k_conv_pre_slots, v_conv_pre_slots,
+        k_conv_hist, v_conv_hist,
+        k_cache_slots, v_cache_slots,
+        num_groups, d_group_slots, d_group_offs, d_group_lens, d_batch_pos,
+        num_kv_heads, cache_slots, qk_clip_threshold, rms_eps);
+}
+
+void launch_sconv_dynamic_kv_batch_verify_bf16(
+    const __nv_bfloat16* k_in_norm,
+    const __nv_bfloat16* v_in_norm,
+    const __nv_bfloat16* k_proj_w,
+    const __nv_bfloat16* v_proj_w,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const float* k_sconv_static,
+    const float* v_sconv_static,
+    float* k_conv_state_slots,
+    float* v_conv_state_slots,
+    float* k_conv_pre_slots,
+    float* v_conv_pre_slots,
+    float* k_conv_hist,
+    float* v_conv_hist,
+    __nv_bfloat16* dyn_w_scratch,
+    __nv_bfloat16* k_out_bf16,
+    __nv_bfloat16* v_out_bf16,
+    int total_M,
+    int num_groups,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_lens,
+    int hidden_size,
+    int num_kv_heads,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream)
+{
+    if (total_M <= 0 || num_groups <= 0 || num_kv_heads <= 0 || hidden_size <= 0) return;
+    const int out_rows = num_kv_heads * 4;
+    sconv_dyn_proj_kv_small_m_kernel<<<dim3(out_rows, 2), 128, 0, stream>>>(
+        k_in_norm, v_in_norm, k_proj_w, v_proj_w, dyn_w_scratch, total_M, hidden_size, out_rows);
+    sconv_dynamic_kv_batch_verify_bf16_kernel<<<dim3(num_kv_heads, 2, num_groups), 128, 0, stream>>>(
+        k_raw, v_raw, k_sconv_static, v_sconv_static, dyn_w_scratch,
+        k_conv_state_slots, v_conv_state_slots,
+        k_conv_pre_slots, v_conv_pre_slots,
+        k_conv_hist, v_conv_hist,
+        k_out_bf16, v_out_bf16,
+        total_M, num_groups, d_group_slots, d_group_offs, d_group_lens,
+        num_kv_heads, qk_clip_threshold, rms_eps);
+}
+
+void launch_sconv_dynamic_kv_write_int8_batch_verify_bf16(
+    const __nv_bfloat16* k_in_norm,
+    const __nv_bfloat16* v_in_norm,
+    const __nv_bfloat16* k_proj_w,
+    const __nv_bfloat16* v_proj_w,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const float* k_sconv_static,
+    const float* v_sconv_static,
+    float* k_conv_state_slots,
+    float* v_conv_state_slots,
+    float* k_conv_pre_slots,
+    float* v_conv_pre_slots,
+    float* k_conv_hist,
+    float* v_conv_hist,
+    __nv_bfloat16* dyn_w_scratch,
+    int8_t* k_cache_i8,
+    int8_t* v_cache_i8,
+    __nv_bfloat16* k_scale,
+    __nv_bfloat16* v_scale,
+    __nv_bfloat16* k_blk_min,
+    __nv_bfloat16* k_blk_max,
+    int total_M,
+    int num_groups,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_lens,
+    const int32_t* d_batch_pos,
+    int slot_kv_cap,
+    int hidden_size,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream)
+{
+    if (total_M <= 0 || num_groups <= 0 || num_kv_heads <= 0 || hidden_size <= 0) return;
+    const int out_rows = num_kv_heads * 4;
+    sconv_dyn_proj_kv_small_m_kernel<<<dim3(out_rows, 2), 128, 0, stream>>>(
+        k_in_norm, v_in_norm, k_proj_w, v_proj_w, dyn_w_scratch, total_M, hidden_size, out_rows);
+    sconv_dynamic_kv_write_int8_batch_verify_kernel<<<dim3(num_kv_heads, 2, num_groups), 128, 0, stream>>>(
+        k_raw, v_raw, k_sconv_static, v_sconv_static, dyn_w_scratch,
+        k_conv_state_slots, v_conv_state_slots,
+        k_conv_pre_slots, v_conv_pre_slots,
+        k_conv_hist, v_conv_hist,
+        k_cache_i8, v_cache_i8, k_scale, v_scale, k_blk_min, k_blk_max,
+        total_M, num_groups, d_group_slots, d_group_offs, d_group_lens, d_batch_pos,
+        slot_kv_cap, num_kv_heads, cache_slots, qk_clip_threshold, rms_eps);
+}
+
+void launch_sconv_static_batch_verify_bf16(
+    const __nv_bfloat16* x,
+    const float* weight,
+    float* state_slots,
+    float* pre_slots,
+    float* hist,
+    __nv_bfloat16* out,
+    int num_groups,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_lens,
+    int channels,
+    cudaStream_t stream)
+{
+    if (num_groups <= 0 || channels <= 0) return;
+    sconv_static_batch_verify_bf16_kernel<<<dim3((channels + 255) / 256, num_groups), 256, 0, stream>>>(
+        x, weight, state_slots, pre_slots, hist, out,
+        num_groups, d_group_slots, d_group_offs, d_group_lens, channels);
+}
+
+void launch_sconv_static_add_batch_verify_f32(
+    const __nv_bfloat16* x,
+    const float* weight,
+    float* state_slots,
+    float* pre_slots,
+    float* hist,
+    const float* residual_f32,
+    float* out_f32,
+    int num_groups,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_lens,
+    int channels,
+    cudaStream_t stream)
+{
+    if (num_groups <= 0 || channels <= 0) return;
+    sconv_static_add_batch_verify_f32_kernel<<<dim3((channels + 255) / 256, num_groups), 256, 0, stream>>>(
+        x, weight, state_slots, pre_slots, hist, residual_f32, out_f32,
+        num_groups, d_group_slots, d_group_offs, d_group_lens, channels);
+}
+
+void launch_sconv_commit_state_multi_slot(
+    const SconvCommitEntry* d_entries,
+    int num_entries,
+    int max_channels,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_accepted,
+    int num_groups,
+    cudaStream_t stream)
+{
+    if (d_entries == nullptr || num_entries <= 0 || max_channels <= 0 || num_groups <= 0) return;
+    dim3 grid((max_channels + 255) / 256, num_entries, num_groups);
+    sconv_commit_state_multi_slot_kernel<<<grid, 256, 0, stream>>>(
+        d_entries, num_entries, d_group_slots, d_group_offs, d_group_accepted, num_groups);
+}
+
 } // namespace inkling2
 } // namespace hf

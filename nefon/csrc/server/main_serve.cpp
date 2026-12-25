@@ -769,6 +769,9 @@ int main(int argc, char** argv) {
                         engine.set_tap_callback([&dspark](float* const taps[4], int p0, int M) {
                             dspark.ingest_taps(taps, p0, M);
                         });
+                        engine.set_slot_tap_callback([&dspark](int slot, float* const taps[4], int p0, int M) {
+                            dspark.ingest_taps_slot(slot, taps, p0, M);
+                        });
                         dspark_ptr = &dspark;
                     }
                 }

@@ -1219,5 +1219,135 @@ void launch_sconv_static_add_batch_f32(
     int channels,
     cudaStream_t stream);
 
+// Multi-slot batched speculative verify ShortConv + KV write + rollback kernels
+// (num_groups active slots, group g owns contiguous rows [group_offs[g] .. +group_lens[g]-1]).
+void launch_sconv_kv_write_batch_verify_bf16(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const float* k_sconv_w,
+    const float* v_sconv_w,
+    float* k_conv_state_slots,       // [max_slots, H_kv * 128, 3]
+    float* v_conv_state_slots,       // [max_slots, H_kv * 128, 3]
+    float* k_conv_pre_slots,         // [max_slots, H_kv * 128, 3]
+    float* v_conv_pre_slots,         // [max_slots, H_kv * 128, 3]
+    float* k_conv_hist,              // [total_M, H_kv * 128]
+    float* v_conv_hist,              // [total_M, H_kv * 128]
+    __nv_bfloat16* k_cache_slots,    // [max_slots, cache_slots, H_kv, 128]
+    __nv_bfloat16* v_cache_slots,    // [max_slots, cache_slots, H_kv, 128]
+    int num_groups,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_lens,
+    const int32_t* d_batch_pos,      // [total_M]
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
+void launch_sconv_dynamic_kv_batch_verify_bf16(
+    const __nv_bfloat16* k_in_norm,
+    const __nv_bfloat16* v_in_norm,
+    const __nv_bfloat16* k_proj_w,
+    const __nv_bfloat16* v_proj_w,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const float* k_sconv_static,
+    const float* v_sconv_static,
+    float* k_conv_state_slots,
+    float* v_conv_state_slots,
+    float* k_conv_pre_slots,
+    float* v_conv_pre_slots,
+    float* k_conv_hist,
+    float* v_conv_hist,
+    __nv_bfloat16* dyn_w_scratch,
+    __nv_bfloat16* k_out_bf16,       // [total_M, H_kv * 128]
+    __nv_bfloat16* v_out_bf16,       // [total_M, H_kv * 128]
+    int total_M,
+    int num_groups,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_lens,
+    int hidden_size,
+    int num_kv_heads,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
+void launch_sconv_dynamic_kv_write_int8_batch_verify_bf16(
+    const __nv_bfloat16* k_in_norm,
+    const __nv_bfloat16* v_in_norm,
+    const __nv_bfloat16* k_proj_w,
+    const __nv_bfloat16* v_proj_w,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const float* k_sconv_static,
+    const float* v_sconv_static,
+    float* k_conv_state_slots,
+    float* v_conv_state_slots,
+    float* k_conv_pre_slots,
+    float* v_conv_pre_slots,
+    float* k_conv_hist,
+    float* v_conv_hist,
+    __nv_bfloat16* dyn_w_scratch,
+    int8_t* k_cache_i8,
+    int8_t* v_cache_i8,
+    __nv_bfloat16* k_scale,
+    __nv_bfloat16* v_scale,
+    __nv_bfloat16* k_blk_min,
+    __nv_bfloat16* k_blk_max,
+    int total_M,
+    int num_groups,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_lens,
+    const int32_t* d_batch_pos,
+    int slot_kv_cap,
+    int hidden_size,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
+void launch_sconv_static_batch_verify_bf16(
+    const __nv_bfloat16* x,          // [total_M, C]
+    const float* weight,             // [C, 4]
+    float* state_slots,              // [max_slots, C, 3]
+    float* pre_slots,                // [max_slots, C, 3]
+    float* hist,                     // [total_M, C]
+    __nv_bfloat16* out,              // [total_M, C]
+    int num_groups,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_lens,
+    int channels,
+    cudaStream_t stream);
+
+void launch_sconv_static_add_batch_verify_f32(
+    const __nv_bfloat16* x,          // [total_M, C]
+    const float* weight,             // [C, 4]
+    float* state_slots,              // [max_slots, C, 3]
+    float* pre_slots,                // [max_slots, C, 3]
+    float* hist,                     // [total_M, C]
+    const float* residual_f32,       // [total_M, C]
+    float* out_f32,                  // [total_M, C]
+    int num_groups,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_lens,
+    int channels,
+    cudaStream_t stream);
+
+void launch_sconv_commit_state_multi_slot(
+    const SconvCommitEntry* d_entries,
+    int num_entries,
+    int max_channels,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_accepted,
+    int num_groups,
+    cudaStream_t stream);
+
 } // namespace inkling2
 } // namespace hf
