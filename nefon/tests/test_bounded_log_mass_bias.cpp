@@ -43,11 +43,13 @@ int main() {
     unsetenv("NEFON_MUSE_LOG_MASS_BIAS");
     unsetenv("NEFON_QSA_LOG_MASS_BIAS");
 
-    const float ink_on = hf::inkling2_log_mass_bias(4.0f);
-    check(ink_on > 0.5f && ink_on < std::log(4.0f), "Inkling-2 bounded bias is positive and tighter than raw ln(4)");
+    const float ink_c4  = hf::inkling2_log_mass_bias(4.0f);
+    const float ink_c32 = hf::inkling2_log_mass_bias(32.0f);
+    check(std::fabs(ink_c4 - std::log(4.0f)) < 1e-5f && ink_c32 == 1.50f,
+          "Inkling-2 preserves exact ln(4) at C=4 and caps C=32 at 1.50f");
     setenv("NEFON_INK2_LOG_MASS_BIAS", "0", 1);
-    check(std::fabs(hf::inkling2_log_mass_bias(4.0f) - std::log(4.0f)) < 1e-5f,
-          "NEFON_INK2_LOG_MASS_BIAS=0 reverts to raw ln(4)");
+    check(std::fabs(hf::inkling2_log_mass_bias(32.0f) - std::log(32.0f)) < 1e-5f,
+          "NEFON_INK2_LOG_MASS_BIAS=0 reverts to unbounded ln(mass)");
 
     const float mg_on = hf::muse_glimmer_log_mass_bias(32.0f);
     check(mg_on > 0.5f && mg_on <= 1.25f, "Muse-Glimmer C=32 bias is positive and capped <= 1.25f");

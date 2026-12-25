@@ -26,14 +26,16 @@ inline float env_float_or(const char* name, float def_val) {
     return s ? static_cast<float>(std::atof(s)) : def_val;
 }
 
-// Inkling-2: bounded log-mass bias for C=4 compressed global KV slots.
+// Inkling-2: bounded log-mass bias for C=4 (or higher) compressed global KV slots.
+// At C=4, ln(4)=1.3863 is already below the 1.50 cap so alpha=1.0 preserves exact
+// 4-token softmax mass while capping larger compression ratios (C>=8) at 1.50.
 // Runtime opt-out: NEFON_INK2_LOG_MASS_BIAS=0 (reverts to raw logf(mass)).
 inline float inkling2_log_mass_bias(float mass) {
     if (mass <= 1.0f) return 0.0f;
     if (!env_flag_enabled_default_on("NEFON_INK2_LOG_MASS_BIAS")) {
         return std::log(mass);
     }
-    const float alpha = env_float_or("NEFON_INK2_LOG_MASS_ALPHA", 0.75f);
+    const float alpha = env_float_or("NEFON_INK2_LOG_MASS_ALPHA", 1.0f);
     const float cap   = env_float_or("NEFON_INK2_LOG_MASS_MAX",   1.50f);
     return compute_bounded_log_mass_bias(mass, alpha, cap);
 }
