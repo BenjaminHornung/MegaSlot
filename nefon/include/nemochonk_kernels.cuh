@@ -1027,6 +1027,98 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     const int32_t* d_slot_phys_base = nullptr,
     int kv_row_cap = 0);
 
+// ============================================================================
+// Wave-29 Workstream B: NEFON_DSA_STRIDE_KV (0|2|3) + StrideMTP-ZeroPCIe
+// Graph-capturable, zero-sync device kernels for contiguous GPU [W | R] reuse.
+// Strictly additive: 100% of existing signatures and ABIs are preserved.
+// ============================================================================
+
+inline constexpr int kDsaStrideK4V2RowBytes = 240;
+inline constexpr int kDsaStrideDefaultAnchorCap = 2048;
+inline constexpr int kDsaStrideDefaultMaxRecent = 16;
+
+// (a) Gathers up to `topk_cap` (<= 2048) selected 240 B K4V2/EDEN-K4V2 rows from
+// host-pinned or GPU KV cache (`kv_cache_bytes`) into contiguous GPU working-set `W`
+// (`d_workset_kv`, 480 KiB/layer @ topk_cap=2048) via vectorized 15 x uint4 loads/stores
+// (2 rows/warp = 30/32 active lanes, 0 flat_loads on 16-byte aligned pointers).
+// When `d_need_refresh != nullptr && *d_need_refresh == 0`, returns immediately (0 PCIe reads)
+// and leaves `d_workset_kv` and `*d_anchor_count_out` untouched.
+// When `d_topk_idx == nullptr`, gathers dense rows [0, min(seq_len, topk_cap)).
+void launch_dsa_stride_gather_k4v2(
+    const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    uint8_t* d_workset_kv,
+    int topk_cap,
+    int past_len,
+    cudaStream_t stream,
+    const int32_t* d_past_len = nullptr,
+    const int32_t* d_need_refresh = nullptr,
+    const int32_t* d_early_stop = nullptr,
+    const int32_t* d_prefix_lens = nullptr,
+    const int32_t* d_slot_phys_base = nullptr,
+    int kv_row_cap = 0,
+    int32_t* d_anchor_count_out = nullptr);
+
+// (b) 1-CTA (1 Wave32, 0 B LDS, 0 CTA barriers, < 3 us, zero host sync) graph-capturable
+// cosine-drift & stride-schedule gate:
+//   need_refresh = (stride <= 1) || (anchor_pos < 0) || (cur_past_len < anchor_pos)
+//               || (cur_past_len - anchor_pos >= stride)
+//               || !isfinite(cos(qbar_t, q_anchor)) || (cos(qbar_t, q_anchor) < cos_tau)
+// When `idx_heads > 1`, averages `q_t[idx_heads, dim]` in registers into `qbar[dim]`.
+// When `update_anchor_on_refresh && need_refresh`, writes `qbar -> q_anchor` and
+// `*d_anchor_pos = cur_past_len` in the same launch.
+void launch_dsa_stride_cosine_gate(
+    const float* q_t,
+    float* q_anchor,
+    int dim,
+    const int32_t* d_past_len,
+    int past_len,
+    int32_t* d_anchor_pos,
+    int stride,
+    float cos_tau,
+    int32_t* d_need_refresh,
+    cudaStream_t stream,
+    bool update_anchor_on_refresh = true,
+    const int32_t* d_early_stop = nullptr,
+    int idx_heads = 1,
+    float* d_cos_out = nullptr);
+
+// (c) Graph-capturable, zero-PCIe sparse MQA over contiguous GPU `[W | R]` for K4V2 (D=256,
+// both EDEN-unbiased and uniform, plus general-D fallback):
+//   - `W` (`d_workset_kv`): `n_anchor` gathered anchor rows (capped at `anchor_cap`).
+//     `n_anchor = *d_anchor_count` if non-null, else `min(seq_len, anchor_cap)`.
+//   - `R` (`d_recent_kv`): newly appended rows since anchor (capped at `max_recent`).
+//     If `d_recent_kv == nullptr && max_recent > 0`, defaults to `d_workset_kv + anchor_cap * 240`
+//     (single contiguous `[W | R]` allocation). Pass `max_recent = 0` when `d_workset_kv` holds `W` only.
+//   - `n_recent = *d_recent_count` if non-null, else `seq_len - (*d_anchor_pos + 1)` if
+//     `d_anchor_pos != nullptr && *d_anchor_pos >= 0`, else 0; clamped to `[0, max_recent]`.
+//   - Optional `d_anchor_topk_idx`: masks out anchor slots with id < 0 or >= seq_len.
+void launch_dsa_sparse_mqa_k4v2_stride_reuse(
+    const float* q_in,
+    const uint8_t* d_workset_kv,
+    const uint8_t* d_recent_kv,
+    const int32_t* d_anchor_count,
+    const int32_t* d_anchor_pos,
+    float* out_f32,
+    const int32_t* d_past_len,
+    int past_len,
+    int mqa_splits,
+    int M,
+    int n_heads,
+    int D,
+    int anchor_cap,
+    int max_recent,
+    float scale,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr,
+    const float* d_head_alpha = nullptr,
+    bool eden_unbiased = false,
+    uint32_t layer_idx = 0,
+    const int32_t* d_row_lens = nullptr,
+    const int32_t* d_recent_count = nullptr,
+    const int32_t* d_anchor_topk_idx = nullptr);
+
 // Ultra-Long Prefill Host-KV Staging (Zero-Extra-VRAM):
 // When total_pos * row_bytes > staging_bytes and all queries are sparse (past_len >= topk_cap),
 // gathers only the unique selected top-K KV rows into `staging_buf` in strictly ascending order

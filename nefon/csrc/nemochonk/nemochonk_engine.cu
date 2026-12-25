@@ -89,6 +89,12 @@ void launch_exl3_linear_prefill_budget(
     cudaStream_t stream,
     bool input_prerotated,
     int y_row_stride);
+
+// WS-A-3 (Wave-29), csrc/exl3_sm86/gemm_trellis_prefill.cu: request descending tile-M
+// scheduling for the NEXT multi-output prefill super-GEMM issued on this thread.
+// Declared here rather than in include/kernel_contract.cuh because that header is owned
+// by a parallel Wave-29 builder. See Exl3ReverseMScope below for the only use.
+void nefon_exl3_prefill_multi_request_reverse_m(bool on) noexcept;
 } // namespace hf
 
 namespace hf {
@@ -2888,6 +2894,11 @@ void NemoChonkEngine::destroy_m1_dsa_graphs() {
             (void)cudaGraphExecDestroy(m1_graph_b_[b]);
             m1_graph_b_[b] = nullptr;
         }
+        // WS-D-2: the fused A+B+C graph embeds the DSA mixer, so it follows Graph B exactly.
+        if (!blocks_[b].spec.is_gdp && b < ws_d_m1_graph_abc_.size() && ws_d_m1_graph_abc_[b]) {
+            (void)cudaGraphExecDestroy(ws_d_m1_graph_abc_[b]);
+            ws_d_m1_graph_abc_[b] = nullptr;
+        }
     }
     m1_dsa_graph_regime_ = -1;
     m1_dsa_graph_dyn_pos_topk_ = false;
@@ -2902,6 +2913,10 @@ void NemoChonkEngine::destroy_m1_graphs() {
         if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; }
     }
     for (auto& g : m1_graph_c_) {
+        if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; }
+    }
+    // WS-D-2: fused A+B+C graphs are invalidated by anything that invalidates A, B or C.
+    for (auto& g : ws_d_m1_graph_abc_) {
         if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; }
     }
     if (m1_head_logits_graph_) {
@@ -2983,13 +2998,26 @@ void NemoChonkEngine::prof_print_summary() const {
     for (int i = 0; i < kNumProfPhases; ++i) total_ms += prof_ms_[i];
     const double tok_s = (total_ms > 0.0) ? (1000.0 * double(prof_tokens_) / total_ms) : 0.0;
     const bool full_vram = (cfg_.num_moe_layers == 0 || moe_pool_.is_trunk_gpu_direct());
+    // WS-A-1: dsa= remains the FULL DSA bucket (residual + the four sub-buckets) so the figure
+    // stays comparable with pre-Wave-29 logs; the parenthesised breakdown is the new detail.
+    const double dsa_total_ms =
+        prof_ms_[kProfDsa] + prof_ms_[kProfDsaKvStage] + prof_ms_[kProfDsaProj] +
+        prof_ms_[kProfDsaIdx] + prof_ms_[kProfDsaMqa];
+    const double per_1k = (prof_tokens_ > 0) ? (1000.0 / double(prof_tokens_)) : 0.0;
     std::fprintf(stderr,
         "[nemochonk][prefill-prof] tokens=%d chunks=%d total=%.1fms (%.1f tok/s) full_vram_exl3=%d | "
-        "dense=%.1fms moe=%.1fms gdp=%.1fms dsa=%.1fms norms=%.1fms lm_head=%.1fms other=%.1fms\n",
+        "dense=%.1fms moe=%.1fms gdp=%.1fms dsa=%.1fms norms=%.1fms lm_head=%.1fms other=%.1fms\n"
+        "[nemochonk][prefill-prof]   dsa breakdown: proj=%.1fms idx=%.1fms kv_stage=%.1fms mqa=%.1fms rest=%.1fms"
+        " | per-1K: proj=%.2fms idx=%.2fms kv_stage=%.2fms mqa=%.2fms dsa_total=%.2fms\n",
         prof_tokens_, prof_chunks_, total_ms, tok_s, full_vram ? 1 : 0,
         prof_ms_[kProfDense], prof_ms_[kProfMoe], prof_ms_[kProfGdp],
-        prof_ms_[kProfDsa], prof_ms_[kProfNorms], prof_ms_[kProfLmHead],
-        prof_ms_[kProfOther]);
+        dsa_total_ms, prof_ms_[kProfNorms], prof_ms_[kProfLmHead],
+        prof_ms_[kProfOther],
+        prof_ms_[kProfDsaProj], prof_ms_[kProfDsaIdx], prof_ms_[kProfDsaKvStage],
+        prof_ms_[kProfDsaMqa], prof_ms_[kProfDsa],
+        prof_ms_[kProfDsaProj] * per_1k, prof_ms_[kProfDsaIdx] * per_1k,
+        prof_ms_[kProfDsaKvStage] * per_1k, prof_ms_[kProfDsaMqa] * per_1k,
+        dsa_total_ms * per_1k);
     std::fflush(stderr);
 }
 
@@ -3052,6 +3080,7 @@ void NemoChonkEngine::release() {
     m1_graph_a_.clear();
     m1_graph_b_.clear();
     m1_graph_c_.clear();
+    ws_d_m1_graph_abc_.clear();  // WS-D-2 (destroy_m1_graphs() already destroyed the execs)
 
     moe_pool_.release();
     lm_head_screen_.release();
@@ -3070,6 +3099,9 @@ void NemoChonkEngine::release() {
     if (tok_emb_reg_ptr_)  { (void)cudaHostUnregister(tok_emb_reg_ptr_); tok_emb_reg_ptr_ = nullptr; tok_emb_reg_bytes_ = 0; }
     d_tok_emb_mapped_ = nullptr;
     if (h_mtp_emb_buf_)   { (void)cudaFreeHost(h_mtp_emb_buf_); h_mtp_emb_buf_ = nullptr; }
+    // WS-A-2: non-arena device staging for the fused MTP-KV populate.
+    if (ws_a_d_mtp_hprev_) { (void)cudaFree(ws_a_d_mtp_hprev_); ws_a_d_mtp_hprev_ = nullptr; }
+    ws_a_mtp_hprev_rows_ = 0;
     if (h_dsa_kv_cache_)    { (void)cudaFreeHost(h_dsa_kv_cache_); h_dsa_kv_cache_ = nullptr; }
     if (h_mtp_kv_cache_)    { (void)cudaFreeHost(h_mtp_kv_cache_); h_mtp_kv_cache_ = nullptr; }
     if (h_dsa_idx_k_cache_) { (void)cudaFreeHost(h_dsa_idx_k_cache_); h_dsa_idx_k_cache_ = nullptr; }
@@ -6756,6 +6788,26 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         HF_CUDA_CHECK(cudaHostAlloc(
             &h_mtp_emb_buf_, size_t(mtp_kv_batch_cap_) * size_t(H) * sizeof(float), cudaHostAllocDefault));
         std::memset(h_mtp_emb_buf_, 0, size_t(mtp_kv_batch_cap_) * size_t(H) * sizeof(float));
+
+        // WS-A-2: h_prev splice buffer for the fused prefill MTP-KV populate.
+        // cudaMalloc, NOT arena_.alloc_typed -> arena layout and .mslot v3 fingerprint unchanged.
+        ws_a_mtp_hprev_rows_ = size_t(mtp_kv_batch_cap_) + 1;
+        {
+            void* p = nullptr;
+            const size_t bytes = ws_a_mtp_hprev_rows_ * size_t(H) * sizeof(float);
+            if (cudaMalloc(&p, bytes) == cudaSuccess && p != nullptr) {
+                ws_a_d_mtp_hprev_ = static_cast<float*>(p);
+            } else {
+                // Non-fatal: the legacy two-call MTP-KV path stays fully functional.
+                ws_a_d_mtp_hprev_ = nullptr;
+                ws_a_mtp_hprev_rows_ = 0;
+                std::fprintf(stderr,
+                    "[nemochonk][ws-a-2] mtp_hprev alloc failed (%.2f MiB) — falling back to the "
+                    "legacy split MTP-KV populate (no correctness impact)\n",
+                    double(bytes) / (1024.0 * 1024.0));
+                std::fflush(stderr);
+            }
+        }
     }
 
     d_buf_zgate_     = arena_.alloc_typed<float>(size_t(MS) * size_t(gdp_vo_dim), "buf_zgate");
@@ -8562,6 +8614,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     m1_graph_a_.assign(size_t(cfg_.num_blocks), nullptr);
     m1_graph_b_.assign(size_t(cfg_.num_blocks), nullptr);
     m1_graph_c_.assign(size_t(cfg_.num_blocks), nullptr);
+    // WS-D-2: opt-in single fused A+B+C decode graph per MoE block (default OFF).
+    ws_d_decode_block_graph_fuse_ = resolve_bool_env("NEFON_DECODE_BLOCK_GRAPH_FUSE", false);
+    ws_d_m1_graph_abc_.assign(size_t(cfg_.num_blocks), nullptr);
     destroy_verify_graphs();
     destroy_mtp_graphs();
     for (int i = 0; i < 2; ++i) {
@@ -11712,6 +11767,10 @@ void NemoChonkEngine::set_gdp_decay_shift(float shift) {
         for (auto& g : m1_graph_b_) {
             if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; }
         }
+        // WS-D-2: the fused A+B+C graph embeds the GDP mixer too.
+        for (auto& g : ws_d_m1_graph_abc_) {
+            if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; }
+        }
         m1_gdp_graph_cder_dynamic_ = false;
         destroy_prefill_chunk_graphs();
         for (int i = 0; i < 2; ++i) {
@@ -12188,6 +12247,33 @@ void NemoChonkEngine::lookup_embeddings_to_device(const int64_t* tokens, int M, 
     }
 }
 
+namespace {
+// WS-A-3 (Wave-29): scoped descending tile-M request for the GDP_4out prefill super-GEMM.
+//
+// gdp_4out (exl3_prefill_gemm_hip_db_bm256_multi_kernel) walks tile_m ASCENDING, so it
+// retires with the HIGHEST M-tiles hot in L2/MALL. Its consumer
+// gdp_wy_prep_conv_gates_c16_kernel (nemochonk_gdp_wy_wmma.cu) starts reading at
+// slice_off = 0, i.e. the coldest, earliest-evicted tile — a producer/consumer L2
+// inversion worth up to ~2.0 GiB of MALL refill per 1K tokens. Reversing the tile order
+// is a pure scheduling permutation over disjoint output tiles with no cross-tile
+// accumulation in this kernel, hence BIT-EXACT.
+//
+// The RAII pair guarantees the request can never survive past this one call, so
+// DSA_4out / DSA_3out / MTP / shared-expert multi-GEMMs keep ascending order.
+// Opt out globally with NEFON_EXL3_MULTI_REVERSE_M=0.
+struct Exl3ReverseMScope {
+    explicit Exl3ReverseMScope(bool on) noexcept : on_(on) {
+        if (on_) hf::nefon_exl3_prefill_multi_request_reverse_m(true);
+    }
+    ~Exl3ReverseMScope() {
+        if (on_) hf::nefon_exl3_prefill_multi_request_reverse_m(false);
+    }
+    Exl3ReverseMScope(const Exl3ReverseMScope&) = delete;
+    Exl3ReverseMScope& operator=(const Exl3ReverseMScope&) = delete;
+    bool on_;
+};
+}  // namespace
+
 void NemoChonkEngine::run_mixer(
     const BlockWeights& bw, int M, int past_len, bool save_spec_hist,
     bool dsa_use_dpos, bool dsa_sparse_mode, bool dsa_use_hist11, int dsa_mqa_splits,
@@ -12241,6 +12327,11 @@ void NemoChonkEngine::run_mixer(
                     // Direct strided write into packed d_buf_qkv_[M, C] for BOTH M=2..8 AND prefill M>8!
                     // Eliminates 186+70 chunk split (2x 832 MB weight reads!), 32x pack_qkv_rows_f32, and 3x d_mixed_ reads!
                     const int strides[4] = {C, C, C, 0};
+                    // WS-A-3: descending tile-M only for this (GDP_4out) super-GEMM, and only when
+                    // the GDP-WY consumer actually follows with a multi-slice ascending read.
+                    // M <= 128 can only ever produce a single M-tile, where the permutation is a
+                    // literal no-op (num_m - 1 - 0 == 0) for both the BM=256 and BM=128 dispatches.
+                    const Exl3ReverseMScope rev_m(M > 128);
                     launch_exl3_matrix_linear_multi(ws, ys, 4, d_mixed_, M, d_scratch_bf16_, stream_, -1, strides);
                 }
                 gdp_zgate_done = true;
@@ -13537,6 +13628,10 @@ void NemoChonkEngine::run_mixer(
         }
     }
 
+    // WS-A-1 boundary 1/3: everything above since the kProfDense mark is DSA KV quant-store /
+    // dpos staging. Zero kernel change — prof_mark() only records a cudaEvent on stream_.
+    if (prof_chunk_active_) prof_mark(kProfDsaKvStage);
+
     const bool kv_cross_hit =
         kv_prefetch_active_ &&
         !dsa_use_dpos &&
@@ -13630,6 +13725,9 @@ void NemoChonkEngine::run_mixer(
         if (need_idx_query) {
             launch_dsa_idx_q_prepare(d_idx_q_, d_idx_w_, d_idx_q_, d_idx_w_scaled_, M, idx_h, idx_d, stream_, idx_int4_);
         }
+        // WS-A-1 boundary 2/3: indexer q_in layernorm + idx_wq_b / idx_wk / idx_weights_proj
+        // GEMMs + dsa_idx_q_prepare (the Q12/Q8 pack that Q-FOLD-EXACT would fold 4 -> 1).
+        if (prof_chunk_active_) prof_mark(kProfDsaProj);
         const EngineStreamIndexState si_state = stream_idx_state_;
         if (d_batch_pkt != nullptr) {
             if (idx_int4_) {
@@ -14058,6 +14156,11 @@ void NemoChonkEngine::run_mixer(
         }
     }
 
+    // WS-A-1 boundary 3/3: indexer-K quant store + k2/SID-skip/PB64 scan + exact top-k +
+    // dynamic-pos truncation. Everything AFTER this point until the existing kProfDsa* mark
+    // below is sparse MQA / union / host-KV staging / cross-layer prefetch.
+    if (prof_chunk_active_) prof_mark(kProfDsaIdx);
+
     const EngineBlock3State b3_st = block3_state_;
     const bool is_last_trunk_dsa = (qo == cfg_.num_dsa_layers - 1);
     const size_t staging_bytes_all = scratch_bf16_elems_ * sizeof(__nv_bfloat16);
@@ -14390,7 +14493,11 @@ void NemoChonkEngine::run_mixer(
             }
         }
     }
-    if (prof_chunk_active_) prof_mark(kProfDsa);
+    // WS-A-1: this was the single coarse kProfDsa mark for the main (VRAM/pinned) DSA path.
+    // The three boundaries above now carve it into kv_stage / proj / idx, leaving the sparse
+    // MQA + union + host-KV staging + prefetch tail here. The pageable W14-4 branch keeps the
+    // coarse kProfDsa mark and shows up as the `rest=` residual in prefill-prof.
+    if (prof_chunk_active_) prof_mark(kProfDsaMqa);
     launch_linear(bw.dsa_wo, d_dsa_attn_out_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
     apply_runtime_lora_if_targeted(bw.lora_slot_dsa_wo, d_dsa_attn_out_, d_sublayer_y_, M, cfg_.q_dim(), H);
     if (prof_chunk_active_) prof_mark(kProfDense);
@@ -15825,14 +15932,51 @@ void NemoChonkEngine::forward_prefill_superbatch(
                 d_final_read_logit_, d_final_norm_w_,
                 d_mixed_, cm, H, R_RES, cfg_.norm_eps, stream_);
             if (has_mtp() && d_mtp_kv_cache_ && d_mtp_idx_k_cache_) {
-                if (((off == 0 && past_len > 0 && mtp_kv_pos_ == past_len - 1) || off > 0) &&
-                    d_last_trunk_hidden_ != nullptr) {
-                    populate_mtp_kv_batch(&tokens[off], d_last_trunk_hidden_, 1, mtp_kv_pos_);
-                    mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1);
-                }
-                if (cm > 1) {
-                    populate_mtp_kv_batch(tokens + off + 1, d_mixed_, cm - 1, mtp_kv_pos_);
-                    mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + (cm - 1));
+                // Row 0 of this readout slice takes h_prev from the PREVIOUS chunk's trunk
+                // hidden; rows 1..cm-1 take it from d_mixed_[0..cm-2]. That shifted view is
+                // why the legacy code had to issue a separate count=1 call.
+                const bool row0_from_prev =
+                    ((off == 0 && past_len > 0 && mtp_kv_pos_ == past_len - 1) || off > 0) &&
+                    d_last_trunk_hidden_ != nullptr;
+                // WS-A-2 (Wave-29): splice both sources into ws_a_d_mtp_hprev_ so ONE
+                // populate_mtp_kv_batch(count=cm) replaces the degenerate count=1 call plus the
+                // count=cm-1 call. The count=1 call ran a full mtp_linear cuBLAS GEMM, 3 RMSNorms
+                // and 3 projections at M=1 (near-zero arithmetic intensity, full weight-dequant
+                // cost, ~11 launches) — ~44 wasted M=1 launches per 1K tokens at M_wide=1024/S=256.
+                //
+                // BIT-EXACT: identical tokens, identical h_prev rows in identical order, identical
+                // kv positions (min(max_seq_len_, p + cm) == min(ms, min(ms, p+1) + (cm-1)) for
+                // every p >= 0), and two D2D copies instead of ~11 kernel/GEMM launches.
+                const bool fuse_ok =
+                    row0_from_prev &&
+                    ws_a_d_mtp_hprev_ != nullptr &&
+                    size_t(cm) <= ws_a_mtp_hprev_rows_;
+                if (fuse_ok) {
+                    HF_CUDA_CHECK(cudaMemcpyAsync(
+                        ws_a_d_mtp_hprev_, d_last_trunk_hidden_,
+                        size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+                    if (cm > 1) {
+                        HF_CUDA_CHECK(cudaMemcpyAsync(
+                            ws_a_d_mtp_hprev_ + size_t(H), d_mixed_,
+                            size_t(cm - 1) * size_t(H) * sizeof(float),
+                            cudaMemcpyDeviceToDevice, stream_));
+                    }
+                    populate_mtp_kv_batch(tokens + off, ws_a_d_mtp_hprev_, cm, mtp_kv_pos_);
+                    mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + cm);
+                } else {
+                    // Legacy split path — preserved verbatim. Taken when row 0 must be SKIPPED
+                    // (off == 0 and this chunk does not continue a previous one), or when the
+                    // splice buffer is absent/too small. Getting this predicate wrong silently
+                    // corrupts the MTP KV cache (visible only as an acc/mean_k drop), so the
+                    // original two calls stay exactly as they were.
+                    if (row0_from_prev) {
+                        populate_mtp_kv_batch(&tokens[off], d_last_trunk_hidden_, 1, mtp_kv_pos_);
+                        mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + 1);
+                    }
+                    if (cm > 1) {
+                        populate_mtp_kv_batch(tokens + off + 1, d_mixed_, cm - 1, mtp_kv_pos_);
+                        mtp_kv_pos_ = std::min(max_seq_len_, mtp_kv_pos_ + (cm - 1));
+                    }
                 }
             }
             if (mtp_.loaded && d_last_trunk_hidden_) {
@@ -16701,6 +16845,8 @@ void NemoChonkEngine::forward_chunk(
             for (auto& g : m1_graph_a_) { if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; } }
             for (auto& g : m1_graph_b_) { if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; } }
             for (auto& g : m1_graph_c_) { if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; } }
+            // WS-D-2: fused A+B+C graphs bake in the same LoRA variant.
+            for (auto& g : ws_d_m1_graph_abc_) { if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; } }
         }
         m1_lora_graph_variant_ = cur_lora_var;
     }
@@ -16744,6 +16890,11 @@ void NemoChonkEngine::forward_chunk(
             if (blocks_[gb].spec.is_gdp && gb < m1_graph_b_.size() && m1_graph_b_[gb]) {
                 (void)cudaGraphExecDestroy(m1_graph_b_[gb]);
                 m1_graph_b_[gb] = nullptr;
+            }
+            // WS-D-2: the fused A+B+C graph embeds the GDP mixer, so it follows Graph B exactly.
+            if (blocks_[gb].spec.is_gdp && gb < ws_d_m1_graph_abc_.size() && ws_d_m1_graph_abc_[gb]) {
+                (void)cudaGraphExecDestroy(ws_d_m1_graph_abc_[gb]);
+                ws_d_m1_graph_abc_[gb] = nullptr;
             }
         }
         m1_gdp_graph_cder_dynamic_ = cder_dynamic_active;
@@ -16844,8 +16995,104 @@ void NemoChonkEngine::forward_chunk(
 
         const bool capture_mixer_in_b =
             (spec.is_gdp && !cder_dynamic_active) || (!spec.is_gdp && m1_dsa_graph);
+
+        // WS-D-2 (Wave-29): single definition of the M=1 Shortcut-MoE Graph B tail and the
+        // Graph C body. Previously the Graph B tail was written out twice (capture_mixer_in_b
+        // true/false); both legacy call sites and the opt-in fused A+B+C capture below now go
+        // through these lambdas, so the variants can never drift apart.
+        auto emit_m1_moe_attn_tail_shexp_hits = [&]() {
+            launch_wide_res_write_and_dual_read_rmsnorm(
+                d_streams_, d_sublayer_y_, nullptr,
+                bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
+                bw.ffn_conn.read_logit, bw.ffn_conn.norm_w, d_ffn_in_,
+                nullptr, nullptr, nullptr,
+                1, H, R_RES, cfg_.norm_eps, stream_);
+            const bool has_shexp_lora =
+                runtime_lora_slot_active(bw.lora_slot_shexp_w1) ||
+                runtime_lora_slot_active(bw.lora_slot_shexp_w2);
+            if (bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3 && !has_shexp_lora) {
+                launch_exl3_ffn_clamped_relu2(
+                    bw.shexp_w1.exl3, bw.shexp_w2.exl3, d_ffn_in_, d_shexp_out_, 1,
+                    cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_);
+            } else {
+                launch_linear(bw.shexp_w1, d_ffn_in_, d_shexp_inter_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                apply_runtime_lora_clamped_relu2_if_targeted(
+                    bw.lora_slot_shexp_w1, d_ffn_in_, d_shexp_inter_, 1, H, sh_ff,
+                    cfg_.squared_relu_tanh_clamp_scale);
+                launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                apply_runtime_lora_if_targeted(bw.lora_slot_shexp_w2, d_shexp_inter_, d_shexp_out_, 1, sh_ff, H);
+            }
+            moe_pool_.launch_m1_hits_gpu(spec.moe_ordinal, d_moe_in_, d_moe_out_, stream_);
+        };
+        auto emit_m1_moe_epilogue = [&]() {
+            launch_rmsnorm_f32(d_moe_out_, bw.routed_norm, d_moe_out_, 1, cfg_.moe_latent_dim, cfg_.norm_eps, stream_);
+            launch_linear(bw.routed_up, d_moe_out_, d_routed_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
+            apply_runtime_lora_if_targeted(bw.lora_slot_routed_up, d_moe_out_, d_routed_out_, 1, cfg_.moe_latent_dim, H);
+            if (dec.valid()) {
+                launch_wide_res_write_decensor_and_dual_read_rmsnorm(
+                    d_streams_, d_shexp_out_, d_routed_out_,
+                    bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
+                    dec.directions, dec.thresholds, dec.layer_weight, dec.mode_strength,
+                    dec.rank, dec.threshold_scale,
+                    next_r1, next_nw1, next_out1,
+                    next_r2, next_nw2, next_out2,
+                    1, H, R_RES, cfg_.norm_eps, stream_);
+            } else {
+                launch_wide_res_write_and_dual_read_rmsnorm(
+                    d_streams_, d_shexp_out_, d_routed_out_,
+                    bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
+                    next_r1, next_nw1, next_out1,
+                    next_r2, next_nw2, next_out2,
+                    1, H, R_RES, cfg_.norm_eps, stream_);
+            }
+        };
+
         if (M == 1 && use_graphs) {
             if (spec.ffn_type == FfnType::Moe) {
+                // WS-D-2: collapse Graph A + Graph B + Graph C into ONE graph for this block.
+                //
+                // Gate on is_strict_full_vram_exl3(): that is the only configuration in which the
+                // two host calls sitting between the three graphs are provable no-ops --
+                // NemoChonkMoePool::begin_route_m1_async() returns immediately on its
+                // is_layer_gpu_direct_exl3() branch (zero D2H, zero copy_stream_ work) and
+                // finish_m1_layer() -> finish_exl3_m1() does the same. With nothing touching
+                // stream_ between the graphs, one merged capture is launch-for-launch identical
+                // to the 3-launch sequence; 14,848/14,848 VRAM residency is also exactly the
+                // precondition the predicate asserts.
+                //
+                // Also requires capture_mixer_in_b (otherwise run_mixer runs eagerly, outside any
+                // graph) and !moe_pre_dispatched (otherwise this block's Graph A already ran in
+                // the previous block's tail). The fused graph deliberately does NOT emit the
+                // next-block pre-dispatch tail, so moe_pre_dispatched stays false and the whole
+                // MoE chain fuses consistently. Default OFF: NEFON_DECODE_BLOCK_GRAPH_FUSE=1.
+                const bool fuse_abc =
+                    ws_d_decode_block_graph_fuse_ &&
+                    capture_mixer_in_b &&
+                    !moe_pre_dispatched &&
+                    b < static_cast<int>(ws_d_m1_graph_abc_.size()) &&
+                    moe_pool_.is_strict_full_vram_exl3();
+                if (fuse_abc) {
+                    if (!ws_d_m1_graph_abc_[b]) {
+                        cudaGraph_t g = nullptr;
+                        HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                        emit_m1_moe_pre_dispatch(b);                       // was Graph A
+                        run_mixer(bw, 1, past_len, /*save_spec_hist=*/false,
+                                  /*dsa_use_dpos=*/!spec.is_gdp, m1_dsa_sparse, m1_dsa_hist11, m1_dsa_splits);
+                        emit_m1_moe_attn_tail_shexp_hits();                // was Graph B
+                        emit_m1_moe_epilogue();                            // was Graph C
+                        HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+                        HF_CUDA_CHECK(cudaGraphInstantiate(&ws_d_m1_graph_abc_[b], g, nullptr, nullptr, 0));
+                        HF_CUDA_CHECK(cudaGraphDestroy(g));
+                    }
+                    HF_CUDA_CHECK(cudaGraphLaunch(ws_d_m1_graph_abc_[b], stream_));
+                    ++m1_graph_launches_;
+                    // Both host calls are no-ops in this configuration, but keep calling them so
+                    // the pool's bookkeeping sees the same sequence as the legacy path.
+                    moe_pool_.begin_route_m1_async(spec.moe_ordinal, d_moe_in_, stream_);
+                    ++shortcut_overlaps_;
+                    moe_pool_.finish_m1_layer(spec.moe_ordinal, d_moe_in_, d_moe_out_, stream_);
+                    continue;
+                }
                 if (!moe_pre_dispatched) {
                     // Graph A: Shortcut-MoE pre-dispatch (down_proj -> gate -> router_topk -> resolve_m1_slots_gpu)
                     if (!m1_graph_a_[b]) {
@@ -16873,28 +17120,7 @@ void NemoChonkEngine::forward_chunk(
                         HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
                         run_mixer(bw, 1, past_len, /*save_spec_hist=*/false,
                                   /*dsa_use_dpos=*/!spec.is_gdp, m1_dsa_sparse, m1_dsa_hist11, m1_dsa_splits);
-                        launch_wide_res_write_and_dual_read_rmsnorm(
-                            d_streams_, d_sublayer_y_, nullptr,
-                            bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
-                            bw.ffn_conn.read_logit, bw.ffn_conn.norm_w, d_ffn_in_,
-                            nullptr, nullptr, nullptr,
-                            1, H, R_RES, cfg_.norm_eps, stream_);
-                        const bool has_shexp_lora =
-                            runtime_lora_slot_active(bw.lora_slot_shexp_w1) ||
-                            runtime_lora_slot_active(bw.lora_slot_shexp_w2);
-                        if (bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3 && !has_shexp_lora) {
-                            launch_exl3_ffn_clamped_relu2(
-                                bw.shexp_w1.exl3, bw.shexp_w2.exl3, d_ffn_in_, d_shexp_out_, 1,
-                                cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_);
-                        } else {
-                            launch_linear(bw.shexp_w1, d_ffn_in_, d_shexp_inter_, 1, false, d_scratch_bf16_, cublas_, stream_);
-                            apply_runtime_lora_clamped_relu2_if_targeted(
-                                bw.lora_slot_shexp_w1, d_ffn_in_, d_shexp_inter_, 1, H, sh_ff,
-                                cfg_.squared_relu_tanh_clamp_scale);
-                            launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
-                            apply_runtime_lora_if_targeted(bw.lora_slot_shexp_w2, d_shexp_inter_, d_shexp_out_, 1, sh_ff, H);
-                        }
-                        moe_pool_.launch_m1_hits_gpu(spec.moe_ordinal, d_moe_in_, d_moe_out_, stream_);
+                        emit_m1_moe_attn_tail_shexp_hits();
                         HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
                         HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_b_[b], g, nullptr, nullptr, 0));
                         HF_CUDA_CHECK(cudaGraphDestroy(g));
@@ -16906,28 +17132,7 @@ void NemoChonkEngine::forward_chunk(
                     if (!m1_graph_b_[b]) {
                         cudaGraph_t g = nullptr;
                         HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
-                        launch_wide_res_write_and_dual_read_rmsnorm(
-                            d_streams_, d_sublayer_y_, nullptr,
-                            bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
-                            bw.ffn_conn.read_logit, bw.ffn_conn.norm_w, d_ffn_in_,
-                            nullptr, nullptr, nullptr,
-                            1, H, R_RES, cfg_.norm_eps, stream_);
-                        const bool has_shexp_lora =
-                            runtime_lora_slot_active(bw.lora_slot_shexp_w1) ||
-                            runtime_lora_slot_active(bw.lora_slot_shexp_w2);
-                        if (bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3 && !has_shexp_lora) {
-                            launch_exl3_ffn_clamped_relu2(
-                                bw.shexp_w1.exl3, bw.shexp_w2.exl3, d_ffn_in_, d_shexp_out_, 1,
-                                cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_);
-                        } else {
-                            launch_linear(bw.shexp_w1, d_ffn_in_, d_shexp_inter_, 1, false, d_scratch_bf16_, cublas_, stream_);
-                            apply_runtime_lora_clamped_relu2_if_targeted(
-                                bw.lora_slot_shexp_w1, d_ffn_in_, d_shexp_inter_, 1, H, sh_ff,
-                                cfg_.squared_relu_tanh_clamp_scale);
-                            launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
-                            apply_runtime_lora_if_targeted(bw.lora_slot_shexp_w2, d_shexp_inter_, d_shexp_out_, 1, sh_ff, H);
-                        }
-                        moe_pool_.launch_m1_hits_gpu(spec.moe_ordinal, d_moe_in_, d_moe_out_, stream_);
+                        emit_m1_moe_attn_tail_shexp_hits();
                         HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
                         HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_b_[b], g, nullptr, nullptr, 0));
                         HF_CUDA_CHECK(cudaGraphDestroy(g));
@@ -16944,26 +17149,7 @@ void NemoChonkEngine::forward_chunk(
                 if (!m1_graph_c_[b]) {
                     cudaGraph_t g = nullptr;
                     HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
-                    launch_rmsnorm_f32(d_moe_out_, bw.routed_norm, d_moe_out_, 1, cfg_.moe_latent_dim, cfg_.norm_eps, stream_);
-                    launch_linear(bw.routed_up, d_moe_out_, d_routed_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
-                    apply_runtime_lora_if_targeted(bw.lora_slot_routed_up, d_moe_out_, d_routed_out_, 1, cfg_.moe_latent_dim, H);
-                    if (dec.valid()) {
-                        launch_wide_res_write_decensor_and_dual_read_rmsnorm(
-                            d_streams_, d_shexp_out_, d_routed_out_,
-                            bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
-                            dec.directions, dec.thresholds, dec.layer_weight, dec.mode_strength,
-                            dec.rank, dec.threshold_scale,
-                            next_r1, next_nw1, next_out1,
-                            next_r2, next_nw2, next_out2,
-                            1, H, R_RES, cfg_.norm_eps, stream_);
-                    } else {
-                        launch_wide_res_write_and_dual_read_rmsnorm(
-                            d_streams_, d_shexp_out_, d_routed_out_,
-                            bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
-                            next_r1, next_nw1, next_out1,
-                            next_r2, next_nw2, next_out2,
-                            1, H, R_RES, cfg_.norm_eps, stream_);
-                    }
+                    emit_m1_moe_epilogue();
                     if (fuse_next_moe) {
                         emit_m1_moe_pre_dispatch(b + 1);
                     }

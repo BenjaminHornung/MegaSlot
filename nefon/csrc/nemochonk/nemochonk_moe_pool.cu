@@ -196,6 +196,309 @@ void apply_s2_redirect_and_tail_skip_batch(
     }
 }
 
+// ============================================================================
+// CG-ASS (Confidence-Gated Asymmetric Speculation) Dead-Lane Sentinel &
+// Optional MoE-Spec Expert-Union Cap (Graph-Safe, Zero Allocation, Exact Root)
+// ============================================================================
+static constexpr int CG_ASS_MOE_SPEC_MAX_E = 1024;
+static constexpr int CG_ASS_MOE_SPEC_MASK_WORDS = CG_ASS_MOE_SPEC_MAX_E / 32;
+
+__device__ __forceinline__ void cg_ass_resolve_row_state(
+    int m,
+    const uint8_t* __restrict__ d_slot_spec_active,
+    int rows_per_slot,
+    const uint8_t* __restrict__ d_token_active,
+    const int32_t* __restrict__ d_row_depth,
+    bool& out_active,
+    bool& out_is_root,
+    bool& out_depth_known)
+{
+    bool is_root = false;
+    bool depth_known = false;
+    if (d_row_depth != nullptr) {
+        is_root = (d_row_depth[m] == 0);
+        depth_known = true;
+    } else if (rows_per_slot > 0) {
+        is_root = ((m % rows_per_slot) == 0);
+        depth_known = true;
+    }
+    bool active = true;
+    if (!is_root) {
+        if (d_slot_spec_active != nullptr && rows_per_slot > 0) {
+            if (d_slot_spec_active[m / rows_per_slot] == 0u) active = false;
+        }
+        if (d_token_active != nullptr) {
+            if (d_token_active[m] == 0u) active = false;
+        }
+    }
+    out_active = active;
+    out_is_root = is_root;
+    out_depth_known = depth_known;
+}
+
+__device__ __forceinline__ bool cg_ass_bit_test(const uint32_t* mask, int e) {
+    return ((mask[e >> 5] >> (e & 31)) & 1u) != 0u;
+}
+
+__device__ __forceinline__ void cg_ass_bit_set(uint32_t* mask, int e) {
+    mask[e >> 5] |= (1u << (e & 31));
+}
+
+__device__ __forceinline__ uint32_t cg_ass_ballot32(bool pred) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return static_cast<uint32_t>(__ballot(pred) & 0xFFFFFFFFULL);
+#else
+    return __ballot_sync(0xFFFFFFFFu, pred);
+#endif
+}
+
+// Mode A fastpath (lossless exact routing on all active rows; dead lanes -> -1 / 0.0f).
+// Single Wave32/Warp32 CTA: zero LDS, zero barriers, zero atomics, zero global weight reads.
+__global__ __launch_bounds__(32)
+void nemochonk_cg_ass_dead_lane_mask_kernel(
+    int32_t* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    int M,
+    int K,
+    const uint8_t* __restrict__ d_slot_spec_active,
+    int rows_per_slot,
+    const uint8_t* __restrict__ d_token_active,
+    const int32_t* __restrict__ d_row_depth,
+    int32_t* __restrict__ d_out_active_rows)
+{
+    const int lane = threadIdx.x;
+    int active_cnt = 0;
+    for (int m0 = 0; m0 < M; m0 += 32) {
+        const int m = m0 + lane;
+        bool active = false;
+        if (m < M) {
+            bool is_root = false;
+            bool depth_known = false;
+            cg_ass_resolve_row_state(
+                m, d_slot_spec_active, rows_per_slot, d_token_active, d_row_depth,
+                active, is_root, depth_known);
+            (void)is_root;
+            (void)depth_known;
+            if (!active) {
+                const int row_base = m * K;
+                for (int k = 0; k < K; ++k) {
+                    topk_ids[row_base + k] = -1;
+                    topk_weights[row_base + k] = 0.0f;
+                }
+            }
+        }
+        if (d_out_active_rows != nullptr) {
+            active_cnt += __popc(cg_ass_ballot32(active));
+        }
+    }
+    if (d_out_active_rows != nullptr && lane == 0) {
+        *d_out_active_rows = active_cnt;
+    }
+}
+
+// Mode B: CG-ASS dead-lane sentinel + deterministic per-layer MoE-Spec expert-union cap.
+// Root / depth == 0 rows (and rows with unknown depth) are NEVER modified (0-ULP bit-exact).
+// Live draft rows (depth >= 1) keep all U_root experts plus up to max(0, cap - |U_root|)
+// highest-aggregate-weight draft experts, with Trap-T1 exact renormalization on survivors.
+__global__ __launch_bounds__(128)
+void nemochonk_cg_ass_moe_spec_union_cap_kernel(
+    int32_t* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    int M,
+    int K,
+    int E,
+    const uint8_t* __restrict__ d_slot_spec_active,
+    int rows_per_slot,
+    const uint8_t* __restrict__ d_token_active,
+    const int32_t* __restrict__ d_row_depth,
+    int max_union_experts,
+    int32_t* __restrict__ d_out_active_rows)
+{
+    __shared__ uint32_t s_root_mask[CG_ASS_MOE_SPEC_MASK_WORDS];
+    __shared__ uint32_t s_allow_mask[CG_ASS_MOE_SPEC_MASK_WORDS];
+    __shared__ float    s_draft_score[CG_ASS_MOE_SPEC_MAX_E];
+    __shared__ int32_t  s_active_rows;
+    __shared__ int32_t  s_root_uniq;
+    __shared__ float    s_warp_val[4];
+    __shared__ int32_t  s_warp_idx[4];
+    __shared__ float    s_best_v;
+    __shared__ int32_t  s_best_e;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid < CG_ASS_MOE_SPEC_MASK_WORDS) {
+        s_root_mask[tid]  = 0u;
+        s_allow_mask[tid] = 0u;
+    }
+    if (max_union_experts > 0) {
+        for (int e = tid; e < E; e += 128) {
+            s_draft_score[e] = 0.0f;
+        }
+    }
+    if (tid == 0) {
+        s_active_rows = 0;
+        s_root_uniq = 0;
+    }
+    __syncthreads();
+
+    // Canonical sequential pass by thread 0 guarantees 100% deterministic float accumulation
+    // across all M * K <= 256 pairs (zero atomic nondeterminism).
+    if (tid == 0) {
+        int active_cnt = 0;
+        for (int m = 0; m < M; ++m) {
+            bool active = false;
+            bool is_root = false;
+            bool depth_known = false;
+            cg_ass_resolve_row_state(
+                m, d_slot_spec_active, rows_per_slot, d_token_active, d_row_depth,
+                active, is_root, depth_known);
+            const int row_base = m * K;
+            if (!active) {
+                for (int k = 0; k < K; ++k) {
+                    topk_ids[row_base + k] = -1;
+                    topk_weights[row_base + k] = 0.0f;
+                }
+                continue;
+            }
+            ++active_cnt;
+            if (is_root || !depth_known) {
+                for (int k = 0; k < K; ++k) {
+                    const int e = topk_ids[row_base + k];
+                    if (e >= 0 && e < E) {
+                        cg_ass_bit_set(s_root_mask, e);
+                    }
+                }
+            } else if (max_union_experts > 0) {
+                for (int k = 0; k < K; ++k) {
+                    const int e = topk_ids[row_base + k];
+                    if (e >= 0 && e < E) {
+                        const float w = topk_weights[row_base + k];
+                        if (isfinite(w) && w > 0.0f) {
+                            s_draft_score[e] += w;
+                        }
+                    }
+                }
+            }
+        }
+        s_active_rows = active_cnt;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        uint32_t rm = s_root_mask[lane];
+        s_allow_mask[lane] = rm;
+        int cnt = __popc(rm);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            cnt += __shfl_xor_sync(0xFFFFFFFFu, cnt, off);
+        }
+        if (lane == 0) {
+            s_root_uniq = cnt;
+            if (d_out_active_rows != nullptr) {
+                *d_out_active_rows = s_active_rows;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int extra_budget = max_union_experts - s_root_uniq;
+    for (int pick = 0; pick < extra_budget; ++pick) {
+        float best_v = 0.0f;
+        int best_e = -1;
+        for (int e = tid; e < E; e += 128) {
+            if (cg_ass_bit_test(s_allow_mask, e)) continue;
+            const float v = s_draft_score[e];
+            if (v > best_v || (v == best_v && v > 0.0f && (best_e < 0 || e < best_e))) {
+                best_v = v;
+                best_e = e;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+            const int   oe = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
+            if (ov > best_v || (ov == best_v && ov > 0.0f && oe >= 0 && (best_e < 0 || oe < best_e))) {
+                best_v = ov;
+                best_e = oe;
+            }
+        }
+        if (lane == 0) {
+            s_warp_val[warp] = best_v;
+            s_warp_idx[warp] = best_e;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = 0.0f;
+            int ge = -1;
+            for (int w = 0; w < 4; ++w) {
+                const float wv = s_warp_val[w];
+                const int   we = s_warp_idx[w];
+                if (wv > gv || (wv == gv && wv > 0.0f && we >= 0 && (ge < 0 || we < ge))) {
+                    gv = wv;
+                    ge = we;
+                }
+            }
+            s_best_v = gv;
+            s_best_e = ge;
+            if (gv > 0.0f && ge >= 0) {
+                cg_ass_bit_set(s_allow_mask, ge);
+            }
+        }
+        __syncthreads();
+        if (s_best_v <= 0.0f || s_best_e < 0) break;
+    }
+
+    // Filter live draft rows against s_allow_mask and renormalize surviving weights (Trap T1).
+    for (int m = tid; m < M; m += 128) {
+        bool active = false;
+        bool is_root = false;
+        bool depth_known = false;
+        cg_ass_resolve_row_state(
+            m, d_slot_spec_active, rows_per_slot, d_token_active, d_row_depth,
+            active, is_root, depth_known);
+        if (!active || is_root || !depth_known) continue;
+
+        const int row_base = m * K;
+        float orig_sum = 0.0f;
+        float kept_sum = 0.0f;
+        bool dropped_any = false;
+        for (int k = 0; k < K; ++k) {
+            const int e = topk_ids[row_base + k];
+            const float w = topk_weights[row_base + k];
+            if (e >= 0 && e < E) {
+                orig_sum += w;
+                if (cg_ass_bit_test(s_allow_mask, e)) {
+                    kept_sum += w;
+                } else {
+                    dropped_any = true;
+                    topk_ids[row_base + k] = -1;
+                    topk_weights[row_base + k] = 0.0f;
+                }
+            } else {
+                topk_ids[row_base + k] = -1;
+                topk_weights[row_base + k] = 0.0f;
+            }
+        }
+        if (dropped_any) {
+            if (kept_sum > 1e-6f && isfinite(orig_sum)) {
+                const float renorm = orig_sum / kept_sum;
+                for (int k = 0; k < K; ++k) {
+                    if (topk_ids[row_base + k] >= 0) {
+                        topk_weights[row_base + k] *= renorm;
+                    }
+                }
+            } else {
+                for (int k = 0; k < K; ++k) {
+                    topk_ids[row_base + k] = -1;
+                    topk_weights[row_base + k] = 0.0f;
+                }
+            }
+        }
+    }
+}
+
 int build_batch_miss_map(
     const int32_t* expert_to_slot,
     int M, int K, int E,
@@ -15211,6 +15514,39 @@ void NemoChonkMoePool::stage_cold_exl3_expert_async(
         reinterpret_cast<const half*>(d_exl3_stage_ + offs.off_w2_svh),
         FF, L, ex.w2_bits
     };
+}
+
+void NemoChonkMoePool::apply_cg_ass_dead_lane_mask(
+    int32_t* d_topk_ids,
+    float* d_topk_weights,
+    int M,
+    int K,
+    int E,
+    cudaStream_t stream,
+    const uint8_t* d_slot_spec_active,
+    int rows_per_slot,
+    const uint8_t* d_token_active,
+    const int32_t* d_row_depth,
+    int max_union_experts,
+    int32_t* d_out_active_rows)
+{
+    if (!d_topk_ids || !d_topk_weights || M <= 0 || K <= 0) {
+        return;
+    }
+    const bool use_moe_spec_cap =
+        (max_union_experts >= 0) && (E > 0) && (E <= CG_ASS_MOE_SPEC_MAX_E);
+    if (use_moe_spec_cap) {
+        nemochonk_cg_ass_moe_spec_union_cap_kernel<<<1, 128, 0, stream>>>(
+            d_topk_ids, d_topk_weights, M, K, E,
+            d_slot_spec_active, rows_per_slot, d_token_active, d_row_depth,
+            max_union_experts, d_out_active_rows);
+    } else {
+        nemochonk_cg_ass_dead_lane_mask_kernel<<<1, 32, 0, stream>>>(
+            d_topk_ids, d_topk_weights, M, K,
+            d_slot_spec_active, rows_per_slot, d_token_active, d_row_depth,
+            d_out_active_rows);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
 void NemoChonkMoePool::launch_exl3_gpu_routed(

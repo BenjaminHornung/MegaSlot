@@ -7,6 +7,10 @@
 #include "nemochonk_1m_safety.hpp"
 #include "server_helpers.hpp"
 #include "think_budget.hpp"
+// W29-4: DeepConf-CB4 + Self-Certainty (TopKLogprobRowOut already defined via
+// nemochonk_engine.hpp -> nemochonk_kernels.cuh; skip the host fallback copy).
+#define NEMOCHONK_DEEPCONF_KERNELS_HEADER_INCLUDED 1
+#include "nemochonk_deepconf.hpp"
 #ifndef NEFON_VERSION
 #define NEFON_VERSION "dev"
 #endif
@@ -18,11 +22,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <concepts>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <numeric>
@@ -871,6 +877,33 @@ void engine_forward_batch_decode(Eng& eng,
     }
 }
 
+// W29-4: batch decode variant that asks the engine to copy per-slot logits into
+// host_verify_logits_rows() when supported (DeepConf telemetry/pruning on the
+// plain forward_batch_decode path, i.e. without Batch-MTP logprob rows).
+template <typename Eng>
+bool engine_forward_batch_decode_with_logits(Eng& eng,
+                                             const int32_t* slot_ids,
+                                             const int64_t* tokens,
+                                             const int32_t* suffix_lens,
+                                             int shared_prefix_len,
+                                             int B,
+                                             bool all_greedy,
+                                             const NemoChonkSampleParams* row_sp,
+                                             int32_t* out_tokens) {
+    if constexpr (requires {
+            eng.forward_batch_decode(slot_ids, tokens, suffix_lens, shared_prefix_len,
+                                     B, all_greedy, row_sp, out_tokens, true);
+        }) {
+        eng.forward_batch_decode(slot_ids, tokens, suffix_lens, shared_prefix_len,
+                                 B, all_greedy, row_sp, out_tokens, true);
+        return true;
+    } else {
+        engine_forward_batch_decode(eng, slot_ids, tokens, suffix_lens, shared_prefix_len,
+                                    B, all_greedy, row_sp, out_tokens);
+        return false;
+    }
+}
+
 template <typename Eng>
 constexpr bool engine_supports_batch_mtp() noexcept {
     return requires(const Eng& ce,
@@ -1482,6 +1515,96 @@ static void parse_mistral5_non_stream(
         }
         out_clean_content = trim_ascii_ws(body);
     }
+}
+
+// ============================================================================
+// W29-4: DeepConf-CB4 + Self-Certainty server wiring helpers (0 CU, host-only)
+// ============================================================================
+namespace dc = ::hf::nemochonk::deepconf;
+
+inline constexpr double kDeepConfServerDefaultTau = 12.0;
+
+inline bool deepconf_env_flag_enabled() noexcept {
+    const char* v = hf::env::get("NEFON_DEEPCONF_ENABLE");
+    if (!v || v[0] == '\0') return false;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        while (*a && *b) {
+            if (std::tolower(static_cast<unsigned char>(*a)) !=
+                std::tolower(static_cast<unsigned char>(*b))) {
+                return false;
+            }
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes");
+}
+
+inline double deepconf_env_tau_value() noexcept {
+    const char* v = hf::env::get("NEFON_DEEPCONF_TAU");
+    if (!v || v[0] == '\0') return 0.0;
+    char* end = nullptr;
+    const double t = std::strtod(v, &end);
+    if (end == v || !std::isfinite(t) || t <= 0.0) return 0.0;
+    return t;
+}
+
+struct DeepConfEntryLps {
+    std::array<float, dc::kDeepConfMaxTopK> lps{};
+    int k = 0;
+};
+
+inline DeepConfEntryLps deepconf_lps_from_entry(const TokenLogprobEntry& e) noexcept {
+    DeepConfEntryLps out{};
+    const size_t take = std::min<size_t>(e.top_logprobs.size(), dc::kDeepConfMaxTopK);
+    for (size_t i = 0; i < take; ++i) {
+        out.lps[i] = static_cast<float>(e.top_logprobs[i].logprob);
+    }
+    out.k = static_cast<int>(take);
+    return out;
+}
+
+inline DeepConfEntryLps deepconf_lps_from_row(const TopKLogprobRowOut& row) noexcept {
+    DeepConfEntryLps out{};
+    for (size_t i = 0; i < dc::kDeepConfMaxTopK; ++i) {
+        out.lps[i] = row.top_logprobs[i];
+    }
+    out.k = static_cast<int>(dc::kDeepConfMaxTopK);
+    return out;
+}
+
+inline DeepConfEntryLps deepconf_lps_from_logits(const float* logits, int vocab_size,
+                                                 int64_t tok_id) {
+    DeepConfEntryLps out{};
+    if (!logits || vocab_size <= 0) return out;
+    const int k = std::min(vocab_size, static_cast<int>(dc::kDeepConfMaxTopK));
+    if (k <= 0) return out;
+    const TokenLogprobEntry e = compute_token_logprob_host(
+        logits, vocab_size, tok_id, k, [](int64_t) { return std::string(); });
+    return deepconf_lps_from_entry(e);
+}
+
+inline bool deepconf_push_tracker_lps(dc::DeepConfSlotTracker& tr,
+                                      const DeepConfEntryLps& e, int vocab_size,
+                                      double& entropy_sum, uint64_t& entropy_count) noexcept {
+    if (e.k <= 0) return false;
+    const dc::TokenMetrics m = dc::token_metrics_from_topk(e.lps.data(), e.k, vocab_size);
+    if (!m.valid) return false;
+    if (!tr.push_metrics(m.token_confidence, m.self_certainty)) return false;
+    if (std::isfinite(m.shannon_entropy)) {
+        entropy_sum += m.shannon_entropy;
+        ++entropy_count;
+    }
+    return true;
+}
+
+template <typename CoordinatorT>
+inline bool deepconf_push_lps(CoordinatorT& coord, int slot,
+                              const DeepConfEntryLps& e, int vocab_size,
+                              double& entropy_sum, uint64_t& entropy_count) noexcept {
+    return deepconf_push_tracker_lps(coord.tracker(slot), e, vocab_size,
+                                     entropy_sum, entropy_count);
 }
 
 } // namespace
@@ -2291,6 +2414,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     const auto req_start_tp = std::chrono::steady_clock::now();
     const std::shared_ptr<const RuntimeConfig> rc = rc_in ? rc_in : rt_cfg_.load();
     NemoChonkGenResult res;
+    const bool deepconf_env_enabled = deepconf_env_flag_enabled();
     LiveSessionMonitor::TurnGuard gen_turn_guard(
         live_turn_seq > 0 ? &live_monitor_ : nullptr,
         live_turn_seq,
@@ -2312,11 +2436,15 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
 
     if (allow_coalesce && batch_coalesce_active() && !is_stream && !on_token) {
         const bool cohort_has_tools = (tools.is_array() && !tools.empty()) || !forced_tool_name.empty();
+        const bool batch_lp_supported = engine_supports_batch_logprobs(engine_) && !on_logprob;
+        const bool deepconf_wants_batch_lp =
+            (params.deepconf || deepconf_env_enabled || params.deepconf_prune);
         if (batch_coalesce_request_eligible(
                 params, prompt_ids.size(), cohort_has_tools, !forced_tool_name.empty(),
                 is_stream, static_cast<bool>(on_token),
                 (clm_ != nullptr) && cfg_.clm_residual_enabled,
-                engine_supports_batch_logprobs(engine_) && !on_logprob)) {
+                batch_lp_supported) &&
+            !(deepconf_wants_batch_lp && !batch_lp_supported)) {
             BatchCoalesceJob job;
             job.rid = rid;
             job.prompt_ids = &prompt_ids;
@@ -2574,6 +2702,35 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
 
     const int V = engine_.config().vocab_size;
 
+    // W29-4: DeepConf-CB4 + Self-Certainty (single-stream slot 0; zero work when off).
+    const bool deepconf_active = params.deepconf || deepconf_env_enabled;
+    const uint32_t deepconf_window = static_cast<uint32_t>(
+        std::clamp(params.deepconf_window, 1, static_cast<int>(dc::kDeepConfMaxWindow)));
+    const uint32_t deepconf_tail_n =
+        std::max<uint32_t>(1u, std::min<uint32_t>(64u, deepconf_window));
+    const uint32_t deepconf_min_tokens =
+        static_cast<uint32_t>(std::clamp(params.deepconf_min_tokens, 0, 4096));
+    const double deepconf_env_tau = deepconf_env_tau_value();
+    const double deepconf_tau =
+        (std::isfinite(params.deepconf_tau) && params.deepconf_tau > 0.0)
+            ? params.deepconf_tau
+            : ((deepconf_env_tau > 0.0)
+                   ? deepconf_env_tau
+                   : (deepconf_env_enabled ? kDeepConfServerDefaultTau : 0.0));
+    const bool deepconf_prune_active = deepconf_active && deepconf_tau > 0.0 &&
+        ((params.deepconf_prune && params.deepconf_tau > 0.0) || deepconf_env_enabled);
+    std::unique_ptr<dc::DeepConfBatchCoordinator<8>> deepconf_coord;
+    double deepconf_entropy_sum = 0.0;
+    uint64_t deepconf_entropy_count = 0;
+    if (deepconf_active) {
+        dc::DeepConfCoordinatorConfig dcfg;
+        dcfg.tracker.window = deepconf_window;
+        dcfg.tracker.tail_n = deepconf_tail_n;
+        dcfg.tracker.min_tokens = deepconf_min_tokens;
+        deepconf_coord = std::make_unique<dc::DeepConfBatchCoordinator<8>>(dcfg);
+        if (deepconf_prune_active) deepconf_coord->set_explicit_threshold(deepconf_tau);
+    }
+
     // Zero-cost [TOOL_CALLS] (token ID 9) mask when no tools are provided:
     // suppresses spurious tool-call emissions without leaving the greedy fast-path or adding D2H.
     const bool has_tools = (tools.is_array() && !tools.empty()) || !forced_tool_name.empty();
@@ -2624,7 +2781,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
          params.presence_penalty == 0.0f &&
          params.frequency_penalty == 0.0f &&
          params.logit_bias.empty());
-    const bool return_logits = !base_greedy_fast_path || rag.has_grammar() || params.return_logprobs;
+    const bool return_logits =
+        !base_greedy_fast_path || rag.has_grammar() || params.return_logprobs || deepconf_active;
 
     telemetry_.begin_prefill(rid, is_anthropic, prompt_ids.size());
 
@@ -2832,25 +2990,64 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
 
     TokenLogprobEntry pending_logprob;
     bool has_pending_logprob = false;
-    auto capture_pending_logprob = [&](int64_t tok_id, const float* logits) {
-        if (!params.return_logprobs || !logits) {
-            has_pending_logprob = false;
+    DeepConfEntryLps pending_dc_lp;
+    int64_t pending_dc_token = -1;
+    bool has_pending_dc_lp = false;
+
+    auto feed_pending_deepconf_lps = [&](const DeepConfEntryLps& lps) {
+        if (!deepconf_coord || !deepconf_active) return;
+        (void)deepconf_push_lps(*deepconf_coord, 0, lps, V,
+                                deepconf_entropy_sum, deepconf_entropy_count);
+    };
+    auto capture_pending_deepconf_logits = [&](int64_t tok_id, const float* logits) {
+        if (!deepconf_active || !logits) {
+            has_pending_dc_lp = false;
             return;
         }
-        pending_logprob = compute_token_logprob_host(
-            logits, V, tok_id, params.top_logprobs,
-            [this](int64_t tid) { return tok_.decode_one(tid, /*skip_special_tokens=*/false); });
-        has_pending_logprob = true;
+        pending_dc_lp = deepconf_lps_from_logits(logits, V, tok_id);
+        pending_dc_token = tok_id;
+        has_pending_dc_lp = pending_dc_lp.k > 0;
+    };
+    auto capture_pending_deepconf_row = [&](int64_t tok_id, const TopKLogprobRowOut* row) {
+        if (!deepconf_active || !row) {
+            has_pending_dc_lp = false;
+            return;
+        }
+        pending_dc_lp = deepconf_lps_from_row(*row);
+        pending_dc_token = tok_id;
+        has_pending_dc_lp = pending_dc_lp.k > 0;
+    };
+    auto capture_pending_logprob = [&](int64_t tok_id, const float* logits) {
+        has_pending_dc_lp = false;
+        if (params.return_logprobs && logits) {
+            pending_logprob = compute_token_logprob_host(
+                logits, V, tok_id, params.top_logprobs,
+                [this](int64_t tid) { return tok_.decode_one(tid, /*skip_special_tokens=*/false); });
+            has_pending_logprob = true;
+        } else {
+            has_pending_logprob = false;
+        }
+        if (deepconf_active && logits &&
+            (!params.return_logprobs ||
+             params.top_logprobs < static_cast<int>(dc::kDeepConfMaxTopK))) {
+            capture_pending_deepconf_logits(tok_id, logits);
+        }
     };
     auto capture_pending_logprob_topk = [&](int64_t tok_id, const TopKLogprobRowOut* row) {
-        if (!params.return_logprobs || !row) {
+        has_pending_dc_lp = false;
+        if (params.return_logprobs && row) {
+            pending_logprob = topk_logprob_row_to_entry(
+                *row, V, tok_id, params.top_logprobs,
+                [this](int64_t tid) { return tok_.decode_one(tid, /*skip_special_tokens=*/false); });
+            has_pending_logprob = true;
+        } else {
             has_pending_logprob = false;
-            return;
         }
-        pending_logprob = topk_logprob_row_to_entry(
-            *row, V, tok_id, params.top_logprobs,
-            [this](int64_t tid) { return tok_.decode_one(tid, /*skip_special_tokens=*/false); });
-        has_pending_logprob = true;
+        if (deepconf_active && row &&
+            (!params.return_logprobs ||
+             params.top_logprobs < static_cast<int>(dc::kDeepConfMaxTopK))) {
+            capture_pending_deepconf_row(tok_id, row);
+        }
     };
 
     const float* const prefill_host_logits = live_exact_reuse ? live_exact_logits_.data() : engine_.host_logits();
@@ -2868,6 +3065,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         next_tok = static_cast<int64_t>(engine_.sample_last_logits_gpu(make_sample_params(false, 0, 0)));
     } else {
         next_tok = static_cast<int64_t>(sample_logits(prefill_host_logits, V, params, res.gen_ids, rng_state, banned_tok, banned_tok2));
+    }
+    if (deepconf_active && !has_pending_dc_lp &&
+        !(params.return_logprobs && has_pending_logprob)) {
+        capture_pending_deepconf_logits(next_tok, prefill_host_logits);
     }
 
     telemetry_.mark_prefill_done(actual_reused, 1);
@@ -3054,6 +3255,24 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             capture_pending_logprob(picked, engine_.host_logits());
             return picked;
         }
+        if (is_last && deepconf_active && !params.return_logprobs) {
+            if (!base_greedy_fast_path) {
+                const int dc_topk = engine_gpu_topk_lp_enabled(engine_)
+                    ? static_cast<int>(dc::kDeepConfMaxTopK) : 0;
+                const int64_t picked = static_cast<int64_t>(engine_.eval_step_sampled(
+                    tok_in, pos_in, make_sample_params(false, 0, 0), dc_topk));
+                if (dc_topk > 0) {
+                    capture_pending_deepconf_row(picked, engine_verify_topk_logprob_row(engine_, 0));
+                } else {
+                    has_pending_dc_lp = false;
+                }
+                return picked;
+            }
+            const int64_t picked = static_cast<int64_t>(engine_.eval_step(
+                static_cast<int32_t>(tok_in), pos_in, /*return_logits=*/true));
+            capture_pending_deepconf_logits(picked, engine_.host_logits());
+            return picked;
+        }
         if (is_last && !base_greedy_fast_path) {
             return static_cast<int64_t>(engine_.eval_step_sampled(tok_in, pos_in, make_sample_params(false, 0, 0)));
         }
@@ -3084,10 +3303,20 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             return false;
         }
         res.gen_ids.push_back(tok_id);
-        if (params.return_logprobs && has_pending_logprob && pending_logprob.token_id == tok_id) {
+        const bool matched_pending_lp =
+            has_pending_logprob && pending_logprob.token_id == tok_id;
+        if (params.return_logprobs && matched_pending_lp) {
             res.logprobs.push_back(pending_logprob);
             if (on_logprob) on_logprob(pending_logprob);
             has_pending_logprob = false;
+        }
+        if (deepconf_active) {
+            if (has_pending_dc_lp && pending_dc_token == tok_id) {
+                feed_pending_deepconf_lps(pending_dc_lp);
+            } else if (matched_pending_lp) {
+                feed_pending_deepconf_lps(deepconf_lps_from_entry(pending_logprob));
+            }
+            has_pending_dc_lp = false;
         }
         record_pen_token(tok_id);
         history.push_back(tok_id);
@@ -3246,6 +3475,17 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             res.finish_reason = "length";
             return false;
         }
+        if (deepconf_prune_active && deepconf_coord) {
+            const auto& dctr = deepconf_coord->tracker(0);
+            if (dctr.token_count() >= deepconf_min_tokens && dctr.token_count() > 0) {
+                const double g = dctr.group_conf();
+                if (std::isfinite(g) && g < deepconf_tau) {
+                    res.deepconf_pruned = true;
+                    res.finish_reason = "deepconf_pruned";
+                    return false;
+                }
+            }
+        }
         return true;
     };
 
@@ -3370,7 +3610,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             persistent_ctrl.in_cue_injection = false;
             req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
             if (!fc_ok) {
-                if (!res.aborted && !res.console_aborted && !res.preempted) {
+                if (!res.aborted && !res.console_aborted && !res.preempted && !res.deepconf_pruned) {
                     res.finish_reason = "length";
                     res.loop_stop_reason = think_loop_reason;
                 }
@@ -3503,8 +3743,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             : eff_mtp_k;
         using EngT = std::decay_t<decltype(engine_)>;
         const bool has_verify_row_logits = engine_has_verify_row_logits<EngT>();
+        const bool deepconf_rows_wanted = params.return_logprobs || deepconf_active;
         const bool step_gpu_topk_lp_common =
-            params.return_logprobs &&
+            deepconf_rows_wanted &&
             !has_penalties &&
             params.logit_bias.empty() &&
             !step_grammar &&
@@ -3515,7 +3756,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 ? engine_verify_draft_supports_topk_logprobs<EngT>()
                 : engine_verify_draft_sampled_supports_topk_logprobs<EngT>());
         const bool spec_logprobs_ok =
-            !params.return_logprobs ||
+            !deepconf_rows_wanted ||
             step_gpu_topk_lp ||
             (has_verify_row_logits &&
              (step_greedy_fast ||
@@ -3840,10 +4081,15 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             if (dk >= 1) {
                 VerifyOut vr{};
                 const auto vt0 = std::chrono::steady_clock::now();
-                const int verify_topk_lp = step_gpu_topk_lp
+                const int requested_topk = params.return_logprobs
                     ? std::clamp(params.top_logprobs, 1, kMaxTopLogprobs)
                     : 0;
-                const bool verify_return_logits = params.return_logprobs && !step_gpu_topk_lp;
+                const int deepconf_topk = deepconf_active
+                    ? static_cast<int>(dc::kDeepConfMaxTopK) : 0;
+                const int verify_topk_lp = step_gpu_topk_lp
+                    ? std::max(requested_topk, deepconf_topk)
+                    : 0;
+                const bool verify_return_logits = deepconf_rows_wanted && !step_gpu_topk_lp;
                 if (step_greedy_fast) {
                     vr = engine_verify_draft(
                         engine_, next_tok, draft_buf, dk, pos,
@@ -3943,7 +4189,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     }
                     const bool was_in_think = think_budget.in_think;
                     const bool was_grammar_off = !rag.should_mask();
-                    if (params.return_logprobs) {
+                    if (deepconf_rows_wanted) {
                         if (step_gpu_topk_lp) {
                             capture_pending_logprob_topk(acc_tok, engine_verify_topk_logprob_row(engine_, i));
                         } else {
@@ -4022,7 +4268,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                         persistent_ctrl.in_cue_injection = false;
                         req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
                         if (!fc_ok) {
-                            if (!res.aborted && !res.console_aborted && !res.preempted) {
+                            if (!res.aborted && !res.console_aborted && !res.preempted && !res.deepconf_pruned) {
                                 res.finish_reason = "length";
                                 res.loop_stop_reason = think_loop_reason;
                             }
@@ -4070,17 +4316,34 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                 sample_logits(engine_.host_logits(), V, params, res.gen_ids, rng_state, banned_tok, banned_tok2));
                             capture_pending_logprob(next_tok, engine_.host_logits());
                         } else if (base_greedy_fast_path) {
-                            next_tok = static_cast<int64_t>(engine_.eval_step(static_cast<int32_t>(next_tok), bpos, false));
+                            if (deepconf_active) {
+                                next_tok = static_cast<int64_t>(engine_.eval_step(
+                                    static_cast<int32_t>(next_tok), bpos, /*return_logits=*/true));
+                                capture_pending_deepconf_logits(next_tok, engine_.host_logits());
+                            } else {
+                                next_tok = static_cast<int64_t>(engine_.eval_step(static_cast<int32_t>(next_tok), bpos, false));
+                            }
                         } else {
+                            const int dc_topk = (deepconf_active && engine_gpu_topk_lp_enabled(engine_))
+                                ? static_cast<int>(dc::kDeepConfMaxTopK) : 0;
                             next_tok = static_cast<int64_t>(engine_.eval_step_sampled(
                                 next_tok, bpos,
-                                make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit)));
+                                make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit),
+                                dc_topk));
+                            if (deepconf_active) {
+                                if (dc_topk > 0) {
+                                    capture_pending_deepconf_row(
+                                        next_tok, engine_verify_topk_logprob_row(engine_, 0));
+                                } else {
+                                    has_pending_dc_lp = false;
+                                }
+                            }
                         }
                     }
                     continue;
                 }
                 next_tok = static_cast<int64_t>(vr.next_tok);
-                if (params.return_logprobs) {
+                if (deepconf_rows_wanted) {
                     if (step_gpu_topk_lp) {
                         capture_pending_logprob_topk(
                             next_tok, engine_verify_topk_logprob_row(engine_, vr.n_accepted));
@@ -4210,11 +4473,27 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             }
             capture_pending_logprob(next_tok, engine_.host_logits());
         } else if (step_greedy_fast && !need_m1_top1) {
-            next_tok = static_cast<int64_t>(engine_.eval_step(static_cast<int32_t>(next_tok), pos, false));
+            if (deepconf_active && !params.return_logprobs) {
+                next_tok = static_cast<int64_t>(engine_.eval_step(
+                    static_cast<int32_t>(next_tok), pos, /*return_logits=*/true));
+                capture_pending_deepconf_logits(next_tok, engine_.host_logits());
+            } else {
+                next_tok = static_cast<int64_t>(engine_.eval_step(static_cast<int32_t>(next_tok), pos, false));
+            }
         } else {
+            const int dc_topk = (deepconf_active && engine_gpu_topk_lp_enabled(engine_))
+                ? static_cast<int>(dc::kDeepConfMaxTopK) : 0;
             next_tok = static_cast<int64_t>(engine_.eval_step_sampled(
                 next_tok, pos,
-                make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit)));
+                make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit),
+                dc_topk));
+            if (deepconf_active) {
+                if (dc_topk > 0) {
+                    capture_pending_deepconf_row(next_tok, engine_verify_topk_logprob_row(engine_, 0));
+                } else {
+                    has_pending_dc_lp = false;
+                }
+            }
         }
         if (use_evict_planner && !clm_eval_ran && !step_grammar) {
             // P2-4: Skip host-sampling grammar/CLM-residual steps so they don't skew T_m1.
@@ -4309,6 +4588,21 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         ? (static_cast<float>(req_spec_accepted) / static_cast<float>(req_spec_verified))
         : 0.0f;
     res.think_tokens = persist_v3_tracker.think_tokens;
+    // W29-4: DeepConf-CB4 + Self-Certainty read-only telemetry.
+    if (deepconf_active && deepconf_coord) {
+        res.deepconf_active = true;
+        const auto& dctr = deepconf_coord->tracker(0);
+        if (dctr.token_count() > 0) {
+            res.deepconf_group_conf = dctr.group_conf();
+            res.deepconf_lowest_group_conf = dctr.effective_lowest_group_conf();
+            res.deepconf_tail_conf = dctr.tail_conf();
+            res.deepconf_self_certainty = dctr.mean_self_certainty();
+        }
+        if (deepconf_entropy_count > 0) {
+            res.deepconf_mean_entropy =
+                deepconf_entropy_sum / static_cast<double>(deepconf_entropy_count);
+        }
+    }
     // W7B: populate shadow-only ThinkBrake telemetry when observed with finite values.
     {
         const auto tb_snap = think_brake.snapshot();
@@ -4635,6 +4929,16 @@ void NemoChonkHttpServer::run_cohort_batch(
         bool pending_from_spec = false; // pending is the bonus/correction token of a drafted round
         bool has_pending_lp = false;
         TokenLogprobEntry pending_lp;   // logprobs of `pending` when the request asked for them
+        // W29-4: DeepConf-CB4 + Self-Certainty per-slot state (inactive by default).
+        bool deepconf_active = false;
+        bool deepconf_prune_active = false;
+        double deepconf_tau = 0.0;
+        uint32_t deepconf_min_tokens = 64;
+        double deepconf_entropy_sum = 0.0;
+        uint64_t deepconf_entropy_count = 0;
+        bool has_pending_dc_lp = false;
+        int64_t pending_dc_token = -1;
+        DeepConfEntryLps pending_dc_lp;
     };
 
     std::vector<BatchRow> rows;
@@ -4648,6 +4952,47 @@ void NemoChonkHttpServer::run_cohort_batch(
         r.res.batch_size = B;
         r.res.park_ms = std::max(0.0, std::chrono::duration<double, std::milli>(
             cohort_close_tp - r.job->join_tp).count());
+    }
+
+    // W29-4: configure one DeepConf coordinator for the coalesced cohort only when
+    // at least one member opted in (per-request deepconf or NEFON_DEEPCONF_ENABLE=1).
+    const bool deepconf_env_enabled = deepconf_env_flag_enabled();
+    const double deepconf_env_tau = deepconf_env_tau_value();
+    std::unique_ptr<dc::DeepConfBatchCoordinator<8>> deepconf_coord;
+    {
+        bool any_deepconf = false;
+        for (BatchRow& r : rows) {
+            const NemoChonkGenParams& p = *r.p;
+            r.deepconf_active = p.deepconf || deepconf_env_enabled;
+            const double req_tau =
+                (std::isfinite(p.deepconf_tau) && p.deepconf_tau > 0.0) ? p.deepconf_tau : 0.0;
+            r.deepconf_tau = (req_tau > 0.0)
+                ? req_tau
+                : ((deepconf_env_tau > 0.0)
+                       ? deepconf_env_tau
+                       : (deepconf_env_enabled ? kDeepConfServerDefaultTau : 0.0));
+            r.deepconf_prune_active = r.deepconf_active && r.deepconf_tau > 0.0 &&
+                ((p.deepconf_prune && req_tau > 0.0) || deepconf_env_enabled);
+            r.deepconf_min_tokens =
+                static_cast<uint32_t>(std::clamp(p.deepconf_min_tokens, 0, 4096));
+            any_deepconf = any_deepconf || r.deepconf_active;
+        }
+        if (any_deepconf) {
+            dc::DeepConfCoordinatorConfig dcfg;
+            deepconf_coord = std::make_unique<dc::DeepConfBatchCoordinator<8>>(dcfg);
+            for (BatchRow& r : rows) {
+                if (!r.deepconf_active || r.slot < 0 || r.slot >= 8) continue;
+                dc::DeepConfTrackerConfig tcfg;
+                tcfg.window = static_cast<uint32_t>(
+                    std::clamp(r.p->deepconf_window, 1, static_cast<int>(dc::kDeepConfMaxWindow)));
+                tcfg.tail_n = std::max<uint32_t>(1u, std::min<uint32_t>(64u, tcfg.window));
+                tcfg.min_tokens = r.deepconf_min_tokens;
+                deepconf_coord->tracker(r.slot).reconfigure(tcfg);
+                if (r.deepconf_prune_active && r.deepconf_tau > 0.0) {
+                    deepconf_coord->set_explicit_threshold(r.deepconf_tau);
+                }
+            }
+        }
     }
 
     auto ms_since = [](std::chrono::steady_clock::time_point t0) {
@@ -4892,6 +5237,10 @@ void NemoChonkHttpServer::run_cohort_batch(
             const auto decode_piece = [this](int64_t tid) {
                 return tok_.decode_one(tid, /*skip_special_tokens=*/false);
             };
+            DeepConfEntryLps shared_init_dc;
+            if (deepconf_coord) {
+                shared_init_dc = deepconf_lps_from_logits(tail_logits, V, -1);
+            }
 
             for (BatchRow& r : rows) {
                 int cap_new = std::min(r.p->max_tokens, ctx_cap - P - 1);
@@ -4914,6 +5263,11 @@ void NemoChonkHttpServer::run_cohort_batch(
                     r.pending_lp = compute_token_logprob_host(
                         tail_logits, V, r.pending, r.p->top_logprobs, decode_piece);
                     r.has_pending_lp = true;
+                }
+                if (r.deepconf_active) {
+                    r.pending_dc_lp = shared_init_dc;
+                    r.pending_dc_token = r.pending;
+                    r.has_pending_dc_lp = r.pending_dc_lp.k > 0;
                 }
                 if (banned_tok >= 0) {
                     r.bias_ids.push_back(banned_tok);
@@ -4955,6 +5309,20 @@ void NemoChonkHttpServer::run_cohort_batch(
                                              static_cast<double>(r.res.spec_verified))
                         : 0.0f;
                 }
+                if (r.deepconf_active && deepconf_coord && r.slot >= 0 && r.slot < 8) {
+                    r.res.deepconf_active = true;
+                    const auto& dctr = deepconf_coord->tracker(r.slot);
+                    if (dctr.token_count() > 0) {
+                        r.res.deepconf_group_conf = dctr.group_conf();
+                        r.res.deepconf_lowest_group_conf = dctr.effective_lowest_group_conf();
+                        r.res.deepconf_tail_conf = dctr.tail_conf();
+                        r.res.deepconf_self_certainty = dctr.mean_self_certainty();
+                    }
+                    if (r.deepconf_entropy_count > 0) {
+                        r.res.deepconf_mean_entropy = r.deepconf_entropy_sum /
+                            static_cast<double>(r.deepconf_entropy_count);
+                    }
+                }
                 *r.job->rng_state = r.rng;
                 if (r.res.aborted && r.res.gen_ids.empty() && r.steps == 0) {
                     cancelled_.fetch_add(1);
@@ -4975,8 +5343,18 @@ void NemoChonkHttpServer::run_cohort_batch(
                 r.gen_ids.push_back(tok);
                 ++r.emitted;
                 if (r.has_pending_lp) {
-                    if (r.pending_lp.token_id == tok) r.res.logprobs.push_back(std::move(r.pending_lp));
+                    if (r.p->return_logprobs && r.pending_lp.token_id == tok) {
+                        r.res.logprobs.push_back(std::move(r.pending_lp));
+                    }
                     r.has_pending_lp = false;
+                }
+                if (r.has_pending_dc_lp) {
+                    if (r.deepconf_active && deepconf_coord && r.slot >= 0 && r.slot < 8 &&
+                        r.pending_dc_token == tok) {
+                        (void)deepconf_push_lps(*deepconf_coord, r.slot, r.pending_dc_lp, V,
+                                                r.deepconf_entropy_sum, r.deepconf_entropy_count);
+                    }
+                    r.has_pending_dc_lp = false;
                 }
                 const bool was_in_think_before_obs = r.tb.in_think;
                 r.tb.observe(tok);
@@ -5077,6 +5455,18 @@ void NemoChonkHttpServer::run_cohort_batch(
                 if (r.emitted >= r.max_new || (suffix_cap > 0 && r.suffix_len + 1 + suf_delta > suffix_cap)) {
                     finalize_row(r, "length", false, false, false);
                     return false;
+                }
+                if (r.deepconf_prune_active && deepconf_coord &&
+                    r.slot >= 0 && r.slot < 8) {
+                    const auto& dctr = deepconf_coord->tracker(r.slot);
+                    if (dctr.token_count() >= r.deepconf_min_tokens && dctr.token_count() > 0) {
+                        const double g = dctr.group_conf();
+                        if (std::isfinite(g) && g < r.deepconf_tau) {
+                            r.res.deepconf_pruned = true;
+                            finalize_row(r, "deepconf_pruned", false, false, false);
+                            return false;
+                        }
+                    }
                 }
 
                 if (allow_force && r.force_toks.empty()) {
@@ -5183,6 +5573,9 @@ void NemoChonkHttpServer::run_cohort_batch(
                         (std::fabs(r.p->frequency_penalty) > 1e-5f);
                     if (has_pen || !r.p->logit_bias.empty()) sampler_plain = false;
                     if (r.p->return_logprobs) lp_top_k = std::max({lp_top_k, 1, r.p->top_logprobs});
+                    if (r.deepconf_active) {
+                        lp_top_k = std::max({lp_top_k, 1, static_cast<int>(dc::kDeepConfMaxTopK)});
+                    }
                     int wk = bmtp_k;
                     if (!r.force_toks.empty()) {
                         wk = 0;
@@ -5253,13 +5646,23 @@ void NemoChonkHttpServer::run_cohort_batch(
                         r.steps += 1;
                         const auto stage_logprob = [&](int j) {
                             r.has_pending_lp = false;
-                            if (!r.p->return_logprobs || !v_res.has_topk_lp) return;
-                            r.pending_lp = topk_logprob_row_to_entry(
-                                v_res.lp_rows[v_res.row_off[k] + j], V, v_res.emitted[k][j],
-                                r.p->top_logprobs, decode_piece);
-                            r.has_pending_lp = true;
+                            r.has_pending_dc_lp = false;
+                            if ((!r.p->return_logprobs && !r.deepconf_active) || !v_res.has_topk_lp) return;
+                            const TopKLogprobRowOut& row = v_res.lp_rows[v_res.row_off[k] + j];
+                            if (r.p->return_logprobs) {
+                                r.pending_lp = topk_logprob_row_to_entry(
+                                    row, V, v_res.emitted[k][j],
+                                    r.p->top_logprobs, decode_piece);
+                                r.has_pending_lp = true;
+                            }
+                            if (r.deepconf_active) {
+                                r.pending_dc_lp = deepconf_lps_from_row(row);
+                                r.pending_dc_token = v_res.emitted[k][j];
+                                r.has_pending_dc_lp = r.pending_dc_lp.k > 0;
+                            }
                         };
                         if (!r.force_toks.empty()) {
+                            r.has_pending_dc_lp = false;
                             if (r.force_pos < r.force_toks.size()) {
                                 r.pending = r.force_toks[r.force_pos++];
                             } else {
@@ -5290,21 +5693,45 @@ void NemoChonkHttpServer::run_cohort_batch(
                         }
                     }
                 } else {
-                    engine_forward_batch_decode(
-                        engine_,
-                        slot_ids.data(),
-                        step_toks.data(),
-                        step_suf_lens.data(),
-                        P,
-                        active_B,
-                        all_greedy,
-                        all_greedy ? nullptr : row_sp.data(),
-                        out_toks.data());
+                    bool want_dc_logits = false;
+                    for (int k = 0; k < active_B; ++k) {
+                        const BatchRow& r = rows[static_cast<size_t>(active[static_cast<size_t>(k)])];
+                        if (r.deepconf_active) {
+                            want_dc_logits = true;
+                            break;
+                        }
+                    }
+                    bool got_dc_logits = false;
+                    if (want_dc_logits) {
+                        got_dc_logits = engine_forward_batch_decode_with_logits(
+                            engine_,
+                            slot_ids.data(),
+                            step_toks.data(),
+                            step_suf_lens.data(),
+                            P,
+                            active_B,
+                            all_greedy,
+                            all_greedy ? nullptr : row_sp.data(),
+                            out_toks.data());
+                    } else {
+                        engine_forward_batch_decode(
+                            engine_,
+                            slot_ids.data(),
+                            step_toks.data(),
+                            step_suf_lens.data(),
+                            P,
+                            active_B,
+                            all_greedy,
+                            all_greedy ? nullptr : row_sp.data(),
+                            out_toks.data());
+                    }
 
                     for (int k = 0; k < active_B; ++k) {
                         BatchRow& r = rows[static_cast<size_t>(active[static_cast<size_t>(k)])];
                         r.suffix_len += 1;
                         r.steps += 1;
+                        r.has_pending_lp = false;
+                        r.has_pending_dc_lp = false;
                         if (r.force_pos < r.force_toks.size()) {
                             r.pending = r.force_toks[r.force_pos++];
                         } else if (!r.force_toks.empty()) {
@@ -5314,6 +5741,15 @@ void NemoChonkHttpServer::run_cohort_batch(
                             r.pending = static_cast<int64_t>(out_toks[static_cast<size_t>(k)]);
                         } else {
                             r.pending = static_cast<int64_t>(out_toks[static_cast<size_t>(k)]);
+                        }
+                        if (r.deepconf_active && got_dc_logits &&
+                            r.pending == static_cast<int64_t>(out_toks[static_cast<size_t>(k)])) {
+                            const float* row_lg = engine_verify_row_logits(engine_, k, V);
+                            if (row_lg) {
+                                r.pending_dc_lp = deepconf_lps_from_logits(row_lg, V, r.pending);
+                                r.pending_dc_token = r.pending;
+                                r.has_pending_dc_lp = r.pending_dc_lp.k > 0;
+                            }
                         }
                     }
                 }
@@ -7156,6 +7592,14 @@ void NemoChonkHttpServer::run() {
             params.return_logprobs = lp_opts.enabled;
             params.top_logprobs = lp_opts.top_logprobs;
         }
+        {
+            const OpenAIDeepConfOptions dc_opts = parse_openai_deepconf_options(body);
+            params.deepconf = dc_opts.deepconf;
+            params.deepconf_tau = dc_opts.tau;
+            params.deepconf_window = dc_opts.window;
+            params.deepconf_min_tokens = dc_opts.min_tokens;
+            params.deepconf_prune = dc_opts.prune;
+        }
         params.reasoning_effort = eff_norm;
         const auto req_rc = rt_cfg_.load();
         params.start_in_think = (eff_res.effective_effort != "none");
@@ -7411,6 +7855,7 @@ void NemoChonkHttpServer::run() {
                 resp["timings"], gres.infgram_queries, gres.infgram_hits,
                 gres.infgram_ood_skips, gres.infgram_hit_rate);
             append_batch_timing_json(resp["timings"], gres);
+            append_deepconf_timings_json(resp["timings"], gres);
             set_prefix_hit_headers(res, prompt_ids.size(), gres.prefix_hit);
             set_cache_breakpoint_header(res, cache_break_offsets);
             res.set_content(safe_json_dump(resp), "application/json");
@@ -7668,6 +8113,7 @@ void NemoChonkHttpServer::run() {
                             uj["timings"], gres.infgram_queries, gres.infgram_hits,
                             gres.infgram_ood_skips, gres.infgram_hit_rate);
                         append_batch_timing_json(uj["timings"], gres);
+                        append_deepconf_timings_json(uj["timings"], gres);
                         std::string uline = "data: " + safe_json_dump(uj) + "\n\n";
                         (void)sink.write(uline.data(), uline.size());
                     }

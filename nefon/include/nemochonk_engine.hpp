@@ -674,7 +674,16 @@ private:
         kProfNorms = 4,
         kProfLmHead = 5,
         kProfOther = 6,
-        kNumProfPhases = 7
+        // ---- Wave-29 WS-A-1: DSA sub-buckets (APPENDED; indices 0..6 are untouched) ----
+        // kProfDsa stays the residual bucket for DSA code that is not covered by a sub-mark
+        // (e.g. the W14-4 unpinned-mmap pageable branch, or an early return). The printed
+        // dsa= figure is the sum of kProfDsa + the four sub-buckets, so it stays directly
+        // comparable with pre-Wave-29 prefill-prof lines.
+        kProfDsaKvStage = 7,  // DSA KV quant-store / host-KV staging issued before the indexer
+        kProfDsaProj    = 8,  // indexer q/k/weights projections + dsa_idx_q_prepare
+        kProfDsaIdx     = 9,  // indexer-K store + k2/SID/PB64 scan + exact top-k
+        kProfDsaMqa     = 10, // sparse MQA (FA2) + union/host-KV staging + next-layer prefetch
+        kNumProfPhases = 11
     };
     static constexpr int PROF_EVENT_CAP = 768;
 
@@ -2059,6 +2068,29 @@ private:
     int guest_parked_slot_ = -1;
     int pending_hot_resume_slot_ = -1;
     int guest_max_extent_ = 0;
+
+    // ---- Wave-29 WS-A-2: fused prefill MTP-KV populate (append-only, end of private section) ----
+    // [mtp_kv_batch_cap_ + 1, dim] FP32 staging that splices the previous chunk's
+    // d_last_trunk_hidden_ (row 0) in front of d_mixed_[0 .. cm-2] so the whole readout
+    // slice becomes ONE contiguous h_prev pointer. This removes the degenerate count=1
+    // populate_mtp_kv_batch() call (~11 launches + a full M=1 mtp_linear weight dequant per
+    // slice, ~44 wasted M=1 launches per 1K tokens at M_wide=1024 / S=256).
+    //
+    // Deliberately allocated with cudaMalloc OUTSIDE arena_ (the .mslot v3 "pattern 1" of
+    // the Wave-29 plan §1.7): the arena layout and therefore the .mslot v3 fingerprint stay
+    // byte-identical, so no cached .mslot is invalidated. 3.01 MiB at mtp_kv_batch_cap_=256.
+    float* ws_a_d_mtp_hprev_ = nullptr;
+    size_t ws_a_mtp_hprev_rows_ = 0;
+
+    // ---- Wave-29 WS-D-2: opt-in 3 -> 1 decode graph collapse per MoE block ----
+    // NEFON_DECODE_BLOCK_GRAPH_FUSE=1 (default 0 = OFF, bit-for-bit the legacy path).
+    // One cudaGraphExec per block holding Graph A + Graph B + Graph C back to back. Only
+    // ever taken when moe_pool_.is_strict_full_vram_exl3() proves that both host calls that
+    // sit between the three graphs (begin_route_m1_async / finish_m1_layer) are no-ops, so
+    // the merged capture is launch-for-launch identical to the 3-graph sequence.
+    // MUST be invalidated wherever m1_graph_{a,b,c}_ are (it contains all three).
+    bool ws_d_decode_block_graph_fuse_ = false;
+    std::vector<cudaGraphExec_t> ws_d_m1_graph_abc_;
 };
 
 // Test entry point forwarding directly to the engine's internal two-stage argmax launcher.

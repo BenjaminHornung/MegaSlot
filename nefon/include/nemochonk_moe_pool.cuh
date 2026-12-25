@@ -181,6 +181,54 @@ public:
     void set_s2_redirect_thresh(float thresh) { s2_redirect_thresh_ = (thresh > 0.0f) ? thresh : 0.0f; }
     float s2_redirect_thresh() const { return s2_redirect_thresh_; }
     void set_super_expert_mask(int layer_idx, const uint32_t* host_mask_16_u32);
+
+    // CG-ASS (Confidence-Gated Asymmetric Speculation) marginal-utility rule:
+    //   delta_u = alpha_hat + infgram_bonus * (infgram_suffix_len > 0 ? 1 : 0) - tau_moe > 0.
+    // Zero-cost host/device inline helper for per-slot / per-branch admission before graphed verify.
+    static constexpr bool cg_ass_marginal_utility_allow(
+        float alpha_hat,
+        float tau_moe,
+        uint32_t infgram_suffix_len = 0,
+        float infgram_bonus = 0.0f) noexcept
+    {
+        const float eff_alpha = alpha_hat + ((infgram_suffix_len > 0u) ? infgram_bonus : 0.0f);
+        return (eff_alpha - tau_moe) > 0.0f;
+    }
+
+    // Graph-safe, zero-allocation CG-ASS dead-lane sentinel & optional MoE-Spec expert-union cap.
+    //   - Inactive speculative draft lanes (depth >= 1) get topk_ids[m, k] = -1 and
+    //     topk_weights[m, k] = 0.0f for all k in [0, K), with NO renormalization on dead rows
+    //     and ZERO extra expert weight bytes loaded in fixed-shape M = B*(K+1) HIP Graphs.
+    //   - Root / depth == 0 rows are ALWAYS kept active and 0-ULP bit-exact.
+    //   - Depth resolution for row m in [0, M):
+    //       1) d_row_depth != nullptr  -> depth = d_row_depth[m], is_root = (depth == 0)
+    //       2) rows_per_slot > 0       -> depth = m % rows_per_slot, is_root = (depth == 0)
+    //       3) otherwise               -> depth unknown (dead-lane mask obeys d_token_active[m];
+    //                                     MoE-Spec refuses to prune any row whose depth is unknown)
+    //   - Non-root row m is active iff:
+    //       (d_slot_spec_active == nullptr || rows_per_slot <= 0 ||
+    //        d_slot_spec_active[m / rows_per_slot] != 0) &&
+    //       (d_token_active == nullptr || d_token_active[m] != 0).
+    //   - max_union_experts:
+    //       * < 0  : disabled (Mode A, 100% lossless exact routing on all active rows).
+    //       * == 0 : strict zero-extra-expert Mode B (active draft lanes keep only U_root experts).
+    //       * > 0  : MoE-Spec union cap (all U_root experts preserved + up to max(0, cap - |U_root|)
+    //                highest-aggregate-weight draft experts; dropped experts inside a live draft row
+    //                are set to (-1, 0.0f) and surviving weights are renormalized to orig_sum).
+    //   - d_out_active_rows: optional [1] device output counting active rows (may be nullptr).
+    static void apply_cg_ass_dead_lane_mask(
+        int32_t* d_topk_ids,
+        float* d_topk_weights,
+        int M,
+        int K,
+        int E,
+        cudaStream_t stream,
+        const uint8_t* d_slot_spec_active = nullptr,
+        int rows_per_slot = 0,
+        const uint8_t* d_token_active = nullptr,
+        const int32_t* d_row_depth = nullptr,
+        int max_union_experts = -1,
+        int32_t* d_out_active_rows = nullptr);
     bool pure_lru_enabled() const { return use_pure_lru_; }
     bool belady_evict_enabled() const { return belady_evict_enabled_; }
     bool cpu_verify_miss_enabled() const { return cpu_verify_miss_enabled_; }

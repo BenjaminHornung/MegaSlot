@@ -1115,6 +1115,551 @@ private:
     std::vector<std::array<double, kMaxExperts>> spec_history_;
 };
 
+// ----------------------------------------------------------------------------
+// IM-Pack16: Zero-Allocation M <= 16 Hybrid (1-Step MTP + CPU InfGram)
+//            Tree Packer with Exact Ancestor Bitmasks (uint16_t[16])
+// ----------------------------------------------------------------------------
+// Designed for Wave-29B hookup in nemochonk_engine.cu:
+//   - Caps serial GPU MTP drafting at 1 step.
+//   - Overlaps CPU InfGram S_0 query (from ctx) with the GPU MTP step, then
+//     chains S_1 (from ctx + [MTP_top1]) + optional alt/recycle branches.
+//   - Deduplicates shared prefixes into a compact trie inside M <= 16 slots,
+//     BFS-canonicalizes nodes so children are strictly contiguous, parent[i] < i,
+//     depth[i] is non-decreasing, and parent_mask[i] holds the exact ancestor
+//     bitmask (bit j == 1 iff j is an ancestor of i, including i and root 0).
+//   - Exports spec_active[16] and row_depth_i32[16] directly consumable by
+//     NemoChonkMoePool::apply_cg_ass_dead_lane_mask(...) for fixed-M=16 graphs.
+//   - Zero heap allocations anywhere in the hot path.
+
+inline constexpr uint32_t kImPack16MaxNodes      = 16;
+inline constexpr uint32_t kImPack16MaxBranchLen  = 15;
+inline constexpr uint32_t kImPack16MaxBranches   = 8;
+
+enum class ImPack16Source : uint8_t {
+    Root            = 0,
+    MtpTop1         = 1,
+    InfGramRoot     = 2, // S_0: continuation from context ending at root_tok
+    InfGramAfterMtp = 3, // S_1: continuation from context + [mtp_tok]
+    Recycle         = 4, // R_0: optional Token Recycling fallback chain
+    InfGramAlt      = 5, // Secondary next_tok branch from InfGram slot
+};
+
+struct ImPack16Chain {
+    uint32_t       tokens[kImPack16MaxBranchLen]{};
+    uint8_t        len         = 0;
+    int8_t         attach_node = 0; // 0 = root, 1 = MTP_top1 (skipped if !has_mtp)
+    ImPack16Source source      = ImPack16Source::InfGramRoot;
+    float          base_conf   = 0.5f;
+    float          decay       = 0.90f; // multiplicative confidence decay per step
+};
+
+struct ImPack16Config {
+    uint32_t max_nodes           = kImPack16MaxNodes; // clamped to [1, 16]
+    uint32_t max_s0_len          = 8;
+    uint32_t max_s1_len          = 8;
+    uint32_t max_alt_branches    = 2;
+    uint32_t max_alt_len         = 3;
+    uint32_t min_infgram_count   = 1;
+    uint32_t min_infgram_scale_k = 4;
+    float    min_branch_conf     = 0.0f;
+    bool     interleave_s1_first = true;
+    bool     pad_fixed_m16       = false;
+};
+
+struct ImPack16Tree {
+    uint32_t       num_nodes                      = 0; // real packed nodes in [1, 16]
+    uint32_t       max_depth                      = 0; // max depth from root (0..15)
+    uint32_t       tokens[kImPack16MaxNodes]{};        // tokens[0] = root
+    int8_t         parent[kImPack16MaxNodes]{};        // -1 for root, else 0..i-1
+    uint8_t        depth[kImPack16MaxNodes]{};         // 0 for root, depth[parent[i]] + 1
+    uint16_t       parent_mask[kImPack16MaxNodes]{};   // bit j=1 iff j is ancestor of i (incl. i & 0)
+    uint8_t        first_child[kImPack16MaxNodes]{};   // contiguous child range start
+    uint8_t        num_children[kImPack16MaxNodes]{};  // out-degree
+    uint8_t        child_rank[kImPack16MaxNodes]{};    // sibling rank [0..num_children[p]-1]
+    ImPack16Source source[kImPack16MaxNodes]{};        // provenance tag per node
+    float          node_conf[kImPack16MaxNodes]{};     // merged confidence in [0, 1]
+    uint8_t        spec_active[kImPack16MaxNodes]{};   // 1 for packed nodes, 0 for unused/pad
+    int32_t        row_depth_i32[kImPack16MaxNodes]{}; // direct CG-ASS d_row_depth[M] view
+    int32_t        branch_id[kImPack16MaxNodes]{};     // -1 root, 0 MTP, 1+ branch index
+    uint8_t        mtp_node                       = 0; // canonical node id of MTP_top1 (1 if present)
+    uint8_t        num_infgram_nodes              = 0;
+    uint8_t        num_recycle_nodes              = 0;
+    uint8_t        dedup_merged                   = 0;
+
+    constexpr bool has_ancestor(uint32_t node, uint32_t candidate_ancestor) const noexcept {
+        if (node >= num_nodes || candidate_ancestor >= num_nodes) return false;
+        return ((parent_mask[node] >> candidate_ancestor) & 1u) != 0u;
+    }
+
+    constexpr bool is_tree_causal(int key_pos, int eff_past, int query_node) const noexcept {
+        if (key_pos < 0 || query_node < 0 || query_node >= static_cast<int>(num_nodes)) {
+            return false;
+        }
+        if (key_pos < eff_past) return true;
+        const int s = key_pos - eff_past;
+        return (s < static_cast<int>(kImPack16MaxNodes)) &&
+               (((parent_mask[query_node] >> s) & 1u) != 0u);
+    }
+
+    constexpr uint32_t ancestor_path(uint32_t node,
+                                     uint32_t out_path[kImPack16MaxNodes]) const noexcept {
+        if (node >= num_nodes) return 0;
+        uint32_t rev[kImPack16MaxNodes]{};
+        uint32_t len = 0;
+        int cur = static_cast<int>(node);
+        while (cur >= 0 && len < kImPack16MaxNodes) {
+            rev[len++] = static_cast<uint32_t>(cur);
+            cur = parent[cur];
+        }
+        for (uint32_t i = 0; i < len; ++i) {
+            out_path[i] = rev[len - 1u - i];
+        }
+        return len;
+    }
+
+    constexpr int32_t find_child(uint32_t parent_node, uint32_t tok) const noexcept {
+        if (parent_node >= num_nodes) return -1;
+        const uint32_t beg = first_child[parent_node];
+        const uint32_t end = beg + num_children[parent_node];
+        for (uint32_t c = beg; c < end && c < num_nodes; ++c) {
+            if (tokens[c] == tok) return static_cast<int32_t>(c);
+        }
+        return -1;
+    }
+
+    // Exact greedy verification walk against target_argmax[0..num_nodes-1].
+    // Emits accepted draft tokens + final bonus token into out_emitted_tokens[0..n-1]
+    // and the accepted node path (starting at root 0) into out_path_nodes[0..n-1]
+    // (guaranteed out_path_nodes[t] >= t for clobber-free in-place KV compaction).
+    constexpr uint32_t verify_greedy_path(
+        const uint32_t* target_argmax,
+        uint32_t out_emitted_tokens[kImPack16MaxNodes],
+        uint32_t out_path_nodes[kImPack16MaxNodes]) const noexcept
+    {
+        if (!target_argmax || num_nodes == 0) return 0;
+        uint32_t cur = 0;
+        uint32_t n_emit = 0;
+        out_path_nodes[0] = 0;
+        while (n_emit < kImPack16MaxNodes) {
+            const uint32_t pred = target_argmax[cur];
+            out_emitted_tokens[n_emit] = pred;
+            ++n_emit;
+            const int32_t nxt = find_child(cur, pred);
+            if (nxt < 0) break;
+            cur = static_cast<uint32_t>(nxt);
+            if (n_emit < kImPack16MaxNodes) {
+                out_path_nodes[n_emit] = cur;
+            }
+        }
+        return n_emit;
+    }
+};
+
+namespace detail {
+
+inline float clamp_unit_conf(float c) noexcept {
+    if (!std::isfinite(c) || c <= 0.0f) return 0.0f;
+    return (c >= 1.0f) ? 1.0f : c;
+}
+
+inline float merge_noisy_or(float a, float b) noexcept {
+    const float ca = clamp_unit_conf(a);
+    const float cb = clamp_unit_conf(b);
+    return 1.0f - (1.0f - ca) * (1.0f - cb);
+}
+
+inline float slot_empirical_conf(const ContinuationSlot& slot) noexcept {
+    if (slot.total_count == 0) return 0.0f;
+    uint32_t best_cnt = 0;
+    uint64_t denom = 0;
+    for (uint32_t i = 0; i < kMaxNextTokens; ++i) {
+        if (slot.next_cnt[i] == 0) break;
+        denom += slot.next_cnt[i];
+        if (slot.next_cnt[i] > best_cnt) best_cnt = slot.next_cnt[i];
+    }
+    if (denom == 0) return 0.0f;
+    const float p_top = static_cast<float>(best_cnt) / static_cast<float>(denom);
+    const float scale_boost = (slot.scale_k >= 16) ? 1.0f : ((slot.scale_k >= 8) ? 0.90f : 0.75f);
+    const float support = std::min(1.0f, static_cast<float>(slot.total_count) / 4.0f);
+    return clamp_unit_conf(p_top * scale_boost * (0.5f + 0.5f * support));
+}
+
+inline void fill_impack16_chain_from_slot(
+    const ContinuationSlot& slot,
+    int8_t attach_node,
+    ImPack16Source source,
+    uint32_t max_len,
+    const ImPack16Config& cfg,
+    ImPack16Chain& out_chain) noexcept
+{
+    out_chain = ImPack16Chain{};
+    if (slot.total_count < cfg.min_infgram_count || slot.scale_k < cfg.min_infgram_scale_k) {
+        return;
+    }
+    const float conf = slot_empirical_conf(slot);
+    if (conf < cfg.min_branch_conf) return;
+    const uint32_t n = std::min<uint32_t>({
+        static_cast<uint32_t>(slot.draft_len),
+        max_len,
+        kImPack16MaxBranchLen
+    });
+    if (n == 0) return;
+    out_chain.attach_node = attach_node;
+    out_chain.source      = source;
+    out_chain.base_conf   = conf;
+    out_chain.decay       = (slot.scale_k >= 16) ? 0.95f : ((slot.scale_k >= 8) ? 0.90f : 0.82f);
+    out_chain.len         = static_cast<uint8_t>(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        out_chain.tokens[i] = slot.draft_tok[i];
+    }
+}
+
+} // namespace detail
+
+// Pure zero-allocation M <= 16 trie/tree packer combining 1-step MTP + up to 8 draft chains.
+// Deduplicates shared prefixes, interleaves S_1/S_0 when enabled so neither chain starves the
+// other, and BFS-canonicalizes node order so children are contiguous and parent_mask[16] is exact.
+inline void pack_impack16_tree(
+    uint32_t root_tok,
+    bool has_mtp,
+    uint32_t mtp_tok,
+    float mtp_conf,
+    const ImPack16Chain* branches,
+    size_t num_branches,
+    ImPack16Tree& out_tree,
+    const ImPack16Config& cfg = ImPack16Config{}) noexcept
+{
+    out_tree = ImPack16Tree{};
+    const uint32_t cap = std::clamp<uint32_t>(cfg.max_nodes, 1u, kImPack16MaxNodes);
+
+    // Scratch build table (strictly stack-resident, zero heap allocs).
+    uint32_t       b_tok[kImPack16MaxNodes]{};
+    int8_t         b_par[kImPack16MaxNodes]{};
+    uint8_t        b_dep[kImPack16MaxNodes]{};
+    ImPack16Source b_src[kImPack16MaxNodes]{};
+    float          b_cnf[kImPack16MaxNodes]{};
+    int32_t        b_bid[kImPack16MaxNodes]{};
+    uint32_t       b_cnt = 1;
+    uint8_t        dedup_merged = 0;
+
+    b_tok[0] = root_tok;
+    b_par[0] = -1;
+    b_dep[0] = 0;
+    b_src[0] = ImPack16Source::Root;
+    b_cnf[0] = 1.0f;
+    b_bid[0] = -1;
+
+    uint32_t raw_mtp_idx = 0;
+    if (has_mtp && cap > 1) {
+        raw_mtp_idx = 1;
+        b_tok[1] = mtp_tok;
+        b_par[1] = 0;
+        b_dep[1] = 1;
+        b_src[1] = ImPack16Source::MtpTop1;
+        b_cnf[1] = detail::clamp_unit_conf(mtp_conf);
+        b_bid[1] = 0;
+        b_cnt = 2;
+    }
+
+    auto find_raw_child = [&](uint32_t p, uint32_t tok) noexcept -> int32_t {
+        for (uint32_t i = p + 1; i < b_cnt; ++i) {
+            if (b_par[i] == static_cast<int8_t>(p) && b_tok[i] == tok) {
+                return static_cast<int32_t>(i);
+            }
+        }
+        return -1;
+    };
+
+    auto insert_step = [&](uint32_t parent_idx, uint32_t tok, ImPack16Source src,
+                           float conf, int32_t bid) noexcept -> int32_t {
+        if (parent_idx >= b_cnt) return -1;
+        const int32_t existing = find_raw_child(parent_idx, tok);
+        if (existing >= 0) {
+            b_cnf[existing] = detail::merge_noisy_or(b_cnf[existing], conf);
+            if (dedup_merged < 255u) ++dedup_merged;
+            return existing;
+        }
+        if (b_cnt >= cap) return -1;
+        const uint32_t id = b_cnt++;
+        b_tok[id] = tok;
+        b_par[id] = static_cast<int8_t>(parent_idx);
+        b_dep[id] = static_cast<uint8_t>(b_dep[parent_idx] + 1u);
+        b_src[id] = src;
+        b_cnf[id] = detail::clamp_unit_conf(conf);
+        b_bid[id] = bid;
+        return static_cast<int32_t>(id);
+    };
+
+    const size_t n_br = (branches != nullptr) ? std::min<size_t>(num_branches, kImPack16MaxBranches) : 0;
+    int32_t cur_node[kImPack16MaxBranches]{};
+    uint8_t cur_pos[kImPack16MaxBranches]{};
+    float   cur_conf[kImPack16MaxBranches]{};
+    bool    br_done[kImPack16MaxBranches]{};
+
+    for (size_t b = 0; b < n_br; ++b) {
+        const ImPack16Chain& ch = branches[b];
+        if (ch.len == 0) {
+            br_done[b] = true;
+            continue;
+        }
+        const float bc = detail::clamp_unit_conf(ch.base_conf);
+        if (bc < cfg.min_branch_conf) {
+            br_done[b] = true;
+            continue;
+        }
+        if (ch.attach_node == 0) {
+            cur_node[b] = 0;
+        } else if (ch.attach_node == 1 && raw_mtp_idx > 0) {
+            cur_node[b] = static_cast<int32_t>(raw_mtp_idx);
+        } else {
+            br_done[b] = true;
+            continue;
+        }
+        cur_pos[b] = 0;
+        cur_conf[b] = bc;
+    }
+
+    auto advance_branch = [&](size_t b) noexcept -> bool {
+        if (br_done[b]) return false;
+        const ImPack16Chain& ch = branches[b];
+        if (cur_pos[b] >= ch.len || cur_pos[b] >= kImPack16MaxBranchLen) {
+            br_done[b] = true;
+            return false;
+        }
+        const float step_conf = detail::clamp_unit_conf(cur_conf[b]);
+        if (step_conf < cfg.min_branch_conf) {
+            br_done[b] = true;
+            return false;
+        }
+        const int32_t nxt = insert_step(
+            static_cast<uint32_t>(cur_node[b]),
+            ch.tokens[cur_pos[b]],
+            ch.source,
+            step_conf,
+            static_cast<int32_t>(b + 1));
+        if (nxt < 0) {
+            br_done[b] = true;
+            return false;
+        }
+        cur_node[b] = nxt;
+        ++cur_pos[b];
+        const float d = std::clamp(ch.decay, 0.0f, 1.0f);
+        cur_conf[b] = step_conf * d;
+        if (cur_pos[b] >= ch.len) br_done[b] = true;
+        return true;
+    };
+
+    if (cfg.interleave_s1_first && n_br > 0) {
+        // Interleave S_1 / S_0 primary InfGram chains round-robin so both get deep coverage
+        // when they disagree and total budget is capped at M <= 16.
+        int32_t idx_s1 = -1;
+        int32_t idx_s0 = -1;
+        for (size_t b = 0; b < n_br; ++b) {
+            if (br_done[b]) continue;
+            if (idx_s1 < 0 && branches[b].source == ImPack16Source::InfGramAfterMtp) {
+                idx_s1 = static_cast<int32_t>(b);
+            } else if (idx_s0 < 0 && branches[b].source == ImPack16Source::InfGramRoot) {
+                idx_s0 = static_cast<int32_t>(b);
+            }
+        }
+        bool progressed = true;
+        while (progressed && (idx_s1 >= 0 || idx_s0 >= 0)) {
+            progressed = false;
+            if (idx_s1 >= 0 && advance_branch(static_cast<size_t>(idx_s1))) progressed = true;
+            if (idx_s0 >= 0 && advance_branch(static_cast<size_t>(idx_s0))) progressed = true;
+        }
+    }
+
+    // Drain any remaining branches (or all branches sequentially when interleave_s1_first=false).
+    for (size_t b = 0; b < n_br; ++b) {
+        while (!br_done[b]) {
+            if (!advance_branch(b)) break;
+        }
+    }
+
+    // BFS canonicalization: guarantees
+    //   1) node 0 is root (and node 1 is MTP_top1 if present),
+    //   2) parent[i] < i and depth[i] is non-decreasing,
+    //   3) children of every node occupy contiguous indices [first_child, first_child + num_children).
+    uint32_t bfs_order[kImPack16MaxNodes]{};
+    int8_t   raw_to_canon[kImPack16MaxNodes]{};
+    for (uint32_t i = 0; i < kImPack16MaxNodes; ++i) raw_to_canon[i] = -1;
+
+    uint32_t q_head = 0;
+    uint32_t q_tail = 0;
+    bfs_order[q_tail++] = 0;
+    raw_to_canon[0] = 0;
+    while (q_head < q_tail) {
+        const uint32_t u = bfs_order[q_head++];
+        for (uint32_t c = u + 1; c < b_cnt; ++c) {
+            if (b_par[c] == static_cast<int8_t>(u)) {
+                raw_to_canon[c] = static_cast<int8_t>(q_tail);
+                bfs_order[q_tail++] = c;
+            }
+        }
+    }
+
+    out_tree.num_nodes = q_tail;
+    out_tree.dedup_merged = dedup_merged;
+    uint32_t max_d = 0;
+    uint8_t n_ig = 0;
+    uint8_t n_rc = 0;
+    for (uint32_t ci = 0; ci < q_tail; ++ci) {
+        const uint32_t ri = bfs_order[ci];
+        out_tree.tokens[ci]        = b_tok[ri];
+        out_tree.source[ci]        = b_src[ri];
+        out_tree.node_conf[ci]     = b_cnf[ri];
+        out_tree.branch_id[ci]     = b_bid[ri];
+        out_tree.spec_active[ci]   = 1u;
+        if (ci == 0) {
+            out_tree.parent[0]        = -1;
+            out_tree.depth[0]         = 0;
+            out_tree.row_depth_i32[0] = 0;
+            out_tree.parent_mask[0]   = 1u;
+        } else {
+            const int8_t cp = raw_to_canon[static_cast<uint32_t>(b_par[ri])];
+            const uint32_t cpu = static_cast<uint32_t>(cp);
+            const uint8_t d = static_cast<uint8_t>(out_tree.depth[cpu] + 1u);
+            out_tree.parent[ci]        = cp;
+            out_tree.depth[ci]         = d;
+            out_tree.row_depth_i32[ci] = static_cast<int32_t>(d);
+            out_tree.parent_mask[ci]   = static_cast<uint16_t>(out_tree.parent_mask[cpu] | (1u << ci));
+            if (out_tree.num_children[cpu] == 0) {
+                out_tree.first_child[cpu] = static_cast<uint8_t>(ci);
+            }
+            out_tree.child_rank[ci] = out_tree.num_children[cpu];
+            out_tree.num_children[cpu] = static_cast<uint8_t>(out_tree.num_children[cpu] + 1u);
+            if (d > max_d) max_d = d;
+        }
+        if (out_tree.source[ci] == ImPack16Source::InfGramRoot ||
+            out_tree.source[ci] == ImPack16Source::InfGramAfterMtp ||
+            out_tree.source[ci] == ImPack16Source::InfGramAlt) {
+            ++n_ig;
+        } else if (out_tree.source[ci] == ImPack16Source::Recycle) {
+            ++n_rc;
+        }
+    }
+    out_tree.max_depth         = max_d;
+    out_tree.mtp_node          = (raw_mtp_idx > 0 && raw_to_canon[raw_mtp_idx] >= 0)
+                                 ? static_cast<uint8_t>(raw_to_canon[raw_mtp_idx])
+                                 : 0u;
+    out_tree.num_infgram_nodes = n_ig;
+    out_tree.num_recycle_nodes = n_rc;
+
+    if (cfg.pad_fixed_m16) {
+        for (uint32_t ci = q_tail; ci < kImPack16MaxNodes; ++ci) {
+            out_tree.tokens[ci]        = root_tok;
+            out_tree.parent[ci]        = 0;
+            out_tree.depth[ci]         = 1;
+            out_tree.row_depth_i32[ci] = 1;
+            out_tree.parent_mask[ci]   = static_cast<uint16_t>(1u | (1u << ci));
+            out_tree.spec_active[ci]   = 0u;
+            out_tree.branch_id[ci]     = -1;
+        }
+    }
+}
+
+// End-to-end zero-allocation IM-Pack16 builder directly querying InfGramIndex.
+// Callers overlapping S_0 with the GPU MTP step may pass `prefetched_s0` (non-null)
+// so only S_1 (from ctx + [mtp_tok]) runs after the MTP step completes.
+// Assumption: when ctx_len > 0, ctx_toks[ctx_len - 1] == root_tok.
+inline void build_impack16_from_index(
+    const InfGramIndex& index,
+    const uint32_t* ctx_toks,
+    size_t ctx_len,
+    uint32_t root_tok,
+    bool has_mtp,
+    uint32_t mtp_tok,
+    float mtp_conf,
+    ImPack16Tree& out_tree,
+    const ImPack16Config& cfg = ImPack16Config{},
+    const ContinuationSlot* prefetched_s0 = nullptr,
+    const uint32_t* recycle_toks = nullptr,
+    size_t recycle_len = 0,
+    float recycle_conf = 0.25f,
+    bool force_in_memory = false)
+{
+    ImPack16Chain branches[kImPack16MaxBranches]{};
+    size_t n_br = 0;
+
+    // 1) S_0: continuation from current context ending at root_tok
+    ContinuationSlot s0_local{};
+    bool has_s0 = false;
+    if (prefetched_s0 != nullptr) {
+        s0_local = *prefetched_s0;
+        has_s0 = (s0_local.draft_len > 0);
+    } else if (ctx_toks != nullptr && ctx_len > 0) {
+        has_s0 = index.query_position(ctx_toks, ctx_len, s0_local, nullptr, force_in_memory);
+    }
+
+    // 2) S_1: speculative suffix continuation from context + [mtp_tok] (stack-only <= 32 tokens!)
+    ContinuationSlot s1_local{};
+    bool has_s1 = false;
+    if (has_mtp && ctx_toks != nullptr && ctx_len > 0) {
+        uint32_t s1_ctx[32]{};
+        const size_t keep = std::min<size_t>(ctx_len, 31u);
+        const size_t start = ctx_len - keep;
+        for (size_t i = 0; i < keep; ++i) s1_ctx[i] = ctx_toks[start + i];
+        s1_ctx[keep] = mtp_tok;
+        has_s1 = index.query_position(s1_ctx, keep + 1u, s1_local, nullptr, force_in_memory);
+    }
+
+    if (has_s1 && n_br < kImPack16MaxBranches) {
+        detail::fill_impack16_chain_from_slot(
+            s1_local, /*attach_node=*/1, ImPack16Source::InfGramAfterMtp,
+            cfg.max_s1_len, cfg, branches[n_br]);
+        if (branches[n_br].len > 0) ++n_br;
+    }
+    if (has_s0 && n_br < kImPack16MaxBranches) {
+        detail::fill_impack16_chain_from_slot(
+            s0_local, /*attach_node=*/0, ImPack16Source::InfGramRoot,
+            cfg.max_s0_len, cfg, branches[n_br]);
+        if (branches[n_br].len > 0) ++n_br;
+    }
+
+    // 3) Secondary InfGram next_tok sibling branches (when slot offers distinct high-prob alternatives)
+    uint32_t alts_added = 0;
+    auto push_slot_alts = [&](const ContinuationSlot& sl, int8_t attach) noexcept {
+        if (sl.total_count < cfg.min_infgram_count || sl.scale_k < cfg.min_infgram_scale_k) return;
+        const uint32_t n_nxt = sl.num_next();
+        for (uint32_t i = 0; i < n_nxt && alts_added < cfg.max_alt_branches && n_br < kImPack16MaxBranches; ++i) {
+            const uint32_t cand = sl.next_tok[i];
+            if (sl.draft_len > 0 && cand == sl.draft_tok[0]) continue;
+            const float prob = static_cast<float>(sl.empirical_prob(cand));
+            if (prob < cfg.min_branch_conf) continue;
+            ImPack16Chain& ch = branches[n_br++];
+            ch.attach_node = attach;
+            ch.source      = ImPack16Source::InfGramAlt;
+            ch.base_conf   = prob;
+            ch.decay       = 0.80f;
+            ch.tokens[0]   = cand;
+            ch.len         = 1;
+            ++alts_added;
+        }
+    };
+    if (has_s1 && cfg.max_alt_branches > 0) push_slot_alts(s1_local, 1);
+    if (has_s0 && cfg.max_alt_branches > 0) push_slot_alts(s0_local, 0);
+
+    // 4) Optional Token Recycling fallback chain (R_0) when supplied
+    if (recycle_toks != nullptr && recycle_len > 0 &&
+        recycle_conf >= cfg.min_branch_conf && n_br < kImPack16MaxBranches) {
+        const uint32_t rlen = static_cast<uint32_t>(std::min<size_t>({
+            recycle_len, static_cast<size_t>(cfg.max_alt_len), static_cast<size_t>(kImPack16MaxBranchLen)
+        }));
+        if (rlen > 0) {
+            ImPack16Chain& ch = branches[n_br++];
+            ch.attach_node = 0;
+            ch.source      = ImPack16Source::Recycle;
+            ch.base_conf   = detail::clamp_unit_conf(recycle_conf);
+            ch.decay       = 0.80f;
+            ch.len         = static_cast<uint8_t>(rlen);
+            for (uint32_t i = 0; i < rlen; ++i) ch.tokens[i] = recycle_toks[i];
+        }
+    }
+
+    pack_impack16_tree(root_tok, has_mtp, mtp_tok, mtp_conf, branches, n_br, out_tree, cfg);
+}
+
 } // namespace infgram
 } // namespace nemochonk
 } // namespace hf

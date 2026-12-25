@@ -5491,6 +5491,60 @@ inline OpenAILogprobsOptions parse_openai_logprobs_options(const nlohmann::json&
     return opts;
 }
 
+// W29-4: DeepConf-CB4 + Self-Certainty per-request opt-in fields
+// (/v1/chat/completions). Env default is OFF (NEFON_DEEPCONF_ENABLE=0).
+inline constexpr int kDeepConfServerWindowMin = 1;
+inline constexpr int kDeepConfServerWindowMax = 256;
+inline constexpr int kDeepConfServerMinTokensMax = 4096;
+
+struct OpenAIDeepConfOptions {
+    bool deepconf = false;
+    double tau = 0.0;
+    int window = 128;
+    int min_tokens = 64;
+    bool prune = false;
+};
+
+inline OpenAIDeepConfOptions parse_openai_deepconf_options(const nlohmann::json& body) noexcept {
+    OpenAIDeepConfOptions opts;
+    if (!body.is_object()) return opts;
+    bool explicit_false = false;
+    auto it_dc = body.find("deepconf");
+    if (it_dc != body.end()) {
+        if (it_dc->is_boolean()) {
+            opts.deepconf = it_dc->get<bool>();
+            explicit_false = !opts.deepconf;
+        } else if (it_dc->is_number_integer()) {
+            opts.deepconf = it_dc->get<int64_t>() != 0;
+            explicit_false = !opts.deepconf;
+        }
+    }
+    auto it_tau = body.find("deepconf_tau");
+    if (it_tau != body.end() && it_tau->is_number()) {
+        const double t = it_tau->get<double>();
+        if (std::isfinite(t) && t > 0.0) {
+            opts.tau = t;
+            if (!explicit_false) opts.deepconf = true;
+        }
+    }
+    auto it_w = body.find("deepconf_window");
+    if (it_w != body.end() && it_w->is_number_integer()) {
+        opts.window = std::clamp(it_w->get<int>(), kDeepConfServerWindowMin, kDeepConfServerWindowMax);
+        if (!explicit_false) opts.deepconf = true;
+    }
+    auto it_m = body.find("deepconf_min_tokens");
+    if (it_m != body.end() && it_m->is_number_integer()) {
+        opts.min_tokens = std::clamp(it_m->get<int>(), 0, kDeepConfServerMinTokensMax);
+        if (!explicit_false) opts.deepconf = true;
+    }
+    auto it_p = body.find("deepconf_prune");
+    if (it_p != body.end() && it_p->is_boolean()) {
+        opts.prune = it_p->get<bool>();
+        if (opts.prune && !explicit_false) opts.deepconf = true;
+    }
+    return opts;
+}
+
 // W19-R4 (2b): OpenAI `n` validation. `n` absent/null/1 is accepted; `n > 1` is rejected with an
 // actionable 400 instead of being silently ignored (`n < 1` is rejected like OpenAI does).
 inline bool validate_openai_n_param(const nlohmann::json& body, std::string& out_error) {
@@ -5888,6 +5942,12 @@ struct NemoChonkGenParams {
     uint8_t clm_scope_id = 0;                 // optional per-request .clm namespace (0..255)
     bool return_logprobs = false;             // W8-11: OpenAI logprobs: true (0 overhead when false)
     int top_logprobs = 0;                     // W8-11: OpenAI top_logprobs clamped [0, 20]
+    // W29-4: DeepConf-CB4 + Self-Certainty opt-in telemetry / pruning.
+    bool deepconf = false;
+    double deepconf_tau = 0.0;
+    int deepconf_window = 128;
+    int deepconf_min_tokens = 64;
+    bool deepconf_prune = false;
 };
 
 // [THINK] opener to hard-ban for this request, or -1. Keyed on the REQUESTED effort, so a
@@ -5995,6 +6055,14 @@ struct NemoChonkGenResult {
     double infgram_hit_rate = 0.0;
     // W8-11: OpenAI-compatible token logprobs (empty / zero allocations when disabled).
     std::vector<TokenLogprobEntry> logprobs;
+    // W29-4: DeepConf-CB4 + Self-Certainty read-only telemetry (inactive by default).
+    bool deepconf_active = false;
+    bool deepconf_pruned = false;
+    double deepconf_group_conf = std::numeric_limits<double>::quiet_NaN();
+    double deepconf_lowest_group_conf = std::numeric_limits<double>::quiet_NaN();
+    double deepconf_tail_conf = std::numeric_limits<double>::quiet_NaN();
+    double deepconf_self_certainty = std::numeric_limits<double>::quiet_NaN();
+    double deepconf_mean_entropy = std::numeric_limits<double>::quiet_NaN();
     // W19-R4: scheduler observability + W19-B3 coalesced-batch provenance.
     double queue_ms = 0.0;                    // wall time waiting for the PriorityTurnGate lease
     double park_ms = 0.0;                     // wall time parked in the coalescing rendezvous
@@ -7231,6 +7299,7 @@ inline bool batch_coalesce_request_eligible(const NemoChonkGenParams& params,
     if (has_tools || forced_generation) return false;
     if (params.response_format.active() || params.persistent_mode) return false;
     if (params.return_logprobs && !batch_logprobs_supported) return false;
+    if ((params.deepconf || params.deepconf_prune) && !batch_logprobs_supported) return false;
     if (!params.logit_bias.empty() || !params.forced_after_think.empty()) return false;
     if (!params.prefill_forced_prefix.empty() || !params.cache_breakpoints.empty()) return false;
     if (params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f ||
@@ -7394,6 +7463,21 @@ inline void append_batch_timing_json(nlohmann::json& timings, const NemoChonkGen
     timings["batch_size"] = res.batch_size;
     timings["batch_steps"] = res.batch_steps;
     timings["batch_shared_prefix_len"] = res.batch_shared_prefix_len;
+}
+
+// W29-4: DeepConf-CB4 + Self-Certainty timings (omitted entirely when inactive so the
+// default response JSON stays byte-identical to the pre-W29-4 baseline).
+inline void append_deepconf_timings_json(nlohmann::json& timings, const NemoChonkGenResult& res) {
+    if (!res.deepconf_active) return;
+    auto finite_or_null = [](double v) -> nlohmann::json {
+        return std::isfinite(v) ? nlohmann::json(v) : nlohmann::json(nullptr);
+    };
+    timings["deepconf_group_conf"] = finite_or_null(res.deepconf_group_conf);
+    timings["deepconf_lowest_group_conf"] = finite_or_null(res.deepconf_lowest_group_conf);
+    timings["deepconf_tail_conf"] = finite_or_null(res.deepconf_tail_conf);
+    timings["deepconf_self_certainty"] = finite_or_null(res.deepconf_self_certainty);
+    timings["deepconf_mean_entropy"] = finite_or_null(res.deepconf_mean_entropy);
+    timings["deepconf_pruned"] = res.deepconf_pruned;
 }
 
 class NemoChonkHttpServer {

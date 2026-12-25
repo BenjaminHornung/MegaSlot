@@ -2120,6 +2120,14 @@ struct Exl3PrefillMultiArgs {
     int             bits[4];         // per-projection EXL3 bit width
     int             blk128_off[5];   // cumulative (out_n[p] >> 7)
     int             count;           // 2..4
+    // WS-A-3 (Wave-29): descending tile-M scheduling. APPENDED at the end so every existing
+    // field offset stays stable (the struct is passed by value into the kernels).
+    // 0 = ascending (legacy, all call sites), 1 = descending (GDP_4out opt-in only).
+    // Pure CTA->tile permutation: each CTA owns a disjoint [BM x 128] output tile and this
+    // path has NO cross-tile accumulation (split-K lives in a different kernel), so the
+    // result is bit-exact. Leaves the LOW M-tiles (rows 0..511) hot in L2/MALL for the
+    // consumer gdp_wy_prep_conv_gates_c16_kernel, which starts reading at slice_off = 0.
+    int             reverse_m;
 };
 
 #if !(defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__))
@@ -3437,6 +3445,8 @@ void exl3_prefill_gemm_hip_db_bm256_multi_kernel(
     const int tile_m = first_m + (in_group % cur_gm);
     const int tile_n = in_group / cur_gm;
     if (tile_n >= args.blk128_off[args.count]) return;
+    // WS-A-3: bit-exact descending tile-M permutation (GDP_4out opt-in, see Exl3PrefillMultiArgs::reverse_m).
+    const int tile_m_eff = args.reverse_m ? (num_m - 1 - tile_m) : tile_m;
 
     int p = 0;
     #pragma unroll
@@ -3445,7 +3455,7 @@ void exl3_prefill_gemm_hip_db_bm256_multi_kernel(
     }
 
     __shared__ Exl3DbMultiSmem<256> smem;
-    exl3_db_bm256_multi_body<K_BITS, BIAS_FREE>(args, p, tile_m, tile_n, M, K, smem);
+    exl3_db_bm256_multi_body<K_BITS, BIAS_FREE>(args, p, tile_m_eff, tile_n, M, K, smem);
 }
 
 // Mixed-BPW shared-memory double-buffered multi-output kernel (BM=128 or BM=256).
@@ -3469,6 +3479,8 @@ void exl3_prefill_gemm_hip_db_multi_mixed_kernel(
     const int tile_m = first_m + (in_group % cur_gm);
     const int tile_n = in_group / cur_gm;
     if (tile_n >= args.blk128_off[args.count]) return;
+    // WS-A-3: bit-exact descending tile-M permutation (GDP_4out opt-in, see Exl3PrefillMultiArgs::reverse_m).
+    const int tile_m_eff = args.reverse_m ? (num_m - 1 - tile_m) : tile_m;
 
     int p = 0;
     #pragma unroll
@@ -3479,9 +3491,9 @@ void exl3_prefill_gemm_hip_db_multi_mixed_kernel(
     __shared__ Exl3DbMultiSmem<BM> smem;
     auto run = [&]<int B>() {
         if constexpr (BM == 256) {
-            exl3_db_bm256_multi_body<B, BIAS_FREE>(args, p, tile_m, tile_n, M, K, smem);
+            exl3_db_bm256_multi_body<B, BIAS_FREE>(args, p, tile_m_eff, tile_n, M, K, smem);
         } else {
-            exl3_db_bm128_multi_body<B, BIAS_FREE>(args, p, tile_m, tile_n, M, K, smem);
+            exl3_db_bm128_multi_body<B, BIAS_FREE>(args, p, tile_m_eff, tile_n, M, K, smem);
         }
     };
     if constexpr (ONLY_5_8) {
@@ -6041,6 +6053,40 @@ bool launch_exl3_linear_clamped_relu2_wht128_f16(
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// WS-A-3 (Wave-29): descending tile-M opt-in for the multi-output prefill super-GEMM.
+//
+// Why a request flag and not a parameter: launch_exl3_prefill_multi_4out() is reached
+// from nemochonk_engine.cu only indirectly, through launch_exl3_matrix_linear_multi()
+// in moe_trellis_verify.cu, whose Exl3MultiSpec carries no producer identity. Adding a
+// parameter would require editing include/kernel_contract.cuh and moe_trellis_verify.cu,
+// which are owned by other Wave-29 builders. The engine therefore brackets exactly the
+// GDP_4out call with request_reverse_m(true)/(false) (see nemochonk_engine.cu
+// run_mixer(), GDP can_fuse_4 prefill branch). DSA_4out / DSA_3out / MTP / every other
+// multi call site never sets it and so always keeps ascending order.
+//
+// Safety: the flag is thread_local (one engine thread issues prefill launches), it is
+// consumed-and-cleared on the first entry to launch_exl3_prefill_multi_4out(), and the
+// engine clears it again after the call. A fallback path that never reaches the launcher
+// therefore cannot leak the request into the next projection.
+// Kill switch: NEFON_EXL3_MULTI_REVERSE_M=0 (default 1 = honour requests).
+// ---------------------------------------------------------------------------
+static thread_local bool t_exl3_prefill_multi_reverse_m_req = false;
+
+static inline bool exl3_multi_reverse_m_enabled() {
+    static const bool en = []() {
+        if (const char* s = hf::env::get("NEFON_EXL3_MULTI_REVERSE_M"); s && s[0]) {
+            return !(s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F');
+        }
+        return true;
+    }();
+    return en;
+}
+
+void nefon_exl3_prefill_multi_request_reverse_m(bool on) noexcept {
+    t_exl3_prefill_multi_reverse_m_req = on;
+}
+
 // Pointer-table BM=256 multi-output prefill super-GEMM (count in 2..4, uniform K; supports mixed BPW when wave-owned).
 // Returns true if launched, false if caller should fall back to per-projection launches.
 bool launch_exl3_prefill_multi_4out(
@@ -6053,6 +6099,11 @@ bool launch_exl3_prefill_multi_4out(
     int M,
     cudaStream_t stream
 ) {
+    // WS-A-3: consume-and-clear the descending tile-M request before ANY early return,
+    // so a fallback can never leak it into the next projection's launch.
+    const bool reverse_m_req = t_exl3_prefill_multi_reverse_m_req;
+    t_exl3_prefill_multi_reverse_m_req = false;
+    (void)reverse_m_req;
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
     static const int hip_db_mode = []() {
         const char* s = std::getenv("HF_EXL3_HIP_DB");
@@ -6112,6 +6163,9 @@ bool launch_exl3_prefill_multi_4out(
 
     Exl3PrefillMultiArgs args{};
     args.count = count;
+    // WS-A-3: only the shared-memory double-buffered multi kernels read reverse_m. The
+    // wave-owned variant below is silicon-verified slower and is left strictly untouched.
+    args.reverse_m = (reverse_m_req && exl3_multi_reverse_m_enabled()) ? 1 : 0;
     int cum_blk128 = 0;
     bool has_mixed_bits = false;
     bool all_5_or_8 = true;

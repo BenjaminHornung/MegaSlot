@@ -931,6 +931,19 @@ inline const std::vector<Spec>& registry() {
                        "Wave-23: speculative MTP draft steps per slot inside B=2..4 continuous batching (default 0, clamped [0, 3])"),
         detail::mk_bool("NEFON_PAGEABLE_TILED_GATHER", "1",
                         "Wave-23: zero-VRAM tiled union sparse-gather for 8M 128K+ prefill (default 1)"),
+        // ---- Wave-29: StrideKV / StrideMTP-ZeroPCIe, CG-ASS, DeepConf-CB4, decode graph & gdp_4out ----
+        detail::mk_int("NEFON_DSA_STRIDE_KV", "0", 0, 4,
+                       "Wave-29: StrideKV periodic DSA anchor reuse stride s (0=off, 2|3=stride s, clamped [0, 4])"),
+        detail::mk_float("NEFON_DSA_STRIDE_COS_TAU", "0.88", -1.0, 1.0,
+                         "Wave-29: StrideKV cosine-drift force-refresh threshold on pooled query qbar (default 0.88; <= -1 disables drift guard)"),
+        detail::mk_bool("NEFON_CG_ASS_ENABLE", "0",
+                        "Wave-29: CG-ASS whole-row dead-lane gating for fixed-M graphed Batch-MTP verify (default 0)"),
+        detail::mk_bool("NEFON_DEEPCONF_ENABLE", "0",
+                        "Wave-29: DeepConf-CB4 confidence scoring/pruning integration (default 0)"),
+        detail::mk_bool("NEFON_DECODE_BLOCK_GRAPH_FUSE", "0",
+                        "Wave-29: fuse per-block M=1 decode HIP graphs 3->1 (default 0)"),
+        detail::mk_bool("NEFON_GDP_4OUT_REV_TILEM", "1",
+                        "Wave-29: bit-exact gdp_4out reverse tile-M scheduling to fix producer/consumer L2 inversion (default 1)"),
     };
     return reg;
 }
