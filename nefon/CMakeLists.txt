@@ -318,6 +318,11 @@ if(BUILD_TESTING)
     target_include_directories(test_photon_dsa_v3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME photon_dsa_v3 COMMAND test_photon_dsa_v3)
 
+    # CPU-only: Shared Okapi BM25 + identifier sub-token + starved-entity + MMR selector tests.
+    add_executable(test_photon_bm25_mmr tests/test_photon_bm25_mmr.cpp)
+    target_include_directories(test_photon_bm25_mmr PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME photon_bm25_mmr COMMAND test_photon_bm25_mmr)
+
     # CPU-only sweep over the PHOTON prefix layout guards (front anchor, split, leaf).
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)
     target_include_directories(test_photon_prefix_layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -1,4 +1,5 @@
 #include "inkling2_http_server.hpp"
+#include "photon_lexical_scorer.hpp"
 #include "http_common.hpp"
 #include "web_tools.hpp"
 #include <algorithm>
@@ -67,6 +68,70 @@ std::vector<int32_t> select_photon_refresh_tokens(
     constexpr size_t kSpanSize = 64;
     const size_t mid_len = mid_end - mid_begin;
     const size_t num_spans = (mid_len + kSpanSize - 1) / kSpanSize;
+
+    if (hf::photon_bm25_mmr_enabled()) {
+        std::vector<hf::LexicalSpan> spans;
+        spans.reserve(num_spans);
+        for (size_t s = 0; s < num_spans; ++s) {
+            const size_t sb = mid_begin + s * kSpanStride;
+            const size_t se = std::min(mid_end, sb + kSpanSize);
+            spans.push_back({static_cast<int>(sb), static_cast<int>(se), 0.0f});
+        }
+        hf::LexicalScoreConfig lcfg;
+        lcfg.special_tok_min = kSpecialStart;
+        lcfg.intent_tail_len = static_cast<int>(q_window);
+        lcfg.rare_entity_df_cap = 3; // 50% overlap -> unique needle appears in <= 2 spans
+        lcfg.max_starved_lifts = static_cast<int>(std::max<size_t>(2, max_spans / 2));
+        lcfg.min_score = 2.0f;
+        lcfg.deduplicate_overlap = true;
+        const auto picked = hf::select_spans_bm25_mmr(
+            prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+            spans, prompt_ids.data() + q_begin, static_cast<int>(q_window),
+            static_cast<int>(max_spans), lcfg);
+        if (picked.empty()) return {};
+
+        std::vector<std::pair<size_t, size_t>> intervals;
+        intervals.reserve(picked.size());
+        size_t budgeted = 0;
+        for (int idx : picked) {
+            const size_t sb = static_cast<size_t>(spans[idx].begin);
+            const size_t se = static_cast<size_t>(spans[idx].end);
+            const size_t eb = (sb >= mid_begin + 16) ? (sb - 16) : mid_begin;
+            const size_t ee = std::min(mid_end, se + 16);
+            bool overlaps = false;
+            for (const auto& iv : intervals) {
+                if (eb < iv.second && ee > iv.first) { overlaps = true; break; }
+            }
+            if (overlaps) continue;
+            const size_t span_len = ee - eb;
+            if (budgeted + span_len > max_tokens && !intervals.empty()) continue;
+            intervals.emplace_back(eb, ee);
+            budgeted += span_len;
+        }
+        if (intervals.empty()) return {};
+        std::sort(intervals.begin(), intervals.end());
+
+        std::vector<int32_t> out;
+        out.reserve(max_tokens);
+        size_t cur_b = intervals[0].first;
+        size_t cur_e = intervals[0].second;
+        auto flush_iv = [&](size_t b, size_t e) {
+            for (size_t i = b; i < e && out.size() < max_tokens; ++i) {
+                out.push_back(prompt_ids[i]);
+            }
+        };
+        for (size_t i = 1; i < intervals.size(); ++i) {
+            if (intervals[i].first <= cur_e) {
+                cur_e = std::max(cur_e, intervals[i].second);
+            } else {
+                flush_iv(cur_b, cur_e);
+                cur_b = intervals[i].first;
+                cur_e = intervals[i].second;
+            }
+        }
+        flush_iv(cur_b, cur_e);
+        return out;
+    }
 
     std::unordered_map<int32_t, uint32_t> df;
     df.reserve(q_unigrams.size() * 2);

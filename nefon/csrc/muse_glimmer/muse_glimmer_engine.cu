@@ -1,4 +1,5 @@
 #include "muse_glimmer_engine.hpp"
+#include "photon_lexical_scorer.hpp"
 #include "ggml_quants.cuh"
 #include "inkling2_config.hpp"
 #include "kernel_contract.cuh"
@@ -2904,16 +2905,53 @@ int32_t MuseGlimmerEngine::prefill_slot(int slot, const int64_t* h_tokens, int n
                     }
                 }
                 const size_t keep = std::min(static_cast<size_t>(max_groups), scored.size());
-                if (keep > 0) {
-                    std::partial_sort(scored.begin(), scored.begin() + static_cast<ptrdiff_t>(keep), scored.end(),
-                                      [](const auto& a, const auto& b) { return a.first > b.first; });
-                    for (size_t k = 0; k < keep; ++k) {
-                        const int g = scored[k].second;
+                std::vector<int> chosen_groups;
+                if (hf::photon_bm25_mmr_enabled() && !query_toks.empty() && n_groups > 0) {
+                    const int64_t* q_src = (query_tail != nullptr && query_tail_len > 0) ? query_tail : h_tokens;
+                    const int q_total = (query_tail != nullptr && query_tail_len > 0) ? query_tail_len : num_tokens;
+                    const int q_take = std::min(256, q_total);
+                    std::vector<hf::LexicalSpan> g_spans;
+                    g_spans.reserve(static_cast<size_t>(n_groups));
+                    std::vector<float> rarity_prior(static_cast<size_t>(n_groups), 0.0f);
+                    for (const auto& sc_g : scored) {
+                        if (sc_g.second >= 0 && sc_g.second < n_groups) {
+                            rarity_prior[static_cast<size_t>(sc_g.second)] = sc_g.first;
+                        }
+                    }
+                    for (int g = 0; g < n_groups; ++g) {
                         const int w0 = g * group_wins;
                         const int w1 = std::min(n_win, w0 + group_wins);
-                        for (int w = w0; w < w1; ++w) {
-                            is_salient[static_cast<size_t>(w)] = 1;
-                        }
+                        g_spans.push_back({
+                            head + w0 * C,
+                            head + w1 * C,
+                            0.15f * rarity_prior[static_cast<size_t>(g)]
+                        });
+                    }
+                    hf::LexicalScoreConfig lcfg;
+                    lcfg.intent_tail_len = std::min(128, q_take);
+                    lcfg.rare_entity_df_cap = 3;
+                    lcfg.max_starved_lifts = std::max(2, max_groups / 2);
+                    lcfg.min_score = 1e-4f;
+                    chosen_groups = hf::select_spans_bm25_mmr(
+                        h_tokens, num_tokens, g_spans,
+                        q_src + (q_total - q_take), q_take,
+                        max_groups, lcfg);
+                }
+                if (chosen_groups.empty() && keep > 0) {
+                    std::partial_sort(scored.begin(), scored.begin() + static_cast<ptrdiff_t>(keep), scored.end(),
+                                      [](const auto& a, const auto& b) { return a.first > b.first; });
+                    chosen_groups.reserve(keep);
+                    for (size_t k = 0; k < keep; ++k) {
+                        chosen_groups.push_back(scored[k].second);
+                    }
+                }
+                for (int g : chosen_groups) {
+                    // Include a +/- 1-window halo around each salient macro-block so identifiers
+                    // or sentences straddling a 128-token boundary are never sliced in half.
+                    const int w0 = std::max(0, g * group_wins - 1);
+                    const int w1 = std::min(n_win, (g + 1) * group_wins + 1);
+                    for (int w = w0; w < w1; ++w) {
+                        is_salient[static_cast<size_t>(w)] = 1;
                     }
                 }
             }
