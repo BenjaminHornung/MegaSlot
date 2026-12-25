@@ -880,6 +880,8 @@ struct Ink2BatchJob {
     bool done = false;
     std::string error_msg;
     int batch_steps = 0;
+    int spec_steps = 0;
+    int spec_accepted_total = 0;
 
     std::atomic<bool> cancel{false};
 
@@ -919,6 +921,10 @@ struct Inkling2HttpServer::BatchScheduler {
         uint64_t rng = 1;
         std::vector<int32_t> kv_history;
         bool has_photon_bias = false;
+        bool was_batched = false;
+        int dspark_cooldown = 0;
+        int dspark_low_streak = 0;
+        float dspark_ema_acc = 3.2f;
     };
 
     explicit BatchScheduler(Inkling2HttpServer& o) : owner(o) {}
@@ -988,6 +994,15 @@ struct Inkling2HttpServer::BatchScheduler {
         const int V         = owner.engine_.vocab_size();
         std::vector<float> single_logits(static_cast<size_t>(V));
         std::vector<float> batch_logits(static_cast<size_t>(max_slots) * V);
+        std::vector<float> verify_logits;
+        const bool has_dflash2 = (owner.dflash2_ != nullptr && owner.dflash2_->is_ready());
+        const bool has_dspark  = (owner.dspark_ != nullptr && owner.dspark_->is_ready());
+        const bool allow_batch_spec = (has_dflash2 || has_dspark || owner.cfg_.ngram_draft) &&
+                                      (std::getenv("NEFON_NO_INK2_BATCH_SPEC") == nullptr);
+        if (allow_batch_spec) {
+            verify_logits.resize(static_cast<size_t>(Inkling2Engine::MAX_VERIFY_K) * V);
+        }
+        DSparkDrafter::StochasticOut dspark_stoch{};
         std::vector<ActiveSlot> active;
         std::vector<bool> slot_used(static_cast<size_t>(max_slots), false);
 
@@ -1022,11 +1037,15 @@ struct Inkling2HttpServer::BatchScheduler {
             active.erase(active.begin() + static_cast<std::ptrdiff_t>(idx));
         };
 
-        int prefill_chunk_cap = 512;
+        int prefill_chunk_cap = 256;
         bool prefill_chunk_cap_explicit = false;
         if (const char* pc = std::getenv("NEFON_INK2_BATCH_PREFILL_CHUNK"); pc && pc[0] != '\0') {
             prefill_chunk_cap = std::max(64, std::atoi(pc));
             prefill_chunk_cap_explicit = true;
+        }
+        int spec_burst_cap = 6;
+        if (const char* sb = std::getenv("NEFON_INK2_BATCH_SPEC_BURST"); sb && sb[0] != '\0') {
+            spec_burst_cap = std::clamp(std::atoi(sb), 1, 32);
         }
         int decode_burst_cap = 12;
         if (const char* db = std::getenv("NEFON_INK2_BATCH_DECODE_BURST"); db && db[0] != '\0') {
@@ -1158,6 +1177,10 @@ struct Inkling2HttpServer::BatchScheduler {
                         } else {
                             owner.engine_.reset_slot(s);
                         }
+                        if (s == 0) {
+                            if (owner.dspark_) owner.dspark_->reset();
+                            if (owner.dflash2_) owner.dflash2_->reset();
+                        }
                         ActiveSlot as;
                         as.slot = s;
                         as.prefilling = true;
@@ -1166,6 +1189,7 @@ struct Inkling2HttpServer::BatchScheduler {
                         as.t_prefill_start = tp0;
                         as.rng = next_job->rng;
                         as.has_photon_bias = false;
+                        as.was_batched = (s != 0);
                         as.job = std::move(next_job);
                         active.push_back(std::move(as));
                     } catch (const std::exception& e) {
@@ -1257,6 +1281,225 @@ struct Inkling2HttpServer::BatchScheduler {
                     if (rem < min_prefill_rem) min_prefill_rem = rem;
                 }
                 const bool long_prefill_pending = any_prefill_rem && (min_prefill_rem > 2048);
+
+                std::vector<size_t> init_dec_idx;
+                init_dec_idx.reserve(active.size());
+                for (size_t i = 0; i < active.size(); ++i) {
+                    if (!active[i].prefilling) init_dec_idx.push_back(i);
+                }
+                if (init_dec_idx.empty()) continue;
+
+                // Solo slot-0 speculative decode (D-Spark / DFlash-2 / N-gram): keep slot 0 at full
+                // speculative speed (~85-160 t/s) even while companion slots chunk-prefill on slots 1..N-1!
+                if (allow_batch_spec && init_dec_idx.size() == 1 &&
+                    active[init_dec_idx[0]].slot == 0 && !active[init_dec_idx[0]].was_batched) {
+                    const size_t ai = init_dec_idx[0];
+                    const int burst = long_prefill_pending ? spec_burst_cap : 1;
+                    for (int step_i = 0; step_i < burst; ++step_i) {
+                        if (step_i > 0 && (has_pending() || owner.exclusive_waiters_.load(std::memory_order_acquire) > 0)) {
+                            break;
+                        }
+                        auto& a = active[ai];
+                        if (a.job->cancel.load(std::memory_order_acquire) ||
+                            owner.stop_requested_.load(std::memory_order_relaxed)) {
+                            evict_idx(ai);
+                            break;
+                        }
+                        const int cur_pos = owner.engine_.seq_len();
+                        const int rem_toks = std::min(a.job->max_tokens - a.emitted, slot_cap - cur_pos - 1);
+                        if (rem_toks <= 0) {
+                            evict_idx(ai);
+                            break;
+                        }
+
+                        // Build candidate draft tokens (n-gram fastpath -> DFlash-2 / D-Spark)
+                        const bool is_greedy = (a.job->temperature <= 1e-5f);
+                        int32_t draft[Inkling2Engine::MAX_VERIFY_K];
+                        int n_draft = 0;
+                        bool dspark_used = false;
+                        bool dspark_used_stoch = false;
+                        // history with pending_tok appended for n-gram lookup
+                        std::vector<int32_t> ng_hist;
+                        const int max_d = std::min(7, rem_toks);
+                        if (max_d >= 2 && cur_pos + 1 + max_d < slot_cap) {
+                            int ng = 0;
+                            if (owner.cfg_.ngram_draft) {
+                                a.kv_history.push_back(a.pending_tok);
+                                ng = draft_ngram_tokens(a.kv_history, max_d, draft + 1);
+                                a.kv_history.pop_back();
+                            }
+                            if (has_dflash2) {
+                                if (ng >= 4) {
+                                    n_draft = ng;
+                                } else {
+                                    int32_t d7[7];
+                                    float c7[7];
+                                    int nd = owner.dflash2_->draft_block8(a.pending_tok, cur_pos, d7, c7);
+                                    int adapt = choose_adaptive_draft_len(c7, std::min(nd, max_d), owner.is_igpu_);
+                                    if (adapt >= 2) {
+                                        n_draft = adapt;
+                                        for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
+                                    } else if (ng >= 2) {
+                                        n_draft = ng;
+                                    }
+                                }
+                            } else if (has_dspark) {
+                                if (ng >= 4) {
+                                    n_draft = ng;
+                                    a.dspark_cooldown = 0;
+                                    a.dspark_low_streak = 0;
+                                } else if (a.job->temperature > 0.35f &&
+                                           std::getenv("NEFON_DSPARK_STOCH_ALL") == nullptr) {
+                                    if (ng >= 3) n_draft = ng;
+                                } else if (a.dspark_cooldown > 0) {
+                                    --a.dspark_cooldown;
+                                    if (ng >= 3) n_draft = ng;
+                                } else {
+                                    int32_t d7[7];
+                                    float c7[7];
+                                    const bool use_stoch_q = !is_greedy;
+                                    const uint32_t dseed = use_stoch_q ? static_cast<uint32_t>(xorshift64(a.rng)) : 0u;
+                                    int nd = owner.dspark_->draft_block8(
+                                        a.pending_tok, cur_pos, d7, c7,
+                                        use_stoch_q ? a.job->temperature : 0.0f,
+                                        dseed,
+                                        use_stoch_q ? &dspark_stoch : nullptr);
+                                    int adapt = use_stoch_q
+                                        ? std::min(std::min(nd, max_d), (a.job->temperature > 0.5f ? 5 : 7))
+                                        : choose_adaptive_draft_len(c7, std::min(nd, max_d), owner.is_igpu_, true);
+                                    if (adapt >= 2) {
+                                        n_draft = adapt;
+                                        dspark_used = true;
+                                        dspark_used_stoch = use_stoch_q;
+                                        for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
+                                    } else {
+                                        ++a.dspark_low_streak;
+                                        a.dspark_cooldown = std::min(4, a.dspark_low_streak);
+                                        if (ng >= 3) n_draft = ng;
+                                    }
+                                }
+                            } else if (ng >= 2) {
+                                n_draft = ng;
+                            }
+                        }
+
+                        try {
+                            bool finished = false;
+                            if (n_draft >= 2) {
+                                draft[0] = a.pending_tok;
+                                const int K = 1 + n_draft;
+                                int accepted_drafts = 0;
+                                int32_t bonus_tok = 0;
+                                if (is_greedy) {
+                                    int32_t argmax_ids[Inkling2Engine::MAX_VERIFY_K];
+                                    owner.engine_.forward_verify_argmax(draft, K, argmax_ids, 0);
+                                    for (int i = 0; i < K; ++i) {
+                                        if (i < n_draft) {
+                                            if (argmax_ids[i] == draft[i + 1]) {
+                                                ++accepted_drafts;
+                                            } else {
+                                                bonus_tok = argmax_ids[i];
+                                                break;
+                                            }
+                                        } else {
+                                            bonus_tok = argmax_ids[i];
+                                        }
+                                    }
+                                } else {
+                                    owner.engine_.forward_verify(draft, K, verify_logits.data(), 0);
+                                    for (int i = 0; i < K; ++i) {
+                                        const float* row = verify_logits.data() + static_cast<size_t>(i) * V;
+                                        if (i < n_draft) {
+                                            int32_t resampled = 0;
+                                            const int32_t* qi = dspark_used_stoch ? dspark_stoch.cand_ids[i] : nullptr;
+                                            const float*   qp = dspark_used_stoch ? dspark_stoch.cand_probs[i] : nullptr;
+                                            const int      qc = dspark_used_stoch ? 256 : 0;
+                                            if (owner.verify_draft_token_stochastic(
+                                                    row, V, draft[i + 1], a.job->temperature, a.job->top_p,
+                                                    a.job->top_k, a.rng, resampled, qi, qp, qc)) {
+                                                ++accepted_drafts;
+                                            } else {
+                                                bonus_tok = resampled;
+                                                break;
+                                            }
+                                        } else {
+                                            bonus_tok = owner.sample_logits(
+                                                row, V, a.job->temperature, a.job->top_p, a.job->top_k, a.rng);
+                                        }
+                                    }
+                                }
+                                owner.engine_.commit_verify(1 + accepted_drafts);
+                                if (dspark_used) {
+                                    const float acc_f = static_cast<float>(1 + accepted_drafts);
+                                    a.dspark_ema_acc = 0.75f * a.dspark_ema_acc + 0.25f * acc_f;
+                                    if (1 + accepted_drafts >= 3) {
+                                        a.dspark_low_streak = 0;
+                                        a.dspark_cooldown = 0;
+                                        if (a.dspark_ema_acc < 2.8f) a.dspark_ema_acc = 2.8f;
+                                    } else {
+                                        ++a.dspark_low_streak;
+                                        if (a.dspark_ema_acc < 2.25f) a.dspark_cooldown = 12;
+                                        else if (a.dspark_low_streak >= 2) a.dspark_cooldown = std::min(4, a.dspark_low_streak);
+                                    }
+                                }
+                                // Commit draft[0..accepted_drafts] into kv_history and push newly generated
+                                // tokens (draft[1..accepted_drafts] + bonus_tok) to job->token_q.
+                                a.kv_history.push_back(draft[0]);
+                                {
+                                    std::lock_guard<std::mutex> jlk(a.job->mtx);
+                                    ++a.job->spec_steps;
+                                    a.job->spec_accepted_total += 1 + accepted_drafts;
+                                    for (int k = 0; k < accepted_drafts && !finished; ++k) {
+                                        const int32_t t = draft[1 + k];
+                                        a.kv_history.push_back(t);
+                                        a.job->token_q.push_back(t);
+                                        ++a.emitted;
+                                        if (owner.tok_.is_stop_token(t) || a.emitted >= a.job->max_tokens) {
+                                            finished = true;
+                                        }
+                                    }
+                                    if (!finished) {
+                                        a.job->token_q.push_back(bonus_tok);
+                                        ++a.emitted;
+                                        a.pending_tok = bonus_tok;
+                                        if (owner.tok_.is_stop_token(bonus_tok) ||
+                                            a.emitted >= a.job->max_tokens ||
+                                            owner.engine_.seq_len() + 1 >= slot_cap) {
+                                            finished = true;
+                                        }
+                                    }
+                                    a.job->cv.notify_all();
+                                }
+                            } else {
+                                // M=1 fallback step on slot 0 (keeps D-Spark / DFlash-2 taps synced!)
+                                int32_t cur_t = a.pending_tok;
+                                owner.engine_.forward(&cur_t, 1, single_logits.data());
+                                a.kv_history.push_back(cur_t);
+                                const int32_t tid = owner.sample_logits(
+                                    single_logits.data(), V, a.job->temperature, a.job->top_p, a.job->top_k, a.rng);
+                                a.pending_tok = tid;
+                                ++a.emitted;
+                                finished = owner.tok_.is_stop_token(tid) ||
+                                           a.emitted >= a.job->max_tokens ||
+                                           owner.engine_.seq_len() + 1 >= slot_cap;
+                                {
+                                    std::lock_guard<std::mutex> jlk(a.job->mtx);
+                                    a.job->token_q.push_back(tid);
+                                    a.job->cv.notify_all();
+                                }
+                            }
+                            if (finished) {
+                                evict_idx(ai);
+                                break;
+                            }
+                        } catch (const std::exception& e) {
+                            evict_idx(ai, e.what());
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
                 const int burst = long_prefill_pending ? decode_burst_cap : 1;
 
                 for (int step_i = 0; step_i < burst; ++step_i) {
@@ -1276,7 +1519,8 @@ struct Inkling2HttpServer::BatchScheduler {
                     int32_t nxt_toks[Inkling2Engine::MAX_BATCH_SLOTS];
                     bool all_greedy = true;
                     for (int m = 0; m < B; ++m) {
-                        const auto& a = active[dec_idx[static_cast<size_t>(m)]];
+                        auto& a = active[dec_idx[static_cast<size_t>(m)]];
+                        a.was_batched = true;
                         sids[m]     = a.slot;
                         cur_toks[m] = a.pending_tok;
                         if (a.job->temperature > 1e-5f) all_greedy = false;
@@ -2061,6 +2305,8 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
         {
             std::lock_guard<std::mutex> jlk(job->mtx);
             res.batch_steps = job->batch_steps;
+            res.spec_steps = job->spec_steps;
+            res.spec_accepted_total = job->spec_accepted_total;
             res.prefix_hit = job->prefix_hit;
             res.prefill_ms = job->prefill_ms > 0.0
                 ? job->prefill_ms
@@ -2272,6 +2518,8 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
             {
                 std::lock_guard<std::mutex> jlk(job->mtx);
                 res.batch_steps = job->batch_steps;
+                res.spec_steps += job->spec_steps;
+                res.spec_accepted_total += job->spec_accepted_total;
             }
             break;
         }
