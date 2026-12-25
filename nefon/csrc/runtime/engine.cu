@@ -2412,20 +2412,21 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
     return last_logits_ptr;
 }
 
-int HyperFoldEngine::prefill_slot_with_prefix_cache(
+int HyperFoldEngine::begin_slot_prefill_with_prefix_cache(
     int slot,
     const int64_t* tokens,
     int M,
-    bool compute_logits,
     int pinned_prefix,
-    Hash128 tenant_salt
+    Hash128 tenant_salt,
+    Hash128& out_cur_hash
 ) {
+    out_cur_hash = Hash128{};
     if (!initialized_ || M <= 0) return 0;
     if (slot < 0 || slot >= max_batch_slots_) {
-        throw std::runtime_error("prefill_slot_with_prefix_cache: invalid slot " + std::to_string(slot));
+        throw std::runtime_error("begin_slot_prefill_with_prefix_cache: invalid slot " + std::to_string(slot));
     }
     if (M > slot_kv_cap_) {
-        throw std::runtime_error("prefill_slot_with_prefix_cache: prompt exceeds slot_kv_cap (" +
+        throw std::runtime_error("begin_slot_prefill_with_prefix_cache: prompt exceeds slot_kv_cap (" +
                                  std::to_string(M) + " > " + std::to_string(slot_kv_cap_) + ")");
     }
     reset_slot(slot);
@@ -2448,15 +2449,12 @@ int HyperFoldEngine::prefill_slot_with_prefix_cache(
     }
 
     int restored = 0;
-    Hash128 cur_hash{};
     if (prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS) {
         Hash128 hit_hash{};
         int ring_len = prefix_ring_.lookup_longest_prefix(
             tokens, M, hit_hash, /*out_tail=*/nullptr, pinned_prefix, tenant_salt);
         if (ring_len > 0 && ring_len < M && ring_len <= slot_kv_cap_) {
             PrefixRingCache::LeafInfo leaf{};
-            // Extra batch slots run exact prefill (no LazyPHOTON span-refresh state per slot),
-            // so restore exact leaves directly.
             const bool leaf_ok = prefix_ring_.leaf_info(hit_hash, leaf) && (leaf.comp_end <= leaf.comp_start);
             if (leaf_ok) {
                 restored = prefix_ring_.restore_prefix(
@@ -2464,11 +2462,12 @@ int HyperFoldEngine::prefill_slot_with_prefix_cache(
                     host_dma_.dma_stream(), stream_compute_, &leaf, nullptr,
                     /*skip_state_copy=*/false, /*tier2=*/nullptr, kv_base_offset, slot);
                 if (restored > 0) {
-                    cur_hash = hit_hash;
+                    out_cur_hash = hit_hash;
                     if (slot == 0) {
                         kv_.seq_len = restored;
                         state_.ple_last_ids[0] = slot_state.ple_last_ids[0];
                         state_.ple_last_ids[1] = slot_state.ple_last_ids[1];
+                        if (dflash2_.loaded()) dflash2_.invalidate_prefix(restored);
                     } else {
                         auto& es = extra_slots_[slot - 1];
                         es.seq_len = restored;
@@ -2479,6 +2478,72 @@ int HyperFoldEngine::prefill_slot_with_prefix_cache(
             }
         }
     }
+    return restored;
+}
+
+void HyperFoldEngine::advance_slot_prefill_chunk(
+    int slot,
+    const int64_t* tokens,
+    int pos,
+    int chunk,
+    int M,
+    bool compute_logits,
+    int pinned_prefix,
+    Hash128 tenant_salt,
+    Hash128& io_cur_hash
+) {
+    if (!initialized_ || chunk <= 0) return;
+    const int end_pos = pos + chunk;
+    const bool want_logits = compute_logits && (end_pos == M);
+    prefill_slot(slot, tokens + pos, chunk, want_logits);
+    if (!want_logits) {
+        // Always sync non-final chunks so batch schedulers never pile multiple seconds
+        // of async prefill chunks onto stream_compute_ while decoding_count == 0.
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+    }
+    if (prefix_ring_.enabled() && (end_pos % PrefixRingCache::BLOCK_TOKENS) == 0 && end_pos < M) {
+        const int kv_base_offset = slot * slot_kv_cap_;
+        DualSlotRecurrentState slot_state{};
+        QsaPagedKvCache slot_kv = kv_;
+        if (slot == 0) {
+            slot_state = state_;
+        } else {
+            const auto& es = extra_slots_[slot - 1];
+            slot_state.committed    = 0;
+            slot_state.working      = 0;
+            slot_state.gdn_state[0] = es.gdn_state;
+            slot_state.gdn_conv[0]  = es.gdn_conv;
+            slot_state.ple_conv[0]  = es.ple_conv;
+            slot_state.ple_last_ids[0] = es.ple_last_ids[0];
+            slot_state.ple_last_ids[1] = es.ple_last_ids[1];
+            slot_kv.idx_raw = es.qsa_idx_raw;
+        }
+        Hash128 parent_h = io_cur_hash;
+        Hash128 eff_parent = parent_h;
+        const int blk_start = end_pos - PrefixRingCache::BLOCK_TOKENS;
+        if (!tenant_salt.is_zero() && blk_start <= pinned_prefix && pinned_prefix < end_pos) {
+            eff_parent.hi ^= tenant_salt.hi;
+            eff_parent.lo ^= tenant_salt.lo;
+        }
+        io_cur_hash = blake3_128_chain(eff_parent, tokens + blk_start, PrefixRingCache::BLOCK_TOKENS);
+        const bool should_pin = (end_pos <= pinned_prefix);
+        const bool supersede_parent = !should_pin && (end_pos > pinned_prefix);
+        prefix_ring_.capture_boundary(
+            parent_h, io_cur_hash, end_pos, slot_state, slot_kv, d_work_scratch_, stream_compute_,
+            0, 0, should_pin, supersede_parent, nullptr, nullptr, kv_base_offset, slot);
+    }
+}
+
+int HyperFoldEngine::prefill_slot_with_prefix_cache(
+    int slot,
+    const int64_t* tokens,
+    int M,
+    bool compute_logits,
+    int pinned_prefix,
+    Hash128 tenant_salt
+) {
+    Hash128 cur_hash{};
+    int restored = begin_slot_prefill_with_prefix_cache(slot, tokens, M, pinned_prefix, tenant_salt, cur_hash);
 
     struct SlotCaptureGuard {
         PrefixRingCache& ring;
@@ -2495,31 +2560,8 @@ int HyperFoldEngine::prefill_slot_with_prefix_cache(
     while (pos < M) {
         const int next_boundary = ((pos / PrefixRingCache::BLOCK_TOKENS) + 1) * PrefixRingCache::BLOCK_TOKENS;
         const int end_pos = std::min(M, (prefix_ring_.enabled() && next_boundary < M) ? next_boundary : M);
-        const bool want_logits = compute_logits && (end_pos == M);
-        prefill_slot(slot, tokens + pos, end_pos - pos, want_logits);
-        if (prefix_ring_.enabled() && end_pos == next_boundary && end_pos < M) {
-            Hash128 parent_h = cur_hash;
-            Hash128 eff_parent = parent_h;
-            const int blk_start = end_pos - PrefixRingCache::BLOCK_TOKENS;
-            if (!tenant_salt.is_zero() && blk_start <= pinned_prefix && pinned_prefix < end_pos) {
-                eff_parent.hi ^= tenant_salt.hi;
-                eff_parent.lo ^= tenant_salt.lo;
-            }
-            cur_hash = blake3_128_chain(eff_parent, tokens + blk_start, PrefixRingCache::BLOCK_TOKENS);
-            if (slot == 0) {
-                slot_state.ple_last_ids[0] = state_.ple_last_ids[0];
-                slot_state.ple_last_ids[1] = state_.ple_last_ids[1];
-            } else {
-                const auto& es = extra_slots_[slot - 1];
-                slot_state.ple_last_ids[0] = es.ple_last_ids[0];
-                slot_state.ple_last_ids[1] = es.ple_last_ids[1];
-            }
-            const bool should_pin = (end_pos <= pinned_prefix);
-            const bool supersede_parent = !should_pin && (end_pos > pinned_prefix);
-            prefix_ring_.capture_boundary(
-                parent_h, cur_hash, end_pos, slot_state, slot_kv, d_work_scratch_, stream_compute_,
-                0, 0, should_pin, supersede_parent, nullptr, nullptr, kv_base_offset, slot);
-        }
+        advance_slot_prefill_chunk(slot, tokens, pos, end_pos - pos, M, compute_logits,
+                                   pinned_prefix, tenant_salt, cur_hash);
         pos = end_pos;
     }
     return restored;

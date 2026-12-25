@@ -910,6 +910,10 @@ struct Inkling2HttpServer::BatchScheduler {
     struct ActiveSlot {
         int slot = 0;
         std::shared_ptr<Ink2BatchJob> job;
+        bool prefilling = false;
+        size_t prefill_offset = 0;
+        size_t prefix_hit = 0;
+        std::chrono::steady_clock::time_point t_prefill_start;
         int32_t pending_tok = 0;
         int emitted = 0;
         uint64_t rng = 1;
@@ -994,9 +998,10 @@ struct Inkling2HttpServer::BatchScheduler {
             return -1;
         };
 
+        std::vector<std::shared_ptr<Ink2BatchJob>> deferred_notify;
         auto evict_idx = [&](size_t idx, const std::string& err = {}) {
             auto& a = active[idx];
-            if (err.empty() && owner.host_cache_ && !a.has_photon_bias &&
+            if (err.empty() && !a.prefilling && owner.host_cache_ && !a.has_photon_bias &&
                 a.kv_history.size() >= 512 &&
                 static_cast<int>(a.kv_history.size()) == owner.engine_.slot_seq_len(a.slot)) {
                 auto snap = std::make_shared<Inkling2Engine::SlotHostSnapshot>();
@@ -1004,16 +1009,45 @@ struct Inkling2HttpServer::BatchScheduler {
                     owner.host_cache_->insert(std::move(snap), /*is_prompt_boundary=*/false);
                 }
             }
-            finish_job(a.job, err);
+            const bool is_last_active = (active.size() == 1 && !has_pending());
+            if (is_last_active) {
+                std::lock_guard<std::mutex> jlk(a.job->mtx);
+                if (!err.empty()) a.job->error_msg = err;
+                a.job->done = true;
+                deferred_notify.push_back(a.job);
+            } else {
+                finish_job(a.job, err);
+            }
             slot_used[static_cast<size_t>(a.slot)] = false;
             active.erase(active.begin() + static_cast<std::ptrdiff_t>(idx));
         };
 
+        int prefill_chunk_cap = 512;
+        bool prefill_chunk_cap_explicit = false;
+        if (const char* pc = std::getenv("NEFON_INK2_BATCH_PREFILL_CHUNK"); pc && pc[0] != '\0') {
+            prefill_chunk_cap = std::max(64, std::atoi(pc));
+            prefill_chunk_cap_explicit = true;
+        }
+        int decode_burst_cap = 12;
+        if (const char* db = std::getenv("NEFON_INK2_BATCH_DECODE_BURST"); db && db[0] != '\0') {
+            decode_burst_cap = std::clamp(std::atoi(db), 1, 64);
+        }
+        const bool allow_prefill_srpt = (std::getenv("NEFON_NO_PREFILL_SRPT") == nullptr);
+        const bool allow_chunked_prefill = (std::getenv("NEFON_NO_CHUNKED_PREFILL") == nullptr);
+
         for (;;) {
             if (active.empty()) {
+                std::vector<std::shared_ptr<Ink2BatchJob>> to_wake;
+                to_wake.swap(deferred_notify);
+                {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    sched_busy = false;
+                    idle_cv.notify_all();
+                }
+                for (auto& j : to_wake) {
+                    j->cv.notify_all();
+                }
                 std::unique_lock<std::mutex> lk(mtx);
-                sched_busy = false;
-                idle_cv.notify_all();
                 cv.wait(lk, [&]() {
                     return stop_flag || adopted_slot0 != nullptr ||
                            (!pending.empty() && owner.exclusive_waiters_.load(std::memory_order_acquire) == 0);
@@ -1084,7 +1118,11 @@ struct Inkling2HttpServer::BatchScheduler {
                     }
                 }
 
-                // 2. Admit pending jobs into free slots
+                // 2. Admit pending jobs into free slots (non-blocking: Host-RAM prefix restore only)
+                if (!deferred_notify.empty() && has_pending()) {
+                    for (auto& j : deferred_notify) j->cv.notify_all();
+                    deferred_notify.clear();
+                }
                 while (static_cast<int>(active.size()) < max_slots) {
                     if (owner.exclusive_waiters_.load(std::memory_order_acquire) > 0) break;
                     std::shared_ptr<Ink2BatchJob> next_job;
@@ -1114,50 +1152,22 @@ struct Inkling2HttpServer::BatchScheduler {
                             best_snap = owner.host_cache_->find_best_prefix(
                                 next_job->prompt_ids, slot_cap, /*allow_photon=*/false);
                         }
-                        if (best_snap && owner.engine_.restore_slot_snapshot(s, *best_snap)) {
+                        if (best_snap && best_snap->raw_tokens.size() < next_job->prompt_ids.size() &&
+                            owner.engine_.restore_slot_snapshot(s, *best_snap)) {
                             hit = best_snap->raw_tokens.size();
-                            owner.engine_.prefill_slot(
-                                s, next_job->prompt_ids.data() + hit,
-                                static_cast<int>(next_job->prompt_ids.size() - hit), single_logits.data());
                         } else {
                             owner.engine_.reset_slot(s);
-                            owner.engine_.prefill_slot(
-                                s, next_job->prompt_ids.data(),
-                                static_cast<int>(next_job->prompt_ids.size()), single_logits.data());
                         }
-                        if (owner.host_cache_ && next_job->prompt_ids.size() >= 512) {
-                            auto snap = std::make_shared<Inkling2Engine::SlotHostSnapshot>();
-                            if (owner.engine_.capture_slot_snapshot(s, next_job->prompt_ids, false, *snap)) {
-                                owner.host_cache_->insert(std::move(snap), /*is_prompt_boundary=*/true);
-                            }
-                        }
-                        uint64_t jrng = next_job->rng;
-                        const int32_t first_id = owner.sample_logits(
-                            single_logits.data(), V, next_job->temperature, next_job->top_p, next_job->top_k, jrng);
-                        const double pms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - tp0).count();
-                        const bool stop_now = owner.tok_.is_stop_token(first_id) || (1 >= next_job->max_tokens);
-                        {
-                            std::lock_guard<std::mutex> jlk(next_job->mtx);
-                            next_job->prefill_ms = pms;
-                            next_job->prefix_hit = hit;
-                            next_job->token_q.push_back(first_id);
-                            if (stop_now) next_job->done = true;
-                            next_job->cv.notify_all();
-                        }
-                        if (stop_now) {
-                            slot_used[static_cast<size_t>(s)] = false;
-                        } else {
-                            ActiveSlot as;
-                            as.slot = s;
-                            as.pending_tok = first_id;
-                            as.emitted = 1;
-                            as.rng = jrng;
-                            as.kv_history = next_job->prompt_ids;
-                            as.has_photon_bias = false;
-                            as.job = std::move(next_job);
-                            active.push_back(std::move(as));
-                        }
+                        ActiveSlot as;
+                        as.slot = s;
+                        as.prefilling = true;
+                        as.prefill_offset = hit;
+                        as.prefix_hit = hit;
+                        as.t_prefill_start = tp0;
+                        as.rng = next_job->rng;
+                        as.has_photon_bias = false;
+                        as.job = std::move(next_job);
+                        active.push_back(std::move(as));
                     } catch (const std::exception& e) {
                         slot_used[static_cast<size_t>(s)] = false;
                         finish_job(next_job, e.what());
@@ -1166,53 +1176,151 @@ struct Inkling2HttpServer::BatchScheduler {
 
                 if (active.empty()) break;
 
-                // 3. Batched decode step (B = 1..max_slots, single HIP Graph launch!)
-                const int B = static_cast<int>(active.size());
-                int32_t sids[Inkling2Engine::MAX_BATCH_SLOTS];
-                int32_t cur_toks[Inkling2Engine::MAX_BATCH_SLOTS];
-                int32_t nxt_toks[Inkling2Engine::MAX_BATCH_SLOTS];
-                bool all_greedy = true;
-                for (int m = 0; m < B; ++m) {
-                    sids[m]     = active[m].slot;
-                    cur_toks[m] = active[m].pending_tok;
-                    if (active[m].job->temperature > 1e-5f) all_greedy = false;
-                }
-                try {
-                    if (all_greedy) {
-                        owner.engine_.forward_batch_decode(sids, cur_toks, B, nullptr, nxt_toks);
+                // 2b. Advance ONE bounded prefill chunk on the SRPT prefilling slot
+                int decoding_count = 0;
+                int prefill_idx = -1;
+                size_t prefill_best_rem = SIZE_MAX;
+                for (size_t i = 0; i < active.size(); ++i) {
+                    const auto& a = active[i];
+                    if (a.prefilling) {
+                        const size_t rem = a.job->prompt_ids.size() - a.prefill_offset;
+                        if (prefill_idx < 0 || (allow_prefill_srpt && rem < prefill_best_rem)) {
+                            prefill_idx = static_cast<int>(i);
+                            prefill_best_rem = rem;
+                        }
                     } else {
-                        owner.engine_.forward_batch_decode(sids, cur_toks, B, batch_logits.data(), nullptr);
-                        for (int m = 0; m < B; ++m) {
-                            const auto& j = *active[m].job;
-                            nxt_toks[m] = owner.sample_logits(
-                                batch_logits.data() + static_cast<size_t>(m) * V,
-                                V, j.temperature, j.top_p, j.top_k, active[m].rng);
-                        }
+                        ++decoding_count;
                     }
-                    std::vector<size_t> to_evict;
+                }
+                if (prefill_idx >= 0) {
+                    const size_t pi = static_cast<size_t>(prefill_idx);
+                    auto& a = active[pi];
+                    const size_t rem = a.job->prompt_ids.size() - a.prefill_offset;
+                    const size_t eff_cap = allow_chunked_prefill
+                        ? static_cast<size_t>((decoding_count > 0 || prefill_chunk_cap_explicit) ? prefill_chunk_cap : 2048)
+                        : rem;
+                    const size_t take = std::min(rem, eff_cap);
+                    const bool is_last = (a.prefill_offset + take >= a.job->prompt_ids.size());
+                    try {
+                        owner.engine_.prefill_slot(
+                            a.slot,
+                            a.job->prompt_ids.data() + a.prefill_offset,
+                            static_cast<int>(take),
+                            is_last ? single_logits.data() : nullptr);
+                        a.prefill_offset += take;
+                        if (is_last) {
+                            if (owner.host_cache_ && a.job->prompt_ids.size() >= 512) {
+                                auto snap = std::make_shared<Inkling2Engine::SlotHostSnapshot>();
+                                if (owner.engine_.capture_slot_snapshot(a.slot, a.job->prompt_ids, false, *snap)) {
+                                    owner.host_cache_->insert(std::move(snap), /*is_prompt_boundary=*/true);
+                                }
+                            }
+                            uint64_t jrng = a.rng;
+                            const int32_t first_id = owner.sample_logits(
+                                single_logits.data(), V, a.job->temperature, a.job->top_p, a.job->top_k, jrng);
+                            const double pms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - a.t_prefill_start).count();
+                            const bool stop_now = owner.tok_.is_stop_token(first_id) || (1 >= a.job->max_tokens);
+                            {
+                                std::lock_guard<std::mutex> jlk(a.job->mtx);
+                                a.job->prefill_ms = pms;
+                                a.job->prefix_hit = a.prefix_hit;
+                                a.job->token_q.push_back(first_id);
+                                if (stop_now) a.job->done = true;
+                                a.job->cv.notify_all();
+                            }
+                            if (stop_now) {
+                                slot_used[static_cast<size_t>(a.slot)] = false;
+                                active.erase(active.begin() + static_cast<std::ptrdiff_t>(pi));
+                            } else {
+                                a.prefilling = false;
+                                a.pending_tok = first_id;
+                                a.emitted = 1;
+                                a.rng = jrng;
+                                a.kv_history = a.job->prompt_ids;
+                            }
+                        }
+                    } catch (const std::exception& e) {
+                        evict_idx(pi, e.what());
+                    }
+                }
+
+                if (active.empty()) break;
+
+                // 3. Adaptive batched decode burst over ready (!prefilling) slots
+                bool any_prefill_rem = false;
+                size_t min_prefill_rem = SIZE_MAX;
+                for (const auto& a : active) {
+                    if (!a.prefilling) continue;
+                    any_prefill_rem = true;
+                    const size_t rem = a.job->prompt_ids.size() - a.prefill_offset;
+                    if (rem < min_prefill_rem) min_prefill_rem = rem;
+                }
+                const bool long_prefill_pending = any_prefill_rem && (min_prefill_rem > 2048);
+                const int burst = long_prefill_pending ? decode_burst_cap : 1;
+
+                for (int step_i = 0; step_i < burst; ++step_i) {
+                    if (step_i > 0 && (has_pending() || owner.exclusive_waiters_.load(std::memory_order_acquire) > 0)) {
+                        break;
+                    }
+                    std::vector<size_t> dec_idx;
+                    dec_idx.reserve(active.size());
+                    for (size_t i = 0; i < active.size(); ++i) {
+                        if (!active[i].prefilling) dec_idx.push_back(i);
+                    }
+                    const int B = static_cast<int>(dec_idx.size());
+                    if (B == 0) break;
+
+                    int32_t sids[Inkling2Engine::MAX_BATCH_SLOTS];
+                    int32_t cur_toks[Inkling2Engine::MAX_BATCH_SLOTS];
+                    int32_t nxt_toks[Inkling2Engine::MAX_BATCH_SLOTS];
+                    bool all_greedy = true;
                     for (int m = 0; m < B; ++m) {
-                        auto& a = active[m];
-                        a.kv_history.push_back(cur_toks[m]);
-                        const int32_t tid = nxt_toks[m];
-                        a.pending_tok = tid;
-                        ++a.emitted;
-                        const bool finished = owner.tok_.is_stop_token(tid) ||
-                                              a.emitted >= a.job->max_tokens ||
-                                              owner.engine_.slot_seq_len(a.slot) + 1 >= slot_cap;
-                        {
-                            std::lock_guard<std::mutex> jlk(a.job->mtx);
-                            ++a.job->batch_steps;
-                            a.job->token_q.push_back(tid);
-                            a.job->cv.notify_all();
+                        const auto& a = active[dec_idx[static_cast<size_t>(m)]];
+                        sids[m]     = a.slot;
+                        cur_toks[m] = a.pending_tok;
+                        if (a.job->temperature > 1e-5f) all_greedy = false;
+                    }
+                    try {
+                        if (all_greedy) {
+                            owner.engine_.forward_batch_decode(sids, cur_toks, B, nullptr, nxt_toks);
+                        } else {
+                            owner.engine_.forward_batch_decode(sids, cur_toks, B, batch_logits.data(), nullptr);
+                            for (int m = 0; m < B; ++m) {
+                                auto& a = active[dec_idx[static_cast<size_t>(m)]];
+                                const auto& j = *a.job;
+                                nxt_toks[m] = owner.sample_logits(
+                                    batch_logits.data() + static_cast<size_t>(m) * V,
+                                    V, j.temperature, j.top_p, j.top_k, a.rng);
+                            }
                         }
-                        if (finished) to_evict.push_back(static_cast<size_t>(m));
-                    }
-                    for (size_t k = to_evict.size(); k-- > 0;) {
-                        evict_idx(to_evict[k]);
-                    }
-                } catch (const std::exception& e) {
-                    for (size_t i = active.size(); i-- > 0;) {
-                        evict_idx(i, e.what());
+                        std::vector<size_t> to_evict;
+                        for (int m = 0; m < B; ++m) {
+                            const size_t ai = dec_idx[static_cast<size_t>(m)];
+                            auto& a = active[ai];
+                            a.kv_history.push_back(cur_toks[m]);
+                            const int32_t tid = nxt_toks[m];
+                            a.pending_tok = tid;
+                            ++a.emitted;
+                            const bool finished = owner.tok_.is_stop_token(tid) ||
+                                                  a.emitted >= a.job->max_tokens ||
+                                                  owner.engine_.slot_seq_len(a.slot) + 1 >= slot_cap;
+                            {
+                                std::lock_guard<std::mutex> jlk(a.job->mtx);
+                                ++a.job->batch_steps;
+                                a.job->token_q.push_back(tid);
+                                a.job->cv.notify_all();
+                            }
+                            if (finished) to_evict.push_back(ai);
+                        }
+                        for (size_t k = to_evict.size(); k-- > 0;) {
+                            evict_idx(to_evict[k]);
+                        }
+                    } catch (const std::exception& e) {
+                        for (size_t k = dec_idx.size(); k-- > 0;) {
+                            evict_idx(dec_idx[k], e.what());
+                        }
+                        break;
                     }
                 }
             }

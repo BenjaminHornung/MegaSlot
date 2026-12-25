@@ -337,6 +337,27 @@ public:
         int pinned_prefix = 0,
         Hash128 tenant_salt = {}
     );
+    // Incremental chunked slot prefill with PrefixRingCache restore + boundary capture
+    // (enables SRPT + prefill/decode interleaving across batch slots).
+    int begin_slot_prefill_with_prefix_cache(
+        int slot,
+        const int64_t* tokens,
+        int M,
+        int pinned_prefix,
+        Hash128 tenant_salt,
+        Hash128& out_cur_hash
+    );
+    void advance_slot_prefill_chunk(
+        int slot,
+        const int64_t* tokens,
+        int pos,
+        int chunk,
+        int M,
+        bool compute_logits,
+        int pinned_prefix,
+        Hash128 tenant_salt,
+        Hash128& io_cur_hash
+    );
     const float* forward_batch_decode_logits(const int32_t* slot_ids, const int64_t* tokens, int B);
     void forward_batch_decode(
         const int32_t* slot_ids,

@@ -2316,8 +2316,10 @@ void Inkling2Engine::prefill_slot(int slot, const int32_t* h_tokens, int num_tok
         HF_CUDA_CHECK(cudaMemcpyAsync(
             h_logits_out, d_logits_, (size_t)cfg.unpadded_vocab_size * sizeof(float),
             cudaMemcpyDeviceToHost, stream_));
-        HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
+    // Always sync after each chunk so batch schedulers never pile multiple seconds of
+    // async prefill chunks onto the stream while decoding_count == 0.
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
 void Inkling2Engine::forward(const int32_t* h_tokens, int num_tokens, float* h_logits_out) {
