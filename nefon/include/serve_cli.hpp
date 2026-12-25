@@ -142,6 +142,9 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     else if (opt.photon_dsa_debug == 0) unsetenv("HF_PHOTON_DSA_DEBUG");
     if (!opt.ecfg.kv_cache_mode.empty() && opt.ecfg.kv_cache_mode != "int8") {
         setenv("NEFON_KV_CACHE", opt.ecfg.kv_cache_mode.c_str(), 1);
+        if (opt.ecfg.kv_cache_mode == "fixed-frame" || opt.ecfg.kv_cache_mode == "fixed_frame") {
+            setenv("NEFON_FIXED_FRAME_KV", "1", 1);
+        }
     }
 }
 
@@ -504,11 +507,12 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             if (mb < 1 || mb > 32) throw std::invalid_argument("--max-batch must be in [1, 32]");
             opt.ecfg.max_batch_slots = mb;
         }
-        else if (a == "--kv-cache") {
+        else if (a == "--kv-cache" || a == "--kv-mode") {
             std::string v = next();
             if (v != "int8" && v != "kvarn-k4v2" && v != "kvarn_k4v2_g128" && v != "k4v2" &&
-                v != "kvarn-k4v4" && v != "kvarn_k4v4_g128" && v != "k4v4") {
-                throw std::invalid_argument("--kv-cache must be int8, kvarn-k4v2, or kvarn-k4v4");
+                v != "kvarn-k4v4" && v != "kvarn_k4v4_g128" && v != "k4v4" &&
+                v != "fixed-frame" && v != "fixed_frame") {
+                throw std::invalid_argument("--kv-cache must be int8, kvarn-k4v2, kvarn-k4v4, or fixed-frame");
             }
             opt.ecfg.kv_cache_mode = v;
             opt.kv_cache_explicit = true;
@@ -556,7 +560,7 @@ inline void print_serve_usage() {
                 "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
-                "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
+                "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4|fixed-frame>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] [--mtp1-model <path.gguf>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--think-budget-ratio <0..0.95>] [--idle-exit-s <sec>] [--max-queue <N>] [--log-prefix-diff] [--log-format <text|json>] [--session-resume|--persist-cache]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search] [--ext-tools <script>]\n"

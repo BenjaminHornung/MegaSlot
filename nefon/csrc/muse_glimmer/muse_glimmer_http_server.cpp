@@ -1,4 +1,5 @@
 #include "muse_glimmer_http_server.hpp"
+#include "orbital_memory.hpp"
 #include "tool_schema_index.hpp"
 #include "http_common.hpp"
 #include "server_helpers.hpp"
@@ -34,6 +35,53 @@ bool const_time_eq_str(const std::string& a, const std::string& b) {
     unsigned char diff = 0;
     for (size_t i = 0; i < a.size(); ++i) diff |= static_cast<unsigned char>(a[i] ^ b[i]);
     return diff == 0;
+}
+
+// Per-turn orbital span rehydration for opt-in Fixed-Frame Global KV mode.
+// Reuses Phase 1 BM25+MMR and Phase 2 atomic `<tools>` indexing to refresh the
+// `[recalled]` band with verbatim passages before final query decoding.
+template <typename TokT>
+void maybe_rehydrate_fixed_frame_slot(
+    MuseGlimmerEngine& engine,
+    const TokT& tok,
+    int slot,
+    const std::vector<int64_t>& prompt_ids)
+{
+    if (!engine.fixed_frame_enabled()) return;
+    const auto& cfg = engine.fixed_frame_config();
+    if (cfg.recalled_cap <= 0 || prompt_ids.size() <= static_cast<size_t>(cfg.frame_cap())) return;
+
+    const int n_tok = static_cast<int>(prompt_ids.size());
+    const int tail_len = std::min(512, std::max(64, cfg.window_cap / 2));
+    const int query_start = std::max(0, n_tok - tail_len);
+    std::string query_text;
+    query_text.reserve(static_cast<size_t>(n_tok - query_start) * 4);
+    std::vector<int64_t> query_toks(prompt_ids.begin() + query_start, prompt_ids.end());
+    for (int i = query_start; i < n_tok; ++i) {
+        query_text += tok.decode_one(prompt_ids[static_cast<size_t>(i)], false);
+    }
+
+    const int64_t exclude_after = std::max<int64_t>(0, static_cast<int64_t>(n_tok) - cfg.window_cap);
+    hf::OrbitalMemoryStore store;
+    const int step = 192;
+    for (int off = 0; off < exclude_after; off += step) {
+        const int end = std::min(static_cast<int>(exclude_after), off + step);
+        std::string ptext;
+        ptext.reserve(static_cast<size_t>(end - off) * 4);
+        std::vector<int64_t> ptoks(prompt_ids.begin() + off, prompt_ids.begin() + end);
+        for (int i = off; i < end; ++i) {
+            ptext += tok.decode_one(prompt_ids[static_cast<size_t>(i)], false);
+        }
+        if (off == 0 && ptext.find("<tool") != std::string::npos) {
+            store.ingest_segment(ptext, ptoks, off, step);
+        } else {
+            store.add_passage(std::move(ptext), std::move(ptoks), off);
+        }
+    }
+    auto plan = store.rehydrate_for_query(query_text, cfg.recalled_cap, exclude_after, query_toks);
+    if (plan.total_tokens > 0) {
+        engine.rehydrate_fixed_frame_recalled(slot, plan.tokens.data(), plan.total_tokens);
+    }
 }
 
 std::string extract_req_api_key(const httplib::Request& req) {
@@ -904,6 +952,9 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                         /*front_exact_tokens=*/512));
             }
             engine_.prefill(prompt_ids.data() + res.prefix_hit, head_no_tap, nullptr);
+            if (engine_.fixed_frame_enabled()) {
+                maybe_rehydrate_fixed_frame_slot(engine_, tok_, 0, prompt_ids);
+            }
         }
         if (check_prefill_abort()) return res;
         next_tok = engine_.prefill_with_taps(

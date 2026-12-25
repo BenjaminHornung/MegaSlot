@@ -58,6 +58,7 @@ set(NEFON_GPU_SOURCES
     csrc/runtime/model_weights.cu
     csrc/runtime/prefix_ring_cache.cu
     csrc/runtime/engine.cu
+    csrc/runtime/fixed_frame_kv.cu
     csrc/runtime/qwen4_dflash2.cu
     csrc/exl3_sm86/moe_trellis_verify.cu
     csrc/exl3_sm86/gemm_trellis_prefill.cu
@@ -202,6 +203,7 @@ if(BUILD_TESTING)
             tests/test_ple_decode_parity.cu tests/test_df2_fused_kv.cu tests/test_mtp_window_ring.cu
             tests/test_hip_splitk_fusion.cu tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu
             tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu tests/test_muse_glimmer.cu
+            tests/test_fixed_frame_kv.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -487,6 +489,11 @@ if(BUILD_TESTING)
     if(_nefon_prefix_ring_cuh MATCHES "LeafInfo")
         target_compile_definitions(test_prefix_ring_cache PRIVATE NEFON_HAS_LEAF_INFO=1)
     endif()
+
+    add_executable(test_fixed_frame_kv tests/test_fixed_frame_kv.cu)
+    target_link_libraries(test_fixed_frame_kv PRIVATE nefon_core)
+    add_test(NAME fixed_frame_kv COMMAND test_fixed_frame_kv)
+    set_tests_properties(fixed_frame_kv PROPERTIES LABELS "gpu")
 
     add_executable(test_photon_prefix_capture tests/test_photon_prefix_capture.cu)
     target_link_libraries(test_photon_prefix_capture PRIVATE nefon_core)
