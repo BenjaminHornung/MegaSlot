@@ -1,6 +1,7 @@
 #pragma once
 
 #include "arena_allocator.cuh"
+#include "fixed_frame_kv.cuh"
 #include "gguf_loader.hpp"
 #include "kvarn_kv.cuh"
 #include "model_weights.cuh"
@@ -31,6 +32,8 @@ struct MuseGlimmerInitOptions {
     int photon_head_tokens = 512;
     int photon_tail_tokens = 512;
     bool kv_int8           = false;
+    bool fixed_frame_global = false;
+    hf::fixed_frame::FixedFrameConfig fixed_frame_cfg = hf::fixed_frame::FixedFrameConfig::muse_glimmer_default();
     hf::kvarn::KVarNMode kvarn_mode = hf::kvarn::KVarNMode::OFF;
     int max_batch_slots    = 1;
     size_t reserve_vram_mib = 256;
@@ -147,6 +150,15 @@ public:
 
     bool is_initialized() const { return initialized_; }
     bool is_exl3() const { return is_exl3_; }
+    bool fixed_frame_enabled() const { return fixed_frame_global_; }
+    const hf::fixed_frame::FixedFrameConfig& fixed_frame_config() const { return fixed_frame_cfg_; }
+    int64_t slot_logical_pos(int slot = 0) const {
+        return (slot >= 0 && slot < static_cast<int>(slot_logical_pos_.size()))
+                   ? slot_logical_pos_[static_cast<size_t>(slot)]
+                   : static_cast<int64_t>(slot_pos(slot));
+    }
+    void compact_fixed_frame_slot(int slot, int min_free_needed = 1);
+    void rehydrate_fixed_frame_recalled(int slot, const int64_t* h_tokens, int count);
     bool use_kvarn_global() const { return use_kvarn_global_; }
     int logits_stride() const { return (w_output_.rows > cfg_.vocab_size) ? w_output_.rows : cfg_.vocab_size; }
     void output_exl3_logits_to(const float* d_x_norm, float* d_logits_out, int B, cudaStream_t stream = nullptr);
@@ -265,6 +277,10 @@ private:
     bool rope_neox_       = true;
     bool kv_int8_         = false;
     bool use_kvarn_global_ = false;
+    bool fixed_frame_global_ = false;
+    hf::fixed_frame::FixedFrameConfig fixed_frame_cfg_ = hf::fixed_frame::FixedFrameConfig::muse_glimmer_default();
+    float* d_ff_gist_mass_ = nullptr; // [max_batch_slots, n_glob, num_kv_heads, gist_cap]
+    std::vector<int64_t> slot_logical_pos_;
     int last_prefill_compressed_from_ = -1;
     hf::kvarn::KVarNMode kvarn_mode_ = hf::kvarn::KVarNMode::OFF;
     hf::kvarn::KVarNTileLayout kvarn_layout_{};
