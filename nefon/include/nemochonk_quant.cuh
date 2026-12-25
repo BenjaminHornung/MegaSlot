@@ -318,6 +318,7 @@ void launch_mxfp8_dequant_bf16(
 // Computes Y[M, N] = (add_to_y ? Y : 0) + X[M, K] @ W[N, K]^T for MXFP8 weights.
 // For M > 8: uses d_scratch_bf16 (needs >= M*K + min(N, tile_n)*K BF16 elements, up to M*K + 8M)
 // and cublasGemmEx(CUDA_R_16BF, CUDA_R_32F). Falls back to direct kernel if cublas/scratch is null.
+// `d_early_stop` is honored for M == 1 only (TurboChip v3 draft steps); M > 1 ignores it.
 void launch_mxfp8_linear(
     const uint8_t* W_fp8,
     const uint8_t* W_ue8m0,
@@ -330,7 +331,8 @@ void launch_mxfp8_linear(
     __nv_bfloat16* d_scratch_bf16,
     cublasHandle_t cublas,
     cudaStream_t stream,
-    int nt_override = -1);
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr);
 
 // Computes Y[M, N] = (add_to_y ? Y : 0) + X[M, K] @ W_bf16[N, K]^T.
 // For M > 8: d_scratch_bf16 needs >= M*K BF16 elements for X conversion.
@@ -369,6 +371,48 @@ void launch_linear(
     bool add_to_y,
     __nv_bfloat16* d_scratch_bf16,
     cublasHandle_t cublas,
+    cudaStream_t stream,
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr);
+
+// Fused M=1 GEMV for 1..kFp8LinearMultiM1Max MXFP8 and/or BF16 projections in one launch:
+//   y_i[N_i] = W_i[N_i, K_i] * x_i[K_i]   (overwrites y; no scratch needed)
+// Results are designed to match one launch_linear(M = 1) call per projection bit for bit.
+// Each projection may read its own x. All inputs must be complete before this launch
+// (e.g. run the indexer q_input_norm before fusing idx_wq_b).
+// Returns false without launching anything if a weight is EXL3/Q4, misaligned or has an unsupported K,
+// or if an output overlaps an input or another output. The caller must then use launch_linear.
+inline constexpr int kFp8LinearMultiM1Max = 8;
+
+[[nodiscard]] bool launch_fp8_linear_multi_m1(
+    const MatrixWeight* const* weights,
+    const float* const* x_f32,
+    float* const* y_f32,
+    int count,
+    cudaStream_t stream,
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr);
+
+// Overload for projections that all read the same x_f32.
+[[nodiscard]] bool launch_fp8_linear_multi_m1(
+    const MatrixWeight* const* weights,
+    const float* x_f32,
+    float* const* y_f32,
+    int count,
+    cudaStream_t stream,
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr);
+
+// M=1 FFN y = w2 * ClampedReLU2(w1 * x) for MXFP8/BF16 weights in 2 launches instead of 3:
+// w1 applies the activation before its store. d_inter_f32 needs w1.rows floats.
+// Same fallback contract as launch_fp8_linear_multi_m1.
+[[nodiscard]] bool launch_fp8_ffn_clamped_relu2_m1(
+    const MatrixWeight& w1,
+    const MatrixWeight& w2,
+    const float* x_f32,
+    float* d_inter_f32,
+    float* y_f32,
+    float clamp_scale,
     cudaStream_t stream,
     int nt_override = -1,
     const int32_t* d_early_stop = nullptr);

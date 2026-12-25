@@ -34,13 +34,16 @@
 #include "nemochonk_lm_head_654.hpp"
 #include "nemochonk_v7_rdna3_kernels.cuh"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -399,6 +402,874 @@ inline Tiered654LmHeadHostImage load_m654_file(const std::filesystem::path& path
         throw std::runtime_error("M654: payload FNV-1a mismatch");
     }
     return img;
+}
+
+// ----------------------------------------------------------------------------
+// Native .safetensors Loader (Core v7 512E: lm_head_tiered_654.safetensors)
+// ----------------------------------------------------------------------------
+// Self-contained strict JSON header parser (zero JsonValue / external deps).
+// Accepts exact 5 tensors:
+//   - w6_buf   : U32 [tier6_rows, rings_per_row * 48]
+//   - w5_buf   : U32 [tier5_rows, rings_per_row * 40]
+//   - w4_buf   : U32 [tier4_rows, rings_per_row * 32]
+//   - row_sc   : F32 [vocab_size]
+//   - inv_perm : U32 [vocab_size]
+// Optional __metadata__ keys are cross-checked when present. Validates tensor
+// dtypes, shapes, non-overlapping bounds, exact byte sizes, finite row_sc,
+// inv_perm bijection on [0, vocab_size), and Tier-6 pinning for special tokens.
+namespace m654_detail {
+
+inline constexpr uint64_t kMaxSafetensorsHeaderBytes = 16ULL << 20;
+
+inline void set_err(std::string* err, const std::string& msg) {
+    if (err != nullptr) *err = msg;
+}
+
+inline std::string ascii_lower(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (char ch : sv) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return out;
+}
+
+inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a != 0u && b > std::numeric_limits<uint64_t>::max() / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+inline bool parse_strict_u64(std::string_view sv, uint64_t& out, bool allow_hex = false) noexcept {
+    if (sv.empty()) return false;
+    uint64_t base = 10u;
+    size_t idx = 0u;
+    if (allow_hex && sv.size() > 2u && sv[0] == '0' && (sv[1] == 'x' || sv[1] == 'X')) {
+        base = 16u;
+        idx = 2u;
+    }
+    uint64_t v = 0u;
+    for (; idx < sv.size(); ++idx) {
+        const unsigned char c = static_cast<unsigned char>(sv[idx]);
+        uint64_t d = 0u;
+        if (c >= '0' && c <= '9') {
+            d = static_cast<uint64_t>(c - '0');
+        } else if (base == 16u && c >= 'a' && c <= 'f') {
+            d = 10u + static_cast<uint64_t>(c - 'a');
+        } else if (base == 16u && c >= 'A' && c <= 'F') {
+            d = 10u + static_cast<uint64_t>(c - 'A');
+        } else {
+            return false;
+        }
+        if (v > (std::numeric_limits<uint64_t>::max() - d) / base) {
+            return false;
+        }
+        v = v * base + d;
+    }
+    out = v;
+    return true;
+}
+
+struct StTensorInfo {
+    const char* name = nullptr;
+    std::string dtype;
+    std::vector<uint64_t> shape;
+    uint64_t begin = 0u;
+    uint64_t end = 0u;
+    bool seen = false;
+};
+
+struct StHeaderParsed {
+    StTensorInfo w6{"w6_buf", {}, {}, 0u, 0u, false};
+    StTensorInfo w5{"w5_buf", {}, {}, 0u, 0u, false};
+    StTensorInfo w4{"w4_buf", {}, {}, 0u, 0u, false};
+    StTensorInfo row_sc{"row_sc", {}, {}, 0u, 0u, false};
+    StTensorInfo inv_perm{"inv_perm", {}, {}, 0u, 0u, false};
+
+    bool has_meta = false;
+    bool has_vocab_size = false;
+    uint64_t meta_vocab_size = 0u;
+    bool has_hidden_dim = false;
+    uint64_t meta_hidden_dim = 0u;
+    bool has_rows_per_wg = false;
+    uint64_t meta_rows_per_wg = 0u;
+    bool has_weights_per_ring = false;
+    uint64_t meta_weights_per_ring = 0u;
+    bool has_rings_per_row = false;
+    uint64_t meta_rings_per_row = 0u;
+    bool has_g6_end_wg = false;
+    uint64_t meta_g6_end_wg = 0u;
+    bool has_g5_end_wg = false;
+    uint64_t meta_g5_end_wg = 0u;
+    bool has_pin_special_count = false;
+    uint64_t meta_pin_special_count = 0u;
+    bool has_total_slab_bytes = false;
+    uint64_t meta_total_slab_bytes = 0u;
+    bool has_magic = false;
+    uint64_t meta_magic = 0u;
+    bool has_engine_compat = false;
+    std::string meta_engine_compat;
+    bool has_format = false;
+    std::string meta_format;
+};
+
+class SafetensorsJsonParser {
+public:
+    explicit SafetensorsJsonParser(std::string_view src) noexcept : s_(src) {}
+
+    bool parse_root(StHeaderParsed& out, std::string& err) {
+        skip_ws();
+        if (!consume('{')) {
+            err = "M654 safetensors: expected '{' at start of header";
+            return false;
+        }
+        skip_ws();
+        if (peek() == '}') {
+            consume('}');
+            err = "M654 safetensors: empty header object";
+            return false;
+        }
+        for (;;) {
+            std::string key;
+            if (!parse_string(key, err)) return false;
+            skip_ws();
+            if (!consume(':')) {
+                err = "M654 safetensors: expected ':' after key '" + key + "'";
+                return false;
+            }
+            skip_ws();
+            if (key == "__metadata__") {
+                if (out.has_meta) {
+                    err = "M654 safetensors: duplicate __metadata__ object";
+                    return false;
+                }
+                out.has_meta = true;
+                if (!parse_metadata(out, err)) return false;
+            } else {
+                StTensorInfo* target = find_tensor_slot(out, key);
+                if (target == nullptr) {
+                    err = "M654 safetensors: unexpected tensor '" + key + "'";
+                    return false;
+                }
+                if (target->seen) {
+                    err = "M654 safetensors: duplicate tensor '" + key + "'";
+                    return false;
+                }
+                if (!parse_tensor(*target, err)) return false;
+                target->seen = true;
+            }
+            skip_ws();
+            if (consume(',')) {
+                skip_ws();
+                continue;
+            }
+            if (consume('}')) break;
+            err = "M654 safetensors: expected ',' or '}' in root object";
+            return false;
+        }
+        skip_ws();
+        if (pos_ != s_.size()) {
+            err = "M654 safetensors: trailing bytes in JSON header";
+            return false;
+        }
+        return true;
+    }
+
+private:
+    static StTensorInfo* find_tensor_slot(StHeaderParsed& out, std::string_view key) noexcept {
+        if (key == "w6_buf") return &out.w6;
+        if (key == "w5_buf") return &out.w5;
+        if (key == "w4_buf") return &out.w4;
+        if (key == "row_sc") return &out.row_sc;
+        if (key == "inv_perm") return &out.inv_perm;
+        return nullptr;
+    }
+
+    void skip_ws() noexcept {
+        while (pos_ < s_.size()) {
+            const char c = s_[pos_];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                ++pos_;
+            } else {
+                break;
+            }
+        }
+    }
+
+    char peek() const noexcept {
+        return (pos_ < s_.size()) ? s_[pos_] : '\0';
+    }
+
+    bool consume(char expected) noexcept {
+        if (pos_ < s_.size() && s_[pos_] == expected) {
+            ++pos_;
+            return true;
+        }
+        return false;
+    }
+
+    bool parse_hex4(uint32_t& out) noexcept {
+        if (pos_ + 4u > s_.size()) return false;
+        uint32_t v = 0u;
+        for (size_t i = 0u; i < 4u; ++i) {
+            const char c = s_[pos_ + i];
+            uint32_t d = 0u;
+            if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') d = 10u + static_cast<uint32_t>(c - 'a');
+            else if (c >= 'A' && c <= 'F') d = 10u + static_cast<uint32_t>(c - 'A');
+            else return false;
+            v = (v << 4) | d;
+        }
+        pos_ += 4u;
+        out = v;
+        return true;
+    }
+
+    static void append_utf8(std::string& out, uint32_t cp) {
+        if (cp <= 0x7Fu) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FFu) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+
+    bool parse_string(std::string& out, std::string& err) {
+        out.clear();
+        if (!consume('"')) {
+            err = "M654 safetensors: expected '\"' for JSON string";
+            return false;
+        }
+        while (pos_ < s_.size()) {
+            const unsigned char ch = static_cast<unsigned char>(s_[pos_++]);
+            if (ch == '"') return true;
+            if (ch < 0x20u) {
+                err = "M654 safetensors: unescaped control character in JSON string";
+                return false;
+            }
+            if (ch != '\\') {
+                out.push_back(static_cast<char>(ch));
+                continue;
+            }
+            if (pos_ >= s_.size()) {
+                err = "M654 safetensors: truncated escape in JSON string";
+                return false;
+            }
+            const char esc = s_[pos_++];
+            switch (esc) {
+                case '"':  out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/'); break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                case 'u': {
+                    uint32_t cp = 0u;
+                    if (!parse_hex4(cp)) {
+                        err = "M654 safetensors: invalid \\u escape in JSON string";
+                        return false;
+                    }
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        if (pos_ + 2u > s_.size() || s_[pos_] != '\\' || s_[pos_ + 1u] != 'u') {
+                            err = "M654 safetensors: missing low surrogate in JSON string";
+                            return false;
+                        }
+                        pos_ += 2u;
+                        uint32_t lo = 0u;
+                        if (!parse_hex4(lo) || lo < 0xDC00u || lo > 0xDFFFu) {
+                            err = "M654 safetensors: invalid low surrogate in JSON string";
+                            return false;
+                        }
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                        err = "M654 safetensors: unexpected low surrogate in JSON string";
+                        return false;
+                    }
+                    append_utf8(out, cp);
+                    break;
+                }
+                default:
+                    err = "M654 safetensors: invalid escape sequence in JSON string";
+                    return false;
+            }
+        }
+        err = "M654 safetensors: unterminated JSON string";
+        return false;
+    }
+
+    bool parse_u64(uint64_t& out, std::string& err) {
+        skip_ws();
+        const size_t start = pos_;
+        if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') {
+            err = "M654 safetensors: expected unsigned integer";
+            return false;
+        }
+        if (s_[pos_] == '0' && pos_ + 1u < s_.size() && s_[pos_ + 1u] >= '0' && s_[pos_ + 1u] <= '9') {
+            err = "M654 safetensors: leading zeros are invalid in JSON integer";
+            return false;
+        }
+        while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') {
+            ++pos_;
+        }
+        if (pos_ < s_.size() && (s_[pos_] == '.' || s_[pos_] == 'e' || s_[pos_] == 'E')) {
+            err = "M654 safetensors: expected integer, got floating-point number";
+            return false;
+        }
+        if (!parse_strict_u64(s_.substr(start, pos_ - start), out, false)) {
+            err = "M654 safetensors: unsigned integer overflow";
+            return false;
+        }
+        return true;
+    }
+
+    bool parse_u64_array(std::vector<uint64_t>& out, std::string& err) {
+        out.clear();
+        if (!consume('[')) {
+            err = "M654 safetensors: expected '[' for integer array";
+            return false;
+        }
+        skip_ws();
+        if (consume(']')) return true;
+        for (;;) {
+            uint64_t v = 0u;
+            if (!parse_u64(v, err)) return false;
+            out.push_back(v);
+            skip_ws();
+            if (consume(',')) {
+                skip_ws();
+                continue;
+            }
+            if (consume(']')) return true;
+            err = "M654 safetensors: expected ',' or ']' in integer array";
+            return false;
+        }
+    }
+
+    bool parse_metadata(StHeaderParsed& out, std::string& err) {
+        if (!consume('{')) {
+            err = "M654 safetensors: expected '{' for __metadata__";
+            return false;
+        }
+        skip_ws();
+        if (consume('}')) return true;
+        auto parse_meta_u64 = [&](const std::string& k, const std::string& val,
+                                  bool& seen, uint64_t& dst, bool allow_hex = false) -> bool {
+            if (seen) {
+                err = "M654 safetensors: duplicate __metadata__ key '" + k + "'";
+                return false;
+            }
+            if (!parse_strict_u64(val, dst, allow_hex)) {
+                err = "M654 safetensors: invalid numeric __metadata__['" + k + "'] = '" + val + "'";
+                return false;
+            }
+            seen = true;
+            return true;
+        };
+        for (;;) {
+            std::string k, v;
+            if (!parse_string(k, err)) return false;
+            skip_ws();
+            if (!consume(':')) {
+                err = "M654 safetensors: expected ':' in __metadata__";
+                return false;
+            }
+            skip_ws();
+            if (!parse_string(v, err)) return false;
+            if (k == "vocab_size") {
+                if (!parse_meta_u64(k, v, out.has_vocab_size, out.meta_vocab_size)) return false;
+            } else if (k == "hidden_dim") {
+                if (!parse_meta_u64(k, v, out.has_hidden_dim, out.meta_hidden_dim)) return false;
+            } else if (k == "rows_per_wg") {
+                if (!parse_meta_u64(k, v, out.has_rows_per_wg, out.meta_rows_per_wg)) return false;
+            } else if (k == "weights_per_ring") {
+                if (!parse_meta_u64(k, v, out.has_weights_per_ring, out.meta_weights_per_ring)) return false;
+            } else if (k == "rings_per_row") {
+                if (!parse_meta_u64(k, v, out.has_rings_per_row, out.meta_rings_per_row)) return false;
+            } else if (k == "g6_end_wg") {
+                if (!parse_meta_u64(k, v, out.has_g6_end_wg, out.meta_g6_end_wg)) return false;
+            } else if (k == "g5_end_wg") {
+                if (!parse_meta_u64(k, v, out.has_g5_end_wg, out.meta_g5_end_wg)) return false;
+            } else if (k == "pin_special_count") {
+                if (!parse_meta_u64(k, v, out.has_pin_special_count, out.meta_pin_special_count)) return false;
+            } else if (k == "total_slab_bytes") {
+                if (!parse_meta_u64(k, v, out.has_total_slab_bytes, out.meta_total_slab_bytes)) return false;
+            } else if (k == "magic") {
+                if (!parse_meta_u64(k, v, out.has_magic, out.meta_magic, /*allow_hex=*/true)) return false;
+            } else if (k == "engine_m654_compatible") {
+                out.has_engine_compat = true;
+                out.meta_engine_compat = v;
+            } else if (k == "format") {
+                out.has_format = true;
+                out.meta_format = v;
+            }
+            skip_ws();
+            if (consume(',')) {
+                skip_ws();
+                continue;
+            }
+            if (consume('}')) return true;
+            err = "M654 safetensors: expected ',' or '}' in __metadata__";
+            return false;
+        }
+    }
+
+    bool parse_tensor(StTensorInfo& info, std::string& err) {
+        if (!consume('{')) {
+            err = "M654 safetensors: expected '{' for tensor '" + std::string(info.name) + "'";
+            return false;
+        }
+        bool got_dtype = false;
+        bool got_shape = false;
+        bool got_offsets = false;
+        skip_ws();
+        if (peek() == '}') {
+            err = "M654 safetensors: empty tensor descriptor for '" + std::string(info.name) + "'";
+            return false;
+        }
+        for (;;) {
+            std::string k;
+            if (!parse_string(k, err)) return false;
+            skip_ws();
+            if (!consume(':')) {
+                err = "M654 safetensors: expected ':' in tensor descriptor '" + std::string(info.name) + "'";
+                return false;
+            }
+            skip_ws();
+            if (k == "dtype") {
+                if (got_dtype) {
+                    err = "M654 safetensors: duplicate dtype for '" + std::string(info.name) + "'";
+                    return false;
+                }
+                if (!parse_string(info.dtype, err)) return false;
+                got_dtype = true;
+            } else if (k == "shape") {
+                if (got_shape) {
+                    err = "M654 safetensors: duplicate shape for '" + std::string(info.name) + "'";
+                    return false;
+                }
+                if (!parse_u64_array(info.shape, err)) return false;
+                got_shape = true;
+            } else if (k == "data_offsets") {
+                if (got_offsets) {
+                    err = "M654 safetensors: duplicate data_offsets for '" + std::string(info.name) + "'";
+                    return false;
+                }
+                std::vector<uint64_t> offs;
+                if (!parse_u64_array(offs, err)) return false;
+                if (offs.size() != 2u) {
+                    err = "M654 safetensors: data_offsets must have length 2 for '" + std::string(info.name) + "'";
+                    return false;
+                }
+                info.begin = offs[0];
+                info.end = offs[1];
+                got_offsets = true;
+            } else {
+                err = "M654 safetensors: unexpected field '" + k + "' in tensor '" + std::string(info.name) + "'";
+                return false;
+            }
+            skip_ws();
+            if (consume(',')) {
+                skip_ws();
+                continue;
+            }
+            if (consume('}')) break;
+            err = "M654 safetensors: expected ',' or '}' in tensor '" + std::string(info.name) + "'";
+            return false;
+        }
+        if (!got_dtype || !got_shape || !got_offsets) {
+            err = "M654 safetensors: missing required field(s) in tensor '" + std::string(info.name) + "'";
+            return false;
+        }
+        return true;
+    }
+
+    std::string_view s_;
+    size_t pos_ = 0u;
+};
+
+inline bool validate_st_tensor(const StTensorInfo& t,
+                               const char* expected_dtype,
+                               size_t expected_rank,
+                               uint64_t data_size,
+                               uint64_t& byte_size_out,
+                               std::string& err) {
+    if (!t.seen) {
+        err = "M654 safetensors: missing required tensor '" + std::string(t.name) + "'";
+        return false;
+    }
+    if (t.dtype != expected_dtype) {
+        err = "M654 safetensors: tensor '" + std::string(t.name) + "' has dtype '" + t.dtype +
+              "', expected '" + expected_dtype + "'";
+        return false;
+    }
+    if (t.shape.size() != expected_rank) {
+        err = "M654 safetensors: tensor '" + std::string(t.name) + "' has unexpected rank " +
+              std::to_string(t.shape.size());
+        return false;
+    }
+    if (t.begin > t.end || t.end > data_size) {
+        err = "M654 safetensors: tensor '" + std::string(t.name) + "' data_offsets out of bounds";
+        return false;
+    }
+    uint64_t elems = 1u;
+    for (uint64_t d : t.shape) {
+        if (!checked_mul_u64(elems, d, elems)) {
+            err = "M654 safetensors: tensor '" + std::string(t.name) + "' element count overflow";
+            return false;
+        }
+    }
+    uint64_t byte_size = 0u;
+    if (!checked_mul_u64(elems, 4u, byte_size)) {  // Both U32 and F32 are 4 bytes
+        err = "M654 safetensors: tensor '" + std::string(t.name) + "' byte size overflow";
+        return false;
+    }
+    if ((t.end - t.begin) != byte_size) {
+        err = "M654 safetensors: tensor '" + std::string(t.name) + "' byte size mismatch";
+        return false;
+    }
+    byte_size_out = byte_size;
+    return true;
+}
+
+}  // namespace m654_detail
+
+// Loads and validates a native lm_head_tiered_654.safetensors file directly into
+// Tiered654LmHeadHostImage (reads each slab straight into place in offset order).
+// Returns false and populates *err (if non-null) without modifying `out` on error.
+inline bool load_m654_safetensors_file(const std::string& path,
+                                       Tiered654LmHeadHostImage& out,
+                                       std::string* err = nullptr) {
+    if (err != nullptr) err->clear();
+    if (path.empty()) {
+        m654_detail::set_err(err, "M654 safetensors: empty path");
+        return false;
+    }
+    try {
+        std::ifstream f(std::filesystem::path(path), std::ios::binary);
+        if (!f) {
+            m654_detail::set_err(err, "M654 safetensors: cannot open " + path);
+            return false;
+        }
+        f.seekg(0, std::ios::end);
+        const std::streamoff fsize_off = f.tellg();
+        if (fsize_off < 8) {
+            m654_detail::set_err(err, "M654 safetensors: file too small (< 8 bytes): " + path);
+            return false;
+        }
+        const uint64_t fsize = static_cast<uint64_t>(fsize_off);
+        f.seekg(0, std::ios::beg);
+        if (!f) {
+            m654_detail::set_err(err, "M654 safetensors: seek failed");
+            return false;
+        }
+        uint8_t hdr_len_bytes[8]{};
+        m654_detail::read_bytes(f, hdr_len_bytes, sizeof(hdr_len_bytes));
+        const uint64_t hdr_len = m654_detail::get_u64(hdr_len_bytes);
+        if (hdr_len == 0u || hdr_len > m654_detail::kMaxSafetensorsHeaderBytes || hdr_len > fsize - 8u) {
+            m654_detail::set_err(err, "M654 safetensors: invalid header length " + std::to_string(hdr_len));
+            return false;
+        }
+        std::string hdr_json(static_cast<size_t>(hdr_len), '\0');
+        m654_detail::read_bytes(f, hdr_json.data(), static_cast<size_t>(hdr_len));
+
+        const uint64_t data_base = 8u + hdr_len;
+        const uint64_t data_size = fsize - data_base;
+
+        m654_detail::StHeaderParsed parsed{};
+        std::string perr;
+        m654_detail::SafetensorsJsonParser parser(hdr_json);
+        if (!parser.parse_root(parsed, perr)) {
+            m654_detail::set_err(err, perr);
+            return false;
+        }
+
+        uint64_t w6_sz = 0u, w5_sz = 0u, w4_sz = 0u, rs_sz = 0u, ip_sz = 0u;
+        if (!m654_detail::validate_st_tensor(parsed.w6, "U32", 2u, data_size, w6_sz, perr) ||
+            !m654_detail::validate_st_tensor(parsed.w5, "U32", 2u, data_size, w5_sz, perr) ||
+            !m654_detail::validate_st_tensor(parsed.w4, "U32", 2u, data_size, w4_sz, perr) ||
+            !m654_detail::validate_st_tensor(parsed.row_sc, "F32", 1u, data_size, rs_sz, perr) ||
+            !m654_detail::validate_st_tensor(parsed.inv_perm, "U32", 1u, data_size, ip_sz, perr)) {
+            m654_detail::set_err(err, perr);
+            return false;
+        }
+
+        // Verify all 5 tensor ranges are pairwise non-overlapping.
+        struct ReadPlan {
+            const m654_detail::StTensorInfo* info;
+            void* dst;
+            uint64_t bytes;
+        };
+        std::array<ReadPlan, 5> plan{{
+            {&parsed.w6, nullptr, w6_sz},
+            {&parsed.w5, nullptr, w5_sz},
+            {&parsed.w4, nullptr, w4_sz},
+            {&parsed.row_sc, nullptr, rs_sz},
+            {&parsed.inv_perm, nullptr, ip_sz},
+        }};
+        std::sort(plan.begin(), plan.end(), [](const ReadPlan& a, const ReadPlan& b) noexcept {
+            return a.info->begin < b.info->begin;
+        });
+        uint64_t total_tensor_bytes = 0u;
+        for (size_t i = 0u; i < plan.size(); ++i) {
+            if (i > 0u && plan[i].info->begin < plan[i - 1u].info->end) {
+                m654_detail::set_err(err, "M654 safetensors: overlapping tensor data_offsets");
+                return false;
+            }
+            if (plan[i].bytes > std::numeric_limits<uint64_t>::max() - total_tensor_bytes) {
+                m654_detail::set_err(err, "M654 safetensors: total slab byte overflow");
+                return false;
+            }
+            total_tensor_bytes += plan[i].bytes;
+        }
+
+        // Validate optional metadata flags if present.
+        if (parsed.has_magic && parsed.meta_magic != kFormatMagic) {
+            m654_detail::set_err(err, "M654 safetensors: __metadata__.magic mismatch");
+            return false;
+        }
+        if (parsed.has_format && !parsed.meta_format.empty() &&
+            parsed.meta_format != "nemochonk_lm_head_tiered_654_v1") {
+            m654_detail::set_err(err, "M654 safetensors: unsupported __metadata__.format '" +
+                                          parsed.meta_format + "'");
+            return false;
+        }
+        if (parsed.has_engine_compat) {
+            const std::string lc = m654_detail::ascii_lower(parsed.meta_engine_compat);
+            if (lc != "true" && lc != "1") {
+                m654_detail::set_err(err, "M654 safetensors: __metadata__.engine_m654_compatible is not true");
+                return false;
+            }
+        }
+        if (parsed.has_weights_per_ring && parsed.meta_weights_per_ring != kWeightsPerRing) {
+            m654_detail::set_err(err, "M654 safetensors: __metadata__.weights_per_ring mismatch");
+            return false;
+        }
+        if (parsed.has_total_slab_bytes && parsed.meta_total_slab_bytes != total_tensor_bytes) {
+            m654_detail::set_err(err, "M654 safetensors: __metadata__.total_slab_bytes mismatch");
+            return false;
+        }
+
+        // Derive and validate geometry from tensor shapes.
+        const uint64_t t6_rows = parsed.w6.shape[0];
+        const uint64_t t6_cols = parsed.w6.shape[1];
+        const uint64_t t5_rows = parsed.w5.shape[0];
+        const uint64_t t5_cols = parsed.w5.shape[1];
+        const uint64_t t4_rows = parsed.w4.shape[0];
+        const uint64_t t4_cols = parsed.w4.shape[1];
+        const uint64_t vocab_rs = parsed.row_sc.shape[0];
+        const uint64_t vocab_ip = parsed.inv_perm.shape[0];
+
+        if (vocab_rs == 0u || vocab_rs != vocab_ip || vocab_rs > std::numeric_limits<uint32_t>::max()) {
+            m654_detail::set_err(err, "M654 safetensors: row_sc / inv_perm vocab_size mismatch");
+            return false;
+        }
+        const uint64_t vocab_size = vocab_rs;
+        if (t6_rows > vocab_size || t5_rows > vocab_size - t6_rows ||
+            t4_rows != vocab_size - t6_rows - t5_rows) {
+            m654_detail::set_err(err, "M654 safetensors: tier rows do not sum to vocab_size");
+            return false;
+        }
+        if (t6_cols == 0u || (t6_cols % kTier6WordsPerRing) != 0u ||
+            t5_cols == 0u || (t5_cols % kTier5WordsPerRing) != 0u ||
+            t4_cols == 0u || (t4_cols % kTier4WordsPerRing) != 0u) {
+            m654_detail::set_err(err, "M654 safetensors: weight row width not divisible by ring words");
+            return false;
+        }
+        const uint64_t rings_per_row = t6_cols / kTier6WordsPerRing;
+        if (rings_per_row != (t5_cols / kTier5WordsPerRing) ||
+            rings_per_row != (t4_cols / kTier4WordsPerRing)) {
+            m654_detail::set_err(err, "M654 safetensors: inconsistent rings_per_row across w6/w5/w4");
+            return false;
+        }
+        uint64_t hidden_dim = 0u;
+        if (!m654_detail::checked_mul_u64(rings_per_row, kWeightsPerRing, hidden_dim) ||
+            hidden_dim == 0u || hidden_dim > std::numeric_limits<uint32_t>::max()) {
+            m654_detail::set_err(err, "M654 safetensors: invalid hidden_dim");
+            return false;
+        }
+        const uint64_t rows_per_wg = parsed.has_rows_per_wg ? parsed.meta_rows_per_wg : kRowsPerWg;
+        if (rows_per_wg == 0u || rows_per_wg > std::numeric_limits<uint32_t>::max()) {
+            m654_detail::set_err(err, "M654 safetensors: invalid rows_per_wg");
+            return false;
+        }
+        if ((t6_rows % rows_per_wg) != 0u || (t5_rows % rows_per_wg) != 0u ||
+            (t4_rows % rows_per_wg) != 0u) {
+            m654_detail::set_err(err, "M654 safetensors: tier row counts must be divisible by rows_per_wg");
+            return false;
+        }
+        const uint64_t g6_end_wg = t6_rows / rows_per_wg;
+        const uint64_t g5_end_wg = (t6_rows + t5_rows) / rows_per_wg;
+        const uint64_t pin_special_count = parsed.has_pin_special_count ? parsed.meta_pin_special_count : 0u;
+        if (pin_special_count > t6_rows || pin_special_count > std::numeric_limits<uint32_t>::max()) {
+            m654_detail::set_err(err, "M654 safetensors: pin_special_count exceeds Tier-6 rows");
+            return false;
+        }
+
+        if (parsed.has_vocab_size && parsed.meta_vocab_size != vocab_size) {
+            m654_detail::set_err(err, "M654 safetensors: __metadata__.vocab_size mismatch");
+            return false;
+        }
+        if (parsed.has_hidden_dim && parsed.meta_hidden_dim != hidden_dim) {
+            m654_detail::set_err(err, "M654 safetensors: __metadata__.hidden_dim mismatch");
+            return false;
+        }
+        if (parsed.has_rings_per_row && parsed.meta_rings_per_row != rings_per_row) {
+            m654_detail::set_err(err, "M654 safetensors: __metadata__.rings_per_row mismatch");
+            return false;
+        }
+        if (parsed.has_g6_end_wg && parsed.meta_g6_end_wg != g6_end_wg) {
+            m654_detail::set_err(err, "M654 safetensors: __metadata__.g6_end_wg mismatch");
+            return false;
+        }
+        if (parsed.has_g5_end_wg && parsed.meta_g5_end_wg != g5_end_wg) {
+            m654_detail::set_err(err, "M654 safetensors: __metadata__.g5_end_wg mismatch");
+            return false;
+        }
+
+        const Tiered654Header header = Tiered654Header::from_geometry(
+            static_cast<uint32_t>(vocab_size),
+            static_cast<uint32_t>(hidden_dim),
+            static_cast<uint32_t>(g6_end_wg),
+            static_cast<uint32_t>(g5_end_wg),
+            static_cast<uint32_t>(pin_special_count),
+            static_cast<uint32_t>(rows_per_wg));
+        if (!header.is_valid() ||
+            header.w6_bytes != w6_sz ||
+            header.w5_bytes != w5_sz ||
+            header.w4_bytes != w4_sz ||
+            header.row_sc_bytes != rs_sz ||
+            header.inv_perm_bytes != ip_sz) {
+            m654_detail::set_err(err, "M654 safetensors: derived header does not match tensor byte sizes");
+            return false;
+        }
+
+        Tiered654LmHeadHostImage tmp = Tiered654LmHeadHostImage::allocate(header);
+        for (auto& rp : plan) {
+            if (rp.info == &parsed.w6) rp.dst = tmp.w6_buf.data();
+            else if (rp.info == &parsed.w5) rp.dst = tmp.w5_buf.data();
+            else if (rp.info == &parsed.w4) rp.dst = tmp.w4_buf.data();
+            else if (rp.info == &parsed.row_sc) rp.dst = tmp.row_sc.data();
+            else if (rp.info == &parsed.inv_perm) rp.dst = tmp.inv_perm.data();
+        }
+
+        uint64_t cur_off = 0u;
+        for (const auto& rp : plan) {
+            if (rp.bytes == 0u) continue;
+            if (rp.info->begin != cur_off) {
+                f.seekg(static_cast<std::streamoff>(data_base + rp.info->begin), std::ios::beg);
+                if (!f) {
+                    m654_detail::set_err(err, "M654 safetensors: seek failed for '" + std::string(rp.info->name) + "'");
+                    return false;
+                }
+            }
+            m654_detail::read_bytes(f, rp.dst, static_cast<size_t>(rp.bytes));
+            cur_off = rp.info->end;
+        }
+
+        // Validate finite row_sc and exact bijection (+ Tier-6 special pinning) on inv_perm.
+        for (size_t i = 0u; i < tmp.row_sc.size(); ++i) {
+            if (!std::isfinite(tmp.row_sc[i])) {
+                m654_detail::set_err(err, "M654 safetensors: non-finite row_sc at index " + std::to_string(i));
+                return false;
+            }
+        }
+        std::vector<uint8_t> seen(static_cast<size_t>(vocab_size), 0u);
+        for (uint32_t srow = 0u; srow < header.vocab_size; ++srow) {
+            const uint32_t tok = tmp.inv_perm[srow];
+            if (tok >= header.vocab_size) {
+                m654_detail::set_err(err, "M654 safetensors: inv_perm token out of range at row " + std::to_string(srow));
+                return false;
+            }
+            if (seen[tok] != 0u) {
+                m654_detail::set_err(err, "M654 safetensors: inv_perm is not a bijection (duplicate token " + std::to_string(tok) + ")");
+                return false;
+            }
+            seen[tok] = 1u;
+            if (pin_special_count > 0u && tok < pin_special_count && srow >= t6_rows) {
+                m654_detail::set_err(err, "M654 safetensors: special token " + std::to_string(tok) + " not pinned in Tier-6");
+                return false;
+            }
+        }
+
+        if (!tmp.validate_buffers()) {
+            m654_detail::set_err(err, "M654 safetensors: internal buffer validation failed");
+            return false;
+        }
+        out = std::move(tmp);
+        return true;
+    } catch (const std::exception& ex) {
+        m654_detail::set_err(err, ex.what());
+        return false;
+    }
+}
+
+// Unified loader auto-detecting .m654 (magic "M654") vs .safetensors.
+inline bool load_m654_auto(const std::string& path,
+                           Tiered654LmHeadHostImage& out,
+                           std::string* err = nullptr) {
+    if (err != nullptr) err->clear();
+    if (path.empty()) {
+        m654_detail::set_err(err, "M654: empty path");
+        return false;
+    }
+    try {
+        std::ifstream f(std::filesystem::path(path), std::ios::binary);
+        if (!f) {
+            m654_detail::set_err(err, "M654: cannot open " + path);
+            return false;
+        }
+        f.seekg(0, std::ios::end);
+        const std::streamoff fsize_off = f.tellg();
+        if (fsize_off < 4) {
+            m654_detail::set_err(err, "M654: file too small: " + path);
+            return false;
+        }
+        const uint64_t fsize = static_cast<uint64_t>(fsize_off);
+        f.seekg(0, std::ios::beg);
+        uint8_t prefix[9]{};
+        const size_t nread = static_cast<size_t>(std::min<uint64_t>(fsize, sizeof(prefix)));
+        m654_detail::read_bytes(f, prefix, nread);
+        f.close();
+
+        const uint32_t magic = m654_detail::get_u32(prefix);
+        if (magic == kFormatMagic) {
+            out = load_m654_file(std::filesystem::path(path));
+            return true;
+        }
+        const std::string ext = m654_detail::ascii_lower(std::filesystem::path(path).extension().string());
+        if (ext == ".safetensors") {
+            return load_m654_safetensors_file(path, out, err);
+        }
+        if (ext == ".m654") {
+            out = load_m654_file(std::filesystem::path(path));
+            return true;
+        }
+        if (nread >= 9u) {
+            const uint64_t hdr_len = m654_detail::get_u64(prefix);
+            if (hdr_len > 0u && hdr_len <= m654_detail::kMaxSafetensorsHeaderBytes &&
+                hdr_len <= fsize - 8u && prefix[8] == '{') {
+                return load_m654_safetensors_file(path, out, err);
+            }
+        }
+        m654_detail::set_err(err, "M654: unrecognized container format (expected .m654 or .safetensors): " + path);
+        return false;
+    } catch (const std::exception& ex) {
+        m654_detail::set_err(err, ex.what());
+        return false;
+    }
 }
 
 // ----------------------------------------------------------------------------

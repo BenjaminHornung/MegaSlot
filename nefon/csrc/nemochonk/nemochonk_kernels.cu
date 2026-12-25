@@ -19309,7 +19309,7 @@ __device__ __forceinline__ uint64_t sampler_splitmix64(uint64_t x) {
 
 __device__ __forceinline__ float sampler_hash_u01(uint64_t seed, int m, uint32_t tag) {
     const uint64_t h = sampler_splitmix64(
-        seed ^ (static_cast<uint64_t>(m + 1) * 0x517cc1b727220a95ULL) ^
+        seed ^ (static_cast<uint64_t>(m + 1) * kSamplerRowMix) ^
         (static_cast<uint64_t>(tag) * 0x94d049bb133111ebULL));
     // Strict open interval (0, 1) with full 32-bit tail precision
     return (static_cast<float>(static_cast<uint32_t>(h)) + 0.5f) * 2.3283064365386963e-10f;
@@ -20046,7 +20046,249 @@ __global__ void mask_reserved_logits_992_995_kernel(
         -INFINITY;
 }
 
+constexpr int kReservedMaskCount = kReservedMaskHi - kReservedMaskLo + 1;
+
+__global__ void mask_banned_and_reserved_logits_kernel(
+    float* __restrict__ logits, int M, int V, int banned_tok, int banned_tok2, bool mask_reserved,
+    float* __restrict__ saved)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    if (m >= M || lane >= 2 + kReservedMaskCount) return;
+    float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
+    if (lane < 2) {
+        const int t = (lane == 0) ? banned_tok : banned_tok2;
+        if (t < 0 || t >= V) return;
+        if (saved != nullptr) saved[static_cast<size_t>(m) * 2ULL + static_cast<size_t>(lane)] = row[t];
+        row[t] = -INFINITY;
+    } else if (mask_reserved && V > kReservedMaskHi) {
+        row[kReservedMaskLo + lane - 2] = -INFINITY;
+    }
+}
+
+__global__ void restore_banned_logits_kernel(
+    float* __restrict__ logits, int M, int V, int banned_tok, int banned_tok2,
+    const float* __restrict__ saved)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    if (m >= M || lane >= 2) return;
+    const int t = (lane == 0) ? banned_tok : banned_tok2;
+    if (t < 0 || t >= V) return;
+    logits[static_cast<size_t>(m) * static_cast<size_t>(V) + static_cast<size_t>(t)] =
+        saved[static_cast<size_t>(m) * 2ULL + static_cast<size_t>(lane)];
+}
+
+__global__ __launch_bounds__(256)
+void argmax_prob_batch_f32_kernel(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ out_toks,
+    float* __restrict__ out_probs,
+    int M, int V,
+    bool mask_reserved,
+    int banned_tok, int banned_tok2,
+    const int32_t* __restrict__ d_early_stop)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
+    constexpr int32_t kNone = 0x7FFFFFFF;
+
+    float bv = -FLT_MAX;
+    int32_t bi = kNone;
+    for (int i = tid; i < V; i += 256) {
+        if (is_argmax_masked_token(i, V, banned_tok, banned_tok2, mask_reserved)) continue;
+        const float v = row[i];
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float s_val[8];
+    __shared__ int32_t s_idx[8];
+    if (lane == 0) {
+        s_val[warp] = bv;
+        s_idx[warp] = bi;
+    }
+    __syncthreads();
+    float mx = s_val[0];
+    int32_t arg = s_idx[0];
+    for (int w = 1; w < 8; ++w) {
+        if (s_val[w] > mx || (s_val[w] == mx && s_idx[w] < arg)) {
+            mx = s_val[w];
+            arg = s_idx[w];
+        }
+    }
+    __syncthreads();
+
+    float sumexp = 0.0f;
+    for (int i = tid; i < V; i += 256) {
+        if (is_argmax_masked_token(i, V, banned_tok, banned_tok2, mask_reserved)) continue;
+        sumexp += __expf(row[i] - mx);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sumexp += __shfl_down_sync(0xFFFFFFFFu, sumexp, off);
+    }
+    if (lane == 0) s_val[warp] = sumexp;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_val[w];
+        const bool valid = (arg != kNone);
+        out_toks[m] = valid ? arg : -1;
+        out_probs[m] = (valid && tot > 0.0f) ? (1.0f / tot) : 0.0f;
+    }
+}
+
+__global__ __launch_bounds__(32)
+void batch_mtp_draft_step_advance_and_gate_kernel(
+    BatchMtpDraftCtrl* __restrict__ ctrl,
+    const int32_t* __restrict__ toks,
+    const float* __restrict__ probs,
+    int B, int step,
+    float spec_min, float spec_chain1, float spec_chain2,
+    bool spec_always_d0)
+{
+    const int b = static_cast<int>(threadIdx.x);
+    __shared__ int32_t s_stop[kBatchMtpMaxSlots];
+    if (b < B) {
+        int32_t stop = ctrl->stop_flag[b];
+        if (stop == 0) {
+            const int32_t tok = toks[b];
+            const float prob = probs[b];
+            const int32_t want = ctrl->want_k[b];
+            const int32_t prev = ctrl->n_emit[b];
+            int32_t n_emit = prev;
+            float cum = ctrl->cum_prob[b];
+            int rc = 0;
+            if (tok >= 0) {
+                rc = turbo_v3_gate_step_decision(
+                    step, want, prob, cum, n_emit, /*bellman_mode=*/false,
+                    spec_min, spec_chain1, spec_chain2, 0.0f, 0.0f, spec_always_d0);
+            }
+            ctrl->cum_prob[b] = cum;
+            ctrl->n_emit[b] = n_emit;
+            if (n_emit > prev && prev < 4) {
+                ctrl->out_draft_ids[b][prev] = tok;
+                ctrl->out_draft_probs[b][prev] = prob;
+            }
+            stop = (rc <= 0 || step + 1 >= want) ? 1 : 0;
+            if (stop != 0) {
+                ctrl->stop_flag[b] = 1;
+            } else {
+                ctrl->token_ids[b] = tok;
+                ctrl->write_pos[b] += 1;
+                ctrl->row_lens[b] += 1;
+                ctrl->suffix_lens[b] += 1;
+            }
+        }
+        s_stop[b] = stop;
+    }
+    __syncthreads();
+    if (b == 0) {
+        int32_t all = 1;
+        for (int i = 0; i < B; ++i) all &= s_stop[i];
+        ctrl->all_stopped = all;
+    }
+}
+
+__global__ __launch_bounds__(32)
+void batch_compute_accept_counts_kernel(
+    const int32_t* __restrict__ argmax,
+    const GpuSampleRowOut* __restrict__ sample_out,
+    const int32_t* __restrict__ token_ids,
+    const int32_t* __restrict__ row_off,
+    const int32_t* __restrict__ slot_dk,
+    int32_t* __restrict__ accept_counts,
+    int B)
+{
+    const int b = static_cast<int>(threadIdx.x);
+    if (b >= B) return;
+    const int ro = row_off[b];
+    const int dk = slot_dk[b];
+    int acc = 0;
+    while (acc < dk) {
+        const int r = ro + acc;
+        const bool ok = (argmax != nullptr) ? (argmax[r] == token_ids[r + 1])
+                                            : (sample_out[r].accepted != 0);
+        if (!ok) break;
+        ++acc;
+    }
+    accept_counts[b] = acc;
+}
+
 } // namespace
+
+void launch_mask_banned_and_reserved_logits(
+    float* d_logits, int M, int V,
+    int32_t banned_tok, int32_t banned_tok2, bool mask_reserved_992_995,
+    cudaStream_t stream, float* d_saved)
+{
+    if (!d_logits || M <= 0 || V <= 0) return;
+    if (banned_tok < 0 && banned_tok2 < 0 && !mask_reserved_992_995) return;
+    if (banned_tok2 == banned_tok) banned_tok2 = -1; // else lane 1 could save the -inf written by lane 0
+    mask_banned_and_reserved_logits_kernel<<<M, 2 + kReservedMaskCount, 0, stream>>>(
+        d_logits, M, V, banned_tok, banned_tok2, mask_reserved_992_995, d_saved);
+}
+
+void launch_restore_banned_logits(
+    float* d_logits, int M, int V,
+    int32_t banned_tok, int32_t banned_tok2,
+    const float* d_saved, cudaStream_t stream)
+{
+    if (!d_logits || !d_saved || M <= 0 || V <= 0 || (banned_tok < 0 && banned_tok2 < 0)) return;
+    if (banned_tok2 == banned_tok) banned_tok2 = -1;
+    restore_banned_logits_kernel<<<M, 2, 0, stream>>>(d_logits, M, V, banned_tok, banned_tok2, d_saved);
+}
+
+void launch_argmax_prob_batch_f32(
+    const float* d_logits, int32_t* d_toks, float* d_probs,
+    int M, int V, cudaStream_t stream,
+    bool mask_reserved_992_995, int32_t banned_tok, int32_t banned_tok2,
+    const int32_t* d_early_stop)
+{
+    if (!d_logits || !d_toks || !d_probs || M <= 0 || V <= 0) return;
+    argmax_prob_batch_f32_kernel<<<M, 256, 0, stream>>>(
+        d_logits, d_toks, d_probs, M, V, mask_reserved_992_995, banned_tok, banned_tok2, d_early_stop);
+}
+
+void launch_batch_mtp_draft_step_advance_and_gate(
+    BatchMtpDraftCtrl* d_ctrl, const int32_t* d_toks, const float* d_probs,
+    int B, int step,
+    float spec_min, float spec_chain1, float spec_chain2, bool spec_always_d0,
+    cudaStream_t stream)
+{
+    if (!d_ctrl || !d_toks || !d_probs || B <= 0 || B > kBatchMtpMaxSlots) return;
+    batch_mtp_draft_step_advance_and_gate_kernel<<<1, 32, 0, stream>>>(
+        d_ctrl, d_toks, d_probs, B, step, spec_min, spec_chain1, spec_chain2, spec_always_d0);
+}
+
+void launch_batch_compute_accept_counts(
+    const int32_t* d_argmax, const GpuSampleRowOut* d_sample_out,
+    const int32_t* d_token_ids, const int32_t* d_row_off, const int32_t* d_slot_dk,
+    int32_t* d_accept_counts, int B, cudaStream_t stream)
+{
+    if ((d_argmax == nullptr) == (d_sample_out == nullptr) || !d_token_ids || !d_row_off || !d_slot_dk ||
+        !d_accept_counts || B <= 0 || B > kBatchMtpMaxSlots) {
+        throw std::invalid_argument("launch_batch_compute_accept_counts: invalid arguments");
+    }
+    batch_compute_accept_counts_kernel<<<1, 32, 0, stream>>>(
+        d_argmax, d_sample_out, d_token_ids, d_row_off, d_slot_dk, d_accept_counts, B);
+}
 
 void launch_mask_reserved_logits_992_995(
     float* d_logits,
@@ -20523,8 +20765,8 @@ void launch_nemochonk_router_topk(
         return;
     }
     static const bool use_router_w32 = []() {
-        const char* s = hf::env::get("NEFON_ROUTER_TOPK_W32");
-        return (s && s[0] && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T'));
+        const char* s = hf::env::get("NEFON_ROUTER_TOPK_W32"); // default ON, opt out with 0
+        return !(s && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
     }();
     if (num_experts <= 128 && top_k <= 16) {
         nemochonk_router_topk_w32_kernel<<<M, 32, 0, stream>>>(

@@ -215,6 +215,39 @@ inline bool opus_k2_strict_fallback_env_enabled() noexcept {
     return opus_k2_parse_bool_str(std::getenv("NEFON_DSA_OPUS_K2_STRICT_FALLBACK"), false);
 }
 
+// Minimum key count for certified 0-FN two-stage Q_BITS=8 screen -> exact Q_BITS=12 rescore.
+inline constexpr uint32_t kTwoStageMinKeys = 8192u;
+
+// Default ON (1). Opt-out via NEFON_DSA_OPUS_K2_TWOSTAGE=0.
+// When Q_BITS=12 and warm-tau (!emit_dense_scores) runs on n_keys >= kTwoStageMinKeys,
+// Stage 1 screens with exact balanced Q_BITS=8 + certified per-(head,group,key) L1 error
+// bound (0-FN), and Stage 2 rescores only surviving candidates bit-identically at Q_BITS=12.
+inline bool opus_k2_twostage_env_enabled() noexcept {
+    return opus_k2_parse_bool_str(std::getenv("NEFON_DSA_OPUS_K2_TWOSTAGE"), true);
+}
+
+// Balanced round-to-nearest base-16 projection of q12 in [-2047, 2047] to q8 in [-128, 127].
+// Residual r = q12 - 16 * q8 lies in [-8, 7] for q12 in [-2047, 2039] and [8, 15] for [2040, 2047].
+// Exact signed-hi (int4 [-8..7]) + unsigned-lo (uint4 [0..15]) encoding holds all q8 in [-128, 127].
+NEFON_OPUS_K2_HD int32_t opus_k2_q12_to_q8_round(int32_t q12) noexcept {
+    const int32_t x = q12 + 8;
+    const int32_t q = (x >= 0) ? (x >> 4) : -(((-x) + 15) >> 4);
+    return (q > 127) ? 127 : ((q < -128) ? -128 : q);
+}
+
+// Certified per-(head,group) error coefficient E_{h,g} multiplying |g_sc[k, g]| such that
+// |dot12(m,h,k) - dot8(m,h,k)| <= sum_{g=0..3} E_{h,g} * |g_sc[k, g]| (including FP32 dot rounding).
+// Returns negative sentinel (-1.0f) when scale is outside the safe normal FP32 range (fail-closed).
+NEFON_OPUS_K2_HD float opus_k2_twostage_group_err_coeff(uint32_t sum_abs_r, float q_half_sc12) noexcept {
+    const float qhs8 = 16.0f * q_half_sc12;
+    const float e_hg = (15.0f * static_cast<float>(sum_abs_r) + 16.0f) * q_half_sc12;
+    if (!(q_half_sc12 >= 0.0f) || !(qhs8 >= 0.0f) || !(e_hg >= 0.0f)) return -1.0f;
+    if (q_half_sc12 == 0.0f) return 0.0f;
+    if (q_half_sc12 < 1e-28f || q_half_sc12 > 1e18f) return -1.0f;
+    if (!std::isfinite(qhs8) || !std::isfinite(e_hg)) return -1.0f;
+    return e_hg;
+}
+
 // i-th stratified sample offset in [0, span): one key per stratum, strictly increasing (=> distinct).
 // The hashed in-stratum jitter avoids aliasing with periodic prompts (e.g. repeated filler text).
 NEFON_OPUS_K2_HD uint32_t opus_k2_sample_offset(uint32_t i, uint32_t span, uint32_t s_cnt) noexcept {
@@ -809,6 +842,111 @@ inline float opus_k2_max_q_err_bound_for_key_cpu(
         bound += std::fabs(w_scaled_row[h]) * h_err;
     }
     return bound;
+}
+
+// Exact CPU mirror of opus_k2_twostage_q8_scan_kernel's certified Stage-1 Q8 upper bound
+// on ref_score_quant_q_iu4_72b_cpu(q_bits=12, ...).
+// Guarantees upper_score >= exact_score_q12 (or returns +inf / sets out_bad=true on extreme scales).
+inline float opus_k2_twostage_upper_score_cpu(
+    size_t         q_idx,
+    const uint8_t* qn12_base,
+    const float*   q_half_sc12_base,
+    const float*   w_scaled_row,
+    const uint8_t  row_72b[kIdxKRowBytesI4],
+    bool*          out_bad = nullptr) noexcept
+{
+    const size_t qb = q_idx / static_cast<size_t>(kQBlockRows);
+    const int    r  = static_cast<int>(q_idx % static_cast<size_t>(kQBlockRows));
+
+    const uint32_t sc01 = load_u32_le_cpu(row_72b + kIdxKNibbleBytes + 0);
+    const uint32_t sc23 = load_u32_le_cpu(row_72b + kIdxKNibbleBytes + 4);
+    const uint16_t sc_h[4] = {
+        static_cast<uint16_t>(sc01 & 0xFFFFu),
+        static_cast<uint16_t>(sc01 >> 16),
+        static_cast<uint16_t>(sc23 & 0xFFFFu),
+        static_cast<uint16_t>(sc23 >> 16),
+    };
+    float g_sc[4];
+    for (int g = 0; g < kIdxNumGroups; ++g) {
+        if ((sc_h[g] & 0x7C00u) == 0x7C00u) {
+            if (out_bad != nullptr) *out_bad = true;
+            return std::numeric_limits<float>::infinity();
+        }
+        g_sc[g] = f16_bits_to_f32_cpu(sc_h[g]);
+    }
+
+    bool bad_q = false;
+    float sum = 0.0f;
+    for (int h = 0; h < kIdxHeads; ++h) {
+        const float wh = w_scaled_row[h];
+        if (!std::isfinite(wh) || (wh != 0.0f && (std::fabs(wh) < 1e-28f || std::fabs(wh) > 1e8f))) {
+            bad_q = true;
+            continue;
+        }
+        if (wh == 0.0f) continue;
+
+        float acc_h = 0.0f;
+        float err_h = 0.0f;
+        for (int g = 0; g < kIdxNumGroups; ++g) {
+            const size_t meta_idx = (q_idx * static_cast<size_t>(kIdxHeads) + static_cast<size_t>(h)) *
+                                    static_cast<size_t>(kIdxNumGroups) + static_cast<size_t>(g);
+            const float qhs12 = q_half_sc12_base[meta_idx];
+            int32_t c_hi = 0, c_lo = 0, sum_q8 = 0;
+            uint32_t sum_abs_r = 0u;
+            for (int sub = 0; sub < 2; ++sub) {
+                const int k = g * 2 + sub;
+                const uint32_t k0 = load_u32_le_cpu(row_72b + static_cast<size_t>(k) * 8ULL + 0);
+                const uint32_t k1 = load_u32_le_cpu(row_72b + static_cast<size_t>(k) * 8ULL + 4);
+                const uint8_t* p0 = qn12_base + qn_q12_p0_offset(qb, h, k, r);
+                const uint8_t* p1 = qn12_base + qn_q12_p1_offset(qb, h, k, r);
+                uint32_t hi_w[2] = {load_u32_le_cpu(p0 + 0), load_u32_le_cpu(p0 + 4)};
+                uint32_t md_w[2] = {load_u32_le_cpu(p0 + 8), load_u32_le_cpu(p0 + 12)};
+                uint32_t lo_w[2] = {load_u32_le_cpu(p1 + 0), load_u32_le_cpu(p1 + 4)};
+                uint32_t q8_hi[2] = {0u, 0u};
+                uint32_t q8_lo[2] = {0u, 0u};
+                for (int wi = 0; wi < 2; ++wi) {
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t sh = static_cast<uint32_t>(j * 4);
+                        int32_t n_hi = static_cast<int32_t>((hi_w[wi] >> sh) & 0xFu);
+                        if (n_hi >= 8) n_hi -= 16;
+                        const int32_t n_mid = static_cast<int32_t>((md_w[wi] >> sh) & 0xFu);
+                        const int32_t n_lo  = static_cast<int32_t>((lo_w[wi] >> sh) & 0xFu);
+                        const int32_t q12 = (n_hi << 8) + (n_mid << 4) + n_lo;
+                        const int32_t q8  = opus_k2_q12_to_q8_round(q12);
+                        const int32_t rv  = q12 - q8 * 16;
+                        sum_q8 += q8;
+                        sum_abs_r += static_cast<uint32_t>(rv < 0 ? -rv : rv);
+                        const uint32_t qb8 = static_cast<uint32_t>(q8);
+                        q8_hi[wi] |= ((qb8 >> 4) & 0xFu) << sh;
+                        q8_lo[wi] |= (qb8 & 0xFu) << sh;
+                    }
+                }
+                c_hi += iu4_dot16_cpu(k0, k1, q8_hi[0], q8_hi[1], true);
+                c_lo += iu4_dot16_cpu(k0, k1, q8_lo[0], q8_lo[1], false);
+            }
+            const float e_hg = opus_k2_twostage_group_err_coeff(sum_abs_r, qhs12);
+            if (e_hg < 0.0f) {
+                bad_q = true;
+                break;
+            }
+            int32_t c = static_cast<int32_t>(static_cast<uint32_t>(c_hi) << 4) + c_lo;
+            c = static_cast<int32_t>(static_cast<uint32_t>(c) << 1) + (-15 * sum_q8);
+            const float c_scaled = static_cast<float>(c) * (16.0f * qhs12);
+            acc_h = std::fmaf(c_scaled, g_sc[g], acc_h);
+            err_h = std::fmaf(e_hg, std::fabs(g_sc[g]), err_h);
+        }
+        if (bad_q) break;
+        const float eh = err_h * (1.0f + 1e-5f);
+        const float eff_d = (wh > 0.0f) ? (acc_h + eh) : (acc_h - eh);
+        const float term = wh * (eff_d > 0.0f ? eff_d : 0.0f);
+        sum += term + 1e-5f * std::fabs(term);
+    }
+    if (bad_q || !std::isfinite(sum)) {
+        if (out_bad != nullptr) *out_bad = true;
+        return std::numeric_limits<float>::infinity();
+    }
+    if (out_bad != nullptr) *out_bad = false;
+    return sum;
 }
 
 // ============================================================================

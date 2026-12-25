@@ -42,6 +42,27 @@ struct alignas(64) TurboV3DraftCtrl {
 };
 static_assert(sizeof(TurboV3DraftCtrl) == 128, "TurboV3DraftCtrl must be 128 bytes");
 
+// Control block of the graph-captured batched MTP draft chain (one per engine, allocated outside arena_).
+// The host fills it once per round; batch_mtp_draft_step_advance_and_gate_kernel then steps it on the GPU.
+inline constexpr int kBatchMtpMaxSlots = 8;
+struct alignas(256) BatchMtpDraftCtrl {
+    int32_t token_ids[kBatchMtpMaxSlots];      // next input token
+    int32_t slot_ids[kBatchMtpMaxSlots];       // gather/scatter row in the per-slot hidden pools
+    int32_t write_pos[kBatchMtpMaxSlots];      // physical MTP KV/idx row written by the next step
+    int32_t row_lens[kBatchMtpMaxSlots];
+    int32_t prefix_lens[kBatchMtpMaxSlots];
+    int32_t slot_phys_base[kBatchMtpMaxSlots];
+    int32_t suffix_lens[kBatchMtpMaxSlots];
+    int32_t shared_prefix_pos;
+    int32_t all_stopped;                       // 1 once every slot has stopped
+    int32_t want_k[kBatchMtpMaxSlots];
+    int32_t stop_flag[kBatchMtpMaxSlots];
+    int32_t n_emit[kBatchMtpMaxSlots];
+    float   cum_prob[kBatchMtpMaxSlots];
+    int32_t out_draft_ids[kBatchMtpMaxSlots][4];
+    float   out_draft_probs[kBatchMtpMaxSlots][4];
+};
+
 // Shared host+device decision logic for TurboChip v3 gate kernel (bellman=false matches
 // legacy host process_draft_pair bit-for-bit; bellman=true applies Gate A/B on S_d).
 // Returns: 1 = continue, 0 = stop (keep n_emit), -1 = abort at d==0 (n_emit = 0).
@@ -129,6 +150,34 @@ void launch_turbo_v3_gate(
     float gate_b0,
     cudaStream_t stream,
     bool spec_always_d0 = false);
+
+// One launch: applies the legacy draft gate per live slot, records emitted drafts and advances
+// token/positions of slots that continue. Stopped slots keep their positions (their rows are recomputed
+// in place, never past the last accepted write position).
+void launch_batch_mtp_draft_step_advance_and_gate(
+    BatchMtpDraftCtrl* d_ctrl,
+    const int32_t* d_toks,   // [B] argmax of this step; < 0 = no valid token, stops the slot
+    const float* d_probs,    // [B]
+    int B,
+    int step,
+    float spec_min,
+    float spec_chain1,
+    float spec_chain2,
+    bool spec_always_d0,
+    cudaStream_t stream);
+
+// Leading accepted drafts per slot. Exactly one of d_argmax / d_sample_out is non-null.
+// Slot b owns rows [row_off[b], row_off[b] + slot_dk[b]]; row r verifies d_token_ids[r + 1].
+struct GpuSampleRowOut;
+void launch_batch_compute_accept_counts(
+    const int32_t* d_argmax,
+    const GpuSampleRowOut* d_sample_out,
+    const int32_t* d_token_ids,
+    const int32_t* d_row_off,
+    const int32_t* d_slot_dk,
+    int32_t* d_accept_counts,
+    int B,
+    cudaStream_t stream);
 
 // ============================================================================
 // NemoChonk (Mistral-5) Kernel & CPU Reference Declarations
@@ -1350,6 +1399,49 @@ void launch_mask_reserved_logits_992_995(
     int M,
     int V,
     cudaStream_t stream);
+
+// Sets up to two banned tokens (and optionally the reserved IDs) to -inf in M rows with one launch.
+// d_saved ([M][2], optional) receives the overwritten banned logits for launch_restore_banned_logits.
+void launch_mask_banned_and_reserved_logits(
+    float* d_logits,
+    int M,
+    int V,
+    int32_t banned_tok,
+    int32_t banned_tok2,
+    bool mask_reserved_992_995,
+    cudaStream_t stream,
+    float* d_saved = nullptr);
+
+void launch_restore_banned_logits(
+    float* d_logits,
+    int M,
+    int V,
+    int32_t banned_tok,
+    int32_t banned_tok2,
+    const float* d_saved,
+    cudaStream_t stream);
+
+// Batched argmax + exact softmax probability (one launch, one workgroup per row). Banned/reserved tokens
+// are excluded from both the argmax and the softmax sum. A fully masked row yields token -1, prob 0.
+void launch_argmax_prob_batch_f32(
+    const float* d_logits,   // [M][V]
+    int32_t* d_toks,         // [M]
+    float* d_probs,          // [M]
+    int M,
+    int V,
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    const int32_t* d_early_stop = nullptr);
+
+// The sampler mixes its launch-local row index into the RNG. This seed makes global row m_global of a
+// packed launch draw exactly the numbers of row k_local of a per-slot launch seeded with `seed`.
+inline constexpr uint64_t kSamplerRowMix = 0x517cc1b727220a95ULL;
+constexpr uint64_t sampler_packed_row_seed(uint64_t seed, int m_global, int k_local) noexcept {
+    return seed ^ (static_cast<uint64_t>(k_local + 1) * kSamplerRowMix) ^
+           (static_cast<uint64_t>(m_global + 1) * kSamplerRowMix);
+}
 
 // Exact GPU Sampler + Lossless Speculative Verification over d_logits [M, V] (1 <= M <= 17).
 // For each row m in [0..M-1]:

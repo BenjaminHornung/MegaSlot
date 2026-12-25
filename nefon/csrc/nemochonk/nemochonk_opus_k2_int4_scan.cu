@@ -62,6 +62,25 @@ namespace {
 
 using k2_i2 = int32_t __attribute__((ext_vector_type(2)));
 using k2_i8 = int32_t __attribute__((ext_vector_type(8)));
+using k2_u32x2 = uint32_t __attribute__((ext_vector_type(2)));
+using k2_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b32) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b64) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b128) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+#define NEFON_OPUS_K2_HAS_BUF_RSRC 1
+#else
+#define NEFON_OPUS_K2_HAS_BUF_RSRC 0
+#endif
+
+// Max key count whose 72 B/tok byte offsets fit strictly inside unsigned 32-bit
+// raw_buffer_load voffset (4 GiB / 72 B = 59.65M keys; guard below 59M for +2368 B prefetch).
+inline constexpr uint32_t kMaxBufRsrcKeys = 59000000u;
 
 __device__ __forceinline__ float k2_f16_bits_to_f32(uint16_t h) {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -80,20 +99,86 @@ __device__ __forceinline__ uint4 k2_ld_u4(const uint8_t* p) {
 }
 
 // 16-byte load from an 8-byte aligned address (72 B key rows are only 8-byte aligned).
+#if !NEFON_OPUS_K2_HAS_BUF_RSRC
 struct alignas(8) K2U4A8 { uint32_t x, y, z, w; };
 __device__ __forceinline__ K2U4A8 k2_ld_u4_a8(const uint8_t* p) {
     return *reinterpret_cast<const K2U4A8*>(p);
 }
+#endif
+
+// SGPR-hoisted raw buffer resource helper for gfx11/gfx12 (0x31004000u matches
+// gemm_trellis_prefill.cu / AMD CK CK_BUFFER_RESOURCE_3RD_DWORD):
+//   - Base pointer stays in SGPRs s[base:base+3]
+//   - Per-thread byte offset is 32-bit unsigned (safe up to 59M keys @ 72 B/tok << 4 GiB)
+//   - Eliminates 64-bit v_mad_u64_u32 / v_add_co pointer math in the key-sweep loop
+//   - Preserves s_clause and immediate offset: folding across +0/+16/+32/+48/+64/+1152/+2304!
+#if NEFON_OPUS_K2_HAS_BUF_RSRC
+using k2_gptr_u8 = const uint8_t __attribute__((address_space(1)))*;
+struct K2BufRsrc {
+    __amdgpu_buffer_rsrc_t rsrc;
+};
+
+__device__ __forceinline__ K2BufRsrc k2_make_buf_rsrc(const uint8_t* p) {
+    const uint64_t a = reinterpret_cast<uint64_t>(p);
+    const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a));
+    const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32));
+    const k2_gptr_u8 gp = reinterpret_cast<k2_gptr_u8>(
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
+    K2BufRsrc out;
+    out.rsrc = __builtin_amdgcn_make_buffer_rsrc(
+        const_cast<uint8_t __attribute__((address_space(1)))*>(gp),
+        0, 0xFFFFFFFFu, 0x31004000u);
+    return out;
+}
+
+__device__ __forceinline__ uint32_t k2_buf_ld_b32(K2BufRsrc r, uint32_t byte_off) {
+    return __builtin_amdgcn_raw_buffer_load_b32(r.rsrc, byte_off, 0, 0);
+}
+
+__device__ __forceinline__ uint2 k2_buf_ld_b64(K2BufRsrc r, uint32_t byte_off) {
+    const k2_u32x2 v = __builtin_amdgcn_raw_buffer_load_b64(r.rsrc, byte_off, 0, 0);
+    return make_uint2(v.x, v.y);
+}
+
+__device__ __forceinline__ uint4 k2_buf_ld_b128(K2BufRsrc r, uint32_t byte_off) {
+    const k2_u32x4 v = __builtin_amdgcn_raw_buffer_load_b128(r.rsrc, byte_off, 0, 0);
+    return make_uint4(v.x, v.y, v.z, v.w);
+}
+#else
+struct K2BufRsrc {
+    const uint8_t* ptr;
+};
+
+__device__ __forceinline__ K2BufRsrc k2_make_buf_rsrc(const uint8_t* p) {
+    return K2BufRsrc{p};
+}
+
+__device__ __forceinline__ uint32_t k2_buf_ld_b32(K2BufRsrc r, uint32_t byte_off) {
+    return *reinterpret_cast<const uint32_t*>(r.ptr + byte_off);
+}
+
+__device__ __forceinline__ uint2 k2_buf_ld_b64(K2BufRsrc r, uint32_t byte_off) {
+    return k2_ld_u2(r.ptr + byte_off);
+}
+
+__device__ __forceinline__ uint4 k2_buf_ld_b128(K2BufRsrc r, uint32_t byte_off) {
+    const K2U4A8 v = k2_ld_u4_a8(r.ptr + byte_off);
+    return make_uint4(v.x, v.y, v.z, v.w);
+}
+#endif
 
 // Per-(head, group, query) scale + bias, staged in LDS behind the query nibbles.
 struct alignas(8) K2QMeta { float half_sc; int32_t bias; };
 inline constexpr int kQMetaBytes = kIdxHeads * kIdxNumGroups * kQBlockRows * 8;  // 2,048 B
 inline constexpr int kQWBytes    = kIdxHeads * kQBlockRows * 4;                  //   256 B
+inline constexpr int kQErrBytes  = kIdxHeads * kIdxNumGroups * kQBlockRows * 4;  // 1,024 B
 template <int Q_BITS>
 inline constexpr int kQNibbleLds = (Q_BITS == 8) ? kQ8BytesPerQBlock : kQ12BytesPerQBlock;
 template <int Q_BITS>
 inline constexpr int kQBlockLds  = kQNibbleLds<Q_BITS> + kQMetaBytes + kQWBytes;
+inline constexpr int kTwoStageQ8Lds = kQ8BytesPerQBlock + kQMetaBytes + kQWBytes + kQErrBytes; // 11,520 B
 
+#if !(NEFON_OPUS_K2_RDNA3_WMMA && __has_builtin(__builtin_amdgcn_sudot8))
 __device__ __forceinline__ int32_t k2_iu4_dot16_scalar(
     uint32_t k0, uint32_t k1,
     uint32_t q0, uint32_t q1,
@@ -114,6 +199,22 @@ __device__ __forceinline__ int32_t k2_iu4_dot16_scalar(
         acc += ku0 * qv0 + ku1 * qv1;
     }
     return acc;
+}
+#endif
+
+template <bool Q_SIGNED>
+__device__ __forceinline__ int32_t k2_iu4_dot16_fast(
+    uint32_t k0, uint32_t k1,
+    uint32_t q0, uint32_t q1)
+{
+#if NEFON_OPUS_K2_RDNA3_WMMA && __has_builtin(__builtin_amdgcn_sudot8)
+    const int32_t c0 = __builtin_amdgcn_sudot8(
+        false, static_cast<int32_t>(k0), Q_SIGNED, static_cast<int32_t>(q0), 0, false);
+    return __builtin_amdgcn_sudot8(
+        false, static_cast<int32_t>(k1), Q_SIGNED, static_cast<int32_t>(q1), c0, false);
+#else
+    return k2_iu4_dot16_scalar(k0, k1, q0, q1, Q_SIGNED);
+#endif
 }
 
 template <bool Q_SIGNED>
@@ -309,42 +410,161 @@ __device__ __forceinline__ void k2_load_qb_to_lds_128(
 {
     K2QMeta* s_meta = reinterpret_cast<K2QMeta*>(s_q + kQNibbleLds<Q_BITS>);
     float*   s_w    = reinterpret_cast<float*>(s_q + kQNibbleLds<Q_BITS> + kQMetaBytes);
+    const K2BufRsrc qhs_rsrc = k2_make_buf_rsrc(reinterpret_cast<const uint8_t*>(q_half_sc_base));
+    const K2BufRsrc qb_rsrc  = k2_make_buf_rsrc(reinterpret_cast<const uint8_t*>(q_bias_base));
+    const K2BufRsrc w_rsrc   = k2_make_buf_rsrc(reinterpret_cast<const uint8_t*>(w_copy));
+    const K2BufRsrc qn_rsrc  = k2_make_buf_rsrc(qn_base);
     const int r = tid & (kQBlockRows - 1);
     const size_t q = static_cast<size_t>(qb) * kQBlockRows + static_cast<size_t>(r);
     const bool active = q < static_cast<size_t>(M);
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int hg = (tid >> 4) + i * 8;
+        const uint32_t m_off = static_cast<uint32_t>(q * (kIdxHeads * kIdxNumGroups) + static_cast<size_t>(hg)) * 4u;
         K2QMeta e;
-        e.half_sc = active ? q_half_sc_base[q * (kIdxHeads * kIdxNumGroups) + static_cast<size_t>(hg)] : 0.0f;
-        e.bias    = active ? q_bias_base[q * (kIdxHeads * kIdxNumGroups) + static_cast<size_t>(hg)] : 0;
+        e.half_sc = active ? __uint_as_float(k2_buf_ld_b32(qhs_rsrc, m_off)) : 0.0f;
+        e.bias    = active ? static_cast<int32_t>(k2_buf_ld_b32(qb_rsrc, m_off)) : 0;
         s_meta[hg * kQBlockRows + r] = e;
     }
     if (tid < kIdxHeads * kQBlockRows) {
         const int h = tid >> 4;
-        s_w[tid] = active ? w_copy[q * kIdxHeads + static_cast<size_t>(h)] : 0.0f;
+        const uint32_t w_off = static_cast<uint32_t>(q * kIdxHeads + static_cast<size_t>(h)) * 4u;
+        s_w[tid] = active ? __uint_as_float(k2_buf_ld_b32(w_rsrc, w_off)) : 0.0f;
     }
     if constexpr (Q_BITS == 8) {
-        const uint4* src = reinterpret_cast<const uint4*>(qn_base + qb * static_cast<size_t>(kQ8BytesPerQBlock));
-        uint4*       dst = reinterpret_cast<uint4*>(s_q);
+        const uint32_t base_off = qb * static_cast<uint32_t>(kQ8BytesPerQBlock) + static_cast<uint32_t>(tid) * 16u;
+        uint4* dst = reinterpret_cast<uint4*>(s_q);
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            dst[tid + i * 128] = src[tid + i * 128];
+            dst[tid + i * 128] = k2_buf_ld_b128(qn_rsrc, base_off + static_cast<uint32_t>(i * 2048));
         }
     } else {
-        const uint8_t* qb_src = qn_base + qb * static_cast<size_t>(kQ12BytesPerQBlock);
-        const uint4* src0 = reinterpret_cast<const uint4*>(qb_src);
-        uint4*       dst0 = reinterpret_cast<uint4*>(s_q);
+        const uint32_t base_off = qb * static_cast<uint32_t>(kQ12BytesPerQBlock) + static_cast<uint32_t>(tid) * 16u;
+        uint4* dst0 = reinterpret_cast<uint4*>(s_q);
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            dst0[tid + i * 128] = src0[tid + i * 128];
+            dst0[tid + i * 128] = k2_buf_ld_b128(qn_rsrc, base_off + static_cast<uint32_t>(i * 2048));
         }
-        const uint4* src1 = reinterpret_cast<const uint4*>(qb_src + kQ12Plane0Bytes);
-        uint4*       dst1 = reinterpret_cast<uint4*>(s_q + kQ12Plane0Bytes);
+        const uint32_t p1_off = base_off + static_cast<uint32_t>(kQ12Plane0Bytes);
+        uint4* dst1 = reinterpret_cast<uint4*>(s_q + kQ12Plane0Bytes);
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            dst1[tid + i * 128] = src1[tid + i * 128];
+            dst1[tid + i * 128] = k2_buf_ld_b128(qn_rsrc, p1_off + static_cast<uint32_t>(i * 2048));
         }
+    }
+}
+
+// Stage-1 cooperative load: unpacks exact Q12 nibbles from global memory once per CTA,
+// projects each element to balanced signed Q8 (q12 = 16*q8 + r, |r|<=8 for [-2047..2039]),
+// writes Q8 nibbles (8 KiB) + q_half_sc8/q_bias8 (2 KiB) + w (256 B) + exact per-(h,g)
+// L1 error coeffs e_hg (1 KiB) into LDS (total 11,520 B -> 8 CTAs/WGP with 4 KiB staging!).
+// Sets bit r of *s_bad_q_mask when query r has extreme/non-finite scale or weight (fail-closed).
+__device__ __forceinline__ void k2_load_qb12_as_q8_err_to_lds_128(
+    const uint8_t* __restrict__ qn12_base,
+    const float*   __restrict__ q_half_sc12_base,
+    const float*   __restrict__ w_copy,
+    int                         M,
+    uint32_t                    qb,
+    int                         tid,
+    uint8_t*                    s_q,
+    uint32_t*                   s_bad_q_mask)
+{
+    if (tid == 0) *s_bad_q_mask = 0u;
+    __syncthreads();
+
+    K2QMeta* s_meta = reinterpret_cast<K2QMeta*>(s_q + kQ8BytesPerQBlock);
+    float*   s_w    = reinterpret_cast<float*>(s_q + kQ8BytesPerQBlock + kQMetaBytes);
+    float*   s_err  = reinterpret_cast<float*>(s_q + kQ8BytesPerQBlock + kQMetaBytes + kQWBytes);
+
+    const K2BufRsrc qn_rsrc  = k2_make_buf_rsrc(qn12_base);
+    const K2BufRsrc qhs_rsrc = k2_make_buf_rsrc(reinterpret_cast<const uint8_t*>(q_half_sc12_base));
+    const K2BufRsrc w_rsrc   = k2_make_buf_rsrc(reinterpret_cast<const uint8_t*>(w_copy));
+
+    const int r = tid & (kQBlockRows - 1);
+    const size_t q = static_cast<size_t>(qb) * kQBlockRows + static_cast<size_t>(r);
+    const bool active = q < static_cast<size_t>(M);
+    bool row_bad = false;
+
+    if (tid < kIdxHeads * kQBlockRows) {
+        const int h = tid >> 4;
+        const uint32_t w_off = static_cast<uint32_t>(q * kIdxHeads + static_cast<size_t>(h)) * 4u;
+        const float wh = active ? __uint_as_float(k2_buf_ld_b32(w_rsrc, w_off)) : 0.0f;
+        s_w[tid] = wh;
+        if (active && (!isfinite(wh) || (wh != 0.0f && (fabsf(wh) < 1e-28f || fabsf(wh) > 1e8f)))) {
+            row_bad = true;
+        }
+    }
+
+    #pragma clang loop unroll(disable)
+    for (int it = 0; it < 2; ++it) {
+        const int hg = (tid >> 4) + it * 8;
+        const int h  = hg >> 2;
+        const int g  = hg & 3;
+        float qhs12 = 0.0f;
+        int32_t sum_q8 = 0;
+        uint32_t sum_abs_r = 0u;
+        if (active) {
+            const uint32_t m_off = static_cast<uint32_t>(
+                q * (kIdxHeads * kIdxNumGroups) + static_cast<size_t>(hg)) * 4u;
+            qhs12 = __uint_as_float(k2_buf_ld_b32(qhs_rsrc, m_off));
+        }
+
+        #pragma clang loop unroll(disable)
+        for (int sub = 0; sub < 2; ++sub) {
+            const int k = g * 2 + sub;
+            uint4 out_q8 = make_uint4(0u, 0u, 0u, 0u);
+            if (active) {
+                const uint32_t p0_off = static_cast<uint32_t>(qn_q12_p0_offset(qb, h, k, r));
+                const uint32_t p1_off = static_cast<uint32_t>(qn_q12_p1_offset(qb, h, k, r));
+                const uint4 p0 = k2_buf_ld_b128(qn_rsrc, p0_off);
+                const uint2 p1 = k2_buf_ld_b64(qn_rsrc, p1_off);
+
+                uint32_t q8_hi[2] = {0u, 0u};
+                uint32_t q8_lo[2] = {0u, 0u};
+                #pragma clang loop unroll(disable)
+                for (int wi = 0; wi < 2; ++wi) {
+                    const uint32_t hw = (wi == 0) ? p0.x : p0.y;
+                    const uint32_t mw = (wi == 0) ? p0.z : p0.w;
+                    const uint32_t lw = (wi == 0) ? p1.x : p1.y;
+                    uint32_t ohi = 0u;
+                    uint32_t olo = 0u;
+                    #pragma clang loop unroll(disable)
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t sh = static_cast<uint32_t>(j * 4);
+                        int32_t n_hi = static_cast<int32_t>((hw >> sh) & 0xFu);
+                        if (n_hi >= 8) n_hi -= 16;
+                        const int32_t n_mid = static_cast<int32_t>((mw >> sh) & 0xFu);
+                        const int32_t n_lo  = static_cast<int32_t>((lw >> sh) & 0xFu);
+                        const int32_t q12 = (n_hi << 8) + (n_mid << 4) + n_lo;
+                        const int32_t q8  = opus_k2_q12_to_q8_round(q12);
+                        const int32_t rv  = q12 - q8 * 16;
+                        sum_q8 += q8;
+                        sum_abs_r += static_cast<uint32_t>(rv < 0 ? -rv : rv);
+                        const uint32_t qb8 = static_cast<uint32_t>(q8);
+                        ohi |= ((qb8 >> 4) & 0xFu) << sh;
+                        olo |= (qb8 & 0xFu) << sh;
+                    }
+                    q8_hi[wi] = ohi;
+                    q8_lo[wi] = olo;
+                }
+                out_q8 = make_uint4(q8_hi[0], q8_hi[1], q8_lo[0], q8_lo[1]);
+            }
+            *reinterpret_cast<uint4*>(s_q + ((h * kIdxKTiles + k) * kQBlockRows + r) * 16) = out_q8;
+        }
+
+        const float e_hg = active ? opus_k2_twostage_group_err_coeff(sum_abs_r, qhs12) : 0.0f;
+        if (active && e_hg < 0.0f) {
+            row_bad = true;
+        }
+        K2QMeta e;
+        e.half_sc = (active && e_hg >= 0.0f) ? (16.0f * qhs12) : 0.0f;
+        e.bias    = active ? (-15 * sum_q8) : 0;
+        s_meta[hg * kQBlockRows + r] = e;
+        s_err[hg * kQBlockRows + r]  = (e_hg >= 0.0f) ? e_hg : 0.0f;
+    }
+
+    if (row_bad) {
+        atomicOr(s_bad_q_mask, 1u << static_cast<uint32_t>(r));
     }
 }
 
@@ -364,25 +584,37 @@ struct K2KeyTile {
     uint2 k_u2[kIdxKTiles];
 };
 
-__device__ __forceinline__ K2KeyTile k2_load_key_tile(
-    const uint8_t* idx_k_i4,
-    uint32_t       k_abs,
-    bool           k_valid,
-    uint32_t       key_base)
+__device__ __forceinline__ void k2_load_key_tile_rsrc(
+    K2KeyTile& kt,
+    K2BufRsrc  k_rsrc,
+    uint32_t   k_byte_off,
+    bool       k_valid)
 {
-    K2KeyTile kt{};
     if (k_valid) {
-        const uint8_t* k_row = idx_k_i4 + static_cast<size_t>(k_abs) * kIdxKRowBytesI4;
-        kt.sc_u2 = k2_ld_u2(k_row + kIdxKNibbleBytes);
+        const uint2 sc = k2_buf_ld_b64(k_rsrc, k_byte_off + static_cast<uint32_t>(kIdxKNibbleBytes));
+        const uint4 q0 = k2_buf_ld_b128(k_rsrc, k_byte_off + 0u);
+        const uint4 q1 = k2_buf_ld_b128(k_rsrc, k_byte_off + 16u);
+        const uint4 q2 = k2_buf_ld_b128(k_rsrc, k_byte_off + 32u);
+        const uint4 q3 = k2_buf_ld_b128(k_rsrc, k_byte_off + 48u);
+        kt.sc_u2   = sc;
+        kt.k_u2[0] = make_uint2(q0.x, q0.y);
+        kt.k_u2[1] = make_uint2(q0.z, q0.w);
+        kt.k_u2[2] = make_uint2(q1.x, q1.y);
+        kt.k_u2[3] = make_uint2(q1.z, q1.w);
+        kt.k_u2[4] = make_uint2(q2.x, q2.y);
+        kt.k_u2[5] = make_uint2(q2.z, q2.w);
+        kt.k_u2[6] = make_uint2(q3.x, q3.y);
+        kt.k_u2[7] = make_uint2(q3.z, q3.w);
+    } else {
+        kt.sc_u2 = make_uint2(0u, 0u);
         #pragma unroll
-        for (int k = 0; k < kIdxKTiles; k += 2) {
-            const K2U4A8 kv = k2_ld_u4_a8(k_row + static_cast<size_t>(k) * 8ULL);
-            kt.k_u2[k]     = make_uint2(kv.x, kv.y);
-            kt.k_u2[k + 1] = make_uint2(kv.z, kv.w);
+        for (int k = 0; k < kIdxKTiles; ++k) {
+            kt.k_u2[k] = make_uint2(0u, 0u);
         }
     }
-    return kt;
 }
+
+
 
 template <int Q_BITS>
 __device__ __forceinline__ void k2_wmma_score_tile_loaded(
@@ -492,16 +724,128 @@ __device__ __forceinline__ void k2_wmma_score_tile_loaded(
 template <int Q_BITS>
 __device__ __forceinline__ void k2_wmma_score_tile(
     const uint8_t*  s_q,
-    const uint8_t*  idx_k_i4,
+    K2BufRsrc       k_rsrc,
     uint32_t        k_abs,
     bool            k_valid,
-    uint32_t        key_base,
     int             row,
     int             hi16,
     float           (&sum)[8])
 {
-    const K2KeyTile kt = k2_load_key_tile(idx_k_i4, k_abs, k_valid, key_base);
+    K2KeyTile kt;
+    k2_load_key_tile_rsrc(
+        kt, k_rsrc, k_abs * static_cast<uint32_t>(kIdxKRowBytesI4), k_valid);
     k2_wmma_score_tile_loaded<Q_BITS>(s_q, kt, row, hi16, sum);
+}
+
+// Stage-1 two-stage scorer: runs Q_BITS=8 WMMA (64 WMMAs/tile, -33% vs Q12) AND
+// accumulates the certified per-(head,group,key) L1 error bound reusing the already
+// bpermuted FP16 group scales (v_fma_mix_f32 w/ free hardware abs modifier!).
+// Returns wave-uniform bad_ballot (bit lane set iff that lane's key has FP16 Inf/NaN scale);
+// out_nan_mask has bit v set iff slot v's computed upper bound is non-finite.
+__device__ __forceinline__ void k2_wmma_score_tile_loaded_q8_err(
+    const uint8_t*   s_q,
+    const K2KeyTile& kt,
+    int              row,
+    int              hi16,
+    float            (&sum)[8],
+    uint32_t&        out_bad_ballot,
+    uint32_t&        out_nan_mask)
+{
+    #pragma unroll
+    for (int v = 0; v < 8; ++v) sum[v] = 0.0f;
+
+    // Detect FP16 Inf/NaN across the 4 group scales once per key (16 keys -> 32 lanes).
+    const bool lane_sc_bad =
+        ((kt.sc_u2.x & 0x7C00u) == 0x7C00u) ||
+        (((kt.sc_u2.x >> 16) & 0x7C00u) == 0x7C00u) ||
+        ((kt.sc_u2.y & 0x7C00u) == 0x7C00u) ||
+        (((kt.sc_u2.y >> 16) & 0x7C00u) == 0x7C00u);
+    out_bad_ballot = __builtin_amdgcn_ballot_w32(lane_sc_bad);
+
+    const uint8_t* s_p0   = s_q;
+    const K2QMeta* s_meta = reinterpret_cast<const K2QMeta*>(s_q + kQ8BytesPerQBlock);
+    const float*   s_w    = reinterpret_cast<const float*>(s_q + kQ8BytesPerQBlock + kQMetaBytes);
+    const float*   s_err  = reinterpret_cast<const float*>(s_q + kQ8BytesPerQBlock + kQMetaBytes + kQWBytes);
+
+    #pragma clang loop unroll(disable)
+    for (int h = 0; h < kIdxHeads; ++h) {
+        float acc_h[8];
+        float err_h[8];
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            acc_h[v] = 0.0f;
+            err_h[v] = 0.0f;
+        }
+
+        auto do_group = [&](int g, const uint2& ku0, const uint2& ku1) {
+            k2_i8 c = {0, 0, 0, 0, 0, 0, 0, 0};
+            const int k0 = g * 2;
+            const k2_i2 fk0 = {static_cast<int32_t>(ku0.x), static_cast<int32_t>(ku0.y)};
+            const k2_i2 fk1 = {static_cast<int32_t>(ku1.x), static_cast<int32_t>(ku1.y)};
+            const int lds_p0_0 = ((h * kIdxKTiles + k0) * kQBlockRows + row) * 16;
+            const int lds_p0_1 = lds_p0_0 + kQBlockRows * 16;
+
+            const uint4 qv0 = k2_ld_u4(s_p0 + lds_p0_0);
+            const uint4 qv1 = k2_ld_u4(s_p0 + lds_p0_1);
+            const k2_i2 fqh0 = {static_cast<int32_t>(qv0.x), static_cast<int32_t>(qv0.y)};
+            const k2_i2 fqh1 = {static_cast<int32_t>(qv1.x), static_cast<int32_t>(qv1.y)};
+            c = k2_wmma_iu4<true>(fk0, fqh0, c);
+            c = k2_wmma_iu4<true>(fk1, fqh1, c);
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                c[v] = static_cast<int32_t>(static_cast<uint32_t>(c[v]) << 4);
+            }
+            const k2_i2 fql0 = {static_cast<int32_t>(qv0.z), static_cast<int32_t>(qv0.w)};
+            const k2_i2 fql1 = {static_cast<int32_t>(qv1.z), static_cast<int32_t>(qv1.w)};
+            c = k2_wmma_iu4<false>(fk0, fql0, c);
+            c = k2_wmma_iu4<false>(fk1, fql1, c);
+
+            const int hg_idx = (h * kIdxNumGroups + g) * kQBlockRows + row;
+            const K2QMeta qm = s_meta[hg_idx];
+            const float qhs = qm.half_sc;
+            const int32_t qb_val = qm.bias;
+            const float e_hg = s_err[hg_idx];
+            const uint32_t sc_word = (g < 2) ? kt.sc_u2.x : kt.sc_u2.y;
+
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int32_t cv = static_cast<int32_t>(static_cast<uint32_t>(c[v]) << 1) + qb_val;
+                const uint32_t sp = k2_read_u32_from_lane(sc_word, (v << 1) | hi16);
+                const uint16_t s_bits = static_cast<uint16_t>((g & 1) ? (sp >> 16) : (sp & 0xFFFFu));
+                const float g_sc = k2_f16_bits_to_f32(s_bits);
+                const float c_scaled = static_cast<float>(cv) * qhs;
+                acc_h[v] = fmaf(c_scaled, g_sc, acc_h[v]);
+                err_h[v] = fmaf(e_hg, fabsf(g_sc), err_h[v]);
+            }
+            #if NEFON_OPUS_K2_RDNA3_WMMA
+            __builtin_amdgcn_sched_barrier(0);
+            #endif
+        };
+
+        do_group(0, kt.k_u2[0], kt.k_u2[1]);
+        do_group(1, kt.k_u2[2], kt.k_u2[3]);
+        do_group(2, kt.k_u2[4], kt.k_u2[5]);
+        do_group(3, kt.k_u2[6], kt.k_u2[7]);
+
+        // No `if (wh != 0.0f)` branch: keeps each group's c[8] dead before the next group!
+        // When wh == 0.0f and scales are finite (guarded by out_bad_ballot & s_bad_q_mask), term == 0.0f.
+        const float wh = s_w[h * kQBlockRows + row];
+        const bool w_pos = (wh > 0.0f);
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const float eh = err_h[v] * (1.0f + 1e-5f);
+            const float eff_d = w_pos ? (acc_h[v] + eh) : (acc_h[v] - eh);
+            const float term = wh * fmaxf(0.0f, eff_d);
+            sum[v] += term + 1e-5f * fabsf(term);
+        }
+    }
+
+    uint32_t nan_m = 0u;
+    #pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        if (!isfinite(sum[v])) nan_m |= (1u << v);
+    }
+    out_nan_mask = nan_m;
 }
 
 // Shared descending 256-thread prefix scan over 2048-bin histogram in LDS.
@@ -599,14 +943,14 @@ __device__ __noinline__ float k2_scalar_score_row(
                 const uint2 ku = k2_ld_u2(k_row + static_cast<size_t>(k) * 8ULL);
                 if constexpr (Q_BITS == 8) {
                     const uint4 qv = k2_ld_u4(qn_base + qn_q8_offset(qb, h, k, r));
-                    c_hi += k2_iu4_dot16_scalar(ku.x, ku.y, qv.x, qv.y, true);
-                    c_lo += k2_iu4_dot16_scalar(ku.x, ku.y, qv.z, qv.w, false);
+                    c_hi += k2_iu4_dot16_fast<true>(ku.x, ku.y, qv.x, qv.y);
+                    c_lo += k2_iu4_dot16_fast<false>(ku.x, ku.y, qv.z, qv.w);
                 } else {
                     const uint4 q0 = k2_ld_u4(qn_base + qn_q12_p0_offset(qb, h, k, r));
                     const uint2 q1 = k2_ld_u2(qn_base + qn_q12_p1_offset(qb, h, k, r));
-                    c_hi  += k2_iu4_dot16_scalar(ku.x, ku.y, q0.x, q0.y, true);
-                    c_mid += k2_iu4_dot16_scalar(ku.x, ku.y, q0.z, q0.w, false);
-                    c_lo  += k2_iu4_dot16_scalar(ku.x, ku.y, q1.x, q1.y, false);
+                    c_hi  += k2_iu4_dot16_fast<true>(ku.x, ku.y, q0.x, q0.y);
+                    c_mid += k2_iu4_dot16_fast<false>(ku.x, ku.y, q0.z, q0.w);
+                    c_lo  += k2_iu4_dot16_fast<false>(ku.x, ku.y, q1.x, q1.y);
                 }
             }
             int32_t c = 0;
@@ -957,18 +1301,15 @@ void opus_k2_warm_tau_recent_wmma_kernel(
     uint32_t loc_cnt = 0u;
     uint32_t loc_bad = 0u;
 
+    const K2BufRsrc k_rsrc = k2_make_buf_rsrc(idx_k_i4);
     for (uint32_t t = t_start + static_cast<uint32_t>(wave); t < t_end; t += 8u) {
         const uint32_t tile_abs = key_base + (t << 4);
         const uint32_t k_abs = tile_abs + static_cast<uint32_t>(row);
         const bool k_valid = (k_abs < key_end_abs);
-        const uint8_t* k_row = idx_k_i4 + static_cast<size_t>(k_valid ? k_abs : key_base) * kIdxKRowBytesI4;
-
-        const uint2 sc_u2 = k_valid ? k2_ld_u2(k_row + kIdxKNibbleBytes) : make_uint2(0u, 0u);
-        uint2 k_u2[kIdxKTiles];
-        #pragma unroll
-        for (int k = 0; k < kIdxKTiles; ++k) {
-            k_u2[k] = k_valid ? k2_ld_u2(k_row + static_cast<size_t>(k) * 8ULL) : make_uint2(0u, 0u);
-        }
+        K2KeyTile kt;
+        k2_load_key_tile_rsrc(
+            kt, k_rsrc, k_abs * static_cast<uint32_t>(kIdxKRowBytesI4), k_valid);
+        const uint2& sc_u2 = kt.sc_u2;
 
         float sum[8];
         #pragma unroll
@@ -1039,10 +1380,10 @@ void opus_k2_warm_tau_recent_wmma_kernel(
                 }
             };
 
-            do_group(0, k_u2[0], k_u2[1]);
-            do_group(1, k_u2[2], k_u2[3]);
-            do_group(2, k_u2[4], k_u2[5]);
-            do_group(3, k_u2[6], k_u2[7]);
+            do_group(0, kt.k_u2[0], kt.k_u2[1]);
+            do_group(1, kt.k_u2[2], kt.k_u2[3]);
+            do_group(2, kt.k_u2[4], kt.k_u2[5]);
+            do_group(3, kt.k_u2[6], kt.k_u2[7]);
 
             const float wh = q_active ? w_ptr[h] : 0.0f;
             #pragma unroll
@@ -1323,6 +1664,7 @@ void opus_k2_warm_tau_sample_wmma_kernel(
 
     // Single tile loop across both phase-0 (seed/recent) and phase-1 (strided sample)
     // -> ONE inlined k2_wmma_score_tile<Q_BITS> site, 0 spills, half the I-cache!
+    const K2BufRsrc k_rsrc = k2_make_buf_rsrc(idx_k_i4);
     for (uint32_t tg = sl; tg < total_tiles; tg += n_sl) {
         const bool is_sample = (tg >= n_tiles_0);
         const uint32_t t = is_sample ? (tg - n_tiles_0) : tg;
@@ -1353,8 +1695,7 @@ void opus_k2_warm_tau_sample_wmma_kernel(
 
         float sum[8];
         k2_wmma_score_tile<Q_BITS>(
-            s_q, idx_k_i4,
-            k_abs, k_valid, key_base, row, hi16, sum);
+            s_q, k_rsrc, k_abs, k_valid, row, hi16, sum);
 
         if (q_active) {
             if (is_sample) {
@@ -1692,60 +2033,33 @@ void opus_k2_int4_wmma_scan_kernel(
         staged = 0u;
     };
 
-    // 2. Main key-slab loop with 1-tile key prefetch (t+1) and ZERO barriers inside loop!
-    uint32_t tile_abs = key_base + (t0 << 4);
-    bool tile_any = true;
-    if constexpr (CAUSAL) {
-        tile_any = (__builtin_amdgcn_ballot_w32(tile_abs < vq) != 0u);
-    }
-    K2KeyTile cur_kt{};
-    if (tile_any) {
-        const uint32_t k_abs = tile_abs + static_cast<uint32_t>(row);
-        cur_kt = k2_load_key_tile(idx_k_i4, k_abs, k_abs < key_end_abs, key_base);
-    }
-    for (uint32_t t = t0; t < t1 && tile_any; ++t) {
-        const uint32_t next_t = t + 1u;
-        const uint32_t next_abs = key_base + (next_t << 4);
-        bool next_any = (next_t < t1);
-        if constexpr (CAUSAL) {
-            if (next_any) next_any = (__builtin_amdgcn_ballot_w32(next_abs < vq) != 0u);
-        }
-        K2KeyTile next_kt{};
-        if (next_any) {
-            const uint32_t nk_abs = next_abs + static_cast<uint32_t>(row);
-            next_kt = k2_load_key_tile(idx_k_i4, nk_abs, nk_abs < key_end_abs, key_base);
-        }
+    // 2. Main key-slab loop with SGPR raw_buffer_load + 2x ping-pong key-tile prefetch (kt0/kt1):
+    //    - 0 v_mad_u64_u32 / 0 64-bit key ptr math (32-bit byte offset strides by 1152/2304 B)
+    //    - 0 inter-tile v_mov register copies & 0 interior zero-init v_movs!
+    constexpr uint32_t kTileBytes  = static_cast<uint32_t>(kKeyTileRows) * static_cast<uint32_t>(kIdxKRowBytesI4); // 1152 B
+    constexpr uint32_t k2TileBytes = kTileBytes * 2u;                                                                // 2304 B
+    const K2BufRsrc k_rsrc = k2_make_buf_rsrc(idx_k_i4);
 
-        float sum[8];
-        k2_wmma_score_tile_loaded<Q_BITS>(s_q, cur_kt, row, hi16, sum);
-
+    auto emit_or_stage = [&](uint32_t cur_tile_abs, const float (&sum)[8]) {
         if constexpr (EMIT_DENSE) {
             if (q_active) {
                 float* dst_row = dense_scores + static_cast<size_t>(q_global) * score_stride;
                 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
-                    const uint32_t key_abs = tile_abs + static_cast<uint32_t>((v << 1) | hi16);
+                    const uint32_t key_abs = cur_tile_abs + static_cast<uint32_t>((v << 1) | hi16);
                     if (key_abs < key_end_abs && (!CAUSAL || key_abs < vq)) {
                         dst_row[key_abs - key_base] = sum[v];
                     }
                 }
             }
         } else {
-            // Strict `>` + deterministic lowest-index tie admission (W19-6).
-            // A tie (sv == tq) is kept iff its key index lies inside the first topk keys of the
-            // scanned range: every tie with rank < topk has index < key_base + topk, so the kept
-            // ties are exactly the lowest-index ties of the row no matter which workgroup gets
-            // there first (the former global tie_cnt budget admitted whichever topk ties won the
-            // atomic race, e.g. an arbitrary subset on all_equal / all_zero score rows). Rows
-            // still short of topk candidates under-fill cand_cnt and are recomputed exactly by
-            // the index-deterministic overflow rescue. 0 atomics on the tie path.
             uint32_t mask_gt = 0u;
             uint32_t mask_eq_keep = 0u;
             if (q_active) {
-                const bool tile_in_tie_win = tile_abs < tie_win_end;
+                const bool tile_in_tie_win = cur_tile_abs < tie_win_end;
                 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
-                    const uint32_t key_abs = tile_abs + static_cast<uint32_t>((v << 1) | hi16);
+                    const uint32_t key_abs = cur_tile_abs + static_cast<uint32_t>((v << 1) | hi16);
                     if (key_abs < key_end_abs && (!CAUSAL || key_abs < vq)) {
                         const float sv = sum[v];
                         if (sv > tq) {
@@ -1763,19 +2077,437 @@ void opus_k2_int4_wmma_scan_kernel(
                     const int v = __ffs(static_cast<int>(mask)) - 1;
                     mask &= mask - 1u;
                     OpusK2Cand e;
-                    e.key   = tile_abs + static_cast<uint32_t>((v << 1) | hi16);
+                    e.key   = cur_tile_abs + static_cast<uint32_t>((v << 1) | hi16);
                     e.score = sum[v];
                     s_stage[static_cast<uint32_t>(tid) + staged * kBlockThreads] = e;
                     ++staged;
                 }
             }
         }
-        cur_kt = next_kt;
-        tile_abs = next_abs;
-        tile_any = next_any;
+    };
+
+    uint32_t tile_abs = key_base + (t0 << 4);
+    uint32_t k_abs = tile_abs + static_cast<uint32_t>(row);
+    uint32_t k_off = k_abs * static_cast<uint32_t>(kIdxKRowBytesI4);
+    bool tile_any = true;
+    if constexpr (CAUSAL) {
+        tile_any = (__builtin_amdgcn_ballot_w32(tile_abs < vq) != 0u);
+    }
+    K2KeyTile kt0;
+    if (tile_any) {
+        k2_load_key_tile_rsrc(kt0, k_rsrc, k_off, k_abs < key_end_abs);
+    }
+    for (uint32_t t = t0; t < t1 && tile_any; t += 2u) {
+        const uint32_t t_b = t + 1u;
+        const uint32_t abs_b = tile_abs + 16u;
+        bool any_b = (t_b < t1);
+        if constexpr (CAUSAL) {
+            if (any_b) any_b = (__builtin_amdgcn_ballot_w32(abs_b < vq) != 0u);
+        }
+        K2KeyTile kt1;
+        if (any_b) {
+            k2_load_key_tile_rsrc(kt1, k_rsrc, k_off + kTileBytes, (k_abs + 16u) < key_end_abs);
+        }
+
+        float sum[8];
+        k2_wmma_score_tile_loaded<Q_BITS>(s_q, kt0, row, hi16, sum);
+        emit_or_stage(tile_abs, sum);
+        if (!any_b) break;
+
+        const uint32_t t_c = t + 2u;
+        const uint32_t abs_c = tile_abs + 32u;
+        bool any_c = (t_c < t1);
+        if constexpr (CAUSAL) {
+            if (any_c) any_c = (__builtin_amdgcn_ballot_w32(abs_c < vq) != 0u);
+        }
+        if (any_c) {
+            k2_load_key_tile_rsrc(kt0, k_rsrc, k_off + k2TileBytes, (k_abs + 32u) < key_end_abs);
+        }
+
+        k2_wmma_score_tile_loaded<Q_BITS>(s_q, kt1, row, hi16, sum);
+        emit_or_stage(abs_b, sum);
+
+        tile_abs = abs_c;
+        k_abs += 32u;
+        k_off += k2TileBytes;
+        tile_any = any_c;
     }
     if constexpr (!EMIT_DENSE) {
         if (k2_ballot_nonzero(staged)) flush_stage();
+    }
+}
+
+// ============================================================================
+// Kernel 3b (Stage 1 of Certified 0-FN Two-Stage Q12):
+//   opus_k2_twostage_q8_scan_kernel<CAUSAL>
+//   Grid:  (n_qblocks * wgs_per_qb, 1, 1)
+//   Block: (128, 1, 1) -> 15,620 B LDS (alloc 15,872 B) -> 8 CTAs/WGP (vs 6 for Q12!)
+//   Runs balanced signed Q_BITS=8 WMMA (64 WMMAs/tile, -33% vs Q12) with exact
+//   per-(head,group,key) L1 residual error bound (0-FN mathematically certified!).
+//   Any query row with extreme/non-finite scale or raw_tq==-FLT_MAX stamps
+//   cand_cnt[q] >= cand_cap+1 & *overflow_flag=1 for seamless exact Q12 rescue.
+// ============================================================================
+template <bool CAUSAL>
+__global__ __launch_bounds__(128, 8)
+void opus_k2_twostage_q8_scan_kernel(
+    const uint8_t*  __restrict__ qn12_base,
+    const float*    __restrict__ q_half_sc12_base,
+    const float*    __restrict__ w_copy,
+    const float*    __restrict__ tau_in,
+    const uint32_t* __restrict__ vis_in,
+    const uint8_t*  __restrict__ idx_k_i4,
+    int             M,
+    int             past_len,
+    uint32_t        key_base,
+    uint32_t        n_keys,
+    uint32_t        tiles_per_wave,
+    uint32_t        wgs_per_qb,
+    float           tau_margin,
+    OpusK2Cand*     __restrict__ out_cands,
+    uint32_t*       __restrict__ cand_cnt,
+    uint32_t*       __restrict__ overflow_flag,
+    uint32_t        cand_cap,
+    uint32_t        topk_u)
+{
+    __shared__ __align__(16) uint8_t s_q[kTwoStageQ8Lds];
+    constexpr uint32_t kStage = 4u;
+    __shared__ OpusK2Cand s_stage[kBlockThreads * static_cast<int>(kStage)];
+    __shared__ uint32_t   s_bad_q_mask;
+
+    const uint32_t gid  = static_cast<uint32_t>(blockIdx.x);
+    const int      tid  = static_cast<int>(threadIdx.x);
+    const int      wave = tid >> 5;
+    const int      lane = tid & 31;
+    const int      row  = lane & 15;
+    const int      hi16 = lane >> 4;
+
+    const uint32_t qb    = gid / wgs_per_qb;
+    const uint32_t wg_sl = gid % wgs_per_qb;
+    const uint32_t sl    = wg_sl * static_cast<uint32_t>(kWavesPerWg) + static_cast<uint32_t>(wave);
+
+    // 1. Unpack Q12 -> balanced Q8 + per-(h,g) L1 error coeffs into LDS (8 CTAs/WGP).
+    k2_load_qb12_as_q8_err_to_lds_128(
+        qn12_base, q_half_sc12_base, w_copy, M, qb, tid, s_q, &s_bad_q_mask);
+    __syncthreads();
+
+    const uint32_t n_tiles = (n_keys + static_cast<uint32_t>(kKeyTileRows) - 1u) /
+                             static_cast<uint32_t>(kKeyTileRows);
+    const uint32_t t0 = sl * tiles_per_wave;
+    const uint32_t t1_raw = t0 + tiles_per_wave;
+    const uint32_t t1 = (t1_raw < n_tiles) ? t1_raw : n_tiles;
+    if (t0 >= t1) return;
+
+    const int q_global_i = static_cast<int>(qb) * kQBlockRows + row;
+    const bool q_active = (q_global_i < M);
+    const uint32_t q_global = static_cast<uint32_t>(q_global_i);
+
+    const uint32_t vq = CAUSAL
+        ? (q_active
+            ? ((vis_in != nullptr) ? vis_in[q_global] : static_cast<uint32_t>(past_len + q_global_i + 1))
+            : 0u)
+        : 0xFFFFFFFFu;
+    if constexpr (CAUSAL) {
+        if (__builtin_amdgcn_ballot_w32((key_base + t0 * 16u) < vq) == 0u) {
+            return;
+        }
+    }
+
+    const float raw_tq = (q_active && tau_in != nullptr) ? tau_in[q_global] : -FLT_MAX;
+    const bool row_bad_q = q_active && ((((s_bad_q_mask >> row) & 1u) != 0u) || !isfinite(raw_tq) || (raw_tq == -FLT_MAX));
+    bool row_ov = row_bad_q;
+    if (row_bad_q && hi16 == 0) {
+        if (cand_cap < 0xFFFFFFFEu) {
+            atomicMax(cand_cnt + q_global, cand_cap + 1u);
+        } else {
+            atomicExch(cand_cnt + q_global, cand_cap);
+        }
+        atomicExch(overflow_flag, 1u);
+    }
+    if (k2_ballot_nonzero((q_active && !row_ov) ? 1u : 0u) == 0u) {
+        return;
+    }
+
+    const float tq = (raw_tq == -FLT_MAX || tau_margin == 0.0f) ? raw_tq : (raw_tq - tau_margin);
+    const uint32_t key_end_abs = key_base + n_keys;
+    const uint32_t tie_win_end = key_base + topk_u;
+    uint32_t staged = 0u;
+
+    auto flush_stage = [&]() {
+        const uint32_t peer_n = static_cast<uint32_t>(__shfl_xor(static_cast<int>(staged), 16, 32));
+        const uint32_t pair_n = staged + peer_n;
+        uint32_t base_at = 0u;
+        uint32_t ov_now = 0u;
+        if (hi16 == 0 && pair_n != 0u) {
+            if (!row_ov) {
+                base_at = atomicAdd(cand_cnt + q_global, pair_n);
+                if (pair_n > cand_cap || base_at > cand_cap - pair_n) {
+                    atomicExch(overflow_flag, 1u);
+                    ov_now = 1u;
+                }
+            } else {
+                ov_now = 1u;
+            }
+        }
+        const uint32_t peer_base = static_cast<uint32_t>(__shfl_xor(static_cast<int>(base_at), 16, 32));
+        const uint32_t peer_ov   = static_cast<uint32_t>(__shfl_xor(static_cast<int>(ov_now), 16, 32));
+        if ((ov_now | peer_ov) != 0u) {
+            row_ov = true;
+        }
+        if (!row_ov) {
+            const uint32_t at0 = (hi16 == 0) ? base_at : (peer_base + peer_n);
+            OpusK2Cand* q_out = out_cands + static_cast<size_t>(q_global) * static_cast<size_t>(cand_cap);
+            for (uint32_t i = 0u; i < staged; ++i) {
+                if (at0 + i < cand_cap) q_out[at0 + i] = s_stage[static_cast<uint32_t>(tid) + i * kBlockThreads];
+            }
+        }
+        staged = 0u;
+    };
+
+    constexpr uint32_t kTileBytes  = static_cast<uint32_t>(kKeyTileRows) * static_cast<uint32_t>(kIdxKRowBytesI4);
+    constexpr uint32_t k2TileBytes = kTileBytes * 2u;
+    const K2BufRsrc k_rsrc = k2_make_buf_rsrc(idx_k_i4);
+
+    auto stage_tile = [&](uint32_t cur_tile_abs, const float (&sum)[8], uint32_t bad_ballot, uint32_t nan_mask) {
+        uint32_t mask_gt = 0u;
+        uint32_t mask_eq_keep = 0u;
+        if (q_active && !row_ov) {
+            const bool tile_in_tie_win = cur_tile_abs < tie_win_end;
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const uint32_t src_l = static_cast<uint32_t>((v << 1) | hi16);
+                const uint32_t key_abs = cur_tile_abs + src_l;
+                if (key_abs < key_end_abs && (!CAUSAL || key_abs < vq)) {
+                    const float sv = sum[v];
+                    const bool sc_bad = ((bad_ballot >> src_l) & 1u) != 0u;
+                    if (sc_bad || (((nan_mask >> v) & 1u) != 0u) || sv > tq) {
+                        mask_gt |= (1u << v);
+                    } else if (tile_in_tie_win && key_abs < tie_win_end && sv == tq) {
+                        mask_eq_keep |= (1u << v);
+                    }
+                }
+            }
+        }
+        uint32_t mask = mask_gt | mask_eq_keep;
+        while (k2_ballot_nonzero(mask)) {
+            if (k2_ballot_nonzero((staged == kStage) ? 1u : 0u)) flush_stage();
+            while (mask != 0u && staged < kStage) {
+                const int v = __ffs(static_cast<int>(mask)) - 1;
+                mask &= mask - 1u;
+                OpusK2Cand e;
+                e.key   = cur_tile_abs + static_cast<uint32_t>((v << 1) | hi16);
+                e.score = sum[v];
+                s_stage[static_cast<uint32_t>(tid) + staged * kBlockThreads] = e;
+                ++staged;
+            }
+        }
+    };
+
+    uint32_t tile_abs = key_base + (t0 << 4);
+    uint32_t k_abs = tile_abs + static_cast<uint32_t>(row);
+    uint32_t k_off = k_abs * static_cast<uint32_t>(kIdxKRowBytesI4);
+    bool tile_any = true;
+    if constexpr (CAUSAL) {
+        tile_any = (__builtin_amdgcn_ballot_w32(tile_abs < vq) != 0u);
+    }
+    K2KeyTile kt0;
+    if (tile_any) {
+        k2_load_key_tile_rsrc(kt0, k_rsrc, k_off, k_abs < key_end_abs);
+    }
+    for (uint32_t t = t0; t < t1 && tile_any; t += 2u) {
+        const uint32_t t_b = t + 1u;
+        const uint32_t abs_b = tile_abs + 16u;
+        bool any_b = (t_b < t1);
+        if constexpr (CAUSAL) {
+            if (any_b) any_b = (__builtin_amdgcn_ballot_w32(abs_b < vq) != 0u);
+        }
+        K2KeyTile kt1;
+        if (any_b) {
+            k2_load_key_tile_rsrc(kt1, k_rsrc, k_off + kTileBytes, (k_abs + 16u) < key_end_abs);
+        }
+
+        float sum[8];
+        uint32_t bad_b = 0u;
+        uint32_t nan_m = 0u;
+        k2_wmma_score_tile_loaded_q8_err(s_q, kt0, row, hi16, sum, bad_b, nan_m);
+        stage_tile(tile_abs, sum, bad_b, nan_m);
+        if (!any_b || k2_ballot_nonzero((q_active && !row_ov) ? 1u : 0u) == 0u) break;
+
+        const uint32_t t_c = t + 2u;
+        const uint32_t abs_c = tile_abs + 32u;
+        bool any_c = (t_c < t1);
+        if constexpr (CAUSAL) {
+            if (any_c) any_c = (__builtin_amdgcn_ballot_w32(abs_c < vq) != 0u);
+        }
+        if (any_c) {
+            k2_load_key_tile_rsrc(kt0, k_rsrc, k_off + k2TileBytes, (k_abs + 32u) < key_end_abs);
+        }
+
+        k2_wmma_score_tile_loaded_q8_err(s_q, kt1, row, hi16, sum, bad_b, nan_m);
+        stage_tile(abs_b, sum, bad_b, nan_m);
+        if (k2_ballot_nonzero((q_active && !row_ov) ? 1u : 0u) == 0u) break;
+
+        tile_abs = abs_c;
+        k_abs += 32u;
+        k_off += k2TileBytes;
+        tile_any = any_c;
+    }
+    if (k2_ballot_nonzero(staged)) flush_stage();
+}
+
+// ============================================================================
+// Kernel 3c (Stage 2 of Certified 0-FN Two-Stage Q12):
+//   opus_k2_rescore_cands_q12_kernel
+//   Grid:  (M, wgs_per_q, 1), Block: (128, 1, 1) -> 928 B LDS (32 CTAs/WGP!).
+//   Rescores ONLY surviving candidates in d_cands[m, 0..cnt-1] using exact
+//   Q_BITS=12 arithmetic + hardware v_dot8_i32_iu4 + raw_buffer_load_b128/b64.
+//   Bit-identical (0 ULP) to single-stage opus_k2_int4_wmma_scan_kernel<12>.
+//   Also verifies the exact single-stage survivor count (sc12 > tq ||
+//   (key < tie_win_end && sc12 == tq)): if false-positive Stage-1 padding hid
+//   an under-fill (true_ss_cnt < topk), resets cand_cnt[m]=0 and sets
+//   *overflow_flag=1 so select_topk_from_cands routes row m to exact Q12 rescue!
+// ============================================================================
+__global__ __launch_bounds__(128, 8)
+void opus_k2_rescore_cands_q12_kernel(
+    const uint8_t*  __restrict__ qn12_base,
+    const float*    __restrict__ q_half_sc12_base,
+    const int32_t*  __restrict__ q_bias12_base,
+    const float*    __restrict__ w_copy,
+    const float*    __restrict__ tau_in,
+    const uint8_t*  __restrict__ idx_k_i4,
+    int             M,
+    uint32_t        key_base,
+    float           tau_margin,
+    uint32_t        cand_cap,
+    uint32_t        topk_u,
+    OpusK2Cand*     __restrict__ d_cands,
+    uint32_t*       __restrict__ cand_cnt,
+    uint32_t*       __restrict__ done_keep_cnt,
+    uint32_t*       __restrict__ overflow_flag)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const uint32_t cnt = cand_cnt[m];
+    if (cnt == 0u || cnt > cand_cap) return;
+
+    __shared__ __align__(16) uint4    s_p0[kIdxHeads * kIdxKTiles];     // 512 B
+    __shared__ __align__(8)  uint2    s_p1[kIdxHeads * kIdxKTiles];     // 256 B
+    __shared__ __align__(8)  K2QMeta  s_meta[kIdxHeads * kIdxNumGroups];// 128 B
+    __shared__ __align__(4)  float    s_w[kIdxHeads];                   //  16 B
+    __shared__ __align__(4)  uint32_t s_wkeep[kWavesPerWg];             //  16 B
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const size_t q = static_cast<size_t>(m);
+    const size_t qb = q / static_cast<size_t>(kQBlockRows);
+    const int    r  = static_cast<int>(q % static_cast<size_t>(kQBlockRows));
+
+    if (tid < 32) {
+        const int h = tid >> 3;
+        const int k = tid & 7;
+        s_p0[tid] = k2_ld_u4(qn12_base + qn_q12_p0_offset(qb, h, k, r));
+    } else if (tid < 64) {
+        const int idx = tid - 32;
+        const int h = idx >> 3;
+        const int k = idx & 7;
+        s_p1[idx] = k2_ld_u2(qn12_base + qn_q12_p1_offset(qb, h, k, r));
+    } else if (tid < 80) {
+        const int hg = tid - 64;
+        const size_t meta_idx = q * static_cast<size_t>(kIdxHeads * kIdxNumGroups) + static_cast<size_t>(hg);
+        K2QMeta e;
+        e.half_sc = q_half_sc12_base[meta_idx];
+        e.bias    = q_bias12_base[meta_idx];
+        s_meta[hg] = e;
+    } else if (tid < 84) {
+        const int h = tid - 80;
+        s_w[h] = w_copy[q * static_cast<size_t>(kIdxHeads) + static_cast<size_t>(h)];
+    }
+    __syncthreads();
+
+    const float raw_tq = (tau_in != nullptr) ? tau_in[q] : -FLT_MAX;
+    const float tq = (raw_tq == -FLT_MAX || tau_margin == 0.0f) ? raw_tq : (raw_tq - tau_margin);
+    const bool tau_ok = isfinite(tq) && (tq != -FLT_MAX);
+    const uint32_t tie_win_end = key_base + topk_u;
+
+    const K2BufRsrc k_rsrc = k2_make_buf_rsrc(idx_k_i4);
+    OpusK2Cand* q_cands = d_cands + q * static_cast<size_t>(cand_cap);
+    const uint32_t stride = static_cast<uint32_t>(gridDim.y) * 128u;
+    uint32_t local_keep = 0u;
+
+    for (uint32_t i = static_cast<uint32_t>(blockIdx.y) * 128u + static_cast<uint32_t>(tid);
+         i < cnt;
+         i += stride)
+    {
+        const uint32_t k_abs = q_cands[i].key;
+        const uint32_t k_off = k_abs * static_cast<uint32_t>(kIdxKRowBytesI4);
+        const uint2 sc_u2 = k2_buf_ld_b64(k_rsrc, k_off + static_cast<uint32_t>(kIdxKNibbleBytes));
+        const uint4 kv0 = k2_buf_ld_b128(k_rsrc, k_off + 0u);
+        const uint4 kv1 = k2_buf_ld_b128(k_rsrc, k_off + 16u);
+        const uint4 kv2 = k2_buf_ld_b128(k_rsrc, k_off + 32u);
+        const uint4 kv3 = k2_buf_ld_b128(k_rsrc, k_off + 48u);
+        const uint4 k_vecs[4] = {kv0, kv1, kv2, kv3};
+
+        float sum = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (int h = 0; h < kIdxHeads; ++h) {
+            float acc_h = 0.0f;
+            #pragma clang loop unroll(disable)
+            for (int g = 0; g < kIdxNumGroups; ++g) {
+                const uint4 kv = k_vecs[g];
+                const int hk0 = h * kIdxKTiles + g * 2;
+                const uint4 q0a = s_p0[hk0];
+                const uint4 q0b = s_p0[hk0 + 1];
+                const uint2 q1a = s_p1[hk0];
+                const uint2 q1b = s_p1[hk0 + 1];
+
+                int32_t c_hi  = k2_iu4_dot16_fast<true>(kv.x, kv.y, q0a.x, q0a.y) +
+                                k2_iu4_dot16_fast<true>(kv.z, kv.w, q0b.x, q0b.y);
+                int32_t c_mid = k2_iu4_dot16_fast<false>(kv.x, kv.y, q0a.z, q0a.w) +
+                                k2_iu4_dot16_fast<false>(kv.z, kv.w, q0b.z, q0b.w);
+                int32_t c_lo  = k2_iu4_dot16_fast<false>(kv.x, kv.y, q1a.x, q1a.y) +
+                                k2_iu4_dot16_fast<false>(kv.z, kv.w, q1b.x, q1b.y);
+
+                int32_t c = static_cast<int32_t>(static_cast<uint32_t>(c_hi) << 4) + c_mid;
+                c = static_cast<int32_t>(static_cast<uint32_t>(c) << 4) + c_lo;
+                const K2QMeta qm = s_meta[h * kIdxNumGroups + g];
+                c = static_cast<int32_t>(static_cast<uint32_t>(c) << 1) + qm.bias;
+                const uint32_t sp = (g < 2) ? sc_u2.x : sc_u2.y;
+                const uint16_t s_bits = static_cast<uint16_t>((g & 1) ? (sp >> 16) : (sp & 0xFFFFu));
+                const float g_sc = k2_f16_bits_to_f32(s_bits);
+                acc_h = fmaf(static_cast<float>(c) * qm.half_sc, g_sc, acc_h);
+            }
+            sum = fmaf(s_w[h], fmaxf(0.0f, acc_h), sum);
+        }
+        const bool keep = tau_ok && (sum > tq || (k_abs < tie_win_end && sum == tq));
+        if (keep) {
+            ++local_keep;
+            q_cands[i].score = sum;
+        } else {
+            q_cands[i].score = -FLT_MAX;
+        }
+    }
+
+    // Reduce exact single-stage survivor count across all gridDim.y CTAs via done_keep_cnt[m]
+    // (upper 8 bits = completed CTAs, lower 24 bits = kept count; pre-zeroed by prep_q_i4!).
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_keep += __shfl_xor(local_keep, off, 32);
+    }
+    if ((tid & 31) == 0) {
+        s_wkeep[tid >> 5] = local_keep;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t cta_keep = s_wkeep[0] + s_wkeep[1] + s_wkeep[2] + s_wkeep[3];
+        const uint32_t add = (1u << 24) | (cta_keep & 0x00FFFFFFu);
+        const uint32_t prev = atomicAdd(done_keep_cnt + m, add);
+        const uint32_t tot_done = (prev >> 24) + 1u;
+        const uint32_t tot_keep = (prev & 0x00FFFFFFu) + cta_keep;
+        if (tot_done == static_cast<uint32_t>(gridDim.y)) {
+            done_keep_cnt[m] = 0u;
+            if (!tau_ok || tot_keep < topk_u) {
+                cand_cnt[m] = 0u;
+                atomicExch(overflow_flag, 1u);
+            }
+        }
     }
 }
 
@@ -2623,6 +3355,7 @@ void opus_k2_overflow_qblock_fallback_wmma_kernel(
     const uint32_t n_tiles = (hi_max > key_base) ? ((hi_max - key_base + 15u) >> 4) : 0u;
     uint32_t* my_rh = reinterpret_cast<uint32_t*>(d_cands + static_cast<size_t>(q_global) * static_cast<size_t>(cand_cap));
 
+    const K2BufRsrc k_rsrc = k2_make_buf_rsrc(idx_k_i4);
     // Pass 1: 11-bit MSB histogram across all overflowed rows in qb simultaneously (WMMA!).
     for (uint32_t t = static_cast<uint32_t>(wave); t < n_tiles; t += 4u) {
         const uint32_t tile_abs = key_base + (t << 4);
@@ -2630,8 +3363,7 @@ void opus_k2_overflow_qblock_fallback_wmma_kernel(
         const bool k_valid = (k_abs < key_end);
         float sum[8];
         k2_wmma_score_tile<Q_BITS>(
-            s_q, idx_k_i4,
-            k_abs, k_valid, key_base, row, hi16, sum);
+            s_q, k_rsrc, k_abs, k_valid, row, hi16, sum);
         if (q_need) {
             #pragma unroll
             for (int v = 0; v < 8; ++v) {
@@ -2697,8 +3429,7 @@ void opus_k2_overflow_qblock_fallback_wmma_kernel(
         const bool k_valid = (k_abs < key_end);
         float sum[8];
         k2_wmma_score_tile<Q_BITS>(
-            s_q, idx_k_i4,
-            k_abs, k_valid, key_base, row, hi16, sum);
+            s_q, k_rsrc, k_abs, k_valid, row, hi16, sum);
         if (q_need) {
             #pragma unroll
             for (int v = 0; v < 8; ++v) {
@@ -2905,8 +3636,7 @@ void opus_k2_overflow_qblock_fallback_wmma_kernel(
             const bool k_valid = (k_abs < key_end);
             float sum[8];
             k2_wmma_score_tile<Q_BITS>(
-                s_q, idx_k_i4,
-                k_abs, k_valid, key_base, row, hi16, sum);
+                s_q, k_rsrc, k_abs, k_valid, row, hi16, sum);
             if (q_m) {
                 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
@@ -2962,8 +3692,7 @@ void opus_k2_overflow_qblock_fallback_wmma_kernel(
                 const uint32_t k_abs = tile_abs + static_cast<uint32_t>(row);
                 float sum[8];
                 k2_wmma_score_tile<Q_BITS>(
-                    s_q, idx_k_i4,
-                    k_abs, k_abs < key_end, key_base, row, hi16, sum);
+                    s_q, k_rsrc, k_abs, k_abs < key_end, row, hi16, sum);
                 if (q_m) {
                     #pragma unroll
                     for (int v = 0; v < 8; ++v) {
@@ -3289,6 +4018,68 @@ int launch_scan_impl(
     return static_cast<int>(hipGetLastError());
 }
 
+template <bool CAUSAL>
+int launch_twostage_q12_impl(
+    const uint8_t*  d_qn12,
+    const float*    d_q_half_sc12,
+    const int32_t*  d_q_bias12,
+    const float*    d_w_copy,
+    const float*    d_tau,
+    const uint32_t* d_vis,
+    const uint8_t*  d_idx_k_i4,
+    int             M,
+    int             past_len,
+    uint32_t        key_base,
+    uint32_t        n_keys,
+    float           tau_margin,
+    OpusK2Cand*     d_out_cands,
+    uint32_t*       d_cand_cnt,
+    uint32_t*       d_done_keep_cnt,
+    uint32_t*       d_overflow,
+    uint32_t        cand_cap,
+    uint32_t        topk_u,
+    hipStream_t     stream)
+{
+    const uint32_t n_qblocks = static_cast<uint32_t>((M + kQBlockRows - 1) / kQBlockRows);
+    const uint32_t n_tiles   = (n_keys + static_cast<uint32_t>(kKeyTileRows) - 1u) /
+                               static_cast<uint32_t>(kKeyTileRows);
+    if (n_qblocks == 0u || n_tiles == 0u) return 0;
+
+    constexpr uint32_t kTargetWgs = 768u;
+    const uint32_t max_wgs_per_qb = (n_tiles + static_cast<uint32_t>(kWavesPerWg) - 1u) /
+                                    static_cast<uint32_t>(kWavesPerWg);
+    uint32_t wgs_per_qb = (kTargetWgs + n_qblocks - 1u) / n_qblocks;
+    if (wgs_per_qb > max_wgs_per_qb) wgs_per_qb = max_wgs_per_qb;
+    if (wgs_per_qb == 0u) wgs_per_qb = 1u;
+
+    const uint32_t total_waves_per_qb = wgs_per_qb * static_cast<uint32_t>(kWavesPerWg);
+    const uint32_t tiles_per_wave = (n_tiles + total_waves_per_qb - 1u) / total_waves_per_qb;
+
+    hipLaunchKernelGGL(
+        (opus_k2_twostage_q8_scan_kernel<CAUSAL>),
+        dim3(n_qblocks * wgs_per_qb),
+        dim3(static_cast<unsigned int>(kBlockThreads)),
+        0,
+        stream,
+        d_qn12, d_q_half_sc12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
+        M, past_len, key_base, n_keys, tiles_per_wave, wgs_per_qb, tau_margin,
+        d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u);
+    hipError_t e = hipGetLastError();
+    if (e != hipSuccess) return static_cast<int>(e);
+
+    const uint32_t wgs_per_q = (cand_cap <= 4096u) ? 2u : 4u;
+    hipLaunchKernelGGL(
+        opus_k2_rescore_cands_q12_kernel,
+        dim3(static_cast<unsigned int>(M), wgs_per_q),
+        dim3(static_cast<unsigned int>(kBlockThreads)),
+        0,
+        stream,
+        d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_idx_k_i4,
+        M, key_base, tau_margin, cand_cap, topk_u,
+        d_out_cands, d_cand_cnt, d_done_keep_cnt, d_overflow);
+    return static_cast<int>(hipGetLastError());
+}
+
 } // namespace
 
 // ============================================================================
@@ -3345,6 +4136,10 @@ int launch_opus_k2_warm_tau_seeded_strided_wmma(
 {
     if (!d_qn || !d_q_half_sc || !d_q_bias || !d_w_copy || !d_idx_k_i4 || !d_tau_out || M <= 0) return -1;
     if (!opus_k2_valid_q_bits(q_bits)) return -2;
+    if (static_cast<uint64_t>(key_base) + static_cast<uint64_t>(n_keys) >
+        static_cast<uint64_t>(kMaxBufRsrcKeys)) {
+        return -6;
+    }
     hipError_t e = hipMemsetAsync(d_tau_out, 0xFF, static_cast<size_t>(M) * sizeof(uint32_t), stream);
     if (e != hipSuccess) return static_cast<int>(e);
     uint32_t* d_tau_u32 = reinterpret_cast<uint32_t*>(d_tau_out);
@@ -3431,6 +4226,10 @@ int launch_opus_k2_warm_tau_recent_window(
 {
     if (!d_qn || !d_q_half_sc || !d_q_bias || !d_w_copy || !d_idx_k_i4 || !d_tau_out || M <= 0) return -1;
     if (!opus_k2_valid_q_bits(q_bits)) return -2;
+    if (static_cast<uint64_t>(key_base) + static_cast<uint64_t>(n_keys) >
+        static_cast<uint64_t>(kMaxBufRsrcKeys)) {
+        return -6;
+    }
     const int eff_win = (window_k > 0) ? window_k : topk;
     if (eff_win > topk && topk > 0) {
         return launch_opus_k2_warm_tau_seeded_union(
@@ -3557,6 +4356,10 @@ int launch_opus_k2_overflow_row_fallback(
         return -1;
     }
     if (!opus_k2_valid_q_bits(q_bits)) return -2;
+    if (static_cast<uint64_t>(key_base) + static_cast<uint64_t>(n_keys) >
+        static_cast<uint64_t>(kMaxBufRsrcKeys)) {
+        return -6;
+    }
     if (q_bits == 8) {
         return causal
             ? launch_overflow_fallback_impl<8, true>(
@@ -3591,6 +4394,10 @@ int launch_opus_k2_int4_wmma_dsa_scan(
         return -3;
     }
     if (!params.emit_dense_scores && params.cand_cap == 0u) return -4;
+    if (static_cast<uint64_t>(params.key_base) + static_cast<uint64_t>(params.n_keys) >
+        static_cast<uint64_t>(kMaxBufRsrcKeys)) {
+        return -6;
+    }
 
     const size_t eff_cand_cap = params.emit_dense_scores ? 0ULL : static_cast<size_t>(params.cand_cap);
     const OpusK2ScratchLayout lay = compute_opus_k2_scratch_layout(
@@ -3749,7 +4556,23 @@ int launch_opus_k2_int4_wmma_dsa_scan(
                     params.d_dense_scores, params.score_stride, stream);
         }
     } else {
-        if (params.causal) {
+        const bool use_twostage =
+            !params.emit_dense_scores &&
+            (d_tau_eff != nullptr) &&
+            (params.n_keys >= kTwoStageMinKeys) &&
+            (params.cand_cap < (1u << 24)) &&
+            opus_k2_twostage_env_enabled();
+        if (use_twostage) {
+            rc = params.causal
+                ? launch_twostage_q12_impl<true>(
+                    d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau_eff, params.d_vis_limit,
+                    params.d_idx_k_i4, params.M, params.past_len, params.key_base, params.n_keys,
+                    eff_margin, d_cands, d_cand_cnt, d_tie_cnt, d_overflow, params.cand_cap, topk_u, stream)
+                : launch_twostage_q12_impl<false>(
+                    d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau_eff, params.d_vis_limit,
+                    params.d_idx_k_i4, params.M, params.past_len, params.key_base, params.n_keys,
+                    eff_margin, d_cands, d_cand_cnt, d_tie_cnt, d_overflow, params.cand_cap, topk_u, stream);
+        } else if (params.causal) {
             rc = params.emit_dense_scores
                 ? launch_scan_impl<12, true, true>(
                     d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau_eff, params.d_vis_limit,

@@ -1734,6 +1734,12 @@ struct MslotFingerprintInputs {
     Hash256 opdiag2_fp{};
     bool    has_decensor = false;
     Hash256 decensor_fp{};
+
+    // Optional M654 tiered lm_head identity (default false/0). Folded into the
+    // fingerprint ONLY when use_lm_head_654 == true so non-M654 .mslot v3
+    // fingerprints remain 100% bit-identical.
+    bool     use_lm_head_654 = false;
+    uint64_t lm_head_654_hash = 0;
 };
 
 inline MslotV3LoraIdentity build_v3_lora_identity(const MslotFingerprintInputs& in) noexcept {
@@ -2005,6 +2011,12 @@ inline Hash256 compute_mslot_fingerprint_versioned(
     }
     if (format_version >= kMslotFormatVersion) {
         detail::write_v3_identity(w, build_v3_lora_identity(in));
+    }
+    if (in.use_lm_head_654) {
+        static constexpr char kM654Tag[] = "m654_v1";
+        w.write_bytes(kM654Tag, sizeof(kM654Tag) - 1);
+        w.write_u8(1u);
+        w.write_u64(in.lm_head_654_hash);
     }
     return blake3_256(w.buf.data(), w.buf.size());
 }

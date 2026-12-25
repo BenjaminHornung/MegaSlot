@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 
@@ -458,8 +459,10 @@ void mxfp8_gemv_m1_kernel(
     float* __restrict__ y_f32,
     int N,
     int K,
-    bool add_to_y)
+    bool add_to_y,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 4 + warp;
@@ -494,8 +497,10 @@ void mxfp8_gemv_m1_splitk_kernel(
     float* __restrict__ y_f32,
     int N,
     int K,
-    bool add_to_y)
+    bool add_to_y,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int row = blockIdx.x;
     if (row >= N) return;
     const int tid = threadIdx.x;
@@ -644,6 +649,197 @@ void mxfp8_gemv_argmax_stage1_kernel(
         }
         block_max_val[blockIdx.x] = bv;
         block_max_idx[blockIdx.x] = bi;
+    }
+}
+
+// ============================================================================
+// Fused multi-output M=1 GEMV over MXFP8 / BF16 projections (MTP draft step)
+// ============================================================================
+
+constexpr int kFp8MultiM1Rows = 4;  // Rows per 32-lane workgroup; all 4 share one x load.
+
+struct Fp8MultiM1Proj {
+    const uint8_t* W;       // MXFP8 payload or raw BF16 bits, row-major [N, K]
+    const uint8_t* ue8m0;   // MXFP8 scales [N, K / 32]; nullptr for BF16
+    const float* x;
+    float* y;
+    int N;
+    int K;
+    int block0;             // First workgroup of this projection
+    uint32_t flags;
+};
+
+enum : uint32_t {
+    kFp8MultiIsFp8  = 1u,
+    kFp8MultiSplitK = 2u,   // Reproduce the summation order of the split-K single kernels
+    kFp8MultiRelu2  = 4u,   // Apply nemochonk_clamped_relu2 before the store
+};
+
+struct Fp8MultiM1Args {
+    Fp8MultiM1Proj p[kFp8LinearMultiM1Max];
+    int count;
+    float clamp_scale;
+};
+
+// 16-byte load tagged as global memory (pointers inside by-value structs lose the kernarg inference).
+template <bool NT>
+__device__ __forceinline__ uint4 ld_global_u4(const void* ptr) {
+    const auto p = as_global_ptr(static_cast<const uint64_t*>(ptr));
+    const uint64_t lo = ld_weight<NT>(p);
+    const uint64_t hi = ld_weight<NT>(p + 1);
+    return make_uint4(static_cast<uint32_t>(lo), static_cast<uint32_t>(lo >> 32),
+                      static_cast<uint32_t>(hi), static_cast<uint32_t>(hi >> 32));
+}
+
+__device__ __forceinline__ float4 ld_global_f4(const float* ptr) {
+    const uint4 u = ld_global_u4<false>(ptr);
+    return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
+}
+
+// Branch-free E4M3FN decode of the byte in bits 31..24. Exact for every non-NaN code, including
+// subnormals (needs FP32 denormals, which is the HIP and CUDA default). NaN codes are handled by
+// mxfp8_word4_nan_bits.
+__device__ __forceinline__ float mxfp8_top_byte_to_f32(uint32_t top) {
+    const uint32_t bits = static_cast<uint32_t>(static_cast<int32_t>(top) >> 4) & 0x87F00000u;
+    return __uint_as_float(bits) * 0x1p120f;
+}
+
+// Nonzero iff any byte of p is a NaN code (0x7F / 0xFF).
+__device__ __forceinline__ uint32_t mxfp8_word4_nan_bits(uint32_t p) {
+    return ((p & 0x7F7F7F7Fu) + 0x01010101u) & 0x80808080u;
+}
+
+// Same operation order as mxfp8_word4_dot_f32.
+__device__ __forceinline__ float mxfp8_word4_dot_bf_f32(uint32_t p, const float4& xv) {
+    float s = fmaf(mxfp8_top_byte_to_f32(p << 24), xv.x, 0.0f);
+    s = fmaf(mxfp8_top_byte_to_f32(p << 16), xv.y, s);
+    s = fmaf(mxfp8_top_byte_to_f32(p << 8), xv.z, s);
+    s = fmaf(mxfp8_top_byte_to_f32(p), xv.w, s);
+    return s;
+}
+
+// Compiler-only barrier (emits no instruction): ties all weight words together so LLVM cannot sink
+// some of the loads below the arithmetic of earlier rows.
+__device__ __forceinline__ void fp8_multi_m1_pin_loads(uint4 (&w)[kFp8MultiM1Rows]) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    static_assert(kFp8MultiM1Rows == 4, "operand list below covers 4 rows");
+    __asm__ __volatile__("" :
+        "+v"(w[0].x), "+v"(w[0].y), "+v"(w[0].z), "+v"(w[0].w),
+        "+v"(w[1].x), "+v"(w[1].y), "+v"(w[1].z), "+v"(w[1].w),
+        "+v"(w[2].x), "+v"(w[2].y), "+v"(w[2].z), "+v"(w[2].w),
+        "+v"(w[3].x), "+v"(w[3].y), "+v"(w[3].z), "+v"(w[3].w));
+#else
+    (void)w;
+#endif
+}
+
+// Computes kFp8MultiM1Rows dot products starting at row0. Rows past N repeat row N - 1 and are not stored.
+// Per-lane accumulation matches the single-projection kernels:
+//   parts = 1: mxfp8_gemv_m1_kernel / bf16_gemv_m1_kernel
+//   parts = 4: the *_splitk kernels; each of their 4 warps becomes one sequential partial sum.
+template <bool NT, bool IS_FP8>
+__device__ __forceinline__ void fp8_multi_m1_dot_rows(
+    const Fp8MultiM1Proj& d, int row0, int parts, float* out)
+{
+    constexpr int R = kFp8MultiM1Rows;
+    constexpr int LOG_E = IS_FP8 ? 4 : 3;
+    const int lane = threadIdx.x & 31;
+    const int n_grp = d.K >> LOG_E;
+    const size_t row_bytes = IS_FP8 ? size_t(d.K) : size_t(d.K) * 2;
+
+    const uint8_t* w_row[R];
+    const uint8_t* s_row[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = min(row0 + r, d.N - 1);
+        w_row[r] = d.W + size_t(row) * row_bytes;
+        if constexpr (IS_FP8) s_row[r] = d.ue8m0 + size_t(row) * size_t(d.K >> 5);
+    }
+
+    for (int q = 0; q < parts; ++q) {
+        float acc[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+
+#pragma unroll 1
+        for (int g = lane + 32 * q; g < n_grp; g += 32 * parts) {
+            const float* xg = d.x + (size_t(g) << LOG_E);
+            const float4 x0 = ld_global_f4(xg);
+            const float4 x1 = ld_global_f4(xg + 4);
+            // Issue all weight loads before any arithmetic so the rows wait on memory together.
+            uint4 wv[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) wv[r] = ld_global_u4<NT>(w_row[r] + (size_t(g) << 4));
+            if constexpr (IS_FP8) {
+                uint8_t sv[R];
+#pragma unroll
+                for (int r = 0; r < R; ++r) sv[r] = ld_weight<NT>(as_global_ptr(s_row[r] + (g >> 1)));
+                const float4 x2 = ld_global_f4(xg + 8);
+                const float4 x3 = ld_global_f4(xg + 12);
+                fp8_multi_m1_pin_loads(wv);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const uint4 w = wv[r];
+                    float s = mxfp8_word4_dot_bf_f32(w.x, x0);
+                    s += mxfp8_word4_dot_bf_f32(w.y, x1);
+                    s += mxfp8_word4_dot_bf_f32(w.z, x2);
+                    s += mxfp8_word4_dot_bf_f32(w.w, x3);
+                    const uint32_t nan_bits = mxfp8_word4_nan_bits(w.x) | mxfp8_word4_nan_bits(w.y) |
+                                              mxfp8_word4_nan_bits(w.z) | mxfp8_word4_nan_bits(w.w);
+                    s = (nan_bits != 0u) ? __uint_as_float(0x7FC00000u) : s;
+                    acc[r] = fmaf(s, nemochonk_ue8m0_to_f32(sv[r]), acc[r]);
+                }
+            } else {
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const uint4 w = wv[r];
+                    float s = bf16_word2_dot_f32(w.x, x0.x, x0.y);
+                    s += bf16_word2_dot_f32(w.y, x0.z, x0.w);
+                    s += bf16_word2_dot_f32(w.z, x1.x, x1.y);
+                    s += bf16_word2_dot_f32(w.w, x1.z, x1.w);
+                    acc[r] += s;
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float part = warp_sum(acc[r]);
+            out[r] = (q == 0) ? part : out[r] + part;
+        }
+    }
+}
+
+// One 32-lane workgroup = one wave = 4 rows of one projection. No LDS and no barrier.
+template <bool NT>
+__global__ __launch_bounds__(32)
+void fp8_linear_multi_m1_kernel(
+    const Fp8MultiM1Args args,
+    const int32_t* __restrict__ d_early_stop)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    const int blk = blockIdx.x;
+    int i = 0;
+    while (i + 1 < args.count && blk >= args.p[i + 1].block0) ++i;
+    const Fp8MultiM1Proj d = args.p[i];
+    const int row0 = (blk - d.block0) * kFp8MultiM1Rows;
+    if (row0 >= d.N) return;
+
+    float out[kFp8MultiM1Rows];
+    const int parts = (d.flags & kFp8MultiSplitK) != 0u ? 4 : 1;
+    if ((d.flags & kFp8MultiIsFp8) != 0u) {
+        fp8_multi_m1_dot_rows<NT, true>(d, row0, parts, out);
+    } else {
+        fp8_multi_m1_dot_rows<NT, false>(d, row0, parts, out);
+    }
+
+    // warp_sum leaves the total in every lane, so lane r stores row r.
+    const int r = threadIdx.x;
+    if (r < kFp8MultiM1Rows && row0 + r < d.N) {
+        float v = out[0];
+#pragma unroll
+        for (int j = 1; j < kFp8MultiM1Rows; ++j) v = (r == j) ? out[j] : v;
+        if ((d.flags & kFp8MultiRelu2) != 0u) v = nemochonk_clamped_relu2(v, args.clamp_scale);
+        as_global_ptr(d.y)[row0 + r] = v;
     }
 }
 
@@ -2514,7 +2710,8 @@ void launch_mxfp8_linear(
     __nv_bfloat16* d_scratch_bf16,
     cublasHandle_t cublas,
     cudaStream_t stream,
-    int nt_override)
+    int nt_override,
+    const int32_t* d_early_stop)
 {
     if (M <= 0 || N <= 0 || K <= 0) return;
     if ((K & 31) != 0) {
@@ -2526,19 +2723,19 @@ void launch_mxfp8_linear(
         if (N <= 256 && K >= 1024) {
             if (use_nt) {
                 mxfp8_gemv_m1_splitk_kernel<true><<<N, 128, 0, stream>>>(
-                    W_fp8, W_ue8m0, x_f32, y_f32, N, K, add_to_y);
+                    W_fp8, W_ue8m0, x_f32, y_f32, N, K, add_to_y, d_early_stop);
             } else {
                 mxfp8_gemv_m1_splitk_kernel<false><<<N, 128, 0, stream>>>(
-                    W_fp8, W_ue8m0, x_f32, y_f32, N, K, add_to_y);
+                    W_fp8, W_ue8m0, x_f32, y_f32, N, K, add_to_y, d_early_stop);
             }
         } else {
             const int blocks = (N + 3) / 4;
             if (use_nt) {
                 mxfp8_gemv_m1_kernel<true><<<blocks, 128, 0, stream>>>(
-                    W_fp8, W_ue8m0, x_f32, y_f32, N, K, add_to_y);
+                    W_fp8, W_ue8m0, x_f32, y_f32, N, K, add_to_y, d_early_stop);
             } else {
                 mxfp8_gemv_m1_kernel<false><<<blocks, 128, 0, stream>>>(
-                    W_fp8, W_ue8m0, x_f32, y_f32, N, K, add_to_y);
+                    W_fp8, W_ue8m0, x_f32, y_f32, N, K, add_to_y, d_early_stop);
             }
         }
         HF_CUDA_CHECK(cudaPeekAtLastError());
@@ -3544,13 +3741,128 @@ void launch_linear(
             static_cast<const uint8_t*>(w.ptr),
             w.ue8m0_scales,
             x_f32, y_f32, M, w.rows, w.cols,
-            add_to_y, d_scratch_bf16, cublas, stream, nt_override);
+            add_to_y, d_scratch_bf16, cublas, stream, nt_override, d_early_stop);
     } else {
         launch_bf16_linear(
             static_cast<const uint16_t*>(w.ptr),
             x_f32, y_f32, M, w.rows, w.cols,
             add_to_y, d_scratch_bf16, cublas, stream, nt_override, d_early_stop);
     }
+}
+
+namespace {
+
+// Shared launcher. Returns false before launching anything if a projection is unsupported.
+bool try_launch_fp8_multi_m1(
+    const MatrixWeight* const* weights,
+    const float* const* x_f32,
+    float* const* y_f32,
+    int count,
+    uint32_t extra_flags,
+    float clamp_scale,
+    cudaStream_t stream,
+    int nt_override,
+    const int32_t* d_early_stop)
+{
+    if (weights == nullptr || x_f32 == nullptr || y_f32 == nullptr ||
+        count < 1 || count > kFp8LinearMultiM1Max) {
+        return false;
+    }
+    Fp8MultiM1Args args{};
+    args.count = count;
+    args.clamp_scale = clamp_scale;
+    int blocks = 0;
+    for (int i = 0; i < count; ++i) {
+        const MatrixWeight* w = weights[i];
+        if (w == nullptr || w->ptr == nullptr || x_f32[i] == nullptr || y_f32[i] == nullptr) return false;
+        if (w->is_exl3 || w->is_q4 || w->rows <= 0 || w->cols <= 0) return false;
+        if (w->is_fp8 ? (w->ue8m0_scales == nullptr || (w->cols & 31) != 0) : ((w->cols & 7) != 0)) return false;
+        if (((reinterpret_cast<uintptr_t>(w->ptr) | reinterpret_cast<uintptr_t>(x_f32[i])) & 15u) != 0u) return false;
+        const bool split = w->cols >= 1024 && w->rows <= (w->is_fp8 ? 256 : 512);
+        args.p[i] = Fp8MultiM1Proj{
+            static_cast<const uint8_t*>(w->ptr), w->is_fp8 ? w->ue8m0_scales : nullptr,
+            x_f32[i], y_f32[i], w->rows, w->cols, blocks,
+            extra_flags | (w->is_fp8 ? kFp8MultiIsFp8 : 0u) | (split ? kFp8MultiSplitK : 0u)};
+        blocks += (w->rows + kFp8MultiM1Rows - 1) / kFp8MultiM1Rows;
+    }
+    // Projections run concurrently, so no output may overlap any input or another output.
+    auto overlaps = [](const float* a, int na, const float* b, int nb) noexcept {
+        const uintptr_t a0 = reinterpret_cast<uintptr_t>(a), b0 = reinterpret_cast<uintptr_t>(b);
+        return a0 < b0 + size_t(nb) * sizeof(float) && b0 < a0 + size_t(na) * sizeof(float);
+    };
+    for (int i = 0; i < count; ++i) {
+        for (int j = 0; j < count; ++j) {
+            if (overlaps(y_f32[i], weights[i]->rows, x_f32[j], weights[j]->cols)) return false;
+            if (j > i && overlaps(y_f32[i], weights[i]->rows, y_f32[j], weights[j]->rows)) return false;
+        }
+    }
+
+    if (nefon_nontemporal_weight_loads(1, nt_override)) {
+        fp8_linear_multi_m1_kernel<true><<<blocks, 32, 0, stream>>>(args, d_early_stop);
+    } else {
+        fp8_linear_multi_m1_kernel<false><<<blocks, 32, 0, stream>>>(args, d_early_stop);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    return true;
+}
+
+} // namespace
+
+bool launch_fp8_linear_multi_m1(
+    const MatrixWeight* const* weights,
+    const float* const* x_f32,
+    float* const* y_f32,
+    int count,
+    cudaStream_t stream,
+    int nt_override,
+    const int32_t* d_early_stop)
+{
+    return try_launch_fp8_multi_m1(weights, x_f32, y_f32, count, 0u, 0.0f, stream, nt_override, d_early_stop);
+}
+
+bool launch_fp8_linear_multi_m1(
+    const MatrixWeight* const* weights,
+    const float* x_f32,
+    float* const* y_f32,
+    int count,
+    cudaStream_t stream,
+    int nt_override,
+    const int32_t* d_early_stop)
+{
+    const float* xs[kFp8LinearMultiM1Max];
+    std::fill(std::begin(xs), std::end(xs), x_f32);
+    return try_launch_fp8_multi_m1(weights, xs, y_f32, count, 0u, 0.0f, stream, nt_override, d_early_stop);
+}
+
+bool launch_fp8_ffn_clamped_relu2_m1(
+    const MatrixWeight& w1,
+    const MatrixWeight& w2,
+    const float* x_f32,
+    float* d_inter_f32,
+    float* y_f32,
+    float clamp_scale,
+    cudaStream_t stream,
+    int nt_override,
+    const int32_t* d_early_stop)
+{
+    // Validate w2 up front so that a false return means nothing was launched.
+    if (w2.is_exl3 || w2.is_q4 || w2.ptr == nullptr || y_f32 == nullptr || w2.rows <= 0 || w2.cols != w1.rows ||
+        (w2.is_fp8 ? (w2.ue8m0_scales == nullptr || (w2.cols & 31) != 0) : ((w2.cols & 7) != 0)) ||
+        ((reinterpret_cast<uintptr_t>(w2.ptr) | reinterpret_cast<uintptr_t>(d_inter_f32)) & 15u) != 0u ||
+        (y_f32 < d_inter_f32 + w2.cols && d_inter_f32 < y_f32 + w2.rows)) {
+        return false;
+    }
+    const MatrixWeight* pw1 = &w1;
+    const MatrixWeight* pw2 = &w2;
+    const float* x_inter = d_inter_f32;
+    if (!try_launch_fp8_multi_m1(&pw1, &x_f32, &d_inter_f32, 1, kFp8MultiRelu2, clamp_scale,
+                                 stream, nt_override, d_early_stop)) {
+        return false;
+    }
+    if (!try_launch_fp8_multi_m1(&pw2, &x_inter, &y_f32, 1, 0u, 0.0f, stream, nt_override, d_early_stop)) {
+        throw std::logic_error("launch_fp8_ffn_clamped_relu2_m1: w2 rejected after w1 launch");
+    }
+    return true;
 }
 
 void launch_mxfp8_gemv_argmax_f32(

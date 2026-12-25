@@ -449,14 +449,17 @@ hipError_t launch_lm_head_tiered_654_batched(
 // removing the dead acc iterations (and their VGPRs) for small M. Signature and
 // bit-exact logits are unchanged; M == 17 keeps the original ISA.
 //
-// Tier-6 Hot-Vocab Draft Head (W19-5): runs ONLY the Tier-6 hot-vocabulary workgroups
-// [0, g6_end_wg) of the same batched kernel (0 B extra VRAM) for fast draft_mtp
-// shortlist logits. Same contract as launch_lm_head_tiered_654_batched (1 <= M <= 17,
-// strides >= 3072 / 147456) except:
+// Tier-6 Hot-Vocab Draft Head (W19-5 / W24-1): runs ONLY the Tier-6 hot-vocabulary
+// workgroups [0, g6_end_wg) (0 B extra VRAM) for fast draft_mtp shortlist logits.
+// Same contract as launch_lm_head_tiered_654_batched (1 <= M <= 17, strides >= 3072 /
+// 147456) except:
 //   - only the Tier-6 logits rows are written; all other vocab entries of
 //     logits[0..M-1] are left UNMODIFIED -> the caller must mask them (e.g. -inf)
 //     before sampling / top-k on the shortlist;
-//   - M == 1 uses the BM = 4 batched kernel (not the 1,152-WG single-row kernel);
+//   - M == 1 uses the single-stage 1dispatch-style Tier-6 kernel (1 x 6 KiB h_in_f16
+//     LDS load + 1 __syncthreads()/WG, vs 384 reloads / 768 barriers in batched<4>);
+//   - optional d_early_stop != nullptr immediately returns when *d_early_stop != 0
+//     (0 B of w6_buf read on skipped chained draft steps);
 //   - g6_end_wg == 0 fails closed with InvalidValue (no hot rows).
 #if defined(cudaError_t) || defined(__CUDACC__)
 cudaError_t launch_lm_head_tiered_654_top6_only(
@@ -464,14 +467,16 @@ cudaError_t launch_lm_head_tiered_654_top6_only(
     int M,
     int h_stride_elems,
     int logits_stride_elems,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
 #else
 hipError_t launch_lm_head_tiered_654_top6_only(
     const LmHeadTiered654Params& params,
     int M,
     int h_stride_elems,
     int logits_stride_elems,
-    hipStream_t stream);
+    hipStream_t stream,
+    const int32_t* d_early_stop = nullptr);
 #endif
 // Core v7 W19-C07 L3-resident 16K Draft-Head (30.7 MiB total in EXL3-5b):
 //   - Computes logits = W_draft[draft_vocab, D] * h_in[M, D] in MALL/L3-cached memory
@@ -479,6 +484,8 @@ hipError_t launch_lm_head_tiered_654_top6_only(
 //     INT8, BF16, and FP16 (matching hf::nemochonk::draft_head_16k::WeightFormat).
 //   - 2-stage Wave32 reduction writes TV=0 global token ID d_local_to_global[local_argmax]
 //     into d_argmax_global_out[m] (and optional softmax max probability into d_prob_out[m]).
+//   - Optional masking suppresses reserved [992..995] and/or up to 2 banned global token IDs
+//     before softmax/argmax (when all candidates are masked, outputs -1 / prob 0.0f).
 //   - Uses bounded static device partial buffers (48 KiB BSS, zero hipMalloc, graph-safe).
 //   - Returns 0 on success, -1 on invalid args / unsupported format / launch failure.
 #if defined(cudaError_t) || defined(__CUDACC__)
@@ -491,7 +498,10 @@ int launch_draft_head_16k_argmax_prob(
     int M, int D, int draft_vocab,
     int32_t* d_argmax_global_out,      // [M] global token ID
     float* d_prob_out,                 // [M] softmax max probability (optional)
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1);
 #else
 int launch_draft_head_16k_argmax_prob(
     const void* d_weights,
@@ -502,7 +512,10 @@ int launch_draft_head_16k_argmax_prob(
     int M, int D, int draft_vocab,
     int32_t* d_argmax_global_out,      // [M] global token ID
     float* d_prob_out,                 // [M] softmax max probability (optional)
-    hipStream_t stream);
+    hipStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1);
 #endif
 bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& params,
                                     StreamHandle stream = nullptr);
@@ -550,12 +563,14 @@ inline int launch_lm_head_tiered_654_top6_only(
     int M,
     int h_stride_elems,
     int logits_stride_elems,
-    StreamHandle stream = nullptr) noexcept {
+    StreamHandle stream = nullptr,
+    const int32_t* d_early_stop = nullptr) noexcept {
     (void)params;
     (void)M;
     (void)h_stride_elems;
     (void)logits_stride_elems;
     (void)stream;
+    (void)d_early_stop;
     return -1;
 }
 #endif
@@ -569,7 +584,10 @@ inline int launch_draft_head_16k_argmax_prob(
     int M, int D, int draft_vocab,
     int32_t* d_argmax_global_out,
     float* d_prob_out,
-    StreamHandle stream = nullptr) noexcept {
+    StreamHandle stream = nullptr,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1) noexcept {
     (void)d_weights;
     (void)format_code;
     (void)d_row_scale;
@@ -581,6 +599,9 @@ inline int launch_draft_head_16k_argmax_prob(
     (void)d_argmax_global_out;
     (void)d_prob_out;
     (void)stream;
+    (void)mask_reserved_992_995;
+    (void)banned_tok;
+    (void)banned_tok2;
     return -1;
 }
 

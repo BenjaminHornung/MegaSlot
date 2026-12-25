@@ -151,6 +151,9 @@ public:
         TopKLogprobRowOut lp_rows[MAX_BATCH_SPEC_M] = {};
         int row_off[MAX_BATCH_SLOTS] = {};
         bool has_topk_lp = false;
+        // False when some slot ran out of MTP KV suffix rows and this round's MTP rows were not written.
+        // Later drafts would read stale rows, so the caller must stop drafting for this cohort.
+        bool mtp_ok = false;
     };
 
     NemoChonkEngine();
@@ -759,6 +762,8 @@ private:
         int32_t  slot_draft_base[MAX_BATCH_SLOTS]; // starting delta index per slot (-1 if dk==0)
         int32_t  slot_accept_counts[MAX_BATCH_SLOTS]; // accepted draft counts [0..K]
         int32_t  row_off[MAX_BATCH_SLOTS];         // starting flat row index per slot
+        int32_t  slot_dk[MAX_BATCH_SLOTS];         // draft count per slot (verify)
+        int32_t  verify_draft_ids[MAX_BATCH_SPEC_M]; // draft checked by each row, -1 on a slot's last row
         int32_t  shared_prefix_pos;                // P - 1 (for StreamIndex prefix scan)
         uint64_t row_seeds[MAX_BATCH_SPEC_M];
         uint8_t  lora_phase[MAX_BATCH_SPEC_M];     // per-row LoRA phase (0=Prompt, 1=Think, 2=Answer)
@@ -775,6 +780,62 @@ private:
         uint64_t last_use = 0;
     };
     static constexpr int BATCH_GRAPH_CACHE_SLOTS = 8;
+    static constexpr int BATCH_MTP_GRAPH_CACHE_SLOTS = 16;
+
+    // Everything a captured batched draft chain bakes in; positions, tokens and want_k live in BatchMtpDraftCtrl.
+    struct BatchMtpDraftGraphKey {
+        int eff_k = 0;
+        int dsa_regime = -1;
+        int prefix_k = 0;
+        int max_suf_append = 0;
+        int head_mode = -1; // 0 full head, 1 M654 full, 2 M654 Tier-6, 3 16K draft head
+        int32_t banned_tok = -1;
+        int32_t banned_tok2 = -1;
+        bool mask_reserved = false;
+        bool spec_always_d0 = false;
+        float spec_min = 0.0f;
+        float spec_chain1 = 0.0f;
+        float spec_chain2 = 0.0f;
+        bool operator==(const BatchMtpDraftGraphKey&) const = default;
+    };
+    struct BatchMtpDraftGraphEntry {
+        cudaGraphExec_t exec = nullptr;
+        BatchMtpDraftGraphKey key{};
+        uint64_t last_use = 0;
+    };
+
+    struct BatchVerifySampleKey {
+        float temperature = 0.0f;
+        float top_p = 0.0f;
+        float min_p = 0.0f;
+        int top_k = 0;
+        bool operator==(const BatchVerifySampleKey&) const = default;
+    };
+    // Per-slot draft counts are read from the packet, so greedy and uniform-sampled graphs depend on M only.
+    // slot_dk_packed is non-zero only when slots sample with different parameters (one launch per slot).
+    struct BatchVerifyGraphKey {
+        int M = 0;
+        int sample_mode = 0; // 0 greedy, 1 one sampler launch per slot, 2 one packed sampler launch
+        uint32_t slot_dk_packed = 0;
+        int dsa_regime = -1;
+        int prefix_k = 0;
+        int max_suf_append = 0;
+        int lora_variant = 0;
+        bool lora_active = false;
+        bool all_mtp_fit = false;
+        bool do_lp = false;
+        bool mask_reserved = false;
+        int eff_lp_k = 0;
+        int32_t banned_tok = -1;
+        int32_t banned_tok2 = -1;
+        BatchVerifySampleKey sample[MAX_BATCH_SLOTS] = {};
+        bool operator==(const BatchVerifyGraphKey&) const = default;
+    };
+    struct BatchVerifyGraphEntry {
+        cudaGraphExec_t exec = nullptr;
+        BatchVerifyGraphKey key{};
+        uint64_t last_use = 0;
+    };
 
     struct EngineStreamIndexState {
         bool   enabled          = true;
@@ -847,8 +908,11 @@ private:
     void commit_gdp_wy_shadow_verify(int old_slot, int M, int accept_count);
     void dispatch_lm_head_m654(const float* x_f32, float* d_logits_out, int M) const;
     // M=1 draft head on the Tier-6 rows only; writes d_mtp_draft_logits_ (all other rows stay -inf).
-    void dispatch_lm_head_m654_draft_top6(const float* x_f32) const;
+    void dispatch_lm_head_m654_draft_top6(const float* x_f32, const int32_t* d_early_stop = nullptr) const;
     void release_m654_slabs() noexcept;
+    // Finds, validates and uploads the tiered lm_head next to (not inside) arena_. Returns false, with nothing
+    // left allocated, if it is missing or unusable. out_hash identifies the head for the .mslot fingerprint.
+    bool try_load_m654_head(const std::string& model_dir, uint64_t& out_hash);
     void release_draft_head_16k() noexcept;
     bool apply_k1s_int8_stage2_if_active(
         int slot,
@@ -1414,8 +1478,10 @@ private:
     float* h_batch_draft_probs_ = nullptr;        // [MAX_BATCH_SLOTS] pinned
     int32_t* d_batch_row_gather_ids_ = nullptr;   // [MAX_BATCH_SLOTS]
     int32_t* h_batch_row_gather_ids_ = nullptr;   // [MAX_BATCH_SLOTS] pinned
-    int32_t* d_batch_sample_draft_ids_ = nullptr; // [MAX_BATCH_SPEC_M]
-    int32_t* h_batch_sample_draft_ids_ = nullptr; // [MAX_BATCH_SPEC_M] pinned
+    BatchMtpDraftCtrl* d_batch_mtp_ctrl_ = nullptr; // graph-captured draft chain state
+    BatchMtpDraftCtrl* h_batch_mtp_ctrl_ = nullptr; // pinned
+    float* d_batch_ban_saved_ = nullptr;          // [MAX_BATCH_SPEC_M][2] banned logits kept for logprobs
+    float* d_batch_lp_raw_logits_ = nullptr;      // lazily allocated unbiased logits for logprobs with user bias
     // Allocated outside arena_ ONLY when max_batch_slots_ * (batch_mtp_max_k_ + 1) > verify_buf_rows_.
     float* d_batch_verify_logits_ = nullptr;
     float* d_batch_verify_hiddens_ = nullptr;
@@ -1890,6 +1956,10 @@ private:
     uint64_t verify_graph_launches_ = 0;
     BatchGraphEntry batch_graph_cache_[MAX_BATCH_SLOTS + 1][BATCH_GRAPH_CACHE_SLOTS] = {};
     uint64_t batch_graph_clock_ = 0;
+    bool use_batch_mtp_graphs_ = true;            // NEFON_BATCH_MTP_GRAPHS
+    BatchMtpDraftGraphEntry batch_mtp_draft_graph_cache_[MAX_BATCH_SLOTS + 1][BATCH_MTP_GRAPH_CACHE_SLOTS] = {};
+    BatchVerifyGraphEntry batch_verify_graph_cache_[MAX_BATCH_SLOTS + 1][BATCH_MTP_GRAPH_CACHE_SLOTS] = {};
+    uint64_t batch_mtp_graph_clock_ = 0;
     EngineStreamIndexState stream_idx_state_{};
     EngineBlock3State block3_state_{};
     PrefillChunkGraphEntry prefill_chunk_graph_cache_[PREFILL_CHUNK_GRAPH_CACHE_SLOTS] = {};

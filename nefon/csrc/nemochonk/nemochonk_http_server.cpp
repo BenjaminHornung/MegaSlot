@@ -896,6 +896,17 @@ int engine_batch_mtp_max_k(const Eng& eng) noexcept {
     }
 }
 
+// Only the packed Batch-MTP verify round returns per-row top-k logprobs; forward_batch_decode does not.
+template <typename Eng>
+bool engine_supports_batch_logprobs(const Eng& eng) noexcept {
+    if constexpr (engine_supports_batch_mtp<Eng>()) {
+        return engine_batch_mtp_max_k(eng) > 0 && engine_gpu_topk_lp_enabled(eng);
+    } else {
+        (void)eng;
+        return false;
+    }
+}
+
 template <typename Eng>
 NemoChonkEngine::BatchMtpDraftResult engine_draft_mtp_batch(
     Eng& eng,
@@ -1131,6 +1142,11 @@ struct ThinkBudget {
     }
 
     bool due() const { return enabled && in_think && limit > 0 && used >= limit; }
+
+    // Think tokens left before due() fires; INT_MAX while no budget applies.
+    int remaining() const {
+        return (enabled && in_think && limit > 0) ? std::max(0, limit - used) : std::numeric_limits<int>::max();
+    }
 
     template <class EvalNextFn, class EmitFn>
     bool force_close_with(NemoChonkEngine& eng,
@@ -2299,7 +2315,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         if (batch_coalesce_request_eligible(
                 params, prompt_ids.size(), cohort_has_tools, !forced_tool_name.empty(),
                 is_stream, static_cast<bool>(on_token),
-                (clm_ != nullptr) && cfg_.clm_residual_enabled)) {
+                (clm_ != nullptr) && cfg_.clm_residual_enabled,
+                engine_supports_batch_logprobs(engine_) && !on_logprob)) {
             BatchCoalesceJob job;
             job.rid = rid;
             job.prompt_ids = &prompt_ids;
@@ -4615,6 +4632,9 @@ void NemoChonkHttpServer::run_cohort_batch(
         bool think_loop_force_close = false;
         bool think_loop_recovered = false;
         bool prompt_echo_warned = false;
+        bool pending_from_spec = false; // pending is the bonus/correction token of a drafted round
+        bool has_pending_lp = false;
+        TokenLogprobEntry pending_lp;   // logprobs of `pending` when the request asked for them
     };
 
     std::vector<BatchRow> rows;
@@ -4869,6 +4889,9 @@ void NemoChonkHttpServer::run_cohort_batch(
             const int64_t think_close = tok_.think_close_id();
             const bool mask_reserved = engine_.mask_reserved_992_995();
             const int32_t eos_id = static_cast<int32_t>(tok_.eos_token_id());
+            const auto decode_piece = [this](int64_t tid) {
+                return tok_.decode_one(tid, /*skip_special_tokens=*/false);
+            };
 
             for (BatchRow& r : rows) {
                 int cap_new = std::min(r.p->max_tokens, ctx_cap - P - 1);
@@ -4887,6 +4910,11 @@ void NemoChonkHttpServer::run_cohort_batch(
                 r.rng = *r.job->rng_state;
                 r.pending = sample_logits_host(
                     tail_logits, V, *r.p, r.gen_ids, r.rng, banned_tok, banned_tok2, nullptr, mask_reserved, eos_id);
+                if (r.p->return_logprobs) {
+                    r.pending_lp = compute_token_logprob_host(
+                        tail_logits, V, r.pending, r.p->top_logprobs, decode_piece);
+                    r.has_pending_lp = true;
+                }
                 if (banned_tok >= 0) {
                     r.bias_ids.push_back(banned_tok);
                     r.bias_vals.push_back(-1e30f);
@@ -4934,7 +4962,11 @@ void NemoChonkHttpServer::run_cohort_batch(
                 }
             };
 
-            auto consume_emitted_token = [&](BatchRow& r, int idx, int64_t tok, int suf_delta) -> bool {
+            // allow_force=false for tokens inside a verified burst: the engine has already committed the tokens
+            // after them, so a forced close may only start once the burst's last token has been emitted.
+            // Its trigger (budget, loop flag, control bit) persists until then.
+            auto consume_emitted_token = [&](BatchRow& r, int idx, int64_t tok, int suf_delta,
+                                             bool allow_force) -> bool {
                 if (tok_.is_stop_token(tok)) {
                     finalize_row(r, "stop", false, false, false);
                     return false;
@@ -4942,6 +4974,10 @@ void NemoChonkHttpServer::run_cohort_batch(
 
                 r.gen_ids.push_back(tok);
                 ++r.emitted;
+                if (r.has_pending_lp) {
+                    if (r.pending_lp.token_id == tok) r.res.logprobs.push_back(std::move(r.pending_lp));
+                    r.has_pending_lp = false;
+                }
                 const bool was_in_think_before_obs = r.tb.in_think;
                 r.tb.observe(tok);
                 if (loop_guard_enabled && !was_in_think_before_obs && r.tb.in_think) {
@@ -5043,7 +5079,7 @@ void NemoChonkHttpServer::run_cohort_batch(
                     return false;
                 }
 
-                if (r.force_toks.empty()) {
+                if (allow_force && r.force_toks.empty()) {
                     if (r.think_loop_force_close && r.tb.in_think) {
                         r.think_loop_force_close = false;
                         r.tb.ensure_early_close_tokens(tok_);
@@ -5093,6 +5129,8 @@ void NemoChonkHttpServer::run_cohort_batch(
             const int bmtp_k = engine_supports_batch_mtp<std::decay_t<decltype(engine_)>>()
                 ? engine_batch_mtp_max_k(engine_)
                 : 0;
+            const bool batch_lp_ok = engine_supports_batch_logprobs(engine_);
+            bool bmtp_live = (bmtp_k > 0); // cleared once a round could not write its MTP KV rows
 
             while (!active.empty()) {
                 for (int idx : active) {
@@ -5110,7 +5148,11 @@ void NemoChonkHttpServer::run_cohort_batch(
                         finalize_row(r, "stop", true, false, false);
                         continue;
                     }
-                    (void)consume_emitted_token(r, idx, r.pending, /*suf_delta=*/0);
+                    if (r.pending_from_spec) {
+                        r.pending_from_spec = false;
+                        if (!tok_.is_stop_token(r.pending)) r.res.spec_consumed += 1;
+                    }
+                    (void)consume_emitted_token(r, idx, r.pending, /*suf_delta=*/0, /*allow_force=*/true);
                 }
 
                 size_t keep = 0;
@@ -5125,7 +5167,9 @@ void NemoChonkHttpServer::run_cohort_batch(
 
                 const int active_B = static_cast<int>(active.size());
                 bool all_greedy = true;
-                bool all_bmtp_eligible = (bmtp_k > 0 && active_B >= 2);
+                bool all_bmtp_eligible = (bmtp_live && active_B >= 2);
+                bool sampler_plain = true;
+                int lp_top_k = 0; // > 0 when some active row wants logprobs
                 for (int k = 0; k < active_B; ++k) {
                     BatchRow& r = rows[static_cast<size_t>(active[static_cast<size_t>(k)])];
                     slot_ids[static_cast<size_t>(k)] = static_cast<int32_t>(r.slot);
@@ -5133,20 +5177,19 @@ void NemoChonkHttpServer::run_cohort_batch(
                     step_suf_lens[static_cast<size_t>(k)] = static_cast<int32_t>(r.suffix_len);
                     step_mtp_suf_lens[static_cast<size_t>(k)] = static_cast<int32_t>(r.mtp_suffix_len);
                     if (!r.greedy) all_greedy = false;
-                    if (all_bmtp_eligible) {
-                        const bool has_pen =
-                            (std::fabs(r.p->repetition_penalty - 1.0f) > 1e-5f) ||
-                            (std::fabs(r.p->presence_penalty) > 1e-5f) ||
-                            (std::fabs(r.p->frequency_penalty) > 1e-5f);
-                        if (has_pen || !r.p->logit_bias.empty() || r.p->return_logprobs) {
-                            all_bmtp_eligible = false;
-                        }
-                    }
+                    const bool has_pen =
+                        (std::fabs(r.p->repetition_penalty - 1.0f) > 1e-5f) ||
+                        (std::fabs(r.p->presence_penalty) > 1e-5f) ||
+                        (std::fabs(r.p->frequency_penalty) > 1e-5f);
+                    if (has_pen || !r.p->logit_bias.empty()) sampler_plain = false;
+                    if (r.p->return_logprobs) lp_top_k = std::max({lp_top_k, 1, r.p->top_logprobs});
                     int wk = bmtp_k;
                     if (!r.force_toks.empty()) {
                         wk = 0;
                     } else {
                         wk = std::min(wk, std::max(0, r.max_new - r.emitted - 1));
+                        // End the burst on the token that exhausts the think budget, not past it.
+                        if (r.tb.in_think) wk = std::min(wk, std::max(0, r.tb.remaining() - 1));
                         if (suffix_cap > 0) {
                             wk = std::min(wk, std::max(0, suffix_cap - r.suffix_len - 2));
                         }
@@ -5167,16 +5210,21 @@ void NemoChonkHttpServer::run_cohort_batch(
                     row_sp[static_cast<size_t>(k)] = sp;
                 }
 
-                if (all_bmtp_eligible) {
-                    const NemoChonkEngine::BatchMtpDraftResult draft_res = engine_draft_mtp_batch(
-                        engine_,
-                        slot_ids.data(),
-                        step_toks.data(),
-                        step_mtp_suf_lens.data(),
-                        P,
-                        active_B,
-                        bmtp_k,
-                        slot_max_k.data());
+                all_bmtp_eligible = all_bmtp_eligible && sampler_plain;
+                const bool want_lp = (lp_top_k > 0) && batch_lp_ok && sampler_plain;
+                if (all_bmtp_eligible || want_lp) {
+                    // Without drafts this is a plain batched decode step that also returns logprobs.
+                    const NemoChonkEngine::BatchMtpDraftResult draft_res = all_bmtp_eligible
+                        ? engine_draft_mtp_batch(
+                              engine_,
+                              slot_ids.data(),
+                              step_toks.data(),
+                              step_mtp_suf_lens.data(),
+                              P,
+                              active_B,
+                              bmtp_k,
+                              slot_max_k.data())
+                        : NemoChonkEngine::BatchMtpDraftResult{};
                     const NemoChonkEngine::BatchMtpVerifyResult v_res = engine_forward_batch_verify(
                         engine_,
                         slot_ids.data(),
@@ -5188,19 +5236,29 @@ void NemoChonkHttpServer::run_cohort_batch(
                         P,
                         active_B,
                         all_greedy ? nullptr : row_sp.data(),
-                        /*want_topk_logprobs=*/false,
-                        /*top_logprobs_k=*/0);
+                        want_lp,
+                        lp_top_k);
+                    if (!v_res.mtp_ok) bmtp_live = false;
                     for (int k = 0; k < active_B; ++k) {
                         const int idx = active[static_cast<size_t>(k)];
                         BatchRow& r = rows[static_cast<size_t>(idx)];
                         const int n_em = std::max(1, v_res.n_emitted[k]);
-                        const int n_acc = std::clamp(v_res.n_accepted[k], 0, n_em - 1);
-                        r.res.spec_steps += 1;
-                        r.res.spec_verified += static_cast<uint64_t>(std::max(0, draft_res.draft_k[k]));
-                        r.res.spec_accepted += static_cast<uint64_t>(n_acc);
+                        const bool drafted = all_bmtp_eligible && slot_max_k[static_cast<size_t>(k)] > 0;
+                        if (drafted) {
+                            r.res.spec_steps += 1;
+                            r.res.spec_verified += static_cast<uint64_t>(std::max(0, draft_res.draft_k[k]));
+                        }
                         r.suffix_len += n_em;
-                        r.mtp_suffix_len += n_em;
+                        if (v_res.mtp_ok) r.mtp_suffix_len += n_em;
                         r.steps += 1;
+                        const auto stage_logprob = [&](int j) {
+                            r.has_pending_lp = false;
+                            if (!r.p->return_logprobs || !v_res.has_topk_lp) return;
+                            r.pending_lp = topk_logprob_row_to_entry(
+                                v_res.lp_rows[v_res.row_off[k] + j], V, v_res.emitted[k][j],
+                                r.p->top_logprobs, decode_piece);
+                            r.has_pending_lp = true;
+                        };
                         if (!r.force_toks.empty()) {
                             if (r.force_pos < r.force_toks.size()) {
                                 r.pending = r.force_toks[r.force_pos++];
@@ -5209,27 +5267,26 @@ void NemoChonkHttpServer::run_cohort_batch(
                                 r.force_pos = 0;
                                 engine_set_batch_slot_phase(engine_, r.slot, 2u);
                                 r.pending = v_res.emitted[k][n_em - 1];
+                                stage_logprob(n_em - 1);
                             }
                             continue;
                         }
-                        bool stopped_or_forced = false;
-                        uint64_t consumed_now = 0;
-                        for (int j = 0; j < n_em - 1; ++j) {
-                            const int suf_rem = -(n_em - 1 - j);
-                            if (!consume_emitted_token(r, idx, v_res.emitted[k][j], suf_rem)) {
-                                stopped_or_forced = true;
-                                break;
+                        // Tokens 0..n_em-2 are accepted drafts; the last one becomes the next pending token.
+                        bool finished = false;
+                        for (int j = 0; j < n_em - 1 && !finished; ++j) {
+                            const int64_t tok = v_res.emitted[k][j];
+                            if (!tok_.is_stop_token(tok)) {
+                                r.res.spec_accepted += 1;
+                                r.res.spec_consumed += 1;
                             }
-                            ++consumed_now;
-                            if (!r.force_toks.empty()) {
-                                r.pending = r.force_toks[r.force_pos++];
-                                stopped_or_forced = true;
-                                break;
-                            }
+                            stage_logprob(j);
+                            finished = !consume_emitted_token(
+                                r, idx, tok, /*suf_delta=*/-(n_em - 1 - j), /*allow_force=*/false);
                         }
-                        r.res.spec_consumed += consumed_now + (stopped_or_forced ? 0ULL : 1ULL);
-                        if (!stopped_or_forced) {
+                        if (!finished) {
                             r.pending = v_res.emitted[k][n_em - 1];
+                            r.pending_from_spec = drafted;
+                            stage_logprob(n_em - 1);
                         }
                     }
                 } else {

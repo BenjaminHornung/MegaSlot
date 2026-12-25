@@ -748,6 +748,98 @@ lm_head_tiered_654_1dispatch_kernel(
 }
 
 // ============================================================================
+// Kernel 3A: lm_head_tiered_654_top6_m1_kernel (M = 1 Tier-6 Draft Head)
+//   Grid:  (g6_end_wg, 1, 1) -> Tier-6 hot-vocab WGs only (230 WGs on Core v7)
+//   Block: (128, 1, 1)       -> 4 Wave32s/WG, 32 rows/wave
+//
+//   Fixes batched<4>'s 384x h_in_f16 reload + 768 __syncthreads()/WG storm:
+//     - Optional workgroup-uniform d_early_stop returns immediately before
+//       touching LDS or streaming any bytes of w6_buf.
+//     - Stages h_in_f16 (6 KiB) ONCE into h_lds with ONE __syncthreads()/WG.
+//     - Bit-exact mirror of lm_head_tiered_654_1dispatch_kernel's Tier-6 path.
+// ============================================================================
+__global__ void __launch_bounds__(128)
+lm_head_tiered_654_top6_m1_kernel(
+    const uint16_t* __restrict__ h_in_f16,     // [3072] hidden state (FP16 bits)
+    const uint32_t* __restrict__ w6_buf,       // Tier-6 slab: [g6_end_wg * 128, 12 * 48] u32
+    const float* __restrict__ row_sc,          // [147456] per-vocab-row scale (sorted order)
+    const uint32_t* __restrict__ inv_perm,     // [147456] sorted_row -> original_vocab_id
+    float* __restrict__ logits,                // [147456] output logits (Tier-6 rows only)
+    const int32_t* __restrict__ d_early_stop)  // optional early-stop flag (skip if != 0)
+{
+    if (d_early_stop != nullptr && *d_early_stop != 0) {
+        return;
+    }
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wg_id = blockIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ uint16_t h_lds[kLmHeadHiddenDim];
+    __shared__ uint32_t ring_lds[kLmHeadWavesPerWg * (kTier6WordsPerRing + 1u)];
+
+    for (uint32_t i = tid; i < kLmHeadHiddenDim; i += kLmHeadRowsPerWg) {
+        h_lds[i] = h_in_f16[i];
+    }
+    __syncthreads();
+
+    uint32_t* my_ring = ring_lds + wave * (kTier6WordsPerRing + 1u);
+    const uint32_t row_base = wg_id * kLmHeadRowsPerWg + wave * kLmHeadRowsPerWave;
+
+    for (uint32_t j = 0u; j < kLmHeadRowsPerWave; ++j) {
+        const uint32_t srow = row_base + j;
+        float acc = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (uint32_t r = 0u; r < kLmHeadRingsPerRow; ++r) {
+            const uint32_t* rp = w6_buf + (static_cast<size_t>(srow) * kLmHeadRingsPerRow + r) *
+                                              kTier6WordsPerRing;
+            const uint32_t w0 = nt_load_u32(rp + lane);
+            my_ring[lane] = w0;
+            if (lane < 16u) {
+                my_ring[32u + lane] = nt_load_u32(rp + 32u + lane);
+            }
+            if (lane == 0u) {
+                my_ring[48u] = w0;
+            }
+            __builtin_amdgcn_wave_barrier();
+
+            const uint32_t bit0 = lane * 48u;
+            const uint32_t idx0 = bit0 >> 5;
+            const uint32_t sh = bit0 & 31u;
+            const uint32_t u0 = my_ring[idx0];
+            const uint32_t u1 = my_ring[idx0 + 1u];
+            const uint32_t u2 = my_ring[idx0 + 2u];
+            const uint32_t lo = __builtin_amdgcn_alignbit(u1, u0, sh);
+            const uint32_t hi = __builtin_amdgcn_alignbit(u2, u1, sh);
+            const uint32_t m18 = __builtin_amdgcn_alignbit(hi, lo, 18u);
+            const uint32_t m36 = hi >> 4u;
+
+            uint32_t s[8];
+            s[0] = lo & 0xFFFFu;
+            s[1] = __builtin_amdgcn_ubfe(lo, 6u, 16u);
+            s[2] = __builtin_amdgcn_ubfe(lo, 12u, 16u);
+            s[3] = m18 & 0xFFFFu;
+            s[4] = __builtin_amdgcn_ubfe(m18, 6u, 16u);
+            s[5] = __builtin_amdgcn_ubfe(m18, 12u, 16u);
+            s[6] = m36 & 0xFFFFu;
+            s[7] = __builtin_amdgcn_ubfe(hi, 10u, 16u);
+
+            const uint16_t* hr = h_lds + r * kLmHeadWeightsPerRing + lane * 8u;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                acc = __fmaf_rn(decode_mul1_f32(s[k]), f16_bits_to_f32_dev(hr[k]), acc);
+            }
+        }
+        acc = wave32_sum_reduce(acc);
+        if (lane == 0u) {
+            const uint32_t orig_id = nt_load_u32(inv_perm + srow);
+            logits[orig_id] = acc * nt_load_f32(row_sc + srow);
+        }
+    }
+}
+
+// ============================================================================
 // Kernel 3B: lm_head_tiered_654_batched_kernel<BM> (M = 1..17, 1 weight read!)
 //   Grid:  (1152, 1, 1)  -> 1,152 WGs x 128 rows = 147,456 vocab
 //   Block: (128, 1, 1)   -> 4 Wave32s/WG, 32 rows/wave
@@ -805,10 +897,15 @@ lm_head_tiered_654_batched_kernel(
     uint32_t g5_end_wg,
     uint32_t uM,
     uint32_t h_stride_elems,
-    uint32_t logits_stride_elems)
+    uint32_t logits_stride_elems,
+    const int32_t* __restrict__ d_early_stop)
 {
     static_assert(BM > 0 && BM <= static_cast<int>(kLmHeadMaxBatchM),
                   "lm_head_tiered_654_batched_kernel: BM must be in [1, kLmHeadMaxBatchM]");
+
+    if (d_early_stop != nullptr && *d_early_stop != 0) {
+        return;
+    }
 
     const uint32_t tid = threadIdx.x;
     const uint32_t wg_id = blockIdx.x;
@@ -1196,7 +1293,10 @@ draft_head_16k_stage1_kernel(
     uint32_t D,
     uint32_t draft_vocab,
     uint32_t need_prob,
-    uint32_t num_part_wgs)
+    uint32_t num_part_wgs,
+    uint32_t mask_reserved_992_995,
+    int32_t banned_tok,
+    int32_t banned_tok2)
 {
     using WF = draft_head_16k::WeightFormat;
     constexpr bool kIsExl3 = (FMT == WF::Exl3_6b || FMT == WF::Exl3_5b || FMT == WF::Exl3_4b);
@@ -1338,14 +1438,20 @@ draft_head_16k_stage1_kernel(
 
             acc = wave32_sum_reduce(acc);
             if (lane == 0u) {
-                const float val = kHasScale ? (acc * d_row_scale[row]) : acc;
                 const uint32_t gid = d_local_to_global[row];
-                if (dh16_better(val, gid, best_val, best_gid)) {
-                    best_val = val;
-                    best_gid = gid;
-                }
-                if (need_prob != 0u) {
-                    dh16_online_ms_update(val, m_run, s_run);
+                const bool masked =
+                    (mask_reserved_992_995 != 0u && gid >= 992u && gid <= 995u) ||
+                    (banned_tok >= 0 && gid == static_cast<uint32_t>(banned_tok)) ||
+                    (banned_tok2 >= 0 && gid == static_cast<uint32_t>(banned_tok2));
+                if (!masked) {
+                    const float val = kHasScale ? (acc * d_row_scale[row]) : acc;
+                    if (dh16_better(val, gid, best_val, best_gid)) {
+                        best_val = val;
+                        best_gid = gid;
+                    }
+                    if (need_prob != 0u) {
+                        dh16_online_ms_update(val, m_run, s_run);
+                    }
                 }
             }
         }
@@ -1504,7 +1610,8 @@ inline hipError_t launch_lm_head_654_batched_bm(
     uint32_t uM,
     uint32_t h_stride_elems,
     uint32_t logits_stride_elems,
-    hipStream_t stream) noexcept
+    hipStream_t stream,
+    const int32_t* d_early_stop) noexcept
 {
     const dim3 grid(grid_wgs, 1u, 1u);
     const dim3 block(kLmHeadRowsPerWg, 1u, 1u);
@@ -1512,7 +1619,7 @@ inline hipError_t launch_lm_head_654_batched_bm(
         lm_head_tiered_654_batched_kernel<BM>, grid, block, 0, stream,
         p.h_in_f16, p.w6_buf, p.w5_buf, p.w4_buf,
         p.row_sc, p.inv_perm, p.logits, p.g6_end_wg, p.g5_end_wg,
-        uM, h_stride_elems, logits_stride_elems);
+        uM, h_stride_elems, logits_stride_elems, d_early_stop);
     return hipGetLastError();
 }
 
@@ -1526,19 +1633,20 @@ inline hipError_t launch_lm_head_654_batched_dispatch(
     int M,
     int h_stride_elems,
     int logits_stride_elems,
-    hipStream_t stream) noexcept
+    hipStream_t stream,
+    const int32_t* d_early_stop = nullptr) noexcept
 {
     const uint32_t uM = static_cast<uint32_t>(M);
     const uint32_t hs = static_cast<uint32_t>(h_stride_elems);
     const uint32_t ls = static_cast<uint32_t>(logits_stride_elems);
     if (M <= 4) {
-        return launch_lm_head_654_batched_bm<4>(p, grid_wgs, uM, hs, ls, stream);
+        return launch_lm_head_654_batched_bm<4>(p, grid_wgs, uM, hs, ls, stream, d_early_stop);
     }
     if (M <= 8) {
-        return launch_lm_head_654_batched_bm<8>(p, grid_wgs, uM, hs, ls, stream);
+        return launch_lm_head_654_batched_bm<8>(p, grid_wgs, uM, hs, ls, stream, d_early_stop);
     }
     return launch_lm_head_654_batched_bm<static_cast<int>(kLmHeadMaxBatchM)>(
-        p, grid_wgs, uM, hs, ls, stream);
+        p, grid_wgs, uM, hs, ls, stream, d_early_stop);
 }
 
 }  // namespace
@@ -1590,14 +1698,15 @@ hipError_t launch_lm_head_tiered_654_batched(
 }
 
 // Tier-6 Hot-Vocab Draft Head: fast shortlist logits for draft_mtp.
-// Launches ONLY the Tier-6 hot-vocabulary workgroups [0, g6_end_wg) of the identical
-// batched kernel (0 B extra VRAM, 0 extra kernels): every launched WG takes the Tier-6
-// branch, so the hot rows are bit-identical to the full 1,152-WG launch.
+// Launches ONLY the Tier-6 hot-vocabulary workgroups [0, g6_end_wg) (0 B extra VRAM,
+// 0 extra kernels): hot rows are bit-identical to the full 1,152-WG launch.
 // Only the Tier-6 logits rows (scattered through inv_perm) are written; every other vocab
 // entry of logits[0..M-1] is left UNMODIFIED. The caller MUST mask the non-hot entries
 // (e.g. to -inf) before sampling / top-k on the shortlist.
-//   M == 1          -> batched kernel with BM = 4, uM = 1 (the single-row 1dispatch kernel
-//                      always scans all 1,152 WGs, so it is not used here).
+//   M == 1          -> single-stage lm_head_tiered_654_top6_m1_kernel (1 x 6 KiB h_lds
+//                      load + 1 __syncthreads()/WG, vs 384 reloads / 768 barriers in BM=4).
+//   d_early_stop    -> optional device flag; when *d_early_stop != 0, returns immediately
+//                      with 0 B of w6_buf read (skips wasted reads on turbo_v3 draft steps).
 //   g6_end_wg == 0  -> hipErrorInvalidValue (no hot rows; fail closed instead of an
 //                      all-stale shortlist).
 #if defined(cudaError_t) || defined(__CUDACC__)
@@ -1606,14 +1715,16 @@ cudaError_t launch_lm_head_tiered_654_top6_only(
     int M,
     int h_stride_elems,
     int logits_stride_elems,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const int32_t* d_early_stop)
 #else
 hipError_t launch_lm_head_tiered_654_top6_only(
     const LmHeadTiered654Params& p,
     int M,
     int h_stride_elems,
     int logits_stride_elems,
-    hipStream_t stream)
+    hipStream_t stream,
+    const int32_t* d_early_stop)
 #endif
 {
     if (!validate_lm_head_tiered_654_params(p)) {
@@ -1629,8 +1740,16 @@ hipError_t launch_lm_head_tiered_654_top6_only(
         logits_stride_elems < static_cast<int>(kLmHeadVocabSize)) {
         return hipErrorInvalidValue;
     }
+    if (M == 1) {
+        const dim3 grid(p.g6_end_wg, 1u, 1u);
+        const dim3 block(kLmHeadRowsPerWg, 1u, 1u);
+        hipLaunchKernelGGL(
+            lm_head_tiered_654_top6_m1_kernel, grid, block, 0, stream,
+            p.h_in_f16, p.w6_buf, p.row_sc, p.inv_perm, p.logits, d_early_stop);
+        return hipGetLastError();
+    }
     return launch_lm_head_654_batched_dispatch(
-        p, p.g6_end_wg, M, h_stride_elems, logits_stride_elems, stream);
+        p, p.g6_end_wg, M, h_stride_elems, logits_stride_elems, stream, d_early_stop);
 }
 
 namespace {
@@ -1646,6 +1765,9 @@ inline hipError_t launch_dh16_stage1(
     uint32_t draft_vocab,
     uint32_t need_prob,
     uint32_t num_part_wgs,
+    uint32_t mask_reserved_992_995,
+    int32_t banned_tok,
+    int32_t banned_tok2,
     hipStream_t stream) noexcept
 {
     const dim3 grid(num_part_wgs, chunk_m, 1u);
@@ -1653,7 +1775,8 @@ inline hipError_t launch_dh16_stage1(
     hipLaunchKernelGGL(
         draft_head_16k_stage1_kernel<FMT>, grid, block, 0, stream,
         d_weights, d_row_scale, d_local_to_global, d_h_chunk,
-        D, draft_vocab, need_prob, num_part_wgs);
+        D, draft_vocab, need_prob, num_part_wgs,
+        mask_reserved_992_995, banned_tok, banned_tok2);
     return hipGetLastError();
 }
 
@@ -1669,7 +1792,10 @@ int launch_draft_head_16k_argmax_prob(
     int M, int D, int draft_vocab,
     int32_t* d_argmax_global_out,
     float* d_prob_out,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool mask_reserved_992_995,
+    int32_t banned_tok,
+    int32_t banned_tok2)
 #else
 int launch_draft_head_16k_argmax_prob(
     const void* d_weights,
@@ -1680,7 +1806,10 @@ int launch_draft_head_16k_argmax_prob(
     int M, int D, int draft_vocab,
     int32_t* d_argmax_global_out,
     float* d_prob_out,
-    hipStream_t stream)
+    hipStream_t stream,
+    bool mask_reserved_992_995,
+    int32_t banned_tok,
+    int32_t banned_tok2)
 #endif
 {
     using WF = draft_head_16k::WeightFormat;
@@ -1713,6 +1842,7 @@ int launch_draft_head_16k_argmax_prob(
     const uint32_t uD = static_cast<uint32_t>(D);
     const uint32_t uV = static_cast<uint32_t>(draft_vocab);
     const uint32_t need_prob = (d_prob_out != nullptr) ? 1u : 0u;
+    const uint32_t uMaskRes = mask_reserved_992_995 ? 1u : 0u;
     const uint32_t max_useful_wgs = (uV + kDh16RowsPerWg - 1u) / kDh16RowsPerWg;
     const uint32_t num_part_wgs =
         (max_useful_wgs < kDh16MaxPartWgs) ? max_useful_wgs : kDh16MaxPartWgs;
@@ -1731,42 +1861,50 @@ int launch_draft_head_16k_argmax_prob(
             case WF::Bf16:
                 err = launch_dh16_stage1<WF::Bf16>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
-                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                    chunk_m, uD, uV, need_prob, num_part_wgs,
+                    uMaskRes, banned_tok, banned_tok2, stream);
                 break;
             case WF::Fp16:
                 err = launch_dh16_stage1<WF::Fp16>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
-                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                    chunk_m, uD, uV, need_prob, num_part_wgs,
+                    uMaskRes, banned_tok, banned_tok2, stream);
                 break;
             case WF::Int8:
                 err = launch_dh16_stage1<WF::Int8>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
-                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                    chunk_m, uD, uV, need_prob, num_part_wgs,
+                    uMaskRes, banned_tok, banned_tok2, stream);
                 break;
             case WF::Fp8E4M3:
                 err = launch_dh16_stage1<WF::Fp8E4M3>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
-                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                    chunk_m, uD, uV, need_prob, num_part_wgs,
+                    uMaskRes, banned_tok, banned_tok2, stream);
                 break;
             case WF::Fp8E5M2:
                 err = launch_dh16_stage1<WF::Fp8E5M2>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
-                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                    chunk_m, uD, uV, need_prob, num_part_wgs,
+                    uMaskRes, banned_tok, banned_tok2, stream);
                 break;
             case WF::Exl3_6b:
                 err = launch_dh16_stage1<WF::Exl3_6b>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
-                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                    chunk_m, uD, uV, need_prob, num_part_wgs,
+                    uMaskRes, banned_tok, banned_tok2, stream);
                 break;
             case WF::Exl3_5b:
                 err = launch_dh16_stage1<WF::Exl3_5b>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
-                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                    chunk_m, uD, uV, need_prob, num_part_wgs,
+                    uMaskRes, banned_tok, banned_tok2, stream);
                 break;
             case WF::Exl3_4b:
                 err = launch_dh16_stage1<WF::Exl3_4b>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
-                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                    chunk_m, uD, uV, need_prob, num_part_wgs,
+                    uMaskRes, banned_tok, banned_tok2, stream);
                 break;
         }
         if (err != hipSuccess) {
