@@ -34,6 +34,9 @@
 //   - Zero-copy key reads using 8-byte aligned uint2 loads (72 % 16 == 8!).
 //   - Scratch layout strictly <= 8 MiB (reuses existing d_idx_scores_).
 //   - Default env gate NEFON_DSA_OPUS_K2_SCAN=0 (opt-in, zero default change).
+//   - W28-5 Q-FOLD-EXACT 4->1 fast path is gated by NEFON_DSA_QFOLD_SCAN=0
+//     (opt-in; see opus_k2_qfold_*_env below). 0 => bit-identical legacy Q12
+//     path and 0 B auxiliary scratch.
 //   - Self-contained C++20 header: compiles cleanly under hipcc and plain g++
 //     with -Wall -Wextra -Werror.
 // ============================================================================
@@ -227,6 +230,84 @@ inline constexpr uint32_t kTwoStageMinKeys = 8192u;
 // 0-ULP bit-identical to single-stage Q_BITS=12).
 inline bool opus_k2_twostage_env_enabled() noexcept {
     return opus_k2_parse_bool_str(std::getenv("NEFON_DSA_OPUS_K2_TWOSTAGE"), true);
+}
+
+// ============================================================================
+// Wave-28 #5 (W29-B3): Q-FOLD-EXACT 4->1 linear-indexer fast-path gates
+// ============================================================================
+// Default OFF (0). Opt-in via NEFON_DSA_QFOLD_SCAN=1: enables the 2-stage
+// Q-FOLD-EXACT candidate path inside launch_opus_k2_int4_wmma_dsa_scan when
+// q_bits == 12, H == 4, candidate mode (!emit_dense_scores), the strided-sample
+// warm-topk path, and n_keys >= NEFON_DSA_QFOLD_MIN_K. Per-query head alignment
+// rho = ||sum_{w>0} w_h q_h|| / sum_{w>0} w_h ||q_h|| is checked per 16-query
+// Stage-1 block: when EVERY valid row of the block is below
+// NEFON_DSA_QFOLD_MIN_RHO (default 0.65), the block is routed to the exact
+// 4-head Q12 rescue (i.i.d./anti-correlated heads where ReLU head cancellation
+// breaks the linear proxy). NEFON_DSA_QFOLD_MIN_RHO <= 0 disables the gate
+// kernel entirely (0 extra launches, 0 rejected rows). When
+// NEFON_DSA_QFOLD_SCAN=0 (default) the launcher is bit-identical to the legacy
+// Q12 path and allocates 0 B.
+inline constexpr int   kQFoldDefaultTopkB = 4096;
+inline constexpr int   kQFoldMinTopkB     = 2048;
+inline constexpr int   kQFoldMaxTopkB     = 8192;
+inline constexpr int   kQFoldDefaultMinK  = 8192;
+inline constexpr float kQFoldDefaultMinRho = 0.65f;
+
+inline bool opus_k2_qfold_scan_env_enabled() noexcept {
+    return opus_k2_parse_bool_str(std::getenv("NEFON_DSA_QFOLD_SCAN"), false);
+}
+
+inline int opus_k2_qfold_parse_int_env(const char* name, int def, int lo, int hi) noexcept {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') return def;
+    char* end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (end == raw) return def;
+    long c = v;
+    if (c < static_cast<long>(lo)) c = static_cast<long>(lo);
+    if (c > static_cast<long>(hi)) c = static_cast<long>(hi);
+    return static_cast<int>(c);
+}
+
+// Stage-1 folded-linear candidate budget B before exact Stage-2 Q12 rescore.
+// Default 4096, clamped [2048, 8192] (kPositiveOnly fold, ~99.96% recall).
+inline int opus_k2_qfold_topk_b_env() noexcept {
+    return opus_k2_qfold_parse_int_env(
+        "NEFON_DSA_QFOLD_TOPK_B", kQFoldDefaultTopkB, kQFoldMinTopkB, kQFoldMaxTopkB);
+}
+
+// Minimum scanned key count for the Q-fold path (default 8192); below this the
+// launcher keeps the legacy single-stage Q12 scan.
+inline int opus_k2_qfold_min_k_env() noexcept {
+    return opus_k2_qfold_parse_int_env("NEFON_DSA_QFOLD_MIN_K", kQFoldDefaultMinK, 0, 1 << 24);
+}
+
+inline float opus_k2_qfold_parse_float_env(const char* name, float def, float lo, float hi) noexcept {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') return def;
+    char* end = nullptr;
+    const float v = std::strtof(raw, &end);
+    if (end == raw || !(v == v)) return def;
+    float c = v;
+    if (c < lo) c = lo;
+    if (c > hi) c = hi;
+    return c;
+}
+
+// Per-query head-alignment gate for the Q-fold fast path:
+//   rho = ||sum_{w_h>0} w_h q_h||_2 / sum_{w_h>0} w_h ||q_h||_2
+// Default 0.65, clamped [0, 1]. i.i.d. 4-head Gaussian queries measure
+// rho ~ 0.42..0.58 (exact StreamIndex parity RNG max 0.580; ReLU cancellation
+// makes fast-linear recall only ~85-92%, so they MUST fall back to exact
+// 4-head Q12); aligned heads (cos ~0.95) measure rho ~ 0.96. A 16-query
+// Stage-1 block is routed to exact Q12 (tau = +FLT_MAX => 0 candidates =>
+// exact Q12 overflow-block rescue) only when ALL its valid rows are below
+// rho_min; the exact rescue itself is 16-query-block granular, so this avoids
+// per-row rejection amplification on real signed-weight Core v7 queries.
+// A value <= 0 skips the gate kernel entirely.
+inline float opus_k2_qfold_min_rho_env() noexcept {
+    return opus_k2_qfold_parse_float_env(
+        "NEFON_DSA_QFOLD_MIN_RHO", kQFoldDefaultMinRho, 0.0f, 1.0f);
 }
 
 // Balanced round-to-nearest base-16 projection of q12 in [-2047, 2047] to q8 in [-128, 127].

@@ -44,6 +44,24 @@
 namespace hf {
 namespace nemochonk {
 
+namespace gdp_strider { template <std::size_t NumDsaLayers> class GdpGateStrider; }
+namespace online_ttt {
+template <std::size_t Rank, std::size_t RingCapacity, std::size_t HiddenDim, std::size_t MaxTopK, typename HiddenT>
+class OnlineDraftTTTService;
+}
+namespace eg_looper { class EgLooperController; }
+namespace longctx_8m_hub { class LongCtx8MHub; }
+namespace cls_v2 { class ClsV2HippocampusRegister; }
+namespace mflashkv {
+class MFlashClockPageCache;
+class MFlashLookaheadPredictor;
+class MFlashPageIndex;
+class AsyncPrefetchQueue;
+class NvmeFileTier;
+struct PrefetchBatchHandle;
+struct MFlashKvPage4K;
+}
+
 struct NemoChonkCancelled : public std::exception {
     const char* what() const noexcept override { return "cancelled"; }
 };
@@ -1607,6 +1625,7 @@ private:
     float gdp_decay_shift_ = 0.0f;
     int gdp_cder_mode_ = 0;
     bool gdp_wy_shadow_active_ = false;
+    bool gdp_wy_shadow_batch_only_ = false;
     int gdp_wy_max_m_ = 0;
     int gdp_wy_host_committed_idx_ = 0;
     void* d_gdp_wy_layer_scratch_ = nullptr;
@@ -2091,6 +2110,135 @@ private:
     // MUST be invalidated wherever m1_graph_{a,b,c}_ are (it contains all three).
     bool ws_d_decode_block_graph_fuse_ = false;
     std::vector<cudaGraphExec_t> ws_d_m1_graph_abc_;
+
+    // ---- Wave-29 Workstream B: NEFON_DSA_STRIDE_KV (0|2|3) + GDP-Gate-Strider (post-arena_) ----
+    void release_dsa_stride_buffers() noexcept;
+    void reset_dsa_stride_state(int slot = -1) noexcept;
+    bool dsa_stride_eligible_for_step(int M, int past_len, const BatchDecodePacket* d_batch_pkt) const noexcept;
+    int dsa_stride_kv_ = 0;
+    float dsa_stride_cos_tau_ = 0.88f;
+    int dsa_stride_anchor_cap_ = kDsaStrideDefaultAnchorCap;
+    int dsa_stride_max_recent_ = 32;
+    int dsa_stride_num_layers_ = 0;
+    int dsa_stride_num_slots_ = 0;
+    uint8_t* d_stride_w_kv_ = nullptr;
+    uint8_t* d_stride_r_kv_ = nullptr;
+    float* d_stride_q_anchor_ = nullptr;
+    int32_t* d_stride_anchor_pos_ = nullptr;
+    int32_t* d_stride_anchor_count_ = nullptr;
+    int32_t* d_stride_need_refresh_ = nullptr;
+    int32_t* d_stride_recent_count_ = nullptr;
+    float* d_stride_cos_out_ = nullptr;
+    int32_t* h_stride_need_refresh_ = nullptr;
+    float* h_stride_cos_out_ = nullptr;
+    int32_t* h_stride_anchor_pos_pinned_ = nullptr;
+    int32_t* h_stride_anchor_cnt_pinned_ = nullptr;
+    std::vector<int32_t> stride_host_anchor_pos_;
+    std::vector<int32_t> stride_host_recent_len_;
+    std::unique_ptr<gdp_strider::GdpGateStrider<8>> gdp_strider_;
+    uint64_t stride_retrieve_steps_ = 0;
+    uint64_t stride_reuse_steps_ = 0;
+
+    // ---- Wave-29 W29-2/W29-8: CG-ASS dead-lane gating + FPS-Slate cost hook (post-arena_) ----
+    void release_cg_ass_buffers() noexcept;
+    bool cg_ass_enable_ = false;
+    float cg_ass_tau_moe_ = 0.35f;
+    int cg_ass_max_union_ = -1;
+    bool active_cg_ass_verify_ = false;
+    uint8_t* d_cg_ass_slot_active_ = nullptr; // [32 B]: [0..7]=slot flags, [16..31]=row token_active
+    uint8_t* h_cg_ass_slot_active_ = nullptr; // [32 B] pinned
+    float last_batch_draft_prob_[MAX_BATCH_SLOTS] = {};
+    bool last_batch_draft_prob_valid_[MAX_BATCH_SLOTS] = {};
+    uint64_t cg_ass_masked_slots_ = 0;
+    uint64_t cg_ass_active_slots_ = 0;
+    uint64_t cg_ass_verify_rounds_ = 0;
+
+    // ---- Wave-29 Opt-In Hooks: Online Draft-TTT (W28-4), EG-Looper (W29-6), LongCtx8MHub (W29B-4) ----
+    void release_online_ttt() noexcept;
+    void maybe_push_online_ttt_reject(int n_acc, int K, int32_t target_global_id, int64_t draft_global_id);
+    void maybe_step_eg_looper(int block_idx, const float* d_topk_weights_row, int k);
+    void init_longctx_8m_hub_if_enabled();
+    void log_and_reset_longctx_8m_stats() noexcept;
+    void ingest_longctx_8m_tokens(const int64_t* tokens, int n, int base_pos);
+    void maybe_inject_hashneedle_row0(int32_t* sel_ids, int32_t* sel_cnt, int32_t causal_end, int32_t cap) noexcept;
+    bool online_draft_ttt_enabled_ = false;
+    std::unique_ptr<online_ttt::OnlineDraftTTTService<8, 256, 3072, 32, uint16_t>> online_ttt_;
+    std::unordered_map<uint32_t, int32_t> dh16_global_to_local_;
+    std::vector<float> online_ttt_h_host_;
+    uint64_t online_ttt_pushed_ = 0;
+    uint64_t online_ttt_seq_ = 0;
+    bool eg_looper_enabled_ = false;
+    std::unique_ptr<eg_looper::EgLooperController> eg_looper_;
+    std::vector<float> eg_looper_w_host_;
+    int longctx_8m_l3_mode_ = 0; // 0=off, 1=vcache, 2=hashneedle, 3=hybrid
+    std::unique_ptr<longctx_8m_hub::LongCtx8MHub> longctx_8m_hub_;
+    std::vector<int32_t> longctx_8m_tok_i32_;
+    std::vector<int32_t> longctx_8m_hist_i32_;
+    int32_t longctx_8m_recent_toks_[4] = {0, 0, 0, 0};
+    int longctx_8m_recent_count_ = 0;
+    std::vector<int32_t> longctx_8m_vcache_built_blocks_;
+    uint64_t longctx_8m_ingested_ = 0;
+    uint64_t longctx_8m_hn_queries_ = 0;
+    uint64_t longctx_8m_hn_hits_ = 0;
+    uint64_t longctx_8m_hn_injected_ = 0;
+    uint64_t longctx_8m_vc_queries_ = 0;
+    uint64_t longctx_8m_vc_blocks_scanned_ = 0;
+    float vcache_alpha_ = 0.10f;
+
+    // ---- W30B-Wire: CLS-v2 Hippocampus Register + MFlashKV (ALL default OFF, outside arena_) ----
+    void init_cls_v2_hippocampus_if_enabled();
+    void release_cls_v2_hippocampus() noexcept;
+    void log_and_reset_cls_v2_hippocampus_stats() noexcept;
+    void admit_cls_v2_tokens(const int64_t* tokens, int n, int base_pos,
+                             const float* top4_probs_opt = nullptr, float p_actual_opt = 0.0f) noexcept;
+    void maybe_inject_cls_v2_row0(int32_t* sel_ids, int32_t* sel_cnt, int32_t causal_end, int32_t cap) noexcept;
+    bool cls_v2_hippo_enabled_ = false;
+    std::unique_ptr<cls_v2::ClsV2HippocampusRegister> cls_v2_hippo_;
+    std::vector<uint32_t> cls_v2_pinned_scratch_;
+    std::vector<int32_t> cls_v2_hist_i32_;
+    std::vector<int32_t> cls_v2_peak_positions_;
+    int32_t cls_v2_recent_toks_[4] = {0, 0, 0, 0};
+    int cls_v2_recent_count_ = 0;
+    uint64_t cls_v2_bloom_checks_ = 0;
+    uint64_t cls_v2_spills_ = 0;
+    uint64_t cls_v2_injected_ = 0;
+
+    void init_mflashkv_if_enabled();
+    void release_mflashkv() noexcept;
+    void log_and_reset_mflashkv_stats() noexcept;
+    void reset_mflashkv_state() noexcept;
+    void mflashkv_build_layer_pages(int qo, int idx_o, int past_len, int end_pos) noexcept;
+    void mflashkv_maybe_issue_lookahead(int cur_block_idx, int M, int past_len) noexcept;
+    bool mflashkv_try_consume_layer(int qo, int idx_o, int M, int past_len,
+                                    const float* q4_f32, const float* w4_f32,
+                                    int32_t* out_topk_ids, int32_t* out_cnt, int topk_cap) noexcept;
+    bool mflashkv_enabled_ = false;
+    int mflashkv_cache_mib_ = 64;
+    std::string mflashkv_nvme_path_;
+    std::unique_ptr<mflashkv::MFlashClockPageCache> mflashkv_cache_;
+    std::unique_ptr<mflashkv::MFlashLookaheadPredictor> mflashkv_pred_;
+    std::unique_ptr<mflashkv::AsyncPrefetchQueue> mflashkv_ioq_;
+    std::unique_ptr<mflashkv::NvmeFileTier> mflashkv_nvme_;
+    std::vector<mflashkv::MFlashPageIndex> mflashkv_indexes_;
+    std::vector<int32_t> mflashkv_built_pages_;
+    std::vector<float> mflashkv_last_q4_;
+    std::vector<float> mflashkv_last_w4_;
+    std::vector<uint8_t> mflashkv_has_last_q_;
+    std::vector<std::vector<uint32_t>> mflashkv_pref_ids_;
+    std::vector<std::vector<uint32_t>> mflashkv_pref_pins_;
+    std::vector<std::shared_ptr<mflashkv::PrefetchBatchHandle>> mflashkv_pending_;
+    std::vector<std::vector<uint32_t>> mflashkv_fetch_ids_;
+    std::vector<std::vector<mflashkv::MFlashKvPage4K*>> mflashkv_fetch_dsts_;
+    std::vector<std::function<bool(uint32_t, mflashkv::MFlashKvPage4K*)>> mflashkv_read_fns_;
+    std::vector<uint32_t> mflashkv_resel_ids_;
+    std::vector<uint32_t> mflashkv_resel_slots_;
+    size_t mflashkv_pages_per_layer_ = 0;
+    uint64_t mflashkv_steps_ = 0;
+    uint64_t mflashkv_cache_lookups_ = 0;
+    uint64_t mflashkv_cache_hits_ = 0;
+    uint64_t mflashkv_rescued_pages_ = 0;
+    double mflashkv_sum_io_ms_ = 0.0;
+    double mflashkv_sum_exposed_ms_ = 0.0;
 };
 
 // Test entry point forwarding directly to the engine's internal two-stage argmax launcher.

@@ -1117,6 +1117,100 @@ if(BUILD_TESTING)
     target_link_libraries(test_nemochonk_q4_trunk_cpu PRIVATE OpenMP::OpenMP_CXX)
     add_test(NAME nemochonk_q4_trunk_cpu COMMAND test_nemochonk_q4_trunk_cpu)
 
+    # -----------------------------------------------------------------------
+    # Standalone CPU-only LongCtx / L3 / Spec / GDP unit tests (0% GPU)
+    # -----------------------------------------------------------------------
+    add_executable(test_deepconf_unit tests/test_deepconf_unit.cpp)
+    target_include_directories(test_deepconf_unit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_deepconf_unit COMMAND test_deepconf_unit)
+
+    add_executable(test_vcache_wave2_unit tests/test_vcache_wave2_unit.cpp)
+    target_include_directories(test_vcache_wave2_unit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        target_compile_options(test_vcache_wave2_unit PRIVATE -march=native)
+    endif()
+    target_link_libraries(test_vcache_wave2_unit PRIVATE Threads::Threads)
+    add_test(NAME test_vcache_wave2_unit COMMAND test_vcache_wave2_unit)
+
+    add_executable(test_online_draft_ttt_bench tests/test_online_draft_ttt_bench.cpp)
+    target_include_directories(test_online_draft_ttt_bench PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_online_draft_ttt_bench PRIVATE Threads::Threads)
+    add_test(NAME test_online_draft_ttt_bench COMMAND test_online_draft_ttt_bench)
+
+    add_executable(test_hashneedle_copyguard_unit tests/test_hashneedle_copyguard_unit.cpp)
+    target_include_directories(test_hashneedle_copyguard_unit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_hashneedle_copyguard_unit COMMAND test_hashneedle_copyguard_unit)
+
+    add_executable(test_qfold_indexer_cpu tests/test_qfold_indexer_cpu.cpp)
+    target_include_directories(test_qfold_indexer_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_qfold_indexer_cpu COMMAND test_qfold_indexer_cpu)
+
+    add_executable(test_eg_looper_unit tests/test_eg_looper_unit.cpp)
+    target_include_directories(test_eg_looper_unit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_eg_looper_unit COMMAND test_eg_looper_unit)
+
+    add_executable(test_fps_lens_spec_unit tests/test_fps_lens_spec_unit.cpp)
+    target_include_directories(test_fps_lens_spec_unit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_fps_lens_spec_unit COMMAND test_fps_lens_spec_unit)
+
+    add_executable(test_gdp_forktree_unit tests/test_gdp_forktree_unit.cpp)
+    target_include_directories(test_gdp_forktree_unit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        target_compile_options(test_gdp_forktree_unit PRIVATE -march=native)
+    endif()
+    add_test(NAME test_gdp_forktree_unit COMMAND test_gdp_forktree_unit)
+
+    add_executable(test_gdp_gate_strider_unit tests/test_gdp_gate_strider_unit.cpp)
+    target_include_directories(test_gdp_gate_strider_unit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_gdp_gate_strider_unit COMMAND test_gdp_gate_strider_unit)
+
+    add_executable(test_uki_freekv_clock_unit tests/test_uki_freekv_clock_unit.cpp)
+    target_include_directories(test_uki_freekv_clock_unit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_uki_freekv_clock_unit PRIVATE Threads::Threads)
+    add_test(NAME test_uki_freekv_clock_unit COMMAND test_uki_freekv_clock_unit)
+
+    add_executable(test_mall_w1w2_cpu tests/test_mall_w1w2_cpu.cpp)
+    target_include_directories(test_mall_w1w2_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_mall_w1w2_cpu COMMAND test_mall_w1w2_cpu)
+
+    add_executable(test_longctx_8m_hub_unit tests/test_longctx_8m_hub_unit.cpp)
+    target_include_directories(test_longctx_8m_hub_unit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        target_compile_options(test_longctx_8m_hub_unit PRIVATE -march=native)
+    endif()
+    target_link_libraries(test_longctx_8m_hub_unit PRIVATE Threads::Threads)
+    add_test(NAME test_longctx_8m_hub_unit COMMAND test_longctx_8m_hub_unit)
+
+    add_executable(test_cls_v2_and_ttt_unit tests/test_cls_v2_and_ttt_unit.cpp)
+    target_include_directories(test_cls_v2_and_ttt_unit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        target_compile_options(test_cls_v2_and_ttt_unit PRIVATE -march=native)
+    endif()
+    target_link_libraries(test_cls_v2_and_ttt_unit PRIVATE Threads::Threads)
+    add_test(NAME test_cls_v2_and_ttt_unit COMMAND test_cls_v2_and_ttt_unit)
+
+    add_executable(test_mflashkv_unit tests/test_mflashkv_unit.cpp)
+    target_include_directories(test_mflashkv_unit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        target_compile_options(test_mflashkv_unit PRIVATE -march=native)
+    endif()
+    target_link_libraries(test_mflashkv_unit PRIVATE Threads::Threads)
+    add_test(NAME test_mflashkv_unit COMMAND test_mflashkv_unit)
+
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)
     add_test(NAME nemochonk_gpu_parity COMMAND test_nemochonk_gpu_parity)

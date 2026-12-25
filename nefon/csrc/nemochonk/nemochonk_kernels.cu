@@ -11903,6 +11903,608 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
 }
 #endif // NEFON_HAS_DSA_MQA_FA2
 
+// ============================================================================
+// NEFON_DSA_MQA_QGROUP=2|4 (opt-in, default 0 -> existing path untouched)
+// Query-group union sparse MQA for Core-v7 prefill: G adjacent queries share one
+// exact deduplicated union of their Top-K rows; each 240 B EDEN-K4V2 row is
+// loaded and unpacked ONCE per union key, K scores are masked per query with the
+// G-bit membership mask, and per-query duplicate Top-K multiplicities are weighted
+// like baseline (duplicate indices are not collapsed). Each query keeps its own
+// exact online softmax and single end-of-output WHT-256 inverse. Mathematically
+// identical attention over each query's Top-K multiset (FP order follows union).
+// ============================================================================
+#if NEFON_HAS_DSA_MQA_FA2 && defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+constexpr uint32_t kMqaQGKeyBits = 24u;
+constexpr uint32_t kMqaQGKeyMask = (1u << kMqaQGKeyBits) - 1u; // 8M context < 16.7M keys
+constexpr uint32_t kMqaQGEmpty    = 0xFFFFFFFFu;
+
+struct DsaMqaQGroupScratch {
+    int       device_id = -1;
+    uint32_t* base      = nullptr;
+    size_t    words     = 0;
+};
+
+static int dsa_mqa_qgroup_env() noexcept {
+    static const int v = []() -> int {
+        const char* s = hf::env::get("NEFON_DSA_MQA_QGROUP");
+        if (!s || !s[0]) return 0;
+        const int x = std::atoi(s);
+        return (x == 2 || x ==4) ? x : 0;
+    }();
+    return v;
+}
+
+static bool get_dsa_mqa_qgroup_scratch(size_t need_words, cudaStream_t stream, uint32_t** out) noexcept {
+    if (out == nullptr || need_words == 0u) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    static std::mutex mtx;
+    static std::vector<DsaMqaQGroupScratch> per_dev;
+    std::lock_guard<std::mutex> lk(mtx);
+    for (const auto& sc : per_dev) {
+        if (sc.device_id == dev && sc.base != nullptr && sc.words >= need_words) {
+            *out = sc.base;
+            return true;
+        }
+    }
+    if (dsa_stream_is_capturing(stream)) return false;
+    const size_t align = 1024ULL * 1024ULL;
+    size_t bytes = need_words * sizeof(uint32_t);
+    bytes = (bytes + align - 1ULL) & ~(align - 1ULL);
+    void* ptr = nullptr;
+    if (cudaMalloc(&ptr, bytes) != cudaSuccess || ptr == nullptr) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    // Keep earlier buffers (no cudaFree on the hot path -> no implicit host sync / UAF).
+    per_dev.push_back(DsaMqaQGroupScratch{
+        dev, static_cast<uint32_t*>(ptr), bytes / sizeof(uint32_t)});
+    *out = static_cast<uint32_t*>(ptr);
+    return true;
+}
+
+// Per-group exact union builder: packed entries = key(24b) | mask(bit 24+g).
+// Open-addressed LDS-free global table (2x Umax slots) cleared per CTA, then compacted.
+// A parallel 16-bit-per-query count table preserves duplicate Top-K multiplicities
+// (baseline attention counts each occurrence; duplicate indices are NOT collapsed).
+__global__ __launch_bounds__(256)
+void dsa_mqa_qgroup_union_kernel(
+    const int32_t* __restrict__ topk_idx,
+    const int32_t* __restrict__ topk_counts,
+    uint32_t* __restrict__ table_base,
+    uint32_t* __restrict__ hash_cnt_base,
+    uint32_t* __restrict__ out_base,
+    uint32_t* __restrict__ out_cnt_base,
+    uint32_t* __restrict__ count_base,
+    int M, int past_len, int topk_cap, int G,
+    int hash_slots, int hash_shift, int Umax)
+{
+    const int group = static_cast<int>(blockIdx.x);
+    const int q_base = group * G;
+    if (q_base >= M) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int CW = (G + 1) >> 1;
+    const size_t g_off = static_cast<size_t>(group);
+    uint32_t* table = table_base + g_off * static_cast<size_t>(hash_slots);
+    uint32_t* hcnt  = hash_cnt_base + g_off * static_cast<size_t>(hash_slots) * static_cast<size_t>(CW);
+    uint32_t* out   = out_base + g_off * static_cast<size_t>(Umax);
+    uint32_t* ocnt  = out_cnt_base + g_off * static_cast<size_t>(Umax) * static_cast<size_t>(CW);
+
+    for (int i = tid; i < hash_slots; i += 256) table[i] = kMqaQGEmpty;
+    const int hcnt_n = hash_slots * CW;
+    for (int i = tid; i < hcnt_n; i += 256) hcnt[i] = 0u;
+    __syncthreads();
+    const uint32_t slot_mask = static_cast<uint32_t>(hash_slots - 1);
+
+    for (int qi = 0; qi < G; ++qi) {
+        const int m = q_base + qi;
+        if (m >= M) break;
+        const int seq_len = past_len + m + 1;
+        const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
+        int cnt = seq_len;
+        if (use_sparse) {
+            if (topk_counts != nullptr) {
+                const int c = topk_counts[m];
+                cnt = (c < 0) ? 0 : ((c > topk_cap) ? topk_cap : c);
+            } else {
+                cnt = topk_cap;
+            }
+        }
+        const uint32_t bit = 1u << (kMqaQGKeyBits + qi);
+        const uint32_t inc = 1u << (16 * (qi & 1));
+        const int cw_idx = qi >> 1;
+        const int32_t* row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
+        for (int i = tid; i < cnt; i += 256) {
+            const int32_t raw = use_sparse ? row[i] : i;
+            if (raw < 0 || raw >= seq_len) continue;
+            if (static_cast<uint32_t>(raw) > kMqaQGKeyMask) continue;
+            const uint32_t key = static_cast<uint32_t>(raw);
+            const uint32_t entry = key | bit;
+            uint32_t slot = (key * 0x9E3779B1u) >> hash_shift;
+            for (int probe = 0; probe < hash_slots; ++probe) {
+                uint32_t old = table[slot];
+                if (old == kMqaQGEmpty) {
+                    const uint32_t prev = atomicCAS(
+                        reinterpret_cast<unsigned int*>(&table[slot]),
+                        static_cast<unsigned int>(kMqaQGEmpty),
+                        static_cast<unsigned int>(entry));
+                    old = (prev == kMqaQGEmpty) ? entry : prev;
+                }
+                if ((old & kMqaQGKeyMask) == key) {
+                    if ((old & bit) == 0u) {
+                        atomicOr(reinterpret_cast<unsigned int*>(&table[slot]),
+                                 static_cast<unsigned int>(bit));
+                    }
+                    atomicAdd(reinterpret_cast<unsigned int*>(
+                                  &hcnt[static_cast<size_t>(slot) * CW + cw_idx]),
+                              static_cast<unsigned int>(inc));
+                    break;
+                }
+                slot = (slot + 1u) & slot_mask;
+            }
+        }
+    }
+    __syncthreads();
+
+    __shared__ uint32_t s_count;
+    if (tid == 0) s_count = 0u;
+    __syncthreads();
+    for (int i = tid; i < hash_slots; i += 256) {
+        const uint32_t w = table[i];
+        if (w != kMqaQGEmpty) {
+            const uint32_t pos = atomicAdd(&s_count, 1u);
+            if (pos < static_cast<uint32_t>(Umax)) {
+                out[pos] = w;
+                for (int cw = 0; cw < CW; ++cw) {
+                    ocnt[static_cast<size_t>(pos) * CW + cw] =
+                        hcnt[static_cast<size_t>(i) * CW + cw];
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) count_base[group] = s_count;
+}
+
+template <int G>
+__global__ __launch_bounds__(256)
+void dsa_sparse_mqa_k4v2_eden_d256_qgroup_kernel(
+    const float* __restrict__ q_in,
+    const uint8_t* __restrict__ kv_cache_bytes,
+    const uint32_t* __restrict__ union_out,
+    const uint32_t* __restrict__ union_key_counts,
+    const uint32_t* __restrict__ union_counts,
+    float* __restrict__ out_f32,
+    int past_len, int M, int n_heads, int topk_cap, float scale,
+    uint32_t layer_idx,
+    const float* __restrict__ d_head_alpha,
+    int Umax)
+{
+    constexpr int D = 256;
+    constexpr int TK = 128;
+    constexpr size_t ROW_BYTES = 240;
+    constexpr int CW = (G + 1) / 2;
+
+    const int group = static_cast<int>(blockIdx.x);
+    const int q_base = group * G;
+    if (q_base >= M) return;
+    const int nq = min(G, M - q_base);
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+
+    __shared__ alignas(16) half s_q[G][16][D];
+    __shared__ alignas(16) half s_p[G][16][TK];
+    __shared__ alignas(16) union {
+        float s_scores[16][TK];
+        half  s_vt[8][32][16];
+    } u_buf;
+    __shared__ alignas(16) half2 s_k_lut2[256];
+    __shared__ int32_t  s_pos[TK];
+    __shared__ uint16_t s_vs[TK];
+    __shared__ float    s_m[G][16];
+    __shared__ float    s_l[G][16];
+    __shared__ float    s_alpha[G][16];
+    __shared__ float    s_qscale[G][16];
+    __shared__ float    s_mult[G][TK];
+
+    s_k_lut2[tid] = __floats2half2_rn(
+        c_eden_lloyd_max_4b[tid & 0xFu],
+        c_eden_lloyd_max_4b[(tid >> 4) & 0xFu]);
+
+    const uint8_t k_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleKey, lane);
+    #pragma unroll
+    for (int qi = 0; qi < G; ++qi) {
+        const int m = q_base + qi;
+        const bool q_valid = (qi < nq);
+        for (int h_loc = warp; h_loc < 16; h_loc += 8) {
+            if (q_valid) {
+                const int qh = h_loc;
+                if (qh < n_heads) {
+                    const float* qp = q_in + (static_cast<size_t>(m) * static_cast<size_t>(n_heads) +
+                                              static_cast<size_t>(qh)) * D;
+                    const float4 q0 = *reinterpret_cast<const float4*>(qp + (lane << 3));
+                    const float4 q1 = *reinterpret_cast<const float4*>(qp + (lane << 3) + 4);
+                    float qr[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+                    eden_apply_signs_8(qr, k_sign_byte);
+                    wht256_warp_inplace(qr, lane);
+                    float am = fmaxf(
+                        fmaxf(fmaxf(fabsf(qr[0]), fabsf(qr[1])), fmaxf(fabsf(qr[2]), fabsf(qr[3]))),
+                        fmaxf(fmaxf(fabsf(qr[4]), fabsf(qr[5])), fmaxf(fabsf(qr[6]), fabsf(qr[7]))));
+                    am = warp_allreduce_max(am);
+                    const float q_sc = (am > 1e-6f) ? (am * (1.0f / 16.0f)) : 1.0f;
+                    const float inv_q = 1.0f / q_sc;
+                    const half2 h0 = __floats2half2_rn(qr[0] * inv_q, qr[1] * inv_q);
+                    const half2 h1 = __floats2half2_rn(qr[2] * inv_q, qr[3] * inv_q);
+                    const half2 h2 = __floats2half2_rn(qr[4] * inv_q, qr[5] * inv_q);
+                    const half2 h3 = __floats2half2_rn(qr[6] * inv_q, qr[7] * inv_q);
+                    uint4 u4;
+                    u4.x = *reinterpret_cast<const uint32_t*>(&h0);
+                    u4.y = *reinterpret_cast<const uint32_t*>(&h1);
+                    u4.z = *reinterpret_cast<const uint32_t*>(&h2);
+                    u4.w = *reinterpret_cast<const uint32_t*>(&h3);
+                    *reinterpret_cast<uint4*>(&s_q[qi][h_loc][lane << 3]) = u4;
+                    if (lane == 0) {
+                        const float eff_scale = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh]) : scale;
+                        s_qscale[qi][h_loc] = q_sc * eff_scale;
+                        s_m[qi][h_loc] = -FLT_MAX;
+                        s_l[qi][h_loc] = 0.0f;
+                    }
+                } else {
+                    *reinterpret_cast<uint4*>(&s_q[qi][h_loc][lane << 3]) = make_uint4(0u, 0u, 0u, 0u);
+                    if (lane == 0) {
+                        s_qscale[qi][h_loc] = 0.0f;
+                        s_m[qi][h_loc] = -FLT_MAX;
+                        s_l[qi][h_loc] = 0.0f;
+                    }
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&s_q[qi][h_loc][lane << 3]) = make_uint4(0u, 0u, 0u, 0u);
+                if (lane == 0) {
+                    s_qscale[qi][h_loc] = 0.0f;
+                    s_m[qi][h_loc] = -FLT_MAX;
+                    s_l[qi][h_loc] = 0.0f;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int seq_len_max = past_len + q_base + nq;
+    const uint32_t Uraw = union_counts[group];
+    const int U = (Uraw > static_cast<uint32_t>(Umax)) ? Umax : static_cast<int>(Uraw);
+    const uint32_t* gkeys = union_out + static_cast<size_t>(group) * static_cast<size_t>(Umax);
+    const uint32_t* gcounts = union_key_counts + static_cast<size_t>(group) *
+                              static_cast<size_t>(Umax) * static_cast<size_t>(CW);
+
+    const hf::wmma_fv8_t z8 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    hf::wmma_fv8_t o_acc0[G];
+    hf::wmma_fv8_t o_acc1[G];
+    #pragma unroll
+    for (int qi = 0; qi < G; ++qi) {
+        o_acc0[qi] = z8;
+        o_acc1[qi] = z8;
+    }
+
+    auto unpack8_k4_eden_h2 = [&](uint32_t u, half2* out4) {
+        out4[0] = s_k_lut2[ u        & 0xFFu];
+        out4[1] = s_k_lut2[(u >>  8) & 0xFFu];
+        out4[2] = s_k_lut2[(u >> 16) & 0xFFu];
+        out4[3] = s_k_lut2[(u >> 24) & 0xFFu];
+    };
+
+    for (int kb = 0; kb < U; kb += TK) {
+        const int t_loc = (warp << 4) + l16;
+        const int k_idx = kb + t_loc;
+        int32_t p = -1;
+        uint32_t umask = 0u;
+        if (k_idx < U) {
+            const uint32_t w = gkeys[k_idx];
+            const uint32_t key = w & kMqaQGKeyMask;
+            const uint32_t mask = (w >> kMqaQGKeyBits) & ((1u << G) - 1u);
+            if (key < static_cast<uint32_t>(seq_len_max)) {
+                p = static_cast<int32_t>(key);
+                umask = mask;
+            }
+        }
+        const bool k_valid = (p >= 0);
+        const size_t k_off = k_valid ? (static_cast<size_t>(p) * ROW_BYTES) : 0ULL;
+
+        float ks = 0.0f;
+        uint16_t vs_bits = 0u;
+        if (k_valid) {
+            uint16_t ks_bits = 0u;
+            dev_memcpy(&ks_bits, kv_cache_bytes + k_off + 192, sizeof(uint16_t));
+            dev_memcpy(&vs_bits, kv_cache_bytes + k_off + 208, sizeof(uint16_t));
+            ks = nc_fp16_bits_to_f32(ks_bits);
+            if (!isfinite(ks)) ks = 0.0f;
+            if ((vs_bits & 0x7C00u) == 0x7C00u) vs_bits = 0u;
+        }
+        if (hi == 0) {
+            uint32_t cw[2] = {0u, 0u};
+            if (k_valid) {
+                const uint32_t* cp = gcounts + static_cast<size_t>(k_idx) * CW;
+                cw[0] = cp[0];
+                if constexpr (CW > 1) cw[1] = cp[1];
+            }
+            #pragma unroll
+            for (int qi = 0; qi < G; ++qi) {
+                uint32_t mult = 0u;
+                if (k_valid && (((umask >> qi) & 1u) != 0u)) {
+                    mult = (cw[qi >> 1] >> (16 * (qi & 1))) & 0xFFFFu;
+                }
+                s_mult[qi][t_loc] = static_cast<float>(mult);
+            }
+            s_pos[t_loc] = p;
+            s_vs[t_loc]  = vs_bits;
+        }
+
+        // Phase A: one 16-B K4 load / unpack per j serves ALL G queries.
+        hf::wmma_fv8_t s_acc[G];
+        #pragma unroll
+        for (int qi = 0; qi < G; ++qi) s_acc[qi] = z8;
+        #pragma unroll 1
+        for (int j = 0; j < 8; ++j) {
+            uint4 pk16 = make_uint4(0u, 0u, 0u, 0u);
+            if (k_valid) {
+                pk16 = __ldg(reinterpret_cast<const uint4*>(kv_cache_bytes + k_off + (j << 4)));
+            }
+            half2 t8[8];
+            unpack8_k4_eden_h2(pk16.x, t8);
+            unpack8_k4_eden_h2(pk16.y, t8 + 4);
+            const hf::wmma_hv_t kh0 = *reinterpret_cast<const hf::wmma_hv_t*>(t8);
+            unpack8_k4_eden_h2(pk16.z, t8);
+            unpack8_k4_eden_h2(pk16.w, t8 + 4);
+            const hf::wmma_hv_t kh1 = *reinterpret_cast<const hf::wmma_hv_t*>(t8);
+            #pragma unroll
+            for (int qi = 0; qi < G; ++qi) {
+                if (qi < nq) {
+                    const int ks0 = (j * 2) << 4;
+                    const int ks1 = ((j * 2) + 1) << 4;
+                    s_acc[qi] = hf::wmma_f16_f32_16x16x16(
+                        hf::ld_wmma_hv(&s_q[qi][l16][ks0], hi), kh0, s_acc[qi]);
+                    s_acc[qi] = hf::wmma_f16_f32_16x16x16(
+                        hf::ld_wmma_hv(&s_q[qi][l16][ks1], hi), kh1, s_acc[qi]);
+                }
+            }
+        }
+
+        float vs0 = 0.0f, vs1 = 0.0f, vs2 = 0.0f, vs3 = 0.0f;
+
+        // Score write + online softmax, one query at a time, sharing u_buf.
+        #pragma unroll
+        for (int qi = 0; qi < G; ++qi) {
+            if (qi < nq) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int h_loc = hf::wmma_acc_row(i, hi);
+                    const bool keep = k_valid && (((umask >> qi) & 1u) != 0u);
+                    u_buf.s_scores[h_loc][t_loc] =
+                        keep ? (s_acc[qi][i] * ks * s_qscale[qi][h_loc]) : -1e30f;
+                }
+            }
+            __syncthreads();
+            if (qi == 0) {
+                vs0 = nc_fp16_bits_to_f32(s_vs[lane]);
+                vs1 = nc_fp16_bits_to_f32(s_vs[lane + 32]);
+                vs2 = nc_fp16_bits_to_f32(s_vs[lane + 64]);
+                vs3 = nc_fp16_bits_to_f32(s_vs[lane + 96]);
+            }
+            if (qi < nq) {
+                #pragma unroll
+                for (int ri = 0; ri < 2; ++ri) {
+                    const int r = warp * 2 + ri;
+                    const float x0 = u_buf.s_scores[r][lane];
+                    const float x1 = u_buf.s_scores[r][lane + 32];
+                    const float x2 = u_buf.s_scores[r][lane + 64];
+                    const float x3 = u_buf.s_scores[r][lane + 96];
+                    const float m_tile = warp_allreduce_max(fmaxf(fmaxf(x0, x1), fmaxf(x2, x3)));
+                    if (m_tile <= -1e29f) {
+                        s_p[qi][r][lane]      = __float2half_rn(0.0f);
+                        s_p[qi][r][lane + 32] = __float2half_rn(0.0f);
+                        s_p[qi][r][lane + 64] = __float2half_rn(0.0f);
+                        s_p[qi][r][lane + 96] = __float2half_rn(0.0f);
+                        if (lane == 0) s_alpha[qi][r] = 1.0f;
+                    } else {
+                        const float m_prev = s_m[qi][r];
+                        const float l_prev = s_l[qi][r];
+                        const float m_new  = fmaxf(m_prev, m_tile);
+                        const float alpha  = (l_prev > 0.0f) ? __expf(m_prev - m_new) : 0.0f;
+                        const float c0 = s_mult[qi][lane];
+                        const float c1 = s_mult[qi][lane + 32];
+                        const float c2 = s_mult[qi][lane + 64];
+                        const float c3 = s_mult[qi][lane + 96];
+                        const float p0 = (x0 > -1e29f) ? __expf(x0 - m_new) : 0.0f;
+                        const float p1 = (x1 > -1e29f) ? __expf(x1 - m_new) : 0.0f;
+                        const float p2 = (x2 > -1e29f) ? __expf(x2 - m_new) : 0.0f;
+                        const float p3 = (x3 > -1e29f) ? __expf(x3 - m_new) : 0.0f;
+                        const float w0 = p0 * c0;
+                        const float w1 = p1 * c1;
+                        const float w2 = p2 * c2;
+                        const float w3 = p3 * c3;
+                        const float l_tile = warp_allreduce_sum(w0 + w1 + w2 + w3);
+                        // Quantize one occurrence first, then scale by multiplicity (c=2 is
+                        // bit-identical to baseline's two identical FP16 P entries summed in FP32).
+                        const half h0 = __float2half_rn(p0 * vs0);
+                        const half h1 = __float2half_rn(p1 * vs1);
+                        const half h2 = __float2half_rn(p2 * vs2);
+                        const half h3 = __float2half_rn(p3 * vs3);
+                        s_p[qi][r][lane]      = __float2half_rn(__half2float(h0) * c0);
+                        s_p[qi][r][lane + 32] = __float2half_rn(__half2float(h1) * c1);
+                        s_p[qi][r][lane + 64] = __float2half_rn(__half2float(h2) * c2);
+                        s_p[qi][r][lane + 96] = __float2half_rn(__half2float(h3) * c3);
+                        if (lane == 0) {
+                            s_m[qi][r] = m_new;
+                            s_l[qi][r] = l_prev * alpha + l_tile;
+                            s_alpha[qi][r] = alpha;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        // Phase C: rescale each query once / 128 keys, then load V once per sub-tile for ALL G.
+        #pragma unroll
+        for (int qi = 0; qi < G; ++qi) {
+            if (qi < nq) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float al = s_alpha[qi][hf::wmma_acc_row(i, hi)];
+                    o_acc0[qi][i] *= al;
+                    o_acc1[qi][i] *= al;
+                }
+            }
+        }
+        for (int sub = 0; sub < 8; ++sub) {
+            const int t0 = sub * 16;
+            const int32_t vp = (hi == 0) ? s_pos[t0 + l16] : -1;
+            const uint32_t vmask = __ballot_sync(0xFFFFFFFFu, vp >= 0);
+            if (vmask == 0u) continue;
+            if (hi == 0) {
+                if (vp >= 0) {
+                    const uint8_t* v_row = kv_cache_bytes + static_cast<size_t>(vp) * ROW_BYTES;
+                    uint2 v_raw;
+                    dev_memcpy(&v_raw, v_row + 128 + warp * 8, sizeof(uint2));
+                    auto v2_pair = [](uint32_t w, int i) -> uint32_t {
+                        const uint32_t n = (w >> (i * 4)) & 0xFu;
+                        const uint32_t sel = ((n | (n << 14)) & 0x00030003u) * 0x0202u + 0x01000100u;
+                        return __builtin_amdgcn_perm(0x3E0B373Fu, 0xB73FBE0Bu, sel);
+                    };
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const uint32_t px = v2_pair(v_raw.x, i);
+                        const uint32_t py = v2_pair(v_raw.y, i);
+                        auto put = [&](int r, uint32_t bits) {
+                            const uint16_t b16 = static_cast<uint16_t>(bits);
+                            dev_memcpy(&u_buf.s_vt[warp][r][l16], &b16, sizeof(half));
+                        };
+                        put(2 * i,      px);
+                        put(2 * i + 1,  px >> 16);
+                        put(2 * i + 16, py);
+                        put(2 * i + 17, py >> 16);
+                    }
+                } else {
+                    const half hz = __float2half_rn(0.0f);
+                    #pragma unroll
+                    for (int i = 0; i < 32; ++i) u_buf.s_vt[warp][i][l16] = hz;
+                }
+            }
+            __syncwarp();
+            const hf::wmma_hv_t vt0 = hf::ld_wmma_hv(&u_buf.s_vt[warp][l16][0], hi);
+            const hf::wmma_hv_t vt1 = hf::ld_wmma_hv(&u_buf.s_vt[warp][16 + l16][0], hi);
+            #pragma unroll
+            for (int qi = 0; qi < G; ++qi) {
+                if (qi < nq) {
+                    const hf::wmma_hv_t p_hv = hf::ld_wmma_hv(&s_p[qi][l16][t0], hi);
+                    o_acc0[qi] = hf::wmma_f16_f32_16x16x16(p_hv, vt0, o_acc0[qi]);
+                    o_acc1[qi] = hf::wmma_f16_f32_16x16x16(p_hv, vt1, o_acc1[qi]);
+                }
+            }
+            __syncwarp();
+        }
+        if (kb + TK < U) {
+            __syncthreads();
+        }
+    }
+
+    // Epilogue: unrotate once per (query, head) in 2 waves of 8 heads reusing u_buf.
+    __syncthreads();
+    const uint8_t v_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleValue, lane);
+    float* s_out = &u_buf.s_scores[0][0];
+    #pragma unroll
+    for (int qi = 0; qi < G; ++qi) {
+        if (qi < nq) {
+            const int m = q_base + qi;
+            #pragma unroll
+            for (int hw = 0; hw < 2; ++hw) {
+                const int h_base = hw * 8;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int h_loc = hf::wmma_acc_row(i, hi);
+                    if (h_loc >= h_base && h_loc < h_base + 8) {
+                        const int d_base = (h_loc - h_base) * D + warp * 32 + l16;
+                        s_out[d_base]      = o_acc0[qi][i];
+                        s_out[d_base + 16] = o_acc1[qi][i];
+                    }
+                }
+                __syncthreads();
+                const int h_loc = h_base + warp;
+                const int qh = h_loc;
+                if (qh < n_heads) {
+                    const int d0 = lane << 3;
+                    const float4 oa = *reinterpret_cast<const float4*>(s_out + warp * D + d0);
+                    const float4 ob = *reinterpret_cast<const float4*>(s_out + warp * D + d0 + 4);
+                    float ov[8] = {oa.x, oa.y, oa.z, oa.w, ob.x, ob.y, ob.z, ob.w};
+                    wht256_warp_inplace(ov, lane);
+                    eden_apply_signs_8(ov, v_sign_byte);
+                    const float inv = (s_l[qi][h_loc] > 0.0f) ? (1.0f / s_l[qi][h_loc]) : 0.0f;
+                    float* dst = out_f32 + (static_cast<size_t>(m) * static_cast<size_t>(n_heads) +
+                                            static_cast<size_t>(qh)) * D + d0;
+                    *reinterpret_cast<float4*>(dst)     = make_float4(ov[0] * inv, ov[1] * inv, ov[2] * inv, ov[3] * inv);
+                    *reinterpret_cast<float4*>(dst + 4) = make_float4(ov[4] * inv, ov[5] * inv, ov[6] * inv, ov[7] * inv);
+                }
+                if (hw == 0) __syncthreads();
+            }
+        }
+        if (qi + 1 < G) __syncthreads();
+    }
+}
+
+template <int G>
+static bool launch_dsa_mqa_qgroup_k4v2(
+    const float* q_in,
+    const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    float* out_f32,
+    int past_len, int M, int n_heads, int topk_cap, float scale,
+    cudaStream_t stream,
+    const float* d_head_alpha,
+    uint32_t layer_idx)
+{
+    if (topk_cap <= 0 || topk_cap > 65535 || M <= 0) return false;
+    const int groups = (M + G - 1) / G;
+    const int Umax = G * topk_cap;
+    constexpr int CW = (G + 1) / 2;
+    int hash_slots = 1;
+    while (hash_slots < 2 * Umax) hash_slots <<= 1;
+    if (hash_slots <= 0) return false;
+    int log2h = 0;
+    while ((1 << log2h) < hash_slots) ++log2h;
+    const int hash_shift = 32 - log2h;
+    const size_t gsz = static_cast<size_t>(groups);
+    const size_t table_words    = gsz * static_cast<size_t>(hash_slots);
+    const size_t hash_cnt_words = table_words * CW;
+    const size_t out_words      = gsz * static_cast<size_t>(Umax);
+    const size_t out_cnt_words  = out_words * CW;
+    const size_t words = table_words + hash_cnt_words + out_words + out_cnt_words + gsz;
+    if (words > (size_t(64) << 20)) return false; // <= 256 MiB scratch guard
+    uint32_t* base = nullptr;
+    if (!get_dsa_mqa_qgroup_scratch(words, stream, &base)) return false;
+    uint32_t* table_base    = base;
+    uint32_t* hash_cnt_base = table_base + table_words;
+    uint32_t* out_base      = hash_cnt_base + hash_cnt_words;
+    uint32_t* out_cnt_base  = out_base + out_words;
+    uint32_t* count_base    = out_cnt_base + out_cnt_words;
+    dsa_mqa_qgroup_union_kernel<<<groups, 256, 0, stream>>>(
+        d_topk_idx, d_topk_counts, table_base, hash_cnt_base, out_base, out_cnt_base, count_base,
+        M, past_len, topk_cap, G, hash_slots, hash_shift, Umax);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    dsa_sparse_mqa_k4v2_eden_d256_qgroup_kernel<G><<<groups, 256, 0, stream>>>(
+        q_in, kv_cache_bytes, out_base, out_cnt_base, count_base, out_f32,
+        past_len, M, n_heads, topk_cap, scale, layer_idx, d_head_alpha, Umax);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    return true;
+}
+#endif // NEFON_HAS_DSA_MQA_FA2 && HIP && WMMA
+
 // 32-head EDEN-unbiased DSA Sparse MQA K4V2 WMMA FA2 kernel (D=256, TK=128).
 // Shares every random 240 B KV row, idx_row lookup, K4 LUT unpack, and V2 v_perm_b32 unpack
 // across ALL 32 Q-heads in 1 CTA (2x fewer random KV reads at 256K/512K vs 16-head grid=(M,2)).
@@ -16461,6 +17063,31 @@ void launch_dsa_sparse_mqa_k4v2(
         const int want_s = compute_dsa_mqa_splits_bucketed(est_sel, M, D, n_heads);
         DsaFastScratch* fast_sc = (want_s > 1) ? get_dsa_fast_scratch(stream) : nullptr;
         if (eden_unbiased) {
+#if NEFON_HAS_DSA_MQA_FA2 && defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+            const int qgroup = dsa_mqa_qgroup_env();
+            static const bool use_mqa_wmma_qg = []() {
+                const char* s = hf::env::get("NEFON_DSA_MQA_WMMA");
+                return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
+            }();
+            if (use_mqa_wmma_qg && (qgroup == 2 || qgroup == 4) &&
+                M >= 16 && n_heads == 16 && topk_cap > 0 &&
+                d_topk_idx != nullptr && q_in != nullptr &&
+                kv_cache_bytes != nullptr && out_f32 != nullptr &&
+                past_len >= 0 &&
+                static_cast<int64_t>(past_len) + static_cast<int64_t>(M) <=
+                    static_cast<int64_t>(kMqaQGKeyMask) &&
+                ((reinterpret_cast<uintptr_t>(kv_cache_bytes) & 15u) == 0u) &&
+                nefon_gpu_supports_tensor_f16()) {
+                const bool qg_ok = (qgroup == 2)
+                    ? launch_dsa_mqa_qgroup_k4v2<2>(
+                          q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                          past_len, M, n_heads, topk_cap, scale, stream, d_head_alpha, layer_idx)
+                    : launch_dsa_mqa_qgroup_k4v2<4>(
+                          q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                          past_len, M, n_heads, topk_cap, scale, stream, d_head_alpha, layer_idx);
+                if (qg_ok) return;
+            }
+#endif
             if (fast_sc != nullptr && want_s > 1) {
 #if NEFON_HAS_DSA_MQA_FA2 && defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
                 static const bool use_mqa_wmma = []() {

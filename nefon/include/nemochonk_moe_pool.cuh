@@ -287,6 +287,9 @@ public:
     // configured group size. With less, the dispatcher shrinks groups or splits M into sub-batches.
     // Pass the largest E and FF over all MoE layers. Does not cover the fused W1->W2 path.
     static size_t exl3_prefill_1pass_ws_bytes(int M, int K, int E, int L, int FF) noexcept;
+    // W29-10 opt-in MALL-pinned tiled-group cap (NEFON_EXL3_MOE_MALL_CAP=1 -> 4096 pairs / <=32 MiB a1_rot).
+    static bool exl3_moe_mall_cap_enabled() noexcept;
+    static int  exl3_prefill_max_grp_pairs(int ff_dim = 4096) noexcept;
     bool exl3_moe_twobucket() const noexcept { return exl3_moe_twobucket_; }
     void set_exl3_moe_twobucket(bool enabled) noexcept { exl3_moe_twobucket_ = enabled; }
     bool exl3_moe_2b_vara() const noexcept { return exl3_moe_2b_vara_; }

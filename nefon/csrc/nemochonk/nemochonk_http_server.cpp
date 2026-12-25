@@ -1550,6 +1550,33 @@ inline double deepconf_env_tau_value() noexcept {
     return t;
 }
 
+// W29B-6: Adaptive batch-level skip-spec env knobs (opt-in via NEFON_CG_ASS_ENABLE).
+inline bool cg_ass_env_flag_enabled() noexcept {
+    const char* v = hf::env::get("NEFON_CG_ASS_ENABLE");
+    if (!v || v[0] == '\0') return false;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        while (*a && *b) {
+            if (std::tolower(static_cast<unsigned char>(*a)) !=
+                std::tolower(static_cast<unsigned char>(*b))) {
+                return false;
+            }
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes");
+}
+
+inline float cg_ass_batch_skip_tau_value() noexcept {
+    const char* v = hf::env::get("NEFON_CG_ASS_BATCH_SKIP_TAU");
+    if (!v || v[0] == '\0') return 0.45f;
+    char* end = nullptr;
+    const float t = std::strtof(v, &end);
+    if (end == v || !std::isfinite(t)) return 0.45f;
+    return std::clamp(t, 0.0f, 1.0f);
+}
+
 struct DeepConfEntryLps {
     std::array<float, dc::kDeepConfMaxTopK> lps{};
     int k = 0;
@@ -5521,6 +5548,15 @@ void NemoChonkHttpServer::run_cohort_batch(
                 : 0;
             const bool batch_lp_ok = engine_supports_batch_logprobs(engine_);
             bool bmtp_live = (bmtp_k > 0); // cleared once a round could not write its MTP KV rows
+            // W29B-6: opt-in adaptive batch-level skip-spec (CG-ASS sampled B>=2 only).
+            const bool cg_ass_batch_skip_env = cg_ass_env_flag_enabled();
+            const float cg_ass_batch_skip_tau =
+                cg_ass_batch_skip_env ? cg_ass_batch_skip_tau_value() : 0.0f;
+            const bool cg_ass_batch_skip_enabled =
+                cg_ass_batch_skip_env && cg_ass_batch_skip_tau > 0.0f;
+            float batch_acc_ema = 0.65f;
+            int cg_ass_skip_rounds = 0;
+            double cg_ass_skip_round_sum = 0.0;
 
             while (!active.empty()) {
                 for (int idx : active) {
@@ -5632,6 +5668,18 @@ void NemoChonkHttpServer::run_cohort_batch(
                         want_lp,
                         lp_top_k);
                     if (!v_res.mtp_ok) bmtp_live = false;
+                    int cg_ass_round_drafted = 0;
+                    int cg_ass_round_accepted = 0;
+                    if (cg_ass_batch_skip_enabled && !all_greedy && !want_lp &&
+                        all_bmtp_eligible) {
+                        for (int k = 0; k < active_B; ++k) {
+                            if (slot_max_k[static_cast<size_t>(k)] <= 0) continue;
+                            const int dk_r = std::max(0, draft_res.draft_k[k]);
+                            cg_ass_round_drafted += dk_r;
+                            cg_ass_round_accepted +=
+                                std::clamp(static_cast<int>(v_res.n_accepted[k]), 0, dk_r);
+                        }
+                    }
                     for (int k = 0; k < active_B; ++k) {
                         const int idx = active[static_cast<size_t>(k)];
                         BatchRow& r = rows[static_cast<size_t>(idx)];
@@ -5690,6 +5738,36 @@ void NemoChonkHttpServer::run_cohort_batch(
                             r.pending = v_res.emitted[k][n_em - 1];
                             r.pending_from_spec = drafted;
                             stage_logprob(n_em - 1);
+                        }
+                    }
+                    if (cg_ass_batch_skip_enabled && !all_greedy && !want_lp &&
+                        cg_ass_round_drafted > 0) {
+                        const float round_acc = static_cast<float>(cg_ass_round_accepted) /
+                                                static_cast<float>(cg_ass_round_drafted);
+                        ++cg_ass_skip_rounds;
+                        cg_ass_skip_round_sum += static_cast<double>(round_acc);
+                        if (cg_ass_skip_rounds <= 4) {
+                            batch_acc_ema = static_cast<float>(
+                                cg_ass_skip_round_sum / static_cast<double>(cg_ass_skip_rounds));
+                        } else {
+                            batch_acc_ema = 0.75f * batch_acc_ema + 0.25f * round_acc;
+                        }
+                        if (bmtp_live && cg_ass_skip_rounds >= 4 &&
+                            batch_acc_ema < cg_ass_batch_skip_tau) {
+                            // Safety (verified in nemochonk_engine.cu): forward_batch_decode
+                            // never writes MTP KV rows (only forward_batch_verify's
+                            // emit_mtp_kv does), and the per-slot mtp_suffix_len only advances
+                            // on verify rounds. Re-probing draft_mtp_batch after a skipped
+                            // step would read/write stale MTP KV positions, so the skip is a
+                            // one-way transition (same safe mechanism as !v_res.mtp_ok).
+                            bmtp_live = false;
+                            std::fprintf(stderr,
+                                "[nemochonk] cg_ass batch skip-spec: ema=%.3f < tau=%.3f after %d rounds -> switching B=%d sampled batch to pure M=B decode\n",
+                                static_cast<double>(batch_acc_ema),
+                                static_cast<double>(cg_ass_batch_skip_tau),
+                                cg_ass_skip_rounds,
+                                active_B);
+                            std::fflush(stderr);
                         }
                     }
                 } else {

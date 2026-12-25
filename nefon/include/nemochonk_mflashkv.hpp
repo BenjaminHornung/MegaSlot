@@ -1,0 +1,1974 @@
+#pragma once
+
+/*
+ * nemochonk_mflashkv.hpp
+ * ======================
+ * Header-only C++20 (hipcc-host-safe, 0% GPU) implementation of MFlashKV
+ * tailored to Core v7 512E-QAD geometry:
+ *   - 4 GDP-H3 -> 1 DSA (8 DSA layers, L-4 prefetch lead time ~1.2-1.5 ms)
+ *   - 240 B/tok EDEN-K4V2 (4.27x denser than FP8)
+ *
+ * Components:
+ *   1. MFlashKvPage4K (exact 4,096 B, alignas(4096)):
+ *        16 x 240 B EDEN-K4V2 tokens (3,840 B) + 256 B header w/ CRC-32C &
+ *        128 B quantized INT8 block index vector + float scale + float radius.
+ *   2. MFlashPageIndex + MFlashLookaheadPredictor:
+ *        Compact SoA 136 B/page index (68 MiB/layer at 8M tokens), AVX-512-VNNI
+ *        / AVX-512 / AVX2 / Scalar dot scorer, L-4 speculative query blending
+ *        (q_pred = alpha * q_early + (1 - alpha) * q_prev), adaptive budget.
+ *   3. MFlashClockPageCache:
+ *        Shared multi-request GPU-ready CLOCK page cache with 4 KiB-aligned
+ *        slots (O_DIRECT safe), tombstone-free backward-shift open-addressed
+ *        hash map, per-step pin protection, per-(req, layer) intrusive list,
+ *        and zero-I/O In-VRAM Reselect.
+ *   4. Ddr5Tier, NvmeFileTier, and AsyncPrefetchQueue:
+ *        Real mmap+THP DDR5 tier, real 4 KiB-aligned POSIX pread/pwrite SSD
+ *        tier (with optional O_DIRECT + fallback), and lightweight async worker
+ *        pool measuring io_us and exposed_stall_us behind the L-4->L window.
+ */
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#if defined(__linux__) || defined(__unix__)
+#define NC_MFLASH_POSIX 1
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#else
+#define NC_MFLASH_POSIX 0
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#define NC_MFLASH_X86 1
+#else
+#define NC_MFLASH_X86 0
+#endif
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+#define NC_MFLASH_HAS_AVX512 1
+#else
+#define NC_MFLASH_HAS_AVX512 0
+#endif
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#define NC_MFLASH_HAS_AVX512_VNNI 1
+#else
+#define NC_MFLASH_HAS_AVX512_VNNI 0
+#endif
+
+#if defined(__AVX2__)
+#define NC_MFLASH_HAS_AVX2 1
+#else
+#define NC_MFLASH_HAS_AVX2 0
+#endif
+
+namespace hf::nemochonk::mflashkv {
+
+// ============================================================================
+// Geometry Constants
+// ============================================================================
+
+inline constexpr std::size_t kTokensPerPage       = 16u;
+inline constexpr std::size_t kK4V2RowBytes        = 240u;
+inline constexpr std::size_t kPagePayloadBytes    = kTokensPerPage * kK4V2RowBytes; // 3840 B
+inline constexpr std::size_t kPageHeaderBytes     = 256u;
+inline constexpr std::size_t kPageBytes           = 4096u;
+inline constexpr std::size_t kIndexDim            = 128u;
+inline constexpr std::size_t kIndexEntryBytes     = kIndexDim + 2u * sizeof(float); // 136 B
+inline constexpr std::size_t kCoreV7DsaLayers     = 8u;
+inline constexpr std::size_t kDefaultTopPages     = 128u; // 128 * 16 = 2048 tokens
+inline constexpr uint32_t    kInvalidSlot         = std::numeric_limits<uint32_t>::max();
+inline constexpr uint32_t    kInvalidPageId       = std::numeric_limits<uint32_t>::max();
+inline constexpr uint32_t    kPageMagic           = 0x4D464B56u; // "MFKV"
+inline constexpr uint16_t    kPageVersion         = 1u;
+
+inline constexpr uint16_t    kPageFlagNone        = 0u;
+inline constexpr uint16_t    kPageFlagCrcValid    = 1u << 0;
+inline constexpr uint16_t    kPageFlagSinkPin     = 1u << 1;
+inline constexpr uint16_t    kPageFlagDirty       = 1u << 2;
+
+static_assert(kPagePayloadBytes == 3840u, "16 x 240 B EDEN-K4V2 payload must be 3840 B");
+static_assert(kPageHeaderBytes + kPagePayloadBytes == kPageBytes, "Page must total 4096 B");
+static_assert(kIndexEntryBytes == 136u, "Compact page index entry must be 136 B (128+4+4)");
+
+// ============================================================================
+// Fast Constexpr-LUT CRC-32C (Castagnoli)
+// ============================================================================
+
+namespace detail {
+
+inline constexpr std::array<uint32_t, 256> make_crc32c_table() noexcept {
+    std::array<uint32_t, 256> tbl{};
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; ++b) {
+            c = (c & 1u) ? (0x82F63B78u ^ (c >> 1)) : (c >> 1);
+        }
+        tbl[i] = c;
+    }
+    return tbl;
+}
+
+inline constexpr std::array<uint32_t, 256> kCrc32cTable = make_crc32c_table();
+
+inline uint64_t splitmix64(uint64_t x) noexcept {
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x;
+}
+
+inline std::size_t next_pow2(std::size_t n) noexcept {
+    std::size_t p = 1u;
+    while (p < n) p <<= 1;
+    return p;
+}
+
+} // namespace detail
+
+inline uint32_t compute_crc32c(const void* data, std::size_t len, uint32_t seed = 0u) noexcept {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    uint32_t crc = ~seed;
+    for (std::size_t i = 0u; i < len; ++i) {
+        crc = detail::kCrc32cTable[(crc ^ bytes[i]) & 0xFFu] ^ (crc >> 8);
+    }
+    return ~crc;
+}
+
+// ============================================================================
+// 1. Exact 4,096 B Aligned NVMe / DDR5 KV Page
+// ============================================================================
+
+struct MFlashPageHeader {
+    uint32_t magic           = kPageMagic;     // [0..3]
+    uint16_t version         = kPageVersion;   // [4..5]
+    uint16_t layer_id        = 0u;             // [6..7]
+    uint32_t page_id         = 0u;             // [8..11]  base_pos = page_id * 16
+    uint16_t valid_tokens    = 0u;             // [12..13] 1..16
+    uint16_t flags           = kPageFlagNone;  // [14..15]
+    uint32_t crc32           = 0u;             // [16..19] CRC-32C over payload
+    uint32_t reserved0       = 0u;             // [20..23]
+    uint64_t write_seq       = 0u;             // [24..31]
+    int8_t   centroid[kIndexDim]{};            // [32..159]  quantized INT8 block index vector
+    float    centroid_scale  = 0.0f;           // [160..163] mu_hat[d] = centroid[d] * scale
+    float    centroid_radius = 0.0f;           // [164..167] L2 residual bound >= max_j ||k_j - mu_hat||_2
+    int32_t  centroid_sum    = 0;              // [168..171] sum_d centroid[d]
+    float    mean_key_energy = 0.0f;           // [172..175] mean_j ||k_j||_2
+    uint8_t  reserved_pad[80]{};               // [176..255]
+};
+static_assert(sizeof(MFlashPageHeader) == kPageHeaderBytes, "MFlashPageHeader must be exactly 256 B");
+
+struct alignas(kPageBytes) MFlashKvPage4K {
+    MFlashPageHeader header{};
+    uint8_t          payload[kPagePayloadBytes]{};
+};
+static_assert(sizeof(MFlashKvPage4K) == kPageBytes, "MFlashKvPage4K must be exactly 4096 B");
+static_assert(alignof(MFlashKvPage4K) == kPageBytes, "MFlashKvPage4K must be 4096 B aligned");
+static_assert(std::is_trivially_copyable_v<MFlashKvPage4K>, "MFlashKvPage4K must be trivially copyable");
+
+inline void set_page_index_vector(
+    MFlashPageHeader& hdr,
+    const float* keys_f32,
+    uint16_t valid_tokens,
+    std::size_t key_stride = kIndexDim) noexcept
+{
+    std::memset(hdr.centroid, 0, sizeof(hdr.centroid));
+    hdr.centroid_scale = 0.0f;
+    hdr.centroid_radius = 0.0f;
+    hdr.centroid_sum = 0;
+    hdr.mean_key_energy = 0.0f;
+    if (keys_f32 == nullptr || valid_tokens == 0u) return;
+
+    const uint16_t cnt = std::min<uint16_t>(valid_tokens, static_cast<uint16_t>(kTokensPerPage));
+    double mu[kIndexDim]{};
+    double energy_sum = 0.0;
+    for (uint16_t j = 0u; j < cnt; ++j) {
+        const float* row = keys_f32 + static_cast<std::size_t>(j) * key_stride;
+        double nsq = 0.0;
+        for (std::size_t d = 0u; d < kIndexDim; ++d) {
+            const double v = static_cast<double>(row[d]);
+            mu[d] += v;
+            nsq += v * v;
+        }
+        energy_sum += std::sqrt(nsq);
+    }
+
+    const double inv_n = 1.0 / static_cast<double>(cnt);
+    double amax = 0.0;
+    for (std::size_t d = 0u; d < kIndexDim; ++d) {
+        mu[d] *= inv_n;
+        const double a = std::fabs(mu[d]);
+        if (a > amax) amax = a;
+    }
+    hdr.mean_key_energy = static_cast<float>(energy_sum * inv_n);
+
+    float mu_hat[kIndexDim]{};
+    if (amax > 0.0 && std::isfinite(amax)) {
+        const float sc = static_cast<float>(amax / 127.0);
+        hdr.centroid_scale = sc;
+        const double inv_sc = 1.0 / static_cast<double>(sc);
+        int32_t csum = 0;
+        for (std::size_t d = 0u; d < kIndexDim; ++d) {
+            long qi = std::lrint(mu[d] * inv_sc);
+            qi = std::max<long>(-127L, std::min<long>(127L, qi));
+            const int8_t qs = static_cast<int8_t>(qi);
+            hdr.centroid[d] = qs;
+            csum += static_cast<int32_t>(qs);
+            mu_hat[d] = static_cast<float>(qs) * sc;
+        }
+        hdr.centroid_sum = csum;
+    }
+
+    double max_dist_sq = 0.0;
+    for (uint16_t j = 0u; j < cnt; ++j) {
+        const float* row = keys_f32 + static_cast<std::size_t>(j) * key_stride;
+        double dsq = 0.0;
+        for (std::size_t d = 0u; d < kIndexDim; ++d) {
+            const double diff = static_cast<double>(row[d]) - static_cast<double>(mu_hat[d]);
+            dsq += diff * diff;
+        }
+        if (dsq > max_dist_sq) max_dist_sq = dsq;
+    }
+    hdr.centroid_radius = static_cast<float>(std::sqrt(max_dist_sq));
+}
+
+inline bool pack_k4v2_page(
+    MFlashKvPage4K& page,
+    uint16_t layer_id,
+    uint32_t page_id,
+    const uint8_t* k4v2_rows,
+    uint16_t valid_tokens,
+    const float* block_keys_f32_opt = nullptr,
+    bool compute_crc = true,
+    uint64_t write_seq = 0u,
+    uint16_t extra_flags = kPageFlagNone) noexcept
+{
+    if (valid_tokens > kTokensPerPage) return false;
+    if (valid_tokens > 0u && k4v2_rows == nullptr) return false;
+
+    page.header = MFlashPageHeader{};
+    page.header.magic = kPageMagic;
+    page.header.version = kPageVersion;
+    page.header.layer_id = layer_id;
+    page.header.page_id = page_id;
+    page.header.valid_tokens = valid_tokens;
+    page.header.write_seq = write_seq;
+    page.header.flags = extra_flags;
+
+    const std::size_t used_bytes = static_cast<std::size_t>(valid_tokens) * kK4V2RowBytes;
+    if (used_bytes > 0u) {
+        std::memcpy(page.payload, k4v2_rows, used_bytes);
+    }
+    if (used_bytes < kPagePayloadBytes) {
+        std::memset(page.payload + used_bytes, 0, kPagePayloadBytes - used_bytes);
+    }
+    if (block_keys_f32_opt != nullptr && valid_tokens > 0u) {
+        set_page_index_vector(page.header, block_keys_f32_opt, valid_tokens, kIndexDim);
+    }
+    if (compute_crc) {
+        page.header.crc32 = compute_crc32c(page.payload, kPagePayloadBytes);
+        page.header.flags |= kPageFlagCrcValid;
+    }
+    return true;
+}
+
+inline bool unpack_k4v2_page(
+    const MFlashKvPage4K& page,
+    uint8_t* out_rows,
+    uint16_t max_tokens,
+    uint16_t* out_valid_tokens = nullptr,
+    bool verify_crc = false) noexcept
+{
+    if (page.header.magic != kPageMagic || page.header.version != kPageVersion) return false;
+    if (page.header.valid_tokens > kTokensPerPage) return false;
+    if (verify_crc && (page.header.flags & kPageFlagCrcValid) != 0u) {
+        const uint32_t got = compute_crc32c(page.payload, kPagePayloadBytes);
+        if (got != page.header.crc32) return false;
+    }
+    const uint16_t copy_toks = std::min<uint16_t>(page.header.valid_tokens, max_tokens);
+    if (out_rows != nullptr && copy_toks > 0u) {
+        std::memcpy(out_rows, page.payload, static_cast<std::size_t>(copy_toks) * kK4V2RowBytes);
+    }
+    if (out_valid_tokens != nullptr) *out_valid_tokens = page.header.valid_tokens;
+    return true;
+}
+
+// ============================================================================
+// 2. Quantized Query + SIMD Bias-128 Dot Scorer (AVX-512-VNNI / AVX-512 / AVX2 / Scalar)
+// ============================================================================
+
+struct alignas(64) QuantizedQuery128 {
+    int8_t  q_i8[kIndexDim]{};
+    float   q_scale    = 0.0f;
+    float   q_norm_l2  = 0.0f;
+    int32_t q_i8_sum   = 0;
+    bool    non_finite = false;
+};
+
+inline QuantizedQuery128 quantize_query_128(const float q[kIndexDim]) noexcept {
+    QuantizedQuery128 out{};
+    if (q == nullptr) {
+        out.non_finite = true;
+        return out;
+    }
+    float amax = 0.0f;
+    double nsq = 0.0;
+    for (std::size_t d = 0u; d < kIndexDim; ++d) {
+        const float v = q[d];
+        if (!std::isfinite(v)) {
+            out.non_finite = true;
+            return out;
+        }
+        const float a = std::fabs(v);
+        if (a > amax) amax = a;
+        nsq += static_cast<double>(v) * static_cast<double>(v);
+    }
+    out.q_norm_l2 = static_cast<float>(std::sqrt(nsq));
+    if (amax > 0.0f) {
+        const float sc = amax / 127.0f;
+        out.q_scale = sc;
+        const float inv_sc = 1.0f / sc;
+        int32_t qsum = 0;
+        for (std::size_t d = 0u; d < kIndexDim; ++d) {
+            long qi = std::lrint(static_cast<double>(q[d]) * static_cast<double>(inv_sc));
+            qi = std::max<long>(-127L, std::min<long>(127L, qi));
+            const int8_t qs = static_cast<int8_t>(qi);
+            out.q_i8[d] = qs;
+            qsum += static_cast<int32_t>(qs);
+        }
+        out.q_i8_sum = qsum;
+    }
+    return out;
+}
+
+inline int32_t dot_bias128_u8_i8(
+    const uint8_t c_u8_bias128[kIndexDim],
+    const QuantizedQuery128& qq) noexcept
+{
+#if NC_MFLASH_HAS_AVX512_VNNI
+    const __m512i u0 = _mm512_loadu_si512(reinterpret_cast<const void*>(c_u8_bias128));
+    const __m512i u1 = _mm512_loadu_si512(reinterpret_cast<const void*>(c_u8_bias128 + 64u));
+    const __m512i q0 = _mm512_load_si512(reinterpret_cast<const void*>(qq.q_i8));
+    const __m512i q1 = _mm512_load_si512(reinterpret_cast<const void*>(qq.q_i8 + 64u));
+    __m512i acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u0, q0);
+    acc = _mm512_dpbusd_epi32(acc, u1, q1);
+    return _mm512_reduce_add_epi32(acc) - qq.q_i8_sum * 128;
+#elif NC_MFLASH_HAS_AVX512
+    const __m512i b128 = _mm512_set1_epi16(128);
+    const __m512i u0 = _mm512_loadu_si512(reinterpret_cast<const void*>(c_u8_bias128));
+    const __m512i u1 = _mm512_loadu_si512(reinterpret_cast<const void*>(c_u8_bias128 + 64u));
+    const __m512i q0 = _mm512_load_si512(reinterpret_cast<const void*>(qq.q_i8));
+    const __m512i q1 = _mm512_load_si512(reinterpret_cast<const void*>(qq.q_i8 + 64u));
+    __m512i acc = _mm512_madd_epi16(
+        _mm512_sub_epi16(_mm512_cvtepu8_epi16(_mm512_castsi512_si256(u0)), b128),
+        _mm512_cvtepi8_epi16(_mm512_castsi512_si256(q0)));
+    acc = _mm512_add_epi32(acc, _mm512_madd_epi16(
+        _mm512_sub_epi16(_mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(u0, 1)), b128),
+        _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(q0, 1))));
+    acc = _mm512_add_epi32(acc, _mm512_madd_epi16(
+        _mm512_sub_epi16(_mm512_cvtepu8_epi16(_mm512_castsi512_si256(u1)), b128),
+        _mm512_cvtepi8_epi16(_mm512_castsi512_si256(q1))));
+    acc = _mm512_add_epi32(acc, _mm512_madd_epi16(
+        _mm512_sub_epi16(_mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(u1, 1)), b128),
+        _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(q1, 1))));
+    return _mm512_reduce_add_epi32(acc);
+#elif NC_MFLASH_HAS_AVX2
+    const __m256i b128 = _mm256_set1_epi16(128);
+    __m256i acc = _mm256_setzero_si256();
+    for (std::size_t off = 0u; off < kIndexDim; off += 16u) {
+        const __m256i u = _mm256_sub_epi16(
+            _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c_u8_bias128 + off))), b128);
+        const __m256i q = _mm256_cvtepi8_epi16(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(qq.q_i8 + off)));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(u, q));
+    }
+    alignas(32) int32_t lanes[8];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), acc);
+    return lanes[0] + lanes[1] + lanes[2] + lanes[3] + lanes[4] + lanes[5] + lanes[6] + lanes[7];
+#else
+    int32_t acc = 0;
+    for (std::size_t d = 0u; d < kIndexDim; ++d) {
+        acc += (static_cast<int32_t>(c_u8_bias128[d]) - 128) * static_cast<int32_t>(qq.q_i8[d]);
+    }
+    return acc;
+#endif
+}
+
+inline int32_t dot_i8_128(
+    const int8_t c_i8[kIndexDim],
+    const QuantizedQuery128& qq) noexcept
+{
+#if NC_MFLASH_HAS_AVX512_VNNI
+    const __m512i b = _mm512_set1_epi8(static_cast<char>(0x80u));
+    const __m512i u0 = _mm512_xor_si512(_mm512_loadu_si512(reinterpret_cast<const void*>(c_i8)), b);
+    const __m512i u1 = _mm512_xor_si512(_mm512_loadu_si512(reinterpret_cast<const void*>(c_i8 + 64u)), b);
+    const __m512i q0 = _mm512_load_si512(reinterpret_cast<const void*>(qq.q_i8));
+    const __m512i q1 = _mm512_load_si512(reinterpret_cast<const void*>(qq.q_i8 + 64u));
+    __m512i acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u0, q0);
+    acc = _mm512_dpbusd_epi32(acc, u1, q1);
+    return _mm512_reduce_add_epi32(acc) - qq.q_i8_sum * 128;
+#else
+    int32_t acc = 0;
+    for (std::size_t d = 0u; d < kIndexDim; ++d) {
+        acc += static_cast<int32_t>(c_i8[d]) * static_cast<int32_t>(qq.q_i8[d]);
+    }
+    return acc;
+#endif
+}
+
+// ============================================================================
+// Compact SoA Page Index (136 B/page: 128 B centroid + 4 B scale + 4 B radius)
+// ============================================================================
+
+class MFlashPageIndex {
+public:
+    MFlashPageIndex() = default;
+
+    explicit MFlashPageIndex(std::size_t num_pages) {
+        allocate(num_pages);
+    }
+
+    void allocate(std::size_t num_pages) {
+        num_pages_ = num_pages;
+        centroids_u8_.assign(num_pages * kIndexDim, 0x80u);
+        scales_.assign(num_pages, 0.0f);
+        radii_.assign(num_pages, 0.0f);
+    }
+
+    std::size_t num_pages() const noexcept { return num_pages_; }
+    std::size_t bytes() const noexcept {
+        return centroids_u8_.size() + (scales_.size() + radii_.size()) * sizeof(float);
+    }
+
+    void set_from_i8(std::size_t page_id, const int8_t c_i8[kIndexDim], float scale, float radius) noexcept {
+        if (page_id >= num_pages_) return;
+        uint8_t* dst = centroids_u8_.data() + page_id * kIndexDim;
+        for (std::size_t d = 0u; d < kIndexDim; ++d) {
+            dst[d] = static_cast<uint8_t>(static_cast<uint8_t>(c_i8[d]) ^ 0x80u);
+        }
+        scales_[page_id] = scale;
+        radii_[page_id] = radius;
+    }
+
+    void set_from_header(std::size_t page_id, const MFlashPageHeader& hdr) noexcept {
+        set_from_i8(page_id, hdr.centroid, hdr.centroid_scale, hdr.centroid_radius);
+    }
+
+    void set_from_f32(std::size_t page_id, const float vec[kIndexDim], float radius = 0.0f) noexcept {
+        if (page_id >= num_pages_ || vec == nullptr) return;
+        float amax = 0.0f;
+        for (std::size_t d = 0u; d < kIndexDim; ++d) {
+            const float a = std::fabs(vec[d]);
+            if (a > amax) amax = a;
+        }
+        uint8_t* dst = centroids_u8_.data() + page_id * kIndexDim;
+        if (amax > 0.0f && std::isfinite(amax)) {
+            const float sc = amax / 127.0f;
+            const float inv_sc = 1.0f / sc;
+            for (std::size_t d = 0u; d < kIndexDim; ++d) {
+                long qi = std::lrint(static_cast<double>(vec[d]) * static_cast<double>(inv_sc));
+                qi = std::max<long>(-127L, std::min<long>(127L, qi));
+                dst[d] = static_cast<uint8_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)) ^ 0x80u);
+            }
+            scales_[page_id] = sc;
+        } else {
+            std::memset(dst, 0x80, kIndexDim);
+            scales_[page_id] = 0.0f;
+        }
+        radii_[page_id] = radius;
+    }
+
+    inline float score_page(std::size_t page_id, const QuantizedQuery128& qq, float radius_alpha) const noexcept {
+        const int32_t dot_i32 = dot_bias128_u8_i8(centroids_u8_.data() + page_id * kIndexDim, qq);
+        const float mu_dot = static_cast<float>(dot_i32) * (qq.q_scale * scales_[page_id]);
+        return mu_dot + radius_alpha * qq.q_norm_l2 * radii_[page_id];
+    }
+
+    const uint8_t* centroids_u8() const noexcept { return centroids_u8_.data(); }
+    const float*   scales() const noexcept       { return scales_.data(); }
+    const float*   radii() const noexcept        { return radii_.data(); }
+
+private:
+    std::size_t          num_pages_ = 0u;
+    std::vector<uint8_t> centroids_u8_; // bias-128 INT8 [num_pages * 128]
+    std::vector<float>   scales_;       // [num_pages]
+    std::vector<float>   radii_;        // [num_pages]
+};
+
+// ============================================================================
+// MFlashLookaheadPredictor (L-4 Speculative Query Blending + Adaptive Budget)
+// ============================================================================
+
+struct LookaheadConfig {
+    float       alpha            = 0.5f;  // q_pred = alpha * q_early + (1 - alpha) * q_prev
+    float       radius_alpha     = 0.0f;  // >0 enables centroid+radius upper bound scoring
+    std::size_t num_layers       = kCoreV7DsaLayers;
+    std::size_t base_p           = kDefaultTopPages;
+    std::size_t min_p            = 64u;
+    std::size_t max_p            = 256u;
+    std::size_t pin_recent_pages = 2u;
+    bool        pin_sink_page0   = true;
+    float       target_hit_rate  = 0.90f;
+    float       ema_beta         = 0.25f;
+    std::size_t scan_threads     = 8u;
+};
+
+struct PageCandidate {
+    float    score   = -std::numeric_limits<float>::infinity();
+    uint32_t page_id = kInvalidPageId;
+};
+
+using ParallelTaskFn = void (*)(
+    void* task_ctx,
+    std::size_t tid,
+    std::size_t begin,
+    std::size_t end);
+
+using ParallelForFn = void (*)(
+    void* user_ctx,
+    std::size_t count,
+    std::size_t min_chunk,
+    ParallelTaskFn task,
+    void* task_ctx);
+
+struct ParallelDispatchHook {
+    ParallelForFn fn = nullptr;
+    void* user_ctx = nullptr;
+    std::size_t max_threads = 1u;
+
+    explicit operator bool() const noexcept { return fn != nullptr; }
+};
+
+class MFlashLookaheadPredictor {
+public:
+    explicit MFlashLookaheadPredictor(const LookaheadConfig& cfg = LookaheadConfig{})
+        : cfg_(sanitize(cfg))
+    {
+        budget_p_.assign(cfg_.num_layers, cfg_.base_p);
+        hit_rate_ema_.assign(cfg_.num_layers, cfg_.target_hit_rate);
+        last_miss_delta_.assign(cfg_.num_layers, 0.0f);
+        prev_queries_.assign(cfg_.num_layers * kIndexDim, 0.0f);
+        has_prev_.assign(cfg_.num_layers, 0u);
+        ensure_scratch(cfg_.scan_threads, cfg_.max_p);
+    }
+
+    const LookaheadConfig& config() const noexcept { return cfg_; }
+
+    void reset() noexcept {
+        std::fill(budget_p_.begin(), budget_p_.end(), cfg_.base_p);
+        std::fill(hit_rate_ema_.begin(), hit_rate_ema_.end(), cfg_.target_hit_rate);
+        std::fill(last_miss_delta_.begin(), last_miss_delta_.end(), 0.0f);
+        std::fill(prev_queries_.begin(), prev_queries_.end(), 0.0f);
+        std::fill(has_prev_.begin(), has_prev_.end(), 0u);
+    }
+
+    std::size_t current_budget(std::size_t layer) const noexcept {
+        return (layer < budget_p_.size()) ? budget_p_[layer] : cfg_.base_p;
+    }
+
+    float hit_rate_ema(std::size_t layer) const noexcept {
+        return (layer < hit_rate_ema_.size()) ? hit_rate_ema_[layer] : 0.0f;
+    }
+
+    void record_actual_query(std::size_t layer, const float q_real[kIndexDim]) noexcept {
+        if (layer >= cfg_.num_layers || q_real == nullptr) return;
+        std::memcpy(prev_queries_.data() + layer * kIndexDim, q_real, kIndexDim * sizeof(float));
+        has_prev_[layer] = 1u;
+    }
+
+    void blend_query(
+        std::size_t layer,
+        const float q_early[kIndexDim],
+        float q_out[kIndexDim]) const noexcept
+    {
+        if (layer >= cfg_.num_layers || has_prev_[layer] == 0u) {
+            std::memcpy(q_out, q_early, kIndexDim * sizeof(float));
+            return;
+        }
+        const float* q_prev = prev_queries_.data() + layer * kIndexDim;
+        const float a = cfg_.alpha;
+        const float b = 1.0f - a;
+        for (std::size_t d = 0u; d < kIndexDim; ++d) {
+            q_out[d] = a * q_early[d] + b * q_prev[d];
+        }
+    }
+
+    void observe_layer_hit_rate(
+        std::size_t layer,
+        float observed_hit_rate,
+        float miss_delta = 0.0f) noexcept
+    {
+        if (layer >= cfg_.num_layers) return;
+        const float beta = cfg_.ema_beta;
+        const float prev_ema = hit_rate_ema_[layer];
+        const float next_ema = (1.0f - beta) * prev_ema + beta * std::clamp(observed_hit_rate, 0.0f, 1.0f);
+        hit_rate_ema_[layer] = next_ema;
+        last_miss_delta_[layer] = miss_delta;
+
+        std::size_t p = budget_p_[layer];
+        if (next_ema < cfg_.target_hit_rate - 0.03f || miss_delta > 0.08f) {
+            p = std::min(cfg_.max_p, p + std::max<std::size_t>(8u, p / 8u));
+        } else if (next_ema > cfg_.target_hit_rate + 0.04f && miss_delta <= 0.02f) {
+            p = (p > cfg_.min_p + 8u) ? (p - 8u) : cfg_.min_p;
+        }
+        budget_p_[layer] = std::clamp(p, cfg_.min_p, cfg_.max_p);
+    }
+
+    // Zero-heap-alloc parallel 4-head ReLU Top-P page scan (matches Core v7 DSA formula:
+    //   score(p) = sum_{h=0..3} w_h * max(0, dot(q_h, mu_p) +/- radius_alpha * ||q_h|| * r_p))
+    std::size_t scan_top_pages_relu_4head(
+        const MFlashPageIndex& index,
+        std::size_t active_pages,
+        const float q4_vec[4u * kIndexDim],
+        const float w4_vec[4u],
+        std::size_t top_p,
+        uint32_t* out_page_ids,
+        float radius_alpha_override = 0.10f,
+        ParallelDispatchHook hook = ParallelDispatchHook{})
+    {
+        const std::size_t n_pages = std::min(active_pages, index.num_pages());
+        if (n_pages == 0u || top_p == 0u || out_page_ids == nullptr ||
+            q4_vec == nullptr || w4_vec == nullptr) {
+            return 0u;
+        }
+        std::array<QuantizedQuery128, 4u> qq{};
+        for (std::size_t h = 0u; h < 4u; ++h) {
+            qq[h] = quantize_query_128(q4_vec + h * kIndexDim);
+            if (qq[h].non_finite || !std::isfinite(w4_vec[h])) return 0u;
+        }
+        const std::size_t target = std::min(top_p, n_pages);
+        const std::size_t pin_sink = (cfg_.pin_sink_page0 && n_pages > 0u) ? 1u : 0u;
+        const std::size_t pin_rec = std::min(cfg_.pin_recent_pages, (target > pin_sink) ? (target - pin_sink) : 0u);
+        const std::size_t heap_m = (target > pin_sink + pin_rec) ? (target - pin_sink - pin_rec) : 0u;
+
+        const std::size_t req_thr = hook ? std::max<std::size_t>(1u, hook.max_threads) : cfg_.scan_threads;
+        const std::size_t eff_thr = (n_pages >= 16384u && req_thr > 1u)
+            ? std::min<std::size_t>(req_thr, std::max<std::size_t>(1u, n_pages / 4096u))
+            : 1u;
+
+        ensure_scratch(eff_thr, std::max<std::size_t>(1u, heap_m));
+        const uint8_t* c_base = index.centroids_u8();
+        const float* s_base = index.scales();
+        const float* r_base = index.radii();
+        const float r_alpha = std::clamp(radius_alpha_override, 0.0f, 1.0f);
+        const std::size_t scan_begin = pin_sink;
+        const std::size_t scan_end = (n_pages > pin_rec) ? (n_pages - pin_rec) : scan_begin;
+        auto worse_cmp = [](const PageCandidate& a, const PageCandidate& b) noexcept {
+            return (a.score != b.score) ? (a.score > b.score) : (a.page_id < b.page_id);
+        };
+
+        if (heap_m > 0u && scan_end > scan_begin) {
+            struct Relu4Ctx {
+                const uint8_t* c_base;
+                const float* s_base;
+                const float* r_base;
+                const std::array<QuantizedQuery128, 4u>* qq;
+                const float* w4;
+                float r_alpha;
+                std::size_t scan_begin;
+                std::size_t heap_m;
+                std::vector<std::vector<PageCandidate>>* heaps;
+            };
+            Relu4Ctx ctx{c_base, s_base, r_base, &qq, w4_vec, r_alpha, scan_begin, heap_m, &scratch_heaps_};
+            for (std::size_t t = 0u; t < eff_thr; ++t) scratch_heaps_[t].clear();
+            auto task = [](void* raw, std::size_t tid, std::size_t b_rel, std::size_t e_rel) noexcept {
+                auto& c = *static_cast<Relu4Ctx*>(raw);
+                if (tid >= c.heaps->size()) return;
+                auto& heap = (*c.heaps)[tid];
+                const std::size_t hm = c.heap_m;
+                auto wcmp = [](const PageCandidate& a, const PageCandidate& b) noexcept {
+                    return (a.score != b.score) ? (a.score > b.score) : (a.page_id < b.page_id);
+                };
+                const std::size_t beg = c.scan_begin + b_rel;
+                const std::size_t end = c.scan_begin + e_rel;
+                for (std::size_t p = beg; p < end; ++p) {
+#if NC_MFLASH_X86
+                    if (p + 8u < end) {
+                        _mm_prefetch(reinterpret_cast<const char*>(c.c_base + (p + 8u) * kIndexDim), _MM_HINT_T0);
+                    }
+#endif
+                    const uint8_t* c_ptr = c.c_base + p * kIndexDim;
+                    const float p_sc = c.s_base[p];
+                    const float p_rad = c.r_base[p];
+                    float total = 0.0f;
+                    for (std::size_t h = 0u; h < 4u; ++h) {
+                        const auto& qh = (*c.qq)[h];
+                        const int32_t d_i32 = dot_bias128_u8_i8(c_ptr, qh);
+                        const float mu_dot = static_cast<float>(d_i32) * (qh.q_scale * p_sc);
+                        const float rad_term = c.r_alpha * qh.q_norm_l2 * p_rad;
+                        const float wh = c.w4[h];
+                        if (wh >= 0.0f) {
+                            total += wh * std::max(0.0f, mu_dot + rad_term);
+                        } else {
+                            total += wh * std::max(0.0f, mu_dot - rad_term);
+                        }
+                    }
+                    const PageCandidate cand{total, static_cast<uint32_t>(p)};
+                    if (heap.size() < hm) {
+                        heap.push_back(cand);
+                        std::push_heap(heap.begin(), heap.end(), wcmp);
+                    } else if (wcmp(cand, heap.front())) {
+                        std::pop_heap(heap.begin(), heap.end(), wcmp);
+                        heap.back() = cand;
+                        std::push_heap(heap.begin(), heap.end(), wcmp);
+                    }
+                }
+            };
+            const std::size_t total = scan_end - scan_begin;
+            if (eff_thr == 1u) {
+                task(&ctx, 0u, 0u, total);
+            } else if (hook) {
+                const std::size_t min_chunk = std::max<std::size_t>(256u, (total + eff_thr - 1u) / eff_thr);
+                hook.fn(hook.user_ctx, total, min_chunk, task, &ctx);
+            } else {
+                const std::size_t chunk = (total + eff_thr - 1u) / eff_thr;
+                std::vector<std::thread> workers;
+                workers.reserve(eff_thr - 1u);
+                for (std::size_t t = 1u; t < eff_thr; ++t) {
+                    const std::size_t b_rel = t * chunk;
+                    const std::size_t e_rel = std::min(total, b_rel + chunk);
+                    if (b_rel < e_rel) workers.emplace_back([&, t, b_rel, e_rel]() { task(&ctx, t, b_rel, e_rel); });
+                }
+                task(&ctx, 0u, 0u, std::min(total, chunk));
+                for (auto& w : workers) w.join();
+            }
+        } else {
+            for (std::size_t t = 0u; t < eff_thr; ++t) scratch_heaps_[t].clear();
+        }
+
+        scratch_merge_.clear();
+        for (std::size_t t = 0u; t < eff_thr; ++t) {
+            scratch_merge_.insert(scratch_merge_.end(), scratch_heaps_[t].begin(), scratch_heaps_[t].end());
+        }
+        const std::size_t kept = std::min(heap_m, scratch_merge_.size());
+        if (scratch_merge_.size() > kept) {
+            std::partial_sort(
+                scratch_merge_.begin(),
+                scratch_merge_.begin() + static_cast<std::ptrdiff_t>(kept),
+                scratch_merge_.end(),
+                worse_cmp);
+        }
+        std::size_t out_n = 0u;
+        for (std::size_t i = 0u; i < kept; ++i) out_page_ids[out_n++] = scratch_merge_[i].page_id;
+        if (pin_sink > 0u) out_page_ids[out_n++] = 0u;
+        for (std::size_t i = 0u; i < pin_rec; ++i) {
+            const uint32_t pid = static_cast<uint32_t>(n_pages - pin_rec + i);
+            if (!(pin_sink > 0u && pid == 0u)) out_page_ids[out_n++] = pid;
+        }
+        std::sort(out_page_ids, out_page_ids + out_n);
+        out_n = static_cast<std::size_t>(std::unique(out_page_ids, out_page_ids + out_n) - out_page_ids);
+        return out_n;
+    }
+
+    // Zero-heap-alloc parallel Top-P page scan over the compact 136 B/page index.
+    // Returns number of unique page IDs written (sorted ascending).
+    std::size_t scan_top_pages(
+        const MFlashPageIndex& index,
+        std::size_t active_pages,
+        const float q_vec[kIndexDim],
+        std::size_t top_p,
+        uint32_t* out_page_ids,
+        float* out_min_score = nullptr,
+        std::size_t num_threads_override = 0u,
+        ParallelDispatchHook hook = ParallelDispatchHook{})
+    {
+        const std::size_t n_pages = std::min(active_pages, index.num_pages());
+        if (n_pages == 0u || top_p == 0u || out_page_ids == nullptr) return 0u;
+        const QuantizedQuery128 qq = quantize_query_128(q_vec);
+        if (qq.non_finite) return 0u;
+
+        const std::size_t target = std::min(top_p, n_pages);
+        const std::size_t pin_sink = (cfg_.pin_sink_page0 && n_pages > 0u) ? 1u : 0u;
+        const std::size_t pin_rec = std::min(cfg_.pin_recent_pages, (target > pin_sink) ? (target - pin_sink) : 0u);
+        const std::size_t heap_m = (target > pin_sink + pin_rec) ? (target - pin_sink - pin_rec) : 0u;
+
+        const std::size_t req_thr = hook
+            ? std::max<std::size_t>(1u, hook.max_threads)
+            : ((num_threads_override > 0u) ? num_threads_override : cfg_.scan_threads);
+        const std::size_t eff_thr = (n_pages >= 16384u && req_thr > 1u)
+            ? std::min<std::size_t>(req_thr, std::max<std::size_t>(1u, n_pages / 4096u))
+            : 1u;
+
+        ensure_scratch(eff_thr, std::max<std::size_t>(1u, heap_m));
+        const uint8_t* c_base = index.centroids_u8();
+        const float* s_base = index.scales();
+        const float* r_base = index.radii();
+        const float r_alpha = cfg_.radius_alpha;
+        const std::size_t scan_begin = pin_sink;
+        const std::size_t scan_end = (n_pages > pin_rec) ? (n_pages - pin_rec) : scan_begin;
+
+        auto worse_cmp = [](const PageCandidate& a, const PageCandidate& b) noexcept {
+            return (a.score != b.score) ? (a.score > b.score) : (a.page_id < b.page_id);
+        };
+
+        auto scan_range = [&](std::size_t tid, std::size_t beg, std::size_t end) noexcept {
+            auto& heap = scratch_heaps_[tid];
+            heap.clear();
+            if (heap_m == 0u || beg >= end) return;
+            const float qsc = qq.q_scale;
+            const float qn_alpha = r_alpha * qq.q_norm_l2;
+            for (std::size_t p = beg; p < end; ++p) {
+#if NC_MFLASH_X86
+                if (p + 8u < end) {
+                    _mm_prefetch(reinterpret_cast<const char*>(c_base + (p + 8u) * kIndexDim), _MM_HINT_T0);
+                }
+#endif
+                const int32_t d_i32 = dot_bias128_u8_i8(c_base + p * kIndexDim, qq);
+                const float sc = static_cast<float>(d_i32) * (qsc * s_base[p]) + qn_alpha * r_base[p];
+                const PageCandidate cand{sc, static_cast<uint32_t>(p)};
+                if (heap.size() < heap_m) {
+                    heap.push_back(cand);
+                    std::push_heap(heap.begin(), heap.end(), worse_cmp);
+                } else if (worse_cmp(cand, heap.front())) {
+                    std::pop_heap(heap.begin(), heap.end(), worse_cmp);
+                    heap.back() = cand;
+                    std::push_heap(heap.begin(), heap.end(), worse_cmp);
+                }
+            }
+        };
+
+        if (heap_m > 0u && scan_end > scan_begin) {
+            if (eff_thr == 1u) {
+                scan_range(0u, scan_begin, scan_end);
+            } else if (hook) {
+                struct HookScanCtx {
+                    const uint8_t* c_base;
+                    const float* s_base;
+                    const float* r_base;
+                    const QuantizedQuery128* qq;
+                    float r_alpha;
+                    std::size_t scan_begin;
+                    std::size_t heap_m;
+                    std::vector<std::vector<PageCandidate>>* heaps;
+                };
+                HookScanCtx ctx{c_base, s_base, r_base, &qq, r_alpha, scan_begin, heap_m, &scratch_heaps_};
+                for (std::size_t t = 0u; t < eff_thr; ++t) scratch_heaps_[t].clear();
+                auto task = [](void* raw, std::size_t tid, std::size_t b_rel, std::size_t e_rel) noexcept {
+                    auto& c = *static_cast<HookScanCtx*>(raw);
+                    if (tid >= c.heaps->size()) return;
+                    auto& heap = (*c.heaps)[tid];
+                    const std::size_t hm = c.heap_m;
+                    const float qsc = c.qq->q_scale;
+                    const float qn_alpha = c.r_alpha * c.qq->q_norm_l2;
+                    auto wcmp = [](const PageCandidate& a, const PageCandidate& b) noexcept {
+                        return (a.score != b.score) ? (a.score > b.score) : (a.page_id < b.page_id);
+                    };
+                    const std::size_t beg = c.scan_begin + b_rel;
+                    const std::size_t end = c.scan_begin + e_rel;
+                    for (std::size_t p = beg; p < end; ++p) {
+#if NC_MFLASH_X86
+                        if (p + 8u < end) {
+                            _mm_prefetch(reinterpret_cast<const char*>(c.c_base + (p + 8u) * kIndexDim), _MM_HINT_T0);
+                        }
+#endif
+                        const int32_t d_i32 = dot_bias128_u8_i8(c.c_base + p * kIndexDim, *c.qq);
+                        const float sc = static_cast<float>(d_i32) * (qsc * c.s_base[p]) + qn_alpha * c.r_base[p];
+                        const PageCandidate cand{sc, static_cast<uint32_t>(p)};
+                        if (heap.size() < hm) {
+                            heap.push_back(cand);
+                            std::push_heap(heap.begin(), heap.end(), wcmp);
+                        } else if (wcmp(cand, heap.front())) {
+                            std::pop_heap(heap.begin(), heap.end(), wcmp);
+                            heap.back() = cand;
+                            std::push_heap(heap.begin(), heap.end(), wcmp);
+                        }
+                    }
+                };
+                const std::size_t total = scan_end - scan_begin;
+                const std::size_t min_chunk = std::max<std::size_t>(256u, (total + eff_thr - 1u) / eff_thr);
+                hook.fn(hook.user_ctx, total, min_chunk, task, &ctx);
+            } else {
+                const std::size_t total = scan_end - scan_begin;
+                const std::size_t chunk = (total + eff_thr - 1u) / eff_thr;
+                std::vector<std::thread> workers;
+                workers.reserve(eff_thr - 1u);
+                for (std::size_t t = 1u; t < eff_thr; ++t) {
+                    const std::size_t b = scan_begin + t * chunk;
+                    const std::size_t e = std::min(scan_end, b + chunk);
+                    if (b < e) {
+                        workers.emplace_back([&, t, b, e]() { scan_range(t, b, e); });
+                    } else {
+                        scratch_heaps_[t].clear();
+                    }
+                }
+                scan_range(0u, scan_begin, std::min(scan_end, scan_begin + chunk));
+                for (auto& w : workers) w.join();
+            }
+        } else {
+            for (std::size_t t = 0u; t < eff_thr; ++t) scratch_heaps_[t].clear();
+        }
+
+        scratch_merge_.clear();
+        for (std::size_t t = 0u; t < eff_thr; ++t) {
+            scratch_merge_.insert(scratch_merge_.end(), scratch_heaps_[t].begin(), scratch_heaps_[t].end());
+        }
+        const std::size_t kept = std::min(heap_m, scratch_merge_.size());
+        if (scratch_merge_.size() > kept) {
+            std::partial_sort(
+                scratch_merge_.begin(),
+                scratch_merge_.begin() + static_cast<std::ptrdiff_t>(kept),
+                scratch_merge_.end(),
+                worse_cmp);
+        }
+        std::size_t out_n = 0u;
+        float min_sc = std::numeric_limits<float>::infinity();
+        for (std::size_t i = 0u; i < kept; ++i) {
+            out_page_ids[out_n++] = scratch_merge_[i].page_id;
+            if (scratch_merge_[i].score < min_sc) min_sc = scratch_merge_[i].score;
+        }
+        if (pin_sink > 0u) out_page_ids[out_n++] = 0u;
+        for (std::size_t i = 0u; i < pin_rec; ++i) {
+            const uint32_t pid = static_cast<uint32_t>(n_pages - pin_rec + i);
+            if (!(pin_sink > 0u && pid == 0u)) out_page_ids[out_n++] = pid;
+        }
+        std::sort(out_page_ids, out_page_ids + out_n);
+        out_n = static_cast<std::size_t>(std::unique(out_page_ids, out_page_ids + out_n) - out_page_ids);
+        if (out_min_score != nullptr) {
+            *out_min_score = (kept > 0u) ? min_sc : -std::numeric_limits<float>::infinity();
+        }
+        return out_n;
+    }
+
+private:
+    static LookaheadConfig sanitize(LookaheadConfig c) noexcept {
+        c.alpha = std::clamp(c.alpha, 0.0f, 1.0f);
+        c.num_layers = std::max<std::size_t>(1u, c.num_layers);
+        c.min_p = std::max<std::size_t>(1u, c.min_p);
+        c.max_p = std::max(c.min_p, c.max_p);
+        c.base_p = std::clamp(c.base_p, c.min_p, c.max_p);
+        c.target_hit_rate = std::clamp(c.target_hit_rate, 0.0f, 1.0f);
+        c.ema_beta = std::clamp(c.ema_beta, 0.01f, 1.0f);
+        c.scan_threads = std::max<std::size_t>(1u, c.scan_threads);
+        return c;
+    }
+
+    void ensure_scratch(std::size_t threads, std::size_t max_m) {
+        if (scratch_heaps_.size() < threads) scratch_heaps_.resize(threads);
+        for (std::size_t t = 0u; t < threads; ++t) {
+            if (scratch_heaps_[t].capacity() < max_m) scratch_heaps_[t].reserve(max_m);
+        }
+        if (scratch_merge_.capacity() < threads * max_m) {
+            scratch_merge_.reserve(threads * max_m);
+        }
+    }
+
+    LookaheadConfig cfg_{};
+    std::vector<std::size_t> budget_p_;
+    std::vector<float>       hit_rate_ema_;
+    std::vector<float>       last_miss_delta_;
+    std::vector<float>       prev_queries_;
+    std::vector<uint8_t>     has_prev_;
+    std::vector<std::vector<PageCandidate>> scratch_heaps_;
+    std::vector<PageCandidate>              scratch_merge_;
+};
+
+// ============================================================================
+// 3. Shared Multi-Request GPU-Ready CLOCK Page Cache (4 KiB-aligned slots)
+// ============================================================================
+
+struct PageKey {
+    uint32_t req_id   = 0u;
+    uint32_t layer_id = 0u;
+    uint32_t page_id  = 0u;
+
+    bool operator==(const PageKey& o) const noexcept {
+        return req_id == o.req_id && layer_id == o.layer_id && page_id == o.page_id;
+    }
+};
+
+inline uint64_t hash_page_key(const PageKey& k) noexcept {
+    const uint64_t a = (static_cast<uint64_t>(k.req_id) << 32) | static_cast<uint64_t>(k.layer_id);
+    return detail::splitmix64(a ^ detail::splitmix64(static_cast<uint64_t>(k.page_id) + 0x9E3779B97F4A7C15ULL));
+}
+
+struct ClockCacheStats {
+    uint64_t lookups                = 0u;
+    uint64_t hits                   = 0u;
+    uint64_t misses                 = 0u;
+    uint64_t inserts                = 0u;
+    uint64_t evictions              = 0u;
+    uint64_t pin_skips              = 0u;
+    uint64_t all_pinned_failures    = 0u;
+    uint64_t reselect_calls         = 0u;
+    uint64_t reselect_scored_pages  = 0u;
+    uint64_t reselect_rescued_pages = 0u;
+    std::size_t resident_pages      = 0u;
+    std::size_t pinned_pages        = 0u;
+    std::size_t capacity_pages      = 0u;
+
+    double hit_rate() const noexcept {
+        return (lookups == 0u) ? 0.0 : (static_cast<double>(hits) / static_cast<double>(lookups));
+    }
+};
+
+class MFlashClockPageCache {
+public:
+    explicit MFlashClockPageCache(std::size_t capacity_pages = 16384u)
+        : capacity_(std::max<std::size_t>(1u, capacity_pages)),
+          table_cap_(detail::next_pow2(capacity_ * 2u)),
+          table_mask_(table_cap_ - 1u)
+    {
+        const std::size_t slab_bytes = capacity_ * kPageBytes;
+        void* raw = ::operator new(slab_bytes, std::align_val_t{kPageBytes});
+        std::memset(raw, 0, slab_bytes);
+        pages_ = static_cast<MFlashKvPage4K*>(raw);
+
+        slots_.resize(capacity_);
+        table_.assign(table_cap_, HashEntry{});
+        free_slots_.reserve(capacity_);
+        for (std::size_t i = capacity_; i > 0u; --i) {
+            free_slots_.push_back(static_cast<uint32_t>(i - 1u));
+        }
+    }
+
+    ~MFlashClockPageCache() noexcept {
+        if (pages_ != nullptr) {
+            ::operator delete(static_cast<void*>(pages_), std::align_val_t{kPageBytes});
+            pages_ = nullptr;
+        }
+    }
+
+    MFlashClockPageCache(const MFlashClockPageCache&) = delete;
+    MFlashClockPageCache& operator=(const MFlashClockPageCache&) = delete;
+
+    std::size_t capacity_pages() const noexcept { return capacity_; }
+    std::size_t pool_bytes() const noexcept     { return capacity_ * kPageBytes; }
+
+    MFlashKvPage4K*       page_ptr(uint32_t slot) noexcept       { return pages_ + slot; }
+    const MFlashKvPage4K* page_ptr(uint32_t slot) const noexcept { return pages_ + slot; }
+
+    uint32_t lookup_and_pin(const PageKey& key, bool pin = false) noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        ++lookups_;
+        const std::size_t idx = hash_find_unlocked(key);
+        if (idx == kInvalidTableIdx) {
+            ++misses_;
+            return kInvalidSlot;
+        }
+        const uint32_t slot = table_[idx].slot;
+        SlotMeta& sm = slots_[slot];
+        sm.ref = 1u;
+        if (pin) {
+            if (sm.pin_count == 0u) ++pinned_pages_;
+            ++sm.pin_count;
+        }
+        ++hits_;
+        return slot;
+    }
+
+    // Reserve (or hit) a 4 KiB-aligned slot for async I/O write directly into cache memory.
+    // Returns kInvalidSlot only if cache is full and every resident slot is pinned.
+    uint32_t reserve_slot(
+        const PageKey& key,
+        bool pin,
+        bool* out_hit = nullptr,
+        bool* out_evicted = nullptr,
+        PageKey* out_evicted_key = nullptr) noexcept
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        ++lookups_;
+        const std::size_t found = hash_find_unlocked(key);
+        if (found != kInvalidTableIdx) {
+            const uint32_t slot = table_[found].slot;
+            SlotMeta& sm = slots_[slot];
+            sm.ref = 1u;
+            if (pin) {
+                if (sm.pin_count == 0u) ++pinned_pages_;
+                ++sm.pin_count;
+            }
+            ++hits_;
+            if (out_hit) *out_hit = true;
+            if (out_evicted) *out_evicted = false;
+            return slot;
+        }
+
+        ++misses_;
+        if (out_hit) *out_hit = false;
+
+        uint32_t slot = kInvalidSlot;
+        bool evicted = false;
+        if (!free_slots_.empty()) {
+            slot = free_slots_.back();
+            free_slots_.pop_back();
+        } else {
+            slot = clock_evict_unlocked(out_evicted_key);
+            if (slot == kInvalidSlot) {
+                ++all_pinned_failures_;
+                if (out_evicted) *out_evicted = false;
+                return kInvalidSlot;
+            }
+            evicted = true;
+        }
+
+        SlotMeta& sm = slots_[slot];
+        sm.key = key;
+        sm.valid = 1u;
+        sm.ref = 1u;
+        sm.pin_count = pin ? 1u : 0u;
+        if (pin) ++pinned_pages_;
+        rl_list_insert_unlocked(slot);
+        hash_insert_unlocked(key, hash_page_key(key), slot);
+        ++resident_pages_;
+        ++inserts_;
+        if (out_evicted) *out_evicted = evicted;
+        return slot;
+    }
+
+    uint32_t insert_or_update(
+        const PageKey& key,
+        const MFlashKvPage4K& page,
+        bool pin = false,
+        bool* out_evicted = nullptr) noexcept
+    {
+        bool hit = false;
+        const uint32_t slot = reserve_slot(key, pin, &hit, out_evicted, nullptr);
+        if (slot != kInvalidSlot && !hit) {
+            std::memcpy(pages_ + slot, &page, kPageBytes);
+        } else if (slot != kInvalidSlot && hit) {
+            std::memcpy(pages_ + slot, &page, kPageBytes);
+        }
+        return slot;
+    }
+
+    void unpin(uint32_t slot) noexcept {
+        if (slot >= capacity_) return;
+        std::lock_guard<std::mutex> lk(mtx_);
+        SlotMeta& sm = slots_[slot];
+        if (sm.valid && sm.pin_count > 0u) {
+            --sm.pin_count;
+            if (sm.pin_count == 0u) --pinned_pages_;
+        }
+    }
+
+    void unpin_batch(const uint32_t* slots, std::size_t n) noexcept {
+        if (slots == nullptr || n == 0u) return;
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (std::size_t i = 0u; i < n; ++i) {
+            const uint32_t s = slots[i];
+            if (s >= capacity_) continue;
+            SlotMeta& sm = slots_[s];
+            if (sm.valid && sm.pin_count > 0u) {
+                --sm.pin_count;
+                if (sm.pin_count == 0u) --pinned_pages_;
+            }
+        }
+    }
+
+    std::size_t evict_request(uint32_t req_id) noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        std::vector<uint64_t> rl_keys_to_erase;
+        std::size_t removed = 0u;
+        for (const auto& kv : rl_heads_) {
+            if (static_cast<uint32_t>(kv.first >> 32) == req_id) {
+                rl_keys_to_erase.push_back(kv.first);
+            }
+        }
+        for (uint64_t rl_k : rl_keys_to_erase) {
+            uint32_t slot = rl_heads_[rl_k];
+            while (slot != kInvalidSlot) {
+                const uint32_t next = slots_[slot].rl_next;
+                SlotMeta& sm = slots_[slot];
+                if (sm.pin_count > 0u) {
+                    --pinned_pages_;
+                    sm.pin_count = 0u;
+                }
+                hash_erase_unlocked(sm.key);
+                sm.valid = 0u;
+                sm.ref = 0u;
+                sm.rl_prev = kInvalidSlot;
+                sm.rl_next = kInvalidSlot;
+                free_slots_.push_back(slot);
+                --resident_pages_;
+                ++removed;
+                slot = next;
+            }
+            rl_heads_.erase(rl_k);
+        }
+        return removed;
+    }
+
+    std::size_t reselect_in_cache_relu_4head(
+        uint32_t req_id,
+        uint32_t layer_id,
+        const float q4_real[4u * kIndexDim],
+        const float w4_real[4u],
+        const MFlashPageIndex* index_opt,
+        std::size_t top_p,
+        uint32_t* out_page_ids,
+        uint32_t* out_slots_opt = nullptr,
+        float radius_alpha = 0.10f,
+        const uint32_t* prefetched_sorted_opt = nullptr,
+        std::size_t n_prefetched = 0u,
+        std::size_t* out_rescued_opt = nullptr)
+    {
+        if (q4_real == nullptr || w4_real == nullptr || top_p == 0u || out_page_ids == nullptr) return 0u;
+        std::array<QuantizedQuery128, 4u> qq{};
+        for (std::size_t h = 0u; h < 4u; ++h) {
+            qq[h] = quantize_query_128(q4_real + h * kIndexDim);
+            if (qq[h].non_finite || !std::isfinite(w4_real[h])) return 0u;
+        }
+        const float r_alpha = std::clamp(radius_alpha, 0.0f, 1.0f);
+        struct ReselCand {
+            float    score;
+            uint32_t page_id;
+            uint32_t slot;
+        };
+        auto worse_cmp = [](const ReselCand& a, const ReselCand& b) noexcept {
+            return (a.score != b.score) ? (a.score > b.score) : (a.page_id < b.page_id);
+        };
+        std::vector<ReselCand> heap;
+        heap.reserve(top_p);
+        std::size_t scored = 0u;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            ++reselect_calls_;
+            const auto it = rl_heads_.find(make_rl_key(req_id, layer_id));
+            if (it == rl_heads_.end()) return 0u;
+            uint32_t slot = it->second;
+            while (slot != kInvalidSlot) {
+                const SlotMeta& sm = slots_[slot];
+                const uint32_t pid = sm.key.page_id;
+                float sc = 0.0f;
+                if (index_opt != nullptr && pid < index_opt->num_pages()) {
+                    const uint8_t* c_ptr = index_opt->centroids_u8() + static_cast<std::size_t>(pid) * kIndexDim;
+                    const float p_sc = index_opt->scales()[pid];
+                    const float p_rad = index_opt->radii()[pid];
+                    for (std::size_t h = 0u; h < 4u; ++h) {
+                        const int32_t d_i32 = dot_bias128_u8_i8(c_ptr, qq[h]);
+                        const float mu_dot = static_cast<float>(d_i32) * (qq[h].q_scale * p_sc);
+                        const float rad_term = r_alpha * qq[h].q_norm_l2 * p_rad;
+                        const float wh = w4_real[h];
+                        sc += (wh >= 0.0f) ? (wh * std::max(0.0f, mu_dot + rad_term))
+                                           : (wh * std::max(0.0f, mu_dot - rad_term));
+                    }
+                } else {
+                    const MFlashPageHeader& hdr = pages_[slot].header;
+                    for (std::size_t h = 0u; h < 4u; ++h) {
+                        const int32_t d_i32 = dot_i8_128(hdr.centroid, qq[h]);
+                        const float mu_dot = static_cast<float>(d_i32) * (qq[h].q_scale * hdr.centroid_scale);
+                        const float rad_term = r_alpha * qq[h].q_norm_l2 * hdr.centroid_radius;
+                        const float wh = w4_real[h];
+                        sc += (wh >= 0.0f) ? (wh * std::max(0.0f, mu_dot + rad_term))
+                                           : (wh * std::max(0.0f, mu_dot - rad_term));
+                    }
+                }
+                ++scored;
+                const ReselCand cand{sc, pid, slot};
+                if (heap.size() < top_p) {
+                    heap.push_back(cand);
+                    std::push_heap(heap.begin(), heap.end(), worse_cmp);
+                } else if (worse_cmp(cand, heap.front())) {
+                    std::pop_heap(heap.begin(), heap.end(), worse_cmp);
+                    heap.back() = cand;
+                    std::push_heap(heap.begin(), heap.end(), worse_cmp);
+                }
+                slot = sm.rl_next;
+            }
+            reselect_scored_pages_ += static_cast<uint64_t>(scored);
+        }
+        std::sort(heap.begin(), heap.end(), worse_cmp);
+        std::size_t rescued = 0u;
+        for (std::size_t i = 0u; i < heap.size(); ++i) {
+            out_page_ids[i] = heap[i].page_id;
+            if (out_slots_opt != nullptr) out_slots_opt[i] = heap[i].slot;
+            if (prefetched_sorted_opt != nullptr &&
+                !std::binary_search(prefetched_sorted_opt, prefetched_sorted_opt + n_prefetched, heap[i].page_id)) {
+                ++rescued;
+            }
+        }
+        if (prefetched_sorted_opt != nullptr) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            reselect_rescued_pages_ += static_cast<uint64_t>(rescued);
+        }
+        if (out_rescued_opt != nullptr) *out_rescued_opt = rescued;
+        return heap.size();
+    }
+
+    // In-VRAM Reselect: at Layer L, rescores ONLY this (req_id, layer_id)'s resident
+    // pages in the CLOCK cache using the TRUE query q_real (0 extra DDR5/NVMe reads!).
+    // If index_opt == nullptr, scores directly from the cached page's embedded header centroid.
+    std::size_t reselect_in_cache(
+        uint32_t req_id,
+        uint32_t layer_id,
+        const float q_real[kIndexDim],
+        const MFlashPageIndex* index_opt,
+        std::size_t top_p,
+        uint32_t* out_page_ids,
+        uint32_t* out_slots_opt = nullptr,
+        float radius_alpha = 0.0f,
+        const uint32_t* prefetched_sorted_opt = nullptr,
+        std::size_t n_prefetched = 0u,
+        std::size_t* out_rescued_opt = nullptr)
+    {
+        if (q_real == nullptr || top_p == 0u || out_page_ids == nullptr) return 0u;
+        const QuantizedQuery128 qq = quantize_query_128(q_real);
+        if (qq.non_finite) return 0u;
+
+        struct ReselCand {
+            float    score;
+            uint32_t page_id;
+            uint32_t slot;
+        };
+        auto worse_cmp = [](const ReselCand& a, const ReselCand& b) noexcept {
+            return (a.score != b.score) ? (a.score > b.score) : (a.page_id < b.page_id);
+        };
+
+        std::vector<ReselCand> heap;
+        heap.reserve(top_p);
+        std::size_t scored = 0u;
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            ++reselect_calls_;
+            const auto it = rl_heads_.find(make_rl_key(req_id, layer_id));
+            if (it == rl_heads_.end()) return 0u;
+            uint32_t slot = it->second;
+            const float qsc = qq.q_scale;
+            const float qn_alpha = radius_alpha * qq.q_norm_l2;
+            while (slot != kInvalidSlot) {
+                const SlotMeta& sm = slots_[slot];
+                const uint32_t pid = sm.key.page_id;
+                float sc = 0.0f;
+                if (index_opt != nullptr && pid < index_opt->num_pages()) {
+                    sc = index_opt->score_page(pid, qq, radius_alpha);
+                } else {
+                    const MFlashPageHeader& hdr = pages_[slot].header;
+                    const int32_t d_i32 = dot_i8_128(hdr.centroid, qq);
+                    sc = static_cast<float>(d_i32) * (qsc * hdr.centroid_scale) + qn_alpha * hdr.centroid_radius;
+                }
+                ++scored;
+                const ReselCand cand{sc, pid, slot};
+                if (heap.size() < top_p) {
+                    heap.push_back(cand);
+                    std::push_heap(heap.begin(), heap.end(), worse_cmp);
+                } else if (worse_cmp(cand, heap.front())) {
+                    std::pop_heap(heap.begin(), heap.end(), worse_cmp);
+                    heap.back() = cand;
+                    std::push_heap(heap.begin(), heap.end(), worse_cmp);
+                }
+                slot = sm.rl_next;
+            }
+            reselect_scored_pages_ += static_cast<uint64_t>(scored);
+        }
+
+        std::sort(heap.begin(), heap.end(), worse_cmp);
+        std::size_t rescued = 0u;
+        for (std::size_t i = 0u; i < heap.size(); ++i) {
+            out_page_ids[i] = heap[i].page_id;
+            if (out_slots_opt != nullptr) out_slots_opt[i] = heap[i].slot;
+            if (prefetched_sorted_opt != nullptr) {
+                if (!std::binary_search(
+                        prefetched_sorted_opt, prefetched_sorted_opt + n_prefetched, heap[i].page_id)) {
+                    ++rescued;
+                }
+            }
+        }
+        if (prefetched_sorted_opt != nullptr) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            reselect_rescued_pages_ += static_cast<uint64_t>(rescued);
+        }
+        if (out_rescued_opt != nullptr) *out_rescued_opt = rescued;
+        return heap.size();
+    }
+
+    ClockCacheStats stats() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        ClockCacheStats s{};
+        s.lookups = lookups_;
+        s.hits = hits_;
+        s.misses = misses_;
+        s.inserts = inserts_;
+        s.evictions = evictions_;
+        s.pin_skips = pin_skips_;
+        s.all_pinned_failures = all_pinned_failures_;
+        s.reselect_calls = reselect_calls_;
+        s.reselect_scored_pages = reselect_scored_pages_;
+        s.reselect_rescued_pages = reselect_rescued_pages_;
+        s.resident_pages = resident_pages_;
+        s.pinned_pages = pinned_pages_;
+        s.capacity_pages = capacity_;
+        return s;
+    }
+
+private:
+    static constexpr std::size_t kInvalidTableIdx = std::numeric_limits<std::size_t>::max();
+
+    struct HashEntry {
+        PageKey  key{};
+        uint64_t hash     = 0u;
+        uint32_t slot     = kInvalidSlot;
+        uint8_t  occupied = 0u;
+    };
+
+    struct SlotMeta {
+        PageKey  key{};
+        uint32_t pin_count = 0u;
+        uint32_t rl_prev   = kInvalidSlot;
+        uint32_t rl_next   = kInvalidSlot;
+        uint8_t  valid     = 0u;
+        uint8_t  ref       = 0u;
+    };
+
+    static uint64_t make_rl_key(uint32_t req_id, uint32_t layer_id) noexcept {
+        return (static_cast<uint64_t>(req_id) << 32) | static_cast<uint64_t>(layer_id);
+    }
+
+    std::size_t hash_find_unlocked(const PageKey& key) const noexcept {
+        const uint64_t h = hash_page_key(key);
+        std::size_t idx = static_cast<std::size_t>(h) & table_mask_;
+        for (;;) {
+            const HashEntry& e = table_[idx];
+            if (!e.occupied) return kInvalidTableIdx;
+            if (e.hash == h && e.key == key) return idx;
+            idx = (idx + 1u) & table_mask_;
+        }
+    }
+
+    void hash_insert_unlocked(const PageKey& key, uint64_t h, uint32_t slot) noexcept {
+        std::size_t idx = static_cast<std::size_t>(h) & table_mask_;
+        while (table_[idx].occupied) {
+            idx = (idx + 1u) & table_mask_;
+        }
+        table_[idx] = HashEntry{key, h, slot, 1u};
+    }
+
+    // Tombstone-free Knuth backward-shift deletion.
+    void hash_erase_unlocked(const PageKey& key) noexcept {
+        std::size_t i = hash_find_unlocked(key);
+        if (i == kInvalidTableIdx) return;
+        std::size_t j = (i + 1u) & table_mask_;
+        while (table_[j].occupied) {
+            const std::size_t home = static_cast<std::size_t>(table_[j].hash) & table_mask_;
+            const bool should_move = (i < j) ? (home <= i || home > j) : (home <= i && home > j);
+            if (should_move) {
+                table_[i] = table_[j];
+                i = j;
+            }
+            j = (j + 1u) & table_mask_;
+        }
+        table_[i].occupied = 0u;
+        table_[i].slot = kInvalidSlot;
+    }
+
+    void rl_list_insert_unlocked(uint32_t slot) noexcept {
+        const uint64_t rlk = make_rl_key(slots_[slot].key.req_id, slots_[slot].key.layer_id);
+        slots_[slot].rl_prev = kInvalidSlot;
+        const auto it = rl_heads_.find(rlk);
+        if (it == rl_heads_.end()) {
+            slots_[slot].rl_next = kInvalidSlot;
+            rl_heads_[rlk] = slot;
+        } else {
+            const uint32_t old_head = it->second;
+            slots_[slot].rl_next = old_head;
+            if (old_head != kInvalidSlot) slots_[old_head].rl_prev = slot;
+            it->second = slot;
+        }
+    }
+
+    void rl_list_remove_unlocked(uint32_t slot) noexcept {
+        const uint64_t rlk = make_rl_key(slots_[slot].key.req_id, slots_[slot].key.layer_id);
+        const uint32_t prev = slots_[slot].rl_prev;
+        const uint32_t next = slots_[slot].rl_next;
+        if (prev != kInvalidSlot) {
+            slots_[prev].rl_next = next;
+        } else {
+            const auto it = rl_heads_.find(rlk);
+            if (it != rl_heads_.end()) {
+                if (next == kInvalidSlot) rl_heads_.erase(it);
+                else it->second = next;
+            }
+        }
+        if (next != kInvalidSlot) slots_[next].rl_prev = prev;
+        slots_[slot].rl_prev = kInvalidSlot;
+        slots_[slot].rl_next = kInvalidSlot;
+    }
+
+    uint32_t clock_evict_unlocked(PageKey* out_evicted_key) noexcept {
+        // Two full sweeps cover ref=1 -> ref=0 -> evict; fail closed if all pinned.
+        const std::size_t max_steps = capacity_ * 2u;
+        for (std::size_t step = 0u; step < max_steps; ++step) {
+            const uint32_t slot = static_cast<uint32_t>(clock_hand_);
+            clock_hand_ = (clock_hand_ + 1u) % capacity_;
+            SlotMeta& sm = slots_[slot];
+            if (!sm.valid) continue;
+            if (sm.pin_count > 0u) {
+                ++pin_skips_;
+                continue;
+            }
+            if (sm.ref != 0u) {
+                sm.ref = 0u;
+                continue;
+            }
+            if (out_evicted_key != nullptr) *out_evicted_key = sm.key;
+            rl_list_remove_unlocked(slot);
+            hash_erase_unlocked(sm.key);
+            sm.valid = 0u;
+            --resident_pages_;
+            ++evictions_;
+            return slot;
+        }
+        return kInvalidSlot;
+    }
+
+    std::size_t                       capacity_ = 0u;
+    std::size_t                       table_cap_ = 0u;
+    std::size_t                       table_mask_ = 0u;
+    MFlashKvPage4K*                   pages_ = nullptr;
+    mutable std::mutex                mtx_;
+    std::vector<SlotMeta>             slots_;
+    std::vector<HashEntry>            table_;
+    std::vector<uint32_t>             free_slots_;
+    std::unordered_map<uint64_t, uint32_t> rl_heads_;
+    std::size_t                       clock_hand_ = 0u;
+    std::size_t                       resident_pages_ = 0u;
+    std::size_t                       pinned_pages_ = 0u;
+    uint64_t                          lookups_ = 0u;
+    uint64_t                          hits_ = 0u;
+    uint64_t                          misses_ = 0u;
+    uint64_t                          inserts_ = 0u;
+    uint64_t                          evictions_ = 0u;
+    uint64_t                          pin_skips_ = 0u;
+    uint64_t                          all_pinned_failures_ = 0u;
+    uint64_t                          reselect_calls_ = 0u;
+    uint64_t                          reselect_scored_pages_ = 0u;
+    uint64_t                          reselect_rescued_pages_ = 0u;
+};
+
+// ============================================================================
+// 4. Storage Tiers (DDR5 THP + Real NVMe File pread/pwrite) & AsyncPrefetchQueue
+// ============================================================================
+
+class Ddr5Tier {
+public:
+    Ddr5Tier() = default;
+    ~Ddr5Tier() noexcept { release(); }
+
+    Ddr5Tier(const Ddr5Tier&) = delete;
+    Ddr5Tier& operator=(const Ddr5Tier&) = delete;
+
+    bool allocate(std::size_t num_pages, bool try_thp = true) noexcept {
+        release();
+        if (num_pages == 0u) return false;
+        const std::size_t bytes = num_pages * kPageBytes;
+#if NC_MFLASH_POSIX
+        void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return false;
+        if (try_thp) {
+#if defined(MADV_HUGEPAGE)
+            (void)::madvise(p, bytes, MADV_HUGEPAGE);
+#endif
+        }
+        pages_ = static_cast<MFlashKvPage4K*>(p);
+        mmap_backed_ = true;
+#else
+        (void)try_thp;
+        void* p = ::operator new(bytes, std::align_val_t{kPageBytes}, std::nothrow);
+        if (!p) return false;
+        pages_ = static_cast<MFlashKvPage4K*>(p);
+        mmap_backed_ = false;
+#endif
+        owns_ = true;
+        num_pages_ = num_pages;
+        bytes_ = bytes;
+        return true;
+    }
+
+    void attach_external(MFlashKvPage4K* ptr, std::size_t num_pages) noexcept {
+        release();
+        pages_ = ptr;
+        num_pages_ = num_pages;
+        bytes_ = num_pages * kPageBytes;
+        owns_ = false;
+        mmap_backed_ = false;
+    }
+
+    void release() noexcept {
+        if (owns_ && pages_ != nullptr) {
+#if NC_MFLASH_POSIX
+            if (mmap_backed_) {
+                (void)::munmap(pages_, bytes_);
+            } else {
+                ::operator delete(static_cast<void*>(pages_), std::align_val_t{kPageBytes});
+            }
+#else
+            ::operator delete(static_cast<void*>(pages_), std::align_val_t{kPageBytes});
+#endif
+        }
+        pages_ = nullptr;
+        num_pages_ = 0u;
+        bytes_ = 0u;
+        owns_ = false;
+        mmap_backed_ = false;
+    }
+
+    std::size_t num_pages() const noexcept { return num_pages_; }
+    std::size_t bytes() const noexcept     { return bytes_; }
+    MFlashKvPage4K* data() noexcept        { return pages_; }
+    const MFlashKvPage4K* data() const noexcept { return pages_; }
+
+    bool read_page(uint32_t page_id, MFlashKvPage4K* dst) const noexcept {
+        if (!pages_ || !dst || static_cast<std::size_t>(page_id) >= num_pages_) return false;
+        std::memcpy(dst, pages_ + page_id, kPageBytes);
+        return true;
+    }
+
+    bool write_page(uint32_t page_id, const MFlashKvPage4K* src) noexcept {
+        if (!pages_ || !src || static_cast<std::size_t>(page_id) >= num_pages_) return false;
+        std::memcpy(pages_ + page_id, src, kPageBytes);
+        return true;
+    }
+
+private:
+    MFlashKvPage4K* pages_ = nullptr;
+    std::size_t     num_pages_ = 0u;
+    std::size_t     bytes_ = 0u;
+    bool            owns_ = false;
+    bool            mmap_backed_ = false;
+};
+
+class NvmeFileTier {
+public:
+    NvmeFileTier() = default;
+    ~NvmeFileTier() noexcept { close(); }
+
+    NvmeFileTier(const NvmeFileTier&) = delete;
+    NvmeFileTier& operator=(const NvmeFileTier&) = delete;
+
+    bool open(const std::string& path, std::size_t num_pages, bool create_truncate = true, bool prefer_o_direct = true) noexcept {
+        close();
+#if NC_MFLASH_POSIX
+        path_ = path;
+        int flags = O_RDWR | (create_truncate ? (O_CREAT | O_TRUNC) : 0);
+        bool direct = false;
+#if defined(O_DIRECT)
+        if (prefer_o_direct) {
+            fd_ = ::open(path.c_str(), flags | O_DIRECT, 0644);
+            if (fd_ >= 0) {
+                direct = true;
+            }
+        }
+#else
+        (void)prefer_o_direct;
+#endif
+        if (fd_ < 0) {
+            fd_ = ::open(path.c_str(), flags, 0644);
+            if (fd_ < 0) return false;
+        }
+        const off_t target_bytes = static_cast<off_t>(num_pages * kPageBytes);
+        if (create_truncate) {
+            if (::ftruncate(fd_, target_bytes) != 0) {
+                close();
+                return false;
+            }
+        }
+        num_pages_ = num_pages;
+        using_o_direct_ = direct;
+        return true;
+#else
+        (void)path; (void)num_pages; (void)create_truncate; (void)prefer_o_direct;
+        return false;
+#endif
+    }
+
+    void close() noexcept {
+#if NC_MFLASH_POSIX
+        if (fd_ >= 0) {
+            (void)::close(fd_);
+            fd_ = -1;
+        }
+#endif
+        num_pages_ = 0u;
+        using_o_direct_ = false;
+    }
+
+    bool is_open() const noexcept        { return fd_ >= 0; }
+    bool using_o_direct() const noexcept { return using_o_direct_; }
+    std::size_t num_pages() const noexcept { return num_pages_; }
+    const std::string& path() const noexcept { return path_; }
+
+    bool drop_os_cache() const noexcept {
+#if NC_MFLASH_POSIX && defined(POSIX_FADV_DONTNEED)
+        if (fd_ < 0) return false;
+        return ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED) == 0;
+#else
+        return false;
+#endif
+    }
+
+    bool read_page(uint32_t page_id, MFlashKvPage4K* dst) const noexcept {
+#if NC_MFLASH_POSIX
+        if (fd_ < 0 || !dst || static_cast<std::size_t>(page_id) >= num_pages_) return false;
+        const off_t base_off = static_cast<off_t>(page_id) * static_cast<off_t>(kPageBytes);
+        auto* out = reinterpret_cast<uint8_t*>(dst);
+        std::size_t done = 0u;
+        while (done < kPageBytes) {
+            const ssize_t r = ::pread(fd_, out + done, kPageBytes - done, base_off + static_cast<off_t>(done));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) return false;
+            done += static_cast<std::size_t>(r);
+        }
+        return true;
+#else
+        (void)page_id; (void)dst;
+        return false;
+#endif
+    }
+
+    bool write_page(uint32_t page_id, const MFlashKvPage4K* src) noexcept {
+#if NC_MFLASH_POSIX
+        if (fd_ < 0 || !src || static_cast<std::size_t>(page_id) >= num_pages_) return false;
+        const off_t base_off = static_cast<off_t>(page_id) * static_cast<off_t>(kPageBytes);
+        const auto* in = reinterpret_cast<const uint8_t*>(src);
+        std::size_t done = 0u;
+        while (done < kPageBytes) {
+            const ssize_t w = ::pwrite(fd_, in + done, kPageBytes - done, base_off + static_cast<off_t>(done));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            done += static_cast<std::size_t>(w);
+        }
+        return true;
+#else
+        (void)page_id; (void)src;
+        return false;
+#endif
+    }
+
+    bool fsync_file() const noexcept {
+#if NC_MFLASH_POSIX
+        return (fd_ >= 0) && (::fsync(fd_) == 0);
+#else
+        return false;
+#endif
+    }
+
+private:
+    std::string path_;
+    int         fd_ = -1;
+    std::size_t num_pages_ = 0u;
+    bool        using_o_direct_ = false;
+};
+
+using PageReadFn = std::function<bool(uint32_t page_id, MFlashKvPage4K* dst)>;
+
+struct PrefetchBatchHandle {
+    std::atomic<std::size_t> pending{0u};
+    std::atomic<std::size_t> failed{0u};
+    std::atomic<uint64_t>    sum_io_ns{0u};
+    std::chrono::steady_clock::time_point submit_time{};
+    std::size_t total_pages = 0u;
+    std::mutex  done_mtx;
+    std::condition_variable done_cv;
+};
+
+struct PrefetchWaitResult {
+    std::size_t pages_fetched    = 0u;
+    std::size_t pages_failed     = 0u;
+    double      avg_io_us        = 0.0;
+    double      wall_us          = 0.0;
+    double      exposed_stall_us = 0.0;
+};
+
+struct AsyncQueueStats {
+    uint64_t batches_submitted    = 0u;
+    uint64_t pages_fetched        = 0u;
+    uint64_t pages_failed         = 0u;
+    double   total_io_us          = 0.0;
+    double   total_wall_us        = 0.0;
+    double   total_exposed_us     = 0.0;
+    double   max_wall_us          = 0.0;
+    double   max_exposed_us       = 0.0;
+};
+
+class AsyncPrefetchQueue {
+public:
+    explicit AsyncPrefetchQueue(std::size_t num_threads = 4u)
+        : num_threads_(std::clamp<std::size_t>(num_threads, 1u, 8u))
+    {
+        workers_.reserve(num_threads_);
+        for (std::size_t i = 0u; i < num_threads_; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~AsyncPrefetchQueue() noexcept {
+        shutdown();
+    }
+
+    AsyncPrefetchQueue(const AsyncPrefetchQueue&) = delete;
+    AsyncPrefetchQueue& operator=(const AsyncPrefetchQueue&) = delete;
+
+    void shutdown() noexcept {
+        {
+            std::lock_guard<std::mutex> lk(q_mtx_);
+            if (stop_) return;
+            stop_ = true;
+        }
+        q_cv_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+        workers_.clear();
+    }
+
+    std::size_t num_threads() const noexcept { return num_threads_; }
+
+    std::shared_ptr<PrefetchBatchHandle> submit_batch(
+        const uint32_t* page_ids,
+        MFlashKvPage4K* const* dst_ptrs,
+        std::size_t count,
+        const PageReadFn& read_fn)
+    {
+        auto handle = std::make_shared<PrefetchBatchHandle>();
+        handle->submit_time = std::chrono::steady_clock::now();
+        handle->total_pages = count;
+        if (count == 0u || page_ids == nullptr || dst_ptrs == nullptr || !read_fn) {
+            return handle;
+        }
+        handle->pending.store(count, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(q_mtx_);
+            for (std::size_t i = 0u; i < count; ++i) {
+                jobs_.push_back(Job{page_ids[i], dst_ptrs[i], &read_fn, handle});
+            }
+            ++batches_submitted_;
+        }
+        q_cv_.notify_all();
+        return handle;
+    }
+
+    PrefetchWaitResult wait_batch(
+        const std::shared_ptr<PrefetchBatchHandle>& handle,
+        double window_budget_us = 1200.0)
+    {
+        PrefetchWaitResult wr{};
+        if (!handle) return wr;
+        if (handle->total_pages > 0u && handle->pending.load(std::memory_order_acquire) > 0u) {
+            std::unique_lock<std::mutex> lk(handle->done_mtx);
+            handle->done_cv.wait(lk, [&]() {
+                return handle->pending.load(std::memory_order_acquire) == 0u;
+            });
+        }
+        const auto now = std::chrono::steady_clock::now();
+        wr.wall_us = std::chrono::duration<double, std::micro>(now - handle->submit_time).count();
+        wr.pages_failed = handle->failed.load(std::memory_order_relaxed);
+        wr.pages_fetched = (handle->total_pages >= wr.pages_failed)
+            ? (handle->total_pages - wr.pages_failed)
+            : 0u;
+        const double io_us = static_cast<double>(handle->sum_io_ns.load(std::memory_order_relaxed)) * 1e-3;
+        wr.avg_io_us = (handle->total_pages > 0u) ? (io_us / static_cast<double>(handle->total_pages)) : 0.0;
+        wr.exposed_stall_us = std::max(0.0, wr.wall_us - window_budget_us);
+
+        {
+            std::lock_guard<std::mutex> lk(stats_mtx_);
+            pages_fetched_ += static_cast<uint64_t>(wr.pages_fetched);
+            pages_failed_ += static_cast<uint64_t>(wr.pages_failed);
+            total_io_us_ += io_us;
+            total_wall_us_ += wr.wall_us;
+            total_exposed_us_ += wr.exposed_stall_us;
+            if (wr.wall_us > max_wall_us_) max_wall_us_ = wr.wall_us;
+            if (wr.exposed_stall_us > max_exposed_us_) max_exposed_us_ = wr.exposed_stall_us;
+        }
+        return wr;
+    }
+
+    AsyncQueueStats stats() const noexcept {
+        AsyncQueueStats s{};
+        {
+            std::lock_guard<std::mutex> lk(q_mtx_);
+            s.batches_submitted = batches_submitted_;
+        }
+        {
+            std::lock_guard<std::mutex> lk(stats_mtx_);
+            s.pages_fetched = pages_fetched_;
+            s.pages_failed = pages_failed_;
+            s.total_io_us = total_io_us_;
+            s.total_wall_us = total_wall_us_;
+            s.total_exposed_us = total_exposed_us_;
+            s.max_wall_us = max_wall_us_;
+            s.max_exposed_us = max_exposed_us_;
+        }
+        return s;
+    }
+
+private:
+    struct Job {
+        uint32_t                             page_id;
+        MFlashKvPage4K*                      dst;
+        const PageReadFn*                    read_fn;
+        std::shared_ptr<PrefetchBatchHandle> handle;
+    };
+
+    void worker_loop() noexcept {
+        for (;;) {
+            Job job{};
+            {
+                std::unique_lock<std::mutex> lk(q_mtx_);
+                q_cv_.wait(lk, [&]() { return stop_ || !jobs_.empty(); });
+                if (stop_ && jobs_.empty()) return;
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = (*job.read_fn)(job.page_id, job.dst);
+            const auto t1 = std::chrono::steady_clock::now();
+            const uint64_t ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+            job.handle->sum_io_ns.fetch_add(ns, std::memory_order_relaxed);
+            if (!ok) job.handle->failed.fetch_add(1u, std::memory_order_relaxed);
+            if (job.handle->pending.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                std::lock_guard<std::mutex> dlk(job.handle->done_mtx);
+                job.handle->done_cv.notify_all();
+            }
+        }
+    }
+
+    std::size_t             num_threads_ = 4u;
+    std::vector<std::thread> workers_;
+    mutable std::mutex      q_mtx_;
+    std::condition_variable q_cv_;
+    std::deque<Job>         jobs_;
+    bool                    stop_ = false;
+    uint64_t                batches_submitted_ = 0u;
+
+    mutable std::mutex      stats_mtx_;
+    uint64_t                pages_fetched_ = 0u;
+    uint64_t                pages_failed_ = 0u;
+    double                  total_io_us_ = 0.0;
+    double                  total_wall_us_ = 0.0;
+    double                  total_exposed_us_ = 0.0;
+    double                  max_wall_us_ = 0.0;
+    double                  max_exposed_us_ = 0.0;
+};
+
+} // namespace hf::nemochonk::mflashkv

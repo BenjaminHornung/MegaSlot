@@ -659,6 +659,49 @@ __device__ __forceinline__ uint32_t exl3_bf_load_u32_gptr(exl3_sgpr_gptr_u32 tpg
 #endif
 }
 
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b32) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b64) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__) || \
+     defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+#define EXL3_HAS_RAW_BUF_B32_B64 1
+using exl3_buf_rsrc_u32_t = __amdgpu_buffer_rsrc_t;
+__device__ __forceinline__ exl3_buf_rsrc_u32_t exl3_make_buf_rsrc_u32(const uint32_t* p) {
+    const exl3_sgpr_gptr_u32 gp = exl3_to_sgpr_gptr(p);
+    return __builtin_amdgcn_make_buffer_rsrc(
+        const_cast<uint32_t __attribute__((address_space(1)))*>(gp), 0, 0xFFFFFFFFu, 0x31004000u);
+}
+__device__ __forceinline__ uint32_t exl3_bf_load_u32_rsrc(
+    exl3_buf_rsrc_u32_t rsrc, uint32_t dword_off, uint32_t soff_b) {
+    return __builtin_amdgcn_raw_buffer_load_b32(rsrc, dword_off << 2, soff_b, 0);
+}
+__device__ __forceinline__ void exl3_bf_load_u64_rsrc(
+    exl3_buf_rsrc_u32_t rsrc, uint32_t dword_off, uint32_t soff_b, uint32_t& d0, uint32_t& d1) {
+    typedef uint32_t u32x2_t __attribute__((ext_vector_type(2)));
+    const u32x2_t v = __builtin_amdgcn_raw_buffer_load_b64(rsrc, dword_off << 2, soff_b, 0);
+    d0 = v[0];
+    d1 = v[1];
+}
+#else
+#define EXL3_HAS_RAW_BUF_B32_B64 0
+#endif
+
+__device__ __forceinline__ void exl3_bf_load_u64_gptr(
+    exl3_sgpr_gptr_u32 tpg, uint32_t dword_off, uint32_t& d0, uint32_t& d1) {
+#if EXL3_HAS_RAW_BUF_B32_B64
+    const __amdgpu_buffer_rsrc_t rsrc = __builtin_amdgcn_make_buffer_rsrc(
+        const_cast<uint32_t __attribute__((address_space(1)))*>(tpg), 0, 0xFFFFFFFFu, 0x31004000u);
+    exl3_bf_load_u64_rsrc(rsrc, dword_off, 0u, d0, d1);
+#else
+    typedef uint64_t __attribute__((aligned(4))) u64_a4_t;
+    const uint64_t v = *reinterpret_cast<const u64_a4_t*>(tpg + dword_off);
+    d0 = static_cast<uint32_t>(v);
+    d1 = static_cast<uint32_t>(v >> 32);
+#endif
+}
+
 // 5 bpw coalesced fetch. The 40-word tile splits into 8 groups of 4 lanes; lane L = 4j + r loads the word
 // pair {5j + r, 5j + r + 1} with one 8-byte load. Its two 31-bit windows then need at most one extra word,
 // 5j - 1 (r = 0) or 5j (r = 1), and lane L - 1 already holds it: one ds_bpermute replaces 4 gather loads.
@@ -716,7 +759,7 @@ __device__ __forceinline__ void exl3_bf_prefetch_1tile_gptr(
         d0 = exl3_bf_load_u32_gptr(tpg, pl.off[0]);
         d1 = exl3_bf_load_u32_gptr(tpg, pl.off[1]);
     } else if constexpr (K_BITS == 2) {
-        d0 = (lane_id < 16) ? tpg[static_cast<uint32_t>(lane_id)] : 0u;
+        d0 = (lane_id < 16) ? exl3_bf_load_u32_gptr(tpg, static_cast<uint32_t>(lane_id)) : 0u;
     } else if constexpr (K_BITS == 25 || K_BITS == 3) {
         // pl.off[2] is always either pl.off[0] (sh[0] >= 14) or pl.off[1] (sh[0] < 14): 2 loads only!
         d0 = exl3_bf_load_u32_gptr(tpg, pl.off[0]);
@@ -726,16 +769,43 @@ __device__ __forceinline__ void exl3_bf_prefetch_1tile_gptr(
         d1 = exl3_bf_load_u32_gptr(tpg, pl.off[1]);
         d2 = exl3_bf_load_u32_gptr(tpg, pl.off[2]);
     } else if constexpr (K_BITS == 4) {
-        d0 = tpg[static_cast<uint32_t>(lane_id)];
+        d0 = exl3_bf_load_u32_gptr(tpg, static_cast<uint32_t>(lane_id));
     } else if constexpr (K_BITS == 5) {
         (void)d2; (void)d3;
-        exl3_bf5_load(tpg, lane_id, d0, d1);
+        exl3_bf_load_u64_gptr(tpg, exl3_bf5_word_off(lane_id), d0, d1);
     } else if constexpr (K_BITS == 8) {
-        const uint64_t v8 = reinterpret_cast<exl3_sgpr_gptr_u64>(tpg)[static_cast<uint32_t>(lane_id)];
-        d0 = static_cast<uint32_t>(v8);
-        d1 = static_cast<uint32_t>(v8 >> 32);
+        exl3_bf_load_u64_gptr(tpg, static_cast<uint32_t>(lane_id) << 1, d0, d1);
     }
 }
+
+#if EXL3_HAS_RAW_BUF_B32_B64
+template <int K_BITS>
+__device__ __forceinline__ void exl3_bf_prefetch_1tile_rsrc(
+    exl3_buf_rsrc_u32_t rsrc, uint32_t soff_b, int lane_id, const BiasFreeLanePlan<K_BITS>& pl,
+    uint32_t& d0, uint32_t& d1, uint32_t& d2, uint32_t& d3
+) {
+    if constexpr (K_BITS == 1 || K_BITS == 15) {
+        d0 = exl3_bf_load_u32_rsrc(rsrc, pl.off[0], soff_b);
+        d1 = exl3_bf_load_u32_rsrc(rsrc, pl.off[1], soff_b);
+    } else if constexpr (K_BITS == 2) {
+        d0 = (lane_id < 16) ? exl3_bf_load_u32_rsrc(rsrc, static_cast<uint32_t>(lane_id), soff_b) : 0u;
+    } else if constexpr (K_BITS == 25 || K_BITS == 3) {
+        d0 = exl3_bf_load_u32_rsrc(rsrc, pl.off[0], soff_b);
+        d1 = exl3_bf_load_u32_rsrc(rsrc, pl.off[1], soff_b);
+    } else if constexpr (K_BITS == 35 || K_BITS == 6) {
+        d0 = exl3_bf_load_u32_rsrc(rsrc, pl.off[0], soff_b);
+        d1 = exl3_bf_load_u32_rsrc(rsrc, pl.off[1], soff_b);
+        d2 = exl3_bf_load_u32_rsrc(rsrc, pl.off[2], soff_b);
+    } else if constexpr (K_BITS == 4) {
+        d0 = exl3_bf_load_u32_rsrc(rsrc, static_cast<uint32_t>(lane_id), soff_b);
+    } else if constexpr (K_BITS == 5) {
+        (void)d2; (void)d3;
+        exl3_bf_load_u64_rsrc(rsrc, exl3_bf5_word_off(lane_id), soff_b, d0, d1);
+    } else if constexpr (K_BITS == 8) {
+        exl3_bf_load_u64_rsrc(rsrc, static_cast<uint32_t>(lane_id) << 1, soff_b, d0, d1);
+    }
+}
+#endif
 
 template <int K_BITS>
 __device__ __forceinline__ void exl3_bf_prefetch_1tile(
@@ -868,6 +938,45 @@ __device__ __forceinline__ wmma_fv8_t wmma_f16_f32_fast(wmma_hv_t a, wmma_hv_t b
 #endif
 }
 
+// ROCm/hrx-system#3582 bank-conflict-free v_wmma_f32_16x16x16_f16 for DB prefill (2x4 tile).
+// Matches proven nemochonk_moe_pool.cu:3645-3669 bank coloring:
+//   C/D: wacc[0..1][0..3] in v[0:63]   (8-VGPR aligned -> bank 0; C+1 -> bank 1)
+//   A  : fa[0..1]         in v[66:81]  (v[66:73], v[74:81] -> bank 2)
+//   B  : fb[0..3]         in v[83:114] (v[83:90]..v[107:114] -> bank 3; eliminates v_dual_mov copies!)
+// Keeps v64, v65, v82 free as scalar gaps.
+#define EXL3_DB_WMMA_BF_CASE(MVAL, NVAL, AVAL, BVAL, CR, AR, BR) \
+    if constexpr (MI == (MVAL) && NI == (NVAL) && A_SLOT == (AVAL) && B_SLOT == (BVAL)) { \
+        asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+{" CR "}"(c) : "{" AR "}"(a), "{" BR "}"(b)); \
+    }
+
+template <int MI, int NI, int A_SLOT = MI, int B_SLOT = NI>
+__device__ __forceinline__ wmma_fv8_t exl3_wmma_f16_f32_db_bank_free(
+    wmma_hv_t a, wmma_hv_t b, wmma_fv8_t c) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(NEFON_DISABLE_WMMA_BANK_COLOR) && ( \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__))
+    static_assert(MI >= 0 && MI < 2 && NI >= 0 && NI < 4 && A_SLOT >= 0 && A_SLOT < 2 && B_SLOT >= 0 && B_SLOT < 4,
+                  "Invalid DB WMMA bank-colored register slot");
+    EXL3_DB_WMMA_BF_CASE(0, 0, 0, 0, "v[0:7]",   "v[66:73]", "v[83:90]")
+    else EXL3_DB_WMMA_BF_CASE(0, 1, 0, 1, "v[8:15]",  "v[66:73]", "v[91:98]")
+    else EXL3_DB_WMMA_BF_CASE(0, 2, 0, 0, "v[16:23]", "v[66:73]", "v[83:90]")
+    else EXL3_DB_WMMA_BF_CASE(0, 3, 0, 1, "v[24:31]", "v[66:73]", "v[91:98]")
+    else EXL3_DB_WMMA_BF_CASE(0, 2, 0, 2, "v[16:23]", "v[66:73]", "v[99:106]")
+    else EXL3_DB_WMMA_BF_CASE(0, 3, 0, 3, "v[24:31]", "v[66:73]", "v[107:114]")
+    else EXL3_DB_WMMA_BF_CASE(1, 0, 1, 0, "v[32:39]", "v[74:81]", "v[83:90]")
+    else EXL3_DB_WMMA_BF_CASE(1, 1, 1, 1, "v[40:47]", "v[74:81]", "v[91:98]")
+    else EXL3_DB_WMMA_BF_CASE(1, 2, 1, 0, "v[48:55]", "v[74:81]", "v[83:90]")
+    else EXL3_DB_WMMA_BF_CASE(1, 3, 1, 1, "v[56:63]", "v[74:81]", "v[91:98]")
+    else EXL3_DB_WMMA_BF_CASE(1, 2, 1, 2, "v[48:55]", "v[74:81]", "v[99:106]")
+    else EXL3_DB_WMMA_BF_CASE(1, 3, 1, 3, "v[56:63]", "v[74:81]", "v[107:114]")
+    else { c = wmma_f16_f32_fast(a, b, c); }
+    return c;
+#else
+    return wmma_f16_f32_fast(a, b, c);
+#endif
+}
+#undef EXL3_DB_WMMA_BF_CASE
+
 // Clean wrapper: keeps proven bit-exact v_mul_lo_u32 + v_dot4_i32_iu8 decode path.
 // (u24 split was proven bit-exact but A/B tested slower on gfx1100.)
 __device__ __forceinline__ void dq8_mul1_4bit_reg_fast(
@@ -935,6 +1044,37 @@ __device__ __forceinline__ wmma_hv_t ld_wmma_hv_swz(const half* row_ptr, int row
     const wmma_u32x8_t v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
     return __builtin_bit_cast(wmma_hv_t, v);
 #endif
+}
+
+// Execute 2x4 BM=256 K-step with preloaded fa[0..1] + fb[0] and 4 bank-3 B slots (v[83:114], 0 copies).
+// Matches proven nemochonk_moe_pool.cu:3652-3659 layout (all 4 ds_load_b128 issue into final B slots).
+// BANK_COLOR=false keeps unpinned fb[2] ping-pong (used only for !BIAS_FREE 1b/2b to avoid 40B spills).
+template <bool BANK_COLOR = true>
+__device__ __forceinline__ void exl3_db_bm256_wmma_from_preloaded(
+    const half (&sB)[128][32], int br0, int l16, int ks,
+    const wmma_hv_t (&fa)[2], wmma_hv_t (&fb)[2], wmma_fv8_t (&wacc)[2][4]
+) {
+    if constexpr (BANK_COLOR) {
+        const wmma_hv_t fb1 = ld_wmma_hv_swz(&sB[br0 + 16][0], l16, ks);
+        const wmma_hv_t fb2 = ld_wmma_hv_swz(&sB[br0 + 32][0], l16, ks);
+        const wmma_hv_t fb3 = ld_wmma_hv_swz(&sB[br0 + 48][0], l16, ks);
+        wacc[0][0] = exl3_wmma_f16_f32_db_bank_free<0, 0, 0, 0>(fa[0], fb[0], wacc[0][0]);
+        wacc[1][0] = exl3_wmma_f16_f32_db_bank_free<1, 0, 1, 0>(fa[1], fb[0], wacc[1][0]);
+        wacc[0][1] = exl3_wmma_f16_f32_db_bank_free<0, 1, 0, 1>(fa[0], fb1,   wacc[0][1]);
+        wacc[1][1] = exl3_wmma_f16_f32_db_bank_free<1, 1, 1, 1>(fa[1], fb1,   wacc[1][1]);
+        wacc[0][2] = exl3_wmma_f16_f32_db_bank_free<0, 2, 0, 2>(fa[0], fb2,   wacc[0][2]);
+        wacc[1][2] = exl3_wmma_f16_f32_db_bank_free<1, 2, 1, 2>(fa[1], fb2,   wacc[1][2]);
+        wacc[0][3] = exl3_wmma_f16_f32_db_bank_free<0, 3, 0, 3>(fa[0], fb3,   wacc[0][3]);
+        wacc[1][3] = exl3_wmma_f16_f32_db_bank_free<1, 3, 1, 3>(fa[1], fb3,   wacc[1][3]);
+    } else {
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            if (ni + 1 < 4) fb[(ni + 1) & 1] = ld_wmma_hv_swz(&sB[br0 + (ni + 1) * 16][0], l16, ks);
+            const wmma_hv_t fbc = fb[ni & 1];
+            wacc[0][ni] = wmma_f16_f32_fast(fa[0], fbc, wacc[0][ni]);
+            wacc[1][ni] = wmma_f16_f32_fast(fa[1], fbc, wacc[1][ni]);
+        }
+    }
 }
 
 __device__ __forceinline__ void dq8_mul1_2bit_from_reg_fast(
@@ -1796,7 +1936,13 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
     const half* ap0 = a_ptr[0] + BK;
     const half* ap1 = a_ptr[1] + BK;
     const uint32_t* tp_n = tp_col + kt_stride_2;
+#if EXL3_HAS_RAW_BUF_B32_B64
+    const exl3_buf_rsrc_u32_t tp_rsrc = exl3_make_buf_rsrc_u32(tp_n);
+    const uint32_t tp_step_b = static_cast<uint32_t>(kt_stride_2 * sizeof(uint32_t));
+    uint32_t tp_soff_b = 0u;
+#else
     exl3_sgpr_gptr_u32 tpg_n = BIAS_FREE ? exl3_to_sgpr_gptr(tp_n) : nullptr;
+#endif
     int buf = 0;
 
     // W20-1: one set of prefetch registers, refilled in place. The tile for step kb+64 is issued right
@@ -1808,12 +1954,18 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
     // W27-4: On FULL_M=true path, use warp-uniform SGPR base pointers (ap0_u4/ap1_u4) with one shared
     // 32-bit v_off (kills 4x v_add_co/v_add_co_ci + 3 VGPRs/step) and compile-time 2-step CUR/NXT unroll
     // (kills 12x v_lshl_or/v_add_nc LDS offset VALUs/step via constant hardware ds_* offset immediates).
+    // W30-LA: All BIAS_FREE trellis loads (incl. 2/4/5/8) use SGPR raw_buffer_load_b32/b64 + scalar soff_b,
+    // and all 2x4 BM=256 WMMAs use #3582 bank-colored v[0:63]/v[66:81]/v[83:98] with ping-ponged fb[2].
     uint4 a_reg[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
     uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
     auto issue_prefetch_tail = [&]() {
         // Rows past M alias row 0 (a_ptr = x_rot), so the load is always valid; step() zeroes them.
         if constexpr (BIAS_FREE) {
+#if EXL3_HAS_RAW_BUF_B32_B64
+            exl3_bf_prefetch_1tile_rsrc<K_BITS>(tp_rsrc, tp_soff_b, lane_id, bf_pl, d0, d1, d2, d3);
+#else
             exl3_bf_prefetch_1tile_gptr<K_BITS>(tpg_n, lane_id, bf_pl, d0, d1, d2, d3);
+#endif
             exl3_sched_barrier_relaxed(); // keep LLVM from clustering the A loads ahead of the trellis
             a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
             a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
@@ -1829,20 +1981,14 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
         const int rt_nxt = (CUR >= 0) ? (cur ^ 1) : (buf ^ 1);
         if constexpr (CUR < 0) buf = rt_nxt;
 
-        // ks = 0 WMMA with ping-pong fb
+        // ks = 0 WMMA with ping-pong fb (bank-colored #3582)
         {
             wmma_hv_t fa[2];
             fa[0] = ld_wmma_hv_swz(&smem.gemm.A[rt_cur][ar0][0], l16, 0);
             fa[1] = ld_wmma_hv_swz(&smem.gemm.A[rt_cur][128 + ar0][0], l16, 0);
             wmma_hv_t fb[2];
             fb[0] = ld_wmma_hv_swz(&smem.gemm.B[rt_cur][br0][0], l16, 0);
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                if (ni + 1 < 4) fb[(ni + 1) & 1] = ld_wmma_hv_swz(&smem.gemm.B[rt_cur][br0 + (ni + 1) * 16][0], l16, 0);
-                const wmma_hv_t fbc = fb[ni & 1];
-                wacc[0][ni] = wmma_f16_f32_fast(fa[0], fbc, wacc[0][ni]);
-                wacc[1][ni] = wmma_f16_f32_fast(fa[1], fbc, wacc[1][ni]);
-            }
+            exl3_db_bm256_wmma_from_preloaded<BIAS_FREE || (K_BITS != 1 && K_BITS != 2)>(smem.gemm.B[rt_cur], br0, l16, 0, fa, fb, wacc);
         }
         exl3_sched_barrier();
 
@@ -1898,20 +2044,21 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
         }
         exl3_sched_barrier();
         if constexpr (HAS_NEXT) {
-            if constexpr (BIAS_FREE) tpg_n += kt_stride_2;
-            else                     tp_n  += kt_stride_2;
+            if constexpr (BIAS_FREE) {
+#if EXL3_HAS_RAW_BUF_B32_B64
+                tp_soff_b += tp_step_b;
+#else
+                tpg_n += kt_stride_2;
+#endif
+            } else {
+                tp_n += kt_stride_2;
+            }
             pf_fn();
         }
         exl3_sched_barrier_relaxed();
 
-        // ks = 1 WMMA with ping-pong fb
-        #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            if (ni + 1 < 4) fb1[(ni + 1) & 1] = ld_wmma_hv_swz(&smem.gemm.B[rt_cur][br0 + (ni + 1) * 16][0], l16, 1);
-            const wmma_hv_t fbc = fb1[ni & 1];
-            wacc[0][ni] = wmma_f16_f32_fast(fa1[0], fbc, wacc[0][ni]);
-            wacc[1][ni] = wmma_f16_f32_fast(fa1[1], fbc, wacc[1][ni]);
-        }
+        // ks = 1 WMMA with ping-pong fb (bank-colored #3582)
+        exl3_db_bm256_wmma_from_preloaded<BIAS_FREE || (K_BITS != 1 && K_BITS != 2)>(smem.gemm.B[rt_cur], br0, l16, 1, fa1, fb1, wacc);
         cta_lds_barrier();
     };
     if (K > BK) {
@@ -1925,7 +2072,11 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
             uint32_t a_kb_off = 0u;
             auto issue_prefetch_full = [&]() {
                 if constexpr (BIAS_FREE) {
+#if EXL3_HAS_RAW_BUF_B32_B64
+                    exl3_bf_prefetch_1tile_rsrc<K_BITS>(tp_rsrc, tp_soff_b, lane_id, bf_pl, d0, d1, d2, d3);
+#else
                     exl3_bf_prefetch_1tile_gptr<K_BITS>(tpg_n, lane_id, bf_pl, d0, d1, d2, d3);
+#endif
                     exl3_sched_barrier_relaxed();
                     a_reg[0] = exl3_buf_load_u4(ap0_rsrc, a_byte_off, a_kb_off);
                     a_reg[1] = exl3_buf_load_u4(ap1_rsrc, a_byte_off, a_kb_off);
@@ -1947,7 +2098,11 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
             const uint32_t a_u4_off = static_cast<uint32_t>((static_cast<size_t>(r0_a) * K + c_a) >> 3);
             auto issue_prefetch_full = [&]() {
                 if constexpr (BIAS_FREE) {
+#if EXL3_HAS_RAW_BUF_B32_B64
+                    exl3_bf_prefetch_1tile_rsrc<K_BITS>(tp_rsrc, tp_soff_b, lane_id, bf_pl, d0, d1, d2, d3);
+#else
                     exl3_bf_prefetch_1tile_gptr<K_BITS>(tpg_n, lane_id, bf_pl, d0, d1, d2, d3);
+#endif
                     exl3_sched_barrier_relaxed();
                     a_reg[0] = ap0_u4[a_u4_off];
                     a_reg[1] = ap1_u4[a_u4_off];
@@ -1999,13 +2154,7 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
             fa[1] = ld_wmma_hv_swz(&smem.gemm.A[cur][128 + ar0][0], l16, ks);
             wmma_hv_t fb[2];
             fb[0] = ld_wmma_hv_swz(&smem.gemm.B[cur][br0][0], l16, ks);
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                if (ni + 1 < 4) fb[(ni + 1) & 1] = ld_wmma_hv_swz(&smem.gemm.B[cur][br0 + (ni + 1) * 16][0], l16, ks);
-                const wmma_hv_t fbc = fb[ni & 1];
-                wacc[0][ni] = wmma_f16_f32_fast(fa[0], fbc, wacc[0][ni]);
-                wacc[1][ni] = wmma_f16_f32_fast(fa[1], fbc, wacc[1][ni]);
-            }
+            exl3_db_bm256_wmma_from_preloaded<BIAS_FREE || (K_BITS != 1 && K_BITS != 2)>(smem.gemm.B[cur], br0, l16, ks, fa, fb, wacc);
         }
         cta_lds_barrier();
     }
@@ -2634,7 +2783,13 @@ __device__ __forceinline__ void exl3_db_bm256_multi_body(
     const half* ap0 = a_ptr[0] + BK;
     const half* ap1 = a_ptr[1] + BK;
     const uint32_t* tp_n = tp_col + kt_stride_2;
+#if EXL3_HAS_RAW_BUF_B32_B64
+    const exl3_buf_rsrc_u32_t tp_rsrc = exl3_make_buf_rsrc_u32(tp_n);
+    const uint32_t tp_step_b = static_cast<uint32_t>(kt_stride_2 * sizeof(uint32_t));
+    uint32_t tp_soff_b = 0u;
+#else
     exl3_sgpr_gptr_u32 tpg_n = BIAS_FREE ? exl3_to_sgpr_gptr(tp_n) : nullptr;
+#endif
     int buf = 0;
 
     // W20-1: one set of prefetch registers, refilled in place. The tile for step kb+64 is issued right
@@ -2645,12 +2800,18 @@ __device__ __forceinline__ void exl3_db_bm256_multi_body(
     // W27-4: On FULL_M=true path, use warp-uniform SGPR base pointers (ap0_u4/ap1_u4) with one shared
     // 32-bit v_off (kills 4x v_add_co/v_add_co_ci + 3 VGPRs/step) and compile-time 2-step CUR/NXT unroll
     // (kills 12x v_lshl_or/v_add_nc LDS offset VALUs/step via constant hardware ds_* offset immediates).
+    // W30-LA: All BIAS_FREE trellis loads (incl. 2/4/5/8) use SGPR raw_buffer_load_b32/b64 + scalar soff_b,
+    // and all 2x4 BM=256 WMMAs use #3582 bank-colored v[0:63]/v[66:81]/v[83:98] with ping-ponged fb[2].
     uint4 a_reg[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
     uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
     auto issue_prefetch_tail = [&]() {
         // Rows past M alias row 0 (a_ptr = x_rot), so the load is always valid; step() zeroes them.
         if constexpr (BIAS_FREE) {
+#if EXL3_HAS_RAW_BUF_B32_B64
+            exl3_bf_prefetch_1tile_rsrc<K_BITS>(tp_rsrc, tp_soff_b, lane_id, bf_pl, d0, d1, d2, d3);
+#else
             exl3_bf_prefetch_1tile_gptr<K_BITS>(tpg_n, lane_id, bf_pl, d0, d1, d2, d3);
+#endif
             exl3_sched_barrier_relaxed(); // keep LLVM from clustering the A loads ahead of the trellis
             a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
             a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
@@ -2672,13 +2833,7 @@ __device__ __forceinline__ void exl3_db_bm256_multi_body(
             fa[1] = ld_wmma_hv_swz(&smem.gemm.A[rt_cur][128 + ar0][0], l16, 0);
             wmma_hv_t fb[2];
             fb[0] = ld_wmma_hv_swz(&smem.gemm.B[rt_cur][br0][0], l16, 0);
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                if (ni + 1 < 4) fb[(ni + 1) & 1] = ld_wmma_hv_swz(&smem.gemm.B[rt_cur][br0 + (ni + 1) * 16][0], l16, 0);
-                const wmma_hv_t fbc = fb[ni & 1];
-                wacc[0][ni] = wmma_f16_f32_fast(fa[0], fbc, wacc[0][ni]);
-                wacc[1][ni] = wmma_f16_f32_fast(fa[1], fbc, wacc[1][ni]);
-            }
+            exl3_db_bm256_wmma_from_preloaded<BIAS_FREE || (K_BITS != 1 && K_BITS != 2)>(smem.gemm.B[rt_cur], br0, l16, 0, fa, fb, wacc);
         }
         exl3_sched_barrier();
 
@@ -2733,19 +2888,20 @@ __device__ __forceinline__ void exl3_db_bm256_multi_body(
         }
         exl3_sched_barrier();
         if constexpr (HAS_NEXT) {
-            if constexpr (BIAS_FREE) tpg_n += kt_stride_2;
-            else                     tp_n  += kt_stride_2;
+            if constexpr (BIAS_FREE) {
+#if EXL3_HAS_RAW_BUF_B32_B64
+                tp_soff_b += tp_step_b;
+#else
+                tpg_n += kt_stride_2;
+#endif
+            } else {
+                tp_n += kt_stride_2;
+            }
             pf_fn();
         }
         exl3_sched_barrier_relaxed();
 
-        #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            if (ni + 1 < 4) fb1[(ni + 1) & 1] = ld_wmma_hv_swz(&smem.gemm.B[rt_cur][br0 + (ni + 1) * 16][0], l16, 1);
-            const wmma_hv_t fbc = fb1[ni & 1];
-            wacc[0][ni] = wmma_f16_f32_fast(fa1[0], fbc, wacc[0][ni]);
-            wacc[1][ni] = wmma_f16_f32_fast(fa1[1], fbc, wacc[1][ni]);
-        }
+        exl3_db_bm256_wmma_from_preloaded<BIAS_FREE || (K_BITS != 1 && K_BITS != 2)>(smem.gemm.B[rt_cur], br0, l16, 1, fa1, fb1, wacc);
         cta_lds_barrier();
     };
     if (K > BK) {
@@ -2759,7 +2915,11 @@ __device__ __forceinline__ void exl3_db_bm256_multi_body(
             uint32_t a_kb_off = 0u;
             auto issue_prefetch_full = [&]() {
                 if constexpr (BIAS_FREE) {
+#if EXL3_HAS_RAW_BUF_B32_B64
+                    exl3_bf_prefetch_1tile_rsrc<K_BITS>(tp_rsrc, tp_soff_b, lane_id, bf_pl, d0, d1, d2, d3);
+#else
                     exl3_bf_prefetch_1tile_gptr<K_BITS>(tpg_n, lane_id, bf_pl, d0, d1, d2, d3);
+#endif
                     exl3_sched_barrier_relaxed();
                     a_reg[0] = exl3_buf_load_u4(ap0_rsrc, a_byte_off, a_kb_off);
                     a_reg[1] = exl3_buf_load_u4(ap1_rsrc, a_byte_off, a_kb_off);
@@ -2781,7 +2941,11 @@ __device__ __forceinline__ void exl3_db_bm256_multi_body(
             const uint32_t a_u4_off = static_cast<uint32_t>((static_cast<size_t>(r0_a) * K + c_a) >> 3);
             auto issue_prefetch_full = [&]() {
                 if constexpr (BIAS_FREE) {
+#if EXL3_HAS_RAW_BUF_B32_B64
+                    exl3_bf_prefetch_1tile_rsrc<K_BITS>(tp_rsrc, tp_soff_b, lane_id, bf_pl, d0, d1, d2, d3);
+#else
                     exl3_bf_prefetch_1tile_gptr<K_BITS>(tpg_n, lane_id, bf_pl, d0, d1, d2, d3);
+#endif
                     exl3_sched_barrier_relaxed();
                     a_reg[0] = ap0_u4[a_u4_off];
                     a_reg[1] = ap1_u4[a_u4_off];
@@ -2832,13 +2996,7 @@ __device__ __forceinline__ void exl3_db_bm256_multi_body(
             fa[1] = ld_wmma_hv_swz(&smem.gemm.A[cur][128 + ar0][0], l16, ks);
             wmma_hv_t fb[2];
             fb[0] = ld_wmma_hv_swz(&smem.gemm.B[cur][br0][0], l16, ks);
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                if (ni + 1 < 4) fb[(ni + 1) & 1] = ld_wmma_hv_swz(&smem.gemm.B[cur][br0 + (ni + 1) * 16][0], l16, ks);
-                const wmma_hv_t fbc = fb[ni & 1];
-                wacc[0][ni] = wmma_f16_f32_fast(fa[0], fbc, wacc[0][ni]);
-                wacc[1][ni] = wmma_f16_f32_fast(fa[1], fbc, wacc[1][ni]);
-            }
+            exl3_db_bm256_wmma_from_preloaded<BIAS_FREE || (K_BITS != 1 && K_BITS != 2)>(smem.gemm.B[cur], br0, l16, ks, fa, fb, wacc);
         }
         cta_lds_barrier();
     }
@@ -3687,6 +3845,11 @@ void exl3_prefill_gemm_hip_db_bm256_splitk_kernel(
     const half* ap0 = a_ptr[0] + kb_begin + BK;
     const half* ap1 = a_ptr[1] + kb_begin + BK;
     const uint32_t* tp_n = tp_col + static_cast<size_t>((kb_begin + BK) >> 4) * kt_stride_u32;
+#if EXL3_HAS_RAW_BUF_B32_B64
+    const exl3_buf_rsrc_u32_t tp_rsrc = exl3_make_buf_rsrc_u32(tp_n);
+    const uint32_t tp_step_b = static_cast<uint32_t>(kt_stride_2 * sizeof(uint32_t));
+    uint32_t tp_soff_b = 0u;
+#else
     uint32_t tp_s_lo = 0u, tp_s_hi = 0u;
 #if defined(__HIP_DEVICE_COMPILE__)
     if constexpr (BIAS_FREE) {
@@ -3702,14 +3865,19 @@ void exl3_prefill_gemm_hip_db_bm256_splitk_kernel(
     }
 #endif
     const uint64_t kt_stride_2_b = static_cast<uint64_t>(kt_stride_2) * sizeof(uint32_t);
+#endif
     uint4 a_reg[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
     uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
     auto issue_prefetch = [&]() {
         // Rows past M alias row 0 (a_ptr = x_rot), so the load is always valid; step() zeroes them.
         if constexpr (BIAS_FREE) {
+#if EXL3_HAS_RAW_BUF_B32_B64
+            exl3_bf_prefetch_1tile_rsrc<K_BITS>(tp_rsrc, tp_soff_b, lane_id, bf_pl, d0, d1, d2, d3);
+#else
             const exl3_sgpr_gptr_u32 tpg = reinterpret_cast<exl3_sgpr_gptr_u32>(
                 static_cast<uint64_t>(tp_s_lo) | (static_cast<uint64_t>(tp_s_hi) << 32));
             exl3_bf_prefetch_1tile_gptr<K_BITS>(tpg, lane_id, bf_pl, d0, d1, d2, d3);
+#endif
             exl3_sched_barrier_relaxed(); // keep LLVM from clustering the A loads ahead of the trellis
             a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
             a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
@@ -3730,13 +3898,7 @@ void exl3_prefill_gemm_hip_db_bm256_splitk_kernel(
             fa[1] = ld_wmma_hv_swz(&smem.gemm.A[cur][128 + ar0][0], l16, 0);
             wmma_hv_t fb[2];
             fb[0] = ld_wmma_hv_swz(&smem.gemm.B[cur][br0][0], l16, 0);
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                if (ni + 1 < 4) fb[(ni + 1) & 1] = ld_wmma_hv_swz(&smem.gemm.B[cur][br0 + (ni + 1) * 16][0], l16, 0);
-                const wmma_hv_t fbc = fb[ni & 1];
-                wacc[0][ni] = wmma_f16_f32_fast(fa[0], fbc, wacc[0][ni]);
-                wacc[1][ni] = wmma_f16_f32_fast(fa[1], fbc, wacc[1][ni]);
-            }
+            exl3_db_bm256_wmma_from_preloaded<BIAS_FREE || (K_BITS != 1 && K_BITS != 2)>(smem.gemm.B[cur], br0, l16, 0, fa, fb, wacc);
         }
         exl3_sched_barrier();
 
@@ -3791,9 +3953,13 @@ void exl3_prefill_gemm_hip_db_bm256_splitk_kernel(
         if constexpr (HAS_NEXT) {
             ap0 += BK; ap1 += BK;
             if constexpr (BIAS_FREE) {
+#if EXL3_HAS_RAW_BUF_B32_B64
+                tp_soff_b += tp_step_b;
+#else
                 const uint64_t nxt_tp = (static_cast<uint64_t>(tp_s_lo) | (static_cast<uint64_t>(tp_s_hi) << 32)) + kt_stride_2_b;
                 tp_s_lo = static_cast<uint32_t>(nxt_tp);
                 tp_s_hi = static_cast<uint32_t>(nxt_tp >> 32);
+#endif
             } else {
                 tp_n += kt_stride_2;
             }
@@ -3801,13 +3967,7 @@ void exl3_prefill_gemm_hip_db_bm256_splitk_kernel(
         }
         exl3_sched_barrier_relaxed();
 
-        #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            if (ni + 1 < 4) fb1[(ni + 1) & 1] = ld_wmma_hv_swz(&smem.gemm.B[cur][br0 + (ni + 1) * 16][0], l16, 1);
-            const wmma_hv_t fbc = fb1[ni & 1];
-            wacc[0][ni] = wmma_f16_f32_fast(fa1[0], fbc, wacc[0][ni]);
-            wacc[1][ni] = wmma_f16_f32_fast(fa1[1], fbc, wacc[1][ni]);
-        }
+        exl3_db_bm256_wmma_from_preloaded<BIAS_FREE || (K_BITS != 1 && K_BITS != 2)>(smem.gemm.B[cur], br0, l16, 1, fa1, fb1, wacc);
         cta_lds_barrier();
     };
     if (kb_begin + BK < kb_end) {
@@ -3826,13 +3986,7 @@ void exl3_prefill_gemm_hip_db_bm256_splitk_kernel(
             fa[1] = ld_wmma_hv_swz(&smem.gemm.A[cur][128 + ar0][0], l16, ks);
             wmma_hv_t fb[2];
             fb[0] = ld_wmma_hv_swz(&smem.gemm.B[cur][br0][0], l16, ks);
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                if (ni + 1 < 4) fb[(ni + 1) & 1] = ld_wmma_hv_swz(&smem.gemm.B[cur][br0 + (ni + 1) * 16][0], l16, ks);
-                const wmma_hv_t fbc = fb[ni & 1];
-                wacc[0][ni] = wmma_f16_f32_fast(fa[0], fbc, wacc[0][ni]);
-                wacc[1][ni] = wmma_f16_f32_fast(fa[1], fbc, wacc[1][ni]);
-            }
+            exl3_db_bm256_wmma_from_preloaded<BIAS_FREE || (K_BITS != 1 && K_BITS != 2)>(smem.gemm.B[cur], br0, l16, ks, fa, fb, wacc);
         }
         cta_lds_barrier();
     }

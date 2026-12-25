@@ -1247,6 +1247,42 @@ private:
 // Online Sparse-Contrastive Draft-Head LoRA Trainer (r = 4 / 8 / generic)
 // ============================================================================
 
+// ============================================================================
+// CLS-v2 Trust-Region, Length-Invariant LR & Synaptic Habituation Law
+// ============================================================================
+
+inline constexpr std::size_t kHabituationSlots = 4096u;
+inline constexpr std::size_t kHabituationWays = 4u;
+inline constexpr std::size_t kHabituationSets = kHabituationSlots / kHabituationWays;
+inline constexpr std::size_t kHabituationShingleLen = 8u;
+static_assert(kHabituationSlots * sizeof(uint64_t) == 32768u,
+              "Habituation shingle table must be exactly 32 KiB");
+
+struct ClsV2TrustRegionConfig {
+    bool enabled = false;                 // opt-in so legacy TrainerConfig{} behavior is unchanged
+    bool enable_length_invariant_lr = true;
+    uint32_t warmup_chunks = 4u;          // eff_lr = base_lr * min(1, warmup_chunks / active_chunks)
+    uint32_t chunk_tokens = 1024u;        // token chunk denominator for active_chunks
+
+    bool enable_habituation = true;
+    float habituated_lr_scale = 0.0f;     // 0.0 => skip AdamW entirely on repeated 8-token shingle
+    float low_loss_skip_tau = 0.25f;      // skip AdamW when sample CE loss < tau (<= 0 disables)
+
+    bool enable_trust_region = true;
+    float max_frob_norm = 0.15f;          // strict bound: ||scale * (B @ A)||_F <= max_frob_norm
+    uint32_t gram_resync_interval = 4096u; // periodic exact FP64 G_B resync (0 disables)
+};
+
+struct ClsV2Stats {
+    uint64_t habituation_skips = 0ull;
+    uint64_t low_loss_skips = 0ull;
+    uint64_t trust_region_clamps = 0ull;
+    uint64_t total_seen_tokens = 0ull;
+    uint64_t active_chunks = 1ull;
+    float last_eff_lr = 0.0f;
+    float last_frob_norm = 0.0f;
+};
+
 struct TrainerConfig {
     std::size_t hidden_dim = kHiddenDim;
     std::size_t draft_vocab = kDraftVocab;
@@ -1287,6 +1323,9 @@ struct TrainerConfig {
     float guard_decay_factor = 0.5f;            // soft decay multiplier on mild regression
     float guard_lr_backoff = 0.7f;              // LR multiplier on rollback reset
 
+    // W30B-CLS2: opt-in length-invariant LR, synaptic habituation & exact Frobenius trust-region
+    ClsV2TrustRegionConfig cls_v2{};
+
     SimdBackend backend = SimdBackend::Auto;
 };
 
@@ -1304,6 +1343,12 @@ struct StepResult {
     bool base_top1_hit = false;
     bool pre_top1_hit = false;
     bool post_top1_hit = false;
+    // W30B-CLS2 telemetry fields (default-initialized for full backward compatibility)
+    bool skipped_habituated = false;
+    bool skipped_low_loss = false;
+    bool trust_region_clamped = false;
+    float eff_lr = 0.0f;
+    float frob_norm = 0.0f;
 };
 
 struct GuardStats {
@@ -1409,12 +1454,24 @@ public:
         steps_since_decay_ = src.steps_since_decay_;
         steps_since_publish_ = src.steps_since_publish_;
         current_lr_ = src.current_lr_;
+        g_b_ = src.g_b_;
+        seen_tokens_ = src.seen_tokens_;
+        explicit_active_chunks_ = src.explicit_active_chunks_;
+        hab_table_ = src.hab_table_;
+        hab_set_cursor_ = src.hab_set_cursor_;
+        shingle_ring_ = src.shingle_ring_;
+        shingle_pos_ = src.shingle_pos_;
+        shingle_len_ = src.shingle_len_;
+        cls_v2_stats_ = src.cls_v2_stats_;
         clear_guard_window();
         publish_snapshot_internal(/*apply_decay=*/false);
     }
 
     void reset_adapter(bool reinit_a = false, bool reset_lr = false) noexcept {
         b_.zero();
+        g_b_.fill(0.0);
+        steps_since_gram_resync_ = 0u;
+        cls_v2_stats_.last_frob_norm = 0.0f;
         m_a_.zero();
         v_a_.zero();
         m_b_.zero();
@@ -1445,6 +1502,154 @@ public:
         return pub_gen_.load(std::memory_order_acquire);
     }
     float current_lr() const noexcept { return current_lr_; }
+
+    // ------------------------------------------------------------------------
+    // W30B-CLS2 Trust-Region, Length-Invariant LR & Synaptic Habituation API
+    // ------------------------------------------------------------------------
+
+    void set_cls_v2_config(const ClsV2TrustRegionConfig& c) noexcept { cfg_.cls_v2 = c; }
+    const ClsV2TrustRegionConfig& cls_v2_config() const noexcept { return cfg_.cls_v2; }
+
+    void set_active_chunks(uint64_t active_chunks) noexcept {
+        explicit_active_chunks_ = std::max<uint64_t>(1ull, active_chunks);
+    }
+
+    void clear_explicit_active_chunks() noexcept { explicit_active_chunks_ = 0ull; }
+
+    void reset_habituation() noexcept {
+        hab_table_.fill(0ull);
+        hab_set_cursor_.fill(0u);
+        shingle_ring_.fill(0);
+        shingle_pos_ = 0u;
+        shingle_len_ = 0u;
+    }
+
+    void reset_cls_v2_stats() noexcept {
+        cls_v2_stats_ = ClsV2Stats{};
+        cls_v2_stats_.active_chunks = current_active_chunks();
+    }
+
+    ClsV2Stats cls_v2_stats() const noexcept { return cls_v2_stats_; }
+    uint64_t habituation_skips() const noexcept { return cls_v2_stats_.habituation_skips; }
+    uint64_t low_loss_skips() const noexcept { return cls_v2_stats_.low_loss_skips; }
+    uint64_t trust_region_clamps() const noexcept { return cls_v2_stats_.trust_region_clamps; }
+    float last_frob_norm() const noexcept { return cls_v2_stats_.last_frob_norm; }
+
+    float compute_effective_lr() const noexcept {
+        if (!cfg_.cls_v2.enabled || !cfg_.cls_v2.enable_length_invariant_lr) {
+            return current_lr_;
+        }
+        const float num = static_cast<float>(std::max<uint32_t>(1u, cfg_.cls_v2.warmup_chunks));
+        const float den = static_cast<float>(current_active_chunks());
+        return current_lr_ * std::min(1.0f, num / std::max(1.0f, den));
+    }
+
+    // Feed an arbitrary token into the 8-token rolling shingle window (zero-heap O(1)).
+    // Returns the computed 64-bit shingle hash once >= 8 tokens have been observed, else 0.
+    uint64_t observe_context_token(int32_t tok_id) noexcept {
+        shingle_ring_[shingle_pos_] = tok_id;
+        shingle_pos_ = (shingle_pos_ + 1u) % kHabituationShingleLen;
+        if (shingle_len_ < kHabituationShingleLen) {
+            ++shingle_len_;
+            return 0ull;
+        }
+        return hash_current_shingle();
+    }
+
+    // Check 4-way set-associative 32 KiB shingle table; inserts on miss. Returns true if seen.
+    bool check_and_mark_shingle(uint64_t raw_hash) noexcept {
+        const uint64_t h = (raw_hash == 0ull) ? 1ull : raw_hash;
+        const std::size_t set_idx = static_cast<std::size_t>(h & (kHabituationSets - 1u));
+        const std::size_t base = set_idx * kHabituationWays;
+        for (std::size_t w = 0u; w < kHabituationWays; ++w) {
+            if (hab_table_[base + w] == h) return true;
+        }
+        const uint8_t cur = hab_set_cursor_[set_idx];
+        hab_table_[base + cur] = h;
+        hab_set_cursor_[set_idx] = static_cast<uint8_t>((cur + 1u) & (kHabituationWays - 1u));
+        return false;
+    }
+
+    // Recompute exact FP64 G_B = B^T B (call after direct external writes to mutable_b()).
+    void recompute_gram_b() noexcept {
+        g_b_.fill(0.0);
+        const float* bp = b_.data();
+        for (std::size_t r = 0u; r < draft_vocab_; ++r) {
+            const float* row = bp + r * Rank;
+            for (std::size_t i = 0u; i < Rank; ++i) {
+                const double ri = static_cast<double>(row[i]);
+                if (ri == 0.0) continue;
+                for (std::size_t j = i; j < Rank; ++j) {
+                    g_b_[i * Rank + j] += ri * static_cast<double>(row[j]);
+                }
+            }
+        }
+        for (std::size_t i = 0u; i < Rank; ++i) {
+            for (std::size_t j = 0u; j < i; ++j) {
+                g_b_[i * Rank + j] = g_b_[j * Rank + i];
+            }
+        }
+        steps_since_gram_resync_ = 0u;
+    }
+
+    // Exact O(r^2 * (d_in + d_out)) Frobenius norm via tr(G_B * G_A), where G_B is maintained
+    // incrementally on touched rows in FP64 and G_A = A @ A^T is computed with SIMD dot_f32.
+    double compute_frob_norm_sq_exact() const noexcept {
+        alignas(kCacheLineBytes) double g_a[Rank * Rank];
+        const float* ap = a_.data();
+        for (std::size_t i = 0u; i < Rank; ++i) {
+            const float* ai = ap + i * hidden_dim_;
+            for (std::size_t j = i; j < Rank; ++j) {
+                const double d = static_cast<double>(
+                    detail::dot_f32(ai, ap + j * hidden_dim_, hidden_dim_, cfg_.backend));
+                g_a[i * Rank + j] = d;
+                g_a[j * Rank + i] = d;
+            }
+        }
+        double tr = 0.0;
+        for (std::size_t i = 0u; i < Rank; ++i) {
+            for (std::size_t j = 0u; j < Rank; ++j) {
+                tr += g_b_[i * Rank + j] * g_a[i * Rank + j];
+            }
+        }
+        const double s = static_cast<double>(lora_scale_);
+        const double val = s * s * tr;
+        return val > 0.0 ? val : 0.0;
+    }
+
+    float compute_exact_frob_norm() const noexcept {
+        return static_cast<float>(std::sqrt(compute_frob_norm_sq_exact()));
+    }
+
+    // Explicit trust-region enforcement: if ||scale * (B @ A)||_F > max_frob_norm,
+    // symmetrically rescale A and B by sqrt(max_frob_norm / frob).
+    bool enforce_trust_region(float* out_frob = nullptr) noexcept {
+        const double max_f = static_cast<double>(cfg_.cls_v2.max_frob_norm);
+        const double fsq = compute_frob_norm_sq_exact();
+        const double frob = std::sqrt(fsq);
+        if (!cfg_.cls_v2.enable_trust_region || max_f <= 0.0 || frob <= max_f || frob <= 0.0) {
+            cls_v2_stats_.last_frob_norm = static_cast<float>(frob);
+            if (out_frob != nullptr) *out_frob = cls_v2_stats_.last_frob_norm;
+            return false;
+        }
+        const float alpha = static_cast<float>(std::sqrt(max_f / frob));
+        detail::scale_f32(a_.data(), a_.size(), alpha, cfg_.backend);
+        detail::scale_f32(b_.data(), b_.size(), alpha, cfg_.backend);
+        scale_gram_b(alpha);
+        // Guard against 1-ULP FP32 overshoot above max_frob_norm.
+        double post_frob = std::sqrt(compute_frob_norm_sq_exact());
+        if (post_frob > max_f && post_frob > 0.0) {
+            const float nudge = static_cast<float>(std::sqrt((max_f * (1.0 - 1e-6)) / post_frob));
+            detail::scale_f32(a_.data(), a_.size(), nudge, cfg_.backend);
+            detail::scale_f32(b_.data(), b_.size(), nudge, cfg_.backend);
+            scale_gram_b(nudge);
+            post_frob = std::sqrt(compute_frob_norm_sq_exact());
+        }
+        ++cls_v2_stats_.trust_region_clamps;
+        cls_v2_stats_.last_frob_norm = static_cast<float>(post_frob);
+        if (out_frob != nullptr) *out_frob = cls_v2_stats_.last_frob_norm;
+        return true;
+    }
 
     float* mutable_a() noexcept { return a_.data(); }
     float* mutable_b() noexcept { return b_.data(); }
@@ -1719,6 +1924,43 @@ public:
             clip_scale = cfg_.max_grad_norm / gnorm;
         }
 
+        // W30B-CLS2: Length-invariant LR, synaptic habituation & low-loss skip
+        float base_step_lr = current_lr_;
+        if (cfg_.cls_v2.enabled) {
+            ++seen_tokens_;
+            cls_v2_stats_.total_seen_tokens = seen_tokens_;
+            cls_v2_stats_.active_chunks = current_active_chunks();
+            base_step_lr = compute_effective_lr();
+
+            if (cfg_.cls_v2.low_loss_skip_tau > 0.0f &&
+                pack.loss < cfg_.cls_v2.low_loss_skip_tau) {
+                ++cls_v2_stats_.low_loss_skips;
+                res.skipped_low_loss = true;
+                res.eff_lr = base_step_lr;
+                res.frob_norm = cls_v2_stats_.last_frob_norm;
+                cls_v2_stats_.last_eff_lr = base_step_lr;
+                return res;
+            }
+
+            if (cfg_.cls_v2.enable_habituation) {
+                const uint64_t sh = observe_context_token(target_local_id);
+                if (sh != 0ull && check_and_mark_shingle(sh)) {
+                    ++cls_v2_stats_.habituation_skips;
+                    const float hscale = std::clamp(cfg_.cls_v2.habituated_lr_scale, 0.0f, 1.0f);
+                    if (hscale <= 0.0f) {
+                        res.skipped_habituated = true;
+                        res.eff_lr = 0.0f;
+                        res.frob_norm = cls_v2_stats_.last_frob_norm;
+                        cls_v2_stats_.last_eff_lr = 0.0f;
+                        return res;
+                    }
+                    base_step_lr *= hscale;
+                }
+            }
+            cls_v2_stats_.last_eff_lr = base_step_lr;
+        }
+        res.eff_lr = base_step_lr;
+
         // Advance global step counter
         ++step_;
         ++steps_since_decay_;
@@ -1729,8 +1971,8 @@ public:
         const float one_m_b1 = 1.0f - beta1;
         const float one_m_b2 = 1.0f - beta2;
         const float eps = cfg_.eps;
-        const float lr_b = current_lr_;
-        const float lr_a = current_lr_ * lr_a_scale_;
+        const float lr_b = base_step_lr;
+        const float lr_a = base_step_lr * lr_a_scale_;
         const float wd_mul_b = 1.0f - lr_b * cfg_.weight_decay;
         const float wd_mul_a = 1.0f - lr_a * cfg_.weight_decay;
 
@@ -1740,13 +1982,23 @@ public:
         const float step_size_b_global = lr_b / std::max(bc1_global, 1e-12f);
         const float inv_sqrt_bc2_global = 1.0f / std::sqrt(std::max(bc2_global, 1e-12f));
 
-        // 1) Update touched rows of B (sparse: <= K+2 rows)
+        // 1) Update touched rows of B (sparse: <= K+2 rows) + incremental FP64 G_B = B^T B
+        const bool track_gb = cfg_.cls_v2.enabled && cfg_.cls_v2.enable_trust_region;
         float* b_ptr = b_.data();
         float* mb_ptr = m_b_.data();
         float* vb_ptr = v_b_.data();
         for (std::size_t m = 0u; m < pack.count; ++m) {
             const std::size_t row = static_cast<std::size_t>(pack.ids[m]);
             const std::size_t offset = row * Rank;
+            if (track_gb) {
+                for (std::size_t i = 0u; i < Rank; ++i) {
+                    const double oi = static_cast<double>(b_ptr[offset + i]);
+                    if (oi == 0.0) continue;
+                    for (std::size_t j = 0u; j < Rank; ++j) {
+                        g_b_[i * Rank + j] -= oi * static_cast<double>(b_ptr[offset + j]);
+                    }
+                }
+            }
             float step_size_b = step_size_b_global;
             float inv_sqrt_bc2_b = inv_sqrt_bc2_global;
             if (cfg_.bias_correction_per_row) {
@@ -1768,6 +2020,15 @@ public:
                 vb_ptr[offset + j] = vv;
                 b_ptr[offset + j] = b_ptr[offset + j] * wd_mul_b - upd;
             }
+            if (track_gb) {
+                for (std::size_t i = 0u; i < Rank; ++i) {
+                    const double ni = static_cast<double>(b_ptr[offset + i]);
+                    if (ni == 0.0) continue;
+                    for (std::size_t j = 0u; j < Rank; ++j) {
+                        g_b_[i * Rank + j] += ni * static_cast<double>(b_ptr[offset + j]);
+                    }
+                }
+            }
         }
 
         // 2) Single-pass fused AdamW update on A[Rank, hidden_dim]
@@ -1787,6 +2048,23 @@ public:
                                        step_size_a, inv_sqrt_bc2_global,
                                        eps, wd_mul_a,
                                        cfg_.backend);
+        }
+
+        // 2b) W30B-CLS2 exact O(r^2*(d_in + d_out)) Frobenius trust-region clamp
+        if (track_gb) {
+            ++steps_since_gram_resync_;
+            bool neg_diag = false;
+            for (std::size_t i = 0u; i < Rank; ++i) {
+                if (g_b_[i * Rank + i] < -1e-12) {
+                    neg_diag = true;
+                    break;
+                }
+            }
+            if (neg_diag || (cfg_.cls_v2.gram_resync_interval > 0u &&
+                             steps_since_gram_resync_ >= cfg_.cls_v2.gram_resync_interval)) {
+                recompute_gram_b();
+            }
+            res.trust_region_clamped = enforce_trust_region(&res.frob_norm);
         }
 
         // 3) Evaluate post-update loss & Top-1 hit on the active candidate set
@@ -2017,8 +2295,33 @@ private:
         }
     }
 
+    uint64_t current_active_chunks() const noexcept {
+        if (explicit_active_chunks_ > 0ull) return explicit_active_chunks_;
+        const uint64_t ct = std::max<uint64_t>(1ull, cfg_.cls_v2.chunk_tokens);
+        return std::max<uint64_t>(1ull, (seen_tokens_ + ct - 1ull) / ct);
+    }
+
+    void scale_gram_b(float factor) noexcept {
+        const double f2 = static_cast<double>(factor) * static_cast<double>(factor);
+        for (double& x : g_b_) x *= f2;
+    }
+
+    uint64_t hash_current_shingle() const noexcept {
+        uint64_t h = 0x9E3779B97F4A7C15ull;
+        for (std::size_t k = 0u; k < kHabituationShingleLen; ++k) {
+            const uint64_t tok =
+                static_cast<uint64_t>(static_cast<uint32_t>(
+                    shingle_ring_[(shingle_pos_ + k) % kHabituationShingleLen]));
+            uint64_t s = h ^ (tok + 0xBF58476D1CE4E5B9ull);
+            h = splitmix64_next(s);
+        }
+        return h == 0ull ? 1ull : h;
+    }
+
     void init_weights(uint64_t seed) noexcept {
         b_.zero();
+        g_b_.fill(0.0);
+        steps_since_gram_resync_ = 0u;
         m_a_.zero();
         v_a_.zero();
         m_b_.zero();
@@ -2119,6 +2422,7 @@ private:
         if (d > 0.0f && d < 1.0f) {
             const float factor = std::pow(d, static_cast<float>(steps_since_decay_));
             detail::scale_f32(b_.data(), b_.size(), factor, cfg_.backend);
+            scale_gram_b(factor);
         }
         steps_since_decay_ = 0u;
     }
@@ -2132,6 +2436,7 @@ private:
         if (apply_decay) {
             if (decay_factor != 1.0f) {
                 detail::scale_f32(b_.data(), b_.size(), decay_factor, cfg_.backend);
+                scale_gram_b(decay_factor);
             }
             steps_since_decay_ = 0u;
         }
@@ -2225,6 +2530,7 @@ private:
         ++decay_events_;
         const float df = std::clamp(cfg_.guard_decay_factor, 0.0f, 0.99f);
         detail::scale_f32(b_.data(), b_.size(), df, cfg_.backend);
+        scale_gram_b(df);
         detail::scale_f32(m_b_.data(), m_b_.size(), df, cfg_.backend);
         clear_guard_window();
         publish_snapshot_internal(/*apply_decay=*/false);
@@ -2272,6 +2578,18 @@ private:
     uint64_t decay_events_ = 0ull;
     uint64_t rollback_resets_ = 0ull;
     uint64_t divergence_resets_ = 0ull;
+
+    // W30B-CLS2 state (zero heap allocations on hot path; 32 KiB 4-way shingle table)
+    std::array<double, Rank * Rank> g_b_{};
+    uint32_t steps_since_gram_resync_ = 0u;
+    uint64_t seen_tokens_ = 0ull;
+    uint64_t explicit_active_chunks_ = 0ull;
+    std::array<uint64_t, kHabituationSlots> hab_table_{};
+    std::array<uint8_t, kHabituationSets> hab_set_cursor_{};
+    std::array<int32_t, kHabituationShingleLen> shingle_ring_{};
+    std::size_t shingle_pos_ = 0u;
+    std::size_t shingle_len_ = 0u;
+    ClsV2Stats cls_v2_stats_{};
 
     // Double-buffered published snapshot (shared with decode thread)
     alignas(kCacheLineBytes) Snapshot pub_bufs_[2]{};

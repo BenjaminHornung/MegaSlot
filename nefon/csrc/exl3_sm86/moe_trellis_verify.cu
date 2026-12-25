@@ -269,8 +269,11 @@ __device__ __forceinline__ Exl3HipPrefetch0<K_BITS> exl3_hip_prefetch_tile0(
         s.w1 = ld_weight<NT>(tile_ptr + m6.idx1);
         s.w2 = ld_weight<NT>(tile_ptr + m6.idx2);
     } else if constexpr (K_BITS == 5) {
-        const uint2 v = exl3_dec5_load_u2<NT>(exl3_dec_to_sgpr_u32(tile_ptr), lane_id);
-        s.w0 = v.x; s.w1 = v.y;
+        exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
+        s.w0 = ld_weight<NT>(tpg + m5.idx0[0]);
+        s.w1 = ld_weight<NT>(tpg + m5.idx2[0]);
+        s.w2 = ld_weight<NT>(tpg + m5.idx0[1]);
+        s.w3 = ld_weight<NT>(tpg + m5.idx2[1]);
     } else if constexpr (K_BITS == 8) {
         const uint2 v = exl3_dec8_load_u2<NT>(exl3_dec_to_sgpr_u32(tile_ptr), lane_id);
         s.w0 = v.x; s.w1 = v.y;
@@ -341,73 +344,107 @@ __device__ __forceinline__ void exl3_hip_dot2_m1_loop_pre(
             dq8_mul1_6bit_from_regs(c0, c1, c2, m6, a0, a1, a2, a3);
             dot_step(a0, a1, a2, a3);
         }
-    } else if constexpr (K_BITS == 5 || K_BITS == 8) {
+    } else if constexpr (K_BITS == 5) {
+        // W29B-1: 2-tile ping-pong with 4x aligned raw_buffer_load_b32 + SGPR soff
+        // (0 ds_bpermute, 0 lgkmcnt contention, 0 v_add_co_, 0 vmcnt(0), -24 VGPRs vs 06ee081).
 #if EXL3_DEC_HAS_RAW_BUF
         const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
-        const uint32_t voff_b = (K_BITS == 5)
-            ? ((static_cast<uint32_t>(lane_id) + (static_cast<uint32_t>(lane_id) >> 2)) << 2)
-            : (static_cast<uint32_t>(lane_id) << 3);
+        const uint32_t vo0 = m5.idx0[0] << 2;
+        const uint32_t vo1 = m5.idx2[0] << 2;
+        const uint32_t vo2 = m5.idx0[1] << 2;
+        const uint32_t vo3 = m5.idx2[1] << 2;
         const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
         uint32_t soff = 0u;
-        auto load_next = [&]() -> uint2 {
+        auto load_tile5 = [&](uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3) {
+            soff += step_b;
+            w0 = exl3_dec_buf_load_u32<NT>(rsrc, vo0, soff);
+            w1 = exl3_dec_buf_load_u32<NT>(rsrc, vo1, soff);
+            w2 = exl3_dec_buf_load_u32<NT>(rsrc, vo2, soff);
+            w3 = exl3_dec_buf_load_u32<NT>(rsrc, vo3, soff);
+        };
+#else
+        exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
+        auto load_tile5 = [&](uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3) {
+            tpg += kt_stride_u32;
+            w0 = ld_weight<NT>(tpg + m5.idx0[0]);
+            w1 = ld_weight<NT>(tpg + m5.idx2[0]);
+            w2 = ld_weight<NT>(tpg + m5.idx0[1]);
+            w3 = ld_weight<NT>(tpg + m5.idx2[1]);
+        };
+#endif
+        uint32_t lo0 = p0.w0, hi0 = p0.w1, lo1 = p0.w2, hi1 = p0.w3;
+        int kt = k_start;
+        for (; kt + 2 < k_end; kt += 2) {
+            uint32_t nlo0, nhi0, nlo1, nhi1;
+            load_tile5(nlo0, nhi0, nlo1, nhi1);
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_5bit_from_regs(lo0, hi0, lo1, hi1, m5, a0, a1, a2, a3);
+            dot_step(a0, a1, a2, a3);
+
+            load_tile5(lo0, hi0, lo1, hi1);
+            dq8_mul1_5bit_from_regs(nlo0, nhi0, nlo1, nhi1, m5, a0, a1, a2, a3);
+            dot_step(a0, a1, a2, a3);
+        }
+        if (kt + 1 < k_end) {
+            uint32_t nlo0, nhi0, nlo1, nhi1;
+            load_tile5(nlo0, nhi0, nlo1, nhi1);
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_5bit_from_regs(lo0, hi0, lo1, hi1, m5, a0, a1, a2, a3);
+            dot_step(a0, a1, a2, a3);
+            dq8_mul1_5bit_from_regs(nlo0, nhi0, nlo1, nhi1, m5, a0, a1, a2, a3);
+            dot_step(a0, a1, a2, a3);
+        } else {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_5bit_from_regs(lo0, hi0, lo1, hi1, m5, a0, a1, a2, a3);
+            dot_step(a0, a1, a2, a3);
+        }
+    } else if constexpr (K_BITS == 8) {
+        // W29B-1: 2-deep kt+=2 ping-pong with aligned raw_buffer_load_b64 + SGPR soff
+        // (replaces W27-4 4-tile q0..q3+r0..r3 window that regressed occupancy 16->12 waves/SIMD).
+#if EXL3_DEC_HAS_RAW_BUF
+        const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
+        const uint32_t voff_b = static_cast<uint32_t>(lane_id) << 3;
+        const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
+        uint32_t soff = 0u;
+        auto load_next8 = [&]() -> uint2 {
             soff += step_b;
             return exl3_dec_buf_load_u2<NT>(rsrc, voff_b, soff);
         };
 #else
         exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
-        auto load_next = [&]() -> uint2 {
+        auto load_next8 = [&]() -> uint2 {
             tpg += kt_stride_u32;
-            if constexpr (K_BITS == 5) return exl3_dec5_load_u2<NT>(tpg, lane_id);
-            else                       return exl3_dec8_load_u2<NT>(tpg, lane_id);
+            return exl3_dec8_load_u2<NT>(tpg, lane_id);
         };
 #endif
-        auto dec_u2 = [&](uint2 v, uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3) {
-            if constexpr (K_BITS == 5) exl3_dec5_decode_u2(v, lane_id, m5, a0, a1, a2, a3);
-            else                       exl3_dec8_decode_u2(v, lane_id, a0, a1, a2, a3);
-        };
-        uint2 q0 = make_uint2(p0.w0, p0.w1);
+        uint2 c0 = make_uint2(p0.w0, p0.w1);
         const int n_kt = k_end - k_start;
-        if (n_kt >= 4) {
-            uint2 q1 = load_next();
-            uint2 q2 = load_next();
-            uint2 q3 = load_next();
+        if (n_kt >= 2) {
+            uint2 c1 = load_next8();
             int kt = k_start;
-            for (; kt + 7 < k_end; kt += 4) {
+            for (; kt + 3 < k_end; kt += 2) {
+                const uint2 n0 = load_next8();
+                const uint2 n1 = load_next8();
                 uint32_t a0, a1, a2, a3;
-                const uint2 r0 = load_next();
-                const uint2 r1 = load_next();
-                const uint2 r2 = load_next();
-                const uint2 r3 = load_next();
-                dec_u2(q0, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-                dec_u2(q1, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-                dec_u2(q2, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-                dec_u2(q3, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-                q0 = r0; q1 = r1; q2 = r2; q3 = r3;
+                exl3_dec8_decode_u2(c0, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
+                exl3_dec8_decode_u2(c1, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
+                c0 = n0; c1 = n1;
             }
             uint32_t a0, a1, a2, a3;
-            dec_u2(q0, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            dec_u2(q1, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            dec_u2(q2, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            dec_u2(q3, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            for (int r = kt + 4; r < k_end; ++r) {
-                dec_u2(load_next(), a0, a1, a2, a3);
-                dot_step(a0, a1, a2, a3);
-            }
-        } else if (n_kt >= 2) {
-            const uint2 q1 = load_next();
-            uint32_t a0, a1, a2, a3;
-            dec_u2(q0, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            dec_u2(q1, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            if (n_kt == 3) {
-                dec_u2(load_next(), a0, a1, a2, a3);
+            exl3_dec8_decode_u2(c0, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
+            exl3_dec8_decode_u2(c1, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
+            if (kt + 2 < k_end) {
+                exl3_dec8_decode_u2(load_next8(), lane_id, a0, a1, a2, a3);
                 dot_step(a0, a1, a2, a3);
             }
         } else {
             uint32_t a0, a1, a2, a3;
-            dec_u2(q0, a0, a1, a2, a3);
+            exl3_dec8_decode_u2(c0, lane_id, a0, a1, a2, a3);
             dot_step(a0, a1, a2, a3);
         }
     } else if constexpr (K_BITS == 4) {
+        // W29B-1: 2-deep kt+=2 ping-pong with raw_buffer_load_b32 + SGPR soff
+        // (eliminates vmcnt(0) on mcap and cuts VGPRs below 96 for full 16 waves/SIMD).
 #if EXL3_DEC_HAS_RAW_BUF
         const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
         const uint32_t voff_b = static_cast<uint32_t>(lane_id) << 2;
@@ -425,46 +462,29 @@ __device__ __forceinline__ void exl3_hip_dot2_m1_loop_pre(
             return ld_weight<NT>(tpg + lane_off);
         };
 #endif
-        uint32_t q0 = p0.w0;
+        uint32_t c0 = p0.w0;
         const int n_kt = k_end - k_start;
-        if (n_kt >= 4) {
-            uint32_t q1 = load_next4();
-            uint32_t q2 = load_next4();
-            uint32_t q3 = load_next4();
+        if (n_kt >= 2) {
+            uint32_t c1 = load_next4();
             int kt = k_start;
-            for (; kt + 7 < k_end; kt += 4) {
+            for (; kt + 3 < k_end; kt += 2) {
+                const uint32_t n0 = load_next4();
+                const uint32_t n1 = load_next4();
                 uint32_t a0, a1, a2, a3;
-                const uint32_t r0 = load_next4();
-                const uint32_t r1 = load_next4();
-                const uint32_t r2 = load_next4();
-                const uint32_t r3 = load_next4();
-                dq8_mul1_4bit_reg_mma_a(q0, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-                dq8_mul1_4bit_reg_mma_a(q1, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-                dq8_mul1_4bit_reg_mma_a(q2, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-                dq8_mul1_4bit_reg_mma_a(q3, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-                q0 = r0; q1 = r1; q2 = r2; q3 = r3;
+                dq8_mul1_4bit_reg_mma_a(c0, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
+                dq8_mul1_4bit_reg_mma_a(c1, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
+                c0 = n0; c1 = n1;
             }
             uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(q0, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            dq8_mul1_4bit_reg_mma_a(q1, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            dq8_mul1_4bit_reg_mma_a(q2, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            dq8_mul1_4bit_reg_mma_a(q3, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            for (int r = kt + 4; r < k_end; ++r) {
-                dq8_mul1_4bit_reg_mma_a(load_next4(), lane_id, a0, a1, a2, a3);
-                dot_step(a0, a1, a2, a3);
-            }
-        } else if (n_kt >= 2) {
-            uint32_t p1_v = load_next4();
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(q0, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            dq8_mul1_4bit_reg_mma_a(p1_v, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            if (n_kt == 3) {
+            dq8_mul1_4bit_reg_mma_a(c0, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
+            dq8_mul1_4bit_reg_mma_a(c1, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
+            if (kt + 2 < k_end) {
                 dq8_mul1_4bit_reg_mma_a(load_next4(), lane_id, a0, a1, a2, a3);
                 dot_step(a0, a1, a2, a3);
             }
         } else {
             uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(q0, lane_id, a0, a1, a2, a3);
+            dq8_mul1_4bit_reg_mma_a(c0, lane_id, a0, a1, a2, a3);
             dot_step(a0, a1, a2, a3);
         }
     } else {
@@ -578,73 +598,107 @@ __device__ __forceinline__ void exl3_hip_dot2_mcap_loop_pre(
             dq8_mul1_6bit_from_regs(c0, c1, c2, m6, a0, a1, a2, a3);
             acc_tile(a0, a1, a2, a3);
         }
-    } else if constexpr (K_BITS == 5 || K_BITS == 8) {
+    } else if constexpr (K_BITS == 5) {
+        // W29B-1: 2-tile ping-pong with 4x aligned raw_buffer_load_b32 + SGPR soff
+        // (0 ds_bpermute, 0 lgkmcnt contention, 0 v_add_co_, 0 vmcnt(0), -24 VGPRs vs 06ee081).
 #if EXL3_DEC_HAS_RAW_BUF
         const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
-        const uint32_t voff_b = (K_BITS == 5)
-            ? ((static_cast<uint32_t>(lane_id) + (static_cast<uint32_t>(lane_id) >> 2)) << 2)
-            : (static_cast<uint32_t>(lane_id) << 3);
+        const uint32_t vo0 = m5.idx0[0] << 2;
+        const uint32_t vo1 = m5.idx2[0] << 2;
+        const uint32_t vo2 = m5.idx0[1] << 2;
+        const uint32_t vo3 = m5.idx2[1] << 2;
         const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
         uint32_t soff = 0u;
-        auto load_next = [&]() -> uint2 {
+        auto load_tile5 = [&](uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3) {
+            soff += step_b;
+            w0 = exl3_dec_buf_load_u32<NT>(rsrc, vo0, soff);
+            w1 = exl3_dec_buf_load_u32<NT>(rsrc, vo1, soff);
+            w2 = exl3_dec_buf_load_u32<NT>(rsrc, vo2, soff);
+            w3 = exl3_dec_buf_load_u32<NT>(rsrc, vo3, soff);
+        };
+#else
+        exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
+        auto load_tile5 = [&](uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3) {
+            tpg += kt_stride_u32;
+            w0 = ld_weight<NT>(tpg + m5.idx0[0]);
+            w1 = ld_weight<NT>(tpg + m5.idx2[0]);
+            w2 = ld_weight<NT>(tpg + m5.idx0[1]);
+            w3 = ld_weight<NT>(tpg + m5.idx2[1]);
+        };
+#endif
+        uint32_t lo0 = p0.w0, hi0 = p0.w1, lo1 = p0.w2, hi1 = p0.w3;
+        int kt = k_start;
+        for (; kt + 2 < k_end; kt += 2) {
+            uint32_t nlo0, nhi0, nlo1, nhi1;
+            load_tile5(nlo0, nhi0, nlo1, nhi1);
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_5bit_from_regs(lo0, hi0, lo1, hi1, m5, a0, a1, a2, a3);
+            acc_tile(a0, a1, a2, a3);
+
+            load_tile5(lo0, hi0, lo1, hi1);
+            dq8_mul1_5bit_from_regs(nlo0, nhi0, nlo1, nhi1, m5, a0, a1, a2, a3);
+            acc_tile(a0, a1, a2, a3);
+        }
+        if (kt + 1 < k_end) {
+            uint32_t nlo0, nhi0, nlo1, nhi1;
+            load_tile5(nlo0, nhi0, nlo1, nhi1);
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_5bit_from_regs(lo0, hi0, lo1, hi1, m5, a0, a1, a2, a3);
+            acc_tile(a0, a1, a2, a3);
+            dq8_mul1_5bit_from_regs(nlo0, nhi0, nlo1, nhi1, m5, a0, a1, a2, a3);
+            acc_tile(a0, a1, a2, a3);
+        } else {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_5bit_from_regs(lo0, hi0, lo1, hi1, m5, a0, a1, a2, a3);
+            acc_tile(a0, a1, a2, a3);
+        }
+    } else if constexpr (K_BITS == 8) {
+        // W29B-1: 2-deep kt+=2 ping-pong with aligned raw_buffer_load_b64 + SGPR soff
+        // (replaces W27-4 4-tile q0..q3+r0..r3 window that regressed occupancy 16->12 waves/SIMD).
+#if EXL3_DEC_HAS_RAW_BUF
+        const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
+        const uint32_t voff_b = static_cast<uint32_t>(lane_id) << 3;
+        const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
+        uint32_t soff = 0u;
+        auto load_next8 = [&]() -> uint2 {
             soff += step_b;
             return exl3_dec_buf_load_u2<NT>(rsrc, voff_b, soff);
         };
 #else
         exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
-        auto load_next = [&]() -> uint2 {
+        auto load_next8 = [&]() -> uint2 {
             tpg += kt_stride_u32;
-            if constexpr (K_BITS == 5) return exl3_dec5_load_u2<NT>(tpg, lane_id);
-            else                       return exl3_dec8_load_u2<NT>(tpg, lane_id);
+            return exl3_dec8_load_u2<NT>(tpg, lane_id);
         };
 #endif
-        auto dec_u2 = [&](uint2 v, uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3) {
-            if constexpr (K_BITS == 5) exl3_dec5_decode_u2(v, lane_id, m5, a0, a1, a2, a3);
-            else                       exl3_dec8_decode_u2(v, lane_id, a0, a1, a2, a3);
-        };
-        uint2 q0 = make_uint2(p0.w0, p0.w1);
+        uint2 c0 = make_uint2(p0.w0, p0.w1);
         const int n_kt = k_end - k_start;
-        if (n_kt >= 4) {
-            uint2 q1 = load_next();
-            uint2 q2 = load_next();
-            uint2 q3 = load_next();
+        if (n_kt >= 2) {
+            uint2 c1 = load_next8();
             int kt = k_start;
-            for (; kt + 7 < k_end; kt += 4) {
+            for (; kt + 3 < k_end; kt += 2) {
+                const uint2 n0 = load_next8();
+                const uint2 n1 = load_next8();
                 uint32_t a0, a1, a2, a3;
-                const uint2 r0 = load_next();
-                const uint2 r1 = load_next();
-                const uint2 r2 = load_next();
-                const uint2 r3 = load_next();
-                dec_u2(q0, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-                dec_u2(q1, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-                dec_u2(q2, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-                dec_u2(q3, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-                q0 = r0; q1 = r1; q2 = r2; q3 = r3;
+                exl3_dec8_decode_u2(c0, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
+                exl3_dec8_decode_u2(c1, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
+                c0 = n0; c1 = n1;
             }
             uint32_t a0, a1, a2, a3;
-            dec_u2(q0, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            dec_u2(q1, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            dec_u2(q2, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            dec_u2(q3, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            for (int r = kt + 4; r < k_end; ++r) {
-                dec_u2(load_next(), a0, a1, a2, a3);
-                acc_tile(a0, a1, a2, a3);
-            }
-        } else if (n_kt >= 2) {
-            const uint2 q1 = load_next();
-            uint32_t a0, a1, a2, a3;
-            dec_u2(q0, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            dec_u2(q1, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            if (n_kt == 3) {
-                dec_u2(load_next(), a0, a1, a2, a3);
+            exl3_dec8_decode_u2(c0, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
+            exl3_dec8_decode_u2(c1, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
+            if (kt + 2 < k_end) {
+                exl3_dec8_decode_u2(load_next8(), lane_id, a0, a1, a2, a3);
                 acc_tile(a0, a1, a2, a3);
             }
         } else {
             uint32_t a0, a1, a2, a3;
-            dec_u2(q0, a0, a1, a2, a3);
+            exl3_dec8_decode_u2(c0, lane_id, a0, a1, a2, a3);
             acc_tile(a0, a1, a2, a3);
         }
     } else if constexpr (K_BITS == 4) {
+        // W29B-1: 2-deep kt+=2 ping-pong with raw_buffer_load_b32 + SGPR soff
+        // (eliminates vmcnt(0) on mcap and cuts VGPRs below 96 for full 16 waves/SIMD).
 #if EXL3_DEC_HAS_RAW_BUF
         const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
         const uint32_t voff_b = static_cast<uint32_t>(lane_id) << 2;
@@ -662,46 +716,29 @@ __device__ __forceinline__ void exl3_hip_dot2_mcap_loop_pre(
             return ld_weight<NT>(tpg + lane_off);
         };
 #endif
-        uint32_t q0 = p0.w0;
+        uint32_t c0 = p0.w0;
         const int n_kt = k_end - k_start;
-        if (n_kt >= 4) {
-            uint32_t q1 = load_next4();
-            uint32_t q2 = load_next4();
-            uint32_t q3 = load_next4();
+        if (n_kt >= 2) {
+            uint32_t c1 = load_next4();
             int kt = k_start;
-            for (; kt + 7 < k_end; kt += 4) {
+            for (; kt + 3 < k_end; kt += 2) {
+                const uint32_t n0 = load_next4();
+                const uint32_t n1 = load_next4();
                 uint32_t a0, a1, a2, a3;
-                const uint32_t r0 = load_next4();
-                const uint32_t r1 = load_next4();
-                const uint32_t r2 = load_next4();
-                const uint32_t r3 = load_next4();
-                dq8_mul1_4bit_reg_mma_a(q0, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-                dq8_mul1_4bit_reg_mma_a(q1, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-                dq8_mul1_4bit_reg_mma_a(q2, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-                dq8_mul1_4bit_reg_mma_a(q3, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-                q0 = r0; q1 = r1; q2 = r2; q3 = r3;
+                dq8_mul1_4bit_reg_mma_a(c0, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
+                dq8_mul1_4bit_reg_mma_a(c1, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
+                c0 = n0; c1 = n1;
             }
             uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(q0, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            dq8_mul1_4bit_reg_mma_a(q1, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            dq8_mul1_4bit_reg_mma_a(q2, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            dq8_mul1_4bit_reg_mma_a(q3, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            for (int r = kt + 4; r < k_end; ++r) {
-                dq8_mul1_4bit_reg_mma_a(load_next4(), lane_id, a0, a1, a2, a3);
-                acc_tile(a0, a1, a2, a3);
-            }
-        } else if (n_kt >= 2) {
-            uint32_t p1_v = load_next4();
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(q0, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            dq8_mul1_4bit_reg_mma_a(p1_v, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            if (n_kt == 3) {
+            dq8_mul1_4bit_reg_mma_a(c0, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
+            dq8_mul1_4bit_reg_mma_a(c1, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
+            if (kt + 2 < k_end) {
                 dq8_mul1_4bit_reg_mma_a(load_next4(), lane_id, a0, a1, a2, a3);
                 acc_tile(a0, a1, a2, a3);
             }
         } else {
             uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(q0, lane_id, a0, a1, a2, a3);
+            dq8_mul1_4bit_reg_mma_a(c0, lane_id, a0, a1, a2, a3);
             acc_tile(a0, a1, a2, a3);
         }
     } else {

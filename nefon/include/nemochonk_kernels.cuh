@@ -904,6 +904,8 @@ void launch_dsa_kv_quant_store_k4v2(
     uint32_t layer_idx = 0);
 
 // Causal NoPE MQA (n_kv_heads=1) over group-32 packed K4V2 KV cache with online softmax in FP32.
+// Opt-in NEFON_DSA_MQA_QGROUP=2|4 (default 0 = unchanged) groups adjacent prefill queries over the
+// exact deduplicated union of their Top-K rows (Core v7: M>=16, n_heads=16, D=256, EDEN K4V2).
 void launch_dsa_sparse_mqa_k4v2(
     const float* q_in,
     const uint8_t* kv_cache_bytes,

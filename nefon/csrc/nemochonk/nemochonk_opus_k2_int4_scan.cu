@@ -37,6 +37,7 @@
 // ============================================================================
 
 #include "nemochonk_opus_k2_int4_scan.cuh"
+#include "nemochonk_qfold_indexer.cuh"
 
 #if !NEFON_OPUS_K2_HAS_HIP
 #error "nemochonk_opus_k2_int4_scan.cu must be compiled with hipcc"
@@ -47,6 +48,7 @@
 
 #include <cfloat>
 #include <cstdint>
+#include <mutex>
 
 #if defined(__HIP_PLATFORM_AMD__) && \
     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__))
@@ -1943,6 +1945,303 @@ void opus_k2_hist_tau_from_samples_kernel(
 }
 
 // ============================================================================
+// Wave-28 #5 (W29-B3): Q-FOLD-EXACT 4->1 linear-indexer fast-path kernels
+//   Reuses the offline-verified nemochonk_qfold_indexer.cuh device helpers
+//   (packed 1-head folded Q12 layout, 4x fewer WMMA issues, 4x less query LDS,
+//   bit-exact Q12 Stage-2 scorer). Gated by NEFON_DSA_QFOLD_SCAN=1.
+// ============================================================================
+namespace qfk = ::hf::nemochonk::qfold::kernels;
+
+// Kernel Q1: folded-linear strided-sample probe (Stage-1 threshold calibration).
+//   Scores the same S_sample strided keys as opus_k2_warm_tau_sample_wmma_kernel
+//   with the 1-head folded Q12 query and writes float sample scores for the
+//   existing 11-bit MSB rank estimator (opus_k2_hist_tau_from_samples_kernel).
+template <bool CAUSAL>
+__global__ __launch_bounds__(128, 4)
+void opus_k2_qfold_linear_sample_wmma_kernel(
+    const uint8_t*  __restrict__ qf_qn,
+    const float*    __restrict__ qf_half_sc,
+    const int32_t*  __restrict__ qf_bias,
+    const uint8_t*  __restrict__ idx_k_i4,
+    const uint32_t* __restrict__ vis_in,
+    int             M,
+    int             past_len,
+    uint32_t        key_base,
+    uint32_t        n_keys,
+    int             sample_k,
+    int             rank_topk,
+    uint32_t        wgs_per_qb,
+    float*          __restrict__ sample_scores)
+{
+    constexpr int kNib = qfk::kFoldNibbleLds<12>;
+    __shared__ __align__(16) uint8_t s_qf[kNib + qfk::kFoldMetaBytes];
+
+    const uint32_t gid   = static_cast<uint32_t>(blockIdx.x);
+    const int      tid   = static_cast<int>(threadIdx.x);
+    const int      wave  = tid >> 5;
+    const int      lane  = tid & 31;
+    const int      row   = lane & 15;
+    const int      hi16  = lane >> 4;
+    const uint32_t qb    = gid / wgs_per_qb;
+    const uint32_t wg_sl = gid % wgs_per_qb;
+    const uint32_t slot  = wg_sl * static_cast<uint32_t>(kWavesPerWg) + static_cast<uint32_t>(wave);
+    const uint32_t n_sl  = wgs_per_qb * static_cast<uint32_t>(kWavesPerWg);
+
+    for (int b = tid * 4; b < kNib; b += kBlockThreads * 4) {
+        *reinterpret_cast<uint32_t*>(s_qf + b) =
+            *reinterpret_cast<const uint32_t*>(
+                qf_qn + static_cast<size_t>(qb) * static_cast<size_t>(kNib) + static_cast<size_t>(b));
+    }
+    if (tid < kIdxNumGroups * kQBlockRows) {
+        const int g  = tid / kQBlockRows;
+        const int rr = tid % kQBlockRows;
+        const int qi = static_cast<int>(qb) * kQBlockRows + rr;
+        qfk::QFMeta mt{0.0f, 0};
+        if (qi < M) {
+            const size_t mi = static_cast<size_t>(qi) * kIdxNumGroups + static_cast<size_t>(g);
+            mt.half_sc = qf_half_sc[mi];
+            mt.bias    = qf_bias[mi];
+        }
+        reinterpret_cast<qfk::QFMeta*>(s_qf + kNib)[g * kQBlockRows + rr] = mt;
+    }
+    __syncthreads();
+
+    uint32_t span = 0u, s_cnt = 0u;
+    k2_compute_qb_sample_span<CAUSAL>(
+        qb, M, past_len, key_base, n_keys, rank_topk, sample_k, vis_in, span, s_cnt);
+    if (s_cnt == 0u) return;
+    const uint32_t n_tiles = (s_cnt + 15u) >> 4;
+
+    const int q_global_i = static_cast<int>(qb) * kQBlockRows + row;
+    const bool q_active  = (q_global_i < M);
+    float* dst_row = q_active
+        ? (sample_scores + static_cast<size_t>(q_global_i) * static_cast<size_t>(sample_k))
+        : nullptr;
+    const qfk::QFBufRsrc k_rsrc = qfk::qf_make_buf_rsrc(idx_k_i4);
+
+    for (uint32_t tg = slot; tg < n_tiles; tg += n_sl) {
+        const uint32_t idx     = (tg << 4) + static_cast<uint32_t>(row);
+        const bool     k_valid = (idx < s_cnt);
+        const uint32_t k_abs   = key_base + (k_valid ? opus_k2_sample_offset(idx, span, s_cnt) : 0u);
+        qfk::QFKeyTile kt;
+        qfk::qf_load_key_tile(kt, k_rsrc, k_rsrc, k_abs, k_valid, false);
+        float lin[8];
+        qfk::qf_wmma_linear_tile<12>(s_qf, kt, row, hi16, lin);
+        if (q_active) {
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const uint32_t oidx = (tg << 4) + static_cast<uint32_t>((v << 1) | hi16);
+                if (oidx < s_cnt) dst_row[oidx] = lin[v];
+            }
+        }
+    }
+}
+
+// Kernel Q2: Stage-1 candidate-budget guard. Rows whose survivor count exceeds
+//   the NEFON_DSA_QFOLD_TOPK_B budget are stamped 0xFFFFFFFF (the existing
+//   exact Q12 overflow-row rescue recomputes them) and *overflow is set.
+__global__ __launch_bounds__(256, 4)
+void opus_k2_qfold_budget_check_kernel(
+    uint32_t* __restrict__ cand_cnt,
+    uint32_t* __restrict__ overflow,
+    uint32_t  budget,
+    int       M)
+{
+    const int q = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (q >= M) return;
+    const uint32_t c = cand_cnt[q];
+    if (c > budget) {
+        cand_cnt[q] = 0xFFFFFFFFu;
+        if (overflow != nullptr) atomicExch(overflow, 1u);
+    }
+}
+
+// Kernel Q2a: 16-query-block head-alignment gate (1 warp / query, 1 CTA / block).
+//   rho = ||sum_{w_h>0} w_h q_h||_2 / sum_{w_h>0} w_h ||q_h||_2.
+//   Low rho (i.i.d./anti-correlated heads) means folded-linear ReLU cancellation
+//   (exact score = sum w_h ReLU(q_h.k) vs L = (sum w_h q_h).k), so the block is
+//   forced to tau = +FLT_MAX => 0 Stage-1 candidates => the existing exact
+//   4-head Q12 overflow-block rescue handles it (parity-exact).
+//   The rejection is BLOCK-GRANULAR (all valid rows of the 16-query Stage-1
+//   block must be below rho_min): the exact rescue itself is 16-row-block
+//   granular, so per-row rejection would amplify even a small real-data reject
+//   rate into most blocks rescanned. Only positive-weight heads enter the fold
+//   (kPositiveOnly); Core v7 uses signed per-token weights, so there is
+//   deliberately NO neg-mass rejection. The launcher skips this kernel
+//   entirely when NEFON_DSA_QFOLD_MIN_RHO <= 0.
+__global__ __launch_bounds__(512, 2)
+void opus_k2_qfold_alignment_gate_kernel(
+    const float* __restrict__ iq,
+    const float* __restrict__ iw_scaled,
+    float*       __restrict__ tau_lin,
+    float        rho_min,
+    int          M)
+{
+    __shared__ uint32_t s_low_mask;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;          // 0..15 == row within the 16-query block
+    const int lane = tid & 31;
+    const int qb   = static_cast<int>(blockIdx.x);
+    const int m    = qb * kQBlockRows + warp;
+    if (tid == 0) s_low_mask = 0u;
+    __syncthreads();
+
+    const bool valid = (m < M);
+    if (valid) {
+        const float* wrow  = iw_scaled + static_cast<size_t>(m) * kIdxHeads;
+        const float* qbase = iq + static_cast<size_t>(m) * kIdxHeads * kIdxDim;
+        float pos_m = 0.0f;
+        float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+        #pragma unroll
+        for (int h = 0; h < kIdxHeads; ++h) {
+            const float wh = wrow[h];
+            if (!(wh > 0.0f)) continue;
+            const float4 qv = reinterpret_cast<const float4*>(
+                qbase + static_cast<size_t>(h) * kIdxDim)[lane];
+            float n2 = fmaf(qv.x, qv.x, fmaf(qv.y, qv.y, fmaf(qv.z, qv.z, qv.w * qv.w)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) n2 += __shfl_xor(n2, off, 32);
+            const float nrm = sqrtf(fmaxf(n2, 0.0f));
+            pos_m = fmaf(wh, nrm, pos_m);
+            f0 = fmaf(wh, qv.x, f0);
+            f1 = fmaf(wh, qv.y, f1);
+            f2 = fmaf(wh, qv.z, f2);
+            f3 = fmaf(wh, qv.w, f3);
+        }
+        float fn2 = fmaf(f0, f0, fmaf(f1, f1, fmaf(f2, f2, f3 * f3)));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) fn2 += __shfl_xor(fn2, off, 32);
+        if (lane == 0) {
+            const float fnorm = sqrtf(fmaxf(fn2, 0.0f));
+            const bool finite_ok = isfinite(fnorm) && isfinite(pos_m);
+            const float rho = (finite_ok && pos_m > 0.0f) ? (fnorm / pos_m) : 0.0f;
+            if (!finite_ok || !(pos_m > 0.0f) || !(rho >= rho_min)) {
+                atomicOr(&s_low_mask, 1u << warp);
+            }
+        }
+    }
+    __syncthreads();
+
+    const int rows_in_block = (M - qb * kQBlockRows < kQBlockRows)
+        ? (M - qb * kQBlockRows) : kQBlockRows;
+    const uint32_t valid_mask = (rows_in_block >= kQBlockRows)
+        ? 0xFFFFu : ((1u << rows_in_block) - 1u);
+    if (s_low_mask == valid_mask && valid && lane == 0) {
+        tau_lin[m] = FLT_MAX;   // 0 Stage-1 candidates => exact Q12 block rescue
+    }
+}
+
+// Kernel Q3: Stage-2 exact 4-head ReLU Q12 gather-rescore of the Stage-1
+//   shortlist (bit-identical to opus_k2_int4_wmma_scan_kernel scores). Mirrors
+//   qfold::kernels::qfold_stage2_gather_rescore_kernel but takes a separate
+//   caller candidate row stride (params.cand_cap) and skips overflow-marked
+//   rows (cand_cnt > budget) so stale slots are never gathered.
+template <int Q_BITS>
+__global__ __launch_bounds__(128, 4)
+void opus_k2_qfold_stage2_gather_rescore_kernel(
+    const uint8_t*  __restrict__ qn4,
+    const float*    __restrict__ q_half_sc4,
+    const int32_t*  __restrict__ q_bias4,
+    const float*    __restrict__ w_scaled,
+    const uint8_t*  __restrict__ idx_k_i4,
+    const uint32_t* __restrict__ cand_cnt,
+    int             M,
+    uint32_t        cand_stride,
+    uint32_t        cand_budget,
+    uint32_t        tiles_per_q,
+    OpusK2Cand*     __restrict__ cands)
+{
+    __shared__ __align__(16) uint8_t s_q4[qfk::kExactBlockLds<Q_BITS>];
+
+    const uint32_t gid   = static_cast<uint32_t>(blockIdx.x);
+    const int      tid   = static_cast<int>(threadIdx.x);
+    const int      lane  = tid & 31;
+    const int      wave  = tid >> 5;
+    const int      row   = lane & 15;
+    const int      hi16  = lane >> 4;
+    const uint32_t qb    = gid / tiles_per_q;
+    const uint32_t tile0 = gid % tiles_per_q;
+
+    // Block-uniform early exit before touching LDS: skip tiles whose 64-slot
+    // window [tile0*64, tile0*64+64) is beyond every row's candidate count.
+    {
+        const uint32_t tile_slot0 = tile0 * (16u * static_cast<uint32_t>(kWavesPerWg));
+        bool any_work = false;
+        const int base_q = static_cast<int>(qb) * kQBlockRows;
+        for (int r = 0; r < kQBlockRows; ++r) {
+            const int qi = base_q + r;
+            if (qi >= M) break;
+            const uint32_t c = cand_cnt[qi];
+            if (c <= cand_budget && c <= cand_stride && c > tile_slot0) {
+                any_work = true;
+                break;
+            }
+        }
+        if (!any_work) return;
+    }
+
+    constexpr int kNib4 = qfk::kExactNibbleLds<Q_BITS>;
+    for (int b = tid * 4; b < kNib4; b += kBlockThreads * 4) {
+        *reinterpret_cast<uint32_t*>(s_q4 + b) =
+            *reinterpret_cast<const uint32_t*>(
+                qn4 + static_cast<size_t>(qb) * static_cast<size_t>(kNib4) + static_cast<size_t>(b));
+    }
+    if (tid < kIdxHeads * kIdxNumGroups * kQBlockRows / 4) {
+        for (int s = 0; s < 4; ++s) {
+            const int idx = tid * 4 + s;
+            const int hg  = idx / kQBlockRows;
+            const int rr  = idx % kQBlockRows;
+            const int qi  = static_cast<int>(qb) * kQBlockRows + rr;
+            qfk::QFMeta mt{0.0f, 0};
+            if (qi < M) {
+                const size_t mi = (static_cast<size_t>(qi) * kIdxHeads +
+                                   static_cast<size_t>(hg / kIdxNumGroups)) * kIdxNumGroups +
+                                  static_cast<size_t>(hg % kIdxNumGroups);
+                mt.half_sc = q_half_sc4[mi];
+                mt.bias    = q_bias4[mi];
+            }
+            reinterpret_cast<qfk::QFMeta*>(s_q4 + kNib4)[idx] = mt;
+        }
+    }
+    if (tid < kIdxHeads * kQBlockRows) {
+        const int h  = tid / kQBlockRows;
+        const int rr = tid % kQBlockRows;
+        const int qi = static_cast<int>(qb) * kQBlockRows + rr;
+        reinterpret_cast<float*>(s_q4 + kNib4 + qfk::kExactMetaBytes)[h * kQBlockRows + rr] =
+            (qi < M) ? w_scaled[static_cast<size_t>(qi) * kIdxHeads + static_cast<size_t>(h)] : 0.0f;
+    }
+    __syncthreads();
+
+    const int q_i = static_cast<int>(qb) * kQBlockRows + row;
+    const bool q_valid = (q_i < M);
+    const uint32_t q_u = q_valid ? static_cast<uint32_t>(q_i) : 0u;
+    const uint32_t cnt = q_valid ? cand_cnt[q_u] : 0u;
+    const bool row_ok = q_valid && (cnt <= cand_budget) && (cnt <= cand_stride);
+    const uint32_t slot_base =
+        (tile0 * static_cast<uint32_t>(kWavesPerWg) + static_cast<uint32_t>(wave)) * 16u;
+    const bool row_active = row_ok && (slot_base < cnt);
+    // Wave-uniform early exit (never diverge the WMMA across lanes).
+    if (__builtin_amdgcn_ballot_w32(row_active ? 1u : 0u) == 0u) return;
+
+    const uint32_t ci    = slot_base + static_cast<uint32_t>(row);
+    const bool     ci_ok = row_active && (ci < cnt);
+    const uint32_t k_abs = ci_ok ? cands[static_cast<size_t>(q_u) * cand_stride + ci].key : 0u;
+
+    const qfk::QFBufRsrc k_rsrc = qfk::qf_make_buf_rsrc(idx_k_i4);
+    qfk::QFKeyTile kt;
+    qfk::qf_load_key_tile(kt, k_rsrc, k_rsrc, k_abs, ci_ok, false);
+
+    float ex[8];
+    qfk::qf_wmma_exact_tile<Q_BITS>(s_q4, kt, row, hi16, ex);
+
+    #pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        const uint32_t cj = slot_base + static_cast<uint32_t>((v << 1) | hi16);
+        if (row_active && cj < cnt) cands[static_cast<size_t>(q_u) * cand_stride + cj].score = ex[v];
+    }
+}
+
+// ============================================================================
 // Kernel 3: opus_k2_int4_wmma_scan_kernel<Q_BITS, CAUSAL, EMIT_DENSE>
 //   Grid:  (n_qblocks * wgs_per_qb, 1, 1)
 //   Block: (128, 1, 1) -> 4 Wave32s sharing 16 queries x 4 heads in LDS!
@@ -3641,6 +3940,296 @@ void opus_k2_overflow_qblock_fallback_wmma_kernel(
     }
 }
 
+// ============================================================================
+// Wave-28 #5 (W29-B3): Q-FOLD-EXACT per-device auxiliary scratch cache
+// ============================================================================
+// Fixed-capacity layout for kQFoldAuxMaxM queries (~0.53 MiB):
+//   qf_qn (packed 1-head folded Q12, 3,072 B / 16 queries) + qf_half_sc +
+//   qf_bias + qf_meta (QFoldQMeta) + qf_resid (QFoldResidual) + tau_lin (f32).
+// Allocated LAZILY on the first NEFON_DSA_QFOLD_SCAN=1 call that passes every
+// eligibility gate; NEFON_DSA_QFOLD_SCAN=0 allocates 0 B. Fixed cap => never
+// reallocated/freed (no cross-stream use-after-free).
+inline constexpr int    kQFoldAuxMaxM    = 2048;
+inline constexpr int    kQFoldAuxMaxDevs = 16;
+inline constexpr size_t kQFoldAuxAlign   = 256ULL;
+
+struct QFoldAux {
+    void*                 base       = nullptr;
+    size_t                bytes      = 0;
+    uint8_t*              qf_qn      = nullptr;
+    float*                qf_half_sc = nullptr;
+    int32_t*              qf_bias    = nullptr;
+    qfold::QFoldQMeta*    qf_meta    = nullptr;
+    qfold::QFoldResidual* qf_resid   = nullptr;
+    float*                tau_lin    = nullptr;
+};
+
+struct QFoldAuxCache {
+    std::mutex mu;
+    QFoldAux   dev[kQFoldAuxMaxDevs];
+};
+
+inline QFoldAuxCache& qfold_aux_cache() {
+    static QFoldAuxCache cache;
+    return cache;
+}
+
+inline size_t qfold_align_up(size_t n) noexcept {
+    return (n + (kQFoldAuxAlign - 1ULL)) & ~(kQFoldAuxAlign - 1ULL);
+}
+
+inline const QFoldAux* qfold_get_aux(int M, hipStream_t stream) {
+    if (M <= 0 || M > kQFoldAuxMaxM) return nullptr;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kQFoldAuxMaxDevs) return nullptr;
+    QFoldAuxCache& cache = qfold_aux_cache();
+    QFoldAux& a = cache.dev[dev];
+    if (a.base != nullptr) return &a;
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (a.base != nullptr) return &a;
+
+    const size_t cap_qblocks = static_cast<size_t>((kQFoldAuxMaxM + kQBlockRows - 1) / kQBlockRows);
+    const size_t cap_q       = cap_qblocks * static_cast<size_t>(kQBlockRows);
+    size_t off = 0;
+    const size_t o_qn = off;
+    off = qfold_align_up(off + cap_qblocks * static_cast<size_t>(qfold::kFoldQ12BytesPerQBlock));
+    const size_t o_hs = off;
+    off = qfold_align_up(off + cap_q * static_cast<size_t>(kIdxNumGroups) * sizeof(float));
+    const size_t o_bi = off;
+    off = qfold_align_up(off + cap_q * static_cast<size_t>(kIdxNumGroups) * sizeof(int32_t));
+    const size_t o_me = off;
+    off = qfold_align_up(off + cap_q * sizeof(qfold::QFoldQMeta));
+    const size_t o_rs = off;
+    off = qfold_align_up(off + cap_q * sizeof(qfold::QFoldResidual));
+    const size_t o_tl = off;
+    off = qfold_align_up(off + cap_q * sizeof(float));
+    const size_t need = off;
+
+    void* ptr = nullptr;
+    if (hipMalloc(&ptr, need) != hipSuccess || ptr == nullptr) {
+        if (ptr != nullptr) (void)hipFree(ptr);
+        return nullptr;
+    }
+    if (hipMemsetAsync(ptr, 0, need, stream) != hipSuccess) {
+        (void)hipFree(ptr);
+        return nullptr;
+    }
+    uint8_t* b = static_cast<uint8_t*>(ptr);
+    a.base       = ptr;
+    a.bytes      = need;
+    a.qf_qn      = b + o_qn;
+    a.qf_half_sc = reinterpret_cast<float*>(b + o_hs);
+    a.qf_bias    = reinterpret_cast<int32_t*>(b + o_bi);
+    a.qf_meta    = reinterpret_cast<qfold::QFoldQMeta*>(b + o_me);
+    a.qf_resid   = reinterpret_cast<qfold::QFoldResidual*>(b + o_rs);
+    a.tau_lin    = reinterpret_cast<float*>(b + o_tl);
+    return &a;
+}
+
+// ============================================================================
+// Wave-28 #5 (W29-B3): Q-FOLD-EXACT 4->1 candidate fast path
+// ============================================================================
+// Returns:
+//    0 : completed; d_cands / d_cand_cnt / d_overflow hold the Stage-2 exact
+//        Q12 rescored shortlist (overflow rows stamped 0xFFFFFFFF for the
+//        existing exact Q12 overflow-row rescue).
+//   -1 : not eligible / scratch unavailable (caller runs the legacy Q12 path;
+//        nothing in d_cands / d_cand_cnt / d_overflow has been modified).
+//   >0 : HIP launch error (caller propagates).
+int launch_qfold_candidate_path(
+    const OpusK2ScanParams& params,
+    const OpusK2ScratchLayout& lay,
+    const uint8_t*  d_qn,
+    const float*    d_q_half_sc,
+    const int32_t*  d_q_bias,
+    const float*    d_w_copy,
+    OpusK2Cand*     d_cands,
+    uint32_t*       d_cand_cnt,
+    uint32_t*       d_overflow,
+    hipStream_t     stream)
+{
+    const int      M        = params.M;
+    const int      topk     = params.topk;
+    const uint32_t topk_u   = static_cast<uint32_t>(topk);
+    const uint32_t key_base = params.key_base;
+    const uint32_t n_keys   = params.n_keys;
+
+    const int budget_raw = opus_k2_qfold_topk_b_env();   // 4096 default, [2048, 8192]
+    const uint32_t budget =
+        (static_cast<uint64_t>(budget_raw) < static_cast<uint64_t>(params.cand_cap))
+            ? static_cast<uint32_t>(budget_raw)
+            : params.cand_cap;
+    // Need enough slack above topk for the threshold-quantile window to center;
+    // otherwise keep the legacy single-stage Q12 scan instead of mass rescues.
+    if (budget < topk_u + (topk_u >> 3)) return -1;
+
+    const int eff_sample_k = (params.strided_sample_k > kMaxWarmSample)
+        ? kMaxWarmSample : params.strided_sample_k;
+    if (eff_sample_k <= 0) return -1;
+
+    // Strided sample scores alias the caller-provided candidate rows (same
+    // trick as the legacy warm-tau sample kernel; 0 extra VRAM).
+    const size_t need_sample_bytes =
+        static_cast<size_t>(M) * static_cast<size_t>(eff_sample_k) * sizeof(float);
+    if (need_sample_bytes > lay.cands_bytes) return -1;
+    float* d_sample_scores = reinterpret_cast<float*>(d_cands);
+
+    const QFoldAux* aux = qfold_get_aux(M, stream);
+    if (aux == nullptr) return -1;
+
+    // Center the folded-linear threshold inside the legal [topk, B] survivor
+    // window so both under-topk and over-B rows (exact Q12 row rescue) stay rare.
+    uint32_t rank_target = topk_u + (budget - topk_u) / 2u;
+    if (rank_target > n_keys) rank_target = n_keys;
+    if (rank_target == 0u) return -1;
+
+    const uint32_t n_qblocks = static_cast<uint32_t>((M + kQBlockRows - 1) / kQBlockRows);
+
+    // ---- 1. 4 -> 1 fold (kPositiveOnly) into packed 1-head Q12 layout ------
+    hipError_t e = qfold::launch_qfold_fold_queries(
+        params.d_iq, params.d_iw_scaled, M,
+        12, 12, /*fold_positive_only=*/true,
+        /*d_q_fold_f32=*/nullptr,
+        aux->qf_qn, aux->qf_half_sc, aux->qf_bias, aux->qf_meta, aux->qf_resid,
+        stream);
+    if (e != hipSuccess) return static_cast<int>(e);
+
+    // ---- 2. Folded-linear strided sample -> rank threshold tau_lin --------
+    {
+        const uint32_t sample_tiles = (static_cast<uint32_t>(eff_sample_k) + 15u) >> 4;
+        const uint32_t max_wgs_per_qb = (sample_tiles + 3u) >> 2;
+        uint32_t wgs_per_qb = (192u + n_qblocks - 1u) / n_qblocks;
+        if (wgs_per_qb > max_wgs_per_qb) wgs_per_qb = max_wgs_per_qb;
+        if (wgs_per_qb == 0u) wgs_per_qb = 1u;
+        if (params.causal) {
+            hipLaunchKernelGGL(
+                (opus_k2_qfold_linear_sample_wmma_kernel<true>),
+                dim3(n_qblocks * wgs_per_qb), dim3(128u), 0, stream,
+                aux->qf_qn, aux->qf_half_sc, aux->qf_bias, params.d_idx_k_i4,
+                params.d_vis_limit, M, params.past_len, key_base, n_keys,
+                eff_sample_k, static_cast<int>(rank_target), wgs_per_qb, d_sample_scores);
+        } else {
+            hipLaunchKernelGGL(
+                (opus_k2_qfold_linear_sample_wmma_kernel<false>),
+                dim3(n_qblocks * wgs_per_qb), dim3(128u), 0, stream,
+                aux->qf_qn, aux->qf_half_sc, aux->qf_bias, params.d_idx_k_i4,
+                params.d_vis_limit, M, params.past_len, key_base, n_keys,
+                eff_sample_k, static_cast<int>(rank_target), wgs_per_qb, d_sample_scores);
+        }
+        e = hipGetLastError();
+        if (e != hipSuccess) return static_cast<int>(e);
+
+        // NOTE: opus_k2_sample_rank(topk, s_cnt, span, z) returns the UNSCALED
+        // `topk` when z <= 0, so a tiny positive z is required to select the
+        // mean-scaled sample rank floor(s_cnt * rank_target / span) + 2.
+        constexpr float kQFoldSampleRankZ = 1e-3f;
+        if (eff_sample_k <= 4096) {
+            if (params.causal) {
+                opus_k2_hist_tau_from_samples_kernel<true, 4096u>
+                    <<<dim3(static_cast<unsigned>(M)), dim3(256u), 0, stream>>>(
+                        d_sample_scores, params.d_vis_limit, M, params.past_len,
+                        key_base, n_keys, eff_sample_k, static_cast<int>(rank_target),
+                        kQFoldSampleRankZ, 0.0f, nullptr, aux->tau_lin);
+            } else {
+                opus_k2_hist_tau_from_samples_kernel<false, 4096u>
+                    <<<dim3(static_cast<unsigned>(M)), dim3(256u), 0, stream>>>(
+                        d_sample_scores, params.d_vis_limit, M, params.past_len,
+                        key_base, n_keys, eff_sample_k, static_cast<int>(rank_target),
+                        kQFoldSampleRankZ, 0.0f, nullptr, aux->tau_lin);
+            }
+        } else if (params.causal) {
+            opus_k2_hist_tau_from_samples_kernel<true, kMaxWarmSample>
+                <<<dim3(static_cast<unsigned>(M)), dim3(256u), 0, stream>>>(
+                    d_sample_scores, params.d_vis_limit, M, params.past_len,
+                    key_base, n_keys, eff_sample_k, static_cast<int>(rank_target),
+                    kQFoldSampleRankZ, 0.0f, nullptr, aux->tau_lin);
+        } else {
+            opus_k2_hist_tau_from_samples_kernel<false, kMaxWarmSample>
+                <<<dim3(static_cast<unsigned>(M)), dim3(256u), 0, stream>>>(
+                    d_sample_scores, params.d_vis_limit, M, params.past_len,
+                    key_base, n_keys, eff_sample_k, static_cast<int>(rank_target),
+                    kQFoldSampleRankZ, 0.0f, nullptr, aux->tau_lin);
+        }
+        e = hipGetLastError();
+        if (e != hipSuccess) return static_cast<int>(e);
+    }
+
+    // ---- 2b. Block alignment gate (all-low 16-row blocks => exact Q12) -----
+    // NEFON_DSA_QFOLD_MIN_RHO <= 0 disables the gate entirely (0 launches,
+    // 0 rejected rows -> identical work to the ungated fast path).
+    {
+        const float rho_min = opus_k2_qfold_min_rho_env();
+        if (rho_min > 0.0f) {
+            opus_k2_qfold_alignment_gate_kernel
+                <<<dim3(n_qblocks), dim3(512u), 0, stream>>>(
+                    params.d_iq, params.d_iw_scaled, aux->tau_lin, rho_min, M);
+            e = hipGetLastError();
+            if (e != hipSuccess) return static_cast<int>(e);
+        }
+    }
+
+    // ---- 3. Stage-1 folded-linear screen (header kernel, 4x less WMMA) -----
+    {
+        const uint32_t n_tiles = (n_keys + static_cast<uint32_t>(kKeyTileRows) - 1u) /
+                                 static_cast<uint32_t>(kKeyTileRows);
+        constexpr uint32_t kTargetWgs = 768u;
+        const uint32_t max_wgs_per_qb = (n_tiles + static_cast<uint32_t>(kWavesPerWg) - 1u) /
+                                        static_cast<uint32_t>(kWavesPerWg);
+        uint32_t wgs_per_qb = (kTargetWgs + n_qblocks - 1u) / n_qblocks;
+        if (wgs_per_qb > max_wgs_per_qb) wgs_per_qb = max_wgs_per_qb;
+        if (wgs_per_qb == 0u) wgs_per_qb = 1u;
+
+        qfold::QFoldLaunchParams p{};
+        p.qf_qn         = aux->qf_qn;
+        p.qf_half_sc    = aux->qf_half_sc;
+        p.qf_bias       = aux->qf_bias;
+        p.qf_meta       = aux->qf_meta;
+        p.qf_resid      = aux->qf_resid;
+        p.idx_k_i4      = params.d_idx_k_i4;
+        p.tau           = aux->tau_lin;
+        p.vis_limit     = params.d_vis_limit;
+        p.M             = M;
+        p.past_len      = params.past_len;
+        p.key_base      = key_base;
+        p.n_keys        = n_keys;
+        p.cand_cap      = params.cand_cap;   // caller candidate row stride
+        p.wgs_per_qb    = wgs_per_qb;
+        p.q_bits        = 12;
+        p.fold_q_bits   = 12;
+        p.causal        = params.causal;
+        p.certified     = false;             // Fast-Linear kPositiveOnly mode
+        p.fused_rescore = false;             // separate gather-rescore Stage 2
+        p.cands         = d_cands;
+        p.cand_cnt      = d_cand_cnt;
+        p.overflow      = d_overflow;
+        e = qfold::launch_qfold_stage1(p, stream);
+        if (e != hipSuccess) return static_cast<int>(e);
+    }
+
+    // ---- 4. Stage-1 candidate budget guard (overflow => exact row rescue) --
+    {
+        const unsigned grid = static_cast<unsigned>((M + 255) / 256);
+        opus_k2_qfold_budget_check_kernel<<<dim3(grid), dim3(256u), 0, stream>>>(
+            d_cand_cnt, d_overflow, budget, M);
+        e = hipGetLastError();
+        if (e != hipSuccess) return static_cast<int>(e);
+    }
+
+    // ---- 5. Stage-2 exact 4-head ReLU Q12 rescore of the shortlist ---------
+    {
+        const uint32_t tiles_per_q =
+            (budget + 16u * static_cast<uint32_t>(kWavesPerWg) - 1u) /
+            (16u * static_cast<uint32_t>(kWavesPerWg));
+        opus_k2_qfold_stage2_gather_rescore_kernel<12>
+            <<<dim3(n_qblocks * tiles_per_q), dim3(128u), 0, stream>>>(
+                d_qn, d_q_half_sc, d_q_bias, d_w_copy, params.d_idx_k_i4,
+                d_cand_cnt, M, params.cand_cap, budget, tiles_per_q, d_cands);
+        e = hipGetLastError();
+        if (e != hipSuccess) return static_cast<int>(e);
+    }
+    return 0;
+}
+
 template <int Q_BITS>
 int launch_prep_impl(
     const float* d_iq,
@@ -4321,6 +4910,36 @@ int launch_opus_k2_int4_wmma_dsa_scan(
             stream);
     if (rc != 0) return rc;
 
+    // W28-5 Q-FOLD-EXACT 4->1 fast path (opt-in, default OFF). When enabled and
+    // eligible it replaces the legacy warm-tau + dense-4-head candidate scan
+    // with: 4->1 fold -> folded-linear sample tau -> Stage-1 1-head screen ->
+    // budget guard -> Stage-2 exact 4-head ReLU Q12 gather-rescore. Rows that
+    // exceed the Stage-1 budget or fall short of topk are rescued by the
+    // existing exact Q12 overflow-row fallback (zero host sync).
+    bool qfold_done = false;
+    if (opus_k2_qfold_scan_env_enabled() &&
+        params.q_bits == 12 &&
+        !params.emit_dense_scores &&
+        params.d_warm_tau == nullptr &&
+        params.strided_sample_k > 0 &&
+        params.d_seed_keys == nullptr &&
+        params.recent_window_k <= 0 &&
+        params.topk > 0 &&
+        kIdxHeads == 4 &&
+        static_cast<uint64_t>(params.n_keys) >=
+            static_cast<uint64_t>(opus_k2_qfold_min_k_env())) {
+        const int qf_rc = launch_qfold_candidate_path(
+            params, lay, d_qn, d_q_half_sc, d_q_bias, d_w_copy,
+            d_cands, d_cand_cnt, d_overflow, stream);
+        if (qf_rc == 0) {
+            qfold_done = true;
+        } else if (qf_rc > 0) {
+            return qf_rc;
+        }
+        // qf_rc < 0 => ineligible / scratch unavailable: fall through to legacy Q12.
+    }
+
+    if (!qfold_done) {
     const float* d_tau_eff = params.d_warm_tau;
     float eff_margin = params.tau_margin;
     if (!params.emit_dense_scores && d_tau_eff == nullptr) {
@@ -4478,6 +5097,7 @@ int launch_opus_k2_int4_wmma_dsa_scan(
         }
     }
     if (rc != 0) return rc;
+    }  // if (!qfold_done)
 
     if (!params.emit_dense_scores) {
         if (params.d_out_cnt != nullptr) {
