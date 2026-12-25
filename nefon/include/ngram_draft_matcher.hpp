@@ -72,6 +72,50 @@ public:
         return true;
     }
 
+    // Flexible K-token lookup for multi-slot batched speculative verification.
+    // Always writes `out_block[0] = anchor_tok` and returns `k` in `[1, max_k]`.
+    int try_match_k(int64_t anchor_tok, int max_k, int64_t* out_block, int min_avail = 2) {
+        out_block[0] = anchor_tok;
+        if (cooldown_ > 0) {
+            --cooldown_;
+            return 1;
+        }
+        const size_t n = tokens_.size();
+        if (n < 2 || max_k < 2) return 1;
+        auto fill_from = [&](size_t p) -> int {
+            const int avail = static_cast<int>(std::min<size_t>(size_t(max_k - 1), n - 1 - p));
+            if (avail < min_avail) return 1;
+            for (int j = 1; j <= avail; ++j) {
+                out_block[j] = tokens_[p + size_t(j)];
+            }
+            return 1 + avail;
+        };
+        if (n >= 3) {
+            const int64_t t0 = tokens_[n - 3];
+            const int64_t t1 = tokens_[n - 2];
+            const int64_t t2 = tokens_[n - 1];
+            const int64_t pos4 = ht4_[hash4(t0, t1, t2, anchor_tok) & mask_];
+            if (pos4 >= 3) {
+                const size_t p = static_cast<size_t>(pos4);
+                if (p + 1 < n && tokens_[p - 3] == t0 && tokens_[p - 2] == t1 &&
+                    tokens_[p - 1] == t2 && tokens_[p] == anchor_tok) {
+                    const int k = fill_from(p);
+                    if (k > 1) return k;
+                }
+            }
+        }
+        const int64_t t0 = tokens_[n - 2];
+        const int64_t t1 = tokens_[n - 1];
+        const int64_t pos3 = ht3_[hash3(t0, t1, anchor_tok) & mask_];
+        if (pos3 >= 2) {
+            const size_t p = static_cast<size_t>(pos3);
+            if (p + 1 < n && tokens_[p - 2] == t0 && tokens_[p - 1] == t1 && tokens_[p] == anchor_tok) {
+                return fill_from(p);
+            }
+        }
+        return 1;
+    }
+
     // If DFlash-2 already drafted `out_block[1..B-1]`, check if a 3-gram match
     // agrees with `out_block[1]` and has at least `min_avail` tokens; if so,
     // splice the tail `out_block[2..B-1]` from history. Returns true if spliced.

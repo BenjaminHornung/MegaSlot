@@ -193,6 +193,8 @@ struct MuseGlimmerHttpServer::BatchRequest {
     const MuseGlimmerGenParams* params = nullptr;
     uint64_t rng_state = 1;
     std::function<bool(int64_t)> on_token;
+    std::function<bool()> should_abort;
+    std::string session_id = "default";
     MuseGlimmerGenResult res;
     std::mutex mtx;
     std::condition_variable cv;
@@ -236,7 +238,9 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_batched_generation(
     const std::vector<int64_t>& prompt_ids,
     const MuseGlimmerGenParams& params,
     uint64_t& rng_state,
-    const std::function<bool(int64_t)>& on_token)
+    const std::function<bool(int64_t)>& on_token,
+    const std::function<bool()>& should_abort,
+    const std::string& session_id)
 {
     BatchRequest req;
     req.rid = rid;
@@ -244,9 +248,12 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_batched_generation(
     req.params = &params;
     req.rng_state = rng_state;
     req.on_token = on_token;
+    req.should_abort = should_abort;
+    req.session_id = session_id.empty() ? std::string("default") : session_id;
     {
         std::lock_guard<std::mutex> lk(batch_mtx_);
         batch_queue_.push_back(&req);
+        queue_depth_.store(batch_queue_.size(), std::memory_order_relaxed);
     }
     batch_cv_.notify_one();
     std::unique_lock<std::mutex> lk(req.mtx);
@@ -255,65 +262,529 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_batched_generation(
     return std::move(req.res);
 }
 
+int32_t sample_topk_candidates(
+    const int32_t* ids,
+    const float* vals,
+    int K,
+    float temperature,
+    float top_p,
+    int top_k,
+    uint64_t& rng_state);
+
+static std::pair<bool, int32_t> verify_topk_draft_token(
+    const int32_t* ids,
+    const float* vals,
+    int K,
+    float temperature,
+    float top_p,
+    int top_k,
+    int64_t draft_tok,
+    uint64_t& rng_state)
+{
+    if (K <= 0) return {false, 0};
+    if (temperature <= 0.0f || K == 1) {
+        return {ids[0] == draft_tok, ids[0]};
+    }
+    const int n = std::min(64, (top_k > 0 && top_k < K) ? top_k : K);
+    const float inv_t = 1.0f / temperature;
+    const float max_v = vals[0];
+    float probs[64];
+    float sum = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        probs[i] = std::exp((vals[i] - max_v) * inv_t);
+        sum += probs[i];
+    }
+    if (sum <= 0.0f) return {ids[0] == draft_tok, ids[0]};
+    const float inv_sum = 1.0f / sum;
+    int eff = n;
+    float csum = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        probs[i] *= inv_sum;
+        csum += probs[i];
+        if (top_p > 0.0f && top_p < 1.0f && csum >= top_p) {
+            eff = i + 1;
+            break;
+        }
+    }
+    const float renorm = (csum > 0.0f) ? (1.0f / csum) : 1.0f;
+    int draft_idx = -1;
+    for (int i = 0; i < eff; ++i) {
+        probs[i] *= renorm;
+        if (ids[i] == draft_tok) draft_idx = i;
+    }
+    auto next_u = [&]() -> float {
+        rng_state ^= rng_state >> 12;
+        rng_state ^= rng_state << 25;
+        rng_state ^= rng_state >> 27;
+        const uint64_t r = rng_state * 0x2545F4914F6CDD1DULL;
+        return float((r >> 40) & 0xFFFFFFULL) / float(1ULL << 24);
+    };
+    const float p_draft = (draft_idx >= 0) ? probs[draft_idx] : 0.0f;
+    if (p_draft > 0.0f && next_u() < p_draft) {
+        return {true, static_cast<int32_t>(draft_tok)};
+    }
+    if (draft_idx >= 0) probs[draft_idx] = 0.0f;
+    float rsum = 0.0f;
+    for (int i = 0; i < eff; ++i) rsum += probs[i];
+    if (rsum <= 0.0f) return {false, ids[0]};
+    float u = next_u() * rsum;
+    for (int i = 0; i < eff; ++i) {
+        u -= probs[i];
+        if (u <= 0.0f) return {false, ids[i]};
+    }
+    return {false, ids[eff - 1]};
+}
+
 void MuseGlimmerHttpServer::batch_loop() {
     (void)cudaSetDevice(engine_.device_id());
     const int max_slots = engine_.max_batch_slots();
     const int vocab_size = engine_.config().vocab_size;
+    int prefill_chunk_cap = 256;
+    bool prefill_chunk_cap_explicit = false;
+    if (const char* pc = std::getenv("NEFON_MUSE_BATCH_PREFILL_CHUNK"); pc && pc[0] != '\0') {
+        prefill_chunk_cap = std::max(0, std::atoi(pc));
+        prefill_chunk_cap_explicit = true;
+    }
+    int decode_burst_cap = 6;
+    if (const char* db = std::getenv("NEFON_MUSE_BATCH_DECODE_BURST"); db && db[0] != '\0') {
+        decode_burst_cap = std::clamp(std::atoi(db), 1, 32);
+    }
 
     struct ActiveSlot {
         bool occupied = false;
+        bool prefilling = false;
         BatchRequest* req = nullptr;
+        size_t prefill_offset = 0;
+        size_t prefill_aligned_ckpt = 0;
+        size_t prefill_shared_ckpt = 0;
+        size_t prefill_tap_start = 0;
+        double prefill_ms_acc = 0.0;
         int64_t next_tok = 0;
         int limit = 0;
+        bool think_budget_hit = false;
         std::string generated_text;
+        std::chrono::steady_clock::time_point t_start;
         std::chrono::steady_clock::time_point t_decode_start;
+        std::chrono::steady_clock::time_point last_used_tp;
+        uint64_t last_used_seq = 0;
+        NgramDraftMatcher ngram;
+        int mtp_hidden_row = -1;
     };
     std::vector<ActiveSlot> slots(static_cast<size_t>(max_slots));
     std::vector<float> logits_single(static_cast<size_t>(vocab_size));
     std::vector<float> logits_batch(static_cast<size_t>(max_slots) * static_cast<size_t>(vocab_size));
+    std::vector<int32_t> batch_topk_ids(16ULL * 64ULL);
+    std::vector<float> batch_topk_vals(16ULL * 64ULL);
+    const bool allow_batch_topk64 = (std::getenv("NEFON_NO_BATCH_TOPK64") == nullptr);
+    const bool allow_batch_spec = (std::getenv("NEFON_NO_BATCH_SPEC") == nullptr);
+    const bool allow_elastic = (std::getenv("NEFON_NO_ELASTIC_BATCH") == nullptr);
+    const bool use_df2_ngram = (std::getenv("NEFON_NO_DF2_NGRAM") == nullptr);
+    const bool use_df2_tree = (std::getenv("NEFON_NO_DF2_TREE") == nullptr);
+    int transient_ttl_s = 30;
+    if (const char* ttl = std::getenv("NEFON_MUSE_TRANSIENT_TTL_S"); ttl && ttl[0] != '\0') {
+        transient_ttl_s = std::max(0, std::atoi(ttl));
+    }
+    int slot0_pin_ttl_s = 300;
+    if (const char* ttl0 = std::getenv("NEFON_MUSE_SLOT0_PIN_TTL_S"); ttl0 && ttl0[0] != '\0') {
+        slot0_pin_ttl_s = std::max(0, std::atoi(ttl0));
+    }
+    int idle_spill_s = 30;
+    if (const char* is = std::getenv("NEFON_MUSE_IDLE_SPILL_S"); is && is[0] != '\0') {
+        idle_spill_s = std::max(0, std::atoi(is));
+    }
+    int idle_spill_delta = 2048;
+    if (const char* id = std::getenv("NEFON_MUSE_IDLE_SPILL_DELTA"); id && id[0] != '\0') {
+        idle_spill_delta = std::max(256, std::atoi(id));
+    }
+    std::vector<int> slot_last_spilled_pos(static_cast<size_t>(max_slots), 0);
+    std::vector<uint64_t> slot_last_spilled_seq(static_cast<size_t>(max_slots), 0);
+    const bool has_df2_global = (dflash_ != nullptr && dflash_->is_initialized());
+    const int df2_max_slots = has_df2_global ? dflash_->max_slots() : 0;
+    std::vector<bool> slot_df2_synced(static_cast<size_t>(max_slots), false);
+    auto can_df2_slot = [&](int s) -> bool {
+        return has_df2_global && allow_elastic && s >= 0 && s < df2_max_slots;
+    };
+    uint64_t idle_seq = 0;
+    std::string last_published_sid;
+
+    // Publish live engine status (busy/phase/tokens/session) as one consistent snapshot under
+    // stats_mtx_ so /api/stats never mixes elapsed time and token counts across concurrent slots.
+    auto refresh_live_telemetry = [&]() {
+        int lead_s = -1;
+        for (int s = 0; s < max_slots; ++s) {
+            const auto& sl = slots[static_cast<size_t>(s)];
+            if (!sl.occupied || sl.req == nullptr) continue;
+            if (lead_s < 0 || (!sl.prefilling && slots[static_cast<size_t>(lead_s)].prefilling)) {
+                lead_s = s;
+            }
+        }
+        if (lead_s < 0) {
+            active_busy_.store(false, std::memory_order_relaxed);
+            active_phase_.store(0, std::memory_order_relaxed);
+            active_output_tokens_.store(0, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> slk(stats_mtx_);
+            active_snap_.busy = false;
+            active_snap_.phase = 0;
+            active_snap_.output_tokens = 0;
+            return;
+        }
+        const auto& ls = slots[static_cast<size_t>(lead_s)];
+        const size_t lead_in  = ls.req->prompt_ids ? ls.req->prompt_ids->size() : 0;
+        const size_t lead_hit = ls.req->res.prefix_hit;
+        const size_t lead_out = ls.req->res.gen_ids.size();
+        const int lead_phase  = ls.prefilling ? 1 : 2;
+        const auto lead_start = ls.prefilling ? ls.t_start : ls.t_decode_start;
+        active_req_id_.store(ls.req->rid, std::memory_order_relaxed);
+        active_prompt_tokens_.store(lead_in, std::memory_order_relaxed);
+        active_prefix_hit_.store(lead_hit, std::memory_order_relaxed);
+        active_output_tokens_.store(lead_out, std::memory_order_relaxed);
+        active_seq_len_.store(engine_.slot_pos(lead_s), std::memory_order_relaxed);
+        active_phase_.store(lead_phase, std::memory_order_relaxed);
+        active_busy_.store(true, std::memory_order_relaxed);
+        last_activity_s_.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> slk(stats_mtx_);
+            active_snap_.busy = true;
+            active_snap_.phase = lead_phase;
+            active_snap_.req_id = ls.req->rid;
+            active_snap_.prompt_tokens = lead_in;
+            active_snap_.prefix_hit = lead_hit;
+            active_snap_.output_tokens = lead_out;
+            active_snap_.start = lead_start;
+            active_snap_.session_id = ls.req->session_id;
+            if (ls.req->session_id != last_published_sid) {
+                last_published_sid = ls.req->session_id;
+                active_session_id_ = last_published_sid;
+            }
+        }
+    };
+
+    auto stash_slot_with_df2 = [&](int s, uint64_t protect_snap_id, bool keep_df2_sync = false) {
+        if (can_df2_slot(s) && slot_df2_synced[static_cast<size_t>(s)]) {
+            std::vector<uint8_t> df2_kv, df2_ckpt_kv;
+            int df2_pos = 0, df2_ckpt_pos = 0;
+            (void)dflash_->export_kv_snapshot_slot(s, df2_kv, df2_pos, df2_ckpt_kv, df2_ckpt_pos);
+            (void)engine_.stash_slot_prefix(
+                s,
+                df2_kv.empty() ? nullptr : &df2_kv, df2_pos,
+                df2_ckpt_kv.empty() ? nullptr : &df2_ckpt_kv, df2_ckpt_pos,
+                protect_snap_id);
+            if (!keep_df2_sync) {
+                slot_df2_synced[static_cast<size_t>(s)] = false;
+            }
+        } else {
+            (void)engine_.stash_slot_prefix(s, nullptr, 0, nullptr, 0, protect_snap_id);
+        }
+        slot_last_spilled_pos[static_cast<size_t>(s)] = engine_.slot_pos(s);
+        slot_last_spilled_seq[static_cast<size_t>(s)] = slots[static_cast<size_t>(s)].last_used_seq;
+    };
+
+    auto compute_lcp_for_slot = [&](int s, const std::vector<int64_t>& prompt_ids,
+                                    size_t& out_raw_lcp, bool& out_swa_clamped) -> size_t {
+        const auto& hist = engine_.slot_history(s);
+        const int cpos = engine_.slot_pos(s);
+        out_raw_lcp = 0;
+        out_swa_clamped = false;
+        if (hist.empty() || cpos <= 0 || prompt_ids.size() <= 1) return 0;
+        size_t lcp = hf::compute_token_lcp(hist, prompt_ids);
+        out_raw_lcp = lcp;
+        if (lcp == prompt_ids.size() && lcp > 0) --lcp;
+        const int ck_raw = engine_.slot_swa_ckpt_raw_pos(s);
+        if (ck_raw > 0 && static_cast<int>(lcp) > ck_raw &&
+            (static_cast<int>(hist.size()) - static_cast<int>(lcp)) > engine_.swa_slack()) {
+            lcp = static_cast<size_t>(ck_raw);
+            out_swa_clamped = true;
+        }
+        if (engine_.use_kvarn_global() && lcp > 0) {
+            const int compressed_delta = static_cast<int>(hist.size()) - cpos;
+            const int target_pos = static_cast<int>(lcp) - compressed_delta;
+            if (target_pos <= 0) {
+                lcp = 0;
+            } else if ((target_pos & 127) != 0 && (cpos >> 7) != (target_pos >> 7)) {
+                const int aligned_pos = target_pos & ~127;
+                lcp = (aligned_pos > 0) ? static_cast<size_t>(aligned_pos + compressed_delta) : 0;
+            }
+        }
+        if (lcp > 0 && !engine_.can_reuse_prefix_slot(s, static_cast<int>(lcp))) {
+            return 0;
+        }
+        return lcp;
+    };
 
     auto finish_slot = [&](int s, const std::string& reason, const std::string& stop_seq, bool aborted) {
         auto& as = slots[static_cast<size_t>(s)];
         const auto t_end = std::chrono::steady_clock::now();
-        as.req->res.decode_ms = std::chrono::duration<double, std::milli>(t_end - as.t_decode_start).count();
+        as.req->res.decode_ms = as.prefilling
+            ? 0.0
+            : std::chrono::duration<double, std::milli>(t_end - as.t_decode_start).count();
         as.req->res.finish_reason = reason;
         as.req->res.matched_stop_sequence = stop_seq;
         as.req->res.aborted = aborted;
-        total_prompt_tokens_ += as.req->prompt_ids->size();
-        total_gen_tokens_ += as.req->res.gen_ids.size();
+        const size_t in_tok = as.req->prompt_ids ? as.req->prompt_ids->size() : 0;
+        const size_t hit_tok = as.req->res.prefix_hit;
+        const size_t out_tok = as.req->res.gen_ids.size();
+        const double pre_ms = as.req->res.prefill_ms;
+        const double dec_ms = as.req->res.decode_ms;
+        const uint64_t rid_done = as.req->rid;
+        const std::string eff_sid = as.req->session_id.empty() ? std::string("default") : as.req->session_id;
+        const std::string miss_reason = as.req->res.prefix_miss_reason;
+        const uint64_t sp_steps = as.req->res.spec_steps;
+        const uint64_t sp_acc = as.req->res.spec_accepted;
+
+        total_prompt_tokens_ += in_tok;
+        total_prefix_hit_tokens_ += hit_tok;
+        total_gen_tokens_ += out_tok;
+        total_spec_steps_ += sp_steps;
+        total_spec_accepted_ += sp_acc;
+        total_prefill_us_ += static_cast<uint64_t>(pre_ms * 1000.0);
+        total_decode_us_ += static_cast<uint64_t>(dec_ms * 1000.0);
+        last_activity_s_.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
+        {
+            const double up_s = std::chrono::duration<double>(t_end - start_time_).count();
+            const uint64_t min_idx = static_cast<uint64_t>(std::max(0.0, up_s) / 60.0);
+            std::lock_guard<std::mutex> lk(stats_mtx_);
+            RecentRecord rec;
+            rec.id = rid_done;
+            rec.uptime_s = up_s;
+            rec.api = "oai";
+            rec.session_id = eff_sid;
+            rec.in_tokens = in_tok;
+            rec.prefix_hit = hit_tok;
+            rec.prefix_miss_reason = miss_reason;
+            rec.out_tokens = out_tok;
+            rec.prefill_ms = pre_ms;
+            rec.decode_tps = (dec_ms > 0.0) ? (double(out_tok) * 1000.0 / dec_ms) : 0.0;
+            rec.finish_reason = reason;
+            last_prefix_miss_reason_ = miss_reason;
+            const nlohmann::json ev = {
+                {"rid", rid_done},
+                {"in_tokens", rec.in_tokens},
+                {"prefix_hit", rec.prefix_hit},
+                {"miss_reason", rec.prefix_miss_reason},
+                {"out_tokens", rec.out_tokens},
+                {"prefill_ms", rec.prefill_ms},
+                {"decode_tps", rec.decode_tps},
+                {"finish_reason", rec.finish_reason}
+            };
+            log_ring_.push("request", ev);
+            if (http_common::is_json_log_format()) {
+                http_common::log_json_event("request", ev);
+            }
+            recent_records_.push_front(std::move(rec));
+            if (recent_records_.size() > 64) recent_records_.pop_back();
+
+            if (history_buckets_.empty() || history_buckets_.back().minute != min_idx) {
+                LifetimeBucket b;
+                b.minute = min_idx;
+                history_buckets_.push_back(b);
+                if (history_buckets_.size() > 120) history_buckets_.pop_front();
+            }
+            auto& cur_b = history_buckets_.back();
+            cur_b.reqs += 1;
+            cur_b.in_tokens += in_tok;
+            cur_b.prefix_hit += hit_tok;
+            cur_b.out_tokens += out_tok;
+            cur_b.prefill_ms += pre_ms;
+            cur_b.decode_ms += dec_ms;
+
+            auto& ss = session_stats_[eff_sid];
+            ss.session_id = eff_sid;
+            ss.requests += 1;
+            ss.prompt_tokens += in_tok;
+            ss.prefix_hit_tokens += hit_tok;
+            ss.output_tokens += out_tok;
+            ss.prefill_ms += pre_ms;
+            ss.decode_ms += dec_ms;
+            ss.spec_steps += sp_steps;
+            ss.spec_accepted += sp_acc;
+            ss.last_uptime_s = up_s;
+        }
+        if (can_df2_slot(s) && slot_df2_synced[static_cast<size_t>(s)] && !as.prefilling && engine_.slot_pos(s) > 0) {
+            dflash_->save_checkpoint_slot(s, engine_.slot_pos(s));
+        } else if (can_df2_slot(s) && as.prefilling) {
+            slot_df2_synced[static_cast<size_t>(s)] = false;
+        }
         {
             std::lock_guard<std::mutex> lk(as.req->mtx);
             as.req->done = true;
         }
         as.req->cv.notify_one();
         as.occupied = false;
+        as.prefilling = false;
         as.req = nullptr;
+        as.prefill_offset = 0;
+        as.prefill_aligned_ckpt = 0;
+        as.prefill_shared_ckpt = 0;
+        as.prefill_tap_start = 0;
+        as.prefill_ms_acc = 0.0;
+        as.think_budget_hit = false;
         as.generated_text.clear();
-        engine_.reset_slot(s);
+        as.ngram.reset();
+        as.mtp_hidden_row = -1;
+        as.last_used_seq = ++idle_seq;
+        as.last_used_tp = t_end;
+        active_seq_len_.store(engine_.slot_pos(s), std::memory_order_relaxed);
+        // Elastic KV page reclamation: transient small slots (s > 0) return their KV pages
+        // immediately on finish when small (< 4K tok) or when free global pages dip below 20%.
+        if (allow_elastic && s > 0) {
+            const int sp = engine_.slot_pos(s);
+            const double free_ratio =
+                double(engine_.free_global_pages()) / double(std::max(1, engine_.num_global_pages()));
+            if (sp > 0 && (sp < 4096 || free_ratio < 0.20)) {
+                if (sp >= 512) {
+                    stash_slot_with_df2(s, 0);
+                }
+                engine_.reset_slot(s);
+                if (can_df2_slot(s)) {
+                    dflash_->reset_slot(s);
+                    slot_df2_synced[static_cast<size_t>(s)] = false;
+                }
+            }
+        }
+        refresh_live_telemetry();
     };
 
-    auto try_emit = [&](int s, int64_t tok) -> bool {
+    auto has_repeat_loop = [](const std::vector<int64_t>& ids) -> bool {
+        return hf::has_token_repeat_loop(ids);
+    };
+
+    auto in_reasoning_channel = [](const ActiveSlot& as) -> bool {
+        return !as.think_budget_hit &&
+               as.generated_text.find("to=user<|message|>") == std::string::npos &&
+               as.generated_text.find("<atem:function_calls>") == std::string::npos &&
+               as.generated_text.find("<|call|>") == std::string::npos;
+    };
+
+    // Emit a single token for slot `s`, returning:
+    //   0 = continue (caller sets as.next_tok = tok)
+    //   1 = finished/aborted
+    //   2 = think_budget/reasoning switch performed (as.next_tok already updated; do not overwrite)
+    std::function<int(int, int64_t)> try_emit;
+    auto trigger_think_switch = [&](int s) -> int {
         auto& as = slots[static_cast<size_t>(s)];
+        as.think_budget_hit = true;
+        const std::vector<int64_t> switch_ids =
+            tok_.encode("<|eom|><|start|>assistant to=user<|message|>", true);
+        if (switch_ids.empty() ||
+            engine_.slot_pos(s) + static_cast<int>(switch_ids.size()) >= engine_.max_seq_len() ||
+            static_cast<int>(as.req->res.gen_ids.size()) >= as.limit) {
+            finish_slot(s, "length", "", false);
+            return 1;
+        }
+        for (int64_t st : switch_ids) {
+            as.req->res.gen_ids.push_back(st);
+            if (active_req_id_.load(std::memory_order_relaxed) == as.req->rid) {
+                active_output_tokens_.store(as.req->res.gen_ids.size(), std::memory_order_relaxed);
+            }
+            as.generated_text += tok_.decode_one(st, false);
+            if (as.req->on_token && !as.req->on_token(st)) {
+                finish_slot(s, "abort", "", true);
+                return 1;
+            }
+        }
+        const auto& p = *as.req->params;
+        const bool greedy = (p.temperature <= 0.0f);
+        const bool want_taps = (can_df2_slot(s) && slot_df2_synced[static_cast<size_t>(s)]);
+        int32_t tok = engine_.prefill_slot_chunk(
+            s,
+            switch_ids.data(),
+            static_cast<int>(switch_ids.size()),
+            /*compute_logits=*/true,
+            greedy ? nullptr : logits_single.data(),
+            want_taps ? dflash_->taps_buffer() : nullptr,
+            want_taps
+                ? std::function<void(int, int, const float*)>(
+                      [&](int past_len, int chunk_len, const float* d_taps) {
+                          dflash_->accept_context_slot(s, past_len, chunk_len, d_taps);
+                      })
+                : std::function<void(int, int, const float*)>{});
+        if (!greedy) {
+            tok = sample_logits(logits_single.data(), vocab_size,
+                                p.temperature, p.top_p, p.top_k, as.req->rng_state,
+                                p.min_p, p.repeat_penalty, p.presence_penalty, p.frequency_penalty,
+                                &as.req->res.gen_ids);
+        }
+        as.mtp_hidden_row = -1;
+        const int st = try_emit(s, tok);
+        if (st == 0) {
+            as.next_tok = tok;
+            return 2;
+        }
+        return st;
+    };
+
+    try_emit = [&](int s, int64_t tok) -> int {
+        auto& as = slots[static_cast<size_t>(s)];
+        const auto& p = *as.req->params;
         if (tok_.is_stop_token(tok)) {
+            if (in_reasoning_channel(as) &&
+                static_cast<int>(as.req->res.gen_ids.size()) + 64 < as.limit) {
+                return trigger_think_switch(s);
+            }
             finish_slot(s, "stop", "", false);
-            return false;
+            return 1;
         }
         as.req->res.gen_ids.push_back(tok);
+        if (active_req_id_.load(std::memory_order_relaxed) == as.req->rid) {
+            active_output_tokens_.store(as.req->res.gen_ids.size(), std::memory_order_relaxed);
+        }
+        active_seq_len_.store(engine_.slot_pos(s), std::memory_order_relaxed);
         as.generated_text += tok_.decode_one(tok, false);
-        for (const auto& st : as.req->params->stop_sequences) {
+        for (const auto& st : p.stop_sequences) {
             if (!st.empty() && as.generated_text.size() >= st.size() &&
                 as.generated_text.compare(as.generated_text.size() - st.size(), st.size(), st) == 0) {
                 finish_slot(s, "stop", st, false);
-                return false;
+                return 1;
             }
         }
         if (as.req->on_token && !as.req->on_token(tok)) {
             finish_slot(s, "abort", "", true);
-            return false;
+            return 1;
         }
         if (static_cast<int>(as.req->res.gen_ids.size()) >= as.limit) {
             finish_slot(s, "length", "", false);
-            return false;
+            return 1;
+        }
+        if (p.think_budget > 0 && in_reasoning_channel(as) &&
+            static_cast<int>(as.req->res.gen_ids.size()) >= p.think_budget) {
+            return trigger_think_switch(s);
+        }
+        if (has_repeat_loop(as.req->res.gen_ids)) {
+            if (in_reasoning_channel(as)) {
+                return trigger_think_switch(s);
+            }
+            finish_slot(s, "stop", "", false);
+            return 1;
+        }
+        return 0;
+    };
+
+    auto evict_idle_slot_for_pages = [&](int skip_slot, uint64_t protect_snap_id) -> bool {
+        // Protect dominant slot 0 by preferring idle non-dominant slots (s > 0) first.
+        auto find_victim = [&](int start_s, int end_s) -> int {
+            int victim = -1;
+            uint64_t best_score = UINT64_MAX;
+            for (int s = start_s; s < end_s; ++s) {
+                if (s == skip_slot || slots[static_cast<size_t>(s)].occupied) continue;
+                const int cpos = engine_.slot_pos(s);
+                if (cpos <= 0) continue;
+                const uint64_t bonus = (cpos >= 16384) ? 8ULL : 0ULL;
+                const uint64_t score = slots[static_cast<size_t>(s)].last_used_seq + bonus;
+                if (score < best_score) {
+                    best_score = score;
+                    victim = s;
+                }
+            }
+            return victim;
+        };
+        int victim = allow_elastic ? find_victim(1, max_slots) : -1;
+        if (victim < 0) victim = find_victim(0, max_slots);
+        if (victim < 0) return false;
+        stash_slot_with_df2(victim, protect_snap_id);
+        engine_.reset_slot(victim);
+        if (can_df2_slot(victim)) {
+            dflash_->reset_slot(victim);
+            slot_df2_synced[static_cast<size_t>(victim)] = false;
         }
         return true;
     };
@@ -323,22 +794,111 @@ void MuseGlimmerHttpServer::batch_loop() {
         for (const auto& as : slots) {
             if (as.occupied) ++active_count;
         }
+        // Reclaim aged transient small slots (s > 0, < 8K tok) so GPU pages return to dominant slot 0.
+        if (allow_elastic && transient_ttl_s > 0) {
+            const auto now_tp = std::chrono::steady_clock::now();
+            for (int s = 1; s < max_slots; ++s) {
+                if (slots[static_cast<size_t>(s)].occupied) continue;
+                const int sp = engine_.slot_pos(s);
+                if (sp <= 0 || sp >= 8192) continue;
+                const auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(
+                    now_tp - slots[static_cast<size_t>(s)].last_used_tp).count();
+                if (idle_s >= transient_ttl_s) {
+                    if (sp >= 512) stash_slot_with_df2(s, 0);
+                    engine_.reset_slot(s);
+                    if (can_df2_slot(s)) {
+                        dflash_->reset_slot(s);
+                        slot_df2_synced[static_cast<size_t>(s)] = false;
+                    }
+                }
+            }
+        }
         {
             std::unique_lock<std::mutex> lk(batch_mtx_);
             if (active_count == 0 && batch_queue_.empty()) {
-                batch_cv_.wait(lk, [&] { return batch_stop_ || !batch_queue_.empty(); });
+                int spill_s = -1;
+                std::chrono::milliseconds spill_wait_ms(0);
+                if (idle_spill_s > 0 && engine_.disk_spill_budget_bytes() > 0) {
+                    const int min_tok = std::max(512, engine_.disk_spill_min_tokens());
+                    const auto now_tp = std::chrono::steady_clock::now();
+                    for (int s = 0; s < max_slots; ++s) {
+                        const int sp = engine_.slot_pos(s);
+                        if (sp < min_tok) continue;
+                        if (slot_last_spilled_seq[static_cast<size_t>(s)] == slots[static_cast<size_t>(s)].last_used_seq &&
+                            slot_last_spilled_pos[static_cast<size_t>(s)] == sp) {
+                            continue;
+                        }
+                        if (slot_last_spilled_pos[static_cast<size_t>(s)] > 0 &&
+                            std::abs(sp - slot_last_spilled_pos[static_cast<size_t>(s)]) < idle_spill_delta) {
+                            continue;
+                        }
+                        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            now_tp - slots[static_cast<size_t>(s)].last_used_tp);
+                        const auto target_ms = std::chrono::milliseconds(idle_spill_s * 1000LL);
+                        const auto rem_ms = (elapsed_ms >= target_ms)
+                            ? std::chrono::milliseconds(0)
+                            : (target_ms - elapsed_ms);
+                        if (spill_s < 0 || rem_ms < spill_wait_ms) {
+                            spill_s = s;
+                            spill_wait_ms = rem_ms;
+                        }
+                    }
+                }
+                if (spill_s >= 0) {
+                    if (spill_wait_ms.count() > 0) {
+                        batch_cv_.wait_for(lk, spill_wait_ms, [&] { return batch_stop_ || !batch_queue_.empty(); });
+                    }
+                    if (!batch_stop_ && batch_queue_.empty()) {
+                        lk.unlock();
+                        stash_slot_with_df2(spill_s, 0, /*keep_df2_sync=*/true);
+                        continue;
+                    }
+                } else {
+                    batch_cv_.wait(lk, [&] { return batch_stop_ || !batch_queue_.empty(); });
+                }
             }
             if (batch_stop_ && active_count == 0 && batch_queue_.empty()) break;
 
-            if (active_count == 0 && batch_queue_.size() == 1 && dflash_ != nullptr) {
+            const bool has_df2 = has_df2_global;
+            // Legacy blocking single-slot DFlash-2 bypass (only when elastic batching is explicitly disabled).
+            if (!allow_elastic && active_count == 0 && batch_queue_.size() == 1 && has_df2) {
                 batch_cv_.wait_for(lk, std::chrono::milliseconds(2),
                                    [&] { return batch_stop_ || batch_queue_.size() > 1; });
             }
-            if (active_count == 0 && batch_queue_.size() == 1 && dflash_ != nullptr) {
+            if (!allow_elastic && active_count == 0 && batch_queue_.size() == 1 && has_df2) {
                 BatchRequest* r = batch_queue_.front();
                 batch_queue_.pop_front();
+                queue_depth_.store(batch_queue_.size(), std::memory_order_relaxed);
                 lk.unlock();
-                r->res = run_generation(r->rid, *r->prompt_ids, *r->params, r->rng_state, r->on_token, false);
+                // Spill warm idle slots > 0 into Host RAM only if one is a better prefix match
+                // than slot 0, or if we need their global KV pages for this request.
+                size_t s0_raw = 0;
+                bool s0_clamped = false;
+                const size_t s0_lcp = compute_lcp_for_slot(0, *r->prompt_ids, s0_raw, s0_clamped);
+                int best_other_s = -1;
+                size_t best_other_lcp = s0_lcp + 512;
+                for (int s = 1; s < max_slots; ++s) {
+                    if (engine_.slot_pos(s) <= 0) continue;
+                    size_t o_raw = 0;
+                    bool o_clamped = false;
+                    const size_t o_lcp = compute_lcp_for_slot(s, *r->prompt_ids, o_raw, o_clamped);
+                    if (o_lcp > best_other_lcp) {
+                        best_other_lcp = o_lcp;
+                        best_other_s = s;
+                    }
+                }
+                if (best_other_s > 0) {
+                    (void)engine_.stash_slot_prefix(best_other_s);
+                    engine_.reset_slot(best_other_s);
+                }
+                const int solo_need_toks = (best_other_s > 0)
+                    ? (static_cast<int>(r->prompt_ids->size()) + 64)
+                    : (std::max(0, static_cast<int>(r->prompt_ids->size()) - static_cast<int>(s0_lcp)) + 64);
+                while (!engine_.can_allocate_tokens(solo_need_toks)) {
+                    if (!evict_idle_slot_for_pages(0, 0)) break;
+                }
+                r->res = run_generation(r->rid, *r->prompt_ids, *r->params, r->rng_state, r->on_token, false,
+                                        r->should_abort, r->session_id);
                 {
                     std::lock_guard<std::mutex> rlk(r->mtx);
                     r->done = true;
@@ -347,83 +907,1393 @@ void MuseGlimmerHttpServer::batch_loop() {
                 continue;
             }
 
-            for (int s = 0; s < max_slots && !batch_queue_.empty(); ++s) {
-                if (slots[static_cast<size_t>(s)].occupied) continue;
+            while (!batch_queue_.empty() && active_count < max_slots) {
                 BatchRequest* r = batch_queue_.front();
-                const int est_kv = engine_.estimate_prefill_kv_tokens(static_cast<int>(r->prompt_ids->size()));
-                if (!slots[0].occupied && s != 0 && !engine_.can_allocate_tokens(est_kv + 16)) {
-                    engine_.reset_slot(0);
+                const auto& pids = *r->prompt_ids;
+
+                // If another slot is actively prefilling a shared prefix >= 512 tokens with this
+                // queued request and hasn't reached the shared boundary yet, let that leader slot
+                // finish the shared prefix first so this sibling can CoW-fork it in ~0.1 ms!
+                bool wait_for_leader_cow = false;
+                if (std::getenv("NEFON_NO_COW_PREFIX") == nullptr) {
+                    for (int s = 0; s < max_slots; ++s) {
+                        const auto& ls = slots[static_cast<size_t>(s)];
+                        if (!ls.occupied || !ls.prefilling || ls.req == nullptr) continue;
+                        const size_t lcp = hf::compute_token_lcp(*ls.req->prompt_ids, pids);
+                        const size_t aligned_lcp = (lcp >= 1 && lcp == pids.size()) ? ((lcp - 1) & ~size_t(127)) : (lcp & ~size_t(127));
+                        if (aligned_lcp >= 512 && static_cast<size_t>(engine_.slot_pos(s)) < aligned_lcp) {
+                            if (slots[static_cast<size_t>(s)].prefill_shared_ckpt == 0 ||
+                                aligned_lcp < slots[static_cast<size_t>(s)].prefill_shared_ckpt) {
+                                slots[static_cast<size_t>(s)].prefill_shared_ckpt = aligned_lcp;
+                            }
+                            wait_for_leader_cow = true;
+                            break;
+                        }
+                    }
                 }
-                if (active_count > 0 && !engine_.can_allocate_tokens(est_kv + 16)) {
+                if (wait_for_leader_cow) break;
+
+                // 1. Find best matching warm idle GPU slot
+                int best_gpu_s = -1;
+                size_t best_gpu_lcp = 0;
+                size_t best_gpu_raw = 0;
+                bool best_gpu_clamped = false;
+                for (int s = 0; s < max_slots; ++s) {
+                    if (slots[static_cast<size_t>(s)].occupied) continue;
+                    size_t raw_lcp = 0;
+                    bool clamped = false;
+                    const size_t lcp = compute_lcp_for_slot(s, pids, raw_lcp, clamped);
+                    if (lcp > best_gpu_lcp) {
+                        best_gpu_lcp = lcp;
+                        best_gpu_raw = raw_lcp;
+                        best_gpu_clamped = clamped;
+                        best_gpu_s = s;
+                    }
+                }
+
+                // Protect dominant warm slot 0 (>= 4K tok) from being truncated by a shorter side
+                // prompt that merely shares a small system-prompt prefix (< slot0_pos - 4096).
+                if (allow_elastic && best_gpu_s == 0 && engine_.slot_pos(0) >= 4096 &&
+                    best_gpu_lcp + 4096 < static_cast<size_t>(engine_.slot_pos(0)) &&
+                    pids.size() < static_cast<size_t>(engine_.slot_pos(0))) {
+                    best_gpu_s = -1;
+                    best_gpu_lcp = 0;
+                    best_gpu_raw = 0;
+                    best_gpu_clamped = false;
+                }
+
+                // 1b. Check CoW shared-prefix fork from ANY slot (occupied or idle) on GPU!
+                int best_cow_s = -1;
+                size_t best_cow_lcp = 0;
+                if (std::getenv("NEFON_NO_COW_PREFIX") == nullptr) {
+                    for (int s = 0; s < max_slots; ++s) {
+                        const auto& hist = engine_.slot_history(s);
+                        if (hist.size() < 256) continue;
+                        size_t lcp = hf::compute_token_lcp(hist, pids);
+                        if (lcp == pids.size() && lcp > 0) --lcp;
+                        const size_t aligned = lcp & ~size_t(127);
+                        if (aligned >= 256 && aligned > best_cow_lcp &&
+                            engine_.can_fork_prefix_from_slot(s, static_cast<int>(aligned))) {
+                            best_cow_lcp = aligned;
+                            best_cow_s = s;
+                        }
+                    }
+                }
+
+                // 2. Check Host-RAM prefix snapshot cache
+                uint64_t host_snap_id = 0;
+                size_t host_snap_lcp = 0;
+                const bool has_host_match =
+                    engine_.find_best_host_prefix(pids, 256, host_snap_id, host_snap_lcp);
+                const bool use_cow_fork = (best_cow_s >= 0) &&
+                    (best_gpu_s < 0 || best_cow_lcp > best_gpu_lcp + 256) &&
+                    (!has_host_match || best_cow_lcp + 256 >= host_snap_lcp);
+                const bool prefer_host = !use_cow_fork &&
+                    has_host_match && (best_gpu_s < 0 || host_snap_lcp > best_gpu_raw + 512);
+
+                // 3. Pick target idle slot (pinning dominant warm slot 0 against short side prompts,
+                // while letting a new >= 16K dominant session preempt a stale/unused slot 0 such as
+                // a --session-resume snapshot from an earlier conversation, stashing it to Host RAM).
+                int chosen_s = -1;
+                if (!use_cow_fork && !prefer_host && best_gpu_s >= 0) {
+                    chosen_s = best_gpu_s;
+                } else {
+                    const bool slot0_stale = (slots[0].last_used_seq == 0) ||
+                        (slot0_pin_ttl_s > 0 &&
+                         std::chrono::duration_cast<std::chrono::seconds>(
+                             std::chrono::steady_clock::now() - slots[0].last_used_tp).count() >= slot0_pin_ttl_s);
+                    const bool slot0_protected = allow_elastic && !slots[0].occupied &&
+                        engine_.slot_pos(0) >= 4096 &&
+                        !(pids.size() >= 16384 && (slot0_stale || pids.size() > static_cast<size_t>(engine_.slot_pos(0)))) &&
+                        !(prefer_host && host_snap_lcp >= 16384);
+                    const int s_start = slot0_protected ? 1 : 0;
+                    // Promote eligible new/dominant requests to slot 0 whenever slot 0 is idle & unprotected
+                    // (solo arrival, >= 4K prompt, or >= 16K host restore) so they get Gear 1 DFlash-2!
+                    if (allow_elastic && !slot0_protected && !slots[0].occupied &&
+                        !(use_cow_fork && best_cow_s == 0) &&
+                        (active_count == 0 || pids.size() >= 4096 || (prefer_host && host_snap_lcp >= 16384))) {
+                        chosen_s = 0;
+                    }
+                    if (chosen_s < 0) {
+                        for (int s = s_start; s < max_slots; ++s) {
+                            if (!slots[static_cast<size_t>(s)].occupied && engine_.slot_pos(s) == 0) {
+                                chosen_s = s;
+                                break;
+                            }
+                        }
+                    }
+                    if (chosen_s < 0) {
+                        uint64_t best_score = UINT64_MAX;
+                        for (int s = s_start; s < max_slots; ++s) {
+                            if (slots[static_cast<size_t>(s)].occupied) continue;
+                            if (use_cow_fork && s == best_cow_s) continue;
+                            const int cpos = engine_.slot_pos(s);
+                            const uint64_t bonus = (cpos >= 16384) ? 8ULL : 0ULL;
+                            const uint64_t score = slots[static_cast<size_t>(s)].last_used_seq + bonus;
+                            if (score < best_score) {
+                                best_score = score;
+                                chosen_s = s;
+                            }
+                        }
+                    }
+                    // Fallback to slot 0 only if all non-dominant slots 1..N-1 are occupied.
+                    if (chosen_s < 0 && slot0_protected && !slots[0].occupied && !(use_cow_fork && best_cow_s == 0)) {
+                        chosen_s = 0;
+                    }
+                }
+                if (chosen_s < 0) break;
+
+                // 4. Ensure enough global KV pages (evicting other idle warm slots to Host RAM first)
+                const bool gpu_direct_hit = (!use_cow_fork && !prefer_host && best_gpu_s == chosen_s && best_gpu_lcp > 0);
+                const int cur_chosen_toks = engine_.slot_pos(chosen_s);
+                const int need_extra_toks = gpu_direct_hit
+                    ? std::max(0, static_cast<int>(pids.size()) - static_cast<int>(best_gpu_lcp))
+                    : (use_cow_fork
+                        ? std::max(0, static_cast<int>(pids.size()) - static_cast<int>(best_cow_lcp))
+                        : std::max(0, static_cast<int>(pids.size()) - cur_chosen_toks));
+                while (!engine_.can_allocate_tokens(need_extra_toks + 16)) {
+                    if (!evict_idle_slot_for_pages(chosen_s, has_host_match ? host_snap_id : 0)) {
+                        break;
+                    }
+                }
+                if (active_count > 0 && !engine_.can_allocate_tokens(need_extra_toks + 16)) {
                     break;
                 }
+
+                // Check if any remaining queued sibling shares a >= 512-tok prefix with this leader request.
+                size_t sibling_shared_ckpt = 0;
+                if (std::getenv("NEFON_NO_COW_PREFIX") == nullptr && batch_queue_.size() > 1) {
+                    for (size_t qi = 1; qi < batch_queue_.size(); ++qi) {
+                        const auto& qp = *batch_queue_[qi]->prompt_ids;
+                        size_t lcp = hf::compute_token_lcp(pids, qp);
+                        if (lcp == pids.size() && lcp > 0) --lcp;
+                        const size_t aligned = lcp & ~size_t(127);
+                        if (aligned >= 512 && (sibling_shared_ckpt == 0 || aligned < sibling_shared_ckpt)) {
+                            sibling_shared_ckpt = aligned;
+                        }
+                    }
+                }
+
                 batch_queue_.pop_front();
+                queue_depth_.store(batch_queue_.size(), std::memory_order_relaxed);
                 ++active_count;
                 lk.unlock();
 
-                auto& as = slots[static_cast<size_t>(s)];
+                auto& as = slots[static_cast<size_t>(chosen_s)];
                 as.occupied = true;
+                as.prefilling = false;
                 as.req = r;
+                as.t_start = std::chrono::steady_clock::now();
+                as.prefill_offset = 0;
+                as.prefill_aligned_ckpt = 0;
+                as.prefill_shared_ckpt = sibling_shared_ckpt;
+                as.prefill_ms_acc = 0.0;
+                as.think_budget_hit = false;
+                if (!pids.empty()) {
+                    const size_t tail_n = std::min<size_t>(pids.size(), 8);
+                    std::string tail;
+                    for (size_t ti = pids.size() - tail_n; ti < pids.size(); ++ti) {
+                        tail += tok_.decode_one(pids[ti], false);
+                    }
+                    if (tail.find("to=user<|message|>") != std::string::npos) {
+                        as.think_budget_hit = true;
+                    }
+                }
                 as.generated_text.clear();
 
-                if (r->prompt_ids->empty() || static_cast<int>(r->prompt_ids->size()) >= engine_.max_seq_len()) {
+                if (pids.empty() || static_cast<int>(pids.size()) >= engine_.max_seq_len()) {
                     as.t_decode_start = std::chrono::steady_clock::now();
-                    finish_slot(s, "length", "", false);
+                    finish_slot(chosen_s, "length", "", false);
+                    --active_count;
                 } else {
-                    engine_.reset_slot(s);
-                    const bool greedy = (r->params->temperature <= 0.0f);
-                    const auto t0 = std::chrono::steady_clock::now();
-                    int32_t tok = engine_.prefill_slot(
-                        s, r->prompt_ids->data(), static_cast<int>(r->prompt_ids->size()),
-                        greedy ? nullptr : logits_single.data());
-                    const auto t1 = std::chrono::steady_clock::now();
-                    r->res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                    if (!greedy) {
-                        tok = sample_logits(logits_single.data(), vocab_size,
-                                            r->params->temperature, r->params->top_p, r->params->top_k, r->rng_state);
+                    const size_t prev_hist = engine_.slot_history(chosen_s).size();
+                    const auto t_prep0 = std::chrono::steady_clock::now();
+                    size_t hit_lcp = 0;
+                    size_t raw_lcp_used = best_gpu_raw;
+                    bool swa_clamped = best_gpu_clamped;
+                    bool host_restored = false;
+                    const bool df2_ok = can_df2_slot(chosen_s);
+                    if (use_cow_fork) {
+                        if (engine_.slot_pos(chosen_s) >= 512) {
+                            stash_slot_with_df2(chosen_s, 0);
+                        }
+                        if (df2_ok) {
+                            slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
+                        }
+                        if (engine_.fork_prefix_from_slot(chosen_s, best_cow_s, static_cast<int>(best_cow_lcp))) {
+                            hit_lcp = best_cow_lcp;
+                            raw_lcp_used = best_cow_lcp;
+                            swa_clamped = false;
+                            if (df2_ok) {
+                                if (can_df2_slot(best_cow_s) && slot_df2_synced[static_cast<size_t>(best_cow_s)] &&
+                                    dflash_->copy_slot_kv(chosen_s, best_cow_s, engine_.slot_pos(chosen_s))) {
+                                    slot_df2_synced[static_cast<size_t>(chosen_s)] = true;
+                                } else {
+                                    dflash_->reset_slot(chosen_s);
+                                }
+                            }
+                        } else {
+                            engine_.reset_slot(chosen_s);
+                            if (df2_ok) dflash_->reset_slot(chosen_s);
+                        }
+                    } else if (gpu_direct_hit && engine_.try_reuse_prefix_slot(chosen_s, static_cast<int>(best_gpu_lcp))) {
+                        hit_lcp = best_gpu_lcp;
+                        if (df2_ok) {
+                            if (!slot_df2_synced[static_cast<size_t>(chosen_s)] ||
+                                !dflash_->restore_checkpoint_slot(chosen_s, engine_.slot_pos(chosen_s))) {
+                                dflash_->reset_slot(chosen_s);
+                                slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
+                            }
+                        }
+                    } else {
+                        if (engine_.slot_pos(chosen_s) >= 512) {
+                            stash_slot_with_df2(chosen_s, has_host_match ? host_snap_id : 0);
+                        }
+                        std::vector<uint8_t> df2_kv, df2_ckpt_kv;
+                        int df2_pos = 0, df2_ckpt_pos = 0;
+                        const bool want_df2_restore = df2_ok;
+                        if (has_host_match && engine_.restore_host_prefix_to_slot(
+                                chosen_s, host_snap_id,
+                                want_df2_restore ? &df2_kv : nullptr, want_df2_restore ? &df2_pos : nullptr,
+                                want_df2_restore ? &df2_ckpt_kv : nullptr, want_df2_restore ? &df2_ckpt_pos : nullptr)) {
+                            if (want_df2_restore) {
+                                if (!df2_kv.empty() && df2_pos > 0 &&
+                                    dflash_->import_kv_snapshot_slot(chosen_s, df2_kv, df2_pos,
+                                                                     df2_ckpt_kv.empty() ? nullptr : &df2_ckpt_kv,
+                                                                     df2_ckpt_pos)) {
+                                    slot_df2_synced[static_cast<size_t>(chosen_s)] = true;
+                                } else {
+                                    dflash_->reset_slot(chosen_s);
+                                    slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
+                                }
+                            }
+                            size_t h_raw = 0;
+                            bool h_clamped = false;
+                            const size_t h_lcp = compute_lcp_for_slot(chosen_s, pids, h_raw, h_clamped);
+                            if (h_lcp > 0 && engine_.try_reuse_prefix_slot(chosen_s, static_cast<int>(h_lcp))) {
+                                hit_lcp = h_lcp;
+                                raw_lcp_used = h_raw;
+                                swa_clamped = h_clamped;
+                                host_restored = true;
+                                if (want_df2_restore && (!slot_df2_synced[static_cast<size_t>(chosen_s)] ||
+                                                         !dflash_->restore_checkpoint_slot(chosen_s, engine_.slot_pos(chosen_s)))) {
+                                    dflash_->reset_slot(chosen_s);
+                                    slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
+                                }
+                            } else {
+                                engine_.reset_slot(chosen_s);
+                                if (want_df2_restore) {
+                                    dflash_->reset_slot(chosen_s);
+                                    slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
+                                }
+                            }
+                        } else {
+                            engine_.reset_slot(chosen_s);
+                            if (df2_ok) {
+                                dflash_->reset_slot(chosen_s);
+                                slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
+                            }
+                        }
                     }
-                    const int max_avail = std::max(0, engine_.max_seq_len() - engine_.slot_pos(s) - 1);
-                    as.limit = std::min(r->params->max_tokens, max_avail);
-                    as.t_decode_start = std::chrono::steady_clock::now();
-                    if (as.limit <= 0) {
-                        finish_slot(s, "length", "", false);
-                    } else if (try_emit(s, tok)) {
-                        as.next_tok = tok;
+                    const auto t_prep1 = std::chrono::steady_clock::now();
+                    as.prefill_ms_acc = std::chrono::duration<double, std::milli>(t_prep1 - t_prep0).count();
+                    r->res.prefix_hit = hit_lcp;
+                    r->res.prefix_miss_reason = hf::classify_prefix_miss_reason(
+                        prev_hist, raw_lcp_used, hit_lcp, swa_clamped, false, false, false, host_restored);
+                    as.prefill_offset = hit_lcp;
+                    as.prefilling = true;
+                    as.prefill_tap_start = pids.size();
+                    if (df2_ok) {
+                        const size_t rem = pids.size() - hit_lcp;
+                        const size_t df2_win = static_cast<size_t>(std::max(512, dflash_->swa_window()));
+                        const size_t tap_win = (slot_df2_synced[static_cast<size_t>(chosen_s)] && rem <= df2_win)
+                            ? rem
+                            : std::min<size_t>(rem, df2_win);
+                        as.prefill_tap_start = pids.size() - tap_win;
                     }
+                    if (engine_.use_kvarn_global()) {
+                        const int cur_p = engine_.slot_pos(chosen_s);
+                        const int rem = static_cast<int>(pids.size() - hit_lcp);
+                        const int aligned_end = ((cur_p + rem) & ~127) - cur_p;
+                        if (aligned_end > 0 && aligned_end < rem) {
+                            as.prefill_aligned_ckpt = hit_lcp + static_cast<size_t>(aligned_end);
+                        }
+                    }
+                    refresh_live_telemetry();
                 }
                 lk.lock();
             }
         }
 
-        std::vector<int> b_slots;
-        std::vector<int64_t> b_toks;
-        bool all_greedy = true;
+        // Advance prefilling slots: pack >= 2 short-delta prefills (sum <= 16, boundary-free)
+        // into one batched_verify_step pass, otherwise advance one slot by a bounded chunk.
+        int prefill_slot_idx = -1;
+        size_t prefill_slot_rem = SIZE_MAX;
+        int decoding_count = 0;
+        std::vector<int> short_prefill_slots;
+        int short_prefill_sum = 0;
+        bool short_all_greedy = true;
+        bool short_can_topk64 = allow_batch_topk64;
+        const bool allow_prefill_pack = (std::getenv("NEFON_NO_BATCH_PREFILL_PACK") == nullptr);
+        const bool allow_prefill_srpt = (std::getenv("NEFON_NO_PREFILL_SRPT") == nullptr);
         for (int s = 0; s < max_slots; ++s) {
-            if (!slots[static_cast<size_t>(s)].occupied) continue;
-            b_slots.push_back(s);
-            b_toks.push_back(slots[static_cast<size_t>(s)].next_tok);
-            if (slots[static_cast<size_t>(s)].req->params->temperature > 0.0f) {
-                all_greedy = false;
+            const auto& as = slots[static_cast<size_t>(s)];
+            if (!as.occupied) continue;
+            if (as.prefilling) {
+                const size_t s_rem = as.req->prompt_ids->size() - as.prefill_offset;
+                if (prefill_slot_idx < 0 || (allow_prefill_srpt && s_rem < prefill_slot_rem)) {
+                    prefill_slot_idx = s;
+                    prefill_slot_rem = s_rem;
+                }
+                if (allow_prefill_pack && as.prefill_shared_ckpt == 0 && as.prefill_aligned_ckpt == 0) {
+                    const int rem = static_cast<int>(as.req->prompt_ids->size() - as.prefill_offset);
+                    const int sp = engine_.slot_pos(s);
+                    const bool bdy_ok = !engine_.use_kvarn_global() || (((sp & 127) + rem) < 128);
+                    if (rem >= 1 && rem <= 12 && bdy_ok && (short_prefill_sum + rem) <= 16) {
+                        const auto& p = *as.req->params;
+                        const bool sg = (p.temperature <= 0.0f && !p.return_logprobs &&
+                                         p.repeat_penalty == 1.0f && p.presence_penalty == 0.0f &&
+                                         p.frequency_penalty == 0.0f);
+                        const bool st = (!p.return_logprobs && p.repeat_penalty == 1.0f &&
+                                         p.presence_penalty == 0.0f && p.frequency_penalty == 0.0f &&
+                                         p.min_p <= 0.0f && p.top_k <= 64);
+                        if (sg || st) {
+                            if (!sg) short_all_greedy = false;
+                            if (!st) short_can_topk64 = false;
+                            short_prefill_slots.push_back(s);
+                            short_prefill_sum += rem;
+                        }
+                    }
+                }
+            } else {
+                ++decoding_count;
             }
         }
-        const int B = static_cast<int>(b_slots.size());
-        if (B == 0) continue;
-
-        std::vector<int32_t> out_toks(static_cast<size_t>(B));
-        engine_.batched_decode_step(b_slots.data(), b_toks.data(), B, out_toks.data(),
-                                    all_greedy ? nullptr : logits_batch.data());
-        for (int i = 0; i < B; ++i) {
-            const int s = b_slots[static_cast<size_t>(i)];
-            auto& as = slots[static_cast<size_t>(s)];
-            int32_t tok = out_toks[static_cast<size_t>(i)];
-            if (as.req->params->temperature > 0.0f) {
-                tok = sample_logits(logits_batch.data() + static_cast<size_t>(i) * static_cast<size_t>(vocab_size),
-                                    vocab_size, as.req->params->temperature, as.req->params->top_p,
-                                    as.req->params->top_k, as.req->rng_state);
+        if (short_prefill_slots.size() >= 2 && (short_all_greedy || short_can_topk64)) {
+            int p_slots[16];
+            int p_pos[16];
+            int64_t p_toks[16];
+            int p_off[16];
+            int p_len[16];
+            int total_M = 0;
+            const auto tp0 = std::chrono::steady_clock::now();
+            for (size_t i = 0; i < short_prefill_slots.size(); ++i) {
+                const int s = short_prefill_slots[i];
+                auto& as = slots[static_cast<size_t>(s)];
+                const auto& pids = *as.req->prompt_ids;
+                const int rem = static_cast<int>(pids.size() - as.prefill_offset);
+                const int sp = engine_.slot_pos(s);
+                p_off[i] = total_M;
+                p_len[i] = rem;
+                for (int j = 0; j < rem; ++j) {
+                    p_slots[total_M] = s;
+                    p_pos[total_M]   = sp + j;
+                    p_toks[total_M]  = pids[as.prefill_offset + static_cast<size_t>(j)];
+                    ++total_M;
+                }
             }
-            ++as.req->res.m1_steps;
-            if (try_emit(s, tok)) {
-                as.next_tok = tok;
+            int32_t out_argmax[16] = {};
+            const bool use_topk = (!short_all_greedy && short_can_topk64);
+            bool pack_any_taps = false;
+            int p_base_pos[16] = {};
+            for (size_t i = 0; i < short_prefill_slots.size(); ++i) {
+                const int s = short_prefill_slots[i];
+                p_base_pos[i] = engine_.slot_pos(s);
+                if (can_df2_slot(s)) pack_any_taps = true;
+            }
+            engine_.batched_verify_step(
+                p_slots, p_pos, p_toks, total_M, out_argmax,
+                use_topk ? batch_topk_ids.data() : nullptr,
+                use_topk ? batch_topk_vals.data() : nullptr,
+                pack_any_taps ? dflash_->taps_buffer() : nullptr);
+            const auto tp1 = std::chrono::steady_clock::now();
+            const double pack_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+            int acc_slots[16], acc_pos[16], acc_rows[16];
+            int total_acc = 0;
+            for (size_t i = 0; i < short_prefill_slots.size(); ++i) {
+                const int s = short_prefill_slots[i];
+                engine_.commit_slot_tokens(s, p_toks + p_off[i], p_len[i]);
+                engine_.save_slot_prefill_checkpoint(s);
+                if (can_df2_slot(s)) {
+                    for (int j = 0; j < p_len[i]; ++j) {
+                        acc_slots[total_acc] = s;
+                        acc_pos[total_acc]   = p_base_pos[i] + j;
+                        acc_rows[total_acc]  = p_off[i] + j;
+                        ++total_acc;
+                    }
+                }
+            }
+            if (total_acc > 0) {
+                dflash_->accept_context_batched(acc_slots, acc_pos, acc_rows, total_acc,
+                                                dflash_->taps_buffer(), total_M);
+                for (size_t i = 0; i < short_prefill_slots.size(); ++i) {
+                    const int s = short_prefill_slots[i];
+                    if (can_df2_slot(s)) {
+                        dflash_->save_checkpoint_slot(s, engine_.slot_pos(s));
+                        slot_df2_synced[static_cast<size_t>(s)] = true;
+                    }
+                }
+            }
+            for (size_t i = 0; i < short_prefill_slots.size(); ++i) {
+                const int s = short_prefill_slots[i];
+                auto& as = slots[static_cast<size_t>(s)];
+                const auto& pids = *as.req->prompt_ids;
+                const auto& p = *as.req->params;
+                as.prefill_offset = pids.size();
+                as.prefill_ms_acc += pack_ms;
+                as.prefilling = false;
+                as.req->res.prefill_ms = as.prefill_ms_acc;
+                const int last_row = p_off[i] + p_len[i] - 1;
+                int32_t tok = out_argmax[last_row];
+                if (use_topk && p.temperature > 0.0f) {
+                    tok = sample_topk_candidates(
+                        batch_topk_ids.data() + static_cast<size_t>(last_row) * 64ULL,
+                        batch_topk_vals.data() + static_cast<size_t>(last_row) * 64ULL,
+                        64, p.temperature, p.top_p, p.top_k, as.req->rng_state);
+                }
+                const int max_avail = std::max(0, engine_.max_seq_len() - engine_.slot_pos(s) - 1);
+                as.limit = std::min(p.max_tokens, max_avail);
+                as.t_decode_start = tp1;
+                as.mtp_hidden_row = last_row;
+                if (allow_batch_spec) {
+                    as.ngram.seed_prompt(pids.data(), pids.size());
+                }
+                if (as.limit <= 0) {
+                    finish_slot(s, "length", "", false);
+                } else {
+                    refresh_live_telemetry();
+                    if (try_emit(s, tok) == 0) {
+                        as.next_tok = tok;
+                    }
+                }
+            }
+            prefill_slot_idx = -1;
+        }
+
+        if (prefill_slot_idx >= 0) {
+            auto& as = slots[static_cast<size_t>(prefill_slot_idx)];
+            BatchRequest* r = as.req;
+            if (r->should_abort && r->should_abort()) {
+                finish_slot(prefill_slot_idx, "abort", "", true);
+                prefill_slot_idx = -1;
+            }
+        }
+        if (prefill_slot_idx >= 0) {
+            auto& as = slots[static_cast<size_t>(prefill_slot_idx)];
+            BatchRequest* r = as.req;
+            const auto& pids = *r->prompt_ids;
+
+            // Multi-slot cold PHOTON-DSA fastpath: when PHOTON will actually compress a cold
+            // prompt (>= photon_min_tokens), compress the head up to prefill_tap_start on ANY slot
+            // in one PHOTON pass (~5-10x faster), then let prefill_slot_chunk feed the dense tail
+            // into DFlash-2 taps + KVarN checkpoint cleanly. Opt out via NEFON_NO_MULTI_SLOT_PHOTON=1.
+            const bool allow_multi_photon = (std::getenv("NEFON_NO_MULTI_SLOT_PHOTON") == nullptr);
+            const size_t photon_head = can_df2_slot(prefill_slot_idx) ? as.prefill_tap_start : pids.size();
+            const bool slot_photon_ok = allow_multi_photon
+                ? (decoding_count == 0 || photon_head >= 16384)
+                : (prefill_slot_idx == 0 && active_count == 1);
+            if (slot_photon_ok &&
+                as.prefill_offset == 0 && as.prefill_shared_ckpt == 0 &&
+                photon_head >= static_cast<size_t>(engine_.photon_min_tokens()) &&
+                engine_.will_photon_compress(pids.data(), static_cast<int>(photon_head))) {
+                const bool greedy = (r->params->temperature <= 0.0f);
+                const bool is_full = (photon_head == pids.size());
+                engine_.set_cancel_check(r->should_abort);
+                const auto t0 = std::chrono::steady_clock::now();
+                int32_t tok = engine_.prefill_slot(
+                    prefill_slot_idx,
+                    pids.data(),
+                    static_cast<int>(photon_head),
+                    (is_full && !greedy) ? logits_single.data() : nullptr,
+                    (!is_full) ? (pids.data() + photon_head) : nullptr,
+                    (!is_full) ? static_cast<int>(pids.size() - photon_head) : 0);
+                engine_.set_cancel_check({});
+                const auto t1 = std::chrono::steady_clock::now();
+                as.prefill_ms_acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                if (r->should_abort && r->should_abort()) {
+                    engine_.reset_slot(prefill_slot_idx);
+                    if (can_df2_slot(prefill_slot_idx)) {
+                        dflash_->reset_slot(prefill_slot_idx);
+                        slot_df2_synced[static_cast<size_t>(prefill_slot_idx)] = false;
+                    }
+                    finish_slot(prefill_slot_idx, "abort", "", true);
+                } else {
+                    as.prefill_offset = photon_head;
+                    active_seq_len_.store(engine_.slot_pos(prefill_slot_idx), std::memory_order_relaxed);
+                    if (!is_full) {
+                        as.prefill_aligned_ckpt = 0;
+                        if (engine_.use_kvarn_global()) {
+                            const int cur_p = engine_.slot_pos(prefill_slot_idx);
+                            const int rem = static_cast<int>(pids.size() - as.prefill_offset);
+                            const int aligned_end = ((cur_p + rem) & ~127) - cur_p;
+                            if (aligned_end > 0 && aligned_end < rem) {
+                                as.prefill_aligned_ckpt = as.prefill_offset + static_cast<size_t>(aligned_end);
+                            }
+                        }
+                    } else {
+                        as.prefilling = false;
+                        r->res.prefill_ms = as.prefill_ms_acc;
+                        if (!greedy) {
+                            tok = sample_logits(logits_single.data(), vocab_size,
+                                                r->params->temperature, r->params->top_p, r->params->top_k, r->rng_state);
+                        }
+                        const int max_avail = std::max(0, engine_.max_seq_len() - engine_.slot_pos(prefill_slot_idx) - 1);
+                        as.limit = std::min(r->params->max_tokens, max_avail);
+                        as.t_decode_start = std::chrono::steady_clock::now();
+                        as.mtp_hidden_row = -1;
+                        if (allow_batch_spec) {
+                            as.ngram.seed_prompt(pids.data(), pids.size());
+                        }
+                        if (as.limit <= 0) {
+                            finish_slot(prefill_slot_idx, "length", "", false);
+                        } else {
+                            engine_.save_slot_prefill_checkpoint(prefill_slot_idx);
+                            refresh_live_telemetry();
+                            if (try_emit(prefill_slot_idx, tok) == 0) {
+                                as.next_tok = tok;
+                            }
+                        }
+                    }
+                }
+                prefill_slot_idx = -1;
+            }
+        }
+        if (prefill_slot_idx >= 0) {
+            auto& as = slots[static_cast<size_t>(prefill_slot_idx)];
+            BatchRequest* r = as.req;
+            const auto& pids = *r->prompt_ids;
+            const size_t remaining = pids.size() - as.prefill_offset;
+            size_t take = remaining;
+            size_t eff_cap = static_cast<size_t>(prefill_chunk_cap);
+            if (!prefill_chunk_cap_explicit && decoding_count == 0) {
+                eff_cap = std::max(eff_cap, static_cast<size_t>(engine_.dense_chunk()));
+            }
+            if (eff_cap > 0 && take > eff_cap) {
+                take = eff_cap;
+            }
+            if (as.prefill_shared_ckpt > as.prefill_offset &&
+                as.prefill_offset + take > as.prefill_shared_ckpt) {
+                take = as.prefill_shared_ckpt - as.prefill_offset;
+            }
+            if (as.prefill_aligned_ckpt > as.prefill_offset &&
+                as.prefill_offset + take > as.prefill_aligned_ckpt) {
+                take = as.prefill_aligned_ckpt - as.prefill_offset;
+            }
+            if (can_df2_slot(prefill_slot_idx) &&
+                as.prefill_offset < as.prefill_tap_start &&
+                as.prefill_offset + take > as.prefill_tap_start) {
+                take = as.prefill_tap_start - as.prefill_offset;
+            }
+            const bool is_last = (as.prefill_offset + take == pids.size());
+            const bool greedy = (r->params->temperature <= 0.0f);
+            const bool capture_df2_taps = (can_df2_slot(prefill_slot_idx) &&
+                                           as.prefill_offset >= as.prefill_tap_start);
+            const auto t0 = std::chrono::steady_clock::now();
+            int32_t tok = engine_.prefill_slot_chunk(
+                prefill_slot_idx,
+                pids.data() + as.prefill_offset,
+                static_cast<int>(take),
+                is_last,
+                (is_last && !greedy) ? logits_single.data() : nullptr,
+                capture_df2_taps ? dflash_->taps_buffer() : nullptr,
+                capture_df2_taps
+                    ? std::function<void(int, int, const float*)>(
+                          [&](int past_len, int chunk_len, const float* d_taps) {
+                              dflash_->accept_context_slot(prefill_slot_idx, past_len, chunk_len, d_taps);
+                          })
+                    : std::function<void(int, int, const float*)>{});
+            const bool hit_shared_ckpt = (as.prefill_shared_ckpt > 0 && as.prefill_offset + take == as.prefill_shared_ckpt && !is_last);
+            const bool hit_aligned_ckpt = (as.prefill_aligned_ckpt > 0 && as.prefill_offset + take == as.prefill_aligned_ckpt && !is_last);
+            // Always sync after each non-final prefill chunk so the CPU never piles multiple
+            // seconds of async prefill chunks onto the GPU stream while decoding_count == 0
+            // (which would block newly arrived warm requests / SRPT preemption for 4-5s).
+            if (!is_last) {
+                (void)cudaStreamSynchronize(engine_.stream());
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            as.prefill_ms_acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            as.prefill_offset += take;
+            active_seq_len_.store(engine_.slot_pos(prefill_slot_idx), std::memory_order_relaxed);
+            if (hit_shared_ckpt) {
+                engine_.save_slot_prefill_checkpoint(prefill_slot_idx);
+                as.prefill_shared_ckpt = 0;
+            }
+            if (hit_aligned_ckpt) {
+                engine_.save_slot_prefill_checkpoint(prefill_slot_idx);
+                if (can_df2_slot(prefill_slot_idx) && capture_df2_taps) {
+                    dflash_->save_checkpoint_slot(prefill_slot_idx, engine_.slot_pos(prefill_slot_idx));
+                }
+            }
+            if (is_last) {
+                as.prefilling = false;
+                r->res.prefill_ms = as.prefill_ms_acc;
+                // With KVarN global pages, cross-page rewinds always align to 128 tokens, and
+                // intra-page rewinds (<=127 tok) are already covered by live SWA slack. Skip the
+                // redundant second D2H checkpoint when prefill_aligned_ckpt was just saved on this turn.
+                const bool skip_dup_ckpt = (engine_.use_kvarn_global() && as.prefill_aligned_ckpt > 0 &&
+                                            std::getenv("NEFON_ALWAYS_DOUBLE_SWA_CKPT") == nullptr);
+                if (!skip_dup_ckpt) {
+                    engine_.save_slot_prefill_checkpoint(prefill_slot_idx);
+                }
+                if (can_df2_slot(prefill_slot_idx)) {
+                    dflash_->save_checkpoint_slot(prefill_slot_idx, engine_.slot_pos(prefill_slot_idx));
+                    slot_df2_synced[static_cast<size_t>(prefill_slot_idx)] = true;
+                }
+                if (!greedy) {
+                    tok = sample_logits(logits_single.data(), vocab_size,
+                                        r->params->temperature, r->params->top_p, r->params->top_k, r->rng_state);
+                }
+                const int max_avail = std::max(0, engine_.max_seq_len() - engine_.slot_pos(prefill_slot_idx) - 1);
+                as.limit = std::min(r->params->max_tokens, max_avail);
+                as.t_decode_start = std::chrono::steady_clock::now();
+                as.mtp_hidden_row = -1;
+                if (allow_batch_spec) {
+                    as.ngram.seed_prompt(pids.data(), pids.size());
+                }
+                if (as.limit <= 0) {
+                    finish_slot(prefill_slot_idx, "length", "", false);
+                } else {
+                    refresh_live_telemetry();
+                    if (try_emit(prefill_slot_idx, tok) == 0) {
+                        as.next_tok = tok;
+                    }
+                }
+            }
+        }
+
+        // Short/warm prefill coalescing: when multiple companion slots have short suffixes
+        // (<= 2048 tok, e.g. Turn 2+ warm restores or post-PHOTON DFlash-2 tails), finish
+        // them before starting decode so all ready streams enter Gear 2 batched DFlash-2
+        // together in lockstep (3-4x higher aggregate decode efficiency on 30B dense!).
+        // Never stall an already-decoding stream that has produced > 4 tokens.
+        if (std::getenv("NEFON_NO_PREFILL_COALESCE") == nullptr) {
+            bool any_short_prefill = false;
+            bool any_established_decode = false;
+            for (int s = 0; s < max_slots; ++s) {
+                const auto& sl = slots[static_cast<size_t>(s)];
+                if (!sl.occupied || !sl.req) continue;
+                if (sl.prefilling) {
+                    const size_t rem = sl.req->prompt_ids->size() - sl.prefill_offset;
+                    if (rem <= 2048) any_short_prefill = true;
+                } else if (sl.req->res.gen_ids.size() > 4) {
+                    any_established_decode = true;
+                }
+            }
+            if (any_short_prefill && !any_established_decode) {
+                continue;
+            }
+        }
+
+        // Check remaining prefill work AFTER advancing prefill above to size Gear 1/2 decode burst:
+        // - No remaining prefill -> burst = 1 (poll batch_queue_ every ~45 ms)
+        // - Only short/warm prefill (<= 2048 tok) -> burst = 1 (fast lockstep convergence into Gear 2)
+        // - Long cold prefill (> 2048 tok) -> burst = decode_burst_cap (keeps active decode smooth & >60% speed)
+        bool any_prefill_rem = false;
+        size_t min_prefill_rem = SIZE_MAX;
+        for (int s = 0; s < max_slots; ++s) {
+            const auto& sl = slots[static_cast<size_t>(s)];
+            if (!sl.occupied || !sl.prefilling || !sl.req) continue;
+            any_prefill_rem = true;
+            const size_t rem = sl.req->prompt_ids->size() - sl.prefill_offset;
+            if (rem < min_prefill_rem) min_prefill_rem = rem;
+        }
+        const bool long_prefill_pending = any_prefill_rem && (min_prefill_rem > 2048);
+
+        // Gear 1 (Elastic Solo Turbo): when a single synced slot (slot 0 or any multi-slot DF2 slot)
+        // is decoding, run full 16-token DFlash-2 (100-150+ t/s) while polling batch_queue_ every
+        // ~30 ms so incoming companion streams are admitted immediately.
+        int decoding_now = 0;
+        int solo_s = -1;
+        for (int s = 0; s < max_slots; ++s) {
+            if (slots[static_cast<size_t>(s)].occupied && !slots[static_cast<size_t>(s)].prefilling) {
+                ++decoding_now;
+                solo_s = s;
+            }
+        }
+        bool ran_gear1_df2 = false;
+        if (decoding_now == 1 && solo_s >= 0 && can_df2_slot(solo_s) &&
+            slot_df2_synced[static_cast<size_t>(solo_s)]) {
+            auto& as = slots[static_cast<size_t>(solo_s)];
+            const auto& p = *as.req->params;
+            const int B_df2 = dflash_->block_size();
+            const bool df2_greedy = (p.temperature <= 0.0f && !p.return_logprobs &&
+                                     p.repeat_penalty == 1.0f && p.presence_penalty == 0.0f &&
+                                     p.frequency_penalty == 0.0f);
+            const bool df2_topk64 = (!df2_greedy && allow_batch_topk64 && !p.return_logprobs &&
+                                     p.repeat_penalty == 1.0f && p.presence_penalty == 0.0f &&
+                                     p.frequency_penalty == 0.0f && p.min_p <= 0.0f && p.top_k <= 64);
+            const int rem_lim = as.limit - static_cast<int>(as.req->res.gen_ids.size());
+            const int cur_solo_pos = engine_.slot_pos(solo_s);
+            if ((df2_greedy || df2_topk64) && rem_lim > 1 &&
+                cur_solo_pos + B_df2 <= engine_.max_seq_len()) {
+                while (!engine_.can_allocate_tokens(B_df2 + 16)) {
+                    if (!evict_idle_slot_for_pages(solo_s, 0)) break;
+                }
+                if (engine_.can_allocate_tokens(B_df2)) {
+                    ran_gear1_df2 = true;
+                    // Give the active decoding stream decode_burst_cap steps per 256-tok prefill chunk
+                    // during long cold companion prefills (maintaining >60% solo speed and low ITL p95),
+                    // while staying at 1 step for short/warm companions so they enter Gear 2 rapidly.
+                    const int df2_burst = long_prefill_pending ? decode_burst_cap : 1;
+                    int64_t draft_block[32];
+                    int32_t argmax_all[32];
+                    for (int df_step = 0; df_step < df2_burst; ++df_step) {
+                        if (df_step > 0 && queue_depth_.load(std::memory_order_relaxed) > 0) break;
+                        if (!as.occupied || as.prefilling) break;
+                        const int base_pos = engine_.slot_pos(solo_s);
+                        if (base_pos + B_df2 > engine_.max_seq_len()) break;
+                        if (static_cast<int>(as.req->res.gen_ids.size()) >= as.limit) break;
+                        if (!engine_.can_allocate_tokens(B_df2)) {
+                            if (!evict_idle_slot_for_pages(solo_s, 0) || !engine_.can_allocate_tokens(B_df2)) break;
+                        }
+
+                        const bool ngram_hit = use_df2_ngram &&
+                            as.ngram.try_match_fastpath(as.next_tok, B_df2, draft_block, /*min_avail=*/8);
+                        const bool can_tree = (B_df2 == 16) && !ngram_hit && use_df2_tree && (base_pos >= 64) &&
+                                              (!engine_.use_kvarn_global() || ((base_pos & 127) + B_df2 < 128));
+                        if (!ngram_hit) {
+                            int64_t mtp1_tok = -1;
+                            if (mtp1_ && mtp1_->is_initialized() && as.mtp_hidden_row >= 0 &&
+                                std::getenv("NEFON_DF2_USE_MTP1") != nullptr) {
+                                const float* h_ptr = engine_.hidden_buffer() +
+                                    static_cast<size_t>(as.mtp_hidden_row) *
+                                    static_cast<size_t>(engine_.config().hidden_size);
+                                mtp1_tok = mtp1_->predict_next(as.next_tok, h_ptr);
+                            }
+                            int64_t top2_04[10] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+                            dflash_->draft_block_slot(solo_s, as.next_tok, base_pos, draft_block, mtp1_tok,
+                                                      can_tree ? top2_04 : nullptr);
+                            if (use_df2_ngram) {
+                                (void)as.ngram.try_splice_tail(as.next_tok, B_df2, draft_block, /*min_avail=*/4);
+                            }
+                            if (can_tree) {
+                                draft_block[11] = (top2_04[1] >= 0) ? top2_04[1] : draft_block[1];
+                                draft_block[12] = (top2_04[9] >= 0) ? top2_04[9] : draft_block[5];
+                                draft_block[13] = (top2_04[5] >= 0) ? top2_04[5] : draft_block[3];
+                                draft_block[14] = (top2_04[3] >= 0) ? top2_04[3] : draft_block[2];
+                                draft_block[15] = (top2_04[7] >= 0) ? top2_04[7] : draft_block[4];
+                            }
+                        }
+
+                        const int verify_B = B_df2;
+                        engine_.set_tree_mode(can_tree);
+                        if (df2_topk64) {
+                            engine_.verify_block_topk64(draft_block, B_df2, argmax_all,
+                                                        batch_topk_ids.data(), batch_topk_vals.data(),
+                                                        dflash_->taps_buffer(), solo_s);
+                        } else {
+                            engine_.verify_block(draft_block, B_df2, argmax_all, nullptr,
+                                                 dflash_->taps_buffer(), solo_s);
+                        }
+                        engine_.set_tree_mode(false);
+
+                        auto sample_row = [&](int row) -> int32_t {
+                            if (df2_greedy) return argmax_all[row];
+                            return sample_topk_candidates(
+                                batch_topk_ids.data() + static_cast<size_t>(row) * 64ULL,
+                                batch_topk_vals.data() + static_cast<size_t>(row) * 64ULL,
+                                64, p.temperature, p.top_p, p.top_k, as.req->rng_state);
+                        };
+
+                        int k_acc = 1;
+                        int accepted_slots[16] = {0};
+                        int64_t accepted_toks[16] = {draft_block[0]};
+                        int64_t bonus_tok = 0;
+
+                        if (can_tree) {
+                            const int32_t t0 = sample_row(0);
+                            if (t0 == draft_block[1]) {
+                                accepted_slots[k_acc] = 1;
+                                accepted_toks[k_acc] = t0;
+                                ++k_acc;
+                                const int32_t t1 = sample_row(1);
+                                if (t1 == draft_block[2]) {
+                                    accepted_slots[k_acc] = 2;
+                                    accepted_toks[k_acc] = t1;
+                                    ++k_acc;
+                                    for (int j = 2; j <= 9; ++j) {
+                                        const int32_t tj = sample_row(j);
+                                        if (tj == draft_block[j + 1]) {
+                                            accepted_slots[k_acc] = j + 1;
+                                            accepted_toks[k_acc] = tj;
+                                            ++k_acc;
+                                            if (j == 9) bonus_tok = sample_row(10);
+                                        } else if (j == 2 && tj == draft_block[13]) {
+                                            accepted_slots[k_acc] = 13;
+                                            accepted_toks[k_acc] = tj;
+                                            ++k_acc;
+                                            bonus_tok = sample_row(13);
+                                            break;
+                                        } else if (j == 3 && tj == draft_block[15]) {
+                                            accepted_slots[k_acc] = 15;
+                                            accepted_toks[k_acc] = tj;
+                                            ++k_acc;
+                                            bonus_tok = sample_row(15);
+                                            break;
+                                        } else if (j == 4 && tj == draft_block[12]) {
+                                            accepted_slots[k_acc] = 12;
+                                            accepted_toks[k_acc] = tj;
+                                            ++k_acc;
+                                            bonus_tok = sample_row(12);
+                                            break;
+                                        } else {
+                                            bonus_tok = tj;
+                                            break;
+                                        }
+                                    }
+                                } else if (t1 == draft_block[14]) {
+                                    accepted_slots[k_acc] = 14;
+                                    accepted_toks[k_acc] = t1;
+                                    ++k_acc;
+                                    bonus_tok = sample_row(14);
+                                } else {
+                                    bonus_tok = t1;
+                                }
+                            } else if (t0 == draft_block[11]) {
+                                accepted_slots[k_acc] = 11;
+                                accepted_toks[k_acc] = t0;
+                                ++k_acc;
+                                bonus_tok = sample_row(11);
+                            } else {
+                                bonus_tok = t0;
+                            }
+                        } else {
+                            for (int j = 0; j < verify_B - 1; ++j) {
+                                const int32_t tj = sample_row(j);
+                                if (tj == draft_block[j + 1]) {
+                                    accepted_slots[k_acc] = j + 1;
+                                    accepted_toks[k_acc] = tj;
+                                    ++k_acc;
+                                    if (j == verify_B - 2) bonus_tok = sample_row(verify_B - 1);
+                                } else {
+                                    bonus_tok = tj;
+                                    break;
+                                }
+                            }
+                        }
+
+                        // draft_block[0] (as.next_tok) was already emitted previously; emit accepted_toks[1..k_acc-1]
+                        // while deferring finish_slot / think_switch until KV rewind + DFlash-2 accept_context complete.
+                        int emitted = 1;
+                        if (use_df2_ngram || allow_batch_spec) as.ngram.push_token(accepted_toks[0]);
+                        bool stopped = false;
+                        bool want_think_switch = false;
+                        std::string stop_reason;
+                        std::string stop_seq;
+                        bool stop_aborted = false;
+                        for (int i = 1; i < k_acc; ++i) {
+                            const int64_t tok = accepted_toks[i];
+                            if (tok_.is_stop_token(tok)) {
+                                if (in_reasoning_channel(as) &&
+                                    static_cast<int>(as.req->res.gen_ids.size()) + 64 < as.limit) {
+                                    want_think_switch = true;
+                                } else {
+                                    stopped = true;
+                                    stop_reason = "stop";
+                                }
+                                break;
+                            }
+                            as.req->res.gen_ids.push_back(tok);
+                            active_output_tokens_.fetch_add(1, std::memory_order_relaxed);
+                            as.generated_text += tok_.decode_one(tok, false);
+                            if (use_df2_ngram || allow_batch_spec) as.ngram.push_token(tok);
+                            ++emitted;
+                            bool hit_seq = false;
+                            for (const auto& st : as.req->params->stop_sequences) {
+                                if (!st.empty() && as.generated_text.size() >= st.size() &&
+                                    as.generated_text.compare(as.generated_text.size() - st.size(), st.size(), st) == 0) {
+                                    stopped = true;
+                                    stop_reason = "stop";
+                                    stop_seq = st;
+                                    hit_seq = true;
+                                    break;
+                                }
+                            }
+                            if (hit_seq) break;
+                            if (as.req->on_token && !as.req->on_token(tok)) {
+                                stopped = true;
+                                stop_reason = "abort";
+                                stop_aborted = true;
+                                break;
+                            }
+                            if (static_cast<int>(as.req->res.gen_ids.size()) >= as.limit) {
+                                stopped = true;
+                                stop_reason = "length";
+                                break;
+                            }
+                            if (p.think_budget > 0 && in_reasoning_channel(as) &&
+                                static_cast<int>(as.req->res.gen_ids.size()) >= p.think_budget) {
+                                want_think_switch = true;
+                                break;
+                            }
+                            if (has_repeat_loop(as.req->res.gen_ids)) {
+                                if (in_reasoning_channel(as)) {
+                                    want_think_switch = true;
+                                } else {
+                                    stopped = true;
+                                    stop_reason = "stop";
+                                }
+                                break;
+                            }
+                        }
+
+                        if (can_tree && std::getenv("NEFON_DF2_TREE_STATS") != nullptr) {
+                            static uint64_t ts_steps = 0, ts_main = 0, ts_s11 = 0, ts_s12 = 0, ts_s13 = 0, ts_s14 = 0, ts_s15 = 0;
+                            ++ts_steps;
+                            const int last_sl = (k_acc > 1) ? accepted_slots[k_acc - 1] : 0;
+                            if (last_sl == 11) ++ts_s11;
+                            else if (last_sl == 12) ++ts_s12;
+                            else if (last_sl == 13) ++ts_s13;
+                            else if (last_sl == 14) ++ts_s14;
+                            else if (last_sl == 15) ++ts_s15;
+                            else ++ts_main;
+                            if ((ts_steps % 50) == 0) {
+                                std::fprintf(stderr,
+                                    "[DF2TreeStats] steps=%llu main=%llu s11=%llu s12=%llu s13=%llu s14=%llu s15=%llu (slot=%d)\n",
+                                    static_cast<unsigned long long>(ts_steps),
+                                    static_cast<unsigned long long>(ts_main),
+                                    static_cast<unsigned long long>(ts_s11),
+                                    static_cast<unsigned long long>(ts_s12),
+                                    static_cast<unsigned long long>(ts_s13),
+                                    static_cast<unsigned long long>(ts_s14),
+                                    static_cast<unsigned long long>(ts_s15),
+                                    solo_s);
+                            }
+                        }
+
+                        k_acc = emitted;
+                        if (can_tree) {
+                            engine_.commit_tree_slots(base_pos, accepted_slots, k_acc, accepted_toks,
+                                                      dflash_->taps_buffer(), B_df2, solo_s);
+                        }
+                        engine_.rewind_slot_to(solo_s, base_pos + k_acc);
+                        dflash_->accept_context_slot(solo_s, base_pos, k_acc, dflash_->taps_buffer(), verify_B, 0);
+                        as.mtp_hidden_row = can_tree ? accepted_slots[k_acc - 1] : (k_acc - 1);
+                        if (ngram_hit) as.ngram.note_fastpath_result(k_acc);
+                        ++as.req->res.spec_steps;
+                        as.req->res.spec_accepted += static_cast<uint64_t>(k_acc - 1);
+
+                        if (stopped) {
+                            finish_slot(solo_s, stop_reason, stop_seq, stop_aborted);
+                            break;
+                        }
+                        if (want_think_switch) {
+                            if (trigger_think_switch(solo_s) == 1) break;
+                            continue;
+                        }
+                        const int emit_st = try_emit(solo_s, bonus_tok);
+                        if (emit_st == 0) {
+                            as.next_tok = bonus_tok;
+                        } else if (emit_st == 1) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (ran_gear1_df2) continue;
+
+        // Gear 2 (Multi-Slot Batched Decode + Multi-Slot DFlash-2):
+        // Dynamically partitions the M <= 16 verify budget across active decoding slots
+        // (e.g., B=2 -> 2x8, B=3 -> 3x5, B=4 -> 4x4, B=5..8 -> 5x3..8x2) in ONE batched
+        // DFlash-2 draft pass + ONE batched_verify_step + ONE accept_context_batched pass!
+        const int burst = long_prefill_pending ? decode_burst_cap : 1;
+        for (int step_i = 0; step_i < burst; ++step_i) {
+            if (step_i > 0 && queue_depth_.load(std::memory_order_relaxed) > 0) break;
+            std::vector<int> b_slots;
+            std::vector<int64_t> b_toks;
+            bool all_greedy = true;
+            bool can_topk64 = allow_batch_topk64;
+            for (int s = 0; s < max_slots; ++s) {
+                const auto& as = slots[static_cast<size_t>(s)];
+                if (!as.occupied || as.prefilling) continue;
+                b_slots.push_back(s);
+                b_toks.push_back(as.next_tok);
+                const auto& p = *as.req->params;
+                const bool slot_greedy = (p.temperature <= 0.0f && !p.return_logprobs &&
+                                          p.repeat_penalty == 1.0f && p.presence_penalty == 0.0f &&
+                                          p.frequency_penalty == 0.0f);
+                if (!slot_greedy) {
+                    all_greedy = false;
+                    if (p.return_logprobs || p.repeat_penalty != 1.0f ||
+                        p.presence_penalty != 0.0f || p.frequency_penalty != 0.0f ||
+                        p.min_p > 0.0f || p.top_k > 64) {
+                        can_topk64 = false;
+                    }
+                }
+            }
+            const int B = static_cast<int>(b_slots.size());
+            if (B == 0) break;
+
+            // Multi-slot speculative verification (M <= 16): Multi-Slot DFlash-2 + N-gram + optional MTP-1.
+            bool any_kvarn_bdy = false;
+            if (engine_.use_kvarn_global()) {
+                for (int i = 0; i < B; ++i) {
+                    if ((engine_.slot_pos(b_slots[static_cast<size_t>(i)]) & 127) == 127) {
+                        any_kvarn_bdy = true;
+                        break;
+                    }
+                }
+            }
+            const bool can_spec_step = allow_batch_spec && (all_greedy || can_topk64) &&
+                                       (B <= 15) && !any_kvarn_bdy;
+            if (can_spec_step) {
+                int v_slots[16];
+                int v_pos[16];
+                int64_t v_toks[16];
+                int slice_off[16];
+                int slice_len[16];
+                int slot_base_pos[16];
+                int slot_max_k[16];
+                int64_t slot_dbuf[16][16];
+                int slot_k[16];
+
+                // Compute per-slot max_k and identify synced DFlash-2 slots eligible for batched drafting.
+                int df2_idx[16];
+                int df2_s_arr[16];
+                int64_t df2_a_arr[16];
+                int df2_p_arr[16];
+                int n_df2_cand = 0;
+                for (int i = 0; i < B; ++i) {
+                    const int s = b_slots[static_cast<size_t>(i)];
+                    auto& as = slots[static_cast<size_t>(s)];
+                    const int sp = engine_.slot_pos(s);
+                    slot_base_pos[i] = sp;
+                    int mk = 16;
+                    if (engine_.use_kvarn_global()) {
+                        mk = std::min(mk, 127 - (sp & 127));
+                    }
+                    const int rem_seq = engine_.max_seq_len() - sp - 1;
+                    const int rem_lim = as.limit - static_cast<int>(as.req->res.gen_ids.size());
+                    mk = std::max(1, std::min({mk, rem_seq, rem_lim + 1}));
+                    slot_max_k[i] = mk;
+                    slot_k[i] = 1;
+                    slot_dbuf[i][0] = as.next_tok;
+                    if (can_df2_slot(s) && slot_df2_synced[static_cast<size_t>(s)] && mk >= 2 &&
+                        n_df2_cand < df2_max_slots) {
+                        df2_idx[n_df2_cand]   = i;
+                        df2_s_arr[n_df2_cand] = s;
+                        df2_a_arr[n_df2_cand] = as.next_tok;
+                        df2_p_arr[n_df2_cand] = sp;
+                        ++n_df2_cand;
+                    }
+                }
+
+                // Single-pass Multi-Slot DFlash-2 drafting across all synced slots (B <= 8 -> K_draft >= 2)!
+                const int K_df2_draft = (n_df2_cand > 0 && B <= 8)
+                                            ? std::min((16 - (B - n_df2_cand)) / n_df2_cand, 8)
+                                            : 0;
+                if (K_df2_draft >= 2 && n_df2_cand * K_df2_draft <= dflash_->block_size()) {
+                    // Check for high-confidence N-gram fastpath on any candidate first; only invoke DF2 for the rest.
+                    int df2_run_idx[16], df2_run_s[16], df2_run_p[16];
+                    int64_t df2_run_a[16];
+                    int n_df2_run = 0;
+                    for (int d = 0; d < n_df2_cand; ++d) {
+                        const int i = df2_idx[d];
+                        const int s = b_slots[static_cast<size_t>(i)];
+                        auto& as = slots[static_cast<size_t>(s)];
+                        const int want_k = std::min(K_df2_draft, slot_max_k[i]);
+                        int64_t ng_buf[16];
+                        if (use_df2_ngram && want_k >= 4 &&
+                            as.ngram.try_match_fastpath(as.next_tok, want_k, ng_buf, /*min_avail=*/std::min(want_k, 6))) {
+                            for (int j = 0; j < want_k; ++j) slot_dbuf[i][j] = ng_buf[j];
+                            slot_k[i] = want_k;
+                        } else {
+                            df2_run_idx[n_df2_run] = i;
+                            df2_run_s[n_df2_run]   = df2_s_arr[d];
+                            df2_run_a[n_df2_run]   = df2_a_arr[d];
+                            df2_run_p[n_df2_run]   = df2_p_arr[d];
+                            ++n_df2_run;
+                        }
+                    }
+                    if (n_df2_run > 0) {
+                        int64_t df2_blocks[32];
+                        dflash_->draft_batched(df2_run_s, df2_run_a, df2_run_p, n_df2_run, K_df2_draft, df2_blocks);
+                        for (int d = 0; d < n_df2_run; ++d) {
+                            const int i = df2_run_idx[d];
+                            const int s = b_slots[static_cast<size_t>(i)];
+                            auto& as = slots[static_cast<size_t>(s)];
+                            const int take_k = std::min(K_df2_draft, slot_max_k[i]);
+                            for (int j = 0; j < take_k; ++j) {
+                                slot_dbuf[i][j] = df2_blocks[d * K_df2_draft + j];
+                            }
+                            if (use_df2_ngram && take_k >= 4) {
+                                (void)as.ngram.try_splice_tail(as.next_tok, take_k, slot_dbuf[i], /*min_avail=*/4);
+                            }
+                            slot_k[i] = take_k;
+                        }
+                    }
+                }
+
+                // Pack all slices into M <= 16, filling any remaining budget on non-DF2 slots via N-gram / MTP-1.
+                int used_M = 0;
+                for (int i = 0; i < B; ++i) used_M += slot_k[i];
+                int extra_budget = std::max(0, 16 - used_M);
+                int total_M = 0;
+                for (int i = 0; i < B; ++i) {
+                    const int s = b_slots[static_cast<size_t>(i)];
+                    auto& as = slots[static_cast<size_t>(s)];
+                    if (slot_k[i] == 1 && extra_budget > 0 && slot_max_k[i] >= 2) {
+                        const int mk = std::min(slot_max_k[i], 1 + std::min(extra_budget, 7));
+                        int64_t dbuf[8];
+                        int k = as.ngram.try_match_k(as.next_tok, mk, dbuf, /*min_avail=*/2);
+                        if (k == 1) {
+                            dbuf[0] = as.next_tok;
+                            if (mtp1_ && mtp1_->is_initialized() && as.mtp_hidden_row >= 0 && mk >= 2) {
+                                const float* h_ptr = engine_.hidden_buffer() +
+                                    static_cast<size_t>(as.mtp_hidden_row) * static_cast<size_t>(engine_.config().hidden_size);
+                                const int64_t mtp_tok = mtp1_->predict_next(as.next_tok, h_ptr);
+                                if (mtp_tok >= 0 && mtp_tok < vocab_size) {
+                                    dbuf[1] = mtp_tok;
+                                    k = 2;
+                                }
+                            }
+                        }
+                        for (int j = 0; j < k; ++j) slot_dbuf[i][j] = dbuf[j];
+                        slot_k[i] = k;
+                        extra_budget -= (k - 1);
+                    }
+                    slice_off[i] = total_M;
+                    slice_len[i] = slot_k[i];
+                    for (int j = 0; j < slot_k[i]; ++j) {
+                        v_slots[total_M] = s;
+                        v_pos[total_M]   = slot_base_pos[i] + j;
+                        v_toks[total_M]  = slot_dbuf[i][j];
+                        ++total_M;
+                    }
+                }
+
+                if (total_M > B) {
+                    int32_t out_argmax[16] = {};
+                    const bool use_topk = (!all_greedy && can_topk64);
+                    bool any_df2_taps = false;
+                    for (int i = 0; i < B; ++i) {
+                        const int s = b_slots[static_cast<size_t>(i)];
+                        if (can_df2_slot(s) && slot_df2_synced[static_cast<size_t>(s)]) {
+                            any_df2_taps = true;
+                            break;
+                        }
+                    }
+                    engine_.batched_verify_step(
+                        v_slots, v_pos, v_toks, total_M, out_argmax,
+                        use_topk ? batch_topk_ids.data() : nullptr,
+                        use_topk ? batch_topk_vals.data() : nullptr,
+                        any_df2_taps ? dflash_->taps_buffer() : nullptr);
+
+                    struct DeferredAction {
+                        bool stopped = false;
+                        bool want_think_switch = false;
+                        bool stop_aborted = false;
+                        std::string stop_reason;
+                        std::string stop_seq;
+                        int32_t next_out = 0;
+                    };
+                    DeferredAction actions[16];
+                    int acc_slots[16], acc_pos[16], acc_rows[16];
+                    int total_acc = 0;
+
+                    for (int i = 0; i < B; ++i) {
+                        const int s = b_slots[static_cast<size_t>(i)];
+                        auto& as = slots[static_cast<size_t>(s)];
+                        const auto& p = *as.req->params;
+                        const int off = slice_off[i];
+                        const int k = slice_len[i];
+                        int k_acc = 1;
+                        int32_t next_out = out_argmax[off];
+                        auto& act = actions[i];
+
+                        for (int j = 0; j < k; ++j) {
+                            const int row = off + j;
+                            if (j + 1 < k) {
+                                const int64_t draft_next = v_toks[row + 1];
+                                bool accepted = false;
+                                int32_t chosen = out_argmax[row];
+                                if (!use_topk || p.temperature <= 0.0f) {
+                                    accepted = (out_argmax[row] == draft_next);
+                                } else {
+                                    auto vr = verify_topk_draft_token(
+                                        batch_topk_ids.data() + static_cast<size_t>(row) * 64ULL,
+                                        batch_topk_vals.data() + static_cast<size_t>(row) * 64ULL,
+                                        64, p.temperature, p.top_p, p.top_k, draft_next, as.req->rng_state);
+                                    accepted = vr.first;
+                                    chosen = vr.second;
+                                }
+                                if (accepted) {
+                                    if (tok_.is_stop_token(draft_next)) {
+                                        if (in_reasoning_channel(as) &&
+                                            static_cast<int>(as.req->res.gen_ids.size()) + 64 < as.limit) {
+                                            act.want_think_switch = true;
+                                        } else {
+                                            act.stopped = true;
+                                            act.stop_reason = "stop";
+                                        }
+                                        break;
+                                    }
+                                    as.req->res.gen_ids.push_back(draft_next);
+                                    active_output_tokens_.fetch_add(1, std::memory_order_relaxed);
+                                    as.generated_text += tok_.decode_one(draft_next, false);
+                                    ++k_acc;
+                                    bool hit_seq = false;
+                                    for (const auto& st : p.stop_sequences) {
+                                        if (!st.empty() && as.generated_text.size() >= st.size() &&
+                                            as.generated_text.compare(as.generated_text.size() - st.size(), st.size(), st) == 0) {
+                                            act.stopped = true;
+                                            act.stop_reason = "stop";
+                                            act.stop_seq = st;
+                                            hit_seq = true;
+                                            break;
+                                        }
+                                    }
+                                    if (hit_seq) break;
+                                    if (as.req->on_token && !as.req->on_token(draft_next)) {
+                                        act.stopped = true;
+                                        act.stop_reason = "abort";
+                                        act.stop_aborted = true;
+                                        break;
+                                    }
+                                    if (static_cast<int>(as.req->res.gen_ids.size()) >= as.limit) {
+                                        act.stopped = true;
+                                        act.stop_reason = "length";
+                                        break;
+                                    }
+                                    if (p.think_budget > 0 && in_reasoning_channel(as) &&
+                                        static_cast<int>(as.req->res.gen_ids.size()) >= p.think_budget) {
+                                        act.want_think_switch = true;
+                                        break;
+                                    }
+                                    if (has_repeat_loop(as.req->res.gen_ids)) {
+                                        if (in_reasoning_channel(as)) {
+                                            act.want_think_switch = true;
+                                        } else {
+                                            act.stopped = true;
+                                            act.stop_reason = "stop";
+                                        }
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                next_out = chosen;
+                                break;
+                            } else {
+                                if (!use_topk || p.temperature <= 0.0f) {
+                                    next_out = out_argmax[row];
+                                } else {
+                                    next_out = sample_topk_candidates(
+                                        batch_topk_ids.data() + static_cast<size_t>(row) * 64ULL,
+                                        batch_topk_vals.data() + static_cast<size_t>(row) * 64ULL,
+                                        64, p.temperature, p.top_p, p.top_k, as.req->rng_state);
+                                }
+                            }
+                        }
+
+                        act.next_out = next_out;
+                        engine_.commit_slot_tokens(s, v_toks + off, k_acc);
+                        if (can_df2_slot(s) && slot_df2_synced[static_cast<size_t>(s)]) {
+                            for (int cj = 0; cj < k_acc; ++cj) {
+                                acc_slots[total_acc] = s;
+                                acc_pos[total_acc]   = slot_base_pos[i] + cj;
+                                acc_rows[total_acc]  = off + cj;
+                                ++total_acc;
+                            }
+                        }
+                        for (int cj = 0; cj < k_acc; ++cj) {
+                            as.ngram.push_token(v_toks[off + cj]);
+                        }
+                        as.mtp_hidden_row = off + k_acc - 1;
+                        if (k > 1) {
+                            as.ngram.note_fastpath_result(k_acc);
+                            ++as.req->res.spec_steps;
+                            as.req->res.spec_accepted += static_cast<uint64_t>(k_acc - 1);
+                        } else {
+                            ++as.req->res.m1_steps;
+                        }
+                    }
+
+                    // Batch-sync ALL active DFlash-2 KV rings in ONE pass BEFORE any finish/think_switch.
+                    if (total_acc > 0) {
+                        dflash_->accept_context_batched(acc_slots, acc_pos, acc_rows, total_acc,
+                                                        dflash_->taps_buffer(), total_M);
+                    }
+
+                    for (int i = 0; i < B; ++i) {
+                        const int s = b_slots[static_cast<size_t>(i)];
+                        auto& as = slots[static_cast<size_t>(s)];
+                        const auto& act = actions[i];
+                        if (act.stopped) {
+                            finish_slot(s, act.stop_reason, act.stop_seq, act.stop_aborted);
+                        } else if (act.want_think_switch) {
+                            (void)trigger_think_switch(s);
+                        } else if (try_emit(s, act.next_out) == 0) {
+                            as.next_tok = act.next_out;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            std::vector<int32_t> out_toks(static_cast<size_t>(B));
+            const bool use_topk = (!all_greedy && can_topk64 && B <= 16);
+            bool any_dec_taps = false;
+            int dec_base_pos[32] = {};
+            for (int i = 0; i < B; ++i) {
+                const int s = b_slots[static_cast<size_t>(i)];
+                dec_base_pos[i] = engine_.slot_pos(s);
+                if (can_df2_slot(s) && slot_df2_synced[static_cast<size_t>(s)]) {
+                    any_dec_taps = true;
+                }
+            }
+            if (use_topk) {
+                engine_.batched_decode_step_topk64(b_slots.data(), b_toks.data(), B, out_toks.data(),
+                                                   batch_topk_ids.data(), batch_topk_vals.data(),
+                                                   any_dec_taps ? dflash_->taps_buffer() : nullptr);
+            } else {
+                engine_.batched_decode_step(b_slots.data(), b_toks.data(), B, out_toks.data(),
+                                            all_greedy ? nullptr : logits_batch.data(),
+                                            any_dec_taps ? dflash_->taps_buffer() : nullptr);
+            }
+            if (any_dec_taps) {
+                int acc_slots[32], acc_pos[32], acc_rows[32];
+                int total_acc = 0;
+                for (int i = 0; i < B; ++i) {
+                    const int s = b_slots[static_cast<size_t>(i)];
+                    if (can_df2_slot(s) && slot_df2_synced[static_cast<size_t>(s)]) {
+                        acc_slots[total_acc] = s;
+                        acc_pos[total_acc]   = dec_base_pos[i];
+                        acc_rows[total_acc]  = i;
+                        ++total_acc;
+                    }
+                }
+                if (total_acc > 0) {
+                    dflash_->accept_context_batched(acc_slots, acc_pos, acc_rows, total_acc,
+                                                    dflash_->taps_buffer(), B);
+                }
+            }
+            for (int i = 0; i < B; ++i) {
+                const int s = b_slots[static_cast<size_t>(i)];
+                auto& as = slots[static_cast<size_t>(s)];
+                const auto& p = *as.req->params;
+                int32_t tok = out_toks[static_cast<size_t>(i)];
+                if (use_topk && p.temperature > 0.0f) {
+                    tok = sample_topk_candidates(
+                        batch_topk_ids.data() + static_cast<size_t>(i) * 64ULL,
+                        batch_topk_vals.data() + static_cast<size_t>(i) * 64ULL,
+                        64, p.temperature, p.top_p, p.top_k, as.req->rng_state);
+                } else if (!all_greedy && !use_topk &&
+                           (p.temperature > 0.0f || p.repeat_penalty != 1.0f ||
+                            p.presence_penalty != 0.0f || p.frequency_penalty != 0.0f)) {
+                    tok = sample_logits(logits_batch.data() + static_cast<size_t>(i) * static_cast<size_t>(vocab_size),
+                                        vocab_size, p.temperature, p.top_p, p.top_k, as.req->rng_state,
+                                        p.min_p, p.repeat_penalty, p.presence_penalty, p.frequency_penalty,
+                                        &as.req->res.gen_ids);
+                }
+                if (allow_batch_spec) {
+                    as.ngram.push_token(b_toks[static_cast<size_t>(i)]);
+                }
+                as.mtp_hidden_row = i;
+                ++as.req->res.m1_steps;
+                if (try_emit(s, tok) == 0) {
+                    as.next_tok = tok;
+                }
             }
         }
     }
@@ -711,7 +2581,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     const std::string& session_id)
 {
     if (allow_batch && engine_.max_batch_slots() > 1) {
-        return run_batched_generation(rid, prompt_ids, params, rng_state, on_token);
+        return run_batched_generation(rid, prompt_ids, params, rng_state, on_token, should_abort, session_id);
     }
     struct QueueGuard {
         std::atomic<uint64_t>& q;
@@ -803,6 +2673,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     bool swa_clamped = false;
     bool photon_cleared = false;
     size_t lcp = compute_lcp_for_engine(raw_lcp, swa_clamped, photon_cleared);
+
     bool reuse_failed = false;
     bool host_restored = false;
     const bool no_cache = no_cache_req_.load(std::memory_order_relaxed);
@@ -913,13 +2784,25 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                          params.repeat_penalty == 1.0f && params.presence_penalty == 0.0f &&
                          params.frequency_penalty == 0.0f);
 
+    const auto t_start_gen = std::chrono::steady_clock::now();
     active_req_id_.store(rid);
     active_prompt_tokens_.store(prompt_ids.size());
     active_prefix_hit_.store(res.prefix_hit);
     active_output_tokens_.store(0);
-    active_start_ = std::chrono::steady_clock::now();
+    active_start_ = t_start_gen;
     active_phase_.store(1);
     active_busy_.store(true);
+    {
+        std::lock_guard<std::mutex> slk(stats_mtx_);
+        active_snap_.busy = true;
+        active_snap_.phase = 1;
+        active_snap_.req_id = rid;
+        active_snap_.prompt_tokens = prompt_ids.size();
+        active_snap_.prefix_hit = res.prefix_hit;
+        active_snap_.output_tokens = 0;
+        active_snap_.start = t_start_gen;
+        active_snap_.session_id = session_id;
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
     const int rem_len = static_cast<int>(prompt_ids.size() - res.prefix_hit);
@@ -929,6 +2812,12 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             res.finish_reason = "abort";
             active_busy_.store(false);
             active_phase_.store(0);
+            {
+                std::lock_guard<std::mutex> slk(stats_mtx_);
+                active_snap_.busy = false;
+                active_snap_.phase = 0;
+                active_snap_.output_tokens = 0;
+            }
             last_activity_s_.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
             return true;
         }
@@ -951,7 +2840,8 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                         [&](int64_t id) { return tok_.decode_one(id, false); },
                         /*front_exact_tokens=*/512));
             }
-            engine_.prefill(prompt_ids.data() + res.prefix_hit, head_no_tap, nullptr);
+            engine_.prefill_slot(0, prompt_ids.data() + res.prefix_hit, head_no_tap, nullptr,
+                                 prompt_ids.data() + res.prefix_hit + head_no_tap, tap_window);
             if (engine_.fixed_frame_enabled()) {
                 maybe_rehydrate_fixed_frame_slot(engine_, tok_, 0, prompt_ids);
             }
@@ -965,7 +2855,6 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 dflash_->accept_context(past_len, chunk_len, d_taps);
             },
             greedy ? nullptr : logits.data());
-        dflash_->save_checkpoint(engine_.cur_pos());
     } else {
         if (check_prefill_abort()) return res;
         if (engine_.fixed_frame_enabled() &&
@@ -989,9 +2878,17 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     }
     const auto t1 = std::chrono::steady_clock::now();
     res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    if (use_df2) {
+        dflash_->save_checkpoint(engine_.cur_pos());
+    }
     engine_.save_prefill_checkpoint();
     active_start_ = t1;
     active_phase_.store(2);
+    {
+        std::lock_guard<std::mutex> slk(stats_mtx_);
+        active_snap_.phase = 2;
+        active_snap_.start = t1;
+    }
 
     TokenLogprobEntry pending_lp;
     bool has_pending_lp = false;
@@ -1005,7 +2902,19 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     std::string generated_text;
     const int max_avail = std::max(0, engine_.max_seq_len() - engine_.cur_pos() - 1);
     const int limit = std::min(params.max_tokens, max_avail);
-    bool think_budget_hit = false;
+    bool started_in_user_channel = false;
+    if (!prompt_ids.empty()) {
+        const size_t tail_n = std::min<size_t>(prompt_ids.size(), 8);
+        std::string tail;
+        for (size_t ti = prompt_ids.size() - tail_n; ti < prompt_ids.size(); ++ti) {
+            tail += tok_.decode_one(prompt_ids[ti], false);
+        }
+        if (tail.find("to=user<|message|>") != std::string::npos) {
+            started_in_user_channel = true;
+        }
+    }
+    bool think_budget_hit = started_in_user_channel;
+    bool think_switch_done = started_in_user_channel;
 
     auto emit_tok = [&](int64_t tok) -> int {
         if (has_pending_lp) {
@@ -1054,9 +2963,12 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             think_budget_hit = true;
             return 4;
         }
-        // Degenerate periodic token-loop breaker (periods 1..16, e.g. `.\n\n` x N or repeated phrases)
+        // Degenerate periodic token-loop breaker (periods 1..16)
         if (hf::has_token_repeat_loop(res.gen_ids)) {
-            if (!think_budget_hit && in_reasoning) {
+            if (!think_budget_hit &&
+                generated_text.find("to=user<|message|>") == std::string::npos &&
+                generated_text.find("<atem:function_calls>") == std::string::npos &&
+                generated_text.find("<|call|>") == std::string::npos) {
                 think_budget_hit = true;
                 return 4;
             }
@@ -1112,22 +3024,25 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                         size_t(mtp_hidden_row) * size_t(engine_.config().hidden_size);
                     mtp1_tok = mtp1_->predict_next(next_tok, h_ptr);
                 }
-                int64_t top2_01[4] = {-1, -1, -1, -1};
+                int64_t top2_04[10] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
                 dflash_->draft_block(next_tok, base_pos, draft_block.data(), mtp1_tok,
-                                     can_tree ? top2_01 : nullptr);
+                                     can_tree ? top2_04 : nullptr);
                 if (use_ngram) {
                     (void)ngram.try_splice_tail(next_tok, B, draft_block.data(), /*min_avail=*/4);
                 }
                 if (can_tree) {
-                    // Fixed 3-branch 16-slot tree:
-                    //   Branch A (slots 1..10):  linear top-1 chain
-                    //   Branch B (slots 11..13): 0 -> top2(row0) -> top1(row1) -> top1(row2)
-                    //   Branch C (slots 14..15): 0 -> 1 -> top2(row1) -> top1(row2)
-                    draft_block[11] = (top2_01[1] >= 0) ? top2_01[1] : draft_block[1];
-                    draft_block[12] = (top2_01[2] >= 0) ? top2_01[2] : draft_block[2];
-                    draft_block[13] = draft_block[3];
-                    draft_block[14] = (top2_01[3] >= 0) ? top2_01[3] : draft_block[2];
-                    draft_block[15] = draft_block[3];
+                    // 5-depth 16-slot tree (exact conditioned top-2 branching at depths 1..5):
+                    //   Main chain (slots 1..10): linear top-1 chain
+                    //   Depth-1 alt (slot 11):    0 -> top2(row0)
+                    //   Depth-5 alt (slot 12):    0 -> 1 -> 2 -> 3 -> 4 -> top2(row4)
+                    //   Depth-3 alt (slot 13):    0 -> 1 -> 2 -> top2(row2)
+                    //   Depth-2 alt (slot 14):    0 -> 1 -> top2(row1)
+                    //   Depth-4 alt (slot 15):    0 -> 1 -> 2 -> 3 -> top2(row3)
+                    draft_block[11] = (top2_04[1] >= 0) ? top2_04[1] : draft_block[1];
+                    draft_block[12] = (top2_04[9] >= 0) ? top2_04[9] : draft_block[5];
+                    draft_block[13] = (top2_04[5] >= 0) ? top2_04[5] : draft_block[3];
+                    draft_block[14] = (top2_04[3] >= 0) ? top2_04[3] : draft_block[2];
+                    draft_block[15] = (top2_04[7] >= 0) ? top2_04[7] : draft_block[4];
                 }
             }
             const auto td1 = std::chrono::steady_clock::now();
@@ -1189,6 +3104,24 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                                 accepted_toks[k_acc] = tj;
                                 ++k_acc;
                                 if (j == 9) bonus_tok = sample_row(10);
+                            } else if (j == 2 && tj == draft_block[13]) {
+                                accepted_slots[k_acc] = 13;
+                                accepted_toks[k_acc] = tj;
+                                ++k_acc;
+                                bonus_tok = sample_row(13);
+                                break;
+                            } else if (j == 3 && tj == draft_block[15]) {
+                                accepted_slots[k_acc] = 15;
+                                accepted_toks[k_acc] = tj;
+                                ++k_acc;
+                                bonus_tok = sample_row(15);
+                                break;
+                            } else if (j == 4 && tj == draft_block[12]) {
+                                accepted_slots[k_acc] = 12;
+                                accepted_toks[k_acc] = tj;
+                                ++k_acc;
+                                bonus_tok = sample_row(12);
+                                break;
                             } else {
                                 bonus_tok = tj;
                                 break;
@@ -1198,15 +3131,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                         accepted_slots[k_acc] = 14;
                         accepted_toks[k_acc] = t1;
                         ++k_acc;
-                        const int32_t t14 = sample_row(14);
-                        if (t14 == draft_block[15]) {
-                            accepted_slots[k_acc] = 15;
-                            accepted_toks[k_acc] = t14;
-                            ++k_acc;
-                            bonus_tok = sample_row(15);
-                        } else {
-                            bonus_tok = t14;
-                        }
+                        bonus_tok = sample_row(14);
                     } else {
                         bonus_tok = t1;
                     }
@@ -1214,33 +3139,19 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                     accepted_slots[k_acc] = 11;
                     accepted_toks[k_acc] = t0;
                     ++k_acc;
-                    const int32_t t11 = sample_row(11);
-                    if (t11 == draft_block[12]) {
-                        accepted_slots[k_acc] = 12;
-                        accepted_toks[k_acc] = t11;
-                        ++k_acc;
-                        const int32_t t12 = sample_row(12);
-                        if (t12 == draft_block[13]) {
-                            accepted_slots[k_acc] = 13;
-                            accepted_toks[k_acc] = t12;
-                            ++k_acc;
-                            bonus_tok = sample_row(13);
-                        } else {
-                            bonus_tok = t12;
-                        }
-                    } else {
-                        bonus_tok = t11;
-                    }
+                    bonus_tok = sample_row(11);
                 } else {
                     bonus_tok = t0;
                 }
 
                 int emitted = 0;
+                int stop_status = 0;
                 for (int i = 0; i < k_acc; ++i) {
                     if (i > 0) ++res.spec_accepted;
                     if (use_ngram) ngram.push_token(accepted_toks[i]);
                     ++emitted;
-                    if (emit_tok(accepted_toks[i]) != 0) {
+                    stop_status = emit_tok(accepted_toks[i]);
+                    if (stop_status != 0) {
                         stopped = true;
                         break;
                     }
@@ -1249,30 +3160,34 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 engine_.commit_tree_slots(base_pos, accepted_slots, k_acc, accepted_toks,
                                           dflash_->taps_buffer(), B);
                 mtp_hidden_row = accepted_slots[k_acc - 1];
+                if (stopped && stop_status == 4) {
+                    // Signal outer post-rewind block to inject think->user switch and keep DFlash-2 active.
+                    stopped = false;
+                }
             } else {
                 if (use_ngram) ngram.push_token(draft_block[0]);
                 int status = emit_tok(draft_block[0]);
                 if (status != 0) {
-                    engine_.rewind_to(base_pos + k_acc);
-                    break;
-                }
-                for (int j = 0; j < B - 1; ++j) {
-                    const int32_t t_tok = sample_row(j);
-                    if (t_tok == draft_block[size_t(j + 1)]) {
-                        ++k_acc;
-                        ++res.spec_accepted;
-                        if (use_ngram) ngram.push_token(t_tok);
-                        status = emit_tok(t_tok);
-                        if (status != 0) {
-                            stopped = true;
+                    if (status != 4) stopped = true;
+                } else {
+                    for (int j = 0; j < B - 1; ++j) {
+                        const int32_t t_tok = sample_row(j);
+                        if (t_tok == draft_block[size_t(j + 1)]) {
+                            ++k_acc;
+                            ++res.spec_accepted;
+                            if (use_ngram) ngram.push_token(t_tok);
+                            status = emit_tok(t_tok);
+                            if (status != 0) {
+                                if (status != 4) stopped = true;
+                                break;
+                            }
+                        } else {
+                            bonus_tok = t_tok;
                             break;
                         }
-                    } else {
-                        bonus_tok = t_tok;
-                        break;
-                    }
-                    if (j == B - 2) {
-                        bonus_tok = sample_row(B - 1);
+                        if (j == B - 2) {
+                            bonus_tok = sample_row(B - 1);
+                        }
                     }
                 }
                 mtp_hidden_row = k_acc - 1;
@@ -1286,6 +3201,42 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             const auto td4 = std::chrono::steady_clock::now();
             if (df2_dbg) {
                 dbg_accept_ms += std::chrono::duration<double, std::milli>(td4 - td3).count();
+            }
+            if (think_budget_hit && !think_switch_done) {
+                think_switch_done = true;
+                if (res.aborted || static_cast<int>(res.gen_ids.size()) >= limit) break;
+                const std::vector<int64_t> switch_ids =
+                    tok_.encode("<|eom|><|start|>assistant to=user<|message|>", true);
+                if (switch_ids.empty() ||
+                    engine_.cur_pos() + static_cast<int>(switch_ids.size()) >= engine_.max_seq_len()) {
+                    break;
+                }
+                for (int64_t st : switch_ids) {
+                    res.gen_ids.push_back(st);
+                    generated_text += tok_.decode_one(st, false);
+                    if (use_ngram) ngram.push_token(st);
+                    if (on_token && !on_token(st)) {
+                        res.aborted = true;
+                        res.finish_reason = "abort";
+                        break;
+                    }
+                }
+                if (res.aborted) break;
+                next_tok = engine_.prefill_with_taps(
+                    switch_ids.data(), static_cast<int>(switch_ids.size()),
+                    dflash_->taps_buffer(),
+                    [&](int past_len, int chunk_len, const float* d_taps) {
+                        dflash_->accept_context(past_len, chunk_len, d_taps);
+                    },
+                    greedy ? nullptr : logits.data());
+                if (!greedy) {
+                    next_tok = sample_logits(logits.data(), vocab_size, params.temperature, params.top_p, params.top_k, rng_state,
+                                             params.min_p, params.repeat_penalty, params.presence_penalty, params.frequency_penalty,
+                                             &res.gen_ids, params.return_logprobs ? &pending_lp : nullptr, params.top_logprobs);
+                    has_pending_lp = params.return_logprobs;
+                }
+                mtp_hidden_row = -1;
+                continue;
             }
             next_tok = bonus_tok;
             if (B >= 8 && res.spec_steps >= 6 &&
@@ -1320,7 +3271,8 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             }
         }
     }
-    if (think_budget_hit && !res.aborted && static_cast<int>(res.gen_ids.size()) < limit) {
+    if (think_budget_hit && !think_switch_done && !res.aborted && static_cast<int>(res.gen_ids.size()) < limit) {
+        think_switch_done = true;
         const std::vector<int64_t> switch_ids =
             tok_.encode("<|eom|><|start|>assistant to=user<|message|>", true);
         if (!switch_ids.empty() && engine_.cur_pos() + static_cast<int>(switch_ids.size()) < engine_.max_seq_len()) {
@@ -1362,6 +3314,12 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
 
     active_busy_.store(false);
     active_phase_.store(0);
+    {
+        std::lock_guard<std::mutex> slk(stats_mtx_);
+        active_snap_.busy = false;
+        active_snap_.phase = 0;
+        active_snap_.output_tokens = 0;
+    }
     last_activity_s_.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
     total_prompt_tokens_ += prompt_ids.size();
     total_prefix_hit_tokens_ += res.prefix_hit;
@@ -1484,24 +3442,23 @@ void MuseGlimmerHttpServer::run() {
         (void)cudaSetDevice(engine_.device_id());
         size_t free_b = 0, tot_b = 0;
         (void)cudaMemGetInfo(&free_b, &tot_b);
-        const double uptime_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time_).count();
-        const int ph = active_phase_.load();
-        const char* ph_str = (ph == 1) ? "prefill" : ((ph == 2) ? "decode" : "idle");
-        const double act_elapsed_ms = active_busy_.load()
-            ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - active_start_).count()
-            : 0.0;
-        const size_t act_out = active_output_tokens_.load();
-        const double live_tps = (ph == 2 && act_elapsed_ms > 0.0) ? (double(act_out) * 1000.0 / act_elapsed_ms) : 0.0;
+        const auto now_stats = std::chrono::steady_clock::now();
+        const double uptime_s = std::chrono::duration<double>(now_stats - start_time_).count();
 
         nlohmann::json recent_arr = nlohmann::json::array();
         nlohmann::json buckets_arr = nlohmann::json::array();
         nlohmann::json sessions_arr = nlohmann::json::array();
         nlohmann::json cur_sess_json = nlohmann::json::object();
         std::string cur_sid;
+        ActiveTelemetry act_snap;
         {
             std::lock_guard<std::mutex> lk(stats_mtx_);
-            cur_sid = active_busy_.load() ? active_session_id_
-                                          : (last_session_id_.empty() ? active_session_id_ : last_session_id_);
+            act_snap = active_snap_;
+            if (act_snap.busy && active_req_id_.load(std::memory_order_relaxed) == act_snap.req_id) {
+                act_snap.output_tokens = std::max(act_snap.output_tokens, active_output_tokens_.load(std::memory_order_relaxed));
+            }
+            cur_sid = act_snap.busy ? act_snap.session_id
+                                    : (last_session_id_.empty() ? active_session_id_ : last_session_id_);
             auto make_sess_json = [](const SessionStats& s) {
                 const uint64_t new_tok = (s.prompt_tokens > s.prefix_hit_tokens) ? (s.prompt_tokens - s.prefix_hit_tokens) : 0;
                 const double pre_tps = (s.prefill_ms > 0.0 && new_tok > 0) ? (double(new_tok) * 1000.0 / s.prefill_ms) : 0.0;
@@ -1575,6 +3532,13 @@ void MuseGlimmerHttpServer::run() {
                 });
             }
         }
+        const char* ph_str = (act_snap.phase == 1) ? "prefill" : ((act_snap.phase == 2) ? "decode" : "idle");
+        const double act_elapsed_ms = act_snap.busy
+            ? std::max(0.0, std::chrono::duration<double, std::milli>(now_stats - act_snap.start).count())
+            : 0.0;
+        const double live_tps = (act_snap.phase == 2 && act_elapsed_ms > 0.0)
+            ? (double(act_snap.output_tokens) * 1000.0 / act_elapsed_ms)
+            : 0.0;
         const double used_mib = std::round((tot_b - free_b) / 104857.6) / 10.0;
         const double total_mib = std::round(tot_b / 104857.6) / 10.0;
         const double arena_mib = std::round(double(engine_.vram_bytes()) / 104857.6) / 10.0;
@@ -1596,20 +3560,20 @@ void MuseGlimmerHttpServer::run() {
             {"photon_enabled", engine_.photon_enabled()},
             {"web_fetch_enabled", cfg_.web_fetch_enabled},
             {"web_search_enabled", cfg_.web_search_enabled},
-            {"busy", active_busy_.load()},
+            {"busy", act_snap.busy},
             {"queue_depth", queue_depth_.load(std::memory_order_relaxed)},
             {"last_session_id", [&]() { std::lock_guard<std::mutex> lk(stats_mtx_); return last_session_id_; }()},
             {"uptime_s", uptime_s},
             {"active", {
                 {"phase", ph_str},
-                {"req_id", active_req_id_.load()},
+                {"req_id", act_snap.req_id},
                 {"session_id", cur_sid},
                 {"api", "oai"},
-                {"prompt_tokens", active_prompt_tokens_.load()},
-                {"output_tokens", act_out},
+                {"prompt_tokens", act_snap.prompt_tokens},
+                {"output_tokens", act_snap.output_tokens},
                 {"elapsed_ms", act_elapsed_ms},
                 {"live_decode_tps", live_tps},
-                {"prefix_hit", active_prefix_hit_.load()}
+                {"prefix_hit", act_snap.prefix_hit}
             }},
             {"totals", {
                 {"requests", req_count_.load()},
@@ -1632,13 +3596,18 @@ void MuseGlimmerHttpServer::run() {
                 {"arena_mib", arena_mib}
             }},
             {"context", {
-                {"seq_len", engine_.cur_pos()},
+                {"seq_len", (active_seq_len_.load(std::memory_order_relaxed) >= 0)
+                                ? active_seq_len_.load(std::memory_order_relaxed)
+                                : engine_.cur_pos()},
                 {"max_context", engine_.max_seq_len()}
             }},
             {"host_prefix_cache", {
                 {"entries", engine_.host_prefix_cache_count()},
                 {"used_mib", std::round(double(engine_.host_prefix_cache_bytes()) / 104857.6) / 10.0},
-                {"budget_mib", std::round(double(engine_.host_prefix_budget_bytes()) / 104857.6) / 10.0}
+                {"budget_mib", std::round(double(engine_.host_prefix_budget_bytes()) / 104857.6) / 10.0},
+                {"disk_spill_entries", engine_.disk_spill_count()},
+                {"disk_spill_used_mib", std::round(double(engine_.disk_spill_used_bytes()) / 104857.6) / 10.0},
+                {"disk_spill_budget_mib", std::round(double(engine_.disk_spill_budget_bytes()) / 104857.6) / 10.0}
             }},
             {"current_session", cur_sess_json},
             {"sessions", sessions_arr},
