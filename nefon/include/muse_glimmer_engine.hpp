@@ -119,6 +119,11 @@ public:
     bool can_allocate_tokens(int total_tokens) const;
     void reset_slot(int slot);
     int32_t prefill_slot(int slot, const int64_t* h_tokens, int num_tokens, float* h_logits_out = nullptr);
+    void set_slot_pinned_exact_ranges(int slot, std::vector<std::pair<int, int>> ranges) {
+        if (slot >= 0 && slot < static_cast<int>(slot_pinned_exact_ranges_.size())) {
+            slot_pinned_exact_ranges_[static_cast<size_t>(slot)] = std::move(ranges);
+        }
+    }
     void batched_decode_step(
         const int* h_slots,
         const int64_t* h_tokens,
@@ -434,6 +439,7 @@ private:
     int photon_head_tokens_ = 512;
     int photon_tail_tokens_ = 512;
     std::vector<int> slot_photon_l02_pos_;
+    std::vector<std::vector<std::pair<int, int>>> slot_pinned_exact_ranges_;
 };
 
 } // namespace muse_glimmer

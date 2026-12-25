@@ -368,6 +368,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     slot_pos_.assign(size_t(max_batch_slots_), 0);
     slot_history_.assign(size_t(max_batch_slots_), {});
     slot_photon_l02_pos_.assign(size_t(max_batch_slots_), 0);
+    slot_pinned_exact_ranges_.assign(size_t(max_batch_slots_), {});
 
     size_t weight_bytes = 0;
     if (is_exl3_) {
@@ -2953,6 +2954,18 @@ int32_t MuseGlimmerEngine::prefill_slot(int slot, const int64_t* h_tokens, int n
                     for (int w = w0; w < w1; ++w) {
                         is_salient[static_cast<size_t>(w)] = 1;
                     }
+                }
+                if (slot >= 0 && slot < static_cast<int>(slot_pinned_exact_ranges_.size()) &&
+                    !slot_pinned_exact_ranges_[static_cast<size_t>(slot)].empty()) {
+                    for (const auto& iv : slot_pinned_exact_ranges_[static_cast<size_t>(slot)]) {
+                        if (iv.second <= head || iv.first >= head + mid_aligned) continue;
+                        const int w0 = std::max(0, (iv.first - head) / C);
+                        const int w1 = std::min(n_win, (iv.second - head + C - 1) / C);
+                        for (int w = w0; w < w1; ++w) {
+                            is_salient[static_cast<size_t>(w)] = 1;
+                        }
+                    }
+                    slot_pinned_exact_ranges_[static_cast<size_t>(slot)].clear();
                 }
             }
                 if (slot == 0 && last_prefill_compressed_from_ < 0) {

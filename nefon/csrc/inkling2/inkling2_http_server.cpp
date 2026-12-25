@@ -1,5 +1,6 @@
 #include "inkling2_http_server.hpp"
 #include "photon_lexical_scorer.hpp"
+#include "tool_schema_index.hpp"
 #include "http_common.hpp"
 #include "web_tools.hpp"
 #include <algorithm>
@@ -1012,10 +1013,23 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
             const size_t tail_start = start_idx + mid_len;
             engine_.forward_photon_middle(prompt_ids.data() + start_idx, int(mid_len));
             if (photon_refresh_spans > 0) {
+                std::vector<int32_t> merged_refresh;
+                if (hf::atomic_tool_schema_enabled() && !prompt_text.empty()) {
+                    const auto tool_ranges = hf::build_atomic_tool_pin_ranges(
+                        prompt_text, int(N), int(start_idx), /*max_schemas=*/4, /*max_pin_tokens=*/1024);
+                    for (const auto& iv : tool_ranges) {
+                        const size_t a = std::max(start_idx, static_cast<size_t>(iv.first));
+                        const size_t b = std::min(tail_start, static_cast<size_t>(iv.second));
+                        for (size_t i = a; i < b && merged_refresh.size() < 1024; ++i) {
+                            merged_refresh.push_back(prompt_ids[i]);
+                        }
+                    }
+                }
                 auto refresh_toks = select_photon_refresh_tokens(
                     prompt_ids, start_idx, tail_start, photon_refresh_spans);
-                if (!refresh_toks.empty()) {
-                    engine_.forward(refresh_toks.data(), int(refresh_toks.size()), nullptr);
+                merged_refresh.insert(merged_refresh.end(), refresh_toks.begin(), refresh_toks.end());
+                if (!merged_refresh.empty()) {
+                    engine_.forward(merged_refresh.data(), int(merged_refresh.size()), nullptr);
                 }
             }
             engine_.forward(prompt_ids.data() + tail_start, int(N - tail_start), logits_out);

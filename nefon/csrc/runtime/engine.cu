@@ -3142,6 +3142,22 @@ int HyperFoldEngine::prefill_with_prefix_cache(
                                 lazy_prompt_tokens_.data(), lazy_comp_start_, comp_len,
                                 tokens + pos, end_pos - pos,
                                 already, v4_turn_budget, v4_turn_back, v4_turn_fwd);
+                        if (!next_pinned_exact_ranges_.empty()) {
+                            std::vector<uint8_t> in_new(static_cast<size_t>(n_tiles), 0u);
+                            for (int t : new_tiles) if (t >= 0 && t < n_tiles) in_new[t] = 1u;
+                            for (const auto& iv : next_pinned_exact_ranges_) {
+                                const int t0 = std::max(0, (iv.first - lazy_comp_start_) / 48);
+                                const int t1 = std::min(n_tiles, (iv.second - lazy_comp_start_ + 47) / 48);
+                                for (int t = t0; t < t1; ++t) {
+                                    if (!already[t] && !in_new[t]) {
+                                        in_new[t] = 1u;
+                                        new_tiles.push_back(t);
+                                    }
+                                }
+                            }
+                            std::sort(new_tiles.begin(), new_tiles.end());
+                            next_pinned_exact_ranges_.clear();
+                        }
                         if (!new_tiles.empty()) {
                             const size_t gdn_st_b = ModelConfig::NUM_GDN_LAYERS * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS * sizeof(float);
                             const size_t gdn_cv_b = ModelConfig::NUM_GDN_LAYERS * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS * sizeof(half);
@@ -4585,6 +4601,22 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                         full_tokens, eff_start, N_pre,
                         full_tokens + eff_start + N_pre, N_tail,
                         none_exact, eff_budget, v4_exp_back, v4_exp_fwd);
+            }
+            if (!next_pinned_exact_ranges_.empty() && n_tiles > 0) {
+                std::vector<uint8_t> has_t(static_cast<size_t>(n_tiles), 0u);
+                for (int t : v4_pre_tiles) if (t >= 0 && t < n_tiles) has_t[t] = 1u;
+                for (const auto& iv : next_pinned_exact_ranges_) {
+                    const int t0 = std::max(0, (iv.first - eff_start) / 48);
+                    const int t1 = std::min(n_tiles, (iv.second - eff_start + 47) / 48);
+                    for (int t = t0; t < t1; ++t) {
+                        if (!has_t[t]) {
+                            has_t[t] = 1u;
+                            v4_pre_tiles.push_back(t);
+                        }
+                    }
+                }
+                std::sort(v4_pre_tiles.begin(), v4_pre_tiles.end());
+                next_pinned_exact_ranges_.clear();
             }
 
             if (!v4_pre_tiles.empty()) {

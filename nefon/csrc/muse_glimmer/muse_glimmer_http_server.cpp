@@ -1,4 +1,5 @@
 #include "muse_glimmer_http_server.hpp"
+#include "tool_schema_index.hpp"
 #include "http_common.hpp"
 #include "server_helpers.hpp"
 #include "ngram_draft_matcher.hpp"
@@ -894,6 +895,14 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         const int head_no_tap = rem_len - tap_window;
         if (head_no_tap > 0) {
             if (check_prefill_abort()) return res;
+            if (res.prefix_hit == 0 && hf::atomic_tool_schema_enabled() && prompt_ids.size() >= 4096) {
+                engine_.set_slot_pinned_exact_ranges(
+                    0,
+                    hf::build_atomic_tool_pin_ranges_from_tokens(
+                        prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                        [&](int64_t id) { return tok_.decode_one(id, false); },
+                        /*front_exact_tokens=*/512));
+            }
             engine_.prefill(prompt_ids.data() + res.prefix_hit, head_no_tap, nullptr);
         }
         if (check_prefill_abort()) return res;

@@ -113,6 +113,12 @@ public:
 
     // Polled between prefill chunks; returning true aborts the prefill with RequestCancelled. Set per request.
     void set_cancel_check(std::function<bool()> f) { cancel_ = std::move(f); }
+    // Optional atomic exact token ranges [tok_begin, tok_end) (e.g., matched tool schemas) pinned
+    // as unbroken exact tiles during PHOTON-DSA prefill. Cleared automatically after prefill.
+    const EngineRuntimeConfig& config() const { return cfg_; }
+    void set_next_pinned_exact_ranges(std::vector<std::pair<int, int>> ranges) {
+        next_pinned_exact_ranges_ = std::move(ranges);
+    }
 
     // True if the most recent decode step ran one-time overhead (CUDA graph capture or LazyPHOTON
     // span refresh) whose latency must not poison AdaptiveSpecController's steady-state timing EMA.
@@ -535,6 +541,7 @@ private:
     std::vector<int64_t> lazy_prompt_tokens_;       // host copy of prompt token IDs (~256 KiB @ 32K)
     std::vector<uint8_t> lazy_exact_blk_mask_;      // host mirror of 4-token block exactness mask
     std::vector<int>     lazy_exact_tiles_;         // compressed tiles made exact so far (leaf memory)
+    std::vector<std::pair<int, int>> next_pinned_exact_ranges_; // atomic exact ranges (e.g. tool schemas)
     // LazyPHOTON memory of the live session: a turn resumed in place after a PHOTON prompt
     // reuses the compressed KV as it is, so the range, the exact tiles and the front anchor
     // survive the request (see remember_session_refinement / resume_session).
