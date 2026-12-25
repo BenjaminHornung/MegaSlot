@@ -331,7 +331,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     photon_tail_tokens_ = std::max(64, opt.photon_tail_tokens);
 
     max_seq_len_ = fixed_frame_global_
-        ? ((fixed_frame_cfg_.frame_cap() + MG_KV_PAGE_SIZE - 1) & ~(MG_KV_PAGE_SIZE - 1))
+        ? std::max(fixed_frame_cfg_.frame_cap(), (opt.max_seq_len > 0 ? opt.max_seq_len : 2097152))
         : std::min(opt.max_seq_len > 0 ? opt.max_seq_len : 32768, cfg_.context_length);
     max_seq_len_ = (max_seq_len_ + 31) & ~31;
     if (use_kvarn_global_) {
@@ -450,7 +450,9 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
         : ((2ULL * size_t(max_chunk_) * size_t(max_act) + w_bf16_elems_) * sizeof(__nv_bfloat16) +
            2ULL * size_t(max_chunk_) * size_t(max_act) +
            4ULL * size_t(max_chunk_) * size_t(max_act / 32 + 1) * sizeof(float));
-    max_pages_per_slot_ = (max_seq_len_ + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE;
+    max_pages_per_slot_ = fixed_frame_global_
+        ? ((fixed_frame_cfg_.frame_cap() + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE)
+        : ((max_seq_len_ + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE);
     const size_t dosa_scratch_bytes = (dosa_topk_ > 0)
         ? (size_t(max_pages_per_slot_) * (sizeof(int32_t) + sizeof(float)) + size_t(KVD) * sizeof(float) + 4096ULL)
         : 0ULL;
@@ -944,7 +946,6 @@ void MuseGlimmerEngine::ensure_slot_pages(int slot_id, int needed_tokens) {
                 const int32_t pid = base_pid + static_cast<int32_t>(i);
                 pt.push_back(pid);
                 if (pid >= 0 && pid < num_global_pages_) {
-                    global_page_refcnt_[size_t(pid)] = 1;
                     if (d_global_kv_logit_bias_ && size_t(pid + 1) * size_t(MG_KV_PAGE_SIZE) <= global_bias_cap_) {
                         HF_CUDA_CHECK(cudaMemsetAsync(
                             d_global_kv_logit_bias_ + size_t(pid) * size_t(MG_KV_PAGE_SIZE), 0,

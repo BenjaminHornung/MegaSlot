@@ -968,10 +968,24 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         dflash_->save_checkpoint(engine_.cur_pos());
     } else {
         if (check_prefill_abort()) return res;
-        next_tok = engine_.prefill(
-            prompt_ids.data() + res.prefix_hit,
-            rem_len,
-            greedy ? nullptr : logits.data());
+        if (engine_.fixed_frame_enabled() &&
+            prompt_ids.size() > static_cast<size_t>(engine_.fixed_frame_config().frame_cap()) &&
+            rem_len > 256) {
+            const int tail_q = std::min(256, rem_len / 4);
+            const int head_len = rem_len - tail_q;
+            (void)engine_.prefill(prompt_ids.data() + res.prefix_hit, head_len, nullptr);
+            if (check_prefill_abort()) return res;
+            maybe_rehydrate_fixed_frame_slot(engine_, tok_, 0, prompt_ids);
+            next_tok = engine_.prefill(
+                prompt_ids.data() + res.prefix_hit + head_len,
+                tail_q,
+                greedy ? nullptr : logits.data());
+        } else {
+            next_tok = engine_.prefill(
+                prompt_ids.data() + res.prefix_hit,
+                rem_len,
+                greedy ? nullptr : logits.data());
+        }
     }
     const auto t1 = std::chrono::steady_clock::now();
     res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
