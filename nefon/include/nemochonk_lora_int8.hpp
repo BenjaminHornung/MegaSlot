@@ -40,10 +40,11 @@ namespace lora_int8 {
 // ----------------------------------------------------------------------------
 // Schema & K1s_int8 Constants
 // ----------------------------------------------------------------------------
-inline constexpr std::string_view kSchemaVersion   = "nemochonk_lora_int8_v1";
-inline constexpr std::string_view kSourceFileName  = "adapter_model.safetensors";
-inline constexpr std::string_view kPackedFileName  = "adapter_model.int8.safetensors";
-inline constexpr std::string_view kManifestFile    = "quant_manifest.json";
+inline constexpr std::string_view kSchemaVersion      = "nemochonk_lora_int8_v1";
+inline constexpr std::string_view kOrthoCleanFileName = "adapter_model_ortho_clean.safetensors";
+inline constexpr std::string_view kSourceFileName     = "adapter_model.safetensors";
+inline constexpr std::string_view kPackedFileName     = "adapter_model.int8.safetensors";
+inline constexpr std::string_view kManifestFile       = "quant_manifest.json";
 
 inline constexpr int      kQMax                  = 127;
 inline constexpr int      kI4Max                 = 7;
@@ -2152,10 +2153,12 @@ inline bool resolve_adapter_weights_path(
         return true;
     }
     if (fs::is_directory(input_path)) {
-        const fs::path bf16_path = input_path / std::string(kSourceFileName);
-        const fs::path int8_path = input_path / std::string(kPackedFileName);
-        const bool has_bf16 = fs::is_regular_file(bf16_path);
-        const bool has_int8 = fs::is_regular_file(int8_path);
+        const fs::path ortho_path = input_path / std::string(kOrthoCleanFileName);
+        const fs::path bf16_path  = input_path / std::string(kSourceFileName);
+        const fs::path int8_path  = input_path / std::string(kPackedFileName);
+        const bool has_ortho = fs::is_regular_file(ortho_path);
+        const bool has_bf16  = fs::is_regular_file(bf16_path);
+        const bool has_int8  = fs::is_regular_file(int8_path);
         out.config_dir = input_path;
         out.is_explicit_file = false;
 
@@ -2165,12 +2168,22 @@ inline bool resolve_adapter_weights_path(
                 out.is_int8_filename = true;
                 return true;
             }
+            if (has_ortho) {
+                out.weights_path = ortho_path;
+                out.is_int8_filename = false;
+                return true;
+            }
             if (has_bf16) {
                 out.weights_path = bf16_path;
                 out.is_int8_filename = false;
                 return true;
             }
         } else {
+            if (has_ortho) {
+                out.weights_path = ortho_path;
+                out.is_int8_filename = false;
+                return true;
+            }
             if (has_bf16) {
                 out.weights_path = bf16_path;
                 out.is_int8_filename = false;
@@ -2184,7 +2197,8 @@ inline bool resolve_adapter_weights_path(
         }
         return detail::set_err(
             err,
-            "neither " + std::string(kSourceFileName) + " nor " + std::string(kPackedFileName) +
+            "none of " + std::string(kOrthoCleanFileName) + ", " +
+            std::string(kSourceFileName) + ", or " + std::string(kPackedFileName) +
             " found in '" + input_path.string() + "'");
     }
     return detail::set_err(

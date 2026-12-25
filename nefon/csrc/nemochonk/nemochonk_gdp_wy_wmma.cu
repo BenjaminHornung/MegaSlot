@@ -2453,13 +2453,28 @@ bool launch_gdp_wy_fused_conv_gates_c16(const GdpWyWmmaFusedArgs& args, GdpWyWmm
             const int c_per_blk = (nc_s >= 32) ? 4 : ((nc_s >= 16) ? 2 : 1);
             const int n_tblocks = (nc_s + c_per_blk - 1) / c_per_blk;
             const PrepLayout pl = make_prep_layout(args.T_scratch, sm, args.H_QK, args.H_V);
+            // When a single slice spans multiple t-blocks (e.g. M=256/512, n_slices==1, n_tblocks>1),
+            // tblock=0 reads conv_state_io concurrently with tblock=last writing it in the same launch.
+            // Defer conv_state writeback to a separate kernel launch on the same stream to eliminate the race.
+            const bool is_last_slice = (slice_off + sm >= args.M);
+            const bool defer_conv_write =
+                args.update_conv_state && (slice_off == 0) && is_last_slice && (n_tblocks > 1);
+            const bool fuse_conv_write = args.update_conv_state && is_last_slice && !defer_conv_write;
 
             const dim3 grid_prep(static_cast<unsigned>(args.H_V), static_cast<unsigned>(n_tblocks), 1u);
             gdp_wy_prep_conv_gates_c16_kernel<<<grid_prep, kPrepThreads, 0, stream>>>(
                 args.qkv_raw, args.conv_state_f32, fp,
                 pl.q_p, pl.k_p, pl.kt_p, pl.v_p, pl.g_meta,
-                slice_off, sm, args.M, args.H_V, nc_s, c_per_blk, args.update_conv_state);
+                slice_off, sm, args.M, args.H_V, nc_s, c_per_blk, fuse_conv_write);
             if (hipGetLastError() != hipSuccess) return false;
+
+            if (defer_conv_write) {
+                const int C = args.H_QK * kDK + args.H_QK * kRV * kDK + args.H_V * kRV * kDV;
+                const unsigned blocks = static_cast<unsigned>((C + 255) / 256);
+                gdp_wy_update_conv_state_k4_kernel<<<blocks, 256, 0, stream>>>(
+                    args.qkv_raw, args.conv_state_f32, args.M, C);
+                if (hipGetLastError() != hipSuccess) return false;
+            }
 
             const dim3 grid_s1(static_cast<unsigned>(args.H_V), static_cast<unsigned>(nc_s), 1u);
             gdp_wy_stage1_T_from_prep_c16_kernel<<<grid_s1, kBlockThreads, 0, stream>>>(

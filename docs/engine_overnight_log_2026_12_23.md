@@ -420,8 +420,118 @@ Adopted into Wave-4C/4D scope + kill list (80/80 checks):
 - Full pushed range overnight: `04b5ff2 → 1484f3a → 1551b52 → a0e9547 → c6093e7 → 7b16e47 → 364b941 → ce21ae2 → 3b62808 → a0afddb → 46e906b`.
 - Final docs touch-up worker spawned (update README/wiki to `46e906b` + final counts + gate-clear status). Next: `08:25 CET` heartbeat `cv6-morning-wakeup-0825` → ONE structured handover to `Engine` `db509c56-646b-4ef0-af90-f78d893b6690`.
 
+## 05:40 CET — HF-DROP #3: Phase D FastMTP v7b uploaded (Slot0+B2, DE/EN, no ReasonXL); worker dispatched
+
+- Watchdog `473eae35`: uploaded 04:39:24 UTC (05:39 CET) → `hdbenni/nemochonk-core-v6-session1` `companions/phase_d/fastmtp_v7_b2_de/` (commit `12f7fd47`): `mtp_v7_256_b2_de_exl3_3b.safetensors` (765,778,360 B) + `fastmtp_v2_208_report.json` (23 KB).
+  - Training: `repair_fastmtp_v2_208.py`, 300 Steps (10.6 s/step, 53 min), folded Slot0+B2_EMA (152+152 tensors), DS 288 train/24 val seqs (DE 192/288, de_train_mult 6), 256 target experts, w1/w2 3-bit EXL3 (3b), two-pass-pmtp, select-by-self-fed, train-experts, vocab-chunk 8192, chunk-tokens 256, fused-adamw, seed 42. Data without ReasonXL: unknown_entity_de + persist_de (200) extra DE; unknown_entity_en + persist_en (200) + c1_software + b1_train EN.
+  - Held-out step 300: **Overall 72.89 % (KL 0.9079)**, Math 65.49 %, Code 71.54 %, DE 76.47 %, EN/Tool 78.07 %, steps=[74.8,70.3,62.8], avg_acc 2.689, sf_acc 2.517 → **NEW BEST**; final EXL3-3b-256: Overall 72.79 % (KL 0.9085) | Math 65.20 | Code 71.50 | DE 76.41 | EN/Tool 78.07. vs old v7 (Step 300 old session) 69.80 %/KL 1.0134/Math 63.17/Code 69.48/DE 64.41/EN-Tool 82.12/avg 2.532/sf 2.347 → **Δ Overall +3.09 pp, DE +12.0 pp, sf_acc +0.170; EN/Tool −4.05 pp**.
+- **Worker spawned:** download → model dir root as `mtp_v7_256_b2_de_exl3_3b.safetensors` alongside `mtp_v6_256_v3_exl3_3b.safetensors` (NEVER overwrite), report json → `companion/fastmtp_v7_b2_de/`; sha256 vs LFS, safetensors 0 NaN/Inf + tensor/dtype stats, report-json claim verification → `C:\AI\scratch\fastmtp_v7b_b2_de_cpu_verify.{md,json}`; inspect engine MTP-file selection mechanism + create `scratch\launch_live_fastmtp_v7b_ab.ps1` (non-live port ~4485, NOT executed).
+- **G4 currently running (postqw3, PID 121090):** Ghost-Looper-v2 P0–P7 Gate (patched, Slot0+B2) → if GO SFT 160 steps → HF `companions/ghost_looper_v2/`; then C-2b EY-Gate (patched) + Full C-2b → HF `companions/phase_c/c2b_opticpak_756/`. **Hard stop 07:55 CET.**
+
+## 06:05 CET — HF-Drop #3 (FastMTP v7b) DOWNLOADED & CPU-VERIFIED; critical MTP-selection finding
+
+- **Delivered:** `/home/hornung/AI/nemochonk/models/Core-v6-NemoChonk-95B-REAP352-EXL3-2.675bpw/mtp_v7_256_b2_de_exl3_3b.safetensors` — 765,778,360 B, sha256 `662cc24eeb33d31b8b532d1cf6a0d6c57090ddf988af025df3cd9db90a1b3fb1` **MATCH** remote LFS; report `.../companion/fastmtp_v7_b2_de/fastmtp_v2_208_report.json` (23,155 B, sha256 `50c7787b…`). Remote set = exactly 2 files (commit `12f7fd47`). Existing `mtp_v6_256_v3_exl3_3b.safetensors` untouched (765,747,520 B, sha256 `29e74b53…` re-verified read-only).
+- **Safetensors:** 2074 tensors (2048 expert = 256 × w1/w2 × trellis/suh/svh/mul + 26 non-expert); dtypes `{I16:512, I32:512, F16:1024, BF16:25, F32:1}`; offsets contiguous, data_end==filesize; metadata `mtp_w1_bits/w2_bits=3, mtp_num_experts=256, pmtp_lookahead_masks=5`; **0 NaN/Inf** across 1050 readable float tensors (max_abs 14.5 in `mtp_norm_h.weight`, byte-identical to v6); trellis packed 3-bit I16 → 1,691,407,104 unpacked params; `mul1` I32 format constant identical v6/v7.
+- **Claims:** 53 match / 0 mismatch / 4 not-verifiable (seed 42, vocab-chunk 8192, chunk-tokens 256, folded Slot0+B2_EMA not in JSON). Discrepancies: schema names `nemochonk_fastmtp_v2_208`/`final_exl3_2b_208` leftover; "53 min" distill only (57.4 total); "Overall %" = `trunk_top1_agreement`; "train-experts" = all dense + trellis codes trainable, only expert scale vectors frozen.
+- **⚠ MTP selection mechanism (source-verified):** **no flag/env selects the MTP file.** Engine mmaps ALL `*.safetensors` in `--model` dir sorted lexicographically with `emplace()` first-wins. `mtp_v6…` sorts before `mtp_v7…` → **with both files in live dir a restart silently loads pure v6!** (v7-only `mtp_lookahead_masks` has no reader). Live behavior unchanged for now, but fragile — needs proper MTP selection mechanism in morning follow-up (e.g. explicit `--mtp-file`/env or preference rule). 
+- **A/B launcher (NOT executed, AST+bash parse-checked):** `scratch\launch_live_fastmtp_v7b_ab.ps1` — builds guarded **symlink-farm sibling model dir** (all files except v6 MTP + v7 file; engine opens read-only), launches on **port 4486** with W4A-mirrored flags, Slot0 + B2-EMA slot1, dedicated AB CLM path; A/B targets: v7b final arm 72.79 %/KL 0.9085/est_avg_accepted 2.6731 (self-fed 2.5063) vs live v6 on identical prompts sequentially. Helper scripts in scratch.
+- Reports: `C:\AI\scratch\fastmtp_v7b_b2_de_cpu_verify.{md,json}`. Forwarded to Watchdog `473eae35`.
+
+## 06:10 CET — G4 intermediate status (Watchdog): GL gate SPIKE_CHECK (SFT held), C-2b EY gate PASS, full C-2b running
+
+1. **Ghost Looper v2 P0–P7 Gate** (patched, Slot0+B2_EMA, 191 s): **verdict=SPIKE_CHECK** — `gain_slim_k1=-0.00019` (k1 delta_nll vs k0 = -0.000188), radial=-0.00058, random=-0.01287, temp=-0.00060, p5_cos=-0.0005 → no spike, **SFT held** per protocol. Report on HF: `companions/ghost_looper_v2/p0_p7_gate/p0_p7_gate.json` (info only for morning report; optional CPU verify).
+2. **C-2b EY Gate** (150 images, with `--model-dir` fix): **verdict=PASS (phi_low95=0.980, go=True)** in 28.7 s (mmproj-276, 3.34 GB, 276 tensors audit OK; `anchored_reentry_init.safetensors` created).
+3. **Full Phase C-2b OPTICPAK 756 running** since 04:49:05 UTC with `--anchored-reentry-init`: 1385 multimodal examples (0 overlong @ max_seq 4096), 346 twin pairs/epoch, epochs 2, bs 4 ga 4, lr 2e-4 wsd, cautious-adamw, twin-diff-weight 1.0/margin 0.5/keep 0.20/single 0.10, aux-warmup 40, max-images-per-sample 2, GPU 94 % / 76 GB. Upload after → `companions/phase_c/c2b_opticpak_756/`. **Hard stop 07:55 CET** (Watchdog monitoring; no checkpoint-upload before completion).
+
+## 07:22 CET — HF-DROP #4 (final): Phase C-2b OPTICPAK 756x756 uploaded (07:20 CET); worker dispatched
+
+- Watchdog `473eae35`: uploaded 06:20:49 UTC (07:20 CET) → `hdbenni/nemochonk-core-v6-session1` `companions/phase_c/c2b_opticpak_756/` (commit `2e8e8ce5`), 7 files, **3342.5 MB**:
+  - `vision_mmproj_bf16.safetensors` (3339.3 MB, 276-tensor 274→276 splice + training), `vision_mmproj_ema_bf16.safetensors` (3339.3 MB), `opticpak_anchored_reentry_bf16.safetensors` (0.53 MB) + `_ema_bf16`, `vision_twin_heads.safetensors` (1.58 MB BF16), `train_summary.json` (73 KB), `ey_gate/rank64_ey_gate.json` + `ey_gate/anchored_reentry_init.safetensors` (0.53 MB).
+  - Flow: mmproj 274→276 splice (3,339,268,168 B, 276 tensors, audit OK) → **Rank-64 EY Gate PASS (phi_low95=0.980, go=True)** → Full C-2b with `--anchored-reentry-init`.
+  - Training: **174 Opt-Steps** (2 epochs, 5478.8 s = 91.3 min), 1385 examples (0 overlong), 346 twin pairs/epoch, bs 4 ga 4, lr 2e-4 wsd, cautious-adamw, twin-diff-weight 1.0/margin 0.5/keep 0.20/single 0.10, aux-warmup 40, max-images-per-sample 2, max-image-size 1120, max-seq 4096; base Slot0 folded (152), trainable **32,507,904** (patch_merger 16.78M + vision_language_adapter 15.73M + pre_mm_projector_norm 2,048; vision_tower frozen). Aux twin heads: twin_single_auroc_train 0.385 → final ~0.808 (peak 0.977), twin_keep ~0.66; loss 1.79 → ~0.5–0.6; full history in train_summary.json (174 entries).
+  - **Nacht abgeschlossen:** alle 4 Drops (B2, C-3, FastMTP v7b, C-2b) auf HF; GL-v2 Gate SPIKE_CHECK (SFT held).
+- **Worker spawned:** download 7 files → `companion/phase_c2b_opticpak_756/` (new dir, never overwrite), sha256 vs LFS, safetensors 0 NaN/Inf + 276-tensor check, ey_gate/train_summary claim verification, reports `C:\AI\scratch\c2b_opticpak_756_cpu_verify.{md,json}`, launcher `scratch\launch_live_c2b_opticpak_756.ps1` (non-live port ~4487) + vision-loading flags/caveats. Must finish before 08:25 handover.
+- **Engine 07:31 CET forward:** confirms Drop #4 + MTP caveat (`*mtp*.safetensors` lexicographic first-wins; `mtp_v6` before `mtp_v7` → later park v6 in `companion/mtp_backups/` or load by explicit path, only at User GPU-GO, do NOT touch live now) + GLv2 SPIKE_CHECK. Asked target dir named **`companion/opticpak_c2b_756/`** → note sent to worker `32dff505` to rename/use that path. No reply sent to `db509c56` (quota sleep until 08:25).
+
+## 07:55 CET — HF-Drop #4 (C-2b OpticPak 756) DOWNLOADED & CPU-VERIFIED — all 4 drops complete
+
+- **Dir:** `companion/opticpak_c2b_756/` (renamed from `phase_c2b_opticpak_756/` after collision check per Engine naming; 7 files intact, old name gone). Reports: `C:\AI\scratch\c2b_opticpak_756_cpu_verify.{md,json}` (56 claims); launcher `scratch\launch_live_c2b_opticpak_756.ps1` (AST parse OK, not executed; `$C2B` points to new dir; non-live port).
+- **Files:** all 5 safetensors **sha256 MATCH** remote LFS; **0 NaN/Inf**; `vision_mmproj_ema_bf16.safetensors` 276 BF16 tensors / 1.67 B params; `opticpak_anchored_reentry_ema_bf16` / twin heads / ey_gate init checked; ey_gate PASS (`phi_low95=0.980`, `go=True`).
+- **Claims:** 49 match / **3 mismatch** / 3 not-in-JSON:
+  1. `vision_mmproj_bf16.safetensors` (non-EMA root) is **ABSENT from remote prefix** — only `vision_mmproj_ema_bf16.safetensors` uploaded (train_summary references root; 3342.5 MB total matches only with EMA file).
+  2. `vision_twin_heads.safetensors` is **F32 (5 tensors)** not BF16 as claimed (`score.bias/weight`, `trunk.bias/weight`, `view`).
+  3. Loss final claim ~0.5–0.6 does not match history: actual last `0.097369`, last-10 mean `0.376391`, min `0.048501`, max `1.924861`.
+  - Not in JSON: lr 2e-4, epochs 2, elapsed 5478.8 s (91.3 min).
+- **⚠ Engine integration finding:** current `megaslot-serve` build has **no mechanism to load any C-2b artifact** (`--mmproj` is Qwen4Exp-branch-only and silently ignored for NemoChonk arch; no opticpak/anchored-reentry/twin-head consumption exists). Launcher prepared but needs Engine-side vision-loading implementation at/after User GPU-GO.
+- **All 4 overnight HF drops now downloaded & CPU-verified:** B2 Living-Core (`slot1_b2_living_core_verified`), C-3 Terminal/Code (`slot2_c3_terminal_code_specialist`), FastMTP v7b (`mtp_v7_256_b2_de_exl3_3b.safetensors` + A/B launcher + MTP-selection caveat), C-2b OpticPak (`opticpak_c2b_756`). GLv2 gate SPIKE_CHECK (SFT held; report `companions/ghost_looper_v2/p0_p7_gate/p0_p7_gate.json`).
+- Discrepancies forwarded to Watchdog. Next: **08:25 CET wake-up handover to `Engine` `db509c56`**.
+
+## 07:50 CET — Live-Restart auf `:4481` durch Engine durchgeführt & unabhängig verifiziert
+
+- User-Auftrag (via Watchdog): alle 4 Drops lokal installieren + Engine neu starten (besonders FastMTP v7). Engine `db509c56` hat direkt umgesetzt; ich habe parallel verifiziert:
+  - **Prozess:** PID 59, `megaslot-serve --model .../Core-v6-NemoChonk-95B-REAP352-EXL3-2.675bpw ... --port 4481 ... -Mtp`, listening `0.0.0.0:4481 (max_ctx=262144, mtp=on)`; `GET /health` = `status: ok`, `active_lora: c3_terminal_code_specialist`, `has_mtp: true`, `runtime_loras: [c3_terminal_code_specialist, c1_software, c2a_ui_text]`; Studio `:4482` HTTP 200.
+  - **Adapter:** Slot0 OPSDC (`slot0_opsdc_bf16`, r=64, 152 targets, 110.76 MiB); Slot1 B2 EMA (`slot1_b2_living_core_verified/adapter_ema`, r=64, 152 targets, 110.76 MiB) + OP-Diag slot1 B2 gains (host_shadow 547.53 MiB); Slot2 runtime c3 pinned/resident (`c3_terminal_code_specialist`, r=64, alpha=24, rsLoRA eff_scale=3, 110.75 MiB hotpool) + OP-Diag slot2 C3 gains (728.17 MiB); c1_software & c2a_ui_text geladen (host-cold, >128 MiB hotpool cap).
+  - **FastMTP v7 bestätigt:** `/proc/59/maps` mappt NUR `mtp_v7_256_b2_de_exl3_3b.safetensors`; `mtp_v6_256_v3_exl3_3b.safetensors` nach `companion/mtp_backups/` verschoben; Loader 8 Dateien / **82918 Tensoren** (vorher 82917 = +1 `mtp_lookahead_masks`).
+  - **CLM:** alter `./cache/core_v6.clm` wegen Hash-Mismatch automatisch gebackupt (`core_v6.clm.bak.6a04fba3a94a5285`), frischer CLM gestartet (hash 2c911cc7459533ab). PrefixSpill neuer Fingerprint `b87011ee70a8c50d` (150 Sessions/6.69 GiB übernommen).
+  - Ghost Looper (SPIKE_CHECK) und C-2b Twinheads nicht deployed; `companion/opticpak_c2b_756/` nur abgelegt.
+  - **⚠ Caveat an Engine/Watchdog gemeldet:** laufende EXE ist der ALTE Live-Build `/home/hornung/AI/nemochonk/builds/feat-nemochonk/megaslot-serve` (mtime Dec 23 18:43) — enthält die Overnight-Engine-Commits (a0e9547…46e906b) noch nicht; frischer Build liegt in `/home/hornung/AI/nemochonk/builds/feat-nemochonk-swarm/megaslot-serve` (mtime Dec 24 05:24, HEAD 46e906b). Für „alles Neue aktiv" (Persistent-/Audit-Fixes) müsste Engine den Live-Binary aktualisieren + einmal neu starten (User-Freigabe/Live-Dir-Regeln beachten).
+
+## 08:25 CET — Morning Handover an `Engine` (`db509c56`) gesendet; Overnight-Lane abgeschlossen
+
+- Heartbeat `cv6-morning-wakeup-0825` fired (run `7eabb388`); **eine** konsolidierte Handover-Nachricht an `db509c56-646b-4ef0-af90-f78d893b6690` gesendet (`c8e3ccaa`):
+  1. Commits `0d86837..2f5788f` (HEAD `2f5788f`; Engine-Code `46e906b`), Swarm-Build + CPU-safe CTest **61/62** (nur vorbestehendes `no_fork_or_shell`), GDP-fold shipped object 145 VGPR/0/0 spills/0 LDS/0 v_dual, GPU-Tests nur kompiliert.
+  2. Beide Opus 5.6 High Audits (Window #1 23:05, Window #2 04:05 + Re-Audits), alle P0/P1/P2 geschlossen, **GPU-Gate CLEAR** mit `NEFON_GDP_VGPR_FOLD`, `NEFON_FAST_APPLY_DRAFT`, `NEFON_TOMBSTONE_JOURNAL` off.
+  3. Alle 4 HF-Drops CPU-verifiziert (B2 Living-Core, C-3 Terminal/Code, FastMTP v7b, C-2b OpticPak inkl. Diskrepanzen), GLv2 SPIKE_CHECK (nicht deployed), C-4 nicht trainiert, Teacher-Audit + curated JSONL; Reports/Launcher-Pfade.
+  4. Live-Restart-Status (07:49 verifiziert: Slot0+B2-Slot1+C3-Slot2+FastMTP v7 gemappt, Health ok, :4482 200; Caveat alter Live-Binary) + 7-Punkte Morning-GPU-Gate-Checkliste (gpu_parity 2-pass, gdp parity toggle, 1M NIAH, 512K CV6 Audit-Dump + eval, FastMTP v7 A/B, B2/C3 smoke, Regressionstests) awaiting User GPU-GO.
+- Overnight-Zusammenfassung: **Wave-4C + Wave-4D + W4-B3 v2 + Persist-Fixes + 3 Audit-Runden** implementiert, getestet, dokumentiert, committet & gepusht; 4/4 HF-Drops lokal installiert & verifiziert; Live-Server umgestellt; kein `Engine`-Ping vor 08:25 außer dem direkten User-Steer-Kontext; UI-Dateien unberührt.
+- **Offene Morgenpunkte:** Live-Binary auf frischen 46e906b-Build aktualisieren (+ Neustart) für Engine-Fixes; GPU-Gate-Checks; C-2b-Vision-Loading implementieren; QKLT-KV/Tombstone-Bridge in Engine verdrahten; Studio-seitige Persist-Guards/Deadline (UI-agent); `no_fork_or_shell` (`main_serve.cpp:93 fork()`) bereinigen; MTP-Dateiauswahl-Mechanismus im CLI/Server explizit machen.
+
+## 08:40 CET (Morgen) — Engine übernimmt: W5-LoopFix `638e2d3` committed, 4 Agenten laufen
+
+- Engine `db509c56` meldet: **`W5-LoopFix` (`638e2d3`)** committed & gepusht — `61/61` CPU-CTests + `364/364` `test_nemochonk_cpu` PASS (inkl. `tool_choice="none"` 100 % Prefix-Parität, `ToolCallFloodGuard`, Truncation-Fixes, universeller Content-Loop-Guard + Negativtests). **UI `fac002f7`** PERSIST-v3-Studio/UI fertig (`125/125` Tests PASS, live `:4482`, `studio/persist_controller.py`, `JETZT FERTIGSTELLEN`, `tool_choice="none"` inkl. `tools`, 32-KB-Tool-Cap & Checkpoint-Eskalation).
+- Laufende Engine-Agenten (0 % GPU): Local Opus 5.6 High `850944da` (Sign-Off `638e2d3`), `pi/zai/glm-5.4` `e87c1f47` (Engine-Layer PERSIST v3: `NEFON_PERSIST_V3=0`, `NEFON_PERSIST_EXIT_LAMBDA=0.0`, `persistent_tool_nudges=0`, passiver `think_exit_score` + 10 `timings`-Felder + CPU-Tests), `1f03be78` (Gate-Harness `verify_w5_loop_and_1m_gate.py` + Native-1M/CV6-AuditDumper-Prep), `dfec0c11` (WSL2-RAM-Audit + `megaslot-clm-pack --dry-run` für `E:\DEV`, `E:\AI`, `C:\AI`).
+- Danach: gemeinsames RX-7900-XTX-GPU-Gate + Native-1M-Gate + Live-Switch auf `:4481`. Overnight-Commander-Lane abgeschlossen, bereit für Support bei Bedarf.
+
 ## 06:20 CET — Final docs touch-up COMMITTED & PUSHED: `docs(wave4cd): finalize to 46e906b — Audit2b fixes, counts & gate-clear status`
 
 - Docs-only commit on top of `46e906b`; staged = exactly 5 doc paths: `README.md`, `docs/wiki/Home.md`, `docs/wiki/Architecture.md`, `docs/wiki/Benchmarks-RX-7900-XTX.md`, `docs/engine_overnight_log_2026_12_23.md` (this log's 05:15–06:05 entries committed alongside).
 - Updated to final: commit range `04b5ff2..46e906b`; loop-guard final behavior (raw token IDs; digit-varying periodic content NOT cut; Unicode letter lexical counting kept); Audit2b fixes (state-ring restamp split, tombstone geometric reserve, `request_id` 409 fingerprint + 128-B cap, QKLT overflow N/A, parity dual tolerance); final CPU counts (sprint_c 544/0, longctx 539/0, tomb_journal 54,546/0, tomb_http 5,724/0, qklt 89,972/0, nemochonk 291/0, ghost_looper 347,987/0, gdp_fold 51/0, CLM self-test OK + py 16/16; ctest 61/62); Opus gate-CLEAR status (toggles off, no further audit round).
 - UI WIP (`studio/*`, `nefon/include/web_ui.hpp`, `nefon/tests/*`, UI wiki files) still untouched/unstaged. Next: `08:25 CET` heartbeat `cv6-morning-wakeup-0825` → ONE structured handover to `Engine` `db509c56-646b-4ef0-af90-f78d893b6690`.
+
+---
+
+## 08:00 CET (`2026-12-25`) — Morning Handover: Wave-19 → Wave-25 Core-v7 Milestones
+
+> Target stack: `Core v7 512E-QAD + M654 + 16K Draft-Head` on RX 7900 XTX (`gfx1100`, ROCm 10.3). All commit entries mirror pushed `git log` history verbatim (`bf963a9..cb6be44`).
+
+### Pushed Overnight Milestones (Waves 14B–18 → Wave-25)
+
+| Wave | Commit | Milestone (from pushed commit subject) |
+|---|---|---|
+| Waves 14B–18 | `bf963a9` | Opus 5.6 `4.17K/s` lossless prefill, `512K` NIAH, `8M` live & `T>0` logprobs+MTP |
+| Wave-19 | `c2e8617` | True `B=4..8` batching (`2.56x`, `4/4` parity), Core-v7 `w2=1.5b`, `479/479` K2-WT, `.mslot v3` & `16K` draft head |
+| Wave-20 | `3d1f2a3` | `4.18K/s` `128K`, `3.50K/s` `512K` lossless, `2x479/479` parity, `global_load` MoE, K2 8-CTA/WGP, 32H MQA & K3 dual-read |
+| Wave-21 | `48ffa93` | `57.4K` `flat_load->global_load` (`-47%` lgkmcnt), `B=4` `207.7 agg tok/s`, `4.10K/s` `64K` 3-LoRA, `176B` GPU TopK-LP, InGraph WY & `16K` draft GPU |
+| Wave-22 | `6a62c3b` | Split-K 32H WMMA MQA, `104-VGPR` 3-LoRA, trunk-direct MoE, `16K` draft head & stable `.mslot v3` |
+| Wave-23 | `e55844d` | EXL3 `5/6/8/1.5b` `raw_buffer`, BF16-Pair WMMA, Superbatch WideRes, `B=4+MTP`, `8M` Gather & `392` V7 Parity |
+| Wave-24 | `69375b6` | Core-v7 `100%` VRAM M654 (`178.2 tok/s` greedy, `325.7` `B=4+MTP` graphed, `66.25ms` MoE, `8M` `2.17K/s`, `1,350/1,350` parity) |
+| Wave-25 | `cb6be44` | Core-v7 `4.52K/s` `128K` & `4.17K/s` `256K` NIAH `PASS` (`64.2ms` `512E` MoE `M_sb=6144+StripBal`, `19.2ms` GDP-WY, `5b-shuf`, real TurboChip v3 `+37.8 tok/s`, `/health model_path`, `1,350/1,350` parity) |
+
+### Measured RX 7900 XTX Live Results (`Core v7 512E-QAD + M654 + 16K Draft-Head`)
+
+| Metric | Measured Live Result | Notes |
+|---|---|---|
+| GPU Parity Suite | **`1,350/1,350` PASS** | Verified across Waves 24–25 (`69375b6`, `cb6be44`) |
+| Expert Residency (VRAM) | **`100.0%` (`14,848/14,848`)** | Full 512-expert Core-v7 pool resident in VRAM |
+| `128K` Prefill | **`4,522.1 tok/s`** | Lossless `Q12` — **`PASS`** |
+| `256K` Prefill | **`4,248.0 tok/s`** | **`PASS`** (commit `cb6be44` subject logged `4.17K/s` NIAH `PASS`) |
+| `greedy_code` Decode | **`178.17 tok/s`** | Live RX 7900 XTX |
+| True `M=1` (no-MTP) Decode | **`149.59 tok/s`** | Live RX 7900 XTX |
+| Graphed `B=4+K=1` Batch | **`325.73 agg tok/s`** | **`4/4` bit-exact** |
+| `8M` Context (`128K` prefill) | **`2,171.8 tok/s`** | **`PASS`** |
+| First Live Ortho 2-LoRA Boot | **`3,989.7 tok/s` @ `64K`** | `Core v7 + b2_frame1 + c3b_frame2` |
+
+### W26-2 Handover Notes (LoRA Ortho Auto-Selection & `K1s_int8` Rank Cap)
+
+- **Ortho-clean directory auto-preference (`nefon/include/nemochonk_lora_int8.hpp`):** `resolve_adapter_weights_path()` now checks `adapter_model_ortho_clean.safetensors` before `adapter_model.safetensors` when a directory is passed (keeping `prefer_int8=true` priority for `adapter_model.int8.safetensors` first, and leaving explicit file paths unchanged).
+- **`K1s_int8` Slot-1 rank cap intentionally kept at `32` (`R=160`):** `nefon/include/nemochonk_lora_k1s_pack.hpp` was **not** bumped `32 -> 64` because `nefon/include/nemochonk_v7_rdna3_kernels.cuh` and `nefon/csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu` hardcode `kK1sTotalRank=160u`, `kK1sNumGroups=5u`, `kK1sPackedI32PerRow=40u` (including `s_lds` load `lane < 8u` in `k1s_int8_sudot4_kernel`), plus duplicate `R=160` constants in `nemochonk_lora_int8.hpp` and assertions in `test_lora_int8_cpu.cpp` / `test_block1d_lora_fused_cpu.cpp` / `test_v7_rdna3_*`. Use default `NEFON_LORA_INT8_DEVICE=0` (BF16 path) or mount `c3b_frame2` (`r=64`) in Slot 2 (`--lora-runtime`, cap `64`) until a coordinated `R=192` PR updates the packer, kernels, and tests together.

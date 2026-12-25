@@ -13,6 +13,9 @@
 #include "nemochonk_stream_index.hpp"
 #include "nemochonk_exact_union.hpp"
 #include "nemochonk_gdp_wy_shadow.cuh"
+#ifdef NEFON_HAS_GDP_WY_WMMA
+#include "nemochonk_gdp_wy_wmma.cuh"
+#endif
 #include "nemochonk_page_balsa64.cuh"
 #include "pure_lru.cuh"
 
@@ -15693,6 +15696,155 @@ void test_wave7_eden_kv_gpu_parity() {
     cudaFree(d_topk); cudaFree(d_cnt);
 }
 
+static void test_gdp_wy_wmma_c16_multichunk_parity() {
+#if defined(NEFON_HAS_GDP_WY_WMMA) && HF_GDP_WY_WMMA_HAS_HIP
+    std::printf("\n--- test_gdp_wy_wmma_c16_multichunk_parity ---\n");
+    using namespace hf::nemochonk;
+    namespace wy = hf::nemochonk::gdp_wy_wmma;
+    constexpr int H_QK = wy::kHeads;
+    constexpr int H_V  = wy::kHeads;
+    constexpr int DK   = wy::kDk;
+    constexpr int DV   = wy::kDv;
+    constexpr int R    = wy::kR;
+    constexpr int CK   = 4;
+    constexpr int C    = H_QK * DK + H_QK * R * DK + H_V * R * DV;
+    // M=2048 (multi-slice 4x512) -> M=256 (n_slices==1, n_tblocks==8 conv_state race trigger,
+    // exact 64K NIAH split 63988 = 31*2048 + 256 + 244) -> M=500 (M%16!=0, L=4 final chunk tail).
+    constexpr int kChunks[3] = {2048, 256, 500};
+    constexpr int kTotalM = 2048 + 256 + 500;
+    constexpr size_t kScratchBytes = 60ULL << 20;
+
+    std::vector<float> h_qkv_all(size_t(kTotalM) * C);
+    std::vector<float> h_dec_all(size_t(kTotalM) * H_V);
+    std::vector<float> h_braw_all(size_t(kTotalM) * H_V * R);
+    std::vector<float> h_z_all(size_t(kTotalM) * H_V * DV);
+    std::vector<float> h_cw(size_t(C) * CK);
+    std::vector<float> h_alog(H_V);
+    std::vector<float> h_dt(H_V);
+    std::vector<float> h_onw(size_t(H_V) * DV);
+
+    for (size_t i = 0; i < h_qkv_all.size(); ++i) h_qkv_all[i] = std::sin(0.031f * float(i)) * 0.7f;
+    for (size_t i = 0; i < h_dec_all.size(); ++i) h_dec_all[i] = -0.8f + 0.3f * float(i % 7);
+    for (size_t i = 0; i < h_braw_all.size(); ++i) h_braw_all[i] = std::sin(0.19f * float(i)) * 1.3f;
+    for (size_t i = 0; i < h_z_all.size(); ++i) h_z_all[i] = std::cos(0.043f * float(i)) * 1.1f;
+    for (size_t i = 0; i < h_cw.size(); ++i) h_cw[i] = std::cos(0.073f * float(i)) * 0.25f;
+    for (int h = 0; h < H_V; ++h) {
+        h_alog[h] = -4.0f + 0.16f * float(h);
+        h_dt[h] = -0.1f + 0.03f * float(h % 9);
+    }
+    for (size_t i = 0; i < h_onw.size(); ++i) h_onw[i] = 0.9f + 0.01f * float(i % 17);
+
+    float *d_qkv = nullptr, *d_dec = nullptr, *d_braw = nullptr, *d_z = nullptr;
+    float *d_cw = nullptr, *d_alog = nullptr, *d_dt = nullptr, *d_onw = nullptr;
+    float *d_conv_st = nullptr, *d_ssm_st = nullptr, *d_out = nullptr, *d_scratch = nullptr;
+    chk(cudaMalloc(&d_qkv, h_qkv_all.size() * sizeof(float)), "wy_c16 qkv");
+    chk(cudaMalloc(&d_dec, h_dec_all.size() * sizeof(float)), "wy_c16 dec");
+    chk(cudaMalloc(&d_braw, h_braw_all.size() * sizeof(float)), "wy_c16 braw");
+    chk(cudaMalloc(&d_z, h_z_all.size() * sizeof(float)), "wy_c16 z");
+    chk(cudaMalloc(&d_cw, h_cw.size() * sizeof(float)), "wy_c16 cw");
+    chk(cudaMalloc(&d_alog, h_alog.size() * sizeof(float)), "wy_c16 alog");
+    chk(cudaMalloc(&d_dt, h_dt.size() * sizeof(float)), "wy_c16 dt");
+    chk(cudaMalloc(&d_onw, h_onw.size() * sizeof(float)), "wy_c16 onw");
+    chk(cudaMalloc(&d_conv_st, size_t(C) * (CK - 1) * sizeof(float)), "wy_c16 conv_st");
+    chk(cudaMalloc(&d_ssm_st, size_t(H_V) * DV * DK * sizeof(float)), "wy_c16 ssm_st");
+    chk(cudaMalloc(&d_out, size_t(2048) * H_V * DV * sizeof(float)), "wy_c16 out");
+    chk(cudaMalloc(&d_scratch, kScratchBytes), "wy_c16 scratch");
+
+    chk(cudaMemcpy(d_qkv, h_qkv_all.data(), h_qkv_all.size() * sizeof(float), cudaMemcpyHostToDevice), "wy_c16 h2d qkv");
+    chk(cudaMemcpy(d_dec, h_dec_all.data(), h_dec_all.size() * sizeof(float), cudaMemcpyHostToDevice), "wy_c16 h2d dec");
+    chk(cudaMemcpy(d_braw, h_braw_all.data(), h_braw_all.size() * sizeof(float), cudaMemcpyHostToDevice), "wy_c16 h2d braw");
+    chk(cudaMemcpy(d_z, h_z_all.data(), h_z_all.size() * sizeof(float), cudaMemcpyHostToDevice), "wy_c16 h2d z");
+    chk(cudaMemcpy(d_cw, h_cw.data(), h_cw.size() * sizeof(float), cudaMemcpyHostToDevice), "wy_c16 h2d cw");
+    chk(cudaMemcpy(d_alog, h_alog.data(), h_alog.size() * sizeof(float), cudaMemcpyHostToDevice), "wy_c16 h2d alog");
+    chk(cudaMemcpy(d_dt, h_dt.data(), h_dt.size() * sizeof(float), cudaMemcpyHostToDevice), "wy_c16 h2d dt");
+    chk(cudaMemcpy(d_onw, h_onw.data(), h_onw.size() * sizeof(float), cudaMemcpyHostToDevice), "wy_c16 h2d onw");
+    chk(cudaMemset(d_conv_st, 0, size_t(C) * (CK - 1) * sizeof(float)), "wy_c16 zero conv_st");
+    chk(cudaMemset(d_ssm_st, 0, size_t(H_V) * DV * DK * sizeof(float)), "wy_c16 zero ssm_st");
+
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "wy_c16 stream");
+
+    std::vector<float> ref_conv_st(size_t(C) * (CK - 1), 0.0f);
+    std::vector<float> ref_ssm_st(size_t(H_V) * DV * DK, 0.0f);
+    int off = 0;
+    for (int M : kChunks) {
+        std::vector<float> ref_qkv(h_qkv_all.begin() + ptrdiff_t(size_t(off) * C),
+                                   h_qkv_all.begin() + ptrdiff_t(size_t(off + M) * C));
+        std::vector<float> ref_g(size_t(M) * H_V);
+        std::vector<float> ref_beta(size_t(M) * H_V * R);
+        std::vector<float> ref_out(size_t(M) * H_V * DV, 0.0f);
+        cpu_ref::gdp_conv1d_silu_cpu(ref_qkv.data(), h_cw.data(), ref_conv_st.data(), M, C, CK);
+        cpu_ref::gdp_compute_gates_cpu(h_dec_all.data() + size_t(off) * H_V,
+                                       h_braw_all.data() + size_t(off) * H_V * R,
+                                       h_alog.data(), h_dt.data(),
+                                       true, -5.0f, ref_g.data(), ref_beta.data(), M, H_V, R);
+        cpu_ref::gdp_recurrence_h3_cpu(ref_qkv.data(), ref_g.data(), ref_beta.data(),
+                                       ref_ssm_st.data(), ref_out.data(), M, H_QK, H_V, DK, DV, R);
+        cpu_ref::gdp_mamba2_gate_and_norm_cpu(ref_out.data(),
+                                              h_z_all.data() + size_t(off) * H_V * DV,
+                                              h_onw.data(), M, H_V, DV, wy::kNormEps);
+
+        wy::GdpWyWmmaFusedArgs fa{};
+        fa.qkv_raw               = d_qkv + size_t(off) * C;
+        fa.conv_w_f32            = d_cw;
+        fa.conv_state_f32        = d_conv_st;
+        fa.decay_raw             = d_dec + size_t(off) * H_V;
+        fa.beta_raw              = d_braw + size_t(off) * H_V * R;
+        fa.a_log                 = d_alog;
+        fa.dt_bias               = d_dt;
+        fa.has_decay_lower_bound = true;
+        fa.decay_lower_bound     = -5.0f;
+        fa.z_gate_f32            = d_z + size_t(off) * H_V * DV;
+        fa.o_norm_w              = d_onw;
+        fa.norm_eps              = wy::kNormEps;
+        fa.update_conv_state     = true;
+        fa.T_scratch             = d_scratch;
+        fa.scratch_bytes         = kScratchBytes;
+        fa.state_f32             = d_ssm_st;
+        fa.out_f32               = d_out;
+        fa.M                     = M;
+        fa.H_QK                  = H_QK;
+        fa.H_V                   = H_V;
+        fa.DK                    = DK;
+        fa.DV                    = DV;
+        const bool ok_launch = wy::launch_gdp_wy_fused_conv_gates_c16(fa, stream);
+        chk(cudaStreamSynchronize(stream), "wy_c16 sync");
+
+        std::vector<float> got_out(ref_out.size());
+        chk(cudaMemcpy(got_out.data(), d_out, got_out.size() * sizeof(float), cudaMemcpyDeviceToHost), "wy_c16 d2h out");
+        bool fin_ok = true;
+        for (float v : got_out) if (!std::isfinite(v)) fin_ok = false;
+        const float out_err = max_abs_diff(got_out, ref_out);
+        char msg[192];
+        std::snprintf(msg, sizeof(msg),
+                      "GDP-WY C16 fused multichunk M=%d (off=%d): launch=%d fin=%d out_err=%.3e",
+                      M, off, ok_launch ? 1 : 0, fin_ok ? 1 : 0, out_err);
+        check(ok_launch && fin_ok && out_err < 2e-2f, msg);
+        off += M;
+    }
+
+    std::vector<float> got_conv_st(ref_conv_st.size());
+    std::vector<float> got_ssm_st(ref_ssm_st.size());
+    chk(cudaMemcpy(got_conv_st.data(), d_conv_st, got_conv_st.size() * sizeof(float), cudaMemcpyDeviceToHost), "wy_c16 d2h cst");
+    chk(cudaMemcpy(got_ssm_st.data(), d_ssm_st, got_ssm_st.size() * sizeof(float), cudaMemcpyDeviceToHost), "wy_c16 d2h sst");
+    bool st_fin = true;
+    for (float v : got_conv_st) if (!std::isfinite(v)) st_fin = false;
+    for (float v : got_ssm_st) if (!std::isfinite(v)) st_fin = false;
+    const float conv_err = max_abs_diff(got_conv_st, ref_conv_st);
+    const float ssm_err  = max_abs_diff(got_ssm_st, ref_ssm_st);
+    char smsg[192];
+    std::snprintf(smsg, sizeof(smsg),
+                  "GDP-WY C16 fused multichunk final state (2048->256->500): fin=%d conv_err=%.3e ssm_err=%.3e",
+                  st_fin ? 1 : 0, conv_err, ssm_err);
+    check(st_fin && conv_err < 1e-5f && ssm_err < 5e-3f, smsg);
+
+    chk(cudaStreamDestroy(stream), "wy_c16 stream destroy");
+    (void)cudaFree(d_scratch); (void)cudaFree(d_out); (void)cudaFree(d_ssm_st); (void)cudaFree(d_conv_st);
+    (void)cudaFree(d_onw); (void)cudaFree(d_dt); (void)cudaFree(d_alog); (void)cudaFree(d_cw);
+    (void)cudaFree(d_z); (void)cudaFree(d_braw); (void)cudaFree(d_dec); (void)cudaFree(d_qkv);
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -15768,6 +15920,7 @@ int main(int argc, char** argv) {
     run_if("test_page_balsa64_gpu_parity", test_page_balsa64_gpu_parity);
     run_if("test_gdp_wy_shadow_gpu_parity", test_gdp_wy_shadow_gpu_parity);
     run_if("test_gdp_cder_gpu_parity", test_gdp_cder_gpu_parity);
+    run_if("test_gdp_wy_wmma_c16_multichunk_parity", test_gdp_wy_wmma_c16_multichunk_parity);
     run_if("test_wave6_dynamic_pos_topk_gpu_parity", test_wave6_dynamic_pos_topk_gpu_parity);
     run_if("test_wave7_eden_kv_gpu_parity", test_wave7_eden_kv_gpu_parity);
 
