@@ -141,7 +141,10 @@ void launch_mg_gqa_attention(
     const int32_t* d_page_table = nullptr,
     __half* out_f16 = nullptr,
     const uint32_t* d_tree_mask = nullptr,
-    const int32_t* d_tree_depth = nullptr);
+    const int32_t* d_tree_depth = nullptr,
+    int8_t* out_i8 = nullptr,
+    float* out_scale = nullptr,
+    float* out_sum = nullptr);
 
 // Symmetric per-head-token INT8 KV store (k_scale, v_scale: [cache_capacity, n_kv_heads])
 void launch_mg_kv_norm_rope_store_i8(
@@ -181,7 +184,10 @@ void launch_mg_gqa_attention_i8(
     const int32_t* d_page_table = nullptr,
     __half* out_f16 = nullptr,
     const uint32_t* d_tree_mask = nullptr,
-    const int32_t* d_tree_depth = nullptr);
+    const int32_t* d_tree_depth = nullptr,
+    int8_t* out_i8 = nullptr,
+    float* out_scale = nullptr,
+    float* out_sum = nullptr);
 
 // out[i] *= sigmoid(gate[i])
 void launch_mg_sigmoid_gate_mul(
@@ -349,7 +355,10 @@ void launch_mg_gqa_attention_kvarn(
     cudaStream_t stream, const float* gate = nullptr, float* d_partial = nullptr,
     __nv_bfloat16* out_bf16 = nullptr, __half* out_f16 = nullptr,
     const int32_t* d_past_len = nullptr,
-    const uint32_t* d_tree_mask = nullptr);
+    const uint32_t* d_tree_mask = nullptr,
+    int8_t* out_i8 = nullptr,
+    float* out_scale = nullptr,
+    float* out_sum = nullptr);
 
 void launch_mg_top2_rows_f32(
     const float* logits, int M, int V, int32_t* d_top2_ids,

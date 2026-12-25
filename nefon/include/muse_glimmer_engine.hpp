@@ -238,7 +238,8 @@ private:
                             cudaEvent_t ev4 = nullptr, cudaEvent_t ev5 = nullptr,
                             double* prof_qkv = nullptr, double* prof_attn = nullptr,
                             double* prof_wo = nullptr, double* prof_ffn_gu = nullptr,
-                            double* prof_ffn_dn = nullptr);
+                            double* prof_ffn_dn = nullptr,
+                            bool* pre_i8_ready = nullptr, bool* pre_bf16_ready = nullptr);
     int32_t forward_chunk(const int64_t* h_tokens, int M, bool compute_logits, float* h_logits_out,
                           float* d_taps_out = nullptr, const int* tap_layers = nullptr, int num_taps = 0,
                           int slot_id = 0, const int* batch_slots = nullptr,
