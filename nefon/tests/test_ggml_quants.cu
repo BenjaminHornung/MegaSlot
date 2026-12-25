@@ -1769,12 +1769,18 @@ int main() {
             HF_CUDA_CHECK(cudaMemcpy(hr.data(), dy_ref, hr.size() * sizeof(float), cudaMemcpyDeviceToHost));
             HF_CUDA_CHECK(cudaMemcpy(ht.data(), dy_t32, ht.size() * sizeof(float), cudaMemcpyDeviceToHost));
             ma = 0.0; mr = 1e-6;
+            double dot = 0.0, nr2 = 0.0, nt2 = 0.0;
             for (size_t i = 0; i < hr.size(); ++i) {
-                ma = std::max(ma, double(std::fabs(hr[i] - ht[i])));
-                mr = std::max(mr, double(std::fabs(hr[i])));
+                const double r = hr[i], v = ht[i];
+                ma = std::max(ma, std::fabs(r - v));
+                mr = std::max(mr, std::fabs(r));
+                dot += r * v; nr2 += r * r; nt2 += v * v;
             }
-            if (ma / mr > 2e-3 || std::isnan(ma)) {
-                std::fprintf(stderr, "FAIL always-on iq_t32_bf16 M=136 %s rel=%.4f\n", ggml_type_name(t), ma / mr);
+            const double cos_sim = dot / (std::sqrt(nr2 * nt2) + 1e-12);
+            // Fused IQ_T32 WMMA writes FP32 directly while rocBLAS ref rounds output via BF16 (~1 BF16 ULP = 3.9e-3).
+            if (ma / mr > 5e-3 || cos_sim < 0.99999 || std::isnan(ma)) {
+                std::fprintf(stderr, "FAIL always-on iq_t32_bf16 M=136 %s rel=%.4f cos=%.6f\n",
+                             ggml_type_name(t), ma / mr, cos_sim);
                 return 1;
             }
             (void)cudaFree(dw); (void)cudaFree(dwt32); (void)cudaFree(dw2); (void)cudaFree(dw2t32);
