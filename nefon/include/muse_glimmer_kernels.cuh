@@ -144,7 +144,15 @@ void launch_mg_gqa_attention(
     const int32_t* d_tree_depth = nullptr,
     int8_t* out_i8 = nullptr,
     float* out_scale = nullptr,
-    float* out_sum = nullptr);
+    float* out_sum = nullptr,
+    const float* d_kv_logit_bias = nullptr);
+
+// Fill physical KV logit bias slots [start_pos, start_pos + count) with `value`.
+// When `d_page_table != nullptr`, writes physical index `(d_page_table[p >> 7] << 7) + (p & 127)`.
+void launch_mg_fill_paged_f32(
+    float* d_buf, const int32_t* d_page_table,
+    int start_pos, int count, float value, int capacity,
+    cudaStream_t stream);
 
 // Symmetric per-head-token INT8 KV store (k_scale, v_scale: [cache_capacity, n_kv_heads])
 void launch_mg_kv_norm_rope_store_i8(
@@ -358,7 +366,8 @@ void launch_mg_gqa_attention_kvarn(
     const uint32_t* d_tree_mask = nullptr,
     int8_t* out_i8 = nullptr,
     float* out_scale = nullptr,
-    float* out_sum = nullptr);
+    float* out_sum = nullptr,
+    const float* d_kv_logit_bias = nullptr);
 
 void launch_mg_top2_rows_f32(
     const float* logits, int M, int V, int32_t* d_top2_ids,

@@ -1,4 +1,5 @@
 #include "inkling2_engine.hpp"
+#include "bounded_log_mass_bias.hpp"
 #include "inkling2_kernels.cuh"
 #include "inkling2_moe.cuh"
 #include "kernel_contract.cuh"
@@ -400,6 +401,12 @@ void Inkling2Engine::reset_slot(int slot) {
         HF_CUDA_CHECK(cudaMemsetAsync(st.mlp_conv_state + (size_t)slot * h_conv_elems, 0, h_conv_elems * sizeof(float), stream_));
     }
     slot_pos_[slot] = 0;
+    if (d_kv_logit_bias_ && max_batch_slots_ > 1) {
+        const size_t bias_off = (size_t)slot * (size_t)slot_kv_cap_;
+        if (bias_off + (size_t)slot_kv_cap_ <= (size_t)opts_.max_seq_len) {
+            HF_CUDA_CHECK(cudaMemsetAsync(d_kv_logit_bias_ + bias_off, 0, (size_t)slot_kv_cap_ * sizeof(float), stream_));
+        }
+    }
 }
 
 void Inkling2Engine::save_prefix_snapshot(int slot) {
@@ -1222,20 +1229,23 @@ void Inkling2Engine::run_layer(
 
     mark(4); // after rel_logits + sinks
     // 5. Causal Attention (SWA or Full) + Gated Output Projection + Post-Attention ShortConv
+    const float* slot_bias_ptr = (lw.is_global && !batch_decode && d_kv_logit_bias_)
+        ? (d_kv_logit_bias_ + ((max_batch_slots_ > 1) ? ((size_t)active_prefill_slot_ * (size_t)slot_kv_cap_) : 0ULL))
+        : nullptr;
     if (st.use_kvarn_kv) {
         launch_inkling2_attention_kvarn(
             d_q_, st.k_kvarn_sink, st.v_kvarn_sink, st.k_kvarn_tail, st.v_kvarn_tail, st.kvarn_tiles,
             d_rel_log_, d_sinks_, d_attn_out_,
             num_tokens, start_pos, H_q, H_kv, cfg.rel_extent, st.cache_slots,
             opts_.kvarn_mode, stream_, d_pos, d_attn_split_,
-            lw.is_global ? d_kv_logit_bias_ : nullptr, attn_max_splits_,
+            slot_bias_ptr, attn_max_splits_,
             (lw.is_global && sparse_global_kv_) ? d_sparse_blocks_ : nullptr);
     } else if (st.use_int8_kv) {
         launch_inkling2_attention_int8kv(
             d_q_, st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale, d_rel_log_, d_sinks_, d_attn_out_,
             num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
             lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos, d_attn_split_,
-            (lw.is_global && !batch_decode) ? d_kv_logit_bias_ : nullptr,
+            slot_bias_ptr,
             lw.is_global ? st.k_blk_min : nullptr,
             lw.is_global ? st.k_blk_max : nullptr,
             lw.is_global ? d_sparse_blocks_ : nullptr, attn_max_splits_, bb_spec,
@@ -1245,7 +1255,7 @@ void Inkling2Engine::run_layer(
             d_q_, st.k_cache, st.v_cache, d_rel_log_, d_sinks_, d_attn_out_,
             num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
             lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos, d_attn_split_,
-            (lw.is_global && !batch_decode) ? d_kv_logit_bias_ : nullptr, attn_max_splits_, bb_spec,
+            slot_bias_ptr, attn_max_splits_, bb_spec,
             bslots, bpos, slot_kv_cap_);
     }
     mark(5); // after attention
@@ -2051,8 +2061,9 @@ void Inkling2Engine::forward_photon_middle(const int32_t* h_tokens, int num_toke
                 cudaMemcpyDeviceToDevice, stream_));
         }
 
-        // Mark these M_c global KV slots with log(4) bias
-        launch_fill_f32(d_kv_logit_bias_ + start_pos, kLogC, M_c, stream_);
+        // Mark these M_c global KV slots with bounded log-mass bias: min(alpha * ln(4), max_bias)
+        const float bounded_log_c = hf::inkling2_log_mass_bias(4.0f);
+        launch_fill_f32(d_kv_logit_bias_ + start_pos, bounded_log_c, M_c, stream_);
 
         // 3. Coarse deep layers (Loop Passes 0..2 + Epilogue, 42 layers on M_c tokens)
         for (int i = 0; i < n_loop; ++i, ++logical_idx) {

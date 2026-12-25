@@ -440,6 +440,9 @@ private:
     int photon_tail_tokens_ = 512;
     std::vector<int> slot_photon_l02_pos_;
     std::vector<std::vector<std::pair<int, int>>> slot_pinned_exact_ranges_;
+    float* d_global_kv_logit_bias_ = nullptr; // [global_bias_cap_] bounded log-mass bias for compressed/merged global KV
+    size_t global_bias_cap_ = 0;
+    std::vector<uint8_t> slot_has_photon_bias_;
 };
 
 } // namespace muse_glimmer
