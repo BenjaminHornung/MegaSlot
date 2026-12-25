@@ -23958,6 +23958,578 @@ uint64_t nemochonk_psr_rerank_cpu(
 }
 
 // ============================================================================
+// W36-3: F2 multi-output decode GEMV (M=1..8) + F3 DSA query-prologue fusion
+// ============================================================================
+namespace {
+
+constexpr int kW363Fp8MultiMax = 8;
+constexpr int kW363Fp8Rows = 4;
+
+struct W363Fp8Proj {
+    const uint8_t* W;       // MXFP8 payload or raw BF16 bits, row-major [N, K]
+    const uint8_t* ue8m0;   // MXFP8 scales [N, K / 32]; nullptr for BF16
+    const float* x;         // [M, K]
+    float* y;               // [M, N]
+    int N;
+    int K;
+    int block0;
+    uint32_t flags;
+};
+
+enum : uint32_t {
+    kW363FlagIsFp8 = 1u,
+    kW363FlagSplitK = 2u,
+    kW363FlagRelu2 = 4u,
+};
+
+struct W363Fp8Args {
+    W363Fp8Proj p[kW363Fp8MultiMax];
+    int count;
+    float clamp_scale;
+};
+
+template <bool NT>
+__device__ __forceinline__ uint4 w363_ld_global_u4(const void* ptr) {
+    const auto p = as_global_ptr(static_cast<const uint64_t*>(ptr));
+    const uint64_t lo = ld_weight<NT>(p);
+    const uint64_t hi = ld_weight<NT>(p + 1);
+    return make_uint4(static_cast<uint32_t>(lo), static_cast<uint32_t>(lo >> 32),
+                      static_cast<uint32_t>(hi), static_cast<uint32_t>(hi >> 32));
+}
+
+__device__ __forceinline__ float4 w363_ld_global_f4(const float* ptr) {
+    const uint4 u = w363_ld_global_u4<false>(ptr);
+    return make_float4(__uint_as_float(u.x), __uint_as_float(u.y),
+                       __uint_as_float(u.z), __uint_as_float(u.w));
+}
+
+__device__ __forceinline__ float4 w363_ld_shared_f4(const float* ptr) {
+    return make_float4(ptr[0], ptr[1], ptr[2], ptr[3]);
+}
+
+__device__ __forceinline__ float w363_mxfp8_top_byte_to_f32(uint32_t top) {
+    const uint32_t bits = static_cast<uint32_t>(static_cast<int32_t>(top) >> 4) & 0x87F00000u;
+    return __uint_as_float(bits) * 0x1p120f;
+}
+
+__device__ __forceinline__ uint32_t w363_mxfp8_word4_nan_bits(uint32_t p) {
+    return ((p & 0x7F7F7F7Fu) + 0x01010101u) & 0x80808080u;
+}
+
+__device__ __forceinline__ float w363_mxfp8_word4_dot(uint32_t p, const float4& xv) {
+    float s = fmaf(w363_mxfp8_top_byte_to_f32(p << 24), xv.x, 0.0f);
+    s = fmaf(w363_mxfp8_top_byte_to_f32(p << 16), xv.y, s);
+    s = fmaf(w363_mxfp8_top_byte_to_f32(p << 8), xv.z, s);
+    s = fmaf(w363_mxfp8_top_byte_to_f32(p), xv.w, s);
+    return s;
+}
+
+__device__ __forceinline__ float w363_bf16_word2_dot(uint32_t packed, float x0, float x1) {
+    const float w0 = __uint_as_float(packed << 16);
+    const float w1 = __uint_as_float(packed & 0xFFFF0000u);
+    return fmaf(w0, x0, w1 * x1);
+}
+
+// F2: 4 rows of one projection x M tokens. One warp loads each weight row once per K group and
+// reuses it across all M tokens; per-token accumulation order matches the M=1 fused GEMV.
+template <bool NT, bool IS_FP8, int M_STATIC>
+__device__ __forceinline__ void w363_fp8_decode_dot_rows(
+    const W363Fp8Proj& d, int row0, int parts, float (&out)[M_STATIC][kW363Fp8Rows])
+{
+    constexpr int R = kW363Fp8Rows;
+    constexpr int LOG_E = IS_FP8 ? 4 : 3;
+    const int lane = threadIdx.x & 31;
+    const int n_grp = d.K >> LOG_E;
+    const size_t row_bytes = IS_FP8 ? size_t(d.K) : size_t(d.K) * 2;
+    const uint8_t* w_row[R];
+    const uint8_t* s_row[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = min(row0 + r, d.N - 1);
+        w_row[r] = d.W + size_t(row) * row_bytes;
+        if constexpr (IS_FP8) s_row[r] = d.ue8m0 + size_t(row) * size_t(d.K >> 5);
+    }
+
+    for (int q = 0; q < parts; ++q) {
+        float acc[M_STATIC][R];
+#pragma unroll
+        for (int m = 0; m < M_STATIC; ++m) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[m][r] = 0.0f;
+        }
+#pragma unroll 1
+        for (int g = lane + 32 * q; g < n_grp; g += 32 * parts) {
+            uint4 wv[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) wv[r] = w363_ld_global_u4<NT>(w_row[r] + (size_t(g) << 4));
+            if constexpr (IS_FP8) {
+                uint8_t sv[R];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    sv[r] = ld_weight<NT>(as_global_ptr(s_row[r] + (g >> 1)));
+                }
+#pragma unroll
+                for (int m = 0; m < M_STATIC; ++m) {
+                    const float* xg = d.x + size_t(m) * size_t(d.K) + (size_t(g) << 4);
+                    const float4 x0 = w363_ld_global_f4(xg);
+                    const float4 x1 = w363_ld_global_f4(xg + 4);
+                    const float4 x2 = w363_ld_global_f4(xg + 8);
+                    const float4 x3 = w363_ld_global_f4(xg + 12);
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint4 w = wv[r];
+                        float s = w363_mxfp8_word4_dot(w.x, x0);
+                        s += w363_mxfp8_word4_dot(w.y, x1);
+                        s += w363_mxfp8_word4_dot(w.z, x2);
+                        s += w363_mxfp8_word4_dot(w.w, x3);
+                        const uint32_t nan_bits = w363_mxfp8_word4_nan_bits(w.x) |
+                                                  w363_mxfp8_word4_nan_bits(w.y) |
+                                                  w363_mxfp8_word4_nan_bits(w.z) |
+                                                  w363_mxfp8_word4_nan_bits(w.w);
+                        s = (nan_bits != 0u) ? __uint_as_float(0x7FC00000u) : s;
+                        acc[m][r] = fmaf(s, nemochonk_ue8m0_to_f32(sv[r]), acc[m][r]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int m = 0; m < M_STATIC; ++m) {
+                    const float* xg = d.x + size_t(m) * size_t(d.K) + (size_t(g) << 3);
+                    const float4 x0 = w363_ld_global_f4(xg);
+                    const float4 x1 = w363_ld_global_f4(xg + 4);
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint4 w = wv[r];
+                        float s = w363_bf16_word2_dot(w.x, x0.x, x0.y);
+                        s += w363_bf16_word2_dot(w.y, x0.z, x0.w);
+                        s += w363_bf16_word2_dot(w.z, x1.x, x1.y);
+                        s += w363_bf16_word2_dot(w.w, x1.z, x1.w);
+                        acc[m][r] += s;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < M_STATIC; ++m) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float part = warp_allreduce_sum(acc[m][r]);
+                out[m][r] = (q == 0) ? part : out[m][r] + part;
+            }
+        }
+    }
+}
+
+template <bool NT, int M_STATIC>
+__global__ __launch_bounds__(32)
+void w363_fp8_linear_multi_decode_kernel(
+    const W363Fp8Args args,
+    const int32_t* __restrict__ d_early_stop)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    const int blk = blockIdx.x;
+    int i = 0;
+    while (i + 1 < args.count && blk >= args.p[i + 1].block0) ++i;
+    const W363Fp8Proj d = args.p[i];
+    const int row0 = (blk - d.block0) * kW363Fp8Rows;
+    if (row0 >= d.N) return;
+
+    float out[M_STATIC][kW363Fp8Rows];
+    const int parts = (d.flags & kW363FlagSplitK) != 0u ? 4 : 1;
+    if ((d.flags & kW363FlagIsFp8) != 0u) {
+        w363_fp8_decode_dot_rows<NT, true, M_STATIC>(d, row0, parts, out);
+    } else {
+        w363_fp8_decode_dot_rows<NT, false, M_STATIC>(d, row0, parts, out);
+    }
+
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int r = 0; r < kW363Fp8Rows; ++r) {
+            const int row = row0 + r;
+            if (row < d.N) {
+#pragma unroll
+                for (int m = 0; m < M_STATIC; ++m) {
+                    float v = out[m][r];
+                    if ((d.flags & kW363FlagRelu2) != 0u) v = nemochonk_clamped_relu2(v, args.clamp_scale);
+                    d.y[size_t(m) * size_t(d.N) + size_t(row)] = v;
+                }
+            }
+        }
+    }
+}
+
+bool try_launch_fp8_linear_multi_decode(
+    const MatrixWeight* const* weights,
+    const float* const* x_f32,
+    float* const* y_f32,
+    int M,
+    int count,
+    cudaStream_t stream,
+    int nt_override,
+    const int32_t* d_early_stop)
+{
+    if (M < 1 || M > kW363Fp8MultiMax) return false;
+    if (M == 1) {
+        return launch_fp8_linear_multi_m1(weights, x_f32, y_f32, count, stream, nt_override, d_early_stop);
+    }
+    if (weights == nullptr || x_f32 == nullptr || y_f32 == nullptr ||
+        count < 1 || count > kW363Fp8MultiMax) {
+        return false;
+    }
+    W363Fp8Args args{};
+    args.count = count;
+    args.clamp_scale = 0.0f;
+    int blocks = 0;
+    for (int i = 0; i < count; ++i) {
+        const MatrixWeight* w = weights[i];
+        if (w == nullptr || w->ptr == nullptr || x_f32[i] == nullptr || y_f32[i] == nullptr) return false;
+        if (w->is_exl3 || w->is_q4 || w->rows <= 0 || w->cols <= 0) return false;
+        if (w->is_fp8 ? (w->ue8m0_scales == nullptr || (w->cols & 31) != 0) : ((w->cols & 7) != 0)) return false;
+        if (((reinterpret_cast<uintptr_t>(w->ptr) | reinterpret_cast<uintptr_t>(x_f32[i])) & 15u) != 0u) return false;
+        const bool split = w->cols >= 1024 && w->rows <= (w->is_fp8 ? 256 : 512);
+        args.p[i] = W363Fp8Proj{
+            static_cast<const uint8_t*>(w->ptr), w->is_fp8 ? w->ue8m0_scales : nullptr,
+            x_f32[i], y_f32[i], w->rows, w->cols, blocks,
+            (w->is_fp8 ? kW363FlagIsFp8 : 0u) | (split ? kW363FlagSplitK : 0u)};
+        blocks += (w->rows + kW363Fp8Rows - 1) / kW363Fp8Rows;
+    }
+    auto overlaps = [M](const float* a, int nrows, const float* b, int ncols_or_rows) noexcept {
+        const size_t na = size_t(M) * size_t(nrows);
+        const size_t nb = size_t(M) * size_t(ncols_or_rows);
+        const uintptr_t a0 = reinterpret_cast<uintptr_t>(a), b0 = reinterpret_cast<uintptr_t>(b);
+        return a0 < b0 + nb * sizeof(float) && b0 < a0 + na * sizeof(float);
+    };
+    for (int i = 0; i < count; ++i) {
+        for (int j = 0; j < count; ++j) {
+            if (overlaps(y_f32[i], weights[i]->rows, x_f32[j], weights[j]->cols)) return false;
+            if (j > i && overlaps(y_f32[i], weights[i]->rows, y_f32[j], weights[j]->rows)) return false;
+        }
+    }
+
+    auto dispatch = [&]<bool NT>() {
+        switch (M) {
+            case 2: w363_fp8_linear_multi_decode_kernel<NT, 2><<<blocks, 32, 0, stream>>>(args, d_early_stop); break;
+            case 3: w363_fp8_linear_multi_decode_kernel<NT, 3><<<blocks, 32, 0, stream>>>(args, d_early_stop); break;
+            case 4: w363_fp8_linear_multi_decode_kernel<NT, 4><<<blocks, 32, 0, stream>>>(args, d_early_stop); break;
+            case 5: w363_fp8_linear_multi_decode_kernel<NT, 5><<<blocks, 32, 0, stream>>>(args, d_early_stop); break;
+            case 6: w363_fp8_linear_multi_decode_kernel<NT, 6><<<blocks, 32, 0, stream>>>(args, d_early_stop); break;
+            case 7: w363_fp8_linear_multi_decode_kernel<NT, 7><<<blocks, 32, 0, stream>>>(args, d_early_stop); break;
+            default: w363_fp8_linear_multi_decode_kernel<NT, 8><<<blocks, 32, 0, stream>>>(args, d_early_stop); break;
+        }
+    };
+    if (nefon_nontemporal_weight_loads(M, nt_override)) dispatch.template operator()<true>();
+    else dispatch.template operator()<false>();
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    return true;
+}
+
+// F3: 4 output rows of idx_wq_b using normalized x cached in shared memory. 8 warps per block,
+// each warp computes one 4-row group per call; per-token output is mathematically equivalent to
+// the standalone FP8/BF16 GEMV kernels (FP32 accumulation, independent per-row dot product).
+template <bool NT, bool IS_FP8>
+__device__ __forceinline__ void w363_dsa_dot4_rows(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ S,
+    const float* __restrict__ sx,
+    int row0, int N, int K, float (&out)[4])
+{
+    constexpr int R = 4;
+    constexpr int LOG_E = IS_FP8 ? 4 : 3;
+    const int lane = threadIdx.x & 31;
+    const int n_grp = K >> LOG_E;
+    const size_t row_bytes = IS_FP8 ? size_t(K) : size_t(K) * 2;
+    const uint8_t* w_row[R];
+    const uint8_t* s_row[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = min(row0 + r, N - 1);
+        w_row[r] = W + size_t(row) * row_bytes;
+        if constexpr (IS_FP8) s_row[r] = S + size_t(row) * size_t(K >> 5);
+    }
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+
+    if constexpr (IS_FP8) {
+#pragma unroll 1
+        for (int g = lane; g < n_grp; g += 32) {
+            const float* xg = sx + (size_t(g) << 4);
+            const float4 x0 = w363_ld_shared_f4(xg);
+            const float4 x1 = w363_ld_shared_f4(xg + 4);
+            const float4 x2 = w363_ld_shared_f4(xg + 8);
+            const float4 x3 = w363_ld_shared_f4(xg + 12);
+            uint4 wv[R];
+            uint8_t sv[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                wv[r] = w363_ld_global_u4<NT>(w_row[r] + (size_t(g) << 4));
+                sv[r] = ld_weight<NT>(as_global_ptr(s_row[r] + (g >> 1)));
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint4 w = wv[r];
+                float s = w363_mxfp8_word4_dot(w.x, x0);
+                s += w363_mxfp8_word4_dot(w.y, x1);
+                s += w363_mxfp8_word4_dot(w.z, x2);
+                s += w363_mxfp8_word4_dot(w.w, x3);
+                const uint32_t nan_bits = w363_mxfp8_word4_nan_bits(w.x) |
+                                          w363_mxfp8_word4_nan_bits(w.y) |
+                                          w363_mxfp8_word4_nan_bits(w.z) |
+                                          w363_mxfp8_word4_nan_bits(w.w);
+                s = (nan_bits != 0u) ? __uint_as_float(0x7FC00000u) : s;
+                acc[r] = fmaf(s, nemochonk_ue8m0_to_f32(sv[r]), acc[r]);
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (int g = lane; g < n_grp; g += 32) {
+            const float* xg = sx + (size_t(g) << 3);
+            const float4 x0 = w363_ld_shared_f4(xg);
+            const float4 x1 = w363_ld_shared_f4(xg + 4);
+            uint4 wv[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                wv[r] = w363_ld_global_u4<NT>(w_row[r] + (size_t(g) << 4));
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint4 w = wv[r];
+                float s = w363_bf16_word2_dot(w.x, x0.x, x0.y);
+                s += w363_bf16_word2_dot(w.y, x0.z, x0.w);
+                s += w363_bf16_word2_dot(w.z, x1.x, x1.y);
+                s += w363_bf16_word2_dot(w.w, x1.z, x1.w);
+                acc[r] += s;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) out[r] = warp_allreduce_sum(acc[r]);
+}
+
+template <bool NT, bool IS_FP8, bool DO_WHT>
+__global__ __launch_bounds__(256)
+void w363_dsa_idx_q_prologue_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ ln_w,
+    const float* __restrict__ ln_b,
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ S,
+    const float* __restrict__ iw,
+    float* __restrict__ iq_out,
+    float* __restrict__ iw_scaled,
+    int M, int H, int idx_h, int idx_d, float norm_eps, float iw_scale,
+    const int32_t* __restrict__ d_early_stop)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    extern __shared__ float s_dyn[];
+    float* s_x = s_dyn;
+    const int m = static_cast<int>(blockIdx.y);
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int N = idx_h * idx_d;
+
+    // ---- LayerNorm prologue (same arithmetic/thread mapping as layernorm_f32_kernel) ----
+    // Cache raw x in s_x (instead of a dynamically indexed local array) so this kernel has
+    // zero private-segment stack/spills while preserving identical FP32 values and sum order.
+    const float* src = x + static_cast<size_t>(m) * static_cast<size_t>(H);
+    float sum = 0.0f;
+    for (int d = tid; d < H; d += 256) {
+        const float v = src[d];
+        s_x[d] = v;
+        sum += v;
+    }
+    sum = warp_reduce_sum(sum);
+    __shared__ float s_red[8];
+    if (lane == 0) s_red[warp] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += s_red[i];
+        s_red[0] = tot / static_cast<float>(H);
+    }
+    __syncthreads();
+    const float mean = s_red[0];
+    float var_sum = 0.0f;
+    for (int d = tid; d < H; d += 256) {
+        const float diff = s_x[d] - mean;
+        var_sum = fmaf(diff, diff, var_sum);
+    }
+    var_sum = warp_reduce_sum(var_sum);
+    if (lane == 0) s_red[warp] = var_sum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += s_red[i];
+        s_red[0] = rsqrtf(tot / static_cast<float>(H) + norm_eps);
+    }
+    __syncthreads();
+    const float inv_std = s_red[0];
+    for (int d = tid; d < H; d += 256) {
+        const float norm = (s_x[d] - mean) * inv_std;
+        s_x[d] = norm * (ln_w ? ld_weight<true>(ln_w + d) : 1.0f) +
+                 (ln_b ? ld_weight<true>(ln_b + d) : 0.0f);
+    }
+    __syncthreads();
+
+    // ---- idx_wq_b GEMV + idx_q_prepare epilogue ----
+    if constexpr (DO_WHT) {
+        // One block owns one full 128-dim head so WHT-128 runs in-block without extra VRAM.
+        const int h = static_cast<int>(blockIdx.x);
+        float* s_q = s_dyn + H;
+        const int warp_row0 = warp * 16;
+#pragma unroll
+        for (int grp = 0; grp < 4; ++grp) {
+            const int local0 = warp_row0 + grp * 4;
+            float sums[4];
+            w363_dsa_dot4_rows<NT, IS_FP8>(W, S, s_x, h * 128 + local0, N, H, sums);
+            if (lane == 0) {
+                s_q[local0 + 0] = sums[0];
+                s_q[local0 + 1] = sums[1];
+                s_q[local0 + 2] = sums[2];
+                s_q[local0 + 3] = sums[3];
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int local = lane * 4;
+            float v0 = s_q[local + 0];
+            float v1 = s_q[local + 1];
+            float v2 = s_q[local + 2];
+            float v3 = s_q[local + 3];
+            wht128_warp_inplace(v0, v1, v2, v3, lane);
+            float* dst = iq_out + (static_cast<size_t>(m) * static_cast<size_t>(idx_h) + static_cast<size_t>(h)) * 128ULL +
+                         static_cast<size_t>(local);
+            dst[0] = v0;
+            dst[1] = v1;
+            dst[2] = v2;
+            dst[3] = v3;
+        }
+        if (tid == 0) {
+            const size_t wi = static_cast<size_t>(m) * static_cast<size_t>(idx_h) + static_cast<size_t>(h);
+            iw_scaled[wi] = iw[wi] * iw_scale;
+        }
+    } else {
+        // High-parallel layout for FP8/generic prepare: 8 warps x 4 rows = 32 rows/block.
+        const int row0 = static_cast<int>(blockIdx.x) * 32 + warp * 4;
+        if (row0 < N) {
+            float sums[4];
+            w363_dsa_dot4_rows<NT, IS_FP8>(W, S, s_x, row0, N, H, sums);
+            if (lane == 0) {
+                float* dst = iq_out + static_cast<size_t>(m) * static_cast<size_t>(N);
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    if (row0 + r < N) dst[row0 + r] = sums[r];
+                }
+            }
+        }
+        if (blockIdx.x == 0) {
+            for (int h = tid; h < idx_h; h += 256) {
+                const size_t wi = static_cast<size_t>(m) * static_cast<size_t>(idx_h) + static_cast<size_t>(h);
+                iw_scaled[wi] = iw[wi] * iw_scale;
+            }
+        }
+    }
+}
+
+} // namespace
+
+bool launch_fp8_linear_multi_decode(
+    const MatrixWeight* const* weights,
+    const float* const* x_f32,
+    float* const* y_f32,
+    int M,
+    int count,
+    cudaStream_t stream,
+    int nt_override,
+    const int32_t* d_early_stop)
+{
+    return try_launch_fp8_linear_multi_decode(weights, x_f32, y_f32, M, count, stream, nt_override, d_early_stop);
+}
+
+bool launch_fp8_linear_multi_decode(
+    const MatrixWeight* const* weights,
+    const float* x_f32,
+    float* const* y_f32,
+    int M,
+    int count,
+    cudaStream_t stream,
+    int nt_override,
+    const int32_t* d_early_stop)
+{
+    if (M == 1) {
+        return launch_fp8_linear_multi_m1(weights, x_f32, y_f32, count, stream, nt_override, d_early_stop);
+    }
+    const float* xs[kW363Fp8MultiMax];
+    std::fill(std::begin(xs), std::end(xs), x_f32);
+    return try_launch_fp8_linear_multi_decode(weights, xs, y_f32, M, count, stream, nt_override, d_early_stop);
+}
+
+bool launch_dsa_idx_q_prologue_fused(
+    const float* x,
+    const float* q_in_norm_w,
+    const float* q_in_norm_b,
+    const MatrixWeight& w_idx_wq_b,
+    const float* idx_w,
+    float* q_out,
+    float* idx_w_scaled_out,
+    int M, int idx_h, int idx_d, float norm_eps,
+    bool idx_int4,
+    cudaStream_t stream,
+    int nt_override,
+    const int32_t* d_early_stop)
+{
+    if (M <= 0 || M > 65535 || idx_h <= 0 || idx_d <= 0 ||
+        x == nullptr || idx_w == nullptr || q_out == nullptr || idx_w_scaled_out == nullptr) {
+        return false;
+    }
+    const long long n64 = static_cast<long long>(idx_h) * static_cast<long long>(idx_d);
+    if (n64 <= 0 || n64 > 0x7fffffffLL) return false;
+    const int N = static_cast<int>(n64);
+    const MatrixWeight& w = w_idx_wq_b;
+    if (w.ptr == nullptr || w.is_exl3 || w.is_q4 || w.rows != N || w.cols <= 0) return false;
+    const int H = w.cols;
+    if (w.is_fp8 ? (w.ue8m0_scales == nullptr || (H & 31) != 0) : ((H & 7) != 0)) return false;
+    if (((reinterpret_cast<uintptr_t>(w.ptr) | reinterpret_cast<uintptr_t>(x)) & 15u) != 0u) return false;
+    const bool do_wht = idx_int4 && idx_d == 128;
+    const size_t shmem = static_cast<size_t>(H) * sizeof(float) +
+                         (do_wht ? 128ULL * sizeof(float) : 0ULL);
+    if (shmem > 48u * 1024u) return false;
+    const float iw_scale = 1.0f / std::sqrt(static_cast<float>(idx_h * idx_d));
+    if (do_wht) invalidate_dsa_prenorm_q_slot(stream);
+    const bool use_nt = nefon_nontemporal_weight_loads(M, nt_override);
+    const uint8_t* W = static_cast<const uint8_t*>(w.ptr);
+    const uint8_t* S = w.is_fp8 ? w.ue8m0_scales : nullptr;
+    const dim3 grid = do_wht
+        ? dim3(static_cast<unsigned int>(idx_h), static_cast<unsigned int>(M))
+        : dim3(static_cast<unsigned int>((N + 31) / 32), static_cast<unsigned int>(M));
+    auto dispatch = [&]<bool NT, bool IS_FP8, bool DO_WHT>() {
+        w363_dsa_idx_q_prologue_kernel<NT, IS_FP8, DO_WHT><<<grid, 256, shmem, stream>>>(
+            x, q_in_norm_w, q_in_norm_b, W, S, idx_w, q_out, idx_w_scaled_out,
+            M, H, idx_h, idx_d, norm_eps, iw_scale, d_early_stop);
+    };
+    if (w.is_fp8) {
+        if (do_wht) {
+            if (use_nt) dispatch.template operator()<true, true, true>();
+            else        dispatch.template operator()<false, true, true>();
+        } else {
+            if (use_nt) dispatch.template operator()<true, true, false>();
+            else        dispatch.template operator()<false, true, false>();
+        }
+    } else {
+        if (do_wht) {
+            if (use_nt) dispatch.template operator()<true, false, true>();
+            else        dispatch.template operator()<false, false, true>();
+        } else {
+            if (use_nt) dispatch.template operator()<true, false, false>();
+            else        dispatch.template operator()<false, false, false>();
+        }
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    return true;
+}
+
+// ============================================================================
 // 6. Deterministic CPU FP32 Reference Implementations
 // ============================================================================
 namespace cpu_ref {

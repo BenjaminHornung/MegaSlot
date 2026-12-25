@@ -7715,7 +7715,9 @@ void nemochonk_exl3_moe_w2_splitk_grouped_kernel(
     int K_out = 1,
     bool add_to_y = false,
     bool use_a1_lds = false,
-    bool x_prefetch = false)
+    bool x_prefetch = false,
+    const int32_t* __restrict__ other_num_uniq = nullptr,
+    int other_arr_mult = 0)
 {
     extern __shared__ uint4 s_w2_smem_u4[];
 
@@ -7723,8 +7725,9 @@ void nemochonk_exl3_moe_w2_splitk_grouped_kernel(
     const int num_u = *plan.num_uniq;
     if (num_u <= 0) {
         if constexpr (FUSED_REDUCE) {
+            const int n_other = other_num_uniq ? *other_num_uniq : 0;
             // Preserve !add_to_y zero-output contract when every slot is sentinel -1 (e.g. CG-ASS all-dead step).
-            if (!add_to_y && u_raw == 0 && blockIdx.y == 0 && (blockIdx.x & 1) == 0) {
+            if (!add_to_y && n_other <= 0 && u_raw == 0 && blockIdx.y == 0 && (blockIdx.x & 1) == 0) {
                 const int col = ((blockIdx.x >> 1) << 7) + threadIdx.x;
                 if (col < L) {
                     for (int m = 0; m < M_out; ++m) {
@@ -7873,10 +7876,12 @@ void nemochonk_exl3_moe_w2_splitk_grouped_kernel(
     }
 
     if constexpr (FUSED_REDUCE) {
+        const int n_other = other_num_uniq ? *other_num_uniq : 0;
+        const int total_arr = (num_u * 2 + n_other * other_arr_mult) * k_grid;
         auto* s_acc = reinterpret_cast<float (*)[128]>(s_w2_smem_u4);
         nc_exl3_w2_fused_epilogue_sacc(
             s_acc, partials, topk_ids_out, topk_w_out, experts, y_out_f32,
-            done_counters, blockIdx.x >> 1, num_u * k_grid * 2, L, M_out, K_out, E, k_grid, add_to_y);
+            done_counters, blockIdx.x >> 1, total_arr, L, M_out, K_out, E, k_grid, add_to_y);
     }
 }
 
@@ -8154,7 +8159,9 @@ void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
     int K_out = 1,
     bool add_to_y = false,
     bool use_a1_lds = false,
-    bool x_prefetch = false)
+    bool x_prefetch = false,
+    const int32_t* __restrict__ other_num_uniq = nullptr,
+    int other_arr_mult = 0)
 {
     extern __shared__ uint4 s_w2_smem_u4[];
 
@@ -8162,8 +8169,9 @@ void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
     const int num_u = *plan.num_uniq;
     if (num_u <= 0) {
         if constexpr (FUSED_REDUCE) {
+            const int n_other = other_num_uniq ? *other_num_uniq : 0;
             // Preserve !add_to_y zero-output contract when every slot is sentinel -1 (e.g. CG-ASS all-dead step).
-            if (!add_to_y && u_raw == 0 && blockIdx.y == 0) {
+            if (!add_to_y && n_other <= 0 && u_raw == 0 && blockIdx.y == 0) {
                 const int col = (blockIdx.x << 7) + threadIdx.x;
                 if (col < L) {
                     for (int m = 0; m < M_out; ++m) {
@@ -8322,10 +8330,12 @@ void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
     }
 
     if constexpr (FUSED_REDUCE) {
+        const int n_other = other_num_uniq ? *other_num_uniq : 0;
+        const int total_arr = (num_u + n_other * other_arr_mult) * k_grid;
         auto* s_acc = reinterpret_cast<float (*)[128]>(s_w2_smem_u4);
         nc_exl3_w2_fused_epilogue_sacc(
             s_acc, partials, topk_ids_out, topk_w_out, experts, y_out_f32,
-            done_counters, nb, num_u * k_grid, L, M_out, K_out, E, k_grid, add_to_y);
+            done_counters, nb, total_arr, L, M_out, K_out, E, k_grid, add_to_y);
     }
 }
 
@@ -8428,7 +8438,8 @@ void nemochonk_exl3_moe_w2_splitk_2n_kernel(
 }
 
 // Two-bucket cnt==1 2N W2 Kernel (zero a1_lds, zero s_out, minimal VGPRs, VarA direct-L1 2b!)
-template <int BITS_MODE = 0, bool NT = false, bool VARA2 = true>
+// When FUSED_REDUCE=true, shares done_counters with uniq_m grouped W2 via other_num_uniq/other_arr_mult.
+template <int BITS_MODE = 0, bool NT = false, bool VARA2 = true, bool FUSED_REDUCE = false>
 __global__ __launch_bounds__(128)
 void nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel(
     const half* __restrict__ in_rot,
@@ -8437,10 +8448,20 @@ void nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel(
     const int32_t* __restrict__ uniq1_pair,
     const Exl3MoeExpertDev* __restrict__ experts,
     float* __restrict__ partials,
-    int K_DIM, int N_DIM, int total_pairs, int E, int k_grid)
+    int K_DIM, int N_DIM, int total_pairs, int E, int k_grid,
+    const int32_t* __restrict__ topk_ids_out = nullptr,
+    const float* __restrict__ topk_w_out = nullptr,
+    float* __restrict__ y_out_f32 = nullptr,
+    uint32_t* __restrict__ done_counters = nullptr,
+    int M_out = 1,
+    int K_out = 1,
+    bool add_to_y = false,
+    const int32_t* __restrict__ other_num_uniq = nullptr,
+    int other_arr_mult = 0)
 {
-    const int u = blockIdx.z;
-    if (u >= *num_uniq1) return;
+    const int u  = blockIdx.z;
+    const int n1 = *num_uniq1;
+    if (n1 <= 0 || u >= n1) return;
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -8448,70 +8469,81 @@ void nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel(
     const int nt0  = (nb << 3) + (warp << 1);
     const int kp   = blockIdx.y;
     const int n_tiles = N_DIM >> 4;
-    if (nt0 + 1 >= n_tiles) return;
+    if constexpr (!FUSED_REDUCE) {
+        if (nt0 + 1 >= n_tiles) return;
+    }
 
     const int e    = uniq1_e[u];
     const int pair = uniq1_pair[u];
-    if (e < 0 || e >= E || experts[e].w2_trellis == nullptr) return;
-    const Exl3MoeExpertDev& ex = experts[e];
     const int total_kt = K_DIM >> 4;
     const int kt_per   = (total_kt + k_grid - 1) / k_grid;
     const int k_start  = kp * kt_per;
     const int k_end    = min(total_kt, k_start + kt_per);
-    if (k_start >= k_end) return;
 
-    const uint32_t* trellis_u32 = nc_exl3_as_global(reinterpret_cast<const uint32_t*>(ex.w2_trellis));
-    const uint32_t* x_u32_base  = reinterpret_cast<const uint32_t*>(
-        in_rot + static_cast<size_t>(pair) * static_cast<size_t>(K_DIM));
+    if (nt0 + 1 < n_tiles && e >= 0 && e < E && experts[e].w2_trellis != nullptr && k_start < k_end) {
+        const Exl3MoeExpertDev& ex = experts[e];
+        const uint32_t* trellis_u32 = nc_exl3_as_global(reinterpret_cast<const uint32_t*>(ex.w2_trellis));
+        const uint32_t* x_u32_base  = reinterpret_cast<const uint32_t*>(
+            in_rot + static_cast<size_t>(pair) * static_cast<size_t>(K_DIM));
 
-    float acc0_0 = 0.0f, acc1_0 = 0.0f, acc0_1 = 0.0f, acc1_1 = 0.0f;
-    auto run_b = [&]<int B>() {
-        nc_exl3_splitk_tile_loop_2n<B, NT, VARA2>(trellis_u32, x_u32_base, n_tiles, nt0, k_start, k_end, lane, acc0_0, acc1_0, acc0_1, acc1_1);
-    };
-    if constexpr (BITS_MODE == 2)      run_b.template operator()<2>();
-    else if constexpr (BITS_MODE == 3) run_b.template operator()<3>();
-    else if constexpr (BITS_MODE == 15) run_b.template operator()<15>();
-    else if constexpr (BITS_MODE == 23) {
-        if (ex.w2_bits == 2)      run_b.template operator()<2>();
-        else if (ex.w2_bits == 3) run_b.template operator()<3>();
-    } else if constexpr (BITS_MODE == 215) {
-        if (ex.w2_bits == 2)       run_b.template operator()<2>();
-        else if (ex.w2_bits == 15) run_b.template operator()<15>();
-    } else if constexpr (BITS_MODE == 253) {
-        if (ex.w2_bits == 25)     run_b.template operator()<25>();
-        else if (ex.w2_bits == 3) run_b.template operator()<3>();
-    } else {
-        switch (ex.w2_bits) {
-            case 1: run_b.template operator()<1>(); break;
-            case 2: run_b.template operator()<2>(); break;
-            case 3: run_b.template operator()<3>(); break;
-            case 4: run_b.template operator()<4>(); break;
-            case 5: run_b.template operator()<5>(); break;
-            case 6: run_b.template operator()<6>(); break;
-            case 8: run_b.template operator()<8>(); break;
-            case 15: run_b.template operator()<15>(); break;
-            case 25: run_b.template operator()<25>(); break;
-            case 35: run_b.template operator()<35>(); break;
-            default: break;
+        float acc0_0 = 0.0f, acc1_0 = 0.0f, acc0_1 = 0.0f, acc1_1 = 0.0f;
+        auto run_b = [&]<int B>() {
+            nc_exl3_splitk_tile_loop_2n<B, NT, VARA2>(trellis_u32, x_u32_base, n_tiles, nt0, k_start, k_end, lane, acc0_0, acc1_0, acc0_1, acc1_1);
+        };
+        if constexpr (BITS_MODE == 2)      run_b.template operator()<2>();
+        else if constexpr (BITS_MODE == 3) run_b.template operator()<3>();
+        else if constexpr (BITS_MODE == 15) run_b.template operator()<15>();
+        else if constexpr (BITS_MODE == 23) {
+            if (ex.w2_bits == 2)      run_b.template operator()<2>();
+            else if (ex.w2_bits == 3) run_b.template operator()<3>();
+        } else if constexpr (BITS_MODE == 215) {
+            if (ex.w2_bits == 2)       run_b.template operator()<2>();
+            else if (ex.w2_bits == 15) run_b.template operator()<15>();
+        } else if constexpr (BITS_MODE == 253) {
+            if (ex.w2_bits == 25)     run_b.template operator()<25>();
+            else if (ex.w2_bits == 3) run_b.template operator()<3>();
+        } else {
+            switch (ex.w2_bits) {
+                case 1: run_b.template operator()<1>(); break;
+                case 2: run_b.template operator()<2>(); break;
+                case 3: run_b.template operator()<3>(); break;
+                case 4: run_b.template operator()<4>(); break;
+                case 5: run_b.template operator()<5>(); break;
+                case 6: run_b.template operator()<6>(); break;
+                case 8: run_b.template operator()<8>(); break;
+                case 15: run_b.template operator()<15>(); break;
+                case 25: run_b.template operator()<25>(); break;
+                case 35: run_b.template operator()<35>(); break;
+                default: break;
+            }
+        }
+
+        acc0_0 += __shfl_xor_sync(0xFFFFFFFFu, acc0_0, 1); acc0_0 += __shfl_xor_sync(0xFFFFFFFFu, acc0_0, 2);
+        acc1_0 += __shfl_xor_sync(0xFFFFFFFFu, acc1_0, 1); acc1_0 += __shfl_xor_sync(0xFFFFFFFFu, acc1_0, 2);
+        acc0_1 += __shfl_xor_sync(0xFFFFFFFFu, acc0_1, 1); acc0_1 += __shfl_xor_sync(0xFFFFFFFFu, acc0_1, 2);
+        acc1_1 += __shfl_xor_sync(0xFFFFFFFFu, acc1_1, 1); acc1_1 += __shfl_xor_sync(0xFFFFFFFFu, acc1_1, 2);
+        if ((lane & 3) == 0) {
+            const int r = lane >> 2;
+            float* dst = partials + (static_cast<size_t>(kp) * static_cast<size_t>(total_pairs) + static_cast<size_t>(pair)) * static_cast<size_t>(N_DIM) + (nt0 << 4);
+            dst[r]      = acc0_0;
+            dst[r + 8]  = acc1_0;
+            dst[r + 16] = acc0_1;
+            dst[r + 24] = acc1_1;
         }
     }
 
-    acc0_0 += __shfl_xor_sync(0xFFFFFFFFu, acc0_0, 1); acc0_0 += __shfl_xor_sync(0xFFFFFFFFu, acc0_0, 2);
-    acc1_0 += __shfl_xor_sync(0xFFFFFFFFu, acc1_0, 1); acc1_0 += __shfl_xor_sync(0xFFFFFFFFu, acc1_0, 2);
-    acc0_1 += __shfl_xor_sync(0xFFFFFFFFu, acc0_1, 1); acc0_1 += __shfl_xor_sync(0xFFFFFFFFu, acc0_1, 2);
-    acc1_1 += __shfl_xor_sync(0xFFFFFFFFu, acc1_1, 1); acc1_1 += __shfl_xor_sync(0xFFFFFFFFu, acc1_1, 2);
-    if ((lane & 3) == 0) {
-        const int r = lane >> 2;
-        float* dst = partials + (static_cast<size_t>(kp) * static_cast<size_t>(total_pairs) + static_cast<size_t>(pair)) * static_cast<size_t>(N_DIM) + (nt0 << 4);
-        dst[r]      = acc0_0;
-        dst[r + 8]  = acc1_0;
-        dst[r + 16] = acc0_1;
-        dst[r + 24] = acc1_1;
+    if constexpr (FUSED_REDUCE) {
+        const int n_other = other_num_uniq ? *other_num_uniq : 0;
+        const int total_arr = (n1 + n_other * other_arr_mult) * k_grid;
+        nc_exl3_w2_fused_epilogue_static(
+            partials, topk_ids_out, topk_w_out, experts, y_out_f32,
+            done_counters, nb, total_arr, N_DIM, M_out, K_out, E, k_grid, add_to_y);
     }
 }
 
 // Two-bucket cnt==1 1N W2 fallback (used when (L & 127) != 0 or NEFON_EXL3_W2_2N_MB=0)
-template <int BITS_MODE = 0, bool NT = false, bool VARA2 = true>
+// When FUSED_REDUCE=true, shares done_counters with uniq_m grouped W2 via other_num_uniq/other_arr_mult.
+template <int BITS_MODE = 0, bool NT = false, bool VARA2 = true, bool FUSED_REDUCE = false>
 __global__ __launch_bounds__(128)
 void nemochonk_exl3_moe_w2_splitk_uniq1_kernel(
     const half* __restrict__ in_rot,
@@ -8520,71 +8552,91 @@ void nemochonk_exl3_moe_w2_splitk_uniq1_kernel(
     const int32_t* __restrict__ uniq1_pair,
     const Exl3MoeExpertDev* __restrict__ experts,
     float* __restrict__ partials,
-    int K_DIM, int N_DIM, int total_pairs, int E, int k_grid)
+    int K_DIM, int N_DIM, int total_pairs, int E, int k_grid,
+    const int32_t* __restrict__ topk_ids_out = nullptr,
+    const float* __restrict__ topk_w_out = nullptr,
+    float* __restrict__ y_out_f32 = nullptr,
+    uint32_t* __restrict__ done_counters = nullptr,
+    int M_out = 1,
+    int K_out = 1,
+    bool add_to_y = false,
+    const int32_t* __restrict__ other_num_uniq = nullptr,
+    int other_arr_mult = 0)
 {
-    const int u = blockIdx.z;
-    if (u >= *num_uniq1) return;
+    const int u  = blockIdx.z;
+    const int n1 = *num_uniq1;
+    if (n1 <= 0 || u >= n1) return;
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int nt   = blockIdx.x * 4 + warp;
     const int kp   = blockIdx.y;
     const int n_tiles = N_DIM >> 4;
-    if (nt >= n_tiles) return;
+    if constexpr (!FUSED_REDUCE) {
+        if (nt >= n_tiles) return;
+    }
 
     const int e    = uniq1_e[u];
     const int pair = uniq1_pair[u];
-    if (e < 0 || e >= E || experts[e].w2_trellis == nullptr) return;
-    const Exl3MoeExpertDev& ex = experts[e];
     const int total_kt = K_DIM >> 4;
     const int kt_per   = (total_kt + k_grid - 1) / k_grid;
     const int k_start  = kp * kt_per;
     const int k_end    = min(total_kt, k_start + kt_per);
-    if (k_start >= k_end) return;
 
-    const uint32_t* trellis_u32 = nc_exl3_as_global(reinterpret_cast<const uint32_t*>(ex.w2_trellis));
-    const uint32_t* x_u32_base  = reinterpret_cast<const uint32_t*>(
-        in_rot + static_cast<size_t>(pair) * static_cast<size_t>(K_DIM));
+    if (nt < n_tiles && e >= 0 && e < E && experts[e].w2_trellis != nullptr && k_start < k_end) {
+        const Exl3MoeExpertDev& ex = experts[e];
+        const uint32_t* trellis_u32 = nc_exl3_as_global(reinterpret_cast<const uint32_t*>(ex.w2_trellis));
+        const uint32_t* x_u32_base  = reinterpret_cast<const uint32_t*>(
+            in_rot + static_cast<size_t>(pair) * static_cast<size_t>(K_DIM));
 
-    float acc0 = 0.0f, acc1 = 0.0f;
-    auto run_b = [&]<int B>() {
-        nc_exl3_splitk_tile_loop<B, NT, VARA2>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
-    };
-    if constexpr (BITS_MODE == 2)      run_b.template operator()<2>();
-    else if constexpr (BITS_MODE == 3) run_b.template operator()<3>();
-    else if constexpr (BITS_MODE == 15) run_b.template operator()<15>();
-    else if constexpr (BITS_MODE == 23) {
-        if (ex.w2_bits == 2)      run_b.template operator()<2>();
-        else if (ex.w2_bits == 3) run_b.template operator()<3>();
-    } else if constexpr (BITS_MODE == 215) {
-        if (ex.w2_bits == 2)       run_b.template operator()<2>();
-        else if (ex.w2_bits == 15) run_b.template operator()<15>();
-    } else if constexpr (BITS_MODE == 253) {
-        if (ex.w2_bits == 25)     run_b.template operator()<25>();
-        else if (ex.w2_bits == 3) run_b.template operator()<3>();
-    } else {
-        switch (ex.w2_bits) {
-            case 1: run_b.template operator()<1>(); break;
-            case 2: run_b.template operator()<2>(); break;
-            case 3: run_b.template operator()<3>(); break;
-            case 4: run_b.template operator()<4>(); break;
-            case 5: run_b.template operator()<5>(); break;
-            case 6: run_b.template operator()<6>(); break;
-            case 8: run_b.template operator()<8>(); break;
-            case 15: run_b.template operator()<15>(); break;
-            case 25: run_b.template operator()<25>(); break;
-            case 35: run_b.template operator()<35>(); break;
-            default: break;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        auto run_b = [&]<int B>() {
+            nc_exl3_splitk_tile_loop<B, NT, VARA2>(trellis_u32, x_u32_base, n_tiles, nt, k_start, k_end, lane, acc0, acc1);
+        };
+        if constexpr (BITS_MODE == 2)      run_b.template operator()<2>();
+        else if constexpr (BITS_MODE == 3) run_b.template operator()<3>();
+        else if constexpr (BITS_MODE == 15) run_b.template operator()<15>();
+        else if constexpr (BITS_MODE == 23) {
+            if (ex.w2_bits == 2)      run_b.template operator()<2>();
+            else if (ex.w2_bits == 3) run_b.template operator()<3>();
+        } else if constexpr (BITS_MODE == 215) {
+            if (ex.w2_bits == 2)       run_b.template operator()<2>();
+            else if (ex.w2_bits == 15) run_b.template operator()<15>();
+        } else if constexpr (BITS_MODE == 253) {
+            if (ex.w2_bits == 25)     run_b.template operator()<25>();
+            else if (ex.w2_bits == 3) run_b.template operator()<3>();
+        } else {
+            switch (ex.w2_bits) {
+                case 1: run_b.template operator()<1>(); break;
+                case 2: run_b.template operator()<2>(); break;
+                case 3: run_b.template operator()<3>(); break;
+                case 4: run_b.template operator()<4>(); break;
+                case 5: run_b.template operator()<5>(); break;
+                case 6: run_b.template operator()<6>(); break;
+                case 8: run_b.template operator()<8>(); break;
+                case 15: run_b.template operator()<15>(); break;
+                case 25: run_b.template operator()<25>(); break;
+                case 35: run_b.template operator()<35>(); break;
+                default: break;
+            }
+        }
+
+        acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1); acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2);
+        acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 1); acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 2);
+        if ((lane & 3) == 0) {
+            const int r = lane >> 2;
+            float* dst = partials + (static_cast<size_t>(kp) * static_cast<size_t>(total_pairs) + static_cast<size_t>(pair)) * static_cast<size_t>(N_DIM) + (nt << 4);
+            dst[r]     = acc0;
+            dst[r + 8] = acc1;
         }
     }
 
-    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1); acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2);
-    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 1); acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 2);
-    if ((lane & 3) == 0) {
-        const int r = lane >> 2;
-        float* dst = partials + (static_cast<size_t>(kp) * static_cast<size_t>(total_pairs) + static_cast<size_t>(pair)) * static_cast<size_t>(N_DIM) + (nt << 4);
-        dst[r]     = acc0;
-        dst[r + 8] = acc1;
+    if constexpr (FUSED_REDUCE) {
+        const int n_other = other_num_uniq ? *other_num_uniq : 0;
+        const int total_arr = (n1 * 2 + n_other * other_arr_mult) * k_grid;
+        nc_exl3_w2_fused_epilogue_static(
+            partials, topk_ids_out, topk_w_out, experts, y_out_f32,
+            done_counters, blockIdx.x >> 1, total_arr, N_DIM, M_out, K_out, E, k_grid, add_to_y);
     }
 }
 
@@ -15823,7 +15875,11 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     const bool use_w2_fused_sk = exl3_moe_w2_fused_sk_ && d_exl3_w2_done_ != nullptr &&
                                  ((L & 127) == 0) && ((L >> 7) <= exl3_w2_done_cap_);
     const bool use_2b_vara = exl3_moe_2b_vara_;
-    const bool use_twobucket = exl3_moe_twobucket_ && !use_w2_fused_sk;
+    // W36-2: Opt-in NEFON_EXL3_MOE_TWOBUCKET_FUSED=1 lets TWOBUCKET=1 compose with W2_FUSED_SK=1
+    // (shared done_counters across uniq1 + uniq_m W2 kernels: 5 nodes/layer, -28 w2_reduce nodes vs
+    // TWOBUCKET=1 + W2_FUSED_SK=0). Default 0 keeps the 3-node/layer single-bucket W2_FUSED_SK=1 path.
+    static const bool env_twobucket_fused = parse_bool_env("NEFON_EXL3_MOE_TWOBUCKET_FUSED", false);
+    const bool use_twobucket = exl3_moe_twobucket_ && (!use_w2_fused_sk || env_twobucket_fused);
     const bool use_w2_red_10w = exl3_moe_w2_red_10w_;
 
     // Fast 3-kernel (2-kernel with FUSED_SK=1) fused path for M=1 (zero W1 partials, zero prerot_x, 2N contiguous W2)
@@ -16006,6 +16062,10 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
         const int kt_per_w2 = ((FF >> 4) + k_grid2 - 1) / k_grid2;
         const size_t a1_lds_bytes = size_t(grp_max_m) * size_t(kt_per_w2) * 16ULL * sizeof(half);
         const bool use_a1_lds = exl3_moe_w2_a1_lds_ && (a1_lds_bytes <= 16384ULL);
+        const int32_t* w2_u1_other_n  = use_w2_fused_sk ? &d_plan->num_uniq_m : nullptr;
+        const int      w2_u1_other_m  = use_w2_fused_sk ? (use_2n_w2_mb ? 1 : 2) : 0;
+        const int32_t* w2_grp_other_n = (use_twobucket && use_w2_fused_sk) ? &d_plan->num_uniq1 : nullptr;
+        const int      w2_grp_other_m = (use_twobucket && use_w2_fused_sk) ? (use_2n_w2_u1 ? 1 : 2) : 0;
         const size_t w2_grp_smem = std::max<size_t>(
             use_a1_lds ? a1_lds_bytes : 0ULL,
             use_w2_fused_sk ? (8ULL * 128ULL * sizeof(float)) : 0ULL);
@@ -16102,37 +16162,44 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                             case 2:
                                 nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<2, MM, NT, FUSED, VARA2><<<g_w2_2n, 128, w2_grp_smem, compute_stream>>>(
                                     d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
-                                    d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                                    d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_,
+                                    w2_grp_other_n, w2_grp_other_m);
                                 break;
                             case 3:
                                 nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<3, MM, NT, FUSED, true><<<g_w2_2n, 128, w2_grp_smem, compute_stream>>>(
                                     d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
-                                    d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                                    d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_,
+                                    w2_grp_other_n, w2_grp_other_m);
                                 break;
                             case 15:
                                 nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<15, MM, NT, FUSED, true><<<g_w2_2n, 128, w2_grp_smem, compute_stream>>>(
                                     d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
-                                    d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                                    d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_,
+                                    w2_grp_other_n, w2_grp_other_m);
                                 break;
                             case 23:
                                 nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<23, MM, NT, FUSED, VARA2><<<g_w2_2n, 128, w2_grp_smem, compute_stream>>>(
                                     d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
-                                    d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                                    d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_,
+                                    w2_grp_other_n, w2_grp_other_m);
                                 break;
                             case 215:
                                 nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<215, MM, NT, FUSED, VARA2><<<g_w2_2n, 128, w2_grp_smem, compute_stream>>>(
                                     d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
-                                    d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                                    d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_,
+                                    w2_grp_other_n, w2_grp_other_m);
                                 break;
                             case 253:
                                 nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<253, MM, NT, FUSED, true><<<g_w2_2n, 128, w2_grp_smem, compute_stream>>>(
                                     d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
-                                    d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                                    d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_,
+                                    w2_grp_other_n, w2_grp_other_m);
                                 break;
                             default:
                                 nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<0, MM, NT, FUSED, true><<<g_w2_2n, 128, w2_grp_smem, compute_stream>>>(
                                     d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
-                                    d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                                    d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_,
+                                    w2_grp_other_n, w2_grp_other_m);
                                 break;
                         }
                         return;
@@ -16142,37 +16209,44 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                     case 2:
                         nemochonk_exl3_moe_w2_splitk_grouped_kernel<2, MM, NT, FUSED, VARA2><<<g_w2, 128, w2_grp_smem, compute_stream>>>(
                             d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
-                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_,
+                            w2_grp_other_n, w2_grp_other_m);
                         break;
                     case 3:
                         nemochonk_exl3_moe_w2_splitk_grouped_kernel<3, MM, NT, FUSED, true><<<g_w2, 128, w2_grp_smem, compute_stream>>>(
                             d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
-                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_,
+                            w2_grp_other_n, w2_grp_other_m);
                         break;
                     case 15:
                         nemochonk_exl3_moe_w2_splitk_grouped_kernel<15, MM, NT, FUSED, true><<<g_w2, 128, w2_grp_smem, compute_stream>>>(
                             d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
-                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_,
+                            w2_grp_other_n, w2_grp_other_m);
                         break;
                     case 23:
                         nemochonk_exl3_moe_w2_splitk_grouped_kernel<23, MM, NT, FUSED, VARA2><<<g_w2, 128, w2_grp_smem, compute_stream>>>(
                             d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
-                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_,
+                            w2_grp_other_n, w2_grp_other_m);
                         break;
                     case 215:
                         nemochonk_exl3_moe_w2_splitk_grouped_kernel<215, MM, NT, FUSED, VARA2><<<g_w2, 128, w2_grp_smem, compute_stream>>>(
                             d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
-                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_,
+                            w2_grp_other_n, w2_grp_other_m);
                         break;
                     case 253:
                         nemochonk_exl3_moe_w2_splitk_grouped_kernel<253, MM, NT, FUSED, true><<<g_w2, 128, w2_grp_smem, compute_stream>>>(
                             d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
-                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_,
+                            w2_grp_other_n, w2_grp_other_m);
                         break;
                     default:
                         nemochonk_exl3_moe_w2_splitk_grouped_kernel<0, MM, NT, FUSED, true><<<g_w2, 128, w2_grp_smem, compute_stream>>>(
                             d_exl3_a1_rot_, pv, d_experts, d_partials, FF, L, total_pairs, E, k_grid2,
-                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_);
+                            d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y, use_a1_lds, exl3_moe_w2_xpref_,
+                            w2_grp_other_n, w2_grp_other_m);
                         break;
                 }
             };
@@ -16190,77 +16264,105 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                     const dim3 g_w2_1_2n(L >> 7, k_grid2, total_pairs);
                     switch (w2_mode) {
                         case 2:
-                            nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<2, NT, VARA2><<<g_w2_1_2n, 128, 0, compute_stream>>>(
+                            nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<2, NT, VARA2, FUSED><<<g_w2_1_2n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
-                                d_partials, FF, L, total_pairs, E, k_grid2);
+                                d_partials, FF, L, total_pairs, E, k_grid2,
+                                d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y,
+                                w2_u1_other_n, w2_u1_other_m);
                             break;
                         case 3:
-                            nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<3, NT, true><<<g_w2_1_2n, 128, 0, compute_stream>>>(
+                            nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<3, NT, true, FUSED><<<g_w2_1_2n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
-                                d_partials, FF, L, total_pairs, E, k_grid2);
+                                d_partials, FF, L, total_pairs, E, k_grid2,
+                                d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y,
+                                w2_u1_other_n, w2_u1_other_m);
                             break;
                         case 15:
-                            nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<15, NT, true><<<g_w2_1_2n, 128, 0, compute_stream>>>(
+                            nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<15, NT, true, FUSED><<<g_w2_1_2n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
-                                d_partials, FF, L, total_pairs, E, k_grid2);
+                                d_partials, FF, L, total_pairs, E, k_grid2,
+                                d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y,
+                                w2_u1_other_n, w2_u1_other_m);
                             break;
                         case 23:
-                            nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<23, NT, VARA2><<<g_w2_1_2n, 128, 0, compute_stream>>>(
+                            nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<23, NT, VARA2, FUSED><<<g_w2_1_2n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
-                                d_partials, FF, L, total_pairs, E, k_grid2);
+                                d_partials, FF, L, total_pairs, E, k_grid2,
+                                d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y,
+                                w2_u1_other_n, w2_u1_other_m);
                             break;
                         case 215:
-                            nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<215, NT, VARA2><<<g_w2_1_2n, 128, 0, compute_stream>>>(
+                            nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<215, NT, VARA2, FUSED><<<g_w2_1_2n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
-                                d_partials, FF, L, total_pairs, E, k_grid2);
+                                d_partials, FF, L, total_pairs, E, k_grid2,
+                                d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y,
+                                w2_u1_other_n, w2_u1_other_m);
                             break;
                         case 253:
-                            nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<253, NT, true><<<g_w2_1_2n, 128, 0, compute_stream>>>(
+                            nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<253, NT, true, FUSED><<<g_w2_1_2n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
-                                d_partials, FF, L, total_pairs, E, k_grid2);
+                                d_partials, FF, L, total_pairs, E, k_grid2,
+                                d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y,
+                                w2_u1_other_n, w2_u1_other_m);
                             break;
                         default:
-                            nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<0, NT, true><<<g_w2_1_2n, 128, 0, compute_stream>>>(
+                            nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<0, NT, true, FUSED><<<g_w2_1_2n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
-                                d_partials, FF, L, total_pairs, E, k_grid2);
+                                d_partials, FF, L, total_pairs, E, k_grid2,
+                                d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y,
+                                w2_u1_other_n, w2_u1_other_m);
                             break;
                     }
                 } else {
                     switch (w2_mode) {
                         case 2:
-                            nemochonk_exl3_moe_w2_splitk_uniq1_kernel<2, NT, VARA2><<<g_w2_1_1n, 128, 0, compute_stream>>>(
+                            nemochonk_exl3_moe_w2_splitk_uniq1_kernel<2, NT, VARA2, FUSED><<<g_w2_1_1n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
-                                d_partials, FF, L, total_pairs, E, k_grid2);
+                                d_partials, FF, L, total_pairs, E, k_grid2,
+                                d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y,
+                                w2_u1_other_n, w2_u1_other_m);
                             break;
                         case 3:
-                            nemochonk_exl3_moe_w2_splitk_uniq1_kernel<3, NT, true><<<g_w2_1_1n, 128, 0, compute_stream>>>(
+                            nemochonk_exl3_moe_w2_splitk_uniq1_kernel<3, NT, true, FUSED><<<g_w2_1_1n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
-                                d_partials, FF, L, total_pairs, E, k_grid2);
+                                d_partials, FF, L, total_pairs, E, k_grid2,
+                                d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y,
+                                w2_u1_other_n, w2_u1_other_m);
                             break;
                         case 15:
-                            nemochonk_exl3_moe_w2_splitk_uniq1_kernel<15, NT, true><<<g_w2_1_1n, 128, 0, compute_stream>>>(
+                            nemochonk_exl3_moe_w2_splitk_uniq1_kernel<15, NT, true, FUSED><<<g_w2_1_1n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
-                                d_partials, FF, L, total_pairs, E, k_grid2);
+                                d_partials, FF, L, total_pairs, E, k_grid2,
+                                d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y,
+                                w2_u1_other_n, w2_u1_other_m);
                             break;
                         case 23:
-                            nemochonk_exl3_moe_w2_splitk_uniq1_kernel<23, NT, VARA2><<<g_w2_1_1n, 128, 0, compute_stream>>>(
+                            nemochonk_exl3_moe_w2_splitk_uniq1_kernel<23, NT, VARA2, FUSED><<<g_w2_1_1n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
-                                d_partials, FF, L, total_pairs, E, k_grid2);
+                                d_partials, FF, L, total_pairs, E, k_grid2,
+                                d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y,
+                                w2_u1_other_n, w2_u1_other_m);
                             break;
                         case 215:
-                            nemochonk_exl3_moe_w2_splitk_uniq1_kernel<215, NT, VARA2><<<g_w2_1_1n, 128, 0, compute_stream>>>(
+                            nemochonk_exl3_moe_w2_splitk_uniq1_kernel<215, NT, VARA2, FUSED><<<g_w2_1_1n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
-                                d_partials, FF, L, total_pairs, E, k_grid2);
+                                d_partials, FF, L, total_pairs, E, k_grid2,
+                                d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y,
+                                w2_u1_other_n, w2_u1_other_m);
                             break;
                         case 253:
-                            nemochonk_exl3_moe_w2_splitk_uniq1_kernel<253, NT, true><<<g_w2_1_1n, 128, 0, compute_stream>>>(
+                            nemochonk_exl3_moe_w2_splitk_uniq1_kernel<253, NT, true, FUSED><<<g_w2_1_1n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
-                                d_partials, FF, L, total_pairs, E, k_grid2);
+                                d_partials, FF, L, total_pairs, E, k_grid2,
+                                d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y,
+                                w2_u1_other_n, w2_u1_other_m);
                             break;
                         default:
-                            nemochonk_exl3_moe_w2_splitk_uniq1_kernel<0, NT, true><<<g_w2_1_1n, 128, 0, compute_stream>>>(
+                            nemochonk_exl3_moe_w2_splitk_uniq1_kernel<0, NT, true, FUSED><<<g_w2_1_1n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
-                                d_partials, FF, L, total_pairs, E, k_grid2);
+                                d_partials, FF, L, total_pairs, E, k_grid2,
+                                d_topk_ids, d_topk_weights, d_y_out_f32, d_exl3_w2_done_, M, K, add_to_y,
+                                w2_u1_other_n, w2_u1_other_m);
                             break;
                     }
                 }

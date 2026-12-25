@@ -772,6 +772,8 @@ inline const std::vector<Spec>& registry() {
                         "Run MoE routed_down + gate + router top-k once per two prefill micro-batches (no LoRA/decensor; default 1)"),
         detail::mk_bool("NEFON_DECODE_FP8_MULTI", "1",
                         "Fuse small BF16/FP8 projections (gate, GDP decay/beta, indexer key, MTP) and DSA wk+wv in decode (default 1)"),
+        detail::mk_bool("NEFON_DECODE_F23_FUSION", "0",
+                        "W36-4: opt-in F2 multi-output decode GEMV (M=2..8) and F3 fused DSA indexer Q prologue (M<=8); default 0"),
         detail::mk_bool("NEFON_EXL3_MOE_PF_STRIP_BAL", "0",
                         "Balanced strip scheduling in EXL3 MoE prefill (default 0)"),
         detail::mk_bool("NEFON_DISABLE_SUPERBATCH_KV_PREFETCH_FIX", "0",

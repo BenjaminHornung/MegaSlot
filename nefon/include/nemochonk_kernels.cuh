@@ -29,6 +29,8 @@
 namespace hf {
 namespace nemochonk {
 
+struct MatrixWeight;
+
 // 64-byte-aligned control block for TurboChip v3 single-graph predicated multi-step drafting.
 struct alignas(64) TurboV3DraftCtrl {
     int32_t  tok_in;
@@ -730,6 +732,34 @@ void launch_bf16_linear_pair_direct_small_n(
     cudaStream_t stream,
     int nt_override = -1);
 
+// W36-3 F2: fused multi-output MXFP8/BF16 decode GEMV for M = 1..8 projections in one launch.
+//   y_f32[i][M, N_i] = W_i[N_i, K_i] * x_f32[i][M, K_i]  (row-major, overwrites y).
+// M == 1 forwards to launch_fp8_linear_multi_m1() unchanged (identical ISA/speed).
+// M = 2..8 uses one kernel launch for all projections and all tokens (grid.y-free token reuse:
+// each warp loads 4 weight rows once and accumulates all M tokens), 0 extra VRAM, graph-capturable.
+// Returns false without launching anything for unsupported weights (EXL3/Q4/misaligned/bad K),
+// M outside 1..8, or overlapping outputs/inputs; the caller must then use launch_linear.
+[[nodiscard]] bool launch_fp8_linear_multi_decode(
+    const MatrixWeight* const* weights,
+    const float* const* x_f32,
+    float* const* y_f32,
+    int M,
+    int count,
+    cudaStream_t stream,
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr);
+
+// Same-shape overload where every projection reads the same x_f32[M, K].
+[[nodiscard]] bool launch_fp8_linear_multi_decode(
+    const MatrixWeight* const* weights,
+    const float* x_f32,
+    float* const* y_f32,
+    int M,
+    int count,
+    cudaStream_t stream,
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr);
+
 // Mamba2 norm_before_gate=False:
 //   1) val = out_f32[m, h, d] * silu(z_gate_f32[m, h, d])
 //   2) Group RMSNorm over d in 0..DV-1, scaled by o_norm_w[h * DV + d].
@@ -784,6 +814,29 @@ void launch_dsa_idx_q_prepare(
     int M, int idx_h, int idx_d,
     cudaStream_t stream,
     bool idx_int4 = false,
+    const int32_t* d_early_stop = nullptr);
+
+// W36-3 F3: single-kernel DSA indexer-query prologue fusion (replaces 3 launches: LayerNorm -> idx_wq_b -> prepare).
+//   q_out[M, idx_h*idx_d] = prepare( w_idx_wq_b[N, H] * LayerNorm(x[M, H], norm_w[H], norm_b[H], norm_eps) )
+//   iw_scaled_out[M, idx_h] = idx_w[M, idx_h] / sqrt(idx_h * idx_d)
+// prepare is WHT-128 (in-place-equivalent) when idx_int4 && idx_d == 128, otherwise identity.
+// Supports MXFP8 and BF16 w_idx_wq_b, K = H multiple of 32 (FP8) / 8 (BF16); dynamic shared = H*4 bytes
+// (+512 B for idx_wq_b WHT-128 prepare), must be <= 48 KiB.
+// 0 extra VRAM, no host sync/readback, HIP-Graph-capturable. Does NOT apply runtime LoRA: the caller
+// must fall back to the 3-launch path when runtime LoRA targets idx_wq_b. Returns false without launching
+// anything if unsupported (EXL3/Q4, shape mismatch, alignment, shared-memory limit, invalid args).
+[[nodiscard]] bool launch_dsa_idx_q_prologue_fused(
+    const float* x,
+    const float* q_in_norm_w,
+    const float* q_in_norm_b,
+    const MatrixWeight& w_idx_wq_b,
+    const float* idx_w,
+    float* q_out,
+    float* idx_w_scaled_out,
+    int M, int idx_h, int idx_d, float norm_eps,
+    bool idx_int4,
+    cudaStream_t stream,
+    int nt_override = -1,
     const int32_t* d_early_stop = nullptr);
 
 // Applies LayerNorm(idx_d, norm_eps) with weight+bias, FP8 per-token power-of-2 quant,

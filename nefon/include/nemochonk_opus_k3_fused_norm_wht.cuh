@@ -144,6 +144,64 @@ struct OpusK3WriteReadParams {
 };
 
 // ----------------------------------------------------------------------------
+// Split-Plane FP24 (E8M15) Additive Parameter Structs
+// ----------------------------------------------------------------------------
+// Each FP32 stream element is stored across two contiguous [M, num_res, dim]
+// planes: hi = top 16 bits (uint16_t), lo = bits 15..8 (uint8_t), rounded to
+// nearest-even at bit 7 (matches wide_res_fp32_to_fp24_rne bit-for-bit).
+struct OpusK3Fp24Params {
+    const uint16_t* streams_hi       = nullptr; // [M, num_res, dim] top 16 bits
+    const uint8_t*  streams_lo       = nullptr; // [M, num_res, dim] bits 15..8
+    const float*    read_logit       = nullptr; // [num_res] FP32
+    const float*    norm_w           = nullptr; // Optional [dim] FP32 1-centered gain (nullptr -> 1.0f)
+    const uint16_t* suh_f16          = nullptr; // Optional [dim] FP16 bits sign/scale (nullptr -> skip)
+    uint16_t*       x_wht_out        = nullptr; // [M, dim] FP16 or BF16 bits (out_dtype)
+    float*          x_norm_out       = nullptr; // Optional [M, dim] FP32 unrotated RMSNorm output
+    float*          xsum_out         = nullptr; // Optional [M] FP32 sum of rounded x_wht_out row
+    int32_t         M                = 0;       // Tokens / rows (> 0)
+    int32_t         dim              = 0;       // Hidden dim (>= 128, multiple of 128)
+    int32_t         num_res          = 0;       // Wide-residual stream count (>= 1)
+    float           eps              = kDefaultEps;
+    K3Dtype         out_dtype        = K3Dtype::FP16;
+    bool            raw_read_weights = false;   // false: sigmoid(read_logit[s]); true: raw alpha_s
+};
+
+struct OpusK3DualReadFp24Params {
+    const uint16_t* streams_hi      = nullptr; // [M, num_res, dim] top 16 bits
+    const uint8_t*  streams_lo      = nullptr; // [M, num_res, dim] bits 15..8
+    const float*    read_logit_attn = nullptr; // [num_res]
+    const float*    norm_w_attn     = nullptr; // Optional [dim]
+    float*          attn_norm_out   = nullptr; // [M, dim] FP32
+    const float*    read_logit_sc   = nullptr; // [num_res]
+    const float*    norm_w_sc       = nullptr; // Optional [dim]
+    const uint16_t* suh_f16         = nullptr; // Optional [dim] FP16 bits
+    uint16_t*       x_wht_out       = nullptr; // [M, dim] FP16 bits
+    float*          sc_norm_out     = nullptr; // Optional [M, dim] FP32
+    int32_t         M               = 0;
+    int32_t         dim             = 0;
+    int32_t         num_res         = 0;
+    float           eps             = kDefaultEps;
+};
+
+struct OpusK3WriteReadFp24Params {
+    uint16_t*       streams_hi      = nullptr; // [M, num_res, dim] top 16 bits, updated in place
+    uint8_t*        streams_lo      = nullptr; // [M, num_res, dim] bits 15..8, updated in place
+    const float*    update          = nullptr; // [M, dim]
+    const float*    write_logit     = nullptr; // [num_res]
+    const float*    retention_logit = nullptr; // [num_res]
+    float           max_forget      = 0.0f;
+    const float*    read_logit      = nullptr; // [num_res]
+    const float*    norm_w          = nullptr; // Optional [dim]
+    const uint16_t* suh_f16         = nullptr; // Optional [dim] FP16 bits
+    uint16_t*       x_wht_out       = nullptr; // [M, dim] FP16 bits
+    float*          x_norm_out      = nullptr; // Optional [M, dim] FP32
+    int32_t         M               = 0;
+    int32_t         dim             = 0;
+    int32_t         num_res         = 0;
+    float           eps             = kDefaultEps;
+};
+
+// ----------------------------------------------------------------------------
 // Env Gate & Validation Helpers
 // ----------------------------------------------------------------------------
 inline bool parse_env_truthy(const char* v) noexcept {
@@ -201,6 +259,50 @@ inline bool validate_opus_k3_write_read_params(const OpusK3WriteReadParams& p) n
     return p.streams && p.update && p.write_logit && p.retention_logit && p.read_logit && p.x_wht_out &&
            p.M > 0 && p.dim >= kWhtBlockSize && (p.dim % kWhtBlockSize) == 0 && p.num_res > 0 &&
            std::isfinite(p.eps) && p.eps >= 0.0f && std::isfinite(p.max_forget);
+}
+
+inline bool validate_opus_k3_fp24_params(const OpusK3Fp24Params& p) noexcept {
+    if (!p.streams_hi || !p.streams_lo || !p.read_logit || !p.x_wht_out) {
+        return false;
+    }
+    if (p.M <= 0 || p.dim < kWhtBlockSize || (p.dim % kWhtBlockSize) != 0 || p.num_res <= 0) {
+        return false;
+    }
+    if (!std::isfinite(p.eps) || p.eps < 0.0f) {
+        return false;
+    }
+    return p.out_dtype == K3Dtype::FP16 || p.out_dtype == K3Dtype::BF16;
+}
+
+inline bool validate_opus_k3_dual_read_fp24_params(const OpusK3DualReadFp24Params& p) noexcept {
+    return p.streams_hi && p.streams_lo && p.read_logit_attn && p.attn_norm_out &&
+           p.read_logit_sc && p.x_wht_out &&
+           p.M > 0 && p.dim >= kWhtBlockSize && (p.dim % kWhtBlockSize) == 0 && p.num_res > 0 &&
+           std::isfinite(p.eps) && p.eps >= 0.0f;
+}
+
+inline bool validate_opus_k3_write_read_fp24_params(const OpusK3WriteReadFp24Params& p) noexcept {
+    return p.streams_hi && p.streams_lo && p.update && p.write_logit && p.retention_logit &&
+           p.read_logit && p.x_wht_out &&
+           p.M > 0 && p.dim >= kWhtBlockSize && (p.dim % kWhtBlockSize) == 0 && p.num_res > 0 &&
+           std::isfinite(p.eps) && p.eps >= 0.0f && std::isfinite(p.max_forget);
+}
+
+// Split-Plane FP24 (E8M15) encode/decode helpers (matches nemochonk_kernels.cu:2030-2044 bit-for-bit).
+inline void k3_fp32_to_fp24_rne(float v, uint16_t& hi, uint8_t& lo) noexcept {
+    const uint32_t bits = std::bit_cast<uint32_t>(v);
+    const bool is_special = ((bits & 0x7F800000u) == 0x7F800000u);
+    const uint32_t lsb = (bits >> 8) & 1u;
+    const uint32_t rb = is_special ? bits : (bits + 0x7Fu + lsb);
+    const uint32_t safe = (!is_special && ((rb & 0x7F800000u) == 0x7F800000u))
+                              ? ((bits & 0x80000000u) | 0x7F7FFF00u)
+                              : rb;
+    hi = static_cast<uint16_t>(safe >> 16);
+    lo = static_cast<uint8_t>((safe >> 8) & 0xFFu);
+}
+
+inline float k3_fp24_to_fp32(uint16_t hi, uint8_t lo) noexcept {
+    return std::bit_cast<float>((static_cast<uint32_t>(hi) << 16) | (static_cast<uint32_t>(lo) << 8));
 }
 
 inline float k3_sigmoid_safe(float x) noexcept {
@@ -598,6 +700,188 @@ inline bool opus_k3_write_read_cpu(const OpusK3WriteReadParams& p) noexcept {
 }
 
 // ----------------------------------------------------------------------------
+// Split-Plane FP24 (E8M15) CPU Mirrors
+// ----------------------------------------------------------------------------
+inline bool opus_k3_fused_norm_wht_fp24_cpu(const OpusK3Fp24Params& p) noexcept {
+    if (!validate_opus_k3_fp24_params(p)) {
+        return false;
+    }
+    const int32_t M        = p.M;
+    const int32_t D        = p.dim;
+    const int32_t R        = p.num_res;
+    const int32_t n_blocks = D / kWhtBlockSize;
+    const float   inv_d    = 1.0f / static_cast<float>(D);
+
+    for (int32_t m = 0; m < M; ++m) {
+        const size_t row_base = static_cast<size_t>(m) * static_cast<size_t>(R) * static_cast<size_t>(D);
+        const size_t tok_off  = static_cast<size_t>(m) * static_cast<size_t>(D);
+
+        float sq = 0.0f;
+        for (int32_t d = 0; d < D; ++d) {
+            float acc = 0.0f;
+            for (int32_t s = 0; s < R; ++s) {
+                const float w_s = p.raw_read_weights ? p.read_logit[s] : k3_sigmoid_safe(p.read_logit[s]);
+                const size_t idx = row_base + static_cast<size_t>(s) * static_cast<size_t>(D) + static_cast<size_t>(d);
+                const float v   = k3_fp24_to_fp32(p.streams_hi[idx], p.streams_lo[idx]);
+                acc = std::fmaf(w_s, v, acc);
+            }
+            sq = std::fmaf(acc, acc, sq);
+        }
+        const float inv_rms = 1.0f / std::sqrt(sq * inv_d + p.eps);
+
+        float row_sum = 0.0f;
+        for (int32_t kb = 0; kb < n_blocks; ++kb) {
+            float blk_in[kWhtBlockSize];
+            float blk_out[kWhtBlockSize];
+            const int32_t d0 = kb * kWhtBlockSize;
+            for (int32_t i = 0; i < kWhtBlockSize; ++i) {
+                const int32_t d = d0 + i;
+                float acc = 0.0f;
+                for (int32_t s = 0; s < R; ++s) {
+                    const float w_s = p.raw_read_weights ? p.read_logit[s] : k3_sigmoid_safe(p.read_logit[s]);
+                    const size_t idx = row_base + static_cast<size_t>(s) * static_cast<size_t>(D) + static_cast<size_t>(d);
+                    const float v   = k3_fp24_to_fp32(p.streams_hi[idx], p.streams_lo[idx]);
+                    acc = std::fmaf(w_s, v, acc);
+                }
+                const float nw = p.norm_w ? p.norm_w[d] : 1.0f;
+                const float xn = acc * (inv_rms * nw);
+                if (p.x_norm_out) {
+                    p.x_norm_out[tok_off + static_cast<size_t>(d)] = xn;
+                }
+                const float su = p.suh_f16 ? f16_bits_to_f32(p.suh_f16[d]) : 1.0f;
+                blk_in[i] = xn * su;
+            }
+            wht128_wave32_emu_f32(blk_out, blk_in);
+            for (int32_t i = 0; i < kWhtBlockSize; ++i) {
+                const uint16_t bits = encode_out_elem_rne(blk_out[i], p.out_dtype);
+                p.x_wht_out[tok_off + static_cast<size_t>(d0 + i)] = bits;
+                if (p.xsum_out) {
+                    row_sum += decode_out_elem_f32(bits, p.out_dtype);
+                }
+            }
+        }
+        if (p.xsum_out) {
+            p.xsum_out[m] = row_sum;
+        }
+    }
+    return true;
+}
+
+inline bool opus_k3_dual_read_fp24_cpu(const OpusK3DualReadFp24Params& p) noexcept {
+    if (!validate_opus_k3_dual_read_fp24_params(p)) {
+        return false;
+    }
+    const size_t D = static_cast<size_t>(p.dim);
+    const size_t R = static_cast<size_t>(p.num_res);
+    for (size_t m = 0; m < static_cast<size_t>(p.M); ++m) {
+        const size_t row_base = m * R * D;
+        float* out = p.attn_norm_out + m * D;
+        float sq = 0.0f;
+        for (size_t d = 0; d < D; ++d) {
+            float acc = 0.0f;
+            for (size_t s = 0; s < R; ++s) {
+                const size_t idx = row_base + s * D + d;
+                const float v = k3_fp24_to_fp32(p.streams_hi[idx], p.streams_lo[idx]);
+                acc = std::fmaf(k3_sigmoid_safe(p.read_logit_attn[s]), v, acc);
+            }
+            out[d] = acc;
+            sq = std::fmaf(acc, acc, sq);
+        }
+        const float inv_rms = 1.0f / std::sqrt(sq / static_cast<float>(p.dim) + p.eps);
+        for (size_t d = 0; d < D; ++d) {
+            out[d] = out[d] * inv_rms * (p.norm_w_attn ? p.norm_w_attn[d] : 1.0f);
+        }
+    }
+    OpusK3Fp24Params k{};
+    k.streams_hi = p.streams_hi;
+    k.streams_lo = p.streams_lo;
+    k.read_logit = p.read_logit_sc;
+    k.norm_w     = p.norm_w_sc;
+    k.suh_f16    = p.suh_f16;
+    k.x_wht_out  = p.x_wht_out;
+    k.x_norm_out = p.sc_norm_out;
+    k.M          = p.M;
+    k.dim        = p.dim;
+    k.num_res    = p.num_res;
+    k.eps        = p.eps;
+    k.out_dtype  = K3Dtype::FP16;
+    return opus_k3_fused_norm_wht_fp24_cpu(k);
+}
+
+inline bool opus_k3_write_read_fp24_cpu(const OpusK3WriteReadFp24Params& p) noexcept {
+    if (!validate_opus_k3_write_read_fp24_params(p)) {
+        return false;
+    }
+    const size_t D        = static_cast<size_t>(p.dim);
+    const size_t R        = static_cast<size_t>(p.num_res);
+    const int32_t n_blocks = p.dim / kWhtBlockSize;
+    const float inv_d     = 1.0f / static_cast<float>(p.dim);
+
+    // Match the GPU kernel & wide_res_write_and_dual_read_rmsnorm_fp24_kernel:
+    // store RNE FP24 (hi, lo), and accumulate mix from the register FP32 updated value.
+    // Pass 1 computes inv_rms without mutating streams; pass 2 mutates & emits from upd.
+    for (size_t m = 0; m < static_cast<size_t>(p.M); ++m) {
+        const size_t row_base = m * R * D;
+        const size_t tok_off  = m * D;
+
+        float sq = 0.0f;
+        for (size_t d = 0; d < D; ++d) {
+            const float u = p.update[tok_off + d];
+            float mix = 0.0f;
+            for (size_t s = 0; s < R; ++s) {
+                const float w_s   = 2.0f * k3_sigmoid_safe(p.write_logit[s]);
+                const float ret_s = 1.0f - p.max_forget * k3_sigmoid_safe(-p.retention_logit[s]);
+                const float r_s   = k3_sigmoid_safe(p.read_logit[s]);
+                const size_t idx  = row_base + s * D + d;
+                const float prev  = k3_fp24_to_fp32(p.streams_hi[idx], p.streams_lo[idx]);
+                const float upd   = std::fmaf(prev, ret_s, u * w_s);
+                mix = std::fmaf(r_s, upd, mix);
+            }
+            sq = std::fmaf(mix, mix, sq);
+        }
+        const float inv_rms = 1.0f / std::sqrt(sq * inv_d + p.eps);
+
+        for (int32_t kb = 0; kb < n_blocks; ++kb) {
+            float blk_in[kWhtBlockSize];
+            float blk_out[kWhtBlockSize];
+            const size_t d0 = static_cast<size_t>(kb) * static_cast<size_t>(kWhtBlockSize);
+            for (int32_t i = 0; i < kWhtBlockSize; ++i) {
+                const size_t d = d0 + static_cast<size_t>(i);
+                const float u = p.update[tok_off + d];
+                float mix = 0.0f;
+                for (size_t s = 0; s < R; ++s) {
+                    const float w_s   = 2.0f * k3_sigmoid_safe(p.write_logit[s]);
+                    const float ret_s = 1.0f - p.max_forget * k3_sigmoid_safe(-p.retention_logit[s]);
+                    const float r_s   = k3_sigmoid_safe(p.read_logit[s]);
+                    const size_t idx  = row_base + s * D + d;
+                    const float prev  = k3_fp24_to_fp32(p.streams_hi[idx], p.streams_lo[idx]);
+                    const float upd   = std::fmaf(prev, ret_s, u * w_s);
+                    uint16_t hi = 0u;
+                    uint8_t  lo = 0u;
+                    k3_fp32_to_fp24_rne(upd, hi, lo);
+                    p.streams_hi[idx] = hi;
+                    p.streams_lo[idx] = lo;
+                    mix = std::fmaf(r_s, upd, mix);
+                }
+                const float nw = p.norm_w ? p.norm_w[d] : 1.0f;
+                const float xn = mix * (inv_rms * nw);
+                if (p.x_norm_out) {
+                    p.x_norm_out[tok_off + d] = xn;
+                }
+                const float su = p.suh_f16 ? f16_bits_to_f32(p.suh_f16[d]) : 1.0f;
+                blk_in[i] = xn * su;
+            }
+            wht128_wave32_emu_f32(blk_out, blk_in);
+            for (int32_t i = 0; i < kWhtBlockSize; ++i) {
+                p.x_wht_out[tok_off + d0 + static_cast<size_t>(i)] =
+                    f32_to_f16_bits_rne(blk_out[i]);
+            }
+        }
+    }
+    return true;
+}
+
+// ----------------------------------------------------------------------------
 // Production Launcher Declaration (defined in nemochonk_opus_k3_fused_norm_wht.cu)
 // ----------------------------------------------------------------------------
 // Returns true iff the kernel was launched (or executed on CPU stub build).
@@ -613,6 +897,18 @@ bool launch_opus_k3_fused_res_rmsnorm_wht128(
 // launch errors with hipPeekAtLastError.
 bool launch_opus_k3_dual_read(const OpusK3DualReadParams& params, StreamHandle stream = nullptr);
 bool launch_opus_k3_write_read(const OpusK3WriteReadParams& params, StreamHandle stream = nullptr);
+
+// Split-Plane FP24 (E8M15) additive launchers (mirrors of the three FP32 launchers above).
+bool launch_opus_k3_fused_norm_wht_fp24(
+    const OpusK3Fp24Params& params,
+    StreamHandle stream = nullptr,
+    bool force_enable = false);
+bool launch_opus_k3_dual_read_fp24(
+    const OpusK3DualReadFp24Params& params,
+    StreamHandle stream = nullptr);
+bool launch_opus_k3_write_read_fp24(
+    const OpusK3WriteReadFp24Params& params,
+    StreamHandle stream = nullptr);
 
 }  // namespace opus_k3
 }  // namespace nemochonk

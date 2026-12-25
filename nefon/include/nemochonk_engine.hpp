@@ -310,6 +310,8 @@ public:
         uint64_t verify_acc = 0;
         double   verify_ms = 0.0;
         double   verify_gpu_ms = 0.0;
+        uint64_t verify_calls_by_m[16] = {};
+        double   verify_gpu_ms_by_m[16] = {};
         uint64_t mtp_kv_eager_calls = 0;
         double   mtp_kv_eager_ms = 0.0;
     };
@@ -1528,6 +1530,7 @@ private:
     bool shexp_hoist_ = true;
     bool routed_down_hoist_ = true;  // NEFON_PREFILL_HOIST_ROUTED_DOWN
     bool decode_fp8_multi_ = true;   // NEFON_DECODE_FP8_MULTI
+    bool decode_f23_fusion_ = false; // NEFON_DECODE_F23_FUSION (default 0)
     bool disable_sb_kv_prefetch_fix_ = false;
     bool disable_session_checksum_ = false;
     StaticGpuArena arena_;

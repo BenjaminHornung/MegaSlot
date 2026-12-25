@@ -1634,11 +1634,6 @@ static inline int exl3_sk_target_override() {
 
 static inline int get_hip_splitk_target_ctas(int default_target, int per_cu_mult) {
 #if defined(__HIP_PLATFORM_AMD__)
-    // W32-1: NEFON_EXL3_SK_TARGET (> 0, clamped [192, 4096]) lifts the legacy 576-CTA decode
-    // split-K cap (6 of 16 waves/SIMD on RX 7900 XTX). Default 0 preserves exact legacy behavior.
-    if (const int ov = exl3_sk_target_override(); ov > 0) {
-        return ov;
-    }
     static int cached_cus = []() {
         int dev = 0;
         cudaDeviceProp prop{};
@@ -1654,7 +1649,14 @@ static inline int get_hip_splitk_target_ctas(int default_target, int per_cu_mult
         }
         return 16;
     }();
-    return std::min(default_target, std::max(64, cached_cus * per_cu_mult));
+    // W32-1 / W36-2: NEFON_EXL3_SK_TARGET (> 0, clamped [192, 4096]) acts as a ceiling rather than
+    // replacing per-site default_target/per_cu_mult limits, preventing over-split on smaller call sites.
+    // Default 0 preserves exact legacy behavior.
+    const int base_cap = std::max(64, cached_cus * per_cu_mult);
+    if (const int ov = exl3_sk_target_override(); ov > 0) {
+        return std::min(std::min(default_target, ov), base_cap);
+    }
+    return std::min(default_target, base_cap);
 #else
     (void)per_cu_mult;
     return default_target;
