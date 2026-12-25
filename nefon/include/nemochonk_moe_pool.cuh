@@ -235,6 +235,10 @@ public:
     void set_exl3_prefill_atomic_y(bool enabled) noexcept { exl3_prefill_atomic_y_ = enabled; }
     bool exl3_prefill_nt() const noexcept { return exl3_prefill_nt_; }
     void set_exl3_prefill_nt(bool enabled) noexcept { exl3_prefill_nt_ = enabled; }
+    // EXL3 workspace (ext_exl3_ws_bytes) that lets the WMMA prefill run M tokens in one pass at the
+    // configured group size. With less, the dispatcher shrinks groups or splits M into sub-batches.
+    // Pass the largest E and FF over all MoE layers. Does not cover the fused W1->W2 path.
+    static size_t exl3_prefill_1pass_ws_bytes(int M, int K, int E, int L, int FF) noexcept;
     bool exl3_moe_twobucket() const noexcept { return exl3_moe_twobucket_; }
     void set_exl3_moe_twobucket(bool enabled) noexcept { exl3_moe_twobucket_ = enabled; }
     bool exl3_moe_2b_vara() const noexcept { return exl3_moe_2b_vara_; }

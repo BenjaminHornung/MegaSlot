@@ -37,15 +37,45 @@ __device__ __forceinline__ void cp_async_cg_16_z(void* smem_ptr, const void* gme
 //    - Uses GA102 full-rate FP16-accum mma.sync.aligned.m16n8k16.f16.f16.f16.f16
 //      with per-BK=64 FP32 master promotion (RMSE < 4e-5) + fused WHT-128 + svh epilogue!
 // ============================================================================
-__device__ __forceinline__ float exl3_clamped_relu2_f32(float v, float clamp_scale) noexcept {
-    if (v <= 0.0f) {
-        return 0.0f;
-    }
-    if (clamp_scale > 0.0f) {
-        const float t = clamp_scale * tanhf(v / clamp_scale);
-        return t * t;
-    }
-    return v * v;
+// Raw v_rcp_f32 / v_exp_f32 (1 ULP) on AMD: no IEEE v_div_scale/v_div_fmas sequence, no denormal fixup.
+__device__ __forceinline__ float exl3_rcp_f32(float x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_rcpf)
+    return __builtin_amdgcn_rcpf(x);
+#else
+    return 1.0f / x;
+#endif
+}
+
+__device__ __forceinline__ float exl3_exp2_f32(float x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_exp2f)
+    return __builtin_amdgcn_exp2f(x);
+#else
+    return exp2f(x);
+#endif
+}
+
+// 1 / clamp_scale, computed once per kernel (one Newton step, so power-of-two scales are exact).
+// Returns 0 when clamping is disabled (clamp_scale <= 0).
+__device__ __forceinline__ float exl3_inv_clamp_scale(float clamp_scale) noexcept {
+    const float r = exl3_rcp_f32(clamp_scale);
+    const float inv = fmaf(r, fmaf(-clamp_scale, r, 1.0f), r);
+    return (clamp_scale > 0.0f) ? inv : 0.0f;
+}
+
+// Pre-multiplied (-2 * log2(e)) / clamp_scale, computed once per kernel so the epilogue
+// needs one v_mul_f32 per element (bit-identical for power-of-two clamp_scale).
+__device__ __forceinline__ float exl3_tanh_exp_scale(float clamp_scale) noexcept {
+    return exl3_inv_clamp_scale(clamp_scale) * -2.8853900817779268f;
+}
+
+// relu(v)^2 with optional tanh soft clamp, branchless. For u = v / clamp_scale > 0:
+//   tanh(u) = 1 - 2 / (exp2(2*log2(e)*u) + 1) = (1 - e) / (1 + e),  e = exp2(-2*log2(e)*u) in [0, 1].
+// The e form cannot overflow: e underflows to 0 for large u, giving exactly 1.0f. NaN still propagates.
+__device__ __forceinline__ float exl3_clamped_relu2_f32(float v, float clamp_scale, float tanh_exp_scale) noexcept {
+    const float e  = exl3_exp2_f32(v * tanh_exp_scale);
+    const float th = (1.0f - e) * exl3_rcp_f32(1.0f + e);
+    const float t  = (clamp_scale > 0.0f) ? (clamp_scale * th) : v;
+    return (v <= 0.0f) ? 0.0f : (t * t);
 }
 
 template <int K_BITS, int BM, bool OUT_FP32, bool FUSE_RELU2_WHT = false>
@@ -404,7 +434,9 @@ void exl3_prefill_gemm_142t_kernel(
     const float sv0 = __low2float(s0), sv1 = __high2float(s0);
     const float sv2 = __low2float(s1), sv3 = __high2float(s1);
     float u0 = 1.0f, u1 = 1.0f, u2 = 1.0f, u3 = 1.0f;
+    float tanh_exp_scale = 0.0f;
     if constexpr (FUSE_RELU2_WHT) {
+        tanh_exp_scale = exl3_tanh_exp_scale(clamp_scale);
         const uint2 uv = __ldg(reinterpret_cast<const uint2*>(w2_suh + bn + col4));
         const half2 uh0 = *reinterpret_cast<const half2*>(&uv.x);
         const half2 uh1 = *reinterpret_cast<const half2*>(&uv.y);
@@ -448,10 +480,10 @@ void exl3_prefill_gemm_142t_kernel(
             wht128_warp_f32(v0, v1, v2, v3, lane_id);
             v0 *= sv0; v1 *= sv1; v2 *= sv2; v3 *= sv3;
             if constexpr (FUSE_RELU2_WHT) {
-                v0 = exl3_clamped_relu2_f32(v0, clamp_scale) * u0;
-                v1 = exl3_clamped_relu2_f32(v1, clamp_scale) * u1;
-                v2 = exl3_clamped_relu2_f32(v2, clamp_scale) * u2;
-                v3 = exl3_clamped_relu2_f32(v3, clamp_scale) * u3;
+                v0 = exl3_clamped_relu2_f32(v0, clamp_scale, tanh_exp_scale) * u0;
+                v1 = exl3_clamped_relu2_f32(v1, clamp_scale, tanh_exp_scale) * u1;
+                v2 = exl3_clamped_relu2_f32(v2, clamp_scale, tanh_exp_scale) * u2;
+                v3 = exl3_clamped_relu2_f32(v3, clamp_scale, tanh_exp_scale) * u3;
                 wht128_warp_f32(v0, v1, v2, v3, lane_id);
             }
             const size_t y_stride = (y_row_stride > 0) ? static_cast<size_t>(y_row_stride) : static_cast<size_t>(N);
@@ -592,6 +624,51 @@ __device__ __forceinline__ uint32_t exl3_bf_load_u32_gptr(exl3_sgpr_gptr_u32 tpg
 #endif
 }
 
+// 5 bpw coalesced fetch. The 40-word tile splits into 8 groups of 4 lanes; lane L = 4j + r loads the word
+// pair {5j + r, 5j + r + 1} with one 8-byte load. Its two 31-bit windows then need at most one extra word,
+// 5j - 1 (r = 0) or 5j (r = 1), and lane L - 1 already holds it: one ds_bpermute replaces 4 gather loads.
+#if defined(__HIP_DEVICE_COMPILE__)
+typedef uint64_t __attribute__((aligned(4))) exl3_u64_a4;
+using exl3_sgpr_gptr_u64_a4 = const exl3_u64_a4 __attribute__((address_space(1)))*;
+#else
+typedef uint64_t __attribute__((aligned(4))) exl3_u64_a4;
+using exl3_sgpr_gptr_u64_a4 = const exl3_u64_a4*;
+#endif
+
+__device__ __forceinline__ uint32_t exl3_bf5_word_off(int lane_id) {
+    return static_cast<uint32_t>(lane_id) + (static_cast<uint32_t>(lane_id) >> 2);
+}
+
+__device__ __forceinline__ void exl3_bf5_load(exl3_sgpr_gptr_u32 tpg, int lane_id, uint32_t& d0, uint32_t& d1) {
+    const uint64_t v = *reinterpret_cast<exl3_sgpr_gptr_u64_a4>(tpg + exl3_bf5_word_off(lane_id));
+    d0 = static_cast<uint32_t>(v);
+    d1 = static_cast<uint32_t>(v >> 32);
+}
+
+// Word that lane (L + 1) & 31 needs from lane L.
+__device__ __forceinline__ uint32_t exl3_bf5_send_word(uint32_t d0, uint32_t d1, int lane_id) {
+    return ((lane_id & 3) == 3) ? d1 : d0;
+}
+
+// Rebuilds the {off[0..3]} words of BiasFreeLanePlan<5>. raw[2] differs from tile[off[2]] only for r = 3,
+// where sh[1] == 0 makes the funnel shift ignore it.
+__device__ __forceinline__ void exl3_bf5_raw_with_u0(uint32_t d0, uint32_t d1, uint32_t u0, int lane_id, uint32_t* raw) {
+    const bool lo_half = (lane_id & 2) == 0;
+    raw[0] = lo_half ? u0 : d0;
+    raw[1] = lo_half ? d0 : d1;
+    raw[2] = d0;
+    raw[3] = d1;
+}
+
+__device__ __forceinline__ void exl3_bf_decode_5bit_with_u0(
+    uint32_t d0, uint32_t d1, uint32_t u0, int lane_id, const BiasFreeLanePlan<5>& pl,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    uint32_t raw[4];
+    exl3_bf5_raw_with_u0(d0, d1, u0, lane_id, raw);
+    dq8_biasfree_from_regs<5>(raw, pl, a0, a1, a2, a3);
+}
+
 template <int K_BITS>
 __device__ __forceinline__ void exl3_bf_prefetch_1tile_gptr(
     exl3_sgpr_gptr_u32 tpg, int lane_id, const BiasFreeLanePlan<K_BITS>& pl,
@@ -616,10 +693,8 @@ __device__ __forceinline__ void exl3_bf_prefetch_1tile_gptr(
     } else if constexpr (K_BITS == 4) {
         d0 = tpg[static_cast<uint32_t>(lane_id)];
     } else if constexpr (K_BITS == 5) {
-        d0 = exl3_bf_load_u32_gptr(tpg, pl.off[0] & 63u);
-        d1 = exl3_bf_load_u32_gptr(tpg, pl.off[1] & 63u);
-        d2 = exl3_bf_load_u32_gptr(tpg, pl.off[2] & 63u);
-        d3 = exl3_bf_load_u32_gptr(tpg, pl.off[3] & 63u);
+        (void)d2; (void)d3;
+        exl3_bf5_load(tpg, lane_id, d0, d1);
     } else if constexpr (K_BITS == 8) {
         const uint64_t v8 = reinterpret_cast<exl3_sgpr_gptr_u64>(tpg)[static_cast<uint32_t>(lane_id)];
         d0 = static_cast<uint32_t>(v8);
@@ -690,9 +765,9 @@ __device__ __forceinline__ void exl3_bf_decode_1tile(
         const uint32_t raw[2] = {u0, d0};
         dq8_biasfree_from_regs<4>(raw, pl, a0, a1, a2, a3);
     } else if constexpr (K_BITS == 5) {
-        (void)lane_id;
-        const uint32_t raw[4] = {d0, d1, d2, d3};
-        dq8_biasfree_from_regs<5>(raw, pl, a0, a1, a2, a3);
+        (void)d2; (void)d3;
+        const uint32_t u0 = __shfl_sync(0xFFFFFFFFu, exl3_bf5_send_word(d0, d1, lane_id), (lane_id + 31) & 31);
+        exl3_bf_decode_5bit_with_u0(d0, d1, u0, lane_id, pl, a0, a1, a2, a3);
     } else if constexpr (K_BITS == 8) {
         (void)d2; (void)d3;
         const uint32_t u0 = __shfl_sync(0xFFFFFFFFu, d1, (lane_id + 31) & 31);
@@ -724,10 +799,8 @@ __device__ __forceinline__ void exl3_bf_prefetch_2tile_gptr(
         bw0 = tpg0[static_cast<uint32_t>(lane_id)];
         bw1 = tpg1[static_cast<uint32_t>(lane_id)];
     } else if constexpr (K_BITS == 5) {
-        bw0 = exl3_bf_load_u32_gptr(tpg0, pl.off[0] & 63u); bw1 = exl3_bf_load_u32_gptr(tpg0, pl.off[1] & 63u);
-        c00 = exl3_bf_load_u32_gptr(tpg0, pl.off[2] & 63u); c01 = exl3_bf_load_u32_gptr(tpg0, pl.off[3] & 63u);
-        c02 = exl3_bf_load_u32_gptr(tpg1, pl.off[0] & 63u); c10 = exl3_bf_load_u32_gptr(tpg1, pl.off[1] & 63u);
-        c11 = exl3_bf_load_u32_gptr(tpg1, pl.off[2] & 63u); c12 = exl3_bf_load_u32_gptr(tpg1, pl.off[3] & 63u);
+        exl3_bf5_load(tpg0, lane_id, bw0, bw1); // decoded from {bw0, bw1}
+        exl3_bf5_load(tpg1, lane_id, c02, c10); // decoded from {c02, c10}
     } else if constexpr (K_BITS == 8) {
         const uint64_t v8_0 = reinterpret_cast<exl3_sgpr_gptr_u64>(tpg0)[static_cast<uint32_t>(lane_id)];
         const uint64_t v8_1 = reinterpret_cast<exl3_sgpr_gptr_u64>(tpg1)[static_cast<uint32_t>(lane_id)];
@@ -1424,7 +1497,9 @@ void exl3_prefill_gemm_hip_db_kernel(
         ? (EXL3_MUL1_WHT128_BIAS_SCALED * WHT128_RSCALE * sv0_raw)
         : 0.0f;
     float u0 = 1.0f, u1 = 1.0f, u2 = 1.0f, u3 = 1.0f;
+    float tanh_exp_scale = 0.0f;
     if constexpr (FUSE_RELU2_WHT) {
+        tanh_exp_scale = exl3_tanh_exp_scale(clamp_scale);
         const uint2 uv = __ldg(reinterpret_cast<const uint2*>(w2_suh + bn + col4));
         const half2 uh0 = *reinterpret_cast<const half2*>(&uv.x);
         const half2 uh1 = *reinterpret_cast<const half2*>(&uv.y);
@@ -1462,10 +1537,10 @@ void exl3_prefill_gemm_hip_db_kernel(
                     v0 *= sv0; v1 *= sv1; v2 *= sv2; v3 *= sv3;
                 }
                 if constexpr (FUSE_RELU2_WHT) {
-                    v0 = exl3_clamped_relu2_f32(v0, clamp_scale) * u0;
-                    v1 = exl3_clamped_relu2_f32(v1, clamp_scale) * u1;
-                    v2 = exl3_clamped_relu2_f32(v2, clamp_scale) * u2;
-                    v3 = exl3_clamped_relu2_f32(v3, clamp_scale) * u3;
+                    v0 = exl3_clamped_relu2_f32(v0, clamp_scale, tanh_exp_scale) * u0;
+                    v1 = exl3_clamped_relu2_f32(v1, clamp_scale, tanh_exp_scale) * u1;
+                    v2 = exl3_clamped_relu2_f32(v2, clamp_scale, tanh_exp_scale) * u2;
+                    v3 = exl3_clamped_relu2_f32(v3, clamp_scale, tanh_exp_scale) * u3;
                     wht128_warp_f32(v0, v1, v2, v3, lane_id);
                 }
                 const size_t y_stride = (y_row_stride > 0) ? static_cast<size_t>(y_row_stride) : static_cast<size_t>(N);
@@ -1717,6 +1792,7 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
             const exl3_sgpr_gptr_u32 tpg = reinterpret_cast<exl3_sgpr_gptr_u32>(
                 static_cast<uint64_t>(tp_s_lo) | (static_cast<uint64_t>(tp_s_hi) << 32));
             exl3_bf_prefetch_1tile_gptr<K_BITS>(tpg, lane_id, bf_pl, d0, d1, d2, d3);
+            exl3_sched_barrier_relaxed(); // keep LLVM from clustering the A loads ahead of the trellis
             a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
             a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
         } else {
@@ -1756,6 +1832,9 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
         } else if constexpr (BIAS_FREE && K_BITS == 8) {
             d_u0 = __shfl_sync(0xFFFFFFFFu, d1, (lane_id + 31) & 31);
             exl3_sched_barrier();
+        } else if constexpr (BIAS_FREE && K_BITS == 5) {
+            d_u0 = __shfl_sync(0xFFFFFFFFu, exl3_bf5_send_word(d0, d1, lane_id), (lane_id + 31) & 31);
+            exl3_sched_barrier();
         } else if constexpr (BIAS_FREE && K_BITS == 2) {
             const uint32_t i_lo = static_cast<uint32_t>(lane_id >> 1);
             const uint32_t i_hi = (i_lo + 15u) & 15u;
@@ -1783,10 +1862,11 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
         wmma_hv_t fb1[2];
         fb1[0] = ld_wmma_hv_swz(&smem.gemm.B[cur][br0][0], l16, 1);
         exl3_sched_barrier();
-        if constexpr (BIAS_FREE && (K_BITS == 2 || K_BITS == 4 || K_BITS == 8)) {
+        if constexpr (BIAS_FREE && (K_BITS == 2 || K_BITS == 4 || K_BITS == 5 || K_BITS == 8)) {
             uint32_t a0, a1, a2, a3;
             if constexpr (K_BITS == 4) exl3_bf_decode_4bit_with_u0(d0, d_u0, bf_pl, a0, a1, a2, a3);
             else if constexpr (K_BITS == 8) exl3_bf_decode_8bit_with_u0(d0, d1, d_u0, bf_pl, a0, a1, a2, a3);
+            else if constexpr (K_BITS == 5) exl3_bf_decode_5bit_with_u0(d0, d1, d_u0, lane_id, bf_pl, a0, a1, a2, a3);
             else exl3_bf_decode_2bit_with_u(d_u0, d_u1, lane_id, a0, a1, a2, a3);
             *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn0][b_col0]) = a0;
             *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn1][b_col0]) = a1;
@@ -1872,7 +1952,9 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
         ? (EXL3_MUL1_WHT128_BIAS_SCALED * WHT128_RSCALE * sv0_raw)
         : 0.0f;
     float u0 = 1.0f, u1 = 1.0f, u2 = 1.0f, u3 = 1.0f;
+    float tanh_exp_scale = 0.0f;
     if constexpr (FUSE_RELU2_WHT) {
+        tanh_exp_scale = exl3_tanh_exp_scale(clamp_scale);
         const uint2 uv = __ldg(reinterpret_cast<const uint2*>(w2_suh + bn + col4));
         const half2 uh0 = *reinterpret_cast<const half2*>(&uv.x);
         const half2 uh1 = *reinterpret_cast<const half2*>(&uv.y);
@@ -1917,10 +1999,10 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
                         v0 *= sv0; v1 *= sv1; v2 *= sv2; v3 *= sv3;
                     }
                     if constexpr (FUSE_RELU2_WHT) {
-                        v0 = exl3_clamped_relu2_f32(v0, clamp_scale) * u0;
-                        v1 = exl3_clamped_relu2_f32(v1, clamp_scale) * u1;
-                        v2 = exl3_clamped_relu2_f32(v2, clamp_scale) * u2;
-                        v3 = exl3_clamped_relu2_f32(v3, clamp_scale) * u3;
+                        v0 = exl3_clamped_relu2_f32(v0, clamp_scale, tanh_exp_scale) * u0;
+                        v1 = exl3_clamped_relu2_f32(v1, clamp_scale, tanh_exp_scale) * u1;
+                        v2 = exl3_clamped_relu2_f32(v2, clamp_scale, tanh_exp_scale) * u2;
+                        v3 = exl3_clamped_relu2_f32(v3, clamp_scale, tanh_exp_scale) * u3;
                         wht128_warp_f32(v0, v1, v2, v3, lane_id);
                     }
                     const size_t y_stride = (y_row_stride > 0) ? static_cast<size_t>(y_row_stride) : static_cast<size_t>(N);
@@ -2494,6 +2576,7 @@ __device__ __forceinline__ void exl3_db_bm256_multi_body(
             const exl3_sgpr_gptr_u32 tpg = reinterpret_cast<exl3_sgpr_gptr_u32>(
                 static_cast<uint64_t>(tp_s_lo) | (static_cast<uint64_t>(tp_s_hi) << 32));
             exl3_bf_prefetch_1tile_gptr<K_BITS>(tpg, lane_id, bf_pl, d0, d1, d2, d3);
+            exl3_sched_barrier_relaxed(); // keep LLVM from clustering the A loads ahead of the trellis
             a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
             a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
         } else {
@@ -2532,6 +2615,9 @@ __device__ __forceinline__ void exl3_db_bm256_multi_body(
         } else if constexpr (BIAS_FREE && K_BITS == 8) {
             d_u0 = __shfl_sync(0xFFFFFFFFu, d1, (lane_id + 31) & 31);
             exl3_sched_barrier();
+        } else if constexpr (BIAS_FREE && K_BITS == 5) {
+            d_u0 = __shfl_sync(0xFFFFFFFFu, exl3_bf5_send_word(d0, d1, lane_id), (lane_id + 31) & 31);
+            exl3_sched_barrier();
         } else if constexpr (BIAS_FREE && K_BITS == 2) {
             const uint32_t i_lo = static_cast<uint32_t>(lane_id >> 1);
             const uint32_t i_hi = (i_lo + 15u) & 15u;
@@ -2558,10 +2644,11 @@ __device__ __forceinline__ void exl3_db_bm256_multi_body(
         wmma_hv_t fb1[2];
         fb1[0] = ld_wmma_hv_swz(&smem.gemm.B[cur][br0][0], l16, 1);
         exl3_sched_barrier();
-        if constexpr (BIAS_FREE && (K_BITS == 2 || K_BITS == 4 || K_BITS == 8)) {
+        if constexpr (BIAS_FREE && (K_BITS == 2 || K_BITS == 4 || K_BITS == 5 || K_BITS == 8)) {
             uint32_t a0, a1, a2, a3;
             if constexpr (K_BITS == 4) exl3_bf_decode_4bit_with_u0(d0, d_u0, bf_pl, a0, a1, a2, a3);
             else if constexpr (K_BITS == 8) exl3_bf_decode_8bit_with_u0(d0, d1, d_u0, bf_pl, a0, a1, a2, a3);
+            else if constexpr (K_BITS == 5) exl3_bf_decode_5bit_with_u0(d0, d1, d_u0, lane_id, bf_pl, a0, a1, a2, a3);
             else exl3_bf_decode_2bit_with_u(d_u0, d_u1, lane_id, a0, a1, a2, a3);
             *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn0][b_col0]) = a0;
             *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn1][b_col0]) = a1;
@@ -3486,6 +3573,7 @@ void exl3_prefill_gemm_hip_db_bm256_splitk_kernel(
             const exl3_sgpr_gptr_u32 tpg = reinterpret_cast<exl3_sgpr_gptr_u32>(
                 static_cast<uint64_t>(tp_s_lo) | (static_cast<uint64_t>(tp_s_hi) << 32));
             exl3_bf_prefetch_1tile_gptr<K_BITS>(tpg, lane_id, bf_pl, d0, d1, d2, d3);
+            exl3_sched_barrier_relaxed(); // keep LLVM from clustering the A loads ahead of the trellis
             a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
             a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
         } else {
@@ -3522,6 +3610,9 @@ void exl3_prefill_gemm_hip_db_bm256_splitk_kernel(
         } else if constexpr (BIAS_FREE && K_BITS == 8) {
             d_u0 = __shfl_sync(0xFFFFFFFFu, d1, (lane_id + 31) & 31);
             exl3_sched_barrier();
+        } else if constexpr (BIAS_FREE && K_BITS == 5) {
+            d_u0 = __shfl_sync(0xFFFFFFFFu, exl3_bf5_send_word(d0, d1, lane_id), (lane_id + 31) & 31);
+            exl3_sched_barrier();
         } else if constexpr (BIAS_FREE && K_BITS == 2) {
             const uint32_t i_lo = static_cast<uint32_t>(lane_id >> 1);
             const uint32_t i_hi = (i_lo + 15u) & 15u;
@@ -3546,10 +3637,11 @@ void exl3_prefill_gemm_hip_db_bm256_splitk_kernel(
         wmma_hv_t fb1[2];
         fb1[0] = ld_wmma_hv_swz(&smem.gemm.B[cur][br0][0], l16, 1);
         exl3_sched_barrier();
-        if constexpr (BIAS_FREE && (K_BITS == 2 || K_BITS == 4 || K_BITS == 8)) {
+        if constexpr (BIAS_FREE && (K_BITS == 2 || K_BITS == 4 || K_BITS == 5 || K_BITS == 8)) {
             uint32_t a0, a1, a2, a3;
             if constexpr (K_BITS == 4) exl3_bf_decode_4bit_with_u0(d0, d_u0, bf_pl, a0, a1, a2, a3);
             else if constexpr (K_BITS == 8) exl3_bf_decode_8bit_with_u0(d0, d1, d_u0, bf_pl, a0, a1, a2, a3);
+            else if constexpr (K_BITS == 5) exl3_bf_decode_5bit_with_u0(d0, d1, d_u0, lane_id, bf_pl, a0, a1, a2, a3);
             else exl3_bf_decode_2bit_with_u(d_u0, d_u1, lane_id, a0, a1, a2, a3);
             *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn0][b_col0]) = a0;
             *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn1][b_col0]) = a1;
@@ -4138,10 +4230,11 @@ void exl3_splitk_reduce_wht128_svh_kernel(
         const uint2 uv = __ldg(reinterpret_cast<const uint2*>(w2_suh + n0));
         const half2 uh0 = *reinterpret_cast<const half2*>(&uv.x);
         const half2 uh1 = *reinterpret_cast<const half2*>(&uv.y);
-        v0 = exl3_clamped_relu2_f32(v0, clamp_scale) * __low2float(uh0);
-        v1 = exl3_clamped_relu2_f32(v1, clamp_scale) * __high2float(uh0);
-        v2 = exl3_clamped_relu2_f32(v2, clamp_scale) * __low2float(uh1);
-        v3 = exl3_clamped_relu2_f32(v3, clamp_scale) * __high2float(uh1);
+        const float tanh_exp_scale = exl3_tanh_exp_scale(clamp_scale);
+        v0 = exl3_clamped_relu2_f32(v0, clamp_scale, tanh_exp_scale) * __low2float(uh0);
+        v1 = exl3_clamped_relu2_f32(v1, clamp_scale, tanh_exp_scale) * __high2float(uh0);
+        v2 = exl3_clamped_relu2_f32(v2, clamp_scale, tanh_exp_scale) * __low2float(uh1);
+        v3 = exl3_clamped_relu2_f32(v3, clamp_scale, tanh_exp_scale) * __high2float(uh1);
         wht128_warp_f32(v0, v1, v2, v3, lane);
     }
 

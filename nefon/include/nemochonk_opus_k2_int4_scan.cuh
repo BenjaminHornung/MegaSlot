@@ -220,8 +220,11 @@ inline constexpr uint32_t kTwoStageMinKeys = 8192u;
 
 // Default ON (1). Opt-out via NEFON_DSA_OPUS_K2_TWOSTAGE=0.
 // When Q_BITS=12 and warm-tau (!emit_dense_scores) runs on n_keys >= kTwoStageMinKeys,
-// Stage 1 screens with exact balanced Q_BITS=8 + certified per-(head,group,key) L1 error
-// bound (0-FN), and Stage 2 rescores only surviving candidates bit-identically at Q_BITS=12.
+// Stage 1 screens in LDS with exact balanced Q_BITS=8 + certified per-(query,group) x
+// per-(key,group) L2 Cauchy-Schwarz error bound (0-FN, ~17-25x tighter than L1 on
+// kurtotic/outlier WHT-128 keys), and surviving (q, k) pairs are rescored inline from
+// L1-hot Q12 + key tile (1 kernel launch, 0 extra HBM reads, 0 extra candidate overflow,
+// 0-ULP bit-identical to single-stage Q_BITS=12).
 inline bool opus_k2_twostage_env_enabled() noexcept {
     return opus_k2_parse_bool_str(std::getenv("NEFON_DSA_OPUS_K2_TWOSTAGE"), true);
 }
@@ -241,6 +244,21 @@ NEFON_OPUS_K2_HD int32_t opus_k2_q12_to_q8_round(int32_t q12) noexcept {
 NEFON_OPUS_K2_HD float opus_k2_twostage_group_err_coeff(uint32_t sum_abs_r, float q_half_sc12) noexcept {
     const float qhs8 = 16.0f * q_half_sc12;
     const float e_hg = (15.0f * static_cast<float>(sum_abs_r) + 16.0f) * q_half_sc12;
+    if (!(q_half_sc12 >= 0.0f) || !(qhs8 >= 0.0f) || !(e_hg >= 0.0f)) return -1.0f;
+    if (q_half_sc12 == 0.0f) return 0.0f;
+    if (q_half_sc12 < 1e-28f || q_half_sc12 > 1e18f) return -1.0f;
+    if (!std::isfinite(qhs8) || !std::isfinite(e_hg)) return -1.0f;
+    return e_hg;
+}
+
+// Certified per-(head,group) L2 error coefficient multiplying |g_sc[k,g]| * ||2u[k,g] - 15||_2.
+// Because 2u - 15 is always an odd integer in {-15, -13, ..., 13, 15}, ||2u[k,g] - 15||_2 >= sqrt(32)
+// for every possible 32-nibble key group, so +2.83f (> 16 / sqrt(32)) absorbs all FP32 dot, group,
+// and mixed-sign-head rounding/cancellation (>34x margin) with zero separate FP-error term.
+// Returns negative sentinel (-1.0f) when scale is outside the safe normal FP32 range (fail-closed).
+NEFON_OPUS_K2_HD float opus_k2_twostage_group_l2_coeff(uint32_t sum_sq_r, float q_half_sc12) noexcept {
+    const float qhs8 = 16.0f * q_half_sc12;
+    const float e_hg = (sqrtf(static_cast<float>(sum_sq_r)) + 2.83f) * q_half_sc12;
     if (!(q_half_sc12 >= 0.0f) || !(qhs8 >= 0.0f) || !(e_hg >= 0.0f)) return -1.0f;
     if (q_half_sc12 == 0.0f) return 0.0f;
     if (q_half_sc12 < 1e-28f || q_half_sc12 > 1e18f) return -1.0f;
@@ -947,6 +965,126 @@ inline float opus_k2_twostage_upper_score_cpu(
     }
     if (out_bad != nullptr) *out_bad = false;
     return sum;
+}
+
+// Exact CPU mirror of the fused Q8+sumG-kL2 Stage-1 screen upper bound on
+// ref_score_quant_q_iu4_72b_cpu(q_bits=12, ...).
+// Uses S_12(q,k) <= S_8(q,k) + sum_g E_{q,g} * (|g_sc[k,g]| * ||2u[k,g]-15||_2),
+// valid for ALL head weight signs (positive, zero, and negative) and 100% 0-FN.
+inline float opus_k2_twostage_upper_score_l2_cpu(
+    size_t         q_idx,
+    const uint8_t* qn12_base,
+    const float*   q_half_sc12_base,
+    const float*   w_scaled_row,
+    const uint8_t  row_72b[kIdxKRowBytesI4],
+    bool*          out_bad = nullptr) noexcept
+{
+    const size_t qb = q_idx / static_cast<size_t>(kQBlockRows);
+    const int    r  = static_cast<int>(q_idx % static_cast<size_t>(kQBlockRows));
+
+    const uint32_t sc01 = load_u32_le_cpu(row_72b + kIdxKNibbleBytes + 0);
+    const uint32_t sc23 = load_u32_le_cpu(row_72b + kIdxKNibbleBytes + 4);
+    const uint16_t sc_h[4] = {
+        static_cast<uint16_t>(sc01 & 0xFFFFu),
+        static_cast<uint16_t>(sc01 >> 16),
+        static_cast<uint16_t>(sc23 & 0xFFFFu),
+        static_cast<uint16_t>(sc23 >> 16),
+    };
+    float g_sc[4];
+    float k_l2[4];
+    for (int g = 0; g < kIdxNumGroups; ++g) {
+        if ((sc_h[g] & 0x7C00u) == 0x7C00u) {
+            if (out_bad != nullptr) *out_bad = true;
+            return std::numeric_limits<float>::infinity();
+        }
+        g_sc[g] = f16_bits_to_f32_cpu(sc_h[g]);
+        uint32_t sum_u = 0u, sum_u2 = 0u;
+        for (int i = 0; i < kIdxGroupSize; ++i) {
+            const int d = g * kIdxGroupSize + i;
+            const uint32_t u = (static_cast<uint32_t>(row_72b[d >> 1]) >> ((d & 1) * 4)) & 0xFu;
+            sum_u  += u;
+            sum_u2 += u * u;
+        }
+        const int32_t v2i = 4 * static_cast<int32_t>(sum_u2) - 60 * static_cast<int32_t>(sum_u) + 7200;
+        k_l2[g] = std::fabs(g_sc[g]) * std::sqrt(static_cast<float>(v2i > 32 ? v2i : 32));
+    }
+
+    bool bad_q = false;
+    float sum8 = 0.0f;
+    float e_g[kIdxNumGroups] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int h = 0; h < kIdxHeads; ++h) {
+        const float wh = w_scaled_row[h];
+        if (!std::isfinite(wh) || (wh != 0.0f && (std::fabs(wh) < 1e-28f || std::fabs(wh) > 1e8f))) {
+            bad_q = true;
+            continue;
+        }
+        float acc_h = 0.0f;
+        for (int g = 0; g < kIdxNumGroups; ++g) {
+            const size_t meta_idx = (q_idx * static_cast<size_t>(kIdxHeads) + static_cast<size_t>(h)) *
+                                    static_cast<size_t>(kIdxNumGroups) + static_cast<size_t>(g);
+            const float qhs12 = q_half_sc12_base[meta_idx];
+            int32_t c_hi = 0, c_lo = 0, sum_q8 = 0;
+            uint32_t sum_sq_r = 0u;
+            for (int sub = 0; sub < 2; ++sub) {
+                const int k = g * 2 + sub;
+                const uint32_t k0 = load_u32_le_cpu(row_72b + static_cast<size_t>(k) * 8ULL + 0);
+                const uint32_t k1 = load_u32_le_cpu(row_72b + static_cast<size_t>(k) * 8ULL + 4);
+                const uint8_t* p0 = qn12_base + qn_q12_p0_offset(qb, h, k, r);
+                const uint8_t* p1 = qn12_base + qn_q12_p1_offset(qb, h, k, r);
+                uint32_t hi_w[2] = {load_u32_le_cpu(p0 + 0), load_u32_le_cpu(p0 + 4)};
+                uint32_t md_w[2] = {load_u32_le_cpu(p0 + 8), load_u32_le_cpu(p0 + 12)};
+                uint32_t lo_w[2] = {load_u32_le_cpu(p1 + 0), load_u32_le_cpu(p1 + 4)};
+                uint32_t q8_hi[2] = {0u, 0u};
+                uint32_t q8_lo[2] = {0u, 0u};
+                for (int wi = 0; wi < 2; ++wi) {
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t sh = static_cast<uint32_t>(j * 4);
+                        int32_t n_hi = static_cast<int32_t>((hi_w[wi] >> sh) & 0xFu);
+                        if (n_hi >= 8) n_hi -= 16;
+                        const int32_t n_mid = static_cast<int32_t>((md_w[wi] >> sh) & 0xFu);
+                        const int32_t n_lo  = static_cast<int32_t>((lo_w[wi] >> sh) & 0xFu);
+                        const int32_t q12 = (n_hi << 8) + (n_mid << 4) + n_lo;
+                        const int32_t q8  = opus_k2_q12_to_q8_round(q12);
+                        const int32_t rv  = q12 - q8 * 16;
+                        sum_q8 += q8;
+                        sum_sq_r += static_cast<uint32_t>(rv * rv);
+                        const uint32_t qb8 = static_cast<uint32_t>(q8);
+                        q8_hi[wi] |= ((qb8 >> 4) & 0xFu) << sh;
+                        q8_lo[wi] |= (qb8 & 0xFu) << sh;
+                    }
+                }
+                c_hi += iu4_dot16_cpu(k0, k1, q8_hi[0], q8_hi[1], true);
+                c_lo += iu4_dot16_cpu(k0, k1, q8_lo[0], q8_lo[1], false);
+            }
+            const float e_hg = opus_k2_twostage_group_l2_coeff(sum_sq_r, qhs12);
+            const float we   = std::fabs(wh) * e_hg;
+            if (e_hg < 0.0f || (wh != 0.0f && qhs12 != 0.0f && (we < 1e-28f || !std::isfinite(we)))) {
+                bad_q = true;
+                break;
+            }
+            e_g[g] += we;
+            if (wh == 0.0f) continue;
+            int32_t c = static_cast<int32_t>(static_cast<uint32_t>(c_hi) << 4) + c_lo;
+            c = static_cast<int32_t>(static_cast<uint32_t>(c) << 1) + (-15 * sum_q8);
+            const float c_scaled = static_cast<float>(c) * (16.0f * qhs12);
+            acc_h = std::fmaf(c_scaled, g_sc[g], acc_h);
+        }
+        if (bad_q) break;
+        sum8 = std::fmaf(wh, (acc_h > 0.0f ? acc_h : 0.0f), sum8);
+    }
+    float err_tot = 0.0f;
+    for (int g = 0; g < kIdxNumGroups; ++g) {
+        const float eg_safe = e_g[g] * (1.0f + 1e-4f);
+        if (!std::isfinite(eg_safe) || eg_safe < 0.0f) bad_q = true;
+        err_tot = std::fmaf(eg_safe, k_l2[g], err_tot);
+    }
+    const float ub = sum8 + err_tot;
+    if (bad_q || !std::isfinite(ub)) {
+        if (out_bad != nullptr) *out_bad = true;
+        return std::numeric_limits<float>::infinity();
+    }
+    if (out_bad != nullptr) *out_bad = false;
+    return ub;
 }
 
 // ============================================================================

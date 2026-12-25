@@ -166,6 +166,7 @@ public:
     void release();
     bool is_initialized() const;
     const NemoChonkConfig& config() const;
+    const std::string& model_dir() const noexcept { return model_dir_; }
     int max_seq_len() const;
     int current_seq_len() const;
     int max_batch_slots() const noexcept { return max_batch_slots_; }
@@ -716,6 +717,7 @@ private:
         int len = 0;
         int k_steps = 0;
         int regime = -1;
+        int lora_variant = 0; // current_lora_graph_variant()
         bool use_sl = false;
         bool bellman = false;
         float spec_min = 0.0f;
@@ -1260,7 +1262,9 @@ private:
         const BatchDecodePacket* d_batch_pkt = nullptr,
         int batch_prefix_k = 0,
         int batch_max_suf_append = 0,
-        int batch_max_row_len = 0);
+        int batch_max_row_len = 0,
+        // M=1: gdp_w_decay/w_beta or idx_wk outputs were already produced by the caller's gate launch.
+        bool small_proj_done = false);
     void run_block_multi(
         int b, int M, int past_len, bool save_spec_hist, bool read_already_done,
         const float* next_r1, const float* next_nw1, float* next_out1,
@@ -1346,6 +1350,7 @@ private:
     SafetensorsLoader st_;
     NemoChonkConfig cfg_{};
     NemoChonkInitOptions opt_{};
+    std::string model_dir_;
     std::unique_ptr<SwiftLoRAStack> active_lora_stack_;
     bool has_lora_ = false;
     static constexpr int kLoraThinkRingSlots = 8;
@@ -1427,6 +1432,8 @@ private:
 
     bool mask_reserved_992_995_ = true;
     bool shexp_hoist_ = true;
+    bool routed_down_hoist_ = true;  // NEFON_PREFILL_HOIST_ROUTED_DOWN
+    bool decode_fp8_multi_ = true;   // NEFON_DECODE_FP8_MULTI
     bool disable_sb_kv_prefetch_fix_ = false;
     bool disable_session_checksum_ = false;
     StaticGpuArena arena_;

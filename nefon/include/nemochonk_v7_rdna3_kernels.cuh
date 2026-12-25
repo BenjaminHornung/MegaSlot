@@ -487,6 +487,8 @@ hipError_t launch_lm_head_tiered_654_top6_only(
 //   - Optional masking suppresses reserved [992..995] and/or up to 2 banned global token IDs
 //     before softmax/argmax (when all candidates are masked, outputs -1 / prob 0.0f).
 //   - Uses bounded static device partial buffers (48 KiB BSS, zero hipMalloc, graph-safe).
+//   - Optional d_early_stop: both stages return immediately when *d_early_stop != 0 (0 B of head
+//     weights read, outputs left unmodified). The flag must not change while the head is running.
 //   - Returns 0 on success, -1 on invalid args / unsupported format / launch failure.
 #if defined(cudaError_t) || defined(__CUDACC__)
 int launch_draft_head_16k_argmax_prob(
@@ -501,7 +503,8 @@ int launch_draft_head_16k_argmax_prob(
     cudaStream_t stream,
     bool mask_reserved_992_995 = false,
     int32_t banned_tok = -1,
-    int32_t banned_tok2 = -1);
+    int32_t banned_tok2 = -1,
+    const int32_t* d_early_stop = nullptr);
 #else
 int launch_draft_head_16k_argmax_prob(
     const void* d_weights,
@@ -515,7 +518,8 @@ int launch_draft_head_16k_argmax_prob(
     hipStream_t stream,
     bool mask_reserved_992_995 = false,
     int32_t banned_tok = -1,
-    int32_t banned_tok2 = -1);
+    int32_t banned_tok2 = -1,
+    const int32_t* d_early_stop = nullptr);
 #endif
 bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& params,
                                     StreamHandle stream = nullptr);
@@ -587,7 +591,8 @@ inline int launch_draft_head_16k_argmax_prob(
     StreamHandle stream = nullptr,
     bool mask_reserved_992_995 = false,
     int32_t banned_tok = -1,
-    int32_t banned_tok2 = -1) noexcept {
+    int32_t banned_tok2 = -1,
+    const int32_t* d_early_stop = nullptr) noexcept {
     (void)d_weights;
     (void)format_code;
     (void)d_row_scale;
@@ -602,6 +607,7 @@ inline int launch_draft_head_16k_argmax_prob(
     (void)mask_reserved_992_995;
     (void)banned_tok;
     (void)banned_tok2;
+    (void)d_early_stop;
     return -1;
 }
 

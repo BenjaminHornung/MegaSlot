@@ -1435,8 +1435,10 @@ void nemochonk_exl3_moe_build_tile_groups_kernel(
 // Single-CTA LDS parallel tiled expert grouping for M > 8 EXL3 MoE prefill (E <= 1024):
 // Groups all total_pairs = M * K assignments by expert_id and partitions each expert's
 // tokens into tiles of up to TILE_M (8, 16, 32, or 64) tokens with ZERO host syncs and ZERO D2H/H2D!
-// For E <= 512 and total_pairs <= 65535, uses warp-privatized packed-uint16 histograms
+// For E <= 512 and per-expert counts <= 65535, uses warp-privatized packed-uint16 histograms
 // (8 KiB LDS: 8 warps x 256 uint32 = 8 x 512 uint16) to cut atomic contention 8x on Pass 1 & Pass 3.
+// Only per-expert counts and slots are 16-bit; tile/pair offsets and pair ids are int32, so
+// total_pairs itself may exceed 65535 (M=8192, K=10 -> 81920).
 template <int TILE_M>
 __global__ __launch_bounds__(256)
 void nemochonk_exl3_moe_tile_prefill_kernel(
@@ -1455,7 +1457,9 @@ void nemochonk_exl3_moe_tile_prefill_kernel(
     int32_t* __restrict__ out_nm34_idx = nullptr,    // [max_tiles] (TILE_M >= 64)
     int32_t* __restrict__ out_pair_to_slot = nullptr,// [total_pairs] (optional bijective slot map for in-place x_rot/y_partial)
     int32_t* __restrict__ out_nm58_idx = nullptr,    // [max_tiles] (optional: cnt in [65..128] for TILE_M == 128)
-    int32_t* __restrict__ out_tile_ord = nullptr     // [max_tiles] (optional: ordinal of the tile within its expert)
+    int32_t* __restrict__ out_tile_ord = nullptr,    // [max_tiles] (optional: ordinal of the tile within its expert)
+    int max_expert_pairs = 0                         // upper bound of one expert's pairs (M: top-k ids are distinct
+                                                     // within a token); 0 = unknown, assume total_pairs
 )
 {
     static_assert(TILE_M == 8 || TILE_M == 16 || TILE_M == 32 || TILE_M == 64 || TILE_M == 128,
@@ -1474,7 +1478,7 @@ void nemochonk_exl3_moe_tile_prefill_kernel(
     const int tid  = threadIdx.x; // 0..255
     const int warp = tid >> 5;    // 0..7
     const int lane = tid & 31;    // 0..31
-    const bool use_warp_hist = (E <= 512 && total_pairs <= 65535);
+    const bool use_warp_hist = (E <= 512 && (max_expert_pairs > 0 ? max_expert_pairs : total_pairs) <= 65535);
 
     // Visit pairs in 16-wide batches per thread (one 64 B load burst per 4096 pairs instead of 16
     // serial load->use round trips). Pass 1 and Pass 3 MUST share this mapping: the per-warp slot
@@ -1517,7 +1521,7 @@ void nemochonk_exl3_moe_tile_prefill_kernel(
         }
         __syncthreads();
 
-        // Pass 1: Warp-privatized packed-uint16 histogram (carry impossible since total_pairs <= 65535)
+        // Pass 1: Warp-privatized packed-uint16 histogram (no carry: each expert has <= 65535 pairs)
         histogram();
         __syncthreads();
 
@@ -5070,7 +5074,17 @@ __device__ __forceinline__ T nc_exl3_readlane(T v, int src) {
 #endif
 }
 
-template <int K_BITS, int BM, bool NT, bool BIAS_FREE>
+// Strip balancing (STRIP_BAL kernels). By default a warp owns one 16-row strip and all 4 of its
+// N-tiles, so a 64-row block with only 1..3 valid strips keeps 1..3 of the 4 warp_m warps busy. For
+// such a block the axes are swapped: every warp owns one N-tile (ni = warp_m) and all valid strips.
+// Each accumulator still sees the same A row x B column products in the same K order, so results are
+// bit-identical; weights are still read and decoded once. Returns the strip count (1..3) of a block
+// to swap, 0 to keep the default mapping (4 strips are already balanced).
+__host__ __device__ __forceinline__ int nc_exl3_db_swap_strips(int n_rows) {
+    return (n_rows > 0 && n_rows <= 48) ? ((n_rows + 15) >> 4) : 0;
+}
+
+template <int K_BITS, int BM, bool NT, bool BIAS_FREE, bool STRIP_BAL = false>
 __device__ __forceinline__ void nc_exl3_moe_db_gemm_core(
     const Exl3MoeDbRows<BM>& rows,        // per row block: source, valid rows, K-block stride
     const uint32_t* __restrict__ trellis_u32,
@@ -5378,7 +5392,41 @@ __device__ __forceinline__ void nc_exl3_moe_db_gemm_core(
         if (n_act == BM_TILES) wmma_ks.template operator()<BM_TILES>(cur, ks);
         else                   wmma_ks.template operator()<BM_TILES - 1>(cur, ks);
     };
-    auto run_loop = [&]<bool FULL_M, int NACT>() {
+    // Strip-balanced K-step: full blocks as usual, then the xs_n (1..3) strips of the last block
+    // against this warp's own N-tile. A single runtime-scalar loop (readfirstlane xs_n) avoids 3x
+    // loop-copy I-cache bloat, and sched fences keep fa/fb, fbx/fx, and peeled ks=0/ks=1 operand
+    // live ranges disjoint so VGPRs stay near the default <= 160 level (4 CTAs/WGP on gfx1100).
+    auto wmma_ks_bal = [&](int xs_n, int cur, int ks) {
+        constexpr int LB = BM_TILES - 1;
+        if constexpr (LB > 0) {
+            hf::wmma_hv_t fb[2];
+            const hf::wmma_hv_t fa = nc_ld_wmma_hv_swz(&s_A[cur][ar0][0], l16, ks);
+            fb[0] = nc_ld_wmma_hv_swz(&s_B[cur][br0][0], l16, ks);
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                if (ni + 1 < 4) {
+                    fb[(ni + 1) & 1] = nc_ld_wmma_hv_swz(&s_B[cur][br0 + (ni + 1) * 16][0], l16, ks);
+                }
+                wacc[0][ni] = nc_wmma_f16_f32_fast(fa, fb[ni & 1], wacc[0][ni]);
+            }
+            nc_exl3_db_sched_fence();
+        }
+        const hf::wmma_hv_t fbx = nc_ld_wmma_hv_swz(&s_B[cur][br0 + warp_m * 16][0], l16, ks);
+        hf::wmma_hv_t fx[2];
+        fx[0] = nc_ld_wmma_hv_swz(&s_A[cur][LB * STRIP + l16][0], l16, ks);
+        if (xs_n > 1) fx[1] = nc_ld_wmma_hv_swz(&s_A[cur][LB * STRIP + 16 + l16][0], l16, ks);
+        wacc[LB][0] = nc_wmma_f16_f32_fast(fx[0], fbx, wacc[LB][0]);
+        if (xs_n > 1) {
+            if (xs_n > 2) fx[0] = nc_ld_wmma_hv_swz(&s_A[cur][LB * STRIP + 32 + l16][0], l16, ks);
+            wacc[LB][1] = nc_wmma_f16_f32_fast(fx[1], fbx, wacc[LB][1]);
+            if (xs_n > 2) wacc[LB][2] = nc_wmma_f16_f32_fast(fx[0], fbx, wacc[LB][2]);
+        }
+    };
+    auto run_loop = [&]<bool FULL_M, int NACT, bool BAL = false>(int xs_n = 0) {
+        auto wmma_step = [&](int cur, int ks) {
+            if constexpr (BAL) wmma_ks_bal(xs_n, cur, ks);
+            else               wmma_ks.template operator()<NACT>(cur, ks);
+        };
         const half* ap[BM_TILES];
         const uint32_t* tp_n = tp_col + kt_stride_2;
 #if NC_EXL3_HAS_RAW_BUF_LOAD
@@ -5405,7 +5453,7 @@ __device__ __forceinline__ void nc_exl3_moe_db_gemm_core(
             buf = nxt;
 
             // Stage B: ks = 0 WMMA on cur buffer with ping-pong fb prefetch
-            wmma_ks.template operator()<NACT>(cur, 0);
+            wmma_step(cur, 0);
             nc_exl3_db_sched_fence();
 
             // Stage C: Store A[nxt] (+ row sum) + dequant B[nxt] from the registers of step + 1
@@ -5440,10 +5488,27 @@ __device__ __forceinline__ void nc_exl3_moe_db_gemm_core(
             nc_exl3_db_sched_fence();
 
             // Stage E: ks = 1 WMMA on cur buffer with ping-pong fb prefetch
-            wmma_ks.template operator()<NACT>(cur, 1);
+            wmma_step(cur, 1);
             nc_cta_lds_barrier();
         }
+        if constexpr (BAL) { // peeled final step, see below
+            wmma_step(1, 0);
+            nc_exl3_db_sched_fence();
+            wmma_step(1, 1);
+        }
     };
+    if constexpr (STRIP_BAL) {
+        static_assert(BM == 64 || BM == 128, "strip balancing covers BM=64 and BM=128");
+        int xs = nc_exl3_db_swap_strips(rows.n[BM_TILES - 1]);
+#if defined(__HIP_DEVICE_COMPILE__)
+        xs = __builtin_amdgcn_readfirstlane(xs);
+#endif
+        if (xs > 0) {
+            run_loop.template operator()<false, BM_TILES, true>(xs);
+            nc_cta_lds_barrier();
+            return;
+        }
+    }
     // BM=64 tiles are rarely full, so they skip the FULL_M copy of the loop (code size).
     if (BM_TILES > 1 && rows.n[BM_TILES - 1] >= STRIP) {
         if constexpr (BM_TILES > 1) run_loop.template operator()<true, BM_TILES>();
@@ -5474,7 +5539,8 @@ static_assert(sizeof(Exl3MoeDbSmem<256>) == 49152, "BM=256 must stay at 2 CTAs/W
 // Transposes the accumulators of each row block through LDS and calls fn(mi, row, rr, f) for every
 // valid row owned by this warp, where f holds this lane's 4 of the 128 columns and rr = row & 7.
 // The row loop is not unrolled: 8-16 inlined WHT-128 bodies per kernel overflowed the I-cache.
-template <int BM, typename Fn>
+// STRIP_BAL must match the core that filled wacc (see nc_exl3_db_swap_strips).
+template <int BM, bool STRIP_BAL = false, typename Fn>
 __device__ __forceinline__ void nc_exl3_db_epilogue(
     float (&ep)[Exl3MoeDbGeom<BM>::EP_ROWS][128],
     const hf::wmma_fv8_t (&wacc)[Exl3MoeDbGeom<BM>::BLOCKS][4],
@@ -5495,7 +5561,26 @@ __device__ __forceinline__ void nc_exl3_db_epilogue(
             if (ph * Geom::EP_ROWS >= rows.n[mi]) break; // CTA-uniform
             if (!first) nc_cta_lds_barrier();            // previous phase was still reading ep
             first = false;
-            if (my_phase == ph) {
+            bool swapped = false;
+            if constexpr (STRIP_BAL) {
+                int xs = nc_exl3_db_swap_strips(rows.n[mi]);
+#if defined(__HIP_DEVICE_COMPILE__)
+                xs = __builtin_amdgcn_readfirstlane(xs);
+#endif
+                swapped = (xs > 0);
+                if (swapped) {
+                    const int c = warp_n * 64 + warp_m * 16 + l16;
+#pragma unroll
+                    for (int s = 0; s < 3; ++s) {
+                        if (s * 16 / Geom::EP_ROWS != ph || s >= xs) continue;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            ep[s * 16 + hf::wmma_acc_row(i, hi) - ph * Geom::EP_ROWS][c] = wacc[mi][s][i];
+                        }
+                    }
+                }
+            }
+            if (!swapped && my_phase == ph) {
 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {
                     const int c = warp_n * 64 + ni * 16 + l16;
@@ -5525,7 +5610,7 @@ __device__ __forceinline__ void nc_exl3_db_epilogue(
 // W17-1 Shared-LDS DB W1 Prefill Kernel (BM in {64, 128}, BN = 128, BK = 32, 32 KiB LDS exact!)
 // BM = 0 picks BM=64 or BM=128 per tile from its token count, so one launch covers every tile size.
 // Processes one plan entry; the kernel below grid-strides over all entries.
-template <int BITS_MODE, int BM, bool NT, bool BIAS_FREE, int TILE_M_PARAM, int BMX>
+template <int BITS_MODE, int BM, bool NT, bool BIAS_FREE, int TILE_M_PARAM, int BMX, bool STRIP_BAL>
 __device__ __forceinline__ void nc_exl3_moe_w1_wmma_db_tile(
     Exl3MoeDbSmem<BMX>& smem,
     int u_raw,
@@ -5586,14 +5671,14 @@ __device__ __forceinline__ void nc_exl3_moe_w1_wmma_db_tile(
         if constexpr (BM == 0) {
             if (cnt <= 64) {
                 const Exl3MoeDbRows<64> rows64{{rows.src[0]}, {rows.n[0]}, {rows.kb_stride[0]}};
-                nc_exl3_moe_db_gemm_core<B, 64, NT, USE_BF>(
+                nc_exl3_moe_db_gemm_core<B, 64, NT, USE_BF, STRIP_BAL>(
                     rows64, trellis_u32, n_tiles, nb << 3, 0, total_kb,
                     tid, warp_id, lane_id, smem.gemm64.A, smem.gemm64.B, wacc, a_sum);
                 if constexpr (USE_BF) bf_used = true;
                 return;
             }
         }
-        nc_exl3_moe_db_gemm_core<B, BMX, NT, USE_BF>(
+        nc_exl3_moe_db_gemm_core<B, BMX, NT, USE_BF, STRIP_BAL>(
             rows, trellis_u32, n_tiles, nb << 3, 0, total_kb,
             tid, warp_id, lane_id, smem.gemm.A, smem.gemm.B, wacc, a_sum);
         if constexpr (USE_BF) bf_used = true;
@@ -5658,7 +5743,7 @@ __device__ __forceinline__ void nc_exl3_moe_w1_wmma_db_tile(
                    + (BMX == 256 ? 0ULL : static_cast<size_t>(mi) * 64ULL * 128ULL) + col4;
     }
 
-    nc_exl3_db_epilogue<BMX>(smem.ep, wacc, rows, warp_id, lane_id,
+    nc_exl3_db_epilogue<BMX, STRIP_BAL>(smem.ep, wacc, rows, warp_id, lane_id,
         [&](int mi, int row, int rr, const float4& f) {
             float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
             hf::wht128_warp_f32(v0, v1, v2, v3, lane_id);
@@ -5680,7 +5765,8 @@ __device__ __forceinline__ void nc_exl3_moe_w1_wmma_db_tile(
     (void)TILE_M_PARAM;
 }
 
-template <int BITS_MODE, int BM, bool NT = true, bool BIAS_FREE = true, int TILE_M_PARAM = EXL3_PF_TILE_M_128>
+template <int BITS_MODE, int BM, bool NT = true, bool BIAS_FREE = true, int TILE_M_PARAM = EXL3_PF_TILE_M_128,
+          bool STRIP_BAL = false>
 __global__ __launch_bounds__((BM == 256) ? 512 : 256)
 void nemochonk_exl3_moe_w1_wmma_db_kernel(
     const half* __restrict__ x_rot_blk,
@@ -5691,11 +5777,12 @@ void nemochonk_exl3_moe_w1_wmma_db_kernel(
     float clamp_scale)
 {
     static_assert(BM == 0 || BM == 64 || BM == 128 || BM == 256, "BM must be 0 (per-tile 64/128), 64, 128 or 256");
+    static_assert(!STRIP_BAL || BM == 0, "strip balancing is wired for the per-tile BM=0 kernels");
     constexpr int BMX = (BM == 0) ? 128 : BM;
     __shared__ Exl3MoeDbSmem<BMX> smem;
     const int n_uniq = *plan.num_uniq;
     for (int u_raw = blockIdx.y; u_raw < n_uniq; u_raw += gridDim.y) {
-        nc_exl3_moe_w1_wmma_db_tile<BITS_MODE, BM, NT, BIAS_FREE, TILE_M_PARAM, BMX>(
+        nc_exl3_moe_w1_wmma_db_tile<BITS_MODE, BM, NT, BIAS_FREE, TILE_M_PARAM, BMX, STRIP_BAL>(
             smem, u_raw, x_rot_blk, plan, experts, a1_rot_blk, L, FF, E, clamp_scale);
         // The next entry reuses smem.gemm, which aliases the epilogue rows just read.
         if (u_raw + static_cast<int>(gridDim.y) < n_uniq) nc_cta_lds_barrier();
@@ -5713,7 +5800,7 @@ enum Exl3W2Out : int {
     EXL3_W2_OUT_ATOMIC_Y = 3  // WHT-128 + w2_svh * topk_w added straight into y (order-dependent)
 };
 
-template <int BITS_MODE, int BM, bool NT, bool BIAS_FREE, int TILE_M_PARAM, int BMX>
+template <int BITS_MODE, int BM, bool NT, bool BIAS_FREE, int TILE_M_PARAM, int BMX, bool STRIP_BAL>
 __device__ __forceinline__ void nc_exl3_moe_w2_wmma_db_tile(
     Exl3MoeDbSmem<BMX>& smem,
     int u_raw,
@@ -5785,14 +5872,14 @@ __device__ __forceinline__ void nc_exl3_moe_w2_wmma_db_tile(
         if constexpr (BM == 0) {
             if (cnt <= 64) {
                 const Exl3MoeDbRows<64> rows64{{rows.src[0]}, {rows.n[0]}, {rows.kb_stride[0]}};
-                nc_exl3_moe_db_gemm_core<B, 64, NT, USE_BF>(
+                nc_exl3_moe_db_gemm_core<B, 64, NT, USE_BF, STRIP_BAL>(
                     rows64, trellis_u32, n_tiles, nb << 3, kb_start, kb_end,
                     tid, warp_id, lane_id, smem.gemm64.A, smem.gemm64.B, wacc, a_sum);
                 if constexpr (USE_BF) bf_used = true;
                 return;
             }
         }
-        nc_exl3_moe_db_gemm_core<B, BMX, NT, USE_BF>(
+        nc_exl3_moe_db_gemm_core<B, BMX, NT, USE_BF, STRIP_BAL>(
             rows, trellis_u32, n_tiles, nb << 3, kb_start, kb_end,
             tid, warp_id, lane_id, smem.gemm.A, smem.gemm.B, wacc, a_sum);
         if constexpr (USE_BF) bf_used = true;
@@ -5859,7 +5946,7 @@ __device__ __forceinline__ void nc_exl3_moe_w2_wmma_db_tile(
         wt_l[mi]   = (ok && out_mode == EXL3_W2_OUT_ATOMIC_Y) ? topk_w[pair_l[mi]] : 0.0f;
     }
 
-    nc_exl3_db_epilogue<BMX>(smem.ep, wacc, rows, warp_id, lane_id,
+    nc_exl3_db_epilogue<BMX, STRIP_BAL>(smem.ep, wacc, rows, warp_id, lane_id,
         [&](int mi, int /*row*/, int rr, float4 f) {
             const int pair_w = nc_exl3_readlane(pair_l[mi], rr);
             const float row_xsum = bf_used ? nc_exl3_readlane(a_sum[mi], rr << 2) : 0.0f;
@@ -5903,7 +5990,8 @@ __device__ __forceinline__ void nc_exl3_moe_w2_wmma_db_tile(
         });
 }
 
-template <int BITS_MODE, int BM, bool NT = true, bool BIAS_FREE = true, int TILE_M_PARAM = EXL3_PF_TILE_M_128>
+template <int BITS_MODE, int BM, bool NT = true, bool BIAS_FREE = true, int TILE_M_PARAM = EXL3_PF_TILE_M_128,
+          bool STRIP_BAL = false>
 __global__ __launch_bounds__((BM == 256) ? 512 : 256)
 void nemochonk_exl3_moe_w2_wmma_db_kernel(
     const half* __restrict__ a1_rot_blk,
@@ -5915,11 +6003,12 @@ void nemochonk_exl3_moe_w2_wmma_db_kernel(
     const float* __restrict__ topk_w = nullptr, int K = 1)
 {
     static_assert(BM == 0 || BM == 64 || BM == 128 || BM == 256, "BM must be 0 (per-tile 64/128), 64, 128 or 256");
+    static_assert(!STRIP_BAL || BM == 0, "strip balancing is wired for the per-tile BM=0 kernels");
     constexpr int BMX = (BM == 0) ? 128 : BM;
     __shared__ Exl3MoeDbSmem<BMX> smem;
     const int n_uniq = *plan.num_uniq;
     for (int u_raw = blockIdx.z; u_raw < n_uniq; u_raw += gridDim.z) {
-        nc_exl3_moe_w2_wmma_db_tile<BITS_MODE, BM, NT, BIAS_FREE, TILE_M_PARAM, BMX>(
+        nc_exl3_moe_w2_wmma_db_tile<BITS_MODE, BM, NT, BIAS_FREE, TILE_M_PARAM, BMX, STRIP_BAL>(
             smem, u_raw, a1_rot_blk, plan, experts, partials, FF, L, total_pairs, E, k_grid,
             out_mode, topk_w, K);
         // The next entry reuses smem.gemm, which aliases the epilogue rows just read.
@@ -8568,7 +8657,8 @@ void nc_exl3_hist_experts_kernel(
     const int32_t* __restrict__ topk_ids, // [total_pairs]
     int32_t* __restrict__ out_counts,     // [E]
     int total_pairs,
-    int E)
+    int E,
+    int max_expert_pairs = 0)             // upper bound of one expert's pairs (M); 0 = assume total_pairs
 {
     __shared__ uint32_t s_cnt_w_u32[8][256]; // 8 KiB warp-privatized uint16 histogram
     __shared__ int32_t  s_cnt[EXL3_PREFILL_LDS_MAX_E];
@@ -8576,7 +8666,7 @@ void nc_exl3_hist_experts_kernel(
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const bool use_warp_hist = (E <= 512 && total_pairs <= 65535);
+    const bool use_warp_hist = (E <= 512 && (max_expert_pairs > 0 ? max_expert_pairs : total_pairs) <= 65535);
 
     if (use_warp_hist) {
         const int e_pairs = (E + 1) >> 1;
@@ -9248,6 +9338,22 @@ static size_t nc_exl3_tiled_ws_bytes(
          + align256(size_t(kg2) * tp * size_t(L) * partial_bytes); // global d_partials (60 MiB FP16 / 120 MiB FP32 @ 40960)
 }
 
+// Workspace of the untiled (all pairs at once) prefill layout; the fused W1->W2 path has its own.
+static size_t nc_exl3_untiled_ws_bytes(
+    size_t tp, int E, int L, int FF, int tile_m, int kg2, bool use_wmma, bool use_tm128) noexcept
+{
+    auto align256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
+    const size_t mt = std::min(tp, size_t(E) + tp / size_t(tile_m));
+    const size_t n_bkt = use_tm128 ? 4ULL : 3ULL;
+    const size_t extra_nm = use_wmma ? (align256(n_bkt * sizeof(int32_t)) + n_bkt * align256(mt * sizeof(int32_t))) : 0ULL;
+    return align256(sizeof(int32_t))
+         + 3ULL * align256(mt * sizeof(int32_t))
+         + align256(mt * size_t(tile_m) * sizeof(int32_t))
+         + extra_nm
+         + align256(tp * size_t(FF) * sizeof(half))
+         + align256(size_t(kg2) * tp * size_t(L) * sizeof(float));
+}
+
 struct Exl3PrefillCtx {
     int E = 0;
     int L = 0;
@@ -9341,7 +9447,7 @@ static bool nc_exl3_rocb_g8_hybrid_dispatch(
 
     // 1) Histogram expert counts across the full M prefill super-batch
     nc_exl3_hist_experts_kernel<<<1, 256, 0, compute_stream>>>(
-        d_topk_ids, d_counts, static_cast<int>(tp), E);
+        d_topk_ids, d_counts, static_cast<int>(tp), E, M);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 
     std::vector<int32_t> h_counts(static_cast<size_t>(E), 0);
@@ -9871,6 +9977,20 @@ inline Exl3ExpertOffsets compute_exl3_expert_offsets(
 }
 
 } // namespace
+
+size_t NemoChonkMoePool::exl3_prefill_1pass_ws_bytes(int M, int K, int E, int L, int FF) noexcept
+{
+    if (M <= 0 || K <= 0 || E <= 0 || L <= 0 || FF <= 0) return 0;
+    const size_t tp = size_t(M) * size_t(K);
+    const bool tm128 = nc_exl3_env_pf_tm128() && M >= 1024 && (L & 127) == 0 && (FF & 127) == 0;
+    const int  tile_m = tm128 ? EXL3_PF_TILE_M_128 : EXL3_PF_TILE_M;
+    const size_t untiled = nc_exl3_untiled_ws_bytes(tp, E, L, FF, tile_m, 1, true, tm128);
+    const int tiled_mode = nc_exl3_env_pf_tiled_mode();
+    const size_t gp_cap  = size_t(nc_exl3_env_pf_max_grp_pairs());
+    if (!(tiled_mode == 1 || (tiled_mode < 0 && M >= 2048)) || tp <= gp_cap) return untiled;
+    const size_t partial_bytes = (tm128 && nc_exl3_env_pf_partials_f16()) ? sizeof(half) : sizeof(float);
+    return std::min(untiled, nc_exl3_tiled_ws_bytes(tp, E, L, FF, tile_m, 1, gp_cap, partial_bytes));
+}
 
 NemoChonkMoePool::~NemoChonkMoePool() {
     release();
@@ -15779,14 +15899,7 @@ static inline void nc_exl3_wmma_prefill_body(
                  + align256(tp * sizeof(int32_t))
                  + align256(tp * size_t(L) * sizeof(float));
         }
-        const size_t n_bkt = use_tm128 ? 4ULL : 3ULL;
-        const size_t extra_nm = use_wmma ? (align256(n_bkt * sizeof(int32_t)) + n_bkt * align256(mt * sizeof(int32_t))) : 0ULL;
-        return align256(sizeof(int32_t))
-             + 3ULL * align256(mt * sizeof(int32_t))
-             + align256(mt * size_t(tile_m) * sizeof(int32_t))
-             + extra_nm
-             + align256(tp * size_t(FF) * sizeof(half))
-             + align256(size_t(kg2) * tp * size_t(L) * sizeof(float));
+        return nc_exl3_untiled_ws_bytes(tp, E, L, FF, tile_m, kg2, use_wmma, use_tm128);
     };
     auto chunk_ws_bytes_tiled = [&](int mc, int kg2, size_t gp_cap) noexcept -> size_t {
         return nc_exl3_tiled_ws_bytes(size_t(mc) * size_t(K), E, L, FF, tile_m, kg2, gp_cap, tiled_partial_bytes);
@@ -15895,7 +16008,7 @@ static inline void nc_exl3_wmma_prefill_body(
 
             nemochonk_exl3_moe_tile_prefill_kernel<EXL3_PF_FUSED_TILE_M><<<1, 256, 0, compute_stream>>>(
                 ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base,
-                tp, E, mt, d_nm_cnt, d_nm1_idx, d_nm2_idx, nullptr, d_pair_to_slot);
+                tp, E, mt, d_nm_cnt, d_nm1_idx, d_nm2_idx, nullptr, d_pair_to_slot, nullptr, nullptr, mc);
             HF_CUDA_CHECK(cudaPeekAtLastError());
 
             const Exl3GroupPlanView plan_base{d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base, nullptr};
@@ -16068,6 +16181,10 @@ static inline void nc_exl3_wmma_prefill_body(
             const bool use_bm256 = env_bm256 && use_tm128 && use_bf && !use_pf_nt && w1_mode != 0 && w2_mode != 0;
             const int  split_bm  = !use_tm128 ? 0 : (use_bm256 ? 3 : env_split_bm);
             const bool use_pf_atomic_y = env_pf_atomic_y && use_tm128;
+            // Balance partly filled 64-row blocks over all warps (bit-identical output, see
+            // nc_exl3_db_swap_strips). Off by default until A/B-timed on the GPU.
+            static const bool env_strip_bal = parse_bool_env("NEFON_EXL3_MOE_PF_STRIP_BAL", false);
+            const bool use_strip_bal = env_strip_bal && use_tm128 && use_bf && !use_pf_nt;
 
             int32_t* d_grp_local_base = reinterpret_cast<int32_t*>(carve_ws(size_t(mt) * sizeof(int32_t)));
             int32_t* d_grp_cnt        = reinterpret_cast<int32_t*>(carve_ws(size_t(max_groups) * sizeof(int32_t)));
@@ -16082,11 +16199,11 @@ static inline void nc_exl3_wmma_prefill_body(
             if (use_tm128) {
                 nemochonk_exl3_moe_tile_prefill_kernel<EXL3_PF_TILE_M_128><<<1, 256, 0, compute_stream>>>(
                     ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base,
-                    tp, E, mt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, d_tile_ord);
+                    tp, E, mt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, d_tile_ord, mc);
             } else {
                 nemochonk_exl3_moe_tile_prefill_kernel<EXL3_PF_TILE_M><<<1, 256, 0, compute_stream>>>(
                     ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base,
-                    tp, E, mt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                    tp, E, mt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, mc);
             }
             HF_CUDA_CHECK(cudaPeekAtLastError());
 
@@ -16132,6 +16249,13 @@ static inline void nc_exl3_wmma_prefill_body(
                         with_bits(w1_mode, bm_tag, [&](auto bits_tag, auto bm) {
                             constexpr int BITS = decltype(bits_tag)::value;
                             constexpr int BM   = decltype(bm)::value;
+                            if constexpr (BM == 0 && BF && !NT) {
+                                if (use_strip_bal) {
+                                    nemochonk_exl3_moe_w1_wmma_db_kernel<BITS, BM, NT, BF, EXL3_PF_TILE_M_128, true><<<dim3(FF >> 7, grid_u), 256, 0, compute_stream>>>(
+                                        d_x_rot_grp, pv, d_experts, d_a1_rot_grp, L, FF, E, clamp_scale_pf);
+                                    return;
+                                }
+                            }
                             nemochonk_exl3_moe_w1_wmma_db_kernel<BITS, BM, NT, BF, EXL3_PF_TILE_M_128><<<dim3(FF >> 7, grid_u), (BM == 256) ? 512 : 256, 0, compute_stream>>>(
                                 d_x_rot_grp, pv, d_experts, d_a1_rot_grp, L, FF, E, clamp_scale_pf);
                         });
@@ -16144,6 +16268,13 @@ static inline void nc_exl3_wmma_prefill_body(
                         with_bits(w2_mode, bm_tag, [&](auto bits_tag, auto bm) {
                             constexpr int BITS = decltype(bits_tag)::value;
                             constexpr int BM   = decltype(bm)::value;
+                            if constexpr (BM == 0 && BF && !NT) {
+                                if (use_strip_bal) {
+                                    nemochonk_exl3_moe_w2_wmma_db_kernel<BITS, BM, NT, BF, EXL3_PF_TILE_M_128, true><<<dim3(L >> 7, k_grid2, grid_u), 256, 0, compute_stream>>>(
+                                        d_a1_rot_grp, pv, d_experts, d_w2_dst, FF, L, tp, E, k_grid2, w2_out, w_slice, K);
+                                    return;
+                                }
+                            }
                             nemochonk_exl3_moe_w2_wmma_db_kernel<BITS, BM, NT, BF, EXL3_PF_TILE_M_128><<<dim3(L >> 7, k_grid2, grid_u), (BM == 256) ? 512 : 256, 0, compute_stream>>>(
                                 d_a1_rot_grp, pv, d_experts, d_w2_dst, FF, L, tp, E, k_grid2, w2_out, w_slice, K);
                         });
@@ -16301,7 +16432,7 @@ static inline void nc_exl3_wmma_prefill_body(
             if (use_tm128) {
                 nemochonk_exl3_moe_tile_prefill_kernel<EXL3_PF_TILE_M_128><<<1, 256, 0, compute_stream>>>(
                     ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base,
-                    tp, E, mt, d_nm_cnt, d_nm1_idx, d_nm2_idx, d_nm34_idx, nullptr, d_nm58_idx);
+                    tp, E, mt, d_nm_cnt, d_nm1_idx, d_nm2_idx, d_nm34_idx, nullptr, d_nm58_idx, nullptr, mc);
                 HF_CUDA_CHECK(cudaPeekAtLastError());
                 nemochonk_exl3_moe_prefill_prerot_x_kernel<EXL3_PF_TILE_M_128, false><<<dim3(mt, L >> 7), 256, 0, compute_stream>>>(
                     x_slice, plan_view, d_experts, d_x_rot_pf, L, K, E);
@@ -16310,7 +16441,7 @@ static inline void nc_exl3_wmma_prefill_body(
                 // 1) GPU tiled grouping with TILE_M = 64 + compact tile_base + MAX_NM bucket lists (1, 2, 3..4)
                 nemochonk_exl3_moe_tile_prefill_kernel<EXL3_PF_TILE_M><<<1, 256, 0, compute_stream>>>(
                     ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base,
-                    tp, E, mt, d_nm_cnt, d_nm1_idx, d_nm2_idx, d_nm34_idx, nullptr, nullptr);
+                    tp, E, mt, d_nm_cnt, d_nm1_idx, d_nm2_idx, d_nm34_idx, nullptr, nullptr, nullptr, mc);
                 HF_CUDA_CHECK(cudaPeekAtLastError());
 
                 // 2) Pre-rotate x ONCE per (tile, slot) into compact [u][kb][m][128] (aliases d_partials!)
@@ -16532,7 +16663,8 @@ static inline void nc_exl3_wmma_prefill_body(
         } else {
             // 1) Legacy TILE_M=8 GPU tiled grouping (NEFON_EXL3_PREFILL_WMMA=0 A/B fallback)
             nemochonk_exl3_moe_tile_prefill_kernel<EXL3_GRP_MAX_M><<<1, 256, 0, compute_stream>>>(
-                ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, nullptr, tp, E, mt);
+                ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, nullptr, tp, E, mt,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, mc);
             HF_CUDA_CHECK(cudaPeekAtLastError());
 
             // 2) Grouped W1 + ClampedReLU2 + WHT-128 (scalar fdot2, TILE_M=8)

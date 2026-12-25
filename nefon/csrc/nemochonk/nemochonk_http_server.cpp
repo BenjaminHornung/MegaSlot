@@ -5776,6 +5776,7 @@ void NemoChonkHttpServer::run() {
             {"verify_k_max", engine_.verify_k_max()},
             {"verify_capacity", engine_.verify_capacity()},
             {"model_id", cfg_.model_id},
+            {"model_path", engine_.model_dir()},
             {"runtime_loras", engine_.runtime_lora_names()},
             {"runtime_lora_phases", rt_phases},
             {"active_lora", lora_snap.name},

@@ -38,6 +38,19 @@ namespace v7_rdna3 {
 
 namespace {
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+__device__ __forceinline__ bool dh16_early_stopped(const int32_t* d_early_stop) noexcept {
+    if (d_early_stop == nullptr) return false;
+    const int st = __builtin_amdgcn_readfirstlane(
+        __scoped_atomic_load_n(const_cast<int32_t*>(d_early_stop), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT));
+    return st != 0;
+}
+#else
+__device__ __forceinline__ bool dh16_early_stopped(const int32_t* d_early_stop) noexcept {
+    return d_early_stop != nullptr && *reinterpret_cast<const volatile int32_t*>(d_early_stop) != 0;
+}
+#endif
+
 using v4i = int __attribute__((ext_vector_type(4)));
 using v8i = int __attribute__((ext_vector_type(8)));
 
@@ -1296,8 +1309,10 @@ draft_head_16k_stage1_kernel(
     uint32_t num_part_wgs,
     uint32_t mask_reserved_992_995,
     int32_t banned_tok,
-    int32_t banned_tok2)
+    int32_t banned_tok2,
+    const int32_t* d_early_stop)
 {
+    if (dh16_early_stopped(d_early_stop)) return;
     using WF = draft_head_16k::WeightFormat;
     constexpr bool kIsExl3 = (FMT == WF::Exl3_6b || FMT == WF::Exl3_5b || FMT == WF::Exl3_4b);
     constexpr uint32_t kBpw =
@@ -1506,8 +1521,10 @@ draft_head_16k_stage2_kernel(
     uint32_t num_part_wgs,
     uint32_t need_prob,
     int32_t* __restrict__ d_argmax_global_out,
-    float* __restrict__ d_prob_out)
+    float* __restrict__ d_prob_out,
+    const int32_t* d_early_stop)
 {
+    if (dh16_early_stopped(d_early_stop)) return;
     const uint32_t lane = threadIdx.x;
     const uint32_t m_idx = blockIdx.x;
     const uint32_t base = m_idx * num_part_wgs;
@@ -1768,7 +1785,8 @@ inline hipError_t launch_dh16_stage1(
     uint32_t mask_reserved_992_995,
     int32_t banned_tok,
     int32_t banned_tok2,
-    hipStream_t stream) noexcept
+    hipStream_t stream,
+    const int32_t* d_early_stop) noexcept
 {
     const dim3 grid(num_part_wgs, chunk_m, 1u);
     const dim3 block(128u, 1u, 1u);
@@ -1776,7 +1794,7 @@ inline hipError_t launch_dh16_stage1(
         draft_head_16k_stage1_kernel<FMT>, grid, block, 0, stream,
         d_weights, d_row_scale, d_local_to_global, d_h_chunk,
         D, draft_vocab, need_prob, num_part_wgs,
-        mask_reserved_992_995, banned_tok, banned_tok2);
+        mask_reserved_992_995, banned_tok, banned_tok2, d_early_stop);
     return hipGetLastError();
 }
 
@@ -1795,7 +1813,8 @@ int launch_draft_head_16k_argmax_prob(
     cudaStream_t stream,
     bool mask_reserved_992_995,
     int32_t banned_tok,
-    int32_t banned_tok2)
+    int32_t banned_tok2,
+    const int32_t* d_early_stop)
 #else
 int launch_draft_head_16k_argmax_prob(
     const void* d_weights,
@@ -1809,7 +1828,8 @@ int launch_draft_head_16k_argmax_prob(
     hipStream_t stream,
     bool mask_reserved_992_995,
     int32_t banned_tok,
-    int32_t banned_tok2)
+    int32_t banned_tok2,
+    const int32_t* d_early_stop)
 #endif
 {
     using WF = draft_head_16k::WeightFormat;
@@ -1862,49 +1882,49 @@ int launch_draft_head_16k_argmax_prob(
                 err = launch_dh16_stage1<WF::Bf16>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
                     chunk_m, uD, uV, need_prob, num_part_wgs,
-                    uMaskRes, banned_tok, banned_tok2, stream);
+                    uMaskRes, banned_tok, banned_tok2, stream, d_early_stop);
                 break;
             case WF::Fp16:
                 err = launch_dh16_stage1<WF::Fp16>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
                     chunk_m, uD, uV, need_prob, num_part_wgs,
-                    uMaskRes, banned_tok, banned_tok2, stream);
+                    uMaskRes, banned_tok, banned_tok2, stream, d_early_stop);
                 break;
             case WF::Int8:
                 err = launch_dh16_stage1<WF::Int8>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
                     chunk_m, uD, uV, need_prob, num_part_wgs,
-                    uMaskRes, banned_tok, banned_tok2, stream);
+                    uMaskRes, banned_tok, banned_tok2, stream, d_early_stop);
                 break;
             case WF::Fp8E4M3:
                 err = launch_dh16_stage1<WF::Fp8E4M3>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
                     chunk_m, uD, uV, need_prob, num_part_wgs,
-                    uMaskRes, banned_tok, banned_tok2, stream);
+                    uMaskRes, banned_tok, banned_tok2, stream, d_early_stop);
                 break;
             case WF::Fp8E5M2:
                 err = launch_dh16_stage1<WF::Fp8E5M2>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
                     chunk_m, uD, uV, need_prob, num_part_wgs,
-                    uMaskRes, banned_tok, banned_tok2, stream);
+                    uMaskRes, banned_tok, banned_tok2, stream, d_early_stop);
                 break;
             case WF::Exl3_6b:
                 err = launch_dh16_stage1<WF::Exl3_6b>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
                     chunk_m, uD, uV, need_prob, num_part_wgs,
-                    uMaskRes, banned_tok, banned_tok2, stream);
+                    uMaskRes, banned_tok, banned_tok2, stream, d_early_stop);
                 break;
             case WF::Exl3_5b:
                 err = launch_dh16_stage1<WF::Exl3_5b>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
                     chunk_m, uD, uV, need_prob, num_part_wgs,
-                    uMaskRes, banned_tok, banned_tok2, stream);
+                    uMaskRes, banned_tok, banned_tok2, stream, d_early_stop);
                 break;
             case WF::Exl3_4b:
                 err = launch_dh16_stage1<WF::Exl3_4b>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk,
                     chunk_m, uD, uV, need_prob, num_part_wgs,
-                    uMaskRes, banned_tok, banned_tok2, stream);
+                    uMaskRes, banned_tok, banned_tok2, stream, d_early_stop);
                 break;
         }
         if (err != hipSuccess) {
@@ -1915,7 +1935,7 @@ int launch_draft_head_16k_argmax_prob(
             dim3(chunk_m, 1u, 1u),
             dim3(kWaveSize, 1u, 1u),
             0, stream,
-            num_part_wgs, need_prob, argmax_chunk, prob_chunk);
+            num_part_wgs, need_prob, argmax_chunk, prob_chunk, d_early_stop);
         if (hipGetLastError() != hipSuccess) {
             return -1;
         }
