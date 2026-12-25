@@ -4,8 +4,10 @@
 #include "kernel_contract.cuh"
 #include "muse_glimmer_kernels.cuh"
 #include "safetensors_loader.hpp"
+#include "server_helpers.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -129,6 +131,7 @@ void MuseGlimmerEngine::release() {
     d_exl3_x_f16_ = nullptr;
     d_exl3_scratch_ = nullptr;
     arena_.release();
+    clear_host_prefix_cache();
     layers_.clear();
     history_ids_.clear();
     cur_pos_ = 0;
@@ -346,6 +349,14 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     // SWA ring capacity must be >= sliding_window + max_chunk_ (+ slack) so storing M <= max_chunk_
     // KV tokens before attention never overwrites tokens still inside query m=0's sliding window.
     swa_cap_     = std::min(sw_base + max_chunk_ + kSwaRingSlack, max_seq_len_);
+    host_prefix_budget_bytes_ = opt.prefix_ring_bytes;
+    if (const char* env_mb = std::getenv("NEFON_MUSE_HOST_PREFIX_MB"); env_mb && env_mb[0] != '\0') {
+        host_prefix_budget_bytes_ = static_cast<size_t>(std::max(0LL, std::atoll(env_mb))) << 20;
+    }
+    if (host_prefix_budget_bytes_ > 0) {
+        std::fprintf(stderr, "[MuseGlimmerEngine] Host-RAM prefix snapshot cache enabled (lazy budget=%.2f GiB)\n",
+                     double(host_prefix_budget_bytes_) / (1024.0 * 1024.0 * 1024.0));
+    }
     max_batch_slots_ = use_kvarn_global_ ? 1 : std::clamp(opt.max_batch_slots, 1, 32);
     if (!use_kvarn_global_) {
         if (const char* mb_env = std::getenv("NEFON_MUSE_MAX_BATCH")) {
@@ -1062,8 +1073,449 @@ bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_raw_pos) {
     return false;
 }
 
+bool MuseGlimmerEngine::can_reuse_prefix(int new_raw_pos) const {
+    const int cur = cur_pos_;
+    const int cur_raw = static_cast<int>(history_ids_.size());
+    if (new_raw_pos < 0 || new_raw_pos > cur_raw) return false;
+    const int trim = cur_raw - new_raw_pos;
+    const int new_pos = cur - trim;
+    if (use_kvarn_global_ && (new_pos & 127) != 0 && (cur >> 7) != (new_pos >> 7)) {
+        return false;
+    }
+    if (new_pos < 0 || new_pos > cur) return false;
+    const int slack = std::max(32, swa_cap_ - ((cfg_.sliding_window > 0) ? cfg_.sliding_window : 2048));
+    if (new_pos == cur || cur <= swa_cap_ || (cur - new_pos) <= slack) return true;
+    if (swa_ckpt_pos_ > 0 && new_pos <= swa_ckpt_pos_ && (swa_ckpt_pos_ - new_pos) <= slack) return true;
+    for (int ci = static_cast<int>(swa_ckpts_.size()) - 1; ci >= 0; --ci) {
+        const auto& ck = swa_ckpts_[size_t(ci)];
+        if (ck.pos > 0 && new_pos <= ck.pos && (ck.pos - new_pos) <= slack) return true;
+    }
+    return false;
+}
+
 bool MuseGlimmerEngine::try_reuse_prefix(int new_pos) {
     return try_reuse_prefix_slot(0, new_pos);
+}
+
+void MuseGlimmerEngine::clear_host_prefix_cache() {
+    host_prefix_cache_.clear();
+    host_prefix_used_bytes_.store(0, std::memory_order_relaxed);
+    host_prefix_count_.store(0, std::memory_order_relaxed);
+}
+
+bool MuseGlimmerEngine::stash_active_prefix(
+    const std::vector<uint8_t>* df2_kv, int df2_pos,
+    const std::vector<uint8_t>* df2_ckpt_kv, int df2_ckpt_pos,
+    uint64_t protect_snap_id)
+{
+    if (!initialized_ || host_prefix_budget_bytes_ == 0 || cur_pos_ < 512 || history_ids_.empty()) {
+        return false;
+    }
+    HF_CUDA_CHECK(cudaSetDevice(device_id_));
+
+    const int cpos = cur_pos_;
+    const int n_swa = std::max(1, cfg_.num_swa_layers);
+    const int n_glob = std::max(1, cfg_.num_global_layers);
+    const int KVD = cfg_.kv_dim();
+    const int hkv = cfg_.num_kv_heads;
+    const int needed_pages = (cpos + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE;
+    const int n_pages = std::min(static_cast<int>(slot_page_tables_[0].size()), needed_pages);
+    const int tail_toks = use_kvarn_global_ ? (cpos & 127) : 0;
+    const size_t swa_bytes = size_t(n_swa) * 2ULL * size_t(swa_cap_) * size_t(KVD) * sizeof(__half);
+    const int swa_slack_toks = std::max(32, swa_cap_ - ((cfg_.sliding_window > 0) ? cfg_.sliding_window : 2048));
+    const bool keep_ckpt = (swa_ckpt_pos_ > 0 && !swa_ckpt_buf_.empty() &&
+                            swa_ckpt_buf_.size() == swa_bytes &&
+                            (cpos - swa_ckpt_pos_) > swa_slack_toks);
+    size_t glob_bytes = 0;
+    size_t tail_bytes = 0;
+    size_t pkey_bytes = 0;
+    if (use_kvarn_global_) {
+        const size_t tile_stride = size_t(hkv) * size_t(kvarn_layout_.tile_bytes);
+        glob_bytes = size_t(n_glob) * size_t(n_pages) * tile_stride;
+        if (tail_toks > 0) tail_bytes = size_t(n_glob) * 2ULL * size_t(tail_toks) * size_t(KVD) * sizeof(__half);
+        if (d_global_kvarn_page_keys_ != nullptr && n_pages > 0) {
+            pkey_bytes = size_t(n_glob) * size_t(n_pages) * size_t(KVD) * sizeof(__half);
+        }
+    } else if (kv_int8_) {
+        const size_t per_page = 2ULL * size_t(MG_KV_PAGE_SIZE) * (size_t(KVD) + size_t(hkv) * sizeof(float));
+        glob_bytes = size_t(n_glob) * size_t(n_pages) * per_page;
+    } else {
+        const size_t per_page = 2ULL * size_t(MG_KV_PAGE_SIZE) * size_t(KVD) * sizeof(__half);
+        glob_bytes = size_t(n_glob) * size_t(n_pages) * per_page;
+    }
+    const size_t est_bytes =
+        history_ids_.size() * sizeof(int64_t) +
+        swa_bytes + (keep_ckpt ? swa_bytes : 0ULL) +
+        glob_bytes + tail_bytes + pkey_bytes +
+        (df2_kv ? df2_kv->size() : 0ULL) +
+        (df2_ckpt_kv ? df2_ckpt_kv->size() : 0ULL);
+    if (est_bytes > host_prefix_budget_bytes_) {
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    HostPrefixSnapshot snap;
+    snap.id = host_prefix_next_id_++;
+    snap.last_use_seq = ++host_prefix_use_seq_;
+    snap.cur_pos = cpos;
+    snap.last_prefill_compressed_from = last_prefill_compressed_from_;
+    snap.n_pages = n_pages;
+    snap.history_ids = history_ids_;
+    if (keep_ckpt) {
+        snap.swa_ckpt_pos = swa_ckpt_pos_;
+        snap.swa_ckpt_raw_pos = swa_ckpt_raw_pos_;
+        snap.swa_ckpt_kv = swa_ckpt_buf_;
+    }
+
+    // Copy SWA ring (async) + Global KV pages/tail/page_keys (async), then single sync.
+    snap.swa_kv.resize(swa_bytes);
+    {
+        const size_t swa_layer_stride = size_t(max_batch_slots_) * size_t(swa_cap_) * size_t(KVD);
+        const size_t kv_bytes = size_t(swa_cap_) * size_t(KVD) * sizeof(__half);
+        size_t off = 0;
+        for (int s = 0; s < n_swa; ++s) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(snap.swa_kv.data() + off,
+                d_swa_k_cache_ + size_t(s) * swa_layer_stride, kv_bytes, cudaMemcpyDeviceToHost, stream_));
+            off += kv_bytes;
+            HF_CUDA_CHECK(cudaMemcpyAsync(snap.swa_kv.data() + off,
+                d_swa_v_cache_ + size_t(s) * swa_layer_stride, kv_bytes, cudaMemcpyDeviceToHost, stream_));
+            off += kv_bytes;
+        }
+    }
+    if (glob_bytes > 0) snap.global_kv.resize(glob_bytes);
+    if (tail_bytes > 0) snap.global_tail.resize(tail_bytes);
+    if (pkey_bytes > 0) snap.global_page_keys.resize(pkey_bytes);
+
+    if (n_pages > 0 || tail_toks > 0) {
+        const size_t glob_pool_toks = size_t(num_global_pages_) * size_t(MG_KV_PAGE_SIZE);
+        const size_t glob_layer_stride = glob_pool_toks * size_t(KVD);
+        const size_t glob_s_stride = glob_pool_toks * size_t(hkv);
+        size_t g_off = 0, t_off = 0, pk_off = 0;
+        for (int g = 0; g < n_glob; ++g) {
+            if (use_kvarn_global_) {
+                const size_t tile_stride = size_t(hkv) * size_t(kvarn_layout_.tile_bytes);
+                const size_t layer_tile_stride = size_t(num_global_pages_) * tile_stride;
+                const size_t pk_bytes_per_page = size_t(KVD) * sizeof(__half);
+                for (int p = 0; p < n_pages; ++p) {
+                    const int32_t pid = slot_page_tables_[0][size_t(p)];
+                    HF_CUDA_CHECK(cudaMemcpyAsync(snap.global_kv.data() + g_off,
+                        d_global_kvarn_tiles_ + size_t(g) * layer_tile_stride + size_t(pid) * tile_stride,
+                        tile_stride, cudaMemcpyDeviceToHost, stream_));
+                    g_off += tile_stride;
+                    if (pkey_bytes > 0) {
+                        HF_CUDA_CHECK(cudaMemcpyAsync(snap.global_page_keys.data() + pk_off,
+                            d_global_kvarn_page_keys_ + (size_t(g) * size_t(num_global_pages_) + size_t(pid)) * size_t(KVD),
+                            pk_bytes_per_page, cudaMemcpyDeviceToHost, stream_));
+                        pk_off += pk_bytes_per_page;
+                    }
+                }
+                if (tail_toks > 0) {
+                    const size_t tb = size_t(tail_toks) * size_t(KVD) * sizeof(__half);
+                    const size_t tail_layer_stride = size_t(MG_KV_PAGE_SIZE) * size_t(KVD);
+                    HF_CUDA_CHECK(cudaMemcpyAsync(snap.global_tail.data() + t_off,
+                        d_global_kvarn_tail_k_ + size_t(g) * tail_layer_stride, tb, cudaMemcpyDeviceToHost, stream_));
+                    t_off += tb;
+                    HF_CUDA_CHECK(cudaMemcpyAsync(snap.global_tail.data() + t_off,
+                        d_global_kvarn_tail_v_ + size_t(g) * tail_layer_stride, tb, cudaMemcpyDeviceToHost, stream_));
+                    t_off += tb;
+                }
+            } else {
+                for (int p = 0; p < n_pages; ++p) {
+                    const int32_t pid = slot_page_tables_[0][size_t(p)];
+                    const size_t tok_off = size_t(pid) * size_t(MG_KV_PAGE_SIZE);
+                    if (kv_int8_) {
+                        const size_t nb = size_t(MG_KV_PAGE_SIZE) * size_t(KVD);
+                        const size_t sb = size_t(MG_KV_PAGE_SIZE) * size_t(hkv) * sizeof(float);
+                        HF_CUDA_CHECK(cudaMemcpyAsync(snap.global_kv.data() + g_off,
+                            d_global_k_cache_i8_ + size_t(g) * glob_layer_stride + tok_off * size_t(KVD),
+                            nb, cudaMemcpyDeviceToHost, stream_)); g_off += nb;
+                        HF_CUDA_CHECK(cudaMemcpyAsync(snap.global_kv.data() + g_off,
+                            d_global_v_cache_i8_ + size_t(g) * glob_layer_stride + tok_off * size_t(KVD),
+                            nb, cudaMemcpyDeviceToHost, stream_)); g_off += nb;
+                        HF_CUDA_CHECK(cudaMemcpyAsync(snap.global_kv.data() + g_off,
+                            d_global_k_scale_ + size_t(g) * glob_s_stride + tok_off * size_t(hkv),
+                            sb, cudaMemcpyDeviceToHost, stream_)); g_off += sb;
+                        HF_CUDA_CHECK(cudaMemcpyAsync(snap.global_kv.data() + g_off,
+                            d_global_v_scale_ + size_t(g) * glob_s_stride + tok_off * size_t(hkv),
+                            sb, cudaMemcpyDeviceToHost, stream_)); g_off += sb;
+                    } else {
+                        const size_t nb = size_t(MG_KV_PAGE_SIZE) * size_t(KVD) * sizeof(__half);
+                        HF_CUDA_CHECK(cudaMemcpyAsync(snap.global_kv.data() + g_off,
+                            d_global_k_cache_ + size_t(g) * glob_layer_stride + tok_off * size_t(KVD),
+                            nb, cudaMemcpyDeviceToHost, stream_)); g_off += nb;
+                        HF_CUDA_CHECK(cudaMemcpyAsync(snap.global_kv.data() + g_off,
+                            d_global_v_cache_ + size_t(g) * glob_layer_stride + tok_off * size_t(KVD),
+                            nb, cudaMemcpyDeviceToHost, stream_)); g_off += nb;
+                    }
+                }
+            }
+        }
+    }
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    if (df2_kv != nullptr && !df2_kv->empty() && df2_pos > 0) {
+        snap.df2_pos = df2_pos;
+        snap.df2_kv = *df2_kv;
+    }
+    if (df2_ckpt_kv != nullptr && !df2_ckpt_kv->empty() && df2_ckpt_pos > 0) {
+        snap.df2_ckpt_pos = df2_ckpt_pos;
+        snap.df2_ckpt_kv = *df2_ckpt_kv;
+    }
+
+    // Deduplicate against an older snapshot of the same conversation thread (never replace protect_snap_id).
+    size_t protected_bytes = 0;
+    std::vector<const std::vector<int64_t>*> existing_hists;
+    std::vector<size_t> hist_to_cache_idx;
+    existing_hists.reserve(host_prefix_cache_.size());
+    hist_to_cache_idx.reserve(host_prefix_cache_.size());
+    for (size_t i = 0; i < host_prefix_cache_.size(); ++i) {
+        if (protect_snap_id != 0 && host_prefix_cache_[i].id == protect_snap_id) {
+            protected_bytes = host_prefix_cache_[i].approx_bytes();
+            continue;
+        }
+        existing_hists.push_back(&host_prefix_cache_[i].history_ids);
+        hist_to_cache_idx.push_back(i);
+    }
+    const size_t dup_sub = hf::find_superseded_host_prefix(existing_hists, snap.history_ids, 512);
+    size_t used_now = host_prefix_used_bytes_.load(std::memory_order_relaxed);
+    if (dup_sub != static_cast<size_t>(-1)) {
+        const size_t dup_idx = hist_to_cache_idx[dup_sub];
+        used_now -= host_prefix_cache_[dup_idx].approx_bytes();
+        host_prefix_cache_.erase(host_prefix_cache_.begin() + static_cast<ptrdiff_t>(dup_idx));
+    }
+
+    // Allow transient headroom for protect_snap_id because the caller is about to pop it via restore_host_prefix().
+    const size_t effective_budget = host_prefix_budget_bytes_ + protected_bytes;
+    const size_t new_bytes = snap.approx_bytes();
+    while (!host_prefix_cache_.empty() && used_now + new_bytes > effective_budget) {
+        std::vector<hf::HostPrefixMeta> metas;
+        std::vector<size_t> meta_to_cache_idx;
+        metas.reserve(host_prefix_cache_.size());
+        meta_to_cache_idx.reserve(host_prefix_cache_.size());
+        for (size_t i = 0; i < host_prefix_cache_.size(); ++i) {
+            const auto& e = host_prefix_cache_[i];
+            if (protect_snap_id != 0 && e.id == protect_snap_id) continue;
+            metas.push_back(hf::HostPrefixMeta{e.id, e.last_use_seq, e.cur_pos, e.approx_bytes()});
+            meta_to_cache_idx.push_back(i);
+        }
+        const size_t victim_sub = hf::select_host_prefix_eviction_victim(metas);
+        if (victim_sub == static_cast<size_t>(-1)) break;
+        const size_t victim = meta_to_cache_idx[victim_sub];
+        used_now -= host_prefix_cache_[victim].approx_bytes();
+        host_prefix_cache_.erase(host_prefix_cache_.begin() + static_cast<ptrdiff_t>(victim));
+    }
+    if (used_now + new_bytes > effective_budget) {
+        host_prefix_used_bytes_.store(used_now, std::memory_order_relaxed);
+        host_prefix_count_.store(host_prefix_cache_.size(), std::memory_order_relaxed);
+        return false;
+    }
+
+    used_now += new_bytes;
+    host_prefix_cache_.push_back(std::move(snap));
+    host_prefix_used_bytes_.store(used_now, std::memory_order_relaxed);
+    host_prefix_count_.store(host_prefix_cache_.size(), std::memory_order_relaxed);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr,
+        "[MuseGlimmerEngine] Stashed host prefix snapshot #%llu (%d tok, %zu raw, %.1f MiB in %.1f ms; cache=%zu entries, %.1f/%.1f MiB)\n",
+        static_cast<unsigned long long>(host_prefix_cache_.back().id), cpos,
+        host_prefix_cache_.back().history_ids.size(),
+        double(new_bytes) / (1024.0 * 1024.0), ms,
+        host_prefix_cache_.size(),
+        double(used_now) / (1024.0 * 1024.0),
+        double(host_prefix_budget_bytes_) / (1024.0 * 1024.0));
+    return true;
+}
+
+bool MuseGlimmerEngine::find_best_host_prefix(
+    const std::vector<int64_t>& prompt_ids, size_t min_lcp,
+    uint64_t& out_snap_id, size_t& out_raw_lcp) const
+{
+    out_snap_id = 0;
+    out_raw_lcp = 0;
+    if (!initialized_ || host_prefix_cache_.empty() || prompt_ids.size() <= 1) {
+        return false;
+    }
+    const size_t max_allowed = prompt_ids.size() - 1;
+    size_t best_lcp = 0;
+    uint64_t best_id = 0;
+    for (const auto& e : host_prefix_cache_) {
+        size_t lcp = hf::compute_token_lcp(e.history_ids, prompt_ids);
+        if (lcp > max_allowed) lcp = max_allowed;
+        if (lcp >= min_lcp && lcp > best_lcp) {
+            best_lcp = lcp;
+            best_id = e.id;
+        }
+    }
+    if (best_id == 0) return false;
+    out_snap_id = best_id;
+    out_raw_lcp = best_lcp;
+    return true;
+}
+
+bool MuseGlimmerEngine::restore_host_prefix(
+    uint64_t snap_id,
+    std::vector<uint8_t>* out_df2_kv, int* out_df2_pos,
+    std::vector<uint8_t>* out_df2_ckpt_kv, int* out_df2_ckpt_pos)
+{
+    if (!initialized_ || snap_id == 0) return false;
+    size_t idx = static_cast<size_t>(-1);
+    for (size_t i = 0; i < host_prefix_cache_.size(); ++i) {
+        if (host_prefix_cache_[i].id == snap_id) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == static_cast<size_t>(-1)) return false;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    HostPrefixSnapshot snap = std::move(host_prefix_cache_[idx]);
+    const size_t used_after = host_prefix_used_bytes_.load(std::memory_order_relaxed) - snap.approx_bytes();
+    host_prefix_cache_.erase(host_prefix_cache_.begin() + static_cast<ptrdiff_t>(idx));
+    host_prefix_used_bytes_.store(used_after, std::memory_order_relaxed);
+    host_prefix_count_.store(host_prefix_cache_.size(), std::memory_order_relaxed);
+
+    HF_CUDA_CHECK(cudaSetDevice(device_id_));
+    reset();
+    if (snap.cur_pos < 0 || snap.cur_pos > max_seq_len_) return false;
+    ensure_slot_pages(0, snap.cur_pos);
+    if (static_cast<int>(slot_page_tables_[0].size()) < snap.n_pages) {
+        reset();
+        return false;
+    }
+
+    const int n_swa = std::max(1, cfg_.num_swa_layers);
+    const int n_glob = std::max(1, cfg_.num_global_layers);
+    const int KVD = cfg_.kv_dim();
+    const int hkv = cfg_.num_kv_heads;
+    const int tail_toks = use_kvarn_global_ ? (snap.cur_pos & 127) : 0;
+
+    {
+        const size_t swa_layer_stride = size_t(max_batch_slots_) * size_t(swa_cap_) * size_t(KVD);
+        const size_t kv_bytes = size_t(swa_cap_) * size_t(KVD) * sizeof(__half);
+        size_t off = 0;
+        for (int s = 0; s < n_swa; ++s) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_swa_k_cache_ + size_t(s) * swa_layer_stride, snap.swa_kv.data() + off,
+                kv_bytes, cudaMemcpyHostToDevice, stream_));
+            off += kv_bytes;
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_swa_v_cache_ + size_t(s) * swa_layer_stride, snap.swa_kv.data() + off,
+                kv_bytes, cudaMemcpyHostToDevice, stream_));
+            off += kv_bytes;
+        }
+    }
+
+    if (snap.n_pages > 0 || tail_toks > 0) {
+        const size_t glob_pool_toks = size_t(num_global_pages_) * size_t(MG_KV_PAGE_SIZE);
+        const size_t glob_layer_stride = glob_pool_toks * size_t(KVD);
+        const size_t glob_s_stride = glob_pool_toks * size_t(hkv);
+        const bool restore_pkeys = (use_kvarn_global_ && d_global_kvarn_page_keys_ != nullptr &&
+                                    snap.n_pages > 0 &&
+                                    snap.global_page_keys.size() == size_t(n_glob) * size_t(snap.n_pages) * size_t(KVD) * sizeof(__half));
+        const size_t pk_bytes_per_page = size_t(KVD) * sizeof(__half);
+        size_t g_off = 0, t_off = 0, pk_off = 0;
+        for (int g = 0; g < n_glob; ++g) {
+            if (use_kvarn_global_) {
+                const size_t tile_stride = size_t(hkv) * size_t(kvarn_layout_.tile_bytes);
+                const size_t layer_tile_stride = size_t(num_global_pages_) * tile_stride;
+                for (int p = 0; p < snap.n_pages; ++p) {
+                    const int32_t pid = slot_page_tables_[0][size_t(p)];
+                    HF_CUDA_CHECK(cudaMemcpyAsync(
+                        d_global_kvarn_tiles_ + size_t(g) * layer_tile_stride + size_t(pid) * tile_stride,
+                        snap.global_kv.data() + g_off, tile_stride, cudaMemcpyHostToDevice, stream_));
+                    g_off += tile_stride;
+                    if (restore_pkeys) {
+                        HF_CUDA_CHECK(cudaMemcpyAsync(
+                            d_global_kvarn_page_keys_ + (size_t(g) * size_t(num_global_pages_) + size_t(pid)) * size_t(KVD),
+                            snap.global_page_keys.data() + pk_off, pk_bytes_per_page, cudaMemcpyHostToDevice, stream_));
+                        pk_off += pk_bytes_per_page;
+                    }
+                }
+                if (tail_toks > 0 && !snap.global_tail.empty()) {
+                    const size_t tb = size_t(tail_toks) * size_t(KVD) * sizeof(__half);
+                    const size_t tail_layer_stride = size_t(MG_KV_PAGE_SIZE) * size_t(KVD);
+                    HF_CUDA_CHECK(cudaMemcpyAsync(
+                        d_global_kvarn_tail_k_ + size_t(g) * tail_layer_stride,
+                        snap.global_tail.data() + t_off, tb, cudaMemcpyHostToDevice, stream_));
+                    t_off += tb;
+                    HF_CUDA_CHECK(cudaMemcpyAsync(
+                        d_global_kvarn_tail_v_ + size_t(g) * tail_layer_stride,
+                        snap.global_tail.data() + t_off, tb, cudaMemcpyHostToDevice, stream_));
+                    t_off += tb;
+                }
+            } else {
+                for (int p = 0; p < snap.n_pages; ++p) {
+                    const size_t tok_off = size_t(slot_page_tables_[0][size_t(p)]) * size_t(MG_KV_PAGE_SIZE);
+                    if (kv_int8_) {
+                        const size_t nb = size_t(MG_KV_PAGE_SIZE) * size_t(KVD);
+                        const size_t sb = size_t(MG_KV_PAGE_SIZE) * size_t(hkv) * sizeof(float);
+                        HF_CUDA_CHECK(cudaMemcpyAsync(
+                            d_global_k_cache_i8_ + size_t(g) * glob_layer_stride + tok_off * size_t(KVD),
+                            snap.global_kv.data() + g_off, nb, cudaMemcpyHostToDevice, stream_)); g_off += nb;
+                        HF_CUDA_CHECK(cudaMemcpyAsync(
+                            d_global_v_cache_i8_ + size_t(g) * glob_layer_stride + tok_off * size_t(KVD),
+                            snap.global_kv.data() + g_off, nb, cudaMemcpyHostToDevice, stream_)); g_off += nb;
+                        HF_CUDA_CHECK(cudaMemcpyAsync(
+                            d_global_k_scale_ + size_t(g) * glob_s_stride + tok_off * size_t(hkv),
+                            snap.global_kv.data() + g_off, sb, cudaMemcpyHostToDevice, stream_)); g_off += sb;
+                        HF_CUDA_CHECK(cudaMemcpyAsync(
+                            d_global_v_scale_ + size_t(g) * glob_s_stride + tok_off * size_t(hkv),
+                            snap.global_kv.data() + g_off, sb, cudaMemcpyHostToDevice, stream_)); g_off += sb;
+                    } else {
+                        const size_t nb = size_t(MG_KV_PAGE_SIZE) * size_t(KVD) * sizeof(__half);
+                        HF_CUDA_CHECK(cudaMemcpyAsync(
+                            d_global_k_cache_ + size_t(g) * glob_layer_stride + tok_off * size_t(KVD),
+                            snap.global_kv.data() + g_off, nb, cudaMemcpyHostToDevice, stream_)); g_off += nb;
+                        HF_CUDA_CHECK(cudaMemcpyAsync(
+                            d_global_v_cache_ + size_t(g) * glob_layer_stride + tok_off * size_t(KVD),
+                            snap.global_kv.data() + g_off, nb, cudaMemcpyHostToDevice, stream_)); g_off += nb;
+                    }
+                }
+            }
+        }
+    }
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    cur_pos_ = snap.cur_pos;
+    slot_pos_[0] = snap.cur_pos;
+    last_prefill_compressed_from_ = snap.last_prefill_compressed_from;
+    history_ids_ = std::move(snap.history_ids);
+    slot_history_[0] = history_ids_;
+    swa_ckpts_.clear();
+    if (!snap.swa_ckpt_kv.empty() && snap.swa_ckpt_pos > 0) {
+        swa_ckpt_pos_ = snap.swa_ckpt_pos;
+        swa_ckpt_raw_pos_ = snap.swa_ckpt_raw_pos;
+        swa_ckpt_buf_ = std::move(snap.swa_ckpt_kv);
+        SwaCheckpoint ck;
+        ck.pos = swa_ckpt_pos_;
+        ck.raw_pos = swa_ckpt_raw_pos_;
+        ck.buf = swa_ckpt_buf_;
+        swa_ckpts_.push_back(std::move(ck));
+    } else {
+        swa_ckpt_pos_ = cur_pos_;
+        swa_ckpt_raw_pos_ = static_cast<int>(history_ids_.size());
+        swa_ckpt_buf_ = std::move(snap.swa_kv);
+        SwaCheckpoint ck;
+        ck.pos = swa_ckpt_pos_;
+        ck.raw_pos = swa_ckpt_raw_pos_;
+        ck.buf = swa_ckpt_buf_;
+        swa_ckpts_.push_back(std::move(ck));
+    }
+
+    if (out_df2_kv && out_df2_pos) {
+        *out_df2_kv = std::move(snap.df2_kv);
+        *out_df2_pos = snap.df2_pos;
+    }
+    if (out_df2_ckpt_kv && out_df2_ckpt_pos) {
+        *out_df2_ckpt_kv = std::move(snap.df2_ckpt_kv);
+        *out_df2_ckpt_pos = snap.df2_ckpt_pos;
+    }
+
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr,
+        "[MuseGlimmerEngine] Restored host prefix snapshot #%llu (%d tok, %zu raw in %.1f ms; cache=%zu entries)\n",
+        static_cast<unsigned long long>(snap.id), cur_pos_, history_ids_.size(), ms, host_prefix_cache_.size());
+    return true;
 }
 
 bool MuseGlimmerEngine::save_session(const std::string& path) const {

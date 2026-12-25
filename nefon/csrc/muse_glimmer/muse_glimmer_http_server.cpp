@@ -687,83 +687,169 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         return res;
     }
 
-    const auto& hist = engine_.history_ids();
-    const size_t prev_hist_size = hist.size();
-    size_t lcp = 0;
-    const size_t max_lcp = std::min(prev_hist_size, prompt_ids.size());
-    while (lcp < max_lcp && hist[lcp] == prompt_ids[lcp]) {
-        ++lcp;
-    }
-    const size_t raw_lcp = lcp;
-    // Keep at least 1 token to prefill so we obtain logits for the final prompt token.
-    if (lcp == prompt_ids.size() && lcp > 0) {
-        --lcp;
-    }
-    // If PHOTON is enabled and prompt is large, avoid tiny prefix hits (< 512) so PHOTON compresses cleanly from 0.
-    bool photon_cleared = false;
-    if (engine_.photon_enabled() &&
-        static_cast<int>(prompt_ids.size()) >= engine_.photon_min_tokens() &&
-        lcp < 512) {
-        if (lcp > 0) photon_cleared = true;
-        lcp = 0;
-    }
-    if (engine_.last_prefill_compressed_from() >= 0 &&
-        static_cast<int>(lcp) > engine_.last_prefill_compressed_from() &&
-        static_cast<int>(prompt_ids.size()) < 4096) {
-        lcp = static_cast<size_t>(engine_.last_prefill_compressed_from());
-    }
-    bool swa_clamped = false;
-    if (engine_.swa_ckpt_raw_pos() > 0 &&
-        static_cast<int>(lcp) > engine_.swa_ckpt_raw_pos() &&
-        (static_cast<int>(hist.size()) - static_cast<int>(lcp)) > engine_.swa_slack()) {
-        lcp = static_cast<size_t>(engine_.swa_ckpt_raw_pos());
-        swa_clamped = true;
-    }
-    if (engine_.use_kvarn_global() && lcp > 0) {
-        // Align the compressed KV position (not raw token position) to a 128-token KVarN page
-        // boundary when rewinding across pages, so PHOTON-compressed turns still hit the cache.
-        const int compressed_delta = static_cast<int>(hist.size()) - engine_.cur_pos();
-        const int target_pos = static_cast<int>(lcp) - compressed_delta;
-        if (target_pos <= 0) {
-            lcp = 0;
-        } else if ((target_pos & 127) != 0 && (engine_.cur_pos() >> 7) != (target_pos >> 7)) {
-            const int aligned_pos = target_pos & ~127;
-            lcp = (aligned_pos > 0) ? static_cast<size_t>(aligned_pos + compressed_delta) : 0;
+    const bool use_df2 = (dflash_ != nullptr && dflash_->is_initialized());
+    const size_t prev_hist_size = engine_.history_ids().size();
+
+    auto compute_lcp_for_engine = [&](size_t& out_raw_lcp, bool& out_swa_clamped, bool& out_photon_cleared) -> size_t {
+        const auto& hist = engine_.history_ids();
+        size_t lcp = 0;
+        const size_t max_lcp = std::min(hist.size(), prompt_ids.size());
+        while (lcp < max_lcp && hist[lcp] == prompt_ids[lcp]) {
+            ++lcp;
         }
-    }
+        out_raw_lcp = lcp;
+        // Keep at least 1 token to prefill so we obtain logits for the final prompt token.
+        if (lcp == prompt_ids.size() && lcp > 0) {
+            --lcp;
+        }
+        // If PHOTON is enabled and prompt is large, avoid tiny prefix hits (< 512) so PHOTON compresses cleanly from 0.
+        out_photon_cleared = false;
+        if (engine_.photon_enabled() &&
+            static_cast<int>(prompt_ids.size()) >= engine_.photon_min_tokens() &&
+            lcp < 512) {
+            if (lcp > 0) out_photon_cleared = true;
+            lcp = 0;
+        }
+        if (engine_.last_prefill_compressed_from() >= 0 &&
+            static_cast<int>(lcp) > engine_.last_prefill_compressed_from() &&
+            static_cast<int>(prompt_ids.size()) < 4096) {
+            lcp = static_cast<size_t>(engine_.last_prefill_compressed_from());
+        }
+        out_swa_clamped = false;
+        if (engine_.swa_ckpt_raw_pos() > 0 &&
+            static_cast<int>(lcp) > engine_.swa_ckpt_raw_pos() &&
+            (static_cast<int>(hist.size()) - static_cast<int>(lcp)) > engine_.swa_slack()) {
+            lcp = static_cast<size_t>(engine_.swa_ckpt_raw_pos());
+            out_swa_clamped = true;
+        }
+        if (engine_.use_kvarn_global() && lcp > 0) {
+            // Align the compressed KV position (not raw token position) to a 128-token KVarN page
+            // boundary when rewinding across pages, so PHOTON-compressed turns still hit the cache.
+            const int compressed_delta = static_cast<int>(hist.size()) - engine_.cur_pos();
+            const int target_pos = static_cast<int>(lcp) - compressed_delta;
+            if (target_pos <= 0) {
+                lcp = 0;
+            } else if ((target_pos & 127) != 0 && (engine_.cur_pos() >> 7) != (target_pos >> 7)) {
+                const int aligned_pos = target_pos & ~127;
+                lcp = (aligned_pos > 0) ? static_cast<size_t>(aligned_pos + compressed_delta) : 0;
+            }
+        }
+        return lcp;
+    };
+
+    auto stash_current_to_host = [&](uint64_t protect_snap_id = 0) {
+        if (engine_.host_prefix_budget_bytes() == 0 || engine_.cur_pos() < 512) return;
+        std::vector<uint8_t> df2_kv, df2_ckpt_kv;
+        int df2_pos = 0, df2_ckpt_pos = 0;
+        if (use_df2) {
+            (void)dflash_->export_kv_snapshot(df2_kv, df2_pos, df2_ckpt_kv, df2_ckpt_pos);
+        }
+        (void)engine_.stash_active_prefix(
+            df2_kv.empty() ? nullptr : &df2_kv, df2_pos,
+            df2_ckpt_kv.empty() ? nullptr : &df2_ckpt_kv, df2_ckpt_pos,
+            protect_snap_id);
+    };
+
+    size_t raw_lcp = 0;
+    bool swa_clamped = false;
+    bool photon_cleared = false;
+    size_t lcp = compute_lcp_for_engine(raw_lcp, swa_clamped, photon_cleared);
     bool reuse_failed = false;
+    bool host_restored = false;
     const bool no_cache = no_cache_req_.load(std::memory_order_relaxed);
     if (no_cache) {
+        // Stash any long live conversation before resetting so one-shot no-cache probes don't evict it.
+        stash_current_to_host();
         engine_.reset();
         res.prefix_hit = 0;
         res.prefix_miss_reason = "no_cache_opt_out";
-    } else if (lcp > 0 && engine_.try_reuse_prefix(static_cast<int>(lcp))) {
-        res.prefix_hit = lcp;
     } else {
-        if (lcp > 0) reuse_failed = true;
-        engine_.reset();
-        res.prefix_hit = 0;
+        const size_t min_host_lcp = (engine_.photon_enabled() &&
+                                     static_cast<int>(prompt_ids.size()) >= engine_.photon_min_tokens())
+                                        ? 512 : 256;
+        uint64_t host_snap_id = 0;
+        size_t host_snap_lcp = 0;
+        const bool has_host_match = engine_.find_best_host_prefix(prompt_ids, min_host_lcp, host_snap_id, host_snap_lcp);
+        const bool prefer_host = has_host_match && (lcp == 0 || host_snap_lcp > raw_lcp + 512);
+
+        if (!prefer_host && lcp > 0) {
+            if (engine_.can_reuse_prefix(static_cast<int>(lcp))) {
+                // If a branched/sub-agent prompt shares an early system prompt and would rewind a long
+                // live conversation by >= 8K tokens, snapshot the live state before truncating KV.
+                if (engine_.cur_pos() >= 16384 &&
+                    (engine_.cur_pos() - static_cast<int>(lcp)) >= 8192) {
+                    stash_current_to_host(has_host_match ? host_snap_id : 0);
+                }
+                if (engine_.try_reuse_prefix(static_cast<int>(lcp))) {
+                    res.prefix_hit = lcp;
+                } else {
+                    reuse_failed = true;
+                }
+            } else {
+                reuse_failed = true;
+            }
+        }
+        if (res.prefix_hit == 0) {
+            // Note: when can_reuse_prefix() returned false, try_reuse_prefix() was NOT called,
+            // so the live GPU KV state is still intact and can be stashed cleanly before reset().
+            stash_current_to_host(has_host_match ? host_snap_id : 0);
+            if (has_host_match) {
+                std::vector<uint8_t> df2_kv, df2_ckpt_kv;
+                int df2_pos = 0, df2_ckpt_pos = 0;
+                if (engine_.restore_host_prefix(host_snap_id,
+                                                use_df2 ? &df2_kv : nullptr, use_df2 ? &df2_pos : nullptr,
+                                                use_df2 ? &df2_ckpt_kv : nullptr, use_df2 ? &df2_ckpt_pos : nullptr)) {
+                    if (use_df2 && !df2_kv.empty() && df2_pos > 0) {
+                        (void)dflash_->import_kv_snapshot(
+                            df2_kv, df2_pos,
+                            df2_ckpt_kv.empty() ? nullptr : &df2_ckpt_kv, df2_ckpt_pos);
+                    }
+                    size_t h_raw_lcp = 0;
+                    bool h_swa_clamped = false;
+                    bool h_photon_cleared = false;
+                    const size_t h_lcp = compute_lcp_for_engine(h_raw_lcp, h_swa_clamped, h_photon_cleared);
+                    if (h_lcp > 0 && engine_.try_reuse_prefix(static_cast<int>(h_lcp))) {
+                        res.prefix_hit = h_lcp;
+                        raw_lcp = h_raw_lcp;
+                        swa_clamped = h_swa_clamped;
+                        photon_cleared = h_photon_cleared;
+                        reuse_failed = false;
+                        host_restored = true;
+                    } else {
+                        engine_.reset();
+                        res.prefix_hit = 0;
+                    }
+                } else {
+                    engine_.reset();
+                    res.prefix_hit = 0;
+                }
+            } else {
+                engine_.reset();
+                res.prefix_hit = 0;
+            }
+        }
     }
     if (!no_cache) {
         res.prefix_miss_reason = hf::classify_prefix_miss_reason(
             prev_hist_size, raw_lcp, res.prefix_hit, swa_clamped, photon_cleared, reuse_failed,
-            session_switched_.load(std::memory_order_relaxed));
+            session_switched_.load(std::memory_order_relaxed), host_restored);
     }
     if (const char* pd = std::getenv("NEFON_PREFIX_DIFF_LOG"); pd && pd[0] != '\0' && std::atoi(pd) != 0) {
+        const auto& cur_hist = engine_.history_ids();
         std::string ctx_h, ctx_p;
-        if (raw_lcp < hist.size() && raw_lcp < prompt_ids.size()) {
+        if (raw_lcp < cur_hist.size() && raw_lcp < prompt_ids.size()) {
             const size_t s = (raw_lcp > 8) ? (raw_lcp - 8) : 0;
-            const size_t eh = std::min(hist.size(), raw_lcp + 8);
+            const size_t eh = std::min(cur_hist.size(), raw_lcp + 8);
             const size_t ep = std::min(prompt_ids.size(), raw_lcp + 8);
-            for (size_t i = s; i < eh; ++i) ctx_h += tok_.decode_one(hist[i], false);
+            for (size_t i = s; i < eh; ++i) ctx_h += tok_.decode_one(cur_hist[i], false);
             for (size_t i = s; i < ep; ++i) ctx_p += tok_.decode_one(prompt_ids[i], false);
         }
         std::fprintf(stderr,
-            "[PrefixDiff] rid=%llu hist=%zu prompt=%zu raw_lcp=%zu hit=%zu cur_pos=%d\n"
+            "[PrefixDiff] rid=%llu hist=%zu prompt=%zu raw_lcp=%zu hit=%zu cur_pos=%d host_restored=%d\n"
             "  hist@diff:   %s\n"
             "  prompt@diff: %s\n",
-            static_cast<unsigned long long>(rid), hist.size(), prompt_ids.size(),
-            raw_lcp, res.prefix_hit, engine_.cur_pos(),
+            static_cast<unsigned long long>(rid), cur_hist.size(), prompt_ids.size(),
+            raw_lcp, res.prefix_hit, engine_.cur_pos(), int(host_restored),
             ctx_h.c_str(), ctx_p.c_str());
         {
             std::lock_guard<std::mutex> lk(stats_mtx_);
@@ -777,7 +863,6 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     const bool greedy = (params.temperature <= 0.0f && !params.return_logprobs &&
                          params.repeat_penalty == 1.0f && params.presence_penalty == 0.0f &&
                          params.frequency_penalty == 0.0f);
-    const bool use_df2 = (dflash_ != nullptr && dflash_->is_initialized());
 
     active_req_id_.store(rid);
     active_prompt_tokens_.store(prompt_ids.size());
@@ -1475,6 +1560,11 @@ void MuseGlimmerHttpServer::run() {
             {"context", {
                 {"seq_len", engine_.cur_pos()},
                 {"max_context", engine_.max_seq_len()}
+            }},
+            {"host_prefix_cache", {
+                {"entries", engine_.host_prefix_cache_count()},
+                {"used_mib", std::round(double(engine_.host_prefix_cache_bytes()) / 104857.6) / 10.0},
+                {"budget_mib", std::round(double(engine_.host_prefix_budget_bytes()) / 104857.6) / 10.0}
             }},
             {"current_session", cur_sess_json},
             {"sessions", sessions_arr},

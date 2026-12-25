@@ -1142,6 +1142,45 @@ int main() {
               "classify_prefix_miss_reason reports mismatch_at_<pos>");
         check(classify_prefix_miss_reason(2048, 0, 0, false, false, false, true) == "session_switched",
               "classify_prefix_miss_reason reports session_switched");
+        check(classify_prefix_miss_reason(2943, 132000, 131968, false, false, false, false, true) == "hit_host_restore",
+              "classify_prefix_miss_reason reports hit_host_restore");
+        check(classify_prefix_miss_reason(2943, 132000, 131072, true, false, false, false, true) == "hit_host_swa_clamped",
+              "classify_prefix_miss_reason reports hit_host_swa_clamped");
+
+        // Host-RAM prefix snapshot cache policy helpers
+        {
+            std::vector<int64_t> a(2000), b(2500), c(2000);
+            for (size_t i = 0; i < a.size(); ++i) a[i] = static_cast<int64_t>(i + 1);
+            for (size_t i = 0; i < b.size(); ++i) b[i] = (i < 1800) ? static_cast<int64_t>(i + 1) : static_cast<int64_t>(90000 + i);
+            for (size_t i = 0; i < c.size(); ++i) c[i] = (i < 400) ? static_cast<int64_t>(i + 1) : static_cast<int64_t>(50000 + i);
+
+            check(compute_token_lcp(a, b) == 1800, "compute_token_lcp finds exact prefix length");
+            check(compute_token_lcp(a, c) == 400, "compute_token_lcp stops at first mismatch");
+
+            std::vector<const std::vector<int64_t>*> existing = {&c, &a};
+            check(find_superseded_host_prefix(existing, b, 512) == 1,
+                  "find_superseded_host_prefix deduplicates >=75% overlapping thread");
+            std::vector<int64_t> unrelated(2000, 777);
+            check(find_superseded_host_prefix(existing, unrelated, 512) == static_cast<size_t>(-1),
+                  "find_superseded_host_prefix returns npos for unrelated thread");
+
+            // Weighted LRU: a 132K main thread (seq=1) must beat a newer 3K side prompt (seq=5)
+            std::vector<HostPrefixMeta> metas_mixed = {
+                {1, /*last_use_seq=*/1, /*cur_pos=*/132000, 700ULL << 20},
+                {2, /*last_use_seq=*/5, /*cur_pos=*/2943,    40ULL << 20},
+                {3, /*last_use_seq=*/6, /*cur_pos=*/6184,    55ULL << 20},
+            };
+            check(select_host_prefix_eviction_victim(metas_mixed) == 1,
+                  "select_host_prefix_eviction_victim evicts short side prompt before 132K main thread");
+
+            // Between two long (>=16K) threads, pure LRU wins
+            std::vector<HostPrefixMeta> metas_long = {
+                {10, /*last_use_seq=*/2, /*cur_pos=*/132000, 700ULL << 20},
+                {11, /*last_use_seq=*/4, /*cur_pos=*/88532,  480ULL << 20},
+            };
+            check(select_host_prefix_eviction_victim(metas_long) == 0,
+                  "select_host_prefix_eviction_victim uses pure LRU between two long threads");
+        }
 
         const char* av[] = {"nefon-serve", "--model", "m", "--think-budget-ratio", "0.65", "--log-prefix-diff"};
         auto o = parse_serve_cli(6, const_cast<char**>(av));
