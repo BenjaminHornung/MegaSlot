@@ -4,6 +4,15 @@
 #include <cstdio>
 #include <cstdlib>
 
+#if defined(_WIN32)
+static inline int setenv(const char* name, const char* value, int /*overwrite*/) {
+    return _putenv_s(name, value ? value : "");
+}
+static inline int unsetenv(const char* name) {
+    return _putenv_s(name, "");
+}
+#endif
+
 #include "bounded_log_mass_bias.hpp"
 
 namespace {

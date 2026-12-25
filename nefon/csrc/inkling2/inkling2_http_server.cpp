@@ -67,8 +67,10 @@ std::vector<int32_t> select_photon_refresh_tokens(
     if (q_unigrams.empty()) return {};
 
     constexpr size_t kSpanSize = 64;
+    constexpr size_t kSpanStride = 32;
+    const size_t q_window = prompt_ids.size() - q_begin;
     const size_t mid_len = mid_end - mid_begin;
-    const size_t num_spans = (mid_len + kSpanSize - 1) / kSpanSize;
+    const size_t num_spans = (mid_len <= kSpanSize) ? 1 : (1 + (mid_len - kSpanSize + kSpanStride - 1) / kSpanStride);
 
     if (hf::photon_bm25_mmr_enabled()) {
         std::vector<hf::LexicalSpan> spans;

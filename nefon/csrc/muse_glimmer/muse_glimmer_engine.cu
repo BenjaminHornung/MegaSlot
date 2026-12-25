@@ -2944,9 +2944,9 @@ int32_t MuseGlimmerEngine::prefill_slot(int slot, const int64_t* h_tokens, int n
                 }
                 const size_t keep = std::min(static_cast<size_t>(max_groups), scored.size());
                 std::vector<int> chosen_groups;
-                if (hf::photon_bm25_mmr_enabled() && !query_toks.empty() && n_groups > 0) {
-                    const int64_t* q_src = (query_tail != nullptr && query_tail_len > 0) ? query_tail : h_tokens;
-                    const int q_total = (query_tail != nullptr && query_tail_len > 0) ? query_tail_len : num_tokens;
+                if (hf::photon_bm25_mmr_enabled() && n_groups > 0 && num_tokens > 0) {
+                    const int64_t* q_src = h_tokens;
+                    const int q_total = num_tokens;
                     const int q_take = std::min(256, q_total);
                     std::vector<hf::LexicalSpan> g_spans;
                     g_spans.reserve(static_cast<size_t>(n_groups));
