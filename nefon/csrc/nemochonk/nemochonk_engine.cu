@@ -229,6 +229,58 @@ struct NemoChonkEngine::CpuMqaState {
 
 namespace {
 
+// SpectralShift GDP-H3 (Core v7 512E-QAD: 32 GDP layers x 24 V-heads) additive A_log fold-in
+// deltas copied verbatim from nemochonk_spectral_shift_gdp_h3.hpp (A_log_cal = A_log + delta_A_log).
+// Applied once at weight-load time when NEFON_SPECTRAL_SHIFT_GDP_PATH is non-empty (0.0 ms runtime).
+inline constexpr int kSpectralShiftGdpLayers = 32;
+inline constexpr int kSpectralShiftGdpHeads = 24;
+inline constexpr std::uint16_t kSpectralShiftGdpSublayers[kSpectralShiftGdpLayers] = {
+    0, 2, 4, 7, 9, 11, 14, 16, 18, 20, 23, 25, 27, 29, 32, 34,
+    36, 38, 41, 43, 45, 47, 50, 52, 54, 56, 59, 61, 63, 66, 68, 70
+};
+inline constexpr float kSpectralShiftGdpDeltaALog[kSpectralShiftGdpLayers][kSpectralShiftGdpHeads] = {
+    {8.95396694e-05f, -5.75884998e-05f, 0.0f, -0.000601900753f, -2.91536695e-05f, 0.0f, -0.00154388825f, 0.0f, 0.0f, 4.9976114e-05f, -8.01429802e-06f, -0.00269913549f, 0.000274783055f, 0.000116300558f, -0.000197229264f, -0.000410160012f, -7.59402369e-07f, 0.000316467231f, -3.31532332e-05f, -2.39942707e-05f, 0.000105697837f, -0.000251952656f, 5.66482709e-05f, 2.30308002e-07f},
+    {1.15530195e-05f, -0.000614666603f, -0.000184027222f, -0.000631072314f, -0.000113900284f, 5.93690992e-05f, -0.000130548355f, 0.000338487634f, -0.000625800697f, -0.000109701265f, 0.000785764989f, -0.0034972494f, -0.00119171095f, -7.08041496e-05f, 0.0f, 0.000171449076f, 0.000289851156f, -0.000202123202f, 0.00128388456f, 0.00148679838f, 0.000360211342f, 0.00170030323f, 0.00661163758f, 0.00316592822f},
+    {0.00423750447f, 0.00114703294f, 0.0011182051f, 0.0202460104f, 0.00388698654f, -0.00155240834f, -0.000267478775f, 0.0018372611f, 0.00596420437f, 0.00540030079f, 0.000394626174f, 0.00720814417f, 0.00403964958f, -0.00147442911f, 0.00257196941f, 0.0195082073f, -0.0194399006f, 0.000926140836f, 0.00303008139f, 0.0016031155f, 0.00621549559f, 0.00313988268f, 0.00365649153f, 0.00706550592f},
+    {0.00392805481f, -0.0370265835f, 0.0352873322f, 0.0617653019f, -0.0474959058f, 0.09018551f, -0.0402709811f, 0.0351697381f, 0.0205712649f, -0.0245864347f, -0.132576521f, -0.0974782087f, -0.128332163f, 0.0173858425f, -0.0442582702f, -0.135324661f, -0.0624509115f, 0.0985607611f, -0.081059866f, -0.0524244764f, -0.0478978674f, -0.0632515105f, -0.0380672121f, 0.00533480148f},
+    {0.0570515782f, -0.00168309883f, 0.000596662911f, 0.019730726f, 0.0661092417f, -0.0693753632f, -0.0494243027f, 0.0032276304f, 0.0273420208f, 0.0100996452f, -0.0144323369f, 0.0119857653f, 0.000872304158f, 0.134280486f, 0.0532551432f, 0.0190062653f, 0.0471258426f, 0.00733005979f, -0.0156051531f, 0.0976463268f, -0.0230373337f, 0.0269509428f, -0.0763686438f, 0.120051697f},
+    {0.0546047814f, -0.004745416f, 0.0175669245f, 0.0600544762f, 0.0784998341f, 0.0446239637f, 0.0157524651f, 0.0696425535f, 0.0666823572f, 0.0216375675f, 0.0869641657f, 0.0597337561f, 0.0868868708f, -0.0287214798f, 0.0156381088f, 0.0380661172f, -0.0359325459f, -0.00595798186f, 0.0134627144f, -0.137058816f, 0.0135633434f, 0.00271460636f, 0.0269083208f, 0.056922635f},
+    {-0.00419158149f, -0.0185089298f, 0.0121273665f, 0.00544141897f, -0.0278223505f, -0.00346276352f, 0.0308505778f, 0.0154738441f, 0.018003281f, -0.0804312942f, -0.0464829299f, 0.0456474782f, 0.00231523376f, 0.0261447814f, -0.000194501825f, -0.0485942543f, 0.0502806236f, 0.0604874925f, 0.0552118248f, 0.0140735229f, 0.0428524394f, 0.0168379167f, 0.0220279283f, 0.0444591952f},
+    {-0.0539297161f, -0.0792889628f, -0.01550446f, -0.0610365966f, 0.0045825023f, -0.0133199216f, -0.0221691389f, -0.15452015f, -0.053740872f, -0.0605420956f, -0.0307048129f, -0.00481590767f, -0.0503116693f, -0.0767560294f, -0.0611701199f, -0.0549495851f, -0.0981987316f, -0.0757241198f, 0.00609631272f, -0.072097227f, -0.123197645f, 0.106737282f, -0.0414969096f, -0.0254910787f},
+    {-0.0189797087f, -0.0375422677f, 0.000722092562f, -0.0557363063f, -0.0353600885f, -0.0113219685f, -0.0405251979f, -0.0662797039f, -0.0919994485f, -0.0543995558f, -0.0238636167f, -0.0283105092f, -0.0304849102f, -0.0011389357f, -0.0220184727f, -0.0179789792f, -0.134202875f, 0.00639077932f, 0.00915504451f, -0.0374564311f, -0.0173559886f, -0.0523979308f, -0.0643739687f, -0.0416644872f},
+    {-0.00426378173f, 0.0474732248f, -0.0193075499f, -0.0661866494f, -0.0712624406f, -0.073810468f, -0.0531232874f, -0.11429436f, -0.0930601192f, -0.0847240547f, -0.0953346618f, -0.0798057536f, 0.0311319459f, -0.0405424225f, -0.0295103781f, -0.0477451982f, 0.124639742f, -0.0698894041f, -0.0660846114f, -0.111836827f, -0.0191662822f, -0.0248943655f, -0.0636759551f, -0.135767462f},
+    {0.0564104314f, -0.00288207417f, -0.0150048933f, 0.0341589173f, 0.0551786919f, -0.000189350775f, 0.0854897907f, -0.0779160518f, -0.0751601698f, 0.0791866713f, 0.0911125071f, -0.06757796f, -0.0905079959f, -0.0170382299f, -0.0312952741f, 0.0407827763f, -0.058453432f, -0.000571186285f, 0.0202591211f, 0.0877713578f, -0.0458544212f, 0.043580081f, 0.00149332946f, -0.00790446004f},
+    {-0.0223361845f, 0.0218068217f, -0.0702933387f, -0.0303951926f, -0.0388089231f, 0.0143594615f, 0.0442959101f, -0.0246217333f, 0.00392171351f, 0.0161597702f, -0.0077090169f, -0.0339208427f, -0.0300956138f, -0.00479736318f, -0.0342392729f, -0.0502950638f, -0.0244661696f, -0.0283640046f, -0.0112329939f, -0.00717627195f, 0.0223837799f, -0.0457882691f, 0.0127158736f, -0.00479985551f},
+    {-0.146256905f, 0.000597035607f, -0.0844645821f, -0.0367686391f, -0.0457271643f, -0.0982030809f, -0.01393995f, -0.0211893668f, 0.00692530205f, -0.0997911049f, -0.156357558f, 0.0106947227f, 0.00679233241f, -0.0144180993f, -0.0288251679f, -0.0876143357f, -0.112610245f, -0.0827306246f, -0.0799438786f, -0.0892276994f, 0.0135409442f, -0.0665582908f, 0.000936840268f, -0.0468721005f},
+    {-0.0782555888f, 0.0385036156f, -0.0183456265f, 0.00948240447f, -0.0315308043f, 0.0121135164f, 0.0274607843f, -0.0783189137f, 0.0535028581f, -0.00354941192f, -0.000805018487f, 0.0109680929f, 0.0383293684f, 0.0381755907f, 0.000391867731f, 0.0466652572f, -0.0516090038f, -0.0121199637f, 0.0314508498f, 0.0318622946f, -0.0141768679f, 0.0212877063f, -0.0227316732f, 0.00295226645f},
+    {-0.00330758637f, -0.0287459737f, -0.031683037f, -0.00369306996f, 0.00783459597f, 0.00898235051f, 0.00974431127f, -0.0207208553f, 0.0018495403f, -0.0260967386f, -0.0337971611f, -0.00907050976f, -0.021377675f, 0.0139169239f, -0.0170533659f, 0.0163499258f, 0.0617418427f, 0.0105109171f, 0.0122430033f, -0.0284263388f, -0.025763872f, -0.0356654938f, -0.0166852382f, 0.00547502407f},
+    {-0.0294185275f, 0.0377176077f, 0.0242260639f, -0.00417260026f, 0.0772267727f, 0.0294352852f, 0.0437810812f, 0.0373423061f, 0.0586093359f, 0.0446360915f, 0.0357925035f, 0.000318328833f, 0.0163675679f, 0.0862982856f, 0.0248758201f, 0.0420189946f, 0.112929372f, 0.0200338046f, 0.0234934795f, 0.0747567377f, 0.0263762513f, 0.0403412723f, 0.0784326177f, 0.0661244832f},
+    {0.0218248226f, 0.0026414374f, 0.0284648517f, 0.00505464058f, 0.0374599136f, 0.0667838885f, -0.0798390006f, 0.0678269308f, 0.0760253187f, 0.0380963508f, 0.0258797824f, 0.000607060053f, 0.0446878191f, -0.00720150634f, 0.0362576983f, 0.0596056642f, 0.00206065206f, 0.0415256009f, 0.0141206621f, 0.0491367801f, -0.00208653309f, -0.00399613623f, 0.0350594112f, 0.066808491f},
+    {0.0614874273f, 0.0279175541f, 0.033345918f, 0.0399669762f, 0.125834756f, 0.0359065191f, 0.0766811683f, -0.00751157697f, 0.0188962444f, 0.0553167582f, 0.0774826205f, 0.0436886499f, 0.0463075504f, 0.0527028137f, 0.0344626957f, 0.0958782291f, 0.0290975207f, 0.0377489935f, 0.0465076115f, 0.0297217381f, -0.116886837f, 0.0252586638f, -0.00752087323f, 0.0362864103f},
+    {-0.0184714812f, -0.0123560815f, 0.0448706467f, 0.0522780935f, 0.0572506456f, 0.0486894929f, 0.0336421264f, 0.0781247233f, 0.0244356412f, 0.0386141605f, 0.0620465019f, 0.0332516221f, 0.0196295703f, 0.0430131536f, 0.0351763876f, -0.00856026319f, 0.125913218f, 0.0849115792f, 0.012966584f, 0.0247921607f, -9.3819706e-05f, 0.0812013158f, 0.0224583081f, 0.0330953101f},
+    {0.0371192101f, 0.0247519755f, 0.00904900864f, -0.00844093519f, -0.000594758204f, -0.0163776928f, 0.00706255912f, 0.0667475422f, 0.0175488257f, 0.0190175634f, 0.00335646831f, 0.00735889259f, 0.025751417f, 0.0177344297f, 0.0189304311f, 0.0521289533f, -0.0767764543f, 0.040998473f, 0.0291971129f, 0.0166969544f, 0.0392060525f, 0.0197818751f, -0.0231972897f, 0.0318956467f},
+    {-0.00275529601f, 0.00208910375f, -0.0529499848f, -0.0130759734f, -0.024119226f, 0.0627032614f, 0.0779862699f, 0.0486182307f, 0.0171927165f, 0.034766751f, -0.0174362525f, 0.00332555716f, 0.000838461325f, -0.0366881992f, 0.000635684926f, -0.0141628339f, 0.000481418581f, 0.0157698135f, 0.0232830939f, 0.0550705274f, 0.0423441459f, 0.0327076927f, -0.0241936784f, 0.0510931419f},
+    {0.00803669001f, 0.040184706f, -3.8318681e-05f, -0.00249653684f, -0.0298037725f, -0.00912686886f, 0.0313151121f, 0.0871401442f, -0.0343468268f, 0.0660176898f, 0.0262700466f, -0.00239865126f, -0.00558201586f, -0.0188197232f, 0.0251966898f, 0.0335854813f, -0.0234444747f, 0.00816997229f, -0.024952097f, 0.00626335174f, -0.0914470297f, 0.0201925116f, 0.0197657892f, 0.0347570068f},
+    {-0.0172261917f, -0.0499365044f, -0.0204162048f, 0.0146429726f, 0.0643111215f, 0.0263214051f, 0.0266781591f, 0.0129136023f, 0.0555202733f, 0.0221539726f, -0.0113350469f, 0.00779595272f, 0.0639543115f, 0.0247363551f, 0.00603030057f, 0.0359762983f, 0.0291847522f, 0.0270205483f, 0.0636143474f, 0.0250336787f, -0.0192094779f, 0.00771757323f, 0.0148933821f, -0.0490745435f},
+    {-0.0505624983f, 0.023295767f, -0.0332403801f, 0.112459803f, -0.0117110226f, -0.00689249727f, 0.0105675523f, 0.0100875252f, -0.0620253511f, 0.0313751343f, 0.056494304f, 0.0504063826f, 0.0675425712f, 0.00611081804f, 0.0154383187f, 0.00501933807f, -0.00874267928f, 0.0314182703f, 0.0152777183f, 0.00879169247f, 0.0544881989f, 0.0266243917f, -0.0121539922f, -0.00796012815f},
+    {0.0211303445f, 0.00485277898f, 0.0130733424f, 0.0356886533f, 0.0203752557f, -0.0241627394f, -0.0673975788f, 0.0134186065f, -0.0242039326f, -0.0375540562f, -0.0101559544f, 0.0343161031f, -0.0124512324f, -0.0184134252f, 0.0654022121f, -0.0346322132f, 0.0188280849f, 0.000778791207f, 0.046858893f, 0.0784935523f, -0.0155192807f, 0.0137394118f, 0.0219971192f, -0.0530060101f},
+    {-0.0769188634f, -0.0211994149f, 0.00560418961f, 0.0557508961f, 0.0273579078f, 0.00725450406f, 0.039036295f, -0.0300220094f, 0.0369960903f, 0.0290888884f, 0.115705927f, 0.0537462433f, 0.0341691285f, 0.00871243404f, -0.013175648f, 0.0447416434f, 0.021081574f, 0.0331697806f, 0.0361944256f, 0.0383693376f, -0.0140861893f, 0.0111755882f, 0.0581376717f, 0.0249741614f},
+    {0.0497637253f, 0.0346948437f, 0.00636154542f, 0.0232005541f, 0.0368073277f, 0.0308227487f, -0.00459439001f, 0.076202055f, 0.0604019678f, 0.0703595657f, 0.0374415899f, -0.0432996519f, 0.0339508369f, 0.025046187f, -0.0188105647f, 0.0444803652f, -0.0130828717f, 0.0185629719f, 0.02057866f, 0.0158141276f, -0.0299847498f, 0.0436250001f, 0.0146023812f, 0.0384475343f},
+    {0.0443029723f, 0.0138237242f, 0.0318949857f, 0.0407537176f, 0.0228548519f, 0.0334158303f, -0.00480480936f, -0.00358240444f, 0.0298274684f, 0.12472139f, 0.0724449213f, -0.0926462919f, 0.0255543729f, 0.0786263599f, -0.0069774936f, -0.0187855517f, 0.0233317674f, -0.00957095186f, 0.0362863387f, -0.0253377581f, 0.0170604131f, 0.0263383519f, -0.0150743357f, 0.0285764307f},
+    {0.0296927541f, 0.0522299405f, 0.0475542443f, 0.0501362201f, -0.0199785558f, 0.0306769047f, 0.0752972957f, 0.0528146601f, 0.00255032812f, 0.000304704825f, 0.012376428f, 0.0320512688f, 0.0359167967f, 0.00291708771f, 0.0158859424f, 0.0220918454f, 0.156007989f, 0.0997836884f, 0.0427329708f, 0.0399198291f, 0.0600707923f, -0.00167280033f, -0.0766911752f, -0.00450160634f},
+    {0.00872919481f, 0.0633035089f, -0.0064525481f, 0.0384010851f, 0.0553199058f, 0.0558267821f, 0.0100378941f, -0.00708908127f, 0.022882745f, -0.00916623515f, 0.0764675632f, 0.0183351931f, 0.0230836742f, -0.00286362333f, -0.00833727391f, 0.12295566f, 0.0957443715f, 0.0508499248f, 0.15340022f, 0.004754811f, 0.044810889f, 0.0278269325f, 0.0533020555f, 0.0153456638f},
+    {0.00928171443f, 0.0369487824f, -0.0901464401f, -0.00925982655f, 0.0224153357f, -0.0847067658f, 0.0694484749f, 0.0238324389f, -0.0169675024f, 0.0160985456f, -0.00811312963f, 0.102648335f, -0.00919081708f, -0.00201128436f, 0.0399035132f, 0.0669140251f, -0.0333521373f, 0.022038538f, 0.011184419f, -0.0796320661f, 0.0896236728f, -0.000168523693f, 0.0430372755f, -0.0512734209f},
+    {-0.0482669492f, 0.0406492141f, 0.0225254194f, 0.0115815478f, 0.0223813908f, -0.116972971f, 0.0571010031f, 0.124677701f, -0.0108973376f, 0.0134437782f, -0.0326979436f, 0.0665194443f, 0.00801002995f, 0.0164275673f, 0.0165359584f, 0.0177417511f, 0.00336846703f, -0.0534636789f, 0.019698589f, -0.00997873965f, 0.0652026943f, 0.0297901349f, -0.0325902175f, 0.0391908635f}
+};
+
+// Maps a Core v7 mixer sublayer index to its GDP-H3 ordinal (0..31), or -1 if not GDP-H3.
+inline int spectral_shift_gdp_layer_index(int mixer_sublayer_idx) noexcept {
+    for (int i = 0; i < kSpectralShiftGdpLayers; ++i) {
+        if (static_cast<int>(kSpectralShiftGdpSublayers[i]) == mixer_sublayer_idx) return i;
+    }
+    return -1;
+}
+
 // W14-4: Unpinned page-aligned host DDR5 allocation (mmap + MADV_HUGEPAGE on Linux,
 // VirtualAlloc on Windows) — 0 B pinned RAM, completely bypasses WSL2 6.00 GiB d3dkmthk cap.
 inline uint8_t* alloc_unpinned_ddr5_thp(size_t bytes) noexcept {
@@ -4435,6 +4487,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     arena_.init(opt.device_id, arena_bytes, driver_headroom_bytes);
 
     // ---- Pillar #2: .mslot Hashed GPU-Arena Fast Boot (probe & stream before weight upload) ----
+    const char* const spectral_shift_gdp_path = hf::env::get("NEFON_SPECTRAL_SHIFT_GDP_PATH");
+    const bool spectral_shift_gdp_enabled =
+        (spectral_shift_gdp_path != nullptr && spectral_shift_gdp_path[0] != '\0');
     std::string raw_mslot_cache = opt.mslot_cache;
     if (raw_mslot_cache.empty()) {
         if (const char* ms_env = hf::env::get("NEFON_MSLOT_CACHE"); ms_env && ms_env[0] != '\0') {
@@ -4642,6 +4697,13 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         std::fprintf(stderr,
             "[mslot] Skipping .mslot cache while --lora-slot0/--lora-slot1/--lora-runtime is active "
             "(set NEFON_MSLOT_V3_LORA=1 to enable .mslot v3)\n");
+        std::fflush(stderr);
+        raw_mslot_cache.clear();
+    }
+    if (spectral_shift_gdp_enabled && !raw_mslot_cache.empty()) {
+        std::fprintf(stderr,
+            "[mslot] Skipping .mslot cache while NEFON_SPECTRAL_SHIFT_GDP_PATH is active "
+            "(gdp_a_log delta_A_log fold-in is baked at weight load)\n");
         std::fflush(stderr);
         raw_mslot_cache.clear();
     }
@@ -5234,6 +5296,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     };
 
     std::vector<std::vector<float>> moe_router_biases_host(size_t(cfg_.num_moe_layers) + 1);
+    int spectral_shift_gdp_layers_applied = 0;
     if (mslot_hit) {
         if (!mslot_open.meta.moe_router_biases_host.empty()) {
             moe_router_biases_host = mslot_open.meta.moe_router_biases_host;
@@ -5276,7 +5339,28 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 mp + "attention.q_conv1d.weight", size_t(gdp_q_dim) * size_t(CK),
                 mp + "attention.k_conv1d.weight", size_t(gdp_k_dim) * size_t(CK),
                 mp + "attention.v_conv1d.weight", size_t(gdp_v_dim) * size_t(CK));
-            bw.gdp_a_log   = upload_f32(mp + "attention.decay.A_log", size_t(V_H));
+            {
+                const int ssl = (spectral_shift_gdp_enabled && V_H == kSpectralShiftGdpHeads)
+                    ? spectral_shift_gdp_layer_index(spec.mixer_sublayer_idx) : -1;
+                bool shifted_upload = false;
+                if (ssl >= 0) {
+                    std::vector<float> h_a_log = read_f32_host(mp + "attention.decay.A_log", size_t(V_H));
+                    if (h_a_log.size() == size_t(V_H)) {
+                        for (int h = 0; h < V_H; ++h) {
+                            h_a_log[size_t(h)] += kSpectralShiftGdpDeltaALog[ssl][size_t(h)];
+                        }
+                        bw.gdp_a_log = arena_.alloc_typed<float>(size_t(V_H), "gdp_a_log", 256);
+                        HF_CUDA_CHECK(cudaMemcpyAsync(bw.gdp_a_log, h_a_log.data(),
+                                                      size_t(V_H) * sizeof(float),
+                                                      cudaMemcpyHostToDevice, stream_));
+                        ++spectral_shift_gdp_layers_applied;
+                        shifted_upload = true;
+                    }
+                }
+                if (!shifted_upload) {
+                    bw.gdp_a_log = upload_f32(mp + "attention.decay.A_log", size_t(V_H));
+                }
+            }
             bw.gdp_dt_bias = upload_f32(mp + "attention.decay.dt_bias", size_t(V_H));
             bw.gdp_o_norm  = upload_f32(mp + "attention.o_norm.weight", size_t(gdp_vo_dim));
         } else {
@@ -5546,6 +5630,22 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     }
     weights_end_off = arena_.used();
     } // end if (!mslot_hit)
+
+    if (spectral_shift_gdp_enabled) {
+        if (spectral_shift_gdp_layers_applied > 0) {
+            std::fprintf(stderr,
+                "[nemochonk] spectral_shift_gdp_h3=ON path='%s' layers=%d/%d heads=%d "
+                "(per-head delta_A_log fold-in at load, 0.000 ms runtime)\n",
+                spectral_shift_gdp_path, spectral_shift_gdp_layers_applied,
+                kSpectralShiftGdpLayers, kSpectralShiftGdpHeads);
+        } else {
+            std::fprintf(stderr,
+                "[nemochonk] spectral_shift_gdp_h3=SKIP path='%s' (no matching GDP-H3 layer; "
+                "V_H=%d expected=%d)\n",
+                spectral_shift_gdp_path, V_H, kSpectralShiftGdpHeads);
+        }
+        std::fflush(stderr);
+    }
 
     if (router_thermo_active_) {
         if (mslot_hit) {
@@ -6551,16 +6651,17 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         if (M_wide > MS) {
             const size_t wide_h_bytes = ((size_t(M_wide) * size_t(H) * sizeof(float)) + 255ULL) & ~255ULL;
             const size_t wide_sh_bytes = ((size_t(M_wide) * size_t(sh_ff) * sizeof(float)) + 255ULL) & ~255ULL;
+            const size_t x_rot_bytes = ((size_t(M_wide) * size_t(H) * sizeof(half)) + 255ULL) & ~255ULL;
             const size_t sb_bytes = shared_big_elems_ * sizeof(float);
-            const size_t need_fused = 2ULL * wide_h_bytes;
+            const size_t need_tight = x_rot_bytes + std::max(wide_h_bytes, wide_sh_bytes);
             const size_t need_unfused = wide_h_bytes + std::max(wide_h_bytes, wide_sh_bytes);
-            const bool hoist_fits = (need_unfused <= sb_bytes);
+            const bool hoist_fits = (need_tight <= sb_bytes) || (need_unfused <= sb_bytes);
             std::fprintf(stderr,
-                "[nemochonk] shexp_hoist=%s (1xM_wide=%d, +0.00 MiB VRAM, d_shared_big_=%.2f MiB, need=%.2f MiB fused / %.2f MiB unfused%s)\n",
+                "[nemochonk] shexp_hoist=%s (1xM_wide=%d, +0.00 MiB VRAM, d_shared_big_=%.2f MiB, need=%.2f MiB k3-tight / %.2f MiB unfused%s)\n",
                 (shexp_hoist_ && hoist_fits) ? "ON" : "OFF",
                 M_wide,
                 double(sb_bytes) / (1024.0 * 1024.0),
-                double(need_fused) / (1024.0 * 1024.0),
+                double(need_tight) / (1024.0 * 1024.0),
                 double(need_unfused) / (1024.0 * 1024.0),
                 shexp_hoist_ ? (hoist_fits ? ", opt-out: NEFON_SHEXP_HOIST=0" : ", fallback: buffer too small") : ", NEFON_SHEXP_HOIST=0");
             std::fflush(stderr);
@@ -11775,10 +11876,11 @@ size_t NemoChonkEngine::kv_prefetch_scratch_floor(int first_block, int M_moe) co
     const size_t wide = size_t(std::max(M_moe, 1)) * std::max(H, sh_ff) * sizeof(half);
     const size_t gemm = std::max({qkv4, S * row * sizeof(half), wide}) + (4ULL << 20);
     // The fused FFN paths hold the rotated w1 and w2 inputs together (dense_w1: 60 MiB at S=2048, shexp_w1:
-    // 56 MiB at M=4096) and otherwise fall back to FP32 intermediates. They never use more than 64 MiB.
+    // 56 MiB at M=4096, 84 MiB at M_wide=6144) and otherwise fall back to FP32 intermediates. Keep the cap
+    // above the 84 MiB M_wide=6144 FFN-pair requirement so larger super-batches never silently drop to FP32.
     const size_t ffn_pair = std::max(S * (H + size_t(cfg_.hidden_dim)),
                                      size_t(std::max(M_moe, 1)) * (H + sh_ff)) * sizeof(half);
-    const size_t ffn = std::min<size_t>(64ULL << 20, ffn_pair + (8ULL << 20));
+    const size_t ffn = std::min<size_t>(128ULL << 20, ffn_pair + (8ULL << 20));
     size_t floor_b = std::max<size_t>({(max_chunk_ > 256) ? (48ULL << 20) : (32ULL << 20), gemm, ffn});
     for (size_t b = size_t(std::max(0, first_block)); b < blocks_.size(); ++b) {
         const auto& bw = blocks_[b];
@@ -14926,14 +15028,14 @@ void NemoChonkEngine::run_block_superbatch(
 
     // Step 1: Causal micro-batches S -> router/routed_down + mixer + attn_conn write (defer MoE & ShExp).
     //
-    // Hoist (NEFON_PREFILL_HOIST_ROUTED_DOWN): routed_down + gate + top-k run once per pair of micro-batches.
-    // They only read the pre-mixer residual of their own rows, so running them before the first mixer is exact.
-    // Buffers for a pair (A, B), all dead at this point, so no extra VRAM and no extra residual reads:
-    //   d_sc_in_ + d_ffn_in_ (adjacent)  shortcut input of A and B, dead after the gate
-    //   d_shared_big_                    router logits of A and B, dead after top-k
-    //   d_mixed_ / d_sublayer_y_         mixer input of A / of B
-    //   d_ffn_in_                        mixer output of A, then of B (d_idx_q_in_ aliases it, but the indexer
-    //                                    is finished before the mixer writes its output)
+    // Hoist (NEFON_PREFILL_HOIST_ROUTED_DOWN): routed_down + gate + top-k run in groups of up to
+    // g = min(3, chunks) micro-batches (Core-v7: 3x S=2048 -> 1x M=6144 routed_down = 144 CTAs = 1.50w
+    // exact, 0 Split-K, -161 MiB/1K weight reads). They only read the pre-mixer residual of their own
+    // rows, so running them before the first mixer is exact. Buffers (all dead at this point, 0 extra VRAM):
+    //   d_shared_big_   [sc_all: g*S*H] + [router_logits: g*S*E], dead after top-k (before mixers!)
+    //   d_mixed_ / d_sublayer_y_ / d_sc_in_   mixer inputs of chunks 0 / 1 / 2
+    //   d_ffn_in_                             mixer output of every chunk (d_idx_q_in_ aliases it, but the
+    //                                         indexer is finished before the mixer writes its output)
     float* const mixed_buf = d_mixed_;
     float* const sublayer_buf = d_sublayer_y_;
     struct MixerBufRestore {
@@ -14949,57 +15051,111 @@ void NemoChonkEngine::run_block_superbatch(
         !runtime_lora_effective_active() && !dec.valid() && !audit_dumper_.enabled() &&
         bw.routed_down.is_exl3 && !bw.gate.is_q4 && !bw.gate.is_fp8 &&
         d_shared_big_ != nullptr && d_scratch_bf16_ != nullptr &&
-        d_ffn_in_ == d_sc_in_ + size_t(max_chunk_) * size_t(H) &&
-        size_t(2 * S) * size_t(bw.num_experts) <= shared_big_elems_;
-    int routed_end = 0; // rows below this already have moe_in, topk_ids and topk_weights
+        d_ffn_in_ == d_sc_in_ + size_t(max_chunk_) * size_t(H);
+    const bool rd_gate_fused_exl3 =
+        bw.routed_down.is_exl3 && bw.gate.is_exl3 &&
+        bw.routed_down.cols == bw.gate.cols &&
+        (bw.routed_down.rows % 128 == 0) && (bw.gate.rows % 128 == 0);
+    const size_t rd_step1_sc_avail = kv_prefetch_active_
+        ? kv_prefetch_safe_bottom_
+        : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
+    int rd_group = 1;
+    if (rd_hoist_ok) {
+        const int max_g = std::min(3, (M_wide + S - 1) / S);
+        for (int g = max_g; g >= 2; --g) {
+            const size_t sc_elems = size_t(g) * size_t(S) * size_t(H);
+            const size_t log_elems = size_t(g) * size_t(S) * size_t(bw.num_experts);
+            const size_t x_rot_g =
+                (((rd_gate_fused_exl3 ? 2ULL : 1ULL) * sc_elems * sizeof(half)) + 255ULL) & ~255ULL;
+            if (sc_elems + log_elems <= shared_big_elems_ &&
+                x_rot_g + (16ULL << 20) <= rd_step1_sc_avail) {
+                rd_group = g;
+                break;
+            }
+        }
+    }
 
-    for (int off = 0; off < M_wide; off += S) {
+    int off = 0;
+    while (off < M_wide) {
         const int cm = std::min(S, M_wide - off);
+        const int n_rem = (M_wide - off + S - 1) / S;
+        const int g = (rd_group >= 2 && cm == S && n_rem >= 2) ? std::min(rd_group, n_rem) : 1;
+        if (g >= 2) {
+            const int rm_g = g * S;
+            float* const sc_all = d_shared_big_;
+            float* const logits_all = d_shared_big_ + size_t(rm_g) * size_t(H);
+            float* const mixed_slots[3] = {mixed_buf, sublayer_buf, d_sc_in_};
+            for (int gi = 0; gi < g; ++gi) {
+                const int g_off = off + gi * S;
+                float* const mslot = mixed_slots[gi];
+                float* const sslot = sc_all + size_t(gi) * size_t(S) * size_t(H);
+                if (gi == 0 && g_off == 0 && first_chunk_already_read) {
+                    HF_CUDA_CHECK(cudaMemcpyAsync(sslot, d_sc_in_, size_t(S) * size_t(H) * sizeof(float),
+                                                  cudaMemcpyDeviceToDevice, stream_));
+                } else {
+                    launch_wide_res_dual_read_rmsnorm_local(
+                        orig_streams + size_t(g_off) * size_t(R_RES * H),
+                        bw.attn_conn.read_logit, bw.attn_conn.norm_w, mslot,
+                        bw.shortcut_read_logit, bw.shortcut_norm_w, sslot,
+                        S, H, R_RES, cfg_.norm_eps, stream_);
+                }
+            }
+            if (prof_chunk_active_) prof_mark(kProfNorms);
+            float* const moe_in_g = d_moe_in_ + size_t(off) * size_t(L);
+            int32_t* const topk_ids_g = d_topk_ids_ + size_t(off) * size_t(K);
+            float* const topk_w_g = d_topk_weights_ + size_t(off) * size_t(K);
+            if (rd_gate_fused_exl3) {
+                const hf::Exl3Linear* ws[2] = {&bw.routed_down.exl3, &bw.gate.exl3};
+                float* ys[2] = {moe_in_g, logits_all};
+                launch_exl3_matrix_linear_multi(ws, ys, 2, sc_all, rm_g, d_scratch_bf16_, stream_);
+            } else {
+                launch_linear(bw.routed_down, sc_all, moe_in_g, rm_g, false, d_scratch_bf16_, cublas_, stream_);
+                launch_linear(bw.gate, sc_all, logits_all, rm_g, false, d_scratch_bf16_, cublas_, stream_);
+            }
+            if (prof_chunk_active_) prof_mark(kProfDense);
+            launch_nemochonk_router_topk(
+                logits_all, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
+                topk_ids_g, topk_w_g, rm_g, bw.num_experts, K, stream_);
+            ++shortcut_overlaps_;
+            if (prof_chunk_active_) prof_mark(kProfMoe);
+            for (int gi = 0; gi < g; ++gi) {
+                const int g_off = off + gi * S;
+                const bool g_first = (g_off == 0);
+                const bool g_last = (g_off + S >= M_wide);
+                d_streams_ = orig_streams + size_t(g_off) * size_t(R_RES * H);
+                active_lora_row_think_flags_ = orig_lora_flags ? (orig_lora_flags + g_off) : nullptr;
+                update_microbatch_lora_active(g_off, S);
+                d_mixed_ = mixed_slots[gi];
+                d_sublayer_y_ = d_ffn_in_;
+                run_mixer(bw, S, past_len + g_off, /*save_spec_hist=*/false,
+                          /*dsa_use_dpos=*/false, /*dsa_sparse_mode=*/false,
+                          /*dsa_use_hist11=*/false, /*dsa_mqa_splits=*/1,
+                          g_last ? next_dsa_qo : -1,
+                          g_first, g_last, M_wide);
+                launch_wide_res_write_fast(
+                    d_streams_, d_ffn_in_, nullptr,
+                    bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
+                    S, H, R_RES, stream_);
+                if (prof_chunk_active_) prof_mark(kProfNorms);
+            }
+            mixer_buf_guard.reset();
+            off += rm_g;
+            continue;
+        }
+        // Single (non-grouped) micro-batch path: preserves first_chunk_already_read, OPUS_K3 read,
+        // rd_gate_fused_exl3 and per-microbatch LoRA semantics.
         const bool is_first = (off == 0);
         const bool is_last  = (off + cm >= M_wide);
         d_streams_ = orig_streams + size_t(off) * size_t(R_RES * H);
         active_lora_row_think_flags_ = orig_lora_flags ? (orig_lora_flags + off) : nullptr;
         update_microbatch_lora_active(off, cm);
-        const bool pair_second = off < routed_end;
-        if (pair_second) {
-            d_mixed_ = sublayer_buf;
-            d_sublayer_y_ = d_ffn_in_;
-        } else {
-            mixer_buf_guard.reset();
-        }
-
+        mixer_buf_guard.reset();
         const size_t step1_sc_avail = kv_prefetch_active_
             ? kv_prefetch_safe_bottom_
             : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
         const size_t x_rot_bytes_cm = ((size_t(cm) * size_t(H) * sizeof(half)) + 255ULL) & ~255ULL;
-        const bool rd_gate_fused_exl3 =
-            bw.routed_down.is_exl3 && bw.gate.is_exl3 &&
-            bw.routed_down.cols == bw.gate.cols &&
-            (bw.routed_down.rows % 128 == 0) && (bw.gate.rows % 128 == 0);
-        const int cm_b = std::min(S, M_wide - off - cm); // <= 0 for the last micro-batch
-        const int cm_pair = cm + std::max(0, cm_b);
-        const size_t x_rot_bytes_pair =
-            (rd_gate_fused_exl3 ? 2ULL : 1ULL) * size_t(cm_pair) * size_t(H) * sizeof(half);
-        const bool pair_first =
-            rd_hoist_ok && !pair_second && cm_b > 0 &&
-            x_rot_bytes_pair + (16ULL << 20) <= step1_sc_avail;
         bool rd_k3_done = false;
-        if (pair_second) {
-            // Reads, routed_down, gate and top-k already ran together with the previous micro-batch.
-        } else if (pair_first) {
-            if (!(first_chunk_already_read && is_first)) {
-                launch_wide_res_dual_read_rmsnorm_local(
-                    d_streams_,
-                    bw.attn_conn.read_logit, bw.attn_conn.norm_w, d_mixed_,
-                    bw.shortcut_read_logit, bw.shortcut_norm_w, d_sc_in_,
-                    cm, H, R_RES, cfg_.norm_eps, stream_);
-            }
-            launch_wide_res_dual_read_rmsnorm_local(
-                d_streams_ + size_t(cm) * size_t(R_RES * H),
-                bw.attn_conn.read_logit, bw.attn_conn.norm_w, sublayer_buf,
-                bw.shortcut_read_logit, bw.shortcut_norm_w, d_sc_in_ + size_t(cm) * size_t(H),
-                cm_b, H, R_RES, cfg_.norm_eps, stream_);
-        } else if (first_chunk_already_read && is_first) {
+        if (first_chunk_already_read && is_first) {
             // d_mixed_ and d_sc_in_ for off==0 were already produced by the prior block's fused Step 4 write+dual_read.
         } else if (!rd_gate_fused_exl3 && bw.routed_down.is_exl3 &&
             opus_k3_weight_ok(bw.routed_down.exl3, cm, H, R_RES) &&
@@ -15035,38 +15191,32 @@ void NemoChonkEngine::run_block_superbatch(
         float* moe_in_sl = d_moe_in_ + size_t(off) * size_t(L);
         int32_t* topk_ids_sl = d_topk_ids_ + size_t(off) * size_t(K);
         float* topk_w_sl = d_topk_weights_ + size_t(off) * size_t(K);
-        if (!pair_second) {
-            const int rm = pair_first ? cm_pair : cm;
-            float* router_logits = pair_first ? d_shared_big_ : d_router_logits_;
-            // NOTE (R10-1 P2 audit): Keep `% 128 == 0` guard! Callees in gemm_trellis_prefill.cu:3088/3172/3629
-            // and moe_trellis_verify.cu:1463 truncate `out_features >> 7`, so REAP-352 (352 % 128 == 96) would
-            // silently drop rows 256..351 if relaxed before exl3_sm86 adds % 32 tail support.
-            if (rd_gate_fused_exl3) {
-                const hf::Exl3Linear* ws[2] = {&bw.routed_down.exl3, &bw.gate.exl3};
-                float* ys[2] = {moe_in_sl, router_logits};
-                launch_exl3_matrix_linear_multi(ws, ys, 2, d_sc_in_, rm, d_scratch_bf16_, stream_);
-            } else if (rd_k3_done) {
-                launch_exl3_from_prerotated_w(
-                    reinterpret_cast<const half*>(d_scratch_bf16_),
-                    reinterpret_cast<uint8_t*>(d_scratch_bf16_) + x_rot_bytes_cm,
-                    step1_sc_avail - x_rot_bytes_cm,
-                    bw.routed_down.exl3, moe_in_sl, rm, stream_);
-                launch_linear(bw.gate, d_sc_in_, router_logits, rm, false, d_scratch_bf16_, cublas_, stream_);
-            } else {
-                launch_linear(bw.routed_down, d_sc_in_, moe_in_sl, rm, false, d_scratch_bf16_, cublas_, stream_);
-                launch_linear(bw.gate, d_sc_in_, router_logits, rm, false, d_scratch_bf16_, cublas_, stream_);
-            }
-            apply_runtime_lora_if_targeted(bw.lora_slot_routed_down, d_sc_in_, moe_in_sl, rm, H, L);
-            if (prof_chunk_active_) prof_mark(kProfDense);
-
-            launch_nemochonk_router_topk(
-                router_logits, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
-                topk_ids_sl, topk_w_sl, rm, bw.num_experts, K, stream_);
-            if (pair_first) {
-                routed_end = off + cm_pair;
-                d_sublayer_y_ = d_ffn_in_; // sublayer_buf holds the next micro-batch's mixer input
-            }
+        const int rm = cm;
+        float* router_logits = d_router_logits_;
+        // NOTE (R10-1 P2 audit): Keep `% 128 == 0` guard! Callees in gemm_trellis_prefill.cu:3088/3172/3629
+        // and moe_trellis_verify.cu:1463 truncate `out_features >> 7`, so REAP-352 (352 % 128 == 96) would
+        // silently drop rows 256..351 if relaxed before exl3_sm86 adds % 32 tail support.
+        if (rd_gate_fused_exl3) {
+            const hf::Exl3Linear* ws[2] = {&bw.routed_down.exl3, &bw.gate.exl3};
+            float* ys[2] = {moe_in_sl, router_logits};
+            launch_exl3_matrix_linear_multi(ws, ys, 2, d_sc_in_, rm, d_scratch_bf16_, stream_);
+        } else if (rd_k3_done) {
+            launch_exl3_from_prerotated_w(
+                reinterpret_cast<const half*>(d_scratch_bf16_),
+                reinterpret_cast<uint8_t*>(d_scratch_bf16_) + x_rot_bytes_cm,
+                step1_sc_avail - x_rot_bytes_cm,
+                bw.routed_down.exl3, moe_in_sl, rm, stream_);
+            launch_linear(bw.gate, d_sc_in_, router_logits, rm, false, d_scratch_bf16_, cublas_, stream_);
+        } else {
+            launch_linear(bw.routed_down, d_sc_in_, moe_in_sl, rm, false, d_scratch_bf16_, cublas_, stream_);
+            launch_linear(bw.gate, d_sc_in_, router_logits, rm, false, d_scratch_bf16_, cublas_, stream_);
         }
+        apply_runtime_lora_if_targeted(bw.lora_slot_routed_down, d_sc_in_, moe_in_sl, rm, H, L);
+        if (prof_chunk_active_) prof_mark(kProfDense);
+
+        launch_nemochonk_router_topk(
+            router_logits, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
+            topk_ids_sl, topk_w_sl, rm, bw.num_experts, K, stream_);
         ++shortcut_overlaps_;
         if (prof_chunk_active_) prof_mark(kProfMoe);
 
@@ -15081,6 +15231,7 @@ void NemoChonkEngine::run_block_superbatch(
             bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
             cm, H, R_RES, stream_);
         if (prof_chunk_active_) prof_mark(kProfNorms);
+        off += cm;
     }
     mixer_buf_guard.reset();
 
@@ -15116,12 +15267,7 @@ void NemoChonkEngine::run_block_superbatch(
         runtime_lora_slot_active(bw.lora_slot_routed_up);
     const bool has_any_shexp_lora = has_shexp_lora_wide || has_routed_up_lora_wide;
     lora_batch_active_ = orig_lora_active;
-    const size_t wide_h_bytes = ((size_t(M_wide) * size_t(H) * sizeof(float)) + 255ULL) & ~255ULL;
-    const size_t wide_sh_bytes = ((size_t(M_wide) * size_t(sh_ff) * sizeof(float)) + 255ULL) & ~255ULL;
     const size_t shared_big_bytes = shared_big_elems_ * sizeof(float);
-    const bool hoist_fits_unfused =
-        (d_shared_big_ != nullptr) &&
-        (wide_h_bytes + std::max(wide_h_bytes, wide_sh_bytes) <= shared_big_bytes);
     const size_t step4_sc_avail = kv_prefetch_active_
         ? kv_prefetch_safe_bottom_
         : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
@@ -15135,138 +15281,282 @@ void NemoChonkEngine::run_block_superbatch(
          (runtime_lora_max_rank_ > 0) &&
          (wide_lora_tmp_bytes <= step4_sc_avail) &&
          (orig_lora_flags == nullptr || M_wide <= lora_row_think_cap_));
-    const bool can_hoist_shexp =
+    const bool hoist_base_ok =
         shexp_hoist_ && hoist_lora_ok && (M_wide > S) &&
         bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3 &&
-        bw.routed_up.is_exl3 &&
-        hoist_fits_unfused &&
-        (!kv_prefetch_active_ || step4_sc_avail >= (48ULL << 20));
-    if (can_hoist_shexp) {
-        // Lifetime-disjoint layout inside d_shared_big_ (24 MiB fused / 28 MiB unfused <= 33 MiB on Core v6):
-        //   No shexp_w1/w2 LoRA:
-        //     [0, wide_h_bytes)                             = ffn_in_wide (Step 4a), then routed_out_wide (Step 4c)
-        //     [wide_h_bytes, wide_h_bytes + wide_sh_bytes)  = shexp_inter_wide (unfused fallback only)
-        //     [wide_h_bytes, 2 * wide_h_bytes)              = shexp_out_wide (Step 4b output, kept alive for Step 4d)
-        //   With shexp_w1/w2 LoRA (zero aliasing across FP32 shexp_inter_wide, shexp_out_wide, routed_out_wide):
-        //     [0, wide_h_bytes)                             = ffn_in_wide (Step 4a), then shexp_out_wide (Step 4b)
-        //     [wide_h_bytes, wide_h_bytes + wide_sh_bytes)  = shexp_inter_wide (Step 4a+4b), then routed_out_wide (Step 4c)
-        float* ffn_in_wide      = d_shared_big_;
-        float* shexp_inter_wide = d_shared_big_ + (wide_h_bytes / sizeof(float));
-        float* shexp_out_wide   = has_shexp_lora_wide ? ffn_in_wide : shexp_inter_wide;
-        float* routed_out_wide  = has_shexp_lora_wide ? shexp_inter_wide : ffn_in_wide;
-        float* const wide_lora_tmp =
-            has_any_shexp_lora ? reinterpret_cast<float*>(d_scratch_bf16_) : nullptr;
-
-        d_streams_ = orig_streams;
-        active_lora_row_think_flags_ = orig_lora_flags;
-        update_microbatch_lora_active(0, M_wide);
-        if (!has_shexp_lora_wide) {
-            half* x_rot_wide = reinterpret_cast<half*>(d_shared_big_);
-            // Decensor only applies to the final WRITE, never the FFN READ, so K3 runs with --decensor.
-            const bool k3_hoist_ok =
-                (bw.shexp_w1.exl3.in_features & 127) == 0 && (bw.shexp_w1.exl3.out_features & 127) == 0 &&
-                (bw.shexp_w2.exl3.in_features == bw.shexp_w1.exl3.out_features) &&
-                (bw.shexp_w2.exl3.out_features & 127) == 0 &&
-                bw.shexp_w1.exl3.suh != nullptr && bw.shexp_w1.exl3.svh != nullptr &&
-                bw.shexp_w2.exl3.suh != nullptr && bw.shexp_w2.exl3.svh != nullptr &&
-                try_launch_opus_k3_wide_res_wht128(
-                    orig_streams, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
-                    bw.shexp_w1.exl3.suh, x_rot_wide, /*x_norm_out=*/nullptr,
-                    M_wide, H, R_RES, cfg_.norm_eps, stream_);
-            if (k3_hoist_ok) {
-                if (prof_chunk_active_) prof_mark(kProfNorms);
-                launch_exl3_shexp_from_prerotated(
-                    x_rot_wide, bw.shexp_w1.exl3, bw.shexp_w2.exl3, shexp_out_wide, M_wide,
-                    cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_,
-                    shexp_inter_wide, step4_sc_avail, stream_);
+        bw.routed_up.is_exl3 && d_scratch_bf16_ != nullptr && d_moe_out_ != nullptr;
+    auto wide_h_bytes_for = [&](int m) -> size_t {
+        return ((size_t(m) * size_t(H) * sizeof(float)) + 255ULL) & ~255ULL;
+    };
+    auto wide_sh_bytes_for = [&](int m) -> size_t {
+        return ((size_t(m) * size_t(sh_ff) * sizeof(float)) + 255ULL) & ~255ULL;
+    };
+    auto x_rot_bytes_for = [&](int m) -> size_t {
+        return ((size_t(m) * size_t(H) * sizeof(half)) + 255ULL) & ~255ULL;
+    };
+    auto lora_tmp_bytes_for = [&](int m) -> size_t {
+        return has_any_shexp_lora
+            ? (3ULL * size_t(m) * size_t(std::max(0, runtime_lora_max_rank_)) * sizeof(float))
+            : 0ULL;
+    };
+    // Tight ("k3-tight") lifetime-disjoint layout in d_shared_big_ with 0 extra VRAM:
+    //   K3 path:  [0, xb) = x_rot_wide (FP16) | [xb, xb + wide_h) = shexp_out_wide (FP32),
+    //             fallback FP32 inter staged at [xb, xb + wide_sh)  (Core-v7 @ M=6144: 36 + 96 = 132 MiB).
+    //   Non-K3:   [0, wide_h) = ffn_in_wide == shexp_out_wide, with FP32 inter at [0, wide_sh).
+    //   routed_out_wide lives at the top of d_scratch_bf16_; routed_up GEMM scratch stays strictly below it.
+    auto tight_fits = [&](int m) -> bool {
+        if (d_shared_big_ == nullptr || has_shexp_lora_wide) return false;
+        const size_t xb = x_rot_bytes_for(m);
+        const size_t wh = wide_h_bytes_for(m);
+        const size_t wsh = wide_sh_bytes_for(m);
+        if (xb + std::max(wh, wsh) > shared_big_bytes) return false;
+        const size_t xrot_moe = ((size_t(m) * size_t(L) * sizeof(half)) + 255ULL) & ~255ULL;
+        const size_t lora_tmp = lora_tmp_bytes_for(m);
+        const size_t keep_bottom = std::max(xrot_moe + (4ULL << 20), lora_tmp + 256ULL);
+        if (step4_sc_avail < wh + keep_bottom) return false;
+        // The non-K3 fused FFN path is only guaranteed scratch-safe below the tight routed_out window for
+        // cublas mode 0; other cublas modes need the OPUS K3 read path (its FFN fallback is explicitly bounded).
+        const bool k3_expected =
+            engine_opus_k3_prefill_enabled() &&
+            opus_k3_weight_ok(bw.shexp_w1.exl3, m, H, R_RES) &&
+            opus_k3_ffn_pair_ok(bw.shexp_w1.exl3, bw.shexp_w2.exl3);
+        return k3_expected || engine_exl3_cublas_mode() == 0;
+    };
+    auto old_fits = [&](int m) -> bool {
+        if (d_shared_big_ == nullptr) return false;
+        const size_t wh = wide_h_bytes_for(m);
+        const size_t wsh = wide_sh_bytes_for(m);
+        return wh + std::max(wh, wsh) <= shared_big_bytes &&
+               (!kv_prefetch_active_ || step4_sc_avail >= (48ULL << 20));
+    };
+    int hoist_chunk = 0;
+    bool hoist_tight = false;
+    if (hoist_base_ok) {
+        int m_tight = 0;
+        int m_old = 0;
+        for (int m = (M_wide / S) * S; m >= S; m -= S) {
+            if (m_tight == 0 && tight_fits(m)) m_tight = m;
+            if (m_old == 0 && old_fits(m)) m_old = m;
+            if (m_tight != 0 && m_old != 0) break;
+        }
+        const int m_best = std::max(m_tight, m_old);
+        if (m_best > S) {
+            // Balance passes (e.g. M_wide=8192 -> 4096+4096 instead of 4x 2048).
+            const int npass = (M_wide + m_best - 1) / m_best;
+            int balanced = ((M_wide + npass - 1) / npass + S - 1) / S * S;
+            balanced = std::max(S, std::min(balanced, m_best));
+            bool all_tight = true;
+            bool all_old = true;
+            for (int off = 0; off < M_wide; off += balanced) {
+                const int cm = std::min(balanced, M_wide - off);
+                all_tight = all_tight && tight_fits(cm);
+                all_old = all_old && old_fits(cm);
+            }
+            if (all_tight) {
+                hoist_chunk = balanced;
+                hoist_tight = true;
+            } else if (all_old) {
+                hoist_chunk = balanced;
+            } else if (m_tight > S) {
+                hoist_chunk = m_tight;
+                hoist_tight = true;
+            } else if (m_old > S) {
+                hoist_chunk = m_old;
+            }
+        }
+    }
+    if (hoist_chunk > S) {
+        int legacy_start = 0;
+        for (int hoist_off = 0; hoist_off < M_wide; hoist_off += hoist_chunk) {
+            legacy_start = hoist_off;
+            const int mh = std::min(hoist_chunk, M_wide - hoist_off);
+            const size_t wide_h_m = wide_h_bytes_for(mh);
+            float* const wide_lora_tmp =
+                has_any_shexp_lora ? reinterpret_cast<float*>(d_scratch_bf16_) : nullptr;
+            d_streams_ = orig_streams + size_t(hoist_off) * size_t(R_RES * H);
+            active_lora_row_think_flags_ = orig_lora_flags ? (orig_lora_flags + hoist_off) : nullptr;
+            update_microbatch_lora_active(hoist_off, mh);
+            float* shexp_out_wide = nullptr;
+            float* routed_out_wide = nullptr;
+            if (hoist_tight) {
+                const size_t routed_off = (step4_sc_avail - wide_h_m) & ~255ULL;
+                routed_out_wide = reinterpret_cast<float*>(
+                    reinterpret_cast<uint8_t*>(d_scratch_bf16_) + routed_off);
+                const bool k3_hoist_ok =
+                    (bw.shexp_w1.exl3.in_features & 127) == 0 && (bw.shexp_w1.exl3.out_features & 127) == 0 &&
+                    (bw.shexp_w2.exl3.in_features == bw.shexp_w1.exl3.out_features) &&
+                    (bw.shexp_w2.exl3.out_features & 127) == 0 &&
+                    bw.shexp_w1.exl3.suh != nullptr && bw.shexp_w1.exl3.svh != nullptr &&
+                    bw.shexp_w2.exl3.suh != nullptr && bw.shexp_w2.exl3.svh != nullptr &&
+                    try_launch_opus_k3_wide_res_wht128(
+                        d_streams_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
+                        bw.shexp_w1.exl3.suh, reinterpret_cast<half*>(d_shared_big_),
+                        /*x_norm_out=*/nullptr,
+                        mh, H, R_RES, cfg_.norm_eps, stream_);
+                if (k3_hoist_ok) {
+                    if (prof_chunk_active_) prof_mark(kProfNorms);
+                    const size_t xb_m = x_rot_bytes_for(mh);
+                    shexp_out_wide = d_shared_big_ + (xb_m / sizeof(float));
+                    launch_exl3_shexp_from_prerotated(
+                        reinterpret_cast<const half*>(d_shared_big_),
+                        bw.shexp_w1.exl3, bw.shexp_w2.exl3, shexp_out_wide, mh,
+                        cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_,
+                        /*d_inter_f32=*/shexp_out_wide, step4_sc_avail, stream_);
+                } else {
+                    // Non-K3: ffn_in_wide == shexp_out_wide (read once for x_rot, then overwritten by w2).
+                    shexp_out_wide = d_shared_big_;
+                    launch_wide_res_read_rmsnorm(
+                        d_streams_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
+                        shexp_out_wide, mh, H, R_RES, cfg_.norm_eps, stream_);
+                    if (prof_chunk_active_) prof_mark(kProfNorms);
+                    launch_exl3_ffn_clamped_relu2(
+                        bw.shexp_w1.exl3, bw.shexp_w2.exl3, shexp_out_wide, shexp_out_wide, mh,
+                        cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_, -1,
+                        /*d_inter_f32=*/shexp_out_wide, step4_sc_avail);
+                }
+                set_exl3_linear_scratch_limit(
+                    d_scratch_bf16_,
+                    reinterpret_cast<const uint8_t*>(d_scratch_bf16_) + routed_off);
+                launch_linear(bw.routed_up, d_moe_out_ + size_t(hoist_off) * size_t(L),
+                              routed_out_wide, mh, false, d_scratch_bf16_, cublas_, stream_);
+                if (kv_prefetch_active_) {
+                    set_exl3_linear_scratch_limit(
+                        d_scratch_bf16_,
+                        reinterpret_cast<const uint8_t*>(d_scratch_bf16_) + kv_prefetch_safe_bottom_);
+                } else {
+                    set_exl3_linear_scratch_limit(nullptr, nullptr);
+                }
+                if (has_routed_up_lora_wide) {
+                    apply_runtime_lora_if_targeted_stream(
+                        bw.lora_slot_routed_up, d_moe_out_ + size_t(hoist_off) * size_t(L),
+                        routed_out_wide, mh, L, H, stream_, wide_lora_tmp);
+                }
+            } else if (!has_shexp_lora_wide) {
+                // Legacy-layout hoist chunk (<= 4096 on Core-v7): ffn_in [0, wh), shexp_out/inter [wh, ...).
+                float* ffn_in_wide = d_shared_big_;
+                float* shexp_inter_wide = d_shared_big_ + (wide_h_m / sizeof(float));
+                shexp_out_wide = shexp_inter_wide;
+                routed_out_wide = ffn_in_wide;
+                half* x_rot_wide = reinterpret_cast<half*>(d_shared_big_);
+                const bool k3_hoist_ok =
+                    (bw.shexp_w1.exl3.in_features & 127) == 0 && (bw.shexp_w1.exl3.out_features & 127) == 0 &&
+                    (bw.shexp_w2.exl3.in_features == bw.shexp_w1.exl3.out_features) &&
+                    (bw.shexp_w2.exl3.out_features & 127) == 0 &&
+                    bw.shexp_w1.exl3.suh != nullptr && bw.shexp_w1.exl3.svh != nullptr &&
+                    bw.shexp_w2.exl3.suh != nullptr && bw.shexp_w2.exl3.svh != nullptr &&
+                    try_launch_opus_k3_wide_res_wht128(
+                        d_streams_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
+                        bw.shexp_w1.exl3.suh, x_rot_wide, /*x_norm_out=*/nullptr,
+                        mh, H, R_RES, cfg_.norm_eps, stream_);
+                if (k3_hoist_ok) {
+                    if (prof_chunk_active_) prof_mark(kProfNorms);
+                    launch_exl3_shexp_from_prerotated(
+                        x_rot_wide, bw.shexp_w1.exl3, bw.shexp_w2.exl3, shexp_out_wide, mh,
+                        cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_,
+                        shexp_inter_wide, step4_sc_avail, stream_);
+                } else {
+                    launch_wide_res_read_rmsnorm(
+                        d_streams_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
+                        ffn_in_wide, mh, H, R_RES, cfg_.norm_eps, stream_);
+                    if (prof_chunk_active_) prof_mark(kProfNorms);
+                    launch_exl3_ffn_clamped_relu2(
+                        bw.shexp_w1.exl3, bw.shexp_w2.exl3, ffn_in_wide, shexp_out_wide, mh,
+                        cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_, -1,
+                        shexp_inter_wide, step4_sc_avail);
+                }
+                launch_linear(bw.routed_up, d_moe_out_ + size_t(hoist_off) * size_t(L),
+                              routed_out_wide, mh, false, d_scratch_bf16_, cublas_, stream_);
+                if (has_routed_up_lora_wide) {
+                    apply_runtime_lora_if_targeted_stream(
+                        bw.lora_slot_routed_up, d_moe_out_ + size_t(hoist_off) * size_t(L),
+                        routed_out_wide, mh, L, H, stream_, wide_lora_tmp);
+                }
             } else {
-                launch_wide_res_read_rmsnorm(
-                    orig_streams, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
-                    ffn_in_wide, M_wide, H, R_RES, cfg_.norm_eps, stream_);
+                // W18-4B: Hoisted 3-LoRA path using dual-output K3 + d_scratch_bf16_ wide_lora_tmp.
+                float* ffn_in_wide = d_shared_big_;
+                float* shexp_inter_wide = d_shared_big_ + (wide_h_m / sizeof(float));
+                shexp_out_wide = ffn_in_wide;
+                routed_out_wide = shexp_inter_wide;
+                const bool w1_exl3_ok =
+                    (bw.shexp_w1.exl3.suh != nullptr) &&
+                    (bw.shexp_w1.exl3.in_features & 127) == 0 && (bw.shexp_w1.exl3.out_features & 127) == 0;
+                const size_t x_rot_bytes_wide =
+                    ((size_t(mh) * size_t(H) * sizeof(half)) + 255ULL) & ~255ULL;
+                half* k3_x_rot = reinterpret_cast<half*>(d_scratch_bf16_);
+                const bool use_k3_dual =
+                    w1_exl3_ok && (d_scratch_bf16_ != nullptr) &&
+                    (x_rot_bytes_wide + 4096ULL <= step4_sc_avail) &&
+                    try_launch_opus_k3_wide_res_wht128(
+                        d_streams_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
+                        bw.shexp_w1.exl3.suh, k3_x_rot, ffn_in_wide,
+                        mh, H, R_RES, cfg_.norm_eps, stream_);
+                if (!use_k3_dual) {
+                    launch_wide_res_read_rmsnorm(
+                        d_streams_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
+                        ffn_in_wide, mh, H, R_RES, cfg_.norm_eps, stream_);
+                }
                 if (prof_chunk_active_) prof_mark(kProfNorms);
-
-                launch_exl3_ffn_clamped_relu2(
-                    bw.shexp_w1.exl3, bw.shexp_w2.exl3, ffn_in_wide, shexp_out_wide, M_wide,
-                    cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_, -1,
-                    shexp_inter_wide, step4_sc_avail);
+                if (use_k3_dual) {
+                    void* w1_rest = static_cast<void*>(
+                        reinterpret_cast<uint8_t*>(d_scratch_bf16_) + x_rot_bytes_wide);
+                    launch_exl3_from_prerotated_w(
+                        k3_x_rot, w1_rest, step4_sc_avail - x_rot_bytes_wide,
+                        bw.shexp_w1.exl3, shexp_inter_wide, mh, stream_);
+                } else {
+                    launch_linear(bw.shexp_w1, ffn_in_wide, shexp_inter_wide, mh, false, d_scratch_bf16_, cublas_, stream_);
+                }
+                if (!try_lora_relu2_wht_w2(
+                        bw.lora_slot_shexp_w1, bw.lora_slot_shexp_w2, bw.shexp_w2,
+                        ffn_in_wide, shexp_inter_wide, shexp_out_wide, mh, H, sh_ff,
+                        step4_sc_avail, /*lora_tmp_in_scratch=*/true)) {
+                    apply_runtime_lora_clamped_relu2_if_targeted(
+                        bw.lora_slot_shexp_w1, ffn_in_wide, shexp_inter_wide, mh, H, sh_ff,
+                        cfg_.squared_relu_tanh_clamp_scale, stream_, wide_lora_tmp);
+                    launch_linear(bw.shexp_w2, shexp_inter_wide, shexp_out_wide, mh, false, d_scratch_bf16_, cublas_, stream_);
+                }
+                apply_runtime_lora_if_targeted_stream(
+                    bw.lora_slot_shexp_w2, shexp_inter_wide, shexp_out_wide, mh, sh_ff, H, stream_, wide_lora_tmp);
+                launch_linear(bw.routed_up, d_moe_out_ + size_t(hoist_off) * size_t(L),
+                              routed_out_wide, mh, false, d_scratch_bf16_, cublas_, stream_);
+                if (has_routed_up_lora_wide) {
+                    apply_runtime_lora_if_targeted_stream(
+                        bw.lora_slot_routed_up, d_moe_out_ + size_t(hoist_off) * size_t(L),
+                        routed_out_wide, mh, L, H, stream_, wide_lora_tmp);
+                }
             }
-        } else {
-            // W18-4B: Hoisted 3-LoRA path over M_wide using dual-output K3 + d_scratch_bf16_ wide_lora_tmp.
-            const bool w1_exl3_ok =
-                (bw.shexp_w1.exl3.suh != nullptr) &&
-                (bw.shexp_w1.exl3.in_features & 127) == 0 && (bw.shexp_w1.exl3.out_features & 127) == 0;
-            const size_t x_rot_bytes_wide = ((size_t(M_wide) * size_t(H) * sizeof(half)) + 255ULL) & ~255ULL;
-            half* k3_x_rot = reinterpret_cast<half*>(d_scratch_bf16_);
-            const bool use_k3_dual =
-                w1_exl3_ok && (d_scratch_bf16_ != nullptr) &&
-                (x_rot_bytes_wide + 4096ULL <= step4_sc_avail) &&
-                try_launch_opus_k3_wide_res_wht128(
-                    orig_streams, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
-                    bw.shexp_w1.exl3.suh, k3_x_rot, ffn_in_wide,
-                    M_wide, H, R_RES, cfg_.norm_eps, stream_);
-            if (!use_k3_dual) {
-                launch_wide_res_read_rmsnorm(
-                    orig_streams, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
-                    ffn_in_wide, M_wide, H, R_RES, cfg_.norm_eps, stream_);
+            if (prof_chunk_active_) prof_mark(kProfDense);
+            const bool fuse_out =
+                (hoist_off == 0) && (next_r1 != nullptr) && (next_out1 != nullptr);
+            const int read_lim = fuse_out ? std::min(S, mh) : -1;
+            if (dec.valid()) {
+                launch_wide_res_write_decensor_and_dual_read_rmsnorm(
+                    d_streams_, shexp_out_wide, routed_out_wide,
+                    bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
+                    dec.directions, dec.thresholds, dec.layer_weight, dec.mode_strength,
+                    dec.rank, dec.threshold_scale,
+                    fuse_out ? next_r1 : nullptr, fuse_out ? next_nw1 : nullptr, fuse_out ? next_out1 : nullptr,
+                    fuse_out ? next_r2 : nullptr, fuse_out ? next_nw2 : nullptr, fuse_out ? next_out2 : nullptr,
+                    mh, H, R_RES, cfg_.norm_eps, stream_, read_lim);
+            } else if (fuse_out) {
+                launch_wide_res_write_and_dual_read_rmsnorm(
+                    d_streams_, shexp_out_wide, routed_out_wide,
+                    bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
+                    next_r1, next_nw1, next_out1,
+                    next_r2, next_nw2, next_out2,
+                    mh, H, R_RES, cfg_.norm_eps, stream_, read_lim);
+            } else {
+                launch_wide_res_write_fast(
+                    d_streams_, shexp_out_wide, routed_out_wide,
+                    bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
+                    mh, H, R_RES, stream_);
             }
+            if (fuse_out && did_fuse_next_read) *did_fuse_next_read = true;
             if (prof_chunk_active_) prof_mark(kProfNorms);
-
-            if (use_k3_dual) {
-                void* w1_rest = static_cast<void*>(reinterpret_cast<uint8_t*>(d_scratch_bf16_) + x_rot_bytes_wide);
-                launch_exl3_from_prerotated_w(
-                    k3_x_rot, w1_rest, step4_sc_avail - x_rot_bytes_wide,
-                    bw.shexp_w1.exl3, shexp_inter_wide, M_wide, stream_);
-            } else {
-                launch_linear(bw.shexp_w1, ffn_in_wide, shexp_inter_wide, M_wide, false, d_scratch_bf16_, cublas_, stream_);
-            }
-            if (!try_lora_relu2_wht_w2(
-                    bw.lora_slot_shexp_w1, bw.lora_slot_shexp_w2, bw.shexp_w2,
-                    ffn_in_wide, shexp_inter_wide, shexp_out_wide, M_wide, H, sh_ff,
-                    step4_sc_avail, /*lora_tmp_in_scratch=*/true)) {
-                apply_runtime_lora_clamped_relu2_if_targeted(
-                    bw.lora_slot_shexp_w1, ffn_in_wide, shexp_inter_wide, M_wide, H, sh_ff,
-                    cfg_.squared_relu_tanh_clamp_scale, stream_, wide_lora_tmp);
-                launch_linear(bw.shexp_w2, shexp_inter_wide, shexp_out_wide, M_wide, false, d_scratch_bf16_, cublas_, stream_);
-            }
-            apply_runtime_lora_if_targeted_stream(
-                bw.lora_slot_shexp_w2, shexp_inter_wide, shexp_out_wide, M_wide, sh_ff, H, stream_, wide_lora_tmp);
+            legacy_start = hoist_off + mh;
         }
-        launch_linear(bw.routed_up, d_moe_out_, routed_out_wide, M_wide, false, d_scratch_bf16_, cublas_, stream_);
-        if (has_routed_up_lora_wide) {
-            apply_runtime_lora_if_targeted_stream(
-                bw.lora_slot_routed_up, d_moe_out_, routed_out_wide, M_wide, L, H, stream_, wide_lora_tmp);
-        }
-        if (prof_chunk_active_) prof_mark(kProfDense);
-
-        const bool fuse_out = (next_r1 != nullptr) && (next_out1 != nullptr);
-        const int read_lim = fuse_out ? std::min(S, M_wide) : -1;
-        if (dec.valid()) {
-            launch_wide_res_write_decensor_and_dual_read_rmsnorm(
-                orig_streams, shexp_out_wide, routed_out_wide,
-                bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
-                dec.directions, dec.thresholds, dec.layer_weight, dec.mode_strength,
-                dec.rank, dec.threshold_scale,
-                fuse_out ? next_r1 : nullptr, fuse_out ? next_nw1 : nullptr, fuse_out ? next_out1 : nullptr,
-                fuse_out ? next_r2 : nullptr, fuse_out ? next_nw2 : nullptr, fuse_out ? next_out2 : nullptr,
-                M_wide, H, R_RES, cfg_.norm_eps, stream_, read_lim);
-        } else if (fuse_out) {
-            launch_wide_res_write_and_dual_read_rmsnorm(
-                orig_streams, shexp_out_wide, routed_out_wide,
-                bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
-                next_r1, next_nw1, next_out1,
-                next_r2, next_nw2, next_out2,
-                M_wide, H, R_RES, cfg_.norm_eps, stream_, read_lim);
-        } else {
-            launch_wide_res_write_fast(
-                orig_streams, shexp_out_wide, routed_out_wide,
-                bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
-                M_wide, H, R_RES, stream_);
-        }
-        if (fuse_out && did_fuse_next_read) *did_fuse_next_read = true;
         active_lora_row_think_flags_ = orig_lora_flags;
         lora_batch_active_ = orig_lora_active;
-        if (prof_chunk_active_) prof_mark(kProfNorms);
-        return;
+        if (legacy_start >= M_wide) return;
     }
 
     // Legacy / LoRA / fallback Step 4: Causal micro-batches S -> ffn_read + shexp + routed_up + final wide_res write.
