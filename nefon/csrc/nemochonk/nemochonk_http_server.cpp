@@ -871,6 +871,101 @@ void engine_forward_batch_decode(Eng& eng,
     }
 }
 
+template <typename Eng>
+constexpr bool engine_supports_batch_mtp() noexcept {
+    return requires(const Eng& ce,
+                    Eng& e,
+                    const int32_t* slot_ids,
+                    const int64_t* tokens,
+                    const int64_t draft_ids[][4],
+                    const int32_t* i32p,
+                    const NemoChonkSampleParams* sp) {
+        ce.batch_mtp_max_k();
+        e.draft_mtp_batch(slot_ids, tokens, i32p, int{}, int{}, int{}, i32p);
+        e.forward_batch_verify(slot_ids, tokens, draft_ids, i32p, i32p, i32p, int{}, int{}, sp, bool{}, int{});
+    };
+}
+
+template <typename Eng>
+int engine_batch_mtp_max_k(const Eng& eng) noexcept {
+    if constexpr (requires { eng.batch_mtp_max_k(); }) {
+        return std::max(0, static_cast<int>(eng.batch_mtp_max_k()));
+    } else {
+        (void)eng;
+        return 0;
+    }
+}
+
+template <typename Eng>
+NemoChonkEngine::BatchMtpDraftResult engine_draft_mtp_batch(
+    Eng& eng,
+    const int32_t* slot_ids,
+    const int64_t* last_tokens,
+    const int32_t* mtp_suffix_lens,
+    int shared_prefix_len,
+    int B,
+    int max_k,
+    const int32_t* slot_max_k_override)
+{
+    if constexpr (requires {
+            eng.draft_mtp_batch(slot_ids, last_tokens, mtp_suffix_lens,
+                                shared_prefix_len, B, max_k, slot_max_k_override);
+        }) {
+        return eng.draft_mtp_batch(slot_ids, last_tokens, mtp_suffix_lens,
+                                   shared_prefix_len, B, max_k, slot_max_k_override);
+    } else {
+        (void)eng;
+        (void)slot_ids;
+        (void)last_tokens;
+        (void)mtp_suffix_lens;
+        (void)shared_prefix_len;
+        (void)B;
+        (void)max_k;
+        (void)slot_max_k_override;
+        return NemoChonkEngine::BatchMtpDraftResult{};
+    }
+}
+
+template <typename Eng>
+NemoChonkEngine::BatchMtpVerifyResult engine_forward_batch_verify(
+    Eng& eng,
+    const int32_t* slot_ids,
+    const int64_t* pending_tokens,
+    const int64_t draft_ids[][4],
+    const int32_t* draft_k,
+    const int32_t* suffix_lens,
+    const int32_t* mtp_suffix_lens,
+    int shared_prefix_len,
+    int B,
+    const NemoChonkSampleParams* slot_sample_params,
+    bool want_topk_logprobs,
+    int top_logprobs_k)
+{
+    if constexpr (requires {
+            eng.forward_batch_verify(slot_ids, pending_tokens, draft_ids, draft_k,
+                                     suffix_lens, mtp_suffix_lens, shared_prefix_len, B,
+                                     slot_sample_params, want_topk_logprobs, top_logprobs_k);
+        }) {
+        return eng.forward_batch_verify(slot_ids, pending_tokens, draft_ids, draft_k,
+                                        suffix_lens, mtp_suffix_lens, shared_prefix_len, B,
+                                        slot_sample_params, want_topk_logprobs, top_logprobs_k);
+    } else {
+        (void)eng;
+        (void)slot_ids;
+        (void)pending_tokens;
+        (void)draft_ids;
+        (void)draft_k;
+        (void)suffix_lens;
+        (void)mtp_suffix_lens;
+        (void)shared_prefix_len;
+        (void)B;
+        (void)slot_sample_params;
+        (void)want_topk_logprobs;
+        (void)top_logprobs_k;
+        throw std::runtime_error("NemoChonkEngine batch-MTP API unavailable");
+    }
+}
+
 struct GreedyBanGuard {
     NemoChonkEngine& eng;
     GreedyBanGuard(NemoChonkEngine& e, int32_t tok, int32_t tok2) : eng(e) {
@@ -4511,6 +4606,7 @@ void NemoChonkHttpServer::run_cohort_batch(
         int emitted = 0;
         int max_new = 0;
         int suffix_len = 0;
+        int mtp_suffix_len = 0;
         int slot = 0;
         uint64_t steps = 0;
         bool greedy = true;
@@ -4823,11 +4919,165 @@ void NemoChonkHttpServer::run_cohort_batch(
                 r.res.batch_shared_prefix_len = shared_prefix_len;
                 r.res.reasoning_tokens = r.tb.used;
                 r.res.think_forced = r.tb.fired;
+                if (r.res.spec_steps > 0) {
+                    r.res.mean_draft_k =
+                        static_cast<double>(r.res.spec_verified) / static_cast<double>(r.res.spec_steps);
+                    r.res.draft_accept_rate = (r.res.spec_verified > 0)
+                        ? static_cast<float>(static_cast<double>(r.res.spec_accepted) /
+                                             static_cast<double>(r.res.spec_verified))
+                        : 0.0f;
+                }
                 *r.job->rng_state = r.rng;
                 if (r.res.aborted && r.res.gen_ids.empty() && r.steps == 0) {
                     cancelled_.fetch_add(1);
                     zero_output_.fetch_add(1);
                 }
+            };
+
+            auto consume_emitted_token = [&](BatchRow& r, int idx, int64_t tok, int suf_delta) -> bool {
+                if (tok_.is_stop_token(tok)) {
+                    finalize_row(r, "stop", false, false, false);
+                    return false;
+                }
+
+                r.gen_ids.push_back(tok);
+                ++r.emitted;
+                const bool was_in_think_before_obs = r.tb.in_think;
+                r.tb.observe(tok);
+                if (loop_guard_enabled && !was_in_think_before_obs && r.tb.in_think) {
+                    r.think_loop_guard.reset();
+                    r.think_loop_guard.allow_tool_call_latch = false;
+                    r.think_loop_guard.inline_ordinal_enabled = true;
+                    r.think_loop_guard.fast_short_loop_enabled = true;
+                    r.think_tail.clear();
+                    r.think_loop_force_close = false;
+                    r.think_loop_recovered = false;
+                    r.think_loop_reason.clear();
+                }
+
+                const std::string piece = tok_.decode_one(tok, /*skip_special_tokens=*/false);
+                r.raw_text += piece;
+                const bool is_content_token =
+                    !r.tb.in_think && tok != think_open && tok != think_close;
+                if (r.tb.in_think) {
+                    if (loop_guard_enabled && !r.think_loop_recovered &&
+                        tok != think_open && tok != think_close) {
+                        r.think_tail += piece;
+                        if (r.think_tail.size() > 2048) {
+                            r.think_tail.erase(0, r.think_tail.size() - 2048);
+                        }
+                        r.think_loop_guard.observe(tok, piece);
+                        if (r.think_loop_guard.due_for_check()) {
+                            r.think_loop_guard.mark_checked();
+                            if (r.think_loop_guard.check(r.think_tail)) {
+                                const char* suf = content_loop_trigger_suffix(r.think_loop_guard.last_trigger);
+                                r.think_loop_reason = std::string("think_loop:") + (suf && suf[0] ? suf : "exact");
+                                r.think_loop_force_close = true;
+                                r.think_loop_recovered = true;
+                                if (r.job->live_turn_seq > 0) {
+                                    live_monitor_.record_loop_guard(
+                                        r.job->live_turn_seq, r.think_loop_reason, {}, /*alert=*/true);
+                                }
+                            }
+                        }
+                    }
+                } else if (is_content_token) {
+                    r.content_tail += piece;
+                    if (r.content_tail.size() > 2048) {
+                        r.content_tail.erase(0, r.content_tail.size() - 2048);
+                    }
+                    if (loop_guard_enabled) {
+                        r.loop_guard.observe(tok, piece);
+                        if (!r.prompt_echo_warned && r.loop_guard.prompt_echo_warn()) {
+                            r.prompt_echo_warned = true;
+                            r.res.prompt_echo_warn = true;
+                            if (r.job->live_turn_seq > 0) {
+                                live_monitor_.record_loop_guard(
+                                    r.job->live_turn_seq, "prompt_echo_warn",
+                                    ">=256 contiguous prompt tokens", /*alert=*/false);
+                            }
+                        }
+                    }
+                }
+
+                telemetry_.add_output_tokens(1, r.tb.in_think ? 1 : 0);
+                if (idx == 0 && lead_turn_seq > 0) {
+                    if (r.tb.in_think) {
+                        live_batch.push(piece, {}, 1, 0);
+                    } else if (is_content_token) {
+                        live_batch.push({}, piece, 0, 1);
+                    }
+                }
+
+                if (!r.p->stop_sequences.empty()) {
+                    size_t cut_pos = std::string::npos;
+                    std::string matched;
+                    if (has_stop_match(r.raw_text, r.p->stop_sequences, cut_pos, matched)) {
+                        r.res.matched_stop_sequence = matched;
+                        finalize_row(r, "stop", false, false, false);
+                        return false;
+                    }
+                }
+                if (loop_guard_enabled && is_content_token) {
+                    bool loop_hit = false;
+                    if (r.loop_guard.prompt_echo_hard_stop() && !r.loop_guard.tool_call_active) {
+                        r.loop_guard.last_trigger = ContentLoopTrigger::PromptEcho;
+                        loop_hit = true;
+                    } else if (r.loop_guard.due_for_check()) {
+                        r.loop_guard.mark_checked();
+                        loop_hit = r.loop_guard.check(r.content_tail);
+                    }
+                    if (loop_hit) {
+                        const std::string trig = content_loop_trigger_reason(r.loop_guard.last_trigger);
+                        r.res.loop_stop_reason = trig.empty() ? std::string("content_loop:exact") : trig;
+                        if (r.job->live_turn_seq > 0) {
+                            live_monitor_.record_loop_guard(
+                                r.job->live_turn_seq, r.res.loop_stop_reason, {}, /*alert=*/true);
+                        }
+                        finalize_row(r, "length", false, false, false);
+                        return false;
+                    }
+                }
+                if (r.emitted >= r.max_new || (suffix_cap > 0 && r.suffix_len + 1 + suf_delta > suffix_cap)) {
+                    finalize_row(r, "length", false, false, false);
+                    return false;
+                }
+
+                if (r.force_toks.empty()) {
+                    if (r.think_loop_force_close && r.tb.in_think) {
+                        r.think_loop_force_close = false;
+                        r.tb.ensure_early_close_tokens(tok_);
+                        const auto& close_seq = !r.tb.think_loop_close_forced.empty()
+                            ? r.tb.think_loop_close_forced
+                            : (!r.tb.early_close_forced.empty() ? r.tb.early_close_forced : r.tb.forced);
+                        if (!close_seq.empty()) {
+                            r.force_toks = close_seq;
+                            r.force_pos = 0;
+                            r.tb.in_think = false;
+                            r.tb.fired = true;
+                        }
+                    } else if (r.tb.due()) {
+                        if (!r.tb.forced.empty()) {
+                            r.force_toks = r.tb.forced;
+                            r.force_pos = 0;
+                            r.tb.in_think = false;
+                            r.tb.fired = true;
+                        }
+                    } else if (r.tb.in_think &&
+                               check_active_ctl_bit(active_ctl_, r.job->live_turn_seq, kActiveCtlCloseThinkBit)) {
+                        r.tb.ensure_early_close_tokens(tok_);
+                        const auto& close_seq = !r.tb.early_close_forced.empty()
+                            ? r.tb.early_close_forced
+                            : r.tb.forced;
+                        if (!close_seq.empty()) {
+                            r.force_toks = close_seq;
+                            r.force_pos = 0;
+                            r.tb.in_think = false;
+                            r.tb.fired = true;
+                        }
+                    }
+                }
+                return true;
             };
 
             std::vector<int> active;
@@ -4836,8 +5086,13 @@ void NemoChonkHttpServer::run_cohort_batch(
             std::vector<int32_t> slot_ids(static_cast<size_t>(B));
             std::vector<int64_t> step_toks(static_cast<size_t>(B));
             std::vector<int32_t> step_suf_lens(static_cast<size_t>(B));
+            std::vector<int32_t> step_mtp_suf_lens(static_cast<size_t>(B));
+            std::vector<int32_t> slot_max_k(static_cast<size_t>(B));
             std::vector<NemoChonkSampleParams> row_sp(static_cast<size_t>(B));
             std::vector<int32_t> out_toks(static_cast<size_t>(B));
+            const int bmtp_k = engine_supports_batch_mtp<std::decay_t<decltype(engine_)>>()
+                ? engine_batch_mtp_max_k(engine_)
+                : 0;
 
             while (!active.empty()) {
                 for (int idx : active) {
@@ -4855,150 +5110,7 @@ void NemoChonkHttpServer::run_cohort_batch(
                         finalize_row(r, "stop", true, false, false);
                         continue;
                     }
-
-                    const int64_t tok = r.pending;
-                    if (tok_.is_stop_token(tok)) {
-                        finalize_row(r, "stop", false, false, false);
-                        continue;
-                    }
-
-                    r.gen_ids.push_back(tok);
-                    ++r.emitted;
-                    const bool was_in_think_before_obs = r.tb.in_think;
-                    r.tb.observe(tok);
-                    if (loop_guard_enabled && !was_in_think_before_obs && r.tb.in_think) {
-                        r.think_loop_guard.reset();
-                        r.think_loop_guard.allow_tool_call_latch = false;
-                        r.think_loop_guard.inline_ordinal_enabled = true;
-                        r.think_loop_guard.fast_short_loop_enabled = true;
-                        r.think_tail.clear();
-                        r.think_loop_force_close = false;
-                        r.think_loop_recovered = false;
-                        r.think_loop_reason.clear();
-                    }
-
-                    const std::string piece = tok_.decode_one(tok, /*skip_special_tokens=*/false);
-                    r.raw_text += piece;
-                    const bool is_content_token =
-                        !r.tb.in_think && tok != think_open && tok != think_close;
-                    if (r.tb.in_think) {
-                        if (loop_guard_enabled && !r.think_loop_recovered &&
-                            tok != think_open && tok != think_close) {
-                            r.think_tail += piece;
-                            if (r.think_tail.size() > 2048) {
-                                r.think_tail.erase(0, r.think_tail.size() - 2048);
-                            }
-                            r.think_loop_guard.observe(tok, piece);
-                            if (r.think_loop_guard.due_for_check()) {
-                                r.think_loop_guard.mark_checked();
-                                if (r.think_loop_guard.check(r.think_tail)) {
-                                    const char* suf = content_loop_trigger_suffix(r.think_loop_guard.last_trigger);
-                                    r.think_loop_reason = std::string("think_loop:") + (suf && suf[0] ? suf : "exact");
-                                    r.think_loop_force_close = true;
-                                    r.think_loop_recovered = true;
-                                    if (r.job->live_turn_seq > 0) {
-                                        live_monitor_.record_loop_guard(
-                                            r.job->live_turn_seq, r.think_loop_reason, {}, /*alert=*/true);
-                                    }
-                                }
-                            }
-                        }
-                    } else if (is_content_token) {
-                        r.content_tail += piece;
-                        if (r.content_tail.size() > 2048) {
-                            r.content_tail.erase(0, r.content_tail.size() - 2048);
-                        }
-                        if (loop_guard_enabled) {
-                            r.loop_guard.observe(tok, piece);
-                            if (!r.prompt_echo_warned && r.loop_guard.prompt_echo_warn()) {
-                                r.prompt_echo_warned = true;
-                                r.res.prompt_echo_warn = true;
-                                if (r.job->live_turn_seq > 0) {
-                                    live_monitor_.record_loop_guard(
-                                        r.job->live_turn_seq, "prompt_echo_warn",
-                                        ">=256 contiguous prompt tokens", /*alert=*/false);
-                                }
-                            }
-                        }
-                    }
-
-                    telemetry_.add_output_tokens(1, r.tb.in_think ? 1 : 0);
-                    if (idx == 0 && lead_turn_seq > 0) {
-                        if (r.tb.in_think) {
-                            live_batch.push(piece, {}, 1, 0);
-                        } else if (is_content_token) {
-                            live_batch.push({}, piece, 0, 1);
-                        }
-                    }
-
-                    if (!r.p->stop_sequences.empty()) {
-                        size_t cut_pos = std::string::npos;
-                        std::string matched;
-                        if (has_stop_match(r.raw_text, r.p->stop_sequences, cut_pos, matched)) {
-                            r.res.matched_stop_sequence = matched;
-                            finalize_row(r, "stop", false, false, false);
-                            continue;
-                        }
-                    }
-                    if (loop_guard_enabled && is_content_token) {
-                        bool loop_hit = false;
-                        if (r.loop_guard.prompt_echo_hard_stop() && !r.loop_guard.tool_call_active) {
-                            r.loop_guard.last_trigger = ContentLoopTrigger::PromptEcho;
-                            loop_hit = true;
-                        } else if (r.loop_guard.due_for_check()) {
-                            r.loop_guard.mark_checked();
-                            loop_hit = r.loop_guard.check(r.content_tail);
-                        }
-                        if (loop_hit) {
-                            const std::string trig = content_loop_trigger_reason(r.loop_guard.last_trigger);
-                            r.res.loop_stop_reason = trig.empty() ? std::string("content_loop:exact") : trig;
-                            if (r.job->live_turn_seq > 0) {
-                                live_monitor_.record_loop_guard(
-                                    r.job->live_turn_seq, r.res.loop_stop_reason, {}, /*alert=*/true);
-                            }
-                            finalize_row(r, "length", false, false, false);
-                            continue;
-                        }
-                    }
-                    if (r.emitted >= r.max_new || (suffix_cap > 0 && r.suffix_len + 1 > suffix_cap)) {
-                        finalize_row(r, "length", false, false, false);
-                        continue;
-                    }
-
-                    if (r.force_toks.empty()) {
-                        if (r.think_loop_force_close && r.tb.in_think) {
-                            r.think_loop_force_close = false;
-                            r.tb.ensure_early_close_tokens(tok_);
-                            const auto& close_seq = !r.tb.think_loop_close_forced.empty()
-                                ? r.tb.think_loop_close_forced
-                                : (!r.tb.early_close_forced.empty() ? r.tb.early_close_forced : r.tb.forced);
-                            if (!close_seq.empty()) {
-                                r.force_toks = close_seq;
-                                r.force_pos = 0;
-                                r.tb.in_think = false;
-                                r.tb.fired = true;
-                            }
-                        } else if (r.tb.due()) {
-                            if (!r.tb.forced.empty()) {
-                                r.force_toks = r.tb.forced;
-                                r.force_pos = 0;
-                                r.tb.in_think = false;
-                                r.tb.fired = true;
-                            }
-                        } else if (r.tb.in_think &&
-                                   check_active_ctl_bit(active_ctl_, r.job->live_turn_seq, kActiveCtlCloseThinkBit)) {
-                            r.tb.ensure_early_close_tokens(tok_);
-                            const auto& close_seq = !r.tb.early_close_forced.empty()
-                                ? r.tb.early_close_forced
-                                : r.tb.forced;
-                            if (!close_seq.empty()) {
-                                r.force_toks = close_seq;
-                                r.force_pos = 0;
-                                r.tb.in_think = false;
-                                r.tb.fired = true;
-                            }
-                        }
-                    }
+                    (void)consume_emitted_token(r, idx, r.pending, /*suf_delta=*/0);
                 }
 
                 size_t keep = 0;
@@ -5013,12 +5125,33 @@ void NemoChonkHttpServer::run_cohort_batch(
 
                 const int active_B = static_cast<int>(active.size());
                 bool all_greedy = true;
+                bool all_bmtp_eligible = (bmtp_k > 0 && active_B >= 2);
                 for (int k = 0; k < active_B; ++k) {
                     BatchRow& r = rows[static_cast<size_t>(active[static_cast<size_t>(k)])];
                     slot_ids[static_cast<size_t>(k)] = static_cast<int32_t>(r.slot);
                     step_toks[static_cast<size_t>(k)] = r.pending;
                     step_suf_lens[static_cast<size_t>(k)] = static_cast<int32_t>(r.suffix_len);
+                    step_mtp_suf_lens[static_cast<size_t>(k)] = static_cast<int32_t>(r.mtp_suffix_len);
                     if (!r.greedy) all_greedy = false;
+                    if (all_bmtp_eligible) {
+                        const bool has_pen =
+                            (std::fabs(r.p->repetition_penalty - 1.0f) > 1e-5f) ||
+                            (std::fabs(r.p->presence_penalty) > 1e-5f) ||
+                            (std::fabs(r.p->frequency_penalty) > 1e-5f);
+                        if (has_pen || !r.p->logit_bias.empty() || r.p->return_logprobs) {
+                            all_bmtp_eligible = false;
+                        }
+                    }
+                    int wk = bmtp_k;
+                    if (!r.force_toks.empty()) {
+                        wk = 0;
+                    } else {
+                        wk = std::min(wk, std::max(0, r.max_new - r.emitted - 1));
+                        if (suffix_cap > 0) {
+                            wk = std::min(wk, std::max(0, suffix_cap - r.suffix_len - 2));
+                        }
+                    }
+                    slot_max_k[static_cast<size_t>(k)] = static_cast<int32_t>(wk);
                     NemoChonkSampleParams sp{};
                     sp.temperature = r.greedy ? 0.0f : r.p->temperature;
                     sp.top_p = r.p->top_p;
@@ -5034,30 +5167,97 @@ void NemoChonkHttpServer::run_cohort_batch(
                     row_sp[static_cast<size_t>(k)] = sp;
                 }
 
-                engine_forward_batch_decode(
-                    engine_,
-                    slot_ids.data(),
-                    step_toks.data(),
-                    step_suf_lens.data(),
-                    P,
-                    active_B,
-                    all_greedy,
-                    all_greedy ? nullptr : row_sp.data(),
-                    out_toks.data());
+                if (all_bmtp_eligible) {
+                    const NemoChonkEngine::BatchMtpDraftResult draft_res = engine_draft_mtp_batch(
+                        engine_,
+                        slot_ids.data(),
+                        step_toks.data(),
+                        step_mtp_suf_lens.data(),
+                        P,
+                        active_B,
+                        bmtp_k,
+                        slot_max_k.data());
+                    const NemoChonkEngine::BatchMtpVerifyResult v_res = engine_forward_batch_verify(
+                        engine_,
+                        slot_ids.data(),
+                        step_toks.data(),
+                        draft_res.draft_ids,
+                        draft_res.draft_k,
+                        step_suf_lens.data(),
+                        step_mtp_suf_lens.data(),
+                        P,
+                        active_B,
+                        all_greedy ? nullptr : row_sp.data(),
+                        /*want_topk_logprobs=*/false,
+                        /*top_logprobs_k=*/0);
+                    for (int k = 0; k < active_B; ++k) {
+                        const int idx = active[static_cast<size_t>(k)];
+                        BatchRow& r = rows[static_cast<size_t>(idx)];
+                        const int n_em = std::max(1, v_res.n_emitted[k]);
+                        const int n_acc = std::clamp(v_res.n_accepted[k], 0, n_em - 1);
+                        r.res.spec_steps += 1;
+                        r.res.spec_verified += static_cast<uint64_t>(std::max(0, draft_res.draft_k[k]));
+                        r.res.spec_accepted += static_cast<uint64_t>(n_acc);
+                        r.suffix_len += n_em;
+                        r.mtp_suffix_len += n_em;
+                        r.steps += 1;
+                        if (!r.force_toks.empty()) {
+                            if (r.force_pos < r.force_toks.size()) {
+                                r.pending = r.force_toks[r.force_pos++];
+                            } else {
+                                r.force_toks.clear();
+                                r.force_pos = 0;
+                                engine_set_batch_slot_phase(engine_, r.slot, 2u);
+                                r.pending = v_res.emitted[k][n_em - 1];
+                            }
+                            continue;
+                        }
+                        bool stopped_or_forced = false;
+                        uint64_t consumed_now = 0;
+                        for (int j = 0; j < n_em - 1; ++j) {
+                            const int suf_rem = -(n_em - 1 - j);
+                            if (!consume_emitted_token(r, idx, v_res.emitted[k][j], suf_rem)) {
+                                stopped_or_forced = true;
+                                break;
+                            }
+                            ++consumed_now;
+                            if (!r.force_toks.empty()) {
+                                r.pending = r.force_toks[r.force_pos++];
+                                stopped_or_forced = true;
+                                break;
+                            }
+                        }
+                        r.res.spec_consumed += consumed_now + (stopped_or_forced ? 0ULL : 1ULL);
+                        if (!stopped_or_forced) {
+                            r.pending = v_res.emitted[k][n_em - 1];
+                        }
+                    }
+                } else {
+                    engine_forward_batch_decode(
+                        engine_,
+                        slot_ids.data(),
+                        step_toks.data(),
+                        step_suf_lens.data(),
+                        P,
+                        active_B,
+                        all_greedy,
+                        all_greedy ? nullptr : row_sp.data(),
+                        out_toks.data());
 
-                for (int k = 0; k < active_B; ++k) {
-                    BatchRow& r = rows[static_cast<size_t>(active[static_cast<size_t>(k)])];
-                    r.suffix_len += 1;
-                    r.steps += 1;
-                    if (r.force_pos < r.force_toks.size()) {
-                        r.pending = r.force_toks[r.force_pos++];
-                    } else if (!r.force_toks.empty()) {
-                        r.force_toks.clear();
-                        r.force_pos = 0;
-                        engine_set_batch_slot_phase(engine_, r.slot, 2u);
-                        r.pending = static_cast<int64_t>(out_toks[static_cast<size_t>(k)]);
-                    } else {
-                        r.pending = static_cast<int64_t>(out_toks[static_cast<size_t>(k)]);
+                    for (int k = 0; k < active_B; ++k) {
+                        BatchRow& r = rows[static_cast<size_t>(active[static_cast<size_t>(k)])];
+                        r.suffix_len += 1;
+                        r.steps += 1;
+                        if (r.force_pos < r.force_toks.size()) {
+                            r.pending = r.force_toks[r.force_pos++];
+                        } else if (!r.force_toks.empty()) {
+                            r.force_toks.clear();
+                            r.force_pos = 0;
+                            engine_set_batch_slot_phase(engine_, r.slot, 2u);
+                            r.pending = static_cast<int64_t>(out_toks[static_cast<size_t>(k)]);
+                        } else {
+                            r.pending = static_cast<int64_t>(out_toks[static_cast<size_t>(k)]);
+                        }
                     }
                 }
             }

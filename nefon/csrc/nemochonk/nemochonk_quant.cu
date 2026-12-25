@@ -3162,6 +3162,14 @@ static bool nefon_bf16_direct_small_n_enabled() noexcept {
     return enabled;
 }
 
+static bool nefon_bf16_pair_wmma_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* s = hf::env::get("NEFON_BF16_PAIR_WMMA");
+        return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
+    }();
+    return enabled;
+}
+
 // NEFON_BF16_WMMA_SPLIT_X: 1/0 forces the X-splitting kernel on/off for every BF16 WMMA prefill GEMM;
 // unset keeps each call site's own choice.
 static bool nefon_bf16_wmma_split_x(bool site_default) noexcept {
@@ -3236,6 +3244,14 @@ void launch_bf16_linear_pair_direct_small_n(
     }
     if (N0 <= 0 || W0_bf16 == nullptr || y0_f32 == nullptr) {
         launch_bf16_linear_direct_small_n(W1_bf16, x_f32, y1_f32, M, N1, K, false, stream, nt_override);
+        return;
+    }
+    // Wave-23: route small-N pair projections (e.g. gdp_w_decay N0=24 + gdp_w_beta N1=72, N_tot=96)
+    // through lossless split-x BF16 WMMA when M >= 256 and K % 64 == 0 (NEFON_BF16_PAIR_WMMA=1 default).
+    if (M >= 256 && N_tot >= 24 && N_tot <= 128 && (K & 63) == 0 &&
+        nefon_bf16_pair_wmma_enabled() &&
+        try_launch_bf16_linear_wmma(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K,
+                                    /*add_to_y=*/false, nefon_bf16_wmma_split_x(true), stream)) {
         return;
     }
     if (M <= 8 || N_tot > 128 || (K & 7) != 0 ||
@@ -3408,6 +3424,7 @@ void launch_bf16_linear_pair(
     }
     if (((M >= 256 && (N0 + N1) >= 24) || (M >= 128 && (N0 + N1) >= 64)) &&
         (N0 + N1) <= 128 && nefon_bf16_direct_small_n_enabled() &&
+        nefon_bf16_pair_wmma_enabled() &&
         try_launch_bf16_linear_wmma(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K,
                                     /*add_to_y=*/false, nefon_bf16_wmma_split_x(true), stream)) {
         return;

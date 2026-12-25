@@ -352,7 +352,67 @@ void wide_res_read_rmsnorm_f4_kernel(
     }
 }
 
+__device__ __forceinline__ float wr_uniform_f32(float v) noexcept {
+#if defined(__HIP_PLATFORM_AMD__)
+    return bitcast_u32_f32(__builtin_amdgcn_readfirstlane(bitcast_f32_u32(v)));
+#else
+    return v;
+#endif
+}
+
 template <int F4_ITERS, bool CHECK_BOUNDS>
+__global__ __launch_bounds__(256)
+void wide_res_write_f4_s3_kernel(
+    float* __restrict__ streams,
+    const float* __restrict__ update,
+    const float* __restrict__ extra_update,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    int M, int H)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int H4 = H >> 2;
+
+    const float w0   = wr_uniform_f32(2.0f * sigmoid_safe(write_logit[0]));
+    const float w1   = wr_uniform_f32(2.0f * sigmoid_safe(write_logit[1]));
+    const float w2   = wr_uniform_f32(2.0f * sigmoid_safe(write_logit[2]));
+    const float ret0 = wr_uniform_f32(1.0f - max_forget * sigmoid_neg_safe(retention_logit[0]));
+    const float ret1 = wr_uniform_f32(1.0f - max_forget * sigmoid_neg_safe(retention_logit[1]));
+    const float ret2 = wr_uniform_f32(1.0f - max_forget * sigmoid_neg_safe(retention_logit[2]));
+
+    const size_t tok_off = static_cast<size_t>(m) * static_cast<size_t>(H);
+    const size_t h_sz = static_cast<size_t>(H);
+    float* base = streams + static_cast<size_t>(m) * 3ULL * h_sz;
+#pragma unroll
+    for (int it = 0; it < F4_ITERS; ++it) {
+        const int idx4 = tid + it * 256;
+        if (!CHECK_BOUNDS || idx4 < H4) {
+            const int d4 = idx4 << 2;
+            float4 u = update ? *reinterpret_cast<const float4*>(update + tok_off + d4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (extra_update) {
+                const float4 eu = *reinterpret_cast<const float4*>(extra_update + tok_off + d4);
+                u.x += eu.x; u.y += eu.y; u.z += eu.z; u.w += eu.w;
+            }
+            float4* sp0 = reinterpret_cast<float4*>(base + d4);
+            float4* sp1 = reinterpret_cast<float4*>(base + h_sz + d4);
+            float4* sp2 = reinterpret_cast<float4*>(base + 2ULL * h_sz + d4);
+            const float4 o0 = *sp0;
+            const float4 o1 = *sp1;
+            const float4 o2 = *sp2;
+            *sp0 = make_float4(fmaf(o0.x, ret0, u.x * w0), fmaf(o0.y, ret0, u.y * w0),
+                               fmaf(o0.z, ret0, u.z * w0), fmaf(o0.w, ret0, u.w * w0));
+            *sp1 = make_float4(fmaf(o1.x, ret1, u.x * w1), fmaf(o1.y, ret1, u.y * w1),
+                               fmaf(o1.z, ret1, u.z * w1), fmaf(o1.w, ret1, u.w * w1));
+            *sp2 = make_float4(fmaf(o2.x, ret2, u.x * w2), fmaf(o2.y, ret2, u.y * w2),
+                               fmaf(o2.z, ret2, u.z * w2), fmaf(o2.w, ret2, u.w * w2));
+        }
+    }
+}
+
+template <int F4_ITERS, bool CHECK_BOUNDS, int S_FIXED = 0>
 __global__ __launch_bounds__(256)
 void wide_res_write_and_dual_read_rmsnorm_f4_kernel(
     float* __restrict__ streams,
@@ -367,7 +427,8 @@ void wide_res_write_and_dual_read_rmsnorm_f4_kernel(
     const float* __restrict__ read_logit2,
     const float* __restrict__ norm_w2,
     float* __restrict__ out2,
-    int M, int H, int num_res, float eps)
+    int M, int H, int num_res, float eps,
+    int read_limit_m)
 {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -376,27 +437,58 @@ void wide_res_write_and_dual_read_rmsnorm_f4_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int nwarps = blockDim.x >> 5;
-    const bool has_out2 = (out2 != nullptr && read_logit2 != nullptr);
+    const bool do_read = (m < read_limit_m);
+    const bool has_out2 = do_read && (out2 != nullptr && read_logit2 != nullptr);
+    const int eff_res = (S_FIXED > 0) ? S_FIXED : num_res;
 
-    __shared__ float s_w[32];
-    __shared__ float s_ret[32];
-    __shared__ float s_r1[32];
-    __shared__ float s_r2[32];
+    constexpr int S_ARR = (S_FIXED > 0) ? 1 : 32;
+    __shared__ float s_w[S_ARR];
+    __shared__ float s_ret[S_ARR];
+    __shared__ float s_r1[S_ARR];
+    __shared__ float s_r2[S_ARR];
     __shared__ float s_red1[8];
     __shared__ float s_red2[8];
 
-    if (tid < num_res && tid < 32) {
-        s_w[tid]   = 2.0f * sigmoid_safe(write_logit[tid]);
-        s_ret[tid] = 1.0f - max_forget * sigmoid_neg_safe(retention_logit[tid]);
-        s_r1[tid]  = sigmoid_safe(read_logit1[tid]);
-        if (has_out2) {
-            s_r2[tid] = sigmoid_safe(read_logit2[tid]);
+    float w_reg[S_FIXED > 0 ? S_FIXED : 1];
+    float ret_reg[S_FIXED > 0 ? S_FIXED : 1];
+    float r1_reg[S_FIXED > 0 ? S_FIXED : 1];
+    float r2_reg[S_FIXED > 0 ? S_FIXED : 1];
+
+    if constexpr (S_FIXED == 3) {
+        w_reg[0]   = wr_uniform_f32(2.0f * sigmoid_safe(write_logit[0]));
+        w_reg[1]   = wr_uniform_f32(2.0f * sigmoid_safe(write_logit[1]));
+        w_reg[2]   = wr_uniform_f32(2.0f * sigmoid_safe(write_logit[2]));
+        ret_reg[0] = wr_uniform_f32(1.0f - max_forget * sigmoid_neg_safe(retention_logit[0]));
+        ret_reg[1] = wr_uniform_f32(1.0f - max_forget * sigmoid_neg_safe(retention_logit[1]));
+        ret_reg[2] = wr_uniform_f32(1.0f - max_forget * sigmoid_neg_safe(retention_logit[2]));
+        r1_reg[0] = r1_reg[1] = r1_reg[2] = 0.0f;
+        r2_reg[0] = r2_reg[1] = r2_reg[2] = 0.0f;
+        if (do_read) {
+            r1_reg[0] = wr_uniform_f32(sigmoid_safe(read_logit1[0]));
+            r1_reg[1] = wr_uniform_f32(sigmoid_safe(read_logit1[1]));
+            r1_reg[2] = wr_uniform_f32(sigmoid_safe(read_logit1[2]));
+            if (has_out2) {
+                r2_reg[0] = wr_uniform_f32(sigmoid_safe(read_logit2[0]));
+                r2_reg[1] = wr_uniform_f32(sigmoid_safe(read_logit2[1]));
+                r2_reg[2] = wr_uniform_f32(sigmoid_safe(read_logit2[2]));
+            }
         }
+    } else {
+        if (tid < eff_res && tid < 32) {
+            s_w[tid]   = 2.0f * sigmoid_safe(write_logit[tid]);
+            s_ret[tid] = 1.0f - max_forget * sigmoid_neg_safe(retention_logit[tid]);
+            if (do_read) {
+                s_r1[tid]  = sigmoid_safe(read_logit1[tid]);
+                if (has_out2) {
+                    s_r2[tid] = sigmoid_safe(read_logit2[tid]);
+                }
+            }
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     const size_t tok_off = static_cast<size_t>(m) * static_cast<size_t>(H);
-    float* base = streams + static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H);
+    float* base = streams + static_cast<size_t>(m) * static_cast<size_t>(eff_res) * static_cast<size_t>(H);
     float4 mix1[F4_ITERS];
     float4 mix2[F4_ITERS];
     float sq1 = 0.0f;
@@ -416,37 +508,75 @@ void wide_res_write_and_dual_read_rmsnorm_f4_kernel(
             }
             float4 m1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             float4 m2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            for (int s = 0; s < num_res; ++s) {
-                const float w_s   = (s < 32) ? s_w[s]   : (2.0f * sigmoid_safe(write_logit[s]));
-                const float ret_s = (s < 32) ? s_ret[s] : (1.0f - max_forget * sigmoid_neg_safe(retention_logit[s]));
-                const float r1_s  = (s < 32) ? s_r1[s]  : sigmoid_safe(read_logit1[s]);
-                float4* sp = reinterpret_cast<float4*>(base + static_cast<size_t>(s) * static_cast<size_t>(H) + d4);
-                const float4 oldv = *sp;
-                const float4 upd = make_float4(
-                    fmaf(oldv.x, ret_s, u.x * w_s),
-                    fmaf(oldv.y, ret_s, u.y * w_s),
-                    fmaf(oldv.z, ret_s, u.z * w_s),
-                    fmaf(oldv.w, ret_s, u.w * w_s));
-                *sp = upd;
-                m1.x = fmaf(r1_s, upd.x, m1.x);
-                m1.y = fmaf(r1_s, upd.y, m1.y);
-                m1.z = fmaf(r1_s, upd.z, m1.z);
-                m1.w = fmaf(r1_s, upd.w, m1.w);
-                if (has_out2) {
-                    const float r2_s = (s < 32) ? s_r2[s] : sigmoid_safe(read_logit2[s]);
-                    m2.x = fmaf(r2_s, upd.x, m2.x);
-                    m2.y = fmaf(r2_s, upd.y, m2.y);
-                    m2.z = fmaf(r2_s, upd.z, m2.z);
-                    m2.w = fmaf(r2_s, upd.w, m2.w);
+            if constexpr (S_FIXED == 3) {
+#pragma unroll
+                for (int s = 0; s < 3; ++s) {
+                    const float w_s   = w_reg[s];
+                    const float ret_s = ret_reg[s];
+                    float4* sp = reinterpret_cast<float4*>(base + static_cast<size_t>(s) * static_cast<size_t>(H) + d4);
+                    const float4 oldv = *sp;
+                    const float4 upd = make_float4(
+                        fmaf(oldv.x, ret_s, u.x * w_s),
+                        fmaf(oldv.y, ret_s, u.y * w_s),
+                        fmaf(oldv.z, ret_s, u.z * w_s),
+                        fmaf(oldv.w, ret_s, u.w * w_s));
+                    *sp = upd;
+                    if (do_read) {
+                        const float r1_s = r1_reg[s];
+                        m1.x = fmaf(r1_s, upd.x, m1.x);
+                        m1.y = fmaf(r1_s, upd.y, m1.y);
+                        m1.z = fmaf(r1_s, upd.z, m1.z);
+                        m1.w = fmaf(r1_s, upd.w, m1.w);
+                        if (has_out2) {
+                            const float r2_s = r2_reg[s];
+                            m2.x = fmaf(r2_s, upd.x, m2.x);
+                            m2.y = fmaf(r2_s, upd.y, m2.y);
+                            m2.z = fmaf(r2_s, upd.z, m2.z);
+                            m2.w = fmaf(r2_s, upd.w, m2.w);
+                        }
+                    }
+                }
+            } else {
+                for (int s = 0; s < eff_res; ++s) {
+                    const float w_s   = (s < 32) ? s_w[s]   : (2.0f * sigmoid_safe(write_logit[s]));
+                    const float ret_s = (s < 32) ? s_ret[s] : (1.0f - max_forget * sigmoid_neg_safe(retention_logit[s]));
+                    float4* sp = reinterpret_cast<float4*>(base + static_cast<size_t>(s) * static_cast<size_t>(H) + d4);
+                    const float4 oldv = *sp;
+                    const float4 upd = make_float4(
+                        fmaf(oldv.x, ret_s, u.x * w_s),
+                        fmaf(oldv.y, ret_s, u.y * w_s),
+                        fmaf(oldv.z, ret_s, u.z * w_s),
+                        fmaf(oldv.w, ret_s, u.w * w_s));
+                    *sp = upd;
+                    if (do_read) {
+                        const float r1_s = (s < 32) ? s_r1[s] : sigmoid_safe(read_logit1[s]);
+                        m1.x = fmaf(r1_s, upd.x, m1.x);
+                        m1.y = fmaf(r1_s, upd.y, m1.y);
+                        m1.z = fmaf(r1_s, upd.z, m1.z);
+                        m1.w = fmaf(r1_s, upd.w, m1.w);
+                        if (has_out2) {
+                            const float r2_s = (s < 32) ? s_r2[s] : sigmoid_safe(read_logit2[s]);
+                            m2.x = fmaf(r2_s, upd.x, m2.x);
+                            m2.y = fmaf(r2_s, upd.y, m2.y);
+                            m2.z = fmaf(r2_s, upd.z, m2.z);
+                            m2.w = fmaf(r2_s, upd.w, m2.w);
+                        }
+                    }
                 }
             }
-            mix1[it] = m1;
-            sq1 = fmaf(m1.x, m1.x, fmaf(m1.y, m1.y, fmaf(m1.z, m1.z, fmaf(m1.w, m1.w, sq1))));
-            if (has_out2) {
-                mix2[it] = m2;
-                sq2 = fmaf(m2.x, m2.x, fmaf(m2.y, m2.y, fmaf(m2.z, m2.z, fmaf(m2.w, m2.w, sq2))));
+            if (do_read) {
+                mix1[it] = m1;
+                sq1 = fmaf(m1.x, m1.x, fmaf(m1.y, m1.y, fmaf(m1.z, m1.z, fmaf(m1.w, m1.w, sq1))));
+                if (has_out2) {
+                    mix2[it] = m2;
+                    sq2 = fmaf(m2.x, m2.x, fmaf(m2.y, m2.y, fmaf(m2.z, m2.z, fmaf(m2.w, m2.w, sq2))));
+                }
             }
         }
+    }
+
+    if (!do_read) {
+        return;
     }
 
     sq1 = warp_reduce_sum(sq1);
@@ -670,7 +800,8 @@ void wide_res_write_and_dual_read_rmsnorm_kernel(
     const float* __restrict__ read_logit2,
     const float* __restrict__ norm_w2,
     float* __restrict__ out2,
-    int M, int H, int num_res, float eps)
+    int M, int H, int num_res, float eps,
+    int read_limit_m)
 {
     const int m = blockIdx.x;
     if (m >= M) {
@@ -679,7 +810,8 @@ void wide_res_write_and_dual_read_rmsnorm_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const bool has_out2 = (out2 != nullptr && read_logit2 != nullptr);
+    const bool do_read = (m < read_limit_m);
+    const bool has_out2 = do_read && (out2 != nullptr && read_logit2 != nullptr);
 
     __shared__ float s_w[32];
     __shared__ float s_ret[32];
@@ -691,9 +823,11 @@ void wide_res_write_and_dual_read_rmsnorm_kernel(
     if (tid < num_res && tid < 32) {
         s_w[tid]   = 2.0f * sigmoid_safe(ld_weight<false>(write_logit + tid));
         s_ret[tid] = 1.0f - max_forget * sigmoid_neg_safe(ld_weight<false>(retention_logit + tid));
-        s_r1[tid]  = sigmoid_safe(ld_weight<false>(read_logit1 + tid));
-        if (has_out2) {
-            s_r2[tid] = sigmoid_safe(ld_weight<false>(read_logit2 + tid));
+        if (do_read) {
+            s_r1[tid]  = sigmoid_safe(ld_weight<false>(read_logit1 + tid));
+            if (has_out2) {
+                s_r2[tid] = sigmoid_safe(ld_weight<false>(read_logit2 + tid));
+            }
         }
     }
     __syncthreads();
@@ -716,27 +850,35 @@ void wide_res_write_and_dual_read_rmsnorm_kernel(
         for (int s = 0; s < num_res; ++s) {
             const float w_s   = (s < 32) ? s_w[s]   : (2.0f * sigmoid_safe(write_logit[s]));
             const float ret_s = (s < 32) ? s_ret[s] : (1.0f - max_forget * sigmoid_neg_safe(retention_logit[s]));
-            const float r1_s  = (s < 32) ? s_r1[s]  : sigmoid_safe(read_logit1[s]);
             const size_t off = static_cast<size_t>(s) * static_cast<size_t>(H) + d;
             const float updated = fmaf(base[off], ret_s, u * w_s);
             base[off] = updated;
-            mix1 = fmaf(r1_s, updated, mix1);
-            if (has_out2) {
-                const float r2_s = (s < 32) ? s_r2[s] : sigmoid_safe(read_logit2[s]);
-                mix2 = fmaf(r2_s, updated, mix2);
+            if (do_read) {
+                const float r1_s = (s < 32) ? s_r1[s] : sigmoid_safe(read_logit1[s]);
+                mix1 = fmaf(r1_s, updated, mix1);
+                if (has_out2) {
+                    const float r2_s = (s < 32) ? s_r2[s] : sigmoid_safe(read_logit2[s]);
+                    mix2 = fmaf(r2_s, updated, mix2);
+                }
             }
         }
-        if (reg_idx < MAX_REG) {
-            reg1[reg_idx] = mix1;
+        if (do_read) {
+            if (reg_idx < MAX_REG) {
+                reg1[reg_idx] = mix1;
+                if (has_out2) {
+                    reg2[reg_idx] = mix2;
+                }
+            }
+            ++reg_idx;
+            sq1 = fmaf(mix1, mix1, sq1);
             if (has_out2) {
-                reg2[reg_idx] = mix2;
+                sq2 = fmaf(mix2, mix2, sq2);
             }
         }
-        ++reg_idx;
-        sq1 = fmaf(mix1, mix1, sq1);
-        if (has_out2) {
-            sq2 = fmaf(mix2, mix2, sq2);
-        }
+    }
+
+    if (!do_read) {
+        return;
     }
 
     sq1 = warp_reduce_sum(sq1);
@@ -1057,7 +1199,8 @@ void wide_res_write_decensor_and_dual_read_rmsnorm_kernel(
     const float* __restrict__ read_logit2,
     const float* __restrict__ norm_w2,
     float* __restrict__ out2,
-    int M, int H, int num_res, float eps)
+    int M, int H, int num_res, float eps,
+    int read_limit_m)
 {
     constexpr int MAX_DEC_K = 8;
     const int m = blockIdx.x;
@@ -1065,8 +1208,9 @@ void wide_res_write_decensor_and_dual_read_rmsnorm_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const bool has_out1 = (out1 != nullptr && read_logit1 != nullptr);
-    const bool has_out2 = (out2 != nullptr && read_logit2 != nullptr);
+    const bool do_read = (m < read_limit_m);
+    const bool has_out1 = do_read && (out1 != nullptr && read_logit1 != nullptr);
+    const bool has_out2 = do_read && (out2 != nullptr && read_logit2 != nullptr);
 
     __shared__ float s_w[32];
     __shared__ float s_ret[32];
@@ -1306,11 +1450,13 @@ void wide_res_write_decensor_and_dual_read_rmsnorm_f4_t_kernel(
     const float* __restrict__ read_logit2,
     const float* __restrict__ norm_w2,
     float* __restrict__ out2,
-    int M, int H, int num_res, float eps)
+    int M, int H, int num_res, float eps,
+    int read_limit_m)
 {
     constexpr int MAX_DEC_K = 8;
     constexpr int MAX_RES   = 4;
     constexpr int R_MAX     = (NUM_RES_FIXED > 0) ? NUM_RES_FIXED : MAX_RES;
+    constexpr int S_ARR     = (NUM_RES_FIXED == 3) ? 1 : R_MAX;
     const int eff_res = (NUM_RES_FIXED > 0) ? NUM_RES_FIXED : num_res;
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -1319,25 +1465,52 @@ void wide_res_write_decensor_and_dual_read_rmsnorm_f4_t_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int nwarps = blockDim.x >> 5;
-    const bool has_out1 = (out1 != nullptr && read_logit1 != nullptr);
-    const bool has_out2 = (out2 != nullptr && read_logit2 != nullptr);
+    const bool do_read = (m < read_limit_m);
+    const bool has_out1 = do_read && (out1 != nullptr && read_logit1 != nullptr);
+    const bool has_out2 = do_read && (out2 != nullptr && read_logit2 != nullptr);
 
-    __shared__ float s_w[R_MAX];
-    __shared__ float s_ret[R_MAX];
-    __shared__ float s_r1[R_MAX];
-    __shared__ float s_r2[R_MAX];
+    __shared__ float s_w[S_ARR];
+    __shared__ float s_ret[S_ARR];
+    __shared__ float s_r1[S_ARR];
+    __shared__ float s_r2[S_ARR];
     __shared__ float s_red1[8];
     __shared__ float s_red2[8];
     __shared__ float s_warp_dec[8][MAX_DEC_K];
     __shared__ float s_coeff[MAX_DEC_K];
 
-    if (tid < eff_res && tid < R_MAX) {
-        s_w[tid]   = 2.0f * sigmoid_safe(write_logit[tid]);
-        s_ret[tid] = 1.0f - max_forget * sigmoid_neg_safe(retention_logit[tid]);
-        if (has_out1) s_r1[tid] = sigmoid_safe(read_logit1[tid]);
-        if (has_out2) s_r2[tid] = sigmoid_safe(read_logit2[tid]);
+    float w_reg[NUM_RES_FIXED == 3 ? 3 : 1];
+    float ret_reg[NUM_RES_FIXED == 3 ? 3 : 1];
+    float r1_reg[NUM_RES_FIXED == 3 ? 3 : 1];
+    float r2_reg[NUM_RES_FIXED == 3 ? 3 : 1];
+
+    if constexpr (NUM_RES_FIXED == 3) {
+        w_reg[0]   = wr_uniform_f32(2.0f * sigmoid_safe(write_logit[0]));
+        w_reg[1]   = wr_uniform_f32(2.0f * sigmoid_safe(write_logit[1]));
+        w_reg[2]   = wr_uniform_f32(2.0f * sigmoid_safe(write_logit[2]));
+        ret_reg[0] = wr_uniform_f32(1.0f - max_forget * sigmoid_neg_safe(retention_logit[0]));
+        ret_reg[1] = wr_uniform_f32(1.0f - max_forget * sigmoid_neg_safe(retention_logit[1]));
+        ret_reg[2] = wr_uniform_f32(1.0f - max_forget * sigmoid_neg_safe(retention_logit[2]));
+        r1_reg[0] = r1_reg[1] = r1_reg[2] = 0.0f;
+        r2_reg[0] = r2_reg[1] = r2_reg[2] = 0.0f;
+        if (has_out1) {
+            r1_reg[0] = wr_uniform_f32(sigmoid_safe(read_logit1[0]));
+            r1_reg[1] = wr_uniform_f32(sigmoid_safe(read_logit1[1]));
+            r1_reg[2] = wr_uniform_f32(sigmoid_safe(read_logit1[2]));
+        }
+        if (has_out2) {
+            r2_reg[0] = wr_uniform_f32(sigmoid_safe(read_logit2[0]));
+            r2_reg[1] = wr_uniform_f32(sigmoid_safe(read_logit2[1]));
+            r2_reg[2] = wr_uniform_f32(sigmoid_safe(read_logit2[2]));
+        }
+    } else {
+        if (tid < eff_res && tid < R_MAX) {
+            s_w[tid]   = 2.0f * sigmoid_safe(write_logit[tid]);
+            s_ret[tid] = 1.0f - max_forget * sigmoid_neg_safe(retention_logit[tid]);
+            if (has_out1) s_r1[tid] = sigmoid_safe(read_logit1[tid]);
+            if (has_out2) s_r2[tid] = sigmoid_safe(read_logit2[tid]);
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     const size_t tok_off = static_cast<size_t>(m) * static_cast<size_t>(H);
     StreamT* base = streams + static_cast<size_t>(m) * static_cast<size_t>(eff_res) * static_cast<size_t>(H);
@@ -1369,8 +1542,8 @@ void wide_res_write_decensor_and_dual_read_rmsnorm_f4_t_kernel(
 #pragma unroll
             for (int s = 0; s < R_MAX; ++s) {
                 if (NUM_RES_FIXED > 0 || s < eff_res) {
-                    const float w_s   = s_w[s];
-                    const float ret_s = s_ret[s];
+                    const float w_s   = (NUM_RES_FIXED == 3) ? w_reg[s]   : s_w[s];
+                    const float ret_s = (NUM_RES_FIXED == 3) ? ret_reg[s] : s_ret[s];
                     const float4 oldv = WideResStreamIO<StreamT>::load4(base + static_cast<size_t>(s) * static_cast<size_t>(H) + d4);
                     upd[it][s] = make_float4(
                         fmaf(oldv.x, ret_s, u.x * w_s),
@@ -1459,14 +1632,14 @@ void wide_res_write_decensor_and_dual_read_rmsnorm_f4_t_kernel(
                 if (NUM_RES_FIXED > 0 || s < eff_res) {
                     WideResStreamIO<StreamT>::store4(base + static_cast<size_t>(s) * static_cast<size_t>(H) + d4, upd[it][s]);
                     if (has_out1) {
-                        const float r1_s = s_r1[s];
+                        const float r1_s = (NUM_RES_FIXED == 3) ? r1_reg[s] : s_r1[s];
                         m1.x = fmaf(r1_s, upd[it][s].x, m1.x);
                         m1.y = fmaf(r1_s, upd[it][s].y, m1.y);
                         m1.z = fmaf(r1_s, upd[it][s].z, m1.z);
                         m1.w = fmaf(r1_s, upd[it][s].w, m1.w);
                     }
                     if (has_out2) {
-                        const float r2_s = s_r2[s];
+                        const float r2_s = (NUM_RES_FIXED == 3) ? r2_reg[s] : s_r2[s];
                         m2.x = fmaf(r2_s, upd[it][s].x, m2.x);
                         m2.y = fmaf(r2_s, upd[it][s].y, m2.y);
                         m2.z = fmaf(r2_s, upd[it][s].z, m2.z);
@@ -2334,23 +2507,26 @@ void rmsnorm_concat_pair_f32_kernel(
     const float* __restrict__ h,
     const float* __restrict__ w_h,
     float* __restrict__ out_2h,
-    int H, float eps,
+    int M, int H, float eps,
     const int32_t* __restrict__ d_early_stop = nullptr)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    float* out_e = out_2h;
-    float* out_h = out_2h + H;
+    const float* e_m = e + static_cast<size_t>(m) * static_cast<size_t>(H);
+    const float* h_m = h + static_cast<size_t>(m) * static_cast<size_t>(H);
+    float* out_e = out_2h + static_cast<size_t>(m) * static_cast<size_t>(2 * H);
+    float* out_h = out_e + H;
 
     const bool aligned16 =
         ((H & 3) == 0) &&
         ((reinterpret_cast<uintptr_t>(e) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(h) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(out_e) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(out_h) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_2h) & 15u) == 0u) &&
         (w_e == nullptr || (reinterpret_cast<uintptr_t>(w_e) & 15u) == 0u) &&
         (w_h == nullptr || (reinterpret_cast<uintptr_t>(w_h) & 15u) == 0u);
 
@@ -2366,8 +2542,8 @@ void rmsnorm_concat_pair_f32_kernel(
         for (int it = 0; it < 4; ++it) {
             const int idx4 = tid + it * 256;
             if (idx4 < H4) {
-                ve[it] = *reinterpret_cast<const float4*>(e + (idx4 << 2));
-                vh[it] = *reinterpret_cast<const float4*>(h + (idx4 << 2));
+                ve[it] = *reinterpret_cast<const float4*>(e_m + (idx4 << 2));
+                vh[it] = *reinterpret_cast<const float4*>(h_m + (idx4 << 2));
                 if (w_e != nullptr) {
                     sq_e = fmaf(ve[it].x, ve[it].x, fmaf(ve[it].y, ve[it].y, fmaf(ve[it].z, ve[it].z, fmaf(ve[it].w, ve[it].w, sq_e))));
                 }
@@ -2426,11 +2602,11 @@ void rmsnorm_concat_pair_f32_kernel(
     float sq_h = 0.0f;
     for (int d = tid; d < H; d += 256) {
         if (w_e != nullptr) {
-            const float v = e[d];
+            const float v = e_m[d];
             sq_e = fmaf(v, v, sq_e);
         }
         if (w_h != nullptr) {
-            const float v = h[d];
+            const float v = h_m[d];
             sq_h = fmaf(v, v, sq_h);
         }
     }
@@ -2455,8 +2631,8 @@ void rmsnorm_concat_pair_f32_kernel(
     const float inv_e = s_red[0][0];
     const float inv_hv = s_red[1][0];
     for (int d = tid; d < H; d += 256) {
-        out_e[d] = (w_e != nullptr) ? (e[d] * inv_e * ld_weight<true>(w_e + d)) : e[d];
-        out_h[d] = (w_h != nullptr) ? (h[d] * inv_hv * ld_weight<true>(w_h + d)) : h[d];
+        out_e[d] = (w_e != nullptr) ? (e_m[d] * inv_e * ld_weight<true>(w_e + d)) : e_m[d];
+        out_h[d] = (w_h != nullptr) ? (h_m[d] * inv_hv * ld_weight<true>(w_h + d)) : h_m[d];
     }
 }
 
@@ -3531,6 +3707,188 @@ void gdp_recurrence_h3_dk128_dv64_prefill_c8_2r_kernel(
     *reinterpret_cast<float4*>(s_base + off1 + 4) = sb1;
 }
 
+// Wave-23 C1: gfx1100 barrier-decoupled GDP-H3 prefill v2 kernel.
+// DV_SPLITS=8 -> H_V*8 = 192 CTAs (2.0 CTAs/CU on RX 7900 XTX), ROWS_PER_CTA=8,
+// CHUNK=8, 128 threads (4 waves/CTA), 17.125 KiB LDS (4+ CTAs/WGP).
+// Stages outputs in s_out[CHUNK][ROWS_PER_CTA] and flushes coalesced float4 stores once per chunk.
+// Optionally fuses g_exp and beta directly from raw gate tensors when FUSE_GATES=true.
+template <bool FUSE_GATES>
+__global__ __launch_bounds__(128)
+void gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel(
+    const float* __restrict__ qkv_convolved,
+    const float* __restrict__ g_f32,
+    const float* __restrict__ beta_f32,
+    float* __restrict__ state_f32,
+    float* __restrict__ out_f32,
+    int M, int H_QK, int H_V,
+    size_t hist_stride,
+    const int32_t* __restrict__ d_ring_slot,
+    int ring_slots,
+    const float* __restrict__ decay_raw,
+    const float* __restrict__ beta_raw,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    bool has_lower_bound,
+    float lower_bound,
+    float decay_shift,
+    float gdp_cder_ratio)
+{
+    constexpr int DK = 128;
+    constexpr int DV = 64;
+    constexpr int R = 3;
+    constexpr int CHUNK = 8;
+    constexpr int DV_SPLITS = 8;
+    constexpr int ROWS_PER_CTA = DV / DV_SPLITS; // 8 DV rows per CTA
+    constexpr float INV_SQRT_DK = 0.08838834764831845f;
+
+    const int h = blockIdx.x >> 3;
+    const int s = blockIdx.x & 7;
+    if (h >= H_V) return;
+    const int h_qk = (h * H_QK) / H_V;
+    const int i_base = s * ROWS_PER_CTA;
+
+    const int tid  = threadIdx.x; // 0..127
+    const int warp = tid >> 5;    // 0..3
+    const int lane = tid & 31;    // 0..31
+    const int hw   = tid >> 4;    // 0..7 (1 half-warp per DV row)
+    const int ln   = tid & 15;    // 0..15
+    const int c0   = ln << 3;     // 0, 8, ..., 120
+    const int dv_row = i_base + hw;
+
+    const size_t q_dim = static_cast<size_t>(H_QK) * DK;
+    const size_t k_dim = static_cast<size_t>(H_QK) * R * DK;
+    const size_t v_dim = static_cast<size_t>(H_V) * R * DV;
+    const size_t qkv_dim = q_dim + k_dim + v_dim;
+
+    const int cur_slot = (d_ring_slot != nullptr && ring_slots > 1) ? (*d_ring_slot % ring_slots) : 0;
+    const bool ring_mode = (ring_slots > 1 && hist_stride > 0);
+    const size_t elem_off = (static_cast<size_t>(h) * DV + dv_row) * DK + c0;
+    float* s_row = (ring_mode ? (state_f32 + static_cast<size_t>(cur_slot) * hist_stride) : state_f32) + elem_off;
+    float4 s0 = *reinterpret_cast<const float4*>(s_row);
+    float4 s1 = *reinterpret_cast<const float4*>(s_row + 4);
+
+    float neg_exp_a_log = 0.0f;
+    float dt_bias_h = 0.0f;
+    if constexpr (FUSE_GATES) {
+        neg_exp_a_log = wr_uniform_f32(-__expf(a_log[h]));
+        dt_bias_h = (dt_bias != nullptr) ? dt_bias[h] : 0.0f;
+    }
+
+    __shared__ alignas(16) float s_q[CHUNK][DK];              //  4,096 B
+    __shared__ alignas(16) float s_k[CHUNK][R][DK];           // 12,288 B
+    __shared__ float             s_g[CHUNK];                  //     32 B
+    __shared__ float             s_b[CHUNK][R];               //     96 B
+    __shared__ alignas(16) float s_v[CHUNK][R][ROWS_PER_CTA]; //    768 B
+    __shared__ alignas(16) float s_out[CHUNK][ROWS_PER_CTA];  //    256 B (total = 17,536 B = 17.125 KiB)
+
+    for (int m0 = 0; m0 < M; m0 += CHUNK) {
+        const int cur_c = min(CHUNK, M - m0);
+        const int total_vecs = cur_c * (1 + R);
+
+        // 1. Parallel L2-normalization of all Q & K vectors across all 4 warps.
+        for (int idx = warp; idx < total_vecs; idx += 4) {
+            const int cm = idx >> 2;
+            const int vec = idx & 3;
+            const float* row = qkv_convolved + static_cast<size_t>(m0 + cm) * qkv_dim;
+            const float* src = (vec == 0)
+                ? (row + static_cast<size_t>(h_qk) * DK + (lane << 2))
+                : (row + q_dim + (static_cast<size_t>(h_qk) * R + (vec - 1)) * DK + (lane << 2));
+            const float4 v = *reinterpret_cast<const float4*>(src);
+            float sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w)));
+            sq = warp_allreduce_sum(sq);
+            float inv = rsqrtf(sq + 1e-6f);
+            if (vec == 0) inv *= INV_SQRT_DK;
+            float* dst = (vec == 0) ? (&s_q[cm][lane << 2]) : (&s_k[cm][vec - 1][lane << 2]);
+            *reinterpret_cast<float4*>(dst) = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+        }
+
+        // 2. Cooperative disjoint-warp prefetch of g, beta, and float4-coalesced v_target into LDS.
+        if (tid < cur_c) {
+            if constexpr (FUSE_GATES) {
+                const float raw = decay_raw[static_cast<size_t>(m0 + tid) * H_V + h] + dt_bias_h;
+                float g = neg_exp_a_log * softplus_safe(raw);
+                if (has_lower_bound) g = fmaxf(g, lower_bound);
+                if (decay_shift != 0.0f) g = fminf(g + decay_shift, 0.0f);
+                g = apply_gdp_cder_f32(g, gdp_cder_ratio);
+                s_g[tid] = __expf(g);
+            } else {
+                s_g[tid] = __expf(g_f32[static_cast<size_t>(m0 + tid) * H_V + h]);
+            }
+        } else if (tid >= 32 && tid < 32 + cur_c * R) {
+            const int bi = tid - 32;
+            const int cm = bi / R;
+            const int u = bi - cm * R;
+            if constexpr (FUSE_GATES) {
+                s_b[cm][u] = sigmoid_safe(beta_raw[(static_cast<size_t>(m0 + cm) * H_V + h) * R + u]);
+            } else {
+                s_b[cm][u] = beta_f32[(static_cast<size_t>(m0 + cm) * H_V + h) * R + u];
+            }
+        } else if (tid >= 64 && tid < 64 + cur_c * (R * (ROWS_PER_CTA / 4))) {
+            const int vi = tid - 64;
+            const int cm = vi / (R * 2);
+            const int rem = vi - cm * (R * 2);
+            const int u = rem >> 1;
+            const int f4_i = rem & 1;
+            const float* v_src = qkv_convolved + static_cast<size_t>(m0 + cm) * qkv_dim
+                               + q_dim + k_dim + (static_cast<size_t>(h) * R + u) * DV + i_base + (f4_i << 2);
+            *reinterpret_cast<float4*>(&s_v[cm][u][f4_i << 2]) = *reinterpret_cast<const float4*>(v_src);
+        }
+        // Barrier 1: waits for s_q..s_v writes AND prior chunk's warp-0 s_out flush reads.
+        __syncthreads();
+
+        // 3. Barrier-free inner recurrence over CHUNK tokens, staging outputs into s_out.
+        for (int cm = 0; cm < cur_c; ++cm) {
+            const float g_exp = s_g[cm];
+            s0.x *= g_exp; s0.y *= g_exp; s0.z *= g_exp; s0.w *= g_exp;
+            s1.x *= g_exp; s1.y *= g_exp; s1.z *= g_exp; s1.w *= g_exp;
+
+            const float4 k0a = *reinterpret_cast<const float4*>(&s_k[cm][0][c0]);
+            const float4 k0b = *reinterpret_cast<const float4*>(&s_k[cm][0][c0 + 4]);
+            const float4 k1a = *reinterpret_cast<const float4*>(&s_k[cm][1][c0]);
+            const float4 k1b = *reinterpret_cast<const float4*>(&s_k[cm][1][c0 + 4]);
+            const float4 k2a = *reinterpret_cast<const float4*>(&s_k[cm][2][c0]);
+            const float4 k2b = *reinterpret_cast<const float4*>(&s_k[cm][2][c0 + 4]);
+            const float4 qa  = *reinterpret_cast<const float4*>(&s_q[cm][c0]);
+            const float4 qb  = *reinterpret_cast<const float4*>(&s_q[cm][c0 + 4]);
+
+            auto step_u = [&](const float4& k0, const float4& k1, float bu, float vu) {
+                float v_pred = fmaf(s0.x, k0.x, fmaf(s0.y, k0.y, fmaf(s0.z, k0.z, s0.w * k0.w)))
+                             + fmaf(s1.x, k1.x, fmaf(s1.y, k1.y, fmaf(s1.z, k1.z, s1.w * k1.w)));
+                v_pred = half_warp_allreduce_sum(v_pred);
+                const float dv = bu * (vu - v_pred);
+                s0.x = fmaf(dv, k0.x, s0.x); s0.y = fmaf(dv, k0.y, s0.y);
+                s0.z = fmaf(dv, k0.z, s0.z); s0.w = fmaf(dv, k0.w, s0.w);
+                s1.x = fmaf(dv, k1.x, s1.x); s1.y = fmaf(dv, k1.y, s1.y);
+                s1.z = fmaf(dv, k1.z, s1.z); s1.w = fmaf(dv, k1.w, s1.w);
+            };
+            step_u(k0a, k0b, s_b[cm][0], s_v[cm][0][hw]);
+            step_u(k1a, k1b, s_b[cm][1], s_v[cm][1][hw]);
+            step_u(k2a, k2b, s_b[cm][2], s_v[cm][2][hw]);
+
+            float op = fmaf(s0.x, qa.x, fmaf(s0.y, qa.y, fmaf(s0.z, qa.z, s0.w * qa.w)))
+                     + fmaf(s1.x, qb.x, fmaf(s1.y, qb.y, fmaf(s1.z, qb.z, s1.w * qb.w)));
+            op = half_warp_allreduce_sum(op);
+            if (ln == 0) {
+                s_out[cm][hw] = op;
+            }
+        }
+        // Barrier 2: ensures s_out writes visible to warp 0 AND s_q..s_v reads done before next chunk.
+        __syncthreads();
+
+        // 4. Coalesced float4 flush of s_out (warps 1..3 overlap next chunk's global loads!).
+        if (tid < cur_c * (ROWS_PER_CTA / 4)) {
+            const int cm = tid >> 1;
+            const int f4_i = tid & 1;
+            *reinterpret_cast<float4*>(
+                out_f32 + (static_cast<size_t>(m0 + cm) * H_V + h) * DV + i_base + (f4_i << 2)) =
+                *reinterpret_cast<const float4*>(&s_out[cm][f4_i << 2]);
+        }
+    }
+
+    *reinterpret_cast<float4*>(s_row)     = s0;
+    *reinterpret_cast<float4*>(s_row + 4) = s1;
+}
+
 // ============================================================================
 // Pure-FP32 Chunkwise WY GDP-H3 Prefill (BT=16, R=3, DK=128, DV=64)
 // Exact WY representation using caller-supplied d_scratch (0.00 MiB extra VRAM!).
@@ -3948,7 +4306,7 @@ void gdp_wy_stage3_kernel(
 //   - Collapses 3-4 graph nodes per GDP layer -> 1 node (-64 to -96 nodes/round)!
 // ============================================================================
 
-template <bool MULTI_SLOT = false>
+template <bool MULTI_SLOT = false, bool HAS_BATCH_DELTA = false>
 __global__ __launch_bounds__(512)
 void gdp_decode_fused_h3_dk128_dv64_kernel(
     const float* __restrict__ qkv_raw,
@@ -3974,7 +4332,8 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     const float* __restrict__ o_norm_w,
     float norm_eps,
     float gdp_cder_ratio,
-    const int32_t* __restrict__ d_gdp_slot_ids = nullptr)
+    const int32_t* __restrict__ d_gdp_slot_ids = nullptr,
+    BatchGdpDeltaOut batch_delta = {})
 {
     constexpr int DK = 128;
     constexpr int DV = 64;
@@ -4124,13 +4483,16 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     __syncthreads();
 
     for (int m = 0; m < M; ++m) {
+        int slot_m = -1;
         if constexpr (MULTI_SLOT) {
-            const int slot_m = d_gdp_slot_ids[m];
+            slot_m = d_gdp_slot_ids[m];
             if (slot_m != prev_slot) {
-                if (prev_slot >= 0) {
-                    flush_state_to(
-                        conv_state + static_cast<size_t>(prev_slot) * multi_conv_stride,
-                        ssm_state  + static_cast<size_t>(prev_slot) * multi_ssm_stride);
+                if constexpr (!HAS_BATCH_DELTA) {
+                    if (prev_slot >= 0) {
+                        flush_state_to(
+                            conv_state + static_cast<size_t>(prev_slot) * multi_conv_stride,
+                            ssm_state  + static_cast<size_t>(prev_slot) * multi_ssm_stride);
+                    }
                 }
                 prev_slot = slot_m;
                 if (slot_m >= 0) {
@@ -4144,6 +4506,11 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
                 continue;
             }
         }
+        int draft_idx = -1;
+        if constexpr (HAS_BATCH_DELTA) {
+            draft_idx = batch_delta.d_row_draft_idx[m];
+        }
+        const bool emit_draft = HAS_BATCH_DELTA && (draft_idx >= 0) && (draft_idx < batch_delta.max_draft_rows);
         const float* qkv_m = qkv_raw + static_cast<size_t>(m) * C;
         const int conv_dst_slot = (cur_slot + m) % ring_slots;
         const int ssm_dst_slot  = (cur_slot + m) % ring_slots;
@@ -4151,6 +4518,12 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
         // A. Q/K conv1d + SiLU + L2-norm + conv_state snapshot
         if (is_qk_warp) {
             const float4 x = *reinterpret_cast<const float4*>(qkv_m + qk_c_base);
+            if constexpr (HAS_BATCH_DELTA) {
+                if (emit_draft && batch_delta.qkv_raw != nullptr) {
+                    *reinterpret_cast<float4*>(
+                        batch_delta.qkv_raw + static_cast<size_t>(draft_idx) * C + qk_c_base) = x;
+                }
+            }
             const float4 y = make_float4(
                 silu_safe(fmaf(qk_w0.x, qk_h0.x, fmaf(qk_w1.x, qk_h1.x, fmaf(qk_w2.x, qk_h2.x, qk_w3.x * x.x)))),
                 silu_safe(fmaf(qk_w0.y, qk_h0.y, fmaf(qk_w1.y, qk_h1.y, fmaf(qk_w2.y, qk_h2.y, qk_w3.y * x.y)))),
@@ -4174,13 +4547,25 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             float sq = warp_allreduce_sum(fmaf(y.x, y.x, fmaf(y.y, y.y, fmaf(y.z, y.z, y.w * y.w))));
             float inv = rsqrtf(sq + 1e-6f);
             if (warp == 0) inv *= INV_SQRT_DK;
+            const float4 yn = make_float4(y.x * inv, y.y * inv, y.z * inv, y.w * inv);
             float* dst = (warp == 0) ? (s_q + (lane << 2)) : (s_k[warp - 1] + (lane << 2));
-            *reinterpret_cast<float4*>(dst) = make_float4(y.x * inv, y.y * inv, y.z * inv, y.w * inv);
+            *reinterpret_cast<float4*>(dst) = yn;
+            if constexpr (HAS_BATCH_DELTA) {
+                if (emit_draft && warp >= 1) {
+                    const size_t kn_off = ((static_cast<size_t>(draft_idx) * H_V + h) * num_householder + (warp - 1)) * DK + (lane << 2);
+                    *reinterpret_cast<float4*>(batch_delta.kn + kn_off) = yn;
+                }
+            }
         }
 
         // B. V conv1d + SiLU + conv_state snapshot
         if (is_v_thr) {
             const float x = qkv_m[v_c];
+            if constexpr (HAS_BATCH_DELTA) {
+                if (emit_draft && batch_delta.qkv_raw != nullptr) {
+                    batch_delta.qkv_raw[static_cast<size_t>(draft_idx) * C + v_c] = x;
+                }
+            }
             s_v[v_u][v_d] = silu_safe(fmaf(vw0, vh0, fmaf(vw1, vh1, fmaf(vw2, vh2, vw3 * x))));
             vh0 = vh1; vh1 = vh2; vh2 = x;
             float* sh_dst = nullptr;
@@ -4201,7 +4586,13 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             if (has_lower_bound) g = fmaxf(g, lower_bound);
             if (decay_shift != 0.0f) g = fminf(g + decay_shift, 0.0f);
             g = apply_gdp_cder_f32(g, gdp_cder_ratio);
-            s_g = __expf(g);
+            const float ge_out = __expf(g);
+            s_g = ge_out;
+            if constexpr (HAS_BATCH_DELTA) {
+                if (emit_draft) {
+                    batch_delta.g_exp[static_cast<size_t>(draft_idx) * H_V + h] = ge_out;
+                }
+            }
         }
         if (tid < num_householder) {
             s_b[tid] = sigmoid_safe(beta_raw[(static_cast<size_t>(m) * H_V + h) * num_householder + tid]);
@@ -4230,6 +4621,13 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             p1 = half_warp_allreduce_sum(p1);
             const float dv0 = bu * (v0 - p0);
             const float dv1 = bu * (v1 - p1);
+            if constexpr (HAS_BATCH_DELTA) {
+                if (emit_draft && ln == 0) {
+                    float* dv_dst = batch_delta.dv + ((static_cast<size_t>(draft_idx) * H_V + h) * num_householder + u) * DV;
+                    dv_dst[r0] = dv0;
+                    dv_dst[r1] = dv1;
+                }
+            }
             s0a.x = fmaf(dv0, k0.x, s0a.x); s0a.y = fmaf(dv0, k0.y, s0a.y);
             s0a.z = fmaf(dv0, k0.z, s0a.z); s0a.w = fmaf(dv0, k0.w, s0a.w);
             s0b.x = fmaf(dv0, k1.x, s0b.x); s0b.y = fmaf(dv0, k1.y, s0b.y);
@@ -4260,7 +4658,14 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             out_f32[out_base + r1] = op1;
         }
 
-        // E. Save SSM rollback snapshot
+        // E. Save SSM rollback snapshot (or immediate in-place commit for row_k==0 in Batch-MTP)
+        if constexpr (MULTI_SLOT && HAS_BATCH_DELTA) {
+            if (draft_idx < 0) {
+                flush_state_to(
+                    conv_state + static_cast<size_t>(slot_m) * multi_conv_stride,
+                    ssm_state  + static_cast<size_t>(slot_m) * multi_ssm_stride);
+            }
+        }
         if (ssm_ring_save) {
             float* dst_s = ssm_state + static_cast<size_t>(ssm_dst_slot) * ssm_hist_stride;
             *reinterpret_cast<float4*>(dst_s + ssm_off0)     = s0a;
@@ -4296,10 +4701,12 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     }
 
     if constexpr (MULTI_SLOT) {
-        if (prev_slot >= 0) {
-            flush_state_to(
-                conv_state + static_cast<size_t>(prev_slot) * multi_conv_stride,
-                ssm_state  + static_cast<size_t>(prev_slot) * multi_ssm_stride);
+        if constexpr (!HAS_BATCH_DELTA) {
+            if (prev_slot >= 0) {
+                flush_state_to(
+                    conv_state + static_cast<size_t>(prev_slot) * multi_conv_stride,
+                    ssm_state  + static_cast<size_t>(prev_slot) * multi_ssm_stride);
+            }
         }
     } else {
         if (!conv_ring_save) {
@@ -4319,6 +4726,129 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             *reinterpret_cast<float4*>(ssm_cur + ssm_off0 + 4) = s0b;
             *reinterpret_cast<float4*>(ssm_cur + ssm_off1)     = s1a;
             *reinterpret_cast<float4*>(ssm_cur + ssm_off1 + 4) = s1b;
+        }
+    }
+}
+
+// Batch-MTP delta commit kernel: applies exact FP32 sequential decay + rank-3 Householder updates
+// for j in [0..acc_b-1] onto ssm_state_pool[slot_b] and shifts conv_state_pool[slot_b] by qkv_raw.
+// Early-exits with 0 B state traffic when d_accept_counts[b] <= 0.
+template <bool ALIGNED16>
+__global__ __launch_bounds__(256)
+void gdp_batch_delta_commit_kernel(
+    float* __restrict__ ssm_state_pool,
+    float* __restrict__ conv_state_pool,
+    BatchGdpDeltaOut delta,
+    const int32_t* __restrict__ d_slot_ids,
+    const int32_t* __restrict__ d_slot_draft_base,
+    const int32_t* __restrict__ d_accept_counts,
+    int B, int H_V, int C, int conv_k,
+    int ssm_slot_stride_elems, int conv_slot_stride_elems,
+    int n_ssm_blocks)
+{
+    constexpr int DK = 128;
+    constexpr int DV = 64;
+    constexpr int R = 3;
+    constexpr int ROWS_PER_CTA = DV / 4; // 16 DV rows/CTA
+
+    const int b = static_cast<int>(blockIdx.y);
+    if (b >= B) return;
+    const int acc_b = d_accept_counts[b];
+    const int slot_b = d_slot_ids[b];
+    if (acc_b <= 0 || slot_b < 0) return;
+    const int draft_base = d_slot_draft_base[b];
+    if (draft_base < 0) return;
+
+    const int bx = static_cast<int>(blockIdx.x);
+    const int tid = threadIdx.x;
+
+    if (bx < n_ssm_blocks) {
+        const int h = bx >> 2;
+        const int s = bx & 3;
+        if (h >= H_V) return;
+        const int row_local = tid >> 4; // 0..15
+        const int ln = tid & 15;        // 0..15
+        const int c0 = ln << 3;         // 0, 8, ..., 120
+        const int dv_row = s * ROWS_PER_CTA + row_local;
+
+        const size_t ssm_off = static_cast<size_t>(slot_b) * static_cast<size_t>(ssm_slot_stride_elems)
+                             + (static_cast<size_t>(h) * DV + dv_row) * DK + c0;
+        float* s_ptr = ssm_state_pool + ssm_off;
+
+        if constexpr (ALIGNED16) {
+            float4 s0 = *reinterpret_cast<const float4*>(s_ptr);
+            float4 s1 = *reinterpret_cast<const float4*>(s_ptr + 4);
+            for (int j = 0; j < acc_b; ++j) {
+                const int d_idx = draft_base + j;
+                if (d_idx >= delta.max_draft_rows) break;
+                const float ge = delta.g_exp[static_cast<size_t>(d_idx) * H_V + h];
+                s0.x *= ge; s0.y *= ge; s0.z *= ge; s0.w *= ge;
+                s1.x *= ge; s1.y *= ge; s1.z *= ge; s1.w *= ge;
+                const float* kn_base = delta.kn + (static_cast<size_t>(d_idx) * H_V + h) * (R * DK) + c0;
+                const float* dv_base = delta.dv + (static_cast<size_t>(d_idx) * H_V + h) * (R * DV) + dv_row;
+#pragma unroll
+                for (int u = 0; u < R; ++u) {
+                    const float4 k0 = *reinterpret_cast<const float4*>(kn_base + u * DK);
+                    const float4 k1 = *reinterpret_cast<const float4*>(kn_base + u * DK + 4);
+                    const float dvu = dv_base[u * DV];
+                    s0.x = fmaf(dvu, k0.x, s0.x); s0.y = fmaf(dvu, k0.y, s0.y);
+                    s0.z = fmaf(dvu, k0.z, s0.z); s0.w = fmaf(dvu, k0.w, s0.w);
+                    s1.x = fmaf(dvu, k1.x, s1.x); s1.y = fmaf(dvu, k1.y, s1.y);
+                    s1.z = fmaf(dvu, k1.z, s1.z); s1.w = fmaf(dvu, k1.w, s1.w);
+                }
+            }
+            *reinterpret_cast<float4*>(s_ptr)     = s0;
+            *reinterpret_cast<float4*>(s_ptr + 4) = s1;
+        } else {
+            float sv[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sv[i] = s_ptr[i];
+            for (int j = 0; j < acc_b; ++j) {
+                const int d_idx = draft_base + j;
+                if (d_idx >= delta.max_draft_rows) break;
+                const float ge = delta.g_exp[static_cast<size_t>(d_idx) * H_V + h];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sv[i] *= ge;
+                const float* kn_base = delta.kn + (static_cast<size_t>(d_idx) * H_V + h) * (R * DK) + c0;
+                const float* dv_base = delta.dv + (static_cast<size_t>(d_idx) * H_V + h) * (R * DV) + dv_row;
+#pragma unroll
+                for (int u = 0; u < R; ++u) {
+                    const float dvu = dv_base[u * DV];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        sv[i] = fmaf(dvu, kn_base[u * DK + i], sv[i]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s_ptr[i] = sv[i];
+        }
+        return;
+    }
+
+    if (conv_state_pool == nullptr || delta.qkv_raw == nullptr || conv_k <= 1) return;
+    const int c = (bx - n_ssm_blocks) * 256 + tid;
+    if (c >= C) return;
+    const int state_len = conv_k - 1;
+    float* st = conv_state_pool + static_cast<size_t>(slot_b) * static_cast<size_t>(conv_slot_stride_elems)
+              + static_cast<size_t>(c) * static_cast<size_t>(state_len);
+    if (state_len == 3) {
+        float h0 = st[0], h1 = st[1], h2 = st[2];
+        for (int j = 0; j < acc_b; ++j) {
+            const int d_idx = draft_base + j;
+            if (d_idx >= delta.max_draft_rows) break;
+            h0 = h1;
+            h1 = h2;
+            h2 = delta.qkv_raw[static_cast<size_t>(d_idx) * C + c];
+        }
+        st[0] = h0; st[1] = h1; st[2] = h2;
+    } else {
+        for (int j = 0; j < acc_b; ++j) {
+            const int d_idx = draft_base + j;
+            if (d_idx >= delta.max_draft_rows) break;
+            const float x = delta.qkv_raw[static_cast<size_t>(d_idx) * C + c];
+            for (int k = 0; k + 1 < state_len; ++k) st[k] = st[k + 1];
+            st[state_len - 1] = x;
         }
     }
 }
@@ -8142,9 +8672,7 @@ void dsa_idx_stream_decode_i4_kernel(
                 const float k2 = (static_cast<float>((packed >>  8) & 0xFu) - 7.5f) * g_sc;
                 const float k3 = (static_cast<float>((packed >> 12) & 0xFu) - 7.5f) * g_sc;
 
-#pragma unroll
-                for (int m = 0; m < FIXED_M; ++m) {
-                    if (m >= M) break;
+                auto score_m = [&](int m) {
                     const int seq_len_m = uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1);
                     if (seq_len_m > topk && j < seq_len_m) {
                         const float4 q0 = *reinterpret_cast<const float4*>(&s_q[m][0][d0]);
@@ -8172,19 +8700,35 @@ void dsa_idx_stream_decode_i4_kernel(
                             }
                         }
                     }
+                };
+                if constexpr (FIXED_M <= 8) {
+#pragma unroll
+                    for (int m = 0; m < FIXED_M; ++m) {
+                        if (m >= M) break;
+                        score_m(m);
+                    }
+                } else {
+#pragma unroll 1
+                    for (int m = 0; m < FIXED_M; ++m) {
+                        if (m >= M) break;
+                        score_m(m);
+                    }
                 }
             }
         }
         __syncthreads();
-        bool need_flush[FIXED_M];
+        static_assert(FIXED_M <= 32, "need_flush_mask supports FIXED_M <= 32");
+        uint32_t need_flush_mask = 0u;
 #pragma unroll
         for (int m = 0; m < FIXED_M; ++m) {
-            need_flush[m] = (m < M) && (s_batch_cnt[m] > kFlushTrig);
+            if ((m < M) && (s_batch_cnt[m] > kFlushTrig)) {
+                need_flush_mask |= (1u << m);
+            }
         }
         __syncthreads(); // all waves decide before any wave mutates s_batch_cnt in flush or next iter!
 #pragma unroll 1
         for (int m = 0; m < FIXED_M; ++m) {
-            if (need_flush[m]) {
+            if ((need_flush_mask & (1u << m)) != 0u) {
                 flush_row(m);
             }
         }
@@ -12139,9 +12683,9 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_splitk_kernel(
 static inline int get_dsa_mqa_wmma_min_m() noexcept {
     static const int val = []() {
         const char* s = hf::env::get("NEFON_DSA_MQA_WMMA_MIN_M");
-        if (!s || !s[0]) return 4;
+        if (!s || !s[0]) return 16;
         const int v = std::atoi(s);
-        return (v >= 1) ? v : 4;
+        return (v >= 1) ? v : 16;
     }();
     return val;
 }
@@ -12825,6 +13369,26 @@ void launch_wide_res_write(
     if (M <= 0 || H <= 0 || num_res <= 0) {
         return;
     }
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(streams) & 15u) == 0u) &&
+        (update == nullptr || (reinterpret_cast<uintptr_t>(update) & 15u) == 0u) &&
+        (extra_update == nullptr || (reinterpret_cast<uintptr_t>(extra_update) & 15u) == 0u);
+    if (num_res == 3 && aligned16 && H >= 128 && H <= 4096 && (H & 127) == 0) {
+        if (H == 3072) {
+            wide_res_write_f4_s3_kernel<3, false><<<M, 256, 0, stream>>>(
+                streams, update, extra_update, write_logit, retention_logit, max_forget, M, H);
+        } else if (H == 4096) {
+            wide_res_write_f4_s3_kernel<4, false><<<M, 256, 0, stream>>>(
+                streams, update, extra_update, write_logit, retention_logit, max_forget, M, H);
+        } else if (H <= 1024) {
+            wide_res_write_f4_s3_kernel<1, false><<<M, H >> 2, 0, stream>>>(
+                streams, update, extra_update, write_logit, retention_logit, max_forget, M, H);
+        } else {
+            wide_res_write_f4_s3_kernel<4, true><<<M, 256, 0, stream>>>(
+                streams, update, extra_update, write_logit, retention_logit, max_forget, M, H);
+        }
+        return;
+    }
     const size_t total = static_cast<size_t>(M) * static_cast<size_t>(H);
     const unsigned int blocks = static_cast<unsigned int>((total + 255) / 256);
     wide_res_write_kernel<<<blocks, 256, 0, stream>>>(
@@ -12845,19 +13409,21 @@ void launch_wide_res_write_and_dual_read_rmsnorm(
     const float* norm_w2,
     float* out2,
     int M, int H, int num_res, float eps,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    int read_limit_m)
 {
     if (M <= 0 || H <= 0 || num_res <= 0) {
         return;
     }
-    if (read_logit1 == nullptr || out1 == nullptr) {
+    const int eff_read_limit = (read_limit_m < 0) ? M : std::min(read_limit_m, M);
+    if (read_logit1 == nullptr || out1 == nullptr || eff_read_limit == 0) {
         launch_wide_res_write(
             streams, update, extra_update, write_logit, retention_logit, max_forget,
             M, H, num_res, stream);
-        if (read_logit2 != nullptr && out2 != nullptr) {
+        if (eff_read_limit > 0 && read_logit2 != nullptr && out2 != nullptr) {
             launch_wide_res_read_rmsnorm(
                 streams, read_logit2, norm_w2, out2,
-                M, H, num_res, eps, stream);
+                eff_read_limit, H, num_res, eps, stream);
         }
         return;
     }
@@ -12870,32 +13436,54 @@ void launch_wide_res_write_and_dual_read_rmsnorm(
         (out2 == nullptr || (reinterpret_cast<uintptr_t>(out2) & 15u) == 0u) &&
         (norm_w2 == nullptr || (reinterpret_cast<uintptr_t>(norm_w2) & 15u) == 0u);
     if (aligned16 && H >= 128 && H <= 4096 && (H & 127) == 0) {
-        if (H == 3072) {
-            wide_res_write_and_dual_read_rmsnorm_f4_kernel<3, false><<<M, 256, 0, stream>>>(
+        if (num_res == 3) {
+            if (H == 3072) {
+                wide_res_write_and_dual_read_rmsnorm_f4_kernel<3, false, 3><<<M, 256, 0, stream>>>(
+                    streams, update, extra_update, write_logit, retention_logit, max_forget,
+                    read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
+                    M, H, num_res, eps, eff_read_limit);
+            } else if (H == 4096) {
+                wide_res_write_and_dual_read_rmsnorm_f4_kernel<4, false, 3><<<M, 256, 0, stream>>>(
+                    streams, update, extra_update, write_logit, retention_logit, max_forget,
+                    read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
+                    M, H, num_res, eps, eff_read_limit);
+            } else if (H <= 1024) {
+                wide_res_write_and_dual_read_rmsnorm_f4_kernel<1, false, 3><<<M, H >> 2, 0, stream>>>(
+                    streams, update, extra_update, write_logit, retention_logit, max_forget,
+                    read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
+                    M, H, num_res, eps, eff_read_limit);
+            } else {
+                wide_res_write_and_dual_read_rmsnorm_f4_kernel<4, true, 3><<<M, 256, 0, stream>>>(
+                    streams, update, extra_update, write_logit, retention_logit, max_forget,
+                    read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
+                    M, H, num_res, eps, eff_read_limit);
+            }
+        } else if (H == 3072) {
+            wide_res_write_and_dual_read_rmsnorm_f4_kernel<3, false, 0><<<M, 256, 0, stream>>>(
                 streams, update, extra_update, write_logit, retention_logit, max_forget,
                 read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-                M, H, num_res, eps);
+                M, H, num_res, eps, eff_read_limit);
         } else if (H == 4096) {
-            wide_res_write_and_dual_read_rmsnorm_f4_kernel<4, false><<<M, 256, 0, stream>>>(
+            wide_res_write_and_dual_read_rmsnorm_f4_kernel<4, false, 0><<<M, 256, 0, stream>>>(
                 streams, update, extra_update, write_logit, retention_logit, max_forget,
                 read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-                M, H, num_res, eps);
+                M, H, num_res, eps, eff_read_limit);
         } else if (H <= 1024) {
-            wide_res_write_and_dual_read_rmsnorm_f4_kernel<1, false><<<M, H >> 2, 0, stream>>>(
+            wide_res_write_and_dual_read_rmsnorm_f4_kernel<1, false, 0><<<M, H >> 2, 0, stream>>>(
                 streams, update, extra_update, write_logit, retention_logit, max_forget,
                 read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-                M, H, num_res, eps);
+                M, H, num_res, eps, eff_read_limit);
         } else {
-            wide_res_write_and_dual_read_rmsnorm_f4_kernel<4, true><<<M, 256, 0, stream>>>(
+            wide_res_write_and_dual_read_rmsnorm_f4_kernel<4, true, 0><<<M, 256, 0, stream>>>(
                 streams, update, extra_update, write_logit, retention_logit, max_forget,
                 read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-                M, H, num_res, eps);
+                M, H, num_res, eps, eff_read_limit);
         }
     } else {
         wide_res_write_and_dual_read_rmsnorm_kernel<<<M, 256, 0, stream>>>(
             streams, update, extra_update, write_logit, retention_logit, max_forget,
             read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-            M, H, num_res, eps);
+            M, H, num_res, eps, eff_read_limit);
     }
 }
 
@@ -12919,18 +13507,20 @@ void launch_wide_res_write_decensor_and_dual_read_rmsnorm(
     const float* norm_w2,
     float* out2,
     int M, int H, int num_res, float eps,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    int read_limit_m)
 {
     if (M <= 0 || H <= 0 || num_res <= 0) {
         return;
     }
+    const int eff_read_limit = (read_limit_m < 0) ? M : std::min(read_limit_m, M);
     if (decensor_dirs_k_dim == nullptr || decensor_taus_k == nullptr ||
         decensor_layer_weight == nullptr || decensor_mode_strength == nullptr ||
         decensor_rank <= 0 || decensor_rank > 8) {
         launch_wide_res_write_and_dual_read_rmsnorm(
             streams, update, extra_update, write_logit, retention_logit, max_forget,
             read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-            M, H, num_res, eps, stream);
+            M, H, num_res, eps, stream, read_limit_m);
         return;
     }
     const bool aligned16 =
@@ -12949,35 +13539,35 @@ void launch_wide_res_write_decensor_and_dual_read_rmsnorm(
                 decensor_dirs_k_dim, decensor_taus_k, decensor_layer_weight, decensor_mode_strength,
                 decensor_rank, decensor_threshold_scale,
                 read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-                M, H, num_res, eps);
+                M, H, num_res, eps, eff_read_limit);
         } else if (H == 3072) {
             wide_res_write_decensor_and_dual_read_rmsnorm_f4_t_kernel<float, 3, false, 0><<<M, 256, 0, stream>>>(
                 streams, update, extra_update, write_logit, retention_logit, max_forget,
                 decensor_dirs_k_dim, decensor_taus_k, decensor_layer_weight, decensor_mode_strength,
                 decensor_rank, decensor_threshold_scale,
                 read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-                M, H, num_res, eps);
+                M, H, num_res, eps, eff_read_limit);
         } else if (H == 4096) {
             wide_res_write_decensor_and_dual_read_rmsnorm_f4_t_kernel<float, 4, false, 0><<<M, 256, 0, stream>>>(
                 streams, update, extra_update, write_logit, retention_logit, max_forget,
                 decensor_dirs_k_dim, decensor_taus_k, decensor_layer_weight, decensor_mode_strength,
                 decensor_rank, decensor_threshold_scale,
                 read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-                M, H, num_res, eps);
+                M, H, num_res, eps, eff_read_limit);
         } else if (H <= 1024) {
             wide_res_write_decensor_and_dual_read_rmsnorm_f4_t_kernel<float, 1, false, 0><<<M, H >> 2, 0, stream>>>(
                 streams, update, extra_update, write_logit, retention_logit, max_forget,
                 decensor_dirs_k_dim, decensor_taus_k, decensor_layer_weight, decensor_mode_strength,
                 decensor_rank, decensor_threshold_scale,
                 read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-                M, H, num_res, eps);
+                M, H, num_res, eps, eff_read_limit);
         } else {
             wide_res_write_decensor_and_dual_read_rmsnorm_f4_t_kernel<float, 4, true, 0><<<M, 256, 0, stream>>>(
                 streams, update, extra_update, write_logit, retention_logit, max_forget,
                 decensor_dirs_k_dim, decensor_taus_k, decensor_layer_weight, decensor_mode_strength,
                 decensor_rank, decensor_threshold_scale,
                 read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-                M, H, num_res, eps);
+                M, H, num_res, eps, eff_read_limit);
         }
     } else {
         wide_res_write_decensor_and_dual_read_rmsnorm_kernel<<<M, 256, 0, stream>>>(
@@ -12985,7 +13575,7 @@ void launch_wide_res_write_decensor_and_dual_read_rmsnorm(
             decensor_dirs_k_dim, decensor_taus_k, decensor_layer_weight, decensor_mode_strength,
             decensor_rank, decensor_threshold_scale,
             read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-            M, H, num_res, eps);
+            M, H, num_res, eps, eff_read_limit);
     }
 }
 
@@ -13165,35 +13755,35 @@ void launch_wide_res_write_decensor_and_dual_read_rmsnorm_bf16(
                 decensor_dirs_k_dim, decensor_taus_k, decensor_layer_weight, decensor_mode_strength,
                 decensor_rank, decensor_threshold_scale,
                 read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-                M, H, num_res, eps);
+                M, H, num_res, eps, M);
         } else if (H == 3072) {
             wide_res_write_decensor_and_dual_read_rmsnorm_f4_t_kernel<uint16_t, 3, false, 0><<<M, 256, 0, stream>>>(
                 streams_bf16, update, extra_update, write_logit, retention_logit, max_forget,
                 decensor_dirs_k_dim, decensor_taus_k, decensor_layer_weight, decensor_mode_strength,
                 decensor_rank, decensor_threshold_scale,
                 read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-                M, H, num_res, eps);
+                M, H, num_res, eps, M);
         } else if (H == 4096) {
             wide_res_write_decensor_and_dual_read_rmsnorm_f4_t_kernel<uint16_t, 4, false, 0><<<M, 256, 0, stream>>>(
                 streams_bf16, update, extra_update, write_logit, retention_logit, max_forget,
                 decensor_dirs_k_dim, decensor_taus_k, decensor_layer_weight, decensor_mode_strength,
                 decensor_rank, decensor_threshold_scale,
                 read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-                M, H, num_res, eps);
+                M, H, num_res, eps, M);
         } else if (H <= 1024) {
             wide_res_write_decensor_and_dual_read_rmsnorm_f4_t_kernel<uint16_t, 1, false, 0><<<M, H >> 2, 0, stream>>>(
                 streams_bf16, update, extra_update, write_logit, retention_logit, max_forget,
                 decensor_dirs_k_dim, decensor_taus_k, decensor_layer_weight, decensor_mode_strength,
                 decensor_rank, decensor_threshold_scale,
                 read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-                M, H, num_res, eps);
+                M, H, num_res, eps, M);
         } else {
             wide_res_write_decensor_and_dual_read_rmsnorm_f4_t_kernel<uint16_t, 4, true, 0><<<M, 256, 0, stream>>>(
                 streams_bf16, update, extra_update, write_logit, retention_logit, max_forget,
                 decensor_dirs_k_dim, decensor_taus_k, decensor_layer_weight, decensor_mode_strength,
                 decensor_rank, decensor_threshold_scale,
                 read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
-                M, H, num_res, eps);
+                M, H, num_res, eps, M);
         }
     } else {
         wide_res_write_decensor_and_dual_read_rmsnorm_t_kernel<uint16_t><<<M, 256, 0, stream>>>(
@@ -13291,7 +13881,22 @@ void launch_rmsnorm_concat_pair_f32(
 {
     if (H <= 0 || !e || !h || !out_2h) return;
     rmsnorm_concat_pair_f32_kernel<<<1, 256, 0, stream>>>(
-        e, w_e, h, w_h, out_2h, H, eps, d_early_stop);
+        e, w_e, h, w_h, out_2h, 1, H, eps, d_early_stop);
+}
+
+void launch_rmsnorm_concat_pair_batch_f32(
+    const float* e,
+    const float* w_e,
+    const float* h,
+    const float* w_h,
+    float* out_2h,
+    int M, int H, float eps,
+    cudaStream_t stream,
+    const int32_t* d_early_stop)
+{
+    if (M <= 0 || H <= 0 || !e || !h || !out_2h) return;
+    rmsnorm_concat_pair_f32_kernel<<<static_cast<unsigned int>(M), 256, 0, stream>>>(
+        e, w_e, h, w_h, out_2h, M, H, eps, d_early_stop);
 }
 
 void launch_dual_rmsnorm_f32(
@@ -13476,11 +14081,27 @@ void launch_gdp_recurrence_h3(
     }
     if (DK == 128 && DV == 64 && num_householder <= 8) {
         if (M >= 32 && num_householder == 3 && state_hist == nullptr) {
-            static const bool use_c8_2r = []() {
+            static const bool explicit_c8 = []() {
                 const char* s = hf::env::get("NEFON_GDP_PREFILL_C8");
                 return s && s[0] && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
             }();
-            if (use_c8_2r) {
+            static const bool use_v2 = []() {
+                const char* s = hf::env::get("NEFON_GDP_PREFILL_V2");
+                if (s && s[0]) {
+                    return !(s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F');
+                }
+                return false;
+            }();
+            const bool aligned16_v2 =
+                ((reinterpret_cast<uintptr_t>(qkv_convolved) & 15u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(state_f32) & 15u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(out_f32) & 15u) == 0u);
+            if (M >= 64 && use_v2 && !explicit_c8 && aligned16_v2) {
+                gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel<false><<<H_V * 8, 128, 0, stream>>>(
+                    qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
+                    M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots,
+                    nullptr, nullptr, nullptr, nullptr, false, 0.0f, 0.0f, 1.0f);
+            } else if (explicit_c8) {
                 gdp_recurrence_h3_dk128_dv64_prefill_c8_2r_kernel<<<H_V * 4, 128, 0, stream>>>(
                     qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
                     M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots);
@@ -13498,6 +14119,59 @@ void launch_gdp_recurrence_h3(
         gdp_recurrence_h3_general_kernel<<<H_V, 256, 0, stream>>>(
             qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
             M, H_QK, H_V, DK, DV, num_householder, state_hist, hist_stride, d_ring_slot, ring_slots);
+    }
+}
+
+void launch_gdp_recurrence_h3_prefill_v2(
+    const float* qkv_convolved,
+    const float* g_f32,
+    const float* beta_f32,
+    float* state_f32,
+    float* out_f32,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder,
+    cudaStream_t stream,
+    const float* decay_raw,
+    const float* beta_raw,
+    const float* a_log,
+    const float* dt_bias,
+    bool has_lower_bound,
+    float lower_bound,
+    float decay_shift,
+    float gdp_cder_ratio,
+    size_t hist_stride,
+    const int32_t* d_ring_slot,
+    int ring_slots)
+{
+    if (M <= 0 || H_QK <= 0 || H_V <= 0 || DK <= 0 || DV <= 0 || num_householder <= 0) {
+        return;
+    }
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(qkv_convolved) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(state_f32) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_f32) & 15u) == 0u);
+    const bool can_fuse = (decay_raw != nullptr && beta_raw != nullptr && a_log != nullptr);
+    if (DK == 128 && DV == 64 && num_householder == 3 && aligned16) {
+        if (can_fuse) {
+            gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel<true><<<H_V * 8, 128, 0, stream>>>(
+                qkv_convolved, nullptr, nullptr, state_f32, out_f32,
+                M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots,
+                decay_raw, beta_raw, a_log, dt_bias,
+                has_lower_bound, lower_bound, decay_shift, gdp_cder_ratio);
+            return;
+        }
+        if (g_f32 != nullptr && beta_f32 != nullptr) {
+            gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel<false><<<H_V * 8, 128, 0, stream>>>(
+                qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
+                M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots,
+                nullptr, nullptr, nullptr, nullptr, false, 0.0f, 0.0f, 1.0f);
+            return;
+        }
+    }
+    if (g_f32 != nullptr && beta_f32 != nullptr) {
+        launch_gdp_recurrence_h3(
+            qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
+            M, H_QK, H_V, DK, DV, num_householder, stream,
+            nullptr, hist_stride, d_ring_slot, ring_slots);
     }
 }
 
@@ -13529,7 +14203,8 @@ void launch_gdp_decode_fused_h3(
     float* g_tmp_f32,
     float* beta_tmp_f32,
     float gdp_cder_ratio,
-    const int32_t* d_gdp_slot_ids)
+    const int32_t* d_gdp_slot_ids,
+    const BatchGdpDeltaOut* batch_delta)
 {
     if (M <= 0 || H_QK <= 0 || H_V <= 0 || DK <= 0 || DV <= 0 || num_householder <= 0 || conv_k <= 0) {
         return;
@@ -13548,10 +14223,28 @@ void launch_gdp_decode_fused_h3(
     const bool multi_ok = (d_gdp_slot_ids != nullptr) &&
         ((multi_c_stride & 3u) == 0u) && ((multi_s_stride & 3u) == 0u) &&
         (M <= 8 || (conv_state_hist == nullptr && ssm_state_hist == nullptr));
+    const bool has_batch_delta = multi_ok && (batch_delta != nullptr) &&
+        (batch_delta->d_row_draft_idx != nullptr) &&
+        (batch_delta->kn != nullptr) && (batch_delta->dv != nullptr) &&
+        (batch_delta->g_exp != nullptr) && (batch_delta->max_draft_rows > 0) &&
+        ((reinterpret_cast<uintptr_t>(batch_delta->kn) & 15u) == 0u) &&
+        (batch_delta->qkv_raw == nullptr || ((reinterpret_cast<uintptr_t>(batch_delta->qkv_raw) & 15u) == 0u));
     if (conv_k == 4 && H_QK == H_V && DK == 128 && DV == 64 &&
         num_householder <= 8 && aligned16 && (multi_ok || (d_gdp_slot_ids == nullptr && M <= 8))) {
-        if (multi_ok) {
-            gdp_decode_fused_h3_dk128_dv64_kernel<true><<<H_V, 512, 0, stream>>>(
+        if (has_batch_delta) {
+            gdp_decode_fused_h3_dk128_dv64_kernel<true, true><<<H_V, 512, 0, stream>>>(
+                qkv_raw_f32, conv_w_f32, conv_state_f32,
+                decay_raw, beta_raw, a_log, dt_bias,
+                has_lower_bound, lower_bound, decay_shift,
+                ssm_state_f32, out_f32,
+                M, H_V, num_householder,
+                conv_state_hist, conv_hist_stride,
+                ssm_state_hist, ssm_hist_stride,
+                d_ring_slot, eff_rings,
+                z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, d_gdp_slot_ids,
+                *batch_delta);
+        } else if (multi_ok) {
+            gdp_decode_fused_h3_dk128_dv64_kernel<true, false><<<H_V, 512, 0, stream>>>(
                 qkv_raw_f32, conv_w_f32, conv_state_f32,
                 decay_raw, beta_raw, a_log, dt_bias,
                 has_lower_bound, lower_bound, decay_shift,
@@ -13562,7 +14255,7 @@ void launch_gdp_decode_fused_h3(
                 d_ring_slot, eff_rings,
                 z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, d_gdp_slot_ids);
         } else {
-            gdp_decode_fused_h3_dk128_dv64_kernel<false><<<H_V, 512, 0, stream>>>(
+            gdp_decode_fused_h3_dk128_dv64_kernel<false, false><<<H_V, 512, 0, stream>>>(
                 qkv_raw_f32, conv_w_f32, conv_state_f32,
                 decay_raw, beta_raw, a_log, dt_bias,
                 has_lower_bound, lower_bound, decay_shift,
@@ -13596,6 +14289,41 @@ void launch_gdp_decode_fused_h3(
         if (z_gate_f32 != nullptr) {
             launch_gdp_mamba2_gate_and_norm(out_f32, z_gate_f32, o_norm_w, M, H_V, DV, norm_eps, stream);
         }
+    }
+}
+
+void launch_gdp_batch_delta_commit(
+    float* ssm_state_pool,
+    float* conv_state_pool,
+    const BatchGdpDeltaOut& delta,
+    const int32_t* d_slot_ids,
+    const int32_t* d_slot_draft_base,
+    const int32_t* d_accept_counts,
+    int B, int H_V, int C, int conv_k, int ssm_slot_stride_elems, int conv_slot_stride_elems,
+    cudaStream_t stream)
+{
+    if (B <= 0 || H_V <= 0 || !ssm_state_pool || !d_slot_ids || !d_slot_draft_base || !d_accept_counts ||
+        !delta.kn || !delta.dv || !delta.g_exp || delta.max_draft_rows <= 0) {
+        return;
+    }
+    const int n_ssm_blocks = H_V * 4;
+    const bool do_conv = (conv_state_pool != nullptr && delta.qkv_raw != nullptr && C > 0 && conv_k > 1);
+    const int n_conv_blocks = do_conv ? ((C + 255) / 256) : 0;
+    const dim3 grid(static_cast<unsigned int>(n_ssm_blocks + n_conv_blocks), static_cast<unsigned int>(B));
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(ssm_state_pool) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(delta.kn) & 15u) == 0u) &&
+        ((ssm_slot_stride_elems & 3) == 0);
+    if (aligned16) {
+        gdp_batch_delta_commit_kernel<true><<<grid, 256, 0, stream>>>(
+            ssm_state_pool, do_conv ? conv_state_pool : nullptr, delta,
+            d_slot_ids, d_slot_draft_base, d_accept_counts,
+            B, H_V, C, conv_k, ssm_slot_stride_elems, conv_slot_stride_elems, n_ssm_blocks);
+    } else {
+        gdp_batch_delta_commit_kernel<false><<<grid, 256, 0, stream>>>(
+            ssm_state_pool, do_conv ? conv_state_pool : nullptr, delta,
+            d_slot_ids, d_slot_draft_base, d_accept_counts,
+            B, H_V, C, conv_k, ssm_slot_stride_elems, conv_slot_stride_elems, n_ssm_blocks);
     }
 }
 
@@ -16494,7 +17222,7 @@ void launch_dsa_idx_score_topk_dpos(
     const dim3 mt_grid(mt_tiles, 1);
 
     if (idx_int4 && idx_d == 128) {
-        if (idx_h == 4 && M <= 8) {
+        if (idx_h == 4 && (M <= 8 || M == 12)) {
             switch (M) {
                 case 1:
                     dsa_idx_score_h4_d128_mt_i4_kernel<1><<<mt_grid, 256, 0, stream>>>(
@@ -16522,6 +17250,10 @@ void launch_dsa_idx_score_topk_dpos(
                     break;
                 case 7:
                     dsa_idx_score_h4_d128_mt_i4_kernel<7><<<mt_grid, 256, 0, stream>>>(
+                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
+                    break;
+                case 12:
+                    dsa_idx_score_h4_d128_mt_i4_kernel<12><<<mt_grid, 256, 0, stream>>>(
                         iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                     break;
                 default:
@@ -16632,7 +17364,12 @@ void launch_dsa_idx_stream_decode_impl(
     int32_t*  all_j = reinterpret_cast<int32_t*>(all_k + static_cast<size_t>(P) * cta_pairs);
     const dim3 grid_p(static_cast<unsigned int>(P), 1u);
 
-    if (idx_d == 128 && idx_h == 4 && M <= 8) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool stream_fast_m = (M <= 8) || (idx_int4 && M == 12);
+#else
+    const bool stream_fast_m = (M <= 8);
+#endif
+    if (idx_d == 128 && idx_h == 4 && stream_fast_m) {
 #if defined(__HIP_PLATFORM_AMD__)
         // RDNA3 (64 KiB LDS/CU): P <= 64 on 96 CUs runs <= 1 CTA/CU, so raising BATCH_CAP
         // avoids occupancy loss and cuts >131K flush_row radix storms up to 6.33x (M=7: 96->608).
@@ -16645,6 +17382,7 @@ void launch_dsa_idx_stream_decode_impl(
                 case 5: dsa_idx_stream_decode_i4_kernel<5, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
                 case 6: dsa_idx_stream_decode_i4_kernel<6,  768><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
                 case 7: dsa_idx_stream_decode_i4_kernel<7,  640><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 12: dsa_idx_stream_decode_i4_kernel<12, 320><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
                 default: dsa_idx_stream_decode_i4_kernel<8, 512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
             }
         } else {

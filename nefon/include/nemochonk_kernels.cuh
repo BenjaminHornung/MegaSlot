@@ -235,7 +235,8 @@ void launch_wide_res_write_and_dual_read_rmsnorm(
     const float* norm_w2,
     float* out2,
     int M, int H, int num_res, float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int read_limit_m = -1);
 
 // Fused WideWrite + Runtime Decensor (mean_r(streams) projection, rank <= 8) + 1 or 2 WideRead+RMSNorm
 // in a single portable CUDA+HIP kernel launch (zero extra global reads/writes of residual streams).
@@ -259,7 +260,8 @@ void launch_wide_res_write_decensor_and_dual_read_rmsnorm(
     const float* norm_w2,
     float* out2,
     int M, int H, int num_res, float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int read_limit_m = -1);
 
 // Opt-in BF16 wide residual helpers (additive; default FP32 signatures above remain unchanged).
 // Streams [M, num_res, H] are stored as IEEE-754 BF16 (uint16_t bits) while updates,
@@ -377,6 +379,18 @@ void launch_rmsnorm_concat_pair_f32(
     cudaStream_t stream,
     const int32_t* d_early_stop = nullptr);
 
+// Batched M-row sibling of launch_rmsnorm_concat_pair_f32 (for B=2..4 batch-MTP draft prep).
+// For each row m in [0, M): norm(e[m, H], w_e) -> out_2h[m, 0..H), norm(h[m, H], w_h) -> out_2h[m, H..2H).
+void launch_rmsnorm_concat_pair_batch_f32(
+    const float* e,
+    const float* w_e,
+    const float* h,
+    const float* w_h,
+    float* out_2h,
+    int M, int H, float eps,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
 // 2. Fuses two RMSNorms sharing input x (reads x once -> y1 = norm(x, w1), y2 = norm(x, w2)).
 void launch_dual_rmsnorm_f32(
     const float* x,
@@ -478,6 +492,29 @@ void launch_gdp_recurrence_h3(
     const int32_t* d_ring_slot = nullptr,
     int ring_slots = 1);
 
+// Wave-23 C1: gfx1100 barrier-decoupled GDP-H3 prefill (DV_SPLITS=8, 192 CTAs, CHUNK=8,
+// LDS-staged coalesced float4 output). When decay_raw, beta_raw, and a_log are all non-null,
+// fuses g_exp/beta computation directly in-register; otherwise uses precomputed g_f32/beta_f32.
+void launch_gdp_recurrence_h3_prefill_v2(
+    const float* qkv_convolved,
+    const float* g_f32,
+    const float* beta_f32,
+    float* state_f32,
+    float* out_f32,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder,
+    cudaStream_t stream,
+    const float* decay_raw = nullptr,
+    const float* beta_raw = nullptr,
+    const float* a_log = nullptr,
+    const float* dt_bias = nullptr,
+    bool has_lower_bound = false,
+    float lower_bound = 0.0f,
+    float decay_shift = 0.0f,
+    float gdp_cder_ratio = 1.0f,
+    size_t hist_stride = 0,
+    const int32_t* d_ring_slot = nullptr,
+    int ring_slots = 1);
+
 // 2D-parallel conv1d_silu_k4 prefill launcher with optional caller-supplied halo scratch.
 // Required halo elements (floats): ((M + 63) / 64) * 3 * C (only used when conv_k == 4 && M > 8 && state_hist == nullptr).
 constexpr size_t gdp_conv1d_k4_halo_elems(int M, int C) noexcept {
@@ -496,6 +533,18 @@ void launch_gdp_conv1d_silu_2d(
     size_t hist_stride = 0,
     const int32_t* d_ring_slot = nullptr,
     int ring_slots = 1);
+
+// Compact per-slot speculative draft-delta output for B=2..4, K=1..2 Batch-MTP.
+// Committed row (d_row_draft_idx[m] < 0, i.e. row_k == 0) flushes updated state in-place to slot_b;
+// draft rows (d_row_draft_idx[m] >= 0) emit exact FP32 (Kn, DV, g_exp, qkv_raw) without overwriting slot_b.
+struct BatchGdpDeltaOut {
+    float* kn = nullptr;        // [max_draft_rows, H_V, R=3, DK=128] FP32
+    float* dv = nullptr;        // [max_draft_rows, H_V, R=3, DV=64]  FP32
+    float* g_exp = nullptr;     // [max_draft_rows, H_V]              FP32
+    float* qkv_raw = nullptr;   // [max_draft_rows, C=16896]          FP32 (optional, may be nullptr if conv updated elsewhere)
+    const int32_t* d_row_draft_idx = nullptr; // [M]: -1 for row_k==0 (commit in-place to slot_b!), >=0 index into [0..max_draft_rows-1] for draft rows (do NOT overwrite slot_b!)
+    int max_draft_rows = 0;
+};
 
 // Fused GDP decode chain (conv1d_silu_k4 + compute_gates + recurrence_h3 [+ optional z_gate*silu + o_norm])
 // for M <= 8, conv_k == 4, H_QK == H_V, DK == 128, DV == 64, num_householder <= 8.
@@ -529,7 +578,21 @@ void launch_gdp_decode_fused_h3(
     float* g_tmp_f32 = nullptr,
     float* beta_tmp_f32 = nullptr,
     float gdp_cder_ratio = 1.0f,
-    const int32_t* d_gdp_slot_ids = nullptr);
+    const int32_t* d_gdp_slot_ids = nullptr,
+    const BatchGdpDeltaOut* batch_delta = nullptr);
+
+// Commits accepted speculative draft deltas [0..d_accept_counts[b]-1] in-place onto
+// ssm_state_pool[slot_b] (and optionally shifts conv_state_pool[slot_b], layout [C, conv_k-1]).
+// Early-exits with 0 B touched when d_accept_counts[b] == 0.
+void launch_gdp_batch_delta_commit(
+    float* ssm_state_pool,       // [ring_slots, H_V, DV=64, DK=128]
+    float* conv_state_pool,      // [ring_slots, C, conv_k-1] (optional, may be nullptr)
+    const BatchGdpDeltaOut& delta,
+    const int32_t* d_slot_ids,         // [B] physical GDP slot id per active batch slot
+    const int32_t* d_slot_draft_base,  // [B] starting draft_idx in delta arrays for slot b
+    const int32_t* d_accept_counts,    // [B] number of accepted drafts in [0..K] for slot b
+    int B, int H_V, int C, int conv_k, int ssm_slot_stride_elems, int conv_slot_stride_elems,
+    cudaStream_t stream);
 
 // Pure-FP32 Chunkwise WY (BT=16) GDP-H3 prefill (0.00 MiB extra VRAM using caller-supplied d_scratch).
 // Scratch sizing helper returns required bytes for processing M tokens in one WY block (pass <= M to sub-chunk).

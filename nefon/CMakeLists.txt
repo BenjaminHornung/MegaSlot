@@ -867,16 +867,23 @@ if(BUILD_TESTING)
             csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu
             PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0>")
         add_executable(test_v7_rdna3_gpu_parity
-            tests/test_v7_rdna3_gpu_parity.cu
-            csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu)
+            tests/test_v7_rdna3_gpu_parity.cu)
         target_include_directories(test_v7_rdna3_gpu_parity PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_compat
             ${CMAKE_CURRENT_SOURCE_DIR}/include)
         target_compile_definitions(test_v7_rdna3_gpu_parity PRIVATE
-            NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
-        target_link_libraries(test_v7_rdna3_gpu_parity PRIVATE hip::host)
+            NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1 NEFON_V7_PARITY_LINK_NEFON_CORE=1)
+        target_link_libraries(test_v7_rdna3_gpu_parity PRIVATE nefon_core hip::host)
         add_test(NAME v7_rdna3_gpu_parity COMMAND test_v7_rdna3_gpu_parity)
         set_tests_properties(v7_rdna3_gpu_parity PROPERTIES LABELS "gpu")
     endif()
+
+    # CPU-only: Wave-23 Breakthrough B 8M Tiled Union Sparse-Gather Staging.
+    add_executable(test_pageable_tiled_gather tests/test_pageable_tiled_gather.cpp)
+    target_include_directories(test_pageable_tiled_gather PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_pageable_tiled_gather PRIVATE Threads::Threads)
+    add_test(NAME test_pageable_tiled_gather COMMAND test_pageable_tiled_gather)
 
     # CPU-only: Wave-7D Paket #6 SpecFork-GDP 7-Slot 2-Branch Lossless Verifier & EMA Auto-Shutoff.
     add_executable(test_specfork_gdp_cpu tests/test_specfork_gdp_cpu.cpp)

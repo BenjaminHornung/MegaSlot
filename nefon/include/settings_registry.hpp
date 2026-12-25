@@ -860,8 +860,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-21: MTP drafts use only the Tier-6 hot-vocab rows of the M654 lm_head (needs NEFON_LM_HEAD_TIERED_654=1; default 1)"),
         detail::mk_bool("NEFON_DSA_MQA_H32", "1",
                         "Wave-20: 32-head KV-sharing EDEN-K4V2 sparse MQA kernel for 2x fewer random KV reads (default 1)"),
-        detail::mk_int("NEFON_DSA_MQA_WMMA_MIN_M", "4", 1, 64,
-                       "Wave-22: minimum M to route EDEN-K4V2 sparse MQA to Split-K 32-head WMMA FA2 (default 4, clamped [1, 64])"),
+        detail::mk_int("NEFON_DSA_MQA_WMMA_MIN_M", "16", 1, 64,
+                       "Wave-22/23: minimum M to route EDEN-K4V2 sparse MQA to Split-K 32-head WMMA FA2 (default 16, clamped [1, 64])"),
         detail::mk_bool("NEFON_EXL3_SHEXP_BM128", "0",
                         "BM=128 for shexp_w1-shaped 5-bit layers when the BM=256 grid leaves WGPs idle (default 0)"),
         detail::mk_bool("NEFON_EXL3_HIP_SK_1WAVE", "1",
@@ -910,6 +910,15 @@ inline const std::vector<Spec>& registry() {
                        "Wave-19: HTTP micro-batch coalescing window in ms for shared-prefix requests (default 0, clamp [0, 20])"),
         detail::mk_bool("NEFON_MSLOT_PAGECACHE_WARMUP", "1",
                         "Wave-19: opt-out background POSIX_FADV_WILLNEED warm-up for .mslot page cache after save/cold load (default 1)"),
+        // ---- Wave-23: GDP-H3 prefill v2, BF16 pair WMMA, batch-MTP & pageable tiled gather ----
+        detail::mk_bool("NEFON_GDP_PREFILL_V2", "0",
+                        "Wave-23: opt-in DV_SPLITS=8 + coalesced float4 + fused gates GDP-H3 prefill kernel (default 0; bisect showed c16 faster on gfx1100)"),
+        detail::mk_bool("NEFON_BF16_PAIR_WMMA", "1",
+                        "Wave-23: split-x BF16 WMMA for small-N pair projections such as gdp_w_decay/beta (default 1)"),
+        detail::mk_int("NEFON_BATCH_MTP_K", "0", 0, 3,
+                       "Wave-23: speculative MTP draft steps per slot inside B=2..4 continuous batching (default 0, clamped [0, 3])"),
+        detail::mk_bool("NEFON_PAGEABLE_TILED_GATHER", "1",
+                        "Wave-23: zero-VRAM tiled union sparse-gather for 8M 128K+ prefill (default 1)"),
     };
     return reg;
 }

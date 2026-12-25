@@ -137,6 +137,21 @@ public:
     static constexpr int DEFAULT_MAX_SPEC_K = 6;
     static constexpr int MIN_VERIFY_BUF_ROWS = 8; // B=8 single-batch decode buffers (+0.5625 MiB d_logits_)
     static constexpr int MAX_BATCH_SLOTS = 8;
+    static constexpr int MAX_BATCH_SPEC_M = 16;
+
+    struct BatchMtpDraftResult {
+        int64_t draft_ids[MAX_BATCH_SLOTS][4] = {};
+        int draft_k[MAX_BATCH_SLOTS] = {};
+    };
+
+    struct BatchMtpVerifyResult {
+        int64_t emitted[MAX_BATCH_SLOTS][4] = {};
+        int n_emitted[MAX_BATCH_SLOTS] = {};
+        int n_accepted[MAX_BATCH_SLOTS] = {};
+        TopKLogprobRowOut lp_rows[MAX_BATCH_SPEC_M] = {};
+        int row_off[MAX_BATCH_SLOTS] = {};
+        bool has_topk_lp = false;
+    };
 
     NemoChonkEngine();
     ~NemoChonkEngine();
@@ -164,6 +179,27 @@ public:
         const NemoChonkSampleParams* row_sp,
         int32_t* out_tokens,
         bool return_logits = false);
+    int batch_mtp_max_k() const noexcept { return batch_mtp_max_k_; }
+    BatchMtpDraftResult draft_mtp_batch(
+        const int32_t* slot_ids,
+        const int64_t* last_tokens,
+        const int32_t* mtp_suffix_lens,
+        int shared_prefix_len,
+        int B,
+        int max_k,
+        const int32_t* slot_max_k_override = nullptr);
+    BatchMtpVerifyResult forward_batch_verify(
+        const int32_t* slot_ids,
+        const int64_t* pending_tokens,
+        const int64_t draft_ids[][4],
+        const int32_t* draft_k,
+        const int32_t* suffix_lens,
+        const int32_t* mtp_suffix_lens,
+        int shared_prefix_len,
+        int B,
+        const NemoChonkSampleParams* slot_sample_params,
+        bool want_topk_logprobs,
+        int top_logprobs_k);
     int mtp_kv_pos() const { return mtp_kv_pos_; }
     int mtp_dig_window() const noexcept { return mtp_dig_window_; }
     int mtp_idx_cap() const noexcept { return mtp_idx_cap_; }
@@ -709,16 +745,23 @@ private:
     static constexpr int VERIFY_GRAPH_CACHE_SLOTS = 16;
 
     struct alignas(256) BatchDecodePacket {
-        int32_t  token_ids[MAX_BATCH_SLOTS];
-        int32_t  gdp_slots[MAX_BATCH_SLOTS];
-        int32_t  write_pos[MAX_BATCH_SLOTS];      // S_base + slot * S_cap + suffix_len[b]
-        int32_t  row_lens[MAX_BATCH_SLOTS];       // P + suffix_len[b] + 1
-        int32_t  prefix_lens[MAX_BATCH_SLOTS];    // P (shared prompt len)
-        int32_t  slot_phys_base[MAX_BATCH_SLOTS]; // S_base + slot * S_cap
-        int32_t  suffix_lens[MAX_BATCH_SLOTS];    // suffix_len[b] + 1
-        int32_t  shared_prefix_pos;               // P - 1 (for StreamIndex prefix scan)
-        uint64_t row_seeds[MAX_BATCH_SLOTS];
-        uint8_t  lora_phase[MAX_BATCH_SLOTS];     // per-row LoRA phase (0=Prompt, 1=Think, 2=Answer)
+        int32_t  token_ids[MAX_BATCH_SPEC_M];
+        int32_t  gdp_slots[MAX_BATCH_SPEC_M];
+        int32_t  write_pos[MAX_BATCH_SPEC_M];      // S_base + slot * S_cap + suffix_len[b] + k
+        int32_t  row_lens[MAX_BATCH_SPEC_M];       // P + suffix_len[b] + k + 1
+        int32_t  prefix_lens[MAX_BATCH_SPEC_M];    // P (shared prompt len)
+        int32_t  slot_phys_base[MAX_BATCH_SPEC_M]; // S_base + slot * S_cap
+        int32_t  suffix_lens[MAX_BATCH_SPEC_M];    // suffix_len[b] + k + 1
+        int32_t  draft_delta_idx[MAX_BATCH_SPEC_M]; // -1 for row_k==0 (in-place commit), >=0 delta slot
+        int32_t  mtp_write_pos[MAX_BATCH_SPEC_M];  // per-row MTP KV/idx suffix write pos
+        int32_t  row_k_idx[MAX_BATCH_SPEC_M];      // 0..draft_k[b] within slot
+        int32_t  slot_ids[MAX_BATCH_SLOTS];        // active GDP slot ids for delta commit
+        int32_t  slot_draft_base[MAX_BATCH_SLOTS]; // starting delta index per slot (-1 if dk==0)
+        int32_t  slot_accept_counts[MAX_BATCH_SLOTS]; // accepted draft counts [0..K]
+        int32_t  row_off[MAX_BATCH_SLOTS];         // starting flat row index per slot
+        int32_t  shared_prefix_pos;                // P - 1 (for StreamIndex prefix scan)
+        uint64_t row_seeds[MAX_BATCH_SPEC_M];
+        uint8_t  lora_phase[MAX_BATCH_SPEC_M];     // per-row LoRA phase (0=Prompt, 1=Think, 2=Answer)
     };
 
     struct BatchGraphEntry {
@@ -1166,7 +1209,13 @@ private:
         int batch_max_suf_append = 0,
         int batch_max_row_len = 0);
     void run_block_superbatch(
-        int b, int M_wide, int S, int past_len, int next_dsa_qo);
+        int b, int M_wide, int S, int past_len, int next_dsa_qo,
+        bool first_chunk_already_read = false,
+        const float* next_r1 = nullptr, const float* next_nw1 = nullptr, float* next_out1 = nullptr,
+        const float* next_r2 = nullptr, const float* next_nw2 = nullptr, float* next_out2 = nullptr,
+        bool* did_fuse_next_read = nullptr);
+    BatchGdpDeltaOut batch_gdp_delta_for_layer(int gdp_ordinal) const noexcept;
+    void release_batch_mtp_buffers() noexcept;
     void forward_prefill_superbatch(
         const int64_t* tokens,
         int M_wide,
@@ -1341,6 +1390,44 @@ private:
     BatchDecodePacket* h_batch_pkt_ = nullptr;
     BatchDecodePacket* d_batch_pkt_ = nullptr;
     uint8_t batch_slot_phase_[MAX_BATCH_SLOTS] = {};
+    // Wave-23 Breakthrough A: Batch-MTP buffers allocated strictly OUTSIDE arena_ (.mslot v3 safe).
+    int batch_mtp_max_k_ = 0;
+    int batch_mtp_max_spec_m_ = 0;
+    int batch_gdp_delta_max_drafts_ = 0;
+    bool batch_gdp_delta_use_wy_alias_ = false;
+    bool active_batch_gdp_delta_active_ = false;
+    size_t batch_gdp_delta_layer_bytes_ = 0;
+    size_t batch_gdp_delta_kn_off_ = 0;
+    size_t batch_gdp_delta_dv_off_ = 0;
+    size_t batch_gdp_delta_g_off_ = 0;
+    size_t batch_gdp_delta_qkv_off_ = 0;
+    float* d_batch_last_trunk_hidden_ = nullptr;  // [max_batch_slots_, H]
+    float* d_batch_mtp_hidden_ = nullptr;         // [max_batch_slots_, H]
+    float* d_batch_mtp_x_ = nullptr;              // [max_batch_slots_, H]
+    float* d_batch_mtp_res_ = nullptr;            // [max_batch_slots_, H]
+    float* d_batch_mtp_normed_ = nullptr;         // [max_batch_slots_, H]
+    float* d_batch_mtp_sc_in_ = nullptr;          // [max_batch_slots_, H]
+    float* d_batch_mtp_cat_ = nullptr;            // [MAX_BATCH_SPEC_M, 2 * H]
+    int32_t* d_batch_draft_toks_ = nullptr;       // [MAX_BATCH_SLOTS]
+    int32_t* h_batch_draft_toks_ = nullptr;       // [MAX_BATCH_SLOTS] pinned
+    float* d_batch_draft_probs_ = nullptr;        // [MAX_BATCH_SLOTS]
+    float* h_batch_draft_probs_ = nullptr;        // [MAX_BATCH_SLOTS] pinned
+    int32_t* d_batch_row_gather_ids_ = nullptr;   // [MAX_BATCH_SLOTS]
+    int32_t* h_batch_row_gather_ids_ = nullptr;   // [MAX_BATCH_SLOTS] pinned
+    int32_t* d_batch_sample_draft_ids_ = nullptr; // [MAX_BATCH_SPEC_M]
+    int32_t* h_batch_sample_draft_ids_ = nullptr; // [MAX_BATCH_SPEC_M] pinned
+    // Allocated outside arena_ ONLY when max_batch_slots_ * (batch_mtp_max_k_ + 1) > verify_buf_rows_.
+    float* d_batch_verify_logits_ = nullptr;
+    float* d_batch_verify_hiddens_ = nullptr;
+    float* d_batch_argmax_stage_vals_ = nullptr;
+    int32_t* d_batch_argmax_stage_idx_ = nullptr;
+    int32_t* d_batch_argmax_ = nullptr;
+    int32_t* h_batch_verify_argmax_ = nullptr;
+    GpuSampleRowOut* d_batch_sample_out_ = nullptr;
+    GpuSampleRowOut* h_batch_sample_out_ = nullptr;
+    TopKLogprobRowOut* d_batch_verify_topk_lp_ = nullptr;
+    TopKLogprobRowOut* h_batch_verify_topk_lp_ = nullptr;
+    int32_t* d_batch_verify_lp_tgt_ids_ = nullptr;
     int max_chunk_ = 512;
     int moe_super_batch_ = 0;
     int cur_pos_ = 0;
