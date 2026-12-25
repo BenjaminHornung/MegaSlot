@@ -860,6 +860,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-21: MTP drafts use only the Tier-6 hot-vocab rows of the M654 lm_head (needs NEFON_LM_HEAD_TIERED_654=1; default 1)"),
         detail::mk_bool("NEFON_DSA_MQA_H32", "1",
                         "Wave-20: 32-head KV-sharing EDEN-K4V2 sparse MQA kernel for 2x fewer random KV reads (default 1)"),
+        detail::mk_int("NEFON_DSA_MQA_WMMA_MIN_M", "4", 1, 64,
+                       "Wave-22: minimum M to route EDEN-K4V2 sparse MQA to Split-K 32-head WMMA FA2 (default 4, clamped [1, 64])"),
         detail::mk_bool("NEFON_EXL3_SHEXP_BM128", "0",
                         "BM=128 for shexp_w1-shaped 5-bit layers when the BM=256 grid leaves WGPs idle (default 0)"),
         detail::mk_bool("NEFON_EXL3_HIP_SK_1WAVE", "1",
@@ -874,6 +876,9 @@ inline const std::vector<Spec>& registry() {
                         "Give the DSA prefill scorer the free space around its score buffer for fewer key sweeps (default 1)"),
         detail::mk_bool("NEFON_DRAFT_HEAD_16K", "0",
                         "Reduced 16K-token draft head (default 0)"),
+        detail::mk_str("NEFON_DRAFT_HEAD_16K_PATH", "", nullptr,
+                       "Optional path to Core v7 16K L3-resident draft head (.safetensors or .dh16); "
+                       "empty auto-checks <model_dir>/{companion/,}draft_head_16k.{safetensors,dh16}"),
         detail::mk_bool("NEFON_LORA_PREFILL_WMMA", "1",
                         "W15-6: hardware FP16 WMMA 3-LoRA prefill kernel replacing scalar FP32 SIMT loop (default 1; set 0 to force legacy SIMT)"),
         detail::mk_int("NEFON_EXL3_M5_W2_SHIFT", "0", 0, 8,

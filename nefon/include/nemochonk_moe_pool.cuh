@@ -190,6 +190,11 @@ public:
     bool is_exl3_resident_only() const noexcept { return exl3_mode_ && exl3_resident_only_; }
     bool is_trunk_full_vram_exl3() const noexcept { return exl3_mode_ && trunk_full_vram_exl3_; }
     bool is_full_vram_exl3() const noexcept { return exl3_mode_ && (full_vram_exl3_ || exl3_resident_only_); }
+    // True whenever all trunk MoE layers are 100% GPU-direct (full VRAM, trunk-full VRAM, or
+    // resident-only), even if MTP drafter layer(s) hold fewer than moe_top_k experts in VRAM.
+    bool is_trunk_gpu_direct() const noexcept {
+        return exl3_mode_ && (full_vram_exl3_ || trunk_full_vram_exl3_ || exl3_resident_only_);
+    }
     bool is_strict_full_vram_exl3() const noexcept {
         return exl3_mode_ && full_vram_exl3_ &&
                stats_.total_experts > 0 &&
@@ -502,6 +507,15 @@ private:
         bool add_to_y,
         cudaStream_t compute_stream);
     bool can_use_exl3_prefill_grouped(int layer_idx, int M) const noexcept;
+    bool is_layer_gpu_direct_exl3(int layer_idx) const noexcept {
+        if (!exl3_mode_) return false;
+        if (full_vram_exl3_ || exl3_resident_only_) return true;
+        return trunk_full_vram_exl3_ &&
+               cfg_.num_moe_layers > 0 &&
+               layer_idx >= 0 &&
+               layer_idx < cfg_.num_moe_layers &&
+               layer_idx < static_cast<int>(layers_.size());
+    }
     void finish_exl3_m1(
         int layer_idx,
         const float* d_x_f32,

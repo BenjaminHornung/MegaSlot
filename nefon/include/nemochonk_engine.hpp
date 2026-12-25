@@ -258,6 +258,7 @@ public:
     bool longctx_pageable_8m_active() const noexcept { return longctx_pageable_8m_active_; }
     bool lm_head_654_active() const noexcept { return lm_head_654_active_; }
     bool lm_head_654_draft_top6_active() const noexcept { return d_mtp_draft_logits_ != nullptr; }
+    bool draft_head_16k_active() const noexcept { return draft_head_16k_active_; }
     bool mtp_profile_enabled() const noexcept { return mtp_profile_enabled_; }
     void reset_mtp_profile() noexcept { mtp_prof_ = {}; }
     MtpProfileStats mtp_profile_stats() const noexcept { return mtp_prof_; }
@@ -805,6 +806,7 @@ private:
     // M=1 draft head on the Tier-6 rows only; writes d_mtp_draft_logits_ (all other rows stay -inf).
     void dispatch_lm_head_m654_draft_top6(const float* x_f32) const;
     void release_m654_slabs() noexcept;
+    void release_draft_head_16k() noexcept;
     bool apply_k1s_int8_stage2_if_active(
         int slot,
         const float* d_acc_base_in,
@@ -1367,6 +1369,14 @@ private:
     uint32_t* d_m654_inv_perm_ = nullptr;
     uint64_t  m654_device_bytes_ = 0u;
     float*    d_mtp_draft_logits_ = nullptr; // [vocab] -inf outside Tier-6 (NEFON_LM_HEAD_654_DRAFT_TOP6)
+    // Core v7 W19-C07 L3-resident 16K draft head (cudaMalloc outside arena; fail-closed opt-in)
+    bool      draft_head_16k_active_ = false;
+    void*     d_dh16_weights_ = nullptr;
+    float*    d_dh16_row_scale_ = nullptr;
+    uint32_t* d_dh16_local_to_global_ = nullptr;
+    int       dh16_format_code_ = -1;
+    int       dh16_draft_vocab_ = 0;
+    uint64_t  dh16_device_bytes_ = 0u;
     // W11-3 Blocker 5: opt-in INT8 LoRA Stage-2 runtime manager + DP-MTP Tree policy
     bool lora_int8_device_enabled_ = false;
     RuntimeLoRAManager rt_lora_;

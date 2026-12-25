@@ -551,39 +551,77 @@ __device__ __forceinline__ void dq8_biasfree_2bit_from_reg(
 }
 
 // Number of global uint32 loads per 16x16 tile in bias-free mode (2.5b: 4->2, 3b: 3->2, 3.5b: 4->3!).
+// Warp-uniform global pointer helper: keeps base pointer in SGPR pair so LLVM emits
+// `global_load_b32 v, v_off, s[base:base+1]` (0 flat_loads, preserves s_clause, eliminates
+// per-lane v_add_co_u32/ci 64-bit pointer adds in trellis prefetch loops).
+#if defined(__HIP_DEVICE_COMPILE__)
+using exl3_sgpr_gptr_u32 = const uint32_t __attribute__((address_space(1)))*;
+using exl3_sgpr_gptr_u64 = const uint64_t __attribute__((address_space(1)))*;
+#else
+using exl3_sgpr_gptr_u32 = const uint32_t*;
+using exl3_sgpr_gptr_u64 = const uint64_t*;
+#endif
+
+__device__ __forceinline__ exl3_sgpr_gptr_u32 exl3_to_sgpr_gptr(const uint32_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint64_t a = reinterpret_cast<uint64_t>(p);
+    const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a));
+    const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32));
+    return reinterpret_cast<exl3_sgpr_gptr_u32>(static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
+#else
+    return p;
+#endif
+}
+
+template <int K_BITS>
+__device__ __forceinline__ void exl3_bf_prefetch_1tile_gptr(
+    exl3_sgpr_gptr_u32 tpg, int lane_id, const BiasFreeLanePlan<K_BITS>& pl,
+    uint32_t& d0, uint32_t& d1, uint32_t& d2, uint32_t& d3
+) {
+    if constexpr (K_BITS == 1) {
+        d0 = tpg[pl.off[0]];
+        d1 = tpg[pl.off[1]];
+    } else if constexpr (K_BITS == 15) {
+        d0 = tpg[pl.off[0]];
+        d1 = tpg[pl.off[1]];
+    } else if constexpr (K_BITS == 2) {
+        d0 = (lane_id < 16) ? tpg[lane_id] : 0u;
+    } else if constexpr (K_BITS == 25 || K_BITS == 3) {
+        // pl.off[2] is always either pl.off[0] (sh[0] >= 14) or pl.off[1] (sh[0] < 14): 2 loads only!
+        d0 = tpg[pl.off[0]];
+        d1 = tpg[pl.off[1]];
+    } else if constexpr (K_BITS == 35 || K_BITS == 6) {
+        d0 = tpg[pl.off[0]];
+        d1 = tpg[pl.off[1]];
+        d2 = tpg[pl.off[2]];
+    } else if constexpr (K_BITS == 4) {
+        d0 = tpg[static_cast<uint32_t>(lane_id)];
+    } else if constexpr (K_BITS == 5) {
+        d0 = tpg[pl.off[0] & 63u];
+        d1 = tpg[pl.off[1] & 63u];
+        d2 = tpg[pl.off[2] & 63u];
+        d3 = tpg[pl.off[3] & 63u];
+    } else if constexpr (K_BITS == 8) {
+        const uint64_t v8 = reinterpret_cast<exl3_sgpr_gptr_u64>(tpg)[static_cast<uint32_t>(lane_id)];
+        d0 = static_cast<uint32_t>(v8);
+        d1 = static_cast<uint32_t>(v8 >> 32);
+    }
+}
+
 template <int K_BITS>
 __device__ __forceinline__ void exl3_bf_prefetch_1tile(
     const uint32_t* tp, int lane_id, const BiasFreeLanePlan<K_BITS>& pl,
     uint32_t& d0, uint32_t& d1, uint32_t& d2, uint32_t& d3
 ) {
-    if constexpr (K_BITS == 1) {
-        d0 = __ldg(tp + pl.off[0]);
-        d1 = __ldg(tp + pl.off[1]);
-    } else if constexpr (K_BITS == 15) {
-        d0 = __ldg(tp + pl.off[0]);
-        d1 = __ldg(tp + pl.off[1]);
-    } else if constexpr (K_BITS == 2) {
-        d0 = (lane_id < 16) ? __ldg(tp + lane_id) : 0u;
-    } else if constexpr (K_BITS == 25 || K_BITS == 3) {
-        // pl.off[2] is always either pl.off[0] (sh[0] >= 14) or pl.off[1] (sh[0] < 14): 2 loads only!
-        d0 = __ldg(tp + pl.off[0]);
-        d1 = __ldg(tp + pl.off[1]);
-    } else if constexpr (K_BITS == 35 || K_BITS == 6) {
-        d0 = __ldg(tp + pl.off[0]);
-        d1 = __ldg(tp + pl.off[1]);
-        d2 = __ldg(tp + pl.off[2]);
-    } else if constexpr (K_BITS == 4) {
-        d0 = __ldg(tp + lane_id);
-    } else if constexpr (K_BITS == 5) {
-        d0 = __ldg(tp + pl.off[0]);
-        d1 = __ldg(tp + pl.off[1]);
-        d2 = __ldg(tp + pl.off[2]);
-        d3 = __ldg(tp + pl.off[3]);
-    } else if constexpr (K_BITS == 8) {
-        const uint2 v8 = __ldg(reinterpret_cast<const uint2*>(tp) + lane_id);
-        d0 = v8.x;
-        d1 = v8.y;
-    }
+    exl3_bf_prefetch_1tile_gptr<K_BITS>(exl3_to_sgpr_gptr(tp), lane_id, pl, d0, d1, d2, d3);
+}
+
+__device__ __forceinline__ void exl3_bf_decode_4bit_with_u0(
+    uint32_t d0, uint32_t u0, const BiasFreeLanePlan<4>& pl,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    const uint32_t raw[2] = {u0, d0};
+    dq8_biasfree_from_regs<4>(raw, pl, a0, a1, a2, a3);
 }
 
 template <int K_BITS>
@@ -1528,18 +1566,50 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
     const half* ap0 = a_ptr[0] + BK;
     const half* ap1 = a_ptr[1] + BK;
     const uint32_t* tp_n = tp_col + kt_stride_2;
+    uint32_t tp_s_lo = 0u, tp_s_hi = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (BIAS_FREE) {
+        const uint64_t tp_a = reinterpret_cast<uint64_t>(tp_n);
+        tp_s_lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(tp_a));
+        tp_s_hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(tp_a >> 32));
+    }
+#else
+    if constexpr (BIAS_FREE) {
+        const uint64_t tp_a = reinterpret_cast<uint64_t>(tp_n);
+        tp_s_lo = static_cast<uint32_t>(tp_a);
+        tp_s_hi = static_cast<uint32_t>(tp_a >> 32);
+    }
+#endif
+    const uint64_t kt_stride_2_b = static_cast<uint64_t>(kt_stride_2) * sizeof(uint32_t);
     int buf = 0;
 
     // W20-1: one set of prefetch registers, refilled in place. The tile for step kb+64 is issued right
     // after kb+32 is consumed (mid-iteration), so each load has 16 WMMAs + an LDS barrier to land
     // instead of 8, without a second register set or a back-edge copy that would force a vmcnt wait.
+    // W22-4: for 4b bias-free, issue trellis FIRST in vmcnt FIFO and hoist ds_bpermute_b32 ahead of
+    // A[nxt] stores + fa1/fb1[0] ds_load_b128 so dequant never stalls on lgkmcnt(0).
+    // Also maintain tp_s_lo/tp_s_hi in SGPRs across the loop (s_add_u32/s_addc_u32 + saddr loads!).
     uint4 a_reg[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
     uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
     auto issue_prefetch = [&]() {
         // Rows past M alias row 0 (a_ptr = x_rot), so the load is always valid; step() zeroes them.
-        a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
-        a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
-        prefetch_trellis_1tile(tp_n, d0, d1, d2, d3);
+        if constexpr (BIAS_FREE) {
+            const exl3_sgpr_gptr_u32 tpg = reinterpret_cast<exl3_sgpr_gptr_u32>(
+                static_cast<uint64_t>(tp_s_lo) | (static_cast<uint64_t>(tp_s_hi) << 32));
+            if constexpr (K_BITS == 4) {
+                exl3_bf_prefetch_1tile_gptr<4>(tpg, lane_id, bf_pl, d0, d1, d2, d3);
+                a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
+                a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
+            } else {
+                a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
+                a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
+                exl3_bf_prefetch_1tile_gptr<K_BITS>(tpg, lane_id, bf_pl, d0, d1, d2, d3);
+            }
+        } else {
+            a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
+            a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
+            prefetch_trellis_1tile(tp_n, d0, d1, d2, d3);
+        }
     };
     // HAS_NEXT=false is the last buffered step: consume only. Keeping the refill unconditional inside the
     // loop lets the prefetch registers coalesce across the back-edge.
@@ -1565,6 +1635,11 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
         }
         exl3_sched_barrier();
 
+        uint32_t d4_u0 = 0u;
+        if constexpr (K_BITS == 4 && BIAS_FREE) {
+            d4_u0 = __shfl_sync(0xFFFFFFFFu, d0, (lane_id + 31) & 31);
+            exl3_sched_barrier();
+        }
         // Stage C: Store A[nxt] (+ accumulate row sum) + dequant 1 B tile into nxt buffer!
         if constexpr (!FULL_M) {
             #pragma unroll
@@ -1585,10 +1660,26 @@ void exl3_prefill_gemm_hip_db_bm256_kernel(
         wmma_hv_t fb1[2];
         fb1[0] = ld_wmma_hv_swz(&smem.gemm.B[cur][br0][0], l16, 1);
         exl3_sched_barrier();
-        dequant_store_1tile(nxt, tp_n, d0, d1, d2, d3);
+        if constexpr (K_BITS == 4 && BIAS_FREE) {
+            uint32_t a0, a1, a2, a3;
+            exl3_bf_decode_4bit_with_u0(d0, d4_u0, bf_pl, a0, a1, a2, a3);
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn0][b_col0]) = a0;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn1][b_col0]) = a1;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn0][b_col1]) = a2;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn1][b_col1]) = a3;
+        } else {
+            dequant_store_1tile(nxt, tp_n, d0, d1, d2, d3);
+        }
         exl3_sched_barrier();
         if constexpr (HAS_NEXT) {
-            ap0 += BK; ap1 += BK; tp_n += kt_stride_2;
+            ap0 += BK; ap1 += BK;
+            if constexpr (BIAS_FREE) {
+                const uint64_t nxt_tp = (static_cast<uint64_t>(tp_s_lo) | (static_cast<uint64_t>(tp_s_hi) << 32)) + kt_stride_2_b;
+                tp_s_lo = static_cast<uint32_t>(nxt_tp);
+                tp_s_hi = static_cast<uint32_t>(nxt_tp >> 32);
+            } else {
+                tp_n += kt_stride_2;
+            }
             issue_prefetch();
         }
         exl3_sched_barrier_relaxed();
@@ -2248,6 +2339,21 @@ __device__ __forceinline__ void exl3_db_bm256_multi_body(
     const half* ap0 = a_ptr[0] + BK;
     const half* ap1 = a_ptr[1] + BK;
     const uint32_t* tp_n = tp_col + kt_stride_2;
+    uint32_t tp_s_lo = 0u, tp_s_hi = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (BIAS_FREE) {
+        const uint64_t tp_a = reinterpret_cast<uint64_t>(tp_n);
+        tp_s_lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(tp_a));
+        tp_s_hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(tp_a >> 32));
+    }
+#else
+    if constexpr (BIAS_FREE) {
+        const uint64_t tp_a = reinterpret_cast<uint64_t>(tp_n);
+        tp_s_lo = static_cast<uint32_t>(tp_a);
+        tp_s_hi = static_cast<uint32_t>(tp_a >> 32);
+    }
+#endif
+    const uint64_t kt_stride_2_b = static_cast<uint64_t>(kt_stride_2) * sizeof(uint32_t);
     int buf = 0;
 
     // W20-1: one set of prefetch registers, refilled in place. The tile for step kb+64 is issued right
@@ -2257,9 +2363,23 @@ __device__ __forceinline__ void exl3_db_bm256_multi_body(
     uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
     auto issue_prefetch = [&]() {
         // Rows past M alias row 0 (a_ptr = x_rot), so the load is always valid; step() zeroes them.
-        a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
-        a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
-        prefetch_trellis_1tile(tp_n, d0, d1, d2, d3);
+        if constexpr (BIAS_FREE) {
+            const exl3_sgpr_gptr_u32 tpg = reinterpret_cast<exl3_sgpr_gptr_u32>(
+                static_cast<uint64_t>(tp_s_lo) | (static_cast<uint64_t>(tp_s_hi) << 32));
+            if constexpr (K_BITS == 4) {
+                exl3_bf_prefetch_1tile_gptr<4>(tpg, lane_id, bf_pl, d0, d1, d2, d3);
+                a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
+                a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
+            } else {
+                a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
+                a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
+                exl3_bf_prefetch_1tile_gptr<K_BITS>(tpg, lane_id, bf_pl, d0, d1, d2, d3);
+            }
+        } else {
+            a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
+            a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
+            prefetch_trellis_1tile(tp_n, d0, d1, d2, d3);
+        }
     };
     // HAS_NEXT=false is the last buffered step: consume only. Keeping the refill unconditional inside the
     // loop lets the prefetch registers coalesce across the back-edge.
@@ -2284,6 +2404,11 @@ __device__ __forceinline__ void exl3_db_bm256_multi_body(
         }
         exl3_sched_barrier();
 
+        uint32_t d4_u0 = 0u;
+        if constexpr (K_BITS == 4 && BIAS_FREE) {
+            d4_u0 = __shfl_sync(0xFFFFFFFFu, d0, (lane_id + 31) & 31);
+            exl3_sched_barrier();
+        }
         if constexpr (!FULL_M) {
             #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
@@ -2303,10 +2428,26 @@ __device__ __forceinline__ void exl3_db_bm256_multi_body(
         wmma_hv_t fb1[2];
         fb1[0] = ld_wmma_hv_swz(&smem.gemm.B[cur][br0][0], l16, 1);
         exl3_sched_barrier();
-        dequant_store_1tile(nxt, tp_n, d0, d1, d2, d3);
+        if constexpr (K_BITS == 4 && BIAS_FREE) {
+            uint32_t a0, a1, a2, a3;
+            exl3_bf_decode_4bit_with_u0(d0, d4_u0, bf_pl, a0, a1, a2, a3);
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn0][b_col0]) = a0;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn1][b_col0]) = a1;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn0][b_col1]) = a2;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn1][b_col1]) = a3;
+        } else {
+            dequant_store_1tile(nxt, tp_n, d0, d1, d2, d3);
+        }
         exl3_sched_barrier();
         if constexpr (HAS_NEXT) {
-            ap0 += BK; ap1 += BK; tp_n += kt_stride_2;
+            ap0 += BK; ap1 += BK;
+            if constexpr (BIAS_FREE) {
+                const uint64_t nxt_tp = (static_cast<uint64_t>(tp_s_lo) | (static_cast<uint64_t>(tp_s_hi) << 32)) + kt_stride_2_b;
+                tp_s_lo = static_cast<uint32_t>(nxt_tp);
+                tp_s_hi = static_cast<uint32_t>(nxt_tp >> 32);
+            } else {
+                tp_n += kt_stride_2;
+            }
             issue_prefetch();
         }
         exl3_sched_barrier_relaxed();
@@ -3121,13 +3262,42 @@ void exl3_prefill_gemm_hip_db_bm256_splitk_kernel(
     const half* ap0 = a_ptr[0] + kb_begin + BK;
     const half* ap1 = a_ptr[1] + kb_begin + BK;
     const uint32_t* tp_n = tp_col + static_cast<size_t>((kb_begin + BK) >> 4) * kt_stride_u32;
+    uint32_t tp_s_lo = 0u, tp_s_hi = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (BIAS_FREE) {
+        const uint64_t tp_a = reinterpret_cast<uint64_t>(tp_n);
+        tp_s_lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(tp_a));
+        tp_s_hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(tp_a >> 32));
+    }
+#else
+    if constexpr (BIAS_FREE) {
+        const uint64_t tp_a = reinterpret_cast<uint64_t>(tp_n);
+        tp_s_lo = static_cast<uint32_t>(tp_a);
+        tp_s_hi = static_cast<uint32_t>(tp_a >> 32);
+    }
+#endif
+    const uint64_t kt_stride_2_b = static_cast<uint64_t>(kt_stride_2) * sizeof(uint32_t);
     uint4 a_reg[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
     uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
     auto issue_prefetch = [&]() {
         // Rows past M alias row 0 (a_ptr = x_rot), so the load is always valid; step() zeroes them.
-        a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
-        a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
-        prefetch_trellis_1tile(tp_n, d0, d1, d2, d3);
+        if constexpr (BIAS_FREE) {
+            const exl3_sgpr_gptr_u32 tpg = reinterpret_cast<exl3_sgpr_gptr_u32>(
+                static_cast<uint64_t>(tp_s_lo) | (static_cast<uint64_t>(tp_s_hi) << 32));
+            if constexpr (K_BITS == 4) {
+                exl3_bf_prefetch_1tile_gptr<4>(tpg, lane_id, bf_pl, d0, d1, d2, d3);
+                a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
+                a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
+            } else {
+                a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
+                a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
+                exl3_bf_prefetch_1tile_gptr<K_BITS>(tpg, lane_id, bf_pl, d0, d1, d2, d3);
+            }
+        } else {
+            a_reg[0] = __ldg(reinterpret_cast<const uint4*>(ap0));
+            a_reg[1] = __ldg(reinterpret_cast<const uint4*>(ap1));
+            prefetch_trellis_1tile(tp_n, d0, d1, d2, d3);
+        }
     };
     auto step = [&]<bool HAS_NEXT>() {
         const int cur = buf;
@@ -3150,6 +3320,11 @@ void exl3_prefill_gemm_hip_db_bm256_splitk_kernel(
         }
         exl3_sched_barrier();
 
+        uint32_t d4_u0 = 0u;
+        if constexpr (K_BITS == 4 && BIAS_FREE) {
+            d4_u0 = __shfl_sync(0xFFFFFFFFu, d0, (lane_id + 31) & 31);
+            exl3_sched_barrier();
+        }
         #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
             if (!v_a[mi]) a_reg[mi] = make_uint4(0u, 0u, 0u, 0u);
@@ -3167,10 +3342,26 @@ void exl3_prefill_gemm_hip_db_bm256_splitk_kernel(
         wmma_hv_t fb1[2];
         fb1[0] = ld_wmma_hv_swz(&smem.gemm.B[cur][br0][0], l16, 1);
         exl3_sched_barrier();
-        dequant_store_1tile(nxt, tp_n, d0, d1, d2, d3);
+        if constexpr (K_BITS == 4 && BIAS_FREE) {
+            uint32_t a0, a1, a2, a3;
+            exl3_bf_decode_4bit_with_u0(d0, d4_u0, bf_pl, a0, a1, a2, a3);
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn0][b_col0]) = a0;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn1][b_col0]) = a1;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn0][b_col1]) = a2;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[nxt][bn1][b_col1]) = a3;
+        } else {
+            dequant_store_1tile(nxt, tp_n, d0, d1, d2, d3);
+        }
         exl3_sched_barrier();
         if constexpr (HAS_NEXT) {
-            ap0 += BK; ap1 += BK; tp_n += kt_stride_2;
+            ap0 += BK; ap1 += BK;
+            if constexpr (BIAS_FREE) {
+                const uint64_t nxt_tp = (static_cast<uint64_t>(tp_s_lo) | (static_cast<uint64_t>(tp_s_hi) << 32)) + kt_stride_2_b;
+                tp_s_lo = static_cast<uint32_t>(nxt_tp);
+                tp_s_hi = static_cast<uint32_t>(nxt_tp >> 32);
+            } else {
+                tp_n += kt_stride_2;
+            }
             issue_prefetch();
         }
         exl3_sched_barrier_relaxed();

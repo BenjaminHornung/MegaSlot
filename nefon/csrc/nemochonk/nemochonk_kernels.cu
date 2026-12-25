@@ -11700,7 +11700,451 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_kernel(
         }
     }
 }
+
+// Register-resident Split-K reducer + single-pass WHT-256 unrotation for EDEN-unbiased K4V2 (D=256).
+// Pairs with dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_splitk_kernel (split_o stays in rotated space,
+// so WHT-256 + Rademacher sign unrotate runs ONCE per (m, qh) instead of S times).
+// 1 Wave32 per (m, qh): 0 B LDS, 0 CTA barriers, handles num_splits <= DSA_FAST_MAX_SPLITS (64).
+__global__ __launch_bounds__(32)
+void dsa_mqa_split_reduce_eden_d256_kernel(
+    const float* __restrict__ split_m,
+    const float* __restrict__ split_l,
+    const float* __restrict__ split_o,
+    float* __restrict__ out_f32,
+    int M, int n_heads, int num_splits,
+    uint32_t layer_idx,
+    const int32_t* __restrict__ d_early_stop = nullptr)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    constexpr int D = 256;
+    const int m = static_cast<int>(blockIdx.x);
+    const int qh = static_cast<int>(blockIdx.y);
+    if (m >= M || qh >= n_heads || num_splits <= 0 || num_splits > DSA_FAST_MAX_SPLITS) return;
+    const int lane = threadIdx.x & 31;
+    const int d0 = lane << 3;
+
+    const size_t base_slot = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh))
+                           * static_cast<size_t>(num_splits);
+    const float m_a = (lane < num_splits) ? split_m[base_slot + lane] : -FLT_MAX;
+    const float l_a = (lane < num_splits) ? split_l[base_slot + lane] : 0.0f;
+    const float m_b = (lane + 32 < num_splits) ? split_m[base_slot + lane + 32] : -FLT_MAX;
+    const float l_b = (lane + 32 < num_splits) ? split_l[base_slot + lane + 32] : 0.0f;
+
+    float m_local = -FLT_MAX;
+    if (l_a > 0.0f) m_local = fmaxf(m_local, m_a);
+    if (l_b > 0.0f) m_local = fmaxf(m_local, m_b);
+    const float m_tot = warp_allreduce_max(m_local);
+
+    const float sc_a = (l_a > 0.0f) ? __expf(m_a - m_tot) : 0.0f;
+    const float sc_b = (l_b > 0.0f) ? __expf(m_b - m_tot) : 0.0f;
+    const float l_tot = warp_allreduce_sum(l_a * sc_a + l_b * sc_b);
+
+    float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int n_lo = (num_splits < 32) ? num_splits : 32;
+    for (int s = 0; s < n_lo; ++s) {
+        const float sc = __shfl_sync(0xFFFFFFFFu, sc_a, s);
+        if (sc > 0.0f) {
+            const float* src = split_o + (base_slot + static_cast<size_t>(s)) * D + d0;
+            const float4 oa = *reinterpret_cast<const float4*>(src);
+            const float4 ob = *reinterpret_cast<const float4*>(src + 4);
+            o[0] = fmaf(sc, oa.x, o[0]); o[1] = fmaf(sc, oa.y, o[1]);
+            o[2] = fmaf(sc, oa.z, o[2]); o[3] = fmaf(sc, oa.w, o[3]);
+            o[4] = fmaf(sc, ob.x, o[4]); o[5] = fmaf(sc, ob.y, o[5]);
+            o[6] = fmaf(sc, ob.z, o[6]); o[7] = fmaf(sc, ob.w, o[7]);
+        }
+    }
+    if (num_splits > 32) {
+        for (int s = 32; s < num_splits; ++s) {
+            const float sc = __shfl_sync(0xFFFFFFFFu, sc_b, s - 32);
+            if (sc > 0.0f) {
+                const float* src = split_o + (base_slot + static_cast<size_t>(s)) * D + d0;
+                const float4 oa = *reinterpret_cast<const float4*>(src);
+                const float4 ob = *reinterpret_cast<const float4*>(src + 4);
+                o[0] = fmaf(sc, oa.x, o[0]); o[1] = fmaf(sc, oa.y, o[1]);
+                o[2] = fmaf(sc, oa.z, o[2]); o[3] = fmaf(sc, oa.w, o[3]);
+                o[4] = fmaf(sc, ob.x, o[4]); o[5] = fmaf(sc, ob.y, o[5]);
+                o[6] = fmaf(sc, ob.z, o[6]); o[7] = fmaf(sc, ob.w, o[7]);
+            }
+        }
+    }
+
+    if (l_tot > 0.0f) {
+        wht256_warp_inplace(o, lane);
+        const uint8_t v_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleValue, lane);
+        eden_apply_signs_8(o, v_sign_byte);
+    }
+    const float inv = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    float* dst = out_f32 + (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh)) * D + d0;
+    *reinterpret_cast<float4*>(dst)     = make_float4(o[0] * inv, o[1] * inv, o[2] * inv, o[3] * inv);
+    *reinterpret_cast<float4*>(dst + 4) = make_float4(o[4] * inv, o[5] * inv, o[6] * inv, o[7] * inv);
+}
+
+// Split-K 32-head EDEN-unbiased DSA Sparse MQA K4V2 WMMA FA2 kernel (D=256, TK=128).
+// Unlocks hardware v_wmma QK^T & PV + 32-head KV sharing (2x fewer random 240 B KV reads)
+// AND full 48-WGP occupancy for M=4..16 (B=4..8 batch decode & M=4..7 MTP verify):
+//   - grid=(M, 1, num_splits) -> 60..64 CTAs on RX 7900 XTX via existing DsaFastScratch (0 B extra VRAM).
+//   - Tile-aligned split partitioning over TK=128 tiles; empty splits exit before Q rotation.
+//   - Writes rotated accumulators directly into split_o (0 s_out roundtrip, 0 trailing barriers);
+//     dsa_mqa_split_reduce_eden_d256_kernel merges splits and unrotates ONCE per (m, qh).
+//   - 35,072 B LDS (3 CTAs/WGP = 6 waves/SIMD on gfx1100), full d_row_lens / remap / kv_row_cap / alpha support.
+__global__ __launch_bounds__(256)
+void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_splitk_kernel(
+    const float* __restrict__ q_in,
+    const uint8_t* __restrict__ kv_cache_bytes,
+    const int32_t* __restrict__ topk_idx,
+    const int32_t* __restrict__ topk_counts,
+    float* __restrict__ split_m,
+    float* __restrict__ split_l,
+    float* __restrict__ split_o,
+    int past_len, int M, int n_heads, int topk_cap, float scale, int num_splits,
+    uint32_t layer_idx,
+    const int32_t* __restrict__ d_past_len = nullptr,
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    const float* __restrict__ d_head_alpha = nullptr,
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    const int32_t* __restrict__ d_prefix_lens = nullptr,
+    const int32_t* __restrict__ d_slot_phys_base = nullptr,
+    int kv_row_cap = 0)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    constexpr int D = 256;
+    constexpr int TK = 128;
+    constexpr size_t ROW_BYTES = 240;
+
+    const int m = static_cast<int>(blockIdx.x);
+    const int split_id = static_cast<int>(blockIdx.z);
+    if (m >= M || num_splits <= 0 || split_id >= num_splits) return;
+
+    const int tid  = threadIdx.x;
+    const int seq_len = (d_row_lens != nullptr)
+        ? d_row_lens[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m + 1);
+    const bool use_remap = (d_slot_phys_base != nullptr && d_prefix_lens != nullptr);
+    const int prefix_len_m = use_remap ? d_prefix_lens[m] : 0;
+    const int slot_base_m  = use_remap ? d_slot_phys_base[m] : 0;
+    const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
+    const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
+
+    const int n_tiles = (n_sel > 0) ? ((n_sel + TK - 1) / TK) : 0;
+    const int base_t  = n_tiles / num_splits;
+    const int rem_t   = n_tiles - base_t * num_splits;
+    const int t_begin = split_id * base_t + min(split_id, rem_t);
+    const int my_t    = base_t + (split_id < rem_t ? 1 : 0);
+    const int k_begin = t_begin * TK;
+    const int k_end   = min(n_sel, (t_begin + my_t) * TK);
+    if (k_begin >= k_end) {
+        if (tid < n_heads) {
+            const size_t slot = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(tid))
+                              * static_cast<size_t>(num_splits) + static_cast<size_t>(split_id);
+            split_m[slot] = -FLT_MAX;
+            split_l[slot] = 0.0f;
+        }
+        return;
+    }
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
+
+    __shared__ alignas(16) half  s_q[32][D];      // 16,384 B
+    __shared__ alignas(16) half  s_p[32][TK];     //  8,192 B
+    __shared__ alignas(16) union {
+        float s_scores[16][TK];                   //  8,192 B (reused across 2x16-head softmax)
+        half  s_vt[8][32][16];                    //  8,192 B
+    } u_buf;
+    __shared__ alignas(16) half2 s_k_lut2[256];   //  1,024 B
+    __shared__ int32_t  s_pos[TK];                //    512 B
+    __shared__ uint16_t s_vs[TK];                 //    256 B
+    __shared__ float    s_m[32];                  //    128 B
+    __shared__ float    s_l[32];                  //    128 B
+    __shared__ float    s_alpha[32];              //    128 B
+    __shared__ float    s_qscale[32];             //    128 B (total = 35,072 B -> 3 CTAs/WGP!)
+
+    s_k_lut2[tid] = __floats2half2_rn(
+        c_eden_lloyd_max_4b[tid & 0xFu],
+        c_eden_lloyd_max_4b[(tid >> 4) & 0xFu]);
+
+    // 1. Rotate all 32 Q heads once into s_q[32][256] (WHT-256 * S_K, FP16 max ~16.0).
+    {
+        const uint8_t k_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleKey, lane);
+        for (int qh = warp; qh < 32; qh += 8) {
+            if (qh < n_heads) {
+                const float* qp = q_in + (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh)) * D;
+                const float4 q0 = *reinterpret_cast<const float4*>(qp + (lane << 3));
+                const float4 q1 = *reinterpret_cast<const float4*>(qp + (lane << 3) + 4);
+                float qr[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+                eden_apply_signs_8(qr, k_sign_byte);
+                wht256_warp_inplace(qr, lane);
+                float am = fmaxf(
+                    fmaxf(fmaxf(fabsf(qr[0]), fabsf(qr[1])), fmaxf(fabsf(qr[2]), fabsf(qr[3]))),
+                    fmaxf(fmaxf(fabsf(qr[4]), fabsf(qr[5])), fmaxf(fabsf(qr[6]), fabsf(qr[7]))));
+                am = warp_allreduce_max(am);
+                const float q_sc = (am > 1e-6f) ? (am * (1.0f / 16.0f)) : 1.0f;
+                const float inv_q = 1.0f / q_sc;
+                const half2 h0 = __floats2half2_rn(qr[0] * inv_q, qr[1] * inv_q);
+                const half2 h1 = __floats2half2_rn(qr[2] * inv_q, qr[3] * inv_q);
+                const half2 h2 = __floats2half2_rn(qr[4] * inv_q, qr[5] * inv_q);
+                const half2 h3 = __floats2half2_rn(qr[6] * inv_q, qr[7] * inv_q);
+                uint4 u4;
+                u4.x = *reinterpret_cast<const uint32_t*>(&h0);
+                u4.y = *reinterpret_cast<const uint32_t*>(&h1);
+                u4.z = *reinterpret_cast<const uint32_t*>(&h2);
+                u4.w = *reinterpret_cast<const uint32_t*>(&h3);
+                *reinterpret_cast<uint4*>(&s_q[qh][lane << 3]) = u4;
+                if (lane == 0) {
+                    const float eff_scale = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh]) : scale;
+                    s_qscale[qh] = q_sc * eff_scale;
+                    s_m[qh] = -FLT_MAX;
+                    s_l[qh] = 0.0f;
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&s_q[qh][lane << 3]) = make_uint4(0u, 0u, 0u, 0u);
+                if (lane == 0) {
+                    s_qscale[qh] = 0.0f;
+                    s_m[qh] = -FLT_MAX;
+                    s_l[qh] = 0.0f;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    hf::wmma_fv8_t o_acc0_h0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    hf::wmma_fv8_t o_acc1_h0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    hf::wmma_fv8_t o_acc0_h1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    hf::wmma_fv8_t o_acc1_h1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    auto unpack8_k4_eden_h2 = [&](uint32_t u, half2* out4) {
+        out4[0] = s_k_lut2[ u        & 0xFFu];
+        out4[1] = s_k_lut2[(u >>  8) & 0xFFu];
+        out4[2] = s_k_lut2[(u >> 16) & 0xFFu];
+        out4[3] = s_k_lut2[(u >> 24) & 0xFFu];
+    };
+
+    for (int kb = k_begin; kb < k_end; kb += TK) {
+        // Phase A: Load & unpack each K4 row ONCE and multiply against BOTH 16-head Q groups!
+        const int t_loc = (warp << 4) + l16;
+        const int k_idx = kb + t_loc;
+        int32_t p = -1;
+        if (k_idx < k_end) {
+            const int32_t raw_p = use_sparse ? idx_row[k_idx] : k_idx;
+            if (raw_p >= 0 && raw_p < seq_len) {
+                const int32_t phys_p = use_remap ? batch_logical_to_phys(raw_p, prefix_len_m, slot_base_m) : raw_p;
+                if (phys_p >= 0 && (kv_row_cap <= 0 || phys_p < kv_row_cap)) p = phys_p;
+            }
+        }
+        const bool k_valid = (p >= 0);
+        const size_t k_off = k_valid ? (static_cast<size_t>(p) * ROW_BYTES) : 0ULL;
+
+        float ks = 0.0f;
+        uint16_t vs_bits = 0u;
+        if (k_valid) {
+            uint16_t ks_bits = 0u;
+            dev_memcpy(&ks_bits, kv_cache_bytes + k_off + 192, sizeof(uint16_t));
+            if (hi == 0) {
+                dev_memcpy(&vs_bits, kv_cache_bytes + k_off + 208, sizeof(uint16_t));
+                if ((vs_bits & 0x7C00u) == 0x7C00u) vs_bits = 0u;
+            }
+            ks = nc_fp16_bits_to_f32(ks_bits);
+            if (!isfinite(ks)) ks = 0.0f;
+        }
+        if (hi == 0) {
+            s_pos[t_loc] = p;
+            s_vs[t_loc]  = vs_bits;
+        }
+
+        hf::wmma_fv8_t s_acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        hf::wmma_fv8_t s_acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int ks_i = 0; ks_i < 16; ++ks_i) {
+            hf::wmma_hv_t k_hv;
+#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
+            uint32_t pk = 0u;
+            if (k_valid) pk = __ldg(reinterpret_cast<const uint32_t*>(kv_cache_bytes + k_off + (ks_i << 3) + (hi << 2)));
+            half2 tmp4[4];
+            unpack8_k4_eden_h2(pk, tmp4);
+            k_hv = *reinterpret_cast<const hf::wmma_hv_t*>(tmp4);
+#else
+            uint2 pk = make_uint2(0u, 0u);
+            if (k_valid) pk = __ldg(reinterpret_cast<const uint2*>(kv_cache_bytes + k_off + (ks_i << 3)));
+            half2 tmp8[8];
+            unpack8_k4_eden_h2(pk.x, tmp8);
+            unpack8_k4_eden_h2(pk.y, tmp8 + 4);
+            k_hv = *reinterpret_cast<const hf::wmma_hv_t*>(tmp8);
+#endif
+            s_acc0 = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[l16][ks_i << 4], hi), k_hv, s_acc0);
+            s_acc1 = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[16 + l16][ks_i << 4], hi), k_hv, s_acc1);
+        }
+
+        // Phase B0 (heads 0..15)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int h_loc = hf::wmma_acc_row(i, hi);
+            u_buf.s_scores[h_loc][t_loc] = k_valid ? (s_acc0[i] * ks * s_qscale[h_loc]) : -1e30f;
+        }
+        __syncthreads();
+
+        const float vs0 = nc_fp16_bits_to_f32(s_vs[lane]);
+        const float vs1 = nc_fp16_bits_to_f32(s_vs[lane + 32]);
+        const float vs2 = nc_fp16_bits_to_f32(s_vs[lane + 64]);
+        const float vs3 = nc_fp16_bits_to_f32(s_vs[lane + 96]);
+        auto run_softmax_16 = [&](int h_off) {
+#pragma unroll
+            for (int ri = 0; ri < 2; ++ri) {
+                const int r = warp * 2 + ri;
+                const int h = h_off + r;
+                const float x0 = u_buf.s_scores[r][lane];
+                const float x1 = u_buf.s_scores[r][lane + 32];
+                const float x2 = u_buf.s_scores[r][lane + 64];
+                const float x3 = u_buf.s_scores[r][lane + 96];
+                float m_tile = warp_allreduce_max(fmaxf(fmaxf(x0, x1), fmaxf(x2, x3)));
+                if (m_tile <= -1e29f) {
+                    s_p[h][lane]      = __float2half_rn(0.0f);
+                    s_p[h][lane + 32] = __float2half_rn(0.0f);
+                    s_p[h][lane + 64] = __float2half_rn(0.0f);
+                    s_p[h][lane + 96] = __float2half_rn(0.0f);
+                    if (lane == 0) s_alpha[h] = 1.0f;
+                } else {
+                    const float m_prev = s_m[h];
+                    const float l_prev = s_l[h];
+                    const float m_new  = fmaxf(m_prev, m_tile);
+                    const float alpha  = (l_prev > 0.0f) ? __expf(m_prev - m_new) : 0.0f;
+                    const float p0 = (x0 > -1e29f) ? __expf(x0 - m_new) : 0.0f;
+                    const float p1 = (x1 > -1e29f) ? __expf(x1 - m_new) : 0.0f;
+                    const float p2 = (x2 > -1e29f) ? __expf(x2 - m_new) : 0.0f;
+                    const float p3 = (x3 > -1e29f) ? __expf(x3 - m_new) : 0.0f;
+                    const float l_tile = warp_allreduce_sum(p0 + p1 + p2 + p3);
+                    s_p[h][lane]      = __float2half_rn(p0 * vs0);
+                    s_p[h][lane + 32] = __float2half_rn(p1 * vs1);
+                    s_p[h][lane + 64] = __float2half_rn(p2 * vs2);
+                    s_p[h][lane + 96] = __float2half_rn(p3 * vs3);
+                    if (lane == 0) {
+                        s_m[h] = m_new;
+                        s_l[h] = l_prev * alpha + l_tile;
+                        s_alpha[h] = alpha;
+                    }
+                }
+            }
+        };
+        run_softmax_16(0);
+        __syncthreads();
+
+        // Phase B1 (heads 16..31) reusing u_buf.s_scores and vs0..vs3
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int h_loc = hf::wmma_acc_row(i, hi);
+            u_buf.s_scores[h_loc][t_loc] = k_valid ? (s_acc1[i] * ks * s_qscale[16 + h_loc]) : -1e30f;
+        }
+        __syncthreads();
+        run_softmax_16(16);
+        __syncthreads();
+
+        // Phase C: Rescale all 32 heads + load/unpack V2 ONCE for both 16-head groups!
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = hf::wmma_acc_row(i, hi);
+            const float al0 = s_alpha[r];
+            const float al1 = s_alpha[16 + r];
+            o_acc0_h0[i] *= al0;
+            o_acc1_h0[i] *= al0;
+            o_acc0_h1[i] *= al1;
+            o_acc1_h1[i] *= al1;
+        }
+
+        for (int sub = 0; sub < 8; ++sub) {
+            const int t0 = sub * 16;
+            const int32_t ps = (hi == 0) ? s_pos[t0 + l16] : -1;
+            const uint32_t vmask = __ballot_sync(0xFFFFFFFFu, ps >= 0);
+            if (vmask == 0u) continue;
+
+            if (hi == 0) {
+                if (ps >= 0) {
+                    const uint8_t* v_row = kv_cache_bytes + static_cast<size_t>(ps) * ROW_BYTES;
+                    uint2 v_raw;
+                    dev_memcpy(&v_raw, v_row + 128 + warp * 8, sizeof(uint2));
+                    auto v2_pair = [](uint32_t w, int i) -> uint32_t {
+                        const uint32_t n = (w >> (i * 4)) & 0xFu;
+                        const uint32_t sel = ((n | (n << 14)) & 0x00030003u) * 0x0202u + 0x01000100u;
+                        return __builtin_amdgcn_perm(0x3E0B373Fu, 0xB73FBE0Bu, sel);
+                    };
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const uint32_t px = v2_pair(v_raw.x, i);
+                        const uint32_t py = v2_pair(v_raw.y, i);
+                        auto put = [&](int r, uint32_t bits) {
+                            const uint16_t b16 = static_cast<uint16_t>(bits);
+                            dev_memcpy(&u_buf.s_vt[warp][r][l16], &b16, sizeof(half));
+                        };
+                        put(2 * i,      px);
+                        put(2 * i + 1,  px >> 16);
+                        put(2 * i + 16, py);
+                        put(2 * i + 17, py >> 16);
+                    }
+                } else {
+                    const half hz = __float2half_rn(0.0f);
+#pragma unroll
+                    for (int i = 0; i < 32; ++i) u_buf.s_vt[warp][i][l16] = hz;
+                }
+            }
+            __syncwarp();
+
+            const hf::wmma_hv_t vt0 = hf::ld_wmma_hv(&u_buf.s_vt[warp][l16][0], hi);
+            const hf::wmma_hv_t vt1 = hf::ld_wmma_hv(&u_buf.s_vt[warp][16 + l16][0], hi);
+            const hf::wmma_hv_t p_hv0 = hf::ld_wmma_hv(&s_p[l16][t0], hi);
+            o_acc0_h0 = hf::wmma_f16_f32_16x16x16(p_hv0, vt0, o_acc0_h0);
+            o_acc1_h0 = hf::wmma_f16_f32_16x16x16(p_hv0, vt1, o_acc1_h0);
+            const hf::wmma_hv_t p_hv1 = hf::ld_wmma_hv(&s_p[16 + l16][t0], hi);
+            o_acc0_h1 = hf::wmma_f16_f32_16x16x16(p_hv1, vt0, o_acc0_h1);
+            o_acc1_h1 = hf::wmma_f16_f32_16x16x16(p_hv1, vt1, o_acc1_h1);
+            __syncwarp();
+        }
+
+        if (kb + TK < k_end) {
+            __syncthreads();
+        }
+    }
+
+    // Epilogue: store rotated accumulators directly into split_o (0 s_out roundtrip, 0 extra barriers).
+    // s_m and s_l are already visible CTA-wide after Phase B1's __syncthreads().
+    if (tid < n_heads) {
+        const size_t slot = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(tid))
+                          * static_cast<size_t>(num_splits) + static_cast<size_t>(split_id);
+        split_m[slot] = s_m[tid];
+        split_l[slot] = s_l[tid];
+    }
+    const int d_col = warp * 32 + l16;
+    const size_t m_head_stride = static_cast<size_t>(num_splits) * D;
+    const size_t base_m = static_cast<size_t>(m) * static_cast<size_t>(n_heads) * m_head_stride
+                        + static_cast<size_t>(split_id) * D + static_cast<size_t>(d_col);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int h_lo = hf::wmma_acc_row(i, hi);
+        if (h_lo < n_heads && s_l[h_lo] > 0.0f) {
+            float* dst = split_o + base_m + static_cast<size_t>(h_lo) * m_head_stride;
+            dst[0]  = o_acc0_h0[i];
+            dst[16] = o_acc1_h0[i];
+        }
+        const int h_hi = 16 + h_lo;
+        if (h_hi < n_heads && s_l[h_hi] > 0.0f) {
+            float* dst = split_o + base_m + static_cast<size_t>(h_hi) * m_head_stride;
+            dst[0]  = o_acc0_h1[i];
+            dst[16] = o_acc1_h1[i];
+        }
+    }
+}
 #endif // NEFON_HAS_DSA_MQA_FA2 && __HIP_PLATFORM_AMD__ && NEFON_HIP_HAS_WMMA
+
+static inline int get_dsa_mqa_wmma_min_m() noexcept {
+    static const int val = []() {
+        const char* s = hf::env::get("NEFON_DSA_MQA_WMMA_MIN_M");
+        if (!s || !s[0]) return 4;
+        const int v = std::atoi(s);
+        return (v >= 1) ? v : 4;
+    }();
+    return val;
+}
 
 // ============================================================================
 // 5. Latent-MoE Router Kernels (NORMALIZED_SIGMOID + router_biases)
@@ -14330,6 +14774,30 @@ void launch_dsa_sparse_mqa_k4v2(
         DsaFastScratch* fast_sc = (want_s > 1) ? get_dsa_fast_scratch(stream) : nullptr;
         if (eden_unbiased) {
             if (fast_sc != nullptr && want_s > 1) {
+#if NEFON_HAS_DSA_MQA_FA2 && defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+                static const bool use_mqa_wmma = []() {
+                    const char* s = hf::env::get("NEFON_DSA_MQA_WMMA");
+                    return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
+                }();
+                static const bool use_mqa_h32 = []() {
+                    const char* s = hf::env::get("NEFON_DSA_MQA_H32");
+                    return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
+                }();
+                const int wmma_min_m = get_dsa_mqa_wmma_min_m();
+                if (use_mqa_wmma && use_mqa_h32 && n_heads > 16 && n_heads <= 32 &&
+                    M >= wmma_min_m && (M * want_s) <= DSA_FAST_MAX_SPLITS &&
+                    nefon_gpu_supports_tensor_f16()) {
+                    dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_splitk_kernel<<<dim3(M, 1, want_s), 256, 0, stream>>>(
+                        q_in, kv_cache_bytes, d_topk_idx, d_topk_counts,
+                        fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
+                        past_len, M, n_heads, topk_cap, scale, want_s, layer_idx,
+                        nullptr, nullptr, d_head_alpha);
+                    dsa_mqa_split_reduce_eden_d256_kernel<<<dim3(M, n_heads), 32, 0, stream>>>(
+                        fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
+                        M, n_heads, want_s, layer_idx);
+                    return;
+                }
+#endif
                 dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
                     q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                     fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
@@ -17882,6 +18350,30 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
         DsaFastScratch* fast_sc = (want_s > 1) ? get_dsa_fast_scratch(stream) : nullptr;
         if (eden_unbiased) {
             if (fast_sc != nullptr && want_s > 1) {
+#if NEFON_HAS_DSA_MQA_FA2 && defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+                static const bool use_mqa_wmma = []() {
+                    const char* s = hf::env::get("NEFON_DSA_MQA_WMMA");
+                    return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
+                }();
+                static const bool use_mqa_h32 = []() {
+                    const char* s = hf::env::get("NEFON_DSA_MQA_H32");
+                    return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
+                }();
+                const int wmma_min_m = get_dsa_mqa_wmma_min_m();
+                if (use_mqa_wmma && use_mqa_h32 && n_heads > 16 && n_heads <= 32 &&
+                    M >= wmma_min_m && (M * want_s) <= DSA_FAST_MAX_SPLITS &&
+                    nefon_gpu_supports_tensor_f16()) {
+                    dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_splitk_kernel<<<dim3(M, 1, want_s), 256, 0, stream>>>(
+                        q_in, kv_cache_bytes, d_topk_idx, d_topk_counts,
+                        fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
+                        0, M, n_heads, topk_cap, scale, want_s, layer_idx, d_past_len, d_early_stop, d_head_alpha,
+                        d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
+                    dsa_mqa_split_reduce_eden_d256_kernel<<<dim3(M, n_heads), 32, 0, stream>>>(
+                        fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
+                        M, n_heads, want_s, layer_idx, d_early_stop);
+                    return;
+                }
+#endif
                 dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
                     q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                     fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,

@@ -2764,9 +2764,9 @@ inline MslotOpenResult open_and_validate_mslot(
         res.close();
         return res;
     }
-    if (expected_arena_capacity > 0 && h.arena_capacity != expected_arena_capacity) {
-        res.status = MslotStatus::FingerprintMismatch;
-        res.reason = "arena_capacity_mismatch";
+    if (expected_arena_capacity > 0 && h.arena_used_end > expected_arena_capacity) {
+        res.status = MslotStatus::SpanOutOfBounds;
+        res.reason = "arena_used_exceeds_capacity";
         res.close();
         return res;
     }
@@ -2823,8 +2823,11 @@ inline MslotOpenResult open_and_validate_mslot(
         res.close();
         return res;
     }
+    const uint64_t span_cap = (expected_arena_capacity > 0)
+        ? std::min(h.arena_capacity, expected_arena_capacity)
+        : h.arena_capacity;
     std::string span_err;
-    if (!validate_spans(res.meta.spans, h.arena_capacity, h.payload_bytes, span_err)) {
+    if (!validate_spans(res.meta.spans, span_cap, h.payload_bytes, span_err)) {
         res.status = MslotStatus::SpanOutOfBounds;
         res.reason = span_err;
         res.close();

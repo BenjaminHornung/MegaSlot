@@ -10,6 +10,7 @@
 #include "exl3_format.hpp"
 #include "mslot_arena_cache.hpp"
 #include "nemochonk_kernels.cuh"
+#include "nemochonk_draft_head_16k.hpp"
 #include "nemochonk_stream_index.hpp"
 #include "nemochonk_exact_union.hpp"
 #include "nemochonk_longctx_4m_controller.hpp"
@@ -2460,7 +2461,7 @@ bool NemoChonkEngine::prefill_chunk_graph_segment_ok(
     if (gdp_cder_mode_ == 1 && (past_len + batch_m) > 262144) {
         return false;
     }
-    if (cfg_.num_moe_layers > 0 && !moe_pool_.is_full_vram_exl3()) {
+    if (cfg_.num_moe_layers > 0 && !moe_pool_.is_trunk_gpu_direct()) {
         return false;
     }
     static const bool env_rocb_g8_pg = resolve_bool_env("NEFON_MOE_EXL3_ROCB_G8", false);
@@ -2745,7 +2746,7 @@ void NemoChonkEngine::prof_print_summary() const {
     double total_ms = 0.0;
     for (int i = 0; i < kNumProfPhases; ++i) total_ms += prof_ms_[i];
     const double tok_s = (total_ms > 0.0) ? (1000.0 * double(prof_tokens_) / total_ms) : 0.0;
-    const bool full_vram = (cfg_.num_moe_layers == 0 || moe_pool_.is_full_vram_exl3());
+    const bool full_vram = (cfg_.num_moe_layers == 0 || moe_pool_.is_trunk_gpu_direct());
     std::fprintf(stderr,
         "[nemochonk][prefill-prof] tokens=%d chunks=%d total=%.1fms (%.1f tok/s) full_vram_exl3=%d | "
         "dense=%.1fms moe=%.1fms gdp=%.1fms dsa=%.1fms norms=%.1fms lm_head=%.1fms other=%.1fms\n",
@@ -3127,6 +3128,8 @@ void NemoChonkEngine::release() {
     lm_head_654_rt_.release();
     release_m654_slabs();
     lm_head_654_active_ = false;
+    release_draft_head_16k();
+    mtp_resident_only_psr_ = false;
     rt_lora_.clear();
     lora_int8_device_enabled_ = false;
     dp_mtp_tree_enabled_ = false;
@@ -4543,7 +4546,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         } else {
             (void)cudaGetLastError();
         }
-        fpi.arena_capacity_bytes = arena_.capacity();
+        fpi.arena_capacity_bytes = (opt.vram_arena_mib > 0)
+            ? (uint64_t(opt.vram_arena_mib) << 20)
+            : 0ULL;
         fpi.vram_arena_mib = opt.vram_arena_mib;
         fpi.max_seq_len = max_seq_len_;
         fpi.kv_cache_mode = (fp_kv_mode == NemoChonkKvMode::K4V2) ? "k4v2" : "fp8";
@@ -4665,6 +4670,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 const auto& mmeta = mslot_open.meta;
                 const bool basic_meta_ok =
                     (mmeta.weights_end_off <= arena_.capacity()) &&
+                    (mmeta.arena_used_end <= arena_.capacity()) &&
                     (mmeta.blocks.size() == static_cast<size_t>(cfg_.num_blocks)) &&
                     (mmeta.blk_indexer_ordinal.size() == static_cast<size_t>(cfg_.num_blocks)) &&
                     (!mmeta.moe.present || cfg_.num_moe_layers > 0);
@@ -7474,10 +7480,22 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     void* moe_vram_base_saved = nullptr;
     void* moe_ws_ptr_saved = nullptr;
     if (cfg_.num_moe_layers > 0) {
-        const size_t moe_vram_rem = (arena_.capacity() > arena_.used() + 4096)
+        const uint64_t expected_moe_off = static_cast<uint64_t>(align_up(arena_.used(), 256));
+        const size_t max_moe_rem = (arena_.capacity() > expected_moe_off)
+            ? ((arena_.capacity() - expected_moe_off) & ~255ULL)
+            : 0;
+        size_t moe_vram_rem = (arena_.capacity() > arena_.used() + 4096)
             ? ((arena_.capacity() - arena_.used() - 4096) & ~255ULL)
             : 0;
-        moe_vram_off_saved = static_cast<uint64_t>(align_up(arena_.used(), 256));
+        if (mslot_hit &&
+            mslot_open.meta.moe_vram_off == expected_moe_off &&
+            mslot_open.meta.moe_vram_rem <= max_moe_rem &&
+            mslot_open.meta.arena_used_end <= arena_.capacity()) {
+            // Honor the saved MoE span size so small runtime arena_capacity jitter (e.g. Windows DWM)
+            // stays a warm .mslot hit instead of failing moe_vram_rem / arena_used equality checks.
+            moe_vram_rem = static_cast<size_t>(mslot_open.meta.moe_vram_rem);
+        }
+        moe_vram_off_saved = expected_moe_off;
         moe_vram_rem_saved = moe_vram_rem;
         void* moe_vram_base = arena_.alloc(moe_vram_rem, "moe_tier0_vram_cache", 256);
         moe_vram_base_saved = moe_vram_base;
@@ -7834,6 +7852,16 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 enc_ok = moe_pool_.export_exl3_mslot_meta(
                     arena_.base(), arena_.capacity(), moe_vram_base_saved, moe_vram_rem_saved,
                     moe_ws_ptr_saved, sm.moe);
+                if (enc_ok && sm.moe.present) {
+                    const uint64_t min_moe_end = std::max<uint64_t>(
+                        sm.moe.experts_rel_end, sm.moe.stats_vram_bytes);
+                    const uint64_t tight_moe_rem = align_up(static_cast<size_t>(min_moe_end), 256);
+                    if (tight_moe_rem <= sm.moe_vram_rem) {
+                        // Trim unused tail headroom so a slightly smaller arena on warm boot still fits.
+                        sm.moe_vram_rem = tight_moe_rem;
+                        sm.arena_used_end = sm.moe_vram_off + tight_moe_rem;
+                    }
+                }
             }
             if (enc_ok) {
                 if (weights_end_off > 0) {
@@ -7927,9 +7955,141 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         }
     }
 
+    // ---- W19-C07 / W21-5: Core-v7 16K L3-Resident Draft-Head (outside arena, fail-closed) ----
+    // Loaded after .mslot load/save & arena_.freeze() so arena layout and .mslot stay untouched.
+    release_draft_head_16k();
+    if (draft_head_16k::parse_draft_head_16k_env()) {
+        std::filesystem::path dh_path;
+        std::string explicit_dh_path;
+        if (const char* p = hf::env::get("NEFON_DRAFT_HEAD_16K_PATH"); p && p[0] != '\0') {
+            explicit_dh_path = p;
+        }
+        if (!explicit_dh_path.empty()) {
+            std::error_code ec;
+            const std::filesystem::path cand(explicit_dh_path);
+            if (std::filesystem::is_regular_file(cand, ec) && !ec) {
+                dh_path = cand;
+            } else {
+                std::fprintf(stderr,
+                    "[nemochonk] NEFON_DRAFT_HEAD_16K=1: NEFON_DRAFT_HEAD_16K_PATH='%s' not found; falling back to w_output_/M654\n",
+                    explicit_dh_path.c_str());
+            }
+        } else {
+            const std::filesystem::path mdir(model_dir);
+            const std::filesystem::path candidates[4] = {
+                mdir / "companion" / "draft_head_16k.safetensors",
+                mdir / "draft_head_16k.safetensors",
+                mdir / "companion" / "draft_head_16k.dh16",
+                mdir / "draft_head_16k.dh16",
+            };
+            for (const auto& cand : candidates) {
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(cand, ec) && !ec) {
+                    dh_path = cand;
+                    break;
+                }
+            }
+            if (dh_path.empty()) {
+                std::fprintf(stderr,
+                    "[nemochonk] NEFON_DRAFT_HEAD_16K=1: no draft_head_16k.{safetensors,dh16} found under '%s' or companion/; falling back to w_output_/M654\n",
+                    model_dir.c_str());
+            }
+        }
+        if (!dh_path.empty()) {
+            std::string ext = dh_path.extension().string();
+            for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            const bool is_dh16 = (ext == ".dh16");
+            draft_head_16k::DraftHead16kHostImage dh_img{};
+            draft_head_16k::ValidationOptions val_opt{};
+            std::string dh_err;
+            // Both loaders validate the image via draft_head_16k::validate_image(img, val_opt, &err).
+            const draft_head_16k::Status dh_st = is_dh16
+                ? draft_head_16k::load_dh16_file(dh_path, dh_img, val_opt, &dh_err)
+                : draft_head_16k::load_draft_head_safetensors_file(dh_path, dh_img, val_opt, &dh_err);
+            if (dh_st != draft_head_16k::Status::Ok) {
+                const std::string_view sn = draft_head_16k::status_name(dh_st);
+                std::fprintf(stderr,
+                    "[nemochonk] NEFON_DRAFT_HEAD_16K=1: failed to load/validate '%s' (%.*s: %s); falling back to w_output_/M654\n",
+                    dh_path.string().c_str(),
+                    static_cast<int>(sn.size()), sn.data(),
+                    dh_err.empty() ? "validation failed" : dh_err.c_str());
+            } else {
+                const bool has_scale = draft_head_16k::format_has_row_scale(dh_img.format);
+                const bool geom_ok =
+                    (dh_img.full_vocab == uint32_t(cfg_.vocab_size)) &&
+                    (dh_img.hidden_dim == uint32_t(cfg_.dim)) &&
+                    (dh_img.draft_vocab > 0u) &&
+                    (dh_img.draft_vocab <= uint32_t(cfg_.vocab_size)) &&
+                    !dh_img.weight_bytes.empty() &&
+                    (dh_img.local_to_global.size() == dh_img.draft_vocab) &&
+                    (has_scale ? (dh_img.row_scale.size() == dh_img.draft_vocab)
+                               : dh_img.row_scale.empty());
+                if (!geom_ok) {
+                    std::fprintf(stderr,
+                        "[nemochonk] NEFON_DRAFT_HEAD_16K=1: geometry mismatch in '%s' (V=%u->%u D=%u vs model V=%d D=%d); falling back to w_output_/M654\n",
+                        dh_path.string().c_str(),
+                        dh_img.full_vocab, dh_img.draft_vocab, dh_img.hidden_dim,
+                        cfg_.vocab_size, cfg_.dim);
+                } else {
+#if defined(NEFON_HAS_V7_RDNA3_KERNELS) && (defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__))
+                    auto upload_dh_buf = [&](auto** dst_ptr, const void* src, size_t bytes) -> bool {
+                        if (bytes == 0) { *dst_ptr = nullptr; return true; }
+                        void* raw = nullptr;
+                        if (cudaMalloc(&raw, bytes) != cudaSuccess || !raw) {
+                            (void)cudaGetLastError();
+                            return false;
+                        }
+                        if (cudaMemcpy(raw, src, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                            (void)cudaGetLastError();
+                            (void)cudaFree(raw);
+                            return false;
+                        }
+                        *dst_ptr = reinterpret_cast<std::remove_pointer_t<std::remove_pointer_t<decltype(dst_ptr)>>*>(raw);
+                        dh16_device_bytes_ += bytes;
+                        return true;
+                    };
+                    const bool up_ok =
+                        upload_dh_buf(&d_dh16_weights_, dh_img.weight_bytes.data(), dh_img.weight_bytes.size()) &&
+                        upload_dh_buf(&d_dh16_row_scale_,
+                                      dh_img.row_scale.empty() ? nullptr : dh_img.row_scale.data(),
+                                      dh_img.row_scale.size() * sizeof(float)) &&
+                        upload_dh_buf(&d_dh16_local_to_global_,
+                                      dh_img.local_to_global.data(),
+                                      dh_img.local_to_global.size() * sizeof(uint32_t));
+                    if (!up_ok) {
+                        release_draft_head_16k();
+                        std::fprintf(stderr,
+                            "[nemochonk] NEFON_DRAFT_HEAD_16K=1: GPU allocation/upload failed for '%s'; falling back to w_output_/M654\n",
+                            dh_path.string().c_str());
+                    } else {
+                        dh16_format_code_ = static_cast<int>(dh_img.format);
+                        dh16_draft_vocab_ = static_cast<int>(dh_img.draft_vocab);
+                        draft_head_16k_active_ = true;
+                        draft_sl_n_ = 0;
+                        draft_sl_ready_ = false;
+                        const std::string_view fn = draft_head_16k::format_name(dh_img.format);
+                        std::fprintf(stderr,
+                            "[nemochonk] NEFON_DRAFT_HEAD_16K=1 loaded '%s' (fmt=%.*s, draft_vocab=%u/%u, D=%u, %.2f MiB GPU resident)\n",
+                            dh_path.string().c_str(),
+                            static_cast<int>(fn.size()), fn.data(),
+                            dh_img.draft_vocab, dh_img.full_vocab, dh_img.hidden_dim,
+                            double(dh16_device_bytes_) / (1024.0 * 1024.0));
+                    }
+#else
+                    std::fprintf(stderr,
+                        "[nemochonk] NEFON_DRAFT_HEAD_16K=1: GPU upload unavailable (requires HIP + NEFON_HAS_V7_RDNA3_KERNELS); falling back to w_output_/M654\n");
+#endif
+                }
+            }
+        }
+        std::fflush(stderr);
+    }
+
     // 7. Setup M=1, MTP & M=2..7 Verify HIP/CUDA Graphs & Host Buffers
     use_m1_graphs_ = (hf::env::get("NEFON_NEMOCHONK_NO_HIP_GRAPH") == nullptr);
-    const bool mtp_default_graphs = use_m1_graphs_ && (!mtp_has_moe_experts || moe_pool_.is_full_vram_exl3());
+    const bool mtp_default_graphs = use_m1_graphs_ &&
+        (!mtp_has_moe_experts || moe_pool_.is_strict_full_vram_exl3() ||
+         (moe_pool_.is_full_vram_exl3() && mtp_resident_only_psr_));
     use_mtp_graphs_ = use_m1_graphs_ && resolve_bool_env("NEFON_NEMOCHONK_MTP_GRAPHS", mtp_default_graphs);
     // R13-3 Blocker 4 (Option 4C): enable chained MTP (K=6) & TurboChip v3 defaults when graph-safe;
     // explicit NEFON_MTP_CHAIN_K / NEFON_NEMOCHONK_MTP_CHAIN_K / NEFON_TURBOCHIP_V3 always override.
@@ -7984,7 +8144,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         std::fflush(stderr);
     }
     const bool verify_default_graphs =
-        use_m1_graphs_ && (cfg_.num_moe_layers == 0 || moe_pool_.is_full_vram_exl3());
+        use_m1_graphs_ && (cfg_.num_moe_layers == 0 || moe_pool_.is_trunk_gpu_direct());
     use_verify_graphs_ = use_m1_graphs_ && resolve_bool_env("NEFON_NEMOCHONK_VERIFY_GRAPHS", verify_default_graphs);
     // Audit A3: the audit-dump hooks do D2H copies + cudaStreamSynchronize, which are
     // illegal inside graph capture -> force all graph paths off while the dumper is
@@ -8777,6 +8937,25 @@ void NemoChonkEngine::release_m654_slabs() noexcept {
     m654_header_ = {};
 }
 
+void NemoChonkEngine::release_draft_head_16k() noexcept {
+    if (d_dh16_weights_ != nullptr) {
+        (void)cudaFree(d_dh16_weights_);
+        d_dh16_weights_ = nullptr;
+    }
+    if (d_dh16_row_scale_ != nullptr) {
+        (void)cudaFree(d_dh16_row_scale_);
+        d_dh16_row_scale_ = nullptr;
+    }
+    if (d_dh16_local_to_global_ != nullptr) {
+        (void)cudaFree(d_dh16_local_to_global_);
+        d_dh16_local_to_global_ = nullptr;
+    }
+    dh16_format_code_ = -1;
+    dh16_draft_vocab_ = 0;
+    dh16_device_bytes_ = 0u;
+    draft_head_16k_active_ = false;
+}
+
 void NemoChonkEngine::dispatch_lm_head_m654(const float* x_f32, float* d_logits_out, int M) const {
     if (!lm_head_654_active_ || M <= 0 || !x_f32 || !d_logits_out) return;
     const int H = cfg_.dim;
@@ -9330,21 +9509,12 @@ void NemoChonkEngine::forward_batch_decode(
         ? compute_dsa_mqa_splits_bucketed(est_sel, B, cfg_.head_dim, cfg_.n_heads)
         : 1;
     const bool cder_dynamic_active = (gdp_cder_mode_ == 1 && max_row_len > 262144);
-    // Must be is_full_vram_exl3() (true for a 100%-VRAM trunk + resident-only MTP), not is_trunk_full_vram_exl3():
-    // the pool picks its zero-sync GPU route by the same test and otherwise syncs with the host mid-capture.
-    if (cfg_.num_moe_layers > 0 && !moe_pool_.is_full_vram_exl3() && moe_pool_.is_trunk_full_vram_exl3()) {
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true)) {
-            std::fprintf(stderr,
-                "[batch] graph capture OFF: trunk is 100%% VRAM but resident-only MTP is disabled "
-                "(NEFON_NEMOCHONK_PSR_STRICT_ZERO=0), so the MoE pool uses host routing\n");
-            std::fflush(stderr);
-        }
-    }
+    // Trunk-only batch decode stays 100% GPU-direct whenever all trunk MoE layers are in VRAM
+    // (is_trunk_gpu_direct()), even if MTP has <10 VRAM experts.
     const bool can_batch_graph =
         use_verify_graphs_ && !audit_dumper_.enabled() && !cder_dynamic_active &&
         (d_tok_emb_mapped_ != nullptr) && !tok_emb_wide_ &&
-        (cfg_.num_moe_layers == 0 || moe_pool_.is_full_vram_exl3());
+        (cfg_.num_moe_layers == 0 || moe_pool_.is_trunk_gpu_direct());
 
     auto run_batch_trunk_and_head = [&](bool dev_emb) {
         if (dev_emb) {
@@ -9749,7 +9919,7 @@ size_t NemoChonkEngine::moe_prefill_scratch_high_water(const BlockWeights& bw, i
     const int FF = cfg_.moe_expert_hidden_dim_for_layer(bw.spec.moe_ordinal);
     const int K = cfg_.moe_top_k;
     if (other_path || M < kGroupedMinM || E <= 0 || E > 1024 || L <= 0 || FF <= 0 || K <= 0 ||
-        !moe_pool_.is_full_vram_exl3() || !moe_pool_.exl3_prefill_grouped() ||
+        !moe_pool_.is_trunk_gpu_direct() || !moe_pool_.exl3_prefill_grouped() ||
         !moe_pool_.exl3_prefill_wmma() ||
         int64_t(M) * int64_t(K) * 2 < int64_t(E) * 5) {
         return kUnbounded;
@@ -13146,7 +13316,7 @@ void NemoChonkEngine::forward_prefill_superbatch(
         !pf_sb_rocb_or_cublas &&
         !(gdp_cder_mode_ == 1 && (past_len + M_wide) > 262144) &&
         (M_wide == moe_super_batch_) && (S == max_chunk_) &&
-        (cfg_.num_moe_layers == 0 || moe_pool_.is_full_vram_exl3());
+        (cfg_.num_moe_layers == 0 || moe_pool_.is_trunk_gpu_direct());
     const bool want_cross_pf =
         dsa_kv_cross_prefetch_ && dsa_kv_is_host_ && (dsa_host_stage_opt_ == 0) && !pf_sb_graph_call;
     for (int b = 0; b < n_blocks; ) {
@@ -13365,7 +13535,7 @@ void NemoChonkEngine::forward_chunk(
         (M == 1) && use_graphs && !cder_dynamic_active &&
         !want_cpu_avx512_m1 && !want_sid_gpu_m1 &&
         !longctx_pageable_8m_active_ && !dsa_mqa_cpu_avx512_ &&
-        (cfg_.num_moe_layers == 0 || moe_pool_.is_full_vram_exl3()) &&
+        (cfg_.num_moe_layers == 0 || moe_pool_.is_trunk_gpu_direct()) &&
         compute_logits && !all_token_logits &&
         (cancel_check == nullptr) && !do_dbg &&
         (d_dsa_pos_ != nullptr) && (h_dsa_pos_ != nullptr);
@@ -13377,7 +13547,7 @@ void NemoChonkEngine::forward_chunk(
         (M >= 2 && M <= verify_buf_rows_) &&
         use_verify_graphs_ && !audit_dumper_.enabled() && !cder_dynamic_active &&
         !longctx_pageable_8m_active_ && !dsa_mqa_cpu_avx512_ &&
-        (cfg_.num_moe_layers == 0 || moe_pool_.is_full_vram_exl3()) &&
+        (cfg_.num_moe_layers == 0 || moe_pool_.is_trunk_gpu_direct()) &&
         save_spec_hist && compute_logits && all_token_logits &&
         (cancel_check == nullptr) && !do_dbg && !straddles_dsa_topk &&
         (d_dsa_pos_ != nullptr) && (h_dsa_pos_ != nullptr);
@@ -14171,7 +14341,7 @@ void NemoChonkEngine::forward_chunk(
         !save_spec_hist && !all_token_logits && !do_dbg &&
         !prefill_profile_enabled_ && !audit_dumper_.enabled() &&
         !pf_chunk_rocb_or_cublas && !cder_dynamic_active &&
-        (cfg_.num_moe_layers == 0 || moe_pool_.is_full_vram_exl3());
+        (cfg_.num_moe_layers == 0 || moe_pool_.is_trunk_gpu_direct());
     bool moe_pre_dispatched = false;
     for (int b = 0; b < n_blocks; ++b) {
         if (M > 1 && (b & 3) == 0) check_cancelled(cancel_check);
@@ -14786,7 +14956,7 @@ void NemoChonkEngine::eval_prefill(
     }
 
     int off = 0;
-    const bool use_sb = (moe_super_batch_ >= 2 * max_chunk_) && moe_pool_.is_full_vram_exl3();
+    const bool use_sb = (moe_super_batch_ >= 2 * max_chunk_) && moe_pool_.is_trunk_gpu_direct();
     while (off < rem) {
         check_cancelled(cancel_check);
         const int step_cap = use_sb ? moe_super_batch_ : max_chunk_;
@@ -15751,7 +15921,8 @@ int NemoChonkEngine::draft_mtp(
     const bool use_sl = (draft_sl_n_ > 0 && draft_sl_ready_);
     const bool can_mtp_graph =
         use_m1_graphs_ && use_mtp_graphs_ && !audit_dumper_.enabled() && !mtp_nanospec_.valid() &&
-        (!mtp_has_moe_pool || moe_pool_.is_full_vram_exl3()) &&
+        (!mtp_has_moe_pool || moe_pool_.is_strict_full_vram_exl3() ||
+         (moe_pool_.is_full_vram_exl3() && mtp_resident_only_psr_)) &&
         (d_mtp_pos_ != nullptr) && (h_mtp_pos_ != nullptr);
 
     if (can_mtp_graph) {
@@ -16105,6 +16276,18 @@ int NemoChonkEngine::draft_mtp(
                 d_mtp_hidden_, mtp_nanospec_, d_argmax_scratch_, d_tok_out, stream_);
             const float one = 1.0f;
             HF_CUDA_CHECK(cudaMemcpyAsync(d_prob_out, &one, sizeof(float), cudaMemcpyHostToDevice, stream_));
+        } else if (draft_head_16k_active_) {
+#if defined(NEFON_HAS_V7_RDNA3_KERNELS) && (defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__))
+            if (v7_rdna3::launch_draft_head_16k_argmax_prob(
+                    d_dh16_weights_, dh16_format_code_,
+                    d_dh16_row_scale_, d_dh16_local_to_global_,
+                    d_mtp_hidden_, 1, H, dh16_draft_vocab_,
+                    d_tok_out, d_prob_out, stream_) != 0) {
+                throw std::runtime_error("NemoChonkEngine: launch_draft_head_16k_argmax_prob failed");
+            }
+#else
+            throw std::runtime_error("NemoChonkEngine: draft_head_16k dispatch invoked without NEFON_HAS_V7_RDNA3_KERNELS");
+#endif
         } else if (lm_head_654_active_) {
             const bool draft_top6 = (d_mtp_draft_logits_ != nullptr);
             if (draft_top6) {
@@ -16186,8 +16369,9 @@ int NemoChonkEngine::draft_mtp(
     };
     bool mtp_all_predicable =
         !mtp_nanospec_.valid() &&
-        (w_output_.is_exl3 || !w_output_.is_q4) &&
-        (!mtp_.is_moe || !mtp_has_moe_pool || moe_pool_.is_full_vram_exl3()) &&
+        (draft_head_16k_active_ || w_output_.is_exl3 || !w_output_.is_q4) &&
+        (!mtp_.is_moe || !mtp_has_moe_pool || moe_pool_.is_strict_full_vram_exl3() ||
+         (moe_pool_.is_full_vram_exl3() && mtp_resident_only_psr_)) &&
         is_predicable_lin(mtp_.mtp_linear) &&
         is_predicable_lin(mtp_.wq) &&
         is_predicable_lin(mtp_.wk) &&
