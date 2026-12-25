@@ -115,6 +115,8 @@ void MuseGlimmerMtp1::release() {
     d_ffn_gate_ = d_ffn_up_ = d_res_ = d_logits_ = nullptr;
     d_argmax_ = nullptr;
     d_x_bf16_ = d_w_bf16_ = d_y_bf16_ = nullptr;
+    d_x_i8_ = nullptr;
+    d_x_scale_ = d_x_sum_ = nullptr;
     target_ = nullptr;
     initialized_ = false;
 }
@@ -146,17 +148,20 @@ void MuseGlimmerMtp1::init(const std::string& gguf_path, MuseGlimmerEngine& targ
     weight_bytes += tensor_bytes("mtp.ffn_up.weight");
     weight_bytes += tensor_bytes("mtp.ffn_down.weight");
 
+    const int lstride = std::max(V, target_engine.logits_stride());
+    const int n_q8_blk = (H + 31) / 32;
     w_bf16_elems_ = size_t(std::max(H, FF)) * size_t(2 * H);
     size_t act_bytes = 0;
     act_bytes += 256; // d_tok_
     act_bytes += size_t(H) * sizeof(float) * 4 + 1024;    // d_emb_, d_x_, d_x_norm_, d_res_
     act_bytes += size_t(2 * H) * sizeof(float) + 256;    // d_concat_
     act_bytes += size_t(FF) * sizeof(float) * 2 + 512;   // d_ffn_gate_, d_ffn_up_
-    act_bytes += size_t(V) * sizeof(float) + 512;        // d_logits_
+    act_bytes += size_t(lstride) * sizeof(float) + 512;  // d_logits_
     act_bytes += 256;                                    // d_argmax_
     act_bytes += size_t(2 * H) * sizeof(__nv_bfloat16) + 256;
     act_bytes += w_bf16_elems_ * sizeof(__nv_bfloat16) + 256;
-    act_bytes += size_t(std::max(V, std::max(FF, H))) * sizeof(__nv_bfloat16) + 256;
+    act_bytes += size_t(std::max(lstride, std::max(FF, H))) * sizeof(__nv_bfloat16) + 256;
+    act_bytes += size_t(H) + size_t(n_q8_blk) * sizeof(float) * 2 + 1024;
 
     const size_t total_bytes = weight_bytes + act_bytes + (4ULL << 20);
     arena_.init(target_engine.device_id(), total_bytes);
@@ -201,11 +206,14 @@ void MuseGlimmerMtp1::init(const std::string& gguf_path, MuseGlimmerEngine& targ
     d_ffn_gate_ = arena_.alloc_typed<float>(size_t(FF), "mtp1_ffn_gate", 256);
     d_ffn_up_   = arena_.alloc_typed<float>(size_t(FF), "mtp1_ffn_up", 256);
     d_res_      = arena_.alloc_typed<float>(size_t(H), "mtp1_res", 256);
-    d_logits_   = arena_.alloc_typed<float>(size_t(V), "mtp1_logits", 256);
+    d_logits_   = arena_.alloc_typed<float>(size_t(lstride), "mtp1_logits", 256);
     d_argmax_   = arena_.alloc_typed<int32_t>(1, "mtp1_argmax", 256);
     d_x_bf16_   = arena_.alloc_typed<__nv_bfloat16>(size_t(2 * H), "mtp1_x_bf16", 256);
     d_w_bf16_   = arena_.alloc_typed<__nv_bfloat16>(w_bf16_elems_, "mtp1_w_bf16", 256);
-    d_y_bf16_   = arena_.alloc_typed<__nv_bfloat16>(size_t(std::max(V, std::max(FF, H))), "mtp1_y_bf16", 256);
+    d_y_bf16_   = arena_.alloc_typed<__nv_bfloat16>(size_t(std::max(lstride, std::max(FF, H))), "mtp1_y_bf16", 256);
+    d_x_i8_     = arena_.alloc_typed<int8_t>(size_t(H), "mtp1_x_i8", 256);
+    d_x_scale_  = arena_.alloc_typed<float>(size_t(n_q8_blk), "mtp1_x_sc", 256);
+    d_x_sum_    = arena_.alloc_typed<float>(size_t(n_q8_blk), "mtp1_x_su", 256);
 
     arena_.freeze();
     initialized_ = true;
@@ -225,7 +233,12 @@ int64_t MuseGlimmerMtp1::predict_next(int64_t anchor_tok, const float* d_target_
 
     const int32_t tok32 = static_cast<int32_t>(anchor_tok);
     HF_CUDA_CHECK(cudaMemcpyAsync(d_tok_, &tok32, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    ggml_q::launch_ggml_embed_lookup(target_->embed_type(), target_->embed_ptr(), d_tok_, d_emb_, 1, H, stream);
+    if (target_->embed_is_q4k_t16()) {
+        ggml_q::launch_ggml_q4k_t16_embed_lookup(
+            target_->embed_ptr(), d_tok_, d_emb_, 1, V, H, stream, target_->embed_is_q4k_t16_kmaj());
+    } else {
+        ggml_q::launch_ggml_embed_lookup(target_->embed_type(), target_->embed_ptr(), d_tok_, d_emb_, 1, H, stream);
+    }
     launch_mg_mtp1_rmsnorm_concat(d_emb_, d_target_hidden, w_enorm_, w_hnorm_, d_concat_, H, rms_eps_, stream);
 
     ggml_q::launch_ggml_linear(w_fc_.type, w_fc_.ptr, d_concat_, d_res_, 1, H, 2 * H,
@@ -242,15 +255,53 @@ int64_t MuseGlimmerMtp1::predict_next(int64_t anchor_tok, const float* d_target_
                                d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
     mg_mtp1_add_residual_kernel<<<(H + 255) / 256, 256, 0, stream>>>(d_x_, d_res_, d_x_, H);
 
-    launch_mg_rmsnorm(d_x_, w_out_norm_, d_x_norm_, 1, H, rms_eps_, stream);
     const float ls = target_->config().logit_scale;
-    if (ls != 1.0f && ls > 0.0f) {
-        launch_mg_scale_f32(d_x_norm_, ls, size_t(H), stream);
-    }
+    const float ls_mult = (ls > 0.0f) ? ls : 1.0f;
+    const bool allow_q8 = ((H & 255) == 0 && std::getenv("NEFON_NO_Q8IN") == nullptr);
     if (target_->is_exl3()) {
+        launch_mg_rmsnorm(d_x_, w_out_norm_, d_x_norm_, 1, H, rms_eps_, stream);
+        if (ls != 1.0f && ls > 0.0f) {
+            launch_mg_scale_f32(d_x_norm_, ls, size_t(H), stream);
+        }
         target_->output_exl3_logits_f16_to(d_x_norm_, reinterpret_cast<__half*>(d_logits_), 1, stream);
         launch_mg_argmax_rows_f16(reinterpret_cast<const __half*>(d_logits_), 1, V, d_argmax_, stream, target_->logits_stride());
+    } else if (target_->output_is_iq_t32()) {
+        bool ok = false;
+        if (allow_q8 && ggml_q::supports_iq_linear_q8_in(target_->output_type())) {
+            launch_mg_rmsnorm_i8(d_x_, w_out_norm_, d_x_i8_, d_x_scale_, d_x_sum_, 1, H, rms_eps_, stream, ls_mult);
+            ok = ggml_q::launch_ggml_iq_t32_linear_q8_in(
+                target_->output_type(), target_->output_ptr(), d_x_i8_, d_x_scale_, d_logits_, 1, V, H, stream);
+        }
+        if (!ok) {
+            launch_mg_rmsnorm(d_x_, w_out_norm_, d_x_norm_, 1, H, rms_eps_, stream);
+            if (ls != 1.0f && ls > 0.0f) launch_mg_scale_f32(d_x_norm_, ls, size_t(H), stream);
+            ggml_q::launch_f32_to_bf16(d_x_norm_, d_x_bf16_, size_t(H), stream);
+            ggml_q::launch_ggml_iq_t32_linear_bf16_in(
+                target_->output_type(), target_->output_ptr(), d_x_bf16_, d_logits_, 1, V, H,
+                d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+        }
+        launch_mg_argmax_rows_f32(d_logits_, 1, V, d_argmax_, stream, target_->logits_stride());
+    } else if (target_->output_is_q4k_t16()) {
+        bool ok = false;
+        if (allow_q8 && target_->output_type() == 12u) {
+            launch_mg_rmsnorm_i8(d_x_, w_out_norm_, d_x_i8_, d_x_scale_, d_x_sum_, 1, H, rms_eps_, stream, ls_mult);
+            ok = ggml_q::launch_ggml_q4k_t16_linear_q8_in(
+                target_->output_ptr(), d_x_i8_, d_x_scale_, d_x_sum_, d_logits_, 1, V, H, stream, target_->output_is_q4k_t16_kmaj());
+        }
+        if (!ok) {
+            launch_mg_rmsnorm(d_x_, w_out_norm_, d_x_norm_, 1, H, rms_eps_, stream);
+            if (ls != 1.0f && ls > 0.0f) launch_mg_scale_f32(d_x_norm_, ls, size_t(H), stream);
+            ggml_q::launch_f32_to_bf16(d_x_norm_, d_x_bf16_, size_t(H), stream);
+            ggml_q::launch_ggml_q4k_t16_linear_bf16_in(
+                target_->output_ptr(), d_x_bf16_, d_logits_, 1, V, H,
+                d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream, target_->output_is_q4k_t16_kmaj());
+        }
+        launch_mg_argmax_rows_f32(d_logits_, 1, V, d_argmax_, stream, target_->logits_stride());
     } else {
+        launch_mg_rmsnorm(d_x_, w_out_norm_, d_x_norm_, 1, H, rms_eps_, stream);
+        if (ls != 1.0f && ls > 0.0f) {
+            launch_mg_scale_f32(d_x_norm_, ls, size_t(H), stream);
+        }
         ggml_q::launch_ggml_linear(target_->output_type(), target_->output_ptr(), d_x_norm_, d_logits_,
                                    1, V, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
         launch_mg_argmax_rows_f32(d_logits_, 1, V, d_argmax_, stream, target_->logits_stride());

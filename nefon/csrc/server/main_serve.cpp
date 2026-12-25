@@ -444,6 +444,9 @@ int main(int argc, char** argv) {
             if (!df2_path.empty()) {
                 mopt.reserve_vram_mib = std::max<size_t>(mopt.reserve_vram_mib, 3072);
             }
+            if (!opt.mtp1_model_path.empty()) {
+                mopt.reserve_vram_mib += 512;
+            }
             mopt.prefix_ring_bytes  = opt.ecfg.alloc_prefix_ring ? (opt.ecfg.prefix_ring_gib << 30) : 0;
             mopt.prefix_spill_dir   = opt.ecfg.prefix_spill_dir;
             mopt.prefix_spill_bytes = opt.ecfg.prefix_spill_gib << 30;
