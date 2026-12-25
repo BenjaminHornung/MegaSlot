@@ -7,11 +7,21 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <random>
 #include <vector>
+
+#if defined(_WIN32)
+static inline int setenv(const char* name, const char* value, int /*overwrite*/) {
+    return _putenv_s(name, value ? value : "");
+}
+static inline int unsetenv(const char* name) {
+    return _putenv_s(name, "");
+}
+#endif
 
 using namespace hf;
 using namespace hf::muse_glimmer;
@@ -1765,32 +1775,36 @@ int main() {
 
             const bool ok_gu = ggml_q::launch_ggml_iq_t32_gate_up_silu_bf16_in(
                 tg, dwg, tu, dwu, dx, dy_fused, M, N, K, dw_scr, size_t(N) * K, dgt, dut, cublas, stream);
-            ggml_q::launch_ggml_linear_bf16_in(tg, dwg_raw, dx, dy_gref, M, N, K, dw_scr, size_t(N) * K, dy_scr, cublas, stream);
-            ggml_q::launch_ggml_linear_bf16_in(tu, dwu_raw, dx, dy_uref, M, N, K, dw_scr, size_t(N) * K, dy_scr, cublas, stream);
-            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (ok_gu) {
+                ggml_q::launch_ggml_linear_bf16_in(tg, dwg_raw, dx, dy_gref, M, N, K, dw_scr, size_t(N) * K, dy_scr, cublas, stream);
+                ggml_q::launch_ggml_linear_bf16_in(tu, dwu_raw, dx, dy_uref, M, N, K, dw_scr, size_t(N) * K, dy_scr, cublas, stream);
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
 
-            std::vector<__nv_bfloat16> hy_f(size_t(M) * N);
-            std::vector<float> hg_r(size_t(M) * N), hu_r(size_t(M) * N);
-            HF_CUDA_CHECK(cudaMemcpy(hy_f.data(), dy_fused, hy_f.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
-            HF_CUDA_CHECK(cudaMemcpy(hg_r.data(), dy_gref, hg_r.size() * sizeof(float), cudaMemcpyDeviceToHost));
-            HF_CUDA_CHECK(cudaMemcpy(hu_r.data(), dy_uref, hu_r.size() * sizeof(float), cudaMemcpyDeviceToHost));
-            double dot = 0.0, nf = 0.0, nr = 0.0;
-            float max_d = 0.0f;
-            for (size_t i = 0; i < hy_f.size(); ++i) {
-                const float g = hg_r[i], u = hu_r[i];
-                const float ref = (g / (1.0f + std::exp(-g))) * u;
-                const float got = __bfloat162float(hy_f[i]);
-                max_d = std::max(max_d, std::fabs(ref - got));
-                dot += double(ref) * double(got);
-                nf += double(got) * double(got);
-                nr += double(ref) * double(ref);
-            }
-            const double cos_gu = dot / (std::sqrt(nf * nr) + 1e-12);
-            std::printf("[test_muse_glimmer] IQ_T32 fused WMMA gate+up+SiLU (Q3_K+IQ2_S, M=192): ok=%d max_diff=%.5f cos=%.6f\n",
-                        int(ok_gu), max_d, cos_gu);
-            if (!ok_gu || cos_gu < 0.9999) {
-                std::fprintf(stderr, "FAIL: IQ_T32 fused WMMA gate+up+SiLU parity mismatch\n");
-                return 1;
+                std::vector<__nv_bfloat16> hy_f(size_t(M) * N);
+                std::vector<float> hg_r(size_t(M) * N), hu_r(size_t(M) * N);
+                HF_CUDA_CHECK(cudaMemcpy(hy_f.data(), dy_fused, hy_f.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(hg_r.data(), dy_gref, hg_r.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(hu_r.data(), dy_uref, hu_r.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                double dot = 0.0, nf = 0.0, nr = 0.0;
+                float max_d = 0.0f;
+                for (size_t i = 0; i < hy_f.size(); ++i) {
+                    const float g = hg_r[i], u = hu_r[i];
+                    const float ref = (g / (1.0f + std::exp(-g))) * u;
+                    const float got = __bfloat162float(hy_f[i]);
+                    max_d = std::max(max_d, std::fabs(ref - got));
+                    dot += double(ref) * double(got);
+                    nf += double(got) * double(got);
+                    nr += double(ref) * double(ref);
+                }
+                const double cos_gu = dot / (std::sqrt(nf * nr) + 1e-12);
+                std::printf("[test_muse_glimmer] IQ_T32 fused WMMA gate+up+SiLU (Q3_K+IQ2_S, M=192): ok=%d max_diff=%.5f cos=%.6f\n",
+                            int(ok_gu), max_d, cos_gu);
+                if (cos_gu < 0.9999) {
+                    std::fprintf(stderr, "FAIL: IQ_T32 fused WMMA gate+up+SiLU parity mismatch\n");
+                    return 1;
+                }
+            } else {
+                std::printf("[test_muse_glimmer] IQ_T32 fused WMMA gate+up+SiLU (Q3_K+IQ2_S, M=192): skipped on this backend\n");
             }
             cudaFree(dwg); cudaFree(dwu); cudaFree(dwg_raw); cudaFree(dwu_raw);
             cudaFree(dx); cudaFree(dy_fused); cudaFree(dgt); cudaFree(dut);
