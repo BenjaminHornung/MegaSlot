@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "tool_schema_index.hpp"
 #include "http_common.hpp"
 #include "server_helpers.hpp"
 #include "think_budget.hpp"
@@ -846,6 +847,15 @@ struct OpenAiHttpServer::BatchScheduler {
                             owner.last_prompt_tokens_, owner.last_prompt_tenant_salt_, owner.last_prefix_first_diff_,
                             owner.tok_, next_job->prompt_ids, next_job->tenant_salt);
                         if (s == 0 && active.empty()) {
+                            if (owner.engine_.has_photon() && hf::atomic_tool_schema_enabled() &&
+                                next_job->prompt_ids.size() >= 4096) {
+                                owner.engine_.set_next_pinned_exact_ranges(
+                                    hf::build_atomic_tool_pin_ranges_from_tokens(
+                                        next_job->prompt_ids.data(),
+                                        static_cast<int>(next_job->prompt_ids.size()),
+                                        [&](int64_t id) { return owner.tok_.decode_one(id, false); },
+                                        std::max(512, owner.engine_.config().photon_front_exact)));
+                            }
                             restored = owner.engine_.prefill_with_prefix_cache(
                                 next_job->prompt_ids.data(),
                                 static_cast<int>(next_job->prompt_ids.size()),
@@ -1645,6 +1655,13 @@ void OpenAiHttpServer::run() {
                                  static_cast<int>(prompt_ids.size()) + max_tokens + 16, req_tenant_salt);
                 update_prefix_first_diff(last_prompt_tokens_, last_prompt_tenant_salt_, last_prefix_first_diff_,
                                          tok_, prompt_ids, req_tenant_salt);
+                if (engine_.has_photon() && hf::atomic_tool_schema_enabled() && prompt_ids.size() >= 4096) {
+                    engine_.set_next_pinned_exact_ranges(
+                        hf::build_atomic_tool_pin_ranges_from_tokens(
+                            prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                            [&](int64_t id) { return tok_.decode_one(id, false); },
+                            std::max(512, engine_.config().photon_front_exact)));
+                }
                 const int restored = engine_.prefill_with_prefix_cache(
                     prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                     /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
@@ -2144,7 +2161,14 @@ void OpenAiHttpServer::run() {
                                      static_cast<int>(pids.size()) + max_tokens + 16, req_tenant_salt);
                     update_prefix_first_diff(last_prompt_tokens_, last_prompt_tenant_salt_, last_prefix_first_diff_,
                                              tok_, pids, req_tenant_salt);
-                    const int restored = engine_.prefill_with_prefix_cache(
+                    if (engine_.has_photon() && hf::atomic_tool_schema_enabled() && prompt_ids.size() >= 4096) {
+                    engine_.set_next_pinned_exact_ranges(
+                        hf::build_atomic_tool_pin_ranges_from_tokens(
+                            prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                            [&](int64_t id) { return tok_.decode_one(id, false); },
+                            std::max(512, engine_.config().photon_front_exact)));
+                }
+                const int restored = engine_.prefill_with_prefix_cache(
                         pids.data(), static_cast<int>(pids.size()),
                         /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
                         /*use_prefix_cache=*/!has_visuals_stream,
@@ -2586,6 +2610,13 @@ void OpenAiHttpServer::run() {
                                  static_cast<int>(prompt_ids.size()) + max_tokens + 16, req_tenant_salt);
                 update_prefix_first_diff(last_prompt_tokens_, last_prompt_tenant_salt_, last_prefix_first_diff_,
                                          tok_, prompt_ids, req_tenant_salt);
+                if (engine_.has_photon() && hf::atomic_tool_schema_enabled() && prompt_ids.size() >= 4096) {
+                    engine_.set_next_pinned_exact_ranges(
+                        hf::build_atomic_tool_pin_ranges_from_tokens(
+                            prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                            [&](int64_t id) { return tok_.decode_one(id, false); },
+                            std::max(512, engine_.config().photon_front_exact)));
+                }
                 const int restored = engine_.prefill_with_prefix_cache(
                     prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                     /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
@@ -2862,7 +2893,14 @@ void OpenAiHttpServer::run() {
                                      static_cast<int>(pids.size()) + max_tokens + 16, req_tenant_salt);
                     update_prefix_first_diff(last_prompt_tokens_, last_prompt_tenant_salt_, last_prefix_first_diff_,
                                              tok_, pids, req_tenant_salt);
-                    const int restored = engine_.prefill_with_prefix_cache(
+                    if (engine_.has_photon() && hf::atomic_tool_schema_enabled() && prompt_ids.size() >= 4096) {
+                    engine_.set_next_pinned_exact_ranges(
+                        hf::build_atomic_tool_pin_ranges_from_tokens(
+                            prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                            [&](int64_t id) { return tok_.decode_one(id, false); },
+                            std::max(512, engine_.config().photon_front_exact)));
+                }
+                const int restored = engine_.prefill_with_prefix_cache(
                         pids.data(), static_cast<int>(pids.size()),
                         /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
                         /*use_prefix_cache=*/!has_visuals_stream,

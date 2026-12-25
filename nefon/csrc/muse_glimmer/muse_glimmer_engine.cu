@@ -1,4 +1,6 @@
 #include "muse_glimmer_engine.hpp"
+#include "bounded_log_mass_bias.hpp"
+#include "photon_lexical_scorer.hpp"
 #include "ggml_quants.cuh"
 #include "inkling2_config.hpp"
 #include "kernel_contract.cuh"
@@ -367,6 +369,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     slot_pos_.assign(size_t(max_batch_slots_), 0);
     slot_history_.assign(size_t(max_batch_slots_), {});
     slot_photon_l02_pos_.assign(size_t(max_batch_slots_), 0);
+    slot_pinned_exact_ranges_.assign(size_t(max_batch_slots_), {});
 
     size_t weight_bytes = 0;
     if (is_exl3_) {
@@ -686,6 +689,10 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     }
     d_global_page_table_ = arena_.alloc_typed<int32_t>(size_t(max_batch_slots_) * size_t(max_pages_per_slot_), "mg_glob_pt", 256);
     slot_page_tables_.assign(size_t(max_batch_slots_), {});
+    global_bias_cap_ = global_pool_tokens;
+    d_global_kv_logit_bias_ = arena_.alloc_typed<float>(global_bias_cap_, "mg_glob_bias", 256);
+    HF_CUDA_CHECK(cudaMemsetAsync(d_global_kv_logit_bias_, 0, global_bias_cap_ * sizeof(float), stream_));
+    slot_has_photon_bias_.assign(size_t(max_batch_slots_), 0u);
 
     d_tok_ids_      = arena_.alloc_typed<int32_t>(size_t(max_chunk_), "mg_tok", 256);
     d_argmax_       = arena_.alloc_typed<int32_t>(32, "mg_argmax", 256);
@@ -907,8 +914,15 @@ void MuseGlimmerEngine::ensure_slot_pages(int slot_id, int needed_tokens) {
     }
     const size_t old_count = pt.size();
     for (size_t i = 0; i < add_count; ++i) {
-        pt.push_back(free_global_pages_.back());
+        const int32_t pid = free_global_pages_.back();
         free_global_pages_.pop_back();
+        if (pid >= 0 && pid < num_global_pages_ &&
+            d_global_kv_logit_bias_ && size_t(pid + 1) * size_t(MG_KV_PAGE_SIZE) <= global_bias_cap_) {
+            HF_CUDA_CHECK(cudaMemsetAsync(
+                d_global_kv_logit_bias_ + size_t(pid) * size_t(MG_KV_PAGE_SIZE), 0,
+                size_t(MG_KV_PAGE_SIZE) * sizeof(float), stream_));
+        }
+        pt.push_back(pid);
     }
     HF_CUDA_CHECK(cudaMemcpyAsync(
         d_global_page_table_ + size_t(slot_id) * size_t(max_pages_per_slot_) + old_count,
@@ -943,6 +957,10 @@ void MuseGlimmerEngine::reset() {
     std::fill(slot_pos_.begin(), slot_pos_.end(), 0);
     for (auto& h : slot_history_) h.clear();
     std::fill(slot_photon_l02_pos_.begin(), slot_photon_l02_pos_.end(), 0);
+    std::fill(slot_has_photon_bias_.begin(), slot_has_photon_bias_.end(), 0u);
+    if (d_global_kv_logit_bias_ && global_bias_cap_ > 0) {
+        HF_CUDA_CHECK(cudaMemsetAsync(d_global_kv_logit_bias_, 0, global_bias_cap_ * sizeof(float), stream_));
+    }
     for (auto& pt : slot_page_tables_) pt.clear();
     free_global_pages_.resize(size_t(num_global_pages_));
     for (int i = 0; i < num_global_pages_; ++i) {
@@ -957,6 +975,9 @@ void MuseGlimmerEngine::reset_slot(int slot) {
     slot_pos_[size_t(slot)] = 0;
     slot_history_[size_t(slot)].clear();
     slot_photon_l02_pos_[size_t(slot)] = 0;
+    if (slot < static_cast<int>(slot_has_photon_bias_.size())) {
+        slot_has_photon_bias_[size_t(slot)] = 0u;
+    }
     auto& pt = slot_page_tables_[size_t(slot)];
     while (!pt.empty()) {
         free_global_pages_.push_back(pt.back());
@@ -2289,6 +2310,11 @@ void MuseGlimmerEngine::forward_layer_impl(
                     eff_past = (dosa_topk_ << 7) + ((past_len + M) & 127) - M;
                 }
             }
+            const float* slot_bias = (d_global_kv_logit_bias_ &&
+                                      slot_id < static_cast<int>(slot_has_photon_bias_.size()) &&
+                                      slot_has_photon_bias_[size_t(slot_id)] != 0u)
+                                         ? d_global_kv_logit_bias_
+                                         : nullptr;
             if (M > 1 && HQ / HKV == 16 && D == 128) {
                 const bool wo_iq = (!is_exl3_ && !use_iq_bf16_prefill && M >= 2 && (QD & 255) == 0 &&
                                     std::getenv("NEFON_NO_Q8IN") == nullptr &&
@@ -2302,7 +2328,8 @@ void MuseGlimmerEngine::forward_layer_impl(
                                                   verify_tree_active_ ? d_tree_mask_ : nullptr,
                                                   fused_i8 ? d_x_i8_ : nullptr,
                                                   fused_i8 ? d_x_scale_ : nullptr,
-                                                  fused_i8 ? d_x_sum_ : nullptr);
+                                                  fused_i8 ? d_x_sum_ : nullptr,
+                                                  slot_bias);
                     if (do_prof) cudaEventRecord(ev2, stream_);
                     if (!fused_i8) {
                         launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, M, QD, stream_);
@@ -2324,7 +2351,8 @@ void MuseGlimmerEngine::forward_layer_impl(
                                                   d_gate_, d_attn_partial_,
                                                   is_exl3_ ? nullptr : d_x_bf16_,
                                                   is_exl3_ ? d_exl3_x_f16_ : nullptr, eff_d_past,
-                                                  verify_tree_active_ ? d_tree_mask_ : nullptr);
+                                                  verify_tree_active_ ? d_tree_mask_ : nullptr,
+                                                  nullptr, nullptr, nullptr, slot_bias);
                     if (do_prof) cudaEventRecord(ev2, stream_);
                     if (is_exl3_) {
                         launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wo.exl3, d_res_, nullptr, M, stream_);
@@ -2336,7 +2364,8 @@ void MuseGlimmerEngine::forward_layer_impl(
                 launch_mg_gqa_attention_kvarn(d_q_, ktiles, tile_bytes, ktail, vtail, eff_pt, d_attn_out_,
                                               eff_past, M, HQ, HKV, v_bits, stream_,
                                               d_gate_, (M == 1) ? d_attn_partial_ : nullptr,
-                                              nullptr, nullptr, eff_d_past);
+                                              nullptr, nullptr, eff_d_past,
+                                              nullptr, nullptr, nullptr, nullptr, slot_bias);
                 if (do_prof) cudaEventRecord(ev2, stream_);
                 linear_f32(lw.wo, d_attn_out_, d_res_, M);
             }
@@ -2449,6 +2478,11 @@ void MuseGlimmerEngine::forward_layer_impl(
                     linear_f32(lw.wo, d_attn_out_, d_res_, M);
                 }
             } else {
+                const float* slot_bias = (!lw.is_swa && d_global_kv_logit_bias_ &&
+                                          slot_id < static_cast<int>(slot_has_photon_bias_.size()) &&
+                                          slot_has_photon_bias_[size_t(slot_id)] != 0u)
+                                             ? d_global_kv_logit_bias_
+                                             : nullptr;
                 launch_mg_kv_norm_rope_store(d_k_, d_v_, lw.k_norm, k_cache, v_cache, past_len, M, HKV, D,
                                              cfg_.rope_dim, theta, cfg_.rms_norm_eps, apply_rope, rope_neox_,
                                              cache_cap, stream_, d_past_len, page_table,
@@ -2468,7 +2502,8 @@ void MuseGlimmerEngine::forward_layer_impl(
                                                 verify_tree_active_ ? d_tree_depth_ : nullptr,
                                                 fused_i8 ? d_x_i8_ : nullptr,
                                                 fused_i8 ? d_x_scale_ : nullptr,
-                                                fused_i8 ? d_x_sum_ : nullptr);
+                                                fused_i8 ? d_x_sum_ : nullptr,
+                                                lw.is_swa ? nullptr : slot_bias);
                         if (do_prof) cudaEventRecord(ev2, stream_);
                         if (!fused_i8) {
                             launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, M, QD, stream_);
@@ -2491,7 +2526,9 @@ void MuseGlimmerEngine::forward_layer_impl(
                                                 is_exl3_ ? nullptr : d_x_bf16_, page_table,
                                                 is_exl3_ ? d_exl3_x_f16_ : nullptr,
                                                 verify_tree_active_ ? d_tree_mask_ : nullptr,
-                                                verify_tree_active_ ? d_tree_depth_ : nullptr);
+                                                verify_tree_active_ ? d_tree_depth_ : nullptr,
+                                                nullptr, nullptr, nullptr,
+                                                lw.is_swa ? nullptr : slot_bias);
                         if (do_prof) cudaEventRecord(ev2, stream_);
                         if (is_exl3_) {
                             launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wo.exl3, d_res_, nullptr, M, stream_);
@@ -2502,7 +2539,9 @@ void MuseGlimmerEngine::forward_layer_impl(
                 } else {
                     launch_mg_gqa_attention(d_q_, k_cache, v_cache, d_attn_out_, past_len, M, HQ, HKV, D,
                                             lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
-                                            d_gate_, (M == 1) ? d_attn_partial_ : nullptr, d_past_len, nullptr, page_table);
+                                            d_gate_, (M == 1) ? d_attn_partial_ : nullptr, d_past_len, nullptr, page_table,
+                                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                            lw.is_swa ? nullptr : slot_bias);
                     linear_f32(lw.wo, d_attn_out_, d_res_, M);
                 }
             }
@@ -2972,17 +3011,66 @@ int32_t MuseGlimmerEngine::prefill_slot(int slot, const int64_t* h_tokens, int n
                     }
                 }
                 const size_t keep = std::min(static_cast<size_t>(max_groups), scored.size());
-                if (keep > 0) {
-                    std::partial_sort(scored.begin(), scored.begin() + static_cast<ptrdiff_t>(keep), scored.end(),
-                                      [](const auto& a, const auto& b) { return a.first > b.first; });
-                    for (size_t k = 0; k < keep; ++k) {
-                        const int g = scored[k].second;
+                std::vector<int> chosen_groups;
+                if (hf::photon_bm25_mmr_enabled() && n_groups > 0 && num_tokens > 0) {
+                    const int64_t* q_src = h_tokens;
+                    const int q_total = num_tokens;
+                    const int q_take = std::min(256, q_total);
+                    std::vector<hf::LexicalSpan> g_spans;
+                    g_spans.reserve(static_cast<size_t>(n_groups));
+                    std::vector<float> rarity_prior(static_cast<size_t>(n_groups), 0.0f);
+                    for (const auto& sc_g : scored) {
+                        if (sc_g.second >= 0 && sc_g.second < n_groups) {
+                            rarity_prior[static_cast<size_t>(sc_g.second)] = sc_g.first;
+                        }
+                    }
+                    for (int g = 0; g < n_groups; ++g) {
                         const int w0 = g * group_wins;
                         const int w1 = std::min(n_win, w0 + group_wins);
+                        g_spans.push_back({
+                            head + w0 * C,
+                            head + w1 * C,
+                            0.15f * rarity_prior[static_cast<size_t>(g)]
+                        });
+                    }
+                    hf::LexicalScoreConfig lcfg;
+                    lcfg.intent_tail_len = std::min(128, q_take);
+                    lcfg.rare_entity_df_cap = 3;
+                    lcfg.max_starved_lifts = std::max(2, max_groups / 2);
+                    lcfg.min_score = 1e-4f;
+                    chosen_groups = hf::select_spans_bm25_mmr(
+                        h_tokens, num_tokens, g_spans,
+                        q_src + (q_total - q_take), q_take,
+                        max_groups, lcfg);
+                }
+                if (chosen_groups.empty() && keep > 0) {
+                    std::partial_sort(scored.begin(), scored.begin() + static_cast<ptrdiff_t>(keep), scored.end(),
+                                      [](const auto& a, const auto& b) { return a.first > b.first; });
+                    chosen_groups.reserve(keep);
+                    for (size_t k = 0; k < keep; ++k) {
+                        chosen_groups.push_back(scored[k].second);
+                    }
+                }
+                for (int g : chosen_groups) {
+                    // Include a +/- 1-window halo around each salient macro-block so identifiers
+                    // or sentences straddling a 128-token boundary are never sliced in half.
+                    const int w0 = std::max(0, g * group_wins - 1);
+                    const int w1 = std::min(n_win, (g + 1) * group_wins + 1);
+                    for (int w = w0; w < w1; ++w) {
+                        is_salient[static_cast<size_t>(w)] = 1;
+                    }
+                }
+                if (slot >= 0 && slot < static_cast<int>(slot_pinned_exact_ranges_.size()) &&
+                    !slot_pinned_exact_ranges_[static_cast<size_t>(slot)].empty()) {
+                    for (const auto& iv : slot_pinned_exact_ranges_[static_cast<size_t>(slot)]) {
+                        if (iv.second <= head || iv.first >= head + mid_aligned) continue;
+                        const int w0 = std::max(0, (iv.first - head) / C);
+                        const int w1 = std::min(n_win, (iv.second - head + C - 1) / C);
                         for (int w = w0; w < w1; ++w) {
                             is_salient[static_cast<size_t>(w)] = 1;
                         }
                     }
+                    slot_pinned_exact_ranges_[static_cast<size_t>(slot)].clear();
                 }
             }
                 if (slot == 0 && last_prefill_compressed_from_ < 0) {
@@ -3356,12 +3444,19 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
             launch_mg_kv_norm_rope_store(d_k_, d_v_, lw.k_norm, k_cache, v_cache, past_len, cur_m, HKV, D,
                                          cfg_.rope_dim, theta, cfg_.rms_norm_eps, lw.is_swa, rope_neox_,
                                          cache_cap, stream_, nullptr, page_table);
+            const float* photon_bias = (!lw.is_swa && d_global_kv_logit_bias_ &&
+                                        slot_id < static_cast<int>(slot_has_photon_bias_.size()) &&
+                                        slot_has_photon_bias_[size_t(slot_id)] != 0u)
+                                           ? d_global_kv_logit_bias_
+                                           : nullptr;
             if (cur_m > 1 && HQ / HKV == 16 && D == 128) {
                 launch_mg_gqa_attention(d_q_, k_cache, v_cache, d_attn_out_, past_len, cur_m, HQ, HKV, D,
                                         lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
                                         d_gate_, nullptr, nullptr,
                                         is_exl3_ ? nullptr : d_x_bf16_, page_table,
-                                        is_exl3_ ? d_exl3_x_f16_ : nullptr);
+                                        is_exl3_ ? d_exl3_x_f16_ : nullptr,
+                                        nullptr, nullptr, nullptr, nullptr, nullptr,
+                                        photon_bias);
                 if (is_exl3_) {
                     launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, lw.wo.exl3, d_res_, nullptr, cur_m, stream_);
                 } else {
@@ -3370,7 +3465,9 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
             } else {
                 launch_mg_gqa_attention(d_q_, k_cache, v_cache, d_attn_out_, past_len, cur_m, HQ, HKV, D,
                                         lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
-                                        d_gate_, nullptr, nullptr, nullptr, page_table);
+                                        d_gate_, nullptr, nullptr, nullptr, page_table,
+                                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                        photon_bias);
                 linear_f32(lw.wo, d_attn_out_, d_res_, cur_m);
             }
         }
@@ -3434,6 +3531,16 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
     }
     HF_CUDA_CHECK(cudaMemcpyAsync(d_x_, d_logits_, size_t(M_out) * size_t(H) * sizeof(float),
                                   cudaMemcpyDeviceToDevice, stream_));
+
+    // Mark compressed PHOTON global KV slots with bounded log-mass bias: min(alpha * ln(C), max_bias)
+    const float log_mass = hf::muse_glimmer_log_mass_bias(static_cast<float>(C));
+    if (d_global_kv_logit_bias_ && log_mass > 0.0f) {
+        ensure_slot_pages(slot_id, slot_pos_[size_t(slot_id)] + M_out);
+        const int32_t* pt = d_global_page_table_ + size_t(slot_id) * size_t(max_pages_per_slot_);
+        launch_mg_fill_paged_f32(d_global_kv_logit_bias_, pt, slot_pos_[size_t(slot_id)], M_out, log_mass,
+                                 static_cast<int>(global_bias_cap_), stream_);
+        slot_has_photon_bias_[size_t(slot_id)] = 1u;
+    }
 
     for (int l = 1; l < cfg_.num_layers; ++l) {
         run_layer(l, M_out, slot_pos_[size_t(slot_id)]);

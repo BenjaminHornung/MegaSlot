@@ -1,4 +1,5 @@
 #include "kernel_contract.cuh"
+#include "bounded_log_mass_bias.hpp"
 #include "photon_adapter.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
@@ -6935,11 +6936,12 @@ void launch_qsa_forward(
         const char* dsa = std::getenv("HF_PHOTON_DSA");
         return (dsa && std::atoi(dsa) != 0) ? 1 : 0;
     }();
-    const float eff_comp_bias = (photon_comp_bias > 0.0f && !coarse_8x && kv.d_exact_blk_mask != nullptr && kv.d_lazy_max_blk != nullptr)
+    const float base_comp_bias = (photon_comp_bias > 0.0f && !coarse_8x && kv.d_exact_blk_mask != nullptr && kv.d_lazy_max_blk != nullptr)
         ? (photon_comp_bias_l3
             ? (qsa_ord >= 3 ? photon_comp_bias : (qsa_ord == 2 ? photon_comp_bias * 0.55f : photon_comp_bias * 0.25f))
             : photon_comp_bias)
         : 0.0f;
+    const float eff_comp_bias = hf::qsa_adjust_comp_bias(base_comp_bias, 8.0f);
     if (kv.kvarn_mode != kvarn::KVarNMode::OFF) {
         const size_t l_tile_stride = static_cast<size_t>(kv.kvarn_num_tiles) * 2ULL * kv.kvarn_tile_bytes;
         const size_t l_sink_stride = 128ULL * 2ULL * 256ULL;

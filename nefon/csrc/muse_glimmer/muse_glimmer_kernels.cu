@@ -659,7 +659,8 @@ void mg_gqa_attention_d128_kernel(
     const int32_t* __restrict__ d_batch_slots = nullptr,
     size_t slot_kv_stride = 0,
     const int32_t* __restrict__ d_page_table = nullptr,
-    int page_table_stride = 0)
+    int page_table_stride = 0,
+    const float* __restrict__ d_kv_logit_bias = nullptr)
 {
     const int warp_global = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -700,7 +701,8 @@ void mg_gqa_attention_d128_kernel(
         const float4 k4 = unpack_h4(reinterpret_cast<const uint2*>(k_cache + kv_off)[lane]);
         float dot = q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w;
         dot = warp_reduce_sum32(dot);
-        const float score = __shfl_sync(0xFFFFFFFFu, dot, 0);
+        float score = __shfl_sync(0xFFFFFFFFu, dot, 0);
+        if (d_kv_logit_bias != nullptr) score += d_kv_logit_bias[slot];
 
         const float new_max = fmaxf(m_max, score);
         const float alpha = __expf(m_max - new_max);
@@ -846,7 +848,8 @@ void mg_gqa_attention_d128_splitk_kernel(
     int sliding_window, int cache_capacity,
     const int32_t* __restrict__ d_page_table = nullptr,
     const uint32_t* __restrict__ d_tree_mask = nullptr,
-    const int32_t* __restrict__ d_tree_depth = nullptr)
+    const int32_t* __restrict__ d_tree_depth = nullptr,
+    const float* __restrict__ d_kv_logit_bias = nullptr)
 {
     const int warp_global = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -890,7 +893,8 @@ void mg_gqa_attention_d128_splitk_kernel(
         const float4 k4 = unpack_h4(reinterpret_cast<const uint2*>(k_cache + kv_off)[lane]);
         float dot = q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w;
         dot = warp_reduce_sum32(dot);
-        const float score = __shfl_sync(0xFFFFFFFFu, dot, 0);
+        float score = __shfl_sync(0xFFFFFFFFu, dot, 0);
+        if (d_kv_logit_bias != nullptr) score += d_kv_logit_bias[slot];
 
         const float new_max = fmaxf(m_max, score);
         const float alpha = __expf(m_max - new_max);
@@ -1737,7 +1741,8 @@ void mg_gqa_attention_d128_splitk_i8_kernel(
     int sliding_window, int cache_capacity,
     const int32_t* __restrict__ d_page_table = nullptr,
     const uint32_t* __restrict__ d_tree_mask = nullptr,
-    const int32_t* __restrict__ d_tree_depth = nullptr)
+    const int32_t* __restrict__ d_tree_depth = nullptr,
+    const float* __restrict__ d_kv_logit_bias = nullptr)
 {
     const int warp_global = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -1814,7 +1819,8 @@ void mg_gqa_attention_d128_i8_kernel(
     size_t slot_kv_stride = 0,
     size_t slot_scale_stride = 0,
     const int32_t* __restrict__ d_page_table = nullptr,
-    int page_table_stride = 0)
+    int page_table_stride = 0,
+    const float* __restrict__ d_kv_logit_bias = nullptr)
 {
     const int warp_global = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -1912,7 +1918,8 @@ void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
     const int32_t* __restrict__ d_page_table = nullptr,
     __half* __restrict__ out_f16 = nullptr,
     const uint32_t* __restrict__ d_tree_mask = nullptr,
-    const int32_t* __restrict__ d_tree_depth = nullptr)
+    const int32_t* __restrict__ d_tree_depth = nullptr,
+    const float* __restrict__ d_kv_logit_bias = nullptr)
 {
     const int m_base = int(blockIdx.x) * 4;
     const int kvh    = int(blockIdx.y);
@@ -2013,6 +2020,9 @@ void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
 
         for (int t = 0; t < tile_len; ++t) {
             const int k_pos = kp_base + t;
+            const float kb = (d_kv_logit_bias != nullptr)
+                ? d_kv_logit_bias[mg_kv_slot_index(k_pos, cache_capacity, d_page_table)]
+                : 0.0f;
             const float4 k4 = IS_INT8 ? unpack_i8x4(static_cast<int32_t>(s_k[t][lane].x)) : unpack_h4(s_k[t][lane]);
             const float4 v4 = IS_INT8 ? unpack_i8x4(static_cast<int32_t>(s_v[t][lane].x)) : unpack_h4(s_v[t][lane]);
             const float ks = IS_INT8 ? s_ks[t] : 1.0f;
@@ -2026,7 +2036,7 @@ void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
                         float dot = q4[mi][qi].x * k4.x + q4[mi][qi].y * k4.y +
                                     q4[mi][qi].z * k4.z + q4[mi][qi].w * k4.w;
                         dot = warp_reduce_sum32(dot);
-                        const float score = __shfl_sync(0xFFFFFFFFu, dot, 0) * ks;
+                        const float score = __shfl_sync(0xFFFFFFFFu, dot, 0) * ks + kb;
                         const float new_max = fmaxf(m_max[mi][qi], score);
                         const float alpha = __expf(m_max[mi][qi] - new_max);
                         const float p = __expf(score - new_max);
@@ -2149,7 +2159,8 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
     const float* __restrict__ gate = nullptr,
     float* __restrict__ out = nullptr,
     __nv_bfloat16* __restrict__ out_bf16 = nullptr,
-    __half* __restrict__ out_f16 = nullptr)
+    __half* __restrict__ out_f16 = nullptr,
+    const float* __restrict__ d_kv_logit_bias = nullptr)
 {
     typedef short    wmma_bf16x16_t __attribute__((ext_vector_type(16)));
     typedef float    wmma_f32x8_t   __attribute__((ext_vector_type(8)));
@@ -2300,10 +2311,13 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
             const int k_pos = kp_base + l16;
             const bool k_ok = (l16 < tile_len) && (k_pos >= k_start_m) &&
                               mg_tree_k_ok(k_pos, past_len, q_pos, tree_mask_m, d_tree_mask != nullptr);
+            const float kb = (d_kv_logit_bias != nullptr && k_ok)
+                ? d_kv_logit_bias[mg_kv_slot_index(k_pos, cache_capacity, d_page_table)]
+                : 0.0f;
             float alpha_arr[8];
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float s = k_ok ? s_acc[i] : -1e30f;
+                const float s = k_ok ? (s_acc[i] + kb) : -1e30f;
                 float tmax = s;
                 tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1));
                 tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2));
@@ -2387,7 +2401,8 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
     const float* __restrict__ gate = nullptr,
     float* __restrict__ out = nullptr,
     __nv_bfloat16* __restrict__ out_bf16 = nullptr,
-    __half* __restrict__ out_f16 = nullptr)
+    __half* __restrict__ out_f16 = nullptr,
+    const float* __restrict__ d_kv_logit_bias = nullptr)
 {
     typedef short    wmma_bf16x16_t __attribute__((ext_vector_type(16)));
     typedef float    wmma_f32x8_t   __attribute__((ext_vector_type(8)));
@@ -2544,10 +2559,13 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
             }
             const int k_pos = kp_base + l16;
             const bool k_ok = (l16 < tile_len) && mg_tree_k_ok(k_pos, past_len, q_pos, tree_mask_m, d_tree_mask != nullptr);
+            const float kb = (d_kv_logit_bias != nullptr && k_ok)
+                ? d_kv_logit_bias[(pid << 7) + g_base + l16]
+                : 0.0f;
             float alpha_arr[8];
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float s = k_ok ? s_acc[i] : -1e30f;
+                const float s = k_ok ? (s_acc[i] + kb) : -1e30f;
                 float tmax = s;
                 tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1));
                 tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2));
@@ -2876,6 +2894,31 @@ void launch_mg_gqa_attention_i8(
     finish_i8_fallback();
 }
 
+__global__ void mg_fill_paged_f32_kernel(
+    float* __restrict__ d_buf,
+    const int32_t* __restrict__ d_page_table,
+    int start_pos, int count, float value, int capacity)
+{
+    const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (i >= count) return;
+    const int kp = start_pos + i;
+    const int slot = mg_kv_slot_index(kp, capacity, d_page_table);
+    if (slot >= 0 && slot < capacity) {
+        d_buf[slot] = value;
+    }
+}
+
+void launch_mg_fill_paged_f32(
+    float* d_buf, const int32_t* d_page_table,
+    int start_pos, int count, float value, int capacity,
+    cudaStream_t stream)
+{
+    if (!d_buf || count <= 0 || capacity <= 0) return;
+    const int blocks = (count + 255) / 256;
+    mg_fill_paged_f32_kernel<<<blocks, 256, 0, stream>>>(
+        d_buf, d_page_table, start_pos, count, value, capacity);
+}
+
 void launch_mg_gqa_attention(
     const float* q, const __half* k_cache, const __half* v_cache, float* out,
     int past_len, int M, int n_q_heads, int n_kv_heads, int head_dim,
@@ -2883,7 +2926,8 @@ void launch_mg_gqa_attention(
     const float* gate, float* d_partial, const int32_t* d_past_len, __nv_bfloat16* out_bf16,
     const int32_t* d_page_table, __half* out_f16,
     const uint32_t* d_tree_mask, const int32_t* d_tree_depth,
-    int8_t* out_i8, float* out_scale, float* out_sum)
+    int8_t* out_i8, float* out_scale, float* out_sum,
+    const float* d_kv_logit_bias)
 {
     if (M <= 0) return;
     auto finish_i8_fallback = [&]() {
@@ -2896,7 +2940,8 @@ void launch_mg_gqa_attention(
             const int warps = n_q_heads * MG_SPLIT_K;
             mg_gqa_attention_d128_splitk_kernel<<<(warps + 3) / 4, 128, 0, stream>>>(
                 q, k_cache, v_cache, d_partial, past_len, d_past_len,
-                n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table);
+                n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
+                nullptr, nullptr, d_kv_logit_bias);
             mg_gqa_attention_d128_combine_kernel<<<(n_q_heads + 3) / 4, 128, 0, stream>>>(
                 d_partial, gate, out, n_q_heads);
             finish_i8_fallback();
@@ -2910,7 +2955,7 @@ void launch_mg_gqa_attention(
                     mg_gqa_attention_d128_gqa16_wmma_m8_kernel<false, true><<<grid, 256, 0, stream>>>(
                         q, k_cache, v_cache, nullptr, nullptr, nullptr, 1, past_len, nullptr,
                         M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
-                        nullptr, nullptr, gate, out, out_bf16, out_f16);
+                        nullptr, nullptr, gate, out, out_bf16, out_f16, d_kv_logit_bias);
                     finish_i8_fallback();
                     return;
                 }
@@ -2918,7 +2963,8 @@ void launch_mg_gqa_attention(
                 dim3 grid((M + 7) / 8, n_kv_heads, split_k);
                 mg_gqa_attention_d128_gqa16_wmma_m8_kernel<false, false><<<grid, 256, 0, stream>>>(
                     q, k_cache, v_cache, nullptr, nullptr, d_partial, split_k, past_len, nullptr,
-                    M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table);
+                    M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias);
                 mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
                     d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum);
                 return;
@@ -2939,7 +2985,8 @@ void launch_mg_gqa_attention(
                         out_f16 ? (out_f16 + q_off) : nullptr, nullptr, nullptr,
                         out_i8 ? (out_i8 + q_off) : nullptr,
                         out_scale ? (out_scale + (q_off >> 5)) : nullptr,
-                        out_sum ? (out_sum + (q_off >> 5)) : nullptr);
+                        out_sum ? (out_sum + (q_off >> 5)) : nullptr,
+                        d_kv_logit_bias);
                 }
                 return;
             }
@@ -2963,7 +3010,7 @@ void launch_mg_gqa_attention(
                         mg_gqa_attention_d128_gqa16_wmma_m8_kernel<false><<<grid, 256, 0, stream>>>(
                             q, k_cache, v_cache, nullptr, nullptr, d_partial, split_k, past_len, d_past_len,
                             M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
-                            d_tree_mask, d_tree_depth);
+                            d_tree_mask, d_tree_depth, nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias);
                         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
                             d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum);
                         return;
@@ -2974,7 +3021,7 @@ void launch_mg_gqa_attention(
                     mg_gqa_attention_d128_gqa16_br4_prefill_kernel<false, true><<<grid, 256, 0, stream>>>(
                         q, k_cache, v_cache, nullptr, nullptr, gate, out, out_bf16, d_partial, split_k, past_len, d_past_len,
                         M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table, out_f16,
-                        d_tree_mask, d_tree_depth);
+                        d_tree_mask, d_tree_depth, d_kv_logit_bias);
                     mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
                         d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum);
                     return;
@@ -2982,22 +3029,25 @@ void launch_mg_gqa_attention(
                 dim3 grid((M + 3) / 4, n_kv_heads);
                 mg_gqa_attention_d128_gqa16_br4_prefill_kernel<false, false><<<grid, 256, 0, stream>>>(
                     q, k_cache, v_cache, nullptr, nullptr, gate, out, out_bf16, nullptr, 1, past_len, d_past_len,
+                    M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table, out_f16,
+                    nullptr, nullptr, d_kv_logit_bias);
+                finish_i8_fallback();
+                return;
+            }
+            if (d_kv_logit_bias == nullptr) {
+                dim3 grid(M, n_kv_heads);
+                mg_gqa_attention_d128_gqa16_prefill_kernel<<<grid, 128, 0, stream>>>(
+                    q, k_cache, v_cache, gate, out, out_bf16, past_len, d_past_len,
                     M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table, out_f16);
                 finish_i8_fallback();
                 return;
             }
-            dim3 grid(M, n_kv_heads);
-            mg_gqa_attention_d128_gqa16_prefill_kernel<<<grid, 128, 0, stream>>>(
-                q, k_cache, v_cache, gate, out, out_bf16, past_len, d_past_len,
-                M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table, out_f16);
-            finish_i8_fallback();
-            return;
         }
         const int warps = M * n_q_heads;
         mg_gqa_attention_d128_kernel<<<(warps + 3) / 4, 128, 0, stream>>>(
             q, k_cache, v_cache, gate, out, past_len, d_past_len,
             M, n_q_heads, n_kv_heads, sliding_window, cache_capacity,
-            nullptr, nullptr, 0, d_page_table, 0);
+            nullptr, nullptr, 0, d_page_table, 0, d_kv_logit_bias);
         finish_i8_fallback();
         return;
     }
@@ -3465,7 +3515,8 @@ void mg_gqa_attention_d128_kvarn_kernel(
     int M,
     int n_q_heads,
     int n_kv_heads,
-    const uint32_t* __restrict__ d_tree_mask = nullptr)
+    const uint32_t* __restrict__ d_tree_mask = nullptr,
+    const float* __restrict__ d_kv_logit_bias = nullptr)
 {
     constexpr int D = 128;
     constexpr int G = kvarn::KVARN_GROUP;
@@ -3537,7 +3588,8 @@ void mg_gqa_attention_d128_kvarn_kernel(
             float kd = kvarn::kvarn_dot_k4_lane<D>(k_packed + static_cast<size_t>(g) * L.k_row_bytes, q_scaled, lane);
             kd = warp_reduce_sum32(kd);
             if (lane == 0) {
-                const float sc = __half2float(k_s_row[g]) * (kd + q_zp_dot);
+                float sc = __half2float(k_s_row[g]) * (kd + q_zp_dot);
+                if (d_kv_logit_bias != nullptr) sc += d_kv_logit_bias[(pid << 7) + g];
                 s_scores[s_slot][g] = sc;
                 tile_max = fmaxf(tile_max, sc);
             }
@@ -3666,7 +3718,8 @@ void mg_gqa_attention_d128_gqa16_kvarn_kernel(
     int M,
     int n_q_heads,
     int n_kv_heads,
-    const uint32_t* __restrict__ d_tree_mask = nullptr)
+    const uint32_t* __restrict__ d_tree_mask = nullptr,
+    const float* __restrict__ d_kv_logit_bias = nullptr)
 {
     constexpr int D = 128;
     constexpr int G = kvarn::KVARN_GROUP;
@@ -3784,6 +3837,7 @@ void mg_gqa_attention_d128_gqa16_kvarn_kernel(
                             }
                             kd = warp_reduce_sum32(kd);
                             kd = __shfl_sync(0xFFFFFFFFu, kd, 0);
+                            if (d_kv_logit_bias != nullptr) kd += d_kv_logit_bias[(pid << 7) + g0 + j];
                             sub_max = fmaxf(sub_max, kd);
                         } else {
                             kd = -1e30f;
@@ -4365,7 +4419,8 @@ void launch_mg_gqa_attention_kvarn(
     cudaStream_t stream, const float* gate, float* d_partial,
     __nv_bfloat16* out_bf16, __half* out_f16, const int32_t* d_past_len,
     const uint32_t* d_tree_mask,
-    int8_t* out_i8, float* out_scale, float* out_sum)
+    int8_t* out_i8, float* out_scale, float* out_sum,
+    const float* d_kv_logit_bias)
 {
     if (M <= 0) return;
     auto finish_i8_fallback = [&]() {
@@ -4387,12 +4442,12 @@ void launch_mg_gqa_attention_kvarn(
                 mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<2, true><<<grid, 256, 0, stream>>>(
                     q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
                     nullptr, 1, past_len, nullptr, M, n_q_heads, n_kv_heads, nullptr,
-                    gate, out, out_bf16, out_f16);
+                    gate, out, out_bf16, out_f16, d_kv_logit_bias);
             } else {
                 mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<4, true><<<grid, 256, 0, stream>>>(
                     q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
                     nullptr, 1, past_len, nullptr, M, n_q_heads, n_kv_heads, nullptr,
-                    gate, out, out_bf16, out_f16);
+                    gate, out, out_bf16, out_f16, d_kv_logit_bias);
             }
             finish_i8_fallback();
             return;
@@ -4402,11 +4457,13 @@ void launch_mg_gqa_attention_kvarn(
         if (v_bits == 2) {
             mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<2, false><<<grid, 256, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
-                d_partial, split_k, past_len, nullptr, M, n_q_heads, n_kv_heads, nullptr);
+                d_partial, split_k, past_len, nullptr, M, n_q_heads, n_kv_heads, nullptr,
+                nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias);
         } else {
             mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<4, false><<<grid, 256, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
-                d_partial, split_k, past_len, nullptr, M, n_q_heads, n_kv_heads, nullptr);
+                d_partial, split_k, past_len, nullptr, M, n_q_heads, n_kv_heads, nullptr,
+                nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias);
         }
         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
             d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum);
@@ -4428,7 +4485,8 @@ void launch_mg_gqa_attention_kvarn(
                 out_f16 ? (out_f16 + q_off) : nullptr, nullptr, nullptr,
                 out_i8 ? (out_i8 + q_off) : nullptr,
                 out_scale ? (out_scale + (q_off >> 5)) : nullptr,
-                out_sum ? (out_sum + (q_off >> 5)) : nullptr);
+                out_sum ? (out_sum + (q_off >> 5)) : nullptr,
+                d_kv_logit_bias);
         }
         return;
     }
@@ -4461,11 +4519,13 @@ void launch_mg_gqa_attention_kvarn(
             if (v_bits == 2) {
                 mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<2><<<grid, 256, 0, stream>>>(
                     q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
-                    d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask);
+                    d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask,
+                    nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias);
             } else {
                 mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<4><<<grid, 256, 0, stream>>>(
                     q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
-                    d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask);
+                    d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask,
+                    nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias);
             }
             mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
                 d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum);
@@ -4476,11 +4536,11 @@ void launch_mg_gqa_attention_kvarn(
         if (v_bits == 2) {
             mg_gqa_attention_d128_gqa16_kvarn_kernel<2, true><<<grid, 256, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask);
+                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask, d_kv_logit_bias);
         } else {
             mg_gqa_attention_d128_gqa16_kvarn_kernel<4, true><<<grid, 256, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask);
+                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask, d_kv_logit_bias);
         }
         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
             d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum);
@@ -4492,11 +4552,11 @@ void launch_mg_gqa_attention_kvarn(
         if (v_bits == 2) {
             mg_gqa_attention_d128_kvarn_kernel<2, true><<<grid, 32, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads);
+                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, nullptr, d_kv_logit_bias);
         } else {
             mg_gqa_attention_d128_kvarn_kernel<4, true><<<grid, 32, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads);
+                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, nullptr, d_kv_logit_bias);
         }
         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
             d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum);
@@ -4507,11 +4567,11 @@ void launch_mg_gqa_attention_kvarn(
     if (v_bits == 2) {
         mg_gqa_attention_d128_kvarn_kernel<2, false><<<(warps + 3) / 4, 128, 0, stream>>>(
             q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-            out, out_bf16, out_f16, nullptr, 1, past_len, d_past_len, M, n_q_heads, n_kv_heads);
+            out, out_bf16, out_f16, nullptr, 1, past_len, d_past_len, M, n_q_heads, n_kv_heads, nullptr, d_kv_logit_bias);
     } else {
         mg_gqa_attention_d128_kvarn_kernel<4, false><<<(warps + 3) / 4, 128, 0, stream>>>(
             q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-            out, out_bf16, out_f16, nullptr, 1, past_len, d_past_len, M, n_q_heads, n_kv_heads);
+            out, out_bf16, out_f16, nullptr, 1, past_len, d_past_len, M, n_q_heads, n_kv_heads, nullptr, d_kv_logit_bias);
     }
     finish_i8_fallback();
 }

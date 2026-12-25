@@ -318,6 +318,21 @@ if(BUILD_TESTING)
     target_include_directories(test_photon_dsa_v3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME photon_dsa_v3 COMMAND test_photon_dsa_v3)
 
+    # CPU-only: Shared Okapi BM25 + identifier sub-token + starved-entity + MMR selector tests.
+    add_executable(test_photon_bm25_mmr tests/test_photon_bm25_mmr.cpp)
+    target_include_directories(test_photon_bm25_mmr PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME photon_bm25_mmr COMMAND test_photon_bm25_mmr)
+
+    # CPU-only: Atomic tool-schema parser, [Tool Directory], and BM25+MMR schema selection tests.
+    add_executable(test_tool_schema_index tests/test_tool_schema_index.cpp)
+    target_include_directories(test_tool_schema_index PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME tool_schema_index COMMAND test_tool_schema_index)
+
+    # CPU-only: Bounded log-mass attention logit bias helper tests.
+    add_executable(test_bounded_log_mass_bias tests/test_bounded_log_mass_bias.cpp)
+    target_include_directories(test_bounded_log_mass_bias PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME bounded_log_mass_bias COMMAND test_bounded_log_mass_bias)
+
     # CPU-only sweep over the PHOTON prefix layout guards (front anchor, split, leaf).
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)
     target_include_directories(test_photon_prefix_layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
