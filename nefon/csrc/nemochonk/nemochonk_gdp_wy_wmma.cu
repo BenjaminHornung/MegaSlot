@@ -61,8 +61,19 @@ constexpr int kDK     = kDk;            // 128
 constexpr int kDV     = kDv;            // 64
 constexpr int kRV     = kR;             // 3
 constexpr int kDVRows = kDvRowsPerCta;  // 16
+constexpr float kLog2E = 1.44269504088896340736f;  // log2(e): prescale local g/g_cum for exp2f
 
 __device__ __forceinline__ int imin(int a, int b) { return a < b ? a : b; }
+
+// Native single-cycle 2^x (v_exp_f32): same fast builtin __expf uses internally,
+// without exp2f's subnormal/range guards and without the per-call log2(e) multiply.
+__device__ __forceinline__ float gdp_exp2f(float x) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
+    return __builtin_amdgcn_exp2f(x);
+#else
+    return exp2f(x);
+#endif
+}
 
 // ----------------------------------------------------------------------------
 // Portable device math helpers (exact mirror of nemochonk_kernels.cu)
@@ -129,63 +140,93 @@ __device__ __forceinline__ wmma_fv8_t wmma_f16_split2(
     return c;
 }
 
-// W30-LaneD: ROCm/hrx-system#3582 4-bank-colored WMMA for the from-prep kernels.
-// C/D is bank 0/1 (v[0:7]); A slots 0..7 are bank 2 (v[10:17]..v[66:73]);
-// B slots 0..1 are bank 3 (v[75:82], v[83:90]).  {C%4,(C+1)%4,A%4,B%4} =
-// {0,1,2,3} on every v_wmma, bit-exact (same instruction, same operand order).
-#define GDP_BF_WMMA_CASE(AI, BI, AR, BR) \
+// W31-6: ROCm/hrx-system#3582 4-bank-colored WMMA with 4 independent C/D slots.
+// W30 validated palette preserved: C/D starts are 8-aligned (mod 8 == 0),
+// B starts are mod 8 == 3, A starts are mod 8 == 2.  Packing order is chosen so
+// the Stage1 palette (C0, B0/B1, A0/A1) stays low (<= v73) while the full
+// Stage23 palette (4 C + 2 B + 8 A slots) fits in v0..v121:
+//   C/D slots 0..3: v[0:7], v[8:15], v[16:23], v[24:31]   (mod 8 == 0)
+//   B slots 0..1  : v[35:42], v[43:50]                    (mod 8 == 3)
+//   A slots 0..7  : v[58:65], v[66:73], v[74:81], v[82:89],
+//                   v[90:97], v[98:105], v[106:113], v[114:121] (mod 8 == 2)
+// Bit-exact: same instruction and same A-before-B operand order as wmma_f16.
+#define GDP_BF_AB_CASE(CR, AI, BI, AR, BR) \
     if constexpr (A_SLOT == (AI) && B_SLOT == (BI)) { \
         asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" \
-            : "+{v[0:7]}"(c) : "{" AR "}"(a), "{" BR "}"(b)); \
+            : "+{" CR "}"(c) : "{" AR "}"(a), "{" BR "}"(b)); \
         return c; \
     }
 
-template <int A_SLOT, int B_SLOT>
-__device__ __forceinline__ wmma_fv8_t wmma_f16_bf_ab(
-    wmma_hv_t a, wmma_hv_t b, wmma_fv8_t c)
-{
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(NEFON_DISABLE_WMMA_BANK_COLOR) && ( \
     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__))
-    GDP_BF_WMMA_CASE(0, 0, "v[10:17]", "v[75:82]")
-    else GDP_BF_WMMA_CASE(0, 1, "v[10:17]", "v[83:90]")
-    else GDP_BF_WMMA_CASE(1, 0, "v[18:25]", "v[75:82]")
-    else GDP_BF_WMMA_CASE(1, 1, "v[18:25]", "v[83:90]")
-    else GDP_BF_WMMA_CASE(2, 0, "v[26:33]", "v[75:82]")
-    else GDP_BF_WMMA_CASE(2, 1, "v[26:33]", "v[83:90]")
-    else GDP_BF_WMMA_CASE(3, 0, "v[34:41]", "v[75:82]")
-    else GDP_BF_WMMA_CASE(3, 1, "v[34:41]", "v[83:90]")
-    else GDP_BF_WMMA_CASE(4, 0, "v[42:49]", "v[75:82]")
-    else GDP_BF_WMMA_CASE(4, 1, "v[42:49]", "v[83:90]")
-    else GDP_BF_WMMA_CASE(5, 0, "v[50:57]", "v[75:82]")
-    else GDP_BF_WMMA_CASE(5, 1, "v[50:57]", "v[83:90]")
-    else GDP_BF_WMMA_CASE(6, 0, "v[58:65]", "v[75:82]")
-    else GDP_BF_WMMA_CASE(6, 1, "v[58:65]", "v[83:90]")
-    else GDP_BF_WMMA_CASE(7, 0, "v[66:73]", "v[75:82]")
-    else GDP_BF_WMMA_CASE(7, 1, "v[66:73]", "v[83:90]")
-    else { return wmma_f16(a, b, c); }
-#else
-    return wmma_f16(a, b, c);
-#endif
+#define GDP_BF_DEFINE_C(NAME, CR) \
+template <int A_SLOT, int B_SLOT> \
+__device__ __forceinline__ wmma_fv8_t NAME(wmma_hv_t a, wmma_hv_t b, wmma_fv8_t c) { \
+    GDP_BF_AB_CASE(CR, 0, 0, "v[58:65]",   "v[35:42]") \
+    else GDP_BF_AB_CASE(CR, 0, 1, "v[58:65]",   "v[43:50]") \
+    else GDP_BF_AB_CASE(CR, 1, 0, "v[66:73]",   "v[35:42]") \
+    else GDP_BF_AB_CASE(CR, 1, 1, "v[66:73]",   "v[43:50]") \
+    else GDP_BF_AB_CASE(CR, 2, 0, "v[74:81]",   "v[35:42]") \
+    else GDP_BF_AB_CASE(CR, 2, 1, "v[74:81]",   "v[43:50]") \
+    else GDP_BF_AB_CASE(CR, 3, 0, "v[82:89]",   "v[35:42]") \
+    else GDP_BF_AB_CASE(CR, 3, 1, "v[82:89]",   "v[43:50]") \
+    else GDP_BF_AB_CASE(CR, 4, 0, "v[90:97]",   "v[35:42]") \
+    else GDP_BF_AB_CASE(CR, 4, 1, "v[90:97]",   "v[43:50]") \
+    else GDP_BF_AB_CASE(CR, 5, 0, "v[98:105]",  "v[35:42]") \
+    else GDP_BF_AB_CASE(CR, 5, 1, "v[98:105]",  "v[43:50]") \
+    else GDP_BF_AB_CASE(CR, 6, 0, "v[106:113]", "v[35:42]") \
+    else GDP_BF_AB_CASE(CR, 6, 1, "v[106:113]", "v[43:50]") \
+    else GDP_BF_AB_CASE(CR, 7, 0, "v[114:121]", "v[35:42]") \
+    else GDP_BF_AB_CASE(CR, 7, 1, "v[114:121]", "v[43:50]") \
+    else { return wmma_f16(a, b, c); } \
 }
-#undef GDP_BF_WMMA_CASE
+GDP_BF_DEFINE_C(wmma_f16_bf_c0, "v[0:7]")
+GDP_BF_DEFINE_C(wmma_f16_bf_c1, "v[8:15]")
+GDP_BF_DEFINE_C(wmma_f16_bf_c2, "v[16:23]")
+GDP_BF_DEFINE_C(wmma_f16_bf_c3, "v[24:31]")
+#undef GDP_BF_DEFINE_C
+#else
+#define GDP_BF_DEFINE_FALLBACK(NAME) \
+template <int A_SLOT, int B_SLOT> \
+__device__ __forceinline__ wmma_fv8_t NAME(wmma_hv_t a, wmma_hv_t b, wmma_fv8_t c) { \
+    return wmma_f16(a, b, c); \
+}
+GDP_BF_DEFINE_FALLBACK(wmma_f16_bf_c0)
+GDP_BF_DEFINE_FALLBACK(wmma_f16_bf_c1)
+GDP_BF_DEFINE_FALLBACK(wmma_f16_bf_c2)
+GDP_BF_DEFINE_FALLBACK(wmma_f16_bf_c3)
+#undef GDP_BF_DEFINE_FALLBACK
+#endif
+#undef GDP_BF_AB_CASE
 
-template <int AH, int AL, int BH, int BL>
+template <int C_SLOT, int A_SLOT, int B_SLOT>
+__device__ __forceinline__ wmma_fv8_t wmma_f16_bf(
+    wmma_hv_t a, wmma_hv_t b, wmma_fv8_t c)
+{
+    if constexpr (C_SLOT == 0) return wmma_f16_bf_c0<A_SLOT, B_SLOT>(a, b, c);
+    else if constexpr (C_SLOT == 1) return wmma_f16_bf_c1<A_SLOT, B_SLOT>(a, b, c);
+    else if constexpr (C_SLOT == 2) return wmma_f16_bf_c2<A_SLOT, B_SLOT>(a, b, c);
+    else if constexpr (C_SLOT == 3) return wmma_f16_bf_c3<A_SLOT, B_SLOT>(a, b, c);
+    else return wmma_f16(a, b, c);
+}
+
+template <int CS, int AH, int AL, int BH, int BL>
 __device__ __forceinline__ wmma_fv8_t wmma_split3_bf(
     wmma_hv_t ah, wmma_hv_t al, wmma_hv_t bh, wmma_hv_t bl, wmma_fv8_t c)
 {
-    c = wmma_f16_bf_ab<AH, BH>(ah, bh, c);
-    c = wmma_f16_bf_ab<AH, BL>(ah, bl, c);
-    c = wmma_f16_bf_ab<AL, BH>(al, bh, c);
+    c = wmma_f16_bf<CS, AH, BH>(ah, bh, c);
+    c = wmma_f16_bf<CS, AH, BL>(ah, bl, c);
+    c = wmma_f16_bf<CS, AL, BH>(al, bh, c);
     return c;
 }
 
-template <int A, int BH, int BL>
+template <int CS, int A, int BH, int BL>
 __device__ __forceinline__ wmma_fv8_t wmma_f16_split2_bf(
     wmma_hv_t a, wmma_hv_t bh, wmma_hv_t bl, wmma_fv8_t c)
 {
-    c = wmma_f16_bf_ab<A, BH>(a, bh, c);
-    c = wmma_f16_bf_ab<A, BL>(a, bl, c);
+    c = wmma_f16_bf<CS, A, BH>(a, bh, c);
+    c = wmma_f16_bf<CS, A, BL>(a, bl, c);
     return c;
 }
 
@@ -203,6 +244,45 @@ __device__ __forceinline__ wmma_hv_t ld_hv_g(const _Float16* __restrict__ p) {
     return __builtin_bit_cast(wmma_hv_t, v);
 }
 
+// W31-6: conflict-free K^T staging layout in dead s_red (no Kt_p scratch).
+// Per warp, 6 tiles (jt 0..2 x part hi/lo), each tile = 8 dk-pair rows of 18 u32
+// words (16 j words + 2 pad): stride 18 words (72 B) keeps rows 8-B aligned for
+// uint2 loads and gives row bank starts {0,18,4,22,8,26,12,30} covering 16 distinct
+// bank pairs (0 conflicts).  Full 8-warp K^T = 27,648 B, leaving 3,072 B at
+// s_red + 27,648 B for s_d_dec (total s_red use 30,720 B of 32,768 B); this lets
+// Stage23 drop s_v/s_gm LDS and fit 3 CTAs/WGP = 6 waves/SIMD.
+inline constexpr int kKtPadWords  = 18;
+inline constexpr int kKtTileWords = 8 * kKtPadWords;   // 144 words (576 B)
+inline constexpr int kKtWarpWords = 6 * kKtTileWords;  // 864 words (3,456 B)
+inline constexpr int kKtTotalWords = 8 * kKtWarpWords; // 6,912 words (27,648 B)
+inline constexpr int kKtTotalBytes = kKtTotalWords * 4;
+
+__device__ __forceinline__ uint32_t kt_pack_halves(uint32_t w0, uint32_t w1, int hi_half) {
+#if defined(__HIP_DEVICE_COMPILE__) && ( \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__))
+    return __byte_perm(w0, w1, hi_half ? 0x7632u : 0x5410u);
+#else
+    return hi_half ? ((w0 >> 16) | (w1 & 0xFFFF0000u))
+                   : ((w0 & 0xFFFFu) | (w1 << 16));
+#endif
+}
+
+__device__ __forceinline__ wmma_hv_t ld_hv_kt(const uint32_t* __restrict__ warp_base,
+                                              int tile, int l16) {
+    const int pd = l16 >> 1;
+    const int hi_half = l16 & 1;
+    const uint2* q = reinterpret_cast<const uint2*>(
+        warp_base + size_t(tile) * kKtTileWords + pd * kKtPadWords);
+    wmma_u32x8_t out;
+#pragma unroll
+    for (int qq = 0; qq < 8; ++qq) {
+        const uint2 v = q[qq];
+        out[qq] = kt_pack_halves(v.x, v.y, hi_half);
+    }
+    return __builtin_bit_cast(wmma_hv_t, out);
+}
+
 __device__ __forceinline__ float4 ld_f4_nt(const float* __restrict__ p) {
 #if defined(__HIP_DEVICE_COMPILE__)
     using f32x4_t = float __attribute__((ext_vector_type(4)));
@@ -211,6 +291,38 @@ __device__ __forceinline__ float4 ld_f4_nt(const float* __restrict__ p) {
 #else
     return *reinterpret_cast<const float4*>(p);
 #endif
+}
+
+__device__ __forceinline__ float bf16_bits_to_f32(uint16_t h) {
+    const uint32_t u = uint32_t(h) << 16;
+    return __builtin_bit_cast(float, u);
+}
+
+__device__ __forceinline__ float4 qkv_ld4_reg(const float* __restrict__ p) {
+    return *reinterpret_cast<const float4*>(p);
+}
+
+__device__ __forceinline__ float4 qkv_ld4_reg(const uint16_t* __restrict__ p) {
+    const uint2 v = *reinterpret_cast<const uint2*>(p);
+    return make_float4(bf16_bits_to_f32(uint16_t(v.x)), bf16_bits_to_f32(uint16_t(v.x >> 16)),
+                       bf16_bits_to_f32(uint16_t(v.y)), bf16_bits_to_f32(uint16_t(v.y >> 16)));
+}
+
+__device__ __forceinline__ float4 qkv_ld4_nt(const float* __restrict__ p) {
+    return ld_f4_nt(p);
+}
+
+__device__ __forceinline__ float4 qkv_ld4_nt(const uint16_t* __restrict__ p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    using u32x2_t = uint32_t __attribute__((ext_vector_type(2)));
+    const u32x2_t v2 = __builtin_nontemporal_load(reinterpret_cast<const u32x2_t*>(p));
+    const uint32_t x = v2.x, y = v2.y;
+#else
+    const uint2 v = *reinterpret_cast<const uint2*>(p);
+    const uint32_t x = v.x, y = v.y;
+#endif
+    return make_float4(bf16_bits_to_f32(uint16_t(x)), bf16_bits_to_f32(uint16_t(x >> 16)),
+                       bf16_bits_to_f32(uint16_t(y)), bf16_bits_to_f32(uint16_t(y >> 16)));
 }
 
 __device__ __forceinline__ int kc_swz_blk(int b, int dk) {
@@ -544,9 +656,9 @@ void gdp_wy_stage1_T_c16_kernel(
 
     // Phase 1a: issue all global loads up front (g, beta, K rows 6*warp+0..5, Q rows 2*warp+0..1).
     const int tok_g = m0 + imin(l16, L - 1);
-    const float g_raw = FUSED
+    const float g_raw = (FUSED
         ? compute_g_fused(fp, tok_g, h, H_V)
-        : g_f32[size_t(tok_g) * size_t(H_V) + size_t(h)];
+        : g_f32[size_t(tok_g) * size_t(H_V) + size_t(h)]) * kLog2E;
     // Warp 0..1 cover tid < 48 for beta (1 warp*32 + 16), avoiding div/mod via shift/lookup.
     float b_raw = 0.0f;
     if (tid < kN) {
@@ -695,7 +807,8 @@ void gdp_wy_stage1_T_c16_kernel(
                         const int gi = a_row_base + rl;
                         const int gj = b_row_base + cl;
                         // W12-0: clamp exponent <= 0 so cocycle is strictly in (0, 1].
-                        v = acc[k] * s_b[gi] * __expf(fminf(s_G[gi] - s_G[gj], 0.0f));
+                        // W32C: s_G is pre-scaled by kLog2E -> native exp2f (no per-element mul).
+                        v = acc[k] * s_b[gi] * gdp_exp2f(fminf(s_G[gi] - s_G[gj], 0.0f));
                     }
                     Lptr[(rl << 4) + cl] = v;
                 }
@@ -707,7 +820,7 @@ void gdp_wy_stage1_T_c16_kernel(
                     const int rl = (k << 1) + hi;
                     const int gi = a_row_base + rl;
                     const int gj = b_row_base + l16;
-                    const float v = acc[k] * s_b[gi] * __expf(fminf(s_G[gi] - s_G[gj], 0.0f));
+                    const float v = acc[k] * s_b[gi] * gdp_exp2f(fminf(s_G[gi] - s_G[gj], 0.0f));
                     uint16_t vh, vl;
                     split1_unit(v, vh, vl);
                     const int e = (rl << 4) + l16;
@@ -725,7 +838,7 @@ void gdp_wy_stage1_T_c16_kernel(
                 const int g_end_t = 3 * t + 2;
                 const int j = b_row_base + l16;
                 const float v = (j <= g_end_t)
-                    ? (acc[k] * __expf(fminf(s_G[g_end_t] - s_G[j], 0.0f)))
+                    ? (acc[k] * gdp_exp2f(fminf(s_G[g_end_t] - s_G[j], 0.0f)))
                     : 0.0f;
                 gdst[(k << 1) * kN] = _Float16(v);
             }
@@ -788,7 +901,7 @@ void gdp_wy_stage1_T_c16_kernel(
                     const int off = (t - 10) * kC + lane;
 #pragma unroll 1
                     for (int w = 0; w < 8; ++w) sum += s_qk2[w][off];
-                    v = sum * __expf(fminf(s_G[g_end_t] - s_G[j], 0.0f));
+                    v = sum * gdp_exp2f(fminf(s_G[g_end_t] - s_G[j], 0.0f));
                 }
                 gdst[t * kN + lane] = _Float16(v);
             }
@@ -1104,18 +1217,18 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
         const int jv = tid >> 2;
         float Gj, Gt0, Gt1, Gt_out;
         const int tk0 = 2 * warp;
-        const float gend = scan_g4(l16 < L ? in.g : 0.0f, jv / kRV, tk0, tk0 + 1, l16, Gj, Gt0, Gt1, Gt_out);
-        const float ge   = __expf(fminf(gend, 0.0f));
-        const float c_t0 = __expf(fminf(gend - Gt0, 0.0f));
-        const float c_t1 = __expf(fminf(gend - Gt1, 0.0f));
-        const float egp  = __expf(fminf(Gt_out, 0.0f));
+        const float gend = scan_g4(l16 < L ? in.g * kLog2E : 0.0f, jv / kRV, tk0, tk0 + 1, l16, Gj, Gt0, Gt1, Gt_out);
+        const float ge   = gdp_exp2f(fminf(gend, 0.0f));
+        const float c_t0 = gdp_exp2f(fminf(gend - Gt0, 0.0f));
+        const float c_t1 = gdp_exp2f(fminf(gend - Gt1, 0.0f));
+        const float egp  = gdp_exp2f(fminf(Gt_out, 0.0f));
 
         if (jv < kN) {
             const float bj = (jv < n_cur) ? in.b : 0.0f;
             *reinterpret_cast<float4*>(&s_v[jv][4 * (tid & 3)]) =
                 make_float4(in.v.x * bj, in.v.y * bj, in.v.z * bj, in.v.w * bj);
             if ((tid & 3) == 0) {
-                s_bg[jv] = bj * __expf(fminf(Gj, 0.0f));
+                s_bg[jv] = bj * gdp_exp2f(fminf(Gj, 0.0f));
             }
         }
 
@@ -1371,10 +1484,10 @@ void gdp_wy_par_pass1_R_c16_kernel(
             : g_f32[size_t(tg) * size_t(H_V) + size_t(h)];
         const int jv = tid >> 2;
         float Gj, Gt0, Gt1, unused_g;
-        const float gend = scan_g4(l16 < L ? g_in : 0.0f, jv / kRV, tk0, tk0 + 1, 0, Gj, Gt0, Gt1, unused_g);
-        const float ge   = __expf(fminf(gend, 0.0f));
-        const float c_t0 = __expf(fminf(gend - Gt0, 0.0f));
-        const float c_t1 = __expf(fminf(gend - Gt1, 0.0f));
+        const float gend = scan_g4(l16 < L ? g_in * kLog2E : 0.0f, jv / kRV, tk0, tk0 + 1, 0, Gj, Gt0, Gt1, unused_g);
+        const float ge   = gdp_exp2f(fminf(gend, 0.0f));
+        const float c_t0 = gdp_exp2f(fminf(gend - Gt0, 0.0f));
+        const float c_t1 = gdp_exp2f(fminf(gend - Gt1, 0.0f));
         if (jv < kN && (tid & 3) == 0) {
             const int tb = jv / kRV;
             const int uj = jv - tb * kRV;
@@ -1382,7 +1495,7 @@ void gdp_wy_par_pass1_R_c16_kernel(
                 ? (FUSED ? compute_beta_fused(fp, m0 + imin(tb, last), h, uj, H_V)
                          : beta_f32[(size_t(m0 + imin(tb, last)) * size_t(H_V) + size_t(h)) * kRV + size_t(uj)])
                 : 0.0f;
-            s_bg[jv] = bj * __expf(fminf(Gj, 0.0f));
+            s_bg[jv] = bj * gdp_exp2f(fminf(Gj, 0.0f));
         }
 
         const uint4* slot = reinterpret_cast<const uint4*>(
@@ -1713,7 +1826,7 @@ __device__ __forceinline__ void prep_chunk_gates(
     const int L = imin(kC, M - m0);
     float g_t = 0.0f;
     if (lane < L) {
-        g_t = compute_g_fused(fp, m0 + lane, h, H_V);
+        g_t = compute_g_fused(fp, m0 + lane, h, H_V) * kLog2E;
     }
     float G_t = g_t;
 #pragma unroll
@@ -1725,15 +1838,15 @@ __device__ __forceinline__ void prep_chunk_gates(
     if (lane < kC) {
         const bool valid = (lane < L);
         const float g_cl = fminf(G_t, 0.0f);
-        const float e_gt = __expf(g_cl);
-        const float c_d  = __expf(fminf(G_end - G_t, 0.0f));
+        const float e_gt = gdp_exp2f(g_cl);
+        const float c_d  = gdp_exp2f(fminf(G_end - G_t, 0.0f));
         g_meta_slot[192 + lane] = e_gt;
-        if (lane == kC - 1) g_meta_slot[208] = __expf(fminf(G_end, 0.0f));
+        if (lane == kC - 1) g_meta_slot[208] = gdp_exp2f(fminf(G_end, 0.0f));
 #pragma unroll
         for (int u = 0; u < kRV; ++u) {
             const float bu = valid ? compute_beta_fused(fp, m0 + lane, h, u, H_V) : 0.0f;
             const int j = lane * kRV + u;
-            g_meta_slot[j]       = G_t;
+            g_meta_slot[j]       = G_t;   // log2-scaled G (internal prep scratch only)
             g_meta_slot[48 + j]  = bu;
             g_meta_slot[96 + j]  = bu * e_gt;
             g_meta_slot[144 + j] = c_d;
@@ -1892,6 +2005,171 @@ void gdp_wy_prep_conv_gates_c16_kernel(
     }
 }
 
+__device__ __forceinline__ void gdp_wy_prep_conv_gates_c16_bf16_body(
+    const uint16_t* __restrict__ qkv_raw,
+    float* __restrict__ conv_state_io,
+    FusedConvParams fp,
+    _Float16* __restrict__ q_p,
+    _Float16* __restrict__ k_p,
+    float* __restrict__ v_p,
+    float* __restrict__ g_meta,
+    int slice_off, int sm, int M, int H_V, int nc_s, int c_per_blk, bool update_conv_state)
+{
+    const int h       = static_cast<int>(blockIdx.x);
+    const int c_start = static_cast<int>(blockIdx.y) * c_per_blk;
+    if (h >= H_V || c_start >= nc_s) return;
+    const int n_c = imin(c_per_blk, nc_s - c_start);
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const size_t q_dim   = size_t(H_V) * kDK;
+    const size_t k_dim   = size_t(H_V) * kRV * kDK;
+    const size_t qkv_dim = q_dim + k_dim + size_t(H_V) * kRV * kDV;
+
+    // Channel assignment: w0=Q, w1..3=K(u=0..2), w4=V(u=0 on l<16, u=1 on l>=16), w5=V(u=2 on l<16).
+    const bool is_qk     = (warp < 4);
+    const bool is_k      = (warp >= 1 && warp <= 3);
+    const bool active_ch = (warp < 5) || (lane < 16);
+    const int  u_k       = warp - 1;
+    const int  v_u       = (warp == 4) ? (lane >> 4) : 2;
+    const int  v_l16     = lane & 15;
+    const size_t ch_off  = is_qk
+        ? ((warp == 0) ? (size_t(h) * kDK + size_t(lane << 2))
+                       : (q_dim + (size_t(h) * kRV + size_t(u_k)) * kDK + size_t(lane << 2)))
+        : (q_dim + k_dim + (size_t(h) * kRV + size_t(v_u)) * kDV + size_t(v_l16 << 2));
+
+    __shared__ float s_beta[2][kRV][kC];                    //    384 B (0 s_ktr transpose staging!)
+
+    float4 wa = make_float4(0, 0, 0, 0), wb = wa, wc = wa, wd = wa;
+    float4 h0 = wa, h1 = wa, h2 = wa;
+    const int m0_blk = slice_off + c_start * kC;
+
+    if (active_ch) {
+        const float4* wp = reinterpret_cast<const float4*>(fp.conv_w + ch_off * 4ULL);
+        wa = wp[0]; wb = wp[1]; wc = wp[2]; wd = wp[3];
+        if (m0_blk >= 3) {
+            h0 = qkv_ld4_reg(qkv_raw + size_t(m0_blk - 3) * qkv_dim + ch_off);
+            h1 = qkv_ld4_reg(qkv_raw + size_t(m0_blk - 2) * qkv_dim + ch_off);
+            h2 = qkv_ld4_reg(qkv_raw + size_t(m0_blk - 1) * qkv_dim + ch_off);
+        } else {
+            const float* cs = conv_state_io + ch_off * 3ULL;
+            h0 = make_float4(cs[0 * 3 + m0_blk], cs[1 * 3 + m0_blk], cs[2 * 3 + m0_blk], cs[3 * 3 + m0_blk]);
+            h1 = (m0_blk >= 2)
+                ? qkv_ld4_reg(qkv_raw + size_t(m0_blk - 2) * qkv_dim + ch_off)
+                : make_float4(cs[0 * 3 + m0_blk + 1], cs[1 * 3 + m0_blk + 1], cs[2 * 3 + m0_blk + 1], cs[3 * 3 + m0_blk + 1]);
+            h2 = (m0_blk >= 1)
+                ? qkv_ld4_reg(qkv_raw + size_t(m0_blk - 1) * qkv_dim + ch_off)
+                : make_float4(cs[0 * 3 + m0_blk + 2], cs[1 * 3 + m0_blk + 2], cs[2 * 3 + m0_blk + 2], cs[3 * 3 + m0_blk + 2]);
+        }
+    }
+
+    // Precompute gates for the first chunk of this CTA.
+    if (warp == 5) {
+        const size_t slot0 = size_t(h) * size_t(nc_s) + size_t(c_start);
+        prep_chunk_gates(fp, m0_blk, M, h, H_V, lane, g_meta + (slot0 << 8), s_beta[0]);
+    }
+    __syncthreads();
+
+    const int dk_tile = lane >> 2;
+    const int dk_in   = (lane & 3) << 2;
+
+#pragma unroll 1
+    for (int lc = 0; lc < n_c; ++lc) {
+        const int    c    = c_start + lc;
+        const int    m0   = slice_off + c * kC;
+        const int    L    = imin(kC, M - m0);
+        const size_t slot = size_t(h) * size_t(nc_s) + size_t(c);
+
+        _Float16* qp0 = q_p + (slot * 2 + 0) * 2048 + dk_tile * 256 + dk_in;
+        _Float16* qp1 = qp0 + 2048;
+        _Float16* kp0 = k_p + (slot * 2 + 0) * 6144 + dk_tile * 768 + dk_in;
+        _Float16* kp1 = kp0 + 6144;
+        float*    vp  = v_p + slot * 3072 + size_t(v_l16 << 2);
+
+#pragma unroll 1
+        for (int t = 0; t < kC; ++t) {
+            float4 y = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (active_ch && t < L) {
+                const float4 x = qkv_ld4_nt(qkv_raw + size_t(m0 + t) * qkv_dim + ch_off);
+                const float d0 = fmaf(wa.x, h0.x, fmaf(wa.y, h1.x, fmaf(wa.z, h2.x, wa.w * x.x)));
+                const float d1 = fmaf(wb.x, h0.y, fmaf(wb.y, h1.y, fmaf(wb.z, h2.y, wb.w * x.y)));
+                const float d2 = fmaf(wc.x, h0.z, fmaf(wc.y, h1.z, fmaf(wc.z, h2.z, wc.w * x.z)));
+                const float d3 = fmaf(wd.x, h0.w, fmaf(wd.y, h1.w, fmaf(wd.z, h2.w, wd.w * x.w)));
+                h0 = h1; h1 = h2; h2 = x;
+                y = make_float4(silu_safe_dev(d0), silu_safe_dev(d1), silu_safe_dev(d2), silu_safe_dev(d3));
+            }
+            if (is_qk) {
+                const float sq  = warp_sum(fmaf(y.x, y.x, fmaf(y.y, y.y, fmaf(y.z, y.z, y.w * y.w))));
+                const float inv = (t < L) ? (rsqrtf(sq + kNormEps) * (warp == 0 ? kInvSqrtDk : 1.0f)) : 0.0f;
+                uint2 hi2, lo2;
+                pack_split4_unit(y, inv, hi2, lo2);
+                if (warp == 0) {
+                    *reinterpret_cast<uint2*>(qp0 + t * 16) = hi2;
+                    *reinterpret_cast<uint2*>(qp1 + t * 16) = lo2;
+                } else {
+                    const int j = t * kRV + u_k;
+                    *reinterpret_cast<uint2*>(kp0 + j * 16) = hi2;
+                    *reinterpret_cast<uint2*>(kp1 + j * 16) = lo2;
+                }
+            } else if (active_ch) {
+                const float bj = (t < L) ? s_beta[lc & 1][v_u][t] : 0.0f;
+                const int j = t * kRV + v_u;
+                *reinterpret_cast<float4*>(vp + j * kDV) =
+                    make_float4(y.x * bj, y.y * bj, y.z * bj, y.w * bj);
+            }
+        }
+        (void)is_k;
+
+        // Overlap next chunk's gate/beta compute on warp 5 before barrier.
+        if (warp == 5 && lc + 1 < n_c) {
+            const size_t slot_n = size_t(h) * size_t(nc_s) + size_t(c + 1);
+            prep_chunk_gates(fp, m0 + kC, M, h, H_V, lane, g_meta + (slot_n << 8), s_beta[(lc + 1) & 1]);
+        }
+        __syncthreads();
+    }
+
+    // Fuse rolling conv_state update (single writer path: tblock 0 only; no cross-block race).
+    // For M >= 3 the final 3 raw qkv rows are the exact post-conv state (matches the deferred
+    // update kernel bit-for-bit); for M < 3 there is exactly one tblock and h0/h1/h2 already
+    // hold the shifted state.  Only blockIdx.y == 0 ever reads conv_state (m0_blk < 3), and
+    // it is the same thread's program-order read -> write, so no independent kernel is needed.
+    if (update_conv_state && active_ch && blockIdx.y == 0) {
+        float4 c0, c1, c2;
+        if (M >= 3) {
+            c0 = qkv_ld4_reg(qkv_raw + size_t(M - 3) * qkv_dim + ch_off);
+            c1 = qkv_ld4_reg(qkv_raw + size_t(M - 2) * qkv_dim + ch_off);
+            c2 = qkv_ld4_reg(qkv_raw + size_t(M - 1) * qkv_dim + ch_off);
+        } else {
+            c0 = h0;
+            c1 = h1;
+            c2 = h2;
+        }
+        float* cs = conv_state_io + ch_off * 3ULL;
+        cs[0 * 3 + 0] = c0.x; cs[0 * 3 + 1] = c1.x; cs[0 * 3 + 2] = c2.x;
+        cs[1 * 3 + 0] = c0.y; cs[1 * 3 + 1] = c1.y; cs[1 * 3 + 2] = c2.y;
+        cs[2 * 3 + 0] = c0.z; cs[2 * 3 + 1] = c1.z; cs[2 * 3 + 2] = c2.z;
+        cs[3 * 3 + 0] = c0.w; cs[3 * 3 + 1] = c1.w; cs[3 * 3 + 2] = c2.w;
+    }
+}
+
+__global__ __launch_bounds__(kPrepThreads, 4)
+void gdp_wy_prep_conv_gates_c16_bf16_kernel(
+    const uint16_t* __restrict__ qkv_raw,
+    float* __restrict__ conv_state_io,
+    FusedConvParams fp,
+    _Float16* __restrict__ q_p,
+    _Float16* __restrict__ k_p,
+    float* __restrict__ v_p,
+    float* __restrict__ g_meta,
+    int slice_off, int sm, int M, int H_V, int nc_s, int c_per_blk, bool update_conv_state)
+{
+    gdp_wy_prep_conv_gates_c16_bf16_body(
+        qkv_raw, conv_state_io, fp, q_p, k_p, v_p, g_meta,
+        slice_off, sm, M, H_V, nc_s, c_per_blk, update_conv_state);
+}
+
 __global__ __launch_bounds__(kBlockThreads, 4)
 void gdp_wy_stage1_T_from_prep_c16_kernel(
     const _Float16* __restrict__ q_p,
@@ -1925,7 +2203,7 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
     __shared__ alignas(16) _Float16 s_A[3][2 * kC * kC];   // 3,072 B
     __shared__ alignas(16) _Float16 s_tf_row[3][512];      // 3,072 B
     __shared__ alignas(16) _Float16 s_tf_col[3][512];      // 3,072 B
-    __shared__ alignas(16) float    s_gb[96];              //   384 B: G[0..47], B[48..95]
+    __shared__ alignas(16) float    s_gb[96];              //   384 B: G_log2[0..47], B[48..95]
 
     const float gb_pre = (tid < 96) ? gm[tid] : 0.0f;
 
@@ -1942,16 +2220,25 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
         const _Float16* b0 = kp0 + ((b_row_base + l16) << 4);
         const _Float16* b1 = kp1 + ((b_row_base + l16) << 4);
         const int a_step = is_qk ? 256 : 768;
+        const bool same_ab = !is_qk && (row_blk == col_blk);
 
         wmma_fv8_t acc = fv8_zero();
 #pragma unroll 1
         for (int kk = 0; kk < 8; ++kk) {
-            acc = wmma_split3_bf<0, 1, 0, 1>(ld_hv_g(a0 + kk * a_step), ld_hv_g(a1 + kk * a_step),
-                                              ld_hv_g(b0 + kk * 768),    ld_hv_g(b1 + kk * 768), acc);
+            // W31-6: diagonal K K^T blocks have A == B (same row bases, same 768 stride):
+            // load the fragment pair once and reuse it for both A and B operands (bit-exact).
+            const wmma_hv_t ah = ld_hv_g(a0 + kk * a_step);
+            const wmma_hv_t al = ld_hv_g(a1 + kk * a_step);
+            wmma_hv_t bh = ah, bl = al;
+            if (!same_ab) {
+                bh = ld_hv_g(b0 + kk * 768);
+                bl = ld_hv_g(b1 + kk * 768);
+            }
+            acc = wmma_split3_bf<0, 0, 1, 0, 1>(ah, al, bh, bl, acc);
         }
 
         {
-            const wmma_fv8_t p2 = wmma_split3_bf<0, 1, 0, 1>(
+            const wmma_fv8_t p2 = wmma_split3_bf<0, 0, 1, 0, 1>(
                 ld_hv_g(qp0 + warp * 256 + (l16 << 4)),
                 ld_hv_g(qp1 + warp * 256 + (l16 << 4)),
                 ld_hv_g(kp0 + warp * 768 + ((32 + l16) << 4)),
@@ -1980,7 +2267,7 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
                     } else if (rl > l16) {
                         const int gi = a_row_base + rl;
                         const int gj = b_row_base + l16;
-                        v = acc[k] * s_B[gi] * __expf(fminf(s_G[gi] - s_G[gj], 0.0f));
+                        v = acc[k] * s_B[gi] * gdp_exp2f(fminf(s_G[gi] - s_G[gj], 0.0f));
                     }
                     Lptr[(rl << 4) + l16] = v;
                 }
@@ -1992,7 +2279,7 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
                     const int rl = (k << 1) + hi;
                     const int gi = a_row_base + rl;
                     const int gj = b_row_base + l16;
-                    const float v = acc[k] * s_B[gi] * __expf(fminf(s_G[gi] - s_G[gj], 0.0f));
+                    const float v = acc[k] * s_B[gi] * gdp_exp2f(fminf(s_G[gi] - s_G[gj], 0.0f));
                     uint16_t vh, vl;
                     split1_unit(v, vh, vl);
                     const int e = (rl << 4) + l16;
@@ -2009,7 +2296,7 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
                 const int g_end_t = 3 * t + 2;
                 const int j = b_row_base + l16;
                 const float v = (j <= g_end_t)
-                    ? (acc[k] * __expf(fminf(s_G[g_end_t] - s_G[j], 0.0f)))
+                    ? (acc[k] * gdp_exp2f(fminf(s_G[g_end_t] - s_G[j], 0.0f)))
                     : 0.0f;
                 gdst[(k << 1) * kN] = _Float16(v);
             }
@@ -2061,7 +2348,7 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
                     const int off = (t - 10) * kC + lane;
 #pragma unroll
                     for (int w = 0; w < 8; ++w) sum += s_qk2[w][off];
-                    v = sum * __expf(fminf(s_gb[g_end_t] - s_gb[j], 0.0f));
+                    v = sum * gdp_exp2f(fminf(s_gb[g_end_t] - s_gb[j], 0.0f));
                 }
                 gdst[t * kN + lane] = _Float16(v);
             }
@@ -2079,7 +2366,7 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
         const int t_idx = (warp == 1) ? 1 : 0;
         const _Float16* ap = s_A[a_idx] + (l16 << 4);
         const _Float16* tp = s_tf_col[t_idx] + (l16 << 4);
-        const wmma_fv8_t x = wmma_split3_bf<0, 1, 0, 1>(ld_hv(ap), ld_hv(ap + 256), ld_hv(tp), ld_hv(tp + 256), fv8_zero());
+        const wmma_fv8_t x = wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv(ap), ld_hv(ap + 256), ld_hv(tp), ld_hv(tp + 256), fv8_zero());
         st_tile_t(s_x + warp * 512, x, l16, hi);
     }
     wg_lds_barrier();   // 3
@@ -2089,7 +2376,7 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
         const int t_idx = (warp == 0) ? 1 : 2;
         const _Float16* tp = s_tf_row[t_idx] + (l16 << 4);
         const _Float16* xp = s_x + warp * 512 + (l16 << 4);
-        const wmma_fv8_t p = wmma_split3_bf<0, 1, 0, 1>(ld_hv(tp), ld_hv(tp + 256), ld_hv(xp), ld_hv(xp + 256), fv8_zero());
+        const wmma_fv8_t p = wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv(tp), ld_hv(tp + 256), ld_hv(xp), ld_hv(xp + 256), fv8_zero());
         if (warp == 0) {
             st_tile_f16_global(dst, 1, 0, p, l16, hi, /*neg=*/true);
         } else if (warp == 1) {
@@ -2109,7 +2396,7 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
     if (warp == 0) {
         const _Float16* x0 = s_x + (l16 << 4);
         const _Float16* t21p = s_t21 + (l16 << 4);
-        const wmma_fv8_t prod = wmma_split3_bf<0, 1, 0, 1>(ld_hv(t21p), ld_hv(t21p + 256), ld_hv(x0), ld_hv(x0 + 256), fv8_zero());
+        const wmma_fv8_t prod = wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv(t21p), ld_hv(t21p + 256), ld_hv(x0), ld_hv(x0 + 256), fv8_zero());
         wmma_fv8_t t20;
 #pragma unroll
         for (int k = 0; k < 8; ++k) t20[k] = s_m20[((k << 1) + hi) * kC + l16] - prod[k];
@@ -2139,17 +2426,17 @@ void gdp_wy_stage23_from_prep_c16_kernel(
     const int l16  = lane & 15;
     const int hi   = lane >> 4;
 
-    // 47,616 B LDS (<= 64 KiB -> 2 CTAs/WGP = 100% of RX 7900 XTX 96 CUs!).
-    __shared__ alignas(16) float    s_red[4 * 8 * 256];   // 32,768 B (1-barrier flat sum; aliased by s_d_dec)
+    // 47,616 B LDS (<= 64 KiB -> 2 CTAs/WGP): fast single-pass s_red reduction.
+    __shared__ alignas(16) float    s_red[4 * 8 * 256];   // 32,768 B (1-barrier flat sum; then s_kt)
     __shared__ alignas(16) _Float16 s_e[3 * 512];         //  3,072 B
     __shared__ alignas(16) _Float16 s_d[3 * 512];         //  3,072 B
     __shared__ alignas(16) _Float16 s_t[kN * kN];         //  4,608 B
     __shared__ alignas(16) float    s_v[kN][kDVRows];     //  3,072 B
     __shared__ alignas(16) float    s_gm[kGMetaFloats];   //  1,024 B: bg[96..143], c_dec[144..191], egp[192..207], ge[208]
-    _Float16* s_d_dec = reinterpret_cast<_Float16*>(s_red);  // [3][512] = 3,072 B
-    // W30-LaneD: K^T staging reuses dead s_red tail after s_d_dec (24,576 B,
-    // 6 tiles x 8 warps x 16 dk_in x 16 j_in halves -> fits inside 32,768 B s_red).
-    _Float16* s_kt = reinterpret_cast<_Float16*>(s_red) + 1536;
+    _Float16* s_d_dec = reinterpret_cast<_Float16*>(s_v);   // [3][512] = 3,072 B (s_v dead after barrier 3)
+    static_assert(kKtTotalBytes <= int(sizeof(s_red)), "s_kt must fit in dead s_red");
+    // W31-6: dead s_red holds conflict-free K^T (27,648 B, pad18/uint2 layout).
+    uint32_t* s_kt_w = reinterpret_cast<uint32_t*>(s_red);
 
     const size_t st_off = (size_t(h) * kDV + size_t(dv0) + size_t(l16)) * kDK + size_t(16 * warp + hi);
     wmma_fv8_t S0T;
@@ -2196,11 +2483,22 @@ void gdp_wy_stage23_from_prep_c16_kernel(
         comp_fence();
 
         // (B) X0..X2 = diag(bg) K S0^T, X3 = Q S0^T -> flat 0-conflict s_red.
-        const wmma_fv8_t x0 = wmma_split3_bf<0, 1, 0, 1>(kh0, kl0, s_hi, s_lo, fv8_zero());
-        const wmma_fv8_t x1 = wmma_split3_bf<2, 3, 0, 1>(kh1, kl1, s_hi, s_lo, fv8_zero());
-        const wmma_fv8_t x2 = wmma_split3_bf<4, 5, 0, 1>(kh2, kl2, s_hi, s_lo, fv8_zero());
-        const wmma_fv8_t x3 = wmma_split3_bf<6, 7, 0, 1>(qh,  ql,  s_hi, s_lo, fv8_zero());
-        wg_lds_barrier();   // 1: s_gm, s_t, s_v ready (and prior s_red consumers finished on c_idx>0)
+        // W31-6: interleaved across 4 independent C/D slots (no false accumulator
+        // dependency chain; split3 order hi*hi + hi*lo + lo*hi preserved bit-exactly).
+        wmma_fv8_t x0 = fv8_zero(), x1 = fv8_zero(), x2 = fv8_zero(), x3 = fv8_zero();
+        x0 = wmma_f16_bf<0, 0, 0>(kh0, s_hi, x0);
+        x1 = wmma_f16_bf<1, 2, 0>(kh1, s_hi, x1);
+        x2 = wmma_f16_bf<2, 4, 0>(kh2, s_hi, x2);
+        x3 = wmma_f16_bf<3, 6, 0>(qh,  s_hi, x3);
+        x0 = wmma_f16_bf<0, 0, 1>(kh0, s_lo, x0);
+        x1 = wmma_f16_bf<1, 2, 1>(kh1, s_lo, x1);
+        x2 = wmma_f16_bf<2, 4, 1>(kh2, s_lo, x2);
+        x3 = wmma_f16_bf<3, 6, 1>(qh,  s_lo, x3);
+        x0 = wmma_f16_bf<0, 1, 0>(kl0, s_hi, x0);
+        x1 = wmma_f16_bf<1, 3, 0>(kl1, s_hi, x1);
+        x2 = wmma_f16_bf<2, 5, 0>(kl2, s_hi, x2);
+        x3 = wmma_f16_bf<3, 7, 0>(ql,  s_hi, x3);
+        wg_lds_barrier();   // 1: s_t ready (and prior s_red consumers finished on c_idx>0)
         {
             const float* bg = s_gm + 96;
             const int red_w = (warp << 8);
@@ -2238,23 +2536,27 @@ void gdp_wy_stage23_from_prep_c16_kernel(
                 q_s0t = sum;
             }
         }
-        wg_lds_barrier();   // 3: s_e ready, s_red dead (safe to alias s_d_dec)
+        wg_lds_barrier();   // 3: s_e ready, s_red dead (safe to alias K^T)
 
-        // W30-LaneD: stage K^T tiles into the dead s_red tail (no Kt_p scratch).
-        // Each hi==0 lane scatter-stores its 16x16 K_p row tile transposed:
-        //   s_kt[tile][warp][dk_in][j_in] = K_p(j = jt*16 + j_in, dk = warp*16 + dk_in)
-        // then (F2) reads 16 contiguous j_in halves per lane (ld_hv) after barrier 4.
+        // W31-6: conflict-free K^T staging into dead s_red (no Kt_p scratch).
+        // Source row lane j=l16 stores its 8 packed dk-pair words directly:
+        //   s_kt_w[warp][tile=jt*2+part][dk_pair=0..7][j=l16] (pad stride 18 words)
+        // F2 then reads 8 aligned uint2 rows per tile and packs halves via v_perm.
+        // s_d_dec aliases s_v (not s_red); s_kt fills the full 27,648 B s_red.
         if (hi == 0) {
+            uint32_t* sw = s_kt_w + size_t(warp) * kKtWarpWords + l16;
 #pragma unroll
             for (int jt = 0; jt < 3; ++jt) {
                 const wmma_hv_t kh = ld_hv_g(kp0 + jt * 256);
                 const wmma_hv_t kl = ld_hv_g(kp1 + jt * 256);
-                _Float16* dst_h = s_kt + size_t(jt * 2 + 0) * 2048 + size_t(warp) * 256 + l16;
-                _Float16* dst_l = s_kt + size_t(jt * 2 + 1) * 2048 + size_t(warp) * 256 + l16;
+                const wmma_u32x8_t wh = __builtin_bit_cast(wmma_u32x8_t, kh);
+                const wmma_u32x8_t wl = __builtin_bit_cast(wmma_u32x8_t, kl);
+                uint32_t* dh = sw + (jt * 2 + 0) * kKtTileWords;
+                uint32_t* dl = sw + (jt * 2 + 1) * kKtTileWords;
 #pragma unroll
-                for (int c = 0; c < 16; ++c) {
-                    dst_h[c * 16] = kh[c];
-                    dst_l[c * 16] = kl[c];
+                for (int pd = 0; pd < 8; ++pd) {
+                    dh[pd * kKtPadWords] = wh[pd];
+                    dl[pd * kKtPadWords] = wl[pd];
                 }
             }
         }
@@ -2266,7 +2568,7 @@ void gdp_wy_stage23_from_prep_c16_kernel(
             for (int jt = 0; jt <= warp; ++jt) {
                 const int off = (16 * warp + l16) * kN + 16 * jt;
                 const _Float16* ep = s_e + jt * 512 + (l16 << 4);
-                delta = wmma_f16_split2_bf<0, 0, 1>(ld_hv(s_t + off), ld_hv(ep), ld_hv(ep + 256), delta);
+                delta = wmma_f16_split2_bf<1, 0, 0, 1>(ld_hv(s_t + off), ld_hv(ep), ld_hv(ep + 256), delta);
             }
             st_tile_t(s_d + warp * 512, delta, l16, hi);
             const float* cdec = s_gm + 144 + (warp << 4);
@@ -2284,7 +2586,7 @@ void gdp_wy_stage23_from_prep_c16_kernel(
             for (int jt = 0; jt < 3; ++jt) {
                 const int off = (((jt == 2) ? 16 : 0) + l16) * kN + ((jt == 0) ? 16 : 32);
                 const _Float16* dp = s_d + jt * 512 + (l16 << 4);
-                o = wmma_f16_split2_bf<0, 0, 1>(ld_hv(s_t + off), ld_hv(dp), ld_hv(dp + 256), o);
+                o = wmma_f16_split2_bf<1, 0, 0, 1>(ld_hv(s_t + off), ld_hv(dp), ld_hv(dp + 256), o);
             }
             const float* egp_p = s_gm + 192;
             float* out = out_f32 + (size_t(slice_off + c_idx * kC) * size_t(H_V) + size_t(h)) * kDV + size_t(dv0 + l16);
@@ -2303,15 +2605,15 @@ void gdp_wy_stage23_from_prep_c16_kernel(
             const _Float16* d0 = s_d_dec + 0 * 512 + (l16 << 4);
             const _Float16* d1 = s_d_dec + 1 * 512 + (l16 << 4);
             const _Float16* d2 = s_d_dec + 2 * 512 + (l16 << 4);
-            const _Float16* kb = s_kt + size_t(warp) * 256 + size_t(l16) * 16;
-            S0T = wmma_split3_bf<0, 1, 0, 1>(ld_hv(kb + 0 * 2048), ld_hv(kb + 1 * 2048),
-                                              ld_hv(d0), ld_hv(d0 + 256), S0T);
-            S0T = wmma_split3_bf<0, 1, 0, 1>(ld_hv(kb + 2 * 2048), ld_hv(kb + 3 * 2048),
-                                              ld_hv(d1), ld_hv(d1 + 256), S0T);
-            S0T = wmma_split3_bf<0, 1, 0, 1>(ld_hv(kb + 4 * 2048), ld_hv(kb + 5 * 2048),
-                                              ld_hv(d2), ld_hv(d2 + 256), S0T);
+            const uint32_t* kt_base = s_kt_w + size_t(warp) * kKtWarpWords;
+            S0T = wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv_kt(kt_base, 0, l16), ld_hv_kt(kt_base, 1, l16),
+                                                ld_hv(d0), ld_hv(d0 + 256), S0T);
+            S0T = wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv_kt(kt_base, 2, l16), ld_hv_kt(kt_base, 3, l16),
+                                                ld_hv(d1), ld_hv(d1 + 256), S0T);
+            S0T = wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv_kt(kt_base, 4, l16), ld_hv_kt(kt_base, 5, l16),
+                                                ld_hv(d2), ld_hv(d2 + 256), S0T);
         }
-        if (c_idx + 1 < nc_s) wg_lds_barrier();   // 5 (wait for s_d_dec/s_t/s_gm/s_v readers before next chunk)
+        if (c_idx + 1 < nc_s) wg_lds_barrier();   // 5 (wait for s_d_dec/s_t readers before next chunk)
     }
 
     float* st_out = state_f32 + st_off;
@@ -2453,39 +2755,10 @@ bool dispatch_stage23(
     return hipGetLastError() == hipSuccess;
 }
 
-}  // namespace
-
-// ============================================================================
-// Public Launchers
-// ============================================================================
-
-bool launch_gdp_wy_stage1_T(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept {
-    size_t need = 0;
-    if (!validate_args(args, need)) return false;
-    const unsigned nc = static_cast<unsigned>(gdp_wy_wmma_num_chunks(args.M));
-    // Schedule heads on grid.x so all heads sharing the same 16-token qkv rows hit L2 together.
-    const dim3 grid(static_cast<unsigned>(args.H_V), nc, 1u);
-    const EmptyConvParams fp{};
-    gdp_wy_stage1_T_c16_kernel<false><<<grid, kBlockThreads, 0, stream>>>(
-        args.qkv_convolved, args.g_f32, args.beta_f32,
-        reinterpret_cast<_Float16*>(args.T_scratch),
-        args.M, args.H_QK, args.H_V, static_cast<int>(nc), fp);
-    return hipGetLastError() == hipSuccess;
-}
-
-bool launch_gdp_wy_stage23_fused_wmma(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept {
-    size_t need = 0;
-    if (!validate_args(args, need)) return false;
-    const EmptyConvParams fp{};
-    return dispatch_stage23<false>(
-        args.qkv_convolved, args.g_f32, args.beta_f32,
-        args.T_scratch, args.scratch_bytes, args.state_f32, args.out_f32,
-        args.M, args.H_QK, args.H_V, fp, stream);
-}
-
-bool launch_gdp_wy_fused_conv_gates_c16(const GdpWyWmmaFusedArgs& args, GdpWyWmmaStream_t stream) noexcept {
-    size_t need = 0;
-    if (!validate_fused_args(args, need)) return false;
+template <typename QkvT>
+bool launch_fused_conv_gates_c16_impl(
+    const GdpWyWmmaFusedArgs& args, const QkvT* qkv_raw, GdpWyWmmaStream_t stream) noexcept
+{
     FusedConvParams fp{};
     fp.conv_w            = args.conv_w_f32;
     fp.conv_state        = args.conv_state_f32;
@@ -2517,10 +2790,17 @@ bool launch_gdp_wy_fused_conv_gates_c16(const GdpWyWmmaFusedArgs& args, GdpWyWmm
             const bool update_conv = args.update_conv_state && is_last_slice;
 
             const dim3 grid_prep(static_cast<unsigned>(args.H_V), static_cast<unsigned>(n_tblocks), 1u);
-            gdp_wy_prep_conv_gates_c16_kernel<<<grid_prep, kPrepThreads, 0, stream>>>(
-                args.qkv_raw, args.conv_state_f32, fp,
-                pl.q_p, pl.k_p, pl.v_p, pl.g_meta,
-                slice_off, sm, args.M, args.H_V, nc_s, c_per_blk, update_conv);
+            if constexpr (sizeof(QkvT) == 2) {
+                gdp_wy_prep_conv_gates_c16_bf16_kernel<<<grid_prep, kPrepThreads, 0, stream>>>(
+                    qkv_raw, args.conv_state_f32, fp,
+                    pl.q_p, pl.k_p, pl.v_p, pl.g_meta,
+                    slice_off, sm, args.M, args.H_V, nc_s, c_per_blk, update_conv);
+            } else {
+                gdp_wy_prep_conv_gates_c16_kernel<<<grid_prep, kPrepThreads, 0, stream>>>(
+                    reinterpret_cast<const float*>(qkv_raw), args.conv_state_f32, fp,
+                    pl.q_p, pl.k_p, pl.v_p, pl.g_meta,
+                    slice_off, sm, args.M, args.H_V, nc_s, c_per_blk, update_conv);
+            }
             if (hipGetLastError() != hipSuccess) return false;
 
             const dim3 grid_s1(static_cast<unsigned>(args.H_V), static_cast<unsigned>(nc_s), 1u);
@@ -2555,47 +2835,103 @@ bool launch_gdp_wy_fused_conv_gates_c16(const GdpWyWmmaFusedArgs& args, GdpWyWmm
         return true;
     }
 
-    // Fallback (H_QK != H_V or scratch_bytes < 1.72 MiB): direct fused kernels.
-    const unsigned nc = static_cast<unsigned>(gdp_wy_wmma_num_chunks(args.M));
-    const dim3 grid1(static_cast<unsigned>(args.H_V), nc, 1u);
-    gdp_wy_stage1_T_c16_kernel<true><<<grid1, kBlockThreads, 0, stream>>>(
-        args.qkv_raw, nullptr, nullptr,
-        reinterpret_cast<_Float16*>(args.T_scratch),
-        args.M, args.H_QK, args.H_V, static_cast<int>(nc), fp);
-    if (hipGetLastError() != hipSuccess) return false;
+    if constexpr (sizeof(QkvT) == sizeof(float)) {
+        // Fallback (H_QK != H_V or scratch_bytes < 1.72 MiB): direct fused kernels.
+        const float* qkv_f32 = reinterpret_cast<const float*>(qkv_raw);
+        const unsigned nc = static_cast<unsigned>(gdp_wy_wmma_num_chunks(args.M));
+        const dim3 grid1(static_cast<unsigned>(args.H_V), nc, 1u);
+        gdp_wy_stage1_T_c16_kernel<true><<<grid1, kBlockThreads, 0, stream>>>(
+            qkv_f32, nullptr, nullptr,
+            reinterpret_cast<_Float16*>(args.T_scratch),
+            args.M, args.H_QK, args.H_V, static_cast<int>(nc), fp);
+        if (hipGetLastError() != hipSuccess) return false;
 
-    if (!dispatch_stage23<true>(
-            args.qkv_raw, nullptr, nullptr,
-            args.T_scratch, args.scratch_bytes, args.state_f32, args.out_f32,
-            args.M, args.H_QK, args.H_V, fp, stream)) {
+        if (!dispatch_stage23<true>(
+                qkv_f32, nullptr, nullptr,
+                args.T_scratch, args.scratch_bytes, args.state_f32, args.out_f32,
+                args.M, args.H_QK, args.H_V, fp, stream)) {
+            return false;
+        }
+
+        if (args.update_conv_state) {
+            const int C = args.H_QK * kDK + args.H_QK * kRV * kDK + args.H_V * kRV * kDV;
+            const unsigned blocks = static_cast<unsigned>((C + 255) / 256);
+            gdp_wy_update_conv_state_k4_kernel<<<blocks, 256, 0, stream>>>(
+                qkv_f32, args.conv_state_f32, args.M, C);
+            if (hipGetLastError() != hipSuccess) return false;
+        }
+
+        if (args.z_gate_f32 != nullptr) {
+            const bool norm_aligned =
+                (((reinterpret_cast<uintptr_t>(args.out_f32) | reinterpret_cast<uintptr_t>(args.z_gate_f32) |
+                   (args.o_norm_w ? reinterpret_cast<uintptr_t>(args.o_norm_w) : 0u)) & 7u) == 0u);
+            if (norm_aligned) {
+                const int total_pairs = args.M * args.H_V;
+                const unsigned blocks = static_cast<unsigned>((total_pairs + 7) >> 3);
+                gdp_wy_mamba2_gate_and_norm_dv64_v2_kernel<<<blocks, 256, 0, stream>>>(
+                    args.out_f32, args.z_gate_f32, args.o_norm_w, total_pairs, args.H_V, args.norm_eps);
+            } else {
+                const dim3 gridn(static_cast<unsigned>(args.M), static_cast<unsigned>(args.H_V), 1u);
+                gdp_wy_mamba2_gate_and_norm_dv64_kernel<<<gridn, 64, 0, stream>>>(
+                    args.out_f32, args.z_gate_f32, args.o_norm_w, args.M, args.H_V, args.norm_eps);
+            }
+            if (hipGetLastError() != hipSuccess) return false;
+        }
+        return true;
+    } else {
+        // BF16 input is supported only on the prep-slice path; direct fused fallback
+        // kernels take FP32 QKV and are not used when scratch is too small or H_QK != H_V.
         return false;
     }
+}
 
-    if (args.update_conv_state) {
-        const int C = args.H_QK * kDK + args.H_QK * kRV * kDK + args.H_V * kRV * kDV;
-        const unsigned blocks = static_cast<unsigned>((C + 255) / 256);
-        gdp_wy_update_conv_state_k4_kernel<<<blocks, 256, 0, stream>>>(
-            args.qkv_raw, args.conv_state_f32, args.M, C);
-        if (hipGetLastError() != hipSuccess) return false;
-    }
+}  // namespace
 
-    if (args.z_gate_f32 != nullptr) {
-        const bool norm_aligned =
-            (((reinterpret_cast<uintptr_t>(args.out_f32) | reinterpret_cast<uintptr_t>(args.z_gate_f32) |
-               (args.o_norm_w ? reinterpret_cast<uintptr_t>(args.o_norm_w) : 0u)) & 7u) == 0u);
-        if (norm_aligned) {
-            const int total_pairs = args.M * args.H_V;
-            const unsigned blocks = static_cast<unsigned>((total_pairs + 7) >> 3);
-            gdp_wy_mamba2_gate_and_norm_dv64_v2_kernel<<<blocks, 256, 0, stream>>>(
-                args.out_f32, args.z_gate_f32, args.o_norm_w, total_pairs, args.H_V, args.norm_eps);
-        } else {
-            const dim3 gridn(static_cast<unsigned>(args.M), static_cast<unsigned>(args.H_V), 1u);
-            gdp_wy_mamba2_gate_and_norm_dv64_kernel<<<gridn, 64, 0, stream>>>(
-                args.out_f32, args.z_gate_f32, args.o_norm_w, args.M, args.H_V, args.norm_eps);
-        }
-        if (hipGetLastError() != hipSuccess) return false;
-    }
-    return true;
+// ============================================================================
+// Public Launchers
+// ============================================================================
+
+bool launch_gdp_wy_stage1_T(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept {
+    size_t need = 0;
+    if (!validate_args(args, need)) return false;
+    const unsigned nc = static_cast<unsigned>(gdp_wy_wmma_num_chunks(args.M));
+    // Schedule heads on grid.x so all heads sharing the same 16-token qkv rows hit L2 together.
+    const dim3 grid(static_cast<unsigned>(args.H_V), nc, 1u);
+    const EmptyConvParams fp{};
+    gdp_wy_stage1_T_c16_kernel<false><<<grid, kBlockThreads, 0, stream>>>(
+        args.qkv_convolved, args.g_f32, args.beta_f32,
+        reinterpret_cast<_Float16*>(args.T_scratch),
+        args.M, args.H_QK, args.H_V, static_cast<int>(nc), fp);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool launch_gdp_wy_stage23_fused_wmma(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept {
+    size_t need = 0;
+    if (!validate_args(args, need)) return false;
+    const EmptyConvParams fp{};
+    return dispatch_stage23<false>(
+        args.qkv_convolved, args.g_f32, args.beta_f32,
+        args.T_scratch, args.scratch_bytes, args.state_f32, args.out_f32,
+        args.M, args.H_QK, args.H_V, fp, stream);
+}
+
+bool launch_gdp_wy_fused_conv_gates_c16(const GdpWyWmmaFusedArgs& args, GdpWyWmmaStream_t stream) noexcept {
+    size_t need = 0;
+    if (!validate_fused_args(args, need)) return false;
+    return launch_fused_conv_gates_c16_impl<float>(args, args.qkv_raw, stream);
+}
+
+bool launch_gdp_wy_fused_conv_gates_c16_bf16(
+    const GdpWyWmmaFusedArgs& args, const void* qkv_bf16, GdpWyWmmaStream_t stream) noexcept
+{
+    if (qkv_bf16 == nullptr) return false;
+    if ((reinterpret_cast<uintptr_t>(qkv_bf16) & 15u) != 0u) return false;
+    GdpWyWmmaFusedArgs tmp = args;
+    tmp.qkv_raw = static_cast<const float*>(qkv_bf16);
+    size_t need = 0;
+    if (!validate_fused_args(tmp, need)) return false;
+    return launch_fused_conv_gates_c16_impl<uint16_t>(
+        args, static_cast<const uint16_t*>(qkv_bf16), stream);
 }
 
 }  // namespace gdp_wy_wmma

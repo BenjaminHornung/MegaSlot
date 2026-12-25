@@ -824,6 +824,193 @@ void test_real_nvme_ssd_bench() {
 #endif
 }
 
+// ============================================================================
+// Test 7: ClosedForm-EXL3 Sylvester L-4 idx_wq_b Safetensors + Parity + Latency
+// ============================================================================
+
+void test_sylvester_l4_predictor() {
+    static_assert(src_block_for_dsa_layer(0) == 0 && target_block_for_dsa_layer(0) == 3);
+    static_assert(src_block_for_dsa_layer(1) == 3 && target_block_for_dsa_layer(1) == 7);
+    static_assert(src_block_for_dsa_layer(2) == 8 && target_block_for_dsa_layer(2) == 12);
+    static_assert(src_block_for_dsa_layer(3) == 13 && target_block_for_dsa_layer(3) == 17);
+    static_assert(src_block_for_dsa_layer(4) == 18 && target_block_for_dsa_layer(4) == 22);
+    static_assert(src_block_for_dsa_layer(5) == 23 && target_block_for_dsa_layer(5) == 27);
+    static_assert(src_block_for_dsa_layer(6) == 28 && target_block_for_dsa_layer(6) == 32);
+    static_assert(src_block_for_dsa_layer(7) == 32 && target_block_for_dsa_layer(7) == 36);
+    static_assert(src_block_for_dsa_layer(-1) == -1 && src_block_for_dsa_layer(8) == -1);
+    static_assert(target_block_for_dsa_layer(-1) == -1 && target_block_for_dsa_layer(8) == -1);
+
+    // Fail-closed on absent path.
+    {
+        MFlashSylvesterL4Predictor bad;
+        std::string err;
+        require(!bad.load_safetensors("/tmp/nonexistent_w31b3_sylvester.safetensors", &err),
+                "missing safetensors path should fail closed");
+        require(!bad.loaded() && bad.total_bytes() == 0u && !err.empty(),
+                "failed load left dirty state");
+    }
+
+    const char* env_path = std::getenv("NEFON_MFLASHKV_L4_WQ_PATH");
+    const std::string st_path = (env_path && env_path[0])
+        ? std::string(env_path)
+        : std::string("/mnt/c/AI/models/core_v7_sprint2_artifacts/mflashkv_l4_sylvester_out/mflashkv_l4_idx_wq_b.safetensors");
+    std::FILE* probe = std::fopen(st_path.c_str(), "rb");
+    if (probe == nullptr) {
+        std::printf("[SKIP] Test 7: Sylvester L-4 safetensors not found at %s\n", st_path.c_str());
+        return;
+    }
+    std::fclose(probe);
+
+    MFlashSylvesterL4Predictor pred;
+    std::string err;
+    require(pred.load_safetensors(st_path, &err), err.c_str());
+    require(pred.loaded(), "Sylvester predictor not marked loaded");
+    require(pred.num_layers() == kCoreV7DsaLayers, "Sylvester num_layers != 8");
+    require(pred.total_bytes() == kSylvesterTotalBytes, "Sylvester total_bytes != 24 MiB");
+
+    // Verify all 8 tensors are finite with non-zero Frobenius norm.
+    std::array<double, kCoreV7DsaLayers> fro_norms{};
+    for (int l = 0; l < static_cast<int>(kCoreV7DsaLayers); ++l) {
+        const uint16_t* w = pred.layer_weights_bf16(l);
+        require(w != nullptr, "layer_weights_bf16 returned null");
+        double sq = 0.0;
+        for (std::size_t i = 0u; i < kSylvesterLayerElems; ++i) {
+            const float v = bf16_to_f32(w[i]);
+            require(std::isfinite(v), "non-finite BF16 weight in Sylvester artifact");
+            sq += static_cast<double>(v) * static_cast<double>(v);
+        }
+        fro_norms[static_cast<std::size_t>(l)] = std::sqrt(sq);
+        require(fro_norms[static_cast<std::size_t>(l)] > 1.0, "unexpectedly small Sylvester Frobenius norm");
+    }
+
+    // Scalar FP64 parity check across all 8 layers (max_abs_err < 1e-5).
+    std::mt19937 rng(31337u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    alignas(64) float h_src[kSylvesterInDim];
+    for (std::size_t k = 0u; k < kSylvesterInDim; ++k) h_src[k] = nd(rng);
+    alignas(64) float q_got[kSylvesterOutDim];
+    alignas(64) float q_ref[kSylvesterOutDim];
+    alignas(64) float q_ref_l0[kSylvesterOutDim];
+    double global_max_err = 0.0;
+    for (int l = 0; l < static_cast<int>(kCoreV7DsaLayers); ++l) {
+        require(pred.predict_l4_query(l, h_src, q_got), "predict_l4_query failed");
+        const uint16_t* w = pred.layer_weights_bf16(l);
+        double layer_max_err = 0.0;
+        for (std::size_t r = 0u; r < kSylvesterOutDim; ++r) {
+            double acc = 0.0;
+            const uint16_t* wr = w + r * kSylvesterInDim;
+            for (std::size_t k = 0u; k < kSylvesterInDim; ++k) {
+                acc += static_cast<double>(bf16_to_f32(wr[k])) * static_cast<double>(h_src[k]);
+            }
+            q_ref[r] = static_cast<float>(acc);
+            if (l == 0) q_ref_l0[r] = q_ref[r];
+            const double e = std::fabs(static_cast<double>(q_got[r]) - acc);
+            if (e > layer_max_err) layer_max_err = e;
+        }
+        if (layer_max_err > global_max_err) global_max_err = layer_max_err;
+        require(layer_max_err < 1e-5, "Sylvester GEMV max_abs_err >= 1e-5 vs FP64 reference");
+    }
+
+    // Warm L3 latency benchmark (round-robin across all 8 layers + single-layer hot L3).
+    constexpr int kBenchIters = 200;
+    volatile float sink = 0.0f;
+    for (int w = 0; w < 16; ++w) {
+        (void)pred.predict_l4_query(w & 7, h_src, q_got);
+        sink += q_got[0];
+    }
+    std::vector<double> rr_us(kBenchIters, 0.0);
+    for (int i = 0; i < kBenchIters; ++i) {
+        const int l = i & 7;
+        const auto t0 = SteadyClock::now();
+        (void)pred.predict_l4_query(l, h_src, q_got);
+        rr_us[static_cast<std::size_t>(i)] = elapsed_us(t0, SteadyClock::now());
+        sink += q_got[i & 511];
+    }
+    double rr_sum = 0.0;
+    for (double x : rr_us) rr_sum += x;
+    std::sort(rr_us.begin(), rr_us.end());
+    const double rr_avg = rr_sum / static_cast<double>(kBenchIters);
+    const double rr_p50 = rr_us[static_cast<std::size_t>(kBenchIters / 2)];
+    const double rr_p99 = rr_us[static_cast<std::size_t>((kBenchIters * 99) / 100)];
+
+    std::vector<double> hot_us(kBenchIters, 0.0);
+    for (int i = 0; i < kBenchIters; ++i) {
+        const auto t0 = SteadyClock::now();
+        (void)pred.predict_l4_query(0, h_src, q_got);
+        hot_us[static_cast<std::size_t>(i)] = elapsed_us(t0, SteadyClock::now());
+        sink += q_got[i & 511];
+    }
+    double hot_sum = 0.0;
+    for (double x : hot_us) hot_sum += x;
+    std::sort(hot_us.begin(), hot_us.end());
+    const double hot_avg = hot_sum / static_cast<double>(kBenchIters);
+    const double hot_p50 = hot_us[static_cast<std::size_t>(kBenchIters / 2)];
+    const double hot_p99 = hot_us[static_cast<std::size_t>((kBenchIters * 99) / 100)];
+    (void)sink;
+
+    // End-to-end MFlashKvRuntime::issue_lookahead_from_hidden smoke test (real weights!).
+    {
+        constexpr std::size_t kPages = 256u;
+        Ddr5Tier ddr;
+        require(ddr.allocate(kPages, false), "rt Ddr5Tier alloc failed");
+        MFlashPageIndex idx(kPages);
+        for (std::size_t p = 0u; p < kPages; ++p) {
+            float v[kIndexDim];
+            for (std::size_t d = 0u; d < kIndexDim; ++d) v[d] = nd(rng);
+            idx.set_from_f32(p, v, 0.05f);
+            ddr.data()[p].header.magic = kPageMagic;
+            ddr.data()[p].header.page_id = static_cast<uint32_t>(p);
+            ddr.data()[p].header.valid_tokens = 16u;
+        }
+        LookaheadConfig lcfg{};
+        lcfg.base_p = 32u;
+        lcfg.min_p = 32u;
+        lcfg.max_p = 32u;
+        lcfg.scan_threads = 1u;
+        MFlashLookaheadPredictor la(lcfg);
+        MFlashClockPageCache cache(128u);
+        AsyncPrefetchQueue ioq(2u);
+        MFlashKvRuntime rt(&la, &cache, &ioq);
+        std::string rerr;
+        require(rt.try_load_sylvester_l4(st_path, &rerr), rerr.c_str());
+        require(rt.has_sylvester_l4(), "runtime Sylvester not loaded");
+
+        const float iw4[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+        std::vector<uint32_t> pref_ids, fetch_ids, pin_slots;
+        std::vector<MFlashKvPage4K*> fetch_dsts;
+        alignas(64) float q_rt[kSylvesterOutDim];
+        PageReadFn read_fn = [&ddr](uint32_t pid, MFlashKvPage4K* dst) -> bool {
+            return ddr.read_page(pid, dst);
+        };
+        auto h = rt.issue_lookahead_from_hidden(
+            0, 7u, h_src, iw4, idx, kPages, 32u, read_fn,
+            pref_ids, fetch_ids, fetch_dsts, pin_slots, q_rt);
+        auto wr = ioq.wait_batch(h, 1200.0);
+        require(pref_ids.size() == 32u && wr.pages_failed == 0u,
+                "runtime issue_lookahead_from_hidden failed");
+        double rt_err = 0.0;
+        for (std::size_t r = 0u; r < kSylvesterOutDim; ++r) {
+            const double e = std::fabs(static_cast<double>(q_rt[r]) - static_cast<double>(q_ref_l0[r]));
+            if (e > rt_err) rt_err = e;
+        }
+        require(rt_err < 1e-5, "runtime q_pred mismatch vs layer-0 FP64 reference");
+        cache.unpin_batch(pin_slots.data(), pin_slots.size());
+        require(cache.stats().pinned_pages == 0u, "runtime left pinned pages");
+    }
+
+    std::printf(
+        "[PASS] Test 7: Sylvester L-4 idx_wq_b (real 24.00 MiB BF16, 8x[512,3072]):\n"
+        "       Frobenius norms: [%.2f, %.2f, %.2f, %.2f, %.2f, %.2f, %.2f, %.2f]\n"
+        "       FP64 parity    : max_abs_err=%.3e (< 1e-5)\n"
+        "       GEMV 1-thread  : round-robin(24MiB) avg=%.1f us (p50=%.1f, p99=%.1f) | "
+        "hot-L3(3MiB) avg=%.1f us (p50=%.1f, p99=%.1f)\n",
+        fro_norms[0], fro_norms[1], fro_norms[2], fro_norms[3],
+        fro_norms[4], fro_norms[5], fro_norms[6], fro_norms[7],
+        global_max_err,
+        rr_avg, rr_p50, rr_p99,
+        hot_avg, hot_p50, hot_p99);
+}
+
 } // namespace
 
 int main() {
@@ -833,6 +1020,7 @@ int main() {
     bench_ddr5_scale("1M", 65536u, 2048u, 50);
     bench_ddr5_scale("8M (1-layer)", 524288u, 2048u, 40);
     test_real_nvme_ssd_bench();
-    std::printf("[ALL PASS] W30B-MFlashKV unit + real DDR5/NVMe benchmarks complete.\n");
+    test_sylvester_l4_predictor();
+    std::printf("[ALL PASS] W30B-MFlashKV + W31B-3 Sylvester L-4 unit + benchmarks complete.\n");
     return 0;
 }

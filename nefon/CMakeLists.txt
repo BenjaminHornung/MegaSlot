@@ -155,6 +155,7 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_opus_k1_moe_wmma.cu
         csrc/nemochonk/nemochonk_opus_k2_int4_scan.cu
         csrc/nemochonk/nemochonk_opus_k3_fused_norm_wht.cu
+        csrc/nemochonk/nemochonk_dfly21_drafter.cu
         PROPERTIES
             LANGUAGE HIP
             COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0>"
@@ -184,7 +185,8 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_gdp_wy_wmma.cu
         csrc/nemochonk/nemochonk_opus_k1_moe_wmma.cu
         csrc/nemochonk/nemochonk_opus_k2_int4_scan.cu
-        csrc/nemochonk/nemochonk_opus_k3_fused_norm_wht.cu)
+        csrc/nemochonk/nemochonk_opus_k3_fused_norm_wht.cu
+        csrc/nemochonk/nemochonk_dfly21_drafter.cu)
     target_include_directories(nefon_core BEFORE PUBLIC ${NEFON_HIP_COMPAT_DIR})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
     target_compile_definitions(nefon_core PUBLIC
@@ -1210,6 +1212,27 @@ if(BUILD_TESTING)
     endif()
     target_link_libraries(test_mflashkv_unit PRIVATE Threads::Threads)
     add_test(NAME test_mflashkv_unit COMMAND test_mflashkv_unit)
+
+    add_executable(test_dfly21_drafter_unit tests/test_dfly21_drafter_unit.cpp)
+    target_include_directories(test_dfly21_drafter_unit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_dfly21_drafter_unit PRIVATE Threads::Threads)
+    add_test(NAME test_dfly21_drafter_unit COMMAND test_dfly21_drafter_unit)
+
+    add_executable(test_wp11_12_frontiers_unit tests/test_wp11_12_frontiers_unit.cpp)
+    target_include_directories(test_wp11_12_frontiers_unit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_wp11_12_frontiers_unit PRIVATE Threads::Threads)
+    add_test(NAME test_wp11_12_frontiers_unit COMMAND test_wp11_12_frontiers_unit)
+
+    add_executable(test_causal_bucket_indexer_unit tests/test_causal_bucket_indexer_unit.cpp)
+    target_include_directories(test_causal_bucket_indexer_unit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        target_compile_options(test_causal_bucket_indexer_unit PRIVATE -march=native)
+    endif()
+    target_link_libraries(test_causal_bucket_indexer_unit PRIVATE Threads::Threads)
+    add_test(NAME test_causal_bucket_indexer_unit COMMAND test_causal_bucket_indexer_unit)
 
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)

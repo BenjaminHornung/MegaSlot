@@ -35,6 +35,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -85,6 +87,219 @@
 #else
 #define NC_MFLASH_HAS_AVX2 0
 #endif
+
+#ifndef NEMOCHONK_CPU_VCACHE_PIN_HPP
+#define NEMOCHONK_CPU_VCACHE_PIN_HPP
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+#if defined(__linux__)
+#include <dirent.h>
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#endif
+
+// Header-only 7950X3D CCD0 3D V-Cache thread pinning (NEFON_PIN_CCD0=0|1, default 0).
+// Dynamically selects online CPUs in the largest L3 cache cluster from sysfs; no-op unless
+// NEFON_PIN_CCD0=1, sysfs is available, and >=2 distinct L3 sizes exist (heterogeneous X3D CCDs).
+namespace hf::nemochonk::cpu_pin {
+
+struct VcacheCcdInfo {
+    bool detected = false;
+    bool hetero = false;
+    long long max_l3_kib = 0;
+    int distinct_l3_sizes = 0;
+    std::vector<int> cpus;
+};
+
+inline bool pin_env_enabled() noexcept {
+    static const bool on = []() {
+        const char* s = std::getenv("NEFON_PIN_CCD0");
+        if (!s || !s[0]) return false;
+        if (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F') return false;
+        return true;
+    }();
+    return on;
+}
+
+#if defined(__linux__)
+namespace detail {
+inline long long parse_l3_size_kib(const char* text) noexcept {
+    if (!text) return -1;
+    const char* p = text;
+    while (*p == ' ' || *p == '\t') ++p;
+    long long v = 0;
+    bool any = false;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; any = true; }
+    if (!any) return -1;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p == 'K' || *p == 'k') return v;
+    if (*p == 'M' || *p == 'm') return v * 1024;
+    if (*p == 'G' || *p == 'g') return v * 1024 * 1024;
+    return (*p == '\0' || *p == '\n' || *p == '\r') ? (v / 1024) : -1;
+}
+inline bool read_file_line(const char* path, char* buf, size_t cap) noexcept {
+    if (!path || !buf || cap == 0) return false;
+    FILE* f = std::fopen(path, "r");
+    if (!f) return false;
+    const bool ok = std::fgets(buf, static_cast<int>(cap), f) != nullptr;
+    std::fclose(f);
+    return ok;
+}
+inline bool read_cpu_online(const char* cpu_dir) noexcept {
+    char path[2048];
+    char buf[64];
+    std::snprintf(path, sizeof(path), "%s/online", cpu_dir);
+    if (!read_file_line(path, buf, sizeof(buf))) return true; // cpu0 has no online file
+    return std::atoi(buf) != 0;
+}
+inline void parse_cpu_list(const char* text, std::vector<int>& out) noexcept {
+    if (!text) return;
+    const char* p = text;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\n' || *p == '\r') ++p;
+        if (!*p) break;
+        char* end = nullptr;
+        long a = std::strtol(p, &end, 10);
+        if (end == p) break;
+        p = end;
+        long b = a;
+        if (*p == '-') {
+            ++p;
+            b = std::strtol(p, &end, 10);
+            if (end == p) break;
+            p = end;
+        }
+        if (a < 0) a = 0;
+        if (b > CPU_SETSIZE - 1) b = CPU_SETSIZE - 1;
+        for (long c = a; c <= b && out.size() < static_cast<size_t>(CPU_SETSIZE); ++c) {
+            out.push_back(static_cast<int>(c));
+        }
+        if (*p == ':') {
+            while (*p && *p != ',') ++p;
+        }
+    }
+}
+} // namespace detail
+
+inline VcacheCcdInfo detect_vcache_ccd(const char* cpu_root = "/sys/devices/system/cpu") noexcept {
+    VcacheCcdInfo info;
+    DIR* dir = opendir(cpu_root);
+    if (!dir) return info;
+    struct Entry { int cpu; long long kib; std::vector<int> shared; };
+    std::vector<Entry> entries;
+    std::vector<int> online_cpus;
+    std::vector<long long> sizes;
+    while (dirent* de = readdir(dir)) {
+        const char* name = de->d_name;
+        if (name[0] != 'c' || name[1] != 'p' || name[2] != 'u') continue;
+        char* endp = nullptr;
+        const long cpu = std::strtol(name + 3, &endp, 10);
+        if (endp == name + 3 || *endp != '\0' || cpu < 0 || cpu >= CPU_SETSIZE) continue;
+        char cpu_path[1024];
+        char path[2048];
+        char line[128];
+        std::snprintf(cpu_path, sizeof(cpu_path), "%s/%s", cpu_root, name);
+        if (!detail::read_cpu_online(cpu_path)) continue;
+        online_cpus.push_back(static_cast<int>(cpu));
+        std::snprintf(path, sizeof(path), "%s/cache/index3/size", cpu_path);
+        if (!detail::read_file_line(path, line, sizeof(line))) continue;
+        const long long kib = detail::parse_l3_size_kib(line);
+        if (kib <= 0) continue;
+        Entry e;
+        e.cpu = static_cast<int>(cpu);
+        e.kib = kib;
+        std::snprintf(path, sizeof(path), "%s/cache/index3/shared_cpu_list", cpu_path);
+        if (detail::read_file_line(path, line, sizeof(line))) detail::parse_cpu_list(line, e.shared);
+        entries.push_back(std::move(e));
+        if (std::find(sizes.begin(), sizes.end(), kib) == sizes.end()) sizes.push_back(kib);
+    }
+    closedir(dir);
+    info.distinct_l3_sizes = static_cast<int>(sizes.size());
+    if (entries.empty() || sizes.size() < 2) {
+        if (!entries.empty()) info.max_l3_kib = *std::max_element(sizes.begin(), sizes.end());
+        return info;
+    }
+    info.hetero = true;
+    info.max_l3_kib = *std::max_element(sizes.begin(), sizes.end());
+    std::vector<int> mask;
+    for (const auto& e : entries) {
+        if (e.kib != info.max_l3_kib) continue;
+        mask.push_back(e.cpu);
+        for (int c : e.shared) {
+            if (std::find(online_cpus.begin(), online_cpus.end(), c) != online_cpus.end()) mask.push_back(c);
+        }
+    }
+    std::sort(mask.begin(), mask.end());
+    mask.erase(std::unique(mask.begin(), mask.end()), mask.end());
+    info.cpus = std::move(mask);
+    info.detected = !info.cpus.empty();
+    return info;
+}
+#else
+inline VcacheCcdInfo detect_vcache_ccd(const char* = nullptr) noexcept { return VcacheCcdInfo{}; }
+#endif
+
+inline const VcacheCcdInfo& vcache_ccd_info() noexcept {
+    static const VcacheCcdInfo info = detect_vcache_ccd();
+    return info;
+}
+
+inline void log_vcache_pin_once(const VcacheCcdInfo& info, bool pinned, int rc) noexcept {
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true, std::memory_order_relaxed)) return;
+    if (pinned && info.detected) {
+        std::fprintf(stderr, "[ccd0-pin] pinned workers to %zu CPUs with max L3=%lldK\n",
+                     info.cpus.size(), info.max_l3_kib);
+    } else if (info.detected) {
+        std::fprintf(stderr, "[ccd0-pin] pinning failed (rc=%d); max L3=%lldK CPUs=%zu\n",
+                     rc, info.max_l3_kib, info.cpus.size());
+    } else {
+        std::fprintf(stderr,
+                     "[ccd0-pin] NEFON_PIN_CCD0=1: no heterogeneous L3 CCD detected "
+                     "(max L3=%lldK, distinct=%d); leaving affinity unchanged\n",
+                     info.max_l3_kib, info.distinct_l3_sizes);
+    }
+}
+
+// Pins the calling worker thread to the union CPU mask of the largest-L3 cluster (CCD0),
+// allowing free OS scheduling inside that CCD while preventing migration to CCD1.
+inline bool pin_current_thread_to_vcache_ccd(int worker_slot = -1) noexcept {
+#if defined(__linux__)
+    (void)worker_slot;
+    if (!pin_env_enabled()) return false;
+    const VcacheCcdInfo& info = vcache_ccd_info();
+    if (!info.detected) {
+        log_vcache_pin_once(info, false, 0);
+        return false;
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    int nset = 0;
+    for (int c : info.cpus) {
+        if (c >= 0 && c < CPU_SETSIZE) {
+            CPU_SET(c, &set);
+            ++nset;
+        }
+    }
+    if (nset == 0) {
+        log_vcache_pin_once(info, false, 0);
+        return false;
+    }
+    const int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &set);
+    log_vcache_pin_once(info, rc == 0, rc);
+    return rc == 0;
+#else
+    (void)worker_slot;
+    return false;
+#endif
+}
+
+} // namespace hf::nemochonk::cpu_pin
+#endif // NEMOCHONK_CPU_VCACHE_PIN_HPP
 
 namespace hf::nemochonk::mflashkv {
 
@@ -753,7 +968,10 @@ public:
                 for (std::size_t t = 1u; t < eff_thr; ++t) {
                     const std::size_t b_rel = t * chunk;
                     const std::size_t e_rel = std::min(total, b_rel + chunk);
-                    if (b_rel < e_rel) workers.emplace_back([&, t, b_rel, e_rel]() { task(&ctx, t, b_rel, e_rel); });
+                    if (b_rel < e_rel) workers.emplace_back([&, t, b_rel, e_rel]() {
+                        hf::nemochonk::cpu_pin::pin_current_thread_to_vcache_ccd(static_cast<int>(t));
+                        task(&ctx, t, b_rel, e_rel);
+                    });
                 }
                 task(&ctx, 0u, 0u, std::min(total, chunk));
                 for (auto& w : workers) w.join();
@@ -912,7 +1130,10 @@ public:
                     const std::size_t b = scan_begin + t * chunk;
                     const std::size_t e = std::min(scan_end, b + chunk);
                     if (b < e) {
-                        workers.emplace_back([&, t, b, e]() { scan_range(t, b, e); });
+                        workers.emplace_back([&, t, b, e]() {
+                            hf::nemochonk::cpu_pin::pin_current_thread_to_vcache_ccd(static_cast<int>(t));
+                            scan_range(t, b, e);
+                        });
                     } else {
                         scratch_heaps_[t].clear();
                     }
@@ -1817,7 +2038,10 @@ public:
     {
         workers_.reserve(num_threads_);
         for (std::size_t i = 0u; i < num_threads_; ++i) {
-            workers_.emplace_back([this]() { worker_loop(); });
+            workers_.emplace_back([this, i]() {
+                hf::nemochonk::cpu_pin::pin_current_thread_to_vcache_ccd(static_cast<int>(i));
+                worker_loop();
+            });
         }
     }
 
@@ -1969,6 +2193,718 @@ private:
     double                  total_exposed_us_ = 0.0;
     double                  max_wall_us_ = 0.0;
     double                  max_exposed_us_ = 0.0;
+};
+
+// ============================================================================
+// 5. ClosedForm-EXL3 Sylvester L-4 idx_wq_b Predictor (24.0 MiB BF16)
+// ============================================================================
+// Exact Core v7 mapping (verified against mflashkv_l4_idx_wq_b_meta.json and
+// nemochonk-lab/scripts/train_mflashkv_l4_indexer_g4.py:score_layer):
+//   ord   src_block  target_block  sublayer  export_key
+//    0       0            3            5     layers.5.attention.indexer.l4_wq_b.weight
+//    1       3            7           12     layers.12.attention.indexer.l4_wq_b.weight
+//    2       8           12           21     layers.21.attention.indexer.l4_wq_b.weight
+//    3      13           17           30     layers.30.attention.indexer.l4_wq_b.weight
+//    4      18           22           39     layers.39.attention.indexer.l4_wq_b.weight
+//    5      23           27           48     layers.48.attention.indexer.l4_wq_b.weight
+//    6      28           32           57     layers.57.attention.indexer.l4_wq_b.weight
+//    7      32           36           64     layers.64.attention.indexer.l4_wq_b.weight
+//
+// Forward convention:
+//   h_src_normed = q_input_norm_L(h_src)    (frozen target-layer q_input_norm on detached h_src)
+//   q_pred[4,128] = W_l4[512,3072] @ h_src_normed   (raw idx_wq_b query space; NO RoPE/WHT baked in)
+//   iw[4]         = weights_proj_L(h_src) * (4 * 128)^(-0.5)   (iw_mode = "src")
+
+inline constexpr std::size_t kSylvesterInDim      = 3072u;
+inline constexpr std::size_t kSylvesterOutHeads   = 4u;
+inline constexpr std::size_t kSylvesterHeadDim    = 128u;
+inline constexpr std::size_t kSylvesterOutDim     = kSylvesterOutHeads * kSylvesterHeadDim; // 512
+inline constexpr std::size_t kSylvesterLayerElems = kSylvesterOutDim * kSylvesterInDim;     // 1,572,864
+inline constexpr std::size_t kSylvesterLayerBytes = kSylvesterLayerElems * sizeof(uint16_t); // 3.0 MiB
+inline constexpr std::size_t kSylvesterTotalBytes = kCoreV7DsaLayers * kSylvesterLayerBytes; // 24.0 MiB
+
+inline constexpr std::array<int, kCoreV7DsaLayers> kSylvesterSrcBlocks    = {0, 3, 8, 13, 18, 23, 28, 32};
+inline constexpr std::array<int, kCoreV7DsaLayers> kSylvesterTargetBlocks = {3, 7, 12, 17, 22, 27, 32, 36};
+inline constexpr std::array<int, kCoreV7DsaLayers> kSylvesterSublayers    = {5, 12, 21, 30, 39, 48, 57, 64};
+
+inline constexpr int src_block_for_dsa_layer(int dsa_layer_idx) noexcept {
+    return (dsa_layer_idx >= 0 && dsa_layer_idx < static_cast<int>(kCoreV7DsaLayers))
+        ? kSylvesterSrcBlocks[static_cast<std::size_t>(dsa_layer_idx)]
+        : -1;
+}
+
+inline constexpr int target_block_for_dsa_layer(int dsa_layer_idx) noexcept {
+    return (dsa_layer_idx >= 0 && dsa_layer_idx < static_cast<int>(kCoreV7DsaLayers))
+        ? kSylvesterTargetBlocks[static_cast<std::size_t>(dsa_layer_idx)]
+        : -1;
+}
+
+inline constexpr int sublayer_for_dsa_layer(int dsa_layer_idx) noexcept {
+    return (dsa_layer_idx >= 0 && dsa_layer_idx < static_cast<int>(kCoreV7DsaLayers))
+        ? kSylvesterSublayers[static_cast<std::size_t>(dsa_layer_idx)]
+        : -1;
+}
+
+inline float bf16_to_f32(uint16_t bits) noexcept {
+    const uint32_t u = static_cast<uint32_t>(bits) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+namespace detail {
+
+class MiniJsonCursor {
+public:
+    MiniJsonCursor(const char* data, std::size_t len) noexcept : p_(data), end_(data + len) {}
+
+    void skip_ws() noexcept {
+        while (p_ < end_ && (*p_ == ' ' || *p_ == '\t' || *p_ == '\r' || *p_ == '\n')) ++p_;
+    }
+
+    bool consume(char ch) noexcept {
+        skip_ws();
+        if (p_ < end_ && *p_ == ch) {
+            ++p_;
+            return true;
+        }
+        return false;
+    }
+
+    bool parse_string(std::string& out) {
+        skip_ws();
+        if (p_ >= end_ || *p_ != '"') return false;
+        ++p_;
+        out.clear();
+        while (p_ < end_) {
+            const char c = *p_++;
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p_ >= end_) return false;
+                const char e = *p_++;
+                switch (e) {
+                    case '"':  out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/':  out.push_back('/'); break;
+                    case 'b':  out.push_back('\b'); break;
+                    case 'f':  out.push_back('\f'); break;
+                    case 'n':  out.push_back('\n'); break;
+                    case 'r':  out.push_back('\r'); break;
+                    case 't':  out.push_back('\t'); break;
+                    case 'u':
+                        if (end_ - p_ < 4) return false;
+                        out.push_back('?');
+                        p_ += 4;
+                        break;
+                    default:
+                        return false;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool parse_u64(uint64_t& out) noexcept {
+        skip_ws();
+        if (p_ >= end_ || *p_ < '0' || *p_ > '9') return false;
+        uint64_t v = 0u;
+        while (p_ < end_ && *p_ >= '0' && *p_ <= '9') {
+            const uint64_t d = static_cast<uint64_t>(*p_ - '0');
+            if (v > (std::numeric_limits<uint64_t>::max() - d) / 10u) return false;
+            v = v * 10u + d;
+            ++p_;
+        }
+        out = v;
+        return true;
+    }
+
+    bool skip_value(int depth = 0) {
+        if (depth > 32) return false;
+        skip_ws();
+        if (p_ >= end_) return false;
+        const char c = *p_;
+        if (c == '"') {
+            std::string tmp;
+            return parse_string(tmp);
+        }
+        if (c == '{') {
+            ++p_;
+            if (consume('}')) return true;
+            std::string k;
+            for (;;) {
+                if (!parse_string(k) || !consume(':') || !skip_value(depth + 1)) return false;
+                if (consume('}')) return true;
+                if (!consume(',')) return false;
+            }
+        }
+        if (c == '[') {
+            ++p_;
+            if (consume(']')) return true;
+            for (;;) {
+                if (!skip_value(depth + 1)) return false;
+                if (consume(']')) return true;
+                if (!consume(',')) return false;
+            }
+        }
+        if (c == 't' && end_ - p_ >= 4 && std::memcmp(p_, "true", 4) == 0)  { p_ += 4; return true; }
+        if (c == 'f' && end_ - p_ >= 5 && std::memcmp(p_, "false", 5) == 0) { p_ += 5; return true; }
+        if (c == 'n' && end_ - p_ >= 4 && std::memcmp(p_, "null", 4) == 0)  { p_ += 4; return true; }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            ++p_;
+            while (p_ < end_) {
+                const char nc = *p_;
+                if ((nc >= '0' && nc <= '9') || nc == '.' || nc == 'e' || nc == 'E' || nc == '+' || nc == '-') {
+                    ++p_;
+                } else {
+                    break;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+private:
+    const char* p_;
+    const char* end_;
+};
+
+struct SafetensorsEntryMeta {
+    std::string dtype;
+    std::vector<uint64_t> shape;
+    uint64_t off_begin = 0u;
+    uint64_t off_end   = 0u;
+};
+
+inline bool parse_safetensors_header(
+    const std::string& json,
+    std::unordered_map<std::string, SafetensorsEntryMeta>& out_entries,
+    std::string* err_out)
+{
+    out_entries.clear();
+    MiniJsonCursor cur(json.data(), json.size());
+    if (!cur.consume('{')) {
+        if (err_out) *err_out = "safetensors header is not a JSON object";
+        return false;
+    }
+    if (cur.consume('}')) return true;
+    std::string key;
+    for (;;) {
+        if (!cur.parse_string(key) || !cur.consume(':')) {
+            if (err_out) *err_out = "malformed safetensors header key";
+            return false;
+        }
+        if (key == "__metadata__") {
+            if (!cur.skip_value()) {
+                if (err_out) *err_out = "malformed __metadata__ in safetensors header";
+                return false;
+            }
+        } else {
+            if (!cur.consume('{')) {
+                if (err_out) *err_out = "tensor entry is not an object for key: " + key;
+                return false;
+            }
+            SafetensorsEntryMeta meta{};
+            bool has_dtype = false, has_shape = false, has_offsets = false;
+            if (!cur.consume('}')) {
+                std::string field;
+                for (;;) {
+                    if (!cur.parse_string(field) || !cur.consume(':')) {
+                        if (err_out) *err_out = "malformed field in tensor entry: " + key;
+                        return false;
+                    }
+                    if (field == "dtype") {
+                        if (!cur.parse_string(meta.dtype)) {
+                            if (err_out) *err_out = "invalid dtype for key: " + key;
+                            return false;
+                        }
+                        has_dtype = true;
+                    } else if (field == "shape") {
+                        if (!cur.consume('[')) {
+                            if (err_out) *err_out = "invalid shape for key: " + key;
+                            return false;
+                        }
+                        if (!cur.consume(']')) {
+                            for (;;) {
+                                uint64_t dim = 0u;
+                                if (!cur.parse_u64(dim)) {
+                                    if (err_out) *err_out = "invalid shape dim for key: " + key;
+                                    return false;
+                                }
+                                meta.shape.push_back(dim);
+                                if (cur.consume(']')) break;
+                                if (!cur.consume(',')) {
+                                    if (err_out) *err_out = "expected comma in shape for key: " + key;
+                                    return false;
+                                }
+                            }
+                        }
+                        has_shape = true;
+                    } else if (field == "data_offsets") {
+                        if (!cur.consume('[') || !cur.parse_u64(meta.off_begin) ||
+                            !cur.consume(',') || !cur.parse_u64(meta.off_end) || !cur.consume(']')) {
+                            if (err_out) *err_out = "invalid data_offsets for key: " + key;
+                            return false;
+                        }
+                        has_offsets = true;
+                    } else {
+                        if (!cur.skip_value()) {
+                            if (err_out) *err_out = "invalid extra field in tensor entry: " + key;
+                            return false;
+                        }
+                    }
+                    if (cur.consume('}')) break;
+                    if (!cur.consume(',')) {
+                        if (err_out) *err_out = "expected comma in tensor entry: " + key;
+                        return false;
+                    }
+                }
+            }
+            if (!has_dtype || !has_shape || !has_offsets || meta.off_end < meta.off_begin) {
+                if (err_out) *err_out = "incomplete metadata for key: " + key;
+                return false;
+            }
+            out_entries.emplace(std::move(key), std::move(meta));
+        }
+        if (cur.consume('}')) break;
+        if (!cur.consume(',')) {
+            if (err_out) *err_out = "expected comma in safetensors header";
+            return false;
+        }
+    }
+    return true;
+}
+
+inline void gemv_bf16_rows_512x3072(
+    const uint16_t* w_base,
+    const float* h_src,
+    float* q_out,
+    std::size_t r_begin,
+    std::size_t r_end) noexcept
+{
+#if NC_MFLASH_HAS_AVX512
+    // Process 4 rows per outer iteration so h_src stays hot in registers (4x load reuse).
+    std::size_t r = r_begin;
+    for (; r + 4u <= r_end; r += 4u) {
+        const uint16_t* w0 = w_base + (r + 0u) * kSylvesterInDim;
+        const uint16_t* w1 = w_base + (r + 1u) * kSylvesterInDim;
+        const uint16_t* w2 = w_base + (r + 2u) * kSylvesterInDim;
+        const uint16_t* w3 = w_base + (r + 3u) * kSylvesterInDim;
+        __m512 a0 = _mm512_setzero_ps();
+        __m512 a1 = _mm512_setzero_ps();
+        __m512 a2 = _mm512_setzero_ps();
+        __m512 a3 = _mm512_setzero_ps();
+        for (std::size_t k = 0u; k < kSylvesterInDim; k += 16u) {
+            const __m512 hv = _mm512_loadu_ps(h_src + k);
+            const __m512 v0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + k))), 16));
+            const __m512 v1 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w1 + k))), 16));
+            const __m512 v2 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w2 + k))), 16));
+            const __m512 v3 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w3 + k))), 16));
+            a0 = _mm512_fmadd_ps(v0, hv, a0);
+            a1 = _mm512_fmadd_ps(v1, hv, a1);
+            a2 = _mm512_fmadd_ps(v2, hv, a2);
+            a3 = _mm512_fmadd_ps(v3, hv, a3);
+        }
+        q_out[r + 0u] = _mm512_reduce_add_ps(a0);
+        q_out[r + 1u] = _mm512_reduce_add_ps(a1);
+        q_out[r + 2u] = _mm512_reduce_add_ps(a2);
+        q_out[r + 3u] = _mm512_reduce_add_ps(a3);
+    }
+    for (; r < r_end; ++r) {
+        const uint16_t* wr = w_base + r * kSylvesterInDim;
+        __m512 a0 = _mm512_setzero_ps();
+        __m512 a1 = _mm512_setzero_ps();
+        for (std::size_t k = 0u; k < kSylvesterInDim; k += 32u) {
+            const __m512 h0 = _mm512_loadu_ps(h_src + k);
+            const __m512 h1 = _mm512_loadu_ps(h_src + k + 16u);
+            const __m512 v0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + k))), 16));
+            const __m512 v1 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + k + 16u))), 16));
+            a0 = _mm512_fmadd_ps(v0, h0, a0);
+            a1 = _mm512_fmadd_ps(v1, h1, a1);
+        }
+        q_out[r] = _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+    }
+#elif NC_MFLASH_HAS_AVX2
+    for (std::size_t r = r_begin; r < r_end; ++r) {
+        const uint16_t* wr = w_base + r * kSylvesterInDim;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        for (std::size_t k = 0u; k < kSylvesterInDim; k += 16u) {
+            const __m256 h0 = _mm256_loadu_ps(h_src + k);
+            const __m256 h1 = _mm256_loadu_ps(h_src + k + 8u);
+            const __m256 v0 = _mm256_castsi256_ps(_mm256_slli_epi32(
+                _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + k))), 16));
+            const __m256 v1 = _mm256_castsi256_ps(_mm256_slli_epi32(
+                _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + k + 8u))), 16));
+#if defined(__FMA__)
+            a0 = _mm256_fmadd_ps(v0, h0, a0);
+            a1 = _mm256_fmadd_ps(v1, h1, a1);
+#else
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(v0, h0));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(v1, h1));
+#endif
+        }
+        const __m256 sum = _mm256_add_ps(a0, a1);
+        const __m128 lo = _mm256_castps256_ps128(sum);
+        const __m128 hi = _mm256_extractf128_ps(sum, 1);
+        __m128 s = _mm_add_ps(lo, hi);
+        s = _mm_hadd_ps(s, s);
+        s = _mm_hadd_ps(s, s);
+        q_out[r] = _mm_cvtss_f32(s);
+    }
+#else
+    for (std::size_t r = r_begin; r < r_end; ++r) {
+        const uint16_t* wr = w_base + r * kSylvesterInDim;
+        float acc = 0.0f;
+        for (std::size_t k = 0u; k < kSylvesterInDim; ++k) {
+            acc += bf16_to_f32(wr[k]) * h_src[k];
+        }
+        q_out[r] = acc;
+    }
+#endif
+}
+
+} // namespace detail
+
+class MFlashSylvesterL4Predictor {
+public:
+    MFlashSylvesterL4Predictor() = default;
+    ~MFlashSylvesterL4Predictor() noexcept { release(); }
+
+    MFlashSylvesterL4Predictor(const MFlashSylvesterL4Predictor&) = delete;
+    MFlashSylvesterL4Predictor& operator=(const MFlashSylvesterL4Predictor&) = delete;
+
+    MFlashSylvesterL4Predictor(MFlashSylvesterL4Predictor&& o) noexcept
+        : weights_(o.weights_), loaded_(o.loaded_), path_(std::move(o.path_))
+    {
+        o.weights_ = nullptr;
+        o.loaded_ = false;
+    }
+
+    MFlashSylvesterL4Predictor& operator=(MFlashSylvesterL4Predictor&& o) noexcept {
+        if (this != &o) {
+            release();
+            weights_ = o.weights_;
+            loaded_ = o.loaded_;
+            path_ = std::move(o.path_);
+            o.weights_ = nullptr;
+            o.loaded_ = false;
+        }
+        return *this;
+    }
+
+    void release() noexcept {
+        if (weights_ != nullptr) {
+            ::operator delete(static_cast<void*>(weights_), std::align_val_t{64});
+            weights_ = nullptr;
+        }
+        loaded_ = false;
+        path_.clear();
+    }
+
+    bool loaded() const noexcept             { return loaded_ && weights_ != nullptr; }
+    std::size_t num_layers() const noexcept  { return loaded() ? kCoreV7DsaLayers : 0u; }
+    std::size_t total_bytes() const noexcept { return loaded() ? kSylvesterTotalBytes : 0u; }
+    const std::string& path() const noexcept { return path_; }
+
+    const uint16_t* layer_weights_bf16(int dsa_layer_idx) const noexcept {
+        if (!loaded() || dsa_layer_idx < 0 || dsa_layer_idx >= static_cast<int>(kCoreV7DsaLayers)) {
+            return nullptr;
+        }
+        return weights_ + static_cast<std::size_t>(dsa_layer_idx) * kSylvesterLayerElems;
+    }
+
+    static std::string export_key_for_dsa_layer(int dsa_layer_idx) {
+        const int sub = sublayer_for_dsa_layer(dsa_layer_idx);
+        if (sub < 0) return {};
+        return "layers." + std::to_string(sub) + ".attention.indexer.l4_wq_b.weight";
+    }
+
+    bool load_from_env(std::string* err_out = nullptr) {
+        const char* env_p = std::getenv("NEFON_MFLASHKV_L4_WQ_PATH");
+        if (env_p == nullptr || env_p[0] == '\0') {
+            if (err_out) *err_out = "NEFON_MFLASHKV_L4_WQ_PATH unset or empty";
+            return false;
+        }
+        return load_safetensors(env_p, err_out);
+    }
+
+    bool load_safetensors(const std::string& file_path, std::string* err_out = nullptr) {
+        release();
+        std::FILE* fp = std::fopen(file_path.c_str(), "rb");
+        if (fp == nullptr) {
+            if (err_out) *err_out = "failed to open safetensors file: " + file_path;
+            return false;
+        }
+        struct FileGuard {
+            std::FILE* f = nullptr;
+            ~FileGuard() noexcept { if (f) std::fclose(f); }
+        } guard{fp};
+
+        if (std::fseek(fp, 0, SEEK_END) != 0) {
+            if (err_out) *err_out = "fseek failed on: " + file_path;
+            return false;
+        }
+        const long fsize_l = std::ftell(fp);
+        if (fsize_l < 8L) {
+            if (err_out) *err_out = "safetensors file too small: " + file_path;
+            return false;
+        }
+        const uint64_t file_bytes = static_cast<uint64_t>(fsize_l);
+        if (std::fseek(fp, 0, SEEK_SET) != 0) {
+            if (err_out) *err_out = "fseek(0) failed on: " + file_path;
+            return false;
+        }
+
+        uint8_t len_le[8]{};
+        if (std::fread(len_le, 1u, 8u, fp) != 8u) {
+            if (err_out) *err_out = "failed to read safetensors header length";
+            return false;
+        }
+        uint64_t hdr_len = 0u;
+        for (int i = 0; i < 8; ++i) {
+            hdr_len |= static_cast<uint64_t>(len_le[i]) << (8 * i);
+        }
+        constexpr uint64_t kMaxHeaderBytes = 16ULL << 20;
+        if (hdr_len == 0u || hdr_len > kMaxHeaderBytes || 8u + hdr_len > file_bytes) {
+            if (err_out) *err_out = "invalid safetensors header length";
+            return false;
+        }
+
+        std::string hdr_json(static_cast<std::size_t>(hdr_len), '\0');
+        if (std::fread(hdr_json.data(), 1u, hdr_json.size(), fp) != hdr_json.size()) {
+            if (err_out) *err_out = "failed to read safetensors header JSON";
+            return false;
+        }
+
+        std::unordered_map<std::string, detail::SafetensorsEntryMeta> entries;
+        if (!detail::parse_safetensors_header(hdr_json, entries, err_out)) {
+            return false;
+        }
+
+        const uint64_t data_base = 8u + hdr_len;
+        const uint64_t payload_bytes = file_bytes - data_base;
+
+        void* raw = ::operator new(kSylvesterTotalBytes, std::align_val_t{64}, std::nothrow);
+        if (raw == nullptr) {
+            if (err_out) *err_out = "failed to allocate 24 MiB aligned Sylvester weight buffer";
+            return false;
+        }
+        auto* buf = static_cast<uint16_t*>(raw);
+
+        for (std::size_t l = 0u; l < kCoreV7DsaLayers; ++l) {
+            const std::string key = export_key_for_dsa_layer(static_cast<int>(l));
+            const auto it = entries.find(key);
+            if (it == entries.end()) {
+                ::operator delete(raw, std::align_val_t{64});
+                if (err_out) *err_out = "missing tensor key: " + key;
+                return false;
+            }
+            const auto& m = it->second;
+            if (m.dtype != "BF16") {
+                ::operator delete(raw, std::align_val_t{64});
+                if (err_out) *err_out = "expected BF16 dtype for key: " + key + ", got " + m.dtype;
+                return false;
+            }
+            if (m.shape.size() != 2u || m.shape[0] != kSylvesterOutDim || m.shape[1] != kSylvesterInDim) {
+                ::operator delete(raw, std::align_val_t{64});
+                if (err_out) *err_out = "expected shape [512, 3072] for key: " + key;
+                return false;
+            }
+            if (m.off_end < m.off_begin || (m.off_end - m.off_begin) != kSylvesterLayerBytes ||
+                m.off_end > payload_bytes) {
+                ::operator delete(raw, std::align_val_t{64});
+                if (err_out) *err_out = "invalid data_offsets for key: " + key;
+                return false;
+            }
+            const uint64_t seek_off = data_base + m.off_begin;
+            if (std::fseek(fp, static_cast<long>(seek_off), SEEK_SET) != 0) {
+                ::operator delete(raw, std::align_val_t{64});
+                if (err_out) *err_out = "fseek failed for tensor: " + key;
+                return false;
+            }
+            uint16_t* dst = buf + l * kSylvesterLayerElems;
+            if (std::fread(dst, 1u, kSylvesterLayerBytes, fp) != kSylvesterLayerBytes) {
+                ::operator delete(raw, std::align_val_t{64});
+                if (err_out) *err_out = "short read for tensor: " + key;
+                return false;
+            }
+            for (std::size_t i = 0u; i < kSylvesterLayerElems; ++i) {
+                if ((dst[i] & 0x7F80u) == 0x7F80u) {
+                    ::operator delete(raw, std::align_val_t{64});
+                    if (err_out) *err_out = "non-finite BF16 weight detected in tensor: " + key;
+                    return false;
+                }
+            }
+        }
+
+        weights_ = buf;
+        loaded_ = true;
+        path_ = file_path;
+        return true;
+    }
+
+    // Zero-heap-alloc hot-path BF16 [512, 3072] * FP32 [3072] -> FP32 [4 * 128] GEMV.
+    // Input h_src_3072 must already be normalized by the target layer's frozen q_input_norm.
+    bool predict_l4_query(
+        int dsa_layer_idx,
+        const float* h_src_3072,
+        float* q_pred_4x128,
+        ParallelDispatchHook hook = ParallelDispatchHook{}) const noexcept
+    {
+        const uint16_t* w = layer_weights_bf16(dsa_layer_idx);
+        if (w == nullptr || h_src_3072 == nullptr || q_pred_4x128 == nullptr) {
+            return false;
+        }
+        if (hook && hook.max_threads > 1u) {
+            struct GemvCtx {
+                const uint16_t* w_base;
+                const float* h_src;
+                float* q_out;
+            };
+            GemvCtx ctx{w, h_src_3072, q_pred_4x128};
+            auto task = [](void* raw, std::size_t /*tid*/, std::size_t beg, std::size_t end) noexcept {
+                auto& c = *static_cast<GemvCtx*>(raw);
+                detail::gemv_bf16_rows_512x3072(c.w_base, c.h_src, c.q_out, beg, end);
+            };
+            const std::size_t min_chunk = std::max<std::size_t>(32u, kSylvesterOutDim / hook.max_threads);
+            hook.fn(hook.user_ctx, kSylvesterOutDim, min_chunk, task, &ctx);
+            return true;
+        }
+        detail::gemv_bf16_rows_512x3072(w, h_src_3072, q_pred_4x128, 0u, kSylvesterOutDim);
+        return true;
+    }
+
+private:
+    uint16_t*   weights_ = nullptr; // 64B-aligned [8 * 512 * 3072] BF16 (24.0 MiB)
+    bool        loaded_  = false;
+    std::string path_;
+};
+
+// ============================================================================
+// 6. Lightweight MFlashKvRuntime Coordinator (Sylvester L-4 + Fallback Blend)
+// ============================================================================
+
+class MFlashKvRuntime {
+public:
+    MFlashKvRuntime() = default;
+
+    MFlashKvRuntime(
+        MFlashLookaheadPredictor* predictor,
+        MFlashClockPageCache* cache,
+        AsyncPrefetchQueue* ioq) noexcept
+        : predictor_(predictor), cache_(cache), ioq_(ioq)
+    {}
+
+    void attach(
+        MFlashLookaheadPredictor* predictor,
+        MFlashClockPageCache* cache,
+        AsyncPrefetchQueue* ioq) noexcept
+    {
+        predictor_ = predictor;
+        cache_ = cache;
+        ioq_ = ioq;
+    }
+
+    bool try_load_sylvester_l4(const std::string& path, std::string* err_out = nullptr) {
+        return sylvester_l4_.load_safetensors(path, err_out);
+    }
+
+    bool try_load_sylvester_l4_from_env(std::string* err_out = nullptr) {
+        return sylvester_l4_.load_from_env(err_out);
+    }
+
+    bool has_sylvester_l4() const noexcept { return sylvester_l4_.loaded(); }
+    const MFlashSylvesterL4Predictor& sylvester_l4() const noexcept { return sylvester_l4_; }
+
+    // Issue L-4 lookahead prefetch from target-normed hidden state h_src_normed_3072.
+    // When NEFON_MFLASHKV_L4_WQ_PATH is loaded, predicts q_pred via the learned Sylvester
+    // matrix; otherwise falls back to naive query blending if q_early_4x128_opt is provided.
+    std::shared_ptr<PrefetchBatchHandle> issue_lookahead_from_hidden(
+        int dsa_layer_idx,
+        uint32_t req_id,
+        const float* h_src_normed_3072,
+        const float iw_4[kSylvesterOutHeads],
+        const MFlashPageIndex& index,
+        std::size_t active_pages,
+        std::size_t top_p,
+        const PageReadFn& read_fn,
+        std::vector<uint32_t>& out_pref_ids,
+        std::vector<uint32_t>& out_fetch_ids,
+        std::vector<MFlashKvPage4K*>& out_fetch_dsts,
+        std::vector<uint32_t>& out_pin_slots,
+        float* out_q_pred_4x128_opt = nullptr,
+        const float* q_early_4x128_opt = nullptr,
+        float radius_alpha = 0.10f,
+        ParallelDispatchHook scan_hook = ParallelDispatchHook{})
+    {
+        out_pref_ids.clear();
+        out_fetch_ids.clear();
+        out_fetch_dsts.clear();
+        out_pin_slots.clear();
+        if (!predictor_ || !cache_ || !ioq_ || iw_4 == nullptr || top_p == 0u || !read_fn) {
+            return {};
+        }
+
+        alignas(64) float q_pred[kSylvesterOutDim]{};
+        if (sylvester_l4_.loaded() && h_src_normed_3072 != nullptr) {
+            if (!sylvester_l4_.predict_l4_query(dsa_layer_idx, h_src_normed_3072, q_pred, scan_hook)) {
+                return {};
+            }
+        } else if (q_early_4x128_opt != nullptr) {
+            for (std::size_t h = 0u; h < kSylvesterOutHeads; ++h) {
+                predictor_->blend_query(
+                    static_cast<std::size_t>(std::max(0, dsa_layer_idx)),
+                    q_early_4x128_opt + h * kIndexDim,
+                    q_pred + h * kIndexDim);
+            }
+        } else {
+            return {};
+        }
+
+        if (out_q_pred_4x128_opt != nullptr) {
+            std::memcpy(out_q_pred_4x128_opt, q_pred, sizeof(q_pred));
+        }
+
+        if (out_pref_ids.size() < top_p) out_pref_ids.resize(top_p);
+        const std::size_t n_pref = predictor_->scan_top_pages_relu_4head(
+            index, active_pages, q_pred, iw_4, top_p, out_pref_ids.data(), radius_alpha, scan_hook);
+        out_pref_ids.resize(n_pref);
+
+        if (out_fetch_ids.capacity() < n_pref) out_fetch_ids.reserve(n_pref);
+        if (out_fetch_dsts.capacity() < n_pref) out_fetch_dsts.reserve(n_pref);
+        if (out_pin_slots.capacity() < n_pref) out_pin_slots.reserve(n_pref);
+        for (std::size_t i = 0u; i < n_pref; ++i) {
+            bool hit = false;
+            const uint32_t slot = cache_->reserve_slot(
+                PageKey{req_id, static_cast<uint32_t>(std::max(0, dsa_layer_idx)), out_pref_ids[i]},
+                true, &hit);
+            if (slot == kInvalidSlot) continue;
+            out_pin_slots.push_back(slot);
+            if (!hit) {
+                out_fetch_ids.push_back(out_pref_ids[i]);
+                out_fetch_dsts.push_back(cache_->page_ptr(slot));
+            }
+        }
+        if (out_fetch_ids.empty()) {
+            return {};
+        }
+        return ioq_->submit_batch(out_fetch_ids.data(), out_fetch_dsts.data(), out_fetch_ids.size(), read_fn);
+    }
+
+private:
+    MFlashSylvesterL4Predictor sylvester_l4_{};
+    MFlashLookaheadPredictor*  predictor_ = nullptr;
+    MFlashClockPageCache*      cache_     = nullptr;
+    AsyncPrefetchQueue*        ioq_       = nullptr;
 };
 
 } // namespace hf::nemochonk::mflashkv

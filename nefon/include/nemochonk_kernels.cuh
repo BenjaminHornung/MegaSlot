@@ -377,6 +377,53 @@ void launch_wide_res_write_decensor_and_dual_read_rmsnorm_bf16(
     int M, int H, int num_res, float eps,
     cudaStream_t stream);
 
+// Opt-in Split-Plane FP24 (E8M15) wide-residual helpers (additive; BF16/FP32 signatures remain unchanged).
+// Each residual scalar is split into streams_hi (top 16 bits, uint16_t) + streams_lo (bits 15..8,
+// uint8_t) with exact FP32 round-to-nearest-even at bit 7; RMSNorm/updates accumulate in FP32.
+void launch_wide_res_init_fp24(
+    const float* emb,
+    uint16_t* streams_hi,
+    uint8_t* streams_lo,
+    int M, int H, int num_res,
+    cudaStream_t stream);
+
+void launch_wide_res_read_rmsnorm_fp24(
+    const uint16_t* streams_hi,
+    const uint8_t* streams_lo,
+    const float* read_logit,
+    const float* norm_w,
+    float* out,
+    int M, int H, int num_res, float eps,
+    cudaStream_t stream);
+
+void launch_wide_res_write_fp24(
+    uint16_t* streams_hi,
+    uint8_t* streams_lo,
+    const float* update,
+    const float* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    int M, int H, int num_res,
+    cudaStream_t stream);
+
+void launch_wide_res_write_and_dual_read_rmsnorm_fp24(
+    uint16_t* streams_hi,
+    uint8_t* streams_lo,
+    const float* update,
+    const float* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    const float* read_logit1,
+    const float* norm_w1,
+    float* out1,
+    const float* read_logit2,
+    const float* norm_w2,
+    float* out2,
+    int M, int H, int num_res, float eps,
+    cudaStream_t stream);
+
 // ============================================================================
 // 2. Clamped Squared-ReLU, RMSNorm, LayerNorm, Vector Add
 // ============================================================================
@@ -917,6 +964,19 @@ void launch_dsa_sparse_mqa_k4v2(
     const float* d_head_alpha = nullptr,
     bool eden_unbiased = false,
     uint32_t layer_idx = 0);
+
+// WP#12 Track 2: merge two partial MQA outputs still in rotated WHT-256 space, then apply one
+// inverse WHT-256 (1/16) into o_out. Inputs/outputs: O [B, n_heads, 256], m/l [B, n_heads].
+void launch_dsa_mqa_online_lse_wht256_merge(
+    const float* o_pref_rot,
+    const float* m_pref,
+    const float* l_pref,
+    const float* o_tail_rot,
+    const float* m_tail,
+    const float* l_tail,
+    float* o_out,
+    int B, int n_heads,
+    cudaStream_t stream);
 
 // Device-position (M=1..8 Graph-Capturable) DSA overloads: read past_len from *d_past_len on GPU.
 // Call warmup_dsa_fast_scratch(stream) once outside graph capture before capturing sparse/split-KV graphs.
@@ -1557,6 +1617,59 @@ void launch_nemochonk_gpu_sample_verify(
     cudaStream_t stream,
     bool mask_reserved_992_995 = false,
     const uint64_t* d_row_seeds = nullptr);
+
+// DICE (Sync Gumbel-Max) exact verification (same ABI as launch_nemochonk_gpu_sample_verify).
+// Stage 1 computes fta = argmax_v(scaled_t(v) + sampler_hash_gumbel(row_seed, m, v)) over the
+// filtered support; finalize emits token=fta with accepted=(draft_m >= 0 && fta == draft_m).
+// Emitting fta on both hit and miss makes the output marginal exactly p_target (TVD = 0).
+//
+// Seed contract shared with launch_dice_draft_argmax_gumbel:
+//   Verify row m uses row_seed = (d_row_seeds ? d_row_seeds[m] : rng_seed) and hashes
+//   sampler_hash_gumbel(row_seed, m, full_vocab_token_v), where m is the verify-launch local row
+//   index (0..M-1) and full_vocab_token_v is the token ID in [0, V).
+//   Draft row r uses row_seed = d_row_seeds[r * row_seed_stride] and hashes
+//   sampler_hash_gumbel(row_seed, r + pos_offset, global_v), where global_v = map[v] or v.
+//   For bit-exact DICE coupling, supply identical row_seed for the matching pair, set
+//   r + pos_offset == verify m, use the same V/V_full token IDs and the same masked/banned set.
+//   When per-row unique seeds are already aligned with draft rows, pass row_seed_stride=1 and
+//   pos_offset=0 (m_salt=0), matching sampler_packed_row_seed / kSamplerRowMix. For a 1-row draft
+//   targeting verify-local row m, pass M=1, pos_offset=m, and a seed pointer whose element 0 is that
+//   verify row's seed. Never mix sampler_packed_row_seed's global row M with a different local m.
+void launch_nemochonk_gpu_sample_verify_dice(
+    const float* d_logits,
+    int M, int V,
+    float temperature,
+    int top_k,
+    float top_p,
+    float min_p,
+    uint64_t rng_seed,
+    const int32_t* d_draft_ids,
+    int n_drafts,
+    GpuSampleRowOut* d_out,
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false,
+    const uint64_t* d_row_seeds = nullptr);
+
+// DICE draft argmax under the exact same sampler_hash_gumbel field (0 B RNG state transfer).
+// d_draft_logits is [M, V_draft]; d_draft_to_full_id is optional [V_draft] mapping local draft IDs
+// to full-vocab IDs (nullptr => identity, e.g. V_draft == V_full == 147456; for 16K draft head
+// V_draft=16384, V_full=147456). Writes full-vocab IDs (or -1 if no allowed candidate) to d_out_tokens[M].
+// row_seed for row r = d_row_seeds[r * row_seed_stride]; hash row argument = r + pos_offset.
+// Optional banned_tok/banned_tok2/mask_reserved_992_995 must match the verify call for coupling.
+// No scratch/allocation/host sync -> safe inside HIP Graph capture.
+void launch_dice_draft_argmax_gumbel(
+    const float* d_draft_logits,
+    const int32_t* d_draft_to_full_id,
+    int32_t* d_out_tokens,
+    int M, int V_draft, int V_full,
+    float temperature,
+    const uint64_t* d_row_seeds,
+    int row_seed_stride,
+    int pos_offset,
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1);
 
 struct alignas(16) TopKLogprobRowOut {
     int32_t target_id;

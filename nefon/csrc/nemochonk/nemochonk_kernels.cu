@@ -2024,6 +2024,591 @@ void wide_res_write_and_dual_read_rmsnorm_f4_bf16_kernel(
     }
 }
 
+// Split-Plane FP24 (E8M15) wide-residual helpers (additive; BF16/FP32 kernels above remain untouched).
+// Each FP32 value is stored as hi (top 16 bits) + lo (bits 15..8) with round-to-nearest-even at bit 7,
+// preserving sign+exp+15 mantissa bits; finite overflow saturates to max finite E8M15, Inf/NaN hi-bits kept.
+__device__ __forceinline__ void wide_res_fp32_to_fp24_rne(float v, uint16_t& hi, uint8_t& lo) noexcept {
+    const uint32_t bits = __float_as_uint(v);
+    const bool is_special = ((bits & 0x7F800000u) == 0x7F800000u);
+    const uint32_t lsb = (bits >> 8) & 1u;
+    const uint32_t rb = is_special ? bits : (bits + 0x7Fu + lsb);
+    const uint32_t safe = (!is_special && ((rb & 0x7F800000u) == 0x7F800000u))
+                              ? ((bits & 0x80000000u) | 0x7F7FFF00u)
+                              : rb;
+    hi = static_cast<uint16_t>(safe >> 16);
+    lo = static_cast<uint8_t>((safe >> 8) & 0xFFu);
+}
+
+__device__ __forceinline__ float wide_res_fp24_to_fp32(uint16_t hi, uint8_t lo) noexcept {
+    return __uint_as_float((static_cast<uint32_t>(hi) << 16) | (static_cast<uint32_t>(lo) << 8));
+}
+
+struct WideResFP24IO {
+    __device__ __forceinline__ static float4 load4(const uint16_t* hi, const uint8_t* lo) {
+        const ushort4 h4 = *reinterpret_cast<const ushort4*>(hi);
+        const uchar4 l4 = *reinterpret_cast<const uchar4*>(lo);
+        return make_float4(
+            wide_res_fp24_to_fp32(static_cast<uint16_t>(h4.x), static_cast<uint8_t>(l4.x)),
+            wide_res_fp24_to_fp32(static_cast<uint16_t>(h4.y), static_cast<uint8_t>(l4.y)),
+            wide_res_fp24_to_fp32(static_cast<uint16_t>(h4.z), static_cast<uint8_t>(l4.z)),
+            wide_res_fp24_to_fp32(static_cast<uint16_t>(h4.w), static_cast<uint8_t>(l4.w)));
+    }
+    __device__ __forceinline__ static void store4(uint16_t* hi, uint8_t* lo, float4 v) {
+        uint16_t hx, hy, hz, hw;
+        uint8_t lx, ly, lz, lw;
+        wide_res_fp32_to_fp24_rne(v.x, hx, lx);
+        wide_res_fp32_to_fp24_rne(v.y, hy, ly);
+        wide_res_fp32_to_fp24_rne(v.z, hz, lz);
+        wide_res_fp32_to_fp24_rne(v.w, hw, lw);
+        ushort4 h4;
+        h4.x = hx; h4.y = hy; h4.z = hz; h4.w = hw;
+        uchar4 l4;
+        l4.x = lx; l4.y = ly; l4.z = lz; l4.w = lw;
+        *reinterpret_cast<ushort4*>(hi) = h4;
+        *reinterpret_cast<uchar4*>(lo) = l4;
+    }
+    __device__ __forceinline__ static float load1(const uint16_t* hi, const uint8_t* lo) {
+        return wide_res_fp24_to_fp32(*hi, *lo);
+    }
+    __device__ __forceinline__ static void store1(uint16_t* hi, uint8_t* lo, float v) {
+        uint16_t h;
+        uint8_t l;
+        wide_res_fp32_to_fp24_rne(v, h, l);
+        *hi = h;
+        *lo = l;
+    }
+};
+
+__global__ __launch_bounds__(256)
+void wide_res_init_fp24_kernel(
+    const float* __restrict__ emb,
+    uint16_t* __restrict__ streams_hi,
+    uint8_t* __restrict__ streams_lo,
+    int M, int H, int num_res)
+{
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(M) * static_cast<size_t>(H);
+    if (idx >= total) return;
+    const int m = static_cast<int>(idx / static_cast<size_t>(H));
+    const int d = static_cast<int>(idx - static_cast<size_t>(m) * static_cast<size_t>(H));
+    uint16_t h;
+    uint8_t l;
+    wide_res_fp32_to_fp24_rne(emb[idx], h, l);
+    const size_t base = static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H) + static_cast<size_t>(d);
+    for (int s = 0; s < num_res; ++s) {
+        const size_t off = base + static_cast<size_t>(s) * static_cast<size_t>(H);
+        streams_hi[off] = h;
+        streams_lo[off] = l;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void wide_res_init_fp24_f4_kernel(
+    const float* __restrict__ emb,
+    uint16_t* __restrict__ streams_hi,
+    uint8_t* __restrict__ streams_lo,
+    int M, int H, int num_res)
+{
+    const int H4 = H >> 2;
+    const size_t idx4 = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total4 = static_cast<size_t>(M) * static_cast<size_t>(H4);
+    if (idx4 >= total4) return;
+    const int m = static_cast<int>(idx4 / static_cast<size_t>(H4));
+    const int d4 = static_cast<int>(idx4 - static_cast<size_t>(m) * static_cast<size_t>(H4)) << 2;
+    const float4 e = *reinterpret_cast<const float4*>(emb + static_cast<size_t>(m) * static_cast<size_t>(H) + d4);
+    const size_t base = static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H) + static_cast<size_t>(d4);
+    for (int s = 0; s < num_res; ++s) {
+        const size_t off = base + static_cast<size_t>(s) * static_cast<size_t>(H);
+        WideResFP24IO::store4(streams_hi + off, streams_lo + off, e);
+    }
+}
+
+template <int F4_ITERS, bool CHECK_BOUNDS>
+__global__ __launch_bounds__(256)
+void wide_res_read_rmsnorm_f4_fp24_kernel(
+    const uint16_t* __restrict__ streams_hi,
+    const uint8_t* __restrict__ streams_lo,
+    const float* __restrict__ read_logit,
+    const float* __restrict__ norm_w,
+    float* __restrict__ out,
+    int M, int H, int num_res, float eps)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int H4 = H >> 2;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nwarps = blockDim.x >> 5;
+
+    __shared__ float s_r[32];
+    __shared__ float s_red[8];
+    if (tid < num_res && tid < 32) {
+        s_r[tid] = sigmoid_safe(read_logit[tid]);
+    }
+    __syncthreads();
+
+    const uint16_t* hi_base = streams_hi + static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H);
+    const uint8_t*  lo_base = streams_lo + static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H);
+    float4 mix[F4_ITERS];
+    float sq = 0.0f;
+#pragma unroll
+    for (int it = 0; it < F4_ITERS; ++it) {
+        const int idx4 = tid + it * 256;
+        mix[it] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (!CHECK_BOUNDS || idx4 < H4) {
+            const int d4 = idx4 << 2;
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int s = 0; s < num_res; ++s) {
+                const float r_s = (s < 32) ? s_r[s] : sigmoid_safe(read_logit[s]);
+                const size_t off = static_cast<size_t>(s) * static_cast<size_t>(H) + static_cast<size_t>(d4);
+                const float4 sv = WideResFP24IO::load4(hi_base + off, lo_base + off);
+                acc.x = fmaf(r_s, sv.x, acc.x);
+                acc.y = fmaf(r_s, sv.y, acc.y);
+                acc.z = fmaf(r_s, sv.z, acc.z);
+                acc.w = fmaf(r_s, sv.w, acc.w);
+            }
+            mix[it] = acc;
+            sq = fmaf(acc.x, acc.x, fmaf(acc.y, acc.y, fmaf(acc.z, acc.z, fmaf(acc.w, acc.w, sq))));
+        }
+    }
+
+    sq = warp_reduce_sum(sq);
+    if (lane == 0) s_red[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = warp_reduce_sum((lane < nwarps) ? s_red[lane] : 0.0f);
+        if (lane == 0) s_red[0] = rsqrtf(tot / static_cast<float>(H) + eps);
+    }
+    __syncthreads();
+
+    const float inv = s_red[0];
+    const size_t tok_off = static_cast<size_t>(m) * static_cast<size_t>(H);
+#pragma unroll
+    for (int it = 0; it < F4_ITERS; ++it) {
+        const int idx4 = tid + it * 256;
+        if (!CHECK_BOUNDS || idx4 < H4) {
+            const int d4 = idx4 << 2;
+            const float4 nw = norm_w ? *reinterpret_cast<const float4*>(norm_w + d4) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            *reinterpret_cast<float4*>(out + tok_off + d4) = make_float4(
+                mix[it].x * inv * nw.x, mix[it].y * inv * nw.y, mix[it].z * inv * nw.z, mix[it].w * inv * nw.w);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void wide_res_read_rmsnorm_fp24_kernel(
+    const uint16_t* __restrict__ streams_hi,
+    const uint8_t* __restrict__ streams_lo,
+    const float* __restrict__ read_logit,
+    const float* __restrict__ norm_w,
+    float* __restrict__ out,
+    int M, int H, int num_res, float eps)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_r[32];
+    __shared__ float s_red[8];
+    if (tid < num_res && tid < 32) {
+        s_r[tid] = sigmoid_safe(ld_weight<false>(read_logit + tid));
+    }
+    __syncthreads();
+
+    const uint16_t* hi_base = streams_hi + static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H);
+    const uint8_t*  lo_base = streams_lo + static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H);
+    constexpr int MAX_REG = 16;
+    float reg[MAX_REG];
+    float sq = 0.0f;
+    int reg_idx = 0;
+    for (int d = tid; d < H; d += 256) {
+        float mix = 0.0f;
+        for (int s = 0; s < num_res; ++s) {
+            const float r_s = (s < 32) ? s_r[s] : sigmoid_safe(read_logit[s]);
+            const size_t off = static_cast<size_t>(s) * static_cast<size_t>(H) + static_cast<size_t>(d);
+            mix = fmaf(r_s, WideResFP24IO::load1(hi_base + off, lo_base + off), mix);
+        }
+        if (reg_idx < MAX_REG) reg[reg_idx] = mix;
+        ++reg_idx;
+        sq = fmaf(mix, mix, sq);
+    }
+
+    sq = warp_reduce_sum(sq);
+    if (lane == 0) s_red[warp] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += s_red[i];
+        s_red[0] = rsqrtf(tot / static_cast<float>(H) + eps);
+    }
+    __syncthreads();
+
+    const float inv = s_red[0];
+    float* dst = out + static_cast<size_t>(m) * static_cast<size_t>(H);
+    reg_idx = 0;
+    for (int d = tid; d < H; d += 256) {
+        float mix = 0.0f;
+        if (reg_idx < MAX_REG) {
+            mix = reg[reg_idx];
+        } else {
+            for (int s = 0; s < num_res; ++s) {
+                const float r_s = (s < 32) ? s_r[s] : sigmoid_safe(read_logit[s]);
+                const size_t off = static_cast<size_t>(s) * static_cast<size_t>(H) + static_cast<size_t>(d);
+                mix = fmaf(r_s, WideResFP24IO::load1(hi_base + off, lo_base + off), mix);
+            }
+        }
+        ++reg_idx;
+        dst[d] = mix * inv * (norm_w ? ld_weight<false>(norm_w + d) : 1.0f);
+    }
+}
+
+template <int F4_ITERS, bool CHECK_BOUNDS>
+__global__ __launch_bounds__(256)
+void wide_res_write_f4_fp24_kernel(
+    uint16_t* __restrict__ streams_hi,
+    uint8_t* __restrict__ streams_lo,
+    const float* __restrict__ update,
+    const float* __restrict__ extra_update,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    int M, int H, int num_res)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int H4 = H >> 2;
+    __shared__ float s_w[32];
+    __shared__ float s_ret[32];
+    if (tid < num_res && tid < 32) {
+        s_w[tid]   = 2.0f * sigmoid_safe(ld_weight<false>(write_logit + tid));
+        s_ret[tid] = 1.0f - max_forget * sigmoid_neg_safe(ld_weight<false>(retention_logit + tid));
+    }
+    __syncthreads();
+
+    const size_t tok_off = static_cast<size_t>(m) * static_cast<size_t>(H);
+    uint16_t* hi_base = streams_hi + static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H);
+    uint8_t*  lo_base = streams_lo + static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H);
+#pragma unroll
+    for (int it = 0; it < F4_ITERS; ++it) {
+        const int idx4 = tid + it * 256;
+        if (!CHECK_BOUNDS || idx4 < H4) {
+            const int d4 = idx4 << 2;
+            float4 u = update ? *reinterpret_cast<const float4*>(update + tok_off + d4)
+                              : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (extra_update) {
+                const float4 eu = *reinterpret_cast<const float4*>(extra_update + tok_off + d4);
+                u.x += eu.x; u.y += eu.y; u.z += eu.z; u.w += eu.w;
+            }
+            for (int s = 0; s < num_res; ++s) {
+                const float w_s   = (s < 32) ? s_w[s]   : (2.0f * sigmoid_safe(write_logit[s]));
+                const float ret_s = (s < 32) ? s_ret[s] : (1.0f - max_forget * sigmoid_neg_safe(retention_logit[s]));
+                const size_t off = static_cast<size_t>(s) * static_cast<size_t>(H) + static_cast<size_t>(d4);
+                const float4 oldv = WideResFP24IO::load4(hi_base + off, lo_base + off);
+                const float4 upd = make_float4(
+                    fmaf(oldv.x, ret_s, u.x * w_s),
+                    fmaf(oldv.y, ret_s, u.y * w_s),
+                    fmaf(oldv.z, ret_s, u.z * w_s),
+                    fmaf(oldv.w, ret_s, u.w * w_s));
+                WideResFP24IO::store4(hi_base + off, lo_base + off, upd);
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void wide_res_write_fp24_kernel(
+    uint16_t* __restrict__ streams_hi,
+    uint8_t* __restrict__ streams_lo,
+    const float* __restrict__ update,
+    const float* __restrict__ extra_update,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    int M, int H, int num_res)
+{
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(M) * static_cast<size_t>(H);
+
+    __shared__ float s_w[32];
+    __shared__ float s_ret[32];
+    if (threadIdx.x < static_cast<unsigned int>(num_res) && threadIdx.x < 32u) {
+        const int s = static_cast<int>(threadIdx.x);
+        s_w[s] = 2.0f * sigmoid_safe(ld_weight<false>(write_logit + s));
+        s_ret[s] = 1.0f - max_forget * sigmoid_neg_safe(ld_weight<false>(retention_logit + s));
+    }
+    __syncthreads();
+    if (idx >= total) return;
+
+    const int m = static_cast<int>(idx / static_cast<size_t>(H));
+    const int d = static_cast<int>(idx - static_cast<size_t>(m) * static_cast<size_t>(H));
+    const float u = (update ? update[idx] : 0.0f) + (extra_update ? extra_update[idx] : 0.0f);
+    const size_t base = static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H) + static_cast<size_t>(d);
+    for (int s = 0; s < num_res; ++s) {
+        const float w_s = (s < 32) ? s_w[s] : (2.0f * sigmoid_safe(write_logit[s]));
+        const float ret_s = (s < 32) ? s_ret[s] : (1.0f - max_forget * sigmoid_neg_safe(retention_logit[s]));
+        const size_t off = base + static_cast<size_t>(s) * static_cast<size_t>(H);
+        WideResFP24IO::store1(streams_hi + off, streams_lo + off,
+            fmaf(WideResFP24IO::load1(streams_hi + off, streams_lo + off), ret_s, u * w_s));
+    }
+}
+
+template <int F4_ITERS, bool CHECK_BOUNDS>
+__global__ __launch_bounds__(256)
+void wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel(
+    uint16_t* __restrict__ streams_hi,
+    uint8_t* __restrict__ streams_lo,
+    const float* __restrict__ update,
+    const float* __restrict__ extra_update,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    const float* __restrict__ read_logit1,
+    const float* __restrict__ norm_w1,
+    float* __restrict__ out1,
+    const float* __restrict__ read_logit2,
+    const float* __restrict__ norm_w2,
+    float* __restrict__ out2,
+    int M, int H, int num_res, float eps)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int H4 = H >> 2;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nwarps = blockDim.x >> 5;
+    const bool has_out2 = (out2 != nullptr && read_logit2 != nullptr);
+
+    __shared__ float s_w[32];
+    __shared__ float s_ret[32];
+    __shared__ float s_r1[32];
+    __shared__ float s_r2[32];
+    __shared__ float s_red1[8];
+    __shared__ float s_red2[8];
+
+    if (tid < num_res && tid < 32) {
+        s_w[tid]   = 2.0f * sigmoid_safe(write_logit[tid]);
+        s_ret[tid] = 1.0f - max_forget * sigmoid_neg_safe(retention_logit[tid]);
+        s_r1[tid]  = sigmoid_safe(read_logit1[tid]);
+        if (has_out2) s_r2[tid] = sigmoid_safe(read_logit2[tid]);
+    }
+    __syncthreads();
+
+    const size_t tok_off = static_cast<size_t>(m) * static_cast<size_t>(H);
+    const size_t base_off = static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H);
+    uint16_t* hi_base = streams_hi + base_off;
+    uint8_t*  lo_base = streams_lo + base_off;
+    float4 mix1[F4_ITERS];
+    float4 mix2[F4_ITERS];
+    float sq1 = 0.0f;
+    float sq2 = 0.0f;
+
+#pragma unroll
+    for (int it = 0; it < F4_ITERS; ++it) {
+        const int idx4 = tid + it * 256;
+        mix1[it] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        mix2[it] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (!CHECK_BOUNDS || idx4 < H4) {
+            const int d4 = idx4 << 2;
+            float4 u = update ? *reinterpret_cast<const float4*>(update + tok_off + d4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (extra_update) {
+                const float4 eu = *reinterpret_cast<const float4*>(extra_update + tok_off + d4);
+                u.x += eu.x; u.y += eu.y; u.z += eu.z; u.w += eu.w;
+            }
+            float4 m1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 m2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int s = 0; s < num_res; ++s) {
+                const float w_s   = (s < 32) ? s_w[s]   : (2.0f * sigmoid_safe(write_logit[s]));
+                const float ret_s = (s < 32) ? s_ret[s] : (1.0f - max_forget * sigmoid_neg_safe(retention_logit[s]));
+                const float r1_s  = (s < 32) ? s_r1[s]  : sigmoid_safe(read_logit1[s]);
+                const size_t off = static_cast<size_t>(s) * static_cast<size_t>(H) + static_cast<size_t>(d4);
+                const float4 oldv = WideResFP24IO::load4(hi_base + off, lo_base + off);
+                const float4 upd = make_float4(
+                    fmaf(oldv.x, ret_s, u.x * w_s),
+                    fmaf(oldv.y, ret_s, u.y * w_s),
+                    fmaf(oldv.z, ret_s, u.z * w_s),
+                    fmaf(oldv.w, ret_s, u.w * w_s));
+                WideResFP24IO::store4(hi_base + off, lo_base + off, upd);
+                m1.x = fmaf(r1_s, upd.x, m1.x);
+                m1.y = fmaf(r1_s, upd.y, m1.y);
+                m1.z = fmaf(r1_s, upd.z, m1.z);
+                m1.w = fmaf(r1_s, upd.w, m1.w);
+                if (has_out2) {
+                    const float r2_s = (s < 32) ? s_r2[s] : sigmoid_safe(read_logit2[s]);
+                    m2.x = fmaf(r2_s, upd.x, m2.x);
+                    m2.y = fmaf(r2_s, upd.y, m2.y);
+                    m2.z = fmaf(r2_s, upd.z, m2.z);
+                    m2.w = fmaf(r2_s, upd.w, m2.w);
+                }
+            }
+            mix1[it] = m1;
+            sq1 = fmaf(m1.x, m1.x, fmaf(m1.y, m1.y, fmaf(m1.z, m1.z, fmaf(m1.w, m1.w, sq1))));
+            if (has_out2) {
+                mix2[it] = m2;
+                sq2 = fmaf(m2.x, m2.x, fmaf(m2.y, m2.y, fmaf(m2.z, m2.z, fmaf(m2.w, m2.w, sq2))));
+            }
+        }
+    }
+
+    sq1 = warp_reduce_sum(sq1);
+    if (lane == 0) s_red1[warp] = sq1;
+    if (has_out2) {
+        sq2 = warp_reduce_sum(sq2);
+        if (lane == 0) s_red2[warp] = sq2;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float t1 = warp_reduce_sum((lane < nwarps) ? s_red1[lane] : 0.0f);
+        if (lane == 0) s_red1[0] = rsqrtf(t1 / static_cast<float>(H) + eps);
+        if (has_out2) {
+            float t2 = warp_reduce_sum((lane < nwarps) ? s_red2[lane] : 0.0f);
+            if (lane == 0) s_red2[0] = rsqrtf(t2 / static_cast<float>(H) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float inv1 = s_red1[0];
+    const float inv2 = has_out2 ? s_red2[0] : 0.0f;
+#pragma unroll
+    for (int it = 0; it < F4_ITERS; ++it) {
+        const int idx4 = tid + it * 256;
+        if (!CHECK_BOUNDS || idx4 < H4) {
+            const int d4 = idx4 << 2;
+            const float4 nw1 = norm_w1 ? *reinterpret_cast<const float4*>(norm_w1 + d4) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            *reinterpret_cast<float4*>(out1 + tok_off + d4) = make_float4(
+                mix1[it].x * inv1 * nw1.x, mix1[it].y * inv1 * nw1.y, mix1[it].z * inv1 * nw1.z, mix1[it].w * inv1 * nw1.w);
+            if (has_out2) {
+                const float4 nw2 = norm_w2 ? *reinterpret_cast<const float4*>(norm_w2 + d4) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+                *reinterpret_cast<float4*>(out2 + tok_off + d4) = make_float4(
+                    mix2[it].x * inv2 * nw2.x, mix2[it].y * inv2 * nw2.y, mix2[it].z * inv2 * nw2.z, mix2[it].w * inv2 * nw2.w);
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void wide_res_write_and_dual_read_rmsnorm_fp24_kernel(
+    uint16_t* __restrict__ streams_hi,
+    uint8_t* __restrict__ streams_lo,
+    const float* __restrict__ update,
+    const float* __restrict__ extra_update,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    const float* __restrict__ read_logit1,
+    const float* __restrict__ norm_w1,
+    float* __restrict__ out1,
+    const float* __restrict__ read_logit2,
+    const float* __restrict__ norm_w2,
+    float* __restrict__ out2,
+    int M, int H, int num_res, float eps)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const bool has_out2 = (out2 != nullptr && read_logit2 != nullptr);
+
+    __shared__ float s_w[32];
+    __shared__ float s_ret[32];
+    __shared__ float s_r1[32];
+    __shared__ float s_r2[32];
+    __shared__ float s_red1[8];
+    __shared__ float s_red2[8];
+
+    if (tid < num_res && tid < 32) {
+        s_w[tid]   = 2.0f * sigmoid_safe(ld_weight<false>(write_logit + tid));
+        s_ret[tid] = 1.0f - max_forget * sigmoid_neg_safe(ld_weight<false>(retention_logit + tid));
+        s_r1[tid]  = sigmoid_safe(ld_weight<false>(read_logit1 + tid));
+        if (has_out2) s_r2[tid] = sigmoid_safe(ld_weight<false>(read_logit2 + tid));
+    }
+    __syncthreads();
+
+    const size_t tok_off = static_cast<size_t>(m) * static_cast<size_t>(H);
+    const size_t base_off = static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H);
+    uint16_t* hi_base = streams_hi + base_off;
+    uint8_t*  lo_base = streams_lo + base_off;
+    constexpr int MAX_REG = 16;
+    float reg1[MAX_REG];
+    float reg2[MAX_REG];
+    float sq1 = 0.0f;
+    float sq2 = 0.0f;
+    int reg_idx = 0;
+
+    for (int d = tid; d < H; d += 256) {
+        const float u = (update ? update[tok_off + d] : 0.0f) +
+                        (extra_update ? extra_update[tok_off + d] : 0.0f);
+        float mix1 = 0.0f;
+        float mix2 = 0.0f;
+        for (int s = 0; s < num_res; ++s) {
+            const float w_s   = (s < 32) ? s_w[s]   : (2.0f * sigmoid_safe(write_logit[s]));
+            const float ret_s = (s < 32) ? s_ret[s] : (1.0f - max_forget * sigmoid_neg_safe(retention_logit[s]));
+            const float r1_s  = (s < 32) ? s_r1[s]  : sigmoid_safe(read_logit1[s]);
+            const size_t off = static_cast<size_t>(s) * static_cast<size_t>(H) + static_cast<size_t>(d);
+            const float updated = fmaf(WideResFP24IO::load1(hi_base + off, lo_base + off), ret_s, u * w_s);
+            WideResFP24IO::store1(hi_base + off, lo_base + off, updated);
+            mix1 = fmaf(r1_s, updated, mix1);
+            if (has_out2) {
+                const float r2_s = (s < 32) ? s_r2[s] : sigmoid_safe(read_logit2[s]);
+                mix2 = fmaf(r2_s, updated, mix2);
+            }
+        }
+        if (reg_idx < MAX_REG) {
+            reg1[reg_idx] = mix1;
+            if (has_out2) reg2[reg_idx] = mix2;
+        }
+        ++reg_idx;
+        sq1 = fmaf(mix1, mix1, sq1);
+        if (has_out2) sq2 = fmaf(mix2, mix2, sq2);
+    }
+
+    sq1 = warp_reduce_sum(sq1);
+    if (has_out2) sq2 = warp_reduce_sum(sq2);
+    if (lane == 0) {
+        s_red1[warp] = sq1;
+        if (has_out2) s_red2[warp] = sq2;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float t1 = 0.0f, t2 = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            t1 += s_red1[i];
+            if (has_out2) t2 += s_red2[i];
+        }
+        s_red1[0] = rsqrtf(t1 / static_cast<float>(H) + eps);
+        if (has_out2) s_red2[0] = rsqrtf(t2 / static_cast<float>(H) + eps);
+    }
+    __syncthreads();
+
+    const float inv1 = s_red1[0];
+    const float inv2 = has_out2 ? s_red2[0] : 0.0f;
+    float* dst1 = out1 + tok_off;
+    float* dst2 = has_out2 ? (out2 + tok_off) : nullptr;
+    reg_idx = 0;
+    for (int d = tid; d < H; d += 256) {
+        float mix1 = 0.0f, mix2 = 0.0f;
+        if (reg_idx < MAX_REG) {
+            mix1 = reg1[reg_idx];
+            if (has_out2) mix2 = reg2[reg_idx];
+        } else {
+            for (int s = 0; s < num_res; ++s) {
+                const size_t off = static_cast<size_t>(s) * static_cast<size_t>(H) + static_cast<size_t>(d);
+                const float sv = WideResFP24IO::load1(hi_base + off, lo_base + off);
+                mix1 = fmaf((s < 32) ? s_r1[s] : sigmoid_safe(read_logit1[s]), sv, mix1);
+                if (has_out2) mix2 = fmaf((s < 32) ? s_r2[s] : sigmoid_safe(read_logit2[s]), sv, mix2);
+            }
+        }
+        ++reg_idx;
+        dst1[d] = mix1 * inv1 * (norm_w1 ? ld_weight<true>(norm_w1 + d) : 1.0f);
+        if (has_out2) dst2[d] = mix2 * inv2 * (norm_w2 ? ld_weight<true>(norm_w2 + d) : 1.0f);
+    }
+}
+
 template <typename StreamT>
 __global__ __launch_bounds__(256)
 void wide_res_write_and_dual_read_rmsnorm_t_kernel(
@@ -6958,7 +7543,44 @@ void dsa_idx_score_general_bf16_kernel(
     }
 }
 
+// In-place ascending bitonic sort of 2048 uint32 keys (256 threads = 4 disjoint pairs/thread/stage).
+// Caller pads any unused tail with INT32_MAX and synchronizes before/after.
+__device__ __forceinline__ void dsa_bitonic_sort_2048_asc(uint32_t* a, int tid) {
+    for (int k = 2; k <= 2048; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int p = tid + (t << 8);
+                const int lo = p & (j - 1);
+                const int i = lo | ((p - lo) << 1);
+                const int ixj = i | j;
+                const uint32_t ai = a[i];
+                const uint32_t aj = a[ixj];
+                const bool asc = ((i & k) == 0);
+                if (asc ? (ai > aj) : (ai < aj)) {
+                    a[i] = aj;
+                    a[ixj] = ai;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// W32-6A bitonic top-K index sort is opt-in (default OFF): 66 barriers/query regressed DSA idx.
+static bool dsa_sort_topk_env_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* s = hf::env::get("NEFON_DSA_SORT_TOPK");
+        if (!s || !s[0]) return false;
+        if (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F') return false;
+        if (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T') return true;
+        return std::atoi(s) != 0;
+    }();
+    return enabled;
+}
+
 // Single-CTA exact radix top-K fallback for BF16 scores (when M > DSA_FAST_MAX_M or scratch unavailable).
+template <bool SORT_TOPK>
 __global__ __launch_bounds__(256)
 void dsa_idx_exact_radix_topk_bf16_kernel(
     const uint16_t* __restrict__ scores,
@@ -6978,6 +7600,7 @@ void dsa_idx_exact_radix_topk_bf16_kernel(
 
     const uint16_t* sc = scores + static_cast<size_t>(m) * score_stride;
     int32_t* out_idx = topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk);
+    const bool can_buffer = SORT_TOPK && (topk <= DSA_IDX_HIST_BINS);
 
     __shared__ uint32_t s_hist[DSA_IDX_HIST_BINS];
     __shared__ int s_out_cnt;
@@ -7008,10 +7631,12 @@ void dsa_idx_exact_radix_topk_bf16_kernel(
     __syncthreads();
 
     const uint32_t cut_bin = static_cast<uint32_t>(s_cut_bin);
-    for (int j = tid; j < seq_len; j += 256) {
-        if ((score_to_sortable_u32(sc[j]) >> 21) > cut_bin) {
-            const int pos = atomicAdd(&s_out_cnt, 1);
-            if (pos < topk) out_idx[pos] = j;
+    if (!can_buffer) {
+        for (int j = tid; j < seq_len; j += 256) {
+            if ((score_to_sortable_u32(sc[j]) >> 21) > cut_bin) {
+                const int pos = atomicAdd(&s_out_cnt, 1);
+                if (pos < topk) out_idx[pos] = j;
+            }
         }
     }
     __syncthreads();
@@ -7036,18 +7661,33 @@ void dsa_idx_exact_radix_topk_bf16_kernel(
     __syncthreads();
 
     const uint32_t target_key = s_cut_key;
-    for (int j = tid; j < seq_len; j += 256) {
-        const uint32_t k = score_to_sortable_u32(sc[j]);
-        if ((k >> 21) == cut_bin && k > target_key) {
-            const int pos = atomicAdd(&s_out_cnt, 1);
-            if (pos < topk) out_idx[pos] = j;
+    if (!can_buffer) {
+        for (int j = tid; j < seq_len; j += 256) {
+            const uint32_t k = score_to_sortable_u32(sc[j]);
+            if ((k >> 21) == cut_bin && k > target_key) {
+                const int pos = atomicAdd(&s_out_cnt, 1);
+                if (pos < topk) out_idx[pos] = j;
+            }
         }
     }
     __syncthreads();
+    if (can_buffer) {
+        // s_hist is dead after the 5-bit pass: buffer the exact selected index multiset here.
+        // k > target_key is exactly the union of the >cut_bin and cut_bin/secondary-cut passes.
+        for (int j = tid; j < seq_len; j += 256) {
+            const uint32_t k = score_to_sortable_u32(sc[j]);
+            if (k > target_key) {
+                const int pos = atomicAdd(&s_out_cnt, 1);
+                if (pos < topk) s_hist[pos] = static_cast<uint32_t>(j);
+            }
+        }
+        __syncthreads();
+    }
 
     // Exact ascending tie-break
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    int32_t* const emit_dst = can_buffer ? reinterpret_cast<int32_t*>(s_hist) : out_idx;
     for (int base = 0; base < seq_len && s_out_cnt < topk; base += 256) {
         const int j = base + tid;
         const bool match = (j < seq_len) && (score_to_sortable_u32(sc[j]) == target_key);
@@ -7059,7 +7699,7 @@ void dsa_idx_exact_radix_topk_bf16_kernel(
         const int cur_base = s_out_cnt;
         if (match) {
             const int pos = cur_base + w_off + __popc(bm & ((1u << lane) - 1u));
-            if (pos < topk) out_idx[pos] = j;
+            if (pos < topk) emit_dst[pos] = j;
         }
         __syncthreads();
         if (tid == 0) {
@@ -7069,7 +7709,17 @@ void dsa_idx_exact_radix_topk_bf16_kernel(
         }
         __syncthreads();
     }
-    if (tid == 0) topk_counts[m] = min(s_out_cnt, topk);
+    const int cnt = min(s_out_cnt, topk);
+    if (can_buffer) {
+        __syncthreads();
+        for (int i = cnt + tid; i < DSA_IDX_HIST_BINS; i += 256) s_hist[i] = 0x7FFFFFFFu;
+        __syncthreads();
+        dsa_bitonic_sort_2048_asc(s_hist, tid);
+        for (int i = tid; i < cnt; i += 256) out_idx[i] = static_cast<int32_t>(s_hist[i]);
+        if (tid == 0) topk_counts[m] = cnt;
+    } else {
+        if (tid == 0) topk_counts[m] = cnt;
+    }
 }
 
 // Tiled 16x16 WHT-128 INT4 indexer scorer for idx_h == 4, idx_d == 128, M > 8 (256K prefill!).
@@ -7319,6 +7969,7 @@ void dsa_idx_score_general_kernel(
 // Exact 2-pass 11-bit MSB + LDS-resident 3x7-bit Radix Top-K selector (1 CTA per token m, 256 threads).
 // Cuts global memory passes over scores[0..seq_len] from 7-8x down to 2x (4x less HBM traffic at 128K/200K!)
 // while remaining 100% bit-exact with deterministic ascending-index tie-breaking and ZERO extra VRAM!
+template <bool SORT_TOPK>
 __global__ __launch_bounds__(256)
 void dsa_idx_exact_radix_topk_kernel(
     const float* __restrict__ scores,
@@ -7539,8 +8190,19 @@ void dsa_idx_exact_radix_topk_kernel(
         }
     }
 
+    const int cnt = min(s_out_cnt, topk);
+    if constexpr (SORT_TOPK) {
+        if (topk <= kBins11) {
+            __syncthreads();
+            for (int i = tid; i < cnt; i += 256) s_hist[i] = static_cast<uint32_t>(out_idx[i]);
+            for (int i = cnt + tid; i < kBins11; i += 256) s_hist[i] = 0x7FFFFFFFu;
+            __syncthreads();
+            dsa_bitonic_sort_2048_asc(s_hist, tid);
+            for (int i = tid; i < cnt; i += 256) out_idx[i] = static_cast<int32_t>(s_hist[i]);
+        }
+    }
     if (tid == 0) {
-        topk_counts[m] = min(s_out_cnt, topk);
+        topk_counts[m] = cnt;
     }
 }
 
@@ -11159,6 +11821,65 @@ __device__ __forceinline__ uint16_t eden_pack_vec_d256(
     return nc_f32_to_fp16_bits(s_eff);
 }
 
+// WP#12 Track 2: merge two partial attention outputs that are still in rotated WHT-256 space,
+// then apply ONE inverse WHT-256 (1/16 scale, inside wht256_warp_inplace). 1 warp per (b, head).
+// Each lane owns 8 consecutive dims [lane*8 .. lane*8+7]; 0 B shared memory, 0 CTA barriers.
+__global__ __launch_bounds__(32)
+void dsa_mqa_online_lse_wht256_merge_kernel(
+    const float* __restrict__ o_pref_rot,   // [B, n_heads, 256]
+    const float* __restrict__ m_pref,       // [B, n_heads]
+    const float* __restrict__ l_pref,       // [B, n_heads]
+    const float* __restrict__ o_tail_rot,   // [B, n_heads, 256]
+    const float* __restrict__ m_tail,       // [B, n_heads]
+    const float* __restrict__ l_tail,       // [B, n_heads]
+    float* __restrict__ o_out,              // [B, n_heads, 256]
+    int B, int n_heads)
+{
+    const int b = static_cast<int>(blockIdx.x);
+    const int h = static_cast<int>(blockIdx.y);
+    if (b >= B || h >= n_heads) return;
+    const int lane = static_cast<int>(threadIdx.x);
+    if (lane >= 32) return;
+
+    const size_t slot = static_cast<size_t>(b) * static_cast<size_t>(n_heads) + static_cast<size_t>(h);
+    const float mp = m_pref[slot];
+    const float lp = l_pref[slot];
+    const float mt = m_tail[slot];
+    const float lt = l_tail[slot];
+    const bool hp = (lp > 0.0f);
+    const bool ht = (lt > 0.0f);
+    const size_t off = slot * 256u + static_cast<size_t>(lane << 3);
+
+    float v[8];
+    if (!hp && !ht) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = 0.0f;
+    } else {
+        if (hp && ht) {
+            const float m_max = fmaxf(mp, mt);
+            const float w1 = __expf(mp - m_max) * lp;
+            const float w2 = __expf(mt - m_max) * lt;
+            const float denom = w1 + w2;
+            const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float op = o_pref_rot[off + j];
+                const float ot = o_tail_rot[off + j];
+                v[j] = (op * w1 + ot * w2) * inv;
+            }
+        } else if (hp) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = o_pref_rot[off + j];
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = o_tail_rot[off + j];
+        }
+        wht256_warp_inplace(v, lane);
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o_out[off + j] = v[j];
+}
+
 } // namespace
 
 // 1 Wave32 per token (0 B LDS, 0 barriers, 0 extra bytes vs uniform K4V2).
@@ -11439,6 +12160,15 @@ void dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel(
     }
 }
 
+// Native single-cycle 2^x (v_exp_f32) without exp2f's range/subnormal guard sequence.
+__device__ __forceinline__ float dsa_mqa_exp2f(float x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
+    return __builtin_amdgcn_exp2f(x);
+#else
+    return exp2f(x);
+#endif
+}
+
 // FlashAttention-2 16x16x16 WMMA / m16n8k16 MMA kernel for EDEN-Unbiased K4V2 (D=256).
 // Restores prefill (M >= 16) speed with exact WHT-256 orthogonality & Lloyd-Max LUTs:
 //   - Q rotated ONCE in registers via eden_apply_signs_8 + wht256_warp_inplace before FP16 staging.
@@ -11469,6 +12199,7 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
     constexpr int D = 256;
     constexpr int TK = 128;
     constexpr size_t ROW_BYTES = 240;
+    constexpr float kLog2E = 1.44269504088896340736f;
 
     const int m = static_cast<int>(blockIdx.x);
     const int q_grp = static_cast<int>(blockIdx.y);
@@ -11530,7 +12261,7 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
                 *reinterpret_cast<uint4*>(&s_q[h_loc][lane << 3]) = u4;
                 if (lane == 0) {
                     const float eff_scale = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh]) : scale;
-                    s_qscale[h_loc] = q_sc * eff_scale;
+                    s_qscale[h_loc] = (q_sc * eff_scale) * kLog2E;
                     s_m[h_loc] = -FLT_MAX;
                     s_l[h_loc] = 0.0f;
                 }
@@ -11577,6 +12308,37 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
         out4[2] = s_k_lut2[(u >> 16) & 0xFFu];
         out4[3] = s_k_lut2[(u >> 24) & 0xFFu];
     };
+    auto resolve_key_pos = [&](int k_idx) -> int32_t {
+        if (k_idx >= n_sel) return -1;
+        const int32_t raw_p = use_sparse ? idx_row[k_idx] : k_idx;
+        if (raw_p < 0 || raw_p >= seq_len) return -1;
+        const int32_t phys_p = use_remap ? batch_logical_to_phys(raw_p, prefix_len_m, slot_base_m) : raw_p;
+        return (phys_p >= 0 && (kv_row_cap <= 0 || phys_p < kv_row_cap)) ? phys_p : -1;
+    };
+#if !(defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__))
+    uint4 pf_k[8];
+    int32_t pf_p = -1;
+    float pf_ks = 0.0f;
+    uint16_t pf_vs = 0u;
+    if (n_sel > 0) {
+        const int t_loc0 = (warp << 4) + l16;
+        const int32_t p0 = resolve_key_pos(t_loc0);
+        pf_p = p0;
+        const size_t off0 = (p0 >= 0) ? (static_cast<size_t>(p0) * ROW_BYTES) : 0ULL;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            pf_k[j] = __ldg(reinterpret_cast<const uint4*>(kv_cache_bytes + off0 + (j << 4)));
+        }
+        if (p0 >= 0) {
+            uint16_t ks_bits = 0u;
+            dev_memcpy(&ks_bits, kv_cache_bytes + off0 + 192, sizeof(uint16_t));
+            dev_memcpy(&pf_vs,  kv_cache_bytes + off0 + 208, sizeof(uint16_t));
+            pf_ks = nc_fp16_bits_to_f32(ks_bits);
+            if (!isfinite(pf_ks)) pf_ks = 0.0f;
+            if ((pf_vs & 0x7C00u) == 0x7C00u) pf_vs = 0u;
+        }
+    }
+#endif
 #else
     float o_acc[2][2][4] = {}; // [dh: 0..1][nh: 0..1][d0..d3]
     const int gid  = lane >> 2;
@@ -11587,15 +12349,9 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
         // Phase A: Resolve key positions, cache sanitized V scale, and compute QK^T [16, 128]
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
         const int t_loc = (warp << 4) + l16;
+#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
         const int k_idx = kb + t_loc;
-        int32_t p = -1;
-        if (k_idx < n_sel) {
-            const int32_t raw_p = use_sparse ? idx_row[k_idx] : k_idx;
-            if (raw_p >= 0 && raw_p < seq_len) {
-                const int32_t phys_p = use_remap ? batch_logical_to_phys(raw_p, prefix_len_m, slot_base_m) : raw_p;
-                if (phys_p >= 0 && (kv_row_cap <= 0 || phys_p < kv_row_cap)) p = phys_p;
-            }
-        }
+        const int32_t p = resolve_key_pos(k_idx);
         const bool k_valid = (p >= 0);
         const size_t k_off = k_valid ? (static_cast<size_t>(p) * ROW_BYTES) : 0ULL;
 
@@ -11609,36 +12365,55 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
             if (!isfinite(ks)) ks = 0.0f;
             if ((vs_bits & 0x7C00u) == 0x7C00u) vs_bits = 0u;
         }
+#else
+        // Prefetched in Phase C of the previous tile (keeps Phase A free of idx/ks/vs loads).
+        const int32_t p = pf_p;
+        const bool k_valid = (p >= 0);
+        const float ks = pf_ks;
+        const uint16_t vs_bits = pf_vs;
+#endif
         if (hi == 0) {
             s_pos[t_loc] = p;
             s_vs[t_loc]  = vs_bits;
         }
 
         hf::wmma_fv8_t s_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
 #pragma unroll
         for (int ks_i = 0; ks_i < 16; ++ks_i) {
-            hf::wmma_hv_t k_hv;
-#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
             uint32_t pk = 0u;
             if (k_valid) pk = __ldg(reinterpret_cast<const uint32_t*>(kv_cache_bytes + k_off + (ks_i << 3) + (hi << 2)));
             half2 tmp4[4];
             unpack8_k4_eden_h2(pk, tmp4);
-            k_hv = *reinterpret_cast<const hf::wmma_hv_t*>(tmp4);
-#else
-            uint2 pk = make_uint2(0u, 0u);
-            if (k_valid) pk = __ldg(reinterpret_cast<const uint2*>(kv_cache_bytes + k_off + (ks_i << 3)));
-            half2 tmp8[8];
-            unpack8_k4_eden_h2(pk.x, tmp8);
-            unpack8_k4_eden_h2(pk.y, tmp8 + 4);
-            k_hv = *reinterpret_cast<const hf::wmma_hv_t*>(tmp8);
-#endif
+            const hf::wmma_hv_t k_hv = *reinterpret_cast<const hf::wmma_hv_t*>(tmp4);
             s_acc = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[l16][ks_i << 4], hi), k_hv, s_acc);
         }
-
+#else
+        {
+            // Whole 128 B K row was prefetched during the previous tile's Phase C (8x uint4,
+            // 16 B loads instead of 16x uint2; invalid lanes prefetch row 0 and mask scores).
 #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                half2 tmp8[8];
+                unpack8_k4_eden_h2(pf_k[j].x, tmp8);
+                unpack8_k4_eden_h2(pf_k[j].y, tmp8 + 4);
+                const hf::wmma_hv_t k_hv0 = *reinterpret_cast<const hf::wmma_hv_t*>(tmp8);
+                unpack8_k4_eden_h2(pf_k[j].z, tmp8);
+                unpack8_k4_eden_h2(pf_k[j].w, tmp8 + 4);
+                const hf::wmma_hv_t k_hv1 = *reinterpret_cast<const hf::wmma_hv_t*>(tmp8);
+                const int ks0 = j << 5;
+                s_acc = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[l16][ks0], hi), k_hv0, s_acc);
+                s_acc = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[l16][ks0 + 16], hi), k_hv1, s_acc);
+            }
+        }
+#endif
+
+        #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int h_loc = hf::wmma_acc_row(i, hi);
-            u_buf.s_scores[h_loc][t_loc] = k_valid ? (s_acc[i] * ks * s_qscale[h_loc]) : -1e30f;
+            const float qsc = s_qscale[h_loc];
+            const float sc = (s_acc[i] * ks) * qsc;
+            u_buf.s_scores[h_loc][t_loc] = k_valid ? sc : -1e30f;
         }
 #else
         if (lane < 16) {
@@ -11727,11 +12502,11 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
                 const float m_prev = s_m[r];
                 const float l_prev = s_l[r];
                 const float m_new  = fmaxf(m_prev, m_tile);
-                const float alpha  = (l_prev > 0.0f) ? __expf(m_prev - m_new) : 0.0f;
-                const float p0 = (x0 > -1e29f) ? __expf(x0 - m_new) : 0.0f;
-                const float p1 = (x1 > -1e29f) ? __expf(x1 - m_new) : 0.0f;
-                const float p2 = (x2 > -1e29f) ? __expf(x2 - m_new) : 0.0f;
-                const float p3 = (x3 > -1e29f) ? __expf(x3 - m_new) : 0.0f;
+                const float alpha  = (l_prev > 0.0f) ? dsa_mqa_exp2f(m_prev - m_new) : 0.0f;
+                const float p0 = (x0 > -1e29f) ? dsa_mqa_exp2f(x0 - m_new) : 0.0f;
+                const float p1 = (x1 > -1e29f) ? dsa_mqa_exp2f(x1 - m_new) : 0.0f;
+                const float p2 = (x2 > -1e29f) ? dsa_mqa_exp2f(x2 - m_new) : 0.0f;
+                const float p3 = (x3 > -1e29f) ? dsa_mqa_exp2f(x3 - m_new) : 0.0f;
                 const float l_tile = warp_allreduce_sum(p0 + p1 + p2 + p3);
                 s_p[r][lane]      = __float2half_rn(p0 * vs0);
                 s_p[r][lane + 32] = __float2half_rn(p1 * vs1);
@@ -11745,6 +12520,31 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
             }
         }
         __syncthreads(); // Barrier #2: s_p & s_alpha ready; safe to reuse u_buf as s_vt
+
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+#if !(defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__))
+        // Prefetch next tile's whole 128 B K row + key/ks/vs metadata; overlaps Phase C.
+        if (kb + TK < n_sel) {
+            const int32_t pn = resolve_key_pos(kb + TK + t_loc);
+            const size_t offn = (pn >= 0) ? (static_cast<size_t>(pn) * ROW_BYTES) : 0ULL;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                pf_k[j] = __ldg(reinterpret_cast<const uint4*>(kv_cache_bytes + offn + (j << 4)));
+            }
+            pf_p = pn;
+            pf_ks = 0.0f;
+            pf_vs = 0u;
+            if (pn >= 0) {
+                uint16_t ks_bits = 0u;
+                dev_memcpy(&ks_bits, kv_cache_bytes + offn + 192, sizeof(uint16_t));
+                dev_memcpy(&pf_vs,  kv_cache_bytes + offn + 208, sizeof(uint16_t));
+                pf_ks = nc_fp16_bits_to_f32(ks_bits);
+                if (!isfinite(pf_ks)) pf_ks = 0.0f;
+                if ((pf_vs & 0x7C00u) == 0x7C00u) pf_vs = 0u;
+            }
+        }
+#endif
+#endif
 
         // Phase C: Rescale O_acc (once per 128 keys!) + PV [16, 128] @ [128, 256]
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
@@ -11768,49 +12568,45 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
 #endif
 
         // 8 sub-tiles of 16 keys; warp w owns u_buf.s_vt[warp] exclusively (0 CTA barriers inside!).
+        // Split V2 unpack across lane halves: hi=0 decodes v_raw.x (rows 0..15), hi=1 decodes
+        // v_raw.y (rows 16..31), keeping all 32 lanes active and halving per-warp v_perm/store issue.
         for (int sub = 0; sub < 8; ++sub) {
             const int t0 = sub * 16;
-            const int32_t p = (hi == 0) ? s_pos[t0 + l16] : -1;
+            const int32_t p = s_pos[t0 + l16];
             const uint32_t vmask = __ballot_sync(0xFFFFFFFFu, p >= 0);
             if (vmask == 0u) continue;
 
-            if (hi == 0) {
-                if (p >= 0) {
-                    const uint8_t* v_row = kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES;
-                    uint2 v_raw;
-                    dev_memcpy(&v_raw, v_row + 128 + warp * 8, sizeof(uint2));
+            const int v_row_base = hi << 4;
+            if (p >= 0) {
+                const uint8_t* v_row = kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES;
+                uint2 v_raw;
+                dev_memcpy(&v_raw, v_row + 128 + warp * 8, sizeof(uint2));
+                const uint32_t v_word = hi ? v_raw.y : v_raw.x;
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
-                    // Two codes per v_perm_b32: the 4 FP16 centroids are an 8-byte table (same bits as eden_v2_half).
-                    auto v2_pair = [](uint32_t w, int i) -> uint32_t {
-                        const uint32_t n = (w >> (i * 4)) & 0xFu;
-                        const uint32_t sel = ((n | (n << 14)) & 0x00030003u) * 0x0202u + 0x01000100u;
-                        return __builtin_amdgcn_perm(0x3E0B373Fu, 0xB73FBE0Bu, sel);
-                    };
+                // Two codes per v_perm_b32: the 4 FP16 centroids are an 8-byte table (same bits as eden_v2_half).
+                auto v2_pair = [](uint32_t w, int i) -> uint32_t {
+                    const uint32_t n = (w >> (i * 4)) & 0xFu;
+                    const uint32_t sel = ((n | (n << 14)) & 0x00030003u) * 0x0202u + 0x01000100u;
+                    return __builtin_amdgcn_perm(0x3E0B373Fu, 0xB73FBE0Bu, sel);
+                };
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const uint32_t px = v2_pair(v_raw.x, i);
-                        const uint32_t py = v2_pair(v_raw.y, i);
-                        auto put = [&](int r, uint32_t bits) {
-                            const uint16_t b16 = static_cast<uint16_t>(bits);
-                            dev_memcpy(&u_buf.s_vt[warp][r][l16], &b16, sizeof(half));
-                        };
-                        put(2 * i,      px);
-                        put(2 * i + 1,  px >> 16);
-                        put(2 * i + 16, py);
-                        put(2 * i + 17, py >> 16);
-                    }
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t pv = v2_pair(v_word, i);
+                    const uint16_t b_lo = static_cast<uint16_t>(pv);
+                    const uint16_t b_hi = static_cast<uint16_t>(pv >> 16);
+                    dev_memcpy(&u_buf.s_vt[warp][v_row_base + 2 * i][l16], &b_lo, sizeof(half));
+                    dev_memcpy(&u_buf.s_vt[warp][v_row_base + 2 * i + 1][l16], &b_hi, sizeof(half));
+                }
 #else
 #pragma unroll
-                    for (int i = 0; i < 16; ++i) {
-                        u_buf.s_vt[warp][i][l16]      = eden_v2_half((v_raw.x >> (i * 2)) & 3u);
-                        u_buf.s_vt[warp][16 + i][l16] = eden_v2_half((v_raw.y >> (i * 2)) & 3u);
-                    }
-#endif
-                } else {
-                    const half hz = __float2half_rn(0.0f);
-#pragma unroll
-                    for (int i = 0; i < 32; ++i) u_buf.s_vt[warp][i][l16] = hz;
+                for (int i = 0; i < 16; ++i) {
+                    u_buf.s_vt[warp][v_row_base + i][l16] = eden_v2_half((v_word >> (i * 2)) & 3u);
                 }
+#endif
+            } else {
+                const half hz = __float2half_rn(0.0f);
+#pragma unroll
+                for (int i = 0; i < 16; ++i) u_buf.s_vt[warp][v_row_base + i][l16] = hz;
             }
             __syncwarp();
 
@@ -14259,6 +15055,7 @@ void dsa_sparse_mqa_k4v2_stride_reuse_general_kernel(
 // Zero-barrier warp-resident router for num_experts <= 512, top_k <= 16.
 // 1 warp per token, sc[16]/sel[16] strictly in registers (0 __syncthreads(), 0 LDS!).
 // Handles both <<<M, 32>>> (M <= 8) and <<<(M+7)/8, 256>>> (M > 8).
+template <bool KDOWN>
 __global__ __launch_bounds__(256)
 void nemochonk_router_topk_w32_e512_kernel(
     const float* __restrict__ router_logits,
@@ -14268,7 +15065,8 @@ void nemochonk_router_topk_w32_e512_kernel(
     int32_t* __restrict__ topk_ids,
     float* __restrict__ topk_weights,
     int M, int num_experts, int top_k,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    float topk_tau = 1.0f)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int warp = threadIdx.x >> 5;
@@ -14345,13 +15143,38 @@ void nemochonk_router_topk_w32_e512_kernel(
     }
 
     if (lane == 0) {
-        const float norm = routed_scale / fmaxf(sum_w, 1e-20f);
-        for (int k = 0; k < eff_k; ++k) {
-            w_dst[k] *= norm;
-        }
-        for (int k = eff_k; k < top_k; ++k) {
-            ids_dst[k] = 0;
-            w_dst[k] = 0.0f;
+        if constexpr (KDOWN) {
+            constexpr int k_min = 6;
+            int k_keep = eff_k;
+            float kept_sum = sum_w;
+            if (sum_w > 0.0f) {
+                float cum = 0.0f;
+                for (int k = 0; k < eff_k; ++k) {
+                    cum += w_dst[k];
+                    if (k + 1 >= k_min && (cum / sum_w) >= topk_tau) {
+                        k_keep = k + 1;
+                        kept_sum = cum;
+                        break;
+                    }
+                }
+            }
+            const float norm = routed_scale / fmaxf(kept_sum, 1e-20f);
+            for (int k = 0; k < k_keep; ++k) {
+                w_dst[k] *= norm;
+            }
+            for (int k = k_keep; k < top_k; ++k) {
+                ids_dst[k] = -1;
+                w_dst[k] = 0.0f;
+            }
+        } else {
+            const float norm = routed_scale / fmaxf(sum_w, 1e-20f);
+            for (int k = 0; k < eff_k; ++k) {
+                w_dst[k] *= norm;
+            }
+            for (int k = eff_k; k < top_k; ++k) {
+                ids_dst[k] = 0;
+                w_dst[k] = 0.0f;
+            }
         }
     }
 }
@@ -15355,6 +16178,196 @@ void launch_wide_res_write_decensor_and_dual_read_rmsnorm_bf16(
             read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
             M, H, num_res, eps);
     }
+}
+
+void launch_wide_res_init_fp24(
+    const float* emb,
+    uint16_t* streams_hi,
+    uint8_t* streams_lo,
+    int M, int H, int num_res,
+    cudaStream_t stream)
+{
+    if (M <= 0 || H <= 0 || num_res <= 0) return;
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(emb) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(streams_hi) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(streams_lo) & 3u) == 0u) &&
+        ((H & 3) == 0);
+    if (aligned) {
+        const size_t total4 = static_cast<size_t>(M) * static_cast<size_t>(H >> 2);
+        const unsigned int blocks = static_cast<unsigned int>((total4 + 255) / 256);
+        wide_res_init_fp24_f4_kernel<<<blocks, 256, 0, stream>>>(
+            emb, streams_hi, streams_lo, M, H, num_res);
+    } else {
+        const size_t total = static_cast<size_t>(M) * static_cast<size_t>(H);
+        const unsigned int blocks = static_cast<unsigned int>((total + 255) / 256);
+        wide_res_init_fp24_kernel<<<blocks, 256, 0, stream>>>(
+            emb, streams_hi, streams_lo, M, H, num_res);
+    }
+}
+
+void launch_wide_res_read_rmsnorm_fp24(
+    const uint16_t* streams_hi,
+    const uint8_t* streams_lo,
+    const float* read_logit,
+    const float* norm_w,
+    float* out,
+    int M, int H, int num_res, float eps,
+    cudaStream_t stream)
+{
+    if (M <= 0 || H <= 0 || num_res <= 0) return;
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(streams_hi) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(streams_lo) & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) &&
+        (norm_w == nullptr || (reinterpret_cast<uintptr_t>(norm_w) & 15u) == 0u);
+    if (aligned && H >= 128 && H <= 4096 && (H & 127) == 0) {
+        if (H == 3072) {
+            wide_res_read_rmsnorm_f4_fp24_kernel<3, false><<<M, 256, 0, stream>>>(
+                streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps);
+        } else if (H == 4096) {
+            wide_res_read_rmsnorm_f4_fp24_kernel<4, false><<<M, 256, 0, stream>>>(
+                streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps);
+        } else if (H <= 1024) {
+            wide_res_read_rmsnorm_f4_fp24_kernel<1, false><<<M, H >> 2, 0, stream>>>(
+                streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps);
+        } else {
+            wide_res_read_rmsnorm_f4_fp24_kernel<4, true><<<M, 256, 0, stream>>>(
+                streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps);
+        }
+    } else {
+        wide_res_read_rmsnorm_fp24_kernel<<<M, 256, 0, stream>>>(
+            streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps);
+    }
+}
+
+void launch_wide_res_write_fp24(
+    uint16_t* streams_hi,
+    uint8_t* streams_lo,
+    const float* update,
+    const float* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    int M, int H, int num_res,
+    cudaStream_t stream)
+{
+    if (M <= 0 || H <= 0 || num_res <= 0) return;
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(streams_hi) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(streams_lo) & 3u) == 0u) &&
+        (update == nullptr || (reinterpret_cast<uintptr_t>(update) & 15u) == 0u) &&
+        (extra_update == nullptr || (reinterpret_cast<uintptr_t>(extra_update) & 15u) == 0u);
+    if (aligned && H >= 128 && H <= 4096 && (H & 127) == 0) {
+        if (H == 3072) {
+            wide_res_write_f4_fp24_kernel<3, false><<<M, 256, 0, stream>>>(
+                streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
+                max_forget, M, H, num_res);
+        } else if (H == 4096) {
+            wide_res_write_f4_fp24_kernel<4, false><<<M, 256, 0, stream>>>(
+                streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
+                max_forget, M, H, num_res);
+        } else if (H <= 1024) {
+            wide_res_write_f4_fp24_kernel<1, false><<<M, H >> 2, 0, stream>>>(
+                streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
+                max_forget, M, H, num_res);
+        } else {
+            wide_res_write_f4_fp24_kernel<4, true><<<M, 256, 0, stream>>>(
+                streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
+                max_forget, M, H, num_res);
+        }
+    } else {
+        const size_t total = static_cast<size_t>(M) * static_cast<size_t>(H);
+        const unsigned int blocks = static_cast<unsigned int>((total + 255) / 256);
+        wide_res_write_fp24_kernel<<<blocks, 256, 0, stream>>>(
+            streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
+            max_forget, M, H, num_res);
+    }
+}
+
+void launch_wide_res_write_and_dual_read_rmsnorm_fp24(
+    uint16_t* streams_hi,
+    uint8_t* streams_lo,
+    const float* update,
+    const float* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    const float* read_logit1,
+    const float* norm_w1,
+    float* out1,
+    const float* read_logit2,
+    const float* norm_w2,
+    float* out2,
+    int M, int H, int num_res, float eps,
+    cudaStream_t stream)
+{
+    if (M <= 0 || H <= 0 || num_res <= 0) return;
+    if (read_logit1 == nullptr || out1 == nullptr) {
+        launch_wide_res_write_fp24(
+            streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+            M, H, num_res, stream);
+        if (read_logit2 != nullptr && out2 != nullptr) {
+            launch_wide_res_read_rmsnorm_fp24(
+                streams_hi, streams_lo, read_logit2, norm_w2, out2,
+                M, H, num_res, eps, stream);
+        }
+        return;
+    }
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(streams_hi) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(streams_lo) & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out1) & 15u) == 0u) &&
+        (update == nullptr || (reinterpret_cast<uintptr_t>(update) & 15u) == 0u) &&
+        (extra_update == nullptr || (reinterpret_cast<uintptr_t>(extra_update) & 15u) == 0u) &&
+        (norm_w1 == nullptr || (reinterpret_cast<uintptr_t>(norm_w1) & 15u) == 0u) &&
+        (out2 == nullptr || (reinterpret_cast<uintptr_t>(out2) & 15u) == 0u) &&
+        (norm_w2 == nullptr || (reinterpret_cast<uintptr_t>(norm_w2) & 15u) == 0u);
+    if (aligned && H >= 128 && H <= 4096 && (H & 127) == 0) {
+        if (H == 3072) {
+            wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<3, false><<<M, 256, 0, stream>>>(
+                streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+                read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps);
+        } else if (H == 4096) {
+            wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<4, false><<<M, 256, 0, stream>>>(
+                streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+                read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps);
+        } else if (H <= 1024) {
+            wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<1, false><<<M, H >> 2, 0, stream>>>(
+                streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+                read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps);
+        } else {
+            wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<4, true><<<M, 256, 0, stream>>>(
+                streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+                read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps);
+        }
+    } else {
+        wide_res_write_and_dual_read_rmsnorm_fp24_kernel<<<M, 256, 0, stream>>>(
+            streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+            read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps);
+    }
+}
+
+void launch_dsa_mqa_online_lse_wht256_merge(
+    const float* o_pref_rot,
+    const float* m_pref,
+    const float* l_pref,
+    const float* o_tail_rot,
+    const float* m_tail,
+    const float* l_tail,
+    float* o_out,
+    int B, int n_heads,
+    cudaStream_t stream)
+{
+    if (B <= 0 || n_heads <= 0) return;
+    if (o_pref_rot == nullptr || m_pref == nullptr || l_pref == nullptr ||
+        o_tail_rot == nullptr || m_tail == nullptr || l_tail == nullptr ||
+        o_out == nullptr) {
+        return;
+    }
+    const dim3 grid(static_cast<unsigned int>(B), static_cast<unsigned int>(n_heads));
+    dsa_mqa_online_lse_wht256_merge_kernel<<<grid, 32, 0, stream>>>(
+        o_pref_rot, m_pref, l_pref, o_tail_rot, m_tail, l_tail, o_out, B, n_heads);
 }
 
 void launch_clamped_relu2_inplace(
@@ -16831,8 +17844,12 @@ static void launch_dsa_idx_score_topk_impl(
             d_scores_scratch, fast_sc->idx_meta, fast_sc->cand_keys, fast_sc->cand_idx,
             d_topk_idx, d_topk_counts, past_len, M, topk, score_stride,
             nullptr, nullptr, 0, -1, d_row_lens);
+    } else if (dsa_sort_topk_env_enabled()) {
+        dsa_idx_exact_radix_topk_kernel<true><<<M, 256, 0, stream>>>(
+            d_scores_scratch, d_topk_idx, d_topk_counts, past_len, M, topk, score_stride,
+            nullptr, nullptr, d_row_lens);
     } else {
-        dsa_idx_exact_radix_topk_kernel<<<M, 256, 0, stream>>>(
+        dsa_idx_exact_radix_topk_kernel<false><<<M, 256, 0, stream>>>(
             d_scores_scratch, d_topk_idx, d_topk_counts, past_len, M, topk, score_stride,
             nullptr, nullptr, d_row_lens);
     }
@@ -16966,8 +17983,11 @@ void launch_dsa_idx_score_topk_bf16(
             d_scores_bf16_scratch, fast_sc->idx_meta, fast_sc->cand_keys, fast_sc->cand_idx,
             d_topk_idx, d_topk_counts, past_len, M, topk, score_stride,
             nullptr, nullptr, 0, -1, d_row_lens);
+    } else if (dsa_sort_topk_env_enabled()) {
+        dsa_idx_exact_radix_topk_bf16_kernel<true><<<M, 256, 0, stream>>>(
+            d_scores_bf16_scratch, d_topk_idx, d_topk_counts, past_len, M, topk, score_stride, d_row_lens);
     } else {
-        dsa_idx_exact_radix_topk_bf16_kernel<<<M, 256, 0, stream>>>(
+        dsa_idx_exact_radix_topk_bf16_kernel<false><<<M, 256, 0, stream>>>(
             d_scores_bf16_scratch, d_topk_idx, d_topk_counts, past_len, M, topk, score_stride, d_row_lens);
     }
 }
@@ -18914,8 +19934,11 @@ void launch_dsa_idx_score_topk_dpos(
         dsa_idx_topk_finish_cut_t_kernel<float><<<M, 256, 0, stream>>>(
             d_scores_scratch, fast_sc->idx_meta, fast_sc->cand_keys, fast_sc->cand_idx,
             d_topk_idx, d_topk_counts, 0, M, topk, score_stride, d_past_len, d_early_stop, 0, -1, d_row_lens, uniform_prefix_len);
+    } else if (dsa_sort_topk_env_enabled()) {
+        dsa_idx_exact_radix_topk_kernel<true><<<M, 256, 0, stream>>>(
+            d_scores_scratch, d_topk_idx, d_topk_counts, 0, M, topk, score_stride, d_past_len, d_early_stop, d_row_lens, uniform_prefix_len);
     } else {
-        dsa_idx_exact_radix_topk_kernel<<<M, 256, 0, stream>>>(
+        dsa_idx_exact_radix_topk_kernel<false><<<M, 256, 0, stream>>>(
             d_scores_scratch, d_topk_idx, d_topk_counts, 0, M, topk, score_stride, d_past_len, d_early_stop, d_row_lens, uniform_prefix_len);
     }
 }
@@ -21796,6 +22819,113 @@ void sampler_gumbel_finalize_kernel(
     }
 }
 
+// DICE finalize: emits the target Gumbel-max token fta. Accepted=1 iff the coupled draft matched it;
+// since the emitted token is always fta, the output marginal is exactly the target distribution (TVD=0).
+__global__ __launch_bounds__(256)
+void sampler_gumbel_finalize_dice_kernel(
+    const float* __restrict__ blk_g_all,
+    const int32_t* __restrict__ blk_t_all,
+    const int32_t* __restrict__ draft_ids,
+    int n_drafts,
+    int M, int num_blks,
+    GpuSampleRowOut* __restrict__ out)
+{
+    const int m = blockIdx.x;
+    if (m >= M || threadIdx.x != 0) return;
+    const int base = m * num_blks;
+    float fga = -FLT_MAX;
+    int32_t fta = -1;
+    for (int b = 0; b < num_blks; ++b) {
+        const int32_t ta = blk_t_all[base + b];
+        const float ga = blk_g_all[base + b];
+        if (ta >= 0 && (fta < 0 || ga > fga || (ga == fga && ta < fta))) {
+            fga = ga;
+            fta = ta;
+        }
+    }
+    const int32_t draft_m = (draft_ids != nullptr && m < n_drafts) ? draft_ids[m] : -1;
+    if (draft_m >= 0 && fta == draft_m) {
+        out[m].token = fta;
+        out[m].accepted = 1;
+    } else {
+        out[m].token = fta;
+        out[m].accepted = 0;
+    }
+}
+
+// DICE draft argmax over the SAME sampler_hash_gumbel field used by the verify stage:
+//   score(v) = logits[m, v] / T + sampler_hash_gumbel(row_seed, m + pos_offset, global_v)
+// row_seed = row_seeds[m * row_seed_stride]; global_v = draft_to_full_id ? draft_to_full_id[v] : v.
+// 0 B RNG state, 0 scratch allocations, single launch -> 100% HIP-Graph-capturable.
+__global__ __launch_bounds__(256)
+void dice_draft_argmax_gumbel_kernel(
+    const float* __restrict__ draft_logits,
+    const int32_t* __restrict__ draft_to_full_id,
+    int32_t* __restrict__ out_tokens,
+    int M, int V_draft, int V_full,
+    float temperature,
+    const uint64_t* __restrict__ row_seeds,
+    int row_seed_stride,
+    int pos_offset,
+    bool mask_reserved_992_995,
+    int32_t banned_tok,
+    int32_t banned_tok2)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint64_t row_seed = row_seeds[static_cast<size_t>(m) * static_cast<size_t>(row_seed_stride)];
+    const int m_hash = m + pos_offset;
+    const bool greedy = (temperature <= 1e-6f);
+    const float inv_t = greedy ? 1.0f : (1.0f / temperature);
+    const float* row = draft_logits + static_cast<size_t>(m) * static_cast<size_t>(V_draft);
+
+    float bv = -FLT_MAX;
+    int32_t bt = -1;
+    for (int v = tid; v < V_draft; v += 256) {
+        const int32_t gv = (draft_to_full_id != nullptr) ? draft_to_full_id[v] : static_cast<int32_t>(v);
+        if (gv < 0 || gv >= V_full) continue;
+        if (is_argmax_masked_token(gv, V_full, banned_tok, banned_tok2, mask_reserved_992_995)) continue;
+        const float lv = row[v];
+        const float score = greedy
+            ? lv
+            : (lv * inv_t + sampler_hash_gumbel(row_seed, m_hash, static_cast<uint32_t>(gv)));
+        if (score > bv || (score == bv && (bt < 0 || gv < bt))) {
+            bv = score;
+            bt = gv;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int32_t ot = __shfl_down_sync(0xFFFFFFFFu, bt, off);
+        if (ot >= 0 && (bt < 0 || ov > bv || (ov == bv && ot < bt))) {
+            bv = ov;
+            bt = ot;
+        }
+    }
+    __shared__ float s_v[8];
+    __shared__ int32_t s_t[8];
+    if (lane == 0) {
+        s_v[warp] = bv;
+        s_t[warp] = bt;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = s_v[0];
+        int32_t ft = s_t[0];
+        for (int w = 1; w < 8; ++w) {
+            if (s_t[w] >= 0 && (ft < 0 || s_v[w] > fv || (s_v[w] == fv && s_t[w] < ft))) {
+                fv = s_v[w];
+                ft = s_t[w];
+            }
+        }
+        out_tokens[m] = ft;
+    }
+}
+
 __global__ void mask_reserved_logits_992_995_kernel(
     float* __restrict__ logits, int M, int V)
 {
@@ -22179,6 +23309,114 @@ void launch_nemochonk_gpu_sample_verify(
         d_draft_ids, n_drafts, M, num_b, rng_seed, d_out, d_row_seeds);
 }
 
+// DICE (Sync Gumbel-Max) exact verification. Same ABI/arguments as launch_nemochonk_gpu_sample_verify,
+// but finalize uses coupled DICE acceptance: emit fta, accepted=(draft_m>=0 && fta==draft_m) -> TVD=0.
+void launch_nemochonk_gpu_sample_verify_dice(
+    const float* d_logits,
+    int M, int V,
+    float temperature,
+    int top_k,
+    float top_p,
+    float min_p,
+    uint64_t rng_seed,
+    const int32_t* d_draft_ids,
+    int n_drafts,
+    GpuSampleRowOut* d_out,
+    cudaStream_t stream,
+    bool mask_reserved_992_995,
+    const uint64_t* d_row_seeds)
+{
+    if (M <= 0 || V <= 0 || d_logits == nullptr || d_out == nullptr) return;
+    if (M > SAMPLER_MAX_M) {
+        throw std::invalid_argument("launch_nemochonk_gpu_sample_verify_dice: M exceeds SAMPLER_MAX_M=17");
+    }
+    SamplerGpuScratch* sc = get_sampler_gpu_scratch();
+    if (sc == nullptr) {
+        throw std::runtime_error("launch_nemochonk_gpu_sample_verify_dice: failed to allocate sampler scratch");
+    }
+
+    const int num_b = std::max(1, std::min(SAMPLER_NUM_BLKS, (V + 255) / 256));
+    const bool greedy = (temperature <= 1e-6f);
+    const float inv_t = greedy ? 1.0f : (1.0f / temperature);
+
+    sampler_stats_stage1_kernel<<<dim3(num_b, M), 256, 0, stream>>>(
+        d_logits, M, V, inv_t, greedy, sc->blk_max, sc->blk_sum, sc->blk_idx, mask_reserved_992_995);
+    sampler_stats_reduce_kernel<<<M, 1, 0, stream>>>(
+        sc->blk_max, sc->blk_sum, sc->blk_idx, sc->meta, d_out,
+        d_draft_ids, n_drafts, M, V, num_b, temperature, inv_t,
+        top_k, top_p, min_p, greedy);
+    if (greedy) {
+        return;
+    }
+
+    const bool has_topk = (top_k > 0 && top_k < V);
+    const bool has_topp = (top_p > 0.0f && top_p < 1.0f);
+    const bool has_minp = (min_p > 0.0f && min_p < 1.0f);
+
+    if (has_topk) {
+        constexpr int kShifts[3] = {21, 10, 0};
+        constexpr int kBins[3]   = {2048, 2048, 1024};
+        for (int p = 0; p < 3; ++p) {
+            sampler_radix_hist_kernel<0><<<dim3(num_b, M), 256, 0, stream>>>(
+                d_logits, sc->meta, sc->hist_cnt, sc->hist_sum,
+                M, V, inv_t, kShifts[p], kBins[p], false, false, mask_reserved_992_995);
+            sampler_radix_step_kernel<0><<<M, 256, 0, stream>>>(
+                sc->hist_cnt, sc->hist_sum, sc->meta,
+                M, inv_t, top_p, kShifts[p], kBins[p], p, true);
+        }
+    }
+    if (has_topp) {
+        constexpr int kShifts[3] = {21, 10, 0};
+        constexpr int kBins[3]   = {2048, 2048, 1024};
+        for (int p = 0; p < 3; ++p) {
+            sampler_radix_hist_kernel<1><<<dim3(num_b, M), 256, 0, stream>>>(
+                d_logits, sc->meta, sc->hist_cnt, sc->hist_sum,
+                M, V, inv_t, kShifts[p], kBins[p], has_topk, has_minp, mask_reserved_992_995);
+            sampler_radix_step_kernel<1><<<M, 256, 0, stream>>>(
+                sc->hist_cnt, sc->hist_sum, sc->meta,
+                M, inv_t, top_p, kShifts[p], kBins[p], p, has_topk);
+        }
+    }
+    if (has_topk || has_topp || has_minp) {
+        sampler_resolve_cut_kernel<<<M, 256, 0, stream>>>(
+            d_logits, sc->meta, M, V, has_topk, has_topp, has_minp, mask_reserved_992_995);
+    }
+
+    sampler_gumbel_stage1_kernel<<<dim3(num_b, M), 256, 0, stream>>>(
+        d_logits, sc->meta, d_draft_ids, n_drafts, M, V, inv_t, rng_seed,
+        sc->blk_sum, sc->blk_g_all, sc->blk_t_all, sc->blk_g_ex, sc->blk_t_ex, mask_reserved_992_995,
+        d_row_seeds);
+    sampler_gumbel_finalize_dice_kernel<<<M, 1, 0, stream>>>(
+        sc->blk_g_all, sc->blk_t_all, d_draft_ids, n_drafts, M, num_b, d_out);
+}
+
+// DICE draft argmax under the exact same sampler_hash_gumbel field as the verify stage.
+// No scratch, no host sync, no allocations -> safe for HIP Graph capture.
+void launch_dice_draft_argmax_gumbel(
+    const float* d_draft_logits,
+    const int32_t* d_draft_to_full_id,
+    int32_t* d_out_tokens,
+    int M, int V_draft, int V_full,
+    float temperature,
+    const uint64_t* d_row_seeds,
+    int row_seed_stride,
+    int pos_offset,
+    cudaStream_t stream,
+    bool mask_reserved_992_995,
+    int32_t banned_tok,
+    int32_t banned_tok2)
+{
+    if (M <= 0 || V_draft <= 0 || V_full <= 0 || d_draft_logits == nullptr ||
+        d_out_tokens == nullptr || d_row_seeds == nullptr) {
+        return;
+    }
+    const int eff_stride = (row_seed_stride > 0) ? row_seed_stride : 1;
+    dice_draft_argmax_gumbel_kernel<<<M, 256, 0, stream>>>(
+        d_draft_logits, d_draft_to_full_id, d_out_tokens,
+        M, V_draft, V_full, temperature, d_row_seeds, eff_stride, pos_offset,
+        mask_reserved_992_995, banned_tok, banned_tok2);
+}
+
 namespace {
 
 __global__ __launch_bounds__(256)
@@ -22525,6 +23763,14 @@ void launch_nemochonk_router_topk(
     if (M <= 0 || num_experts <= 0 || top_k <= 0) {
         return;
     }
+    static const float moe_topk_tau = []() {
+        const char* s = hf::env::get("NEFON_MOE_TOPK_TAU");
+        if (!s || !s[0]) return 1.0f;
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end == s || !std::isfinite(v)) return 1.0f;
+        return std::clamp(v, 0.5f, 1.0f);
+    }();
     static const bool use_router_w32 = []() {
         const char* s = hf::env::get("NEFON_ROUTER_TOPK_W32"); // default ON, opt out with 0
         return !(s && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
@@ -22534,12 +23780,16 @@ void launch_nemochonk_router_topk(
             router_logits, router_biases, bias_on_logits, routed_scale,
             topk_ids, topk_weights, M, num_experts, top_k, d_early_stop);
     } else if (use_router_w32 && num_experts <= 512 && top_k <= 16) {
-        if (M <= 8) {
-            nemochonk_router_topk_w32_e512_kernel<<<M, 32, 0, stream>>>(
+        const int eff_k = std::min(top_k, num_experts);
+        const bool apply_kdown = (moe_topk_tau < 0.9999f) && (M <= 17) && (eff_k >= 8);
+        const int blocks = (M <= 8) ? M : ((M + 7) / 8);
+        const int threads = (M <= 8) ? 32 : 256;
+        if (apply_kdown) {
+            nemochonk_router_topk_w32_e512_kernel<true><<<blocks, threads, 0, stream>>>(
                 router_logits, router_biases, bias_on_logits, routed_scale,
-                topk_ids, topk_weights, M, num_experts, top_k, d_early_stop);
+                topk_ids, topk_weights, M, num_experts, top_k, d_early_stop, moe_topk_tau);
         } else {
-            nemochonk_router_topk_w32_e512_kernel<<<(M + 7) / 8, 256, 0, stream>>>(
+            nemochonk_router_topk_w32_e512_kernel<false><<<blocks, threads, 0, stream>>>(
                 router_logits, router_biases, bias_on_logits, routed_scale,
                 topk_ids, topk_weights, M, num_experts, top_k, d_early_stop);
         }

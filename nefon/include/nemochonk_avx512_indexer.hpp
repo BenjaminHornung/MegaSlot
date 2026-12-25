@@ -54,6 +54,219 @@
 #define NEMOCHONK_HAS_F16C_IDX 0
 #endif
 
+#ifndef NEMOCHONK_CPU_VCACHE_PIN_HPP
+#define NEMOCHONK_CPU_VCACHE_PIN_HPP
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+#if defined(__linux__)
+#include <dirent.h>
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#endif
+
+// Header-only 7950X3D CCD0 3D V-Cache thread pinning (NEFON_PIN_CCD0=0|1, default 0).
+// Dynamically selects online CPUs in the largest L3 cache cluster from sysfs; no-op unless
+// NEFON_PIN_CCD0=1, sysfs is available, and >=2 distinct L3 sizes exist (heterogeneous X3D CCDs).
+namespace hf::nemochonk::cpu_pin {
+
+struct VcacheCcdInfo {
+    bool detected = false;
+    bool hetero = false;
+    long long max_l3_kib = 0;
+    int distinct_l3_sizes = 0;
+    std::vector<int> cpus;
+};
+
+inline bool pin_env_enabled() noexcept {
+    static const bool on = []() {
+        const char* s = std::getenv("NEFON_PIN_CCD0");
+        if (!s || !s[0]) return false;
+        if (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F') return false;
+        return true;
+    }();
+    return on;
+}
+
+#if defined(__linux__)
+namespace detail {
+inline long long parse_l3_size_kib(const char* text) noexcept {
+    if (!text) return -1;
+    const char* p = text;
+    while (*p == ' ' || *p == '\t') ++p;
+    long long v = 0;
+    bool any = false;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; any = true; }
+    if (!any) return -1;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p == 'K' || *p == 'k') return v;
+    if (*p == 'M' || *p == 'm') return v * 1024;
+    if (*p == 'G' || *p == 'g') return v * 1024 * 1024;
+    return (*p == '\0' || *p == '\n' || *p == '\r') ? (v / 1024) : -1;
+}
+inline bool read_file_line(const char* path, char* buf, size_t cap) noexcept {
+    if (!path || !buf || cap == 0) return false;
+    FILE* f = std::fopen(path, "r");
+    if (!f) return false;
+    const bool ok = std::fgets(buf, static_cast<int>(cap), f) != nullptr;
+    std::fclose(f);
+    return ok;
+}
+inline bool read_cpu_online(const char* cpu_dir) noexcept {
+    char path[2048];
+    char buf[64];
+    std::snprintf(path, sizeof(path), "%s/online", cpu_dir);
+    if (!read_file_line(path, buf, sizeof(buf))) return true; // cpu0 has no online file
+    return std::atoi(buf) != 0;
+}
+inline void parse_cpu_list(const char* text, std::vector<int>& out) noexcept {
+    if (!text) return;
+    const char* p = text;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\n' || *p == '\r') ++p;
+        if (!*p) break;
+        char* end = nullptr;
+        long a = std::strtol(p, &end, 10);
+        if (end == p) break;
+        p = end;
+        long b = a;
+        if (*p == '-') {
+            ++p;
+            b = std::strtol(p, &end, 10);
+            if (end == p) break;
+            p = end;
+        }
+        if (a < 0) a = 0;
+        if (b > CPU_SETSIZE - 1) b = CPU_SETSIZE - 1;
+        for (long c = a; c <= b && out.size() < static_cast<size_t>(CPU_SETSIZE); ++c) {
+            out.push_back(static_cast<int>(c));
+        }
+        if (*p == ':') {
+            while (*p && *p != ',') ++p;
+        }
+    }
+}
+} // namespace detail
+
+inline VcacheCcdInfo detect_vcache_ccd(const char* cpu_root = "/sys/devices/system/cpu") noexcept {
+    VcacheCcdInfo info;
+    DIR* dir = opendir(cpu_root);
+    if (!dir) return info;
+    struct Entry { int cpu; long long kib; std::vector<int> shared; };
+    std::vector<Entry> entries;
+    std::vector<int> online_cpus;
+    std::vector<long long> sizes;
+    while (dirent* de = readdir(dir)) {
+        const char* name = de->d_name;
+        if (name[0] != 'c' || name[1] != 'p' || name[2] != 'u') continue;
+        char* endp = nullptr;
+        const long cpu = std::strtol(name + 3, &endp, 10);
+        if (endp == name + 3 || *endp != '\0' || cpu < 0 || cpu >= CPU_SETSIZE) continue;
+        char cpu_path[1024];
+        char path[2048];
+        char line[128];
+        std::snprintf(cpu_path, sizeof(cpu_path), "%s/%s", cpu_root, name);
+        if (!detail::read_cpu_online(cpu_path)) continue;
+        online_cpus.push_back(static_cast<int>(cpu));
+        std::snprintf(path, sizeof(path), "%s/cache/index3/size", cpu_path);
+        if (!detail::read_file_line(path, line, sizeof(line))) continue;
+        const long long kib = detail::parse_l3_size_kib(line);
+        if (kib <= 0) continue;
+        Entry e;
+        e.cpu = static_cast<int>(cpu);
+        e.kib = kib;
+        std::snprintf(path, sizeof(path), "%s/cache/index3/shared_cpu_list", cpu_path);
+        if (detail::read_file_line(path, line, sizeof(line))) detail::parse_cpu_list(line, e.shared);
+        entries.push_back(std::move(e));
+        if (std::find(sizes.begin(), sizes.end(), kib) == sizes.end()) sizes.push_back(kib);
+    }
+    closedir(dir);
+    info.distinct_l3_sizes = static_cast<int>(sizes.size());
+    if (entries.empty() || sizes.size() < 2) {
+        if (!entries.empty()) info.max_l3_kib = *std::max_element(sizes.begin(), sizes.end());
+        return info;
+    }
+    info.hetero = true;
+    info.max_l3_kib = *std::max_element(sizes.begin(), sizes.end());
+    std::vector<int> mask;
+    for (const auto& e : entries) {
+        if (e.kib != info.max_l3_kib) continue;
+        mask.push_back(e.cpu);
+        for (int c : e.shared) {
+            if (std::find(online_cpus.begin(), online_cpus.end(), c) != online_cpus.end()) mask.push_back(c);
+        }
+    }
+    std::sort(mask.begin(), mask.end());
+    mask.erase(std::unique(mask.begin(), mask.end()), mask.end());
+    info.cpus = std::move(mask);
+    info.detected = !info.cpus.empty();
+    return info;
+}
+#else
+inline VcacheCcdInfo detect_vcache_ccd(const char* = nullptr) noexcept { return VcacheCcdInfo{}; }
+#endif
+
+inline const VcacheCcdInfo& vcache_ccd_info() noexcept {
+    static const VcacheCcdInfo info = detect_vcache_ccd();
+    return info;
+}
+
+inline void log_vcache_pin_once(const VcacheCcdInfo& info, bool pinned, int rc) noexcept {
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true, std::memory_order_relaxed)) return;
+    if (pinned && info.detected) {
+        std::fprintf(stderr, "[ccd0-pin] pinned workers to %zu CPUs with max L3=%lldK\n",
+                     info.cpus.size(), info.max_l3_kib);
+    } else if (info.detected) {
+        std::fprintf(stderr, "[ccd0-pin] pinning failed (rc=%d); max L3=%lldK CPUs=%zu\n",
+                     rc, info.max_l3_kib, info.cpus.size());
+    } else {
+        std::fprintf(stderr,
+                     "[ccd0-pin] NEFON_PIN_CCD0=1: no heterogeneous L3 CCD detected "
+                     "(max L3=%lldK, distinct=%d); leaving affinity unchanged\n",
+                     info.max_l3_kib, info.distinct_l3_sizes);
+    }
+}
+
+// Pins the calling worker thread to the union CPU mask of the largest-L3 cluster (CCD0),
+// allowing free OS scheduling inside that CCD while preventing migration to CCD1.
+inline bool pin_current_thread_to_vcache_ccd(int worker_slot = -1) noexcept {
+#if defined(__linux__)
+    (void)worker_slot;
+    if (!pin_env_enabled()) return false;
+    const VcacheCcdInfo& info = vcache_ccd_info();
+    if (!info.detected) {
+        log_vcache_pin_once(info, false, 0);
+        return false;
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    int nset = 0;
+    for (int c : info.cpus) {
+        if (c >= 0 && c < CPU_SETSIZE) {
+            CPU_SET(c, &set);
+            ++nset;
+        }
+    }
+    if (nset == 0) {
+        log_vcache_pin_once(info, false, 0);
+        return false;
+    }
+    const int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &set);
+    log_vcache_pin_once(info, rc == 0, rc);
+    return rc == 0;
+#else
+    (void)worker_slot;
+    return false;
+#endif
+}
+
+} // namespace hf::nemochonk::cpu_pin
+#endif // NEMOCHONK_CPU_VCACHE_PIN_HPP
+
 namespace hf::nemochonk::avx512_idx {
 
 // ============================================================================
@@ -2970,6 +3183,7 @@ private:
     }
 
     void worker_loop(int32_t tid) noexcept {
+        hf::nemochonk::cpu_pin::pin_current_thread_to_vcache_ccd(tid);
         uint64_t seen_epoch = 0;
         for (;;) {
             if (spin_wait_) {

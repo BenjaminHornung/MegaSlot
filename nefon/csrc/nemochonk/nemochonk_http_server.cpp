@@ -1550,6 +1550,40 @@ inline double deepconf_env_tau_value() noexcept {
     return t;
 }
 
+// W34-3: cached opt-in for pruning single-stream requests (default false).
+inline bool deepconf_env_allow_single() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* v = hf::env::get("NEFON_DEEPCONF_ALLOW_SINGLE");
+        if (!v || v[0] == '\0') return false;
+        auto eq_ci = [](const char* a, const char* b) noexcept {
+            while (*a && *b) {
+                if (std::tolower(static_cast<unsigned char>(*a)) !=
+                    std::tolower(static_cast<unsigned char>(*b))) {
+                    return false;
+                }
+                ++a;
+                ++b;
+            }
+            return *a == '\0' && *b == '\0';
+        };
+        return eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes");
+    }();
+    return enabled;
+}
+
+inline bool deepconf_persistent_active(const NemoChonkGenParams& p) noexcept {
+    return p.persistent_mode || is_persistent_effort_string(p.reasoning_effort);
+}
+
+// Hard safety floor: no pruning for persistent reasoning, and no pruning for
+// single-stream requests (n <= 1 && active_batch_size <= 1) unless explicitly
+// opted in via NEFON_DEEPCONF_ALLOW_SINGLE=1. Telemetry remains active.
+inline bool deepconf_prune_allowed(const NemoChonkGenParams& p, int n, int active_batch_size) noexcept {
+    if (deepconf_persistent_active(p)) return false;
+    if (n > 1 || active_batch_size > 1) return true;
+    return deepconf_env_allow_single();
+}
+
 // W29B-6: Adaptive batch-level skip-spec env knobs (opt-in via NEFON_CG_ASS_ENABLE).
 inline bool cg_ass_env_flag_enabled() noexcept {
     const char* v = hf::env::get("NEFON_CG_ASS_ENABLE");
@@ -2745,7 +2779,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                    ? deepconf_env_tau
                    : (deepconf_env_enabled ? kDeepConfServerDefaultTau : 0.0));
     const bool deepconf_prune_active = deepconf_active && deepconf_tau > 0.0 &&
-        ((params.deepconf_prune && params.deepconf_tau > 0.0) || deepconf_env_enabled);
+        ((params.deepconf_prune && params.deepconf_tau > 0.0) || deepconf_env_enabled) &&
+        deepconf_prune_allowed(params, /*n=*/1, /*active_batch_size=*/1);
     std::unique_ptr<dc::DeepConfBatchCoordinator<8>> deepconf_coord;
     double deepconf_entropy_sum = 0.0;
     uint64_t deepconf_entropy_count = 0;
@@ -4999,7 +5034,8 @@ void NemoChonkHttpServer::run_cohort_batch(
                        ? deepconf_env_tau
                        : (deepconf_env_enabled ? kDeepConfServerDefaultTau : 0.0));
             r.deepconf_prune_active = r.deepconf_active && r.deepconf_tau > 0.0 &&
-                ((p.deepconf_prune && req_tau > 0.0) || deepconf_env_enabled);
+                ((p.deepconf_prune && req_tau > 0.0) || deepconf_env_enabled) &&
+                deepconf_prune_allowed(p, /*n=*/1, /*active_batch_size=*/B);
             r.deepconf_min_tokens =
                 static_cast<uint32_t>(std::clamp(p.deepconf_min_tokens, 0, 4096));
             any_deepconf = any_deepconf || r.deepconf_active;

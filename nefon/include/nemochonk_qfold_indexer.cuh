@@ -1122,6 +1122,8 @@ __device__ __forceinline__ int32_t qf_iu4_dot16(uint32_t k0, uint32_t k1, uint32
 template <bool Q_SIGNED>
 __device__ __forceinline__ qf_i8 qf_wmma_iu4(qf_i2 fk, qf_i2 fq, qf_i8 c) {
 #if NEFON_QFOLD_RDNA3_WMMA
+    // Clean compiler builtin (W31-4B): the experimental inline-asm in-place
+    // variant is disabled by default; builtin is the verified exact form.
     return __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, fk, Q_SIGNED, fq, c, false);
 #else
     const int lane = static_cast<int>(threadIdx.x & 31u);
@@ -1436,6 +1438,220 @@ __device__ __forceinline__ void qf_wmma_linear_tile(
     }
 }
 
+// ============================================================================
+// W31-4 / ROCm-hrx-system#3582: bank-colored (vgpr%4) gfx11 WMMA linear tile
+//   Pins every v_wmma_i32_16x16x16_iu4 operand so {A, B, C, C+1} occupy distinct
+//   VGPR banks 0/1/2/3 (C%4=0, C+1%4=1 for odd-k chain; C%4=1, C+1%4=2 for
+//   even-k chain; A even-k = bank 0, A odd-k = bank 2, all B = bank 3):
+//     C_odd  = v[0:7]   (bank 0, C+1 bank 1)  <- k1 chain (A pairs v[34:35] etc)
+//     C_even = v[9:16]  (bank 1, C+1 bank 2)  <- k0 chain (A pairs v[32:33] etc)
+//     A nibbles: 4x16B buffer_load_b128 -> v[32:35], v[36:39], v[40:43], v[44:47]
+//     B queries: 6x8B ds_load_b64        -> v[51:52], v[55:56], v[59:60],
+//                                          v[63:64], v[67:68], v[71:72] (bank 3)
+//   Horner k0/k1 chains are accumulated independently and summed at the end;
+//   integer WMMA accumulation is exact (values < 2^20, no overflow) so this is
+//   bit-identical to the chained form, with 0% C4 bank collisions.
+// ============================================================================
+// W31-4B: disabled by default. Opt-in via -DNEFON_QFOLD_ENABLE_BANKCOLOR only
+// after offline verification; the default path uses clean builtin WMMA.
+#if defined(NEFON_QFOLD_ENABLE_BANKCOLOR) && NEFON_QFOLD_RDNA3_WMMA && NEFON_QFOLD_HAS_BUF_RSRC && !defined(NEFON_DISABLE_WMMA_BANK_COLOR)
+#define NEFON_QFOLD_BANKCOLOR 1
+#else
+#define NEFON_QFOLD_BANKCOLOR 0
+#endif
+
+#if NEFON_QFOLD_BANKCOLOR
+using qf_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+
+struct QFKeyTileCol {
+    qf_u32x4 c[4];   // 4 x 16B nibble chunks pinned to v[32:47]
+    uint2    sc;     // 4 x FP16 group scales
+};
+
+__device__ __forceinline__ void qf_load_key_tile_col(
+    QFKeyTileCol& kt, QFBufRsrc k_rsrc, uint32_t k_abs, bool k_valid)
+{
+    if (k_valid) {
+        const uint32_t off = k_abs * static_cast<uint32_t>(kIdxKRowBytes);
+        kt.sc = qf_buf_ld_b64(k_rsrc, off + static_cast<uint32_t>(kIdxKNibbleBytes));
+        asm volatile("buffer_load_b128 %0, %1, %2, 0 offen"
+            : "={v[32:35]}"(kt.c[0]) : "v"(off), "s"(k_rsrc.rsrc));
+        asm volatile("buffer_load_b128 %0, %1, %2, 0 offen offset:16"
+            : "={v[36:39]}"(kt.c[1]) : "v"(off), "s"(k_rsrc.rsrc));
+        asm volatile("buffer_load_b128 %0, %1, %2, 0 offen offset:32"
+            : "={v[40:43]}"(kt.c[2]) : "v"(off), "s"(k_rsrc.rsrc));
+        asm volatile("buffer_load_b128 %0, %1, %2, 0 offen offset:48"
+            : "={v[44:47]}"(kt.c[3]) : "v"(off), "s"(k_rsrc.rsrc));
+    } else {
+        kt.sc = make_uint2(0u, 0u);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            kt.c[i] = qf_u32x4{0u, 0u, 0u, 0u};
+        }
+    }
+}
+
+// One bank-colored Q12 group (k0/k1 split Horner chains, zero-init, shifts,
+// and ((ce+co)<<1)+bias combine) in a single inline-asm block: keeps C in
+// v[0:7]/v[9:16] without per-group copy-in/out, all WMMAs 0% C4 collisions.
+#define QF_COL_ASM_BODY \
+    "v_mov_b32_e32 v9, 0\n\t" \
+    "v_mov_b32_e32 v10, 0\n\t" \
+    "v_mov_b32_e32 v11, 0\n\t" \
+    "v_mov_b32_e32 v12, 0\n\t" \
+    "v_mov_b32_e32 v13, 0\n\t" \
+    "v_mov_b32_e32 v14, 0\n\t" \
+    "v_mov_b32_e32 v15, 0\n\t" \
+    "v_mov_b32_e32 v16, 0\n\t" \
+    "v_mov_b32_e32 v0, 0\n\t" \
+    "v_mov_b32_e32 v1, 0\n\t" \
+    "v_mov_b32_e32 v2, 0\n\t" \
+    "v_mov_b32_e32 v3, 0\n\t" \
+    "v_mov_b32_e32 v4, 0\n\t" \
+    "v_mov_b32_e32 v5, 0\n\t" \
+    "v_mov_b32_e32 v6, 0\n\t" \
+    "v_mov_b32_e32 v7, 0\n\t" \
+    "v_wmma_i32_16x16x16_iu4 v[9:16], %11, %13, v[9:16] neg_lo:[0,1,0]\n\t" \
+    "v_wmma_i32_16x16x16_iu4 v[0:7], %12, %14, v[0:7] neg_lo:[0,1,0]\n\t" \
+    "v_lshlrev_b32_e32 v9, 4, v9\n\t" \
+    "v_lshlrev_b32_e32 v10, 4, v10\n\t" \
+    "v_lshlrev_b32_e32 v11, 4, v11\n\t" \
+    "v_lshlrev_b32_e32 v12, 4, v12\n\t" \
+    "v_lshlrev_b32_e32 v13, 4, v13\n\t" \
+    "v_lshlrev_b32_e32 v14, 4, v14\n\t" \
+    "v_lshlrev_b32_e32 v15, 4, v15\n\t" \
+    "v_lshlrev_b32_e32 v16, 4, v16\n\t" \
+    "v_lshlrev_b32_e32 v0, 4, v0\n\t" \
+    "v_lshlrev_b32_e32 v1, 4, v1\n\t" \
+    "v_lshlrev_b32_e32 v2, 4, v2\n\t" \
+    "v_lshlrev_b32_e32 v3, 4, v3\n\t" \
+    "v_lshlrev_b32_e32 v4, 4, v4\n\t" \
+    "v_lshlrev_b32_e32 v5, 4, v5\n\t" \
+    "v_lshlrev_b32_e32 v6, 4, v6\n\t" \
+    "v_lshlrev_b32_e32 v7, 4, v7\n\t" \
+    "v_wmma_i32_16x16x16_iu4 v[9:16], %11, %15, v[9:16]\n\t" \
+    "v_wmma_i32_16x16x16_iu4 v[0:7], %12, %16, v[0:7]\n\t" \
+    "v_lshlrev_b32_e32 v9, 4, v9\n\t" \
+    "v_lshlrev_b32_e32 v10, 4, v10\n\t" \
+    "v_lshlrev_b32_e32 v11, 4, v11\n\t" \
+    "v_lshlrev_b32_e32 v12, 4, v12\n\t" \
+    "v_lshlrev_b32_e32 v13, 4, v13\n\t" \
+    "v_lshlrev_b32_e32 v14, 4, v14\n\t" \
+    "v_lshlrev_b32_e32 v15, 4, v15\n\t" \
+    "v_lshlrev_b32_e32 v16, 4, v16\n\t" \
+    "v_lshlrev_b32_e32 v0, 4, v0\n\t" \
+    "v_lshlrev_b32_e32 v1, 4, v1\n\t" \
+    "v_lshlrev_b32_e32 v2, 4, v2\n\t" \
+    "v_lshlrev_b32_e32 v3, 4, v3\n\t" \
+    "v_lshlrev_b32_e32 v4, 4, v4\n\t" \
+    "v_lshlrev_b32_e32 v5, 4, v5\n\t" \
+    "v_lshlrev_b32_e32 v6, 4, v6\n\t" \
+    "v_lshlrev_b32_e32 v7, 4, v7\n\t" \
+    "v_wmma_i32_16x16x16_iu4 v[9:16], %11, %17, v[9:16]\n\t" \
+    "v_wmma_i32_16x16x16_iu4 v[0:7], %12, %18, v[0:7]\n\t" \
+    "v_add_nc_u32_e32 %0, v0, v9\n\t" \
+    "v_lshlrev_b32_e32 %0, 1, %0\n\t" \
+    "v_add_nc_u32_e32 %0, %0, %10\n\t" \
+    "v_add_nc_u32_e32 %1, v1, v10\n\t" \
+    "v_lshlrev_b32_e32 %1, 1, %1\n\t" \
+    "v_add_nc_u32_e32 %1, %1, %10\n\t" \
+    "v_add_nc_u32_e32 %2, v2, v11\n\t" \
+    "v_lshlrev_b32_e32 %2, 1, %2\n\t" \
+    "v_add_nc_u32_e32 %2, %2, %10\n\t" \
+    "v_add_nc_u32_e32 %3, v3, v12\n\t" \
+    "v_lshlrev_b32_e32 %3, 1, %3\n\t" \
+    "v_add_nc_u32_e32 %3, %3, %10\n\t" \
+    "v_add_nc_u32_e32 %4, v4, v13\n\t" \
+    "v_lshlrev_b32_e32 %4, 1, %4\n\t" \
+    "v_add_nc_u32_e32 %4, %4, %10\n\t" \
+    "v_add_nc_u32_e32 %5, v5, v14\n\t" \
+    "v_lshlrev_b32_e32 %5, 1, %5\n\t" \
+    "v_add_nc_u32_e32 %5, %5, %10\n\t" \
+    "v_add_nc_u32_e32 %6, v6, v15\n\t" \
+    "v_lshlrev_b32_e32 %6, 1, %6\n\t" \
+    "v_add_nc_u32_e32 %6, %6, %10\n\t" \
+    "v_add_nc_u32_e32 %7, v7, v16\n\t" \
+    "v_lshlrev_b32_e32 %7, 1, %7\n\t" \
+    "v_add_nc_u32_e32 %7, %7, %10\n\t"
+
+template <bool G_ODD>
+__device__ __forceinline__ void qf_col_finish_group(
+    float half_sc, uint32_t sc_word, int hi16,
+    int32_t c0, int32_t c1, int32_t c2, int32_t c3,
+    int32_t c4, int32_t c5, int32_t c6, int32_t c7,
+    float (&out_l)[8])
+{
+#define QF_COL_FIN(IDX, CV) do { \
+        const uint32_t sp = qf_read_u32_from_lane(sc_word, ((IDX) << 1) | hi16); \
+        const uint16_t sb = static_cast<uint16_t>(G_ODD ? (sp >> 16) : (sp & 0xFFFFu)); \
+        out_l[IDX] = fmaf(static_cast<float>(CV) * half_sc, qf_f16_bits_to_f32(sb), out_l[IDX]); \
+    } while (0)
+    QF_COL_FIN(0, c0);
+    QF_COL_FIN(1, c1);
+    QF_COL_FIN(2, c2);
+    QF_COL_FIN(3, c3);
+    QF_COL_FIN(4, c4);
+    QF_COL_FIN(5, c5);
+    QF_COL_FIN(6, c6);
+    QF_COL_FIN(7, c7);
+#undef QF_COL_FIN
+}
+
+template <int FOLD_Q_BITS>
+__device__ __forceinline__ void qf_wmma_linear_tile_col(
+    const uint8_t* s_qf, const QFKeyTileCol& kt, int row, int hi16, float (&out_l)[8])
+{
+    static_assert(FOLD_Q_BITS == 12, "bank-colored straight-line tile is Q12 only");
+    const uint8_t* s_p0 = s_qf;
+    const uint8_t* s_p1 = s_qf + kFoldQ12Plane0Bytes;
+    const QFMeta*  s_mt = reinterpret_cast<const QFMeta*>(s_qf + kFoldNibbleLds<FOLD_Q_BITS>);
+    #pragma unroll
+    for (int v = 0; v < 8; ++v) out_l[v] = 0.0f;
+
+    const uint32_t p0_row = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(s_p0)) +
+                            static_cast<uint32_t>(row * 16);
+    const uint32_t p1_row = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(s_p1)) +
+                            static_cast<uint32_t>(row * 8);
+
+#define QF_LIN_COL_GROUP(G, AE_C, AO_C) \
+    do { \
+        const uint32_t a0 = p0_row + static_cast<uint32_t>((G) * 512); \
+        const uint32_t a1 = p1_row + static_cast<uint32_t>((G) * 256); \
+        qf_i2 bh0, bh1, bm0, bm1, bl0, bl1; \
+        asm volatile("ds_load_b64 %0, %1 offset:0"   : "={v[51:52]}"(bh0) : "v"(a0)); \
+        asm volatile("ds_load_b64 %0, %1 offset:256" : "={v[55:56]}"(bh1) : "v"(a0)); \
+        asm volatile("ds_load_b64 %0, %1 offset:8"   : "={v[59:60]}"(bm0) : "v"(a0)); \
+        asm volatile("ds_load_b64 %0, %1 offset:264" : "={v[63:64]}"(bm1) : "v"(a0)); \
+        asm volatile("ds_load_b64 %0, %1 offset:0"   : "={v[67:68]}"(bl0) : "v"(a1)); \
+        asm volatile("ds_load_b64 %0, %1 offset:128" : "={v[71:72]}"(bl1) : "v"(a1)); \
+        const qf_i2 ae = {static_cast<int32_t>(kt.c[G][0]), static_cast<int32_t>(kt.c[G][1])}; \
+        const qf_i2 ao = {static_cast<int32_t>(kt.c[G][2]), static_cast<int32_t>(kt.c[G][3])}; \
+        const QFMeta mt = s_mt[(G) * kQBlockRows + row]; \
+        const uint32_t sc_word = ((G) < 2) ? kt.sc.x : kt.sc.y; \
+        int32_t c0_, c1_, c2_, c3_, c4_, c5_, c6_, c7_; \
+        qf_i8 dE_, dO_; \
+        asm volatile(QF_COL_ASM_BODY \
+            : "=&v"(c0_), "=&v"(c1_), "=&v"(c2_), "=&v"(c3_), \
+              "=&v"(c4_), "=&v"(c5_), "=&v"(c6_), "=&v"(c7_), \
+              "={v[9:16]}"(dE_), "={v[0:7]}"(dO_) \
+            : "v"(mt.bias), \
+              "{" AE_C "}"(ae), "{" AO_C "}"(ao), \
+              "{v[51:52]}"(bh0), "{v[55:56]}"(bh1), \
+              "{v[59:60]}"(bm0), "{v[63:64]}"(bm1), \
+              "{v[67:68]}"(bl0), "{v[71:72]}"(bl1)); \
+        qf_col_finish_group<(((G) & 1) != 0)>( \
+            mt.half_sc, sc_word, hi16, c0_, c1_, c2_, c3_, c4_, c5_, c6_, c7_, out_l); \
+    } while (0)
+
+    QF_LIN_COL_GROUP(0, "v[32:33]", "v[34:35]");
+    QF_LIN_COL_GROUP(1, "v[36:37]", "v[38:39]");
+    QF_LIN_COL_GROUP(2, "v[40:41]", "v[42:43]");
+    QF_LIN_COL_GROUP(3, "v[44:45]", "v[46:47]");
+#undef QF_LIN_COL_GROUP
+}
+#undef QF_COL_ASM_BODY
+#endif  // NEFON_QFOLD_BANKCOLOR
+
 // Stage 2: exact 4-head ReLU Q12 score -- bit-identical to
 // opus_k2::ref_score_quant_q_iu4_72b_cpu / k2_wmma_score_tile_loaded.
 template <int Q_BITS>
@@ -1668,10 +1884,27 @@ void qfold_stage1_screen_and_rescore_kernel(
         const bool     k_valid = (k_abs < key_end);
 
         QFKeyTile kt;
+#if NEFON_QFOLD_BANKCOLOR
+        QFKeyTileCol ktc;
+        if constexpr (!CERTIFIED && !FUSED_RESCORE && FOLD_Q_BITS == 12) {
+            qf_load_key_tile_col(ktc, k_rsrc, k_abs, k_valid);
+        } else {
+            qf_load_key_tile(kt, k_rsrc, kl_rsrc, k_abs, k_valid, CERTIFIED);
+        }
+#else
         qf_load_key_tile(kt, k_rsrc, kl_rsrc, k_abs, k_valid, CERTIFIED);
+#endif
 
         float lin[8];
+#if NEFON_QFOLD_BANKCOLOR
+        if constexpr (!CERTIFIED && !FUSED_RESCORE && FOLD_Q_BITS == 12) {
+            qf_wmma_linear_tile_col<12>(s_qf, ktc, row, hi16, lin);
+        } else {
+            qf_wmma_linear_tile<FOLD_Q_BITS>(s_qf, kt, row, hi16, lin);
+        }
+#else
         qf_wmma_linear_tile<FOLD_Q_BITS>(s_qf, kt, row, hi16, lin);
+#endif
 
         // Per-(query, key) screen decision. `lin` is overwritten in place with
         // the screen value (saves 8 VGPRs vs keeping both arrays live).
@@ -1728,6 +1961,159 @@ void qfold_stage1_screen_and_rescore_kernel(
             c.score = lin[v];
             cands[static_cast<size_t>(q_u) * cand_cap + base + w] = c;
             ++w;
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 2b (W31-4): qfold_stage1_mq_screen_kernel
+//   Grid  (n_qgroups * wgs_per_group, 1, 1), Block (128, 1, 1) = 4 x wave32.
+//   Each CTA owns MQ_BLOCKS (1/2/4) ADJACENT 16-query blocks (M_Q = 16/32/64),
+//   loads each folded-linear key tile ONCE into registers and scores it
+//   against all MQ_BLOCKS query blocks -> 2x/4x fewer global/L2/MALL key reads,
+//   with a single inlined 24-WMMA linear-tile site (keeps I-cache + VGPRs low).
+//   Fast path only: uncertified, unfused (CERTIFIED/FUSED stay on Kernel 2).
+// ============================================================================
+template <int Q_BITS, int FOLD_Q_BITS, bool CAUSAL, int MQ_BLOCKS>
+__global__ __launch_bounds__(128, 4)
+void qfold_stage1_mq_screen_kernel(
+    const uint8_t*  __restrict__ qf_qn,
+    const float*    __restrict__ qf_half_sc,
+    const int32_t*  __restrict__ qf_bias,
+    const float*    __restrict__ tau,
+    const uint32_t* __restrict__ vis_limit,
+    const uint8_t*  __restrict__ idx_k_i4,
+    int                          M,
+    int                          past_len,
+    uint32_t                     key_base,
+    uint32_t                     n_keys,
+    uint32_t                     cand_cap,
+    uint32_t                     wgs_per_group,
+    Cand*           __restrict__ cands,
+    uint32_t*       __restrict__ cand_cnt,
+    uint32_t*       __restrict__ overflow)
+{
+    static_assert(MQ_BLOCKS >= 2 && MQ_BLOCKS <= 4, "MQ_BLOCKS must be 2 or 4");
+    static_assert(FOLD_Q_BITS == 12, "MQ kernel is Q12 folded-query only");
+    constexpr int kNib   = kFoldNibbleLds<FOLD_Q_BITS>;
+    constexpr int kBlkLds = kNib + kFoldMetaBytes;   // 3,584 B (Q12: nibbles + QFMeta)
+    __shared__ __align__(16) uint8_t s_qf[MQ_BLOCKS * kBlkLds];
+    __shared__ float s_tau[MQ_BLOCKS * kQBlockRows];
+
+    const uint32_t gid   = static_cast<uint32_t>(blockIdx.x);
+    const int      tid   = static_cast<int>(threadIdx.x);
+    const int      wave  = tid >> 5;
+    const int      lane  = tid & 31;
+    const int      row   = lane & 15;
+    const int      hi16  = lane >> 4;
+    const uint32_t group = gid / wgs_per_group;
+    const uint32_t wg_sl = gid % wgs_per_group;
+    const uint32_t slot  = wg_sl * static_cast<uint32_t>(kWavesPerWg) + static_cast<uint32_t>(wave);
+    const uint32_t n_slots = wgs_per_group * static_cast<uint32_t>(kWavesPerWg);
+    const uint32_t total_qblocks =
+        (static_cast<uint32_t>(M) + static_cast<uint32_t>(kQBlockRows) - 1u) /
+        static_cast<uint32_t>(kQBlockRows);
+    const uint32_t qb0 = group * static_cast<uint32_t>(MQ_BLOCKS);
+    if (qb0 >= total_qblocks) return;
+
+    // Cooperative load: MQ_BLOCKS folded query blocks (nibbles + QFMeta) + tau.
+    #pragma clang loop unroll(disable)
+    for (int b = 0; b < MQ_BLOCKS; ++b) {
+        const uint32_t qb = qb0 + static_cast<uint32_t>(b);
+        uint8_t* dst_q = s_qf + b * kBlkLds;
+        const bool qb_ok = (qb < total_qblocks);
+        const uint8_t* src_qn = qb_ok
+            ? (qf_qn + static_cast<size_t>(qb) * static_cast<size_t>(kNib)) : nullptr;
+        #pragma unroll
+        for (int off = 0; off < kNib; off += kBlockThreads * 4) {
+            const int bpos = off + tid * 4;
+            *reinterpret_cast<uint32_t*>(dst_q + bpos) = qb_ok
+                ? *reinterpret_cast<const uint32_t*>(src_qn + bpos) : 0u;
+        }
+        if (tid < kIdxNumGroups * kQBlockRows) {
+            const int g  = tid / kQBlockRows;
+            const int rr = tid % kQBlockRows;
+            const int qi = static_cast<int>(qb) * kQBlockRows + rr;
+            QFMeta mt{0.0f, 0};
+            if (qi < M) {
+                const size_t mi = static_cast<size_t>(qi) * kIdxNumGroups + static_cast<size_t>(g);
+                mt.half_sc = qf_half_sc[mi];
+                mt.bias    = qf_bias[mi];
+            }
+            reinterpret_cast<QFMeta*>(dst_q + kNib)[g * kQBlockRows + rr] = mt;
+        }
+        if (tid < kQBlockRows) {
+            const int qi = static_cast<int>(qb) * kQBlockRows + tid;
+            s_tau[b * kQBlockRows + tid] = (qi < M && tau != nullptr) ? tau[qi] : -FLT_MAX;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t key_end = key_base + n_keys;
+    const QFBufRsrc k_rsrc = qf_make_buf_rsrc(idx_k_i4);
+    const uint32_t n_tiles = (n_keys + 15u) >> 4;
+
+    for (uint32_t t = slot; t < n_tiles; t += n_slots) {
+        const uint32_t tile_abs = key_base + (t << 4);
+        const uint32_t k_abs    = tile_abs + static_cast<uint32_t>(row);
+        const bool     k_valid  = (k_abs < key_end);
+
+#if NEFON_QFOLD_BANKCOLOR
+        QFKeyTileCol ktc;
+        qf_load_key_tile_col(ktc, k_rsrc, k_abs, k_valid);
+#else
+        QFKeyTile kt;
+        qf_load_key_tile(kt, k_rsrc, k_rsrc, k_abs, k_valid, false);
+#endif
+
+        #pragma clang loop unroll(disable)
+        for (int b = 0; b < MQ_BLOCKS; ++b) {
+            const int qi0 = (static_cast<int>(qb0) + b) * kQBlockRows;
+            if (qi0 >= M) break;
+            const int      q_i    = qi0 + row;
+            const bool     q_live = (q_i < M);
+            const uint32_t q_u    = static_cast<uint32_t>(q_i);
+            const uint32_t vis = CAUSAL
+                ? (q_live
+                    ? ((vis_limit != nullptr) ? vis_limit[q_u]
+                                              : static_cast<uint32_t>(past_len + q_i + 1))
+                    : key_base)
+                : key_end;
+            const float tau_q = s_tau[b * kQBlockRows + row];
+
+            float lin[8];
+#if NEFON_QFOLD_BANKCOLOR
+            qf_wmma_linear_tile_col<FOLD_Q_BITS>(s_qf + b * kBlkLds, ktc, row, hi16, lin);
+#else
+            qf_wmma_linear_tile<FOLD_Q_BITS>(s_qf + b * kBlkLds, kt, row, hi16, lin);
+#endif
+
+            uint32_t pass_mask = 0u;
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const uint32_t kk = tile_abs + static_cast<uint32_t>((v << 1) | hi16);
+                const bool live = q_live && (kk < key_end) && (!CAUSAL || kk < vis);
+                const float sv = lin[v];
+                if (live && isfinite(sv) && sv >= tau_q) pass_mask |= (1u << v);
+            }
+            if (pass_mask == 0u) continue;
+            const uint32_t n_pass = static_cast<uint32_t>(__builtin_popcount(pass_mask));
+            const uint32_t base   = atomicAdd(cand_cnt + q_u, n_pass);
+            if (base + n_pass > cand_cap) {
+                if (overflow != nullptr) atomicExch(overflow, 1u);
+                continue;
+            }
+            uint32_t w = 0u;
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                if ((pass_mask & (1u << v)) == 0u) continue;
+                const uint32_t kk = tile_abs + static_cast<uint32_t>((v << 1) | hi16);
+                Cand c;
+                c.key   = kk;
+                c.score = lin[v];
+                cands[static_cast<size_t>(q_u) * cand_cap + base + w] = c;
+                ++w;
+            }
         }
     }
 }
@@ -1891,6 +2277,7 @@ struct QFoldLaunchParams {
     bool                 causal     = true;
     bool                 certified  = false;
     bool                 fused_rescore = false;
+    int                  mq_blocks  = 1;   // 1 = classic 16q kernel; 2/4 = multi-qblock kernel
     Cand*                cands      = nullptr;
     uint32_t*            cand_cnt   = nullptr;
     uint32_t*            overflow   = nullptr;
@@ -1899,7 +2286,30 @@ struct QFoldLaunchParams {
 inline hipError_t launch_qfold_stage1(const QFoldLaunchParams& p, hipStream_t stream) {
     if (p.M <= 0 || p.n_keys == 0u || p.wgs_per_qb == 0u) return hipSuccess;
     if (p.q_bits != 12 || p.fold_q_bits != 12) return hipErrorInvalidValue;
-    const dim3 grid(qfold_n_qblocks(p.M) * p.wgs_per_qb), block(kBlockThreads);
+    const uint32_t n_qb = qfold_n_qblocks(p.M);
+    if (p.mq_blocks > 1) {
+        if (p.certified || p.fused_rescore) return hipErrorInvalidValue;
+        const uint32_t mb = static_cast<uint32_t>(p.mq_blocks);
+        const uint32_t n_groups = (n_qb + mb - 1u) / mb;
+        const dim3 grid(n_groups * p.wgs_per_qb), block(kBlockThreads);
+        #define NEFON_QFOLD_MQ_LAUNCH(CAU, MB)                                              \
+            kernels::qfold_stage1_mq_screen_kernel<12, 12, CAU, MB><<<grid, block, 0, stream>>>( \
+                p.qf_qn, p.qf_half_sc, p.qf_bias, p.tau, p.vis_limit, p.idx_k_i4,             \
+                p.M, p.past_len, p.key_base, p.n_keys, p.cand_cap, p.wgs_per_qb,              \
+                p.cands, p.cand_cnt, p.overflow)
+        if (p.mq_blocks == 2) {
+            if (p.causal) NEFON_QFOLD_MQ_LAUNCH(true, 2);
+            else          NEFON_QFOLD_MQ_LAUNCH(false, 2);
+        } else if (p.mq_blocks == 4) {
+            if (p.causal) NEFON_QFOLD_MQ_LAUNCH(true, 4);
+            else          NEFON_QFOLD_MQ_LAUNCH(false, 4);
+        } else {
+            return hipErrorInvalidValue;
+        }
+        #undef NEFON_QFOLD_MQ_LAUNCH
+        return hipGetLastError();
+    }
+    const dim3 grid(n_qb * p.wgs_per_qb), block(kBlockThreads);
 
     #define NEFON_QFOLD_LAUNCH(CAU, CERT, FUSE)                                              \
         kernels::qfold_stage1_screen_and_rescore_kernel<12, 12, CAU, CERT, FUSE>             \

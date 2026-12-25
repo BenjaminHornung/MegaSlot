@@ -721,6 +721,9 @@ __device__ __forceinline__ void wht128_warp_f32(float& v0, float& v1, float& v2,
     float h3 = d0 - d1;
 
     // 32-element across-warp WHT
+    // Note: Keep __shfl_xor_sync (NOT explicit __builtin_amdgcn_ds_swizzle) on gfx1100:
+    // ROCm 10.3/Clang 24 lowers it to DPP (quad_perm/row_xmask) + v_permlanex16_b32 with
+    // 0 ds_bpermute, 0 ds_swizzle, and 0 lgkmcnt waits (W33-3 verified -232 waits on db_bm256).
     #pragma unroll
     for (int stride = 1; stride < 32; stride <<= 1) {
         uint32_t i0 = __float_as_uint(h0);

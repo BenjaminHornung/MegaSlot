@@ -640,6 +640,11 @@ bool launch_gdp_wy_stage1_T(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream)
 bool launch_gdp_wy_stage23_fused_wmma(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept;
 // Optional additive fused conv1d_silu_k4 + compute_gates + WY-WMMA Stage1+Stage23 (+ optional norm).
 bool launch_gdp_wy_fused_conv_gates_c16(const GdpWyWmmaFusedArgs& args, GdpWyWmmaStream_t stream) noexcept;
+// Same fused path with QKV input supplied as packed BF16 [M][C] (uint16 bit pattern, 16 B aligned).
+// BF16 values are widened losslessly to FP32 before conv1d/SiLU, so results are bit-identical to
+// passing the same numeric values via args.qkv_raw (which is ignored here).
+bool launch_gdp_wy_fused_conv_gates_c16_bf16(
+    const GdpWyWmmaFusedArgs& args, const void* qkv_bf16, GdpWyWmmaStream_t stream) noexcept;
 
 #else
 
@@ -658,6 +663,14 @@ inline bool launch_gdp_wy_stage23_fused_wmma(const GdpWyWmmaArgs& args, GdpWyWmm
 
 inline bool launch_gdp_wy_fused_conv_gates_c16(const GdpWyWmmaFusedArgs& args, GdpWyWmmaStream_t stream) noexcept {
     (void)args;
+    (void)stream;
+    return false;
+}
+
+inline bool launch_gdp_wy_fused_conv_gates_c16_bf16(
+    const GdpWyWmmaFusedArgs& args, const void* qkv_bf16, GdpWyWmmaStream_t stream) noexcept {
+    (void)args;
+    (void)qkv_bf16;
     (void)stream;
     return false;
 }

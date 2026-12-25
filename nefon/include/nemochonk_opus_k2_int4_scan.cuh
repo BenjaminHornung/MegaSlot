@@ -252,6 +252,10 @@ inline constexpr int   kQFoldMinTopkB     = 2048;
 inline constexpr int   kQFoldMaxTopkB     = 8192;
 inline constexpr int   kQFoldDefaultMinK  = 8192;
 inline constexpr float kQFoldDefaultMinRho = 0.65f;
+inline constexpr int   kQFoldSampleKMin    = 1024;
+inline constexpr int   kQFoldSampleKMax    = 8192;
+inline constexpr uint32_t kQFoldAutoSampleKThreshold = 196608u;
+inline constexpr int   kQFoldDefaultMq     = 32;
 
 inline bool opus_k2_qfold_scan_env_enabled() noexcept {
     return opus_k2_parse_bool_str(std::getenv("NEFON_DSA_QFOLD_SCAN"), false);
@@ -280,6 +284,34 @@ inline int opus_k2_qfold_topk_b_env() noexcept {
 // launcher keeps the legacy single-stage Q12 scan.
 inline int opus_k2_qfold_min_k_env() noexcept {
     return opus_k2_qfold_parse_int_env("NEFON_DSA_QFOLD_MIN_K", kQFoldDefaultMinK, 0, 1 << 24);
+}
+
+// W31-4: QFOLD-only Stage-0 sample-size override (default 0 = auto).
+// > 0 clamps to [1024, 8192] and overrides the Q-fold sample budget; 0 keeps
+// the Q-fold auto policy (4096 up to 196,608 keys, 8192 above). Legacy
+// non-QFOLD callers keep opus_k2_pick_sample_k() unchanged.
+inline int opus_k2_qfold_sample_k_env() noexcept {
+    const int v = opus_k2_qfold_parse_int_env(
+        "NEFON_DSA_QFOLD_SAMPLE_K", 0, 0, kQFoldSampleKMax);
+    if (v <= 0) return 0;
+    return (v < kQFoldSampleKMin) ? kQFoldSampleKMin : v;
+}
+
+inline int opus_k2_pick_qfold_sample_k(uint32_t n_keys) noexcept {
+    const int ov = opus_k2_qfold_sample_k_env();
+    if (ov > 0) return ov;
+    return (n_keys > kQFoldAutoSampleKThreshold) ? 8192 : 4096;
+}
+
+// W31-4: Stage-1 multi-qblock (key-tile amortization) gate.
+// 16 = classic 1-qblock kernel (clean kill-switch), 32 = 2 adjacent 16-query
+// blocks per key-tile load (default), 64 = 4 blocks. Invalid/0 uses default.
+inline int opus_k2_qfold_mq_env() noexcept {
+    const int v = opus_k2_qfold_parse_int_env("NEFON_DSA_QFOLD_MQ", 0, 0, 1 << 20);
+    if (v <= 0) return kQFoldDefaultMq;
+    if (v <= 16) return 16;
+    if (v <= 32) return 32;
+    return 64;
 }
 
 inline float opus_k2_qfold_parse_float_env(const char* name, float def, float lo, float hi) noexcept {

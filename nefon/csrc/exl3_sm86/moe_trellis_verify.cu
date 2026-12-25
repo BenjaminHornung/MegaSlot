@@ -269,11 +269,8 @@ __device__ __forceinline__ Exl3HipPrefetch0<K_BITS> exl3_hip_prefetch_tile0(
         s.w1 = ld_weight<NT>(tile_ptr + m6.idx1);
         s.w2 = ld_weight<NT>(tile_ptr + m6.idx2);
     } else if constexpr (K_BITS == 5) {
-        exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
-        s.w0 = ld_weight<NT>(tpg + m5.idx0[0]);
-        s.w1 = ld_weight<NT>(tpg + m5.idx2[0]);
-        s.w2 = ld_weight<NT>(tpg + m5.idx0[1]);
-        s.w3 = ld_weight<NT>(tpg + m5.idx2[1]);
+        const uint2 v = exl3_dec5_load_u2<NT>(exl3_dec_to_sgpr_u32(tile_ptr), lane_id);
+        s.w0 = v.x; s.w1 = v.y;
     } else if constexpr (K_BITS == 8) {
         const uint2 v = exl3_dec8_load_u2<NT>(exl3_dec_to_sgpr_u32(tile_ptr), lane_id);
         s.w0 = v.x; s.w1 = v.y;
@@ -281,6 +278,274 @@ __device__ __forceinline__ Exl3HipPrefetch0<K_BITS> exl3_hip_prefetch_tile0(
         s.w0 = ld_weight<NT>(exl3_dec_to_sgpr_u32(tile_ptr) + static_cast<uint32_t>(lane_id));
     }
     return s;
+}
+
+// Zero-copy alternating ping-pong for K_BITS == 5 or 8 (1x raw_buffer_load_b64 per tile):
+//   BATCH2=true  (M<=4): 2-tile-batch (kt += 4, s_clause 0x1, 16 B/lane in flight, 16 w/S!)
+//   BATCH2=false (M>=5): 1-tile alternating (kt += 2, 4 VGPRs -> keeps M=5..8 at 16 w/S!)
+// Holds separate a/b registers with NO c = n register moves, eliminating LLVM's loop-end
+// s_waitcnt vmcnt(1)/vmcnt(0) drain and v_dual_mov_b32 copies.
+template <int K_BITS, bool NT, bool BATCH2, typename ConsumeFn>
+__device__ __forceinline__ void exl3_hip_run_u2_pp(
+    const uint32_t* __restrict__ tile_ptr,
+    size_t kt_stride_u32,
+    int k_start,
+    int k_end,
+    int lane_id,
+    const Dq5LaneMeta& m5,
+    const Exl3HipPrefetch0<K_BITS>& p0,
+    ConsumeFn&& consume_step
+) {
+    static_assert(K_BITS == 5 || K_BITS == 8, "exl3_hip_run_u2_pp expects K_BITS 5 or 8");
+#if EXL3_DEC_HAS_RAW_BUF
+    const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
+    const uint32_t voff_b = (K_BITS == 5)
+        ? ((static_cast<uint32_t>(lane_id) + (static_cast<uint32_t>(lane_id) >> 2)) << 2)
+        : (static_cast<uint32_t>(lane_id) << 3);
+    const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
+    uint32_t soff = 0u;
+    auto load_next = [&]() -> uint2 {
+        soff += step_b;
+        return exl3_dec_buf_load_u2<NT>(rsrc, voff_b, soff);
+    };
+#else
+    exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
+    auto load_next = [&]() -> uint2 {
+        tpg += kt_stride_u32;
+        if constexpr (K_BITS == 5) return exl3_dec5_load_u2<NT>(tpg, lane_id);
+        else                       return exl3_dec8_load_u2<NT>(tpg, lane_id);
+    };
+#endif
+    auto dec_and_step = [&](uint2 v) {
+        uint32_t a0, a1, a2, a3;
+        if constexpr (K_BITS == 5) exl3_dec5_decode_u2(v, lane_id, m5, a0, a1, a2, a3);
+        else                       exl3_dec8_decode_u2(v, lane_id, a0, a1, a2, a3);
+        consume_step(a0, a1, a2, a3);
+    };
+    uint2 a0 = make_uint2(p0.w0, p0.w1);
+    const int n_kt = k_end - k_start;
+    if constexpr (!BATCH2) {
+        int kt = k_start;
+        for (; kt + 2 < k_end; kt += 2) {
+            const uint2 b0 = load_next();
+            dec_and_step(a0);
+            a0 = load_next();
+            dec_and_step(b0);
+        }
+        if (kt + 1 < k_end) {
+            const uint2 b0 = load_next();
+            dec_and_step(a0);
+            dec_and_step(b0);
+        } else {
+            dec_and_step(a0);
+        }
+        return;
+    }
+    if (n_kt >= 4) {
+        uint2 a1 = load_next();
+        int kt = k_start;
+        for (; kt + 5 < k_end; kt += 4) {
+            const uint2 b0 = load_next();
+            const uint2 b1 = load_next();
+            dec_and_step(a0);
+            dec_and_step(a1);
+            a0 = load_next();
+            a1 = load_next();
+            dec_and_step(b0);
+            dec_and_step(b1);
+        }
+        const int rem = k_end - kt; // guaranteed in {2, 3, 4, 5}
+        if (rem >= 4) {
+            const uint2 b0 = load_next();
+            const uint2 b1 = load_next();
+            dec_and_step(a0);
+            dec_and_step(a1);
+            if (rem == 5) {
+                const uint2 t = load_next();
+                dec_and_step(b0);
+                dec_and_step(b1);
+                dec_and_step(t);
+            } else {
+                dec_and_step(b0);
+                dec_and_step(b1);
+            }
+        } else if (rem == 3) {
+            const uint2 b0 = load_next();
+            dec_and_step(a0);
+            dec_and_step(a1);
+            dec_and_step(b0);
+        } else {
+            dec_and_step(a0);
+            dec_and_step(a1);
+        }
+    } else if (n_kt == 3) {
+        const uint2 a1 = load_next();
+        const uint2 b0 = load_next();
+        dec_and_step(a0);
+        dec_and_step(a1);
+        dec_and_step(b0);
+    } else if (n_kt == 2) {
+        const uint2 a1 = load_next();
+        dec_and_step(a0);
+        dec_and_step(a1);
+    } else {
+        dec_and_step(a0);
+    }
+}
+
+// Zero-copy alternating ping-pong for K_BITS == 4 (raw_buffer_load_b32 + SGPR soff):
+//   BATCH_TILES=4 (M<=3): 4-tile-batch (kt += 8, s_clause 0x3, 16 B/lane in flight, 16 w/S!)
+//   BATCH_TILES=2 (M<=6): 2-tile-batch (kt += 4, s_clause 0x1, 4 VGPRs -> keeps M=4..6 at 16 w/S!)
+//   BATCH_TILES=1 (M>=7): 1-tile alternating (kt += 2, 2 VGPRs -> keeps M=7..8 at 16 w/S!)
+// Zero v_dual_mov, zero v_add_co_, zero s_waitcnt vmcnt(0) on M<=6!
+template <bool NT, int BATCH_TILES, typename ConsumeFn>
+__device__ __forceinline__ void exl3_hip_run_k4_pp(
+    const uint32_t* __restrict__ tile_ptr,
+    size_t kt_stride_u32,
+    int k_start,
+    int k_end,
+    int lane_id,
+    const Exl3HipPrefetch0<4>& p0,
+    ConsumeFn&& consume_step
+) {
+#if EXL3_DEC_HAS_RAW_BUF
+    const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
+    const uint32_t voff_b = static_cast<uint32_t>(lane_id) << 2;
+    const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
+    uint32_t soff = 0u;
+    auto load_next4 = [&]() -> uint32_t {
+        soff += step_b;
+        return exl3_dec_buf_load_u32<NT>(rsrc, voff_b, soff);
+    };
+#else
+    exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
+    const uint32_t lane_off = static_cast<uint32_t>(lane_id);
+    auto load_next4 = [&]() -> uint32_t {
+        tpg += kt_stride_u32;
+        return ld_weight<NT>(tpg + lane_off);
+    };
+#endif
+    auto dec_and_step = [&](uint32_t w) {
+        uint32_t a0, a1, a2, a3;
+        dq8_mul1_4bit_reg_mma_a(w, lane_id, a0, a1, a2, a3);
+        consume_step(a0, a1, a2, a3);
+    };
+    const int n_kt = k_end - k_start;
+    if constexpr (BATCH_TILES == 1) {
+        uint32_t w0 = p0.w0;
+        int kt = k_start;
+        for (; kt + 2 < k_end; kt += 2) {
+            const uint32_t v0 = load_next4();
+            dec_and_step(w0);
+            w0 = load_next4();
+            dec_and_step(v0);
+        }
+        if (kt + 1 < k_end) {
+            const uint32_t v0 = load_next4();
+            dec_and_step(w0);
+            dec_and_step(v0);
+        } else {
+            dec_and_step(w0);
+        }
+        return;
+    }
+    if constexpr (BATCH_TILES == 2) {
+        if (n_kt >= 4) {
+            uint32_t w0 = p0.w0;
+            uint32_t w1 = load_next4();
+            int kt = k_start;
+            for (; kt + 5 < k_end; kt += 4) {
+                const uint32_t v0 = load_next4();
+                const uint32_t v1 = load_next4();
+                dec_and_step(w0); dec_and_step(w1);
+                w0 = load_next4();
+                w1 = load_next4();
+                dec_and_step(v0); dec_and_step(v1);
+            }
+            const int rem = k_end - kt; // guaranteed in {2, 3, 4, 5}
+            if (rem >= 4) {
+                const uint32_t v0 = load_next4();
+                const uint32_t v1 = load_next4();
+                dec_and_step(w0); dec_and_step(w1);
+                if (rem == 5) {
+                    const uint32_t t = load_next4();
+                    dec_and_step(v0); dec_and_step(v1); dec_and_step(t);
+                } else {
+                    dec_and_step(v0); dec_and_step(v1);
+                }
+            } else if (rem == 3) {
+                const uint32_t v0 = load_next4();
+                dec_and_step(w0); dec_and_step(w1); dec_and_step(v0);
+            } else {
+                dec_and_step(w0); dec_and_step(w1);
+            }
+        } else if (n_kt == 3) {
+            const uint32_t w0 = p0.w0, w1 = load_next4(), w2 = load_next4();
+            dec_and_step(w0); dec_and_step(w1); dec_and_step(w2);
+        } else if (n_kt == 2) {
+            const uint32_t w0 = p0.w0, w1 = load_next4();
+            dec_and_step(w0); dec_and_step(w1);
+        } else {
+            dec_and_step(p0.w0);
+        }
+        return;
+    }
+    if (n_kt >= 8) {
+        uint32_t w0 = p0.w0;
+        uint32_t w1 = load_next4();
+        uint32_t w2 = load_next4();
+        uint32_t w3 = load_next4();
+        int kt = k_start;
+        for (; kt + 11 < k_end; kt += 8) {
+            const uint32_t v0 = load_next4();
+            const uint32_t v1 = load_next4();
+            const uint32_t v2 = load_next4();
+            const uint32_t v3 = load_next4();
+            dec_and_step(w0); dec_and_step(w1); dec_and_step(w2); dec_and_step(w3);
+            w0 = load_next4();
+            w1 = load_next4();
+            w2 = load_next4();
+            w3 = load_next4();
+            dec_and_step(v0); dec_and_step(v1); dec_and_step(v2); dec_and_step(v3);
+        }
+        if (kt + 7 < k_end) {
+            const uint32_t v0 = load_next4();
+            const uint32_t v1 = load_next4();
+            const uint32_t v2 = load_next4();
+            const uint32_t v3 = load_next4();
+            dec_and_step(w0); dec_and_step(w1); dec_and_step(w2); dec_and_step(w3);
+            dec_and_step(v0); dec_and_step(v1); dec_and_step(v2); dec_and_step(v3);
+            kt += 8;
+            for (; kt < k_end; ++kt) {
+                dec_and_step(load_next4());
+            }
+        } else {
+            dec_and_step(w0); dec_and_step(w1); dec_and_step(w2); dec_and_step(w3);
+            for (int r = kt + 4; r < k_end; ++r) {
+                dec_and_step(load_next4());
+            }
+        }
+    } else if (n_kt >= 4) {
+        uint32_t w0 = p0.w0;
+        uint32_t w1 = load_next4();
+        uint32_t w2 = load_next4();
+        uint32_t w3 = load_next4();
+        dec_and_step(w0); dec_and_step(w1); dec_and_step(w2); dec_and_step(w3);
+        for (int r = k_start + 4; r < k_end; ++r) {
+            dec_and_step(load_next4());
+        }
+    } else if (n_kt == 3) {
+        const uint32_t w0 = p0.w0;
+        const uint32_t w1 = load_next4();
+        const uint32_t w2 = load_next4();
+        dec_and_step(w0); dec_and_step(w1); dec_and_step(w2);
+    } else if (n_kt == 2) {
+        const uint32_t w0 = p0.w0;
+        const uint32_t w1 = load_next4();
+        dec_and_step(w0); dec_and_step(w1);
+    } else {
+        dec_and_step(p0.w0);
+    }
 }
 
 // Software-pipelined M=1 dot2 tile loop for HIP:
@@ -344,149 +609,14 @@ __device__ __forceinline__ void exl3_hip_dot2_m1_loop_pre(
             dq8_mul1_6bit_from_regs(c0, c1, c2, m6, a0, a1, a2, a3);
             dot_step(a0, a1, a2, a3);
         }
-    } else if constexpr (K_BITS == 5) {
-        // W29B-1: 2-tile ping-pong with 4x aligned raw_buffer_load_b32 + SGPR soff
-        // (0 ds_bpermute, 0 lgkmcnt contention, 0 v_add_co_, 0 vmcnt(0), -24 VGPRs vs 06ee081).
-#if EXL3_DEC_HAS_RAW_BUF
-        const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
-        const uint32_t vo0 = m5.idx0[0] << 2;
-        const uint32_t vo1 = m5.idx2[0] << 2;
-        const uint32_t vo2 = m5.idx0[1] << 2;
-        const uint32_t vo3 = m5.idx2[1] << 2;
-        const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
-        uint32_t soff = 0u;
-        auto load_tile5 = [&](uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3) {
-            soff += step_b;
-            w0 = exl3_dec_buf_load_u32<NT>(rsrc, vo0, soff);
-            w1 = exl3_dec_buf_load_u32<NT>(rsrc, vo1, soff);
-            w2 = exl3_dec_buf_load_u32<NT>(rsrc, vo2, soff);
-            w3 = exl3_dec_buf_load_u32<NT>(rsrc, vo3, soff);
-        };
-#else
-        exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
-        auto load_tile5 = [&](uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3) {
-            tpg += kt_stride_u32;
-            w0 = ld_weight<NT>(tpg + m5.idx0[0]);
-            w1 = ld_weight<NT>(tpg + m5.idx2[0]);
-            w2 = ld_weight<NT>(tpg + m5.idx0[1]);
-            w3 = ld_weight<NT>(tpg + m5.idx2[1]);
-        };
-#endif
-        uint32_t lo0 = p0.w0, hi0 = p0.w1, lo1 = p0.w2, hi1 = p0.w3;
-        int kt = k_start;
-        for (; kt + 2 < k_end; kt += 2) {
-            uint32_t nlo0, nhi0, nlo1, nhi1;
-            load_tile5(nlo0, nhi0, nlo1, nhi1);
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_5bit_from_regs(lo0, hi0, lo1, hi1, m5, a0, a1, a2, a3);
-            dot_step(a0, a1, a2, a3);
-
-            load_tile5(lo0, hi0, lo1, hi1);
-            dq8_mul1_5bit_from_regs(nlo0, nhi0, nlo1, nhi1, m5, a0, a1, a2, a3);
-            dot_step(a0, a1, a2, a3);
-        }
-        if (kt + 1 < k_end) {
-            uint32_t nlo0, nhi0, nlo1, nhi1;
-            load_tile5(nlo0, nhi0, nlo1, nhi1);
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_5bit_from_regs(lo0, hi0, lo1, hi1, m5, a0, a1, a2, a3);
-            dot_step(a0, a1, a2, a3);
-            dq8_mul1_5bit_from_regs(nlo0, nhi0, nlo1, nhi1, m5, a0, a1, a2, a3);
-            dot_step(a0, a1, a2, a3);
-        } else {
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_5bit_from_regs(lo0, hi0, lo1, hi1, m5, a0, a1, a2, a3);
-            dot_step(a0, a1, a2, a3);
-        }
-    } else if constexpr (K_BITS == 8) {
-        // W29B-1: 2-deep kt+=2 ping-pong with aligned raw_buffer_load_b64 + SGPR soff
-        // (replaces W27-4 4-tile q0..q3+r0..r3 window that regressed occupancy 16->12 waves/SIMD).
-#if EXL3_DEC_HAS_RAW_BUF
-        const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
-        const uint32_t voff_b = static_cast<uint32_t>(lane_id) << 3;
-        const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
-        uint32_t soff = 0u;
-        auto load_next8 = [&]() -> uint2 {
-            soff += step_b;
-            return exl3_dec_buf_load_u2<NT>(rsrc, voff_b, soff);
-        };
-#else
-        exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
-        auto load_next8 = [&]() -> uint2 {
-            tpg += kt_stride_u32;
-            return exl3_dec8_load_u2<NT>(tpg, lane_id);
-        };
-#endif
-        uint2 c0 = make_uint2(p0.w0, p0.w1);
-        const int n_kt = k_end - k_start;
-        if (n_kt >= 2) {
-            uint2 c1 = load_next8();
-            int kt = k_start;
-            for (; kt + 3 < k_end; kt += 2) {
-                const uint2 n0 = load_next8();
-                const uint2 n1 = load_next8();
-                uint32_t a0, a1, a2, a3;
-                exl3_dec8_decode_u2(c0, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-                exl3_dec8_decode_u2(c1, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-                c0 = n0; c1 = n1;
-            }
-            uint32_t a0, a1, a2, a3;
-            exl3_dec8_decode_u2(c0, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            exl3_dec8_decode_u2(c1, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            if (kt + 2 < k_end) {
-                exl3_dec8_decode_u2(load_next8(), lane_id, a0, a1, a2, a3);
-                dot_step(a0, a1, a2, a3);
-            }
-        } else {
-            uint32_t a0, a1, a2, a3;
-            exl3_dec8_decode_u2(c0, lane_id, a0, a1, a2, a3);
-            dot_step(a0, a1, a2, a3);
-        }
+    } else if constexpr (K_BITS == 5 || K_BITS == 8) {
+        // W31-1: 1x raw_buffer_load_b64 per tile (4x fewer LSU ops on K_BITS=5!) with
+        // zero-copy alternating 2-tile-batch ping-pong (0 v_dual_mov, 0 vmcnt(0), 16 w/S).
+        exl3_hip_run_u2_pp<K_BITS, NT, true>(tile_ptr, kt_stride_u32, k_start, k_end, lane_id, m5, p0, dot_step);
     } else if constexpr (K_BITS == 4) {
-        // W29B-1: 2-deep kt+=2 ping-pong with raw_buffer_load_b32 + SGPR soff
-        // (eliminates vmcnt(0) on mcap and cuts VGPRs below 96 for full 16 waves/SIMD).
-#if EXL3_DEC_HAS_RAW_BUF
-        const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
-        const uint32_t voff_b = static_cast<uint32_t>(lane_id) << 2;
-        const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
-        uint32_t soff = 0u;
-        auto load_next4 = [&]() -> uint32_t {
-            soff += step_b;
-            return exl3_dec_buf_load_u32<NT>(rsrc, voff_b, soff);
-        };
-#else
-        exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
-        const uint32_t lane_off = static_cast<uint32_t>(lane_id);
-        auto load_next4 = [&]() -> uint32_t {
-            tpg += kt_stride_u32;
-            return ld_weight<NT>(tpg + lane_off);
-        };
-#endif
-        uint32_t c0 = p0.w0;
-        const int n_kt = k_end - k_start;
-        if (n_kt >= 2) {
-            uint32_t c1 = load_next4();
-            int kt = k_start;
-            for (; kt + 3 < k_end; kt += 2) {
-                const uint32_t n0 = load_next4();
-                const uint32_t n1 = load_next4();
-                uint32_t a0, a1, a2, a3;
-                dq8_mul1_4bit_reg_mma_a(c0, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-                dq8_mul1_4bit_reg_mma_a(c1, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-                c0 = n0; c1 = n1;
-            }
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(c0, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            dq8_mul1_4bit_reg_mma_a(c1, lane_id, a0, a1, a2, a3); dot_step(a0, a1, a2, a3);
-            if (kt + 2 < k_end) {
-                dq8_mul1_4bit_reg_mma_a(load_next4(), lane_id, a0, a1, a2, a3);
-                dot_step(a0, a1, a2, a3);
-            }
-        } else {
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(c0, lane_id, a0, a1, a2, a3);
-            dot_step(a0, a1, a2, a3);
-        }
+        // W31-1: zero-copy alternating 4-tile-batch ping-pong (s_clause 0x3, 0 v_dual_mov,
+        // 0 vmcnt(0), 16 B/lane continuously in flight, 16 w/S).
+        exl3_hip_run_k4_pp<NT, 4>(tile_ptr, kt_stride_u32, k_start, k_end, lane_id, p0, dot_step);
     } else {
         for (int kt = k_start; kt < k_end; ++kt) {
             uint32_t a0, a1, a2, a3;
@@ -598,149 +728,13 @@ __device__ __forceinline__ void exl3_hip_dot2_mcap_loop_pre(
             dq8_mul1_6bit_from_regs(c0, c1, c2, m6, a0, a1, a2, a3);
             acc_tile(a0, a1, a2, a3);
         }
-    } else if constexpr (K_BITS == 5) {
-        // W29B-1: 2-tile ping-pong with 4x aligned raw_buffer_load_b32 + SGPR soff
-        // (0 ds_bpermute, 0 lgkmcnt contention, 0 v_add_co_, 0 vmcnt(0), -24 VGPRs vs 06ee081).
-#if EXL3_DEC_HAS_RAW_BUF
-        const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
-        const uint32_t vo0 = m5.idx0[0] << 2;
-        const uint32_t vo1 = m5.idx2[0] << 2;
-        const uint32_t vo2 = m5.idx0[1] << 2;
-        const uint32_t vo3 = m5.idx2[1] << 2;
-        const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
-        uint32_t soff = 0u;
-        auto load_tile5 = [&](uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3) {
-            soff += step_b;
-            w0 = exl3_dec_buf_load_u32<NT>(rsrc, vo0, soff);
-            w1 = exl3_dec_buf_load_u32<NT>(rsrc, vo1, soff);
-            w2 = exl3_dec_buf_load_u32<NT>(rsrc, vo2, soff);
-            w3 = exl3_dec_buf_load_u32<NT>(rsrc, vo3, soff);
-        };
-#else
-        exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
-        auto load_tile5 = [&](uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3) {
-            tpg += kt_stride_u32;
-            w0 = ld_weight<NT>(tpg + m5.idx0[0]);
-            w1 = ld_weight<NT>(tpg + m5.idx2[0]);
-            w2 = ld_weight<NT>(tpg + m5.idx0[1]);
-            w3 = ld_weight<NT>(tpg + m5.idx2[1]);
-        };
-#endif
-        uint32_t lo0 = p0.w0, hi0 = p0.w1, lo1 = p0.w2, hi1 = p0.w3;
-        int kt = k_start;
-        for (; kt + 2 < k_end; kt += 2) {
-            uint32_t nlo0, nhi0, nlo1, nhi1;
-            load_tile5(nlo0, nhi0, nlo1, nhi1);
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_5bit_from_regs(lo0, hi0, lo1, hi1, m5, a0, a1, a2, a3);
-            acc_tile(a0, a1, a2, a3);
-
-            load_tile5(lo0, hi0, lo1, hi1);
-            dq8_mul1_5bit_from_regs(nlo0, nhi0, nlo1, nhi1, m5, a0, a1, a2, a3);
-            acc_tile(a0, a1, a2, a3);
-        }
-        if (kt + 1 < k_end) {
-            uint32_t nlo0, nhi0, nlo1, nhi1;
-            load_tile5(nlo0, nhi0, nlo1, nhi1);
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_5bit_from_regs(lo0, hi0, lo1, hi1, m5, a0, a1, a2, a3);
-            acc_tile(a0, a1, a2, a3);
-            dq8_mul1_5bit_from_regs(nlo0, nhi0, nlo1, nhi1, m5, a0, a1, a2, a3);
-            acc_tile(a0, a1, a2, a3);
-        } else {
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_5bit_from_regs(lo0, hi0, lo1, hi1, m5, a0, a1, a2, a3);
-            acc_tile(a0, a1, a2, a3);
-        }
-    } else if constexpr (K_BITS == 8) {
-        // W29B-1: 2-deep kt+=2 ping-pong with aligned raw_buffer_load_b64 + SGPR soff
-        // (replaces W27-4 4-tile q0..q3+r0..r3 window that regressed occupancy 16->12 waves/SIMD).
-#if EXL3_DEC_HAS_RAW_BUF
-        const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
-        const uint32_t voff_b = static_cast<uint32_t>(lane_id) << 3;
-        const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
-        uint32_t soff = 0u;
-        auto load_next8 = [&]() -> uint2 {
-            soff += step_b;
-            return exl3_dec_buf_load_u2<NT>(rsrc, voff_b, soff);
-        };
-#else
-        exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
-        auto load_next8 = [&]() -> uint2 {
-            tpg += kt_stride_u32;
-            return exl3_dec8_load_u2<NT>(tpg, lane_id);
-        };
-#endif
-        uint2 c0 = make_uint2(p0.w0, p0.w1);
-        const int n_kt = k_end - k_start;
-        if (n_kt >= 2) {
-            uint2 c1 = load_next8();
-            int kt = k_start;
-            for (; kt + 3 < k_end; kt += 2) {
-                const uint2 n0 = load_next8();
-                const uint2 n1 = load_next8();
-                uint32_t a0, a1, a2, a3;
-                exl3_dec8_decode_u2(c0, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-                exl3_dec8_decode_u2(c1, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-                c0 = n0; c1 = n1;
-            }
-            uint32_t a0, a1, a2, a3;
-            exl3_dec8_decode_u2(c0, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            exl3_dec8_decode_u2(c1, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            if (kt + 2 < k_end) {
-                exl3_dec8_decode_u2(load_next8(), lane_id, a0, a1, a2, a3);
-                acc_tile(a0, a1, a2, a3);
-            }
-        } else {
-            uint32_t a0, a1, a2, a3;
-            exl3_dec8_decode_u2(c0, lane_id, a0, a1, a2, a3);
-            acc_tile(a0, a1, a2, a3);
-        }
+    } else if constexpr (K_BITS == 5 || K_BITS == 8) {
+        // W31-1: 1x raw_buffer_load_b64 per tile (4x fewer LSU ops on K_BITS=5!) with
+        // zero-copy alternating ping-pong (BATCH2 for M<=4, 1-tile for M>=5 -> 0 vmcnt(0), 16 w/S!).
+        exl3_hip_run_u2_pp<K_BITS, NT, (M_CAP <= 4)>(tile_ptr, kt_stride_u32, k_start, k_end, lane_id, m5, p0, acc_tile);
     } else if constexpr (K_BITS == 4) {
-        // W29B-1: 2-deep kt+=2 ping-pong with raw_buffer_load_b32 + SGPR soff
-        // (eliminates vmcnt(0) on mcap and cuts VGPRs below 96 for full 16 waves/SIMD).
-#if EXL3_DEC_HAS_RAW_BUF
-        const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
-        const uint32_t voff_b = static_cast<uint32_t>(lane_id) << 2;
-        const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
-        uint32_t soff = 0u;
-        auto load_next4 = [&]() -> uint32_t {
-            soff += step_b;
-            return exl3_dec_buf_load_u32<NT>(rsrc, voff_b, soff);
-        };
-#else
-        exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
-        const uint32_t lane_off = static_cast<uint32_t>(lane_id);
-        auto load_next4 = [&]() -> uint32_t {
-            tpg += kt_stride_u32;
-            return ld_weight<NT>(tpg + lane_off);
-        };
-#endif
-        uint32_t c0 = p0.w0;
-        const int n_kt = k_end - k_start;
-        if (n_kt >= 2) {
-            uint32_t c1 = load_next4();
-            int kt = k_start;
-            for (; kt + 3 < k_end; kt += 2) {
-                const uint32_t n0 = load_next4();
-                const uint32_t n1 = load_next4();
-                uint32_t a0, a1, a2, a3;
-                dq8_mul1_4bit_reg_mma_a(c0, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-                dq8_mul1_4bit_reg_mma_a(c1, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-                c0 = n0; c1 = n1;
-            }
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(c0, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            dq8_mul1_4bit_reg_mma_a(c1, lane_id, a0, a1, a2, a3); acc_tile(a0, a1, a2, a3);
-            if (kt + 2 < k_end) {
-                dq8_mul1_4bit_reg_mma_a(load_next4(), lane_id, a0, a1, a2, a3);
-                acc_tile(a0, a1, a2, a3);
-            }
-        } else {
-            uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(c0, lane_id, a0, a1, a2, a3);
-            acc_tile(a0, a1, a2, a3);
-        }
+        // W31-1: zero-copy alternating ping-pong (4-tile M<=3, 2-tile M<=6, 1-tile M>=7 -> 16 w/S!).
+        exl3_hip_run_k4_pp<NT, (M_CAP <= 3) ? 4 : ((M_CAP <= 6) ? 2 : 1)>(tile_ptr, kt_stride_u32, k_start, k_end, lane_id, p0, acc_tile);
     } else {
         for (int kt = k_start; kt < k_end; ++kt) {
             uint32_t a0, a1, a2, a3;
@@ -829,27 +823,53 @@ __device__ __forceinline__ void exl3_hip_wmma_m2p_loop(
         dq8_mul1_6bit_from_regs(c0, c1, c2, m6, a0, a1, a2, a3);
         step_wmma(a0, a1, a2, a3, n_kt_slice - 1);
     } else if constexpr (K_BITS == 5 || K_BITS == 8) {
-        exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
-        auto load_u2 = [&](exl3_dec_sgpr_u32 p) -> uint2 {
-            if constexpr (K_BITS == 5) return exl3_dec5_load_u2<NT>(p, lane_id);
-            else                       return exl3_dec8_load_u2<NT>(p, lane_id);
+#if EXL3_DEC_HAS_RAW_BUF
+        const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
+        const uint32_t voff_b = (K_BITS == 5)
+            ? ((static_cast<uint32_t>(lane_id) + (static_cast<uint32_t>(lane_id) >> 2)) << 2)
+            : (static_cast<uint32_t>(lane_id) << 3);
+        const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
+        uint32_t soff = 0u;
+        auto load_next = [&]() -> uint2 {
+            soff += step_b;
+            return exl3_dec_buf_load_u2<NT>(rsrc, voff_b, soff);
         };
+        uint2 c = exl3_dec_buf_load_u2<NT>(rsrc, voff_b, 0u);
+#else
+        exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
+        auto load_next = [&]() -> uint2 {
+            tpg += kt_stride_u32;
+            if constexpr (K_BITS == 5) return exl3_dec5_load_u2<NT>(tpg, lane_id);
+            else                       return exl3_dec8_load_u2<NT>(tpg, lane_id);
+        };
+        uint2 c = (K_BITS == 5) ? exl3_dec5_load_u2<NT>(tpg, lane_id) : exl3_dec8_load_u2<NT>(tpg, lane_id);
+#endif
         auto dec_u2 = [&](uint2 v, uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3) {
             if constexpr (K_BITS == 5) exl3_dec5_decode_u2(v, lane_id, m5, a0, a1, a2, a3);
             else                       exl3_dec8_decode_u2(v, lane_id, a0, a1, a2, a3);
         };
-        uint2 c = load_u2(tpg);
-        for (int kt = 0; kt + 1 < n_kt_slice; ++kt) {
-            tpg += kt_stride_u32;
-            const uint2 nxt = load_u2(tpg);
+        int kt = 0;
+        for (; kt + 2 < n_kt_slice; kt += 2) {
+            const uint2 nxt = load_next();
             uint32_t a0, a1, a2, a3;
             dec_u2(c, a0, a1, a2, a3);
             step_wmma(a0, a1, a2, a3, kt);
-            c = nxt;
+            c = load_next();
+            dec_u2(nxt, a0, a1, a2, a3);
+            step_wmma(a0, a1, a2, a3, kt + 1);
         }
-        uint32_t a0, a1, a2, a3;
-        dec_u2(c, a0, a1, a2, a3);
-        step_wmma(a0, a1, a2, a3, n_kt_slice - 1);
+        if (kt + 1 < n_kt_slice) {
+            const uint2 nxt = load_next();
+            uint32_t a0, a1, a2, a3;
+            dec_u2(c, a0, a1, a2, a3);
+            step_wmma(a0, a1, a2, a3, kt);
+            dec_u2(nxt, a0, a1, a2, a3);
+            step_wmma(a0, a1, a2, a3, kt + 1);
+        } else {
+            uint32_t a0, a1, a2, a3;
+            dec_u2(c, a0, a1, a2, a3);
+            step_wmma(a0, a1, a2, a3, kt);
+        }
     } else if constexpr (K_BITS == 4) {
         const uint32_t* tp_lane = tile_ptr + lane_id;
         uint32_t p_lo = ld_weight<NT>(tp_lane);
@@ -1598,8 +1618,27 @@ void wht128_reduce_out_svh_kernel(
     }
 }
 
+static inline int exl3_sk_target_override() {
+#if defined(__HIP_PLATFORM_AMD__)
+    static const int val = []() {
+        const char* s = hf::env::get("NEFON_EXL3_SK_TARGET");
+        if (!s || s[0] == '\0') return 0;
+        const int v = std::atoi(s);
+        return (v > 0) ? std::clamp(v, 192, 4096) : 0;
+    }();
+    return val;
+#else
+    return 0;
+#endif
+}
+
 static inline int get_hip_splitk_target_ctas(int default_target, int per_cu_mult) {
 #if defined(__HIP_PLATFORM_AMD__)
+    // W32-1: NEFON_EXL3_SK_TARGET (> 0, clamped [192, 4096]) lifts the legacy 576-CTA decode
+    // split-K cap (6 of 16 waves/SIMD on RX 7900 XTX). Default 0 preserves exact legacy behavior.
+    if (const int ov = exl3_sk_target_override(); ov > 0) {
+        return ov;
+    }
     static int cached_cus = []() {
         int dev = 0;
         cudaDeviceProp prop{};
@@ -2677,8 +2716,29 @@ void launch_exl3_multi_linear_6bit(
         if (spec.gdn_conv_w != nullptr) {
             throw std::runtime_error("launch_exl3_multi_linear_6bit: mixed bitwidths incompatible with fused GDN conv1d");
         }
+        // W32-2: partition mixed-bit bundles into maximal uniform-(bits, K) fused runs
+        // (e.g. {wq:5b, wk:8b, wv:8b} -> singleton {wq:5b} + fused {wk:8b, wv:8b}).
+        bool used[4] = {false, false, false, false};
         for (int i = 0; i < spec.count; ++i) {
-            launch_exl3_linear(x, scratch, *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream, nt_override);
+            if (used[i]) continue;
+            const int g_bits = spec.w[i]->bits;
+            const int g_k    = spec.w[i]->in_features;
+            Exl3MultiProj6 sub{};
+            for (int j = i; j < spec.count; ++j) {
+                if (!used[j] && spec.w[j]->bits == g_bits && spec.w[j]->in_features == g_k) {
+                    used[j] = true;
+                    const int c = sub.count++;
+                    sub.w[c]            = spec.w[j];
+                    sub.y_f32[c]        = spec.y_f32[j];
+                    sub.y_f16[c]        = spec.y_f16[j];
+                    sub.y_row_stride[c] = spec.y_row_stride[j];
+                }
+            }
+            if (sub.count >= 2) {
+                launch_exl3_multi_linear_6bit(x, scratch, sub, M, stream, nt_override);
+            } else {
+                launch_exl3_linear(x, scratch, *sub.w[0], sub.y_f32[0], sub.y_f16[0], M, stream, nt_override);
+            }
         }
         return;
     }
@@ -2712,8 +2772,16 @@ void launch_exl3_multi_linear_6bit(
 
     const int total_kt = args.K >> 4;
     const int target_multi_ctas = get_hip_splitk_target_ctas(576, 8);
+    // W32-1: clamp k_grid safely against remaining 32 MiB ScratchBumpAllocator budget after x_rot_all.
+    const size_t x_rot_bytes_6 = (static_cast<size_t>(spec.count) * M * args.K * sizeof(half) + 255ULL) & ~255ULL;
+    const size_t part_budget_6 = (x_rot_bytes_6 < (32ULL << 20))
+        ? std::min<size_t>(16ULL << 20, (32ULL << 20) - x_rot_bytes_6)
+        : 0ULL;
+    const size_t part_one_bytes_6 = std::max<size_t>(1, static_cast<size_t>(M) * args.total_N * sizeof(float));
+    const int max_kg_mem_6 = std::max(1, static_cast<int>(part_budget_6 / part_one_bytes_6));
     int k_grid = 1;
-    while (cum_cta * k_grid < target_multi_ctas && k_grid < 8 && (total_kt / (k_grid * 2)) >= 16) {
+    while (cum_cta * k_grid < target_multi_ctas && k_grid < 8 && (k_grid * 2) <= max_kg_mem_6 &&
+           (total_kt / (k_grid * 2)) >= 16) {
         k_grid *= 2;
     }
 
@@ -3379,21 +3447,43 @@ void launch_exl3_multi_linear_f32(
         }
     }
     if (!uniform) {
-        Exl3MultiKernelArgs single_args{};
-        single_args.count = 1;
+        // W32-2: partition mixed-bit bundles into maximal uniform-(bits, K) fused runs
+        // (e.g. DSA {wq:5b, wk:8b, wv:8b} -> singleton {wq:5b} + fused {wk:8b, wv:8b},
+        //  or {5b, 8b, 8b, 8b} -> singleton {5b} + 3-way fused {8b, 8b, 8b}).
+        bool used[4] = {false, false, false, false};
         for (int i = 0; i < spec.count; ++i) {
-            single_args.K = spec.w[i]->in_features;
-            single_args.suh[0] = spec.w[i]->suh;
-            const size_t x_off = align256(static_cast<size_t>(M) * static_cast<size_t>(single_args.K) * sizeof(half));
-            half* x_rot = static_cast<half*>(scratch);
-            void* rest = static_cast<void*>(static_cast<uint8_t*>(scratch) + x_off);
-            const int in_warps = M * (single_args.K >> 7);
-            if (in_warps <= 64) {
-                wht128_in_multi_f32_kernel<<<dim3(in_warps, 1), 32, 0, stream>>>(x_f32, single_args, x_rot, M, d_early_stop);
-            } else {
-                wht128_in_multi_f32_kernel<<<dim3((in_warps + 7) / 8, 1), 256, 0, stream>>>(x_f32, single_args, x_rot, M, d_early_stop);
+            if (used[i]) continue;
+            const int g_bits = spec.w[i]->bits;
+            const int g_k    = spec.w[i]->in_features;
+            Exl3MultiProj6 sub{};
+            for (int j = i; j < spec.count; ++j) {
+                if (!used[j] && spec.w[j]->bits == g_bits && spec.w[j]->in_features == g_k) {
+                    used[j] = true;
+                    const int c = sub.count++;
+                    sub.w[c]            = spec.w[j];
+                    sub.y_f32[c]        = spec.y_f32[j];
+                    sub.y_f16[c]        = spec.y_f16[j];
+                    sub.y_row_stride[c] = spec.y_row_stride[j];
+                }
             }
-            launch_exl3_linear_prerotated(x_rot, rest, *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream, nt_override, 0, d_early_stop);
+            if (sub.count >= 2) {
+                launch_exl3_multi_linear_f32(x_f32, scratch, sub, M, stream, nt_override, d_early_stop);
+            } else {
+                Exl3MultiKernelArgs single_args{};
+                single_args.count = 1;
+                single_args.K = g_k;
+                single_args.suh[0] = sub.w[0]->suh;
+                const size_t x_off = align256(static_cast<size_t>(M) * static_cast<size_t>(g_k) * sizeof(half));
+                half* x_rot = static_cast<half*>(scratch);
+                void* rest = static_cast<void*>(static_cast<uint8_t*>(scratch) + x_off);
+                const int in_warps = M * (g_k >> 7);
+                if (in_warps <= 64) {
+                    wht128_in_multi_f32_kernel<<<dim3(in_warps, 1), 32, 0, stream>>>(x_f32, single_args, x_rot, M, d_early_stop);
+                } else {
+                    wht128_in_multi_f32_kernel<<<dim3((in_warps + 7) / 8, 1), 256, 0, stream>>>(x_f32, single_args, x_rot, M, d_early_stop);
+                }
+                launch_exl3_linear_prerotated(x_rot, rest, *sub.w[0], sub.y_f32[0], sub.y_f16[0], M, stream, nt_override, sub.y_row_stride[0], d_early_stop);
+            }
         }
         return;
     }
@@ -3491,9 +3581,17 @@ void launch_exl3_multi_linear_f32(
     const bool use_fused_k1 = (cum_blk128 >= 256);
     const int total_kt = args.K >> 4;
     const int target_multi_ctas = get_hip_splitk_target_ctas(576, 8);
+    // W32-1: clamp k_grid safely against remaining 32 MiB ScratchBumpAllocator budget after x_rot_all.
+    const size_t x_rot_bytes_leg = align256(static_cast<size_t>(spec.count) * M * args.K * sizeof(half));
+    const size_t part_budget_leg = (x_rot_bytes_leg < (32ULL << 20))
+        ? std::min<size_t>(16ULL << 20, (32ULL << 20) - x_rot_bytes_leg)
+        : 0ULL;
+    const size_t part_one_bytes_leg = std::max<size_t>(1, static_cast<size_t>(M) * args.total_N * sizeof(float));
+    const int max_kg_mem_leg = std::max(1, static_cast<int>(part_budget_leg / part_one_bytes_leg));
     int k_grid = 1;
     if (!use_fused_k1) {
-        while (cum_cta * k_grid < target_multi_ctas && k_grid < 8 && (total_kt / (k_grid * 2)) >= 16) {
+        while (cum_cta * k_grid < target_multi_ctas && k_grid < 8 && (k_grid * 2) <= max_kg_mem_leg &&
+               (total_kt / (k_grid * 2)) >= 16) {
             k_grid *= 2;
         }
     }

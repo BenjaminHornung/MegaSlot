@@ -114,6 +114,8 @@ inline constexpr uint32_t kLmHeadTotalWgs = kLmHeadVocabSize / kLmHeadRowsPerWg;
 inline constexpr uint32_t kLmHeadWavesPerWg = 4u;
 inline constexpr uint32_t kLmHeadRowsPerWave = kLmHeadRowsPerWg / kLmHeadWavesPerWg; // 32
 inline constexpr uint32_t kLmHeadMaxBatchM = 17u;
+inline constexpr uint32_t kLmHeadArgmaxMaxM = 4u;
+inline constexpr uint32_t kDolaApcMaxCandidates = 64u;
 
 inline constexpr uint32_t kTier6Bpw = 6u;
 inline constexpr uint32_t kTier5Bpw = 5u;
@@ -478,6 +480,96 @@ hipError_t launch_lm_head_tiered_654_top6_only(
     hipStream_t stream,
     const int32_t* d_early_stop = nullptr);
 #endif
+// Fused Tiered 6/5/4 lm_head + FP32->FP16 + mask_reserved_992_995 + banned_tok/2 + 2-stage Argmax
+// (W31-2: replaces launch_f32_to_f16 + lm_head_654 + mask_reserved_logits_992_995 + 2-stage argmax).
+//   - Accepts FP32 x_f32 [M, h_stride_elems] directly (params.h_in_f16 is ignored).
+//   - Supports M in [1, kLmHeadArgmaxMaxM] (1..4).
+//   - When d_logits_out == nullptr (pure greedy fast-path): NEVER writes logits to HBM
+//     (saves 1.15-4.6 MiB VRAM R/W per step); params.logits is ignored.
+//   - When d_logits_out != nullptr: also writes logits (reserved [992..995] set to -INFINITY
+//     when mask_reserved_992_995 is true, matching mask_reserved_logits_992_995) at stride
+//     logits_stride_elems.
+//   - Optional d_stage_vals / d_stage_idx ([M * 1152]): pass both non-null to use caller
+//     scratch, or both nullptr to use bounded static __device__ BSS (36 KiB, zero hipMalloc,
+//     graph-safe). Passing only one non-null returns InvalidValue.
+//   - Strictly 2 launches on stream:
+//       1) 1,152 WGs x 128 thr (1 entry / WG / token -> 8 B per (m, wg))
+//       2) M WGs x 128 thr (parallel Wave32/LDS reduction -> d_argmax_out[0..M-1])
+//   - Tie-breaking & all-masked fallback match launch_argmax_batch bit-for-bit:
+//     strictly larger value wins, ties go to lower original vocab ID; if every token is
+//     masked (or <= -FLT_MAX sentinel), falls back to first_unbanned_token(147456, banned_tok, banned_tok2).
+#if defined(cudaError_t) || defined(__CUDACC__)
+cudaError_t launch_lm_head_tiered_654_1dispatch_argmax(
+    const LmHeadTiered654Params& params,
+    const float* x_f32,
+    int M,
+    int h_stride_elems,
+    int32_t* d_argmax_out,
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    float* d_logits_out = nullptr,
+    int logits_stride_elems = static_cast<int>(kLmHeadVocabSize),
+    float* d_stage_vals = nullptr,
+    int32_t* d_stage_idx = nullptr);
+#else
+hipError_t launch_lm_head_tiered_654_1dispatch_argmax(
+    const LmHeadTiered654Params& params,
+    const float* x_f32,
+    int M,
+    int h_stride_elems,
+    int32_t* d_argmax_out,
+    hipStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    float* d_logits_out = nullptr,
+    int logits_stride_elems = static_cast<int>(kLmHeadVocabSize),
+    float* d_stage_vals = nullptr,
+    int32_t* d_stage_idx = nullptr);
+#endif
+// W32C-2: DoLa-APC Layer-Contrastive Decoding on Tiered 6/5/4 lm_head (<<<M, 256>>>, ~2-4 us).
+//   - Scans d_logits_final[m] for max_logit and collects up to 64 APC candidates
+//     V_head = { v : L_final[v] >= max_logit + logf(beta) } (exact top-64 on overflow).
+//   - Evaluates L_early[v] ONLY on v in V_head using d_h1_normed_f32[m] and the exact
+//     tiered 6/5/4 row decoder via d_fwd_perm[v] (global_tok -> srow).
+//   - Rewrites d_logits_final[m][v] = L_final[v] - alpha * L_early[v] for v in V_head
+//     and -INFINITY for v not in V_head. Optionally emits greedy d_argmax_out[m] directly.
+//   - params.h_in_f16 and params.logits may be null (explicit pointers are used).
+#if defined(cudaError_t) || defined(__CUDACC__)
+cudaError_t launch_dola_apc_m654_kernel(
+    const LmHeadTiered654Params& params,
+    const int32_t* d_fwd_perm,
+    const float* d_h1_normed_f32,
+    float* d_logits_final,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    float alpha,
+    float beta,
+    int32_t* d_argmax_out,
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1);
+#else
+hipError_t launch_dola_apc_m654_kernel(
+    const LmHeadTiered654Params& params,
+    const int32_t* d_fwd_perm,
+    const float* d_h1_normed_f32,
+    float* d_logits_final,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    float alpha,
+    float beta,
+    int32_t* d_argmax_out,
+    hipStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1);
+#endif
 // Core v7 W19-C07 L3-resident 16K Draft-Head (30.7 MiB total in EXL3-5b):
 //   - Computes logits = W_draft[draft_vocab, D] * h_in[M, D] in MALL/L3-cached memory
 //     (normal cached global loads, NOT DLC=1 bypass!) across EXL3-5b/6b/4b, FP8-E4M3/E5M2,
@@ -505,6 +597,35 @@ int launch_draft_head_16k_argmax_prob(
     int32_t banned_tok = -1,
     int32_t banned_tok2 = -1,
     const int32_t* d_early_stop = nullptr);
+
+// W35-2: Fused DICE Gumbel-Max inside the L3-resident 16K Draft-Head (0 B extra logits HBM,
+//   0 extra kernel launches, 100% HIP-Graph-capturable!).
+//   - Picks argmax_v(logit * inv_t + sampler_hash_gumbel(row_seed, m_hash, global_v)) with
+//     lower-global_v tie-break using the EXACT bit-for-bit hash of nemochonk_kernels.cu.
+//   - d_prob_out (optional) receives the UNPERTURBED softmax probability of the chosen draft token.
+//   - When d_dice_row_seeds == nullptr, delegates directly to launch_draft_head_16k_argmax_prob.
+//   - Per-row d_dice_inv_temps[m] <= 0.0f runs greedy for that row (exact mix of greedy/sampled!).
+//   - d_dice_pos_offsets (optional [M]) overrides m_hash per row; else m_hash = m + dice_pos_offset.
+int launch_draft_head_16k_dice_argmax_prob(
+    const void* d_weights,
+    int format_code,
+    const float* d_row_scale,
+    const uint32_t* d_local_to_global,
+    const float* d_h_in,
+    int M, int D, int draft_vocab,
+    int32_t* d_argmax_global_out,
+    float* d_prob_out,
+    const uint64_t* d_dice_row_seeds,
+    float dice_inv_temp,
+    int dice_pos_offset,
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    const int32_t* d_early_stop = nullptr,
+    const float* d_dice_inv_temps = nullptr,
+    const int32_t* d_dice_pos_offsets = nullptr,
+    int dice_row_seed_stride = 1);
 #else
 int launch_draft_head_16k_argmax_prob(
     const void* d_weights,
@@ -520,6 +641,27 @@ int launch_draft_head_16k_argmax_prob(
     int32_t banned_tok = -1,
     int32_t banned_tok2 = -1,
     const int32_t* d_early_stop = nullptr);
+
+int launch_draft_head_16k_dice_argmax_prob(
+    const void* d_weights,
+    int format_code,
+    const float* d_row_scale,
+    const uint32_t* d_local_to_global,
+    const float* d_h_in,
+    int M, int D, int draft_vocab,
+    int32_t* d_argmax_global_out,
+    float* d_prob_out,
+    const uint64_t* d_dice_row_seeds,
+    float dice_inv_temp,
+    int dice_pos_offset,
+    hipStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    const int32_t* d_early_stop = nullptr,
+    const float* d_dice_inv_temps = nullptr,
+    const int32_t* d_dice_pos_offsets = nullptr,
+    int dice_row_seed_stride = 1);
 #endif
 bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& params,
                                     StreamHandle stream = nullptr);
@@ -577,6 +719,68 @@ inline int launch_lm_head_tiered_654_top6_only(
     (void)d_early_stop;
     return -1;
 }
+
+inline int launch_lm_head_tiered_654_1dispatch_argmax(
+    const LmHeadTiered654Params& params,
+    const float* x_f32,
+    int M,
+    int h_stride_elems,
+    int32_t* d_argmax_out,
+    StreamHandle stream = nullptr,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    float* d_logits_out = nullptr,
+    int logits_stride_elems = static_cast<int>(kLmHeadVocabSize),
+    float* d_stage_vals = nullptr,
+    int32_t* d_stage_idx = nullptr) noexcept {
+    (void)params;
+    (void)x_f32;
+    (void)M;
+    (void)h_stride_elems;
+    (void)d_argmax_out;
+    (void)stream;
+    (void)mask_reserved_992_995;
+    (void)banned_tok;
+    (void)banned_tok2;
+    (void)d_logits_out;
+    (void)logits_stride_elems;
+    (void)d_stage_vals;
+    (void)d_stage_idx;
+    return -1;
+}
+
+inline int launch_dola_apc_m654_kernel(
+    const LmHeadTiered654Params& params,
+    const int32_t* d_fwd_perm,
+    const float* d_h1_normed_f32,
+    float* d_logits_final,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    float alpha,
+    float beta = 0.1f,
+    int32_t* d_argmax_out = nullptr,
+    StreamHandle stream = nullptr,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1) noexcept {
+    (void)params;
+    (void)d_fwd_perm;
+    (void)d_h1_normed_f32;
+    (void)d_logits_final;
+    (void)M;
+    (void)h_stride_elems;
+    (void)logits_stride_elems;
+    (void)alpha;
+    (void)beta;
+    (void)d_argmax_out;
+    (void)stream;
+    (void)mask_reserved_992_995;
+    (void)banned_tok;
+    (void)banned_tok2;
+    return -1;
+}
 #endif
 
 inline int launch_draft_head_16k_argmax_prob(
@@ -608,6 +812,36 @@ inline int launch_draft_head_16k_argmax_prob(
     (void)banned_tok;
     (void)banned_tok2;
     (void)d_early_stop;
+    return -1;
+}
+
+inline int launch_draft_head_16k_dice_argmax_prob(
+    const void* d_weights,
+    int format_code,
+    const float* d_row_scale,
+    const uint32_t* d_local_to_global,
+    const float* d_h_in,
+    int M, int D, int draft_vocab,
+    int32_t* d_argmax_global_out,
+    float* d_prob_out,
+    const uint64_t* d_dice_row_seeds,
+    float dice_inv_temp,
+    int dice_pos_offset,
+    StreamHandle stream = nullptr,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    const int32_t* d_early_stop = nullptr,
+    const float* d_dice_inv_temps = nullptr,
+    const int32_t* d_dice_pos_offsets = nullptr,
+    int dice_row_seed_stride = 1) noexcept {
+    (void)d_weights; (void)format_code; (void)d_row_scale; (void)d_local_to_global;
+    (void)d_h_in; (void)M; (void)D; (void)draft_vocab;
+    (void)d_argmax_global_out; (void)d_prob_out;
+    (void)d_dice_row_seeds; (void)dice_inv_temp; (void)dice_pos_offset;
+    (void)stream; (void)mask_reserved_992_995; (void)banned_tok; (void)banned_tok2;
+    (void)d_early_stop; (void)d_dice_inv_temps; (void)d_dice_pos_offsets;
+    (void)dice_row_seed_stride;
     return -1;
 }
 

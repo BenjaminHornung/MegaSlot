@@ -7721,7 +7721,21 @@ void nemochonk_exl3_moe_w2_splitk_grouped_kernel(
 
     const int u_raw = blockIdx.z;
     const int num_u = *plan.num_uniq;
-    if (num_u <= 0 || u_raw >= num_u) return;
+    if (num_u <= 0) {
+        if constexpr (FUSED_REDUCE) {
+            // Preserve !add_to_y zero-output contract when every slot is sentinel -1 (e.g. CG-ASS all-dead step).
+            if (!add_to_y && u_raw == 0 && blockIdx.y == 0 && (blockIdx.x & 1) == 0) {
+                const int col = ((blockIdx.x >> 1) << 7) + threadIdx.x;
+                if (col < L) {
+                    for (int m = 0; m < M_out; ++m) {
+                        y_out_f32[static_cast<size_t>(m) * static_cast<size_t>(L) + col] = 0.0f;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (u_raw >= num_u) return;
     const int u = plan.uniq_idx ? plan.uniq_idx[u_raw] : u_raw;
 
     const int warp = threadIdx.x >> 5;
@@ -8146,7 +8160,21 @@ void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
 
     const int u_raw = blockIdx.z;
     const int num_u = *plan.num_uniq;
-    if (num_u <= 0 || u_raw >= num_u) return;
+    if (num_u <= 0) {
+        if constexpr (FUSED_REDUCE) {
+            // Preserve !add_to_y zero-output contract when every slot is sentinel -1 (e.g. CG-ASS all-dead step).
+            if (!add_to_y && u_raw == 0 && blockIdx.y == 0) {
+                const int col = (blockIdx.x << 7) + threadIdx.x;
+                if (col < L) {
+                    for (int m = 0; m < M_out; ++m) {
+                        y_out_f32[static_cast<size_t>(m) * static_cast<size_t>(L) + col] = 0.0f;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (u_raw >= num_u) return;
     const int u = plan.uniq_idx ? plan.uniq_idx[u_raw] : u_raw;
 
     const int warp = threadIdx.x >> 5;

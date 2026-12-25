@@ -48,6 +48,7 @@
 
 #include <cfloat>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 
 #if defined(__HIP_PLATFORM_AMD__) && \
@@ -2704,6 +2705,58 @@ void opus_k2_twostage_q8_scan_kernel(
     if (k2_ballot_nonzero(staged)) flush_stage();
 }
 
+// W33 fix: cached runtime switch for the W32-6B in-kernel bitonic sort.
+// Default OFF (false) keeps the Wave-31B unsorted coalesced output order.
+bool opus_k2_sort_topk_env_cached() noexcept {
+    static const bool enabled =
+        opus_k2_parse_bool_str(std::getenv("NEFON_DSA_SORT_TOPK"), false);
+    return enabled;
+}
+
+// W32-6B: ascending in-place bitonic sort of out_idx[0..n_sel) using the
+// already-dead s_hist[2048] (8,192 B LDS) after Top-K emission. 256 threads,
+// 11 outer bitonic stages, padding [n_sel..2048) with INT32_MAX. Callers guard
+// topk <= 2048; all threads in the CTA must call.
+__device__ __forceinline__ void k2_bitonic_sort_idx_asc_2048(
+    int32_t* __restrict__ out_idx, int n_sel, uint32_t* __restrict__ s_buf, int tid)
+{
+    constexpr int kN = 2048;
+    int32_t* s = reinterpret_cast<int32_t*>(s_buf);
+
+    #pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const int i = tid + q * 256;
+        s[i] = (i < n_sel) ? out_idx[i] : 0x7FFFFFFF;
+    }
+    __syncthreads();
+
+    for (int k = 2; k <= kN; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int p = tid + q * 256;
+                const int t = p & (j - 1);
+                const int i = (p ^ t) * 2 + t;
+                const int ix = i + j;
+                const int32_t a = s[i];
+                const int32_t b = s[ix];
+                const bool asc = ((i & k) == 0);
+                if (asc ? (a > b) : (a < b)) {
+                    s[i] = b;
+                    s[ix] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const int i = tid + q * 256;
+        if (i < n_sel) out_idx[i] = s[i];
+    }
+}
+
 // ============================================================================
 // Kernel 4: opus_k2_select_topk_from_cands_kernel
 //   Grid:  (M, 1, 1), Block: (256, 1, 1) -> 1 CTA per query.
@@ -2722,7 +2775,8 @@ void opus_k2_select_topk_from_cands_kernel(
     int32_t*          __restrict__ d_topk_idx,
     int32_t*          __restrict__ d_topk_counts,
     const uint32_t*   __restrict__ d_vis_limit,
-    bool              mark_overflow_rows)
+    bool              mark_overflow_rows,
+    bool              sort_topk)
 {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -2748,6 +2802,7 @@ void opus_k2_select_topk_from_cands_kernel(
     const uint32_t n = (raw_cnt < cand_cap) ? raw_cnt : cand_cap;
     int32_t* out_idx = d_topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk);
     const OpusK2Cand* cands = d_cands + static_cast<size_t>(m) * static_cast<size_t>(cand_cap);
+    __shared__ uint32_t s_hist[2048];   // radix histogram, then dead scratch for bitonic sort
 
     if (n == 0u) {
         if (tid == 0) d_topk_counts[m] = 0;
@@ -2757,12 +2812,16 @@ void opus_k2_select_topk_from_cands_kernel(
         for (uint32_t i = static_cast<uint32_t>(tid); i < n; i += 256u) {
             out_idx[i] = static_cast<int32_t>(cands[i].key);
         }
-        if (tid == 0) d_topk_counts[m] = static_cast<int32_t>(n);
+        const int n_sel = static_cast<int>(n);
+        if (sort_topk && topk <= 2048 && n_sel > 1) {
+            __syncthreads();
+            k2_bitonic_sort_idx_asc_2048(out_idx, n_sel, s_hist, tid);
+        }
+        if (tid == 0) d_topk_counts[m] = n_sel;
         return;
     }
 
     constexpr uint32_t kEqCap = 1024u;
-    __shared__ uint32_t s_hist[2048];
     __shared__ uint32_t s_eq_score[kEqCap];
     __shared__ uint32_t s_eq_key[kEqCap];
     __shared__ uint32_t s_warp_tot[8];
@@ -2852,6 +2911,10 @@ void opus_k2_select_topk_from_cands_kernel(
     __syncthreads();
 
     if (rem11 <= 0) {
+        const int n_sel = topk;
+        if (sort_topk && topk <= 2048 && n_sel > 1) {
+            k2_bitonic_sort_idx_asc_2048(out_idx, n_sel, s_hist, tid);
+        }
         if (tid == 0) d_topk_counts[m] = topk;
         return;
     }
@@ -3046,8 +3109,13 @@ void opus_k2_select_topk_from_cands_kernel(
         }
     }
 
+    const int32_t n_sel = min(s_out_cnt, topk);
+    if (sort_topk && topk <= 2048 && n_sel > 1) {
+        __syncthreads();
+        k2_bitonic_sort_idx_asc_2048(out_idx, n_sel, s_hist, tid);
+    }
     if (tid == 0) {
-        d_topk_counts[m] = min(s_out_cnt, topk);
+        d_topk_counts[m] = n_sel;
     }
 }
 
@@ -3077,7 +3145,8 @@ void opus_k2_overflow_row_fallback_kernel(
     uint32_t          n_keys,
     int               topk,
     int32_t*          __restrict__ d_topk_idx,
-    int32_t*          __restrict__ d_topk_counts)
+    int32_t*          __restrict__ d_topk_counts,
+    bool              sort_topk)
 {
     if (d_overflow == nullptr || *d_overflow == 0u) return;
     const int m = static_cast<int>(blockIdx.x);
@@ -3204,6 +3273,10 @@ void opus_k2_overflow_row_fallback_kernel(
     __syncthreads();
 
     if (rem11 <= 0) {
+        const int n_sel = topk;
+        if (sort_topk && topk <= 2048 && n_sel > 1) {
+            k2_bitonic_sort_idx_asc_2048(out_idx, n_sel, s_hist, tid);
+        }
         if (tid == 0) d_topk_counts[m] = topk;
         return;
     }
@@ -3354,7 +3427,12 @@ void opus_k2_overflow_row_fallback_kernel(
         }
     }
 
-    if (tid == 0) d_topk_counts[m] = min(s_out_cnt, topk);
+    const int32_t n_sel = min(s_out_cnt, topk);
+    if (sort_topk && topk <= 2048 && n_sel > 1) {
+        __syncthreads();
+        k2_bitonic_sort_idx_asc_2048(out_idx, n_sel, s_hist, tid);
+    }
+    if (tid == 0) d_topk_counts[m] = n_sel;
 }
 
 // ============================================================================
@@ -4063,15 +4141,25 @@ int launch_qfold_candidate_path(
     // otherwise keep the legacy single-stage Q12 scan instead of mass rescues.
     if (budget < topk_u + (topk_u >> 3)) return -1;
 
-    const int eff_sample_k = (params.strided_sample_k > kMaxWarmSample)
-        ? kMaxWarmSample : params.strided_sample_k;
+    // W31-4: QFOLD-only sample_k selection & alias fit. Auto keeps 4096 up to
+    // 196,608 keys (halves Stage-0 sample WMMA + hist work at 138K vs legacy
+    // 8192); NEFON_DSA_QFOLD_SAMPLE_K>0 overrides in [1024, 8192]. Legacy
+    // non-QFOLD callers keep opus_k2_pick_sample_k() unchanged.
+    int eff_sample_k = opus_k2_pick_qfold_sample_k(n_keys);
+    if (static_cast<size_t>(M) * static_cast<size_t>(eff_sample_k) * sizeof(float) >
+        lay.cands_bytes) {
+        const size_t max_fit_elems =
+            lay.cands_bytes / (static_cast<size_t>(M) * sizeof(float));
+        const size_t max_fit = (max_fit_elems > 0x7FFFFFFFULL)
+            ? 0x7FFFFFFFULL : max_fit_elems;
+        const int fit_k = static_cast<int>(max_fit) & ~15;
+        if (fit_k < kQFoldSampleKMin) return -1;
+        eff_sample_k = (fit_k < eff_sample_k) ? fit_k : eff_sample_k;
+    }
     if (eff_sample_k <= 0) return -1;
 
     // Strided sample scores alias the caller-provided candidate rows (same
     // trick as the legacy warm-tau sample kernel; 0 extra VRAM).
-    const size_t need_sample_bytes =
-        static_cast<size_t>(M) * static_cast<size_t>(eff_sample_k) * sizeof(float);
-    if (need_sample_bytes > lay.cands_bytes) return -1;
     float* d_sample_scores = reinterpret_cast<float*>(d_cands);
 
     const QFoldAux* aux = qfold_get_aux(M, stream);
@@ -4168,16 +4256,25 @@ int launch_qfold_candidate_path(
         }
     }
 
-    // ---- 3. Stage-1 folded-linear screen (header kernel, 4x less WMMA) -----
+    // ---- 3. Stage-1 folded-linear screen (W31-4 MQ key-tile amortization) --
     {
+        // NEFON_DSA_QFOLD_MQ: 16 = classic 1-qblock kernel (kill-switch),
+        // 32 = 2 adjacent 16-query blocks per key-tile load (default),
+        // 64 = 4 adjacent blocks. Each group loads each key tile ONCE.
+        const int mq_req = opus_k2_qfold_mq_env();
+        const int mq_blocks = (mq_req >= 64) ? 4 : ((mq_req >= 32) ? 2 : 1);
+        const uint32_t n_groups =
+            (n_qblocks + static_cast<uint32_t>(mq_blocks) - 1u) /
+            static_cast<uint32_t>(mq_blocks);
         const uint32_t n_tiles = (n_keys + static_cast<uint32_t>(kKeyTileRows) - 1u) /
                                  static_cast<uint32_t>(kKeyTileRows);
         constexpr uint32_t kTargetWgs = 768u;
-        const uint32_t max_wgs_per_qb = (n_tiles + static_cast<uint32_t>(kWavesPerWg) - 1u) /
-                                        static_cast<uint32_t>(kWavesPerWg);
-        uint32_t wgs_per_qb = (kTargetWgs + n_qblocks - 1u) / n_qblocks;
-        if (wgs_per_qb > max_wgs_per_qb) wgs_per_qb = max_wgs_per_qb;
-        if (wgs_per_qb == 0u) wgs_per_qb = 1u;
+        const uint32_t max_wgs_per_group =
+            (n_tiles + static_cast<uint32_t>(kWavesPerWg) - 1u) /
+            static_cast<uint32_t>(kWavesPerWg);
+        uint32_t wgs_per_group = (kTargetWgs + n_groups - 1u) / n_groups;
+        if (wgs_per_group > max_wgs_per_group) wgs_per_group = max_wgs_per_group;
+        if (wgs_per_group == 0u) wgs_per_group = 1u;
 
         qfold::QFoldLaunchParams p{};
         p.qf_qn         = aux->qf_qn;
@@ -4193,12 +4290,13 @@ int launch_qfold_candidate_path(
         p.key_base      = key_base;
         p.n_keys        = n_keys;
         p.cand_cap      = params.cand_cap;   // caller candidate row stride
-        p.wgs_per_qb    = wgs_per_qb;
+        p.wgs_per_qb    = wgs_per_group;     // WGs per qblock (mq=1) or per group
         p.q_bits        = 12;
         p.fold_q_bits   = 12;
         p.causal        = params.causal;
         p.certified     = false;             // Fast-Linear kPositiveOnly mode
         p.fused_rescore = false;             // separate gather-rescore Stage 2
+        p.mq_blocks     = mq_blocks;
         p.cands         = d_cands;
         p.cand_cnt      = d_cand_cnt;
         p.overflow      = d_overflow;
@@ -4786,6 +4884,7 @@ int launch_opus_k2_select_topk_from_cands(
     bool              mark_overflow_rows)
 {
     if (!d_cands || !d_cand_cnt || !d_topk_idx || !d_topk_counts || M <= 0 || cand_cap == 0u) return -1;
+    const bool sort_topk = opus_k2_sort_topk_env_cached();
     hipLaunchKernelGGL(
         opus_k2_select_topk_from_cands_kernel,
         dim3(static_cast<unsigned int>(M)),
@@ -4793,7 +4892,7 @@ int launch_opus_k2_select_topk_from_cands(
         0,
         stream,
         d_cands, d_cand_cnt, d_overflow, cand_cap, topk, past_len, M,
-        d_topk_idx, d_topk_counts, d_vis_limit, mark_overflow_rows);
+        d_topk_idx, d_topk_counts, d_vis_limit, mark_overflow_rows, sort_topk);
     return static_cast<int>(hipGetLastError());
 }
 

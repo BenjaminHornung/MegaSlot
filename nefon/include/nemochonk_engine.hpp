@@ -54,6 +54,7 @@ namespace longctx_8m_hub { class LongCtx8MHub; }
 namespace cls_v2 { class ClsV2HippocampusRegister; }
 namespace mflashkv {
 class MFlashClockPageCache;
+class MFlashSylvesterL4Predictor;
 class MFlashLookaheadPredictor;
 class MFlashPageIndex;
 class AsyncPrefetchQueue;
@@ -61,6 +62,7 @@ class NvmeFileTier;
 struct PrefetchBatchHandle;
 struct MFlashKvPage4K;
 }
+namespace dfly21_rt { class DFly21LiteDrafter; }
 
 struct NemoChonkCancelled : public std::exception {
     const char* what() const noexcept override { return "cancelled"; }
@@ -307,6 +309,7 @@ public:
         uint64_t verify_calls = 0;
         uint64_t verify_acc = 0;
         double   verify_ms = 0.0;
+        double   verify_gpu_ms = 0.0;
         uint64_t mtp_kv_eager_calls = 0;
         double   mtp_kv_eager_ms = 0.0;
     };
@@ -724,6 +727,11 @@ private:
         int g_idx = -1;
         int regime = -1;
         bool use_sl = false;
+        bool dice_16k = false;
+        int dice_pos_off = -1;
+        bool mask_reserved = false;
+        int32_t banned_tok = -1;
+        int32_t banned_tok2 = -1;
         uint64_t last_use = 0;
     };
     static constexpr int MTP_DRAFT_GRAPH_CACHE_SLOTS = 8;
@@ -734,6 +742,11 @@ private:
         int len = 0;
         int regime = -1;
         bool use_sl = false;
+        bool dice_16k = false;
+        int dice_base_d = -1;
+        bool mask_reserved = false;
+        int32_t banned_tok = -1;
+        int32_t banned_tok2 = -1;
         uint64_t last_use = 0;
     };
     static constexpr int MTP_CHAIN_GRAPH_CACHE_SLOTS = 16;
@@ -753,6 +766,10 @@ private:
         bool spec_always_d0 = false;
         float gate_a = 0.0f;
         float gate_b0 = 0.0f;
+        bool dice_16k = false;
+        bool mask_reserved = false;
+        int32_t banned_tok = -1;
+        int32_t banned_tok2 = -1;
         uint64_t last_use = 0;
     };
     static constexpr int TURBO_V3_GRAPH_CACHE_SLOTS = 16;
@@ -806,10 +823,21 @@ private:
         int lora_variant = 0;
         bool lora_active = false;
         bool mask_reserved = true;
+        bool fused_argmax = false;
+        int32_t banned_tok = -2;
+        int32_t banned_tok2 = -2;
         uint64_t last_use = 0;
     };
     static constexpr int BATCH_GRAPH_CACHE_SLOTS = 8;
     static constexpr int BATCH_MTP_GRAPH_CACHE_SLOTS = 16;
+
+    // Post-arena sidecar control block for graph-captured DICE inside Batch-MTP draft
+    // (kept separate from BatchMtpDraftCtrl in nemochonk_kernels.cuh).
+    struct alignas(64) BatchMtpDiceCtrl {
+        uint64_t dice_seeds[MAX_BATCH_SLOTS];
+        float    dice_inv_temps[MAX_BATCH_SLOTS];
+        int32_t  dice_pos_offsets[4][MAX_BATCH_SLOTS];
+    };
 
     // Everything a captured batched draft chain bakes in; positions, tokens and want_k live in BatchMtpDraftCtrl.
     struct BatchMtpDraftGraphKey {
@@ -822,6 +850,7 @@ private:
         int32_t banned_tok2 = -1;
         bool mask_reserved = false;
         bool spec_always_d0 = false;
+        bool dice_16k = false;
         float spec_min = 0.0f;
         float spec_chain1 = 0.0f;
         float spec_chain2 = 0.0f;
@@ -936,6 +965,10 @@ private:
     void sync_gdp_ring_slot_to_device();
     void commit_gdp_wy_shadow_verify(int old_slot, int M, int accept_count);
     void dispatch_lm_head_m654(const float* x_f32, float* d_logits_out, int M) const;
+    bool can_use_m654_fused_argmax(int M) const noexcept;
+    void dispatch_lm_head_m654_argmax(
+        const float* x_f32, int M, int32_t* d_argmax_out,
+        int32_t banned_tok, int32_t banned_tok2) const;
     // M=1 draft head on the Tier-6 rows only; writes d_mtp_draft_logits_ (all other rows stay -inf).
     void dispatch_lm_head_m654_draft_top6(const float* x_f32, const int32_t* d_early_stop = nullptr) const;
     void release_m654_slabs() noexcept;
@@ -1267,6 +1300,39 @@ private:
     void destroy_batch_graphs();
     void destroy_prefill_chunk_graphs();
     bool prefill_chunk_graph_segment_ok(int start_b, int end_b, int batch_m, int past_len) const noexcept;
+    void init_seg8m_graphs_if_enabled();
+    void destroy_seg8m_graphs() noexcept;
+    void init_gdp_4out_bf16_flag() noexcept;
+    void init_dfly21_if_enabled();
+    void release_dfly21() noexcept;
+    void init_dola_apc_if_enabled();
+    void release_dola_apc() noexcept;
+    bool dispatch_dola_apc_if_active(
+        const float* h1_src, float* d_logits_io, int M, int32_t* d_argmax_out) const;
+    void apply_r3s_steering_if_enabled();
+    void init_w33_flags_and_buffers();
+    void release_w33_buffers() noexcept;
+    void destroy_dfly21_graphs() noexcept;
+    void wr_init(const float* emb, int M, size_t row_off = 0) const;
+    void wr_read(const float* rl, const float* nw, float* out, int M, size_t row_off = 0) const;
+    void wr_dual_read(const float* rl1, const float* nw1, float* out1,
+                      const float* rl2, const float* nw2, float* out2,
+                      int M, size_t row_off = 0) const;
+    void wr_write(const float* upd1, const float* upd2,
+                  const float* wl, const float* retl,
+                  int M, size_t row_off = 0) const;
+    void wr_write_dual_read(const float* upd1, const float* upd2,
+                            const float* wl, const float* retl,
+                            const float* rl1, const float* nw1, float* out1,
+                            const float* rl2, const float* nw2, float* out2,
+                            int M, size_t row_off = 0, int read_lim = -1) const;
+    void log_and_reset_dfly21_stats() noexcept;
+    void capture_dfly21_block_hidden(int b, int M, bool is_verify, bool last_row_only) noexcept;
+    void capture_dfly21_final_hidden(int M, bool is_verify, bool last_row_only) noexcept;
+    void capture_dfly21_dsa_topk(int qo, int M, bool is_verify) noexcept;
+    void commit_dfly21_verify_row(int row) noexcept;
+    int draft_dfly21(int64_t last_token, int max_k, std::vector<int64_t>& out_draft_ids);
+    void run_seg8m_graphed(int seg_idx, int M, int past_len, bool save_spec_hist);
     uint32_t compute_superbatch_lora_mask(int M_wide, int S) const noexcept;
     void run_prefill_gdp_segment_graphed(
         int start_b, int end_b, int batch_m, int S, int past_len, bool is_superbatch);
@@ -1330,7 +1396,8 @@ private:
         const std::function<bool()>& cancel_check,
         bool skip_host_sync_if_no_copy = false,
         int64_t peek_next_tok = -1,
-        const NemoChonkSampleParams* in_graph_sp = nullptr);
+        const NemoChonkSampleParams* in_graph_sp = nullptr,
+        bool caller_needs_logits = true);
 
     void save_prefix_boundaries(
         int old_pos, int new_pos, int ring_base_slot = -1, CkptKind kind = CkptKind::Prompt);
@@ -1546,6 +1613,7 @@ private:
     int runtime_max_spec_k_ = DEFAULT_MAX_SPEC_K;
     int verify_buf_rows_ = MIN_VERIFY_BUF_ROWS;
     bool lm_head_654_active_ = false;
+    bool lm_head_654_fused_argmax_ = false;
     lm_head_654::Tiered654LmHeadRuntime lm_head_654_rt_;
     // Direct M654 device slabs (avoids redundant rt_.d_logits_/d_h_ and duplicate w_output_ upload).
     lm_head_654::Tiered654Header m654_header_{};
@@ -1748,7 +1816,10 @@ private:
     float* h_mtp_emb_buf_ = nullptr;       // [mtp_kv_batch_cap_, dim] pinned host staging for MTP KV prefill/update
 
     // Activation & GEMM scratch buffers
-    float* d_streams_ = nullptr;           // [max_chunk_, residual_dim]
+    bool wide_res_fp24_ = false;
+    float* d_streams_ = nullptr;           // [max_chunk_, residual_dim] (FP32 path)
+    uint16_t* d_streams_hi_ = nullptr;     // [max_chunk_, residual_dim] (FP24 hi plane: bits 31..16)
+    uint8_t*  d_streams_lo_ = nullptr;     // [max_chunk_, residual_dim] (FP24 lo plane: bits 15..8)
     float* d_mixed_ = nullptr;             // [max_chunk_, dim]
     float* d_sc_in_ = nullptr;             // [max_chunk_, dim]
     float* d_ffn_in_ = nullptr;            // [max_chunk_, dim]
@@ -1983,6 +2054,10 @@ private:
     uint64_t turbo_v3_steps_skipped_ = 0;
     bool mtp_profile_enabled_ = false;
     MtpProfileStats mtp_prof_{};
+    cudaEvent_t verify_prof_ev_start_ = nullptr;
+    cudaEvent_t verify_prof_ev_end_ = nullptr;
+    bool verify_prof_ev_active_ = false;
+    bool verify_prof_ev_end_recorded_ = false;
     int mtp_chain_k_ = 0; // 0 = auto (k_steps when spec_min<=0; env NEFON_NEMOCHONK_MTP_CHAIN_K)
     uint64_t mtp_graph_launches_ = 0;
     uint64_t mtp_chain_launches_ = 0;
@@ -2191,12 +2266,20 @@ private:
     void log_and_reset_cls_v2_hippocampus_stats() noexcept;
     void admit_cls_v2_tokens(const int64_t* tokens, int n, int base_pos,
                              const float* top4_probs_opt = nullptr, float p_actual_opt = 0.0f) noexcept;
+    void update_cls_v2_pending_from_topk_lp(const TopKLogprobRowOut& row) noexcept;
+    void update_cls_v2_pending_from_logits(const float* logits, int V, int64_t actual_tok = -1) noexcept;
+    void admit_cls_v2_verify_rows(const int64_t* toks, int n_emit, int base_pos,
+                                  const TopKLogprobRowOut* lp_rows,
+                                  const float* host_logits_base, int V) noexcept;
     void maybe_inject_cls_v2_row0(int32_t* sel_ids, int32_t* sel_cnt, int32_t causal_end, int32_t cap) noexcept;
     bool cls_v2_hippo_enabled_ = false;
     std::unique_ptr<cls_v2::ClsV2HippocampusRegister> cls_v2_hippo_;
     std::vector<uint32_t> cls_v2_pinned_scratch_;
     std::vector<int32_t> cls_v2_hist_i32_;
     std::vector<int32_t> cls_v2_peak_positions_;
+    float cls_v2_pending_top4_[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+    float cls_v2_pending_p_actual_ = 0.25f;
+    bool cls_v2_pending_valid_ = false;
     int32_t cls_v2_recent_toks_[4] = {0, 0, 0, 0};
     int cls_v2_recent_count_ = 0;
     uint64_t cls_v2_bloom_checks_ = 0;
@@ -2239,6 +2322,115 @@ private:
     uint64_t mflashkv_rescued_pages_ = 0;
     double mflashkv_sum_io_ms_ = 0.0;
     double mflashkv_sum_exposed_ms_ = 0.0;
+    std::string mflashkv_l4_wq_path_;
+    std::unique_ptr<mflashkv::MFlashSylvesterL4Predictor> mflashkv_sylvester_l4_;
+    std::vector<int> mflashkv_dsa_block_idx_;
+    std::vector<std::vector<float>> mflashkv_l4_q_norm_w_;
+    std::vector<std::vector<float>> mflashkv_l4_q_norm_b_;
+    float* h_mflashkv_src_pinned_ = nullptr; // [dim] pinned D2H scratch (only when Sylvester L-4 loaded)
+    uint64_t mflashkv_sylvester_l4_queries_ = 0;
+
+    // ---- W31-3: Opt-in per-segment HIP graphs for non-DSA GDP segments on 8M pageable (default OFF) ----
+    struct Seg8mBlockRange {
+        int start = 0; // inclusive
+        int end = 0;   // exclusive
+    };
+    struct Seg8mGraphEntry {
+        int seg_idx = -1;
+        int M = 0;
+        int active_slot = 0;
+        bool save_spec_hist = false;
+        cudaGraphExec_t exec = nullptr;
+    };
+    bool seg8m_graphs_enabled_ = false;
+    std::vector<Seg8mBlockRange> seg8m_ranges_;
+    std::vector<Seg8mGraphEntry> seg8m_graph_cache_;
+    int seg8m_lora_variant_ = -1;
+    bool seg8m_has_think_ptr_ = false;
+    int seg8m_captured_ = 0;
+    uint64_t seg8m_launches_ = 0;
+    bool sb_second_chunk_ready_ = false;
+
+    // ---- W31B-3C: Opt-in BF16 QKV output from gdp_4out -> gdp_wy_fused_conv_gates_c16_bf16 (default OFF) ----
+    bool gdp_4out_bf16_ = false;
+
+    // ---- W31B-3C: Opt-in DFly2.1-Lite INT8 Parallel Block-8 Drafter (post-arena, default OFF) ----
+    bool dfly21_active_ = false;
+    bool has_dfly21_h_ = false;
+    int dfly21_max_k_ = 4;
+    float dfly21_conf_gamma_ = 0.7325f;
+    int dfly21_b0_ = 0;
+    int dfly21_b1_ = 19;
+    int dfly21_b2_ = 39;
+    std::string dfly21_path_;
+    std::unique_ptr<dfly21_rt::DFly21LiteDrafter> dfly21_drafter_;
+    float* d_dfly21_verify_h0_ = nullptr;   // [verify_buf_rows_, dim]
+    float* d_dfly21_verify_h1_ = nullptr;   // [verify_buf_rows_, dim]
+    float* d_dfly21_verify_h2_ = nullptr;   // [verify_buf_rows_, dim]
+    float* d_dfly21_last_h0_ = nullptr;     // [dim]
+    float* d_dfly21_last_h1_ = nullptr;     // [dim]
+    float* d_dfly21_last_h2_ = nullptr;     // [dim]
+    float* d_dfly21_anchor_emb_ = nullptr;  // [dim]
+    int32_t* d_dfly21_anchor_tok_ = nullptr;// [1]
+    float* d_dfly21_corr_h_ = nullptr;      // [8, dim]
+    float* d_dfly21_conf_ = nullptr;        // [8]
+    int32_t* d_dfly21_draft_toks_ = nullptr;// [8]
+    int32_t* d_dfly21_verify_topk_[2] = {nullptr, nullptr}; // [verify_buf_rows_, dsa_topk]
+    int32_t* d_dfly21_verify_cnt_[2] = {nullptr, nullptr};  // [verify_buf_rows_]
+    int32_t* d_dfly21_last_topk_[2] = {nullptr, nullptr};   // [dsa_topk]
+    int32_t* d_dfly21_last_cnt_[2] = {nullptr, nullptr};    // [1]
+    bool dfly21_verify_topk_valid_[2] = {false, false};
+    bool dfly21_last_topk_valid_[2] = {false, false};
+    float* h_dfly21_conf_pinned_ = nullptr;       // [8]
+    int32_t* h_dfly21_toks_pinned_ = nullptr;     // [8]
+    int32_t* h_dfly21_anchor_tok_pinned_ = nullptr; // [1]
+    uint64_t dfly21_calls_ = 0;
+    uint64_t dfly21_emitted_ = 0;
+    double dfly21_sum_ms_ = 0.0;
+
+    // ---- W32C-5: Opt-in DoLa-APC on tiered M654 head + block-19 h1 (post-arena, default OFF) ----
+    bool dola_active_ = false;
+    float dola_alpha_ = 0.0f;
+    float dola_beta_ = 0.10f;
+    int32_t* d_m654_fwd_perm_ = nullptr; // [vocab_size] global_tok -> srow
+    float* d_dola_h1_norm_ = nullptr;    // [verify_buf_rows_, dim]
+    size_t dola_device_bytes_ = 0;
+
+    // ---- W33-5: Opt-in DICE (TVD=0) + DFly2.1 16K/Graph + shexp_hoist_half + 8M query_topk_batch (ALL default OFF) ----
+    bool dice_quota_enabled_ = false;
+    uint64_t dice_single_seed_ = 0ULL;
+    float dice_single_temp_ = 0.0f;
+    bool dice_single_valid_ = false;
+    uint64_t* d_dice_single_seed_ = nullptr; // [1]
+    uint64_t* h_dice_single_seed_pinned_ = nullptr; // [1]
+    float* d_dice_single_inv_temp_ = nullptr; // [1]
+    float* h_dice_single_inv_temp_pinned_ = nullptr; // [1]
+    uint64_t dice_slot_seed_[MAX_BATCH_SLOTS] = {};
+    float dice_slot_temp_[MAX_BATCH_SLOTS] = {};
+    bool dice_slot_valid_[MAX_BATCH_SLOTS] = {};
+    uint64_t* d_dice_batch_seeds_ = nullptr; // [MAX_BATCH_SLOTS]
+    uint64_t* h_dice_batch_seeds_pinned_ = nullptr; // [MAX_BATCH_SLOTS]
+    BatchMtpDiceCtrl* d_batch_mtp_dice_ctrl_ = nullptr; // post-arena, allocated iff NEFON_DICE_QUOTA_ENABLE=1
+    BatchMtpDiceCtrl* h_batch_mtp_dice_ctrl_ = nullptr;
+
+    bool dfly21_use_draft16k_ = false;
+    bool dfly21_graph_enabled_ = false;
+    int32_t* d_dfly21_past_len_ = nullptr; // [1]
+    int32_t* h_dfly21_past_len_pinned_ = nullptr; // [1]
+    struct Dfly21GraphEntry {
+        int m_draft = 0;
+        int head_mode = 0;
+        int topk_mask = 0;
+        bool mask_res = false;
+        int32_t ban1 = -1;
+        int32_t ban2 = -1;
+        cudaGraphExec_t exec = nullptr;
+    };
+    std::vector<Dfly21GraphEntry> dfly21_graph_cache_;
+    uint64_t dfly21_graph_launches_ = 0;
+
+    bool shexp_hoist_half_ = false;
+    bool longctx_8m_query_topk_batch_ = false;
 };
 
 // Test entry point forwarding directly to the engine's internal two-stage argmax launcher.
