@@ -473,6 +473,37 @@ hipError_t launch_lm_head_tiered_654_top6_only(
     int logits_stride_elems,
     hipStream_t stream);
 #endif
+// Core v7 W19-C07 L3-resident 16K Draft-Head (30.7 MiB total in EXL3-5b):
+//   - Computes logits = W_draft[draft_vocab, D] * h_in[M, D] in MALL/L3-cached memory
+//     (normal cached global loads, NOT DLC=1 bypass!) across EXL3-5b/6b/4b, FP8-E4M3/E5M2,
+//     INT8, BF16, and FP16 (matching hf::nemochonk::draft_head_16k::WeightFormat).
+//   - 2-stage Wave32 reduction writes TV=0 global token ID d_local_to_global[local_argmax]
+//     into d_argmax_global_out[m] (and optional softmax max probability into d_prob_out[m]).
+//   - Uses bounded static device partial buffers (48 KiB BSS, zero hipMalloc, graph-safe).
+//   - Returns 0 on success, -1 on invalid args / unsupported format / launch failure.
+#if defined(cudaError_t) || defined(__CUDACC__)
+int launch_draft_head_16k_argmax_prob(
+    const void* d_weights,
+    int format_code,                   // matches draft_head_16k::WeightFormat (EXL3-5b / FP8-E4M3 / INT8 / BF16)
+    const float* d_row_scale,          // [draft_vocab] FP32 per-row scales (optional for BF16/FP16)
+    const uint32_t* d_local_to_global, // [draft_vocab] exact TV=0 global token IDs
+    const float* d_h_in,               // [M, D] FP32 hidden states
+    int M, int D, int draft_vocab,
+    int32_t* d_argmax_global_out,      // [M] global token ID
+    float* d_prob_out,                 // [M] softmax max probability (optional)
+    cudaStream_t stream);
+#else
+int launch_draft_head_16k_argmax_prob(
+    const void* d_weights,
+    int format_code,                   // matches draft_head_16k::WeightFormat (EXL3-5b / FP8-E4M3 / INT8 / BF16)
+    const float* d_row_scale,          // [draft_vocab] FP32 per-row scales (optional for BF16/FP16)
+    const uint32_t* d_local_to_global, // [draft_vocab] exact TV=0 global token IDs
+    const float* d_h_in,               // [M, D] FP32 hidden states
+    int M, int D, int draft_vocab,
+    int32_t* d_argmax_global_out,      // [M] global token ID
+    float* d_prob_out,                 // [M] softmax max probability (optional)
+    hipStream_t stream);
+#endif
 bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& params,
                                     StreamHandle stream = nullptr);
 bool launch_fused_dlc_gemv_lora_f16_w32(const FusedDlcGemvLoraF16Params& params,
@@ -528,6 +559,30 @@ inline int launch_lm_head_tiered_654_top6_only(
     return -1;
 }
 #endif
+
+inline int launch_draft_head_16k_argmax_prob(
+    const void* d_weights,
+    int format_code,
+    const float* d_row_scale,
+    const uint32_t* d_local_to_global,
+    const float* d_h_in,
+    int M, int D, int draft_vocab,
+    int32_t* d_argmax_global_out,
+    float* d_prob_out,
+    StreamHandle stream = nullptr) noexcept {
+    (void)d_weights;
+    (void)format_code;
+    (void)d_row_scale;
+    (void)d_local_to_global;
+    (void)d_h_in;
+    (void)M;
+    (void)D;
+    (void)draft_vocab;
+    (void)d_argmax_global_out;
+    (void)d_prob_out;
+    (void)stream;
+    return -1;
+}
 
 inline bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& params,
                                            StreamHandle stream = nullptr) noexcept {

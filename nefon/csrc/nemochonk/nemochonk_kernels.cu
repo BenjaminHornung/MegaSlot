@@ -5010,13 +5010,14 @@ void dsa_idx_dense_counts_kernel(
     int32_t* __restrict__ topk_counts,
     int past_len, int M,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    bool uniform_prefix_len = false)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x * blockDim.x + threadIdx.x;
     if (m < M) {
         const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-        topk_counts[m] = eff_past + m + 1;
+        topk_counts[m] = uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1);
     }
 }
 
@@ -5309,7 +5310,8 @@ void dsa_idx_score_h4_d128_mt_kernel(
     float* __restrict__ scores,
     int past_len, int M, int topk, size_t score_stride,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    bool uniform_prefix_len = false)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 128;
@@ -5340,7 +5342,7 @@ void dsa_idx_score_h4_d128_mt_kernel(
     }
     __syncthreads();
 
-    const int max_seq = eff_past + M;
+    const int max_seq = uniform_prefix_len ? (eff_past + 1) : (eff_past + M);
     const size_t row_bytes = dsa_idx_k_row_bytes(D);
     const int step = gridDim.x * 8;
 
@@ -5390,7 +5392,7 @@ void dsa_idx_score_h4_d128_mt_kernel(
 
 #pragma unroll
             for (int m = 0; m < FIXED_M; ++m) {
-                const int seq_len = eff_past + m + 1;
+                const int seq_len = uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1);
                 if (seq_len > topk && j < seq_len) {
                     const float4 q0 = *reinterpret_cast<const float4*>(&s_q[m][0][d0]);
                     const float4 q1 = *reinterpret_cast<const float4*>(&s_q[m][1][d0]);
@@ -5546,7 +5548,8 @@ void dsa_idx_score_d128_kernel(
     const int32_t* __restrict__ d_past_len = nullptr,
     const int32_t* __restrict__ d_early_stop = nullptr,
     int k_start = 0,
-    int k_end_arg = -1)
+    int k_end_arg = -1,
+    bool uniform_prefix_len = false)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 128;
@@ -5555,7 +5558,7 @@ void dsa_idx_score_d128_kernel(
         return;
     }
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = eff_past + m + 1;
+    const int seq_len = uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1);
     const int chunk_hi = (k_end_arg >= 0) ? min(k_end_arg, seq_len) : seq_len;
     if (seq_len <= topk || k_start >= chunk_hi) {
         return;
@@ -5625,7 +5628,8 @@ void dsa_idx_score_h4_d128_mt_i4_kernel(
     float* __restrict__ scores,
     int past_len, int M, int topk, size_t score_stride,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    bool uniform_prefix_len = false)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 128;
@@ -5654,7 +5658,7 @@ void dsa_idx_score_h4_d128_mt_i4_kernel(
     }
     __syncthreads();
 
-    const int max_seq = eff_past + M;
+    const int max_seq = uniform_prefix_len ? (eff_past + 1) : (eff_past + M);
     const size_t row_bytes = dsa_idx_k_row_bytes_i4(D);
     const int step = gridDim.x * 8;
 
@@ -5706,7 +5710,7 @@ void dsa_idx_score_h4_d128_mt_i4_kernel(
 
 #pragma unroll
             for (int m = 0; m < FIXED_M; ++m) {
-                const int seq_len = eff_past + m + 1;
+                const int seq_len = uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1);
                 if (seq_len > topk && j < seq_len) {
                     const float4 q0 = *reinterpret_cast<const float4*>(&s_q[m][0][d0]);
                     const float4 q1 = *reinterpret_cast<const float4*>(&s_q[m][1][d0]);
@@ -6661,14 +6665,15 @@ void dsa_idx_score_d128_i4_kernel(
     const int32_t* __restrict__ d_past_len = nullptr,
     const int32_t* __restrict__ d_early_stop = nullptr,
     int k_start = 0,
-    int k_end_arg = -1)
+    int k_end_arg = -1,
+    bool uniform_prefix_len = false)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 128;
     const int m = blockIdx.y;
     if (m >= M) return;
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = eff_past + m + 1;
+    const int seq_len = uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1);
     const int chunk_hi = (k_end_arg >= 0) ? min(k_end_arg, seq_len) : seq_len;
     if (seq_len <= topk || k_start >= chunk_hi) return;
 
@@ -6733,7 +6738,8 @@ void dsa_idx_score_general_kernel(
     const int32_t* __restrict__ d_past_len = nullptr,
     const int32_t* __restrict__ d_early_stop = nullptr,
     int k_start = 0,
-    int k_end_arg = -1)
+    int k_end_arg = -1,
+    bool uniform_prefix_len = false)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.y;
@@ -6741,7 +6747,7 @@ void dsa_idx_score_general_kernel(
         return;
     }
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = eff_past + m + 1;
+    const int seq_len = uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1);
     const int chunk_hi = (k_end_arg >= 0) ? min(k_end_arg, seq_len) : seq_len;
     if (seq_len <= topk || k_start >= chunk_hi) {
         return;
@@ -6791,7 +6797,8 @@ void dsa_idx_exact_radix_topk_kernel(
     int past_len, int M, int topk, size_t score_stride,
     const int32_t* __restrict__ d_past_len = nullptr,
     const int32_t* __restrict__ d_early_stop = nullptr,
-    const int32_t* __restrict__ d_row_lens = nullptr)
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    bool uniform_prefix_len = false)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
@@ -6800,7 +6807,7 @@ void dsa_idx_exact_radix_topk_kernel(
     }
     const int tid = threadIdx.x;
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = (d_row_lens != nullptr) ? d_row_lens[m] : (eff_past + m + 1);
+    const int seq_len = (d_row_lens != nullptr) ? d_row_lens[m] : (uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1));
 
     if (topk <= 0) {
         if (tid == 0) topk_counts[m] = 0;
@@ -7022,13 +7029,14 @@ void dsa_idx_topk_hist11_t_kernel(
     const int32_t* __restrict__ d_early_stop = nullptr,
     int k_start = 0,
     int k_end_arg = -1,
-    const int32_t* __restrict__ d_row_lens = nullptr)
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    bool uniform_prefix_len = false)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.y;
     if (m >= M) return;
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = (d_row_lens != nullptr) ? d_row_lens[m] : (eff_past + m + 1);
+    const int seq_len = (d_row_lens != nullptr) ? d_row_lens[m] : (uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1));
     const int chunk_hi = (k_end_arg >= 0) ? min(k_end_arg, seq_len) : seq_len;
     const int local_len = (chunk_hi > k_start) ? (chunk_hi - k_start) : 0;
     if (topk <= 0 || seq_len <= topk || local_len <= topk) return;
@@ -7070,14 +7078,15 @@ void dsa_idx_topk_find_cut11_kernel(
     const int32_t* __restrict__ d_early_stop = nullptr,
     int k_start = 0,
     int k_end_arg = -1,
-    const int32_t* __restrict__ d_row_lens = nullptr)
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    bool uniform_prefix_len = false)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = (d_row_lens != nullptr) ? d_row_lens[m] : (eff_past + m + 1);
+    const int seq_len = (d_row_lens != nullptr) ? d_row_lens[m] : (uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1));
     const int chunk_hi = (k_end_arg >= 0) ? min(k_end_arg, seq_len) : seq_len;
     const int local_len = (chunk_hi > k_start) ? (chunk_hi - k_start) : 0;
 
@@ -7168,7 +7177,8 @@ void dsa_idx_topk_partition11_t_kernel(
     const int32_t* __restrict__ d_early_stop = nullptr,
     int k_start = 0,
     int k_end_arg = -1,
-    const int32_t* __restrict__ d_row_lens = nullptr)
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    bool uniform_prefix_len = false)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.y;
@@ -7176,7 +7186,7 @@ void dsa_idx_topk_partition11_t_kernel(
     if (meta[m].skip) return;
 
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = (d_row_lens != nullptr) ? d_row_lens[m] : (eff_past + m + 1);
+    const int seq_len = (d_row_lens != nullptr) ? d_row_lens[m] : (uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1));
     const int chunk_hi = (k_end_arg >= 0) ? min(k_end_arg, seq_len) : seq_len;
     const int local_len = (chunk_hi > k_start) ? (chunk_hi - k_start) : 0;
     const uint32_t cut_bin = meta[m].cut_bin;
@@ -7247,7 +7257,8 @@ void dsa_idx_topk_finish_cut_t_kernel(
     const int32_t* __restrict__ d_early_stop = nullptr,
     int k_start = 0,
     int k_end_arg = -1,
-    const int32_t* __restrict__ d_row_lens = nullptr)
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    bool uniform_prefix_len = false)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
@@ -7259,7 +7270,7 @@ void dsa_idx_topk_finish_cut_t_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = (d_row_lens != nullptr) ? d_row_lens[m] : (eff_past + m + 1);
+    const int seq_len = (d_row_lens != nullptr) ? d_row_lens[m] : (uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1));
     const int chunk_hi = (k_end_arg >= 0) ? min(k_end_arg, seq_len) : seq_len;
     const int local_len = (chunk_hi > k_start) ? (chunk_hi - k_start) : 0;
 
@@ -7538,17 +7549,16 @@ struct StreamSelectSmem {
     int32_t  max_j;
 };
 
-// Selects the exact Top-`topk` pairs under (key DESC, idx ASC) from `n_slots` virtual entries
-// (entries with `get_idx(i) < 0` are ignored as padding).
-// Linear O(n_slots) even on 100% tied keys (4-pass key radix + 3-pass ascending idx radix).
-template <typename GetKeyFn, typename GetIdxFn, typename EmitFn>
-__device__ void block_radix_select_topk_pairs(
+// Selects the exact Top-`topk` pairs under (key DESC, idx ASC) using `for_each(body(k, j))`,
+// keeping global (addrspace(1)) and shared/LDS (addrspace(3)) loops strictly separate so LLVM
+// emits `global_load_b32` + `ds_load_b32` instead of generic `flat_load_b32`.
+template <typename ForEachFn, typename EmitFn>
+__device__ void block_radix_select_topk_pairs_foreach(
     int n_slots,
     int topk,
     uint32_t* s_hist,         // [DSA_IDX_HIST_BINS = 2048]
     StreamSelectSmem& st,
-    GetKeyFn&& get_key,
-    GetIdxFn&& get_idx,
+    ForEachFn&& for_each,
     EmitFn&& emit,
     bool compute_thresh,
     const uint32_t* out_k_for_thresh,
@@ -7591,14 +7601,11 @@ __device__ void block_radix_select_topk_pairs(
 
         const uint32_t cur_prefix = st.prefix;
         const uint32_t cur_mask   = st.mask;
-        for (int i = tid; i < n_slots; i += 256) {
-            const int32_t j = get_idx(i);
-            if (j < 0) continue;
-            const uint32_t k = get_key(i);
+        for_each([&](uint32_t k, int32_t /*j*/) {
             if ((k & cur_mask) == cur_prefix) {
                 atomicAdd(&s_hist[(k >> shift) & bmask], 1u);
             }
-        }
+        });
         __syncthreads();
 
         if (tid == 0) {
@@ -7628,16 +7635,13 @@ __device__ void block_radix_select_topk_pairs(
 
         const int cut_bin = st.cut_bin;
         if (cut_bin < n_bins - 1) {
-            for (int i = tid; i < n_slots; i += 256) {
-                const int32_t j = get_idx(i);
-                if (j < 0) continue;
-                const uint32_t k = get_key(i);
+            for_each([&](uint32_t k, int32_t j) {
                 if ((k & cur_mask) == cur_prefix &&
                     static_cast<int>((k >> shift) & bmask) > cut_bin) {
                     const int pos = atomicAdd(&st.out_cnt, 1);
                     if (pos < topk) emit(pos, k, j);
                 }
-            }
+            });
             __syncthreads();
         }
 
@@ -7659,15 +7663,12 @@ __device__ void block_radix_select_topk_pairs(
     if (out0 < topk && rem0 > 0) {
         const int need = topk - out0;
         if (tie0 <= need) {
-            for (int i = tid; i < n_slots; i += 256) {
-                const int32_t j = get_idx(i);
-                if (j < 0) continue;
-                const uint32_t k = get_key(i);
+            for_each([&](uint32_t k, int32_t j) {
                 if (k == target_key) {
                     const int pos = atomicAdd(&st.out_cnt, 1);
                     if (pos < topk) emit(pos, k, j);
                 }
-            }
+            });
             __syncthreads();
         } else {
             if (tid == 0) {
@@ -7691,14 +7692,11 @@ __device__ void block_radix_select_topk_pairs(
 
                 const uint32_t cur_prefix = st.prefix;
                 const uint32_t cur_mask   = st.mask;
-                for (int i = tid; i < n_slots; i += 256) {
-                    const int32_t j = get_idx(i);
-                    if (j < 0) continue;
-                    const uint32_t k = get_key(i);
+                for_each([&](uint32_t k, int32_t j) {
                     if (k == target_key && ((static_cast<uint32_t>(j) & cur_mask) == cur_prefix)) {
                         atomicAdd(&s_hist[(static_cast<uint32_t>(j) >> shift) & bmask], 1u);
                     }
-                }
+                });
                 __syncthreads();
 
                 if (tid == 0) {
@@ -7720,17 +7718,14 @@ __device__ void block_radix_select_topk_pairs(
 
                 const int cut_bin = st.cut_bin;
                 if (cut_bin > 0) {
-                    for (int i = tid; i < n_slots; i += 256) {
-                        const int32_t j = get_idx(i);
-                        if (j < 0) continue;
-                        const uint32_t k = get_key(i);
+                    for_each([&](uint32_t k, int32_t j) {
                         if (k == target_key &&
                             ((static_cast<uint32_t>(j) & cur_mask) == cur_prefix) &&
                             static_cast<int>((static_cast<uint32_t>(j) >> shift) & bmask) < cut_bin) {
                             const int pos = atomicAdd(&st.out_cnt, 1);
                             if (pos < topk) emit(pos, k, j);
                         }
-                    }
+                    });
                     __syncthreads();
                 }
 
@@ -7745,15 +7740,12 @@ __device__ void block_radix_select_topk_pairs(
             const uint32_t target_idx = st.prefix;
             __syncthreads();
             if (out1 < topk) {
-                for (int i = tid; i < n_slots; i += 256) {
-                    const int32_t j = get_idx(i);
-                    if (j < 0) continue;
-                    const uint32_t k = get_key(i);
+                for_each([&](uint32_t k, int32_t j) {
                     if (k == target_key && static_cast<uint32_t>(j) == target_idx) {
                         const int pos = atomicAdd(&st.out_cnt, 1);
                         if (pos < topk) emit(pos, k, j);
                     }
-                }
+                });
                 __syncthreads();
             }
         }
@@ -7789,6 +7781,36 @@ __device__ void block_radix_select_topk_pairs(
             if (out_thresh_idx) *out_thresh_idx = st.max_j;
         }
     }
+}
+
+template <typename GetKeyFn, typename GetIdxFn, typename EmitFn>
+__device__ void block_radix_select_topk_pairs(
+    int n_slots,
+    int topk,
+    uint32_t* s_hist,         // [DSA_IDX_HIST_BINS = 2048]
+    StreamSelectSmem& st,
+    GetKeyFn&& get_key,
+    GetIdxFn&& get_idx,
+    EmitFn&& emit,
+    bool compute_thresh,
+    const uint32_t* out_k_for_thresh,
+    const int32_t*  out_j_for_thresh,
+    int* out_count,
+    uint32_t* out_thresh_key,
+    int32_t*  out_thresh_idx)
+{
+    const int tid = threadIdx.x;
+    auto for_each = [&](auto&& body) {
+        for (int i = tid; i < n_slots; i += 256) {
+            const int32_t j = get_idx(i);
+            if (j < 0) continue;
+            body(get_key(i), j);
+        }
+    };
+    block_radix_select_topk_pairs_foreach(
+        n_slots, topk, s_hist, st, for_each, emit,
+        compute_thresh, out_k_for_thresh, out_j_for_thresh,
+        out_count, out_thresh_key, out_thresh_idx);
 }
 
 // Prefill chunk-to-running exact Partition-Merge kernel (1 CTA per query row m in [0..sm-1]).
@@ -7942,7 +7964,8 @@ void dsa_idx_stream_decode_i4_kernel(
     int32_t*  __restrict__ all_j,
     int past_len, int M, int topk,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    bool uniform_prefix_len = false)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 128;
@@ -7963,7 +7986,7 @@ void dsa_idx_stream_decode_i4_kernel(
     if (topk <= 0) return;
 
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int max_seq = eff_past + M;
+    const int max_seq = uniform_prefix_len ? (eff_past + 1) : (eff_past + M);
     if (max_seq <= topk) return;
 
     const int tid  = threadIdx.x;
@@ -8064,18 +8087,22 @@ void dsa_idx_stream_decode_i4_kernel(
         }
 
         const int total_n = n_a + n_b;
-        auto get_key = [&](int i) -> uint32_t {
-            return (i < n_a) ? kept_k[i] : s_batch_k[m][i - n_a];
-        };
-        auto get_idx = [&](int i) -> int32_t {
-            return (i < n_a) ? kept_j[i] : s_batch_j[m][i - n_a];
+        auto for_each_pair = [&](auto&& body) {
+            for (int i = tid; i < n_a; i += 256) {
+                const int32_t j = kept_j[i];
+                if (j >= 0) body(kept_k[i], j);
+            }
+            for (int i = tid; i < n_b; i += 256) {
+                const int32_t j = s_batch_j[m][i];
+                if (j >= 0) body(s_batch_k[m][i], j);
+            }
         };
         auto emit = [&](int pos, uint32_t k, int32_t j) {
             tmp_k[pos] = k;
             tmp_j[pos] = j;
         };
-        block_radix_select_topk_pairs(
-            total_n, topk, s_hist, s_st, get_key, get_idx, emit,
+        block_radix_select_topk_pairs_foreach(
+            total_n, topk, s_hist, s_st, for_each_pair, emit,
             /*compute_thresh=*/true, tmp_k, tmp_j, &s_out_cnt, &s_new_tk, &s_new_ti);
         __syncthreads();
 
@@ -8118,7 +8145,7 @@ void dsa_idx_stream_decode_i4_kernel(
 #pragma unroll
                 for (int m = 0; m < FIXED_M; ++m) {
                     if (m >= M) break;
-                    const int seq_len_m = eff_past + m + 1;
+                    const int seq_len_m = uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1);
                     if (seq_len_m > topk && j < seq_len_m) {
                         const float4 q0 = *reinterpret_cast<const float4*>(&s_q[m][0][d0]);
                         const float4 q1 = *reinterpret_cast<const float4*>(&s_q[m][1][d0]);
@@ -8155,7 +8182,7 @@ void dsa_idx_stream_decode_i4_kernel(
             need_flush[m] = (m < M) && (s_batch_cnt[m] > kFlushTrig);
         }
         __syncthreads(); // all waves decide before any wave mutates s_batch_cnt in flush or next iter!
-#pragma unroll
+#pragma unroll 1
         for (int m = 0; m < FIXED_M; ++m) {
             if (need_flush[m]) {
                 flush_row(m);
@@ -8163,10 +8190,10 @@ void dsa_idx_stream_decode_i4_kernel(
         }
     }
 
-#pragma unroll
+#pragma unroll 1
     for (int m = 0; m < FIXED_M; ++m) {
         if (m >= M) break;
-        const int seq_len_m = eff_past + m + 1;
+        const int seq_len_m = uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1);
         if (seq_len_m <= topk) continue;
         if (s_batch_cnt[m] > 0) flush_row(m);
         const int kc = s_kept_cnt[m];
@@ -8190,7 +8217,8 @@ void dsa_idx_stream_decode_fp8_kernel(
     int32_t*  __restrict__ all_j,
     int past_len, int M, int topk,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    bool uniform_prefix_len = false)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 128;
@@ -8212,7 +8240,7 @@ void dsa_idx_stream_decode_fp8_kernel(
     if (topk <= 0) return;
 
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int max_seq = eff_past + M;
+    const int max_seq = uniform_prefix_len ? (eff_past + 1) : (eff_past + M);
     if (max_seq <= topk) return;
 
     const int tid  = threadIdx.x;
@@ -8315,18 +8343,22 @@ void dsa_idx_stream_decode_fp8_kernel(
         }
 
         const int total_n = n_a + n_b;
-        auto get_key = [&](int i) -> uint32_t {
-            return (i < n_a) ? kept_k[i] : s_batch_k[m][i - n_a];
-        };
-        auto get_idx = [&](int i) -> int32_t {
-            return (i < n_a) ? kept_j[i] : s_batch_j[m][i - n_a];
+        auto for_each_pair = [&](auto&& body) {
+            for (int i = tid; i < n_a; i += 256) {
+                const int32_t j = kept_j[i];
+                if (j >= 0) body(kept_k[i], j);
+            }
+            for (int i = tid; i < n_b; i += 256) {
+                const int32_t j = s_batch_j[m][i];
+                if (j >= 0) body(s_batch_k[m][i], j);
+            }
         };
         auto emit = [&](int pos, uint32_t k, int32_t j) {
             tmp_k[pos] = k;
             tmp_j[pos] = j;
         };
-        block_radix_select_topk_pairs(
-            total_n, topk, s_hist, s_st, get_key, get_idx, emit,
+        block_radix_select_topk_pairs_foreach(
+            total_n, topk, s_hist, s_st, for_each_pair, emit,
             /*compute_thresh=*/true, tmp_k, tmp_j, &s_out_cnt, &s_new_tk, &s_new_ti);
         __syncthreads();
 
@@ -8368,7 +8400,7 @@ void dsa_idx_stream_decode_fp8_kernel(
 #pragma unroll
                 for (int m = 0; m < FIXED_M; ++m) {
                     if (m >= M) break;
-                    const int seq_len_m = eff_past + m + 1;
+                    const int seq_len_m = uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1);
                     if (seq_len_m > topk && j < seq_len_m) {
                         const float4 q0 = *reinterpret_cast<const float4*>(&s_q[m][0][d0]);
                         const float4 q1 = *reinterpret_cast<const float4*>(&s_q[m][1][d0]);
@@ -8405,7 +8437,7 @@ void dsa_idx_stream_decode_fp8_kernel(
             need_flush[m] = (m < M) && (s_batch_cnt[m] > kFlushTrig);
         }
         __syncthreads(); // all waves decide before any wave mutates s_batch_cnt in flush or next iter!
-#pragma unroll
+#pragma unroll 1
         for (int m = 0; m < FIXED_M; ++m) {
             if (need_flush[m]) {
                 flush_row(m);
@@ -8413,10 +8445,10 @@ void dsa_idx_stream_decode_fp8_kernel(
         }
     }
 
-#pragma unroll
+#pragma unroll 1
     for (int m = 0; m < FIXED_M; ++m) {
         if (m >= M) break;
-        const int seq_len_m = eff_past + m + 1;
+        const int seq_len_m = uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1);
         if (seq_len_m <= topk) continue;
         if (s_batch_cnt[m] > 0) flush_row(m);
         const int kc = s_kept_cnt[m];
@@ -8439,12 +8471,13 @@ void dsa_idx_stream_decode_general_kernel(
     int32_t*  __restrict__ all_j,
     int past_len, int M, int idx_h, int idx_d, int topk, bool idx_int4,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    bool uniform_prefix_len = false)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     if (topk <= 0) return;
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int max_seq = eff_past + M;
+    const int max_seq = uniform_prefix_len ? (eff_past + 1) : (eff_past + M);
     if (max_seq <= topk) return;
 
     const int tid  = threadIdx.x;
@@ -8476,7 +8509,7 @@ void dsa_idx_stream_decode_general_kernel(
     __shared__ int32_t  s_new_ti;
 
     for (int m = 0; m < M; ++m) {
-        const int seq_len_m = eff_past + m + 1;
+        const int seq_len_m = uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1);
         if (seq_len_m <= topk) continue;
 
         if (tid == 0) {
@@ -8538,18 +8571,22 @@ void dsa_idx_stream_decode_general_kernel(
                 return;
             }
             const int total_n = n_a + n_b;
-            auto get_key = [&](int i) -> uint32_t {
-                return (i < n_a) ? kept_k[i] : s_batch_k[i - n_a];
-            };
-            auto get_idx = [&](int i) -> int32_t {
-                return (i < n_a) ? kept_j[i] : s_batch_j[i - n_a];
+            auto for_each_pair = [&](auto&& body) {
+                for (int i = tid; i < n_a; i += 256) {
+                    const int32_t j = kept_j[i];
+                    if (j >= 0) body(kept_k[i], j);
+                }
+                for (int i = tid; i < n_b; i += 256) {
+                    const int32_t j = s_batch_j[i];
+                    if (j >= 0) body(s_batch_k[i], j);
+                }
             };
             auto emit = [&](int pos, uint32_t k, int32_t j) {
                 tmp_k[pos] = k;
                 tmp_j[pos] = j;
             };
-            block_radix_select_topk_pairs(
-                total_n, topk, s_hist, s_st, get_key, get_idx, emit,
+            block_radix_select_topk_pairs_foreach(
+                total_n, topk, s_hist, s_st, for_each_pair, emit,
                 /*compute_thresh=*/true, tmp_k, tmp_j, &s_out_cnt, &s_new_tk, &s_new_ti);
             __syncthreads();
             for (int i = tid; i < topk; i += 256) {
@@ -8642,14 +8679,15 @@ void dsa_idx_stream_decode_merge_kernel(
     int32_t* __restrict__ topk_counts,
     int past_len, int M, int topk, int P,
     const int32_t* __restrict__ d_past_len = nullptr,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    bool uniform_prefix_len = false)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = eff_past + m + 1;
+    const int seq_len = uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1);
 
     if (topk <= 0 || seq_len <= topk) {
         if (tid == 0) topk_counts[m] = (topk <= 0) ? 0 : seq_len;
@@ -8678,7 +8716,7 @@ void dsa_idx_stream_decode_merge_kernel(
     __shared__ StreamSelectSmem s_st;
     __shared__ int s_out_cnt;
 
-    const int max_seq = eff_past + M;
+    const int max_seq = uniform_prefix_len ? (eff_past + 1) : (eff_past + M);
     // Bound each partition scan by min(topk, ceil(max_seq / P)) so short live contexts
     // (8K, 64K) under a large HIP-graph max_seq_len never scan 131,072 empty slots.
     const int per_p = min(topk, static_cast<int>((static_cast<int64_t>(max_seq) + P - 1) / P));
@@ -9039,15 +9077,15 @@ void dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel(
         }
         if (hi == 0) s_pos[t_loc] = p;
         const bool k_valid = (p >= 0);
-        const uint8_t* k_row = k_valid ? (kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES) : nullptr;
+        const size_t k_off = k_valid ? (static_cast<size_t>(p) * ROW_BYTES) : 0ULL;
 
         half2 ks_h2[8] = {};
         uint4 my_vs_u4 = make_uint4(0u, 0u, 0u, 0u);
         uint4 my_vz_u4 = make_uint4(0u, 0u, 0u, 0u);
         if (k_valid) {
-            const uint4 sc_u4 = __ldg(reinterpret_cast<const uint4*>(k_row + 192));
-            my_vs_u4 = __ldg(reinterpret_cast<const uint4*>(k_row + 208));
-            my_vz_u4 = __ldg(reinterpret_cast<const uint4*>(k_row + 224));
+            const uint4 sc_u4 = __ldg(reinterpret_cast<const uint4*>(kv_cache_bytes + k_off + 192));
+            my_vs_u4 = __ldg(reinterpret_cast<const uint4*>(kv_cache_bytes + k_off + 208));
+            my_vz_u4 = __ldg(reinterpret_cast<const uint4*>(kv_cache_bytes + k_off + 224));
             const uint32_t words[4] = {sc_u4.x, sc_u4.y, sc_u4.z, sc_u4.w};
 #pragma unroll
             for (int w4 = 0; w4 < 4; ++w4) {
@@ -9066,12 +9104,14 @@ void dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel(
             const half2 sc = ks_h2[ks >> 1];
             hf::wmma_hv_t k_hv;
 #if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
-            const uint32_t pk = k_valid ? __ldg(reinterpret_cast<const uint32_t*>(k_row + (ks << 3) + (hi << 2))) : 0u;
+            uint32_t pk = 0u;
+            if (k_valid) pk = __ldg(reinterpret_cast<const uint32_t*>(kv_cache_bytes + k_off + (ks << 3) + (hi << 2)));
             half2 tmp4[4];
             unpack8_k4_h2(pk, tmp4, sc);
             k_hv = *reinterpret_cast<const hf::wmma_hv_t*>(tmp4);
 #else
-            const uint2 pk = k_valid ? __ldg(reinterpret_cast<const uint2*>(k_row + (ks << 3))) : make_uint2(0u, 0u);
+            uint2 pk = make_uint2(0u, 0u);
+            if (k_valid) pk = __ldg(reinterpret_cast<const uint2*>(kv_cache_bytes + k_off + (ks << 3)));
             half2 tmp8[8];
             unpack8_k4_h2(pk.x, tmp8, sc);
             unpack8_k4_h2(pk.y, tmp8 + 4, sc);
@@ -9105,10 +9145,10 @@ void dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel(
             const int t_key = (warp << 4) + (nh << 3) + gid;
             const int32_t p = s_pos[t_key];
             const bool k_valid = (p >= 0);
-            const uint8_t* k_row = k_valid ? (kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES) : nullptr;
+            const size_t k_off = k_valid ? (static_cast<size_t>(p) * ROW_BYTES) : 0ULL;
             half2 ks_h2[8] = {};
             if (k_valid) {
-                const uint4 sc_u4 = __ldg(reinterpret_cast<const uint4*>(k_row + 192));
+                const uint4 sc_u4 = __ldg(reinterpret_cast<const uint4*>(kv_cache_bytes + k_off + 192));
                 const uint32_t words[4] = {sc_u4.x, sc_u4.y, sc_u4.z, sc_u4.w};
 #pragma unroll
                 for (int w4 = 0; w4 < 4; ++w4) {
@@ -9122,8 +9162,11 @@ void dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel(
 #pragma unroll
             for (int ks = 0; ks < 16; ++ks) {
                 const half2 sc = ks_h2[ks >> 1];
-                const uint32_t b0 = k_valid ? unpack_k4_byte_h2(__ldg(k_row + ks * 8 + tid4), sc) : 0u;
-                const uint32_t b1 = k_valid ? unpack_k4_byte_h2(__ldg(k_row + ks * 8 + 4 + tid4), sc) : 0u;
+                uint32_t b0 = 0u, b1 = 0u;
+                if (k_valid) {
+                    b0 = unpack_k4_byte_h2(__ldg(kv_cache_bytes + k_off + ks * 8 + tid4), sc);
+                    b1 = unpack_k4_byte_h2(__ldg(kv_cache_bytes + k_off + ks * 8 + 4 + tid4), sc);
+                }
                 const int d_off = ks << 4;
                 const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_q[gid][d_off + tid4 * 2]);
                 const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_q[gid + 8][d_off + tid4 * 2]);
@@ -11010,14 +11053,14 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
             }
         }
         const bool k_valid = (p >= 0);
-        const uint8_t* k_row = k_valid ? (kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES) : nullptr;
+        const size_t k_off = k_valid ? (static_cast<size_t>(p) * ROW_BYTES) : 0ULL;
 
         float ks = 0.0f;
         uint16_t vs_bits = 0u;
         if (k_valid) {
             uint16_t ks_bits = 0u;
-            dev_memcpy(&ks_bits, k_row + 192, sizeof(uint16_t));
-            dev_memcpy(&vs_bits, k_row + 208, sizeof(uint16_t));
+            dev_memcpy(&ks_bits, kv_cache_bytes + k_off + 192, sizeof(uint16_t));
+            dev_memcpy(&vs_bits, kv_cache_bytes + k_off + 208, sizeof(uint16_t));
             ks = nc_fp16_bits_to_f32(ks_bits);
             if (!isfinite(ks)) ks = 0.0f;
             if ((vs_bits & 0x7C00u) == 0x7C00u) vs_bits = 0u;
@@ -11032,12 +11075,14 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
         for (int ks_i = 0; ks_i < 16; ++ks_i) {
             hf::wmma_hv_t k_hv;
 #if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
-            const uint32_t pk = k_valid ? __ldg(reinterpret_cast<const uint32_t*>(k_row + (ks_i << 3) + (hi << 2))) : 0u;
+            uint32_t pk = 0u;
+            if (k_valid) pk = __ldg(reinterpret_cast<const uint32_t*>(kv_cache_bytes + k_off + (ks_i << 3) + (hi << 2)));
             half2 tmp4[4];
             unpack8_k4_eden_h2(pk, tmp4);
             k_hv = *reinterpret_cast<const hf::wmma_hv_t*>(tmp4);
 #else
-            const uint2 pk = k_valid ? __ldg(reinterpret_cast<const uint2*>(k_row + (ks_i << 3))) : make_uint2(0u, 0u);
+            uint2 pk = make_uint2(0u, 0u);
+            if (k_valid) pk = __ldg(reinterpret_cast<const uint2*>(kv_cache_bytes + k_off + (ks_i << 3)));
             half2 tmp8[8];
             unpack8_k4_eden_h2(pk.x, tmp8);
             unpack8_k4_eden_h2(pk.y, tmp8 + 4);
@@ -11077,19 +11122,23 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
             const int t_key = (warp << 4) + (nh << 3) + gid;
             const int32_t p = s_pos[t_key];
             const bool k_valid = (p >= 0);
-            const uint8_t* k_row = k_valid ? (kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES) : nullptr;
+            const size_t k_off = k_valid ? (static_cast<size_t>(p) * ROW_BYTES) : 0ULL;
             float ks = 0.0f;
             if (k_valid) {
                 uint16_t ks_bits = 0u;
-                dev_memcpy(&ks_bits, k_row + 192, sizeof(uint16_t));
+                dev_memcpy(&ks_bits, kv_cache_bytes + k_off + 192, sizeof(uint16_t));
                 ks = nc_fp16_bits_to_f32(ks_bits);
                 if (!isfinite(ks)) ks = 0.0f;
             }
             float sd[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int ks_i = 0; ks_i < 16; ++ks_i) {
-                const half2 h0 = k_valid ? s_k_lut2[__ldg(k_row + ks_i * 8 + tid4)] : __float2half2_rn(0.0f);
-                const half2 h1 = k_valid ? s_k_lut2[__ldg(k_row + ks_i * 8 + 4 + tid4)] : __float2half2_rn(0.0f);
+                half2 h0 = __float2half2_rn(0.0f);
+                half2 h1 = __float2half2_rn(0.0f);
+                if (k_valid) {
+                    h0 = s_k_lut2[__ldg(kv_cache_bytes + k_off + ks_i * 8 + tid4)];
+                    h1 = s_k_lut2[__ldg(kv_cache_bytes + k_off + ks_i * 8 + 4 + tid4)];
+                }
                 const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&h0);
                 const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&h1);
                 const int d_off = ks_i << 4;
@@ -11446,14 +11495,14 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_kernel(
             }
         }
         const bool k_valid = (p >= 0);
-        const uint8_t* k_row = k_valid ? (kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES) : nullptr;
+        const size_t k_off = k_valid ? (static_cast<size_t>(p) * ROW_BYTES) : 0ULL;
 
         float ks = 0.0f;
         uint16_t vs_bits = 0u;
         if (k_valid) {
             uint16_t ks_bits = 0u;
-            dev_memcpy(&ks_bits, k_row + 192, sizeof(uint16_t));
-            dev_memcpy(&vs_bits, k_row + 208, sizeof(uint16_t));
+            dev_memcpy(&ks_bits, kv_cache_bytes + k_off + 192, sizeof(uint16_t));
+            dev_memcpy(&vs_bits, kv_cache_bytes + k_off + 208, sizeof(uint16_t));
             ks = nc_fp16_bits_to_f32(ks_bits);
             if (!isfinite(ks)) ks = 0.0f;
             if ((vs_bits & 0x7C00u) == 0x7C00u) vs_bits = 0u;
@@ -11469,12 +11518,14 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_kernel(
         for (int ks_i = 0; ks_i < 16; ++ks_i) {
             hf::wmma_hv_t k_hv;
 #if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
-            const uint32_t pk = k_valid ? __ldg(reinterpret_cast<const uint32_t*>(k_row + (ks_i << 3) + (hi << 2))) : 0u;
+            uint32_t pk = 0u;
+            if (k_valid) pk = __ldg(reinterpret_cast<const uint32_t*>(kv_cache_bytes + k_off + (ks_i << 3) + (hi << 2)));
             half2 tmp4[4];
             unpack8_k4_eden_h2(pk, tmp4);
             k_hv = *reinterpret_cast<const hf::wmma_hv_t*>(tmp4);
 #else
-            const uint2 pk = k_valid ? __ldg(reinterpret_cast<const uint2*>(k_row + (ks_i << 3))) : make_uint2(0u, 0u);
+            uint2 pk = make_uint2(0u, 0u);
+            if (k_valid) pk = __ldg(reinterpret_cast<const uint2*>(kv_cache_bytes + k_off + (ks_i << 3)));
             half2 tmp8[8];
             unpack8_k4_eden_h2(pk.x, tmp8);
             unpack8_k4_eden_h2(pk.y, tmp8 + 4);
@@ -15959,12 +16010,14 @@ void launch_dsa_idx_score_topk_dpos(
     int M,
     bool idx_int4,
     const int32_t* d_early_stop,
-    const int32_t* d_row_lens)
+    const int32_t* d_row_lens,
+    bool uniform_prefix_len)
 {
     if (M <= 0) return;
     if (!sparse_mode && d_row_lens == nullptr) {
         const int blocks = (M + 255) / 256;
-        dsa_idx_dense_counts_kernel<<<blocks, 256, 0, stream>>>(d_topk_counts, 0, M, d_past_len, d_early_stop);
+        dsa_idx_dense_counts_kernel<<<blocks, 256, 0, stream>>>(
+            d_topk_counts, 0, M, d_past_len, d_early_stop, uniform_prefix_len);
         return;
     }
 
@@ -15977,106 +16030,106 @@ void launch_dsa_idx_score_topk_dpos(
             switch (M) {
                 case 1:
                     dsa_idx_score_h4_d128_mt_i4_kernel<1><<<mt_grid, 256, 0, stream>>>(
-                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                     break;
                 case 2:
                     dsa_idx_score_h4_d128_mt_i4_kernel<2><<<mt_grid, 256, 0, stream>>>(
-                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                     break;
                 case 3:
                     dsa_idx_score_h4_d128_mt_i4_kernel<3><<<mt_grid, 256, 0, stream>>>(
-                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                     break;
                 case 4:
                     dsa_idx_score_h4_d128_mt_i4_kernel<4><<<mt_grid, 256, 0, stream>>>(
-                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                     break;
                 case 5:
                     dsa_idx_score_h4_d128_mt_i4_kernel<5><<<mt_grid, 256, 0, stream>>>(
-                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                     break;
                 case 6:
                     dsa_idx_score_h4_d128_mt_i4_kernel<6><<<mt_grid, 256, 0, stream>>>(
-                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                     break;
                 case 7:
                     dsa_idx_score_h4_d128_mt_i4_kernel<7><<<mt_grid, 256, 0, stream>>>(
-                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                     break;
                 default:
                     dsa_idx_score_h4_d128_mt_i4_kernel<8><<<mt_grid, 256, 0, stream>>>(
-                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                     break;
             }
         } else {
             const dim3 score_grid(std::min(256, (M > 1) ? 32 : 256), M);
             dsa_idx_score_d128_i4_kernel<<<score_grid, 256, 0, stream>>>(
                 iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch,
-                0, M, idx_h, topk, score_stride, d_past_len, d_early_stop);
+                0, M, idx_h, topk, score_stride, d_past_len, d_early_stop, 0, -1, uniform_prefix_len);
         }
     } else if (idx_d == 128 && idx_h == 4 && M <= 8) {
         switch (M) {
             case 1:
                 dsa_idx_score_h4_d128_mt_kernel<1><<<mt_grid, 256, 0, stream>>>(
-                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                 break;
             case 2:
                 dsa_idx_score_h4_d128_mt_kernel<2><<<mt_grid, 256, 0, stream>>>(
-                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                 break;
             case 3:
                 dsa_idx_score_h4_d128_mt_kernel<3><<<mt_grid, 256, 0, stream>>>(
-                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                 break;
             case 4:
                 dsa_idx_score_h4_d128_mt_kernel<4><<<mt_grid, 256, 0, stream>>>(
-                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                 break;
             case 5:
                 dsa_idx_score_h4_d128_mt_kernel<5><<<mt_grid, 256, 0, stream>>>(
-                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                 break;
             case 6:
                 dsa_idx_score_h4_d128_mt_kernel<6><<<mt_grid, 256, 0, stream>>>(
-                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                 break;
             case 7:
                 dsa_idx_score_h4_d128_mt_kernel<7><<<mt_grid, 256, 0, stream>>>(
-                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                 break;
             default:
                 dsa_idx_score_h4_d128_mt_kernel<8><<<mt_grid, 256, 0, stream>>>(
-                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop);
+                    iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                 break;
         }
     } else if (idx_d == 128 && idx_h <= 8) {
         const dim3 score_grid(std::min(256, (M > 1) ? 32 : 256), M);
         dsa_idx_score_d128_kernel<<<score_grid, 256, 0, stream>>>(
             iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch,
-            0, M, idx_h, topk, score_stride, d_past_len, d_early_stop);
+            0, M, idx_h, topk, score_stride, d_past_len, d_early_stop, 0, -1, uniform_prefix_len);
     } else {
         const dim3 score_grid(std::min(256, (M > 1) ? 32 : 256), M);
         dsa_idx_score_general_kernel<<<score_grid, 256, 0, stream>>>(
             iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch,
-            0, M, idx_h, idx_d, topk, score_stride, d_past_len, d_early_stop);
+            0, M, idx_h, idx_d, topk, score_stride, d_past_len, d_early_stop, 0, -1, uniform_prefix_len);
     }
 
     DsaFastScratch* fast_sc = (use_hist11 && M <= DSA_FAST_MAX_M) ? get_dsa_fast_scratch(stream) : nullptr;
     if (fast_sc != nullptr) {
         constexpr int num_b = 32;
         dsa_idx_topk_hist11_t_kernel<float><<<dim3(num_b, M), 256, 0, stream>>>(
-            d_scores_scratch, fast_sc->idx_hist, 0, M, topk, score_stride, d_past_len, d_early_stop, 0, -1, d_row_lens);
+            d_scores_scratch, fast_sc->idx_hist, 0, M, topk, score_stride, d_past_len, d_early_stop, 0, -1, d_row_lens, uniform_prefix_len);
         dsa_idx_topk_find_cut11_kernel<<<M, 256, 0, stream>>>(
-            fast_sc->idx_hist, fast_sc->idx_meta, d_topk_counts, 0, M, topk, d_past_len, d_early_stop, 0, -1, d_row_lens);
+            fast_sc->idx_hist, fast_sc->idx_meta, d_topk_counts, 0, M, topk, d_past_len, d_early_stop, 0, -1, d_row_lens, uniform_prefix_len);
         dsa_idx_topk_partition11_t_kernel<float><<<dim3(num_b, M), 256, 0, stream>>>(
             d_scores_scratch, fast_sc->idx_meta, d_topk_idx,
-            fast_sc->cand_keys, fast_sc->cand_idx, 0, M, topk, score_stride, d_past_len, d_early_stop, 0, -1, d_row_lens);
+            fast_sc->cand_keys, fast_sc->cand_idx, 0, M, topk, score_stride, d_past_len, d_early_stop, 0, -1, d_row_lens, uniform_prefix_len);
         dsa_idx_topk_finish_cut_t_kernel<float><<<M, 256, 0, stream>>>(
             d_scores_scratch, fast_sc->idx_meta, fast_sc->cand_keys, fast_sc->cand_idx,
-            d_topk_idx, d_topk_counts, 0, M, topk, score_stride, d_past_len, d_early_stop, 0, -1, d_row_lens);
+            d_topk_idx, d_topk_counts, 0, M, topk, score_stride, d_past_len, d_early_stop, 0, -1, d_row_lens, uniform_prefix_len);
     } else {
         dsa_idx_exact_radix_topk_kernel<<<M, 256, 0, stream>>>(
-            d_scores_scratch, d_topk_idx, d_topk_counts, 0, M, topk, score_stride, d_past_len, d_early_stop, d_row_lens);
+            d_scores_scratch, d_topk_idx, d_topk_counts, 0, M, topk, score_stride, d_past_len, d_early_stop, d_row_lens, uniform_prefix_len);
     }
 }
 
@@ -16096,7 +16149,8 @@ void launch_dsa_idx_stream_decode_impl(
     cudaStream_t stream,
     bool idx_int4,
     const int32_t* d_early_stop,
-    int max_seq_cap)
+    int max_seq_cap,
+    bool uniform_prefix_len = false)
 {
     const int P = compute_stream_decode_partitions(
         scores_buf_bytes, M, topk, kStreamIndexMaxDecodeP,
@@ -16116,61 +16170,61 @@ void launch_dsa_idx_stream_decode_impl(
         // avoids occupancy loss and cuts >131K flush_row radix storms up to 6.33x (M=7: 96->608).
         if (idx_int4) {
             switch (M) {
-                case 1: dsa_idx_stream_decode_i4_kernel<1, 4096><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 2: dsa_idx_stream_decode_i4_kernel<2, 2048><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 3: dsa_idx_stream_decode_i4_kernel<3, 1536><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 4: dsa_idx_stream_decode_i4_kernel<4, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 5: dsa_idx_stream_decode_i4_kernel<5, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 6: dsa_idx_stream_decode_i4_kernel<6,  768><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 7: dsa_idx_stream_decode_i4_kernel<7,  640><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                default: dsa_idx_stream_decode_i4_kernel<8, 512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 1: dsa_idx_stream_decode_i4_kernel<1, 4096><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 2: dsa_idx_stream_decode_i4_kernel<2, 2048><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 3: dsa_idx_stream_decode_i4_kernel<3, 1536><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 4: dsa_idx_stream_decode_i4_kernel<4, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 5: dsa_idx_stream_decode_i4_kernel<5, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 6: dsa_idx_stream_decode_i4_kernel<6,  768><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 7: dsa_idx_stream_decode_i4_kernel<7,  640><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                default: dsa_idx_stream_decode_i4_kernel<8, 512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
             }
         } else {
             switch (M) {
-                case 1: dsa_idx_stream_decode_fp8_kernel<1, 4096><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 2: dsa_idx_stream_decode_fp8_kernel<2, 2048><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 3: dsa_idx_stream_decode_fp8_kernel<3, 1536><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 4: dsa_idx_stream_decode_fp8_kernel<4, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 5: dsa_idx_stream_decode_fp8_kernel<5, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 6: dsa_idx_stream_decode_fp8_kernel<6,  768><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 7: dsa_idx_stream_decode_fp8_kernel<7,  640><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                default: dsa_idx_stream_decode_fp8_kernel<8, 512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 1: dsa_idx_stream_decode_fp8_kernel<1, 4096><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 2: dsa_idx_stream_decode_fp8_kernel<2, 2048><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 3: dsa_idx_stream_decode_fp8_kernel<3, 1536><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 4: dsa_idx_stream_decode_fp8_kernel<4, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 5: dsa_idx_stream_decode_fp8_kernel<5, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 6: dsa_idx_stream_decode_fp8_kernel<6,  768><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 7: dsa_idx_stream_decode_fp8_kernel<7,  640><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                default: dsa_idx_stream_decode_fp8_kernel<8, 512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
             }
         }
 #else
         if (idx_int4) {
             switch (M) {
-                case 1: dsa_idx_stream_decode_i4_kernel<1, 4096><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 2: dsa_idx_stream_decode_i4_kernel<2, 2048><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 3: dsa_idx_stream_decode_i4_kernel<3, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 4: dsa_idx_stream_decode_i4_kernel<4,  768><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 5: dsa_idx_stream_decode_i4_kernel<5,  512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 6: dsa_idx_stream_decode_i4_kernel<6,  512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 7: dsa_idx_stream_decode_i4_kernel<7,  384><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                default: dsa_idx_stream_decode_i4_kernel<8, 320><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 1: dsa_idx_stream_decode_i4_kernel<1, 4096><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 2: dsa_idx_stream_decode_i4_kernel<2, 2048><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 3: dsa_idx_stream_decode_i4_kernel<3, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 4: dsa_idx_stream_decode_i4_kernel<4,  768><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 5: dsa_idx_stream_decode_i4_kernel<5,  512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 6: dsa_idx_stream_decode_i4_kernel<6,  512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 7: dsa_idx_stream_decode_i4_kernel<7,  384><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                default: dsa_idx_stream_decode_i4_kernel<8, 320><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
             }
         } else {
             switch (M) {
-                case 1: dsa_idx_stream_decode_fp8_kernel<1, 4096><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 2: dsa_idx_stream_decode_fp8_kernel<2, 2048><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 3: dsa_idx_stream_decode_fp8_kernel<3, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 4: dsa_idx_stream_decode_fp8_kernel<4,  768><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 5: dsa_idx_stream_decode_fp8_kernel<5,  512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 6: dsa_idx_stream_decode_fp8_kernel<6,  512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                case 7: dsa_idx_stream_decode_fp8_kernel<7,  384><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
-                default: dsa_idx_stream_decode_fp8_kernel<8, 320><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop); break;
+                case 1: dsa_idx_stream_decode_fp8_kernel<1, 4096><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 2: dsa_idx_stream_decode_fp8_kernel<2, 2048><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 3: dsa_idx_stream_decode_fp8_kernel<3, 1024><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 4: dsa_idx_stream_decode_fp8_kernel<4,  768><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 5: dsa_idx_stream_decode_fp8_kernel<5,  512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 6: dsa_idx_stream_decode_fp8_kernel<6,  512><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                case 7: dsa_idx_stream_decode_fp8_kernel<7,  384><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
+                default: dsa_idx_stream_decode_fp8_kernel<8, 320><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
             }
         }
 #endif
     } else {
         dsa_idx_stream_decode_general_kernel<<<grid_p, 256, 0, stream>>>(
             iq, iw_scaled, idx_k_cache_bytes, all_k, all_j,
-            host_past_len, M, idx_h, idx_d, topk, idx_int4, d_past_len, d_early_stop);
+            host_past_len, M, idx_h, idx_d, topk, idx_int4, d_past_len, d_early_stop, uniform_prefix_len);
     }
 
     dsa_idx_stream_decode_merge_kernel<<<M, 256, 0, stream>>>(
         all_k, all_j, d_topk_idx, d_topk_counts,
-        host_past_len, M, topk, P, d_past_len, d_early_stop);
+        host_past_len, M, topk, P, d_past_len, d_early_stop, uniform_prefix_len);
 }
 
 // Helper: copies active running (key, idx, cnt) pairs from stream_run_*[0] back to key-outer group state.
@@ -16823,12 +16877,14 @@ void launch_dsa_idx_score_topk_stream_dpos(
     cudaStream_t stream,
     int M,
     bool idx_int4,
-    const int32_t* d_early_stop)
+    const int32_t* d_early_stop,
+    bool uniform_prefix_len)
 {
     if (M <= 0) return;
     if (!sparse_mode) {
         const int blocks = (M + 255) / 256;
-        dsa_idx_dense_counts_kernel<<<blocks, 256, 0, stream>>>(d_topk_counts, 0, M, d_past_len, d_early_stop);
+        dsa_idx_dense_counts_kernel<<<blocks, 256, 0, stream>>>(
+            d_topk_counts, 0, M, d_past_len, d_early_stop, uniform_prefix_len);
         return;
     }
     if (compute_stream_decode_partitions(scores_buf_bytes, M, topk, kStreamIndexMaxDecodeP,
@@ -16836,7 +16892,8 @@ void launch_dsa_idx_score_topk_stream_dpos(
         launch_dsa_idx_stream_decode_impl(
             iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, scores_buf_bytes,
             d_topk_idx, d_topk_counts,
-            0, d_past_len, M, idx_h, idx_d, topk, stream, idx_int4, d_early_stop, max_seq_cap);
+            0, d_past_len, M, idx_h, idx_d, topk, stream, idx_int4, d_early_stop, max_seq_cap,
+            uniform_prefix_len);
         return;
     }
     const size_t full_bytes = static_cast<size_t>(M) * static_cast<size_t>(std::max(1, max_seq_cap)) * sizeof(float);
@@ -16844,7 +16901,7 @@ void launch_dsa_idx_score_topk_stream_dpos(
         launch_dsa_idx_score_topk_dpos(
             iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, d_topk_idx, d_topk_counts,
             d_past_len, sparse_mode, use_hist11, max_seq_cap, idx_h, idx_d, topk,
-            stream, M, idx_int4, d_early_stop);
+            stream, M, idx_int4, d_early_stop, nullptr, uniform_prefix_len);
         return;
     }
     throw std::runtime_error("launch_dsa_idx_score_topk_stream_dpos: insufficient scores_buf_bytes");

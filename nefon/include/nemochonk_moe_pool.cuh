@@ -196,6 +196,10 @@ public:
                stats_.vram_slots == stats_.total_experts &&
                stats_.ram_experts == 0;
     }
+    // .mslot save/restore needs every trunk expert in VRAM; only MTP drafter experts may be cold.
+    bool is_mslot_eligible_exl3() const noexcept {
+        return exl3_mode_ && (full_vram_exl3_ || trunk_full_vram_exl3_);
+    }
     bool export_exl3_mslot_meta(
         const void* arena_base,
         uint64_t arena_capacity,

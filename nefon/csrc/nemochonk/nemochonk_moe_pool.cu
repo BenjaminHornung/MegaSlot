@@ -672,6 +672,36 @@ struct Exl3GroupPlanView {
     const int32_t* uniq_start = nullptr; // optional device-resident starting global tile index for contiguous tile groups
 };
 
+// Pointers read out of Exl3MoeExpertDev have no known address space, so LLVM emits flat_load for
+// them. Flat loads also count in lgkmcnt, which makes LDS reads (staged activations, WMMA inputs)
+// wait for the weight fetches. Expert data is always global memory; say so and get global_load.
+template <typename T>
+__device__ __forceinline__ const T* nc_exl3_as_global(const T* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    // Via an integer: LLVM folds a direct flat -> global -> flat cast pair away again.
+    using GlobalPtr = const __attribute__((address_space(1))) T*;
+    return (const T*)(GlobalPtr)reinterpret_cast<uintptr_t>(p);
+#else
+    return p;
+#endif
+}
+
+// hf::ld_weight for 32-bit trellis words that performs the access itself through a global pointer,
+// so the load cannot degrade to flat_load even if the caller's pointer lost its address space.
+template <bool NT>
+__device__ __forceinline__ uint32_t nc_exl3_ld_weight_global(const uint32_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const auto* g = (const __attribute__((address_space(1))) uint32_t*)p;
+    if constexpr (NT) {
+        return __builtin_nontemporal_load(g);
+    } else {
+        return *g;
+    }
+#else
+    return hf::ld_weight<NT>(p);
+#endif
+}
+
 __device__ __forceinline__ float nc_exl3_dot2_f16_acc(uint32_t u, uint32_t v, float acc) {
 #if defined(__HIP_PLATFORM_AMD__)
     return hf::dot2_f16_acc(u, v, acc);
@@ -836,7 +866,7 @@ __device__ __forceinline__ void nc_exl3_w2_reduce_body(
                 }
                 hf::wht128_warp_f32(v0, v1, v2, v3, lane);
 
-                const uint2 sv = *reinterpret_cast<const uint2*>(ex.w2_svh + col);
+                const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_svh + col));
                 const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
                 const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
                 sum0 = fmaf(v0 * __low2float(s0),  wt, sum0);
@@ -1297,7 +1327,7 @@ void nemochonk_exl3_moe_group_experts_and_prerot_kernel(
     const int col  = (kb << 7) + (lane << 2);
 
     const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(tok) * static_cast<size_t>(L) + col);
-    const uint2 sv  = *reinterpret_cast<const uint2*>(ex.w1_suh + col);
+    const uint2 sv  = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_suh + col));
     const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
     const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
 
@@ -1711,8 +1741,8 @@ __device__ __forceinline__ void nc_dq8_2bit_vara(
     uint32_t sh,
     uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3)
 {
-    const uint32_t u_lo = hf::ld_weight<NT>(tile_ptr + i_lo);
-    const uint32_t u_hi = hf::ld_weight<NT>(tile_ptr + i_hi);
+    const uint32_t u_lo = nc_exl3_ld_weight_global<NT>(tile_ptr + i_lo);
+    const uint32_t u_hi = nc_exl3_ld_weight_global<NT>(tile_ptr + i_hi);
     nc_dq8_2bit_from_words(u_lo, u_hi, sh, a0, a1, a2, a3);
 }
 
@@ -1846,15 +1876,15 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop(
                 acc1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1));
             };
             if (n_kt >= 2) {
-                uint32_t lo0 = hf::ld_weight<NT>(wp + i_lo);
-                uint32_t hi0 = hf::ld_weight<NT>(wp + i_hi);
+                uint32_t lo0 = nc_exl3_ld_weight_global<NT>(wp + i_lo);
+                uint32_t hi0 = nc_exl3_ld_weight_global<NT>(wp + i_hi);
                 wp += kt_stride;
-                uint32_t lo1 = hf::ld_weight<NT>(wp + i_lo);
-                uint32_t hi1 = hf::ld_weight<NT>(wp + i_hi);
+                uint32_t lo1 = nc_exl3_ld_weight_global<NT>(wp + i_lo);
+                uint32_t hi1 = nc_exl3_ld_weight_global<NT>(wp + i_hi);
                 wp += kt_stride;
                 for (int kt = 0; kt + 2 < n_kt; ++kt) {
-                    const uint32_t lo2 = hf::ld_weight<NT>(wp + i_lo);
-                    const uint32_t hi2 = hf::ld_weight<NT>(wp + i_hi);
+                    const uint32_t lo2 = nc_exl3_ld_weight_global<NT>(wp + i_lo);
+                    const uint32_t hi2 = nc_exl3_ld_weight_global<NT>(wp + i_hi);
                     wp += kt_stride;
                     consume_vara(lo0, hi0);
                     lo0 = lo1; hi0 = hi1;
@@ -1863,7 +1893,7 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop(
                 consume_vara(lo0, hi0);
                 consume_vara(lo1, hi1);
             } else if (n_kt == 1) {
-                consume_vara(hf::ld_weight<NT>(wp + i_lo), hf::ld_weight<NT>(wp + i_hi));
+                consume_vara(nc_exl3_ld_weight_global<NT>(wp + i_lo), nc_exl3_ld_weight_global<NT>(wp + i_hi));
             }
             return;
         }
@@ -1887,12 +1917,12 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop(
         };
 
         if (n_pairs >= 2) {
-            uint32_t reg0 = hf::ld_weight<NT>(wp + lane_off);
+            uint32_t reg0 = nc_exl3_ld_weight_global<NT>(wp + lane_off);
             wp += pair_stride;
-            uint32_t reg1 = hf::ld_weight<NT>(wp + lane_off);
+            uint32_t reg1 = nc_exl3_ld_weight_global<NT>(wp + lane_off);
             wp += pair_stride;
             for (int p = 0; p + 2 < n_pairs; ++p) {
-                const uint32_t reg2 = hf::ld_weight<NT>(wp + lane_off);
+                const uint32_t reg2 = nc_exl3_ld_weight_global<NT>(wp + lane_off);
                 wp += pair_stride;
                 consume_pair(reg0);
                 reg0 = reg1;
@@ -1901,11 +1931,11 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop(
             consume_pair(reg0);
             consume_pair(reg1);
         } else if (n_pairs == 1) {
-            consume_pair(hf::ld_weight<NT>(wp + lane_off));
+            consume_pair(nc_exl3_ld_weight_global<NT>(wp + lane_off));
         }
         if ((k_end - k_start) & 1) {
             const uint32_t* wp_tail = trellis_u32 + (static_cast<size_t>(k_end - 1) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt)) * static_cast<size_t>(TILE_U32);
-            const uint32_t reg_b = (lane < 16) ? hf::ld_weight<NT>(wp_tail + lane) : 0u;
+            const uint32_t reg_b = (lane < 16) ? nc_exl3_ld_weight_global<NT>(wp_tail + lane) : 0u;
             uint32_t a0, a1, a2, a3;
             hf::dq8_mul1_2bit_reg_mma_a(reg_b, lane, a0, a1, a2, a3);
             const uint32_t x0 = __ldg(x_u32);
@@ -1920,14 +1950,14 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop(
         const hf::Dq3LaneMeta m3(lane);
         const int n_tiles_k = k_end - k_start;
         if (n_tiles_k > 0) {
-            uint32_t u0 = hf::ld_weight<NT>(wp + m3.idx0);
-            uint32_t u1 = hf::ld_weight<NT>(wp + m3.idx1);
-            uint32_t u2 = hf::ld_weight<NT>(wp + m3.idx2);
+            uint32_t u0 = nc_exl3_ld_weight_global<NT>(wp + m3.idx0);
+            uint32_t u1 = nc_exl3_ld_weight_global<NT>(wp + m3.idx1);
+            uint32_t u2 = nc_exl3_ld_weight_global<NT>(wp + m3.idx2);
             wp += kt_stride;
             for (int i = 0; i + 1 < n_tiles_k; ++i) {
-                const uint32_t nu0 = hf::ld_weight<NT>(wp + m3.idx0);
-                const uint32_t nu1 = hf::ld_weight<NT>(wp + m3.idx1);
-                const uint32_t nu2 = hf::ld_weight<NT>(wp + m3.idx2);
+                const uint32_t nu0 = nc_exl3_ld_weight_global<NT>(wp + m3.idx0);
+                const uint32_t nu1 = nc_exl3_ld_weight_global<NT>(wp + m3.idx1);
+                const uint32_t nu2 = nc_exl3_ld_weight_global<NT>(wp + m3.idx2);
                 wp += kt_stride;
                 const uint32_t x0 = __ldg(x_u32);
                 const uint32_t x1 = __ldg(x_u32 + 4);
@@ -1955,12 +1985,12 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop(
         const uint32_t sh   = (p15 >> 10) & 31u;
         const int n_tiles_k = k_end - k_start;
         if (n_tiles_k > 0) {
-            uint32_t u0 = hf::ld_weight<NT>(wp + off0);
-            uint32_t u1 = hf::ld_weight<NT>(wp + off1);
+            uint32_t u0 = nc_exl3_ld_weight_global<NT>(wp + off0);
+            uint32_t u1 = nc_exl3_ld_weight_global<NT>(wp + off1);
             wp += kt_stride;
             for (int i = 0; i + 1 < n_tiles_k; ++i) {
-                const uint32_t nu0 = hf::ld_weight<NT>(wp + off0);
-                const uint32_t nu1 = hf::ld_weight<NT>(wp + off1);
+                const uint32_t nu0 = nc_exl3_ld_weight_global<NT>(wp + off0);
+                const uint32_t nu1 = nc_exl3_ld_weight_global<NT>(wp + off1);
                 wp += kt_stride;
                 const uint32_t x0 = __ldg(x_u32);
                 const uint32_t x1 = __ldg(x_u32 + 4);
@@ -1986,10 +2016,10 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop(
         const uint32_t s7 = (p0 >> 10) & 31u;
         const uint32_t s3 = (p0 >> 25) & 31u;
         auto fetch_25 = [&](const uint32_t* p, uint32_t& a7, uint32_t& b7, uint32_t& a3w, uint32_t& b3w) {
-            a7  = hf::ld_weight<NT>(p + (p0 & 31u));
-            b7  = hf::ld_weight<NT>(p + ((p0 >> 5) & 31u));
-            a3w = hf::ld_weight<NT>(p + ((p0 >> 15) & 31u));
-            b3w = hf::ld_weight<NT>(p + ((p0 >> 20) & 31u));
+            a7  = nc_exl3_ld_weight_global<NT>(p + (p0 & 31u));
+            b7  = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 5) & 31u));
+            a3w = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 15) & 31u));
+            b3w = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 20) & 31u));
         };
         const int n_tiles_k = k_end - k_start;
         if (n_tiles_k > 0) {
@@ -2069,15 +2099,15 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_m1(
                 acc1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1));
             };
             if (total_kt >= 2) {
-                uint32_t lo0 = HAS_PRE ? pre_reg0 : hf::ld_weight<NT>(wp + i_lo);
-                uint32_t hi0 = HAS_PRE ? pre_reg1 : hf::ld_weight<NT>(wp + i_hi);
+                uint32_t lo0 = HAS_PRE ? pre_reg0 : nc_exl3_ld_weight_global<NT>(wp + i_lo);
+                uint32_t hi0 = HAS_PRE ? pre_reg1 : nc_exl3_ld_weight_global<NT>(wp + i_hi);
                 wp += kt_stride;
-                uint32_t lo1 = hf::ld_weight<NT>(wp + i_lo);
-                uint32_t hi1 = hf::ld_weight<NT>(wp + i_hi);
+                uint32_t lo1 = nc_exl3_ld_weight_global<NT>(wp + i_lo);
+                uint32_t hi1 = nc_exl3_ld_weight_global<NT>(wp + i_hi);
                 wp += kt_stride;
                 for (int kt = 0; kt + 2 < total_kt; ++kt) {
-                    const uint32_t lo2 = hf::ld_weight<NT>(wp + i_lo);
-                    const uint32_t hi2 = hf::ld_weight<NT>(wp + i_hi);
+                    const uint32_t lo2 = nc_exl3_ld_weight_global<NT>(wp + i_lo);
+                    const uint32_t hi2 = nc_exl3_ld_weight_global<NT>(wp + i_hi);
                     wp += kt_stride;
                     consume_vara(lo0, hi0);
                     lo0 = lo1; hi0 = hi1;
@@ -2086,8 +2116,8 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_m1(
                 consume_vara(lo0, hi0);
                 consume_vara(lo1, hi1);
             } else if (total_kt == 1) {
-                consume_vara(HAS_PRE ? pre_reg0 : hf::ld_weight<NT>(wp + i_lo),
-                             HAS_PRE ? pre_reg1 : hf::ld_weight<NT>(wp + i_hi));
+                consume_vara(HAS_PRE ? pre_reg0 : nc_exl3_ld_weight_global<NT>(wp + i_lo),
+                             HAS_PRE ? pre_reg1 : nc_exl3_ld_weight_global<NT>(wp + i_hi));
             }
             return;
         }
@@ -2112,12 +2142,12 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_m1(
         };
 
         if (n_pairs >= 2) {
-            uint32_t reg0 = HAS_PRE ? pre_reg0 : hf::ld_weight<NT>(wp + lane_off);
+            uint32_t reg0 = HAS_PRE ? pre_reg0 : nc_exl3_ld_weight_global<NT>(wp + lane_off);
             wp += pair_stride;
-            uint32_t reg1 = hf::ld_weight<NT>(wp + lane_off);
+            uint32_t reg1 = nc_exl3_ld_weight_global<NT>(wp + lane_off);
             wp += pair_stride;
             for (int p = 0; p + 2 < n_pairs; ++p) {
-                const uint32_t reg2 = hf::ld_weight<NT>(wp + lane_off);
+                const uint32_t reg2 = nc_exl3_ld_weight_global<NT>(wp + lane_off);
                 wp += pair_stride;
                 consume_pair(reg0);
                 reg0 = reg1;
@@ -2126,7 +2156,7 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_m1(
             consume_pair(reg0);
             consume_pair(reg1);
         } else if (n_pairs == 1) {
-            consume_pair(HAS_PRE ? pre_reg0 : hf::ld_weight<NT>(wp + lane_off));
+            consume_pair(HAS_PRE ? pre_reg0 : nc_exl3_ld_weight_global<NT>(wp + lane_off));
         }
         return;
     }
@@ -2134,14 +2164,14 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_m1(
     if constexpr (K_BITS == 3) {
         const hf::Dq3LaneMeta m3(lane);
         if (total_kt > 0) {
-            uint32_t u0 = hf::ld_weight<NT>(wp + m3.idx0);
-            uint32_t u1 = hf::ld_weight<NT>(wp + m3.idx1);
-            uint32_t u2 = hf::ld_weight<NT>(wp + m3.idx2);
+            uint32_t u0 = nc_exl3_ld_weight_global<NT>(wp + m3.idx0);
+            uint32_t u1 = nc_exl3_ld_weight_global<NT>(wp + m3.idx1);
+            uint32_t u2 = nc_exl3_ld_weight_global<NT>(wp + m3.idx2);
             wp += kt_stride;
             for (int kt = 0; kt + 1 < total_kt; ++kt) {
-                const uint32_t nu0 = hf::ld_weight<NT>(wp + m3.idx0);
-                const uint32_t nu1 = hf::ld_weight<NT>(wp + m3.idx1);
-                const uint32_t nu2 = hf::ld_weight<NT>(wp + m3.idx2);
+                const uint32_t nu0 = nc_exl3_ld_weight_global<NT>(wp + m3.idx0);
+                const uint32_t nu1 = nc_exl3_ld_weight_global<NT>(wp + m3.idx1);
+                const uint32_t nu2 = nc_exl3_ld_weight_global<NT>(wp + m3.idx2);
                 wp += kt_stride;
                 uint32_t a0, a1, a2, a3;
                 nc_dq8_3bit_from_regs(u0, u1, u2, m3.sh, a0, a1, a2, a3);
@@ -2171,13 +2201,13 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_m1(
             uint32_t u0, u1;
             if constexpr (HAS_PRE) { u0 = pre_reg0; u1 = pre_reg1; }
             else {
-                u0 = hf::ld_weight<NT>(wp + off0);
-                u1 = hf::ld_weight<NT>(wp + off1);
+                u0 = nc_exl3_ld_weight_global<NT>(wp + off0);
+                u1 = nc_exl3_ld_weight_global<NT>(wp + off1);
             }
             wp += kt_stride;
             for (int kt = 0; kt + 1 < total_kt; ++kt) {
-                const uint32_t nu0 = hf::ld_weight<NT>(wp + off0);
-                const uint32_t nu1 = hf::ld_weight<NT>(wp + off1);
+                const uint32_t nu0 = nc_exl3_ld_weight_global<NT>(wp + off0);
+                const uint32_t nu1 = nc_exl3_ld_weight_global<NT>(wp + off1);
                 wp += kt_stride;
                 uint32_t a0, a1, a2, a3;
                 nc_dq8_15bit_from_2u32(u0, u1, sh, a0, a1, a2, a3);
@@ -2203,10 +2233,10 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_m1(
         const uint32_t s7 = (p0 >> 10) & 31u;
         const uint32_t s3 = (p0 >> 25) & 31u;
         auto fetch_25 = [&](const uint32_t* p, uint32_t& a7, uint32_t& b7, uint32_t& a3w, uint32_t& b3w) {
-            a7  = hf::ld_weight<NT>(p + (p0 & 31u));
-            b7  = hf::ld_weight<NT>(p + ((p0 >> 5) & 31u));
-            a3w = hf::ld_weight<NT>(p + ((p0 >> 15) & 31u));
-            b3w = hf::ld_weight<NT>(p + ((p0 >> 20) & 31u));
+            a7  = nc_exl3_ld_weight_global<NT>(p + (p0 & 31u));
+            b7  = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 5) & 31u));
+            a3w = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 15) & 31u));
+            b3w = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 20) & 31u));
         };
         if (total_kt > 0) {
             uint32_t u0, u1, u2, u3;
@@ -2293,12 +2323,12 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_exact(
         const uint32_t sh   = (lane & 1) ? 0u : 16u;
         if constexpr (VARA2) {
             if (total_kt > 0) {
-                uint32_t lo_cur = HAS_PRE ? pre_reg0 : hf::ld_weight<NT>(wp + i_lo);
-                uint32_t hi_cur = HAS_PRE ? pre_reg1 : hf::ld_weight<NT>(wp + i_hi);
+                uint32_t lo_cur = HAS_PRE ? pre_reg0 : nc_exl3_ld_weight_global<NT>(wp + i_lo);
+                uint32_t hi_cur = HAS_PRE ? pre_reg1 : nc_exl3_ld_weight_global<NT>(wp + i_hi);
                 wp += kt_stride;
                 for (int kt = 0; kt + 1 < total_kt; ++kt) {
-                    const uint32_t lo_nxt = hf::ld_weight<NT>(wp + i_lo);
-                    const uint32_t hi_nxt = hf::ld_weight<NT>(wp + i_hi);
+                    const uint32_t lo_nxt = nc_exl3_ld_weight_global<NT>(wp + i_lo);
+                    const uint32_t hi_nxt = nc_exl3_ld_weight_global<NT>(wp + i_hi);
                     wp += kt_stride;
                     uint32_t a0, a1, a2, a3;
                     nc_dq8_2bit_from_words(lo_cur, hi_cur, sh, a0, a1, a2, a3);
@@ -2326,10 +2356,10 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_exact(
             };
 
             if (n_pairs > 0) {
-                uint32_t reg_cur = HAS_PRE ? pre_reg0 : hf::ld_weight<NT>(wp + lane_off);
+                uint32_t reg_cur = HAS_PRE ? pre_reg0 : nc_exl3_ld_weight_global<NT>(wp + lane_off);
                 wp += pair_stride;
                 for (int p = 0; p + 1 < n_pairs; ++p) {
-                    const uint32_t reg_nxt = hf::ld_weight<NT>(wp + lane_off);
+                    const uint32_t reg_nxt = nc_exl3_ld_weight_global<NT>(wp + lane_off);
                     wp += pair_stride;
                     consume_pair(reg_cur);
                     reg_cur = reg_nxt;
@@ -2340,14 +2370,14 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_exact(
     } else if constexpr (K_BITS == 3) {
         const hf::Dq3LaneMeta m3(lane);
         if (total_kt > 0) {
-            uint32_t u0 = hf::ld_weight<NT>(wp + m3.idx0);
-            uint32_t u1 = hf::ld_weight<NT>(wp + m3.idx1);
-            uint32_t u2 = hf::ld_weight<NT>(wp + m3.idx2);
+            uint32_t u0 = nc_exl3_ld_weight_global<NT>(wp + m3.idx0);
+            uint32_t u1 = nc_exl3_ld_weight_global<NT>(wp + m3.idx1);
+            uint32_t u2 = nc_exl3_ld_weight_global<NT>(wp + m3.idx2);
             wp += kt_stride;
             for (int kt = 0; kt + 1 < total_kt; ++kt) {
-                const uint32_t nu0 = hf::ld_weight<NT>(wp + m3.idx0);
-                const uint32_t nu1 = hf::ld_weight<NT>(wp + m3.idx1);
-                const uint32_t nu2 = hf::ld_weight<NT>(wp + m3.idx2);
+                const uint32_t nu0 = nc_exl3_ld_weight_global<NT>(wp + m3.idx0);
+                const uint32_t nu1 = nc_exl3_ld_weight_global<NT>(wp + m3.idx1);
+                const uint32_t nu2 = nc_exl3_ld_weight_global<NT>(wp + m3.idx2);
                 wp += kt_stride;
                 uint32_t a0, a1, a2, a3;
                 nc_dq8_3bit_from_regs(u0, u1, u2, m3.sh, a0, a1, a2, a3);
@@ -2368,13 +2398,13 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_exact(
             uint32_t u0, u1;
             if constexpr (HAS_PRE) { u0 = pre_reg0; u1 = pre_reg1; }
             else {
-                u0 = hf::ld_weight<NT>(wp + off0);
-                u1 = hf::ld_weight<NT>(wp + off1);
+                u0 = nc_exl3_ld_weight_global<NT>(wp + off0);
+                u1 = nc_exl3_ld_weight_global<NT>(wp + off1);
             }
             wp += kt_stride;
             for (int kt = 0; kt + 1 < total_kt; ++kt) {
-                const uint32_t nu0 = hf::ld_weight<NT>(wp + off0);
-                const uint32_t nu1 = hf::ld_weight<NT>(wp + off1);
+                const uint32_t nu0 = nc_exl3_ld_weight_global<NT>(wp + off0);
+                const uint32_t nu1 = nc_exl3_ld_weight_global<NT>(wp + off1);
                 wp += kt_stride;
                 uint32_t a0, a1, a2, a3;
                 nc_dq8_15bit_from_2u32(u0, u1, sh, a0, a1, a2, a3);
@@ -2391,10 +2421,10 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_exact(
         const uint32_t s7 = (p0 >> 10) & 31u;
         const uint32_t s3 = (p0 >> 25) & 31u;
         auto fetch_25 = [&](const uint32_t* p, uint32_t& a7, uint32_t& b7, uint32_t& a3w, uint32_t& b3w) {
-            a7  = hf::ld_weight<NT>(p + (p0 & 31u));
-            b7  = hf::ld_weight<NT>(p + ((p0 >> 5) & 31u));
-            a3w = hf::ld_weight<NT>(p + ((p0 >> 15) & 31u));
-            b3w = hf::ld_weight<NT>(p + ((p0 >> 20) & 31u));
+            a7  = nc_exl3_ld_weight_global<NT>(p + (p0 & 31u));
+            b7  = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 5) & 31u));
+            a3w = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 15) & 31u));
+            b3w = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 20) & 31u));
         };
         if (total_kt > 0) {
             uint32_t u0, u1, u2, u3;
@@ -2491,12 +2521,12 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_grouped(
         const uint32_t sh   = (lane & 1) ? 0u : 16u;
         if constexpr (VARA2) {
             if (total_kt > 0) {
-                uint32_t lo_cur = HAS_PRE ? pre_reg0 : hf::ld_weight<NT>(wp + i_lo);
-                uint32_t hi_cur = HAS_PRE ? pre_reg1 : hf::ld_weight<NT>(wp + i_hi);
+                uint32_t lo_cur = HAS_PRE ? pre_reg0 : nc_exl3_ld_weight_global<NT>(wp + i_lo);
+                uint32_t hi_cur = HAS_PRE ? pre_reg1 : nc_exl3_ld_weight_global<NT>(wp + i_hi);
                 wp += kt_stride;
                 for (int kt = 0; kt + 1 < total_kt; ++kt) {
-                    const uint32_t lo_nxt = hf::ld_weight<NT>(wp + i_lo);
-                    const uint32_t hi_nxt = hf::ld_weight<NT>(wp + i_hi);
+                    const uint32_t lo_nxt = nc_exl3_ld_weight_global<NT>(wp + i_lo);
+                    const uint32_t hi_nxt = nc_exl3_ld_weight_global<NT>(wp + i_hi);
                     wp += kt_stride;
                     uint32_t a0, a1, a2, a3;
                     nc_dq8_2bit_from_words(lo_cur, hi_cur, sh, a0, a1, a2, a3);
@@ -2515,10 +2545,10 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_grouped(
         const size_t pair_stride = kt_stride << 1;
         const int n_pairs = total_kt >> 1;
         if (n_pairs > 0) {
-            uint32_t reg_cur = HAS_PRE ? pre_reg0 : hf::ld_weight<NT>(wp + lane_off);
+            uint32_t reg_cur = HAS_PRE ? pre_reg0 : nc_exl3_ld_weight_global<NT>(wp + lane_off);
             wp += pair_stride;
             for (int p = 0; p + 1 < n_pairs; ++p) {
-                const uint32_t reg_nxt = hf::ld_weight<NT>(wp + lane_off);
+                const uint32_t reg_nxt = nc_exl3_ld_weight_global<NT>(wp + lane_off);
                 wp += pair_stride;
                 uint32_t a0, a1, a2, a3;
                 nc_dq8_2bit_from_pair<0>(reg_cur, i_lo, i_hi, sh, a0, a1, a2, a3);
@@ -2540,14 +2570,14 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_grouped(
     if constexpr (K_BITS == 3) {
         const hf::Dq3LaneMeta m3(lane);
         if (total_kt > 0) {
-            uint32_t u0 = hf::ld_weight<NT>(wp + m3.idx0);
-            uint32_t u1 = hf::ld_weight<NT>(wp + m3.idx1);
-            uint32_t u2 = hf::ld_weight<NT>(wp + m3.idx2);
+            uint32_t u0 = nc_exl3_ld_weight_global<NT>(wp + m3.idx0);
+            uint32_t u1 = nc_exl3_ld_weight_global<NT>(wp + m3.idx1);
+            uint32_t u2 = nc_exl3_ld_weight_global<NT>(wp + m3.idx2);
             wp += kt_stride;
             for (int kt = 0; kt + 1 < total_kt; ++kt) {
-                const uint32_t nu0 = hf::ld_weight<NT>(wp + m3.idx0);
-                const uint32_t nu1 = hf::ld_weight<NT>(wp + m3.idx1);
-                const uint32_t nu2 = hf::ld_weight<NT>(wp + m3.idx2);
+                const uint32_t nu0 = nc_exl3_ld_weight_global<NT>(wp + m3.idx0);
+                const uint32_t nu1 = nc_exl3_ld_weight_global<NT>(wp + m3.idx1);
+                const uint32_t nu2 = nc_exl3_ld_weight_global<NT>(wp + m3.idx2);
                 wp += kt_stride;
                 uint32_t a0, a1, a2, a3;
                 nc_dq8_3bit_from_regs(u0, u1, u2, m3.sh, a0, a1, a2, a3);
@@ -2571,13 +2601,13 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_grouped(
             uint32_t u0, u1;
             if constexpr (HAS_PRE) { u0 = pre_reg0; u1 = pre_reg1; }
             else {
-                u0 = hf::ld_weight<NT>(wp + off0);
-                u1 = hf::ld_weight<NT>(wp + off1);
+                u0 = nc_exl3_ld_weight_global<NT>(wp + off0);
+                u1 = nc_exl3_ld_weight_global<NT>(wp + off1);
             }
             wp += kt_stride;
             for (int kt = 0; kt + 1 < total_kt; ++kt) {
-                const uint32_t nu0 = hf::ld_weight<NT>(wp + off0);
-                const uint32_t nu1 = hf::ld_weight<NT>(wp + off1);
+                const uint32_t nu0 = nc_exl3_ld_weight_global<NT>(wp + off0);
+                const uint32_t nu1 = nc_exl3_ld_weight_global<NT>(wp + off1);
                 wp += kt_stride;
                 uint32_t a0, a1, a2, a3;
                 nc_dq8_15bit_from_2u32(u0, u1, sh, a0, a1, a2, a3);
@@ -2597,10 +2627,10 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_grouped(
         const uint32_t s7 = (p0 >> 10) & 31u;
         const uint32_t s3 = (p0 >> 25) & 31u;
         auto fetch_25 = [&](const uint32_t* p, uint32_t& a7, uint32_t& b7, uint32_t& a3w, uint32_t& b3w) {
-            a7  = hf::ld_weight<NT>(p + (p0 & 31u));
-            b7  = hf::ld_weight<NT>(p + ((p0 >> 5) & 31u));
-            a3w = hf::ld_weight<NT>(p + ((p0 >> 15) & 31u));
-            b3w = hf::ld_weight<NT>(p + ((p0 >> 20) & 31u));
+            a7  = nc_exl3_ld_weight_global<NT>(p + (p0 & 31u));
+            b7  = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 5) & 31u));
+            a3w = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 15) & 31u));
+            b3w = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 20) & 31u));
         };
         if (total_kt > 0) {
             uint32_t u0, u1, u2, u3;
@@ -2730,12 +2760,12 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_exact(
         const uint32_t sh   = (lane & 1) ? 0u : 16u;
         if constexpr (VARA2) {
             if (n_kt > 0) {
-                uint32_t lo_cur = hf::ld_weight<NT>(wp + i_lo);
-                uint32_t hi_cur = hf::ld_weight<NT>(wp + i_hi);
+                uint32_t lo_cur = nc_exl3_ld_weight_global<NT>(wp + i_lo);
+                uint32_t hi_cur = nc_exl3_ld_weight_global<NT>(wp + i_hi);
                 wp += kt_stride;
                 for (int i = 0; i + 1 < n_kt; ++i) {
-                    const uint32_t lo_nxt = hf::ld_weight<NT>(wp + i_lo);
-                    const uint32_t hi_nxt = hf::ld_weight<NT>(wp + i_hi);
+                    const uint32_t lo_nxt = nc_exl3_ld_weight_global<NT>(wp + i_lo);
+                    const uint32_t hi_nxt = nc_exl3_ld_weight_global<NT>(wp + i_hi);
                     wp += kt_stride;
                     uint32_t a0, a1, a2, a3;
                     nc_dq8_2bit_from_words(lo_cur, hi_cur, sh, a0, a1, a2, a3);
@@ -2763,10 +2793,10 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_exact(
             };
 
             if (n_pairs > 0) {
-                uint32_t reg_cur = hf::ld_weight<NT>(wp + lane_off);
+                uint32_t reg_cur = nc_exl3_ld_weight_global<NT>(wp + lane_off);
                 wp += pair_stride;
                 for (int p = 0; p + 1 < n_pairs; ++p) {
-                    const uint32_t reg_nxt = hf::ld_weight<NT>(wp + lane_off);
+                    const uint32_t reg_nxt = nc_exl3_ld_weight_global<NT>(wp + lane_off);
                     wp += pair_stride;
                     consume_pair(reg_cur, true);
                     reg_cur = reg_nxt;
@@ -2775,7 +2805,7 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_exact(
             }
             if (has_tail) {
                 const uint32_t* wp_tail = trellis_u32 + (static_cast<size_t>(k_end - 1) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt)) * static_cast<size_t>(TILE_U32);
-                const uint32_t reg_b = (lane < 16) ? hf::ld_weight<NT>(wp_tail + lane) : 0u;
+                const uint32_t reg_b = (lane < 16) ? nc_exl3_ld_weight_global<NT>(wp_tail + lane) : 0u;
                 uint32_t a0, a1, a2, a3;
                 hf::dq8_mul1_2bit_reg_mma_a(reg_b, lane, a0, a1, a2, a3);
                 dot_tile_off(a0, a1, a2, a3, 0, false);
@@ -2784,14 +2814,14 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_exact(
     } else if constexpr (K_BITS == 3) {
         const hf::Dq3LaneMeta m3(lane);
         if (n_kt > 0) {
-            uint32_t u0 = hf::ld_weight<NT>(wp + m3.idx0);
-            uint32_t u1 = hf::ld_weight<NT>(wp + m3.idx1);
-            uint32_t u2 = hf::ld_weight<NT>(wp + m3.idx2);
+            uint32_t u0 = nc_exl3_ld_weight_global<NT>(wp + m3.idx0);
+            uint32_t u1 = nc_exl3_ld_weight_global<NT>(wp + m3.idx1);
+            uint32_t u2 = nc_exl3_ld_weight_global<NT>(wp + m3.idx2);
             wp += kt_stride;
             for (int i = 0; i + 1 < n_kt; ++i) {
-                const uint32_t nu0 = hf::ld_weight<NT>(wp + m3.idx0);
-                const uint32_t nu1 = hf::ld_weight<NT>(wp + m3.idx1);
-                const uint32_t nu2 = hf::ld_weight<NT>(wp + m3.idx2);
+                const uint32_t nu0 = nc_exl3_ld_weight_global<NT>(wp + m3.idx0);
+                const uint32_t nu1 = nc_exl3_ld_weight_global<NT>(wp + m3.idx1);
+                const uint32_t nu2 = nc_exl3_ld_weight_global<NT>(wp + m3.idx2);
                 wp += kt_stride;
                 uint32_t a0, a1, a2, a3;
                 nc_dq8_3bit_from_regs(u0, u1, u2, m3.sh, a0, a1, a2, a3);
@@ -2809,12 +2839,12 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_exact(
         const uint32_t off1 = (p15 >> 5) & 31u;
         const uint32_t sh   = (p15 >> 10) & 31u;
         if (n_kt > 0) {
-            uint32_t u0 = hf::ld_weight<NT>(wp + off0);
-            uint32_t u1 = hf::ld_weight<NT>(wp + off1);
+            uint32_t u0 = nc_exl3_ld_weight_global<NT>(wp + off0);
+            uint32_t u1 = nc_exl3_ld_weight_global<NT>(wp + off1);
             wp += kt_stride;
             for (int i = 0; i + 1 < n_kt; ++i) {
-                const uint32_t nu0 = hf::ld_weight<NT>(wp + off0);
-                const uint32_t nu1 = hf::ld_weight<NT>(wp + off1);
+                const uint32_t nu0 = nc_exl3_ld_weight_global<NT>(wp + off0);
+                const uint32_t nu1 = nc_exl3_ld_weight_global<NT>(wp + off1);
                 wp += kt_stride;
                 uint32_t a0, a1, a2, a3;
                 nc_dq8_15bit_from_2u32(u0, u1, sh, a0, a1, a2, a3);
@@ -2831,10 +2861,10 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_exact(
         const uint32_t s7 = (p0 >> 10) & 31u;
         const uint32_t s3 = (p0 >> 25) & 31u;
         auto fetch_25 = [&](const uint32_t* p, uint32_t& a7, uint32_t& b7, uint32_t& a3w, uint32_t& b3w) {
-            a7  = hf::ld_weight<NT>(p + (p0 & 31u));
-            b7  = hf::ld_weight<NT>(p + ((p0 >> 5) & 31u));
-            a3w = hf::ld_weight<NT>(p + ((p0 >> 15) & 31u));
-            b3w = hf::ld_weight<NT>(p + ((p0 >> 20) & 31u));
+            a7  = nc_exl3_ld_weight_global<NT>(p + (p0 & 31u));
+            b7  = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 5) & 31u));
+            a3w = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 15) & 31u));
+            b3w = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 20) & 31u));
         };
         if (n_kt > 0) {
             uint32_t u0, u1, u2, u3;
@@ -3010,19 +3040,19 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n_exact(
         if constexpr (VARA2) {
             if (n_kt > 0) {
                 const uint32_t* wp1 = wp0 + TILE_U32;
-                uint32_t lo0 = hf::ld_weight<NT>(wp0 + i_lo);
-                uint32_t hi0 = hf::ld_weight<NT>(wp0 + i_hi);
-                uint32_t lo1 = hf::ld_weight<NT>(wp1 + i_lo);
-                uint32_t hi1 = hf::ld_weight<NT>(wp1 + i_hi);
+                uint32_t lo0 = nc_exl3_ld_weight_global<NT>(wp0 + i_lo);
+                uint32_t hi0 = nc_exl3_ld_weight_global<NT>(wp0 + i_hi);
+                uint32_t lo1 = nc_exl3_ld_weight_global<NT>(wp1 + i_lo);
+                uint32_t hi1 = nc_exl3_ld_weight_global<NT>(wp1 + i_hi);
                 wp0 += kt_stride;
                 for (int kt = 0; kt + 1 < n_kt; ++kt) {
                     uint32_t b0[CNT], b1[CNT];
                     load_and_prefetch(b0, b1, true);
                     const uint32_t* np1 = wp0 + TILE_U32;
-                    const uint32_t nlo0 = hf::ld_weight<NT>(wp0 + i_lo);
-                    const uint32_t nhi0 = hf::ld_weight<NT>(wp0 + i_hi);
-                    const uint32_t nlo1 = hf::ld_weight<NT>(np1 + i_lo);
-                    const uint32_t nhi1 = hf::ld_weight<NT>(np1 + i_hi);
+                    const uint32_t nlo0 = nc_exl3_ld_weight_global<NT>(wp0 + i_lo);
+                    const uint32_t nhi0 = nc_exl3_ld_weight_global<NT>(wp0 + i_hi);
+                    const uint32_t nlo1 = nc_exl3_ld_weight_global<NT>(np1 + i_lo);
+                    const uint32_t nhi1 = nc_exl3_ld_weight_global<NT>(np1 + i_hi);
                     wp0 += kt_stride;
                     uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
                     nc_dq8_2bit_from_words(lo0, hi0, sh, a0_0, a1_0, a2_0, a3_0);
@@ -3049,10 +3079,10 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n_exact(
             };
 
             if (n_kt >= 2) {
-                uint32_t reg0 = hf::ld_weight<NT>(wp0 + lane); wp0 += kt_stride;
-                uint32_t reg1 = hf::ld_weight<NT>(wp0 + lane); wp0 += kt_stride;
+                uint32_t reg0 = nc_exl3_ld_weight_global<NT>(wp0 + lane); wp0 += kt_stride;
+                uint32_t reg1 = nc_exl3_ld_weight_global<NT>(wp0 + lane); wp0 += kt_stride;
                 for (int kt = 0; kt + 2 < n_kt; ++kt) {
-                    const uint32_t reg2 = hf::ld_weight<NT>(wp0 + lane);
+                    const uint32_t reg2 = nc_exl3_ld_weight_global<NT>(wp0 + lane);
                     wp0 += kt_stride;
                     consume_2n(reg0, true);
                     reg0 = reg1;
@@ -3061,30 +3091,30 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n_exact(
                 consume_2n(reg0, true);
                 consume_2n(reg1, false);
             } else if (n_kt == 1) {
-                consume_2n(hf::ld_weight<NT>(wp0 + lane), false);
+                consume_2n(nc_exl3_ld_weight_global<NT>(wp0 + lane), false);
             }
         }
     } else if constexpr (K_BITS == 3) {
         const hf::Dq3LaneMeta m3(lane);
         if (n_kt > 0) {
             const uint32_t* wp1 = wp0 + TILE_U32;
-            uint32_t u0_0 = hf::ld_weight<NT>(wp0 + m3.idx0);
-            uint32_t u1_0 = hf::ld_weight<NT>(wp0 + m3.idx1);
-            uint32_t u2_0 = hf::ld_weight<NT>(wp0 + m3.idx2);
-            uint32_t u0_1 = hf::ld_weight<NT>(wp1 + m3.idx0);
-            uint32_t u1_1 = hf::ld_weight<NT>(wp1 + m3.idx1);
-            uint32_t u2_1 = hf::ld_weight<NT>(wp1 + m3.idx2);
+            uint32_t u0_0 = nc_exl3_ld_weight_global<NT>(wp0 + m3.idx0);
+            uint32_t u1_0 = nc_exl3_ld_weight_global<NT>(wp0 + m3.idx1);
+            uint32_t u2_0 = nc_exl3_ld_weight_global<NT>(wp0 + m3.idx2);
+            uint32_t u0_1 = nc_exl3_ld_weight_global<NT>(wp1 + m3.idx0);
+            uint32_t u1_1 = nc_exl3_ld_weight_global<NT>(wp1 + m3.idx1);
+            uint32_t u2_1 = nc_exl3_ld_weight_global<NT>(wp1 + m3.idx2);
             wp0 += kt_stride;
             for (int kt = 0; kt + 1 < n_kt; ++kt) {
                 uint32_t b0[CNT], b1[CNT];
                 load_and_prefetch(b0, b1, true);
                 const uint32_t* np1 = wp0 + TILE_U32;
-                const uint32_t nu0_0 = hf::ld_weight<NT>(wp0 + m3.idx0);
-                const uint32_t nu1_0 = hf::ld_weight<NT>(wp0 + m3.idx1);
-                const uint32_t nu2_0 = hf::ld_weight<NT>(wp0 + m3.idx2);
-                const uint32_t nu0_1 = hf::ld_weight<NT>(np1 + m3.idx0);
-                const uint32_t nu1_1 = hf::ld_weight<NT>(np1 + m3.idx1);
-                const uint32_t nu2_1 = hf::ld_weight<NT>(np1 + m3.idx2);
+                const uint32_t nu0_0 = nc_exl3_ld_weight_global<NT>(wp0 + m3.idx0);
+                const uint32_t nu1_0 = nc_exl3_ld_weight_global<NT>(wp0 + m3.idx1);
+                const uint32_t nu2_0 = nc_exl3_ld_weight_global<NT>(wp0 + m3.idx2);
+                const uint32_t nu0_1 = nc_exl3_ld_weight_global<NT>(np1 + m3.idx0);
+                const uint32_t nu1_1 = nc_exl3_ld_weight_global<NT>(np1 + m3.idx1);
+                const uint32_t nu2_1 = nc_exl3_ld_weight_global<NT>(np1 + m3.idx2);
                 wp0 += kt_stride;
                 uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
                 nc_dq8_3bit_from_regs(u0_0, u1_0, u2_0, m3.sh, a0_0, a1_0, a2_0, a3_0);
@@ -3107,19 +3137,19 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n_exact(
         const uint32_t sh   = (p15 >> 10) & 31u;
         if (n_kt > 0) {
             const uint32_t* wp1 = wp0 + TILE_U32;
-            uint32_t u0_0 = hf::ld_weight<NT>(wp0 + off0);
-            uint32_t u1_0 = hf::ld_weight<NT>(wp0 + off1);
-            uint32_t u0_1 = hf::ld_weight<NT>(wp1 + off0);
-            uint32_t u1_1 = hf::ld_weight<NT>(wp1 + off1);
+            uint32_t u0_0 = nc_exl3_ld_weight_global<NT>(wp0 + off0);
+            uint32_t u1_0 = nc_exl3_ld_weight_global<NT>(wp0 + off1);
+            uint32_t u0_1 = nc_exl3_ld_weight_global<NT>(wp1 + off0);
+            uint32_t u1_1 = nc_exl3_ld_weight_global<NT>(wp1 + off1);
             wp0 += kt_stride;
             for (int kt = 0; kt + 1 < n_kt; ++kt) {
                 uint32_t b0[CNT], b1[CNT];
                 load_and_prefetch(b0, b1, true);
                 const uint32_t* np1 = wp0 + TILE_U32;
-                const uint32_t nu0_0 = hf::ld_weight<NT>(wp0 + off0);
-                const uint32_t nu1_0 = hf::ld_weight<NT>(wp0 + off1);
-                const uint32_t nu0_1 = hf::ld_weight<NT>(np1 + off0);
-                const uint32_t nu1_1 = hf::ld_weight<NT>(np1 + off1);
+                const uint32_t nu0_0 = nc_exl3_ld_weight_global<NT>(wp0 + off0);
+                const uint32_t nu1_0 = nc_exl3_ld_weight_global<NT>(wp0 + off1);
+                const uint32_t nu0_1 = nc_exl3_ld_weight_global<NT>(np1 + off0);
+                const uint32_t nu1_1 = nc_exl3_ld_weight_global<NT>(np1 + off1);
                 wp0 += kt_stride;
                 uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
                 nc_dq8_15bit_from_2u32(u0_0, u1_0, sh, a0_0, a1_0, a2_0, a3_0);
@@ -3140,10 +3170,10 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n_exact(
         const uint32_t s7 = (p0 >> 10) & 31u;
         const uint32_t s3 = (p0 >> 25) & 31u;
         auto fetch_25 = [&](const uint32_t* p, uint32_t& a7, uint32_t& b7, uint32_t& a3w, uint32_t& b3w) {
-            a7  = hf::ld_weight<NT>(p + (p0 & 31u));
-            b7  = hf::ld_weight<NT>(p + ((p0 >> 5) & 31u));
-            a3w = hf::ld_weight<NT>(p + ((p0 >> 15) & 31u));
-            b3w = hf::ld_weight<NT>(p + ((p0 >> 20) & 31u));
+            a7  = nc_exl3_ld_weight_global<NT>(p + (p0 & 31u));
+            b7  = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 5) & 31u));
+            a3w = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 15) & 31u));
+            b3w = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 20) & 31u));
         };
         if (n_kt > 0) {
             const uint32_t* wp1 = wp0 + TILE_U32;
@@ -4775,20 +4805,6 @@ __device__ __forceinline__ void nc_exl3_db_sched_fence() {
 #endif
 }
 
-// Pointers read out of Exl3MoeExpertDev have no known address space, so LLVM emits flat_load for
-// them. Flat loads also count in lgkmcnt, which makes the LDS reads feeding the WMMAs wait for the
-// weight fetches. Expert data is always global memory; say so and get global_load.
-template <typename T>
-__device__ __forceinline__ const T* nc_exl3_as_global(const T* p) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    // Via an integer: LLVM folds a direct flat -> global -> flat cast pair away again.
-    using GlobalPtr = const __attribute__((address_space(1))) T*;
-    return (const T*)(GlobalPtr)reinterpret_cast<uintptr_t>(p);
-#else
-    return p;
-#endif
-}
-
 // A register with unspecified contents (no instruction, no undefined behaviour).
 template <typename T>
 __device__ __forceinline__ T nc_exl3_undef_reg() {
@@ -6271,7 +6287,7 @@ void nemochonk_exl3_moe_w1_fused_m1_kernel(
     const int n_tiles  = FF >> 4;
     const int total_kt = L >> 4;
     const int nt       = (nb << 3) + warp;
-    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(ex.w1_trellis);
+    const uint32_t* trellis_u32 = nc_exl3_as_global(reinterpret_cast<const uint32_t*>(ex.w1_trellis));
 
     // Prologue 2-bit weight prefetch BEFORE Step-A WHT-128 & __syncthreads()!
     // Prologue weight prefetch BEFORE Step-A WHT-128 & __syncthreads() (2b, 1.5b, 2.5b)!
@@ -6281,12 +6297,12 @@ void nemochonk_exl3_moe_w1_fused_m1_kernel(
             if constexpr (VARA2) {
                 const uint32_t i_lo = static_cast<uint32_t>(lane >> 1);
                 const uint32_t i_hi = (i_lo + 15u) & 15u;
-                pre_reg0 = hf::ld_weight<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + i_lo);
-                pre_reg1 = hf::ld_weight<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + i_hi);
+                pre_reg0 = nc_exl3_ld_weight_global<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + i_lo);
+                pre_reg1 = nc_exl3_ld_weight_global<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + i_hi);
             } else {
                 const size_t kt_stride_2b = static_cast<size_t>(n_tiles) * 16ULL;
                 const size_t lane_off_2b = ((lane >= 16) ? kt_stride_2b : 0ULL) + static_cast<size_t>(lane & 15);
-                pre_reg0 = hf::ld_weight<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + lane_off_2b);
+                pre_reg0 = nc_exl3_ld_weight_global<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + lane_off_2b);
             }
         }
     }
@@ -6294,18 +6310,18 @@ void nemochonk_exl3_moe_w1_fused_m1_kernel(
         if (BITS_MODE == 15 || ex.w1_bits == 15) {
             const uint32_t p15 = nc_pack_bf15_meta(lane);
             const uint32_t* p15_wp = trellis_u32 + static_cast<size_t>(nt) * 12ULL;
-            pre_reg0 = hf::ld_weight<NT>(p15_wp + (p15 & 31u));
-            pre_reg1 = hf::ld_weight<NT>(p15_wp + ((p15 >> 5) & 31u));
+            pre_reg0 = nc_exl3_ld_weight_global<NT>(p15_wp + (p15 & 31u));
+            pre_reg1 = nc_exl3_ld_weight_global<NT>(p15_wp + ((p15 >> 5) & 31u));
         }
     }
     if constexpr (BITS_MODE == 253) {
         if (ex.w1_bits == 25) {
             const uint32_t p0 = hf::DqHalfLaneMeta<2>(lane).p0;
             const uint32_t* p25_wp = trellis_u32 + static_cast<size_t>(nt) * 20ULL;
-            pre_reg0 = hf::ld_weight<NT>(p25_wp + (p0 & 31u));
-            pre_reg1 = hf::ld_weight<NT>(p25_wp + ((p0 >> 5) & 31u));
-            pre_reg2 = hf::ld_weight<NT>(p25_wp + ((p0 >> 15) & 31u));
-            pre_reg3 = hf::ld_weight<NT>(p25_wp + ((p0 >> 20) & 31u));
+            pre_reg0 = nc_exl3_ld_weight_global<NT>(p25_wp + (p0 & 31u));
+            pre_reg1 = nc_exl3_ld_weight_global<NT>(p25_wp + ((p0 >> 5) & 31u));
+            pre_reg2 = nc_exl3_ld_weight_global<NT>(p25_wp + ((p0 >> 15) & 31u));
+            pre_reg3 = nc_exl3_ld_weight_global<NT>(p25_wp + ((p0 >> 20) & 31u));
         }
     }
 
@@ -6314,7 +6330,7 @@ void nemochonk_exl3_moe_w1_fused_m1_kernel(
     for (int kb = warp; kb < k_blks; kb += 8) {
         const int col = (kb << 7) + (lane << 2);
         const float4 xf = *reinterpret_cast<const float4*>(x_f32 + col);
-        const uint2 sv  = *reinterpret_cast<const uint2*>(ex.w1_suh + col);
+        const uint2 sv  = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_suh + col));
         const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
         const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
         float v0 = xf.x * __low2float(s0);
@@ -6395,8 +6411,8 @@ void nemochonk_exl3_moe_w1_fused_m1_kernel(
         float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
         hf::wht128_warp_f32(v0, v1, v2, v3, lane);
 
-        const uint2 sv = *reinterpret_cast<const uint2*>(ex.w1_svh + col);
-        const uint2 du = *reinterpret_cast<const uint2*>(ex.w2_suh + col);
+        const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_svh + col));
+        const uint2 du = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_suh + col));
         const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
         const half2 u0 = *reinterpret_cast<const half2*>(&du.x), u1 = *reinterpret_cast<const half2*>(&du.y);
 
@@ -6448,7 +6464,7 @@ void nemochonk_exl3_moe_w1_fused_uniq1_kernel(
     const int n_tiles  = FF >> 4;
     const int total_kt = L >> 4;
     const int nt       = (nb << 3) + warp;
-    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(ex.w1_trellis);
+    const uint32_t* trellis_u32 = nc_exl3_as_global(reinterpret_cast<const uint32_t*>(ex.w1_trellis));
 
     // Prologue weight prefetch BEFORE Step-A WHT-128 & __syncthreads() (2b, 1.5b, 2.5b)!
     uint32_t pre_reg0 = 0u, pre_reg1 = 0u, pre_reg2 = 0u, pre_reg3 = 0u;
@@ -6457,12 +6473,12 @@ void nemochonk_exl3_moe_w1_fused_uniq1_kernel(
             if constexpr (VARA2) {
                 const uint32_t i_lo = static_cast<uint32_t>(lane >> 1);
                 const uint32_t i_hi = (i_lo + 15u) & 15u;
-                pre_reg0 = hf::ld_weight<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + i_lo);
-                pre_reg1 = hf::ld_weight<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + i_hi);
+                pre_reg0 = nc_exl3_ld_weight_global<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + i_lo);
+                pre_reg1 = nc_exl3_ld_weight_global<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + i_hi);
             } else {
                 const size_t kt_stride_2b = static_cast<size_t>(n_tiles) * 16ULL;
                 const size_t lane_off_2b = ((lane >= 16) ? kt_stride_2b : 0ULL) + static_cast<size_t>(lane & 15);
-                pre_reg0 = hf::ld_weight<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + lane_off_2b);
+                pre_reg0 = nc_exl3_ld_weight_global<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + lane_off_2b);
             }
         }
     }
@@ -6470,18 +6486,18 @@ void nemochonk_exl3_moe_w1_fused_uniq1_kernel(
         if (BITS_MODE == 15 || ex.w1_bits == 15) {
             const uint32_t p15 = nc_pack_bf15_meta(lane);
             const uint32_t* p15_wp = trellis_u32 + static_cast<size_t>(nt) * 12ULL;
-            pre_reg0 = hf::ld_weight<NT>(p15_wp + (p15 & 31u));
-            pre_reg1 = hf::ld_weight<NT>(p15_wp + ((p15 >> 5) & 31u));
+            pre_reg0 = nc_exl3_ld_weight_global<NT>(p15_wp + (p15 & 31u));
+            pre_reg1 = nc_exl3_ld_weight_global<NT>(p15_wp + ((p15 >> 5) & 31u));
         }
     }
     if constexpr (BITS_MODE == 253) {
         if (ex.w1_bits == 25) {
             const uint32_t p0 = hf::DqHalfLaneMeta<2>(lane).p0;
             const uint32_t* p25_wp = trellis_u32 + static_cast<size_t>(nt) * 20ULL;
-            pre_reg0 = hf::ld_weight<NT>(p25_wp + (p0 & 31u));
-            pre_reg1 = hf::ld_weight<NT>(p25_wp + ((p0 >> 5) & 31u));
-            pre_reg2 = hf::ld_weight<NT>(p25_wp + ((p0 >> 15) & 31u));
-            pre_reg3 = hf::ld_weight<NT>(p25_wp + ((p0 >> 20) & 31u));
+            pre_reg0 = nc_exl3_ld_weight_global<NT>(p25_wp + (p0 & 31u));
+            pre_reg1 = nc_exl3_ld_weight_global<NT>(p25_wp + ((p0 >> 5) & 31u));
+            pre_reg2 = nc_exl3_ld_weight_global<NT>(p25_wp + ((p0 >> 15) & 31u));
+            pre_reg3 = nc_exl3_ld_weight_global<NT>(p25_wp + ((p0 >> 20) & 31u));
         }
     }
 
@@ -6499,7 +6515,7 @@ void nemochonk_exl3_moe_w1_fused_uniq1_kernel(
         for (int kb = warp; kb < k_blks; kb += 8) {
             const int col = (kb << 7) + (lane << 2);
             const float4 xf = *reinterpret_cast<const float4*>(x_row + col);
-            const uint2 sv  = *reinterpret_cast<const uint2*>(ex.w1_suh + col);
+            const uint2 sv  = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_suh + col));
             const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
             const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
             float v0 = xf.x * __low2float(s0);
@@ -6568,8 +6584,8 @@ void nemochonk_exl3_moe_w1_fused_uniq1_kernel(
         float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
         hf::wht128_warp_f32(v0, v1, v2, v3, lane);
 
-        const uint2 sv = *reinterpret_cast<const uint2*>(ex.w1_svh + col);
-        const uint2 du = *reinterpret_cast<const uint2*>(ex.w2_suh + col);
+        const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_svh + col));
+        const uint2 du = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_suh + col));
         const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
         const half2 u0 = *reinterpret_cast<const half2*>(&du.x), u1 = *reinterpret_cast<const half2*>(&du.y);
 
@@ -6621,7 +6637,7 @@ void nemochonk_exl3_moe_w1_fused_grouped_kernel(
     const int n_tiles  = FF >> 4;
     const int total_kt = L >> 4;
     const int nt       = (nb << 3) + warp;
-    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(ex.w1_trellis);
+    const uint32_t* trellis_u32 = nc_exl3_as_global(reinterpret_cast<const uint32_t*>(ex.w1_trellis));
 
     // Prologue 2-bit weight prefetch BEFORE Step-A WHT-128 & __syncthreads()!
     // Prologue weight prefetch BEFORE Step-A WHT-128 & __syncthreads() (2b, 1.5b, 2.5b)!
@@ -6631,12 +6647,12 @@ void nemochonk_exl3_moe_w1_fused_grouped_kernel(
             if constexpr (VARA2) {
                 const uint32_t i_lo = static_cast<uint32_t>(lane >> 1);
                 const uint32_t i_hi = (i_lo + 15u) & 15u;
-                pre_reg0 = hf::ld_weight<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + i_lo);
-                pre_reg1 = hf::ld_weight<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + i_hi);
+                pre_reg0 = nc_exl3_ld_weight_global<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + i_lo);
+                pre_reg1 = nc_exl3_ld_weight_global<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + i_hi);
             } else {
                 const size_t kt_stride_2b = static_cast<size_t>(n_tiles) * 16ULL;
                 const size_t lane_off_2b = ((lane >= 16) ? kt_stride_2b : 0ULL) + static_cast<size_t>(lane & 15);
-                pre_reg0 = hf::ld_weight<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + lane_off_2b);
+                pre_reg0 = nc_exl3_ld_weight_global<NT>(trellis_u32 + static_cast<size_t>(nt) * 16ULL + lane_off_2b);
             }
         }
     }
@@ -6644,18 +6660,18 @@ void nemochonk_exl3_moe_w1_fused_grouped_kernel(
         if (BITS_MODE == 15 || ex.w1_bits == 15) {
             const uint32_t p15 = nc_pack_bf15_meta(lane);
             const uint32_t* p15_wp = trellis_u32 + static_cast<size_t>(nt) * 12ULL;
-            pre_reg0 = hf::ld_weight<NT>(p15_wp + (p15 & 31u));
-            pre_reg1 = hf::ld_weight<NT>(p15_wp + ((p15 >> 5) & 31u));
+            pre_reg0 = nc_exl3_ld_weight_global<NT>(p15_wp + (p15 & 31u));
+            pre_reg1 = nc_exl3_ld_weight_global<NT>(p15_wp + ((p15 >> 5) & 31u));
         }
     }
     if constexpr (BITS_MODE == 253) {
         if (ex.w1_bits == 25) {
             const uint32_t p0 = hf::DqHalfLaneMeta<2>(lane).p0;
             const uint32_t* p25_wp = trellis_u32 + static_cast<size_t>(nt) * 20ULL;
-            pre_reg0 = hf::ld_weight<NT>(p25_wp + (p0 & 31u));
-            pre_reg1 = hf::ld_weight<NT>(p25_wp + ((p0 >> 5) & 31u));
-            pre_reg2 = hf::ld_weight<NT>(p25_wp + ((p0 >> 15) & 31u));
-            pre_reg3 = hf::ld_weight<NT>(p25_wp + ((p0 >> 20) & 31u));
+            pre_reg0 = nc_exl3_ld_weight_global<NT>(p25_wp + (p0 & 31u));
+            pre_reg1 = nc_exl3_ld_weight_global<NT>(p25_wp + ((p0 >> 5) & 31u));
+            pre_reg2 = nc_exl3_ld_weight_global<NT>(p25_wp + ((p0 >> 15) & 31u));
+            pre_reg3 = nc_exl3_ld_weight_global<NT>(p25_wp + ((p0 >> 20) & 31u));
         }
     }
 
@@ -6687,7 +6703,7 @@ void nemochonk_exl3_moe_w1_fused_grouped_kernel(
             const int col = (kb << 7) + (lane << 2);
 
             const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(tok) * static_cast<size_t>(L) + col);
-            const uint2 sv  = *reinterpret_cast<const uint2*>(ex.w1_suh + col);
+            const uint2 sv  = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_suh + col));
             const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
             const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
             float v0 = xf.x * __low2float(s0);
@@ -6813,8 +6829,8 @@ void nemochonk_exl3_moe_w1_fused_grouped_kernel(
         float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
         hf::wht128_warp_f32(v0, v1, v2, v3, lane);
 
-        const uint2 sv = *reinterpret_cast<const uint2*>(ex.w1_svh + col);
-        const uint2 du = *reinterpret_cast<const uint2*>(ex.w2_suh + col);
+        const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_svh + col));
+        const uint2 du = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_suh + col));
         const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
         const half2 u0 = *reinterpret_cast<const half2*>(&du.x), u1 = *reinterpret_cast<const half2*>(&du.y);
 
@@ -6892,7 +6908,7 @@ void nemochonk_exl3_moe_w2_splitk_grouped_kernel(
         }
 
         if (nt < n_tiles) {
-            const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(ex.w2_trellis);
+            const uint32_t* trellis_u32 = nc_exl3_as_global(reinterpret_cast<const uint32_t*>(ex.w2_trellis));
             float acc0[MAX_M], acc1[MAX_M];
 #pragma unroll
             for (int m = 0; m < MAX_M; ++m) {
@@ -7035,20 +7051,20 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n(
         if constexpr (VARA2) {
             if (n_kt > 0) {
                 const uint32_t* wp1 = wp0 + TILE_U32;
-                uint32_t lo0 = hf::ld_weight<NT>(wp0 + i_lo);
-                uint32_t hi0 = hf::ld_weight<NT>(wp0 + i_hi);
-                uint32_t lo1 = hf::ld_weight<NT>(wp1 + i_lo);
-                uint32_t hi1 = hf::ld_weight<NT>(wp1 + i_hi);
+                uint32_t lo0 = nc_exl3_ld_weight_global<NT>(wp0 + i_lo);
+                uint32_t hi0 = nc_exl3_ld_weight_global<NT>(wp0 + i_hi);
+                uint32_t lo1 = nc_exl3_ld_weight_global<NT>(wp1 + i_lo);
+                uint32_t hi1 = nc_exl3_ld_weight_global<NT>(wp1 + i_hi);
                 wp0 += kt_stride;
                 for (int kt = 0; kt + 1 < n_kt; ++kt) {
                     const uint32_t x0 = __ldg(x_u32);
                     const uint32_t x1 = __ldg(x_u32 + 4);
                     x_u32 += 8;
                     const uint32_t* np1 = wp0 + TILE_U32;
-                    const uint32_t nlo0 = hf::ld_weight<NT>(wp0 + i_lo);
-                    const uint32_t nhi0 = hf::ld_weight<NT>(wp0 + i_hi);
-                    const uint32_t nlo1 = hf::ld_weight<NT>(np1 + i_lo);
-                    const uint32_t nhi1 = hf::ld_weight<NT>(np1 + i_hi);
+                    const uint32_t nlo0 = nc_exl3_ld_weight_global<NT>(wp0 + i_lo);
+                    const uint32_t nhi0 = nc_exl3_ld_weight_global<NT>(wp0 + i_hi);
+                    const uint32_t nlo1 = nc_exl3_ld_weight_global<NT>(np1 + i_lo);
+                    const uint32_t nhi1 = nc_exl3_ld_weight_global<NT>(np1 + i_hi);
                     wp0 += kt_stride;
                     uint32_t a0, a1, a2, a3;
                     nc_dq8_2bit_from_words(lo0, hi0, sh, a0, a1, a2, a3);
@@ -7087,10 +7103,10 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n(
         };
 
         if (n_kt >= 2) {
-            uint32_t reg0 = hf::ld_weight<NT>(wp0 + lane); wp0 += kt_stride;
-            uint32_t reg1 = hf::ld_weight<NT>(wp0 + lane); wp0 += kt_stride;
+            uint32_t reg0 = nc_exl3_ld_weight_global<NT>(wp0 + lane); wp0 += kt_stride;
+            uint32_t reg1 = nc_exl3_ld_weight_global<NT>(wp0 + lane); wp0 += kt_stride;
             for (int kt = 0; kt + 2 < n_kt; ++kt) {
-                const uint32_t reg2 = hf::ld_weight<NT>(wp0 + lane);
+                const uint32_t reg2 = nc_exl3_ld_weight_global<NT>(wp0 + lane);
                 wp0 += kt_stride;
                 consume_2n(reg0);
                 reg0 = reg1;
@@ -7099,7 +7115,7 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n(
             consume_2n(reg0);
             consume_2n(reg1);
         } else if (n_kt == 1) {
-            consume_2n(hf::ld_weight<NT>(wp0 + lane));
+            consume_2n(nc_exl3_ld_weight_global<NT>(wp0 + lane));
         }
         return;
     }
@@ -7108,24 +7124,24 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n(
         const hf::Dq3LaneMeta m3(lane);
         if (n_kt > 0) {
             const uint32_t* wp1 = wp0 + TILE_U32;
-            uint32_t u0_0 = hf::ld_weight<NT>(wp0 + m3.idx0);
-            uint32_t u1_0 = hf::ld_weight<NT>(wp0 + m3.idx1);
-            uint32_t u2_0 = hf::ld_weight<NT>(wp0 + m3.idx2);
-            uint32_t u0_1 = hf::ld_weight<NT>(wp1 + m3.idx0);
-            uint32_t u1_1 = hf::ld_weight<NT>(wp1 + m3.idx1);
-            uint32_t u2_1 = hf::ld_weight<NT>(wp1 + m3.idx2);
+            uint32_t u0_0 = nc_exl3_ld_weight_global<NT>(wp0 + m3.idx0);
+            uint32_t u1_0 = nc_exl3_ld_weight_global<NT>(wp0 + m3.idx1);
+            uint32_t u2_0 = nc_exl3_ld_weight_global<NT>(wp0 + m3.idx2);
+            uint32_t u0_1 = nc_exl3_ld_weight_global<NT>(wp1 + m3.idx0);
+            uint32_t u1_1 = nc_exl3_ld_weight_global<NT>(wp1 + m3.idx1);
+            uint32_t u2_1 = nc_exl3_ld_weight_global<NT>(wp1 + m3.idx2);
             wp0 += kt_stride;
             for (int kt = 0; kt + 1 < n_kt; ++kt) {
                 const uint32_t x0 = __ldg(x_u32);
                 const uint32_t x1 = __ldg(x_u32 + 4);
                 x_u32 += 8;
                 const uint32_t* np1 = wp0 + TILE_U32;
-                const uint32_t nu0_0 = hf::ld_weight<NT>(wp0 + m3.idx0);
-                const uint32_t nu1_0 = hf::ld_weight<NT>(wp0 + m3.idx1);
-                const uint32_t nu2_0 = hf::ld_weight<NT>(wp0 + m3.idx2);
-                const uint32_t nu0_1 = hf::ld_weight<NT>(np1 + m3.idx0);
-                const uint32_t nu1_1 = hf::ld_weight<NT>(np1 + m3.idx1);
-                const uint32_t nu2_1 = hf::ld_weight<NT>(np1 + m3.idx2);
+                const uint32_t nu0_0 = nc_exl3_ld_weight_global<NT>(wp0 + m3.idx0);
+                const uint32_t nu1_0 = nc_exl3_ld_weight_global<NT>(wp0 + m3.idx1);
+                const uint32_t nu2_0 = nc_exl3_ld_weight_global<NT>(wp0 + m3.idx2);
+                const uint32_t nu0_1 = nc_exl3_ld_weight_global<NT>(np1 + m3.idx0);
+                const uint32_t nu1_1 = nc_exl3_ld_weight_global<NT>(np1 + m3.idx1);
+                const uint32_t nu2_1 = nc_exl3_ld_weight_global<NT>(np1 + m3.idx2);
                 wp0 += kt_stride;
                 uint32_t a0, a1, a2, a3;
                 nc_dq8_3bit_from_regs(u0_0, u1_0, u2_0, m3.sh, a0, a1, a2, a3);
@@ -7157,20 +7173,20 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n(
         const uint32_t sh   = (p15 >> 10) & 31u;
         if (n_kt > 0) {
             const uint32_t* wp1 = wp0 + TILE_U32;
-            uint32_t u0_0 = hf::ld_weight<NT>(wp0 + off0);
-            uint32_t u1_0 = hf::ld_weight<NT>(wp0 + off1);
-            uint32_t u0_1 = hf::ld_weight<NT>(wp1 + off0);
-            uint32_t u1_1 = hf::ld_weight<NT>(wp1 + off1);
+            uint32_t u0_0 = nc_exl3_ld_weight_global<NT>(wp0 + off0);
+            uint32_t u1_0 = nc_exl3_ld_weight_global<NT>(wp0 + off1);
+            uint32_t u0_1 = nc_exl3_ld_weight_global<NT>(wp1 + off0);
+            uint32_t u1_1 = nc_exl3_ld_weight_global<NT>(wp1 + off1);
             wp0 += kt_stride;
             for (int kt = 0; kt + 1 < n_kt; ++kt) {
                 const uint32_t x0 = __ldg(x_u32);
                 const uint32_t x1 = __ldg(x_u32 + 4);
                 x_u32 += 8;
                 const uint32_t* np1 = wp0 + TILE_U32;
-                const uint32_t nu0_0 = hf::ld_weight<NT>(wp0 + off0);
-                const uint32_t nu1_0 = hf::ld_weight<NT>(wp0 + off1);
-                const uint32_t nu0_1 = hf::ld_weight<NT>(np1 + off0);
-                const uint32_t nu1_1 = hf::ld_weight<NT>(np1 + off1);
+                const uint32_t nu0_0 = nc_exl3_ld_weight_global<NT>(wp0 + off0);
+                const uint32_t nu1_0 = nc_exl3_ld_weight_global<NT>(wp0 + off1);
+                const uint32_t nu0_1 = nc_exl3_ld_weight_global<NT>(np1 + off0);
+                const uint32_t nu1_1 = nc_exl3_ld_weight_global<NT>(np1 + off1);
                 wp0 += kt_stride;
                 uint32_t a0, a1, a2, a3;
                 nc_dq8_15bit_from_2u32(u0_0, u1_0, sh, a0, a1, a2, a3);
@@ -7200,10 +7216,10 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n(
         const uint32_t s7 = (p0 >> 10) & 31u;
         const uint32_t s3 = (p0 >> 25) & 31u;
         auto fetch_25 = [&](const uint32_t* p, uint32_t& a7, uint32_t& b7, uint32_t& a3w, uint32_t& b3w) {
-            a7  = hf::ld_weight<NT>(p + (p0 & 31u));
-            b7  = hf::ld_weight<NT>(p + ((p0 >> 5) & 31u));
-            a3w = hf::ld_weight<NT>(p + ((p0 >> 15) & 31u));
-            b3w = hf::ld_weight<NT>(p + ((p0 >> 20) & 31u));
+            a7  = nc_exl3_ld_weight_global<NT>(p + (p0 & 31u));
+            b7  = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 5) & 31u));
+            a3w = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 15) & 31u));
+            b3w = nc_exl3_ld_weight_global<NT>(p + ((p0 >> 20) & 31u));
         };
         if (n_kt > 0) {
             const uint32_t* wp1 = wp0 + TILE_U32;
@@ -7318,7 +7334,7 @@ void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
         }
 
         if (nt0 + 1 < n_tiles) {
-            const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(ex.w2_trellis);
+            const uint32_t* trellis_u32 = nc_exl3_as_global(reinterpret_cast<const uint32_t*>(ex.w2_trellis));
             float acc0_0[MAX_M], acc1_0[MAX_M], acc0_1[MAX_M], acc1_1[MAX_M];
 #pragma unroll
             for (int m = 0; m < MAX_M; ++m) {
@@ -7475,7 +7491,7 @@ void nemochonk_exl3_moe_w2_splitk_2n_kernel(
             const int k_start  = kp * kt_per;
             const int k_end    = min(total_kt, k_start + kt_per);
 
-            const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(ex.w2_trellis);
+            const uint32_t* trellis_u32 = nc_exl3_as_global(reinterpret_cast<const uint32_t*>(ex.w2_trellis));
             const uint32_t* x_u32_base  = reinterpret_cast<const uint32_t*>(
                 in_rot + static_cast<size_t>(pair) * static_cast<size_t>(K_DIM));
 
@@ -7568,7 +7584,7 @@ void nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel(
     const int k_end    = min(total_kt, k_start + kt_per);
     if (k_start >= k_end) return;
 
-    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(ex.w2_trellis);
+    const uint32_t* trellis_u32 = nc_exl3_as_global(reinterpret_cast<const uint32_t*>(ex.w2_trellis));
     const uint32_t* x_u32_base  = reinterpret_cast<const uint32_t*>(
         in_rot + static_cast<size_t>(pair) * static_cast<size_t>(K_DIM));
 
@@ -7650,7 +7666,7 @@ void nemochonk_exl3_moe_w2_splitk_uniq1_kernel(
     const int k_end    = min(total_kt, k_start + kt_per);
     if (k_start >= k_end) return;
 
-    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(ex.w2_trellis);
+    const uint32_t* trellis_u32 = nc_exl3_as_global(reinterpret_cast<const uint32_t*>(ex.w2_trellis));
     const uint32_t* x_u32_base  = reinterpret_cast<const uint32_t*>(
         in_rot + static_cast<size_t>(pair) * static_cast<size_t>(K_DIM));
 
@@ -7720,7 +7736,7 @@ void nemochonk_exl3_moe_prerot_x_kernel(
     const int col = (kb << 7) + (lane << 2);
 
     const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(tok) * static_cast<size_t>(L) + col);
-    const uint2 sv  = *reinterpret_cast<const uint2*>(ex.w1_suh + col);
+    const uint2 sv  = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_suh + col));
     const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
     const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
 
@@ -7780,7 +7796,7 @@ void nemochonk_exl3_moe_splitk_kernel(
                 const int k_start  = kp * kt_per;
                 const int k_end    = min(total_kt, k_start + kt_per);
 
-                const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
+                const uint32_t* trellis_u32 = nc_exl3_as_global(reinterpret_cast<const uint32_t*>(trellis));
                 const uint32_t* x_u32_base = reinterpret_cast<const uint32_t*>(
                     in_rot + static_cast<size_t>(pair) * static_cast<size_t>(K_DIM));
 
@@ -7880,8 +7896,8 @@ void nemochonk_exl3_moe_w1_reduce_relu2_rot_kernel(
     }
     hf::wht128_warp_f32(v0, v1, v2, v3, lane);
 
-    const uint2 sv = *reinterpret_cast<const uint2*>(ex.w1_svh + col);
-    const uint2 du = *reinterpret_cast<const uint2*>(ex.w2_suh + col);
+    const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_svh + col));
+    const uint2 du = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_suh + col));
     const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
     const half2 u0 = *reinterpret_cast<const half2*>(&du.x), u1 = *reinterpret_cast<const half2*>(&du.y);
 
@@ -7972,7 +7988,7 @@ void nemochonk_exl3_moe_w2_reduce_kernel(
         // (and diag(w2_svh_k) does not commute with H).
         hf::wht128_warp_f32(v0, v1, v2, v3, lane);
 
-        const uint2 sv = *reinterpret_cast<const uint2*>(ex.w2_svh + col);
+        const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_svh + col));
         const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
         const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
         sum0 = fmaf(v0 * __low2float(s0),  wt, sum0);
@@ -8070,7 +8086,7 @@ void nemochonk_exl3_moe_w2_reduce_10w_kernel(
             // WHT-128 MUST remain per-expert (diag(w2_svh_k) does not commute with H).
             hf::wht128_warp_f32(v0, v1, v2, v3, lane);
 
-            const uint2 sv = *reinterpret_cast<const uint2*>(ex.w2_svh + col);
+            const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_svh + col));
             const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
             const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
             sum0 = (v0 * __low2float(s0))  * wt;
@@ -13059,7 +13075,10 @@ bool NemoChonkMoePool::export_exl3_mslot_meta(
     mslot::MslotMoeMeta& out) const
 {
     out = {};
-    if (!is_strict_full_vram_exl3() || arena_base == nullptr || moe_vram_base == nullptr) {
+    if (!is_mslot_eligible_exl3() || arena_base == nullptr || moe_vram_base == nullptr ||
+        stats_.total_experts <= 0 || stats_.vram_slots <= 0 || stats_.ram_experts < 0 ||
+        stats_.vram_slots + stats_.ram_experts != stats_.total_experts ||
+        (full_vram_exl3_ && stats_.ram_experts != 0)) {
         return false;
     }
     const uintptr_t ab = reinterpret_cast<uintptr_t>(arena_base);
@@ -13160,13 +13179,17 @@ bool NemoChonkMoePool::export_exl3_mslot_meta(
         for (size_t e = 0; e < ld.exl3_experts.size(); ++e) {
             const auto& ex = ld.exl3_experts[e];
             auto& em = lm.experts[e];
-            if (!ex.in_vram) { out = {}; return false; }
+            // Only MTP drafter experts may be cold; a cold trunk expert is never serialized.
+            const bool cold_mtp_ok = trunk_full_vram_exl3_ && cfg_.num_moe_layers > 0 &&
+                                     static_cast<int>(l) >= cfg_.num_moe_layers;
+            if (!ex.in_vram && !cold_mtp_ok) { out = {}; return false; }
             em.w1_bits = ex.w1_bits;
             em.w2_bits = ex.w2_bits;
             em.w1_trellis_bytes = ex.w1_trellis_bytes;
             em.w2_trellis_bytes = ex.w2_trellis_bytes;
             em.vram_bytes = ex.vram_bytes;
-            em.in_vram = 1u;
+            em.in_vram = ex.in_vram ? 1u : 0u;
+            if (!ex.in_vram) continue; // cold MTP expert: metadata only, offsets stay 0
             if (!rel_expert_arena(ex.w1_gpu.trellis, ex.w1_trellis_bytes, em.off_w1_t) ||
                 !rel_expert_arena(ex.w1_gpu.suh, size_t(L) * sizeof(half), em.off_w1_suh) ||
                 !rel_expert_arena(ex.w1_gpu.svh, size_t(ld.ff_dim) * sizeof(half), em.off_w1_svh) ||
@@ -13203,10 +13226,27 @@ bool NemoChonkMoePool::init_exl3_from_mslot(
     const bool keep_opdiag = opdiag_shadow_enabled_;
     release();
     opdiag_shadow_enabled_ = keep_opdiag || parse_bool_env("NEFON_OPDIAG_SHADOW", false);
-    if (!meta.present || !meta.exl3_mode || !meta.full_vram_exl3 ||
-        meta.stats_ram_experts != 0 || meta.stats_total_experts <= 0 ||
-        meta.stats_vram_slots != meta.stats_total_experts) {
-        return fail("mslot_moe_not_strict_full_vram_exl3");
+    const bool strict_full = meta.full_vram_exl3 && meta.stats_ram_experts == 0 &&
+                             meta.stats_vram_slots == meta.stats_total_experts;
+    const bool cold_mtp = !meta.full_vram_exl3 && meta.trunk_full_vram_exl3 &&
+                          meta.stats_ram_experts > 0 && meta.stats_vram_slots > 0 &&
+                          meta.stats_vram_slots <= meta.stats_total_experts &&
+                          meta.stats_ram_experts == meta.stats_total_experts - meta.stats_vram_slots;
+    if (!meta.present || !meta.exl3_mode || meta.stats_total_experts <= 0 ||
+        (!strict_full && !cold_mtp)) {
+        return fail("mslot_moe_not_trunk_full_vram_exl3");
+    }
+    if (cold_mtp) {
+        // A warm hit has no host copy of the cold MTP experts, so they can never be staged. That is
+        // only safe when the engine goes on to call enable_exl3_resident_only(); it skips that call
+        // when NEFON_NEMOCHONK_PSR_STRICT_ZERO is off. Fail closed (Safetensors boot) in that case.
+        const char* sz = hf::env::get("NEFON_NEMOCHONK_PSR_STRICT_ZERO");
+        if (sz != nullptr && (sz[0] == '0' || sz[0] == 'n' || sz[0] == 'N' || sz[0] == 'f' || sz[0] == 'F')) {
+            return fail("mslot_moe_cold_mtp_needs_resident_only");
+        }
+        if (cfg.num_moe_layers <= 0 || cfg.moe_top_k <= 0) {
+            return fail("mslot_moe_cold_mtp_invalid_cfg");
+        }
     }
     if (arena_base == nullptr || moe_vram_base == nullptr || meta.num_layers <= 0 ||
         meta.max_num_experts <= 0 || meta.max_ff_dim <= 0 ||
@@ -13257,6 +13297,22 @@ bool NemoChonkMoePool::init_exl3_from_mslot(
     if (!p_table || !p_a1_rot || !p_tok_idx || !p_tok_w || (meta.has_x_rot && !p_x_rot) || !p_ws) {
         return fail("mslot_moe_scratch_ptr_out_of_bounds");
     }
+    // Partial-VRAM pools also carve per-expert scratch (used by the non-GPU-routed paths).
+    uint8_t* p_x_f16 = nullptr;
+    uint8_t* p_h1_f32 = nullptr;
+    uint8_t* p_a1_f16 = nullptr;
+    uint8_t* p_y_f32 = nullptr;
+    if (meta.has_cold_scratch) {
+        if (meta.exl3_max_m_slot <= 0) return fail("mslot_moe_scratch_ptr_out_of_bounds");
+        const size_t m_slot = static_cast<size_t>(meta.exl3_max_m_slot);
+        p_x_f16  = check_moe_off(meta.rel_x_f16,  m_slot * size_t(L) * sizeof(half));
+        p_h1_f32 = check_moe_off(meta.rel_h1_f32, m_slot * size_t(meta.max_ff_dim) * sizeof(float));
+        p_a1_f16 = check_moe_off(meta.rel_a1_f16, m_slot * size_t(meta.max_ff_dim) * sizeof(half));
+        p_y_f32  = check_moe_off(meta.rel_y_f32,  m_slot * size_t(L) * sizeof(float));
+        if (!p_x_f16 || !p_h1_f32 || !p_a1_f16 || !p_y_f32) {
+            return fail("mslot_moe_scratch_ptr_out_of_bounds");
+        }
+    }
 
     // Validate all layers and experts and rebuild GPU pointer table with NEW arena_base!
     cfg_ = cfg;
@@ -13292,6 +13348,7 @@ bool NemoChonkMoePool::init_exl3_from_mslot(
     std::vector<int32_t> h_e2s(size_t(meta.num_layers) * size_t(max_num_experts_), -1);
     int total_e_check = 0;
     int total_res_check = 0;
+    int total_cold_check = 0;
 
     for (int l = 0; l < meta.num_layers; ++l) {
         const auto& lm = meta.layers[static_cast<size_t>(l)];
@@ -13317,13 +13374,32 @@ bool NemoChonkMoePool::init_exl3_from_mslot(
         ld.exl3_w1_bits_mask = 0;
         ld.exl3_w2_bits_mask = 0;
         ld.exl3_experts.resize(static_cast<size_t>(lm.num_experts));
+        int layer_cold = 0;
 
         for (int e = 0; e < lm.num_experts; ++e) {
             const auto& em = lm.experts[static_cast<size_t>(e)];
-            if (!em.in_vram ||
+            if ((!em.in_vram && !(cold_mtp && l >= cfg.num_moe_layers)) ||
                 !hf::exl3_is_valid_k_code(em.w1_bits) ||
                 !hf::exl3_is_valid_k_code(em.w2_bits)) {
                 return fail("mslot_moe_expert_meta_invalid");
+            }
+            if (!em.in_vram) {
+                // Cold MTP expert: no device or host weights. Its table entry stays nullptr and its
+                // residency slot -1, so PSR never routes to it.
+                auto& cold = ld.exl3_experts[static_cast<size_t>(e)];
+                cold.w1_bits = em.w1_bits;
+                cold.w2_bits = em.w2_bits;
+                cold.w1_trellis_bytes = em.w1_trellis_bytes;
+                cold.w2_trellis_bytes = em.w2_trellis_bytes;
+                cold.vram_bytes = em.vram_bytes;
+                cold.in_vram = false;
+                cold.w1_gpu = {};
+                cold.w2_gpu = {};
+                ld.expert_to_slot[static_cast<size_t>(e)] = -1;
+                ++layer_cold;
+                ++total_e_check;
+                ++total_cold_check;
+                continue;
             }
             uint8_t* w1_t   = check_expert_off(em.off_w1_t, em.w1_trellis_bytes);
             uint8_t* w1_suh = check_expert_off(em.off_w1_suh, size_t(L) * sizeof(half));
@@ -13367,21 +13443,27 @@ bool NemoChonkMoePool::init_exl3_from_mslot(
             ++total_e_check;
             ++total_res_check;
         }
+        // enable_exl3_resident_only() needs >= top_k resident experts per layer.
+        if (cold_mtp && (lm.num_vram_slots != lm.num_experts - layer_cold ||
+                         lm.num_vram_slots < cfg.moe_top_k)) {
+            return fail("mslot_moe_cold_mtp_residency_invalid");
+        }
         std::memcpy(h_e2s.data() + size_t(l) * size_t(max_num_experts_),
                     ld.expert_to_slot.data(),
                     size_t(lm.num_experts) * sizeof(int32_t));
     }
-    if (total_e_check != meta.stats_total_experts || total_res_check != meta.stats_vram_slots) {
+    if (total_e_check != meta.stats_total_experts || total_res_check != meta.stats_vram_slots ||
+        total_cold_check != meta.stats_ram_experts) {
         return fail("mslot_moe_expert_count_mismatch");
     }
 
     d_exl3_expert_table_ = reinterpret_cast<Exl3MoeExpertDev*>(p_table);
     d_exl3_x_rot_ = reinterpret_cast<half*>(p_x_rot);
     d_exl3_a1_rot_ = reinterpret_cast<half*>(p_a1_rot);
-    d_exl3_x_f16_ = nullptr;
-    d_exl3_h1_f32_ = nullptr;
-    d_exl3_a1_f16_ = nullptr;
-    d_exl3_y_f32_ = nullptr;
+    d_exl3_x_f16_ = reinterpret_cast<half*>(p_x_f16);
+    d_exl3_h1_f32_ = reinterpret_cast<float*>(p_h1_f32);
+    d_exl3_a1_f16_ = reinterpret_cast<half*>(p_a1_f16);
+    d_exl3_y_f32_ = reinterpret_cast<float*>(p_y_f32);
     d_exl3_tok_idx_ = reinterpret_cast<int32_t*>(p_tok_idx);
     d_exl3_tok_w_ = reinterpret_cast<float*>(p_tok_w);
     d_exl3_ws_ = p_ws;
@@ -13417,9 +13499,9 @@ bool NemoChonkMoePool::init_exl3_from_mslot(
         HF_CUDA_CHECK(cudaMemset(d_exl3_w2_done_, 0, done_bytes));
     }
 
-    full_vram_exl3_ = true;
+    full_vram_exl3_ = strict_full;
     trunk_full_vram_exl3_ = true;
-    exl3_resident_only_ = false;
+    exl3_resident_only_ = false; // the engine turns this on via enable_exl3_resident_only()
     exl3_mode_ = true;
 
     // Re-read runtime kernel dispatch toggles so A/B kernel flips work on warm .mslot hits.
@@ -13454,7 +13536,7 @@ bool NemoChonkMoePool::init_exl3_from_mslot(
     stats_.nvme_bytes = static_cast<size_t>(meta.stats_nvme_bytes);
     stats_.total_experts = meta.stats_total_experts;
     stats_.vram_slots = meta.stats_vram_slots;
-    stats_.ram_experts = 0;
+    stats_.ram_experts = total_cold_check;
     if (opdiag_shadow_enabled_) {
         capture_opdiag_shadow_from_device();
     }
@@ -15604,10 +15686,11 @@ static inline void nc_exl3_wmma_prefill_body(
             const int bkt_tiles_grid = grid32(grp_tiles_grid / 2);
 
             // Dedicated BM=64 / BM=128 kernels per tile size instead of one kernel holding both:
-            //   NEFON_EXL3_MOE_PF_SPLIT_BM: bit 0 = W1, bit 1 = W2 (default 3, 0 = combined kernels).
+            //   NEFON_EXL3_MOE_PF_SPLIT_BM: bit 0 = W1, bit 1 = W2 (default 0 = combined kernels,
+            //   67 ms faster @ 64K than 3 on RX 7900 XTX).
             static const int env_split_bm = []() noexcept -> int {
                 const char* e = hf::env::get("NEFON_EXL3_MOE_PF_SPLIT_BM");
-                return (e && e[0]) ? std::clamp(std::atoi(e), 0, 3) : 3;
+                return (e && e[0]) ? std::clamp(std::atoi(e), 0, 3) : 0;
             }();
             static const bool env_bm256       = parse_bool_env("NEFON_EXL3_MOE_PF_BM256", false);
             static const bool env_pf_atomic_y = parse_bool_env("NEFON_EXL3_MOE_PF_ATOMIC_Y", false);

@@ -22,6 +22,7 @@
 // ============================================================================
 
 #include "nemochonk_v7_rdna3_kernels.cuh"
+#include "nemochonk_draft_head_16k.hpp"
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
 
@@ -151,6 +152,212 @@ __device__ __forceinline__ float wave32_sum_reduce(float acc) noexcept {
     acc += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(uint32_t, acc), 0x101Fu));
     acc += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(uint32_t, acc), 0x201Fu));
     acc += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(uint32_t, acc), 0x401Fu));
+    return acc;
+}
+
+template <uint32_t PATTERN>
+__device__ __forceinline__ float wave32_xor_f32(float x) noexcept {
+    return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(uint32_t, x), PATTERN));
+}
+
+template <uint32_t PATTERN>
+__device__ __forceinline__ uint32_t wave32_xor_u32(uint32_t x) noexcept {
+    return __builtin_amdgcn_ds_swizzle(x, PATTERN);
+}
+
+// ============================================================================
+// W19-C07: Core v7 16K L3-Resident Draft-Head Device Helpers & Partials
+//   - MALL-cached loads (no DLC=1 bypass!) so the 30 MiB slab stays L3-hot.
+//   - Bounded static __device__ partials (48 KiB BSS): zero hipMalloc, graph-safe.
+// ============================================================================
+constexpr uint32_t kDh16MaxPartWgs = 128u;
+constexpr uint32_t kDh16MaxChunkM = 32u;
+constexpr uint32_t kDh16HdsCap = 4096u; // 16 KiB LDS covers D=3072 in one load
+constexpr uint32_t kDh16RowsPerWg = 4u;  // 4 Wave32s / WG
+constexpr uint32_t kDh16InvalidGid = 0xFFFFFFFFu;
+
+__device__ float g_dh16_part_max[kDh16MaxChunkM * kDh16MaxPartWgs];
+__device__ uint32_t g_dh16_part_gid[kDh16MaxChunkM * kDh16MaxPartWgs];
+__device__ float g_dh16_part_sum[kDh16MaxChunkM * kDh16MaxPartWgs];
+
+__device__ __forceinline__ float dh16_fp8_e4m3fn_to_f32_dev(uint8_t x) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(x & 0x80u) << 24;
+    const uint32_t exp = (x >> 3) & 0x0Fu;
+    const uint32_t mant = x & 0x07u;
+    if (exp == 0x0Fu && mant == 0x07u) {
+        return __builtin_bit_cast(float, sign | 0x7FC00000u);
+    }
+    if (exp == 0u) {
+        if (mant == 0u) return __builtin_bit_cast(float, sign);
+        const uint32_t lz = static_cast<uint32_t>(__builtin_clz(mant)) - 28u;
+        const uint32_t norm_m = (mant << lz) & 0x07u;
+        const uint32_t norm_e = 121u - lz;
+        return __builtin_bit_cast(float, sign | (norm_e << 23) | (norm_m << 20));
+    }
+    return __builtin_bit_cast(float, sign | ((exp + 120u) << 23) | (mant << 20));
+}
+
+__device__ __forceinline__ float dh16_fp8_e5m2_to_f32_dev(uint8_t x) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(x & 0x80u) << 24;
+    const uint32_t exp = (x >> 2) & 0x1Fu;
+    const uint32_t mant = x & 0x03u;
+    if (exp == 0u) {
+        if (mant == 0u) return __builtin_bit_cast(float, sign);
+        const uint32_t lz = static_cast<uint32_t>(__builtin_clz(mant)) - 29u;
+        const uint32_t norm_m = (mant << lz) & 0x03u;
+        const uint32_t norm_e = 113u - lz;
+        return __builtin_bit_cast(float, sign | (norm_e << 23) | (norm_m << 21));
+    }
+    if (exp == 31u) {
+        if (mant == 0u) return __builtin_bit_cast(float, sign | 0x7F800000u);
+        return __builtin_bit_cast(float, sign | 0x7FC00000u | (mant << 21));
+    }
+    return __builtin_bit_cast(float, sign | ((exp + 112u) << 23) | (mant << 21));
+}
+
+__device__ __forceinline__ void dh16_online_ms_update(
+    float val, float& m_run, float& s_run) noexcept
+{
+    if (isfinite(val)) {
+        if (val > m_run) {
+            s_run = (m_run > -INFINITY) ? (s_run * expf(m_run - val) + 1.0f) : 1.0f;
+            m_run = val;
+        } else if (isfinite(m_run)) {
+            s_run += expf(val - m_run);
+        }
+    } else if (val == INFINITY) {
+        m_run = INFINITY;
+        s_run = INFINITY;
+    }
+}
+
+__device__ __forceinline__ void dh16_online_ms_merge(
+    float om, float os, float& m_run, float& s_run) noexcept
+{
+    const float nm = fmaxf(m_run, om);
+    if (nm > -INFINITY) {
+        if (isfinite(nm)) {
+            const float a = (m_run > -INFINITY) ? (s_run * expf(m_run - nm)) : 0.0f;
+            const float b = (om > -INFINITY) ? (os * expf(om - nm)) : 0.0f;
+            s_run = a + b;
+        } else {
+            s_run = ((m_run == nm) ? s_run : 0.0f) + ((om == nm) ? os : 0.0f);
+        }
+        m_run = nm;
+    }
+}
+
+__device__ __forceinline__ bool dh16_better(
+    float cand_v, uint32_t cand_gid, float cur_v, uint32_t cur_gid) noexcept
+{
+    if (cand_gid == kDh16InvalidGid || isnan(cand_v)) return false;
+    if (cur_gid == kDh16InvalidGid) return true;
+    return (cand_v > cur_v) || (cand_v == cur_v && cand_gid < cur_gid);
+}
+
+// Generic EXL3 ring decoder for small test dimensions (D % 16 == 0, D % 256 != 0).
+template <uint32_t BPW>
+__device__ __forceinline__ uint32_t dh16_read_ring_state16_generic(
+    const uint32_t* ring, uint32_t wpr_w, uint32_t idx) noexcept
+{
+    const uint32_t ring_bits = wpr_w * BPW;
+    const uint32_t bit0 = (idx % wpr_w) * BPW;
+    uint32_t state = 0u;
+    #pragma unroll
+    for (uint32_t b = 0u; b < 16u; ++b) {
+        uint32_t pos = bit0 + b;
+        if (pos >= ring_bits) pos -= ring_bits;
+        const uint32_t bit = (ring[pos >> 5] >> (pos & 31u)) & 1u;
+        state |= (bit << b);
+    }
+    return state;
+}
+
+template <uint32_t BPW, typename HVec>
+__device__ __forceinline__ float dh16_dot_row_exl3_ring256_w32(
+    const uint32_t* row_ptr,
+    HVec h_vec,
+    uint32_t D,
+    uint32_t lane,
+    uint32_t* my_ring) noexcept
+{
+    constexpr uint32_t kWprWords = (kLmHeadWeightsPerRing * BPW) / 32u;
+    const uint32_t num_rings = D / kLmHeadWeightsPerRing;
+    float acc = 0.0f;
+    #pragma clang loop unroll(disable)
+    for (uint32_t r = 0u; r < num_rings; ++r) {
+        const uint32_t* rp = row_ptr + static_cast<size_t>(r) * kWprWords;
+        // Normal cached global loads so the 30 MiB slab stays resident in 96 MiB L3 MALL.
+        const uint32_t w0 = rp[lane];
+        my_ring[lane] = w0;
+        if constexpr (kWprWords > 32u) {
+            if (lane < (kWprWords - 32u)) {
+                my_ring[32u + lane] = rp[32u + lane];
+            }
+        }
+        if (lane == 0u) {
+            my_ring[kWprWords] = w0;
+        }
+        __builtin_amdgcn_wave_barrier();
+
+        uint32_t s[8];
+        if constexpr (BPW == 6u) {
+            const uint32_t bit0 = lane * 48u;
+            const uint32_t idx0 = bit0 >> 5;
+            const uint32_t sh = bit0 & 31u;
+            const uint32_t u0 = my_ring[idx0];
+            const uint32_t u1 = my_ring[idx0 + 1u];
+            const uint32_t u2 = my_ring[idx0 + 2u];
+            const uint32_t lo = __builtin_amdgcn_alignbit(u1, u0, sh);
+            const uint32_t hi = __builtin_amdgcn_alignbit(u2, u1, sh);
+            const uint32_t m18 = __builtin_amdgcn_alignbit(hi, lo, 18u);
+            const uint32_t m36 = hi >> 4u;
+            s[0] = lo & 0xFFFFu;
+            s[1] = __builtin_amdgcn_ubfe(lo, 6u, 16u);
+            s[2] = __builtin_amdgcn_ubfe(lo, 12u, 16u);
+            s[3] = m18 & 0xFFFFu;
+            s[4] = __builtin_amdgcn_ubfe(m18, 6u, 16u);
+            s[5] = __builtin_amdgcn_ubfe(m18, 12u, 16u);
+            s[6] = m36 & 0xFFFFu;
+            s[7] = __builtin_amdgcn_ubfe(hi, 10u, 16u);
+        } else if constexpr (BPW == 5u) {
+            const uint32_t bit0 = lane * 40u;
+            const uint32_t idx0 = bit0 >> 5;
+            const uint32_t sh = bit0 & 31u;
+            const uint32_t u0 = my_ring[idx0];
+            const uint32_t u1 = my_ring[idx0 + 1u];
+            const uint32_t u2 = my_ring[idx0 + 2u];
+            const uint32_t lo = __builtin_amdgcn_alignbit(u1, u0, sh);
+            const uint32_t hi = __builtin_amdgcn_alignbit(u2, u1, sh);
+            const uint32_t m20 = __builtin_amdgcn_alignbit(hi, lo, 20u);
+            s[0] = lo & 0xFFFFu;
+            s[1] = __builtin_amdgcn_ubfe(lo, 5u, 16u);
+            s[2] = __builtin_amdgcn_ubfe(lo, 10u, 16u);
+            s[3] = __builtin_amdgcn_ubfe(lo, 15u, 16u);
+            s[4] = m20 & 0xFFFFu;
+            s[5] = __builtin_amdgcn_ubfe(m20, 5u, 16u);
+            s[6] = __builtin_amdgcn_ubfe(m20, 10u, 16u);
+            s[7] = __builtin_amdgcn_ubfe(m20, 15u, 16u);
+        } else {
+            const uint32_t u0 = my_ring[lane];
+            const uint32_t u1 = my_ring[lane + 1u];
+            const uint32_t m16 = __builtin_amdgcn_alignbit(u1, u0, 16u);
+            s[0] = u0 & 0xFFFFu;
+            s[1] = __builtin_amdgcn_ubfe(u0, 4u, 16u);
+            s[2] = __builtin_amdgcn_ubfe(u0, 8u, 16u);
+            s[3] = __builtin_amdgcn_ubfe(u0, 12u, 16u);
+            s[4] = m16 & 0xFFFFu;
+            s[5] = __builtin_amdgcn_ubfe(m16, 4u, 16u);
+            s[6] = __builtin_amdgcn_ubfe(m16, 8u, 16u);
+            s[7] = __builtin_amdgcn_ubfe(m16, 12u, 16u);
+        }
+
+        const uint32_t h_base = r * kLmHeadWeightsPerRing + lane * 8u;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            acc = __fmaf_rn(decode_mul1_f32(s[k]), h_vec(h_base + static_cast<uint32_t>(k)), acc);
+        }
+    }
     return acc;
 }
 
@@ -971,6 +1178,288 @@ fused_dlc_gemv_lora_f16_w32_kernel(
 }
 
 // ============================================================================
+// Kernel 5A: draft_head_16k_stage1_kernel<FMT> (W19-C07 L3-resident GEMV)
+//   Grid:  (num_part_wgs, chunk_M, 1)  (num_part_wgs <= 128, chunk_M <= 32)
+//   Block: (128, 1, 1)                 (4 Wave32s / WG)
+//   Supports draft_head_16k::WeightFormat:
+//     Bf16(0), Fp16(1), Int8(2), Fp8E4M3(3), Fp8E5M2(4),
+//     Exl3_6b(5), Exl3_5b(6), Exl3_4b(7).
+//   Uses MALL-cached global loads (NOT DLC=1) to stay hot in 96 MiB L3!
+// ============================================================================
+template <draft_head_16k::WeightFormat FMT>
+__global__ void __launch_bounds__(128)
+draft_head_16k_stage1_kernel(
+    const void* __restrict__ d_weights,
+    const float* __restrict__ d_row_scale,
+    const uint32_t* __restrict__ d_local_to_global,
+    const float* __restrict__ d_h_in,
+    uint32_t D,
+    uint32_t draft_vocab,
+    uint32_t need_prob,
+    uint32_t num_part_wgs)
+{
+    using WF = draft_head_16k::WeightFormat;
+    constexpr bool kIsExl3 = (FMT == WF::Exl3_6b || FMT == WF::Exl3_5b || FMT == WF::Exl3_4b);
+    constexpr uint32_t kBpw =
+        (FMT == WF::Exl3_6b) ? 6u :
+        (FMT == WF::Exl3_5b) ? 5u :
+        (FMT == WF::Exl3_4b) ? 4u : 0u;
+    constexpr bool kHasScale = (FMT != WF::Bf16 && FMT != WF::Fp16);
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wg_x = blockIdx.x;
+    const uint32_t m_idx = blockIdx.y;
+
+    __shared__ float h_lds[kDh16HdsCap];
+    __shared__ uint32_t ring_lds[kIsExl3 ? (kDh16RowsPerWg * (kTier6WordsPerRing + 1u)) : 1u];
+    __shared__ float s_wmax[kDh16RowsPerWg];
+    __shared__ uint32_t s_wgid[kDh16RowsPerWg];
+    __shared__ float s_wsum[kDh16RowsPerWg];
+
+    const float* h_global = d_h_in + static_cast<size_t>(m_idx) * static_cast<size_t>(D);
+    const bool use_h_lds = (D <= kDh16HdsCap);
+    if (use_h_lds) {
+        for (uint32_t d = tid; d < D; d += 128u) {
+            h_lds[d] = h_global[d];
+        }
+        __syncthreads();
+    }
+
+    uint32_t* my_ring = nullptr;
+    if constexpr (kIsExl3) {
+        my_ring = ring_lds + wave * (kTier6WordsPerRing + 1u);
+    }
+
+    const uint32_t row_start = wg_x * kDh16RowsPerWg + wave;
+    const uint32_t row_stride = num_part_wgs * kDh16RowsPerWg;
+    const uint8_t* w_bytes = static_cast<const uint8_t*>(d_weights);
+    const bool align_vec16 = ((reinterpret_cast<uintptr_t>(w_bytes) & 15u) == 0u) &&
+                             ((D & 15u) == 0u);
+    const bool align_vec8 = ((reinterpret_cast<uintptr_t>(w_bytes) & 15u) == 0u) &&
+                            ((D & 7u) == 0u);
+
+    float best_val = -INFINITY;
+    uint32_t best_gid = kDh16InvalidGid;
+    float m_run = -INFINITY;
+    float s_run = 0.0f;
+
+    // Separate address-space lambdas so LLVM never merges addrspace(3) (h_lds) and
+    // addrspace(1) (h_global) into a generic pointer / flat_load PHI.
+    auto run_rows = [&](auto h_get) {
+        for (uint32_t row = row_start; row < draft_vocab; row += row_stride) {
+            float acc = 0.0f;
+            if constexpr (FMT == WF::Bf16 || FMT == WF::Fp16) {
+                const uint16_t* wrow = reinterpret_cast<const uint16_t*>(w_bytes) +
+                                       static_cast<size_t>(row) * static_cast<size_t>(D);
+                if (align_vec8) {
+                    const uint4* wv = reinterpret_cast<const uint4*>(wrow);
+                    const uint32_t n_vec = D >> 3;
+                    for (uint32_t i = lane; i < n_vec; i += kWaveSize) {
+                        const uint4 packed = wv[i];
+                        const uint32_t base = i << 3;
+                        if constexpr (FMT == WF::Bf16) {
+                            acc = __fmaf_rn(__builtin_bit_cast(float, (packed.x & 0xFFFFu) << 16), h_get(base + 0u), acc);
+                            acc = __fmaf_rn(__builtin_bit_cast(float, packed.x & 0xFFFF0000u),     h_get(base + 1u), acc);
+                            acc = __fmaf_rn(__builtin_bit_cast(float, (packed.y & 0xFFFFu) << 16), h_get(base + 2u), acc);
+                            acc = __fmaf_rn(__builtin_bit_cast(float, packed.y & 0xFFFF0000u),     h_get(base + 3u), acc);
+                            acc = __fmaf_rn(__builtin_bit_cast(float, (packed.z & 0xFFFFu) << 16), h_get(base + 4u), acc);
+                            acc = __fmaf_rn(__builtin_bit_cast(float, packed.z & 0xFFFF0000u),     h_get(base + 5u), acc);
+                            acc = __fmaf_rn(__builtin_bit_cast(float, (packed.w & 0xFFFFu) << 16), h_get(base + 6u), acc);
+                            acc = __fmaf_rn(__builtin_bit_cast(float, packed.w & 0xFFFF0000u),     h_get(base + 7u), acc);
+                        } else {
+                            const float2 f01 = __half22float2(__builtin_bit_cast(__half2, packed.x));
+                            const float2 f23 = __half22float2(__builtin_bit_cast(__half2, packed.y));
+                            const float2 f45 = __half22float2(__builtin_bit_cast(__half2, packed.z));
+                            const float2 f67 = __half22float2(__builtin_bit_cast(__half2, packed.w));
+                            acc = __fmaf_rn(f01.x, h_get(base + 0u), acc);
+                            acc = __fmaf_rn(f01.y, h_get(base + 1u), acc);
+                            acc = __fmaf_rn(f23.x, h_get(base + 2u), acc);
+                            acc = __fmaf_rn(f23.y, h_get(base + 3u), acc);
+                            acc = __fmaf_rn(f45.x, h_get(base + 4u), acc);
+                            acc = __fmaf_rn(f45.y, h_get(base + 5u), acc);
+                            acc = __fmaf_rn(f67.x, h_get(base + 6u), acc);
+                            acc = __fmaf_rn(f67.y, h_get(base + 7u), acc);
+                        }
+                    }
+                } else {
+                    for (uint32_t d = lane; d < D; d += kWaveSize) {
+                        const float wv = (FMT == WF::Bf16) ? bf16_bits_to_f32_dev(wrow[d])
+                                                           : f16_bits_to_f32_dev(wrow[d]);
+                        acc = __fmaf_rn(wv, h_get(d), acc);
+                    }
+                }
+            } else if constexpr (FMT == WF::Int8 || FMT == WF::Fp8E4M3 || FMT == WF::Fp8E5M2) {
+                const uint8_t* wrow = w_bytes + static_cast<size_t>(row) * static_cast<size_t>(D);
+                auto decode_u8 = [&](uint8_t b) -> float {
+                    if constexpr (FMT == WF::Int8) {
+                        return static_cast<float>(static_cast<int8_t>(b));
+                    } else if constexpr (FMT == WF::Fp8E4M3) {
+                        return dh16_fp8_e4m3fn_to_f32_dev(b);
+                    } else {
+                        return dh16_fp8_e5m2_to_f32_dev(b);
+                    }
+                };
+                if (align_vec16) {
+                    const uint4* wv = reinterpret_cast<const uint4*>(wrow);
+                    const uint32_t n_vec = D >> 4;
+                    for (uint32_t i = lane; i < n_vec; i += kWaveSize) {
+                        const uint4 packed = wv[i];
+                        const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+                        const uint32_t base = i << 4;
+                        #pragma unroll
+                        for (uint32_t wi = 0u; wi < 4u; ++wi) {
+                            const uint32_t w = words[wi];
+                            acc = __fmaf_rn(decode_u8(static_cast<uint8_t>(w & 0xFFu)),         h_get(base + wi * 4u + 0u), acc);
+                            acc = __fmaf_rn(decode_u8(static_cast<uint8_t>((w >> 8) & 0xFFu)),  h_get(base + wi * 4u + 1u), acc);
+                            acc = __fmaf_rn(decode_u8(static_cast<uint8_t>((w >> 16) & 0xFFu)), h_get(base + wi * 4u + 2u), acc);
+                            acc = __fmaf_rn(decode_u8(static_cast<uint8_t>((w >> 24) & 0xFFu)), h_get(base + wi * 4u + 3u), acc);
+                        }
+                    }
+                } else {
+                    for (uint32_t d = lane; d < D; d += kWaveSize) {
+                        acc = __fmaf_rn(decode_u8(wrow[d]), h_get(d), acc);
+                    }
+                }
+            } else if constexpr (kIsExl3) {
+                const uint32_t row_words = (D * kBpw) / 32u;
+                const uint32_t* wrow = reinterpret_cast<const uint32_t*>(w_bytes) +
+                                       static_cast<size_t>(row) * static_cast<size_t>(row_words);
+                if ((D & 255u) == 0u) {
+                    acc = dh16_dot_row_exl3_ring256_w32<kBpw>(wrow, h_get, D, lane, my_ring);
+                } else {
+                    for (uint32_t d = lane; d < D; d += kWaveSize) {
+                        const uint32_t st = dh16_read_ring_state16_generic<kBpw>(wrow, D, d);
+                        acc = __fmaf_rn(decode_mul1_f32(st), h_get(d), acc);
+                    }
+                }
+            }
+
+            acc = wave32_sum_reduce(acc);
+            if (lane == 0u) {
+                const float val = kHasScale ? (acc * d_row_scale[row]) : acc;
+                const uint32_t gid = d_local_to_global[row];
+                if (dh16_better(val, gid, best_val, best_gid)) {
+                    best_val = val;
+                    best_gid = gid;
+                }
+                if (need_prob != 0u) {
+                    dh16_online_ms_update(val, m_run, s_run);
+                }
+            }
+        }
+    };
+
+    if (use_h_lds) {
+        run_rows([&](uint32_t d) -> float { return h_lds[d]; });
+    } else {
+        run_rows([&](uint32_t d) -> float { return h_global[d]; });
+    }
+
+    if (lane == 0u) {
+        s_wmax[wave] = best_val;
+        s_wgid[wave] = best_gid;
+        s_wsum[wave] = (need_prob != 0u) ? s_run : 0.0f;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float wg_v = s_wmax[0];
+        uint32_t wg_g = s_wgid[0];
+        float wg_m = (wg_g != kDh16InvalidGid) ? wg_v : -INFINITY;
+        float wg_s = (need_prob != 0u) ? s_wsum[0] : 0.0f;
+        #pragma unroll
+        for (uint32_t w = 1u; w < kDh16RowsPerWg; ++w) {
+            const float ov = s_wmax[w];
+            const uint32_t og = s_wgid[w];
+            if (dh16_better(ov, og, wg_v, wg_g)) {
+                wg_v = ov;
+                wg_g = og;
+            }
+            if (need_prob != 0u) {
+                const float om = (og != kDh16InvalidGid) ? ov : -INFINITY;
+                dh16_online_ms_merge(om, s_wsum[w], wg_m, wg_s);
+            }
+        }
+        const uint32_t slot = m_idx * num_part_wgs + wg_x;
+        g_dh16_part_max[slot] = wg_v;
+        g_dh16_part_gid[slot] = wg_g;
+        if (need_prob != 0u) {
+            g_dh16_part_sum[slot] = wg_s;
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 5B: draft_head_16k_stage2_kernel (global argmax + softmax max prob)
+//   Grid:  (chunk_M, 1, 1)
+//   Block: (32, 1, 1)   -> 1 Wave32, 0 B LDS
+// ============================================================================
+__global__ void __launch_bounds__(32)
+draft_head_16k_stage2_kernel(
+    uint32_t num_part_wgs,
+    uint32_t need_prob,
+    int32_t* __restrict__ d_argmax_global_out,
+    float* __restrict__ d_prob_out)
+{
+    const uint32_t lane = threadIdx.x;
+    const uint32_t m_idx = blockIdx.x;
+    const uint32_t base = m_idx * num_part_wgs;
+
+    float best_v = -INFINITY;
+    uint32_t best_g = kDh16InvalidGid;
+    float m_run = -INFINITY;
+    float s_run = 0.0f;
+
+    for (uint32_t i = lane; i < num_part_wgs; i += kWaveSize) {
+        const float pv = g_dh16_part_max[base + i];
+        const uint32_t pg = g_dh16_part_gid[base + i];
+        if (dh16_better(pv, pg, best_v, best_g)) {
+            best_v = pv;
+            best_g = pg;
+        }
+        if (need_prob != 0u) {
+            const float ps = g_dh16_part_sum[base + i];
+            const float pm = (pg != kDh16InvalidGid && isfinite(pv)) ? pv
+                             : (pv == INFINITY ? INFINITY : -INFINITY);
+            dh16_online_ms_merge(pm, ps, m_run, s_run);
+        }
+    }
+
+    auto xor_reduce_step = [&]<uint32_t PAT>() {
+        const float ov = wave32_xor_f32<PAT>(best_v);
+        const uint32_t og = wave32_xor_u32<PAT>(best_g);
+        if (dh16_better(ov, og, best_v, best_g)) {
+            best_v = ov;
+            best_g = og;
+        }
+        if (need_prob != 0u) {
+            const float om = wave32_xor_f32<PAT>(m_run);
+            const float os = wave32_xor_f32<PAT>(s_run);
+            dh16_online_ms_merge(om, os, m_run, s_run);
+        }
+    };
+    xor_reduce_step.template operator()<0x041Fu>();
+    xor_reduce_step.template operator()<0x081Fu>();
+    xor_reduce_step.template operator()<0x101Fu>();
+    xor_reduce_step.template operator()<0x201Fu>();
+    xor_reduce_step.template operator()<0x401Fu>();
+
+    if (lane == 0u) {
+        d_argmax_global_out[m_idx] = (best_g == kDh16InvalidGid) ? -1 : static_cast<int32_t>(best_g);
+        if (d_prob_out != nullptr) {
+            float prob = 0.0f;
+            if (best_g != kDh16InvalidGid && isfinite(best_v) && isfinite(m_run) && s_run > 0.0f) {
+                prob = expf(best_v - m_run) / s_run;
+                if (prob > 1.0f) prob = 1.0f;
+                if (prob < 0.0f) prob = 0.0f;
+            }
+            d_prob_out[m_idx] = prob;
+        }
+    }
+}
+
+// ============================================================================
 // Graph-Safe Host Launchers (sole TU permitted to launch __global__ kernels)
 // ============================================================================
 bool launch_k1s_int8_sudot4(const K1sSudot4Params& p, StreamHandle stream) {
@@ -1142,6 +1631,158 @@ hipError_t launch_lm_head_tiered_654_top6_only(
     }
     return launch_lm_head_654_batched_dispatch(
         p, p.g6_end_wg, M, h_stride_elems, logits_stride_elems, stream);
+}
+
+namespace {
+
+template <draft_head_16k::WeightFormat FMT>
+inline hipError_t launch_dh16_stage1(
+    const void* d_weights,
+    const float* d_row_scale,
+    const uint32_t* d_local_to_global,
+    const float* d_h_chunk,
+    uint32_t chunk_m,
+    uint32_t D,
+    uint32_t draft_vocab,
+    uint32_t need_prob,
+    uint32_t num_part_wgs,
+    hipStream_t stream) noexcept
+{
+    const dim3 grid(num_part_wgs, chunk_m, 1u);
+    const dim3 block(128u, 1u, 1u);
+    hipLaunchKernelGGL(
+        draft_head_16k_stage1_kernel<FMT>, grid, block, 0, stream,
+        d_weights, d_row_scale, d_local_to_global, d_h_chunk,
+        D, draft_vocab, need_prob, num_part_wgs);
+    return hipGetLastError();
+}
+
+}  // namespace
+
+#if defined(cudaError_t) || defined(__CUDACC__)
+int launch_draft_head_16k_argmax_prob(
+    const void* d_weights,
+    int format_code,
+    const float* d_row_scale,
+    const uint32_t* d_local_to_global,
+    const float* d_h_in,
+    int M, int D, int draft_vocab,
+    int32_t* d_argmax_global_out,
+    float* d_prob_out,
+    cudaStream_t stream)
+#else
+int launch_draft_head_16k_argmax_prob(
+    const void* d_weights,
+    int format_code,
+    const float* d_row_scale,
+    const uint32_t* d_local_to_global,
+    const float* d_h_in,
+    int M, int D, int draft_vocab,
+    int32_t* d_argmax_global_out,
+    float* d_prob_out,
+    hipStream_t stream)
+#endif
+{
+    using WF = draft_head_16k::WeightFormat;
+    if (!d_weights || !d_local_to_global || !d_h_in || !d_argmax_global_out) {
+        return -1;
+    }
+    if (M <= 0 || D <= 0 || draft_vocab <= 0) {
+        return -1;
+    }
+    if (format_code < 0 || !draft_head_16k::is_valid_format_code(static_cast<uint32_t>(format_code))) {
+        return -1;
+    }
+    const WF fmt = static_cast<WF>(static_cast<uint8_t>(format_code));
+    if (draft_head_16k::format_has_row_scale(fmt) && !d_row_scale) {
+        return -1;
+    }
+    if (draft_head_16k::format_is_exl3(fmt)) {
+        if ((static_cast<uint32_t>(D) & 15u) != 0u) {
+            return -1;
+        }
+        if ((reinterpret_cast<uintptr_t>(d_weights) & 3u) != 0u) {
+            return -1;
+        }
+    } else if (fmt == WF::Bf16 || fmt == WF::Fp16) {
+        if ((reinterpret_cast<uintptr_t>(d_weights) & 1u) != 0u) {
+            return -1;
+        }
+    }
+
+    const uint32_t uD = static_cast<uint32_t>(D);
+    const uint32_t uV = static_cast<uint32_t>(draft_vocab);
+    const uint32_t need_prob = (d_prob_out != nullptr) ? 1u : 0u;
+    const uint32_t max_useful_wgs = (uV + kDh16RowsPerWg - 1u) / kDh16RowsPerWg;
+    const uint32_t num_part_wgs =
+        (max_useful_wgs < kDh16MaxPartWgs) ? max_useful_wgs : kDh16MaxPartWgs;
+
+    for (int m_base = 0; m_base < M; m_base += static_cast<int>(kDh16MaxChunkM)) {
+        const uint32_t chunk_m = static_cast<uint32_t>(
+            (M - m_base < static_cast<int>(kDh16MaxChunkM))
+                ? (M - m_base)
+                : static_cast<int>(kDh16MaxChunkM));
+        const float* h_chunk = d_h_in + static_cast<size_t>(m_base) * static_cast<size_t>(uD);
+        int32_t* argmax_chunk = d_argmax_global_out + m_base;
+        float* prob_chunk = (d_prob_out != nullptr) ? (d_prob_out + m_base) : nullptr;
+
+        hipError_t err = hipErrorInvalidValue;
+        switch (fmt) {
+            case WF::Bf16:
+                err = launch_dh16_stage1<WF::Bf16>(
+                    d_weights, d_row_scale, d_local_to_global, h_chunk,
+                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                break;
+            case WF::Fp16:
+                err = launch_dh16_stage1<WF::Fp16>(
+                    d_weights, d_row_scale, d_local_to_global, h_chunk,
+                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                break;
+            case WF::Int8:
+                err = launch_dh16_stage1<WF::Int8>(
+                    d_weights, d_row_scale, d_local_to_global, h_chunk,
+                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                break;
+            case WF::Fp8E4M3:
+                err = launch_dh16_stage1<WF::Fp8E4M3>(
+                    d_weights, d_row_scale, d_local_to_global, h_chunk,
+                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                break;
+            case WF::Fp8E5M2:
+                err = launch_dh16_stage1<WF::Fp8E5M2>(
+                    d_weights, d_row_scale, d_local_to_global, h_chunk,
+                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                break;
+            case WF::Exl3_6b:
+                err = launch_dh16_stage1<WF::Exl3_6b>(
+                    d_weights, d_row_scale, d_local_to_global, h_chunk,
+                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                break;
+            case WF::Exl3_5b:
+                err = launch_dh16_stage1<WF::Exl3_5b>(
+                    d_weights, d_row_scale, d_local_to_global, h_chunk,
+                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                break;
+            case WF::Exl3_4b:
+                err = launch_dh16_stage1<WF::Exl3_4b>(
+                    d_weights, d_row_scale, d_local_to_global, h_chunk,
+                    chunk_m, uD, uV, need_prob, num_part_wgs, stream);
+                break;
+        }
+        if (err != hipSuccess) {
+            return -1;
+        }
+        hipLaunchKernelGGL(
+            draft_head_16k_stage2_kernel,
+            dim3(chunk_m, 1u, 1u),
+            dim3(kWaveSize, 1u, 1u),
+            0, stream,
+            num_part_wgs, need_prob, argmax_chunk, prob_chunk);
+        if (hipGetLastError() != hipSuccess) {
+            return -1;
+        }
+    }
+    return 0;
 }
 
 bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& p, StreamHandle stream) {

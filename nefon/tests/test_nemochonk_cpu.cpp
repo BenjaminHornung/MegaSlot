@@ -6370,8 +6370,8 @@ void test_w8_11_openai_logprobs_cpu() {
               "W8-11 top_logprobs clamps negative -> 0");
 
         auto o_hi = parse_openai_logprobs_options({{"logprobs", true}, {"top_logprobs", 99}});
-        check(o_hi.enabled && o_hi.top_logprobs == 5,
-              "W8-11 top_logprobs clamps >5 -> 5");
+        check(o_hi.enabled && o_hi.top_logprobs == 20,
+              "W21-5 top_logprobs clamps >20 -> 20");
 
         auto o_bad = parse_openai_logprobs_options({{"logprobs", "yes"}, {"top_logprobs", 2.5}});
         check(!o_bad.enabled && o_bad.top_logprobs == 0,

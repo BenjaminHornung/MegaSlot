@@ -1972,6 +1972,17 @@ bool launch_exl3_linear_prerotated_f16_budget(
 // 2b. Fused Multi-Output 6-bpw EXL3 Linear (M <= 8, count in 2..4 sharing x!)
 //     Collapses GDN (qkv+z: 6 -> 3 launches) & QSA (q+k+v+idx: 12 -> 3 launches)!
 // ============================================================================
+// Pin struct-embedded Exl3MultiKernelArgs pointers to AMDGPU addrspace(1)
+// (global_load_*) so they never widen to flat_load_* (lgkmcnt stalls).
+template <typename T>
+__device__ __forceinline__ const T* exl3_as_global(const T* p) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    return (const T*)as_global_ptr(p);
+#else
+    return p;
+#endif
+}
+
 struct Exl3MultiKernelArgs {
     const uint16_t* trellis[4];
     const half*     suh[4];
@@ -2014,7 +2025,7 @@ void wht128_in_multi_f16_kernel(
     const int col = (kb << 7) + (lane << 2);
 
     const uint2 xv = __ldg(reinterpret_cast<const uint2*>(x + static_cast<size_t>(m) * K + col));
-    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(args.suh[p] + col));
+    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(exl3_as_global(args.suh[p]) + col));
     half2 p0 = __hmul2(*reinterpret_cast<const half2*>(&xv.x), *reinterpret_cast<const half2*>(&sv.x));
     half2 p1 = __hmul2(*reinterpret_cast<const half2*>(&xv.y), *reinterpret_cast<const half2*>(&sv.y));
 
@@ -2089,7 +2100,7 @@ void exl3_multi_splitk_6bit_kernel(
     const half* x_tok = M_EQ_1 ? x_p : (valid_b ? (x_p + static_cast<size_t>(group_id) * K) : x_p);
     const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(x_tok + (k_start << 4) + k_off0);
 
-    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(args.trellis[p]);
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(exl3_as_global(args.trellis[p]));
     const size_t kt_stride_u32 = static_cast<size_t>(n_tiles_p) * TILE_U32;
     const uint32_t* tile_ptr = trellis_u32 + (static_cast<size_t>(k_start) * n_tiles_p + n_tile) * TILE_U32;
 
@@ -2201,8 +2212,8 @@ void wht128_reduce_multi_svh_kernel(
         }
         wht128_warp_f32(g0, g1, g2, g3, lane);
         wht128_warp_f32(u0, u1, u2, u3, lane);
-        const uint2 sg = __ldg(reinterpret_cast<const uint2*>(args.svh[0] + local_col));
-        const uint2 su = __ldg(reinterpret_cast<const uint2*>(args.svh[1] + local_col));
+        const uint2 sg = __ldg(reinterpret_cast<const uint2*>(exl3_as_global(args.svh[0]) + local_col));
+        const uint2 su = __ldg(reinterpret_cast<const uint2*>(exl3_as_global(args.svh[1]) + local_col));
         const half2 sg0 = *reinterpret_cast<const half2*>(&sg.x);
         const half2 sg1 = *reinterpret_cast<const half2*>(&sg.y);
         const half2 su0 = *reinterpret_cast<const half2*>(&su.x);
@@ -2245,7 +2256,7 @@ void wht128_reduce_multi_svh_kernel(
     }
     wht128_warp_f32(v0, v1, v2, v3, lane);
 
-    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(args.svh[p] + local_col));
+    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(exl3_as_global(args.svh[p]) + local_col));
     half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
     half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
     v0 *= __low2float(s0);
@@ -2260,8 +2271,8 @@ void wht128_reduce_multi_svh_kernel(
         // Match exact FP16 round-trip of qkv_raw_f16 before conv1d!
         const half xh[4] = { __float2half(v0), __float2half(v1), __float2half(v2), __float2half(v3) };
         // cw[local_col*4 .. +15] = 16 contiguous halfs = 2 x uint4!
-        const uint4 cw0 = __ldg(reinterpret_cast<const uint4*>(args.gdn_conv_w + local_col * 4));
-        const uint4 cw1 = __ldg(reinterpret_cast<const uint4*>(args.gdn_conv_w + local_col * 4 + 8));
+        const uint4 cw0 = __ldg(reinterpret_cast<const uint4*>(exl3_as_global(args.gdn_conv_w) + local_col * 4));
+        const uint4 cw1 = __ldg(reinterpret_cast<const uint4*>(exl3_as_global(args.gdn_conv_w) + local_col * 4 + 8));
         const half2 cw_h2[8] = {
             *reinterpret_cast<const half2*>(&cw0.x), *reinterpret_cast<const half2*>(&cw0.y),
             *reinterpret_cast<const half2*>(&cw0.z), *reinterpret_cast<const half2*>(&cw0.w),
@@ -2269,7 +2280,7 @@ void wht128_reduce_multi_svh_kernel(
             *reinterpret_cast<const half2*>(&cw1.z), *reinterpret_cast<const half2*>(&cw1.w)
         };
         // si[local_col*3 .. +11] = 12 contiguous halfs = 6 x uint32_t (4-byte aligned since local_col is multiple of 4!)
-        const uint32_t* si32 = reinterpret_cast<const uint32_t*>(args.gdn_conv_in + local_col * 3);
+        const uint32_t* si32 = reinterpret_cast<const uint32_t*>(exl3_as_global(args.gdn_conv_in) + local_col * 3);
         uint32_t*       so32 = reinterpret_cast<uint32_t*>(args.gdn_conv_out + local_col * 3);
         half si_h[12];
         #pragma unroll
@@ -2347,7 +2358,7 @@ void exl3_multi_fused_k1_6bit_wmma_kernel(
     const half* x_p = x_rot_all + static_cast<size_t>(p) * M * K;
     const half* x_wptr = valid_w ? (x_p + static_cast<size_t>(wcol) * K) : nullptr;
 
-    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(args.trellis[p]);
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(exl3_as_global(args.trellis[p]));
     const size_t kt_stride_u32  = static_cast<size_t>(n_tiles_p) * TILE_U32;
     const uint32_t* tile_ptr    = trellis_u32 + static_cast<size_t>(n_tile) * TILE_U32;
 
@@ -2389,7 +2400,7 @@ void exl3_multi_fused_k1_6bit_wmma_kernel(
         float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
         wht128_warp_f32(v0, v1, v2, v3, lane_id);
 
-        const uint2 sv = *reinterpret_cast<const uint2*>(args.svh[p] + out_col);
+        const uint2 sv = *reinterpret_cast<const uint2*>(exl3_as_global(args.svh[p]) + out_col);
         const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
         const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
         v0 *= __low2float(s0);
@@ -2562,7 +2573,7 @@ void wht128_in_multi_f32_kernel(
     const int col = (kb << 7) + (lane << 2);
 
     const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m) * K + col);
-    const uint2 sv  = __ldg(reinterpret_cast<const uint2*>(args.suh[p] + col));
+    const uint2 sv  = __ldg(reinterpret_cast<const uint2*>(exl3_as_global(args.suh[p]) + col));
     const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
     const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
 
@@ -2609,7 +2620,7 @@ void exl3_multi_fused_k1_m1_kernel(
     const half* x_p    = x_rot_all + static_cast<size_t>(p) * K;
     const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(x_p + tid_in_g * 2);
 
-    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(args.trellis[p]);
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(exl3_as_global(args.trellis[p]));
     const size_t kt_stride_u32  = static_cast<size_t>(n_tiles_p) * TILE_U32;
     const uint32_t* tile_ptr    = trellis_u32 + static_cast<size_t>(n_tile) * TILE_U32;
 
@@ -2675,7 +2686,7 @@ void exl3_multi_fused_k1_m1_kernel(
         float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
         wht128_warp_f32(v0, v1, v2, v3, lane_id);
 
-        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(args.svh[p] + out_col));
+        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(exl3_as_global(args.svh[p]) + out_col));
         const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
         const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
         v0 *= __low2float(s0);
@@ -2740,7 +2751,7 @@ void exl3_multi_splitk_f32_lds_kernel(
         const int g_col = ((kb_start + lkb) << 7) + (lane_id << 2);
         const int l_col = (lkb << 7) + (lane_id << 2);
         const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m) * K + g_col);
-        const uint2 sv  = __ldg(reinterpret_cast<const uint2*>(args.suh[p] + g_col));
+        const uint2 sv  = __ldg(reinterpret_cast<const uint2*>(exl3_as_global(args.suh[p]) + g_col));
         const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
         const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
         float v0 = xf.x * __low2float(s0);
@@ -2755,7 +2766,7 @@ void exl3_multi_splitk_f32_lds_kernel(
         ov.y = *reinterpret_cast<const uint32_t*>(&o1);
         *reinterpret_cast<uint2*>(s_x + static_cast<size_t>(m) * slice_K + l_col) = ov;
     }
-    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(args.trellis[p]);
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(exl3_as_global(args.trellis[p]));
     const size_t kt_stride_u32  = static_cast<size_t>(n_tiles_p) * TILE_U32;
     const uint32_t* tile_ptr    = trellis_u32 + (static_cast<size_t>(k_start) * n_tiles_p + n_tile) * TILE_U32;
 
@@ -2888,7 +2899,7 @@ void exl3_multi_splitk_f32_lds_kernel(
         const int part_col  = args.n_off[p] + local_col;
         const size_t ks_stride = static_cast<size_t>(M) * args.total_N;
         const int row_stride = (args.y_row_stride[p] > 0) ? args.y_row_stride[p] : args.out_n[p];
-        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(args.svh[p] + local_col));
+        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(exl3_as_global(args.svh[p]) + local_col));
         const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
         const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
         const float sf0 = __low2float(s0), sf1 = __high2float(s0), sf2 = __low2float(s1), sf3 = __high2float(s1);
@@ -2954,7 +2965,7 @@ void wht128_in_multi_f32_shared_x_kernel(
     const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(args.K) + static_cast<size_t>(col);
 
     for (int p = 0; p < args.count; ++p) {
-        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(args.suh[p] + col));
+        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(exl3_as_global(args.suh[p]) + col));
         const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
         const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
         float v0 = xv.x * __low2float(s0);

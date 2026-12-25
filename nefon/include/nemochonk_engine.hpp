@@ -257,6 +257,7 @@ public:
     bool lora_int8_device_enabled() const noexcept { return lora_int8_device_enabled_; }
     bool longctx_pageable_8m_active() const noexcept { return longctx_pageable_8m_active_; }
     bool lm_head_654_active() const noexcept { return lm_head_654_active_; }
+    bool lm_head_654_draft_top6_active() const noexcept { return d_mtp_draft_logits_ != nullptr; }
     bool mtp_profile_enabled() const noexcept { return mtp_profile_enabled_; }
     void reset_mtp_profile() noexcept { mtp_prof_ = {}; }
     MtpProfileStats mtp_profile_stats() const noexcept { return mtp_prof_; }
@@ -402,20 +403,33 @@ public:
     int32_t eval_step(int64_t token, int pos, bool return_logits = true);
 
     int32_t sample_last_logits_gpu(const NemoChonkSampleParams& sp);
-    int32_t eval_step_sampled(int64_t token, int pos, const NemoChonkSampleParams& sp);
+    // top_logprobs > 0 also fills host_verify_topk_logprobs()[0] (see below).
+    int32_t eval_step_sampled(int64_t token, int pos, const NemoChonkSampleParams& sp, int top_logprobs = 0);
 
     NemoChonkVerifyResult verify_draft_tokens(
         int64_t pending_token,
         const int64_t* draft_ids,
         int draft_k,
-        bool return_logits = true);
+        bool return_logits = true,
+        int top_logprobs = 0);
 
     NemoChonkVerifyResult verify_draft_tokens_sampled(
         int64_t pending_token,
         const int64_t* draft_ids,
         int draft_k,
         const NemoChonkSampleParams& sp,
-        bool return_logits = false);
+        bool return_logits = false,
+        int top_logprobs = 0);
+
+    // GPU top-k logprobs (NEFON_GPU_TOPK_LOGPROBS). When a verify call gets top_logprobs > 0 with
+    // return_logits == false, rows [0..accepted] of host_verify_topk_logprobs() hold the emitted token's
+    // logprob plus the top-k list, taken from the raw logits (before penalties / logit bias, T = 1).
+    // The pointer is stable after init(); its contents are valid until the next verify call.
+    bool gpu_topk_logprobs_enabled() const noexcept {
+        return gpu_topk_logprobs_enabled_ && d_verify_topk_lp_ != nullptr &&
+               h_verify_topk_lp_ != nullptr && d_verify_lp_tgt_ids_ != nullptr;
+    }
+    const TopKLogprobRowOut* host_verify_topk_logprobs() const noexcept { return h_verify_topk_lp_; }
 
     int draft_mtp(
         int64_t last_token,
@@ -682,6 +696,11 @@ private:
         bool dev_emb = false;
         int lora_variant = 0; // 0=none/inactive fused path, 1+adapter_idx=active LoRA path
         bool skip_argmax = false; // true when sampled verify reads d_logits_ directly via GPU sampler
+        // Sampler params baked into the graph when the sampler is captured (v_mtp_mode 4); else all 0.
+        float sample_temp = 0.0f;
+        int   sample_top_k = 0;
+        float sample_top_p = 0.0f;
+        float sample_min_p = 0.0f;
         bool dynamic_pos_topk = false;
         int dynamic_k_min = 256;
         uint64_t last_use = 0;
@@ -698,6 +717,7 @@ private:
         int32_t  suffix_lens[MAX_BATCH_SLOTS];    // suffix_len[b] + 1
         int32_t  shared_prefix_pos;               // P - 1 (for StreamIndex prefix scan)
         uint64_t row_seeds[MAX_BATCH_SLOTS];
+        uint8_t  lora_phase[MAX_BATCH_SLOTS];     // per-row LoRA phase (0=Prompt, 1=Think, 2=Answer)
     };
 
     struct BatchGraphEntry {
@@ -710,7 +730,7 @@ private:
         bool mask_reserved = true;
         uint64_t last_use = 0;
     };
-    static constexpr int BATCH_GRAPH_CACHE_SLOTS = 4;
+    static constexpr int BATCH_GRAPH_CACHE_SLOTS = 8;
 
     struct EngineStreamIndexState {
         bool   enabled          = true;
@@ -782,6 +802,8 @@ private:
     void sync_gdp_ring_slot_to_device();
     void commit_gdp_wy_shadow_verify(int old_slot, int M, int accept_count);
     void dispatch_lm_head_m654(const float* x_f32, float* d_logits_out, int M) const;
+    // M=1 draft head on the Tier-6 rows only; writes d_mtp_draft_logits_ (all other rows stay -inf).
+    void dispatch_lm_head_m654_draft_top6(const float* x_f32) const;
     void release_m654_slabs() noexcept;
     bool apply_k1s_int8_stage2_if_active(
         int slot,
@@ -1092,7 +1114,14 @@ private:
         const NemoChonkSampleParams& sp,
         const int64_t* draft_ids,
         int draft_k,
-        GpuSampleRowOut* out_host);
+        GpuSampleRowOut* out_host,
+        int top_logprobs = 0,
+        bool already_sampled = false); // true: d_sample_out_ was written by the verify graph
+    bool want_gpu_topk_logprobs(int top_logprobs, bool return_logits, int M) const noexcept {
+        return top_logprobs > 0 && !return_logits && gpu_topk_logprobs_enabled() && M <= verify_buf_rows_;
+    }
+    // Queues the extraction and its D2H copy on stream_; the caller synchronizes.
+    void queue_topk_logprobs(const float* d_logits, int M, int top_logprobs, const int32_t* d_target_ids);
     void destroy_m1_graphs();
     void destroy_m1_dsa_graphs();
     void destroy_mtp_graphs();
@@ -1154,7 +1183,8 @@ private:
         int32_t* h_argmax_out,
         const std::function<bool()>& cancel_check,
         bool skip_host_sync_if_no_copy = false,
-        int64_t peek_next_tok = -1);
+        int64_t peek_next_tok = -1,
+        const NemoChonkSampleParams* in_graph_sp = nullptr);
 
     void save_prefix_boundaries(
         int old_pos, int new_pos, int ring_base_slot = -1, CkptKind kind = CkptKind::Prompt);
@@ -1336,6 +1366,7 @@ private:
     float*    d_m654_row_sc_ = nullptr;
     uint32_t* d_m654_inv_perm_ = nullptr;
     uint64_t  m654_device_bytes_ = 0u;
+    float*    d_mtp_draft_logits_ = nullptr; // [vocab] -inf outside Tier-6 (NEFON_LM_HEAD_654_DRAFT_TOP6)
     // W11-3 Blocker 5: opt-in INT8 LoRA Stage-2 runtime manager + DP-MTP Tree policy
     bool lora_int8_device_enabled_ = false;
     RuntimeLoRAManager rt_lora_;
@@ -1594,6 +1625,15 @@ private:
     int32_t* h_sample_draft_ids_ = nullptr;   // [MAX_SPEC_K] pinned host staging for async H2D (A5)
     GpuSampleRowOut* d_sample_out_ = nullptr; // [MAX_SPEC_K + 1] device output for GPU sampler
     GpuSampleRowOut* h_sample_out_ = nullptr; // [MAX_SPEC_K + 1] pinned host output for GPU sampler
+    // Allocated outside arena_ so the .mslot arena layout does not change.
+    bool gpu_topk_logprobs_enabled_ = false;  // NEFON_GPU_TOPK_LOGPROBS
+    TopKLogprobRowOut* d_verify_topk_lp_ = nullptr; // [verify_buf_rows_]
+    TopKLogprobRowOut* h_verify_topk_lp_ = nullptr; // [verify_buf_rows_] pinned
+    int32_t* d_verify_lp_tgt_ids_ = nullptr;        // [verify_buf_rows_] emitted token per row
+    bool sampled_ingraph_wy_ = false;         // NEFON_SAMPLED_INGRAPH_WY
+    bool sampler_scratch_warm_ = false;       // sampler scratch must exist before graph capture
+    uint64_t* d_sample_row_seeds_ = nullptr;  // [verify_buf_rows_] (the sampler reads one seed per row)
+    uint64_t* h_sample_row_seeds_ = nullptr;  // [verify_buf_rows_] pinned
     int32_t* d_pen_ids_ = nullptr;
     int32_t* d_pen_counts_ = nullptr;
     int pen_cap_ = 0;
@@ -1689,6 +1729,7 @@ private:
     uint64_t vocab_ema_round_ = 0;
     bool last_verify_ingraph_mtp_kv_ = false;
     bool last_verify_ingraph_greedy_commit_ = false;
+    bool last_verify_ingraph_sampled_commit_ = false; // sampler + WY commit ran inside the verify graph
     // O(1) partial verify rollback state (A1 + P1-1)
     bool last_verify_valid_ = false;
     int last_verify_base_pos_ = 0;

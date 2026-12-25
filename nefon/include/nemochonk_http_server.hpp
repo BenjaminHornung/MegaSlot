@@ -5469,10 +5469,12 @@ struct PersistV3ThinkExitTracker {
     void mark_triggered() noexcept { triggered_once = true; at_paragraph_boundary = false; }
 };
 
+inline constexpr int kMaxTopLogprobs = 20;
+
 // OpenAI-compatible logprobs request options (/v1/chat/completions).
 struct OpenAILogprobsOptions {
     bool enabled = false;
-    int top_logprobs = 0; // clamped [0, 5]
+    int top_logprobs = 0; // clamped [0, 20]
 };
 
 inline OpenAILogprobsOptions parse_openai_logprobs_options(const nlohmann::json& body) noexcept {
@@ -5484,7 +5486,7 @@ inline OpenAILogprobsOptions parse_openai_logprobs_options(const nlohmann::json&
     }
     auto it_top = body.find("top_logprobs");
     if (it_top != body.end() && it_top->is_number_integer()) {
-        opts.top_logprobs = std::clamp(it_top->get<int>(), 0, 5);
+        opts.top_logprobs = std::clamp(it_top->get<int>(), 0, kMaxTopLogprobs);
     }
     return opts;
 }
@@ -5540,7 +5542,7 @@ inline std::vector<uint8_t> token_utf8_bytes(const std::string& s) {
 }
 
 // Computes log-softmax log p(tok) = logit[tok] - logsumexp(logits) and optional
-// top-K alternatives (sorted descending by logprob, capped at 5).
+// top-K alternatives (sorted descending by logprob, capped at 20).
 // Fuses max + top-K selection into Pass 1 and skips expf() for tail logits
 // with (logit - max) < -24.0f (max possible tail mass < 5.6e-6 even at V=147K)
 // while accumulating surviving terms in double for high numerical accuracy.
@@ -5555,10 +5557,10 @@ inline TokenLogprobEntry compute_token_logprob_host(
     TokenLogprobEntry entry;
     entry.token_id = chosen_tok;
     if (!logits || vocab_size <= 0) return entry;
-    const int k = std::clamp(top_k, 0, std::min(5, vocab_size));
+    const int k = std::clamp(top_k, 0, std::min(kMaxTopLogprobs, vocab_size));
 
-    // Pass 1: fused finite max + optional top-K (K <= 5) stack array.
-    std::array<std::pair<float, int32_t>, 5> best{};
+    // Pass 1: fused finite max + optional top-K (K <= 20) stack array.
+    std::array<std::pair<float, int32_t>, kMaxTopLogprobs> best{};
     int n_best = 0;
     float max_f = -std::numeric_limits<float>::infinity();
     if (k > 0) {
@@ -5622,6 +5624,56 @@ inline TokenLogprobEntry compute_token_logprob_host(
             TopLogprobItem item;
             const int32_t tid = best[static_cast<size_t>(j)].second;
             double lp = static_cast<double>(best[static_cast<size_t>(j)].first) - lse;
+            if (std::isfinite(lp) && lp > 0.0) lp = 0.0;
+            item.logprob = lp;
+            item.token = decode_token(static_cast<int64_t>(tid));
+            item.bytes = token_utf8_bytes(item.token);
+            entry.top_logprobs.push_back(std::move(item));
+        }
+    }
+    return entry;
+}
+
+// Converts a GPU-extracted 176 B TopKLogprobRowOut into TokenLogprobEntry
+// without copying full FP32 logits from device to host.
+template <typename DecodeFn>
+inline TokenLogprobEntry topk_logprob_row_to_entry(
+    const TopKLogprobRowOut& row,
+    int vocab_size,
+    int64_t chosen_tok,
+    int top_k,
+    DecodeFn&& decode_token)
+{
+    TokenLogprobEntry entry;
+    entry.token_id = chosen_tok;
+    if (vocab_size <= 0) return entry;
+    const int k = std::clamp(top_k, 0, std::min(kMaxTopLogprobs, vocab_size));
+
+    if (chosen_tok >= 0 && chosen_tok < vocab_size) {
+        double lp = -std::numeric_limits<double>::infinity();
+        if (row.target_id == static_cast<int32_t>(chosen_tok)) {
+            lp = static_cast<double>(row.target_logprob);
+        } else {
+            for (int j = 0; j < kMaxTopLogprobs; ++j) {
+                if (row.top_ids[j] == static_cast<int32_t>(chosen_tok)) {
+                    lp = static_cast<double>(row.top_logprobs[j]);
+                    break;
+                }
+            }
+        }
+        if (std::isfinite(lp) && lp > 0.0) lp = 0.0;
+        entry.logprob = lp;
+        entry.token = decode_token(chosen_tok);
+        entry.bytes = token_utf8_bytes(entry.token);
+    }
+
+    if (k > 0) {
+        entry.top_logprobs.reserve(static_cast<size_t>(k));
+        for (int j = 0; j < k; ++j) {
+            const int32_t tid = row.top_ids[j];
+            if (tid < 0 || tid >= vocab_size) continue;
+            TopLogprobItem item;
+            double lp = static_cast<double>(row.top_logprobs[j]);
             if (std::isfinite(lp) && lp > 0.0) lp = 0.0;
             item.logprob = lp;
             item.token = decode_token(static_cast<int64_t>(tid));
@@ -5835,7 +5887,7 @@ struct NemoChonkGenParams {
     std::string last_user_text;        // PR 3: last user message text (copy-intent check for prompt-echo guard)
     uint8_t clm_scope_id = 0;                 // optional per-request .clm namespace (0..255)
     bool return_logprobs = false;             // W8-11: OpenAI logprobs: true (0 overhead when false)
-    int top_logprobs = 0;                     // W8-11: OpenAI top_logprobs clamped [0, 5]
+    int top_logprobs = 0;                     // W8-11: OpenAI top_logprobs clamped [0, 20]
 };
 
 // [THINK] opener to hard-ban for this request, or -1. Keyed on the REQUESTED effort, so a

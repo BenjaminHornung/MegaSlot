@@ -742,7 +742,8 @@ void launch_dsa_idx_score_topk_stream_dpos(
     cudaStream_t stream,
     int M = 1,
     bool idx_int4 = false,
-    const int32_t* d_early_stop = nullptr);
+    const int32_t* d_early_stop = nullptr,
+    bool uniform_prefix_len = false);
 
 // Wave-6: DSA 0-Plateau Dynamic Positive-Support Top-K Truncation (NEFON_DSA_DYNAMIC_POS_TOPK=1).
 // Graph-safe, zero-sync per-row post-pass that rescores only the already-selected
@@ -875,7 +876,8 @@ void launch_dsa_idx_score_topk_dpos(
     int M = 1,
     bool idx_int4 = false,
     const int32_t* d_early_stop = nullptr,
-    const int32_t* d_row_lens = nullptr);
+    const int32_t* d_row_lens = nullptr,
+    bool uniform_prefix_len = false);
 
 void launch_dsa_sparse_mqa_fp8_dpos(
     const float* q_in,

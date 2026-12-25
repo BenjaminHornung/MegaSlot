@@ -21,6 +21,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <concepts>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -571,14 +572,33 @@ struct VerifyOut {
 };
 
 template <typename Eng>
+constexpr bool engine_verify_draft_supports_topk_logprobs() noexcept {
+    return (requires(Eng& e, int32_t pending, const int32_t* draft32, int k, bool return_logits, int top_logprobs) {
+                e.verify_draft_tokens(pending, draft32, k, return_logits, top_logprobs);
+            }) ||
+           (requires(Eng& e, int64_t pending, const int64_t* draft64, int k, bool return_logits, int top_logprobs) {
+                e.verify_draft_tokens(pending, draft64, k, return_logits, top_logprobs);
+            });
+}
+
+template <typename Eng>
 VerifyOut engine_verify_draft(Eng& eng,
                               int64_t pending,
                               const int32_t* draft32,
                               int k,
                               int pre_pos,
-                              bool return_logits) {
+                              bool return_logits,
+                              int top_logprobs = 0) {
     VerifyOut out;
     auto invoke = [&]() {
+        if (top_logprobs > 0) {
+            if constexpr (requires { eng.verify_draft_tokens(static_cast<int32_t>(pending), draft32, k, return_logits, top_logprobs); }) {
+                return eng.verify_draft_tokens(static_cast<int32_t>(pending), draft32, k, return_logits, top_logprobs);
+            } else if constexpr (requires { eng.verify_draft_tokens(pending, static_cast<const int64_t*>(nullptr), k, return_logits, top_logprobs); }) {
+                std::vector<int64_t> d64(draft32, draft32 + k);
+                return eng.verify_draft_tokens(pending, d64.data(), k, return_logits, top_logprobs);
+            }
+        }
         if constexpr (requires { eng.verify_draft_tokens(static_cast<int32_t>(pending), draft32, k, return_logits); }) {
             return eng.verify_draft_tokens(static_cast<int32_t>(pending), draft32, k, return_logits);
         } else if constexpr (requires { eng.verify_draft_tokens(pending, static_cast<const int64_t*>(nullptr), k, return_logits); }) {
@@ -650,6 +670,36 @@ constexpr bool engine_has_verify_row_logits() noexcept {
 }
 
 template <typename Eng>
+constexpr bool engine_has_gpu_topk_logprobs_api() noexcept {
+    return requires(const Eng& ce) {
+        { ce.gpu_topk_logprobs_enabled() } -> std::convertible_to<bool>;
+        { ce.host_verify_topk_logprobs() } -> std::convertible_to<const TopKLogprobRowOut*>;
+    };
+}
+
+template <typename Eng>
+bool engine_gpu_topk_lp_enabled(const Eng& eng) noexcept {
+    if constexpr (engine_has_gpu_topk_logprobs_api<Eng>()) {
+        return eng.gpu_topk_logprobs_enabled();
+    } else {
+        (void)eng;
+        return false;
+    }
+}
+
+template <typename Eng>
+const TopKLogprobRowOut* engine_verify_topk_logprob_row(const Eng& eng, int row) noexcept {
+    if (row < 0) return nullptr;
+    if constexpr (engine_has_gpu_topk_logprobs_api<Eng>()) {
+        const TopKLogprobRowOut* rows = eng.host_verify_topk_logprobs();
+        return rows ? (rows + row) : nullptr;
+    } else {
+        (void)eng;
+        return nullptr;
+    }
+}
+
+template <typename Eng>
 constexpr bool engine_verify_draft_sampled_supports_logits() noexcept {
     return requires(Eng& e,
                     int64_t pending,
@@ -662,16 +712,34 @@ constexpr bool engine_verify_draft_sampled_supports_logits() noexcept {
 }
 
 template <typename Eng>
+constexpr bool engine_verify_draft_sampled_supports_topk_logprobs() noexcept {
+    return requires(Eng& e,
+                    int64_t pending,
+                    const int64_t* draft64,
+                    int k,
+                    const NemoChonkSampleParams& sp,
+                    bool return_logits,
+                    int top_logprobs) {
+        e.verify_draft_tokens_sampled(pending, draft64, k, sp, return_logits, top_logprobs);
+    };
+}
+
+template <typename Eng>
 NemoChonkVerifyResult engine_verify_draft_sampled(Eng& eng,
                                                   int64_t pending,
                                                   const int64_t* draft64,
                                                   int k,
                                                   const NemoChonkSampleParams& sp,
-                                                  bool return_logits) {
-    if constexpr (engine_verify_draft_sampled_supports_logits<Eng>()) {
+                                                  bool return_logits,
+                                                  int top_logprobs = 0) {
+    if constexpr (engine_verify_draft_sampled_supports_topk_logprobs<Eng>()) {
+        return eng.verify_draft_tokens_sampled(pending, draft64, k, sp, return_logits, top_logprobs);
+    } else if constexpr (engine_verify_draft_sampled_supports_logits<Eng>()) {
+        (void)top_logprobs;
         return eng.verify_draft_tokens_sampled(pending, draft64, k, sp, return_logits);
     } else {
         (void)return_logits;
+        (void)top_logprobs;
         return eng.verify_draft_tokens_sampled(pending, draft64, k, sp);
     }
 }
@@ -2662,6 +2730,16 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             [this](int64_t tid) { return tok_.decode_one(tid, /*skip_special_tokens=*/false); });
         has_pending_logprob = true;
     };
+    auto capture_pending_logprob_topk = [&](int64_t tok_id, const TopKLogprobRowOut* row) {
+        if (!params.return_logprobs || !row) {
+            has_pending_logprob = false;
+            return;
+        }
+        pending_logprob = topk_logprob_row_to_entry(
+            *row, V, tok_id, params.top_logprobs,
+            [this](int64_t tid) { return tok_.decode_one(tid, /*skip_special_tokens=*/false); });
+        has_pending_logprob = true;
+    };
 
     const float* const prefill_host_logits = live_exact_reuse ? live_exact_logits_.data() : engine_.host_logits();
     int64_t next_tok = 0;
@@ -3313,8 +3391,20 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             : eff_mtp_k;
         using EngT = std::decay_t<decltype(engine_)>;
         const bool has_verify_row_logits = engine_has_verify_row_logits<EngT>();
+        const bool step_gpu_topk_lp_common =
+            params.return_logprobs &&
+            !has_penalties &&
+            params.logit_bias.empty() &&
+            !step_grammar &&
+            !step_nowait &&
+            engine_gpu_topk_lp_enabled(engine_);
+        const bool step_gpu_topk_lp = step_gpu_topk_lp_common &&
+            (step_greedy_fast
+                ? engine_verify_draft_supports_topk_logprobs<EngT>()
+                : engine_verify_draft_sampled_supports_topk_logprobs<EngT>());
         const bool spec_logprobs_ok =
             !params.return_logprobs ||
+            step_gpu_topk_lp ||
             (has_verify_row_logits &&
              (step_greedy_fast ||
               (!step_grammar && !step_nowait && !has_penalties && params.logit_bias.empty() &&
@@ -3638,16 +3728,23 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             if (dk >= 1) {
                 VerifyOut vr{};
                 const auto vt0 = std::chrono::steady_clock::now();
+                const int verify_topk_lp = step_gpu_topk_lp
+                    ? std::clamp(params.top_logprobs, 1, kMaxTopLogprobs)
+                    : 0;
+                const bool verify_return_logits = params.return_logprobs && !step_gpu_topk_lp;
                 if (step_greedy_fast) {
                     vr = engine_verify_draft(
-                        engine_, next_tok, draft_buf, dk, pos, /*return_logits=*/params.return_logprobs);
+                        engine_, next_tok, draft_buf, dk, pos,
+                        /*return_logits=*/verify_return_logits,
+                        verify_topk_lp);
                 } else {
                     int64_t draft64[kMaxSpecDraft] = {};
                     for (int i = 0; i < dk; ++i) draft64[i] = static_cast<int64_t>(draft_buf[i]);
                     const NemoChonkVerifyResult svr = engine_verify_draft_sampled(
                         engine_, next_tok, draft64, dk,
                         make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit),
-                        /*return_logits=*/params.return_logprobs);
+                        /*return_logits=*/verify_return_logits,
+                        verify_topk_lp);
                     vr.n_accepted = std::clamp(svr.accepted, 0, dk);
                     for (int i = 0; i < vr.n_accepted; ++i) vr.accepted[i] = draft_buf[i];
                     vr.next_tok = svr.next_token;
@@ -3735,7 +3832,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     const bool was_in_think = think_budget.in_think;
                     const bool was_grammar_off = !rag.should_mask();
                     if (params.return_logprobs) {
-                        capture_pending_logprob(acc_tok, engine_verify_row_logits(engine_, i, V));
+                        if (step_gpu_topk_lp) {
+                            capture_pending_logprob_topk(acc_tok, engine_verify_topk_logprob_row(engine_, i));
+                        } else {
+                            capture_pending_logprob(acc_tok, engine_verify_row_logits(engine_, i, V));
+                        }
                     }
                     if (!emit_one(acc_tok)) {
                         done = true;
@@ -3868,8 +3969,13 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 }
                 next_tok = static_cast<int64_t>(vr.next_tok);
                 if (params.return_logprobs) {
-                    const float* bonus_lg = engine_verify_row_logits(engine_, vr.n_accepted, V);
-                    capture_pending_logprob(next_tok, bonus_lg ? bonus_lg : engine_.host_logits());
+                    if (step_gpu_topk_lp) {
+                        capture_pending_logprob_topk(
+                            next_tok, engine_verify_topk_logprob_row(engine_, vr.n_accepted));
+                    } else {
+                        const float* bonus_lg = engine_verify_row_logits(engine_, vr.n_accepted, V);
+                        capture_pending_logprob(next_tok, bonus_lg ? bonus_lg : engine_.host_logits());
+                    }
                 }
                 if (early_exit.entropy_think_exit > 0.0f &&
                     early_exit.eligible(think_budget.in_think, think_budget.used)) {
