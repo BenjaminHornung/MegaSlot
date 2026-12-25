@@ -87,6 +87,7 @@ private:
     int conv_group_  = 16;
     int swa_window_  = 2048;
     int ring_cap_    = 2080;
+    int attn_split_k_ = 12;
     float rope_theta_ = 500000.0f;
     float rms_eps_    = 1e-5f;
     int64_t mask_id_  = 201818;
