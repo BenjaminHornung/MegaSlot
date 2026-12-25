@@ -12,8 +12,8 @@
 //        0-FN lower bound!). Fails closed to -FLT_MAX on duplicates/invalid keys.
 //   3. opus_k2_int4_wmma_scan_kernel<Q_BITS, CAUSAL, EMIT_DENSE>
 //        4 Wave32s/WG (128 threads) share 16 queries x 4 heads in LDS:
-//          - Q_BITS=8:  10.25 KiB LDS (+8 KiB candidate staging when !EMIT_DENSE)
-//          - Q_BITS=12: 14.25 KiB LDS (+8 KiB candidate staging when !EMIT_DENSE)
+//          - Q_BITS=8:  10.25 KiB LDS (+4 KiB candidate staging when !EMIT_DENSE = 14,592 B -> 8 CTAs/WGP)
+//          - Q_BITS=12: 14.25 KiB LDS (+4 KiB candidate staging when !EMIT_DENSE = 18,688 B -> 6 CTAs/WGP)
 //        Each Wave32 independently streams a disjoint key slab using ZERO-COPY
 //        8-byte aligned uint2 loads matching the engine's exact 72 B/tok layout.
 //        RDNA3 fast path uses native __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32
@@ -358,39 +358,40 @@ __device__ __forceinline__ uint32_t k2_read_u32_from_lane(uint32_t val, int src_
 
 // Bit-exact shared 16x16 INT4-WMMA tile scorer used by scan, warm-tau, and WMMA overflow rescue.
 // Guarantees 100% bit-identical scores across all WMMA paths so tau_margin = 0.0f is exact 0-FN.
-// Keeps only sc_u2 (2 VGPRs) instead of sp01[8]/sp23[8] (16 VGPRs) to cut VGPR pressure sharply.
-template <int Q_BITS>
-__device__ __forceinline__ void k2_wmma_score_tile(
-    const uint8_t*  s_q,
-    const uint8_t*  idx_k_i4,
-    uint32_t        k_abs,
-    bool            k_valid,
-    uint32_t        key_base,
-    int             row,
-    int             hi16,
-    float           (&sum)[8])
-{
-    const uint8_t* k_row = idx_k_i4 + static_cast<size_t>(k_valid ? k_abs : key_base) * kIdxKRowBytesI4;
-
-    const uint2 sc_u2 = k_valid ? k2_ld_u2(k_row + kIdxKNibbleBytes) : make_uint2(0u, 0u);
+// Reads scales directly from kt.sc_u2 (2 VGPRs) instead of live sp01[8]/sp23[8] (16 VGPRs).
+struct K2KeyTile {
+    uint2 sc_u2;
     uint2 k_u2[kIdxKTiles];
-    #pragma unroll
-    for (int k = 0; k < kIdxKTiles; k += 2) {
-        const K2U4A8 kv = k_valid ? k2_ld_u4_a8(k_row + static_cast<size_t>(k) * 8ULL) : K2U4A8{0u, 0u, 0u, 0u};
-        k_u2[k]     = make_uint2(kv.x, kv.y);
-        k_u2[k + 1] = make_uint2(kv.z, kv.w);
-    }
+};
 
-    // Gather packed FP16 scale pairs once across all 4 heads (16 ds_bpermute vs 32).
-    uint32_t sp01[8];
-    uint32_t sp23[8];
-    #pragma unroll
-    for (int v = 0; v < 8; ++v) {
-        const int src_lane = (v << 1) | hi16;
-        sp01[v] = k2_read_u32_from_lane(sc_u2.x, src_lane);
-        sp23[v] = k2_read_u32_from_lane(sc_u2.y, src_lane);
+__device__ __forceinline__ K2KeyTile k2_load_key_tile(
+    const uint8_t* idx_k_i4,
+    uint32_t       k_abs,
+    bool           k_valid,
+    uint32_t       key_base)
+{
+    K2KeyTile kt{};
+    if (k_valid) {
+        const uint8_t* k_row = idx_k_i4 + static_cast<size_t>(k_abs) * kIdxKRowBytesI4;
+        kt.sc_u2 = k2_ld_u2(k_row + kIdxKNibbleBytes);
+        #pragma unroll
+        for (int k = 0; k < kIdxKTiles; k += 2) {
+            const K2U4A8 kv = k2_ld_u4_a8(k_row + static_cast<size_t>(k) * 8ULL);
+            kt.k_u2[k]     = make_uint2(kv.x, kv.y);
+            kt.k_u2[k + 1] = make_uint2(kv.z, kv.w);
+        }
     }
+    return kt;
+}
 
+template <int Q_BITS>
+__device__ __forceinline__ void k2_wmma_score_tile_loaded(
+    const uint8_t*   s_q,
+    const K2KeyTile& kt,
+    int              row,
+    int              hi16,
+    float            (&sum)[8])
+{
     #pragma unroll
     for (int v = 0; v < 8; ++v) sum[v] = 0.0f;
 
@@ -443,9 +444,6 @@ __device__ __forceinline__ void k2_wmma_score_tile(
                 const k2_i2 fqm1 = {static_cast<int32_t>(qv1.z), static_cast<int32_t>(qv1.w)};
                 c = k2_wmma_iu4<false>(fk0, fqm0, c);
                 c = k2_wmma_iu4<false>(fk1, fqm1, c);
-                #if NEFON_OPUS_K2_RDNA3_WMMA
-                __builtin_amdgcn_sched_barrier(0);
-                #endif
                 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
                     c[v] = static_cast<int32_t>(static_cast<uint32_t>(c[v]) << 4);
@@ -462,11 +460,12 @@ __device__ __forceinline__ void k2_wmma_score_tile(
             const K2QMeta qm = s_meta[(h * kIdxNumGroups + g) * kQBlockRows + row];
             const float qhs = qm.half_sc;
             const int32_t qb_val = qm.bias;
+            const uint32_t sc_word = (g < 2) ? kt.sc_u2.x : kt.sc_u2.y;
 
             #pragma unroll
             for (int v = 0; v < 8; ++v) {
                 const int32_t cv = static_cast<int32_t>(static_cast<uint32_t>(c[v]) << 1) + qb_val;
-                const uint32_t sp = (g < 2) ? sp01[v] : sp23[v];
+                const uint32_t sp = k2_read_u32_from_lane(sc_word, (v << 1) | hi16);
                 const uint16_t s_bits = static_cast<uint16_t>((g & 1) ? (sp >> 16) : (sp & 0xFFFFu));
                 const float g_sc = k2_f16_bits_to_f32(s_bits);
                 const float c_scaled = static_cast<float>(cv) * qhs;
@@ -477,10 +476,10 @@ __device__ __forceinline__ void k2_wmma_score_tile(
             #endif
         };
 
-        do_group(0, k_u2[0], k_u2[1]);
-        do_group(1, k_u2[2], k_u2[3]);
-        do_group(2, k_u2[4], k_u2[5]);
-        do_group(3, k_u2[6], k_u2[7]);
+        do_group(0, kt.k_u2[0], kt.k_u2[1]);
+        do_group(1, kt.k_u2[2], kt.k_u2[3]);
+        do_group(2, kt.k_u2[4], kt.k_u2[5]);
+        do_group(3, kt.k_u2[6], kt.k_u2[7]);
 
         const float wh = s_w[h * kQBlockRows + row];
         #pragma unroll
@@ -488,6 +487,21 @@ __device__ __forceinline__ void k2_wmma_score_tile(
             sum[v] = fmaf(wh, fmaxf(0.0f, acc_h[v]), sum[v]);
         }
     }
+}
+
+template <int Q_BITS>
+__device__ __forceinline__ void k2_wmma_score_tile(
+    const uint8_t*  s_q,
+    const uint8_t*  idx_k_i4,
+    uint32_t        k_abs,
+    bool            k_valid,
+    uint32_t        key_base,
+    int             row,
+    int             hi16,
+    float           (&sum)[8])
+{
+    const K2KeyTile kt = k2_load_key_tile(idx_k_i4, k_abs, k_valid, key_base);
+    k2_wmma_score_tile_loaded<Q_BITS>(s_q, kt, row, hi16, sum);
 }
 
 // Shared descending 256-thread prefix scan over 2048-bin histogram in LDS.
@@ -956,15 +970,6 @@ void opus_k2_warm_tau_recent_wmma_kernel(
             k_u2[k] = k_valid ? k2_ld_u2(k_row + static_cast<size_t>(k) * 8ULL) : make_uint2(0u, 0u);
         }
 
-        uint32_t sp01[8];
-        uint32_t sp23[8];
-        #pragma unroll
-        for (int v = 0; v < 8; ++v) {
-            const int src_lane = (v << 1) | hi16;
-            sp01[v] = k2_read_u32_from_lane(sc_u2.x, src_lane);
-            sp23[v] = k2_read_u32_from_lane(sc_u2.y, src_lane);
-        }
-
         float sum[8];
         #pragma unroll
         for (int v = 0; v < 8; ++v) sum[v] = 0.0f;
@@ -1009,9 +1014,6 @@ void opus_k2_warm_tau_recent_wmma_kernel(
                     const k2_i2 fqm1 = {static_cast<int32_t>(qv1.z), static_cast<int32_t>(qv1.w)};
                     c = k2_wmma_iu4<false>(fk0, fqm0, c);
                     c = k2_wmma_iu4<false>(fk1, fqm1, c);
-                    #if NEFON_OPUS_K2_RDNA3_WMMA
-                    __builtin_amdgcn_sched_barrier(0);
-                    #endif
                     #pragma unroll
                     for (int v = 0; v < 8; ++v) c[v] = static_cast<int32_t>(static_cast<uint32_t>(c[v]) << 4);
                     const int lds_p1_0 = ((h * kIdxKTiles + k0) * kQBlockRows + row) * 8;
@@ -1026,17 +1028,15 @@ void opus_k2_warm_tau_recent_wmma_kernel(
                 const size_t midx = q_meta_base + static_cast<size_t>(h * kIdxNumGroups + g);
                 const float qhs = q_active ? q_half_sc_base[midx] : 0.0f;
                 const int32_t qb_val = q_active ? q_bias_base[midx] : 0;
+                const uint32_t sc_word = (g < 2) ? sc_u2.x : sc_u2.y;
                 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
                     const int32_t cv = static_cast<int32_t>(static_cast<uint32_t>(c[v]) << 1) + qb_val;
-                    const uint32_t sp = (g < 2) ? sp01[v] : sp23[v];
+                    const uint32_t sp = k2_read_u32_from_lane(sc_word, (v << 1) | hi16);
                     const uint16_t s_bits = static_cast<uint16_t>((g & 1) ? (sp >> 16) : (sp & 0xFFFFu));
                     const float g_sc = k2_f16_bits_to_f32(s_bits);
                     acc_h[v] = fmaf(static_cast<float>(cv) * qhs, g_sc, acc_h[v]);
                 }
-                #if NEFON_OPUS_K2_RDNA3_WMMA
-                __builtin_amdgcn_sched_barrier(0);
-                #endif
             };
 
             do_group(0, k_u2[0], k_u2[1]);
@@ -1579,9 +1579,10 @@ void opus_k2_hist_tau_from_samples_kernel(
 // Kernel 3: opus_k2_int4_wmma_scan_kernel<Q_BITS, CAUSAL, EMIT_DENSE>
 //   Grid:  (n_qblocks * wgs_per_qb, 1, 1)
 //   Block: (128, 1, 1) -> 4 Wave32s sharing 16 queries x 4 heads in LDS!
-//     - Q_BITS=8  -> 10,496 B LDS (+8 KiB candidate staging when !EMIT_DENSE)
-//     - Q_BITS=12 -> 14,592 B LDS (+8 KiB candidate staging when !EMIT_DENSE)
+//     - Q_BITS=8  -> 10,496 B LDS (+4 KiB candidate staging when !EMIT_DENSE = 14,592 B -> 8 CTAs/WGP)
+//     - Q_BITS=12 -> 14,592 B LDS (+4 KiB candidate staging when !EMIT_DENSE = 18,688 B -> 6 CTAs/WGP)
 //     - Each Wave32 processes a disjoint key slab with ZERO barriers in loop!
+//     - 1-tile key prefetch (t+1) overlaps global key loads with WMMA scoring.
 //     - Keys streamed zero-copy directly from 72 B/tok idx_k_cache_bytes via
 //       8-byte aligned uint2 loads (safe since 72 % 8 == 0, 72 % 16 == 8).
 //     - Candidate filter: strict `score > tau` plus the lowest-index ties
@@ -1595,7 +1596,7 @@ constexpr int k2_lds_bytes() {
 }
 
 template <int Q_BITS, bool CAUSAL, bool EMIT_DENSE>
-__global__ __launch_bounds__(128, EMIT_DENSE ? 8 : ((Q_BITS == 8) ? 6 : 5))
+__global__ __launch_bounds__(128, EMIT_DENSE ? 8 : ((Q_BITS == 8) ? 8 : 6))
 void opus_k2_int4_wmma_scan_kernel(
     const uint8_t*  __restrict__ qn_base,
     const float*    __restrict__ q_half_sc_base,
@@ -1620,8 +1621,9 @@ void opus_k2_int4_wmma_scan_kernel(
     size_t          score_stride)
 {
     __shared__ __align__(16) uint8_t s_q[k2_lds_bytes<Q_BITS>()];
-    // Per-lane candidate staging (8 KiB): one global atomic per query pair every several tiles, not per tile.
-    constexpr uint32_t kStage = 8u;  // >= 8 so one tile always fits after a flush
+    // Per-lane candidate staging (4 KiB): drops Q8 LDS to 14,592 B (8 CTAs/WGP) and Q12 to 18,688 B (6 CTAs/WGP).
+    // Wave-uniform mid-tile flush handles tiles producing >4 candidates per lane cleanly.
+    constexpr uint32_t kStage = 4u;
     __shared__ OpusK2Cand s_stage[EMIT_DENSE ? 1 : (kBlockThreads * static_cast<int>(kStage))];
 
     const uint32_t gid  = static_cast<uint32_t>(blockIdx.x);
@@ -1690,19 +1692,32 @@ void opus_k2_int4_wmma_scan_kernel(
         staged = 0u;
     };
 
-    // 2. Main key-slab loop (ZERO barriers inside loop!).
-    for (uint32_t t = t0; t < t1; ++t) {
-        const uint32_t tile_abs = key_base + (t << 4);
-        if constexpr (CAUSAL) {
-            if (__builtin_amdgcn_ballot_w32(tile_abs < vq) == 0u) break;
-        }
+    // 2. Main key-slab loop with 1-tile key prefetch (t+1) and ZERO barriers inside loop!
+    uint32_t tile_abs = key_base + (t0 << 4);
+    bool tile_any = true;
+    if constexpr (CAUSAL) {
+        tile_any = (__builtin_amdgcn_ballot_w32(tile_abs < vq) != 0u);
+    }
+    K2KeyTile cur_kt{};
+    if (tile_any) {
         const uint32_t k_abs = tile_abs + static_cast<uint32_t>(row);
-        const bool k_valid = (k_abs < key_end_abs);
+        cur_kt = k2_load_key_tile(idx_k_i4, k_abs, k_abs < key_end_abs, key_base);
+    }
+    for (uint32_t t = t0; t < t1 && tile_any; ++t) {
+        const uint32_t next_t = t + 1u;
+        const uint32_t next_abs = key_base + (next_t << 4);
+        bool next_any = (next_t < t1);
+        if constexpr (CAUSAL) {
+            if (next_any) next_any = (__builtin_amdgcn_ballot_w32(next_abs < vq) != 0u);
+        }
+        K2KeyTile next_kt{};
+        if (next_any) {
+            const uint32_t nk_abs = next_abs + static_cast<uint32_t>(row);
+            next_kt = k2_load_key_tile(idx_k_i4, nk_abs, nk_abs < key_end_abs, key_base);
+        }
 
         float sum[8];
-        k2_wmma_score_tile<Q_BITS>(
-            s_q, idx_k_i4,
-            k_abs, k_valid, key_base, row, hi16, sum);
+        k2_wmma_score_tile_loaded<Q_BITS>(s_q, cur_kt, row, hi16, sum);
 
         if constexpr (EMIT_DENSE) {
             if (q_active) {
@@ -1742,10 +1757,9 @@ void opus_k2_int4_wmma_scan_kernel(
                 }
             }
             uint32_t mask = mask_gt | mask_eq_keep;
-            if (k2_ballot_nonzero(mask)) {
-                const uint32_t n_emit = static_cast<uint32_t>(__popc(mask));
-                if (k2_ballot_nonzero((staged + n_emit > kStage) ? 1u : 0u)) flush_stage();
-                while (mask != 0u) {
+            while (k2_ballot_nonzero(mask)) {
+                if (k2_ballot_nonzero((staged == kStage) ? 1u : 0u)) flush_stage();
+                while (mask != 0u && staged < kStage) {
                     const int v = __ffs(static_cast<int>(mask)) - 1;
                     mask &= mask - 1u;
                     OpusK2Cand e;
@@ -1756,6 +1770,9 @@ void opus_k2_int4_wmma_scan_kernel(
                 }
             }
         }
+        cur_kt = next_kt;
+        tile_abs = next_abs;
+        tile_any = next_any;
     }
     if constexpr (!EMIT_DENSE) {
         if (k2_ballot_nonzero(staged)) flush_stage();

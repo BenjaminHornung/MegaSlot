@@ -607,6 +607,289 @@ bool dispatch_typed(const OpusK3Params& p, hipStream_t stream) noexcept {
 } // namespace
 
 // ============================================================================
+// Dual-read kernel: one pass over streams -> attention RMSNorm (FP32) + shortcut RMSNorm
+// (optional FP32) + suh + WHT-128 (FP16). Same grid/block/LDS scheme as the fast kernel.
+// ============================================================================
+template <int BLOCKS_PER_WAVE, int R_RES, bool WRITE_SC_NORM>
+__global__ __launch_bounds__(kBlockThreads, 4)
+void opus_k3_dual_read_kernel(
+    const float* __restrict__ streams,
+    const float* __restrict__ read_logit_attn,
+    const float* __restrict__ norm_w_attn,
+    float* __restrict__ attn_norm_out,
+    const float* __restrict__ read_logit_sc,
+    const float* __restrict__ norm_w_sc,
+    const uint16_t* __restrict__ suh_f16,
+    uint16_t* __restrict__ x_wht_out,
+    float* __restrict__ sc_norm_out,
+    int32_t M,
+    int32_t num_res,
+    float eps)
+{
+    constexpr int D = BLOCKS_PER_WAVE * kWavesPerBlock * kWhtBlockSize;
+    constexpr float kInvD = 1.0f / static_cast<float>(D);
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= M) {
+        return;
+    }
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float2 s_red[kWavesPerBlock];
+
+    const int32_t r_cnt = (R_RES > 0) ? R_RES : num_res;
+    const size_t tok_off = static_cast<size_t>(row) * static_cast<size_t>(D);
+    const float* row_base = streams + tok_off * static_cast<size_t>(r_cnt);
+
+    float4 mix_a[BLOCKS_PER_WAVE];
+    float4 mix_s[BLOCKS_PER_WAVE];
+    #pragma unroll
+    for (int b = 0; b < BLOCKS_PER_WAVE; ++b) {
+        mix_a[b] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        mix_s[b] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    auto accumulate = [&](int s) {
+        const float wa = k3_dev_sigmoid_safe(read_logit_attn[s]);
+        const float ws = k3_dev_sigmoid_safe(read_logit_sc[s]);
+        const size_t s_base = static_cast<size_t>(s) * static_cast<size_t>(D);
+        #pragma unroll
+        for (int b = 0; b < BLOCKS_PER_WAVE; ++b) {
+            const int col = ((b * kWavesPerBlock + wave) << 7) + (lane << 2);
+            const float4 sv = k3_load_stream_f4<K3Dtype::FP32>(row_base, s_base + static_cast<size_t>(col));
+            mix_a[b].x = fmaf(wa, sv.x, mix_a[b].x);
+            mix_a[b].y = fmaf(wa, sv.y, mix_a[b].y);
+            mix_a[b].z = fmaf(wa, sv.z, mix_a[b].z);
+            mix_a[b].w = fmaf(wa, sv.w, mix_a[b].w);
+            mix_s[b].x = fmaf(ws, sv.x, mix_s[b].x);
+            mix_s[b].y = fmaf(ws, sv.y, mix_s[b].y);
+            mix_s[b].z = fmaf(ws, sv.z, mix_s[b].z);
+            mix_s[b].w = fmaf(ws, sv.w, mix_s[b].w);
+        }
+    };
+    if constexpr (R_RES > 0) {
+        #pragma unroll
+        for (int s = 0; s < R_RES; ++s) accumulate(s);
+    } else {
+        for (int32_t s = 0; s < num_res; ++s) accumulate(s);
+    }
+
+    float sq_a = 0.0f;
+    float sq_s = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < BLOCKS_PER_WAVE; ++b) {
+        sq_a = fmaf(mix_a[b].x, mix_a[b].x, sq_a);
+        sq_a = fmaf(mix_a[b].y, mix_a[b].y, sq_a);
+        sq_a = fmaf(mix_a[b].z, mix_a[b].z, sq_a);
+        sq_a = fmaf(mix_a[b].w, mix_a[b].w, sq_a);
+        sq_s = fmaf(mix_s[b].x, mix_s[b].x, sq_s);
+        sq_s = fmaf(mix_s[b].y, mix_s[b].y, sq_s);
+        sq_s = fmaf(mix_s[b].z, mix_s[b].z, sq_s);
+        sq_s = fmaf(mix_s[b].w, mix_s[b].w, sq_s);
+    }
+    sq_a = k3_wave32_sum(sq_a);
+    sq_s = k3_wave32_sum(sq_s);
+    if (lane == 0) {
+        s_red[wave] = make_float2(sq_a, sq_s);
+    }
+    __syncthreads();
+    float tot_a = 0.0f;
+    float tot_s = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < kWavesPerBlock; ++w) {
+        const float2 r = s_red[w];
+        tot_a += r.x;
+        tot_s += r.y;
+    }
+    const float inv_a = rsqrtf(tot_a * kInvD + eps);
+    const float inv_s = rsqrtf(tot_s * kInvD + eps);
+    const float scale_pre = WRITE_SC_NORM ? inv_s : (inv_s * kWhtInvSqrt128);
+
+    #pragma unroll
+    for (int b = 0; b < BLOCKS_PER_WAVE; ++b) {
+        const int col = ((b * kWavesPerBlock + wave) << 7) + (lane << 2);
+        const float4 one = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        const float4 na = norm_w_attn ? *reinterpret_cast<const float4*>(norm_w_attn + col) : one;
+        *reinterpret_cast<float4*>(attn_norm_out + tok_off + col) = make_float4(
+            mix_a[b].x * inv_a * na.x, mix_a[b].y * inv_a * na.y,
+            mix_a[b].z * inv_a * na.z, mix_a[b].w * inv_a * na.w);
+
+        const float4 ns = norm_w_sc ? *reinterpret_cast<const float4*>(norm_w_sc + col) : one;
+        float v0 = mix_s[b].x * (scale_pre * ns.x);
+        float v1 = mix_s[b].y * (scale_pre * ns.y);
+        float v2 = mix_s[b].z * (scale_pre * ns.z);
+        float v3 = mix_s[b].w * (scale_pre * ns.w);
+        if constexpr (WRITE_SC_NORM) {
+            *reinterpret_cast<float4*>(sc_norm_out + tok_off + col) = make_float4(v0, v1, v2, v3);
+        }
+        if (suh_f16 != nullptr) {
+            const float4 su = k3_load_suh_f4(suh_f16, col);
+            v0 *= su.x;
+            v1 *= su.y;
+            v2 *= su.z;
+            v3 *= su.w;
+        }
+        k3_wht128_wave32<WRITE_SC_NORM>(v0, v1, v2, v3, lane, kWhtInvSqrt128);
+        k3_store_wht128_uint4(x_wht_out + tok_off, col, lane, k3_pack4_out_u2<K3Dtype::FP16>(v0, v1, v2, v3));
+    }
+}
+
+// ============================================================================
+// Write + read kernel: wide-residual write, then K3 on the updated values from registers.
+// ============================================================================
+template <int BLOCKS_PER_WAVE, int R_RES, bool WRITE_NORM>
+__global__ __launch_bounds__(kBlockThreads, 4)
+void opus_k3_write_read_kernel(
+    float* __restrict__ streams,
+    const float* __restrict__ update,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    const float* __restrict__ read_logit,
+    const float* __restrict__ norm_w,
+    const uint16_t* __restrict__ suh_f16,
+    uint16_t* __restrict__ x_wht_out,
+    float* __restrict__ x_norm_out,
+    int32_t M,
+    int32_t num_res,
+    float max_forget,
+    float eps)
+{
+    constexpr int D = BLOCKS_PER_WAVE * kWavesPerBlock * kWhtBlockSize;
+    constexpr float kInvD = 1.0f / static_cast<float>(D);
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= M) {
+        return;
+    }
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float s_red[kWavesPerBlock];
+
+    const int32_t r_cnt = (R_RES > 0) ? R_RES : num_res;
+    const size_t tok_off = static_cast<size_t>(row) * static_cast<size_t>(D);
+    float* row_base = streams + tok_off * static_cast<size_t>(r_cnt);
+
+    float4 upd[BLOCKS_PER_WAVE];
+    float4 mix[BLOCKS_PER_WAVE];
+    #pragma unroll
+    for (int b = 0; b < BLOCKS_PER_WAVE; ++b) {
+        const int col = ((b * kWavesPerBlock + wave) << 7) + (lane << 2);
+        upd[b] = *reinterpret_cast<const float4*>(update + tok_off + col);
+        mix[b] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    auto write_and_mix = [&](int s) {
+        const float w_s   = 2.0f * k3_dev_sigmoid_safe(write_logit[s]);
+        const float rl    = retention_logit[s];
+        const float neg   = (rl >= 0.0f) ? (__expf(-rl) / (1.0f + __expf(-rl))) : (1.0f / (1.0f + __expf(rl)));
+        const float ret_s = 1.0f - max_forget * neg;
+        const float r_s   = k3_dev_sigmoid_safe(read_logit[s]);
+        float* s_base = row_base + static_cast<size_t>(s) * static_cast<size_t>(D);
+        #pragma unroll
+        for (int b = 0; b < BLOCKS_PER_WAVE; ++b) {
+            const int col = ((b * kWavesPerBlock + wave) << 7) + (lane << 2);
+            float4* sp = reinterpret_cast<float4*>(s_base + col);
+            float4 sv = *sp;
+            sv.x = fmaf(sv.x, ret_s, upd[b].x * w_s);
+            sv.y = fmaf(sv.y, ret_s, upd[b].y * w_s);
+            sv.z = fmaf(sv.z, ret_s, upd[b].z * w_s);
+            sv.w = fmaf(sv.w, ret_s, upd[b].w * w_s);
+            *sp = sv;
+            mix[b].x = fmaf(r_s, sv.x, mix[b].x);
+            mix[b].y = fmaf(r_s, sv.y, mix[b].y);
+            mix[b].z = fmaf(r_s, sv.z, mix[b].z);
+            mix[b].w = fmaf(r_s, sv.w, mix[b].w);
+        }
+    };
+    if constexpr (R_RES > 0) {
+        #pragma unroll
+        for (int s = 0; s < R_RES; ++s) write_and_mix(s);
+    } else {
+        for (int32_t s = 0; s < num_res; ++s) write_and_mix(s);
+    }
+
+    float sq = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < BLOCKS_PER_WAVE; ++b) {
+        sq = fmaf(mix[b].x, mix[b].x, sq);
+        sq = fmaf(mix[b].y, mix[b].y, sq);
+        sq = fmaf(mix[b].z, mix[b].z, sq);
+        sq = fmaf(mix[b].w, mix[b].w, sq);
+    }
+    sq = k3_wave32_sum(sq);
+    if (lane == 0) {
+        s_red[wave] = sq;
+    }
+    __syncthreads();
+    float tot = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < kWavesPerBlock; ++w) {
+        tot += s_red[w];
+    }
+    const float inv_rms = rsqrtf(tot * kInvD + eps);
+    const float scale_pre = WRITE_NORM ? inv_rms : (inv_rms * kWhtInvSqrt128);
+
+    #pragma unroll
+    for (int b = 0; b < BLOCKS_PER_WAVE; ++b) {
+        const int col = ((b * kWavesPerBlock + wave) << 7) + (lane << 2);
+        const float4 nw = norm_w ? *reinterpret_cast<const float4*>(norm_w + col)
+                                 : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        float v0 = mix[b].x * (scale_pre * nw.x);
+        float v1 = mix[b].y * (scale_pre * nw.y);
+        float v2 = mix[b].z * (scale_pre * nw.z);
+        float v3 = mix[b].w * (scale_pre * nw.w);
+        if constexpr (WRITE_NORM) {
+            *reinterpret_cast<float4*>(x_norm_out + tok_off + col) = make_float4(v0, v1, v2, v3);
+        }
+        if (suh_f16 != nullptr) {
+            const float4 su = k3_load_suh_f4(suh_f16, col);
+            v0 *= su.x;
+            v1 *= su.y;
+            v2 *= su.z;
+            v3 *= su.w;
+        }
+        k3_wht128_wave32<WRITE_NORM>(v0, v1, v2, v3, lane, kWhtInvSqrt128);
+        k3_store_wht128_uint4(x_wht_out + tok_off, col, lane, k3_pack4_out_u2<K3Dtype::FP16>(v0, v1, v2, v3));
+    }
+}
+
+namespace {
+
+inline bool k3_ptr_aligned(const void* p, uintptr_t mask) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & mask) == 0u; // nullptr counts as aligned
+}
+
+template <int BLOCKS_PER_WAVE, int R_RES>
+void dispatch_dual_read(const OpusK3DualReadParams& p, hipStream_t stream) noexcept {
+    const dim3 grid(static_cast<unsigned int>(p.M), 1u, 1u);
+    const dim3 block(static_cast<unsigned int>(kBlockThreads), 1u, 1u);
+    if (p.sc_norm_out != nullptr) {
+        opus_k3_dual_read_kernel<BLOCKS_PER_WAVE, R_RES, true><<<grid, block, 0, stream>>>(
+            p.streams, p.read_logit_attn, p.norm_w_attn, p.attn_norm_out,
+            p.read_logit_sc, p.norm_w_sc, p.suh_f16, p.x_wht_out, p.sc_norm_out, p.M, p.num_res, p.eps);
+    } else {
+        opus_k3_dual_read_kernel<BLOCKS_PER_WAVE, R_RES, false><<<grid, block, 0, stream>>>(
+            p.streams, p.read_logit_attn, p.norm_w_attn, p.attn_norm_out,
+            p.read_logit_sc, p.norm_w_sc, p.suh_f16, p.x_wht_out, p.sc_norm_out, p.M, p.num_res, p.eps);
+    }
+}
+
+template <int BLOCKS_PER_WAVE, int R_RES>
+void dispatch_write_read(const OpusK3WriteReadParams& p, hipStream_t stream) noexcept {
+    const dim3 grid(static_cast<unsigned int>(p.M), 1u, 1u);
+    const dim3 block(static_cast<unsigned int>(kBlockThreads), 1u, 1u);
+    if (p.x_norm_out != nullptr) {
+        opus_k3_write_read_kernel<BLOCKS_PER_WAVE, R_RES, true><<<grid, block, 0, stream>>>(
+            p.streams, p.update, p.write_logit, p.retention_logit, p.read_logit, p.norm_w,
+            p.suh_f16, p.x_wht_out, p.x_norm_out, p.M, p.num_res, p.max_forget, p.eps);
+    } else {
+        opus_k3_write_read_kernel<BLOCKS_PER_WAVE, R_RES, false><<<grid, block, 0, stream>>>(
+            p.streams, p.update, p.write_logit, p.retention_logit, p.read_logit, p.norm_w,
+            p.suh_f16, p.x_wht_out, p.x_norm_out, p.M, p.num_res, p.max_forget, p.eps);
+    }
+}
+
+} // namespace
+
+// ============================================================================
 // Public Launcher API
 // ============================================================================
 bool launch_opus_k3_fused_res_rmsnorm_wht128(
@@ -639,6 +922,43 @@ bool launch_opus_k3_fused_res_rmsnorm_wht128(
     return dispatch_typed<K3Dtype::BF16, K3Dtype::BF16>(params, stream);
 }
 
+bool launch_opus_k3_dual_read(const OpusK3DualReadParams& p, StreamHandle stream)
+{
+    if (!validate_opus_k3_dual_read_params(p) || (p.dim != 3072 && p.dim != 4096) ||
+        !k3_ptr_aligned(p.streams, 15u) || !k3_ptr_aligned(p.attn_norm_out, 15u) ||
+        !k3_ptr_aligned(p.x_wht_out, 15u) || !k3_ptr_aligned(p.sc_norm_out, 15u) ||
+        !k3_ptr_aligned(p.norm_w_attn, 15u) || !k3_ptr_aligned(p.norm_w_sc, 15u) ||
+        !k3_ptr_aligned(p.suh_f16, 7u)) {
+        return false;
+    }
+    if (p.dim == 3072) {
+        if (p.num_res == 3) dispatch_dual_read<3, 3>(p, stream);
+        else                dispatch_dual_read<3, 0>(p, stream);
+    } else {
+        if (p.num_res == 3) dispatch_dual_read<4, 3>(p, stream);
+        else                dispatch_dual_read<4, 0>(p, stream);
+    }
+    return true;
+}
+
+bool launch_opus_k3_write_read(const OpusK3WriteReadParams& p, StreamHandle stream)
+{
+    if (!validate_opus_k3_write_read_params(p) || (p.dim != 3072 && p.dim != 4096) ||
+        !k3_ptr_aligned(p.streams, 15u) || !k3_ptr_aligned(p.update, 15u) ||
+        !k3_ptr_aligned(p.x_wht_out, 15u) || !k3_ptr_aligned(p.x_norm_out, 15u) ||
+        !k3_ptr_aligned(p.norm_w, 15u) || !k3_ptr_aligned(p.suh_f16, 7u)) {
+        return false;
+    }
+    if (p.dim == 3072) {
+        if (p.num_res == 3) dispatch_write_read<3, 3>(p, stream);
+        else                dispatch_write_read<3, 0>(p, stream);
+    } else {
+        if (p.num_res == 3) dispatch_write_read<4, 3>(p, stream);
+        else                dispatch_write_read<4, 0>(p, stream);
+    }
+    return true;
+}
+
 } // namespace opus_k3
 } // namespace nemochonk
 } // namespace hf
@@ -658,6 +978,16 @@ bool launch_opus_k3_fused_res_rmsnorm_wht128(
         return false;
     }
     return opus_k3_fused_res_rmsnorm_wht128_cpu(params);
+}
+
+bool launch_opus_k3_dual_read(const OpusK3DualReadParams& params, StreamHandle /*stream*/)
+{
+    return opus_k3_dual_read_cpu(params);
+}
+
+bool launch_opus_k3_write_read(const OpusK3WriteReadParams& params, StreamHandle /*stream*/)
+{
+    return opus_k3_write_read_cpu(params);
 }
 
 } // namespace opus_k3

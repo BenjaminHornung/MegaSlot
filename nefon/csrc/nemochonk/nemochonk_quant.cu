@@ -26,6 +26,18 @@
     } while (0)
 
 namespace hf {
+void launch_exl3_linear_prefill_budget(
+    const half* x,
+    void* scratch,
+    size_t explicit_scratch_bytes,
+    const Exl3Linear& w,
+    float* y_f32,
+    half* y_f16,
+    int M,
+    cudaStream_t stream,
+    bool input_prerotated,
+    int y_row_stride);
+
 bool launch_exl3_linear_clamped_relu2_wht128_f16(
     const half* x_rot,
     void* scratch,
@@ -2185,6 +2197,16 @@ void nemochonk_clamped_relu2_wht128_in_f16_inplace_kernel(
     *reinterpret_cast<uint2*>(a1_io + off) = out_v;
 }
 
+// Upper bound for launch_exl3_matrix_linear prefill scratch while an async copy targets the top of the
+// shared scratch buffer. Applies to scratch pointers inside [begin, end) on this thread.
+static thread_local uintptr_t t_exl3_scratch_begin = 0;
+static thread_local uintptr_t t_exl3_scratch_end = 0;
+
+void set_exl3_linear_scratch_limit(const void* begin, const void* end) noexcept {
+    t_exl3_scratch_begin = reinterpret_cast<uintptr_t>(begin);
+    t_exl3_scratch_end = reinterpret_cast<uintptr_t>(end);
+}
+
 void launch_exl3_matrix_linear(
     const hf::Exl3Linear& w,
     const float* x_f32,
@@ -2225,13 +2247,26 @@ void launch_exl3_matrix_linear(
         // 1-kernel zero-atomic fused LDS-WHT-in + EXL3 GEMV + WHT-out when eligible (fallback to split-K!)
         hf::launch_exl3_linear_f32(x_f32, scratch_rest, w, y_target, nullptr, M, stream, nt_override, d_early_stop);
     } else {
+        const uintptr_t sc_base = reinterpret_cast<uintptr_t>(base);
+        const bool limited = sc_base >= t_exl3_scratch_begin && sc_base < t_exl3_scratch_end;
+        if (limited && off > t_exl3_scratch_end - sc_base) {
+            throw std::runtime_error("launch_exl3_matrix_linear: scratch would overlap the staged KV prefetch");
+        }
         // Fused F32 -> suh*x -> WHT128 -> FP16 (eliminates separate f32_to_f16 + wht128_in!)
         half* x_rot = reinterpret_cast<half*>(base);
         const int in_warps = M * (w.in_features >> 7);
         nemochonk_wht128_in_f32_to_f16_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
             x_f32, w.suh, x_rot, M, w.in_features);
         HF_CUDA_CHECK(cudaPeekAtLastError());
-        hf::launch_exl3_linear_prerotated(x_rot, scratch_rest, w, y_target, nullptr, M, stream, nt_override);
+        if (limited) {
+            // 0 means "no limit" to the callee.
+            const size_t rest_bytes = std::max<size_t>(t_exl3_scratch_end - sc_base - off, 1ULL);
+            hf::launch_exl3_linear_prefill_budget(
+                x_rot, scratch_rest, rest_bytes, w, y_target, nullptr, M, stream,
+                /*input_prerotated=*/true, /*y_row_stride=*/0);
+        } else {
+            hf::launch_exl3_linear_prerotated(x_rot, scratch_rest, w, y_target, nullptr, M, stream, nt_override);
+        }
     }
 
     if (add_to_y) {
@@ -2332,7 +2367,9 @@ void launch_exl3_ffn_clamped_relu2(
             if (hf::launch_exl3_linear_clamped_relu2_wht128_f16(
                     x_rot, w1_scratch, w1_scratch_bytes, w1, w2.suh, clamp_scale, a1_rot, M, stream)) {
                 void* w2_scratch = static_cast<void*>(base + a1_off);
-                hf::launch_exl3_linear_prerotated(a1_rot, w2_scratch, w2, y_f32, nullptr, M, stream, nt_override);
+                hf::launch_exl3_linear_prefill_budget(
+                    a1_rot, w2_scratch, std::max<size_t>(scratch_budget_bytes - a1_off, 1ULL), w2, y_f32, nullptr,
+                    M, stream, /*input_prerotated=*/true, /*y_row_stride=*/0);
                 return;
             }
         }
@@ -2394,7 +2431,12 @@ void launch_exl3_ffn_clamped_relu2(
     nemochonk_clamped_relu2_wht128_in_f32_to_f16_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
         d_inter_f32, w2.suh, a1_rot, M, w1.out_features, clamp_scale);
     HF_CUDA_CHECK(cudaPeekAtLastError());
-    hf::launch_exl3_linear_prerotated(a1_rot, rest, w2, y_f32, nullptr, M, stream, nt_override);
+    if (a1_off > scratch_budget_bytes) {
+        throw std::runtime_error("launch_exl3_ffn_clamped_relu2: a1_rot exceeds scratch_budget_bytes");
+    }
+    hf::launch_exl3_linear_prefill_budget(
+        a1_rot, rest, std::max<size_t>(scratch_budget_bytes - a1_off, 1ULL), w2, y_f32, nullptr,
+        M, stream, /*input_prerotated=*/true, /*y_row_stride=*/0);
 }
 
 void launch_exl3_matrix_argmax(
@@ -3120,6 +3162,17 @@ static bool nefon_bf16_direct_small_n_enabled() noexcept {
     return enabled;
 }
 
+// NEFON_BF16_WMMA_SPLIT_X: 1/0 forces the X-splitting kernel on/off for every BF16 WMMA prefill GEMM;
+// unset keeps each call site's own choice.
+static bool nefon_bf16_wmma_split_x(bool site_default) noexcept {
+    static const int mode = []() {
+        const char* s = hf::env::get("NEFON_BF16_WMMA_SPLIT_X");
+        if (!s || !s[0]) return -1;
+        return (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F') ? 0 : 1;
+    }();
+    return (mode < 0) ? site_default : (mode != 0);
+}
+
 void launch_bf16_linear_direct_small_n(
     const uint16_t* W_bf16,
     const float* x_f32,
@@ -3237,7 +3290,7 @@ void launch_bf16_linear(
          (((M >= 256 && N >= 24) || (M >= 128 && N >= 64)) && N <= 128 &&
           nefon_bf16_direct_small_n_enabled())) &&
         try_launch_bf16_linear_wmma(W_bf16, N, y_f32, nullptr, 0, nullptr, x_f32, M, K, add_to_y,
-                                    /*split_x=*/N <= 128, stream)) {
+                                    nefon_bf16_wmma_split_x(N <= 128), stream)) {
         return;
     }
     if (M > 8 && N <= 128 && (K & 7) == 0 && nefon_bf16_direct_small_n_enabled() &&
@@ -3356,7 +3409,7 @@ void launch_bf16_linear_pair(
     if (((M >= 256 && (N0 + N1) >= 24) || (M >= 128 && (N0 + N1) >= 64)) &&
         (N0 + N1) <= 128 && nefon_bf16_direct_small_n_enabled() &&
         try_launch_bf16_linear_wmma(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K,
-                                    /*add_to_y=*/false, /*split_x=*/true, stream)) {
+                                    /*add_to_y=*/false, nefon_bf16_wmma_split_x(true), stream)) {
         return;
     }
     if (M > 8 && (N0 + N1) <= 128 && (K & 7) == 0 && nefon_bf16_direct_small_n_enabled() &&

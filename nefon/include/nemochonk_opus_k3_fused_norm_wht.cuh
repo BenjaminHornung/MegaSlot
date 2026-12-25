@@ -106,6 +106,43 @@ struct OpusK3Params {
     bool            raw_read_weights = false;   // false: sigmoid(read_logit[s]); true: raw alpha_s
 };
 
+// Dual-read mode (FP32 streams, FP16 WHT output): one pass over streams emits the attention
+// RMSNorm (FP32) and the shortcut RMSNorm in FP32 and/or suh-folded WHT-128 FP16 form.
+struct OpusK3DualReadParams {
+    const float*    streams         = nullptr; // [M, num_res, dim]
+    const float*    read_logit_attn = nullptr; // [num_res]
+    const float*    norm_w_attn     = nullptr; // Optional [dim]
+    float*          attn_norm_out   = nullptr; // [M, dim] FP32
+    const float*    read_logit_sc   = nullptr; // [num_res]
+    const float*    norm_w_sc       = nullptr; // Optional [dim]
+    const uint16_t* suh_f16         = nullptr; // Optional [dim] FP16 bits
+    uint16_t*       x_wht_out       = nullptr; // [M, dim] FP16 bits
+    float*          sc_norm_out     = nullptr; // Optional [M, dim] FP32
+    int32_t         M               = 0;
+    int32_t         dim             = 0;
+    int32_t         num_res         = 0;
+    float           eps             = kDefaultEps;
+};
+
+// Write + read mode: streams[s] = streams[s] * ret_s + update * w_s, then K3 on the updated streams,
+// touching every stream element once.
+struct OpusK3WriteReadParams {
+    float*          streams         = nullptr; // [M, num_res, dim], updated in place
+    const float*    update          = nullptr; // [M, dim]
+    const float*    write_logit     = nullptr; // [num_res]
+    const float*    retention_logit = nullptr; // [num_res]
+    float           max_forget      = 0.0f;
+    const float*    read_logit      = nullptr; // [num_res]
+    const float*    norm_w          = nullptr; // Optional [dim]
+    const uint16_t* suh_f16         = nullptr; // Optional [dim] FP16 bits
+    uint16_t*       x_wht_out       = nullptr; // [M, dim] FP16 bits
+    float*          x_norm_out      = nullptr; // Optional [M, dim] FP32
+    int32_t         M               = 0;
+    int32_t         dim             = 0;
+    int32_t         num_res         = 0;
+    float           eps             = kDefaultEps;
+};
+
 // ----------------------------------------------------------------------------
 // Env Gate & Validation Helpers
 // ----------------------------------------------------------------------------
@@ -152,6 +189,18 @@ inline bool validate_opus_k3_params(const OpusK3Params& p) noexcept {
         return false;
     }
     return true;
+}
+
+inline bool validate_opus_k3_dual_read_params(const OpusK3DualReadParams& p) noexcept {
+    return p.streams && p.read_logit_attn && p.attn_norm_out && p.read_logit_sc && p.x_wht_out &&
+           p.M > 0 && p.dim >= kWhtBlockSize && (p.dim % kWhtBlockSize) == 0 && p.num_res > 0 &&
+           std::isfinite(p.eps) && p.eps >= 0.0f;
+}
+
+inline bool validate_opus_k3_write_read_params(const OpusK3WriteReadParams& p) noexcept {
+    return p.streams && p.update && p.write_logit && p.retention_logit && p.read_logit && p.x_wht_out &&
+           p.M > 0 && p.dim >= kWhtBlockSize && (p.dim % kWhtBlockSize) == 0 && p.num_res > 0 &&
+           std::isfinite(p.eps) && p.eps >= 0.0f && std::isfinite(p.max_forget);
 }
 
 inline float k3_sigmoid_safe(float x) noexcept {
@@ -480,6 +529,74 @@ inline bool opus_k3_fused_res_rmsnorm_wht128_cpu_f64_ref(
     return true;
 }
 
+// CPU mirrors of the dual-read and write+read modes.
+inline bool opus_k3_dual_read_cpu(const OpusK3DualReadParams& p) noexcept {
+    if (!validate_opus_k3_dual_read_params(p)) {
+        return false;
+    }
+    const size_t D = static_cast<size_t>(p.dim);
+    const size_t R = static_cast<size_t>(p.num_res);
+    for (size_t m = 0; m < static_cast<size_t>(p.M); ++m) {
+        const float* row = p.streams + m * R * D;
+        float* out = p.attn_norm_out + m * D;
+        float sq = 0.0f;
+        for (size_t d = 0; d < D; ++d) {
+            float acc = 0.0f;
+            for (size_t s = 0; s < R; ++s) {
+                acc = std::fmaf(k3_sigmoid_safe(p.read_logit_attn[s]), row[s * D + d], acc);
+            }
+            out[d] = acc;
+            sq = std::fmaf(acc, acc, sq);
+        }
+        const float inv_rms = 1.0f / std::sqrt(sq / static_cast<float>(p.dim) + p.eps);
+        for (size_t d = 0; d < D; ++d) {
+            out[d] = out[d] * inv_rms * (p.norm_w_attn ? p.norm_w_attn[d] : 1.0f);
+        }
+    }
+    OpusK3Params k{};
+    k.streams = p.streams;
+    k.read_logit = p.read_logit_sc;
+    k.norm_w = p.norm_w_sc;
+    k.suh_f16 = p.suh_f16;
+    k.x_wht_out = p.x_wht_out;
+    k.x_norm_out = p.sc_norm_out;
+    k.M = p.M;
+    k.dim = p.dim;
+    k.num_res = p.num_res;
+    k.eps = p.eps;
+    return opus_k3_fused_res_rmsnorm_wht128_cpu(k);
+}
+
+inline bool opus_k3_write_read_cpu(const OpusK3WriteReadParams& p) noexcept {
+    if (!validate_opus_k3_write_read_params(p)) {
+        return false;
+    }
+    const size_t D = static_cast<size_t>(p.dim);
+    const size_t R = static_cast<size_t>(p.num_res);
+    for (size_t m = 0; m < static_cast<size_t>(p.M); ++m) {
+        for (size_t s = 0; s < R; ++s) {
+            const float w_s = 2.0f * k3_sigmoid_safe(p.write_logit[s]);
+            const float ret_s = 1.0f - p.max_forget * k3_sigmoid_safe(-p.retention_logit[s]);
+            float* sp = p.streams + (m * R + s) * D;
+            for (size_t d = 0; d < D; ++d) {
+                sp[d] = std::fmaf(sp[d], ret_s, p.update[m * D + d] * w_s);
+            }
+        }
+    }
+    OpusK3Params k{};
+    k.streams = p.streams;
+    k.read_logit = p.read_logit;
+    k.norm_w = p.norm_w;
+    k.suh_f16 = p.suh_f16;
+    k.x_wht_out = p.x_wht_out;
+    k.x_norm_out = p.x_norm_out;
+    k.M = p.M;
+    k.dim = p.dim;
+    k.num_res = p.num_res;
+    k.eps = p.eps;
+    return opus_k3_fused_res_rmsnorm_wht128_cpu(k);
+}
+
 // ----------------------------------------------------------------------------
 // Production Launcher Declaration (defined in nemochonk_opus_k3_fused_norm_wht.cu)
 // ----------------------------------------------------------------------------
@@ -490,6 +607,12 @@ bool launch_opus_k3_fused_res_rmsnorm_wht128(
     const OpusK3Params& params,
     StreamHandle stream = nullptr,
     bool force_enable = false);
+
+// Both return false only when nothing was launched (invalid params, dim not 3072/4096, or
+// misaligned pointers), so the caller can run its separate kernels instead. The caller checks
+// launch errors with hipPeekAtLastError.
+bool launch_opus_k3_dual_read(const OpusK3DualReadParams& params, StreamHandle stream = nullptr);
+bool launch_opus_k3_write_read(const OpusK3WriteReadParams& params, StreamHandle stream = nullptr);
 
 }  // namespace opus_k3
 }  // namespace nemochonk

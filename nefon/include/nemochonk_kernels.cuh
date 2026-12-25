@@ -261,6 +261,71 @@ void launch_wide_res_write_decensor_and_dual_read_rmsnorm(
     int M, int H, int num_res, float eps,
     cudaStream_t stream);
 
+// Opt-in BF16 wide residual helpers (additive; default FP32 signatures above remain unchanged).
+// Streams [M, num_res, H] are stored as IEEE-754 BF16 (uint16_t bits) while updates,
+// decensor projections, and RMSNorms accumulate in FP32.
+void launch_wide_res_init_bf16(
+    const float* emb,
+    uint16_t* streams_bf16,
+    int M, int H, int num_res,
+    cudaStream_t stream);
+
+void launch_wide_res_read_rmsnorm_bf16(
+    const uint16_t* streams_bf16,
+    const float* read_logit,
+    const float* norm_w,
+    float* out,
+    int M, int H, int num_res, float eps,
+    cudaStream_t stream);
+
+void launch_wide_res_write_bf16(
+    uint16_t* streams_bf16,
+    const float* update,
+    const float* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    int M, int H, int num_res,
+    cudaStream_t stream);
+
+void launch_wide_res_write_and_dual_read_rmsnorm_bf16(
+    uint16_t* streams_bf16,
+    const float* update,
+    const float* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    const float* read_logit1,
+    const float* norm_w1,
+    float* out1,
+    const float* read_logit2,
+    const float* norm_w2,
+    float* out2,
+    int M, int H, int num_res, float eps,
+    cudaStream_t stream);
+
+void launch_wide_res_write_decensor_and_dual_read_rmsnorm_bf16(
+    uint16_t* streams_bf16,
+    const float* update,
+    const float* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    const float* decensor_dirs_k_dim,
+    const float* decensor_taus_k,
+    const float* decensor_layer_weight,
+    const float* decensor_mode_strength,
+    int decensor_rank,
+    float decensor_threshold_scale,
+    const float* read_logit1,
+    const float* norm_w1,
+    float* out1,
+    const float* read_logit2,
+    const float* norm_w2,
+    float* out2,
+    int M, int H, int num_res, float eps,
+    cudaStream_t stream);
+
 // ============================================================================
 // 2. Clamped Squared-ReLU, RMSNorm, LayerNorm, Vector Add
 // ============================================================================

@@ -1942,6 +1942,32 @@ void launch_exl3_linear_prerotated(
         x_rot, scratch, 0ULL, w, y_f32, y_f16, M, stream, nt_override, y_row_stride, d_early_stop);
 }
 
+// FP16-output entrypoint for prerotated input that honours an explicit scratch budget (the FP32/FP16
+// launcher above assumes 64 MiB). Intended for shexp_w1/dense_w1 followed by a fused LoRA stage.
+// Values outside the FP16 range round to +-inf. Returns false (nothing launched) on invalid arguments.
+bool launch_exl3_linear_prerotated_f16_budget(
+    const half* x_rot,
+    void* scratch,
+    size_t scratch_bytes,
+    const Exl3Linear& w,
+    half* y_f16,
+    int M,
+    cudaStream_t stream,
+    int nt_override,
+    int y_row_stride
+) {
+    if (M <= 8 || x_rot == nullptr || scratch == nullptr || scratch_bytes == 0 || y_f16 == nullptr ||
+        w.trellis == nullptr || w.svh == nullptr ||
+        w.in_features <= 0 || w.out_features <= 0 ||
+        (w.in_features & 127) != 0 || (w.out_features & 127) != 0 ||
+        (y_row_stride != 0 && (y_row_stride < w.out_features || (y_row_stride & 3) != 0))) {
+        return false;
+    }
+    launch_exl3_linear_prerotated_budget(
+        x_rot, scratch, scratch_bytes, w, nullptr, y_f16, M, stream, nt_override, y_row_stride);
+    return true;
+}
+
 // ============================================================================
 // 2b. Fused Multi-Output 6-bpw EXL3 Linear (M <= 8, count in 2..4 sharing x!)
 //     Collapses GDN (qkv+z: 6 -> 3 launches) & QSA (q+k+v+idx: 12 -> 3 launches)!
@@ -2937,12 +2963,18 @@ void wht128_in_multi_f32_shared_x_kernel(
         float v3 = xv.w * __high2float(s1);
         wht128_warp_f32(v0, v1, v2, v3, lane);
 
-        uint2 out_v;
-        half2 o0 = __floats2half2_rn(v0, v1);
-        half2 o1 = __floats2half2_rn(v2, v3);
-        out_v.x = *reinterpret_cast<const uint32_t*>(&o0);
-        out_v.y = *reinterpret_cast<const uint32_t*>(&o1);
-        *reinterpret_cast<uint2*>(x_rot_all + static_cast<size_t>(p) * proj_stride + row_off) = out_v;
+        // Coalesced 16-byte store per lane pair (2k, 2k+1): the even lane writes both halves.
+        // row_off is a multiple of 8 halfs on even lanes, so the uint4 store is 16-byte aligned.
+        const half2 o0 = __floats2half2_rn(v0, v1);
+        const half2 o1 = __floats2half2_rn(v2, v3);
+        const uint32_t px = *reinterpret_cast<const uint32_t*>(&o0);
+        const uint32_t py = *reinterpret_cast<const uint32_t*>(&o1);
+        const uint32_t qx = __shfl_xor_sync(0xFFFFFFFFu, px, 1);
+        const uint32_t qy = __shfl_xor_sync(0xFFFFFFFFu, py, 1);
+        if ((lane & 1) == 0) {
+            *reinterpret_cast<uint4*>(x_rot_all + static_cast<size_t>(p) * proj_stride + row_off) =
+                make_uint4(px, py, qx, qy);
+        }
     }
 }
 

@@ -2148,19 +2148,244 @@ void runtime_lora_wmma_stage2_kernel(
     }
 }
 
-template <bool SingleSlot, bool FuseClampedRelu2>
-inline void launch_wmma_single_target(
+// Stage 2 + activation + w2 input rotation in one pass (128-column WHT blocks):
+//   act      = clamped_relu2(y_base + sum_s H_s * B_s)      (written to y_act_out when WRITE_ACT)
+//   a1_rot   = FP16(WHT128(act * w2_suh))
+// BM=64, BN=128, BK=32, 4 warps. Each warp owns 16 rows x 128 columns as 8 WMMA accumulators, so the
+// WHT needs 4 in-row lane shuffles plus 3 in-register butterflies and no LDS transpose.
+constexpr int kLoraWhtThreads = 128;
+constexpr int kLoraWhtBN      = 128;
+
+template <bool WRITE_ACT>
+__global__ __launch_bounds__(kLoraWhtThreads, 4)
+void runtime_lora_wmma_stage2_relu2_wht128_kernel(
+    const RuntimeLoRASlotDesc* __restrict__ d_slot0_table,
+    const RuntimeLoRASlotDesc* __restrict__ d_slot1_table,
+    const RuntimeLoRASlotDesc* const* __restrict__ d_slot2_ptr,
+    int slot_idx,
+    const float* __restrict__ d_tmp,
+    float* y_io,
+    const half* __restrict__ w2_suh,
+    half* __restrict__ a1_rot,
+    int M,
+    int out_dim,
+    int tmp_stride_per_slot,
+    float clamp_scale,
+    const uint8_t* __restrict__ d_row_phase_flags)
+{
+    const int bn = static_cast<int>(blockIdx.x) * kLoraWhtBN;
+    const int bm = static_cast<int>(blockIdx.y) * kLoraWmmaS2BM;
+    if (bm >= M || bn >= out_dim) {
+        return;
+    }
+    __shared__ alignas(16) half s_H[kLoraWmmaS2BM][kLoraWmmaS2StrideK]; //  5,120 B
+    __shared__ alignas(16) half s_B[kLoraWhtBN][kLoraWmmaS2StrideK];    // 10,240 B
+    __shared__ float s_hscale[kLoraWmmaS2BM];
+    __shared__ alignas(16) uint8_t s_row_scaled[kLoraWmmaS2BM];
+
+    const RuntimeLoRASlotDesc* const tbl[kNumLoraSlots] = {
+        d_slot0_table, d_slot1_table, (d_slot2_ptr != nullptr) ? *d_slot2_ptr : nullptr};
+
+    const int m_cnt   = min(kLoraWmmaS2BM, M - bm);
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp_m  = tid >> 5;
+    const int lane_id = tid & 31;
+    const int l16     = lane_id & 15;
+    const int hi      = lane_id >> 4;
+    const int h_lane8 = tid & 7;
+    const int h_col   = h_lane8 << 2;
+    const int r16     = tid >> 3;   // 0..15
+    const size_t plane = static_cast<size_t>(M) * static_cast<size_t>(tmp_stride_per_slot);
+    const bool h_vec4_ok = ((tmp_stride_per_slot & 3) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(d_tmp) & 15u) == 0u);
+
+    lora_wmma_fv8_t acc[8];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        acc[c] = lora_wmma_fv8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    #pragma unroll 1
+    for (int s = 0; s < kNumLoraSlots; ++s) {
+        if (tbl[s] == nullptr) continue;
+        const RuntimeLoRASlotDesc d = tbl[s][slot_idx];
+        if (!(d.rank > 0 && d.scale != 0.0f && d.a != nullptr && d.b != nullptr &&
+              (d.out_dim <= 0 || d.out_dim == out_dim))) {
+            continue;
+        }
+        const float* h_plane = d_tmp + static_cast<size_t>(s) * plane;
+        const uint16_t* b_base = reinterpret_cast<const uint16_t*>(d.b);
+        const bool b_u4_ok = ((reinterpret_cast<uintptr_t>(d.b) & 15u) == 0u);
+
+        for (int rb = 0; rb < d.rank; rb += kLoraWmmaS2BK) {
+            __syncthreads(); // previous tile's WMMA reads are done
+
+            // H: 64 rows x 32 ranks, 4 rows of float4 per thread.
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int row = r16 + 16 * q;
+                float4 hv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (row < m_cnt && lora_phase_row_active(d.phase_gate, d_row_phase_flags, bm + row)) {
+                    const float* t_row = h_plane +
+                        static_cast<size_t>(bm + row) * static_cast<size_t>(tmp_stride_per_slot);
+                    const int rc = rb + h_col;
+                    if (h_vec4_ok && rc + 3 < d.rank) {
+                        hv = __ldg(reinterpret_cast<const float4*>(t_row + rc));
+                    } else {
+                        if (rc + 0 < d.rank) hv.x = __ldg(t_row + rc + 0);
+                        if (rc + 1 < d.rank) hv.y = __ldg(t_row + rc + 1);
+                        if (rc + 2 < d.rank) hv.z = __ldg(t_row + rc + 2);
+                        if (rc + 3 < d.rank) hv.w = __ldg(t_row + rc + 3);
+                    }
+                }
+                float mx = fmaxf(fmaxf(fabsf(hv.x), fabsf(hv.y)), fmaxf(fabsf(hv.z), fabsf(hv.w)));
+                mx = fmaxf(mx, __shfl_xor(mx, 1, kLoraWarpWidth));
+                mx = fmaxf(mx, __shfl_xor(mx, 2, kLoraWarpWidth));
+                mx = fmaxf(mx, __shfl_xor(mx, 4, kLoraWarpWidth));
+                float inv_s = 1.0f, fwd_s = 1.0f;
+                lora_pow2_scale_pair(mx, inv_s, fwd_s);
+                if (h_lane8 == 0) {
+                    s_hscale[row] = fwd_s;
+                    s_row_scaled[row] = (inv_s != 1.0f) ? 1u : 0u;
+                }
+                *reinterpret_cast<uint2*>(&s_H[row][h_col]) = make_uint2(
+                    lora_f32x2_to_f16x2_bits(hv.x * inv_s, hv.y * inv_s),
+                    lora_f32x2_to_f16x2_bits(hv.z * inv_s, hv.w * inv_s));
+            }
+
+            // B_T: 32 ranks x 128 columns -> s_B[col][rank]; each thread transposes 8 columns x 2 ranks,
+            // twice in rank and twice in column.
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int r_even = (r16 & 7) * 2 + 16 * (q & 1);
+                const int o_loc  = ((tid & 7) + ((r16 >> 3) << 3)) * 4 + 64 * (q >> 1);
+                uint2 b0 = make_uint2(0u, 0u);
+                uint2 b1 = make_uint2(0u, 0u);
+                auto load4 = [&](int r_i, uint2& u) {
+                    if (r_i >= d.rank) return;
+                    const uint16_t* bp = b_base + static_cast<size_t>(r_i) * static_cast<size_t>(out_dim) +
+                                         static_cast<size_t>(bn + o_loc);
+                    if (b_u4_ok) {
+                        u = __ldg(reinterpret_cast<const uint2*>(bp));
+                    } else {
+                        u.x = static_cast<uint32_t>(__ldg(bp + 0)) | (static_cast<uint32_t>(__ldg(bp + 1)) << 16);
+                        u.y = static_cast<uint32_t>(__ldg(bp + 2)) | (static_cast<uint32_t>(__ldg(bp + 3)) << 16);
+                    }
+                };
+                load4(rb + r_even, b0);
+                load4(rb + r_even + 1, b1);
+                *reinterpret_cast<uint32_t*>(&s_B[o_loc + 0][r_even]) =
+                    lora_bf16x2_to_f16x2_bits((b0.x & 0xFFFFu) | (b1.x << 16));
+                *reinterpret_cast<uint32_t*>(&s_B[o_loc + 1][r_even]) =
+                    lora_bf16x2_to_f16x2_bits((b0.x >> 16) | (b1.x & 0xFFFF0000u));
+                *reinterpret_cast<uint32_t*>(&s_B[o_loc + 2][r_even]) =
+                    lora_bf16x2_to_f16x2_bits((b0.y & 0xFFFFu) | (b1.y << 16));
+                *reinterpret_cast<uint32_t*>(&s_B[o_loc + 3][r_even]) =
+                    lora_bf16x2_to_f16x2_bits((b0.y >> 16) | (b1.y & 0xFFFF0000u));
+            }
+            __syncthreads();
+
+            const int a_row = (warp_m << 4) + l16;
+            const lora_wmma_hv_t fa0 = lora_ld_wmma_hv(&s_H[a_row][0]);
+            const lora_wmma_hv_t fa1 = lora_ld_wmma_hv(&s_H[a_row][16]);
+            const uint4 sf = *reinterpret_cast<const uint4*>(&s_row_scaled[warp_m << 4]);
+            if (__builtin_expect((sf.x | sf.y | sf.z | sf.w) == 0u, 1)) {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const int b_row = (c << 4) + l16;
+                    acc[c] = lora_wmma_f16_f32_16x16x16(fa0, lora_ld_wmma_hv(&s_B[b_row][0]), acc[c]);
+                    acc[c] = lora_wmma_f16_f32_16x16x16(fa1, lora_ld_wmma_hv(&s_B[b_row][16]), acc[c]);
+                }
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const int b_row = (c << 4) + l16;
+                    lora_wmma_fv8_t sub = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                    sub = lora_wmma_f16_f32_16x16x16(fa0, lora_ld_wmma_hv(&s_B[b_row][0]), sub);
+                    sub = lora_wmma_f16_f32_16x16x16(fa1, lora_ld_wmma_hv(&s_B[b_row][16]), sub);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        acc[c][i] = fmaf(sub[i], s_hscale[(warp_m << 4) + 2 * i + hi], acc[c][i]);
+                    }
+                }
+            }
+        }
+    }
+
+    // Epilogue. Lane holds row 2*i + hi, columns c*16 + l16.
+    const int row0 = bm + (warp_m << 4) + hi;
+    float suh_c[8];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        suh_c[c] = __half2float(w2_suh[bn + (c << 4) + l16]) * 0.08838834764831845f; // 1/sqrt(128)
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        float v[2][8];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int row = row0 + 2 * (i + j);
+            const bool row_ok = row < M;
+            float* yr = y_io + static_cast<size_t>(row) * static_cast<size_t>(out_dim) + bn + l16;
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                float a = 0.0f;
+                if (row_ok) {
+                    a = lora_clamped_relu2_scalar(yr[c << 4] + acc[c][i + j], clamp_scale);
+                    if constexpr (WRITE_ACT) yr[c << 4] = a;
+                }
+                v[j][c] = a * suh_c[c];
+            }
+            // Column bits 4..6: in-register butterflies.
+            #pragma unroll
+            for (int st = 1; st < 8; st <<= 1) {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    if ((c & st) == 0) {
+                        const float p = v[j][c];
+                        const float q = v[j][c + st];
+                        v[j][c]      = p + q;
+                        v[j][c + st] = p - q;
+                    }
+                }
+            }
+            // Column bits 0..3: lane shuffles.
+            #pragma unroll
+            for (int mask = 1; mask <= 8; mask <<= 1) {
+                const bool neg = (lane_id & mask) != 0;
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const float p = __shfl_xor(v[j][c], mask, kLoraWarpWidth);
+                    v[j][c] = neg ? (p - v[j][c]) : (v[j][c] + p);
+                }
+            }
+        }
+        // Even lanes store row i, odd lanes row i+1, as 2-column FP16 pairs.
+        const bool odd = (lane_id & 1) != 0;
+        const int row_w = row0 + 2 * (i + (odd ? 1 : 0));
+        half* dst = a1_rot + static_cast<size_t>(row_w) * static_cast<size_t>(out_dim) + bn + (l16 & ~1);
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const float send = odd ? v[0][c] : v[1][c];
+            const float recv = __shfl_xor(send, 1, kLoraWarpWidth);
+            const uint32_t bits = odd ? lora_f32x2_to_f16x2_bits(recv, v[1][c])
+                                      : lora_f32x2_to_f16x2_bits(v[0][c], recv);
+            if (row_w < M) {
+                *reinterpret_cast<uint32_t*>(dst + (c << 4)) = bits;
+            }
+        }
+    }
+}
+
+template <bool SingleSlot>
+inline void launch_wmma_stage1_single_target(
     const RuntimeLoRASlotDesc* d_slot0_table,
     const RuntimeLoRASlotDesc* d_slot1_table,
     const RuntimeLoRASlotDesc* const* d_slot2_ptr,
     int slot_idx,
     const float* x,
-    float* y,
     int M,
     int in_dim,
-    int out_dim,
-    int y_stride,
-    float clamp_scale,
     float* d_tmp,
     int tmp_stride_per_slot,
     cudaStream_t stream,
@@ -2182,7 +2407,32 @@ inline void launch_wmma_single_target(
             d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
             M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
     }
+}
 
+template <bool SingleSlot, bool FuseClampedRelu2>
+inline void launch_wmma_single_target(
+    const RuntimeLoRASlotDesc* d_slot0_table,
+    const RuntimeLoRASlotDesc* d_slot1_table,
+    const RuntimeLoRASlotDesc* const* d_slot2_ptr,
+    int slot_idx,
+    const float* x,
+    float* y,
+    int M,
+    int in_dim,
+    int out_dim,
+    int y_stride,
+    float clamp_scale,
+    float* d_tmp,
+    int tmp_stride_per_slot,
+    cudaStream_t stream,
+    const uint8_t* d_row_phase_flags,
+    const int32_t* d_early_stop)
+{
+    launch_wmma_stage1_single_target<SingleSlot>(
+        d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, M, in_dim,
+        d_tmp, tmp_stride_per_slot, stream, d_row_phase_flags, d_early_stop);
+
+    const LoraWmmaMultiTargetPack empty_pack{};
     const int o_blks2 = (out_dim + kLoraWmmaS2BN - 1) / kLoraWmmaS2BN;
     const int m_blks2 = (M + kLoraWmmaS2BM - 1) / kLoraWmmaS2BM;
     const dim3 grid2(static_cast<unsigned int>(o_blks2), static_cast<unsigned int>(m_blks2));
@@ -2556,6 +2806,64 @@ void launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
         d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, y,
         M, in_dim, out_dim, clamp_scale, d_tmp, tmp_stride_per_slot,
         stream, y_stride, d_row_phase_flags, d_early_stop);
+}
+
+// 3-slot LoRA for w1 fused with the w2 input rotation (forward-declared in nemochonk_engine.cu).
+//   a1_rot = FP16(WHT128(clamped_relu2(y + LoRA(x)) * w2_suh))
+// With keep_act, y also receives the FP32 activation (needed when w2 has its own LoRA); otherwise y is
+// only read. d_tmp, y and a1_rot must not overlap. Returns false, with nothing launched, when the WMMA
+// path does not apply.
+bool launch_nemochonk_runtime_lora_3slot_clamped_relu2_wht128_f16(
+    const RuntimeLoRASlotDesc* d_slot0_table,
+    const RuntimeLoRASlotDesc* d_slot1_table,
+    const RuntimeLoRASlotDesc* const* d_slot2_ptr,
+    int slot_idx,
+    const float* x,
+    float* y,
+    const half* w2_suh,
+    half* a1_rot,
+    int M,
+    int in_dim,
+    int out_dim,
+    float clamp_scale,
+    bool keep_act,
+    float* d_tmp,
+    int tmp_stride_per_slot,
+    cudaStream_t stream,
+    const uint8_t* d_row_phase_flags)
+{
+#if NEFON_LORA_HAS_GFX11_WMMA
+    if (!lora_prefill_wmma_enabled() || !lora_fused_multislot_enabled() ||
+        !lora_coalesced_mtiled_enabled() || !lora_fused_clamped_relu2_enabled()) {
+        return false;
+    }
+    if ((!d_slot0_table && !d_slot1_table && !d_slot2_ptr) || slot_idx < 0 ||
+        !x || !y || !w2_suh || !a1_rot || !d_tmp || M < kLoraWmmaMinM || in_dim <= 0 ||
+        out_dim <= 0 || (out_dim % kLoraWhtBN) != 0 || tmp_stride_per_slot <= 0 ||
+        (reinterpret_cast<uintptr_t>(a1_rot) & 3u) != 0u) {
+        return false;
+    }
+    launch_wmma_stage1_single_target<false>(
+        d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, M, in_dim,
+        d_tmp, tmp_stride_per_slot, stream, d_row_phase_flags, nullptr);
+    const dim3 grid(static_cast<unsigned int>(out_dim / kLoraWhtBN),
+                    static_cast<unsigned int>((M + kLoraWmmaS2BM - 1) / kLoraWmmaS2BM));
+    if (keep_act) {
+        runtime_lora_wmma_stage2_relu2_wht128_kernel<true><<<grid, kLoraWhtThreads, 0, stream>>>(
+            d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, d_tmp, y, w2_suh, a1_rot,
+            M, out_dim, tmp_stride_per_slot, clamp_scale, d_row_phase_flags);
+    } else {
+        runtime_lora_wmma_stage2_relu2_wht128_kernel<false><<<grid, kLoraWhtThreads, 0, stream>>>(
+            d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, d_tmp, y, w2_suh, a1_rot,
+            M, out_dim, tmp_stride_per_slot, clamp_scale, d_row_phase_flags);
+    }
+    return true;
+#else
+    (void)d_slot0_table; (void)d_slot1_table; (void)d_slot2_ptr; (void)slot_idx; (void)x; (void)y;
+    (void)w2_suh; (void)a1_rot; (void)M; (void)in_dim; (void)out_dim; (void)clamp_scale; (void)keep_act;
+    (void)d_tmp; (void)tmp_stride_per_slot; (void)stream; (void)d_row_phase_flags;
+    return false;
+#endif
 }
 
 // W16-3: Horizontal multi-target (up to 4 targets sharing x: {Q, K, V, wo_gate/idx_wk})

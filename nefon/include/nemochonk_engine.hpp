@@ -760,6 +760,19 @@ private:
     void lookup_embeddings_to_device(const int64_t* tokens, int M, float* d_dst_dim);
     void stage_prefill_token_ids(const int64_t* tokens, int count);
     void wait_clear_kv_prefetch();
+    // Drops the cross-layer KV prefetch bookkeeping. The caller has already ordered stream_ after the copy.
+    void clear_kv_prefetch_state() noexcept;
+    // Bytes of d_scratch_bf16_, counted from its base, that the MoE pool writes for a prefill of M tokens.
+    // SIZE_MAX when the active MoE path is not bounded by the grouped-prefill layout.
+    size_t moe_prefill_scratch_high_water(const BlockWeights& bw, int M) const;
+    // Lowest offset in d_scratch_bf16_ that stays untouched by blocks [first_block, next DSA block).
+    size_t kv_prefetch_scratch_floor(int first_block, int M_moe) const;
+    // w1 LoRA + clamped ReLU2 + w2 input rotation in one kernel, then the w2 GEMM on the FP16 result.
+    // Expects the w1 base output in inter. Returns false, with nothing launched, if it does not apply.
+    bool try_lora_relu2_wht_w2(
+        int slot_w1, int slot_w2, const MatrixWeight& w2,
+        const float* x, float* inter, float* y, int M, int in_dim, int ff_dim,
+        size_t scratch_avail_bytes, bool lora_tmp_in_scratch) const;
     void populate_mtp_kv_batch(const int64_t* tokens, const float* d_h_prev, int count, int start_kv_pos);
     void refresh_draft_shortlist();
     void sync_decensor_think_mode_from_history();

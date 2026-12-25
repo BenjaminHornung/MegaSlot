@@ -70,9 +70,12 @@ inline constexpr int kGpuMaxChunks   = 1 << 20;                       // launche
 
 inline constexpr size_t kTSlotFloats = size_t(kStepsN) * size_t(kStepsN);          // 2,304
 inline constexpr size_t kTSlotBytes   = kTSlotFloats * sizeof(float);              // 9,216 B (9 KiB)
+inline constexpr size_t kTSlotBytesF16 = kTSlotFloats * sizeof(uint16_t);          // 4,608 B (4.5 KiB, W20-3 FP16 T|GP)
 inline constexpr size_t kScratchSlotsPerLayer = size_t(kChunksPerLayer) * size_t(kHeads);  // 768
-// T-only FP32 scratch: 768 slots x 9 KiB = 7,077,888 B = 6.75 MiB per layer.
+// T-only FP32 scratch: 768 slots x 9 KiB = 7,077,888 B = 6.75 MiB per layer (caller-allocated contract).
 inline constexpr size_t kScratchBytesPerLayer = kScratchSlotsPerLayer * kTSlotBytes;
+// W20-3 FP16 T|GP storage inside T_scratch: 768 slots x 4.5 KiB = 3,538,944 B = 3.375 MiB per layer.
+inline constexpr size_t kScratchBytesF16PerLayer = kScratchSlotsPerLayer * kTSlotBytesF16;
 // Legacy gdp_wy_scratch_bytes(512, 24, 128, 64, 3) (nemochonk_kernels.cu, HEAD 751c3f4):
 // W [768 x 48 x 128] + U [768 x 48 x 64] + Kn [768 x 48 x 128] + Qn [768 x 16 x 128] + G [768 x 48] FP32.
 inline constexpr size_t kLegacyScratchBytesPerLayer =
@@ -597,12 +600,46 @@ struct GdpWyWmmaArgs {
     int DV   = kDv;
 };
 
+// Optional W20-3 fully fused entrypoint arguments: fuses causal depthwise conv1d (k=4) + SiLU
+// and decay/beta gate computation directly into Stage 1 and Stage 2+3, eliminating the
+// 4.32 GiB/1K FP32 R+W round-trip on d_buf_qkv_. Optionally applies Mamba-2 z-gate + RMSNorm
+// when z_gate_f32 != nullptr.
+struct GdpWyWmmaFusedArgs {
+    const float* qkv_raw        = nullptr;  // [M][C] pre-conv1d projection (immutable)
+    const float* conv_w_f32     = nullptr;  // [C][4] depthwise conv1d weights
+    float*       conv_state_f32 = nullptr;  // [C][3] rolling conv state (in/out if update_conv_state)
+    const float* decay_raw      = nullptr;  // [M][H_V]
+    const float* beta_raw       = nullptr;  // [M][H_V][R]
+    const float* a_log          = nullptr;  // [H_V]
+    const float* dt_bias        = nullptr;  // [H_V] (nullable)
+    bool         has_decay_lower_bound = false;
+    float        decay_lower_bound     = 0.0f;
+    float        decay_shift           = 0.0f;
+    float        gdp_cder_ratio        = 1.0f;
+    const float* z_gate_f32     = nullptr;  // [M][H_V][DV] (nullable; if set, fuses gate+RMSNorm)
+    const float* o_norm_w       = nullptr;  // [H_V][DV] (nullable; used when z_gate_f32 != nullptr)
+    float        norm_eps       = kNormEps;
+    bool         update_conv_state = true;
+    float*       T_scratch      = nullptr;  // >= gdp_wy_wmma_scratch_bytes(M, H_V) bytes, 16 B aligned
+    size_t       scratch_bytes  = 0;
+    float*       state_f32      = nullptr;  // [H_V][DV][DK] in/out (FP32)
+    float*       out_f32        = nullptr;  // [M][H_V][DV]
+    int M    = 0;
+    int H_QK = kHeads;
+    int H_V  = kHeads;
+    int DK   = kDk;
+    int DV   = kDv;
+};
+
 #if HF_GDP_WY_WMMA_HAS_HIP
 
-// Stage 1: grid (ceil(M/16), H_V) x 256 threads; writes only FP32 T (48x48 per slot).
+// Stage 1: grid (ceil(M/16), H_V) x 256 threads; writes FP16 T|GP (4.5 KiB/slot) into T_scratch.
 bool launch_gdp_wy_stage1_T(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept;
-// Stage 2+3 fused: grid (H_V * 4) x 256 threads; S0 resident in VGPRs, Split-FP16-3 WMMA.
+// Stage 2+3 fused: uses 2-pass parallel chunked scan when NEFON_GDP_WY_PAR_SCAN!=0 and M>=512,
+// otherwise single-pass grid (H_V * 4) x 256 threads. S0 resident in VGPRs, Split-FP16-3 WMMA.
 bool launch_gdp_wy_stage23_fused_wmma(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept;
+// Optional additive fused conv1d_silu_k4 + compute_gates + WY-WMMA Stage1+Stage23 (+ optional norm).
+bool launch_gdp_wy_fused_conv_gates_c16(const GdpWyWmmaFusedArgs& args, GdpWyWmmaStream_t stream) noexcept;
 
 #else
 
@@ -614,6 +651,12 @@ inline bool launch_gdp_wy_stage1_T(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t 
 }
 
 inline bool launch_gdp_wy_stage23_fused_wmma(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept {
+    (void)args;
+    (void)stream;
+    return false;
+}
+
+inline bool launch_gdp_wy_fused_conv_gates_c16(const GdpWyWmmaFusedArgs& args, GdpWyWmmaStream_t stream) noexcept {
     (void)args;
     (void)stream;
     return false;

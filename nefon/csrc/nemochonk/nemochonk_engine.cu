@@ -18,6 +18,7 @@
 #include "nemochonk_gdp_wy_wmma.cuh"
 #endif
 #if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
+#include "nemochonk_opus_k1_moe_wmma.cuh"
 #include "nemochonk_opus_k3_fused_norm_wht.cuh"
 #endif
 
@@ -32,6 +33,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
@@ -73,10 +75,45 @@ bool launch_exl3_linear_prefill_cublas_budget(
     cudaStream_t stream,
     int y_row_stride,
     int min_m);
+
+void launch_exl3_linear_prefill_budget(
+    const half* x,
+    void* scratch,
+    size_t explicit_scratch_bytes,
+    const Exl3Linear& w,
+    float* y_f32,
+    half* y_f16,
+    int M,
+    cudaStream_t stream,
+    bool input_prerotated,
+    int y_row_stride);
 } // namespace hf
 
 namespace hf {
 namespace nemochonk {
+
+// nemochonk_runtime_lora.cu
+bool launch_nemochonk_runtime_lora_3slot_clamped_relu2_wht128_f16(
+    const RuntimeLoRASlotDesc* d_slot0_table,
+    const RuntimeLoRASlotDesc* d_slot1_table,
+    const RuntimeLoRASlotDesc* const* d_slot2_ptr,
+    int slot_idx,
+    const float* x,
+    float* y,
+    const half* w2_suh,
+    half* a1_rot,
+    int M,
+    int in_dim,
+    int out_dim,
+    float clamp_scale,
+    bool keep_act,
+    float* d_tmp,
+    int tmp_stride_per_slot,
+    cudaStream_t stream,
+    const uint8_t* d_row_phase_flags);
+
+// nemochonk_quant.cu
+void set_exl3_linear_scratch_limit(const void* begin, const void* end) noexcept;
 
 bool launch_nemochonk_runtime_lora_qkvz_wmma_3slot(
     const RuntimeLoRASlotDesc* d_slot0_table,
@@ -1987,6 +2024,94 @@ inline bool opus_k3_ffn_pair_ok(const hf::Exl3Linear& w1, const hf::Exl3Linear& 
            w2.in_features == w1.out_features && (w2.out_features & 127) == 0;
 }
 
+// One pass over the streams for the attention read and the K3 shortcut read.
+inline bool try_launch_opus_k3_dual_read(
+    const float* streams,
+    const float* attn_read_logit, const float* attn_norm_w, float* attn_out,
+    const float* sc_read_logit, const float* sc_norm_w, const half* suh_f16,
+    half* x_wht_out, float* sc_norm_out,
+    int M, int H, int num_res, float eps, cudaStream_t stream)
+{
+#if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
+    static const bool on = resolve_bool_env("NEFON_OPUS_K3_DUAL_READ", true);
+    if (!on || !engine_opus_k3_prefill_enabled() || M < 64) return false;
+    hf::nemochonk::opus_k3::OpusK3DualReadParams kp{};
+    kp.streams = streams;
+    kp.read_logit_attn = attn_read_logit;
+    kp.norm_w_attn = attn_norm_w;
+    kp.attn_norm_out = attn_out;
+    kp.read_logit_sc = sc_read_logit;
+    kp.norm_w_sc = sc_norm_w;
+    kp.suh_f16 = reinterpret_cast<const uint16_t*>(suh_f16);
+    kp.x_wht_out = reinterpret_cast<uint16_t*>(x_wht_out);
+    kp.sc_norm_out = sc_norm_out;
+    kp.M = M;
+    kp.dim = H;
+    kp.num_res = num_res;
+    kp.eps = eps;
+    if (!hf::nemochonk::opus_k3::launch_opus_k3_dual_read(kp, stream)) return false;
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    return true;
+#else
+    (void)streams; (void)attn_read_logit; (void)attn_norm_w; (void)attn_out; (void)sc_read_logit;
+    (void)sc_norm_w; (void)suh_f16; (void)x_wht_out; (void)sc_norm_out;
+    (void)M; (void)H; (void)num_res; (void)eps; (void)stream;
+    return false;
+#endif
+}
+
+// Wide-residual write followed by the K3 read of the updated streams, in one pass.
+inline bool try_launch_opus_k3_write_read(
+    float* streams, const float* update,
+    const float* write_logit, const float* retention_logit, float max_forget,
+    const float* read_logit, const float* norm_w, const half* suh_f16,
+    half* x_wht_out, float* x_norm_out,
+    int M, int H, int num_res, float eps, cudaStream_t stream)
+{
+#if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
+    static const bool on = resolve_bool_env("NEFON_OPUS_K3_DUAL_READ", true);
+    if (!on || !engine_opus_k3_prefill_enabled() || M < 64) return false;
+    hf::nemochonk::opus_k3::OpusK3WriteReadParams kp{};
+    kp.streams = streams;
+    kp.update = update;
+    kp.write_logit = write_logit;
+    kp.retention_logit = retention_logit;
+    kp.max_forget = max_forget;
+    kp.read_logit = read_logit;
+    kp.norm_w = norm_w;
+    kp.suh_f16 = reinterpret_cast<const uint16_t*>(suh_f16);
+    kp.x_wht_out = reinterpret_cast<uint16_t*>(x_wht_out);
+    kp.x_norm_out = x_norm_out;
+    kp.M = M;
+    kp.dim = H;
+    kp.num_res = num_res;
+    kp.eps = eps;
+    if (!hf::nemochonk::opus_k3::launch_opus_k3_write_read(kp, stream)) return false;
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    return true;
+#else
+    (void)streams; (void)update; (void)write_logit; (void)retention_logit; (void)max_forget;
+    (void)read_logit; (void)norm_w; (void)suh_f16; (void)x_wht_out; (void)x_norm_out;
+    (void)M; (void)H; (void)num_res; (void)eps; (void)stream;
+    return false;
+#endif
+}
+
+// Prerotated EXL3 GEMM that never writes past scratch + scratch_bytes. The callee reads 0 as
+// "no limit", so an empty budget is passed as 1 byte (single pass, no Split-K partials).
+inline void launch_exl3_prerotated_bounded(
+    const half* x_rot, void* scratch, size_t scratch_bytes,
+    const hf::Exl3Linear& w, float* y_f32, int M, cudaStream_t stream)
+{
+    if (M > 8) {
+        hf::launch_exl3_linear_prefill_budget(
+            x_rot, scratch, std::max<size_t>(scratch_bytes, 1ULL), w, y_f32, nullptr, M, stream,
+            /*input_prerotated=*/true, /*y_row_stride=*/0);
+    } else {
+        hf::launch_exl3_linear_prerotated(x_rot, scratch, w, y_f32, nullptr, M, stream, -1);
+    }
+}
+
 inline void launch_exl3_from_prerotated_w(
     const half* x_rot,
     void* w_rest,
@@ -2000,8 +2125,7 @@ inline void launch_exl3_from_prerotated_w(
     if (!(cm_cublas > 0 && M >= 128 &&
           hf::launch_exl3_linear_prefill_cublas_budget(
               x_rot, w_rest, w_rest_bytes, w, y_f32, nullptr, M, stream, 0, 128))) {
-        hf::launch_exl3_linear_prerotated(
-            x_rot, w_rest, w, y_f32, nullptr, M, stream, -1);
+        launch_exl3_prerotated_bounded(x_rot, w_rest, w_rest_bytes, w, y_f32, M, stream);
     }
 }
 
@@ -2023,6 +2147,10 @@ inline void launch_exl3_shexp_from_prerotated(
     half* a1_rot = reinterpret_cast<half*>(base);
     const size_t a1_off = align256(static_cast<size_t>(M) * static_cast<size_t>(w1.out_features) * sizeof(half));
     void* w_scratch = static_cast<void*>(base + a1_off);
+    if (a1_off > scratch_budget_bytes) {
+        throw std::runtime_error("launch_exl3_shexp_from_prerotated: a1_rot exceeds the scratch budget");
+    }
+    const size_t w_scratch_bytes = scratch_budget_bytes - a1_off;
 
     if (cublas_mode > 0 && M >= 128 && clamp_scale > 0.0f && clamp_scale <= 255.0f) {
         const size_t kCublasBudget = std::min<size_t>(128ULL << 20, scratch_budget_bytes);
@@ -2036,7 +2164,7 @@ inline void launch_exl3_shexp_from_prerotated(
                 HF_CUDA_CHECK(cudaPeekAtLastError());
                 if (!hf::launch_exl3_linear_prefill_cublas_budget(
                         a1_rot, w_scratch, ws_b, w2, y_f32, nullptr, M, stream, 0, 128)) {
-                    hf::launch_exl3_linear_prerotated(a1_rot, w_scratch, w2, y_f32, nullptr, M, stream, -1);
+                    launch_exl3_prerotated_bounded(a1_rot, w_scratch, w_scratch_bytes, w2, y_f32, M, stream);
                 }
                 return;
             }
@@ -2047,19 +2175,19 @@ inline void launch_exl3_shexp_from_prerotated(
         if (a1_off + 4096ULL <= kBudget &&
             hf::launch_exl3_linear_clamped_relu2_wht128_f16(
                 x_rot, w_scratch, kBudget - a1_off, w1, w2.suh, clamp_scale, a1_rot, M, stream)) {
-            hf::launch_exl3_linear_prerotated(a1_rot, w_scratch, w2, y_f32, nullptr, M, stream, -1);
+            launch_exl3_prerotated_bounded(a1_rot, w_scratch, w_scratch_bytes, w2, y_f32, M, stream);
             return;
         }
     }
     if (d_inter_f32 == nullptr) {
         throw std::runtime_error("launch_exl3_shexp_from_prerotated: d_inter_f32 required on fallback");
     }
-    hf::launch_exl3_linear_prerotated(x_rot, d_scratch, w1, d_inter_f32, nullptr, M, stream, -1);
+    launch_exl3_prerotated_bounded(x_rot, d_scratch, scratch_budget_bytes, w1, d_inter_f32, M, stream);
     const int mid_warps = M * (w1.out_features >> 7);
     engine_k3_clamped_relu2_wht128_f32_to_f16_kernel<<<(mid_warps + 7) / 8, 256, 0, stream>>>(
         d_inter_f32, w2.suh, a1_rot, M, w1.out_features, clamp_scale);
     HF_CUDA_CHECK(cudaPeekAtLastError());
-    hf::launch_exl3_linear_prerotated(a1_rot, w_scratch, w2, y_f32, nullptr, M, stream, -1);
+    launch_exl3_prerotated_bounded(a1_rot, w_scratch, w_scratch_bytes, w2, y_f32, M, stream);
 }
 
 } // namespace
@@ -2762,12 +2890,7 @@ void NemoChonkEngine::release() {
         (void)cudaStreamWaitEvent(stream_, ev_kv_stage_done_, 0);
     }
     if (kv_stage_stream_) { (void)cudaStreamSynchronize(kv_stage_stream_); }
-    kv_prefetch_active_ = false;
-    kv_prefetch_qo_ = -1;
-    kv_prefetch_past_len_ = -1;
-    kv_prefetch_m_ = 0;
-    kv_prefetch_ptr_ = nullptr;
-    kv_prefetch_safe_bottom_ = 0;
+    clear_kv_prefetch_state();
     if (ev_kv_stage_start_) { (void)cudaEventDestroy(ev_kv_stage_start_); ev_kv_stage_start_ = nullptr; }
     if (ev_kv_stage_done_)  { (void)cudaEventDestroy(ev_kv_stage_done_);  ev_kv_stage_done_ = nullptr; }
     if (kv_stage_stream_)   { (void)cudaStreamDestroy(kv_stage_stream_);  kv_stage_stream_ = nullptr; }
@@ -6187,9 +6310,10 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         d_ffn_inter_    = d_shared_big_;
         d_shexp_inter_  = d_shared_big_;
         d_dsa_q_        = d_shared_big_;
-        d_dsa_attn_out_ = d_shared_big_ + align64_f(dsa_q_elems);
-        d_idx_topk_     = reinterpret_cast<int32_t*>(
-            d_shared_big_ + align64_f(dsa_q_elems) + align64_f(dsa_out_elems));
+        // attn_out sits right before the score tail: it is dead until the MQA writes it, so the prefill
+        // indexer can use [attn_out | scores | d_scratch_bf16_) as one contiguous K2 scratch buffer.
+        d_idx_topk_     = reinterpret_cast<int32_t*>(d_shared_big_ + align64_f(dsa_q_elems));
+        d_dsa_attn_out_ = d_shared_big_ + align64_f(dsa_q_elems) + align64_f(idx_topk_elems);
         d_idx_scores_   = d_shared_big_ + dsa_alias_need;
         if (M_wide > MS) {
             const size_t wide_h_bytes = ((size_t(M_wide) * size_t(H) * sizeof(float)) + 255ULL) & ~255ULL;
@@ -9425,13 +9549,187 @@ void NemoChonkEngine::wait_clear_kv_prefetch() {
         if (stream_ && ev_kv_stage_done_) {
             (void)cudaStreamWaitEvent(stream_, ev_kv_stage_done_, 0);
         }
-        kv_prefetch_active_ = false;
-        kv_prefetch_qo_ = -1;
-        kv_prefetch_past_len_ = -1;
-        kv_prefetch_m_ = 0;
-        kv_prefetch_ptr_ = nullptr;
-        kv_prefetch_safe_bottom_ = 0;
+        clear_kv_prefetch_state();
     }
+}
+
+void NemoChonkEngine::clear_kv_prefetch_state() noexcept {
+    kv_prefetch_active_ = false;
+    kv_prefetch_qo_ = -1;
+    kv_prefetch_past_len_ = -1;
+    kv_prefetch_m_ = 0;
+    kv_prefetch_ptr_ = nullptr;
+    kv_prefetch_safe_bottom_ = 0;
+    set_exl3_linear_scratch_limit(nullptr, nullptr);
+}
+
+size_t NemoChonkEngine::moe_prefill_scratch_high_water(const BlockWeights& bw, int M) const {
+    constexpr size_t kUnbounded = std::numeric_limits<size_t>::max();
+    // Mirrors the workspace sizing in nemochonk_moe_pool.cu (nc_exl3_wmma_prefill_body). Every other
+    // MoE path uses the whole workspace or its tail.
+    static const bool other_path =
+        engine_exl3_cublas_mode() != 0 ||
+        resolve_bool_env("NEFON_MOE_EXL3_ROCB_G8", false)
+#if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
+        || opus_k1::opus_k1_wmma_env_enabled()
+#endif
+        ;
+    constexpr int kGroupedMinM = 18; // EXL3_GPU_BATCH_MAX_M + 1
+    const int E = bw.num_experts;
+    const int L = cfg_.moe_latent_dim;
+    const int FF = cfg_.moe_expert_hidden_dim_for_layer(bw.spec.moe_ordinal);
+    const int K = cfg_.moe_top_k;
+    if (other_path || M < kGroupedMinM || E <= 0 || E > 1024 || L <= 0 || FF <= 0 || K <= 0 ||
+        !moe_pool_.is_full_vram_exl3() || !moe_pool_.exl3_prefill_grouped() ||
+        !moe_pool_.exl3_prefill_wmma() ||
+        int64_t(M) * int64_t(K) * 2 < int64_t(E) * 5) {
+        return kUnbounded;
+    }
+
+    const size_t sc_bytes = scratch_bf16_elems_ * sizeof(__nv_bfloat16);
+    size_t prefix = 0; // part of the pool workspace that lies below d_scratch_bf16_
+    if (d_shared_big_ != nullptr && d_scratch_bf16_ != nullptr) {
+        const uintptr_t sb = reinterpret_cast<uintptr_t>(d_shared_big_);
+        const uintptr_t sc = reinterpret_cast<uintptr_t>(d_scratch_bf16_);
+        if (sc >= sb && sc <= sb + shared_big_elems_ * sizeof(float) + 4096ULL) {
+            prefix = static_cast<size_t>(sc - sb);
+        }
+    }
+    const size_t ws = prefix + sc_bytes;
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+    constexpr bool kGfx11 = true;
+#else
+    constexpr bool kGfx11 = false;
+#endif
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+    static const bool env_tm128 = resolve_bool_env("NEFON_EXL3_MOE_PF_TM128", kGfx11);
+#else
+    constexpr bool env_tm128 = false;
+#endif
+    static const bool env_pf16 = resolve_bool_env("NEFON_EXL3_MOE_PF_PARTIALS_F16", kGfx11);
+    static const int env_kg2 = std::clamp(resolve_int_env("NEFON_EXL3_KG2_PREFILL", 0), 0, 8);
+    static const int env_max_gp = std::clamp(resolve_int_env("NEFON_EXL3_PF_MAX_GRP_PAIRS", 8448), 1024, 16384);
+    static const int env_tiled = []() {
+        const char* v = hf::env::get("NEFON_MOE_PREFILL_TILED_GROUPS");
+        return (!v || !v[0]) ? -1 : (resolve_bool_env("NEFON_MOE_PREFILL_TILED_GROUPS", false) ? 1 : 0);
+    }();
+
+    const bool fused = moe_pool_.exl3_prefill_fused_w1w2() && L == 768 && (FF & 127) == 0 && env_kg2 <= 1;
+    const bool atomic_y = fused && moe_pool_.exl3_prefill_atomic_y();
+    const bool tm128 = env_tm128 && !fused && (L & 127) == 0 && (FF & 127) == 0 && M >= 1024;
+    const size_t tile_m = fused ? 32 : (tm128 ? 128 : 64);
+    const int tile_shift = fused ? 5 : (tm128 ? 7 : 6);
+    const size_t partial_b = (env_pf16 && tm128) ? sizeof(half) : sizeof(float);
+    auto al = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
+    auto tiles = [&](size_t tp) noexcept { return std::min(tp, size_t(E) + (tp >> tile_shift)); };
+    auto untiled_ws = [&](int mc, int kg2) noexcept -> size_t {
+        const size_t tp = size_t(mc) * size_t(K);
+        const size_t mt = tiles(tp);
+        const size_t plan = al(4) + 3 * al(mt * 4) + al(mt * tile_m * 4);
+        if (fused) {
+            const size_t x_rot = al(tp * size_t(L) * sizeof(half));
+            return plan + al(12) + 2 * al(mt * 4) +
+                   (atomic_y ? x_rot : al(tp * 4) + al(tp * size_t(L) * sizeof(float)));
+        }
+        const size_t n_bkt = tm128 ? 4 : 3;
+        return plan + al(n_bkt * 4) + n_bkt * al(mt * 4) + al(tp * size_t(FF) * sizeof(half)) +
+               al(size_t(kg2) * tp * size_t(L) * sizeof(float));
+    };
+    auto tiled_ws = [&](int mc, int kg2, size_t gp_cap) noexcept -> size_t {
+        const size_t tp = size_t(mc) * size_t(K);
+        const size_t mt = tiles(tp);
+        const size_t slack = tile_m - 1;
+        const size_t full = std::max<size_t>(1, std::max(gp_cap, tile_m) - slack);
+        const size_t n = 1 + (std::max<size_t>(tp, 1) - 1) / full;
+        const size_t gp = std::min(tp, (tp + n - 1) / n + slack);
+        return al(4) + 4 * al(mt * 4) + al(mt * tile_m * 4) + 2 * al(n * 4) +
+               al(gp * size_t(L) * sizeof(half)) + al(gp * size_t(FF) * sizeof(half)) +
+               al(size_t(kg2) * tp * size_t(L) * partial_b);
+    };
+
+    int kg2 = fused ? 1 : (env_kg2 > 0 ? env_kg2 : (M <= 128 ? 2 : 1));
+    kg2 = std::min(kg2, std::max(1, FF >> 7));
+    size_t need = untiled_ws(M, kg2);
+    if (kg2 > 1 && need > ws) need = std::max(untiled_ws(M, 1), need);
+    if (need > ws) {
+        // Untiled does not fit in one pass. Only the single-pass tiled plan has a known size here;
+        // multi-pass plans may fill the workspace.
+        const bool allow_tiled = !fused && (env_tiled == 1 || (env_tiled < 0 && M >= 2048));
+        need = kUnbounded;
+        for (const int cap : {env_max_gp, std::min(env_max_gp, 4096), std::min(env_max_gp, 3072)}) {
+            const size_t gp_cap = std::max<size_t>(size_t(cap), tile_m);
+            if (!allow_tiled || size_t(M) * size_t(K) <= gp_cap) continue;
+            const size_t t = std::min(tiled_ws(M, kg2, gp_cap), ws + 1);
+            const size_t t1 = (t <= ws) ? t : tiled_ws(M, 1, gp_cap);
+            if (t1 <= ws) need = t1;
+            // The pool stops at the first cap that beats the untiled pass count, even if multi-pass.
+            break;
+        }
+        if (need == kUnbounded) return kUnbounded;
+    }
+    need += 2ULL << 20;
+    return (need > prefix) ? std::min(need - prefix, sc_bytes) : 0;
+}
+
+size_t NemoChonkEngine::kv_prefetch_scratch_floor(int first_block, int M_moe) const {
+    const size_t S = size_t(std::max(1, max_chunk_));
+    const size_t H = size_t(cfg_.dim);
+    const size_t sh_ff = size_t(cfg_.moe_num_shared_experts) * size_t(cfg_.moe_expert_hidden_dim);
+    // Largest rotated FP16 GEMM input at the scratch base: the 4-output QKV rotation (capped at 48 MiB
+    // by the callee), any S-row input, and the M_wide shared-expert inputs.
+    const size_t qkv4 = std::min<size_t>(48ULL << 20, 4 * S * H * sizeof(half));
+    const size_t row = std::max({size_t(cfg_.hidden_dim), size_t(cfg_.q_dim()), 2 * H, sh_ff});
+    const size_t wide = size_t(std::max(M_moe, 1)) * std::max(H, sh_ff) * sizeof(half);
+    const size_t gemm = std::max({qkv4, S * row * sizeof(half), wide}) + (4ULL << 20);
+    size_t floor_b = std::max<size_t>((max_chunk_ > 256) ? (48ULL << 20) : (32ULL << 20), gemm);
+    for (size_t b = size_t(std::max(0, first_block)); b < blocks_.size(); ++b) {
+        const auto& bw = blocks_[b];
+        if (b > size_t(std::max(0, first_block)) && !bw.spec.is_gdp) break; // next DSA block consumes the copy
+        if (bw.spec.ffn_type != FfnType::Moe) continue;
+        const size_t hw = moe_prefill_scratch_high_water(bw, M_moe);
+        if (hw == std::numeric_limits<size_t>::max()) return hw;
+        floor_b = std::max(floor_b, hw);
+    }
+    return (floor_b + 255ULL) & ~255ULL;
+}
+
+bool NemoChonkEngine::try_lora_relu2_wht_w2(
+    int slot_w1, int slot_w2, const MatrixWeight& w2,
+    const float* x, float* inter, float* y, int M, int in_dim, int ff_dim,
+    size_t scratch_avail_bytes, bool lora_tmp_in_scratch) const
+{
+    static const bool on = parse_lora_env_flag("NEFON_LORA_FUSED_RELU2_WHT", true);
+    const bool s0 = slot0_slot_active(slot_w1);
+    const bool s1 = slot1_slot_active(slot_w1);
+    const bool s2 = slot2_slot_active(slot_w1);
+    if (!on || (!s0 && !s1 && !s2) || (s2 && d_slot2_active_table_ptr_ == nullptr) ||
+        !w2.is_exl3 || w2.exl3.suh == nullptr || w2.exl3.svh == nullptr ||
+        w2.exl3.in_features != ff_dim || (ff_dim & 127) != 0 || (w2.exl3.out_features & 127) != 0 ||
+        d_scratch_bf16_ == nullptr || runtime_lora_max_rank_ <= 0) {
+        return false;
+    }
+    // Scratch: [a1_rot][LoRA stage-1 output, then w2 GEMM scratch].
+    uint8_t* base = reinterpret_cast<uint8_t*>(d_scratch_bf16_);
+    const size_t a1_bytes = ((size_t(M) * size_t(ff_dim) * sizeof(half)) + 255ULL) & ~255ULL;
+    const size_t tmp_bytes = lora_tmp_in_scratch
+        ? 3ULL * size_t(M) * size_t(runtime_lora_max_rank_) * sizeof(float) : 0ULL;
+    if (a1_bytes + tmp_bytes > scratch_avail_bytes) return false;
+    half* a1_rot = reinterpret_cast<half*>(base);
+    float* tmp = lora_tmp_in_scratch ? reinterpret_cast<float*>(base + a1_bytes) : d_lora_tmp_;
+    if (!launch_nemochonk_runtime_lora_3slot_clamped_relu2_wht128_f16(
+            s0 ? d_slot0_slots_ : nullptr,
+            s1 ? d_slot1_slots_ : nullptr,
+            s2 ? d_slot2_active_table_ptr_ : nullptr,
+            slot_w1, x, inter, w2.exl3.suh, a1_rot, M, in_dim, ff_dim,
+            cfg_.squared_relu_tanh_clamp_scale, /*keep_act=*/runtime_lora_slot_active(slot_w2),
+            tmp, runtime_lora_max_rank_, stream_, active_lora_row_think_flags_)) {
+        return false;
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    launch_exl3_from_prerotated_w(
+        a1_rot, base + a1_bytes, scratch_avail_bytes - a1_bytes, w2.exl3, y, M, stream_);
+    return true;
 }
 
 void NemoChonkEngine::stage_prefill_token_ids(const int64_t* tokens, int count) {
@@ -9924,6 +10222,7 @@ void NemoChonkEngine::run_mixer(
                 ? reinterpret_cast<float*>(d_scratch_bf16_)
                 : nullptr;
             const size_t conv_halo_elems = (conv_halo != nullptr) ? (avail_sc_bytes / sizeof(float)) : 0ULL;
+            if (prof_chunk_active_) prof_mark(kProfDense); // QKV/gate GEMMs end here
             launch_gdp_conv1d_silu_2d(
                 d_buf_qkv_, bw.gdp_conv_w, conv_st, M, C, CK,
                 conv_halo, conv_halo_elems, stream_,
@@ -9933,7 +10232,7 @@ void NemoChonkEngine::run_mixer(
                 cfg_.gdp_has_decay_lower_bound, cfg_.gdp_decay_lower_bound,
                 d_buf_g_, d_buf_beta_sig_, M, V_H, R_HH, stream_,
                 gdp_decay_shift_, cder_ratio);
-            if (prof_chunk_active_) prof_mark(kProfDense);
+            if (prof_chunk_active_) prof_mark(kProfGdp);
             bool wy_wmma_dispatched = false;
 #ifdef NEFON_HAS_GDP_WY_WMMA
             if (gdp_wy_wmma_c16_ && M >= 32 && (M % gdp_wy_wmma::kChunkC) == 0 &&
@@ -11187,6 +11486,28 @@ void NemoChonkEngine::run_mixer(
                     d_idx_scores_, d_idx_topk_, d_idx_counts_,
                     past_len, 1, cfg_.dsa_topk, sid_score_stride, nullptr, stream_));
             } else if (si_state.enabled) {
+                // Prefill gives the scorer every free byte around the score tail so K2 needs fewer key
+                // sweeps: dead d_dsa_attn_out_, the tail itself, and the part of d_scratch_bf16_ that no
+                // KV copy targets (the async stage writes from its base, the cross-layer prefetch at its top).
+                static const bool k2_wide_scratch = resolve_bool_env("NEFON_DSA_K2_WIDE_SCRATCH", true);
+                float* score_buf = d_idx_scores_;
+                size_t score_buf_bytes = si_state.scores_buf_bytes;
+                if (k2_wide_scratch && M > 8 && d_shared_big_ != nullptr &&
+                    reinterpret_cast<const float*>(d_idx_topk_) < d_dsa_attn_out_ &&
+                    d_dsa_attn_out_ < d_idx_scores_) {
+                    const uintptr_t lo = reinterpret_cast<uintptr_t>(d_dsa_attn_out_);
+                    const uintptr_t sb_end = reinterpret_cast<uintptr_t>(d_shared_big_ + shared_big_elems_);
+                    const uintptr_t sc = reinterpret_cast<uintptr_t>(d_scratch_bf16_);
+                    uintptr_t hi = sb_end;
+                    if (!kv_stage_async_started && sc >= sb_end && sc <= sb_end + 4096ULL) {
+                        hi = sc + (kv_prefetch_active_ ? kv_prefetch_safe_bottom_
+                                                       : scratch_bf16_elems_ * sizeof(__nv_bfloat16));
+                    }
+                    if (hi - lo > score_buf_bytes) {
+                        score_buf = d_dsa_attn_out_;
+                        score_buf_bytes = (hi - lo) & ~size_t(255);
+                    }
+                }
                 if (sync_each_chunk) {
                     const int score_chunk = std::min(M, kStreamIndexQueryTile);
                     for (int off = 0; off < M; off += score_chunk) {
@@ -11196,7 +11517,7 @@ void NemoChonkEngine::run_mixer(
                                 d_idx_q_ + size_t(off) * size_t(idx_h * idx_d),
                                 d_idx_w_scaled_ + size_t(off) * size_t(idx_h),
                                 idx_k_cache,
-                                reinterpret_cast<uint16_t*>(d_idx_scores_), si_state.scores_buf_bytes,
+                                reinterpret_cast<uint16_t*>(score_buf), score_buf_bytes,
                                 d_idx_topk_ + size_t(off) * size_t(cfg_.dsa_topk),
                                 d_idx_counts_ + off,
                                 past_len + off, sm, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_, skip_dsa_prefill_sync);
@@ -11205,7 +11526,7 @@ void NemoChonkEngine::run_mixer(
                                 d_idx_q_ + size_t(off) * size_t(idx_h * idx_d),
                                 d_idx_w_scaled_ + size_t(off) * size_t(idx_h),
                                 idx_k_cache,
-                                d_idx_scores_, si_state.scores_buf_bytes,
+                                score_buf, score_buf_bytes,
                                 d_idx_topk_ + size_t(off) * size_t(cfg_.dsa_topk),
                                 d_idx_counts_ + off,
                                 past_len + off, sm, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_, skip_dsa_prefill_sync);
@@ -11214,13 +11535,13 @@ void NemoChonkEngine::run_mixer(
                 } else if (dsa_idx_bf16_fused_) {
                     launch_dsa_idx_score_topk_stream_bf16(
                         d_idx_q_, d_idx_w_scaled_, idx_k_cache,
-                        reinterpret_cast<uint16_t*>(d_idx_scores_), si_state.scores_buf_bytes,
+                        reinterpret_cast<uint16_t*>(score_buf), score_buf_bytes,
                         d_idx_topk_, d_idx_counts_,
                         past_len, M, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_, skip_dsa_prefill_sync);
                 } else {
                     launch_dsa_idx_score_topk_stream(
                         d_idx_q_, d_idx_w_scaled_, idx_k_cache,
-                        d_idx_scores_, si_state.scores_buf_bytes,
+                        score_buf, score_buf_bytes,
                         d_idx_topk_, d_idx_counts_,
                         past_len, M, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_, skip_dsa_prefill_sync);
                 }
@@ -11559,12 +11880,7 @@ void NemoChonkEngine::run_mixer(
         // Cross-layer async host-KV prefetch for the next DSA layer while preceding GDP+MoE layers run!
         if (sb_last_mb) {
             if (kv_cross_hit) {
-                kv_prefetch_active_ = false;
-                kv_prefetch_qo_ = -1;
-                kv_prefetch_past_len_ = -1;
-                kv_prefetch_m_ = 0;
-                kv_prefetch_ptr_ = nullptr;
-                kv_prefetch_safe_bottom_ = 0;
+                clear_kv_prefetch_state();
             }
             if (!kv_prefetch_active_ && dsa_kv_cross_prefetch_ && dsa_kv_is_host_ &&
                 dsa_host_stage_opt_ == 0 && next_dsa_qo >= 0 && M > 8 &&
@@ -11576,61 +11892,15 @@ void NemoChonkEngine::run_mixer(
                     const size_t total_sc_bytes = scratch_bf16_elems_ * sizeof(__nv_bfloat16);
                     const size_t need_bytes = size_t(base_past + next_m) * dsa_kv_row_bytes_;
                     const size_t prefix_bytes = size_t(base_past) * dsa_kv_row_bytes_;
-                    auto align256_kv = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
-                    const int env_kg2_pf = std::clamp(resolve_int_env("NEFON_EXL3_KG2_PREFILL", 0), 0, 8);
-                    const int e_max = std::max(1, cfg_.max_moe_num_experts());
-                    const int l_moe = cfg_.moe_latent_dim;
-                    const int ff_moe = cfg_.max_moe_expert_hidden_dim();
-                    const size_t tp = size_t(next_m) * size_t(cfg_.moe_top_k);
-                    const bool moe_fused_pf =
-                        moe_pool_.exl3_prefill_fused_w1w2() &&
-                        (l_moe == 768) && ((ff_moe & 127) == 0) &&
-                        (e_max <= 1024) && (env_kg2_pf <= 1);
-                    const int tile_m = moe_fused_pf ? 32 : 64;
-                    const int tile_shift = moe_fused_pf ? 5 : 6;
-                    const size_t mt = std::min(tp, size_t(e_max) + (tp >> tile_shift));
-                    const size_t plan_b =
-                        align256_kv(sizeof(int32_t)) +
-                        3ULL * align256_kv(mt * sizeof(int32_t)) +
-                        align256_kv(mt * size_t(tile_m) * sizeof(int32_t)) +
-                        align256_kv(3ULL * sizeof(int32_t)) +
-                        3ULL * align256_kv(mt * sizeof(int32_t));
-                    size_t moe_total_ws = 0;
-                    if (moe_fused_pf) {
-                        if (moe_pool_.exl3_prefill_atomic_y()) {
-                            moe_total_ws = plan_b + align256_kv(tp * size_t(l_moe) * sizeof(half)) + (1ULL << 20);
-                        } else {
-                            moe_total_ws = plan_b + align256_kv(tp * sizeof(int32_t)) +
-                                           align256_kv(tp * size_t(l_moe) * sizeof(float)) + (2ULL << 20);
-                        }
-                    } else {
-                        const int kg2 = (env_kg2_pf > 0) ? env_kg2_pf : ((next_m <= 128) ? 2 : 1);
-                        const int kg2_eff = std::min(kg2, std::max(1, ff_moe >> 7));
-                        moe_total_ws = plan_b +
-                                       align256_kv(tp * size_t(ff_moe) * sizeof(half)) +
-                                       align256_kv(size_t(kg2_eff) * tp * size_t(l_moe) * sizeof(float)) + (2ULL << 20);
-                    }
-                    // When d_shared_big_ sits contiguously right before d_scratch_bf16_, moe_pool_
-                    // allocates from d_shared_big_ upward, so subtract that prefix before computing
-                    // the bottom watermark inside d_scratch_bf16_!
-                    size_t sb_prefix = 0;
-                    if (d_shared_big_ != nullptr && d_scratch_bf16_ != nullptr) {
-                        const uintptr_t sb_start = reinterpret_cast<uintptr_t>(d_shared_big_);
-                        const uintptr_t sc_start = reinterpret_cast<uintptr_t>(d_scratch_bf16_);
-                        if (sc_start >= sb_start && sc_start <= sb_start + shared_big_elems_ * sizeof(float) + 4096ULL) {
-                            sb_prefix = static_cast<size_t>(sc_start - sb_start);
-                        }
-                    }
-                    static const int env_exl3_cublas_pf = resolve_int_env("HF_EXL3_CUBLAS", 0);
-                    static const bool env_rocb_g8_pf = resolve_bool_env("NEFON_MOE_EXL3_ROCB_G8", false);
-                    const size_t moe_est = (moe_total_ws > sb_prefix) ? (moe_total_ws - sb_prefix) : 0ULL;
-                    const size_t dense_est = (max_chunk_ > 256) ? (48ULL << 20) : (32ULL << 20);
-                    const size_t safe_bottom = (std::max(moe_est, dense_est) + 255ULL) & ~255ULL;
-                    // R11-6 P0-1 / P0-2 guard: rocBLAS dense (HF_EXL3_CUBLAS>0) and Hybrid MoE G=8
-                    // (NEFON_MOE_EXL3_ROCB_G8=1) reuse the full d_scratch_bf16_ arena; never overlap
-                    // async cross-layer KV DMA into d_scratch_bf16_ while either path is active!
-                    if (env_exl3_cublas_pf == 0 && !env_rocb_g8_pf &&
-                        need_bytes > 0 && need_bytes + safe_bottom <= total_sc_bytes) {
+                    // rocBLAS/hipBLASLt GEMMs and the ROCB_G8 / K1 MoE paths use all of d_scratch_bf16_;
+                    // the floor is SIZE_MAX for them.
+                    const bool wide_pf_off = disable_sb_kv_prefetch_fix_ && next_m > max_chunk_;
+                    const size_t safe_bottom =
+                        (engine_exl3_cublas_mode() != 0 || wide_pf_off)
+                            ? std::numeric_limits<size_t>::max()
+                            : kv_prefetch_scratch_floor(spec.block_idx, next_m);
+                    if (need_bytes > 0 && safe_bottom <= total_sc_bytes &&
+                        need_bytes <= total_sc_bytes - safe_bottom) {
                         const size_t stage_off = (total_sc_bytes - need_bytes) & ~255ULL;
                         if (stage_off >= safe_bottom) {
                             uint8_t* d_next_stage = reinterpret_cast<uint8_t*>(d_scratch_bf16_) + stage_off;
@@ -11647,6 +11917,7 @@ void NemoChonkEngine::run_mixer(
                             kv_prefetch_m_ = next_m;
                             kv_prefetch_ptr_ = d_next_stage;
                             kv_prefetch_safe_bottom_ = stage_off;
+                            set_exl3_linear_scratch_limit(d_scratch_bf16_, d_next_stage);
                         }
                     }
                 }
@@ -11715,17 +11986,24 @@ void NemoChonkEngine::run_block_multi(
             if (!rd_gate_fused_exl3 && bw.routed_down.is_exl3 &&
                 opus_k3_weight_ok(bw.routed_down.exl3, M, H, R_RES) &&
                 d_scratch_bf16_ != nullptr && x_rot_bytes_m + 4096ULL <= step1_sc_avail) {
-                launch_wide_res_read_rmsnorm(
-                    d_streams_, bw.attn_conn.read_logit, bw.attn_conn.norm_w,
-                    d_mixed_, M, H, R_RES, cfg_.norm_eps, stream_);
-                rd_k3_done = try_launch_opus_k3_wide_res_wht128(
-                    d_streams_, bw.shortcut_read_logit, bw.shortcut_norm_w,
-                    bw.routed_down.exl3.suh, reinterpret_cast<half*>(d_scratch_bf16_), d_sc_in_,
+                rd_k3_done = try_launch_opus_k3_dual_read(
+                    d_streams_, bw.attn_conn.read_logit, bw.attn_conn.norm_w, d_mixed_,
+                    bw.shortcut_read_logit, bw.shortcut_norm_w, bw.routed_down.exl3.suh,
+                    reinterpret_cast<half*>(d_scratch_bf16_), d_sc_in_,
                     M, H, R_RES, cfg_.norm_eps, stream_);
                 if (!rd_k3_done) {
                     launch_wide_res_read_rmsnorm(
+                        d_streams_, bw.attn_conn.read_logit, bw.attn_conn.norm_w,
+                        d_mixed_, M, H, R_RES, cfg_.norm_eps, stream_);
+                    rd_k3_done = try_launch_opus_k3_wide_res_wht128(
                         d_streams_, bw.shortcut_read_logit, bw.shortcut_norm_w,
-                        d_sc_in_, M, H, R_RES, cfg_.norm_eps, stream_);
+                        bw.routed_down.exl3.suh, reinterpret_cast<half*>(d_scratch_bf16_), d_sc_in_,
+                        M, H, R_RES, cfg_.norm_eps, stream_);
+                    if (!rd_k3_done) {
+                        launch_wide_res_read_rmsnorm(
+                            d_streams_, bw.shortcut_read_logit, bw.shortcut_norm_w,
+                            d_sc_in_, M, H, R_RES, cfg_.norm_eps, stream_);
+                    }
                 }
             } else {
                 launch_wide_res_dual_read_rmsnorm_local(
@@ -11819,17 +12097,32 @@ void NemoChonkEngine::run_block_multi(
             ? kv_prefetch_safe_bottom_
             : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
         if (dense_try_k3) {
-            launch_wide_res_write_fast(
-                d_streams_, d_sublayer_y_, nullptr,
-                bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
-                M, H, R_RES, stream_);
-            const bool use_k3_dense_nofuse =
+            const bool k3_nofuse_ok =
                 !has_dense_lora && bw.dense_w2.is_exl3 &&
-                opus_k3_ffn_pair_ok(bw.dense_w1.exl3, bw.dense_w2.exl3) &&
-                try_launch_opus_k3_wide_res_wht128(
+                opus_k3_ffn_pair_ok(bw.dense_w1.exl3, bw.dense_w2.exl3);
+            const bool k3_dual_ok =
+                has_dense_lora && (d_scratch_bf16_ != nullptr) && (x_rot_bytes_m + 4096ULL <= ffn_sc_avail);
+            const bool k3_read_done =
+                (k3_nofuse_ok || k3_dual_ok) &&
+                try_launch_opus_k3_write_read(
+                    d_streams_, d_sublayer_y_,
+                    bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
+                    bw.ffn_conn.read_logit, bw.ffn_conn.norm_w, bw.dense_w1.exl3.suh,
+                    k3_nofuse_ok ? reinterpret_cast<half*>(d_ffn_in_) : reinterpret_cast<half*>(d_scratch_bf16_),
+                    has_dense_w1_lora ? d_ffn_in_ : nullptr,
+                    M, H, R_RES, cfg_.norm_eps, stream_);
+            if (!k3_read_done) {
+                launch_wide_res_write_fast(
+                    d_streams_, d_sublayer_y_, nullptr,
+                    bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
+                    M, H, R_RES, stream_);
+            }
+            const bool use_k3_dense_nofuse =
+                k3_nofuse_ok &&
+                (k3_read_done || try_launch_opus_k3_wide_res_wht128(
                     d_streams_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
                     bw.dense_w1.exl3.suh, reinterpret_cast<half*>(d_ffn_in_), /*x_norm_out=*/nullptr,
-                    M, H, R_RES, cfg_.norm_eps, stream_);
+                    M, H, R_RES, cfg_.norm_eps, stream_));
             if (use_k3_dense_nofuse) {
                 if (prof_chunk_active_) prof_mark(kProfNorms);
                 launch_exl3_shexp_from_prerotated(
@@ -11843,12 +12136,11 @@ void NemoChonkEngine::run_block_multi(
             }
             half* k3_x_rot = reinterpret_cast<half*>(d_scratch_bf16_);
             const bool use_k3_dense_dual =
-                has_dense_lora && (d_scratch_bf16_ != nullptr) &&
-                (x_rot_bytes_m + 4096ULL <= ffn_sc_avail) &&
-                try_launch_opus_k3_wide_res_wht128(
+                k3_dual_ok &&
+                (k3_read_done || try_launch_opus_k3_wide_res_wht128(
                     d_streams_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
                     bw.dense_w1.exl3.suh, k3_x_rot, has_dense_w1_lora ? d_ffn_in_ : nullptr,
-                    M, H, R_RES, cfg_.norm_eps, stream_);
+                    M, H, R_RES, cfg_.norm_eps, stream_));
             if (!use_k3_dense_dual) {
                 launch_wide_res_read_rmsnorm(
                     d_streams_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
@@ -11861,10 +12153,15 @@ void NemoChonkEngine::run_block_multi(
                     reinterpret_cast<uint8_t*>(d_scratch_bf16_) + x_rot_bytes_m,
                     ffn_sc_avail - x_rot_bytes_m,
                     bw.dense_w1.exl3, d_ffn_inter_, M, stream_);
-                apply_runtime_lora_clamped_relu2_if_targeted(
-                    bw.lora_slot_dense_w1, d_ffn_in_, d_ffn_inter_, M, H, cfg_.hidden_dim,
-                    cfg_.squared_relu_tanh_clamp_scale);
-                launch_linear(bw.dense_w2, d_ffn_inter_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
+                if (!try_lora_relu2_wht_w2(
+                        bw.lora_slot_dense_w1, bw.lora_slot_dense_w2, bw.dense_w2,
+                        d_ffn_in_, d_ffn_inter_, d_sublayer_y_, M, H, cfg_.hidden_dim,
+                        ffn_sc_avail, /*lora_tmp_in_scratch=*/false)) {
+                    apply_runtime_lora_clamped_relu2_if_targeted(
+                        bw.lora_slot_dense_w1, d_ffn_in_, d_ffn_inter_, M, H, cfg_.hidden_dim,
+                        cfg_.squared_relu_tanh_clamp_scale);
+                    launch_linear(bw.dense_w2, d_ffn_inter_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
+                }
                 apply_runtime_lora_if_targeted(bw.lora_slot_dense_w2, d_ffn_inter_, d_sublayer_y_, M, cfg_.hidden_dim, H);
                 if (prof_chunk_active_) prof_mark(kProfDense);
                 emit_block_final_wr(d_sublayer_y_, nullptr, bw.ffn_conn);
@@ -11878,10 +12175,15 @@ void NemoChonkEngine::run_block_multi(
                 cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_, -1, d_ffn_inter_, ffn_sc_avail);
         } else {
             launch_linear(bw.dense_w1, d_ffn_in_, d_ffn_inter_, M, false, d_scratch_bf16_, cublas_, stream_);
-            apply_runtime_lora_clamped_relu2_if_targeted(
-                bw.lora_slot_dense_w1, d_ffn_in_, d_ffn_inter_, M, H, cfg_.hidden_dim,
-                cfg_.squared_relu_tanh_clamp_scale);
-            launch_linear(bw.dense_w2, d_ffn_inter_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
+            if (!try_lora_relu2_wht_w2(
+                    bw.lora_slot_dense_w1, bw.lora_slot_dense_w2, bw.dense_w2,
+                    d_ffn_in_, d_ffn_inter_, d_sublayer_y_, M, H, cfg_.hidden_dim,
+                    ffn_sc_avail, /*lora_tmp_in_scratch=*/false)) {
+                apply_runtime_lora_clamped_relu2_if_targeted(
+                    bw.lora_slot_dense_w1, d_ffn_in_, d_ffn_inter_, M, H, cfg_.hidden_dim,
+                    cfg_.squared_relu_tanh_clamp_scale);
+                launch_linear(bw.dense_w2, d_ffn_inter_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
+            }
             apply_runtime_lora_if_targeted(bw.lora_slot_dense_w2, d_ffn_inter_, d_sublayer_y_, M, cfg_.hidden_dim, H);
         }
         if (prof_chunk_active_) prof_mark(kProfDense);
@@ -11951,14 +12253,23 @@ void NemoChonkEngine::run_block_multi(
             cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_, -1, d_shexp_inter_, ffn_sc_avail);
     } else {
         launch_linear(bw.shexp_w1, d_ffn_in_, d_shexp_inter_, M, false, d_scratch_bf16_, cublas_, stream_);
-        apply_runtime_lora_clamped_relu2_if_targeted(
-            bw.lora_slot_shexp_w1, d_ffn_in_, d_shexp_inter_, M, H, sh_ff,
-            cfg_.squared_relu_tanh_clamp_scale);
-        launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, M, false, d_scratch_bf16_, cublas_, stream_);
+        if (!try_lora_relu2_wht_w2(
+                bw.lora_slot_shexp_w1, bw.lora_slot_shexp_w2, bw.shexp_w2,
+                d_ffn_in_, d_shexp_inter_, d_shexp_out_, M, H, sh_ff,
+                kv_prefetch_active_ ? kv_prefetch_safe_bottom_ : scratch_bf16_elems_ * sizeof(__nv_bfloat16),
+                /*lora_tmp_in_scratch=*/false)) {
+            apply_runtime_lora_clamped_relu2_if_targeted(
+                bw.lora_slot_shexp_w1, d_ffn_in_, d_shexp_inter_, M, H, sh_ff,
+                cfg_.squared_relu_tanh_clamp_scale);
+            launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, M, false, d_scratch_bf16_, cublas_, stream_);
+        }
         apply_runtime_lora_if_targeted(bw.lora_slot_shexp_w2, d_shexp_inter_, d_shexp_out_, M, sh_ff, H);
     }
     if (prof_chunk_active_) prof_mark(kProfDense);
 
+    if (kv_prefetch_active_ && moe_prefill_scratch_high_water(bw, M) > kv_prefetch_safe_bottom_) {
+        wait_clear_kv_prefetch();
+    }
     moe_pool_.finish_layer(spec.moe_ordinal, d_moe_in_, d_moe_out_, M, /*add_to_y=*/false,
                            d_scratch_bf16_, nullptr, cublas_, stream_, save_spec_hist);
     if (prof_chunk_active_) prof_mark(kProfMoe);
@@ -12082,17 +12393,32 @@ void NemoChonkEngine::run_block_superbatch(
                 bw.dense_w1.is_exl3 && opus_k3_weight_ok(bw.dense_w1.exl3, cm, H, R_RES);
             bool dense_k3_done = false;
             if (dense_try_k3) {
-                launch_wide_res_write_fast(
-                    d_streams_, d_sublayer_y_, nullptr,
-                    bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
-                    cm, H, R_RES, stream_);
-                const bool use_k3_dense_nofuse =
+                const bool k3_nofuse_ok =
                     !has_dense_lora && bw.dense_w2.is_exl3 &&
-                    opus_k3_ffn_pair_ok(bw.dense_w1.exl3, bw.dense_w2.exl3) &&
-                    try_launch_opus_k3_wide_res_wht128(
+                    opus_k3_ffn_pair_ok(bw.dense_w1.exl3, bw.dense_w2.exl3);
+                const bool k3_dual_ok =
+                    has_dense_lora && (d_scratch_bf16_ != nullptr) && (x_rot_bytes_cm + 4096ULL <= ffn_sc_avail);
+                const bool k3_read_done =
+                    (k3_nofuse_ok || k3_dual_ok) &&
+                    try_launch_opus_k3_write_read(
+                        d_streams_, d_sublayer_y_,
+                        bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
+                        bw.ffn_conn.read_logit, bw.ffn_conn.norm_w, bw.dense_w1.exl3.suh,
+                        k3_nofuse_ok ? reinterpret_cast<half*>(d_ffn_in_) : reinterpret_cast<half*>(d_scratch_bf16_),
+                        has_dense_w1_lora ? d_ffn_in_ : nullptr,
+                        cm, H, R_RES, cfg_.norm_eps, stream_);
+                if (!k3_read_done) {
+                    launch_wide_res_write_fast(
+                        d_streams_, d_sublayer_y_, nullptr,
+                        bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
+                        cm, H, R_RES, stream_);
+                }
+                const bool use_k3_dense_nofuse =
+                    k3_nofuse_ok &&
+                    (k3_read_done || try_launch_opus_k3_wide_res_wht128(
                         d_streams_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
                         bw.dense_w1.exl3.suh, reinterpret_cast<half*>(d_ffn_in_), /*x_norm_out=*/nullptr,
-                        cm, H, R_RES, cfg_.norm_eps, stream_);
+                        cm, H, R_RES, cfg_.norm_eps, stream_));
                 if (use_k3_dense_nofuse) {
                     if (prof_chunk_active_) prof_mark(kProfNorms);
                     launch_exl3_shexp_from_prerotated(
@@ -12103,12 +12429,11 @@ void NemoChonkEngine::run_block_superbatch(
                 } else {
                     half* k3_x_rot = reinterpret_cast<half*>(d_scratch_bf16_);
                     const bool use_k3_dense_dual =
-                        has_dense_lora && (d_scratch_bf16_ != nullptr) &&
-                        (x_rot_bytes_cm + 4096ULL <= ffn_sc_avail) &&
-                        try_launch_opus_k3_wide_res_wht128(
+                        k3_dual_ok &&
+                        (k3_read_done || try_launch_opus_k3_wide_res_wht128(
                             d_streams_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
                             bw.dense_w1.exl3.suh, k3_x_rot, has_dense_w1_lora ? d_ffn_in_ : nullptr,
-                            cm, H, R_RES, cfg_.norm_eps, stream_);
+                            cm, H, R_RES, cfg_.norm_eps, stream_));
                     if (!use_k3_dense_dual) {
                         launch_wide_res_read_rmsnorm(
                             d_streams_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
@@ -12121,10 +12446,15 @@ void NemoChonkEngine::run_block_superbatch(
                             reinterpret_cast<uint8_t*>(d_scratch_bf16_) + x_rot_bytes_cm,
                             ffn_sc_avail - x_rot_bytes_cm,
                             bw.dense_w1.exl3, d_ffn_inter_, cm, stream_);
-                        apply_runtime_lora_clamped_relu2_if_targeted(
-                            bw.lora_slot_dense_w1, d_ffn_in_, d_ffn_inter_, cm, H, cfg_.hidden_dim,
-                            cfg_.squared_relu_tanh_clamp_scale);
-                        launch_linear(bw.dense_w2, d_ffn_inter_, d_sublayer_y_, cm, false, d_scratch_bf16_, cublas_, stream_);
+                        if (!try_lora_relu2_wht_w2(
+                                bw.lora_slot_dense_w1, bw.lora_slot_dense_w2, bw.dense_w2,
+                                d_ffn_in_, d_ffn_inter_, d_sublayer_y_, cm, H, cfg_.hidden_dim,
+                                ffn_sc_avail, /*lora_tmp_in_scratch=*/false)) {
+                            apply_runtime_lora_clamped_relu2_if_targeted(
+                                bw.lora_slot_dense_w1, d_ffn_in_, d_ffn_inter_, cm, H, cfg_.hidden_dim,
+                                cfg_.squared_relu_tanh_clamp_scale);
+                            launch_linear(bw.dense_w2, d_ffn_inter_, d_sublayer_y_, cm, false, d_scratch_bf16_, cublas_, stream_);
+                        }
                         apply_runtime_lora_if_targeted(bw.lora_slot_dense_w2, d_ffn_inter_, d_sublayer_y_, cm, cfg_.hidden_dim, H);
                         dense_k3_done = true;
                     }
@@ -12145,10 +12475,15 @@ void NemoChonkEngine::run_block_superbatch(
                         cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, stream_, -1, d_ffn_inter_, ffn_sc_avail);
                 } else {
                     launch_linear(bw.dense_w1, d_ffn_in_, d_ffn_inter_, cm, false, d_scratch_bf16_, cublas_, stream_);
-                    apply_runtime_lora_clamped_relu2_if_targeted(
-                        bw.lora_slot_dense_w1, d_ffn_in_, d_ffn_inter_, cm, H, cfg_.hidden_dim,
-                        cfg_.squared_relu_tanh_clamp_scale);
-                    launch_linear(bw.dense_w2, d_ffn_inter_, d_sublayer_y_, cm, false, d_scratch_bf16_, cublas_, stream_);
+                    if (!try_lora_relu2_wht_w2(
+                            bw.lora_slot_dense_w1, bw.lora_slot_dense_w2, bw.dense_w2,
+                            d_ffn_in_, d_ffn_inter_, d_sublayer_y_, cm, H, cfg_.hidden_dim,
+                            ffn_sc_avail, /*lora_tmp_in_scratch=*/false)) {
+                        apply_runtime_lora_clamped_relu2_if_targeted(
+                            bw.lora_slot_dense_w1, d_ffn_in_, d_ffn_inter_, cm, H, cfg_.hidden_dim,
+                            cfg_.squared_relu_tanh_clamp_scale);
+                        launch_linear(bw.dense_w2, d_ffn_inter_, d_sublayer_y_, cm, false, d_scratch_bf16_, cublas_, stream_);
+                    }
                     apply_runtime_lora_if_targeted(bw.lora_slot_dense_w2, d_ffn_inter_, d_sublayer_y_, cm, cfg_.hidden_dim, H);
                 }
             }
@@ -12194,17 +12529,24 @@ void NemoChonkEngine::run_block_superbatch(
         if (!rd_gate_fused_exl3 && bw.routed_down.is_exl3 &&
             opus_k3_weight_ok(bw.routed_down.exl3, cm, H, R_RES) &&
             d_scratch_bf16_ != nullptr && x_rot_bytes_cm + 4096ULL <= step1_sc_avail) {
-            launch_wide_res_read_rmsnorm(
-                d_streams_, bw.attn_conn.read_logit, bw.attn_conn.norm_w,
-                d_mixed_, cm, H, R_RES, cfg_.norm_eps, stream_);
-            rd_k3_done = try_launch_opus_k3_wide_res_wht128(
-                d_streams_, bw.shortcut_read_logit, bw.shortcut_norm_w,
-                bw.routed_down.exl3.suh, reinterpret_cast<half*>(d_scratch_bf16_), d_sc_in_,
+            rd_k3_done = try_launch_opus_k3_dual_read(
+                d_streams_, bw.attn_conn.read_logit, bw.attn_conn.norm_w, d_mixed_,
+                bw.shortcut_read_logit, bw.shortcut_norm_w, bw.routed_down.exl3.suh,
+                reinterpret_cast<half*>(d_scratch_bf16_), d_sc_in_,
                 cm, H, R_RES, cfg_.norm_eps, stream_);
             if (!rd_k3_done) {
                 launch_wide_res_read_rmsnorm(
+                    d_streams_, bw.attn_conn.read_logit, bw.attn_conn.norm_w,
+                    d_mixed_, cm, H, R_RES, cfg_.norm_eps, stream_);
+                rd_k3_done = try_launch_opus_k3_wide_res_wht128(
                     d_streams_, bw.shortcut_read_logit, bw.shortcut_norm_w,
-                    d_sc_in_, cm, H, R_RES, cfg_.norm_eps, stream_);
+                    bw.routed_down.exl3.suh, reinterpret_cast<half*>(d_scratch_bf16_), d_sc_in_,
+                    cm, H, R_RES, cfg_.norm_eps, stream_);
+                if (!rd_k3_done) {
+                    launch_wide_res_read_rmsnorm(
+                        d_streams_, bw.shortcut_read_logit, bw.shortcut_norm_w,
+                        d_sc_in_, cm, H, R_RES, cfg_.norm_eps, stream_);
+                }
             }
         } else {
             launch_wide_res_dual_read_rmsnorm_local(
@@ -12259,58 +12601,12 @@ void NemoChonkEngine::run_block_superbatch(
     }
 
     // Step 2: Single wide MoE pass across ALL M_wide tokens (1x expert weight read per 1024 tokens!).
-    // Clear any cross-layer DSA host-KV prefetch into top of d_scratch_bf16_ ONLY if wide MoE's
-    // workspace watermark inside d_scratch_bf16_ would reach kv_prefetch_safe_bottom_.
-    // With fused W1->W2 (0 MiB d_a1_rot) + contiguous d_shared_big_, MoE fits inside d_shared_big_,
-    // keeping cross-layer host-KV prefetch active across wide MoE superbatches!
-    if (!disable_sb_kv_prefetch_fix_ && kv_prefetch_active_ && M_wide > max_chunk_) {
-        auto align256_kv = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
-        const int env_kg2_pf = std::clamp(resolve_int_env("NEFON_EXL3_KG2_PREFILL", 0), 0, 8);
-        const int e_max = std::max(1, cfg_.max_moe_num_experts());
-        const int ff_moe = cfg_.max_moe_expert_hidden_dim();
-        const size_t tp = size_t(M_wide) * size_t(K);
-        const bool moe_fused_pf =
-            moe_pool_.exl3_prefill_fused_w1w2() &&
-            (L == 768) && ((ff_moe & 127) == 0) &&
-            (e_max <= 1024) && (env_kg2_pf <= 1);
-        const int tile_m = moe_fused_pf ? 32 : 64;
-        const int tile_shift = moe_fused_pf ? 5 : 6;
-        const size_t mt = std::min(tp, size_t(e_max) + (tp >> tile_shift));
-        const size_t plan_b =
-            align256_kv(sizeof(int32_t)) +
-            3ULL * align256_kv(mt * sizeof(int32_t)) +
-            align256_kv(mt * size_t(tile_m) * sizeof(int32_t)) +
-            align256_kv(3ULL * sizeof(int32_t)) +
-            3ULL * align256_kv(mt * sizeof(int32_t));
-        size_t moe_total_ws = 0;
-        if (moe_fused_pf) {
-            if (moe_pool_.exl3_prefill_atomic_y()) {
-                moe_total_ws = plan_b + align256_kv(tp * size_t(L) * sizeof(half)) + (1ULL << 20);
-            } else {
-                moe_total_ws = plan_b + align256_kv(tp * sizeof(int32_t)) +
-                               align256_kv(tp * size_t(L) * sizeof(float)) + (2ULL << 20);
-            }
-        } else {
-            const int kg2 = (env_kg2_pf > 0) ? env_kg2_pf : ((M_wide <= 128) ? 2 : 1);
-            const int kg2_eff = std::min(kg2, std::max(1, ff_moe >> 7));
-            moe_total_ws = plan_b +
-                           align256_kv(tp * size_t(ff_moe) * sizeof(half)) +
-                           align256_kv(size_t(kg2_eff) * tp * size_t(L) * sizeof(float)) + (2ULL << 20);
-        }
-        size_t sb_prefix = 0;
-        if (d_shared_big_ != nullptr && d_scratch_bf16_ != nullptr) {
-            const uintptr_t sb_start = reinterpret_cast<uintptr_t>(d_shared_big_);
-            const uintptr_t sc_start = reinterpret_cast<uintptr_t>(d_scratch_bf16_);
-            if (sc_start >= sb_start && sc_start <= sb_start + shared_big_elems_ * sizeof(float) + 4096ULL) {
-                sb_prefix = static_cast<size_t>(sc_start - sb_start);
-            }
-        }
-        static const int env_exl3_cublas_sb = resolve_int_env("HF_EXL3_CUBLAS", 0);
-        static const bool env_rocb_g8_sb = resolve_bool_env("NEFON_MOE_EXL3_ROCB_G8", false);
-        const size_t moe_in_sc = (moe_total_ws > sb_prefix) ? (moe_total_ws - sb_prefix) : 0ULL;
-        if (env_exl3_cublas_sb > 0 || env_rocb_g8_sb || kv_prefetch_safe_bottom_ < moe_in_sc) {
-            wait_clear_kv_prefetch();
-        }
+    // Keep the cross-layer KV prefetch only if this layer's MoE workspace ends below the staged KV.
+    // NEFON_DISABLE_SUPERBATCH_KV_PREFETCH_FIX=1 always drops it here.
+    if (kv_prefetch_active_ &&
+        ((disable_sb_kv_prefetch_fix_ && M_wide > max_chunk_) ||
+         moe_prefill_scratch_high_water(bw, M_wide) > kv_prefetch_safe_bottom_)) {
+        wait_clear_kv_prefetch();
     }
     moe_pool_.begin_route_async(spec.moe_ordinal, d_topk_ids_, d_topk_weights_, M_wide, stream_, d_moe_in_, false);
     moe_pool_.finish_layer(spec.moe_ordinal, d_moe_in_, d_moe_out_, M_wide, /*add_to_y=*/false,
@@ -12439,10 +12735,15 @@ void NemoChonkEngine::run_block_superbatch(
             } else {
                 launch_linear(bw.shexp_w1, ffn_in_wide, shexp_inter_wide, M_wide, false, d_scratch_bf16_, cublas_, stream_);
             }
-            apply_runtime_lora_clamped_relu2_if_targeted(
-                bw.lora_slot_shexp_w1, ffn_in_wide, shexp_inter_wide, M_wide, H, sh_ff,
-                cfg_.squared_relu_tanh_clamp_scale, stream_, wide_lora_tmp);
-            launch_linear(bw.shexp_w2, shexp_inter_wide, shexp_out_wide, M_wide, false, d_scratch_bf16_, cublas_, stream_);
+            if (!try_lora_relu2_wht_w2(
+                    bw.lora_slot_shexp_w1, bw.lora_slot_shexp_w2, bw.shexp_w2,
+                    ffn_in_wide, shexp_inter_wide, shexp_out_wide, M_wide, H, sh_ff,
+                    step4_sc_avail, /*lora_tmp_in_scratch=*/true)) {
+                apply_runtime_lora_clamped_relu2_if_targeted(
+                    bw.lora_slot_shexp_w1, ffn_in_wide, shexp_inter_wide, M_wide, H, sh_ff,
+                    cfg_.squared_relu_tanh_clamp_scale, stream_, wide_lora_tmp);
+                launch_linear(bw.shexp_w2, shexp_inter_wide, shexp_out_wide, M_wide, false, d_scratch_bf16_, cublas_, stream_);
+            }
             apply_runtime_lora_if_targeted_stream(
                 bw.lora_slot_shexp_w2, shexp_inter_wide, shexp_out_wide, M_wide, sh_ff, H, stream_, wide_lora_tmp);
         }
@@ -12544,10 +12845,15 @@ void NemoChonkEngine::run_block_superbatch(
                 } else {
                     launch_linear(bw.shexp_w1, d_ffn_in_, d_shexp_inter_, cm, false, d_scratch_bf16_, cublas_, stream_);
                 }
-                apply_runtime_lora_clamped_relu2_if_targeted(
-                    bw.lora_slot_shexp_w1, d_ffn_in_, d_shexp_inter_, cm, H, sh_ff,
-                    cfg_.squared_relu_tanh_clamp_scale);
-                launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, cm, false, d_scratch_bf16_, cublas_, stream_);
+                if (!try_lora_relu2_wht_w2(
+                        bw.lora_slot_shexp_w1, bw.lora_slot_shexp_w2, bw.shexp_w2,
+                        d_ffn_in_, d_shexp_inter_, d_shexp_out_, cm, H, sh_ff,
+                        ffn_sc_avail, /*lora_tmp_in_scratch=*/false)) {
+                    apply_runtime_lora_clamped_relu2_if_targeted(
+                        bw.lora_slot_shexp_w1, d_ffn_in_, d_shexp_inter_, cm, H, sh_ff,
+                        cfg_.squared_relu_tanh_clamp_scale);
+                    launch_linear(bw.shexp_w2, d_shexp_inter_, d_shexp_out_, cm, false, d_scratch_bf16_, cublas_, stream_);
+                }
                 apply_runtime_lora_if_targeted(bw.lora_slot_shexp_w2, d_shexp_inter_, d_shexp_out_, cm, sh_ff, H);
             }
         }
