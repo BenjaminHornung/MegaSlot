@@ -2542,7 +2542,14 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 struct CohortFinish {
                     BatchCohortRegistry& reg;
                     std::shared_ptr<BatchCohortRegistry::Cohort> cohort;
-                    ~CohortFinish() { reg.complete(cohort, "batch cohort ended before completion"); }
+                    bool completed = false;
+                    void done(const char* err) {
+                        if (!completed) {
+                            completed = true;
+                            reg.complete(cohort, err);
+                        }
+                    }
+                    ~CohortFinish() { done("batch cohort ended before completion"); }
                 } cohort_finish{batch_cohorts_, cohort};
                 const std::vector<BatchCoalesceJob*> members =
                     batch_cohorts_.wait_and_close(cohort, cohort_cap, cancel_check, stop_requested_);
@@ -2550,7 +2557,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     cohort->close_tp - cohort_tp0).count());
                 if (members.size() >= 2) {
                     run_cohort_batch(members, cohort->close_tp);
-                    batch_cohorts_.complete(cohort, nullptr);
+                    cohort_finish.done(nullptr);
                     NemoChonkGenResult mine = std::move(job.result);
                     if (!job.error.empty()) throw std::runtime_error(job.error);
                     if (mine.preempted) gen_turn_guard.set_reason("preempted");

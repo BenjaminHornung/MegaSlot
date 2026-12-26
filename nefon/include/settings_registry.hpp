@@ -1095,6 +1095,13 @@ inline const std::vector<Spec>& registry() {
                         "W44-1: exact per-row candidate rescore in QFOLD Stage-2 (default 1 fixes cross-row WMMA mismatch; 0=legacy)"),
         detail::mk_bool("NEFON_DSA_MQA_WMMA_FAST_K4", "0",
                         "W44-4: opt-in zero-LDS v_perm_b32 K4 EDEN decode + hi0/hi1 half-split + 4-bank #3582-free WMMA FA2 prefill kernel (default 0 = legacy)"),
+        // ---- Wave-45: iu8 BK=64 K-loop interleave, FAST_K4 V lookahead, MTP dense FP8 ----
+        detail::mk_bool("NEFON_EXL3_MR_WHT_I8_INTERLEAVE", "0",
+                        "W45-1: opt-in Phase-3 interleaving inside iu8 BK=64 prefill GEMM K-loop (default 0 = legacy)"),
+        detail::mk_bool("NEFON_DSA_MQA_FAST_K4_VLOOKAHEAD", "1",
+                        "W45-2: 1-subtile V2 gather lookahead inside FAST_K4 WMMA FA2 prefill kernel (default 1; 0=non-lookahead)"),
+        detail::mk_int("NEFON_MTP_DENSE_FP8", "0", 0, 2,
+                       "W45-3: opt-in MXFP8 conversion for BF16 MTP dense weights (0=BF16 legacy, 1=routed_down+up, 2=+gate+idx_wk)"),
     };
     return reg;
 }

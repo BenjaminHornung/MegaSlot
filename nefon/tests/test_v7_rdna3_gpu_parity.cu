@@ -62,6 +62,14 @@
 //         - Tie-breaking, -INFINITY/NaN robustness, tail sentinel fill
 //         - vs FP64 CPU log_softmax: max_abs_err < 1e-4
 //
+//   (i) Group D — W45-2 FAST_K4 EDEN-Unbiased WMMA FA2 (nefon_core, M=32, H=16)
+//         - Explicitly sets NEFON_DSA_MQA_WMMA_FAST_K4=1 (leaves VLOOKAHEAD to env/default=1)
+//         - launch_dsa_sparse_mqa_k4v2 & launch_dsa_sparse_mqa_k4v2_dpos (n_splits=1)
+//         - Edge counts n_sel in {0, 1, 15, 16, 17, 127, 128, 129, 2048}
+//         - Empty first/mid/last subtiles, mixed -1/OOB keys, all-invalid row, mixed h_cnt,
+//           non-trivial d_head_alpha, shuffled topk_idx, and B-style remapped dpos layout
+//         - vs exact CPU FP64 EDEN ref: max_abs <= 1e-2, rel_l2 <= 5e-3, cos > 0.9999
+//
 // Labelled "gpu" in CMake so CPU-safe `ctest -LE gpu` excludes it.
 // ============================================================================
 
@@ -1863,6 +1871,218 @@ void test_dsa_w22_splitk_h32_eden_gpu_parity() {
     }
 }
 
+void test_dsa_w45_fast_k4_eden_gpu_parity() {
+    setenv("NEFON_DSA_MQA_WMMA_FAST_K4", "1", 1);
+    const char* vla_env = std::getenv("NEFON_DSA_MQA_FAST_K4_VLOOKAHEAD");
+    std::printf("\n=== (i) W45-2: FAST_K4 EDEN-Unbiased WMMA FA2 (M=32, H=16, D=256, VLOOKAHEAD=%s) ===\n",
+                (vla_env && vla_env[0]) ? vla_env : "1(default)");
+
+    constexpr int D = 256;
+    constexpr int M = 32;
+    constexpr int n_heads = 16;
+    constexpr int PAST_LEN = 4096;
+    constexpr int TOPK = 2048;
+    constexpr uint32_t LAYER_IDX = 13u;
+    constexpr int TOTAL_ROWS = PAST_LEN + M;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const std::array<int, 9> edge_counts = {0, 1, 15, 16, 17, 127, 128, 129, 2048};
+
+    CHECK(hf::nemochonk::compute_dsa_mqa_splits_bucketed(TOPK, M, D, n_heads) == 1);
+
+    std::mt19937 rng(20264502u);
+    std::normal_distribution<float> ndist(0.0f, 1.0f);
+
+    std::vector<float> h_k(static_cast<size_t>(TOTAL_ROWS) * D);
+    std::vector<float> h_v(static_cast<size_t>(TOTAL_ROWS) * D);
+    std::vector<float> h_q(static_cast<size_t>(M) * n_heads * D);
+    std::vector<float> h_alpha(n_heads);
+    for (float& x : h_k) x = ndist(rng);
+    for (float& x : h_v) x = ndist(rng);
+    for (float& x : h_q) x = ndist(rng);
+    for (int h = 0; h < n_heads; ++h) h_alpha[h] = 0.75f + 0.015f * static_cast<float>(h);
+
+    DevBuf<float> d_k(h_k.size());
+    DevBuf<float> d_v(h_v.size());
+    DevBuf<float> d_q(h_q.size());
+    DevBuf<float> d_alpha(h_alpha.size());
+    DevBuf<uint8_t> d_kv(static_cast<size_t>(TOTAL_ROWS) * eden_ref::kRowBytes);
+    DevBuf<float> d_out(static_cast<size_t>(M) * n_heads * D);
+    d_k.copy_from(h_k);
+    d_v.copy_from(h_v);
+    d_q.copy_from(h_q);
+    d_alpha.copy_from(h_alpha);
+    hf::nemochonk::launch_dsa_kv_quant_store_k4v2(
+        d_k.ptr, d_v.ptr, d_kv.ptr, 0, TOTAL_ROWS, TOTAL_ROWS, D, nullptr, true, LAYER_IDX);
+    HIP_CHECK(hipDeviceSynchronize());
+    const std::vector<uint8_t> h_kv = d_kv.copy_to_host();
+
+    const int32_t past_len_val = PAST_LEN;
+    DevBuf<int32_t> d_past(1u);
+    d_past.copy_from_ptr(&past_len_val, 1u);
+
+    for (int n_sel : edge_counts) {
+        std::vector<int32_t> h_topk(static_cast<size_t>(M) * TOPK, -1);
+        std::vector<int32_t> h_cnt(M, n_sel);
+        for (int m = 0; m < M; ++m) {
+            const int seq_len = PAST_LEN + m + 1;
+            int32_t* row = h_topk.data() + static_cast<size_t>(m) * TOPK;
+            if (n_sel > 0) {
+                std::vector<int32_t> perm(seq_len);
+                std::iota(perm.begin(), perm.end(), 0);
+                std::shuffle(perm.begin(), perm.end(), rng);
+                for (int i = 0; i < n_sel; ++i) row[i] = perm[i];
+            }
+            if (n_sel >= 16 && m == 0) {
+                for (int i = 0; i < 16; ++i) row[i] = -1; // empty first subtile (sub=0)
+            }
+            if (n_sel >= 64 && m == 1) {
+                for (int i = 48; i < 64; ++i) row[i] = -1; // empty middle subtile (sub=3)
+            }
+            if (n_sel >= 128 && m == 2) {
+                for (int i = 112; i < 128; ++i) row[i] = -1; // empty last subtile (sub=7)
+            }
+            if (n_sel >= 16 && m == 3) {
+                for (int i = 0; i < n_sel; ++i) {
+                    if ((i % 3) == 0) row[i] = -1;
+                    else if ((i % 7) == 0) row[i] = seq_len + 5; // OOB key
+                }
+            }
+            if (n_sel >= 1 && m == 4) {
+                for (int i = 0; i < n_sel; ++i) row[i] = -1; // all-invalid row
+            }
+            if (n_sel == 2048) {
+                if (m == 5) h_cnt[m] = 0;
+                else if (m == 6) h_cnt[m] = 129;
+                else if (m == 7) h_cnt[m] = 15;
+            }
+        }
+
+        DevBuf<int32_t> d_topk(h_topk.size());
+        DevBuf<int32_t> d_cnt(h_cnt.size());
+        d_topk.copy_from(h_topk);
+        d_cnt.copy_from(h_cnt);
+
+        const std::vector<double> ref = eden_ref::cpu_mqa_eden_fp64_ref(
+            h_q, h_kv, h_topk.data(), h_cnt.data(),
+            PAST_LEN, M, n_heads, TOPK, scale, LAYER_IDX, h_alpha.data());
+
+        HIP_CHECK(hipMemset(d_out.ptr, 0, d_out.count * sizeof(float)));
+        hf::nemochonk::launch_dsa_sparse_mqa_k4v2(
+            d_q.ptr, d_kv.ptr, d_topk.ptr, d_cnt.ptr, d_out.ptr,
+            PAST_LEN, M, n_heads, D, TOPK, scale, nullptr, d_alpha.ptr, true, LAYER_IDX);
+        HIP_CHECK(hipDeviceSynchronize());
+        const std::vector<float> got_e = d_out.copy_to_host();
+        const ErrorMetrics em_e = compute_metrics(got_e, ref);
+        const double cos_e = eden_ref::cosine_sim(got_e, ref);
+
+        HIP_CHECK(hipMemset(d_out.ptr, 0, d_out.count * sizeof(float)));
+        hf::nemochonk::launch_dsa_sparse_mqa_k4v2_dpos(
+            d_q.ptr, d_kv.ptr, d_topk.ptr, d_cnt.ptr, d_out.ptr,
+            d_past.ptr, 1, n_heads, D, TOPK, scale, nullptr,
+            M, nullptr, d_alpha.ptr, true, LAYER_IDX);
+        HIP_CHECK(hipDeviceSynchronize());
+        const std::vector<float> got_d = d_out.copy_to_host();
+        const ErrorMetrics em_d = compute_metrics(got_d, ref);
+        const double cos_d = eden_ref::cosine_sim(got_d, ref);
+
+        std::printf("  n_sel=%4d: eager(max=%.3e rel=%.3e cos=%.7f) dpos(max=%.3e rel=%.3e cos=%.7f)\n",
+                    n_sel, em_e.max_abs, em_e.rel_l2, cos_e, em_d.max_abs, em_d.rel_l2, cos_d);
+        CHECK(em_e.max_abs <= 1e-2);
+        CHECK(em_e.rel_l2 <= 5e-3);
+        CHECK(em_d.max_abs <= 1e-2);
+        CHECK(em_d.rel_l2 <= 5e-3);
+        if (n_sel == 0) {
+            CHECK(em_e.max_abs == 0.0);
+            CHECK(em_d.max_abs == 0.0);
+        } else {
+            CHECK(cos_e > 0.9999);
+            CHECK(cos_d > 0.9999);
+            // Verify all-invalid row m=4 outputs exact zeros.
+            double row4_max = 0.0;
+            for (int i = 0; i < n_heads * D; ++i) {
+                const size_t idx = static_cast<size_t>(4) * n_heads * D + i;
+                row4_max = std::max(row4_max, std::fabs(static_cast<double>(got_e[idx])));
+                row4_max = std::max(row4_max, std::fabs(static_cast<double>(got_d[idx])));
+            }
+            CHECK(row4_max == 0.0);
+        }
+    }
+
+    // Remapped dpos layout (M=32, H=16, n_splits=1) with poisoned 0x55 gap rows + mixed sparse/dense
+    {
+        constexpr int kPrefixMax = 1024;
+        constexpr int kSlotStride = 2688;
+        constexpr int kSlotUsable = 2560;
+        constexpr int kNumPhysRows = kPrefixMax + 4 * kSlotStride;
+        std::vector<uint8_t> h_kv_batch(static_cast<size_t>(kNumPhysRows) * eden_ref::kRowBytes, 0x55u);
+        std::memcpy(h_kv_batch.data(), h_kv.data(), static_cast<size_t>(kPrefixMax) * eden_ref::kRowBytes);
+        for (int slot = 0; slot < 4; ++slot) {
+            const int src_row = 1024 + slot * 128;
+            const size_t dst_off = static_cast<size_t>(kPrefixMax + slot * kSlotStride) * eden_ref::kRowBytes;
+            const size_t src_off = static_cast<size_t>(src_row) * eden_ref::kRowBytes;
+            std::memcpy(h_kv_batch.data() + dst_off, h_kv.data() + src_off,
+                        static_cast<size_t>(kSlotUsable) * eden_ref::kRowBytes);
+        }
+        DevBuf<uint8_t> d_kv_batch(h_kv_batch.size());
+        d_kv_batch.copy_from(h_kv_batch);
+
+        std::vector<int32_t> row_lens(M), prefix_lens(M), slot_phys_base(M), cnts(M, TOPK);
+        std::vector<int32_t> topk(static_cast<size_t>(M) * TOPK, -1);
+        for (int m = 0; m < M; ++m) {
+            const int slot = m & 3;
+            const int pfx = (slot == 0) ? 1024 : (slot == 1) ? 768 : (slot == 2) ? 896 : 640;
+            const int len = (slot == 3) ? 1280 : (2177 + slot * 313 + (m / 4) * 19);
+            prefix_lens[m] = pfx;
+            row_lens[m] = len;
+            slot_phys_base[m] = kPrefixMax + slot * kSlotStride;
+            if (len > TOPK) {
+                std::vector<int32_t> perm(len);
+                std::iota(perm.begin(), perm.end(), 0);
+                std::shuffle(perm.begin(), perm.end(), rng);
+                const int use_k = (m == 0) ? 0 : (m == 1) ? 15 : (m == 2) ? 129 : TOPK;
+                cnts[m] = use_k;
+                for (int i = 0; i < use_k; ++i) topk[static_cast<size_t>(m) * TOPK + i] = perm[i];
+                if (use_k >= 129) {
+                    for (int i = 0; i < 16; ++i) topk[static_cast<size_t>(m) * TOPK + i] = -1;
+                }
+            } else {
+                cnts[m] = len;
+            }
+        }
+        DevBuf<int32_t> d_topk(topk.size());
+        DevBuf<int32_t> d_cnts(cnts.size());
+        DevBuf<int32_t> d_rl(row_lens.size());
+        DevBuf<int32_t> d_pl(prefix_lens.size());
+        DevBuf<int32_t> d_sb(slot_phys_base.size());
+        d_topk.copy_from(topk);
+        d_cnts.copy_from(cnts);
+        d_rl.copy_from(row_lens);
+        d_pl.copy_from(prefix_lens);
+        d_sb.copy_from(slot_phys_base);
+
+        HIP_CHECK(hipMemset(d_out.ptr, 0, d_out.count * sizeof(float)));
+        hf::nemochonk::launch_dsa_sparse_mqa_k4v2_dpos(
+            d_q.ptr, d_kv_batch.ptr, d_topk.ptr, d_cnts.ptr, d_out.ptr,
+            d_past.ptr, 1, n_heads, D, TOPK, scale, nullptr,
+            M, nullptr, d_alpha.ptr, true, LAYER_IDX,
+            d_rl.ptr, d_pl.ptr, d_sb.ptr, kNumPhysRows);
+        HIP_CHECK(hipDeviceSynchronize());
+
+        const std::vector<float> got = d_out.copy_to_host();
+        const std::vector<double> ref = eden_ref::cpu_mqa_eden_fp64_ref(
+            h_q, h_kv_batch, topk.data(), cnts.data(),
+            PAST_LEN, M, n_heads, TOPK, scale, LAYER_IDX, h_alpha.data(),
+            row_lens.data(), prefix_lens.data(), slot_phys_base.data(), kNumPhysRows);
+        const ErrorMetrics em = compute_metrics(got, ref);
+        const double cos = eden_ref::cosine_sim(got, ref);
+        std::printf("  remap dpos M=32 H=16 S=1: max_abs=%.3e rel=%.3e cos=%.7f\n",
+                    em.max_abs, em.rel_l2, cos);
+        CHECK(em.max_abs <= 1e-2);
+        CHECK(em.rel_l2 <= 5e-3);
+        CHECK(cos > 0.9999);
+    }
+}
+
 // ============================================================================
 // Group C — GPU Top-K Logprobs (launch_extract_topk_logprobs, 176 B/row)
 // ============================================================================
@@ -1997,6 +2217,7 @@ int main() {
     test_wiener_gate_gpu_parity();
 #if defined(NEFON_V7_PARITY_LINK_NEFON_CORE)
     test_dsa_w22_splitk_h32_eden_gpu_parity();
+    test_dsa_w45_fast_k4_eden_gpu_parity();
     test_extract_topk_logprobs_gpu_parity();
 #else
     std::printf("\n[SKIP] Groups B & C require linking nefon_core with -DNEFON_V7_PARITY_LINK_NEFON_CORE=1\n");

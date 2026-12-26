@@ -317,6 +317,8 @@ public:
         double   verify_gpu_ms_by_m[16] = {};
         uint64_t mtp_kv_eager_calls = 0;
         double   mtp_kv_eager_ms = 0.0;
+        double   draft_gpu_ms = 0.0;           // W45-3: GPU-only (cudaEvent) time of the draft_mtp segments
+        uint64_t draft_graph_submissions = 0;  // W45-3: cudaGraphLaunch count in draft_mtp (V3/chain/per-step), not steps
     };
     bool dp_mtp_tree_enabled() const noexcept { return dp_mtp_tree_enabled_; }
     dp_tree::DpTreeTopoId dp_mtp_tree_topo_id() const noexcept { return dp_mtp_tree_policy_.current_topo_id(); }
@@ -2088,6 +2090,8 @@ private:
     MtpProfileStats mtp_prof_{};
     cudaEvent_t verify_prof_ev_start_ = nullptr;
     cudaEvent_t verify_prof_ev_end_ = nullptr;
+    cudaEvent_t draft_gpu_ev_start_ = nullptr; // W45-3: draft_mtp GPU-only bracket (created only under NEFON_MTP_PROFILE=1)
+    cudaEvent_t draft_gpu_ev_end_ = nullptr;
     bool verify_prof_ev_active_ = false;
     bool verify_prof_ev_end_recorded_ = false;
     int mtp_chain_k_ = 0; // 0 = auto (k_steps when spec_min<=0; env NEFON_NEMOCHONK_MTP_CHAIN_K)

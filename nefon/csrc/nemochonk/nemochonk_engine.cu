@@ -2991,6 +2991,8 @@ void NemoChonkEngine::dump_mtp_profile() const {
     const double ms_per_step = (p.draft_steps_run > 0) ? (p.draft_ms / double(p.draft_steps_run)) : 0.0;
     const double v_per_call  = (p.verify_calls > 0) ? (p.verify_ms / double(p.verify_calls)) : 0.0;
     const double vg_per_call = (p.verify_calls > 0) ? (p.verify_gpu_ms / double(p.verify_calls)) : 0.0;
+    const double gpu_per_call = (p.draft_calls > 0) ? (p.draft_gpu_ms / double(p.draft_calls)) : 0.0;
+    const double gpu_per_step = (p.draft_steps_run > 0) ? (p.draft_gpu_ms / double(p.draft_steps_run)) : 0.0;
     std::string by_m;
     for (int m = 0; m < 16; ++m) {
         if (p.verify_calls_by_m[m] == 0) continue;
@@ -3001,15 +3003,17 @@ void NemoChonkEngine::dump_mtp_profile() const {
         by_m += item;
     }
     std::fprintf(stderr,
-        "[nemochonk][mtp-prof] turbo_v3=%d bellman=%d v3_launches=%llu v3_skipped=%llu | draft_calls=%llu steps_run=%llu emitted=%llu draft=%.1fms (%.2fms/call %.2fms/step) | sl_ref=%llu (%.1fms) | verify_calls=%llu acc=%llu verify=%.1fms (%.2fms/call) verify_gpu=%.1fms (%.2fms/call) | kv_eager=%llu (%.1fms) by_m=[%s]\n",
+        "[nemochonk][mtp-prof] turbo_v3=%d bellman=%d v3_launches=%llu v3_skipped=%llu | draft_calls=%llu steps_run=%llu graph_subs=%llu emitted=%llu draft=%.1fms (%.2fms/call %.2fms/step) draft_gpu=%.1fms (%.2fms/call %.2fms/step) | sl_ref=%llu (%.1fms) | verify_calls=%llu acc=%llu verify=%.1fms (%.2fms/call) verify_gpu=%.1fms (%.2fms/call) | kv_eager=%llu (%.1fms) by_m=[%s]\n",
         turbochip_v3_enabled_ ? 1 : 0,
         turbochip_v3_bellman_ ? 1 : 0,
         static_cast<unsigned long long>(turbo_v3_launches_),
         static_cast<unsigned long long>(turbo_v3_steps_skipped_),
         static_cast<unsigned long long>(p.draft_calls),
         static_cast<unsigned long long>(p.draft_steps_run),
+        static_cast<unsigned long long>(p.draft_graph_submissions),
         static_cast<unsigned long long>(p.draft_emitted),
         p.draft_ms, ms_per_call, ms_per_step,
+        p.draft_gpu_ms, gpu_per_call, gpu_per_step,
         static_cast<unsigned long long>(p.shortlist_refreshes),
         p.shortlist_ms,
         static_cast<unsigned long long>(p.verify_calls),
@@ -3809,6 +3813,8 @@ void NemoChonkEngine::release() {
     }
     if (verify_prof_ev_start_) { (void)cudaEventDestroy(verify_prof_ev_start_); verify_prof_ev_start_ = nullptr; }
     if (verify_prof_ev_end_)   { (void)cudaEventDestroy(verify_prof_ev_end_);   verify_prof_ev_end_ = nullptr; }
+    if (draft_gpu_ev_start_) { (void)cudaEventDestroy(draft_gpu_ev_start_); draft_gpu_ev_start_ = nullptr; }
+    if (draft_gpu_ev_end_)   { (void)cudaEventDestroy(draft_gpu_ev_end_);   draft_gpu_ev_end_ = nullptr; }
     verify_prof_ev_active_ = false;
     verify_prof_ev_end_recorded_ = false;
     d_pf_tok_ids_ = nullptr;
@@ -6296,7 +6302,21 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         mtp_.idx_q_in_norm_b  = upload_f32(p + "attention.indexer.q_input_norm.bias", size_t(H));
         mtp_.idx_wq_b         = upload_matrix_auto(p + "attention.indexer.wq_b",
                                                    cfg_.mtp_dsa_n_heads * cfg_.mtp_dsa_head_dim, H, q_dsa_and_mtp_lin);
-        mtp_.idx_wk           = upload_matrix_auto(p + "attention.indexer.wk", cfg_.mtp_dsa_head_dim, H, false);
+        // W45-3: NEFON_MTP_DENSE_FP8 opt-in MXFP8 conversion for the BF16 MTP dense tensors.
+        //   0 = legacy BF16 (bit-identical default); 1 = routed_down + routed_up (-4.57 MB/step, the
+        //   safe pair per Astra #8 s3); 2 = + gate (can reorder top experts) + idx_wk (changes future
+        //   sparse candidates) (-6.48 MB/step). Modes 1/2 carry no bit-exactness claim.
+        const int mtp_dense_fp8 = std::clamp(resolve_int_env("NEFON_MTP_DENSE_FP8", 0), 0, 2);
+        const bool mtp_fp8_routed    = (mtp_dense_fp8 >= 1);   // routed_down + routed_up
+        const bool mtp_fp8_gate_idx  = (mtp_dense_fp8 >= 2);   // gate + idx_wk
+        if (mtp_dense_fp8 > 0) {
+            std::fprintf(stderr,
+                "[nemochonk] W45-3: NEFON_MTP_DENSE_FP8=%d -> MXFP8 for MTP %s%s (BF16 legacy off; A/B acceptance/KL vs =0)\n",
+                mtp_dense_fp8,
+                mtp_fp8_routed ? "routed_down+routed_up" : "-",
+                mtp_fp8_gate_idx ? "+gate+idx_wk" : "");
+        }
+        mtp_.idx_wk           = upload_matrix_auto(p + "attention.indexer.wk", cfg_.mtp_dsa_head_dim, H, mtp_fp8_gate_idx);
         mtp_.idx_weights_proj = upload_matrix_auto(p + "attention.indexer.weights_proj", cfg_.mtp_dsa_n_heads, H, false);
         mtp_.idx_k_norm_w     = upload_f32(p + "attention.indexer.k_norm.weight", size_t(cfg_.mtp_dsa_head_dim));
         mtp_.idx_k_norm_b     = upload_f32(p + "attention.indexer.k_norm.bias", size_t(cfg_.mtp_dsa_head_dim));
@@ -6311,7 +6331,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                     ? (p + "gate")
                     : (p + "feed_forward.gate");
             mtp_.num_experts = detect_gate_num_experts(mtp_gate_pfx, cfg_.moe_num_experts);
-            mtp_.gate = upload_matrix_auto(mtp_gate_pfx, mtp_.num_experts, H, false);
+            mtp_.gate = upload_matrix_auto(mtp_gate_pfx, mtp_.num_experts, H, mtp_fp8_gate_idx);
             const std::string mtp_bias_key = st_.has_tensor(p + "router_biases")
                 ? (p + "router_biases")
                 : (p + "feed_forward.router_biases");
@@ -6320,9 +6340,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 moe_router_biases_host[size_t(cfg_.num_moe_layers)] =
                     read_f32_host(mtp_bias_key, size_t(mtp_.num_experts));
             }
-            mtp_.routed_down = upload_matrix_auto(p + "routed_expert_down_proj", cfg_.moe_latent_dim, H, false);
+            mtp_.routed_down = upload_matrix_auto(p + "routed_expert_down_proj", cfg_.moe_latent_dim, H, mtp_fp8_routed);
             mtp_.routed_norm = upload_f32(p + "routed_expert_norm.weight", size_t(cfg_.moe_latent_dim));
-            mtp_.routed_up   = upload_matrix_auto(p + "routed_expert_up_proj", H, cfg_.moe_latent_dim, false);
+            mtp_.routed_up   = upload_matrix_auto(p + "routed_expert_up_proj", H, cfg_.moe_latent_dim, mtp_fp8_routed);
             mtp_.shexp_w1    = upload_matrix_auto(p + "shared_experts.w1", sh_ff, H, q_ffn_and_shexp);
             mtp_.shexp_w2    = upload_matrix_auto(p + "shared_experts.w2", H, sh_ff, q_ffn_and_shexp);
             mtp_has_moe_experts =
@@ -23872,6 +23892,41 @@ int NemoChonkEngine::draft_mtp(
             mtp_prof_.draft_ms += std::chrono::duration<double, std::milli>(dprof_t1 - dprof_t0).count();
         }
     };
+    // W45-3: GPU-only cudaEvent bracket around every GPU segment of this call (V3 graph, chain
+    // graph, per-step graph, eager step body). Events exist only under NEFON_MTP_PROFILE=1 (0
+    // events / 0 overhead otherwise), are never recorded while the stream is capturing a graph,
+    // and each end-event is evaluated after the segment's existing host sync (no extra blocking).
+    if (mtp_profile_enabled_) {
+        if (!draft_gpu_ev_start_) HF_CUDA_CHECK(cudaEventCreate(&draft_gpu_ev_start_));
+        if (!draft_gpu_ev_end_)   HF_CUDA_CHECK(cudaEventCreate(&draft_gpu_ev_end_));
+    }
+    const bool draft_gpu_prof = mtp_profile_enabled_ && draft_gpu_ev_start_ && draft_gpu_ev_end_;
+    bool draft_gpu_active = false;
+    auto draft_gpu_begin = [&]() {
+        draft_gpu_active = false;
+        if (!draft_gpu_prof) return;
+#if defined(__HIP_PLATFORM_AMD__)
+        hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(stream_, &cap) != hipSuccess || cap != hipStreamCaptureStatusNone) return;
+#else
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream_, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return;
+#endif
+        HF_CUDA_CHECK(cudaEventRecord(draft_gpu_ev_start_, stream_));
+        draft_gpu_active = true;
+    };
+    auto draft_gpu_end = [&]() {
+        if (draft_gpu_active) HF_CUDA_CHECK(cudaEventRecord(draft_gpu_ev_end_, stream_));
+    };
+    auto draft_gpu_accum = [&]() {   // after the segment's cudaStreamSynchronize
+        if (!draft_gpu_active) return;
+        draft_gpu_active = false;
+        (void)cudaEventSynchronize(draft_gpu_ev_end_);
+        float gpu_ms = 0.0f;
+        if (cudaEventElapsedTime(&gpu_ms, draft_gpu_ev_start_, draft_gpu_ev_end_) == cudaSuccess) {
+            mtp_prof_.draft_gpu_ms += static_cast<double>(gpu_ms);
+        }
+    };
     // Mark MTP KV & indexer rows written by this draft step loop dirty before any launch.
     dirty_kv_write(0, 0, mtp_kv_pos_, k_steps);
 
@@ -24619,7 +24674,10 @@ int NemoChonkEngine::draft_mtp(
                 v3_entry->banned_tok2 = greedy_banned_tok2_;
             }
             v3_entry->last_use = ++turbo_v3_graph_clock_;
+            draft_gpu_begin();
             HF_CUDA_CHECK(cudaGraphLaunch(v3_entry->exec, stream_));
+            draft_gpu_end();
+            if (mtp_profile_enabled_) ++mtp_prof_.draft_graph_submissions;
             if (d0 == 0 && len >= 1) {
                 mtp_row0_valid_pos_ = mtp_kv_pos_;
                 mtp_row0_valid_tok_ = last_token;
@@ -24628,6 +24686,7 @@ int NemoChonkEngine::draft_mtp(
                 h_turbo_v3_ctrl_, d_turbo_v3_ctrl_, sizeof(TurboV3DraftCtrl),
                 cudaMemcpyDeviceToHost, stream_));
             HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            draft_gpu_accum();
 
             const int steps_ran = std::clamp(int(h_turbo_v3_ctrl_->steps_run), 0, len);
             const int skipped = std::max(0, len - steps_ran);
@@ -24767,7 +24826,10 @@ int NemoChonkEngine::draft_mtp(
                 c_entry->banned_tok2 = greedy_banned_tok2_;
             }
             c_entry->last_use = ++mtp_chain_graph_clock_;
+            draft_gpu_begin();
             HF_CUDA_CHECK(cudaGraphLaunch(c_entry->exec, stream_));
+            draft_gpu_end();
+            if (mtp_profile_enabled_) ++mtp_prof_.draft_graph_submissions;
             if (d0 == 0 && len >= 1) {
                 mtp_row0_valid_pos_ = mtp_kv_pos_;
                 mtp_row0_valid_tok_ = last_token;
@@ -24785,6 +24847,7 @@ int NemoChonkEngine::draft_mtp(
                 h_draft_pairs_, d_draft_pairs_, size_t(len) * sizeof(DraftOutPair),
                 cudaMemcpyDeviceToHost, stream_));
             HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            draft_gpu_accum();
 
             bool stop = false;
             for (int s = 0; s < len; ++s) {
@@ -24883,16 +24946,21 @@ int NemoChonkEngine::draft_mtp(
                 d_entry->banned_tok2 = greedy_banned_tok2_;
             }
             d_entry->last_use = ++mtp_draft_graph_clock_;
+            draft_gpu_begin();
             HF_CUDA_CHECK(cudaGraphLaunch(d_entry->exec, stream_));
+            draft_gpu_end();
+            if (mtp_profile_enabled_) ++mtp_prof_.draft_graph_submissions;
             ++mtp_graph_launches_;
             if (mtp_has_moe_pool) {
                 moe_pool_.record_m1_exl3_full_vram_stats();
             }
         } else {
+            draft_gpu_begin();
             HF_CUDA_CHECK(cudaMemcpyAsync(d_mixed_, h_emb_buf_, size_t(H) * sizeof(float),
                                           cudaMemcpyHostToDevice, stream_));
             emit_mtp_step_body(g_idx, kv_pos, /*graph_mode=*/false, false, false, 1,
                                d_draft_pair_, d_mtp_pos_, nullptr, d);
+            draft_gpu_end();
         }
         ++prof_steps_this_call;
 
@@ -24907,6 +24975,7 @@ int NemoChonkEngine::draft_mtp(
                                           cudaMemcpyDeviceToHost, stream_));
             HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
         }
+        draft_gpu_accum();
         const int rc = process_draft_pair(d, pair);
         if (rc < 0) {
             record_draft_prof();

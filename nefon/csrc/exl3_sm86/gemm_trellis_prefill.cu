@@ -5726,6 +5726,15 @@ static inline bool exl3_mr_wht_i8_bk32_enabled() {
     return en;
 }
 
+// W45-1: Opt-in BK=64 interleave (default 0 = 100% bit-identical legacy Phase 1->2->3 schedule).
+static inline bool exl3_mr_wht_i8_interleave_enabled() {
+    static const bool en = []() {
+        const char* s = hf::env::get("NEFON_EXL3_MR_WHT_I8_INTERLEAVE");
+        return (s && s[0] != '\0' && s[0] != '0');
+    }();
+    return en;
+}
+
 template <bool HI>
 __device__ __forceinline__ uint32_t exl3_mul1_direct_u8_val(uint32_t s) {
     const uint32_t x = exl3_mul1_hash_u16<HI>(s);
@@ -6436,7 +6445,7 @@ struct alignas(16) Exl3MrWhtIu8Bm256Smem {
 //   - TheRock #10885 split-barrier: Phase 1 loads -> Phase 2 pure 32x v_wmma_i32_16x16x16_iu8 -> Phase 3 unpack+store
 //   - 0/64 #3582 4-bank collisions (v[0:63] / v[66:81] / v[83:98]) and 0 spills!
 //   - No centering / no col_mean / no mean_y_mu: exact z_w cancellation via row_sum_xq[m].
-template <int K_BITS, bool MULTI_OUT, bool OUT_FP32, bool OUT_BF16 = false>
+template <int K_BITS, bool MULTI_OUT, bool OUT_FP32, bool OUT_BF16 = false, bool INTERLEAVE = false>
 __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
     const int8_t* __restrict__ x_q_i8,
     const float* __restrict__ s_x,
@@ -6591,7 +6600,11 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
         exl3_mr_wht_swz_c16(l16, 3),
     };
 
-    auto compute_k64_tile = [&](int cur) {
+    const int n_k64 = K / BK;
+    uint4 a_pf[2];
+    uint32_t d0[2], d1[2], d2[2], d3[2];
+
+    auto compute_k64_tile_stage = [&]<bool STAGE>(int cur, int nxt) {
         i8x16_t fa0[2], fa1[2];
         i8x16_t fb[4];
         fa0[0] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][ar0][a_ks_off[0]]);
@@ -6624,12 +6637,19 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
             else if (ks == 1) run_ks.template operator()<1>();
             else if (ks == 2) run_ks.template operator()<2>();
             else run_ks.template operator()<3>();
+            if constexpr (STAGE) {
+                if (ks == 2) {
+                    // W45-1 (Astra #8 §1): B[cur] for ks==2 is dead and B[cur] for ks==3
+                    // is loaded after staging so fb[0..3] regs are freed before unpack.
+                    // Writes land strictly in nxt = cur^1; cta_lds_barrier() stays after ks==3.
+                    asm volatile("" ::: "memory");
+                    store_a_tile(nxt, a_pf);
+                    unpack_store_b_tile(nxt, d0, d1);
+                }
+            }
         }
     };
 
-    const int n_k64 = K / BK;
-    uint4 a_pf[2];
-    uint32_t d0[2], d1[2], d2[2], d3[2];
     if (n_k64 > 0) {
         issue_b_loads(0, d0, d1, d2, d3);
         issue_a_loads(0, a_pf);
@@ -6646,15 +6666,20 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
             issue_a_loads(kb_idx + 1, a_pf);
             // TheRock #10885 barrier: prevent MachineSink from dragging loads/unpacks into WMMA block.
             asm volatile("" ::: "memory");
-            // Phase 2: Pure cur IU8 WMMA compute phase (global loads fly behind 32 WMMAs!).
-            compute_k64_tile(cur);
-            asm volatile("" ::: "memory");
-            // Phase 3: Unpack (shfl + sad_u8 + b32 pack) + LDS store for nxt.
-            store_a_tile(nxt, a_pf);
-            unpack_store_b_tile(nxt, d0, d1);
+            if constexpr (INTERLEAVE) {
+                // Phase 2+3 interleaved: ks=0..2 -> store_a(nxt)+unpack_store_b(nxt) -> ks=3 -> barrier.
+                compute_k64_tile_stage.template operator()<true>(cur, nxt);
+            } else {
+                // Legacy Phase 2: Pure cur IU8 WMMA compute phase (global loads fly behind 32 WMMAs!).
+                compute_k64_tile_stage.template operator()<false>(cur, nxt);
+                asm volatile("" ::: "memory");
+                // Legacy Phase 3: Unpack (shfl + sad_u8 + b32 pack) + LDS store for nxt.
+                store_a_tile(nxt, a_pf);
+                unpack_store_b_tile(nxt, d0, d1);
+            }
             cta_lds_barrier();
         }
-        compute_k64_tile((n_k64 - 1) & 1);
+        compute_k64_tile_stage.template operator()<false>((n_k64 - 1) & 1, 0);
         cta_lds_barrier();
     }
 
@@ -6750,7 +6775,7 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
     }
 }
 
-template <int K_BITS, bool OUT_FP32>
+template <int K_BITS, bool OUT_FP32, bool INTERLEAVE = false>
 __global__ __launch_bounds__(512, 2)
 void exl3_prefill_gemm_hip_mr_wht_iu8_kernel(
     const int8_t* __restrict__ x_q_i8,
@@ -6775,12 +6800,12 @@ void exl3_prefill_gemm_hip_mr_wht_iu8_kernel(
     const int tile_m = first_m + (in_group % cur_gm);
     const int tile_n = in_group / cur_gm;
     __shared__ Exl3MrWhtIu8Bm256Smem smem;
-    exl3_mr_wht_iu8_bm256_body<K_BITS, false, OUT_FP32, false>(
+    exl3_mr_wht_iu8_bm256_body<K_BITS, false, OUT_FP32, false, INTERLEAVE>(
         x_q_i8, s_x, row_sum_xq, trellis, svh, y_f32, y_f16,
         tile_m * 256, tile_n * 128, M, K, N, y_row_stride, smem);
 }
 
-template <int K_BITS, bool OUT_BF16>
+template <int K_BITS, bool OUT_BF16, bool INTERLEAVE = false>
 __global__ __launch_bounds__(512, 2)
 void exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel(
     Exl3MrWhtMultiArgs args, int M, int K
@@ -6805,13 +6830,13 @@ void exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel(
     }
     __shared__ Exl3MrWhtIu8Bm256Smem smem;
     const int bn = (tile_n - args.blk128_off[p]) * 128;
-    exl3_mr_wht_iu8_bm256_body<K_BITS, true, false, OUT_BF16>(
+    exl3_mr_wht_iu8_bm256_body<K_BITS, true, false, OUT_BF16, INTERLEAVE>(
         args.x_q[p], args.s_x[p], args.row_sum[p], args.trellis[p], args.svh[p],
         args.y_f32[p], args.y_f16[p], tile_m_eff * 256, bn, M, K, args.out_n[p],
         args.y_row_stride[p], smem);
 }
 
-template <bool OUT_BF16>
+template <bool OUT_BF16, bool INTERLEAVE = false>
 __global__ __launch_bounds__(512, 2)
 void exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel(
     Exl3MrWhtMultiArgs args, int M, int K
@@ -6837,7 +6862,7 @@ void exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel(
     __shared__ Exl3MrWhtIu8Bm256Smem smem;
     const int bn = (tile_n - args.blk128_off[p]) * 128;
     auto run = [&]<int B>() {
-        exl3_mr_wht_iu8_bm256_body<B, true, false, OUT_BF16>(
+        exl3_mr_wht_iu8_bm256_body<B, true, false, OUT_BF16, INTERLEAVE>(
             args.x_q[p], args.s_x[p], args.row_sum[p], args.trellis[p], args.svh[p],
             args.y_f32[p], args.y_f16[p], tile_m_eff * 256, bn, M, K, args.out_n[p],
             args.y_row_stride[p], smem);
@@ -7001,6 +7026,18 @@ bool launch_exl3_linear_prefill_budget_prequant_i8(
                     y_f32, nullptr, M, w.in_features, w.out_features, y_row_stride);
             } else {
                 exl3_prefill_gemm_hip_mr_wht_iu8_bk32_kernel<B, false><<<g_iu8, 512, 0, stream>>>(
+                    x_q_i8, s_x, row_sum_xq, w.trellis, w.svh,
+                    nullptr, y_f16, M, w.in_features, w.out_features, y_row_stride);
+            }
+            return;
+        }
+        if (exl3_mr_wht_i8_interleave_enabled()) {
+            if (out_fp32) {
+                exl3_prefill_gemm_hip_mr_wht_iu8_kernel<B, true, true><<<g_iu8, 512, 0, stream>>>(
+                    x_q_i8, s_x, row_sum_xq, w.trellis, w.svh,
+                    y_f32, nullptr, M, w.in_features, w.out_features, y_row_stride);
+            } else {
+                exl3_prefill_gemm_hip_mr_wht_iu8_kernel<B, false, true><<<g_iu8, 512, 0, stream>>>(
                     x_q_i8, s_x, row_sum_xq, w.trellis, w.svh,
                     nullptr, y_f16, M, w.in_features, w.out_features, y_row_stride);
             }
@@ -7842,6 +7879,16 @@ static bool launch_exl3_prefill_multi_4out_impl(
                     } else {
                         exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_bk32_kernel<8, OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
                     }
+                } else if (exl3_mr_wht_i8_interleave_enabled()) {
+                    if (has_mixed_bits) {
+                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel<OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
+                    } else if (base_bits == 4) {
+                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<4, OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
+                    } else if (base_bits == 5) {
+                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<5, OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
+                    } else {
+                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<8, OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
+                    }
                 } else if (has_mixed_bits) {
                     exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel<OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
                 } else if (base_bits == 4) {
@@ -8076,6 +8123,16 @@ static bool launch_exl3_prefill_multi_4out_prequant_i8_impl(
             exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_bk32_kernel<5, OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
         } else {
             exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_bk32_kernel<8, OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
+        }
+    } else if (exl3_mr_wht_i8_interleave_enabled()) {
+        if (has_mixed_bits) {
+            exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel<OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
+        } else if (base_bits == 4) {
+            exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<4, OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
+        } else if (base_bits == 5) {
+            exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<5, OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
+        } else {
+            exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<8, OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
         }
     } else if (has_mixed_bits) {
         exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel<OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
