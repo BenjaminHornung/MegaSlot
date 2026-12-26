@@ -1428,11 +1428,26 @@ void MuseGlimmerHttpServer::batch_loop() {
                 size_t best_gpu_lcp = 0;
                 size_t best_gpu_raw = 0;
                 bool best_gpu_clamped = false;
+                // Track the idle warm slot with the largest history for prefix-diff diagnostics
+                // (captured before any slot reset/restore overwrites its token history).
+                int diag_s = -1;
+                size_t diag_hist_len = 0;
+                size_t diag_raw_lcp = 0;
+                int diag_cpos = 0;
+                int diag_p_end = 0;
                 for (int s = 0; s < max_slots; ++s) {
                     if (slots[static_cast<size_t>(s)].occupied) continue;
                     size_t raw_lcp = 0;
                     bool clamped = false;
                     const size_t lcp = compute_lcp_for_slot(s, pids, raw_lcp, clamped);
+                    const size_t hlen = engine_.slot_history(s).size();
+                    if (hlen >= 1024 && (diag_s < 0 || hlen > diag_hist_len)) {
+                        diag_s = s;
+                        diag_hist_len = hlen;
+                        diag_raw_lcp = raw_lcp;
+                        diag_cpos = engine_.slot_pos(s);
+                        diag_p_end = engine_.slot_photon_compressed_end(s);
+                    }
                     if (lcp > best_gpu_lcp) {
                         best_gpu_lcp = lcp;
                         best_gpu_raw = raw_lcp;
@@ -1597,6 +1612,18 @@ void MuseGlimmerHttpServer::batch_loop() {
                     --active_count;
                 } else {
                     const size_t prev_hist = engine_.slot_history(chosen_s).size();
+                    // Snapshot small token window around diag_raw_lcp before chosen_s is mutated.
+                    std::vector<int64_t> diag_h_win;
+                    size_t diag_win_start = 0;
+                    if (diag_s >= 0) {
+                        const auto& dh = engine_.slot_history(diag_s);
+                        diag_win_start = (diag_raw_lcp > 6) ? (diag_raw_lcp - 6) : 0;
+                        const size_t eh = std::min(dh.size(), diag_raw_lcp + 6);
+                        if (diag_win_start < eh) {
+                            diag_h_win.assign(dh.begin() + static_cast<ptrdiff_t>(diag_win_start),
+                                              dh.begin() + static_cast<ptrdiff_t>(eh));
+                        }
+                    }
                     const auto t_prep0 = std::chrono::steady_clock::now();
                     size_t hit_lcp = 0;
                     size_t raw_lcp_used = best_gpu_raw;
@@ -1768,6 +1795,53 @@ void MuseGlimmerHttpServer::batch_loop() {
                     r->res.prefix_hit = hit_lcp;
                     r->res.prefix_miss_reason = hf::classify_prefix_miss_reason(
                         prev_hist, raw_lcp_used, hit_lcp, swa_clamped, false, false, false, host_restored);
+                    {
+                        const char* pd_env = std::getenv("NEFON_PREFIX_DIFF_LOG");
+                        const bool force_diff_log = (pd_env && pd_env[0] != '\0' && std::atoi(pd_env) != 0);
+                        if (diag_s >= 0 && (hit_lcp + 2048 < diag_hist_len || force_diff_log)) {
+                            auto fmt_toks = [&](const int64_t* ptr, size_t n) {
+                                std::string out;
+                                for (size_t i = 0; i < n; ++i) {
+                                    const int64_t tid = ptr[i];
+                                    if (tid < 0 || tid >= vocab_size) {
+                                        char buf[32];
+                                        std::snprintf(buf, sizeof(buf), "<vis:%llx>",
+                                                      static_cast<unsigned long long>(tid));
+                                        out += buf;
+                                    } else {
+                                        std::string s = tok_.decode_one(tid, false);
+                                        for (char ch : s) {
+                                            if (ch == '\n') out += "\\n";
+                                            else if (ch == '\r') out += "\\r";
+                                            else if (ch == '\t') out += "\\t";
+                                            else out.push_back(ch);
+                                        }
+                                    }
+                                }
+                                if (out.size() > 96) out.resize(96);
+                                return out;
+                            };
+                            const std::string ctx_h = fmt_toks(diag_h_win.data(), diag_h_win.size());
+                            const size_t ep = std::min(pids.size(), diag_raw_lcp + 6);
+                            const std::string ctx_p = (diag_win_start < ep)
+                                ? fmt_toks(pids.data() + diag_win_start, ep - diag_win_start)
+                                : std::string();
+                            const std::string snippet =
+                                "rid=" + std::to_string(r->rid) +
+                                " slot=" + std::to_string(diag_s) +
+                                " hist=" + std::to_string(diag_hist_len) +
+                                " prompt=" + std::to_string(pids.size()) +
+                                " raw_lcp=" + std::to_string(diag_raw_lcp) +
+                                " hit=" + std::to_string(hit_lcp) +
+                                " cpos=" + std::to_string(diag_cpos) +
+                                " p_end=" + std::to_string(diag_p_end) +
+                                " vis=" + std::to_string((r->visual_spans ? r->visual_spans->size() : 0)) +
+                                " h=[" + ctx_h + "] p=[" + ctx_p + "]";
+                            std::fprintf(stderr, "[PrefixDiff] %s\n", snippet.c_str());
+                            std::lock_guard<std::mutex> dlk(stats_mtx_);
+                            last_prefix_diff_snippet_ = snippet;
+                        }
+                    }
                     as.prefill_offset = hit_lcp;
                     as.prefilling = true;
                     as.prefill_tap_start = pids.size();
@@ -1996,6 +2070,10 @@ void MuseGlimmerHttpServer::batch_loop() {
                             /*max_pin_tokens=*/4096));
                 }
                 engine_.set_cancel_check(r->should_abort);
+                engine_.set_prefill_progress_cb([&](int64_t done_raw) {
+                    active_seq_len_.store(static_cast<int>(done_raw), std::memory_order_relaxed);
+                    active_kv_used_tokens_.store(engine_.used_kv_tokens(), std::memory_order_relaxed);
+                });
                 const auto t0 = std::chrono::steady_clock::now();
                 int32_t tok = engine_.prefill_slot(
                     prefill_slot_idx,
@@ -2019,6 +2097,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                             pin_fixed_frame_tool_schemas(engine_, tok_, prefill_slot_idx, pids);
                     }
                 }
+                engine_.set_prefill_progress_cb({});
                 engine_.set_cancel_check({});
                 const auto t1 = std::chrono::steady_clock::now();
                 as.prefill_ms_acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -3507,8 +3586,13 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                         [&](int64_t id) { return tok_.decode_one(id, false); },
                         /*front_exact_tokens=*/512));
             }
+            engine_.set_prefill_progress_cb([&](int64_t done_raw) {
+                active_seq_len_.store(static_cast<int>(done_raw), std::memory_order_relaxed);
+                active_kv_used_tokens_.store(engine_.used_kv_tokens(), std::memory_order_relaxed);
+            });
             engine_.prefill_slot(0, prompt_ids.data() + res.prefix_hit, head_no_tap, nullptr,
                                  prompt_ids.data() + res.prefix_hit + head_no_tap, tap_window);
+            engine_.set_prefill_progress_cb({});
             index_slot_bloom_spill(engine_, tok_, 0, prompt_ids);
             if (engine_.fixed_frame_enabled() && res.prefix_hit == 0) {
                 maybe_rehydrate_fixed_frame_slot(engine_, tok_, 0, prompt_ids);

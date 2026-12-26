@@ -67,6 +67,12 @@ public:
     void reset();
 
     void set_cancel_check(std::function<bool()> fn) { cancel_check_ = std::move(fn); }
+    void set_prefill_progress_cb(std::function<void(int64_t)> fn) { prefill_progress_cb_ = std::move(fn); }
+    int slot_photon_compressed_end(int slot) const {
+        return (slot >= 0 && slot < static_cast<int>(slot_photon_compressed_end_.size()))
+                   ? slot_photon_compressed_end_[static_cast<size_t>(slot)]
+                   : 0;
+    }
 
     // Rewind or reuse prefix of `history_ids_` up to `new_pos`.
     // Returns true if prefix up to `new_pos` was safely preserved without reset.
@@ -588,6 +594,7 @@ private:
         size_t elem_bytes, bool to_host);
 
     std::function<bool()> cancel_check_;
+    std::function<void(int64_t)> prefill_progress_cb_;
 
     bool use_m1_graph_ = true;
     cudaGraphExec_t m1_graph_argmax_ = nullptr;

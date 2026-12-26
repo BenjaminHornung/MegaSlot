@@ -4410,6 +4410,9 @@ int32_t MuseGlimmerEngine::prefill_slot(
                             slot_swa_pos_[size_t(slot)] += c;
                         }
                         off += c;
+                        if (prefill_progress_cb_) {
+                            prefill_progress_cb_(static_cast<int64_t>(raw_pos + off));
+                        }
                     }
                     return tok_out;
                 };
@@ -4457,6 +4460,9 @@ int32_t MuseGlimmerEngine::prefill_slot(
                                     compact_fixed_frame_slot(slot, wc);
                                 }
                                 forward_photon_chunk(h_tokens + head + (w + wo) * C, wc, C, slot);
+                                if (prefill_progress_cb_) {
+                                    prefill_progress_cb_(static_cast<int64_t>(photon_raw_base + head + (w + wo + wc) * C));
+                                }
                             }
                             w = w_end;
                         }
@@ -4480,6 +4486,9 @@ int32_t MuseGlimmerEngine::prefill_slot(
                         }
                         forward_photon_chunk(h_tokens + head + off, wc, C, slot);
                         off += wc * C;
+                        if (prefill_progress_cb_) {
+                            prefill_progress_cb_(static_cast<int64_t>(photon_raw_base + head + off));
+                        }
                         if (cancel_check_ && cancel_check_()) return 0;
                     }
                 }
@@ -4502,6 +4511,9 @@ int32_t MuseGlimmerEngine::prefill_slot(
                         last_tok = forward_chunk(h_tokens + head + mid_aligned + off, c, is_last, is_last ? h_logits_out : nullptr,
                                                  nullptr, nullptr, 0, slot, nullptr);
                         off += c;
+                        if (prefill_progress_cb_) {
+                            prefill_progress_cb_(static_cast<int64_t>(photon_raw_base + head + mid_aligned + off));
+                        }
                         if (rem_aligned > 0 && off == rem_aligned && off < rem_tail) {
                             save_slot_prefill_checkpoint(slot);
                         }
@@ -4535,6 +4547,9 @@ int32_t MuseGlimmerEngine::prefill_slot(
             slot_logical_pos_[size_t(slot)] += chunk;
             if (size_t(slot) < slot_swa_pos_.size()) slot_swa_pos_[size_t(slot)] += chunk;
             offset += chunk;
+            if (prefill_progress_cb_) {
+                prefill_progress_cb_(static_cast<int64_t>(slot_history_[size_t(slot)].size()));
+            }
             if (!is_last && cancel_check_ && cancel_check_()) {
                 return 0;
             }
@@ -4557,6 +4572,9 @@ int32_t MuseGlimmerEngine::prefill_slot(
         last_tok = forward_chunk(h_tokens + offset, chunk, is_last, is_last ? h_logits_out : nullptr,
                                  nullptr, nullptr, 0, slot, nullptr);
         offset += chunk;
+        if (prefill_progress_cb_) {
+            prefill_progress_cb_(static_cast<int64_t>(slot_history_[size_t(slot)].size()));
+        }
         if (aligned_end > 0 && offset == aligned_end && offset < num_tokens) {
             save_slot_prefill_checkpoint(slot);
         }
