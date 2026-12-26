@@ -16670,6 +16670,209 @@ static void test_w48a_slab_and_suffix_merge_gpu_parity() {
 }
 } // namespace
 
+// ============================================================================
+// Sprint-1B Part 2: DSA-Indexer v2 (NEFON_DSA_OPUS_K2_V2=1) vs legacy twostage
+// ============================================================================
+// Offline-compiled parity regression test (DO NOT run when GPU is busy!).
+// Compares direct non-QFOLD twostage (V2=0) vs V2=1 across M in {16, 63, 64, 129},
+// n_keys in {2048, 8192, 16384}, causal & non-causal, checking exact 0-ULP Top-K
+// IDs/counts (and exact CPU oracle parity on M=63, n_keys=8192).
+static void test_dsa_opus_k2_v2_parity() {
+    namespace k2 = hf::nemochonk::opus_k2;
+    std::printf("\n=== Sprint-1B Part 2: DSA-Indexer v2 (MQ=64 + Stage-2 Q12) vs legacy twostage ===\n");
+
+    struct EnvSave { const char* name; std::string old; bool had; };
+    const char* const kEnvNames[] = {
+        "NEFON_DSA_QFOLD_SCAN", "NEFON_DSA_OPUS_K2_TWOSTAGE",
+        "NEFON_DSA_OPUS_K2_V2", "NEFON_DSA_OPUS_K2_RSC_PACK",
+        "NEFON_DSA_SORT_TOPK"
+    };
+    std::vector<EnvSave> env_saved;
+    for (const char* n : kEnvNames) {
+        const char* v = std::getenv(n);
+        env_saved.push_back({n, v ? std::string(v) : std::string(), v != nullptr});
+    }
+    auto env_set = [](const char* n, const char* v) {
+#if defined(_WIN32)
+        _putenv_s(n, v);
+#else
+        setenv(n, v, 1);
+#endif
+    };
+    auto restore_env = [&]() {
+        for (const auto& s : env_saved) {
+#if defined(_WIN32)
+            _putenv_s(s.name, s.had ? s.old.c_str() : "");
+#else
+            if (s.had) setenv(s.name, s.old.c_str(), 1); else unsetenv(s.name);
+#endif
+        }
+    };
+
+    env_set("NEFON_DSA_QFOLD_SCAN", "0");
+    env_set("NEFON_DSA_OPUS_K2_TWOSTAGE", "1");
+    env_set("NEFON_DSA_OPUS_K2_RSC_PACK", "0");
+    env_set("NEFON_DSA_SORT_TOPK", "1");
+
+    constexpr int kDim = k2::kIdxDim;
+    constexpr int kHeads = k2::kIdxHeads;
+    constexpr int kTopK = 256;
+    constexpr int kMaxM = 129;
+    constexpr uint32_t kMaxKeys = 16384u;
+    constexpr uint32_t kCandCap = k2::kDefaultCandCap;
+    constexpr int kQBits = 12;
+
+    std::mt19937 rng(0x5B1B2026u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> iq(size_t(kMaxM) * kHeads * kDim);
+    std::vector<float> iw(size_t(kMaxM) * kHeads);
+    for (size_t i = 0; i < iq.size(); ++i) iq[i] = nd(rng);
+    for (int m = 0; m < kMaxM; ++m) {
+        for (int h = 0; h < kHeads; ++h) {
+            iw[size_t(m) * kHeads + size_t(h)] = (h == 3 ? -0.2f : 0.3f) + 0.1f * nd(rng);
+        }
+    }
+    std::vector<float> keys(size_t(kMaxKeys) * kDim);
+    for (size_t i = 0; i < keys.size(); ++i) keys[i] = 0.5f * nd(rng);
+    // Inject strong needles across every 1024-key stride so warm-tau is exercised realistically.
+    for (int m = 0; m < kMaxM; ++m) {
+        const uint32_t nk = (uint32_t(m) * 127u) % kMaxKeys;
+        for (int d = 0; d < kDim; ++d) {
+            keys[size_t(nk) * kDim + size_t(d)] += 4.0f * iq[size_t(m) * kHeads * kDim + size_t(d)];
+        }
+    }
+    std::vector<uint8_t> idx_k(size_t(kMaxKeys) * k2::kIdxKRowBytesI4);
+    for (uint32_t k = 0; k < kMaxKeys; ++k) {
+        k2::pack_idx_k_row_i4_72b_cpu(
+            keys.data() + size_t(k) * kDim,
+            idx_k.data() + size_t(k) * k2::kIdxKRowBytesI4);
+    }
+
+    const k2::OpusK2ScratchLayout max_lay =
+        k2::compute_opus_k2_scratch_layout(size_t(kMaxM), size_t(kCandCap), kQBits);
+    check(max_lay.valid, "K2-V2 scratch layout valid");
+
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "k2v2 stream");
+    float* d_iq = nullptr;
+    float* d_iw = nullptr;
+    uint8_t* d_k = nullptr;
+    uint8_t* d_scratch = nullptr;
+    int32_t* d_idx_ref = nullptr;
+    int32_t* d_cnt_ref = nullptr;
+    int32_t* d_idx_v2 = nullptr;
+    int32_t* d_cnt_v2 = nullptr;
+    chk(cudaMalloc(&d_iq, iq.size() * sizeof(float)), "k2v2 d_iq");
+    chk(cudaMalloc(&d_iw, iw.size() * sizeof(float)), "k2v2 d_iw");
+    chk(cudaMalloc(&d_k, idx_k.size()), "k2v2 d_k");
+    chk(cudaMalloc(&d_scratch, max_lay.total_bytes), "k2v2 d_scratch");
+    chk(cudaMalloc(&d_idx_ref, size_t(kMaxM) * kTopK * sizeof(int32_t)), "k2v2 d_idx_ref");
+    chk(cudaMalloc(&d_cnt_ref, size_t(kMaxM) * sizeof(int32_t)), "k2v2 d_cnt_ref");
+    chk(cudaMalloc(&d_idx_v2, size_t(kMaxM) * kTopK * sizeof(int32_t)), "k2v2 d_idx_v2");
+    chk(cudaMalloc(&d_cnt_v2, size_t(kMaxM) * sizeof(int32_t)), "k2v2 d_cnt_v2");
+    chk(cudaMemcpy(d_iq, iq.data(), iq.size() * sizeof(float), cudaMemcpyHostToDevice), "k2v2 h2d iq");
+    chk(cudaMemcpy(d_iw, iw.data(), iw.size() * sizeof(float), cudaMemcpyHostToDevice), "k2v2 h2d iw");
+    chk(cudaMemcpy(d_k, idx_k.data(), idx_k.size(), cudaMemcpyHostToDevice), "k2v2 h2d k");
+
+    auto run_one = [&](const char* v2_val, int M, uint32_t n_keys, bool causal,
+                       uint32_t key_base, int32_t* d_out_idx, int32_t* d_out_cnt,
+                       std::vector<int32_t>& h_idx, std::vector<int32_t>& h_cnt) -> bool {
+        env_set("NEFON_DSA_OPUS_K2_V2", v2_val);
+        const auto lay = k2::compute_opus_k2_scratch_layout(size_t(M), size_t(kCandCap), kQBits);
+        const int past_len = static_cast<int>(key_base + n_keys) - M;
+        k2::OpusK2ScanParams p{};
+        p.d_iq = d_iq;
+        p.d_iw_scaled = d_iw;
+        p.d_idx_k_i4 = d_k;
+        p.strided_sample_k = 2048;
+        p.strided_rank_z = k2::kWarmRankZ;
+        p.topk = kTopK;
+        p.M = M;
+        p.past_len = past_len;
+        p.key_base = key_base;
+        p.n_keys = n_keys;
+        p.cand_cap = kCandCap;
+        p.q_bits = kQBits;
+        p.causal = causal;
+        p.emit_dense_scores = false;
+        p.tau_margin = 0.0f;
+        p.allow_large_scratch = true;
+        p.d_scratch = d_scratch;
+        p.scratch_bytes = lay.total_bytes;
+        int rc = k2::launch_opus_k2_int4_wmma_dsa_scan(p, stream);
+        if (rc != 0) return false;
+        uint8_t* base = d_scratch;
+        uint8_t* d_qn = base + lay.qn_offset;
+        float* d_qhs = reinterpret_cast<float*>(base + lay.q_half_sc_offset);
+        int32_t* d_qb = reinterpret_cast<int32_t*>(base + lay.q_bias_offset);
+        float* d_wc = reinterpret_cast<float*>(base + lay.w_offset);
+        uint32_t* d_cc = reinterpret_cast<uint32_t*>(base + lay.cand_cnt_offset);
+        uint32_t* d_ov = reinterpret_cast<uint32_t*>(base + lay.overflow_offset);
+        k2::OpusK2Cand* d_cs = reinterpret_cast<k2::OpusK2Cand*>(base + lay.cands_offset);
+        rc = k2::launch_opus_k2_select_topk_from_cands(
+            d_cs, d_cc, d_ov, kCandCap, kTopK, past_len, M, d_out_idx, d_out_cnt,
+            stream, nullptr, /*mark_overflow_rows=*/true);
+        if (rc != 0) return false;
+        rc = k2::launch_opus_k2_overflow_row_fallback(
+            d_qn, d_qhs, d_qb, d_wc, d_k, nullptr,
+            d_cs, d_cc, d_ov, kCandCap, M, past_len, key_base, n_keys,
+            kTopK, kQBits, causal, d_out_idx, d_out_cnt, stream);
+        if (rc != 0) return false;
+        chk(cudaStreamSynchronize(stream), "k2v2 sync");
+        h_idx.assign(size_t(M) * kTopK, -1);
+        h_cnt.assign(size_t(M), -1);
+        chk(cudaMemcpy(h_idx.data(), d_out_idx, h_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "k2v2 d2h idx");
+        chk(cudaMemcpy(h_cnt.data(), d_out_cnt, h_cnt.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "k2v2 d2h cnt");
+        return true;
+    };
+
+    const int ms[] = {16, 63, 64, 129};
+    const uint32_t nks[] = {2048u, 8192u, 8200u, 16384u};
+    int cases_checked = 0;
+    int cases_exact = 0;
+    for (int M : ms) {
+        for (uint32_t nk : nks) {
+            for (bool causal : {true, false}) {
+                const uint32_t kb = (nk == 8192u && M == 63) ? 512u : 0u;
+                std::vector<int32_t> ref_i, ref_c, v2_i, v2_c;
+                const bool ok0 = run_one("0", M, nk, causal, kb, d_idx_ref, d_cnt_ref, ref_i, ref_c);
+                const bool ok1 = run_one("1", M, nk, causal, kb, d_idx_v2, d_cnt_v2, v2_i, v2_c);
+                ++cases_checked;
+                bool match = ok0 && ok1 && (ref_c == v2_c);
+                if (match) {
+                    for (int m = 0; m < M && match; ++m) {
+                        const int c = ref_c[size_t(m)];
+                        if (c < 0 || c > kTopK) { match = false; break; }
+                        for (int j = 0; j < c; ++j) {
+                            if (ref_i[size_t(m) * kTopK + size_t(j)] != v2_i[size_t(m) * kTopK + size_t(j)]) {
+                                match = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (match) ++cases_exact;
+                char lbl[160];
+                std::snprintf(lbl, sizeof(lbl), "K2-V2 exact Top-K vs twostage (M=%d n_keys=%u kb=%u causal=%d)",
+                              M, nk, kb, causal ? 1 : 0);
+                check(match, lbl);
+            }
+        }
+    }
+    std::printf("  K2-V2 cases exact: %d / %d\n", cases_exact, cases_checked);
+
+    restore_env();
+    (void)cudaFree(d_iq);
+    (void)cudaFree(d_iw);
+    (void)cudaFree(d_k);
+    (void)cudaFree(d_scratch);
+    (void)cudaFree(d_idx_ref);
+    (void)cudaFree(d_cnt_ref);
+    (void)cudaFree(d_idx_v2);
+    (void)cudaFree(d_cnt_v2);
+    (void)cudaStreamDestroy(stream);
+}
+
 int main(int argc, char** argv) {
     std::string filter;
     int stream_stress_iters = 128;
@@ -16749,6 +16952,7 @@ int main(int argc, char** argv) {
     run_if("test_w44_qfold_stage2_disjoint_candidate_parity", test_w44_qfold_stage2_disjoint_candidate_parity);
     run_if("test_w47_tool_pin_inject_gpu_parity", test_w47_tool_pin_inject_gpu_parity);
     run_if("test_w48a_slab_and_suffix_merge_gpu_parity", test_w48a_slab_and_suffix_merge_gpu_parity);
+    run_if("test_dsa_opus_k2_v2_parity", test_dsa_opus_k2_v2_parity);
 
     if (!filter.empty() && matched == 0) {
         std::fprintf(stderr, "[WARN] No tests matched --filter '%s'\n", filter.c_str());

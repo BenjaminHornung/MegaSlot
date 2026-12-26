@@ -1135,6 +1135,9 @@ inline const std::vector<Spec>& registry() {
                         "W46-RSC-PACK: opt-in wave-compacted Q12 rescore in opus_k2_twostage_q8_scan_kernel (default 0 = legacy faster on gfx1100; 1=experimental)"),
         detail::mk_bool("NEFON_EXL3_MR_WHT_I8_EPI2", "1",
                         "W46-EPI2: 2-pass full-width BM=256 epilogue in MR-WHT-I8 prefill GEMM (default 1, 0-ULP; 0=legacy 4-pass)"),
+        // ---- Sprint-1B Part 2: DSA-Indexer v2 (MQ=64 shared key tile + decoupled Stage-2 Q12) ----
+        detail::mk_bool("NEFON_DSA_OPUS_K2_V2", "0",
+                        "Sprint-1B: opt-in DSA-Indexer v2 (MQ=64 key-sharing pure-WMMA Stage-1 + decoupled coalesced Stage-2 Q12 rescore, 0-FN, 0-ULP, 0 MiB VRAM delta; default 0)"),
     };
     return reg;
 }

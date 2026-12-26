@@ -232,6 +232,23 @@ inline bool opus_k2_twostage_env_enabled() noexcept {
     return opus_k2_parse_bool_str(std::getenv("NEFON_DSA_OPUS_K2_TWOSTAGE"), true);
 }
 
+// Minimum query count for DSA-Indexer v2 (MQ=64 key-sharing Stage-1 + decoupled Stage-2 Q12).
+inline constexpr int kOpusK2V2MinQueries = 16;
+
+// Default OFF (0). Opt-in via NEFON_DSA_OPUS_K2_V2=1 (Sprint-1B Part 2):
+//   - Stage 1 (MQ=64, 256 threads = 8 warps = 4 qblocks x 2 key-subtiles):
+//     cooperatively loads each 32-key strip ONCE into double-buffered LDS (4x lower
+//     key HBM traffic and 4x fewer k_l2 norm computations vs legacy twostage), runs
+//     pure Q8+k_l2 WMMA with ZERO inline Q12 rescore, and writes surviving (q, k)
+//     pairs into caller-owned d_cands (0 MiB extra VRAM!).
+//   - Stage 2 (1 Wave32 per query row, LDS-cached 912 B qn12/meta/w):
+//     reads survivors coalesced at 100% lane utilization, computes exact 0-ULP
+//     Q12 scores matching k2_wmma_score_tile_loaded<12>, and compacts keepers
+//     in-place into d_cands with exact cand_cnt / overflow semantics (0-FN).
+inline bool opus_k2_v2_env_enabled() noexcept {
+    return opus_k2_parse_bool_str(std::getenv("NEFON_DSA_OPUS_K2_V2"), false);
+}
+
 // ============================================================================
 // Wave-28 #5 (W29-B3): Q-FOLD-EXACT 4->1 linear-indexer fast-path gates
 // ============================================================================
