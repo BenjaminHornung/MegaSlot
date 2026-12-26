@@ -800,7 +800,10 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
                          "[Engine] KVarN KV mode (%s): disabling INT8-only Tier2/DFly2/ModeB (PrefixRing, PHOTON Mode-A & DFlash-2 supported)\n",
                          kvarn::kvarn_mode_name(kv_mode));
         }
-        cfg_.alloc_tier2_cold_kv = false;
+        if (cfg_.alloc_tier2_cold_kv) {
+            cfg_.alloc_tier2_cold_kv = false;
+            cfg_.vram_kv_cap_override = 0;
+        }
         cfg_.load_dfly2          = false;
         cfg_.photon_mode_b       = false;
         lazy_max_triggers_       = 0;
@@ -940,8 +943,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
                 req_batch = std::atoi(env_mb);
             }
         }
-        const bool batch_supported = (kv_mode == kvarn::KVarNMode::OFF) &&
-                                     !cfg_.photon_mode_b && !cfg_.alloc_tier2_cold_kv &&
+        const bool batch_supported = !cfg_.photon_mode_b && !cfg_.alloc_tier2_cold_kv &&
                                      host_dma_.has_disjoint_heads();
         if (!batch_supported) {
             max_batch_slots_ = 1;
@@ -953,7 +955,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
             }
             max_batch_slots_ = std::clamp(req_batch, 1, MAX_BATCH_SLOTS);
             const size_t scratch_needed = desired_scratch_bytes;
-            const size_t per_slot_bytes = 128ULL << 20; // ~123.1 MiB + alignment
+            const size_t per_slot_bytes = (kv_mode != kvarn::KVarNMode::OFF) ? (136ULL << 20) : (128ULL << 20); // ~123.1 MiB + optional 7.5 MiB KVarN sink/tail
             const size_t min_kv_bytes   = 512ULL << 20;
             while (max_batch_slots_ > 1) {
                 const size_t rem = arena_.capacity() - arena_.used();
@@ -1056,7 +1058,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     }
 
     // 7. Claim 100% of remaining GPU VRAM for Dedicated QSA Paged KV Cache Pool (Arena Partition 6)
-    kv_.init_from_remaining_arena(arena_, kv_mode);
+    kv_.init_from_remaining_arena(arena_, kv_mode, max_batch_slots_);
     if (cfg_.vram_kv_cap_override > 0 && cfg_.vram_kv_cap_override < kv_.max_tokens) {
         const int capped_pages = std::max(1, cfg_.vram_kv_cap_override / QsaPagedKvCache::PAGE_SIZE);
         kv_.num_pages  = capped_pages;
@@ -1197,6 +1199,7 @@ void HyperFoldEngine::capture_batch_graph(int B, int is_sparse) {
     qsa_bd.d_kv_base      = d_batch_pkt_->kv_base;
     qsa_bd.d_idx_raw_ptrs = d_batch_pkt_->idx_raw_ptrs;
     qsa_bd.slot_kv_cap    = slot_kv_cap_;
+    qsa_bd.d_slot_ids     = d_batch_pkt_->slot_ids;
 
     for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
         if (l == ModelConfig::PLE_LAYER_IDX) {
@@ -2369,7 +2372,7 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
                     d_mixed_, lw.qsa, ModelConfig::qsa_layer_ordinal(l),
                     kv_, past_len, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_,
                     nullptr, false, cublas_, false, nullptr, nullptr, nullptr,
-                    nullptr, kv_base_offset, es.qsa_idx_raw);
+                    nullptr, kv_base_offset, es.qsa_idx_raw, -1, slot);
             } else {
                 launch_gdn_forward(
                     d_mixed_, lw.gdn, ModelConfig::gdn_layer_ordinal(l),
@@ -2409,6 +2412,161 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
     return last_logits_ptr;
 }
 
+int HyperFoldEngine::begin_slot_prefill_with_prefix_cache(
+    int slot,
+    const int64_t* tokens,
+    int M,
+    int pinned_prefix,
+    Hash128 tenant_salt,
+    Hash128& out_cur_hash
+) {
+    out_cur_hash = Hash128{};
+    if (!initialized_ || M <= 0) return 0;
+    if (slot < 0 || slot >= max_batch_slots_) {
+        throw std::runtime_error("begin_slot_prefill_with_prefix_cache: invalid slot " + std::to_string(slot));
+    }
+    if (M > slot_kv_cap_) {
+        throw std::runtime_error("begin_slot_prefill_with_prefix_cache: prompt exceeds slot_kv_cap (" +
+                                 std::to_string(M) + " > " + std::to_string(slot_kv_cap_) + ")");
+    }
+    reset_slot(slot);
+
+    const int kv_base_offset = slot * slot_kv_cap_;
+    DualSlotRecurrentState slot_state{};
+    QsaPagedKvCache slot_kv = kv_;
+    if (slot == 0) {
+        slot_state = state_;
+    } else {
+        auto& es = extra_slots_[slot - 1];
+        slot_state.committed    = 0;
+        slot_state.working      = 0;
+        slot_state.gdn_state[0] = es.gdn_state;
+        slot_state.gdn_conv[0]  = es.gdn_conv;
+        slot_state.ple_conv[0]  = es.ple_conv;
+        slot_state.ple_last_ids[0] = es.ple_last_ids[0];
+        slot_state.ple_last_ids[1] = es.ple_last_ids[1];
+        slot_kv.idx_raw = es.qsa_idx_raw;
+    }
+
+    int restored = 0;
+    if (prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS) {
+        Hash128 hit_hash{};
+        int ring_len = prefix_ring_.lookup_longest_prefix(
+            tokens, M, hit_hash, /*out_tail=*/nullptr, pinned_prefix, tenant_salt);
+        if (ring_len > 0 && ring_len < M && ring_len <= slot_kv_cap_) {
+            PrefixRingCache::LeafInfo leaf{};
+            const bool leaf_ok = prefix_ring_.leaf_info(hit_hash, leaf) && (leaf.comp_end <= leaf.comp_start);
+            if (leaf_ok) {
+                restored = prefix_ring_.restore_prefix(
+                    hit_hash, slot_state, slot_kv, d_work_scratch_,
+                    host_dma_.dma_stream(), stream_compute_, &leaf, nullptr,
+                    /*skip_state_copy=*/false, /*tier2=*/nullptr, kv_base_offset, slot);
+                if (restored > 0) {
+                    out_cur_hash = hit_hash;
+                    if (slot == 0) {
+                        kv_.seq_len = restored;
+                        state_.ple_last_ids[0] = slot_state.ple_last_ids[0];
+                        state_.ple_last_ids[1] = slot_state.ple_last_ids[1];
+                        if (dflash2_.loaded()) dflash2_.invalidate_prefix(restored);
+                    } else {
+                        auto& es = extra_slots_[slot - 1];
+                        es.seq_len = restored;
+                        es.ple_last_ids[0] = slot_state.ple_last_ids[0];
+                        es.ple_last_ids[1] = slot_state.ple_last_ids[1];
+                    }
+                }
+            }
+        }
+    }
+    return restored;
+}
+
+void HyperFoldEngine::advance_slot_prefill_chunk(
+    int slot,
+    const int64_t* tokens,
+    int pos,
+    int chunk,
+    int M,
+    bool compute_logits,
+    int pinned_prefix,
+    Hash128 tenant_salt,
+    Hash128& io_cur_hash
+) {
+    if (!initialized_ || chunk <= 0) return;
+    const int end_pos = pos + chunk;
+    const bool want_logits = compute_logits && (end_pos == M);
+    prefill_slot(slot, tokens + pos, chunk, want_logits);
+    if (!want_logits) {
+        // Always sync non-final chunks so batch schedulers never pile multiple seconds
+        // of async prefill chunks onto stream_compute_ while decoding_count == 0.
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+    }
+    if (prefix_ring_.enabled() && (end_pos % PrefixRingCache::BLOCK_TOKENS) == 0 && end_pos < M) {
+        const int kv_base_offset = slot * slot_kv_cap_;
+        DualSlotRecurrentState slot_state{};
+        QsaPagedKvCache slot_kv = kv_;
+        if (slot == 0) {
+            slot_state = state_;
+        } else {
+            const auto& es = extra_slots_[slot - 1];
+            slot_state.committed    = 0;
+            slot_state.working      = 0;
+            slot_state.gdn_state[0] = es.gdn_state;
+            slot_state.gdn_conv[0]  = es.gdn_conv;
+            slot_state.ple_conv[0]  = es.ple_conv;
+            slot_state.ple_last_ids[0] = es.ple_last_ids[0];
+            slot_state.ple_last_ids[1] = es.ple_last_ids[1];
+            slot_kv.idx_raw = es.qsa_idx_raw;
+        }
+        Hash128 parent_h = io_cur_hash;
+        Hash128 eff_parent = parent_h;
+        const int blk_start = end_pos - PrefixRingCache::BLOCK_TOKENS;
+        if (!tenant_salt.is_zero() && blk_start <= pinned_prefix && pinned_prefix < end_pos) {
+            eff_parent.hi ^= tenant_salt.hi;
+            eff_parent.lo ^= tenant_salt.lo;
+        }
+        io_cur_hash = blake3_128_chain(eff_parent, tokens + blk_start, PrefixRingCache::BLOCK_TOKENS);
+        const bool should_pin = (end_pos <= pinned_prefix);
+        const bool supersede_parent = !should_pin && (end_pos > pinned_prefix);
+        prefix_ring_.capture_boundary(
+            parent_h, io_cur_hash, end_pos, slot_state, slot_kv, d_work_scratch_, stream_compute_,
+            0, 0, should_pin, supersede_parent, nullptr, nullptr, kv_base_offset, slot);
+    }
+}
+
+int HyperFoldEngine::prefill_slot_with_prefix_cache(
+    int slot,
+    const int64_t* tokens,
+    int M,
+    bool compute_logits,
+    int pinned_prefix,
+    Hash128 tenant_salt
+) {
+    Hash128 cur_hash{};
+    int restored = begin_slot_prefill_with_prefix_cache(slot, tokens, M, pinned_prefix, tenant_salt, cur_hash);
+
+    struct SlotCaptureGuard {
+        PrefixRingCache& ring;
+        bool active;
+        SlotCaptureGuard(PrefixRingCache& r, bool on) : ring(r), active(on) {
+            if (active) ring.begin_capture_session();
+        }
+        ~SlotCaptureGuard() {
+            if (active) ring.end_capture_session();
+        }
+    } capture_guard(prefix_ring_, prefix_ring_.enabled());
+
+    int pos = restored;
+    while (pos < M) {
+        const int next_boundary = ((pos / PrefixRingCache::BLOCK_TOKENS) + 1) * PrefixRingCache::BLOCK_TOKENS;
+        const int end_pos = std::min(M, (prefix_ring_.enabled() && next_boundary < M) ? next_boundary : M);
+        advance_slot_prefill_chunk(slot, tokens, pos, end_pos - pos, M, compute_logits,
+                                   pinned_prefix, tenant_salt, cur_hash);
+        pos = end_pos;
+    }
+    return restored;
+}
+
 const float* HyperFoldEngine::forward_batch_decode_logits(const int32_t* slot_ids, const int64_t* tokens, int B) {
     if (!initialized_ || B < 1 || B > max_batch_slots_) {
         throw std::runtime_error("forward_batch_decode_logits: invalid B=" + std::to_string(B));
@@ -2443,6 +2601,7 @@ const float* HyperFoldEngine::forward_batch_decode_logits(const int32_t* slot_id
 
         h_batch_pkt_->past_len[m]       = plen;
         h_batch_pkt_->kv_base[m]        = s * slot_kv_cap_;
+        h_batch_pkt_->slot_ids[m]       = s;
         h_batch_pkt_->gdn_state_ptrs[m] = (s == 0) ? state_.gdn_state[state_.committed] : extra_slots_[s - 1].gdn_state;
         h_batch_pkt_->gdn_conv_ptrs[m]  = (s == 0) ? state_.gdn_conv[state_.committed]  : extra_slots_[s - 1].gdn_conv;
         h_batch_pkt_->ple_conv_ptrs[m]  = (s == 0) ? state_.ple_conv[state_.committed]  : extra_slots_[s - 1].ple_conv;
@@ -5503,11 +5662,13 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         if (ld <= fork_d) return tokens[ld];
         return tokens[branch_b + (ld - fork_d - 1)];
     };
-    // Keep persistent CUDA/HIP verify graphs for M <= 6 (hot DFlash2/MTP steady-state) and
-    // tree verify (branch_b > 0). Occasional long GaaD-lite linear drafts (M = 7..16) run
-    // via the eager path below so we never lazily instantiate up to 40 extra 40-layer graphs
-    // (~1.5+ GiB driver VRAM) and trigger OOM on 24 GiB GPUs.
-    const bool allow_ver_graph = (M <= 6 || branch_b > 0);
+    // Keep persistent CUDA/HIP verify graphs for M <= 6 (hot DFlash2/MTP steady-state),
+    // tree verify (branch_b > 0), and any pre-captured graph (e.g. DFlash-2 M=7..8).
+    // Occasional long GaaD-lite linear drafts (M = 9..16 without a pre-captured graph) run
+    // via the eager path below so we never lazily instantiate extra 40-layer graphs and OOM.
+    const int ver_slot = state_.committed;
+    const int ver_is_sparse = ((past_len + M - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
+    const bool allow_ver_graph = (M <= 6 || branch_b > 0 || graph_ver_exec_[ver_slot][M][ver_is_sparse] != nullptr);
     if (!do_prof_ver && use_m1_cuda_graph_ && allow_ver_graph && host_dma_.has_disjoint_heads() &&
         kv_.seq_len + M <= ver_graph_limit) {
         for (int i = 0; i < M; ++i) {
@@ -6059,8 +6220,17 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
     int64_t branch_b_toks[Qwen4DFlash2::MAX_DRAFT] = {};
     float   branch_b_confs[Qwen4DFlash2::MAX_DRAFT] = {};
 
+    // KVarN Branch-B tree verify is opt-in (NEFON_KVARN_TREE=1): on 256-expert top-8 MoE,
+    // expanding verify from M<=8 to M=9..10 adds ~15-25% more unique experts/layer for only
+    // ~8% more emitted tokens, so single-branch M<=8 with eff_min_yield=1.32 is faster by default.
+    static const bool kvarn_tree_en = []() {
+        const char* s = std::getenv("NEFON_KVARN_TREE");
+        return s ? (std::atoi(s) != 0) : false;
+    }();
+    const bool kvarn_tree_ok = (kv_.kvarn_mode == kvarn::KVarNMode::OFF) ||
+        (kvarn_tree_en && kv_.seq_len >= 128 && ((kv_.seq_len & 127) + tree_max_m < 128));
     const bool tree_infra_ok = tree_en && !diag_prof_df2 && use_m1_cuda_graph_ && host_dma_.has_disjoint_heads()
-        && (kv_.kvarn_mode == kvarn::KVarNMode::OFF)
+        && kvarn_tree_ok
         && (kv_.seq_len + tree_max_m <= kv_.max_tokens)
         && draft_k >= 2;
     if (tree_infra_ok) {
@@ -6137,16 +6307,19 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
 
     // Confidence-gated fast-skip to M=1: if expected accepted yield is too low to beat M=1,
     // skip multi-token verify and execute a 100%-lossless M=1 target step directly!
-    static const float min_verify_yield = []() {
+    static const float min_verify_yield_env = []() {
         if (const char* s = std::getenv("HF_DFLASH2_MIN_YIELD")) {
             return float(std::atof(s));
         }
-#if defined(__HIP_PLATFORM_AMD__)
-        return (tree_max_m > 8) ? 1.75f : 1.32f;
-#else
-        return 0.0f;
-#endif
+        return -1.0f;
     }();
+    const float min_verify_yield = (min_verify_yield_env >= 0.0f)
+        ? min_verify_yield_env
+#if defined(__HIP_PLATFORM_AMD__)
+        : ((nd_b > 0 && tree_max_m > 8) ? 1.75f : 1.32f);
+#else
+        : 0.0f;
+#endif
     if (min_verify_yield > 0.0f) {
         const float* confs = dflash2_.last_slot_confs();
         float cum_p = 1.0f;

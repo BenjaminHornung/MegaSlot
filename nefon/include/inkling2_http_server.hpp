@@ -48,7 +48,8 @@ public:
                        DFlash2Drafter* dflash2 = nullptr,
                        bool is_igpu = false,
                        std::string session_file = {},
-                       bool use_photon = false);
+                       bool use_photon = false,
+                       size_t host_cache_bytes = 0);
     ~Inkling2HttpServer();
 
     void run();
@@ -113,7 +114,13 @@ private:
     std::string session_file_;
     std::mutex gen_mtx_;
     std::vector<int32_t> cached_tokens_;
+    int cached_kv_len_ = 0;
+    bool cached_has_photon_ = false;
     std::vector<int32_t> snap_tokens_[Inkling2Engine::NUM_PREFIX_SNAPS];
+    int snap_kv_len_[Inkling2Engine::NUM_PREFIX_SNAPS] = {};
+    bool snap_has_photon_[Inkling2Engine::NUM_PREFIX_SNAPS] = {};
+    struct HostPrefixCache;
+    std::unique_ptr<HostPrefixCache> host_cache_;
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> total_prompt_tokens_{0};
     std::atomic<uint64_t> total_prefix_hit_tokens_{0};
@@ -126,6 +133,8 @@ private:
     std::atomic<uint64_t> total_errors_{0};
     std::atomic<bool> busy_{false};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<int64_t> last_activity_s_{0};
+    std::atomic<bool> session_dirty_{false};
     LiveTelemetry telemetry_;
     void* svr_ptr_ = nullptr;
 
@@ -138,6 +147,8 @@ private:
     std::vector<int32_t> forced_close_think_;
     struct BatchScheduler;
     std::unique_ptr<BatchScheduler> scheduler_;
+    struct DiskWriter;
+    std::unique_ptr<DiskWriter> disk_writer_;
     std::atomic<int> exclusive_waiters_{0};
 };
 

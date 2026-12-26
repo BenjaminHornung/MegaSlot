@@ -182,7 +182,9 @@ struct ThinkBudget {
     int used = 0;
     int64_t close_id = 0;
     std::vector<int64_t> forced;
+    std::vector<int64_t> loop_forced;
     bool fired = false; // force_close ran: the budget cut a reasoning pass short
+    bool force_now = false;
 
     // cfg_budget: server default, >0 fixed token budget, 0 = half of max_tokens, <0 disabled.
     // client_budget: >0 asked for by the request; see think_limit.
@@ -191,6 +193,7 @@ struct ThinkBudget {
         if (!start_in_think) return b;
         b.in_think = true; // tracked even with no limit: `used` feeds the reasoning-token metric
         b.close_id = tok.think_close_id();
+        b.loop_forced = tok.tokenize_segment("\n</think>\n", true);
         const int limit = think_limit(cfg_budget, client_budget, max_tokens);
         if (limit <= 0) return b;
         b.limit = limit;
@@ -204,7 +207,13 @@ struct ThinkBudget {
         if (!in_think) return;
         if (t == close_id) in_think = false; else ++used;
     }
-    bool due() const { return in_think && limit > 0 && used >= limit; }
+    bool trigger_loop_exit() {
+        if (!in_think || fired || loop_forced.empty()) return false;
+        if (forced.empty()) forced = loop_forced;
+        force_now = true;
+        return true;
+    }
+    bool due() const { return in_think && (force_now || (limit > 0 && used >= limit)); }
 
     // `pending` is the last emitted, not yet fed token. Feeds it plus the closing phrase in one pass, emits the
     // phrase, then samples and emits the first token of the answer. Returns false when generation must stop.
@@ -213,6 +222,7 @@ struct ThinkBudget {
                      int max_ctx, Emit&& emit, const std::vector<int64_t>* extra_after = nullptr) {
         in_think = false;
         fired = true;
+        force_now = false;
         std::vector<int64_t> seq;
         seq.reserve(forced.size() + 1 + (extra_after ? extra_after->size() : 0));
         seq.push_back(pending);
@@ -655,9 +665,12 @@ void OpenAiHttpServer::record_request(size_t in, int hit, int out, double prefil
     rec.finish_reason = reason;
     rec.stream = stream;
     telemetry_.record_history(std::move(rec));
+    last_activity_s_.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
+    spill_dirty_.store(true, std::memory_order_relaxed);
 }
 
 void OpenAiHttpServer::stop() {
+    stop_requested_.store(true, std::memory_order_relaxed);
     if (svr_ptr_) {
         static_cast<httplib::Server*>(svr_ptr_)->stop();
     }
@@ -715,6 +728,11 @@ struct OpenAiHttpServer::BatchScheduler {
     struct ActiveSlot {
         int slot = 0;
         std::shared_ptr<BatchJob> job;
+        bool prefilling = false;
+        int prefill_offset = 0;
+        int restored_tokens = 0;
+        Hash128 cur_hash{};
+        std::chrono::steady_clock::time_point t_prefill_start;
         int64_t pending_tok = 0;
         uint64_t step_ctr = 1;
         int emitted = 0;
@@ -763,6 +781,26 @@ struct OpenAiHttpServer::BatchScheduler {
         (void)cudaSetDevice(owner.cfg_.device_id);
         const int max_slots = owner.engine_.max_batch_slots();
         const int slot_cap  = owner.engine_.slot_kv_cap();
+        int prefill_chunk_cap = 512;
+        bool prefill_chunk_cap_explicit = false;
+        if (const char* pc = std::getenv("NEFON_QWEN4_BATCH_PREFILL_CHUNK"); pc && pc[0] != '\0') {
+            prefill_chunk_cap = std::max(64, std::atoi(pc));
+            prefill_chunk_cap_explicit = true;
+        }
+        int spec_burst_cap = 6;
+        if (const char* sb = std::getenv("NEFON_QWEN4_BATCH_SPEC_BURST"); sb && sb[0] != '\0') {
+            spec_burst_cap = std::clamp(std::atoi(sb), 1, 32);
+        }
+        int decode_burst_cap = 10;
+        if (const char* db = std::getenv("NEFON_QWEN4_BATCH_DECODE_BURST"); db && db[0] != '\0') {
+            decode_burst_cap = std::clamp(std::atoi(db), 1, 64);
+        }
+        const bool allow_prefill_srpt = (std::getenv("NEFON_NO_PREFILL_SRPT") == nullptr);
+        const bool allow_chunked_prefill = (std::getenv("NEFON_NO_CHUNKED_PREFILL") == nullptr);
+        auto has_pending_jobs = [&]() -> bool {
+            std::lock_guard<std::mutex> lk(mtx);
+            return !pending.empty();
+        };
         std::vector<ActiveSlot> active;
         std::vector<bool> slot_used(static_cast<size_t>(max_slots), false);
 
@@ -820,11 +858,13 @@ struct OpenAiHttpServer::BatchScheduler {
                 while (static_cast<int>(active.size()) < max_slots) {
                     if (owner.exclusive_waiters_.load(std::memory_order_acquire) > 0) break;
                     std::shared_ptr<BatchJob> next_job;
+                    bool more_pending = false;
                     {
                         std::lock_guard<std::mutex> lk(mtx);
                         if (pending.empty()) break;
                         next_job = std::move(pending.front());
                         pending.pop_front();
+                        more_pending = !pending.empty();
                     }
                     if (next_job->cancel.load(std::memory_order_acquire)) {
                         finish_job(next_job, false);
@@ -839,14 +879,15 @@ struct OpenAiHttpServer::BatchScheduler {
                     slot_used[static_cast<size_t>(s)] = true;
                     try {
                         auto tp0 = std::chrono::steady_clock::now();
-                        int restored = 0;
                         CancelScope cancel(owner.engine_, [next_job]() {
                             return next_job->cancel.load(std::memory_order_acquire);
                         });
                         next_job->prefix_first_diff = update_prefix_first_diff(
                             owner.last_prompt_tokens_, owner.last_prompt_tenant_salt_, owner.last_prefix_first_diff_,
                             owner.tok_, next_job->prompt_ids, next_job->tenant_salt);
-                        if (s == 0 && active.empty()) {
+                        if (s == 0 && active.empty() && !more_pending) {
+                            // Solo arrival on empty batch: keep full prefill_with_prefix_cache
+                            // (supports LazyPHOTON compression + full PrefixRingCache + zero B=1 regression).
                             if (owner.engine_.has_photon() && hf::atomic_tool_schema_enabled() &&
                                 next_job->prompt_ids.size() >= 4096) {
                                 owner.engine_.set_next_pinned_exact_ranges(
@@ -856,45 +897,61 @@ struct OpenAiHttpServer::BatchScheduler {
                                         [&](int64_t id) { return owner.tok_.decode_one(id, false); },
                                         std::max(512, owner.engine_.config().photon_front_exact)));
                             }
-                            restored = owner.engine_.prefill_with_prefix_cache(
+                            int restored = owner.engine_.prefill_with_prefix_cache(
                                 next_job->prompt_ids.data(),
                                 static_cast<int>(next_job->prompt_ids.size()),
                                 /*compute_logits=*/true, /*save_imprints=*/true,
                                 /*use_prefix_cache=*/true, next_job->system_prefix_len,
                                 next_job->tenant_salt);
+                            const int64_t first_id = owner.engine_.sample_token_gpu(next_job->sp, 0);
+                            const double prefill_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - tp0).count();
+                            const bool stop_now = owner.tok_.is_stop_token(first_id) || (1 >= next_job->max_tokens);
+                            {
+                                std::lock_guard<std::mutex> jlk(next_job->mtx);
+                                next_job->restored_tokens = restored;
+                                next_job->prefill_ms = prefill_ms;
+                                next_job->prefill_done = true;
+                                next_job->token_q.push_back(first_id);
+                                if (stop_now) next_job->done = true;
+                                next_job->cv.notify_all();
+                            }
+                            if (stop_now) {
+                                slot_used[static_cast<size_t>(s)] = false;
+                            } else {
+                                ActiveSlot as;
+                                as.slot = s;
+                                as.job = std::move(next_job);
+                                as.prefilling = false;
+                                as.pending_tok = first_id;
+                                as.step_ctr = 1;
+                                as.emitted = 1;
+                                as.was_batched = false;
+                                as.spec_bucket = AdaptiveSpecController::context_bucket(as.job->prompt_ids.size());
+                                as.spec.init(owner.engine_.has_spec_drafter(), owner.engine_.spec_max_draft_k(),
+                                             as.job->sp.temperature, static_cast<int>(as.job->prompt_ids.size()),
+                                             as.job->has_explicit_seed, owner.calibrated_m1_ms_[as.spec_bucket]);
+                                active.push_back(std::move(as));
+                            }
                         } else {
-                            owner.engine_.reset_slot(s);
-                            owner.engine_.prefill_slot(
+                            // Concurrent arrival: non-blocking PrefixRingCache restore only;
+                            // chunked prefill advances below interleaved with active decode.
+                            Hash128 cur_hash{};
+                            int restored = owner.engine_.begin_slot_prefill_with_prefix_cache(
                                 s, next_job->prompt_ids.data(),
-                                static_cast<int>(next_job->prompt_ids.size()), true);
-                        }
-                        const int64_t first_id = owner.engine_.sample_token_gpu(next_job->sp, 0);
-                        const double prefill_ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - tp0).count();
-                        const bool stop_now = owner.tok_.is_stop_token(first_id) || (1 >= next_job->max_tokens);
-                        {
-                            std::lock_guard<std::mutex> jlk(next_job->mtx);
-                            next_job->restored_tokens = restored;
-                            next_job->prefill_ms = prefill_ms;
-                            next_job->prefill_done = true;
-                            next_job->token_q.push_back(first_id);
-                            if (stop_now) next_job->done = true;
-                            next_job->cv.notify_all();
-                        }
-                        if (stop_now) {
-                            slot_used[static_cast<size_t>(s)] = false;
-                        } else {
+                                static_cast<int>(next_job->prompt_ids.size()),
+                                next_job->system_prefix_len,
+                                next_job->tenant_salt,
+                                cur_hash);
                             ActiveSlot as;
                             as.slot = s;
                             as.job = std::move(next_job);
-                            as.pending_tok = first_id;
-                            as.step_ctr = 1;
-                            as.emitted = 1;
-                            as.was_batched = (s != 0 || !active.empty());
-                            as.spec_bucket = AdaptiveSpecController::context_bucket(as.job->prompt_ids.size());
-                            as.spec.init(owner.engine_.has_spec_drafter(), owner.engine_.spec_max_draft_k(),
-                                         as.job->sp.temperature, static_cast<int>(as.job->prompt_ids.size()),
-                                         as.job->has_explicit_seed, owner.calibrated_m1_ms_[as.spec_bucket]);
+                            as.prefilling = true;
+                            as.prefill_offset = restored;
+                            as.restored_tokens = restored;
+                            as.cur_hash = cur_hash;
+                            as.t_prefill_start = tp0;
+                            as.was_batched = (s != 0);
                             active.push_back(std::move(as));
                         }
                     } catch (const RequestCancelled&) {
@@ -908,99 +965,227 @@ struct OpenAiHttpServer::BatchScheduler {
 
                 if (active.empty()) break;
 
-                // 3. Execute ONE decode step!
-                if (active.size() == 1 && active[0].slot == 0 && !active[0].was_batched) {
-                    // 100% unchanged single-stream speculative decode path (ZERO B=1 regression!)
-                    auto& a = active[0];
-                    if (owner.engine_.seq_len() + 1 > slot_cap) {
-                        evict_idx(0);
-                        continue;
+                // 2b. Advance ONE bounded prefill chunk on the SRPT prefilling slot
+                int decoding_count = 0;
+                int prefill_idx = -1;
+                int prefill_best_rem = INT_MAX;
+                for (size_t i = 0; i < active.size(); ++i) {
+                    const auto& a = active[i];
+                    if (a.prefilling) {
+                        const int rem = static_cast<int>(a.job->prompt_ids.size()) - a.prefill_offset;
+                        if (prefill_idx < 0 || (allow_prefill_srpt && rem < prefill_best_rem)) {
+                            prefill_idx = static_cast<int>(i);
+                            prefill_best_rem = rem;
+                        }
+                    } else {
+                        ++decoding_count;
                     }
+                }
+                if (prefill_idx >= 0) {
+                    const size_t pi = static_cast<size_t>(prefill_idx);
+                    auto& a = active[pi];
+                    const int M = static_cast<int>(a.job->prompt_ids.size());
+                    const int rem = M - a.prefill_offset;
+                    const int next_bdy = ((a.prefill_offset / PrefixRingCache::BLOCK_TOKENS) + 1) *
+                                         PrefixRingCache::BLOCK_TOKENS;
+                    int eff_cap = allow_chunked_prefill
+                        ? ((decoding_count > 0 || prefill_chunk_cap_explicit)
+                               ? prefill_chunk_cap
+                               : PrefixRingCache::BLOCK_TOKENS)
+                        : (next_bdy - a.prefill_offset);
+                    int take = std::min(rem, eff_cap);
+                    if (next_bdy < M && a.prefill_offset + take > next_bdy) {
+                        take = next_bdy - a.prefill_offset;
+                    }
+                    const bool is_last = (a.prefill_offset + take >= M);
                     try {
-                        auto ts0 = std::chrono::steady_clock::now();
-                        const int spec_room = owner.engine_.speculative_room(slot_cap, a.pending_tok);
-                        const bool can_spec = (a.spec.use_spec || owner.engine_.has_ngram_lookup_match(a.pending_tok)) && (spec_room >= 1);
-                        bool finished = false;
-                        if (can_spec) {
-                            const int k_req = std::min(a.spec.cur_k, spec_room);
-                            auto r = owner.engine_.decode_step_speculative(a.pending_tok, k_req, a.job->sp, a.step_ctr++);
-                            double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-                            const bool had_oh = owner.engine_.consume_step_overhead();
+                        CancelScope cancel(owner.engine_, [job = a.job]() {
+                            return job->cancel.load(std::memory_order_acquire);
+                        });
+                        owner.engine_.advance_slot_prefill_chunk(
+                            a.slot, a.job->prompt_ids.data(), a.prefill_offset, take, M,
+                            /*compute_logits=*/true, a.job->system_prefix_len,
+                            a.job->tenant_salt, a.cur_hash);
+                        a.prefill_offset += take;
+                        if (is_last) {
+                            const int64_t first_id = owner.engine_.sample_token_gpu(a.job->sp, 0);
+                            const double prefill_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - a.t_prefill_start).count();
+                            const bool stop_now = owner.tok_.is_stop_token(first_id) || (1 >= a.job->max_tokens);
                             {
                                 std::lock_guard<std::mutex> jlk(a.job->mtx);
-                                for (int j = 0; j < r.num_emitted && !finished; ++j) {
-                                    const int64_t tid = r.emitted_tokens[j];
-                                    a.job->token_q.push_back(tid);
+                                a.job->restored_tokens = a.restored_tokens;
+                                a.job->prefill_ms = prefill_ms;
+                                a.job->prefill_done = true;
+                                a.job->token_q.push_back(first_id);
+                                if (stop_now) a.job->done = true;
+                                a.job->cv.notify_all();
+                            }
+                            if (stop_now) {
+                                slot_used[static_cast<size_t>(a.slot)] = false;
+                                active.erase(active.begin() + static_cast<std::ptrdiff_t>(pi));
+                            } else {
+                                a.prefilling = false;
+                                a.pending_tok = first_id;
+                                a.step_ctr = 1;
+                                a.emitted = 1;
+                                a.spec_bucket = AdaptiveSpecController::context_bucket(a.job->prompt_ids.size());
+                                a.spec.init(owner.engine_.has_spec_drafter(), owner.engine_.spec_max_draft_k(),
+                                            a.job->sp.temperature, M,
+                                            a.job->has_explicit_seed, owner.calibrated_m1_ms_[a.spec_bucket]);
+                            }
+                        }
+                    } catch (const RequestCancelled&) {
+                        evict_idx(pi, true);
+                    } catch (const std::exception& e) {
+                        evict_idx(pi, false, e.what());
+                    }
+                }
+
+                if (active.empty()) break;
+
+                // 3. Adaptive decode burst over ready (!prefilling) slots!
+                bool any_prefill_rem = false;
+                int min_prefill_rem = INT_MAX;
+                for (const auto& a : active) {
+                    if (!a.prefilling) continue;
+                    any_prefill_rem = true;
+                    const int rem = static_cast<int>(a.job->prompt_ids.size()) - a.prefill_offset;
+                    if (rem < min_prefill_rem) min_prefill_rem = rem;
+                }
+                const bool long_prefill_pending = any_prefill_rem && (min_prefill_rem > 2048);
+
+                std::vector<size_t> dec_idx;
+                dec_idx.reserve(active.size());
+                for (size_t i = 0; i < active.size(); ++i) {
+                    if (!active[i].prefilling) dec_idx.push_back(i);
+                }
+                if (dec_idx.empty()) continue;
+
+                if (dec_idx.size() == 1 && active[dec_idx[0]].slot == 0 && !active[dec_idx[0]].was_batched) {
+                    // Single-stream speculative decode (DFlash-2/DFly2/MTP) on slot 0 — even while
+                    // companion slots are chunk-prefilling on slots 1..N-1!
+                    const int burst = long_prefill_pending ? spec_burst_cap : 1;
+                    const size_t ai = dec_idx[0];
+                    for (int step_i = 0; step_i < burst; ++step_i) {
+                        if (step_i > 0 && (has_pending_jobs() || owner.exclusive_waiters_.load(std::memory_order_acquire) > 0)) {
+                            break;
+                        }
+                        auto& a = active[ai];
+                        if (a.job->cancel.load(std::memory_order_acquire)) {
+                            evict_idx(ai, false);
+                            break;
+                        }
+                        if (owner.engine_.seq_len() + 1 > slot_cap) {
+                            evict_idx(ai);
+                            break;
+                        }
+                        try {
+                            auto ts0 = std::chrono::steady_clock::now();
+                            const int spec_room = owner.engine_.speculative_room(slot_cap, a.pending_tok);
+                            const bool can_spec = (a.spec.use_spec || owner.engine_.has_ngram_lookup_match(a.pending_tok)) && (spec_room >= 1);
+                            bool finished = false;
+                            if (can_spec) {
+                                const int k_req = std::min(a.spec.cur_k, spec_room);
+                                auto r = owner.engine_.decode_step_speculative(a.pending_tok, k_req, a.job->sp, a.step_ctr++);
+                                double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                                const bool had_oh = owner.engine_.consume_step_overhead();
+                                {
+                                    std::lock_guard<std::mutex> jlk(a.job->mtx);
+                                    for (int j = 0; j < r.num_emitted && !finished; ++j) {
+                                        const int64_t tid = r.emitted_tokens[j];
+                                        a.job->token_q.push_back(tid);
+                                        ++a.emitted;
+                                        if (owner.tok_.is_stop_token(tid) || a.emitted >= a.job->max_tokens) {
+                                            finished = true;
+                                        }
+                                    }
+                                    a.job->cv.notify_all();
+                                }
+                                a.pending_tok = r.emitted_tokens[r.num_emitted - 1];
+                                a.spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
+                            } else {
+                                owner.engine_.forward_tokens(&a.pending_tok, 1, true);
+                                a.pending_tok = owner.engine_.sample_token_gpu(a.job->sp, a.step_ctr++);
+                                double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                                const bool had_oh = owner.engine_.consume_step_overhead();
+                                {
+                                    std::lock_guard<std::mutex> jlk(a.job->mtx);
+                                    a.job->token_q.push_back(a.pending_tok);
                                     ++a.emitted;
-                                    if (owner.tok_.is_stop_token(tid) || a.emitted >= a.job->max_tokens) {
+                                    if (owner.tok_.is_stop_token(a.pending_tok) || a.emitted >= a.job->max_tokens) {
                                         finished = true;
                                     }
+                                    a.job->cv.notify_all();
                                 }
-                                a.job->cv.notify_all();
+                                a.spec.observe_m1(step_ms, had_oh);
                             }
-                            a.pending_tok = r.emitted_tokens[r.num_emitted - 1];
-                            a.spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
-                        } else {
-                            owner.engine_.forward_tokens(&a.pending_tok, 1, true);
-                            a.pending_tok = owner.engine_.sample_token_gpu(a.job->sp, a.step_ctr++);
-                            double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-                            const bool had_oh = owner.engine_.consume_step_overhead();
-                            {
-                                std::lock_guard<std::mutex> jlk(a.job->mtx);
-                                a.job->token_q.push_back(a.pending_tok);
-                                ++a.emitted;
-                                if (owner.tok_.is_stop_token(a.pending_tok) || a.emitted >= a.job->max_tokens) {
-                                    finished = true;
-                                }
-                                a.job->cv.notify_all();
+                            if (finished) {
+                                evict_idx(ai);
+                                break;
                             }
-                            a.spec.observe_m1(step_ms, had_oh);
+                        } catch (const std::exception& e) {
+                            evict_idx(ai, false, e.what());
+                            break;
                         }
-                        if (finished) evict_idx(0);
-                    } catch (const std::exception& e) {
-                        evict_idx(0, false, e.what());
                     }
                 } else {
-                    // Continuous-batching multi-slot decode step (B = 1..max_slots, single HIP Graph launch!)
-                    const int B = static_cast<int>(active.size());
-                    int32_t sids[HyperFoldEngine::MAX_BATCH_SLOTS];
-                    int64_t cur_toks[HyperFoldEngine::MAX_BATCH_SLOTS];
-                    SamplingParams sps[HyperFoldEngine::MAX_BATCH_SLOTS];
-                    uint64_t ctrs[HyperFoldEngine::MAX_BATCH_SLOTS];
-                    int64_t nxt_toks[HyperFoldEngine::MAX_BATCH_SLOTS];
+                    // Continuous-batching multi-slot decode burst (B = 1..max_slots, single HIP Graph launch!)
+                    const int burst = long_prefill_pending ? decode_burst_cap : 1;
+                    for (int step_i = 0; step_i < burst; ++step_i) {
+                        if (step_i > 0 && (has_pending_jobs() || owner.exclusive_waiters_.load(std::memory_order_acquire) > 0)) {
+                            break;
+                        }
+                        std::vector<size_t> cur_dec;
+                        cur_dec.reserve(active.size());
+                        for (size_t i = 0; i < active.size(); ++i) {
+                            if (!active[i].prefilling) cur_dec.push_back(i);
+                        }
+                        const int B = static_cast<int>(cur_dec.size());
+                        if (B == 0) break;
 
-                    for (int m = 0; m < B; ++m) {
-                        active[m].was_batched = true;
-                        sids[m]     = active[m].slot;
-                        cur_toks[m] = active[m].pending_tok;
-                        sps[m]      = active[m].job->sp;
-                        ctrs[m]     = active[m].step_ctr++;
-                    }
-                    try {
-                        owner.engine_.forward_batch_decode(sids, cur_toks, sps, ctrs, B, nxt_toks);
-                        std::vector<size_t> to_evict;
+                        int32_t sids[HyperFoldEngine::MAX_BATCH_SLOTS];
+                        int64_t cur_toks[HyperFoldEngine::MAX_BATCH_SLOTS];
+                        SamplingParams sps[HyperFoldEngine::MAX_BATCH_SLOTS];
+                        uint64_t ctrs[HyperFoldEngine::MAX_BATCH_SLOTS];
+                        int64_t nxt_toks[HyperFoldEngine::MAX_BATCH_SLOTS];
+
                         for (int m = 0; m < B; ++m) {
-                            auto& a = active[m];
-                            const int64_t tid = nxt_toks[m];
-                            a.pending_tok = tid;
-                            ++a.emitted;
-                            const bool finished = owner.tok_.is_stop_token(tid) ||
-                                                  a.emitted >= a.job->max_tokens ||
-                                                  owner.engine_.slot_seq_len(a.slot) + 1 >= slot_cap;
-                            {
-                                std::lock_guard<std::mutex> jlk(a.job->mtx);
-                                ++a.job->batch_steps;
-                                a.job->token_q.push_back(tid);
-                                a.job->cv.notify_all();
+                            auto& a = active[cur_dec[static_cast<size_t>(m)]];
+                            a.was_batched = true;
+                            sids[m]     = a.slot;
+                            cur_toks[m] = a.pending_tok;
+                            sps[m]      = a.job->sp;
+                            ctrs[m]     = a.step_ctr++;
+                        }
+                        try {
+                            owner.engine_.forward_batch_decode(sids, cur_toks, sps, ctrs, B, nxt_toks);
+                            std::vector<size_t> to_evict;
+                            for (int m = 0; m < B; ++m) {
+                                const size_t ai = cur_dec[static_cast<size_t>(m)];
+                                auto& a = active[ai];
+                                const int64_t tid = nxt_toks[m];
+                                a.pending_tok = tid;
+                                ++a.emitted;
+                                const bool finished = owner.tok_.is_stop_token(tid) ||
+                                                      a.emitted >= a.job->max_tokens ||
+                                                      owner.engine_.slot_seq_len(a.slot) + 1 >= slot_cap;
+                                {
+                                    std::lock_guard<std::mutex> jlk(a.job->mtx);
+                                    ++a.job->batch_steps;
+                                    a.job->token_q.push_back(tid);
+                                    a.job->cv.notify_all();
+                                }
+                                if (finished) to_evict.push_back(ai);
                             }
-                            if (finished) to_evict.push_back(static_cast<size_t>(m));
-                        }
-                        for (size_t k = to_evict.size(); k-- > 0;) {
-                            evict_idx(to_evict[k]);
-                        }
-                    } catch (const std::exception& e) {
-                        for (size_t i = active.size(); i-- > 0;) {
-                            evict_idx(i, false, e.what());
+                            for (size_t k = to_evict.size(); k-- > 0;) {
+                                evict_idx(to_evict[k]);
+                            }
+                        } catch (const std::exception& e) {
+                            for (size_t k = cur_dec.size(); k-- > 0;) {
+                                evict_idx(cur_dec[k], false, e.what());
+                            }
+                            break;
                         }
                     }
                 }
@@ -1527,6 +1712,7 @@ void OpenAiHttpServer::run() {
                     if (prefill_forced_tool) acc_content = forced_tool_text;
                     std::string finish_reason = "length";
                     int out_tokens = 0;
+                    std::vector<int64_t> gen_ids;
                     auto t_prefill = t_start;
 
                     int64_t tok_id = 0;
@@ -1546,6 +1732,7 @@ void OpenAiHttpServer::run() {
                             scheduler_->wake();
                             break;
                         }
+                        gen_ids.push_back(tok_id);
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                         auto [dr, dc] = splitter.feed(piece);
                         acc_reasoning += dr;
@@ -1558,7 +1745,8 @@ void OpenAiHttpServer::run() {
                             scheduler_->wake();
                             break;
                         }
-                        if (out_tokens >= max_tokens) {
+                        if (out_tokens >= max_tokens || hf::has_token_repeat_loop(gen_ids)) {
+                            if (out_tokens < max_tokens) finish_reason = "stop";
                             job->cancel.store(true, std::memory_order_release);
                             scheduler_->wake();
                             break;
@@ -1679,6 +1867,7 @@ void OpenAiHttpServer::run() {
                 if (prefill_forced_tool) acc_content = forced_tool_text;
                 std::string finish_reason = "length";
                 int out_tokens = 0;
+                std::vector<int64_t> gen_ids;
 
                 SamplingParams sp{};
                 sp.temperature = temperature;
@@ -1697,6 +1886,7 @@ void OpenAiHttpServer::run() {
                         finish_reason = "stop";
                         return false;
                     }
+                    gen_ids.push_back(tok_id);
                     std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                     acc_raw += piece;
                     auto [dr, dc] = splitter.feed(piece);
@@ -1705,6 +1895,11 @@ void OpenAiHttpServer::run() {
                     size_t cut = std::string::npos;
                     if (!stops.empty() && has_stop_match(acc_content, stops, cut)) {
                         acc_content.resize(cut);
+                        finish_reason = "stop";
+                        return false;
+                    }
+                    if (hf::has_token_repeat_loop(gen_ids)) {
+                        if (think.trigger_loop_exit()) return out_tokens < max_tokens;
                         finish_reason = "stop";
                         return false;
                     }
@@ -1952,6 +2147,7 @@ void OpenAiHttpServer::run() {
 
                         int out_tokens = 0;
                         bool sent_role = false;
+                        std::vector<int64_t> gen_ids;
                         int64_t tok_id = 0;
                         while (job->pop_next(tok_id)) {
                             if (!sent_role) {
@@ -1980,6 +2176,7 @@ void OpenAiHttpServer::run() {
                                 scheduler_->wake();
                                 break;
                             }
+                            gen_ids.push_back(tok_id);
                             std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                             bool keep_going = (out_tokens < max_tokens);
                             if (!piece.empty()) {
@@ -1998,6 +2195,10 @@ void OpenAiHttpServer::run() {
                                     if (hit_stop) { finish_reason = "stop"; keep_going = false; }
                                     if (tc_parser.reached_tool_cap()) { finish_reason = "tool_calls"; keep_going = false; }
                                 }
+                            }
+                            if (keep_going && hf::has_token_repeat_loop(gen_ids)) {
+                                finish_reason = "stop";
+                                keep_going = false;
                             }
                             flush_sse();
                             if (!keep_going) {
@@ -2215,6 +2416,7 @@ void OpenAiHttpServer::run() {
                     sp.top_k = top_k;
                     sp.seed = seed;
 
+                    std::vector<int64_t> gen_ids;
                     auto emit_sse_tok = [&](int64_t tok_id) -> bool {
                         if (!sink.is_writable()) {
                             finish_reason = "stop";
@@ -2229,6 +2431,7 @@ void OpenAiHttpServer::run() {
                             finish_reason = "stop";
                             return false;
                         }
+                        gen_ids.push_back(tok_id);
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                         if (!piece.empty()) {
                             auto [dr, dc] = splitter.feed(piece);
@@ -2255,6 +2458,11 @@ void OpenAiHttpServer::run() {
                                     return false;
                                 }
                             }
+                        }
+                        if (hf::has_token_repeat_loop(gen_ids)) {
+                            if (think.trigger_loop_exit()) return out_tokens < max_tokens;
+                            finish_reason = "stop";
+                            return false;
                         }
                         return out_tokens < max_tokens;
                     };
@@ -2635,6 +2843,7 @@ void OpenAiHttpServer::run() {
 
                 std::string stop_reason = "max_tokens";
                 int out_tokens = 0;
+                std::vector<int64_t> gen_ids;
 
                 SamplingParams sp{};
                 sp.temperature = temperature;
@@ -2653,6 +2862,7 @@ void OpenAiHttpServer::run() {
                         stop_reason = "end_turn";
                         return false;
                     }
+                    gen_ids.push_back(tok_id);
                     std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                     auto [dr, dc] = splitter.feed(piece);
                     acc_reasoning += dr;
@@ -2661,6 +2871,11 @@ void OpenAiHttpServer::run() {
                     if (!stops.empty() && has_stop_match(acc_content, stops, cut)) {
                         acc_content.resize(cut);
                         stop_reason = "stop_sequence";
+                        return false;
+                    }
+                    if (hf::has_token_repeat_loop(gen_ids)) {
+                        if (think.trigger_loop_exit()) return out_tokens < max_tokens;
+                        stop_reason = "end_turn";
                         return false;
                     }
                     return out_tokens < max_tokens;
@@ -3024,6 +3239,7 @@ void OpenAiHttpServer::run() {
                     sp.top_k = top_k;
                     sp.seed = seed;
 
+                    std::vector<int64_t> gen_ids;
                     auto emit_sse_tok = [&](int64_t tok_id) -> bool {
                         if (!sink.is_writable()) { stop_reason = "end_turn"; return false; }
                         ++out_tokens;
@@ -3032,6 +3248,7 @@ void OpenAiHttpServer::run() {
                         cg->observe(tok_id);
                         force_tool.observe(tok_id);
                         if (tok_.is_stop_token(tok_id)) { stop_reason = "end_turn"; return false; }
+                        gen_ids.push_back(tok_id);
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                         if (!piece.empty()) {
                             auto [dr, dc] = splitter.feed(piece);
@@ -3052,6 +3269,11 @@ void OpenAiHttpServer::run() {
                                     return false;
                                 }
                             }
+                        }
+                        if (hf::has_token_repeat_loop(gen_ids)) {
+                            if (think.trigger_loop_exit()) return out_tokens < max_tokens;
+                            stop_reason = "end_turn";
+                            return false;
                         }
                         return out_tokens < max_tokens;
                     };
@@ -3554,10 +3776,43 @@ void OpenAiHttpServer::run() {
         }
     });
 
+    int idle_spill_s = 30;
+    if (const char* is_env = std::getenv("NEFON_IDLE_SPILL_S"); is_env && is_env[0]) {
+        idle_spill_s = std::max(0, std::atoi(is_env));
+    }
+    std::atomic<bool> idle_watcher_stop{false};
+    std::thread idle_watcher;
+    if (idle_spill_s > 0 && engine_.prefix_ring().enabled() && engine_.prefix_ring().disk_spill().enabled()) {
+        idle_watcher = std::thread([this, idle_spill_s, &idle_watcher_stop]() {
+            (void)cudaSetDevice(cfg_.device_id);
+            while (!idle_watcher_stop.load(std::memory_order_relaxed) &&
+                   !stop_requested_.load(std::memory_order_relaxed)) {
+                for (int i = 0; i < 20 && !idle_watcher_stop.load(std::memory_order_relaxed) &&
+                                !stop_requested_.load(std::memory_order_relaxed); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                if (idle_watcher_stop.load(std::memory_order_relaxed) ||
+                    stop_requested_.load(std::memory_order_relaxed)) break;
+                if (!spill_dirty_.load(std::memory_order_relaxed) || busy_.load(std::memory_order_relaxed)) continue;
+                const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
+                const int64_t last_s = last_activity_s_.load(std::memory_order_relaxed);
+                if (last_s <= 0 || (now_s - last_s) < idle_spill_s) continue;
+                std::unique_lock<std::mutex> lk(gen_mtx_, std::try_to_lock);
+                if (!lk.owns_lock()) continue;
+                if (!spill_dirty_.load(std::memory_order_relaxed)) continue;
+                engine_.prefix_ring().spill_all_live_to_disk();
+                engine_.prefix_ring().flush_disk_spill();
+                spill_dirty_.store(false, std::memory_order_relaxed);
+            }
+        });
+    }
+
     std::fprintf(stderr, "[Server] HyperFold-3090 (100%% C++20/CUDA) listening on http://%s:%d/v1 (OpenAI + Anthropic Messages API, Web UI: http://%s:%d/, model=%s)\n",
                  cfg_.host.c_str(), cfg_.port, cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str());
     svr.listen(cfg_.host, cfg_.port);
     svr_ptr_ = nullptr;
+    idle_watcher_stop.store(true, std::memory_order_relaxed);
+    if (idle_watcher.joinable()) idle_watcher.join();
 }
 
 } // namespace hf

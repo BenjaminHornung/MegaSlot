@@ -769,6 +769,9 @@ int main(int argc, char** argv) {
                         engine.set_tap_callback([&dspark](float* const taps[4], int p0, int M) {
                             dspark.ingest_taps(taps, p0, M);
                         });
+                        engine.set_slot_tap_callback([&dspark](int slot, float* const taps[4], int p0, int M) {
+                            dspark.ingest_taps_slot(slot, taps, p0, M);
+                        });
                         dspark_ptr = &dspark;
                     }
                 }
@@ -796,7 +799,13 @@ int main(int argc, char** argv) {
             const bool ink2_photon = (opt.prefill_profile == "photon" ||
                                       opt.prefill_profile == "photon-dsa" ||
                                       opt.prefill_profile == "photon-dsa-fast");
-            inkling2::Inkling2HttpServer server(engine, tok, opt.scfg, dspark_ptr, dflash2_ptr, is_igpu, std::move(session_file), ink2_photon);
+            size_t ink2_host_cache_bytes = opt.ecfg.alloc_prefix_ring ? (opt.ecfg.prefix_ring_gib << 30) : 0;
+            if (const char* env_hc = std::getenv("NEFON_INK2_HOST_CACHE_GIB"); env_hc && env_hc[0]) {
+                const long long gib = std::atoll(env_hc);
+                ink2_host_cache_bytes = (gib > 0) ? (static_cast<size_t>(gib) << 30) : 0;
+            }
+            inkling2::Inkling2HttpServer server(engine, tok, opt.scfg, dspark_ptr, dflash2_ptr, is_igpu,
+                                                std::move(session_file), ink2_photon, ink2_host_cache_bytes);
             g_inkling2_server.store(&server, std::memory_order_release);
             print_startup_banner(opt, "inkling2", static_cast<int>(engine.max_seq_len()),
                                  dflash2_ptr ? "dflash2" : (dspark_ptr ? "dspark" : "none"),

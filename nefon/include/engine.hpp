@@ -329,6 +329,35 @@ public:
     int slot_seq_len(int slot) const;
     void reset_slot(int slot);
     const float* prefill_slot(int slot, const int64_t* tokens, int M, bool compute_logits = true);
+    int prefill_slot_with_prefix_cache(
+        int slot,
+        const int64_t* tokens,
+        int M,
+        bool compute_logits = true,
+        int pinned_prefix = 0,
+        Hash128 tenant_salt = {}
+    );
+    // Incremental chunked slot prefill with PrefixRingCache restore + boundary capture
+    // (enables SRPT + prefill/decode interleaving across batch slots).
+    int begin_slot_prefill_with_prefix_cache(
+        int slot,
+        const int64_t* tokens,
+        int M,
+        int pinned_prefix,
+        Hash128 tenant_salt,
+        Hash128& out_cur_hash
+    );
+    void advance_slot_prefill_chunk(
+        int slot,
+        const int64_t* tokens,
+        int pos,
+        int chunk,
+        int M,
+        bool compute_logits,
+        int pinned_prefix,
+        Hash128 tenant_salt,
+        Hash128& io_cur_hash
+    );
     const float* forward_batch_decode_logits(const int32_t* slot_ids, const int64_t* tokens, int B);
     void forward_batch_decode(
         const int32_t* slot_ids,
@@ -458,6 +487,7 @@ private:
         int16_t       ngram_rows[MAX_BATCH_SLOTS * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS];
         int32_t       past_len[MAX_BATCH_SLOTS];
         int32_t       kv_base[MAX_BATCH_SLOTS];
+        int32_t       slot_ids[MAX_BATCH_SLOTS];
         float*        gdn_state_ptrs[MAX_BATCH_SLOTS];
         half*         gdn_conv_ptrs[MAX_BATCH_SLOTS];
         half*         ple_conv_ptrs[MAX_BATCH_SLOTS];

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -423,6 +424,179 @@ int main() {
         chk(cudaFree(d_rel), "free");
         chk(cudaFree(d_sink), "free");
         chk(cudaFree(d_out), "free");
+    }
+
+    // 7. Inkling-2 KVarN: Hoisted Inverse FWHT parity (S=32) + Multi-Slot Batched KVarN across 128-tok flush boundaries
+    for (hf::kvarn::KVarNMode mode : {hf::kvarn::KVarNMode::K4V4, hf::kvarn::KVarNMode::K4V2}) {
+        const int num_q_heads = 16;
+        const int num_kv_heads = 2;
+        const int D = 128;
+        const int rel_extent = 16;
+        const int max_slots = 4;
+        const int slot_cap = 512; // 4 tiles per slot
+        const int slot_tiles = slot_cap >> 7;
+        const int v_bits = (mode == hf::kvarn::KVarNMode::K4V2) ? 2 : 4;
+        const auto layout = hf::kvarn::KVarNTileLayout::make(D, 4, v_bits);
+        const int kv_stride = num_kv_heads * D;
+
+        // Heterogeneous initial lengths: slot 1 at 127 (sink->tile1 boundary), slot 2 at 255 (tile1 flush!)
+        const int init_lens[4] = {45, 127, 255, 310};
+        const int32_t h_slots[4] = {2, 0, 3, 1};
+        const int32_t h_bpos[4]  = {init_lens[2], init_lens[0], init_lens[3], init_lens[1]};
+
+        // Allocate batched KVarN pool
+        __nv_bfloat16 *d_ks = nullptr, *d_vs = nullptr, *d_kt = nullptr, *d_vt = nullptr;
+        uint8_t* d_tiles = nullptr;
+        float *d_rot = nullptr, *d_split = nullptr;
+        chk(cudaMalloc(&d_ks, size_t(max_slots) * 128 * kv_stride * sizeof(__nv_bfloat16)), "ks");
+        chk(cudaMalloc(&d_vs, size_t(max_slots) * 128 * kv_stride * sizeof(__nv_bfloat16)), "vs");
+        chk(cudaMalloc(&d_kt, size_t(max_slots) * 256 * kv_stride * sizeof(__nv_bfloat16)), "kt");
+        chk(cudaMalloc(&d_vt, size_t(max_slots) * 256 * kv_stride * sizeof(__nv_bfloat16)), "vt");
+        chk(cudaMalloc(&d_tiles, size_t(max_slots) * slot_tiles * num_kv_heads * layout.tile_bytes), "tiles");
+        chk(cudaMalloc(&d_rot, size_t(max_slots) * num_kv_heads * 128 * D * sizeof(float)), "rot");
+        chk(cudaMalloc(&d_split, 8ULL * num_q_heads * 32 * 130 * sizeof(float)), "split");
+        chk(cudaMemset(d_ks, 0, size_t(max_slots) * 128 * kv_stride * sizeof(__nv_bfloat16)), "z");
+        chk(cudaMemset(d_vs, 0, size_t(max_slots) * 128 * kv_stride * sizeof(__nv_bfloat16)), "z");
+        chk(cudaMemset(d_kt, 0, size_t(max_slots) * 256 * kv_stride * sizeof(__nv_bfloat16)), "z");
+        chk(cudaMemset(d_vt, 0, size_t(max_slots) * 256 * kv_stride * sizeof(__nv_bfloat16)), "z");
+        chk(cudaMemset(d_tiles, 0, size_t(max_slots) * slot_tiles * num_kv_heads * layout.tile_bytes), "z");
+
+        // Prefill each slot independently into its slice, and also prepare 1 decode token per slot
+        std::vector<__nv_bfloat16> h_dec_k(size_t(max_slots) * kv_stride);
+        std::vector<__nv_bfloat16> h_dec_v(size_t(max_slots) * kv_stride);
+        std::vector<__nv_bfloat16> h_dec_q(size_t(max_slots) * num_q_heads * D);
+        std::vector<__nv_bfloat16> h_dec_rel(size_t(max_slots) * num_q_heads * rel_extent);
+        std::vector<__nv_bfloat16> h_dec_sink(size_t(max_slots) * num_q_heads);
+
+        __nv_bfloat16 *d_ref_out[4] = {};
+        __nv_bfloat16 *d_hoist_out = nullptr, *d_nohoist_out = nullptr;
+        chk(cudaMalloc(&d_hoist_out, size_t(max_slots) * num_q_heads * D * sizeof(__nv_bfloat16)), "hoist");
+        chk(cudaMalloc(&d_nohoist_out, size_t(max_slots) * num_q_heads * D * sizeof(__nv_bfloat16)), "nohoist");
+
+        std::vector<std::vector<__nv_bfloat16>> slot_k_all(4), slot_v_all(4);
+        for (int s = 0; s < max_slots; ++s) {
+            const int L = init_lens[s];
+            slot_k_all[s].resize(size_t(L + 1) * kv_stride);
+            slot_v_all[s].resize(size_t(L + 1) * kv_stride);
+            for (size_t i = 0; i < slot_k_all[s].size(); ++i) {
+                slot_k_all[s][i] = to_bf16(0.2f * float(s + 1) + 0.5f * std::sin(0.031f * float(i + s * 113)));
+                slot_v_all[s][i] = to_bf16(-0.15f * float(s + 1) + 0.5f * std::cos(0.027f * float(i + s * 71)));
+            }
+            __nv_bfloat16 *dk_p = nullptr, *dv_p = nullptr;
+            chk(cudaMalloc(&dk_p, size_t(L) * kv_stride * sizeof(__nv_bfloat16)), "kp");
+            chk(cudaMalloc(&dv_p, size_t(L) * kv_stride * sizeof(__nv_bfloat16)), "vp");
+            chk(cudaMemcpy(dk_p, slot_k_all[s].data(), size_t(L) * kv_stride * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "h2d");
+            chk(cudaMemcpy(dv_p, slot_v_all[s].data(), size_t(L) * kv_stride * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "h2d");
+            launch_kv_cache_write_kvarn(
+                dk_p, dv_p,
+                d_ks + size_t(s) * 128 * kv_stride,
+                d_vs + size_t(s) * 128 * kv_stride,
+                d_kt + size_t(s) * 256 * kv_stride,
+                d_vt + size_t(s) * 256 * kv_stride,
+                d_tiles + size_t(s) * slot_tiles * num_kv_heads * layout.tile_bytes,
+                d_rot, max_slots, L, 0, num_kv_heads, slot_cap, mode, nullptr);
+            chk(cudaFree(dk_p), "f");
+            chk(cudaFree(dv_p), "f");
+        }
+        for (int m = 0; m < max_slots; ++m) {
+            const int s = h_slots[m];
+            const int L = init_lens[s];
+            std::memcpy(h_dec_k.data() + size_t(m) * kv_stride,
+                        slot_k_all[s].data() + size_t(L) * kv_stride,
+                        size_t(kv_stride) * sizeof(__nv_bfloat16));
+            std::memcpy(h_dec_v.data() + size_t(m) * kv_stride,
+                        slot_v_all[s].data() + size_t(L) * kv_stride,
+                        size_t(kv_stride) * sizeof(__nv_bfloat16));
+            for (int i = 0; i < num_q_heads * D; ++i)
+                h_dec_q[size_t(m) * num_q_heads * D + i] = to_bf16(0.4f * std::sin(0.05f * float(i + m * 37)));
+            for (int i = 0; i < num_q_heads * rel_extent; ++i)
+                h_dec_rel[size_t(m) * num_q_heads * rel_extent + i] = to_bf16(-0.05f * float(i % rel_extent));
+            for (int i = 0; i < num_q_heads; ++i)
+                h_dec_sink[size_t(m) * num_q_heads + i] = to_bf16(-1.0f + 0.05f * float(i));
+        }
+
+        __nv_bfloat16 *d_bk = nullptr, *d_bv = nullptr, *d_bq = nullptr, *d_brel = nullptr, *d_bsink = nullptr;
+        int32_t *d_bslots = nullptr, *d_bpos = nullptr;
+        chk(cudaMalloc(&d_bk, h_dec_k.size() * sizeof(__nv_bfloat16)), "bk");
+        chk(cudaMalloc(&d_bv, h_dec_v.size() * sizeof(__nv_bfloat16)), "bv");
+        chk(cudaMalloc(&d_bq, h_dec_q.size() * sizeof(__nv_bfloat16)), "bq");
+        chk(cudaMalloc(&d_brel, h_dec_rel.size() * sizeof(__nv_bfloat16)), "brel");
+        chk(cudaMalloc(&d_bsink, h_dec_sink.size() * sizeof(__nv_bfloat16)), "bsink");
+        chk(cudaMalloc(&d_bslots, sizeof(h_slots)), "bslots");
+        chk(cudaMalloc(&d_bpos, sizeof(h_bpos)), "bpos");
+        chk(cudaMemcpy(d_bk, h_dec_k.data(), h_dec_k.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_bv, h_dec_v.data(), h_dec_v.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_bq, h_dec_q.data(), h_dec_q.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_brel, h_dec_rel.data(), h_dec_rel.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_bsink, h_dec_sink.data(), h_dec_sink.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_bslots, h_slots, sizeof(h_slots), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_bpos, h_bpos, sizeof(h_bpos), cudaMemcpyHostToDevice), "h2d");
+
+        // Batched write + flush (slot 2 flushes tile 1 at pos=255!)
+        launch_kv_cache_write_kvarn(
+            d_bk, d_bv, d_ks, d_vs, d_kt, d_vt, d_tiles, d_rot, max_slots,
+            max_slots, 0, num_kv_heads, slot_cap, mode, nullptr,
+            nullptr, -1, d_bslots, d_bpos, slot_cap);
+
+        // Batched attention with hoisted WHT (S=32) vs non-hoisted WHT (S=32)
+        launch_inkling2_attention_kvarn(
+            d_bq, d_ks, d_vs, d_kt, d_vt, d_tiles, d_brel, d_bsink, d_hoist_out,
+            max_slots, 0, num_q_heads, num_kv_heads, rel_extent, slot_cap, mode, nullptr,
+            nullptr, d_split, nullptr, 32, nullptr, d_bslots, d_bpos, slot_cap, /*hoist=*/1);
+        launch_inkling2_attention_kvarn(
+            d_bq, d_ks, d_vs, d_kt, d_vt, d_tiles, d_brel, d_bsink, d_nohoist_out,
+            max_slots, 0, num_q_heads, num_kv_heads, rel_extent, slot_cap, mode, nullptr,
+            nullptr, d_split, nullptr, 32, nullptr, d_bslots, d_bpos, slot_cap, /*hoist=*/0);
+
+        // Reference: run single-slot attention on each slot's exact slice
+        for (int m = 0; m < max_slots; ++m) {
+            const int s = h_slots[m];
+            chk(cudaMalloc(&d_ref_out[m], size_t(num_q_heads) * D * sizeof(__nv_bfloat16)), "ref");
+            launch_inkling2_attention_kvarn(
+                d_bq + size_t(m) * num_q_heads * D,
+                d_ks + size_t(s) * 128 * kv_stride,
+                d_vs + size_t(s) * 128 * kv_stride,
+                d_kt + size_t(s) * 256 * kv_stride,
+                d_vt + size_t(s) * 256 * kv_stride,
+                d_tiles + size_t(s) * slot_tiles * num_kv_heads * layout.tile_bytes,
+                d_brel + size_t(m) * num_q_heads * rel_extent,
+                d_bsink + size_t(m) * num_q_heads,
+                d_ref_out[m],
+                1, init_lens[s], num_q_heads, num_kv_heads, rel_extent, slot_cap, mode, nullptr,
+                nullptr, d_split, nullptr, 32, nullptr, nullptr, nullptr, 0, /*hoist=*/0);
+        }
+        chk(cudaDeviceSynchronize(), "sync");
+
+        std::vector<__nv_bfloat16> h_hoist(size_t(max_slots) * num_q_heads * D);
+        std::vector<__nv_bfloat16> h_nohoist(size_t(max_slots) * num_q_heads * D);
+        chk(cudaMemcpy(h_hoist.data(), d_hoist_out, h_hoist.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost), "d2h");
+        chk(cudaMemcpy(h_nohoist.data(), d_nohoist_out, h_nohoist.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost), "d2h");
+
+        float max_hoist_diff = 0.0f, max_batch_diff = 0.0f;
+        for (int m = 0; m < max_slots; ++m) {
+            std::vector<__nv_bfloat16> h_ref(size_t(num_q_heads) * D);
+            chk(cudaMemcpy(h_ref.data(), d_ref_out[m], h_ref.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost), "d2h");
+            for (int i = 0; i < num_q_heads * D; ++i) {
+                const float vh = from_bf16(h_hoist[size_t(m) * num_q_heads * D + i]);
+                const float vn = from_bf16(h_nohoist[size_t(m) * num_q_heads * D + i]);
+                const float vr = from_bf16(h_ref[i]);
+                max_hoist_diff = std::max(max_hoist_diff, std::fabs(vh - vn));
+                max_batch_diff = std::max(max_batch_diff, std::fabs(vh - vr));
+            }
+            chk(cudaFree(d_ref_out[m]), "f");
+        }
+        std::printf("[test_inkling2_primitives] KVarN %s (B=4, S=32): hoist_diff=%.5f batch_vs_solo_diff=%.5f\n",
+                    hf::kvarn::kvarn_mode_name(mode), max_hoist_diff, max_batch_diff);
+        check(max_hoist_diff < 2e-2f && max_batch_diff < 2e-2f,
+              "Inkling-2 Batched KVarN + Hoisted Inverse FWHT matches solo reference");
+
+        chk(cudaFree(d_ks), "f"); chk(cudaFree(d_vs), "f");
+        chk(cudaFree(d_kt), "f"); chk(cudaFree(d_vt), "f");
+        chk(cudaFree(d_tiles), "f"); chk(cudaFree(d_rot), "f"); chk(cudaFree(d_split), "f");
+        chk(cudaFree(d_hoist_out), "f"); chk(cudaFree(d_nohoist_out), "f");
+        chk(cudaFree(d_bk), "f"); chk(cudaFree(d_bv), "f"); chk(cudaFree(d_bq), "f");
+        chk(cudaFree(d_brel), "f"); chk(cudaFree(d_bsink), "f");
+        chk(cudaFree(d_bslots), "f"); chk(cudaFree(d_bpos), "f");
     }
 
     return g_fail ? 1 : 0;
