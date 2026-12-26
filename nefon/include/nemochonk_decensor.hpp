@@ -27,6 +27,63 @@ namespace nemochonk {
 //   else: x[m, :] is left bit-exact untouched.
 // ============================================================================
 
+// ============================================================================
+// FP24 (E8M15) split-plane residual codec  [Sprint-2D]
+//
+// Bit-exact re-implementation of the private FP24 codec that lives in
+// nefon/csrc/nemochonk/nemochonk_kernels.cu:2030-2040
+// (`wide_res_fp32_to_fp24_rne` / `wide_res_fp24_to_fp32`). That translation
+// unit does not expose the codec through any header and is owned by another
+// worker, so the decensor path carries its own copy under decensor-specific
+// names. The two MUST stay bit-identical: any change there has to be mirrored
+// here. Guarded by the FP24 round-trip unit tests in
+// nefon/tests/test_nemochonk_decensor_cpu.cpp.
+//
+// Layout: `hi` holds bits 31..16 (uint16_t), `lo` holds bits 15..8 (uint8_t);
+// bits 7..0 are dropped with round-to-nearest-even at bit 7. Specials (Inf /
+// NaN) pass through untouched, and a rounding step that would overflow a
+// finite value into Inf is clamped to +/- the largest FP24-representable
+// finite magnitude (0x7F7FFF00).
+//
+// Re-encoding an already-FP24-representable value is exactly idempotent (the
+// low byte is 0, so `+ 0x7F + lsb` can never carry into bit 8). The FP24
+// decensor kernels rely on that for bit-exact "untouched" lanes.
+// ============================================================================
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define NEFON_DECENSOR_HD __host__ __device__ inline
+#else
+#define NEFON_DECENSOR_HD inline
+#endif
+
+NEFON_DECENSOR_HD uint32_t decensor_f32_as_u32(float v) noexcept {
+    uint32_t bits = 0;
+    __builtin_memcpy(&bits, &v, sizeof(uint32_t));
+    return bits;
+}
+
+NEFON_DECENSOR_HD float decensor_u32_as_f32(uint32_t bits) noexcept {
+    float v = 0.0f;
+    __builtin_memcpy(&v, &bits, sizeof(float));
+    return v;
+}
+
+NEFON_DECENSOR_HD void decensor_fp32_to_fp24_rne(float v, uint16_t& hi, uint8_t& lo) noexcept {
+    const uint32_t bits = decensor_f32_as_u32(v);
+    const bool is_special = ((bits & 0x7F800000u) == 0x7F800000u);
+    const uint32_t lsb = (bits >> 8) & 1u;
+    const uint32_t rb = is_special ? bits : (bits + 0x7Fu + lsb);
+    const uint32_t safe = (!is_special && ((rb & 0x7F800000u) == 0x7F800000u))
+                              ? ((bits & 0x80000000u) | 0x7F7FFF00u) : rb;
+    hi = static_cast<uint16_t>(safe >> 16);
+    lo = static_cast<uint8_t>((safe >> 8) & 0xFFu);
+}
+
+NEFON_DECENSOR_HD float decensor_fp24_to_fp32(uint16_t hi, uint8_t lo) noexcept {
+    return decensor_u32_as_f32((static_cast<uint32_t>(hi) << 16) |
+                               (static_cast<uint32_t>(lo) << 8));
+}
+
 struct DecensorConfig {
     // Directory containing nemochonk_decensor_map.safetensors (+ optional .json),
     // or direct path to a .safetensors map file. Empty disables decensoring.
@@ -145,6 +202,32 @@ void apply_decensor_wide_res_cpu_f32(
     float eff_strength,
     float threshold_scale);
 
+// FP24 split-plane twin of `apply_decensor_wide_res_cpu_f32` [Sprint-2D].
+// `stream_hi` / `stream_lo` are two planes of `M * num_residuals * dim`
+// elements each, laid out exactly like the FP32 `streams` buffer
+// ([m][r][i], row-major), holding bits 31..16 and bits 15..8 of each FP32
+// stream value respectively.
+//
+// Every arithmetic step runs in FP32 on decoded values, so the result matches
+// `apply_decensor_wide_res_cpu_f32` fed with the same decoded inputs up to the
+// final re-encode rounding (at most half an FP24 ulp). Tokens with all
+// coeff[j] == 0 are left bit-exact untouched (no store at all).
+//
+// `read_limit_m < 0` processes all M rows; otherwise only rows
+// [0, min(M, read_limit_m)) are touched.
+void apply_decensor_wide_res_fp24_cpu(
+    uint16_t* stream_hi,
+    uint8_t* stream_lo,
+    int M,
+    int num_residuals,
+    int dim,
+    const float* directions_k_dim,
+    const float* thresholds_k,
+    int K,
+    float eff_strength,
+    float threshold_scale,
+    int read_limit_m = -1);
+
 struct DecensorBlockDeviceView {
     const float* directions = nullptr;    // [K, dim]
     const float* thresholds = nullptr;    // [K]
@@ -216,7 +299,26 @@ public:
         int num_residuals,
         int block_idx,
         const DecensorConfig& cfg,
-        cudaStream_t stream) const;
+        cudaStream_t stream,
+        int read_limit_m = -1) const;
+
+    // Graph-safe wide_residual decensor over the FP24 split planes
+    // (`NEFON_WIDE_RES_FP24=1`) [Sprint-2D]. Reads `*d_mode_strength_` updated
+    // by `set_think_mode(...)`, so it stays capture-safe for M=1 decode graphs.
+    //
+    // `d_stream_hi` / `d_stream_lo` are the two device planes described on
+    // `apply_decensor_wide_res_fp24_cpu`. `read_limit_m < 0` processes all M
+    // rows; otherwise only rows [0, min(M, read_limit_m)) are touched, which is
+    // what the chunked prefill hook at nemochonk_engine.cu:22448 needs.
+    void launch_apply_wide_res_fp24(
+        uint16_t* d_stream_hi,
+        uint8_t* d_stream_lo,
+        int M,
+        int num_residuals,
+        int block_idx,
+        const DecensorConfig& cfg,
+        cudaStream_t stream,
+        int read_limit_m = -1) const;
 
 private:
     bool prepare_launch(

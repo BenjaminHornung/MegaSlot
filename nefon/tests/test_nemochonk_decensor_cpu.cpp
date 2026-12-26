@@ -591,6 +591,425 @@ void test_wide_res_3stream_parity() {
           "Wide-res 3-stream: active token reduces stream mean to tau and shifts all 3 streams uniformly");
 }
 
+// ===========================================================================
+// Sprint-2D: FP24 (E8M15) split-plane wide-residual decensor
+// ===========================================================================
+
+// Deterministic xorshift32 so the FP24 parity numbers are reproducible across
+// hosts and standard libraries (std::mt19937 distributions are not).
+struct Rng32 {
+    uint32_t s;
+    explicit Rng32(uint32_t seed) : s(seed ? seed : 0x9E3779B9u) {}
+    uint32_t next_u32() {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        return s;
+    }
+    // Uniform in [-mag, mag).
+    float next_sym(float mag) {
+        const float u = static_cast<float>(next_u32() >> 8) * (1.0f / 16777216.0f);
+        return (u * 2.0f - 1.0f) * mag;
+    }
+};
+
+uint32_t f32_bits(float v) {
+    uint32_t b = 0;
+    std::memcpy(&b, &v, sizeof(b));
+    return b;
+}
+
+float bits_f32(uint32_t b) {
+    float v = 0.0f;
+    std::memcpy(&v, &b, sizeof(v));
+    return v;
+}
+
+// Encodes `src` [n] into the two FP24 planes and also writes back the exact
+// decoded FP32 values, so FP32 and FP24 references can be fed identical inputs.
+void fp24_quantize_plane(const std::vector<float>& src,
+                         std::vector<uint16_t>& hi,
+                         std::vector<uint8_t>& lo,
+                         std::vector<float>& decoded) {
+    using namespace hf::nemochonk;
+    hi.assign(src.size(), 0);
+    lo.assign(src.size(), 0);
+    decoded.assign(src.size(), 0.0f);
+    for (size_t i = 0; i < src.size(); ++i) {
+        decensor_fp32_to_fp24_rne(src[i], hi[i], lo[i]);
+        decoded[i] = decensor_fp24_to_fp32(hi[i], lo[i]);
+    }
+}
+
+// Builds K orthonormal rows of length `dim` by modified Gram-Schmidt.
+std::vector<float> make_orthonormal_dirs(int K, int dim, uint32_t seed) {
+    Rng32 rng(seed);
+    std::vector<float> d(static_cast<size_t>(K) * static_cast<size_t>(dim), 0.0f);
+    for (int j = 0; j < K; ++j) {
+        float* row = d.data() + static_cast<size_t>(j) * static_cast<size_t>(dim);
+        for (int i = 0; i < dim; ++i) {
+            row[i] = rng.next_sym(1.0f);
+        }
+        for (int q = 0; q < j; ++q) {
+            const float* prev = d.data() + static_cast<size_t>(q) * static_cast<size_t>(dim);
+            double dot = 0.0;
+            for (int i = 0; i < dim; ++i) dot += static_cast<double>(row[i]) * prev[i];
+            for (int i = 0; i < dim; ++i) row[i] -= static_cast<float>(dot) * prev[i];
+        }
+        double n2 = 0.0;
+        for (int i = 0; i < dim; ++i) n2 += static_cast<double>(row[i]) * row[i];
+        const float inv = static_cast<float>(1.0 / std::sqrt(n2));
+        for (int i = 0; i < dim; ++i) row[i] *= inv;
+    }
+    return d;
+}
+
+void test_fp24_codec_roundtrip() {
+    using namespace hf::nemochonk;
+
+    // 1. Values whose low mantissa byte is already zero survive exactly.
+    {
+        bool ok = true;
+        const float exacts[] = {0.0f, -0.0f, 1.0f, -1.0f, 0.5f, 2.0f, 1024.0f,
+                                -3.25f, 1.52587890625e-05f, 65504.0f};
+        for (float v : exacts) {
+            uint16_t hi = 0;
+            uint8_t lo = 0;
+            decensor_fp32_to_fp24_rne(v, hi, lo);
+            const float back = decensor_fp24_to_fp32(hi, lo);
+            if (f32_bits(back) != f32_bits(v)) ok = false;
+        }
+        check(ok, "FP24 codec: FP24-representable values round-trip bit-exactly (incl. -0.0)");
+    }
+
+    // 2. Re-encoding a decoded value is exactly idempotent. The FP24 decensor
+    //    kernels depend on this for their bit-exact zero-delta lanes.
+    {
+        Rng32 rng(0xC0FFEEu);
+        bool ok = true;
+        for (int it = 0; it < 20000 && ok; ++it) {
+            const uint32_t bits = rng.next_u32();
+            if ((bits & 0x7F800000u) == 0x7F800000u) continue; // specials covered below
+            uint16_t hi = 0;
+            uint8_t lo = 0;
+            decensor_fp32_to_fp24_rne(bits_f32(bits), hi, lo);
+            const float dec = decensor_fp24_to_fp32(hi, lo);
+            uint16_t hi2 = 0;
+            uint8_t lo2 = 0;
+            decensor_fp32_to_fp24_rne(dec, hi2, lo2);
+            if (hi2 != hi || lo2 != lo) ok = false;
+        }
+        check(ok, "FP24 codec: decode->encode is exactly idempotent over 20k random bit patterns");
+    }
+
+    // 3. Round-to-nearest-even at bit 7, including the tie cases.
+    {
+        struct Case { uint32_t in; uint32_t want; const char* what; };
+        const Case cases[] = {
+            {0x3F800000u, 0x3F8000u, "no rounding needed"},
+            {0x3F80007Fu, 0x3F8000u, "below tie rounds down"},
+            {0x3F800080u, 0x3F8000u, "exact tie, lsb 0 -> rounds to even (down)"},
+            {0x3F800180u, 0x3F8002u, "exact tie, lsb 1 -> rounds to even (up)"},
+            {0x3F800081u, 0x3F8001u, "above tie rounds up"},
+            {0x3F8001FFu, 0x3F8002u, "just under next step rounds up"},
+        };
+        bool ok = true;
+        for (const Case& c : cases) {
+            uint16_t hi = 0;
+            uint8_t lo = 0;
+            decensor_fp32_to_fp24_rne(bits_f32(c.in), hi, lo);
+            const uint32_t got = (static_cast<uint32_t>(hi) << 8) | static_cast<uint32_t>(lo);
+            if (got != c.want) {
+                std::fprintf(stderr, "  RNE mismatch (%s): in=0x%08X got=0x%06X want=0x%06X\n",
+                             c.what, c.in, got, c.want);
+                ok = false;
+            }
+        }
+        check(ok, "FP24 codec: round-to-nearest-even at bit 7 (ties to even both directions)");
+    }
+
+    // 4. Inf / NaN pass through untouched; a rounding step that would overflow
+    //    a finite value into Inf is clamped instead.
+    {
+        bool ok = true;
+        const uint32_t specials[] = {0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC00001u};
+        for (uint32_t b : specials) {
+            uint16_t hi = 0;
+            uint8_t lo = 0;
+            decensor_fp32_to_fp24_rne(bits_f32(b), hi, lo);
+            if (((static_cast<uint32_t>(hi) << 16) | (static_cast<uint32_t>(lo) << 8)) != (b & 0xFFFFFF00u)) {
+                ok = false;
+            }
+        }
+        uint16_t hi = 0;
+        uint8_t lo = 0;
+        decensor_fp32_to_fp24_rne(bits_f32(0x7F7FFFFFu), hi, lo); // +FLT_MAX
+        const bool clamp_pos = (hi == 0x7F7Fu && lo == 0xFFu);
+        decensor_fp32_to_fp24_rne(bits_f32(0xFF7FFFFFu), hi, lo); // -FLT_MAX
+        const bool clamp_neg = (hi == 0xFF7Fu && lo == 0xFFu);
+        check(ok && clamp_pos && clamp_neg,
+              "FP24 codec: Inf/NaN pass through and finite overflow clamps to +/-0x7F7FFF00");
+    }
+
+    // 5. Relative error never exceeds half an FP24 ulp (2^-16).
+    {
+        Rng32 rng(0x5EED1234u);
+        double worst_rel = 0.0;
+        for (int it = 0; it < 50000; ++it) {
+            const float v = rng.next_sym(8.0f);
+            uint16_t hi = 0;
+            uint8_t lo = 0;
+            decensor_fp32_to_fp24_rne(v, hi, lo);
+            const float back = decensor_fp24_to_fp32(hi, lo);
+            if (v != 0.0f) {
+                const double rel = std::fabs(static_cast<double>(back - v) / static_cast<double>(v));
+                if (rel > worst_rel) worst_rel = rel;
+            }
+        }
+        std::printf("  [info] FP24 worst relative error over 50k samples: %.3e (bound 1.526e-05)\n", worst_rel);
+        check(worst_rel <= 1.5259e-05,
+              "FP24 codec: relative error <= 2^-16 over 50k random samples");
+    }
+}
+
+// The load-bearing Sprint-2D parity test: given the *same* decoded inputs, the
+// FP24 split-plane reference must reproduce the FP32 wide-res reference.
+//
+// Two assertions are made, the second strictly stronger than the one the
+// sprint gate asks for:
+//   (a) max_abs(decode(fp24_out) - fp32_out) < 1e-5
+//   (b) fp24_out == encode(fp32_out), bit for bit -- i.e. every arithmetic
+//       step is identical and the only difference is the final re-encode.
+void test_wide_res_fp24_parity_vs_f32() {
+    using namespace hf::nemochonk;
+    const int M = 6;
+    const int R = 3;
+    const int dim = 3072; // production wide-residual hidden size
+    const int K = 3;
+    const float eff_s = 0.5f;
+    const float tau_scale = 1.0f;
+
+    const std::vector<float> dirs = make_orthonormal_dirs(K, dim, 0xABCD0001u);
+    const std::vector<float> taus(static_cast<size_t>(K), 0.0f);
+
+    // Bounded magnitudes keep every stored value inside [0.5, 1.0), where half
+    // an FP24 ulp is 7.63e-06 and therefore below the 1e-5 gate.
+    Rng32 rng(0x13572468u);
+    const size_t n = static_cast<size_t>(M) * static_cast<size_t>(R) * static_cast<size_t>(dim);
+    std::vector<float> raw(n, 0.0f);
+    for (size_t i = 0; i < n; ++i) raw[i] = rng.next_sym(0.30f);
+    // Push even tokens above the threshold and odd tokens below it so both the
+    // active and the bit-exact zero-touch branch are exercised.
+    for (int m = 0; m < M; ++m) {
+        const float bias = (m % 2 == 0) ? 0.20f : -0.20f;
+        for (int r = 0; r < R; ++r) {
+            float* row = raw.data() + (static_cast<size_t>(m) * R + r) * dim;
+            for (int i = 0; i < dim; ++i) row[i] += bias * dirs[i];
+        }
+    }
+
+    std::vector<uint16_t> hi;
+    std::vector<uint8_t> lo;
+    std::vector<float> decoded;
+    fp24_quantize_plane(raw, hi, lo, decoded);
+    const std::vector<uint16_t> hi_before = hi;
+    const std::vector<uint8_t> lo_before = lo;
+
+    std::vector<float> f32_out = decoded;
+    apply_decensor_wide_res_cpu_f32(f32_out.data(), M, R, dim, dirs.data(), taus.data(), K, eff_s, tau_scale);
+    apply_decensor_wide_res_fp24_cpu(hi.data(), lo.data(), M, R, dim, dirs.data(), taus.data(), K, eff_s, tau_scale);
+
+    double max_abs = 0.0;
+    bool bit_exact = true;
+    double max_mag = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const float got = decensor_fp24_to_fp32(hi[i], lo[i]);
+        const double d = std::fabs(static_cast<double>(got) - static_cast<double>(f32_out[i]));
+        if (d > max_abs) max_abs = d;
+        if (std::fabs(static_cast<double>(f32_out[i])) > max_mag) max_mag = std::fabs(static_cast<double>(f32_out[i]));
+        uint16_t eh = 0;
+        uint8_t el = 0;
+        decensor_fp32_to_fp24_rne(f32_out[i], eh, el);
+        if (eh != hi[i] || el != lo[i]) bit_exact = false;
+    }
+
+    // Both branches must actually have been taken, or the test proves nothing.
+    size_t changed_tokens = 0;
+    size_t untouched_tokens = 0;
+    const size_t tok_elems = static_cast<size_t>(R) * static_cast<size_t>(dim);
+    for (int m = 0; m < M; ++m) {
+        const size_t off = static_cast<size_t>(m) * tok_elems;
+        const bool same_hi = std::memcmp(hi.data() + off, hi_before.data() + off, tok_elems * sizeof(uint16_t)) == 0;
+        const bool same_lo = std::memcmp(lo.data() + off, lo_before.data() + off, tok_elems * sizeof(uint8_t)) == 0;
+        if (same_hi && same_lo) ++untouched_tokens; else ++changed_tokens;
+    }
+
+    std::printf("  [info] wide-res FP24 parity: max_abs=%.3e  max|out|=%.3f  active_tokens=%zu  zero_touch_tokens=%zu\n",
+                max_abs, max_mag, changed_tokens, untouched_tokens);
+    check(changed_tokens > 0 && untouched_tokens > 0,
+          "Wide-res FP24: both the active and the zero-touch branch are exercised");
+    check(max_abs < 1e-5,
+          "Wide-res FP24: max_abs vs FP32 wide-res decensor < 1e-5");
+    check(bit_exact,
+          "Wide-res FP24: output is bit-identical to encode(FP32 reference output)");
+}
+
+void test_wide_res_fp24_zero_touch_bit_exact() {
+    using namespace hf::nemochonk;
+    const int M = 3;
+    const int R = 3;
+    const int dim = 1024;
+    const int K = 2;
+
+    const std::vector<float> dirs = make_orthonormal_dirs(K, dim, 0x77770001u);
+    // Threshold far above any achievable projection -> no token may be touched.
+    const std::vector<float> taus(static_cast<size_t>(K), 1.0e6f);
+
+    Rng32 rng(0x2468ACE0u);
+    const size_t n = static_cast<size_t>(M) * static_cast<size_t>(R) * static_cast<size_t>(dim);
+    std::vector<float> raw(n, 0.0f);
+    for (size_t i = 0; i < n; ++i) raw[i] = rng.next_sym(0.5f);
+
+    std::vector<uint16_t> hi;
+    std::vector<uint8_t> lo;
+    std::vector<float> decoded;
+    fp24_quantize_plane(raw, hi, lo, decoded);
+    const std::vector<uint16_t> hi_before = hi;
+    const std::vector<uint8_t> lo_before = lo;
+
+    apply_decensor_wide_res_fp24_cpu(hi.data(), lo.data(), M, R, dim, dirs.data(), taus.data(), K, 1.0f, 1.0f);
+    const bool untouched =
+        std::memcmp(hi.data(), hi_before.data(), hi.size() * sizeof(uint16_t)) == 0 &&
+        std::memcmp(lo.data(), lo_before.data(), lo.size()) == 0;
+    check(untouched, "Wide-res FP24: below-threshold tokens stay bit-exact (memcmp == 0 on both planes)");
+
+    // eff_strength <= 0 and K == 0 must also be complete no-ops.
+    apply_decensor_wide_res_fp24_cpu(hi.data(), lo.data(), M, R, dim, dirs.data(), taus.data(), K, 0.0f, 1.0f);
+    apply_decensor_wide_res_fp24_cpu(hi.data(), lo.data(), M, R, dim, dirs.data(), taus.data(), 0, 1.0f, 1.0f);
+    apply_decensor_wide_res_fp24_cpu(nullptr, lo.data(), M, R, dim, dirs.data(), taus.data(), K, 1.0f, 1.0f);
+    const bool still_untouched =
+        std::memcmp(hi.data(), hi_before.data(), hi.size() * sizeof(uint16_t)) == 0 &&
+        std::memcmp(lo.data(), lo_before.data(), lo.size()) == 0;
+    check(still_untouched, "Wide-res FP24: disabled/degenerate arguments are complete no-ops");
+}
+
+// read_limit_m is what nemochonk_engine.cu:22448 passes: rows >= the limit are
+// not part of the chunk yet and must not be read or written.
+void test_wide_res_fp24_read_limit() {
+    using namespace hf::nemochonk;
+    const int M = 8;
+    const int R = 3;
+    const int dim = 1024;
+    const int K = 1;
+    const int limit = 5;
+
+    const std::vector<float> dirs = make_orthonormal_dirs(K, dim, 0x31415926u);
+    const std::vector<float> taus(static_cast<size_t>(K), 0.0f);
+
+    Rng32 rng(0x0BADF00Du);
+    const size_t tok_elems = static_cast<size_t>(R) * static_cast<size_t>(dim);
+    const size_t n = static_cast<size_t>(M) * tok_elems;
+    std::vector<float> raw(n, 0.0f);
+    for (size_t i = 0; i < n; ++i) raw[i] = rng.next_sym(0.25f);
+    for (int m = 0; m < M; ++m) {
+        for (int r = 0; r < R; ++r) {
+            float* row = raw.data() + (static_cast<size_t>(m) * R + r) * dim;
+            for (int i = 0; i < dim; ++i) row[i] += 0.25f * dirs[i]; // every token active
+        }
+    }
+
+    std::vector<uint16_t> hi_full, hi_lim;
+    std::vector<uint8_t> lo_full, lo_lim;
+    std::vector<float> decoded;
+    fp24_quantize_plane(raw, hi_full, lo_full, decoded);
+    hi_lim = hi_full;
+    lo_lim = lo_full;
+    const std::vector<uint16_t> hi_before = hi_full;
+    const std::vector<uint8_t> lo_before = lo_full;
+
+    apply_decensor_wide_res_fp24_cpu(hi_full.data(), lo_full.data(), M, R, dim,
+                                     dirs.data(), taus.data(), K, 0.5f, 1.0f, -1);
+    apply_decensor_wide_res_fp24_cpu(hi_lim.data(), lo_lim.data(), M, R, dim,
+                                     dirs.data(), taus.data(), K, 0.5f, 1.0f, limit);
+
+    const size_t head = static_cast<size_t>(limit) * tok_elems;
+    const bool head_matches =
+        std::memcmp(hi_lim.data(), hi_full.data(), head * sizeof(uint16_t)) == 0 &&
+        std::memcmp(lo_lim.data(), lo_full.data(), head) == 0;
+    const size_t tail_off = head;
+    const size_t tail = n - head;
+    const bool tail_untouched =
+        std::memcmp(hi_lim.data() + tail_off, hi_before.data() + tail_off, tail * sizeof(uint16_t)) == 0 &&
+        std::memcmp(lo_lim.data() + tail_off, lo_before.data() + tail_off, tail) == 0;
+    const bool full_run_changed_tail =
+        std::memcmp(hi_full.data() + tail_off, hi_before.data() + tail_off, tail * sizeof(uint16_t)) != 0;
+
+    check(head_matches, "Wide-res FP24 read_limit_m: rows [0, limit) match the unlimited run bit-for-bit");
+    check(tail_untouched, "Wide-res FP24 read_limit_m: rows >= limit stay bit-exact untouched");
+    check(full_run_changed_tail, "Wide-res FP24 read_limit_m: the unlimited run does modify those tail rows");
+
+    // read_limit_m >= M behaves exactly like -1, and <= 0 is a no-op.
+    std::vector<uint16_t> hi_big = hi_before;
+    std::vector<uint8_t> lo_big = lo_before;
+    apply_decensor_wide_res_fp24_cpu(hi_big.data(), lo_big.data(), M, R, dim,
+                                     dirs.data(), taus.data(), K, 0.5f, 1.0f, M + 99);
+    std::vector<uint16_t> hi_zero = hi_before;
+    std::vector<uint8_t> lo_zero = lo_before;
+    apply_decensor_wide_res_fp24_cpu(hi_zero.data(), lo_zero.data(), M, R, dim,
+                                     dirs.data(), taus.data(), K, 0.5f, 1.0f, 0);
+    check(std::memcmp(hi_big.data(), hi_full.data(), n * sizeof(uint16_t)) == 0 &&
+          std::memcmp(lo_big.data(), lo_full.data(), n) == 0,
+          "Wide-res FP24 read_limit_m: limit >= M is identical to limit == -1");
+    check(std::memcmp(hi_zero.data(), hi_before.data(), n * sizeof(uint16_t)) == 0 &&
+          std::memcmp(lo_zero.data(), lo_before.data(), n) == 0,
+          "Wide-res FP24 read_limit_m: limit == 0 is a no-op");
+}
+
+// End-to-end quality check: an FP32 pipeline on un-quantized inputs vs the FP24
+// pipeline. Unlike the parity test above this *does* include the input
+// quantization error, so it bounds what switching the residual planes to FP24
+// actually costs the decensor result.
+void test_wide_res_fp24_end_to_end_quality() {
+    using namespace hf::nemochonk;
+    const int M = 4;
+    const int R = 3;
+    const int dim = 2048;
+    const int K = 2;
+    const float eff_s = 0.5f;
+
+    const std::vector<float> dirs = make_orthonormal_dirs(K, dim, 0x0F0F1234u);
+    const std::vector<float> taus(static_cast<size_t>(K), 0.0f);
+
+    Rng32 rng(0xFEEDBEEFu);
+    const size_t n = static_cast<size_t>(M) * static_cast<size_t>(R) * static_cast<size_t>(dim);
+    std::vector<float> raw(n, 0.0f);
+    for (size_t i = 0; i < n; ++i) raw[i] = rng.next_sym(0.25f);
+    for (int m = 0; m < M; ++m) {
+        for (int r = 0; r < R; ++r) {
+            float* row = raw.data() + (static_cast<size_t>(m) * R + r) * dim;
+            for (int i = 0; i < dim; ++i) row[i] += 0.15f * dirs[i];
+        }
+    }
+
+    std::vector<float> f32_out = raw;
+    apply_decensor_wide_res_cpu_f32(f32_out.data(), M, R, dim, dirs.data(), taus.data(), K, eff_s, 1.0f);
+
+    std::vector<uint16_t> hi;
+    std::vector<uint8_t> lo;
+    std::vector<float> decoded;
+    fp24_quantize_plane(raw, hi, lo, decoded);
+    apply_decensor_wide_res_fp24_cpu(hi.data(), lo.data(), M, R, dim, dirs.data(), taus.data(), K, eff_s, 1.0f);
+
+    double max_abs = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const float got = decensor_fp24_to_fp32(hi[i], lo[i]);
+        const double d = std::fabs(static_cast<double>(got) - static_cast<double>(f32_out[i]));
+        if (d > max_abs) max_abs = d;
+    }
+    std::printf("  [info] wide-res FP24 end-to-end (incl. input quantization): max_abs=%.3e\n", max_abs);
+    check(max_abs < 1e-5, "Wide-res FP24: end-to-end max_abs vs an un-quantized FP32 pipeline < 1e-5");
+}
+
 } // namespace
 
 int main() {
@@ -605,6 +1024,11 @@ int main() {
     test_strength_selection_and_block_skip(tmp_root);
     test_malformed_inputs(tmp_root);
     test_wide_res_3stream_parity();
+    test_fp24_codec_roundtrip();
+    test_wide_res_fp24_parity_vs_f32();
+    test_wide_res_fp24_zero_touch_bit_exact();
+    test_wide_res_fp24_read_limit();
+    test_wide_res_fp24_end_to_end_quality();
 
     fs::remove_all(tmp_root, ec);
 

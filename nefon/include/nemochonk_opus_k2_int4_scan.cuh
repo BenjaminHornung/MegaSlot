@@ -179,6 +179,36 @@ struct OpusK2ScanParams {
     float           tau_margin        = 0.0f;     // Optional subtracted safety margin on tau
     bool            allow_large_scratch = false;  // Allow total_bytes > 8 MiB when scratch_bytes >= total_bytes
 
+    // --- Sprint-2C: certified 0-FN SID active-block pruning ------------------
+    // Optional ascending list of SID block ids that survived the Dual-Page /
+    // GPU-SID 0-FN block screen. When set (and the DSA-Indexer v2 path is taken)
+    // Stage-1 scans only those blocks instead of the dense [key_base, key_base +
+    // n_keys) window; Stage-2 is unaffected because it rescores Stage-1
+    // survivors. Ignored by every other scan path.
+    //
+    // Contract (violations cost work, never correctness):
+    //   * entries are STRICTLY ASCENDING -- the causal early-out breaks on the
+    //     first fully-invisible strip and relies on monotone key order;
+    //   * sid_block_size is a power of two and >= 64, so one SID block is a whole
+    //     number of 64-key Stage-1 strips (256 keys = exactly 4 strips);
+    //   * key_base is a multiple of sid_block_size;
+    //   * block ids are absolute (block b covers keys [b*sid_block_size,
+    //     (b+1)*sid_block_size)) and lie inside the scanned window.
+    // Any failed precondition makes the launcher keep the dense scan, and a
+    // below-window entry only costs a redundant strip.
+    //
+    // Skipping must be certified 0-FN upstream: the block screen has to prove
+    // that no key inside a dropped block can beat tau, or candidates are lost.
+    const int32_t*  d_active_blocks = nullptr; // [n_active_blocks] ascending block ids
+    int             n_active_blocks = 0;       // 0 / nullptr => dense scan (bit-identical)
+    // Optional device-side exact entry count (e.g. the engine's
+    // d_sid_gpu_active_count_). When set, n_active_blocks only has to be a host
+    // upper bound (the live block count) and the kernel clamps its step slice to
+    // min(n_active_blocks, *d_active_count) -- so the 0-FN block screen and this
+    // scan stay on one stream with no D2H synchronisation between them.
+    const int32_t*  d_active_count  = nullptr; // [1] device int32, <= n_active_blocks
+    int             sid_block_size  = 256;     // keys per SID block (matches sid_gpu_block_size_)
+
     // Caller-owned scratch buffer (reuses existing <= 8 MiB d_idx_scores_).
     void*           d_scratch      = nullptr;
     size_t          scratch_bytes  = 0;

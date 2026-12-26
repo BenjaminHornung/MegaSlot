@@ -397,6 +397,313 @@ __global__ void nemochonk_decensor_wide_res_f32_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Sprint-2D: wide-residual decensor over the FP24 (E8M15) split planes.
+//
+// When NEFON_WIDE_RES_FP24=1 the wide residual streams are kept as two planes
+// (`hi`: bits 31..16, `lo`: bits 15..8) instead of one FP32 buffer, which is
+// why decensor and wide_res_fp24 used to be mutually exclusive
+// (nemochonk_engine.cu:7390-7396). These kernels remove that exclusion.
+//
+// Vectorised fast path: 4 FP24 elements are moved with one global_load_dwordx2
+// (hi) plus one global_load_dword (lo). Pass 1 keeps every decoded (tile,
+// residual) quad in registers while it accumulates the rank-K projection, so
+// pass 2 needs no second read -- each FP24 element is read from VRAM exactly
+// once, matching the FP32 kernel's two-pass traffic at 3/4 of the bytes.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void decensor_fp24_load4(
+    const uint16_t* __restrict__ hi,
+    const uint8_t* __restrict__ lo,
+    float* out4) noexcept
+{
+    const uint2 hp = *reinterpret_cast<const uint2*>(hi);
+    const uint32_t lp = *reinterpret_cast<const uint32_t*>(lo);
+    out4[0] = decensor_fp24_to_fp32(static_cast<uint16_t>(hp.x & 0xFFFFu),
+                                    static_cast<uint8_t>(lp & 0xFFu));
+    out4[1] = decensor_fp24_to_fp32(static_cast<uint16_t>(hp.x >> 16),
+                                    static_cast<uint8_t>((lp >> 8) & 0xFFu));
+    out4[2] = decensor_fp24_to_fp32(static_cast<uint16_t>(hp.y & 0xFFFFu),
+                                    static_cast<uint8_t>((lp >> 16) & 0xFFu));
+    out4[3] = decensor_fp24_to_fp32(static_cast<uint16_t>(hp.y >> 16),
+                                    static_cast<uint8_t>((lp >> 24) & 0xFFu));
+}
+
+__device__ __forceinline__ void decensor_fp24_store4(
+    uint16_t* __restrict__ hi,
+    uint8_t* __restrict__ lo,
+    const float* in4) noexcept
+{
+    uint16_t h[4];
+    uint8_t l[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        decensor_fp32_to_fp24_rne(in4[c], h[c], l[c]);
+    }
+    uint2 hp;
+    hp.x = static_cast<uint32_t>(h[0]) | (static_cast<uint32_t>(h[1]) << 16);
+    hp.y = static_cast<uint32_t>(h[2]) | (static_cast<uint32_t>(h[3]) << 16);
+    *reinterpret_cast<uint2*>(hi) = hp;
+    *reinterpret_cast<uint32_t*>(lo) =
+        static_cast<uint32_t>(l[0]) | (static_cast<uint32_t>(l[1]) << 8) |
+        (static_cast<uint32_t>(l[2]) << 16) | (static_cast<uint32_t>(l[3]) << 24);
+}
+
+// Register-buffered fast path. `dim == TILES * 1024` and
+// `num_residuals == RES` are guaranteed by the launcher, so both are compile
+// time constants here.
+template <int TILES, int RES>
+__global__ __launch_bounds__(256)
+void nemochonk_decensor_wide_res_fp24_buf_kernel(
+    uint16_t* __restrict__ stream_hi,
+    uint8_t* __restrict__ stream_lo,
+    const float* __restrict__ directions_k_dim,
+    const float* __restrict__ thresholds_k,
+    const float* __restrict__ layer_weight_ptr,
+    const float* __restrict__ mode_strength_ptr,
+    int M,
+    int K,
+    float threshold_scale)
+{
+    static_assert(TILES >= 1 && TILES <= 4, "TILES out of supported range");
+    static_assert(RES >= 1 && RES <= 4, "RES out of supported range");
+    constexpr int kDim4 = TILES * 256; // float4 lanes per residual stream
+    constexpr int kDim = kDim4 * 4;
+
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) {
+        return;
+    }
+
+    const float eff_strength = (*mode_strength_ptr) * (*layer_weight_ptr);
+    if (eff_strength <= 0.0f) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const size_t tok_off =
+        static_cast<size_t>(m) * static_cast<size_t>(RES) * static_cast<size_t>(kDim);
+    uint16_t* __restrict__ tok_hi = stream_hi + tok_off;
+    uint8_t* __restrict__ tok_lo = stream_lo + tok_off;
+
+    constexpr float kInvR = 1.0f / static_cast<float>(RES);
+
+    float buf[TILES][RES][4];
+    float partial[DecensorMap::MAX_RANK];
+#pragma unroll
+    for (int j = 0; j < DecensorMap::MAX_RANK; ++j) {
+        partial[j] = 0.0f;
+    }
+
+#pragma unroll
+    for (int t = 0; t < TILES; ++t) {
+        const size_t e = static_cast<size_t>(t * 256 + tid) * 4u;
+        float h[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int r = 0; r < RES; ++r) {
+            const size_t off = static_cast<size_t>(r) * static_cast<size_t>(kDim) + e;
+            decensor_fp24_load4(tok_hi + off, tok_lo + off, buf[t][r]);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                h[c] += buf[t][r][c];
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            h[c] *= kInvR;
+        }
+        for (int j = 0; j < K; ++j) {
+            const float4 d4 = *reinterpret_cast<const float4*>(
+                directions_k_dim + static_cast<size_t>(j) * static_cast<size_t>(kDim) + e);
+            partial[j] += h[0] * d4.x + h[1] * d4.y + h[2] * d4.z + h[3] * d4.w;
+        }
+    }
+
+    __shared__ float s_warp[8][DecensorMap::MAX_RANK];
+    for (int j = 0; j < K; ++j) {
+        float v = partial[j];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        }
+        if (lane == 0) {
+            s_warp[warp][j] = v;
+        }
+    }
+    __syncthreads();
+
+    __shared__ float s_coeff[DecensorMap::MAX_RANK];
+    __shared__ int s_any_active;
+    if (tid == 0) {
+        int any_active = 0;
+        for (int j = 0; j < K; ++j) {
+            float p = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                p += s_warp[w][j];
+            }
+            const float excess = p - thresholds_k[j] * threshold_scale;
+            const float c = (excess > 0.0f) ? (eff_strength * excess) : 0.0f;
+            s_coeff[j] = c;
+            if (c > 0.0f) {
+                any_active = 1;
+            }
+        }
+        s_any_active = any_active;
+    }
+    __syncthreads();
+
+    if (!s_any_active) {
+        return;
+    }
+
+#pragma unroll
+    for (int t = 0; t < TILES; ++t) {
+        const size_t e = static_cast<size_t>(t * 256 + tid) * 4u;
+        float delta[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int j = 0; j < K; ++j) {
+            const float c = s_coeff[j];
+            if (c > 0.0f) {
+                const float4 d4 = *reinterpret_cast<const float4*>(
+                    directions_k_dim + static_cast<size_t>(j) * static_cast<size_t>(kDim) + e);
+                delta[0] += c * d4.x;
+                delta[1] += c * d4.y;
+                delta[2] += c * d4.z;
+                delta[3] += c * d4.w;
+            }
+        }
+        // Re-encoding an FP24-representable value is exactly idempotent, so a
+        // quad with a single non-zero component may be stored whole without
+        // disturbing the zero-delta lanes.
+        if (delta[0] == 0.0f && delta[1] == 0.0f && delta[2] == 0.0f && delta[3] == 0.0f) {
+            continue;
+        }
+#pragma unroll
+        for (int r = 0; r < RES; ++r) {
+            float out[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                out[c] = buf[t][r][c] - delta[c];
+            }
+            const size_t off = static_cast<size_t>(r) * static_cast<size_t>(kDim) + e;
+            decensor_fp24_store4(tok_hi + off, tok_lo + off, out);
+        }
+    }
+}
+
+// Scalar two-pass fallback for any `dim` / `num_residuals` / alignment the
+// vectorised path cannot take. Mirrors nemochonk_decensor_wide_res_f32_kernel
+// element for element.
+__global__ __launch_bounds__(256)
+void nemochonk_decensor_wide_res_fp24_generic_kernel(
+    uint16_t* __restrict__ stream_hi,
+    uint8_t* __restrict__ stream_lo,
+    const float* __restrict__ directions_k_dim,
+    const float* __restrict__ thresholds_k,
+    const float* __restrict__ layer_weight_ptr,
+    const float* __restrict__ mode_strength_ptr,
+    int M,
+    int num_residuals,
+    int dim,
+    int K,
+    float threshold_scale)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M || num_residuals <= 0) {
+        return;
+    }
+
+    const float eff_strength = (*mode_strength_ptr) * (*layer_weight_ptr);
+    if (eff_strength <= 0.0f) {
+        return;
+    }
+
+    const size_t tok_off =
+        static_cast<size_t>(m) * static_cast<size_t>(num_residuals) * static_cast<size_t>(dim);
+    uint16_t* __restrict__ tok_hi = stream_hi + tok_off;
+    uint8_t* __restrict__ tok_lo = stream_lo + tok_off;
+    const float inv_r = 1.0f / static_cast<float>(num_residuals);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    float partial[DecensorMap::MAX_RANK];
+#pragma unroll
+    for (int j = 0; j < DecensorMap::MAX_RANK; ++j) {
+        partial[j] = 0.0f;
+    }
+
+    for (int i = tid; i < dim; i += 256) {
+        float h = 0.0f;
+        for (int r = 0; r < num_residuals; ++r) {
+            const size_t o = static_cast<size_t>(r) * static_cast<size_t>(dim) + static_cast<size_t>(i);
+            h += decensor_fp24_to_fp32(tok_hi[o], tok_lo[o]);
+        }
+        h *= inv_r;
+        for (int j = 0; j < K; ++j) {
+            partial[j] += h * directions_k_dim[static_cast<size_t>(j) * static_cast<size_t>(dim) + static_cast<size_t>(i)];
+        }
+    }
+
+    __shared__ float s_warp[8][DecensorMap::MAX_RANK];
+    for (int j = 0; j < K; ++j) {
+        float v = partial[j];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        }
+        if (lane == 0) {
+            s_warp[warp][j] = v;
+        }
+    }
+    __syncthreads();
+
+    __shared__ float s_coeff[DecensorMap::MAX_RANK];
+    __shared__ int s_any_active;
+    if (tid == 0) {
+        int any_active = 0;
+        for (int j = 0; j < K; ++j) {
+            float p = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                p += s_warp[w][j];
+            }
+            const float excess = p - thresholds_k[j] * threshold_scale;
+            const float c = (excess > 0.0f) ? (eff_strength * excess) : 0.0f;
+            s_coeff[j] = c;
+            if (c > 0.0f) {
+                any_active = 1;
+            }
+        }
+        s_any_active = any_active;
+    }
+    __syncthreads();
+
+    if (!s_any_active) {
+        return;
+    }
+
+    for (int i = tid; i < dim; i += 256) {
+        float delta = 0.0f;
+        for (int j = 0; j < K; ++j) {
+            const float c = s_coeff[j];
+            if (c > 0.0f) {
+                delta += c * directions_k_dim[static_cast<size_t>(j) * static_cast<size_t>(dim) + static_cast<size_t>(i)];
+            }
+        }
+        if (delta != 0.0f) {
+            for (int r = 0; r < num_residuals; ++r) {
+                const size_t o = static_cast<size_t>(r) * static_cast<size_t>(dim) + static_cast<size_t>(i);
+                const float v = decensor_fp24_to_fp32(tok_hi[o], tok_lo[o]) - delta;
+                decensor_fp32_to_fp24_rne(v, tok_hi[o], tok_lo[o]);
+            }
+        }
+    }
+}
+
 #endif // defined(__CUDACC__) || defined(__HIPCC__)
 
 } // namespace
@@ -849,6 +1156,80 @@ void apply_decensor_wide_res_cpu_f32(
     }
 }
 
+void apply_decensor_wide_res_fp24_cpu(
+    uint16_t* stream_hi,
+    uint8_t* stream_lo,
+    int M,
+    int num_residuals,
+    int dim,
+    const float* directions_k_dim,
+    const float* thresholds_k,
+    int K,
+    float eff_strength,
+    float threshold_scale,
+    int read_limit_m)
+{
+    if (stream_hi == nullptr || stream_lo == nullptr ||
+        directions_k_dim == nullptr || thresholds_k == nullptr) {
+        return;
+    }
+    if (M <= 0 || num_residuals <= 0 || dim <= 0 || K <= 0 || K > DecensorMap::MAX_RANK || eff_strength <= 0.0f) {
+        return;
+    }
+    const int eff_m = (read_limit_m >= 0) ? ((read_limit_m < M) ? read_limit_m : M) : M;
+    if (eff_m <= 0) {
+        return;
+    }
+
+    const float inv_r = 1.0f / static_cast<float>(num_residuals);
+    float coeff[DecensorMap::MAX_RANK];
+    for (int m = 0; m < eff_m; ++m) {
+        const size_t tok = static_cast<size_t>(m) * static_cast<size_t>(num_residuals) * static_cast<size_t>(dim);
+        uint16_t* th = stream_hi + tok;
+        uint8_t* tl = stream_lo + tok;
+        bool any_active = false;
+        for (int j = 0; j < K; ++j) {
+            const float* d = directions_k_dim + static_cast<size_t>(j) * static_cast<size_t>(dim);
+            float p = 0.0f;
+            for (int i = 0; i < dim; ++i) {
+                float h = 0.0f;
+                for (int r = 0; r < num_residuals; ++r) {
+                    const size_t o = static_cast<size_t>(r) * static_cast<size_t>(dim) + static_cast<size_t>(i);
+                    h += decensor_fp24_to_fp32(th[o], tl[o]);
+                }
+                p += (h * inv_r) * d[i];
+            }
+            const float excess = p - thresholds_k[j] * threshold_scale;
+            if (excess > 0.0f) {
+                const float c = eff_strength * excess;
+                coeff[j] = c;
+                if (c > 0.0f) any_active = true;
+            } else {
+                coeff[j] = 0.0f;
+            }
+        }
+        if (!any_active) {
+            continue;
+        }
+        for (int i = 0; i < dim; ++i) {
+            float delta = 0.0f;
+            for (int j = 0; j < K; ++j) {
+                const float c = coeff[j];
+                if (c > 0.0f) {
+                    delta += c * directions_k_dim[static_cast<size_t>(j) * static_cast<size_t>(dim) + static_cast<size_t>(i)];
+                }
+            }
+            if (delta != 0.0f) {
+                for (int r = 0; r < num_residuals; ++r) {
+                    const size_t o = static_cast<size_t>(r) * static_cast<size_t>(dim) + static_cast<size_t>(i);
+                    const float v = decensor_fp24_to_fp32(th[o], tl[o]) - delta;
+                    decensor_fp32_to_fp24_rne(v, th[o], tl[o]);
+                }
+            }
+        }
+    }
+}
+
 bool DecensorGpuState::prepare_launch(
     int M,
     int block_idx,
@@ -1088,7 +1469,8 @@ void DecensorGpuState::launch_apply_wide_res_f32(
     int num_residuals,
     int block_idx,
     const DecensorConfig& cfg,
-    cudaStream_t stream) const
+    cudaStream_t stream,
+    int read_limit_m) const
 {
     if (!uploaded_ || d_streams_f32 == nullptr || d_mode_strength_ == nullptr ||
         M <= 0 || num_residuals <= 0) {
@@ -1101,21 +1483,110 @@ void DecensorGpuState::launch_apply_wide_res_f32(
     if (slot < 0 || slot >= num_hotspots_) {
         return;
     }
+    const int eff_m = (read_limit_m >= 0) ? ((read_limit_m < M) ? read_limit_m : M) : M;
+    if (eff_m <= 0) {
+        return;
+    }
     const float eff_tau_scale = (cfg.threshold_scale >= 0.0f) ? cfg.threshold_scale : default_threshold_scale_;
     const size_t dir_off = static_cast<size_t>(slot) * static_cast<size_t>(rank_) * static_cast<size_t>(dim_);
     const size_t tau_off = static_cast<size_t>(slot) * static_cast<size_t>(rank_);
 
-    nemochonk_decensor_wide_res_f32_kernel<<<M, 256, 0, stream>>>(
+    nemochonk_decensor_wide_res_f32_kernel<<<eff_m, 256, 0, stream>>>(
         d_streams_f32,
         d_directions_ + dir_off,
         d_thresholds_ + tau_off,
         d_layer_weights_ + slot,
         d_mode_strength_,
-        M,
+        eff_m,
         num_residuals,
         dim_,
         rank_,
         eff_tau_scale);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void DecensorGpuState::launch_apply_wide_res_fp24(
+    uint16_t* d_stream_hi,
+    uint8_t* d_stream_lo,
+    int M,
+    int num_residuals,
+    int block_idx,
+    const DecensorConfig& cfg,
+    cudaStream_t stream,
+    int read_limit_m) const
+{
+    if (!uploaded_ || d_stream_hi == nullptr || d_stream_lo == nullptr ||
+        d_mode_strength_ == nullptr || M <= 0 || num_residuals <= 0) {
+        return;
+    }
+    if (block_idx < 0 || block_idx >= num_blocks_) {
+        return;
+    }
+    const int slot = block_to_slot_[static_cast<size_t>(block_idx)];
+    if (slot < 0 || slot >= num_hotspots_) {
+        return;
+    }
+    const int eff_m = (read_limit_m >= 0) ? ((read_limit_m < M) ? read_limit_m : M) : M;
+    if (eff_m <= 0) {
+        return;
+    }
+    const float eff_tau_scale = (cfg.threshold_scale >= 0.0f) ? cfg.threshold_scale : default_threshold_scale_;
+    const size_t dir_off = static_cast<size_t>(slot) * static_cast<size_t>(rank_) * static_cast<size_t>(dim_);
+    const size_t tau_off = static_cast<size_t>(slot) * static_cast<size_t>(rank_);
+    const float* dirs = d_directions_ + dir_off;
+    const float* taus = d_thresholds_ + tau_off;
+
+    // The register-buffered path needs dim == TILES * 1024 (TILES <= 4),
+    // num_residuals <= 4, and vector-aligned bases: uint2 (8 B) on `hi`,
+    // uint32_t (4 B) on `lo`, float4 (16 B) on the direction rows.
+    const bool vec_ok =
+        (dim_ > 0) && ((dim_ & 1023) == 0) && (dim_ <= 4096) &&
+        (num_residuals >= 1) && (num_residuals <= 4) &&
+        ((reinterpret_cast<uintptr_t>(d_stream_hi) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(d_stream_lo) & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dirs) & 15u) == 0u);
+
+#define NEFON_DECENSOR_FP24_LAUNCH(TILES_V, RES_V)                             \
+    nemochonk_decensor_wide_res_fp24_buf_kernel<TILES_V, RES_V>                \
+        <<<eff_m, 256, 0, stream>>>(d_stream_hi, d_stream_lo, dirs, taus,      \
+                                    d_layer_weights_ + slot, d_mode_strength_, \
+                                    eff_m, rank_, eff_tau_scale)
+#define NEFON_DECENSOR_FP24_RES_SWITCH(TILES_V)                 \
+    switch (num_residuals) {                                    \
+        case 1: NEFON_DECENSOR_FP24_LAUNCH(TILES_V, 1); break;  \
+        case 2: NEFON_DECENSOR_FP24_LAUNCH(TILES_V, 2); break;  \
+        case 3: NEFON_DECENSOR_FP24_LAUNCH(TILES_V, 3); break;  \
+        default: NEFON_DECENSOR_FP24_LAUNCH(TILES_V, 4); break; \
+    }
+
+    bool launched = false;
+    if (vec_ok) {
+        launched = true;
+        switch (dim_ >> 10) {
+            case 1: NEFON_DECENSOR_FP24_RES_SWITCH(1); break;
+            case 2: NEFON_DECENSOR_FP24_RES_SWITCH(2); break;
+            case 3: NEFON_DECENSOR_FP24_RES_SWITCH(3); break;
+            case 4: NEFON_DECENSOR_FP24_RES_SWITCH(4); break;
+            default: launched = false; break;
+        }
+    }
+#undef NEFON_DECENSOR_FP24_RES_SWITCH
+#undef NEFON_DECENSOR_FP24_LAUNCH
+
+    if (!launched) {
+        nemochonk_decensor_wide_res_fp24_generic_kernel<<<eff_m, 256, 0, stream>>>(
+            d_stream_hi,
+            d_stream_lo,
+            dirs,
+            taus,
+            d_layer_weights_ + slot,
+            d_mode_strength_,
+            eff_m,
+            num_residuals,
+            dim_,
+            rank_,
+            eff_tau_scale);
+    }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -1169,7 +1640,19 @@ void DecensorGpuState::launch_apply_wide_res_f32(
     int /*num_residuals*/,
     int /*block_idx*/,
     const DecensorConfig& /*cfg*/,
-    cudaStream_t /*stream*/) const
+    cudaStream_t /*stream*/,
+    int /*read_limit_m*/) const
+{}
+
+void DecensorGpuState::launch_apply_wide_res_fp24(
+    uint16_t* /*d_stream_hi*/,
+    uint8_t* /*d_stream_lo*/,
+    int /*M*/,
+    int /*num_residuals*/,
+    int /*block_idx*/,
+    const DecensorConfig& /*cfg*/,
+    cudaStream_t /*stream*/,
+    int /*read_limit_m*/) const
 {}
 
 #endif // defined(__CUDACC__) || defined(__HIPCC__)

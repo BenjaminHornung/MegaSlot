@@ -5463,7 +5463,12 @@ __device__ __forceinline__ void k2_wmma_score_tile_shared_q8_err(
     out_nan_mask = nan_m;
 }
 
-template <bool CAUSAL>
+// Sprint-2C: `SPARSE` adds the certified 0-FN SID active-block list path. The
+// SPARSE=false instantiation is textually the same kernel as before -- every
+// added branch is `if constexpr` or folds on a constexpr condition, and the
+// five extra kernel arguments are never loaded -- so a nullptr block list is
+// bit-identical at zero cost.
+template <bool CAUSAL, bool SPARSE>
 __global__ __launch_bounds__(kV2BlockThreads, 1)
 void opus_k2_v2_mq64_stage1_kernel(
     const uint8_t*  __restrict__ qn12_base,
@@ -5483,7 +5488,13 @@ void opus_k2_v2_mq64_stage1_kernel(
     uint32_t*       __restrict__ cand_cnt,
     uint32_t*       __restrict__ overflow_flag,
     uint32_t        cand_cap,
-    uint32_t        topk_u)
+    uint32_t        topk_u,
+    const int32_t*  __restrict__ active_blocks, // [n_active_blocks] ascending SID block ids
+    uint32_t        n_active_blocks,            // host-side upper bound on the entry count
+    const int32_t*  __restrict__ active_count,  // optional device-side exact count (<= n_active_blocks)
+    uint32_t        sid_block_size,             // keys per SID block (power of two, >= 64)
+    uint32_t        spb_shift,                  // log2(sid_block_size >> 6)
+    uint32_t        spb_mask)                   // (sid_block_size >> 6) - 1
 {
     __shared__ __align__(16) uint8_t            s_q[kV2QBlocksPerGroup][kV2QBlockLdsBytes];
     __shared__ __align__(16) K2V2SharedKeyStrip s_kbuf[2];
@@ -5512,12 +5523,49 @@ void opus_k2_v2_mq64_stage1_kernel(
 
     const uint32_t n_tiles = (n_keys + static_cast<uint32_t>(kKeyTileRows) - 1u) /
                              static_cast<uint32_t>(kKeyTileRows);
-    const uint32_t n_steps = (n_tiles + static_cast<uint32_t>(kV2KeySubtiles) - 1u) /
-                             static_cast<uint32_t>(kV2KeySubtiles);
+    // Sprint-2C: with an active-block list the logical step space is the
+    // concatenation of the listed SID blocks instead of the dense key window.
+    // One logical step is exactly kV2KeySubtiles * kKeyTileRows = 64 keys, so a
+    // 256-key SID block is exactly 4 logical steps and MQ = 64 queries keep
+    // sharing one strip -- no partial strips, no re-tiling.
+    // `active_count` lets the caller size the grid from a host-side upper bound
+    // (e.g. the live block count) while the exact count stays on the device, so
+    // no D2H sync is needed between the 0-FN block screen and this scan. A CTA
+    // whose whole slice falls past the real count exits at the `s0 >= s1` check.
+    uint32_t n_steps;
+    if constexpr (SPARSE) {
+        uint32_t n_blk = n_active_blocks;
+        if (active_count != nullptr) {
+            const int32_t c = *active_count;
+            const uint32_t cu = (c > 0) ? static_cast<uint32_t>(c) : 0u;
+            if (cu < n_blk) n_blk = cu;
+        }
+        n_steps = n_blk << spb_shift;
+    } else {
+        n_steps = (n_tiles + static_cast<uint32_t>(kV2KeySubtiles) - 1u) /
+                  static_cast<uint32_t>(kV2KeySubtiles);
+    }
     const uint32_t s0      = wg_sl * steps_per_wg;
     const uint32_t s1_raw  = s0 + steps_per_wg;
     uint32_t       s1      = (s1_raw < n_steps) ? s1_raw : n_steps;
     if (s0 >= s1) return;
+
+    // Logical step -> physical 64-key step index relative to key_base.
+    // Dense: the identity, compiles to nothing. Sparse: one CTA-uniform scalar
+    // load from the active-block list plus two shifts, once per 64-key strip.
+    auto phys_step = [&](uint32_t s) -> uint32_t {
+        if constexpr (!SPARSE) {
+            return s;
+        } else {
+            const uint32_t blk  = static_cast<uint32_t>(active_blocks[s >> spb_shift]);
+            const uint32_t kabs = blk * sid_block_size + ((s & spb_mask) << 6);
+            // A below-window entry (caller contract violation) degrades to
+            // redundant work on step 0; it can never read outside
+            // [key_base, key_base + n_keys), which k2_v2_issue_key_strip and the
+            // `tile_idx < n_tiles` compute guard already bound from above.
+            return (kabs >= key_base) ? ((kabs - key_base) >> 6) : 0u;
+        }
+    };
 
     const int      q_global_i = static_cast<int>(qb) * kQBlockRows + row;
     const bool     q_active   = (q_global_i < M);
@@ -5550,12 +5598,18 @@ void opus_k2_v2_mq64_stage1_kernel(
         if (lane == 0 && sub == 0) atomicMax(&s_cta_max_vq, w_max);
         __syncthreads();
         const uint32_t cta_max_vq = s_cta_max_vq;
-        if (cta_max_vq <= key_base || (key_base + (s0 << 6)) >= cta_max_vq) {
+        if (cta_max_vq <= key_base || (key_base + (phys_step(s0) << 6)) >= cta_max_vq) {
             return;
         }
-        const uint32_t max_vis_steps = ((cta_max_vq - key_base) + 63u) >> 6;
-        if (s1 > max_vis_steps) s1 = max_vis_steps;
-        if (s0 >= s1) return;
+        if constexpr (!SPARSE) {
+            const uint32_t max_vis_steps = ((cta_max_vq - key_base) + 63u) >> 6;
+            if (s1 > max_vis_steps) s1 = max_vis_steps;
+            if (s0 >= s1) return;
+        }
+        // Sparse logical steps are not contiguous in key space, so s1 has no
+        // closed-form clamp. The ascending active_blocks contract instead lets
+        // the main loop break on the first strip at or past cta_max_vq, which is
+        // the same amount of skipped work one iteration later.
     }
 
     const uint32_t key_end_abs = key_base + n_keys;
@@ -5633,19 +5687,25 @@ void opus_k2_v2_mq64_stage1_kernel(
 
     // Prologue: load strip s0 into s_kbuf[0].
     K2V2PrefetchRegs pf;
-    k2_v2_issue_key_strip(pf, k_rsrc, key_base, key_end_abs, s0, n_tiles, sub, ld_g, lane);
+    k2_v2_issue_key_strip(pf, k_rsrc, key_base, key_end_abs, phys_step(s0), n_tiles, sub, ld_g, lane);
     k2_v2_commit_key_strip(s_kbuf[0], pf, sub, ld_g, lane);
     __syncthreads();
 
     for (uint32_t st = s0; st < s1; ++st) {
+        const uint32_t pst      = phys_step(st);
+        if constexpr (CAUSAL && SPARSE) {
+            // phys_step(st) and s_cta_max_vq are both CTA-uniform, so this break
+            // is uniform and cannot strand anyone on the loop's __syncthreads().
+            if (key_base + (pst << 6) >= s_cta_max_vq) break;
+        }
         const int      buf_cur  = static_cast<int>((st - s0) & 1u);
         const int      buf_nxt  = buf_cur ^ 1;
         const bool     has_nxt  = (st + 1u < s1);
         if (has_nxt) {
-            k2_v2_issue_key_strip(pf, k_rsrc, key_base, key_end_abs, st + 1u, n_tiles, sub, ld_g, lane);
+            k2_v2_issue_key_strip(pf, k_rsrc, key_base, key_end_abs, phys_step(st + 1u), n_tiles, sub, ld_g, lane);
         }
 
-        const uint32_t tile_idx     = st * static_cast<uint32_t>(kV2KeySubtiles) + static_cast<uint32_t>(sub);
+        const uint32_t tile_idx     = pst * static_cast<uint32_t>(kV2KeySubtiles) + static_cast<uint32_t>(sub);
         const uint32_t cur_tile_abs = key_base + (tile_idx << 4);
         bool do_compute = (tile_idx < n_tiles) && (k2_ballot_nonzero((q_active && !row_ov) ? 1u : 0u) != 0u);
         if constexpr (CAUSAL) {
@@ -5844,15 +5904,41 @@ int launch_opus_k2_v2_impl(
     uint32_t*       d_overflow,
     uint32_t        cand_cap,
     uint32_t        topk_u,
-    hipStream_t     stream)
+    hipStream_t     stream,
+    const int32_t*  d_active_blocks,
+    int             n_active_blocks,
+    int             sid_block_size,
+    const int32_t*  d_active_count)
 {
     const uint32_t n_qblocks = static_cast<uint32_t>((M + kQBlockRows - 1) / kQBlockRows);
     const uint32_t n_groups  = (n_qblocks + static_cast<uint32_t>(kV2QBlocksPerGroup) - 1u) /
                                static_cast<uint32_t>(kV2QBlocksPerGroup);
     const uint32_t n_tiles   = (n_keys + static_cast<uint32_t>(kKeyTileRows) - 1u) /
                                static_cast<uint32_t>(kKeyTileRows);
-    const uint32_t n_steps   = (n_tiles + static_cast<uint32_t>(kV2KeySubtiles) - 1u) /
-                               static_cast<uint32_t>(kV2KeySubtiles);
+
+    // Sprint-2C: take the certified 0-FN active-block path only when the list is
+    // non-empty AND a SID block is an exact whole number of 64-key Stage-1 strips
+    // AND key_base is block aligned, so logical step -> key mapping is exact.
+    // Anything else silently keeps the dense scan (never a wrong result, only the
+    // old amount of work).
+    const uint32_t steps_per_blk =
+        (sid_block_size >= kV2KeySubtiles * kKeyTileRows)
+            ? (static_cast<uint32_t>(sid_block_size) / static_cast<uint32_t>(kV2KeySubtiles * kKeyTileRows))
+            : 0u;
+    const bool sparse =
+        (d_active_blocks != nullptr) && (n_active_blocks > 0) && (steps_per_blk != 0u) &&
+        ((static_cast<uint32_t>(sid_block_size) &
+          (static_cast<uint32_t>(sid_block_size) - 1u)) == 0u) &&
+        ((key_base % static_cast<uint32_t>(sid_block_size)) == 0u);
+
+    uint32_t spb_shift = 0u;
+    while ((1u << spb_shift) < steps_per_blk) ++spb_shift;
+    const uint32_t spb_mask = (steps_per_blk != 0u) ? (steps_per_blk - 1u) : 0u;
+
+    const uint32_t n_steps = sparse
+        ? (static_cast<uint32_t>(n_active_blocks) * steps_per_blk)
+        : ((n_tiles + static_cast<uint32_t>(kV2KeySubtiles) - 1u) /
+           static_cast<uint32_t>(kV2KeySubtiles));
     if (n_groups == 0u || n_steps == 0u) return 0;
 
     constexpr uint32_t kTargetWgs = 384u; // 4x resident waves across 96 CUs @ 2 CTAs/WGP
@@ -5861,15 +5947,30 @@ int launch_opus_k2_v2_impl(
     if (wgs_per_grp == 0u) wgs_per_grp = 1u;
     const uint32_t steps_per_wg = (n_steps + wgs_per_grp - 1u) / wgs_per_grp;
 
-    hipLaunchKernelGGL(
-        (opus_k2_v2_mq64_stage1_kernel<CAUSAL>),
-        dim3(n_groups * wgs_per_grp),
-        dim3(static_cast<unsigned int>(kV2BlockThreads)),
-        0,
-        stream,
-        d_qn12, d_q_half_sc12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
-        M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
-        d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u);
+    if (sparse) {
+        hipLaunchKernelGGL(
+            (opus_k2_v2_mq64_stage1_kernel<CAUSAL, true>),
+            dim3(n_groups * wgs_per_grp),
+            dim3(static_cast<unsigned int>(kV2BlockThreads)),
+            0,
+            stream,
+            d_qn12, d_q_half_sc12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
+            M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
+            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
+            d_active_blocks, static_cast<uint32_t>(n_active_blocks), d_active_count,
+            static_cast<uint32_t>(sid_block_size), spb_shift, spb_mask);
+    } else {
+        hipLaunchKernelGGL(
+            (opus_k2_v2_mq64_stage1_kernel<CAUSAL, false>),
+            dim3(n_groups * wgs_per_grp),
+            dim3(static_cast<unsigned int>(kV2BlockThreads)),
+            0,
+            stream,
+            d_qn12, d_q_half_sc12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
+            M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
+            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
+            nullptr, 0u, nullptr, 0u, 0u, 0u);
+    }
     hipError_t e = hipGetLastError();
     if (e != hipSuccess) return static_cast<int>(e);
 
@@ -6411,11 +6512,15 @@ int launch_opus_k2_int4_wmma_dsa_scan(
                 ? launch_opus_k2_v2_impl<true>(
                     d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau_eff, params.d_vis_limit,
                     params.d_idx_k_i4, params.M, params.past_len, params.key_base, params.n_keys,
-                    eff_margin, d_cands, d_cand_cnt, d_overflow, params.cand_cap, topk_u, stream)
+                    eff_margin, d_cands, d_cand_cnt, d_overflow, params.cand_cap, topk_u, stream,
+                    params.d_active_blocks, params.n_active_blocks, params.sid_block_size,
+                    params.d_active_count)
                 : launch_opus_k2_v2_impl<false>(
                     d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau_eff, params.d_vis_limit,
                     params.d_idx_k_i4, params.M, params.past_len, params.key_base, params.n_keys,
-                    eff_margin, d_cands, d_cand_cnt, d_overflow, params.cand_cap, topk_u, stream);
+                    eff_margin, d_cands, d_cand_cnt, d_overflow, params.cand_cap, topk_u, stream,
+                    params.d_active_blocks, params.n_active_blocks, params.sid_block_size,
+                    params.d_active_count);
         } else if (use_twostage) {
             rc = params.causal
                 ? launch_twostage_q12_impl<true>(
