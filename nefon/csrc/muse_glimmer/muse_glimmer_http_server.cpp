@@ -1496,14 +1496,18 @@ void MuseGlimmerHttpServer::batch_loop() {
                 }
 
                 // Protect dominant warm slot 0 (>= 4K tok) from being truncated by a shorter side
-                // prompt that merely shares a small system-prompt prefix (< slot0_pos - 4096).
-                if (allow_elastic && best_gpu_s == 0 && engine_.slot_pos(0) >= 4096 &&
-                    best_gpu_lcp + 4096 < static_cast<size_t>(engine_.slot_pos(0)) &&
-                    pids.size() < static_cast<size_t>(engine_.slot_pos(0))) {
+                // prompt that merely shares a small system-prompt prefix (< slot0_logical - 4096).
+                const size_t slot0_logical = std::max(
+                    static_cast<size_t>(std::max(0, engine_.slot_pos(0))),
+                    engine_.slot_history(0).size());
+                if (allow_elastic && best_gpu_s == 0 && slot0_logical >= 4096 &&
+                    best_gpu_lcp + 4096 < slot0_logical &&
+                    pids.size() < slot0_logical) {
                     best_gpu_s = -1;
                     best_gpu_lcp = 0;
                     best_gpu_raw = 0;
                     best_gpu_clamped = false;
+                    best_gpu_media_omit = false;
                 }
 
                 // 1b. Check CoW shared-prefix fork from ANY slot (occupied or idle) on GPU!
@@ -1547,9 +1551,9 @@ void MuseGlimmerHttpServer::batch_loop() {
                          std::chrono::duration_cast<std::chrono::seconds>(
                              std::chrono::steady_clock::now() - slots[0].last_used_tp).count() >= slot0_pin_ttl_s);
                     const bool slot0_protected = allow_elastic && !slots[0].occupied &&
-                        engine_.slot_pos(0) >= 4096 &&
-                        !(pids.size() >= 16384 && (slot0_stale || pids.size() > static_cast<size_t>(engine_.slot_pos(0)))) &&
-                        !(prefer_host && host_snap_lcp >= 16384);
+                        slot0_logical >= 4096 &&
+                        !(pids.size() >= 16384 && (slot0_stale || pids.size() > slot0_logical)) &&
+                        !(prefer_host && host_snap_lcp >= 16384 && (slot0_stale || host_snap_lcp > slot0_logical));
                     const int s_start = slot0_protected ? 1 : 0;
                     // Promote eligible new/dominant requests to slot 0 whenever slot 0 is idle & unprotected
                     // (solo arrival, >= 4K prompt, or >= 16K host restore) so they get Gear 1 DFlash-2!
