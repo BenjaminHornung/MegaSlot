@@ -1854,7 +1854,8 @@ void MuseGlimmerHttpServer::batch_loop() {
                     {
                         const char* pd_env = std::getenv("NEFON_PREFIX_DIFF_LOG");
                         const bool force_diff_log = (pd_env && pd_env[0] != '\0' && std::atoi(pd_env) != 0);
-                        if (diag_s >= 0 && (hit_lcp + 2048 < diag_hist_len || force_diff_log)) {
+                        if (diag_s >= 0 &&
+                            (hit_lcp + 4096 < std::min(diag_hist_len, pids.size()) || force_diff_log)) {
                             auto fmt_toks = [&](const int64_t* ptr, size_t n) {
                                 std::string out;
                                 for (size_t i = 0; i < n; ++i) {

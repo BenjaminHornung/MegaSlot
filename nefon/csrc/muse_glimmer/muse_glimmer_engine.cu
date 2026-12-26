@@ -2638,12 +2638,6 @@ bool MuseGlimmerEngine::restore_host_prefix_to_slot(
 
 bool MuseGlimmerEngine::save_session(const std::string& path) const {
     if (!initialized_ || path.empty()) return false;
-    if (fixed_frame_global_ && !slot_logical_pos_.empty() && slot_logical_pos_[0] > cur_pos_) {
-        std::fprintf(stderr,
-            "[MuseGlimmerEngine] Skipping --session-resume save for compacted fixed-frame slot (%lld logical -> %d phys tok)\n",
-            static_cast<long long>(slot_logical_pos_[0]), cur_pos_);
-        return false;
-    }
     HF_CUDA_CHECK(cudaSetDevice(device_id_));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     std::error_code ec;
@@ -2651,7 +2645,8 @@ bool MuseGlimmerEngine::save_session(const std::string& path) const {
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f) return false;
 
-    const uint32_t magic = 0x4D475331u; // "MGS1"
+    const bool is_ff_v2 = fixed_frame_global_;
+    const uint32_t magic = is_ff_v2 ? 0x4D475332u : 0x4D475331u; // "MGS2" (fixed-frame) or "MGS1"
     const int32_t kv_i8 = use_kvarn_global_ ? (2 + static_cast<int32_t>(kvarn_mode_)) : (kv_int8_ ? 1 : 0);
     const int32_t n_swa = std::max(1, cfg_.num_swa_layers);
     const int32_t n_glob = std::max(1, cfg_.num_global_layers);
@@ -2661,15 +2656,29 @@ bool MuseGlimmerEngine::save_session(const std::string& path) const {
     const uint64_t hist_len = static_cast<uint64_t>(history_ids_.size());
     const int32_t cpos = cur_pos_;
     const int32_t scap = swa_cap_;
+    const int64_t ff_logical_pos = (is_ff_v2 && !slot_logical_pos_.empty()) ? slot_logical_pos_[0] : static_cast<int64_t>(cpos);
+    const int64_t ff_swa_pos = (is_ff_v2 && !slot_swa_pos_.empty()) ? slot_swa_pos_[0] : static_cast<int64_t>(cpos);
+    const int32_t ff_photon_end = (is_ff_v2 && !slot_photon_compressed_end_.empty()) ? slot_photon_compressed_end_[0] : 0;
 
     auto wr = [&](const void* p, size_t b) { f.write(reinterpret_cast<const char*>(p), std::streamsize(b)); };
     wr(&magic, 4); wr(&cpos, 4); wr(&scap, 4); wr(&kv_i8, 4);
     wr(&n_swa, 4); wr(&n_glob, 4); wr(&hkv, 4); wr(&hd, 4);
     wr(&n_pages, 4); wr(&hist_len, 8);
+    if (is_ff_v2) {
+        const int32_t ff_a = fixed_frame_cfg_.anchor_cap;
+        const int32_t ff_g = fixed_frame_cfg_.gist_cap;
+        const int32_t ff_r = fixed_frame_cfg_.recalled_cap;
+        const int32_t ff_b = fixed_frame_cfg_.bridge_cap;
+        const int32_t ff_w = fixed_frame_cfg_.window_cap;
+        wr(&ff_a, 4); wr(&ff_g, 4); wr(&ff_r, 4); wr(&ff_b, 4); wr(&ff_w, 4);
+        wr(&ff_logical_pos, 8); wr(&ff_swa_pos, 8); wr(&ff_photon_end, 4);
+    }
     if (hist_len > 0) wr(history_ids_.data(), hist_len * sizeof(int64_t));
 
     const int KVD = cfg_.kv_dim();
-    const int swa_toks = std::min(cpos, scap);
+    const int swa_toks = is_ff_v2
+        ? static_cast<int>(std::min<int64_t>(std::max<int64_t>(0, ff_swa_pos), scap))
+        : std::min(cpos, scap);
     if (swa_toks > 0) {
         const size_t swa_layer_stride = size_t(max_batch_slots_) * size_t(scap) * size_t(KVD);
         const size_t swa_s_stride = size_t(max_batch_slots_) * size_t(scap) * size_t(hkv);
@@ -2735,7 +2744,32 @@ bool MuseGlimmerEngine::save_session(const std::string& path) const {
             }
         }
     }
-    std::fprintf(stderr, "[MuseGlimmerEngine] Saved session (%d tok, %d pages) -> %s\n", cpos, n_pages, path.c_str());
+    if (is_ff_v2) {
+        const size_t wells_per_slot = size_t(n_glob) * size_t(hkv) * size_t(fixed_frame_cfg_.gist_cap);
+        std::vector<float> fbuf(wells_per_slot, 0.0f);
+        if (d_ff_gist_mass_ != nullptr && wells_per_slot > 0) {
+            HF_CUDA_CHECK(cudaMemcpy(fbuf.data(), d_ff_gist_mass_, wells_per_slot * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+        wr(fbuf.data(), wells_per_slot * sizeof(float));
+        std::vector<float> pbias(size_t(MG_KV_PAGE_SIZE), 0.0f);
+        for (int32_t pid : slot_page_tables_[0]) {
+            if (d_global_kv_logit_bias_ != nullptr && size_t(pid + 1) * size_t(MG_KV_PAGE_SIZE) <= global_bias_cap_) {
+                HF_CUDA_CHECK(cudaMemcpy(
+                    pbias.data(),
+                    d_global_kv_logit_bias_ + size_t(pid) * size_t(MG_KV_PAGE_SIZE),
+                    size_t(MG_KV_PAGE_SIZE) * sizeof(float),
+                    cudaMemcpyDeviceToHost));
+            } else {
+                std::fill(pbias.begin(), pbias.end(), 0.0f);
+            }
+            wr(pbias.data(), size_t(MG_KV_PAGE_SIZE) * sizeof(float));
+        }
+        std::fprintf(stderr,
+            "[MuseGlimmerEngine] Saved MGS2 fixed-frame session (%lld logical, %d phys tok, %d pages) -> %s\n",
+            static_cast<long long>(ff_logical_pos), cpos, n_pages, path.c_str());
+    } else {
+        std::fprintf(stderr, "[MuseGlimmerEngine] Saved session (%d tok, %d pages) -> %s\n", cpos, n_pages, path.c_str());
+    }
     return f.good();
 }
 
@@ -2748,11 +2782,40 @@ bool MuseGlimmerEngine::load_session(const std::string& path) {
     int32_t cpos = 0, scap = 0, kv_i8 = 0, n_swa = 0, n_glob = 0, hkv = 0, hd = 0, n_pages = 0;
     uint64_t hist_len = 0;
     auto rd = [&](void* p, size_t b) { f.read(reinterpret_cast<char*>(p), std::streamsize(b)); return f.good(); };
-    if (!rd(&magic, 4) || magic != 0x4D475331u ||
+    if (!rd(&magic, 4) || (magic != 0x4D475331u && magic != 0x4D475332u) ||
         !rd(&cpos, 4) || !rd(&scap, 4) || !rd(&kv_i8, 4) ||
         !rd(&n_swa, 4) || !rd(&n_glob, 4) || !rd(&hkv, 4) || !rd(&hd, 4) ||
         !rd(&n_pages, 4) || !rd(&hist_len, 8)) {
         return false;
+    }
+    const bool is_ff_v2 = (magic == 0x4D475332u);
+    if (is_ff_v2 != fixed_frame_global_) {
+        if (!is_ff_v2 && fixed_frame_global_ && static_cast<int64_t>(hist_len) > cpos) {
+            std::fprintf(stderr,
+                "[MuseGlimmerEngine] Ignoring legacy MGS1 session with compacted fixed-frame history (%llu raw vs %d phys) <- %s\n",
+                static_cast<unsigned long long>(hist_len), cpos, path.c_str());
+            return false;
+        }
+        if (is_ff_v2 && !fixed_frame_global_) {
+            return false;
+        }
+    }
+    int32_t ff_a = 0, ff_g = 0, ff_r = 0, ff_b = 0, ff_w = 0, ff_photon_end = 0;
+    int64_t ff_logical_pos = cpos, ff_swa_pos = cpos;
+    if (is_ff_v2) {
+        if (!rd(&ff_a, 4) || !rd(&ff_g, 4) || !rd(&ff_r, 4) || !rd(&ff_b, 4) || !rd(&ff_w, 4) ||
+            !rd(&ff_logical_pos, 8) || !rd(&ff_swa_pos, 8) || !rd(&ff_photon_end, 4)) {
+            return false;
+        }
+        if (ff_a != fixed_frame_cfg_.anchor_cap || ff_g != fixed_frame_cfg_.gist_cap ||
+            ff_r != fixed_frame_cfg_.recalled_cap || ff_b != fixed_frame_cfg_.bridge_cap ||
+            ff_w != fixed_frame_cfg_.window_cap || cpos > fixed_frame_cfg_.frame_cap() ||
+            ff_logical_pos < cpos || ff_swa_pos < 0) {
+            std::fprintf(stderr,
+                "[MuseGlimmerEngine] Ignoring MGS2 session with mismatched fixed-frame tier (%d/%d/%d/%d/%d) <- %s\n",
+                ff_a, ff_g, ff_r, ff_b, ff_w, path.c_str());
+            return false;
+        }
     }
     const int32_t expected_kv = use_kvarn_global_ ? (2 + static_cast<int32_t>(kvarn_mode_)) : (kv_int8_ ? 1 : 0);
     if (scap != swa_cap_ || kv_i8 != expected_kv ||
@@ -2771,7 +2834,9 @@ bool MuseGlimmerEngine::load_session(const std::string& path) {
 
     HF_CUDA_CHECK(cudaSetDevice(device_id_));
     const int KVD = cfg_.kv_dim();
-    const int swa_toks = std::min(cpos, scap);
+    const int swa_toks = is_ff_v2
+        ? static_cast<int>(std::min<int64_t>(std::max<int64_t>(0, ff_swa_pos), scap))
+        : std::min(cpos, scap);
     if (swa_toks > 0) {
         const size_t swa_layer_stride = size_t(max_batch_slots_) * size_t(scap) * size_t(KVD);
         const size_t swa_s_stride = size_t(max_batch_slots_) * size_t(scap) * size_t(hkv);
@@ -2838,9 +2903,55 @@ bool MuseGlimmerEngine::load_session(const std::string& path) {
             }
         }
     }
+    if (is_ff_v2) {
+        const size_t wells_per_slot = size_t(n_glob) * size_t(hkv) * size_t(fixed_frame_cfg_.gist_cap);
+        std::vector<float> fbuf(wells_per_slot, 0.0f);
+        if (wells_per_slot > 0 && !rd(fbuf.data(), wells_per_slot * sizeof(float))) {
+            reset();
+            return false;
+        }
+        if (d_ff_gist_mass_ != nullptr && wells_per_slot > 0) {
+            HF_CUDA_CHECK(cudaMemcpy(d_ff_gist_mass_, fbuf.data(), wells_per_slot * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        std::vector<float> pbias(size_t(MG_KV_PAGE_SIZE), 0.0f);
+        for (int p = 0; p < n_pages; ++p) {
+            if (!rd(pbias.data(), size_t(MG_KV_PAGE_SIZE) * sizeof(float))) {
+                reset();
+                return false;
+            }
+            const int32_t pid = slot_page_tables_[0][size_t(p)];
+            if (d_global_kv_logit_bias_ != nullptr && size_t(pid + 1) * size_t(MG_KV_PAGE_SIZE) <= global_bias_cap_) {
+                HF_CUDA_CHECK(cudaMemcpy(
+                    d_global_kv_logit_bias_ + size_t(pid) * size_t(MG_KV_PAGE_SIZE),
+                    pbias.data(),
+                    size_t(MG_KV_PAGE_SIZE) * sizeof(float),
+                    cudaMemcpyHostToDevice));
+            }
+        }
+    }
     cur_pos_ = cpos;
     slot_pos_[0] = cpos;
-    std::fprintf(stderr, "[MuseGlimmerEngine] Resumed session (%d tok, %d pages) <- %s\n", cpos, n_pages, path.c_str());
+    if (fixed_frame_global_) {
+        if (!slot_logical_pos_.empty()) slot_logical_pos_[0] = ff_logical_pos;
+        if (!slot_swa_pos_.empty()) slot_swa_pos_[0] = ff_swa_pos;
+        if (!slot_photon_compressed_end_.empty()) slot_photon_compressed_end_[0] = ff_photon_end;
+        if (ff_logical_pos > cpos && !slot_bloom_spill_.empty()) {
+            const int comp_end = static_cast<int>(std::max<int64_t>(0, ff_logical_pos - fixed_frame_cfg_.window_cap));
+            if (comp_end > 0) {
+                slot_bloom_spill_[0].add_compressed_range(0, comp_end);
+            }
+        }
+        if (ff_swa_pos >= 128) {
+            save_prefill_checkpoint();
+        }
+    }
+    if (is_ff_v2) {
+        std::fprintf(stderr,
+            "[MuseGlimmerEngine] Resumed MGS2 fixed-frame session (%lld logical, %d phys tok, %d pages) <- %s\n",
+            static_cast<long long>(ff_logical_pos), cpos, n_pages, path.c_str());
+    } else {
+        std::fprintf(stderr, "[MuseGlimmerEngine] Resumed session (%d tok, %d pages) <- %s\n", cpos, n_pages, path.c_str());
+    }
     return true;
 }
 
