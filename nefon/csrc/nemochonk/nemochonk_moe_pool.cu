@@ -25,6 +25,27 @@
 #endif
 
 namespace hf {
+bool launch_exl3_moe_w2_iu8_bm256(
+    half* a1_blk_inplace,
+    const int32_t* num_uniq,
+    const int32_t* uniq_idx,
+    const int32_t* uniq_e,
+    const int32_t* uniq_cnt,
+    const int32_t* uniq_base,
+    const int32_t* uniq_pairs,
+    int tile_m,
+    const uint8_t* experts_dev,
+    size_t expert_stride,
+    size_t off_w2_trellis,
+    size_t off_w2_svh,
+    float* partials,
+    int FF, int L, int E,
+    int grid_u,
+    int out_mode,
+    const float* topk_w,
+    int K,
+    cudaStream_t stream);
+
 namespace nemochonk {
 
 namespace {
@@ -11228,6 +11249,11 @@ static bool nc_exl3_env_moe_compact_worklist() noexcept {
     return v;
 }
 
+static bool nc_exl3_env_moe_pf_w2_iu8() noexcept {
+    static const bool v = parse_bool_env("NEFON_EXL3_MOE_PF_W2_IU8", false);
+    return v;
+}
+
 static bool nc_exl3_env_pf_nt_explicit() noexcept {
     static const bool v = []() noexcept -> bool {
         const char* e = hf::env::get("NEFON_EXL3_MOE_PF_NT");
@@ -18676,7 +18702,28 @@ static inline void nc_exl3_wmma_prefill_body(
                     sp_w1 += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
                         run_stage(w1_db, (split_bm & 1) != 0, grp_tiles_grid);
                     });
+                    const bool use_w2_iu8 = nc_exl3_env_moe_pf_w2_iu8() && use_bm256 && BF &&
+                                            (w2_mode == 15) && (k_grid2 == 1) && (FF == 4096) && (L == 768);
                     sp_w2 += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
+                        if (use_w2_iu8) {
+                            const auto b2 = bucket(2);
+                            if (hf::launch_exl3_moe_w2_iu8_bm256(
+                                    d_a1_rot_grp, b2.num_uniq, b2.uniq_idx, b2.uniq_e, b2.uniq_cnt,
+                                    b2.uniq_base, b2.uniq_pairs, EXL3_PF_TILE_M_128,
+                                    reinterpret_cast<const uint8_t*>(d_experts),
+                                    sizeof(Exl3MoeExpertDev),
+                                    offsetof(Exl3MoeExpertDev, w2_trellis),
+                                    offsetof(Exl3MoeExpertDev, w2_svh),
+                                    d_w2_dst, FF, L, E, bm256_tiles_grid, w2_out, w_slice, K, compute_stream)) {
+                                if (bm256_3bkt) {
+                                    w2_db(bucket(1), bkt_tiles_grid, std::integral_constant<int, 128>{});
+                                    w2_db(bucket(0), bkt_tiles_grid, std::integral_constant<int, 64>{});
+                                } else {
+                                    w2_db(bucket(0), w2_tiles_grid, std::integral_constant<int, 0>{});
+                                }
+                                return;
+                            }
+                        }
                         run_stage(w2_db, (split_bm & 2) != 0, w2_tiles_grid);
                     });
                     return;
