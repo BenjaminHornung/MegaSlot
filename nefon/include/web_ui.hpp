@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -8,10 +10,163 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <json.hpp>
 
 namespace hf {
+
+// Per-context-bucket & global scalability statistics (medians p50, p10, p90, averages)
+// across log-scale prompt-length buckets from 0 to 1M+ tokens.
+// Bounded memory: keeps at most kMaxBucketSamples per bucket and kMaxGlobalSamples overall.
+class ContextScaleStats {
+public:
+    static constexpr size_t kNumBuckets = 10;
+    static constexpr size_t kMaxBucketSamples = 2048;
+    static constexpr size_t kMaxGlobalSamples = 4096;
+
+    struct BucketSpec {
+        const char* label;
+        size_t min_tokens;
+        size_t max_tokens; // 0 = unbounded upper
+    };
+
+    static constexpr std::array<BucketSpec, kNumBuckets> kSpecs = {{
+        {"0-4K",      0,       4096},
+        {"4K-8K",     4096,    8192},
+        {"8K-16K",    8192,    16384},
+        {"16K-32K",   16384,   32768},
+        {"32K-64K",   32768,   65536},
+        {"64K-128K",  65536,   131072},
+        {"128K-256K", 131072,  262144},
+        {"256K-512K", 262144,  524288},
+        {"512K-1M",   524288,  1048576},
+        {"1M+",       1048576, 0}
+    }};
+
+    static size_t bucket_index(size_t in_tokens) noexcept {
+        for (size_t i = 0; i + 1 < kNumBuckets; ++i) {
+            if (in_tokens < kSpecs[i].max_tokens) return i;
+        }
+        return kNumBuckets - 1;
+    }
+
+    struct BucketData {
+        uint64_t reqs = 0;
+        uint64_t in_tokens = 0;
+        uint64_t prefix_hit = 0;
+        uint64_t new_prefill = 0;
+        uint64_t out_tokens = 0;
+        double prefill_ms_sum = 0.0;
+        double decode_ms_sum = 0.0;
+        std::deque<double> decode_tps;
+        std::deque<double> prefill_tps;
+        std::deque<double> prefill_tps_256plus;
+        std::deque<double> prefill_ms;
+    };
+
+    void record(size_t in_tokens, size_t prefix_hit, size_t out_tokens,
+                double prefill_ms, double decode_ms) {
+        const size_t new_pre = (in_tokens > prefix_hit) ? (in_tokens - prefix_hit) : 0;
+        const double pre_tps = (prefill_ms > 0.1 && new_pre > 0)
+            ? (static_cast<double>(new_pre) * 1000.0 / prefill_ms) : 0.0;
+        const double dec_tps = (decode_ms > 0.1 && out_tokens > 0)
+            ? (static_cast<double>(out_tokens) * 1000.0 / decode_ms) : 0.0;
+
+        auto push_ring = [](std::deque<double>& q, double v, size_t cap) {
+            q.push_back(v);
+            while (q.size() > cap) q.pop_front();
+        };
+        auto accum = [&](BucketData& b, size_t cap) {
+            b.reqs += 1;
+            b.in_tokens += in_tokens;
+            b.prefix_hit += prefix_hit;
+            b.new_prefill += new_pre;
+            b.out_tokens += out_tokens;
+            if (prefill_ms > 0.0) {
+                b.prefill_ms_sum += prefill_ms;
+                push_ring(b.prefill_ms, prefill_ms, cap);
+            }
+            if (decode_ms > 0.0) {
+                b.decode_ms_sum += decode_ms;
+            }
+            if (dec_tps > 0.0) push_ring(b.decode_tps, dec_tps, cap);
+            if (pre_tps > 0.0) {
+                push_ring(b.prefill_tps, pre_tps, cap);
+                if (new_pre >= 256) push_ring(b.prefill_tps_256plus, pre_tps, cap);
+            }
+        };
+
+        accum(global_, kMaxGlobalSamples);
+        accum(buckets_[bucket_index(in_tokens)], kMaxBucketSamples);
+    }
+
+    nlohmann::json medians_json() const {
+        return format_bucket_(global_, nullptr);
+    }
+
+    nlohmann::json context_buckets_json() const {
+        nlohmann::json arr = nlohmann::json::array();
+        for (size_t i = 0; i < kNumBuckets; ++i) {
+            if (buckets_[i].reqs == 0) continue;
+            arr.push_back(format_bucket_(buckets_[i], &kSpecs[i]));
+        }
+        return arr;
+    }
+
+private:
+    static double compute_quantile(const std::deque<double>& samples, double q) {
+        if (samples.empty()) return 0.0;
+        std::vector<double> v(samples.begin(), samples.end());
+        std::sort(v.begin(), v.end());
+        if (v.size() == 1) return v[0];
+        const double pos = std::clamp(q, 0.0, 1.0) * static_cast<double>(v.size() - 1);
+        const size_t lo = static_cast<size_t>(std::floor(pos));
+        const size_t hi = static_cast<size_t>(std::ceil(pos));
+        const double frac = pos - static_cast<double>(lo);
+        return v[lo] * (1.0 - frac) + v[hi] * frac;
+    }
+
+    static double round1(double x) noexcept { return std::round(x * 10.0) / 10.0; }
+
+    static nlohmann::json format_bucket_(const BucketData& b, const BucketSpec* spec) {
+        const double hit_pct = (b.in_tokens > 0)
+            ? (100.0 * static_cast<double>(b.prefix_hit) / static_cast<double>(b.in_tokens)) : 0.0;
+        const double dec_avg = (b.decode_ms_sum > 0.0 && b.out_tokens > 0)
+            ? (static_cast<double>(b.out_tokens) * 1000.0 / b.decode_ms_sum) : 0.0;
+        const double pre_avg = (b.prefill_ms_sum > 0.0 && b.new_prefill > 0)
+            ? (static_cast<double>(b.new_prefill) * 1000.0 / b.prefill_ms_sum) : 0.0;
+        nlohmann::json j = {
+            {"reqs", b.reqs},
+            {"in_tokens", b.in_tokens},
+            {"prefix_hit_tokens", b.prefix_hit},
+            {"new_prefill_tokens", b.new_prefill},
+            {"out_tokens", b.out_tokens},
+            {"hit_pct", round1(hit_pct)},
+            {"avg_in_tokens", b.reqs > 0 ? (b.in_tokens / b.reqs) : 0},
+            {"avg_out_tokens", b.reqs > 0 ? (b.out_tokens / b.reqs) : 0},
+            {"decode_tps_p50", round1(compute_quantile(b.decode_tps, 0.50))},
+            {"decode_tps_p10", round1(compute_quantile(b.decode_tps, 0.10))},
+            {"decode_tps_p90", round1(compute_quantile(b.decode_tps, 0.90))},
+            {"decode_tps_avg", round1(dec_avg)},
+            {"prefill_tps_p50", round1(compute_quantile(b.prefill_tps, 0.50))},
+            {"prefill_tps_p90", round1(compute_quantile(b.prefill_tps, 0.90))},
+            {"prefill_tps_avg", round1(pre_avg)},
+            {"prefill_tps_256plus_p50", round1(compute_quantile(b.prefill_tps_256plus, 0.50))},
+            {"prefill_ms_p50", round1(compute_quantile(b.prefill_ms, 0.50))},
+            {"prefill_ms_p90", round1(compute_quantile(b.prefill_ms, 0.90))}
+        };
+        if (spec != nullptr) {
+            j["bucket"] = spec->label;
+            j["min_tokens"] = spec->min_tokens;
+            j["max_tokens"] = spec->max_tokens;
+        }
+        return j;
+    }
+
+    BucketData global_{};
+    std::array<BucketData, kNumBuckets> buckets_{};
+};
 
 // Live in-flight request telemetry + recent request history ring buffer shared
 // between both Qwen4 (OpenAiHttpServer) and Inkling-2-Mini (Inkling2HttpServer).
@@ -103,6 +258,7 @@ public:
     void record_history(RequestRecord rec) {
         if (rec.ts_ms == 0) rec.ts_ms = now_ms();
         std::lock_guard<std::mutex> lk(hist_mtx_);
+        scale_stats_.record(rec.in_tokens, rec.prefix_hit, rec.out_tokens, rec.prefill_ms, rec.decode_ms);
         history_.push_front(std::move(rec));
         while (history_.size() > kMaxHistory) {
             history_.pop_back();
@@ -197,6 +353,16 @@ public:
         return arr;
     }
 
+    nlohmann::json medians_json() const {
+        std::lock_guard<std::mutex> lk(hist_mtx_);
+        return scale_stats_.medians_json();
+    }
+
+    nlohmann::json context_buckets_json() const {
+        std::lock_guard<std::mutex> lk(hist_mtx_);
+        return scale_stats_.context_buckets_json();
+    }
+
 private:
     int64_t server_start_ms_ = 0;
     std::atomic<int> active_phase_{0}; // 0=idle, 1=prefill, 2=decode
@@ -213,6 +379,7 @@ private:
 
     mutable std::mutex hist_mtx_;
     std::deque<RequestRecord> history_;
+    ContextScaleStats scale_stats_;
 };
 
 // Self-contained single-page Web UI (4-Tab MegaSlot SNES Studio Console v4,
@@ -1649,6 +1816,12 @@ pre.code {
 }
 .modal-backdrop.show .modal-box { animation: fx-reveal 180ms steps(3); }
 @keyframes fx-reveal { from { transform: translateY(-6px); opacity: 0; } }
+.scale-tbl-wrap { overflow-x: auto; max-height: 120px; overflow-y: auto; }
+.scale-tbl { width: 100%; border-collapse: collapse; font-size: 7.5px; font-variant-numeric: tabular-nums; }
+.scale-tbl th, .scale-tbl td { padding: 2px 4px; border-bottom: 1px solid #242d37; text-align: right; white-space: nowrap; }
+.scale-tbl th { color: #8fa19b; font-weight: 700; position: sticky; top: 0; background: #171d24; }
+.scale-tbl th:first-child, .scale-tbl td:first-child { text-align: left; color: #cfe0d9; font-weight: 700; }
+.scale-tbl td .rng { color: #7e8f89; font-size: 7px; }
 )MS_UI_4B";
         s += R"MS_UI_4C(
 /* ---- Upgraded Retro Pixel Hardware FX (Console, 2nd Monitor, Living Core, Settings) ---- */
@@ -2476,6 +2649,16 @@ pre.snippet {
                 <div class="kv-item"><span class="kv-k">FAN</span><span class="kv-v" id="m2-gpu-fan">— %</span></div>
                 <div class="kv-item"><span class="kv-k">EDGE / HOT</span><span class="kv-v" id="m2-gpu-temp">— / — °C</span></div>
                 <div class="kv-item"><span class="kv-k">VRAM TEMP</span><span class="kv-v" id="m2-gpu-vramt">— °C</span></div>
+              </div>
+            </div>
+
+            <div class="t-card">
+              <div class="t-hd"><span>CONTEXT SCALABILITY (p50)</span><span id="m2-scale-summary" class="muted">—</span></div>
+              <div class="scale-tbl-wrap">
+                <table class="scale-tbl">
+                  <thead><tr><th>Ctx</th><th>Reqs</th><th>Hit%</th><th>Dec p50 (p10–90)</th><th>Pre p50 (≥256)</th><th>Pre ms</th></tr></thead>
+                  <tbody id="m2-scale-body"><tr><td colspan="6" style="text-align:center;color:#7e8f89">No context buckets yet</td></tr></tbody>
+                </table>
               </div>
             </div>
 
@@ -5013,6 +5196,39 @@ function renderCoreAndTelemetry() {
     ? traces.map(r => `<div class="rl-row ${r.status==='warn'||r.status==='alert'?'a':(r.status==='info'?'b':'')}"><span class="rl-ts">${esc(r.ts_str||'')}</span><span>${esc(r.tag)} · ${esc(r.detail)}</span><span class="rl-tag">${esc(r.metric||'')}</span></div>`).join('')
     : '<div style="font-size:8px;color:#7e8f89;padding:6px">No activity yet</div>');
   document.getElementById('m2-trace-seq').textContent = liveSession ? ('SEQ #' + (liveSession.latest_seq || 0)) : 'LIVE';
+  // Context Scalability (p50 Medians & Context Buckets, PR #100)
+  const scaleSrc = demoMode
+    ? {
+        medians: { reqs: 5, decode_tps_p50: 150.0, prefill_tps_256plus_p50: 1000.0 },
+        context_buckets: [
+          { bucket: '0-4K', reqs: 3, hit_pct: 73.3, decode_tps_p50: 150.0, decode_tps_p10: 110.0, decode_tps_p90: 190.0, prefill_tps_p50: 1000.0, prefill_tps_256plus_p50: 1000.0, prefill_ms_p50: 500.0 },
+          { bucket: '64K-128K', reqs: 2, hit_pct: 65.2, decode_tps_p50: 150.0, decode_tps_p10: 126.0, decode_tps_p90: 174.0, prefill_tps_p50: 900.0, prefill_tps_256plus_p50: 900.0, prefill_ms_p50: 32200.0 }
+        ]
+      }
+    : (s || (liveSession && liveSession.stats) || null);
+  const scaleMed = (scaleSrc && scaleSrc.medians) ? scaleSrc.medians : null;
+  const scaleBkts = (scaleSrc && Array.isArray(scaleSrc.context_buckets)) ? scaleSrc.context_buckets : [];
+  const scSum = document.getElementById('m2-scale-summary');
+  if (scSum) {
+    scSum.textContent = (scaleMed && Number(scaleMed.reqs) > 0)
+      ? `p50 dec ${Number(scaleMed.decode_tps_p50 || 0).toFixed(1)} · pre ${Number(scaleMed.prefill_tps_256plus_p50 || scaleMed.prefill_tps_p50 || 0).toFixed(0)} t/s`
+      : '—';
+  }
+  const scBody = document.getElementById('m2-scale-body');
+  if (scBody) {
+    setHtml(scBody, scaleBkts.length > 0
+      ? scaleBkts.map(b => {
+          const p50 = Number(b.decode_tps_p50 || 0).toFixed(1);
+          const p10 = Number(b.decode_tps_p10 || 0).toFixed(0);
+          const p90 = Number(b.decode_tps_p90 || 0).toFixed(0);
+          const pre = Number(b.prefill_tps_256plus_p50 || b.prefill_tps_p50 || 0);
+          const preTxt = pre > 0 ? pre.toFixed(0) : '—';
+          const pms = Number(b.prefill_ms_p50 || 0);
+          const pmsTxt = pms >= 1000 ? (pms / 1000).toFixed(1) + 's' : (pms > 0 ? pms.toFixed(0) + 'ms' : '—');
+          return `<tr><td>${esc(b.bucket || '')}</td><td>${Number(b.reqs || 0)}</td><td>${Number(b.hit_pct || 0).toFixed(1)}%</td><td><b>${p50}</b> <span class="rng">(${p10}–${p90})</span></td><td>${preTxt}</td><td>${pmsTxt}</td></tr>`;
+        }).join('')
+      : '<tr><td colspan="6" style="text-align:center;color:#7e8f89">No context buckets yet</td></tr>');
+  }
   const m2t = document.getElementById('m2-toast');
   if (m2t) {
     m2t.textContent = demoMode
