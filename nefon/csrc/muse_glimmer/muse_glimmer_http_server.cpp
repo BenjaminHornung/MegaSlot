@@ -1666,6 +1666,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                                 raw_lcp_used = h_raw;
                                 swa_clamped = h_clamped;
                                 host_restored = true;
+                                reset_slot_ff_meta(chosen_s);
                                 if (want_df2_restore && (!slot_df2_synced[static_cast<size_t>(chosen_s)] ||
                                                          !dflash_->restore_checkpoint_slot(chosen_s, df2_pos_of(chosen_s)))) {
                                     dflash_->reset_slot(chosen_s);
@@ -1772,10 +1773,10 @@ void MuseGlimmerHttpServer::batch_loop() {
                     as.prefill_tap_start = pids.size();
                     as.prefill_rehydrate_at = 0;
                     if (engine_.fixed_frame_enabled() &&
-                        hit_lcp == 0 &&
+                        (hit_lcp == 0 || host_restored) &&
                         pids.size() > static_cast<size_t>(engine_.fixed_frame_config().frame_cap()) &&
-                        pids.size() > 256) {
-                        const size_t tail_q = std::min<size_t>(256, pids.size() / 4);
+                        pids.size() > hit_lcp + 256) {
+                        const size_t tail_q = std::min<size_t>(256, (pids.size() - hit_lcp) / 4);
                         as.prefill_rehydrate_at = pids.size() - tail_q;
                     }
                     if (df2_ok) {
@@ -2005,12 +2006,14 @@ void MuseGlimmerHttpServer::batch_loop() {
                     (!is_full) ? static_cast<int>(pids.size() - photon_head) : 0);
                 index_slot_bloom_spill(engine_, tok_, prefill_slot_idx, pids);
                 if (engine_.fixed_frame_enabled() && !is_full) {
-                    if (was_cold) {
+                    if (was_cold || photon_delta >= 32768) {
                         maybe_rehydrate_fixed_frame_slot(
                             engine_, tok_, prefill_slot_idx, pids, nullptr,
                             &slot_rehydrated_syms[static_cast<size_t>(prefill_slot_idx)],
                             &slot_pinned_tool_len[static_cast<size_t>(prefill_slot_idx)]);
                         as.prefill_rehydrate_at = 0;
+                        const int sys_end = find_muse_system_eot_pos(tok_, pids);
+                        update_slot_known_files(prefill_slot_idx, pids, sys_end, static_cast<int>(photon_head));
                     } else if (slot_pinned_tool_len[static_cast<size_t>(prefill_slot_idx)] == 0) {
                         slot_pinned_tool_len[static_cast<size_t>(prefill_slot_idx)] =
                             pin_fixed_frame_tool_schemas(engine_, tok_, prefill_slot_idx, pids);

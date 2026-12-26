@@ -2541,6 +2541,12 @@ bool MuseGlimmerEngine::restore_host_prefix_to_slot(
     };
     slot_pos_[size_t(slot)] = p->cur_pos;
     slot_history_[size_t(slot)] = unique_owner ? std::move(p->history_ids) : p->history_ids;
+    if (size_t(slot) < slot_logical_pos_.size()) {
+        slot_logical_pos_[size_t(slot)] = static_cast<int64_t>(slot_history_[size_t(slot)].size());
+    }
+    if (size_t(slot) < slot_swa_pos_.size()) {
+        slot_swa_pos_[size_t(slot)] = p->cur_pos;
+    }
     if (size_t(slot) < slot_bloom_spill_.size()) {
         slot_bloom_spill_[size_t(slot)] = std::move(restored_bloom);
     }
