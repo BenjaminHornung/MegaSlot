@@ -1896,7 +1896,6 @@ void MuseGlimmerHttpServer::batch_loop() {
                                 " hit=" + std::to_string(hit_lcp) +
                                 " cpos=" + std::to_string(diag_cpos) +
                                 " p_end=" + std::to_string(diag_p_end) +
-                                " vis=" + std::to_string((r->visual_spans ? r->visual_spans->size() : 0)) +
                                 " h=[" + ctx_h + "] p=[" + ctx_p + "]";
                             std::fprintf(stderr, "[PrefixDiff] %s\n", snippet.c_str());
                             std::lock_guard<std::mutex> dlk(stats_mtx_);

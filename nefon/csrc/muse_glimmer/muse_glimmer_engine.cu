@@ -620,7 +620,6 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
             slot_photon_l02_pos_.resize(size_t(max_batch_slots_), 0);
             slot_photon_compressed_end_.resize(size_t(max_batch_slots_), 0);
             slot_pinned_exact_ranges_.resize(size_t(max_batch_slots_));
-            slot_visual_spans_.resize(size_t(max_batch_slots_));
             slot_bloom_spill_.resize(size_t(max_batch_slots_));
             slot_swa_ckpt_.resize(size_t(max_batch_slots_));
             num_global_pages_ = max_batch_slots_ * max_pages_per_slot_;
