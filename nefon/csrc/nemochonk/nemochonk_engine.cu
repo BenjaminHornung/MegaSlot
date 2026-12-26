@@ -45,12 +45,17 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
+#include <cxxabi.h>
+#endif
 
 #if defined(_WIN32)
 #include "win_compat.hpp"
@@ -116,10 +121,87 @@ bool launch_exl3_prefill_multi_4out_bf16(
     int count,
     int M,
     cudaStream_t stream);
+
+// W37-2B F4 Step A: fused RMSNorm + EXL3 routed_up linear epilogue (moe_trellis_verify.cu).
+bool launch_exl3_rmsnorm_linear_f32(
+    const float* x_in_f32, const float* norm_w_f32, float eps,
+    const Exl3Linear& w, float* y_f32, int M, cudaStream_t stream);
 } // namespace hf
 
 namespace hf {
 namespace nemochonk {
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
+namespace {
+// W37-2B: opt-in graph-node kernel-name histogram (only reachable with NEFON_MTP_PROFILE=1).
+std::string graph_hist_kernel_name(const char* raw) {
+    std::string name = (raw && raw[0]) ? raw : "<unknown>";
+    int dem_status = 0;
+    char* dem = abi::__cxa_demangle(name.c_str(), nullptr, nullptr, &dem_status);
+    if (dem_status == 0 && dem != nullptr) {
+        name.assign(dem);
+        std::free(dem);
+    }
+    if (name.size() > 64) {
+        name.resize(61);
+        name += "...";
+    }
+    return name;
+}
+
+void dump_hip_graph_node_hist(const char* kind, int M, hipGraph_t g, hipStream_t stream, size_t n_nodes) {
+    static std::set<std::string> printed;
+    const std::string key = std::string(kind) + ":" + std::to_string(M);
+    if (!printed.insert(key).second) return;
+    std::vector<hipGraphNode_t> nodes(n_nodes);
+    if (n_nodes > 0 && hipGraphGetNodes(g, nodes.data(), &n_nodes) != hipSuccess) return;
+    nodes.resize(n_nodes);
+    std::map<std::string, int> hist;
+    int kernels = 0;
+    int non_kernel[5] = {0, 0, 0, 0, 0}; // EventRecord, WaitEvent, Memcpy, Memset, Other
+    for (hipGraphNode_t node : nodes) {
+        hipGraphNodeType type = hipGraphNodeTypeCount;
+        if (hipGraphNodeGetType(node, &type) != hipSuccess) {
+            ++non_kernel[4];
+            continue;
+        }
+        if (type == hipGraphNodeTypeKernel) {
+            ++kernels;
+            hipKernelNodeParams p{};
+            const char* raw = nullptr;
+            if (hipGraphKernelNodeGetParams(node, &p) == hipSuccess && p.func != nullptr) {
+                raw = hipKernelNameRefByPtr(p.func, stream);
+            }
+            hist[graph_hist_kernel_name(raw)] += 1;
+        } else if (type == hipGraphNodeTypeEventRecord) {
+            ++non_kernel[0];
+        } else if (type == hipGraphNodeTypeWaitEvent) {
+            ++non_kernel[1];
+        } else if (type == hipGraphNodeTypeMemcpy) {
+            ++non_kernel[2];
+        } else if (type == hipGraphNodeTypeMemset) {
+            ++non_kernel[3];
+        } else {
+            ++non_kernel[4];
+        }
+    }
+    const int events = non_kernel[0] + non_kernel[1] + non_kernel[2] + non_kernel[3] + non_kernel[4];
+    std::vector<std::pair<std::string, int>> ranked(hist.begin(), hist.end());
+    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
+    });
+    const size_t top = std::min<size_t>(ranked.size(), 30);
+    std::fprintf(stderr, "[nemochonk][graph-hist] kind=%s M=%d total=%zu kernels=%d events=%d |",
+                 kind, M, n_nodes, kernels, events);
+    for (size_t i = 0; i < top; ++i) {
+        std::fprintf(stderr, " %s:%d", ranked[i].first.c_str(), ranked[i].second);
+    }
+    std::fprintf(stderr, "\n");
+    std::fflush(stderr);
+}
+} // namespace
+#endif
 
 // nemochonk_runtime_lora.cu
 bool launch_nemochonk_runtime_lora_3slot_clamped_relu2_wht128_f16(
@@ -4739,6 +4821,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     routed_down_hoist_ = resolve_bool_env("NEFON_PREFILL_HOIST_ROUTED_DOWN", true);
     decode_fp8_multi_ = resolve_bool_env("NEFON_DECODE_FP8_MULTI", true);
     decode_f23_fusion_ = resolve_bool_env("NEFON_DECODE_F23_FUSION", false);
+    moe_w2_epilogue_ = resolve_bool_env("NEFON_MOE_W2_EPILOGUE", false);
     disable_sb_kv_prefetch_fix_ = resolve_bool_env("NEFON_DISABLE_SUPERBATCH_KV_PREFETCH_FIX", false);
     disable_session_checksum_ = resolve_bool_env("NEFON_DISABLE_SESSION_CHECKSUM", false);
 
@@ -18649,7 +18732,7 @@ void NemoChonkEngine::run_block_multi(
                 }
             }
             if (decode_f23_fusion_ && spec.is_gdp && M >= 2 && M <= 8 &&
-                !runtime_lora_effective_active()) {
+                !dec.valid() && !runtime_lora_effective_active()) {
                 const MatrixWeight* ws[3] = {&bw.gate, &bw.gdp_w_decay, &bw.gdp_w_beta};
                 const float* xs[3] = {d_sc_in_, d_mixed_, d_mixed_};
                 float* ys[3] = {d_router_logits_, d_buf_decay_, d_buf_beta_};
@@ -18877,10 +18960,19 @@ void NemoChonkEngine::run_block_multi(
 
         moe_pool_.finish_layer(spec.moe_ordinal, d_moe_in_, d_moe_out_, M, /*add_to_y=*/false,
                                d_scratch_bf16_, nullptr, cublas_, stream_, save_spec_hist);
-        launch_rmsnorm_f32(d_moe_out_, bw.routed_norm, d_moe_out_, M, cfg_.moe_latent_dim, cfg_.norm_eps, stream_);
-        // Write into d_shexp_routed_out_ (never d_routed_out_ == d_ffn_in_, which shexp_stream_ reads!).
-        launch_linear(bw.routed_up, d_moe_out_, d_shexp_routed_out_, M, false, d_scratch_bf16_, cublas_, stream_);
-        apply_runtime_lora_if_targeted(bw.lora_slot_routed_up, d_moe_out_, d_shexp_routed_out_, M, cfg_.moe_latent_dim, H);
+        bool routed_w2_fused = false;
+        if (moe_w2_epilogue_ && M <= 8 && bw.routed_up.is_exl3 &&
+            !runtime_lora_effective_active() && !save_spec_hist) {
+            routed_w2_fused = hf::launch_exl3_rmsnorm_linear_f32(
+                d_moe_out_, bw.routed_norm, cfg_.norm_eps, bw.routed_up.exl3,
+                d_shexp_routed_out_, M, stream_);
+        }
+        if (!routed_w2_fused) {
+            launch_rmsnorm_f32(d_moe_out_, bw.routed_norm, d_moe_out_, M, cfg_.moe_latent_dim, cfg_.norm_eps, stream_);
+            // Write into d_shexp_routed_out_ (never d_routed_out_ == d_ffn_in_, which shexp_stream_ reads!).
+            launch_linear(bw.routed_up, d_moe_out_, d_shexp_routed_out_, M, false, d_scratch_bf16_, cublas_, stream_);
+            apply_runtime_lora_if_targeted(bw.lora_slot_routed_up, d_moe_out_, d_shexp_routed_out_, M, cfg_.moe_latent_dim, H);
+        }
 
         HF_CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_join, 0));
         emit_block_final_wr(d_shexp_out_, d_shexp_routed_out_, bw.ffn_conn);
@@ -18917,11 +19009,23 @@ void NemoChonkEngine::run_block_multi(
                            d_scratch_bf16_, nullptr, cublas_, stream_, save_spec_hist);
     if (prof_chunk_active_) prof_mark(kProfMoe);
 
-    launch_rmsnorm_f32(d_moe_out_, bw.routed_norm, d_moe_out_, M, cfg_.moe_latent_dim, cfg_.norm_eps, stream_);
-    if (prof_chunk_active_) prof_mark(kProfNorms);
-    launch_linear(bw.routed_up, d_moe_out_, d_routed_out_, M, false, d_scratch_bf16_, cublas_, stream_);
-    apply_runtime_lora_if_targeted(bw.lora_slot_routed_up, d_moe_out_, d_routed_out_, M, cfg_.moe_latent_dim, H);
-    if (prof_chunk_active_) prof_mark(kProfDense);
+    bool routed_w2_fused = false;
+    if (moe_w2_epilogue_ && M <= 8 && bw.routed_up.is_exl3 &&
+        !runtime_lora_effective_active() && !save_spec_hist) {
+        routed_w2_fused = hf::launch_exl3_rmsnorm_linear_f32(
+            d_moe_out_, bw.routed_norm, cfg_.norm_eps, bw.routed_up.exl3,
+            d_routed_out_, M, stream_);
+    }
+    if (routed_w2_fused) {
+        if (prof_chunk_active_) prof_mark(kProfNorms);
+        if (prof_chunk_active_) prof_mark(kProfDense);
+    } else {
+        launch_rmsnorm_f32(d_moe_out_, bw.routed_norm, d_moe_out_, M, cfg_.moe_latent_dim, cfg_.norm_eps, stream_);
+        if (prof_chunk_active_) prof_mark(kProfNorms);
+        launch_linear(bw.routed_up, d_moe_out_, d_routed_out_, M, false, d_scratch_bf16_, cublas_, stream_);
+        apply_runtime_lora_if_targeted(bw.lora_slot_routed_up, d_moe_out_, d_routed_out_, M, cfg_.moe_latent_dim, H);
+        if (prof_chunk_active_) prof_mark(kProfDense);
+    }
 
     emit_block_final_wr(d_shexp_out_, d_routed_out_, bw.ffn_conn);
     if (prof_chunk_active_) prof_mark(kProfNorms);
@@ -20516,6 +20620,9 @@ void NemoChonkEngine::forward_chunk(
                 if (nodes_ok) {
                     std::fprintf(stderr, "[nemochonk][graph-nodes] kind=m1_whole M=1 nodes=%zu\n", n_nodes);
                     std::fflush(stderr);
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
+                    dump_hip_graph_node_hist("m1_whole", 1, g, stream_, n_nodes);
+#endif
                 }
             }
             HF_CUDA_CHECK(cudaGraphDestroy(g));
@@ -20953,6 +21060,9 @@ void NemoChonkEngine::forward_chunk(
                 if (nodes_ok) {
                     std::fprintf(stderr, "[nemochonk][graph-nodes] kind=verify_whole M=%d nodes=%zu\n", M, n_nodes);
                     std::fflush(stderr);
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
+                    dump_hip_graph_node_hist("verify_whole", M, g, stream_, n_nodes);
+#endif
                 }
             }
             HF_CUDA_CHECK(cudaGraphDestroy(g));
@@ -21241,9 +21351,18 @@ void NemoChonkEngine::forward_chunk(
             moe_pool_.launch_m1_hits_gpu(spec.moe_ordinal, d_moe_in_, d_moe_out_, stream_);
         };
         auto emit_m1_moe_epilogue = [&]() {
-            launch_rmsnorm_f32(d_moe_out_, bw.routed_norm, d_moe_out_, 1, cfg_.moe_latent_dim, cfg_.norm_eps, stream_);
-            launch_linear(bw.routed_up, d_moe_out_, d_routed_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
-            apply_runtime_lora_if_targeted(bw.lora_slot_routed_up, d_moe_out_, d_routed_out_, 1, cfg_.moe_latent_dim, H);
+            bool routed_w2_fused = false;
+            if (moe_w2_epilogue_ && M <= 8 && bw.routed_up.is_exl3 &&
+                !runtime_lora_effective_active() && !save_spec_hist) {
+                routed_w2_fused = hf::launch_exl3_rmsnorm_linear_f32(
+                    d_moe_out_, bw.routed_norm, cfg_.norm_eps, bw.routed_up.exl3,
+                    d_routed_out_, 1, stream_);
+            }
+            if (!routed_w2_fused) {
+                launch_rmsnorm_f32(d_moe_out_, bw.routed_norm, d_moe_out_, 1, cfg_.moe_latent_dim, cfg_.norm_eps, stream_);
+                launch_linear(bw.routed_up, d_moe_out_, d_routed_out_, 1, false, d_scratch_bf16_, cublas_, stream_);
+                apply_runtime_lora_if_targeted(bw.lora_slot_routed_up, d_moe_out_, d_routed_out_, 1, cfg_.moe_latent_dim, H);
+            }
             if (dec.valid()) {
                 if (wide_res_fp24_) {
                     throw std::runtime_error("NemoChonkEngine: decensor requires NEFON_WIDE_RES_FP24=0");

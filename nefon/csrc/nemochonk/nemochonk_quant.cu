@@ -39,6 +39,22 @@ void launch_exl3_linear_prefill_budget(
     bool input_prerotated,
     int y_row_stride);
 
+bool exl3_mr_wht_i8_prefill_eligible(
+    const Exl3Linear& w,
+    int M,
+    size_t scratch_bytes) noexcept;
+
+bool launch_exl3_linear_prefill_budget_prequant_i8(
+    const int8_t* x_q_i8,
+    const float* s_x,
+    const int32_t* row_sum_xq,
+    const Exl3Linear& w,
+    float* y_f32,
+    half* y_f16,
+    int M,
+    cudaStream_t stream,
+    int y_row_stride = 0);
+
 bool launch_exl3_linear_clamped_relu2_wht128_f16(
     const half* x_rot,
     void* scratch,
@@ -2317,6 +2333,300 @@ void nemochonk_wht128_in_f32_to_f16_kernel(
     *reinterpret_cast<uint2*>(x_rot + static_cast<size_t>(m) * K + col) = out_v;
 }
 
+// W37-1 (Fusion B): Shared bit-exact helpers matching nemochonk_wht128_in_f32_to_f16_kernel
+// + exl3_mr_wht_quant_row_i8_impl (gemm_trellis_prefill.cu:5831-5847).
+__device__ __forceinline__ uint2 nemochonk_wht128_chunk_to_h2_u2(
+    const float* __restrict__ x_row,
+    const half* __restrict__ suh,
+    int col,
+    int lane)
+{
+    const float4 xf = __ldg(reinterpret_cast<const float4*>(x_row + col));
+    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(suh + col));
+    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+    const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+
+    float v0 = xf.x * __low2float(s0);
+    float v1 = xf.y * __high2float(s0);
+    float v2 = xf.z * __low2float(s1);
+    float v3 = xf.w * __high2float(s1);
+    hf::wht128_warp_f32(v0, v1, v2, v3, lane);
+
+    uint2 out_v;
+    const half2 o0 = __floats2half2_rn(v0, v1);
+    const half2 o1 = __floats2half2_rn(v2, v3);
+    out_v.x = *reinterpret_cast<const uint32_t*>(&o0);
+    out_v.y = *reinterpret_cast<const uint32_t*>(&o1);
+    return out_v;
+}
+
+__device__ __forceinline__ float nemochonk_wht_i8_max_h2(float mx, uint32_t h2u) {
+    const float2 f = __half22float2(*reinterpret_cast<const half2*>(&h2u));
+    return fmaxf(mx, fmaxf(fabsf(f.x), fabsf(f.y)));
+}
+
+__device__ __forceinline__ uint32_t nemochonk_wht_i8_quant_pack4(
+    uint32_t h2_0, uint32_t h2_1, float inv_s, int32_t& lsum)
+{
+    const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&h2_0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&h2_1));
+    const int32_t q0 = max(-127, min(127, __float2int_rn(f0.x * inv_s)));
+    const int32_t q1 = max(-127, min(127, __float2int_rn(f0.y * inv_s)));
+    const int32_t q2 = max(-127, min(127, __float2int_rn(f1.x * inv_s)));
+    const int32_t q3 = max(-127, min(127, __float2int_rn(f1.y * inv_s)));
+    lsum += (q0 + q1 + q2 + q3);
+    return (static_cast<uint32_t>(q0) & 0xFFu) |
+           ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
+           ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |
+           ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
+}
+
+__device__ __forceinline__ void nemochonk_wht_i8_reduce_write_meta(
+    float local_max,
+    int m,
+    float* __restrict__ s_x_out,
+    float* s_red,
+    float& s_inv_scale)
+{
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    local_max = warp_max(local_max);
+    if (lane == 0) s_red[warp] = local_max;
+    __syncthreads();
+    if (tid == 0) {
+        float mx = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) mx = fmaxf(mx, s_red[w]);
+        s_x_out[m] = mx * (1.0f / 127.0f);
+        s_inv_scale = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void nemochonk_wht_i8_reduce_write_sum(
+    int32_t local_sum,
+    int m,
+    int32_t* __restrict__ row_sum_xq,
+    int32_t* s_ired)
+{
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_sum += __shfl_xor_sync(0xFFFFFFFFu, local_sum, off);
+    }
+    if (lane == 0) s_ired[warp] = local_sum;
+    __syncthreads();
+    if (tid == 0) {
+        int32_t sum = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) sum += s_ired[w];
+        row_sum_xq[m] = sum;
+    }
+}
+
+// Register-resident single-read fused WHT-128 + suh + FP16-round + INT8 quant kernel for K <= 4096.
+// Zero extra LDS (only 68 B reduction scalars); covers K=768 (1), 1536 (2), 3072 (3), 4096 (4).
+template <int MAX_ITERS>
+__global__ __launch_bounds__(256)
+void nemochonk_wht128_in_f32_to_i8_reg_kernel(
+    const float* __restrict__ x_f32,
+    const half* __restrict__ suh,
+    int8_t* __restrict__ x_q_i8,
+    float* __restrict__ s_x_out,
+    int32_t* __restrict__ row_sum_xq,
+    int M,
+    int K)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int k_blocks = K >> 7;
+    const float* x_row = x_f32 + static_cast<size_t>(m) * K;
+    int8_t* q_row = x_q_i8 + static_cast<size_t>(m) * K;
+
+    __shared__ float s_red[8];
+    __shared__ int32_t s_ired[8];
+    __shared__ float s_inv_scale;
+
+    uint2 h_reg[MAX_ITERS];
+    float local_max = 0.0f;
+    #pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+        const int kb = wave + it * 8;
+        if (kb < k_blocks) {
+            const int col = (kb << 7) + (lane << 2);
+            const uint2 o = nemochonk_wht128_chunk_to_h2_u2(x_row, suh, col, lane);
+            h_reg[it] = o;
+            local_max = nemochonk_wht_i8_max_h2(local_max, o.x);
+            local_max = nemochonk_wht_i8_max_h2(local_max, o.y);
+        }
+    }
+
+    nemochonk_wht_i8_reduce_write_meta(local_max, m, s_x_out, s_red, s_inv_scale);
+    const float inv_s = s_inv_scale;
+
+    int32_t local_sum = 0;
+    #pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+        const int kb = wave + it * 8;
+        if (kb < k_blocks) {
+            const int col = (kb << 7) + (lane << 2);
+            const uint32_t packed = nemochonk_wht_i8_quant_pack4(h_reg[it].x, h_reg[it].y, inv_s, local_sum);
+            *reinterpret_cast<uint32_t*>(q_row + col) = packed;
+        }
+    }
+    nemochonk_wht_i8_reduce_write_sum(local_sum, m, row_sum_xq, s_ired);
+}
+
+// LDS-staged single-read fused WHT-128 + suh + FP16-round + INT8 quant kernel for 4096 < K <= 16384
+// (e.g. dense_w2 K=12288 -> 24 KiB dynamic SOA LDS, 0-way bank conflicts, zero second HBM read).
+__global__ __launch_bounds__(256)
+void nemochonk_wht128_in_f32_to_i8_lds_kernel(
+    const float* __restrict__ x_f32,
+    const half* __restrict__ suh,
+    int8_t* __restrict__ x_q_i8,
+    float* __restrict__ s_x_out,
+    int32_t* __restrict__ row_sum_xq,
+    int M,
+    int K)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int k_blocks = K >> 7;
+    const int n_slots = K >> 2;
+    const float* x_row = x_f32 + static_cast<size_t>(m) * K;
+    int8_t* q_row = x_q_i8 + static_cast<size_t>(m) * K;
+
+    extern __shared__ uint32_t s_rot[];
+    uint32_t* s_h0 = s_rot;
+    uint32_t* s_h1 = s_rot + n_slots;
+    __shared__ float s_red[8];
+    __shared__ int32_t s_ired[8];
+    __shared__ float s_inv_scale;
+
+    float local_max = 0.0f;
+    for (int kb = wave; kb < k_blocks; kb += 8) {
+        const int col = (kb << 7) + (lane << 2);
+        const int slot = (kb << 5) + lane;
+        const uint2 o = nemochonk_wht128_chunk_to_h2_u2(x_row, suh, col, lane);
+        s_h0[slot] = o.x;
+        s_h1[slot] = o.y;
+        local_max = nemochonk_wht_i8_max_h2(local_max, o.x);
+        local_max = nemochonk_wht_i8_max_h2(local_max, o.y);
+    }
+
+    nemochonk_wht_i8_reduce_write_meta(local_max, m, s_x_out, s_red, s_inv_scale);
+    const float inv_s = s_inv_scale;
+
+    int32_t local_sum = 0;
+    for (int kb = wave; kb < k_blocks; kb += 8) {
+        const int col = (kb << 7) + (lane << 2);
+        const int slot = (kb << 5) + lane;
+        const uint32_t packed = nemochonk_wht_i8_quant_pack4(s_h0[slot], s_h1[slot], inv_s, local_sum);
+        *reinterpret_cast<uint32_t*>(q_row + col) = packed;
+    }
+    nemochonk_wht_i8_reduce_write_sum(local_sum, m, row_sum_xq, s_ired);
+}
+
+// Generic 2-pass fallback for K > 16384 (still zero FP16 x_rot materialization).
+__global__ __launch_bounds__(256)
+void nemochonk_wht128_in_f32_to_i8_kernel(
+    const float* __restrict__ x_f32,
+    const half* __restrict__ suh,
+    int8_t* __restrict__ x_q_i8,
+    float* __restrict__ s_x_out,
+    int32_t* __restrict__ row_sum_xq,
+    int M,
+    int K)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int k_blocks = K >> 7;
+    const float* x_row = x_f32 + static_cast<size_t>(m) * K;
+    int8_t* q_row = x_q_i8 + static_cast<size_t>(m) * K;
+
+    __shared__ float s_red[8];
+    __shared__ int32_t s_ired[8];
+    __shared__ float s_inv_scale;
+
+    float local_max = 0.0f;
+    for (int kb = wave; kb < k_blocks; kb += 8) {
+        const int col = (kb << 7) + (lane << 2);
+        const uint2 o = nemochonk_wht128_chunk_to_h2_u2(x_row, suh, col, lane);
+        local_max = nemochonk_wht_i8_max_h2(local_max, o.x);
+        local_max = nemochonk_wht_i8_max_h2(local_max, o.y);
+    }
+
+    nemochonk_wht_i8_reduce_write_meta(local_max, m, s_x_out, s_red, s_inv_scale);
+    const float inv_s = s_inv_scale;
+
+    int32_t local_sum = 0;
+    for (int kb = wave; kb < k_blocks; kb += 8) {
+        const int col = (kb << 7) + (lane << 2);
+        const uint2 o = nemochonk_wht128_chunk_to_h2_u2(x_row, suh, col, lane);
+        const uint32_t packed = nemochonk_wht_i8_quant_pack4(o.x, o.y, inv_s, local_sum);
+        *reinterpret_cast<uint32_t*>(q_row + col) = packed;
+    }
+    nemochonk_wht_i8_reduce_write_sum(local_sum, m, row_sum_xq, s_ired);
+}
+
+bool launch_nemochonk_wht128_in_f32_to_i8(
+    const float* x_f32,
+    const half* suh,
+    int8_t* x_q_i8,
+    float* s_x_out,
+    int32_t* row_sum_xq,
+    int M,
+    int K,
+    cudaStream_t stream)
+{
+    if (M <= 0 || K <= 0 || (K & 127) != 0 ||
+        x_f32 == nullptr || suh == nullptr ||
+        x_q_i8 == nullptr || s_x_out == nullptr || row_sum_xq == nullptr ||
+        (reinterpret_cast<uintptr_t>(x_f32) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(suh) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(x_q_i8) & 3u) != 0u) {
+        return false;
+    }
+    const unsigned int grid = static_cast<unsigned int>(M);
+    if (K <= 1024) {
+        nemochonk_wht128_in_f32_to_i8_reg_kernel<1><<<grid, 256, 0, stream>>>(
+            x_f32, suh, x_q_i8, s_x_out, row_sum_xq, M, K);
+    } else if (K <= 2048) {
+        nemochonk_wht128_in_f32_to_i8_reg_kernel<2><<<grid, 256, 0, stream>>>(
+            x_f32, suh, x_q_i8, s_x_out, row_sum_xq, M, K);
+    } else if (K <= 3072) {
+        nemochonk_wht128_in_f32_to_i8_reg_kernel<3><<<grid, 256, 0, stream>>>(
+            x_f32, suh, x_q_i8, s_x_out, row_sum_xq, M, K);
+    } else if (K <= 4096) {
+        nemochonk_wht128_in_f32_to_i8_reg_kernel<4><<<grid, 256, 0, stream>>>(
+            x_f32, suh, x_q_i8, s_x_out, row_sum_xq, M, K);
+    } else if (K <= 16384) {
+        const size_t smem_bytes = static_cast<size_t>(K >> 1) * sizeof(uint32_t);
+        nemochonk_wht128_in_f32_to_i8_lds_kernel<<<grid, 256, smem_bytes, stream>>>(
+            x_f32, suh, x_q_i8, s_x_out, row_sum_xq, M, K);
+    } else {
+        nemochonk_wht128_in_f32_to_i8_kernel<<<grid, 256, 0, stream>>>(
+            x_f32, suh, x_q_i8, s_x_out, row_sum_xq, M, K);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    return true;
+}
+
 __global__ __launch_bounds__(256)
 void nemochonk_clamped_relu2_wht128_in_f32_to_f16_kernel(
     const float* __restrict__ inter_f32,
@@ -2428,40 +2738,83 @@ void launch_exl3_matrix_linear(
 
     uint8_t* base = static_cast<uint8_t*>(d_scratch);
     const size_t x_elems = static_cast<size_t>(M) * static_cast<size_t>(w.in_features);
-    size_t off = align256(x_elems * sizeof(half));
+    const size_t y_elems = static_cast<size_t>(M) * static_cast<size_t>(w.out_features);
     float* y_target = y_f32;
     float* y_tmp = nullptr;
-    const size_t y_elems = static_cast<size_t>(M) * static_cast<size_t>(w.out_features);
+    size_t y_off = 0ULL;
     if (add_to_y) {
-        y_tmp = reinterpret_cast<float*>(base + off);
-        off += align256(y_elems * sizeof(float));
+        y_tmp = reinterpret_cast<float*>(base);
+        y_off = align256(y_elems * sizeof(float));
         y_target = y_tmp;
     }
 
-    void* scratch_rest = static_cast<void*>(base + off);
     if (M <= 8) {
+        size_t off = align256(x_elems * sizeof(half));
+        if (add_to_y) {
+            y_tmp = reinterpret_cast<float*>(base + off);
+            off += align256(y_elems * sizeof(float));
+            y_target = y_tmp;
+        }
+        void* scratch_rest = static_cast<void*>(base + off);
         // 1-kernel zero-atomic fused LDS-WHT-in + EXL3 GEMV + WHT-out when eligible (fallback to split-K!)
         hf::launch_exl3_linear_f32(x_f32, scratch_rest, w, y_target, nullptr, M, stream, nt_override, d_early_stop);
     } else {
         const uintptr_t sc_base = reinterpret_cast<uintptr_t>(base);
         const bool limited = sc_base >= t_exl3_scratch_begin && sc_base < t_exl3_scratch_end;
-        if (limited && off > t_exl3_scratch_end - sc_base) {
-            throw std::runtime_error("launch_exl3_matrix_linear: scratch would overlap the staged KV prefetch");
+        const size_t avail_after_y = limited
+            ? ((t_exl3_scratch_end - sc_base > y_off) ? (t_exl3_scratch_end - sc_base - y_off) : 0ULL)
+            : ((64ULL << 20) > y_off ? ((64ULL << 20) - y_off) : 0ULL);
+
+        // W37-1 (Fusion B): Direct WHT-128 + suh + FP16-round + INT8 quant -> BM=256 IU8 WMMA.
+        // Skips BOTH nemochonk_wht128_in_f32_to_f16_kernel AND exl3_mr_wht_quant_i8_only_kernel!
+        const bool i8_aligned =
+            ((reinterpret_cast<uintptr_t>(x_f32) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(w.suh) & 7u) == 0u) &&
+            ((sc_base & 15u) == 0u) &&
+            (add_to_y || ((reinterpret_cast<uintptr_t>(y_f32) & 15u) == 0u));
+        bool ran_fused_i8 = false;
+        if (M >= 256 && i8_aligned &&
+            hf::exl3_mr_wht_i8_prefill_eligible(w, M, avail_after_y)) {
+            uint8_t* i8_base = base + y_off;
+            const size_t xq_bytes = align256(x_elems * sizeof(int8_t));
+            const size_t sx_bytes = align256(static_cast<size_t>(M) * sizeof(float));
+            int8_t* x_q_i8 = reinterpret_cast<int8_t*>(i8_base);
+            float* s_x = reinterpret_cast<float*>(i8_base + xq_bytes);
+            int32_t* row_sum_xq = reinterpret_cast<int32_t*>(i8_base + xq_bytes + sx_bytes);
+            if (launch_nemochonk_wht128_in_f32_to_i8(
+                    x_f32, w.suh, x_q_i8, s_x, row_sum_xq, M, w.in_features, stream) &&
+                hf::launch_exl3_linear_prefill_budget_prequant_i8(
+                    x_q_i8, s_x, row_sum_xq, w, y_target, nullptr, M, stream, 0)) {
+                ran_fused_i8 = true;
+            }
         }
-        // Fused F32 -> suh*x -> WHT128 -> FP16 (eliminates separate f32_to_f16 + wht128_in!)
-        half* x_rot = reinterpret_cast<half*>(base);
-        const int in_warps = M * (w.in_features >> 7);
-        nemochonk_wht128_in_f32_to_f16_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
-            x_f32, w.suh, x_rot, M, w.in_features);
-        HF_CUDA_CHECK(cudaPeekAtLastError());
-        if (limited) {
-            // 0 means "no limit" to the callee.
-            const size_t rest_bytes = std::max<size_t>(t_exl3_scratch_end - sc_base - off, 1ULL);
-            hf::launch_exl3_linear_prefill_budget(
-                x_rot, scratch_rest, rest_bytes, w, y_target, nullptr, M, stream,
-                /*input_prerotated=*/true, /*y_row_stride=*/0);
-        } else {
-            hf::launch_exl3_linear_prerotated(x_rot, scratch_rest, w, y_target, nullptr, M, stream, nt_override);
+
+        if (!ran_fused_i8) {
+            size_t off = align256(x_elems * sizeof(half));
+            if (add_to_y) {
+                y_tmp = reinterpret_cast<float*>(base + off);
+                off += align256(y_elems * sizeof(float));
+                y_target = y_tmp;
+            }
+            void* scratch_rest = static_cast<void*>(base + off);
+            if (limited && off > t_exl3_scratch_end - sc_base) {
+                throw std::runtime_error("launch_exl3_matrix_linear: scratch would overlap the staged KV prefetch");
+            }
+            // Fused F32 -> suh*x -> WHT128 -> FP16 (eliminates separate f32_to_f16 + wht128_in!)
+            half* x_rot = reinterpret_cast<half*>(base);
+            const int in_warps = M * (w.in_features >> 7);
+            nemochonk_wht128_in_f32_to_f16_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
+                x_f32, w.suh, x_rot, M, w.in_features);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            if (limited) {
+                // 0 means "no limit" to the callee.
+                const size_t rest_bytes = std::max<size_t>(t_exl3_scratch_end - sc_base - off, 1ULL);
+                hf::launch_exl3_linear_prefill_budget(
+                    x_rot, scratch_rest, rest_bytes, w, y_target, nullptr, M, stream,
+                    /*input_prerotated=*/true, /*y_row_stride=*/0);
+            } else {
+                hf::launch_exl3_linear_prerotated(x_rot, scratch_rest, w, y_target, nullptr, M, stream, nt_override);
+            }
         }
     }
 

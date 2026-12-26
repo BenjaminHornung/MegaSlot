@@ -15066,7 +15066,10 @@ void nemochonk_router_topk_w32_e512_kernel(
     float* __restrict__ topk_weights,
     int M, int num_experts, int top_k,
     const int32_t* __restrict__ d_early_stop = nullptr,
-    float topk_tau = 1.0f)
+    float topk_tau = 1.0f,
+    int topk_min_k = 6,
+    float topk_tau_draft = 1.0f,
+    int topk_min_k_draft = 6)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int warp = threadIdx.x >> 5;
@@ -15144,27 +15147,41 @@ void nemochonk_router_topk_w32_e512_kernel(
 
     if (lane == 0) {
         if constexpr (KDOWN) {
-            constexpr int k_min = 6;
-            int k_keep = eff_k;
-            float kept_sum = sum_w;
-            if (sum_w > 0.0f) {
-                float cum = 0.0f;
-                for (int k = 0; k < eff_k; ++k) {
-                    cum += w_dst[k];
-                    if (k + 1 >= k_min && (cum / sum_w) >= topk_tau) {
-                        k_keep = k + 1;
-                        kept_sum = cum;
-                        break;
+            const bool is_draft_row = (m > 0) && (topk_tau_draft < 0.9999f);
+            const float eff_tau = is_draft_row ? topk_tau_draft : topk_tau;
+            const int eff_min_k = is_draft_row ? topk_min_k_draft : topk_min_k;
+            if (eff_tau < 0.9999f) {
+                const int min_k = min(max(eff_min_k, 1), eff_k);
+                int k_keep = eff_k;
+                float kept_sum = sum_w;
+                if (sum_w > 0.0f) {
+                    float cum = 0.0f;
+                    for (int k = 0; k < eff_k; ++k) {
+                        cum += w_dst[k];
+                        if (k + 1 >= min_k && (cum / sum_w) >= eff_tau) {
+                            k_keep = k + 1;
+                            kept_sum = cum;
+                            break;
+                        }
                     }
                 }
-            }
-            const float norm = routed_scale / fmaxf(kept_sum, 1e-20f);
-            for (int k = 0; k < k_keep; ++k) {
-                w_dst[k] *= norm;
-            }
-            for (int k = k_keep; k < top_k; ++k) {
-                ids_dst[k] = -1;
-                w_dst[k] = 0.0f;
+                const float norm = routed_scale / fmaxf(kept_sum, 1e-20f);
+                for (int k = 0; k < k_keep; ++k) {
+                    w_dst[k] *= norm;
+                }
+                for (int k = k_keep; k < top_k; ++k) {
+                    ids_dst[k] = -1;
+                    w_dst[k] = 0.0f;
+                }
+            } else {
+                const float norm = routed_scale / fmaxf(sum_w, 1e-20f);
+                for (int k = 0; k < eff_k; ++k) {
+                    w_dst[k] *= norm;
+                }
+                for (int k = eff_k; k < top_k; ++k) {
+                    ids_dst[k] = 0;
+                    w_dst[k] = 0.0f;
+                }
             }
         } else {
             const float norm = routed_scale / fmaxf(sum_w, 1e-20f);
@@ -23771,6 +23788,30 @@ void launch_nemochonk_router_topk(
         if (end == s || !std::isfinite(v)) return 1.0f;
         return std::clamp(v, 0.5f, 1.0f);
     }();
+    static const int moe_topk_min_k = []() {
+        const char* s = hf::env::get("NEFON_MOE_TOPK_MIN_K");
+        if (!s || !s[0]) return 6;
+        char* end = nullptr;
+        const long v = std::strtol(s, &end, 10);
+        if (end == s) return 6;
+        return static_cast<int>(std::clamp<long>(v, 4L, 10L));
+    }();
+    static const float moe_topk_tau_draft = []() {
+        const char* s = hf::env::get("NEFON_MOE_TOPK_TAU_DRAFT");
+        if (!s || !s[0]) return 1.0f;
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end == s || !std::isfinite(v)) return 1.0f;
+        return std::clamp(v, 0.5f, 1.0f);
+    }();
+    static const int moe_topk_min_k_draft = []() {
+        const char* s = hf::env::get("NEFON_MOE_TOPK_MIN_K_DRAFT");
+        if (!s || !s[0]) return 6;
+        char* end = nullptr;
+        const long v = std::strtol(s, &end, 10);
+        if (end == s) return 6;
+        return static_cast<int>(std::clamp<long>(v, 3L, 10L));
+    }();
     static const bool use_router_w32 = []() {
         const char* s = hf::env::get("NEFON_ROUTER_TOPK_W32"); // default ON, opt out with 0
         return !(s && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
@@ -23781,13 +23822,16 @@ void launch_nemochonk_router_topk(
             topk_ids, topk_weights, M, num_experts, top_k, d_early_stop);
     } else if (use_router_w32 && num_experts <= 512 && top_k <= 16) {
         const int eff_k = std::min(top_k, num_experts);
-        const bool apply_kdown = (moe_topk_tau < 0.9999f) && (M <= 17) && (eff_k >= 8);
+        const bool apply_kdown = ((moe_topk_tau < 0.9999f) ||
+                                  (moe_topk_tau_draft < 0.9999f && M > 1)) &&
+                                 (M <= 17) && (eff_k >= 8);
         const int blocks = (M <= 8) ? M : ((M + 7) / 8);
         const int threads = (M <= 8) ? 32 : 256;
         if (apply_kdown) {
             nemochonk_router_topk_w32_e512_kernel<true><<<blocks, threads, 0, stream>>>(
                 router_logits, router_biases, bias_on_logits, routed_scale,
-                topk_ids, topk_weights, M, num_experts, top_k, d_early_stop, moe_topk_tau);
+                topk_ids, topk_weights, M, num_experts, top_k, d_early_stop,
+                moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft);
         } else {
             nemochonk_router_topk_w32_e512_kernel<false><<<blocks, threads, 0, stream>>>(
                 router_logits, router_biases, bias_on_logits, routed_scale,

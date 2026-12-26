@@ -1531,6 +1531,7 @@ private:
     bool routed_down_hoist_ = true;  // NEFON_PREFILL_HOIST_ROUTED_DOWN
     bool decode_fp8_multi_ = true;   // NEFON_DECODE_FP8_MULTI
     bool decode_f23_fusion_ = false; // NEFON_DECODE_F23_FUSION (default 0)
+    bool moe_w2_epilogue_ = false;   // NEFON_MOE_W2_EPILOGUE (default 0)
     bool disable_sb_kv_prefetch_fix_ = false;
     bool disable_session_checksum_ = false;
     StaticGpuArena arena_;

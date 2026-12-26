@@ -231,6 +231,20 @@ void launch_f32_to_f16(
     size_t num_elems,
     cudaStream_t stream);
 
+// W37-1 (Fusion B): Fused WHT-128 + suh + FP16-round (bit-exact with wht128_in_f32_to_f16)
+// + per-row symmetric INT8 quantization (x_q_i8 [M, K], s_x [M] = amax/127, row_sum_xq [M]).
+// Eliminates the intermediate FP16 x_rot HBM write + second HBM read for MR-WHT-I8 v2 prefill.
+// Returns false without launching if params/alignment are unsupported (K % 128 != 0, unaligned, etc.).
+bool launch_nemochonk_wht128_in_f32_to_i8(
+    const float* x_f32,
+    const half* suh,
+    int8_t* x_q_i8,
+    float* s_x_out,
+    int32_t* row_sum_xq,
+    int M,
+    int K,
+    cudaStream_t stream);
+
 // Portable CUDA+HIP EXL3-v5 mul1 linear: Y[M, N] = (add_to_y ? Y : 0) + X[M, K] @ W_exl3^T.
 // d_scratch must be 256-byte aligned and large enough for:
 //   align256(M*K*2) + (add_to_y ? align256(M*N*4) : 0) + launch_exl3_linear workspace.
