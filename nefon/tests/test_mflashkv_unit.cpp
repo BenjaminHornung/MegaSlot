@@ -1011,6 +1011,79 @@ void test_sylvester_l4_predictor() {
         hot_avg, hot_p50, hot_p99);
 }
 
+// ============================================================================
+// Test 8: Wave-48A Multi-Slot PageKey Isolation (T10 — zero cross-slot rescue)
+// ============================================================================
+
+void test_multislot_pagekey_isolation() {
+    constexpr std::size_t kPages = 64u;
+    constexpr std::size_t kLayer = 2u;
+    MFlashClockPageCache cache(128u);
+
+    // Distinct slot-0 and slot-2 indexes containing identical pid=7.
+    MFlashPageIndex idx_s0(kPages);
+    MFlashPageIndex idx_s2(kPages);
+    float v_s0[kIndexDim]{};
+    float v_s2[kIndexDim]{};
+    v_s0[0] = 1.0f;  // slot 0 aligns with +e_0
+    v_s2[1] = 1.0f;  // slot 2 aligns with +e_1
+    for (std::size_t p = 0u; p < kPages; ++p) {
+        idx_s0.set_from_f32(p, v_s0, 0.0f);
+        idx_s2.set_from_f32(p, v_s2, 0.0f);
+    }
+
+    const PageKey k0 = make_slot_page_key(0u, static_cast<uint32_t>(kLayer), 7u);
+    const PageKey k2 = make_slot_page_key(2u, static_cast<uint32_t>(kLayer), 7u);
+    require(!(k0 == k2), "make_slot_page_key aliased slot 0 and slot 2");
+
+    bool hit0 = false, hit2 = false;
+    const uint32_t s0 = cache.reserve_slot(k0, true, &hit0);
+    const uint32_t s2 = cache.reserve_slot(k2, true, &hit2);
+    require(s0 != kInvalidSlot && s2 != kInvalidSlot && s0 != s2, "slots shared cache frame");
+    require(!hit0 && !hit2, "fresh slot-2 key erroneously hit slot-0 entry");
+
+    cache.page_ptr(s0)->header.crc32 = 0xAA000007u;
+    cache.page_ptr(s2)->header.crc32 = 0xCC000007u;
+    // Also insert a unique pid=11 ONLY in slot 2.
+    const uint32_t s2_only = cache.reserve_slot(make_slot_page_key(2u, static_cast<uint32_t>(kLayer), 11u), true);
+    require(s2_only != kInvalidSlot, "slot-2 pid=11 reserve failed");
+
+    // Reselect for slot 0 must ONLY see slot 0's pid=7, never slot 2's pid=11!
+    float q4[4 * kIndexDim]{};
+    float w4[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    q4[0] = 1.0f;
+    q4[1] = 1.0f;
+    uint32_t out_ids[16]{};
+    uint32_t out_slots[16]{};
+    const std::size_t n0 = cache.reselect_in_cache_relu_4head(
+        0u, static_cast<uint32_t>(kLayer), q4, w4, &idx_s0, 16u, out_ids, out_slots, 0.0f,
+        nullptr, 0u, nullptr);
+    require(n0 == 1u && out_ids[0] == 7u && out_slots[0] == s0,
+            "slot 0 reselect leaked slot 2 page");
+    require(cache.page_ptr(out_slots[0])->header.crc32 == 0xAA000007u,
+            "slot 0 returned slot 2 payload");
+
+    const std::size_t n2 = cache.reselect_in_cache_relu_4head(
+        2u, static_cast<uint32_t>(kLayer), q4, w4, &idx_s2, 16u, out_ids, out_slots, 0.0f,
+        nullptr, 0u, nullptr);
+    require(n2 == 2u, "slot 2 reselect did not see both of its own pages");
+    for (std::size_t i = 0u; i < n2; ++i) {
+        require(out_ids[i] == 7u || out_ids[i] == 11u, "slot 2 returned unexpected pid");
+        if (out_ids[i] == 7u) {
+            require(out_slots[i] == s2 && cache.page_ptr(out_slots[i])->header.crc32 == 0xCC000007u,
+                    "slot 2 returned slot 0 payload for pid=7");
+        }
+    }
+    cache.unpin(s0);
+    cache.unpin(s2);
+    cache.unpin(s2_only);
+    require(cache.evict_request(0u) == 1u, "evict slot 0 did not remove exactly 1 page");
+    require(cache.evict_request(2u) == 2u, "evict slot 2 did not remove exactly 2 pages");
+    require(cache.stats().resident_pages == 0u && cache.stats().pinned_pages == 0u,
+            "multislot isolation test leaked cache pages");
+    std::printf("[PASS] Test 8: Wave-48A multi-slot PageKey isolation (T10) OK — 0 cross-slot hits/leaks\n");
+}
+
 } // namespace
 
 int main() {
@@ -1021,6 +1094,7 @@ int main() {
     bench_ddr5_scale("8M (1-layer)", 524288u, 2048u, 40);
     test_real_nvme_ssd_bench();
     test_sylvester_l4_predictor();
-    std::printf("[ALL PASS] W30B-MFlashKV + W31B-3 Sylvester L-4 unit + benchmarks complete.\n");
+    test_multislot_pagekey_isolation();
+    std::printf("[ALL PASS] W30B-MFlashKV + W31B-3 Sylvester L-4 + W48A multi-slot unit + benchmarks complete.\n");
     return 0;
 }

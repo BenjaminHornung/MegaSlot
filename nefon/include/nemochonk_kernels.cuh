@@ -55,7 +55,10 @@ struct alignas(256) BatchMtpDraftCtrl {
     int32_t prefix_lens[kBatchMtpMaxSlots];
     int32_t slot_phys_base[kBatchMtpMaxSlots];
     int32_t suffix_lens[kBatchMtpMaxSlots];
+    int32_t row_last_pos[kBatchMtpMaxSlots];   // row_lens[b] - 1 (inclusive last index for *_dpos scorers)
     int32_t shared_prefix_pos;
+    int32_t scan_len;                          // explicit shared-prefix scan len (0 in slab mode; H1)
+    int32_t slab_mode;                         // 1 = disjoint per-slot slabs (no suffix-append)
     int32_t all_stopped;                       // 1 once every slot has stopped
     int32_t want_k[kBatchMtpMaxSlots];
     int32_t stop_flag[kBatchMtpMaxSlots];
@@ -1112,6 +1115,27 @@ void launch_dsa_append_batch_suffix_topk(
     const int32_t* d_prefix_lens,
     const int32_t* d_suffix_lens,
     int B, int topk_cap, int max_suffix_append,
+    cudaStream_t stream);
+
+// Wave-48A (Blocker 2 Option 2): Exact segmented Top-K merge for non-slab P>0 cohorts.
+// Re-scores the `prev_cnt` (<= topk_cap) winning prefix keys from [0, P) and scores ALL
+// `S_b = d_suffix_lens[b]` suffix keys at physical `d_slot_phys_base[b] + [0, S_b)`, then
+// selects the exact global top-min(topk_cap, prev_cnt + S_b) ordered by
+// (score DESC, logical_pos ASC) using a 6-pass 11-bit radix threshold in 8 KiB LDS.
+// Returns false (no launch) if scratch_bytes is insufficient or geometry is unsupported.
+bool launch_dsa_idx_score_merge_batch_suffix(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    const int32_t* d_prefix_lens,
+    const int32_t* d_suffix_lens,
+    const int32_t* d_slot_phys_base,
+    void* d_scratch,
+    size_t scratch_bytes,
+    int B, int idx_h, int idx_d, int topk_cap, int max_suffix_len,
+    bool idx_int4,
     cudaStream_t stream);
 
 void launch_dsa_idx_score_topk_dpos(

@@ -6400,6 +6400,263 @@ void dsa_append_batch_suffix_topk_kernel(
     }
 }
 
+// Wave-48A (Blocker 2 Option 2): Exact segmented Top-K merge (score DESC, logical_pos ASC).
+// Uses ~8 KiB s_hist[2048] + ~8 KiB s_q[4][128] + tiny control scalars (~10 KiB total LDS).
+template <bool IDX_INT4>
+__global__ __launch_bounds__(256)
+void dsa_idx_score_merge_batch_suffix_kernel(
+    const float* __restrict__ iq,
+    const float* __restrict__ iw_scaled,
+    const uint8_t* __restrict__ idx_k_cache_bytes,
+    int32_t* __restrict__ d_topk_idx,
+    int32_t* __restrict__ d_topk_counts,
+    const int32_t* __restrict__ d_prefix_lens,
+    const int32_t* __restrict__ d_suffix_lens,
+    const int32_t* __restrict__ d_slot_phys_base,
+    uint32_t* __restrict__ d_cand_key_hi, // [B * cand_cap] = ~f32_to_sortable_u32(score)
+    int32_t* __restrict__ d_cand_id,      // [B * cand_cap] = logical_pos
+    int cand_cap,
+    int B, int idx_h, int topk_cap)
+{
+    constexpr int D = 128;
+    const int b = static_cast<int>(blockIdx.x);
+    if (b >= B) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = lane * 4;
+
+    const int P = max(0, d_prefix_lens[b]);
+    const int S = max(0, d_suffix_lens[b]);
+    const int slot_base = max(0, d_slot_phys_base[b]);
+    int32_t* const topk_row = d_topk_idx + static_cast<size_t>(b) * static_cast<size_t>(topk_cap);
+    const int raw_prev = (P == 0) ? 0 : max(0, min(d_topk_counts[b], topk_cap));
+    const int total = raw_prev + S;
+
+    if (total <= 0) {
+        if (tid == 0) d_topk_counts[b] = 0;
+        return;
+    }
+    const int out_k = min(topk_cap, total);
+
+    // If every candidate already fits in topk_cap, just append suffix logical IDs directly.
+    if (total <= topk_cap) {
+        for (int j = tid; j < S; j += 256) {
+            topk_row[raw_prev + j] = P + j;
+        }
+        if (tid == 0) d_topk_counts[b] = total;
+        return;
+    }
+    // Fail-safe guard: if cand_cap was underestimated, preserve existing prefix count + tail.
+    if (total > cand_cap) {
+        const int app = min(S, topk_cap);
+        const int keep = min(raw_prev, topk_cap - app);
+        const int base_logical = P + (S - app);
+        for (int j = tid; j < app; j += 256) {
+            topk_row[keep + j] = base_logical + j;
+        }
+        if (tid == 0) d_topk_counts[b] = keep + app;
+        return;
+    }
+
+    __shared__ alignas(16) float s_q[8][D];
+    __shared__ float s_w[8];
+    __shared__ float s_fp8_lut[IDX_INT4 ? 1 : 256];
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_cut_hi;
+    __shared__ uint32_t s_cut_lo;
+    __shared__ int32_t  s_rem;
+    __shared__ int32_t  s_need_lo;
+    __shared__ int32_t  s_out_cur;
+
+    const float* iq_b = iq + static_cast<size_t>(b) * static_cast<size_t>(idx_h * D);
+    const float* iw_b = iw_scaled + static_cast<size_t>(b) * static_cast<size_t>(idx_h);
+    const int q_elems = idx_h * D;
+    for (int i = tid; i < q_elems; i += 256) {
+        const int h = i / D;
+        const int d = i - h * D;
+        s_q[h][d] = iq_b[i];
+    }
+    if (tid < idx_h) s_w[tid] = iw_b[tid];
+    if constexpr (!IDX_INT4) {
+        s_fp8_lut[tid] = nemochonk_fp8_e4m3fn_to_f32(static_cast<uint8_t>(tid));
+    }
+    __syncthreads();
+
+    uint32_t* const cand_hi = d_cand_key_hi + static_cast<size_t>(b) * static_cast<size_t>(cand_cap);
+    int32_t*  const cand_id = d_cand_id     + static_cast<size_t>(b) * static_cast<size_t>(cand_cap);
+    const size_t row_bytes = IDX_INT4 ? dsa_idx_k_row_bytes_i4(D) : dsa_idx_k_row_bytes(D);
+    const int g_off = 64 + (lane >> 3) * 2;
+
+    // Phase 1+2: each warp scores 1 candidate at a time (exact parity with dsa_idx_score_h4_d128_mt_*).
+    for (int ci = warp; ci < total; ci += 8) {
+        int logical_pos;
+        int phys_pos;
+        if (ci < raw_prev) {
+            logical_pos = topk_row[ci];
+            phys_pos = logical_pos;
+        } else {
+            const int si = ci - raw_prev;
+            logical_pos = P + si;
+            phys_pos = slot_base + si;
+        }
+        const bool valid = (phys_pos >= 0) && (logical_pos >= 0);
+        float total_sc = -FLT_MAX;
+        if (valid) {
+            const uint8_t* k_row = idx_k_cache_bytes + static_cast<size_t>(phys_pos) * row_bytes;
+            float k0, k1, k2, k3;
+            float k_scale = 1.0f;
+            if constexpr (IDX_INT4) {
+                uint16_t packed, h_sc;
+                dev_memcpy(&packed, k_row + lane * 2, sizeof(uint16_t));
+                dev_memcpy(&h_sc, k_row + g_off, sizeof(uint16_t));
+                const float g_sc = nc_fp16_bits_to_f32(h_sc);
+                k0 = (static_cast<float>( packed        & 0xFu) - 7.5f) * g_sc;
+                k1 = (static_cast<float>((packed >>  4) & 0xFu) - 7.5f) * g_sc;
+                k2 = (static_cast<float>((packed >>  8) & 0xFu) - 7.5f) * g_sc;
+                k3 = (static_cast<float>((packed >> 12) & 0xFu) - 7.5f) * g_sc;
+            } else {
+                uint32_t packed;
+                dev_memcpy(&packed, k_row + d0, sizeof(uint32_t));
+                k0 = s_fp8_lut[ packed        & 0xFFu];
+                k1 = s_fp8_lut[(packed >>  8) & 0xFFu];
+                k2 = s_fp8_lut[(packed >> 16) & 0xFFu];
+                k3 = s_fp8_lut[(packed >> 24) & 0xFFu];
+                dev_memcpy(&k_scale, k_row + D, sizeof(float));
+            }
+            float acc = 0.0f;
+            for (int h = 0; h < idx_h; ++h) {
+                const float4 qv = *reinterpret_cast<const float4*>(&s_q[h][d0]);
+                const float dot = warp_reduce_sum(fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3))));
+                if (lane == 0) {
+                    const float scaled = IDX_INT4 ? dot : (dot * k_scale);
+                    acc = fmaf(s_w[h], fmaxf(0.0f, scaled), acc);
+                }
+            }
+            total_sc = acc;
+        }
+        if (lane == 0) {
+            cand_hi[ci] = ~f32_to_sortable_u32(total_sc);
+            cand_id[ci] = logical_pos;
+        }
+    }
+    __syncthreads();
+
+    // Phase 3a: 3-pass radix-11 on key_hi = ~f32_to_sortable_u32(score) (ascending = score DESC).
+    if (tid == 0) {
+        s_cut_hi = 0u;
+        s_cut_lo = 0xFFFFFFFFu;
+        s_rem = out_k;
+        s_need_lo = 0;
+        s_out_cur = 0;
+    }
+    __syncthreads();
+
+    const int shifts[3] = {21, 10, 0};
+    const uint32_t masks[3] = {2047u, 2047u, 1023u};
+    const uint32_t prefix_masks[3] = {0u, 0xFFE00000u, 0xFFFFFC00u};
+    for (int p = 0; p < 3; ++p) {
+        const int bins = static_cast<int>(masks[p] + 1u);
+        for (int i = tid; i < bins; i += 256) s_hist[i] = 0u;
+        __syncthreads();
+
+        const uint32_t pmask = prefix_masks[p];
+        const uint32_t pval = s_cut_hi;
+        const int sh = shifts[p];
+        const uint32_t bm = masks[p];
+        for (int ci = tid; ci < total; ci += 256) {
+            const uint32_t kh = cand_hi[ci];
+            if (p == 0 || (kh & pmask) == pval) {
+                atomicAdd(&s_hist[(kh >> sh) & bm], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int32_t rem = s_rem;
+            uint32_t cut_bin = bm;
+            for (uint32_t bi = 0u; bi <= bm; ++bi) {
+                const int32_t c = static_cast<int32_t>(s_hist[bi]);
+                if (rem <= c) {
+                    cut_bin = bi;
+                    break;
+                }
+                rem -= c;
+            }
+            s_rem = rem;
+            s_cut_hi = pval | (cut_bin << sh);
+            if (p == 2) {
+                s_need_lo = (static_cast<int32_t>(s_hist[cut_bin]) > rem) ? 1 : 0;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Phase 3b: if score ties cross the Kth boundary, 3-pass radix-11 on logical_pos ASC.
+    if (s_need_lo) {
+        const uint32_t cut_hi = s_cut_hi;
+        if (tid == 0) s_cut_lo = 0u;
+        __syncthreads();
+        for (int p = 0; p < 3; ++p) {
+            const int bins = static_cast<int>(masks[p] + 1u);
+            for (int i = tid; i < bins; i += 256) s_hist[i] = 0u;
+            __syncthreads();
+
+            const uint32_t pmask = prefix_masks[p];
+            const uint32_t pval = s_cut_lo;
+            const int sh = shifts[p];
+            const uint32_t bm = masks[p];
+            for (int ci = tid; ci < total; ci += 256) {
+                if (cand_hi[ci] == cut_hi) {
+                    const uint32_t kl = static_cast<uint32_t>(max(0, cand_id[ci]));
+                    if (p == 0 || (kl & pmask) == pval) {
+                        atomicAdd(&s_hist[(kl >> sh) & bm], 1u);
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (tid == 0) {
+                int32_t rem = s_rem;
+                uint32_t cut_bin = bm;
+                for (uint32_t bi = 0u; bi <= bm; ++bi) {
+                    const int32_t c = static_cast<int32_t>(s_hist[bi]);
+                    if (rem <= c) {
+                        cut_bin = bi;
+                        break;
+                    }
+                    rem -= c;
+                }
+                s_rem = rem;
+                s_cut_lo = pval | (cut_bin << sh);
+            }
+            __syncthreads();
+        }
+    }
+
+    // Phase 4: Emit exact top out_k IDs.
+    const uint32_t cut_hi = s_cut_hi;
+    const uint32_t cut_lo = s_cut_lo;
+    const bool use_lo = (s_need_lo != 0);
+    for (int ci = tid; ci < total; ci += 256) {
+        const uint32_t kh = cand_hi[ci];
+        const int32_t id = cand_id[ci];
+        const bool keep = (kh < cut_hi) ||
+                          (kh == cut_hi && (!use_lo || static_cast<uint32_t>(max(0, id)) <= cut_lo));
+        if (keep) {
+            const int dst = atomicAdd(&s_out_cur, 1);
+            if (dst < out_k) {
+                topk_row[dst] = id;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        d_topk_counts[b] = min(out_k, s_out_cur);
+    }
+}
+
 // ============================================================================
 // Portable Per-Device Scratch Pool for DSA Split-KV MQA & Multi-CTA Top-K
 // (Allocated lazily outside graph capture; zero overhead on steady-state calls)
@@ -20731,6 +20988,49 @@ void launch_dsa_append_batch_suffix_topk(
     }
     dsa_append_batch_suffix_topk_kernel<<<B, 256, 0, stream>>>(
         d_topk_idx, d_topk_counts, d_prefix_lens, d_suffix_lens, B, topk_cap, max_suffix_append);
+}
+
+bool launch_dsa_idx_score_merge_batch_suffix(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    const int32_t* d_prefix_lens,
+    const int32_t* d_suffix_lens,
+    const int32_t* d_slot_phys_base,
+    void* d_scratch,
+    size_t scratch_bytes,
+    int B, int idx_h, int idx_d, int topk_cap, int max_suffix_len,
+    bool idx_int4,
+    cudaStream_t stream)
+{
+    if (!iq || !iw_scaled || !idx_k_cache_bytes || !d_topk_idx || !d_topk_counts ||
+        !d_prefix_lens || !d_suffix_lens || !d_slot_phys_base || !d_scratch ||
+        B <= 0 || idx_h <= 0 || idx_h > 8 || idx_d != 128 || topk_cap <= 0 || max_suffix_len < 0) {
+        return false;
+    }
+    const int cand_cap = topk_cap + max_suffix_len;
+    const size_t hi_bytes = static_cast<size_t>(B) * static_cast<size_t>(cand_cap) * sizeof(uint32_t);
+    const size_t id_bytes = static_cast<size_t>(B) * static_cast<size_t>(cand_cap) * sizeof(int32_t);
+    const size_t aligned_hi = (hi_bytes + 255ULL) & ~255ULL;
+    if (scratch_bytes < aligned_hi + id_bytes) {
+        return false;
+    }
+    uint32_t* d_cand_hi = static_cast<uint32_t*>(d_scratch);
+    int32_t* d_cand_id = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(d_scratch) + aligned_hi);
+    if (idx_int4) {
+        dsa_idx_score_merge_batch_suffix_kernel<true><<<B, 256, 0, stream>>>(
+            iq, iw_scaled, idx_k_cache_bytes, d_topk_idx, d_topk_counts,
+            d_prefix_lens, d_suffix_lens, d_slot_phys_base,
+            d_cand_hi, d_cand_id, cand_cap, B, idx_h, topk_cap);
+    } else {
+        dsa_idx_score_merge_batch_suffix_kernel<false><<<B, 256, 0, stream>>>(
+            iq, iw_scaled, idx_k_cache_bytes, d_topk_idx, d_topk_counts,
+            d_prefix_lens, d_suffix_lens, d_slot_phys_base,
+            d_cand_hi, d_cand_id, cand_cap, B, idx_h, topk_cap);
+    }
+    return true;
 }
 
 void launch_dsa_idx_score_topk_dpos(

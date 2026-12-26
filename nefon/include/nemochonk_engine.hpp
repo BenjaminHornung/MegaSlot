@@ -193,6 +193,10 @@ public:
     int current_seq_len() const;
     int max_batch_slots() const noexcept { return max_batch_slots_; }
     int batch_suffix_cap() const noexcept { return slot_suffix_cap_; }
+    bool batch_slab_mode() const noexcept { return batch_slab_mode_; }
+    int slot_slab_cap() const noexcept { return slot_slab_cap_; }
+    bool batch_exact_suffix_merge() const noexcept { return batch_exact_suffix_merge_; }
+    void prefill_into_slot(int slot, const int64_t* tokens, int count);
     void fork_batch_slots_from_live(const int32_t* slot_ids, int B);
     void set_batch_slot_phase(int slot, uint8_t phase);
     void forward_batch_decode(
@@ -819,6 +823,7 @@ private:
         int32_t  prefix_lens[MAX_BATCH_SPEC_M];    // P (shared prompt len)
         int32_t  slot_phys_base[MAX_BATCH_SPEC_M]; // S_base + slot * S_cap
         int32_t  suffix_lens[MAX_BATCH_SPEC_M];    // suffix_len[b] + k + 1
+        int32_t  row_last_pos[MAX_BATCH_SPEC_M];   // row_lens[b] - 1 (inclusive last index for *_dpos scorers)
         int32_t  draft_delta_idx[MAX_BATCH_SPEC_M]; // -1 for row_k==0 (in-place commit), >=0 delta slot
         int32_t  mtp_write_pos[MAX_BATCH_SPEC_M];  // per-row MTP KV/idx suffix write pos
         int32_t  row_k_idx[MAX_BATCH_SPEC_M];      // 0..draft_k[b] within slot
@@ -828,7 +833,9 @@ private:
         int32_t  row_off[MAX_BATCH_SLOTS];         // starting flat row index per slot
         int32_t  slot_dk[MAX_BATCH_SLOTS];         // draft count per slot (verify)
         int32_t  verify_draft_ids[MAX_BATCH_SPEC_M]; // draft checked by each row, -1 on a slot's last row
-        int32_t  shared_prefix_pos;                // P - 1 (for StreamIndex prefix scan)
+        int32_t  shared_prefix_pos;                // P - 1 (cohort mode); -1 in slab mode
+        int32_t  scan_len;                         // explicit shared-prefix scan length (0 in slab mode; H1)
+        uint8_t  slab_mode;                        // 1 = disjoint per-slot slabs (no suffix-append)
         uint64_t row_seeds[MAX_BATCH_SPEC_M];
         uint8_t  lora_phase[MAX_BATCH_SPEC_M];     // per-row LoRA phase (0=Prompt, 1=Think, 2=Answer)
     };
@@ -842,6 +849,8 @@ private:
         bool lora_active = false;
         bool mask_reserved = true;
         bool fused_argmax = false;
+        bool slab_mode = false;
+        bool exact_suffix_merge = false;
         int32_t banned_tok = -2;
         int32_t banned_tok2 = -2;
         uint64_t last_use = 0;
@@ -869,6 +878,8 @@ private:
         bool mask_reserved = false;
         bool spec_always_d0 = false;
         bool dice_16k = false;
+        bool slab_mode = false;
+        bool exact_suffix_merge = false;
         float spec_min = 0.0f;
         float spec_chain1 = 0.0f;
         float spec_chain2 = 0.0f;
@@ -902,6 +913,8 @@ private:
         bool all_mtp_fit = false;
         bool do_lp = false;
         bool mask_reserved = false;
+        bool slab_mode = false;
+        bool exact_suffix_merge = false;
         int eff_lp_k = 0;
         int32_t banned_tok = -1;
         int32_t banned_tok2 = -1;
@@ -1596,6 +1609,10 @@ private:
     int max_seq_len_ = 0;
     int max_batch_slots_ = 1;
     int slot_suffix_cap_ = 4096;
+    bool batch_slab_mode_ = false;
+    int slot_slab_cap_ = 0;
+    bool batch_exact_suffix_merge_ = false;
+    size_t kv_row_offset_ = 0;
     int kv_row_cap_ = 0;
     BatchDecodePacket* h_batch_pkt_ = nullptr;
     BatchDecodePacket* d_batch_pkt_ = nullptr;
@@ -2412,12 +2429,33 @@ private:
     void release_mflashkv() noexcept;
     void log_and_reset_mflashkv_stats() noexcept;
     void reset_mflashkv_state() noexcept;
-    void mflashkv_build_layer_pages(int qo, int idx_o, int past_len, int end_pos) noexcept;
-    void mflashkv_maybe_issue_lookahead(int cur_block_idx, int M, int past_len) noexcept;
+    void mflashkv_build_layer_pages(int qo, int idx_o, int past_len, int end_pos,
+                                    int slot = 0, int slab_base = 0) noexcept;
+    void mflashkv_maybe_issue_lookahead(int cur_block_idx, int M, int past_len,
+                                        const int32_t* slot_ids = nullptr,
+                                        const int32_t* row_lens = nullptr) noexcept;
     bool mflashkv_try_consume_layer(int qo, int idx_o, int M, int past_len,
                                     const float* q4_f32, const float* w4_f32,
-                                    int32_t* out_topk_ids, int32_t* out_cnt, int topk_cap) noexcept;
+                                    int32_t* out_topk_ids, int32_t* out_cnt, int topk_cap,
+                                    int slot = 0, int slab_base = 0,
+                                    bool update_last_q = true) noexcept;
+    size_t mflashkv_sl_idx(int slot, int qo) const noexcept {
+        const size_t n_dsa = static_cast<size_t>(std::max(1, cfg_.num_dsa_layers));
+        const int s = (slot >= 0 && slot < mflashkv_num_slots_) ? slot : 0;
+        return static_cast<size_t>(s) * n_dsa + static_cast<size_t>(qo);
+    }
+    void run_avx512_slab_batch_idx(
+        int qo, int idx_o, int M, int idx_h, int idx_d, int topk_cap,
+        bool idx_pageable, bool allow_mflashkv,
+        const int32_t** out_host_sel_matrix, const int32_t** out_host_sel_counts,
+        bool upload_to_device);
+    int32_t& cpu_idx_built_blocks_at(int idx_o, int slot = 0) noexcept {
+        const int n_s = batch_slab_mode_ ? std::max(1, max_batch_slots_) : 1;
+        const int s = (slot >= 0 && slot < n_s) ? slot : 0;
+        return cpu_idx_built_blocks_[static_cast<size_t>(idx_o) * static_cast<size_t>(n_s) + static_cast<size_t>(s)];
+    }
     bool mflashkv_enabled_ = false;
+    int mflashkv_num_slots_ = 1;
     int mflashkv_cache_mib_ = 64;
     std::string mflashkv_nvme_path_;
     std::unique_ptr<mflashkv::MFlashClockPageCache> mflashkv_cache_;

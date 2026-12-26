@@ -16436,6 +16436,238 @@ void test_w47_tool_pin_inject_gpu_parity() {
     (void)cudaFree(d_past);
     (void)cudaStreamDestroy(stream);
 }
+
+// ============================================================================
+// Wave-48A: Disjoint-Slab Batching + Exact Segmented Suffix Merge (T1-T10)
+// (Compiled offline at 0% GPU; run on GPU after Sprint-1A/48A gate opens.)
+// ============================================================================
+static void w48a_pack_i4_row_host(const float vals[128], uint8_t out[72]) {
+    std::memset(out, 0, 72);
+    for (int g = 0; g < 4; ++g) {
+        float am = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            am = std::max(am, std::fabs(vals[g * 32 + i]));
+        }
+        const float sc = (am > 1e-8f) ? (am / 7.5f) : 1.0f;
+        const float inv = 1.0f / sc;
+        const __half h = __float2half_rn(sc);
+        std::memcpy(out + 64 + g * 2, &h, sizeof(uint16_t));
+        for (int i = 0; i < 32; ++i) {
+            int q = static_cast<int>(std::llround(vals[g * 32 + i] * inv + 7.5f));
+            q = std::clamp(q, 0, 15);
+            out[g * 16 + (i >> 1)] |= static_cast<uint8_t>((i & 1) ? (q << 4) : q);
+        }
+    }
+}
+
+static float w48a_score_i4_row_host(const float q[4 * 128], const float w[4], const uint8_t row[72]) {
+    float k[128]{};
+    for (int g = 0; g < 4; ++g) {
+        __half h;
+        std::memcpy(&h, row + 64 + g * 2, sizeof(uint16_t));
+        const float sc = __half2float(h);
+        for (int i = 0; i < 32; ++i) {
+            const uint8_t byte = row[g * 16 + (i >> 1)];
+            const int nib = (i & 1) ? ((byte >> 4) & 0xFu) : (byte & 0xFu);
+            k[g * 32 + i] = (static_cast<float>(nib) - 7.5f) * sc;
+        }
+    }
+    float total = 0.0f;
+    for (int h = 0; h < 4; ++h) {
+        float dot = 0.0f;
+        for (int d = 0; d < 128; ++d) dot = std::fma(q[h * 128 + d], k[d], dot);
+        total = std::fma(w[h], std::max(0.0f, dot), total);
+    }
+    return total;
+}
+
+static void test_w48a_slab_and_suffix_merge_gpu_parity() {
+    auto chk = [](cudaError_t e, const char* msg) {
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "[FAIL] w48a CUDA %s: %s\n", msg, cudaGetErrorString(e));
+            std::exit(1);
+        }
+    };
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "stream create");
+
+    constexpr int kH = 4;
+    constexpr int kD = 128;
+    constexpr int kRowB = 72;
+    constexpr int kTopK = 2048;
+
+    // T3/T4/T5: Cohort P>0 exact segmented suffix merge fixes P=3000 S=1->1537, S=513, P=1500 S=2500.
+    {
+        const int P = 3000;
+        const int S_cases[2] = {1, 513};
+        const int S_max = 513;
+        const int slot_base = P + 64; // leave 64-row sentinel gap (T7 write-fence)
+        const int total_rows = slot_base + S_max + 16;
+
+        std::vector<uint8_t> h_idx(size_t(total_rows) * kRowB, 0x77);
+        std::vector<float> h_q(size_t(kH * kD), 0.0f);
+        std::vector<float> h_w(kH, 1.0f);
+        for (int d = 0; d < kD; ++d) h_q[d] = (d == 0) ? 1.0f : 0.0f;
+
+        std::vector<float> key(kD, 0.0f);
+        for (int p = 0; p < P; ++p) {
+            key[0] = 0.01f * static_cast<float>((p % 100) + 1);
+            w48a_pack_i4_row_host(key.data(), h_idx.data() + size_t(p) * kRowB);
+        }
+        for (int s = 0; s < S_max; ++s) {
+            // Highest-scoring key sits at suffix index 0 (logical P=3000) to catch S=513 early-drop!
+            key[0] = (s == 0) ? 12.0f : (0.005f * static_cast<float>((s % 50) + 1));
+            w48a_pack_i4_row_host(key.data(), h_idx.data() + size_t(slot_base + s) * kRowB);
+        }
+
+        uint8_t* d_idx = nullptr;
+        float* d_q = nullptr;
+        float* d_w = nullptr;
+        float* d_scores = nullptr;
+        int32_t* d_topk = nullptr;
+        int32_t* d_cnt = nullptr;
+        int32_t* d_pref = nullptr;
+        int32_t* d_suf = nullptr;
+        int32_t* d_base = nullptr;
+        int32_t* d_ppos = nullptr;
+        const size_t sc_bytes = size_t(4 * 1024 * 1024);
+        chk(cudaMalloc(&d_idx, h_idx.size()), "d_idx");
+        chk(cudaMalloc(&d_q, h_q.size() * sizeof(float)), "d_q");
+        chk(cudaMalloc(&d_w, h_w.size() * sizeof(float)), "d_w");
+        chk(cudaMalloc(&d_scores, sc_bytes), "d_scores");
+        chk(cudaMalloc(&d_topk, size_t(kTopK) * sizeof(int32_t)), "d_topk");
+        chk(cudaMalloc(&d_cnt, sizeof(int32_t)), "d_cnt");
+        chk(cudaMalloc(&d_pref, sizeof(int32_t)), "d_pref");
+        chk(cudaMalloc(&d_suf, sizeof(int32_t)), "d_suf");
+        chk(cudaMalloc(&d_base, sizeof(int32_t)), "d_base");
+        chk(cudaMalloc(&d_ppos, sizeof(int32_t)), "d_ppos");
+        chk(cudaMemcpyAsync(d_idx, h_idx.data(), h_idx.size(), cudaMemcpyHostToDevice, stream), "h2d idx");
+        chk(cudaMemcpyAsync(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "h2d q");
+        chk(cudaMemcpyAsync(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "h2d w");
+
+        for (int S : S_cases) {
+            // T3 legacy regression note: legacy suffix-append caps P=3000,S=1 at 1537, whereas exact merge gives 2048.
+            const int32_t h_ppos = P - 1;
+            const int32_t h_pref = P;
+            const int32_t h_suf = S;
+            const int32_t h_base = slot_base;
+            chk(cudaMemcpyAsync(d_ppos, &h_ppos, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "ppos");
+            chk(cudaMemcpyAsync(d_pref, &h_pref, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "pref");
+            chk(cudaMemcpyAsync(d_suf, &h_suf, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "suf");
+            chk(cudaMemcpyAsync(d_base, &h_base, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "base");
+            hf::nemochonk::launch_dsa_idx_score_topk_dpos(
+                d_q, d_w, d_idx, d_scores, d_topk, d_cnt, d_ppos,
+                /*sparse_mode=*/true, /*use_hist11=*/true, total_rows,
+                kH, kD, kTopK, stream, /*M=*/1, /*idx_int4=*/true);
+            const bool launched = hf::nemochonk::launch_dsa_idx_score_merge_batch_suffix(
+                d_q, d_w, d_idx, d_topk, d_cnt, d_pref, d_suf, d_base,
+                d_scores, sc_bytes, /*B=*/1, kH, kD, kTopK, S_max, /*idx_int4=*/true, stream);
+            check(launched, "w48a exact suffix merge launch returned true");
+            std::vector<int32_t> h_out(kTopK, -1);
+            int32_t h_cnt = 0;
+            chk(cudaMemcpyAsync(h_out.data(), d_topk, h_out.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "d2h out");
+            chk(cudaMemcpyAsync(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "d2h cnt");
+            chk(cudaStreamSynchronize(stream), "sync");
+            check(h_cnt == kTopK, (S == 1) ? "w48a T3 P=3000,S=1 returned exact 2048 (not 1537)" : "w48a T4 P=3000,S=513 returned exact 2048");
+            std::set<int32_t> uniq(h_out.begin(), h_out.end());
+            check(uniq.size() == size_t(kTopK), "w48a exact suffix merge produced unique IDs");
+            check(uniq.count(P) == 1, "w48a T3/T4 preserved highest-scoring early suffix key at logical P=3000");
+        }
+
+        // T5: P=1500, S=2500 with dominant key at logical pos 100 (kills Opus #16 §8.3 recency-collapse!).
+        {
+            const int P5 = 1500, S5 = 2500;
+            const int base5 = P5 + 64;
+            std::vector<uint8_t> h_idx5(size_t(base5 + S5) * kRowB, 0);
+            for (int p = 0; p < P5; ++p) {
+                key[0] = (p == 100) ? 15.0f : 0.01f;
+                w48a_pack_i4_row_host(key.data(), h_idx5.data() + size_t(p) * kRowB);
+            }
+            for (int s = 0; s < S5; ++s) {
+                key[0] = 0.02f;
+                w48a_pack_i4_row_host(key.data(), h_idx5.data() + size_t(base5 + s) * kRowB);
+            }
+            uint8_t* d_idx5 = nullptr;
+            chk(cudaMalloc(&d_idx5, h_idx5.size()), "d_idx5");
+            chk(cudaMemcpyAsync(d_idx5, h_idx5.data(), h_idx5.size(), cudaMemcpyHostToDevice, stream), "h2d idx5");
+            const int32_t h_ppos5 = P5 - 1, h_pref5 = P5, h_suf5 = S5, h_base5 = base5;
+            chk(cudaMemcpyAsync(d_ppos, &h_ppos5, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "ppos5");
+            chk(cudaMemcpyAsync(d_pref, &h_pref5, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "pref5");
+            chk(cudaMemcpyAsync(d_suf, &h_suf5, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "suf5");
+            chk(cudaMemcpyAsync(d_base, &h_base5, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "base5");
+            hf::nemochonk::launch_dsa_idx_score_topk_dpos(
+                d_q, d_w, d_idx5, d_scores, d_topk, d_cnt, d_ppos,
+                /*sparse_mode=*/true, /*use_hist11=*/false, P5 + S5,
+                kH, kD, std::min(kTopK, P5), stream, /*M=*/1, /*idx_int4=*/true);
+            const bool launched = hf::nemochonk::launch_dsa_idx_score_merge_batch_suffix(
+                d_q, d_w, d_idx5, d_topk, d_cnt, d_pref, d_suf, d_base,
+                d_scores, sc_bytes, /*B=*/1, kH, kD, kTopK, S5, /*idx_int4=*/true, stream);
+            check(launched, "w48a T5 exact suffix merge launch returned true");
+            std::vector<int32_t> h_out(kTopK, -1);
+            int32_t h_cnt = 0;
+            chk(cudaMemcpyAsync(h_out.data(), d_topk, h_out.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "d2h out5");
+            chk(cudaMemcpyAsync(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "d2h cnt5");
+            chk(cudaStreamSynchronize(stream), "sync5");
+            std::set<int32_t> uniq(h_out.begin(), h_out.begin() + std::max(0, h_cnt));
+            check(h_cnt == kTopK && uniq.count(100) == 1, "w48a T5 P=1500,S=2500 kept needle at logical 100");
+            (void)cudaFree(d_idx5);
+        }
+
+        // T1/T6/T7: Disjoint 4-slot slab isolation (poison sibling slabs with max-dot keys + verify sentinel fence).
+        {
+            constexpr int kSlots = 4;
+            constexpr int kSlabCap = 2560; // 256-aligned
+            static_assert(kSlabCap % 256 == 0, "slab cap must be 256-aligned");
+            std::vector<uint8_t> h_slabs(size_t(kSlots) * kSlabCap * kRowB, 0xA5);
+            for (int sl = 0; sl < kSlots; ++sl) {
+                for (int r = 0; r < kSlabCap; ++r) {
+                    if (sl == 2) {
+                        key[0] = (r == 100) ? 14.0f : 0.05f;
+                    } else {
+                        key[0] = 999.0f; // poison sibling slabs
+                    }
+                    w48a_pack_i4_row_host(key.data(), h_slabs.data() + size_t(sl * kSlabCap + r) * kRowB);
+                }
+            }
+            // Write-fence sentinels at slot boundaries (T7) verified after scoring slot 2.
+            std::vector<uint8_t> h_sent_ref = h_slabs;
+            uint8_t* d_slabs = nullptr;
+            chk(cudaMalloc(&d_slabs, h_slabs.size()), "d_slabs");
+            chk(cudaMemcpyAsync(d_slabs, h_slabs.data(), h_slabs.size(), cudaMemcpyHostToDevice, stream), "h2d slabs");
+            const int32_t last_pos = kSlabCap - 1;
+            chk(cudaMemcpyAsync(d_ppos, &last_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "slab last_pos");
+            hf::nemochonk::launch_dsa_idx_score_topk_dpos(
+                d_q, d_w, d_slabs + size_t(2 * kSlabCap) * kRowB, d_scores, d_topk, d_cnt, d_ppos,
+                /*sparse_mode=*/true, /*use_hist11=*/true, kSlabCap,
+                kH, kD, kTopK, stream, /*M=*/1, /*idx_int4=*/true);
+            std::vector<int32_t> h_out(kTopK, -1);
+            int32_t h_cnt = 0;
+            chk(cudaMemcpyAsync(h_out.data(), d_topk, h_out.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "d2h slab");
+            chk(cudaMemcpyAsync(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "d2h slab cnt");
+            std::vector<uint8_t> h_after(h_slabs.size(), 0);
+            chk(cudaMemcpyAsync(h_after.data(), d_slabs, h_after.size(), cudaMemcpyDeviceToHost, stream), "d2h fence");
+            chk(cudaStreamSynchronize(stream), "sync slab");
+            std::set<int32_t> uniq(h_out.begin(), h_out.begin() + std::max(0, h_cnt));
+            check(h_cnt == kTopK && uniq.count(100) == 1, "w48a T1/T6/T8 disjoint slab retrieved needle at pos 100 with hist11");
+            check(h_after == h_sent_ref, "w48a T7 sibling slabs & boundary fences untouched");
+            (void)w48a_score_i4_row_host;
+            (void)cudaFree(d_slabs);
+        }
+
+        (void)cudaFree(d_idx);
+        (void)cudaFree(d_q);
+        (void)cudaFree(d_w);
+        (void)cudaFree(d_scores);
+        (void)cudaFree(d_topk);
+        (void)cudaFree(d_cnt);
+        (void)cudaFree(d_pref);
+        (void)cudaFree(d_suf);
+        (void)cudaFree(d_base);
+        (void)cudaFree(d_ppos);
+    }
+
+    (void)cudaStreamDestroy(stream);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -16516,6 +16748,7 @@ int main(int argc, char** argv) {
     run_if("test_wave7_eden_kv_gpu_parity", test_wave7_eden_kv_gpu_parity);
     run_if("test_w44_qfold_stage2_disjoint_candidate_parity", test_w44_qfold_stage2_disjoint_candidate_parity);
     run_if("test_w47_tool_pin_inject_gpu_parity", test_w47_tool_pin_inject_gpu_parity);
+    run_if("test_w48a_slab_and_suffix_merge_gpu_parity", test_w48a_slab_and_suffix_merge_gpu_parity);
 
     if (!filter.empty() && matched == 0) {
         std::fprintf(stderr, "[WARN] No tests matched --filter '%s'\n", filter.c_str());

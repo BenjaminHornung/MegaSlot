@@ -272,6 +272,81 @@ inline LongCtxMemoryBudget compute_longctx_memory_budget(
 }
 
 // ----------------------------------------------------------------------------
+// 3b. Wave-48A Disjoint-Slab Batching Alignment & Memory Budget Helpers
+// ----------------------------------------------------------------------------
+
+constexpr int kSlabBlockAlign = 256; // Matches avx512_idx::kBlockSize for disjoint block summaries
+
+inline int align_slab_cap_256(int raw_cap) noexcept {
+    if (raw_cap <= 0) return 0;
+    const int64_t aligned = ((static_cast<int64_t>(raw_cap) + (kSlabBlockAlign - 1)) / kSlabBlockAlign) * kSlabBlockAlign;
+    return (aligned > static_cast<int64_t>(std::numeric_limits<int>::max()))
+        ? 0
+        : static_cast<int>(aligned);
+}
+
+struct BatchSlabMemoryBudget {
+    int    batch_slots             = 0;
+    int    slot_slab_cap           = 0;
+    size_t pool_rows               = 0;
+    size_t dsa_kv_bytes            = 0;
+    size_t dsa_idx_bytes           = 0;
+    size_t sid_summary_bytes       = 0;
+    size_t mflashkv_idx_bytes      = 0;
+    size_t total_host_bytes        = 0;
+    bool   fits_int32_rows         = true;
+    bool   fits_wsl2_zero_copy_cap = true;
+    bool   needs_pageable_mmap_thp = false;
+    bool   overflow                = false;
+};
+
+inline BatchSlabMemoryBudget compute_batch_slab_memory_budget(
+    int batch_slots,
+    int raw_slot_slab_cap,
+    int num_dsa_layers,
+    int num_idx_layers,
+    size_t kv_row_bytes,
+    size_t idx_row_bytes,
+    size_t sid_summary_bytes_per_block = 576u,
+    size_t mflashkv_idx_bytes_per_page = 136u) noexcept
+{
+    BatchSlabMemoryBudget out{};
+    if (batch_slots <= 0 || raw_slot_slab_cap <= 0) {
+        return out;
+    }
+    out.batch_slots = batch_slots;
+    out.slot_slab_cap = align_slab_cap_256(raw_slot_slab_cap);
+    if (out.slot_slab_cap <= 0) {
+        out.overflow = true;
+        out.fits_int32_rows = false;
+        return out;
+    }
+    bool ok = true;
+    ok = ok && safe_mul_size(static_cast<size_t>(batch_slots), static_cast<size_t>(out.slot_slab_cap), out.pool_rows);
+    out.fits_int32_rows = ok && (out.pool_rows <= static_cast<size_t>(std::numeric_limits<int>::max()));
+
+    size_t kv_layer = 0u, idx_layer = 0u;
+    ok = ok && safe_mul_size(out.pool_rows, kv_row_bytes, kv_layer);
+    ok = ok && safe_mul_size(out.pool_rows, idx_row_bytes, idx_layer);
+    ok = ok && safe_mul_size(static_cast<size_t>(std::max(0, num_dsa_layers)), kv_layer, out.dsa_kv_bytes);
+    ok = ok && safe_mul_size(static_cast<size_t>(std::max(0, num_idx_layers)), idx_layer, out.dsa_idx_bytes);
+
+    const size_t n_blocks = out.pool_rows / static_cast<size_t>(kSlabBlockAlign);
+    const size_t n_pages = (out.pool_rows + 15u) / 16u;
+    size_t sid_layer = 0u, mf_layer = 0u;
+    ok = ok && safe_mul_size(n_blocks, sid_summary_bytes_per_block, sid_layer);
+    ok = ok && safe_mul_size(n_pages, mflashkv_idx_bytes_per_page, mf_layer);
+    ok = ok && safe_mul_size(static_cast<size_t>(std::max(0, num_idx_layers)), sid_layer, out.sid_summary_bytes);
+    ok = ok && safe_mul_size(static_cast<size_t>(std::max(0, num_dsa_layers)), mf_layer, out.mflashkv_idx_bytes);
+
+    ok = ok && safe_add_size(out.dsa_kv_bytes, out.dsa_idx_bytes, out.total_host_bytes);
+    out.overflow = !ok;
+    out.fits_wsl2_zero_copy_cap = ok && (out.total_host_bytes <= kWsl2ZeroCopyCapBytes);
+    out.needs_pageable_mmap_thp = !out.fits_wsl2_zero_copy_cap || (out.slot_slab_cap > kNative1MSeqLen);
+    return out;
+}
+
+// ----------------------------------------------------------------------------
 // 4. Opt-In Per-Head alpha_h Attention Temperature Parser (NEFON_DSA_PER_HEAD_ALPHA)
 //    - Empty / whitespace / all-1.0f -> ok=true, active=false (0-ULP bit-exact no-op!)
 //    - Accepts exactly n_heads (broadcast across num_dsa_layers) OR

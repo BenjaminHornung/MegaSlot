@@ -1223,6 +1223,13 @@ struct PageKey {
     }
 };
 
+// Wave-48A: explicit per-slot PageKey constructor preventing cross-slot cache aliasing.
+inline constexpr PageKey make_slot_page_key(
+    uint32_t slot_id, uint32_t layer_id, uint32_t page_id) noexcept
+{
+    return PageKey{slot_id, layer_id, page_id};
+}
+
 inline uint64_t hash_page_key(const PageKey& k) noexcept {
     const uint64_t a = (static_cast<uint64_t>(k.req_id) << 32) | static_cast<uint64_t>(k.layer_id);
     return detail::splitmix64(a ^ detail::splitmix64(static_cast<uint64_t>(k.page_id) + 0x9E3779B97F4A7C15ULL));
@@ -2780,6 +2787,30 @@ public:
             return true;
         }
         detail::gemv_bf16_rows_512x3072(w, h_src_3072, q_pred_4x128, 0u, kSylvesterOutDim);
+        return true;
+    }
+
+    // Wave-48A: Batched Sylvester L-4 query prediction across B slots (zero heap allocs).
+    // h_src_batch: [B, 3072], q_pred_batch: [B, 4 * 128].
+    bool predict_l4_query_batch(
+        int dsa_layer_idx,
+        int batch_count,
+        const float* h_src_batch,
+        float* q_pred_batch,
+        ParallelDispatchHook hook = ParallelDispatchHook{}) const noexcept
+    {
+        if (batch_count <= 0 || h_src_batch == nullptr || q_pred_batch == nullptr) {
+            return false;
+        }
+        for (int b = 0; b < batch_count; ++b) {
+            if (!predict_l4_query(
+                    dsa_layer_idx,
+                    h_src_batch + static_cast<std::size_t>(b) * kSylvesterInDim,
+                    q_pred_batch + static_cast<std::size_t>(b) * kSylvesterOutDim,
+                    hook)) {
+                return false;
+            }
+        }
         return true;
     }
 
