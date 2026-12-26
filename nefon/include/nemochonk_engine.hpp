@@ -23,6 +23,7 @@
 #include "nemochonk_avx512_indexer.hpp"
 #include "nemochonk_router_thermo.hpp"
 #include "nemochonk_tool_schema_index.hpp"
+#include "nemochonk_v4_nested_adapter.cuh"
 #include "safetensors_loader.hpp"
 #include "session_parking.hpp"
 
@@ -1048,7 +1049,10 @@ private:
         const int s2 = (has_runtime_lora_ && lora_batch_active_ && active_runtime_lora_idx_ > 0)
             ? ((1 + active_runtime_lora_idx_) << 2)
             : 0;
-        return s0 | s1 | s2;
+        const int v4 = v4_loop_enabled_
+            ? (((v4_k_micro_ & 0x7) << 16) | ((static_cast<int>(v4_m2_ffn_mode_) & 0x7) << 19))
+            : 0;
+        return s0 | s1 | s2 | v4;
     }
     inline bool runtime_lora_slot_active(int slot) const noexcept {
         return slot0_slot_active(slot) || slot1_slot_active(slot) || slot2_slot_active(slot);
@@ -1381,7 +1385,10 @@ private:
         int batch_max_suf_append = 0,
         int batch_max_row_len = 0,
         // M=1: gdp_w_decay/w_beta or idx_wk outputs were already produced by the caller's gate launch.
-        bool small_proj_done = false);
+        bool small_proj_done = false,
+        // Wave-47A: V4-Nested-Exact 2x1 micro-pass flags (default false = zero overhead).
+        bool gdp_use_v4_m2_lane = false,
+        bool dsa_read_only = false);
     void run_block_multi(
         int b, int M, int past_len, bool save_spec_hist, bool read_already_done,
         const float* next_r1, const float* next_nw1, float* next_out1,
@@ -1392,7 +1399,17 @@ private:
         const BatchDecodePacket* d_batch_pkt = nullptr,
         int batch_prefix_k = 0,
         int batch_max_suf_append = 0,
-        int batch_max_row_len = 0);
+        int batch_max_row_len = 0,
+        bool gdp_use_v4_m2_lane = false,
+        bool dsa_read_only = false,
+        v4_nested::M2FfnMode v4_ffn_override = v4_nested::M2FfnMode::Full,
+        int v4_capture_routes_slot = -1,
+        int v4_reuse_routes_slot = -1);
+    void run_v4_pair_micro_loop(
+        int b, int M, int past_len, bool save_spec_hist,
+        bool dsa_use_dpos, bool dsa_sparse_mode, bool dsa_use_hist11, int dsa_mqa_splits,
+        const float* next_r1, const float* next_nw1, float* next_out1,
+        const float* next_r2, const float* next_nw2, float* next_out2);
     void run_block_superbatch(
         int b, int M_wide, int S, int past_len, int next_dsa_qo,
         bool first_chunk_already_read = false,
@@ -2176,8 +2193,8 @@ private:
     Hash128 active_prefix_state_hash() const noexcept {
         const Hash128 ah = active_adapter_state_hash();
         return Hash128{
-            ah.hi ^ atomic_tool_pin_hash_.hi,
-            ah.lo ^ atomic_tool_pin_hash_.lo
+            ah.hi ^ atomic_tool_pin_hash_.hi ^ v4_cache_class_hash_.hi,
+            ah.lo ^ atomic_tool_pin_hash_.lo ^ v4_cache_class_hash_.lo
         };
     }
     Hash128 active_prefix_seed_hash() const noexcept {
@@ -2330,6 +2347,26 @@ private:
     bool eg_looper_enabled_ = false;
     std::unique_ptr<eg_looper::EgLooperController> eg_looper_;
     std::vector<float> eg_looper_w_host_;
+    // Wave-47A: V4-Nested-Exact 2x1 (0 B allocated when NEFON_V4_K_MICRO == 1; outside arena_).
+    void init_v4_nested_if_enabled();
+    void release_v4_nested() noexcept;
+    bool v4_loop_enabled_ = false;
+    int v4_k_micro_ = 1;
+    v4_nested::M2FfnMode v4_m2_ffn_mode_ = v4_nested::M2FfnMode::Full;
+    v4_nested::V4MicroBankDevice v4_bank_micro_{};
+    std::string v4_cache_class_id_;
+    Hash128 v4_cache_class_hash_{};
+    float* d_v4_gdp_state_ = nullptr;
+    float* d_v4_gdp_conv_state_ = nullptr;
+    size_t v4_ssm_layer_elems_ = 0;
+    size_t v4_conv_layer_elems_ = 0;
+    size_t v4_gdp_state_stride_ = 0;
+    size_t v4_gdp_conv_stride_ = 0;
+    float* d_v4_pair_p_ = nullptr;
+    float* d_v4_pair_tmp_ = nullptr;
+    int32_t* d_v4_m1_topk_ids_ = nullptr;
+    float* d_v4_m1_topk_w_ = nullptr;
+    int v4_scratch_rows_ = 0;
     int longctx_8m_l3_mode_ = 0; // 0=off, 1=vcache, 2=hashneedle, 3=hybrid
     std::unique_ptr<longctx_8m_hub::LongCtx8MHub> longctx_8m_hub_;
     std::vector<int32_t> longctx_8m_tok_i32_;

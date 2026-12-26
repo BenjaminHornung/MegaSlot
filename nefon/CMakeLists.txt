@@ -318,6 +318,11 @@ if(BUILD_TESTING)
     target_include_directories(test_tool_schema_index_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME tool_schema_index_cpu COMMAND test_tool_schema_index_cpu)
 
+    # Wave-47A V4-Nested-Exact 2x1 adapter loader & PyTorch-vs-C++ parity (CPU).
+    add_executable(test_v4_nested_adapter_cpu tests/test_v4_nested_adapter_cpu.cpp)
+    target_include_directories(test_v4_nested_adapter_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME v4_nested_adapter_cpu COMMAND test_v4_nested_adapter_cpu)
+
     # Strata/PolyStrata agent serving: exact-prefix reasoning restoration, message-boundary
     # checkpoints, Anthropic cache_control breakpoints, non-evicting warm-up guard (CPU).
     add_executable(test_poly_serving_prefix tests/test_poly_serving_prefix.cpp)
