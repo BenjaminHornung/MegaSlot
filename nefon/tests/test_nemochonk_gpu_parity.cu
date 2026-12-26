@@ -18,6 +18,7 @@
 #endif
 #include "nemochonk_page_balsa64.cuh"
 #include "pure_lru.cuh"
+#include "nemochonk_opus_k2_int4_scan.cuh"
 
 #include <algorithm>
 #include <cfloat>
@@ -15845,6 +15846,293 @@ static void test_gdp_wy_wmma_c16_multichunk_parity() {
 #endif
 }
 
+// ============================================================================
+// W44-5: QFOLD Stage-2 disjoint per-row candidate lists (Astra #7 "240/256" guard)
+// ============================================================================
+// Drives the FULL production chain through the public nemochonk_opus_k2_int4_scan.cuh
+// launchers (no engine state): launch_opus_k2_int4_wmma_dsa_scan (prep + Q-FOLD Stage-0
+// fold / Stage-1 folded-linear screen / Stage-2 exact gather-rescore) ->
+// launch_opus_k2_select_topk_from_cands(mark_overflow_rows=true) ->
+// launch_opus_k2_overflow_row_fallback, exactly like try_launch_opus_k2_warm_topk.
+//   M=16 queries, n_keys=16384 INT4-72B idx_k rows, topk=256, Q12, cand_cap=kDefaultCandCap.
+//   Row r peaks on its OWN private key set P_r = [r*1024, r*1024+512) (disjoint across the
+//   16 rows), so Stage-1 hands Stage-2 a different private candidate list per row -- the
+//   input class where a kernel that mixes candidate identities across the 16 rows of a
+//   q-block (legacy diagonal-gather, NEFON_DSA_QFOLD_STAGE2_EXACT_ROW=0) returns foreign keys.
+//   Oracle: exact dense CPU top-K (prep_query_row_i4_cpu + ref_score_quant_q_iu4_72b_cpu,
+//   the bit-exact mirror of the GPU score) with (score desc, key asc) ordering.
+// Gate: EXACT_ROW=1 (production default) must be 16/16 rows exact, scores <= 1e-5 rel.
+// The EXACT_ROW=0 leg is diagnostic (prints the mismatch signature); set
+// NEFON_TEST_QFOLD_EXPECT_LEGACY_BUG=1 to turn "legacy must mismatch" into a hard check.
+static void test_w44_qfold_stage2_disjoint_candidate_parity() {
+    namespace k2 = hf::nemochonk::opus_k2;
+    std::printf("\n=== W44-5: QFOLD Stage-2 disjoint per-row candidate lists (M=16, n_keys=16384, topk=256, Q12) ===\n");
+
+    // ---- env: pin the production QFOLD knobs (every QFOLD read is a per-call getenv) ----
+    struct EnvSave { const char* name; std::string old; bool had; };
+    const char* const kEnvNames[] = {"NEFON_DSA_QFOLD_SCAN", "NEFON_DSA_QFOLD_MIN_RHO", "NEFON_DSA_QFOLD_MQ",
+                                     "NEFON_DSA_QFOLD_TOPK_B", "NEFON_DSA_QFOLD_MIN_K", "NEFON_DSA_QFOLD_STAGE2_EXACT_ROW"};
+    std::vector<EnvSave> env_saved;
+    for (const char* n : kEnvNames) {
+        const char* v = std::getenv(n);
+        env_saved.push_back({n, v ? std::string(v) : std::string(), v != nullptr});
+    }
+    auto env_set = [](const char* n, const char* v) {
+#if defined(_WIN32)
+        _putenv_s(n, v);
+#else
+        setenv(n, v, 1);
+#endif
+    };
+    auto restore_env = [&]() {
+        for (const auto& s : env_saved) {
+#if defined(_WIN32)
+            _putenv_s(s.name, s.had ? s.old.c_str() : "");
+#else
+            if (s.had) setenv(s.name, s.old.c_str(), 1); else unsetenv(s.name);
+#endif
+        }
+    };
+    env_set("NEFON_DSA_QFOLD_SCAN", "1");
+    env_set("NEFON_DSA_QFOLD_MIN_RHO", "0.0");   // alignment gate off: every row must reach Stage-2 (live :4481 value)
+    env_set("NEFON_DSA_QFOLD_MQ", "32");
+    env_set("NEFON_DSA_QFOLD_TOPK_B", "4096");
+    env_set("NEFON_DSA_QFOLD_MIN_K", "8192");
+    env_set("NEFON_DSA_QFOLD_STAGE2_EXACT_ROW", "1");
+
+    constexpr int      kDim   = k2::kIdxDim;      // 128
+    constexpr int      kHeads = k2::kIdxHeads;    // 4
+    constexpr int      M = 16;
+    constexpr uint32_t n_keys = 16384u, topk = 256u, peak_w = 512u, peak_stride = 1024u;
+    constexpr int      q_bits = 12;
+    const int      past_len = static_cast<int>(n_keys) - M;   // causal: row m sees keys < past_len + m + 1
+    const uint32_t cand_cap = k2::kDefaultCandCap;             // 16128 (2.0 MiB of candidates @ M=16)
+    const int      budget   = std::min<int>(k2::opus_k2_qfold_topk_b_env(), static_cast<int>(cand_cap));
+    // W44-5 DATA-BEGIN (mirrored verbatim by the offline CPU oracle self-check)
+    // ---- synthetic indexer state: row r's 4 heads are partially aligned along the unit
+    // direction dir_r (head-alignment rho ~0.99) and the keys in row r's PRIVATE peak set
+    // P_r carry a strong component along dir_r. The 16 peak sets are disjoint, so each row's
+    // true top-256 -- and the Stage-1 candidate list Stage-2 rescoring consumes -- is private.
+    std::mt19937 rng(20261226u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> dir(size_t(M) * kDim), iq(size_t(M) * kHeads * kDim), iw(size_t(M) * kHeads);
+    for (int r = 0; r < M; ++r) {
+        float* d = dir.data() + size_t(r) * kDim;
+        for (int i = 0; i < kDim; ++i) d[i] = nd(rng);
+        float n2 = 0.0f;
+        for (int i = 0; i < kDim; ++i) n2 += d[i] * d[i];
+        const float inv = 1.0f / std::sqrt(n2);
+        for (int i = 0; i < kDim; ++i) d[i] *= inv;
+        for (int h = 0; h < kHeads; ++h) {
+            float* q = iq.data() + (size_t(r) * kHeads + size_t(h)) * kDim;
+            float nn = 0.0f;
+            for (int i = 0; i < kDim; ++i) { q[i] = nd(rng); nn += q[i] * q[i]; }
+            const float invn = 1.0f / std::sqrt(nn);
+            for (int i = 0; i < kDim; ++i) q[i] = d[i] + 0.30f * invn * q[i];
+            iw[size_t(r) * kHeads + size_t(h)] = 0.25f + 0.10f * float(h);
+        }
+    }
+    std::vector<float> keys(size_t(n_keys) * kDim);
+    for (auto& v : keys) v = 0.25f * nd(rng);
+    for (int r = 0; r < M; ++r) {
+        const float* d = dir.data() + size_t(r) * kDim;
+        for (size_t k = size_t(r) * peak_stride; k < size_t(r) * peak_stride + peak_w; ++k) {
+            const float amp = 24.0f + 0.3f * nd(rng);
+            float* kd = keys.data() + size_t(k) * kDim;
+            for (int i = 0; i < kDim; ++i) kd[i] += amp * d[i];
+        }
+    }
+    std::vector<uint8_t> idx_k(size_t(n_keys) * k2::kIdxKRowBytesI4);
+    for (uint32_t k = 0; k < n_keys; ++k)
+        k2::pack_idx_k_row_i4_72b_cpu(keys.data() + size_t(k) * kDim, idx_k.data() + size_t(k) * k2::kIdxKRowBytesI4);
+
+    // ---- CPU oracle: exact dense Q12/iu4 score for every (row, key) = bit-exact GPU mirror ----
+    const size_t n_qblocks = (size_t(M) + k2::kQBlockRows - 1) / k2::kQBlockRows;
+    std::vector<uint8_t> qn(k2::opus_k2_qn_bytes_for_blocks(n_qblocks, q_bits));
+    std::vector<float>   q_half_sc(size_t(M) * kHeads * k2::kIdxNumGroups);
+    std::vector<int32_t> q_bias(q_half_sc.size());
+    for (int r = 0; r < M; ++r)
+        k2::prep_query_row_i4_cpu(iq.data() + size_t(r) * kHeads * kDim, size_t(r), q_bits, qn.data(), q_half_sc.data(), q_bias.data());
+    std::vector<float> ref_score(size_t(M) * n_keys);
+    for (int r = 0; r < M; ++r) {
+        for (uint32_t k = 0; k < n_keys; ++k) {
+            ref_score[size_t(r) * n_keys + k] = k2::ref_score_quant_q_iu4_72b_cpu(
+                size_t(r), q_bits, qn.data(), q_half_sc.data(), q_bias.data(), iw.data() + size_t(r) * kHeads,
+                idx_k.data() + size_t(k) * k2::kIdxKRowBytesI4);
+        }
+    }
+    std::vector<uint32_t> oracle(size_t(M) * topk);   // per row: top-256 by (score desc, key asc) over keys < vis_m
+    for (int m = 0; m < M; ++m) {
+        const uint32_t vis = static_cast<uint32_t>(past_len + m + 1);
+        std::vector<uint32_t> idx(vis);
+        std::iota(idx.begin(), idx.end(), 0u);
+        const float* sc = ref_score.data() + size_t(m) * n_keys;
+        std::partial_sort(idx.begin(), idx.begin() + topk, idx.end(),
+                          [&](uint32_t a, uint32_t b) { return sc[a] > sc[b] || (sc[a] == sc[b] && a < b); });
+        std::copy(idx.begin(), idx.begin() + topk, oracle.begin() + size_t(m) * topk);
+    }
+    // W44-5 DATA-END
+    float ref_absmax = 0.0f;
+    int oracle_private = 0;
+    for (int m = 0; m < M; ++m) {
+        for (uint32_t j = 0; j < topk; ++j) {
+            const uint32_t k = oracle[size_t(m) * topk + j];
+            ref_absmax = std::max(ref_absmax, std::fabs(ref_score[size_t(m) * n_keys + k]));
+            if (k / peak_stride == static_cast<uint32_t>(m) && (k % peak_stride) < peak_w) ++oracle_private;
+        }
+    }
+    check(oracle_private == M * static_cast<int>(topk),
+          "W44-5 oracle sanity: every row's exact top-256 lies inside its own private peak set (disjoint per-row lists)");
+
+    // ---- device buffers + production chain: scan -> select_topk(mark_overflow_rows) -> overflow rescue ----
+    const k2::OpusK2ScratchLayout lay = k2::compute_opus_k2_scratch_layout(size_t(M), size_t(cand_cap), q_bits);
+    check(lay.valid && lay.fits_8mib, "W44-5 scratch layout valid and <= 8 MiB (M=16, cand_cap=16128, Q12)");
+    cudaStream_t stream = nullptr;
+    float* d_iq = nullptr;
+    float* d_iw = nullptr;
+    uint8_t* d_k = nullptr;
+    uint8_t* d_scratch = nullptr;
+    int32_t* d_topk_idx = nullptr;
+    int32_t* d_topk_counts = nullptr;
+    chk(cudaMalloc(&d_iq, iq.size() * sizeof(float)), "qfold d_iq");
+    chk(cudaMalloc(&d_iw, iw.size() * sizeof(float)), "qfold d_iw_scaled");
+    chk(cudaMalloc(&d_k, idx_k.size()), "qfold d_idx_k_i4");
+    chk(cudaMalloc(&d_scratch, lay.total_bytes), "qfold d_scratch");
+    chk(cudaMalloc(&d_topk_idx, size_t(M) * topk * sizeof(int32_t)), "qfold d_topk_idx");
+    chk(cudaMalloc(&d_topk_counts, size_t(M) * sizeof(int32_t)), "qfold d_topk_counts");
+    chk(cudaMemcpy(d_iq, iq.data(), iq.size() * sizeof(float), cudaMemcpyHostToDevice), "qfold h2d iq");
+    chk(cudaMemcpy(d_iw, iw.data(), iw.size() * sizeof(float), cudaMemcpyHostToDevice), "qfold h2d iw_scaled");
+    chk(cudaMemcpy(d_k, idx_k.data(), idx_k.size(), cudaMemcpyHostToDevice), "qfold h2d idx_k_i4");
+
+    uint8_t* base = d_scratch;
+    uint8_t*  d_qn        = base + lay.qn_offset;
+    float*    d_q_half_sc = reinterpret_cast<float*>(base + lay.q_half_sc_offset);
+    int32_t*  d_q_bias    = reinterpret_cast<int32_t*>(base + lay.q_bias_offset);
+    float*    d_w_copy    = reinterpret_cast<float*>(base + lay.w_offset);
+    uint32_t* d_cand_cnt  = reinterpret_cast<uint32_t*>(base + lay.cand_cnt_offset);
+    uint32_t* d_overflow  = reinterpret_cast<uint32_t*>(base + lay.overflow_offset);
+    k2::OpusK2Cand* d_cands = reinterpret_cast<k2::OpusK2Cand*>(base + lay.cands_offset);
+
+    struct Leg {
+        int rc = -999; uint32_t overflow = 1u;
+        int rows_exact = 0, keys_matched = 0, score_exact = 0, stage2_rows = 0, rescue_rows = 0, cnt_ok = 0;
+        float max_abs = 0.0f;
+    };
+    std::vector<int32_t> h_idx(size_t(M) * topk, -1), h_cnt(size_t(M), -1);
+    std::vector<k2::OpusK2Cand> h_cands(size_t(M) * cand_cap);
+    std::vector<uint32_t> h_cand_cnt(size_t(M), 0u);
+    std::vector<float> score_of_key(n_keys);
+    std::vector<uint8_t> in_oracle(n_keys, 0);
+    const float kNaN = std::numeric_limits<float>::quiet_NaN();
+    auto run_leg = [&](const char* exact_row, Leg& out) {
+        env_set("NEFON_DSA_QFOLD_STAGE2_EXACT_ROW", exact_row);
+        std::fill(h_idx.begin(), h_idx.end(), -1);
+        std::fill(h_cnt.begin(), h_cnt.end(), -1);
+        k2::OpusK2ScanParams p{};
+        p.d_iq = d_iq;
+        p.d_iw_scaled = d_iw;
+        p.d_idx_k_i4 = d_k;
+        p.strided_sample_k = k2::opus_k2_pick_qfold_sample_k(n_keys);   // 4096 (auto); > 0 is a QFOLD eligibility requirement
+        p.strided_rank_z = k2::kWarmRankZ;
+        p.topk = static_cast<int>(topk);
+        p.M = M;
+        p.past_len = past_len;
+        p.key_base = 0u;
+        p.n_keys = n_keys;
+        p.cand_cap = cand_cap;
+        p.q_bits = q_bits;
+        p.causal = true;
+        p.emit_dense_scores = false;
+        p.tau_margin = 0.0f;
+        p.allow_large_scratch = true;
+        p.d_scratch = d_scratch;
+        p.scratch_bytes = lay.total_bytes;
+        out.rc = k2::launch_opus_k2_int4_wmma_dsa_scan(p, stream);
+        // Snapshot the post-Stage-2 candidate state before select/rescue touch anything.
+        chk(cudaMemcpyAsync(h_cands.data(), d_cands, h_cands.size() * sizeof(k2::OpusK2Cand), cudaMemcpyDeviceToHost, stream), "qfold d2h cands");
+        chk(cudaMemcpyAsync(h_cand_cnt.data(), d_cand_cnt, h_cand_cnt.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream), "qfold d2h cand_cnt");
+        chk(cudaMemcpyAsync(&out.overflow, d_overflow, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream), "qfold d2h overflow");
+        if (out.rc == 0) {
+            int rc = k2::launch_opus_k2_select_topk_from_cands(
+                d_cands, d_cand_cnt, d_overflow, cand_cap, static_cast<int>(topk), past_len, M,
+                d_topk_idx, d_topk_counts, stream, nullptr, /*mark_overflow_rows=*/true);
+            if (rc == 0) {
+                rc = k2::launch_opus_k2_overflow_row_fallback(
+                    d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_k, nullptr,
+                    d_cands, d_cand_cnt, d_overflow, cand_cap, M, past_len, 0u, n_keys,
+                    static_cast<int>(topk), q_bits, /*causal=*/true, d_topk_idx, d_topk_counts, stream);
+            }
+            if (rc != 0) out.rc = rc;
+        }
+        chk(cudaStreamSynchronize(stream), "qfold sync");
+        if (out.rc != 0) return;
+        chk(cudaMemcpy(h_idx.data(), d_topk_idx, h_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "qfold d2h topk_idx");
+        chk(cudaMemcpy(h_cnt.data(), d_topk_counts, h_cnt.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "qfold d2h topk_counts");
+        for (int m = 0; m < M; ++m) {
+            const uint32_t cc = h_cand_cnt[size_t(m)];
+            if (cc == 0xFFFFFFFFu) ++out.rescue_rows;                       // stamped by the budget guard -> exact row rescue
+            else if (cc >= topk && cc <= static_cast<uint32_t>(budget)) ++out.stage2_rows;
+            const int32_t cnt = h_cnt[size_t(m)];
+            if (cnt == static_cast<int32_t>(topk)) ++out.cnt_ok;
+            for (uint32_t j = 0; j < topk; ++j) in_oracle[oracle[size_t(m) * topk + j]] = 1;
+            std::fill(score_of_key.begin(), score_of_key.end(), kNaN);
+            if (cc != 0xFFFFFFFFu) {
+                for (uint32_t c = 0; c < std::min(cc, cand_cap); ++c) {
+                    const k2::OpusK2Cand& cd = h_cands[size_t(m) * cand_cap + c];
+                    if (cd.key < n_keys) score_of_key[cd.key] = cd.score;
+                }
+            }
+            const float* sc = ref_score.data() + size_t(m) * n_keys;
+            int matched = 0;
+            for (int32_t j = 0; j < cnt && j < static_cast<int32_t>(topk); ++j) {
+                const int32_t k = h_idx[size_t(m) * topk + size_t(j)];
+                if (k < 0 || static_cast<uint32_t>(k) >= n_keys || !in_oracle[static_cast<uint32_t>(k)]) continue;
+                ++matched;
+                const float s = score_of_key[static_cast<uint32_t>(k)];
+                if (!std::isnan(s)) {
+                    if (s == sc[k]) ++out.score_exact;
+                    out.max_abs = std::max(out.max_abs, std::fabs(s - sc[k]));
+                }
+            }
+            for (uint32_t j = 0; j < topk; ++j) in_oracle[oracle[size_t(m) * topk + j]] = 0;
+            out.keys_matched += matched;
+            if (matched == static_cast<int>(topk) && cnt == static_cast<int32_t>(topk)) ++out.rows_exact;
+        }
+    };
+
+    Leg exact, legacy;
+    char msg[320];
+    run_leg("1", exact);
+    std::snprintf(msg, sizeof(msg),
+                  "W44-5 QFOLD Stage-2 EXACT_ROW=1 (production): rc=%d overflow=%u stage2_rows=%d/16 rescue_rows=%d keys_exact=%d/%d rows_exact=%d/16 counts_ok=%d",
+                  exact.rc, exact.overflow, exact.stage2_rows, exact.rescue_rows, exact.keys_matched, M * static_cast<int>(topk), exact.rows_exact, exact.cnt_ok);
+    check(exact.rc == 0 && exact.overflow == 0u && exact.stage2_rows == M && exact.rescue_rows == 0 &&
+          exact.keys_matched == M * static_cast<int>(topk) && exact.rows_exact == M && exact.cnt_ok == M, msg);
+    std::snprintf(msg, sizeof(msg), "W44-5 QFOLD Stage-2 EXACT_ROW=1 scores vs ref_score_quant_q_iu4_72b_cpu: bit_exact=%d/%d max_abs=%.3e (tol %.3e)",
+                  exact.score_exact, M * static_cast<int>(topk), exact.max_abs, 1e-5f * ref_absmax);
+    check(exact.keys_matched == M * static_cast<int>(topk) && exact.max_abs <= 1e-5f * ref_absmax, msg);
+
+    run_leg("0", legacy);   // legacy diagonal-gather Stage-2: diagnostic leg (Astra #7 cross-row signature)
+    std::printf("[W44-5] EXACT_ROW=0 legacy diagonal-gather Stage-2: rc=%d overflow=%u stage2_rows=%d/16 keys_exact=%d/%d rows_exact=%d/16 score_bit_exact=%d max_abs=%.3e -> %s\n",
+                legacy.rc, legacy.overflow, legacy.stage2_rows, legacy.keys_matched, M * static_cast<int>(topk), legacy.rows_exact,
+                legacy.score_exact, legacy.max_abs,
+                (legacy.rows_exact == M) ? "exact on this input (cross-row bug NOT triggered)" : "ASTRA7_CROSS_ROW_MISMATCH_REPRODUCED");
+    std::snprintf(msg, sizeof(msg), "W44-5 QFOLD Stage-2 EXACT_ROW=0 legacy leg launched and returned a full 16x256 top-K (diagnostic leg): rc=%d counts_ok=%d",
+                  legacy.rc, legacy.cnt_ok);
+    check(legacy.rc == 0 && legacy.cnt_ok == M, msg);
+    if (k2::opus_k2_parse_bool_str(std::getenv("NEFON_TEST_QFOLD_EXPECT_LEGACY_BUG"), false)) {
+        std::snprintf(msg, sizeof(msg), "W44-5 (opt-in NEFON_TEST_QFOLD_EXPECT_LEGACY_BUG=1) legacy Stage-2 must mismatch on disjoint per-row candidate lists: rows_exact=%d/16",
+                      legacy.rows_exact);
+        check(legacy.rows_exact < M, msg);
+    }
+    restore_env();
+    (void)cudaFree(d_iq);
+    (void)cudaFree(d_iw);
+    (void)cudaFree(d_k);
+    (void)cudaFree(d_scratch);
+    (void)cudaFree(d_topk_idx);
+    (void)cudaFree(d_topk_counts);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -15923,6 +16211,7 @@ int main(int argc, char** argv) {
     run_if("test_gdp_wy_wmma_c16_multichunk_parity", test_gdp_wy_wmma_c16_multichunk_parity);
     run_if("test_wave6_dynamic_pos_topk_gpu_parity", test_wave6_dynamic_pos_topk_gpu_parity);
     run_if("test_wave7_eden_kv_gpu_parity", test_wave7_eden_kv_gpu_parity);
+    run_if("test_w44_qfold_stage2_disjoint_candidate_parity", test_w44_qfold_stage2_disjoint_candidate_parity);
 
     if (!filter.empty() && matched == 0) {
         std::fprintf(stderr, "[WARN] No tests matched --filter '%s'\n", filter.c_str());

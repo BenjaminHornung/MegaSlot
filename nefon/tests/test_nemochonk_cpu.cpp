@@ -6460,6 +6460,36 @@ void test_w8_11_openai_logprobs_cpu() {
               c0["top_logprobs"][0]["bytes"].is_array() &&
               c0["top_logprobs"][1]["token"] == "!",
               "W8-11 OpenAI JSON content[0] matches {token, logprob, bytes, top_logprobs}");
+
+        // W44-5: "token_id" (OpenAI-compatible extension) must be present as an exact integer id in
+        // BOTH logprobs.content[] and every top_logprobs[] entry (hosts decode ids without a tokenizer).
+        check(c0.contains("token_id") && c0["token_id"].is_number_integer() &&
+              c0["token_id"].get<int64_t>() == 0 && e0.token_id == 0,
+              "W44-5 OpenAI JSON content[0].token_id present, integer, == sampled id 0");
+        check(c0["top_logprobs"][0].contains("token_id") && c0["top_logprobs"][0]["token_id"].is_number_integer() &&
+              c0["top_logprobs"][1].contains("token_id") && c0["top_logprobs"][1]["token_id"].is_number_integer() &&
+              c0["top_logprobs"][0]["token_id"].get<int64_t>() == 0 && c0["top_logprobs"][1]["token_id"].get<int64_t>() == 1 &&
+              e0.top_logprobs.size() == 2 && e0.top_logprobs[0].token_id == 0 && e0.top_logprobs[1].token_id == 1,
+              "W44-5 OpenAI JSON top_logprobs[].token_id present, integer, == candidate ids {0, 1}");
+        const nlohmann::json j_item = token_logprob_entry_to_json(e0);
+        check(j_item.contains("token_id") && j_item["token_id"].is_number_integer() && j_item["token_id"].get<int64_t>() == 0 &&
+              j_item["top_logprobs"][0].contains("token_id") && j_item["top_logprobs"][1].contains("token_id") &&
+              j_item["top_logprobs"][0]["token_id"].get<int64_t>() == 0 && j_item["top_logprobs"][1]["token_id"].get<int64_t>() == 1,
+              "W44-5 token_logprob_entry_to_json emits token_id for the content item and every top_logprobs item");
+        // GPU-row producer (NEFON_GPU_TOPK_LOGPROBS=1 live path): sampled id 1, top-2 ids {1, 0}
+        TopKLogprobRowOut row{};
+        row.target_id = 1;     row.target_logprob = -0.5f;
+        row.top_ids[0] = 1;    row.top_logprobs[0] = -0.5f;
+        row.top_ids[1] = 0;    row.top_logprobs[1] = -1.5f;
+        const auto e_row = topk_logprob_row_to_entry(row, 2, 1, 2, dec);
+        const nlohmann::json j_row = build_openai_logprobs_json(true, {e_row});
+        const auto& r0 = j_row["content"][0];
+        check(e_row.token_id == 1 && e_row.top_logprobs.size() == 2 &&
+              e_row.top_logprobs[0].token_id == 1 && e_row.top_logprobs[1].token_id == 0 &&
+              r0.contains("token_id") && r0["token_id"].get<int64_t>() == 1 &&
+              r0["top_logprobs"][0].contains("token_id") && r0["top_logprobs"][0]["token_id"].get<int64_t>() == 1 &&
+              r0["top_logprobs"][1].contains("token_id") && r0["top_logprobs"][1]["token_id"].get<int64_t>() == 0,
+              "W44-5 GPU-row producer topk_logprob_row_to_entry carries token_id {1} + top_logprobs {1, 0} into the JSON");
     }
 }
 

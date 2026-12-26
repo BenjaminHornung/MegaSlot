@@ -527,7 +527,7 @@ inline const std::vector<Spec>& registry() {
         detail::mk_bool("NEFON_EXL3_MOE_W2_RED_10W", "0",
                         "Enable 10-warp balanced EXL3 MoE W2 reduction kernel (opt-in)"),
         detail::mk_bool("NEFON_EXL3_MOE_2B_VARA", "0",
-                        "Enable zero-shuffle VarA 2-bit decode in EXL3 MoE kernels (opt-in)"),
+                        "Enable zero-shuffle VarA 2-bit decode in EXL3 MoE kernels (registry default 0; gfx1100 HIP builds default ON at runtime when unset - set 0 to opt out)"),
         detail::mk_bool("NEFON_EXL3_MOE_PF_NT", "0",
                         "Enable non-temporal streaming weight loads in EXL3 MoE prefill (opt-in)"),
         detail::mk_bool("NEFON_EXL3_MOE_FUSED_W1W2", "0",
@@ -1084,6 +1084,17 @@ inline const std::vector<Spec>& registry() {
                         "W43-3: opt-in full 1x8192 shexp scratch-reuse layout (default 0 = balanced 2x4096)"),
         detail::mk_bool("NEFON_FP24_DUAL_READ_ONCE", "1",
                         "W43-3: single-pass FP24 split-plane dual read in wr_dual_read when NEFON_WIDE_RES_FP24=1 and M>=64 (default 1)"),
+        // ---- Wave-44: MoE top-K renorm mode, Windowed-MTP tokens, DSA index-cache mask, QFOLD stage-2 exact row ----
+        detail::mk_int("NEFON_MOE_TOPK_RENORM_MODE", "0", 0, 1,
+                       "W44-3: MoE K-Down renorm divisor when topk_tau < 1 (0=kept_sum legacy, 1=full top-K sum_w per arXiv:2609.04575)"),
+        detail::mk_int("NEFON_MTP_WINDOW_TOKENS", "0", 0, 1048576,
+                       "W44-2: opt-in Windowed-MTP sliding KV window tokens for prefill/draft (0=disabled, e.g. 4096/8192 per arXiv:2607.21535)"),
+        detail::mk_int("NEFON_DSA_INDEX_CACHE_MASK", "0", 0, 255,
+                       "W44-2: opt-in 8-bit DSA layer fresh-indexer bitmask (0/255=disabled; bit0 must be 1, e.g. 219=0xDB per arXiv:2603.12201)"),
+        detail::mk_bool("NEFON_DSA_QFOLD_STAGE2_EXACT_ROW", "1",
+                        "W44-1: exact per-row candidate rescore in QFOLD Stage-2 (default 1 fixes cross-row WMMA mismatch; 0=legacy)"),
+        detail::mk_bool("NEFON_DSA_MQA_WMMA_FAST_K4", "0",
+                        "W44-4: opt-in zero-LDS v_perm_b32 K4 EDEN decode + hi0/hi1 half-split + 4-bank #3582-free WMMA FA2 prefill kernel (default 0 = legacy)"),
     };
     return reg;
 }

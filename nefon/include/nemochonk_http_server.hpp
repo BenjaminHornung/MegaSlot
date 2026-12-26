@@ -5574,6 +5574,7 @@ inline bool validate_openai_n_param(const nlohmann::json& body, std::string& out
 
 struct TopLogprobItem {
     std::string token;
+    int64_t token_id = -1;
     double logprob = 0.0;
     std::vector<uint8_t> bytes;
 };
@@ -5680,6 +5681,7 @@ inline TokenLogprobEntry compute_token_logprob_host(
             double lp = static_cast<double>(best[static_cast<size_t>(j)].first) - lse;
             if (std::isfinite(lp) && lp > 0.0) lp = 0.0;
             item.logprob = lp;
+            item.token_id = tid;
             item.token = decode_token(static_cast<int64_t>(tid));
             item.bytes = token_utf8_bytes(item.token);
             entry.top_logprobs.push_back(std::move(item));
@@ -5730,6 +5732,7 @@ inline TokenLogprobEntry topk_logprob_row_to_entry(
             double lp = static_cast<double>(row.top_logprobs[j]);
             if (std::isfinite(lp) && lp > 0.0) lp = 0.0;
             item.logprob = lp;
+            item.token_id = tid;
             item.token = decode_token(static_cast<int64_t>(tid));
             item.bytes = token_utf8_bytes(item.token);
             entry.top_logprobs.push_back(std::move(item));
@@ -5748,12 +5751,14 @@ inline nlohmann::json token_logprob_entry_to_json(const TokenLogprobEntry& e) {
         for (uint8_t b : t.bytes) tb.push_back(static_cast<int>(b));
         top_arr.push_back({
             {"token", t.token},
+            {"token_id", t.token_id},
             {"logprob", t.logprob},
             {"bytes", std::move(tb)}
         });
     }
     return {
         {"token", e.token},
+        {"token_id", e.token_id},
         {"logprob", e.logprob},
         {"bytes", std::move(bytes_arr)},
         {"top_logprobs", std::move(top_arr)}

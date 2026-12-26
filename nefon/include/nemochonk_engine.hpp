@@ -228,6 +228,9 @@ public:
     int mtp_dig_window() const noexcept { return mtp_dig_window_; }
     int mtp_idx_cap() const noexcept { return mtp_idx_cap_; }
     int mtp_kv_cap() const noexcept { return mtp_kv_cap_; }
+    int mtp_window_tokens() const noexcept { return mtp_window_tokens_; }
+    int mtp_kv_logical_pos() const noexcept { return mtp_kv_logical_pos_; }
+    int mtp_kv_valid_begin() const noexcept { return mtp_kv_valid_begin_; }
     bool dig_mtp_active() const noexcept { return mtp_idx_cap_ > 0 && mtp_idx_cap_ < max_seq_len_; }
     bool mtp_kv_is_ring() const noexcept { return mtp_kv_cap_ > 0 && mtp_kv_cap_ < max_seq_len_; }
     bool dsa_idx_is_host() const noexcept { return dsa_idx_is_host_; }
@@ -959,6 +962,9 @@ private:
         const float* x, float* inter, float* y, int M, int in_dim, int ff_dim,
         size_t scratch_avail_bytes, bool lora_tmp_in_scratch) const;
     void populate_mtp_kv_batch(const int64_t* tokens, const float* d_h_prev, int count, int start_kv_pos);
+    void mtp_advance_cursor(int delta) noexcept;
+    void mtp_populate_prefill_slice(
+        const int64_t* tokens, const float* d_h_prev, int count, int window_start, bool apply_window);
     void refresh_draft_shortlist();
     void sync_decensor_think_mode_from_history();
     void restore_committed_verify_phase(int n_acc, const int64_t* toks);
@@ -1389,7 +1395,8 @@ private:
         bool return_logits,
         const std::function<bool()>& cancel_check,
         bool skip_host_sync_if_no_copy,
-        int64_t peek_next_tok = -1);
+        int64_t peek_next_tok = -1,
+        int prefill_abs_end = -1);
     void forward_chunk(
         const int64_t* tokens,
         int M,
@@ -1402,7 +1409,8 @@ private:
         bool skip_host_sync_if_no_copy = false,
         int64_t peek_next_tok = -1,
         const NemoChonkSampleParams* in_graph_sp = nullptr,
-        bool caller_needs_logits = true);
+        bool caller_needs_logits = true,
+        int prefill_abs_end = -1);
 
     void save_prefix_boundaries(
         int old_pos, int new_pos, int ring_base_slot = -1, CkptKind kind = CkptKind::Prompt);
@@ -1614,6 +1622,10 @@ private:
     int mtp_dig_window_ = 0;
     int mtp_idx_cap_ = 0;
     int mtp_kv_cap_ = 0;
+    int mtp_window_tokens_ = 0;
+    int mtp_kv_logical_pos_ = 0;
+    int mtp_kv_valid_begin_ = 0;
+    bool mtp_window_draft_blocked_ = false;
     int32_t* d_mtp_idx_pos_ = nullptr; // [MAX_SPEC_K + 2] ring write + clamped score pos (only when dig_mtp_active())
     int mtp_draft_k_ = 3;
     int verify_k_max_ = 3;
@@ -1866,6 +1878,18 @@ private:
     int idx_score_rows_ = 0;
     int32_t* d_idx_topk_ = nullptr;        // [max_chunk_, dsa_topk]
     int32_t* d_idx_counts_ = nullptr;      // [max_chunk_]
+    // W44-2 NEFON_DSA_INDEX_CACHE_MASK (default 0 = disabled; 0 B when off)
+    int dsa_index_cache_mask_ = 0;
+    int idx_cache_cap_rows_ = 0;
+    int32_t* d_idx_topk_cache_ = nullptr;
+    int32_t* d_idx_counts_cache_ = nullptr;
+    uint64_t dsa_index_cache_pass_id_ = 0;
+    bool dsa_index_cache_valid_ = false;
+    uint64_t dsa_index_cache_tag_pass_ = 0;
+    int dsa_index_cache_tag_past_ = 0;
+    int dsa_index_cache_tag_m_ = 0;
+    int dsa_index_cache_tag_topk_ = 0;
+    int dsa_index_cache_tag_src_qo_ = -1;
 
     float* d_logits_ = nullptr;            // [MAX_SPEC_K + 1, vocab_size]
     float* d_argmax_scratch_ = nullptr;    // max(standard argmax+prob, lm_screen, nanospec)
@@ -2011,6 +2035,7 @@ private:
     int last_verify_base_pos_ = 0;
     int last_verify_old_ring_slot_ = 0;
     int last_verify_old_mtp_kv_pos_ = 0;
+    int last_verify_old_mtp_logical_pos_ = 0;
     int last_verify_old_hashed_blocks_ = 0;
     Hash128 last_verify_old_rolling_hash_{};
     int last_verify_n_acc_ = 0;

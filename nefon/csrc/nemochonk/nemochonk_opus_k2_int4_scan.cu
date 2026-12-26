@@ -2148,6 +2148,261 @@ void opus_k2_qfold_alignment_gate_kernel(
     }
 }
 
+// W44-1: Default ON (1). Opt-out via NEFON_DSA_QFOLD_STAGE2_EXACT_ROW=0
+// (retains legacy diagonal-gather kernel strictly for A/B debugging).
+inline bool opus_k2_qfold_stage2_exact_row_env_enabled() noexcept {
+    return opus_k2_parse_bool_str(std::getenv("NEFON_DSA_QFOLD_STAGE2_EXACT_ROW"), true);
+}
+
+__device__ __forceinline__ void k2_wave_lds_barrier() noexcept {
+#if defined(__HIP_PLATFORM_AMD__)
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    __builtin_amdgcn_wave_barrier();
+#else
+    __syncwarp();
+#endif
+}
+
+template <bool Q_SIGNED>
+__device__ __forceinline__ int32_t k2_iu4_dot16_acc(
+    uint32_t k0, uint32_t k1,
+    uint32_t q0, uint32_t q1,
+    int32_t  acc)
+{
+#if NEFON_OPUS_K2_RDNA3_WMMA && __has_builtin(__builtin_amdgcn_sudot8)
+    const int32_t c0 = __builtin_amdgcn_sudot8(
+        false, static_cast<int32_t>(k0), Q_SIGNED, static_cast<int32_t>(q0), acc, false);
+    return __builtin_amdgcn_sudot8(
+        false, static_cast<int32_t>(k1), Q_SIGNED, static_cast<int32_t>(q1), c0, false);
+#else
+    return acc + k2_iu4_dot16_scalar(k0, k1, q0, q1, Q_SIGNED);
+#endif
+}
+
+// Per-wave LDS staging for 1 single query (4 heads x 128 dims + meta + w).
+// Every lane reads identical addresses during scoring => 0-way broadcast LDS.
+template <int Q_BITS>
+struct alignas(16) K2ExactRowWaveQ;
+
+template <>
+struct alignas(16) K2ExactRowWaveQ<8> {
+    uint4   p0[kIdxHeads][kIdxKTiles];           // 512 B (hi+lo)
+    float   half_sc[kIdxHeads * kIdxNumGroups];  //  64 B
+    int32_t bias[kIdxHeads * kIdxNumGroups];     //  64 B
+    float   w[kIdxHeads];                        //  16 B (total 656 B, 16 B aligned)
+};
+
+template <>
+struct alignas(16) K2ExactRowWaveQ<12> {
+    uint4   p0[kIdxHeads][kIdxKTiles];           // 512 B (hi+mid)
+    uint2   p1[kIdxHeads][kIdxKTiles];           // 256 B (lo)
+    float   half_sc[kIdxHeads * kIdxNumGroups];  //  64 B
+    int32_t bias[kIdxHeads * kIdxNumGroups];     //  64 B
+    float   w[kIdxHeads];                        //  16 B (total 912 B, 16 B aligned)
+};
+
+struct K2ExactKey72 {
+    uint4 a0, a1, a2, a3;  // 64 B: 128 nibbles = 8 x uint2
+    uint2 sc;              //  8 B: 4 x FP16 group scales
+};
+
+__device__ __forceinline__ void k2_load_key72_valid(
+    K2ExactKey72& kt, K2BufRsrc k_rsrc, uint32_t k_abs)
+{
+    const uint32_t off = k_abs * static_cast<uint32_t>(kIdxKRowBytesI4);
+    kt.sc = k2_buf_ld_b64(k_rsrc, off + static_cast<uint32_t>(kIdxKNibbleBytes));
+    kt.a0 = k2_buf_ld_b128(k_rsrc, off +  0u);
+    kt.a1 = k2_buf_ld_b128(k_rsrc, off + 16u);
+    kt.a2 = k2_buf_ld_b128(k_rsrc, off + 32u);
+    kt.a3 = k2_buf_ld_b128(k_rsrc, off + 48u);
+}
+
+__device__ __forceinline__ void k2_load_key72(
+    K2ExactKey72& kt, K2BufRsrc k_rsrc, uint32_t k_abs, bool valid)
+{
+    if (valid) {
+        k2_load_key72_valid(kt, k_rsrc, k_abs);
+    } else {
+        kt.sc = make_uint2(0u, 0u);
+        kt.a0 = make_uint4(0u, 0u, 0u, 0u);
+        kt.a1 = make_uint4(0u, 0u, 0u, 0u);
+        kt.a2 = make_uint4(0u, 0u, 0u, 0u);
+        kt.a3 = make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
+template <int Q_BITS>
+__device__ __forceinline__ float k2_exact_row_score_key(
+    const K2ExactRowWaveQ<Q_BITS>& s_qw,
+    const K2ExactKey72&            kt)
+{
+    const float g_sc[kIdxNumGroups] = {
+        k2_f16_bits_to_f32(static_cast<uint16_t>(kt.sc.x & 0xFFFFu)),
+        k2_f16_bits_to_f32(static_cast<uint16_t>(kt.sc.x >> 16)),
+        k2_f16_bits_to_f32(static_cast<uint16_t>(kt.sc.y & 0xFFFFu)),
+        k2_f16_bits_to_f32(static_cast<uint16_t>(kt.sc.y >> 16)),
+    };
+    const uint4 ka[kIdxNumGroups] = {kt.a0, kt.a1, kt.a2, kt.a3};
+
+    float sum = 0.0f;
+    #pragma clang loop unroll(disable)
+    for (int h = 0; h < kIdxHeads; ++h) {
+        float acc_h = 0.0f;
+        #pragma unroll
+        for (int g = 0; g < kIdxNumGroups; ++g) {
+            const uint4 kv  = ka[g];
+            const int   k0  = g * 2;
+            const int   k1  = k0 + 1;
+            const uint4 q0a = s_qw.p0[h][k0];
+            const uint4 q0b = s_qw.p0[h][k1];
+            int32_t c = k2_iu4_dot16_acc<true>(kv.x, kv.y, q0a.x, q0a.y, 0);
+            c         = k2_iu4_dot16_acc<true>(kv.z, kv.w, q0b.x, q0b.y, c);
+            c         = static_cast<int32_t>(static_cast<uint32_t>(c) << 4);
+            c         = k2_iu4_dot16_acc<false>(kv.x, kv.y, q0a.z, q0a.w, c);
+            c         = k2_iu4_dot16_acc<false>(kv.z, kv.w, q0b.z, q0b.w, c);
+            if constexpr (Q_BITS == 12) {
+                const uint2 q1a = s_qw.p1[h][k0];
+                const uint2 q1b = s_qw.p1[h][k1];
+                c = static_cast<int32_t>(static_cast<uint32_t>(c) << 4);
+                c = k2_iu4_dot16_acc<false>(kv.x, kv.y, q1a.x, q1a.y, c);
+                c = k2_iu4_dot16_acc<false>(kv.z, kv.w, q1b.x, q1b.y, c);
+            }
+            const int     hg       = h * kIdxNumGroups + g;
+            const int32_t cv       = static_cast<int32_t>(static_cast<uint32_t>(c) << 1) + s_qw.bias[hg];
+            const float   c_scaled = static_cast<float>(cv) * s_qw.half_sc[hg];
+            acc_h = fmaf(c_scaled, g_sc[g], acc_h);
+        }
+        sum = fmaf(s_qw.w[h], fmaxf(0.0f, acc_h), sum);
+    }
+    return sum;
+}
+
+// Kernel Q3-Exact (W44-1): Per-row Stage-2 exact 4-head ReLU Q_BITS gather-rescore.
+//   Fixes the P0 candidate-identity bug in opus_k2_qfold_stage2_gather_rescore_kernel:
+//   each Wave32 owns EXACTLY ONE query q_i and scores 32 of q_i's OWN private
+//   candidate keys C[q_i, tile*32 + lane].key against all 4 heads of q_i using
+//   v_dot8_i32_iu4 (sudot8) with uniform broadcast LDS (912 B/wave -> 3,648 B/CTA,
+//   0 bank conflicts, 0 __syncthreads(), 0 cross-head shuffles, 0 buffer_gl0_inv),
+//   1-tile double-buffered raw_buffer_load_b128/b64 key prefetch, and coherent
+//   32-lane global_store_b32 writes. Bit-identical to ref_score_quant_q_iu4_72b_cpu.
+template <int Q_BITS>
+__global__ __launch_bounds__(128, 8)
+void opus_k2_qfold_stage2_gather_rescore_exact_row_kernel(
+    const uint8_t*  __restrict__ qn4,
+    const float*    __restrict__ q_half_sc4,
+    const int32_t*  __restrict__ q_bias4,
+    const float*    __restrict__ w_scaled,
+    const uint8_t*  __restrict__ idx_k_i4,
+    const uint32_t* __restrict__ cand_cnt,
+    int             M,
+    uint32_t        cand_stride,
+    uint32_t        cand_budget,
+    uint32_t        tiles_per_q,
+    uint32_t        wgs_per_q4,
+    OpusK2Cand*     __restrict__ cands)
+{
+    static_assert(Q_BITS == 8 || Q_BITS == 12, "Unsupported Q_BITS");
+    static_assert(kIdxHeads * kIdxKTiles == 32, "1 lane per (h, k) load");
+    __shared__ __align__(16) K2ExactRowWaveQ<Q_BITS> s_q_all[kWavesPerWg];
+
+    const uint32_t gid   = static_cast<uint32_t>(blockIdx.x);
+    const int      tid   = static_cast<int>(threadIdx.x);
+    const int      lane  = tid & 31;
+    const int      wave  = tid >> 5;
+    const uint32_t q4    = gid / wgs_per_q4;
+    const uint32_t tile0 = gid % wgs_per_q4;
+
+    const int q_i = static_cast<int>(q4 * static_cast<uint32_t>(kWavesPerWg) +
+                                     static_cast<uint32_t>(wave));
+    if (q_i >= M) return;
+
+    const uint32_t q_u = static_cast<uint32_t>(q_i);
+    const uint32_t cnt = cand_cnt[q_u];
+    if (cnt == 0u || cnt > cand_budget || cnt > cand_stride) return;
+
+    const uint32_t my_tile_end = min(tiles_per_q, (cnt + 31u) >> 5);
+    if (tile0 >= my_tile_end) return;
+
+    // Stage this wave's single query (4 heads x 128 dims + meta + w) once into LDS.
+    K2ExactRowWaveQ<Q_BITS>& s_qw = s_q_all[wave];
+    {
+        const size_t qb = static_cast<size_t>(q_u >> 4);
+        const int    r  = static_cast<int>(q_u & 15u);
+        const int    h  = lane >> 3;
+        const int    k  = lane & 7;
+        const uint8_t* qb_ptr = qn4 + qb * static_cast<size_t>(kQNibbleLds<Q_BITS>);
+        if constexpr (Q_BITS == 8) {
+            s_qw.p0[h][k] = k2_ld_u4(qb_ptr + qn_q8_offset(0, h, k, r));
+        } else {
+            s_qw.p0[h][k] = k2_ld_u4(qb_ptr + qn_q12_p0_offset(0, h, k, r));
+            s_qw.p1[h][k] = k2_ld_u2(qb_ptr + qn_q12_p1_offset(0, h, k, r));
+        }
+        if (lane < kIdxHeads * kIdxNumGroups) {
+            const size_t m_idx = static_cast<size_t>(q_u) * (kIdxHeads * kIdxNumGroups) +
+                                 static_cast<size_t>(lane);
+            s_qw.half_sc[lane] = q_half_sc4[m_idx];
+            s_qw.bias[lane]    = q_bias4[m_idx];
+        }
+        if (lane < kIdxHeads) {
+            s_qw.w[lane] = w_scaled[static_cast<size_t>(q_u) * kIdxHeads +
+                                    static_cast<size_t>(lane)];
+        }
+        k2_wave_lds_barrier();
+    }
+
+    OpusK2Cand* const cand_row = cands + static_cast<size_t>(q_u) * cand_stride;
+    const K2BufRsrc   k_rsrc   = k2_make_buf_rsrc(idx_k_i4);
+
+    const uint32_t full_tiles = cnt >> 5;
+    uint32_t tile  = tile0;
+    uint32_t ci    = tile * 32u + static_cast<uint32_t>(lane);
+    bool     ci_ok = (ci < cnt);
+    uint32_t k_abs = ci_ok ? cand_row[ci].key : 0u;
+    K2ExactKey72 kt_cur;
+    k2_load_key72(kt_cur, k_rsrc, k_abs, ci_ok);
+
+    // Steady-state unbranched full-tile loop: every lane is strictly < cnt, so
+    // prefetching kt_next (5 unconditional buffer_loads) overlaps with the
+    // 192 sudot8 instructions of kt_cur (LLVM emits s_waitcnt vmcnt(5) instead
+    // of draining to vmcnt(0)!). Also prefetch cand_row[tile+2].key 1 step ahead.
+    if (tile + wgs_per_q4 < full_tiles) {
+        uint32_t n_tile  = tile + wgs_per_q4;
+        uint32_t n_ci    = n_tile * 32u + static_cast<uint32_t>(lane);
+        uint32_t n_k_abs = cand_row[n_ci].key;
+        for (;;) {
+            K2ExactKey72 kt_next;
+            k2_load_key72_valid(kt_next, k_rsrc, n_k_abs);
+            const float score = k2_exact_row_score_key<Q_BITS>(s_qw, kt_cur);
+            cand_row[ci].score = score;
+            kt_cur  = kt_next;
+            tile    = n_tile;
+            ci      = n_ci;
+            ci_ok   = true;
+            const uint32_t nn_tile = n_tile + wgs_per_q4;
+            if (nn_tile >= full_tiles) break;
+            n_tile  = nn_tile;
+            n_ci    = nn_tile * 32u + static_cast<uint32_t>(lane);
+            n_k_abs = cand_row[n_ci].key;
+        }
+    }
+
+    // Epilogue: score final kt_cur, plus at most one partial tail tile (cnt % 32 != 0).
+    {
+        const float score = k2_exact_row_score_key<Q_BITS>(s_qw, kt_cur);
+        if (ci_ok) cand_row[ci].score = score;
+        const uint32_t tail_tile = tile + wgs_per_q4;
+        if (tail_tile < my_tile_end) {
+            const uint32_t t_ci    = tail_tile * 32u + static_cast<uint32_t>(lane);
+            const bool     t_ok    = (t_ci < cnt);
+            const uint32_t t_k_abs = t_ok ? cand_row[t_ci].key : 0u;
+            K2ExactKey72 kt_tail;
+            k2_load_key72(kt_tail, k_rsrc, t_k_abs, t_ok);
+            const float t_score = k2_exact_row_score_key<Q_BITS>(s_qw, kt_tail);
+            if (t_ok) cand_row[t_ci].score = t_score;
+        }
+    }
+}
+
 // Kernel Q3: Stage-2 exact 4-head ReLU Q12 gather-rescore of the Stage-1
 //   shortlist (bit-identical to opus_k2_int4_wmma_scan_kernel scores). Mirrors
 //   qfold::kernels::qfold_stage2_gather_rescore_kernel but takes a separate
@@ -4328,17 +4583,30 @@ int launch_qfold_candidate_path(
 
     // ---- 5. Stage-2 exact 4-head ReLU Q12 rescore of the shortlist ---------
     {
-        const uint32_t tiles_per_q =
-            (budget + 16u * static_cast<uint32_t>(kWavesPerWg) - 1u) /
-            (16u * static_cast<uint32_t>(kWavesPerWg));
-        constexpr uint32_t kTargetStage2Wgs = 384u; // 8 CTAs/WGP * 48 WGPs -> amortizes 14.25 KiB s_q4 load
-        uint32_t wgs_per_qb = (kTargetStage2Wgs + n_qblocks - 1u) / n_qblocks;
-        if (wgs_per_qb > tiles_per_q) wgs_per_qb = tiles_per_q;
-        if (wgs_per_qb == 0u) wgs_per_qb = 1u;
-        opus_k2_qfold_stage2_gather_rescore_kernel<12>
-            <<<dim3(n_qblocks * wgs_per_qb), dim3(128u), 0, stream>>>(
-                d_qn, d_q_half_sc, d_q_bias, d_w_copy, params.d_idx_k_i4,
-                d_cand_cnt, M, params.cand_cap, budget, tiles_per_q, wgs_per_qb, d_cands);
+        constexpr uint32_t kTargetStage2Wgs = 384u; // 8 CTAs/WGP * 48 WGPs
+        if (opus_k2_qfold_stage2_exact_row_env_enabled()) {
+            const uint32_t n_q4 = (static_cast<uint32_t>(M) + static_cast<uint32_t>(kWavesPerWg) - 1u) /
+                                  static_cast<uint32_t>(kWavesPerWg);
+            const uint32_t tiles_per_q = (budget + 31u) >> 5;
+            uint32_t wgs_per_q4 = (kTargetStage2Wgs + n_q4 - 1u) / n_q4;
+            if (wgs_per_q4 > tiles_per_q) wgs_per_q4 = tiles_per_q;
+            if (wgs_per_q4 == 0u) wgs_per_q4 = 1u;
+            opus_k2_qfold_stage2_gather_rescore_exact_row_kernel<12>
+                <<<dim3(n_q4 * wgs_per_q4), dim3(128u), 0, stream>>>(
+                    d_qn, d_q_half_sc, d_q_bias, d_w_copy, params.d_idx_k_i4,
+                    d_cand_cnt, M, params.cand_cap, budget, tiles_per_q, wgs_per_q4, d_cands);
+        } else {
+            const uint32_t tiles_per_q =
+                (budget + 16u * static_cast<uint32_t>(kWavesPerWg) - 1u) /
+                (16u * static_cast<uint32_t>(kWavesPerWg));
+            uint32_t wgs_per_qb = (kTargetStage2Wgs + n_qblocks - 1u) / n_qblocks;
+            if (wgs_per_qb > tiles_per_q) wgs_per_qb = tiles_per_q;
+            if (wgs_per_qb == 0u) wgs_per_qb = 1u;
+            opus_k2_qfold_stage2_gather_rescore_kernel<12>
+                <<<dim3(n_qblocks * wgs_per_qb), dim3(128u), 0, stream>>>(
+                    d_qn, d_q_half_sc, d_q_bias, d_w_copy, params.d_idx_k_i4,
+                    d_cand_cnt, M, params.cand_cap, budget, tiles_per_q, wgs_per_qb, d_cands);
+        }
         e = hipGetLastError();
         if (e != hipSuccess) return static_cast<int>(e);
     }
