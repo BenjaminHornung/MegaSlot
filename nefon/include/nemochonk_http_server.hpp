@@ -7390,6 +7390,472 @@ inline bool batch_coalesce_request_eligible(const NemoChonkGenParams& params,
     return true;
 }
 
+// ============================================================================
+// Wave-48B: True Heterogeneous Continuous Batching (opt-in, default 0)
+//   - SlotMailbox: per-slot bounded SPSC-ish token/logprob mailbox. Producer
+//     (BatchRunner) never blocks on a slow SSE client; a full mailbox pauses
+//     only that slot via backpressure until the consumer drains below its
+//     resume watermark. Client abort/disconnect wakes the consumer and asks
+//     the runner to free just that slot.
+//   - HeteroBatchScheduler: pure CPU SRPT chunk + slot lifecycle policy. It is
+//     independently unit-testable and drives the runner's admission order.
+// ============================================================================
+inline bool parse_hetero_batch_runner_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_HETERO_BATCH_RUNNER");
+    if (!v || !v[0]) return false;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        while (*a && *b) {
+            if (std::tolower(static_cast<unsigned char>(*a)) !=
+                std::tolower(static_cast<unsigned char>(*b))) {
+                return false;
+            }
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes");
+}
+
+struct HeteroTokenEvent {
+    int64_t token_id = -1;
+    uint64_t seq = 0;
+    // Compact log-prob data built without tokenizer detokenization strings; the
+    // request thread localizes token text/bytes before exposing it to callers.
+    std::shared_ptr<const TokenLogprobEntry> logprob;
+};
+
+struct HeteroFinishInfo {
+    std::string finish_reason = "stop";
+    std::string matched_stop_sequence;
+    std::string error;
+    bool aborted = false;
+    bool preempted = false;
+    bool console_aborted = false;
+    double queue_ms = 0.0;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    int batch_size = 1;
+    uint64_t batch_steps = 0;
+    size_t batch_shared_prefix_len = 0;
+    size_t prefix_hit = 0;
+    uint64_t final_rng = 0;
+    bool has_final_rng = false;
+};
+
+class SlotMailbox {
+public:
+    enum class WaitStatus : uint8_t {
+        Event = 0,
+        Finished = 1,
+        Aborted = 2,
+        Timeout = 3,
+    };
+
+    explicit SlotMailbox(size_t capacity = 64, size_t resume_watermark = 16)
+        : capacity_(std::max<size_t>(1, capacity)),
+          resume_watermark_(std::min(resume_watermark, std::max<size_t>(1, capacity) - 1)) {}
+
+    SlotMailbox(const SlotMailbox&) = delete;
+    SlotMailbox& operator=(const SlotMailbox&) = delete;
+
+    // Non-blocking producer push. Returns false when the queue is full (caller
+    // must defer the token and pause the slot), or when the mailbox is closed,
+    // aborted, or a consumer-requested stop is pending.
+    bool try_push(int64_t token_id, std::shared_ptr<const TokenLogprobEntry> logprob = {}) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (q_.size() >= capacity_ || closed_.load(std::memory_order_acquire) ||
+            abort_.load(std::memory_order_acquire) || stop_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        HeteroTokenEvent ev;
+        ev.token_id = token_id;
+        ev.seq = next_seq_++;
+        ev.logprob = std::move(logprob);
+        q_.push_back(std::move(ev));
+        ++pushed_;
+        cv_.notify_all();
+        return true;
+    }
+
+    bool try_pop(HeteroTokenEvent& out) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (q_.empty()) return false;
+        out = std::move(q_.front());
+        q_.pop_front();
+        return true;
+    }
+
+    WaitStatus wait_pop_for(HeteroTokenEvent& out, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lk(mtx_);
+        auto take_front = [&]() {
+            out = std::move(q_.front());
+            q_.pop_front();
+        };
+        if (abort_.load(std::memory_order_acquire)) return WaitStatus::Aborted;
+        if (!q_.empty()) {
+            take_front();
+            return WaitStatus::Event;
+        }
+        if (closed_.load(std::memory_order_acquire)) return WaitStatus::Finished;
+        cv_.wait_for(lk, timeout, [&]() {
+            return !q_.empty() || abort_.load(std::memory_order_acquire) ||
+                   closed_.load(std::memory_order_acquire);
+        });
+        if (abort_.load(std::memory_order_acquire)) return WaitStatus::Aborted;
+        if (!q_.empty()) {
+            take_front();
+            return WaitStatus::Event;
+        }
+        if (closed_.load(std::memory_order_acquire)) return WaitStatus::Finished;
+        return WaitStatus::Timeout;
+    }
+
+    // Consumer-side client disconnect / callback failure: drop this slot only.
+    // The flag is stored while holding mtx_ so a consumer that has already
+    // evaluated the wait predicate cannot miss the wake-up.
+    void request_abort() {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            abort_.store(true, std::memory_order_release);
+        }
+        cv_.notify_all();
+    }
+
+    // Consumer-side early stop (stop sequence / loop guard / tool flood): ask
+    // the runner to finalize this slot without marking it as a client abort.
+    void request_stop() {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stop_.store(true, std::memory_order_release);
+        }
+        cv_.notify_all();
+    }
+
+    bool abort_requested() const noexcept { return abort_.load(std::memory_order_acquire); }
+    bool stop_requested() const noexcept { return stop_.load(std::memory_order_acquire); }
+    bool finished() const noexcept { return closed_.load(std::memory_order_acquire); }
+
+    // Producer terminal transition: queued token events remain drainable in
+    // FIFO order before WaitStatus::Finished is reported.
+    void set_finished(HeteroFinishInfo info) {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (closed_.load(std::memory_order_acquire)) return;
+            finish_ = std::move(info);
+            closed_.store(true, std::memory_order_release);
+        }
+        cv_.notify_all();
+    }
+
+    HeteroFinishInfo finish_info() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return finish_;
+    }
+
+    size_t size() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return q_.size();
+    }
+    size_t capacity() const noexcept { return capacity_; }
+    size_t resume_watermark() const noexcept { return resume_watermark_; }
+    bool full() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return q_.size() >= capacity_;
+    }
+    bool can_resume() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return q_.size() <= resume_watermark_;
+    }
+    uint64_t pushed() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return pushed_;
+    }
+
+private:
+    mutable std::mutex mtx_;
+    std::condition_variable cv_;
+    std::deque<HeteroTokenEvent> q_;
+    size_t capacity_ = 64;
+    size_t resume_watermark_ = 16;
+    uint64_t next_seq_ = 1;
+    uint64_t pushed_ = 0;
+    std::atomic<bool> closed_{false};
+    std::atomic<bool> abort_{false};
+    std::atomic<bool> stop_{false};
+    HeteroFinishInfo finish_{};
+};
+
+class HeteroBatchScheduler {
+public:
+    static constexpr int kMaxSlots = 8;
+
+    enum class Phase : uint8_t {
+        Free = 0,
+        Prefilling = 1,
+        Decoding = 2,
+        Paused = 3, // Decoding slot paused by mailbox backpressure; KV/state untouched.
+    };
+
+    struct Options {
+        int max_slots = kMaxSlots;
+        int prefill_chunk_tokens = 1024; // C_pf, clamped [1, 65536]
+        int srpt_aging_ms = 2000;        // 0 = no aging promotion (pure priority+SRPT)
+    };
+
+    struct PendingJob {
+        uint64_t rid = 0;
+        int prompt_tokens = 0;
+        RequestPriority priority = RequestPriority::Normal;
+        uint64_t seq = 0;
+        std::chrono::steady_clock::time_point enqueued_at{};
+    };
+
+    struct SlotState {
+        Phase phase = Phase::Free;
+        uint64_t rid = 0;
+        int prompt_tokens = 0;
+        int prefilled = 0;
+        RequestPriority priority = RequestPriority::Normal;
+        uint64_t seq = 0;
+    };
+
+    struct Chunk {
+        int slot = -1;
+        uint64_t rid = 0;
+        int start = 0;
+        int count = 0;
+        int remaining = 0;
+    };
+
+    HeteroBatchScheduler() : HeteroBatchScheduler(Options{}) {}
+    explicit HeteroBatchScheduler(const Options& opt) {
+        opt_.max_slots = std::clamp(opt.max_slots, 1, kMaxSlots);
+        opt_.prefill_chunk_tokens = std::clamp(opt.prefill_chunk_tokens, 1, 65536);
+        opt_.srpt_aging_ms = std::max(0, opt.srpt_aging_ms);
+        reset();
+    }
+
+    const Options& options() const noexcept { return opt_; }
+
+    void reset() {
+        for (auto& s : slots_) s = SlotState{};
+        pending_.clear();
+        next_seq_ = 0;
+    }
+
+    uint64_t enqueue(uint64_t rid, int prompt_tokens, RequestPriority priority,
+                     std::chrono::steady_clock::time_point now) {
+        PendingJob p;
+        p.rid = rid;
+        p.prompt_tokens = std::max(0, prompt_tokens);
+        p.priority = priority;
+        p.seq = ++next_seq_;
+        p.enqueued_at = now;
+        pending_.push_back(p);
+        return p.seq;
+    }
+
+    int pending_count() const noexcept { return static_cast<int>(pending_.size()); }
+
+    int free_slot_count() const noexcept {
+        int n = 0;
+        for (int i = 0; i < opt_.max_slots; ++i) {
+            if (slots_[static_cast<size_t>(i)].phase == Phase::Free) ++n;
+        }
+        return n;
+    }
+
+    // Admit one pending job into the lowest free physical slot. Selection:
+    //  1) aged waiters first (oldest seq) to prevent starvation,
+    //  2) otherwise highest priority, then shortest prompt (SRPT), then oldest.
+    // Returns the slot id, or -1 when no slot/job is available.
+    int admit_next(std::chrono::steady_clock::time_point now) {
+        int free_slot = -1;
+        for (int i = 0; i < opt_.max_slots; ++i) {
+            if (slots_[static_cast<size_t>(i)].phase == Phase::Free) {
+                free_slot = i;
+                break;
+            }
+        }
+        if (free_slot < 0 || pending_.empty()) return -1;
+
+        auto is_aged = [&](const PendingJob& p) {
+            if (opt_.srpt_aging_ms <= 0) return false;
+            return now - p.enqueued_at >= std::chrono::milliseconds(opt_.srpt_aging_ms);
+        };
+        size_t best = 0;
+        bool best_aged = is_aged(pending_[0]);
+        for (size_t i = 1; i < pending_.size(); ++i) {
+            const PendingJob& p = pending_[i];
+            const PendingJob& b = pending_[best];
+            const bool aged = is_aged(p);
+            bool better = false;
+            if (aged != best_aged) {
+                better = aged;
+            } else if (aged) {
+                better = p.seq < b.seq; // FIFO among overdue waiters
+            } else if (p.priority != b.priority) {
+                better = static_cast<int>(p.priority) < static_cast<int>(b.priority);
+            } else if (p.prompt_tokens != b.prompt_tokens) {
+                better = p.prompt_tokens < b.prompt_tokens;
+            } else {
+                better = p.seq < b.seq;
+            }
+            if (better) {
+                best = i;
+                best_aged = aged;
+            }
+        }
+
+        const PendingJob job = pending_[best];
+        pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(best));
+        SlotState& s = slots_[static_cast<size_t>(free_slot)];
+        s = SlotState{};
+        s.phase = Phase::Prefilling;
+        s.rid = job.rid;
+        s.prompt_tokens = job.prompt_tokens;
+        s.prefilled = 0;
+        s.priority = job.priority;
+        s.seq = job.seq;
+        return free_slot;
+    }
+
+    // SRPT prefill choice: smallest remaining prompt first (then priority, seq).
+    int next_prefill_slot() const noexcept {
+        int best = -1;
+        for (int i = 0; i < opt_.max_slots; ++i) {
+            const SlotState& s = slots_[static_cast<size_t>(i)];
+            if (s.phase != Phase::Prefilling) continue;
+            const int rem = remaining_prefill(i);
+            if (rem <= 0) continue;
+            if (best < 0) {
+                best = i;
+                continue;
+            }
+            const SlotState& b = slots_[static_cast<size_t>(best)];
+            const int brem = remaining_prefill(best);
+            const bool better =
+                (rem != brem) ? (rem < brem)
+                              : ((s.priority != b.priority)
+                                     ? (static_cast<int>(s.priority) < static_cast<int>(b.priority))
+                                     : (s.seq < b.seq));
+            if (better) best = i;
+        }
+        return best;
+    }
+
+    // Take one C_pf-sized chunk from a slot's remaining prompt; 0-count when done.
+    Chunk take_next_prefill_chunk(int slot) {
+        Chunk out;
+        if (slot < 0 || slot >= opt_.max_slots) return out;
+        SlotState& s = slots_[static_cast<size_t>(slot)];
+        out.slot = slot;
+        out.rid = s.rid;
+        if (s.phase != Phase::Prefilling) return out;
+        const int rem = remaining_prefill(slot);
+        out.start = s.prefilled;
+        out.count = std::min(opt_.prefill_chunk_tokens, rem);
+        out.remaining = rem - out.count;
+        s.prefilled += out.count;
+        return out;
+    }
+
+    // Atomic-engine helper: mark all prompt tokens as prefetched/covered without
+    // walking the chunk API (used when the engine prefill is all-or-nothing).
+    void complete_prefill(int slot) {
+        if (slot < 0 || slot >= opt_.max_slots) return;
+        SlotState& s = slots_[static_cast<size_t>(slot)];
+        if (s.phase == Phase::Prefilling) s.prefilled = s.prompt_tokens;
+    }
+
+    bool prefill_complete(int slot) const noexcept {
+        if (slot < 0 || slot >= opt_.max_slots) return false;
+        const SlotState& s = slots_[static_cast<size_t>(slot)];
+        return s.phase != Phase::Prefilling || s.prefilled >= s.prompt_tokens;
+    }
+
+    void mark_decoding(int slot) noexcept {
+        if (slot < 0 || slot >= opt_.max_slots) return;
+        SlotState& s = slots_[static_cast<size_t>(slot)];
+        if (s.phase == Phase::Prefilling && s.prefilled >= s.prompt_tokens) {
+            s.phase = Phase::Decoding;
+        }
+    }
+
+    void pause_slot(int slot) noexcept {
+        if (slot < 0 || slot >= opt_.max_slots) return;
+        SlotState& s = slots_[static_cast<size_t>(slot)];
+        if (s.phase == Phase::Decoding) s.phase = Phase::Paused;
+    }
+
+    void resume_slot(int slot) noexcept {
+        if (slot < 0 || slot >= opt_.max_slots) return;
+        SlotState& s = slots_[static_cast<size_t>(slot)];
+        if (s.phase == Phase::Paused) s.phase = Phase::Decoding;
+    }
+
+    void finish_slot(int slot) noexcept {
+        if (slot < 0 || slot >= opt_.max_slots) return;
+        slots_[static_cast<size_t>(slot)] = SlotState{};
+    }
+
+    std::vector<int> decoding_slots() const {
+        std::vector<int> out;
+        out.reserve(static_cast<size_t>(opt_.max_slots));
+        for (int i = 0; i < opt_.max_slots; ++i) {
+            if (slots_[static_cast<size_t>(i)].phase == Phase::Decoding) out.push_back(i);
+        }
+        return out;
+    }
+
+    int remaining_prefill(int slot) const noexcept {
+        const SlotState* s = slot_state(slot);
+        return s ? std::max(0, s->prompt_tokens - s->prefilled) : 0;
+    }
+
+    int occupied_slots() const noexcept {
+        int n = 0;
+        for (int i = 0; i < opt_.max_slots; ++i) {
+            if (slots_[static_cast<size_t>(i)].phase != Phase::Free) ++n;
+        }
+        return n;
+    }
+
+    Phase slot_phase(int slot) const noexcept {
+        const SlotState* s = slot_state(slot);
+        return s ? s->phase : Phase::Free;
+    }
+    uint64_t slot_rid(int slot) const noexcept {
+        const SlotState* s = slot_state(slot);
+        return s ? s->rid : 0;
+    }
+    int slot_prompt_tokens(int slot) const noexcept {
+        const SlotState* s = slot_state(slot);
+        return s ? s->prompt_tokens : 0;
+    }
+    int slot_prefilled(int slot) const noexcept {
+        const SlotState* s = slot_state(slot);
+        return s ? s->prefilled : 0;
+    }
+    const std::array<SlotState, kMaxSlots>& slots() const noexcept { return slots_; }
+    const std::vector<PendingJob>& pending_jobs() const noexcept { return pending_; }
+
+private:
+    // Guarded lookup shared by the read-only accessors: nullptr for any slot
+    // index outside [0, max_slots), so callers never subscript the table.
+    const SlotState* slot_state(int slot) const noexcept {
+        return (slot >= 0 && slot < opt_.max_slots)
+                   ? slots_.data() + static_cast<std::ptrdiff_t>(slot)
+                   : nullptr;
+    }
+
+    Options opt_{};
+    std::array<SlotState, kMaxSlots> slots_{};
+    std::vector<PendingJob> pending_;
+    uint64_t next_seq_ = 0;
+};
+
 struct BatchCoalesceJob {
     uint64_t rid = 0;
     const std::vector<int64_t>* prompt_ids = nullptr;
@@ -7764,6 +8230,29 @@ private:
     int batch_cohort_cap() const noexcept;
     void run_cohort_batch(const std::vector<BatchCoalesceJob*>& members,
                           std::chrono::steady_clock::time_point cohort_close_tp);
+    // Wave-48B: opt-in heterogeneous continuous batching. Returns true when the
+    // request was handled by the runner (eligible and submitted); false leaves
+    // the legacy solo/cohort path completely untouched.
+    class HeteroBatchRunner;
+    bool try_run_hetero_generation(
+        uint64_t rid,
+        const std::vector<int64_t>& prompt_ids,
+        const NemoChonkGenParams& params,
+        const nlohmann::json& tools,
+        const std::string& forced_tool_name,
+        uint64_t& rng_state,
+        const std::function<bool(int64_t)>& on_token,
+        bool is_anthropic,
+        bool is_stream,
+        const std::function<bool()>& cancel_check,
+        const std::function<bool(size_t)>& on_prefill_done,
+        uint64_t live_turn_seq,
+        const std::shared_ptr<const RuntimeConfig>& rc,
+        const std::string& client_name,
+        const std::function<void(const TokenLogprobEntry&)>& on_logprob,
+        NemoChonkGenResult& out);
+    void stop_hetero_batch_runner();
+    std::shared_ptr<HeteroBatchRunner> ensure_hetero_batch_runner();
     void record_batch_row_stats(const BatchCoalesceJob& job,
                                 const NemoChonkGenResult& res,
                                 size_t actual_reused,
@@ -7888,6 +8377,11 @@ private:
     const bool infgram_drafter_enabled_{parse_infgram_drafter_env()};
     InfGramServerAdapter infgram_adapter_{infgram_drafter_enabled_};
     GpuTelemetryMonitor gpu_telemetry_;
+    // Wave-48B opt-in heterogeneous batch runner. Declared after other members
+    // so constructor initializer order stays warning-free.
+    bool hetero_runner_enabled_ = false;
+    std::shared_ptr<HeteroBatchRunner> hetero_runner_;
+    mutable std::mutex hetero_runner_mtx_;
     std::atomic<void*> svr_ptr_{nullptr};
 };
 

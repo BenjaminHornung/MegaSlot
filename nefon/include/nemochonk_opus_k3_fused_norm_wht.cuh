@@ -28,6 +28,19 @@
 //   - xsum_out   [M]      FP32: row sum of the actually stored rounded x_wht
 //     values, enabling Opus 5.6 K1 EXL3 bias elimination (WHT-DC identity).
 //
+// Direct-INT8 output mode (NEFON_OPUS_K3_DIRECT_I8, default 0; additive, opt-in):
+//   Steps 1-4 as above, then FP16 round-to-nearest-even of the WHT output (the
+//   exact value the FP16 x_wht_out write would store) followed by per-row
+//   symmetric INT8 quantization in the same kernel:
+//     amax = max_d |f16(x_wht[m, d])|,  s_x[m] = amax / 127,
+//     x_q_i8[m, d]  = clamp(rn(f16_value * (amax > 0 ? 127 / amax : 0)), -127, 127),
+//     row_sum_xq[m] = sum_d x_q_i8[m, d].
+//   This is bit-for-bit what a subsequent exl3_mr_wht_quant_i8_only_kernel
+//   computes from x_wht_out, minus the FP16 HBM round-trip and that launch.
+//   (x_q_i8, s_x, row_sum_xq) feed the MR-WHT-I8 pre-quantized IU8 GEMM entry
+//   points (launch_exl3_linear_prefill_budget_prequant_i8 /
+//   launch_exl3_linear_clamped_relu2_wht128_prequant_i8).
+//
 // Invariants:
 //   - Strictly NO __global__ or __device__ definitions in this header.
 //   - Pure C++20 portable header: compiles cleanly with both hipcc and plain
@@ -44,6 +57,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
 #include <hip/hip_runtime.h>
@@ -76,6 +90,8 @@ inline constexpr int32_t kDefaultNumRes   = 4;
 inline constexpr float   kDefaultEps      = 1e-5f; // NemoChonkConfig::norm_eps
 inline constexpr int32_t kMaxVgprTarget   = 64;
 inline constexpr const char* kEnvGateName = "NEFON_OPUS_K3_FUSED_WHT";
+// Direct-INT8 output mode gate (default 0 / disabled; implies the gate above).
+inline constexpr const char* kEnvDirectI8Name = "NEFON_OPUS_K3_DIRECT_I8";
 
 static_assert(kDefaultDim % kWhtBlockSize == 0, "dim must be a multiple of 128");
 static_assert(kBlockThreads == kWavesPerBlock * kWaveSize, "block threads must match waves");
@@ -166,6 +182,28 @@ struct OpusK3Fp24Params {
     bool            raw_read_weights = false;   // false: sigmoid(read_logit[s]); true: raw alpha_s
 };
 
+// Direct-INT8 output mode: one pass from Split-Plane FP24 wide-residual streams
+// -> RMSNorm -> optional suh -> WHT-128 -> FP16-rounded per-row amax -> symmetric INT8 quant.
+// The FP16 rounding before absmax matches the legacy FP16 x_rot write followed by
+// exl3_mr_wht_quant_i8_only_kernel bit-for-bit, while skipping both HBM round-trips and
+// the standalone quantization launch.
+struct OpusK3Fp24ToI8Params {
+    const uint16_t* streams_hi       = nullptr; // [M, num_res, dim] top 16 bits
+    const uint8_t*  streams_lo       = nullptr; // [M, num_res, dim] bits 15..8
+    const float*    read_logit       = nullptr; // [num_res] FP32
+    const float*    norm_w           = nullptr; // Optional [dim] FP32 1-centered gain (nullptr -> 1.0f)
+    const uint16_t* suh_f16          = nullptr; // Optional [dim] FP16 bits sign/scale (nullptr -> skip)
+    int8_t*         x_q_i8           = nullptr; // [M, dim] symmetric INT8 output
+    float*          s_x              = nullptr; // [M] row scale = row_amax / 127
+    int32_t*        row_sum_xq       = nullptr; // [M] sum of quantized INT8 row values
+    float*          x_norm_out       = nullptr; // Optional [M, dim] FP32 unrotated RMSNorm output
+    int32_t         M                = 0;       // Tokens / rows (> 0)
+    int32_t         dim              = 0;       // Hidden dim (>= 128, multiple of 128)
+    int32_t         num_res          = 0;       // Wide-residual stream count (>= 1)
+    float           eps              = kDefaultEps;
+    bool            raw_read_weights = false;   // false: sigmoid(read_logit[s]); true: raw alpha_s
+};
+
 struct OpusK3DualReadFp24Params {
     const uint16_t* streams_hi      = nullptr; // [M, num_res, dim] top 16 bits
     const uint8_t*  streams_lo      = nullptr; // [M, num_res, dim] bits 15..8
@@ -228,6 +266,11 @@ inline bool opus_k3_fused_wht_enabled() noexcept {
     return parse_env_truthy(hf::env::get(kEnvGateName));
 }
 
+// Direct-INT8 output mode (read via hf::env::get, so the MEGASLOT_* spelling is honored too).
+inline bool opus_k3_direct_i8_enabled() noexcept {
+    return parse_env_truthy(hf::env::get(kEnvDirectI8Name));
+}
+
 inline bool validate_opus_k3_params(const OpusK3Params& p) noexcept {
     if (!p.streams || !p.read_logit || !p.x_wht_out) {
         return false;
@@ -272,6 +315,17 @@ inline bool validate_opus_k3_fp24_params(const OpusK3Fp24Params& p) noexcept {
         return false;
     }
     return p.out_dtype == K3Dtype::FP16 || p.out_dtype == K3Dtype::BF16;
+}
+
+inline bool validate_opus_k3_fp24_to_i8_params(const OpusK3Fp24ToI8Params& p) noexcept {
+    if (!p.streams_hi || !p.streams_lo || !p.read_logit ||
+        !p.x_q_i8 || !p.s_x || !p.row_sum_xq) {
+        return false;
+    }
+    if (p.M <= 0 || p.dim < kWhtBlockSize || (p.dim % kWhtBlockSize) != 0 || p.num_res <= 0) {
+        return false;
+    }
+    return std::isfinite(p.eps) && p.eps >= 0.0f;
 }
 
 inline bool validate_opus_k3_dual_read_fp24_params(const OpusK3DualReadFp24Params& p) noexcept {
@@ -767,6 +821,81 @@ inline bool opus_k3_fused_norm_wht_fp24_cpu(const OpusK3Fp24Params& p) noexcept 
     return true;
 }
 
+inline bool opus_k3_fused_norm_wht_fp24_to_i8_cpu(const OpusK3Fp24ToI8Params& p) noexcept {
+    if (!validate_opus_k3_fp24_to_i8_params(p)) {
+        return false;
+    }
+    const int32_t M        = p.M;
+    const int32_t D        = p.dim;
+    const int32_t R        = p.num_res;
+    const int32_t n_blocks = D / kWhtBlockSize;
+    const float   inv_d    = 1.0f / static_cast<float>(D);
+    std::vector<uint16_t> rounded_half(static_cast<size_t>(D));
+
+    for (int32_t m = 0; m < M; ++m) {
+        const size_t row_base = static_cast<size_t>(m) * static_cast<size_t>(R) * static_cast<size_t>(D);
+        const size_t tok_off  = static_cast<size_t>(m) * static_cast<size_t>(D);
+
+        float sq = 0.0f;
+        for (int32_t d = 0; d < D; ++d) {
+            float acc = 0.0f;
+            for (int32_t s = 0; s < R; ++s) {
+                const float w_s = p.raw_read_weights ? p.read_logit[s] : k3_sigmoid_safe(p.read_logit[s]);
+                const size_t idx = row_base + static_cast<size_t>(s) * static_cast<size_t>(D) + static_cast<size_t>(d);
+                acc = std::fmaf(w_s, k3_fp24_to_fp32(p.streams_hi[idx], p.streams_lo[idx]), acc);
+            }
+            sq = std::fmaf(acc, acc, sq);
+        }
+        const float inv_rms = 1.0f / std::sqrt(sq * inv_d + p.eps);
+
+        float row_amax = 0.0f;
+        for (int32_t kb = 0; kb < n_blocks; ++kb) {
+            float blk_in[kWhtBlockSize];
+            float blk_out[kWhtBlockSize];
+            const int32_t d0 = kb * kWhtBlockSize;
+            for (int32_t i = 0; i < kWhtBlockSize; ++i) {
+                const int32_t d = d0 + i;
+                float acc = 0.0f;
+                for (int32_t s = 0; s < R; ++s) {
+                    const float w_s = p.raw_read_weights ? p.read_logit[s] : k3_sigmoid_safe(p.read_logit[s]);
+                    const size_t idx = row_base + static_cast<size_t>(s) * static_cast<size_t>(D) + static_cast<size_t>(d);
+                    acc = std::fmaf(w_s, k3_fp24_to_fp32(p.streams_hi[idx], p.streams_lo[idx]), acc);
+                }
+                const float nw = p.norm_w ? p.norm_w[d] : 1.0f;
+                const float xn = acc * (inv_rms * nw);
+                if (p.x_norm_out) {
+                    p.x_norm_out[tok_off + static_cast<size_t>(d)] = xn;
+                }
+                const float su = p.suh_f16 ? f16_bits_to_f32(p.suh_f16[d]) : 1.0f;
+                blk_in[i] = xn * su;
+            }
+            wht128_wave32_emu_f32(blk_out, blk_in);
+            for (int32_t i = 0; i < kWhtBlockSize; ++i) {
+                const uint16_t bits = f32_to_f16_bits_rne(blk_out[i]);
+                rounded_half[static_cast<size_t>(d0 + i)] = bits;
+                const float v = f16_bits_to_f32(bits);
+                row_amax = std::fmax(row_amax, std::fabs(v));
+            }
+        }
+
+        const float s_x = row_amax * (1.0f / 127.0f);
+        const float inv_s = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+        p.s_x[m] = s_x;
+
+        int32_t row_sum = 0;
+        for (int32_t d = 0; d < D; ++d) {
+            const float v = f16_bits_to_f32(rounded_half[static_cast<size_t>(d)]);
+            int32_t q = static_cast<int32_t>(std::nearbyint(v * inv_s));
+            if (q > 127) q = 127;
+            else if (q < -127) q = -127;
+            p.x_q_i8[tok_off + static_cast<size_t>(d)] = static_cast<int8_t>(q);
+            row_sum += q;
+        }
+        p.row_sum_xq[m] = row_sum;
+    }
+    return true;
+}
+
 inline bool opus_k3_dual_read_fp24_cpu(const OpusK3DualReadFp24Params& p) noexcept {
     if (!validate_opus_k3_dual_read_fp24_params(p)) {
         return false;
@@ -901,6 +1030,15 @@ bool launch_opus_k3_write_read(const OpusK3WriteReadParams& params, StreamHandle
 // Split-Plane FP24 (E8M15) additive launchers (mirrors of the three FP32 launchers above).
 bool launch_opus_k3_fused_norm_wht_fp24(
     const OpusK3Fp24Params& params,
+    StreamHandle stream = nullptr,
+    bool force_enable = false);
+// Direct-INT8 variant: one pass FP24 streams -> RMSNorm -> suh -> WHT-128 ->
+// FP16-rounded absmax -> symmetric INT8 quant (x_q_i8, s_x, row_sum_xq).
+// Additive; existing signatures unchanged. Returns false (nothing launched) unless
+// force_enable or both NEFON_OPUS_K3_DIRECT_I8 and NEFON_OPUS_K3_FUSED_WHT are on,
+// or on invalid params / misaligned outputs / HIP launch error; x_norm_out stays optional.
+bool launch_opus_k3_fused_norm_wht_fp24_to_i8(
+    const OpusK3Fp24ToI8Params& params,
     StreamHandle stream = nullptr,
     bool force_enable = false);
 bool launch_opus_k3_dual_read_fp24(

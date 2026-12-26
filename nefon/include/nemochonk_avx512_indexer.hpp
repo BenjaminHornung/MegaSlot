@@ -31,6 +31,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <thread>
 #include <utility>
@@ -451,8 +452,15 @@ struct ScoredToken {
 };
 
 // Deterministic GPU-matching comparator: (score DESC, idx ASC).
+// Deterministic GPU-matching comparator: (score DESC, idx ASC).
 // Returns true iff `a` is strictly BETTER than `b`.
+// W49: NaN scores form a worst class (NaN never evicts or blocks a finite candidate). The former
+// `a.score > b.score` kept NaN entries in the top-K heaps forever (NaN compares "not worse" than
+// everything), so NaN-scale rows displaced finite top-K tokens in a schedule-dependent way.
 inline bool is_better_token(const ScoredToken& a, const ScoredToken& b) noexcept {
+    const bool na = std::isnan(a.score), nb = std::isnan(b.score);
+    if (na != nb) return !na;
+    if (na) return a.idx < b.idx;   // total order inside the NaN class (idx ASC)
     if (a.score != b.score) {
         return a.score > b.score;
     }
@@ -500,9 +508,282 @@ inline void convert_sid288_to_avx512(const SidBlockSummary288View& src,
     std::memset(dst.pad, 0, sizeof(dst.pad));
 }
 
+// ============================================================================================
+// W49 — Level-0 superblock summaries: 4096 tokens = 16 consecutive 256-token blocks.
+//
+// Stage-0 screens n_blocks/16 summaries (1.18 MiB per layer at 8M -> 9.4 MiB for 8 layers, resident in
+// the 96 MiB 3D V-Cache) and skips every child block of a pruned superblock without reading it.
+//
+// Exactness (0-FN). A superblock is an ordinary Avx512BlockSummary (same bound code, same 576 B) built
+// from its children b (valid_count > 0) as, with every distance measured in FP64 from the STORED fp32
+// centroids after the superblock centroid itself was stored:
+//     c_s = mean_b c_b,                               d_b = |c_s - c_b|_2,
+//     r_s = max_b (r_b + d_b) (1+1e-5) + 1e-5 (|c_s| + 1),
+//     m_s = (max_b max(m_b, |c_b| (1+1e-6)) + max_b (0.14 d_b + 1e-6 |c_b|)) (1+1e-5) + 1e-5 (|c_s| + 1),
+//     e_s = max_b e_b,   flags_s = OR_b flags_b,   valid_count_s = sum_b valid_count_b,
+// all rounded UP to fp32. For every query and every head subset T of the two bound functions:
+//   lin_s(T) - lin_b(T) = Q_T . (c_s - c_b) >= -|Q_T| d_b  (Q_T = sum_{h in T} w_h q_h, sub_norm[T] >= |Q_T|)
+//   is covered by sub_norm[T] (r_s - r_b) >= |Q_T| d_b (1+1e-5);
+//   the |lin| deficit 4e-6 (|lin_b(T)| - |lin_s(T)|) <= 4e-6 sub_qnorm_sum[T] d_b is covered by
+//   sub_qnorm_sum[T] (eps_coef_s - eps_coef_b) because k_norm_s - k_norm_b >= 0.14 d_b and 4 gamma128 0.14 > 4e-6;
+//   the 1e-5 relative terms on r_s, m_s and |c_s| dominate fp32 evaluation noise (~1e-7 relative).
+//   Per head, [dc_s - delta_s, dc_s + delta_s] contains [dc_b - delta_b, dc_b + delta_b], so the
+//   superblock's feasible P/N masks are supersets of the child's and max_P min_N / min_N max_P are monotone.
+//   Hence UB_s(q) >= UB_b(q) and LB_s(q) <= LB_b(q) for every query and both BoundModes: "UB_s < tau"
+//   implies "UB_b < tau" (strict), so a pruned superblock can never drop a top-K token for any 0-FN tau.
+// Fail-closed: the group holding block n_blocks-1 (the engine writes the tail's valid_count/flags
+// directly), any child with kFlagMutableTail / kFlagVaultedInf, valid_count == 0 (unbuilt) or non-finite
+// fields.
+//
+// Consistency (zero engine API change): build_block_summary_i4 registers every child write (array base =
+// &dst - block_idx*576, exactly the array the engine passes to query_*); superblock_view() rebuilds exactly
+// the dirty groups from the live children (16 x 576 B each) and reads never-built groups once (cold start).
+// The engine rebuilds every block it trusts through the builder (its built counters reset to 0 on
+// invalidate/rollback), so a cached superblock never describes stale children. A fingerprint spot-check on
+// builder-written blocks catches writes that bypassed the builder (array reallocation, zero-fill).
+// ============================================================================================
+inline constexpr int32_t  kSuperChildren  = 16;           // 4096 tokens per superblock
+inline constexpr int32_t  kSuperMinBlocks = 64;          // 16K tokens: Stage-0 starts here
+inline constexpr uint32_t kSuperMagic     = 0x5F49B10Cu; // pad[0] tag of a superblock
+inline constexpr size_t   kSummaryPayloadBytes = 536;    // bytes before pad[] in Avx512BlockSummary
+inline constexpr size_t   kSuperMaxArrays  = 64;         // registry cap (8 layers x slots)
+
+namespace super_detail {
+
+struct SuperArray {
+    Avx512BlockSummary*            base = nullptr;   // children array (the engine's per-layer vector)
+    std::vector<Avx512BlockSummary> supers;          // ceil(cap_blocks / 16)
+    std::vector<uint64_t>           dirty;           // one bit per superblock
+    int32_t  cap_blocks      = 0;
+    int32_t  n_built         = 0;                    // groups built at the last view
+    int32_t  pending_max_idx = -1;                   // highest builder-written index since the last view
+    uint64_t fp_first        = 0;                    // fingerprints taken at the last view
+    uint64_t fp_last         = 0;
+    int32_t  fp_last_idx     = -1;
+};
+
+inline std::mutex& registry_mutex() noexcept { static std::mutex m; return m; }
+inline std::vector<std::unique_ptr<SuperArray>>& registry() noexcept {
+    static std::vector<std::unique_ptr<SuperArray>> r;
+    return r;
+}
+inline std::atomic<bool>& registry_disabled() noexcept { static std::atomic<bool> d{false}; return d; }
+
+inline uint64_t fingerprint(const Avx512BlockSummary& s) noexcept {   // FNV-1a over the payload bytes
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&s);
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < kSummaryPayloadBytes; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+inline float ceil_f32_up(double x) noexcept {
+    if (!std::isfinite(x) || x < 0.0) return std::numeric_limits<float>::infinity();
+    float f = static_cast<float>(x);
+    if (static_cast<double>(f) < x) f = std::nextafter(f, std::numeric_limits<float>::infinity());
+    return f;
+}
+
+// One superblock for children [g*16, min(g*16+16, n_blocks)); reads 16 x 576 B of the live array.
+inline void build_superblock(const Avx512BlockSummary* base, int32_t g, int32_t n_blocks,
+                             Avx512BlockSummary& out) noexcept {
+    std::memset(&out, 0, sizeof(Avx512BlockSummary));
+    out.pad[0] = kSuperMagic;
+    out.pad[1] = static_cast<uint32_t>(g);
+    const int32_t c0 = g * kSuperChildren;
+    const int32_t c1 = std::min(c0 + kSuperChildren, n_blocks);
+    double   csum[kHeadDim];
+    for (int d = 0; d < kHeadDim; ++d) csum[d] = 0.0;
+    double   e_max      = 0.0;
+    int32_t  n          = 0;
+    uint32_t flags      = 0u;
+    uint32_t vcnt       = 0u;
+    bool     fail_closed = false;
+    for (int32_t b = c0; b < c1; ++b) {
+        const Avx512BlockSummary& c = base[b];
+        if (c.valid_count == 0u) { fail_closed = true; continue; }        // unbuilt/empty child: never prune
+        flags |= c.flags;
+        vcnt  += c.valid_count;
+        if (!std::isfinite(c.radius_l2) || c.radius_l2 < 0.0f ||
+            !std::isfinite(c.max_norm_l2) || !std::isfinite(c.eps_i4_max)) {
+            fail_closed = true;
+            continue;
+        }
+        bool finite_c = true;
+        for (int d = 0; d < kHeadDim; ++d) {
+            const double v = static_cast<double>(c.centroid[d]);
+            if (!std::isfinite(v)) { finite_c = false; break; }
+            csum[d] += v;
+        }
+        if (!finite_c) { fail_closed = true; continue; }
+        e_max = std::max(e_max, static_cast<double>(c.eps_i4_max));
+        ++n;
+    }
+    if (n > 0) {
+        const double inv = 1.0 / static_cast<double>(n);
+        double cs_sq = 0.0;
+        for (int d = 0; d < kHeadDim; ++d) {
+            out.centroid[d] = static_cast<float>(csum[d] * inv);
+            cs_sq += static_cast<double>(out.centroid[d]) * static_cast<double>(out.centroid[d]);
+        }
+        const double cs_norm = std::sqrt(cs_sq);
+        double r_req = 0.0, m_req = 0.0;
+        for (int32_t b = c0; b < c1; ++b) {
+            const Avx512BlockSummary& c = base[b];
+            if (c.valid_count == 0u || !std::isfinite(c.radius_l2) || !std::isfinite(c.max_norm_l2)) continue;
+            double d_sq = 0.0, cb_sq = 0.0;
+            bool ok = true;
+            for (int d = 0; d < kHeadDim; ++d) {
+                const double cv = static_cast<double>(c.centroid[d]);
+                if (!std::isfinite(cv)) { ok = false; break; }
+                const double diff = cv - static_cast<double>(out.centroid[d]);
+                d_sq  += diff * diff;
+                cb_sq += cv * cv;
+            }
+            if (!ok) continue;
+            const double db  = std::sqrt(d_sq);
+            const double cbn = std::sqrt(cb_sq);
+            r_req = std::max(r_req, static_cast<double>(c.radius_l2) + db);
+            m_req = std::max(m_req, std::max(static_cast<double>(c.max_norm_l2), cbn * (1.0 + 1e-6))
+                                        + 0.14 * db + 1e-6 * cbn);
+        }
+        out.radius_l2   = ceil_f32_up(r_req * (1.0 + 1e-5) + 1e-5 * (cs_norm + 1.0));
+        out.max_norm_l2 = ceil_f32_up(m_req * (1.0 + 1e-5) + 1e-5 * (cs_norm + 1.0));
+        out.eps_i4_max  = ceil_f32_up(e_max);
+    }
+    out.valid_count = vcnt;
+    out.flags       = flags | (fail_closed ? kFlagMutableTail : 0u);
+}
+
+// Hook called by build_block_summary_i4 after a child summary was (re)written.
+inline void register_child_write(Avx512BlockSummary* dst, int64_t block_idx) noexcept {
+    if (dst == nullptr || block_idx < 0 || block_idx > (1LL << 40)) return;
+    if (registry_disabled().load(std::memory_order_relaxed)) return;
+    Avx512BlockSummary* derived = dst - block_idx;
+    std::lock_guard<std::mutex> lk(registry_mutex());
+    auto& reg = registry();
+    SuperArray* arr = nullptr;
+    for (auto& e : reg) {
+        if (e->base == derived) { arr = e.get(); break; }
+    }
+    if (arr == nullptr) {
+        // No exact owner: never adopt an entry by address containment - a freed array's range can be
+        // reused by a different (larger) array, which would corrupt that entry's bookkeeping.
+        if (reg.size() >= kSuperMaxArrays) return;
+        try {
+            reg.push_back(std::unique_ptr<SuperArray>(new SuperArray()));
+            arr = reg.back().get();
+            arr->base = derived;
+        } catch (...) {
+            registry_disabled().store(true, std::memory_order_relaxed);
+            return;
+        }
+    }
+    const int64_t idx = dst - arr->base;
+    if (idx < 0) return;
+    if (idx > arr->pending_max_idx) arr->pending_max_idx = static_cast<int32_t>(idx);
+    const int64_t grp = idx / kSuperChildren;
+    if (grp < static_cast<int64_t>(arr->dirty.size() * 64)) {
+        arr->dirty[static_cast<size_t>(grp / 64)] |= (1ULL << (grp % 64));
+    }
+}
+
+} // namespace super_detail
+
+// Stage-0 view of the superblock array covering children [0, n_blocks) of `base`. Returns nullptr when
+// n_blocks < kSuperMinBlocks, when the registry is disabled, or on allocation failure. Rebuilds exactly the
+// dirty groups (16 x 576 B each) and never-built groups (cold start). Call from the thread that also calls
+// build_block_summary_i4 for this array and the query (true for the engine); the returned array is stable
+// until the next view/build for the same base.
+inline const Avx512BlockSummary* superblock_view(const Avx512BlockSummary* base, int32_t n_blocks,
+                                                 int32_t& out_n_super) noexcept {
+    out_n_super = 0;
+    if (base == nullptr || n_blocks < kSuperMinBlocks ||
+        super_detail::registry_disabled().load(std::memory_order_relaxed)) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(super_detail::registry_mutex());
+    auto& reg = super_detail::registry();
+    super_detail::SuperArray* arr = nullptr;
+    for (auto& e : reg) {
+        if (e->base == base) { arr = e.get(); break; }
+    }
+    if (arr == nullptr) {
+        if (reg.size() >= kSuperMaxArrays) return nullptr;
+        try {
+            reg.push_back(std::unique_ptr<super_detail::SuperArray>(new super_detail::SuperArray()));
+            arr = reg.back().get();
+            arr->base = const_cast<Avx512BlockSummary*>(base);
+        } catch (...) {
+            super_detail::registry_disabled().store(true, std::memory_order_relaxed);
+            return nullptr;
+        }
+    }
+    const int32_t n_super = (n_blocks + kSuperChildren - 1) / kSuperChildren;
+    try {
+        if (n_blocks > arr->cap_blocks) {
+            arr->supers.resize(static_cast<size_t>(n_super));
+            arr->dirty.assign(static_cast<size_t>((n_super + 63) / 64), ~0ULL);   // not built yet => dirty
+            arr->cap_blocks = n_blocks;
+        }
+    } catch (...) {
+        super_detail::registry_disabled().store(true, std::memory_order_relaxed);
+        return nullptr;
+    }
+    for (int32_t g = arr->n_built; g < n_super; ++g) {   // groups never built before
+        arr->dirty[static_cast<size_t>(g / 64)] |= (1ULL << (g % 64));
+    }
+    auto group_dirty = [&](int32_t g) -> bool {
+        return ((arr->dirty[static_cast<size_t>(g / 64)] >> (g % 64)) & 1ULL) != 0ULL;
+    };
+    // Writes that bypassed the builder (array reallocated at the same address, zero-fill): a block that
+    // was clean at the last view must still match its fingerprint; otherwise rebuild everything once.
+    if (arr->n_built > 0 && n_blocks > 1) {
+        bool mismatch = false;
+        const int32_t pl = arr->fp_last_idx;
+        if (pl > 0 && pl < n_blocks - 1 && pl < n_super * kSuperChildren && !group_dirty(pl / kSuperChildren) &&
+            super_detail::fingerprint(base[pl]) != arr->fp_last) {
+            mismatch = true;
+        }
+        if (!mismatch && !group_dirty(0) && super_detail::fingerprint(base[0]) != arr->fp_first) mismatch = true;
+        if (mismatch) std::fill(arr->dirty.begin(), arr->dirty.end(), ~0ULL);
+    }
+    for (int32_t g = 0; g < n_super; ++g) {
+        if (group_dirty(g)) {
+            super_detail::build_superblock(base, g, n_blocks, arr->supers[static_cast<size_t>(g)]);
+            arr->dirty[static_cast<size_t>(g / 64)] &= ~(1ULL << (g % 64));
+        }
+    }
+    arr->supers[static_cast<size_t>(n_super - 1)].flags |= kFlagMutableTail;   // tail group: fail closed
+    arr->fp_first = super_detail::fingerprint(base[0]);
+    const int32_t probe = std::min(arr->pending_max_idx, n_blocks - 2);        // never the engine-written tail
+    if (probe > 0 && arr->fp_last_idx != probe) {
+        arr->fp_last_idx = probe;
+        arr->fp_last     = super_detail::fingerprint(base[probe]);
+    }
+    arr->n_built         = n_super;
+    arr->pending_max_idx = -1;
+    out_n_super = n_super;
+    return arr->supers.data();
+}
+
+// W49 production opt-ins (no engine changes needed). Defaults keep W46A behaviour: park, superblocks on.
+inline uint32_t env_spin_polls() noexcept {
+    const char* s = std::getenv("NEFON_AVX512_SPIN_POLLS");
+    if (!s || !*s) return 0u;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s || v <= 0) return 0u;
+    return static_cast<uint32_t>(std::min<long>(v, 100000000L));
+}
+inline bool env_superblocks_enabled() noexcept {
+    const char* s = std::getenv("NEFON_AVX512_SUPERBLOCKS");
+    if (!s || !*s) return true;
+    return !(std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0 || std::strcmp(s, "off") == 0);
+}
+
 // Build Avx512BlockSummary for one block [block_start, min(block_start + block_size, total_tokens)).
 // Guarantees exact upward-rounded radius_l2 >= max_j ||k_j - centroid||_2.
-inline void build_block_summary_i4(const uint8_t* idx_k_base,
+inline void build_block_summary_i4_impl(const uint8_t* idx_k_base,
                                    int64_t total_tokens,
                                    int64_t block_idx,
                                    int32_t block_size,
@@ -603,6 +884,18 @@ inline void build_block_summary_i4(const uint8_t* idx_k_base,
     out_summary.max_norm_l2 = ceil_f32(std::sqrt(max_norm_sq));
     out_summary.eps_i4_max  = ceil_f32(std::sqrt(max_eps_sq));
     out_summary.flags       = flags;
+}
+
+// Public entry: builds the block summary and registers the write for the W49 superblock cache (the
+// array base is recovered as &out_summary - block_idx * 576, i.e. the array the engine passes to query_*).
+inline void build_block_summary_i4(const uint8_t* idx_k_base,
+                                   int64_t total_tokens,
+                                   int64_t block_idx,
+                                   int32_t block_size,
+                                   Avx512BlockSummary& out_summary,
+                                   bool is_vaulted = false) noexcept {
+    build_block_summary_i4_impl(idx_k_base, total_tokens, block_idx, block_size, out_summary, is_vaulted);
+    super_detail::register_child_write(&out_summary, block_idx);
 }
 
 // Build all block summaries for a layer's idx_k buffer (optional single-threaded helper).
@@ -1971,6 +2264,7 @@ struct QueryStats {
     int32_t total_blocks      = 0;
     int32_t active_blocks     = 0;
     int32_t skipped_blocks    = 0;
+    int32_t super_skipped_blocks = 0; // W49: 256-token blocks never read by Stage-1 because Stage-0 pruned their superblock
     int64_t total_tokens      = 0;
     int64_t tokens_scored     = 0;
     int64_t tokens_refined    = 0; // ExactF32 rows evaluated in VnniScreenExactRefine
@@ -2011,6 +2305,9 @@ public:
           block_size_(std::max(1, block_size)),
           spin_wait_(spin_wait),
           spin_polls_(spin_polls) {
+        // W49: production opt-ins without engine changes; defaults keep W46A behaviour (park, superblocks on).
+        if (spin_polls_ == 0) spin_polls_ = env_spin_polls();
+        super_enabled_ = env_superblocks_enabled();
         static_assert(std::atomic<double>::is_always_lock_free,
                       "Lock-free atomic<double> required for dynamic tau_global");
         if (max_blocks_reserve > 0 || max_topk_reserve > 0) {
@@ -2048,6 +2345,8 @@ public:
         block_cnts_.resize(nb);
         tau_entries_.resize(nb);
         block_order_.resize(nb);
+        stage1_list_.resize(nb);                                                   // W49 Stage-1 survivor list
+        super_order_.resize(nb / static_cast<size_t>(kSuperChildren) + 1u);        // W49 superblock order
         seed_scores_.reserve(std::max<size_t>(tk * 4, static_cast<size_t>(num_threads_) * kBlockSize));
         thread_heaps_.resize(static_cast<size_t>(num_threads_));
         for (auto& h : thread_heaps_) {
@@ -2068,6 +2367,11 @@ public:
     // Dynamic global tau raising via ub_b-DESC seed wave (default true, 0-FN).
     void set_dynamic_tau(bool enabled) noexcept { dynamic_tau_ = enabled; }
     bool dynamic_tau() const noexcept { return dynamic_tau_; }
+
+    // W49 Level-0 superblock screen (4096-token groups of 16 blocks; exact 0-FN, see super_detail above).
+    // Automatic for n_blocks >= 64; off => byte-identical W46A pipeline. NEFON_AVX512_SUPERBLOCKS=0 disables.
+    void set_superblocks(bool enabled) noexcept { super_enabled_ = enabled; }
+    bool superblocks() const noexcept { return super_enabled_; }
 
     // Zero-allocation single-layer Top-K query (provided reserve_capacity was called beforehand).
     // Returns number of indices written into out_top_idx (<= min(top_k, seq_len)).
@@ -2110,21 +2414,142 @@ public:
                               (seq_len > eff_topk) && pq.all_finite;
         const bool use_dyn_tau = use_skip && dynamic_tau_ && (mode != ScoreMode::VnniApprox);
 
+        // ---- Stage 2 heaps: reset before any Stage-2 work (W49 runs the seed wave before Stage-1) ----
+        for (int32_t t = 0; t < num_threads_; ++t) {
+            thread_heaps_[static_cast<size_t>(t)].clear();
+            thread_tokens_scored_[static_cast<size_t>(t)]  = 0;
+            thread_tokens_refined_[static_cast<size_t>(t)] = 0;
+            thread_blocks_skipped_[static_cast<size_t>(t)] = 0;
+        }
+
         int32_t active_count  = 0;
         int32_t skipped_count = 0;
         double  tau_lb        = -std::numeric_limits<double>::infinity();
+        int32_t super_skipped = 0;     // W49: children never read by Stage-1 (Stage-0 pruned their superblock)
+        int32_t seed_n        = 0;     // W49: the super path runs the seed wave before Stage-1
+        bool    use_super     = false; // W49
 
         if (!use_skip) {
             active_count = eff_blocks;
         } else {
-            // Parallel Stage-1 bound computation across all blocks (0 extra summary bytes!).
-            run_stage1_parallel(pq, summaries, seq_len, eff_blocks, include_eps_i4, bound_mode_);
+            // ---- W49 Stage 0a: superblock screen (16x fewer summaries, V-Cache resident) ----
+            int32_t n_super = 0;
+            const Avx512BlockSummary* supers = (super_enabled_ && eff_blocks >= kSuperMinBlocks)
+                ? superblock_view(summaries, eff_blocks, n_super) : nullptr;
+            use_super = (supers != nullptr);
+            if (use_super) {
+                run_stage1_parallel(pq, supers, n_super * kSuperChildren * block_size_, n_super,
+                                    include_eps_i4, bound_mode_, nullptr, /*summary_counts=*/true);
+                tau_lb = compute_static_tau_lb(n_super, eff_topk);   // LB_super <= every token in it: valid K-th LB
+                for (int32_t g = 0; g < n_super; ++g) {
+                    const double ub = block_ubs_[static_cast<size_t>(g)];
+                    const bool dead = block_cnts_[static_cast<size_t>(g)] > 0 && std::isfinite(tau_lb) &&
+                                      std::isfinite(ub) && ub < tau_lb;
+                    // pad: -1 = pruned, >= 0 = number of leading children already scored as seeds
+                    super_order_[static_cast<size_t>(g)] =
+                        {dead || !std::isfinite(ub) ? -std::numeric_limits<double>::infinity() : ub, g, dead ? -1 : 0};
+                }
+                // Nothing screenable, or a non-tail superblock is fail-closed (vaulted / NaN-scale child):
+                // keep the W46A flow so the scoring order - and with it the heap's behaviour around NaN
+                // scores - is unchanged. Production summaries are never fail-closed (is_vaulted=false).
+                bool usable = true;
+                for (int32_t g = 0; g < n_super; ++g) {
+                    const BlockOrder& so = super_order_[static_cast<size_t>(g)];
+                    if (so.blk == n_super - 1 || so.pad < 0) continue;   // tail group is fail-closed by design
+                    if (!std::isfinite(so.ub)) usable = false;
+                }
+                use_super = usable;   // false => W46A flow below (list = all blocks, legacy seed wave)
+                if (use_super) {
+                // Seed wave from the highest-UB superblocks' children (any blocks warm tau; 0-FN), then
+                // Stage 0b: the raised tau prunes every superblock whose UB falls below it.
+                const int32_t blk_need0 = std::max(1, (eff_topk + block_size_ - 1) / block_size_);
+                if (use_dyn_tau) {
+                    const int32_t target_seed = std::min(
+                        std::max(num_threads_, blk_need0 * 2),
+                        std::max(1, (eff_topk * 2 + block_size_ - 1) / block_size_ + num_threads_));
+                    int32_t alive_children = 0;
+                    for (int32_t g = 0; g < n_super; ++g) {
+                        if (super_order_[static_cast<size_t>(g)].pad >= 0) {
+                            alive_children += std::min((g + 1) * kSuperChildren, eff_blocks) - g * kSuperChildren;
+                        }
+                    }
+                    if (alive_children > target_seed * 2) {
+                        const int32_t S = std::min(n_super, (target_seed + kSuperChildren - 1) / kSuperChildren + 1);
+                        std::partial_sort(super_order_.begin(), super_order_.begin() + S, super_order_.begin() + n_super,
+                                          [](const BlockOrder& a, const BlockOrder& b) { return a.ub > b.ub; });
+                        for (int32_t r = 0; r < S && seed_n < target_seed; ++r) {
+                            BlockOrder& so = super_order_[static_cast<size_t>(r)];
+                            if (so.pad < 0) break;
+                            const int32_t b0 = so.blk * kSuperChildren;
+                            const int32_t b1 = std::min(b0 + kSuperChildren, eff_blocks);
+                            for (int32_t b = b0; b < b1 && seed_n < target_seed; ++b) {
+                                block_order_[static_cast<size_t>(seed_n++)] =
+                                    {std::numeric_limits<double>::infinity(), b, 0};
+                                ++so.pad;
+                            }
+                        }
+                    }
+                }
+                if (seed_n > 0) {
+                    run_stage2_parallel(pq, idx_k_bytes, seq_len, /*order_start=*/0, seed_n,
+                                        eff_topk, mode, /*use_order=*/true, /*use_dyn_tau=*/false,
+                                        /*chunk_override=*/1);
+                    seed_scores_.clear();
+                    bool any_nonfinite = false;
+                    for (int32_t t = 0; t < num_threads_; ++t) {
+                        for (const auto& tok : thread_heaps_[static_cast<size_t>(t)]) {
+                            if (!std::isfinite(tok.score)) { any_nonfinite = true; break; }
+                            seed_scores_.push_back(tok.score);
+                        }
+                        if (any_nonfinite) break;
+                    }
+                    if (!any_nonfinite && static_cast<int32_t>(seed_scores_.size()) >= eff_topk) {
+                        std::nth_element(seed_scores_.begin(), seed_scores_.begin() + (eff_topk - 1),
+                                         seed_scores_.end(), std::greater<float>());
+                        const double seed_tau = static_cast<double>(seed_scores_[static_cast<size_t>(eff_topk - 1)]);
+                        if (std::isfinite(seed_tau) && seed_tau > tau_lb) tau_lb = seed_tau;
+                    }
+                    tau_global_.store(tau_lb, std::memory_order_relaxed);
+                    for (int32_t r = 0; r < n_super; ++r) {
+                        BlockOrder& so = super_order_[static_cast<size_t>(r)];
+                        if (so.pad < 0) continue;
+                        const double ub = block_ubs_[static_cast<size_t>(so.blk)];
+                        if (std::isfinite(tau_lb) && std::isfinite(ub) && ub < tau_lb) { so.pad = -1; so.ub = -std::numeric_limits<double>::infinity(); }
+                    }
+                }
+                // Stage-1 list: children of alive superblocks minus the seed blocks; every other child gets
+                // count 0 so the static tau, the prune loop and the stats treat it as skipped (never read).
+                stage1_list_.clear();
+                for (int32_t r = 0; r < n_super; ++r) {
+                    const BlockOrder& so = super_order_[static_cast<size_t>(r)];
+                    const int32_t b0 = so.blk * kSuperChildren;
+                    const int32_t b1 = std::min(b0 + kSuperChildren, eff_blocks);
+                    if (so.pad < 0) {
+                        for (int32_t b = b0; b < b1; ++b) block_cnts_[static_cast<size_t>(b)] = 0;
+                        super_skipped += b1 - b0;
+                        continue;
+                    }
+                    for (int32_t b = b0 + so.pad; b < b1; ++b) stage1_list_.push_back(b);
+                    for (int32_t b = b0; b < b0 + so.pad; ++b) block_cnts_[static_cast<size_t>(b)] = 0;   // scored as seeds
+                }
+                }
+            }
+            // ---- Stage 1: Exact 0-FN Block Screening of the surviving children (all blocks when Stage-0 is off) ----
+            run_stage1_parallel(pq, summaries, seq_len,
+                                use_super ? static_cast<int32_t>(stage1_list_.size()) : eff_blocks,
+                                include_eps_i4, bound_mode_,
+                                use_super ? stage1_list_.data() : nullptr, /*summary_counts=*/false);
 
-            // Compute exact token-weighted static tau_lb (guaranteed <= true K-th score).
-            tau_lb = compute_static_tau_lb(eff_blocks, eff_topk);
+            // Compute exact token-weighted static tau_lb (guaranteed <= true K-th score). Pruned children
+            // carry count 0, so they are ignored; with Stage-0 both values are valid LBs => take the max.
+            const double tau1 = compute_static_tau_lb(eff_blocks, eff_topk);
+            tau_lb = use_super ? std::max(tau_lb, tau1) : tau1;
 
             // Strictly prune ONLY when ub_b < tau_lb (keeps exact ties & all fail-closed blocks!).
-            for (int32_t b = 0; b < eff_blocks; ++b) {
+            active_count = seed_n;                       // W49: seed blocks already sit in block_order_[0..seed_n)
+            const int32_t n_iter = use_super ? static_cast<int32_t>(stage1_list_.size()) : eff_blocks;
+            for (int32_t i = 0; i < n_iter; ++i) {
+                const int32_t b = use_super ? stage1_list_[static_cast<size_t>(i)] : i;
                 const uint32_t c = block_cnts_[static_cast<size_t>(b)];
                 if (c == 0) {
                     ++skipped_count;
@@ -2139,19 +2564,11 @@ public:
             }
         }
 
-        // ---- Stage 2: Multi-Threaded SIMD Scoring of ONLY Active Blocks ----
-        for (int32_t t = 0; t < num_threads_; ++t) {
-            thread_heaps_[static_cast<size_t>(t)].clear();
-            thread_tokens_scored_[static_cast<size_t>(t)]  = 0;
-            thread_tokens_refined_[static_cast<size_t>(t)] = 0;
-            thread_blocks_skipped_[static_cast<size_t>(t)] = 0;
-        }
 
         tau_global_.store(tau_lb, std::memory_order_relaxed);
 
         const int32_t blk_need = std::max(1, (eff_topk + block_size_ - 1) / block_size_);
-        int32_t seed_n = 0;
-        if (use_dyn_tau && active_count > 0) {
+        if (use_dyn_tau && active_count > 0 && !use_super) {   // W49: the super path seeded before Stage-1
             const int32_t target_seed = std::min(
                 std::max(num_threads_, blk_need * 2),
                 std::max(1, (eff_topk * 2 + block_size_ - 1) / block_size_ + num_threads_));
@@ -2171,8 +2588,7 @@ public:
                     });
             }
         }
-
-        if (seed_n > 0) {
+        if (seed_n > 0 && !use_super) {
             // Wave 1: 1 hot block per thread (~10 us) to jump tau_global straight to true K-th score!
             run_stage2_parallel(pq, idx_k_bytes, seq_len, /*order_start=*/0, seed_n,
                                 eff_topk, mode, /*use_order=*/true, /*use_dyn_tau=*/false,
@@ -2201,6 +2617,8 @@ public:
                     tau_global_.store(tau_lb, std::memory_order_relaxed);
                 }
             }
+        }
+        if (seed_n > 0) {
             // Wave 2: scan remaining blocks, dynamically skipping every ub_b < tau_global!
             run_stage2_parallel(pq, idx_k_bytes, seq_len, /*order_start=*/seed_n,
                                 active_count - seed_n, eff_topk, mode,
@@ -2250,6 +2668,7 @@ public:
             out_stats->total_blocks   = eff_blocks;
             out_stats->active_blocks  = final_active;
             out_stats->skipped_blocks = skipped_count;
+            out_stats->super_skipped_blocks = super_skipped;   // W49
             out_stats->total_tokens   = seq_len;
             out_stats->tokens_scored  = total_scored;
             out_stats->tokens_refined = total_refined;
@@ -2486,6 +2905,13 @@ private:
         }
     }
 
+    // W49: the heap front is the WORST retained entry; a NaN-scored entry at the front must never block
+    // finite candidates from entering (the `score >= worst` fast path), so report it as -inf.
+    static float heap_worst_score(const std::vector<ScoredToken>& heap) noexcept {
+        const float w = heap.front().score;
+        return std::isnan(w) ? -std::numeric_limits<float>::infinity() : w;
+    }
+
     static void raise_atomic_tau(std::atomic<double>& target, double cand) noexcept {
         if (!std::isfinite(cand)) return;
         double cur = target.load(std::memory_order_relaxed);
@@ -2655,6 +3081,9 @@ private:
         const bool use_dyn_tau = use_skip && dynamic_tau_ && (mode != ScoreMode::VnniApprox);
 
         int32_t active_blocks_cnt = 0;
+        int32_t seed_n            = 0;     // W49: the super path runs the seed wave before Stage-1
+        bool    use_super         = false; // W49
+        int32_t super_skipped     = 0;     // W49: per query, children never read by Stage-1
         for (int32_t qi = 0; qi < mg; ++qi) {
             batch_tau_global_[static_cast<size_t>(qi)].v.store(
                 -std::numeric_limits<double>::infinity(), std::memory_order_relaxed);
@@ -2679,6 +3108,19 @@ private:
         job_out_stride_     = out_stride_topk;
         job_out_cnt_        = out_cnt_grp;
 
+        // W46A job 3 inputs are published below; the heaps/counters are reset before any Stage-2 work because
+        // the W49 super path runs its seed wave before Stage-1.
+        for (int32_t t = 0; t < num_threads_; ++t) {
+            for (int32_t qi = 0; qi < mg; ++qi) {
+                thread_batch_heaps_[static_cast<size_t>(t)][static_cast<size_t>(qi)].clear();
+                thread_batch_skipped_[static_cast<size_t>(t)][static_cast<size_t>(qi)] = 0;
+            }
+            thread_tokens_scored_[static_cast<size_t>(t)]  = 0;
+            thread_tokens_refined_[static_cast<size_t>(t)] = 0;
+            batch_workers_[static_cast<size_t>(t)]->scored  = 0;          // W46A: private, accumulated over seed + main wave
+            batch_workers_[static_cast<size_t>(t)]->refined = 0;
+        }
+
         if (!use_skip) {
             active_blocks_cnt = eff_blocks;
             for (int32_t qi = 0; qi < mg; ++qi) {
@@ -2688,21 +3130,168 @@ private:
                 }
             }
         } else {
+            // ---- W49 Stage 0a: superblock screen (16x fewer summaries, V-Cache resident) ----
+            int32_t n_super = 0;
+            const Avx512BlockSummary* supers = (super_enabled_ && eff_blocks >= kSuperMinBlocks)
+                ? superblock_view(summaries, eff_blocks, n_super) : nullptr;
+            use_super = (supers != nullptr);
+            if (use_super) {
+                job_batch_q_        = mg;
+                job_summaries_      = supers;
+                job_seq_len_        = n_super * kSuperChildren * block_size_;
+                job_include_eps_i4_ = include_eps_i4;
+                job_bound_mode_     = bound_mode_;
+                job_eff_blocks_     = n_super;
+                job_block_list_     = nullptr;
+                job_use_summary_counts_ = true;
+                dispatch_and_wait(JobKind::BatchStage1, n_super);
+                job_use_summary_counts_ = false;
+                // W46A job 1 on the superblocks: per-query static tau0 (LB_super <= every token in it).
+                dispatch_and_wait(JobKind::BatchStaticTau, mg);
+                // super_order_[g] = {max finite ub over the queries that need it, g, pad: -1 pruned / >=0 seed children}
+                for (int32_t g = 0; g < n_super; ++g) {
+                    // needed iff at least one query cannot skip it; ub = max finite ub over those queries
+                    bool needed = false;
+                    double mx = -std::numeric_limits<double>::infinity();
+                    if (block_cnts_[static_cast<size_t>(g)] > 0) {
+                        for (int32_t qi = 0; qi < mg; ++qi) {
+                            const double ub = batch_ubs_[static_cast<size_t>(qi) * batch_pitch_ + g];
+                            const double t  = batch_tau_global_[static_cast<size_t>(qi)].v.load(std::memory_order_relaxed);
+                            const bool can_skip = std::isfinite(t) && std::isfinite(ub) && ub < t;
+                            if (!can_skip) {
+                                needed = true;
+                                if (std::isfinite(ub) && ub > mx) mx = ub;
+                            }
+                        }
+                    }
+                    super_order_[static_cast<size_t>(g)] = {mx, g, needed ? 0 : -1};
+                }
+                // Nothing screenable, or a non-tail superblock is fail-closed (vaulted / NaN-scale child):
+                // keep the W46A flow so the scoring order - and with it the heap's behaviour around NaN
+                // scores - is unchanged. Production summaries are never fail-closed (is_vaulted=false).
+                bool usable = true;
+                for (int32_t g = 0; g < n_super; ++g) {
+                    const BlockOrder& so = super_order_[static_cast<size_t>(g)];
+                    if (so.blk == n_super - 1 || so.pad < 0) continue;   // tail group is fail-closed by design
+                    if (!std::isfinite(so.ub)) usable = false;
+                }
+                use_super = usable;   // false => W46A flow below (list = all blocks, legacy seed wave)
+                if (use_super) {
+                // Seed wave from the highest-UB superblocks' children (any blocks warm tau; 0-FN), then
+                // Stage 0b: the raised per-query taus prune every superblock all queries can skip.
+                const int32_t blk_need0 = std::max(1, (eff_topk + block_size_ - 1) / block_size_);
+                if (use_dyn_tau) {
+                    const int32_t target_seed = std::min(
+                        std::max(num_threads_, blk_need0 * 2),
+                        std::max(1, (eff_topk * 2 + block_size_ - 1) / block_size_ + num_threads_));
+                    int32_t alive_children = 0;
+                    for (int32_t g = 0; g < n_super; ++g) {
+                        if (super_order_[static_cast<size_t>(g)].pad >= 0) {
+                            alive_children += std::min((g + 1) * kSuperChildren, eff_blocks) - g * kSuperChildren;
+                        }
+                    }
+                    if (alive_children > target_seed * 2) {
+                        const int32_t S = std::min(n_super, (target_seed + kSuperChildren - 1) / kSuperChildren + 1);
+                        std::partial_sort(super_order_.begin(), super_order_.begin() + S, super_order_.begin() + n_super,
+                                          [](const BlockOrder& a, const BlockOrder& b) { return a.ub > b.ub; });
+                        for (int32_t r = 0; r < S && seed_n < target_seed; ++r) {
+                            BlockOrder& so = super_order_[static_cast<size_t>(r)];
+                            if (so.pad < 0) break;
+                            const int32_t b0 = so.blk * kSuperChildren;
+                            const int32_t b1 = std::min(b0 + kSuperChildren, eff_blocks);
+                            for (int32_t b = b0; b < b1 && seed_n < target_seed; ++b) {
+                                block_order_[static_cast<size_t>(seed_n)] =
+                                    {std::numeric_limits<double>::infinity(), b, 0};
+                                // BatchStage2 skips a (query, block) when batch_ubs_ < tau even with dyn-tau off:
+                                // seed blocks have no Stage-1 bound yet, so pin them to +inf for every query.
+                                for (int32_t qi = 0; qi < mg; ++qi) {
+                                    batch_ubs_[static_cast<size_t>(qi) * batch_pitch_ + b] = std::numeric_limits<double>::infinity();
+                                }
+                                ++seed_n;
+                                ++so.pad;
+                            }
+                        }
+                    }
+                }
+                if (seed_n > 0) {
+                    job_batch_q_     = mg;
+                    job_idx_k_bytes_ = idx_k_bytes;
+                    job_seq_len_     = seq_len;
+                    job_topk_        = eff_topk;
+                    job_mode_        = mode;
+                    job_use_order_   = true;
+                    job_order_start_    = 0;
+                    job_use_dyn_tau_    = false;
+                    job_chunk_override_ = 1;
+                    dispatch_and_wait(JobKind::BatchStage2, seed_n);
+                    for (int32_t qi = 0; qi < mg; ++qi) {
+                        if (!batch_pqs_[static_cast<size_t>(qi)].all_finite) continue;
+                        seed_scores_.clear();
+                        bool bad = false;
+                        for (int32_t t = 0; t < num_threads_; ++t) {
+                            for (const auto& tok : thread_batch_heaps_[static_cast<size_t>(t)][static_cast<size_t>(qi)]) {
+                                if (!std::isfinite(tok.score)) { bad = true; break; }
+                                seed_scores_.push_back(tok.score);
+                            }
+                            if (bad) break;
+                        }
+                        if (!bad && static_cast<int32_t>(seed_scores_.size()) >= eff_topk) {
+                            std::nth_element(seed_scores_.begin(), seed_scores_.begin() + (eff_topk - 1),
+                                             seed_scores_.end(), std::greater<float>());
+                            const double stau = static_cast<double>(seed_scores_[static_cast<size_t>(eff_topk - 1)]);
+                            raise_atomic_tau(batch_tau_global_[static_cast<size_t>(qi)].v, stau);
+                        }
+                    }
+                    for (int32_t r = 0; r < n_super; ++r) {
+                        BlockOrder& so = super_order_[static_cast<size_t>(r)];
+                        if (so.pad < 0) continue;
+                        bool dead = (block_cnts_[static_cast<size_t>(so.blk)] > 0);
+                        for (int32_t qi = 0; qi < mg && dead; ++qi) {
+                            const double ub = batch_ubs_[static_cast<size_t>(qi) * batch_pitch_ + so.blk];
+                            const double t  = batch_tau_global_[static_cast<size_t>(qi)].v.load(std::memory_order_relaxed);
+                            if (!(std::isfinite(t) && std::isfinite(ub) && ub < t)) dead = false;
+                        }
+                        if (dead) { so.pad = -1; so.ub = -std::numeric_limits<double>::infinity(); }
+                    }
+                }
+                // Stage-1 list: children of alive superblocks minus the seed blocks; every other child gets
+                // count 0 so the static tau, the prune job and the stats treat it as skipped (never read).
+                stage1_list_.clear();
+                for (int32_t r = 0; r < n_super; ++r) {
+                    const BlockOrder& so = super_order_[static_cast<size_t>(r)];
+                    const int32_t b0 = so.blk * kSuperChildren;
+                    const int32_t b1 = std::min(b0 + kSuperChildren, eff_blocks);
+                    if (so.pad < 0) {
+                        for (int32_t b = b0; b < b1; ++b) block_cnts_[static_cast<size_t>(b)] = 0;
+                        super_skipped += b1 - b0;
+                        continue;
+                    }
+                    for (int32_t b = b0 + so.pad; b < b1; ++b) stage1_list_.push_back(b);
+                    for (int32_t b = b0; b < b0 + so.pad; ++b) block_cnts_[static_cast<size_t>(b)] = 0;   // scored as seeds
+                }
+                }
+            }
+            // ---- W46A jobs on the surviving children (all blocks when Stage-0 is off) ----
             job_batch_q_        = mg;
             job_summaries_      = summaries;
             job_seq_len_        = seq_len;
             job_include_eps_i4_ = include_eps_i4;
             job_bound_mode_     = bound_mode_;
-            dispatch_and_wait(JobKind::BatchStage1, eff_blocks);
+            job_eff_blocks_     = eff_blocks;
+            job_block_list_     = use_super ? stage1_list_.data() : nullptr;
+            job_use_summary_counts_ = false;
+            const int32_t n_iter = use_super ? static_cast<int32_t>(stage1_list_.size()) : eff_blocks;
+            dispatch_and_wait(JobKind::BatchStage1, n_iter);
 
             // W46A job 1 (replaces the serial per-query static tau): whole queries per worker, each
-            // with its private TauEntry[eff_blocks]; per-query tau published through batch_tau_global_.
+            // with its private TauEntry[eff_blocks]; per-query tau raised through batch_tau_global_.
             dispatch_and_wait(JobKind::BatchStaticTau, mg);
 
-            // W46A job 2 (replaces the serial block prune): contiguous block ranges per worker with
-            // private skip[16] and ordered survivor lists; the caller concatenates the ranges in
-            // range order (== ascending b, byte-identical block_order_) and sums the skip counts.
-            const int32_t Pp = dispatch_and_wait(JobKind::BatchPrune, eff_blocks);
+            // W46A job 2 (replaces the serial block prune): contiguous ranges per worker with private
+            // skip[16] and ordered survivor lists; the caller concatenates the ranges in range order
+            // (== ascending b, byte-identical block_order_) and sums the skip counts.
+            const int32_t Pp = dispatch_and_wait(JobKind::BatchPrune, n_iter);
+            active_blocks_cnt = seed_n;                       // W49: seed blocks already sit in block_order_[0..seed_n)
             for (int32_t t = 0; t < Pp; ++t) {
                 const BatchWorker& w = *batch_workers_[static_cast<size_t>(t)];
                 if (w.n_order > 0) {
@@ -2716,22 +3305,12 @@ private:
                 for (int32_t t = 0; t < Pp; ++t) s += batch_workers_[static_cast<size_t>(t)]->skip[static_cast<size_t>(qi)];
                 batch_static_skipped_[static_cast<size_t>(qi)] = s;
             }
+            job_block_list_ = nullptr;
         }
 
-        for (int32_t t = 0; t < num_threads_; ++t) {
-            for (int32_t qi = 0; qi < mg; ++qi) {
-                thread_batch_heaps_[static_cast<size_t>(t)][static_cast<size_t>(qi)].clear();
-                thread_batch_skipped_[static_cast<size_t>(t)][static_cast<size_t>(qi)] = 0;
-            }
-            thread_tokens_scored_[static_cast<size_t>(t)]  = 0;
-            thread_tokens_refined_[static_cast<size_t>(t)] = 0;
-            batch_workers_[static_cast<size_t>(t)]->scored  = 0;          // W46A: private, accumulated over seed + main wave
-            batch_workers_[static_cast<size_t>(t)]->refined = 0;
-        }
 
         const int32_t blk_need = std::max(1, (eff_topk + block_size_ - 1) / block_size_);
-        int32_t seed_n = 0;
-        if (use_dyn_tau && active_blocks_cnt > 0) {
+        if (use_dyn_tau && active_blocks_cnt > 0 && !use_super) {   // W49: the super path seeded before Stage-1
             const int32_t target_seed = std::min(
                 std::max(num_threads_, blk_need * 2),
                 std::max(1, (eff_topk * 2 + block_size_ - 1) / block_size_ + num_threads_));
@@ -2753,7 +3332,7 @@ private:
         job_mode_        = mode;
         job_use_order_   = use_skip;
 
-        if (seed_n > 0) {
+        if (seed_n > 0 && !use_super) {   // W49: the super path already ran its seed wave
             job_order_start_    = 0;
             job_use_dyn_tau_    = false;
             job_chunk_override_ = 1;
@@ -2778,6 +3357,12 @@ private:
                 }
             }
 
+            job_order_start_    = seed_n;
+            job_use_dyn_tau_    = true;
+            job_chunk_override_ = 0;
+            dispatch_and_wait(JobKind::BatchStage2, active_blocks_cnt - seed_n);
+        } else if (seed_n > 0) {
+            // W49 super path: the seed wave already ran before Stage-1; scan the rest with dynamic pruning.
             job_order_start_    = seed_n;
             job_use_dyn_tau_    = true;
             job_chunk_override_ = 0;
@@ -2822,6 +3407,7 @@ private:
             if (out_agg_stats) {
                 out_agg_stats->total_blocks   += eff_blocks;
                 out_agg_stats->skipped_blocks += skip_qi;
+                out_agg_stats->super_skipped_blocks += super_skipped;   // W49
                 out_agg_stats->active_blocks  += std::max(0, eff_blocks - skip_qi);
                 out_agg_stats->total_tokens   += seq_len;
                 out_agg_stats->top_count      += out_n;
@@ -2837,19 +3423,23 @@ private:
         const int32_t total = job_total_items_;
         const int32_t chunk = std::max(16, total / (num_threads_ * 4 + 1));
         const BoundMode bmode = job_bound_mode_;
+        const int32_t* list   = job_block_list_;          // W49: optional survivor list (null = 0..n-1)
+        const bool sum_counts = job_use_summary_counts_;  // W49: superblock pass takes counts from the summaries
         for (;;) {
             const int32_t start = work_cursor_.fetch_add(chunk, std::memory_order_relaxed);
             if (start >= total) break;
             const int32_t end = std::min(total, start + chunk);
-            for (int32_t b = start; b < end; ++b) {
+            for (int32_t i = start; i < end; ++i) {
+                const int32_t b = list ? list[i] : i;
 #if defined(__GNUC__) || defined(__clang__)
-                if (b + 2 < end) __builtin_prefetch(job_summaries_ + b + 2, 0, 1);
+                if (i + 2 < end) __builtin_prefetch(job_summaries_ + (list ? list[i + 2] : i + 2), 0, 1);
 #endif
                 const int64_t tok_start = static_cast<int64_t>(b) * block_size_;
                 const int64_t tok_rem   = static_cast<int64_t>(job_seq_len_) - tok_start;
-                const uint32_t valid_c  = tok_rem > 0
-                                              ? static_cast<uint32_t>(std::min<int64_t>(tok_rem, block_size_))
-                                              : 0u;
+                const uint32_t valid_c  = sum_counts
+                    ? std::min<uint32_t>(job_summaries_[b].valid_count,
+                                         static_cast<uint32_t>(kSuperChildren) * static_cast<uint32_t>(block_size_))
+                    : (tok_rem > 0 ? static_cast<uint32_t>(std::min<int64_t>(tok_rem, block_size_)) : 0u);
                 block_cnts_[static_cast<size_t>(b)] = valid_c;
                 if (valid_c == 0) {
                     block_lbs_[static_cast<size_t>(b)] = -std::numeric_limits<double>::infinity();
@@ -2863,27 +3453,30 @@ private:
             }
         }
     }
-
     void execute_batch_stage1_worker(int32_t /*tid*/) noexcept {
         const int32_t total = job_total_items_;
         const int32_t mg    = job_batch_q_;
-        // W46A: chunk rounded up to a multiple of 8 blocks so that two workers never write the
-        // same 64-B LB/UB line (row pitch is a multiple of 8 doubles).
+        // W46A: chunk rounded up to a multiple of 8 blocks so that two workers never write the same
+        // 64-B LB/UB line (row pitch is a multiple of 8 doubles).
         const int32_t chunk = (std::max(16, total / (num_threads_ * 4 + 1)) + 7) & ~7;
         const BoundMode bmode = job_bound_mode_;
+        const int32_t* list   = job_block_list_;          // W49
+        const bool sum_counts = job_use_summary_counts_;  // W49
         for (;;) {
             const int32_t start = work_cursor_.fetch_add(chunk, std::memory_order_relaxed);
             if (start >= total) break;
             const int32_t end = std::min(total, start + chunk);
-            for (int32_t b = start; b < end; ++b) {
+            for (int32_t i = start; i < end; ++i) {
+                const int32_t b = list ? list[i] : i;
 #if defined(__GNUC__) || defined(__clang__)
-                if (b + 2 < end) __builtin_prefetch(job_summaries_ + b + 2, 0, 1);
+                if (i + 2 < end) __builtin_prefetch(job_summaries_ + (list ? list[i + 2] : i + 2), 0, 1);
 #endif
                 const int64_t tok_start = static_cast<int64_t>(b) * block_size_;
                 const int64_t tok_rem   = static_cast<int64_t>(job_seq_len_) - tok_start;
-                const uint32_t valid_c  = tok_rem > 0
-                                              ? static_cast<uint32_t>(std::min<int64_t>(tok_rem, block_size_))
-                                              : 0u;
+                const uint32_t valid_c  = sum_counts
+                    ? std::min<uint32_t>(job_summaries_[b].valid_count,
+                                         static_cast<uint32_t>(kSuperChildren) * static_cast<uint32_t>(block_size_))
+                    : (tok_rem > 0 ? static_cast<uint32_t>(std::min<int64_t>(tok_rem, block_size_)) : 0u);
                 block_cnts_[static_cast<size_t>(b)] = valid_c;
                 if (valid_c == 0) {
                     for (int32_t qi = 0; qi < mg; ++qi) {
@@ -2918,7 +3511,9 @@ private:
             const double t = batch_pqs_[static_cast<size_t>(qi)].all_finite
                 ? compute_static_tau_lb_into(tau, batch_lbs_.data() + static_cast<size_t>(qi) * pitch, eff_blocks, eff_topk)
                 : -std::numeric_limits<double>::infinity();
-            batch_tau_global_[static_cast<size_t>(qi)].v.store(t, std::memory_order_relaxed);
+            // W49: monotone raise (identical to the former store: tau starts at -inf; with superblocks the
+            // seed wave may already have raised it, and both values are valid K-th-score lower bounds).
+            raise_atomic_tau(batch_tau_global_[static_cast<size_t>(qi)].v, t);
         }
     }
 
@@ -2930,10 +3525,12 @@ private:
         const int32_t P = job_workers_, mg = job_batch_q_, pitch = job_pitch_;
         BatchWorker& w = *batch_workers_[static_cast<size_t>(tid)];
         BlockOrder* order = w.order_buf.as<BlockOrder>();
+        const int32_t* list = job_block_list_;     // W49: optional survivor list (null = 0..n-1)
         w.skip.fill(0);
         w.n_order = 0;
         range_for(tid, P, job_total_items_, w.range_lo, w.range_hi);
-        for (int32_t b = w.range_lo; b < w.range_hi; ++b) {
+        for (int32_t i = w.range_lo; i < w.range_hi; ++i) {
+            const int32_t b = list ? list[i] : i;
             if (block_cnts_[static_cast<size_t>(b)] == 0) {
                 for (int32_t qi = 0; qi < mg; ++qi) ++w.skip[static_cast<size_t>(qi)];
                 continue;
@@ -3011,12 +3608,12 @@ private:
                             heap_push_topk(heap, top_k, blk_scores[t], static_cast<int32_t>(tok_start + t));
                         }
                     } else {
-                        float worst = heap.front().score;
+                        float worst = heap_worst_score(heap);
                         for (int32_t t = 0; t < cnt; ++t) {
                             const float sc = blk_scores[t];
                             if (sc >= worst) {
                                 heap_push_topk(heap, top_k, sc, static_cast<int32_t>(tok_start + t));
-                                worst = heap.front().score;
+                                worst = heap_worst_score(heap);
                             }
                         }
                     }
@@ -3031,12 +3628,12 @@ private:
                             heap_push_topk(heap, top_k, blk_scores[t], static_cast<int32_t>(tok_start + t));
                         }
                     } else {
-                        float worst = heap.front().score;
+                        float worst = heap_worst_score(heap);
                         for (int32_t t = 0; t < cnt; ++t) {
                             const float sc = blk_scores[t];
                             if (sc >= worst) {
                                 heap_push_topk(heap, top_k, sc, static_cast<int32_t>(tok_start + t));
-                                worst = heap.front().score;
+                                worst = heap_worst_score(heap);
                             }
                         }
                     }
@@ -3176,11 +3773,11 @@ private:
                                 heap_push_topk(h, top_k, blk_scores[t], static_cast<int32_t>(tok_start + t));
                             }
                         } else {
-                            float worst = h.front().score;
+                            float worst = heap_worst_score(h);
                             for (int32_t t = 0; t < cnt; ++t) {
                                 if (blk_scores[t] >= worst) {
                                     heap_push_topk(h, top_k, blk_scores[t], static_cast<int32_t>(tok_start + t));
-                                    worst = h.front().score;
+                                    worst = heap_worst_score(h);
                                 }
                             }
                         }
@@ -3202,11 +3799,11 @@ private:
                                 heap_push_topk(h, top_k, blk_scores[t], static_cast<int32_t>(tok_start + t));
                             }
                         } else {
-                            float worst = h.front().score;
+                            float worst = heap_worst_score(h);
                             for (int32_t t = 0; t < cnt; ++t) {
                                 if (blk_scores[t] >= worst) {
                                     heap_push_topk(h, top_k, blk_scores[t], static_cast<int32_t>(tok_start + t));
-                                    worst = h.front().score;
+                                    worst = heap_worst_score(h);
                                 }
                             }
                         }
@@ -3375,12 +3972,16 @@ private:
                              int32_t seq_len,
                              int32_t n_blocks,
                              bool include_eps_i4,
-                             BoundMode bmode) noexcept {
+                             BoundMode bmode,
+                             const int32_t* list = nullptr,       // W49: evaluate list[0..n_blocks) (null = 0..n_blocks-1)
+                             bool summary_counts = false) noexcept {   // W49: counts from summary.valid_count
         job_pq_             = &pq;
         job_summaries_      = summaries;
         job_seq_len_        = seq_len;
         job_include_eps_i4_ = include_eps_i4;
         job_bound_mode_     = bmode;
+        job_block_list_     = list;
+        job_use_summary_counts_ = summary_counts;
         dispatch_and_wait(JobKind::Stage1, n_blocks);
     }
 
@@ -3456,6 +4057,7 @@ private:
     bool      spin_wait_       = false;
     uint32_t  spin_polls_      = 0;      // W46A: 0 = park (default), >0 = spin up to K PAUSE polls then park
     bool      dynamic_tau_     = true;
+    bool      super_enabled_   = true;   // W49
     BoundMode bound_mode_      = BoundMode::SubsetNorm15;
 
     // Pre-allocated scratch buffers (zero allocations in steady-state decode!)
@@ -3464,6 +4066,8 @@ private:
     std::vector<uint32_t>                              block_cnts_;
     std::vector<TauEntry>                              tau_entries_;
     std::vector<BlockOrder>                            block_order_;
+    std::vector<int32_t>                               stage1_list_;        // W49: children evaluated by Stage-1
+    std::vector<BlockOrder>                            super_order_;        // W49: {ub, superblock g, dead}
     std::vector<float>                                 seed_scores_;
     std::vector<std::vector<ScoredToken>>              thread_heaps_;
     std::vector<ScoredToken>                           merged_heap_;
@@ -3507,6 +4111,8 @@ private:
     const PreparedQuery*      job_pq_             = nullptr;
     const uint8_t*            job_idx_k_bytes_    = nullptr;
     const Avx512BlockSummary* job_summaries_      = nullptr;
+    const int32_t*            job_block_list_     = nullptr;  // W49: Stage-1/Prune iterate list[0..n) (null = 0..n-1)
+    bool                      job_use_summary_counts_ = false; // W49: valid_c from summary.valid_count (superblocks)
     int32_t                   job_pitch_          = 0;     // W46A: == batch_pitch_ for this group
     int32_t                   job_workers_        = 1;     // W46A: effective P of the current dispatch (1 on the inline path)
     int32_t                   job_out_stride_     = 0;     // W46A: BatchMerge outputs (published before dispatch)

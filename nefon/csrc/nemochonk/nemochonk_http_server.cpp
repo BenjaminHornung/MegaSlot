@@ -36,6 +36,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace hf {
@@ -1773,7 +1774,8 @@ NemoChonkHttpServer::NemoChonkHttpServer(
       pinned_lora_(cfg.pinned_lora),
       living_core_(cfg_.living_core_dir, cfg_.living_core_readonly),
       gpu_telemetry_(cfg_.gpu_telemetry_file, cfg_.living_core_dir,
-                     engine_.is_initialized() ? engine_.pci_bus_id() : std::string{})
+                     engine_.is_initialized() ? engine_.pci_bus_id() : std::string{}),
+      hetero_runner_enabled_(parse_hetero_batch_runner_env())
 {
     if (pinned_lora_.empty()) {
         if (const char* lp = hf::env::get("NEFON_LORA_PINNED"); lp && lp[0] != '\0') {
@@ -2128,6 +2130,7 @@ void NemoChonkHttpServer::stop() {
     stop_requested_.store(true);
     turn_gate_.notify_stop();
     batch_cohorts_.notify_all();
+    stop_hetero_batch_runner();
     live_monitor_.notify_stop();
     gpu_telemetry_.stop();
     if (void* p = svr_ptr_.load(std::memory_order_acquire)) {
@@ -2443,6 +2446,1082 @@ NemoChonkHttpServer::EffortResolution NemoChonkHttpServer::resolve_effort_for_re
     return er;
 }
 
+// ============================================================================
+// Wave-48B: HeteroBatchRunner — true heterogeneous continuous batching
+// Runs on its own server worker thread. All engine mutation happens under a
+// PriorityTurnGate lease, so legacy solo / /api/warm / ineligible fallback
+// requests can never overlap the batch runner on the GPU.
+// ============================================================================
+class NemoChonkHttpServer::HeteroBatchRunner {
+public:
+    struct Options {
+        int max_slots = 4;
+        int slot_cap = 0;
+        int prefill_chunk_tokens = 1024;
+        int mailbox_capacity = 64;
+        int mailbox_resume_watermark = 16;
+    };
+
+    struct Request {
+        uint64_t rid = 0;
+        std::vector<int64_t> prompt;
+        NemoChonkGenParams params;
+        uint64_t rng_state = 0;
+        int max_new = 0;
+        bool greedy = true;
+        bool has_tools = false;
+        bool start_in_think = false;
+        std::vector<int32_t> bias_ids;
+        std::vector<float> bias_vals;
+    };
+
+    HeteroBatchRunner(NemoChonkHttpServer& owner, Options opt)
+        : owner_(owner), opt_(normalize_options(opt)),
+          scheduler_(make_scheduler_options(opt_)) {}
+
+    ~HeteroBatchRunner() { stop(); }
+
+    HeteroBatchRunner(const HeteroBatchRunner&) = delete;
+    HeteroBatchRunner& operator=(const HeteroBatchRunner&) = delete;
+
+    void start() {
+        std::lock_guard<std::mutex> lk(stop_mtx_);
+        if (!thread_.joinable()) {
+            thread_ = std::thread([this]() { run_loop(); });
+        }
+    }
+
+    void stop() {
+        std::lock_guard<std::mutex> lk(stop_mtx_);
+        if (stop_called_) return;
+        stop_called_ = true;
+        stop_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> qlk(mu_);
+            for (const auto& mb : live_mailboxes_) {
+                if (mb) mb->request_abort();
+            }
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+        // Sweep any queued jobs that never reached a slot.
+        {
+            std::lock_guard<std::mutex> qlk(mu_);
+            for (const auto& mb : live_mailboxes_) {
+                if (!mb || mb->finished()) continue;
+                HeteroFinishInfo fi;
+                fi.finish_reason = "stop";
+                fi.aborted = true;
+                fi.error = "server stopping";
+                mb->set_finished(std::move(fi));
+            }
+            live_mailboxes_.clear();
+            pending_.clear();
+        }
+        jobs_.clear();
+        scheduler_.reset();
+    }
+
+    bool submit(Request&& req, std::shared_ptr<SlotMailbox>& out_mailbox) {
+        if (stop_.load(std::memory_order_acquire)) return false;
+        auto mb = std::make_shared<SlotMailbox>(
+            static_cast<size_t>(opt_.mailbox_capacity),
+            static_cast<size_t>(opt_.mailbox_resume_watermark));
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_.load(std::memory_order_acquire) || pending_.size() >= kMaxPending) {
+                return false;
+            }
+            if (owner_.engine_.has_any_runtime_lora()) {
+                if (lora_phase_locked_ && lora_expect_think_ != req.start_in_think) {
+                    return false;
+                }
+                lora_phase_locked_ = true;
+                lora_expect_think_ = req.start_in_think;
+            }
+            Pending p;
+            p.req = std::move(req);
+            p.mailbox = mb;
+            p.enq_tp = std::chrono::steady_clock::now();
+            pending_.push_back(std::move(p));
+            live_mailboxes_.insert(mb);
+        }
+        cv_.notify_all();
+        out_mailbox = std::move(mb);
+        return true;
+    }
+
+    bool stopping() const noexcept { return stop_.load(std::memory_order_acquire); }
+    bool have_work() {
+        if (!jobs_.empty() || scheduler_.pending_count() > 0 || scheduler_.occupied_slots() > 0) {
+            return true;
+        }
+        for (const auto& s : active_) {
+            if (s) return true;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        return !pending_.empty();
+    }
+
+private:
+    static constexpr size_t kMaxPending = 32;
+    using Clock = std::chrono::steady_clock;
+
+    static Options normalize_options(Options o) {
+        o.max_slots = std::clamp(o.max_slots, 1, HeteroBatchScheduler::kMaxSlots);
+        o.prefill_chunk_tokens = std::clamp(o.prefill_chunk_tokens, 512, 2048);
+        o.mailbox_capacity = std::clamp(o.mailbox_capacity, 8, 1024);
+        o.mailbox_resume_watermark =
+            std::clamp(o.mailbox_resume_watermark, 1, std::max(1, o.mailbox_capacity - 1));
+        return o;
+    }
+
+    static HeteroBatchScheduler::Options make_scheduler_options(const Options& o) {
+        HeteroBatchScheduler::Options so;
+        so.max_slots = o.max_slots;
+        so.prefill_chunk_tokens = o.prefill_chunk_tokens;
+        so.srpt_aging_ms = 2000;
+        return so;
+    }
+
+    static double ms_between(Clock::time_point a, Clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    }
+
+    struct Pending {
+        Request req;
+        std::shared_ptr<SlotMailbox> mailbox;
+        Clock::time_point enq_tp{};
+    };
+
+    struct ActiveSlot {
+        Request req;
+        std::shared_ptr<SlotMailbox> mailbox;
+        int slot = -1;
+        int suffix_len = 0;
+        int64_t pending_input = 0;
+        int emitted = 0;
+        int max_new = 0;
+        bool greedy = true;
+        uint64_t rng = 0;
+        bool prefill_done = false;
+        double prefill_ms = 0.0;
+        Clock::time_point enq_tp{};
+        Clock::time_point admit_tp{};
+        Clock::time_point prefill_start_tp{};
+        Clock::time_point decode_start_tp{};
+        uint64_t steps = 0;
+        int observed_batch = 1;
+        bool has_deferred = false;
+        int64_t deferred_tok = -1;
+        std::shared_ptr<const TokenLogprobEntry> deferred_lp;
+        bool finish_after_deferred = false;
+        std::vector<int32_t> bias_ids;
+        std::vector<float> bias_vals;
+        std::unordered_map<int32_t, int32_t> pen_counts;
+        std::vector<int32_t> pen_ids;
+        std::vector<int32_t> pen_counts_vec;
+    };
+
+    NemoChonkHttpServer& owner_;
+    Options opt_;
+    HeteroBatchScheduler scheduler_;
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::atomic<bool> stop_{false};
+    std::deque<Pending> pending_;
+    std::unordered_set<std::shared_ptr<SlotMailbox>> live_mailboxes_;
+    bool lora_phase_locked_ = false;
+    bool lora_expect_think_ = false;
+
+    // Runner-thread-only state.
+    std::unordered_map<uint64_t, Pending> jobs_;
+    std::array<std::unique_ptr<ActiveSlot>, HeteroBatchScheduler::kMaxSlots> active_{};
+
+    std::mutex stop_mtx_;
+    std::thread thread_;
+    bool stop_called_ = false;
+
+    void finish_unadmitted_mailbox(const std::shared_ptr<SlotMailbox>& mb, bool aborted,
+                                   const char* err = nullptr) {
+        if (!mb) return;
+        HeteroFinishInfo fi;
+        fi.finish_reason = "stop";
+        fi.aborted = aborted;
+        if (err && err[0]) fi.error = err;
+        mb->set_finished(std::move(fi));
+        std::lock_guard<std::mutex> lk(mu_);
+        live_mailboxes_.erase(mb);
+    }
+
+    void finalize_slot(int slot, const char* reason, bool aborted, bool preempted = false,
+                       const std::string& error = {}) {
+        if (slot < 0 || slot >= HeteroBatchScheduler::kMaxSlots) return;
+        auto& ptr = active_[static_cast<size_t>(slot)];
+        if (!ptr) {
+            scheduler_.finish_slot(slot);
+            return;
+        }
+        ActiveSlot& s = *ptr;
+        HeteroFinishInfo fi;
+        fi.finish_reason = (reason && reason[0]) ? reason : "stop";
+        fi.error = error;
+        fi.aborted = aborted;
+        fi.preempted = preempted;
+        fi.queue_ms = ms_between(s.enq_tp, s.admit_tp);
+        if (s.prefill_done) {
+            fi.prefill_ms = s.prefill_ms;
+            fi.decode_ms = ms_between(s.decode_start_tp, Clock::now());
+        }
+        fi.batch_size = std::max(1, s.observed_batch);
+        fi.batch_steps = s.steps;
+        fi.batch_shared_prefix_len = 0;
+        fi.prefix_hit = 0;
+        fi.final_rng = s.rng;
+        fi.has_final_rng = true;
+        s.mailbox->set_finished(std::move(fi));
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            live_mailboxes_.erase(s.mailbox);
+        }
+        scheduler_.finish_slot(slot);
+        ptr.reset();
+    }
+
+    bool any_active() const noexcept {
+        for (const auto& s : active_) {
+            if (s) return true;
+        }
+        return false;
+    }
+
+    bool drain_and_admit() {
+        std::deque<Pending> incoming;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            incoming.swap(pending_);
+        }
+        bool progress = false;
+        for (auto& p : incoming) {
+            if (!p.mailbox || stop_.load(std::memory_order_acquire) ||
+                p.mailbox->abort_requested() || p.mailbox->stop_requested()) {
+                if (p.mailbox) {
+                    finish_unadmitted_mailbox(
+                        p.mailbox,
+                        stop_.load(std::memory_order_acquire) || p.mailbox->abort_requested(),
+                        (stop_.load(std::memory_order_acquire) || p.mailbox->abort_requested())
+                            ? "cancelled before admission" : nullptr);
+                }
+                continue;
+            }
+            const uint64_t rid = p.req.rid;
+            const int prompt_tokens = static_cast<int>(p.req.prompt.size());
+            const RequestPriority prio = p.req.params.priority;
+            const Clock::time_point enq_tp = p.enq_tp;
+            if (jobs_.find(rid) != jobs_.end()) {
+                // rids are unique per request; never leave a consumer waiting on a
+                // mailbox that would never be admitted.
+                finish_unadmitted_mailbox(p.mailbox, true, "duplicate request id");
+                continue;
+            }
+            jobs_.emplace(rid, std::move(p));
+            scheduler_.enqueue(rid, prompt_tokens, prio, enq_tp);
+            progress = true;
+        }
+        for (;;) {
+            const int slot = scheduler_.admit_next(Clock::now());
+            if (slot < 0) break;
+            const uint64_t rid = scheduler_.slot_rid(slot);
+            auto it = jobs_.find(rid);
+            if (it == jobs_.end()) {
+                scheduler_.finish_slot(slot);
+                continue;
+            }
+            Pending job = std::move(it->second);
+            jobs_.erase(it);
+            if (!job.mailbox || job.mailbox->abort_requested() || job.mailbox->stop_requested() ||
+                stop_.load(std::memory_order_acquire)) {
+                if (job.mailbox) {
+                    finish_unadmitted_mailbox(
+                        job.mailbox,
+                        stop_.load(std::memory_order_acquire) || job.mailbox->abort_requested(),
+                        "cancelled before admission");
+                }
+                scheduler_.finish_slot(slot);
+                progress = true;
+                continue;
+            }
+            auto s = std::make_unique<ActiveSlot>();
+            s->slot = slot;
+            s->enq_tp = job.enq_tp;
+            s->admit_tp = Clock::now();
+            s->mailbox = job.mailbox;
+            s->greedy = job.req.greedy;
+            s->max_new = std::max(1, job.req.max_new);
+            s->rng = job.req.rng_state;
+            s->bias_ids = std::move(job.req.bias_ids);
+            s->bias_vals = std::move(job.req.bias_vals);
+            s->req = std::move(job.req);
+            active_[static_cast<size_t>(slot)] = std::move(s);
+            progress = true;
+        }
+        return progress;
+    }
+
+    bool service_slots() {
+        bool progress = false;
+        for (int slot = 0; slot < HeteroBatchScheduler::kMaxSlots; ++slot) {
+            auto& ptr = active_[static_cast<size_t>(slot)];
+            if (!ptr) continue;
+            ActiveSlot& s = *ptr;
+            if (s.mailbox->abort_requested()) {
+                finalize_slot(slot, "stop", true, false, "client aborted");
+                progress = true;
+                continue;
+            }
+            if (s.mailbox->stop_requested()) {
+                finalize_slot(slot, "stop", false, false, {});
+                progress = true;
+                continue;
+            }
+            if (!s.prefill_done) continue;
+            if (s.has_deferred) {
+                if (s.mailbox->can_resume() &&
+                    s.mailbox->try_push(s.deferred_tok, s.deferred_lp)) {
+                    s.has_deferred = false;
+                    s.deferred_lp.reset();
+                    s.emitted += 1;
+                    progress = true;
+                    if (s.finish_after_deferred) {
+                        finalize_slot(slot, "length", false, false, {});
+                        continue;
+                    }
+                    scheduler_.resume_slot(slot);
+                    if (s.mailbox->full()) scheduler_.pause_slot(slot);
+                }
+            } else if (scheduler_.slot_phase(slot) == HeteroBatchScheduler::Phase::Decoding) {
+                if (s.mailbox->full()) {
+                    scheduler_.pause_slot(slot);
+                    progress = true;
+                }
+            } else if (scheduler_.slot_phase(slot) == HeteroBatchScheduler::Phase::Paused) {
+                if (s.mailbox->can_resume()) {
+                    scheduler_.resume_slot(slot);
+                    progress = true;
+                }
+            }
+        }
+        return progress;
+    }
+
+    // Wave-48A prefill_into_slot is atomic: it zeroes GDP state and rebuilds the
+    // slot from row 0. The scheduler still plans/accounts SRPT chunks (C_pf) for
+    // admission fairness and the CPU state-machine tests; the engine call is
+    // executed once when the selected slot reaches its prefill turn.
+    bool process_one_prefill() {
+        const int slot = scheduler_.next_prefill_slot();
+        if (slot < 0) return false;
+        auto& ptr = active_[static_cast<size_t>(slot)];
+        if (!ptr) {
+            scheduler_.finish_slot(slot);
+            return true;
+        }
+        ActiveSlot& s = *ptr;
+        if (s.mailbox->abort_requested() || s.mailbox->stop_requested() ||
+            stop_.load(std::memory_order_acquire)) {
+            finalize_slot(slot, "stop",
+                          stop_.load(std::memory_order_acquire) || s.mailbox->abort_requested(),
+                          false, "cancelled before prefill");
+            return true;
+        }
+        const int n = static_cast<int>(s.req.prompt.size());
+        if (n < 2 || n - 1 > owner_.engine_.slot_slab_cap()) {
+            finalize_slot(slot, "stop", true, false, "prompt invalid for slab prefill");
+            return true;
+        }
+        s.prefill_start_tp = Clock::now();
+        try {
+            owner_.engine_.prefill_into_slot(slot, s.req.prompt.data(), n - 1);
+        } catch (const std::exception& e) {
+            finalize_slot(slot, "stop", true, false, e.what());
+            return true;
+        } catch (...) {
+            finalize_slot(slot, "stop", true, false, "prefill_into_slot failed");
+            return true;
+        }
+        const auto now = Clock::now();
+        s.prefill_ms = ms_between(s.prefill_start_tp, now);
+        s.prefill_done = true;
+        s.decode_start_tp = now;
+        s.suffix_len = n - 1;
+        s.pending_input = s.req.prompt.back();
+        owner_.engine_.set_batch_slot_phase(slot, s.req.start_in_think ? 1u : 2u);
+        scheduler_.complete_prefill(slot);
+        scheduler_.mark_decoding(slot);
+        return true;
+    }
+
+    bool process_decode_step() {
+        std::vector<int> dec = scheduler_.decoding_slots();
+        // Drop slots with a deferred token / aborted mailbox / full mailbox.
+        size_t keep = 0;
+        for (size_t i = 0; i < dec.size(); ++i) {
+            const int slot = dec[i];
+            auto& ptr = active_[static_cast<size_t>(slot)];
+            if (!ptr) {
+                scheduler_.finish_slot(slot);
+                continue;
+            }
+            ActiveSlot& s = *ptr;
+            if (!s.prefill_done || s.has_deferred || s.mailbox->full() ||
+                s.mailbox->abort_requested() || s.mailbox->stop_requested()) {
+                if (s.mailbox->full() && !s.has_deferred) scheduler_.pause_slot(slot);
+                continue;
+            }
+            dec[keep++] = slot;
+        }
+        dec.resize(keep);
+        if (dec.empty()) return false;
+
+        const int B = static_cast<int>(dec.size());
+        const int V = owner_.engine_.config().vocab_size;
+        std::vector<int32_t> slot_ids(static_cast<size_t>(B));
+        std::vector<int64_t> step_toks(static_cast<size_t>(B));
+        std::vector<int32_t> suffix_lens(static_cast<size_t>(B));
+        std::vector<NemoChonkSampleParams> row_sp(static_cast<size_t>(B));
+        std::vector<std::vector<int32_t>> pen_ids(static_cast<size_t>(B));
+        std::vector<std::vector<int32_t>> pen_counts(static_cast<size_t>(B));
+        std::vector<int32_t> out_tokens(static_cast<size_t>(B), 0);
+        bool any_lp = false;
+        bool any_runtime_lora = owner_.engine_.has_any_runtime_lora();
+        for (int b = 0; b < B; ++b) {
+            const int slot = dec[static_cast<size_t>(b)];
+            ActiveSlot& s = *active_[static_cast<size_t>(slot)];
+            const NemoChonkGenParams& p = s.req.params;
+            slot_ids[static_cast<size_t>(b)] = slot;
+            step_toks[static_cast<size_t>(b)] = s.pending_input;
+            suffix_lens[static_cast<size_t>(b)] = s.suffix_len;
+            if (any_runtime_lora && b == 0) {
+                owner_.engine_.set_lora_expect_think(s.req.start_in_think);
+            }
+            NemoChonkSampleParams sp{};
+            sp.temperature = s.greedy ? 0.0f : p.temperature;
+            sp.top_p = s.greedy ? 1.0f : p.top_p;
+            sp.min_p = s.greedy ? 0.0f : p.min_p;
+            sp.top_k = s.greedy ? 0 : p.top_k;
+            sp.repetition_penalty = p.repetition_penalty;
+            sp.presence_penalty = p.presence_penalty;
+            sp.frequency_penalty = p.frequency_penalty;
+            sp.rng_seed = s.greedy ? 0ULL : splitmix64(s.rng);
+            if (!s.pen_counts.empty()) {
+                pen_ids[static_cast<size_t>(b)].reserve(s.pen_counts.size());
+                pen_counts[static_cast<size_t>(b)].reserve(s.pen_counts.size());
+                for (const auto& kv : s.pen_counts) {
+                    pen_ids[static_cast<size_t>(b)].push_back(kv.first);
+                    pen_counts[static_cast<size_t>(b)].push_back(kv.second);
+                }
+                sp.penalty_token_ids = pen_ids[static_cast<size_t>(b)].data();
+                sp.penalty_token_counts = pen_counts[static_cast<size_t>(b)].data();
+                sp.num_penalty_tokens = static_cast<int>(pen_ids[static_cast<size_t>(b)].size());
+            }
+            sp.logit_bias_ids = s.bias_ids.empty() ? nullptr : s.bias_ids.data();
+            sp.logit_bias_vals = s.bias_vals.empty() ? nullptr : s.bias_vals.data();
+            sp.num_logit_bias = static_cast<int>(s.bias_ids.size());
+            row_sp[static_cast<size_t>(b)] = sp;
+            any_lp = any_lp || p.return_logprobs;
+        }
+
+        try {
+            owner_.engine_.forward_batch_decode(
+                slot_ids.data(), step_toks.data(), suffix_lens.data(),
+                /*shared_prefix_len=*/0, B,
+                /*all_greedy=*/false, row_sp.data(), out_tokens.data(), any_lp);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[NemoChonkServer] hetero batch decode error (B=%d): %s\n",
+                         B, e.what());
+            std::fflush(stderr);
+            for (int b = 0; b < B; ++b) {
+                finalize_slot(dec[static_cast<size_t>(b)], "stop", true, false, e.what());
+            }
+            return true;
+        } catch (...) {
+            for (int b = 0; b < B; ++b) {
+                finalize_slot(dec[static_cast<size_t>(b)], "stop", true, false,
+                              "hetero batch decode failed");
+            }
+            return true;
+        }
+
+        for (int b = 0; b < B; ++b) {
+            const int slot = dec[static_cast<size_t>(b)];
+            auto& ptr = active_[static_cast<size_t>(slot)];
+            if (!ptr) continue;
+            ActiveSlot& s = *ptr;
+            s.suffix_len += 1;
+            s.steps += 1;
+            s.observed_batch = std::max(s.observed_batch, B);
+            const int64_t tok = static_cast<int64_t>(out_tokens[static_cast<size_t>(b)]);
+            if (owner_.tok_.is_stop_token(tok)) {
+                finalize_slot(slot, "stop", false, false, {});
+                continue;
+            }
+            std::shared_ptr<const TokenLogprobEntry> lp;
+            if (s.req.params.return_logprobs) {
+                const float* row = owner_.engine_.host_verify_logits_row(b);
+                if (row) {
+                    auto e = std::make_shared<TokenLogprobEntry>(compute_token_logprob_host(
+                        row, V, tok, s.req.params.top_logprobs,
+                        [](int64_t) { return std::string(); }));
+                    lp = std::move(e);
+                }
+            }
+            s.pending_input = tok;
+            if (tok >= 0 && tok < V) {
+                s.pen_counts[static_cast<int32_t>(tok)] += 1;
+            }
+            if (s.mailbox->try_push(tok, lp)) {
+                s.emitted += 1;
+                if (s.emitted >= s.max_new) {
+                    finalize_slot(slot, "length", false, false, {});
+                    continue;
+                }
+                if (s.mailbox->full()) scheduler_.pause_slot(slot);
+            } else {
+                s.has_deferred = true;
+                s.deferred_tok = tok;
+                s.deferred_lp = std::move(lp);
+                s.finish_after_deferred = (s.emitted + 1 >= s.max_new);
+                scheduler_.pause_slot(slot);
+            }
+        }
+        return true;
+    }
+
+    void cleanup_on_stop() {
+        for (int slot = 0; slot < HeteroBatchScheduler::kMaxSlots; ++slot) {
+            if (active_[static_cast<size_t>(slot)]) {
+                finalize_slot(slot, "stop", true, false, "server stopping");
+            }
+        }
+        jobs_.clear();
+        scheduler_.reset();
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& mb : live_mailboxes_) {
+            if (!mb || mb->finished()) continue;
+            HeteroFinishInfo fi;
+            fi.finish_reason = "stop";
+            fi.aborted = true;
+            fi.error = "server stopping";
+            mb->set_finished(std::move(fi));
+        }
+        live_mailboxes_.clear();
+        pending_.clear();
+    }
+
+    void run_loop() {
+        (void)cudaSetDevice(owner_.cfg_.device_id);
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                if (stop_.load(std::memory_order_acquire)) break;
+                if (pending_.empty()) {
+                    // submit() and stop() both publish under mu_ and notify after
+                    // releasing it, so an untimed wait cannot miss a wake-up.
+                    cv_.wait(lk, [this]() {
+                        return stop_.load(std::memory_order_acquire) || !pending_.empty();
+                    });
+                }
+            }
+            if (stop_.load(std::memory_order_acquire)) break;
+            if (!have_work()) continue;
+
+            PriorityTurnGate::Lease lease = owner_.turn_gate_.acquire(
+                RequestPriority::Normal,
+                [this]() { return stop_.load(std::memory_order_acquire); },
+                25, /*allow_after_stop=*/false);
+            if (!lease) {
+                if (stop_.load(std::memory_order_acquire)) break;
+                continue;
+            }
+
+            for (;;) {
+                if (stop_.load(std::memory_order_acquire)) break;
+                bool progress = false;
+                if (drain_and_admit()) progress = true;
+                if (service_slots()) progress = true;
+                if (stop_.load(std::memory_order_acquire)) break;
+                if (process_one_prefill()) progress = true;
+                if (process_decode_step()) progress = true;
+                if (service_slots()) progress = true;
+                if (!have_work()) break;
+                if (!progress) {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_.wait_for(lk, std::chrono::milliseconds(2), [this]() {
+                        return stop_.load(std::memory_order_acquire) || !pending_.empty();
+                    });
+                }
+            }
+            if (stop_.load(std::memory_order_acquire)) break;
+
+            if (!have_work()) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (pending_.empty()) lora_phase_locked_ = false;
+            }
+        }
+        cleanup_on_stop();
+    }
+};
+
+std::shared_ptr<NemoChonkHttpServer::HeteroBatchRunner>
+NemoChonkHttpServer::ensure_hetero_batch_runner() {
+    std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
+    if (!hetero_runner_) {
+        if (stop_requested_.load(std::memory_order_acquire) || !engine_.is_initialized()) {
+            return nullptr;
+        }
+        HeteroBatchRunner::Options opt;
+        opt.max_slots = std::clamp(engine_.max_batch_slots(), 1,
+                                   HeteroBatchScheduler::kMaxSlots);
+        opt.slot_cap = engine_.slot_slab_cap();
+        opt.prefill_chunk_tokens = 1024;
+        opt.mailbox_capacity = 64;
+        opt.mailbox_resume_watermark = 16;
+        if (opt.slot_cap < 2) return nullptr;
+        hetero_runner_ = std::make_shared<HeteroBatchRunner>(*this, opt);
+        hetero_runner_->start();
+    }
+    return hetero_runner_;
+}
+
+void NemoChonkHttpServer::stop_hetero_batch_runner() {
+    std::shared_ptr<HeteroBatchRunner> runner;
+    {
+        std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
+        runner = hetero_runner_;
+    }
+    if (runner) runner->stop();
+}
+
+bool NemoChonkHttpServer::try_run_hetero_generation(
+    uint64_t rid,
+    const std::vector<int64_t>& prompt_ids,
+    const NemoChonkGenParams& params,
+    const nlohmann::json& tools,
+    const std::string& forced_tool_name,
+    uint64_t& rng_state,
+    const std::function<bool(int64_t)>& on_token,
+    bool is_anthropic,
+    bool is_stream,
+    const std::function<bool()>& cancel_check,
+    const std::function<bool(size_t)>& on_prefill_done,
+    uint64_t live_turn_seq,
+    const std::shared_ptr<const RuntimeConfig>&,
+    const std::string& client_name,
+    const std::function<void(const TokenLogprobEntry&)>& on_logprob,
+    NemoChonkGenResult& out)
+{
+    if (!hetero_runner_enabled_ || !engine_.is_initialized()) return false;
+    if (!engine_.batch_slab_mode() || engine_.max_batch_slots() < 2 ||
+        engine_.slot_slab_cap() < 2) return false;
+    if (prompt_ids.size() < 2) return false;
+    if (stop_requested_.load(std::memory_order_relaxed)) return false;
+    if (!forced_tool_name.empty() || !params.forced_after_think.empty()) return false;
+    if (!params.lora_adapter.empty() || engine_.has_runtime_lora()) return false;
+    if (params.response_format.active() || params.persistent_mode ||
+        params.persistent_verify_passes > 0) return false;
+    if (params.deepconf || params.deepconf_prune) return false;
+    if (!params.cache_breakpoints.empty()) return false;
+    if (params.nowait_bias > 0.0f || params.think_close_ramp > 0.0f ||
+        params.mtp_think_exit_prob > 0.0f || params.entropy_think_exit > 0.0f) return false;
+    if (clm_ && cfg_.clm_residual_enabled) return false;
+    if (params.max_tokens <= 0) return false;
+
+    const int V = engine_.config().vocab_size;
+    if (V <= 0) return false;
+    const int slot_cap = engine_.slot_slab_cap();
+    const int ctx_cap = effective_max_ctx();
+    const int usable_cap = std::min(slot_cap, ctx_cap);
+    const int prompt_len = static_cast<int>(prompt_ids.size());
+    if (usable_cap <= prompt_len + 1) return false;
+    const int max_new = std::min(params.max_tokens, usable_cap - prompt_len);
+    if (max_new <= 0) return false;
+    const bool has_tools = (tools.is_array() && !tools.empty());
+    // Forced [THINK] closing (and persistent/deepconf/grammar modes above)
+    // need per-step injection that the batched decode API does not expose yet;
+    // such requests transparently stay on the legacy solo path.
+    if (think_limit(params.think_budget, params.client_think_budget, max_new) > 0) return false;
+
+    const bool greedy = (params.temperature <= 1e-6f || params.top_k == 1);
+    const int32_t banned_tok =
+        (!has_tools && tok_.tool_calls_id() >= 0 && tok_.tool_calls_id() < V)
+            ? static_cast<int32_t>(tok_.tool_calls_id())
+            : -1;
+    const int32_t banned_tok2 = resolve_think_open_ban(params.reasoning_effort, tok_.think_open_id(), V);
+    std::vector<int32_t> bias_ids;
+    std::vector<float> bias_vals;
+    build_base_logit_bias(params.logit_bias, V, banned_tok, banned_tok2, bias_ids, bias_vals);
+
+    std::shared_ptr<HeteroBatchRunner> runner = ensure_hetero_batch_runner();
+    if (!runner || runner->stopping()) return false;
+
+    HeteroBatchRunner::Request req;
+    req.rid = rid;
+    req.prompt = prompt_ids;
+    req.params = params;
+    req.rng_state = rng_state;
+    req.max_new = max_new;
+    req.greedy = greedy;
+    req.has_tools = has_tools;
+    req.start_in_think = params.start_in_think;
+    req.bias_ids = std::move(bias_ids);
+    req.bias_vals = std::move(bias_vals);
+
+    std::shared_ptr<SlotMailbox> mailbox;
+    if (!runner->submit(std::move(req), mailbox) || !mailbox) return false;
+
+    NemoChonkGenResult res;
+    res.finish_reason.clear();
+    res.batch_shared_prefix_len = 0;
+    res.prefix_hit = 0;
+    res.actual_reused_tokens = 0;
+
+    ThinkBudget tb = ThinkBudget::make(
+        params.start_in_think, params.think_budget, params.client_think_budget, max_new, tok_, has_tools);
+    const bool content_loop_guard_enabled =
+        !params.response_format.active() && resolve_content_loop_guard_from_env();
+    PersistentContentLoopGuard content_loop_guard;
+    PersistentContentLoopGuard think_loop_guard;
+    think_loop_guard.allow_tool_call_latch = false;
+    think_loop_guard.inline_ordinal_enabled = true;
+    think_loop_guard.fast_short_loop_enabled = true;
+    if (content_loop_guard_enabled) {
+        content_loop_guard.allow_tool_call_latch = has_tools;
+        if (!prompt_ids.empty()) {
+            content_loop_guard.seed_prompt_echo_from_mistral_prompt(
+                prompt_ids, tok_, params.last_user_text);
+        }
+    }
+    ToolCallFloodGuard tc_flood_guard;
+    if (has_tools) {
+        tc_flood_guard.configure(
+            resolve_max_tool_calls_per_turn_from_env(),
+            resolve_max_identical_tool_calls_from_env(),
+            params.allow_parallel_tools);
+        if (!params.prefill_forced_prefix.empty()) {
+            tc_flood_guard.seed_prefix(params.prefill_forced_prefix);
+        }
+    }
+
+    std::string raw_text;
+    std::string content_tail;
+    std::string think_tail;
+    std::string think_loop_reason;
+    bool think_loop_force_close = false;
+    bool think_loop_recovered = false;
+    bool prompt_echo_warned = false;
+    bool prefill_notified = false;
+    bool stop_requested_by_consumer = false;
+    bool aborted_by_consumer = false;
+    bool consumer_forced_reason = false;
+    const int64_t think_open = tok_.think_open_id();
+    const int64_t think_close = tok_.think_close_id();
+
+    auto mark_prefill_notified = [&]() {
+        if (prefill_notified) return true;
+        prefill_notified = true;
+        if (on_prefill_done && !on_prefill_done(0)) {
+            aborted_by_consumer = true;
+            mailbox->request_abort();
+            return false;
+        }
+        return true;
+    };
+
+    // If an exception escapes the consumer loop (callback throw, bad_alloc), the
+    // slot must still be released instead of generating without a reader.
+    struct AbortMailboxOnExit {
+        std::shared_ptr<SlotMailbox> mb;
+        bool armed = true;
+        ~AbortMailboxOnExit() {
+            if (armed && mb) {
+                try {
+                    mb->request_abort();
+                } catch (...) {
+                }
+            }
+        }
+    } abort_on_exit{mailbox};
+
+    // Console abort (active_ctl CAS) is single-turn by design and is not armed
+    // for hetero streams; clients stop a hetero slot by disconnecting.
+    HeteroTokenEvent ev;
+    for (;;) {
+        if (stop_requested_.load(std::memory_order_relaxed)) {
+            mailbox->request_abort();
+            aborted_by_consumer = true;
+            break;
+        }
+        if (cancel_check && cancel_check()) {
+            mailbox->request_abort();
+            aborted_by_consumer = true;
+            break;
+        }
+        const SlotMailbox::WaitStatus st =
+            mailbox->wait_pop_for(ev, std::chrono::milliseconds(20));
+        if (st == SlotMailbox::WaitStatus::Timeout) {
+            continue;
+        }
+        if (st == SlotMailbox::WaitStatus::Aborted) {
+            aborted_by_consumer = true;
+            break;
+        }
+        if (st == SlotMailbox::WaitStatus::Finished) {
+            break;
+        }
+        if (!mark_prefill_notified()) break;
+
+        const int64_t tok_id = ev.token_id;
+        if (tok_.is_stop_token(tok_id) ||
+            should_stop_on_args_token(has_tools, tb.in_think, tok_id, tok_.args_id())) {
+            res.finish_reason = "stop";
+            consumer_forced_reason = true;
+            stop_requested_by_consumer = true;
+            mailbox->request_stop();
+            break;
+        }
+        res.gen_ids.push_back(tok_id);
+        if (ev.logprob) {
+            TokenLogprobEntry lp = *ev.logprob;
+            lp.token = tok_.decode_one(lp.token_id, /*skip_special_tokens=*/false);
+            lp.bytes = token_utf8_bytes(lp.token);
+            for (auto& item : lp.top_logprobs) {
+                item.token = tok_.decode_one(item.token_id, /*skip_special_tokens=*/false);
+                item.bytes = token_utf8_bytes(item.token);
+            }
+            if (params.return_logprobs) {
+                res.logprobs.push_back(lp);
+                if (on_logprob) on_logprob(lp);
+            }
+        }
+
+        const bool was_in_think_before_obs = tb.in_think;
+        tb.observe(tok_id);
+        if (content_loop_guard_enabled && !was_in_think_before_obs && tb.in_think) {
+            think_loop_guard.reset();
+            think_loop_guard.allow_tool_call_latch = false;
+            think_loop_guard.inline_ordinal_enabled = true;
+            think_loop_guard.fast_short_loop_enabled = true;
+            think_tail.clear();
+            think_loop_force_close = false;
+            think_loop_recovered = false;
+            think_loop_reason.clear();
+        }
+
+        const std::string piece = tok_.decode_one(tok_id, /*skip_special_tokens=*/false);
+        raw_text += piece;
+        const bool is_content_token =
+            !tb.in_think && tok_id != think_open && tok_id != think_close;
+        bool force_stop = false;
+        if (tb.in_think) {
+            if (content_loop_guard_enabled && !think_loop_recovered &&
+                tok_id != think_open && tok_id != think_close) {
+                think_tail += piece;
+                if (think_tail.size() > 2048) think_tail.erase(0, think_tail.size() - 2048);
+                think_loop_guard.observe(tok_id, piece);
+                if (think_loop_guard.due_for_check()) {
+                    think_loop_guard.mark_checked();
+                    if (think_loop_guard.check(think_tail)) {
+                        const char* suf = content_loop_trigger_suffix(think_loop_guard.last_trigger);
+                        think_loop_reason = std::string("think_loop:") + (suf && suf[0] ? suf : "exact");
+                        think_loop_force_close = true;
+                        think_loop_recovered = true;
+                        force_stop = true;
+                    }
+                }
+            }
+        } else if (is_content_token) {
+            content_tail += piece;
+            if (content_tail.size() > 2048) content_tail.erase(0, content_tail.size() - 2048);
+            if (content_loop_guard_enabled) {
+                content_loop_guard.observe(tok_id, piece);
+                if (!prompt_echo_warned && content_loop_guard.prompt_echo_warn()) {
+                    prompt_echo_warned = true;
+                    res.prompt_echo_warn = true;
+                }
+            }
+        }
+        telemetry_.add_output_tokens(1, tb.in_think ? 1 : 0);
+
+        if (on_token && !on_token(tok_id)) {
+            res.aborted = true;
+            res.finish_reason = "stop";
+            consumer_forced_reason = true;
+            aborted_by_consumer = true;
+            mailbox->request_abort();
+            break;
+        }
+        if (!params.stop_sequences.empty()) {
+            size_t cut_pos = std::string::npos;
+            std::string matched;
+            if (has_stop_match(raw_text, params.stop_sequences, cut_pos, matched)) {
+                res.finish_reason = "stop";
+                res.matched_stop_sequence = matched;
+                consumer_forced_reason = true;
+                stop_requested_by_consumer = true;
+                mailbox->request_stop();
+                break;
+            }
+        }
+        if (has_tools && is_content_token && !piece.empty()) {
+            const auto flood_sr = tc_flood_guard.observe(piece);
+            if (flood_sr != ToolCallFloodGuard::StopReason::None) {
+                res.finish_reason = "stop";
+                consumer_forced_reason = true;
+                if (flood_sr != ToolCallFloodGuard::StopReason::NonParallel) {
+                    res.tool_flood_stopped = true;
+                    res.loop_stop_reason = ToolCallFloodGuard::reason_name(flood_sr);
+                }
+                stop_requested_by_consumer = true;
+                mailbox->request_stop();
+                break;
+            }
+        }
+        if (content_loop_guard_enabled && is_content_token) {
+            bool loop_hit = false;
+            if (content_loop_guard.prompt_echo_hard_stop() && !content_loop_guard.tool_call_active) {
+                content_loop_guard.last_trigger = ContentLoopTrigger::PromptEcho;
+                loop_hit = true;
+            } else if (content_loop_guard.due_for_check()) {
+                content_loop_guard.mark_checked();
+                loop_hit = content_loop_guard.check(content_tail);
+            }
+            if (loop_hit) {
+                const std::string trig = content_loop_trigger_reason(content_loop_guard.last_trigger);
+                res.loop_stop_reason = trig.empty() ? std::string("content_loop:exact") : trig;
+                res.finish_reason = "length";
+                consumer_forced_reason = true;
+                stop_requested_by_consumer = true;
+                mailbox->request_stop();
+                break;
+            }
+        }
+        if (think_loop_force_close && force_stop) {
+            res.loop_stop_reason = think_loop_reason;
+            res.finish_reason = "length";
+            consumer_forced_reason = true;
+            stop_requested_by_consumer = true;
+            mailbox->request_stop();
+            break;
+        }
+    }
+
+    abort_on_exit.armed = false;
+
+    // Prefer the runner's terminal stats once available; never wait on a long
+    // atomic prefill during client abort (runner frees the slot when it returns).
+    HeteroFinishInfo fin = mailbox->finish_info();
+    const bool wait_for_stats = stop_requested_by_consumer && !aborted_by_consumer;
+    for (int i = 0; wait_for_stats && i < 50 && !mailbox->finished(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    fin = mailbox->finish_info();
+    if (!consumer_forced_reason && !fin.finish_reason.empty()) {
+        res.finish_reason = fin.finish_reason;
+    }
+    if (res.finish_reason.empty()) {
+        res.finish_reason = fin.finish_reason.empty() ? "stop" : fin.finish_reason;
+    }
+    if (res.matched_stop_sequence.empty()) res.matched_stop_sequence = fin.matched_stop_sequence;
+    res.aborted = res.aborted || fin.aborted || aborted_by_consumer;
+    res.preempted = res.preempted || fin.preempted;
+    res.queue_ms = fin.queue_ms;
+    res.prefill_ms = fin.prefill_ms;
+    res.decode_ms = fin.decode_ms;
+    res.batch_size = fin.batch_size > 0 ? fin.batch_size : 1;
+    res.batch_steps = fin.batch_steps;
+    res.batch_shared_prefix_len = fin.batch_shared_prefix_len;
+    res.prefix_hit = 0;
+    res.reasoning_tokens = tb.used;
+    res.think_tokens = tb.used;
+    if (fin.has_final_rng) rng_state = fin.final_rng;
+    // Engine/prefill failures propagate exactly like the solo path. A
+    // consumer-initiated abort (disconnect, callback failure, server stop) is
+    // not an error: the runner only records bookkeeping text for it.
+    if (!aborted_by_consumer && !fin.error.empty()) throw std::runtime_error(fin.error);
+    if (!prefill_notified && on_prefill_done && !aborted_by_consumer) {
+        prefill_notified = true;
+        if (!on_prefill_done(0)) res.aborted = true;
+    }
+
+    total_prompt_tokens_.fetch_add(prompt_ids.size());
+    total_output_tokens_.fetch_add(res.gen_ids.size());
+    total_reasoning_tokens_.fetch_add(static_cast<uint64_t>(tb.used));
+    total_prefill_us_.fetch_add(static_cast<uint64_t>(std::max(0.0, res.prefill_ms) * 1000.0));
+    total_decode_us_.fetch_add(static_cast<uint64_t>(std::max(0.0, res.decode_ms) * 1000.0));
+    if (res.gen_ids.size() > 1) total_decode_tokens_.fetch_add(res.gen_ids.size() - 1);
+    if (res.aborted) cancelled_.fetch_add(1);
+    else completed_.fetch_add(1);
+    if (res.gen_ids.empty()) zero_output_.fetch_add(1);
+
+    if (!res.aborted) {
+        const std::string l_client =
+            client_name.empty() ? (is_anthropic ? "anthropic-api" : "openai-api") : client_name;
+        live_monitor_.record_ledger_turn(
+            l_client, 0,
+            static_cast<uint64_t>(prompt_ids.size()),
+            static_cast<uint64_t>(res.gen_ids.size()),
+            res.decode_ms / 1000.0, 0.0, 0, 0);
+    }
+    LiveTelemetry::RequestRecord rec;
+    rec.id = rid;
+    rec.ts_ms = LiveTelemetry::now_ms();
+    rec.api = is_anthropic ? "anthropic" : "openai";
+    rec.in_tokens = prompt_ids.size();
+    rec.prefix_hit = 0;
+    rec.out_tokens = res.gen_ids.size();
+    rec.prefill_ms = res.prefill_ms;
+    rec.decode_ms = res.decode_ms;
+    rec.spec_steps = 0;
+    rec.spec_accepted = 0;
+    rec.finish_reason = res.finish_reason;
+    rec.stream = is_stream;
+    log_ring_.push("request", {
+        {"rid", rid},
+        {"api", rec.api},
+        {"in_tokens", rec.in_tokens},
+        {"prefix_hit", 0},
+        {"out_tokens", rec.out_tokens},
+        {"prefill_ms", rec.prefill_ms},
+        {"decode_ms", rec.decode_ms},
+        {"finish_reason", rec.finish_reason},
+        {"stream", is_stream},
+        {"batch_size", res.batch_size},
+        {"batch_steps", res.batch_steps},
+        {"batch_shared_prefix_len", res.batch_shared_prefix_len},
+        {"queue_ms", res.queue_ms},
+        {"park_ms", 0.0}
+    });
+    telemetry_.record_history(std::move(rec));
+    {
+        std::lock_guard<std::mutex> lk(recent_effort_mtx_);
+        if (recent_efforts_.size() >= 64) recent_efforts_.clear();
+        recent_efforts_[rid] = params.persistent_mode ? std::string("persistent") : params.reasoning_effort;
+    }
+    if (live_turn_seq > 0) {
+        live_monitor_.finish_turn(
+            live_turn_seq,
+            res.console_aborted ? "console_abort" : (res.aborted ? "cancelled" : res.finish_reason),
+            res.prefill_ms,
+            res.decode_ms,
+            res.gen_ids.size(),
+            static_cast<size_t>(std::max(0, tb.used)),
+            0, 0, 0.0);
+    }
+    out = std::move(res);
+    return true;
+}
+
 NemoChonkGenResult NemoChonkHttpServer::run_generation(
     uint64_t rid,
     const std::vector<int64_t>& prompt_ids,
@@ -2507,6 +3586,22 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         }
         ~RealRequestWaitGuard() noexcept { done(); }
     } real_wait_guard(waiting_real_requests_);
+
+    // Wave-48B: opt-in heterogeneous continuous batching. When enabled and the
+    // request is eligible, the batch runner owns a physical slab slot and the
+    // existing streaming on_token callback runs on this HTTP thread as mailbox
+    // events arrive — slow SSE clients never stall the GPU loop.
+    if (allow_coalesce && hetero_runner_enabled_) {
+        if (try_run_hetero_generation(
+                rid, prompt_ids, params, tools, forced_tool_name, rng_state,
+                on_token, is_anthropic, is_stream, cancel_check, on_prefill_done,
+                live_turn_seq, rc, client_name, on_logprob, res)) {
+            if (res.preempted) gen_turn_guard.set_reason("preempted");
+            else if (res.aborted) gen_turn_guard.set_reason("cancelled");
+            else gen_turn_guard.dismiss();
+            return res;
+        }
+    }
 
     if (allow_coalesce && batch_coalesce_active() && !is_stream && !on_token) {
         const bool cohort_has_tools = (tools.is_array() && !tools.empty()) || !forced_tool_name.empty();

@@ -5735,6 +5735,27 @@ static inline bool exl3_mr_wht_i8_interleave_enabled() {
     return en;
 }
 
+// Sprint-1B Part 3 (Opus-K3-Direct-INT8): opt-in pre-quantized INT8 input for the fused W1 GEMM
+// (launch_exl3_linear_clamped_relu2_wht128_prequant_i8). Default 0 = every caller keeps the
+// FP16-input path (100% bit-identical). Same truthiness as opus_k3::parse_env_truthy so the
+// producer (K3 Direct-INT8 kernel) and this consumer gate always agree.
+static inline bool exl3_k3_direct_i8_enabled() {
+    static const bool en = []() {
+        auto eq_ci = [](const char* a, const char* b) -> bool {
+            while (*a && *b) {
+                unsigned char ca = static_cast<unsigned char>(*a++);
+                unsigned char cb = static_cast<unsigned char>(*b++);
+                if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + 32);
+                if (ca != cb) return false;
+            }
+            return *a == '\0' && *b == '\0';
+        };
+        const char* s = hf::env::get("NEFON_OPUS_K3_DIRECT_I8");
+        return s && (eq_ci(s, "1") || eq_ci(s, "true") || eq_ci(s, "yes") || eq_ci(s, "on"));
+    }();
+    return en;
+}
+
 // W46-EPI2: 2-pass full-width 16-warp epilogue for BM=256 IU8 BK=64 (default ON).
 // Uses Exl3MrWhtIu8Bm256Epi2Smem (ep[128][128] = 65,536 B = exact 2 CTAs/WGP on gfx1100
 // 128 KiB/WGP LDS; 0-ULP bit-identical, epilogue barriers 7 -> 3, total 10 -> 6).
@@ -7793,6 +7814,88 @@ bool launch_exl3_linear_clamped_relu2_wht128_f16(
     });
     HF_CUDA_CHECK(cudaPeekAtLastError());
     return true;
+}
+
+// ============================================================================
+// Sprint-1B Part 3 (Opus-K3-Direct-INT8): pre-quantized INT8 input entry point for the fused
+// W1 GEMM above. Consumes the (x_q_i8 [M, K], s_x [M], row_sum_xq [M]) triple emitted by
+// hf::nemochonk::opus_k3::launch_opus_k3_fused_norm_wht_fp24_to_i8 (RMSNorm -> suh -> WHT-128 ->
+// FP16-rounded absmax -> symmetric INT8 in one pass), so the standalone
+// exl3_mr_wht_quant_i8_only_kernel launch and its FP16 x_rot read are skipped.
+// Same IU8 kernel with the same inputs as the i8 branch of
+// launch_exl3_linear_clamped_relu2_wht128_f16 => identical a1_rot_out. No scratch needed.
+// Opt-in via NEFON_OPUS_K3_DIRECT_I8 (default 0 -> returns false and launches nothing; the
+// caller then runs launch_opus_k3_fused_norm_wht_fp24 + launch_exl3_linear_clamped_relu2_wht128_f16).
+// ============================================================================
+// Probe for callers that must decide BEFORE producing the INT8 triple (i.e. before launching
+// the K3 Direct-INT8 kernel): true iff the launcher below would dispatch.
+bool exl3_mr_wht_i8_clamped_relu2_prequant_eligible(
+    const Exl3Linear& w1,
+    int M,
+    const int8_t* x_q_i8,
+    const float* s_x,
+    const int32_t* row_sum_xq,
+    const half* w2_suh,
+    half* a1_rot_out
+) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && !defined(NEFON_HIP_WMMA_GFX12)
+    if (!exl3_k3_direct_i8_enabled() || M <= 0 ||
+        x_q_i8 == nullptr || s_x == nullptr || row_sum_xq == nullptr || a1_rot_out == nullptr ||
+        w1.trellis == nullptr || w1.svh == nullptr || w2_suh == nullptr ||
+        w1.in_features <= 0 || w1.out_features <= 0 ||
+        (w1.in_features & 127) != 0 || (w1.out_features & 127) != 0 ||
+        (reinterpret_cast<uintptr_t>(x_q_i8) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(a1_rot_out) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(w2_suh) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(s_x) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(row_sum_xq) & 3u) != 0u) {
+        return false;
+    }
+    // Same dispatch preconditions as the i8 branch of the FP16-input launcher (MR-WHT-I8 gate,
+    // DB mode, gfx11-only, cuBLAS routing, M >= 256, shapes, BM=256 occupancy floor). The INT8
+    // triple is already materialized, so only its scratch-bytes check is bypassed.
+    constexpr size_t kPrequantNoScratchLimit = static_cast<size_t>(-1);
+    return exl3_mr_wht_i8_prefill_eligible(w1, M, kPrequantNoScratchLimit);
+#else
+    (void)w1; (void)M; (void)x_q_i8; (void)s_x; (void)row_sum_xq; (void)w2_suh; (void)a1_rot_out;
+    return false;
+#endif
+}
+
+// Returns true iff launched; false means the caller must fall back to the FP16-input path
+// (gate off, ineligible shape, misaligned pointers). Check errors with cudaPeekAtLastError.
+bool launch_exl3_linear_clamped_relu2_wht128_prequant_i8(
+    const int8_t* x_q_i8,
+    const float* s_x,
+    const int32_t* row_sum_xq,
+    const Exl3Linear& w1,
+    const half* w2_suh,
+    float clamp_scale,
+    half* a1_rot_out,
+    int M,
+    cudaStream_t stream
+) {
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && !defined(NEFON_HIP_WMMA_GFX12)
+    if (!exl3_mr_wht_i8_clamped_relu2_prequant_eligible(w1, M, x_q_i8, s_x, row_sum_xq, w2_suh, a1_rot_out)) {
+        return false;
+    }
+    const int n_blocks = w1.out_features >> 7;
+    const dim3 grid(n_blocks, (M + 255) / 256);
+    auto launch = [&]<int B>() {
+        exl3_mr_wht_iu8_bm256_clamped_relu2_wht128<B><<<grid, 512, 0, stream>>>(
+            x_q_i8, s_x, row_sum_xq, w1.trellis, w1.svh, w2_suh, clamp_scale,
+            a1_rot_out, M, w1.in_features, w1.out_features);
+    };
+    if (w1.bits == 4)      launch.template operator()<4>();
+    else if (w1.bits == 5) launch.template operator()<5>();
+    else                   launch.template operator()<8>();
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    return true;
+#else
+    (void)x_q_i8; (void)s_x; (void)row_sum_xq; (void)w1; (void)w2_suh; (void)clamp_scale;
+    (void)a1_rot_out; (void)M; (void)stream;
+    return false;
+#endif
 }
 
 // ---------------------------------------------------------------------------

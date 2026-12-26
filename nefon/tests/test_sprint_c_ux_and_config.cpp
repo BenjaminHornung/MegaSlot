@@ -3539,6 +3539,402 @@ static void test_background_chunk_yield() {
     hf::env::unset("NEFON_BG_CHUNK_YIELD");
 }
 
+// ---------------------------------------------------------------------------
+// Wave-48B: SlotMailbox + HeteroBatchScheduler pure-CPU state machines
+// ---------------------------------------------------------------------------
+static void test_hetero_slot_mailbox_and_scheduler() {
+    using hf::nemochonk::HeteroBatchScheduler;
+    using hf::nemochonk::HeteroFinishInfo;
+    using hf::nemochonk::HeteroTokenEvent;
+    using hf::nemochonk::RequestPriority;
+    using hf::nemochonk::SlotMailbox;
+    using hf::nemochonk::TokenLogprobEntry;
+    using Clock = std::chrono::steady_clock;
+
+    // Env parser: explicit values keep this independent of the ambient env.
+    check(hf::nemochonk::parse_hetero_batch_runner_env("1"), "hetero flag parses 1");
+    check(hf::nemochonk::parse_hetero_batch_runner_env("true"), "hetero flag parses true");
+    check(hf::nemochonk::parse_hetero_batch_runner_env("ON"), "hetero flag parses ON case-insensitively");
+    check(!hf::nemochonk::parse_hetero_batch_runner_env("0"), "hetero flag rejects 0");
+    check(!hf::nemochonk::parse_hetero_batch_runner_env(""), "hetero flag rejects empty string");
+    check(!hf::nemochonk::parse_hetero_batch_runner_env("off"), "hetero flag rejects off");
+
+    // Opt-in contract: unset => off; the value is read through hf::env.
+    hf::env::unset("NEFON_HETERO_BATCH_RUNNER");
+    check(!hf::nemochonk::parse_hetero_batch_runner_env(), "hetero flag defaults to off when unset");
+    hf::env::set("NEFON_HETERO_BATCH_RUNNER", "1");
+    check(hf::nemochonk::parse_hetero_batch_runner_env(), "hetero flag turns on via NEFON_HETERO_BATCH_RUNNER=1");
+    hf::env::set("NEFON_HETERO_BATCH_RUNNER", "0");
+    check(!hf::nemochonk::parse_hetero_batch_runner_env(), "hetero flag stays off for NEFON_HETERO_BATCH_RUNNER=0");
+    hf::env::unset("NEFON_HETERO_BATCH_RUNNER");
+
+    // 1. SlotMailbox: FIFO ordering, monotonic seq, logprob payload preserved.
+    {
+        SlotMailbox mb(8, 2);
+        auto lp0 = std::make_shared<TokenLogprobEntry>();
+        lp0->token_id = 101;
+        lp0->logprob = -0.25;
+        check(mb.try_push(101, lp0), "mailbox push 101");
+        check(mb.try_push(102), "mailbox push 102");
+        check(mb.try_push(103), "mailbox push 103");
+        check(mb.size() == 3 && !mb.full(), "mailbox size 3 not full");
+        HeteroTokenEvent ev;
+        check(mb.wait_pop_for(ev, std::chrono::milliseconds(0)) == SlotMailbox::WaitStatus::Event &&
+                  ev.token_id == 101 && ev.seq == 1 && ev.logprob && ev.logprob->token_id == 101,
+              "mailbox first event FIFO with seq=1 and logprob");
+        check(mb.try_pop(ev) && ev.token_id == 102 && ev.seq == 2, "mailbox second event FIFO seq=2");
+        check(mb.try_pop(ev) && ev.token_id == 103 && ev.seq == 3, "mailbox third event FIFO seq=3");
+        check(mb.size() == 0 && mb.pushed() == 3, "mailbox drained with 3 pushed");
+    }
+
+    // 2. SlotMailbox: bounded backpressure + resume watermark hysteresis.
+    {
+        SlotMailbox mb(4, 2);
+        for (int i = 0; i < 4; ++i) check(mb.try_push(200 + i), "mailbox fills to capacity 4");
+        check(mb.full() && !mb.try_push(204), "mailbox full rejects extra push without blocking");
+        HeteroTokenEvent ev;
+        check(mb.try_pop(ev) && ev.token_id == 200, "mailbox pop 200");
+        check(mb.size() == 3 && !mb.can_resume(), "size 3 above watermark 2 -> no resume");
+        check(mb.try_pop(ev) && ev.token_id == 201, "mailbox pop 201");
+        check(mb.size() == 2 && mb.can_resume(), "size 2 at watermark -> resume");
+        check(mb.try_push(204), "mailbox accepts after drain");
+        check(mb.try_pop(ev) && ev.token_id == 202 &&
+                  mb.try_pop(ev) && ev.token_id == 203 &&
+                  mb.try_pop(ev) && ev.token_id == 204,
+              "mailbox ordering preserved after backpressure resume");
+    }
+
+    // 3. SlotMailbox: terminal finish drains queued events in order, then Finished.
+    //    Push after finish is rejected; finish info carries batch stats.
+    {
+        SlotMailbox mb(4, 2);
+        check(mb.try_push(301) && mb.try_push(302), "mailbox terminal test pushes");
+        HeteroFinishInfo fi;
+        fi.finish_reason = "length";
+        fi.batch_size = 3;
+        fi.batch_steps = 17;
+        fi.decode_ms = 12.5;
+        mb.set_finished(fi);
+        check(mb.finished(), "mailbox reports finished");
+        check(!mb.try_push(303), "mailbox rejects push after finish");
+        HeteroTokenEvent ev;
+        check(mb.wait_pop_for(ev, std::chrono::milliseconds(0)) == SlotMailbox::WaitStatus::Event &&
+                  ev.token_id == 301,
+              "mailbox finished still yields queued event 1");
+        check(mb.wait_pop_for(ev, std::chrono::milliseconds(0)) == SlotMailbox::WaitStatus::Event &&
+                  ev.token_id == 302,
+              "mailbox finished still yields queued event 2");
+        check(mb.wait_pop_for(ev, std::chrono::milliseconds(0)) == SlotMailbox::WaitStatus::Finished,
+              "mailbox empty+finished reports Finished");
+        const auto got = mb.finish_info();
+        check(got.finish_reason == "length" && got.batch_size == 3 &&
+                  got.batch_steps == 17 && std::fabs(got.decode_ms - 12.5) < 1e-9,
+              "mailbox finish info preserved");
+    }
+
+    // 4. SlotMailbox: mid-stream abort isolates one slot; peers keep working.
+    {
+        SlotMailbox a(4, 2);
+        SlotMailbox b(4, 2);
+        check(a.try_push(401) && b.try_push(501), "abort isolation initial pushes");
+        a.request_abort();
+        check(a.abort_requested() && !b.abort_requested(), "abort only marks mailbox a");
+        HeteroTokenEvent ev;
+        check(a.wait_pop_for(ev, std::chrono::milliseconds(0)) == SlotMailbox::WaitStatus::Aborted,
+              "aborted mailbox wait reports Aborted");
+        check(!a.try_push(402), "aborted mailbox rejects new pushes");
+        check(b.wait_pop_for(ev, std::chrono::milliseconds(0)) == SlotMailbox::WaitStatus::Event &&
+                  ev.token_id == 501,
+              "peer mailbox b still delivers queued token");
+        check(b.try_push(502) && b.wait_pop_for(ev, std::chrono::milliseconds(0)) ==
+                                      SlotMailbox::WaitStatus::Event &&
+                  ev.token_id == 502,
+              "peer mailbox b keeps accepting and delivering after a aborts");
+    }
+
+    // 5. SlotMailbox: consumer-requested stop (stop sequence / loop guard) is
+    //    distinct from client abort and rejects further producer pushes.
+    {
+        SlotMailbox mb(4, 2);
+        mb.request_stop();
+        check(mb.stop_requested() && !mb.abort_requested(), "request_stop is not client abort");
+        check(!mb.try_push(601), "stop-requested mailbox rejects further tokens");
+    }
+
+    // 6. HeteroBatchScheduler: SRPT admission + staggered eviction/admission.
+    {
+        HeteroBatchScheduler::Options opt;
+        opt.max_slots = 2;
+        opt.prefill_chunk_tokens = 512;
+        opt.srpt_aging_ms = 2000;
+        HeteroBatchScheduler sched(opt);
+        const auto t0 = Clock::now();
+        (void)sched.enqueue(11, 5000, RequestPriority::Normal, t0);
+        (void)sched.enqueue(12, 1000, RequestPriority::Normal, t0);
+        (void)sched.enqueue(13, 3000, RequestPriority::Normal, t0);
+        check(sched.pending_count() == 3 && sched.free_slot_count() == 2, "scheduler initial counts");
+        const int s0 = sched.admit_next(t0);
+        check(s0 == 0 && sched.slot_rid(0) == 12 && sched.slot_phase(0) ==
+                                                        HeteroBatchScheduler::Phase::Prefilling,
+              "scheduler SRPT admits shortest prompt (1000) into slot 0");
+        const int s1 = sched.admit_next(t0);
+        check(s1 == 1 && sched.slot_rid(1) == 13, "scheduler admits next shortest (3000) into slot 1");
+        check(sched.admit_next(t0) == -1, "scheduler returns -1 when all slots busy");
+
+        // 7. Chunk accounting C_pf=512: slot 0 chunks 512+488 -> decoding;
+        //    while slot 1 prefills, slot 0 is available for decode steps.
+        check(sched.next_prefill_slot() == 0, "SRPT prefill picks slot 0 with 1000 remaining");
+        const auto c0 = sched.take_next_prefill_chunk(0);
+        check(c0.slot == 0 && c0.rid == 12 && c0.start == 0 && c0.count == 512 &&
+                  c0.remaining == 488,
+              "slot 0 first chunk 512 start 0 remaining 488");
+        check(sched.next_prefill_slot() == 0, "slot 0 still shortest after first chunk");
+        const auto c1 = sched.take_next_prefill_chunk(0);
+        check(c1.start == 512 && c1.count == 488 && c1.remaining == 0,
+              "slot 0 second chunk 488 start 512 remaining 0");
+        check(sched.prefill_complete(0), "slot 0 prefill complete");
+        sched.mark_decoding(0);
+        check(sched.slot_phase(0) == HeteroBatchScheduler::Phase::Decoding, "slot 0 enters Decoding");
+        check(sched.next_prefill_slot() == 1, "slot 1 selected for interleaved prefill");
+        const auto c2 = sched.take_next_prefill_chunk(1);
+        check(c2.start == 0 && c2.count == 512 && c2.remaining == 2488,
+              "slot 1 chunk 512 of 3000; 2488 remaining");
+        const auto decs = sched.decoding_slots();
+        check(decs.size() == 1 && decs[0] == 0,
+              "slot 0 decoding while slot 1 prefills (interleaving)");
+
+        // Evict slot 0 -> next pending (longest/oldest 5000) takes slot 0;
+        // slot 1's prefilled chunk state is untouched.
+        sched.finish_slot(0);
+        check(sched.free_slot_count() == 1 && sched.slot_rid(1) == 13 &&
+                  sched.slot_prefilled(1) == 512 && sched.slot_phase(1) ==
+                                                        HeteroBatchScheduler::Phase::Prefilling,
+              "evicting slot 0 leaves peer slot 1 state intact");
+        const int s2 = sched.admit_next(t0);
+        check(s2 == 0 && sched.slot_rid(0) == 11 && sched.pending_count() == 0,
+              "freed slot 0 immediately admits pending rid 11");
+        check(sched.next_prefill_slot() == 1,
+              "SRPT still favors slot 1 (2488 remaining) over slot 0 (5000)");
+    }
+
+    // 8. HeteroBatchScheduler: priority tier beats SRPT, aging promotes an
+    //    overdue long waiter ahead of a fresh short one.
+    {
+        HeteroBatchScheduler::Options opt;
+        opt.max_slots = 1;
+        opt.prefill_chunk_tokens = 512;
+        opt.srpt_aging_ms = 5000;
+        HeteroBatchScheduler prio_sched(opt);
+        const auto t0 = Clock::now();
+        (void)prio_sched.enqueue(21, 100, RequestPriority::Normal, t0);
+        (void)prio_sched.enqueue(22, 500, RequestPriority::High, t0);
+        (void)prio_sched.enqueue(23, 50, RequestPriority::Normal, t0);
+        check(prio_sched.admit_next(t0) == 0 && prio_sched.slot_rid(0) == 22,
+              "High priority wins over shorter Normal prompts");
+        prio_sched.finish_slot(0);
+        check(prio_sched.admit_next(t0) == 0 && prio_sched.slot_rid(0) == 23,
+              "within Normal tier SRPT picks shortest (50 before 100)");
+        prio_sched.finish_slot(0);
+
+        HeteroBatchScheduler age_sched(opt);
+        const auto ta = Clock::now();
+        (void)age_sched.enqueue(31, 10000, RequestPriority::Normal, ta);
+        const auto tb = ta + std::chrono::seconds(6);
+        (void)age_sched.enqueue(32, 100, RequestPriority::Normal, tb);
+        check(age_sched.admit_next(tb) == 0 && age_sched.slot_rid(0) == 31,
+              "aged long waiter (6s > 5s) is promoted before fresh short waiter");
+    }
+
+    // 9. Pause/resume reflects mailbox backpressure in the scheduler.
+    {
+        HeteroBatchScheduler::Options opt;
+        opt.max_slots = 2;
+        opt.prefill_chunk_tokens = 512;
+        HeteroBatchScheduler sched(opt);
+        const auto t0 = Clock::now();
+        (void)sched.enqueue(41, 64, RequestPriority::Normal, t0);
+        const int slot = sched.admit_next(t0);
+        check(slot == 0, "backpressure test admits slot 0");
+        sched.complete_prefill(slot);
+        sched.mark_decoding(slot);
+        check(sched.decoding_slots().size() == 1, "slot 0 initially decodable");
+        sched.pause_slot(slot);
+        check(sched.slot_phase(slot) == HeteroBatchScheduler::Phase::Paused &&
+                  sched.decoding_slots().empty(),
+              "paused slot is excluded from decode step");
+        sched.resume_slot(slot);
+        check(sched.slot_phase(slot) == HeteroBatchScheduler::Phase::Decoding &&
+                  sched.decoding_slots().size() == 1,
+              "resumed slot returns to decode step");
+        sched.finish_slot(slot);
+        check(sched.slot_phase(slot) == HeteroBatchScheduler::Phase::Free &&
+                  sched.occupied_slots() == 0,
+              "finish_slot frees slot for immediate reuse");
+    }
+
+    // 10. SlotMailbox: capacity/watermark clamps keep the resume watermark
+    //     strictly below capacity (a 1-slot mailbox can always drain + resume).
+    {
+        SlotMailbox tiny(0, 99);
+        check(tiny.capacity() == 1 && tiny.resume_watermark() == 0 && tiny.can_resume() &&
+                  tiny.try_push(1) && tiny.full() && !tiny.can_resume() && !tiny.try_push(2),
+              "mailbox clamps capacity>=1 and keeps watermark below capacity");
+    }
+
+    // 11. HeteroBatchScheduler: option clamps, defaults, and total accessors.
+    {
+        HeteroBatchScheduler::Options opt;
+        opt.max_slots = 100;
+        opt.prefill_chunk_tokens = 0;
+        opt.srpt_aging_ms = -5;
+        HeteroBatchScheduler clamped(opt);
+        check(clamped.options().max_slots == HeteroBatchScheduler::kMaxSlots &&
+                  clamped.options().prefill_chunk_tokens == 1 && clamped.options().srpt_aging_ms == 0,
+              "scheduler clamps max_slots/chunk/aging into range");
+
+        HeteroBatchScheduler defaults;
+        check(defaults.options().max_slots == 8 && defaults.options().prefill_chunk_tokens == 1024 &&
+                  defaults.options().srpt_aging_ms == 2000 && defaults.free_slot_count() == 8 &&
+                  defaults.occupied_slots() == 0 && defaults.pending_count() == 0,
+              "scheduler defaults: 8 free slots, C_pf=1024, aging 2000ms");
+        // Runtime (non-constant) index >= kMaxSlots exercises the accessor
+        // guards without the compiler folding a dead out-of-range branch.
+        volatile int oob_src = HeteroBatchScheduler::kMaxSlots + 91;
+        const int oob = oob_src;
+        check(defaults.slot_phase(-1) == HeteroBatchScheduler::Phase::Free &&
+                  defaults.slot_phase(oob) == HeteroBatchScheduler::Phase::Free &&
+                  defaults.slot_rid(oob) == 0 && defaults.slot_prompt_tokens(oob) == 0 &&
+                  defaults.slot_prefilled(-1) == 0 && defaults.remaining_prefill(oob) == 0 &&
+                  defaults.remaining_prefill(-1) == 0,
+              "scheduler out-of-range slot accessors are safe");
+        HeteroBatchScheduler::Options o3;
+        o3.max_slots = 2;
+        HeteroBatchScheduler two(o3);
+        two.pause_slot(2);
+        two.finish_slot(2);
+        two.complete_prefill(2);
+        check(two.slot_phase(2) == HeteroBatchScheduler::Phase::Free && two.free_slot_count() == 2 &&
+                  two.slot_prompt_tokens(2) == 0 && two.take_next_prefill_chunk(2).count == 0,
+              "scheduler ignores slots beyond its configured max_slots");
+        const auto free_chunk = defaults.take_next_prefill_chunk(3);
+        check(free_chunk.slot == 3 && free_chunk.count == 0 && free_chunk.remaining == 0 &&
+                  defaults.take_next_prefill_chunk(-1).count == 0 &&
+                  defaults.next_prefill_slot() == -1 && defaults.admit_next(Clock::now()) == -1,
+              "scheduler prefill/admit on an idle table are no-ops");
+        check(defaults.pending_jobs().empty() &&
+                  defaults.slots().size() == static_cast<size_t>(HeteroBatchScheduler::kMaxSlots),
+              "scheduler exposes empty pending and 8-slot views");
+        defaults.complete_prefill(0);
+        defaults.mark_decoding(0);
+        defaults.pause_slot(0);
+        defaults.resume_slot(0);
+        check(defaults.slot_phase(0) == HeteroBatchScheduler::Phase::Free &&
+                  defaults.decoding_slots().empty(),
+              "scheduler lifecycle calls on a free slot leave it Free");
+
+        HeteroBatchScheduler::Options o2;
+        o2.max_slots = 1;
+        o2.prefill_chunk_tokens = 4;
+        HeteroBatchScheduler chunked(o2);
+        const auto t0 = Clock::now();
+        check(chunked.enqueue(77, 10, RequestPriority::Normal, t0) == 1 &&
+                  chunked.pending_jobs().size() == 1 && chunked.pending_jobs()[0].rid == 77 &&
+                  chunked.admit_next(t0) == 0 && chunked.slot_prompt_tokens(0) == 10 &&
+                  chunked.remaining_prefill(0) == 10 && !chunked.prefill_complete(0),
+              "scheduler enqueue/admit publish prompt bookkeeping");
+        const auto k0 = chunked.take_next_prefill_chunk(0);
+        const auto k1 = chunked.take_next_prefill_chunk(0);
+        const auto k2 = chunked.take_next_prefill_chunk(0);
+        check(k0.start == 0 && k0.count == 4 && k0.remaining == 6 && k1.start == 4 && k1.count == 4 &&
+                  k1.remaining == 2 && k2.start == 8 && k2.count == 2 && k2.remaining == 0 &&
+                  chunked.prefill_complete(0) && chunked.remaining_prefill(0) == 0 &&
+                  chunked.take_next_prefill_chunk(0).count == 0,
+              "scheduler chunk walk 4+4+2 covers a 10-token prompt exactly");
+        chunked.mark_decoding(0);
+        chunked.reset();
+        check(chunked.slot_phase(0) == HeteroBatchScheduler::Phase::Free && chunked.pending_count() == 0,
+              "scheduler reset clears slots and pending jobs");
+    }
+
+    // 12. SlotMailbox across threads: FIFO/seq integrity against a slow
+    //     consumer, and terminal transitions wake a blocked consumer through
+    //     the condition variable rather than the wait timeout.
+    {
+        SlotMailbox mb(16, 4);
+        constexpr int kN = 20000;
+        std::atomic<bool> producer_gave_up{false};
+        std::thread producer([&]() {
+            for (int i = 0; i < kN; ++i) {
+                while (!mb.try_push(i)) {
+                    if (mb.abort_requested()) {
+                        producer_gave_up.store(true, std::memory_order_release);
+                        return;
+                    }
+                    std::this_thread::yield();
+                }
+            }
+        });
+        int64_t expected = 0;
+        int received = 0;
+        bool order_ok = true;
+        bool seq_ok = true;
+        uint64_t last_seq = 0;
+        const auto deadline = Clock::now() + std::chrono::seconds(30);
+        HeteroTokenEvent ev;
+        while (received < kN && Clock::now() < deadline) {
+            const auto st = mb.wait_pop_for(ev, std::chrono::milliseconds(50));
+            if (st == SlotMailbox::WaitStatus::Timeout) continue;
+            if (st != SlotMailbox::WaitStatus::Event) {
+                order_ok = false;
+                break;
+            }
+            if (ev.token_id != expected) order_ok = false;
+            if (ev.seq != last_seq + 1) seq_ok = false;
+            last_seq = ev.seq;
+            ++expected;
+            ++received;
+        }
+        if (received < kN) mb.request_abort();
+        producer.join();
+        check(!producer_gave_up.load(std::memory_order_acquire) && order_ok && seq_ok &&
+                  received == kN && mb.pushed() == static_cast<uint64_t>(kN) && mb.size() == 0,
+              "mailbox cross-thread FIFO order + seq monotonicity over 20000 events");
+
+        auto blocked_wait = [&](SlotMailbox& target, SlotMailbox::WaitStatus want,
+                               const char* label, auto&& trigger) {
+            std::atomic<bool> got{false};
+            bool matched = false;
+            std::thread consumer([&]() {
+                HeteroTokenEvent e;
+                matched = (target.wait_pop_for(e, std::chrono::seconds(30)) == want);
+                got.store(true, std::memory_order_release);
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const auto t0 = Clock::now();
+            trigger();
+            for (int i = 0; i < 2000 && !got.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            consumer.join();
+            const double wake_ms =
+                std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            check(got.load(std::memory_order_acquire) && matched && wake_ms < 1000.0, label);
+        };
+        SlotMailbox aborted_mb(4, 2);
+        blocked_wait(aborted_mb, SlotMailbox::WaitStatus::Aborted,
+                     "request_abort wakes a blocked consumer promptly with Aborted",
+                     [&]() { aborted_mb.request_abort(); });
+        SlotMailbox finished_mb(4, 2);
+        blocked_wait(finished_mb, SlotMailbox::WaitStatus::Finished,
+                     "set_finished wakes a blocked consumer promptly with Finished",
+                     [&]() { finished_mb.set_finished(HeteroFinishInfo{}); });
+        SlotMailbox fed_mb(4, 2);
+        blocked_wait(fed_mb, SlotMailbox::WaitStatus::Event,
+                     "try_push wakes a blocked consumer promptly with the event",
+                     [&]() { (void)fed_mb.try_push(4242); });
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3562,6 +3958,7 @@ int main() {
     test_persistent_content_guard_b3_window2_p2();
     test_turn_gate_srpt();
     test_background_chunk_yield();
+    test_hetero_slot_mailbox_and_scheduler();
     std::printf("Sprint C summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
