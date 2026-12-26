@@ -1182,6 +1182,55 @@ int main() {
                   "select_host_prefix_eviction_victim uses pure LRU between two long threads");
         }
 
+        // Fixed-frame media-omission suffix-alignment reuse tests
+        {
+            constexpr int kVocab = 200000;
+            std::vector<int64_t> hist;
+            hist.reserve(12000);
+            for (int i = 0; i < 3000; ++i) hist.push_back((i * 31 + 7) % 50000);
+            const size_t img_stub_pos = hist.size();
+            for (int i = 0; i < 18; ++i) hist.push_back(60000 + i); // tool close + synthetic user hdr
+            for (int i = 0; i < 729; ++i) hist.push_back(-1000000LL - i); // synthetic visual patch IDs
+            for (int i = 0; i < 5; ++i) hist.push_back(70000 + i); // image_end + eot
+            const size_t after_img = hist.size();
+            for (int i = 0; i < 6000; ++i) hist.push_back((i * 17 + 12345) % 80000);
+            const size_t ck_raw = hist.size();
+            for (int i = 0; i < 140; ++i) hist.push_back(90000 + i); // stripped <|thought|> tail
+
+            // Case 1: OMP replaces image with 10-token `[1 image omitted: provider]`, strips thought, appends 800 new tok
+            std::vector<int64_t> prompt;
+            prompt.insert(prompt.end(), hist.begin(), hist.begin() + static_cast<ptrdiff_t>(img_stub_pos));
+            for (int i = 0; i < 10; ++i) prompt.push_back(85000 + i); // omitted stub
+            prompt.insert(prompt.end(), hist.begin() + static_cast<ptrdiff_t>(after_img),
+                          hist.begin() + static_cast<ptrdiff_t>(ck_raw));
+            const size_t expected_prompt_end = prompt.size();
+            for (int i = 0; i < 800; ++i) prompt.push_back(110000 + i); // new turn + new image
+            const size_t raw_lcp = compute_token_lcp(hist, prompt);
+            check(raw_lcp == img_stub_pos, "media-omit test LCP stops at omitted image");
+            const auto al = find_media_omission_suffix_alignment(hist, prompt, raw_lcp, kVocab, ck_raw);
+            check(al.matched && al.hist_end == ck_raw && al.prompt_end == expected_prompt_end &&
+                      al.delta == static_cast<int64_t>(expected_prompt_end) - static_cast<int64_t>(ck_raw),
+                  "find_media_omission_suffix_alignment matches omitted image with stripped thought tail");
+
+            // Case 2: Text edit inside recent 4096-token tail must be rejected
+            auto prompt_recent_edit = prompt;
+            prompt_recent_edit[expected_prompt_end - 1000] ^= 12345;
+            const auto al_re = find_media_omission_suffix_alignment(hist, prompt_recent_edit, raw_lcp, kVocab, ck_raw);
+            check(!al_re.matched, "find_media_omission_suffix_alignment rejects edits inside recent 4K tail");
+
+            // Case 3: Plain text edit (no visual token IDs in hist at raw_lcp) must be rejected
+            auto hist_text = hist;
+            for (size_t i = img_stub_pos; i < after_img; ++i) hist_text[i] = 42000 + static_cast<int64_t>(i - img_stub_pos);
+            const auto al_txt = find_media_omission_suffix_alignment(hist_text, prompt, raw_lcp, kVocab, ck_raw);
+            check(!al_txt.matched, "find_media_omission_suffix_alignment rejects non-visual text deletions");
+
+            // Case 4: Visual omission too close to the end (< 4096 tokens remaining) must be rejected
+            std::vector<int64_t> hist_near(hist.begin(), hist.begin() + static_cast<ptrdiff_t>(img_stub_pos + 2000));
+            std::vector<int64_t> prompt_near(prompt.begin(), prompt.begin() + static_cast<ptrdiff_t>(img_stub_pos + 1300));
+            const auto al_near = find_media_omission_suffix_alignment(hist_near, prompt_near, raw_lcp, kVocab, 0);
+            check(!al_near.matched, "find_media_omission_suffix_alignment rejects omissions inside recent 4K SWA guard");
+        }
+
         const char* av[] = {"nefon-serve", "--model", "m", "--think-budget-ratio", "0.65", "--log-prefix-diff"};
         auto o = parse_serve_cli(6, const_cast<char**>(av));
         check(o.log_prefix_diff && o.scfg.think_budget_ratio > 0.64f && o.scfg.think_budget_ratio < 0.66f,

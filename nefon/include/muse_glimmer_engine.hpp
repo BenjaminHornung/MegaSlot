@@ -229,6 +229,7 @@ public:
     void compact_fixed_frame_slot(int slot, int min_free_needed = 1);
     void rehydrate_fixed_frame_recalled(int slot, const int64_t* h_tokens, int count,
                                         int recalled_offset = 0, bool mask_unused_tail = true);
+    void rebind_compacted_prefix_history(int slot, const int64_t* new_prefix, size_t new_len);
     bool use_kvarn_global() const { return use_kvarn_global_; }
     int logits_stride() const { return (w_output_.rows > cfg_.vocab_size) ? w_output_.rows : cfg_.vocab_size; }
     void output_exl3_logits_to(const float* d_x_norm, float* d_logits_out, int B, cudaStream_t stream = nullptr);

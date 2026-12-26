@@ -1427,7 +1427,13 @@ void MuseGlimmerHttpServer::batch_loop() {
                 int best_gpu_s = -1;
                 size_t best_gpu_lcp = 0;
                 size_t best_gpu_raw = 0;
+                size_t best_gpu_hist_end = 0;
+                int64_t best_gpu_omit_delta = 0;
+                size_t best_gpu_omit_raw_lcp = 0;
                 bool best_gpu_clamped = false;
+                bool best_gpu_media_omit = false;
+                const bool allow_media_omit_reuse =
+                    engine_.fixed_frame_enabled() && (std::getenv("NEFON_NO_MEDIA_OMIT_REUSE") == nullptr);
                 // Track the idle warm slot with the largest history for prefix-diff diagnostics
                 // (captured before any slot reset/restore overwrites its token history).
                 int diag_s = -1;
@@ -1439,8 +1445,37 @@ void MuseGlimmerHttpServer::batch_loop() {
                     if (slots[static_cast<size_t>(s)].occupied) continue;
                     size_t raw_lcp = 0;
                     bool clamped = false;
-                    const size_t lcp = compute_lcp_for_slot(s, pids, raw_lcp, clamped);
-                    const size_t hlen = engine_.slot_history(s).size();
+                    size_t lcp = compute_lcp_for_slot(s, pids, raw_lcp, clamped);
+                    size_t hist_end = lcp;
+                    int64_t omit_delta = 0;
+                    size_t omit_raw_lcp = 0;
+                    bool is_media_omit = false;
+                    const auto& shist = engine_.slot_history(s);
+                    const size_t hlen = shist.size();
+                    if (lcp == 0 && allow_media_omit_reuse && hlen >= 8192) {
+                        const int ck_raw = engine_.slot_swa_ckpt_raw_pos(s);
+                        auto al = hf::find_media_omission_suffix_alignment(
+                            shist, pids, raw_lcp, vocab_size,
+                            (ck_raw > 0) ? static_cast<size_t>(ck_raw) : 0);
+                        if (al.matched) {
+                            bool al_clamped = false;
+                            if (ck_raw > 0 && al.hist_end > static_cast<size_t>(ck_raw) &&
+                                (hlen - al.hist_end) > static_cast<size_t>(engine_.swa_slack())) {
+                                al.hist_end = static_cast<size_t>(ck_raw);
+                                al.prompt_end = static_cast<size_t>(static_cast<int64_t>(ck_raw) + al.delta);
+                                al_clamped = true;
+                            }
+                            if (al.prompt_end > 0 &&
+                                engine_.can_reuse_prefix_slot(s, static_cast<int>(al.hist_end))) {
+                                lcp = al.prompt_end;
+                                hist_end = al.hist_end;
+                                omit_delta = al.delta;
+                                omit_raw_lcp = raw_lcp;
+                                clamped = al_clamped;
+                                is_media_omit = true;
+                            }
+                        }
+                    }
                     if (hlen >= 1024 && (diag_s < 0 || hlen > diag_hist_len)) {
                         diag_s = s;
                         diag_hist_len = hlen;
@@ -1450,8 +1485,12 @@ void MuseGlimmerHttpServer::batch_loop() {
                     }
                     if (lcp > best_gpu_lcp) {
                         best_gpu_lcp = lcp;
-                        best_gpu_raw = raw_lcp;
+                        best_gpu_raw = is_media_omit ? lcp : raw_lcp;
+                        best_gpu_hist_end = hist_end;
+                        best_gpu_omit_delta = omit_delta;
+                        best_gpu_omit_raw_lcp = omit_raw_lcp;
                         best_gpu_clamped = clamped;
+                        best_gpu_media_omit = is_media_omit;
                         best_gpu_s = s;
                     }
                 }
@@ -1630,6 +1669,8 @@ void MuseGlimmerHttpServer::batch_loop() {
                     bool swa_clamped = best_gpu_clamped;
                     bool host_restored = false;
                     const bool df2_ok = can_df2_slot(chosen_s);
+                    const size_t reuse_target = best_gpu_media_omit ? best_gpu_hist_end : best_gpu_lcp;
+                    bool media_omit_reused = false;
                     if (use_cow_fork) {
                         if (engine_.slot_pos(chosen_s) >= 512) {
                             stash_slot_with_df2(chosen_s, 0);
@@ -1654,9 +1695,22 @@ void MuseGlimmerHttpServer::batch_loop() {
                             reset_slot_ff_meta(chosen_s);
                             if (df2_ok) dflash_->reset_slot(chosen_s);
                         }
-                    } else if (gpu_direct_hit && engine_.try_reuse_prefix_slot(chosen_s, static_cast<int>(best_gpu_lcp))) {
+                    } else if (gpu_direct_hit && engine_.try_reuse_prefix_slot(chosen_s, static_cast<int>(reuse_target))) {
                         hit_lcp = best_gpu_lcp;
-                        if (df2_ok) {
+                        if (best_gpu_media_omit) {
+                            engine_.rebind_compacted_prefix_history(chosen_s, pids.data(), best_gpu_lcp);
+                            media_omit_reused = true;
+                            std::fprintf(stderr,
+                                "[MediaOmitReuse] rid=%llu slot=%d raw_lcp=%zu hist_end=%zu -> hit=%zu (delta=%lld, saved=%zu tok)\n",
+                                static_cast<unsigned long long>(r->rid), chosen_s,
+                                best_gpu_omit_raw_lcp, best_gpu_hist_end, best_gpu_lcp,
+                                static_cast<long long>(best_gpu_omit_delta),
+                                (best_gpu_lcp > best_gpu_omit_raw_lcp) ? (best_gpu_lcp - best_gpu_omit_raw_lcp) : size_t(0));
+                            if (df2_ok) {
+                                dflash_->reset_slot(chosen_s);
+                                slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
+                            }
+                        } else if (df2_ok) {
                             if (!slot_df2_synced[static_cast<size_t>(chosen_s)] ||
                                 !dflash_->restore_checkpoint_slot(chosen_s, df2_pos_of(chosen_s))) {
                                 dflash_->reset_slot(chosen_s);
@@ -1793,8 +1847,10 @@ void MuseGlimmerHttpServer::batch_loop() {
                     const auto t_prep1 = std::chrono::steady_clock::now();
                     as.prefill_ms_acc = std::chrono::duration<double, std::milli>(t_prep1 - t_prep0).count();
                     r->res.prefix_hit = hit_lcp;
-                    r->res.prefix_miss_reason = hf::classify_prefix_miss_reason(
-                        prev_hist, raw_lcp_used, hit_lcp, swa_clamped, false, false, false, host_restored);
+                    r->res.prefix_miss_reason = media_omit_reused
+                        ? (swa_clamped ? "hit_media_omit_swa_clamped" : "hit_media_omit")
+                        : hf::classify_prefix_miss_reason(
+                              prev_hist, raw_lcp_used, hit_lcp, swa_clamped, false, false, false, host_restored);
                     {
                         const char* pd_env = std::getenv("NEFON_PREFIX_DIFF_LOG");
                         const bool force_diff_log = (pd_env && pd_env[0] != '\0' && std::atoi(pd_env) != 0);

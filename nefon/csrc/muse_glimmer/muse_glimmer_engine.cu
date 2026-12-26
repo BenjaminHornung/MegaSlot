@@ -1800,6 +1800,37 @@ bool MuseGlimmerEngine::try_reuse_prefix(int new_pos) {
     return try_reuse_prefix_slot(0, new_pos);
 }
 
+void MuseGlimmerEngine::rebind_compacted_prefix_history(int slot, const int64_t* new_prefix, size_t new_len) {
+    if (!initialized_ || !fixed_frame_global_ || slot < 0 || slot >= max_batch_slots_ ||
+        (new_len > 0 && new_prefix == nullptr)) {
+        return;
+    }
+    const size_t old_len = (slot == 0) ? history_ids_.size() : slot_history_[size_t(slot)].size();
+    const int64_t delta = static_cast<int64_t>(new_len) - static_cast<int64_t>(old_len);
+    slot_history_[size_t(slot)].assign(new_prefix, new_prefix + new_len);
+    if (slot == 0) {
+        history_ids_.assign(new_prefix, new_prefix + new_len);
+        if (swa_ckpt_raw_pos_ > 0) {
+            swa_ckpt_raw_pos_ = static_cast<int>(std::max<int64_t>(0, static_cast<int64_t>(swa_ckpt_raw_pos_) + delta));
+        }
+        for (auto& ck : swa_ckpts_) {
+            if (ck.raw_pos > 0) {
+                ck.raw_pos = static_cast<int>(std::max<int64_t>(0, static_cast<int64_t>(ck.raw_pos) + delta));
+            }
+        }
+    } else if (size_t(slot) < slot_swa_ckpt_.size() && slot_swa_ckpt_[size_t(slot)].raw_pos > 0) {
+        slot_swa_ckpt_[size_t(slot)].raw_pos =
+            static_cast<int>(std::max<int64_t>(0, static_cast<int64_t>(slot_swa_ckpt_[size_t(slot)].raw_pos) + delta));
+    }
+    if (size_t(slot) < slot_logical_pos_.size()) {
+        slot_logical_pos_[size_t(slot)] = static_cast<int64_t>(new_len);
+    }
+    if (size_t(slot) < slot_photon_compressed_end_.size() && slot_photon_compressed_end_[size_t(slot)] > 0) {
+        slot_photon_compressed_end_[size_t(slot)] =
+            static_cast<int>(std::max<int64_t>(0, static_cast<int64_t>(slot_photon_compressed_end_[size_t(slot)]) + delta));
+    }
+}
+
 void MuseGlimmerEngine::clear_host_prefix_cache() {
     host_prefix_cache_.clear();
     host_prefix_used_bytes_.store(0, std::memory_order_relaxed);
@@ -2607,6 +2638,12 @@ bool MuseGlimmerEngine::restore_host_prefix_to_slot(
 
 bool MuseGlimmerEngine::save_session(const std::string& path) const {
     if (!initialized_ || path.empty()) return false;
+    if (fixed_frame_global_ && !slot_logical_pos_.empty() && slot_logical_pos_[0] > cur_pos_) {
+        std::fprintf(stderr,
+            "[MuseGlimmerEngine] Skipping --session-resume save for compacted fixed-frame slot (%lld logical -> %d phys tok)\n",
+            static_cast<long long>(slot_logical_pos_[0]), cur_pos_);
+        return false;
+    }
     HF_CUDA_CHECK(cudaSetDevice(device_id_));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     std::error_code ec;
