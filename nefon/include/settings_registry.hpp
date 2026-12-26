@@ -1144,6 +1144,25 @@ inline const std::vector<Spec>& registry() {
         // ---- Sprint-1B Part 2: DSA-Indexer v2 (MQ=64 shared key tile + decoupled Stage-2 Q12) ----
         detail::mk_bool("NEFON_DSA_OPUS_K2_V2", "0",
                         "Sprint-1B: opt-in DSA-Indexer v2 (MQ=64 key-sharing pure-WMMA Stage-1 + decoupled coalesced Stage-2 Q12 rescore, 0-FN, 0-ULP, 0 MiB VRAM delta; default 0)"),
+        // ---- Sprint-1B Part 1 + Part 3 / Wave-48B ----
+        detail::mk_bool("NEFON_EXL3_MOE_COMPACT_WORKLIST", "1",
+                        "Sprint-1B Part 1: wave-compacted MoE expert worklist (skips empty (expert, tile) pairs in the decode pool; default 1, 0 = legacy dense sweep)"),
+        detail::mk_bool("NEFON_OPUS_K3_DIRECT_I8", "0",
+                        "Sprint-1B Part 3: fuse Opus-K3 fused_norm_wht straight to prequantized INT8 and feed exl3_linear_clamped_relu2_wht128_prequant_i8 at shexp_w1/dense_w1 prefill (0 B extra VRAM, exact fallback when ineligible; default 0)"),
+        detail::mk_bool("NEFON_HETERO_BATCH_RUNNER", "0",
+                        "Wave-48B: opt-in heterogeneous batch runner (mixed prefill/decode slots in one step; default 0)"),
+        detail::mk_bool("NEFON_AVX512_SUPERBLOCKS", "1",
+                        "Wave-48B: AVX-512 host indexer superblock tiling (default 1, 0 = per-block scan)"),
+        // ---- Sprint-2C: certified 0-FN SID active-block pruning ----
+        detail::mk_bool("NEFON_DSA_PREFILL_SID_PRUNE", "0",
+                        "Sprint-2C: opt-in certified 0-FN SID active-block pruning for M>1 prefill chunks (per-64-query-tile block screen feeds DSA-Indexer v2 Stage-1; default 0 = bit-identical dense scan)"),
+        detail::mk_bool("NEFON_DSA_SID_SKIP_LOG", "0",
+                        "Sprint-2C: one-shot stderr telemetry of the measured SID active-block fraction per layer (default 0)"),
+        // ---- Sprint-2A / Sprint-2B (kernel work in flight; flags registered so .mslot folds them) ----
+        detail::mk_bool("NEFON_EXL3_MOE_PF_W2_IU8", "0",
+                        "Sprint-2B: opt-in IU8 BK=64 prefill kernel for the routed MoE W2 projection (default 0 = FP16 path)"),
+        detail::mk_bool("NEFON_EXL3_MOE_NBLOCK_OUTER", "0",
+                        "Sprint-2A: opt-in N-Block-Outer/K-contiguous MoE weight repack with warp-private LDS staging (loader-time permutation, 0 B extra VRAM; default 0)"),
     };
     return reg;
 }

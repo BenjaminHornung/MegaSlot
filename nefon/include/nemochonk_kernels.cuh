@@ -922,6 +922,33 @@ constexpr int DSA_STREAM_MAX_K_PUBLIC = 2048;
 //   - Prefill FP32: <= 16 MiB (64 x 65536 x 4 B)
 //   - Decode M<=8:  0 score writes (partition-merge directly into d_scores_scratch!)
 // `scores_buf_bytes` is the exact byte capacity of `d_scores_scratch` / `d_scores_bf16_scratch`.
+// ----------------------------------------------------------------------------
+// Sprint-2C: certified 0-FN SID active-block prune inputs for the DSA-Indexer v2
+// Stage-1 candidate scan (NEFON_DSA_PREFILL_SID_PRUNE=1).
+//
+// The block screen is only 0-FN for the queries it was screened for, and the v2
+// Stage-1 CTA shares one key strip across MQ = kV2GroupQueries = 64 queries, so
+// the list is stored per 64-query tile: row t covers queries [64*t, 64*t + 64).
+// The K2 warm-topk launcher clamps its query group to 64 while a valid view is
+// attached, so one scan call consumes exactly one screened row.
+//
+// `valid() == false` (the default) keeps the scan on the dense path, bit-identical
+// to a build without this struct.
+// ----------------------------------------------------------------------------
+struct DsaSidPruneView {
+    const int32_t* d_active_blocks   = nullptr; // [tiles][row_stride] ascending block ids
+    const int32_t* d_active_count    = nullptr; // Optional [tiles] exact device-side counts
+    int            max_active_blocks = 0;       // Host upper bound on entries per tile
+    int            row_stride        = 0;       // Elements between tile rows (>= max_active_blocks)
+    int            sid_block_size    = 256;     // Keys per SID block (power of two, >= 64)
+
+    bool valid() const noexcept {
+        return d_active_blocks != nullptr && max_active_blocks > 0 &&
+               row_stride >= max_active_blocks && sid_block_size >= 64 &&
+               (sid_block_size & (sid_block_size - 1)) == 0;
+    }
+};
+
 void launch_dsa_idx_score_topk_stream(
     const float* iq,
     const float* iw_scaled,
@@ -934,7 +961,9 @@ void launch_dsa_idx_score_topk_stream(
     cudaStream_t stream,
     bool idx_int4 = false,
     bool already_flushed = false,
-    const int32_t* d_row_lens = nullptr);
+    const int32_t* d_row_lens = nullptr,
+    const DsaSidPruneView* sid_prune = nullptr,
+    int sid_prune_tile0 = 0);
 
 void launch_dsa_idx_score_topk_stream_bf16(
     const float* iq,
@@ -948,7 +977,9 @@ void launch_dsa_idx_score_topk_stream_bf16(
     cudaStream_t stream,
     bool idx_int4 = true,
     bool already_flushed = false,
-    const int32_t* d_row_lens = nullptr);
+    const int32_t* d_row_lens = nullptr,
+    const DsaSidPruneView* sid_prune = nullptr,
+    int sid_prune_tile0 = 0);
 
 void launch_dsa_idx_score_topk_stream_dpos(
     const float* iq,

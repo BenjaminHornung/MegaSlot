@@ -80,6 +80,22 @@ bool launch_exl3_linear_clamped_relu2_wht128_f16(
     int M,
     cudaStream_t stream);
 
+// Sprint-1B Part 3: MR-WHT-I8 pre-quantized twin of the call above (defined in
+// csrc/exl3_sm86/gemm_trellis_prefill.cu). Consumes the (x_q_i8, s_x,
+// row_sum_xq) triple that Opus-K3 Direct-INT8 emits, so the FP16 x_rot HBM
+// round-trip and the separate quant launch both disappear. Returns false when
+// the weight/shape is ineligible, leaving the caller on the exact FP16 path.
+bool launch_exl3_linear_clamped_relu2_wht128_prequant_i8(
+    const int8_t* x_q_i8,
+    const float* s_x,
+    const int32_t* row_sum_xq,
+    const Exl3Linear& w1,
+    const half* w2_suh,
+    float clamp_scale,
+    half* a1_rot_out,
+    int M,
+    cudaStream_t stream);
+
 bool launch_exl3_linear_prefill_cublas_budget(
     const half* x_rot,
     void* scratch,
@@ -2607,6 +2623,112 @@ inline bool try_launch_opus_k3_write_read(
 
 // Prerotated EXL3 GEMM that never writes past scratch + scratch_bytes. The callee reads 0 as
 // "no limit", so an empty budget is passed as 1 byte (single pass, no Split-K partials).
+// ---------------------------------------------------------------------------
+// Sprint-1B Part 3: Opus-K3 Direct-INT8 (NEFON_OPUS_K3_DIRECT_I8)
+//
+// One pass FP24 wide-residual streams -> RMSNorm -> suh -> WHT-128 ->
+// FP16-rounded row absmax -> symmetric INT8, feeding the MR-WHT-I8
+// pre-quantized clamped-ReLU^2 GEMM directly. Versus the FP16 route this drops
+// the [M, H] FP16 x_rot HBM write + read and one quantize launch; the INT8
+// staging buffer is carved out of the prefill scratch the FP16 path already
+// reserves for x_rot (int8[M, H] is half of half[M, H]), so VRAM delta is 0 B.
+//
+// Only the FP24 split-plane K3 launcher has a _to_i8 variant, so FP32 streams
+// (NEFON_WIDE_RES_FP24=0) always fall back. Every failure path returns false
+// before anything outside scratch is written, so the caller can run the exact
+// FP16 path unchanged.
+// ---------------------------------------------------------------------------
+inline bool engine_opus_k3_direct_i8_enabled() noexcept {
+#if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
+    static const bool on = hf::nemochonk::opus_k3::opus_k3_direct_i8_enabled();
+    return on;
+#else
+    return false;
+#endif
+}
+
+// Stage 1 + 2 only: streams -> (x_q_i8, s_x, row_sum_xq) -> a1_rot (FP16,
+// clamped ReLU^2, w2-suh folded). `scratch` must hold a1_rot[M, w1.out] plus the
+// INT8 triple; `out_w_scratch` / `out_w_scratch_bytes` report what is left for
+// the caller's w2 GEMM.
+inline bool try_launch_opus_k3_direct_i8_relu2(
+    const uint16_t* streams_hi,
+    const uint8_t* streams_lo,
+    const float* read_logit,
+    const float* norm_w,
+    const hf::Exl3Linear& w1,
+    const hf::Exl3Linear& w2,
+    float clamp_scale,
+    half* a1_rot_out,
+    void* scratch,
+    size_t scratch_bytes,
+    void** out_w_scratch,
+    size_t* out_w_scratch_bytes,
+    int M, int H, int num_res, float eps,
+    cudaStream_t stream)
+{
+#if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
+    if (!engine_opus_k3_direct_i8_enabled() || !engine_opus_k3_prefill_enabled()) return false;
+    if (streams_hi == nullptr || streams_lo == nullptr || read_logit == nullptr ||
+        a1_rot_out == nullptr || scratch == nullptr) {
+        return false;
+    }
+    if (M < 64 || H < 128 || (H & 127) != 0 || num_res <= 0) return false;
+    if (w1.suh == nullptr || w1.svh == nullptr || w2.suh == nullptr) return false;
+    if ((w1.in_features & 127) != 0 || (w1.out_features & 127) != 0 ||
+        w1.in_features != H) {
+        return false;
+    }
+
+    auto align256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
+    const size_t xq_bytes  = align256(static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(int8_t));
+    const size_t sx_bytes  = align256(static_cast<size_t>(M) * sizeof(float));
+    const size_t rsx_bytes = align256(static_cast<size_t>(M) * sizeof(int32_t));
+    const size_t i8_total  = xq_bytes + sx_bytes + rsx_bytes;
+    if (i8_total + 4096ULL > scratch_bytes) return false;
+
+    uint8_t* base = static_cast<uint8_t*>(scratch);
+    int8_t*  x_q_i8     = reinterpret_cast<int8_t*>(base);
+    float*   s_x        = reinterpret_cast<float*>(base + xq_bytes);
+    int32_t* row_sum_xq = reinterpret_cast<int32_t*>(base + xq_bytes + sx_bytes);
+
+    hf::nemochonk::opus_k3::OpusK3Fp24ToI8Params kp{};
+    kp.streams_hi = streams_hi;
+    kp.streams_lo = streams_lo;
+    kp.read_logit = read_logit;
+    kp.norm_w = norm_w;
+    kp.suh_f16 = reinterpret_cast<const uint16_t*>(w1.suh);
+    kp.x_q_i8 = x_q_i8;
+    kp.s_x = s_x;
+    kp.row_sum_xq = row_sum_xq;
+    kp.x_norm_out = nullptr;
+    kp.M = M;
+    kp.dim = H;
+    kp.num_res = num_res;
+    kp.eps = eps;
+    kp.raw_read_weights = false;
+    if (!hf::nemochonk::opus_k3::launch_opus_k3_fused_norm_wht_fp24_to_i8(
+            kp, stream, /*force_enable=*/true)) {
+        return false;
+    }
+    if (!hf::launch_exl3_linear_clamped_relu2_wht128_prequant_i8(
+            x_q_i8, s_x, row_sum_xq, w1, w2.suh, clamp_scale, a1_rot_out, M, stream)) {
+        // K3 only wrote scratch, so bailing out here is still exact: the caller
+        // reruns the FP16 route from the untouched streams.
+        return false;
+    }
+    if (out_w_scratch != nullptr) *out_w_scratch = static_cast<void*>(base + i8_total);
+    if (out_w_scratch_bytes != nullptr) *out_w_scratch_bytes = scratch_bytes - i8_total;
+    return true;
+#else
+    (void)streams_hi; (void)streams_lo; (void)read_logit; (void)norm_w; (void)w1; (void)w2;
+    (void)clamp_scale; (void)a1_rot_out; (void)scratch; (void)scratch_bytes;
+    (void)out_w_scratch; (void)out_w_scratch_bytes;
+    (void)M; (void)H; (void)num_res; (void)eps; (void)stream;
+    return false;
+#endif
+}
+
 inline void launch_exl3_prerotated_bounded(
     const half* x_rot, void* scratch, size_t scratch_bytes,
     const hf::Exl3Linear& w, float* y_f32, int M, cudaStream_t stream)
@@ -2698,6 +2820,47 @@ inline void launch_exl3_shexp_from_prerotated(
     launch_exl3_prerotated_bounded(a1_rot, w_scratch, w_scratch_bytes, w2, y_f32, M, stream);
 }
 
+
+// Sprint-1B Part 3: Direct-INT8 twin of the
+// (try_launch_opus_k3_wide_res_wht128 -> launch_exl3_shexp_from_prerotated) pair.
+// a1_rot lives at the base of the caller's scratch exactly as in the FP16 helper;
+// the INT8 triple sits behind it and the w2 GEMM gets what remains.
+inline bool try_launch_exl3_ffn_k3_direct_i8(
+    const uint16_t* streams_hi,
+    const uint8_t* streams_lo,
+    const float* read_logit,
+    const float* norm_w,
+    const hf::Exl3Linear& w1,
+    const hf::Exl3Linear& w2,
+    float* y_f32,
+    int M, int H, int num_res, float eps,
+    float clamp_scale,
+    void* d_scratch,
+    size_t scratch_budget_bytes,
+    cudaStream_t stream)
+{
+    if (y_f32 == nullptr || d_scratch == nullptr) return false;
+    if (w2.in_features != w1.out_features || (w2.out_features & 127) != 0 || w2.svh == nullptr) {
+        return false;
+    }
+    auto align256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
+    const size_t a1_off =
+        align256(static_cast<size_t>(M) * static_cast<size_t>(w1.out_features) * sizeof(half));
+    if (a1_off + 4096ULL >= scratch_budget_bytes) return false;
+
+    uint8_t* base = static_cast<uint8_t*>(d_scratch);
+    half* a1_rot = reinterpret_cast<half*>(base);
+    void* w_scratch = nullptr;
+    size_t w_scratch_bytes = 0;
+    if (!try_launch_opus_k3_direct_i8_relu2(
+            streams_hi, streams_lo, read_logit, norm_w, w1, w2, clamp_scale, a1_rot,
+            static_cast<void*>(base + a1_off), scratch_budget_bytes - a1_off,
+            &w_scratch, &w_scratch_bytes, M, H, num_res, eps, stream)) {
+        return false;
+    }
+    launch_exl3_prerotated_bounded(a1_rot, w_scratch, w_scratch_bytes, w2, y_f32, M, stream);
+    return true;
+}
 
 // Copies the emitted token of each sampler row into a dense int32 array.
 __global__ __launch_bounds__(32)
@@ -6739,11 +6902,14 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             HF_CUDA_CHECK(cudaHostGetDevicePointer(&d_bounce, h_pageable_idx_bounce_, 0));
             d_pageable_idx_bounce_ = static_cast<uint8_t*>(d_bounce);
             pageable_idx_stage_bytes_ = pageable_idx_bounce_bytes_;
-            // W18-4B: Per-layer persistent pinned bounce slices (8 layers x 8 MiB = 64 MiB max,
-            // 116,508 i4 rows/layer) so decode appends only M new rows instead of memcpy'ing 0..total_pos.
+            // W18-4B: Per-layer persistent pinned bounce slices so decode appends only M new rows
+            // instead of memcpy'ing 0..total_pos.
+            // Wave-49D: 8 -> 16 MiB per layer and 64 -> 128 MiB total, so 8 indexer layers keep a
+            // full 16 MiB slice each (233,016 i4 rows/layer) instead of being clipped to 8 MiB by
+            // the total cap at the 8M context profile.
             if (num_indexer_layers_ > 0 && dsa_idx_k_row_bytes_ > 0) {
-                constexpr size_t kPerLayerIdxBounceMaxBytes = 8ULL * 1024ULL * 1024ULL;
-                constexpr size_t kTotalIdxBounceMaxBytes = 64ULL * 1024ULL * 1024ULL;
+                constexpr size_t kPerLayerIdxBounceMaxBytes = 16ULL * 1024ULL * 1024ULL;
+                constexpr size_t kTotalIdxBounceMaxBytes = 128ULL * 1024ULL * 1024ULL;
                 const size_t per_layer_cap = std::min<size_t>(
                     kPerLayerIdxBounceMaxBytes,
                     kTotalIdxBounceMaxBytes / static_cast<size_t>(num_indexer_layers_));
@@ -7252,6 +7418,11 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         activate_hot_vram_tier_pointers();
     }
 
+    // Sprint-2C gates (resolved before the SID-Cache allocation below so the
+    // per-64-query-tile active-block rows are sized correctly).
+    dsa_prefill_sid_prune_ = resolve_bool_env("NEFON_DSA_PREFILL_SID_PRUNE", false);
+    dsa_sid_skip_log_ = resolve_bool_env("NEFON_DSA_SID_SKIP_LOG", false);
+
     // Wire B: Opt-in Live GPU SID-Cache (SidBlockSummary288 in VRAM via cudaMalloc)
     {
         const bool env_sid_gpu = resolve_bool_env("NEFON_DSA_SID_GPU", false);
@@ -7268,19 +7439,33 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             sid_gpu_block_size_ = 256;
             sid_gpu_num_layers_ = num_indexer_layers_;
             sid_gpu_max_blocks_ = (max_seq_len_ + sid_gpu_block_size_ - 1) / sid_gpu_block_size_;
+            // Sprint-2C: with prefill pruning on, the active-block list needs one
+            // row per screened 64-query tile (Stage-1 shares a key strip across
+            // MQ = 64 queries and the screen is only 0-FN for the queries it saw).
+            // Off (the default), a single row is allocated exactly as before.
+            constexpr int kSidPruneMaxTiles = 128; // 128 * 64 = 8192 prefill queries
+            if (dsa_prefill_sid_prune_) {
+                sid_gpu_active_tiles_ = std::clamp(
+                    (max_seq_len_ + 63) / 64, 1, kSidPruneMaxTiles);
+            } else {
+                sid_gpu_active_tiles_ = 1;
+            }
             const size_t total_entries =
                 static_cast<size_t>(sid_gpu_num_layers_) * static_cast<size_t>(sid_gpu_max_blocks_);
             const size_t sum_bytes = std::max<size_t>(1, total_entries) * sizeof(SidBlockSummary288);
             const size_t act_bytes =
-                static_cast<size_t>(std::max(1, sid_gpu_max_blocks_)) * sizeof(int32_t);
+                static_cast<size_t>(std::max(1, sid_gpu_max_blocks_)) *
+                static_cast<size_t>(sid_gpu_active_tiles_) * sizeof(int32_t);
+            const size_t cnt_bytes =
+                static_cast<size_t>(sid_gpu_active_tiles_) * sizeof(int32_t);
             HF_CUDA_CHECK(cudaMalloc(&d_sid_gpu_summaries_, sum_bytes));
             HF_CUDA_CHECK(cudaMalloc(&d_sid_gpu_active_blocks_, act_bytes));
-            HF_CUDA_CHECK(cudaMalloc(&d_sid_gpu_active_count_, sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMalloc(&d_sid_gpu_active_count_, cnt_bytes));
             HF_CUDA_CHECK(cudaMemsetAsync(d_sid_gpu_summaries_, 0, sum_bytes, stream_));
-            HF_CUDA_CHECK(cudaMemsetAsync(d_sid_gpu_active_count_, 0, sizeof(int32_t), stream_));
+            HF_CUDA_CHECK(cudaMemsetAsync(d_sid_gpu_active_count_, 0, cnt_bytes, stream_));
             sid_gpu_built_blocks_.assign(static_cast<size_t>(sid_gpu_num_layers_), 0);
             sid_gpu_active_ = true;
-            sid_gpu_mib = double(sum_bytes + act_bytes + sizeof(int32_t)) / (1024.0 * 1024.0);
+            sid_gpu_mib = double(sum_bytes + act_bytes + cnt_bytes) / (1024.0 * 1024.0);
         }
         std::fprintf(stderr,
             "[nemochonk] dsa_sid_gpu=%s (block_size=%d, max_blocks=%d, layers=%d, vram=%.2f MiB, min_pos=32768)\n",
@@ -7289,6 +7474,12 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             sid_gpu_max_blocks_,
             sid_gpu_num_layers_,
             sid_gpu_mib);
+        if (dsa_prefill_sid_prune_) {
+            std::fprintf(stderr,
+                "[nemochonk] NEFON_DSA_PREFILL_SID_PRUNE=1: certified 0-FN prefill block pruning %s (tiles=%d, needs NEFON_DSA_SID_GPU=1 + NEFON_DSA_OPUS_K2_V2=1)\n",
+                sid_gpu_active_ ? "ARMED" : "INERT (dsa_sid_gpu=OFF)",
+                sid_gpu_active_tiles_);
+        }
         std::fflush(stderr);
     }
 
@@ -7388,10 +7579,16 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     const int max_idx_k_est = std::max(cfg_.dsa_topk, cfg_.mtp_dsa_topk);
     const bool use_stream_index_est = dsa_stream_index_env && (max_idx_k_est <= kStreamIndexMaxTopK);
     const bool want_wr_fp24 = resolve_bool_env("NEFON_WIDE_RES_FP24", false);
-    wide_res_fp24_ = want_wr_fp24 && !tok_emb_wide_ && !has_decensor_loaded();
+    // Sprint-2D: decensor no longer forces FP32 wide residuals. The split-plane
+    // decensor kernel (DecensorGpuState::launch_apply_wide_res_fp24) handles the
+    // (hi, lo) planes directly, so the only remaining blocker is tok_emb_wide_.
+    // Keeping decensor on FP32 cost fp24_saved_bytes = 72.00 MiB @ M_wide=8192,
+    // R=3, H=3072 AND the ShExp hoist (no d_shared_big_ widening => need_tight
+    // 176 MiB > sb_bytes ~116 MiB => hoist_fits == false).
+    wide_res_fp24_ = want_wr_fp24 && !tok_emb_wide_;
     if (want_wr_fp24 && !wide_res_fp24_) {
         std::fprintf(stderr,
-            "[nemochonk] NEFON_WIDE_RES_FP24=1 ignored: requires !tok_emb_wide_ and no decensor adapter\n");
+            "[nemochonk] NEFON_WIDE_RES_FP24=1 ignored: requires !tok_emb_wide_\n");
         std::fflush(stderr);
     }
     auto align64_est = [](size_t n) noexcept -> size_t { return (n + 63ULL) & ~63ULL; };
@@ -14379,6 +14576,134 @@ void NemoChonkEngine::wr_write_dual_read(
     }
 }
 
+bool NemoChonkEngine::build_prefill_sid_prune(
+    const uint8_t* idx_k_cache,
+    int idx_o,
+    int past_len,
+    int M,
+    int total_pos,
+    int idx_h,
+    int idx_d,
+    DsaSidPruneView& out_view)
+{
+    if (!dsa_prefill_sid_prune_ || !sid_gpu_active_ || !idx_int4_) return false;
+    if (M <= 1 || total_pos < 32768) return false;
+    if (idx_h != 4 || idx_d != 128 || cfg_.dsa_topk <= 0) return false;
+    if (idx_o < 0 || idx_o >= sid_gpu_num_layers_) return false;
+    if (idx_k_cache == nullptr || d_sid_gpu_summaries_ == nullptr ||
+        d_sid_gpu_active_blocks_ == nullptr || d_sid_gpu_active_count_ == nullptr ||
+        d_idx_q_ == nullptr || d_idx_w_scaled_ == nullptr) {
+        return false;
+    }
+    if (sid_gpu_block_size_ <= 0 || sid_gpu_max_blocks_ <= 0) return false;
+
+    // One screened row per MQ = 64 query tile; refuse rather than reuse a row.
+    const int tiles = (M + 63) / 64;
+    if (tiles > sid_gpu_active_tiles_) return false;
+
+    SidBlockSummary288* layer_sums =
+        d_sid_gpu_summaries_ + size_t(idx_o) * size_t(sid_gpu_max_blocks_);
+
+    // Refresh only the blocks this chunk dirtied (same bookkeeping as the Wire-B
+    // decode branch: the chunk's own keys were just quantized into idx_k_cache).
+    int32_t& built = sid_gpu_built_blocks_[static_cast<size_t>(idx_o)];
+    const int32_t last_blk = std::min(
+        sid_gpu_max_blocks_ - 1, (total_pos - 1) / sid_gpu_block_size_);
+    int32_t first_blk = built;
+    if (first_blk > last_blk) {
+        first_blk = last_blk;
+    }
+    const int32_t num_dirty = last_blk - first_blk + 1;
+    if (num_dirty > 0) {
+        launch_dsa_sid_build_block_summaries_i4(
+            idx_k_cache, layer_sums, first_blk, num_dirty,
+            sid_gpu_block_size_, total_pos, stream_);
+    }
+    built = std::min(sid_gpu_max_blocks_, total_pos / sid_gpu_block_size_);
+    const int32_t live_blks = std::min(
+        sid_gpu_max_blocks_, (total_pos + sid_gpu_block_size_ - 1) / sid_gpu_block_size_);
+    if (live_blks <= 0) return false;
+
+    // Stage-1 block screen per 64-query tile. Each call unions the keep mask over
+    // its own (up to) 64 rows, which is exactly the query set one Indexer-v2
+    // Stage-1 CTA shares a key strip across, so the result stays certified 0-FN.
+    for (int t = 0; t < tiles; ++t) {
+        const int off = t * 64;
+        const int sm = std::min(64, M - off);
+        launch_dsa_idx_score_sid_skip_stage1(
+            d_idx_q_ + size_t(off) * size_t(idx_h * idx_d),
+            d_idx_w_scaled_ + size_t(off) * size_t(idx_h),
+            layer_sums,
+            d_sid_gpu_active_blocks_ + size_t(t) * size_t(sid_gpu_max_blocks_),
+            d_sid_gpu_active_count_ + t,
+            sid_gpu_max_blocks_, live_blks, sid_gpu_block_size_,
+            past_len + off, sm, cfg_.dsa_topk, stream_);
+    }
+
+    out_view.d_active_blocks = d_sid_gpu_active_blocks_;
+    out_view.d_active_count = d_sid_gpu_active_count_;
+    out_view.max_active_blocks = live_blks;
+    out_view.row_stride = sid_gpu_max_blocks_;
+    out_view.sid_block_size = sid_gpu_block_size_;
+
+    // One-shot telemetry for Gate 0. Costs a stream sync, so it is strictly
+    // opt-in and fires at most once per process.
+    if (dsa_sid_skip_log_ && !dsa_sid_skip_logged_) {
+        dsa_sid_skip_logged_ = true;
+        std::vector<int32_t> h_counts(static_cast<size_t>(tiles), 0);
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            h_counts.data(), d_sid_gpu_active_count_,
+            static_cast<size_t>(tiles) * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, stream_));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        int64_t sum_active = 0;
+        int32_t worst = 0;
+        for (int t = 0; t < tiles; ++t) {
+            const int32_t c = std::clamp(h_counts[static_cast<size_t>(t)], 0, live_blks);
+            sum_active += c;
+            if (c > worst) worst = c;
+        }
+        const double denom = double(tiles) * double(live_blks);
+        const double active_frac = (denom > 0.0) ? (double(sum_active) / denom) : 1.0;
+        std::fprintf(stderr,
+            "[nemochonk] dsa_sid_skip layer=%d M=%d tiles=%d live_blocks=%d "
+            "active_frac=%.4f skip_fraction=%.4f worst_tile_active=%d (block_size=%d, one-shot)\n",
+            idx_o, M, tiles, live_blks, active_frac, 1.0 - active_frac, worst,
+            sid_gpu_block_size_);
+        std::fflush(stderr);
+    }
+    return true;
+}
+
+void NemoChonkEngine::wr_write_decensor_dual_read_fp24(
+    const float* upd1, const float* upd2,
+    const float* wl, const float* retl,
+    int block_idx,
+    const float* rl1, const float* nw1, float* out1,
+    const float* rl2, const float* nw2, float* out2,
+    int M, size_t row_off, int read_lim) const
+{
+    if (M <= 0) return;
+    const size_t off = row_off * size_t(cfg_.residual_dim());
+
+    // 1. Write every row -- identical to the fused FP32 kernel's write stage.
+    wr_write(upd1, upd2, wl, retl, M, row_off);
+
+    // 2. Decensor every written row. read_limit_m = -1 is required for parity:
+    //    the fused kernel's trailing read_lim bounds the RMSNorm read, not the
+    //    projection/subtraction, which always covers all M rows.
+    decensor_gpu_.launch_apply_wide_res_fp24(
+        d_streams_hi_ + off, d_streams_lo_ + off,
+        M, cfg_.num_residuals, block_idx, decensor_cfg_, stream_,
+        /*read_limit_m=*/-1);
+
+    // 3. Dual-read RMSNorm over exactly the rows the fused kernel would normalise.
+    if (rl1 != nullptr && out1 != nullptr) {
+        const int norm_m = (read_lim > 0 && read_lim < M) ? read_lim : M;
+        wr_dual_read(rl1, nw1, out1, rl2, nw2, out2, norm_m, row_off);
+    }
+}
+
 void NemoChonkEngine::init_gdp_4out_bf16_flag() noexcept {
     gdp_4out_bf16_ = resolve_bool_env("NEFON_GDP_4OUT_BF16", false);
     if (gdp_4out_bf16_) {
@@ -20774,6 +21099,13 @@ void NemoChonkEngine::run_mixer(
                         score_buf_bytes = (hi - lo) & ~size_t(255);
                     }
                 }
+                // Sprint-2C: certified 0-FN SID block screen, one row per 64-query
+                // tile. `prune_ok == false` (the default) leaves every call below
+                // with sid_prune == nullptr, i.e. the bit-identical dense scan.
+                DsaSidPruneView sid_prune{};
+                const bool prune_ok = build_prefill_sid_prune(
+                    idx_k_cache, idx_o, past_len, M, total_pos, idx_h, idx_d, sid_prune);
+                const DsaSidPruneView* sid_prune_ptr = prune_ok ? &sid_prune : nullptr;
                 if (sync_each_chunk) {
                     const int score_chunk = std::min(M, kStreamIndexQueryTile);
                     for (int off = 0; off < M; off += score_chunk) {
@@ -20786,7 +21118,8 @@ void NemoChonkEngine::run_mixer(
                                 reinterpret_cast<uint16_t*>(score_buf), score_buf_bytes,
                                 d_idx_topk_ + size_t(off) * size_t(cfg_.dsa_topk),
                                 d_idx_counts_ + off,
-                                past_len + off, sm, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_, skip_dsa_prefill_sync);
+                                past_len + off, sm, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_, skip_dsa_prefill_sync,
+                                /*d_row_lens=*/nullptr, sid_prune_ptr, off >> 6);
                         } else {
                             launch_dsa_idx_score_topk_stream(
                                 d_idx_q_ + size_t(off) * size_t(idx_h * idx_d),
@@ -20795,7 +21128,8 @@ void NemoChonkEngine::run_mixer(
                                 score_buf, score_buf_bytes,
                                 d_idx_topk_ + size_t(off) * size_t(cfg_.dsa_topk),
                                 d_idx_counts_ + off,
-                                past_len + off, sm, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_, skip_dsa_prefill_sync);
+                                past_len + off, sm, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_, skip_dsa_prefill_sync,
+                                /*d_row_lens=*/nullptr, sid_prune_ptr, off >> 6);
                         }
                     }
                 } else if (dsa_idx_bf16_fused_) {
@@ -20803,13 +21137,15 @@ void NemoChonkEngine::run_mixer(
                         d_idx_q_, d_idx_w_scaled_, idx_k_cache,
                         reinterpret_cast<uint16_t*>(score_buf), score_buf_bytes,
                         d_idx_topk_, d_idx_counts_,
-                        past_len, M, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_, skip_dsa_prefill_sync);
+                        past_len, M, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_, skip_dsa_prefill_sync,
+                        /*d_row_lens=*/nullptr, sid_prune_ptr, 0);
                 } else {
                     launch_dsa_idx_score_topk_stream(
                         d_idx_q_, d_idx_w_scaled_, idx_k_cache,
                         score_buf, score_buf_bytes,
                         d_idx_topk_, d_idx_counts_,
-                        past_len, M, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_, skip_dsa_prefill_sync);
+                        past_len, M, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_, skip_dsa_prefill_sync,
+                        /*d_row_lens=*/nullptr, sid_prune_ptr, 0);
                 }
             } else {
                 // Legacy path (NEFON_DSA_STREAM_INDEX=0): score buffer holds idx_score_rows_ rows at max_seq_len_.
@@ -21300,8 +21636,13 @@ void NemoChonkEngine::run_block_multi(
         }
         if (dec.valid()) {
             if (wide_res_fp24_) {
-                throw std::runtime_error("NemoChonkEngine: decensor requires NEFON_WIDE_RES_FP24=0");
-            }
+                wr_write_decensor_dual_read_fp24(
+                    upd1, upd2,
+                    conn.write_logit, conn.retention_logit, b,
+                    next_r1, next_nw1, next_out1,
+                    next_r2, next_nw2, next_out2,
+                    M, 0, -1);
+            } else {
             launch_wide_res_write_decensor_and_dual_read_rmsnorm(
                 d_streams_, upd1, upd2,
                 conn.write_logit, conn.retention_logit, cfg_.wide_max_forget,
@@ -21310,6 +21651,7 @@ void NemoChonkEngine::run_block_multi(
                 next_r1, next_nw1, next_out1,
                 next_r2, next_nw2, next_out2,
                 M, H, R_RES, cfg_.norm_eps, stream_);
+            }
         } else {
             wr_write_dual_read(
                 upd1, upd2,
@@ -21526,18 +21868,31 @@ void NemoChonkEngine::run_block_multi(
             if (!k3_read_done) {
                 wr_write(d_sublayer_y_, nullptr, bw.attn_conn.write_logit, bw.attn_conn.retention_logit, M);
             }
+            // Sprint-1B Part 3: Opus-K3 Direct-INT8 skips the FP16 x_rot round-trip and
+            // the separate quant launch. Returns false (nothing outside scratch written)
+            // whenever NEFON_OPUS_K3_DIRECT_I8=0, streams are FP32, or the weight shape
+            // is ineligible, so the exact FP16 route below stays the default.
+            const bool dense_k3_i8 =
+                k3_nofuse_ok && !k3_read_done &&
+                try_launch_exl3_ffn_k3_direct_i8(
+                    d_streams_hi_, d_streams_lo_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
+                    bw.dense_w1.exl3, bw.dense_w2.exl3, d_sublayer_y_,
+                    M, H, R_RES, cfg_.norm_eps, cfg_.squared_relu_tanh_clamp_scale,
+                    d_scratch_bf16_, ffn_sc_avail, stream_);
             const bool use_k3_dense_nofuse =
                 k3_nofuse_ok &&
-                (k3_read_done || try_launch_opus_k3_wide_res_wht128(
+                (dense_k3_i8 || k3_read_done || try_launch_opus_k3_wide_res_wht128(
                     d_streams_, d_streams_hi_, d_streams_lo_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
                     bw.dense_w1.exl3.suh, reinterpret_cast<half*>(d_ffn_in_), /*x_norm_out=*/nullptr,
                     M, H, R_RES, cfg_.norm_eps, stream_));
             if (use_k3_dense_nofuse) {
                 if (prof_chunk_active_) prof_mark(kProfNorms);
+                if (!dense_k3_i8) {
                 launch_exl3_shexp_from_prerotated(
                     reinterpret_cast<const half*>(d_ffn_in_),
                     bw.dense_w1.exl3, bw.dense_w2.exl3, d_sublayer_y_, M,
                     cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, d_ffn_inter_, ffn_sc_avail, stream_);
+                }
                 if (prof_chunk_active_) prof_mark(kProfDense);
                 emit_block_final_wr(d_sublayer_y_, nullptr, bw.ffn_conn);
                 if (prof_chunk_active_) prof_mark(kProfNorms);
@@ -21904,8 +22259,13 @@ void NemoChonkEngine::run_block_superbatch(
                 const bool fuse_out = is_first && (next_r1 != nullptr) && (next_out1 != nullptr);
                 if (dec.valid()) {
                     if (wide_res_fp24_) {
-                        throw std::runtime_error("NemoChonkEngine: decensor requires NEFON_WIDE_RES_FP24=0");
-                    }
+                        wr_write_decensor_dual_read_fp24(
+                            d_sublayer_y_, nullptr,
+                            bw.attn_conn.write_logit, bw.attn_conn.retention_logit, b,
+                            fuse_out ? next_r1 : nullptr, fuse_out ? next_nw1 : nullptr, fuse_out ? next_out1 : nullptr,
+                            fuse_out ? next_r2 : nullptr, fuse_out ? next_nw2 : nullptr, fuse_out ? next_out2 : nullptr,
+                            cm, 0, fuse_out ? cm : -1);
+                    } else {
                     launch_wide_res_write_decensor_and_dual_read_rmsnorm(
                         d_streams_, d_sublayer_y_, nullptr,
                         bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
@@ -21914,6 +22274,7 @@ void NemoChonkEngine::run_block_superbatch(
                         fuse_out ? next_r1 : nullptr, fuse_out ? next_nw1 : nullptr, fuse_out ? next_out1 : nullptr,
                         fuse_out ? next_r2 : nullptr, fuse_out ? next_nw2 : nullptr, fuse_out ? next_out2 : nullptr,
                         cm, H, R_RES, cfg_.norm_eps, stream_, fuse_out ? cm : -1);
+                    }
                 } else if (fuse_out) {
                     wr_write_dual_read(
                         d_sublayer_y_, nullptr,
@@ -21956,18 +22317,31 @@ void NemoChonkEngine::run_block_superbatch(
                 if (!k3_read_done) {
                     wr_write(d_sublayer_y_, nullptr, bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cm);
                 }
+                // Sprint-1B Part 3: Opus-K3 Direct-INT8 skips the FP16 x_rot round-trip and
+                // the separate quant launch. Returns false (nothing outside scratch written)
+                // whenever NEFON_OPUS_K3_DIRECT_I8=0, streams are FP32, or the weight shape
+                // is ineligible, so the exact FP16 route below stays the default.
+                const bool dense_k3_i8 =
+                    k3_nofuse_ok && !k3_read_done &&
+                    try_launch_exl3_ffn_k3_direct_i8(
+                        d_streams_hi_, d_streams_lo_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
+                        bw.dense_w1.exl3, bw.dense_w2.exl3, d_sublayer_y_,
+                        cm, H, R_RES, cfg_.norm_eps, cfg_.squared_relu_tanh_clamp_scale,
+                        d_scratch_bf16_, ffn_sc_avail, stream_);
                 const bool use_k3_dense_nofuse =
                     k3_nofuse_ok &&
-                    (k3_read_done || try_launch_opus_k3_wide_res_wht128(
+                    (dense_k3_i8 || k3_read_done || try_launch_opus_k3_wide_res_wht128(
                         d_streams_, d_streams_hi_, d_streams_lo_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
                         bw.dense_w1.exl3.suh, reinterpret_cast<half*>(d_ffn_in_), /*x_norm_out=*/nullptr,
                         cm, H, R_RES, cfg_.norm_eps, stream_));
                 if (use_k3_dense_nofuse) {
                     if (prof_chunk_active_) prof_mark(kProfNorms);
+                    if (!dense_k3_i8) {
                     launch_exl3_shexp_from_prerotated(
                         reinterpret_cast<const half*>(d_ffn_in_),
                         bw.dense_w1.exl3, bw.dense_w2.exl3, d_sublayer_y_, cm,
                         cfg_.squared_relu_tanh_clamp_scale, d_scratch_bf16_, d_ffn_inter_, ffn_sc_avail, stream_);
+                    }
                     dense_k3_done = true;
                 } else {
                     half* k3_x_rot = reinterpret_cast<half*>(d_scratch_bf16_);
@@ -22032,8 +22406,13 @@ void NemoChonkEngine::run_block_superbatch(
             const bool fuse_out = is_first && (next_r1 != nullptr) && (next_out1 != nullptr);
             if (dec.valid()) {
                 if (wide_res_fp24_) {
-                    throw std::runtime_error("NemoChonkEngine: decensor requires NEFON_WIDE_RES_FP24=0");
-                }
+                    wr_write_decensor_dual_read_fp24(
+                        d_sublayer_y_, nullptr,
+                        bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, b,
+                        fuse_out ? next_r1 : nullptr, fuse_out ? next_nw1 : nullptr, fuse_out ? next_out1 : nullptr,
+                        fuse_out ? next_r2 : nullptr, fuse_out ? next_nw2 : nullptr, fuse_out ? next_out2 : nullptr,
+                        cm, 0, fuse_out ? cm : -1);
+                } else {
                 launch_wide_res_write_decensor_and_dual_read_rmsnorm(
                     d_streams_, d_sublayer_y_, nullptr,
                     bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
@@ -22042,6 +22421,7 @@ void NemoChonkEngine::run_block_superbatch(
                     fuse_out ? next_r1 : nullptr, fuse_out ? next_nw1 : nullptr, fuse_out ? next_out1 : nullptr,
                     fuse_out ? next_r2 : nullptr, fuse_out ? next_nw2 : nullptr, fuse_out ? next_out2 : nullptr,
                     cm, H, R_RES, cfg_.norm_eps, stream_, fuse_out ? cm : -1);
+                }
             } else if (fuse_out) {
                 wr_write_dual_read(
                     d_sublayer_y_, nullptr,
@@ -22443,8 +22823,15 @@ void NemoChonkEngine::run_block_superbatch(
             sb_second_chunk_ready_ = true;
         } else if (dec.valid()) {
             if (wide_res_fp24_) {
-                throw std::runtime_error("NemoChonkEngine: decensor requires NEFON_WIDE_RES_FP24=0");
-            }
+                // read_lim bounds the norm read only -- see
+                // wr_write_decensor_dual_read_fp24; every written row is decensored.
+                wr_write_decensor_dual_read_fp24(
+                    shexp_out_wide, routed_out_wide,
+                    bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, b,
+                    fuse_out ? next_r1 : nullptr, fuse_out ? next_nw1 : nullptr, fuse_out ? next_out1 : nullptr,
+                    fuse_out ? next_r2 : nullptr, fuse_out ? next_nw2 : nullptr, fuse_out ? next_out2 : nullptr,
+                    mh, 0, read_lim);
+            } else {
             launch_wide_res_write_decensor_and_dual_read_rmsnorm(
                 d_streams_, shexp_out_wide, routed_out_wide,
                 bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
@@ -22453,6 +22840,7 @@ void NemoChonkEngine::run_block_superbatch(
                 fuse_out ? next_r1 : nullptr, fuse_out ? next_nw1 : nullptr, fuse_out ? next_out1 : nullptr,
                 fuse_out ? next_r2 : nullptr, fuse_out ? next_nw2 : nullptr, fuse_out ? next_out2 : nullptr,
                 mh, H, R_RES, cfg_.norm_eps, stream_, read_lim);
+            }
         } else if (fuse_out) {
             wr_write_dual_read(
                 shexp_out_wide, routed_out_wide,
@@ -22520,13 +22908,26 @@ void NemoChonkEngine::run_block_superbatch(
             half* const a1_rot_wide = reinterpret_cast<half*>(shared_bytes);
             float* const shexp_out_wide = reinterpret_cast<float*>(shared_out);
             float* const routed_out_wide = reinterpret_cast<float*>(d_scratch_bf16_);
-            const bool k3_ok = try_launch_opus_k3_wide_res_wht128(
+            // Sprint-1B Part 3: Opus-K3 Direct-INT8 for shexp_w1. The INT8 triple is
+            // staged inside the shared[64,112) MiB x_rot region the FP16 route
+            // already reserves (int8[M, H] is exactly half of half[M, H]), so the
+            // VRAM delta is 0 B and the lifetime ordering is unchanged: x_q_i8 is
+            // fully consumed by the w1 GEMM before w2 writes shexp_out at [80,176).
+            void* i8_rest_ws = nullptr;
+            size_t i8_rest_ws_bytes = 0;
+            const bool shexp_k3_i8 = try_launch_opus_k3_direct_i8_relu2(
+                d_streams_hi_, d_streams_lo_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
+                bw.shexp_w1.exl3, bw.shexp_w2.exl3, cfg_.squared_relu_tanh_clamp_scale,
+                a1_rot_wide, static_cast<void*>(x_rot_wide), (48ULL << 20),
+                &i8_rest_ws, &i8_rest_ws_bytes,
+                M_wide, H, R_RES, cfg_.norm_eps, stream_);
+            const bool k3_ok = shexp_k3_i8 || try_launch_opus_k3_wide_res_wht128(
                 d_streams_, d_streams_hi_, d_streams_lo_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
                 bw.shexp_w1.exl3.suh, x_rot_wide, /*x_norm_out=*/nullptr,
                 M_wide, H, R_RES, cfg_.norm_eps, stream_);
             if (k3_ok) {
                 if (prof_chunk_active_) prof_mark(kProfNorms);
-                const bool w1_ok = hf::launch_exl3_linear_clamped_relu2_wht128_f16(
+                const bool w1_ok = shexp_k3_i8 || hf::launch_exl3_linear_clamped_relu2_wht128_f16(
                     x_rot_wide, d_scratch_bf16_, step4_sc_avail,
                     bw.shexp_w1.exl3, bw.shexp_w2.exl3.suh,
                     cfg_.squared_relu_tanh_clamp_scale, a1_rot_wide, M_wide, stream_);
@@ -22814,8 +23215,13 @@ void NemoChonkEngine::run_block_superbatch(
         const bool fuse_out = (off == 0) && (next_r1 != nullptr) && (next_out1 != nullptr);
         if (dec.valid()) {
             if (wide_res_fp24_) {
-                throw std::runtime_error("NemoChonkEngine: decensor requires NEFON_WIDE_RES_FP24=0");
-            }
+                wr_write_decensor_dual_read_fp24(
+                    d_shexp_out_, d_routed_out_,
+                    bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, b,
+                    fuse_out ? next_r1 : nullptr, fuse_out ? next_nw1 : nullptr, fuse_out ? next_out1 : nullptr,
+                    fuse_out ? next_r2 : nullptr, fuse_out ? next_nw2 : nullptr, fuse_out ? next_out2 : nullptr,
+                    cm, 0, fuse_out ? cm : -1);
+            } else {
             launch_wide_res_write_decensor_and_dual_read_rmsnorm(
                 d_streams_, d_shexp_out_, d_routed_out_,
                 bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
@@ -22824,6 +23230,7 @@ void NemoChonkEngine::run_block_superbatch(
                 fuse_out ? next_r1 : nullptr, fuse_out ? next_nw1 : nullptr, fuse_out ? next_out1 : nullptr,
                 fuse_out ? next_r2 : nullptr, fuse_out ? next_nw2 : nullptr, fuse_out ? next_out2 : nullptr,
                 cm, H, R_RES, cfg_.norm_eps, stream_, fuse_out ? cm : -1);
+            }
         } else if (fuse_out) {
             wr_write_dual_read(
                 d_shexp_out_, d_routed_out_,
@@ -24324,8 +24731,13 @@ void NemoChonkEngine::forward_chunk(
             }
             if (dec.valid()) {
                 if (wide_res_fp24_) {
-                    throw std::runtime_error("NemoChonkEngine: decensor requires NEFON_WIDE_RES_FP24=0");
-                }
+                    wr_write_decensor_dual_read_fp24(
+                        d_shexp_out_, d_routed_out_,
+                        bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, b,
+                        next_r1, next_nw1, next_out1,
+                        next_r2, next_nw2, next_out2,
+                        1, 0, -1);
+                } else {
                 launch_wide_res_write_decensor_and_dual_read_rmsnorm(
                     d_streams_, d_shexp_out_, d_routed_out_,
                     bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
@@ -24334,6 +24746,7 @@ void NemoChonkEngine::forward_chunk(
                     next_r1, next_nw1, next_out1,
                     next_r2, next_nw2, next_out2,
                     1, H, R_RES, cfg_.norm_eps, stream_);
+                }
             } else {
                 wr_write_dual_read(
                     d_shexp_out_, d_routed_out_,

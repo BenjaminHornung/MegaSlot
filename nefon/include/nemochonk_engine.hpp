@@ -1367,6 +1367,34 @@ private:
                             const float* rl1, const float* nw1, float* out1,
                             const float* rl2, const float* nw2, float* out2,
                             int M, size_t row_off = 0, int read_lim = -1) const;
+    // Sprint-2D: split-plane FP24 equivalent of
+    // launch_wide_res_write_decensor_and_dual_read_rmsnorm. Keeps the fused
+    // kernel's ordering (write -> decensor -> dual read) across three launches,
+    // which is what lets --decensor coexist with NEFON_WIDE_RES_FP24=1.
+    // `read_lim` bounds the RMSNorm read only, never the decensor: every written
+    // row is decensored, exactly as the fused FP32 kernel does.
+    // Pass rl1 == nullptr or out1 == nullptr to skip the read stage entirely.
+    // Sprint-2C: runs the certified 0-FN SID block screen once per 64-query tile
+    // of an M > 1 prefill chunk and fills `out_view` with the per-tile block lists
+    // for the DSA-Indexer v2 Stage-1 scan. Returns false (and leaves `out_view`
+    // untouched) whenever the feature is gated off or any precondition fails, in
+    // which case the caller must run the bit-identical dense scan.
+    bool build_prefill_sid_prune(
+        const uint8_t* idx_k_cache,
+        int idx_o,
+        int past_len,
+        int M,
+        int total_pos,
+        int idx_h,
+        int idx_d,
+        DsaSidPruneView& out_view);
+    void wr_write_decensor_dual_read_fp24(
+        const float* upd1, const float* upd2,
+        const float* wl, const float* retl,
+        int block_idx,
+        const float* rl1, const float* nw1, float* out1,
+        const float* rl2, const float* nw2, float* out2,
+        int M, size_t row_off = 0, int read_lim = -1) const;
     void log_and_reset_dfly21_stats() noexcept;
     void capture_dfly21_block_hidden(int b, int M, bool is_verify, bool last_row_only) noexcept;
     void capture_dfly21_final_hidden(int M, bool is_verify, bool last_row_only) noexcept;
@@ -1896,6 +1924,13 @@ private:
     SidBlockSummary288* d_sid_gpu_summaries_ = nullptr;
     int32_t* d_sid_gpu_active_blocks_ = nullptr;
     int32_t* d_sid_gpu_active_count_ = nullptr;
+    // Sprint-2C: the two buffers above hold one row per screened 64-query tile.
+    // Decode (M == 1) only ever uses row 0, so with
+    // NEFON_DSA_PREFILL_SID_PRUNE=0 this stays 1 and the VRAM cost is unchanged.
+    int sid_gpu_active_tiles_ = 1;
+    bool dsa_prefill_sid_prune_ = false;
+    bool dsa_sid_skip_log_ = false;
+    bool dsa_sid_skip_logged_ = false;
     std::vector<int32_t> sid_gpu_built_blocks_;
 
     // Wire C: Opt-in MoE Router-Thermo boot-time folding overlay (NEFON_ROUTER_THERMO_PATH)
