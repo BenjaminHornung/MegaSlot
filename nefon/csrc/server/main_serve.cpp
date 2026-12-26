@@ -451,7 +451,14 @@ int main(int argc, char** argv) {
                 }
             }
             if (!df2_path.empty()) {
-                mopt.reserve_vram_mib = std::max<size_t>(mopt.reserve_vram_mib, 3072);
+                int df2_slots_est = (std::getenv("NEFON_NO_MULTI_SLOT_DF2") != nullptr)
+                                        ? 1
+                                        : std::clamp(mopt.max_batch_slots, 1, 8);
+                if (const char* ds = std::getenv("NEFON_DF2_MAX_SLOTS"); ds && ds[0] != '\0') {
+                    df2_slots_est = std::clamp(std::atoi(ds), 1, std::max(1, mopt.max_batch_slots));
+                }
+                const size_t df2_reserve_mib = std::max<size_t>(3072ULL, 2880ULL + size_t(df2_slots_est) * 52ULL);
+                mopt.reserve_vram_mib = std::max<size_t>(mopt.reserve_vram_mib, df2_reserve_mib);
             }
             if (!opt.mtp1_model_path.empty()) {
                 mopt.reserve_vram_mib += 512;
@@ -506,6 +513,16 @@ int main(int argc, char** argv) {
             std::signal(SIGTERM, on_signal);
             server.run();
             g_muse_glimmer_server.store(nullptr, std::memory_order_release);
+            if (engine.disk_spill_budget_bytes() > 0) {
+                (void)engine.flush_active_slots_to_disk_spill(
+                    [&](int slot, std::vector<uint8_t>& df2_kv, int& df2_pos,
+                        std::vector<uint8_t>& df2_ckpt_kv, int& df2_ckpt_pos) -> bool {
+                        if (!dflash_ptr || !dflash_ptr->is_initialized() || slot < 0 || slot >= dflash_ptr->max_slots()) {
+                            return false;
+                        }
+                        return dflash_ptr->export_kv_snapshot_slot(slot, df2_kv, df2_pos, df2_ckpt_kv, df2_ckpt_pos);
+                    });
+            }
             if (!session_file.empty()) {
                 (void)engine.save_session(session_file);
             }

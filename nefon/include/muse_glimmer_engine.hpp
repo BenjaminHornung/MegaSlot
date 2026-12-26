@@ -6,16 +6,22 @@
 #include "kvarn_kv.cuh"
 #include "model_weights.cuh"
 #include "muse_glimmer_config.hpp"
+#include "muse_glimmer_disk_spill.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <deque>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace hf {
@@ -68,7 +74,8 @@ public:
     void save_prefill_checkpoint();
 
     // O(1) lossless rewind within the 16-token speculative slack window.
-    void rewind_to(int new_pos);
+    void rewind_to(int new_pos) { rewind_slot_to(0, new_pos); }
+    void rewind_slot_to(int slot, int new_pos);
 
     // Prefill `num_tokens` starting at `cur_pos_`.
     // If `h_logits_out != nullptr`, writes the final token's vocab_size FP32 logits to host.
@@ -94,7 +101,8 @@ public:
         int B,
         int32_t* h_argmax_all,
         float* h_logits_all,
-        float* d_taps_out);
+        float* d_taps_out,
+        int slot = 0);
 
     // Graphed verify_block returning exact Top-64 (id, logit) candidates per row (~8 KB D2H).
     void verify_block_topk64(
@@ -103,17 +111,20 @@ public:
         int32_t* h_argmax_all,
         int32_t* h_topk_ids,
         float* h_topk_vals,
-        float* d_taps_out = nullptr);
+        float* d_taps_out = nullptr,
+        int slot = 0);
 
-    // 3-branch speculative tree verification support (B=16).
+    // 4-depth speculative tree verification support (B=16, any solo slot).
     void set_tree_mode(bool enabled);
     bool tree_mode() const { return tree_mode_; }
     void commit_tree_slots(
         int base_pos, const int* slots, int k_acc,
-        const int64_t* accepted_tokens, float* d_taps, int taps_stride);
+        const int64_t* accepted_tokens, float* d_taps, int taps_stride,
+        int slot = 0);
 
     // Multi-slot continuous-batching API (`max_batch_slots_ > 1`).
     int max_batch_slots() const { return max_batch_slots_; }
+    int dense_chunk() const { return dense_chunk_; }
     int slot_pos(int slot) const { return (slot >= 0 && slot < max_batch_slots_) ? slot_pos_[size_t(slot)] : 0; }
     int num_global_pages() const { return num_global_pages_; }
     int free_global_pages() const { return static_cast<int>(free_global_pages_.size()); }
@@ -121,18 +132,52 @@ public:
     int estimate_prefill_kv_tokens(int num_tokens) const;
     bool can_allocate_tokens(int total_tokens) const;
     void reset_slot(int slot);
-    int32_t prefill_slot(int slot, const int64_t* h_tokens, int num_tokens, float* h_logits_out = nullptr);
+    int32_t prefill_slot(int slot, const int64_t* h_tokens, int num_tokens, float* h_logits_out = nullptr,
+                         const int64_t* query_tail = nullptr, int query_tail_len = 0);
     void set_slot_pinned_exact_ranges(int slot, std::vector<std::pair<int, int>> ranges) {
         if (slot >= 0 && slot < static_cast<int>(slot_pinned_exact_ranges_.size())) {
             slot_pinned_exact_ranges_[static_cast<size_t>(slot)] = std::move(ranges);
         }
     }
+    int32_t prefill_slot_chunk(
+        int slot, const int64_t* h_tokens, int chunk_len, bool is_last,
+        float* h_logits_out = nullptr,
+        float* d_taps_out = nullptr,
+        const std::function<void(int past_len, int chunk_len, const float* d_taps)>& on_subchunk = nullptr);
+    void save_slot_prefill_checkpoint(int slot);
+    int slot_swa_ckpt_raw_pos(int slot) const;
+    bool can_reuse_prefix_slot(int slot, int new_pos) const;
+    bool can_fork_prefix_from_slot(int src_slot, int shared_tokens) const;
+    bool fork_prefix_from_slot(int dst_slot, int src_slot, int shared_tokens);
+    uint64_t cow_shared_pages_count() const;
     void batched_decode_step(
         const int* h_slots,
         const int64_t* h_tokens,
         int B,
         int32_t* h_argmax_out,
-        float* h_logits_out = nullptr);
+        float* h_logits_out = nullptr,
+        float* d_taps_out = nullptr);
+    // Graphed batched decode returning exact Top-64 (id, logit) candidates per slot (~4 KiB D2H at B=8).
+    void batched_decode_step_topk64(
+        const int* h_slots,
+        const int64_t* h_tokens,
+        int B,
+        int32_t* h_argmax_out,
+        int32_t* h_topk_ids,
+        float* h_topk_vals,
+        float* d_taps_out = nullptr);
+    // Graphed multi-token speculative verification across multiple slots (1 <= M <= 16).
+    // Does not advance slot_pos_ or slot_history_; caller commits accepted tokens via commit_slot_tokens().
+    void batched_verify_step(
+        const int* h_slots,
+        const int* h_pos,
+        const int64_t* h_tokens,
+        int M,
+        int32_t* h_argmax_out,
+        int32_t* h_topk_ids = nullptr,
+        float* h_topk_vals = nullptr,
+        float* d_taps_out = nullptr);
+    void commit_slot_tokens(int slot, const int64_t* tokens, int count);
 
     const void* embed_ptr() const { return w_embd_.ptr; }
     const float* out_norm_ptr() const { return w_out_norm_; }
@@ -177,28 +222,56 @@ public:
         const int sw = (cfg_.sliding_window > 0) ? cfg_.sliding_window : 2048;
         return std::max(32, swa_cap_ - sw);
     }
+    int swa_ckpt_slack() const {
+        return std::min(swa_slack(), kSwaRingSlack);
+    }
+    int swa_ckpt_keep_tokens() const {
+        const int sw = (cfg_.sliding_window > 0) ? cfg_.sliding_window : 2048;
+        return std::min(swa_cap_, sw + swa_ckpt_slack());
+    }
     int lora_rank() const { return lora_rank_; }
     int photon_min_tokens() const { return photon_min_tokens_; }
+    bool will_photon_compress(const int64_t* h_tokens, int num_tokens) const;
     bool try_reuse_prefix_slot(int slot, int new_pos);
     bool save_session(const std::string& path) const;
     bool load_session(const std::string& path);
 
-    // Host-RAM LRU prefix snapshot cache (protects long conversations from eviction by short/side prompts).
+    // Host-RAM LRU prefix snapshot cache + L3 NVMe disk spill (protects long conversations across side prompts and restarts).
     size_t host_prefix_budget_bytes() const { return host_prefix_budget_bytes_; }
     size_t host_prefix_cache_bytes() const { return host_prefix_used_bytes_.load(std::memory_order_relaxed); }
     size_t host_prefix_cache_count() const { return host_prefix_count_.load(std::memory_order_relaxed); }
+    size_t disk_spill_budget_bytes() const { return disk_spill_budget_bytes_; }
+    size_t disk_spill_used_bytes() const { return disk_spill_used_bytes_.load(std::memory_order_relaxed); }
+    size_t disk_spill_count() const { return disk_spill_count_.load(std::memory_order_relaxed); }
+    int disk_spill_min_tokens() const { return disk_spill_min_tokens_; }
     void clear_host_prefix_cache();
-    bool stash_active_prefix(
+    int flush_active_slots_to_disk_spill(
+        const std::function<bool(int slot, std::vector<uint8_t>& df2_kv, int& df2_pos,
+                                 std::vector<uint8_t>& df2_ckpt_kv, int& df2_ckpt_pos)>& export_df2 = nullptr);
+    bool stash_slot_prefix(
+        int slot,
         const std::vector<uint8_t>* df2_kv = nullptr, int df2_pos = 0,
         const std::vector<uint8_t>* df2_ckpt_kv = nullptr, int df2_ckpt_pos = 0,
         uint64_t protect_snap_id = 0);
+    bool stash_active_prefix(
+        const std::vector<uint8_t>* df2_kv = nullptr, int df2_pos = 0,
+        const std::vector<uint8_t>* df2_ckpt_kv = nullptr, int df2_ckpt_pos = 0,
+        uint64_t protect_snap_id = 0) {
+        return stash_slot_prefix(0, df2_kv, df2_pos, df2_ckpt_kv, df2_ckpt_pos, protect_snap_id);
+    }
     bool find_best_host_prefix(
         const std::vector<int64_t>& prompt_ids, size_t min_lcp,
         uint64_t& out_snap_id, size_t& out_raw_lcp) const;
+    bool restore_host_prefix_to_slot(
+        int slot, uint64_t snap_id,
+        std::vector<uint8_t>* out_df2_kv = nullptr, int* out_df2_pos = nullptr,
+        std::vector<uint8_t>* out_df2_ckpt_kv = nullptr, int* out_df2_ckpt_pos = nullptr);
     bool restore_host_prefix(
         uint64_t snap_id,
         std::vector<uint8_t>* out_df2_kv = nullptr, int* out_df2_pos = nullptr,
-        std::vector<uint8_t>* out_df2_ckpt_kv = nullptr, int* out_df2_ckpt_pos = nullptr);
+        std::vector<uint8_t>* out_df2_ckpt_kv = nullptr, int* out_df2_ckpt_pos = nullptr) {
+        return restore_host_prefix_to_slot(0, snap_id, out_df2_kv, out_df2_pos, out_df2_ckpt_kv, out_df2_ckpt_pos);
+    }
 
     const std::vector<int64_t>& history_ids() const { return history_ids_; }
     const std::vector<int64_t>& slot_history(int slot) const { return slot_history_[size_t(slot)]; }
@@ -293,7 +366,7 @@ private:
     int max_seq_len_ = 32768;
     int max_chunk_   = 256;
     int dense_chunk_ = 256;
-    static constexpr int kSwaRingSlack = 160;
+    static constexpr int kSwaRingSlack = 512;
     int swa_cap_     = 2048 + kSwaRingSlack;
     int max_batch_slots_ = 1;
     int num_global_pages_ = 0;
@@ -340,7 +413,8 @@ private:
         float* h_logits_all,
         int32_t* h_topk_ids,
         float* h_topk_vals,
-        float* d_taps_out);
+        float* d_taps_out,
+        int slot = 0);
 
     int32_t* d_tok_ids_     = nullptr;
     int32_t* d_argmax_      = nullptr;
@@ -388,10 +462,19 @@ private:
     };
     static constexpr int kMaxSwaCheckpoints = 8;
     std::vector<SwaCheckpoint> swa_ckpts_;
+    std::vector<SwaCheckpoint> slot_swa_ckpt_;
     int swa_ckpt_pos_ = 0;
     int swa_ckpt_raw_pos_ = 0;
     std::vector<uint8_t> swa_ckpt_buf_;
-    void swa_slot0_copy(bool to_host, std::vector<uint8_t>& buf);
+    void swa_slot_copy(int slot, bool to_host, std::vector<uint8_t>& buf);
+    void swa_slot_copy_window(int slot, int pos, bool to_host, std::vector<uint8_t>& buf);
+    void swa_slot_copy_d2d(int dst_slot, int src_slot);
+    void swa_slot0_copy(bool to_host, std::vector<uint8_t>& buf) { swa_slot_copy(0, to_host, buf); }
+    std::vector<int> global_page_refcnt_;
+    void release_global_page(int32_t pid);
+    int cur_batch_slots_[32] = {};
+    int cur_batch_pos_[32] = {};
+    const int32_t* cur_slot_pt_ptrs_[32] = {};
 
     struct HostPrefixSnapshot {
         uint64_t id = 0;
@@ -401,30 +484,84 @@ private:
         int swa_ckpt_pos = 0;
         int swa_ckpt_raw_pos = 0;
         int n_pages = 0;
-        std::vector<int64_t> history_ids;
-        std::vector<uint8_t> swa_kv;
-        std::vector<uint8_t> swa_ckpt_kv;
-        std::vector<uint8_t> global_kv;
-        std::vector<uint8_t> global_tail;
-        std::vector<uint8_t> global_page_keys;
         int df2_pos = 0;
-        std::vector<uint8_t> df2_kv;
         int df2_ckpt_pos = 0;
-        std::vector<uint8_t> df2_ckpt_kv;
+        bool on_disk_only = false;
+        bool disk_pending = false;
+        std::string disk_path;
+        uint64_t disk_bytes = 0;
+        std::vector<int64_t> history_ids;
+        // Immutable payload shared zero-copy with the async NVMe spill writer thread.
+        std::shared_ptr<DiskSpillPayload> payload;
 
         size_t approx_bytes() const {
-            return history_ids.size() * sizeof(int64_t) +
-                   swa_kv.size() + swa_ckpt_kv.size() +
-                   global_kv.size() + global_tail.size() + global_page_keys.size() +
-                   df2_kv.size() + df2_ckpt_kv.size();
+            size_t b = history_ids.size() * sizeof(int64_t);
+            if (!on_disk_only && payload) {
+                b += payload->swa_kv.size() + payload->swa_ckpt_kv.size() +
+                     payload->global_kv.size() + payload->global_tail.size() +
+                     payload->page_keys.size() + payload->df2_kv.size() +
+                     payload->df2_ckpt_kv.size();
+            }
+            return b;
+        }
+        void drop_ram_payload() {
+            payload.reset();
+            on_disk_only = true;
         }
     };
     size_t host_prefix_budget_bytes_ = 0;
     std::atomic<size_t> host_prefix_used_bytes_{0};
     std::atomic<size_t> host_prefix_count_{0};
+    std::string disk_spill_dir_;
+    size_t disk_spill_budget_bytes_ = 0;
+    int disk_spill_min_tokens_ = 4096;
+    bool disk_spill_swa_i8_ = true;
+    bool disk_spill_async_ = true;
+    std::atomic<size_t> disk_spill_used_bytes_{0};
+    std::atomic<size_t> disk_spill_count_{0};
+    DiskSpillConfig disk_spill_cfg_{};
+    struct DiskSpillWriteJob {
+        uint64_t snap_id = 0;
+        std::string dir;
+        DiskSpillConfig cfg{};
+        std::shared_ptr<const DiskSpillPayload> payload;
+        bool compress_swa_i8 = true;
+    };
+    struct DiskSpillWriteResult {
+        uint64_t snap_id = 0;
+        std::string path;
+        uint64_t bytes = 0;
+        bool ok = false;
+    };
+    std::mutex disk_spill_mu_;
+    std::condition_variable disk_spill_cv_;
+    std::deque<DiskSpillWriteJob> disk_spill_queue_;
+    std::vector<DiskSpillWriteResult> disk_spill_done_;
+    size_t disk_spill_inflight_ = 0;
+    bool disk_spill_stop_ = false;
+    std::thread disk_spill_thread_;
     uint64_t host_prefix_next_id_ = 1;
     uint64_t host_prefix_use_seq_ = 0;
     std::vector<HostPrefixSnapshot> host_prefix_cache_;
+    void init_disk_spill(const std::string& model_path, const MuseGlimmerInitOptions& opt);
+    void stop_disk_spill_worker();
+    void disk_spill_worker_loop();
+    void drain_disk_spill_completions();
+    void flush_disk_spill_writer();
+    bool persist_snapshot_to_disk(HostPrefixSnapshot& snap, uint64_t protect_snap_id, bool sync_write = false);
+    void unlink_snapshot_disk_file(HostPrefixSnapshot& snap);
+    void enforce_disk_spill_budget(size_t incoming_bytes, uint64_t protect_snap_id);
+    void update_host_prefix_metrics();
+    uint8_t* h_dma_bounce_ = nullptr;
+    size_t dma_bounce_bytes_ = 0;
+    void dma_transfer_paged(
+        uint8_t* pool_base, uint8_t* host_buf,
+        const int32_t* d_page_ids, int n_layers, int n_pages,
+        size_t layer_stride_bytes, size_t elem_bytes, bool to_host);
+    void dma_transfer_strided(
+        uint8_t* pool_base, uint8_t* host_buf,
+        int n_slices, size_t slice_stride_bytes, size_t slice_offset_bytes,
+        size_t elem_bytes, bool to_host);
 
     std::function<bool()> cancel_check_;
 
@@ -435,18 +572,35 @@ private:
     cudaGraphExec_t verify_topk_graph_ = nullptr;
     float* verify_graph_taps_          = nullptr;
     int verify_graph_b_                = 0;
+    int verify_graph_slot_             = -1;
     float* verify_topk_taps_           = nullptr;
     int verify_topk_b_                 = 0;
+    int verify_topk_slot_              = -1;
     cudaGraphExec_t verify_tree_graph_      = nullptr;
     cudaGraphExec_t verify_topk_tree_graph_ = nullptr;
     float* verify_tree_graph_taps_          = nullptr;
     int verify_tree_graph_b_                = 0;
+    int verify_tree_graph_slot_             = -1;
     float* verify_topk_tree_taps_           = nullptr;
     int verify_topk_tree_b_                 = 0;
+    int verify_topk_tree_slot_              = -1;
     bool tree_mode_                         = false;
     bool verify_tree_active_                = false;
     bool tree_tables_uploaded_              = false;
+    void batched_decode_step_impl(
+        const int* h_slots,
+        const int64_t* h_tokens,
+        int B,
+        int32_t* h_argmax_out,
+        float* h_logits_out,
+        int32_t* h_topk_ids,
+        float* h_topk_vals,
+        float* d_taps_out);
+
     cudaGraphExec_t batched_graphs_[17] = {};
+    cudaGraphExec_t batched_graphs_topk_[17] = {};
+    float* batched_graph_taps_[17] = {};
+    float* batched_graph_topk_taps_[17] = {};
 
     bool enable_photon_     = false;
     bool enable_photon_dsa_ = false;

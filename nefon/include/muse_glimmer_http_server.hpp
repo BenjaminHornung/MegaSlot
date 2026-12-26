@@ -111,7 +111,9 @@ private:
         const std::vector<int64_t>& prompt_ids,
         const MuseGlimmerGenParams& params,
         uint64_t& rng_state,
-        const std::function<bool(int64_t)>& on_token);
+        const std::function<bool(int64_t)>& on_token,
+        const std::function<bool()>& should_abort = {},
+        const std::string& session_id = "default");
     void batch_loop();
 
     MuseGlimmerEngine& engine_;
@@ -179,18 +181,30 @@ private:
         double prefill_ms = 0.0;
         double decode_ms = 0.0;
     };
+    struct ActiveTelemetry {
+        bool busy = false;
+        int phase = 0; // 0=idle, 1=prefill, 2=decode
+        uint64_t req_id = 0;
+        size_t prompt_tokens = 0;
+        size_t prefix_hit = 0;
+        size_t output_tokens = 0;
+        std::chrono::steady_clock::time_point start{};
+        std::string session_id = "default";
+    };
     std::mutex stats_mtx_;
     std::deque<RecentRecord> recent_records_;
     std::unordered_map<std::string, SessionStats> session_stats_;
     std::string active_session_id_ = "default";
     std::string last_prefix_miss_reason_ = "cold_empty";
     std::deque<LifetimeBucket> history_buckets_;
+    ActiveTelemetry active_snap_{};
     std::atomic<bool> active_busy_{false};
     std::atomic<uint64_t> active_req_id_{0};
     std::atomic<int> active_phase_{0}; // 0=idle, 1=prefill, 2=decode
     std::atomic<size_t> active_prompt_tokens_{0};
     std::atomic<size_t> active_prefix_hit_{0};
     std::atomic<size_t> active_output_tokens_{0};
+    std::atomic<int> active_seq_len_{-1};
     std::chrono::steady_clock::time_point active_start_{};
 };
 

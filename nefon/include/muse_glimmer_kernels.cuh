@@ -326,7 +326,9 @@ void launch_mg_gqa_attention_batched(
     const int32_t* d_batch_pos, const int32_t* d_batch_slots, size_t slot_kv_stride,
     int M, int n_q_heads, int n_kv_heads, int sliding_window, int cache_capacity,
     cudaStream_t stream,
-    const int32_t* d_page_table = nullptr, int page_table_stride = 0);
+    const int32_t* d_page_table = nullptr, int page_table_stride = 0,
+    float* d_partial = nullptr,
+    int8_t* out_i8 = nullptr, float* out_scale = nullptr, float* out_sum = nullptr);
 
 void launch_mg_gqa_attention_batched_i8(
     const float* q, const int8_t* k_cache, const int8_t* v_cache,
@@ -337,7 +339,8 @@ void launch_mg_gqa_attention_batched_i8(
     int M, int n_q_heads, int n_kv_heads, int sliding_window, int cache_capacity,
     cudaStream_t stream,
     const int32_t* d_page_table = nullptr, int page_table_stride = 0,
-    float* d_partial = nullptr);
+    float* d_partial = nullptr,
+    int8_t* out_i8 = nullptr, float* out_scale = nullptr, float* out_sum = nullptr);
 
 void launch_mg_kv_store_kvarn(
     const float* k, const float* v, const float* k_norm,
@@ -347,12 +350,31 @@ void launch_mg_kv_store_kvarn(
     const int32_t* d_past_len = nullptr,
     __half* page_keys = nullptr);
 
+void launch_mg_kv_store_batched_kvarn(
+    const float* k, const float* v, const float* k_norm,
+    __half* k_tail_base, __half* v_tail_base, size_t tail_slot_stride,
+    float* rot_scratch, uint8_t* kvarn_tiles, size_t tile_bytes,
+    const int32_t* d_batch_pos, const int32_t* d_batch_slots,
+    int M, int n_kv_heads, float eps, int v_bits, cudaStream_t stream,
+    const int* h_batch_slots = nullptr, const int* h_batch_pos = nullptr,
+    const int32_t* const* h_slot_page_tables = nullptr,
+    __half* page_keys = nullptr);
+
 void launch_mg_dosa_select_pages(
     const float* q, const __half* page_keys,
     const int32_t* d_page_table, int32_t* d_out_page_table,
     float* d_q_fold, float* d_scores, int32_t* d_out_eff_past_len,
     int past_len, const int32_t* d_past_len,
     int M, int n_q_heads, int n_kv_heads, int topk,
+    cudaStream_t stream);
+
+void launch_mg_dosa_select_pages_batched(
+    const float* q, const __half* page_keys,
+    const int32_t* d_page_table_all, int page_table_stride,
+    const int32_t* d_batch_slots, const int32_t* d_batch_pos,
+    int32_t* d_out_page_table_all, int out_pt_stride,
+    float* d_q_fold_all, float* d_scores_all, int32_t* d_out_eff_pos,
+    int M, int n_q_heads, int n_kv_heads, int topk, int max_pages_hint,
     cudaStream_t stream);
 
 void launch_mg_gqa_attention_kvarn(
@@ -368,6 +390,18 @@ void launch_mg_gqa_attention_kvarn(
     float* out_scale = nullptr,
     float* out_sum = nullptr,
     const float* d_kv_logit_bias = nullptr);
+
+void launch_mg_gqa_attention_batched_kvarn(
+    const float* q, const uint8_t* kvarn_tiles, size_t tile_bytes,
+    const __half* k_tail_base, const __half* v_tail_base, size_t tail_slot_stride,
+    const int32_t* d_page_table, int page_table_stride,
+    const int32_t* d_batch_pos, const int32_t* d_batch_slots,
+    const float* gate, float* out, float* d_partial,
+    int M, int n_q_heads, int n_kv_heads, int v_bits,
+    cudaStream_t stream,
+    const int32_t* d_eff_pos = nullptr,
+    bool pt_indexed_by_m = false,
+    int8_t* out_i8 = nullptr, float* out_scale = nullptr, float* out_sum = nullptr);
 
 void launch_mg_top2_rows_f32(
     const float* logits, int M, int V, int32_t* d_top2_ids,
@@ -393,6 +427,18 @@ void launch_mg_compact_tree_kv_i8(
 void launch_mg_compact_tree_taps(
     float* d_taps, int num_taps, int taps_stride, int H,
     const int32_t* d_src_slots, int k_acc, cudaStream_t stream);
+
+// GPU gather/scatter byte packing for high-throughput pinned-DMA KV snapshot swaps.
+void launch_mg_gather_scatter_pages_bytes(
+    uint8_t* pool_base, uint8_t* packed_buf,
+    const int32_t* d_page_ids, int n_layers, int n_pages,
+    size_t layer_stride_bytes, size_t elem_bytes,
+    bool gather, cudaStream_t stream);
+
+void launch_mg_gather_scatter_strided_bytes(
+    uint8_t* pool_base, uint8_t* packed_buf,
+    int n_slices, size_t slice_stride_bytes, size_t slice_offset_bytes,
+    size_t elem_bytes, bool gather, cudaStream_t stream);
 
 } // namespace muse_glimmer
 } // namespace hf

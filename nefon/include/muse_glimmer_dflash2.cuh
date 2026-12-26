@@ -9,6 +9,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace hf {
@@ -16,6 +17,8 @@ namespace muse_glimmer {
 
 // 5-layer 2.8B DFlash-2 block-diffusion speculative drafter for Muse-Glimmer-1.5-30B
 // (loads dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf).
+// Supports multi-slot per-stream KV rings (up to 8 slots by default) and single-pass
+// batched drafting across concurrent active slots.
 class MuseGlimmerDFlash2 {
 public:
     MuseGlimmerDFlash2() = default;
@@ -27,26 +30,74 @@ public:
     void init(const std::string& gguf_path, MuseGlimmerEngine& target_engine);
     void release();
     void reset();
-    void save_checkpoint(int pos);
-    bool restore_checkpoint(int pos);
+    void reset_slot(int slot);
+    void save_checkpoint(int pos) { save_checkpoint_slot(0, pos); }
+    void save_checkpoint_slot(int slot, int pos);
+    bool restore_checkpoint(int pos) { return restore_checkpoint_slot(0, pos); }
+    bool restore_checkpoint_slot(int slot, int pos);
+    bool copy_slot_kv(int dst_slot, int src_slot, int pos);
     bool export_kv_snapshot(
+        std::vector<uint8_t>& out_kv, int& out_pos,
+        std::vector<uint8_t>& out_ckpt_kv, int& out_ckpt_pos) const {
+        return export_kv_snapshot_slot(0, out_kv, out_pos, out_ckpt_kv, out_ckpt_pos);
+    }
+    bool export_kv_snapshot_slot(
+        int slot,
         std::vector<uint8_t>& out_kv, int& out_pos,
         std::vector<uint8_t>& out_ckpt_kv, int& out_ckpt_pos) const;
     bool import_kv_snapshot(
         const std::vector<uint8_t>& kv, int pos,
+        const std::vector<uint8_t>* ckpt_kv = nullptr, int ckpt_pos = 0) {
+        return import_kv_snapshot_slot(0, kv, pos, ckpt_kv, ckpt_pos);
+    }
+    bool import_kv_snapshot_slot(
+        int slot,
+        const std::vector<uint8_t>& kv, int pos,
         const std::vector<uint8_t>* ckpt_kv = nullptr, int ckpt_pos = 0);
 
-    // Update DFlash2's context KV cache with `M_acc` newly accepted tokens whose
-    // 5-layer target taps `[5, taps_stride, H]` reside in `d_taps_buf_` (from verify_block).
-    void accept_context(int past_len, int M_acc, const float* d_taps, int taps_stride = -1);
+    // Update DFlash2's context KV cache for `slot` with `M_acc` newly accepted tokens whose
+    // 5-layer target taps `[5, taps_stride, H]` reside in `d_taps` starting at `tap_row_offset`.
+    void accept_context(int past_len, int M_acc, const float* d_taps, int taps_stride = -1) {
+        accept_context_slot(0, past_len, M_acc, d_taps, taps_stride, 0);
+    }
+    void accept_context_slot(int slot, int past_len, int M_acc, const float* d_taps, int taps_stride = -1, int tap_row_offset = 0);
 
-    // Draft `block_size_ - 1` (15) tokens after `anchor_tok` at `past_len`.
+    // Update multiple slots' context KV rings in a single batched `w_fc_ + wk/wv` pass.
+    // `h_slots[i]`, `h_pos[i]`, `h_tap_rows[i]` specify the slot, KV position, and source row
+    // in `d_taps` `[5, taps_stride, H]` for each of `total_acc` accepted tokens.
+    void accept_context_batched(
+        const int* h_slots,
+        const int* h_pos,
+        const int* h_tap_rows,
+        int total_acc,
+        const float* d_taps,
+        int taps_stride);
+
+    // Draft `block_size_ - 1` (15) tokens after `anchor_tok` at `past_len` on `slot`.
     // Writes `[anchor_tok, d1, ..., d15]` into `out_block` (`block_size_` elements).
     // If `mtp1_override >= 0`, `out_block[1]` is overridden with `mtp1_override`.
-    void draft_block(int64_t anchor_tok, int past_len, int64_t* out_block, int64_t mtp1_override = -1, int64_t* out_top2_01 = nullptr);
+    // If `out_top2_04 != nullptr`, writes 10 elements: (top1, top2) for draft rows 0..4.
+    void draft_block(int64_t anchor_tok, int past_len, int64_t* out_block, int64_t mtp1_override = -1, int64_t* out_top2_04 = nullptr) {
+        draft_block_slot(0, anchor_tok, past_len, out_block, mtp1_override, out_top2_04);
+    }
+    void draft_block_slot(int slot, int64_t anchor_tok, int past_len, int64_t* out_block, int64_t mtp1_override = -1, int64_t* out_top2_04 = nullptr);
+
+    // Draft `K_per_slot - 1` tokens for each of `B_slots` distinct slots in a single
+    // batched pass (`B_slots * K_per_slot <= block_size_`, `K_per_slot >= 2`).
+    // `out_blocks` has `B_slots * K_per_slot` elements: slot i receives
+    // `[h_anchors[i], d_{i,1}, ..., d_{i,K_per_slot-1}]` at `out_blocks + i * K_per_slot`.
+    void draft_batched(
+        const int* h_slots,
+        const int64_t* h_anchors,
+        const int* h_past_lens,
+        int B_slots,
+        int K_per_slot,
+        int64_t* out_blocks);
 
     bool is_initialized() const { return initialized_; }
     int block_size() const { return block_size_; }
+    int max_slots() const { return max_slots_; }
+    int swa_window() const { return swa_window_; }
     float* taps_buffer() const { return d_taps_buf_; }
     size_t vram_bytes() const { return arena_.capacity(); }
 
@@ -71,18 +122,21 @@ private:
         QuantWeight ffn_conv_proj;
         QuantWeight wq, wk, wv, wo;
         QuantWeight ffn_gate, ffn_up, ffn_down;
-        __half* k_cache = nullptr;       // [RING_CAP, HKV, D]
-        __half* v_cache = nullptr;       // [RING_CAP, HKV, D]
+        __half* k_cache = nullptr;       // [max_slots_, RING_CAP, HKV, D]
+        __half* v_cache = nullptr;       // [max_slots_, RING_CAP, HKV, D]
     };
 
     QuantWeight upload_tensor(const std::string& name, int rows, int cols);
     float* upload_f32(const std::string& name, size_t expected_elems);
+    void run_draft_layers(int B_slots, int K_per_slot, int total_B, int past_len_hint, bool use_graph, bool compute_top2);
 
     GgufLoader gguf_;
     StaticGpuArena arena_;
     MuseGlimmerEngine* target_ = nullptr;
     bool initialized_ = false;
 
+    int max_slots_   = 1;
+    size_t slot_kv_stride_ = 0;
     int num_layers_  = 5;
     int block_size_  = 16;
     int hidden_size_ = 6656;
@@ -97,45 +151,51 @@ private:
     float rope_theta_ = 500000.0f;
     float rms_eps_    = 1e-5f;
     int64_t mask_id_  = 201818;
-    int ctx_pos_      = 0;
     struct Df2Checkpoint {
         int pos = 0;
         std::vector<uint8_t> buf;
     };
-    static constexpr int kMaxDf2Checkpoints = 4;
-    std::vector<Df2Checkpoint> ckpts_;
+    static constexpr int kMaxDf2Checkpoints = 8;
+    std::vector<int> slot_ctx_pos_;
+    std::vector<std::vector<Df2Checkpoint>> slot_ckpts_;
 
     QuantWeight w_fc_;
     float* w_enc_norm_ = nullptr;
     float* w_out_norm_ = nullptr;
     std::vector<LayerWeights> layers_;
 
-    float* d_taps_buf_   = nullptr; // [5, 16, H]
-    float* d_taps_cat_   = nullptr; // [16, 5*H]
-    float* d_ctx_x_      = nullptr; // [16, H]
+    float* d_taps_buf_   = nullptr; // [5, max_tap_m, H]
+    float* d_taps_cat_   = nullptr; // [max_tap_m, 5*H]
+    float* d_ctx_x_      = nullptr; // [max_tap_m, H]
     float* d_mask_embd_  = nullptr; // [H]
-    int32_t* d_tok_      = nullptr; // [16]
-    int32_t* d_past_len_ = nullptr; // [1]
+    int32_t* d_step_args_      = nullptr; // [96]: tok[16], pos[16], slots[16], grp_slots[16], grp_plen[16], tap_rows[16]
+    int32_t* d_tok_            = nullptr; // d_step_args_ + 0  [16]
+    int32_t* d_batch_pos_      = nullptr; // d_step_args_ + 16 [16]
+    int32_t* d_batch_slots_    = nullptr; // d_step_args_ + 32 [16]
+    int32_t* d_group_slots_    = nullptr; // d_step_args_ + 48 [16]
+    int32_t* d_group_past_len_ = nullptr; // d_step_args_ + 64 [16]
+    int32_t* d_tap_rows_       = nullptr; // d_step_args_ + 80 [16]
     cudaGraphExec_t draft_graph_ = nullptr;
+    std::unordered_map<int, cudaGraphExec_t> batched_graphs_;
     float* d_x_          = nullptr; // [16, H]
     float* d_x_norm_     = nullptr; // [16, H]
     float* d_dyn_        = nullptr; // [16, 1664]
     float* d_conv_       = nullptr; // [16, H]
     float* d_q_          = nullptr; // [16, 4096]
-    float* d_k_          = nullptr; // [16, 1024]
-    float* d_v_          = nullptr; // [16, 1024]
+    float* d_k_          = nullptr; // [max_tap_m, 1024]
+    float* d_v_          = nullptr; // [max_tap_m, 1024]
     float* d_attn_out_   = nullptr; // [16, 4096]
-    float* d_attn_partial_ = nullptr; // [16, 32, 4, 130] split-K=4 partial buffer
+    float* d_attn_partial_ = nullptr; // [16, 32, split_k, 130]
     float* d_res_        = nullptr; // [16, H]
     float* d_ffn_gate_   = nullptr; // [16, 19968]
     float* d_ffn_up_     = nullptr; // [16, 19968]
     float* d_logits_     = nullptr; // [15, vocab_size]
-    int32_t* d_argmax_   = nullptr; // [15]
-    int32_t* d_top2_     = nullptr; // [4] (row0_top1, row0_top2, row1_top1, row1_top2)
-    int8_t* d_x_i8_      = nullptr; // [16, max(H, QD, FF)]
+    int32_t* d_argmax_   = nullptr; // [16]
+    int32_t* d_top2_     = nullptr; // [10] (row{0..4}_top1, row{0..4}_top2)
+    int8_t* d_x_i8_      = nullptr; // [16, max(5*H, QD, FF)]
     int8_t* d_y_i8_      = nullptr; // [16, FF]
-    float* d_x_scale_    = nullptr; // [16, max(H, QD, FF)/32]
-    float* d_x_sum_      = nullptr; // [16, max(H, QD, FF)/32]
+    float* d_x_scale_    = nullptr; // [16, max(5*H, QD, FF)/32]
+    float* d_x_sum_      = nullptr; // [16, max(5*H, QD, FF)/32]
     float* d_y_scale_    = nullptr; // [16, FF/32]
     float* d_y_sum_      = nullptr; // [16, FF/32]
 
@@ -144,6 +204,31 @@ private:
     __nv_bfloat16* d_y_bf16_ = nullptr;
     __nv_bfloat16* d_w_bf16_ = nullptr;
 };
+
+// Host test launchers for multi-slot DFlash-2 batched attention and causal conv parity tests.
+void launch_df2_batched_block_attn_test(
+    const float* d_q,
+    const __half* d_ctx_k,
+    const __half* d_ctx_v,
+    float* d_partial,
+    float* d_out,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_past_len,
+    size_t slot_kv_stride,
+    int B_slots, int K_per_slot,
+    int n_q_heads, int n_kv_heads,
+    int swa_window, int ring_cap, int split_k,
+    bool force_ref,
+    cudaStream_t stream);
+
+void launch_df2_batched_conv_test(
+    const float* d_z,
+    const float* d_dyn,
+    const float* d_base,
+    float* d_out,
+    int total_B, int group_len, int H, int group_size,
+    bool post_add,
+    cudaStream_t stream);
 
 } // namespace muse_glimmer
 } // namespace hf
