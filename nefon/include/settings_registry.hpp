@@ -646,6 +646,12 @@ inline const std::vector<Spec>& registry() {
                         "Never abort MTP draft step d=0 when prob < spec_min (emits d0; still honors spec_chain1/spec_chain2; default 0 = legacy)"),
         detail::mk_bool("NEFON_MTP_PROFILE", "0",
                         "Log per-turn draft/shortlist/verify/kv timing breakdown to stderr"),
+        detail::mk_bool("NEFON_DECODE_BUCKET_PROFILE", "0",
+                        "W39-3: opt-in 6-bucket decode X-ray profiler (M<=8, graphs off; default 0)"),
+        detail::mk_bool("NEFON_MOE_PF_SUBPROF", "0",
+                        "W39: opt-in fine-grained MoE prefill sub-bucket profiler (default 0)"),
+        detail::mk_int("NEFON_EXL3_MOE_PF_GRP_PAIRS", "0", 0, 32768,
+                       "W39: opt-in MoE prefill tiled-group pair cap override (0 = legacy default; 1024..32768)"),
         detail::mk_int("NEFON_MTP_VERIFY_K_MAX", "0", 0, 7,
                        "W38: opt-in single-stream verify K override (0 = legacy; 1..7 => M=K+1<=8)"),
         // ---- .mslot hashed GPU-arena fast boot cache ----
@@ -952,8 +958,8 @@ inline const std::vector<Spec>& registry() {
         detail::mk_bool("NEFON_PAGEABLE_TILED_GATHER", "1",
                         "Wave-23: zero-VRAM tiled union sparse-gather for 8M 128K+ prefill (default 1)"),
         // ---- Wave-29: StrideKV / StrideMTP-ZeroPCIe, CG-ASS, DeepConf-CB4, decode graph & gdp_4out ----
-        detail::mk_int("NEFON_DSA_STRIDE_KV", "0", 0, 8,
-                       "Wave-29: StrideKV periodic DSA anchor reuse stride s (0=off, 2..8=stride s, clamped [0, 8])"),
+        detail::mk_int("NEFON_DSA_STRIDE_KV", "0", 0, 16,
+                       "Wave-29: StrideKV periodic DSA anchor reuse stride s (0=off, 2..16=stride s, clamped [0, 16])"),
         detail::mk_float("NEFON_DSA_STRIDE_COS_TAU", "0.88", -1.0, 1.0,
                          "Wave-29: StrideKV cosine-drift force-refresh threshold on pooled query qbar (default 0.88; <= -1 disables drift guard & host sync)"),
         detail::mk_bool("NEFON_CG_ASS_ENABLE", "0",

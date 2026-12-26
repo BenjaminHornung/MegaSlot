@@ -71,7 +71,8 @@ inline constexpr std::size_t kCoreV6DsaLayers = 8;
 inline constexpr std::size_t kCoreV6QHeads    = 16;  // NemoChonkConfig: n_heads=16, n_kv_heads=1
 inline constexpr std::size_t kDim             = 256;
 inline constexpr std::size_t kTopK            = 2048;
-inline constexpr std::size_t kRowBytes        = 240;
+inline constexpr std::size_t kRowBytes        = 240; // payload bytes (unchanged for packed transports / CPU tests)
+inline constexpr std::size_t kRowStrideBytes  = 256; // W39-2: cache-line-aligned GPU/host row stride (D=256)
 inline constexpr std::size_t kK4Offset        = 0;
 inline constexpr std::size_t kV2Offset        = 128;
 inline constexpr std::size_t kKsOffset        = 192;
@@ -498,7 +499,8 @@ inline void compute_sparse_mqa_eden_scalar(
     uint32_t layer_idx,
     float scale,
     const float* head_alpha,            // optional [n_heads], nullptr = 1.0
-    float* out_f32) noexcept            // [n_heads, 256]
+    float* out_f32,                     // [n_heads, 256]
+    std::size_t row_stride = kRowBytes) noexcept
 {
     if (n_heads == 0 || out_f32 == nullptr || q_in == nullptr) return;
     if (sel_ids.empty() || kv_cache_bytes == nullptr || seq_len <= 0) {
@@ -533,7 +535,7 @@ inline void compute_sparse_mqa_eden_scalar(
 
         for (int32_t tok_id : sel_ids) {
             if (tok_id < 0 || tok_id >= seq_len) continue;
-            const uint8_t* row = kv_cache_bytes + static_cast<std::size_t>(tok_id) * kRowBytes;
+            const uint8_t* row = kv_cache_bytes + static_cast<std::size_t>(tok_id) * row_stride;
             const float ks = read_scale_f32_safe(row + kKsOffset);
             const float vs = read_scale_f32_safe(row + kVsOffset);
 
@@ -736,7 +738,8 @@ inline void sparse_mqa_eden_tile_1pass_partial_avx512(
     const uint8_t* kv_cache_bytes,
     std::span<const int32_t> sel_ids,
     int32_t seq_len,
-    PartialMqaState& out_state) noexcept
+    PartialMqaState& out_state,
+    std::size_t row_stride = kRowBytes) noexcept
 {
     const __m512 lut4 = _mm512_loadu_ps(kEdenLloydMax4b.data());
     const __m512 lut2 = make_eden_lut2_ps();
@@ -758,13 +761,13 @@ inline void sparse_mqa_eden_tile_1pass_partial_avx512(
         if (idx + kPrefetchDist < n_sel) {
             const int32_t pf_id = sel_ids[idx + kPrefetchDist];
             if (pf_id >= 0 && pf_id < seq_len) {
-                prefetch_row_kv(kv_cache_bytes + static_cast<std::size_t>(pf_id) * kRowBytes);
+                prefetch_row_kv(kv_cache_bytes + static_cast<std::size_t>(pf_id) * row_stride);
             }
         }
 
         const int32_t tok_id = sel_ids[idx];
         if (tok_id < 0 || tok_id >= seq_len) continue;
-        const uint8_t* row = kv_cache_bytes + static_cast<std::size_t>(tok_id) * kRowBytes;
+        const uint8_t* row = kv_cache_bytes + static_cast<std::size_t>(tok_id) * row_stride;
 
         // 1) Load K4 ONCE and compute scores for all 16 heads in registers
         const __m512 vscores = dot_k4_16heads_avx512(row, q_rot, lut4, mask_f);
@@ -839,7 +842,8 @@ inline void sparse_mqa_eden_tile_2pass_partial_avx512(
     int32_t seq_len,
     float scores_buf[][kMaxTileHeads],
     float vs_buf[],
-    PartialMqaState& out_state) noexcept
+    PartialMqaState& out_state,
+    std::size_t row_stride = kRowBytes) noexcept
 {
     const __m512 lut4 = _mm512_loadu_ps(kEdenLloydMax4b.data());
     const __m512 lut2 = make_eden_lut2_ps();
@@ -857,7 +861,7 @@ inline void sparse_mqa_eden_tile_2pass_partial_avx512(
         if (idx + kPrefetchDist < n_sel) {
             const int32_t pf_id = sel_ids[idx + kPrefetchDist];
             if (pf_id >= 0 && pf_id < seq_len) {
-                prefetch_row_k(kv_cache_bytes + static_cast<std::size_t>(pf_id) * kRowBytes);
+                prefetch_row_k(kv_cache_bytes + static_cast<std::size_t>(pf_id) * row_stride);
             }
         }
         const int32_t tok_id = sel_ids[idx];
@@ -866,7 +870,7 @@ inline void sparse_mqa_eden_tile_2pass_partial_avx512(
             vs_buf[idx] = 0.0f;
             continue;
         }
-        const uint8_t* row = kv_cache_bytes + static_cast<std::size_t>(tok_id) * kRowBytes;
+        const uint8_t* row = kv_cache_bytes + static_cast<std::size_t>(tok_id) * row_stride;
         const __m512 vscores = dot_k4_16heads_avx512(row, q_rot, lut4, mask_f);
         _mm512_store_ps(scores_buf[idx], vscores);
         vs_buf[idx] = read_scale_f32_safe(row + kVsOffset);
@@ -902,12 +906,12 @@ inline void sparse_mqa_eden_tile_2pass_partial_avx512(
         if (idx + kPrefetchDist < n_sel) {
             const int32_t pf_id = sel_ids[idx + kPrefetchDist];
             if (pf_id >= 0 && pf_id < seq_len) {
-                prefetch_row_v(kv_cache_bytes + static_cast<std::size_t>(pf_id) * kRowBytes);
+                prefetch_row_v(kv_cache_bytes + static_cast<std::size_t>(pf_id) * row_stride);
             }
         }
         const int32_t tok_id = sel_ids[idx];
         if (tok_id < 0 || tok_id >= seq_len) continue;
-        const uint8_t* row = kv_cache_bytes + static_cast<std::size_t>(tok_id) * kRowBytes;
+        const uint8_t* row = kv_cache_bytes + static_cast<std::size_t>(tok_id) * row_stride;
         const float* w_arr = scores_buf[idx];
 
         const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + kV2Offset + 0));
@@ -1096,6 +1100,7 @@ struct LayerJob {
     int32_t seq_len = 0;
     uint32_t layer_idx = 0;
     float scale = kInvSqrt256;
+    std::size_t row_stride = kRowBytes; // W39-2: pass kRowStrideBytes (256) for aligned GPU/host KV caches
 };
 
 struct alignas(64) SplitScoreBuf {
@@ -1250,10 +1255,10 @@ private:
         if (cur_mode_ == MqaKernelMode::TwoPass && sub_ids.size() <= kTopK) {
             sparse_mqa_eden_tile_2pass_partial_avx512(
                 q_rot_local, ht, job.kv_cache_bytes, sub_ids, job.seq_len,
-                split_bufs_[tid].scores, split_bufs_[tid].vs, pstate);
+                split_bufs_[tid].scores, split_bufs_[tid].vs, pstate, job.row_stride);
         } else {
             sparse_mqa_eden_tile_1pass_partial_avx512(
-                q_rot_local, ht, job.kv_cache_bytes, sub_ids, job.seq_len, pstate);
+                q_rot_local, ht, job.kv_cache_bytes, sub_ids, job.seq_len, pstate, job.row_stride);
         }
 #else
         (void)cur_mode_;
@@ -1267,7 +1272,7 @@ private:
         alignas(64) float v_rot[kDim];
         for (int32_t tok_id : sub_ids) {
             if (tok_id < 0 || tok_id >= job.seq_len) continue;
-            const uint8_t* row = job.kv_cache_bytes + static_cast<std::size_t>(tok_id) * kRowBytes;
+            const uint8_t* row = job.kv_cache_bytes + static_cast<std::size_t>(tok_id) * job.row_stride;
             const float ks = read_scale_f32_safe(row + kKsOffset);
             const float vs = read_scale_f32_safe(row + kVsOffset);
             for (std::size_t i = 0; i < 128; ++i) {

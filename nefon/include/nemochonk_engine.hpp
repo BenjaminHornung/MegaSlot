@@ -1345,6 +1345,9 @@ private:
     void prof_mark(ProfPhase phase);
     void prof_flush();
     void prof_print_summary() const;
+    void decode_prof_begin(int M);
+    void decode_prof_end(int m_bin);
+    void decode_prof_print_summary() const;
     void resolve_prefix_hashes_locked(
         const int64_t* tokens, int max_blocks, std::vector<Hash128>& out_hashes) const;
 
@@ -2092,6 +2095,21 @@ private:
     double prof_ms_[kNumProfPhases] = {};
     int prof_tokens_ = 0;
     int prof_chunks_ = 0;
+
+    // W39-3: opt-in 6-bucket decode X-ray profiler (NEFON_DECODE_BUCKET_PROFILE=1, default 0)
+    bool decode_bucket_prof_enabled_ = false;
+    bool decode_prof_call_active_ = false;
+    int decode_prof_m_bin_ = 0;
+    double decode_prof_cur_ms_[kNumProfPhases] = {};
+    uint64_t decode_prof_calls_[9] = {};
+    double decode_prof_total_ms_[9] = {};
+    double decode_prof_dense_ms_[9] = {};
+    double decode_prof_moe_ms_[9] = {};
+    double decode_prof_gdp_ms_[9] = {};
+    double decode_prof_dsa_ms_[9] = {};
+    double decode_prof_norms_ms_[9] = {};
+    double decode_prof_lm_head_ms_[9] = {};
+    double decode_prof_other_ms_[9] = {};
 
     // Host-RAM Prefix Cache + Disk Spill + CacheScout
     mutable std::mutex prefix_mtx_;

@@ -9928,14 +9928,19 @@ static bool nc_exl3_env_pf_nt_explicit() noexcept {
 
 static bool nc_exl3_env_pf_max_grp_pairs_override_set() noexcept {
     static const bool v = []() noexcept -> bool {
-        const char* e = hf::env::get("NEFON_EXL3_MOE_PF_MAX_GRP_PAIRS");
-        return (e != nullptr && e[0] != '\0');
+        const char* e0 = hf::env::get("NEFON_EXL3_MOE_PF_GRP_PAIRS");
+        const char* e1 = hf::env::get("NEFON_EXL3_MOE_PF_MAX_GRP_PAIRS");
+        return (e0 != nullptr && e0[0] != '\0') || (e1 != nullptr && e1[0] != '\0');
     }();
     return v;
 }
 
 static int nc_exl3_env_pf_max_grp_pairs() noexcept {
     static const int v = []() noexcept -> int {
+        // W39-1: opt-in wider tiled-group cap for M_wide=8192 (cuts 10..21 groups -> 4..5 when ws fits).
+        if (const char* e = hf::env::get("NEFON_EXL3_MOE_PF_GRP_PAIRS"); e && e[0]) {
+            return std::clamp(std::atoi(e), 1024, 32768);
+        }
         if (const char* e = hf::env::get("NEFON_EXL3_MOE_PF_MAX_GRP_PAIRS"); e && e[0]) {
             // Strictly clamped to [1024, 8448] so tiled-group workspace never grows beyond legacy sizing.
             return std::clamp(std::atoi(e), 1024, EXL3_PF_MAX_GRP_PAIRS);
@@ -9949,6 +9954,97 @@ static int nc_exl3_env_pf_max_grp_pairs() noexcept {
         return EXL3_PF_MAX_GRP_PAIRS;
     }();
     return v;
+}
+
+// W39-1: Opt-in GPU-event sub-stage profiler for MoE prefill (default 0 = zero overhead).
+struct NcMoePfSubprofState {
+    bool enabled = false;
+    bool ev_ready = false;
+    cudaEvent_t ev_t0 = nullptr;
+    cudaEvent_t ev_t1 = nullptr;
+    int layers = 0;
+    int64_t pairs = 0;
+    int groups = 0;
+    int last_gp_cap = 0;
+    int last_n_groups = 0;
+    int last_hot_min = 0;
+    int last_bm256 = 0;
+    int last_bm256_3bkt = 0;
+    double total_ms = 0.0;
+    double sort_pack_ms = 0.0;
+    double w1_gemm_ms = 0.0;
+    double w1_post_ms = 0.0;
+    double w2_gemm_ms = 0.0;
+    double w2_post_ms = 0.0;
+    int64_t hot_bm256_tiles = 0;
+    int64_t med_bm128_tiles = 0;
+    int64_t non_hot_tiles = 0;
+
+    void ensure_events() noexcept {
+        if (ev_ready) return;
+        if (cudaEventCreate(&ev_t0) == cudaSuccess && cudaEventCreate(&ev_t1) == cudaSuccess) {
+            ev_ready = true;
+        } else {
+            destroy_events();
+        }
+    }
+    void destroy_events() noexcept {
+        if (ev_t0) { (void)cudaEventDestroy(ev_t0); ev_t0 = nullptr; }
+        if (ev_t1) { (void)cudaEventDestroy(ev_t1); ev_t1 = nullptr; }
+        ev_ready = false;
+    }
+    void print_and_reset(const char* tag) noexcept {
+        if (layers <= 0) return;
+        std::fprintf(stderr,
+            "[nemochonk][moe-pf-subprof] tag=%s layers=%d pairs=%lld groups=%d gp_cap=%d n_grp=%d hot_min=%d bm256=%d(3bkt=%d) | "
+            "total=%.1fms | sort_pack=%.1f w1=%.1f w1_post=%.1f w2=%.1f w2_post=%.1f | "
+            "hot_bm256_tiles=%lld med_bm128_tiles=%lld non_hot_tiles=%lld\n",
+            tag, layers, static_cast<long long>(pairs), groups,
+            last_gp_cap, last_n_groups, last_hot_min, last_bm256, last_bm256_3bkt,
+            total_ms, sort_pack_ms, w1_gemm_ms, w1_post_ms, w2_gemm_ms, w2_post_ms,
+            static_cast<long long>(hot_bm256_tiles),
+            static_cast<long long>(med_bm128_tiles),
+            static_cast<long long>(non_hot_tiles));
+        std::fflush(stderr);
+        layers = 0; pairs = 0; groups = 0;
+        total_ms = 0.0; sort_pack_ms = 0.0; w1_gemm_ms = 0.0; w1_post_ms = 0.0; w2_gemm_ms = 0.0; w2_post_ms = 0.0;
+        hot_bm256_tiles = 0; med_bm128_tiles = 0; non_hot_tiles = 0;
+    }
+};
+static NcMoePfSubprofState g_moe_pf_subprof;
+
+static inline bool nc_moe_pf_subprof_active(cudaStream_t stream) noexcept {
+    static const bool env_on = parse_bool_env("NEFON_MOE_PF_SUBPROF", false);
+    if (!env_on) return false;
+#if defined(__HIP_PLATFORM_AMD__)
+    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(stream, &cap) != hipSuccess || cap != hipStreamCaptureStatusNone) {
+        return false;
+    }
+#else
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+#endif
+    g_moe_pf_subprof.enabled = true;
+    g_moe_pf_subprof.ensure_events();
+    return g_moe_pf_subprof.ev_ready;
+}
+
+template <typename Fn>
+static inline double nc_moe_pf_subprof_time(bool active, cudaStream_t stream, Fn&& fn) {
+    if (!active) {
+        fn();
+        return 0.0;
+    }
+    (void)cudaEventRecord(g_moe_pf_subprof.ev_t0, stream);
+    fn();
+    (void)cudaEventRecord(g_moe_pf_subprof.ev_t1, stream);
+    (void)cudaEventSynchronize(g_moe_pf_subprof.ev_t1);
+    float ms = 0.0f;
+    (void)cudaEventElapsedTime(&ms, g_moe_pf_subprof.ev_t0, g_moe_pf_subprof.ev_t1);
+    return static_cast<double>(ms);
 }
 
 static int nc_exl3_env_pf_hot_min_pairs() noexcept {
@@ -10676,6 +10772,10 @@ size_t NemoChonkMoePool::exl3_prefill_1pass_ws_bytes(int M, int K, int E, int L,
 }
 
 NemoChonkMoePool::~NemoChonkMoePool() {
+    if (g_moe_pf_subprof.enabled) {
+        g_moe_pf_subprof.print_and_reset("final");
+        g_moe_pf_subprof.destroy_events();
+    }
     release();
 }
 
@@ -16768,6 +16868,10 @@ static inline void nc_exl3_wmma_prefill_body(
 
     uint8_t* ws_base = static_cast<uint8_t*>(d_exl3_ws_);
     const size_t grp_smem_bytes = size_t(EXL3_GRP_MAX_M) * size_t(L) * sizeof(half);
+    const bool subprof_on = nc_moe_pf_subprof_active(compute_stream);
+    double sp_sort = 0.0, sp_w1 = 0.0, sp_w1p = 0.0, sp_w2 = 0.0, sp_w2p = 0.0;
+    int sp_groups = 0, sp_gp_cap = 0, sp_hot_min = 0, sp_bm256 = 0, sp_bm256_3bkt = 0;
+    int64_t sp_hot_tiles = 0, sp_med_tiles = 0, sp_non_hot_tiles = 0;
 
     for (int m0 = 0; m0 < M; m0 += mc_cap) {
         const int mc = std::min(mc_cap, M - m0);
@@ -17007,24 +17111,46 @@ static inline void nc_exl3_wmma_prefill_body(
             half*    d_a1_rot_grp     = reinterpret_cast<half*>(carve_ws(gp * size_t(FF) * sizeof(half)));
             float*   d_partials       = reinterpret_cast<float*>(carve_ws(size_t(k_grid2) * size_t(tp) * size_t(L) * tiled_partial_bytes));
 
-            if (use_tm128) {
-                nemochonk_exl3_moe_tile_prefill_kernel<EXL3_PF_TILE_M_128><<<1, 256, 0, compute_stream>>>(
-                    ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base,
-                    tp, E, mt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, d_tile_ord, mc);
-            } else {
-                nemochonk_exl3_moe_tile_prefill_kernel<EXL3_PF_TILE_M><<<1, 256, 0, compute_stream>>>(
-                    ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base,
-                    tp, E, mt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, mc);
-            }
-            HF_CUDA_CHECK(cudaPeekAtLastError());
+            sp_groups += max_groups;
+            sp_gp_cap = static_cast<int>(gp);
+            sp_hot_min = hot_min_pairs;
+            sp_bm256 = use_bm256 ? 1 : 0;
+            sp_bm256_3bkt = bm256_3bkt ? 1 : 0;
+            sp_sort += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
+                if (use_tm128) {
+                    nemochonk_exl3_moe_tile_prefill_kernel<EXL3_PF_TILE_M_128><<<1, 256, 0, compute_stream>>>(
+                        ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base,
+                        tp, E, mt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, d_tile_ord, mc);
+                } else {
+                    nemochonk_exl3_moe_tile_prefill_kernel<EXL3_PF_TILE_M><<<1, 256, 0, compute_stream>>>(
+                        ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base,
+                        tp, E, mt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, mc);
+                }
+                HF_CUDA_CHECK(cudaPeekAtLastError());
 
-            nemochonk_exl3_moe_build_tile_groups_kernel<<<1, 32, 0, compute_stream>>>(
-                d_num_tiles, d_tile_cnt, d_tile_base, d_grp_cnt, d_grp_start, d_grp_local_base,
-                max_groups, static_cast<int>(gp),
-                split_bm ? d_tile_e : nullptr, split_bm ? d_tile_ord : nullptr,
-                split_bm ? d_bkt_cnt : nullptr, split_bm ? d_bkt_idx : nullptr, mt,
-                use_bm256, hot_min_pairs, combine_non_hot);
-            HF_CUDA_CHECK(cudaPeekAtLastError());
+                nemochonk_exl3_moe_build_tile_groups_kernel<<<1, 32, 0, compute_stream>>>(
+                    d_num_tiles, d_tile_cnt, d_tile_base, d_grp_cnt, d_grp_start, d_grp_local_base,
+                    max_groups, static_cast<int>(gp),
+                    split_bm ? d_tile_e : nullptr, split_bm ? d_tile_ord : nullptr,
+                    split_bm ? d_bkt_cnt : nullptr, split_bm ? d_bkt_idx : nullptr, mt,
+                    use_bm256, hot_min_pairs, combine_non_hot);
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+            });
+            if (subprof_on && split_bm) {
+                std::vector<int32_t> h_bkt(size_t(max_groups) * size_t(EXL3_PF_BUCKETS), 0);
+                if (cudaMemcpyAsync(h_bkt.data(), d_bkt_cnt, h_bkt.size() * sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost, compute_stream) == cudaSuccess &&
+                    cudaStreamSynchronize(compute_stream) == cudaSuccess) {
+                    for (int gg = 0; gg < max_groups; ++gg) {
+                        const int b0 = h_bkt[size_t(gg) * EXL3_PF_BUCKETS + 0];
+                        const int b1 = h_bkt[size_t(gg) * EXL3_PF_BUCKETS + 1];
+                        const int b2 = h_bkt[size_t(gg) * EXL3_PF_BUCKETS + 2];
+                        sp_hot_tiles += b2;
+                        if (combine_non_hot) sp_non_hot_tiles += b0;
+                        else { sp_non_hot_tiles += b0; sp_med_tiles += b1; }
+                    }
+                }
+            }
 
             if (use_pf_atomic_y && !add_to_y) {
                 HF_CUDA_CHECK(cudaMemsetAsync(
@@ -17037,9 +17163,11 @@ static inline void nc_exl3_wmma_prefill_body(
 
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
                 if (use_tm128) {
-                    nemochonk_exl3_moe_prefill_prerot_x_kernel<EXL3_PF_TILE_M_128, false><<<dim3(grp_tiles_grid, L >> 7), 256, 0, compute_stream>>>(
-                        x_slice, pv_g, d_experts, d_x_rot_grp, L, K, E);
-                    HF_CUDA_CHECK(cudaPeekAtLastError());
+                    sp_sort += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
+                        nemochonk_exl3_moe_prefill_prerot_x_kernel<EXL3_PF_TILE_M_128, false><<<dim3(grp_tiles_grid, L >> 7), 256, 0, compute_stream>>>(
+                            x_slice, pv_g, d_experts, d_x_rot_grp, L, K, E);
+                        HF_CUDA_CHECK(cudaPeekAtLastError());
+                    });
 
                     // BM=256 has no combined-bits (mode 0) or non-bias-free kernels; use_bm256 excludes both.
                     auto with_bits = [&](int mode, auto bm_tag, auto&& launch) {
@@ -17118,8 +17246,12 @@ static inline void nc_exl3_wmma_prefill_body(
                         stage(bucket(1), bkt_tiles_grid, std::integral_constant<int, 128>{});
                         stage(bucket(0), bkt_tiles_grid, std::integral_constant<int, 64>{});
                     };
-                    run_stage(w1_db, (split_bm & 1) != 0, grp_tiles_grid);
-                    run_stage(w2_db, (split_bm & 2) != 0, w2_tiles_grid);
+                    sp_w1 += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
+                        run_stage(w1_db, (split_bm & 1) != 0, grp_tiles_grid);
+                    });
+                    sp_w2 += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
+                        run_stage(w2_db, (split_bm & 2) != 0, w2_tiles_grid);
+                    });
                     return;
                 }
 #endif
@@ -17217,20 +17349,27 @@ static inline void nc_exl3_wmma_prefill_body(
             if (use_pf_atomic_y) {
                 // W2 already accumulated into y_slice.
             } else if (use_pf16) {
-                const half* d_partials_f16 = reinterpret_cast<const half*>(d_partials);
-                const int grid_red = (mc * (L >> 7) + 7) >> 3;
-                if (K == 10) {
-                    nemochonk_exl3_moe_w2_reduce_f16_kernel<10><<<grid_red, 256, 0, compute_stream>>>(
-                        d_partials_f16, ids_slice, w_slice, d_experts, y_slice, L, mc, K, E, k_grid2, add_to_y);
-                } else {
-                    nemochonk_exl3_moe_w2_reduce_f16_kernel<0><<<grid_red, 256, 0, compute_stream>>>(
-                        d_partials_f16, ids_slice, w_slice, d_experts, y_slice, L, mc, K, E, k_grid2, add_to_y);
-                }
-                HF_CUDA_CHECK(cudaPeekAtLastError());
+                sp_w2p += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
+                    const half* d_partials_f16 = reinterpret_cast<const half*>(d_partials);
+                    const int grid_red = (mc * (L >> 7) + 7) >> 3;
+                    if (K == 10) {
+                        nemochonk_exl3_moe_w2_reduce_f16_kernel<10><<<grid_red, 256, 0, compute_stream>>>(
+                            d_partials_f16, ids_slice, w_slice, d_experts, y_slice, L, mc, K, E, k_grid2, add_to_y);
+                    } else {
+                        nemochonk_exl3_moe_w2_reduce_f16_kernel<0><<<grid_red, 256, 0, compute_stream>>>(
+                            d_partials_f16, ids_slice, w_slice, d_experts, y_slice, L, mc, K, E, k_grid2, add_to_y);
+                    }
+                    HF_CUDA_CHECK(cudaPeekAtLastError());
+                });
             } else {
-                nc_launch_exl3_w2_reduce(
-                    d_partials, ids_slice, w_slice, d_experts, y_slice,
-                    L, mc, K, E, k_grid2, add_to_y, use_w2_red_10w, nullptr, compute_stream);
+                sp_w2p += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
+                    nc_launch_exl3_w2_reduce(
+                        d_partials, ids_slice, w_slice, d_experts, y_slice,
+                        L, mc, K, E, k_grid2, add_to_y, use_w2_red_10w, nullptr, compute_stream);
+                });
+            }
+            if (subprof_on) {
+                g_moe_pf_subprof.pairs += tp;
             }
             continue;
         }
@@ -17551,6 +17690,28 @@ static inline void nc_exl3_wmma_prefill_body(
         nc_launch_exl3_w2_reduce(
             d_partials, ids_slice, w_slice, d_experts, y_slice,
             L, mc, K, E, k_grid2, add_to_y, use_w2_red_10w, nullptr, compute_stream);
+    }
+
+    if (subprof_on) {
+        g_moe_pf_subprof.layers += 1;
+        g_moe_pf_subprof.groups += sp_groups;
+        g_moe_pf_subprof.last_gp_cap = sp_gp_cap;
+        g_moe_pf_subprof.last_n_groups = sp_groups;
+        g_moe_pf_subprof.last_hot_min = sp_hot_min;
+        g_moe_pf_subprof.last_bm256 = sp_bm256;
+        g_moe_pf_subprof.last_bm256_3bkt = sp_bm256_3bkt;
+        g_moe_pf_subprof.sort_pack_ms += sp_sort;
+        g_moe_pf_subprof.w1_gemm_ms += sp_w1;
+        g_moe_pf_subprof.w1_post_ms += sp_w1p;
+        g_moe_pf_subprof.w2_gemm_ms += sp_w2;
+        g_moe_pf_subprof.w2_post_ms += sp_w2p;
+        g_moe_pf_subprof.total_ms += (sp_sort + sp_w1 + sp_w1p + sp_w2 + sp_w2p);
+        g_moe_pf_subprof.hot_bm256_tiles += sp_hot_tiles;
+        g_moe_pf_subprof.med_bm128_tiles += sp_med_tiles;
+        g_moe_pf_subprof.non_hot_tiles += sp_non_hot_tiles;
+        if ((g_moe_pf_subprof.layers % 28) == 0) {
+            g_moe_pf_subprof.print_and_reset("28L");
+        }
     }
 }
 

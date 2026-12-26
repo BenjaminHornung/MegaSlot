@@ -198,12 +198,19 @@ __host__ __device__ __forceinline__ size_t dsa_kv_row_bytes(int D) {
     return static_cast<size_t>(2) * static_cast<size_t>(D) + static_cast<size_t>(2) * n_groups * sizeof(float);
 }
 
-__host__ __device__ __forceinline__ size_t dsa_kv_row_bytes_k4v2(int D) {
+__host__ __device__ __forceinline__ constexpr size_t dsa_kv_row_bytes_k4v2(int D) noexcept {
     const size_t n_groups = static_cast<size_t>((D + DSA_KV_K4V2_GROUP - 1) / DSA_KV_K4V2_GROUP);
     const size_t k_packed = static_cast<size_t>((D + 1) / 2);
     const size_t v_packed = static_cast<size_t>((D + 3) / 4);
     const size_t meta_bytes = static_cast<size_t>(3) * n_groups * sizeof(uint16_t); // Ks, Vs, Vzp (FP16)
     return (k_packed + v_packed + meta_bytes + static_cast<size_t>(15)) & ~static_cast<size_t>(15);
+}
+
+// W39-2 (Opus #4 1c-2): cache-line-aligned row stride for K4V2 buffers (payload stays 240 B for D=256).
+// Keeps K4 [0..128) on 2 aligned 64 B lines and Ks/Vs [+192..224) inside 1 aligned 64 B line.
+__host__ __device__ __forceinline__ constexpr size_t dsa_kv_row_stride_k4v2(int D) noexcept {
+    const size_t raw = dsa_kv_row_bytes_k4v2(D);
+    return (D == 256 && raw == 240) ? 256 : raw;
 }
 
 __host__ __device__ __forceinline__ size_t dsa_idx_k_row_bytes(int idx_d) {
@@ -1148,7 +1155,8 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
 // Strictly additive: 100% of existing signatures and ABIs are preserved.
 // ============================================================================
 
-inline constexpr int kDsaStrideK4V2RowBytes = 240;
+inline constexpr int kDsaStrideK4V2RowPayloadBytes = 240;
+inline constexpr int kDsaStrideK4V2RowBytes = 256; // W39-2: 256 B cache-line-aligned row stride (payload stays 240 B)
 inline constexpr int kDsaStrideDefaultAnchorCap = 2048;
 inline constexpr int kDsaStrideDefaultMaxRecent = 16;
 

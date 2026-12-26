@@ -10166,7 +10166,7 @@ void dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel(
 #if (defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800))
     constexpr int D = 256;
     constexpr int TK = 128;
-    constexpr size_t ROW_BYTES = 240;
+    constexpr size_t ROW_BYTES = 256;
 
     const int m = static_cast<int>(blockIdx.x);
     const int q_grp = static_cast<int>(blockIdx.y);
@@ -10626,7 +10626,7 @@ void dsa_sparse_mqa_k4v2_d256_kvreuse_kernel(
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
-    constexpr size_t ROW_BYTES = 240;
+    constexpr size_t ROW_BYTES = 256;
 
     const int m = blockIdx.x;
     const int q_grp = blockIdx.y;
@@ -11118,7 +11118,7 @@ void dsa_kv_quant_store_k4v2_d256_kernel(
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
-    constexpr size_t ROW_BYTES = 240;
+    constexpr size_t ROW_BYTES = 256;
 
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) {
@@ -11223,14 +11223,16 @@ void dsa_kv_quant_store_k4v2_d256_kernel(
     const uint32_t m3 = __shfl_sync(0xFFFFFFFFu, my_meta, 24 + m_off)
                       | (__shfl_sync(0xFFFFFFFFu, my_meta, 28 + m_off) << 16);
 
-    if (lane < 15) {
+    if (lane < 16) {
         uint4 out_u4;
         if (lane < 8) {
             out_u4 = make_uint4(k0, k1, k2, k3);
         } else if (lane < 12) {
             out_u4 = make_uint4(v0, v1, v2, v3);
-        } else {
+        } else if (lane < 15) {
             out_u4 = make_uint4(m0, m1, m2, m3);
+        } else {
+            out_u4 = make_uint4(0u, 0u, 0u, 0u);
         }
         reinterpret_cast<uint4*>(row_dst)[lane] = out_u4;
     }
@@ -11264,11 +11266,15 @@ void dsa_kv_quant_store_k4v2_general_kernel(
     const int n_groups = (D + DSA_KV_K4V2_GROUP - 1) / DSA_KV_K4V2_GROUP;
     const size_t k_packed_bytes = static_cast<size_t>((D + 1) / 2);
     const size_t v_packed_bytes = static_cast<size_t>((D + 3) / 4);
-    const size_t row_bytes = dsa_kv_row_bytes_k4v2(D);
+    const size_t payload_bytes = dsa_kv_row_bytes_k4v2(D);
+    const size_t row_bytes = dsa_kv_row_stride_k4v2(D);
 
     const float* k_src = k_in + static_cast<size_t>(m) * static_cast<size_t>(D);
     const float* v_src = v_in + static_cast<size_t>(m) * static_cast<size_t>(D);
     uint8_t* row_dst = kv_cache_bytes + static_cast<size_t>(pos) * row_bytes;
+    for (size_t b = payload_bytes + static_cast<size_t>(tid); b < row_bytes; b += 256ULL) {
+        row_dst[b] = 0u;
+    }
     uint8_t* k_dst = row_dst;
     uint8_t* v_dst = row_dst + k_packed_bytes;
     uint8_t* ks_dst = v_dst + v_packed_bytes;
@@ -11335,7 +11341,7 @@ void dsa_sparse_mqa_k4v2_d256_kernel(
     int past_len, int M, int n_heads, int topk_cap, float scale)
 {
     constexpr int D = 256;
-    constexpr size_t ROW_BYTES = 240;
+    constexpr size_t ROW_BYTES = 256;
 
     const int m = blockIdx.x;
     const int qh = blockIdx.y;
@@ -11484,7 +11490,7 @@ void dsa_sparse_mqa_k4v2_general_kernel(
     const int n_groups = (D + DSA_KV_K4V2_GROUP - 1) / DSA_KV_K4V2_GROUP;
     const size_t k_packed_bytes = static_cast<size_t>((D + 1) / 2);
     const size_t v_packed_bytes = static_cast<size_t>((D + 3) / 4);
-    const size_t row_bytes = dsa_kv_row_bytes_k4v2(D);
+    const size_t row_bytes = dsa_kv_row_stride_k4v2(D);
 
     const size_t q_base = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh)) * static_cast<size_t>(D);
     const float* q_ptr = q_in + q_base;
@@ -11897,7 +11903,7 @@ void dsa_kv_quant_store_k4v2_eden_d256_kernel(
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
-    constexpr size_t ROW_BYTES = 240;
+    constexpr size_t ROW_BYTES = 256;
 
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) {
@@ -11938,7 +11944,7 @@ void dsa_kv_quant_store_k4v2_eden_d256_kernel(
     const uint32_t v3 = __shfl_sync(0xFFFFFFFFu, v_packed, v_src_base + 6)
                       | (__shfl_sync(0xFFFFFFFFu, v_packed, v_src_base + 7) << 16);
 
-    if (lane < 15) {
+    if (lane < 16) {
         uint4 out_u4;
         if (lane < 8) {
             out_u4 = make_uint4(k0, k1, k2, k3);
@@ -11984,7 +11990,7 @@ void dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel(
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
-    constexpr size_t ROW_BYTES = 240;
+    constexpr size_t ROW_BYTES = 256;
 
     const int m = blockIdx.x;
     const int q_grp = blockIdx.y;
@@ -12266,7 +12272,7 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
     constexpr int TK = 128;
-    constexpr size_t ROW_BYTES = 240;
+    constexpr size_t ROW_BYTES = 256;
     constexpr float kLog2E = 1.44269504088896340736f;
 
     const int m = static_cast<int>(blockIdx.x);
@@ -12964,7 +12970,7 @@ void dsa_sparse_mqa_k4v2_eden_d256_qgroup_kernel(
 {
     constexpr int D = 256;
     constexpr int TK = 128;
-    constexpr size_t ROW_BYTES = 240;
+    constexpr size_t ROW_BYTES = 256;
     constexpr int CW = (G + 1) / 2;
 
     const int group = static_cast<int>(blockIdx.x);
@@ -13411,7 +13417,7 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_kernel(
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
     constexpr int TK = 128;
-    constexpr size_t ROW_BYTES = 240;
+    constexpr size_t ROW_BYTES = 256;
 
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -13834,7 +13840,7 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_splitk_kernel(
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
     constexpr int TK = 128;
-    constexpr size_t ROW_BYTES = 240;
+    constexpr size_t ROW_BYTES = 256;
 
     const int m = static_cast<int>(blockIdx.x);
     const int split_id = static_cast<int>(blockIdx.z);
@@ -14201,7 +14207,7 @@ void dsa_stride_gather_k4v2_u4_kernel(
         return;
     }
 
-    constexpr size_t kRowU4 = 15ULL; // 15 * 16 B = 240 B
+    constexpr size_t kRowU4 = 16ULL; // 16 * 16 B = 256 B (W39-2: 32/32 active lanes!)
     const int cur_past = (d_past_len != nullptr) ? *d_past_len : past_len;
     const int seq_len = (cur_past >= 0) ? (cur_past + 1) : 0;
 
@@ -14220,10 +14226,10 @@ void dsa_stride_gather_k4v2_u4_kernel(
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int sub  = lane >> 4; // 0 or 1 (2 rows per warp)
-    const int c    = lane & 15; // 0..14 active, 15 masked off
+    const int c    = lane & 15; // 0..15 all active (2 rows x 16 uint4 = 32/32 lanes!)
     const int slot = static_cast<int>(blockIdx.x) * 16 + warp * 2 + sub;
 
-    if (slot >= n_sel || c >= 15) {
+    if (slot >= n_sel) {
         return;
     }
 
@@ -14267,7 +14273,7 @@ void dsa_stride_gather_k4v2_scalar_kernel(
         return;
     }
 
-    constexpr size_t kRowBytes = 240ULL;
+    constexpr size_t kRowBytes = 256ULL;
     const int cur_past = (d_past_len != nullptr) ? *d_past_len : past_len;
     const int seq_len = (cur_past >= 0) ? (cur_past + 1) : 0;
 
@@ -14557,7 +14563,7 @@ void dsa_sparse_mqa_k4v2_d256_stride_reuse_kernel(
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
-    constexpr size_t ROW_BYTES = 240ULL;
+    constexpr size_t ROW_BYTES = 256ULL;
 
     const int m = static_cast<int>(blockIdx.x);
     const int q_grp = static_cast<int>(blockIdx.y);
@@ -14766,7 +14772,7 @@ void dsa_sparse_mqa_k4v2_eden_d256_stride_reuse_kernel(
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
-    constexpr size_t ROW_BYTES = 240ULL;
+    constexpr size_t ROW_BYTES = 256ULL;
 
     const int m = static_cast<int>(blockIdx.x);
     const int q_grp = static_cast<int>(blockIdx.y);
@@ -15000,7 +15006,7 @@ void dsa_sparse_mqa_k4v2_stride_reuse_general_kernel(
     const size_t k_packed_bytes = static_cast<size_t>((D + 1) / 2);
     const size_t v_packed_bytes = static_cast<size_t>((D + 3) / 4);
     const size_t n_groups = static_cast<size_t>((D + DSA_KV_K4V2_GROUP - 1) / DSA_KV_K4V2_GROUP);
-    const size_t row_bytes = dsa_kv_row_bytes_k4v2(D);
+    const size_t row_bytes = dsa_kv_row_stride_k4v2(D);
 
     const size_t q_base = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh)) * static_cast<size_t>(D);
     const float* q_ptr = q_in + q_base;
@@ -22028,7 +22034,7 @@ void launch_dsa_sparse_mqa_k4v2_stride_reuse(
     }
     const int safe_anchor_cap = (anchor_cap > 0) ? anchor_cap : 0;
     const int safe_max_recent = (max_recent > 0) ? max_recent : 0;
-    const size_t row_bytes = (D == 256) ? static_cast<size_t>(kDsaStrideK4V2RowBytes) : dsa_kv_row_bytes_k4v2(D);
+    const size_t row_bytes = (D == 256) ? static_cast<size_t>(kDsaStrideK4V2RowBytes) : dsa_kv_row_stride_k4v2(D);
     const uint8_t* eff_recent = (d_recent_kv != nullptr)
         ? d_recent_kv
         : ((safe_max_recent > 0)
@@ -25406,7 +25412,7 @@ void dsa_kv_quant_store_k4v2_cpu(
     const int n_groups = (D + DSA_KV_K4V2_GROUP - 1) / DSA_KV_K4V2_GROUP;
     const size_t k_packed_bytes = static_cast<size_t>((D + 1) / 2);
     const size_t v_packed_bytes = static_cast<size_t>((D + 3) / 4);
-    const size_t row_bytes = dsa_kv_row_bytes_k4v2(D);
+    const size_t row_bytes = dsa_kv_row_stride_k4v2(D);
 
     for (int m = 0; m < M; ++m) {
         const int pos = past_len + m;
@@ -25424,6 +25430,10 @@ void dsa_kv_quant_store_k4v2_cpu(
 
         std::memset(k_dst, 0, k_packed_bytes);
         std::memset(v_dst, 0, v_packed_bytes);
+        const size_t payload_bytes = dsa_kv_row_bytes_k4v2(D);
+        if (row_bytes > payload_bytes) {
+            std::memset(row_dst + payload_bytes, 0, row_bytes - payload_bytes);
+        }
 
         for (int g = 0; g < n_groups; ++g) {
             const int g_start = g * DSA_KV_K4V2_GROUP;
@@ -25494,7 +25504,7 @@ void dsa_sparse_mqa_k4v2_cpu(
     const int n_groups = (D + DSA_KV_K4V2_GROUP - 1) / DSA_KV_K4V2_GROUP;
     const size_t k_packed_bytes = static_cast<size_t>((D + 1) / 2);
     const size_t v_packed_bytes = static_cast<size_t>((D + 3) / 4);
-    const size_t row_bytes = dsa_kv_row_bytes_k4v2(D);
+    const size_t row_bytes = dsa_kv_row_stride_k4v2(D);
 
     std::vector<float> logits;
     std::vector<int> pos_list;

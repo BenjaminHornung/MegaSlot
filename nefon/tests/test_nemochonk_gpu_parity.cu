@@ -1639,7 +1639,7 @@ void test_pure_lru_smoke() {
 void run_dsa_k4v2_case(int past_len, int M, int n_heads, int D, int idx_h, int idx_d, int topk, const char* label) {
     using namespace hf::nemochonk;
     const int max_seq = past_len + M;
-    const size_t kv_bytes = static_cast<size_t>(max_seq) * dsa_kv_row_bytes_k4v2(D);
+    const size_t kv_bytes = static_cast<size_t>(max_seq) * dsa_kv_row_stride_k4v2(D);
     const size_t idx_bytes = static_cast<size_t>(max_seq) * dsa_idx_k_row_bytes(idx_d);
 
     std::vector<float> h_k(max_seq * D), h_v(max_seq * D), h_ik(max_seq * idx_d);
@@ -1738,8 +1738,8 @@ void run_dsa_k4v2_case(int past_len, int M, int n_heads, int D, int idx_h, int i
 
 void test_dsa_k4v2_gpu_parity() {
     using namespace hf::nemochonk;
-    check(dsa_kv_row_bytes_k4v2(256) == 240 && dsa_kv_row_bytes(256) == 528,
-          "DSA K4V2 row stride: dsa_kv_row_bytes_k4v2(256)==240 vs 528");
+    check(dsa_kv_row_bytes_k4v2(256) == 240 && dsa_kv_row_stride_k4v2(256) == 256 && dsa_kv_row_bytes(256) == 528,
+          "DSA K4V2 row layout: payload==240, stride==256 vs FP8==528");
     run_dsa_k4v2_case(2,  2, 4, 256, 4, 128, 16, "GPU DSA K4V2 dense D=256 (fast path) matches cpu_ref");
     run_dsa_k4v2_case(10, 2, 4, 256, 4, 128, 4,  "GPU DSA K4V2 sparse topk=4 D=256 (fast path) matches cpu_ref");
     run_dsa_k4v2_case(2,  2, 4, 64,  2, 32,  16, "GPU DSA K4V2 dense D=64 (general path) matches cpu_ref");
@@ -3601,7 +3601,7 @@ void test_dsa_4k_fast_kernels_parity() {
     std::vector<float> h_kw(idx_d, 1.0f), h_kb(idx_d, 0.0f);
 
     const size_t fp8_bytes  = size_t(max_seq) * dsa_kv_row_bytes(D);
-    const size_t k4v2_bytes = size_t(max_seq) * dsa_kv_row_bytes_k4v2(D);
+    const size_t k4v2_bytes = size_t(max_seq) * dsa_kv_row_stride_k4v2(D);
     const size_t idx_bytes  = size_t(max_seq) * dsa_idx_k_row_bytes(idx_d);
 
     std::vector<uint8_t> h_kv_fp8(fp8_bytes), h_kv_k4v2(k4v2_bytes), h_idx_cache(idx_bytes);
@@ -4208,7 +4208,7 @@ void test_mtp_graph_capture_parity() {
         chk(cudaMalloc(&d_out_eager, h_q.size() * 4), "m");
         chk(cudaMalloc(&d_out_graph, h_q.size() * 4), "m");
         chk(cudaMalloc(&d_kv_fp8, size_t(max_seq) * dsa_kv_row_bytes(D)), "m");
-        chk(cudaMalloc(&d_kv_k4v2, size_t(max_seq) * dsa_kv_row_bytes_k4v2(D)), "m");
+        chk(cudaMalloc(&d_kv_k4v2, size_t(max_seq) * dsa_kv_row_stride_k4v2(D)), "m");
         chk(cudaMalloc(&d_idx_cache, size_t(max_seq) * dsa_idx_k_row_bytes(idx_d)), "m");
         chk(cudaMalloc(&d_idx, size_t(topk) * 4), "m");
         chk(cudaMalloc(&d_cnt, 4), "m");
@@ -6159,7 +6159,7 @@ void test_phase4a_long_context_host_kv_and_idx_int4() {
         const int n_heads = 16;
         const int topk = 2048;
         const float scale = 1.0f / std::sqrt(float(D));
-        const size_t row_bytes = dsa_kv_row_bytes_k4v2(D);
+        const size_t row_bytes = dsa_kv_row_stride_k4v2(D);
         const size_t kv_bytes = size_t(max_seq) * row_bytes;
 
         std::mt19937 rng(4041);
@@ -6821,7 +6821,7 @@ void test_phase4b_prefill_mtp_moe_parity() {
         constexpr int PAST = 512;
         constexpr int M = 32;
         constexpr int TOTAL = PAST + M;
-        const size_t row_bytes = dsa_kv_row_bytes_k4v2(D);
+        const size_t row_bytes = dsa_kv_row_stride_k4v2(D);
         const size_t kv_bytes = size_t(TOTAL) * row_bytes;
 
         uint8_t* h_kv = nullptr;
@@ -8667,7 +8667,7 @@ static void test_speed8_wave1_and_wave2_parity() {
         const int M = 32, past_len = 2048, max_seq = past_len + M;
         const int n_heads = 16, D = 256, topk = 256;
         const float scale = 1.0f / std::sqrt(float(D));
-        const size_t row_b = dsa_kv_row_bytes_k4v2(D);
+        const size_t row_b = dsa_kv_row_stride_k4v2(D);
 
         std::vector<float> h_k(size_t(max_seq) * D), h_v(size_t(max_seq) * D);
         std::vector<float> h_q(size_t(M) * n_heads * D);
@@ -11515,7 +11515,7 @@ static void test_block3_exact_union_gpu_parity() {
     const float scale = 1.0f / std::sqrt(static_cast<float>(D));
     for (int fmt = 0; fmt < 2; ++fmt) {
         const bool is_k4v2 = (fmt == 0);
-        const size_t rb = is_k4v2 ? dsa_kv_row_bytes_k4v2(D) : dsa_kv_row_bytes(D);
+        const size_t rb = is_k4v2 ? dsa_kv_row_stride_k4v2(D) : dsa_kv_row_bytes(D);
         const size_t kv_bytes = static_cast<size_t>(MAX_TOTAL) * rb;
         uint8_t* h_kv = nullptr;
         chk(cudaHostAlloc(&h_kv, kv_bytes, cudaHostAllocMapped), "b3 h_kv");
@@ -15473,7 +15473,7 @@ void test_wave7_eden_kv_gpu_parity() {
     namespace eden = hf::nemochonk::eden_kv;
 
     constexpr int D = 256;
-    constexpr size_t ROW_BYTES = 240;
+    constexpr size_t ROW_BYTES = 256;
     constexpr int max_seq = 640;
     constexpr int n_heads = 16;
     const float scale = 1.0f / std::sqrt(static_cast<float>(D));
