@@ -1957,8 +1957,22 @@ static inline bool exl3_m4_nw4_enabled() {
 #endif
 }
 
+static inline bool exl3_m1_small_nw4_enabled() {
+#if defined(__HIP_PLATFORM_AMD__)
+    static const bool en = []() {
+        const char* s = hf::env::get("NEFON_EXL3_M1_SMALL_NW4");
+        if (s && s[0] != '\0') return std::atoi(s) != 0;
+        return true;
+    }();
+    return en;
+#else
+    return false;
+#endif
+}
+
 static inline int exl3_pick_m4_nw_cta(int base_n_ctas, int M, bool fused_reduce) {
     if (!fused_reduce) return 4;
+    if (M == 1 && base_n_ctas <= 12 && exl3_m1_small_nw4_enabled()) return 4;
     if (M >= 2 && M <= 8 && exl3_m4_nw4_enabled()) {
         if (base_n_ctas <= 12) return 2;
         if (base_n_ctas <= 36) return 4;
@@ -1996,7 +2010,9 @@ static inline int exl3_pick_fused_sk_kgrid(
     const int wave_kg_cap = (fused_reduce && k_blocks >= 12)
         ? ((k_blocks >= 16 && base_ctas >= 24 && base_ctas <= 36 && M == 1)
                ? (k_blocks / 4)
-               : (k_blocks / 2))
+               : ((k_blocks == 12 && base_ctas <= 24 && M == 1 && exl3_m1_small_nw4_enabled())
+                      ? k_blocks
+                      : (k_blocks / 2)))
         : 32;
     return pick_exl3_kblk_divisor(
         base_ctas, k_blocks, target_ctas, std::min({32, max_kg_mem, wave_kg_cap}));
@@ -2117,10 +2133,20 @@ void launch_exl3_linear_f32(
         exl3_dispatch_bits_verify(w.bits, [&]<int B>() {
             if (fused_reduce) {
                 if (M == 1) {
-                    if (out_fp32) exl3_splitk_f32_lds_kernel<B, 8, true,  true,  NT, true,  false, false><<<grid, 256, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
-                    else          exl3_splitk_f32_lds_kernel<B, 8, false, true,  NT, true,  false, false><<<grid, 256, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
+#if defined(__HIP_PLATFORM_AMD__)
+                    if (nw_cta == 4) {
+                        if (out_fp32) exl3_splitk_f32_lds_kernel<B, 4, true,  true,  NT, true,  false, false><<<grid, 128, smem_x, stream>>>(
+                            x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
+                        else          exl3_splitk_f32_lds_kernel<B, 4, false, true,  NT, true,  false, false><<<grid, 128, smem_x, stream>>>(
+                            x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
+                    } else
+#endif
+                    {
+                        if (out_fp32) exl3_splitk_f32_lds_kernel<B, 8, true,  true,  NT, true,  false, false><<<grid, 256, smem_x, stream>>>(
+                            x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
+                        else          exl3_splitk_f32_lds_kernel<B, 8, false, true,  NT, true,  false, false><<<grid, 256, smem_x, stream>>>(
+                            x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
+                    }
                 } else {
                     exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
 #if defined(__HIP_PLATFORM_AMD__)
@@ -2524,8 +2550,16 @@ bool launch_exl3_rmsnorm_linear_f32_ex(
         }();
         const int max_kg_mem = std::max(1, static_cast<int>(
             (16ULL << 20) / (static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float))));
-        const int k_grid = exl3_pick_fused_sk_kgrid(
+        static const int env_routed_up_kg = []() {
+            if (const char* s = hf::env::get("NEFON_ROUTED_UP_KG"); s && s[0] != '\0') return std::atoi(s);
+            return 0;
+        }();
+        int k_grid = exl3_pick_fused_sk_kgrid(
             n_blocks128, k_blocks, M, /*fused_reduce=*/true, max_kg_mem, env_target_ctas, 8);
+        if (env_routed_up_kg > 0 && env_routed_up_kg <= k_blocks &&
+            env_routed_up_kg <= max_kg_mem && (k_blocks % env_routed_up_kg) == 0) {
+            k_grid = env_routed_up_kg;
+        }
         const int slice_K = (k_blocks / k_grid) << 7;
         const size_t smem_x = static_cast<size_t>(M) * static_cast<size_t>(slice_K) * sizeof(half);
         if (k_grid > 1 && smem_x <= smem_cap) {

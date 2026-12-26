@@ -1988,10 +1988,13 @@ void opus_k2_qfold_linear_sample_wmma_kernel(
     const uint32_t slot  = wg_sl * static_cast<uint32_t>(kWavesPerWg) + static_cast<uint32_t>(wave);
     const uint32_t n_sl  = wgs_per_qb * static_cast<uint32_t>(kWavesPerWg);
 
-    for (int b = tid * 4; b < kNib; b += kBlockThreads * 4) {
-        *reinterpret_cast<uint32_t*>(s_qf + b) =
-            *reinterpret_cast<const uint32_t*>(
-                qf_qn + static_cast<size_t>(qb) * static_cast<size_t>(kNib) + static_cast<size_t>(b));
+    {
+        const K2BufRsrc qf_rsrc = k2_make_buf_rsrc(qf_qn);
+        const uint32_t qf_base = qb * static_cast<uint32_t>(kNib);
+        #pragma unroll
+        for (int b = tid * 16; b < kNib; b += kBlockThreads * 16) {
+            *reinterpret_cast<uint4*>(s_qf + b) = k2_buf_ld_b128(qf_rsrc, qf_base + static_cast<uint32_t>(b));
+        }
     }
     if (tid < kIdxNumGroups * kQBlockRows) {
         const int g  = tid / kQBlockRows;
@@ -2020,20 +2023,33 @@ void opus_k2_qfold_linear_sample_wmma_kernel(
         : nullptr;
     const qfk::QFBufRsrc k_rsrc = qfk::qf_make_buf_rsrc(idx_k_i4);
 
-    for (uint32_t tg = slot; tg < n_tiles; tg += n_sl) {
-        const uint32_t idx     = (tg << 4) + static_cast<uint32_t>(row);
-        const bool     k_valid = (idx < s_cnt);
-        const uint32_t k_abs   = key_base + (k_valid ? opus_k2_sample_offset(idx, span, s_cnt) : 0u);
-        qfk::QFKeyTile kt;
-        qfk::qf_load_key_tile(kt, k_rsrc, k_rsrc, k_abs, k_valid, false);
-        float lin[8];
-        qfk::qf_wmma_linear_tile<12>(s_qf, kt, row, hi16, lin);
-        if (q_active) {
-            #pragma unroll
-            for (int v = 0; v < 8; ++v) {
-                const uint32_t oidx = (tg << 4) + static_cast<uint32_t>((v << 1) | hi16);
-                if (oidx < s_cnt) dst_row[oidx] = lin[v];
+    if (slot < n_tiles) {
+        uint32_t tg = slot;
+        uint32_t idx = (tg << 4) + static_cast<uint32_t>(row);
+        bool k_valid = (idx < s_cnt);
+        uint32_t k_abs = key_base + (k_valid ? opus_k2_sample_offset(idx, span, s_cnt) : 0u);
+        qfk::QFKeyTile kt_cur;
+        qfk::qf_load_key_tile(kt_cur, k_rsrc, k_rsrc, k_abs, k_valid, false);
+
+        for (; tg < n_tiles; tg += n_sl) {
+            const uint32_t next_tg = tg + n_sl;
+            qfk::QFKeyTile kt_next;
+            if (next_tg < n_tiles) {
+                const uint32_t nidx = (next_tg << 4) + static_cast<uint32_t>(row);
+                const bool nk_valid = (nidx < s_cnt);
+                const uint32_t nk_abs = key_base + (nk_valid ? opus_k2_sample_offset(nidx, span, s_cnt) : 0u);
+                qfk::qf_load_key_tile(kt_next, k_rsrc, k_rsrc, nk_abs, nk_valid, false);
             }
+            float lin[8];
+            qfk::qf_wmma_linear_tile<12>(s_qf, kt_cur, row, hi16, lin);
+            if (q_active) {
+                #pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const uint32_t oidx = (tg << 4) + static_cast<uint32_t>((v << 1) | hi16);
+                    if (oidx < s_cnt) dst_row[oidx] = lin[v];
+                }
+            }
+            kt_cur = kt_next;
         }
     }
 }
@@ -2150,9 +2166,11 @@ void opus_k2_qfold_stage2_gather_rescore_kernel(
     uint32_t        cand_stride,
     uint32_t        cand_budget,
     uint32_t        tiles_per_q,
+    uint32_t        wgs_per_qb,
     OpusK2Cand*     __restrict__ cands)
 {
-    __shared__ __align__(16) uint8_t s_q4[qfk::kExactBlockLds<Q_BITS>];
+    static_assert(qfk::kExactBlockLds<Q_BITS> == kQBlockLds<Q_BITS>, "Q4 LDS layout mismatch");
+    __shared__ __align__(16) uint8_t s_q4[kQBlockLds<Q_BITS>];
 
     const uint32_t gid   = static_cast<uint32_t>(blockIdx.x);
     const int      tid   = static_cast<int>(threadIdx.x);
@@ -2160,57 +2178,28 @@ void opus_k2_qfold_stage2_gather_rescore_kernel(
     const int      wave  = tid >> 5;
     const int      row   = lane & 15;
     const int      hi16  = lane >> 4;
-    const uint32_t qb    = gid / tiles_per_q;
-    const uint32_t tile0 = gid % tiles_per_q;
+    const uint32_t qb    = gid / wgs_per_qb;
+    const uint32_t tile0 = gid % wgs_per_qb;
 
-    // Block-uniform early exit before touching LDS: skip tiles whose 64-slot
-    // window [tile0*64, tile0*64+64) is beyond every row's candidate count.
+    // Block-uniform scan: find max valid candidate count across the 16 queries of qb.
+    uint32_t max_cnt = 0u;
     {
-        const uint32_t tile_slot0 = tile0 * (16u * static_cast<uint32_t>(kWavesPerWg));
-        bool any_work = false;
         const int base_q = static_cast<int>(qb) * kQBlockRows;
+        #pragma unroll
         for (int r = 0; r < kQBlockRows; ++r) {
             const int qi = base_q + r;
             if (qi >= M) break;
             const uint32_t c = cand_cnt[qi];
-            if (c <= cand_budget && c <= cand_stride && c > tile_slot0) {
-                any_work = true;
-                break;
+            if (c <= cand_budget && c <= cand_stride && c > max_cnt) {
+                max_cnt = c;
             }
         }
-        if (!any_work) return;
     }
+    const uint32_t block_tile_end = min(tiles_per_q, (max_cnt + 63u) >> 6);
+    if (tile0 >= block_tile_end) return;
 
-    constexpr int kNib4 = qfk::kExactNibbleLds<Q_BITS>;
-    for (int b = tid * 4; b < kNib4; b += kBlockThreads * 4) {
-        *reinterpret_cast<uint32_t*>(s_q4 + b) =
-            *reinterpret_cast<const uint32_t*>(
-                qn4 + static_cast<size_t>(qb) * static_cast<size_t>(kNib4) + static_cast<size_t>(b));
-    }
-    if (tid < kIdxHeads * kIdxNumGroups * kQBlockRows / 4) {
-        for (int s = 0; s < 4; ++s) {
-            const int idx = tid * 4 + s;
-            const int hg  = idx / kQBlockRows;
-            const int rr  = idx % kQBlockRows;
-            const int qi  = static_cast<int>(qb) * kQBlockRows + rr;
-            qfk::QFMeta mt{0.0f, 0};
-            if (qi < M) {
-                const size_t mi = (static_cast<size_t>(qi) * kIdxHeads +
-                                   static_cast<size_t>(hg / kIdxNumGroups)) * kIdxNumGroups +
-                                  static_cast<size_t>(hg % kIdxNumGroups);
-                mt.half_sc = q_half_sc4[mi];
-                mt.bias    = q_bias4[mi];
-            }
-            reinterpret_cast<qfk::QFMeta*>(s_q4 + kNib4)[idx] = mt;
-        }
-    }
-    if (tid < kIdxHeads * kQBlockRows) {
-        const int h  = tid / kQBlockRows;
-        const int rr = tid % kQBlockRows;
-        const int qi = static_cast<int>(qb) * kQBlockRows + rr;
-        reinterpret_cast<float*>(s_q4 + kNib4 + qfk::kExactMetaBytes)[h * kQBlockRows + rr] =
-            (qi < M) ? w_scaled[static_cast<size_t>(qi) * kIdxHeads + static_cast<size_t>(h)] : 0.0f;
-    }
+    // Coalesced raw_buffer_load_b128 load of the 14.25 KiB exact 4-head query block (ONCE per CTA!).
+    k2_load_qb_to_lds_128<Q_BITS>(qn4, q_half_sc4, q_bias4, w_scaled, M, qb, tid, s_q4);
     __syncthreads();
 
     const int q_i = static_cast<int>(qb) * kQBlockRows + row;
@@ -2218,27 +2207,51 @@ void opus_k2_qfold_stage2_gather_rescore_kernel(
     const uint32_t q_u = q_valid ? static_cast<uint32_t>(q_i) : 0u;
     const uint32_t cnt = q_valid ? cand_cnt[q_u] : 0u;
     const bool row_ok = q_valid && (cnt <= cand_budget) && (cnt <= cand_stride);
-    const uint32_t slot_base =
-        (tile0 * static_cast<uint32_t>(kWavesPerWg) + static_cast<uint32_t>(wave)) * 16u;
-    const bool row_active = row_ok && (slot_base < cnt);
-    // Wave-uniform early exit (never diverge the WMMA across lanes).
-    if (__builtin_amdgcn_ballot_w32(row_active ? 1u : 0u) == 0u) return;
+    const uint32_t wave_max_cnt = k2_wave_max_u32(row_ok ? cnt : 0u);
+    const uint32_t wave_off = static_cast<uint32_t>(wave) * 16u;
+    const uint32_t wave_tile_end = (wave_max_cnt > wave_off)
+        ? min(block_tile_end, (wave_max_cnt - wave_off + 63u) >> 6)
+        : 0u;
+    if (tile0 >= wave_tile_end) return;
 
-    const uint32_t ci    = slot_base + static_cast<uint32_t>(row);
-    const bool     ci_ok = row_active && (ci < cnt);
-    const uint32_t k_abs = ci_ok ? cands[static_cast<size_t>(q_u) * cand_stride + ci].key : 0u;
-
+    OpusK2Cand* const cand_row = cands + static_cast<size_t>(q_u) * cand_stride;
     const qfk::QFBufRsrc k_rsrc = qfk::qf_make_buf_rsrc(idx_k_i4);
-    qfk::QFKeyTile kt;
-    qfk::qf_load_key_tile(kt, k_rsrc, k_rsrc, k_abs, ci_ok, false);
 
-    float ex[8];
-    qfk::qf_wmma_exact_tile<Q_BITS>(s_q4, kt, row, hi16, ex);
+    // 1-tile double-buffered prefetch overlaps 72 B random gather loads with 24 iu4 WMMAs.
+    uint32_t tile = tile0;
+    uint32_t slot_base = (tile * static_cast<uint32_t>(kWavesPerWg) + static_cast<uint32_t>(wave)) * 16u;
+    bool row_active = row_ok && (slot_base < cnt);
+    uint32_t ci = slot_base + static_cast<uint32_t>(row);
+    bool ci_ok = row_active && (ci < cnt);
+    uint32_t k_abs = ci_ok ? cand_row[ci].key : 0u;
+    qfk::QFKeyTile kt_cur;
+    qfk::qf_load_key_tile(kt_cur, k_rsrc, k_rsrc, k_abs, ci_ok, false);
 
-    #pragma unroll
-    for (int v = 0; v < 8; ++v) {
-        const uint32_t cj = slot_base + static_cast<uint32_t>((v << 1) | hi16);
-        if (row_active && cj < cnt) cands[static_cast<size_t>(q_u) * cand_stride + cj].score = ex[v];
+    for (; tile < wave_tile_end; tile += wgs_per_qb) {
+        const uint32_t next_tile = tile + wgs_per_qb;
+        qfk::QFKeyTile kt_next;
+        if (next_tile < wave_tile_end) {
+            const uint32_t n_slot_base =
+                (next_tile * static_cast<uint32_t>(kWavesPerWg) + static_cast<uint32_t>(wave)) * 16u;
+            const bool n_row_active = row_ok && (n_slot_base < cnt);
+            const uint32_t n_ci = n_slot_base + static_cast<uint32_t>(row);
+            const bool n_ci_ok = n_row_active && (n_ci < cnt);
+            const uint32_t n_k_abs = n_ci_ok ? cand_row[n_ci].key : 0u;
+            qfk::qf_load_key_tile(kt_next, k_rsrc, k_rsrc, n_k_abs, n_ci_ok, false);
+        }
+
+        float ex[8];
+        qfk::qf_wmma_exact_tile<Q_BITS>(s_q4, kt_cur, row, hi16, ex);
+
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const uint32_t cj = slot_base + static_cast<uint32_t>((v << 1) | hi16);
+            if (row_active && cj < cnt) cand_row[cj].score = ex[v];
+        }
+
+        kt_cur = kt_next;
+        slot_base = (next_tile * static_cast<uint32_t>(kWavesPerWg) + static_cast<uint32_t>(wave)) * 16u;
+        row_active = row_ok && (slot_base < cnt);
     }
 }
 
@@ -4318,10 +4331,14 @@ int launch_qfold_candidate_path(
         const uint32_t tiles_per_q =
             (budget + 16u * static_cast<uint32_t>(kWavesPerWg) - 1u) /
             (16u * static_cast<uint32_t>(kWavesPerWg));
+        constexpr uint32_t kTargetStage2Wgs = 384u; // 8 CTAs/WGP * 48 WGPs -> amortizes 14.25 KiB s_q4 load
+        uint32_t wgs_per_qb = (kTargetStage2Wgs + n_qblocks - 1u) / n_qblocks;
+        if (wgs_per_qb > tiles_per_q) wgs_per_qb = tiles_per_q;
+        if (wgs_per_qb == 0u) wgs_per_qb = 1u;
         opus_k2_qfold_stage2_gather_rescore_kernel<12>
-            <<<dim3(n_qblocks * tiles_per_q), dim3(128u), 0, stream>>>(
+            <<<dim3(n_qblocks * wgs_per_qb), dim3(128u), 0, stream>>>(
                 d_qn, d_q_half_sc, d_q_bias, d_w_copy, params.d_idx_k_i4,
-                d_cand_cnt, M, params.cand_cap, budget, tiles_per_q, d_cands);
+                d_cand_cnt, M, params.cand_cap, budget, tiles_per_q, wgs_per_qb, d_cands);
         e = hipGetLastError();
         if (e != hipSuccess) return static_cast<int>(e);
     }

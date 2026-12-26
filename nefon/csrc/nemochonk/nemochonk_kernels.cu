@@ -2491,19 +2491,39 @@ void wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel(
 }
 
 // ============================================================================
-// W40-B1: Deterministic Split-H Wide-Res FP24 (opt-in NEFON_WIDE_RES_SPLIT_H=1)
-// Fixes 1-4 CTAs on 48 WGPs for M=1..4 decode (H=3072, num_res=3, M<=8):
-//   grid = (12, M), block = 64 -> 256 elems/CTA = 1 coalesced float4/ushort4/uchar4 per thread,
-//   12x shorter RMW chain, 12/24/48 CTAs at M=1/2/4, ZERO atomics, ZERO arena impact.
+// W42-2: Zero-Barrier Wave32 24x32 Split-H Wide-Res FP24 (NEFON_WIDE_RES_SPLIT_H=1)
+// Upgraded from 12x64 -> 24x32 for H=3072, num_res=3, 1<=M<=8:
+//   - grid = (24, M), block = 32 (1 Wave32/CTA) -> 128 elems/CTA = 1 float4/ushort4/uchar4 per lane
+//   - 24 WGPs @ M=1, 48/48 WGPs @ M=2..4 (2x WGP fill vs 12x64)
+//   - ZERO __syncthreads(), ZERO LDS (0 B) in both K1 and K2 (pure 5-step warp __shfl_xor)
+//   - Deterministic [8][24] static .bss partials (1,536 B, 0 atomics, 100% HIP-graph-capturable)
+//   - Overflow-free fast sigmoid (1 exp2f + 1 rcpf, no IEEE div) & multiply by 1/3072 in K2
 // ============================================================================
-static constexpr int kWrSplitHMaxM   = 8;
-static constexpr int kWrSplitHSlices = 12; // 12 * 256 = 3072
-static constexpr int kWrSplitHH      = 3072;
-static constexpr int kWrSplitHR      = 3;
+static constexpr int   kWrSplitHMaxM   = 8;
+static constexpr int   kWrSplitHSlices = 24; // 24 * 128 = 3072
+static constexpr int   kWrSplitHH      = 3072;
+static constexpr int   kWrSplitHR      = 3;
+static constexpr float kInvWrSplitHH   = 1.0f / static_cast<float>(kWrSplitHH);
 __device__ float g_wr_split_sq1[kWrSplitHMaxM][kWrSplitHSlices];
 __device__ float g_wr_split_sq2[kWrSplitHMaxM][kWrSplitHSlices];
 
-__global__ __launch_bounds__(64)
+__device__ __forceinline__ float wr_sigmoid_uniform_f32(float x) noexcept {
+    x = wr_uniform_f32(x);
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr float kLog2E = 1.44269504088896340736f;
+    const float e   = __builtin_amdgcn_exp2f(-fabsf(x) * kLog2E);
+    const float inv = __builtin_amdgcn_rcpf(1.0f + e);
+    return wr_uniform_f32((x >= 0.0f) ? inv : (e * inv));
+#else
+    return sigmoid_safe(x);
+#endif
+}
+
+__device__ __forceinline__ float wr_sigmoid_neg_uniform_f32(float x) noexcept {
+    return wr_sigmoid_uniform_f32(-x);
+}
+
+__global__ __launch_bounds__(32)
 void wide_res_read_split_h_k1_fp24_kernel(
     const uint16_t* __restrict__ streams_hi,
     const uint8_t* __restrict__ streams_lo,
@@ -2511,17 +2531,15 @@ void wide_res_read_split_h_k1_fp24_kernel(
     float* __restrict__ out,
     int M)
 {
-    const int s    = static_cast<int>(blockIdx.x);
-    const int m    = static_cast<int>(blockIdx.y);
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
+    const int s   = static_cast<int>(blockIdx.x);
+    const int m   = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
     if (m >= M) return;
 
-    const int d4 = (s << 8) + (tid << 2);
-    const float r0 = wr_uniform_f32(sigmoid_safe(read_logit[0]));
-    const float r1 = wr_uniform_f32(sigmoid_safe(read_logit[1]));
-    const float r2 = wr_uniform_f32(sigmoid_safe(read_logit[2]));
+    const int d4 = (s << 7) + (tid << 2);
+    const float r0 = wr_sigmoid_uniform_f32(read_logit[0]);
+    const float r1 = wr_sigmoid_uniform_f32(read_logit[1]);
+    const float r2 = wr_sigmoid_uniform_f32(read_logit[2]);
 
     const size_t base_off = static_cast<size_t>(m) * static_cast<size_t>(kWrSplitHR * kWrSplitHH);
     const uint16_t* hi_base = streams_hi + base_off;
@@ -2542,16 +2560,13 @@ void wide_res_read_split_h_k1_fp24_kernel(
 
     float sq = fmaf(acc.x, acc.x, fmaf(acc.y, acc.y, fmaf(acc.z, acc.z, acc.w * acc.w)));
     sq = warp_reduce_sum(sq);
-    __shared__ float s_red[2];
-    if (lane == 0) s_red[warp] = sq;
-    __syncthreads();
     if (tid == 0) {
-        g_wr_split_sq1[m][s] = s_red[0] + s_red[1];
+        g_wr_split_sq1[m][s] = sq;
     }
 }
 
 template <bool HAS_OUT2>
-__global__ __launch_bounds__(64)
+__global__ __launch_bounds__(32)
 void wide_res_write_and_dual_read_split_h_k1_fp24_kernel(
     uint16_t* __restrict__ streams_hi,
     uint8_t* __restrict__ streams_lo,
@@ -2566,36 +2581,34 @@ void wide_res_write_and_dual_read_split_h_k1_fp24_kernel(
     float* __restrict__ out2,
     int M)
 {
-    const int s    = static_cast<int>(blockIdx.x);
-    const int m    = static_cast<int>(blockIdx.y);
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
+    const int s   = static_cast<int>(blockIdx.x);
+    const int m   = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
     if (m >= M) return;
 
-    const int d4 = (s << 8) + (tid << 2);
+    const int d4 = (s << 7) + (tid << 2);
     const size_t tok_off  = static_cast<size_t>(m) * static_cast<size_t>(kWrSplitHH);
     const size_t base_off = static_cast<size_t>(m) * static_cast<size_t>(kWrSplitHR * kWrSplitHH);
     uint16_t* hi_base = streams_hi + base_off;
     uint8_t*  lo_base = streams_lo + base_off;
 
     const float ws[3] = {
-        wr_uniform_f32(2.0f * sigmoid_safe(write_logit[0])),
-        wr_uniform_f32(2.0f * sigmoid_safe(write_logit[1])),
-        wr_uniform_f32(2.0f * sigmoid_safe(write_logit[2]))};
+        wr_uniform_f32(2.0f * wr_sigmoid_uniform_f32(write_logit[0])),
+        wr_uniform_f32(2.0f * wr_sigmoid_uniform_f32(write_logit[1])),
+        wr_uniform_f32(2.0f * wr_sigmoid_uniform_f32(write_logit[2]))};
     const float rets[3] = {
-        wr_uniform_f32(1.0f - max_forget * sigmoid_neg_safe(retention_logit[0])),
-        wr_uniform_f32(1.0f - max_forget * sigmoid_neg_safe(retention_logit[1])),
-        wr_uniform_f32(1.0f - max_forget * sigmoid_neg_safe(retention_logit[2]))};
+        wr_uniform_f32(1.0f - max_forget * wr_sigmoid_neg_uniform_f32(retention_logit[0])),
+        wr_uniform_f32(1.0f - max_forget * wr_sigmoid_neg_uniform_f32(retention_logit[1])),
+        wr_uniform_f32(1.0f - max_forget * wr_sigmoid_neg_uniform_f32(retention_logit[2]))};
     const float r1s[3] = {
-        wr_uniform_f32(sigmoid_safe(read_logit1[0])),
-        wr_uniform_f32(sigmoid_safe(read_logit1[1])),
-        wr_uniform_f32(sigmoid_safe(read_logit1[2]))};
+        wr_sigmoid_uniform_f32(read_logit1[0]),
+        wr_sigmoid_uniform_f32(read_logit1[1]),
+        wr_sigmoid_uniform_f32(read_logit1[2])};
     float r2s[3] = {0.0f, 0.0f, 0.0f};
     if constexpr (HAS_OUT2) {
-        r2s[0] = wr_uniform_f32(sigmoid_safe(read_logit2[0]));
-        r2s[1] = wr_uniform_f32(sigmoid_safe(read_logit2[1]));
-        r2s[2] = wr_uniform_f32(sigmoid_safe(read_logit2[2]));
+        r2s[0] = wr_sigmoid_uniform_f32(read_logit2[0]);
+        r2s[1] = wr_sigmoid_uniform_f32(read_logit2[1]);
+        r2s[2] = wr_sigmoid_uniform_f32(read_logit2[2]);
     }
 
     float4 u = update ? *reinterpret_cast<const float4*>(update + tok_off + d4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -2631,26 +2644,21 @@ void wide_res_write_and_dual_read_split_h_k1_fp24_kernel(
     *reinterpret_cast<float4*>(out1 + tok_off + d4) = m1;
     float sq1 = fmaf(m1.x, m1.x, fmaf(m1.y, m1.y, fmaf(m1.z, m1.z, m1.w * m1.w)));
     sq1 = warp_reduce_sum(sq1);
-    __shared__ float s_red1[2];
-    __shared__ float s_red2[2];
-    if (lane == 0) s_red1[warp] = sq1;
+    if (tid == 0) {
+        g_wr_split_sq1[m][s] = sq1;
+    }
     if constexpr (HAS_OUT2) {
         *reinterpret_cast<float4*>(out2 + tok_off + d4) = m2;
         float sq2 = fmaf(m2.x, m2.x, fmaf(m2.y, m2.y, fmaf(m2.z, m2.z, m2.w * m2.w)));
         sq2 = warp_reduce_sum(sq2);
-        if (lane == 0) s_red2[warp] = sq2;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        g_wr_split_sq1[m][s] = s_red1[0] + s_red1[1];
-        if constexpr (HAS_OUT2) {
-            g_wr_split_sq2[m][s] = s_red2[0] + s_red2[1];
+        if (tid == 0) {
+            g_wr_split_sq2[m][s] = sq2;
         }
     }
 }
 
 template <bool HAS_OUT2>
-__global__ __launch_bounds__(64)
+__global__ __launch_bounds__(32)
 void wide_res_scale_split_h_k2_fp24_kernel(
     const float* __restrict__ norm_w1,
     float* __restrict__ out1,
@@ -2663,25 +2671,19 @@ void wide_res_scale_split_h_k2_fp24_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     if (m >= M) return;
 
-    float t1 = 0.0f;
-#pragma unroll
-    for (int i = 0; i < kWrSplitHSlices; ++i) {
-        t1 += g_wr_split_sq1[m][i];
-    }
-    const float inv1 = rsqrtf(t1 / static_cast<float>(kWrSplitHH) + eps);
-    const int d4 = (s << 8) + (tid << 2);
+    const float p1 = (tid < kWrSplitHSlices) ? g_wr_split_sq1[m][tid] : 0.0f;
+    const float t1 = warp_allreduce_sum(p1);
+    const float inv1 = rsqrtf(t1 * kInvWrSplitHH + eps);
+    const int d4 = (s << 7) + (tid << 2);
     const size_t tok_off = static_cast<size_t>(m) * static_cast<size_t>(kWrSplitHH);
     const float4 v1 = *reinterpret_cast<const float4*>(out1 + tok_off + d4);
     const float4 nw1 = norm_w1 ? *reinterpret_cast<const float4*>(norm_w1 + d4) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
     *reinterpret_cast<float4*>(out1 + tok_off + d4) = make_float4(
         v1.x * inv1 * nw1.x, v1.y * inv1 * nw1.y, v1.z * inv1 * nw1.z, v1.w * inv1 * nw1.w);
     if constexpr (HAS_OUT2) {
-        float t2 = 0.0f;
-#pragma unroll
-        for (int i = 0; i < kWrSplitHSlices; ++i) {
-            t2 += g_wr_split_sq2[m][i];
-        }
-        const float inv2 = rsqrtf(t2 / static_cast<float>(kWrSplitHH) + eps);
+        const float p2 = (tid < kWrSplitHSlices) ? g_wr_split_sq2[m][tid] : 0.0f;
+        const float t2 = warp_allreduce_sum(p2);
+        const float inv2 = rsqrtf(t2 * kInvWrSplitHH + eps);
         const float4 v2 = *reinterpret_cast<const float4*>(out2 + tok_off + d4);
         const float4 nw2 = norm_w2 ? *reinterpret_cast<const float4*>(norm_w2 + d4) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
         *reinterpret_cast<float4*>(out2 + tok_off + d4) = make_float4(
@@ -7894,7 +7896,6 @@ void dsa_idx_exact_radix_topk_bf16_kernel(
     // Exact ascending tie-break
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    int32_t* const emit_dst = can_buffer ? reinterpret_cast<int32_t*>(s_hist) : out_idx;
     for (int base = 0; base < seq_len && s_out_cnt < topk; base += 256) {
         const int j = base + tid;
         const bool match = (j < seq_len) && (score_to_sortable_u32(sc[j]) == target_key);
@@ -7906,7 +7907,10 @@ void dsa_idx_exact_radix_topk_bf16_kernel(
         const int cur_base = s_out_cnt;
         if (match) {
             const int pos = cur_base + w_off + __popc(bm & ((1u << lane) - 1u));
-            if (pos < topk) emit_dst[pos] = j;
+            if (pos < topk) {
+                if (can_buffer) s_hist[pos] = static_cast<uint32_t>(j);
+                else out_idx[pos] = j;
+            }
         }
         __syncthreads();
         if (tid == 0) {
@@ -12392,6 +12396,23 @@ __device__ __forceinline__ float dsa_mqa_exp2f(float x) noexcept {
 //   - W38-3 (NEFON_DSA_MQA_COOP_LOAD=1, default 0 = baseline): warp-cooperative K4 row load, 0 extra LDS.
 #if NEFON_HAS_DSA_MQA_FA2
 // W38-3: opt-in switch for the warp-cooperative K4V2 row load (cached; default 0 = bit-identical baseline).
+// Intra-wave LDS ordering barrier for warp-private u_buf.s_vt / prefetch stage.
+// Unlike hip_compat __syncwarp(), this emits ZERO buffer_gl0_inv (preserves CU GL0 L1 KV cache!).
+__device__ __forceinline__ void dsa_mqa_wave_lds_barrier() noexcept {
+#if defined(__HIP_PLATFORM_AMD__)
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    __builtin_amdgcn_wave_barrier();
+#else
+    __syncwarp();
+#endif
+}
+
+__device__ __forceinline__ uint32_t dsa_v2_pair_bits(uint32_t nibble) noexcept {
+    constexpr uint16_t kV2[4] = {0xBE0Bu, 0xB73Fu, 0x373Fu, 0x3E0Bu};
+    return static_cast<uint32_t>(kV2[nibble & 3u]) |
+           (static_cast<uint32_t>(kV2[(nibble >> 2) & 3u]) << 16);
+}
+
 static bool nefon_dsa_mqa_coop_load() noexcept {
     static const bool on = []() {
         const char* s = hf::env::get("NEFON_DSA_MQA_COOP_LOAD");
@@ -12438,7 +12459,7 @@ __device__ __forceinline__ void dsa_k4v2_coop_prefetch_rows(
             st_ks[r & 3] = ks_bits;
         }
         if (sub == 1) st_vs[r & 3] = vs_bits;
-        __syncwarp();
+        dsa_mqa_wave_lds_barrier();
         if ((l16 >> 2) == it) {
             const int rl = l16 & 3;
 #pragma unroll
@@ -12453,7 +12474,7 @@ __device__ __forceinline__ void dsa_k4v2_coop_prefetch_rows(
                 if ((pf_vs & 0x7C00u) == 0x7C00u) pf_vs = 0u;
             }
         }
-        __syncwarp();
+        dsa_mqa_wave_lds_barrier();
     }
 }
 #endif
@@ -12497,20 +12518,22 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
     __shared__ alignas(16) half  s_p[16][TK];     //  4,096 B
     __shared__ alignas(16) union {
         float s_scores[16][TK];                   //  8,192 B (also reused in 2x8-head unrotate epilogue)
-        half  s_vt[8][32][16];                    //  8,192 B
+        half  s_vt[8][33][16];                    //  8,448 B (1-row gap puts hi=1 on banks 8..15 -> 0-way ds_store conflict!)
     } u_buf;
     __shared__ alignas(16) half2 s_k_lut2[256];   //  1,024 B (2 nibbles/byte -> 1 half2 LDS read)
+    __shared__ alignas(16) uint32_t s_v_lut2[16]; //     64 B (16 distinct banks -> 0-way conflict V2 pair LUT!)
     __shared__ int32_t  s_pos[TK];                //    512 B
     __shared__ uint16_t s_vs[TK];                 //    256 B
     __shared__ float    s_m[16];                  //     64 B
     __shared__ float    s_l[16];                  //     64 B
     __shared__ float    s_alpha[16];              //     64 B
-    __shared__ float    s_qscale[16];             //     64 B (total = 22,528 B = 22.00 KiB!)
+    __shared__ float    s_qscale[16];             //     64 B (total = 22,848 B = 22.31 KiB -> 4 CTAs/WGP!)
 
-    // Populate 256-entry K4 Lloyd-Max half2 LUT once (1 coalesced store/thread).
+    // Populate 256-entry K4 Lloyd-Max half2 LUT and 16-entry bank-conflict-free V2 pair LUT once.
     s_k_lut2[tid] = __floats2half2_rn(
         c_eden_lloyd_max_4b[tid & 0xFu],
         c_eden_lloyd_max_4b[(tid >> 4) & 0xFu]);
+    if (tid < 16) s_v_lut2[tid] = dsa_v2_pair_bits(static_cast<uint32_t>(tid));
 
     // 1. Rotate Q[m, q_base_h..+15, 0..255] via WHT-256*S_K, then scale to FP16 max ~16.0.
     {
@@ -12872,22 +12895,16 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
             const uint32_t vmask = __ballot_sync(0xFFFFFFFFu, p >= 0);
             if (vmask == 0u) continue;
 
-            const int v_row_base = hi << 4;
+            const int v_row_base = hi ? 17 : 0;
             if (p >= 0) {
                 const uint8_t* v_row = kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES;
                 uint2 v_raw;
                 dev_memcpy(&v_raw, v_row + 128 + warp * 8, sizeof(uint2));
                 const uint32_t v_word = hi ? v_raw.y : v_raw.x;
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
-                // Two codes per v_perm_b32: the 4 FP16 centroids are an 8-byte table (same bits as eden_v2_half).
-                auto v2_pair = [](uint32_t w, int i) -> uint32_t {
-                    const uint32_t n = (w >> (i * 4)) & 0xFu;
-                    const uint32_t sel = ((n | (n << 14)) & 0x00030003u) * 0x0202u + 0x01000100u;
-                    return __builtin_amdgcn_perm(0x3E0B373Fu, 0xB73FBE0Bu, sel);
-                };
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const uint32_t pv = v2_pair(v_word, i);
+                    const uint32_t pv = s_v_lut2[(v_word >> (i * 4)) & 0xFu];
                     const uint16_t b_lo = static_cast<uint16_t>(pv);
                     const uint16_t b_hi = static_cast<uint16_t>(pv >> 16);
                     dev_memcpy(&u_buf.s_vt[warp][v_row_base + 2 * i][l16], &b_lo, sizeof(half));
@@ -12904,12 +12921,12 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
 #pragma unroll
                 for (int i = 0; i < 16; ++i) u_buf.s_vt[warp][v_row_base + i][l16] = hz;
             }
-            __syncwarp();
+            dsa_mqa_wave_lds_barrier();
 
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
             const hf::wmma_hv_t p_hv = hf::ld_wmma_hv(&s_p[l16][t0], hi);
             o_acc0 = hf::wmma_f16_f32_16x16x16(p_hv, hf::ld_wmma_hv(&u_buf.s_vt[warp][l16][0], hi), o_acc0);
-            o_acc1 = hf::wmma_f16_f32_16x16x16(p_hv, hf::ld_wmma_hv(&u_buf.s_vt[warp][16 + l16][0], hi), o_acc1);
+            o_acc1 = hf::wmma_f16_f32_16x16x16(p_hv, hf::ld_wmma_hv(&u_buf.s_vt[warp][17 + l16][0], hi), o_acc1);
 #else
             const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_p[gid][t0 + tid4 * 2]);
             const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_p[gid + 8][t0 + tid4 * 2]);
@@ -12919,7 +12936,7 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
             for (int dh = 0; dh < 2; ++dh) {
 #pragma unroll
                 for (int nh = 0; nh < 2; ++nh) {
-                    const int d_loc = dh * 16 + nh * 8 + gid;
+                    const int d_loc = dh * 17 + nh * 8 + gid;
                     const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&u_buf.s_vt[warp][d_loc][tid4 * 2]);
                     const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&u_buf.s_vt[warp][d_loc][tid4 * 2 + 8]);
                     hf::mma_m16n8k16_f32_f16(
@@ -12928,7 +12945,7 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
                 }
             }
 #endif
-            __syncwarp();
+            dsa_mqa_wave_lds_barrier();
         }
 
         if (kb + TK < n_sel) {
@@ -13637,21 +13654,24 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_kernel(
 
     __shared__ alignas(16) half  s_q[32][D];      // 16,384 B
     __shared__ alignas(16) half  s_p[32][TK];     //  8,192 B
+    constexpr float kLog2E = 1.44269504088896340736f;
     __shared__ alignas(16) union {
         float s_scores[16][TK];                   //  8,192 B (reused across 2x16-head softmax & 4x8-head unrotate)
-        half  s_vt[8][32][16];                    //  8,192 B
+        half  s_vt[8][33][16];                    //  8,448 B (1-row gap puts hi=1 on banks 8..15 -> 0-way ds_store conflict!)
     } u_buf;
     __shared__ alignas(16) half2 s_k_lut2[256];   //  1,024 B
+    __shared__ alignas(16) uint32_t s_v_lut2[16]; //     64 B
     __shared__ int32_t  s_pos[TK];                //    512 B
     __shared__ uint16_t s_vs[TK];                 //    256 B
     __shared__ float    s_m[32];                  //    128 B
     __shared__ float    s_l[32];                  //    128 B
     __shared__ float    s_alpha[32];              //    128 B
-    __shared__ float    s_qscale[32];             //    128 B (total = 35,072 B -> 3 CTAs/WGP!)
+    __shared__ float    s_qscale[32];             //    128 B (total = 35,392 B -> 3 CTAs/WGP!)
 
     s_k_lut2[tid] = __floats2half2_rn(
         c_eden_lloyd_max_4b[tid & 0xFu],
         c_eden_lloyd_max_4b[(tid >> 4) & 0xFu]);
+    if (tid < 16) s_v_lut2[tid] = dsa_v2_pair_bits(static_cast<uint32_t>(tid));
 
     // 1. Rotate all 32 Q heads once into s_q[32][256] (WHT-256 * S_K, FP16 max ~16.0).
     {
@@ -13682,7 +13702,7 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_kernel(
                 *reinterpret_cast<uint4*>(&s_q[qh][lane << 3]) = u4;
                 if (lane == 0) {
                     const float eff_scale = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh]) : scale;
-                    s_qscale[qh] = q_sc * eff_scale;
+                    s_qscale[qh] = (q_sc * eff_scale) * kLog2E;
                     s_m[qh] = -FLT_MAX;
                     s_l[qh] = 0.0f;
                 }
@@ -13752,26 +13772,37 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_kernel(
 
         hf::wmma_fv8_t s_acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         hf::wmma_fv8_t s_acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
 #pragma unroll
         for (int ks_i = 0; ks_i < 16; ++ks_i) {
-            hf::wmma_hv_t k_hv;
-#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
             uint32_t pk = 0u;
             if (k_valid) pk = __ldg(reinterpret_cast<const uint32_t*>(kv_cache_bytes + k_off + (ks_i << 3) + (hi << 2)));
             half2 tmp4[4];
             unpack8_k4_eden_h2(pk, tmp4);
-            k_hv = *reinterpret_cast<const hf::wmma_hv_t*>(tmp4);
-#else
-            uint2 pk = make_uint2(0u, 0u);
-            if (k_valid) pk = __ldg(reinterpret_cast<const uint2*>(kv_cache_bytes + k_off + (ks_i << 3)));
-            half2 tmp8[8];
-            unpack8_k4_eden_h2(pk.x, tmp8);
-            unpack8_k4_eden_h2(pk.y, tmp8 + 4);
-            k_hv = *reinterpret_cast<const hf::wmma_hv_t*>(tmp8);
-#endif
+            const hf::wmma_hv_t k_hv = *reinterpret_cast<const hf::wmma_hv_t*>(tmp4);
             s_acc0 = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[l16][ks_i << 4], hi), k_hv, s_acc0);
             s_acc1 = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[16 + l16][ks_i << 4], hi), k_hv, s_acc1);
         }
+#else
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint4 pk4 = k_valid
+                ? __ldg(reinterpret_cast<const uint4*>(kv_cache_bytes + k_off + (j << 4)))
+                : make_uint4(0u, 0u, 0u, 0u);
+            half2 tmp8[8];
+            unpack8_k4_eden_h2(pk4.x, tmp8);
+            unpack8_k4_eden_h2(pk4.y, tmp8 + 4);
+            const hf::wmma_hv_t k_hv0 = *reinterpret_cast<const hf::wmma_hv_t*>(tmp8);
+            unpack8_k4_eden_h2(pk4.z, tmp8);
+            unpack8_k4_eden_h2(pk4.w, tmp8 + 4);
+            const hf::wmma_hv_t k_hv1 = *reinterpret_cast<const hf::wmma_hv_t*>(tmp8);
+            const int ks0 = j << 5;
+            s_acc0 = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[l16][ks0], hi), k_hv0, s_acc0);
+            s_acc1 = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[16 + l16][ks0], hi), k_hv0, s_acc1);
+            s_acc0 = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[l16][ks0 + 16], hi), k_hv1, s_acc0);
+            s_acc1 = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[16 + l16][ks0 + 16], hi), k_hv1, s_acc1);
+        }
+#endif
 
         // Phase B0 (heads 0..15)
 #pragma unroll
@@ -13805,11 +13836,11 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_kernel(
                     const float m_prev = s_m[h];
                     const float l_prev = s_l[h];
                     const float m_new  = fmaxf(m_prev, m_tile);
-                    const float alpha  = (l_prev > 0.0f) ? __expf(m_prev - m_new) : 0.0f;
-                    const float p0 = (x0 > -1e29f) ? __expf(x0 - m_new) : 0.0f;
-                    const float p1 = (x1 > -1e29f) ? __expf(x1 - m_new) : 0.0f;
-                    const float p2 = (x2 > -1e29f) ? __expf(x2 - m_new) : 0.0f;
-                    const float p3 = (x3 > -1e29f) ? __expf(x3 - m_new) : 0.0f;
+                    const float alpha  = (l_prev > 0.0f) ? dsa_mqa_exp2f(m_prev - m_new) : 0.0f;
+                    const float p0 = (x0 > -1e29f) ? dsa_mqa_exp2f(x0 - m_new) : 0.0f;
+                    const float p1 = (x1 > -1e29f) ? dsa_mqa_exp2f(x1 - m_new) : 0.0f;
+                    const float p2 = (x2 > -1e29f) ? dsa_mqa_exp2f(x2 - m_new) : 0.0f;
+                    const float p3 = (x3 > -1e29f) ? dsa_mqa_exp2f(x3 - m_new) : 0.0f;
                     const float l_tile = warp_allreduce_sum(p0 + p1 + p2 + p3);
                     s_p[h][lane]      = __float2half_rn(p0 * vs0);
                     s_p[h][lane + 32] = __float2half_rn(p1 * vs1);
@@ -13850,50 +13881,40 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_kernel(
 
         for (int sub = 0; sub < 8; ++sub) {
             const int t0 = sub * 16;
-            const int32_t ps = (hi == 0) ? s_pos[t0 + l16] : -1;
+            const int32_t ps = s_pos[t0 + l16];
             const uint32_t vmask = __ballot_sync(0xFFFFFFFFu, ps >= 0);
             if (vmask == 0u) continue;
 
-            if (hi == 0) {
-                if (ps >= 0) {
-                    const uint8_t* v_row = kv_cache_bytes + static_cast<size_t>(ps) * ROW_BYTES;
-                    uint2 v_raw;
-                    dev_memcpy(&v_raw, v_row + 128 + warp * 8, sizeof(uint2));
-                    auto v2_pair = [](uint32_t w, int i) -> uint32_t {
-                        const uint32_t n = (w >> (i * 4)) & 0xFu;
-                        const uint32_t sel = ((n | (n << 14)) & 0x00030003u) * 0x0202u + 0x01000100u;
-                        return __builtin_amdgcn_perm(0x3E0B373Fu, 0xB73FBE0Bu, sel);
-                    };
+            const int v_row_base = hi ? 17 : 0;
+            if (ps >= 0) {
+                const uint8_t* v_row = kv_cache_bytes + static_cast<size_t>(ps) * ROW_BYTES;
+                uint2 v_raw;
+                dev_memcpy(&v_raw, v_row + 128 + warp * 8, sizeof(uint2));
+                const uint32_t v_word = hi ? v_raw.y : v_raw.x;
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const uint32_t px = v2_pair(v_raw.x, i);
-                        const uint32_t py = v2_pair(v_raw.y, i);
-                        auto put = [&](int r, uint32_t bits) {
-                            const uint16_t b16 = static_cast<uint16_t>(bits);
-                            dev_memcpy(&u_buf.s_vt[warp][r][l16], &b16, sizeof(half));
-                        };
-                        put(2 * i,      px);
-                        put(2 * i + 1,  px >> 16);
-                        put(2 * i + 16, py);
-                        put(2 * i + 17, py >> 16);
-                    }
-                } else {
-                    const half hz = __float2half_rn(0.0f);
-#pragma unroll
-                    for (int i = 0; i < 32; ++i) u_buf.s_vt[warp][i][l16] = hz;
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t pv = s_v_lut2[(v_word >> (i * 4)) & 0xFu];
+                    const uint16_t b_lo = static_cast<uint16_t>(pv);
+                    const uint16_t b_hi = static_cast<uint16_t>(pv >> 16);
+                    dev_memcpy(&u_buf.s_vt[warp][v_row_base + 2 * i][l16], &b_lo, sizeof(half));
+                    dev_memcpy(&u_buf.s_vt[warp][v_row_base + 2 * i + 1][l16], &b_hi, sizeof(half));
                 }
+            } else {
+                const half hz = __float2half_rn(0.0f);
+#pragma unroll
+                for (int i = 0; i < 16; ++i) u_buf.s_vt[warp][v_row_base + i][l16] = hz;
             }
-            __syncwarp();
+            dsa_mqa_wave_lds_barrier();
 
             const hf::wmma_hv_t vt0 = hf::ld_wmma_hv(&u_buf.s_vt[warp][l16][0], hi);
-            const hf::wmma_hv_t vt1 = hf::ld_wmma_hv(&u_buf.s_vt[warp][16 + l16][0], hi);
+            const hf::wmma_hv_t vt1 = hf::ld_wmma_hv(&u_buf.s_vt[warp][17 + l16][0], hi);
             const hf::wmma_hv_t p_hv0 = hf::ld_wmma_hv(&s_p[l16][t0], hi);
             o_acc0_h0 = hf::wmma_f16_f32_16x16x16(p_hv0, vt0, o_acc0_h0);
             o_acc1_h0 = hf::wmma_f16_f32_16x16x16(p_hv0, vt1, o_acc1_h0);
             const hf::wmma_hv_t p_hv1 = hf::ld_wmma_hv(&s_p[16 + l16][t0], hi);
             o_acc0_h1 = hf::wmma_f16_f32_16x16x16(p_hv1, vt0, o_acc0_h1);
             o_acc1_h1 = hf::wmma_f16_f32_16x16x16(p_hv1, vt1, o_acc1_h1);
-            __syncwarp();
+            dsa_mqa_wave_lds_barrier();
         }
 
         if (kb + TK < n_sel) {
@@ -14088,21 +14109,24 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_splitk_kernel(
 
     __shared__ alignas(16) half  s_q[32][D];      // 16,384 B
     __shared__ alignas(16) half  s_p[32][TK];     //  8,192 B
+    constexpr float kLog2E = 1.44269504088896340736f;
     __shared__ alignas(16) union {
         float s_scores[16][TK];                   //  8,192 B (reused across 2x16-head softmax)
-        half  s_vt[8][32][16];                    //  8,192 B
+        half  s_vt[8][33][16];                    //  8,448 B (1-row gap puts hi=1 on banks 8..15 -> 0-way ds_store conflict!)
     } u_buf;
     __shared__ alignas(16) half2 s_k_lut2[256];   //  1,024 B
+    __shared__ alignas(16) uint32_t s_v_lut2[16]; //     64 B
     __shared__ int32_t  s_pos[TK];                //    512 B
     __shared__ uint16_t s_vs[TK];                 //    256 B
     __shared__ float    s_m[32];                  //    128 B
     __shared__ float    s_l[32];                  //    128 B
     __shared__ float    s_alpha[32];              //    128 B
-    __shared__ float    s_qscale[32];             //    128 B (total = 35,072 B -> 3 CTAs/WGP!)
+    __shared__ float    s_qscale[32];             //    128 B (total = 35,392 B -> 3 CTAs/WGP!)
 
     s_k_lut2[tid] = __floats2half2_rn(
         c_eden_lloyd_max_4b[tid & 0xFu],
         c_eden_lloyd_max_4b[(tid >> 4) & 0xFu]);
+    if (tid < 16) s_v_lut2[tid] = dsa_v2_pair_bits(static_cast<uint32_t>(tid));
 
     // 1. Rotate all 32 Q heads once into s_q[32][256] (WHT-256 * S_K, FP16 max ~16.0).
     {
@@ -14133,7 +14157,7 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_splitk_kernel(
                 *reinterpret_cast<uint4*>(&s_q[qh][lane << 3]) = u4;
                 if (lane == 0) {
                     const float eff_scale = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh]) : scale;
-                    s_qscale[qh] = q_sc * eff_scale;
+                    s_qscale[qh] = (q_sc * eff_scale) * kLog2E;
                     s_m[qh] = -FLT_MAX;
                     s_l[qh] = 0.0f;
                 }
@@ -14195,26 +14219,37 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_splitk_kernel(
 
         hf::wmma_fv8_t s_acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         hf::wmma_fv8_t s_acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
 #pragma unroll
         for (int ks_i = 0; ks_i < 16; ++ks_i) {
-            hf::wmma_hv_t k_hv;
-#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
             uint32_t pk = 0u;
             if (k_valid) pk = __ldg(reinterpret_cast<const uint32_t*>(kv_cache_bytes + k_off + (ks_i << 3) + (hi << 2)));
             half2 tmp4[4];
             unpack8_k4_eden_h2(pk, tmp4);
-            k_hv = *reinterpret_cast<const hf::wmma_hv_t*>(tmp4);
-#else
-            uint2 pk = make_uint2(0u, 0u);
-            if (k_valid) pk = __ldg(reinterpret_cast<const uint2*>(kv_cache_bytes + k_off + (ks_i << 3)));
-            half2 tmp8[8];
-            unpack8_k4_eden_h2(pk.x, tmp8);
-            unpack8_k4_eden_h2(pk.y, tmp8 + 4);
-            k_hv = *reinterpret_cast<const hf::wmma_hv_t*>(tmp8);
-#endif
+            const hf::wmma_hv_t k_hv = *reinterpret_cast<const hf::wmma_hv_t*>(tmp4);
             s_acc0 = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[l16][ks_i << 4], hi), k_hv, s_acc0);
             s_acc1 = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[16 + l16][ks_i << 4], hi), k_hv, s_acc1);
         }
+#else
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint4 pk4 = k_valid
+                ? __ldg(reinterpret_cast<const uint4*>(kv_cache_bytes + k_off + (j << 4)))
+                : make_uint4(0u, 0u, 0u, 0u);
+            half2 tmp8[8];
+            unpack8_k4_eden_h2(pk4.x, tmp8);
+            unpack8_k4_eden_h2(pk4.y, tmp8 + 4);
+            const hf::wmma_hv_t k_hv0 = *reinterpret_cast<const hf::wmma_hv_t*>(tmp8);
+            unpack8_k4_eden_h2(pk4.z, tmp8);
+            unpack8_k4_eden_h2(pk4.w, tmp8 + 4);
+            const hf::wmma_hv_t k_hv1 = *reinterpret_cast<const hf::wmma_hv_t*>(tmp8);
+            const int ks0 = j << 5;
+            s_acc0 = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[l16][ks0], hi), k_hv0, s_acc0);
+            s_acc1 = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[16 + l16][ks0], hi), k_hv0, s_acc1);
+            s_acc0 = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[l16][ks0 + 16], hi), k_hv1, s_acc0);
+            s_acc1 = hf::wmma_f16_f32_16x16x16(hf::ld_wmma_hv(&s_q[16 + l16][ks0 + 16], hi), k_hv1, s_acc1);
+        }
+#endif
 
         // Phase B0 (heads 0..15)
 #pragma unroll
@@ -14248,11 +14283,11 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_splitk_kernel(
                     const float m_prev = s_m[h];
                     const float l_prev = s_l[h];
                     const float m_new  = fmaxf(m_prev, m_tile);
-                    const float alpha  = (l_prev > 0.0f) ? __expf(m_prev - m_new) : 0.0f;
-                    const float p0 = (x0 > -1e29f) ? __expf(x0 - m_new) : 0.0f;
-                    const float p1 = (x1 > -1e29f) ? __expf(x1 - m_new) : 0.0f;
-                    const float p2 = (x2 > -1e29f) ? __expf(x2 - m_new) : 0.0f;
-                    const float p3 = (x3 > -1e29f) ? __expf(x3 - m_new) : 0.0f;
+                    const float alpha  = (l_prev > 0.0f) ? dsa_mqa_exp2f(m_prev - m_new) : 0.0f;
+                    const float p0 = (x0 > -1e29f) ? dsa_mqa_exp2f(x0 - m_new) : 0.0f;
+                    const float p1 = (x1 > -1e29f) ? dsa_mqa_exp2f(x1 - m_new) : 0.0f;
+                    const float p2 = (x2 > -1e29f) ? dsa_mqa_exp2f(x2 - m_new) : 0.0f;
+                    const float p3 = (x3 > -1e29f) ? dsa_mqa_exp2f(x3 - m_new) : 0.0f;
                     const float l_tile = warp_allreduce_sum(p0 + p1 + p2 + p3);
                     s_p[h][lane]      = __float2half_rn(p0 * vs0);
                     s_p[h][lane + 32] = __float2half_rn(p1 * vs1);
@@ -14293,50 +14328,40 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_splitk_kernel(
 
         for (int sub = 0; sub < 8; ++sub) {
             const int t0 = sub * 16;
-            const int32_t ps = (hi == 0) ? s_pos[t0 + l16] : -1;
+            const int32_t ps = s_pos[t0 + l16];
             const uint32_t vmask = __ballot_sync(0xFFFFFFFFu, ps >= 0);
             if (vmask == 0u) continue;
 
-            if (hi == 0) {
-                if (ps >= 0) {
-                    const uint8_t* v_row = kv_cache_bytes + static_cast<size_t>(ps) * ROW_BYTES;
-                    uint2 v_raw;
-                    dev_memcpy(&v_raw, v_row + 128 + warp * 8, sizeof(uint2));
-                    auto v2_pair = [](uint32_t w, int i) -> uint32_t {
-                        const uint32_t n = (w >> (i * 4)) & 0xFu;
-                        const uint32_t sel = ((n | (n << 14)) & 0x00030003u) * 0x0202u + 0x01000100u;
-                        return __builtin_amdgcn_perm(0x3E0B373Fu, 0xB73FBE0Bu, sel);
-                    };
+            const int v_row_base = hi ? 17 : 0;
+            if (ps >= 0) {
+                const uint8_t* v_row = kv_cache_bytes + static_cast<size_t>(ps) * ROW_BYTES;
+                uint2 v_raw;
+                dev_memcpy(&v_raw, v_row + 128 + warp * 8, sizeof(uint2));
+                const uint32_t v_word = hi ? v_raw.y : v_raw.x;
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const uint32_t px = v2_pair(v_raw.x, i);
-                        const uint32_t py = v2_pair(v_raw.y, i);
-                        auto put = [&](int r, uint32_t bits) {
-                            const uint16_t b16 = static_cast<uint16_t>(bits);
-                            dev_memcpy(&u_buf.s_vt[warp][r][l16], &b16, sizeof(half));
-                        };
-                        put(2 * i,      px);
-                        put(2 * i + 1,  px >> 16);
-                        put(2 * i + 16, py);
-                        put(2 * i + 17, py >> 16);
-                    }
-                } else {
-                    const half hz = __float2half_rn(0.0f);
-#pragma unroll
-                    for (int i = 0; i < 32; ++i) u_buf.s_vt[warp][i][l16] = hz;
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t pv = s_v_lut2[(v_word >> (i * 4)) & 0xFu];
+                    const uint16_t b_lo = static_cast<uint16_t>(pv);
+                    const uint16_t b_hi = static_cast<uint16_t>(pv >> 16);
+                    dev_memcpy(&u_buf.s_vt[warp][v_row_base + 2 * i][l16], &b_lo, sizeof(half));
+                    dev_memcpy(&u_buf.s_vt[warp][v_row_base + 2 * i + 1][l16], &b_hi, sizeof(half));
                 }
+            } else {
+                const half hz = __float2half_rn(0.0f);
+#pragma unroll
+                for (int i = 0; i < 16; ++i) u_buf.s_vt[warp][v_row_base + i][l16] = hz;
             }
-            __syncwarp();
+            dsa_mqa_wave_lds_barrier();
 
             const hf::wmma_hv_t vt0 = hf::ld_wmma_hv(&u_buf.s_vt[warp][l16][0], hi);
-            const hf::wmma_hv_t vt1 = hf::ld_wmma_hv(&u_buf.s_vt[warp][16 + l16][0], hi);
+            const hf::wmma_hv_t vt1 = hf::ld_wmma_hv(&u_buf.s_vt[warp][17 + l16][0], hi);
             const hf::wmma_hv_t p_hv0 = hf::ld_wmma_hv(&s_p[l16][t0], hi);
             o_acc0_h0 = hf::wmma_f16_f32_16x16x16(p_hv0, vt0, o_acc0_h0);
             o_acc1_h0 = hf::wmma_f16_f32_16x16x16(p_hv0, vt1, o_acc1_h0);
             const hf::wmma_hv_t p_hv1 = hf::ld_wmma_hv(&s_p[16 + l16][t0], hi);
             o_acc0_h1 = hf::wmma_f16_f32_16x16x16(p_hv1, vt0, o_acc0_h1);
             o_acc1_h1 = hf::wmma_f16_f32_16x16x16(p_hv1, vt1, o_acc1_h1);
-            __syncwarp();
+            dsa_mqa_wave_lds_barrier();
         }
 
         if (kb + TK < k_end) {
@@ -14349,7 +14374,8 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_splitk_kernel(
     if (tid < n_heads) {
         const size_t slot = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(tid))
                           * static_cast<size_t>(num_splits) + static_cast<size_t>(split_id);
-        split_m[slot] = s_m[tid];
+        constexpr float kLn2 = 0.69314718055994530942f;
+        split_m[slot] = (s_l[tid] > 0.0f) ? (s_m[tid] * kLn2) : -FLT_MAX;
         split_l[slot] = s_l[tid];
     }
     const int d_col = warp * 32 + l16;
@@ -16538,9 +16564,9 @@ void launch_wide_res_read_rmsnorm_fp24(
         if (wide_res_split_h_enabled() && H == kWrSplitHH && num_res == kWrSplitHR &&
             M >= 1 && M <= kWrSplitHMaxM && read_logit != nullptr && out != nullptr) {
             const dim3 grid(kWrSplitHSlices, static_cast<unsigned int>(M));
-            wide_res_read_split_h_k1_fp24_kernel<<<grid, 64, 0, stream>>>(
+            wide_res_read_split_h_k1_fp24_kernel<<<grid, 32, 0, stream>>>(
                 streams_hi, streams_lo, read_logit, out, M);
-            wide_res_scale_split_h_k2_fp24_kernel<false><<<grid, 64, 0, stream>>>(
+            wide_res_scale_split_h_k2_fp24_kernel<false><<<grid, 32, 0, stream>>>(
                 norm_w, out, nullptr, nullptr, M, eps);
             return;
         }
@@ -16655,16 +16681,16 @@ void launch_wide_res_write_and_dual_read_rmsnorm_fp24(
             if (no_alias) {
                 const dim3 grid(kWrSplitHSlices, static_cast<unsigned int>(M));
                 if (has_out2) {
-                    wide_res_write_and_dual_read_split_h_k1_fp24_kernel<true><<<grid, 64, 0, stream>>>(
+                    wide_res_write_and_dual_read_split_h_k1_fp24_kernel<true><<<grid, 32, 0, stream>>>(
                         streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
                         max_forget, read_logit1, out1, read_logit2, out2, M);
-                    wide_res_scale_split_h_k2_fp24_kernel<true><<<grid, 64, 0, stream>>>(
+                    wide_res_scale_split_h_k2_fp24_kernel<true><<<grid, 32, 0, stream>>>(
                         norm_w1, out1, norm_w2, out2, M, eps);
                 } else {
-                    wide_res_write_and_dual_read_split_h_k1_fp24_kernel<false><<<grid, 64, 0, stream>>>(
+                    wide_res_write_and_dual_read_split_h_k1_fp24_kernel<false><<<grid, 32, 0, stream>>>(
                         streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
                         max_forget, read_logit1, out1, nullptr, nullptr, M);
-                    wide_res_scale_split_h_k2_fp24_kernel<false><<<grid, 64, 0, stream>>>(
+                    wide_res_scale_split_h_k2_fp24_kernel<false><<<grid, 32, 0, stream>>>(
                         norm_w1, out1, nullptr, nullptr, M, eps);
                 }
                 return;

@@ -126,6 +126,18 @@ bool launch_exl3_prefill_multi_4out_bf16(
 bool launch_exl3_rmsnorm_linear_f32(
     const float* x_in_f32, const float* norm_w_f32, float eps,
     const Exl3Linear& w, float* y_f32, int M, cudaStream_t stream);
+// W42-4A: split-K capable variant (exact signature from moe_trellis_verify.cu:2471).
+bool launch_exl3_rmsnorm_linear_f32_ex(
+    const float* x_in_f32,
+    const float* norm_w_f32,
+    float eps,
+    const Exl3Linear& w,
+    float* y_f32,
+    int M,
+    cudaStream_t stream,
+    void* scratch = nullptr,
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr);
 void exl3_register_aux_stream(cudaStream_t aux_stream) noexcept;
 } // namespace hf
 
@@ -1615,6 +1627,19 @@ bool resolve_bool_env(const char* env_name, bool default_val) {
     if (low == "0" || low == "off" || low == "false" || low == "no") return false;
     if (low == "1" || low == "on" || low == "true" || low == "yes") return true;
     return std::atoi(s) != 0;
+}
+
+// W42-4A: opt-out for routed_up split-K scratch in the fused RMSNorm epilogue (default ON when moe_w2_epilogue_ is active).
+bool routed_up_sk_enabled() {
+    static const bool enabled = resolve_bool_env("NEFON_ROUTED_UP_SK", true);
+    return enabled;
+}
+
+void* routed_up_sk_scratch_ptr(void* base, size_t avail_bytes, int M, int n_out) noexcept {
+    if (!routed_up_sk_enabled() || base == nullptr || M <= 0 || M > 8 || n_out <= 0) return nullptr;
+    const size_t per = static_cast<size_t>(M) * static_cast<size_t>(n_out) * sizeof(float);
+    const size_t max_need = std::min<size_t>(16ULL << 20, size_t(32) * per);
+    return avail_bytes >= max_need ? base : nullptr;
 }
 
 bool resolve_auto_bool_env(const char* env_name, bool opt_force, bool auto_default) {
@@ -19179,9 +19204,14 @@ void NemoChonkEngine::run_block_multi(
         bool routed_w2_fused = false;
         if (moe_w2_epilogue_ && M <= 8 && bw.routed_up.is_exl3 &&
             !runtime_lora_effective_active()) {
-            routed_w2_fused = hf::launch_exl3_rmsnorm_linear_f32(
+            const size_t up_sk_avail = kv_prefetch_active_
+                ? kv_prefetch_safe_bottom_
+                : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
+            void* up_sk_scratch = routed_up_sk_scratch_ptr(
+                d_scratch_bf16_, up_sk_avail, M, bw.routed_up.exl3.out_features);
+            routed_w2_fused = hf::launch_exl3_rmsnorm_linear_f32_ex(
                 d_moe_out_, bw.routed_norm, cfg_.norm_eps, bw.routed_up.exl3,
-                d_shexp_routed_out_, M, stream_);
+                d_shexp_routed_out_, M, stream_, up_sk_scratch, -1, nullptr);
         }
         if (!routed_w2_fused) {
             launch_rmsnorm_f32(d_moe_out_, bw.routed_norm, d_moe_out_, M, cfg_.moe_latent_dim, cfg_.norm_eps, stream_);
@@ -19228,9 +19258,14 @@ void NemoChonkEngine::run_block_multi(
     bool routed_w2_fused = false;
     if (moe_w2_epilogue_ && M <= 8 && bw.routed_up.is_exl3 &&
         !runtime_lora_effective_active()) {
-        routed_w2_fused = hf::launch_exl3_rmsnorm_linear_f32(
+        const size_t up_sk_avail = kv_prefetch_active_
+            ? kv_prefetch_safe_bottom_
+            : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
+        void* up_sk_scratch = routed_up_sk_scratch_ptr(
+            d_scratch_bf16_, up_sk_avail, M, bw.routed_up.exl3.out_features);
+        routed_w2_fused = hf::launch_exl3_rmsnorm_linear_f32_ex(
             d_moe_out_, bw.routed_norm, cfg_.norm_eps, bw.routed_up.exl3,
-            d_routed_out_, M, stream_);
+            d_routed_out_, M, stream_, up_sk_scratch, -1, nullptr);
     }
     if (routed_w2_fused) {
         if (prof_chunk_active_) prof_mark(kProfNorms);
@@ -21587,9 +21622,14 @@ void NemoChonkEngine::forward_chunk(
             bool routed_w2_fused = false;
             if (moe_w2_epilogue_ && M <= 8 && bw.routed_up.is_exl3 &&
                 !runtime_lora_effective_active()) {
-                routed_w2_fused = hf::launch_exl3_rmsnorm_linear_f32(
+                const size_t up_sk_avail = kv_prefetch_active_
+                    ? kv_prefetch_safe_bottom_
+                    : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
+                void* up_sk_scratch = routed_up_sk_scratch_ptr(
+                    d_scratch_bf16_, up_sk_avail, 1, bw.routed_up.exl3.out_features);
+                routed_w2_fused = hf::launch_exl3_rmsnorm_linear_f32_ex(
                     d_moe_out_, bw.routed_norm, cfg_.norm_eps, bw.routed_up.exl3,
-                    d_routed_out_, 1, stream_);
+                    d_routed_out_, 1, stream_, up_sk_scratch, -1, nullptr);
             }
             if (!routed_w2_fused) {
                 launch_rmsnorm_f32(d_moe_out_, bw.routed_norm, d_moe_out_, 1, cfg_.moe_latent_dim, cfg_.norm_eps, stream_);
@@ -21983,6 +22023,7 @@ void NemoChonkEngine::forward_chunk(
                         x_head, d_argmax_scratch_, d_argmax_, cfg_.vocab_size, H, stream_, mask_reserved_992_995_);
                 }
             }
+            if (prof_chunk_active_) prof_mark(kProfLmHead);
         } else {
             if (do_dbg) dbg_vec("final_x_head", x_head, H);
             if (use_graphs && M == 1) {
@@ -22086,6 +22127,7 @@ void NemoChonkEngine::forward_chunk(
             last_logits_rows_ = n_out;
             last_logits_selected_row_ = 0;
         }
+        if (prof_chunk_active_) prof_mark(kProfLmHead);
         if (return_logits) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
                 h_verify_logits_.data(), d_logits_,
