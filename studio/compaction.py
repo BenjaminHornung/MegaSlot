@@ -598,7 +598,7 @@ class CompactionManager:
         tools: Optional[Sequence[Dict[str, Any]]] = None,
         chat_id: str,
     ) -> Tuple[bool, str]:
-        from studio.megaslot_studio import resolve_effort_params
+        from studio.megaslot_studio import apply_ephemeral_cache_controls, resolve_effort_params
 
         eff_target = str(target_effort or header_effort or "high").strip().lower()
         plan = resolve_effort_params(header_effort, eff_target)
@@ -615,8 +615,9 @@ class CompactionManager:
         }
         payload: Dict[str, Any] = {
             "model": "megaslot",
-            "messages": list(messages),
+            "messages": apply_ephemeral_cache_controls(list(messages), max_breakpoints=4),
             "reasoning_effort": warm_effort,
+            "preserve_thinking": True,
         }
         if tools:
             payload["tools"] = list(tools)
@@ -947,34 +948,51 @@ class CompactionManager:
                 pass
             return {"status": "failed", "reason": str(exc), "job_id": job_id}
 
-    def _chat_tool_flags(self, chat: Dict[str, Any]) -> Tuple[bool, bool]:
+    def _chat_tool_flags(self, chat: Dict[str, Any]) -> Tuple[bool, bool, bool, bool, bool, int]:
         web_mode = str(chat.get("web_mode") or "off").strip().lower()
         web_ever = bool(chat.get("web_tools_ever_enabled")) or (
             web_mode != "off" and self.mcp_enabled
         )
         include_web = bool(self.mcp_enabled and web_ever)
         include_recall = bool(self.enabled and chat.get("compaction_enabled", 1))
-        return include_web, include_recall
+        include_corpus = bool(chat.get("corpus_tools_ever_enabled"))
+        include_table = bool(chat.get("table_tools_ever_enabled"))
+        include_compute = bool(chat.get("compute_tools_ever_enabled"))
+        prompt_ver = int(chat.get("prompt_version") or 1)
+        return include_web, include_recall, include_corpus, include_table, include_compute, prompt_ver
 
     def _build_warm_tools(self, chat: Dict[str, Any]) -> List[Dict[str, Any]]:
-        from studio.mcp_hub import CANONICAL_RECALL_TOOLS, CANONICAL_WEB_TOOLS
+        from studio.corpus import CANONICAL_CORPUS_TOOLS
+        from studio.mcp_hub import CANONICAL_RECALL_TOOLS, CANONICAL_WEB_TOOLS, CANONICAL_WEB_TOOLS_V1
+        from studio.python_sandbox import CANONICAL_COMPUTE_TOOLS
+        from studio.table_engine import CANONICAL_TABLE_TOOLS
 
-        include_web, include_recall = self._chat_tool_flags(chat)
+        include_web, include_recall, include_corpus, include_table, include_compute, prompt_ver = self._chat_tool_flags(chat)
         tools: List[Dict[str, Any]] = []
         if include_web:
-            tools.extend(CANONICAL_WEB_TOOLS)
+            tools.extend(CANONICAL_WEB_TOOLS_V1 if prompt_ver <= 1 else CANONICAL_WEB_TOOLS)
         if include_recall:
             tools.extend(CANONICAL_RECALL_TOOLS)
+        if include_corpus:
+            tools.extend(CANONICAL_CORPUS_TOOLS)
+        if include_table:
+            tools.extend(CANONICAL_TABLE_TOOLS)
+        if include_compute:
+            tools.extend(CANONICAL_COMPUTE_TOOLS)
         return tools
 
     def _assemble_system_content(self, chat: Dict[str, Any]) -> str:
         from studio.system_prompt import build_system_content
 
-        include_web, include_recall = self._chat_tool_flags(chat)
+        include_web, include_recall, include_corpus, include_table, include_compute, prompt_ver = self._chat_tool_flags(chat)
         return build_system_content(
             context_header=str(chat.get("context_header") or ""),
             include_web=include_web,
             include_recall=include_recall,
+            include_corpus=include_corpus,
+            include_table=include_table,
+            include_compute=include_compute,
+            prompt_version=prompt_ver,
             user_prompt=str(chat.get("system_prompt") or ""),
             base_prompt=self.db.get_setting("studio_system_prompt", ""),
         )

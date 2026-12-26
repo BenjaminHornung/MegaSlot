@@ -1,11 +1,13 @@
-"""Safe, offline-first attachment processing for MegaSlot Studio Chat (Stage M1.2).
+"""Safe, offline-first attachment processing for MegaSlot Studio Chat (Stage M1.2 + Block 7B).
 
 Supports:
-  - Images: .png, .jpg, .jpeg, .webp, .gif (magic-byte verified, <= 10 MiB)
-  - Text / Code / Config / Logs: common UTF-8 text extensions
+  - Images: .png, .jpg, .jpeg, .webp, .gif (magic-byte verified, <= 20 MiB)
+  - Text / Code / Config / Logs: common UTF-8 text extensions (<= 100 MiB)
   - Office OOXML/ODF: .docx, .xlsx, .pptx, .odt (pure stdlib zipfile + ElementTree
     with strict zip-bomb guards: max 500 entries, max 20 MiB decompressed XML)
-  - PDF: .pdf (uses fitz / pypdf / pdfplumber if installed locally, else safe fallback)
+  - PDF: .pdf (uses fitz / pypdf / pdfplumber if installed locally, else safe fallback, <= 100 MiB)
+  - Dynamic inline budget scaling with engine `ctx_max` (strictly < 48 MiB JSON payload vs :4481's 64 MiB cap)
+    and lossless Windows-native Block-7B Corpus indexing for large / multi-file uploads.
 """
 
 from __future__ import annotations
@@ -21,9 +23,15 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-MAX_FILE_BYTES = 10 * 1024 * 1024
-MAX_ATTACHMENTS_PER_MSG = 8
+from studio.corpus import build_corpus_manifest_block, normalize_corpus_text
+
+MAX_FILE_BYTES = 100 * 1024 * 1024
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_ATTACHMENTS_PER_MSG = 64
 MAX_EXTRACTED_CHARS = 32_000
+MAX_FULL_TEXT_CHARS = 32_000_000
+MAX_UPSTREAM_INLINE_CHARS = 12_000_000
+DEFAULT_INLINE_CAP_262K = 256_000
 MAX_ZIP_ENTRIES = 500
 MAX_ZIP_DECOMPRESSED_BYTES = 20 * 1024 * 1024
 
@@ -75,6 +83,25 @@ def truncate_text(text: str, limit: int = MAX_EXTRACTED_CHARS) -> Tuple[str, boo
     if len(text) <= limit:
         return text, False
     return text[:limit] + TRUNCATE_NOTICE, True
+
+
+def compute_inline_char_budget(engine_ctx_max: int = 0) -> int:
+    """Compute the per-turn inline attachment character budget scaled to Engine `ctx_max`.
+
+    Matches the Engine Core v6 contract:
+      - At <= 262K ctx: `min(30% * ctx_max * 4 chars, 256_000 chars)` (64K tok floor).
+      - At 1M / 4M native ctx: scales automatically at `30% * ctx_max * 4 chars`,
+        hard-capped at `MAX_UPSTREAM_INLINE_CHARS` (12M chars, safely << 48 MiB JSON
+        vs :4481's 64 MiB HTTP payload limit).
+    """
+    ctx = int(engine_ctx_max or 0)
+    if ctx <= 0:
+        ctx = 262_144
+    ctx = max(65_536, ctx)
+    scaled = int(ctx * 0.30 * 4)
+    if ctx <= 262_144:
+        return min(scaled, DEFAULT_INLINE_CAP_262K)
+    return min(scaled, MAX_UPSTREAM_INLINE_CHARS)
 
 
 def _jpeg_size(data: bytes) -> Tuple[int, int]:
@@ -445,6 +472,10 @@ def process_attachment(filename: str, data: bytes, claimed_mime: str = "") -> Di
 
     # Images: verify magic bytes strictly!
     if ext in IMAGE_EXTS or (claimed_mime or "").lower().startswith("image/"):
+        if len(data) > MAX_IMAGE_BYTES:
+            raise ValueError(
+                f"Image attachment too large ({len(data)} bytes > {MAX_IMAGE_BYTES} bytes limit)"
+            )
         detected = detect_image_mime_and_size(data)
         if detected is None:
             raise ValueError(f"Unsupported or corrupted image file: {clean_name}")
@@ -457,6 +488,8 @@ def process_attachment(filename: str, data: bytes, claimed_mime: str = "") -> Di
             "size_bytes": len(data),
             "sha256": digest,
             "extracted_text": desc,
+            "full_text": "",
+            "full_chars": 0,
             "blob": data,
             "width": width,
             "height": height,
@@ -474,9 +507,10 @@ def process_attachment(filename: str, data: bytes, claimed_mime: str = "") -> Di
             raw_text = _extract_pptx(data)
         else:
             raw_text = _extract_odt(data)
-        text, truncated = truncate_text(raw_text)
+        norm_full = normalize_corpus_text(raw_text)[:MAX_FULL_TEXT_CHARS]
+        text, truncated = truncate_text(norm_full)
         if truncated:
-            warning = "Extracted text truncated at 32K chars"
+            warning = f"Indexed {len(norm_full):,} chars in document corpus (full text via doc_search/doc_read_range)"
         return {
             "filename": clean_name,
             "mime_type": _MIME_BY_EXT.get(ext, "application/octet-stream"),
@@ -484,6 +518,8 @@ def process_attachment(filename: str, data: bytes, claimed_mime: str = "") -> Di
             "size_bytes": len(data),
             "sha256": digest,
             "extracted_text": text,
+            "full_text": norm_full,
+            "full_chars": len(norm_full),
             "blob": data,
             "width": 0,
             "height": 0,
@@ -494,11 +530,12 @@ def process_attachment(filename: str, data: bytes, claimed_mime: str = "") -> Di
     # PDF
     if ext == ".pdf" or (claimed_mime or "").lower() == "application/pdf":
         raw_text, pdf_warn = _extract_pdf(data)
-        text, truncated = truncate_text(raw_text)
+        norm_full = normalize_corpus_text(raw_text)[:MAX_FULL_TEXT_CHARS]
+        text, truncated = truncate_text(norm_full)
         if pdf_warn:
             warning = pdf_warn
         elif truncated:
-            warning = "Extracted text truncated at 32K chars"
+            warning = f"Indexed {len(norm_full):,} chars in document corpus (full text via doc_search/doc_read_range)"
         return {
             "filename": clean_name,
             "mime_type": "application/pdf",
@@ -506,6 +543,8 @@ def process_attachment(filename: str, data: bytes, claimed_mime: str = "") -> Di
             "size_bytes": len(data),
             "sha256": digest,
             "extracted_text": text,
+            "full_text": norm_full,
+            "full_chars": len(norm_full),
             "blob": data,
             "width": 0,
             "height": 0,
@@ -518,9 +557,10 @@ def process_attachment(filename: str, data: bytes, claimed_mime: str = "") -> Di
         if b"\x00" in data[:8192]:
             raise ValueError(f"Binary content rejected for text file: {clean_name}")
         raw_text = data.decode("utf-8", errors="replace")
-        text, truncated = truncate_text(raw_text)
+        norm_full = normalize_corpus_text(raw_text)[:MAX_FULL_TEXT_CHARS]
+        text, truncated = truncate_text(norm_full)
         if truncated:
-            warning = "Extracted text truncated at 32K chars"
+            warning = f"Indexed {len(norm_full):,} chars in document corpus (full text via doc_search/doc_read_range)"
         return {
             "filename": clean_name,
             "mime_type": _MIME_BY_EXT.get(ext, "text/plain"),
@@ -528,6 +568,8 @@ def process_attachment(filename: str, data: bytes, claimed_mime: str = "") -> Di
             "size_bytes": len(data),
             "sha256": digest,
             "extracted_text": text,
+            "full_text": norm_full,
+            "full_chars": len(norm_full),
             "blob": data,
             "width": 0,
             "height": 0,
@@ -606,9 +648,14 @@ def format_attachment_prompt_content(
             desc = ext_text if ext_text else f"{fname} ({mime})"
             image_notes.append(f"[Attached image: {desc}]")
         else:
-            safe_name = fname.replace('"', "'")
-            safe_type = mime.replace('"', "'")
-            doc_blocks.append(f'<attachment name="{safe_name}" type="{safe_type}">\n{ext_text}\n</attachment>')
+            render_mode = str(att.get("render_mode") or "").strip().lower()
+            if render_mode == "manifest":
+                doc_blocks.append(build_corpus_manifest_block(att))
+            else:
+                safe_name = fname.replace('"', "'")
+                safe_type = mime.replace('"', "'")
+                body_text = str(att.get("inline_text") or "") or ext_text
+                doc_blocks.append(f'<attachment name="{safe_name}" type="{safe_type}">\n{body_text}\n</attachment>')
 
     sections: List[str] = []
     if doc_blocks:

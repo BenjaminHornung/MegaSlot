@@ -35,19 +35,19 @@
     </div>
 
     <nav class="tab-rail" role="navigation" aria-label="MegaSlot views">
-      <a class="hw-tab" id="nav-console" data-tab="console" href="http://127.0.0.1:4481/#console" rel="noopener">
+      <a class="hw-tab" id="nav-console" data-tab="console" data-channel-flip="1" href="http://127.0.0.1:4481/#console">
         <span class="tab-pip"></span>CONSOLE (:4481)
       </a>
       <button type="button" class="hw-tab active" data-tab="studio" aria-current="page">
         <span class="tab-pip"></span>STUDIO CHAT
       </button>
-      <a class="hw-tab" id="nav-monitor2" data-tab="monitor2" href="http://127.0.0.1:4481/?mode=monitor2" rel="noopener">
+      <a class="hw-tab" id="nav-monitor2" data-tab="monitor2" data-channel-flip="1" href="http://127.0.0.1:4481/?mode=monitor2">
         <span class="tab-pip"></span>2ND MONITOR
       </a>
-      <a class="hw-tab" id="nav-living" data-tab="living" href="http://127.0.0.1:4481/#living" rel="noopener">
+      <a class="hw-tab" id="nav-living" data-tab="living" data-channel-flip="1" href="http://127.0.0.1:4481/#living">
         <span class="tab-pip"></span>LIVING CORE
       </a>
-      <a class="hw-tab" id="nav-settings" data-tab="settings" href="http://127.0.0.1:4481/#settings" rel="noopener">
+      <a class="hw-tab" id="nav-settings" data-tab="settings" data-channel-flip="1" href="http://127.0.0.1:4481/#settings">
         <span class="tab-pip"></span>SETTINGS
       </a>
     </nav>
@@ -129,6 +129,7 @@
         <div class="crt-toolbar">
           <div class="crt-title-group">
             <button type="button" class="ctl-btn rail-toggle" id="btn-toggle-rail" title="Collapse or expand chat history rail">◧ RAIL</button>
+            <button type="button" class="ctl-btn neutral focus-toolbar-btn" id="btn-focus-toolbar" aria-pressed="false" title="Toggle reading focus mode (Ctrl+Shift+F)">[FOCUS]</button>
             <span class="led g" id="crt-led"></span>
             <span class="tape-glyph" id="tape-glyph" aria-hidden="true">
               <svg class="px tape-rew" width="24" height="14" viewBox="0 0 28 16">
@@ -159,10 +160,12 @@
           </div>
 
           <div class="crt-controls">
+            <div class="crt-tool-packs" id="crt-tool-packs" aria-label="Active tool packs"></div>
+            <button type="button" class="docs-pack-badge" id="btn-docs-badge" hidden title="Open corpus inspector">DOCS</button>
             <div class="ctl-strip" aria-label="Live stream controls">
               <button type="button" class="ctl-btn think" id="btn-force-think" disabled hidden title="Stop thinking and answer now">ANSWER NOW</button>
               <button type="button" class="ctl-btn" id="btn-abort-engine" disabled hidden title="Abort active generation">✂ ABORT</button>
-              <button type="button" class="ctl-btn autoscroll-btn paused" id="btn-autoscroll" hidden title="Jump to latest message">↓ LATEST</button>
+              <button type="button" class="ctl-btn autoscroll-btn paused" id="btn-autoscroll" hidden title="Jump to latest message"><span class="latest-chev" aria-hidden="true">▼</span> LATEST<span class="latest-cnt" id="latest-cnt" hidden></span></button>
             </div>
             <label class="web-pill" title="Web search mode">
               <span class="web-pill-lbl">🌐 WEB:</span>
@@ -173,8 +176,7 @@
                 <option value="ddg">DDG</option>
               </select>
             </label>
-            <button type="button" class="ctl-btn neutral" id="btn-mcp-modal" title="Studio settings">⚙ SETTINGS</button>
-            <button type="button" class="ctl-btn neutral mem-btn" id="btn-toggle-mem" title="Toggle Memory Bank">
+            <button type="button" class="ctl-btn neutral mem-btn" id="btn-toggle-mem" title="Toggle Memory Bank (shortcut: ])">
               <svg class="px mc-icon" id="mc-nav" width="9" height="10" viewBox="0 0 9 10" aria-hidden="true">
                 <path d="M0 0h7v1h1v1h1v8H0z" fill="#5a6675"/>
                 <path d="M2 1h1v2H2zM4 1h1v2H4zM6 1h1v2H6z" fill="#d9b04a"/>
@@ -182,19 +184,49 @@
                 <rect class="mc-lamp" x="5" y="7" width="3" height="2"/>
               </svg>
               MEM <span class="mem-nav-badge" id="mem-nav-badge">0</span></button>
-            <button type="button" class="ctl-btn neutral" id="btn-font-toggle" title="Toggle reading font (MONO / SANS)">FONT: MONO</button>
-            <button type="button" class="ctl-btn neutral" id="btn-chat-size" title="Cycle chat text size (XS / S / M / L)">TEXT: S</button>
-            <button type="button" class="ctl-btn neutral" id="btn-sys-prompt" title="Open System Prompt Editor">SYS</button>
+            <div class="view-pop-wrap">
+              <button type="button" class="ctl-btn neutral" id="btn-view-pop" aria-haspopup="true" aria-expanded="false" title="Theme, Text Size, Font, Focus &amp; System Prompt">VIEW ▾</button>
+              <div class="view-popover" id="view-popover" hidden role="menu" aria-label="Chat view options">
+                <div class="vp-row">
+                  <span class="vp-lbl">THEME</span>
+                  <button type="button" class="ctl-btn neutral" id="btn-chat-theme" title="Toggle chat theme (DARK / LIGHT)">☾ DARK</button>
+                </div>
+                <div class="vp-row">
+                  <span class="vp-lbl">TEXT SIZE</span>
+                  <button type="button" class="ctl-btn neutral" id="btn-chat-size" title="Cycle chat text size (XS / S / M / L)">TEXT: S</button>
+                </div>
+                <div class="vp-row">
+                  <span class="vp-lbl">FONT</span>
+                  <button type="button" class="ctl-btn neutral" id="btn-font-toggle" title="Toggle reading font (MONO / SANS)">FONT: MONO</button>
+                </div>
+                <div class="vp-row">
+                  <span class="vp-lbl">FOCUS</span>
+                  <button type="button" class="ctl-btn neutral" id="btn-focus-toggle" title="Hide topbar &amp; side rails (/focus)">⛶ FOCUS: OFF</button>
+                </div>
+                <div class="vp-row">
+                  <span class="vp-lbl">PROMPT</span>
+                  <button type="button" class="ctl-btn neutral" id="btn-sys-prompt" title="Open System Prompt Editor">SYS PROMPT</button>
+                </div>
+              </div>
+            </div>
+            <button type="button" class="ctl-btn neutral" id="btn-mcp-modal" title="Studio settings">⚙</button>
           </div>
         </div>
 
         <!-- Hidden compatibility shell (editor now lives in #sys-prompt-modal) -->
         <div class="sys-drawer" id="sys-drawer" hidden></div>
 
-        <!-- Transcript Viewport (Stable Block-Frozen Streaming) -->
+        <!-- Transcript Viewport (Stable Block-Frozen Streaming + On-the-Fly Archive Scroll-Up) -->
         <div class="chat-scroll" id="chat-scroll" role="log">
+          <button type="button" class="sticky-prompt-bar" id="sticky-prompt-bar" hidden title="Scroll to the user prompt"></button>
           <div class="empty-crt" id="empty-state">What are you working on?</div>
+          <div class="history-load-bar" id="history-load-bar" hidden>
+            <button type="button" class="history-load-btn" id="btn-load-older">[↑ LOAD OLDER ARCHIVED MESSAGES]</button>
+          </div>
           <div class="msg-list" id="msg-list"></div>
+          <div class="history-load-bar bottom" id="history-jump-latest-bar" hidden>
+            <button type="button" class="history-load-btn" id="btn-jump-latest">[↓ RETURN TO LATEST MESSAGES]</button>
+          </div>
         </div>
 
         <!-- Composer Bar (Dark SNES .chat-pill controls, zero white spinners) -->
@@ -210,7 +242,7 @@
                   <button type="button" data-effort="low" title="Think briefly">LOW</button>
                   <button type="button" data-effort="high" class="active" title="Think it through">HIGH</button>
                   <button type="button" data-effort="max" title="Think as deeply as possible">MAX</button>
-                  <button type="button" data-effort="persist" title="Keep working on hard problems">
+                  <button type="button" data-effort="persist" title="Adaptive: quick questions answer fast, hard problems think deeply with optional MAX RUN time budget">
                     <svg class="px persist-flame-ico" width="7" height="9" viewBox="0 0 4 5" aria-hidden="true">
                       <rect x="1" y="0" width="2" height="1" fill="#ffd97d"/>
                       <rect x="0" y="1" width="4" height="2" fill="#ff7b29"/>
@@ -230,6 +262,13 @@
               </div>
               <span class="cache-badge ok" id="cache-badge"></span>
             </div>
+
+            <span class="composer-inline-status">
+              <span id="status-msg" class="toast" role="status" aria-live="polite"></span>
+              <span id="runtime-countdown-pill" class="runtime-pill" hidden><svg class="px hg-svg" width="9" height="11" viewBox="0 0 6 7" aria-hidden="true"><rect x="0" y="0" width="6" height="1" fill="currentColor"/><rect x="1" y="1" width="4" height="1" fill="#ffd97d"/><rect x="2" y="2" width="2" height="1" fill="#f2b43b"/><rect x="2" y="3" width="2" height="1" fill="currentColor"/><rect x="2" y="4" width="2" height="1" fill="#f2b43b"/><rect x="1" y="5" width="4" height="1" fill="#ffd97d"/><rect x="0" y="6" width="6" height="1" fill="currentColor"/></svg><span id="runtime-pill-txt">MAX RUN 05:00</span></span>
+              <span id="persist-live-pill" class="persist-live-pill" hidden></span>
+              <button type="button" id="btn-persist-finish-now" class="ctl-btn persist-finish-btn" hidden title="Beste bisherige Antwort sofort abschließen">JETZT FERTIGSTELLEN</button>
+            </span>
 
             <div class="composer-right-pills">
               <div class="chat-pill maxrun-pill" role="group" aria-label="Max runtime limit">
@@ -266,6 +305,7 @@
             </div>
           </div>
 
+          <div class="mounted-folders-bar" id="mounted-folders-bar" hidden></div>
           <div class="pending-attachments" id="pending-attachments" hidden></div>
 
           <div class="composer-input-row">
@@ -276,7 +316,7 @@
               multiple
               accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.docx,.xlsx,.pptx,.odt,.txt,.md,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.xml,.html,.css,.js,.ts,.tsx,.jsx,.py,.c,.cpp,.h,.hpp,.cu,.cuh,.rs,.go,.java,.cs,.sql,.sh,.ps1,.log,.diff,.patch,.ini,.cfg"
             >
-            <button type="button" class="attach-btn" id="btn-attach" title="Attach documents or images (max 8, 10 MiB each)">+</button>
+            <button type="button" class="attach-btn" id="btn-attach" title="Attach documents or images (max 64 files · 100 MiB docs / 20 MiB images)">+</button>
             <textarea
               id="composer-input"
               class="composer-textarea"
@@ -289,13 +329,6 @@
             <button type="button" class="send-btn stop" id="btn-stop" hidden>■ STOP</button>
           </div>
         </div>
-      </div>
-
-      <div class="status-strip">
-        <span class="status-left">
-          <span id="status-msg" class="toast" role="status" aria-live="polite"></span>
-          <span id="runtime-countdown-pill" class="runtime-pill" hidden>MAX RUN 05:00</span>
-        </span>
       </div>
     </section>
 
@@ -377,16 +410,57 @@
         </div>
 
         <div class="hud-row-ctx">
+          <svg class="px hud-ctx-heart" id="hud-ctx-heart" width="11" height="9" viewBox="0 0 7 6" hidden aria-hidden="true">
+            <rect x="1" y="0" width="2" height="1" fill="#ef5350"/><rect x="4" y="0" width="2" height="1" fill="#ef5350"/>
+            <rect x="0" y="1" width="7" height="2" fill="#ef5350"/><rect x="1" y="1" width="1" height="1" fill="#ffd97d"/>
+            <rect x="1" y="3" width="5" height="1" fill="#ef5350"/><rect x="2" y="4" width="3" height="1" fill="#ef5350"/><rect x="3" y="5" width="1" height="1" fill="#ef5350"/>
+          </svg>
           <span class="hud-lbl">CTX</span>
           <div class="hud-bar-track ctx">
-            <div class="hud-bar-fill ctx" id="hud-ctx-fill"></div>
+            <div class="hud-bar-fill ctx" id="hud-ctx-fill" style="background:#2aa898;"></div>
+            <div class="ctx-compact-mark" title="PERSIST auto-compaction threshold (75%)" aria-hidden="true"></div>
+            <div class="hud-ctx-headroom" title="Output headroom (10%)" aria-hidden="true"></div>
+            <div class="hud-ctx-bust-tick" id="hud-ctx-bust-tick" hidden title="Prefix cache break point"></div>
           </div>
           <span class="hud-ctx-txt" id="hud-ctx-txt">—</span>
+        </div>
+        <div class="hud-ctx-legend" aria-hidden="true">
+          <span><span class="hud-ctx-dot" style="background:#485360;"></span>Sys</span>
+          <span><span class="hud-ctx-dot" style="background:#c98c1c;"></span>Tools</span>
+          <span><span class="hud-ctx-dot" style="background:#2aa898;"></span>Chat</span>
+          <span style="margin-left:auto;color:#f2b43b;">│75% Archiv</span>
+        </div>
+        <div class="hud-compact-hint" id="hud-compact-hint" hidden>
+          <span>Context high</span>
+          <button type="button" class="hud-compact-btn" id="btn-hud-compact">/compact</button>
         </div>
 
         <div class="hud-row-cache">
           <span class="hud-lbl">CACHE</span>
-          <span class="hud-cache-badge muted" id="hud-cache-badge">NEW</span>
+          <span class="hud-cache-wrap">
+            <svg class="px hud-bust-cart" id="hud-bust-cart" width="16" height="14" viewBox="0 0 13 11" hidden aria-hidden="true">
+              <rect x="0" y="1" width="13" height="10" fill="#2b3340"/><rect x="1" y="2" width="11" height="8" fill="#b8b5ab"/>
+              <rect x="2" y="3" width="9" height="4" fill="#2e5ea8"/>
+              <g class="crack-bolt"><path d="M7 1h1v2h-1v1h-1v2h1v1h-1v3h-1v-3h1v-1h-1v-2h1v-1h1z" fill="#ef5350"/><rect x="6" y="4" width="1" height="1" fill="#ffd97d"/></g>
+            </svg>
+            <span class="hud-cache-coin" id="hud-cache-coin" aria-hidden="true">
+              <svg class="px" width="9" height="9" viewBox="0 0 8 8"><rect x="2" y="0" width="4" height="8" fill="#d99a26"/><rect x="1" y="1" width="6" height="6" fill="#f2b43b"/><rect x="2" y="1" width="4" height="6" fill="#ffd97d"/><rect x="3" y="2" width="1" height="4" fill="#fff"/></svg>
+              <span id="hud-cache-coin-txt">+0</span>
+            </span>
+            <span class="hud-cache-badge muted" id="hud-cache-badge">NEW</span>
+          </span>
+        </div>
+
+        <div class="hud-smpte-overlay" id="hud-smpte-overlay" hidden aria-hidden="true">
+          <div class="smpte-top">
+            <div style="background:#b4b4b4;"></div><div style="background:#c4c41e;"></div><div style="background:#1ec4c4;"></div>
+            <div style="background:#1ec41e;"></div><div style="background:#c41ec4;"></div><div style="background:#c41e1e;"></div><div style="background:#1e1ec4;"></div>
+          </div>
+          <div class="smpte-bot">
+            <div style="background:#1e1ec4;"></div><div style="background:#111;"></div><div style="background:#c41ec4;"></div>
+            <div style="background:#111;"></div><div style="background:#1ec4c4;"></div><div style="background:#111;"></div><div style="background:#b4b4b4;"></div>
+          </div>
+          <div class="smpte-badge">NO SIGNAL</div>
         </div>
 
         <div class="hud-row-gpu" id="hud-gpu-row" data-rpm="off">
@@ -439,7 +513,13 @@
 
         <div class="mem-body" id="mem-list-body">
           <div class="mem-empty">
-            <div class="mem-empty-title">No notes yet</div>
+            <svg class="px mem-empty-card-svg" width="38" height="34" viewBox="0 0 22 20" aria-hidden="true">
+              <rect x="2" y="13" width="18" height="6" fill="#232b36"/><rect x="4" y="15" width="14" height="2" fill="#090c10"/>
+              <path d="M5 1h10l2 2v9H5z" fill="#6b7788"/><path d="M6 2h8l2 2v7H6z" fill="#8f9cad"/>
+              <rect x="7" y="3" width="2" height="2" fill="#d9b04a"/><rect x="10" y="3" width="2" height="2" fill="#d9b04a"/><rect x="13" y="3" width="2" height="2" fill="#d9b04a"/>
+              <rect x="7" y="6" width="8" height="4" fill="#1b232e"/><rect x="8" y="7" width="4" height="1" fill="#6ef785"/>
+            </svg>
+            <div class="mem-empty-title">INSERT MEMORY CARD<span class="mem-empty-cur" aria-hidden="true"></span></div>
           </div>
         </div>
       </div>
@@ -455,6 +535,13 @@
       <button type="button" class="ctl-btn neutral" id="btn-mcp-close">✕ CLOSE</button>
     </div>
     <div class="mcp-modal-body">
+      <div class="mcp-row mcp-toggle-row">
+        <span class="mcp-lbl">CHAT THEME</span>
+        <div class="effort-seg chat-size-seg" id="settings-chat-theme-seg" role="group" aria-label="Chat theme">
+          <button type="button" data-chat-theme-opt="dark" class="active">DARK</button>
+          <button type="button" data-chat-theme-opt="light">LIGHT</button>
+        </div>
+      </div>
       <div class="mcp-row mcp-toggle-row">
         <span class="mcp-lbl">CHAT TEXT SIZE</span>
         <div class="effort-seg chat-size-seg" id="settings-chat-size-seg" role="group" aria-label="Chat text size">
@@ -481,8 +568,8 @@
         </div>
       </div>
       <div class="mcp-row mcp-toggle-row">
-        <span class="mcp-lbl">Images in results</span>
-        <button type="button" class="ctl-btn neutral" id="btn-auto-img-toggle">CLICK TO LOAD</button>
+        <span class="mcp-lbl">Search photos (verified)</span>
+        <button type="button" class="ctl-btn ok" id="btn-auto-img-toggle">ON</button>
       </div>
       <div class="mcp-row">
         <div class="mcp-toggle-row" style="display:flex;align-items:center;justify-content:space-between;">
@@ -502,6 +589,39 @@
       <div class="mcp-row mcp-toggle-row">
         <span class="mcp-lbl">PIXEL FX ANIMATIONS</span>
         <button type="button" class="ctl-btn ok dip-ctl" id="btn-pixel-fx-toggle" title="Toggle retro pixel-art animations">ON</button>
+      </div>
+      <div class="mcp-divider"></div>
+      <div class="mcp-row" id="settings-storage-section">
+        <div class="mcp-toggle-row" style="display:flex;align-items:center;justify-content:space-between;">
+          <span class="mcp-lbl">STORAGE &amp; PER-CHAT ARCHIVES</span>
+          <span class="mcp-badge" id="storage-ratio-badge">LZMA2</span>
+        </div>
+        <div class="storage-stats-box" id="storage-stats-line">Loading storage telemetry…</div>
+      </div>
+      <div class="mcp-row">
+        <label class="mcp-lbl" for="storage-archive-dir">Archive folder (<code>.msarc</code> per chat)</label>
+        <input type="text" id="storage-archive-dir" class="mcp-input" placeholder="e.g. D:\MegaSlot\Archives" spellcheck="false">
+        <label class="storage-check-lbl">
+          <input type="checkbox" id="storage-move-existing" checked>
+          <span>Move existing chat archives to new folder immediately</span>
+        </label>
+      </div>
+      <div class="mcp-row">
+        <label class="mcp-lbl" for="storage-db-path">Index database (<code>studio.db</code>)</label>
+        <input type="text" id="storage-db-path" class="mcp-input" placeholder="e.g. D:\MegaSlot\studio.db" spellcheck="false">
+        <span class="storage-hint" id="storage-db-restart-note" hidden>Database path changed — restart Studio to switch to the copied DB.</span>
+      </div>
+      <div class="mcp-row mcp-toggle-row">
+        <span class="mcp-lbl">ARCHIVE COMPRESSION</span>
+        <div class="effort-seg chat-size-seg" id="settings-comp-profile-seg" role="group" aria-label="Archive compression level">
+          <button type="button" data-comp-profile="extreme" class="active" title="Maximum LZMA2 compression">MAX</button>
+          <button type="button" data-comp-profile="balanced" title="Balanced LZMA2 compression">BALANCED</button>
+          <button type="button" data-comp-profile="fast" title="Fast zlib compression">FAST</button>
+        </div>
+      </div>
+      <div class="storage-actions-row">
+        <button type="button" class="ctl-btn ok" id="btn-storage-save">SAVE PATHS</button>
+        <button type="button" class="ctl-btn neutral" id="btn-storage-archive-all" title="Compress all existing attachments, chunks, and older messages into per-chat .msarc archives and shrink SQLite">ARCHIVE &amp; SHRINK NOW</button>
       </div>
       <div class="eeprom-strip" id="settings-eeprom-bar" aria-hidden="true">
         <span class="eeprom-lbl">EEPROM</span>
@@ -559,17 +679,75 @@
   </div>
 </div>
 
+<!-- Answer Version A/B Comparison (local versions endpoint, offline Markdown rendering) -->
+<div class="lightbox-backdrop" id="version-compare-modal" hidden role="dialog" aria-modal="true" aria-label="Answer version comparison">
+  <div class="lightbox-box version-compare-box bevel-out">
+    <div class="lightbox-hd">
+      <span>VERSION COMPARE</span>
+      <button type="button" class="ctl-btn neutral" id="btn-version-compare-close">✕ CLOSE</button>
+    </div>
+    <div class="version-compare-body">
+      <div class="version-compare-controls" id="version-compare-controls"></div>
+      <div class="version-compare-delta" id="version-compare-delta"></div>
+      <div class="version-compare-grid">
+        <section class="version-compare-column">
+          <div class="version-compare-label" id="version-compare-label-a">Version A</div>
+          <div class="version-compare-content" id="version-compare-content-a"></div>
+        </section>
+        <section class="version-compare-column">
+          <div class="version-compare-label" id="version-compare-label-b">Version B</div>
+          <div class="version-compare-content" id="version-compare-content-b"></div>
+        </section>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Corpus Inspector Modal (read-only GET /api/chats/<id>/corpus, opened via /docs) -->
+<div class="lightbox-backdrop" id="corpus-modal" hidden role="dialog" aria-modal="true" aria-label="Corpus inspector">
+  <div class="lightbox-box corpus-modal-box bevel-out">
+    <div class="lightbox-hd">
+      <div class="sys-modal-hd-left">
+        <span>CORPUS INSPECTOR</span>
+        <span class="sys-scope-pill">THIS CHAT ONLY · READ-ONLY</span>
+      </div>
+      <button type="button" class="ctl-btn neutral" id="btn-corpus-modal-close">✕ CLOSE</button>
+    </div>
+    <div class="corpus-modal-body">
+      <div class="corpus-totals" id="corpus-totals"></div>
+      <div class="corpus-folders" id="corpus-folders"></div>
+      <table class="corpus-table">
+        <thead>
+          <tr><th>Document</th><th>Source</th><th>Chunks</th><th>32K blocks</th><th>Size</th><th>Est. tokens</th></tr>
+        </thead>
+        <tbody id="corpus-doc-rows"></tbody>
+      </table>
+      <div class="corpus-empty" id="corpus-empty" hidden>No documents indexed in this chat yet. Upload a document or mount a folder with /folder.</div>
+    </div>
+  </div>
+</div>
+
 <!-- Image Lightbox Modal (100% local /api/attachments/<id>, zero external requests) -->
 <div class="lightbox-backdrop" id="img-lightbox" hidden role="dialog" aria-modal="true" aria-label="Image preview">
   <div class="lightbox-box bevel-out">
     <div class="lightbox-hd">
       <span id="lightbox-title">IMAGE PREVIEW</span>
-      <button type="button" class="ctl-btn neutral" id="btn-lightbox-close">✕ CLOSE</button>
+      <div class="lightbox-hd-actions">
+        <a class="ctl-btn neutral" id="lightbox-source-link" href="#" target="_blank" rel="noopener noreferrer" hidden title="Open original source page">OPEN SOURCE ↗</a>
+        <button type="button" class="ctl-btn neutral" id="btn-lightbox-scale" hidden title="Toggle 100% natural size vs Fit">FIT</button>
+        <button type="button" class="ctl-btn neutral" id="btn-lightbox-close">✕ CLOSE</button>
+      </div>
     </div>
-    <div class="lightbox-body">
+    <div class="lightbox-body" id="lightbox-body">
       <img id="lightbox-img" alt="Attached image preview">
     </div>
   </div>
+</div>
+
+<!-- F8 CRT Channel-Flip Overlay (Same-tab switch between :4482 and :4481) -->
+<div class="ch-flip-overlay" id="ch-flip-overlay" hidden aria-hidden="true">
+  <div class="ch-flip-noise"></div>
+  <div class="ch-flip-line"></div>
 </div>
 
 <script src="/static/vendor/markdown-it.min.js"></script>

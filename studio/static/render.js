@@ -39,6 +39,48 @@
   ]);
 
   const CHART_PALETTE = ['#39d353', '#58a6ff', '#f2c14e', '#ff6b6b', '#b388ff', '#26c6da', '#ff9f43', '#9be9a8'];
+  const CHART_PALETTE_LIGHT = ['#16a34a', '#2563eb', '#d97706', '#dc2626', '#7c3aed', '#0891b2', '#ea580c', '#059669'];
+
+  function getChartColors(theme) {
+    if (theme === 'light') {
+      return {
+        bg: '#ffffff',
+        border: '#cbd5e1',
+        title: '#0f172a',
+        muted: '#475569',
+        label: '#1e293b',
+        value: '#0f172a',
+        grid: '#e2e8f0',
+        zeroGrid: '#94a3b8',
+        axis: '#64748b',
+        trackBg: '#f1f5f9',
+        trackBorder: '#cbd5e1',
+        rowSep: '#e2e8f0',
+        highlight: '#ffffff',
+        highlightOp: '0.45',
+        pieStroke: '#ffffff',
+        palette: CHART_PALETTE_LIGHT
+      };
+    }
+    return {
+      bg: '#0d1116',
+      border: '#2c3745',
+      title: '#e6edea',
+      muted: '#8fa49c',
+      label: '#dce5e1',
+      value: '#e6edea',
+      grid: '#1f2833',
+      zeroGrid: '#495a6b',
+      axis: '#3c4c5e',
+      trackBg: '#151c25',
+      trackBorder: '#232e3b',
+      rowSep: '#171f28',
+      highlight: '#ffffff',
+      highlightOp: '0.32',
+      pieStroke: '#0d1116',
+      palette: CHART_PALETTE
+    };
+  }
 
   const SVG_PURIFY_CONFIG = {
     USE_PROFILES: { svg: true, svgFilters: true },
@@ -111,7 +153,10 @@
     if (!t) return false;
     if (/^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(t)) return true;
     if (/^blob:/i.test(t)) return true;
-    if (/^\/(?!\/)/.test(t)) return true;
+    // Strict allowlist: ONLY local attachment IDs and server-registered chat images.
+    // Never accept arbitrary relative paths (blocks zero-click /api/image-proxy?url=... leaks).
+    if (/^\/api\/attachments\/[A-Za-z0-9_-]+$/.test(t)) return true;
+    if (/^\/api\/img\/[A-Za-z0-9_-]+\/\d+(?:\?cache_only=1)?$/.test(t)) return true;
     return false;
   }
 
@@ -577,6 +622,7 @@
                   '<button type="button" class="code-btn diag-mode-btn active" data-diagram-mode="visual">' + (isChart ? 'CHART' : 'DIAGRAM') + '</button>' +
                   '<button type="button" class="code-btn diag-mode-btn" data-diagram-mode="code">' + (isChart ? 'JSON' : 'CODE') + '</button>' +
                 '</span>' +
+                '<button type="button" class="code-btn" data-scale-diagram="1" title="Toggle readable 1:1 vs Fit width" hidden>[FIT]</button>' +
                 '<button type="button" class="code-btn" data-zoom-diagram="1" hidden>[ZOOM]</button>' +
                 '<button type="button" class="code-btn" data-png-diagram="1" title="Export crisp high-DPI PNG" hidden>[PNG]</button>' +
                 '<button type="button" class="code-btn" data-copy-diagram="1">[COPY]</button>' +
@@ -612,7 +658,7 @@
       const autoCollapse = lineCount > 30;
       const colLabel = autoCollapse ? ('[EXPAND ' + lineCount + ' LINES]') : '[COLLAPSE]';
       return (
-        '<div class="code-card' + (autoCollapse ? ' is-collapsed' : '') + '" data-lang="' + escHtml(lang) + '" data-line-count="' + lineCount + '">' +
+        '<div class="code-card' + (autoCollapse ? ' is-collapsed is-auto-collapsed' : '') + '" data-lang="' + escHtml(lang) + '" data-line-count="' + lineCount + '">' +
           '<div class="code-card-hd">' +
             '<span class="code-lang">' + escHtml(dispLang) + (lineCount > 0 ? (' · ' + lineCount + 'L') : '') + '</span>' +
             '<div class="code-actions">' +
@@ -662,65 +708,303 @@
   }
 
   // ---- Offline Mermaid (11.x, strict, htmlLabels:false) + Zero-Dep Pixel CRT SVG Charts ----
-  let mermaidInited = false;
+  let currentTheme = 'dark';
+  let mermaidInitedTheme = '';
   let mermaidSeq = 0;
   let mermaidQueue = Promise.resolve();
   const mermaidCache = new Map();
   const MERMAID_CACHE_MAX = 64;
 
+  function buildMermaidThemeConfig(theme) {
+    const isLight = theme === 'light';
+    const mono = 'ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace';
+    const darkScales = ['#1e3a5f', '#1a4731', '#4a2554', '#523a18', '#1b4956', '#54262b', '#2d3561', '#2f4a22', '#52301b', '#22454c', '#452b4a', '#443e1b'];
+    const darkPeers = ['#61a5ff', '#39d353', '#d896ff', '#f2c14e', '#4dd0e1', '#ff8a80', '#9fa8da', '#81c784', '#ffab66', '#4db6ac', '#ce93d8', '#ffd54f'];
+    const lightScales = ['#dbeafe', '#bbf7d0', '#e9d5ff', '#fde68a', '#bae6fd', '#fecaca', '#c7d2fe', '#dcfce7', '#fed7aa', '#99f6e4', '#f5d0fe', '#fef08a'];
+    const lightPeers = ['#1d4ed8', '#15803d', '#7e22ce', '#b45309', '#0369a1', '#b91c1c', '#4338ca', '#166534', '#c2410c', '#0f766e', '#86198f', '#a16207'];
+    const scales = isLight ? lightScales : darkScales;
+    const peers = isLight ? lightPeers : darkPeers;
+    const labelColor = isLight ? '#111827' : '#f2f7f4';
+    const vars = isLight ? {
+      darkMode: false,
+      background: '#ffffff',
+      primaryColor: '#e0edff',
+      primaryTextColor: '#111827',
+      primaryBorderColor: '#2563eb',
+      secondaryColor: '#dcfce7',
+      secondaryTextColor: '#111827',
+      secondaryBorderColor: '#16a34a',
+      tertiaryColor: '#fef3c7',
+      tertiaryTextColor: '#111827',
+      tertiaryBorderColor: '#d97706',
+      lineColor: '#334155',
+      textColor: '#111827',
+      mainBkg: '#f1f5f9',
+      nodeBorder: '#2563eb',
+      clusterBkg: '#f8fafc',
+      clusterBorder: '#64748b',
+      defaultLinkColor: '#334155',
+      titleColor: '#0f172a',
+      edgeLabelBackground: '#ffffff',
+      actorBkg: '#e0edff',
+      actorBorder: '#2563eb',
+      actorTextColor: '#111827',
+      actorLineColor: '#475569',
+      signalColor: '#1e293b',
+      signalTextColor: '#111827',
+      labelBoxBkgColor: '#f1f5f9',
+      labelBoxBorderColor: '#d97706',
+      labelTextColor: '#111827',
+      loopTextColor: '#b45309',
+      noteBkgColor: '#fef3c7',
+      noteBorderColor: '#d97706',
+      noteTextColor: '#111827',
+      fontFamily: mono,
+      fontSize: '13.5px'
+    } : {
+      darkMode: true,
+      background: '#12161b',
+      primaryColor: '#1c2d40',
+      primaryTextColor: '#f2f7f4',
+      primaryBorderColor: '#39d353',
+      secondaryColor: '#183446',
+      secondaryTextColor: '#f2f7f4',
+      secondaryBorderColor: '#61a5ff',
+      tertiaryColor: '#302514',
+      tertiaryTextColor: '#f2f7f4',
+      tertiaryBorderColor: '#f2c14e',
+      lineColor: '#79b8ff',
+      textColor: '#f2f7f4',
+      mainBkg: '#1c2d40',
+      nodeBorder: '#39d353',
+      clusterBkg: '#131b25',
+      clusterBorder: '#61a5ff',
+      defaultLinkColor: '#79b8ff',
+      titleColor: '#f4f9f6',
+      edgeLabelBackground: '#12161b',
+      actorBkg: '#1c2d40',
+      actorBorder: '#39d353',
+      actorTextColor: '#f2f7f4',
+      actorLineColor: '#79b8ff',
+      signalColor: '#e6edea',
+      signalTextColor: '#f2f7f4',
+      labelBoxBkgColor: '#1c2d40',
+      labelBoxBorderColor: '#f2c14e',
+      labelTextColor: '#f2f7f4',
+      loopTextColor: '#ffd97d',
+      noteBkgColor: '#302514',
+      noteBorderColor: '#f2c14e',
+      noteTextColor: '#f2f7f4',
+      fontFamily: mono,
+      fontSize: '13.5px'
+    };
+    for (let i = 0; i < 12; i++) {
+      vars['cScale' + i] = scales[i];
+      vars['cScalePeer' + i] = peers[i];
+      vars['cScaleInv' + i] = peers[i];
+      vars['cScaleLabel' + i] = labelColor;
+    }
+    return {
+      startOnLoad: false,
+      securityLevel: 'strict',
+      htmlLabels: false,
+      flowchart: { htmlLabels: false },
+      theme: 'base',
+      themeVariables: vars,
+      fontFamily: mono
+    };
+  }
+
   function ensureMermaidInit() {
-    if (mermaidInited) return true;
+    if (mermaidInitedTheme === currentTheme) return true;
     if (!global.mermaid || typeof global.mermaid.initialize !== 'function') return false;
     try {
-      global.mermaid.initialize({
-        startOnLoad: false,
-        securityLevel: 'strict',
-        htmlLabels: false,
-        flowchart: { htmlLabels: false },
-        theme: 'dark',
-        themeVariables: {
-          darkMode: true,
-          background: '#12161b',
-          primaryColor: '#1a232e',
-          primaryTextColor: '#e6edea',
-          primaryBorderColor: '#39d353',
-          secondaryColor: '#162230',
-          secondaryTextColor: '#e6edea',
-          secondaryBorderColor: '#58a6ff',
-          tertiaryColor: '#241f14',
-          tertiaryTextColor: '#e6edea',
-          tertiaryBorderColor: '#f2c14e',
-          lineColor: '#58a6ff',
-          textColor: '#e6edea',
-          mainBkg: '#1a232e',
-          nodeBorder: '#39d353',
-          clusterBkg: '#121a24',
-          clusterBorder: '#58a6ff',
-          defaultLinkColor: '#58a6ff',
-          titleColor: '#e6edea',
-          edgeLabelBackground: '#12161b',
-          actorBkg: '#1a232e',
-          actorBorder: '#39d353',
-          actorTextColor: '#e6edea',
-          actorLineColor: '#58a6ff',
-          signalColor: '#e6edea',
-          signalTextColor: '#e6edea',
-          labelBoxBkgColor: '#1a232e',
-          labelBoxBorderColor: '#f2c14e',
-          labelTextColor: '#e6edea',
-          loopTextColor: '#f2c14e',
-          noteBkgColor: '#241f14',
-          noteBorderColor: '#f2c14e',
-          noteTextColor: '#e6edea',
-          fontFamily: 'ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace',
-          fontSize: '13px'
-        },
-        fontFamily: 'ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace'
-      });
-      mermaidInited = true;
+      global.mermaid.initialize(buildMermaidThemeConfig(currentTheme));
+      mermaidInitedTheme = currentTheme;
       return true;
     } catch (_) {
       return false;
+    }
+  }
+
+  function parseColorLuminance(raw) {
+    if (!raw) return null;
+    const s = String(raw).trim().toLowerCase();
+    if (!s || s === 'none' || s === 'transparent' || s === 'currentcolor' || s.startsWith('url(')) return null;
+    let r = 0, g = 0, b = 0;
+    if (s === 'black') { r = 0; g = 0; b = 0; }
+    else if (s === 'white') { r = 255; g = 255; b = 255; }
+    else if (s.startsWith('#')) {
+      const hex = s.slice(1);
+      if (hex.length === 3) {
+        r = parseInt(hex[0] + hex[0], 16);
+        g = parseInt(hex[1] + hex[1], 16);
+        b = parseInt(hex[2] + hex[2], 16);
+      } else if (hex.length === 6) {
+        r = parseInt(hex.slice(0, 2), 16);
+        g = parseInt(hex.slice(2, 4), 16);
+        b = parseInt(hex.slice(4, 6), 16);
+      } else return null;
+    } else {
+      const m = s.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/);
+      if (!m) return null;
+      r = Number(m[1]); g = Number(m[2]); b = Number(m[3]);
+    }
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  }
+
+  // Automatic SVG contrast guard for Mermaid (prevents black-on-dark timeline boxes/axes & white-on-light text!)
+  function normalizeMermaidSvgContrast(svgEl, theme) {
+    if (!svgEl) return;
+    const isLight = theme === 'light';
+    const wantText = isLight ? '#111827' : '#f2f7f4';
+    const wantStroke = isLight ? '#334155' : '#79b8ff';
+    // 1. Lift pitch-black filled timeline/section boxes in dark mode so every box has clear hue & contrast.
+    if (!isLight) {
+      svgEl.querySelectorAll('rect, path.node-bkg, polygon').forEach(function (el) {
+        const fill = el.getAttribute('fill') || (el.style && el.style.fill) || '';
+        const lum = parseColorLuminance(fill);
+        if (lum !== null && lum < 0.045) {
+          el.setAttribute('fill', '#1e3550');
+          if (el.style) el.style.fill = '#1e3550';
+        }
+      });
+    }
+    // 2. Ensure every text / tspan is clearly legible against dark or light surface.
+    svgEl.querySelectorAll('text, tspan').forEach(function (el) {
+      let rawFill = el.getAttribute('fill') || (el.style && el.style.fill) || '';
+      if (!rawFill && el.tagName.toLowerCase() === 'text') {
+        try { rawFill = getComputedStyle(el).fill || ''; } catch (_) {}
+      }
+      const lum = parseColorLuminance(rawFill);
+      if (lum === null) return;
+      if (!isLight && lum < 0.42) {
+        el.setAttribute('fill', wantText);
+        if (el.style) el.style.fill = wantText;
+      } else if (isLight && lum > 0.34) {
+        el.setAttribute('fill', wantText);
+        if (el.style) el.style.fill = wantText;
+      }
+    });
+    // 2b. Per-node APCA/OKLCH luminance crossover (Y > 0.36): guarantees readable ink on LLM custom `style`/`classDef` fills!
+    svgEl.querySelectorAll('g.node').forEach(function (node) {
+      const shape = node.querySelector('rect, polygon, circle, ellipse, path');
+      if (!shape) return;
+      let fill = shape.getAttribute('fill') || (shape.style && shape.style.fill) || '';
+      if (!fill || fill === 'none') {
+        try { fill = getComputedStyle(shape).fill || ''; } catch (_) {}
+      }
+      const lum = parseColorLuminance(fill);
+      if (lum === null) return;
+      const safeInk = lum > 0.36 ? '#0f1b2d' : '#f2f7f4';
+      node.querySelectorAll('text, tspan, .nodeLabel, foreignObject div, foreignObject span').forEach(function (el) {
+        el.setAttribute('fill', safeInk);
+        if (el.style) {
+          el.style.fill = safeInk;
+          el.style.color = safeInk;
+        }
+      });
+    });
+    // 3. Ensure timeline axis lines & arrows never disappear as black-on-dark or white-on-light.
+    svgEl.querySelectorAll('line, path, polyline').forEach(function (el) {
+      const rawStroke = el.getAttribute('stroke') || (el.style && el.style.stroke) || '';
+      const lum = parseColorLuminance(rawStroke);
+      if (lum === null) return;
+      if (!isLight && lum < 0.16) {
+        el.setAttribute('stroke', wantStroke);
+        if (el.style) el.style.stroke = wantStroke;
+      } else if (isLight && lum > 0.84) {
+        el.setAttribute('stroke', wantStroke);
+        if (el.style) el.style.stroke = wantStroke;
+      }
+    });
+    svgEl.querySelectorAll('marker path, marker polygon').forEach(function (el) {
+      const rawFill = el.getAttribute('fill') || (el.style && el.style.fill) || '';
+      const lum = parseColorLuminance(rawFill);
+      if ((!isLight && (lum === null || lum < 0.2)) || (isLight && lum !== null && lum > 0.8)) {
+        el.setAttribute('fill', wantStroke);
+        if (el.style) el.style.fill = wantStroke;
+      }
+    });
+  }
+
+  function parseSvgNatDims(svgEl) {
+    if (!svgEl) return { x: 0, y: 0, w: 0, h: 0 };
+    const vb = (svgEl.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+    if (vb.length === 4 && Number.isFinite(vb[2]) && vb[2] > 0 && Number.isFinite(vb[3]) && vb[3] > 0) {
+      return { x: vb[0], y: vb[1], w: vb[2], h: vb[3] };
+    }
+    const w = parseFloat(svgEl.getAttribute('width') || '0') || 0;
+    const h = parseFloat(svgEl.getAttribute('height') || '0') || 0;
+    return { x: 0, y: 0, w: w, h: h };
+  }
+
+  // Trim excessive empty bottom whitespace on Mermaid timeline SVGs (keeps content crisp & compact).
+  function trimMermaidSvgBounds(svgEl) {
+    if (!svgEl || typeof svgEl.getBBox !== 'function') return;
+    const dims = parseSvgNatDims(svgEl);
+    if (dims.w <= 0 || dims.h <= 0) return;
+    try {
+      let maxContentBottom = 0;
+      const contentNodes = svgEl.querySelectorAll('rect, text, polygon, circle, ellipse');
+      contentNodes.forEach(function (n) {
+        try {
+          const bb = n.getBBox();
+          if (!bb || bb.width <= 0 || bb.height <= 0) return;
+          if (bb.width >= dims.w * 0.94 && bb.height >= dims.h * 0.94) return;
+          const bot = bb.y + bb.height;
+          if (Number.isFinite(bot) && bot > maxContentBottom) maxContentBottom = bot;
+        } catch (_) {}
+      });
+      const vbBottom = dims.y + dims.h;
+      if (maxContentBottom > 0 && (vbBottom - maxContentBottom) > 64) {
+        const nextH = Math.max(80, Math.ceil((maxContentBottom - dims.y) + 28));
+        if (nextH < dims.h - 32) {
+          svgEl.setAttribute('viewBox', dims.x + ' ' + dims.y + ' ' + dims.w + ' ' + nextH);
+          svgEl.setAttribute('height', String(nextH));
+        }
+      }
+    } catch (_) {}
+  }
+
+  function applyMermaidScaleMode(card, mode) {
+    if (!card) return;
+    const svgEl = card.querySelector('.diagram-preview svg');
+    const scaleBtn = card.querySelector('button[data-scale-diagram]');
+    if (!svgEl) return;
+    const dims = parseSvgNatDims(svgEl);
+    const natW = dims.w || 0;
+    const isWide = natW > 760;
+    if (scaleBtn) {
+      scaleBtn.hidden = !isWide;
+    }
+    if (!isWide) {
+      svgEl.style.minWidth = '';
+      svgEl.style.width = '';
+      svgEl.style.maxWidth = '';
+      card.dataset.scaleMode = 'fit';
+      return;
+    }
+    const next = mode === 'fit' ? 'fit' : 'readable';
+    card.dataset.scaleMode = next;
+    if (next === 'fit') {
+      svgEl.style.minWidth = '';
+      svgEl.style.width = '100%';
+      svgEl.style.maxWidth = '960px';
+      if (scaleBtn) {
+        scaleBtn.textContent = '[1:1]';
+        scaleBtn.title = 'Switch to readable 1:1 size with horizontal scroll';
+      }
+    } else {
+      const minW = Math.round(Math.min(natW, Math.max(760, natW * 0.85)));
+      svgEl.style.minWidth = minW + 'px';
+      svgEl.style.width = minW + 'px';
+      svgEl.style.maxWidth = 'none';
+      if (scaleBtn) {
+        scaleBtn.textContent = '[FIT]';
+        scaleBtn.title = 'Fit full diagram to pane width';
+      }
     }
   }
 
@@ -728,14 +1012,15 @@
     const preview = card.querySelector('.diagram-preview');
     const codeBox = card.querySelector('.diagram-code');
     const seg = card.querySelector('.diag-mode-seg');
+    const scaleBtn = card.querySelector('button[data-scale-diagram]');
     const zoomBtn = card.querySelector('button[data-zoom-diagram]');
     const pngBtn = card.querySelector('button[data-png-diagram]');
     const note = card.querySelector('.diag-syntax-note');
     const langEl = card.querySelector('.code-lang');
     if (!preview || !cleanSvg || !/<svg\b/i.test(cleanSvg)) return false;
 
+    const wasCodeOpen = !!(codeBox && !codeBox.hidden && preview && preview.hidden && card.dataset.userMode === 'code');
     preview.innerHTML = cleanSvg;
-    // Belt-and-suspenders removal of any disallowed embedded tags.
     preview.querySelectorAll('foreignObject, script, iframe, object, embed').forEach(function (n) { n.remove(); });
     const svgEl = preview.querySelector('svg');
     if (!svgEl) {
@@ -746,14 +1031,28 @@
     svgEl.removeAttribute('onload');
     svgEl.removeAttribute('onerror');
     svgEl.removeAttribute('onclick');
+    if (card.dataset.diagramKind === 'mermaid') {
+      normalizeMermaidSvgContrast(svgEl, currentTheme);
+      requestAnimationFrame(function () {
+        if (!svgEl.isConnected) return;
+        trimMermaidSvgBounds(svgEl);
+        applyMermaidScaleMode(card, card.dataset.scaleMode || 'readable');
+      });
+    } else if (card.dataset.diagramKind === 'chart') {
+      if (scaleBtn) scaleBtn.hidden = true;
+      if (!card.dataset.barGrown) {
+        card.dataset.barGrown = '1';
+        svgEl.classList.add('fx-bar-grow');
+      }
+    }
     if (langEl && kindLabel) langEl.textContent = kindLabel;
     if (note) note.hidden = true;
-    preview.hidden = false;
-    if (codeBox) codeBox.hidden = true;
+    preview.hidden = wasCodeOpen;
+    if (codeBox) codeBox.hidden = !wasCodeOpen;
     if (seg) {
       seg.hidden = false;
       seg.querySelectorAll('.diag-mode-btn').forEach(function (b) {
-        b.classList.toggle('active', b.dataset.diagramMode === 'visual');
+        b.classList.toggle('active', b.dataset.diagramMode === (wasCodeOpen ? 'code' : 'visual'));
       });
     }
     if (zoomBtn) zoomBtn.hidden = false;
@@ -810,8 +1109,9 @@
       markDiagramSyntaxError(card, 'data-mermaid-state', 'Empty diagram');
       return;
     }
-    if (mermaidCache.has(src)) {
-      if (setDiagramVisual(card, mermaidCache.get(src), 'MERMAID')) {
+    const cacheKey = currentTheme + '\n' + src;
+    if (mermaidCache.has(cacheKey)) {
+      if (setDiagramVisual(card, mermaidCache.get(cacheKey), 'MERMAID')) {
         card.dataset.mermaidState = 'ready';
       } else {
         markDiagramSyntaxError(card, 'data-mermaid-state', 'Sanitized SVG empty');
@@ -825,12 +1125,15 @@
     card.dataset.mermaidState = 'rendering';
     mermaidQueue = mermaidQueue.then(async function () {
       if (!card.isConnected) return;
-      if (mermaidCache.has(src)) {
-        if (setDiagramVisual(card, mermaidCache.get(src), 'MERMAID')) {
+      const runTheme = currentTheme;
+      const runKey = runTheme + '\n' + src;
+      if (mermaidCache.has(runKey)) {
+        if (setDiagramVisual(card, mermaidCache.get(runKey), 'MERMAID')) {
           card.dataset.mermaidState = 'ready';
         }
         return;
       }
+      ensureMermaidInit();
       const renderId = 'ms-mmd-' + (++mermaidSeq);
       try {
         const res = await global.mermaid.render(renderId, src);
@@ -843,7 +1146,7 @@
           const oldest = mermaidCache.keys().next().value;
           if (oldest !== undefined) mermaidCache.delete(oldest);
         }
-        mermaidCache.set(src, cleanSvg);
+        mermaidCache.set(runKey, cleanSvg);
         if (!card.isConnected) return;
         if (setDiagramVisual(card, cleanSvg, 'MERMAID')) {
           card.dataset.mermaidState = 'ready';
@@ -975,55 +1278,54 @@
     const title = spec.title != null ? String(spec.title).trim() : '';
     const unit = spec.unit != null ? String(spec.unit).trim() : '';
     const monoFont = 'ui-monospace, Consolas, monospace';
+    const ct = getChartColors(currentTheme);
 
     // ---- Horizontal Pixel Bar Chart (hbar): ideal for rankings, elections & long labels ----
     if (rawType === 'hbar') {
       const vals = series[0].values;
       const maxVal = Math.max(1e-9, Math.max.apply(null, vals.map(function (v) { return Math.max(0, v || 0); })));
       const W = 680;
-      const padTop = title ? 46 : 22;
-      const rowH = 38;
-      const padBottom = 18;
-      const maxLabelChars = Math.min(28, Math.max(10, Math.max.apply(null, labels.map(function (l) { return l.length; }))));
-      const padLeft = Math.min(220, Math.max(110, Math.round(maxLabelChars * 7.2) + 20));
+      const padTop = title ? 42 : 18;
+      const rowH = 36;
+      const padBottom = 14;
+      const maxLabelChars = Math.min(34, Math.max(10, Math.max.apply(null, labels.map(function (l) { return l.length; }))));
+      const padLeft = Math.min(272, Math.max(115, Math.round(maxLabelChars * 7.2) + 20));
       const hasNotes = notes.some(function (n) { return n.length > 0; });
-      const padRight = hasNotes ? 156 : 86;
-      const barMaxW = Math.max(140, W - padLeft - padRight);
+      const padRight = hasNotes ? 148 : 84;
+      const barMaxW = Math.max(130, W - padLeft - padRight);
       const H = padTop + labels.length * rowH + padBottom;
       const parts = [];
       parts.push('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="' + escHtml(title || 'horizontal bar chart') + '">');
-      parts.push('<rect x="0.5" y="0.5" width="' + (W - 1) + '" height="' + (H - 1) + '" fill="#0d1116" stroke="#2c3745" stroke-width="1"/>');
+      parts.push('<rect x="0" y="0" width="' + W + '" height="' + H + '" fill="' + ct.bg + '"/>');
       if (title) {
-        parts.push('<text x="16" y="26" fill="#e6edea" font-family="' + monoFont + '" font-size="13.5" font-weight="700">' + escHtml(truncLabel(title, 58)) + '</text>');
+        parts.push('<text x="14" y="24" fill="' + ct.title + '" font-family="' + monoFont + '" font-size="13.5" font-weight="700">' + escHtml(truncLabel(title, 58)) + '</text>');
       }
       if (unit) {
-        parts.push('<text x="' + (W - 16) + '" y="' + (title ? 26 : 14) + '" text-anchor="end" fill="#8fa49c" font-family="' + monoFont + '" font-size="10.5">' + escHtml(truncLabel(unit, 16)) + '</text>');
+        parts.push('<text x="' + (W - 14) + '" y="' + (title ? 24 : 13) + '" text-anchor="end" fill="' + ct.muted + '" font-family="' + monoFont + '" font-size="10.5">' + escHtml(truncLabel(unit, 16)) + '</text>');
       }
       for (let i = 0; i < labels.length; i++) {
         const val = vals[i];
         const y = padTop + i * rowH;
         const barY = y + 7;
         const barH = 20;
-        const color = safeHexColor(customColors[i], CHART_PALETTE[i % CHART_PALETTE.length]);
+        const color = safeHexColor(customColors[i], ct.palette[i % ct.palette.length]);
         const frac = val !== null && val > 0 ? Math.min(1, val / maxVal) : 0;
         const bw = Math.max(frac > 0 ? 4 : 0, Math.round(frac * barMaxW));
-        // Subtle row separator
         if (i > 0) {
-          parts.push('<line x1="14" y1="' + (y - 1.5) + '" x2="' + (W - 14) + '" y2="' + (y - 1.5) + '" stroke="#171f28" stroke-width="1" shape-rendering="crispEdges"/>');
+          parts.push('<line x1="12" y1="' + (y - 1.5) + '" x2="' + (W - 12) + '" y2="' + (y - 1.5) + '" stroke="' + ct.rowSep + '" stroke-width="1" shape-rendering="crispEdges"/>');
         }
-        // Left label
-        parts.push('<text x="' + (padLeft - 12) + '" y="' + (barY + 14) + '" text-anchor="end" fill="#dce5e1" font-family="' + monoFont + '" font-size="11.5" font-weight="600">' + escHtml(truncLabel(labels[i], 28)) + '</text>');
-        // Dark pixel track
-        parts.push('<rect x="' + padLeft + '" y="' + barY + '" width="' + barMaxW + '" height="' + barH + '" fill="#151c25" stroke="#232e3b" stroke-width="1" shape-rendering="crispEdges"/>');
-        // Filled pixel bar + crisp top highlight
+        parts.push('<text x="' + (padLeft - 12) + '" y="' + (barY + 14) + '" text-anchor="end" fill="' + ct.label + '" font-family="' + monoFont + '" font-size="11.5" font-weight="600"><title>' + escHtml(labels[i]) + '</title>' + escHtml(truncLabel(labels[i], 34)) + '</text>');
+        parts.push('<rect x="' + padLeft + '" y="' + barY + '" width="' + barMaxW + '" height="' + barH + '" fill="' + ct.trackBg + '" stroke="' + ct.trackBorder + '" stroke-width="1" shape-rendering="crispEdges"/>');
         if (bw > 0) {
-          parts.push('<rect x="' + (padLeft + 1) + '" y="' + (barY + 1) + '" width="' + Math.max(2, bw - 1) + '" height="' + (barH - 2) + '" fill="' + color + '" fill-opacity="0.9" shape-rendering="crispEdges"/>');
-          parts.push('<rect x="' + (padLeft + 1) + '" y="' + (barY + 1) + '" width="' + Math.max(2, bw - 1) + '" height="2" fill="#ffffff" fill-opacity="0.32" shape-rendering="crispEdges"/>');
+          parts.push('<g class="chart-bar-grp" data-bar-idx="' + i + '">');
+          parts.push('<rect class="chart-bar-rect" x="' + (padLeft + 1) + '" y="' + (barY + 1) + '" width="' + Math.max(2, bw - 1) + '" height="' + (barH - 2) + '" fill="' + color + '" fill-opacity="0.9" shape-rendering="crispEdges"/>');
+          parts.push('<rect class="chart-bar-rect" x="' + (padLeft + 1) + '" y="' + (barY + 1) + '" width="' + Math.max(2, bw - 1) + '" height="2" fill="' + ct.highlight + '" fill-opacity="' + ct.highlightOp + '" shape-rendering="crispEdges"/>');
+          parts.push('</g>');
         }
         // Right value + optional note (e.g. "66.48 % · 20 Mandate")
         const valText = val !== null ? (fmtChartVal(val) + (unit ? (' ' + unit) : '')) : '–';
         const noteText = notes[i] ? (' · ' + truncLabel(notes[i], 14)) : '';
-        parts.push('<text x="' + (padLeft + barMaxW + 10) + '" y="' + (barY + 14) + '" fill="#e6edea" font-family="' + monoFont + '" font-size="11" font-weight="700">' + escHtml(valText) + (noteText ? '<tspan fill="#8fa49c" font-weight="400">' + escHtml(noteText) + '</tspan>' : '') + '</text>');
+        parts.push('<text x="' + (padLeft + barMaxW + 10) + '" y="' + (barY + 14) + '" fill="' + ct.value + '" font-family="' + monoFont + '" font-size="11" font-weight="700">' + escHtml(valText) + (noteText ? '<tspan fill="' + ct.muted + '" font-weight="400">' + escHtml(noteText) + '</tspan>' : '') + '</text>');
       }
       parts.push('</svg>');
       return { svg: parts.join(''), type: 'hbar' };
@@ -1044,16 +1346,16 @@
       const rIn = 44;
       const parts = [];
       parts.push('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="' + escHtml(title || 'pie chart') + '">');
-      parts.push('<rect x="0.5" y="0.5" width="' + (W - 1) + '" height="' + (H - 1) + '" fill="#0d1116" stroke="#2c3745" stroke-width="1"/>');
+      parts.push('<rect x="0" y="0" width="' + W + '" height="' + H + '" fill="' + ct.bg + '"/>');
       if (title) {
-        parts.push('<text x="16" y="26" fill="#e6edea" font-family="' + monoFont + '" font-size="13.5" font-weight="700">' + escHtml(truncLabel(title, 58)) + '</text>');
+        parts.push('<text x="16" y="26" fill="' + ct.title + '" font-family="' + monoFont + '" font-size="13.5" font-weight="700">' + escHtml(truncLabel(title, 58)) + '</text>');
       }
       let angle = -Math.PI / 2;
       for (let i = 0; i < labels.length; i++) {
         const v = vals[i];
         if (v <= 0) continue;
         const frac = v / total;
-        const color = safeHexColor(customColors[i], CHART_PALETTE[i % CHART_PALETTE.length]);
+        const color = safeHexColor(customColors[i], ct.palette[i % ct.palette.length]);
         if (frac >= 0.9999) {
           parts.push('<circle cx="' + cx + '" cy="' + cy + '" r="' + rOut + '" fill="' + color + '" fill-opacity="0.92"/>');
         } else {
@@ -1064,14 +1366,14 @@
           const y2 = cy + rOut * Math.sin(a2);
           const largeArc = frac > 0.5 ? 1 : 0;
           parts.push(
-            '<path d="M ' + cx + ' ' + cy + ' L ' + x1.toFixed(2) + ' ' + y1.toFixed(2) + ' A ' + rOut + ' ' + rOut + ' 0 ' + largeArc + ' 1 ' + x2.toFixed(2) + ' ' + y2.toFixed(2) + ' Z" fill="' + color + '" fill-opacity="0.92" stroke="#0d1116" stroke-width="2"/>'
+            '<path d="M ' + cx + ' ' + cy + ' L ' + x1.toFixed(2) + ' ' + y1.toFixed(2) + ' A ' + rOut + ' ' + rOut + ' 0 ' + largeArc + ' 1 ' + x2.toFixed(2) + ' ' + y2.toFixed(2) + ' Z" fill="' + color + '" fill-opacity="0.92" stroke="' + ct.pieStroke + '" stroke-width="2"/>'
           );
           angle = a2;
         }
       }
-      // Inner CRT cutout
-      parts.push('<circle cx="' + cx + '" cy="' + cy + '" r="' + rIn + '" fill="#0d1116" stroke="#2c3745" stroke-width="1"/>');
-      parts.push('<text x="' + cx + '" y="' + (cy + 4) + '" text-anchor="middle" fill="#cfe0d9" font-family="' + monoFont + '" font-size="12" font-weight="700">' + escHtml(fmtChartVal(total) + (unit ? (' ' + unit) : '')) + '</text>');
+      // Inner cutout
+      parts.push('<circle cx="' + cx + '" cy="' + cy + '" r="' + rIn + '" fill="' + ct.bg + '" stroke="' + ct.border + '" stroke-width="1"/>');
+      parts.push('<text x="' + cx + '" y="' + (cy + 4) + '" text-anchor="middle" fill="' + ct.title + '" font-family="' + monoFont + '" font-size="12" font-weight="700">' + escHtml(fmtChartVal(total) + (unit ? (' ' + unit) : '')) + '</text>');
 
       // Right-side aligned legend
       const lx = 268;
@@ -1079,12 +1381,12 @@
       for (let i = 0; i < legendRows; i++) {
         const v = vals[i];
         const pct = ((v / total) * 100).toFixed(1) + '%';
-        const color = safeHexColor(customColors[i], CHART_PALETTE[i % CHART_PALETTE.length]);
+        const color = safeHexColor(customColors[i], ct.palette[i % ct.palette.length]);
         const ly = lyStart + i * 26;
         parts.push('<rect x="' + lx + '" y="' + (ly - 9) + '" width="10" height="10" fill="' + color + '" shape-rendering="crispEdges"/>');
-        parts.push('<text x="' + (lx + 16) + '" y="' + ly + '" fill="#dce5e1" font-family="' + monoFont + '" font-size="11.5" font-weight="600">' + escHtml(truncLabel(labels[i], 24)) + '</text>');
+        parts.push('<text x="' + (lx + 16) + '" y="' + ly + '" fill="' + ct.label + '" font-family="' + monoFont + '" font-size="11.5" font-weight="600">' + escHtml(truncLabel(labels[i], 24)) + '</text>');
         const detail = (unit === '%' ? (fmtChartVal(v) + '%') : (fmtChartVal(v) + (unit ? (' ' + unit) : '') + ' (' + pct + ')')) + (notes[i] ? (' · ' + truncLabel(notes[i], 12)) : '');
-        parts.push('<text x="' + (W - 18) + '" y="' + ly + '" text-anchor="end" fill="#9fb5ad" font-family="' + monoFont + '" font-size="11">' + escHtml(detail) + '</text>');
+        parts.push('<text x="' + (W - 18) + '" y="' + ly + '" text-anchor="end" fill="' + ct.muted + '" font-family="' + monoFont + '" font-size="11">' + escHtml(detail) + '</text>');
       }
       parts.push('</svg>');
       return { svg: parts.join(''), type: 'pie' };
@@ -1129,40 +1431,40 @@
     parts.push(
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="' + escHtml(title || (rawType + ' chart')) + '">'
     );
-    parts.push('<rect x="0.5" y="0.5" width="' + (W - 1) + '" height="' + (H - 1) + '" fill="#0d1116" stroke="#2c3745" stroke-width="1"/>');
+    parts.push('<rect x="0" y="0" width="' + W + '" height="' + H + '" fill="' + ct.bg + '"/>');
 
     if (title) {
       parts.push(
-        '<text x="' + padLeft + '" y="24" fill="#e6edea" font-family="' + monoFont + '" font-size="13" font-weight="700">' + escHtml(truncLabel(title, 56)) + '</text>'
+        '<text x="' + padLeft + '" y="24" fill="' + ct.title + '" font-family="' + monoFont + '" font-size="13" font-weight="700">' + escHtml(truncLabel(title, 56)) + '</text>'
       );
       if (unit) {
         parts.push(
-          '<text x="' + (W - padRight) + '" y="24" text-anchor="end" fill="#8fa49c" font-family="' + monoFont + '" font-size="10">' + escHtml(truncLabel(unit, 16)) + '</text>'
+          '<text x="' + (W - padRight) + '" y="24" text-anchor="end" fill="' + ct.muted + '" font-family="' + monoFont + '" font-size="10">' + escHtml(truncLabel(unit, 16)) + '</text>'
         );
       }
     } else if (unit) {
       parts.push(
-        '<text x="' + (W - padRight) + '" y="13" text-anchor="end" fill="#8fa49c" font-family="' + monoFont + '" font-size="10">' + escHtml(truncLabel(unit, 16)) + '</text>'
+        '<text x="' + (W - padRight) + '" y="13" text-anchor="end" fill="' + ct.muted + '" font-family="' + monoFont + '" font-size="10">' + escHtml(truncLabel(unit, 16)) + '</text>'
       );
     }
 
-    // Horizontal CRT gridlines & Y ticks.
+    // Horizontal gridlines & Y ticks.
     const tickCount = Math.min(8, Math.max(1, Math.round((yMax - yMin) / step)));
     for (let t = 0; t <= tickCount; t++) {
       const val = yMin + t * step;
       const py = Math.round(yToPx(val)) + 0.5;
       const isZero = Math.abs(val) < step * 1e-6;
       parts.push(
-        '<line x1="' + padLeft + '" y1="' + py + '" x2="' + (W - padRight) + '" y2="' + py + '" stroke="' + (isZero ? '#495a6b' : '#1f2833') + '" stroke-width="1"' + (isZero ? '' : ' stroke-dasharray="3,3"') + ' shape-rendering="crispEdges"/>'
+        '<line x1="' + padLeft + '" y1="' + py + '" x2="' + (W - padRight) + '" y2="' + py + '" stroke="' + (isZero ? ct.zeroGrid : ct.grid) + '" stroke-width="1"' + (isZero ? '' : ' stroke-dasharray="3,3"') + ' shape-rendering="crispEdges"/>'
       );
       parts.push(
-        '<text x="' + (padLeft - 8) + '" y="' + (py + 3.5) + '" text-anchor="end" fill="#8fa49c" font-family="' + monoFont + '" font-size="10">' + escHtml(fmtChartVal(val)) + '</text>'
+        '<text x="' + (padLeft - 8) + '" y="' + (py + 3.5) + '" text-anchor="end" fill="' + ct.muted + '" font-family="' + monoFont + '" font-size="10">' + escHtml(fmtChartVal(val)) + '</text>'
       );
     }
 
     // Axes.
-    parts.push('<line x1="' + (padLeft + 0.5) + '" y1="' + padTop + '" x2="' + (padLeft + 0.5) + '" y2="' + (padTop + plotH) + '" stroke="#3c4c5e" stroke-width="1" shape-rendering="crispEdges"/>');
-    parts.push('<line x1="' + padLeft + '" y1="' + (padTop + plotH + 0.5) + '" x2="' + (W - padRight) + '" y2="' + (padTop + plotH + 0.5) + '" stroke="#3c4c5e" stroke-width="1" shape-rendering="crispEdges"/>');
+    parts.push('<line x1="' + (padLeft + 0.5) + '" y1="' + padTop + '" x2="' + (padLeft + 0.5) + '" y2="' + (padTop + plotH) + '" stroke="' + ct.axis + '" stroke-width="1" shape-rendering="crispEdges"/>');
+    parts.push('<line x1="' + padLeft + '" y1="' + (padTop + plotH + 0.5) + '" x2="' + (W - padRight) + '" y2="' + (padTop + plotH + 0.5) + '" stroke="' + ct.axis + '" stroke-width="1" shape-rendering="crispEdges"/>');
 
     const slotW = plotW / labels.length;
     const maxLblChars = Math.max(4, Math.min(14, Math.floor(slotW / 6.8)));
@@ -1179,7 +1481,7 @@
         for (let sIdx = 0; sIdx < series.length; sIdx++) {
           const val = series[sIdx].values[i];
           if (val === null) continue;
-          const color = CHART_PALETTE[sIdx % CHART_PALETTE.length];
+          const color = ct.palette[sIdx % ct.palette.length];
           const x = grpStart + sIdx * (barW + barGap);
           const py = yToPx(val);
           const topY = Math.min(py, zeroY);
@@ -1188,12 +1490,12 @@
             '<rect x="' + x.toFixed(1) + '" y="' + topY.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + bh.toFixed(1) + '" fill="' + color + '" fill-opacity="0.88" shape-rendering="crispEdges"/>'
           );
           parts.push(
-            '<rect x="' + x.toFixed(1) + '" y="' + topY.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="1.5" fill="#e6edea" fill-opacity="0.45" shape-rendering="crispEdges"/>'
+            '<rect x="' + x.toFixed(1) + '" y="' + topY.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="1.5" fill="' + ct.highlight + '" fill-opacity="' + ct.highlightOp + '" shape-rendering="crispEdges"/>'
           );
           if (showVals) {
             const vY = val >= 0 ? Math.max(padTop + 9, topY - 4) : Math.min(padTop + plotH - 3, topY + bh + 10);
             parts.push(
-              '<text x="' + (x + barW / 2).toFixed(1) + '" y="' + vY.toFixed(1) + '" text-anchor="middle" fill="#cfe0d9" font-family="' + monoFont + '" font-size="9.5">' + escHtml(fmtChartVal(val)) + '</text>'
+              '<text x="' + (x + barW / 2).toFixed(1) + '" y="' + vY.toFixed(1) + '" text-anchor="middle" fill="' + ct.value + '" font-family="' + monoFont + '" font-size="9.5">' + escHtml(fmtChartVal(val)) + '</text>'
             );
           }
         }
@@ -1201,7 +1503,7 @@
     } else {
       // Line chart: pixel square vertices + subtle single-series area fill.
       for (let sIdx = 0; sIdx < series.length; sIdx++) {
-        const color = CHART_PALETTE[sIdx % CHART_PALETTE.length];
+        const color = ct.palette[sIdx % ct.palette.length];
         const segs = [];
         let cur = [];
         const pts = [];
@@ -1239,11 +1541,11 @@
         const showVals = (series.length === 1 && pts.length <= 12);
         pts.forEach(function (p) {
           parts.push(
-            '<rect x="' + (p[0] - 3).toFixed(1) + '" y="' + (p[1] - 3).toFixed(1) + '" width="6" height="6" fill="' + color + '" stroke="#0d1116" stroke-width="1" shape-rendering="crispEdges"/>'
+            '<rect x="' + (p[0] - 3).toFixed(1) + '" y="' + (p[1] - 3).toFixed(1) + '" width="6" height="6" fill="' + color + '" stroke="' + ct.bg + '" stroke-width="1" shape-rendering="crispEdges"/>'
           );
           if (showVals) {
             parts.push(
-              '<text x="' + p[0].toFixed(1) + '" y="' + Math.max(padTop + 9, p[1] - 8).toFixed(1) + '" text-anchor="middle" fill="#cfe0d9" font-family="' + monoFont + '" font-size="9.5">' + escHtml(fmtChartVal(p[2])) + '</text>'
+              '<text x="' + p[0].toFixed(1) + '" y="' + Math.max(padTop + 9, p[1] - 8).toFixed(1) + '" text-anchor="middle" fill="' + ct.value + '" font-family="' + monoFont + '" font-size="9.5">' + escHtml(fmtChartVal(p[2])) + '</text>'
             );
           }
         });
@@ -1255,7 +1557,7 @@
       if (i % labelStride !== 0 && i !== labels.length - 1) continue;
       const cx = padLeft + (i + 0.5) * slotW;
       parts.push(
-        '<text x="' + cx.toFixed(1) + '" y="' + (padTop + plotH + 17) + '" text-anchor="middle" fill="#b4c8c0" font-family="' + monoFont + '" font-size="10">' + escHtml(truncLabel(labels[i], maxLblChars)) + '</text>'
+        '<text x="' + cx.toFixed(1) + '" y="' + (padTop + plotH + 17) + '" text-anchor="middle" fill="' + ct.label + '" font-family="' + monoFont + '" font-size="10">' + escHtml(truncLabel(labels[i], maxLblChars)) + '</text>'
       );
     }
 
@@ -1265,9 +1567,9 @@
       let lx = padLeft;
       for (let sIdx = 0; sIdx < series.length; sIdx++) {
         const sName = truncLabel(series[sIdx].name || ('Series ' + (sIdx + 1)), 22);
-        const color = CHART_PALETTE[sIdx % CHART_PALETTE.length];
+        const color = ct.palette[sIdx % ct.palette.length];
         parts.push('<rect x="' + lx + '" y="' + (ly - 8) + '" width="9" height="9" fill="' + color + '" shape-rendering="crispEdges"/>');
-        parts.push('<text x="' + (lx + 14) + '" y="' + ly + '" fill="#d6e4de" font-family="' + monoFont + '" font-size="10.5">' + escHtml(sName) + '</text>');
+        parts.push('<text x="' + (lx + 14) + '" y="' + ly + '" fill="' + ct.label + '" font-family="' + monoFont + '" font-size="10.5">' + escHtml(sName) + '</text>');
         lx += Math.min(150, 28 + sName.length * 6.8);
         if (lx > W - padRight - 60) break;
       }
@@ -1299,6 +1601,34 @@
     if (!root) return;
     root.querySelectorAll('.diagram-card[data-diagram-kind="chart"]').forEach(hydrateChartCard);
     root.querySelectorAll('.diagram-card[data-diagram-kind="mermaid"]').forEach(hydrateMermaidCard);
+  }
+
+  function setTheme(theme) {
+    const next = theme === 'light' ? 'light' : 'dark';
+    if (next === currentTheme) return;
+    currentTheme = next;
+    mermaidInitedTheme = '';
+    ensureMermaidInit();
+  }
+
+  function getTheme() {
+    return currentTheme;
+  }
+
+  function rethemeDiagrams(root) {
+    if (!root) return;
+    root.querySelectorAll('.diagram-card[data-diagram-kind="chart"]').forEach(function (card) {
+      if (card.dataset.chartState === 'ready') {
+        delete card.dataset.chartState;
+        hydrateChartCard(card);
+      }
+    });
+    root.querySelectorAll('.diagram-card[data-diagram-kind="mermaid"]').forEach(function (card) {
+      if (card.dataset.mermaidState === 'ready') {
+        delete card.dataset.mermaidState;
+        hydrateMermaidCard(card);
+      }
+    });
   }
 
   // 0. Escape bare '|' inside inline code spans on Markdown table rows so `x|y` stays in one cell.
@@ -1521,6 +1851,10 @@
     renderMarkdown: renderMarkdown,
     hydrateKatex: hydrateKatex,
     hydrateDiagrams: hydrateDiagrams,
+    setTheme: setTheme,
+    getTheme: getTheme,
+    rethemeDiagrams: rethemeDiagrams,
+    applyMermaidScaleMode: applyMermaidScaleMode,
     sanitizeSvg: sanitizeSvg,
     finalizeContainer: finalizeContainer,
     splitStableBlocks: splitStableBlocks,

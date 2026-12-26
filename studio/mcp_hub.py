@@ -17,6 +17,7 @@ Features:
 
 from __future__ import annotations
 
+import hashlib
 import html
 import http.client
 import ipaddress
@@ -27,13 +28,14 @@ import socket
 import ssl
 import tempfile
 import threading
+import time
 import urllib.parse
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from studio.attachments import detect_image_mime_and_size
+from studio.attachments import _extract_pdf, detect_image_mime_and_size
 from studio.recall import CANONICAL_RECALL_TOOLS  # noqa: F401 (re-export canonical fixed schemas)
 
 DEFAULT_CONFIG_PATH = Path.home() / ".megaslot" / "mcp_config.json"
@@ -43,11 +45,114 @@ MCP_PROTOCOL_VERSION = "2026-07-28"
 
 VALID_WEB_MODES = ("off", "auto", "tinyfish", "ddg")
 MAX_TOOL_CALLS_PER_TURN = 6
+EFFORT_MAX_TOOL_CALLS: Dict[str, Optional[int]] = {
+    "none": 0,
+    "low": 6,
+    "high": 12,
+    "max": 18,
+    "persist": None,  # Unlimited tool calls (bounded by loop guard, dedup & max_runtime_s)
+}
 TOOL_TIMEOUT_SEC = 45.0
 MAX_TOOL_RESULT_CHARS = 4_000
-MAX_TOTAL_TOOL_CHARS_PER_TURN = 16_000
+MAX_TOTAL_TOOL_CHARS_PER_TURN = 24_000
+MAX_TOOL_RESULT_BYTES_PERSIST = 32_768
+PERSIST_REPEAT_ERROR_NOTICE_THRESHOLD = 3
+
+
+def cap_tool_result_bytes(text: str, max_bytes: int = MAX_TOOL_RESULT_BYTES_PERSIST) -> str:
+    """Cap a single tool result to at most `max_bytes` UTF-8 bytes (32 KB default in PERSIST v3)."""
+    s = str(text or "")
+    limit = max(256, int(max_bytes or MAX_TOOL_RESULT_BYTES_PERSIST))
+    raw = s.encode("utf-8", errors="replace")
+    if len(raw) <= limit:
+        return s
+    suffix = "\n...[truncated at 32 KB tool-result limit]"
+    suffix_b = suffix.encode("utf-8")
+    keep = max(0, limit - len(suffix_b))
+    trimmed = raw[:keep].decode("utf-8", errors="ignore")
+    # If original was JSON object, preserve valid JSON envelope when possible.
+    if s.lstrip().startswith("{"):
+        env = json.dumps(
+            {
+                "truncated": True,
+                "max_bytes": limit,
+                "preview": trimmed[: max(0, keep - 96)],
+            },
+            ensure_ascii=False,
+        )
+        if len(env.encode("utf-8")) <= limit:
+            return env
+    return trimmed + suffix
+
+
+def append_tool_time_field(
+    content: str,
+    *,
+    elapsed_s: float,
+    remaining_s: Optional[float] = None,
+) -> str:
+    """Attach a timing field to the *new* tool result (append-only, never mutates prior messages)."""
+    time_obj: Dict[str, Any] = {"elapsed_s": round(max(0.0, float(elapsed_s)), 1)}
+    if remaining_s is not None:
+        time_obj["remaining_s"] = round(max(0.0, float(remaining_s)), 1)
+    s = str(content or "")
+    try:
+        parsed = json.loads(s)
+        if isinstance(parsed, dict) and "_turn_time" not in parsed:
+            parsed["_turn_time"] = time_obj
+            return json.dumps(parsed, ensure_ascii=False)
+    except Exception:
+        pass
+    rem_txt = f", remaining={time_obj['remaining_s']}s" if "remaining_s" in time_obj else ""
+    return f"{s}\n[turn_time: elapsed={time_obj['elapsed_s']}s{rem_txt}]"
+
+
+def format_repeated_error_notice(tool_name: str, error_text: str, repeat_count: int) -> Optional[str]:
+    """In PERSIST v3, 3+ identical tool errors add a concise hint instead of stopping the turn."""
+    if int(repeat_count) < PERSIST_REPEAT_ERROR_NOTICE_THRESHOLD:
+        return None
+    short_err = str(error_text or "error").strip()[:160]
+    return (
+        f"[Tool hint: '{tool_name}' returned the same error {int(repeat_count)} times "
+        f"({short_err}). Adjust arguments or try a different approach.]"
+    )
+
+
+def resolve_tool_budget_for_effort(
+    effort_used: str,
+    *,
+    include_corpus: bool = False,
+    ctx_max: int = 0,
+) -> Tuple[Optional[int], int]:
+    """Return `(max_tool_calls, max_total_tool_chars)` for the active effort mode.
+
+    - `none`:    0 tool calls (tools disabled via tool_choice='none')
+    - `low`:     6 tool calls (24K chars; 48K with corpus)
+    - `high`:   12 tool calls (48K chars; 64K with corpus)
+    - `max`:    18 tool calls (72K chars; 96K with corpus)
+    - `persist`: unlimited tool calls (`None`), generous context-scaled char ceiling
+    """
+    key = str(effort_used or "high").strip().lower()
+    if key == "none":
+        return 0, 0
+    if key == "low":
+        return 6, 48_000 if include_corpus else 24_000
+    if key == "high":
+        return 12, 64_000 if include_corpus else 48_000
+    if key == "max":
+        return 18, 96_000 if include_corpus else 72_000
+    if key == "persist":
+        # Generous safety ceiling tied to engine context (~25% of ctx in chars, >= 256K chars)
+        # so multi-step deep research never hits an artificial 24K wall while staying safe in VRAM/ctx.
+        ctx_ceiling = max(256_000, min(1_000_000, int(ctx_max or 0)))
+        return None, ctx_ceiling
+    return MAX_TOOL_CALLS_PER_TURN, (48_000 if include_corpus else MAX_TOTAL_TOOL_CHARS_PER_TURN)
 MAX_REDIRECTS = 5
 MAX_IMAGE_PROXY_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_MEGAPIXELS = 40_000_000
+MIN_SEARCH_STRIP_IMAGE_DIM = 160
+MAX_IMAGE_CACHE_BYTES = 200 * 1024 * 1024
+_STUDIO_USER_AGENT = "MegaSlotStudio/0.1 (+https://github.com/BenjaminHornung/MegaSlot; local-desktop-client)"
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 _SUSPICIOUS_QUERY_KEYS = frozenset(
@@ -75,7 +180,7 @@ WEB_SEARCH_SCHEMA: Dict[str, Any] = {
     },
 }
 
-WEB_FETCH_SCHEMA: Dict[str, Any] = {
+WEB_FETCH_SCHEMA_V1: Dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "web_fetch",
@@ -95,7 +200,44 @@ WEB_FETCH_SCHEMA: Dict[str, Any] = {
     },
 }
 
+WEB_FETCH_SCHEMA: Dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "web_fetch",
+        "description": (
+            "Fetch a public HTTP(S) web page or PDF and extract clean readable text. "
+            "Pages are cached in memory: use `offset` or `find` to read further slices of long pages/PDFs "
+            "without re-downloading."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Public http:// or https:// URL to fetch."},
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Maximum characters to return (default and cap 4000).",
+                    "default": 4000,
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "Optional 0-based character offset into the cached full page text (default 0).",
+                    "default": 0,
+                },
+                "find": {
+                    "type": "string",
+                    "description": "Optional case-insensitive keyword/phrase to jump straight to matching text in the page.",
+                },
+            },
+            "required": ["url"],
+        },
+    },
+}
+
+CANONICAL_WEB_TOOLS_V1: List[Dict[str, Any]] = [WEB_SEARCH_SCHEMA, WEB_FETCH_SCHEMA_V1]
 CANONICAL_WEB_TOOLS: List[Dict[str, Any]] = [WEB_SEARCH_SCHEMA, WEB_FETCH_SCHEMA]
+MAX_WEB_PAGE_CACHE_ENTRIES = 32
+MAX_WEB_PAGE_CACHE_CHARS = 500_000
+MAX_WEB_PDF_BYTES = 15 * 1024 * 1024
 
 
 def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -274,6 +416,7 @@ def _http_request(
     timeout: float = 20.0,
     max_bytes: int = 2 * 1024 * 1024,
     pinned_ip: Optional[str] = None,
+    deadline: Optional[float] = None,
 ) -> Tuple[int, Dict[str, str], bytes]:
     scheme = parsed.scheme.lower()
     host = parsed.hostname or ""
@@ -282,8 +425,15 @@ def _http_request(
     if parsed.query:
         path = f"{path}?{parsed.query}"
 
+    eff_timeout = float(timeout)
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            raise TimeoutError("Total request deadline exceeded")
+        eff_timeout = min(eff_timeout, rem)
+
     hdrs = {
-        "User-Agent": "MegaSlotStudio/0.1 (local-offline-first)",
+        "User-Agent": _STUDIO_USER_AGENT,
         "Accept-Encoding": "identity",
     }
     if headers:
@@ -295,15 +445,15 @@ def _http_request(
         ctx = ssl.create_default_context()
         if pinned_ip:
             conn: http.client.HTTPConnection = _PinnedHTTPSConnection(
-                host, port, pinned_ip=pinned_ip, timeout=timeout, context=ctx
+                host, port, pinned_ip=pinned_ip, timeout=eff_timeout, context=ctx
             )
         else:
-            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+            conn = http.client.HTTPSConnection(host, port, timeout=eff_timeout, context=ctx)
     else:
         if pinned_ip:
-            conn = _PinnedHTTPConnection(host, port, pinned_ip=pinned_ip, timeout=timeout)
+            conn = _PinnedHTTPConnection(host, port, pinned_ip=pinned_ip, timeout=eff_timeout)
         else:
-            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            conn = http.client.HTTPConnection(host, port, timeout=eff_timeout)
     try:
         conn.request(method, path, body=body, headers=hdrs)
         resp = conn.getresponse()
@@ -311,6 +461,15 @@ def _http_request(
         chunks: List[bytes] = []
         total = 0
         while True:
+            if deadline is not None:
+                rem_loop = deadline - time.monotonic()
+                if rem_loop <= 0.0:
+                    raise TimeoutError("Total request deadline exceeded")
+                if conn.sock is not None:
+                    try:
+                        conn.sock.settimeout(min(eff_timeout, rem_loop))
+                    except OSError:
+                        pass
             chunk = resp.read(65536)
             if not chunk:
                 break
@@ -336,11 +495,13 @@ def ssrf_safe_fetch(
     max_redirects: int = MAX_REDIRECTS,
     resolver: Optional[Callable[..., List[Any]]] = None,
     hop_validator: Optional[Callable[[urllib.parse.SplitResult], None]] = None,
+    deadline: Optional[float] = None,
 ) -> Tuple[str, int, Dict[str, str], bytes]:
     """Fetch a public HTTP(S) URL with DNS-pinned IP connections on every redirect hop."""
     cur_url = url
     cur_method = method
     cur_body = body
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + float(timeout))
     for _ in range(max_redirects + 1):
         parsed, resolved_ips = validate_public_url(cur_url, resolver=resolver)
         if hop_validator is not None:
@@ -359,6 +520,7 @@ def ssrf_safe_fetch(
             timeout=timeout,
             max_bytes=max_bytes,
             pinned_ip=resolved_ips[0],
+            deadline=eff_deadline,
         )
         if status in (301, 302, 303, 307, 308):
             loc = resp_hdrs.get("location")
@@ -633,16 +795,99 @@ def _cap_result_text(text: str, limit: int = MAX_TOOL_RESULT_CHARS) -> str:
     return text[:limit] + "\n[... truncated ...]"
 
 
+class _WebPageCache:
+    """Bounded in-memory LRU cache for full extracted web page / PDF text (`offset`/`find`)."""
+
+    def __init__(self, max_entries: int = MAX_WEB_PAGE_CACHE_ENTRIES) -> None:
+        self._max_entries = max(4, int(max_entries))
+        self._lock = threading.Lock()
+        self._store: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._order: List[Tuple[str, str]] = []
+
+    def get(self, provider: str, url: str) -> Optional[Dict[str, Any]]:
+        key = (provider, url.strip())
+        with self._lock:
+            val = self._store.get(key)
+            if val is not None:
+                if key in self._order:
+                    self._order.remove(key)
+                self._order.append(key)
+            return val
+
+    def put(self, provider: str, url: str, entry: Dict[str, Any]) -> None:
+        key = (provider, url.strip())
+        with self._lock:
+            self._store[key] = entry
+            if key in self._order:
+                self._order.remove(key)
+            self._order.append(key)
+            while len(self._order) > self._max_entries:
+                old = self._order.pop(0)
+                self._store.pop(old, None)
+
+
+def _slice_page_text(
+    full_text: str,
+    *,
+    offset: int = 0,
+    find: str = "",
+    max_chars: int = MAX_TOOL_RESULT_CHARS,
+) -> Dict[str, Any]:
+    """Slice a cached web page / PDF cleanly by `offset` or case-insensitive `find`."""
+    total = len(full_text)
+    cap = max(100, min(MAX_TOOL_RESULT_CHARS - 260, int(max_chars or MAX_TOOL_RESULT_CHARS)))
+    start = max(0, min(total, int(offset or 0)))
+    needle = str(find or "").strip()
+    match_offset: Optional[int] = None
+
+    if needle:
+        idx = full_text.lower().find(needle.lower(), start)
+        if idx == -1 and start > 0:
+            idx = full_text.lower().find(needle.lower(), 0)
+        if idx >= 0:
+            match_offset = idx
+            start = max(0, idx - 320)
+        else:
+            return {
+                "text": "",
+                "offset": start,
+                "total_chars": total,
+                "has_more": start < total,
+                "next_offset": start,
+                "find": needle,
+                "found": False,
+            }
+
+    end = min(total, start + cap)
+    chunk = full_text[start:end]
+    out: Dict[str, Any] = {
+        "text": chunk,
+        "offset": start,
+        "total_chars": total,
+        "has_more": end < total,
+        "next_offset": end,
+    }
+    if needle:
+        out["find"] = needle
+        out["found"] = True
+        out["match_offset"] = match_offset
+    return out
+
+
 def fetch_safe_image(
     url: str,
     max_bytes: int = MAX_IMAGE_PROXY_BYTES,
     user_clicked: bool = False,
     timeout: float = 15.0,
     resolver: Optional[Callable[..., List[Any]]] = None,
+    *,
+    skip_query_exfil: bool = False,
+    min_dim: int = 0,
 ) -> Tuple[str, bytes, int, int]:
-    """Safely fetch and verify an external image (DNS-pinned SSRF, exfil hops, anti-tracker)."""
+    """Safely fetch and verify an external image (DNS-pinned SSRF, decompression-bomb & anti-tracker)."""
     def _hop_guard(hop_parsed: urllib.parse.SplitResult) -> None:
-        _check_image_query_exfil(hop_parsed, user_clicked=user_clicked)
+        if not skip_query_exfil:
+            _check_image_query_exfil(hop_parsed, user_clicked=user_clicked)
 
     parsed, _ = validate_public_url(url, resolver=resolver)
     _hop_guard(parsed)
@@ -655,6 +900,7 @@ def fetch_safe_image(
         max_bytes=max_bytes,
         resolver=resolver,
         hop_validator=_hop_guard,
+        deadline=time.monotonic() + float(timeout),
     )
     if status < 200 or status >= 300:
         raise ValueError(f"Remote image HTTP {status}")
@@ -662,10 +908,237 @@ def fetch_safe_image(
     if detected is None:
         raise ValueError(f"Remote resource at {final_url} is not a valid PNG/JPEG/WEBP/GIF image")
     mime, width, height = detected
+    if width <= 0 or height <= 0:
+        raise ValueError("Blocked remote image with unknown or zero dimensions")
     # NEVER let user_clicked bypass <=2x2 tracking-pixel rejection!
-    if width > 0 and height > 0 and width <= 2 and height <= 2:
+    if width <= 2 and height <= 2:
         raise ValueError(f"Blocked {width}x{height} tracking pixel")
+    if (width * height) > MAX_IMAGE_MEGAPIXELS:
+        raise ValueError(f"Blocked oversized image ({width}x{height} exceeds {MAX_IMAGE_MEGAPIXELS} px limit)")
+    if min_dim > 0 and max(width, height) < min_dim:
+        raise ValueError(f"Image too small for gallery ({width}x{height} < {min_dim}px)")
     return mime, data, width, height
+
+
+class ImageDiskCache:
+    """Bounded disk LRU cache (~200 MiB) for verified proxied search thumbnails.
+
+    Keyed by SHA-256 of the verified URL. Old chats read from cache (`cache_only=1`)
+    without silently phoning remote hosts.
+    """
+
+    def __init__(self, cache_dir: Path, max_bytes: int = MAX_IMAGE_CACHE_BYTES) -> None:
+        self.cache_dir = Path(cache_dir)
+        self.max_bytes = max(1024 * 1024, int(max_bytes))
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _safe_key(sha_hex: str) -> str:
+        clean = re.sub(r"[^0-9a-fA-F]", "", str(sha_hex or "")).lower()[:64]
+        return clean
+
+    def get(self, sha_hex: str) -> Optional[Tuple[str, bytes, int, int]]:
+        key = self._safe_key(sha_hex)
+        if len(key) < 16:
+            return None
+        bin_p = self.cache_dir / f"{key}.bin"
+        meta_p = self.cache_dir / f"{key}.json"
+        with self._lock:
+            if not bin_p.is_file() or not meta_p.is_file():
+                return None
+            try:
+                meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                data = bin_p.read_bytes()
+                mime = str(meta.get("mime") or "")
+                w = int(meta.get("width") or 0)
+                h = int(meta.get("height") or 0)
+                if not mime or not data:
+                    return None
+                try:
+                    os.utime(meta_p, None)
+                except OSError:
+                    pass
+                return mime, data, w, h
+            except (OSError, json.JSONDecodeError, ValueError):
+                return None
+
+    def put(self, sha_hex: str, mime: str, data: bytes, width: int, height: int) -> None:
+        key = self._safe_key(sha_hex)
+        if len(key) < 16 or not data or len(data) > self.max_bytes:
+            return
+        with self._lock:
+            try:
+                self.cache_dir.mkdir(parents=True, exist_ok=True)
+                bin_p = self.cache_dir / f"{key}.bin"
+                meta_p = self.cache_dir / f"{key}.json"
+                tmp_b = self.cache_dir / f".{key}.bin.tmp"
+                tmp_m = self.cache_dir / f".{key}.json.tmp"
+                tmp_b.write_bytes(data)
+                os.replace(tmp_b, bin_p)
+                now = time.time()
+                tmp_m.write_text(
+                    json.dumps(
+                        {
+                            "mime": str(mime),
+                            "width": int(width),
+                            "height": int(height),
+                            "size": len(data),
+                            "fetched_at": now,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                os.replace(tmp_m, meta_p)
+                self._evict_locked()
+            except OSError:
+                pass
+
+    def _evict_locked(self) -> None:
+        try:
+            entries: List[Tuple[float, int, Path, Path]] = []
+            total = 0
+            for meta_p in self.cache_dir.glob("*.json"):
+                bin_p = meta_p.with_suffix(".bin")
+                if not bin_p.is_file():
+                    try:
+                        meta_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    continue
+                try:
+                    st_m = meta_p.stat()
+                    st_b = bin_p.stat()
+                    sz = int(st_b.st_size) + int(st_m.st_size)
+                    total += sz
+                    entries.append((float(st_m.st_mtime), sz, meta_p, bin_p))
+                except OSError:
+                    continue
+            if total <= self.max_bytes:
+                return
+            entries.sort(key=lambda x: x[0])  # oldest accessed first
+            for _mt, sz, meta_p, bin_p in entries:
+                if total <= self.max_bytes:
+                    break
+                try:
+                    bin_p.unlink(missing_ok=True)
+                    meta_p.unlink(missing_ok=True)
+                    total -= sz
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+
+_OG_IMG_META_RE = re.compile(
+    r'<meta\b[^>]*(?:property|name)\s*=\s*["\'](?:og:image|twitter:image)["\'][^>]*>',
+    re.I,
+)
+_META_CONTENT_RE = re.compile(r'content\s*=\s*["\']([^"\']+)["\']', re.I)
+
+
+def _extract_og_image(raw_html: str, base_url: str, page_title: str = "") -> List[Dict[str, str]]:
+    """Extract og:image / twitter:image from already-fetched HTML (0 extra network requests)."""
+    if not raw_html:
+        return []
+    head_slice = raw_html[:65536]
+    m = _OG_IMG_META_RE.search(head_slice)
+    if not m:
+        return []
+    cm = _META_CONTENT_RE.search(m.group(0))
+    if not cm:
+        return []
+    cand = html.unescape(cm.group(1)).strip()
+    if not cand:
+        return []
+    abs_url = urllib.parse.urljoin(base_url, cand)
+    if not abs_url.lower().startswith(("http://", "https://")):
+        return []
+    dom = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    return [
+        {
+            "url": abs_url,
+            "title": (page_title or dom or "Web image")[:160],
+            "source_url": base_url,
+            "domain": dom,
+            "kind": "og_image",
+        }
+    ]
+
+
+def _extract_tinyfish_search_images(raw_text: str) -> Tuple[str, List[Dict[str, str]]]:
+    """Parse TinyFish search JSON BEFORE the 4K cap, move `thumbnail_url` into a separate
+    `images` list, and strip thumbnail URLs from LLM text (saves tokens + KV-neutral!)."""
+    if not raw_text:
+        return raw_text, []
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return raw_text, []
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("results"), list):
+        return raw_text, []
+
+    images: List[Dict[str, str]] = []
+    seen_urls: Set[str] = set()
+    cleaned_results: List[Any] = []
+    changed = False
+    for item in parsed["results"]:
+        if not isinstance(item, dict):
+            cleaned_results.append(item)
+            continue
+        it_copy = dict(item)
+        thumb = it_copy.pop("thumbnail_url", None)
+        if thumb is not None:
+            changed = True
+        if isinstance(thumb, str):
+            thumb_clean = thumb.strip()
+            if thumb_clean.lower().startswith(("http://", "https://")) and thumb_clean not in seen_urls:
+                seen_urls.add(thumb_clean)
+                src_u = str(it_copy.get("url") or "").strip()
+                dom = str(it_copy.get("site_name") or "").strip()
+                if not dom and src_u:
+                    dom = (urllib.parse.urlsplit(src_u).hostname or "").lower()
+                images.append(
+                    {
+                        "url": thumb_clean,
+                        "title": str(it_copy.get("title") or dom or "Image").strip()[:160],
+                        "source_url": src_u,
+                        "domain": dom[:80],
+                        "kind": "search_thumbnail",
+                    }
+                )
+        cleaned_results.append(it_copy)
+
+    if not changed:
+        return raw_text, images
+    out_obj = dict(parsed)
+    out_obj["results"] = cleaned_results
+    return json.dumps(out_obj, ensure_ascii=False), images
+
+
+def _tinyfish_search_result_urls(raw_text: str) -> List[str]:
+    """Trusted provenance URLs from a TinyFish search payload.
+
+    ONLY structured `results[].url` http/https values are learned (dedup, cap 20).
+    Non-JSON or wrong-shaped payloads yield NO urls: URLs embedded in free text
+    (snippets/descriptions/bodies) must never enter the provenance allow set.
+    The search content itself remains available to the model either way.
+    """
+    try:
+        parsed = json.loads(raw_text or "")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("results"), list):
+        return []
+    out: List[str] = []
+    for item in parsed["results"]:
+        if not isinstance(item, dict):
+            continue
+        u = str(item.get("url") or "").strip()
+        if u.lower().startswith(("http://", "https://")) and u not in out:
+            out.append(u)
+        if len(out) >= 20:
+            break
+    return out
 
 
 def _format_fetched_at(tz_name: str = "") -> str:
@@ -729,6 +1202,7 @@ class McpHub:
         self._resolver = resolver
         self._allow_localhost_mcp = bool(allow_localhost_mcp)
         self._lock = threading.RLock()
+        self._page_cache = _WebPageCache()
         self._config = self._load_config()
 
     def _load_config(self) -> Dict[str, Any]:
@@ -981,7 +1455,20 @@ class McpHub:
 
         provider = self.resolve_provider(web_mode)
         if provider == "tinyfish":
-            return self._exec_tinyfish(canonical_name, arguments)
+            res = self._exec_tinyfish(canonical_name, arguments)
+            # In 'auto' mode, fall back cleanly to builtin SSRF-safe fetch if TinyFish fetch_content
+            # fails (e.g. HTTP 4xx/5xx or remote schema error) — never bypass SSRF validation errors!
+            if (
+                not res.get("ok")
+                and canonical_name == "web_fetch"
+                and (web_mode or "auto").strip().lower() == "auto"
+                and not res.get("ssrf_blocked")
+            ):
+                fallback = self._exec_builtin("web_fetch", arguments)
+                if fallback.get("ok"):
+                    fallback["fallback_from"] = "tinyfish"
+                    return fallback
+            return res
         return self._exec_builtin(canonical_name, arguments)
 
     def _exec_tinyfish(self, canonical_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
@@ -990,6 +1477,10 @@ class McpHub:
             return self._exec_builtin(canonical_name, arguments)
         remote_tool = "search" if canonical_name == "web_search" else "fetch_content"
         label = "TinyFish (search)" if canonical_name == "web_search" else "TinyFish (fetch_content)"
+        ssrf_blocked = False
+        # Provenance-trusted URLs only: SSRF-validated request URL + structured result URLs.
+        # NEVER URLs regex-extracted from fetched page body text (injection vector!).
+        trusted_urls: List[str] = []
         try:
             tf_url = self._tinyfish_url()
             parsed_tf = urllib.parse.urlsplit(tf_url)
@@ -1003,23 +1494,115 @@ class McpHub:
                 allow_localhost=self._allow_localhost_mcp,
                 resolver=self._resolver,
             )
+            max_chars = MAX_TOOL_RESULT_CHARS
             if canonical_name == "web_search":
                 query = str(arguments.get("query") or "").strip()
                 if not query:
                     raise ValueError("Empty query")
                 max_res_raw = arguments.get("max_results", 5)
                 max_res = max(1, min(10, int(max_res_raw if max_res_raw is not None else 5)))
-                remote_args: Dict[str, Any] = {"query": query, "max_results": max_res}
+                remote_args: Dict[str, Any] = {
+                    "query": query,
+                    "max_results": max_res,
+                    "include_thumbnail": "true",
+                }
             else:
                 url = str(arguments.get("url") or "").strip()
-                validate_public_url(url, resolver=self._resolver)
+                try:
+                    validate_public_url(url, resolver=self._resolver)
+                except ValueError:
+                    ssrf_blocked = True
+                    raise
+                trusted_urls.append(url)  # trusted: SSRF-validated request URL
                 mc_raw = arguments.get("max_chars", MAX_TOOL_RESULT_CHARS)
                 max_chars = max(100, min(MAX_TOOL_RESULT_CHARS, int(mc_raw if mc_raw is not None else MAX_TOOL_RESULT_CHARS)))
-                remote_args = {"url": url, "max_chars": max_chars}
+                try:
+                    offset = max(0, int(arguments.get("offset", 0) or 0))
+                except (TypeError, ValueError):
+                    offset = 0
+                find_q = str(arguments.get("find") or "").strip()
+                cached_p = self._page_cache.get("tinyfish", url)
+                if cached_p is not None and (offset > 0 or find_q):
+                    sliced = _slice_page_text(cached_p["full_text"], offset=offset, find=find_q, max_chars=max_chars)
+                    payload_c: Dict[str, Any] = {
+                        "fetched_at": cached_p["fetched_at"],
+                        "cached": True,
+                        "url": cached_p["url"],
+                        "title": cached_p.get("title", ""),
+                        **sliced,
+                    }
+                    return {
+                        "ok": True,
+                        "provider": "tinyfish",
+                        "provider_label": label,
+                        "tool": canonical_name,
+                        "remote_tool": remote_tool,
+                        "fetched_at": cached_p["fetched_at"],
+                        "content": _cap_result_text(json.dumps(payload_c, ensure_ascii=False), MAX_TOOL_RESULT_CHARS),
+                        "urls": [cached_p["url"]],
+                        "images": [],
+                    }
+                # TinyFish MCP `fetch_content` requires `"urls": [url]` (array) and `"format": "markdown"`.
+                remote_args = {"urls": [url], "format": "markdown"}
 
             raw = client.call_tool(remote_tool, remote_args)
+            if isinstance(raw, dict) and raw.get("isError"):
+                err_txt = _extract_mcp_result_text(raw) or "MCP tool returned isError"
+                raise RuntimeError(err_txt[:300])
+            extracted = _extract_mcp_result_text(raw)
+            extracted_images: List[Dict[str, str]] = []
             fetched_at = _format_fetched_at(self.get_context_prefs().get("timezone", ""))
-            text = _stamp_fetched_at(_cap_result_text(_extract_mcp_result_text(raw), MAX_TOOL_RESULT_CHARS), fetched_at)
+            if canonical_name == "web_search" and extracted:
+                extracted, extracted_images = _extract_tinyfish_search_images(extracted)
+                trusted_urls = _tinyfish_search_result_urls(extracted)
+            elif canonical_name == "web_fetch" and extracted:
+                try:
+                    offset_tf = max(0, int(arguments.get("offset", 0) or 0))
+                except (TypeError, ValueError):
+                    offset_tf = 0
+                find_tf = str(arguments.get("find") or "").strip()
+                try:
+                    parsed_fc = json.loads(extracted)
+                    if isinstance(parsed_fc, dict) and isinstance(parsed_fc.get("results"), list) and parsed_fc["results"]:
+                        first_r = parsed_fc["results"][0]
+                        if isinstance(first_r, dict):
+                            if first_r.get("error") and not (first_r.get("content") or first_r.get("text") or first_r.get("markdown")):
+                                raise RuntimeError(str(first_r.get("error"))[:300])
+                            body_txt = first_r.get("content") or first_r.get("markdown") or first_r.get("text")
+                            if isinstance(body_txt, str) and body_txt.strip():
+                                full_body = body_txt[:MAX_WEB_PAGE_CACHE_CHARS]
+                                res_url = str(first_r.get("url") or arguments.get("url") or "")
+                                if res_url.lower().startswith(("http://", "https://")) and res_url not in trusted_urls:
+                                    trusted_urls.append(res_url)  # trusted: structured result URL
+                                res_title = str(first_r.get("title") or "")
+                                self._page_cache.put(
+                                    "tinyfish",
+                                    str(arguments.get("url") or res_url),
+                                    {"url": res_url, "title": res_title, "full_text": full_body, "fetched_at": fetched_at},
+                                )
+                                sliced_tf = _slice_page_text(full_body, offset=offset_tf, find=find_tf, max_chars=max_chars)
+                                extracted = json.dumps(
+                                    {
+                                        "url": res_url,
+                                        "title": res_title,
+                                        **sliced_tf,
+                                    },
+                                    ensure_ascii=False,
+                                )
+                except json.JSONDecodeError:
+                    full_body = extracted[:MAX_WEB_PAGE_CACHE_CHARS]
+                    res_url = str(arguments.get("url") or "").strip()
+                    if res_url and res_url not in trusted_urls:
+                        trusted_urls.append(res_url)
+                    self._page_cache.put(
+                        "tinyfish",
+                        res_url,
+                        {"url": res_url, "title": "", "full_text": full_body, "fetched_at": fetched_at},
+                    )
+                    if offset_tf > 0 or find_tf:
+                        sliced_tf = _slice_page_text(full_body, offset=offset_tf, find=find_tf, max_chars=max_chars)
+                        extracted = json.dumps({"url": res_url, **sliced_tf}, ensure_ascii=False)
+            text = _stamp_fetched_at(_cap_result_text(extracted, max_chars), fetched_at)
             return {
                 "ok": True,
                 "provider": "tinyfish",
@@ -1028,10 +1611,11 @@ class McpHub:
                 "remote_tool": remote_tool,
                 "fetched_at": fetched_at,
                 "content": text,
-                "urls": _extract_urls(text),
+                "urls": trusted_urls,
+                "images": extracted_images,
             }
         except Exception as exc:
-            return {
+            out_err: Dict[str, Any] = {
                 "ok": False,
                 "provider": "tinyfish",
                 "provider_label": label,
@@ -1040,6 +1624,9 @@ class McpHub:
                 "content": json.dumps({"error": str(exc)}),
                 "urls": [],
             }
+            if ssrf_blocked:
+                out_err["ssrf_blocked"] = True
+            return out_err
 
     def _exec_builtin(self, canonical_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         if canonical_name == "web_search":
@@ -1084,30 +1671,90 @@ class McpHub:
                     "urls": [],
                 }
 
-        # web_fetch
+        # web_fetch (with in-memory full-page cache, offset/find slicing, and native PDF extraction!)
         try:
             url = str(arguments.get("url") or "").strip()
             mc_raw = arguments.get("max_chars", MAX_TOOL_RESULT_CHARS)
             max_chars = max(100, min(MAX_TOOL_RESULT_CHARS, int(mc_raw if mc_raw is not None else MAX_TOOL_RESULT_CHARS)))
+            try:
+                offset = max(0, int(arguments.get("offset", 0) or 0))
+            except (TypeError, ValueError):
+                offset = 0
+            find_q = str(arguments.get("find") or "").strip()
+
+            cached_b = self._page_cache.get("builtin", url)
+            if cached_b is not None and (offset > 0 or find_q):
+                sliced_b = _slice_page_text(cached_b["full_text"], offset=offset, find=find_q, max_chars=max_chars)
+                payload_b: Dict[str, Any] = {
+                    "fetched_at": cached_b["fetched_at"],
+                    "cached": True,
+                    "provider": "builtin",
+                    "url": cached_b["url"],
+                    "status": cached_b.get("status", 200),
+                    **sliced_b,
+                }
+                return {
+                    "ok": True,
+                    "provider": "builtin",
+                    "provider_label": "Web Fetch",
+                    "tool": "web_fetch",
+                    "fetched_at": cached_b["fetched_at"],
+                    "content": _cap_result_text(json.dumps(payload_b, ensure_ascii=False), MAX_TOOL_RESULT_CHARS),
+                    "urls": [cached_b["url"]],
+                    "images": [],
+                }
+
             final_url, status, resp_hdrs, body = ssrf_safe_fetch(
                 url,
                 method="GET",
                 timeout=TOOL_TIMEOUT_SEC,
+                max_bytes=MAX_WEB_PDF_BYTES,
                 resolver=self._resolver,
             )
             ctype = (resp_hdrs.get("content-type") or "").lower()
-            raw_text = body.decode("utf-8", errors="replace")
-            clean = html_to_clean_text(raw_text, max_chars=max_chars) if "html" in ctype or "<html" in raw_text[:400].lower() else _cap_result_text(raw_text, max_chars)
+            is_pdf = (
+                "application/pdf" in ctype
+                or body.startswith(b"%PDF-")
+                or final_url.lower().split("?", 1)[0].endswith(".pdf")
+            )
+            og_imgs: List[Dict[str, str]] = []
+            if is_pdf:
+                full_clean, _pdf_warn = _extract_pdf(body)
+                full_clean = (full_clean or "")[:MAX_WEB_PAGE_CACHE_CHARS]
+            else:
+                raw_text = body.decode("utf-8", errors="replace")
+                is_html = "html" in ctype or "<html" in raw_text[:400].lower()
+                if is_html:
+                    og_imgs = _extract_og_image(raw_text, final_url)
+                    full_clean = html_to_clean_text(raw_text, max_chars=MAX_WEB_PAGE_CACHE_CHARS)
+                else:
+                    full_clean = raw_text[:MAX_WEB_PAGE_CACHE_CHARS]
+
             fetched_at = _format_fetched_at(self.get_context_prefs().get("timezone", ""))
-            payload = {"fetched_at": fetched_at, "provider": "builtin", "url": final_url, "status": status, "text": clean}
+            if 200 <= status < 300 and full_clean:
+                entry_b = {"url": final_url, "status": status, "full_text": full_clean, "fetched_at": fetched_at}
+                self._page_cache.put("builtin", url, entry_b)
+                if final_url != url:
+                    self._page_cache.put("builtin", final_url, entry_b)
+
+            sliced = _slice_page_text(full_clean, offset=offset, find=find_q, max_chars=max_chars)
+            payload: Dict[str, Any] = {
+                "fetched_at": fetched_at,
+                "provider": "builtin",
+                "url": final_url,
+                "status": status,
+                "content_kind": "pdf" if is_pdf else "web",
+                **sliced,
+            }
             return {
                 "ok": 200 <= status < 300,
                 "provider": "builtin",
-                "provider_label": "Web Fetch",
+                "provider_label": "Web Fetch (PDF)" if is_pdf else "Web Fetch",
                 "tool": "web_fetch",
                 "fetched_at": fetched_at,
                 "content": _cap_result_text(json.dumps(payload, ensure_ascii=False), MAX_TOOL_RESULT_CHARS),
                 "urls": [final_url],
+                "images": og_imgs,
             }
         except Exception as exc:
             return {
@@ -1119,14 +1766,3 @@ class McpHub:
                 "content": json.dumps({"error": str(exc)}),
                 "urls": [],
             }
-
-
-def _extract_urls(text: str) -> List[str]:
-    found = re.findall(r"https?://[^\s\"'<>)\]]+", text or "")
-    out: List[str] = []
-    for u in found:
-        if u not in out:
-            out.append(u)
-        if len(out) >= 20:
-            break
-    return out

@@ -364,8 +364,8 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; marg
 .studio-link { text-decoration: none; cursor: pointer; opacity: 0.78; }
 .studio-link:hover { opacity: 1; }
 .studio-link.online {
-  opacity: 1; color: #5af275; background: #16261e;
-  border-color: #2b8a56; box-shadow: inset 0 -3px 0 #39d353;
+  opacity: 1; color: #5af275; background: #23262d;
+  border-color: #2b8a56; box-shadow: none;
 }
 .studio-link.online:hover { background: #1d3529; color: #8aff9f; }
 .sys-pill {
@@ -389,7 +389,7 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; marg
    TAB 1: CONSOLE (SNES STUDIO PRO — A2 + A1 PWR SWITCH & GOLD PINS)
    ================================================================ */
 .console-view {
-  grid-template-columns: 320px 1fr;
+  grid-template-columns: 320px minmax(0, 1fr);
   gap: 8px;
 }
 
@@ -491,8 +491,8 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; marg
 .console-deck {
   padding: 8px 10px;
   display: grid;
-  grid-template-columns: 246px 1fr 142px 262px;
-  gap: 9px; align-items: stretch;
+  grid-template-columns: 246px minmax(0, 1fr) 142px 262px;
+  gap: 9px; align-items: stretch; min-width: 0;
 }
 .deck-section { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .deck-label {
@@ -828,16 +828,16 @@ pre.code {
    TAB 2: 2ND MONITOR (A4 WIDESCREEN PI OBSERVABILITY COCKPIT)
    ================================================================ */
 .m2-view {
-  grid-template-columns: 214px 1fr;
-  grid-template-rows: 86px 1fr;
+  grid-template-columns: 214px minmax(0, 1fr);
+  grid-template-rows: 86px minmax(0, 1fr);
   gap: 8px;
 }
 .m2-deck {
   grid-column: 1 / 3;
   padding: 6px 9px;
   display: grid;
-  grid-template-columns: 238px 1fr 164px 236px;
-  gap: 9px; align-items: stretch;
+  grid-template-columns: 238px minmax(0, 1fr) 164px 236px;
+  gap: 9px; align-items: stretch; min-width: 0;
 }
 .mini-bay {
   padding: 6px 8px; color: #e6ece9;
@@ -926,17 +926,17 @@ pre.code {
   padding: 6px; font-size: 8px; color: #e8d7bc; line-height: 1.4;
 }
 
-.cockpit-frame { padding: 8px; display: flex; flex-direction: column; min-height: 0; }
+.cockpit-frame { padding: 8px; display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .cockpit-crt {
   flex: 1; background: var(--crt-bg);
   border-top: 3px solid #0b0d10; border-left: 3px solid #0b0d10;
   border-right: 3px solid var(--shell-hi); border-bottom: 3px solid var(--shell-hi);
-  display: flex; flex-direction: column; min-height: 0; color: var(--crt-text);
+  display: flex; flex-direction: column; min-height: 0; min-width: 0; color: var(--crt-text);
 }
-.cp-split { flex: 1; min-height: 0; display: grid; grid-template-columns: 1.72fr 1fr; }
+.cp-split { flex: 1; min-height: 0; min-width: 0; display: grid; grid-template-columns: minmax(0, 1.72fr) minmax(0, 1fr); }
 .pi-stream {
   border-right: 2px solid #262e38;
-  padding: 12px 15px; display: flex; flex-direction: column; gap: 9px; overflow-y: auto;
+  padding: 12px 15px; display: flex; flex-direction: column; gap: 9px; overflow-y: auto; min-width: 0;
 }
 .tool-stack { display: flex; flex-direction: column; gap: 4px; }
 .tool-item {
@@ -949,7 +949,7 @@ pre.code {
 
 .tele-rail {
   padding: 10px 11px; display: flex; flex-direction: column; gap: 8px;
-  background: #12161a; overflow: hidden;
+  background: #12161a; overflow: hidden; min-width: 0;
 }
 .t-card {
   background: #191f26; border: 1px solid #2e3743; padding: 8px 10px;
@@ -1795,6 +1795,74 @@ pre.code {
 /* Mouse-wheel friendly think/tool tails (no forced snap-back when scrolling up) */
 .blk-tail { overscroll-behavior: contain; }
 
+/* C1-C4 & F3/F8/F10: 9px floor, structured X-Ray diff, Same-Tab Channel Flip, Cracked Cart, SMPTE NO SIGNAL */
+.crt-frame, .crt-screen, .console-right, .m2-rail, .shelf-rack { min-width: 0; }
+.ctl-btn, .gpu-mini-row, .ledger-strip, .spill-preview-txt, .snes-btn.lock-btn { font-size: 9px; }
+.xray-banner {
+  contain: inline-size; min-width: 0; font-size: 9px;
+  white-space: normal; overflow: hidden;
+}
+.xray-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.xray-sum { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.xray-diff-btn {
+  padding: 1px 6px; font-size: 8.5px; font-weight: 700; font-family: var(--mono);
+  background: #23180c; border: 1px solid #d99a26; color: #ffd97d; cursor: pointer; flex-shrink: 0;
+}
+.xray-diff-btn:hover { background: #d99a26; color: #191205; }
+.xray-diff-box {
+  margin-top: 4px; padding: 5px 7px; background: #10151c; border: 1px solid #354152;
+  font-size: 9px; line-height: 1.4; white-space: pre-wrap; word-break: break-word; color: #dce6e2;
+}
+.xray-diff-box[hidden] { display: none; }
+.xray-diff-before { color: #ff9c9c; }
+.xray-diff-after { color: #6ef785; }
+.tool-pill { gap: 6px; }
+
+/* F3: Cracked Cartridge SVG badge on PREFIX_BUST warn/alert */
+.cb-crack-svg { display: inline-block; vertical-align: -2px; margin-right: 3px; }
+.cb-pill.trip .cb-crack-svg, .cb-pill.warn .cb-crack-svg { animation: fx-cb-jolt 360ms steps(3); }
+@keyframes fx-cb-jolt { 0% { transform: translateX(0); } 33% { transform: translateX(-1px); } 66% { transform: translateX(1px); } 100% { transform: none; } }
+
+/* F8: Same-Tab CRT Channel-Flip Overlay */
+.ch-flip-overlay {
+  position: fixed; inset: 0; z-index: 250; pointer-events: none;
+  background: rgba(8, 12, 18, 0.72);
+}
+.ch-flip-overlay[hidden] { display: none; }
+.ch-flip-noise {
+  position: absolute; inset: 0;
+  background-image:
+    repeating-linear-gradient(0deg, rgba(255,255,255,0.22) 0 2px, rgba(0,0,0,0.42) 2px 4px),
+    repeating-linear-gradient(90deg, rgba(160,210,255,0.2) 0 3px, rgba(20,25,35,0.4) 3px 6px);
+  animation: fx-ch-noise 150ms steps(2) forwards;
+}
+.ch-flip-line {
+  position: absolute; left: 0; right: 0; top: 50%; height: 2px;
+  background: #e6fff2; opacity: 0;
+  animation: fx-ch-pline 220ms steps(3) forwards;
+}
+@keyframes fx-ch-noise { 0% { opacity: 0.9; } 50% { opacity: 0.45; } 100% { opacity: 0.8; } }
+@keyframes fx-ch-pline { 0% { transform: scaleX(0.08); opacity: 1; } 50% { transform: scaleX(1); opacity: 0.85; } 100% { transform: scaleX(1); opacity: 0; } }
+
+/* F10: SMPTE NO SIGNAL on Core Bay when Engine offline + cleanly fading reconnect line */
+.core-bay { position: relative; overflow: hidden; }
+.core-smpte-overlay {
+  position: absolute; inset: 0; z-index: 12; display: flex; flex-direction: column; pointer-events: none;
+}
+.core-smpte-overlay[hidden] { display: none; }
+.core-smpte-overlay .smpte-top { flex: 3; display: grid; grid-template-columns: repeat(7, 1fr); }
+.core-smpte-overlay .smpte-bot { flex: 1; display: grid; grid-template-columns: repeat(7, 1fr); }
+.core-smpte-overlay .smpte-badge {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  background: #0d1015; border: 2px solid #ef5350; color: #ff9c9c;
+  padding: 2px 8px; font-size: 9.5px; font-weight: 700; letter-spacing: 0.7px;
+}
+.core-bay.is-reconnected::after {
+  content: ''; position: absolute; left: 0; right: 0; top: 50%; height: 2px;
+  background: #d8ffea; opacity: 0; pointer-events: none; z-index: 15;
+  animation: fx-ch-pline 360ms steps(4) forwards;
+}
+
 body.no-pixel-fx *, body.no-pixel-fx *::before, body.no-pixel-fx *::after {
   animation: none !important; transition: none !important;
 }
@@ -1997,14 +2065,14 @@ pre.snippet {
       <button class="hw-tab active" data-tab="console" onclick="setTab('console')">
         <span class="tab-pip"></span>CONSOLE
       </button>
-      <a class="hw-tab studio-link" id="top-studio-link" href="http://127.0.0.1:4482" target="_blank" rel="noopener noreferrer" title="Run start_megaslot.ps1 to enable Studio Chat">
+      <a class="hw-tab studio-link" id="top-studio-link" href="http://127.0.0.1:4482" title="Run start_megaslot.ps1 to enable Studio Chat">
         <span class="led" id="top-studio-led"></span><span id="top-studio-txt">STUDIO CHAT</span>
       </a>
       <button class="hw-tab" data-tab="monitor2" onclick="setTab('monitor2')">
         <span class="tab-pip"></span>2ND MONITOR
       </button>
       <button class="hw-tab" data-tab="living" onclick="setTab('living')">
-        <span class="tab-pip"></span>LIVING CORE &amp; TRAINING
+        <span class="tab-pip"></span>LIVING CORE
       </button>
       <button class="hw-tab" data-tab="settings" onclick="setTab('settings')">
         <span class="tab-pip"></span>SETTINGS
@@ -3549,6 +3617,52 @@ function fxSaved(toastId, viewId) {
   if (ee) playFx(ee, 'eeprom');
 }
 
+// F8 Same-Tab Channel Flip + F10 SMPTE NO SIGNAL state for Core Bay
+let fxCoreWasOffline = false;
+let fxCoreReconnTimer = null;
+function fxSyncCoreOffline(isOffline) {
+  const bay = document.querySelector('.core-bay');
+  if (!bay) return;
+  let ov = document.getElementById('core-smpte-overlay');
+  if (!ov) {
+    ov = document.createElement('div');
+    ov.id = 'core-smpte-overlay';
+    ov.className = 'core-smpte-overlay';
+    ov.hidden = true;
+    ov.innerHTML =
+      '<div class="smpte-top"><div style="background:#b4b4b4"></div><div style="background:#c4c41e"></div><div style="background:#1ec4c4"></div><div style="background:#1ec41e"></div><div style="background:#c41ec4"></div><div style="background:#c41e1e"></div><div style="background:#1e1ec4"></div></div>' +
+      '<div class="smpte-bot"><div style="background:#1e1ec4"></div><div style="background:#111"></div><div style="background:#c41ec4"></div><div style="background:#111"></div><div style="background:#1ec4c4"></div><div style="background:#111"></div><div style="background:#b4b4b4"></div></div>' +
+      '<div class="smpte-badge">NO SIGNAL</div>';
+    bay.appendChild(ov);
+  }
+  ov.hidden = !isOffline;
+  if (isOffline) {
+    fxCoreWasOffline = true;
+    bay.classList.remove('is-reconnected');
+  } else if (fxCoreWasOffline) {
+    fxCoreWasOffline = false;
+    bay.classList.remove('is-reconnected');
+    void bay.offsetWidth;
+    bay.classList.add('is-reconnected');
+    clearTimeout(fxCoreReconnTimer);
+    fxCoreReconnTimer = setTimeout(() => bay.classList.remove('is-reconnected'), 420);
+  }
+}
+function fxNavigateSameTab(href) {
+  if (!href) return;
+  if (document.body.classList.contains('no-pixel-fx')) { window.location.href = href; return; }
+  let ov = document.getElementById('ch-flip-overlay');
+  if (!ov) {
+    ov = document.createElement('div');
+    ov.id = 'ch-flip-overlay';
+    ov.className = 'ch-flip-overlay';
+    ov.innerHTML = '<div class="ch-flip-noise"></div><div class="ch-flip-line"></div>';
+    document.body.appendChild(ov);
+  }
+  ov.hidden = false;
+  setTimeout(() => { window.location.href = href; }, 135);
+}
+
 // Runs after the inline onclick handlers, which may already have replaced the clicked button.
 document.addEventListener('click', ev => {
   fxSwitches();
@@ -4451,11 +4565,27 @@ function renderActiveCtlAndXray() {
       const isAlert = liveSession && liveSession.circuit_breakers &&
         liveSession.circuit_breakers.prefix_bust && liveSession.circuit_breakers.prefix_bust.status === 'alert';
       el.className = 'xray-banner show' + (isAlert ? '' : ' warn');
-      el.textContent = xr.banner;
+      const tokPos = xr.bust_pos !== undefined ? Number(xr.bust_pos).toLocaleString('en-US') : '';
+      const cause = String(xr.cause || 'client edit').replace(/_/g, ' ');
+      const bef = String(xr.before || '');
+      const aft = String(xr.after || '');
+      const hasDiff = !!(bef || aft);
+      const sumTxt = tokPos ? `BUST @ tok ${tokPos} · ${cause}${hasDiff ? ` · −${bef.length}/+${aft.length} ch` : ''}` : String(xr.banner || '').slice(0, 120);
+      const key = sumTxt + '|' + bef.slice(0, 40) + '|' + aft.slice(0, 40);
+      if (el.dataset.xrayKey !== key) {
+        el.dataset.xrayKey = key;
+        const diffId = id + '-diff';
+        el.innerHTML =
+          `<div class="xray-head"><span class="xray-sum" title="${esc(xr.banner)}">${esc(sumTxt)}</span>` +
+          (hasDiff ? `<button type="button" class="xray-diff-btn" onclick="const d=document.getElementById('${diffId}');if(d){d.hidden=!d.hidden;this.textContent=d.hidden?'DIFF ▸':'DIFF ▾';}">DIFF ▸</button>` : '') +
+          `</div>` +
+          (hasDiff ? `<div class="xray-diff-box" id="${diffId}" hidden><div class="xray-diff-before">− ${esc(bef.slice(0, 260))}</div><div class="xray-diff-after">+ ${esc(aft.slice(0, 260))}</div></div>` : '');
+      }
       el.title = xr.banner;
     } else {
       el.className = 'xray-banner';
-      el.textContent = '';
+      el.dataset.xrayKey = '';
+      el.innerHTML = '';
     }
   });
 }
@@ -4465,7 +4595,8 @@ function ledBar10(pct) {
   return Array.from({length: 10}, (_, i) =>
     `<i class="${i < n ? (i >= 8 ? 'r' : (i >= 6 ? 'a' : 'g')) : ''}"></i>`).join('');
 }
-
+)MS_UI_13";
+        s += R"MS_UI_13B(
 function renderGpuTelemetry() {
   const g = demoMode
     ? { available:true, source:'adl_bridge', gpu_name:'RX 7900 XTX', gpu_util_pct:92, mem_util_pct:64, sclk_mhz:2480, mclk_mhz:1250, power_w:318, temp_edge_c:61, temp_hotspot_c:78, temp_vram_c:74, fan_rpm:1840, fan_pct:54, duty_busy_pct:92 }
@@ -4507,7 +4638,7 @@ function renderGpuTelemetry() {
   const clkEl = document.getElementById('m2-gpu-clk');
   if (clkEl) clkEl.textContent = g.available ? `${g.sclk_mhz||0} / ${g.mclk_mhz||0} MHz` : '— / — MHz';
   const pwrEl = document.getElementById('m2-gpu-pwr');
-)MS_UI_13";
+)MS_UI_13B";
         s += R"MS_UI_14(  if (pwrEl) pwrEl.textContent = g.available ? `${Number(g.power_w||0).toFixed(0)} W` : '— W';
   const fanEl = document.getElementById('m2-gpu-fan');
   if (fanEl) fanEl.textContent = g.available ? `${Math.round(g.fan_pct||0)}% (${g.fan_rpm||0})` : '— %';
@@ -4547,7 +4678,10 @@ function renderCircuitBreakers() {
     const st = stObj.status || 'ok';
     btn.className = 'cb-pill' + (st === 'alert' ? ' trip' : (st === 'warn' ? ' warn' : ''));
     const ledCls = st === 'alert' ? 'r' : (st === 'warn' ? 'a' : 'g');
-    setHtml(btn, `<span class="led ${ledCls}"></span>${key} ${st.toUpperCase()}`);
+    const crackIco = (key === 'PREFIX_BUST' && (st === 'alert' || st === 'warn'))
+      ? '<svg class="px cb-crack-svg" width="11" height="9" viewBox="0 0 13 11" aria-hidden="true"><rect x="0" y="1" width="13" height="10" fill="#2b3340"/><rect x="1" y="2" width="11" height="8" fill="#b8b5ab"/><rect x="2" y="3" width="9" height="4" fill="#2e5ea8"/><path d="M7 1h1v2h-1v1h-1v2h1v1h-1v3h-1v-3h1v-1h-1v-2h1v-1h1z" fill="#ef5350"/></svg>'
+      : '';
+    setHtml(btn, `${crackIco}<span class="led ${ledCls}"></span>${key} ${st.toUpperCase()}`);
     btn.title = key + ': ' + (stObj.detail || st);
   });
 }
@@ -4576,25 +4710,25 @@ function renderSlotsAndShelves() {
     ? `<div class="slot0-bar ${s0On ? '' : 'off'}" id="slot0-opsdc-bar" onclick="toggleOpsdcSlot0()" title="Slot 0 OPSDC (Reversible α₀ ∈ [0.00, 1.15]) — click to toggle via /api/slot0">
       <span style="display:flex;align-items:center;gap:5px;font-weight:700">
         <span class="led ${s0On ? 'b' : ''}"></span>
-        <span>SLOT 0 · OPSDC [S]</span>
+        <span>SLOT 0 · GENERAL + REASONING</span>
         <span style="font-size:7px;opacity:0.82;font-weight:400">${esc(s0Sub)}</span>
       </span>
       <span class="slot0-chip">${s0On ? ('ON · α₀=' + s0Alpha.toFixed(2)) : 'OFF · α₀=0.00'}</span>
     </div>`
-    : `<div class="slot0-bar off readonly" id="slot0-opsdc-bar" title="No --lora-slot0 adapter loaded at startup">
+    : `<div class="slot0-bar off readonly" id="slot0-opsdc-bar" title="Slot 0: General + Reasoning (Base-only until Phase 3)">
       <span style="display:flex;align-items:center;gap:5px;font-weight:700">
         <span class="led"></span>
-        <span>SLOT 0 · OPSDC [S]</span>
-        <span style="font-size:7px;opacity:0.75;font-weight:400">No --lora-slot0 loaded</span>
+        <span>SLOT 0 · GENERAL + REASONING</span>
+        <span style="font-size:7px;opacity:0.75;font-weight:400">Base-only (no --lora-slot0)</span>
       </span>
-      <span class="slot0-chip">NO ADAPTER</span>
+      <span class="slot0-chip">BASE-ONLY</span>
     </div>`;
 
   setHtml(document.getElementById('console-slots'), `
     ${slot0Html}
     <div class="slots-grid">
       <div class="cart-slot">
-        <div class="slot-head"><span>SLOT 1 · LIVE [S]</span><span style="display:flex;align-items:center;gap:3px;color:#39d353"><span class="led g"></span>${activeLora || demoMode ? 'ACTIVE' : 'BASE'}</span></div>
+        <div class="slot-head"><span>SLOT 1 · CLARITY + STYLE</span><span style="display:flex;align-items:center;gap:3px;color:#39d353"><span class="led g"></span>${activeLora || demoMode ? 'ACTIVE' : 'BASE'}</span></div>
         <div class="plugged-cart">
           ${cartRibs()}
           <div class="plugged-sticker" style="background:#2e5ea8">
@@ -4609,7 +4743,7 @@ function renderSlotsAndShelves() {
         ${goldPins()}
       </div>
       <div class="cart-slot">
-        <div class="slot-head"><span>SLOT 2 · DEMAND [S/S+]</span><span style="display:flex;align-items:center;gap:3px;color:#f2b43b"><span class="led ${shelfItems[0]||demoMode?'a':''}"></span>${slot2Pinned?'PINNED':'0µs AUTO'}</span></div>
+        <div class="slot-head"><span>SLOT 2 · SOFTWARE + CODE</span><span style="display:flex;align-items:center;gap:3px;color:#f2b43b"><span class="led ${shelfItems[0]||demoMode?'a':''}"></span>${slot2Pinned?'PINNED':'0µs AUTO'}</span></div>
         <div class="plugged-cart">
           ${cartRibs()}
           <div class="plugged-sticker" style="background:${demoMode||shelfItems[0]?'#2b8a56':'#3c434d'}">
@@ -4719,7 +4853,7 @@ function renderCoreAndTelemetry() {
   const vramRatio = vramTotGib > 0 ? (vramUsedGib / vramTotGib) : 0;
 )MS_UI_14B";
         s += R"MS_UI_15(  const seqLen = demoMode ? 43600 : (s && s.context ? Number(s.context.seq_len || 0) : 0);
-  const maxCtx = demoMode ? 262144 : (s && s.context ? Number(s.context.max_context || 0) : 0);
+  const maxCtx = demoMode ? 1048576 : (s && s.context ? Number(s.context.max_context || 0) : 0);
   const ctxPct = maxCtx > 0 ? ((seqLen / maxCtx) * 100) : 0;
 
   const act = (s && s.active) || {};
@@ -4932,7 +5066,7 @@ function renderTurnHtml(turn, compact, scope) {
   const thLines = countTextLines(turn.reasoning);
   const anLines = countTextLines(turn.content);
   const toolsHtml = inc.length > 0
-    ? `<div class="${compact?'tools-strip':'tool-stack'}">${inc.map(t => `<div class="${compact?'tool-pill':'tool-item'}"><span><span class="ok">✓</span> <b>${esc(t.name)}</b> ×${t.count}</span><span class="dim">${fmtTok(t.chars)} ch</span></div>`).join('')}</div>`
+    ? `<div class="${compact?'tools-strip':'tool-stack'}">${inc.map(t => `<div class="${compact?'tool-pill':'tool-item'}"><span><span class="ok">✓</span> <b>${esc(t.name)}</b> ×${t.count}</span> <span class="dim">${compact ? '· ' : ''}${fmtTok(t.chars)} ch</span></div>`).join('')}</div>`
     : '';
   const callsHtml = tcs.length > 0
     ? `<div class="${compact?'tools-strip':'tool-stack'}">${tcs.map(tc => `<div class="${compact?'tool-pill':'tool-item'}"><span><span class="a">→</span> <b>${esc(tc.name)}</b>&nbsp;</span><span class="dim">${esc((tc.args_preview||'').slice(0,80))}</span></div>`).join('')}</div>`
@@ -5793,6 +5927,7 @@ function renderAll() {
   renderTab3();
   renderSettings();
   fxSync();
+  fxSyncCoreOffline(!demoMode && !liveHealth);
 }
 
 function renderStudioLink() {
@@ -5803,8 +5938,16 @@ function renderStudioLink() {
   a.href = liveStudioUrl;
   a.classList.toggle('online', studioOnline);
   if (l) l.className = 'led ' + (studioOnline ? 'g' : '');
-  if (t) t.textContent = studioOnline ? 'STUDIO CHAT ↗' : 'STUDIO CHAT';
-  a.title = studioOnline ? ('Open MegaSlot Studio Chat (' + liveStudioUrl + ')') : 'Run start_megaslot.ps1 to enable Studio Chat';
+  if (t) t.textContent = 'STUDIO CHAT';
+  a.title = studioOnline ? ('Switch to MegaSlot Studio Chat (' + liveStudioUrl + ')') : 'Run start_megaslot.ps1 to enable Studio Chat';
+  if (!a.dataset.chFlipBound) {
+    a.dataset.chFlipBound = '1';
+    a.addEventListener('click', ev => {
+      if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
+      ev.preventDefault();
+      fxNavigateSameTab(a.href);
+    });
+  }
 }
 
 async function probeStudioChat() {

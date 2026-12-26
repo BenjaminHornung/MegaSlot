@@ -23,7 +23,8 @@ Start it automatically via [`scripts/start_megaslot.ps1`](../../scripts/start_me
 ## 2. Chat Cockpit UX
 
 - **Separate `[THINK]` Row:** Dedicated live thinking trace with a 3-line (`66px`) live tail that auto-collapses into a summary chip once `[THINK]` closes.
-- **Collapsible Tool Groups:** Live `[WEB LIVE]` tool calls display a max-3-line tail and automatically collapse into a compact summary chip after completion.
+- **Collapsible Tool Groups:** Live `[WEB LIVE]` tool calls display a max-3-line tail and automatically collapse into a compact summary chip after completion. Groups containing actionable records (pending `[ALLOW FETCH]` approvals or generated-file downloads) stay expanded so those controls never disappear mid-turn.
+- **Search Photos Strip:** Web-search turns render a toggleable photo strip (`Search Photos` ON/OFF) **strictly from server-registered search thumbnails** — never attacker-controlled page images. It renders only after streaming finishes (**0 px layout shift**), expands per message, and probes `/api/img/...?cache_only=1` first so no remote image is fetched without consent (`404 not_cached` is by design).
 - **Attachments & Lightbox:** Drag-and-drop, `[+]` picker, or `Ctrl+V` paste for documents and images with inline preview lightbox (optional `--vision-passthrough` forwards OpenAI `image_url` payloads to vision-capable engines).
 - **1-Click Copy Controls:** Instant `[COPY]` and `[COPY MD]` actions on messages and code cards.
 - **Split Right Rail:** Top **`1/4` Live Telemetry HUD** (pure-CPU polling of `megaslot-serve` `/api/live-session`, zero GPU load) + bottom **`3/4` Living Memory Bank** (`L3` project memories & `L4b` web memories).
@@ -46,6 +47,7 @@ MegaSlot Studio keeps KV/prefix caches hot across mid-conversation reasoning-eff
 - **2-Click Armed `[REWIND]`:** First click arms a confirmation displaying **`REWIND N MSGS + M MEMORIES?`**; confirming restores the rewound composer draft **and** its attachments, rolls back turn-created memories safely while protecting memories shared across branches via `origin_message_id`, and restores previously superseded entries.
 - **1-Click Byte-Exact `[BRANCH]`:** Forks a conversation at any message while keeping the prefix byte-identical so it shares engine prefix checkpoints automatically.
   - **RX 7900 XTX Live Verification (`Core v6`):** **`99.0%` prefix cache hit** on Turn 1 of a newly branched chat.
+- **`[EDIT]` Last-User Edit & A/B Answer Versions:** Editing a user message re-runs the turn while preserving the prefix cache; every attempt is stored in `message_versions` (effort, decode tps, timings, think/answer tokens) and can be switched **A/B** per message with the active version persisted (`/api/chats/<id>/messages/<msg>/edit`, `/versions`, `/versions/select`), including rollback and branch integration.
 
 ---
 
@@ -74,6 +76,8 @@ Implemented in [`studio/mcp_hub.py`](../../studio/mcp_hub.py) (disable completel
 - **Allowlisted TinyFish MCP Provider (`tinyfish`):** Pinned to `https://agent.tinyfish.ai/mcp` (Streamable HTTP) with a strict allowlist of **only `search` and `fetch_content`** — all paid/arbitrary tools are hard-blocked.
 - **DNS-Pinned SSRF Safe Image Proxy (`/api/image-proxy`, `[LOAD]`):** Validates initial URL and every redirect, blocks private/loopback/link-local/CGNAT/multicast IPv4 & IPv6 addresses, blocks tracking pixels, and strips `Cookie`/`Referer` headers.
 - **Cache-Safe Frozen `DATE & LOCATION`:** Captures timezone/region offline and freezes `DATE & LOCATION` per chat (**`0%` prefix cache break** across days), while attaching live `fetched_at` timestamps to fresh tool results.
+- **`web_fetch` `offset` / `find` / PDF:** Long fetched documents stay cached server-side and can be paged with `offset` and searched in-document with `find` (including PDF text extraction) instead of re-fetching.
+- **Provenance Gate & `[ALLOW FETCH]`:** Unknown/external URLs are **not** fetched silently — the turn pauses with `url_requires_user_approval` and an `[ALLOW FETCH]` button; approvals are validated server-side (http/https only), persisted per chat (`approved_fetch_urls_json`, `/api/chats/<id>/approve-url`) and enforced again at dispatch. Web content carries `TAINT_WEB`, which never drops across compaction/re-read. TinyFish learnable URLs come **only from structured result metadata** — URLs embedded in page text or snippets never enter the allow-set (non-JSON search responses yield `urls: []`).
 
 ---
 
@@ -98,7 +102,20 @@ Implemented in [`studio/compaction.py`](../../studio/compaction.py) and [`studio
 
 ---
 
-## 8. Launch, CLI Flags & Key Endpoints
+## 8. Document Corpus, Table & Python Tool Packs (`/folder`, `/docs`, `/tools`)
+
+Implemented in [`studio/folder_mount.py`](../../studio/folder_mount.py), [`studio/table_engine.py`](../../studio/table_engine.py), [`studio/python_sandbox.py`](../../studio/python_sandbox.py) and [`studio/megaslot_studio.py`](../../studio/megaslot_studio.py) — all pure CPU, **0 % GPU**, no new LLM schema:
+
+- **Tool Packs & `/tools`:** Per-chat packs `web`, `recall`, `docs`, `table`, `compute` with `GET/POST /api/chats/<id>/tools` (`mode: "now"` latches directly, `"fork"` enables on a branched chat). `/tools status` shows active packs, prompt version, sandbox state and estimated re-prefill tokens.
+- **`/folder <path>|list|clear` (aliases `mount`, `dir`, `ordner`):** Mounts a read-only local folder into `doc_search`. Secret files (`.env`, keys, `id_rsa`, …) and images are filtered, sync is incremental (edit/add/delete detection), unmount removes all chunks, and forked chats re-index under their own `fld_…` doc IDs on first sync. Root/file swaps are rejected fail-closed via handle-based reads with containment + identity re-validation.
+- **`/docs` Corpus Inspector (aliases `corpus`, `index`):** Opens a read-only modal listing everything indexed in the **current chat only** — per document: chunks, 32K blocks, size, estimated tokens, source (`folder` vs `attachment`) — plus mounted-folder chips and totals. Backed by `GET /api/chats/<id>/corpus`; never mutates state.
+- **`table_query` (SQL over attachments):** Attaching a CSV/XLSX auto-latches the `table` pack; queries run read-only against an in-memory SQLite hydration with a function **allowlist**, hard `setlimit` resource caps, declared + actual blob budgets (24 MiB/file, 64 MiB cumulative) and always-valid JSON output (≤ 4000 chars, non-finite floats → `null`).
+- **`run_python` (Windows AppContainer Sandbox):** Code executes only inside a verified AppContainer + Job Object (`compute` pack enable is refused with HTTP 400 while unverified). Surviving child processes are drained/terminated before output collection; generated files are collected through bounded, symlink/reparse-safe handle reads (count/byte caps, mid-read growth rejected) and rendered as download chips (`/api/attachments/<id>`).
+- **Archive & Corpus Integrity:** Message/attachment/corpus payloads live in `.msarc` frames; compaction remaps references under a shared reentrant write lock with byte-exact backup/restore, fresh-reference hydration and fail-closed `.bak` recovery guards (pending recovery blocks reads, appends and copies rather than serving stale bytes). Folder anchors (`fld_…`, `message_id NULL`) can never be linked as message attachments (HTTP 409), and project changes migrate `chats` + `corpus_chunks` atomically.
+
+---
+
+## 9. Launch, CLI Flags & Key Endpoints
 
 ```powershell
 # Recommended 1-click launcher (PowerShell 5.1 & 7+): starts GPU bridge + megaslot-serve + Studio (:4482)
@@ -127,17 +144,18 @@ python -m studio.megaslot_studio \
 | `--no-mcp` | *(off)* | Disable Stage M4 Web-Search & MCP Hub completely (no outbound calls) |
 | `--no-compaction` | *(off)* | Disable Stage M3 zero-loss context compaction and recall tools |
 
-**Core HTTP Routes:** `/api/projects`, `/api/chats` (incl. rewind/branch/abort), `/api/memories` & `/api/memories/from-tool`, `/api/attachments`, `/api/config`, `/api/engine/{status,live,abort,close-think}`, `/api/mcp/{status,config}`, and `/api/image-proxy`.
+**Core HTTP Routes:** `/api/projects`, `/api/chats` (incl. rewind/branch/abort/compact), `/api/chats/<id>/{messages, folders, tools, corpus, approve-url, export}`, `/api/memories` & `/api/memories/from-tool`, `/api/attachments`, `/api/config`, `/api/engine/{status,live,abort,close-think}`, `/api/mcp/{status,config}`, `/api/img/...` and `/api/image-proxy`.
 
 ---
 
-## 9. Verified Test Matrix (`0` Failures)
+## 10. Verified Test Matrix (`0` Failures)
 
 | Suite | Result | Scope |
 | :--- | :---: | :--- |
 | C++ CPU CTests | **`34/34` PASS** | Core engine, `.mslot`, `TurboChip v3` CPU, Pillar #3 & M1, hardening & UX |
 | RX 7900 XTX GPU Parity | **`365/365` PASS** | Full NemoChonk & kernel silicon parity on `gfx1100` |
 | Studio + Playwright | **`28/28` PASS** | End-to-end UI, offline CSP, Markdown/KaTeX/Mermaid/chart, rewind/branch, memories |
+| Studio `unittest` discovery (`test_megaslot_*.py`) | **`115/115` PASS** | Full Studio suite incl. P1/P2 security regressions (anchor linking, project migration, provenance gate, table limits, archive fail-closed recovery, folder races, real AppContainer child-writer) and `/docs` corpus inspector |
 | Stage M3 Compaction & Taint | **`15/15` PASS** | APEC verifier, CAS+Rebase, taint anti-laundering, recall & redaction |
 | PowerShell Tooling | **`7/7` PASS** | `scripts/start_megaslot.ps1` & `scripts/megaslot_clm_sync.py` |
 | Live RX 7900 XTX (`Core v6`) + Playwright E2E | **`8/8` PASS** | Real-silicon effort switching (`96.7%–99.6%`, `0` think on `NONE`), branch (`99.0%` hit), live tools & HUD |

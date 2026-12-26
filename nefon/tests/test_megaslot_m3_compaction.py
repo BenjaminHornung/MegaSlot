@@ -1761,5 +1761,83 @@ class TestM3AuditRegressions(unittest.TestCase):
                 db.close()
 
 
+class TestM3PromptVersionSync(unittest.TestCase):
+    """Block A (Runbook Step 1.4): compaction warmup must stay byte-exact in sync with
+    prompt_version — v1 chats keep WEB_PROMPT_V1 + CANONICAL_WEB_TOOLS_V1, v2 chats get
+    WEB_PROMPT_V2 + offset/find schema, so KV replay never mixes prompt versions."""
+
+    def test_warmup_prompt_version_v1_v2_tools_and_system_content(self) -> None:
+        from studio.mcp_hub import CANONICAL_RECALL_TOOLS, CANONICAL_WEB_TOOLS, CANONICAL_WEB_TOOLS_V1
+        from studio.system_prompt import WEB_PROMPT_V1, WEB_PROMPT_V2, build_system_content
+
+        with tempfile.TemporaryDirectory() as td:
+            db = StudioDB(Path(td) / "pv_sync.db")
+            try:
+                for pv, expected_web_prompt, other_web_prompt, expected_web_tools in (
+                    (1, WEB_PROMPT_V1, WEB_PROMPT_V2, CANONICAL_WEB_TOOLS_V1),
+                    (2, WEB_PROMPT_V2, WEB_PROMPT_V1, CANONICAL_WEB_TOOLS),
+                ):
+                    chat = db.create_chat(title=f"PVSync-{pv}", web_mode="auto", prompt_version=pv)
+                    cid = chat["id"]
+                    self.assertEqual(int(chat["prompt_version"]), pv)
+                    db.update_chat(
+                        cid,
+                        context_header="Current date: 2026-12-23 (Europe/Vienna).",
+                        web_tools_ever_enabled=1,
+                    )
+                    db.add_message(cid, "user", "First warmup needle 12345.", taint=0, ctx_taint=0)
+                    db.add_message(cid, "assistant", "First warmup reply.", taint=2, ctx_taint=2)
+                    db.add_message(cid, "user", "Second tail prompt.", taint=0, ctx_taint=0)
+                    db.add_message(cid, "assistant", "Second tail reply.", taint=2, ctx_taint=2)
+
+                    warm_reqs: List[Dict[str, Any]] = []
+
+                    def fake_engine(path: str, payload: Dict[str, Any], headers: Dict[str, str]) -> Tuple[int, Optional[Dict[str, Any]], str]:
+                        if path == "/api/warm":
+                            warm_reqs.append(payload)
+                            return 200, {"ok": True}, "{}"
+                        ops = [
+                            {"op": "ADD", "item_id": "w1", "kind": "fact", "text": "First warmup needle 12345.", "src_seq": 1, "quote": "First warmup needle 12345."}
+                        ]
+                        return 200, {"choices": [{"message": {"content": json.dumps({"ops": ops})}}]}, "{}"
+
+                    cm = CompactionManager(
+                        db,
+                        "http://127.0.0.1:1",
+                        tail_rounds=1,
+                        retry_backoff_s=0.0,
+                        mcp_enabled=True,
+                        http_caller=fake_engine,
+                    )
+                    res = cm.compact_chat(cid, tail_rounds=1)
+                    self.assertEqual(res["status"], "done")
+                    self.assertGreaterEqual(len(warm_reqs), 1)
+
+                    expected_sys = build_system_content(
+                        context_header="Current date: 2026-12-23 (Europe/Vienna).",
+                        include_web=True,
+                        include_recall=True,
+                        prompt_version=pv,
+                        user_prompt="",
+                    )
+                    for payload in warm_reqs:
+                        sys_content = payload["messages"][0]["content"]
+                        self.assertEqual(sys_content, expected_sys)
+                        self.assertIn(expected_web_prompt, sys_content)
+                        self.assertNotIn(other_web_prompt, sys_content)
+                        tools = payload.get("tools") or []
+                        self.assertEqual(tools[: len(expected_web_tools)], list(expected_web_tools))
+                        self.assertEqual(tools[len(expected_web_tools):], list(CANONICAL_RECALL_TOOLS))
+                        tools_json = json.dumps(tools)
+                        if pv <= 1:
+                            self.assertNotIn("offset", tools_json)
+                            self.assertNotIn('"find"', tools_json)
+                        else:
+                            self.assertIn("offset", tools_json)
+                            self.assertIn('"find"', tools_json)
+            finally:
+                db.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

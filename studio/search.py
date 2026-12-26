@@ -33,6 +33,7 @@ HL_END = "\x03"
 
 _WORD_TOKEN_RE = re.compile(r"[0-9A-Za-z_\u00C0-\u024F]+")
 _NON_WORD_SPLIT_RE = re.compile(r"[^0-9A-Za-z_\u00C0-\u024F]+")
+_LEGACY_THINK_BLOCK_RE = re.compile(r"\[THINK\].*?(?:\[/THINK\]|$)", re.S | re.I)
 
 _WEIGHT_EXACT = 1.0
 _WEIGHT_COMPOUND = 0.6
@@ -979,6 +980,7 @@ def search_chats(
                     "seq": seq,
                     "role": role,
                     "field": field,
+                    "source": "THINK" if field == "reasoning_content" else ("USER" if role == "user" else "ANSWER"),
                     "snippet": _make_symbol_snippet(raw_txt, raw_q),
                 }
             )
@@ -1158,7 +1160,7 @@ def search_chats(
     inspect_chats = ranked_chats[: min(len(ranked_chats), max(eff_limit * 2, 40))]
     fetch_mids: List[str] = []
     for idx_c, (_score, _cid, m_list) in enumerate(inspect_chats):
-        for _ms, mid in m_list[: (2 if idx_c == 0 else 1)]:
+        for _ms, mid in m_list[: (5 if idx_c < 10 else 3)]:
             fetch_mids.append(mid)
     fetch_mids = list(dict.fromkeys(fetch_mids))
 
@@ -1200,16 +1202,40 @@ def search_chats(
     for _score, cid, m_list in inspect_chats:
         title, _pid, pname, updated_at, _parent_cid = chat_meta[cid]
         if m_list:
-            top_mid = m_list[0][1]
+            # Prefer a content hit (ANSWER/USER) over a reasoning_content-only (THINK) hit
+            # so search previews show the visible chat answer rather than internal English reasoning.
+            chosen_mid = m_list[0][1]
+            chosen_field = "content"
+            chosen_snippet = ""
+            chosen_hit_ct = False
+            fallback_mid = m_list[0][1]
+            fallback_field = "content"
+            fallback_snippet = ""
+            for idx_m, (_ms, cand_mid) in enumerate(m_list[:5]):
+                fts_ct_c, fts_rc_c = fts_text_map.get(cand_mid, ("", ""))
+                clean_ct_c = _LEGACY_THINK_BLOCK_RE.sub(" ", fts_ct_c).strip() if "[THINK]" in fts_ct_c else fts_ct_c
+                snip_ct_c, hit_ct_c = _make_snippet(clean_ct_c, hl_terms)
+                if hit_ct_c:
+                    chosen_mid = cand_mid
+                    chosen_field = "content"
+                    chosen_snippet = snip_ct_c
+                    chosen_hit_ct = True
+                    break
+                if idx_m == 0:
+                    rc_source = fts_rc_c or (fts_ct_c if "[THINK]" in fts_ct_c else "")
+                    snip_rc_c, hit_rc_c = _make_snippet(rc_source, hl_terms)
+                    fallback_mid = cand_mid
+                    fallback_field = "reasoning_content" if hit_rc_c else "content"
+                    fallback_snippet = snip_rc_c if hit_rc_c else snip_ct_c
+            top_mid = chosen_mid if chosen_hit_ct else fallback_mid
+            field = chosen_field if chosen_hit_ct else fallback_field
+            snippet = chosen_snippet if chosen_hit_ct else fallback_snippet
             seq, role, orig_id = msg_info_map.get(top_mid, (0, "user", top_mid))
             if orig_id in origin_owner:
                 origin_owner[orig_id]["branch_copies"] += 1
                 continue
             fts_ct, fts_rc = fts_text_map.get(top_mid, ("", ""))
-            snip_ct, hit_ct = _make_snippet(fts_ct, hl_terms)
-            if hit_ct or not fts_rc:
-                field = "content"
-                snippet = snip_ct
+            if chosen_hit_ct or not fts_rc:
                 if not top_hit_text:
                     extra_rc = []
                     for _ms2, mid2 in m_list[:2]:
@@ -1220,11 +1246,9 @@ def search_chats(
                             extra_rc.append(r2)
                     top_hit_text = "\n".join(extra_rc)
             else:
-                snip_rc, hit_rc = _make_snippet(fts_rc, hl_terms)
-                field = "reasoning_content" if hit_rc else "content"
-                snippet = snip_rc if hit_rc else snip_ct
                 if not top_hit_text:
-                    top_hit_text = fts_rc if hit_rc else fts_ct
+                    top_hit_text = fts_rc if field == "reasoning_content" else fts_ct
+            hit_source = "THINK" if field == "reasoning_content" else ("USER" if role == "user" else "ANSWER")
             entry: Dict[str, Any] = {
                 "kind": "chat",
                 "chat_id": cid,
@@ -1237,6 +1261,7 @@ def search_chats(
                         "seq": seq,
                         "role": role,
                         "field": field,
+                        "source": hit_source,
                         "snippet": snippet,
                     }
                 ],
