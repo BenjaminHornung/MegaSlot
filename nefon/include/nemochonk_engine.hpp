@@ -22,6 +22,7 @@
 #include "nemochonk_audit_dump.hpp"
 #include "nemochonk_avx512_indexer.hpp"
 #include "nemochonk_router_thermo.hpp"
+#include "nemochonk_tool_schema_index.hpp"
 #include "safetensors_loader.hpp"
 #include "session_parking.hpp"
 
@@ -244,6 +245,10 @@ public:
     int dsa_per_head_alpha_n0() const noexcept { return dsa_per_head_alpha_n0_; }
     bool dsa_dynamic_pos_topk() const noexcept { return dsa_dynamic_pos_topk_; }
     int dsa_dynamic_k_min() const noexcept { return dsa_dynamic_k_min_; }
+    // Wave-47 Bucket B (A7/A8'/A9'): atomic <tools> KV-position pinning API.
+    void set_atomic_tool_pins(const std::vector<std::pair<int32_t, int32_t>>& ranges);
+    void clear_atomic_tool_pins() noexcept;
+    void maybe_inject_tool_pins_row0(int32_t* sel_ids, int32_t* sel_cnt, int32_t causal_end, int32_t cap) noexcept;
     bool has_mtp() const;
     int mtp_draft_k() const { return mtp_draft_k_; }
     int verify_k_max() const noexcept { return verify_k_max_; }
@@ -2168,11 +2173,19 @@ private:
             rt.lo ^ active_decensor_hash_.lo
         };
     }
+    Hash128 active_prefix_state_hash() const noexcept {
+        const Hash128 ah = active_adapter_state_hash();
+        return Hash128{
+            ah.hi ^ atomic_tool_pin_hash_.hi,
+            ah.lo ^ atomic_tool_pin_hash_.lo
+        };
+    }
     Hash128 active_prefix_seed_hash() const noexcept {
         // model_fp_hash_ already folds boot-time active_opdiag_hash_ (0 when dormant),
         // so all readers (disk spill, prefix chains, classify_session_request, and
         // save_session/load_session hdr.model_fp) stay symmetric without double-XOR.
-        const Hash128 ah = active_adapter_state_hash();
+        // atomic_tool_pin_hash_ is {0,0} when no tool pins are active.
+        const Hash128 ah = active_prefix_state_hash();
         return Hash128{
             model_fp_hash_.hi ^ ah.hi,
             model_fp_hash_.lo ^ ah.lo
@@ -2298,6 +2311,16 @@ private:
     void log_and_reset_longctx_8m_stats() noexcept;
     void ingest_longctx_8m_tokens(const int64_t* tokens, int n, int base_pos);
     void maybe_inject_hashneedle_row0(int32_t* sel_ids, int32_t* sel_cnt, int32_t causal_end, int32_t cap) noexcept;
+    // Wave-47 Bucket B (A7/A8'/A9'): atomic <tools> KV-position pin state (fixed arena addresses before freeze).
+    std::vector<std::pair<int32_t, int32_t>> atomic_tool_pins_;
+    std::vector<int32_t> atomic_tool_pin_positions_;
+    std::vector<int32_t> atomic_tool_pin_scratch_;
+    Hash128 atomic_tool_pin_hash_{};
+    int32_t* d_atomic_tool_pins_ = nullptr;          // arena, 256 ints
+    int32_t* d_atomic_tool_pin_count_ = nullptr;     // arena, 1 int
+    int32_t* h_atomic_tool_pins_pinned_ = nullptr;   // pinned host mirror, 256 ints
+    int32_t* h_atomic_tool_pin_count_pinned_ = nullptr; // pinned host mirror, 1 int
+    bool atomic_tool_pins_device_nonzero_ = false;
     bool online_draft_ttt_enabled_ = false;
     std::unique_ptr<online_ttt::OnlineDraftTTTService<8, 256, 3072, 32, uint16_t>> online_ttt_;
     std::unordered_map<uint32_t, int32_t> dh16_global_to_local_;

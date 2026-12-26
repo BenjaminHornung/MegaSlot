@@ -3,6 +3,7 @@
 #include "evict_planner.hpp"
 #include "gaad_lite_drafter.hpp"
 #include "nemochonk_2pass_prefill.hpp"
+#include "nemochonk_tool_schema_index.hpp"
 #include "nemochonk_adaptive_mtp_k.hpp"
 #include "nemochonk_1m_safety.hpp"
 #include "server_helpers.hpp"
@@ -43,6 +44,18 @@ namespace nemochonk {
 namespace {
 
 constexpr int kMaxSpecDraft = 16;
+
+struct AtomicToolPinLeaseGuard {
+    NemoChonkEngine& eng;
+    explicit AtomicToolPinLeaseGuard(NemoChonkEngine& e) noexcept : eng(e) {
+        eng.clear_atomic_tool_pins();
+    }
+    ~AtomicToolPinLeaseGuard() noexcept {
+        eng.clear_atomic_tool_pins();
+    }
+    AtomicToolPinLeaseGuard(const AtomicToolPinLeaseGuard&) = delete;
+    AtomicToolPinLeaseGuard& operator=(const AtomicToolPinLeaseGuard&) = delete;
+};
 
 static uint64_t splitmix64(uint64_t& x) {
     uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
@@ -2574,7 +2587,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     std::atomic<bool> bg_preempted{false};
     const auto queue_tp0 = std::chrono::steady_clock::now();
     PriorityTurnGate::Lease lease = turn_gate_.acquire(
-        params.priority, cancel_check, 25, /*allow_after_stop=*/false, &bg_preempted);
+        params.priority, cancel_check, 25, /*allow_after_stop=*/false, &bg_preempted,
+        static_cast<uint32_t>(std::min<size_t>(prompt_ids.size(), 0xFFFFFFFFu)));
     res.queue_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - queue_tp0).count();
     real_wait_guard.done();
@@ -2626,11 +2640,19 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         }
     } active_ctl_guard(active_ctl_, active_turn_seq_, live_turn_seq);
     auto combined_cancel = [&]() -> bool {
-        if (bg_preempted.load(std::memory_order_acquire)) return true;
+        if (should_yield_generate(false, bg_preempted.load(std::memory_order_acquire), false)) return true;
         if (check_active_ctl_bit(active_ctl_, live_turn_seq, kActiveCtlAbortBit)) return true;
         return cancel_check && cancel_check();
     };
     (void)cudaSetDevice(cfg_.device_id);
+    // W47 A10': reset per lease on every path (including non-tool), and install pins before any prefix lookup.
+    AtomicToolPinLeaseGuard tool_pin_guard(engine_);
+    if (hf::nemochonk::tool_pin::atomic_tool_schema_enabled()) {
+        engine_.set_atomic_tool_pins(
+            hf::nemochonk::tool_pin::build_atomic_tool_pin_ranges_from_tokens(
+                prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                [&](int64_t tid) { return tok_.decode_one(tid, false); }));
+    }
 
     if (engine_.has_runtime_lora() && engine_.session_parking_enabled() &&
         engine_.current_seq_len() > 0 && !engine_.in_guest_mode()) {
@@ -2887,6 +2909,23 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         engine_.set_pending_prefix_breakpoints(params.cache_breakpoints);
     }
 
+    const bool yield_at_boundary = prefill_boundary_cancel_only(params.priority);
+    auto snapshot_committed_prefix = [&]() {
+        if (!yield_at_boundary || engine_.current_seq_len() <= 0) return;
+        const size_t committed = static_cast<size_t>(engine_.current_seq_len());
+        engine_.capture_prefix_snapshot();
+        if (!params.cache_breakpoints.empty()) {
+            std::vector<int> done_bps;
+            for (int bp : params.cache_breakpoints) {
+                if (bp > 0 && static_cast<size_t>(bp) <= committed) done_bps.push_back(bp);
+            }
+            if (!done_bps.empty()) {
+                (void)engine_.pin_prefix_boundaries(prompt_ids.data(), committed, done_bps);
+            }
+        }
+        res.chunk_preempted = true;
+    };
+
     const int suf_len = static_cast<int>(prompt_ids.size() - prefill_plan.eval_start);
     bool got_prefill_logits = false;
     int32_t first_argmax = -1;
@@ -2902,8 +2941,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 static_cast<int>(prefill_plan.eval_start),
                 return_logits,
                 got_prefill_logits,
-                combined_cancel);
+                combined_cancel,
+                yield_at_boundary);
         } catch (const NemoChonkCancelled&) {
+            snapshot_committed_prefix();
             if (bg_preempted.load(std::memory_order_acquire)) {
                 res.preempted = true;
                 res.aborted = true;
@@ -2954,6 +2995,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     res.actual_reused_tokens = actual_reused;
 
     if (bg_preempted.load(std::memory_order_acquire)) {
+        snapshot_committed_prefix();
         res.preempted = true;
         res.aborted = true;
         res.finish_reason = "stop";
@@ -5075,8 +5117,11 @@ void NemoChonkHttpServer::run_cohort_batch(
         return true;
     };
     auto cohort_cancel = [&]() -> bool {
-        if (bg_preempted.load(std::memory_order_acquire)) return true;
-        if (stop_requested_.load(std::memory_order_relaxed)) return true;
+        if (should_yield_generate(stop_requested_.load(std::memory_order_relaxed),
+                                  bg_preempted.load(std::memory_order_acquire),
+                                  false)) {
+            return true;
+        }
         return all_members_cancelled();
     };
     auto note_engine_failure = [&]() {
@@ -5091,8 +5136,9 @@ void NemoChonkHttpServer::run_cohort_batch(
 
     {
         const auto queue_tp0 = std::chrono::steady_clock::now();
+        const uint32_t cohort_hint = cohort_srpt_work_hint(members); // shared prompt counted once
         PriorityTurnGate::Lease lease = turn_gate_.acquire(
-            prio, cohort_cancel, 25, false, &bg_preempted);
+            prio, cohort_cancel, 25, false, &bg_preempted, cohort_hint);
         const double queue_ms = ms_since(queue_tp0);
         for (BatchRow& r : rows) {
             r.res.queue_ms = queue_ms;
@@ -5152,6 +5198,7 @@ void NemoChonkHttpServer::run_cohort_batch(
             }
         } active_ctl_guard(active_ctl_, active_turn_seq_, lead_turn_seq);
         (void)cudaSetDevice(cfg_.device_id);
+        AtomicToolPinLeaseGuard tool_pin_guard(engine_);
 
         try {
             const BatchCoalesceJob* lead = members.front();
@@ -5159,6 +5206,12 @@ void NemoChonkHttpServer::run_cohort_batch(
             const std::vector<int64_t>& prompt = *lead->prompt_ids;
             const int P = static_cast<int>(prompt.size());
             shared_prefix_len = prompt.size();
+            if (hf::nemochonk::tool_pin::atomic_tool_schema_enabled()) {
+                engine_.set_atomic_tool_pins(
+                    hf::nemochonk::tool_pin::build_atomic_tool_pin_ranges_from_tokens(
+                        prompt.data(), static_cast<int>(prompt.size()),
+                        [&](int64_t tid) { return tok_.decode_one(tid, false); }));
+            }
 
             if (engine_.has_runtime_lora() && engine_.session_parking_enabled() &&
                 engine_.current_seq_len() > 0 && !engine_.in_guest_mode()) {
@@ -5250,22 +5303,51 @@ void NemoChonkHttpServer::run_cohort_batch(
                     engine_.truncate_to(static_cast<int>(prefill_plan.eval_start));
                 }
                 const int suf_len = static_cast<int>(prompt.size() - prefill_plan.eval_start);
-                if (suf_len > 0) {
-                    bool got_prefill_logits = false;
-                    (void)engine_eval_prefill(
-                        engine_,
-                        prompt_ids32.data() + prefill_plan.eval_start,
-                        prompt.data() + prefill_plan.eval_start,
-                        suf_len,
-                        static_cast<int>(prefill_plan.eval_start),
-                        true,
-                        got_prefill_logits,
-                        cohort_cancel);
+                const bool yield_at_boundary = prefill_boundary_cancel_only(prio);
+                const auto snapshot_cohort_prefix = [&]() {
+                    if (!yield_at_boundary || !bg_preempted.load(std::memory_order_acquire) ||
+                        engine_.current_seq_len() <= 0) {
+                        return;
+                    }
+                    const size_t committed = static_cast<size_t>(engine_.current_seq_len());
+                    engine_.capture_prefix_snapshot();
+                    const auto& bps = lead->params.cache_breakpoints;
+                    if (!bps.empty()) {
+                        std::vector<int> done_bps;
+                        for (int bp : bps) {
+                            if (bp > 0 && static_cast<size_t>(bp) <= committed) done_bps.push_back(bp);
+                        }
+                        if (!done_bps.empty()) {
+                            (void)engine_.pin_prefix_boundaries(prompt.data(), committed, done_bps);
+                        }
+                    }
+                };
+                try {
+                    if (suf_len > 0) {
+                        bool got_prefill_logits = false;
+                        (void)engine_eval_prefill(
+                            engine_,
+                            prompt_ids32.data() + prefill_plan.eval_start,
+                            prompt.data() + prefill_plan.eval_start,
+                            suf_len,
+                            static_cast<int>(prefill_plan.eval_start),
+                            true,
+                            got_prefill_logits,
+                            cohort_cancel,
+                            yield_at_boundary);
+                    }
+                    engine_.reset_mtp_profile();
+                    ckpt_evicted = engine_.last_prefill_ckpt_evicted();
+                    actual_reused = std::min<size_t>(
+                        std::max(0, engine_.last_prefill_reused()), prompt.size());
+                } catch (const NemoChonkCancelled&) {
+                    snapshot_cohort_prefix();
+                    throw;
                 }
-                engine_.reset_mtp_profile();
-                ckpt_evicted = engine_.last_prefill_ckpt_evicted();
-                actual_reused = std::min<size_t>(
-                    std::max(0, engine_.last_prefill_reused()), prompt.size());
+                if (cohort_cancel()) {
+                    snapshot_cohort_prefix();
+                    throw NemoChonkCancelled();
+                }
             }
             const double prefill_ms = ms_since(tp0);
             if (cohort_cancel()) {
@@ -5966,7 +6048,8 @@ NemoChonkWarmResult NemoChonkHttpServer::run_prefill_only(
     // PriorityTurnGate::holder_preempt_flag_) before `bg_preempted` goes out of scope.
     std::atomic<bool> bg_preempted{false};
     PriorityTurnGate::Lease lease = turn_gate_.acquire(
-        prio, cancel_check, 25, /*allow_after_stop=*/false, &bg_preempted);
+        prio, cancel_check, 25, /*allow_after_stop=*/false, &bg_preempted,
+        static_cast<uint32_t>(std::min<size_t>(prompt_ids.size(), 0xFFFFFFFFu)));
     if (!lease) {
         wres.aborted = true;
         cancelled_.fetch_add(1);
@@ -5991,6 +6074,14 @@ NemoChonkWarmResult NemoChonkHttpServer::run_prefill_only(
     BusyGuard busy(busy_);
     LiveTelemetry::ActiveGuard active(telemetry_);
     (void)cudaSetDevice(cfg_.device_id);
+    // W47 A10': reset per lease on /api/warm as well, installing pins before any prefix lookup.
+    AtomicToolPinLeaseGuard tool_pin_guard(engine_);
+    if (hf::nemochonk::tool_pin::atomic_tool_schema_enabled()) {
+        engine_.set_atomic_tool_pins(
+            hf::nemochonk::tool_pin::build_atomic_tool_pin_ranges_from_tokens(
+                prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                [&](int64_t tid) { return tok_.decode_one(tid, false); }));
+    }
 
     // Route /api/warm through SessionParking before switching LoRA or resetting sequence,
     // so background epoch pre-warming never silently evicts an active user chat!
@@ -6590,6 +6681,8 @@ void NemoChonkHttpServer::run() {
                 {"spec_accepted", total_spec_accepted_.load()}
             }},
             {"active", telemetry_.active_json(static_cast<size_t>(std::max(0, engine_.current_seq_len())))},
+            {"medians", telemetry_.medians_json()},
+            {"context_buckets", telemetry_.context_buckets_json()},
             {"recent", [&]() {
                 nlohmann::json arr = telemetry_.recent_json();
                 std::lock_guard<std::mutex> lk(recent_effort_mtx_);
@@ -7180,7 +7273,10 @@ void NemoChonkHttpServer::run() {
         snap.queue_background = qcounts.background;
         snap.active_req_id = is_busy ? active_turn_seq_.load(std::memory_order_relaxed) : 0;
         snap.active_phase = server_phase_name(telemetry_.active_phase());
+        const auto qpol = turn_gate_.srpt_policy();
         snap.waiting_real_requests = waiting_real_requests_.load(std::memory_order_relaxed);
+        snap.prefill_srpt = qpol.prefill_srpt;
+        snap.srpt_aging_ms = qpol.srpt_aging_ms;
         res.set_content(safe_json_dump(build_queue_snapshot_json(snap)), "application/json");
     });
 

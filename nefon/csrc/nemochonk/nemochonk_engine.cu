@@ -3822,6 +3822,8 @@ void NemoChonkEngine::release() {
     if (h_turbo_v3_ctrl_) { (void)cudaFreeHost(h_turbo_v3_ctrl_); h_turbo_v3_ctrl_ = nullptr; }
     if (h_dsa_ctrl_)      { (void)cudaFreeHost(h_dsa_ctrl_); h_dsa_ctrl_ = nullptr; }
     h_dsa_pos_ = nullptr;
+    if (h_atomic_tool_pins_pinned_)      { (void)cudaFreeHost(h_atomic_tool_pins_pinned_); h_atomic_tool_pins_pinned_ = nullptr; }
+    if (h_atomic_tool_pin_count_pinned_) { (void)cudaFreeHost(h_atomic_tool_pin_count_pinned_); h_atomic_tool_pin_count_pinned_ = nullptr; }
     if (h_mtp_tok_ids_)   { (void)cudaFreeHost(h_mtp_tok_ids_); h_mtp_tok_ids_ = nullptr; }
     for (int i = 0; i < PF_TOK_RING_SLOTS; ++i) {
         if (ev_pf_tok_ids_[i]) { (void)cudaEventDestroy(ev_pf_tok_ids_[i]); ev_pf_tok_ids_[i] = nullptr; }
@@ -4030,6 +4032,13 @@ void NemoChonkEngine::release() {
     mtp_kv_valid_begin_ = 0;
     mtp_window_draft_blocked_ = false;
     d_mtp_idx_pos_ = nullptr;
+    d_atomic_tool_pins_ = nullptr;
+    d_atomic_tool_pin_count_ = nullptr;
+    atomic_tool_pins_.clear();
+    atomic_tool_pin_positions_.clear();
+    atomic_tool_pin_scratch_.clear();
+    atomic_tool_pin_hash_ = {};
+    atomic_tool_pins_device_nonzero_ = false;
     mtp_kv_batch_cap_ = 1;
     mtp_draft_k_ = 3;
     verify_k_max_ = 3;
@@ -5929,6 +5938,10 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     std::memset(h_turbo_v3_ctrl_, 0, sizeof(TurboV3DraftCtrl));
     HF_CUDA_CHECK(cudaHostAlloc(&h_dsa_ctrl_, size_t(MAX_SPEC_K + 2) * sizeof(int32_t), cudaHostAllocDefault));
     h_dsa_pos_ = h_dsa_ctrl_;
+    HF_CUDA_CHECK(cudaHostAlloc(&h_atomic_tool_pins_pinned_, 256 * sizeof(int32_t), cudaHostAllocDefault));
+    std::memset(h_atomic_tool_pins_pinned_, 0, 256 * sizeof(int32_t));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_atomic_tool_pin_count_pinned_, sizeof(int32_t), cudaHostAllocDefault));
+    *h_atomic_tool_pin_count_pinned_ = 0;
     HF_CUDA_CHECK(cudaHostAlloc(&h_mtp_tok_ids_, size_t(MAX_SPEC_K + 1) * sizeof(int32_t), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_gdp_ring_slot_, sizeof(int32_t), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_verify_argmax_, size_t(MAX_SPEC_K + 1) * sizeof(int32_t), cudaHostAllocDefault));
@@ -6891,6 +6904,13 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             d_verify_hiddens_ = arena_.alloc_typed<float>(size_t(verify_buf_rows_) * size_t(H), "verify_hiddens");
         }
     }
+
+    // Wave-47 Bucket B (A9'): fixed-address tool-pin buffers allocated unconditionally before arena_.freeze().
+    d_atomic_tool_pins_      = arena_.alloc_typed<int32_t>(256, "atomic_tool_pins");
+    d_atomic_tool_pin_count_ = arena_.alloc_typed<int32_t>(1, "atomic_tool_pin_count");
+    HF_CUDA_CHECK(cudaMemsetAsync(d_atomic_tool_pins_, 0, 256 * sizeof(int32_t), stream_));
+    HF_CUDA_CHECK(cudaMemsetAsync(d_atomic_tool_pin_count_, 0, sizeof(int32_t), stream_));
+    atomic_tool_pins_device_nonzero_ = false;
 
     if (dsa_kv_is_host_ || idx_int4_ || dsa_idx_is_host_) {
         const size_t mtp_kv_host_bytes = (mtp_.loaded && !mtp_kv_is_ring())
@@ -11976,6 +11996,150 @@ void NemoChonkEngine::maybe_inject_hashneedle_row0(
 }
 
 // ============================================================================
+// Wave-47 Bucket B (A8'/A9'): Atomic <tools> KV-Position Pinning
+// ============================================================================
+
+void NemoChonkEngine::clear_atomic_tool_pins() noexcept {
+    atomic_tool_pins_.clear();
+    atomic_tool_pin_positions_.clear();
+    atomic_tool_pin_scratch_.clear();
+    atomic_tool_pin_hash_ = {};
+    if (atomic_tool_pins_device_nonzero_ &&
+        d_atomic_tool_pin_count_ != nullptr &&
+        h_atomic_tool_pin_count_pinned_ != nullptr &&
+        stream_ != nullptr) {
+        *h_atomic_tool_pin_count_pinned_ = 0;
+        const cudaError_t err = cudaMemcpyAsync(
+            d_atomic_tool_pin_count_, h_atomic_tool_pin_count_pinned_,
+            sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        if (err == cudaSuccess) {
+            atomic_tool_pins_device_nonzero_ = false;
+        }
+    }
+}
+
+void NemoChonkEngine::set_atomic_tool_pins(
+    const std::vector<std::pair<int32_t, int32_t>>& ranges)
+{
+    if (ranges.empty()) {
+        clear_atomic_tool_pins();
+        return;
+    }
+
+    std::vector<std::pair<int32_t, int32_t>> cleaned;
+    cleaned.reserve(ranges.size());
+    for (const auto& r : ranges) {
+        const int32_t a = std::max<int32_t>(0, r.first);
+        const int32_t b = r.second;
+        if (b > a) cleaned.emplace_back(a, b);
+    }
+    if (cleaned.empty()) {
+        clear_atomic_tool_pins();
+        return;
+    }
+    std::sort(cleaned.begin(), cleaned.end());
+
+    std::vector<std::pair<int32_t, int32_t>> merged;
+    merged.reserve(cleaned.size());
+    for (const auto& iv : cleaned) {
+        if (!merged.empty() && iv.first <= merged.back().second) {
+            merged.back().second = std::max(merged.back().second, iv.second);
+        } else {
+            merged.push_back(iv);
+        }
+    }
+
+    atomic_tool_pins_.clear();
+    atomic_tool_pins_.reserve(merged.size());
+    int64_t tok_acc = 0;
+    for (const auto& iv : merged) {
+        const int64_t len = static_cast<int64_t>(iv.second) - static_cast<int64_t>(iv.first);
+        if (!atomic_tool_pins_.empty() && tok_acc + len > 2048) continue;
+        atomic_tool_pins_.push_back(iv);
+        tok_acc += len;
+    }
+
+    hf::nemochonk::tool_pin::sample_pin_positions(
+        atomic_tool_pins_, std::numeric_limits<int32_t>::max(), 256, atomic_tool_pin_positions_);
+    if (atomic_tool_pin_positions_.empty()) {
+        clear_atomic_tool_pins();
+        return;
+    }
+
+    // Domain-separated 128-bit digest of active KV pin positions for prefix-cache identity.
+    std::vector<int64_t> hash_words;
+    hash_words.reserve(atomic_tool_pin_positions_.size() + 1u);
+    hash_words.push_back(static_cast<int64_t>(atomic_tool_pin_positions_.size()));
+    for (int32_t p : atomic_tool_pin_positions_) hash_words.push_back(static_cast<int64_t>(p));
+    atomic_tool_pin_hash_ = hf::blake3_128_chain(
+        Hash128{0x544F4F4C50494E31ULL, 0xA9A9A9A900000001ULL},
+        hash_words.data(), static_cast<int>(hash_words.size()));
+
+    const int32_t n = static_cast<int32_t>(std::min<size_t>(atomic_tool_pin_positions_.size(), 256u));
+    if (h_atomic_tool_pins_pinned_ != nullptr && h_atomic_tool_pin_count_pinned_ != nullptr &&
+        d_atomic_tool_pins_ != nullptr && d_atomic_tool_pin_count_ != nullptr && stream_ != nullptr) {
+        std::memcpy(h_atomic_tool_pins_pinned_, atomic_tool_pin_positions_.data(),
+                    static_cast<size_t>(n) * sizeof(int32_t));
+        *h_atomic_tool_pin_count_pinned_ = n;
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_atomic_tool_pins_, h_atomic_tool_pins_pinned_,
+            static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_atomic_tool_pin_count_, h_atomic_tool_pin_count_pinned_,
+            sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        atomic_tool_pins_device_nonzero_ = true;
+    }
+}
+
+void NemoChonkEngine::maybe_inject_tool_pins_row0(
+    int32_t* sel_ids, int32_t* sel_cnt, int32_t causal_end, int32_t cap) noexcept
+{
+    if (!sel_ids || !sel_cnt || atomic_tool_pin_positions_.empty()) return;
+    if (causal_end <= 4 || cap <= 0) return;
+    const int32_t cur_cnt = std::clamp(*sel_cnt, 0, cap);
+    for (int32_t i = 0; i < cur_cnt; ++i) {
+        if (sel_ids[i] < 0 || sel_ids[i] >= causal_end) return;
+    }
+    const int32_t rec_start = std::max<int32_t>(0, causal_end - 256);
+    auto pin_protected = [&](int32_t id) {
+        return (id >= 0 && id < 4) ||
+               (id >= rec_start && id < causal_end) ||
+               std::binary_search(atomic_tool_pin_positions_.begin(),
+                                  atomic_tool_pin_positions_.end(), id);
+    };
+    atomic_tool_pin_scratch_.clear();
+    if (atomic_tool_pin_scratch_.capacity() < atomic_tool_pin_positions_.size()) {
+        atomic_tool_pin_scratch_.reserve(atomic_tool_pin_positions_.size());
+    }
+    for (int32_t pid : atomic_tool_pin_positions_) {
+        if (pid < 0 || pid >= causal_end) break;
+        bool dup = false;
+        for (int32_t i = 0; i < cur_cnt && !dup; ++i) {
+            dup = (sel_ids[i] == pid);
+        }
+        if (!dup) atomic_tool_pin_scratch_.push_back(pid);
+    }
+    if (atomic_tool_pin_scratch_.empty()) return;
+    int32_t victims = cap - cur_cnt;
+    for (int32_t i = cur_cnt - 1; i >= 0; --i) {
+        if (!pin_protected(sel_ids[i])) ++victims;
+    }
+    if (static_cast<int32_t>(atomic_tool_pin_scratch_.size()) > victims) return;
+    int32_t cnt = cur_cnt;
+    int32_t rep = cap - 1;
+    for (int32_t pid : atomic_tool_pin_scratch_) {
+        if (cnt < cap) {
+            sel_ids[cnt++] = pid;
+            continue;
+        }
+        while (rep >= 0 && pin_protected(sel_ids[rep])) --rep;
+        if (rep < 0) break;
+        sel_ids[rep--] = pid;
+    }
+    *sel_cnt = cnt;
+}
+
+// ============================================================================
 // W30B-Wire: CLS-v2 Hippocampus Register (NEFON_CLS_V2_HIPPOCAMPUS=1)
 // ============================================================================
 
@@ -15851,7 +16015,7 @@ void NemoChonkEngine::reset_sequence() {
     last_verify_old_rolling_hash_ = {};
     prefix_hashed_blocks_ = 0;
     prefix_rolling_hash_ = active_prefix_seed_hash();
-    active_prefix_adapter_hash_ = active_adapter_state_hash();
+    active_prefix_adapter_hash_ = active_prefix_state_hash();
     has_rolling_decode_ckpt_ = false;
     rolling_decode_hash_ = {};
     rolling_decode_pos_ = 0;
@@ -17474,6 +17638,8 @@ void NemoChonkEngine::run_mixer(
                             h_cpu_idx_topk_, h_cpu_idx_count_, idx_final_pos, topk_cap);
                         maybe_inject_cls_v2_row0(
                             h_cpu_idx_topk_, h_cpu_idx_count_, idx_final_pos, topk_cap);
+                        maybe_inject_tool_pins_row0(
+                            h_cpu_idx_topk_, h_cpu_idx_count_, idx_final_pos, topk_cap);
                     }
                 } else {
                     for (int32_t blk = built; blk < n_full_final; ++blk) {
@@ -17603,6 +17769,9 @@ void NemoChonkEngine::run_mixer(
                         maybe_inject_cls_v2_row0(
                             h_cpu_mqa_prefill_topk_.data(), h_cpu_mqa_prefill_counts_.data(),
                             past_len + 1, topk_cap);
+                        maybe_inject_tool_pins_row0(
+                            h_cpu_mqa_prefill_topk_.data(), h_cpu_mqa_prefill_counts_.data(),
+                            past_len + 1, topk_cap);
                     }
                     host_sel_matrix = h_cpu_mqa_prefill_topk_.data();
                     host_sel_counts = h_cpu_mqa_prefill_counts_.data();
@@ -17693,6 +17862,9 @@ void NemoChonkEngine::run_mixer(
                             h_cpu_mqa_topk_, h_cpu_mqa_count_,
                             pageable_stride_retrieve ? (past_len + 1) : total_pos, topk_cap);
                         maybe_inject_cls_v2_row0(
+                            h_cpu_mqa_topk_, h_cpu_mqa_count_,
+                            pageable_stride_retrieve ? (past_len + 1) : total_pos, topk_cap);
+                        maybe_inject_tool_pins_row0(
                             h_cpu_mqa_topk_, h_cpu_mqa_count_,
                             pageable_stride_retrieve ? (past_len + 1) : total_pos, topk_cap);
                         host_sel_matrix = h_cpu_mqa_topk_;
@@ -18773,7 +18945,7 @@ void NemoChonkEngine::run_mixer(
                     tail_sum.flags = avx512_idx::kFlagMutableTail;
                 }
                 avx512_idx::QueryStats qstats;
-                const int32_t out_cnt = avx512_indexer_->query_topk_single_layer(
+                int32_t out_cnt = avx512_indexer_->query_topk_single_layer(
                     h_cpu_idx_q_, h_cpu_idx_w_, h_idx_layer, layer_sums.data(),
                     total_pos, expected_blks, cfg_.dsa_topk,
                     h_cpu_idx_topk_, nullptr, &qstats,
@@ -18781,6 +18953,11 @@ void NemoChonkEngine::run_mixer(
                     /*enable_sid_skip=*/true,
                     /*include_eps_i4=*/false);
                 *h_cpu_idx_count_ = out_cnt;
+                if (spec.use_sparse && total_pos > cfg_.dsa_topk) {
+                    maybe_inject_tool_pins_row0(
+                        h_cpu_idx_topk_, h_cpu_idx_count_, total_pos, cfg_.dsa_topk);
+                    out_cnt = *h_cpu_idx_count_;
+                }
                 if (out_cnt > 0) {
                     HF_CUDA_CHECK(cudaMemcpyAsync(
                         d_idx_topk_, h_cpu_idx_topk_,
@@ -18946,6 +19123,22 @@ void NemoChonkEngine::run_mixer(
                     past_len, M, idx_h, idx_d, cfg_.dsa_topk,
                     dsa_dynamic_k_min_, idx_int4_, stream_);
             }
+        }
+        // Wave-47 Bucket B (A9'): single graph-safe device tool-pin injection site.
+        // Runs after raw dsa_index_cache_ snapshot and dynamic truncation (so cache hits re-apply
+        // pins cleanly) and before DFly capture, exact-union host-KV staging, and sparse MQA.
+        if (d_batch_pkt == nullptr && spec.use_sparse &&
+            (!dsa_use_dpos ? (total_pos > cfg_.dsa_topk) : dsa_sparse_mode) &&
+            !dsa_idx_is_host_ && !longctx_pageable_8m_active_ &&
+            d_idx_topk_ != nullptr && d_idx_counts_ != nullptr &&
+            d_atomic_tool_pins_ != nullptr && d_atomic_tool_pin_count_ != nullptr &&
+            cfg_.dsa_topk > 0 && M > 0) {
+            launch_tool_pin_inject_rows(
+                d_idx_topk_, d_idx_counts_,
+                d_atomic_tool_pins_, d_atomic_tool_pin_count_,
+                dsa_use_dpos ? d_dsa_pos_ : nullptr,
+                /*n_rows=*/M, /*stride_L=*/cfg_.dsa_topk, /*cap=*/cfg_.dsa_topk,
+                stream_, /*past_len_fallback=*/past_len);
         }
     }
 
@@ -22770,7 +22963,7 @@ void NemoChonkEngine::eval_prefill(
     if (start_pos == 0) {
         bool already_matches =
             (cur_pos_ > 0 && cur_pos_ < n_tokens &&
-             active_prefix_adapter_hash_ == active_adapter_state_hash());
+             active_prefix_adapter_hash_ == active_prefix_state_hash());
         if (already_matches) {
             for (int i = 0; i < cur_pos_; ++i) {
                 if (history_ids_[i] != tokens[i]) {
@@ -25970,7 +26163,7 @@ bool NemoChonkEngine::resume_parked_session(int slot, const int64_t* tokens, siz
     last_verify_valid_ = false;
     prefix_hashed_blocks_ = n_full;
     prefix_rolling_hash_ = ps.rolling;
-    active_prefix_adapter_hash_ = active_adapter_state_hash();
+    active_prefix_adapter_hash_ = active_prefix_state_hash();
     lora_phase_state_ = static_cast<uint8_t>(ps.lora_phase);
     decensor_in_think_ = ps.decensor_think;
     if (has_decensor_loaded()) {
@@ -26079,7 +26272,7 @@ void NemoChonkEngine::resolve_prefix_hashes_locked(
     out_hashes.resize(static_cast<size_t>(max_blocks));
     Hash128 h = active_prefix_seed_hash();
     bool fast_match = prefix_fast_lookup_ && !last_prefix_hashes_.empty() &&
-                      (last_prefix_adapter_hash_ == active_adapter_state_hash());
+                      (last_prefix_adapter_hash_ == active_prefix_state_hash());
     const size_t blk_bytes = size_t(PREFIX_BLOCK_TOKENS) * sizeof(int64_t);
     for (int b = 0; b < max_blocks; ++b) {
         const size_t tok_off = size_t(b) * size_t(PREFIX_BLOCK_TOKENS);
@@ -26333,11 +26526,11 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
         std::lock_guard<std::mutex> lk(prefix_mtx_);
         const bool chain_ok =
             (first_blk == 0) ||
-            (last_prefix_adapter_hash_ == active_adapter_state_hash() &&
+            (last_prefix_adapter_hash_ == active_prefix_state_hash() &&
              size_t(first_blk) <= last_prefix_hashes_.size() &&
              last_prefix_hashes_[size_t(first_blk - 1)] == blk_entries.front().parent_h);
         if (chain_ok) {
-            last_prefix_adapter_hash_ = active_adapter_state_hash();
+            last_prefix_adapter_hash_ = active_prefix_state_hash();
             last_prefix_hashes_.resize(size_t(last_blk));
             last_prefix_tokens_.resize(size_t(last_blk) * size_t(PREFIX_BLOCK_TOKENS));
             for (const auto& be : blk_entries) {
@@ -26989,7 +27182,7 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
     last_verify_valid_ = false;
     prefix_hashed_blocks_ = n_blocks_restore;
     prefix_rolling_hash_ = target_hash;
-    active_prefix_adapter_hash_ = active_adapter_state_hash();
+    active_prefix_adapter_hash_ = active_prefix_state_hash();
     sync_decensor_think_mode_from_history();
     for (int b = 0; b < n_blocks_restore; ++b) {
         resident_.mark_block(b, hashes[size_t(b)]);
@@ -27430,7 +27623,7 @@ bool NemoChonkEngine::load_session(const std::string& path) {
     gdp_ring_slot_ = 0;
     prefix_hashed_blocks_ = 0;
     prefix_rolling_hash_ = active_prefix_seed_hash();
-    active_prefix_adapter_hash_ = active_adapter_state_hash();
+    active_prefix_adapter_hash_ = active_prefix_state_hash();
     sync_gdp_ring_slot_to_device();
     sync_decensor_think_mode_from_history();
     if (page_balsa64_active_ && hdr.cur_pos > 0) {

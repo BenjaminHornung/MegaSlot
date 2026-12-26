@@ -16133,6 +16133,309 @@ static void test_w44_qfold_stage2_disjoint_candidate_parity() {
     (void)cudaFree(d_topk_idx);
     (void)cudaFree(d_topk_counts);
 }
+
+// ============================================================================
+// Wave-47 Bucket B (A9'): Atomic <tools> device pin-injector GPU parity test
+// ============================================================================
+void w47_a8_cpu_ref(
+    std::vector<int32_t>& sel_ids,
+    int32_t& sel_cnt,
+    const std::vector<int32_t>& pins,
+    int32_t causal_end,
+    int32_t cap)
+{
+    if (pins.empty() || causal_end <= 4 || cap <= 0) return;
+    const int32_t cur_cnt = std::clamp(sel_cnt, 0, cap);
+    for (int32_t i = 0; i < cur_cnt; ++i) {
+        if (sel_ids[static_cast<size_t>(i)] < 0 || sel_ids[static_cast<size_t>(i)] >= causal_end) return;
+    }
+    const int32_t rec_start = std::max<int32_t>(0, causal_end - 256);
+    std::vector<int32_t> uniq;
+    uniq.reserve(pins.size());
+    for (int32_t p : pins) {
+        if (p < 0 || p >= causal_end) continue;
+        if (std::find(uniq.begin(), uniq.end(), p) == uniq.end()) uniq.push_back(p);
+    }
+    if (uniq.empty()) return;
+    auto pin_protected = [&](int32_t id) {
+        return (id >= 0 && id < 4) ||
+               (id >= rec_start && id < causal_end) ||
+               std::find(uniq.begin(), uniq.end(), id) != uniq.end();
+    };
+    std::vector<int32_t> new_pins;
+    for (int32_t pid : uniq) {
+        bool dup = false;
+        for (int32_t i = 0; i < cur_cnt && !dup; ++i) {
+            dup = (sel_ids[static_cast<size_t>(i)] == pid);
+        }
+        if (!dup) new_pins.push_back(pid);
+    }
+    if (new_pins.empty()) return;
+    int32_t victims = cap - cur_cnt;
+    for (int32_t i = cur_cnt - 1; i >= 0; --i) {
+        if (!pin_protected(sel_ids[static_cast<size_t>(i)])) ++victims;
+    }
+    if (static_cast<int32_t>(new_pins.size()) > victims) return;
+    int32_t cnt = cur_cnt;
+    int32_t rep = cur_cnt - 1;
+    for (int32_t pid : new_pins) {
+        if (cnt < cap) {
+            sel_ids[static_cast<size_t>(cnt++)] = pid;
+            continue;
+        }
+        while (rep >= 0 && pin_protected(sel_ids[static_cast<size_t>(rep)])) --rep;
+        if (rep < 0) break;
+        sel_ids[static_cast<size_t>(rep--)] = pid;
+    }
+    sel_cnt = cnt;
+}
+
+void test_w47_tool_pin_inject_gpu_parity() {
+    using hf::nemochonk::launch_tool_pin_inject_rows;
+    std::printf("\n=== test_w47_tool_pin_inject_gpu_parity ===\n");
+    cudaStream_t stream = nullptr;
+    chk(cudaStreamCreate(&stream), "w47 create stream");
+
+    constexpr int32_t kMaxCap = 256;
+    constexpr int32_t kMaxRows = 8;
+    constexpr int32_t kStride = kMaxCap + 16; // non-trivial stride > cap to verify stride handling
+
+    int32_t* d_ids = nullptr;
+    int32_t* d_cnt = nullptr;
+    int32_t* d_pins = nullptr;
+    int32_t* d_n_pins = nullptr;
+    int32_t* d_past = nullptr;
+    chk(cudaMalloc(&d_ids, size_t(kMaxRows) * size_t(kStride) * sizeof(int32_t)), "w47 malloc ids");
+    chk(cudaMalloc(&d_cnt, size_t(kMaxRows) * sizeof(int32_t)), "w47 malloc cnt");
+    chk(cudaMalloc(&d_pins, 256 * sizeof(int32_t)), "w47 malloc pins");
+    chk(cudaMalloc(&d_n_pins, sizeof(int32_t)), "w47 malloc n_pins");
+    chk(cudaMalloc(&d_past, sizeof(int32_t)), "w47 malloc past");
+
+    std::mt19937 rng(474701u);
+
+    // (a) Single captured graph replayed across empty -> A -> B -> empty with changing *d_past.
+    {
+        constexpr int32_t kCap = 64;
+        constexpr int32_t kRows = 4;
+        std::vector<int32_t> h_init(size_t(kRows) * size_t(kStride), -99);
+        std::vector<int32_t> h_cnt_init(size_t(kRows), kCap);
+        for (int r = 0; r < kRows; ++r) {
+            for (int c = 0; c < kCap; ++c) h_init[size_t(r) * kStride + c] = 10 + c + r * 3;
+            for (int c = kCap; c < kStride; ++c) h_init[size_t(r) * kStride + c] = 77700 + r * 100 + c;
+        }
+        int32_t zero = 0;
+        int32_t past0 = 500;
+        chk(cudaMemcpyAsync(d_ids, h_init.data(), h_init.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 g init ids");
+        chk(cudaMemcpyAsync(d_cnt, h_cnt_init.data(), h_cnt_init.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 g init cnt");
+        chk(cudaMemcpyAsync(d_n_pins, &zero, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 g init n_pins");
+        chk(cudaMemcpyAsync(d_past, &past0, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 g init past");
+        chk(cudaStreamSynchronize(stream), "w47 g sync init");
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        chk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "w47 g begin capture");
+        launch_tool_pin_inject_rows(d_ids, d_cnt, d_pins, d_n_pins, d_past, kRows, kStride, kCap, stream);
+        chk(cudaStreamEndCapture(stream, &graph), "w47 g end capture");
+        chk(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "w47 g instantiate");
+
+        struct Phase { const char* name; int32_t past; std::vector<int32_t> pins; };
+        const std::vector<Phase> phases = {
+            {"empty0", 500, {}},
+            {"pinsA",  520, {200, 201, 202}},
+            {"pinsB",  600, {250, 255, 260, 265}},
+            {"empty1", 640, {}},
+        };
+        bool graph_ok = true;
+        for (const auto& ph : phases) {
+            std::vector<int32_t> h_g_ids = h_init, h_e_ids = h_init;
+            std::vector<int32_t> h_g_cnt = h_cnt_init, h_e_cnt = h_cnt_init;
+            int32_t np = static_cast<int32_t>(ph.pins.size());
+            chk(cudaMemcpyAsync(d_ids, h_init.data(), h_init.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 ph g ids");
+            chk(cudaMemcpyAsync(d_cnt, h_cnt_init.data(), h_cnt_init.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 ph g cnt");
+            chk(cudaMemcpyAsync(d_past, &ph.past, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 ph g past");
+            if (np > 0) {
+                chk(cudaMemcpyAsync(d_pins, ph.pins.data(), size_t(np) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 ph g pins");
+            }
+            chk(cudaMemcpyAsync(d_n_pins, &np, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 ph g np");
+            chk(cudaGraphLaunch(exec, stream), "w47 ph graph launch");
+            chk(cudaMemcpyAsync(h_g_ids.data(), d_ids, h_g_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "w47 ph g d2h ids");
+            chk(cudaMemcpyAsync(h_g_cnt.data(), d_cnt, h_g_cnt.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "w47 ph g d2h cnt");
+
+            chk(cudaMemcpyAsync(d_ids, h_init.data(), h_init.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 ph e ids");
+            chk(cudaMemcpyAsync(d_cnt, h_cnt_init.data(), h_cnt_init.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 ph e cnt");
+            launch_tool_pin_inject_rows(d_ids, d_cnt, d_pins, d_n_pins, d_past, kRows, kStride, kCap, stream);
+            chk(cudaMemcpyAsync(h_e_ids.data(), d_ids, h_e_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "w47 ph e d2h ids");
+            chk(cudaMemcpyAsync(h_e_cnt.data(), d_cnt, h_e_cnt.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "w47 ph e d2h cnt");
+            chk(cudaStreamSynchronize(stream), "w47 ph sync");
+
+            if (h_g_ids != h_e_ids || h_g_cnt != h_e_cnt) graph_ok = false;
+            if (ph.pins.empty() && (h_g_ids != h_init || h_g_cnt != h_cnt_init)) graph_ok = false;
+        }
+        check(graph_ok, "w47 graph replay empty->A->B->empty matches eager bit-for-bit");
+        if (exec) (void)cudaGraphExecDestroy(exec);
+        if (graph) (void)cudaGraphDestroy(graph);
+    }
+
+    // (b) 1,000 random cases vs A8' CPU reference + (d) stride sentinels & uniqueness check.
+    {
+        bool rand_ok = true;
+        int32_t h_raw_ids[kMaxRows * kStride];
+        int32_t h_raw_cnt[kMaxRows];
+        int32_t h_gpu_ids[kMaxRows * kStride];
+        int32_t h_gpu_cnt[kMaxRows];
+        for (int tc = 0; tc < 1000 && rand_ok; ++tc) {
+            const int32_t cap = 4 + static_cast<int32_t>(rng() % 61u);
+            const int32_t rows = 1 + static_cast<int32_t>(rng() % 8u);
+            const int32_t past = static_cast<int32_t>(rng() % 1200u);
+            const int32_t n_pins = static_cast<int32_t>(rng() % 24u);
+            std::vector<int32_t> pins(static_cast<size_t>(n_pins));
+            for (int32_t k = 0; k < n_pins; ++k) {
+                pins[static_cast<size_t>(k)] = static_cast<int32_t>(rng() % static_cast<uint32_t>(std::max(8, past + rows + 16)));
+            }
+            for (int r = 0; r < rows; ++r) {
+                const int32_t end = past + r + 1;
+                const int32_t cnt = static_cast<int32_t>(rng() % static_cast<uint32_t>(cap + 1));
+                h_raw_cnt[r] = cnt;
+                std::vector<int32_t> pool;
+                pool.reserve(static_cast<size_t>(std::max(0, end)));
+                const int32_t lim = std::min(end, 2048);
+                for (int32_t v = 0; v < lim; ++v) pool.push_back(v);
+                std::shuffle(pool.begin(), pool.end(), rng);
+                for (int32_t c = 0; c < kStride; ++c) {
+                    if (c < cnt) {
+                        h_raw_ids[r * kStride + c] = (!pool.empty() && c < static_cast<int32_t>(pool.size()))
+                            ? pool[static_cast<size_t>(c)]
+                            : (c % std::max(1, end));
+                    } else {
+                        h_raw_ids[r * kStride + c] = -50000 - r * 1000 - c;
+                    }
+                }
+            }
+            chk(cudaMemcpyAsync(d_ids, h_raw_ids, size_t(rows) * kStride * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 rand ids");
+            chk(cudaMemcpyAsync(d_cnt, h_raw_cnt, size_t(rows) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 rand cnt");
+            if (n_pins > 0) {
+                chk(cudaMemcpyAsync(d_pins, pins.data(), size_t(n_pins) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 rand pins");
+            }
+            chk(cudaMemcpyAsync(d_n_pins, &n_pins, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 rand np");
+            chk(cudaMemcpyAsync(d_past, &past, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 rand past");
+            launch_tool_pin_inject_rows(d_ids, d_cnt, d_pins, d_n_pins, d_past, rows, kStride, cap, stream);
+            chk(cudaMemcpyAsync(h_gpu_ids, d_ids, size_t(rows) * kStride * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "w47 rand d2h ids");
+            chk(cudaMemcpyAsync(h_gpu_cnt, d_cnt, size_t(rows) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "w47 rand d2h cnt");
+            chk(cudaStreamSynchronize(stream), "w47 rand sync");
+
+            for (int r = 0; r < rows; ++r) {
+                std::vector<int32_t> ref(h_raw_ids + r * kStride, h_raw_ids + r * kStride + kStride);
+                int32_t ref_cnt = h_raw_cnt[r];
+                w47_a8_cpu_ref(ref, ref_cnt, pins, past + r + 1, cap);
+                if (h_gpu_cnt[r] != ref_cnt) { rand_ok = false; break; }
+                for (int32_t c = 0; c < kStride; ++c) {
+                    if (h_gpu_ids[r * kStride + c] != ref[static_cast<size_t>(c)]) { rand_ok = false; break; }
+                }
+                if (!rand_ok) break;
+                // Sentinel guard past cap must remain untouched.
+                for (int32_t c = cap; c < kStride; ++c) {
+                    if (h_gpu_ids[r * kStride + c] != h_raw_ids[r * kStride + c]) { rand_ok = false; break; }
+                }
+            }
+        }
+        check(rand_ok, "w47 1000 random GPU cases match A8' CPU reference and preserve stride sentinels");
+    }
+
+    // (c) Duplicates, fully-protected overflow skip, mixed dense/sparse crossing, M=8 vs serial,
+    //     truncation on/off shape, and (e) raw snapshot + reapply on cache hit.
+    {
+        constexpr int32_t kCap = 8;
+        // Fully-protected overflow skip: sinks + recency occupy all 8 slots.
+        std::vector<int32_t> h_row(size_t(kStride), -77);
+        const std::vector<int32_t> full_prot = {0, 1, 2, 3, 290, 291, 292, 293};
+        for (int i = 0; i < kCap; ++i) h_row[static_cast<size_t>(i)] = full_prot[static_cast<size_t>(i)];
+        int32_t cnt = kCap, past = 299;
+        const std::vector<int32_t> dup_pins = {50, 50, 60};
+        int32_t np = static_cast<int32_t>(dup_pins.size());
+        std::vector<int32_t> h_out(size_t(kStride), 0);
+        int32_t out_cnt = 0;
+        chk(cudaMemcpyAsync(d_ids, h_row.data(), h_row.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 prot ids");
+        chk(cudaMemcpyAsync(d_cnt, &cnt, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 prot cnt");
+        chk(cudaMemcpyAsync(d_pins, dup_pins.data(), size_t(np) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 prot pins");
+        chk(cudaMemcpyAsync(d_n_pins, &np, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 prot np");
+        chk(cudaMemcpyAsync(d_past, &past, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 prot past");
+        launch_tool_pin_inject_rows(d_ids, d_cnt, d_pins, d_n_pins, d_past, 1, kStride, kCap, stream);
+        chk(cudaMemcpyAsync(h_out.data(), d_ids, h_out.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "w47 prot d2h");
+        chk(cudaMemcpyAsync(&out_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "w47 prot d2h cnt");
+        chk(cudaStreamSynchronize(stream), "w47 prot sync");
+        check(out_cnt == kCap && h_out == h_row, "w47 fully-protected row skips duplicate pin group atomically");
+
+        // Mixed dense/sparse crossing (past=6, M=8, cap=8 -> rows 0..1 dense, rows 2..7 sparse) + M=8 vs serial.
+        std::vector<int32_t> h_batch(size_t(8) * kStride, -333);
+        std::vector<int32_t> h_bcnt(8, kCap);
+        const std::vector<int32_t> cross_pins = {4, 4, 9, 11};
+        int32_t c_np = static_cast<int32_t>(cross_pins.size());
+        int32_t c_past = 6;
+        for (int r = 0; r < 8; ++r) {
+            const int32_t end = c_past + r + 1;
+            const int32_t rc = std::min(kCap, end);
+            h_bcnt[static_cast<size_t>(r)] = rc;
+            for (int c = 0; c < rc; ++c) h_batch[size_t(r) * kStride + c] = c;
+        }
+        std::vector<int32_t> h_serial = h_batch;
+        std::vector<int32_t> h_scnt = h_bcnt;
+        for (int r = 0; r < 8; ++r) {
+            std::vector<int32_t> one(h_serial.begin() + size_t(r) * kStride, h_serial.begin() + size_t(r + 1) * kStride);
+            int32_t rc = h_scnt[static_cast<size_t>(r)];
+            w47_a8_cpu_ref(one, rc, cross_pins, c_past + r + 1, kCap);
+            std::copy(one.begin(), one.end(), h_serial.begin() + size_t(r) * kStride);
+            h_scnt[static_cast<size_t>(r)] = rc;
+        }
+        std::vector<int32_t> h_bout(h_batch.size(), 0);
+        std::vector<int32_t> h_bcnt_out(8, 0);
+        chk(cudaMemcpyAsync(d_ids, h_batch.data(), h_batch.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 m8 ids");
+        chk(cudaMemcpyAsync(d_cnt, h_bcnt.data(), 8 * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 m8 cnt");
+        chk(cudaMemcpyAsync(d_pins, cross_pins.data(), size_t(c_np) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 m8 pins");
+        chk(cudaMemcpyAsync(d_n_pins, &c_np, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 m8 np");
+        chk(cudaMemcpyAsync(d_past, &c_past, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 m8 past");
+        launch_tool_pin_inject_rows(d_ids, d_cnt, d_pins, d_n_pins, d_past, 8, kStride, kCap, stream);
+        chk(cudaMemcpyAsync(h_bout.data(), d_ids, h_bout.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "w47 m8 d2h");
+        chk(cudaMemcpyAsync(h_bcnt_out.data(), d_cnt, 8 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "w47 m8 d2h cnt");
+        chk(cudaStreamSynchronize(stream), "w47 m8 sync");
+        check(h_bout == h_serial && h_bcnt_out == h_scnt, "w47 M=8 mixed dense/sparse crossing matches serial A8'");
+
+        // Dynamic truncation on (cur_cnt < cap) & raw snapshot + reapply on hit.
+        std::vector<int32_t> raw_snap(size_t(kStride), -1);
+        for (int c = 0; c < 4; ++c) raw_snap[static_cast<size_t>(c)] = 10 + c;
+        int32_t raw_cnt = 4;
+        const std::vector<int32_t> hit_pins = {80, 90};
+        int32_t h_np = static_cast<int32_t>(hit_pins.size());
+        int32_t h_past = 500;
+        // Producer runs snapshot before injection, then injects; consumer copies raw snapshot and re-applies.
+        std::vector<int32_t> prod_out(size_t(kStride), 0), hit_out(size_t(kStride), 0);
+        int32_t prod_cnt = 0, hit_cnt = 0;
+        chk(cudaMemcpyAsync(d_pins, hit_pins.data(), size_t(h_np) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 hit pins");
+        chk(cudaMemcpyAsync(d_n_pins, &h_np, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 hit np");
+        chk(cudaMemcpyAsync(d_past, &h_past, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 hit past");
+        chk(cudaMemcpyAsync(d_ids, raw_snap.data(), raw_snap.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 prod ids");
+        chk(cudaMemcpyAsync(d_cnt, &raw_cnt, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 prod cnt");
+        launch_tool_pin_inject_rows(d_ids, d_cnt, d_pins, d_n_pins, nullptr, 1, kStride, kCap, stream, h_past);
+        chk(cudaMemcpyAsync(prod_out.data(), d_ids, prod_out.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "w47 prod d2h");
+        chk(cudaMemcpyAsync(&prod_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "w47 prod d2h cnt");
+        chk(cudaMemcpyAsync(d_ids, raw_snap.data(), raw_snap.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 hit ids");
+        chk(cudaMemcpyAsync(d_cnt, &raw_cnt, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "w47 hit cnt");
+        launch_tool_pin_inject_rows(d_ids, d_cnt, d_pins, d_n_pins, nullptr, 1, kStride, kCap, stream, h_past);
+        chk(cudaMemcpyAsync(hit_out.data(), d_ids, hit_out.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "w47 hit d2h");
+        chk(cudaMemcpyAsync(&hit_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "w47 hit d2h cnt");
+        chk(cudaStreamSynchronize(stream), "w47 hit sync");
+        std::set<int32_t> uniq_ids(hit_out.begin(), hit_out.begin() + hit_cnt);
+        check(prod_cnt == 6 && hit_cnt == 6 && prod_out == hit_out && uniq_ids.size() == 6 &&
+              uniq_ids.count(80) == 1 && uniq_ids.count(90) == 1,
+              "w47 truncated row raw snapshot + reapply on hit matches and keeps unique causal ids");
+    }
+
+    (void)cudaFree(d_ids);
+    (void)cudaFree(d_cnt);
+    (void)cudaFree(d_pins);
+    (void)cudaFree(d_n_pins);
+    (void)cudaFree(d_past);
+    (void)cudaStreamDestroy(stream);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -16212,6 +16515,7 @@ int main(int argc, char** argv) {
     run_if("test_wave6_dynamic_pos_topk_gpu_parity", test_wave6_dynamic_pos_topk_gpu_parity);
     run_if("test_wave7_eden_kv_gpu_parity", test_wave7_eden_kv_gpu_parity);
     run_if("test_w44_qfold_stage2_disjoint_candidate_parity", test_w44_qfold_stage2_disjoint_candidate_parity);
+    run_if("test_w47_tool_pin_inject_gpu_parity", test_w47_tool_pin_inject_gpu_parity);
 
     if (!filter.empty() && matched == 0) {
         std::fprintf(stderr, "[WARN] No tests matched --filter '%s'\n", filter.c_str());

@@ -3293,6 +3293,252 @@ static void test_persistent_content_guard_b3_window2_p2() {
     }
 }
 
+static void test_turn_gate_srpt() {
+    using hf::nemochonk::BatchCoalesceJob;
+    using hf::nemochonk::BatchCohortRegistry;
+    using hf::nemochonk::PriorityTurnGate;
+    using hf::nemochonk::RequestPriority;
+    using hf::nemochonk::cohort_srpt_work_hint;
+    const auto kNoAging = std::chrono::milliseconds(60000);
+
+    auto run_order = [&](int srpt, std::chrono::milliseconds aging, const std::vector<uint32_t>& hints) {
+        PriorityTurnGate gate(/*anti_starvation_limit=*/0, kNoAging, srpt, aging);
+        auto holder = gate.acquire(RequestPriority::Normal);
+        std::vector<std::thread> threads;
+        std::vector<int> order;
+        std::mutex order_mtx;
+        for (size_t i = 0; i < hints.size(); ++i) {
+            threads.emplace_back([&, i] {
+                auto lease = gate.acquire(RequestPriority::Normal, nullptr, 5, false, nullptr, hints[i]);
+                std::lock_guard<std::mutex> lk(order_mtx);
+                order.push_back(static_cast<int>(i));
+                lease.release();
+            });
+            while (gate.queue_counts().total() < i + 1)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        holder.release();
+        for (auto& t : threads) t.join();
+        return order;
+    };
+
+    check(run_order(1, kNoAging, {90000u, 3000u, 20000u}) == std::vector<int>{1, 2, 0},
+          "SRPT: shortest remaining prefill first");
+    check(run_order(0, kNoAging, {90000u, 3000u, 20000u}) == std::vector<int>{0, 1, 2},
+          "SRPT off: strict FIFO");
+    check(run_order(1, kNoAging, {90000u, 0u, 3000u}) == std::vector<int>{0, 1, 2},
+          "unknown work hint falls back to FIFO");
+    check(run_order(1, kNoAging, {3000u, 3000u, 90000u}) == std::vector<int>{0, 1, 2},
+          "equal hints tie-break by arrival");
+
+    {
+        PriorityTurnGate gate(0, kNoAging, 1, std::chrono::milliseconds(40));
+        auto holder = gate.acquire(RequestPriority::Normal);
+        std::vector<int> order;
+        std::mutex m;
+        std::thread long_first([&] {
+            auto l = gate.acquire(RequestPriority::Normal, nullptr, 5, false, nullptr, 900000u);
+            std::lock_guard<std::mutex> lk(m); order.push_back(0); l.release(); });
+        while (gate.queue_counts().total() < 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        std::thread short_second([&] {
+            auto l = gate.acquire(RequestPriority::Normal, nullptr, 5, false, nullptr, 1000u);
+            std::lock_guard<std::mutex> lk(m); order.push_back(1); l.release(); });
+        while (gate.queue_counts().total() < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        holder.release();
+        long_first.join(); short_second.join();
+        check(order == std::vector<int>{0, 1}, "aged long prefill is served before a younger short one");
+    }
+    {
+        // Astra #11 (1): independent Background aging promotes the oldest overdue waiter even when
+        // a younger short Background waiter would win the SRPT pick.
+        PriorityTurnGate gate(0, std::chrono::milliseconds(40), 1, kNoAging);
+        auto holder = gate.acquire(RequestPriority::High);
+        std::vector<int> order;
+        std::mutex m;
+        std::thread bg_old_long([&] {
+            auto l = gate.acquire(RequestPriority::Background, nullptr, 5, false, nullptr, 900000u);
+            std::lock_guard<std::mutex> lk(m); order.push_back(0); l.release(); });
+        while (gate.queue_counts().background < 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        std::thread bg_young_short([&] {
+            auto l = gate.acquire(RequestPriority::Background, nullptr, 5, false, nullptr, 1000u);
+            std::lock_guard<std::mutex> lk(m); order.push_back(1); l.release(); });
+        while (gate.queue_counts().background < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        holder.release();
+        bg_old_long.join(); bg_young_short.join();
+        check(order == std::vector<int>{0, 1},
+              "Astra #11: overdue Background waiter promotes ahead of younger short Background waiter");
+    }
+    {
+        PriorityTurnGate gate(0, kNoAging, 1, kNoAging);
+        auto holder = gate.acquire(RequestPriority::Background);
+        std::vector<int> order;
+        std::mutex m;
+        std::thread high([&] {
+            auto l = gate.acquire(RequestPriority::High, nullptr, 5, false, nullptr, 900000u);
+            std::lock_guard<std::mutex> lk(m); order.push_back(2); l.release(); });
+        while (gate.queue_counts().high < 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::thread normal([&] {
+            auto l = gate.acquire(RequestPriority::Normal, nullptr, 5, false, nullptr, 10u);
+            std::lock_guard<std::mutex> lk(m); order.push_back(1); l.release(); });
+        while (gate.queue_counts().normal < 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        holder.release();
+        high.join(); normal.join();
+        check(order == std::vector<int>{2, 1}, "SRPT never crosses priority tiers");
+    }
+    {
+        // Astra #11 (2): both orders of short solo vs four matching cohort members with aging forced
+        // and a cancel issued right after grant -> single holder, all peers finish, queue empty.
+        for (int cohort_first = 0; cohort_first <= 1; ++cohort_first) {
+            PriorityTurnGate gate(0, kNoAging, 1, std::chrono::milliseconds(20));
+            BatchCohortRegistry reg;
+            std::atomic<bool> stop_flag{false};
+            std::atomic<bool> solo_cancel{false};
+            std::atomic<int> active_holders{0};
+            std::atomic<int> max_holders{0};
+            std::atomic<int> peers_done{0};
+            std::atomic<bool> solo_entered{false};
+            std::vector<int64_t> cohort_prompt(16000, 7);
+            std::vector<BatchCoalesceJob> jobs(4);
+            for (int i = 0; i < 4; ++i) {
+                jobs[static_cast<size_t>(i)].rid = static_cast<uint64_t>(i + 1);
+                jobs[static_cast<size_t>(i)].prompt_ids = &cohort_prompt;
+            }
+            bool is_leader = false;
+            auto cohort = reg.join(42ULL, cohort_prompt, &jobs[0], 4, 20, is_leader);
+            for (int i = 1; i < 4; ++i) {
+                bool peer_leader = false;
+                auto joined = reg.join(42ULL, cohort_prompt, &jobs[static_cast<size_t>(i)], 4, 20, peer_leader);
+                check(joined == cohort && !peer_leader, "cohort peer joins matching open cohort");
+            }
+            auto members = reg.wait_and_close(cohort, 4, nullptr, stop_flag);
+            const uint32_t cohort_hint = cohort_srpt_work_hint(members);
+            check(cohort_hint == 16000u, "cohort SRPT hint counts shared prompt once");
+
+            std::vector<std::thread> peer_threads;
+            for (int i = 1; i < 4; ++i) {
+                peer_threads.emplace_back([&, i] {
+                    const bool done = reg.wait_peer(cohort, jobs[static_cast<size_t>(i)], nullptr, stop_flag);
+                    if (done) peers_done.fetch_add(1, std::memory_order_relaxed);
+                });
+            }
+
+            auto holder = gate.acquire(RequestPriority::Normal);
+            auto record_holder = [&] {
+                const int h = active_holders.fetch_add(1, std::memory_order_acq_rel) + 1;
+                int prev = max_holders.load(std::memory_order_relaxed);
+                while (h > prev && !max_holders.compare_exchange_weak(prev, h)) {}
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                active_holders.fetch_sub(1, std::memory_order_acq_rel);
+            };
+            auto start_cohort = [&] {
+                return std::thread([&] {
+                    auto l = gate.acquire(RequestPriority::Normal, nullptr, 2, false, nullptr, cohort_hint);
+                    if (l) {
+                        record_holder();
+                        reg.complete(cohort, nullptr);
+                        peers_done.fetch_add(1, std::memory_order_relaxed);
+                        l.release();
+                    }
+                });
+            };
+            auto start_solo = [&] {
+                return std::thread([&] {
+                    auto l = gate.acquire(RequestPriority::Normal,
+                                          [&]() { return solo_cancel.load(std::memory_order_acquire); },
+                                          2, false, nullptr, 2000u);
+                    if (l) {
+                        solo_entered.store(true, std::memory_order_release);
+                        solo_cancel.store(true, std::memory_order_release);
+                        record_holder();
+                        l.release();
+                    }
+                });
+            };
+
+            std::thread first_t = cohort_first ? start_cohort() : start_solo();
+            while (gate.queue_counts().total() < 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(35)); // force aging
+            std::thread second_t = cohort_first ? start_solo() : start_cohort();
+            while (gate.queue_counts().total() < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+            holder.release();
+            first_t.join();
+            second_t.join();
+            for (auto& pt : peer_threads) pt.join();
+
+            check(max_holders.load() == 1, "cohort vs solo maintains single active turn-gate holder");
+            check(peers_done.load() == 4, "all 4 cohort members complete after grant");
+            check(solo_entered.load(), "solo acquires turn gate cleanly before post-grant cancel");
+            check(gate.queue_counts().total() == 0, "turn gate queue empty after cohort vs solo");
+            check(reg.open_cohorts() == 0, "cohort registry empty after completion");
+        }
+    }
+    {
+        // Astra #11 (4): cohort leader with nullptr prompt_ids yields hint 0 (FIFO fallback).
+        BatchCoalesceJob null_job;
+        null_job.prompt_ids = nullptr;
+        std::vector<BatchCoalesceJob*> empty_members;
+        std::vector<BatchCoalesceJob*> null_members{&null_job};
+        check(cohort_srpt_work_hint(empty_members) == 0u, "empty cohort yields hint 0");
+        check(cohort_srpt_work_hint(null_members) == 0u, "null prompt_ids cohort leader yields hint 0");
+        check(run_order(1, kNoAging, {90000u, cohort_srpt_work_hint(null_members), 3000u}) ==
+                  std::vector<int>{0, 1, 2},
+              "null cohort hint 0 falls back to FIFO");
+    }
+
+    hf::env::unset("NEFON_NO_PREFILL_SRPT");
+    hf::env::unset("NEFON_SRPT_AGING_MS");
+    check(PriorityTurnGate::prefill_srpt_env_enabled(), "SRPT on unless NEFON_NO_PREFILL_SRPT is set");
+    check(PriorityTurnGate::srpt_aging_env_ms() == 2000, "NEFON_SRPT_AGING_MS defaults to 2000");
+    {
+        PriorityTurnGate default_gate;
+        const auto pol = default_gate.srpt_policy();
+        check(pol.prefill_srpt && pol.srpt_aging_ms == 2000, "srpt_policy reports default enabled/2000ms");
+    }
+    hf::env::set("NEFON_NO_PREFILL_SRPT", "1");
+    check(!PriorityTurnGate::prefill_srpt_env_enabled(), "NEFON_NO_PREFILL_SRPT=1 disables SRPT");
+    hf::env::set("NEFON_SRPT_AGING_MS", "0");
+    check(PriorityTurnGate::srpt_aging_env_ms() == 0, "NEFON_SRPT_AGING_MS=0 accepted");
+    hf::env::set("NEFON_SRPT_AGING_MS", "-5");
+    check(PriorityTurnGate::srpt_aging_env_ms() == 2000, "negative NEFON_SRPT_AGING_MS falls back to 2000");
+    hf::env::set("NEFON_SRPT_AGING_MS", "9999999");
+    check(PriorityTurnGate::srpt_aging_env_ms() == 600000, "NEFON_SRPT_AGING_MS clamps to 600000");
+    hf::env::unset("NEFON_NO_PREFILL_SRPT");
+    hf::env::unset("NEFON_SRPT_AGING_MS");
+
+    hf::nemochonk::ServerQueueSnapshot qsnap;
+    qsnap.prefill_srpt = false;
+    qsnap.srpt_aging_ms = 500;
+    const auto qj = hf::nemochonk::build_queue_snapshot_json(qsnap);
+    check(qj.contains("prefill_srpt") && qj["prefill_srpt"] == false &&
+              qj.contains("srpt_aging_ms") && qj["srpt_aging_ms"] == 500,
+          "/api/queue snapshot emits prefill_srpt and srpt_aging_ms");
+}
+
+static void test_background_chunk_yield() {
+    using hf::nemochonk::NemoChonkHttpServer;
+    using hf::nemochonk::RequestPriority;
+    check(!NemoChonkHttpServer::should_yield_prefill(false, 0, false), "no yield when nothing waits");
+    check(NemoChonkHttpServer::should_yield_prefill(true, 0, false), "stop requested yields");
+    check(NemoChonkHttpServer::should_yield_prefill(false, 1, false), "a waiting real request yields");
+    check(NemoChonkHttpServer::should_yield_prefill(false, 0, true), "closed connection yields");
+    check(NemoChonkHttpServer::should_preempt_warm(false, 2, false), "warm helper keeps its contract");
+    // Astra #11 (3): generate predicate uses gate preempt flag, never waiting_real_requests_.
+    check(NemoChonkHttpServer::should_yield_generate(false, true, false), "generate yields on gate_preempted");
+    check(!NemoChonkHttpServer::should_yield_generate(false, false, false), "generate does not yield when idle");
+    check(NemoChonkHttpServer::should_yield_generate(true, false, false), "generate yields on stop_requested");
+    check(NemoChonkHttpServer::should_yield_generate(false, false, true), "generate yields on conn_closed");
+    hf::env::unset("NEFON_BG_CHUNK_YIELD");
+    check(!NemoChonkHttpServer::prefill_boundary_cancel_only(RequestPriority::High), "High cancels mid-chunk");
+    check(!NemoChonkHttpServer::prefill_boundary_cancel_only(RequestPriority::Normal), "Normal cancels mid-chunk");
+    check(NemoChonkHttpServer::prefill_boundary_cancel_only(RequestPriority::Background), "Background yields at boundaries");
+    hf::env::set("NEFON_BG_CHUNK_YIELD", "0");
+    check(!NemoChonkHttpServer::prefill_boundary_cancel_only(RequestPriority::Background), "NEFON_BG_CHUNK_YIELD=0 restores mid-chunk");
+    hf::env::unset("NEFON_BG_CHUNK_YIELD");
+}
+
 } // namespace
 
 int main() {
@@ -3314,6 +3560,8 @@ int main() {
     test_persistent_content_guard_window_coverage_b1_b4();
     test_persistent_content_guard_union_coverage_b31();
     test_persistent_content_guard_b3_window2_p2();
+    test_turn_gate_srpt();
+    test_background_chunk_yield();
     std::printf("Sprint C summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

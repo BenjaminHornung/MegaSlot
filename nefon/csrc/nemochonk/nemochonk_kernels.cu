@@ -22533,6 +22533,178 @@ void launch_dsa_dynamic_pos_topk_truncate(
         clamped_k_min, idx_int4, d_early_stop);
 }
 
+__device__ __forceinline__ bool tool_pin_in_list(int32_t id, const int32_t* list, int32_t n) {
+    for (int32_t k = 0; k < n; ++k) {
+        if (list[k] == id) return true;
+    }
+    return false;
+}
+
+__global__ void tool_pin_inject_rows_kernel(
+    int32_t* __restrict__ sel_ids,
+    int32_t* __restrict__ sel_cnt,
+    const int32_t* __restrict__ pins,
+    const int32_t* __restrict__ n_pins_dev,
+    const int32_t* __restrict__ d_past,
+    int32_t past_len_fallback,
+    int32_t stride_L,
+    int32_t cap)
+{
+    const int32_t raw_n_pins = *n_pins_dev;
+    if (raw_n_pins <= 0 || cap <= 0 || stride_L < cap) return;
+
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int32_t base_past = (d_past != nullptr) ? (*d_past) : past_len_fallback;
+    const int32_t end = base_past + row + 1;
+    if (end <= 4) return;
+
+    const int32_t n_pins = (raw_n_pins < 256) ? raw_n_pins : 256;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    int32_t* ids = sel_ids + static_cast<size_t>(row) * static_cast<size_t>(stride_L);
+    const int32_t rec_start = (end > 256) ? (end - 256) : 0;
+
+    __shared__ int32_t s_pins[256];
+    __shared__ uint8_t s_keep[256];
+    __shared__ int32_t s_uniq_pins[256];
+    __shared__ int32_t s_pin_present[256];
+    __shared__ int32_t s_new_pins[256];
+    __shared__ int32_t s_cur_cnt;
+    __shared__ int32_t s_n_uniq;
+    __shared__ int32_t s_n_new;
+    __shared__ int32_t s_skip;
+    __shared__ int32_t s_evict;
+
+    if (tid == 0) {
+        int32_t c = sel_cnt[row];
+        if (c < 0) c = 0;
+        if (c > cap) c = cap;
+        s_cur_cnt = c;
+        s_n_uniq = 0;
+        s_n_new = 0;
+        s_skip = 0;
+        s_evict = 0;
+    }
+    if (tid < n_pins) {
+        s_pins[tid] = pins[tid];
+        s_pin_present[tid] = 0;
+    }
+    __syncthreads();
+
+    // Filter to in-range [0, end) and deduplicate while preserving first-seen order.
+    if (tid < n_pins) {
+        const int32_t p = s_pins[tid];
+        bool keep = (p >= 0 && p < end);
+        if (keep) {
+            for (int32_t u = 0; u < tid; ++u) {
+                if (s_pins[u] == p) {
+                    keep = false;
+                    break;
+                }
+            }
+        }
+        s_keep[tid] = keep ? 1u : 0u;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int32_t nu = 0;
+        for (int32_t u = 0; u < n_pins; ++u) {
+            if (s_keep[u]) s_uniq_pins[nu++] = s_pins[u];
+        }
+        s_n_uniq = nu;
+    }
+    __syncthreads();
+
+    const int32_t cur_cnt = s_cur_cnt;
+    const int32_t n_uniq = s_n_uniq;
+    if (n_uniq <= 0) return;
+
+    // Validate all live ids in [0, cur_cnt) and count evictable slots + already-present pins.
+    int32_t local_bad = 0;
+    int32_t local_evict = 0;
+    for (int32_t j = tid; j < cur_cnt; j += static_cast<int32_t>(blockDim.x)) {
+        const int32_t id = ids[j];
+        if (id < 0 || id >= end) {
+            local_bad = 1;
+            continue;
+        }
+        bool in_pins = false;
+        for (int32_t k = 0; k < n_uniq; ++k) {
+            if (s_uniq_pins[k] == id) {
+                in_pins = true;
+                if (s_pin_present[k] == 0) {
+                    atomicOr(&s_pin_present[k], 1);
+                }
+                break;
+            }
+        }
+        const bool prot = (id < 4) || (id >= rec_start) || in_pins;
+        if (!prot) ++local_evict;
+    }
+    if (local_bad) atomicOr(&s_skip, 1);
+    if (local_evict > 0) atomicAdd(&s_evict, local_evict);
+    __syncthreads();
+
+    if (s_skip) return;
+
+    if (tid == 0) {
+        int32_t nn = 0;
+        for (int32_t k = 0; k < n_uniq; ++k) {
+            if (s_pin_present[k] == 0) s_new_pins[nn++] = s_uniq_pins[k];
+        }
+        s_n_new = nn;
+    }
+    __syncthreads();
+
+    const int32_t n_new = s_n_new;
+    const int32_t free_slots = cap - cur_cnt;
+    const int32_t victims = free_slots + s_evict;
+    if (n_new <= 0 || n_new > victims) return;
+
+    // All-or-nothing placement: fill free slots first, then replace unprotected slots from cur_cnt-1 down.
+    const int32_t n_fill = (free_slots < n_new) ? free_slots : n_new;
+    for (int32_t k = tid; k < n_fill; k += static_cast<int32_t>(blockDim.x)) {
+        ids[cur_cnt + k] = s_new_pins[k];
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int32_t rep = cur_cnt - 1;
+        for (int32_t k = n_fill; k < n_new; ++k) {
+            while (rep >= 0) {
+                const int32_t existing = ids[rep];
+                const bool prot = (existing >= 0 && existing < 4) ||
+                                  (existing >= rec_start && existing < end) ||
+                                  tool_pin_in_list(existing, s_uniq_pins, n_uniq);
+                if (!prot) break;
+                --rep;
+            }
+            if (rep < 0) break;
+            ids[rep--] = s_new_pins[k];
+        }
+        sel_cnt[row] = cur_cnt + n_fill;
+    }
+}
+
+void launch_tool_pin_inject_rows(
+    int32_t* d_sel_ids,
+    int32_t* d_sel_cnt,
+    const int32_t* d_pins,
+    const int32_t* d_n_pins,
+    const int32_t* d_past,
+    int32_t n_rows,
+    int32_t stride_L,
+    int32_t cap,
+    cudaStream_t stream,
+    int32_t past_len_fallback)
+{
+    if (n_rows <= 0 || cap <= 0 || stride_L < cap) return;
+    if (d_sel_ids == nullptr || d_sel_cnt == nullptr || d_pins == nullptr || d_n_pins == nullptr) return;
+    tool_pin_inject_rows_kernel<<<static_cast<unsigned>(n_rows), 256, 0, stream>>>(
+        d_sel_ids, d_sel_cnt, d_pins, d_n_pins, d_past, past_len_fallback, stride_L, cap);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void launch_dsa_sparse_mqa_fp8_dpos(
     const float* q_in,
     const uint8_t* kv_cache_bytes,

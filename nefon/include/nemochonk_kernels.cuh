@@ -986,6 +986,24 @@ void launch_dsa_dynamic_pos_topk_truncate(
     cudaStream_t stream,
     const int32_t* d_early_stop = nullptr);
 
+// Wave-47 A9': graph-safe per-row atomic <tools> KV-position injector.
+// One CTA per row i in [0, n_rows); causal end = (d_past ? *d_past : past_len_fallback) + i + 1 (exclusive).
+// Device pin count *d_n_pins == 0 is an immediate no-op so the launch can be captured unconditionally.
+// All-or-nothing per row: validates ids in [0, end), deduplicates pins, counts free + evictable slots
+// (protecting sinks [0..3], recency [end-256..end), and all requested pins), and skips the whole group
+// if new_pins > free + evictable. Pins are absolute KV positions (never vocab IDs).
+void launch_tool_pin_inject_rows(
+    int32_t* d_sel_ids,
+    int32_t* d_sel_cnt,
+    const int32_t* d_pins,
+    const int32_t* d_n_pins,
+    const int32_t* d_past,
+    int32_t n_rows,
+    int32_t stride_L,
+    int32_t cap,
+    cudaStream_t stream,
+    int32_t past_len_fallback = 0);
+
 // Causal NoPE MQA (n_kv_heads=1) over FP8 KV cache with online softmax in FP32.
 // Dense when past_len + m + 1 <= topk_cap; otherwise attends over d_topk_idx[m, 0..topk_cap-1].
 void launch_dsa_sparse_mqa_fp8(

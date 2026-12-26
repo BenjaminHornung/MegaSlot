@@ -313,6 +313,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_server_helpers PRIVATE nefon_core)
     add_test(NAME server_helpers COMMAND test_server_helpers)
 
+    # Wave-47 atomic <tools> schema extraction, BM25+MMR selection, and pin sampling (CPU).
+    add_executable(test_tool_schema_index_cpu tests/test_tool_schema_index_cpu.cpp)
+    target_include_directories(test_tool_schema_index_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME tool_schema_index_cpu COMMAND test_tool_schema_index_cpu)
+
     # Strata/PolyStrata agent serving: exact-prefix reasoning restoration, message-boundary
     # checkpoints, Anthropic cache_control breakpoints, non-evicting warm-up guard (CPU).
     add_executable(test_poly_serving_prefix tests/test_poly_serving_prefix.cpp)

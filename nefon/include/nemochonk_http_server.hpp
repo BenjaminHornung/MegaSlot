@@ -990,6 +990,11 @@ public:
         size_t total() const noexcept { return high + normal + background; }
     };
 
+    struct QueuePolicy {
+        bool prefill_srpt = true;
+        int srpt_aging_ms = 2000;
+    };
+
     class Lease {
     public:
         Lease() = default;
@@ -1023,20 +1028,47 @@ public:
         PriorityTurnGate* gate_ = nullptr;
     };
 
+    static bool prefill_srpt_env_enabled() noexcept {
+        const char* v = hf::env::get("NEFON_NO_PREFILL_SRPT");
+        if (!v || v[0] == '\0') return true;
+        return !(std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+                 std::strcmp(v, "on") == 0 || std::strcmp(v, "yes") == 0);
+    }
+
+    static int srpt_aging_env_ms() noexcept { // 0 disables SRPT (everything counts as aged)
+        const char* v = hf::env::get("NEFON_SRPT_AGING_MS");
+        if (!v || v[0] == '\0') return 2000;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end == v || parsed < 0) return 2000;
+        return static_cast<int>(std::min<long>(parsed, 600000));
+    }
+
     explicit PriorityTurnGate(
         int anti_starvation_limit = 4,
-        std::chrono::milliseconds bg_aging_timeout = std::chrono::milliseconds(60000)) noexcept
+        std::chrono::milliseconds bg_aging_timeout = std::chrono::milliseconds(60000),
+        int srpt_override = -1,
+        std::chrono::milliseconds srpt_aging_timeout = std::chrono::milliseconds(-1)) noexcept
         : anti_starvation_limit_(std::max(0, anti_starvation_limit)),
-          bg_aging_timeout_(bg_aging_timeout) {}
+          bg_aging_timeout_(bg_aging_timeout),
+          srpt_enabled_(srpt_override < 0 ? prefill_srpt_env_enabled() : (srpt_override > 0)),
+          srpt_aging_ms_(srpt_aging_timeout.count() >= 0
+                             ? srpt_aging_timeout
+                             : std::chrono::milliseconds(srpt_aging_env_ms())) {}
+
+    QueuePolicy srpt_policy() const noexcept {
+        return {srpt_enabled_, static_cast<int>(srpt_aging_ms_.count())};
+    }
 
     // `preempt_flag` MUST outlive the returned Lease (guaranteed when declared before Lease).
     Lease acquire(RequestPriority prio,
                   const std::function<bool()>& cancel_check = nullptr,
                   int poll_ms = 25,
                   bool allow_after_stop = false,
-                  std::atomic<bool>* preempt_flag = nullptr)
+                  std::atomic<bool>* preempt_flag = nullptr,
+                  uint32_t work_hint = 0)
     {
-        return acquire_impl(prio, cancel_check, /*has_timeout=*/false, 0, poll_ms, allow_after_stop, preempt_flag);
+        return acquire_impl(prio, cancel_check, /*has_timeout=*/false, 0, poll_ms, allow_after_stop, preempt_flag, work_hint);
     }
 
     Lease acquire_for(RequestPriority prio,
@@ -1044,9 +1076,10 @@ public:
                       int timeout_ms,
                       int poll_ms = 25,
                       bool allow_after_stop = false,
-                      std::atomic<bool>* preempt_flag = nullptr)
+                      std::atomic<bool>* preempt_flag = nullptr,
+                      uint32_t work_hint = 0)
     {
-        return acquire_impl(prio, cancel_check, /*has_timeout=*/true, std::max(0, timeout_ms), poll_ms, allow_after_stop, preempt_flag);
+        return acquire_impl(prio, cancel_check, /*has_timeout=*/true, std::max(0, timeout_ms), poll_ms, allow_after_stop, preempt_flag, work_hint);
     }
 
     void notify_stop() {
@@ -1073,7 +1106,8 @@ private:
                        int timeout_ms,
                        int poll_ms,
                        bool allow_after_stop,
-                       std::atomic<bool>* preempt_flag)
+                       std::atomic<bool>* preempt_flag,
+                       uint32_t work_hint)
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         std::unique_lock<std::mutex> lk(mtx_);
@@ -1107,6 +1141,7 @@ private:
         w.prio = prio;
         w.preempt_flag = (prio == RequestPriority::Background) ? preempt_flag : nullptr;
         w.enqueued_at = std::chrono::steady_clock::now();
+        w.work_hint = work_hint;          // Astra #11: assigned before the waiter is published under mtx_
         w.granted = false;
         waiters_.push_back(&w);
 
@@ -1157,11 +1192,36 @@ private:
         std::atomic<bool>* preempt_flag = nullptr;
         std::chrono::steady_clock::time_point enqueued_at{};
         bool granted = false;
+        uint32_t work_hint = 0; // remaining prefill tokens; 0 = unknown -> FIFO
     };
 
     void erase_waiter_locked(Waiter* target) {
         auto it = std::find(waiters_.begin(), waiters_.end(), target);
         if (it != waiters_.end()) waiters_.erase(it);
+    }
+
+    // Caller holds mtx_. Aged waiters first (FIFO), then SRPT when every hint in the tier is known, else FIFO.
+    Waiter* pick_tier_locked(int tier, const std::chrono::steady_clock::time_point& now) const {
+        Waiter* aged = nullptr;
+        Waiter* shortest = nullptr;
+        Waiter* oldest = nullptr;
+        bool all_known = true;
+        for (Waiter* w : waiters_) {
+            if (static_cast<int>(w->prio) != tier) continue;
+            if (!oldest || w->seq < oldest->seq) oldest = w;
+            if (w->work_hint == 0) {
+                all_known = false;
+            } else if (!shortest || w->work_hint < shortest->work_hint ||
+                       (w->work_hint == shortest->work_hint && w->seq < shortest->seq)) {
+                shortest = w;
+            }
+            if (srpt_enabled_ && now - w->enqueued_at >= srpt_aging_ms_ &&
+                (!aged || w->seq < aged->seq)) {
+                aged = w;
+            }
+        }
+        if (aged) return aged;
+        return (srpt_enabled_ && all_known && shortest) ? shortest : oldest;
     }
 
     void release_slot() {
@@ -1183,26 +1243,29 @@ private:
             return;
         }
 
-        Waiter* best[3] = {nullptr, nullptr, nullptr};
-        for (Waiter* w : waiters_) {
-            const int idx = static_cast<int>(w->prio);
-            if (!best[idx] || w->seq < best[idx]->seq) {
-                best[idx] = w;
+        const auto now = std::chrono::steady_clock::now();
+        Waiter* best[3] = {
+            pick_tier_locked(0, now), pick_tier_locked(1, now), pick_tier_locked(2, now)};
+
+        // Astra #11: Background promotion is independent of SRPT — the OLDEST waiter that exceeded
+        // bg_aging_timeout_ is promoted even when a younger short Background waiter wins the SRPT pick.
+        Waiter* bg_overdue = nullptr;
+        if (bg_aging_timeout_.count() > 0) {
+            for (Waiter* w : waiters_) {
+                if (w->prio != RequestPriority::Background) continue;
+                if ((now - w->enqueued_at) < bg_aging_timeout_) continue;
+                if (!bg_overdue || w->seq < bg_overdue->seq) bg_overdue = w;
             }
         }
 
         Waiter* chosen = nullptr;
-        const auto now = std::chrono::steady_clock::now();
-        const bool bg_aged =
-            (best[2] != nullptr) &&
-            (bg_aging_timeout_.count() > 0) &&
-            ((now - best[2]->enqueued_at) >= bg_aging_timeout_);
+        const bool bg_aged = (bg_overdue != nullptr);
         const bool lower_than_high = (best[1] != nullptr || best[2] != nullptr);
         const bool lower_than_normal = (best[2] != nullptr);
 
         if (bg_aged) {
             // Time-based aging guarantees Background never starves under continuous High+Normal traffic.
-            chosen = best[2];
+            chosen = bg_overdue;
             high_streak_ = 0;
             normal_streak_ = 0;
             last_promoted_bg_ = true;
@@ -1263,6 +1326,8 @@ private:
     bool last_promoted_bg_ = false;
     int anti_starvation_limit_ = 4;
     std::chrono::milliseconds bg_aging_timeout_{60000};
+    bool srpt_enabled_ = true;
+    std::chrono::milliseconds srpt_aging_ms_{2000};
     std::vector<Waiter*> waiters_;
 };
 
@@ -6047,6 +6112,7 @@ struct NemoChonkGenResult {
     double persistent_timeout_s = 0.0;
     bool aborted = false;
     bool preempted = false;
+    bool chunk_preempted = false;
     bool console_aborted = false;
     bool think_forced = false;
     double clm_hit_pct = 0.0;
@@ -7227,6 +7293,8 @@ struct ServerQueueSnapshot {
     uint64_t active_req_id = 0;
     std::string active_phase = "idle";
     int waiting_real_requests = 0;
+    bool prefill_srpt = true;
+    int srpt_aging_ms = 2000;
 };
 
 inline const char* server_phase_name(int phase) noexcept {
@@ -7244,7 +7312,9 @@ inline nlohmann::json build_queue_snapshot_json(const ServerQueueSnapshot& s) {
         {"queue_background", s.queue_background},
         {"active_req_id", s.active_req_id},
         {"active_phase", s.active_phase},
-        {"waiting_real_requests", s.waiting_real_requests}
+        {"waiting_real_requests", s.waiting_real_requests},
+        {"prefill_srpt", s.prefill_srpt},
+        {"srpt_aging_ms", s.srpt_aging_ms}
     };
 }
 
@@ -7335,6 +7405,13 @@ struct BatchCoalesceJob {
     std::string error;
     bool done = false;
 };
+
+inline uint32_t cohort_srpt_work_hint(const std::vector<BatchCoalesceJob*>& members) noexcept {
+    const BatchCoalesceJob* lead = members.empty() ? nullptr : members.front();
+    const auto* lead_ids = lead ? lead->prompt_ids : nullptr;
+    return static_cast<uint32_t>(
+        std::min<size_t>(lead_ids ? lead_ids->size() : 0u, 0xFFFFFFFFu));
+}
 
 // Single-mutex rendezvous registry. The leader never holds `mtx_` while acquiring the turn gate
 // or touching the engine, so there is no lock-order edge to the rest of the server.
@@ -7584,9 +7661,31 @@ public:
         (void)tool_wait_arb_.promote_to_tool_wait(sess_key, scheduler_now_ms(), toolwait_ttl_ms_from_env());
     }
 
-    // Helper for preemptible /api/warm checks (exposed for unit tests).
-    static bool should_preempt_warm(bool stop_requested, int waiting_real_requests, bool conn_closed) noexcept {
+    // Preemptible prefills (exposed for unit tests): /api/warm yields when any real request waits.
+    static bool should_yield_prefill(bool stop_requested, int waiting_real_requests, bool conn_closed) noexcept {
         return stop_requested || waiting_real_requests > 0 || conn_closed;
+    }
+
+    static bool should_preempt_warm(bool stop_requested, int waiting_real_requests, bool conn_closed) noexcept {
+        return should_yield_prefill(stop_requested, waiting_real_requests, conn_closed);
+    }
+
+    // Astra #11: generate must not reuse warm's waiting_real_requests_ (counts Background jobs and parked
+    // cohort peers). The gate's preempt flag is the exact signal: set when a High/Normal waiter arrives.
+    static bool should_yield_generate(bool stop_requested, bool gate_preempted, bool conn_closed) noexcept {
+        return stop_requested || gate_preempted || conn_closed;
+    }
+
+    static bool background_chunk_yield_enabled() noexcept {
+        const char* v = hf::env::get("NEFON_BG_CHUNK_YIELD");
+        if (!v || v[0] == '\0') return true;
+        return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0);
+    }
+
+    // Background prefills observe their cancel check only at chunk boundaries, so a yield keeps the
+    // committed prefix instead of tripping the mid-chunk reset in eval_prefill.
+    static bool prefill_boundary_cancel_only(RequestPriority prio) noexcept {
+        return prio == RequestPriority::Background && background_chunk_yield_enabled();
     }
 
     struct EffortResolution {
