@@ -7302,7 +7302,8 @@ inline bool batch_coalesce_request_eligible(const NemoChonkGenParams& params,
                                             bool batch_logprobs_supported = false) {
     if (prompt_tokens == 0 || is_stream || has_on_token) return false;
     if (has_tools || forced_generation) return false;
-    if (params.response_format.active() || params.persistent_mode) return false;
+    if (params.response_format.active() || params.persistent_mode ||
+        params.persistent_verify_passes > 0) return false;
     if (params.return_logprobs && !batch_logprobs_supported) return false;
     if ((params.deepconf || params.deepconf_prune) && !batch_logprobs_supported) return false;
     if (!params.logit_bias.empty() || !params.forced_after_think.empty()) return false;

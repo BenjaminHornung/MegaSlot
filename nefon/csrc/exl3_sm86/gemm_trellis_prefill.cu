@@ -5735,6 +5735,30 @@ static inline bool exl3_mr_wht_i8_interleave_enabled() {
     return en;
 }
 
+// W46-EPI2: 2-pass full-width 16-warp epilogue for BM=256 IU8 BK=64 (default ON).
+// Uses Exl3MrWhtIu8Bm256Epi2Smem (ep[128][128] = 65,536 B = exact 2 CTAs/WGP on gfx1100
+// 128 KiB/WGP LDS; 0-ULP bit-identical, epilogue barriers 7 -> 3, total 10 -> 6).
+// 0/false/off/no selects legacy 4-pass 49,152 B epilogue for exact 1-knob A/B.
+static inline bool exl3_mr_wht_i8_epi2_enabled() {
+    static const bool en = []() {
+        const char* s = hf::env::get("NEFON_EXL3_MR_WHT_I8_EPI2");
+        if (!s || s[0] == '\0') return true;
+        auto eq_ci = [](const char* a, const char* b) -> bool {
+            while (*a && *b) {
+                unsigned char ca = static_cast<unsigned char>(*a++);
+                unsigned char cb = static_cast<unsigned char>(*b++);
+                if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + 32);
+                if (ca != cb) return false;
+            }
+            return *a == '\0' && *b == '\0';
+        };
+        if (eq_ci(s, "0") || eq_ci(s, "false") || eq_ci(s, "off") || eq_ci(s, "no")) return false;
+        if (eq_ci(s, "1") || eq_ci(s, "true") || eq_ci(s, "on") || eq_ci(s, "yes")) return true;
+        return true;
+    }();
+    return en;
+}
+
 template <bool HI>
 __device__ __forceinline__ uint32_t exl3_mul1_direct_u8_val(uint32_t s) {
     const uint32_t x = exl3_mul1_hash_u16<HI>(s);
@@ -6438,6 +6462,23 @@ struct alignas(16) Exl3MrWhtIu8Bm256Smem {
         int32_t ep[64][128];       // 32 KiB <= 48 KiB (0 extra LDS!)
     };
 };
+static_assert(sizeof(Exl3MrWhtIu8Bm256Smem) <= 49152,
+              "Legacy BM=256 IU8 smem must stay <= 49,152 B");
+
+// W46-EPI2: 64 KiB LDS (exact 2 CTAs/WGP on gfx1100 128 KiB/WGP LDS) so all 16 warps
+// write and read a full 128x128 int32_t tile losslessly in 2 passes (mi = 0, 1) instead
+// of 4 half-idle 64-row passes (epilogue barriers 7 -> 3, total 10 -> 6).
+struct alignas(16) Exl3MrWhtIu8Bm256Epi2Smem {
+    union {
+        struct {
+            int8_t  A[2][256][64]; // 32 KiB
+            uint8_t B[2][128][64]; // 16 KiB -> 48 KiB total
+        } gemm;
+        int32_t ep[128][128];      // 64 KiB = exact 65,536 B (2 x 64 KiB == 128 KiB/WGP!)
+    };
+};
+static_assert(sizeof(Exl3MrWhtIu8Bm256Epi2Smem) == 65536,
+              "EPI2 BM=256 IU8 smem must stay == 65,536 B");
 
 // Shared 512-thread BM=256, BN=128, BK=64 MR-WHT-I8 v2 body (single-GEMM & multi-3out/4out!).
 //   - 16 warps = 8 nt_loc x 2 kt_loc -> only 2 trellis tiles/warp per BK=64 step (2x less B work vs BM=128!)
@@ -6445,7 +6486,9 @@ struct alignas(16) Exl3MrWhtIu8Bm256Smem {
 //   - TheRock #10885 split-barrier: Phase 1 loads -> Phase 2 pure 32x v_wmma_i32_16x16x16_iu8 -> Phase 3 unpack+store
 //   - 0/64 #3582 4-bank collisions (v[0:63] / v[66:81] / v[83:98]) and 0 spills!
 //   - No centering / no col_mean / no mean_y_mu: exact z_w cancellation via row_sum_xq[m].
-template <int K_BITS, bool MULTI_OUT, bool OUT_FP32, bool OUT_BF16 = false, bool INTERLEAVE = false>
+template <int K_BITS, bool MULTI_OUT, bool OUT_FP32, bool OUT_BF16 = false,
+          bool INTERLEAVE = false, bool EPI2 = false,
+          typename SmemT = Exl3MrWhtIu8Bm256Smem>
 __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
     const int8_t* __restrict__ x_q_i8,
     const float* __restrict__ s_x,
@@ -6456,7 +6499,7 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
     half* __restrict__ y_f16,
     int bm, int bn, int M, int K, int N,
     int y_row_stride,
-    Exl3MrWhtIu8Bm256Smem& smem
+    SmemT& smem
 ) {
     static_assert(K_BITS == 4 || K_BITS == 5 || K_BITS == 8, "MR-WHT-I8 supports K_BITS 4, 5, 8");
     constexpr int BM = 256;
@@ -6697,71 +6740,40 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
     const int wm_loc  = warp_m & 3;  // 0..3
     const size_t y_stride = (y_row_stride > 0) ? static_cast<size_t>(y_row_stride) : static_cast<size_t>(N);
 
-    #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
-        #pragma unroll
-        for (int mh = 0; mh < 2; ++mh) {
-            const int row_base = bm + mi * 128 + mh * 64;
-            if (row_base >= M) break;
-            if (wm_half == mh) {
-                #pragma unroll
-                for (int ni = 0; ni < 4; ++ni) {
-                    const int c = warp_n * 64 + ni * 16 + l16;
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const int r = wm_loc * 16 + wmma_acc_row(i, hi);
-                        smem.ep[r][c] = wacc[mi][ni][i];
+    auto emit_ep_row = [&](int row_base, int ep_r) {
+        const int g_r = row_base + ep_r;
+        if (g_r < M) {
+            const int4 q = *reinterpret_cast<const int4*>(&smem.ep[ep_r][col4]);
+            const float rs_zw = static_cast<float>(__ldg(row_sum_xq + g_r)) * EXL3_MUL1_ZW_U8_F32;
+            float v0 = static_cast<float>(q.x) - rs_zw;
+            float v1 = static_cast<float>(q.y) - rs_zw;
+            float v2 = static_cast<float>(q.z) - rs_zw;
+            float v3 = static_cast<float>(q.w) - rs_zw;
+            wht128_warp_f32(v0, v1, v2, v3, lane_id);
+            const float sx = __ldg(s_x + g_r);
+            v0 *= sx * sw_sv0;
+            v1 *= sx * sw_sv1;
+            v2 *= sx * sw_sv2;
+            v3 *= sx * sw_sv3;
+            const size_t dst_off = static_cast<size_t>(g_r) * y_stride + bn + col4;
+            if constexpr (MULTI_OUT) {
+                if constexpr (OUT_BF16) {
+                    if (y_f16 != nullptr) {
+                        const uint2 o = make_uint2(
+                            static_cast<uint32_t>(exl3_f32_to_bf16_bits_rne(v0)) |
+                                (static_cast<uint32_t>(exl3_f32_to_bf16_bits_rne(v1)) << 16),
+                            static_cast<uint32_t>(exl3_f32_to_bf16_bits_rne(v2)) |
+                                (static_cast<uint32_t>(exl3_f32_to_bf16_bits_rne(v3)) << 16));
+                        *reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(y_f16) + dst_off) = o;
                     }
-                }
-            }
-            cta_lds_barrier();
-
-            #pragma unroll
-            for (int rr = 0; rr < 4; ++rr) {
-                const int ep_r = warp_id * 4 + rr;
-                const int g_r  = row_base + ep_r;
-                if (g_r < M) {
-                    const int4 q = *reinterpret_cast<const int4*>(&smem.ep[ep_r][col4]);
-                    const float rs_zw = static_cast<float>(__ldg(row_sum_xq + g_r)) * EXL3_MUL1_ZW_U8_F32;
-                    float v0 = static_cast<float>(q.x) - rs_zw;
-                    float v1 = static_cast<float>(q.y) - rs_zw;
-                    float v2 = static_cast<float>(q.z) - rs_zw;
-                    float v3 = static_cast<float>(q.w) - rs_zw;
-                    wht128_warp_f32(v0, v1, v2, v3, lane_id);
-                    const float sx = __ldg(s_x + g_r);
-                    v0 *= sx * sw_sv0;
-                    v1 *= sx * sw_sv1;
-                    v2 *= sx * sw_sv2;
-                    v3 *= sx * sw_sv3;
-                    const size_t dst_off = static_cast<size_t>(g_r) * y_stride + bn + col4;
-                    if constexpr (MULTI_OUT) {
-                        if constexpr (OUT_BF16) {
-                            if (y_f16 != nullptr) {
-                                const uint2 o = make_uint2(
-                                    static_cast<uint32_t>(exl3_f32_to_bf16_bits_rne(v0)) |
-                                        (static_cast<uint32_t>(exl3_f32_to_bf16_bits_rne(v1)) << 16),
-                                    static_cast<uint32_t>(exl3_f32_to_bf16_bits_rne(v2)) |
-                                        (static_cast<uint32_t>(exl3_f32_to_bf16_bits_rne(v3)) << 16));
-                                *reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(y_f16) + dst_off) = o;
-                            }
-                            if (y_f32 != nullptr) {
-                                *reinterpret_cast<float4*>(y_f32 + dst_off) = make_float4(v0, v1, v2, v3);
-                            }
-                        } else {
-                            if (y_f32 != nullptr) {
-                                *reinterpret_cast<float4*>(y_f32 + dst_off) = make_float4(v0, v1, v2, v3);
-                            }
-                            if (y_f16 != nullptr) {
-                                const half2 h0 = __floats2half2_rn(v0, v1);
-                                const half2 h1 = __floats2half2_rn(v2, v3);
-                                *reinterpret_cast<uint2*>(y_f16 + dst_off) = make_uint2(
-                                    *reinterpret_cast<const uint32_t*>(&h0),
-                                    *reinterpret_cast<const uint32_t*>(&h1));
-                            }
-                        }
-                    } else if constexpr (OUT_FP32) {
+                    if (y_f32 != nullptr) {
                         *reinterpret_cast<float4*>(y_f32 + dst_off) = make_float4(v0, v1, v2, v3);
-                    } else {
+                    }
+                } else {
+                    if (y_f32 != nullptr) {
+                        *reinterpret_cast<float4*>(y_f32 + dst_off) = make_float4(v0, v1, v2, v3);
+                    }
+                    if (y_f16 != nullptr) {
                         const half2 h0 = __floats2half2_rn(v0, v1);
                         const half2 h1 = __floats2half2_rn(v2, v3);
                         *reinterpret_cast<uint2*>(y_f16 + dst_off) = make_uint2(
@@ -6769,13 +6781,72 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
                             *reinterpret_cast<const uint32_t*>(&h1));
                     }
                 }
+            } else if constexpr (OUT_FP32) {
+                *reinterpret_cast<float4*>(y_f32 + dst_off) = make_float4(v0, v1, v2, v3);
+            } else {
+                const half2 h0 = __floats2half2_rn(v0, v1);
+                const half2 h1 = __floats2half2_rn(v2, v3);
+                *reinterpret_cast<uint2*>(y_f16 + dst_off) = make_uint2(
+                    *reinterpret_cast<const uint32_t*>(&h0),
+                    *reinterpret_cast<const uint32_t*>(&h1));
             }
-            if (!(mi == 1 && mh == 1) && (row_base + 64 < M)) cta_lds_barrier();
+        }
+    };
+
+    if constexpr (EPI2) {
+        // W46-EPI2: 2 full-width 128-row passes (all 16 warps active on store + read; 0-ULP).
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            const int row_base = bm + mi * 128;
+            if (row_base >= M) break;
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int c = warp_n * 64 + ni * 16 + l16;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = warp_m * 16 + wmma_acc_row(i, hi);
+                    smem.ep[r][c] = wacc[mi][ni][i];
+                }
+            }
+            cta_lds_barrier();
+
+            #pragma unroll
+            for (int rr = 0; rr < 8; ++rr) {
+                emit_ep_row(row_base, warp_id * 8 + rr);
+            }
+            if (mi == 0 && (row_base + 128 < M)) cta_lds_barrier();
+        }
+    } else {
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            #pragma unroll
+            for (int mh = 0; mh < 2; ++mh) {
+                const int row_base = bm + mi * 128 + mh * 64;
+                if (row_base >= M) break;
+                if (wm_half == mh) {
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        const int c = warp_n * 64 + ni * 16 + l16;
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const int r = wm_loc * 16 + wmma_acc_row(i, hi);
+                            smem.ep[r][c] = wacc[mi][ni][i];
+                        }
+                    }
+                }
+                cta_lds_barrier();
+
+                #pragma unroll
+                for (int rr = 0; rr < 4; ++rr) {
+                    emit_ep_row(row_base, warp_id * 4 + rr);
+                }
+                if (!(mi == 1 && mh == 1) && (row_base + 64 < M)) cta_lds_barrier();
+            }
         }
     }
 }
 
-template <int K_BITS, bool OUT_FP32, bool INTERLEAVE = false>
+template <int K_BITS, bool OUT_FP32, bool INTERLEAVE = false, bool EPI2 = false>
 __global__ __launch_bounds__(512, 2)
 void exl3_prefill_gemm_hip_mr_wht_iu8_kernel(
     const int8_t* __restrict__ x_q_i8,
@@ -6799,13 +6870,14 @@ void exl3_prefill_gemm_hip_mr_wht_iu8_kernel(
     const int in_group = linear - group_id_l2 * group_size;
     const int tile_m = first_m + (in_group % cur_gm);
     const int tile_n = in_group / cur_gm;
-    __shared__ Exl3MrWhtIu8Bm256Smem smem;
-    exl3_mr_wht_iu8_bm256_body<K_BITS, false, OUT_FP32, false, INTERLEAVE>(
+    using SmemT = std::conditional_t<EPI2, Exl3MrWhtIu8Bm256Epi2Smem, Exl3MrWhtIu8Bm256Smem>;
+    __shared__ SmemT smem;
+    exl3_mr_wht_iu8_bm256_body<K_BITS, false, OUT_FP32, false, INTERLEAVE, EPI2>(
         x_q_i8, s_x, row_sum_xq, trellis, svh, y_f32, y_f16,
         tile_m * 256, tile_n * 128, M, K, N, y_row_stride, smem);
 }
 
-template <int K_BITS, bool OUT_BF16, bool INTERLEAVE = false>
+template <int K_BITS, bool OUT_BF16, bool INTERLEAVE = false, bool EPI2 = false>
 __global__ __launch_bounds__(512, 2)
 void exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel(
     Exl3MrWhtMultiArgs args, int M, int K
@@ -6828,15 +6900,16 @@ void exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel(
     for (int i = 0; i < 4; ++i) {
         if (i < args.count && tile_n >= args.blk128_off[i]) p = i;
     }
-    __shared__ Exl3MrWhtIu8Bm256Smem smem;
+    using SmemT = std::conditional_t<EPI2, Exl3MrWhtIu8Bm256Epi2Smem, Exl3MrWhtIu8Bm256Smem>;
+    __shared__ SmemT smem;
     const int bn = (tile_n - args.blk128_off[p]) * 128;
-    exl3_mr_wht_iu8_bm256_body<K_BITS, true, false, OUT_BF16, INTERLEAVE>(
+    exl3_mr_wht_iu8_bm256_body<K_BITS, true, false, OUT_BF16, INTERLEAVE, EPI2>(
         args.x_q[p], args.s_x[p], args.row_sum[p], args.trellis[p], args.svh[p],
         args.y_f32[p], args.y_f16[p], tile_m_eff * 256, bn, M, K, args.out_n[p],
         args.y_row_stride[p], smem);
 }
 
-template <bool OUT_BF16, bool INTERLEAVE = false>
+template <bool OUT_BF16, bool INTERLEAVE = false, bool EPI2 = false>
 __global__ __launch_bounds__(512, 2)
 void exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel(
     Exl3MrWhtMultiArgs args, int M, int K
@@ -6859,10 +6932,11 @@ void exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel(
     for (int i = 0; i < 4; ++i) {
         if (i < args.count && tile_n >= args.blk128_off[i]) p = i;
     }
-    __shared__ Exl3MrWhtIu8Bm256Smem smem;
+    using SmemT = std::conditional_t<EPI2, Exl3MrWhtIu8Bm256Epi2Smem, Exl3MrWhtIu8Bm256Smem>;
+    __shared__ SmemT smem;
     const int bn = (tile_n - args.blk128_off[p]) * 128;
     auto run = [&]<int B>() {
-        exl3_mr_wht_iu8_bm256_body<B, true, false, OUT_BF16, INTERLEAVE>(
+        exl3_mr_wht_iu8_bm256_body<B, true, false, OUT_BF16, INTERLEAVE, EPI2>(
             args.x_q[p], args.s_x[p], args.row_sum[p], args.trellis[p], args.svh[p],
             args.y_f32[p], args.y_f16[p], tile_m_eff * 256, bn, M, K, args.out_n[p],
             args.y_row_stride[p], smem);
@@ -7031,27 +7105,23 @@ bool launch_exl3_linear_prefill_budget_prequant_i8(
             }
             return;
         }
-        if (exl3_mr_wht_i8_interleave_enabled()) {
+        auto launch_bk64 = [&]<bool IL, bool E2>() {
             if (out_fp32) {
-                exl3_prefill_gemm_hip_mr_wht_iu8_kernel<B, true, true><<<g_iu8, 512, 0, stream>>>(
+                exl3_prefill_gemm_hip_mr_wht_iu8_kernel<B, true, IL, E2><<<g_iu8, 512, 0, stream>>>(
                     x_q_i8, s_x, row_sum_xq, w.trellis, w.svh,
                     y_f32, nullptr, M, w.in_features, w.out_features, y_row_stride);
             } else {
-                exl3_prefill_gemm_hip_mr_wht_iu8_kernel<B, false, true><<<g_iu8, 512, 0, stream>>>(
+                exl3_prefill_gemm_hip_mr_wht_iu8_kernel<B, false, IL, E2><<<g_iu8, 512, 0, stream>>>(
                     x_q_i8, s_x, row_sum_xq, w.trellis, w.svh,
                     nullptr, y_f16, M, w.in_features, w.out_features, y_row_stride);
             }
-            return;
-        }
-        if (out_fp32) {
-            exl3_prefill_gemm_hip_mr_wht_iu8_kernel<B, true><<<g_iu8, 512, 0, stream>>>(
-                x_q_i8, s_x, row_sum_xq, w.trellis, w.svh,
-                y_f32, nullptr, M, w.in_features, w.out_features, y_row_stride);
-        } else {
-            exl3_prefill_gemm_hip_mr_wht_iu8_kernel<B, false><<<g_iu8, 512, 0, stream>>>(
-                x_q_i8, s_x, row_sum_xq, w.trellis, w.svh,
-                nullptr, y_f16, M, w.in_features, w.out_features, y_row_stride);
-        }
+        };
+        const bool il = exl3_mr_wht_i8_interleave_enabled();
+        const bool e2 = exl3_mr_wht_i8_epi2_enabled();
+        if (il && e2)      launch_bk64.template operator()<true, true>();
+        else if (il)       launch_bk64.template operator()<true, false>();
+        else if (e2)       launch_bk64.template operator()<false, true>();
+        else               launch_bk64.template operator()<false, false>();
     };
     if (w.bits == 4)      run_iu8.template operator()<4>();
     else if (w.bits == 5) run_iu8.template operator()<5>();
@@ -7879,24 +7949,24 @@ static bool launch_exl3_prefill_multi_4out_impl(
                     } else {
                         exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_bk32_kernel<8, OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
                     }
-                } else if (exl3_mr_wht_i8_interleave_enabled()) {
-                    if (has_mixed_bits) {
-                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel<OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
-                    } else if (base_bits == 4) {
-                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<4, OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
-                    } else if (base_bits == 5) {
-                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<5, OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
-                    } else {
-                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<8, OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
-                    }
-                } else if (has_mixed_bits) {
-                    exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel<OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
-                } else if (base_bits == 4) {
-                    exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<4, OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
-                } else if (base_bits == 5) {
-                    exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<5, OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
                 } else {
-                    exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<8, OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
+                    auto launch_bk64_m = [&]<bool IL, bool E2>() {
+                        if (has_mixed_bits) {
+                            exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel<OUT_BF16, IL, E2><<<grid, 512, 0, stream>>>(margs, M, K);
+                        } else if (base_bits == 4) {
+                            exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<4, OUT_BF16, IL, E2><<<grid, 512, 0, stream>>>(margs, M, K);
+                        } else if (base_bits == 5) {
+                            exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<5, OUT_BF16, IL, E2><<<grid, 512, 0, stream>>>(margs, M, K);
+                        } else {
+                            exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<8, OUT_BF16, IL, E2><<<grid, 512, 0, stream>>>(margs, M, K);
+                        }
+                    };
+                    const bool il = exl3_mr_wht_i8_interleave_enabled();
+                    const bool e2 = exl3_mr_wht_i8_epi2_enabled();
+                    if (il && e2)      launch_bk64_m.template operator()<true, true>();
+                    else if (il)       launch_bk64_m.template operator()<true, false>();
+                    else if (e2)       launch_bk64_m.template operator()<false, true>();
+                    else               launch_bk64_m.template operator()<false, false>();
                 }
                 HF_CUDA_CHECK(cudaPeekAtLastError());
                 return true;
@@ -8124,24 +8194,24 @@ static bool launch_exl3_prefill_multi_4out_prequant_i8_impl(
         } else {
             exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_bk32_kernel<8, OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
         }
-    } else if (exl3_mr_wht_i8_interleave_enabled()) {
-        if (has_mixed_bits) {
-            exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel<OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
-        } else if (base_bits == 4) {
-            exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<4, OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
-        } else if (base_bits == 5) {
-            exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<5, OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
-        } else {
-            exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<8, OUT_BF16, true><<<grid, 512, 0, stream>>>(margs, M, K);
-        }
-    } else if (has_mixed_bits) {
-        exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel<OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
-    } else if (base_bits == 4) {
-        exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<4, OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
-    } else if (base_bits == 5) {
-        exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<5, OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
     } else {
-        exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<8, OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
+        auto launch_bk64_pq = [&]<bool IL, bool E2>() {
+            if (has_mixed_bits) {
+                exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel<OUT_BF16, IL, E2><<<grid, 512, 0, stream>>>(margs, M, K);
+            } else if (base_bits == 4) {
+                exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<4, OUT_BF16, IL, E2><<<grid, 512, 0, stream>>>(margs, M, K);
+            } else if (base_bits == 5) {
+                exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<5, OUT_BF16, IL, E2><<<grid, 512, 0, stream>>>(margs, M, K);
+            } else {
+                exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<8, OUT_BF16, IL, E2><<<grid, 512, 0, stream>>>(margs, M, K);
+            }
+        };
+        const bool il = exl3_mr_wht_i8_interleave_enabled();
+        const bool e2 = exl3_mr_wht_i8_epi2_enabled();
+        if (il && e2)      launch_bk64_pq.template operator()<true, true>();
+        else if (il)       launch_bk64_pq.template operator()<true, false>();
+        else if (e2)       launch_bk64_pq.template operator()<false, true>();
+        else               launch_bk64_pq.template operator()<false, false>();
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
     return true;

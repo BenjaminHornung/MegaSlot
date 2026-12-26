@@ -412,7 +412,17 @@ NEFON_OPUS_K2_HD uint32_t opus_k2_sample_rank(uint32_t topk, uint32_t s_cnt, uin
     return (r < s_cnt) ? r : s_cnt;
 }
 
+// Default ON (1). Opt-out via NEFON_DSA_OPUS_K2_SAMPLE_4K=0.
+// Caps strided warm-tau sample_k at 4096 for n_keys <= 262144 to remove the
+// 131,072-key cliff (8192 -> 4096 halves tau pass cost; cand_cap auto-adjusts).
+inline bool opus_k2_sample_4k_env_enabled() noexcept {
+    return opus_k2_parse_bool_str(std::getenv("NEFON_DSA_OPUS_K2_SAMPLE_4K"), true);
+}
+
 inline int opus_k2_pick_sample_k(uint32_t n_keys) noexcept {
+    if (opus_k2_sample_4k_env_enabled() && n_keys <= 262144u) {
+        return 4096;
+    }
     return (n_keys > 131072u) ? 8192 : 4096;
 }
 

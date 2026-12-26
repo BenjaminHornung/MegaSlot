@@ -30,6 +30,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -2003,15 +2005,20 @@ public:
                               int32_t block_size = kBlockSize,
                               int32_t max_blocks_reserve = 0,
                               int32_t max_topk_reserve = kTopKDefault,
-                              bool spin_wait = false)
+                              bool spin_wait = false,
+                              uint32_t spin_polls = 0)                   // W46A: 0 = park (Astra #9 default), >0 = bounded PAUSE spin then park
         : num_threads_(std::max(1, std::min(num_threads, kMaxThreadsCap))),
           block_size_(std::max(1, block_size)),
-          spin_wait_(spin_wait) {
+          spin_wait_(spin_wait),
+          spin_polls_(spin_polls) {
         static_assert(std::atomic<double>::is_always_lock_free,
                       "Lock-free atomic<double> required for dynamic tau_global");
         if (max_blocks_reserve > 0 || max_topk_reserve > 0) {
             reserve_capacity(max_blocks_reserve, max_topk_reserve);
         }
+        // W46A: per-worker private scratch exists before any thread can touch it.
+        batch_workers_.resize(static_cast<size_t>(num_threads_));
+        for (int32_t t = 0; t < num_threads_; ++t) batch_workers_[static_cast<size_t>(t)].reset(new BatchWorker());
         if (num_threads_ > 1) {
             workers_.reserve(static_cast<size_t>(num_threads_ - 1));
             for (int32_t tid = 1; tid < num_threads_; ++tid) {
@@ -2388,12 +2395,17 @@ private:
         Stage2 = 1,
         BatchStage1 = 2,
         BatchStage2 = 3,
+        // W46A: the three formerly-serial phases of query_topk_batch_group run on the pool.
+        BatchStaticTau = 4,   // per-query static tau from private TauEntry[eff_blocks]
+        BatchPrune    = 5,    // contiguous block ranges, private skip[16], ordered survivors
+        BatchMerge    = 6,    // whole queries per worker, private ScoredToken[P * eff_topk]
     };
 
     struct TauEntry {
         double   lb    = 0.0;
         uint32_t count = 0;
     };
+
 
     struct BlockOrder {
         double  ub  = 0.0;
@@ -2403,6 +2415,61 @@ private:
 
     static constexpr int32_t kMaxThreadsCap = 128;
     static constexpr int32_t kMaxBatchQ     = 16;
+    // ---------------------------------------------------------------- W46A ----
+    // Deterministic contiguous partition of N items over P workers (Astra #9 §2):
+    //   worker t owns [floor(t*N/P), floor((t+1)*N/P)); the ranges tile [0, N) exactly, so no
+    //   tail item is ever left unclaimed. Same partition for all three batch jobs.
+    static inline void range_for(int32_t t, int32_t P, int32_t N, int32_t& lo, int32_t& hi) noexcept {
+        lo = static_cast<int32_t>(static_cast<int64_t>(t) * N / P);
+        hi = static_cast<int32_t>(static_cast<int64_t>(t + 1) * N / P);
+    }
+
+    // 64-byte aligned, separately allocated backing store. The size is rounded up to a multiple of
+    // 64 B plus one trailing cache line of exclusive slack, so two workers' buffers never share a
+    // line. reset() may throw (aligned new) and is only ever called from ensure_batch_scratch,
+    // i.e. before any noexcept worker job runs.
+    struct AlignedBuf {
+        void*  p     = nullptr;
+        size_t bytes = 0;
+        AlignedBuf() = default;
+        AlignedBuf(const AlignedBuf&)            = delete;
+        AlignedBuf& operator=(const AlignedBuf&) = delete;
+        ~AlignedBuf() { release(); }
+        void release() noexcept {
+            if (p) { ::operator delete(p, std::align_val_t{64}); p = nullptr; }
+            bytes = 0;
+        }
+        void reset(size_t n_bytes) {
+            const size_t need = ((n_bytes + 63) / 64) * 64 + 64;
+            if (p != nullptr && need <= bytes) return;    // never shrink inside a query
+            release();
+            p = ::operator new(need, std::align_val_t{64});
+            bytes = need;
+        }
+        template <class T> T* as() noexcept { return static_cast<T*>(p); }   // alignof(T) <= 64
+    };
+
+    // Per-worker private scratch: one record per worker thread, each obtained through `new`
+    // (alignas(64) => over-aligned new => its own allocation). Every field has a single writer
+    // (its worker) between the dispatch/release and done/acquire barriers, or the caller after
+    // the done barrier. Nothing here is shared between workers => zero false sharing.
+    struct alignas(64) BatchWorker {
+        AlignedBuf tau_buf;                           // BatchStaticTau: TauEntry[eff_blocks]
+        AlignedBuf order_buf;                         // BatchPrune:   BlockOrder[range] (ascending b)
+        AlignedBuf heap_buf;                          // BatchMerge:   ScoredToken[P * eff_topk]
+        std::array<int32_t, kMaxBatchQ> skip{};       // BatchPrune:   private per-query skip counts
+        std::array<int32_t, kMaxBatchQ> out_n{};      // BatchMerge:   private per-query output count
+        int32_t  n_order  = 0;                        // survivors written by the last BatchPrune
+        int32_t  range_lo = 0, range_hi = 0;          // last block range (diagnostics only)
+        int32_t  q_lo     = 0, q_hi     = 0;          // last query range (diagnostics only)
+        int64_t  scored   = 0;                        // BatchStage2 telemetry (accumulated per group)
+        int64_t  refined  = 0;
+    };
+
+    // One cache line per query tau: raise_atomic_tau on different queries no longer share a line.
+    struct alignas(64) AlignAtomicF64 {
+        std::atomic<double> v{ -std::numeric_limits<double>::infinity() };
+    };
 
     static void heap_push_topk(std::vector<ScoredToken>& heap,
                                int32_t top_k,
@@ -2491,8 +2558,45 @@ private:
         return -std::numeric_limits<double>::infinity();
     }
 
+
+    // W46A: identical arithmetic and order to compute_static_tau_lb_from (ascending block insertion,
+    // finite check, weighted count, head partial_sort then sort, same comparator) but the sort
+    // buffer is the calling worker's private TauEntry[eff_blocks] => identical tau per query.
+    double compute_static_tau_lb_into(TauEntry* entries, const double* lbs,
+                                      int32_t eff_blocks, int32_t eff_topk) noexcept {
+        int32_t n_finite_lb = 0;
+        for (int32_t b = 0; b < eff_blocks; ++b) {
+            const uint32_t c = block_cnts_[static_cast<size_t>(b)];
+            const double lb  = lbs[b];
+            if (c > 0 && std::isfinite(lb)) {
+                entries[static_cast<size_t>(n_finite_lb++)] = {lb, c};
+            }
+        }
+        if (n_finite_lb == 0) return -std::numeric_limits<double>::infinity();
+
+        auto desc = [](const TauEntry& a, const TauEntry& b) { return a.lb > b.lb; };
+        const int32_t blk_need = std::max(1, (eff_topk + block_size_ - 1) / block_size_);
+        const int32_t head = std::min(n_finite_lb, std::max(32, blk_need * 2));
+        std::partial_sort(entries, entries + head, entries + n_finite_lb, desc);
+        int64_t covered = 0;
+        for (int32_t i = 0; i < head; ++i) {
+            covered += static_cast<int64_t>(entries[i].count);
+            if (covered >= eff_topk) return entries[i].lb;
+        }
+        if (head < n_finite_lb) {
+            std::sort(entries + head, entries + n_finite_lb, desc);
+            for (int32_t i = head; i < n_finite_lb; ++i) {
+                covered += static_cast<int64_t>(entries[i].count);
+                if (covered >= eff_topk) return entries[i].lb;
+            }
+        }
+        return -std::numeric_limits<double>::infinity();
+    }
     void ensure_batch_scratch(int32_t eff_blocks, int32_t eff_topk) {
-        const size_t need_b = static_cast<size_t>(eff_blocks) * kMaxBatchQ;
+        // W46A: LB/UB rows are padded to a multiple of 8 doubles (one 64-B line) so two Stage-1
+        // workers writing adjacent blocks of different queries never share a cache line.
+        batch_pitch_ = (eff_blocks + 7) & ~7;
+        const size_t need_b = static_cast<size_t>(batch_pitch_) * kMaxBatchQ;
         if (batch_lbs_.size() < need_b) batch_lbs_.resize(need_b);
         if (batch_ubs_.size() < need_b) batch_ubs_.resize(need_b);
         if (batch_pqs_.size() < static_cast<size_t>(kMaxBatchQ)) batch_pqs_.resize(static_cast<size_t>(kMaxBatchQ));
@@ -2504,6 +2608,20 @@ private:
             for (auto& h : vec) {
                 if (static_cast<int32_t>(h.capacity()) < eff_topk + 1) h.reserve(static_cast<size_t>(eff_topk + 1));
             }
+        }
+        // W46A: per-worker private scratch, sized here (may throw) before any noexcept job runs.
+        if (static_cast<int32_t>(batch_workers_.size()) < num_threads_) {
+            batch_workers_.resize(static_cast<size_t>(num_threads_));
+            for (int32_t t = 0; t < num_threads_; ++t) {
+                if (!batch_workers_[static_cast<size_t>(t)]) batch_workers_[static_cast<size_t>(t)].reset(new BatchWorker());
+            }
+        }
+        const size_t max_range = static_cast<size_t>((eff_blocks + num_threads_ - 1) / num_threads_ + 1);
+        for (int32_t t = 0; t < num_threads_; ++t) {
+            BatchWorker& w = *batch_workers_[static_cast<size_t>(t)];
+            w.tau_buf.reset(static_cast<size_t>(eff_blocks) * sizeof(TauEntry));
+            w.order_buf.reset(max_range * sizeof(BlockOrder));
+            w.heap_buf.reset(static_cast<size_t>(num_threads_) * static_cast<size_t>(eff_topk) * sizeof(ScoredToken));
         }
     }
 
@@ -2538,16 +2656,34 @@ private:
 
         int32_t active_blocks_cnt = 0;
         for (int32_t qi = 0; qi < mg; ++qi) {
-            batch_tau_global_[static_cast<size_t>(qi)].store(
+            batch_tau_global_[static_cast<size_t>(qi)].v.store(
                 -std::numeric_limits<double>::infinity(), std::memory_order_relaxed);
             batch_static_skipped_[static_cast<size_t>(qi)] = 0;
         }
+
+        // W46A: publish EVERY input the workers read before the first dispatch (Astra #9 §2:
+        // eff_blocks / eff_topk used to be assigned only after BatchStage1). Nothing below changes
+        // until the group's last dispatch has returned.
+        job_batch_q_        = mg;
+        job_eff_blocks_     = eff_blocks;
+        job_pitch_          = batch_pitch_;
+        job_topk_           = eff_topk;
+        job_seq_len_        = seq_len;
+        job_include_eps_i4_ = include_eps_i4;
+        job_bound_mode_     = bound_mode_;
+        job_mode_           = mode;
+        job_idx_k_bytes_    = idx_k_bytes;
+        job_summaries_      = summaries;
+        job_out_idx_        = out_idx_grp;
+        job_out_scores_     = out_scores_grp;
+        job_out_stride_     = out_stride_topk;
+        job_out_cnt_        = out_cnt_grp;
 
         if (!use_skip) {
             active_blocks_cnt = eff_blocks;
             for (int32_t qi = 0; qi < mg; ++qi) {
                 for (int32_t b = 0; b < eff_blocks; ++b) {
-                    batch_ubs_[static_cast<size_t>(qi) * eff_blocks + b] =
+                    batch_ubs_[static_cast<size_t>(qi) * batch_pitch_ + b] =
                         std::numeric_limits<double>::infinity();
                 }
             }
@@ -2559,37 +2695,26 @@ private:
             job_bound_mode_     = bound_mode_;
             dispatch_and_wait(JobKind::BatchStage1, eff_blocks);
 
-            double static_taus[kMaxBatchQ];
-            for (int32_t qi = 0; qi < mg; ++qi) {
-                const double t = batch_pqs_[static_cast<size_t>(qi)].all_finite
-                                     ? compute_static_tau_lb_from(
-                                           batch_lbs_.data() + static_cast<size_t>(qi) * eff_blocks,
-                                           eff_blocks, eff_topk)
-                                     : -std::numeric_limits<double>::infinity();
-                static_taus[qi] = t;
-                batch_tau_global_[static_cast<size_t>(qi)].store(t, std::memory_order_relaxed);
-            }
+            // W46A job 1 (replaces the serial per-query static tau): whole queries per worker, each
+            // with its private TauEntry[eff_blocks]; per-query tau published through batch_tau_global_.
+            dispatch_and_wait(JobKind::BatchStaticTau, mg);
 
-            for (int32_t b = 0; b < eff_blocks; ++b) {
-                if (block_cnts_[static_cast<size_t>(b)] == 0) {
-                    for (int32_t qi = 0; qi < mg; ++qi) ++batch_static_skipped_[static_cast<size_t>(qi)];
-                    continue;
+            // W46A job 2 (replaces the serial block prune): contiguous block ranges per worker with
+            // private skip[16] and ordered survivor lists; the caller concatenates the ranges in
+            // range order (== ascending b, byte-identical block_order_) and sums the skip counts.
+            const int32_t Pp = dispatch_and_wait(JobKind::BatchPrune, eff_blocks);
+            for (int32_t t = 0; t < Pp; ++t) {
+                const BatchWorker& w = *batch_workers_[static_cast<size_t>(t)];
+                if (w.n_order > 0) {
+                    std::memcpy(block_order_.data() + active_blocks_cnt, w.order_buf.p,
+                                static_cast<size_t>(w.n_order) * sizeof(BlockOrder));
+                    active_blocks_cnt += w.n_order;
                 }
-                bool any_needed = false;
-                double max_fin_ub = -std::numeric_limits<double>::infinity();
-                for (int32_t qi = 0; qi < mg; ++qi) {
-                    const double ub = batch_ubs_[static_cast<size_t>(qi) * eff_blocks + b];
-                    const double t  = static_taus[qi];
-                    if (std::isfinite(t) && std::isfinite(ub) && ub < t) {
-                        ++batch_static_skipped_[static_cast<size_t>(qi)];
-                    } else {
-                        any_needed = true;
-                        if (std::isfinite(ub) && ub > max_fin_ub) max_fin_ub = ub;
-                    }
-                }
-                if (any_needed) {
-                    block_order_[static_cast<size_t>(active_blocks_cnt++)] = {max_fin_ub, b, 0};
-                }
+            }
+            for (int32_t qi = 0; qi < mg; ++qi) {
+                int32_t s = 0;
+                for (int32_t t = 0; t < Pp; ++t) s += batch_workers_[static_cast<size_t>(t)]->skip[static_cast<size_t>(qi)];
+                batch_static_skipped_[static_cast<size_t>(qi)] = s;
             }
         }
 
@@ -2600,6 +2725,8 @@ private:
             }
             thread_tokens_scored_[static_cast<size_t>(t)]  = 0;
             thread_tokens_refined_[static_cast<size_t>(t)] = 0;
+            batch_workers_[static_cast<size_t>(t)]->scored  = 0;          // W46A: private, accumulated over seed + main wave
+            batch_workers_[static_cast<size_t>(t)]->refined = 0;
         }
 
         const int32_t blk_need = std::max(1, (eff_topk + block_size_ - 1) / block_size_);
@@ -2647,7 +2774,7 @@ private:
                     std::nth_element(seed_scores_.begin(), seed_scores_.begin() + (eff_topk - 1),
                                      seed_scores_.end(), std::greater<float>());
                     const double stau = static_cast<double>(seed_scores_[static_cast<size_t>(eff_topk - 1)]);
-                    raise_atomic_tau(batch_tau_global_[static_cast<size_t>(qi)], stau);
+                    raise_atomic_tau(batch_tau_global_[static_cast<size_t>(qi)].v, stau);
                 }
             }
 
@@ -2665,33 +2792,33 @@ private:
         int64_t total_scored  = 0;
         int64_t total_refined = 0;
         for (int32_t t = 0; t < num_threads_; ++t) {
-            total_scored  += thread_tokens_scored_[static_cast<size_t>(t)];
-            total_refined += thread_tokens_refined_[static_cast<size_t>(t)];
+            total_scored  += batch_workers_[static_cast<size_t>(t)]->scored;    // W46A: private counters
+            total_refined += batch_workers_[static_cast<size_t>(t)]->refined;
         }
 
+        // W46A job 3 (replaces the serial merge): whole queries per worker, each concatenating the
+        // per-thread heaps in tid order into its private ScoredToken[P * eff_topk] and running the
+        // identical partial_sort/sort with is_better_token; outputs are copied (staged), counts and
+        // stats are reduced here by the caller in query order.
+        const int32_t Pm = dispatch_and_wait(JobKind::BatchMerge, mg);
         for (int32_t qi = 0; qi < mg; ++qi) {
-            merged_heap_.clear();
             int32_t skip_qi = batch_static_skipped_[static_cast<size_t>(qi)];
             for (int32_t t = 0; t < num_threads_; ++t) {
                 skip_qi += thread_batch_skipped_[static_cast<size_t>(t)][static_cast<size_t>(qi)];
-                const auto& th = thread_batch_heaps_[static_cast<size_t>(t)][static_cast<size_t>(qi)];
-                merged_heap_.insert(merged_heap_.end(), th.begin(), th.end());
             }
-            const int32_t out_n = static_cast<int32_t>(
-                std::min<size_t>(merged_heap_.size(), static_cast<size_t>(eff_topk)));
-            if (static_cast<size_t>(out_n) < merged_heap_.size()) {
-                std::partial_sort(merged_heap_.begin(), merged_heap_.begin() + out_n,
-                                  merged_heap_.end(), is_better_token);
+            int32_t out_n = 0;
+            if (out_cnt_grp) {
+                out_n = out_cnt_grp[qi];
             } else {
-                std::sort(merged_heap_.begin(), merged_heap_.end(), is_better_token);
+                for (int32_t t = 0; t < Pm; ++t) {
+                    int32_t lo, hi;
+                    range_for(t, Pm, mg, lo, hi);
+                    if (qi >= lo && qi < hi) {
+                        out_n = batch_workers_[static_cast<size_t>(t)]->out_n[static_cast<size_t>(qi)];
+                        break;
+                    }
+                }
             }
-            int32_t* dst_i = out_idx_grp + static_cast<size_t>(qi) * out_stride_topk;
-            float*   dst_s = out_scores_grp ? (out_scores_grp + static_cast<size_t>(qi) * out_stride_topk) : nullptr;
-            for (int32_t i = 0; i < out_n; ++i) {
-                dst_i[i] = merged_heap_[static_cast<size_t>(i)].idx;
-                if (dst_s) dst_s[i] = merged_heap_[static_cast<size_t>(i)].score;
-            }
-            if (out_cnt_grp) out_cnt_grp[qi] = out_n;
             if (out_agg_stats) {
                 out_agg_stats->total_blocks   += eff_blocks;
                 out_agg_stats->skipped_blocks += skip_qi;
@@ -2740,7 +2867,9 @@ private:
     void execute_batch_stage1_worker(int32_t /*tid*/) noexcept {
         const int32_t total = job_total_items_;
         const int32_t mg    = job_batch_q_;
-        const int32_t chunk = std::max(16, total / (num_threads_ * 4 + 1));
+        // W46A: chunk rounded up to a multiple of 8 blocks so that two workers never write the
+        // same 64-B LB/UB line (row pitch is a multiple of 8 doubles).
+        const int32_t chunk = (std::max(16, total / (num_threads_ * 4 + 1)) + 7) & ~7;
         const BoundMode bmode = job_bound_mode_;
         for (;;) {
             const int32_t start = work_cursor_.fetch_add(chunk, std::memory_order_relaxed);
@@ -2758,8 +2887,8 @@ private:
                 block_cnts_[static_cast<size_t>(b)] = valid_c;
                 if (valid_c == 0) {
                     for (int32_t qi = 0; qi < mg; ++qi) {
-                        batch_lbs_[static_cast<size_t>(qi) * total + b] = -std::numeric_limits<double>::infinity();
-                        batch_ubs_[static_cast<size_t>(qi) * total + b] = -std::numeric_limits<double>::infinity();
+                        batch_lbs_[static_cast<size_t>(qi) * job_pitch_ + b] = -std::numeric_limits<double>::infinity();
+                        batch_ubs_[static_cast<size_t>(qi) * job_pitch_ + b] = -std::numeric_limits<double>::infinity();
                     }
                     continue;
                 }
@@ -2768,10 +2897,60 @@ private:
                     double lb = 0.0, ub = 0.0;
                     compute_block_bounds_zero_fn_mode(batch_pqs_[static_cast<size_t>(qi)], sum,
                                                       job_include_eps_i4_, bmode, lb, ub);
-                    batch_lbs_[static_cast<size_t>(qi) * total + b] = lb;
-                    batch_ubs_[static_cast<size_t>(qi) * total + b] = ub;
+                    batch_lbs_[static_cast<size_t>(qi) * job_pitch_ + b] = lb;
+                    batch_ubs_[static_cast<size_t>(qi) * job_pitch_ + b] = ub;
                 }
             }
+        }
+    }
+
+    // ---- W46A job 1: static tau, whole queries per worker ------------------------------------------
+    // Bit-identical to the former serial loop: compute_static_tau_lb_into has the same arithmetic
+    // and ordering as compute_static_tau_lb_from, only the sort buffer is this worker's private
+    // TauEntry[eff_blocks]. Non-finite queries keep the -inf tau (every block stays needed).
+    void execute_batch_static_tau_worker(int32_t tid) noexcept {
+        const int32_t P = job_workers_, mg = job_batch_q_, eff_blocks = job_eff_blocks_, eff_topk = job_topk_;
+        const int32_t pitch = job_pitch_;
+        BatchWorker& w = *batch_workers_[static_cast<size_t>(tid)];
+        TauEntry* tau = w.tau_buf.as<TauEntry>();
+        range_for(tid, P, mg, w.q_lo, w.q_hi);
+        for (int32_t qi = w.q_lo; qi < w.q_hi; ++qi) {
+            const double t = batch_pqs_[static_cast<size_t>(qi)].all_finite
+                ? compute_static_tau_lb_into(tau, batch_lbs_.data() + static_cast<size_t>(qi) * pitch, eff_blocks, eff_topk)
+                : -std::numeric_limits<double>::infinity();
+            batch_tau_global_[static_cast<size_t>(qi)].v.store(t, std::memory_order_relaxed);
+        }
+    }
+
+    // ---- W46A job 2: prune, contiguous block ranges, private skip[], ordered survivors -----------
+    // Same strict finite-checked ub < tau test as the serial loop; survivors are appended in
+    // ascending b inside each range and the caller concatenates ranges in order => byte-identical
+    // block_order_. skip[] is private per worker and summed by the caller (integers: order-free).
+    void execute_batch_prune_worker(int32_t tid) noexcept {
+        const int32_t P = job_workers_, mg = job_batch_q_, pitch = job_pitch_;
+        BatchWorker& w = *batch_workers_[static_cast<size_t>(tid)];
+        BlockOrder* order = w.order_buf.as<BlockOrder>();
+        w.skip.fill(0);
+        w.n_order = 0;
+        range_for(tid, P, job_total_items_, w.range_lo, w.range_hi);
+        for (int32_t b = w.range_lo; b < w.range_hi; ++b) {
+            if (block_cnts_[static_cast<size_t>(b)] == 0) {
+                for (int32_t qi = 0; qi < mg; ++qi) ++w.skip[static_cast<size_t>(qi)];
+                continue;
+            }
+            bool any_needed = false;
+            double max_fin_ub = -std::numeric_limits<double>::infinity();
+            for (int32_t qi = 0; qi < mg; ++qi) {
+                const double ub = batch_ubs_[static_cast<size_t>(qi) * pitch + b];
+                const double t  = batch_tau_global_[static_cast<size_t>(qi)].v.load(std::memory_order_relaxed);
+                if (std::isfinite(t) && std::isfinite(ub) && ub < t) {
+                    ++w.skip[static_cast<size_t>(qi)];
+                } else {
+                    any_needed = true;
+                    if (std::isfinite(ub) && ub > max_fin_ub) max_fin_ub = ub;
+                }
+            }
+            if (any_needed) order[w.n_order++] = {max_fin_ub, b, 0};
         }
     }
 
@@ -2937,7 +3116,6 @@ private:
         const int32_t total_items = job_total_items_;
         const int32_t order_start = job_order_start_;
         const int32_t mg          = job_batch_q_;
-        const int32_t eff_blocks  = job_eff_blocks_;
         const int32_t top_k       = job_topk_;
         const int32_t seq_len     = job_seq_len_;
         const uint8_t* base       = job_idx_k_bytes_;
@@ -2968,8 +3146,8 @@ private:
                 int32_t m = 0;
                 for (int32_t qi = 0; qi < mg; ++qi) {
                     if (use_order) {
-                        const double ub = batch_ubs_[static_cast<size_t>(qi) * eff_blocks + b];
-                        const double cur_tau = batch_tau_global_[static_cast<size_t>(qi)].load(std::memory_order_relaxed);
+                        const double ub = batch_ubs_[static_cast<size_t>(qi) * job_pitch_ + b];
+                        const double cur_tau = batch_tau_global_[static_cast<size_t>(qi)].v.load(std::memory_order_relaxed);
                         if (std::isfinite(cur_tau) && std::isfinite(ub) && ub < cur_tau) {
                             ++skips[static_cast<size_t>(qi)];
                             continue;
@@ -3008,7 +3186,7 @@ private:
                         }
                         if (use_dyn_tau && batch_pqs_[static_cast<size_t>(qi)].all_finite &&
                             static_cast<int32_t>(h.size()) >= top_k) {
-                            raise_atomic_tau(batch_tau_global_[static_cast<size_t>(qi)],
+                            raise_atomic_tau(batch_tau_global_[static_cast<size_t>(qi)].v,
                                              static_cast<double>(h.front().score));
                         }
                     }
@@ -3041,7 +3219,7 @@ private:
                         if (mode == ScoreMode::VnniScreenExactRefine && cnt <= kBlockSize) {
                             score_block_vnni_ub_dpbusd(pq, row, cnt, blk_scores);
                             scored_local += cnt;
-                            const double global_tau = batch_tau_global_[static_cast<size_t>(qi)].load(std::memory_order_relaxed);
+                            const double global_tau = batch_tau_global_[static_cast<size_t>(qi)].v.load(std::memory_order_relaxed);
                             double dyn_tau = (static_cast<int32_t>(h.size()) >= top_k)
                                                  ? std::max(global_tau, static_cast<double>(h.front().score))
                                                  : global_tau;
@@ -3059,7 +3237,7 @@ private:
                             }
                             if (use_dyn_tau && batch_pqs_[static_cast<size_t>(qi)].all_finite &&
                                 static_cast<int32_t>(h.size()) >= top_k) {
-                                raise_atomic_tau(batch_tau_global_[static_cast<size_t>(qi)],
+                                raise_atomic_tau(batch_tau_global_[static_cast<size_t>(qi)].v,
                                                  static_cast<double>(h.front().score));
                             }
                         } else {
@@ -3078,7 +3256,7 @@ private:
                                     float ub_row = 0.0f;
                                     score_row_vnni_dpbusd(pq, rj, &ub_row);
                                     ++scored_local;
-                                    const double global_tau = batch_tau_global_[static_cast<size_t>(qi)].load(std::memory_order_relaxed);
+                                    const double global_tau = batch_tau_global_[static_cast<size_t>(qi)].v.load(std::memory_order_relaxed);
                                     const double dyn_tau = (static_cast<int32_t>(h.size()) >= top_k)
                                                                ? std::max(global_tau, static_cast<double>(h.front().score))
                                                                : global_tau;
@@ -3092,7 +3270,7 @@ private:
                             }
                             if (use_dyn_tau && mode != ScoreMode::VnniApprox &&
                                 static_cast<int32_t>(h.size()) >= top_k) {
-                                raise_atomic_tau(batch_tau_global_[static_cast<size_t>(qi)],
+                                raise_atomic_tau(batch_tau_global_[static_cast<size_t>(qi)].v,
                                                  static_cast<double>(h.front().score));
                             }
                         }
@@ -3101,8 +3279,48 @@ private:
             }
         }
 
-        thread_tokens_scored_[static_cast<size_t>(tid)]  = scored_local;
-        thread_tokens_refined_[static_cast<size_t>(tid)] = refined_local;
+        // W46A: accumulate into the private per-worker counters (reset once per group by the
+        // caller), so the seed wave's work is no longer overwritten by the main wave and no two
+        // workers ever write the same cache line.
+        batch_workers_[static_cast<size_t>(tid)]->scored  += scored_local;
+        batch_workers_[static_cast<size_t>(tid)]->refined += refined_local;
+    }
+
+    // ---- W46A job 3: merge, whole queries per worker, private ScoredToken[P * eff_topk] ------------
+    // Same concatenation order as the former serial loop (tid 0..P-1), same partial_sort/sort and
+    // the same is_better_token comparator on that identical sequence => identical output. Caller
+    // buffers are written through a plain (staged) copy, so they need no alignment.
+    void execute_batch_merge_worker(int32_t tid) noexcept {
+        const int32_t P = job_workers_, mg = job_batch_q_, eff_topk = job_topk_;
+        BatchWorker& w = *batch_workers_[static_cast<size_t>(tid)];
+        ScoredToken* merged = w.heap_buf.as<ScoredToken>();
+        int32_t q_lo, q_hi;
+        range_for(tid, P, mg, q_lo, q_hi);
+        for (int32_t qi = q_lo; qi < q_hi; ++qi) {
+            int32_t n = 0;
+            for (int32_t t = 0; t < num_threads_; ++t) {   // Stage-2 producers == num_threads_, not the merge job's P
+                const auto& th = thread_batch_heaps_[static_cast<size_t>(t)][static_cast<size_t>(qi)];
+                if (!th.empty()) {
+                    std::memcpy(merged + n, th.data(), static_cast<size_t>(th.size()) * sizeof(ScoredToken));
+                    n += static_cast<int32_t>(th.size());
+                }
+            }
+            const int32_t out_n = static_cast<int32_t>(
+                std::min<size_t>(static_cast<size_t>(n), static_cast<size_t>(eff_topk)));
+            if (static_cast<size_t>(out_n) < static_cast<size_t>(n)) {
+                std::partial_sort(merged, merged + out_n, merged + n, is_better_token);
+            } else {
+                std::sort(merged, merged + n, is_better_token);
+            }
+            int32_t* dst_i = job_out_idx_ + static_cast<size_t>(qi) * job_out_stride_;
+            float*   dst_s = job_out_scores_ ? (job_out_scores_ + static_cast<size_t>(qi) * job_out_stride_) : nullptr;
+            for (int32_t i = 0; i < out_n; ++i) {
+                dst_i[i] = merged[i].idx;
+                if (dst_s) dst_s[i] = merged[i].score;
+            }
+            if (job_out_cnt_) job_out_cnt_[qi] = out_n;
+            w.out_n[static_cast<size_t>(qi)] = out_n;
+        }
     }
 
     void run_worker_job(JobKind kind, int32_t tid) noexcept {
@@ -3111,26 +3329,31 @@ private:
             case JobKind::Stage2:      execute_stage2_worker(tid); break;
             case JobKind::BatchStage1: execute_batch_stage1_worker(tid); break;
             case JobKind::BatchStage2: execute_batch_stage2_worker(tid); break;
+            case JobKind::BatchStaticTau: execute_batch_static_tau_worker(tid); break;
+            case JobKind::BatchPrune:    execute_batch_prune_worker(tid);    break;
+            case JobKind::BatchMerge:    execute_batch_merge_worker(tid);    break;
         }
     }
 
-    void dispatch_and_wait(JobKind kind, int32_t total_items) noexcept {
-        if (total_items <= 0) return;
+    // W46A: returns the effective worker count P (caller included). P == 1 on the inline path, where
+    // worker 0 must cover the whole [0, N) range, so the batch jobs partition with job_workers_.
+    int32_t dispatch_and_wait(JobKind kind, int32_t total_items) noexcept {
+        if (total_items <= 0) return 1;
         job_kind_        = kind;
         job_total_items_ = total_items;
         work_cursor_.store(0, std::memory_order_relaxed);
 
         const int32_t active_workers = static_cast<int32_t>(workers_.size());
         if (active_workers == 0 || total_items < 8) {
+            job_workers_ = 1;
             run_worker_job(kind, 0);
-            return;
+            return 1;
         }
+        job_workers_ = active_workers + 1;
 
         workers_done_.store(0, std::memory_order_relaxed);
         job_epoch_.fetch_add(1, std::memory_order_release);
-        if (!spin_wait_) {
-            job_epoch_.notify_all();
-        }
+        job_epoch_.notify_all();   // W46A: always (parking and hybrid waiters need it; no-op for pure spinners)
 
         // Main thread participates as tid 0.
         run_worker_job(kind, 0);
@@ -3144,6 +3367,7 @@ private:
                 std::this_thread::yield();
             }
         }
+        return job_workers_;
     }
 
     void run_stage1_parallel(const PreparedQuery& pq,
@@ -3197,8 +3421,20 @@ private:
                         spins = 0;
                     }
                 }
+            } else if (spin_polls_ > 0) {
+                // W46A hybrid (opt-in NEFON_AVX512_SPIN_POLLS): bounded PAUSE spin, then park.
+                uint32_t polls = 0;
+                while (job_epoch_.load(std::memory_order_acquire) == seen_epoch) {
+#if defined(__x86_64__) || defined(_M_X64)
+                    __builtin_ia32_pause();
+#endif
+                    if (++polls >= spin_polls_) {
+                        job_epoch_.wait(seen_epoch, std::memory_order_acquire);
+                        break;
+                    }
+                }
             } else {
-                job_epoch_.wait(seen_epoch, std::memory_order_acquire);
+                job_epoch_.wait(seen_epoch, std::memory_order_acquire);   // default: park (Astra #9)
             }
 
             const uint64_t cur_epoch = job_epoch_.load(std::memory_order_acquire);
@@ -3218,6 +3454,7 @@ private:
     int32_t   reserved_blocks_ = 0;
     int32_t   reserved_topk_   = 0;
     bool      spin_wait_       = false;
+    uint32_t  spin_polls_      = 0;      // W46A: 0 = park (default), >0 = spin up to K PAUSE polls then park
     bool      dynamic_tau_     = true;
     BoundMode bound_mode_      = BoundMode::SubsetNorm15;
 
@@ -3241,7 +3478,9 @@ private:
     std::vector<std::vector<std::vector<ScoredToken>>> thread_batch_heaps_;
     std::array<std::array<int32_t, kMaxBatchQ>, kMaxThreadsCap> thread_batch_skipped_{};
     std::array<int32_t, kMaxBatchQ>                    batch_static_skipped_{};
-    alignas(64) std::array<std::atomic<double>, kMaxBatchQ> batch_tau_global_{};
+    alignas(64) std::array<AlignAtomicF64, kMaxBatchQ> batch_tau_global_{};   // W46A: one cache line per query tau
+    int32_t                                   batch_pitch_ = 0;                // W46A: LB/UB row pitch (multiple of 8 doubles)
+    std::vector<std::unique_ptr<BatchWorker>> batch_workers_;                  // W46A: per-worker private scratch, index == tid
 
     // Thread-pool coordination
     std::vector<std::thread> workers_;
@@ -3268,6 +3507,12 @@ private:
     const PreparedQuery*      job_pq_             = nullptr;
     const uint8_t*            job_idx_k_bytes_    = nullptr;
     const Avx512BlockSummary* job_summaries_      = nullptr;
+    int32_t                   job_pitch_          = 0;     // W46A: == batch_pitch_ for this group
+    int32_t                   job_workers_        = 1;     // W46A: effective P of the current dispatch (1 on the inline path)
+    int32_t                   job_out_stride_     = 0;     // W46A: BatchMerge outputs (published before dispatch)
+    int32_t*                  job_out_idx_        = nullptr;
+    float*                    job_out_scores_     = nullptr;
+    int32_t*                  job_out_cnt_        = nullptr;
 };
 
 } // namespace hf::nemochonk::avx512_idx

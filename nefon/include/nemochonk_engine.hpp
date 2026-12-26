@@ -711,7 +711,12 @@ private:
         kProfDsaProj    = 8,  // indexer q/k/weights projections + dsa_idx_q_prepare
         kProfDsaIdx     = 9,  // indexer-K store + k2/SID/PB64 scan + exact top-k
         kProfDsaMqa     = 10, // sparse MQA (FA2) + union/host-KV staging + next-layer prefetch
-        kNumProfPhases = 11
+        kProfGdpConv1d  = 11, // GDP prefill sub-buckets (closing marks; kProfGdp keeps the residual)
+        kProfGdpGates   = 12,
+        kProfGdpWyC16   = 13,
+        kProfGdpRecurrence = 14,
+        kProfGdpGateNorm = 15,
+        kNumProfPhases = 16
     };
     static constexpr int PROF_EVENT_CAP = 768;
 
@@ -861,6 +866,7 @@ private:
         float spec_min = 0.0f;
         float spec_chain1 = 0.0f;
         float spec_chain2 = 0.0f;
+        int kv_base = 0; // W46-B4WIN: rows re-based out of the MTP cache base (baked into every captured pointer)
         bool operator==(const BatchMtpDraftGraphKey&) const = default;
     };
     struct BatchMtpDraftGraphEntry {
@@ -1625,6 +1631,11 @@ private:
     int mtp_idx_cap_ = 0;
     int mtp_kv_cap_ = 0;
     int mtp_window_tokens_ = 0;
+    bool mtp_window_batch_ = false;
+    uint64_t mtp_window_gen_ = 0;
+    uint64_t batch_mtp_window_gen_ = 0;
+    int batch_mtp_prefix_len_ = -1;
+    int batch_mtp_suffix_valid_[MAX_BATCH_SLOTS] = {};
     int mtp_kv_logical_pos_ = 0;
     int mtp_kv_valid_begin_ = 0;
     bool mtp_window_draft_blocked_ = false;

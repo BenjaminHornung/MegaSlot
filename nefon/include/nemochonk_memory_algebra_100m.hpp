@@ -604,7 +604,14 @@ public:
         }
 
         // Re-append missing target-epoch spans as brand-new immutable records at rb_epoch.
-        for (const SpanRecord* r : live_tgt) {
+        // W46A / Astra #10 P1: snapshot the target ids before any clone is appended. Each clone
+        // push_backs into records_, which can reallocate the vector and dangle every SpanRecord*
+        // held by live_tgt (use-after-free once capacity == size; two clones suffice to trigger it).
+        std::vector<uint64_t> target_ids;
+        target_ids.reserve(live_tgt.size());
+        for (const SpanRecord* target : live_tgt) target_ids.push_back(target->span_id);
+        for (uint64_t id : target_ids) {
+            const SpanRecord* r = find(id);
             if (tombstones_.is_file_tombstoned_at(r->file_id, rb_epoch)) continue;
             const SpanContentKey ck = make_content_key(*r);
             size_t& kept = kept_counts[ck];
@@ -700,16 +707,47 @@ public:
     }
 
     // Monotone CRDT merge of remote TombstoneSet (never resurrects any span).
-    void merge_tombstones(const TombstoneSet& remote) {
-        tombstones_.merge_from(remote);
-        for (const auto& [sid, ep] : tombstones_.span_map()) {
-            const auto it = id_to_idx_.find(sid);
-            if (it != id_to_idx_.end() && ep < records_[it->second].death_epoch) {
-                records_[it->second].death_epoch = ep;
-            }
+    // W46A / Astra #10 P1: mapped CRDT import (never resurrects any span). Remote identities are
+    // immutable and are translated through caller-supplied maps (remote span id -> local span id,
+    // remote file id -> local file id) in one shared epoch domain. Every entry is validated BEFORE
+    // any mutation: an unknown mapping, a local id that does not exist, or a non-epoch value
+    // (0 / kEpochAlive) rejects the whole import atomically and leaves the store untouched.
+    // Kills go through kill_span_monotone / tombstone_file so the epoch log records them, which
+    // the ZeroChangeCertificate depends on (writes_through). Returns true on success.
+    bool merge_tombstones(const TombstoneSet& remote,
+                          const std::unordered_map<uint64_t, uint64_t>& spans,
+                          const std::unordered_map<uint32_t, uint32_t>& files) {
+        for (const auto& [id, ep] : remote.span_map()) {
+            if (!spans.count(id) || !find(spans.at(id)) || ep == 0u || ep == kEpochAlive) return false;
         }
+        for (const auto& [id, ep] : remote.file_map()) {
+            if (!files.count(id) || ep == 0u || ep == kEpochAlive) return false;
+        }
+        for (const auto& [id, ep] : remote.span_map()) {
+            const uint64_t sid = spans.at(id);
+            if (ep < tombstones_.span_death_epoch(sid)) kill_span_monotone(sid, ep);
+            current_epoch_ = std::max(current_epoch_, ep);
+        }
+        for (const auto& [id, ep] : remote.file_map()) {
+            const uint32_t fid = files.at(id);
+            if (ep < tombstones_.file_death_epoch(fid)) tombstone_file(fid, ep);
+            current_epoch_ = std::max(current_epoch_, ep);
+        }
+        return true;
     }
 
+    // W46A / Astra #10 P1: number of logged writes (born spans, killed spans, killed files) with
+    // epoch <= `epoch`. A certificate is only valid while this count is unchanged: a same-epoch
+    // birth/death or a backdated kill (logged at an earlier epoch) all change it. O(logged epochs).
+    size_t writes_through(uint64_t epoch) const noexcept {
+        size_t n = 0;
+        for (const auto& [ep, d] : epoch_log_) {
+            if (ep <= epoch) {
+                n += d.born_span_ids.size() + d.killed_span_ids.size() + d.killed_file_ids.size();
+            }
+        }
+        return n;
+    }
     size_t total_records() const noexcept { return records_.size(); }
     const std::vector<SpanRecord>& records() const noexcept { return records_; }
     const TombstoneSet& tombstones() const noexcept { return tombstones_; }
@@ -843,6 +881,12 @@ inline std::vector<RrfResultItem> pre_topk_rrf_fuse(
 // ----------------------------------------------------------------------------
 
 struct ZeroChangeCertificate {
+    // W46A / Astra #10 P1: a certificate is scoped to ONE live store and to the exact write
+    // history it was issued against. `source == nullptr` (set by update) invalidates it until
+    // safe_top_k re-arms both fields; a different store, or any logged write with epoch <= the
+    // certificate epoch (same-epoch birth/death, backdated merge), forces recomputation.
+    const SpanStore* source = nullptr;
+    size_t   writes = 0;
     uint64_t cert_epoch = 0;
     size_t   top_k = 0;
     TaintLevel max_taint = TaintLevel::TAINT_WEB;
@@ -854,6 +898,7 @@ struct ZeroChangeCertificate {
 
     void update(uint64_t epoch, const RrfConfig& cfg, const std::vector<RrfResultItem>& res) {
         cert_epoch = epoch;
+        source = nullptr;   // W46A: armed again only by safe_top_k after a fresh recomputation
         top_k = cfg.top_k;
         max_taint = cfg.max_taint;
         kth_score = res.empty() ? 0.0 : res.back().score;
@@ -890,6 +935,8 @@ bool can_certify_unchanged(const ZeroChangeCertificate& cert,
                            const RrfConfig& cfg,
                            UpperBoundFn&& born_upper_bound) {
     if (!cert.valid || !cert.config_matches(cfg)) return false;
+    // W46A / Astra #10 P1: reject certificates from another store or with a changed write history.
+    if (cert.source != &store || cert.writes != store.writes_through(cert.cert_epoch)) return false;
     if (cert.cert_epoch == query_epoch) return true;
     if (query_epoch < cert.cert_epoch) return false;
 
@@ -953,6 +1000,8 @@ SafeTopKOutput safe_top_k(
     }
     std::vector<RrfResultItem> fresh = pre_topk_rrf_fuse(channels, store, query_epoch, cfg);
     cert.update(query_epoch, cfg, fresh);
+    cert.source  = &store;                               // W46A: arm the certificate for this store
+    cert.writes  = store.writes_through(query_epoch);    //      and this exact write history
     return SafeTopKOutput{std::move(fresh), /*certified_cache_hit=*/false};
 }
 

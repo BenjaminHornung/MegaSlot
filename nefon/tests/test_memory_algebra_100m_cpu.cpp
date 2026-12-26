@@ -524,6 +524,32 @@ void test_zero_change_certificate() {
     const auto bf6 = pre_topk_rrf_fuse(ch, store, store.current_epoch(), strict_cfg);
     check(!r6.certified_cache_hit && rrf_lists_equal(r6.results, bf6),
           "file-level tombstone invalidates certificate with exact parity");
+
+    // ---- W46A / Astra #10 §4 P1 regressions: certificate scoped to one store + its write history ----
+    {
+        SpanStore s;
+        RrfConfig c;
+        c.top_k = 1;
+        ZeroChangeCertificate z;
+        std::array<std::vector<uint64_t>, kNumChannels> channels{};
+        auto a = s.append_span(1, 1, 1, "a");
+        channels[0] = {a};
+        auto query = [&] { return safe_top_k(z, channels, s, s.current_epoch(), c,
+                                          [](uint64_t) { return 1.0; }); };
+        check(query().results.at(0).span_id == a && query().certified_cache_hit, "warm certificate is a cache hit");
+        auto b = s.append_span(2, 1, 1, "b");          // born in the SAME epoch as the certificate
+        channels[0] = {b, a};
+        auto hot = query();
+        check(!hot.certified_cache_hit && hot.results.at(0).span_id == b, "same-epoch birth bypasses stale certificate");
+        s.tombstone_span(b, 1);                        // killed in the SAME epoch as the certificate
+        auto dead = query();
+        check(!dead.certified_cache_hit && dead.results.at(0).span_id == a, "same-epoch death bypasses stale certificate");
+        s.advance_epoch();
+        TombstoneSet t;
+        t.tombstone_span(99, 1);                       // backdated kill (epoch 1) imported later
+        check(s.merge_tombstones(t, {{99, a}}, {}), "mapped backdated merge accepted");
+        check(query().results.empty(), "backdated merge bypasses stale certificate");
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -561,6 +587,46 @@ void test_budget_100m() {
           "budget validator rejects over-budget config (4096-dim int8 exceeds 1.5 GiB)");
 }
 
+// ----------------------------------------------------------------------------
+// Test 8: W46A / Astra #10 §4 P1 regressions (rollback UAF, mapped CRDT merge)
+// ----------------------------------------------------------------------------
+void test_w46a_p1_regressions() {
+    std::cout << "\n[Test 8] W46A P1: rollback clone UAF + mapped tombstone merge\n";
+
+    // P1-1: rollback_to() must snapshot the target ids before cloning. Every clone push_backs into
+    // records_; with size == capacity the first push_back reallocates and dangles every SpanRecord*
+    // in live_tgt (ASan: heap-use-after-free read). Two clones suffice to trigger it.
+    {
+        SpanStore s;
+        auto a = s.append_span(1, 1, 1, "a"), b = s.append_span(1, 2, 2, "b");
+        while (s.records().size() < s.records().capacity()) s.append_span(2, 1, 1, "pad");
+        s.tombstone_span(a, 2);
+        s.tombstone_span(b, 2);
+        auto ep = s.rollback_to(1);
+        check(s.as_of(ep).size() == s.as_of(1).size() &&
+              !s.is_live_at(a, ep) && !s.is_live_at(b, ep), "rollback clones");
+        check(s.records().back().origin_span_id == a ||
+              s.records().back().origin_span_id == b, "clone provenance");
+    }
+    // P1-2: merge_tombstones() is a mapped import: unknown remote ids reject atomically, mapped
+    // kills land once in the epoch log and idempotent re-merges add no second kill entry.
+    {
+        SpanStore s, remote;
+        auto a = s.append_span(1, 1, 1, "local");
+        auto b = s.append_span(2, 1, 1, "shared");
+        auto x = remote.append_span(9, 1, 1, "shared");
+        remote.tombstone_span(x, 2);
+        remote.tombstone_file(9, 2);
+        check(!s.merge_tombstones(remote.tombstones(), {}, {}) &&
+              s.is_live_at(a, 2), "reject unrelated id 1");
+        for (int i = 0; i < 2; ++i)
+            check(s.merge_tombstones(remote.tombstones(), {{x, b}}, {{9, 2}}), "mapped merge");
+        const auto& delta = s.epoch_log().at(2);
+        check(s.is_live_at(a, 2) && !s.is_live_at(b, 2) &&
+              delta.killed_span_ids == std::vector<uint64_t>{b} &&
+              delta.killed_file_ids == std::vector<uint32_t>{2}, "idempotent kills");
+    }
+}
 } // namespace
 
 int main() {
@@ -575,6 +641,7 @@ int main() {
     test_stress_10k_spans_edits_rollbacks_adversarial_rrf();
     test_zero_change_certificate();
     test_budget_100m();
+    test_w46a_p1_regressions();
 
     std::cout << "\n====================================================================\n";
     std::cout << "SUMMARY: " << g_passed << " passed, " << g_failed << " failed\n";

@@ -581,7 +581,7 @@ inline const std::vector<Spec>& registry() {
                         "Enable cost-based multi-source EVICT draft planner with k=0 baseline (default 1)"),
         detail::mk_int("NEFON_NEMOCHONK_VOCAB_EMA_STRIDE", "4", 0, 1024,
                        "Throttle draft-shortlist vocab_softmax_ema_f32 to every N verify rounds (0/1=every round)"),
-        detail::mk_int("NEFON_NEMOCHONK_MOE_SUPER_BATCH", "1024", 0, 8192,
+        detail::mk_int("NEFON_NEMOCHONK_MOE_SUPER_BATCH", "1024", 0, 16384,
                        "EXL3 prefill MoE super-batch width (0=disabled, max 8192; steps down 8192/6144/4096/2048/1024 to fit VRAM)"),
         detail::mk_bool("NEFON_GDP_DECODE_FUSED", "1",
                         "Fuse GDP conv1d+gates+recurrence+zgate+o_norm into 1 kernel for M<=8"),
@@ -1056,7 +1056,9 @@ inline const std::vector<Spec>& registry() {
         detail::mk_bool("NEFON_SHEXP_HOIST_HALF", "0",
                         "Wave-33: opt-in 2x(M_wide/2) half-batch shexp_hoist when 1xM_wide exceeds d_shared_big_ (+0.00 MiB VRAM, default 0)"),
         detail::mk_bool("NEFON_8M_QUERY_TOPK_BATCH", "0",
-                        "Wave-33: opt-in 8M pageable prefill query_topk_batch (16-query summary pass for M > 1, default 0)"),
+                        "Wave-33/W46A: 8M pageable prefill query_topk_batch, 16-query summary pass for M > 1 (W46A: default auto-ON under NEFON_LONGCTX_PAGEABLE_8M=1, explicit 0 opts out)"),
+        detail::mk_int("NEFON_AVX512_SPIN_POLLS", "0", 0, 4096,
+                       "W46A: AVX-512 indexer worker spin-poll bound before parking on the atomic wait (0 = park immediately, max 4096)"),
         detail::mk_bool("NEFON_DSA_SORT_TOPK", "0",
                         "Wave-33: opt-in ascending 2048-key bitonic sort of DSA indexer Top-K indices (default 0; off avoids 66-barrier idx cost)"),
         detail::mk_bool("NEFON_WIDE_RES_FP24", "0",
@@ -1089,6 +1091,8 @@ inline const std::vector<Spec>& registry() {
                        "W44-3: MoE K-Down renorm divisor when topk_tau < 1 (0=kept_sum legacy, 1=full top-K sum_w per arXiv:2609.04575)"),
         detail::mk_int("NEFON_MTP_WINDOW_TOKENS", "0", 0, 1048576,
                        "W44-2: opt-in Windowed-MTP sliding KV window tokens for prefill/draft (0=disabled, e.g. 4096/8192 per arXiv:2607.21535)"),
+        detail::mk_bool("NEFON_MTP_WINDOW_BATCH", "0",
+                        "W46B: opt-in Windowed-MTP shared prefix together with batched MTP drafting (needs NEFON_MTP_WINDOW_TOKENS and --max-batch > 1; fixed retained prefix + slot suffix semantics, default 0)"),
         detail::mk_int("NEFON_DSA_INDEX_CACHE_MASK", "0", 0, 255,
                        "W44-2: opt-in 8-bit DSA layer fresh-indexer bitmask (0/255=disabled; bit0 must be 1, e.g. 219=0xDB per arXiv:2603.12201)"),
         detail::mk_bool("NEFON_DSA_QFOLD_STAGE2_EXACT_ROW", "1",
@@ -1102,6 +1106,13 @@ inline const std::vector<Spec>& registry() {
                         "W45-2: 1-subtile V2 gather lookahead inside FAST_K4 WMMA FA2 prefill kernel (default 1; 0=non-lookahead)"),
         detail::mk_int("NEFON_MTP_DENSE_FP8", "0", 0, 2,
                        "W45-3: opt-in MXFP8 conversion for BF16 MTP dense weights (0=BF16 legacy, 1=routed_down+up, 2=+gate+idx_wk)"),
+        // ---- Wave-46C: Opus-K2 0-ULP sample-4K / wave-packed rescore + iu8 BM256 2-pass epilogue ----
+        detail::mk_bool("NEFON_DSA_OPUS_K2_SAMPLE_4K", "1",
+                        "W46-SAMPLE-4K: cap Opus-K2 strided sample_k at 4096 for n_keys <= 262144 (default 1; 0=legacy 8192 above 131K)"),
+        detail::mk_bool("NEFON_DSA_OPUS_K2_RSC_PACK", "0",
+                        "W46-RSC-PACK: opt-in wave-compacted Q12 rescore in opus_k2_twostage_q8_scan_kernel (default 0 = legacy faster on gfx1100; 1=experimental)"),
+        detail::mk_bool("NEFON_EXL3_MR_WHT_I8_EPI2", "1",
+                        "W46-EPI2: 2-pass full-width BM=256 epilogue in MR-WHT-I8 prefill GEMM (default 1, 0-ULP; 0=legacy 4-pass)"),
     };
     return reg;
 }

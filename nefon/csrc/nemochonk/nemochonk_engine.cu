@@ -3189,7 +3189,7 @@ bool NemoChonkEngine::prefill_chunk_graph_segment_ok(
     if (!prefill_chunk_graph_enabled_ || start_b < 0 || end_b <= start_b || end_b > cfg_.num_blocks) {
         return false;
     }
-    if (batch_m <= 8 || audit_dumper_.enabled() || prefill_profile_enabled_ ||
+    if (batch_m <= 8 || audit_dumper_.enabled() ||
         kv_prefetch_active_) {
         return false;
     }
@@ -3316,6 +3316,12 @@ void NemoChonkEngine::run_prefill_gdp_segment_graphed(
             *entry = {};
         }
         cudaGraph_t g = nullptr;
+        struct RestoreProfile {
+            bool& active;
+            bool saved;
+            ~RestoreProfile() { active = saved; }
+        } restore_profile{prof_chunk_active_, prof_chunk_active_};
+        prof_chunk_active_ = false;
         HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
         try {
             if (is_superbatch) {
@@ -3398,6 +3404,7 @@ void NemoChonkEngine::run_prefill_gdp_segment_graphed(
     }
     entry->last_use = ++prefill_chunk_graph_clock_;
     HF_CUDA_CHECK(cudaGraphLaunch(entry->exec, stream_));
+    if (prof_chunk_active_) prof_mark(kProfOther); // entire GDP segment, including FFNs
     ++prefill_chunk_graph_launches_;
 }
 
@@ -3584,20 +3591,29 @@ void NemoChonkEngine::prof_print_summary() const {
         prof_ms_[kProfDsa] + prof_ms_[kProfDsaKvStage] + prof_ms_[kProfDsaProj] +
         prof_ms_[kProfDsaIdx] + prof_ms_[kProfDsaMqa];
     const double per_1k = (prof_tokens_ > 0) ? (1000.0 / double(prof_tokens_)) : 0.0;
+    const double gdp_total_ms = prof_ms_[kProfGdp] + prof_ms_[kProfGdpConv1d] + prof_ms_[kProfGdpGates] +
+        prof_ms_[kProfGdpWyC16] + prof_ms_[kProfGdpRecurrence] + prof_ms_[kProfGdpGateNorm];
     std::fprintf(stderr,
         "[nemochonk][prefill-prof] tokens=%d chunks=%d total=%.1fms (%.1f tok/s) full_vram_exl3=%d | "
         "dense=%.1fms moe=%.1fms gdp=%.1fms dsa=%.1fms norms=%.1fms lm_head=%.1fms other=%.1fms\n"
         "[nemochonk][prefill-prof]   dsa breakdown: proj=%.1fms idx=%.1fms kv_stage=%.1fms mqa=%.1fms rest=%.1fms"
-        " | per-1K: proj=%.2fms idx=%.2fms kv_stage=%.2fms mqa=%.2fms dsa_total=%.2fms\n",
+        " | per-1K: proj=%.2fms idx=%.2fms kv_stage=%.2fms mqa=%.2fms dsa_total=%.2fms\n"
+        "[nemochonk][prefill-prof]   gdp breakdown: conv1d=%.1fms gates=%.1fms wy_c16=%.1fms recurrence=%.1fms gate_norm=%.1fms rest=%.1fms"
+        " | per-1K: conv1d=%.2fms gates=%.2fms wy_c16=%.2fms recurrence=%.2fms gate_norm=%.2fms gdp_total=%.2fms\n",
         prof_tokens_, prof_chunks_, total_ms, tok_s, full_vram ? 1 : 0,
-        prof_ms_[kProfDense], prof_ms_[kProfMoe], prof_ms_[kProfGdp],
+        prof_ms_[kProfDense], prof_ms_[kProfMoe], gdp_total_ms,
         dsa_total_ms, prof_ms_[kProfNorms], prof_ms_[kProfLmHead],
         prof_ms_[kProfOther],
         prof_ms_[kProfDsaProj], prof_ms_[kProfDsaIdx], prof_ms_[kProfDsaKvStage],
         prof_ms_[kProfDsaMqa], prof_ms_[kProfDsa],
         prof_ms_[kProfDsaProj] * per_1k, prof_ms_[kProfDsaIdx] * per_1k,
         prof_ms_[kProfDsaKvStage] * per_1k, prof_ms_[kProfDsaMqa] * per_1k,
-        dsa_total_ms * per_1k);
+        dsa_total_ms * per_1k,
+        prof_ms_[kProfGdpConv1d], prof_ms_[kProfGdpGates], prof_ms_[kProfGdpWyC16],
+        prof_ms_[kProfGdpRecurrence], prof_ms_[kProfGdpGateNorm], prof_ms_[kProfGdp],
+        prof_ms_[kProfGdpConv1d] * per_1k, prof_ms_[kProfGdpGates] * per_1k,
+        prof_ms_[kProfGdpWyC16] * per_1k, prof_ms_[kProfGdpRecurrence] * per_1k,
+        prof_ms_[kProfGdpGateNorm] * per_1k, gdp_total_ms * per_1k);
     std::fflush(stderr);
 }
 
@@ -5066,7 +5082,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         dsa_stream_index_env, preview_dsa_kv_host, preview_max_idx_k);
 
     const char* env_sb_str = hf::env::get("NEFON_NEMOCHONK_MOE_SUPER_BATCH");
-    const int env_sb = (env_sb_str && env_sb_str[0]) ? std::clamp(std::atoi(env_sb_str), 0, 8192) : 1024;
+    const int env_sb = (env_sb_str && env_sb_str[0]) ? std::clamp(std::atoi(env_sb_str), 0, 16384) : 1024;
     const int env_prefill_chunk = resolve_int_env("NEFON_NEMOCHONK_PREFILL_CHUNK", 0);
     const bool auto_use_sb =
         checkpoint_has_exl3 && cfg_.num_moe_layers > 0 &&
@@ -6798,6 +6814,11 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             : max_seq_len_;
         mtp_kv_cap_ = dig_mtp_active() ? mtp_idx_cap_ : max_seq_len_;
         mtp_window_tokens_ = parse_mtp_window_tokens_env();
+        mtp_window_batch_ = (mtp_window_tokens_ > 0) && resolve_bool_env("NEFON_MTP_WINDOW_BATCH", false);
+        mtp_window_gen_ = 0;
+        batch_mtp_window_gen_ = 0;
+        batch_mtp_prefix_len_ = -1;
+        for (int s = 0; s < MAX_BATCH_SLOTS; ++s) batch_mtp_suffix_valid_[s] = 0;
         mtp_kv_logical_pos_ = 0;
         mtp_kv_valid_begin_ = 0;
         mtp_window_draft_blocked_ = false;
@@ -6805,8 +6826,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             const bool window_conflict =
                 mtp_dig_window_ > 0 || mtp_kv_is_ring() || mtp_idx_cap_ != max_seq_len_ ||
                 mtp_kv_cap_ != max_seq_len_ || dsa_idx_is_host_ ||
-                longctx_pageable_8m_active_ || max_batch_slots_ > 1;
+                longctx_pageable_8m_active_ || (max_batch_slots_ > 1 && !mtp_window_batch_);
             if (window_conflict) {
+                mtp_window_batch_ = false;
                 std::fprintf(stderr,
                     "[nemochonk] WARNING: NEFON_MTP_WINDOW_TOKENS=%d conflicts with DIG/ring/host/pageable/batch mode -> disabled (baseline)\n",
                     mtp_window_tokens_);
@@ -6815,8 +6837,10 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             } else {
                 session_parking_enabled_ = false;
                 std::fprintf(stderr,
-                    "[nemochonk] MTP window=%d ACTIVE (fresh-prompt prefill skip; eager draft reads; single-sequence linear resident GPU)\n",
-                    mtp_window_tokens_);
+                    "[nemochonk] MTP window=%d ACTIVE (fresh-prompt prefill skip; eager draft reads; %s)\n",
+                    mtp_window_tokens_,
+                    (max_batch_slots_ > 1) ? "batched MTP drafting on the windowed shared prefix"
+                                           : "single-sequence linear resident GPU");
                 std::fflush(stderr);
             }
         }
@@ -7269,8 +7293,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     };
     while (moe_super_batch_ > 1024 && !fits_arena(max_chunk_, moe_super_batch_)) {
         const int prev_sb = moe_super_batch_;
-        // 8192 -> 6144 -> 4096 -> 2048 -> 1024
-        moe_super_batch_ = (prev_sb > 6144) ? 6144
+        // 16384 -> 8192 -> 6144 -> 4096 -> 2048 -> 1024
+        moe_super_batch_ = (prev_sb > 8192) ? 8192
+                         : (prev_sb > 6144) ? 6144
                          : (prev_sb > 4096) ? 4096
                          : (prev_sb > 2048) ? 2048 : 1024;
         if (moe_super_batch_ < 2 * max_chunk_) moe_super_batch_ = 0;
@@ -10982,6 +11007,9 @@ void NemoChonkEngine::fork_batch_slots_from_live(const int32_t* slot_ids, int B)
     if (src_slot < 0 || src_slot >= gdp_ring_slots_) {
         throw std::runtime_error("NemoChonkEngine::fork_batch_slots_from_live: invalid live gdp_ring_slot");
     }
+    batch_mtp_window_gen_ = mtp_window_gen_;
+    batch_mtp_prefix_len_ = mtp_kv_pos_;
+    for (int s = 0; s < MAX_BATCH_SLOTS; ++s) batch_mtp_suffix_valid_[s] = 0;
     const size_t ssm_bytes = gdp_state_elems_ * sizeof(float);
     const size_t conv_bytes = gdp_conv_elems_ * sizeof(float);
     const float* src_ssm = d_gdp_state_ ? (d_gdp_state_ + size_t(src_slot) * gdp_state_elems_) : nullptr;
@@ -11157,6 +11185,8 @@ void NemoChonkEngine::forward_batch_decode(
     if (use_sparse_mqa) {
         const int rounded_suf = ((max_suf_in_batch + 255) / 256) * 256;
         batch_max_suf_append = std::min(topk_cap, std::max(std::min(512, topk_cap / 2), rounded_suf));
+        if (shared_prefix_len > topk_cap && topk_cap > 1)
+            batch_max_suf_append = std::min(512, topk_cap / 2);
         batch_prefix_k = std::max(0, topk_cap - batch_max_suf_append);
         if (batch_prefix_k >= shared_prefix_len) {
             batch_prefix_k = 0;
@@ -13480,7 +13510,7 @@ void NemoChonkEngine::init_w33_flags_and_buffers() {
         }
         std::fflush(stderr);
     }
-    longctx_8m_query_topk_batch_ = resolve_bool_env("NEFON_8M_QUERY_TOPK_BATCH", false);
+    longctx_8m_query_topk_batch_ = resolve_bool_env("NEFON_8M_QUERY_TOPK_BATCH", longctx_pageable_8m_active_);
     if (longctx_8m_query_topk_batch_) {
         std::fprintf(stderr, "[nemochonk] NEFON_8M_QUERY_TOPK_BATCH=1 enabled (16-query summary batching for M > 1)\n");
         std::fflush(stderr);
@@ -13884,6 +13914,26 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         return res;
     }
 
+    int vb = 0;
+    if (mtp_window_tokens_ > 0) {
+        bool win_ok = mtp_window_batch_ && !mtp_window_draft_blocked_ &&
+                      mtp_kv_pos_ == mtp_prefix_len && mtp_kv_logical_pos_ == mtp_prefix_len &&
+                      batch_mtp_window_gen_ == mtp_window_gen_ && batch_mtp_prefix_len_ == mtp_prefix_len &&
+                      mtp_kv_valid_begin_ >= 0 && mtp_kv_valid_begin_ <= mtp_prefix_len;
+        for (int b = 0; win_ok && b < B; ++b) {
+            const int slot = slot_ids[b];
+            win_ok = (slot >= 0 && slot < MAX_BATCH_SLOTS) &&
+                     (mtp_suffix_lens[b] >= 0) && (mtp_suffix_lens[b] <= batch_mtp_suffix_valid_[slot]);
+        }
+        if (!win_ok) return res;
+        vb = std::min((mtp_kv_valid_begin_ + 7) & ~7, mtp_prefix_len);
+    }
+    const int L = mtp_prefix_len - vb;
+    uint8_t* const mtp_kv_base = d_mtp_kv_cache_ + size_t(vb) * dsa_kv_row_bytes_;
+    uint8_t* const mtp_idx_base = d_mtp_idx_k_cache_ + size_t(vb) * mtp_idx_k_row_bytes_;
+    const int mtp_kv_cap_rel = mtp_kv_cap_ - vb;
+    const int mtp_idx_cap_rel = mtp_idx_cap_ - vb;
+
     int want_k[MAX_BATCH_SLOTS] = {};
     bool slot_done[MAX_BATCH_SLOTS] = {};
     int64_t cur_tok[MAX_BATCH_SLOTS] = {};
@@ -13960,12 +14010,14 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         if (pl.sparse) {
             const int rounded_suf = ((max_suf + 255) / 256) * 256;
             pl.max_suf_append = std::min(topk_cap, std::max(std::min(512, topk_cap / 2), rounded_suf));
+            if (L > topk_cap && topk_cap > 1)
+                pl.max_suf_append = std::min(512, topk_cap / 2);
             pl.prefix_k = std::max(0, topk_cap - pl.max_suf_append);
-            if (pl.prefix_k >= mtp_prefix_len) {
+            if (pl.prefix_k >= L) {
                 pl.prefix_k = 0;
                 pl.max_suf_append = topk_cap;
             }
-            pl.hist11 = (mtp_prefix_len >= 2048);
+            pl.hist11 = (L >= 2048);
         }
         pl.mqa_splits = compute_dsa_mqa_splits_bucketed(pl.sparse ? topk_cap : max_row_len, n, D, n_heads);
         return pl;
@@ -14075,12 +14127,12 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
 
         if (kv_mode_ == NemoChonkKvMode::K4V2) {
             launch_dsa_kv_quant_store_k4v2_dpos(
-                d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, rows.shared_prefix_pos, mtp_kv_cap_, D,
+                d_dsa_k_, d_dsa_v_, mtp_kv_base, rows.shared_prefix_pos, mtp_kv_cap_rel, D,
                 stream_, n_act, nullptr, kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers),
                 rows.write_pos);
         } else {
             launch_dsa_kv_quant_store_fp8_dpos(
-                d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, rows.shared_prefix_pos, mtp_kv_cap_, D,
+                d_dsa_k_, d_dsa_v_, mtp_kv_base, rows.shared_prefix_pos, mtp_kv_cap_rel, D,
                 stream_, n_act, nullptr, rows.write_pos);
         }
 
@@ -14095,12 +14147,12 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         if (idx_int4_) {
             launch_dsa_idx_k_quant_store_i4_dpos(
                 d_idx_k_, mtp_.idx_k_norm_w, mtp_.idx_k_norm_b, cfg_.mtp_dsa_norm_eps,
-                d_mtp_idx_k_cache_, rows.shared_prefix_pos, mtp_idx_cap_, idx_d,
+                mtp_idx_base, rows.shared_prefix_pos, mtp_idx_cap_rel, idx_d,
                 stream_, n_act, nullptr, rows.write_pos);
         } else {
             launch_dsa_idx_k_quant_store_fp8_dpos(
                 d_idx_k_, mtp_.idx_k_norm_w, mtp_.idx_k_norm_b, cfg_.mtp_dsa_norm_eps,
-                d_mtp_idx_k_cache_, rows.shared_prefix_pos, mtp_idx_cap_, idx_d,
+                mtp_idx_base, rows.shared_prefix_pos, mtp_idx_cap_rel, idx_d,
                 stream_, n_act, nullptr, rows.write_pos);
         }
 
@@ -14115,9 +14167,9 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
                 size_t(n_act) * size_t(topk_cap + batch_prefix_k) <= size_t(max_chunk_) * size_t(topk_cap)) {
                 int32_t* d_packed = d_idx_topk_ + size_t(n_act) * size_t(topk_cap);
                 prefix_scanned = try_launch_uniform_prefix_idx_topk(
-                    d_idx_q_, d_idx_w_scaled_, d_mtp_idx_k_cache_, d_idx_scores_, si_state.scores_buf_bytes,
+                    d_idx_q_, d_idx_w_scaled_, mtp_idx_base, d_idx_scores_, si_state.scores_buf_bytes,
                     si_state.enabled, d_packed, d_idx_counts_, rows.shared_prefix_pos,
-                    use_hist11, mtp_idx_cap_, idx_h, idx_d, batch_prefix_k, stream_, n_act, idx_int4_);
+                    use_hist11, mtp_idx_cap_rel, idx_h, idx_d, batch_prefix_k, stream_, n_act, idx_int4_);
                 if (prefix_scanned) {
                     const dim3 grid(static_cast<unsigned int>((batch_prefix_k + 255) / 256),
                                     static_cast<unsigned int>(n_act));
@@ -14134,15 +14186,15 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
                     int32_t* cnt_sb = d_idx_counts_ + sb;
                     if (si_state.enabled) {
                         launch_dsa_idx_score_topk_stream_dpos(
-                            iq_sb, iw_sb, d_mtp_idx_k_cache_, d_idx_scores_, si_state.scores_buf_bytes,
+                            iq_sb, iw_sb, mtp_idx_base, d_idx_scores_, si_state.scores_buf_bytes,
                             topk_sb, cnt_sb, rows.shared_prefix_pos,
-                            /*sparse_mode=*/true, use_hist11, mtp_idx_cap_,
+                            /*sparse_mode=*/true, use_hist11, mtp_idx_cap_rel,
                             idx_h, idx_d, batch_prefix_k, stream_, /*M=*/1, idx_int4_);
                     } else {
                         launch_dsa_idx_score_topk_dpos(
-                            iq_sb, iw_sb, d_mtp_idx_k_cache_, d_idx_scores_,
+                            iq_sb, iw_sb, mtp_idx_base, d_idx_scores_,
                             topk_sb, cnt_sb, rows.shared_prefix_pos,
-                            /*sparse_mode=*/true, use_hist11, mtp_idx_cap_,
+                            /*sparse_mode=*/true, use_hist11, mtp_idx_cap_rel,
                             idx_h, idx_d, batch_prefix_k, stream_, /*M=*/1, idx_int4_);
                     }
                 }
@@ -14157,21 +14209,21 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         const int mqa_splits = plan.mqa_splits;
         if (kv_mode_ == NemoChonkKvMode::K4V2) {
             launch_dsa_sparse_mqa_k4v2_dpos(
-                d_dsa_q_, d_mtp_kv_cache_,
+                d_dsa_q_, mtp_kv_base,
                 use_sparse_mqa ? d_idx_topk_ : nullptr,
                 use_sparse_mqa ? d_idx_counts_ : nullptr,
                 d_dsa_attn_out_, rows.shared_prefix_pos, mqa_splits, n_heads, D, topk_cap,
                 dsa_scale, stream_, n_act, nullptr, nullptr,
                 kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers),
-                rows.row_lens, rows.prefix_lens, rows.slot_phys_base, mtp_kv_cap_);
+                rows.row_lens, rows.prefix_lens, rows.slot_phys_base, mtp_kv_cap_rel);
         } else {
             launch_dsa_sparse_mqa_fp8_dpos(
-                d_dsa_q_, d_mtp_kv_cache_,
+                d_dsa_q_, mtp_kv_base,
                 use_sparse_mqa ? d_idx_topk_ : nullptr,
                 use_sparse_mqa ? d_idx_counts_ : nullptr,
                 d_dsa_attn_out_, rows.shared_prefix_pos, mqa_splits, n_heads, D, topk_cap,
                 dsa_scale, stream_, n_act, nullptr, nullptr,
-                rows.row_lens, rows.prefix_lens, rows.slot_phys_base, mtp_kv_cap_);
+                rows.row_lens, rows.prefix_lens, rows.slot_phys_base, mtp_kv_cap_rel);
         }
 
         launch_linear(mtp_.wo, d_dsa_attn_out_, d_sublayer_y_, n_act, false, d_scratch_bf16_, cublas_, stream_);
@@ -14438,10 +14490,10 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
     int max_suf_all = 0;
     for (int b = 0; b < B; ++b) max_suf_all = std::max(max_suf_all, mtp_suffix_lens[b]);
     const int chain_max_suf = std::max(max_suf_all + 1, max_suf_live + chain_k);
-    const DsaPlan chain_plan = plan_dsa(chain_max_suf, mtp_prefix_len + chain_max_suf, B);
+    const DsaPlan chain_plan = plan_dsa(chain_max_suf, L + chain_max_suf, B);
     // The eager path picks dense or sparse attention per step; one graph can only hold one of them.
     const bool chain_regime_const =
-        chain_plan.sparse == (mtp_prefix_len + max_suf_live + 1 > topk_cap);
+        chain_plan.sparse == (L + max_suf_live + 1 > topk_cap);
     const bool can_graph =
         use_batch_mtp_graphs_ && use_m1_graphs_ && use_mtp_graphs_ && !audit_dumper_.enabled() &&
         !eg_looper_enabled_ && (!dice_eager_all_ok) && (!dice_any_batch_draft || dice_16k_graph_ok) &&
@@ -14487,16 +14539,16 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         BatchMtpDraftCtrl& hc = *h_batch_mtp_ctrl_;
         BatchMtpDraftCtrl* const dc = d_batch_mtp_ctrl_;
         std::memset(static_cast<void*>(&hc), 0, sizeof(hc));
-        hc.shared_prefix_pos = std::max(0, mtp_prefix_len - 1);
+        hc.shared_prefix_pos = std::max(0, L - 1);
         for (int b = 0; b < B; ++b) {
             const int slot = slot_ids[b];
             const int phys_base = mtp_prefix_len + slot * mtp_slot_cap_eff;
             hc.token_ids[b] = static_cast<int32_t>(cur_tok[b]);
             hc.slot_ids[b] = slot;
-            hc.write_pos[b] = phys_base + mtp_suffix_lens[b];
-            hc.row_lens[b] = mtp_prefix_len + mtp_suffix_lens[b] + 1;
-            hc.prefix_lens[b] = mtp_prefix_len;
-            hc.slot_phys_base[b] = phys_base;
+            hc.write_pos[b] = phys_base + mtp_suffix_lens[b] - vb;
+            hc.row_lens[b] = L + mtp_suffix_lens[b] + 1;
+            hc.prefix_lens[b] = L;
+            hc.slot_phys_base[b] = phys_base - vb;
             hc.suffix_lens[b] = mtp_suffix_lens[b] + 1;
             hc.want_k[b] = want_k[b];
             hc.stop_flag[b] = slot_done[b] ? 1 : 0;
@@ -14524,6 +14576,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         key.dsa_regime = (chain_plan.sparse ? 1 : 0) | (chain_plan.hist11 ? 2 : 0) |
                          (stream_idx_state_.enabled ? 8 : 0) | (chain_plan.mqa_splits << 4);
         key.prefix_k = chain_plan.prefix_k;
+        key.kv_base = vb;
         key.max_suf_append = chain_plan.max_suf_append;
         key.head_mode = draft_head_16k_active_ ? 3 : (lm_head_654_active_ ? (d_mtp_draft_logits_ ? 2 : 1) : 0);
         key.banned_tok = greedy_banned_tok_;
@@ -14581,7 +14634,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         int max_row_len = 0;
 
         std::memset(h_batch_pkt_, 0, sizeof(BatchDecodePacket));
-        h_batch_pkt_->shared_prefix_pos = std::max(0, mtp_prefix_len - 1);
+        h_batch_pkt_->shared_prefix_pos = std::max(0, L - 1);
         for (int i = 0; i < MAX_BATCH_SPEC_M; ++i) h_batch_pkt_->gdp_slots[i] = -1;
 
         for (int b = 0; b < B; ++b) {
@@ -14593,16 +14646,16 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
             }
             const int slot = slot_ids[b];
             const int phys_base = mtp_prefix_len + slot * mtp_slot_cap_eff;
-            const int row_len = mtp_prefix_len + msuf + 1;
+            const int row_len = L + msuf + 1;
             act_idx[n_act] = b;
             act_tok_i64[n_act] = cur_tok[b];
             h_batch_row_gather_ids_[n_act] = slot;
             h_batch_pkt_->token_ids[n_act] = static_cast<int32_t>(cur_tok[b]);
             h_batch_pkt_->gdp_slots[n_act] = slot;
-            h_batch_pkt_->write_pos[n_act] = phys_base + msuf;
+            h_batch_pkt_->write_pos[n_act] = phys_base + msuf - vb;
             h_batch_pkt_->row_lens[n_act] = row_len;
-            h_batch_pkt_->prefix_lens[n_act] = mtp_prefix_len;
-            h_batch_pkt_->slot_phys_base[n_act] = phys_base;
+            h_batch_pkt_->prefix_lens[n_act] = L;
+            h_batch_pkt_->slot_phys_base[n_act] = phys_base - vb;
             h_batch_pkt_->suffix_lens[n_act] = msuf + 1;
             max_suf_in_step = std::max(max_suf_in_step, msuf + 1);
             max_row_len = std::max(max_row_len, row_len);
@@ -14998,6 +15051,8 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
     if (use_sparse_mqa) {
         const int rounded_suf = ((max_suf_in_batch + 255) / 256) * 256;
         batch_max_suf_append = std::min(topk_cap, std::max(std::min(512, topk_cap / 2), rounded_suf));
+        if (shared_prefix_len > topk_cap && topk_cap > 1)
+            batch_max_suf_append = std::min(512, topk_cap / 2);
         batch_prefix_k = std::max(0, topk_cap - batch_max_suf_append);
         if (batch_prefix_k >= shared_prefix_len) {
             batch_prefix_k = 0;
@@ -15409,6 +15464,10 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         res.has_topk_lp = true;
     }
     res.mtp_ok = all_mtp_fit;
+    for (int b = 0; b < B; ++b) {
+        batch_mtp_suffix_valid_[slot_ids[b]] =
+            res.mtp_ok ? (mtp_suffix_lens[b] + res.n_emitted[b]) : 0;
+    }
 
     if (!can_graph) {
         HF_CUDA_CHECK(cudaMemcpyAsync(
@@ -15922,6 +15981,7 @@ bool NemoChonkEngine::rollback_last_verify(int consumed) {
              mtp_kv_pos_ < mtp_kv_valid_begin_ ||
              mtp_kv_pos_ != mtp_kv_logical_pos_)) {
             mtp_window_draft_blocked_ = true;
+            ++mtp_window_gen_;
         }
     } else {
         mtp_kv_pos_ = 0;
@@ -16037,6 +16097,7 @@ void NemoChonkEngine::truncate_to(int new_len) {
             mtp_kv_valid_begin_ > mtp_kv_logical_pos_ ||
             mtp_kv_pos_ != mtp_kv_logical_pos_) {
             mtp_window_draft_blocked_ = true;
+            ++mtp_window_gen_;
         }
     } else {
         mtp_kv_logical_pos_ = std::min(mtp_kv_logical_pos_, mtp_kv_pos_);
@@ -16479,6 +16540,7 @@ void NemoChonkEngine::run_mixer(
                     conv_halo, conv_halo_elems, stream_,
                     conv_hist, gdp_conv_elems_, d_gdp_ring_slot_, gdp_ring_slots_);
             }
+            if (prof_chunk_active_) prof_mark(kProfGdpConv1d);
             const bool can_run_wy_fp32 =
                 gdp_wy_prefill_ && M >= 32 && ssm_hist == nullptr && d_scratch_bf16_ != nullptr;
             const bool aligned16_v2 =
@@ -16498,7 +16560,7 @@ void NemoChonkEngine::run_mixer(
                     d_buf_g_, d_buf_beta_sig_, M, V_H, R_HH, stream_,
                     gdp_decay_shift_, cder_ratio);
             }
-            if (prof_chunk_active_) prof_mark(kProfGdp);
+            if (prof_chunk_active_) prof_mark(kProfGdpGates);
             bool wy_wmma_dispatched = false;
 #ifdef NEFON_HAS_GDP_WY_WMMA
             if (can_run_wy_wmma) {
@@ -16583,6 +16645,7 @@ void NemoChonkEngine::run_mixer(
                 }
             }
 #endif
+            if (prof_chunk_active_) prof_mark(kProfGdpWyC16);
             if (wy_wmma_dispatched) {
                 // Handled by W8-10 Split-FP16-3 Block-WY C*=16 kernels above.
             } else if (can_run_wy_fp32) {
@@ -16605,10 +16668,11 @@ void NemoChonkEngine::run_mixer(
                     M, QK_H, V_H, DK, DV, R_HH, stream_,
                     ssm_hist, gdp_state_elems_, d_gdp_ring_slot_, gdp_ring_slots_);
             }
+            if (prof_chunk_active_) prof_mark(kProfGdpRecurrence);
             if (!wy_wmma_fuse_all) {
                 launch_gdp_mamba2_gate_and_norm(d_buf_gdp_out_, d_buf_zgate_, bw.gdp_o_norm, M, V_H, DV, cfg_.norm_eps, stream_);
             }
-            if (prof_chunk_active_) prof_mark(kProfGdp);
+            if (prof_chunk_active_) prof_mark(kProfGdpGateNorm);
         }
         launch_linear(bw.gdp_wo, d_buf_gdp_out_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
         apply_runtime_lora_if_targeted(bw.lora_slot_gdp_wo, d_buf_gdp_out_, d_sublayer_y_, M, V_H * DV, H);
@@ -20788,7 +20852,7 @@ void NemoChonkEngine::forward_prefill_superbatch(
         resolve_bool_env("NEFON_MOE_EXL3_ROCB_G8", false) ||
         (resolve_int_env("HF_EXL3_CUBLAS", 0) > 0);
     const bool pf_sb_graph_call =
-        prefill_chunk_graph_enabled_ && !prefill_profile_enabled_ && !audit_dumper_.enabled() &&
+        prefill_chunk_graph_enabled_ && !audit_dumper_.enabled() &&
         !pf_sb_rocb_or_cublas &&
         !(gdp_cder_mode_ == 1 && (past_len + M_wide) > 262144) &&
         (M_wide == moe_super_batch_) && (S == max_chunk_) &&
@@ -22003,7 +22067,7 @@ void NemoChonkEngine::forward_chunk(
     const bool pf_chunk_graph_call =
         prefill_chunk_graph_enabled_ && (M == max_chunk_) && (M > 8) &&
         !save_spec_hist && !all_token_logits && !do_dbg &&
-        !prefill_profile_enabled_ && !audit_dumper_.enabled() &&
+        !audit_dumper_.enabled() &&
         !pf_chunk_rocb_or_cublas && !cder_dynamic_active &&
         (cfg_.num_moe_layers == 0 || moe_pool_.is_trunk_gpu_direct());
     const bool seg8m_graphs_eligible =
@@ -22681,10 +22745,12 @@ void NemoChonkEngine::eval_prefill(
                 ? std::max(0, n_tokens - 1 - mtp_window_tokens_)
                 : 0;
             mtp_window_draft_blocked_ = false;
+            ++mtp_window_gen_;
             mtp_win_prefill_end = n_tokens;
         } else {
             // Windowed v1 requires a fresh full prompt; fail closed for MTP drafting on continuations/restores.
             mtp_window_draft_blocked_ = true;
+            ++mtp_window_gen_;
         }
     }
     last_verify_valid_ = false;
@@ -25746,6 +25812,9 @@ bool NemoChonkEngine::resume_parked_session(int slot, const int64_t* tokens, siz
     if (dsa_kv_is_host_ && cudaStreamQuery(stream_) != cudaSuccess) {
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
+    const bool rebuild_flash = mflashkv_enabled_;
+    if (rebuild_flash) release_mflashkv();
+    invalidate_sid_block_summaries();
 
     const size_t mtp_idx_rb = has_mtp() ? mtp_idx_k_row_bytes_ : 0ULL;
     const size_t idx_base_off = size_t(cfg_.num_dsa_layers) * size_t(PREFIX_BLOCK_TOKENS) * dsa_kv_row_bytes_;
@@ -25871,6 +25940,18 @@ bool NemoChonkEngine::resume_parked_session(int slot, const int64_t* tokens, siz
     history_ids_ = ps.history;
     set_cur_pos(ps.cur_pos);
     reset_dsa_stride_state(-1);
+    if (longctx_8m_hub_) {
+        init_longctx_8m_hub_if_enabled();
+        ingest_longctx_8m_tokens(history_ids_.data(), ps.cur_pos, 0);
+    }
+    if (cls_v2_hippo_enabled_) {
+        init_cls_v2_hippocampus_if_enabled();
+        admit_cls_v2_tokens(history_ids_.data(), ps.cur_pos, 0);
+    }
+    if (rebuild_flash) {
+        init_mflashkv_if_enabled();
+        mflashkv_nvme_.reset(); // restored host rows own this session
+    }
     if (page_balsa64_active_ && ps.cur_pos > 0) {
         refresh_page_balsa64_tail_pages(0, ps.cur_pos);
     }
@@ -25881,6 +25962,7 @@ bool NemoChonkEngine::resume_parked_session(int slot, const int64_t* tokens, siz
         mtp_kv_logical_pos_ = 0;
         mtp_kv_valid_begin_ = 0;
         mtp_window_draft_blocked_ = true;
+        ++mtp_window_gen_;
     }
     dsa_index_cache_valid_ = false;
     mtp_row0_valid_pos_ = -1;
@@ -26899,6 +26981,7 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
         mtp_kv_logical_pos_ = 0;
         mtp_kv_valid_begin_ = 0;
         mtp_window_draft_blocked_ = true;
+        ++mtp_window_gen_;
     }
     dsa_index_cache_valid_ = false;
     mtp_row0_valid_pos_ = -1;
@@ -27338,6 +27421,7 @@ bool NemoChonkEngine::load_session(const std::string& path) {
         mtp_kv_logical_pos_ = 0;
         mtp_kv_valid_begin_ = 0;
         mtp_window_draft_blocked_ = true;
+        ++mtp_window_gen_;
     }
     dsa_index_cache_valid_ = false;
     mtp_row0_valid_pos_ = -1;
