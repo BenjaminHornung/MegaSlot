@@ -10,6 +10,31 @@
 namespace hf {
 namespace http_common {
 
+// Type-safe JSON field readers (avoid nlohmann::json::type_error -> HTTP 500 on wrong types).
+inline bool json_bool_or(const nlohmann::json& obj, const char* key, bool def) {
+    if (!obj.is_object()) return def;
+    auto it = obj.find(key);
+    return (it != obj.end() && it->is_boolean()) ? it->get<bool>() : def;
+}
+
+inline int json_int_or(const nlohmann::json& obj, const char* key, int def) {
+    if (!obj.is_object()) return def;
+    auto it = obj.find(key);
+    return (it != obj.end() && it->is_number_integer()) ? it->get<int>() : def;
+}
+
+inline float json_float_or(const nlohmann::json& obj, const char* key, float def) {
+    if (!obj.is_object()) return def;
+    auto it = obj.find(key);
+    return (it != obj.end() && it->is_number()) ? it->get<float>() : def;
+}
+
+inline std::string json_string_or(const nlohmann::json& obj, const char* key, const std::string& def) {
+    if (!obj.is_object()) return def;
+    auto it = obj.find(key);
+    return (it != obj.end() && it->is_string()) ? it->get<std::string>() : def;
+}
+
 // Return the longest prefix length of `s` that ends on a complete UTF-8 codepoint boundary.
 inline size_t valid_utf8_prefix_len(std::string_view s) {
     size_t n = s.size();
@@ -184,8 +209,13 @@ inline void register_tokenize_endpoints(ServerT& svr, const TokT& tok) {
     svr.Post("/v1/tokenize", [&tok](const auto& req, auto& res) {
         try {
             const auto body = nlohmann::json::parse(req.body);
-            const std::string text = body.value("text", body.value("prompt", ""));
-            const bool add_special = body.value("add_special_tokens", false);
+            if (!body.is_object()) {
+                res.status = 400;
+                res.set_content(nlohmann::json({{"error", {{"message", "JSON object required"}}}}).dump(), "application/json");
+                return;
+            }
+            const std::string text = json_string_or(body, "text", json_string_or(body, "prompt", ""));
+            const bool add_special = json_bool_or(body, "add_special_tokens", false);
             const auto ids = encode_tokens_compat(tok, text, add_special);
             res.set_content(nlohmann::json({{"tokens", ids}, {"count", ids.size()}}).dump(), "application/json");
         } catch (const std::exception& e) {
@@ -196,6 +226,11 @@ inline void register_tokenize_endpoints(ServerT& svr, const TokT& tok) {
     svr.Post("/v1/detokenize", [&tok](const auto& req, auto& res) {
         try {
             const auto body = nlohmann::json::parse(req.body);
+            if (!body.is_object()) {
+                res.status = 400;
+                res.set_content(nlohmann::json({{"error", {{"message", "JSON object required"}}}}).dump(), "application/json");
+                return;
+            }
             using TokVec = decltype(encode_tokens_compat(tok, std::string{}, false));
             using TokElem = typename TokVec::value_type;
             TokVec ids;
@@ -204,7 +239,7 @@ inline void register_tokenize_endpoints(ServerT& svr, const TokT& tok) {
                     if (t.is_number_integer()) ids.push_back(static_cast<TokElem>(t.get<int64_t>()));
                 }
             }
-            const bool skip_special = body.value("skip_special_tokens", false);
+            const bool skip_special = json_bool_or(body, "skip_special_tokens", false);
             const std::string text = tok.decode(ids, skip_special);
             res.set_content(nlohmann::json({{"text", text}}).dump(), "application/json");
         } catch (const std::exception& e) {
