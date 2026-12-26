@@ -1504,7 +1504,7 @@ namespace eden_ref {
 constexpr uint32_t kRoleKey = 0x4B455931u;
 constexpr uint32_t kRoleValue = 0x56414C31u;
 constexpr uint64_t kDefaultSeed = 0x4544454E5F4B5631ULL;
-constexpr size_t kRowBytes = 240u;
+constexpr size_t kRowBytes = static_cast<size_t>(hf::nemochonk::dsa_kv_row_stride_k4v2(256));
 
 constexpr std::array<double, 4> kLloydMax2b = {
     -1.5104176, -0.4527800, 0.4527800, 1.5104176

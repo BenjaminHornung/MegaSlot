@@ -1069,6 +1069,21 @@ inline const std::vector<Spec>& registry() {
                         "W40-B1: Split-H deterministic 2-kernel wide-res FP24 RMSNorm for M<=8 (default 0)"),
         detail::mk_bool("NEFON_EXL3_MOE_W1_2N", "0",
                         "W40-A1: 2-tile/warp (128B full-line) MoE W1 decode kernel (default 0)"),
+        // ---- Wave-42/43: routed_up split-K, M1 NW4, BK32 MR-WHT-I8, LM-head fast batch, shexp 8192, FP24 dual-read ----
+        detail::mk_bool("NEFON_ROUTED_UP_SK", "1",
+                        "W42-4A: opt-out of routed_up split-K scratch in fused RMSNorm epilogue (default 1)"),
+        detail::mk_int("NEFON_ROUTED_UP_KG", "0", 0, 32,
+                       "Wave-42: override routed_up fused split-K k_grid (0 = auto; >0 applied if dividing K/128 and within 16 MiB cap)"),
+        detail::mk_bool("NEFON_EXL3_M1_SMALL_NW4", "1",
+                        "Wave-42: 4 warps/CTA for M=1 fused-reduce EXL3 verify kernel when n_blocks128 <= 12 on HIP (default 1)"),
+        detail::mk_bool("NEFON_EXL3_MR_WHT_I8_BK32", "0",
+                        "W43-1: opt-in BK=32 3-CTA/WGP MR-WHT-I8 prefill GEMM on HIP (default 0 = BK=64 faster by 115ms on 138K)"),
+        detail::mk_bool("NEFON_LM_HEAD_654_FAST_BATCH", "1",
+                        "W43-2: high-bandwidth zero-LDS 2-row ping-pong tiered 6/5/4 argmax kernel for BM in {1..4} (default 1; cuts M=4 lm_head 1.11->0.45ms)"),
+        detail::mk_bool("NEFON_SHEXP_FULL_8192", "0",
+                        "W43-3: opt-in full 1x8192 shexp scratch-reuse layout (default 0 = balanced 2x4096)"),
+        detail::mk_bool("NEFON_FP24_DUAL_READ_ONCE", "1",
+                        "W43-3: single-pass FP24 split-plane dual read in wr_dual_read when NEFON_WIDE_RES_FP24=1 and M>=64 (default 1)"),
     };
     return reg;
 }

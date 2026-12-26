@@ -1642,6 +1642,12 @@ void* routed_up_sk_scratch_ptr(void* base, size_t avail_bytes, int M, int n_out)
     return avail_bytes >= max_need ? base : nullptr;
 }
 
+// W43-3: opt-in full 1x8192 shexp scratch-reuse layout (default 0 = balanced 2x4096).
+bool shexp_full_8192_enabled() {
+    static const bool enabled = resolve_bool_env("NEFON_SHEXP_FULL_8192", false);
+    return enabled;
+}
+
 bool resolve_auto_bool_env(const char* env_name, bool opt_force, bool auto_default) {
     if (opt_force) return true;
     const char* s = hf::env::get(env_name);
@@ -2020,6 +2026,126 @@ void launch_wide_res_dual_read_rmsnorm_local(
             streams, read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps);
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+// W43-3: FP24 split-plane single-pass dual read, matching wide_res_read_rmsnorm_f4_fp24_kernel
+// arithmetic and reduction order exactly (two outputs per stream load, no redundant WHT).
+__device__ __forceinline__ float wr_dual_fp24_load1(uint16_t hi, uint8_t lo) noexcept {
+    return __uint_as_float((static_cast<uint32_t>(hi) << 16) | (static_cast<uint32_t>(lo) << 8));
+}
+
+__device__ __forceinline__ float4 wr_dual_fp24_load4(const uint16_t* hi, const uint8_t* lo) noexcept {
+    const ushort4 h4 = *reinterpret_cast<const ushort4*>(hi);
+    const uchar4 l4 = *reinterpret_cast<const uchar4*>(lo);
+    return make_float4(
+        wr_dual_fp24_load1(static_cast<uint16_t>(h4.x), static_cast<uint8_t>(l4.x)),
+        wr_dual_fp24_load1(static_cast<uint16_t>(h4.y), static_cast<uint8_t>(l4.y)),
+        wr_dual_fp24_load1(static_cast<uint16_t>(h4.z), static_cast<uint8_t>(l4.z)),
+        wr_dual_fp24_load1(static_cast<uint16_t>(h4.w), static_cast<uint8_t>(l4.w)));
+}
+
+template <int F4_ITERS>
+__global__ __launch_bounds__(256)
+void wide_res_dual_read_rmsnorm_f4_fp24_kernel(
+    const uint16_t* __restrict__ streams_hi,
+    const uint8_t* __restrict__ streams_lo,
+    const float* __restrict__ read_logit1,
+    const float* __restrict__ norm_w1,
+    float* __restrict__ out1,
+    const float* __restrict__ read_logit2,
+    const float* __restrict__ norm_w2,
+    float* __restrict__ out2,
+    int M, int H, int num_res, float eps)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int H4 = H >> 2;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nwarps = blockDim.x >> 5;
+
+    __shared__ float s_r1[32];
+    __shared__ float s_r2[32];
+    __shared__ float s_red1[8];
+    __shared__ float s_red2[8];
+    if (tid < num_res && tid < 32) {
+        s_r1[tid] = wr_dual_sigmoid_safe(read_logit1[tid]);
+        s_r2[tid] = wr_dual_sigmoid_safe(read_logit2[tid]);
+    }
+    __syncthreads();
+
+    const uint16_t* hi_base = streams_hi + static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H);
+    const uint8_t* lo_base = streams_lo + static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H);
+    float4 mix1[F4_ITERS];
+    float4 mix2[F4_ITERS];
+    float sq1 = 0.0f;
+    float sq2 = 0.0f;
+#pragma unroll
+    for (int it = 0; it < F4_ITERS; ++it) {
+        const int idx4 = tid + it * 256;
+        mix1[it] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        mix2[it] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (idx4 < H4) {
+            const int d4 = idx4 << 2;
+            float4 a1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 a2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int s = 0; s < num_res; ++s) {
+                const float r1 = (s < 32) ? s_r1[s] : wr_dual_sigmoid_safe(read_logit1[s]);
+                const float r2 = (s < 32) ? s_r2[s] : wr_dual_sigmoid_safe(read_logit2[s]);
+                const size_t off = static_cast<size_t>(s) * static_cast<size_t>(H) + static_cast<size_t>(d4);
+                const float4 sv = wr_dual_fp24_load4(hi_base + off, lo_base + off);
+                a1.x = fmaf(r1, sv.x, a1.x);
+                a1.y = fmaf(r1, sv.y, a1.y);
+                a1.z = fmaf(r1, sv.z, a1.z);
+                a1.w = fmaf(r1, sv.w, a1.w);
+                a2.x = fmaf(r2, sv.x, a2.x);
+                a2.y = fmaf(r2, sv.y, a2.y);
+                a2.z = fmaf(r2, sv.z, a2.z);
+                a2.w = fmaf(r2, sv.w, a2.w);
+            }
+            mix1[it] = a1;
+            mix2[it] = a2;
+            sq1 = fmaf(a1.x, a1.x, fmaf(a1.y, a1.y, fmaf(a1.z, a1.z, fmaf(a1.w, a1.w, sq1))));
+            sq2 = fmaf(a2.x, a2.x, fmaf(a2.y, a2.y, fmaf(a2.z, a2.z, fmaf(a2.w, a2.w, sq2))));
+        }
+    }
+
+    sq1 = wr_dual_warp_sum(sq1);
+    sq2 = wr_dual_warp_sum(sq2);
+    if (lane == 0) {
+        s_red1[warp] = sq1;
+        s_red2[warp] = sq2;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const float tot1 = wr_dual_warp_sum((lane < nwarps) ? s_red1[lane] : 0.0f);
+        const float tot2 = wr_dual_warp_sum((lane < nwarps) ? s_red2[lane] : 0.0f);
+        if (lane == 0) {
+            s_red1[0] = rsqrtf(tot1 / static_cast<float>(H) + eps);
+            s_red2[0] = rsqrtf(tot2 / static_cast<float>(H) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float inv1 = s_red1[0];
+    const float inv2 = s_red2[0];
+    const size_t tok_off = static_cast<size_t>(m) * static_cast<size_t>(H);
+#pragma unroll
+    for (int it = 0; it < F4_ITERS; ++it) {
+        const int idx4 = tid + it * 256;
+        if (idx4 < H4) {
+            const int d4 = idx4 << 2;
+            const float4 nw1 = norm_w1 ? *reinterpret_cast<const float4*>(norm_w1 + d4) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            const float4 nw2 = norm_w2 ? *reinterpret_cast<const float4*>(norm_w2 + d4) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            *reinterpret_cast<float4*>(out1 + tok_off + d4) = make_float4(
+                mix1[it].x * inv1 * nw1.x, mix1[it].y * inv1 * nw1.y,
+                mix1[it].z * inv1 * nw1.z, mix1[it].w * inv1 * nw1.w);
+            *reinterpret_cast<float4*>(out2 + tok_off + d4) = make_float4(
+                mix2[it].x * inv2 * nw2.x, mix2[it].y * inv2 * nw2.y,
+                mix2[it].z * inv2 * nw2.z, mix2[it].w * inv2 * nw2.w);
+        }
+    }
 }
 
 // W16-3: Vectorized float4 wide_res_write (eliminates 64-bit idx/H div + 4B scalar loads/stores
@@ -12651,13 +12777,33 @@ void NemoChonkEngine::wr_dual_read(
     if (M <= 0) return;
     const size_t off = row_off * size_t(cfg_.residual_dim());
     if (wide_res_fp24_) {
+        static const bool fp24_dual_read_once = resolve_bool_env("NEFON_FP24_DUAL_READ_ONCE", true);
+        const uint16_t* hi = d_streams_hi_ + off;
+        const uint8_t* lo = d_streams_lo_ + off;
+        const bool aligned16 =
+            ((reinterpret_cast<uintptr_t>(hi) & 7u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(lo) & 3u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(out1) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(out2) & 15u) == 0u) &&
+            (nw1 == nullptr || (reinterpret_cast<uintptr_t>(nw1) & 15u) == 0u) &&
+            (nw2 == nullptr || (reinterpret_cast<uintptr_t>(nw2) & 15u) == 0u);
+        if (fp24_dual_read_once && rl1 != nullptr && rl2 != nullptr && out1 != nullptr && out2 != nullptr &&
+            out1 != out2 && M >= 64 && (cfg_.dim == 3072 || cfg_.dim == 4096) &&
+            cfg_.num_residuals > 0 && aligned16) {
+            if (cfg_.dim == 3072) {
+                wide_res_dual_read_rmsnorm_f4_fp24_kernel<3><<<M, 256, 0, stream_>>>(
+                    hi, lo, rl1, nw1, out1, rl2, nw2, out2, M, cfg_.dim, cfg_.num_residuals, cfg_.norm_eps);
+            } else {
+                wide_res_dual_read_rmsnorm_f4_fp24_kernel<4><<<M, 256, 0, stream_>>>(
+                    hi, lo, rl1, nw1, out1, rl2, nw2, out2, M, cfg_.dim, cfg_.num_residuals, cfg_.norm_eps);
+            }
+            return;
+        }
         launch_wide_res_read_rmsnorm_fp24(
-            d_streams_hi_ + off, d_streams_lo_ + off,
-            rl1, nw1, out1, M, cfg_.dim, cfg_.num_residuals, cfg_.norm_eps, stream_);
+            hi, lo, rl1, nw1, out1, M, cfg_.dim, cfg_.num_residuals, cfg_.norm_eps, stream_);
         if (rl2 && out2) {
             launch_wide_res_read_rmsnorm_fp24(
-                d_streams_hi_ + off, d_streams_lo_ + off,
-                rl2, nw2, out2, M, cfg_.dim, cfg_.num_residuals, cfg_.norm_eps, stream_);
+                hi, lo, rl2, nw2, out2, M, cfg_.dim, cfg_.num_residuals, cfg_.norm_eps, stream_);
         }
     } else {
         launch_wide_res_dual_read_rmsnorm_local(
@@ -19889,6 +20035,165 @@ void NemoChonkEngine::run_block_superbatch(
             }
         }
     }
+    auto emit_hoisted_wr = [&](float* shexp_out_wide, float* routed_out_wide, int hoist_off, int mh) {
+        if (prof_chunk_active_) prof_mark(kProfDense);
+        const bool fuse_out =
+            (hoist_off == 0) && (next_r1 != nullptr) && (next_out1 != nullptr);
+        const bool fuse_chunk1 =
+            fuse_out && (mh >= 2 * S) &&
+            (next_r2 != nullptr) && (next_nw2 != nullptr) && (next_out2 != nullptr) &&
+            !dec.valid() && !runtime_lora_effective_active() &&
+            (d_moe_in_ != nullptr) && (d_moe_in_ != d_moe_out_) &&
+            (size_t(M_wide) * size_t(L) >= size_t(S) * size_t(H)) &&
+            (sublayer_buf != nullptr);
+        const int read_lim = fuse_out ? std::min(S, mh) : -1;
+        if (fuse_chunk1) {
+            // W31-3C: fuse chunk 0 into (d_mixed_, d_sc_in_) and chunk 1 into (sublayer_buf, d_moe_in_);
+            // all 4 buffers stay untouched through hoist_off >= 2*S and into next block Step 1 rd_hoist.
+            wr_write_dual_read(
+                shexp_out_wide, routed_out_wide,
+                bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit,
+                next_r1, next_nw1, next_out1,
+                next_r2, next_nw2, next_out2,
+                S, 0, S);
+            wr_write_dual_read(
+                shexp_out_wide + size_t(S) * size_t(H),
+                routed_out_wide + size_t(S) * size_t(H),
+                bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit,
+                next_r1, next_nw1, sublayer_buf,
+                next_r2, next_nw2, d_moe_in_,
+                S, size_t(S), S);
+            if (mh > 2 * S) {
+                wr_write(
+                    shexp_out_wide + size_t(2 * S) * size_t(H),
+                    routed_out_wide + size_t(2 * S) * size_t(H),
+                    bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit,
+                    mh - 2 * S, size_t(2 * S));
+            }
+            sb_second_chunk_ready_ = true;
+        } else if (dec.valid()) {
+            if (wide_res_fp24_) {
+                throw std::runtime_error("NemoChonkEngine: decensor requires NEFON_WIDE_RES_FP24=0");
+            }
+            launch_wide_res_write_decensor_and_dual_read_rmsnorm(
+                d_streams_, shexp_out_wide, routed_out_wide,
+                bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
+                dec.directions, dec.thresholds, dec.layer_weight, dec.mode_strength,
+                dec.rank, dec.threshold_scale,
+                fuse_out ? next_r1 : nullptr, fuse_out ? next_nw1 : nullptr, fuse_out ? next_out1 : nullptr,
+                fuse_out ? next_r2 : nullptr, fuse_out ? next_nw2 : nullptr, fuse_out ? next_out2 : nullptr,
+                mh, H, R_RES, cfg_.norm_eps, stream_, read_lim);
+        } else if (fuse_out) {
+            wr_write_dual_read(
+                shexp_out_wide, routed_out_wide,
+                bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit,
+                next_r1, next_nw1, next_out1,
+                next_r2, next_nw2, next_out2,
+                mh, 0, read_lim);
+        } else {
+            wr_write(shexp_out_wide, routed_out_wide, bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, mh);
+        }
+        if (fuse_out && did_fuse_next_read) *did_fuse_next_read = true;
+        if (prof_chunk_active_) prof_mark(kProfNorms);
+    };
+
+    // W43-3: opt-in full 1x8192 shexp scratch-reuse layout (default OFF = balanced 2x4096).
+    // shared[0,64)=a1 FP16, shared[64,112)=x FP16, shared[80,176)=shexp_out FP32;
+    // scratch[0,96)=routed_out FP32; routed_up workspace = shared[0,80). Extra arena bytes = 0.
+    if (shexp_full_8192_enabled() && hoist_base_ok && M_wide == 8192 &&
+        H == 3072 && L == 768 && sh_ff == 4096 &&
+        !has_any_shexp_lora && !runtime_lora_effective_active() && !orig_lora_active &&
+        !dec.valid() && !has_decensor_loaded() && !kv_prefetch_active_ &&
+        shared_big_bytes >= (176ULL << 20) && step4_sc_avail >= (96ULL << 20)) {
+        const bool k3_eligible =
+            engine_opus_k3_prefill_enabled() &&
+            opus_k3_weight_ok(bw.shexp_w1.exl3, M_wide, H, R_RES) &&
+            opus_k3_ffn_pair_ok(bw.shexp_w1.exl3, bw.shexp_w2.exl3) &&
+            bw.shexp_w1.exl3.in_features == H && bw.shexp_w1.exl3.out_features == sh_ff &&
+            bw.shexp_w2.exl3.in_features == sh_ff && bw.shexp_w2.exl3.out_features == H &&
+            bw.routed_up.exl3.in_features == L && bw.routed_up.exl3.out_features == H;
+        const auto ptr_ranges_overlap = [](const void* a, size_t ab, const void* b, size_t bb) noexcept -> bool {
+            if (a == nullptr || b == nullptr || ab == 0 || bb == 0) return false;
+            const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
+            const uintptr_t b0 = reinterpret_cast<uintptr_t>(b);
+            return a0 < (b0 + bb) && b0 < (a0 + ab);
+        };
+        const size_t wr_row_bytes = size_t(S) * size_t(H) * sizeof(float);
+        uint8_t* const shared_bytes = reinterpret_cast<uint8_t*>(d_shared_big_);
+        uint8_t* const scratch_bytes_ptr = reinterpret_cast<uint8_t*>(d_scratch_bf16_);
+        uint8_t* const shared_out = shared_bytes ? (shared_bytes + (80ULL << 20)) : nullptr;
+        const size_t shared_live = 176ULL << 20;
+        const size_t scratch_live = 96ULL << 20;
+        const size_t moe_out_bytes = size_t(M_wide) * size_t(L) * sizeof(float);
+        const auto overlaps_live = [&](const void* p, size_t bytes) noexcept -> bool {
+            return ptr_ranges_overlap(p, bytes, shared_out, 96ULL << 20) ||
+                   ptr_ranges_overlap(p, bytes, scratch_bytes_ptr, scratch_live);
+        };
+        const bool no_live_aliases =
+            shared_bytes != nullptr && scratch_bytes_ptr != nullptr &&
+            !ptr_ranges_overlap(shared_bytes, shared_live, scratch_bytes_ptr, scratch_live) &&
+            !ptr_ranges_overlap(d_moe_out_, moe_out_bytes, shared_bytes, shared_live) &&
+            !ptr_ranges_overlap(d_moe_out_, moe_out_bytes, scratch_bytes_ptr, scratch_live) &&
+            !overlaps_live(next_out1, wr_row_bytes) &&
+            !overlaps_live(next_out2, wr_row_bytes) &&
+            !overlaps_live(sublayer_buf, wr_row_bytes) &&
+            !overlaps_live(d_moe_in_, wr_row_bytes) &&
+            !overlaps_live(next_r1, size_t(R_RES) * sizeof(float)) &&
+            !overlaps_live(next_nw1, size_t(H) * sizeof(float)) &&
+            !overlaps_live(next_r2, size_t(R_RES) * sizeof(float)) &&
+            !overlaps_live(next_nw2, size_t(H) * sizeof(float));
+        if (k3_eligible && no_live_aliases) {
+            set_streams_row(0);
+            active_lora_row_think_flags_ = orig_lora_flags;
+            lora_batch_active_ = orig_lora_active;
+            half* const x_rot_wide = reinterpret_cast<half*>(shared_bytes + (64ULL << 20));
+            half* const a1_rot_wide = reinterpret_cast<half*>(shared_bytes);
+            float* const shexp_out_wide = reinterpret_cast<float*>(shared_out);
+            float* const routed_out_wide = reinterpret_cast<float*>(d_scratch_bf16_);
+            const bool k3_ok = try_launch_opus_k3_wide_res_wht128(
+                d_streams_, d_streams_hi_, d_streams_lo_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
+                bw.shexp_w1.exl3.suh, x_rot_wide, /*x_norm_out=*/nullptr,
+                M_wide, H, R_RES, cfg_.norm_eps, stream_);
+            if (k3_ok) {
+                if (prof_chunk_active_) prof_mark(kProfNorms);
+                const bool w1_ok = hf::launch_exl3_linear_clamped_relu2_wht128_f16(
+                    x_rot_wide, d_scratch_bf16_, step4_sc_avail,
+                    bw.shexp_w1.exl3, bw.shexp_w2.exl3.suh,
+                    cfg_.squared_relu_tanh_clamp_scale, a1_rot_wide, M_wide, stream_);
+                if (w1_ok) {
+                    hf::launch_exl3_linear_prefill_budget(
+                        a1_rot_wide, d_scratch_bf16_, step4_sc_avail,
+                        bw.shexp_w2.exl3, shexp_out_wide, nullptr,
+                        M_wide, stream_, /*input_prerotated=*/true, /*y_row_stride=*/0);
+                    {
+                        struct RoutedWsLimitGuard {
+                            ~RoutedWsLimitGuard() { set_exl3_linear_scratch_limit(nullptr, nullptr); }
+                        } routed_ws_limit_guard;
+                        set_exl3_linear_scratch_limit(shared_bytes, shared_bytes + (80ULL << 20));
+                        launch_linear(bw.routed_up, d_moe_out_, routed_out_wide, M_wide, false,
+                                      reinterpret_cast<__nv_bfloat16*>(d_shared_big_), cublas_, stream_);
+                    }
+                    static bool shexp_full_8192_logged = false;
+                    if (!shexp_full_8192_logged) {
+                        shexp_full_8192_logged = true;
+                        std::fprintf(stderr,
+                            "[nemochonk] shexp_full_8192=ON M=%d H=%d L=%d FF=%d shared=%.1fMiB scratch=%.1fMiB "
+                            "x=[64,112) a1=[0,64) out=[80,176) routed=[0,96) ws=shared[0,80)\n",
+                            M_wide, H, L, sh_ff,
+                            double(shared_big_bytes) / (1024.0 * 1024.0),
+                            double(step4_sc_avail) / (1024.0 * 1024.0));
+                        std::fflush(stderr);
+                    }
+                    emit_hoisted_wr(shexp_out_wide, routed_out_wide, 0, M_wide);
+                    active_lora_row_think_flags_ = orig_lora_flags;
+                    lora_batch_active_ = orig_lora_active;
+                    return;
+                }
+            }
+            // Rejection before any WR update: fall through to the original balanced 2x4096 path.
+        }
+    }
+
     if (hoist_chunk > S) {
         int legacy_start = 0;
         for (int hoist_off = 0; hoist_off < M_wide; hoist_off += hoist_chunk) {
@@ -20042,65 +20347,7 @@ void NemoChonkEngine::run_block_superbatch(
                         routed_out_wide, mh, L, H, stream_, wide_lora_tmp);
                 }
             }
-            if (prof_chunk_active_) prof_mark(kProfDense);
-            const bool fuse_out =
-                (hoist_off == 0) && (next_r1 != nullptr) && (next_out1 != nullptr);
-            const bool fuse_chunk1 =
-                fuse_out && (mh >= 2 * S) &&
-                (next_r2 != nullptr) && (next_nw2 != nullptr) && (next_out2 != nullptr) &&
-                !dec.valid() && !runtime_lora_effective_active() &&
-                (d_moe_in_ != nullptr) && (d_moe_in_ != d_moe_out_) &&
-                (size_t(M_wide) * size_t(L) >= size_t(S) * size_t(H)) &&
-                (sublayer_buf != nullptr);
-            const int read_lim = fuse_out ? std::min(S, mh) : -1;
-            if (fuse_chunk1) {
-                // W31-3C: fuse chunk 0 into (d_mixed_, d_sc_in_) and chunk 1 into (sublayer_buf, d_moe_in_);
-                // all 4 buffers stay untouched through hoist_off >= 2*S and into next block Step 1 rd_hoist.
-                wr_write_dual_read(
-                    shexp_out_wide, routed_out_wide,
-                    bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit,
-                    next_r1, next_nw1, next_out1,
-                    next_r2, next_nw2, next_out2,
-                    S, 0, S);
-                wr_write_dual_read(
-                    shexp_out_wide + size_t(S) * size_t(H),
-                    routed_out_wide + size_t(S) * size_t(H),
-                    bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit,
-                    next_r1, next_nw1, sublayer_buf,
-                    next_r2, next_nw2, d_moe_in_,
-                    S, size_t(S), S);
-                if (mh > 2 * S) {
-                    wr_write(
-                        shexp_out_wide + size_t(2 * S) * size_t(H),
-                        routed_out_wide + size_t(2 * S) * size_t(H),
-                        bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit,
-                        mh - 2 * S, size_t(2 * S));
-                }
-                sb_second_chunk_ready_ = true;
-            } else if (dec.valid()) {
-                if (wide_res_fp24_) {
-                    throw std::runtime_error("NemoChonkEngine: decensor requires NEFON_WIDE_RES_FP24=0");
-                }
-                launch_wide_res_write_decensor_and_dual_read_rmsnorm(
-                    d_streams_, shexp_out_wide, routed_out_wide,
-                    bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg_.wide_max_forget,
-                    dec.directions, dec.thresholds, dec.layer_weight, dec.mode_strength,
-                    dec.rank, dec.threshold_scale,
-                    fuse_out ? next_r1 : nullptr, fuse_out ? next_nw1 : nullptr, fuse_out ? next_out1 : nullptr,
-                    fuse_out ? next_r2 : nullptr, fuse_out ? next_nw2 : nullptr, fuse_out ? next_out2 : nullptr,
-                    mh, H, R_RES, cfg_.norm_eps, stream_, read_lim);
-            } else if (fuse_out) {
-                wr_write_dual_read(
-                    shexp_out_wide, routed_out_wide,
-                    bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit,
-                    next_r1, next_nw1, next_out1,
-                    next_r2, next_nw2, next_out2,
-                    mh, 0, read_lim);
-            } else {
-                wr_write(shexp_out_wide, routed_out_wide, bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, mh);
-            }
-            if (fuse_out && did_fuse_next_read) *did_fuse_next_read = true;
-            if (prof_chunk_active_) prof_mark(kProfNorms);
+            emit_hoisted_wr(shexp_out_wide, routed_out_wide, hoist_off, mh);
             legacy_start = hoist_off + mh;
         }
         active_lora_row_think_flags_ = orig_lora_flags;
