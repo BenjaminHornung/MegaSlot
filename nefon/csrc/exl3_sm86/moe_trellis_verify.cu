@@ -142,7 +142,20 @@ __device__ __forceinline__ int exl3_splitk_arrive_last(int blk, int k_grid, int 
 __device__ __forceinline__ float exl3_clamped_relu2_f32(float v, float clamp_scale) {
     if (v <= 0.0f) return 0.0f;
     if (clamp_scale > 0.0f) {
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_exp2f) && __has_builtin(__builtin_amdgcn_rcpf)
+        const float u  = v * __builtin_amdgcn_rcpf(clamp_scale);
+        const float uc = (u > 40.0f) ? 40.0f : u;
+        float th;
+        if (uc < 0.0625f) {
+            const float z = uc * uc;
+            th = uc * (1.0f + z * (-0.333333333f + z * 0.133333333f));
+        } else {
+            th = 1.0f - 2.0f * __builtin_amdgcn_rcpf(__builtin_amdgcn_exp2f(uc * 2.8853900818f) + 1.0f);
+        }
+        const float t = clamp_scale * th;
+#else
         const float t = clamp_scale * tanhf(v / clamp_scale);
+#endif
         return t * t;
     }
     return v * v;

@@ -2490,6 +2490,213 @@ void wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel(
     }
 }
 
+// ============================================================================
+// W40-B1: Deterministic Split-H Wide-Res FP24 (opt-in NEFON_WIDE_RES_SPLIT_H=1)
+// Fixes 1-4 CTAs on 48 WGPs for M=1..4 decode (H=3072, num_res=3, M<=8):
+//   grid = (12, M), block = 64 -> 256 elems/CTA = 1 coalesced float4/ushort4/uchar4 per thread,
+//   12x shorter RMW chain, 12/24/48 CTAs at M=1/2/4, ZERO atomics, ZERO arena impact.
+// ============================================================================
+static constexpr int kWrSplitHMaxM   = 8;
+static constexpr int kWrSplitHSlices = 12; // 12 * 256 = 3072
+static constexpr int kWrSplitHH      = 3072;
+static constexpr int kWrSplitHR      = 3;
+__device__ float g_wr_split_sq1[kWrSplitHMaxM][kWrSplitHSlices];
+__device__ float g_wr_split_sq2[kWrSplitHMaxM][kWrSplitHSlices];
+
+__global__ __launch_bounds__(64)
+void wide_res_read_split_h_k1_fp24_kernel(
+    const uint16_t* __restrict__ streams_hi,
+    const uint8_t* __restrict__ streams_lo,
+    const float* __restrict__ read_logit,
+    float* __restrict__ out,
+    int M)
+{
+    const int s    = static_cast<int>(blockIdx.x);
+    const int m    = static_cast<int>(blockIdx.y);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (m >= M) return;
+
+    const int d4 = (s << 8) + (tid << 2);
+    const float r0 = wr_uniform_f32(sigmoid_safe(read_logit[0]));
+    const float r1 = wr_uniform_f32(sigmoid_safe(read_logit[1]));
+    const float r2 = wr_uniform_f32(sigmoid_safe(read_logit[2]));
+
+    const size_t base_off = static_cast<size_t>(m) * static_cast<size_t>(kWrSplitHR * kWrSplitHH);
+    const uint16_t* hi_base = streams_hi + base_off;
+    const uint8_t*  lo_base = streams_lo + base_off;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float rs[3] = {r0, r1, r2};
+#pragma unroll
+    for (int sr = 0; sr < 3; ++sr) {
+        const size_t off = static_cast<size_t>(sr) * static_cast<size_t>(kWrSplitHH) + static_cast<size_t>(d4);
+        const float4 sv = WideResFP24IO::load4(hi_base + off, lo_base + off);
+        acc.x = fmaf(rs[sr], sv.x, acc.x);
+        acc.y = fmaf(rs[sr], sv.y, acc.y);
+        acc.z = fmaf(rs[sr], sv.z, acc.z);
+        acc.w = fmaf(rs[sr], sv.w, acc.w);
+    }
+    const size_t tok_off = static_cast<size_t>(m) * static_cast<size_t>(kWrSplitHH);
+    *reinterpret_cast<float4*>(out + tok_off + d4) = acc;
+
+    float sq = fmaf(acc.x, acc.x, fmaf(acc.y, acc.y, fmaf(acc.z, acc.z, acc.w * acc.w)));
+    sq = warp_reduce_sum(sq);
+    __shared__ float s_red[2];
+    if (lane == 0) s_red[warp] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        g_wr_split_sq1[m][s] = s_red[0] + s_red[1];
+    }
+}
+
+template <bool HAS_OUT2>
+__global__ __launch_bounds__(64)
+void wide_res_write_and_dual_read_split_h_k1_fp24_kernel(
+    uint16_t* __restrict__ streams_hi,
+    uint8_t* __restrict__ streams_lo,
+    const float* __restrict__ update,
+    const float* __restrict__ extra_update,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    const float* __restrict__ read_logit1,
+    float* __restrict__ out1,
+    const float* __restrict__ read_logit2,
+    float* __restrict__ out2,
+    int M)
+{
+    const int s    = static_cast<int>(blockIdx.x);
+    const int m    = static_cast<int>(blockIdx.y);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (m >= M) return;
+
+    const int d4 = (s << 8) + (tid << 2);
+    const size_t tok_off  = static_cast<size_t>(m) * static_cast<size_t>(kWrSplitHH);
+    const size_t base_off = static_cast<size_t>(m) * static_cast<size_t>(kWrSplitHR * kWrSplitHH);
+    uint16_t* hi_base = streams_hi + base_off;
+    uint8_t*  lo_base = streams_lo + base_off;
+
+    const float ws[3] = {
+        wr_uniform_f32(2.0f * sigmoid_safe(write_logit[0])),
+        wr_uniform_f32(2.0f * sigmoid_safe(write_logit[1])),
+        wr_uniform_f32(2.0f * sigmoid_safe(write_logit[2]))};
+    const float rets[3] = {
+        wr_uniform_f32(1.0f - max_forget * sigmoid_neg_safe(retention_logit[0])),
+        wr_uniform_f32(1.0f - max_forget * sigmoid_neg_safe(retention_logit[1])),
+        wr_uniform_f32(1.0f - max_forget * sigmoid_neg_safe(retention_logit[2]))};
+    const float r1s[3] = {
+        wr_uniform_f32(sigmoid_safe(read_logit1[0])),
+        wr_uniform_f32(sigmoid_safe(read_logit1[1])),
+        wr_uniform_f32(sigmoid_safe(read_logit1[2]))};
+    float r2s[3] = {0.0f, 0.0f, 0.0f};
+    if constexpr (HAS_OUT2) {
+        r2s[0] = wr_uniform_f32(sigmoid_safe(read_logit2[0]));
+        r2s[1] = wr_uniform_f32(sigmoid_safe(read_logit2[1]));
+        r2s[2] = wr_uniform_f32(sigmoid_safe(read_logit2[2]));
+    }
+
+    float4 u = update ? *reinterpret_cast<const float4*>(update + tok_off + d4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (extra_update) {
+        const float4 eu = *reinterpret_cast<const float4*>(extra_update + tok_off + d4);
+        u.x += eu.x; u.y += eu.y; u.z += eu.z; u.w += eu.w;
+    }
+
+    float4 m1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 m2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int sr = 0; sr < 3; ++sr) {
+        const size_t off = static_cast<size_t>(sr) * static_cast<size_t>(kWrSplitHH) + static_cast<size_t>(d4);
+        const float4 oldv = WideResFP24IO::load4(hi_base + off, lo_base + off);
+        const float4 upd = make_float4(
+            fmaf(oldv.x, rets[sr], u.x * ws[sr]),
+            fmaf(oldv.y, rets[sr], u.y * ws[sr]),
+            fmaf(oldv.z, rets[sr], u.z * ws[sr]),
+            fmaf(oldv.w, rets[sr], u.w * ws[sr]));
+        WideResFP24IO::store4(hi_base + off, lo_base + off, upd);
+        m1.x = fmaf(r1s[sr], upd.x, m1.x);
+        m1.y = fmaf(r1s[sr], upd.y, m1.y);
+        m1.z = fmaf(r1s[sr], upd.z, m1.z);
+        m1.w = fmaf(r1s[sr], upd.w, m1.w);
+        if constexpr (HAS_OUT2) {
+            m2.x = fmaf(r2s[sr], upd.x, m2.x);
+            m2.y = fmaf(r2s[sr], upd.y, m2.y);
+            m2.z = fmaf(r2s[sr], upd.z, m2.z);
+            m2.w = fmaf(r2s[sr], upd.w, m2.w);
+        }
+    }
+
+    *reinterpret_cast<float4*>(out1 + tok_off + d4) = m1;
+    float sq1 = fmaf(m1.x, m1.x, fmaf(m1.y, m1.y, fmaf(m1.z, m1.z, m1.w * m1.w)));
+    sq1 = warp_reduce_sum(sq1);
+    __shared__ float s_red1[2];
+    __shared__ float s_red2[2];
+    if (lane == 0) s_red1[warp] = sq1;
+    if constexpr (HAS_OUT2) {
+        *reinterpret_cast<float4*>(out2 + tok_off + d4) = m2;
+        float sq2 = fmaf(m2.x, m2.x, fmaf(m2.y, m2.y, fmaf(m2.z, m2.z, m2.w * m2.w)));
+        sq2 = warp_reduce_sum(sq2);
+        if (lane == 0) s_red2[warp] = sq2;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        g_wr_split_sq1[m][s] = s_red1[0] + s_red1[1];
+        if constexpr (HAS_OUT2) {
+            g_wr_split_sq2[m][s] = s_red2[0] + s_red2[1];
+        }
+    }
+}
+
+template <bool HAS_OUT2>
+__global__ __launch_bounds__(64)
+void wide_res_scale_split_h_k2_fp24_kernel(
+    const float* __restrict__ norm_w1,
+    float* __restrict__ out1,
+    const float* __restrict__ norm_w2,
+    float* __restrict__ out2,
+    int M, float eps)
+{
+    const int s   = static_cast<int>(blockIdx.x);
+    const int m   = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (m >= M) return;
+
+    float t1 = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kWrSplitHSlices; ++i) {
+        t1 += g_wr_split_sq1[m][i];
+    }
+    const float inv1 = rsqrtf(t1 / static_cast<float>(kWrSplitHH) + eps);
+    const int d4 = (s << 8) + (tid << 2);
+    const size_t tok_off = static_cast<size_t>(m) * static_cast<size_t>(kWrSplitHH);
+    const float4 v1 = *reinterpret_cast<const float4*>(out1 + tok_off + d4);
+    const float4 nw1 = norm_w1 ? *reinterpret_cast<const float4*>(norm_w1 + d4) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    *reinterpret_cast<float4*>(out1 + tok_off + d4) = make_float4(
+        v1.x * inv1 * nw1.x, v1.y * inv1 * nw1.y, v1.z * inv1 * nw1.z, v1.w * inv1 * nw1.w);
+    if constexpr (HAS_OUT2) {
+        float t2 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kWrSplitHSlices; ++i) {
+            t2 += g_wr_split_sq2[m][i];
+        }
+        const float inv2 = rsqrtf(t2 / static_cast<float>(kWrSplitHH) + eps);
+        const float4 v2 = *reinterpret_cast<const float4*>(out2 + tok_off + d4);
+        const float4 nw2 = norm_w2 ? *reinterpret_cast<const float4*>(norm_w2 + d4) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        *reinterpret_cast<float4*>(out2 + tok_off + d4) = make_float4(
+            v2.x * inv2 * nw2.x, v2.y * inv2 * nw2.y, v2.z * inv2 * nw2.z, v2.w * inv2 * nw2.w);
+    }
+}
+
+static inline bool wide_res_split_h_enabled() noexcept {
+    static const bool en = []() {
+        const char* s = hf::env::get("NEFON_WIDE_RES_SPLIT_H");
+        return (s && s[0] != '\0' && s[0] != '0');
+    }();
+    return en;
+}
+
 __global__ __launch_bounds__(256)
 void wide_res_write_and_dual_read_rmsnorm_fp24_kernel(
     uint16_t* __restrict__ streams_hi,
@@ -16328,6 +16535,15 @@ void launch_wide_res_read_rmsnorm_fp24(
         ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) &&
         (norm_w == nullptr || (reinterpret_cast<uintptr_t>(norm_w) & 15u) == 0u);
     if (aligned && H >= 128 && H <= 4096 && (H & 127) == 0) {
+        if (wide_res_split_h_enabled() && H == kWrSplitHH && num_res == kWrSplitHR &&
+            M >= 1 && M <= kWrSplitHMaxM && read_logit != nullptr && out != nullptr) {
+            const dim3 grid(kWrSplitHSlices, static_cast<unsigned int>(M));
+            wide_res_read_split_h_k1_fp24_kernel<<<grid, 64, 0, stream>>>(
+                streams_hi, streams_lo, read_logit, out, M);
+            wide_res_scale_split_h_k2_fp24_kernel<false><<<grid, 64, 0, stream>>>(
+                norm_w, out, nullptr, nullptr, M, eps);
+            return;
+        }
         if (H == 3072) {
             wide_res_read_rmsnorm_f4_fp24_kernel<3, false><<<M, 256, 0, stream>>>(
                 streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps);
@@ -16430,6 +16646,30 @@ void launch_wide_res_write_and_dual_read_rmsnorm_fp24(
         (out2 == nullptr || (reinterpret_cast<uintptr_t>(out2) & 15u) == 0u) &&
         (norm_w2 == nullptr || (reinterpret_cast<uintptr_t>(norm_w2) & 15u) == 0u);
     if (aligned && H >= 128 && H <= 4096 && (H & 127) == 0) {
+        if (wide_res_split_h_enabled() && H == kWrSplitHH && num_res == kWrSplitHR &&
+            M >= 1 && M <= kWrSplitHMaxM && write_logit != nullptr && retention_logit != nullptr) {
+            const bool has_out2 = (out2 != nullptr && read_logit2 != nullptr);
+            const bool no_alias =
+                (out1 != update && out1 != extra_update) &&
+                (!has_out2 || (out2 != update && out2 != extra_update && out2 != out1));
+            if (no_alias) {
+                const dim3 grid(kWrSplitHSlices, static_cast<unsigned int>(M));
+                if (has_out2) {
+                    wide_res_write_and_dual_read_split_h_k1_fp24_kernel<true><<<grid, 64, 0, stream>>>(
+                        streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
+                        max_forget, read_logit1, out1, read_logit2, out2, M);
+                    wide_res_scale_split_h_k2_fp24_kernel<true><<<grid, 64, 0, stream>>>(
+                        norm_w1, out1, norm_w2, out2, M, eps);
+                } else {
+                    wide_res_write_and_dual_read_split_h_k1_fp24_kernel<false><<<grid, 64, 0, stream>>>(
+                        streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
+                        max_forget, read_logit1, out1, nullptr, nullptr, M);
+                    wide_res_scale_split_h_k2_fp24_kernel<false><<<grid, 64, 0, stream>>>(
+                        norm_w1, out1, nullptr, nullptr, M, eps);
+                }
+                return;
+            }
+        }
         if (H == 3072) {
             wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<3, false><<<M, 256, 0, stream>>>(
                 streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,

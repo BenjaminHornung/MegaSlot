@@ -149,12 +149,29 @@ __host__ __device__ __forceinline__ uint16_t nemochonk_f32_to_bf16_bits(float f)
 
 // Tanh-clamped squared ReLU: (clamp_scale * tanh(max(0, v) / clamp_scale))^2.
 // Falls back to standard ReLU^2 when clamp_scale <= 0.
+// W40-C1: on HIP devices tanh(u) is evaluated as 1 - 2 * rcp(exp2(2*log2(e)*u) + 1) (v_exp_f32 +
+// v_rcp_f32 only, no v_div_*); max rel error vs tanhf is 1.1e-6. Host and CUDA keep the exact tanh.
 __host__ __device__ __forceinline__ float nemochonk_clamped_relu2(float v, float clamp_scale) noexcept {
     if (v <= 0.0f) {
         return 0.0f;
     }
     if (clamp_scale > 0.0f) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_exp2f) && __has_builtin(__builtin_amdgcn_rcpf)
+        // u = v * rcp(clamp_scale): no IEEE division. u > 40 saturates (2^-114.4 rounds away, so tanh is
+        // exactly 1.0f); selected rather than fminf so NaN still propagates like tanhf. |u| < 1/16 takes a
+        // 3-term series: the cancellation in 1 - 2*rcp(.) would amplify exp2's 1-ULP error to 8.2e-6.
+        // Keep token-identical to lora_clamped_relu2_scalar in nemochonk_runtime_lora.cuh.
+        const float u  = v * __builtin_amdgcn_rcpf(clamp_scale);
+        const float uc = (u > 40.0f) ? 40.0f : u;
+        float th;
+        if (uc < 0.0625f) {
+            const float z = uc * uc;
+            th = uc * (1.0f + z * (-0.333333333f + z * 0.133333333f));
+        } else {
+            th = 1.0f - 2.0f * __builtin_amdgcn_rcpf(__builtin_amdgcn_exp2f(uc * 2.8853900818f) + 1.0f);
+        }
+        const float t = clamp_scale * th;
+#elif defined(__CUDA_ARCH__)
         const float t = clamp_scale * tanhf(v / clamp_scale);
 #else
         const float t = clamp_scale * std::tanh(v / clamp_scale);

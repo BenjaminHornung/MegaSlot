@@ -1065,6 +1065,10 @@ inline const std::vector<Spec>& registry() {
                         "Wave-34: opt-in dynamic 3D V-Cache CCD0 thread affinity pinning for host worker pools (default 0)"),
         detail::mk_bool("NEFON_DEEPCONF_ALLOW_SINGLE", "0",
                         "Wave-34: allow DeepConf early-pruning on single-stream n=1 requests (default 0; persistent mode is always protected)"),
+        detail::mk_bool("NEFON_WIDE_RES_SPLIT_H", "0",
+                        "W40-B1: Split-H deterministic 2-kernel wide-res FP24 RMSNorm for M<=8 (default 0)"),
+        detail::mk_bool("NEFON_EXL3_MOE_W1_2N", "0",
+                        "W40-A1: 2-tile/warp (128B full-line) MoE W1 decode kernel (default 0)"),
     };
     return reg;
 }
