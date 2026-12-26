@@ -21394,11 +21394,14 @@ void launch_dsa_idx_score_topk_stream_impl(
         return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
     }();
     // R13-1 / R14-3: Opt-in wide Key-Outer StreamIndex prefill loop.
-    //   0/unset: OFF
+    //   0:       explicit opt-out (unset defaults to host-index auto below)
     //   1:       ON only when idx_k is in host memory OR total_pos >= 262144 (never slows VRAM <= 131K!)
     //   2:       Force ON for testing (even on VRAM <= 131K)
+    // W49: host idx_k must never fall into the K2 16-query-block host-scan path.
+    static const char* const ko_env = hf::env::get("NEFON_DSA_KEY_OUTER");
+    static const bool ko_unset = (!ko_env || !ko_env[0]);
     static const int key_outer_mode = []() {
-        const char* s = hf::env::get("NEFON_DSA_KEY_OUTER");
+        const char* s = ko_env;
         if (!s || !s[0] || s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F') {
             return 0;
         }
@@ -21528,17 +21531,24 @@ void launch_dsa_idx_score_topk_stream_impl(
     // plus the tail of d_scores_scratch and sizes B_K dynamically so M <= 512 completes in a
     // single idx_k sweep (eliminates the old M_group=320 -> 320+192 double sweep!).
     const int total_pos_ko = past_len + M;
+    const bool idx_k_in_host_mem = is_ptr_host_memory(idx_k_cache_bytes);
     bool skip_ko_for_k2 = false;
 #if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
     skip_ko_for_k2 = opus_k2::opus_k2_env_enabled() && (key_outer_mode != 2) &&
+                     !idx_k_in_host_mem &&
                      idx_int4 && idx_d == 128 && idx_h == 4 && d_row_lens == nullptr &&
                      (total_pos_ko > topk * 2) && (scores_buf_bytes >= opus_k2::kMaxScratchBytes);
 #endif
     const bool ko_eligible = !skip_ko_for_k2 &&
         ((key_outer_mode == 2) ||
-         (key_outer_mode == 1 && (total_pos_ko >= 262144 || is_ptr_host_memory(idx_k_cache_bytes))));
+         (key_outer_mode == 1 && (total_pos_ko >= 262144 || idx_k_in_host_mem)) ||
+         (ko_unset && idx_k_in_host_mem));
     if (ko_eligible && M >= 128 && total_pos_ko > kKeyOuterBK &&
         topk > 0 && topk <= DSA_STREAM_MAX_K_PUBLIC && d_row_lens == nullptr) {
+        static std::atomic<bool> w49_host_ko_logged{false};
+        if (idx_k_in_host_mem && !w49_host_ko_logged.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "[nemochonk] W49: host idx_k -> key-outer (K2 qblock host-scan disabled)\n");
+        }
         auto align256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
         DsaFastScratch* fast_sc_ko = get_dsa_fast_scratch(stream);
         if (fast_sc_ko != nullptr && fast_sc_ko->stream_run_keys[0] != nullptr) {
@@ -21714,6 +21724,7 @@ void launch_dsa_idx_score_topk_stream_impl(
     // Zero-dense-score K2 warm-tau candidate Top-K: groups are independent (tau comes from a key sample,
     // not from the previous group), with graceful streaming fallback if the buffer is too tight.
     if (opus_k2::opus_k2_env_enabled() && get_opus_k2_warm_tau_enabled() &&
+        !idx_k_in_host_mem &&
         idx_int4 && idx_d == 128 && idx_h == 4 && M > 8 &&
         d_row_lens == nullptr && (past_len + M) > topk * 2) {
         int k2_m_grp = 0;

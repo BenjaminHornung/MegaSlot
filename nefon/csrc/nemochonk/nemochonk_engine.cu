@@ -302,6 +302,7 @@ struct NemoChonkEngine::CpuMqaState {
     std::vector<avx512_mqa::LayerMqaScratch> scratches;
 #endif
     std::unique_ptr<hf::nemochonk::pageable_gather::GatherThreadPool> gather_pool;
+    std::unique_ptr<hf::nemochonk::mflashkv::PersistentSpinWorkerPool> mqa_spin_pool;
     hf::nemochonk::pageable_gather::PageableTiledGatherPlanner gather_planner;
     cudaEvent_t ev_tile_half[2] = {nullptr, nullptr};
     uint8_t* h_idx_layer_bounces = nullptr;      // contiguous num_layers * per_layer_bytes mapped pinned host RAM
@@ -330,6 +331,16 @@ struct NemoChonkEngine::CpuMqaState {
             gather_pool = std::make_unique<hf::nemochonk::pageable_gather::GatherThreadPool>(nt);
         }
         return gather_pool.get();
+    }
+    hf::nemochonk::mflashkv::PersistentSpinWorkerPool* ensure_mqa_spin_pool(int threads = 8, uint32_t spin_us = 200u) {
+        const size_t want_t = static_cast<size_t>(std::clamp(threads, 1, 32));
+        if (!mqa_spin_pool || mqa_spin_pool->num_threads() < want_t) {
+            const size_t nt = mqa_spin_pool ? std::max(want_t, mqa_spin_pool->num_threads()) : want_t;
+            mqa_spin_pool = std::make_unique<hf::nemochonk::mflashkv::PersistentSpinWorkerPool>(nt, spin_us);
+        } else {
+            mqa_spin_pool->set_spin_us(spin_us);
+        }
+        return mqa_spin_pool.get();
     }
     void ensure_tile_events() {
         for (int i = 0; i < 2; ++i) {
@@ -3084,7 +3095,7 @@ void NemoChonkEngine::init_seg8m_graphs_if_enabled() {
     seg8m_ranges_.clear();
     seg8m_captured_ = 0;
     seg8m_launches_ = 0;
-    seg8m_graphs_enabled_ = resolve_bool_env("NEFON_8M_SEGMENT_GRAPHS", false);
+    seg8m_graphs_enabled_ = resolve_bool_env("NEFON_8M_SEGMENT_GRAPHS", true);
     if (!seg8m_graphs_enabled_) {
         return;
     }
@@ -3767,6 +3778,19 @@ void NemoChonkEngine::release() {
     mslot_v3_lora_ = false;
     lazy_kv_pool_.release_all_chunks();
     lazy_idx_pool_.release_all_chunks();
+    discard_all_pageable_append_rings();
+    release_pageable_append_ring();
+    if (h_dsa_kv_hot_) { (void)cudaFreeHost(h_dsa_kv_hot_); h_dsa_kv_hot_ = nullptr; }
+    d_dsa_kv_hot_ = nullptr;
+    d_dsa_idx_k_hot_ = nullptr;
+    hot_vram_tier_tokens_ = 0;
+    hot_vram_tier_active_ = false;
+    hot_vram_tier_spilled_ = false;
+    dsa_mqa_cpu_avx512_explicit_ = false;
+    dsa_kv_hot_layer_bytes_ = 0;
+    dsa_idx_k_hot_layer_bytes_ = 0;
+    dsa_kv_pageable_layer_bytes_ = 0;
+    dsa_idx_k_pageable_layer_bytes_ = 0;
     longctx_pageable_8m_active_ = false;
     pageable_kv_stage_bytes_ = 0;
     pageable_idx_stage_bytes_ = 0;
@@ -6760,6 +6784,59 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             d_dsa_idx_k_cache_ = arena_.alloc_typed<uint8_t>(dsa_idx_bytes_req, "dsa_idx_k_cache");
         }
 
+        // Wave-49A: Zero-sync append ring (kills 8x/step 1,312 B sync barrier on stride_reuse) +
+        // persistent spin window for CPU MQA/gather workers.
+        cpu_spin_us_ = std::clamp(resolve_int_env("NEFON_8M_CPU_SPIN_US", 200), 0, 2000);
+        init_pageable_append_ring();
+
+        // Wave-49A: Save full 8M pageable layer strides and allocate optional Hot-VRAM tier (default 0 opt-in).
+        dsa_kv_pageable_layer_bytes_ = dsa_kv_layer_bytes_;
+        dsa_idx_k_pageable_layer_bytes_ = dsa_idx_k_layer_bytes_;
+        hot_vram_tier_tokens_ = 0;
+        hot_vram_tier_active_ = false;
+        hot_vram_tier_spilled_ = false;
+        if (!batch_slab_mode_ && max_seq_len_ > 1048576 && dsa_kv_is_host_ && dsa_idx_is_host_ &&
+            idx_int4_ && num_indexer_layers_ > 0 && cfg_.num_dsa_layers > 0) {
+            const int req_hot = std::clamp(
+                resolve_int_env("NEFON_8M_HOT_VRAM_TIER_TOKENS", 0), 0, std::min(524288, max_seq_len_));
+            mflashkv::TwoTierHotStateMachine sm{};
+            const size_t reserve_for_step5 = (920ULL << 20);
+            const size_t arena_free_now =
+                (arena_.capacity() > arena_.used()) ? (arena_.capacity() - arena_.used()) : 0ULL;
+            const size_t pinned_already =
+                pageable_kv_bounce_bytes_ + pageable_idx_bounce_bytes_ +
+                (cpu_mqa_state_ ? cpu_mqa_state_->total_idx_layer_bounce_bytes() : 0ULL) + (128ULL << 20);
+            const int cand_hot = sm.arm(
+                max_seq_len_, req_hot, arena_free_now, reserve_for_step5,
+                dsa_idx_k_row_bytes_, dsa_kv_row_bytes_, num_indexer_layers_, cfg_.num_dsa_layers,
+                pinned_already, kWsl2ZeroCopyCapBytes, batch_slab_mode_);
+            if (cand_hot >= 65536) {
+                hot_vram_tier_tokens_ = cand_hot;
+                dsa_idx_k_hot_layer_bytes_ = size_t(cand_hot) * dsa_idx_k_row_bytes_;
+                dsa_kv_hot_layer_bytes_    = size_t(cand_hot) * dsa_kv_row_bytes_;
+                const size_t hot_idx_total = size_t(num_indexer_layers_) * dsa_idx_k_hot_layer_bytes_;
+                const size_t hot_kv_total  = size_t(cfg_.num_dsa_layers) * dsa_kv_hot_layer_bytes_;
+                d_dsa_idx_k_hot_ = arena_.alloc_typed<uint8_t>(hot_idx_total, "dsa_idx_k_hot_vram");
+                HF_CUDA_CHECK(cudaHostAlloc(&h_dsa_kv_hot_, hot_kv_total, cudaHostAllocMapped));
+                std::memset(h_dsa_kv_hot_, 0, hot_kv_total);
+                void* d_hot_kv_ptr = nullptr;
+                HF_CUDA_CHECK(cudaHostGetDevicePointer(&d_hot_kv_ptr, h_dsa_kv_hot_, 0));
+                d_dsa_kv_hot_ = static_cast<uint8_t*>(d_hot_kv_ptr);
+                // Pointer flip deferred until after Step 4.5 initializes spill-ready AVX-512 indexer/MQA state.
+                std::fprintf(stderr,
+                    "[nemochonk] W49A 2-Tier Hot-VRAM ARMED: hot_tokens=%d (idx_vram=%.1f MiB, kv_pinned=%.1f MiB, 0%% short-ctx hit)\n",
+                    hot_vram_tier_tokens_,
+                    double(hot_idx_total) / (1024.0 * 1024.0),
+                    double(hot_kv_total) / (1024.0 * 1024.0));
+                std::fflush(stderr);
+            } else if (req_hot > 0) {
+                std::fprintf(stderr,
+                    "[nemochonk] W49A 2-Tier Hot-VRAM auto-fallback to pure pageable (req=%d, arena_free=%.1f MiB)\n",
+                    req_hot, double(arena_free_now) / (1024.0 * 1024.0));
+                std::fflush(stderr);
+            }
+        }
+
         const size_t total_idx_layer_bounce =
             cpu_mqa_state_ ? cpu_mqa_state_->total_idx_layer_bounce_bytes() : 0ULL;
         const size_t total_pinned_bounce =
@@ -7108,6 +7185,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     {
 #if NEFON_ENGINE_HAS_AVX512_MQA_HDR
         const bool env_avx512_mqa = resolve_bool_env("NEFON_DSA_MQA_CPU_AVX512", longctx_pageable_8m_active_);
+        dsa_mqa_cpu_avx512_explicit_ =
+            (hf::env::get("NEFON_DSA_MQA_CPU_AVX512") != nullptr) &&
+            resolve_bool_env("NEFON_DSA_MQA_CPU_AVX512", false);
         uint8_t* const active_kv_host_ptr =
             h_dsa_kv_pageable_ ? h_dsa_kv_pageable_ : h_dsa_kv_cache_;
         const bool can_avx512_mqa =
@@ -7165,6 +7245,11 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 dsa_mqa_cpu_avx512_ ? "ON" : "OFF");
         }
         std::fflush(stderr);
+    }
+
+    // Wave-49A: Activate Hot-VRAM tier pointers AFTER Step 4.5 has initialized spill-ready AVX-512 state.
+    if (hot_vram_tier_tokens_ > 0 && d_dsa_idx_k_hot_ != nullptr && h_dsa_kv_hot_ != nullptr) {
+        activate_hot_vram_tier_pointers();
     }
 
     // Wire B: Opt-in Live GPU SID-Cache (SidBlockSummary288 in VRAM via cudaMalloc)
@@ -12733,8 +12818,377 @@ void NemoChonkEngine::log_and_reset_mflashkv_stats() noexcept {
     mflashkv_sylvester_l4_queries_ = 0;
 }
 
+void NemoChonkEngine::init_pageable_append_ring() {
+    release_pageable_append_ring();
+    if (dsa_kv_row_bytes_ == 0u) return;
+    const size_t kv_slot_bytes = static_cast<size_t>(kPageableAppendMaxM) * dsa_kv_row_bytes_;
+    const size_t kv_total =
+        static_cast<size_t>(kPageableAppendRingSlots) *
+        static_cast<size_t>(kPageableAppendMaxLayers) * kv_slot_bytes;
+    HF_CUDA_CHECK(cudaHostAlloc(&h_kv_append_ring_, kv_total, cudaHostAllocMapped));
+    std::memset(h_kv_append_ring_, 0, kv_total);
+    void* d_kv_ptr = nullptr;
+    HF_CUDA_CHECK(cudaHostGetDevicePointer(&d_kv_ptr, h_kv_append_ring_, 0));
+    d_kv_append_ring_ = static_cast<uint8_t*>(d_kv_ptr);
+
+    if (dsa_idx_k_row_bytes_ > 0u) {
+        const size_t idx_slot_bytes = static_cast<size_t>(kPageableAppendMaxM) * dsa_idx_k_row_bytes_;
+        const size_t idx_total =
+            static_cast<size_t>(kPageableAppendRingSlots) *
+            static_cast<size_t>(kPageableAppendMaxLayers) * idx_slot_bytes;
+        HF_CUDA_CHECK(cudaHostAlloc(&h_idx_append_ring_, idx_total, cudaHostAllocMapped));
+        std::memset(h_idx_append_ring_, 0, idx_total);
+        void* d_idx_ptr = nullptr;
+        HF_CUDA_CHECK(cudaHostGetDevicePointer(&d_idx_ptr, h_idx_append_ring_, 0));
+        d_idx_append_ring_ = static_cast<uint8_t*>(d_idx_ptr);
+    }
+
+    for (int s = 0; s < kPageableAppendRingSlots; ++s) {
+        for (int q = 0; q < kPageableAppendMaxLayers; ++q) {
+            HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_append_ring_[s][q], cudaEventDisableTiming));
+            append_ring_meta_[s][q] = {};
+        }
+    }
+    std::memset(append_ring_cursor_, 0, sizeof(append_ring_cursor_));
+}
+
+void NemoChonkEngine::release_pageable_append_ring() noexcept {
+    discard_all_pageable_append_rings();
+    for (int s = 0; s < kPageableAppendRingSlots; ++s) {
+        for (int q = 0; q < kPageableAppendMaxLayers; ++q) {
+            if (ev_append_ring_[s][q]) {
+                (void)cudaEventDestroy(ev_append_ring_[s][q]);
+                ev_append_ring_[s][q] = nullptr;
+            }
+        }
+    }
+    if (h_kv_append_ring_) {
+        (void)cudaFreeHost(h_kv_append_ring_);
+        h_kv_append_ring_ = nullptr;
+    }
+    d_kv_append_ring_ = nullptr;
+    if (h_idx_append_ring_) {
+        (void)cudaFreeHost(h_idx_append_ring_);
+        h_idx_append_ring_ = nullptr;
+    }
+    d_idx_append_ring_ = nullptr;
+}
+
+void NemoChonkEngine::flush_pageable_append_slot_locked(int slot, int qo) noexcept {
+    if (slot < 0 || slot >= kPageableAppendRingSlots || qo < 0 || qo >= kPageableAppendMaxLayers) return;
+    PageableAppendMeta& meta = append_ring_meta_[slot][qo];
+    if (!meta.active) return;
+    if (ev_append_ring_[slot][qo]) {
+        (void)cudaEventSynchronize(ev_append_ring_[slot][qo]);
+    }
+    const size_t linear = static_cast<size_t>(slot) * static_cast<size_t>(kPageableAppendMaxLayers) +
+                          static_cast<size_t>(qo);
+    if (meta.has_kv && meta.h_kv_layer && h_kv_append_ring_ && meta.M > 0) {
+        const size_t slot_bytes = static_cast<size_t>(kPageableAppendMaxM) * dsa_kv_row_bytes_;
+        std::memcpy(
+            meta.h_kv_layer + static_cast<size_t>(meta.dst_past) * dsa_kv_row_bytes_,
+            h_kv_append_ring_ + linear * slot_bytes,
+            static_cast<size_t>(meta.M) * dsa_kv_row_bytes_);
+    }
+    if (meta.has_idx && meta.h_idx_layer && h_idx_append_ring_ && meta.M > 0) {
+        const size_t slot_bytes = static_cast<size_t>(kPageableAppendMaxM) * dsa_idx_k_row_bytes_;
+        std::memcpy(
+            meta.h_idx_layer + static_cast<size_t>(meta.dst_past) * dsa_idx_k_row_bytes_,
+            h_idx_append_ring_ + linear * slot_bytes,
+            static_cast<size_t>(meta.M) * dsa_idx_k_row_bytes_);
+        if (cpu_mqa_state_ && meta.idx_o >= 0 &&
+            static_cast<size_t>(meta.idx_o) < cpu_mqa_state_->pageable_idx_bounce_valid_rows_.size()) {
+            int& valid = cpu_mqa_state_->pageable_idx_bounce_valid_rows_[static_cast<size_t>(meta.idx_o)];
+            if (meta.dst_past < valid) valid = 0;
+        }
+    }
+    meta = {};
+}
+
+void NemoChonkEngine::flush_pageable_append_layer(int qo) noexcept {
+    if (qo < 0 || qo >= kPageableAppendMaxLayers) return;
+    std::lock_guard<std::mutex> lk(append_ring_mtx_);
+    for (int step = 0; step < kPageableAppendRingSlots; ++step) {
+        const int slot = static_cast<int>((append_ring_cursor_[qo] + static_cast<uint32_t>(step)) &
+                                          static_cast<uint32_t>(kPageableAppendRingSlots - 1));
+        flush_pageable_append_slot_locked(slot, qo);
+    }
+}
+
+void NemoChonkEngine::flush_all_pageable_append_rings() noexcept {
+    std::lock_guard<std::mutex> lk(append_ring_mtx_);
+    for (int q = 0; q < kPageableAppendMaxLayers; ++q) {
+        for (int step = 0; step < kPageableAppendRingSlots; ++step) {
+            const int slot = static_cast<int>((append_ring_cursor_[q] + static_cast<uint32_t>(step)) &
+                                              static_cast<uint32_t>(kPageableAppendRingSlots - 1));
+            flush_pageable_append_slot_locked(slot, q);
+        }
+    }
+}
+
+void NemoChonkEngine::discard_all_pageable_append_rings() noexcept {
+    std::lock_guard<std::mutex> lk(append_ring_mtx_);
+    for (int s = 0; s < kPageableAppendRingSlots; ++s) {
+        for (int q = 0; q < kPageableAppendMaxLayers; ++q) {
+            append_ring_meta_[s][q] = {};
+        }
+    }
+    std::memset(append_ring_cursor_, 0, sizeof(append_ring_cursor_));
+}
+
+void NemoChonkEngine::activate_hot_vram_tier_pointers() noexcept {
+    if (hot_vram_tier_tokens_ <= 0 || !d_dsa_idx_k_hot_ || !h_dsa_kv_hot_ || !d_dsa_kv_hot_) return;
+    hot_vram_tier_active_  = true;
+    hot_vram_tier_spilled_ = false;
+    dsa_idx_is_host_       = false;
+    d_dsa_idx_k_cache_     = d_dsa_idx_k_hot_;
+    h_dsa_idx_k_cache_     = nullptr;
+    h_dsa_kv_cache_        = h_dsa_kv_hot_;
+    d_dsa_kv_cache_        = d_dsa_kv_hot_;
+    dsa_kv_layer_bytes_    = dsa_kv_hot_layer_bytes_;
+    dsa_idx_k_layer_bytes_ = dsa_idx_k_hot_layer_bytes_;
+}
+
+void NemoChonkEngine::activate_pageable_8m_pointers() noexcept {
+    hot_vram_tier_active_  = false;
+    hot_vram_tier_spilled_ = true;
+    dsa_idx_is_host_       = true;
+    d_dsa_idx_k_cache_     = nullptr;
+    h_dsa_idx_k_cache_     = nullptr;
+    h_dsa_kv_cache_        = nullptr;
+    d_dsa_kv_cache_        = nullptr;
+    dsa_kv_layer_bytes_    = dsa_kv_pageable_layer_bytes_;
+    dsa_idx_k_layer_bytes_ = dsa_idx_k_pageable_layer_bytes_;
+}
+
+void NemoChonkEngine::maybe_spill_hot_tier_to_pageable(int needed_end) {
+    if (!hot_vram_tier_active_ || needed_end <= hot_vram_tier_tokens_) return;
+    spill_hot_tier_to_pageable(cur_pos_);
+}
+
+void NemoChonkEngine::spill_hot_tier_to_pageable(int valid_rows) {
+    if (!hot_vram_tier_active_) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    mflashkv_drain_all_lookahead();
+    flush_all_pageable_append_rings();
+    wait_clear_kv_prefetch();
+    if (stream_) HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    const int n_rows = std::clamp(valid_rows, 0, hot_vram_tier_tokens_);
+    if (!cpu_mqa_state_) cpu_mqa_state_ = std::make_unique<CpuMqaState>();
+    auto* pool = cpu_mqa_state_->ensure_mqa_spin_pool(
+        std::max(1, dsa_idx_cpu_threads_), static_cast<uint32_t>(std::max(0, cpu_spin_us_)));
+
+    const auto t_kv0 = std::chrono::steady_clock::now();
+    if (n_rows > 0 && h_dsa_kv_hot_ && h_dsa_kv_pageable_) {
+        constexpr int kStripeRows = 4096;
+        const int stripes_per_l = (n_rows + kStripeRows - 1) / kStripeRows;
+        const size_t total_jobs = static_cast<size_t>(cfg_.num_dsa_layers) * static_cast<size_t>(stripes_per_l);
+        struct KvCopyCtx {
+            const uint8_t* src;
+            uint8_t* dst;
+            size_t src_lbytes, dst_lbytes, rbytes;
+            int n_rows, stripes_per_l;
+        } ctx{h_dsa_kv_hot_, h_dsa_kv_pageable_, dsa_kv_hot_layer_bytes_,
+              dsa_kv_pageable_layer_bytes_, dsa_kv_row_bytes_, n_rows, stripes_per_l};
+        pool->dispatch_range(total_jobs, [](void* raw, size_t /*wid*/, size_t beg, size_t end) {
+            constexpr int kStripeRows = 4096;
+            const auto& c = *static_cast<const KvCopyCtx*>(raw);
+            for (size_t j = beg; j < end; ++j) {
+                const int qo = static_cast<int>(j / static_cast<size_t>(c.stripes_per_l));
+                const int st = static_cast<int>(j % static_cast<size_t>(c.stripes_per_l));
+                const int r0 = st * kStripeRows;
+                const int rc = std::min(kStripeRows, c.n_rows - r0);
+                if (rc <= 0) continue;
+                std::memcpy(
+                    c.dst + static_cast<size_t>(qo) * c.dst_lbytes + static_cast<size_t>(r0) * c.rbytes,
+                    c.src + static_cast<size_t>(qo) * c.src_lbytes + static_cast<size_t>(r0) * c.rbytes,
+                    static_cast<size_t>(rc) * c.rbytes);
+            }
+        }, &ctx);
+    }
+    const auto t_kv1 = std::chrono::steady_clock::now();
+
+    if (n_rows > 0 && d_dsa_idx_k_hot_ && h_dsa_idx_k_pageable_ && h_pageable_idx_bounce_) {
+        const int chunk_rows = std::max(1, pageable_idx_bounce_rows_);
+        cudaStream_t copy_s = kv_stage_stream_ ? kv_stage_stream_ : stream_;
+        for (int idx_o = 0; idx_o < num_indexer_layers_; ++idx_o) {
+            const uint8_t* d_src_l = d_dsa_idx_k_hot_ + static_cast<size_t>(idx_o) * dsa_idx_k_hot_layer_bytes_;
+            uint8_t* h_dst_l = h_dsa_idx_k_pageable_ + static_cast<size_t>(idx_o) * dsa_idx_k_pageable_layer_bytes_;
+            for (int r0 = 0; r0 < n_rows; r0 += chunk_rows) {
+                const int rc = std::min(chunk_rows, n_rows - r0);
+                const size_t bytes = static_cast<size_t>(rc) * dsa_idx_k_row_bytes_;
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    h_pageable_idx_bounce_, d_src_l + static_cast<size_t>(r0) * dsa_idx_k_row_bytes_,
+                    bytes, cudaMemcpyDeviceToHost, copy_s));
+                HF_CUDA_CHECK(cudaStreamSynchronize(copy_s));
+                std::memcpy(h_dst_l + static_cast<size_t>(r0) * dsa_idx_k_row_bytes_, h_pageable_idx_bounce_, bytes);
+            }
+        }
+    }
+    const auto t_idx1 = std::chrono::steady_clock::now();
+
+    activate_pageable_8m_pointers();
+
+    if (n_rows > 0 && dsa_idx_cpu_avx512_ && h_dsa_idx_k_pageable_ && !cpu_idx_summaries_.empty()) {
+        const int32_t blk_sz = avx512_idx::kBlockSize;
+        const int32_t n_full = n_rows / blk_sz;
+        if (n_full > 0) {
+            struct SumCtx {
+                NemoChonkEngine* self;
+                int32_t n_rows, n_full, blk_sz;
+            } sctx{this, n_rows, n_full, blk_sz};
+            pool->dispatch_range(
+                static_cast<size_t>(num_indexer_layers_) * static_cast<size_t>(n_full),
+                [](void* raw, size_t /*wid*/, size_t beg, size_t end) {
+                    auto& c = *static_cast<SumCtx*>(raw);
+                    auto* eng = c.self;
+                    for (size_t j = beg; j < end; ++j) {
+                        const int idx_o = static_cast<int>(j / static_cast<size_t>(c.n_full));
+                        const int32_t blk = static_cast<int32_t>(j % static_cast<size_t>(c.n_full));
+                        const uint8_t* h_l = eng->h_dsa_idx_k_pageable_ +
+                                             static_cast<size_t>(idx_o) * eng->dsa_idx_k_pageable_layer_bytes_;
+                        avx512_idx::build_block_summary_i4(
+                            h_l, c.n_rows, blk, c.blk_sz,
+                            eng->cpu_idx_summaries_[static_cast<size_t>(idx_o)][static_cast<size_t>(blk)],
+                            /*is_vaulted=*/false);
+                    }
+                }, &sctx);
+            for (int idx_o = 0; idx_o < num_indexer_layers_; ++idx_o) {
+                cpu_idx_built_blocks_at(idx_o, 0) = n_full;
+            }
+        }
+    }
+    const auto t_sum1 = std::chrono::steady_clock::now();
+
+    if (n_rows >= 16 && mflashkv_enabled_ && h_dsa_idx_k_pageable_ && !mflashkv_indexes_.empty()) {
+        const int n_pg = n_rows / static_cast<int>(mflashkv::kTokensPerPage);
+        struct MfCtx {
+            NemoChonkEngine* self;
+            int n_pg;
+        } mctx{this, n_pg};
+        pool->dispatch_range(
+            static_cast<size_t>(cfg_.num_dsa_layers) * static_cast<size_t>(n_pg),
+            [](void* raw, size_t /*wid*/, size_t beg, size_t end) {
+                auto& c = *static_cast<MfCtx*>(raw);
+                auto* eng = c.self;
+                constexpr int kPg = static_cast<int>(mflashkv::kTokensPerPage);
+                alignas(64) float keys[kPg * mflashkv::kIndexDim];
+                alignas(64) float centroid[mflashkv::kIndexDim];
+                for (size_t j = beg; j < end; ++j) {
+                    const int qo = static_cast<int>(j / static_cast<size_t>(c.n_pg));
+                    const int p  = static_cast<int>(j % static_cast<size_t>(c.n_pg));
+                    const int b_idx = (static_cast<size_t>(qo) < eng->mflashkv_dsa_block_idx_.size())
+                        ? eng->mflashkv_dsa_block_idx_[static_cast<size_t>(qo)] : -1;
+                    const int idx_o = (b_idx >= 0) ? eng->blk_indexer_ordinal_[static_cast<size_t>(b_idx)] : qo;
+                    if (idx_o < 0 || idx_o >= eng->num_indexer_layers_) continue;
+                    const size_t sl = eng->mflashkv_sl_idx(0, qo);
+                    if (sl >= eng->mflashkv_indexes_.size()) continue;
+                    const uint8_t* h_l = eng->h_dsa_idx_k_pageable_ +
+                                         static_cast<size_t>(idx_o) * eng->dsa_idx_k_pageable_layer_bytes_;
+                    std::memset(centroid, 0, sizeof(centroid));
+                    const size_t tok0 = static_cast<size_t>(p) * static_cast<size_t>(kPg);
+                    for (int t = 0; t < kPg; ++t) {
+                        float* dk = keys + static_cast<size_t>(t) * mflashkv::kIndexDim;
+                        vcache_wave2::dequant_idx_k_72b(h_l + (tok0 + static_cast<size_t>(t)) * eng->dsa_idx_k_row_bytes_, dk);
+                        for (size_t d = 0; d < mflashkv::kIndexDim; ++d) centroid[d] += dk[d];
+                    }
+                    constexpr float kInv16 = 1.0f / 16.0f;
+                    for (size_t d = 0; d < mflashkv::kIndexDim; ++d) centroid[d] *= kInv16;
+                    double max_dsq = 0.0;
+                    for (int t = 0; t < kPg; ++t) {
+                        const float* kf = keys + static_cast<size_t>(t) * mflashkv::kIndexDim;
+                        double dsq = 0.0;
+                        for (size_t d = 0; d < mflashkv::kIndexDim; ++d) {
+                            const double df = static_cast<double>(kf[d]) - static_cast<double>(centroid[d]);
+                            dsq += df * df;
+                        }
+                        if (dsq > max_dsq) max_dsq = dsq;
+                    }
+                    eng->mflashkv_indexes_[sl].set_from_f32(static_cast<size_t>(p), centroid, static_cast<float>(std::sqrt(max_dsq)));
+                }
+            }, &mctx);
+        for (int qo = 0; qo < cfg_.num_dsa_layers; ++qo) {
+            const size_t sl = mflashkv_sl_idx(0, qo);
+            if (sl < mflashkv_built_pages_.size()) mflashkv_built_pages_[sl] = n_pg;
+        }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    hot_tier_last_spill_ms_ = ms(t0, t1);
+    ++hot_tier_spill_count_;
+    std::fprintf(stderr,
+        "[nemochonk] W49A 2-Tier SPILL Hot-VRAM -> 8M Pageable: rows=%d kv_copy=%.1fms idx_d2h=%.1fms avx_sum=%.1fms mf_pages=%.1fms total=%.1fms\n",
+        n_rows, ms(t_kv0, t_kv1), ms(t_kv1, t_idx1), ms(t_idx1, t_sum1), ms(t_sum1, t1), hot_tier_last_spill_ms_);
+    std::fflush(stderr);
+}
+
+void NemoChonkEngine::mflashkv_start_lookahead_worker() {
+    mflashkv_stop_lookahead_worker();
+    {
+        std::lock_guard<std::mutex> lk(mflashkv_la_mtx_);
+        mflashkv_la_stop_ = false;
+        mflashkv_la_queue_.clear();
+        for (int q = 0; q < kMFlashMaxDsaLayers; ++q) {
+            mflashkv_issued_epoch_[q] = 0u;
+            mflashkv_done_epoch_[q].store(0u, std::memory_order_relaxed);
+        }
+    }
+    mflashkv_la_thread_ = std::thread([this]() {
+        for (;;) {
+            MFlashLookaheadJob job{};
+            {
+                std::unique_lock<std::mutex> lk(mflashkv_la_mtx_);
+                mflashkv_la_cv_.wait(lk, [&]() {
+                    return mflashkv_la_stop_ || !mflashkv_la_queue_.empty();
+                });
+                if (mflashkv_la_stop_ && mflashkv_la_queue_.empty()) return;
+                job = mflashkv_la_queue_.front();
+                mflashkv_la_queue_.pop_front();
+            }
+            mflashkv_execute_lookahead_job(job);
+            if (job.qo >= 0 && job.qo < kMFlashMaxDsaLayers) {
+                mflashkv_done_epoch_[job.qo].store(job.epoch, std::memory_order_release);
+                std::lock_guard<std::mutex> lk(mflashkv_la_mtx_);
+                mflashkv_la_done_cv_.notify_all();
+            }
+        }
+    });
+}
+
+void NemoChonkEngine::mflashkv_wait_layer_lookahead(int qo) noexcept {
+    if (!mflashkv_async_lookahead_ || qo < 0 || qo >= kMFlashMaxDsaLayers) return;
+    const uint64_t target = mflashkv_issued_epoch_[qo];
+    if (mflashkv_done_epoch_[qo].load(std::memory_order_acquire) >= target) return;
+    std::unique_lock<std::mutex> lk(mflashkv_la_mtx_);
+    mflashkv_la_done_cv_.wait(lk, [&]() {
+        return mflashkv_done_epoch_[qo].load(std::memory_order_acquire) >= target || mflashkv_la_stop_;
+    });
+}
+
+void NemoChonkEngine::mflashkv_drain_all_lookahead() noexcept {
+    if (!mflashkv_async_lookahead_) return;
+    for (int q = 0; q < kMFlashMaxDsaLayers; ++q) {
+        mflashkv_wait_layer_lookahead(q);
+    }
+}
+
+void NemoChonkEngine::mflashkv_stop_lookahead_worker() noexcept {
+    {
+        std::lock_guard<std::mutex> lk(mflashkv_la_mtx_);
+        mflashkv_la_stop_ = true;
+    }
+    mflashkv_la_cv_.notify_all();
+    if (mflashkv_la_thread_.joinable()) {
+        mflashkv_la_thread_.join();
+    }
+}
+
 void NemoChonkEngine::reset_mflashkv_state() noexcept {
+    mflashkv_drain_all_lookahead();
     if (!mflashkv_enabled_) return;
+    std::lock_guard<std::mutex> clk(mflashkv_cache_mtx_);
     for (size_t q = 0u; q < mflashkv_pending_.size(); ++q) {
         if (mflashkv_pending_[q] && mflashkv_ioq_) {
             (void)mflashkv_ioq_->wait_batch(mflashkv_pending_[q], 1200.0);
@@ -12750,7 +13204,18 @@ void NemoChonkEngine::reset_mflashkv_state() noexcept {
 
 void NemoChonkEngine::release_mflashkv() noexcept {
     reset_mflashkv_state();
+    mflashkv_stop_lookahead_worker();
     log_and_reset_mflashkv_stats();
+    for (int q = 0; q < kMFlashMaxDsaLayers; ++q) {
+        if (ev_mflashkv_src_[q]) {
+            (void)cudaEventDestroy(ev_mflashkv_src_[q]);
+            ev_mflashkv_src_[q] = nullptr;
+        }
+        if (h_mflashkv_src_ring_[q]) {
+            (void)cudaFreeHost(h_mflashkv_src_ring_[q]);
+            h_mflashkv_src_ring_[q] = nullptr;
+        }
+    }
     mflashkv_ioq_.reset();
     mflashkv_nvme_.reset();
     mflashkv_cache_.reset();
@@ -12883,11 +13348,18 @@ void NemoChonkEngine::init_mflashkv_if_enabled() {
     }
 
     mflashkv_enabled_ = true;
+    mflashkv_async_lookahead_ = resolve_bool_env("NEFON_MFLASHKV_ASYNC_PREFETCH", true);
+    for (size_t q = 0u; q < std::min<size_t>(n_dsa, static_cast<size_t>(kMFlashMaxDsaLayers)); ++q) {
+        if (cudaEventCreateWithFlags(&ev_mflashkv_src_[q], cudaEventDisableTiming) != cudaSuccess) {
+            ev_mflashkv_src_[q] = nullptr;
+        }
+    }
     const double idx_mib = double(n_sl * pages_per_layer * mflashkv::kIndexEntryBytes) / (1024.0 * 1024.0);
     std::fprintf(stderr,
-        "[nemochonk] NEFON_MFLASHKV_ENABLE=1 enabled (cache=%d MiB / %zu pages, tier=%s, idx=%.2f MiB, slots=%d, layers=%zu, pages/slot_layer=%zu)\n",
+        "[nemochonk] NEFON_MFLASHKV_ENABLE=1 enabled (cache=%d MiB / %zu pages, tier=%s, idx=%.2f MiB, slots=%d, layers=%zu, pages/slot_layer=%zu, async_la=%d)\n",
         mflashkv_cache_mib_, cache_pages,
-        nvme_ok ? "nvme" : "ddr5", idx_mib, mflashkv_num_slots_, n_dsa, pages_per_layer);
+        nvme_ok ? "nvme" : "ddr5", idx_mib, mflashkv_num_slots_, n_dsa, pages_per_layer,
+        mflashkv_async_lookahead_ ? 1 : 0);
 
     if (const char* wp = hf::env::get("NEFON_MFLASHKV_L4_WQ_PATH"); wp && wp[0] != '\0') {
         mflashkv_l4_wq_path_ = wp;
@@ -12941,6 +13413,17 @@ void NemoChonkEngine::init_mflashkv_if_enabled() {
                     h_mflashkv_src_pinned_ = nullptr;
                     norm_ok = false;
                 }
+                if (norm_ok && mflashkv_async_lookahead_) {
+                    for (size_t q = 0u; q < std::min<size_t>(n_dsa, static_cast<size_t>(kMFlashMaxDsaLayers)); ++q) {
+                        if (cudaHostAlloc(&h_mflashkv_src_ring_[q],
+                                          src_cap_rows * static_cast<size_t>(cfg_.dim) * sizeof(float),
+                                          cudaHostAllocDefault) != cudaSuccess) {
+                            h_mflashkv_src_ring_[q] = nullptr;
+                            norm_ok = false;
+                            break;
+                        }
+                    }
+                }
                 if (!norm_ok) {
                     std::fprintf(stderr,
                         "[nemochonk] mflashkv_sylvester_l4 disabled: host norm/pinned buffer init failed\n");
@@ -12961,6 +13444,9 @@ void NemoChonkEngine::init_mflashkv_if_enabled() {
                 }
             }
         }
+    }
+    if (mflashkv_enabled_ && mflashkv_async_lookahead_) {
+        mflashkv_start_lookahead_worker();
     }
     std::fflush(stderr);
 }
@@ -13035,11 +13521,130 @@ inline void mflashkv_wht128_host_inplace(float x[128]) noexcept {
 }
 } // namespace
 
+void NemoChonkEngine::mflashkv_execute_lookahead_job(const MFlashLookaheadJob& job) noexcept {
+    if (job.use_sylvester && job.qo >= 0 && job.qo < kMFlashMaxDsaLayers && ev_mflashkv_src_[job.qo] != nullptr) {
+        for (int spin = 0; spin < 256; ++spin) {
+            const cudaError_t qerr = cudaEventQuery(ev_mflashkv_src_[job.qo]);
+            if (qerr == cudaSuccess) break;
+            if (qerr != cudaErrorNotReady) return;
+            std::this_thread::yield();
+        }
+        if (cudaEventSynchronize(ev_mflashkv_src_[job.qo]) != cudaSuccess) return;
+    }
+    if (!mflashkv_enabled_ || job.qo < 0 || job.qo >= cfg_.num_dsa_layers) return;
+    flush_pageable_append_layer(job.qo);
+
+    std::lock_guard<std::mutex> clk(mflashkv_cache_mtx_);
+    const size_t qo_u = static_cast<size_t>(job.qo);
+    const float* nw = (qo_u < mflashkv_l4_q_norm_w_.size() && !mflashkv_l4_q_norm_w_[qo_u].empty())
+        ? mflashkv_l4_q_norm_w_[qo_u].data() : nullptr;
+    const float* nb = (qo_u < mflashkv_l4_q_norm_b_.size() && !mflashkv_l4_q_norm_b_[qo_u].empty())
+        ? mflashkv_l4_q_norm_b_[qo_u].data() : nullptr;
+    mflashkv::ParallelDispatchHook hook{};
+    if (cpu_mqa_state_) {
+        auto* pool = cpu_mqa_state_->ensure_gather_pool(8);
+        hook.fn = [](void* u, size_t cnt, size_t mc, mflashkv::ParallelTaskFn fn, void* tc) {
+            static_cast<hf::nemochonk::pageable_gather::GatherThreadPool*>(u)->dispatch_raw(cnt, mc, fn, tc);
+        };
+        hook.user_ctx = pool;
+        hook.max_threads = std::max<size_t>(1u, pool->num_threads());
+    }
+    float* const h_src_base = (job.use_sylvester && job.qo < kMFlashMaxDsaLayers && h_mflashkv_src_ring_[job.qo])
+        ? h_mflashkv_src_ring_[job.qo] : nullptr;
+
+    uint32_t seen_slots = 0u;
+    const int iter_end = job.batched_slots ? std::min(job.M, 8) : 1;
+    for (int m = iter_end - 1; m >= 0; --m) {
+        const int slot_id = job.batched_slots ? job.slot_ids[m] : 0;
+        if (slot_id < 0 || slot_id >= mflashkv_num_slots_) continue;
+        const uint32_t smask = (slot_id < 32) ? (1u << slot_id) : 0u;
+        if (smask != 0u && (seen_slots & smask) != 0u) continue;
+        seen_slots |= smask;
+
+        const int eff_past = job.batched_slots ? std::max(0, job.row_lens[m] - 1) : job.past_len;
+        if (eff_past < 4096) continue;
+        const int slab_base = batch_slab_mode_ ? (slot_id * slot_slab_cap_) : 0;
+        const size_t sl = mflashkv_sl_idx(slot_id, job.qo);
+        if (sl >= mflashkv_indexes_.size()) continue;
+        if (!job.use_sylvester && mflashkv_has_last_q_[sl] == 0u) continue;
+
+        if (mflashkv_pending_[sl]) {
+            (void)mflashkv_ioq_->wait_batch(mflashkv_pending_[sl], 1200.0);
+            mflashkv_pending_[sl].reset();
+        }
+        if (!mflashkv_pref_pins_[sl].empty()) {
+            mflashkv_cache_->unpin_batch(mflashkv_pref_pins_[sl].data(), mflashkv_pref_pins_[sl].size());
+            mflashkv_pref_pins_[sl].clear();
+        }
+
+        mflashkv_build_layer_pages(job.qo, job.idx_o, eff_past, eff_past, slot_id, slab_base);
+        const size_t active_pages = static_cast<size_t>(mflashkv_built_pages_[sl]);
+        if (active_pages < 64u) continue;
+
+        alignas(64) float q_sylvester[mflashkv::kSylvesterOutDim];
+        const float uniform_w4[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+        const float* q4_use = mflashkv_last_q4_.data() + sl * 4u * mflashkv::kIndexDim;
+        const float* w4_use = mflashkv_last_w4_.data() + sl * 4u;
+        if (job.use_sylvester && h_src_base != nullptr) {
+            const int src_row = (m < job.copy_rows) ? m : 0;
+            float* h_row = h_src_base + static_cast<size_t>(src_row) * static_cast<size_t>(cfg_.dim);
+            apply_layernorm_f32_host(h_row, 1, cfg_.dim, nw, nb, cfg_.dsa_norm_eps);
+            if (!mflashkv_sylvester_l4_->predict_l4_query(job.qo, h_row, q_sylvester)) {
+                continue;
+            }
+            if (idx_int4_) {
+                for (int h = 0; h < 4; ++h) {
+                    mflashkv_wht128_host_inplace(q_sylvester + h * 128);
+                }
+            }
+            q4_use = q_sylvester;
+            if (mflashkv_has_last_q_[sl] == 0u) {
+                w4_use = uniform_w4;
+            }
+            ++mflashkv_sylvester_l4_queries_;
+        }
+
+        const size_t budget_p = std::min<size_t>(mflashkv_pred_->current_budget(qo_u), mflashkv_resel_ids_.size());
+        mflashkv_pref_ids_[sl].resize(budget_p);
+        const size_t n_pref = mflashkv_pred_->scan_top_pages_relu_4head(
+            mflashkv_indexes_[sl], active_pages, q4_use, w4_use, budget_p,
+            mflashkv_pref_ids_[sl].data(), vcache_alpha_, hook);
+        mflashkv_pref_ids_[sl].resize(n_pref);
+
+        mflashkv_fetch_ids_[sl].clear();
+        mflashkv_fetch_dsts_[sl].clear();
+        mflashkv_pref_pins_[sl].reserve(n_pref);
+        for (size_t i = 0u; i < n_pref; ++i) {
+            const uint32_t pid = mflashkv_pref_ids_[sl][i];
+            bool hit = false;
+            const uint32_t c_slot = mflashkv_cache_->reserve_slot(
+                mflashkv::make_slot_page_key(static_cast<uint32_t>(slot_id), static_cast<uint32_t>(job.qo), pid),
+                /*pin=*/true, &hit);
+            if (c_slot == mflashkv::kInvalidSlot) continue;
+            mflashkv_pref_pins_[sl].push_back(c_slot);
+            ++mflashkv_cache_lookups_;
+            if (hit) {
+                ++mflashkv_cache_hits_;
+            } else {
+                mflashkv_fetch_ids_[sl].push_back(pid);
+                mflashkv_fetch_dsts_[sl].push_back(mflashkv_cache_->page_ptr(c_slot));
+            }
+        }
+        if (!mflashkv_fetch_ids_[sl].empty()) {
+            mflashkv_pending_[sl] = mflashkv_ioq_->submit_batch(
+                mflashkv_fetch_ids_[sl].data(),
+                mflashkv_fetch_dsts_[sl].data(),
+                mflashkv_fetch_ids_[sl].size(),
+                mflashkv_read_fns_[sl]);
+        }
+    }
+}
+
 void NemoChonkEngine::mflashkv_maybe_issue_lookahead(
     int cur_block_idx, int M, int past_len,
     const int32_t* slot_ids, const int32_t* row_lens) noexcept
 {
-    if (!mflashkv_enabled_ || !longctx_pageable_8m_active_ || M < 1 || M > 8) {
+    if (!mflashkv_enabled_ || !pageable_8m_runtime_active() || M < 1 || M > 8) {
         return;
     }
     const bool batched_slots = (slot_ids != nullptr && row_lens != nullptr && batch_slab_mode_);
@@ -13049,7 +13654,9 @@ void NemoChonkEngine::mflashkv_maybe_issue_lookahead(
 
     const bool use_sylvester = mflashkv_sylvester_l4_ && mflashkv_sylvester_l4_->loaded() &&
                                (M <= std::max(4, mflashkv_num_slots_)) &&
-                               (h_mflashkv_src_pinned_ != nullptr) && (d_mixed_ != nullptr);
+                               (d_mixed_ != nullptr) &&
+                               ((mflashkv_async_lookahead_ && h_mflashkv_src_ring_[0] != nullptr) ||
+                                (h_mflashkv_src_pinned_ != nullptr));
     int qo = -1;
     int target_b = -1;
     if (use_sylvester) {
@@ -13073,8 +13680,42 @@ void NemoChonkEngine::mflashkv_maybe_issue_lookahead(
         return;
     }
 
-    // Single D2H copy + single stream sync for all active rows (e.g. 4 x 3072 x 4 B = 48 KiB at B=4).
     const int copy_rows = batched_slots ? std::min(M, mflashkv_num_slots_) : 1;
+    if (mflashkv_async_lookahead_ && qo < kMFlashMaxDsaLayers && mflashkv_la_thread_.joinable()) {
+        mflashkv_wait_layer_lookahead(qo);
+        const bool ring_ok = use_sylvester && (h_mflashkv_src_ring_[qo] != nullptr) && (ev_mflashkv_src_[qo] != nullptr);
+        if (ring_ok) {
+            const size_t h_bytes = static_cast<size_t>(copy_rows) * static_cast<size_t>(cfg_.dim) * sizeof(float);
+            if (cudaMemcpyAsync(h_mflashkv_src_ring_[qo], d_mixed_, h_bytes,
+                                cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+                cudaEventRecord(ev_mflashkv_src_[qo], stream_) != cudaSuccess) {
+                return;
+            }
+        }
+        MFlashLookaheadJob job{};
+        job.qo = qo;
+        job.idx_o = idx_o;
+        job.M = M;
+        job.past_len = past_len;
+        job.copy_rows = copy_rows;
+        job.use_sylvester = ring_ok;
+        job.batched_slots = batched_slots;
+        if (batched_slots) {
+            for (int m = 0; m < std::min(M, 8); ++m) {
+                job.slot_ids[m] = slot_ids[m];
+                job.row_lens[m] = row_lens[m];
+            }
+        }
+        job.epoch = ++mflashkv_issued_epoch_[qo];
+        {
+            std::lock_guard<std::mutex> lk(mflashkv_la_mtx_);
+            mflashkv_la_queue_.push_back(job);
+        }
+        mflashkv_la_cv_.notify_one();
+        return; // ZERO main-thread cudaStreamSynchronize!
+    }
+
+    // Legacy sync fallback (NEFON_MFLASHKV_ASYNC_PREFETCH=0)
     if (use_sylvester) {
         const size_t h_bytes = static_cast<size_t>(copy_rows) * static_cast<size_t>(cfg_.dim) * sizeof(float);
         if (cudaMemcpyAsync(h_mflashkv_src_pinned_, d_mixed_, h_bytes,
@@ -13083,6 +13724,7 @@ void NemoChonkEngine::mflashkv_maybe_issue_lookahead(
             return;
         }
     }
+    flush_pageable_append_layer(qo);
 
     const size_t qo_u = static_cast<size_t>(qo);
     const float* nw = (qo_u < mflashkv_l4_q_norm_w_.size() && !mflashkv_l4_q_norm_w_[qo_u].empty())
@@ -13195,11 +13837,14 @@ bool NemoChonkEngine::mflashkv_try_consume_layer(
     int slot, int slab_base, bool update_last_q) noexcept
 {
     (void)M;
-    if (!mflashkv_enabled_ || !longctx_pageable_8m_active_ || past_len < 4096 ||
+    if (!mflashkv_enabled_ || !pageable_8m_runtime_active() || past_len < 4096 ||
         qo < 0 || qo >= cfg_.num_dsa_layers ||
         !q4_f32 || !w4_f32 || !out_topk_ids || !out_cnt || topk_cap <= 0) {
         return false;
     }
+    mflashkv_wait_layer_lookahead(qo);
+    flush_pageable_append_layer(qo);
+    std::lock_guard<std::mutex> clk(mflashkv_cache_mtx_);
     const size_t sl = mflashkv_sl_idx(slot, qo);
     if (sl >= mflashkv_indexes_.size()) return false;
     const int causal_end = past_len + 1;
@@ -16732,6 +17377,23 @@ void NemoChonkEngine::reset_sequence() {
         destroy_mtp_graphs();
     }
     if (stream_) HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    discard_all_pageable_append_rings();
+    const bool was_spilled = hot_vram_tier_spilled_;
+    if (hot_vram_tier_tokens_ > 0 && d_dsa_idx_k_hot_ != nullptr && h_dsa_kv_hot_ != nullptr && !batch_slab_mode_) {
+        activate_hot_vram_tier_pointers();
+#ifdef __linux__
+        if (was_spilled) {
+            if (h_dsa_kv_pageable_ && dsa_kv_pageable_bytes_ > 0) {
+                (void)madvise(h_dsa_kv_pageable_, dsa_kv_pageable_bytes_, MADV_DONTNEED);
+            }
+            if (h_dsa_idx_k_pageable_ && dsa_idx_k_pageable_bytes_ > 0) {
+                (void)madvise(h_dsa_idx_k_pageable_, dsa_idx_k_pageable_bytes_, MADV_DONTNEED);
+            }
+        }
+#else
+        (void)was_spilled;
+#endif
+    }
 }
 
 bool NemoChonkEngine::rollback_last_verify(int consumed) {
@@ -16740,6 +17402,8 @@ bool NemoChonkEngine::rollback_last_verify(int consumed) {
     const int target_pos = last_verify_base_pos_ + 1 + consumed;
     if (target_pos == cur_pos_) return true;
     if (target_pos > cur_pos_) return false;
+    mflashkv_drain_all_lookahead();
+    flush_all_pageable_append_rings();
 
     mtp_row0_valid_pos_ = -1;
     mtp_row0_valid_tok_ = -1;
@@ -16761,7 +17425,7 @@ bool NemoChonkEngine::rollback_last_verify(int consumed) {
             d_last_trunk_hidden_, d_verify_hiddens_ + size_t(consumed) * size_t(cfg_.dim),
             size_t(cfg_.dim) * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
     }
-    if (dfly21_active_ && !longctx_pageable_8m_active_) {
+    if (dfly21_active_ && !pageable_8m_runtime_active()) {
         commit_dfly21_verify_row(consumed);
     }
 
@@ -17052,7 +17716,7 @@ void NemoChonkEngine::run_mixer(
                         const char* s = std::getenv("HF_EXL3_CUBLAS");
                         return s ? std::atoi(s) : 0;
                     }();
-                    if (gdp_4out_bf16_ && !longctx_pageable_8m_active_ && env_exl3_cublas == 0 && M >= 256 &&
+                    if (gdp_4out_bf16_ && !pageable_8m_runtime_active() && env_exl3_cublas == 0 && M >= 256 &&
                         !save_spec_hist && conv_hist == nullptr && ssm_hist == nullptr && CK == 4 &&
                         !audit_dumper_.enabled() &&
                         !(M >= 16 && runtime_lora_effective_active() && runtime_lora_max_rank_ > 0) &&
@@ -17492,8 +18156,8 @@ void NemoChonkEngine::run_mixer(
     const int D = cfg_.head_dim;
     const int n_heads = cfg_.n_heads;
     const float dsa_scale = 1.0f / std::sqrt(float(D));
-    const bool kv_pageable = (h_dsa_kv_pageable_ != nullptr) && dsa_kv_is_host_;
-    const bool idx_pageable = (h_dsa_idx_k_pageable_ != nullptr) && dsa_idx_is_host_;
+    const bool kv_pageable = pageable_8m_runtime_active() && (h_dsa_kv_pageable_ != nullptr) && dsa_kv_is_host_;
+    const bool idx_pageable = pageable_8m_runtime_active() && (h_dsa_idx_k_pageable_ != nullptr) && dsa_idx_is_host_;
     uint8_t* kv_cache = d_dsa_kv_cache_
         ? (d_dsa_kv_cache_ + size_t(qo) * dsa_kv_layer_bytes_ + kv_row_offset_ * dsa_kv_row_bytes_)
         : nullptr;
@@ -17834,11 +18498,11 @@ void NemoChonkEngine::run_mixer(
             if (!kv_pageable) {
                 if (kv_mode_ == NemoChonkKvMode::K4V2) {
                     launch_dsa_kv_quant_store_k4v2(
-                        d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, max_seq_len_, D, stream_,
+                        d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, dsa_active_row_cap(), D, stream_,
                         kv_eden_unbiased_, static_cast<uint32_t>(qo));
                 } else {
                     launch_dsa_kv_quant_store_fp8(
-                        d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, max_seq_len_, D, stream_);
+                        d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, dsa_active_row_cap(), D, stream_);
                 }
                 return;
             }
@@ -17868,18 +18532,6 @@ void NemoChonkEngine::run_mixer(
         // Fast single-sync path when M fits completely in the KV bounce buffer (normal case: M <= 2048 << 69K).
         const bool kv_fits_one_shot = kv_pageable && (M <= pageable_kv_bounce_rows_);
         bool kv_bounce_flushed = !kv_fits_one_shot;
-        if (kv_fits_one_shot) {
-            if (kv_mode_ == NemoChonkKvMode::K4V2) {
-                launch_dsa_kv_quant_store_k4v2(
-                    d_dsa_k_, d_dsa_v_, d_pageable_kv_bounce_, 0, M, pageable_kv_bounce_rows_, D, stream_,
-                    kv_eden_unbiased_, static_cast<uint32_t>(qo));
-            } else {
-                launch_dsa_kv_quant_store_fp8(
-                    d_dsa_k_, d_dsa_v_, d_pageable_kv_bounce_, 0, M, pageable_kv_bounce_rows_, D, stream_);
-            }
-        } else {
-            store_kv_pageable();
-        }
 
         // W29B-7 Fix B: Zero-sync pure-stride StrideKV on 8M pageable DDR5.
         // Skips 8M AVX-512 indexer scan + DDR5 KV gather/CPU MQA on reuse steps, and runs
@@ -17893,7 +18545,7 @@ void NemoChonkEngine::run_mixer(
             spec.use_sparse &&
             spec.has_indexer &&
             kv_pageable &&
-            longctx_pageable_8m_active_ &&
+            pageable_8m_runtime_active() &&
             dsa_stride_kv_ >= 2 &&
             dsa_stride_cos_tau_ <= -1.0f &&
             kv_mode_ == NemoChonkKvMode::K4V2 &&
@@ -17928,6 +18580,46 @@ void NemoChonkEngine::run_mixer(
             ((past_len - h_ap_pg) < dsa_stride_kv_) && rec_fits_pg;
         const bool pageable_stride_retrieve = pageable_stride_on && !pageable_stride_reuse;
 
+        // Wave-49A Item 1: Zero-sync circular pinned append ring for pageable_stride_reuse.
+        // Eliminates all 8x/step cudaStreamSynchronize(stream_) calls for 1,312 B KV+idx writes!
+        const bool kv_use_append_ring =
+            kv_fits_one_shot &&
+            pageable_stride_reuse &&
+            (d_kv_append_ring_ != nullptr) &&
+            (h_kv_append_ring_ != nullptr) &&
+            (M >= 1 && M <= kPageableAppendMaxM) &&
+            (qo >= 0 && qo < kPageableAppendMaxLayers);
+        int append_ring_slot = -1;
+        if (kv_use_append_ring) {
+            {
+                std::lock_guard<std::mutex> lk(append_ring_mtx_);
+                append_ring_slot = static_cast<int>(append_ring_cursor_[qo] &
+                                                    static_cast<uint32_t>(kPageableAppendRingSlots - 1));
+                append_ring_cursor_[qo] = static_cast<uint32_t>((append_ring_slot + 1) &
+                                                                (kPageableAppendRingSlots - 1));
+                flush_pageable_append_slot_locked(append_ring_slot, qo);
+            }
+            const size_t linear = static_cast<size_t>(append_ring_slot) * static_cast<size_t>(kPageableAppendMaxLayers) +
+                                  static_cast<size_t>(qo);
+            uint8_t* d_kv_ring_slot = d_kv_append_ring_ +
+                linear * static_cast<size_t>(kPageableAppendMaxM) * dsa_kv_row_bytes_;
+            launch_dsa_kv_quant_store_k4v2(
+                d_dsa_k_, d_dsa_v_, d_kv_ring_slot, 0, M, kPageableAppendMaxM, D, stream_,
+                kv_eden_unbiased_, static_cast<uint32_t>(qo));
+            kv_bounce_flushed = true;
+        } else if (kv_fits_one_shot) {
+            if (kv_mode_ == NemoChonkKvMode::K4V2) {
+                launch_dsa_kv_quant_store_k4v2(
+                    d_dsa_k_, d_dsa_v_, d_pageable_kv_bounce_, 0, M, pageable_kv_bounce_rows_, D, stream_,
+                    kv_eden_unbiased_, static_cast<uint32_t>(qo));
+            } else {
+                launch_dsa_kv_quant_store_fp8(
+                    d_dsa_k_, d_dsa_v_, d_pageable_kv_bounce_, 0, M, pageable_kv_bounce_rows_, D, stream_);
+            }
+        } else {
+            store_kv_pageable();
+        }
+
         static const bool env_cpu_mqa_prefill =
             resolve_bool_env("NEFON_DSA_MQA_CPU_PREFILL", false);
         static const bool env_pageable_tiled_gather =
@@ -17937,7 +18629,7 @@ void NemoChonkEngine::run_mixer(
                 pageable_kv_bounce_bytes_, dsa_kv_row_bytes_);
         const bool use_tiled_gather_here =
             !pageable_stride_on &&
-            longctx_pageable_8m_active_ &&
+            pageable_8m_runtime_active() &&
             kv_pageable &&
             (M > 16) &&
             !env_cpu_mqa_prefill &&
@@ -17979,7 +18671,7 @@ void NemoChonkEngine::run_mixer(
         const int topk_cap = std::max(1, cfg_.dsa_topk);
         const int32_t* host_sel_matrix = nullptr;
         const int32_t* host_sel_counts = nullptr;
-        bool need_sync = kv_fits_one_shot || need_q_d2h_now;
+        bool need_sync = (kv_fits_one_shot && !kv_use_append_ring) || need_q_d2h_now;
 
         if (spec.has_indexer) {
             const int idx_o = blk_indexer_ordinal_[spec.block_idx];
@@ -18079,8 +18771,33 @@ void NemoChonkEngine::run_mixer(
                 idx_use_layer_bounce =
                     (total_pos <= idx_layer_bounce_rows) && (past_len == *idx_layer_valid_ptr);
             }
-            const bool idx_fits_one_shot = idx_pageable && (idx_use_layer_bounce || (M <= pageable_idx_bounce_rows_));
-            if (idx_use_layer_bounce) {
+            const bool idx_use_append_ring =
+                kv_use_append_ring && idx_pageable && (d_idx_append_ring_ != nullptr) &&
+                (h_idx_append_ring_ != nullptr) && (M <= pageable_idx_bounce_rows_);
+            const bool idx_fits_one_shot = idx_pageable && !idx_use_append_ring &&
+                (idx_use_layer_bounce || (M <= pageable_idx_bounce_rows_));
+            if (idx_use_append_ring) {
+                const size_t linear = static_cast<size_t>(append_ring_slot) * static_cast<size_t>(kPageableAppendMaxLayers) +
+                                      static_cast<size_t>(qo);
+                uint8_t* d_idx_ring_slot = d_idx_append_ring_ +
+                    linear * static_cast<size_t>(kPageableAppendMaxM) * dsa_idx_k_row_bytes_;
+                if (idx_int4_) {
+                    launch_dsa_idx_k_quant_store_i4(
+                        d_idx_k_, bw.idx_k_norm_w, bw.idx_k_norm_b, cfg_.dsa_norm_eps,
+                        d_idx_ring_slot, 0, M, kPageableAppendMaxM, idx_d, stream_);
+                } else {
+                    launch_dsa_idx_k_quant_store_fp8(
+                        d_idx_k_, bw.idx_k_norm_w, bw.idx_k_norm_b, cfg_.dsa_norm_eps,
+                        d_idx_ring_slot, 0, M, kPageableAppendMaxM, idx_d, stream_);
+                }
+                if (ev_append_ring_[append_ring_slot][qo]) {
+                    HF_CUDA_CHECK(cudaEventRecord(ev_append_ring_[append_ring_slot][qo], stream_));
+                }
+                std::lock_guard<std::mutex> lk(append_ring_mtx_);
+                append_ring_meta_[append_ring_slot][qo] = PageableAppendMeta{
+                    /*active=*/true, /*has_kv=*/true, /*has_idx=*/true,
+                    past_len, M, idx_o, h_kv_layer, h_idx_layer};
+            } else if (idx_use_layer_bounce) {
                 if (idx_int4_) {
                     launch_dsa_idx_k_quant_store_i4(
                         d_idx_k_, bw.idx_k_norm_w, bw.idx_k_norm_b, cfg_.dsa_norm_eps,
@@ -18133,11 +18850,11 @@ void NemoChonkEngine::run_mixer(
                 if (idx_int4_) {
                     launch_dsa_idx_k_quant_store_i4(
                         d_idx_k_, bw.idx_k_norm_w, bw.idx_k_norm_b, cfg_.dsa_norm_eps,
-                        idx_k_cache, past_len, M, max_seq_len_, idx_d, stream_);
+                        idx_k_cache, past_len, M, dsa_active_row_cap(), idx_d, stream_);
                 } else {
                     launch_dsa_idx_k_quant_store_fp8(
                         d_idx_k_, bw.idx_k_norm_w, bw.idx_k_norm_b, cfg_.dsa_norm_eps,
-                        idx_k_cache, past_len, M, max_seq_len_, idx_d, stream_);
+                        idx_k_cache, past_len, M, dsa_active_row_cap(), idx_d, stream_);
                 }
             }
 
@@ -18220,6 +18937,7 @@ void NemoChonkEngine::run_mixer(
             }
 
             if (use_cpu_idx_here) {
+                flush_pageable_append_layer(qo);
                 auto& layer_sums = cpu_idx_summaries_[static_cast<size_t>(idx_o)];
                 const int32_t blk_sz = avx512_idx::kBlockSize;
                 int32_t& built = cpu_idx_built_blocks_at(idx_o, 0);
@@ -18257,17 +18975,17 @@ void NemoChonkEngine::run_mixer(
                     vc_built = vc_n_full;
                 }
                 // W30C-8MFix: build MFlashKV 16-tok page index incrementally during prefill & decode (0 cold stall!).
-                if (!dsa_read_only && mflashkv_enabled_ && longctx_pageable_8m_active_ && spec.use_sparse) {
+                if (!dsa_read_only && mflashkv_enabled_ && pageable_8m_runtime_active() && spec.use_sparse) {
                     mflashkv_build_layer_pages(qo, idx_o, past_len, idx_final_pos, 0,
                                                static_cast<int>(kv_row_offset_));
                 }
 
                 const bool mf_multi_single =
-                    !pageable_stride_retrieve && mflashkv_enabled_ && longctx_pageable_8m_active_ &&
+                    !pageable_stride_retrieve && mflashkv_enabled_ && pageable_8m_runtime_active() &&
                     spec.use_sparse && past_len >= 4096 && M > 1 && M <= 4 && d_batch_pkt == nullptr;
                 if (M == 1 || pageable_stride_retrieve) {
                     bool mf_served = false;
-                    if (mflashkv_enabled_ && longctx_pageable_8m_active_ && spec.use_sparse && past_len >= 4096) {
+                    if (mflashkv_enabled_ && pageable_8m_runtime_active() && spec.use_sparse && past_len >= 4096) {
                         mf_served = mflashkv_try_consume_layer(
                             qo, idx_o, M, past_len, h_cpu_idx_q_, h_cpu_idx_w_,
                             h_cpu_idx_topk_, h_cpu_idx_count_, topk_cap,
@@ -18801,6 +19519,18 @@ void NemoChonkEngine::run_mixer(
                 static_cast<size_t>(M) * dsa_kv_row_bytes_);
             kv_bounce_flushed = true;
         }
+        if (kv_use_append_ring && !spec.has_indexer) {
+            if (ev_append_ring_[append_ring_slot][qo]) {
+                HF_CUDA_CHECK(cudaEventRecord(ev_append_ring_[append_ring_slot][qo], stream_));
+            }
+            std::lock_guard<std::mutex> lk(append_ring_mtx_);
+            append_ring_meta_[append_ring_slot][qo] = PageableAppendMeta{
+                /*active=*/true, /*has_kv=*/true, /*has_idx=*/false,
+                past_len, M, -1, h_kv_layer, nullptr};
+        }
+        if (!pageable_stride_reuse) {
+            flush_pageable_append_layer(qo);
+        }
 
         if (pageable_stride_reuse) {
             uint8_t* w_kv = d_stride_w_kv_ + pg_slot_l * size_t(dsa_stride_anchor_cap_) * size_t(kDsaStrideK4V2RowBytes);
@@ -18826,23 +19556,56 @@ void NemoChonkEngine::run_mixer(
                 host_sel_counts[0], 0,
                 std::min(dsa_stride_anchor_cap_, pageable_kv_bounce_rows_));
             const int anchor_end = past_len + 1;
-            for (int i = 0; i < cnt; ++i) {
-                if (i + 8 < cnt) {
-                    const int32_t pf_id = host_sel_matrix[i + 8];
-                    if (pf_id >= 0 && pf_id < anchor_end) {
-                        __builtin_prefetch(
-                            h_kv_layer + static_cast<size_t>(pf_id) * dsa_kv_row_bytes_, 0, 1);
+            if (cnt >= 128 && cpu_mqa_state_) {
+                auto* spin_pool = cpu_mqa_state_->ensure_mqa_spin_pool(
+                    std::min(16, std::max(1, dsa_idx_cpu_threads_)),
+                    static_cast<uint32_t>(std::max(0, cpu_spin_us_)));
+                struct StrideGatherCtx {
+                    const int32_t* sel;
+                    const uint8_t* src;
+                    uint8_t* dst;
+                    size_t row_bytes;
+                    int anchor_end;
+                    int cnt;
+                } gctx{host_sel_matrix, h_kv_layer, h_pageable_kv_bounce_, dsa_kv_row_bytes_, anchor_end, cnt};
+                spin_pool->dispatch_range(static_cast<size_t>(cnt),
+                    [](void* raw, size_t /*wid*/, size_t beg, size_t end) {
+                        const auto& c = *static_cast<const StrideGatherCtx*>(raw);
+                        for (size_t i = beg; i < end; ++i) {
+                            if (i + 8u < end) {
+                                const int32_t pf_id = c.sel[i + 8u];
+                                if (pf_id >= 0 && pf_id < c.anchor_end) {
+                                    __builtin_prefetch(c.src + static_cast<size_t>(pf_id) * c.row_bytes, 0, 1);
+                                }
+                            }
+                            const int32_t src_id = c.sel[i];
+                            uint8_t* dst_row = c.dst + i * c.row_bytes;
+                            if (src_id >= 0 && src_id < c.anchor_end) {
+                                std::memcpy(dst_row, c.src + static_cast<size_t>(src_id) * c.row_bytes, c.row_bytes);
+                            } else {
+                                std::memset(dst_row, 0, c.row_bytes);
+                            }
+                        }
+                    }, &gctx);
+            } else {
+                for (int i = 0; i < cnt; ++i) {
+                    if (i + 8 < cnt) {
+                        const int32_t pf_id = host_sel_matrix[i + 8];
+                        if (pf_id >= 0 && pf_id < anchor_end) {
+                            __builtin_prefetch(
+                                h_kv_layer + static_cast<size_t>(pf_id) * dsa_kv_row_bytes_, 0, 1);
+                        }
                     }
-                }
-                const int32_t src_id = host_sel_matrix[i];
-                uint8_t* dst_row = h_pageable_kv_bounce_ + static_cast<size_t>(i) * dsa_kv_row_bytes_;
-                if (src_id >= 0 && src_id < anchor_end) {
-                    std::memcpy(
-                        dst_row,
-                        h_kv_layer + static_cast<size_t>(src_id) * dsa_kv_row_bytes_,
-                        dsa_kv_row_bytes_);
-                } else {
-                    std::memset(dst_row, 0, dsa_kv_row_bytes_);
+                    const int32_t src_id = host_sel_matrix[i];
+                    uint8_t* dst_row = h_pageable_kv_bounce_ + static_cast<size_t>(i) * dsa_kv_row_bytes_;
+                    if (src_id >= 0 && src_id < anchor_end) {
+                        std::memcpy(
+                            dst_row,
+                            h_kv_layer + static_cast<size_t>(src_id) * dsa_kv_row_bytes_,
+                            dsa_kv_row_bytes_);
+                    } else {
+                        std::memset(dst_row, 0, dsa_kv_row_bytes_);
+                    }
                 }
             }
             uint8_t* w_kv = d_stride_w_kv_ + pg_slot_l * size_t(dsa_stride_anchor_cap_) * size_t(kDsaStrideK4V2RowBytes);
@@ -18916,44 +19679,46 @@ void NemoChonkEngine::run_mixer(
             } else {
                 const int max_workers = std::max(1, std::min({
                     M, dsa_idx_cpu_threads_, static_cast<int>(cpu_mqa_state_->scratches.size())}));
-                std::atomic<int> next_row{0};
-                auto worker = [&](int wid) {
-                    auto& scratch = cpu_mqa_state_->scratches[static_cast<size_t>(wid)];
-                    for (;;) {
-                        const int m = next_row.fetch_add(1, std::memory_order_relaxed);
-                        if (m >= M) break;
-                        const int row_pos = past_len + m + 1;
+                struct CpuMqaRowCtx {
+                    NemoChonkEngine* self;
+                    const uint8_t* h_kv_layer;
+                    const int32_t* host_sel_matrix;
+                    const int32_t* host_sel_counts;
+                    const float* cpu_head_alpha;
+                    int past_len, n_heads, qo, topk_cap;
+                    float dsa_scale;
+                    size_t q_row_elems;
+                    bool use_sparse;
+                } mctx{this, h_kv_layer, host_sel_matrix, host_sel_counts, cpu_head_alpha,
+                       past_len, n_heads, qo, topk_cap, dsa_scale, q_row_elems, spec.use_sparse};
+                auto* spin_pool = cpu_mqa_state_->ensure_mqa_spin_pool(
+                    max_workers, static_cast<uint32_t>(std::max(0, cpu_spin_us_)));
+                spin_pool->dispatch_atomic(static_cast<size_t>(M),
+                    [](void* raw, size_t wid, size_t m_sz) {
+                        const auto& c = *static_cast<const CpuMqaRowCtx*>(raw);
+                        auto* eng = c.self;
+                        const int m = static_cast<int>(m_sz);
+                        auto& scratch = eng->cpu_mqa_state_->scratches[wid];
+                        const int row_pos = c.past_len + m + 1;
                         std::span<const int32_t> sel_span;
-                        if (spec.use_sparse && row_pos > cfg_.dsa_topk &&
-                            host_sel_matrix != nullptr && host_sel_counts != nullptr) {
-                            const int cnt = std::clamp(host_sel_counts[m], 0, topk_cap);
+                        if (c.use_sparse && row_pos > eng->cfg_.dsa_topk &&
+                            c.host_sel_matrix != nullptr && c.host_sel_counts != nullptr) {
+                            const int cnt = std::clamp(c.host_sel_counts[m], 0, c.topk_cap);
                             sel_span = std::span<const int32_t>(
-                                host_sel_matrix + static_cast<size_t>(m) * static_cast<size_t>(topk_cap),
+                                c.host_sel_matrix + static_cast<size_t>(m) * static_cast<size_t>(c.topk_cap),
                                 static_cast<size_t>(cnt));
                         } else {
                             sel_span = std::span<const int32_t>(
-                                h_cpu_mqa_dense_ids_.data(), static_cast<size_t>(row_pos));
+                                eng->h_cpu_mqa_dense_ids_.data(), static_cast<size_t>(row_pos));
                         }
                         engine_compute_sparse_mqa_eden_avx512_2pass(
-                            h_cpu_mqa_prefill_q_.data() + static_cast<size_t>(m) * q_row_elems,
-                            static_cast<size_t>(n_heads),
-                            h_kv_layer, sel_span, row_pos,
-                            static_cast<uint32_t>(qo), dsa_scale, cpu_head_alpha,
-                            h_cpu_mqa_prefill_out_.data() + static_cast<size_t>(m) * q_row_elems,
-                            scratch, dsa_kv_row_bytes_);
-                    }
-                };
-                if (max_workers > 1) {
-                    std::vector<std::thread> threads;
-                    threads.reserve(static_cast<size_t>(max_workers - 1));
-                    for (int w = 1; w < max_workers; ++w) {
-                        threads.emplace_back(worker, w);
-                    }
-                    worker(0);
-                    for (auto& th : threads) th.join();
-                } else {
-                    worker(0);
-                }
+                            eng->h_cpu_mqa_prefill_q_.data() + static_cast<size_t>(m) * c.q_row_elems,
+                            static_cast<size_t>(c.n_heads),
+                            c.h_kv_layer, sel_span, row_pos,
+                            static_cast<uint32_t>(c.qo), c.dsa_scale, c.cpu_head_alpha,
+                            eng->h_cpu_mqa_prefill_out_.data() + static_cast<size_t>(m) * c.q_row_elems,
+                            scratch, eng->dsa_kv_row_bytes_);
+                    }, &mctx);
                 HF_CUDA_CHECK(cudaMemcpyAsync(
                     d_dsa_attn_out_, h_cpu_mqa_prefill_out_.data(), q_total_bytes,
                     cudaMemcpyHostToDevice, stream_));
@@ -19159,18 +19924,18 @@ void NemoChonkEngine::run_mixer(
         } else if (dsa_use_dpos) {
             if (kv_mode_ == NemoChonkKvMode::K4V2) {
                 launch_dsa_kv_quant_store_k4v2_dpos(
-                    d_dsa_k_, d_dsa_v_, kv_cache, d_dsa_pos_, max_seq_len_, D, stream_, M,
+                    d_dsa_k_, d_dsa_v_, kv_cache, d_dsa_pos_, dsa_active_row_cap(), D, stream_, M,
                     nullptr, kv_eden_unbiased_, static_cast<uint32_t>(qo));
             } else {
-                launch_dsa_kv_quant_store_fp8_dpos(d_dsa_k_, d_dsa_v_, kv_cache, d_dsa_pos_, max_seq_len_, D, stream_, M);
+                launch_dsa_kv_quant_store_fp8_dpos(d_dsa_k_, d_dsa_v_, kv_cache, d_dsa_pos_, dsa_active_row_cap(), D, stream_, M);
             }
         } else {
             if (kv_mode_ == NemoChonkKvMode::K4V2) {
                 launch_dsa_kv_quant_store_k4v2(
-                    d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, max_seq_len_, D, stream_,
+                    d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, dsa_active_row_cap(), D, stream_,
                     kv_eden_unbiased_, static_cast<uint32_t>(qo));
             } else {
-                launch_dsa_kv_quant_store_fp8(d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, max_seq_len_, D, stream_);
+                launch_dsa_kv_quant_store_fp8(d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, dsa_active_row_cap(), D, stream_);
             }
         }
     }
@@ -19201,7 +19966,7 @@ void NemoChonkEngine::run_mixer(
             M > 0 && M <= idx_cache_cap_rows_ &&
             d_batch_pkt == nullptr && !dsa_use_dpos && !save_spec_hist &&
             !kv_pageable && !idx_pageable && !dsa_idx_is_host_ &&
-            !longctx_pageable_8m_active_ && !dsa_mqa_cpu_avx512_ && !dsa_idx_cpu_avx512_ &&
+            !pageable_8m_runtime_active() && !cpu_mqa_runtime_active() && !dsa_idx_cpu_avx512_ &&
             !page_balsa64_active_ && !sid_gpu_active_ && !audit_dumper_.enabled() &&
             !runtime_lora_effective_active() && !kv_prefetch_active_ &&
             (dsa_stride_kv_ == 0 || M > 8) &&
@@ -19266,11 +20031,11 @@ void NemoChonkEngine::run_mixer(
                 if (idx_int4_) {
                     launch_dsa_idx_k_quant_store_i4(
                         d_idx_k_, bw.idx_k_norm_w, bw.idx_k_norm_b, cfg_.dsa_norm_eps,
-                        idx_k_cache, past_len, M, max_seq_len_, idx_d, stream_);
+                        idx_k_cache, past_len, M, dsa_active_row_cap(), idx_d, stream_);
                 } else {
                     launch_dsa_idx_k_quant_store_fp8(
                         d_idx_k_, bw.idx_k_norm_w, bw.idx_k_norm_b, cfg_.dsa_norm_eps,
-                        idx_k_cache, past_len, M, max_seq_len_, idx_d, stream_);
+                        idx_k_cache, past_len, M, dsa_active_row_cap(), idx_d, stream_);
                 }
             }
 
@@ -19709,11 +20474,11 @@ void NemoChonkEngine::run_mixer(
                 if (idx_int4_) {
                     launch_dsa_idx_k_quant_store_i4_dpos(
                         d_idx_k_, bw.idx_k_norm_w, bw.idx_k_norm_b, cfg_.dsa_norm_eps,
-                        idx_k_cache, d_dsa_pos_, max_seq_len_, idx_d, stream_, M);
+                        idx_k_cache, d_dsa_pos_, dsa_active_row_cap(), idx_d, stream_, M);
                 } else {
                     launch_dsa_idx_k_quant_store_fp8_dpos(
                         d_idx_k_, bw.idx_k_norm_w, bw.idx_k_norm_b, cfg_.dsa_norm_eps,
-                        idx_k_cache, d_dsa_pos_, max_seq_len_, idx_d, stream_, M);
+                        idx_k_cache, d_dsa_pos_, dsa_active_row_cap(), idx_d, stream_, M);
                 }
             }
             // Stage-2 Page-BALSA-64 consumer (opt-in NEFON_DSA_PAGE_BALSA64=1; zero change when =0).
@@ -19805,12 +20570,12 @@ void NemoChonkEngine::run_mixer(
             } else if (si_state.enabled) {
                 launch_dsa_idx_score_topk_stream_dpos(
                     d_idx_q_, d_idx_w_scaled_, idx_k_cache, d_idx_scores_, si_state.scores_buf_bytes,
-                    d_idx_topk_, d_idx_counts_, d_dsa_pos_, dsa_sparse_mode, dsa_use_hist11, max_seq_len_,
+                    d_idx_topk_, d_idx_counts_, d_dsa_pos_, dsa_sparse_mode, dsa_use_hist11, dsa_active_row_cap(),
                     idx_h, idx_d, cfg_.dsa_topk, stream_, M, idx_int4_);
             } else {
                 launch_dsa_idx_score_topk_dpos(
                     d_idx_q_, d_idx_w_scaled_, idx_k_cache, d_idx_scores_, d_idx_topk_, d_idx_counts_,
-                    d_dsa_pos_, dsa_sparse_mode, dsa_use_hist11, max_seq_len_,
+                    d_dsa_pos_, dsa_sparse_mode, dsa_use_hist11, dsa_active_row_cap(),
                     idx_h, idx_d, cfg_.dsa_topk, stream_, M, idx_int4_);
             }
         } else {
@@ -19818,11 +20583,11 @@ void NemoChonkEngine::run_mixer(
                 if (idx_int4_) {
                     launch_dsa_idx_k_quant_store_i4(
                         d_idx_k_, bw.idx_k_norm_w, bw.idx_k_norm_b, cfg_.dsa_norm_eps,
-                        idx_k_cache, past_len, M, max_seq_len_, idx_d, stream_);
+                        idx_k_cache, past_len, M, dsa_active_row_cap(), idx_d, stream_);
                 } else {
                     launch_dsa_idx_k_quant_store_fp8(
                         d_idx_k_, bw.idx_k_norm_w, bw.idx_k_norm_b, cfg_.dsa_norm_eps,
-                        idx_k_cache, past_len, M, max_seq_len_, idx_d, stream_);
+                        idx_k_cache, past_len, M, dsa_active_row_cap(), idx_d, stream_);
                 }
             }
             if (!dsa_read_only && page_balsa64_active_ && idx_o >= 0 && idx_o < pb64_num_layers_ &&
@@ -20181,7 +20946,7 @@ void NemoChonkEngine::run_mixer(
             const int32_t* remapped_topk = nullptr;
             if (launch_dsa_exact_union_host_kv_dpos(
                     kv_cache, d_idx_topk_, d_idx_counts_,
-                    d_dsa_pos_, max_seq_len_, M, cfg_.dsa_topk, dsa_kv_row_bytes_,
+                    d_dsa_pos_, dsa_active_row_cap(), M, cfg_.dsa_topk, dsa_kv_row_bytes_,
                     d_scratch_bf16_, staging_bytes_all,
                     staged_kv, remapped_topk, stream_,
                     &eu_unique_pos, &eu_d_union_count)) {
@@ -20250,7 +21015,7 @@ void NemoChonkEngine::run_mixer(
             const int32_t* remapped_topk = nullptr;
             if (launch_dsa_exact_union_host_kv(
                     kv_cache, d_idx_topk_, d_idx_counts_,
-                    past_len, max_seq_len_, M, cfg_.dsa_topk, dsa_kv_row_bytes_,
+                    past_len, dsa_active_row_cap(), M, cfg_.dsa_topk, dsa_kv_row_bytes_,
                     d_scratch_bf16_, staging_bytes_all,
                     staged_kv, remapped_topk, stream_,
                     &eu_unique_pos, &eu_d_union_count)) {
@@ -20340,7 +21105,7 @@ void NemoChonkEngine::run_mixer(
         if (!mqa_dispatched) {
 #if NEFON_ENGINE_HAS_AVX512_MQA_HDR
             const bool use_optin_cpu_mqa_pinned =
-                (M == 1) && dsa_mqa_cpu_avx512_ && dsa_kv_is_host_ &&
+                (M == 1) && cpu_mqa_runtime_active() && dsa_kv_is_host_ &&
                 h_dsa_kv_cache_ != nullptr && h_cpu_mqa_q_ != nullptr &&
                 h_cpu_mqa_out_ != nullptr && cpu_mqa_state_ != nullptr &&
                 !cpu_mqa_state_->scratches.empty();
@@ -22094,6 +22859,7 @@ void NemoChonkEngine::forward_prefill_superbatch(
             "NemoChonkEngine: sequence length exceeds max_seq_len (" +
             std::to_string(past_len + M_wide) + " > " + std::to_string(max_seq_len_) + ")");
     }
+    maybe_spill_hot_tier_to_pageable(past_len + M_wide);
     last_verify_ingraph_mtp_kv_ = false;
     last_verify_ingraph_greedy_commit_ = false;
     last_verify_ingraph_sampled_commit_ = false;
@@ -22302,7 +23068,7 @@ void NemoChonkEngine::forward_prefill_superbatch(
     } else if (compute_logits) {
         last_cm = 1;
         wr_read(d_final_read_logit_, d_final_norm_w_, d_mixed_, 1, size_t(M_wide - 1));
-        if (dfly21_active_ && !longctx_pageable_8m_active_) {
+        if (dfly21_active_ && !pageable_8m_runtime_active()) {
             capture_dfly21_final_hidden(1, /*is_verify=*/false, /*last_row_only=*/true);
         }
     }
@@ -22398,6 +23164,7 @@ void NemoChonkEngine::forward_chunk(
             "NemoChonkEngine: sequence length exceeds max_seq_len (" +
             std::to_string(past_len + M) + " > " + std::to_string(max_seq_len_) + ")");
     }
+    maybe_spill_hot_tier_to_pageable(past_len + M);
     dirty_kv_write(past_len, M, (save_spec_hist && has_mtp()) ? mtp_kv_pos_ : -1,
                    (save_spec_hist && has_mtp()) ? M : 0);
 
@@ -22467,7 +23234,7 @@ void NemoChonkEngine::forward_chunk(
         (M == 1) && (v4_loop_enabled_ ? (use_m1_graphs_ && !audit_dumper_.enabled()) : use_graphs) &&
         !cder_dynamic_active && !eg_looper_enabled_ &&
         !want_cpu_avx512_m1 && !want_sid_gpu_m1 && !want_stride_kv &&
-        !longctx_pageable_8m_active_ && !dsa_mqa_cpu_avx512_ &&
+        !pageable_8m_runtime_active() && !cpu_mqa_runtime_active() &&
         (cfg_.num_moe_layers == 0 || moe_pool_.is_trunk_gpu_direct()) &&
         compute_logits && !all_token_logits &&
         (cancel_check == nullptr) && !do_dbg &&
@@ -22480,7 +23247,7 @@ void NemoChonkEngine::forward_chunk(
         (M >= 2 && M <= verify_buf_rows_) && !decode_bucket_prof_enabled_ &&
         use_verify_graphs_ && !audit_dumper_.enabled() && !cder_dynamic_active && !eg_looper_enabled_ &&
         !want_stride_kv &&
-        !longctx_pageable_8m_active_ && !dsa_mqa_cpu_avx512_ &&
+        !pageable_8m_runtime_active() && !cpu_mqa_runtime_active() &&
         (cfg_.num_moe_layers == 0 || moe_pool_.is_trunk_gpu_direct()) &&
         save_spec_hist && compute_logits && all_token_logits &&
         (cancel_check == nullptr) && !do_dbg && !straddles_dsa_topk &&
@@ -23309,7 +24076,7 @@ void NemoChonkEngine::forward_chunk(
     }
     const bool m1_dsa_graph = use_graphs && (cfg_.num_dsa_layers > 0) &&
                               !want_cpu_avx512_m1 && !want_sid_gpu_m1 && !want_stride_kv &&
-                              !longctx_pageable_8m_active_ && !dsa_mqa_cpu_avx512_ &&
+                              !pageable_8m_runtime_active() && !cpu_mqa_runtime_active() &&
                               (d_dsa_pos_ != nullptr) && (h_dsa_pos_ != nullptr);
     bool m1_dsa_sparse = false;
     bool m1_dsa_hist11 = false;
@@ -23409,7 +24176,7 @@ void NemoChonkEngine::forward_chunk(
         (cfg_.num_moe_layers == 0 || moe_pool_.is_trunk_gpu_direct());
     const bool seg8m_graphs_eligible =
         seg8m_graphs_enabled_ &&
-        longctx_pageable_8m_active_ &&
+        pageable_8m_runtime_active() &&
         (M >= 1 && M <= verify_buf_rows_) &&
         !decode_bucket_prof_enabled_ &&
         (cfg_.num_moe_layers == 0 || moe_pool_.is_trunk_gpu_direct()) &&
@@ -23418,10 +24185,11 @@ void NemoChonkEngine::forward_chunk(
         !do_dbg &&
         !kv_prefetch_active_ &&
         !prof_this_chunk &&
-        !mflashkv_enabled_ &&
+        (!mflashkv_enabled_ || mflashkv_async_lookahead_) &&
+        !v4_loop_enabled_ &&
         !eg_looper_enabled_ &&
         (cancel_check == nullptr);
-    if (seg8m_graphs_enabled_ && longctx_pageable_8m_active_) {
+    if (seg8m_graphs_enabled_ && pageable_8m_runtime_active()) {
         const int cur_lora_var = current_lora_graph_variant();
         const bool cur_has_think = (active_lora_row_think_flags_ != nullptr);
         if (seg8m_lora_variant_ != -1 &&
@@ -23452,6 +24220,9 @@ void NemoChonkEngine::forward_chunk(
                 }
             }
             if (seg_idx >= 0) {
+                if (mflashkv_enabled_ && pageable_8m_runtime_active()) {
+                    mflashkv_maybe_issue_lookahead(b, M, past_len);
+                }
                 run_seg8m_graphed(seg_idx, M, past_len, save_spec_hist);
                 b = seg8m_ranges_[size_t(seg_idx)].end - 1;
                 continue;
@@ -23484,7 +24255,7 @@ void NemoChonkEngine::forward_chunk(
                 b, M, past_len, save_spec_hist,
                 /*dsa_use_dpos=*/false, false, false, 1,
                 next_r1, next_nw1, next_out1, next_r2, next_nw2, next_out2);
-            if ((dfly21_active_ || dola_active_) && !longctx_pageable_8m_active_) {
+            if ((dfly21_active_ || dola_active_) && !pageable_8m_runtime_active()) {
                 const bool dfly_ver = save_spec_hist && (M <= verify_buf_rows_);
                 capture_dfly21_block_hidden(b + 1, M, dfly_ver, /*last_row_only=*/!dfly_ver);
             }
@@ -23730,14 +24501,14 @@ void NemoChonkEngine::forward_chunk(
                 }
             }
         }
-        if (mflashkv_enabled_ && longctx_pageable_8m_active_) {
+        if (mflashkv_enabled_ && pageable_8m_runtime_active()) {
             mflashkv_maybe_issue_lookahead(b, M, past_len);
         }
         run_block_multi(b, M, past_len, save_spec_hist, /*read_already_done=*/true,
                         next_r1, next_nw1, next_out1,
                         next_r2, next_nw2, next_out2,
                         false, false, false, 1, next_dsa_qo);
-        if ((dfly21_active_ || dola_active_) && !longctx_pageable_8m_active_) {
+        if ((dfly21_active_ || dola_active_) && !pageable_8m_runtime_active()) {
             const bool dfly_ver = save_spec_hist && (M <= verify_buf_rows_);
             capture_dfly21_block_hidden(b, M, dfly_ver, /*last_row_only=*/!dfly_ver);
         }
@@ -23804,7 +24575,7 @@ void NemoChonkEngine::forward_chunk(
                 cudaMemcpyDeviceToDevice, stream_));
         }
     }
-    if (dfly21_active_ && !longctx_pageable_8m_active_) {
+    if (dfly21_active_ && !pageable_8m_runtime_active()) {
         const bool dfly_ver = save_spec_hist && (M <= verify_buf_rows_);
         capture_dfly21_final_hidden(M, dfly_ver, /*last_row_only=*/!dfly_ver);
     }
@@ -24686,7 +25457,7 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens(
             d_last_trunk_hidden_, d_verify_hiddens_ + size_t(n_acc) * size_t(cfg_.dim),
             size_t(cfg_.dim) * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
     }
-    if (dfly21_active_ && !longctx_pageable_8m_active_) {
+    if (dfly21_active_ && !pageable_8m_runtime_active()) {
         commit_dfly21_verify_row(n_acc);
     }
     if (return_logits) {
@@ -24897,7 +25668,7 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens_sampled(
             d_last_trunk_hidden_, d_verify_hiddens_ + size_t(n_acc) * size_t(cfg_.dim),
             size_t(cfg_.dim) * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
     }
-    if (dfly21_active_ && !longctx_pageable_8m_active_) {
+    if (dfly21_active_ && !pageable_8m_runtime_active()) {
         commit_dfly21_verify_row(n_acc);
     }
 

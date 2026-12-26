@@ -2938,4 +2938,288 @@ private:
     AsyncPrefetchQueue*        ioq_       = nullptr;
 };
 
+// ============================================================================
+// Wave-49A: Persistent Spin-Wait Worker Pool (kills 8x/step std::thread spawn)
+// ============================================================================
+// Uses a generation doorbell + configurable spin window (NEFON_8M_CPU_SPIN_US)
+// with _mm_pause()/yield before falling back to std::condition_variable so idle
+// CPU burn is 0% while back-to-back layer dispatches wake in ~1-2 us.
+class PersistentSpinWorkerPool {
+public:
+    using ChunkFn = void (*)(void* ctx, size_t wid, size_t beg, size_t end);
+    using ItemFn  = void (*)(void* ctx, size_t wid, size_t item);
+
+    explicit PersistentSpinWorkerPool(size_t num_threads, uint32_t spin_us = 200u)
+        : num_threads_(std::clamp<size_t>(num_threads, 1u, 64u)),
+          spin_us_(spin_us)
+    {
+        if (num_threads_ > 1u) {
+            workers_.reserve(num_threads_ - 1u);
+            for (size_t wid = 1u; wid < num_threads_; ++wid) {
+                workers_.emplace_back([this, wid]() { worker_loop(wid); });
+            }
+        }
+    }
+
+    ~PersistentSpinWorkerPool() noexcept {
+        stop_workers();
+    }
+
+    PersistentSpinWorkerPool(const PersistentSpinWorkerPool&) = delete;
+    PersistentSpinWorkerPool& operator=(const PersistentSpinWorkerPool&) = delete;
+    PersistentSpinWorkerPool(PersistentSpinWorkerPool&&) = delete;
+    PersistentSpinWorkerPool& operator=(PersistentSpinWorkerPool&&) = delete;
+
+    size_t num_threads() const noexcept { return num_threads_; }
+    uint32_t spin_us() const noexcept { return spin_us_.load(std::memory_order_relaxed); }
+    void set_spin_us(uint32_t us) noexcept { spin_us_.store(std::min<uint32_t>(us, 5000u), std::memory_order_relaxed); }
+    uint64_t total_dispatches() const noexcept { return total_dispatches_.load(std::memory_order_relaxed); }
+
+    void dispatch_range(size_t total_items, ChunkFn fn, void* ctx) noexcept {
+        if (total_items == 0u || fn == nullptr) return;
+        if (num_threads_ <= 1u || total_items == 1u) {
+            total_dispatches_.fetch_add(1u, std::memory_order_relaxed);
+            fn(ctx, 0u, 0u, total_items);
+            return;
+        }
+        const size_t active = std::min(num_threads_, total_items);
+        run_job(/*atomic_mode=*/false, total_items, active, fn, nullptr, ctx);
+    }
+
+    void dispatch_atomic(size_t total_items, ItemFn fn, void* ctx) noexcept {
+        if (total_items == 0u || fn == nullptr) return;
+        if (num_threads_ <= 1u || total_items == 1u) {
+            total_dispatches_.fetch_add(1u, std::memory_order_relaxed);
+            for (size_t i = 0u; i < total_items; ++i) fn(ctx, 0u, i);
+            return;
+        }
+        const size_t active = std::min(num_threads_, total_items);
+        run_job(/*atomic_mode=*/true, total_items, active, nullptr, fn, ctx);
+    }
+
+private:
+    static inline void cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+        __builtin_ia32_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
+
+    void execute_worker(size_t wid, uint64_t /*gen*/) noexcept {
+        const size_t total  = job_total_;
+        const size_t active = job_active_;
+        if (wid < active) {
+            if (job_atomic_) {
+                ItemFn fn = job_item_fn_;
+                void* ctx = job_ctx_;
+                for (;;) {
+                    const size_t i = next_item_.fetch_add(1u, std::memory_order_relaxed);
+                    if (i >= total) break;
+                    fn(ctx, wid, i);
+                }
+            } else {
+                const size_t chunk = (total + active - 1u) / active;
+                const size_t beg = wid * chunk;
+                const size_t end = std::min(total, beg + chunk);
+                if (beg < end) {
+                    job_chunk_fn_(job_ctx_, wid, beg, end);
+                }
+            }
+        }
+        remaining_.fetch_sub(1u, std::memory_order_release);
+    }
+
+    void run_job(bool atomic_mode, size_t total_items, size_t active,
+                 ChunkFn chunk_fn, ItemFn item_fn, void* ctx) noexcept
+    {
+        std::lock_guard<std::mutex> dispatch_lk(dispatch_mtx_);
+        total_dispatches_.fetch_add(1u, std::memory_order_relaxed);
+        job_atomic_   = atomic_mode;
+        job_total_    = total_items;
+        job_active_   = active;
+        job_chunk_fn_ = chunk_fn;
+        job_item_fn_  = item_fn;
+        job_ctx_      = ctx;
+        next_item_.store(0u, std::memory_order_relaxed);
+        remaining_.store(workers_.size() + 1u, std::memory_order_release);
+        const uint64_t next_gen = gen_.load(std::memory_order_relaxed) + 1u;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            gen_.store(next_gen, std::memory_order_release);
+        }
+        if (sleeping_.load(std::memory_order_acquire) > 0u) {
+            cv_.notify_all();
+        }
+        execute_worker(0u, next_gen);
+        const uint32_t su = spin_us_.load(std::memory_order_relaxed);
+        if (remaining_.load(std::memory_order_acquire) != 0u) {
+            const auto t0 = std::chrono::steady_clock::now();
+            while (remaining_.load(std::memory_order_acquire) != 0u) {
+                cpu_relax();
+                if (su > 0u &&
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t0).count() > static_cast<int64_t>(su)) {
+                    std::this_thread::yield();
+                }
+            }
+        }
+    }
+
+    void worker_loop(size_t wid) noexcept {
+        uint64_t seen_gen = 0u;
+        for (;;) {
+            const uint32_t su = spin_us_.load(std::memory_order_relaxed);
+            uint64_t g = gen_.load(std::memory_order_acquire);
+            if (g == seen_gen) {
+                if (stop_.load(std::memory_order_acquire)) return;
+                if (su > 0u) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (uint32_t it = 0u;; ++it) {
+                        cpu_relax();
+                        g = gen_.load(std::memory_order_acquire);
+                        if (g != seen_gen || stop_.load(std::memory_order_acquire)) break;
+                        if ((it & 63u) == 63u) {
+                            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - t0).count();
+                            if (elapsed >= static_cast<int64_t>(su)) break;
+                        }
+                    }
+                }
+                if (g == seen_gen) {
+                    std::unique_lock<std::mutex> lk(mtx_);
+                    sleeping_.fetch_add(1u, std::memory_order_acq_rel);
+                    cv_.wait(lk, [&]() {
+                        return stop_.load(std::memory_order_acquire) ||
+                               gen_.load(std::memory_order_acquire) != seen_gen;
+                    });
+                    sleeping_.fetch_sub(1u, std::memory_order_acq_rel);
+                    if (stop_.load(std::memory_order_acquire) &&
+                        gen_.load(std::memory_order_acquire) == seen_gen) {
+                        return;
+                    }
+                    g = gen_.load(std::memory_order_acquire);
+                }
+            }
+            if (g == seen_gen) {
+                if (stop_.load(std::memory_order_acquire)) return;
+                continue;
+            }
+            seen_gen = g;
+            execute_worker(wid, g);
+        }
+    }
+
+    void stop_workers() noexcept {
+        stop_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+        }
+        cv_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+        workers_.clear();
+    }
+
+    size_t num_threads_ = 1u;
+    std::atomic<uint32_t> spin_us_{200u};
+    std::atomic<uint64_t> total_dispatches_{0u};
+    std::mutex dispatch_mtx_;
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    std::atomic<uint64_t> gen_{0u};
+    std::atomic<uint32_t> sleeping_{0u};
+    std::atomic<bool>     stop_{false};
+    std::atomic<size_t>   next_item_{0u};
+    std::atomic<size_t>   remaining_{0u};
+    bool    job_atomic_   = false;
+    size_t  job_total_    = 0u;
+    size_t  job_active_   = 0u;
+    ChunkFn job_chunk_fn_ = nullptr;
+    ItemFn  job_item_fn_  = nullptr;
+    void*   job_ctx_      = nullptr;
+    std::vector<std::thread> workers_;
+};
+
+// ============================================================================
+// Wave-49A: Pure-CPU 2-Tier Hot-VRAM (<=256K) -> Lazy-Spill 8M State Machine
+// ============================================================================
+// Models pointer-swapping tier transitions independently of CUDA so unit tests
+// can exhaustively verify auto-step-down, spill trigger, rollback hysteresis,
+// slab-mode disable, and clean reset return to Hot-VRAM at 0% GPU.
+struct TwoTierHotStateMachine {
+    int  hot_tokens = 0;
+    bool armed = false;
+    bool active = false;
+    bool spilled = false;
+    bool batch_slab_mode = false;
+    uint64_t spill_count = 0u;
+
+    int arm(int max_seq_len,
+            int req_hot_tokens,
+            size_t arena_free_bytes,
+            size_t reserve_step5_bytes,
+            size_t idx_row_bytes,
+            size_t kv_row_bytes,
+            int n_idx_layers,
+            int n_dsa_layers,
+            size_t pinned_already_bytes,
+            size_t pinned_cap_bytes,
+            bool slab_mode) noexcept
+    {
+        hot_tokens = 0;
+        armed = false;
+        active = false;
+        spilled = false;
+        batch_slab_mode = slab_mode;
+        if (slab_mode || max_seq_len <= 1048576 || req_hot_tokens <= 0 ||
+            n_idx_layers <= 0 || n_dsa_layers <= 0 ||
+            idx_row_bytes == 0u || kv_row_bytes == 0u) {
+            return 0;
+        }
+        int cand = (std::clamp(req_hot_tokens, 0, std::min(524288, max_seq_len)) / 256) * 256;
+        while (cand >= 65536) {
+            const size_t need_idx_vram  = static_cast<size_t>(n_idx_layers) * static_cast<size_t>(cand) * idx_row_bytes;
+            const size_t need_kv_pinned = static_cast<size_t>(n_dsa_layers) * static_cast<size_t>(cand) * kv_row_bytes;
+            if (need_idx_vram + reserve_step5_bytes <= arena_free_bytes &&
+                need_kv_pinned + pinned_already_bytes <= pinned_cap_bytes) {
+                hot_tokens = cand;
+                armed = true;
+                active = true;
+                return cand;
+            }
+            cand = ((cand / 2) / 256) * 256;
+        }
+        return 0;
+    }
+
+    bool pageable_runtime_active(bool longctx_8m_flag) const noexcept {
+        return longctx_8m_flag && !active;
+    }
+    int active_row_cap(int max_seq_len) const noexcept {
+        return active ? hot_tokens : max_seq_len;
+    }
+    bool needs_spill(int needed_end) const noexcept {
+        return active && needed_end > hot_tokens;
+    }
+    void mark_spilled() noexcept {
+        if (!active) return;
+        active = false;
+        spilled = true;
+        ++spill_count;
+    }
+    // Hysteresis: rollback never un-spills mid-sequence.
+    void on_rollback(int /*new_pos*/) noexcept {}
+    // Session reset restores Hot-VRAM tier cleanly if armed and not in slab mode.
+    bool on_reset() noexcept {
+        if (armed && !batch_slab_mode) {
+            active = true;
+            spilled = false;
+            return true;
+        }
+        return false;
+    }
+};
+
 } // namespace hf::nemochonk::mflashkv

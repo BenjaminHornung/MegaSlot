@@ -33,13 +33,16 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1726,6 +1729,65 @@ private:
     uint8_t* d_pageable_idx_bounce_ = nullptr;   // mapped device view of h_pageable_idx_bounce_
     size_t pageable_idx_bounce_bytes_ = 0;
     int pageable_idx_bounce_rows_ = 0;
+    // Wave-49A Item 1: Zero-sync circular pinned append ring (kills 8x/step 1,312 B sync barrier on stride_reuse)
+    static constexpr int kPageableAppendRingSlots = 4;
+    static constexpr int kPageableAppendMaxM      = 8;
+    static constexpr int kPageableAppendMaxLayers = 8;
+    struct PageableAppendMeta {
+        bool     active      = false;
+        bool     has_kv      = false;
+        bool     has_idx     = false;
+        int      dst_past    = 0;
+        int      M           = 0;
+        int      idx_o       = -1;
+        uint8_t* h_kv_layer  = nullptr;
+        uint8_t* h_idx_layer = nullptr;
+    };
+    uint8_t*     h_kv_append_ring_  = nullptr;
+    uint8_t*     d_kv_append_ring_  = nullptr;
+    uint8_t*     h_idx_append_ring_ = nullptr;
+    uint8_t*     d_idx_append_ring_ = nullptr;
+    cudaEvent_t  ev_append_ring_[kPageableAppendRingSlots][kPageableAppendMaxLayers] = {};
+    PageableAppendMeta append_ring_meta_[kPageableAppendRingSlots][kPageableAppendMaxLayers] = {};
+    uint32_t     append_ring_cursor_[kPageableAppendMaxLayers] = {};
+    std::mutex   append_ring_mtx_;
+    int          cpu_spin_us_ = 200; // NEFON_8M_CPU_SPIN_US
+
+    void init_pageable_append_ring();
+    void release_pageable_append_ring() noexcept;
+    void flush_pageable_append_slot_locked(int slot, int qo) noexcept;
+    void flush_pageable_append_layer(int qo) noexcept;
+    void flush_all_pageable_append_rings() noexcept;
+    void discard_all_pageable_append_rings() noexcept;
+
+    // Wave-49A Item 4: 2-Tier Hot-VRAM (<=256K) -> Lazy-Spill (4M/8M) Zero-Start-Hit (default 0 opt-in)
+    int      hot_vram_tier_tokens_ = 0;
+    bool     hot_vram_tier_active_ = false;
+    bool     hot_vram_tier_spilled_ = false;
+    bool     dsa_mqa_cpu_avx512_explicit_ = false;
+    uint8_t* d_dsa_idx_k_hot_ = nullptr;
+    uint8_t* h_dsa_kv_hot_ = nullptr;
+    uint8_t* d_dsa_kv_hot_ = nullptr;
+    size_t   dsa_kv_hot_layer_bytes_ = 0;
+    size_t   dsa_idx_k_hot_layer_bytes_ = 0;
+    size_t   dsa_kv_pageable_layer_bytes_ = 0;
+    size_t   dsa_idx_k_pageable_layer_bytes_ = 0;
+    uint64_t hot_tier_spill_count_ = 0;
+    double   hot_tier_last_spill_ms_ = 0.0;
+
+    inline bool pageable_8m_runtime_active() const noexcept {
+        return longctx_pageable_8m_active_ && !hot_vram_tier_active_;
+    }
+    inline bool cpu_mqa_runtime_active() const noexcept {
+        return dsa_mqa_cpu_avx512_ && (pageable_8m_runtime_active() || dsa_mqa_cpu_avx512_explicit_);
+    }
+    inline int dsa_active_row_cap() const noexcept {
+        return hot_vram_tier_active_ ? hot_vram_tier_tokens_ : max_seq_len_;
+    }
+    void activate_hot_vram_tier_pointers() noexcept;
+    void activate_pageable_8m_pointers() noexcept;
+    void maybe_spill_hot_tier_to_pageable(int needed_end);
+    void spill_hot_tier_to_pageable(int valid_rows);
     int psr_cap_ = 0;
     int psr_protect_ = 2;
     bool psr_strict_zero_ = false;
@@ -2489,6 +2551,39 @@ private:
     std::vector<std::vector<float>> mflashkv_l4_q_norm_b_;
     float* h_mflashkv_src_pinned_ = nullptr; // [dim] pinned D2H scratch (only when Sylvester L-4 loaded)
     uint64_t mflashkv_sylvester_l4_queries_ = 0;
+
+    // Wave-49A Item 5: Zero-sync event-driven async MFlashKV L-4 lookahead worker
+    struct MFlashLookaheadJob {
+        int qo = -1;
+        int idx_o = -1;
+        int M = 0;
+        int past_len = 0;
+        int copy_rows = 0;
+        bool use_sylvester = false;
+        bool batched_slots = false;
+        int32_t slot_ids[8] = {};
+        int32_t row_lens[8] = {};
+        uint64_t epoch = 0;
+    };
+    bool mflashkv_async_lookahead_ = true; // NEFON_MFLASHKV_ASYNC_PREFETCH (default 1)
+    static constexpr int kMFlashMaxDsaLayers = 8;
+    float*      h_mflashkv_src_ring_[kMFlashMaxDsaLayers] = {};
+    cudaEvent_t ev_mflashkv_src_[kMFlashMaxDsaLayers] = {};
+    std::mutex  mflashkv_la_mtx_;
+    std::condition_variable mflashkv_la_cv_;
+    std::condition_variable mflashkv_la_done_cv_;
+    std::deque<MFlashLookaheadJob> mflashkv_la_queue_;
+    std::thread mflashkv_la_thread_;
+    bool        mflashkv_la_stop_ = false;
+    uint64_t    mflashkv_issued_epoch_[kMFlashMaxDsaLayers] = {};
+    std::atomic<uint64_t> mflashkv_done_epoch_[kMFlashMaxDsaLayers]{};
+    std::mutex  mflashkv_cache_mtx_;
+
+    void mflashkv_start_lookahead_worker();
+    void mflashkv_stop_lookahead_worker() noexcept;
+    void mflashkv_wait_layer_lookahead(int qo) noexcept;
+    void mflashkv_drain_all_lookahead() noexcept;
+    void mflashkv_execute_lookahead_job(const MFlashLookaheadJob& job) noexcept;
 
     // ---- W31-3: Opt-in per-segment HIP graphs for non-DSA GDP segments on 8M pageable (default OFF) ----
     struct Seg8mBlockRange {
