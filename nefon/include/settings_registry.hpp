@@ -1079,6 +1079,8 @@ inline const std::vector<Spec>& registry() {
                        "Wave-47A: micro-loop depth over the 8 L3 GDP+DSA pairs (1 = bit-exact bypass; 2 = 2x1)"),
         detail::mk_str("NEFON_V4_M2_FFN_MODE", "full", "full|shared_only|skip|reuse_routes",
                        "Wave-47A: block b+1 FFN mode during micro-pass m=2 (full|shared_only|skip|reuse_routes)"),
+        detail::mk_bool("NEFON_GDP_WY_SPLIT3_LEGACY", "0",
+                        "Sprint-1A: revert GDP-WY prefill from single-plane FP16 WMMA + FP32 state back to legacy Split-FP16-3 (default 0)"),
         detail::mk_bool("NEFON_DEEPCONF_ALLOW_SINGLE", "0",
                         "Wave-34: allow DeepConf early-pruning on single-stream n=1 requests (default 0; persistent mode is always protected)"),
         detail::mk_bool("NEFON_WIDE_RES_SPLIT_H", "0",

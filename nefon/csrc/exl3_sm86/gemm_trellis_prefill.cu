@@ -6488,6 +6488,7 @@ static_assert(sizeof(Exl3MrWhtIu8Bm256Epi2Smem) == 65536,
 //   - No centering / no col_mean / no mean_y_mu: exact z_w cancellation via row_sum_xq[m].
 template <int K_BITS, bool MULTI_OUT, bool OUT_FP32, bool OUT_BF16 = false,
           bool INTERLEAVE = false, bool EPI2 = false,
+          bool FUSE_RELU2_WHT = false,
           typename SmemT = Exl3MrWhtIu8Bm256Smem>
 __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
     const int8_t* __restrict__ x_q_i8,
@@ -6499,7 +6500,9 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
     half* __restrict__ y_f16,
     int bm, int bn, int M, int K, int N,
     int y_row_stride,
-    SmemT& smem
+    SmemT& smem,
+    const half* __restrict__ w2_suh = nullptr,
+    float clamp_scale = 0.0f
 ) {
     static_assert(K_BITS == 4 || K_BITS == 5 || K_BITS == 8, "MR-WHT-I8 supports K_BITS 4, 5, 8");
     constexpr int BM = 256;
@@ -6736,6 +6739,16 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
     const float sw_sv1 = EXL3_MUL1_SW_U8_F32 * __high2float(s0);
     const float sw_sv2 = EXL3_MUL1_SW_U8_F32 * __low2float(s1);
     const float sw_sv3 = EXL3_MUL1_SW_U8_F32 * __high2float(s1);
+    float u0 = 1.0f, u1 = 1.0f, u2 = 1.0f, u3 = 1.0f;
+    float tanh_exp_scale = 0.0f;
+    if constexpr (FUSE_RELU2_WHT) {
+        tanh_exp_scale = exl3_tanh_exp_scale(clamp_scale);
+        const uint2 uv = __ldg(reinterpret_cast<const uint2*>(w2_suh + bn + col4));
+        const half2 uh0 = *reinterpret_cast<const half2*>(&uv.x);
+        const half2 uh1 = *reinterpret_cast<const half2*>(&uv.y);
+        u0 = __low2float(uh0); u1 = __high2float(uh0);
+        u2 = __low2float(uh1); u3 = __high2float(uh1);
+    }
     const int wm_half = warp_m >> 2; // 0 or 1
     const int wm_loc  = warp_m & 3;  // 0..3
     const size_t y_stride = (y_row_stride > 0) ? static_cast<size_t>(y_row_stride) : static_cast<size_t>(N);
@@ -6755,6 +6768,13 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
             v1 *= sx * sw_sv1;
             v2 *= sx * sw_sv2;
             v3 *= sx * sw_sv3;
+            if constexpr (FUSE_RELU2_WHT) {
+                v0 = exl3_clamped_relu2_f32(v0, clamp_scale, tanh_exp_scale) * u0;
+                v1 = exl3_clamped_relu2_f32(v1, clamp_scale, tanh_exp_scale) * u1;
+                v2 = exl3_clamped_relu2_f32(v2, clamp_scale, tanh_exp_scale) * u2;
+                v3 = exl3_clamped_relu2_f32(v3, clamp_scale, tanh_exp_scale) * u3;
+                wht128_warp_f32(v0, v1, v2, v3, lane_id);
+            }
             const size_t dst_off = static_cast<size_t>(g_r) * y_stride + bn + col4;
             if constexpr (MULTI_OUT) {
                 if constexpr (OUT_BF16) {
@@ -6810,7 +6830,7 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
             }
             cta_lds_barrier();
 
-            #pragma unroll
+            #pragma unroll FUSE_RELU2_WHT ? 1 : 8
             for (int rr = 0; rr < 8; ++rr) {
                 emit_ep_row(row_base, warp_id * 8 + rr);
             }
@@ -6846,6 +6866,20 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
     }
 }
 
+__device__ __forceinline__ void exl3_mr_wht_grouped_tile(int& tile_m, int& tile_n) {
+    constexpr int GROUP_M = 4;
+    const int num_n = gridDim.x;
+    const int num_m = gridDim.y;
+    const int linear = blockIdx.y * num_n + blockIdx.x;
+    const int group_size = GROUP_M * num_n;
+    const int group_id_l2 = linear / group_size;
+    const int first_m = group_id_l2 * GROUP_M;
+    const int cur_gm = min(GROUP_M, num_m - first_m);
+    const int in_group = linear - group_id_l2 * group_size;
+    tile_m = first_m + (in_group % cur_gm);
+    tile_n = in_group / cur_gm;
+}
+
 template <int K_BITS, bool OUT_FP32, bool INTERLEAVE = false, bool EPI2 = false>
 __global__ __launch_bounds__(512, 2)
 void exl3_prefill_gemm_hip_mr_wht_iu8_kernel(
@@ -6859,22 +6893,34 @@ void exl3_prefill_gemm_hip_mr_wht_iu8_kernel(
     int M, int K, int N,
     int y_row_stride = 0
 ) {
-    constexpr int GROUP_M = 4;
-    const int num_n = gridDim.x;
-    const int num_m = gridDim.y;
-    const int linear = blockIdx.y * num_n + blockIdx.x;
-    const int group_size = GROUP_M * num_n;
-    const int group_id_l2 = linear / group_size;
-    const int first_m = group_id_l2 * GROUP_M;
-    const int cur_gm = min(GROUP_M, num_m - first_m);
-    const int in_group = linear - group_id_l2 * group_size;
-    const int tile_m = first_m + (in_group % cur_gm);
-    const int tile_n = in_group / cur_gm;
+    int tile_m, tile_n;
+    exl3_mr_wht_grouped_tile(tile_m, tile_n);
     using SmemT = std::conditional_t<EPI2, Exl3MrWhtIu8Bm256Epi2Smem, Exl3MrWhtIu8Bm256Smem>;
     __shared__ SmemT smem;
     exl3_mr_wht_iu8_bm256_body<K_BITS, false, OUT_FP32, false, INTERLEAVE, EPI2>(
         x_q_i8, s_x, row_sum_xq, trellis, svh, y_f32, y_f16,
         tile_m * 256, tile_n * 128, M, K, N, y_row_stride, smem);
+}
+
+template <int K_BITS>
+__global__ __launch_bounds__(512, 2)
+void exl3_mr_wht_iu8_bm256_clamped_relu2_wht128(
+    const int8_t* __restrict__ x_q_i8,
+    const float* __restrict__ s_x,
+    const int32_t* __restrict__ row_sum_xq,
+    const uint16_t* __restrict__ trellis,
+    const half* __restrict__ svh,
+    const half* __restrict__ w2_suh,
+    float clamp_scale,
+    half* __restrict__ a1_rot_out,
+    int M, int K, int N
+) {
+    int tile_m, tile_n;
+    exl3_mr_wht_grouped_tile(tile_m, tile_n);
+    __shared__ Exl3MrWhtIu8Bm256Epi2Smem smem;
+    exl3_mr_wht_iu8_bm256_body<K_BITS, false, false, false, false, true, true>(
+        x_q_i8, s_x, row_sum_xq, trellis, svh, nullptr, a1_rot_out,
+        tile_m * 256, tile_n * 128, M, K, N, 0, smem, w2_suh, clamp_scale);
 }
 
 template <int K_BITS, bool OUT_BF16, bool INTERLEAVE = false, bool EPI2 = false>
@@ -7539,6 +7585,41 @@ bool launch_exl3_linear_clamped_relu2_wht128_f16(
 
     const int n_blocks = w1.out_features >> 7;
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+#if !defined(NEFON_HIP_WMMA_GFX12)
+    if (scratch != nullptr && scratch_bytes != 0 &&
+        (reinterpret_cast<uintptr_t>(scratch) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(x_rot) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(a1_rot_out) & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(w2_suh) & 7u) == 0u &&
+        exl3_mr_wht_i8_prefill_eligible(w1, M, scratch_bytes)) {
+        const size_t x_elems = static_cast<size_t>(M) * w1.in_features;
+        const size_t y_elems = static_cast<size_t>(M) * w1.out_features;
+        ScratchBumpAllocator sb(scratch, scratch_bytes);
+        auto* x_q_i8 = sb.alloc_typed<int8_t>(x_elems);
+        auto* s_x = sb.alloc_typed<float>(M);
+        auto* row_sum_xq = sb.alloc_typed<int32_t>(M);
+        const auto overlaps_scratch = [&](const half* ptr, size_t elems) {
+            const auto begin = reinterpret_cast<uintptr_t>(ptr);
+            const auto base = reinterpret_cast<uintptr_t>(scratch);
+            return begin <= base ? base - begin < elems * sizeof(half) : begin - base < sb.used();
+        };
+        if (!overlaps_scratch(x_rot, x_elems) && !overlaps_scratch(a1_rot_out, y_elems)) {
+            exl3_mr_wht_quant_i8_only_kernel<<<M, 256, 0, stream>>>(
+                x_rot, x_q_i8, s_x, row_sum_xq, M, w1.in_features);
+            const dim3 grid(n_blocks, (M + 255) / 256);
+            auto launch = [&]<int B>() {
+                exl3_mr_wht_iu8_bm256_clamped_relu2_wht128<B><<<grid, 512, 0, stream>>>(
+                    x_q_i8, s_x, row_sum_xq, w1.trellis, w1.svh, w2_suh, clamp_scale,
+                    a1_rot_out, M, w1.in_features, w1.out_features);
+            };
+            if (w1.bits == 4)      launch.template operator()<4>();
+            else if (w1.bits == 5) launch.template operator()<5>();
+            else                  launch.template operator()<8>();
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            return true;
+        }
+    }
+#endif
     static const int hip_db_mode = []() {
         const char* s = std::getenv("HF_EXL3_HIP_DB");
         return s ? std::atoi(s) : 200;

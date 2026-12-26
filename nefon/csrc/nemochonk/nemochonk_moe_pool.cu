@@ -2353,16 +2353,26 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop(
             uint32_t u0_1 = nc_exl3_ld_weight_global<NT>(wp + off0);
             uint32_t u1_1 = nc_exl3_ld_weight_global<NT>(wp + off1);
             wp += kt_stride;
-            for (int i = 0; i + 2 < n_tiles_k; ++i) {
+            if (n_tiles_k == 2) {
+                consume_15(u0_0, u1_0);
+                consume_15(u0_1, u1_1);
+                return;
+            }
+            uint32_t u0_2 = nc_exl3_ld_weight_global<NT>(wp + off0);
+            uint32_t u1_2 = nc_exl3_ld_weight_global<NT>(wp + off1);
+            wp += kt_stride;
+            for (int i = 0; i + 3 < n_tiles_k; ++i) {
                 const uint32_t nu0 = nc_exl3_ld_weight_global<NT>(wp + off0);
                 const uint32_t nu1 = nc_exl3_ld_weight_global<NT>(wp + off1);
                 wp += kt_stride;
                 consume_15(u0_0, u1_0);
                 u0_0 = u0_1; u1_0 = u1_1;
-                u0_1 = nu0;  u1_1 = nu1;
+                u0_1 = u0_2; u1_1 = u1_2;
+                u0_2 = nu0;  u1_2 = nu1;
             }
             consume_15(u0_0, u1_0);
             consume_15(u0_1, u1_1);
+            consume_15(u0_2, u1_2);
         } else if (n_tiles_k == 1) {
             consume_15(nc_exl3_ld_weight_global<NT>(wp + off0),
                        nc_exl3_ld_weight_global<NT>(wp + off1));
@@ -9486,8 +9496,7 @@ void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
                 if (cnt == 1) {
                     const uint32_t* x0_u32 = a1_u32 + static_cast<size_t>(pair_ids[0]) * static_cast<size_t>(FF >> 1);
                     auto run_1 = [&]<int B>() {
-                        // W41-1: keep grouped cnt==1 fallback 1-deep on 1.5b so M=2..4 stays <=96 VGPR (16 w/S).
-                        nc_exl3_splitk_tile_loop_2n<B, NT, VARA2, false>(
+                        nc_exl3_splitk_tile_loop_2n<B, NT, VARA2>(
                             trellis_u32, x0_u32, n_tiles, nt0, k_start, k_end, lane,
                             acc0_0[0], acc1_0[0], acc0_1[0], acc1_1[0]);
                     };
@@ -9759,8 +9768,7 @@ void nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel(
 
         float acc0_0 = 0.0f, acc1_0 = 0.0f, acc0_1 = 0.0f, acc1_1 = 0.0f;
         auto run_b = [&]<int B>() {
-            // W41-1: keep uniq1 1-deep on 1.5b so it stays <=96 VGPR (16 w/S); M=1 keeps 3-deep (VG=94, 16 w/S).
-            nc_exl3_splitk_tile_loop_2n<B, NT, VARA2, false>(trellis_u32, x_u32_base, n_tiles, nt0, k_start, k_end, lane, acc0_0, acc1_0, acc0_1, acc1_1);
+            nc_exl3_splitk_tile_loop_2n<B, NT, VARA2>(trellis_u32, x_u32_base, n_tiles, nt0, k_start, k_end, lane, acc0_0, acc1_0, acc0_1, acc1_1);
         };
         if constexpr (BITS_MODE == 2)      run_b.template operator()<2>();
         else if constexpr (BITS_MODE == 3) run_b.template operator()<3>();
@@ -17252,10 +17260,8 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     const bool use_w2_fused_sk = exl3_moe_w2_fused_sk_ && d_exl3_w2_done_ != nullptr &&
                                  ((L & 127) == 0) && ((L >> 7) <= exl3_w2_done_cap_);
     const bool use_2b_vara = exl3_moe_2b_vara_;
-    // W36-2: Opt-in NEFON_EXL3_MOE_TWOBUCKET_FUSED=1 lets TWOBUCKET=1 compose with W2_FUSED_SK=1
-    // (shared done_counters across uniq1 + uniq_m W2 kernels: 5 nodes/layer, -28 w2_reduce nodes vs
-    // TWOBUCKET=1 + W2_FUSED_SK=0). Default 0 keeps the 3-node/layer single-bucket W2_FUSED_SK=1 path.
-    static const bool env_twobucket_fused = parse_bool_env("NEFON_EXL3_MOE_TWOBUCKET_FUSED", false);
+    // Both buckets share the fused completion counters. Keep the explicit opt-out.
+    static const bool env_twobucket_fused = parse_bool_env("NEFON_EXL3_MOE_TWOBUCKET_FUSED", true);
     const bool use_twobucket = exl3_moe_twobucket_ && (!use_w2_fused_sk || env_twobucket_fused);
     const bool use_w2_red_10w = exl3_moe_w2_red_10w_;
 

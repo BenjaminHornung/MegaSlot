@@ -1061,8 +1061,6 @@ inline void ref_combine_micro_m2_f32(
     }
 }
 
-#if defined(__HIPCC__) || defined(__CUDACC__)
-
 struct V4MicroBankDevice {
     void* base = nullptr;
     size_t bytes = 0;
@@ -1089,6 +1087,7 @@ struct V4MicroBankDevice {
 
     bool loaded() const noexcept { return base != nullptr; }
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
     void release() noexcept {
         if (base != nullptr) {
             (void)cudaFree(base);
@@ -1102,7 +1101,10 @@ struct V4MicroBankDevice {
         film_gamma = film_beta = cross_stream = eta = nullptr;
         g_tanh = abs_g_tanh = 0.0f;
     }
+#endif
 };
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
 
 inline bool upload_v4_bank_micro(
     const V4MicroBankHost& h,
@@ -1239,7 +1241,7 @@ __device__ __forceinline__ float d_block_sum_f32(float v, float* s_red) noexcept
 }
 
 // K1 Stage 1: computes per-token hidden activations er_h[16] and rd_h[8] into d_h[M, 24].
-__global__ void v4_micro_reentry_s1_kernel(
+static __global__ void v4_micro_reentry_s1_kernel(
     const float* __restrict__ s_cur,
     const float* __restrict__ erase0_w,
     const float* __restrict__ erase0_b,
@@ -1302,7 +1304,7 @@ __global__ void v4_micro_reentry_s1_kernel(
 }
 
 // K1 Stage 2: computes wr, per-stream clip_rld(wr, s_base), erase gate, and writes s_in_out.
-__global__ void v4_micro_reentry_s2_kernel(
+static __global__ void v4_micro_reentry_s2_kernel(
     const float* __restrict__ s_cur,
     const float* __restrict__ x_anchor,
     const float* __restrict__ d_h,
@@ -1360,7 +1362,7 @@ __global__ void v4_micro_reentry_s2_kernel(
 }
 
 // K2 Stage 1: computes per-token hidden activations d_h[8] and t_h[16] into d_h_buf[M, 24].
-__global__ void v4_micro_combine_s1_kernel(
+static __global__ void v4_micro_combine_s1_kernel(
     const float* __restrict__ s_prev,
     const float* __restrict__ s_cand,
     const float* __restrict__ x_anchor,
@@ -1442,7 +1444,7 @@ __global__ void v4_micro_combine_s1_kernel(
 }
 
 // K2 Stage 2: builds Z[3, 3072] into out (safe even when out == s_cand!), clips per stream, and commits.
-__global__ void v4_micro_combine_s2_kernel(
+static __global__ void v4_micro_combine_s2_kernel(
     const float* __restrict__ s_prev,
     const float* __restrict__ s_cand,
     const float* __restrict__ x_anchor,

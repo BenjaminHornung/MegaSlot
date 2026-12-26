@@ -49,6 +49,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 
 namespace hf {
 namespace nemochonk {
@@ -394,25 +395,35 @@ __device__ __forceinline__ void pack_split4_unit(float4 v, float sc, uint2& hi, 
     split2_unit(v.z * sc, v.w * sc, hi.y, lo.y);
 }
 
+template <bool Split = true>
 __device__ __forceinline__ void st_tile_row(_Float16* dst, const wmma_fv8_t& x, int l16, int hi) {
 #pragma unroll 1
     for (int k = 0; k < 8; ++k) {
-        uint16_t xh, xl;
-        split1(x[k], xh, xl);
         const int e = (2 * k + hi) * kC + l16;
-        dst[e]           = __builtin_bit_cast(_Float16, xh);
-        dst[kC * kC + e] = __builtin_bit_cast(_Float16, xl);
+        if constexpr (Split) {
+            uint16_t xh, xl;
+            split1(x[k], xh, xl);
+            dst[e] = __builtin_bit_cast(_Float16, xh);
+            dst[kC * kC + e] = __builtin_bit_cast(_Float16, xl);
+        } else {
+            dst[e] = _Float16(fminf(fmaxf(x[k], -kF16MaxFinite), kF16MaxFinite));
+        }
     }
 }
 
+template <bool Split = true>
 __device__ __forceinline__ void st_tile_t(_Float16* dst, const wmma_fv8_t& x, int l16, int hi) {
 #pragma unroll 1
     for (int k = 0; k < 8; ++k) {
-        uint16_t xh, xl;
-        split1(x[k], xh, xl);
         const int e = l16 * kC + 2 * k + hi;
-        dst[e]           = __builtin_bit_cast(_Float16, xh);
-        dst[kC * kC + e] = __builtin_bit_cast(_Float16, xl);
+        if constexpr (Split) {
+            uint16_t xh, xl;
+            split1(x[k], xh, xl);
+            dst[e] = __builtin_bit_cast(_Float16, xh);
+            dst[kC * kC + e] = __builtin_bit_cast(_Float16, xl);
+        } else {
+            dst[e] = _Float16(fminf(fmaxf(x[k], -kF16MaxFinite), kF16MaxFinite));
+        }
     }
 }
 
@@ -491,23 +502,29 @@ __device__ __forceinline__ float scan_g4(
 }
 
 // Pack resident S0^T D-layout register tile into (hi, lo) B-operand fragments via lane^16 shuffle.
+template <bool Split = true>
 __device__ __forceinline__ void pack_s0t_to_b(
     const wmma_fv8_t& S0T, int hi, wmma_hv_t& b_hi, wmma_hv_t& b_lo)
 {
     wmma_u32x8_t bh, bl;
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
-        uint32_t ph, pl;
-        split2(S0T[m], 0.0f, ph, pl);
-        const uint32_t own    = (ph << 16) | (pl & 0xFFFFu);
+        uint32_t own;
+        if constexpr (Split) {
+            uint32_t ph, pl;
+            split2(S0T[m], 0.0f, ph, pl);
+            own = (ph << 16) | (pl & 0xFFFFu);
+        } else {
+            own = uint32_t(f16_bits(fminf(fmaxf(S0T[m], -kF16MaxFinite), kF16MaxFinite))) << 16;
+        }
         const uint32_t other  = __shfl_xor(own, 16, 32);
         const uint32_t even_v = hi ? other : own;
         const uint32_t odd_v  = hi ? own   : other;
         bh[m] = (even_v >> 16) | (odd_v & 0xFFFF0000u);
-        bl[m] = (even_v & 0x0000FFFFu) | (odd_v << 16);
+        if constexpr (Split) bl[m] = (even_v & 0x0000FFFFu) | (odd_v << 16);
     }
     b_hi = __builtin_bit_cast(wmma_hv_t, bh);
-    b_lo = __builtin_bit_cast(wmma_hv_t, bl);
+    if constexpr (Split) b_lo = __builtin_bit_cast(wmma_hv_t, bl);
 }
 
 __device__ __forceinline__ void red_put(float* slot, const wmma_fv8_t& x, int base) {
@@ -1755,13 +1772,13 @@ void gdp_wy_mamba2_gate_and_norm_dv64_kernel(
 // ============================================================================
 // W25-6 Fast L2-Resident Fused Pipeline (for H_QK == H_V):
 //   Fixes Slot 25's 129.0 ms/1K (4.18x slowdown vs 30.9 ms/1K legacy):
-//     1. Prep runs conv1d_silu_k4 + gates + L2-norm + Split-FP16 EXACTLY 1.0x per
+//     1. Prep runs conv1d_silu_k4 + gates + L2-norm + FP16 packing once per
 //        token using a VGPR 4-tap shift register + nontemporal qkv_raw loads
 //        (eliminates 17x redundant conv1d + 4x unshared tap amplification = 88 GiB/1K!),
 //        writes head-major chunk-contiguous Q_p, K_p, V_p, G_meta into the
 //        L2-resident slice of T_scratch, and fuses the rolling conv_state update.
-//     2. Stage 1 reads Q_p, K_p, G_meta directly from L2 (18 KiB LDS, 4 barriers,
-//        0 B scratch, 0 conv1d/norm/split, grid=(H_V, nc_s)).
+//     2. Stage 1 reads Q_p, K_p, G_meta directly from L2 (4 barriers, no global
+//        scratch besides prep, grid=(H_V, nc_s)).
 //     3. Stage 2+3 runs single-pass (G=1, 96 CTAs = 100% of RX 7900 XTX 96 CUs,
 //        eliminates 3.625x par_scan R/B/Pass-2 amplification), reads Q_p/K_p/V_p/T_p
 //        directly from L2 (0 B scratch, 1-barrier flat s_red, 4 barriers/chunk,
@@ -1774,10 +1791,17 @@ void gdp_wy_mamba2_gate_and_norm_dv64_kernel(
 inline constexpr size_t kGMetaFloats = 256;          // 1,024 B per (h, c)
 inline constexpr int    kPrepThreads = 192;          // 6 warps: w0=Q, w1..3=K0..2, w4=V01, w5=V2+G
 
+template <bool Split>
+using PrepValue = std::conditional_t<Split, float, _Float16>;
+
+template <bool Split>
+inline constexpr int kPrepPlanes = Split ? 2 : 1;
+
+template <bool Split>
 struct PrepLayout {
-    _Float16* q_p;      // [H_QK][nc_s][2][8][16][16]     8,192 B / slot
-    _Float16* k_p;      // [H_QK][nc_s][2][8][48][16]    24,576 B / slot
-    float*    v_p;      // [H_V][nc_s][48][64]           12,288 B / slot
+    _Float16* q_p;      // [H_QK][nc_s][planes][8][16][16]
+    _Float16* k_p;      // [H_QK][nc_s][planes][8][48][16]
+    PrepValue<Split>* v_p; // [H_V][nc_s][48][64]
     _Float16* t_p;      // [H_V][nc_s][48][48]            4,608 B / slot
     float*    g_meta;   // [H_V][nc_s][256]               1,024 B / slot
     int       nc_s;
@@ -1786,33 +1810,36 @@ struct PrepLayout {
 // W30-LaneD: Kt_p (24,576 B/slot = 32.7% of prep scratch) is gone — Stage 2+3
 // now transposes K_p tiles into the dead s_red tail before (F2). 512 tokens =
 // 37.125 MiB (was 55.125 MiB); 1024 tokens = 74.25 MiB <= 116.5 MiB scratch.
+template <bool Split>
 inline constexpr size_t prep_slice_bytes(int sm, int H_QK, int H_V) noexcept {
     if (sm <= 0 || H_QK <= 0 || H_V <= 0) return 0;
     const size_t nc_s = gdp_wy_wmma_num_chunks(sm);
-    return size_t(H_QK) * nc_s * (8192ULL + 24576ULL) +
-           size_t(H_V)  * nc_s * (12288ULL + 4608ULL + 1024ULL);
+    return size_t(H_QK) * nc_s * kPrepPlanes<Split> * (4096ULL + 12288ULL) +
+           size_t(H_V)  * nc_s * (3072ULL * sizeof(PrepValue<Split>) + 4608ULL + 1024ULL);
 }
 
-inline PrepLayout make_prep_layout(void* base, int sm, int H_QK, int H_V) noexcept {
-    PrepLayout L{};
+template <bool Split>
+inline PrepLayout<Split> make_prep_layout(void* base, int sm, int H_QK, int H_V) noexcept {
+    PrepLayout<Split> L{};
     const size_t nc_s = gdp_wy_wmma_num_chunks(sm);
     uint8_t* p = reinterpret_cast<uint8_t*>(base);
-    L.q_p    = reinterpret_cast<_Float16*>(p); p += size_t(H_QK) * nc_s * 8192ULL;
-    L.k_p    = reinterpret_cast<_Float16*>(p); p += size_t(H_QK) * nc_s * 24576ULL;
-    L.v_p    = reinterpret_cast<float*>(p);    p += size_t(H_V)  * nc_s * 12288ULL;
+    L.q_p    = reinterpret_cast<_Float16*>(p); p += size_t(H_QK) * nc_s * 4096ULL * kPrepPlanes<Split>;
+    L.k_p    = reinterpret_cast<_Float16*>(p); p += size_t(H_QK) * nc_s * 12288ULL * kPrepPlanes<Split>;
+    L.v_p    = reinterpret_cast<PrepValue<Split>*>(p); p += size_t(H_V) * nc_s * 3072ULL * sizeof(PrepValue<Split>);
     L.t_p    = reinterpret_cast<_Float16*>(p); p += size_t(H_V)  * nc_s * 4608ULL;
     L.g_meta = reinterpret_cast<float*>(p);
     L.nc_s   = static_cast<int>(nc_s);
     return L;
 }
 
+template <bool Split>
 inline int pick_prep_slice_tokens(int M, int H_QK, int H_V, size_t scratch_bytes) noexcept {
     if (H_QK != H_V || M <= 0) return 0;
     constexpr int kCandidates[7] = {1024, 512, 256, 128, 64, 32, 16};
     for (int cand : kCandidates) {
         if (cand > M && cand > 16) continue;
         const int eff = (cand > M) ? M : cand;
-        if (prep_slice_bytes(eff, H_QK, H_V) <= scratch_bytes) {
+        if (prep_slice_bytes<Split>(eff, H_QK, H_V) <= scratch_bytes) {
             return eff;
         }
     }
@@ -1855,6 +1882,7 @@ __device__ __forceinline__ void prep_chunk_gates(
     }
 }
 
+template <bool Split>
 __global__ __launch_bounds__(kPrepThreads, 4)
 void gdp_wy_prep_conv_gates_c16_kernel(
     const float* __restrict__ qkv_raw,
@@ -1862,7 +1890,7 @@ void gdp_wy_prep_conv_gates_c16_kernel(
     FusedConvParams fp,
     _Float16* __restrict__ q_p,
     _Float16* __restrict__ k_p,
-    float* __restrict__ v_p,
+    PrepValue<Split>* __restrict__ v_p,
     float* __restrict__ g_meta,
     int slice_off, int sm, int M, int H_V, int nc_s, int c_per_blk, bool update_conv_state)
 {
@@ -1933,11 +1961,11 @@ void gdp_wy_prep_conv_gates_c16_kernel(
         const int    L    = imin(kC, M - m0);
         const size_t slot = size_t(h) * size_t(nc_s) + size_t(c);
 
-        _Float16* qp0 = q_p + (slot * 2 + 0) * 2048 + dk_tile * 256 + dk_in;
+        _Float16* qp0 = q_p + (slot * kPrepPlanes<Split>) * 2048 + dk_tile * 256 + dk_in;
         _Float16* qp1 = qp0 + 2048;
-        _Float16* kp0 = k_p + (slot * 2 + 0) * 6144 + dk_tile * 768 + dk_in;
+        _Float16* kp0 = k_p + (slot * kPrepPlanes<Split>) * 6144 + dk_tile * 768 + dk_in;
         _Float16* kp1 = kp0 + 6144;
-        float*    vp  = v_p + slot * 3072 + size_t(v_l16 << 2);
+        PrepValue<Split>* vp = v_p + slot * 3072 + size_t(v_l16 << 2);
 
 #pragma unroll 1
         for (int t = 0; t < kC; ++t) {
@@ -1955,20 +1983,34 @@ void gdp_wy_prep_conv_gates_c16_kernel(
                 const float sq  = warp_sum(fmaf(y.x, y.x, fmaf(y.y, y.y, fmaf(y.z, y.z, y.w * y.w))));
                 const float inv = (t < L) ? (rsqrtf(sq + kNormEps) * (warp == 0 ? kInvSqrtDk : 1.0f)) : 0.0f;
                 uint2 hi2, lo2;
-                pack_split4_unit(y, inv, hi2, lo2);
+                if constexpr (Split) {
+                    pack_split4_unit(y, inv, hi2, lo2);
+                } else {
+                    hi2 = make_uint2(uint32_t(f16_bits(y.x * inv)) | (uint32_t(f16_bits(y.y * inv)) << 16),
+                                     uint32_t(f16_bits(y.z * inv)) | (uint32_t(f16_bits(y.w * inv)) << 16));
+                }
                 if (warp == 0) {
                     *reinterpret_cast<uint2*>(qp0 + t * 16) = hi2;
-                    *reinterpret_cast<uint2*>(qp1 + t * 16) = lo2;
+                    if constexpr (Split) *reinterpret_cast<uint2*>(qp1 + t * 16) = lo2;
                 } else {
                     const int j = t * kRV + u_k;
                     *reinterpret_cast<uint2*>(kp0 + j * 16) = hi2;
-                    *reinterpret_cast<uint2*>(kp1 + j * 16) = lo2;
+                    if constexpr (Split) *reinterpret_cast<uint2*>(kp1 + j * 16) = lo2;
                 }
             } else if (active_ch) {
                 const float bj = (t < L) ? s_beta[lc & 1][v_u][t] : 0.0f;
                 const int j = t * kRV + v_u;
-                *reinterpret_cast<float4*>(vp + j * kDV) =
-                    make_float4(y.x * bj, y.y * bj, y.z * bj, y.w * bj);
+                const float4 v = make_float4(y.x * bj, y.y * bj, y.z * bj, y.w * bj);
+                if constexpr (Split) {
+                    *reinterpret_cast<float4*>(vp + j * kDV) = v;
+                } else {
+                    const auto half_bits = [](float x) {
+                        return uint32_t(f16_bits(fminf(fmaxf(x, -kF16MaxFinite), kF16MaxFinite)));
+                    };
+                    *reinterpret_cast<uint2*>(vp + j * kDV) =
+                        make_uint2(half_bits(v.x) | (half_bits(v.y) << 16),
+                                   half_bits(v.z) | (half_bits(v.w) << 16));
+                }
             }
         }
         (void)is_k;
@@ -2005,13 +2047,14 @@ void gdp_wy_prep_conv_gates_c16_kernel(
     }
 }
 
+template <bool Split>
 __device__ __forceinline__ void gdp_wy_prep_conv_gates_c16_bf16_body(
     const uint16_t* __restrict__ qkv_raw,
     float* __restrict__ conv_state_io,
     FusedConvParams fp,
     _Float16* __restrict__ q_p,
     _Float16* __restrict__ k_p,
-    float* __restrict__ v_p,
+    PrepValue<Split>* __restrict__ v_p,
     float* __restrict__ g_meta,
     int slice_off, int sm, int M, int H_V, int nc_s, int c_per_blk, bool update_conv_state)
 {
@@ -2082,11 +2125,11 @@ __device__ __forceinline__ void gdp_wy_prep_conv_gates_c16_bf16_body(
         const int    L    = imin(kC, M - m0);
         const size_t slot = size_t(h) * size_t(nc_s) + size_t(c);
 
-        _Float16* qp0 = q_p + (slot * 2 + 0) * 2048 + dk_tile * 256 + dk_in;
+        _Float16* qp0 = q_p + (slot * kPrepPlanes<Split>) * 2048 + dk_tile * 256 + dk_in;
         _Float16* qp1 = qp0 + 2048;
-        _Float16* kp0 = k_p + (slot * 2 + 0) * 6144 + dk_tile * 768 + dk_in;
+        _Float16* kp0 = k_p + (slot * kPrepPlanes<Split>) * 6144 + dk_tile * 768 + dk_in;
         _Float16* kp1 = kp0 + 6144;
-        float*    vp  = v_p + slot * 3072 + size_t(v_l16 << 2);
+        PrepValue<Split>* vp = v_p + slot * 3072 + size_t(v_l16 << 2);
 
 #pragma unroll 1
         for (int t = 0; t < kC; ++t) {
@@ -2104,20 +2147,34 @@ __device__ __forceinline__ void gdp_wy_prep_conv_gates_c16_bf16_body(
                 const float sq  = warp_sum(fmaf(y.x, y.x, fmaf(y.y, y.y, fmaf(y.z, y.z, y.w * y.w))));
                 const float inv = (t < L) ? (rsqrtf(sq + kNormEps) * (warp == 0 ? kInvSqrtDk : 1.0f)) : 0.0f;
                 uint2 hi2, lo2;
-                pack_split4_unit(y, inv, hi2, lo2);
+                if constexpr (Split) {
+                    pack_split4_unit(y, inv, hi2, lo2);
+                } else {
+                    hi2 = make_uint2(uint32_t(f16_bits(y.x * inv)) | (uint32_t(f16_bits(y.y * inv)) << 16),
+                                     uint32_t(f16_bits(y.z * inv)) | (uint32_t(f16_bits(y.w * inv)) << 16));
+                }
                 if (warp == 0) {
                     *reinterpret_cast<uint2*>(qp0 + t * 16) = hi2;
-                    *reinterpret_cast<uint2*>(qp1 + t * 16) = lo2;
+                    if constexpr (Split) *reinterpret_cast<uint2*>(qp1 + t * 16) = lo2;
                 } else {
                     const int j = t * kRV + u_k;
                     *reinterpret_cast<uint2*>(kp0 + j * 16) = hi2;
-                    *reinterpret_cast<uint2*>(kp1 + j * 16) = lo2;
+                    if constexpr (Split) *reinterpret_cast<uint2*>(kp1 + j * 16) = lo2;
                 }
             } else if (active_ch) {
                 const float bj = (t < L) ? s_beta[lc & 1][v_u][t] : 0.0f;
                 const int j = t * kRV + v_u;
-                *reinterpret_cast<float4*>(vp + j * kDV) =
-                    make_float4(y.x * bj, y.y * bj, y.z * bj, y.w * bj);
+                const float4 v = make_float4(y.x * bj, y.y * bj, y.z * bj, y.w * bj);
+                if constexpr (Split) {
+                    *reinterpret_cast<float4*>(vp + j * kDV) = v;
+                } else {
+                    const auto half_bits = [](float x) {
+                        return uint32_t(f16_bits(fminf(fmaxf(x, -kF16MaxFinite), kF16MaxFinite)));
+                    };
+                    *reinterpret_cast<uint2*>(vp + j * kDV) =
+                        make_uint2(half_bits(v.x) | (half_bits(v.y) << 16),
+                                   half_bits(v.z) | (half_bits(v.w) << 16));
+                }
             }
         }
         (void)is_k;
@@ -2154,6 +2211,7 @@ __device__ __forceinline__ void gdp_wy_prep_conv_gates_c16_bf16_body(
     }
 }
 
+template <bool Split>
 __global__ __launch_bounds__(kPrepThreads, 4)
 void gdp_wy_prep_conv_gates_c16_bf16_kernel(
     const uint16_t* __restrict__ qkv_raw,
@@ -2161,15 +2219,16 @@ void gdp_wy_prep_conv_gates_c16_bf16_kernel(
     FusedConvParams fp,
     _Float16* __restrict__ q_p,
     _Float16* __restrict__ k_p,
-    float* __restrict__ v_p,
+    PrepValue<Split>* __restrict__ v_p,
     float* __restrict__ g_meta,
     int slice_off, int sm, int M, int H_V, int nc_s, int c_per_blk, bool update_conv_state)
 {
-    gdp_wy_prep_conv_gates_c16_bf16_body(
+    gdp_wy_prep_conv_gates_c16_bf16_body<Split>(
         qkv_raw, conv_state_io, fp, q_p, k_p, v_p, g_meta,
         slice_off, sm, M, H_V, nc_s, c_per_blk, update_conv_state);
 }
 
+template <bool Split>
 __global__ __launch_bounds__(kBlockThreads, 4)
 void gdp_wy_stage1_T_from_prep_c16_kernel(
     const _Float16* __restrict__ q_p,
@@ -2183,9 +2242,9 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
     if (h >= H_V || c_idx >= nc_s) return;
 
     const size_t slot = size_t(h) * size_t(nc_s) + size_t(c_idx);
-    const _Float16* qp0 = q_p + (slot * 2 + 0) * 2048;
+    const _Float16* qp0 = q_p + (slot * kPrepPlanes<Split>) * 2048;
     const _Float16* qp1 = qp0 + 2048;
-    const _Float16* kp0 = k_p + (slot * 2 + 0) * 6144;
+    const _Float16* kp0 = k_p + (slot * kPrepPlanes<Split>) * 6144;
     const _Float16* kp1 = kp0 + 6144;
     const float*    gm  = g_meta + (slot << 8);
     _Float16*       dst = t_p + slot * size_t(kN * kN);
@@ -2196,13 +2255,13 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
     const int l16  = lane & 15;
     const int hi   = lane >> 4;
 
-    // 18,816 B LDS (2.25x smaller than old 42,368 B -> 6 CTAs/WGP!).
+    // The A and triangular-factor tiles use the selected number of FP16 planes.
     __shared__ alignas(16) float    s_L[3][kC * kC];       // 3,072 B (aliased by s_t21, s_m20)
     __shared__ alignas(16) float    s_qk2[8][6 * kC];      // 3,072 B
     __shared__ alignas(16) float    s_tb[3][kC * kC];      // 3,072 B (aliased by s_x)
-    __shared__ alignas(16) _Float16 s_A[3][2 * kC * kC];   // 3,072 B
-    __shared__ alignas(16) _Float16 s_tf_row[3][512];      // 3,072 B
-    __shared__ alignas(16) _Float16 s_tf_col[3][512];      // 3,072 B
+    __shared__ alignas(16) _Float16 s_A[3][kPrepPlanes<Split> * kC * kC];
+    __shared__ alignas(16) _Float16 s_tf_row[3][kPrepPlanes<Split> * 256];
+    __shared__ alignas(16) _Float16 s_tf_col[3][kPrepPlanes<Split> * 256];
     __shared__ alignas(16) float    s_gb[96];              //   384 B: G_log2[0..47], B[48..95]
 
     const float gb_pre = (tid < 96) ? gm[tid] : 0.0f;
@@ -2228,22 +2287,25 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
             // W31-6: diagonal K K^T blocks have A == B (same row bases, same 768 stride):
             // load the fragment pair once and reuse it for both A and B operands (bit-exact).
             const wmma_hv_t ah = ld_hv_g(a0 + kk * a_step);
-            const wmma_hv_t al = ld_hv_g(a1 + kk * a_step);
+            const wmma_hv_t al = Split ? ld_hv_g(a1 + kk * a_step) : wmma_hv_t{};
             wmma_hv_t bh = ah, bl = al;
             if (!same_ab) {
                 bh = ld_hv_g(b0 + kk * 768);
-                bl = ld_hv_g(b1 + kk * 768);
+                if constexpr (Split) bl = ld_hv_g(b1 + kk * 768);
             }
-            acc = wmma_split3_bf<0, 0, 1, 0, 1>(ah, al, bh, bl, acc);
+            if constexpr (Split) acc = wmma_split3_bf<0, 0, 1, 0, 1>(ah, al, bh, bl, acc);
+            else acc = wmma_f16_bf<0, 0, 0>(ah, bh, acc);
         }
 
         {
-            const wmma_fv8_t p2 = wmma_split3_bf<0, 0, 1, 0, 1>(
-                ld_hv_g(qp0 + warp * 256 + (l16 << 4)),
+            const wmma_hv_t q = ld_hv_g(qp0 + warp * 256 + (l16 << 4));
+            const wmma_hv_t k = ld_hv_g(kp0 + warp * 768 + ((32 + l16) << 4));
+            const wmma_fv8_t p2 = Split ? wmma_split3_bf<0, 0, 1, 0, 1>(
+                q,
                 ld_hv_g(qp1 + warp * 256 + (l16 << 4)),
-                ld_hv_g(kp0 + warp * 768 + ((32 + l16) << 4)),
+                k,
                 ld_hv_g(kp1 + warp * 768 + ((32 + l16) << 4)),
-                fv8_zero());
+                fv8_zero()) : wmma_f16_bf<0, 0, 0>(q, k, fv8_zero());
 #pragma unroll
             for (int k = 5; k < 8; ++k) {
                 s_qk2[warp][(2 * k + hi - 10) * kC + l16] = p2[k];
@@ -2280,11 +2342,9 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
                     const int gi = a_row_base + rl;
                     const int gj = b_row_base + l16;
                     const float v = acc[k] * s_B[gi] * gdp_exp2f(fminf(s_G[gi] - s_G[gj], 0.0f));
-                    uint16_t vh, vl;
-                    split1_unit(v, vh, vl);
                     const int e = (rl << 4) + l16;
-                    Aptr[e]           = __builtin_bit_cast(_Float16, vh);
-                    Aptr[kC * kC + e] = __builtin_bit_cast(_Float16, vl);
+                    Aptr[e] = _Float16(v);
+                    if constexpr (Split) Aptr[kC * kC + e] = _Float16(v - float(Aptr[e]));
                 }
             }
         } else {
@@ -2327,12 +2387,14 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
                 }
                 Tb[(r << 4) + c] = val;
                 gdst[r * kN + c] = _Float16(val);
-                uint16_t vh, vl;
-                split1_unit(val, vh, vl);
-                trow[(r << 4) + c]       = __builtin_bit_cast(_Float16, vh);
-                trow[256 + (r << 4) + c] = __builtin_bit_cast(_Float16, vl);
-                tcol[(c << 4) + r]       = __builtin_bit_cast(_Float16, vh);
-                tcol[256 + (c << 4) + r] = __builtin_bit_cast(_Float16, vl);
+                const _Float16 vh = _Float16(val);
+                trow[(r << 4) + c] = vh;
+                tcol[(c << 4) + r] = vh;
+                if constexpr (Split) {
+                    const _Float16 vl = _Float16(val - float(vh));
+                    trow[256 + (r << 4) + c] = vl;
+                    tcol[256 + (c << 4) + r] = vl;
+                }
             }
         }
     } else if (warp == 6) {
@@ -2356,8 +2418,8 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
     }
     wg_lds_barrier();   // 3: T0, T1, T2 ready; s_L, s_qk2, s_tb dead
 
-    _Float16* s_x   = reinterpret_cast<_Float16*>(s_tb);   // [3][512] 3,072 B
-    _Float16* s_t21 = reinterpret_cast<_Float16*>(s_L);    // [512]    1,024 B
+    _Float16* s_x   = reinterpret_cast<_Float16*>(s_tb);   // Three packed tiles.
+    _Float16* s_t21 = reinterpret_cast<_Float16*>(s_L);    // One packed tile.
     float*    s_m20 = s_L[0] + 256;                        // [256]    1,024 B
 
     // Phase 3: X10 = A10*T0 (w0), X21 = A21*T1 (w1), X20 = A20*T0 (w2).
@@ -2366,8 +2428,10 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
         const int t_idx = (warp == 1) ? 1 : 0;
         const _Float16* ap = s_A[a_idx] + (l16 << 4);
         const _Float16* tp = s_tf_col[t_idx] + (l16 << 4);
-        const wmma_fv8_t x = wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv(ap), ld_hv(ap + 256), ld_hv(tp), ld_hv(tp + 256), fv8_zero());
-        st_tile_t(s_x + warp * 512, x, l16, hi);
+        const wmma_fv8_t x = Split
+            ? wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv(ap), ld_hv(ap + 256), ld_hv(tp), ld_hv(tp + 256), fv8_zero())
+            : wmma_f16_bf<0, 0, 0>(ld_hv(ap), ld_hv(tp), fv8_zero());
+        st_tile_t<Split>(s_x + warp * (256 * kPrepPlanes<Split>), x, l16, hi);
     }
     wg_lds_barrier();   // 3
 
@@ -2375,8 +2439,10 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
     if (warp < 3) {
         const int t_idx = (warp == 0) ? 1 : 2;
         const _Float16* tp = s_tf_row[t_idx] + (l16 << 4);
-        const _Float16* xp = s_x + warp * 512 + (l16 << 4);
-        const wmma_fv8_t p = wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv(tp), ld_hv(tp + 256), ld_hv(xp), ld_hv(xp + 256), fv8_zero());
+        const _Float16* xp = s_x + warp * (256 * kPrepPlanes<Split>) + (l16 << 4);
+        const wmma_fv8_t p = Split
+            ? wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv(tp), ld_hv(tp + 256), ld_hv(xp), ld_hv(xp + 256), fv8_zero())
+            : wmma_f16_bf<0, 0, 0>(ld_hv(tp), ld_hv(xp), fv8_zero());
         if (warp == 0) {
             st_tile_f16_global(dst, 1, 0, p, l16, hi, /*neg=*/true);
         } else if (warp == 1) {
@@ -2384,7 +2450,7 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
 #pragma unroll
             for (int k = 0; k < 8; ++k) np[k] = -p[k];
             st_tile_f16_global(dst, 2, 1, np, l16, hi, /*neg=*/false);
-            st_tile_row(s_t21, np, l16, hi);
+            st_tile_row<Split>(s_t21, np, l16, hi);
         } else {
 #pragma unroll
             for (int k = 0; k < 8; ++k) s_m20[((k << 1) + hi) * kC + l16] = -p[k];
@@ -2396,7 +2462,9 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
     if (warp == 0) {
         const _Float16* x0 = s_x + (l16 << 4);
         const _Float16* t21p = s_t21 + (l16 << 4);
-        const wmma_fv8_t prod = wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv(t21p), ld_hv(t21p + 256), ld_hv(x0), ld_hv(x0 + 256), fv8_zero());
+        const wmma_fv8_t prod = Split
+            ? wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv(t21p), ld_hv(t21p + 256), ld_hv(x0), ld_hv(x0 + 256), fv8_zero())
+            : wmma_f16_bf<0, 0, 0>(ld_hv(t21p), ld_hv(x0), fv8_zero());
         wmma_fv8_t t20;
 #pragma unroll
         for (int k = 0; k < 8; ++k) t20[k] = s_m20[((k << 1) + hi) * kC + l16] - prod[k];
@@ -2404,11 +2472,12 @@ void gdp_wy_stage1_T_from_prep_c16_kernel(
     }
 }
 
+template <bool Split>
 __global__ __launch_bounds__(kBlockThreads, 2)
 void gdp_wy_stage23_from_prep_c16_kernel(
     const _Float16* __restrict__ q_p,
     const _Float16* __restrict__ k_p,
-    const float* __restrict__ v_p,
+    const PrepValue<Split>* __restrict__ v_p,
     const _Float16* __restrict__ t_p,
     const float* __restrict__ g_meta,
     float* __restrict__ state_f32,
@@ -2426,20 +2495,23 @@ void gdp_wy_stage23_from_prep_c16_kernel(
     const int l16  = lane & 15;
     const int hi   = lane >> 4;
 
-    // 47,616 B LDS (<= 64 KiB -> 2 CTAs/WGP): fast single-pass s_red reduction.
+    constexpr int kTile = 256 * kPrepPlanes<Split>;
+    constexpr int kKtStride = 3 * kPrepPlanes<Split> * kKtTileWords;
+    using VPack = std::conditional_t<Split, float4, uint2>;
     __shared__ alignas(16) float    s_red[4 * 8 * 256];   // 32,768 B (1-barrier flat sum; then s_kt)
-    __shared__ alignas(16) _Float16 s_e[3 * 512];         //  3,072 B
-    __shared__ alignas(16) _Float16 s_d[3 * 512];         //  3,072 B
+    __shared__ alignas(16) _Float16 s_e[3 * kTile];
+    __shared__ alignas(16) _Float16 s_d[3 * kTile];
     __shared__ alignas(16) _Float16 s_t[kN * kN];         //  4,608 B
-    __shared__ alignas(16) float    s_v[kN][kDVRows];     //  3,072 B
+    __shared__ alignas(16) PrepValue<Split> s_v[kN][kDVRows];     // reused for decayed Delta
     __shared__ alignas(16) float    s_gm[kGMetaFloats];   //  1,024 B: bg[96..143], c_dec[144..191], egp[192..207], ge[208]
-    _Float16* s_d_dec = reinterpret_cast<_Float16*>(s_v);   // [3][512] = 3,072 B (s_v dead after barrier 3)
-    static_assert(kKtTotalBytes <= int(sizeof(s_red)), "s_kt must fit in dead s_red");
-    // W31-6: dead s_red holds conflict-free K^T (27,648 B, pad18/uint2 layout).
+    static_assert(3 * kTile * int(sizeof(_Float16)) == int(sizeof(s_v)));
+    _Float16* s_d_dec = reinterpret_cast<_Float16*>(s_v);   // s_v is dead after barrier 3.
+    static_assert(8 * kKtStride * int(sizeof(uint32_t)) <= int(sizeof(s_red)), "s_kt must fit in dead s_red");
+    // W31-6: dead s_red holds conflict-free K^T (pad18/uint2 layout).
     uint32_t* s_kt_w = reinterpret_cast<uint32_t*>(s_red);
 
     const size_t st_off = (size_t(h) * kDV + size_t(dv0) + size_t(l16)) * kDK + size_t(16 * warp + hi);
-    wmma_fv8_t S0T;
+    wmma_fv8_t S0T;  // FP32 across all chunks; only the WMMA input fragment is rounded.
     {
         const float* st_in = state_f32 + st_off;
 #pragma unroll
@@ -2450,9 +2522,9 @@ void gdp_wy_stage23_from_prep_c16_kernel(
     for (int c_idx = 0; c_idx < nc_s; ++c_idx) {
         const size_t slot = size_t(h) * size_t(nc_s) + size_t(c_idx);
         const int    L    = imin(kC, sm - c_idx * kC);
-        const _Float16* qp0  = q_p  + (slot * 2 + 0) * 2048 + warp * 256 + (l16 << 4);
+        const _Float16* qp0  = q_p  + (slot * kPrepPlanes<Split>) * 2048 + warp * 256 + (l16 << 4);
         const _Float16* qp1  = qp0  + 2048;
-        const _Float16* kp0  = k_p  + (slot * 2 + 0) * 6144 + warp * 768 + (l16 << 4);
+        const _Float16* kp0  = k_p  + (slot * kPrepPlanes<Split>) * 6144 + warp * 768 + (l16 << 4);
         const _Float16* kp1  = kp0  + 6144;
         const float*    gm   = g_meta + (slot << 8);
         const uint4*    tp_g = reinterpret_cast<const uint4*>(t_p + slot * size_t(kN * kN));
@@ -2460,25 +2532,25 @@ void gdp_wy_stage23_from_prep_c16_kernel(
         // Issue ALL L2 global loads into registers in parallel BEFORE any LDS store or vmcnt wait!
         const uint4  t0_r = tp_g[tid];
         const uint4  t1_r = (tid < 32) ? tp_g[256 + tid] : make_uint4(0u, 0u, 0u, 0u);
-        const float4 v_r  = (tid < kN * 4)
-            ? *reinterpret_cast<const float4*>(v_p + slot * 3072 + size_t(tid >> 2) * kDV + size_t(dv0) + size_t((tid & 3) << 2))
-            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const VPack v_r  = (tid < kN * 4)
+            ? *reinterpret_cast<const VPack*>(v_p + slot * 3072 + size_t(tid >> 2) * kDV + size_t(dv0) + size_t((tid & 3) << 2))
+            : VPack{};
         const float  gm_r = (tid >= 96 && tid < 209) ? gm[tid] : 0.0f;
 
-        const wmma_hv_t kh0 = ld_hv_g(kp0),       kl0 = ld_hv_g(kp1);
-        const wmma_hv_t kh1 = ld_hv_g(kp0 + 256), kl1 = ld_hv_g(kp1 + 256);
-        const wmma_hv_t kh2 = ld_hv_g(kp0 + 512), kl2 = ld_hv_g(kp1 + 512);
-        const wmma_hv_t qh  = ld_hv_g(qp0),       ql  = ld_hv_g(qp1);
+        const wmma_hv_t kh0 = ld_hv_g(kp0),       kl0 = Split ? ld_hv_g(kp1) : wmma_hv_t{};
+        const wmma_hv_t kh1 = ld_hv_g(kp0 + 256), kl1 = Split ? ld_hv_g(kp1 + 256) : wmma_hv_t{};
+        const wmma_hv_t kh2 = ld_hv_g(kp0 + 512), kl2 = Split ? ld_hv_g(kp1 + 512) : wmma_hv_t{};
+        const wmma_hv_t qh  = ld_hv_g(qp0),       ql  = Split ? ld_hv_g(qp1) : wmma_hv_t{};
 
         // Hide all L2 load latency behind S0T fragment packing + LDS stores!
         wmma_hv_t s_hi, s_lo;
-        pack_s0t_to_b(S0T, hi, s_hi, s_lo);
+        pack_s0t_to_b<Split>(S0T, hi, s_hi, s_lo);
         comp_fence();
 
         // Store T_p, V_p, G_meta to LDS (all issued up front, zero serialized waits).
         reinterpret_cast<uint4*>(s_t)[tid] = t0_r;
         if (tid < 32) reinterpret_cast<uint4*>(s_t)[256 + tid] = t1_r;
-        if (tid < kN * 4) *reinterpret_cast<float4*>(&s_v[tid >> 2][(tid & 3) << 2]) = v_r;
+        if (tid < kN * 4) *reinterpret_cast<VPack*>(&s_v[tid >> 2][(tid & 3) << 2]) = v_r;
         if (tid >= 96 && tid < 209) s_gm[tid] = gm_r;
         comp_fence();
 
@@ -2490,14 +2562,16 @@ void gdp_wy_stage23_from_prep_c16_kernel(
         x1 = wmma_f16_bf<1, 2, 0>(kh1, s_hi, x1);
         x2 = wmma_f16_bf<2, 4, 0>(kh2, s_hi, x2);
         x3 = wmma_f16_bf<3, 6, 0>(qh,  s_hi, x3);
-        x0 = wmma_f16_bf<0, 0, 1>(kh0, s_lo, x0);
-        x1 = wmma_f16_bf<1, 2, 1>(kh1, s_lo, x1);
-        x2 = wmma_f16_bf<2, 4, 1>(kh2, s_lo, x2);
-        x3 = wmma_f16_bf<3, 6, 1>(qh,  s_lo, x3);
-        x0 = wmma_f16_bf<0, 1, 0>(kl0, s_hi, x0);
-        x1 = wmma_f16_bf<1, 3, 0>(kl1, s_hi, x1);
-        x2 = wmma_f16_bf<2, 5, 0>(kl2, s_hi, x2);
-        x3 = wmma_f16_bf<3, 7, 0>(ql,  s_hi, x3);
+        if constexpr (Split) {
+            x0 = wmma_f16_bf<0, 0, 1>(kh0, s_lo, x0);
+            x1 = wmma_f16_bf<1, 2, 1>(kh1, s_lo, x1);
+            x2 = wmma_f16_bf<2, 4, 1>(kh2, s_lo, x2);
+            x3 = wmma_f16_bf<3, 6, 1>(qh,  s_lo, x3);
+            x0 = wmma_f16_bf<0, 1, 0>(kl0, s_hi, x0);
+            x1 = wmma_f16_bf<1, 3, 0>(kl1, s_hi, x1);
+            x2 = wmma_f16_bf<2, 5, 0>(kl2, s_hi, x2);
+            x3 = wmma_f16_bf<3, 7, 0>(ql,  s_hi, x3);
+        }
         wg_lds_barrier();   // 1: s_t ready (and prior s_red consumers finished on c_idx>0)
         {
             const float* bg = s_gm + 96;
@@ -2531,7 +2605,7 @@ void gdp_wy_stage23_from_prep_c16_kernel(
                 wmma_fv8_t e;
 #pragma unroll
                 for (int k = 0; k < 8; ++k) e[k] = s_v[16 * warp + (k << 1) + hi][l16] - sum[k];
-                st_tile_t(s_e + warp * 512, e, l16, hi);
+                st_tile_t<Split>(s_e + warp * kTile, e, l16, hi);
             } else {
                 q_s0t = sum;
             }
@@ -2540,23 +2614,24 @@ void gdp_wy_stage23_from_prep_c16_kernel(
 
         // W31-6: conflict-free K^T staging into dead s_red (no Kt_p scratch).
         // Source row lane j=l16 stores its 8 packed dk-pair words directly:
-        //   s_kt_w[warp][tile=jt*2+part][dk_pair=0..7][j=l16] (pad stride 18 words)
+        //   s_kt_w[warp][tile=jt*planes+part][dk_pair=0..7][j=l16] (pad stride 18 words)
         // F2 then reads 8 aligned uint2 rows per tile and packs halves via v_perm.
-        // s_d_dec aliases s_v (not s_red); s_kt fills the full 27,648 B s_red.
+        // s_d_dec aliases s_v. K^T uses the dead reduction buffer.
         if (hi == 0) {
-            uint32_t* sw = s_kt_w + size_t(warp) * kKtWarpWords + l16;
+            uint32_t* sw = s_kt_w + size_t(warp) * kKtStride + l16;
 #pragma unroll
             for (int jt = 0; jt < 3; ++jt) {
                 const wmma_hv_t kh = ld_hv_g(kp0 + jt * 256);
-                const wmma_hv_t kl = ld_hv_g(kp1 + jt * 256);
                 const wmma_u32x8_t wh = __builtin_bit_cast(wmma_u32x8_t, kh);
-                const wmma_u32x8_t wl = __builtin_bit_cast(wmma_u32x8_t, kl);
-                uint32_t* dh = sw + (jt * 2 + 0) * kKtTileWords;
-                uint32_t* dl = sw + (jt * 2 + 1) * kKtTileWords;
+                uint32_t* dh = sw + (jt * kPrepPlanes<Split>) * kKtTileWords;
 #pragma unroll
                 for (int pd = 0; pd < 8; ++pd) {
                     dh[pd * kKtPadWords] = wh[pd];
-                    dl[pd * kKtPadWords] = wl[pd];
+                }
+                if constexpr (Split) {
+                    const auto wl = __builtin_bit_cast(wmma_u32x8_t, ld_hv_g(kp1 + jt * 256));
+#pragma unroll
+                    for (int pd = 0; pd < 8; ++pd) dh[kKtTileWords + pd * kKtPadWords] = wl[pd];
                 }
             }
         }
@@ -2567,15 +2642,19 @@ void gdp_wy_stage23_from_prep_c16_kernel(
 #pragma unroll 1
             for (int jt = 0; jt <= warp; ++jt) {
                 const int off = (16 * warp + l16) * kN + 16 * jt;
-                const _Float16* ep = s_e + jt * 512 + (l16 << 4);
-                delta = wmma_f16_split2_bf<1, 0, 0, 1>(ld_hv(s_t + off), ld_hv(ep), ld_hv(ep + 256), delta);
+                const _Float16* ep = s_e + jt * kTile + (l16 << 4);
+                if constexpr (Split) {
+                    delta = wmma_f16_split2_bf<1, 0, 0, 1>(ld_hv(s_t + off), ld_hv(ep), ld_hv(ep + 256), delta);
+                } else {
+                    delta = wmma_f16_bf<1, 0, 0>(ld_hv(s_t + off), ld_hv(ep), delta);
+                }
             }
-            st_tile_t(s_d + warp * 512, delta, l16, hi);
+            st_tile_t<Split>(s_d + warp * kTile, delta, l16, hi);
             const float* cdec = s_gm + 144 + (warp << 4);
             wmma_fv8_t delta_dec;
 #pragma unroll
             for (int k = 0; k < 8; ++k) delta_dec[k] = delta[k] * cdec[(k << 1) + hi];
-            st_tile_t(s_d_dec + warp * 512, delta_dec, l16, hi);
+            st_tile_t<Split>(s_d_dec + warp * kTile, delta_dec, l16, hi);
         }
         wg_lds_barrier();   // 4: s_d and s_d_dec ready
 
@@ -2585,8 +2664,12 @@ void gdp_wy_stage23_from_prep_c16_kernel(
 #pragma unroll 1
             for (int jt = 0; jt < 3; ++jt) {
                 const int off = (((jt == 2) ? 16 : 0) + l16) * kN + ((jt == 0) ? 16 : 32);
-                const _Float16* dp = s_d + jt * 512 + (l16 << 4);
-                o = wmma_f16_split2_bf<1, 0, 0, 1>(ld_hv(s_t + off), ld_hv(dp), ld_hv(dp + 256), o);
+                const _Float16* dp = s_d + jt * kTile + (l16 << 4);
+                if constexpr (Split) {
+                    o = wmma_f16_split2_bf<1, 0, 0, 1>(ld_hv(s_t + off), ld_hv(dp), ld_hv(dp + 256), o);
+                } else {
+                    o = wmma_f16_bf<1, 0, 0>(ld_hv(s_t + off), ld_hv(dp), o);
+                }
             }
             const float* egp_p = s_gm + 192;
             float* out = out_f32 + (size_t(slice_off + c_idx * kC) * size_t(H_V) + size_t(h)) * kDV + size_t(dv0 + l16);
@@ -2602,16 +2685,22 @@ void gdp_wy_stage23_from_prep_c16_kernel(
             const float ge = s_gm[208];
 #pragma unroll
             for (int k = 0; k < 8; ++k) S0T[k] *= ge;
-            const _Float16* d0 = s_d_dec + 0 * 512 + (l16 << 4);
-            const _Float16* d1 = s_d_dec + 1 * 512 + (l16 << 4);
-            const _Float16* d2 = s_d_dec + 2 * 512 + (l16 << 4);
-            const uint32_t* kt_base = s_kt_w + size_t(warp) * kKtWarpWords;
-            S0T = wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv_kt(kt_base, 0, l16), ld_hv_kt(kt_base, 1, l16),
-                                                ld_hv(d0), ld_hv(d0 + 256), S0T);
-            S0T = wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv_kt(kt_base, 2, l16), ld_hv_kt(kt_base, 3, l16),
-                                                ld_hv(d1), ld_hv(d1 + 256), S0T);
-            S0T = wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv_kt(kt_base, 4, l16), ld_hv_kt(kt_base, 5, l16),
-                                                ld_hv(d2), ld_hv(d2 + 256), S0T);
+            const _Float16* d0 = s_d_dec + (l16 << 4);
+            const _Float16* d1 = s_d_dec + kTile + (l16 << 4);
+            const _Float16* d2 = s_d_dec + 2 * kTile + (l16 << 4);
+            const uint32_t* kt_base = s_kt_w + size_t(warp) * kKtStride;
+            if constexpr (Split) {
+                S0T = wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv_kt(kt_base, 0, l16), ld_hv_kt(kt_base, 1, l16),
+                                                    ld_hv(d0), ld_hv(d0 + 256), S0T);
+                S0T = wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv_kt(kt_base, 2, l16), ld_hv_kt(kt_base, 3, l16),
+                                                    ld_hv(d1), ld_hv(d1 + 256), S0T);
+                S0T = wmma_split3_bf<0, 0, 1, 0, 1>(ld_hv_kt(kt_base, 4, l16), ld_hv_kt(kt_base, 5, l16),
+                                                    ld_hv(d2), ld_hv(d2 + 256), S0T);
+            } else {
+                S0T = wmma_f16_bf<0, 0, 0>(ld_hv_kt(kt_base, 0, l16), ld_hv(d0), S0T);
+                S0T = wmma_f16_bf<0, 0, 0>(ld_hv_kt(kt_base, 1, l16), ld_hv(d1), S0T);
+                S0T = wmma_f16_bf<0, 0, 0>(ld_hv_kt(kt_base, 2, l16), ld_hv(d2), S0T);
+            }
         }
         if (c_idx + 1 < nc_s) wg_lds_barrier();   // 5 (wait for s_d_dec/s_t readers before next chunk)
     }
@@ -2755,7 +2844,15 @@ bool dispatch_stage23(
     return hipGetLastError() == hipSuccess;
 }
 
-template <typename QkvT>
+bool split3_legacy_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NEFON_GDP_WY_SPLIT3_LEGACY");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+template <bool Split, typename QkvT>
 bool launch_fused_conv_gates_c16_impl(
     const GdpWyWmmaFusedArgs& args, const QkvT* qkv_raw, GdpWyWmmaStream_t stream) noexcept
 {
@@ -2771,7 +2868,7 @@ bool launch_fused_conv_gates_c16_impl(
     fp.gdp_cder_ratio    = args.gdp_cder_ratio;
     fp.has_lower_bound   = args.has_decay_lower_bound;
 
-    const int slice_M = pick_prep_slice_tokens(args.M, args.H_QK, args.H_V, args.scratch_bytes);
+    const int slice_M = pick_prep_slice_tokens<Split>(args.M, args.H_QK, args.H_V, args.scratch_bytes);
     if (slice_M > 0) {
         const bool norm_aligned =
             (args.z_gate_f32 != nullptr) &&
@@ -2782,7 +2879,7 @@ bool launch_fused_conv_gates_c16_impl(
             const int nc_s = static_cast<int>(gdp_wy_wmma_num_chunks(sm));
             const int c_per_blk = (nc_s >= 32) ? 4 : ((nc_s >= 16) ? 2 : 1);
             const int n_tblocks = (nc_s + c_per_blk - 1) / c_per_blk;
-            const PrepLayout pl = make_prep_layout(args.T_scratch, sm, args.H_QK, args.H_V);
+            const auto pl = make_prep_layout<Split>(args.T_scratch, sm, args.H_QK, args.H_V);
             // W30-LaneD: conv_state is read AND written only by tblock 0 of the last slice
             // (same thread program order), so there is no cross-block race and no deferred
             // gdp_wy_update_conv_state_k4_kernel launch is needed on the fused path.
@@ -2791,12 +2888,12 @@ bool launch_fused_conv_gates_c16_impl(
 
             const dim3 grid_prep(static_cast<unsigned>(args.H_V), static_cast<unsigned>(n_tblocks), 1u);
             if constexpr (sizeof(QkvT) == 2) {
-                gdp_wy_prep_conv_gates_c16_bf16_kernel<<<grid_prep, kPrepThreads, 0, stream>>>(
+                gdp_wy_prep_conv_gates_c16_bf16_kernel<Split><<<grid_prep, kPrepThreads, 0, stream>>>(
                     qkv_raw, args.conv_state_f32, fp,
                     pl.q_p, pl.k_p, pl.v_p, pl.g_meta,
                     slice_off, sm, args.M, args.H_V, nc_s, c_per_blk, update_conv);
             } else {
-                gdp_wy_prep_conv_gates_c16_kernel<<<grid_prep, kPrepThreads, 0, stream>>>(
+                gdp_wy_prep_conv_gates_c16_kernel<Split><<<grid_prep, kPrepThreads, 0, stream>>>(
                     reinterpret_cast<const float*>(qkv_raw), args.conv_state_f32, fp,
                     pl.q_p, pl.k_p, pl.v_p, pl.g_meta,
                     slice_off, sm, args.M, args.H_V, nc_s, c_per_blk, update_conv);
@@ -2804,12 +2901,12 @@ bool launch_fused_conv_gates_c16_impl(
             if (hipGetLastError() != hipSuccess) return false;
 
             const dim3 grid_s1(static_cast<unsigned>(args.H_V), static_cast<unsigned>(nc_s), 1u);
-            gdp_wy_stage1_T_from_prep_c16_kernel<<<grid_s1, kBlockThreads, 0, stream>>>(
+            gdp_wy_stage1_T_from_prep_c16_kernel<Split><<<grid_s1, kBlockThreads, 0, stream>>>(
                 pl.q_p, pl.k_p, pl.g_meta, pl.t_p, args.H_V, nc_s);
             if (hipGetLastError() != hipSuccess) return false;
 
             const dim3 grid_s23(static_cast<unsigned>(args.H_V) * static_cast<unsigned>(kDvTiles), 1u, 1u);
-            gdp_wy_stage23_from_prep_c16_kernel<<<grid_s23, kBlockThreads, 0, stream>>>(
+            gdp_wy_stage23_from_prep_c16_kernel<Split><<<grid_s23, kBlockThreads, 0, stream>>>(
                 pl.q_p, pl.k_p, pl.v_p, pl.t_p, pl.g_meta,
                 args.state_f32, args.out_f32, slice_off, sm, args.H_V, nc_s);
             if (hipGetLastError() != hipSuccess) return false;
@@ -2918,7 +3015,9 @@ bool launch_gdp_wy_stage23_fused_wmma(const GdpWyWmmaArgs& args, GdpWyWmmaStream
 bool launch_gdp_wy_fused_conv_gates_c16(const GdpWyWmmaFusedArgs& args, GdpWyWmmaStream_t stream) noexcept {
     size_t need = 0;
     if (!validate_fused_args(args, need)) return false;
-    return launch_fused_conv_gates_c16_impl<float>(args, args.qkv_raw, stream);
+    return split3_legacy_enabled()
+        ? launch_fused_conv_gates_c16_impl<true>(args, args.qkv_raw, stream)
+        : launch_fused_conv_gates_c16_impl<false>(args, args.qkv_raw, stream);
 }
 
 bool launch_gdp_wy_fused_conv_gates_c16_bf16(
@@ -2930,8 +3029,9 @@ bool launch_gdp_wy_fused_conv_gates_c16_bf16(
     tmp.qkv_raw = static_cast<const float*>(qkv_bf16);
     size_t need = 0;
     if (!validate_fused_args(tmp, need)) return false;
-    return launch_fused_conv_gates_c16_impl<uint16_t>(
-        args, static_cast<const uint16_t*>(qkv_bf16), stream);
+    return split3_legacy_enabled()
+        ? launch_fused_conv_gates_c16_impl<true>(args, static_cast<const uint16_t*>(qkv_bf16), stream)
+        : launch_fused_conv_gates_c16_impl<false>(args, static_cast<const uint16_t*>(qkv_bf16), stream);
 }
 
 }  // namespace gdp_wy_wmma

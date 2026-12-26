@@ -5094,16 +5094,15 @@ void gdp_wy_stage3_kernel(
 
 // ============================================================================
 // Decode Rank #4: Fused GDP Decode Chain Kernel (M <= 8, conv_k == 4, H_QK == H_V, DK == 128, DV == 64, R <= 8)
-// 1 CTA per head (512 threads = 16 warps = 32 half-warps, 2 DV rows/half-warp):
-//   - Fuses conv1d_silu_k4 + compute_gates + recurrence_h3 [+ optional z_gate*silu + o_norm]
-//   - ZERO inter-CTA conv_state ring races even for speculative verify (ring_save_hist == true)!
-//   - Collapses 3-4 graph nodes per GDP layer -> 1 node (-64 to -96 nodes/round)!
-// ============================================================================
+// Both DV halves need the same normalized Q/K. Prepare them once before
+// either CTA runs, so ring and batch state updates have a single owner.
+// Without writable QKV scratch keep the original single-CTA path.
+enum class H3Stage { Full, PrepareQK, HalfDV };
 
-template <bool MULTI_SLOT = false, bool HAS_BATCH_DELTA = false>
+template <bool MULTI_SLOT, bool HAS_BATCH_DELTA, H3Stage Stage>
 __global__ __launch_bounds__(512)
 void gdp_decode_fused_h3_dk128_dv64_kernel(
-    const float* __restrict__ qkv_raw,
+    const float* qkv_raw, float* qk_tmp, // scratch may alias raw QKV
     const float* __restrict__ conv_w,
     float* __restrict__ conv_state,
     const float* __restrict__ decay_raw,
@@ -5134,17 +5133,21 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     constexpr int MAX_R = 8;
     constexpr float INV_SQRT_DK = 0.08838834764831845f;
 
-    const int h = blockIdx.x;
+    constexpr bool prep = Stage == H3Stage::PrepareQK;
+    constexpr bool split = Stage == H3Stage::HalfDV;
+    constexpr int rows = split ? 32 : DV;
+    const int h = split ? blockIdx.x >> 1 : blockIdx.x;
+    const int dv_half = split ? (blockIdx.x & 1) : 0;
     if (h >= H_V) return;
 
-    const int tid  = threadIdx.x; // 0..511
-    const int warp = tid >> 5;    // 0..15
-    const int lane = tid & 31;    // 0..31
-    const int hw   = tid >> 4;    // 0..31
-    const int ln   = tid & 15;    // 0..15
-    const int c0   = ln << 3;     // 0..120
-    const int r0   = hw;          // 0..31
-    const int r1   = hw + 32;     // 32..63
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int hw   = tid >> 4;
+    const int ln   = tid & 15;
+    const int c0   = ln << 3;
+    const int r0   = dv_half * 32 + hw;
+    const int r1   = r0 + rows / 2;
 
     const size_t q_dim = static_cast<size_t>(H_V) * DK;
     const size_t k_dim = static_cast<size_t>(H_V) * num_householder * DK;
@@ -5170,7 +5173,7 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     float4 s0b = make_float4(0.f, 0.f, 0.f, 0.f);
     float4 s1a = make_float4(0.f, 0.f, 0.f, 0.f);
     float4 s1b = make_float4(0.f, 0.f, 0.f, 0.f);
-    if constexpr (!MULTI_SLOT) {
+    if constexpr (!MULTI_SLOT && !prep) {
         s0a = *reinterpret_cast<const float4*>(ssm_cur + ssm_off0);
         s0b = *reinterpret_cast<const float4*>(ssm_cur + ssm_off0 + 4);
         s1a = *reinterpret_cast<const float4*>(ssm_cur + ssm_off1);
@@ -5178,7 +5181,7 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     }
 
     // 2. Load Q/K conv weights & state into warps 0..R registers (100% resident across all M steps!)
-    const bool is_qk_warp = (warp <= num_householder);
+    const bool is_qk_warp = !split && (warp <= num_householder);
     int qk_c_base = 0;
     float4 qk_w0 = make_float4(0.f, 0.f, 0.f, 0.f);
     float4 qk_w1 = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -5207,14 +5210,14 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     }
 
     // 3. Load V conv weights & state into threads 0..R*DV-1 (1 channel per thread!)
-    const int n_v_ch = num_householder * DV;
-    const bool is_v_thr = (tid < n_v_ch);
+    const int n_v_ch = num_householder * rows;
+    const bool is_v_thr = !prep && (tid < n_v_ch);
     int v_u = 0, v_d = 0, v_c = 0;
     float vw0 = 0.f, vw1 = 0.f, vw2 = 0.f, vw3 = 0.f;
     float vh0 = 0.f, vh1 = 0.f, vh2 = 0.f;
     if (is_v_thr) {
-        v_u = tid / DV;
-        v_d = tid - v_u * DV;
+        v_u = tid / rows;
+        v_d = dv_half * 32 + tid % rows;
         v_c = static_cast<int>(q_dim + k_dim) + (h * num_householder + v_u) * DV + v_d;
         const float4 vw = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(v_c) * 4ULL);
         vw0 = vw.x; vw1 = vw.y; vw2 = vw.z; vw3 = vw.w;
@@ -5235,6 +5238,7 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             float* vs = c_dst + static_cast<size_t>(v_c) * 3ULL;
             vs[0] = vh0; vs[1] = vh1; vs[2] = vh2;
         }
+        if constexpr (prep) return;
         *reinterpret_cast<float4*>(s_dst + ssm_off0)     = s0a;
         *reinterpret_cast<float4*>(s_dst + ssm_off0 + 4) = s0b;
         *reinterpret_cast<float4*>(s_dst + ssm_off1)     = s1a;
@@ -5242,10 +5246,12 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     };
 
     auto load_state_from = [&](const float* c_src, const float* s_src) {
-        s0a = *reinterpret_cast<const float4*>(s_src + ssm_off0);
-        s0b = *reinterpret_cast<const float4*>(s_src + ssm_off0 + 4);
-        s1a = *reinterpret_cast<const float4*>(s_src + ssm_off1);
-        s1b = *reinterpret_cast<const float4*>(s_src + ssm_off1 + 4);
+        if constexpr (!prep) {
+            s0a = *reinterpret_cast<const float4*>(s_src + ssm_off0);
+            s0b = *reinterpret_cast<const float4*>(s_src + ssm_off0 + 4);
+            s1a = *reinterpret_cast<const float4*>(s_src + ssm_off1);
+            s1b = *reinterpret_cast<const float4*>(s_src + ssm_off1 + 4);
+        }
         if (is_qk_warp) {
             const float4* sp = reinterpret_cast<const float4*>(c_src + static_cast<size_t>(qk_c_base) * 3ULL);
             const float4 sa = sp[0], sb = sp[1], sc = sp[2];
@@ -5267,7 +5273,7 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     __shared__ float s_out[DV];
     __shared__ float s_red[2];
 
-    const bool has_z_norm = (z_gate != nullptr);
+    const bool has_z_norm = !split && z_gate != nullptr;
     const float a_log_h = (tid == 0) ? a_log[h] : 0.0f;
     const float dt_bias_h = (tid == 0 && dt_bias != nullptr) ? dt_bias[h] : 0.0f;
 
@@ -5343,12 +5349,33 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             if (warp == 0) inv *= INV_SQRT_DK;
             const float4 yn = make_float4(y.x * inv, y.y * inv, y.z * inv, y.w * inv);
             float* dst = (warp == 0) ? (s_q + (lane << 2)) : (s_k[warp - 1] + (lane << 2));
-            *reinterpret_cast<float4*>(dst) = yn;
+            if constexpr (prep) {
+                *reinterpret_cast<float4*>(qk_tmp + static_cast<size_t>(m) * C + qk_c_base) = yn;
+            } else {
+                *reinterpret_cast<float4*>(dst) = yn;
+            }
             if constexpr (HAS_BATCH_DELTA) {
                 if (emit_draft && warp >= 1) {
                     const size_t kn_off = ((static_cast<size_t>(draft_idx) * H_V + h) * num_householder + (warp - 1)) * DK + (lane << 2);
                     *reinterpret_cast<float4*>(batch_delta.kn + kn_off) = yn;
                 }
+            }
+        }
+
+        if constexpr (prep) {
+            if constexpr (HAS_BATCH_DELTA) {
+                if (draft_idx < 0)
+                    flush_state_to(conv_state + static_cast<size_t>(slot_m) * multi_conv_stride, nullptr);
+            }
+            continue;
+        }
+        if constexpr (split) {
+            // R=8 has nine Q/K vectors and only eight waves.
+            for (int u = warp; u <= num_householder; u += 8) {
+                const size_t ch = u == 0 ? h * DK : q_dim + (h * num_householder + u - 1) * DK;
+                float* dst = u == 0 ? s_q : s_k[u - 1];
+                reinterpret_cast<float4*>(dst)[lane] =
+                    reinterpret_cast<const float4*>(qk_tmp + static_cast<size_t>(m) * C + ch)[lane];
             }
         }
 
@@ -5383,7 +5410,7 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             const float ge_out = __expf(g);
             s_g = ge_out;
             if constexpr (HAS_BATCH_DELTA) {
-                if (emit_draft) {
+                if (emit_draft && dv_half == 0) {
                     batch_delta.g_exp[static_cast<size_t>(draft_idx) * H_V + h] = ge_out;
                 }
             }
@@ -5515,7 +5542,7 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
                 vs[0] = vh0; vs[1] = vh1; vs[2] = vh2;
             }
         }
-        if (!ssm_ring_save) {
+        if (!prep && !ssm_ring_save) {
             *reinterpret_cast<float4*>(ssm_cur + ssm_off0)     = s0a;
             *reinterpret_cast<float4*>(ssm_cur + ssm_off0 + 4) = s0b;
             *reinterpret_cast<float4*>(ssm_cur + ssm_off1)     = s1a;
@@ -5816,12 +5843,12 @@ void gdp_mamba2_gate_and_norm_dv64_kernel(
     float* __restrict__ out,
     const float* __restrict__ z_gate,
     const float* __restrict__ o_norm_w,
-    int M, int V_HEADS, float eps)
+    int M, int V_HEADS, float eps, const int32_t* slot_ids = nullptr)
 {
     constexpr int DV = 64;
     const int m = blockIdx.x;
     const int h = blockIdx.y;
-    if (m >= M || h >= V_HEADS) {
+    if (m >= M || h >= V_HEADS || (slot_ids && slot_ids[m] < 0)) {
         return;
     }
     const int d = threadIdx.x; // 0..63
@@ -17701,40 +17728,33 @@ void launch_gdp_decode_fused_h3(
         (batch_delta->qkv_raw == nullptr || ((reinterpret_cast<uintptr_t>(batch_delta->qkv_raw) & 15u) == 0u));
     if (conv_k == 4 && H_QK == H_V && DK == 128 && DV == 64 &&
         num_householder <= 8 && aligned16 && (multi_ok || (d_gdp_slot_ids == nullptr && M <= 8))) {
-        if (has_batch_delta) {
-            gdp_decode_fused_h3_dk128_dv64_kernel<true, true><<<H_V, 512, 0, stream>>>(
-                qkv_raw_f32, conv_w_f32, conv_state_f32,
-                decay_raw, beta_raw, a_log, dt_bias,
-                has_lower_bound, lower_bound, decay_shift,
-                ssm_state_f32, out_f32,
-                M, H_V, num_householder,
-                conv_state_hist, conv_hist_stride,
-                ssm_state_hist, ssm_hist_stride,
-                d_ring_slot, eff_rings,
-                z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, d_gdp_slot_ids,
-                *batch_delta);
-        } else if (multi_ok) {
-            gdp_decode_fused_h3_dk128_dv64_kernel<true, false><<<H_V, 512, 0, stream>>>(
-                qkv_raw_f32, conv_w_f32, conv_state_f32,
-                decay_raw, beta_raw, a_log, dt_bias,
-                has_lower_bound, lower_bound, decay_shift,
-                ssm_state_f32, out_f32,
-                M, H_V, num_householder,
-                conv_state_hist, conv_hist_stride,
-                ssm_state_hist, ssm_hist_stride,
-                d_ring_slot, eff_rings,
-                z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, d_gdp_slot_ids);
-        } else {
-            gdp_decode_fused_h3_dk128_dv64_kernel<false, false><<<H_V, 512, 0, stream>>>(
-                qkv_raw_f32, conv_w_f32, conv_state_f32,
-                decay_raw, beta_raw, a_log, dt_bias,
-                has_lower_bound, lower_bound, decay_shift,
-                ssm_state_f32, out_f32,
-                M, H_V, num_householder,
-                conv_state_hist, conv_hist_stride,
-                ssm_state_hist, ssm_hist_stride,
-                d_ring_slot, eff_rings,
-                z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, nullptr);
+        const bool split = qkv_tmp_f32 && (reinterpret_cast<uintptr_t>(qkv_tmp_f32) & 15u) == 0;
+        auto launch = [&]<bool Multi, bool Delta>() {
+            auto run = [&]<H3Stage Stage>(int blocks, int threads) {
+                gdp_decode_fused_h3_dk128_dv64_kernel<Multi, Delta, Stage><<<blocks, threads, 0, stream>>>(
+                    qkv_raw_f32, qkv_tmp_f32, conv_w_f32, conv_state_f32,
+                    decay_raw, beta_raw, a_log, dt_bias,
+                    has_lower_bound, lower_bound, decay_shift,
+                    ssm_state_f32, out_f32, M, H_V, num_householder,
+                    conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
+                    d_ring_slot, eff_rings, z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio,
+                    d_gdp_slot_ids, Delta ? *batch_delta : BatchGdpDeltaOut{});
+            };
+            if (split) {
+                run.template operator()<H3Stage::PrepareQK>(H_V, 32 * (num_householder + 1));
+                run.template operator()<H3Stage::HalfDV>(2 * H_V, 256);
+            } else {
+                run.template operator()<H3Stage::Full>(H_V, 512);
+            }
+        };
+        if (has_batch_delta) launch.template operator()<true, true>();
+        else if (multi_ok) launch.template operator()<true, false>();
+        else launch.template operator()<false, false>();
+
+        // The two warp sums must be combined across the full head.
+        if (split && z_gate_f32) {
+            gdp_mamba2_gate_and_norm_dv64_kernel<<<dim3(M, H_V), 64, 0, stream>>>(
+                out_f32, z_gate_f32, o_norm_w, M, H_V, norm_eps, d_gdp_slot_ids);
         }
         return;
     }
