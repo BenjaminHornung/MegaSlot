@@ -4,6 +4,7 @@
 #include "arena_allocator.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -59,7 +60,19 @@ void launch_wht128_in_f16(
 // 1b. Portable CUDA+HIP Split-K Barrier & Pipelined Decode Helpers
 // ============================================================================
 static constexpr int EXL3_SPLITK_MAX_BLK128 = 4096;
-__device__ unsigned int g_exl3_splitk_done[EXL3_SPLITK_MAX_BLK128];
+// W38-1: 2-bank split-K completion counters (bank 0 = main stream, bank 1 = registered aux stream
+// such as shexp_stream_ under NEFON_MOE_SHEXP_PARALLEL_DAG=1). Static .bss, 32 KiB total, zero arena impact.
+__device__ unsigned int g_exl3_splitk_done[2][EXL3_SPLITK_MAX_BLK128];
+static std::atomic<void*> g_exl3_aux_stream{nullptr};
+
+void exl3_register_aux_stream(cudaStream_t aux_stream) noexcept {
+    g_exl3_aux_stream.store(reinterpret_cast<void*>(aux_stream), std::memory_order_release);
+}
+
+static inline int exl3_splitk_bank_for_stream(cudaStream_t stream) noexcept {
+    void* aux = g_exl3_aux_stream.load(std::memory_order_acquire);
+    return (aux != nullptr && reinterpret_cast<void*>(stream) == aux) ? 1 : 0;
+}
 
 __device__ __forceinline__ float exl3_ld_coh_f32(const float* p) {
 #if defined(__HIP_PLATFORM_AMD__)
@@ -103,23 +116,24 @@ __device__ __forceinline__ void exl3_lds_sync() {
 #endif
 }
 
-__device__ __forceinline__ int exl3_splitk_arrive_last(int blk, int k_grid) {
+__device__ __forceinline__ int exl3_splitk_arrive_last(int blk, int k_grid, int done_bank = 0) {
+    unsigned int* slot = &g_exl3_splitk_done[done_bank & 1][blk];
 #if defined(__HIP_PLATFORM_AMD__)
     // __ATOMIC_ACQ_REL at __MEMORY_SCOPE_DEVICE already ensures prior stores in this CTA are
     // drained to GL2 before the atomic and acquires prior CTAs' stores on return (no redundant __threadfence!).
     const unsigned int old = __scoped_atomic_fetch_add(
-        &g_exl3_splitk_done[blk], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+        slot, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
     const int is_last = (old == static_cast<unsigned int>(k_grid - 1)) ? 1 : 0;
     if (is_last) {
-        __scoped_atomic_store_n(&g_exl3_splitk_done[blk], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+        __scoped_atomic_store_n(slot, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
     }
     return is_last;
 #else
     __threadfence();
-    const unsigned int old = atomicAdd(&g_exl3_splitk_done[blk], 1u);
+    const unsigned int old = atomicAdd(slot, 1u);
     const int is_last = (old == static_cast<unsigned int>(k_grid - 1)) ? 1 : 0;
     if (is_last) {
-        g_exl3_splitk_done[blk] = 0u;
+        *slot = 0u;
     }
     return is_last;
 #endif
@@ -1274,7 +1288,8 @@ void exl3_splitk_f32_lds_kernel(
     const half* __restrict__ w2_suh,      // [N] fp16 (if FFN_RELU2_ROT)
     float clamp_scale,
     int M, int K, int N, int k_grid,
-    const int32_t* __restrict__ d_early_stop = nullptr
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    int done_bank = 0
 ) {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     extern __shared__ half s_x[]; // [M * slice_K] when !PREROT_IN
@@ -1455,7 +1470,7 @@ void exl3_splitk_f32_lds_kernel(
         if (total_arrivals == 1) {
             if (threadIdx.x == 0) s_is_last = 1;
         } else if (threadIdx.x == 0) {
-            s_is_last = exl3_splitk_arrive_last(blk128, total_arrivals);
+            s_is_last = exl3_splitk_arrive_last(blk128, total_arrivals, done_bank);
         }
         exl3_lds_sync();
         if (!s_is_last) return;
@@ -2084,34 +2099,35 @@ void launch_exl3_linear_f32(
     dim3 grid(base_ctas, k_grid);
 
     const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
+    const int done_bank = exl3_splitk_bank_for_stream(stream);
     auto launch_body = [&]<bool NT>() {
         exl3_dispatch_bits_verify(w.bits, [&]<int B>() {
             if (fused_reduce) {
                 if (M == 1) {
                     if (out_fp32) exl3_splitk_f32_lds_kernel<B, 8, true,  true,  NT, true,  false, false><<<grid, 256, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid, d_early_stop);
+                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                     else          exl3_splitk_f32_lds_kernel<B, 8, false, true,  NT, true,  false, false><<<grid, 256, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid, d_early_stop);
+                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                 } else {
                     exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
 #if defined(__HIP_PLATFORM_AMD__)
                         if (nw_cta == 2) {
                             if (out_fp32) exl3_splitk_f32_lds_kernel<B, 2, true,  false, NT, true,  false, false, MCAP><<<grid, 64, smem_x, stream>>>(
-                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop);
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                             else          exl3_splitk_f32_lds_kernel<B, 2, false, false, NT, true,  false, false, MCAP><<<grid, 64, smem_x, stream>>>(
-                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop);
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                         } else if (nw_cta == 4) {
                             if (out_fp32) exl3_splitk_f32_lds_kernel<B, 4, true,  false, NT, true,  false, false, MCAP><<<grid, 128, smem_x, stream>>>(
-                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop);
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                             else          exl3_splitk_f32_lds_kernel<B, 4, false, false, NT, true,  false, false, MCAP><<<grid, 128, smem_x, stream>>>(
-                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop);
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                         } else
 #endif
                         {
                             if (out_fp32) exl3_splitk_f32_lds_kernel<B, 8, true,  false, NT, true,  false, false, MCAP><<<grid, 256, smem_x, stream>>>(
-                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop);
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                             else          exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  false, false, MCAP><<<grid, 256, smem_x, stream>>>(
-                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop);
+                                x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                         }
                     });
                 }
@@ -2162,7 +2178,8 @@ void exl3_rmsnorm_splitk_f32_lds_kernel(
     float* __restrict__ partials,         // [k_grid, M, N] when USE_SPLITK
     float* __restrict__ y_f32,            // [M, N]
     int M, int K, int N, int k_grid,
-    const int32_t* __restrict__ d_early_stop = nullptr
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    int done_bank = 0
 ) {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     extern __shared__ half s_x[]; // [M * slice_K] half; aliases s_out[128] float when !USE_SPLITK
@@ -2401,7 +2418,7 @@ void exl3_rmsnorm_splitk_f32_lds_kernel(
         if (k_grid == 1) {
             if (tid == 0) s_is_last = 1;
         } else if (tid == 0) {
-            s_is_last = exl3_splitk_arrive_last(cta_x, k_grid);
+            s_is_last = exl3_splitk_arrive_last(cta_x, k_grid, done_bank);
         }
         exl3_lds_sync();
         if (!s_is_last) return;
@@ -2451,7 +2468,7 @@ bool launch_exl3_rmsnorm_linear_f32_ex(
     const int32_t* d_early_stop = nullptr
 ) {
     if (!x_in_f32 || !norm_w_f32 || !w.trellis || !w.suh || !w.svh || !y_f32) return false;
-    if (M <= 0 || M > EXL3_MAX_DECODE_M) return false;
+    if (M <= 0 || M > 8 || M > EXL3_MAX_DECODE_M) return false;
     const int K = w.in_features;
     const int N = w.out_features;
     if (K <= 0 || (K & 127) != 0 || K > 4096) return false;
@@ -2464,17 +2481,18 @@ bool launch_exl3_rmsnorm_linear_f32_ex(
     const int k_blocks    = K >> 7;
     const bool nt         = nefon_nontemporal_weight_loads(M, nt_override);
     const size_t smem_cap = (M == 1) ? 32768ULL : 16384ULL;
+    const int done_bank   = exl3_splitk_bank_for_stream(stream);
 
     auto dispatch_bits4568 = [&]<bool NT, bool USE_SK>(dim3 grid, size_t smem, float* partials, int k_grid) {
         auto go = [&]<int B>() {
             if (M == 1) {
                 exl3_rmsnorm_splitk_f32_lds_kernel<B, true, NT, USE_SK><<<grid, 256, smem, stream>>>(
                     x_in_f32, norm_w_f32, eps, w.trellis, w.suh, w.svh, partials, y_f32,
-                    1, K, N, k_grid, d_early_stop);
+                    1, K, N, k_grid, d_early_stop, done_bank);
             } else {
                 exl3_rmsnorm_splitk_f32_lds_kernel<B, false, NT, USE_SK><<<grid, 256, smem, stream>>>(
                     x_in_f32, norm_w_f32, eps, w.trellis, w.suh, w.svh, partials, y_f32,
-                    M, K, N, k_grid, d_early_stop);
+                    M, K, N, k_grid, d_early_stop, done_bank);
             }
         };
         switch (w.bits) {
@@ -3400,7 +3418,8 @@ void exl3_multi_splitk_f32_lds_kernel(
     Exl3MultiKernelArgs args,
     float* __restrict__ partials,    // [k_grid, M, total_N]
     int M, int k_grid,
-    const int32_t* __restrict__ d_early_stop = nullptr
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    int done_bank = 0
 ) {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     extern __shared__ half s_x[]; // [M * slice_K]
@@ -3573,7 +3592,7 @@ void exl3_multi_splitk_f32_lds_kernel(
         if (k_grid == 1) {
             if (threadIdx.x == 0) s_is_last = 1;
         } else if (threadIdx.x == 0) {
-            s_is_last = exl3_splitk_arrive_last(g_cta, k_grid);
+            s_is_last = exl3_splitk_arrive_last(g_cta, k_grid, done_bank);
         }
         exl3_lds_sync();
         if (!s_is_last) return;
@@ -4254,14 +4273,15 @@ void launch_exl3_multi_linear_f32(
             auto* partials = sb.alloc_typed<float>(static_cast<size_t>(k_grid) * M * args.total_N);
             dim3 grid_m(base_ctas, k_grid);
             const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
+            const int done_bank = exl3_splitk_bank_for_stream(stream);
             auto launch_m = [&]<bool NT>() {
                 exl3_dispatch_bits_verify(base_bits, [&]<int B>() {
                     if (fused_reduce) {
                         if (M == 1) {
-                            exl3_multi_splitk_f32_lds_kernel<8, true, B, NT, true><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, 1, k_grid, d_early_stop);
+                            exl3_multi_splitk_f32_lds_kernel<8, true, B, NT, true><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, 1, k_grid, d_early_stop, done_bank);
                         } else {
                             exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
-                                exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, M, k_grid, d_early_stop);
+                                exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, M, k_grid, d_early_stop, done_bank);
                             });
                         }
                     } else {
@@ -4415,23 +4435,24 @@ void launch_exl3_ffn_clamped_relu2_f32(
     const size_t smem1 = static_cast<size_t>(M) * static_cast<size_t>((kb1 / kg1) << 7) * sizeof(half);
     dim3 g1(base1, kg1);
     const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
+    const int done_bank = exl3_splitk_bank_for_stream(stream);
     auto launch_w1 = [&]<bool NT>() {
         exl3_dispatch_bits_verify(w1.bits, [&]<int B>() {
             if (fused_reduce) {
                 if (M == 1) {
                     exl3_splitk_f32_lds_kernel<B, 8, false, true,  NT, true,  true, false><<<g1, 256, smem1, stream>>>(
-                        x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, 1, K1, FF, kg1, d_early_stop);
+                        x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, 1, K1, FF, kg1, d_early_stop, done_bank);
                 } else {
                     exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
 #if defined(__HIP_PLATFORM_AMD__)
                         if (nw1 == 4) {
                             exl3_splitk_f32_lds_kernel<B, 4, false, false, NT, true,  true, false, MCAP><<<g1, 128, smem1, stream>>>(
-                                x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1, d_early_stop);
+                                x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1, d_early_stop, done_bank);
                         } else
 #endif
                         {
                             exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  true, false, MCAP><<<g1, 256, smem1, stream>>>(
-                                x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1, d_early_stop);
+                                x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1, d_early_stop, done_bank);
                         }
                     });
                 }
@@ -4471,18 +4492,18 @@ void launch_exl3_ffn_clamped_relu2_f32(
             if (fused_reduce) {
                 if (M == 1) {
                     exl3_splitk_f32_lds_kernel<B, 8, true, true,  NT, true,  false, true><<<g2, 256, smem2, stream>>>(
-                        nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, 1, FF, N2, kg2, d_early_stop);
+                        nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, 1, FF, N2, kg2, d_early_stop, done_bank);
                 } else {
                     exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
 #if defined(__HIP_PLATFORM_AMD__)
                         if (nw2 == 4) {
                             exl3_splitk_f32_lds_kernel<B, 4, true, false, NT, true,  false, true, MCAP><<<g2, 128, smem2, stream>>>(
-                                nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2, d_early_stop);
+                                nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2, d_early_stop, done_bank);
                         } else
 #endif
                         {
                             exl3_splitk_f32_lds_kernel<B, 8, true, false, NT, true,  false, true, MCAP><<<g2, 256, smem2, stream>>>(
-                                nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2, d_early_stop);
+                                nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2, d_early_stop, done_bank);
                         }
                     });
                 }

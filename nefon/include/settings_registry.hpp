@@ -548,6 +548,8 @@ inline const std::vector<Spec>& registry() {
                         "W36-2: allow NEFON_EXL3_MOE_TWOBUCKET=1 to compose with W2_FUSED_SK (default 0)"),
         detail::mk_bool("NEFON_MOE_W2_EPILOGUE", "0",
                         "W37-2B F4: fuse RMSNorm + EXL3 routed_up epilogue for decode M<=8 (default 0)"),
+        detail::mk_bool("NEFON_EXL3_MOE_PERSISTENT_DECODE", "0",
+                        "W38: persistent EXL3 MoE decode worklist (default 0 = legacy grid)"),
         detail::mk_bool("NEFON_EXL3_MULTI_LDS_WHT", "0",
                         "W37-3 F5: LDS-WHT singleton groups in multi-output EXL3 verify kernel (default 0)"),
         detail::mk_int("NEFON_MOE_TOPK_MIN_K", "6", 4, 10,
@@ -620,6 +622,8 @@ inline const std::vector<Spec>& registry() {
                         "Use BF16 score buffer + fused hist11 accumulation in DSA prefill indexer"),
         detail::mk_bool("NEFON_DSA_MQA_WMMA", "1",
                         "Enable WMMA FA2 DSA sparse MQA kernel for M>=16"),
+        detail::mk_bool("NEFON_DSA_MQA_COOP_LOAD", "0",
+                        "W38: cooperative-load DSA sparse MQA kernel path (default 0 = legacy)"),
         // ---- SNES Studio Console v4 UI & Living Core ----
         detail::mk_bool("NEFON_UI_LIVE_MONITOR", "1",
                         "Capture prompt/reasoning/content text in /api/live-session (0 strips text while keeping telemetry)"),
@@ -642,6 +646,8 @@ inline const std::vector<Spec>& registry() {
                         "Never abort MTP draft step d=0 when prob < spec_min (emits d0; still honors spec_chain1/spec_chain2; default 0 = legacy)"),
         detail::mk_bool("NEFON_MTP_PROFILE", "0",
                         "Log per-turn draft/shortlist/verify/kv timing breakdown to stderr"),
+        detail::mk_int("NEFON_MTP_VERIFY_K_MAX", "0", 0, 7,
+                       "W38: opt-in single-stream verify K override (0 = legacy; 1..7 => M=K+1<=8)"),
         // ---- .mslot hashed GPU-arena fast boot cache ----
         detail::mk_str("NEFON_MSLOT_CACHE", "", nullptr,
                        "Path to .mslot GPU-arena fast-boot cache file or directory (auto-resolves <dir>/megaslot_<fp16hex>.mslot; --mslot-cache)"),

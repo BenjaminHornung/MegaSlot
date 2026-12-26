@@ -5722,11 +5722,12 @@ template <bool HI>
 __device__ __forceinline__ uint32_t exl3_mul1_direct_u8_val(uint32_t s) {
     const uint32_t x = exl3_mul1_hash_u16<HI>(s);
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__has_builtin) && __has_builtin(__builtin_amdgcn_sad_u8)
-    const uint32_t sum = __builtin_amdgcn_sad_u8(x, 0u, 0u);
+    // W38-2 (1b-1): fold +2 into v_sad_u8's free accumulator (bit-exact, -1 VALU/weight).
+    return __builtin_amdgcn_sad_u8(x, 0u, 2u) >> 2;
 #else
     const uint32_t sum = (x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + ((x >> 24) & 0xFFu);
-#endif
     return (sum + 2u) >> 2;
+#endif
 }
 
 template <bool H0, bool H1>
@@ -6506,6 +6507,19 @@ static inline bool exl3_prefill_dev_is_gfx12() noexcept {
     }();
     return dev_is_gfx12;
 }
+
+static inline int exl3_prefill_hip_wgp_count() noexcept {
+    static const int hip_wgp_count = []() {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            prop.multiProcessorCount > 0) {
+            return prop.multiProcessorCount;
+        }
+        return 48;
+    }();
+    return hip_wgp_count;
+}
 #endif // __HIP_PLATFORM_AMD__ && NEFON_HIP_HAS_WMMA && !NEFON_HIP_WMMA_GFX12
 
 // W37-1 (Fusion B): Public MR-WHT-I8 v2 pre-quantized entry points for fused WHT-128 -> INT8 producers.
@@ -6527,6 +6541,12 @@ bool exl3_mr_wht_i8_prefill_eligible(
         w.in_features <= 0 || w.in_features > 65536 || (w.in_features & 127) != 0 ||
         w.out_features <= 0 || (w.out_features & 127) != 0 ||
         w.trellis == nullptr || w.suh == nullptr || w.svh == nullptr) {
+        return false;
+    }
+    // W38-2 (1b-3): avoid BM=256 occupancy cliff on small-M/small-N shapes (fall through to FP16 split-K).
+    const int n_blocks = w.out_features >> 7;
+    const int m_blks256 = (M + 255) / 256;
+    if ((n_blocks * m_blks256) < exl3_prefill_hip_wgp_count() * 2) {
         return false;
     }
     const auto al256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
@@ -6709,7 +6729,10 @@ void launch_exl3_linear_prefill_budget(
 
 #if !defined(NEFON_HIP_WMMA_GFX12)
         // W35-1: Opt-in MR-WHT-I8 v2 (0 col_mean/mean_y_mu, single-pass quant, BM=256 IU8 WMMA).
+        // W38-2 (1b-3): fall through to FP16 split-K when base BM=256 grid < 2 * WGP.
+        const int iu8_m_blks256 = (M + 255) / 256;
         if (exl3_mr_wht_i8_enabled() && M >= 256 &&
+            (n_blocks * iu8_m_blks256) >= hip_wgp_count * 2 &&
             (w.bits == 4 || w.bits == 5 || w.bits == 8) &&
             w.in_features > 0 && w.in_features <= 65536 && (w.in_features & 127) == 0 &&
             w.out_features > 0 && (w.out_features & 127) == 0 &&

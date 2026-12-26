@@ -12176,7 +12176,75 @@ __device__ __forceinline__ float dsa_mqa_exp2f(float x) noexcept {
 //   - V2 scalar vs folded into s_p (0 <= p*vs <= vs <= 65504, 0 overflow); V2 unpacked via 4-codeword register LUT.
 //   - Output unrotated ONCE via u_buf.s_scores reuse (0 extra LDS) in 2 waves of 8 heads + coalesced float4 stores.
 //   - 22.00 KiB total LDS (same occupancy tier as non-EDEN wmma_fa2). Non-EDEN path is 100% untouched.
+//   - W38-3 (NEFON_DSA_MQA_COOP_LOAD=1, default 0 = baseline): warp-cooperative K4 row load, 0 extra LDS.
 #if NEFON_HAS_DSA_MQA_FA2
+// W38-3: opt-in switch for the warp-cooperative K4V2 row load (cached; default 0 = bit-identical baseline).
+static bool nefon_dsa_mqa_coop_load() noexcept {
+    static const bool on = []() {
+        const char* s = hf::env::get("NEFON_DSA_MQA_COOP_LOAD");
+        return s && s[0] &&
+               (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T' ||
+                s[0] == 'o' || s[0] == 'O');
+    }();
+    return on;
+}
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && \
+    !(defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__))
+// W38-3: warp-cooperative K4V2 row prefetch. A warp owns 16 key rows (warp * 16 + r). Instead of one
+// lane issuing 8 scattered 16 B loads for its whole row, the 32 lanes run 4 passes of 4 rows: pass
+// `it` covers rows it*4 + (lane >> 3); the 8 lanes of that group (lane & 7) fetch the 8 contiguous
+// uint4 (the 128 B K4 plane) as one coalesced request plus ks/vs, and stage them in the warp-private
+// 1 KiB slice of u_buf (dead at both call sites). Lane l16 (both halves) then reads back exactly
+// the bytes the baseline path loads: invalid rows read row 0 and get ks = 0 / vs = 0.
+template <class ResolvePos>
+__device__ __forceinline__ void dsa_k4v2_coop_prefetch_rows(
+    uint4 (&pf_k)[8], int32_t& pf_p, float& pf_ks, uint16_t& pf_vs,
+    const uint8_t* __restrict__ kv_cache_bytes, void* __restrict__ u_buf_base,
+    size_t row_bytes, int warp, int lane, int l16, int k_idx_base, ResolvePos resolve_key_pos)
+{
+    uint4* stage = static_cast<uint4*>(u_buf_base) + (warp << 6);  // 64 x uint4 = 1 KiB per warp
+    int32_t*  st_p  = reinterpret_cast<int32_t*>(stage + 32);      // [4]
+    uint16_t* st_ks = reinterpret_cast<uint16_t*>(st_p + 4);       // [4]
+    uint16_t* st_vs = st_ks + 4;                                   // [4]  (552 B used)
+    const int grp = lane >> 3;
+    const int sub = lane & 7;
+    for (int it = 0; it < 4; ++it) {
+        const int r = (it << 2) + grp;
+        const int32_t p = resolve_key_pos(k_idx_base + (warp << 4) + r);
+        const size_t off = (p >= 0) ? (static_cast<size_t>(p) * row_bytes) : 0ULL;
+        const uint4 kv = __ldg(reinterpret_cast<const uint4*>(kv_cache_bytes + off + (sub << 4)));
+        uint16_t ks_bits = 0u;
+        uint16_t vs_bits = 0u;
+        if (p >= 0) {
+            if (sub == 0) dev_memcpy(&ks_bits, kv_cache_bytes + off + 192, sizeof(uint16_t));
+            if (sub == 1) dev_memcpy(&vs_bits, kv_cache_bytes + off + 208, sizeof(uint16_t));
+        }
+        stage[(r & 3) * 8 + sub] = kv;
+        if (sub == 0) {
+            st_p[r & 3]  = p;
+            st_ks[r & 3] = ks_bits;
+        }
+        if (sub == 1) st_vs[r & 3] = vs_bits;
+        __syncwarp();
+        if ((l16 >> 2) == it) {
+            const int rl = l16 & 3;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) pf_k[j] = stage[rl * 8 + j];
+            pf_p = st_p[rl];
+            pf_ks = 0.0f;
+            pf_vs = 0u;
+            if (pf_p >= 0) {
+                pf_ks = nc_fp16_bits_to_f32(st_ks[rl]);
+                pf_vs = st_vs[rl];
+                if (!isfinite(pf_ks)) pf_ks = 0.0f;
+                if ((pf_vs & 0x7C00u) == 0x7C00u) pf_vs = 0u;
+            }
+        }
+        __syncwarp();
+    }
+}
+#endif
+template <bool COOP_LOAD = false>
 __global__ __launch_bounds__(256)
 void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
     const float* __restrict__ q_in,
@@ -12320,7 +12388,15 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
     int32_t pf_p = -1;
     float pf_ks = 0.0f;
     uint16_t pf_vs = 0u;
-    if (n_sel > 0) {
+    if constexpr (COOP_LOAD) {
+        if (n_sel > 0) {
+            dsa_k4v2_coop_prefetch_rows(pf_k, pf_p, pf_ks, pf_vs, kv_cache_bytes, &u_buf,
+                                        ROW_BYTES, warp, lane, l16, 0, resolve_key_pos);
+            // The stage aliases u_buf (still dead here): no warp may write s_scores (Phase A) before
+            // every warp has read its rows back into registers.
+            __syncthreads();
+        }
+    } else if (n_sel > 0) {
         const int t_loc0 = (warp << 4) + l16;
         const int32_t p0 = resolve_key_pos(t_loc0);
         pf_p = p0;
@@ -12524,7 +12600,14 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel(
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
 #if !(defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__))
         // Prefetch next tile's whole 128 B K row + key/ks/vs metadata; overlaps Phase C.
-        if (kb + TK < n_sel) {
+        if constexpr (COOP_LOAD) {
+            // W38-3: warp-cooperative load. The stage aliases u_buf.s_vt[warp], which only this warp
+            // writes in Phase C below, so the wave barriers inside the helper are sufficient.
+            if (kb + TK < n_sel) {
+                dsa_k4v2_coop_prefetch_rows(pf_k, pf_p, pf_ks, pf_vs, kv_cache_bytes, &u_buf,
+                                            ROW_BYTES, warp, lane, l16, kb + TK, resolve_key_pos);
+            }
+        } else if (kb + TK < n_sel) {
             const int32_t pn = resolve_key_pos(kb + TK + t_loc);
             const size_t offn = (pn >= 0) ? (static_cast<size_t>(pn) * ROW_BYTES) : 0ULL;
 #pragma unroll
@@ -18176,9 +18259,15 @@ void launch_dsa_sparse_mqa_k4v2(
                     } else
 #endif
                     {
-                        dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel<<<dim3(M, q_groups), 256, 0, stream>>>(
-                            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                            past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, nullptr, d_head_alpha);
+                        if (nefon_dsa_mqa_coop_load()) {
+                            dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel<true><<<dim3(M, q_groups), 256, 0, stream>>>(
+                                q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                                past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, nullptr, d_head_alpha);
+                        } else {
+                            dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel<false><<<dim3(M, q_groups), 256, 0, stream>>>(
+                                q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                                past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, nullptr, d_head_alpha);
+                        }
                     }
                 } else
 #endif
@@ -21767,10 +21856,17 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
                     } else
 #endif
                     {
-                        dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel<<<dim3(M, q_groups), 256, 0, stream>>>(
-                            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                            0, M, n_heads, topk_cap, scale, layer_idx, d_past_len, d_early_stop, d_head_alpha,
-                            d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
+                        if (nefon_dsa_mqa_coop_load()) {
+                            dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel<true><<<dim3(M, q_groups), 256, 0, stream>>>(
+                                q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                                0, M, n_heads, topk_cap, scale, layer_idx, d_past_len, d_early_stop, d_head_alpha,
+                                d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
+                        } else {
+                            dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel<false><<<dim3(M, q_groups), 256, 0, stream>>>(
+                                q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                                0, M, n_heads, topk_cap, scale, layer_idx, d_past_len, d_early_stop, d_head_alpha,
+                                d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
+                        }
                     }
                 } else
 #endif

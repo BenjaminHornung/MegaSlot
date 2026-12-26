@@ -838,7 +838,7 @@ private:
     struct alignas(64) BatchMtpDiceCtrl {
         uint64_t dice_seeds[MAX_BATCH_SLOTS];
         float    dice_inv_temps[MAX_BATCH_SLOTS];
-        int32_t  dice_pos_offsets[4][MAX_BATCH_SLOTS];
+        int32_t  dice_pos_offsets[8][MAX_BATCH_SLOTS];
     };
 
     // Everything a captured batched draft chain bakes in; positions, tokens and want_k live in BatchMtpDraftCtrl.

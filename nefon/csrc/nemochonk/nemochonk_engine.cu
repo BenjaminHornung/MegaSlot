@@ -126,6 +126,7 @@ bool launch_exl3_prefill_multi_4out_bf16(
 bool launch_exl3_rmsnorm_linear_f32(
     const float* x_in_f32, const float* norm_w_f32, float eps,
     const Exl3Linear& w, float* y_f32, int M, cudaStream_t stream);
+void exl3_register_aux_stream(cudaStream_t aux_stream) noexcept;
 } // namespace hf
 
 namespace hf {
@@ -3591,7 +3592,7 @@ void NemoChonkEngine::release() {
     ev_shexp_fork_.clear();
     for (auto& ev : ev_shexp_join_) { if (ev) (void)cudaEventDestroy(ev); }
     ev_shexp_join_.clear();
-    if (shexp_stream_)      { (void)cudaStreamDestroy(shexp_stream_);     shexp_stream_ = nullptr; }
+    if (shexp_stream_)      { hf::exl3_register_aux_stream(nullptr); (void)cudaStreamDestroy(shexp_stream_); shexp_stream_ = nullptr; }
     moe_shexp_parallel_dag_ = false;
     d_shexp_scratch_bf16_ = nullptr;
     shexp_scratch_bf16_elems_ = 0;
@@ -4524,6 +4525,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     moe_shexp_parallel_dag_ = resolve_bool_env("NEFON_MOE_SHEXP_PARALLEL_DAG", false);
     if (moe_shexp_parallel_dag_) {
         HF_CUDA_CHECK(cudaStreamCreateWithFlags(&shexp_stream_, cudaStreamNonBlocking));
+        hf::exl3_register_aux_stream(shexp_stream_);
         std::fprintf(stderr, "[nemochonk] NEFON_MOE_SHEXP_PARALLEL_DAG=1 (2-stream Shared-Expert || MoE DAG enabled)\n");
         std::fflush(stderr);
     }
@@ -4566,6 +4568,10 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         opt.mtp_draft_k, cfg_.mtp_depth, hf::env::get("NEFON_NEMOCHONK_DRAFT_K"));
     verify_k_max_ = resolve_verify_k_max(
         opt.verify_k_max, mtp_draft_k_, hf::env::get("NEFON_VERIFY_K_MAX"));
+    {
+        const int mtp_verify_k_env = std::clamp(resolve_int_env("NEFON_MTP_VERIFY_K_MAX", 0), 0, 7);
+        if (mtp_verify_k_env > 0) verify_k_max_ = mtp_verify_k_env;
+    }
     verify_buf_rows_ = std::max(
         MIN_VERIFY_BUF_ROWS,
         std::min(MAX_SPEC_K + 1, (opt_.enable_spec_verify ? verify_k_max_ : 0) + 1));
@@ -13552,6 +13558,23 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
     const auto emit_step = [&](int step, int n_act, const DraftRows& rows, const DsaPlan& plan,
                                const int32_t* d_early_stop, const int* dice_act_slots = nullptr,
                                const BatchMtpDiceCtrl* dc_dice = nullptr) {
+        const auto dice_same_temp = [&](float& out_temp) -> bool {
+            if (dice_act_slots == nullptr || !dice_quota_enabled_ || d_dice_batch_seeds_ == nullptr ||
+                d_draft_logits == nullptr || n_act <= 0) {
+                return false;
+            }
+            const int s0 = dice_act_slots[0];
+            if (s0 < 0 || s0 >= MAX_BATCH_SLOTS) return false;
+            const float t0 = dice_slot_temp_[s0];
+            if (std::fabs(t0) <= 1e-6f) return false;
+            for (int r = 1; r < n_act; ++r) {
+                const int slot = dice_act_slots[r];
+                if (slot < 0 || slot >= MAX_BATCH_SLOTS) return false;
+                if (std::fabs(dice_slot_temp_[slot] - t0) > 1e-6f) return false;
+            }
+            out_temp = t0;
+            return true;
+        };
         if (d_tok_emb_mapped_ != nullptr && !tok_emb_wide_) {
             launch_embed_lookup_rows(
                 d_tok_emb_mapped_, rows.token_ids, d_mixed_, n_act, H, H,
@@ -13813,7 +13836,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         // Batched draft head: 16K L3 head -> M654 top-6 -> full head fallback.
         if (draft_head_16k_active_) {
 #if defined(NEFON_HAS_V7_RDNA3_KERNELS) && (defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__))
-            if (dc_dice != nullptr && step < 4) {
+            if (dc_dice != nullptr && step < 8) {
                 if (v7_rdna3::launch_draft_head_16k_dice_argmax_prob(
                         d_dh16_weights_, dh16_format_code_,
                         d_dh16_row_scale_, d_dh16_local_to_global_,
@@ -13869,22 +13892,40 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
                 mask_reserved_992_995_, greedy_banned_tok_, greedy_banned_tok2_, d_early_stop);
             if (dice_act_slots != nullptr && dice_quota_enabled_ && d_dice_batch_seeds_ != nullptr &&
                 d_draft_logits != nullptr) {
-                // Per-row M=1 with pos_offset=step guarantees 0 + step == verify local row m for every slot!
-                for (int r = 0; r < n_act; ++r) {
-                    const int slot = dice_act_slots[r];
+                float same_temp = 0.0f;
+                if (dice_same_temp(same_temp)) {
+                    // W38-4: one batched launch for all active rows when they share temperature.
                     launch_dice_draft_argmax_gumbel(
-                        d_draft_logits + size_t(r) * size_t(V),
+                        d_draft_logits,
                         /*d_draft_to_full_id=*/nullptr,
-                        d_batch_draft_toks_ + r,
-                        /*M=*/1, V, V,
-                        dice_slot_temp_[slot],
-                        d_dice_batch_seeds_ + r,
+                        d_batch_draft_toks_,
+                        /*M=*/n_act, V, V,
+                        same_temp,
+                        d_dice_batch_seeds_,
                         /*row_seed_stride=*/1,
                         /*pos_offset=*/step,
                         stream_,
                         mask_reserved_992_995_,
                         greedy_banned_tok_,
                         greedy_banned_tok2_);
+                } else {
+                    // Per-row M=1 with pos_offset=step guarantees 0 + step == verify local row m for every slot!
+                    for (int r = 0; r < n_act; ++r) {
+                        const int slot = dice_act_slots[r];
+                        launch_dice_draft_argmax_gumbel(
+                            d_draft_logits + size_t(r) * size_t(V),
+                            /*d_draft_to_full_id=*/nullptr,
+                            d_batch_draft_toks_ + r,
+                            /*M=*/1, V, V,
+                            dice_slot_temp_[slot],
+                            d_dice_batch_seeds_ + r,
+                            /*row_seed_stride=*/1,
+                            /*pos_offset=*/step,
+                            stream_,
+                            mask_reserved_992_995_,
+                            greedy_banned_tok_,
+                            greedy_banned_tok2_);
+                    }
                 }
             }
         } else {
@@ -13894,21 +13935,38 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
                 mask_reserved_992_995_, greedy_banned_tok_, greedy_banned_tok2_, d_early_stop);
             if (dice_act_slots != nullptr && dice_quota_enabled_ && d_dice_batch_seeds_ != nullptr &&
                 d_draft_logits != nullptr) {
-                for (int r = 0; r < n_act; ++r) {
-                    const int slot = dice_act_slots[r];
+                float same_temp = 0.0f;
+                if (dice_same_temp(same_temp)) {
                     launch_dice_draft_argmax_gumbel(
-                        d_draft_logits + size_t(r) * size_t(V),
+                        d_draft_logits,
                         /*d_draft_to_full_id=*/nullptr,
-                        d_batch_draft_toks_ + r,
-                        /*M=*/1, V, V,
-                        dice_slot_temp_[slot],
-                        d_dice_batch_seeds_ + r,
+                        d_batch_draft_toks_,
+                        /*M=*/n_act, V, V,
+                        same_temp,
+                        d_dice_batch_seeds_,
                         /*row_seed_stride=*/1,
                         /*pos_offset=*/step,
                         stream_,
                         mask_reserved_992_995_,
                         greedy_banned_tok_,
                         greedy_banned_tok2_);
+                } else {
+                    for (int r = 0; r < n_act; ++r) {
+                        const int slot = dice_act_slots[r];
+                        launch_dice_draft_argmax_gumbel(
+                            d_draft_logits + size_t(r) * size_t(V),
+                            /*d_draft_to_full_id=*/nullptr,
+                            d_batch_draft_toks_ + r,
+                            /*M=*/1, V, V,
+                            dice_slot_temp_[slot],
+                            d_dice_batch_seeds_ + r,
+                            /*row_seed_stride=*/1,
+                            /*pos_offset=*/step,
+                            stream_,
+                            mask_reserved_992_995_,
+                            greedy_banned_tok_,
+                            greedy_banned_tok2_);
+                    }
                 }
             }
         }
@@ -13927,7 +13985,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         }
     }
     const bool dice_16k_graph_ok =
-        dice_any_batch_draft && draft_head_16k_active_ && (chain_k <= 4) &&
+        dice_any_batch_draft && draft_head_16k_active_ && (chain_k <= 8) &&
         (d_batch_mtp_dice_ctrl_ != nullptr) && (h_batch_mtp_dice_ctrl_ != nullptr);
     bool dice_eager_all_ok = false;
     if (dice_any_batch_draft && !draft_head_16k_active_ &&
@@ -13962,6 +14020,39 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         (d_batch_mtp_ctrl_ != nullptr) && (h_batch_mtp_ctrl_ != nullptr) &&
         (!mtp_has_moe_pool || moe_pool_.is_strict_full_vram_exl3() ||
          (moe_pool_.is_full_vram_exl3() && mtp_resident_only_psr_));
+    if (mtp_profile_enabled_) {
+        int dice_active_rows = 0;
+        bool dice_same_temp = true;
+        float dice_first_temp = 0.0f;
+        if (dice_quota_enabled_) {
+            for (int b = 0; b < B; ++b) {
+                if (slot_done[b]) continue;
+                const int slot = slot_ids[b];
+                if (slot >= 0 && slot < MAX_BATCH_SLOTS && dice_slot_valid_[slot] && dice_slot_temp_[slot] > 1e-6f) {
+                    if (dice_active_rows == 0) {
+                        dice_first_temp = dice_slot_temp_[slot];
+                    } else if (std::fabs(dice_slot_temp_[slot] - dice_first_temp) > 1e-6f) {
+                        dice_same_temp = false;
+                    }
+                    ++dice_active_rows;
+                }
+            }
+        }
+        const int sig[6] = {
+            B, chain_k,
+            can_graph ? 1 : 0,
+            dice_16k_graph_ok ? 1 : 0,
+            dice_eager_all_ok ? 1 : 0,
+            (dice_active_rows > 0 && dice_same_temp) ? 1 : 0};
+        static thread_local int last_sig[6] = {-1, -1, -1, -1, -1, -1};
+        if (std::memcmp(sig, last_sig, sizeof(sig)) != 0) {
+            std::memcpy(last_sig, sig, sizeof(sig));
+            std::fprintf(stderr,
+                "[nemochonk][batch-mtp-dice] B=%d chain_k=%d can_graph=%d dice_16k_ok=%d dice_eager=%d same_temp=%d\n",
+                sig[0], sig[1], sig[2], sig[3], sig[4], sig[5]);
+            std::fflush(stderr);
+        }
+    }
     if (can_graph) {
         BatchMtpDraftCtrl& hc = *h_batch_mtp_ctrl_;
         BatchMtpDraftCtrl* const dc = d_batch_mtp_ctrl_;
@@ -13985,7 +14076,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         if (dice_16k_graph_ok) {
             BatchMtpDiceCtrl& hcd = *h_batch_mtp_dice_ctrl_;
             std::memset(static_cast<void*>(&hcd), 0, sizeof(hcd));
-            for (int s = 0; s < std::min(4, chain_k); ++s) {
+            for (int s = 0; s < std::min(8, chain_k); ++s) {
                 for (int b = 0; b < B; ++b) hcd.dice_pos_offsets[s][b] = s;
             }
             for (int b = 0; b < B; ++b) {
@@ -14101,7 +14192,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         int dice_act_slots_buf[MAX_BATCH_SLOTS] = {};
         const int* dice_act_slots_ptr = nullptr;
         const BatchMtpDiceCtrl* eager_dc_dice = nullptr;
-        if (dice_any_batch_draft && draft_head_16k_active_ && step < 4 &&
+        if (dice_any_batch_draft && draft_head_16k_active_ && step < 8 &&
             d_batch_mtp_dice_ctrl_ != nullptr && h_batch_mtp_dice_ctrl_ != nullptr) {
             BatchMtpDiceCtrl& hcd = *h_batch_mtp_dice_ctrl_;
             std::memset(static_cast<void*>(&hcd), 0, sizeof(hcd));
@@ -18962,7 +19053,7 @@ void NemoChonkEngine::run_block_multi(
                                d_scratch_bf16_, nullptr, cublas_, stream_, save_spec_hist);
         bool routed_w2_fused = false;
         if (moe_w2_epilogue_ && M <= 8 && bw.routed_up.is_exl3 &&
-            !runtime_lora_effective_active() && !save_spec_hist) {
+            !runtime_lora_effective_active()) {
             routed_w2_fused = hf::launch_exl3_rmsnorm_linear_f32(
                 d_moe_out_, bw.routed_norm, cfg_.norm_eps, bw.routed_up.exl3,
                 d_shexp_routed_out_, M, stream_);
@@ -19011,7 +19102,7 @@ void NemoChonkEngine::run_block_multi(
 
     bool routed_w2_fused = false;
     if (moe_w2_epilogue_ && M <= 8 && bw.routed_up.is_exl3 &&
-        !runtime_lora_effective_active() && !save_spec_hist) {
+        !runtime_lora_effective_active()) {
         routed_w2_fused = hf::launch_exl3_rmsnorm_linear_f32(
             d_moe_out_, bw.routed_norm, cfg_.norm_eps, bw.routed_up.exl3,
             d_routed_out_, M, stream_);
@@ -21353,7 +21444,7 @@ void NemoChonkEngine::forward_chunk(
         auto emit_m1_moe_epilogue = [&]() {
             bool routed_w2_fused = false;
             if (moe_w2_epilogue_ && M <= 8 && bw.routed_up.is_exl3 &&
-                !runtime_lora_effective_active() && !save_spec_hist) {
+                !runtime_lora_effective_active()) {
                 routed_w2_fused = hf::launch_exl3_rmsnorm_linear_f32(
                     d_moe_out_, bw.routed_norm, cfg_.norm_eps, bw.routed_up.exl3,
                     d_routed_out_, 1, stream_);
