@@ -301,6 +301,20 @@ int main(int argc, char** argv) {
 
     try {
         const ModelArch arch = detect_model_arch(opt.model_dir);
+        if (arch != ModelArch::MuseGlimmer &&
+            (opt.ecfg.kv_cache_mode == "fixed-frame" ||
+             opt.ecfg.kv_cache_mode == "fixed_frame" ||
+             hf::fixed_frame::fixed_frame_env_enabled())) {
+            std::fprintf(stderr,
+                "[nefon-serve] Warning: --kv-cache fixed-frame is currently supported on muse-glimmer only; "
+                "falling back to int8.\n");
+            opt.ecfg.kv_cache_mode = "int8";
+            unsetenv("NEFON_FIXED_FRAME_KV");
+            if (const char* env_kv = std::getenv("NEFON_KV_CACHE");
+                env_kv && (std::string(env_kv) == "fixed-frame" || std::string(env_kv) == "fixed_frame")) {
+                setenv("NEFON_KV_CACHE", "int8", 1);
+            }
+        }
         if (arch == ModelArch::DeepSeekV41) {
 #if defined(NEFON_HAS_DSV41)
             dsv41::Dsv41Engine engine;
