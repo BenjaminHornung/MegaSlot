@@ -90,15 +90,21 @@ struct QsaPagedKvCache {
     kvarn::KVarNMode kvarn_mode = kvarn::KVarNMode::OFF;
     int kvarn_num_tiles   = 0;  // num_pages * 2 (128 tokens/tile)
     int kvarn_tile_bytes  = 0;
+    int kvarn_max_slots   = 1;  // number of batch slots allocated for sink/tail buffers
     uint8_t* kvarn_tiles  = nullptr; // [10][kvarn_num_tiles][2][kvarn_tile_bytes]
-    half* k_kvarn_sink    = nullptr; // [10][128][2][256] rotated FP16 sink tile 0
-    half* v_kvarn_sink    = nullptr; // [10][128][2][256] rotated FP16 sink tile 0
-    half* k_kvarn_tail    = nullptr; // [10][256][2][256] rotated FP16 256-slot tail ring
-    half* v_kvarn_tail    = nullptr; // [10][256][2][256] rotated FP16 256-slot tail ring
+    half* k_kvarn_sink    = nullptr; // [kvarn_max_slots][10][128][2][256] rotated FP16 sink tile 0
+    half* v_kvarn_sink    = nullptr; // [kvarn_max_slots][10][128][2][256] rotated FP16 sink tile 0
+    half* k_kvarn_tail    = nullptr; // [kvarn_max_slots][10][256][2][256] rotated FP16 256-slot tail ring
+    half* v_kvarn_tail    = nullptr; // [kvarn_max_slots][10][256][2][256] rotated FP16 256-slot tail ring
     float* kvarn_rot_scratch = nullptr; // [16 * 2][128][256] FP32 shared quantizer scratch
 
-    void init_from_remaining_arena(StaticGpuArena& arena, kvarn::KVarNMode mode = kvarn::KVarNMode::OFF);
-    void reset() { seq_len = 0; ring_wrapped_flag = 0; }
+    void init_from_remaining_arena(StaticGpuArena& arena, kvarn::KVarNMode mode = kvarn::KVarNMode::OFF, int num_batch_slots = 1);
+    int idx_reuse_num_blks = 0;            // host telemetry (device cnt is authoritative)
+    int idx_reuse_base_pos = -1;           // logical past_len at snapshot (-1 = none)
+    int32_t* idx_reuse_top_blks = nullptr; // [QSA_IDX_TOPK_BLOCKS] selected block snapshot (MTP only)
+    int32_t* idx_reuse_cnt = nullptr;      // [1] snapshot selection count (MTP only)
+
+    void reset() { seq_len = 0; ring_wrapped_flag = 0; idx_reuse_base_pos = -1; idx_reuse_num_blks = 0; }
 
     // Optional windowed sliding sink+ring mode (MTP drafter KV cache only; default off).
     // Logical position -> physical slot mapping is identity while logical_pos < max_tokens,
@@ -240,6 +246,8 @@ struct Exl3MultiProj6 {
     const half* gdn_conv_in    = nullptr; // [8192, 3]
     half*       gdn_conv_out   = nullptr; // [8192, 3]
     float*      gdn_qkv_silu   = nullptr; // [8192] FP32 post-conv+SiLU output
+    // Optional fused SiLU(proj0) * proj1 -> FP16 output (when count == 2 && out_n[0] == out_n[1]):
+    half*       fuse_silu_mul_out = nullptr;
 };
 
 void launch_exl3_multi_linear_6bit(
@@ -247,6 +255,100 @@ void launch_exl3_multi_linear_6bit(
     void* scratch,
     const Exl3MultiProj6& spec,
     int M,
+    cudaStream_t stream
+);
+
+// Additive k-bit (4, 5, 6) multi-projection launcher (delegates 6-bit directly to launch_exl3_multi_linear_6bit).
+void launch_exl3_multi_linear_kbit(
+    const half* x,
+    void* scratch,
+    const Exl3MultiProj6& spec,
+    int M,
+    int bits,
+    cudaStream_t stream
+);
+
+struct Exl3GroupOp {
+    static constexpr int kMaxBatch = 24;
+    int count = 0;
+    int K = 0;
+    int N = 0;
+    int bits = 0;
+    const uint16_t* trellis[kMaxBatch] = {};
+    const half*     suh[kMaxBatch]     = {};
+    const half*     svh[kMaxBatch]     = {};
+    const half*     x[kMaxBatch]       = {};
+    float*          y_f32[kMaxBatch]   = {};
+    half*           y_f16[kMaxBatch]   = {};
+};
+
+void launch_exl3_group_linear(
+    const Exl3GroupOp& op,
+    void* scratch,
+    int M,
+    cudaStream_t stream
+);
+
+// Device-resident descriptor for zero-sync / CUDA-Graph-safe grouped EXL3 linear (used by DSV41 MoE).
+// Kernels read d_op->count on device and early-exit for b >= d_op->count.
+struct Exl3DevGroupOp {
+    static constexpr int kMaxBatch = 96;
+    int count;
+    int pad;
+    const uint16_t* trellis[kMaxBatch];
+    const half*     suh[kMaxBatch];
+    const half*     svh[kMaxBatch];
+    const half*     x[kMaxBatch];
+    float*          y_f32[kMaxBatch];
+};
+
+void launch_exl3_group_linear_dev(
+    const Exl3DevGroupOp* d_op,
+    void* scratch,
+    int max_batch,
+    int K,
+    int N,
+    int bits,
+    int M,
+    cudaStream_t stream
+);
+
+// Additive flat-CSR variable-M fused MoE descriptor & launcher (DSV41; Qwen4 untouched).
+// Eliminates M=T bucket padding and fuses gate/up WHT+SwiGLU+down_suh and down WHT+scatter.
+struct Exl3FlatMoeOp {
+    static constexpr int kMaxExp = 48;   // T <= 8, top_k <= 6
+    static constexpr int kMaxRows = 48;  // sum(m_cnt) <= T * top_k <= 48
+    int32_t num_exp;                     // unique resident experts U <= 48
+    int32_t total_rows;                  // total resident (token, expert) pairs R <= 48
+    const uint16_t* w1_tr[kMaxExp];
+    const half*     w1_suh[kMaxExp];
+    const half*     w1_svh[kMaxExp];
+    const uint16_t* w3_tr[kMaxExp];
+    const half*     w3_suh[kMaxExp];
+    const half*     w3_svh[kMaxExp];
+    const uint16_t* w2_tr[kMaxExp];
+    const half*     w2_suh[kMaxExp];
+    const half*     w2_svh[kMaxExp];
+    int32_t row_off[kMaxExp];
+    int32_t m_cnt[kMaxExp];
+    int32_t tok_row[kMaxRows];
+    int32_t exp_of_row[kMaxRows];
+    float   row_wt[kMaxRows];
+};
+
+void launch_exl3_flat_moe_dev(
+    const Exl3FlatMoeOp* d_op,
+    const half* d_x_f16,       // [T, H]
+    float* d_out_f32,          // [T, H] (accumulated into in-place, deterministic per token)
+    void* scratch,             // >= 32 MiB
+    int max_exp,
+    int max_rows,
+    int T,
+    int H,
+    int inter,
+    int bits_gu,
+    int bits_dn,
+    float swiglu_limit,
     cudaStream_t stream
 );
 
@@ -459,7 +561,38 @@ void launch_qsa_kvarn_write_and_flush(
     int max_tokens,
     kvarn::KVarNMode mode,
     cudaStream_t stream,
-    int pp_scale_override = -1
+    int pp_scale_override = -1,
+    const int32_t* d_batch_slot_ids = nullptr,
+    const int32_t* d_batch_past_len = nullptr,
+    const int32_t* d_batch_kv_base = nullptr,
+    int slot_kv_cap = 0,
+    size_t slot_sink_stride = 0,
+    size_t slot_tail_stride = 0
+);
+
+// Host-callable Split-KV QSA KVarN attention (used by parity tests; no cross-TU __global__ launch).
+void launch_qsa_kvarn_splitkv_attend_test(
+    const float* q_buf,
+    const half* k_sink,
+    const half* v_sink,
+    const half* k_tail,
+    const half* v_tail,
+    const uint8_t* kvarn_tiles,
+    const half* gate_f16,
+    const half* suh,
+    half* attn_f16,
+    void* scratch,
+    int M,
+    int past_len,
+    int S_SPLITS,
+    kvarn::KVarNMode mode,
+    cudaStream_t stream,
+    bool hoist_wht = true,
+    const int32_t* d_batch_slot_ids = nullptr,
+    const int32_t* d_batch_past_len = nullptr,
+    const int32_t* d_batch_kv_base = nullptr,
+    size_t slot_sink_stride = 0,
+    size_t slot_tail_stride = 0
 );
 
 void launch_qsa_lora_qkv_add(
@@ -492,6 +625,7 @@ struct QsaBatchDesc {
     const int32_t* d_kv_base  = nullptr;     // [M] physical token base = slot * slot_kv_cap (multiple of 256)
     half* const*   d_idx_raw_ptrs = nullptr; // [M] per-request base ptrs to [10][4][128] FP16
     int            slot_kv_cap = 0;          // per-slot token capacity (multiple of 256)
+    const int32_t* d_slot_ids = nullptr;     // [M] batch slot index 0..max_batch_slots-1 (for KVarN sink/tail)
 };
 
 void launch_qsa_forward(
@@ -514,11 +648,31 @@ void launch_qsa_forward(
     const QsaBatchDesc* batch_desc = nullptr,     // optional continuous-batching per-slot descriptor (M=1..8 independent reqs)
     int kv_base_offset = 0,                       // optional page-aligned KV offset for single-slot prefill into slot s > 0
     half* idx_raw_override = nullptr,             // optional [10][4][128] idx_raw buffer for single-slot prefill into slot s > 0
-    int hoist_wht_override = -1                   // optional split-KV KVarN inverse-WHT hoist override (-1 env, 0 off, 1 on)
+    int hoist_wht_override = -1,                  // optional split-KV KVarN inverse-WHT hoist override (-1 env, 0 off, 1 on)
+    int kv_slot_id = 0,                           // optional slot index 0..max_batch_slots-1 for single-slot prefill KVarN sink/tail
+    int idx_reuse_mode = 0                        // MTP Step-0 indexer reuse: 0 normal, 1 snapshot step-0, 2 reuse+patch
 );
 
 // Compact winning Branch B slots `[branch_b_idx .. branch_b_idx + count - 1]` ->
 // `[fork_depth + 1 .. fork_depth + count]` in QSA KV + indexer before partial commit.
+// PHOTON-DSA v3: Score last P query tokens against compressed-region QSA Indexer keys [comp_blk_start .. comp_blk_start + n_tiles*12)
+// and reduce per 48-token tile into `out_tile_scores[n_tiles]`.
+void launch_qsa_probe_idx_tile_scores(
+    const half* x_f16,
+    const QSAWeights& qsa,
+    int qsa_ord,
+    const QsaPagedKvCache& kv,
+    const Tier2ColdKvPool* tier2,
+    int P,
+    int q_past_len,
+    int comp_blk_start,
+    int n_tiles,
+    float* out_tile_scores,
+    void* scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream
+);
+
 void launch_compact_qsa_branch_b(
     QsaPagedKvCache& kv,
     const Qwen4ModelWeights& weights,
@@ -554,7 +708,8 @@ void launch_mtp_single_step(
     void* scratch,
     cublasHandle_t cublas,
     cudaStream_t stream,
-    int32_t* d_out_tok_i32 = nullptr
+    int32_t* d_out_tok_i32 = nullptr,
+    int idx_reuse_mode = 0
 );
 void launch_mtp_prefill_chunk(
     const float* d_in_streams,   // [M, 8192] FP32 backbone streams for positions mtp_pos..mtp_pos+M-1

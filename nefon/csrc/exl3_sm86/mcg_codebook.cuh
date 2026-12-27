@@ -463,6 +463,17 @@ __device__ __forceinline__ wmma_hv_t mma_a_to_wmma_hv_lds_pp(
     return ld_wmma_hv(&s_w[l16][0], hi);
 }
 
+__device__ __forceinline__ void mma_a_to_wmma_hv_lds_store(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int lane, uint32_t (*s_w)[12]
+) {
+    const int wr = lane >> 2;
+    const int wc = lane & 3;
+    s_w[wr][wc]         = a0;
+    s_w[wr + 8][wc]     = a1;
+    s_w[wr][wc + 4]     = a2;
+    s_w[wr + 8][wc + 4] = a3;
+}
+
 // Convert Ampere m16n8k16 Operand-B registers (b0,b1 holding 8 rows x 16 cols across the warp)
 // into native 16x16x16 WMMA operand layout (rows 0..7 valid, rows 8..15 zero-padded).
 __device__ __forceinline__ wmma_hv_t mma_b8_to_wmma_hv(uint32_t b0, uint32_t b1, int lane) {
@@ -666,5 +677,190 @@ __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
 }
 #endif
+
+
+__device__ __forceinline__ uint32_t fsh_u32(uint32_t lo, uint32_t hi, int shift) {
+    return static_cast<uint32_t>(((static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo)) >> shift);
+}
+
+// Generic mul1 codebook dequant for K_BITS in {2, 3, 4, 5, 6, 7, 8} directly into MMA Operand-A.
+template <int K_ENC>
+__host__ __device__ constexpr int exl3_tile_u32() {
+    if constexpr (K_ENC == 15 || K_ENC == 25 || K_ENC == 35) {
+        return 4 * (K_ENC / 5); // half-integer K = (K_ENC/5)/2 -> 12, 20, 28 u32/tile
+    } else {
+        return 8 * K_ENC;       // integer K = K_ENC -> 16, 24, 32, 40, 48, 64 u32/tile
+    }
+}
+
+// Generic mul1 codebook dequant for integer (2..8) and half-integer (15=1.5, 25=2.5, 35=3.5) bpw.
+struct Dq3LaneMeta {
+    int off0;
+    int off1;
+    int s2;
+    __device__ __forceinline__ explicit Dq3LaneMeta(int lane_id) {
+        constexpr int NW = 24;
+        const int p  = lane_id * 8;
+        const int b1 = (p + 257) * 3;
+        const int b0 = b1 - 16;
+        const int b2 = b1 + 21;
+        const int i0 = b0 >> 5;
+        const int i2 = (b2 - 1) >> 5;
+        off0 = i0 % NW;
+        off1 = i2 % NW;
+        s2   = ((i2 + 1) << 5) - b2;
+    }
+};
+
+__device__ __forceinline__ void dq8_mul1_3bit_reg_mma_a(
+    uint32_t u0, uint32_t u1, int s2,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint32_t hi  = __builtin_amdgcn_alignbit(u0, u1, static_cast<uint32_t>(s2));
+    const uint32_t top = u0 >> static_cast<uint32_t>(s2);
+    const uint32_t lo  = __builtin_amdgcn_alignbit(top, hi, 12u);
+#else
+    const uint32_t hi = fsh_u32(u1, u0, s2);
+    const uint32_t lo = fsh_u32(u1, u0, s2 + 12);
+#endif
+    uint32_t s[8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        s[7 - j] = hi >> (3 * j);
+        s[3 - j] = lo >> (3 * j);
+    }
+    half2 f00 = decode_mul1_2(s[0], s[1]);
+    half2 f01 = decode_mul1_2(s[2], s[3]);
+    half2 f10 = decode_mul1_2(s[4], s[5]);
+    half2 f11 = decode_mul1_2(s[6], s[7]);
+    a0 = *reinterpret_cast<const uint32_t*>(&f00);
+    a1 = *reinterpret_cast<const uint32_t*>(&f10);
+    a2 = *reinterpret_cast<const uint32_t*>(&f01);
+    a3 = *reinterpret_cast<const uint32_t*>(&f11);
+}
+
+// Single-load coalesced 3-bit decode: lanes 0..23 load the 24 u32 words of the 16x16 tile
+// (lanes 24..31 read word 0 to avoid branch), then warp-shuffle extracts (u0, u1) with 0 extra VMEM!
+__device__ __forceinline__ void dq8_mul1_3bit_shfl_mma_a(
+    uint32_t w_lane, const Dq3LaneMeta& m3,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    const uint32_t u0 = __shfl_sync(0xFFFFFFFFu, w_lane, m3.off0);
+    const uint32_t u1 = __shfl_sync(0xFFFFFFFFu, w_lane, m3.off1);
+    dq8_mul1_3bit_reg_mma_a(u0, u1, m3.s2, a0, a1, a2, a3);
+}
+
+template <int K_BITS>
+__device__ __forceinline__ void dq8_mul1_kbit_ldg_mma_a(
+    const uint32_t* __restrict__ tile_ptr,
+    int lane_id,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    if constexpr (K_BITS == 4) {
+        dq8_mul1_4bit_reg_mma_a(__ldg(tile_ptr + lane_id), lane_id, a0, a1, a2, a3);
+    } else if constexpr (K_BITS == 6) {
+        dq8_mul1_6bit_vara_mma_a(tile_ptr, Dq6LaneMeta(lane_id), a0, a1, a2, a3);
+    } else if constexpr (K_BITS == 15 || K_BITS == 25 || K_BITS == 35) {
+        constexpr int K2 = K_BITS / 5;
+        constexpr int KA = K2 / 2;
+        constexpr int NW = 4 * K2;
+        constexpr int span = 18 + 3 * KA;
+        const int e7 = (lane_id * 4 + 4) * K2 + 128 * K2;
+        uint32_t s[8];
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const int e = e7 - (1 - g) * 2 * K2;
+            const int hi = (e - 1) >> 5;
+            const int lo = (e - span) >> 5;
+            const int sh = ((hi + 1) << 5) - e;
+            const uint32_t x = fsh_u32(__ldg(tile_ptr + (hi % NW)), __ldg(tile_ptr + (lo % NW)), sh);
+            s[4 * g + 3] = x;
+            s[4 * g + 2] = x >> (KA + 1);
+            s[4 * g + 1] = x >> (2 * KA + 1);
+            s[4 * g + 0] = x >> (3 * KA + 2);
+        }
+        half2 f00 = decode_mul1_2(s[0], s[1]);
+        half2 f01 = decode_mul1_2(s[2], s[3]);
+        half2 f10 = decode_mul1_2(s[4], s[5]);
+        half2 f11 = decode_mul1_2(s[6], s[7]);
+        a0 = *reinterpret_cast<const uint32_t*>(&f00);
+        a1 = *reinterpret_cast<const uint32_t*>(&f10);
+        a2 = *reinterpret_cast<const uint32_t*>(&f01);
+        a3 = *reinterpret_cast<const uint32_t*>(&f11);
+    } else if constexpr (K_BITS == 2) {
+        constexpr int NW = 16;
+        const int i1 = lane_id >> 1;
+        const int i0 = (i1 + NW - 1) & (NW - 1);
+        const uint32_t b = fsh_u32(__ldg(tile_ptr + i1), __ldg(tile_ptr + i0), (1 - (lane_id & 1)) * 16);
+        uint32_t s[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) s[j] = b >> ((7 - j) * 2);
+        half2 f00 = decode_mul1_2(s[0], s[1]);
+        half2 f01 = decode_mul1_2(s[2], s[3]);
+        half2 f10 = decode_mul1_2(s[4], s[5]);
+        half2 f11 = decode_mul1_2(s[6], s[7]);
+        a0 = *reinterpret_cast<const uint32_t*>(&f00);
+        a1 = *reinterpret_cast<const uint32_t*>(&f10);
+        a2 = *reinterpret_cast<const uint32_t*>(&f01);
+        a3 = *reinterpret_cast<const uint32_t*>(&f11);
+    } else if constexpr (K_BITS == 3) {
+        constexpr int NW = 24;
+        const int p = lane_id * 8;
+        const int b1 = (p + 257) * 3;
+        const int b0 = b1 - 16;
+        const int b2 = b1 + 21;
+        const int i0 = b0 >> 5;
+        const int i2 = (b2 - 1) >> 5;
+        const int s2 = ((i2 + 1) << 5) - b2;
+        const uint32_t u0 = __ldg(tile_ptr + (i0 % NW));
+        const uint32_t u1 = __ldg(tile_ptr + (i2 % NW));
+        const uint32_t hi = fsh_u32(u1, u0, s2);
+        const uint32_t lo = fsh_u32(u1, u0, s2 + 12);
+        uint32_t s[8];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            s[7 - j] = hi >> (3 * j);
+            s[3 - j] = lo >> (3 * j);
+        }
+        half2 f00 = decode_mul1_2(s[0], s[1]);
+        half2 f01 = decode_mul1_2(s[2], s[3]);
+        half2 f10 = decode_mul1_2(s[4], s[5]);
+        half2 f11 = decode_mul1_2(s[6], s[7]);
+        a0 = *reinterpret_cast<const uint32_t*>(&f00);
+        a1 = *reinterpret_cast<const uint32_t*>(&f10);
+        a2 = *reinterpret_cast<const uint32_t*>(&f01);
+        a3 = *reinterpret_cast<const uint32_t*>(&f11);
+    } else {
+        constexpr int NW = 8 * K_BITS;
+        constexpr int G = (K_BITS == 7) ? 2 : 4;
+        constexpr int NG = 8 / G;
+        const int p = lane_id * 8;
+        uint32_t s[8];
+        #pragma unroll
+        for (int g = 0; g < NG; ++g) {
+            const int pg = p + g * G;
+            const int b0 = (pg + 257) * K_BITS - 16;
+            const int b2 = b0 + (G - 1) * K_BITS + 16;
+            const int i0 = b0 >> 5;
+            const int i2 = (b2 - 1) >> 5;
+            const int s2 = ((i2 + 1) << 5) - b2;
+            const uint32_t a = __ldg(tile_ptr + (i0 % NW));
+            const uint32_t b = __ldg(tile_ptr + (i2 % NW));
+            #pragma unroll
+            for (int j = 0; j < G; ++j) {
+                s[g * G + G - 1 - j] = fsh_u32(b, a, s2 + j * K_BITS);
+            }
+        }
+        half2 f00 = decode_mul1_2(s[0], s[1]);
+        half2 f01 = decode_mul1_2(s[2], s[3]);
+        half2 f10 = decode_mul1_2(s[4], s[5]);
+        half2 f11 = decode_mul1_2(s[6], s[7]);
+        a0 = *reinterpret_cast<const uint32_t*>(&f00);
+        a1 = *reinterpret_cast<const uint32_t*>(&f10);
+        a2 = *reinterpret_cast<const uint32_t*>(&f01);
+        a3 = *reinterpret_cast<const uint32_t*>(&f11);
+    }
+}
 
 } // namespace hf
