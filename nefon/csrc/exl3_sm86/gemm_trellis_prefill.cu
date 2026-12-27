@@ -7121,103 +7121,105 @@ void exl3_moe_w2_iu8_bm256_quant_kernel(
     int E
 ) {
     const int n_uniq = *num_uniq;
-    const int u_raw = static_cast<int>(blockIdx.y);
-    if (u_raw >= n_uniq) return;
-    const int u = uniq_idx ? uniq_idx[u_raw] : u_raw;
-    const int e = uniq_e[u];
-    const int cnt0 = uniq_cnt[u];
-    if (e < 0 || e >= E || cnt0 <= 0) return;
-    const int cnt1 = uniq_cnt[u + 1];
-    const int base0 = uniq_base[u];
-    const int base1 = uniq_base[u + 1];
+    for (int u_raw = int(blockIdx.y); u_raw < n_uniq; u_raw += int(gridDim.y)) {
+        const int u = uniq_idx ? uniq_idx[u_raw] : u_raw;
+        const int e = uniq_e[u];
+        const int cnt0 = uniq_cnt[u];
+        if (e < 0 || e >= E || cnt0 <= 0) continue;
+        const int cnt1 = uniq_cnt[u + 1];
+        const int base0 = uniq_base[u];
+        const int base1 = uniq_base[u + 1];
 
-    const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int kb = tid >> 3;         // 0..31 (32 * 128 = 4096)
-    const int col = (tid & 7) << 4;  // 0, 16, ..., 112 (16 int8 = 16 B; 16 half = 32 B)
+        const int tid = static_cast<int>(threadIdx.x);
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const int kb = tid >> 3;         // 0..31 (32 * 128 = 4096)
+        const int col = (tid & 7) << 4;  // 0, 16, ..., 112 (16 int8 = 16 B; 16 half = 32 B)
 
-    auto max_h2 = [](float mx, uint32_t h2u) -> float {
-        const half2 h = *reinterpret_cast<const half2*>(&h2u);
-        const float2 f = __half22float2(h);
-        return fmaxf(mx, fmaxf(fabsf(f.x), fabsf(f.y)));
-    };
-    auto quant_pack4 = [](uint32_t h2_0, uint32_t h2_1, float inv_s, int32_t& lsum) -> uint32_t {
-        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&h2_0));
-        const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&h2_1));
-        const int32_t q0 = max(-127, min(127, __float2int_rn(f0.x * inv_s)));
-        const int32_t q1 = max(-127, min(127, __float2int_rn(f0.y * inv_s)));
-        const int32_t q2 = max(-127, min(127, __float2int_rn(f1.x * inv_s)));
-        const int32_t q3 = max(-127, min(127, __float2int_rn(f1.y * inv_s)));
-        lsum += (q0 + q1 + q2 + q3);
-        return (static_cast<uint32_t>(q0) & 0xFFu) |
-               ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
-               ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |
-               ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
-    };
+        auto max_h2 = [](float mx, uint32_t h2u) -> float {
+            const half2 h = *reinterpret_cast<const half2*>(&h2u);
+            const float2 f = __half22float2(h);
+            return fmaxf(mx, fmaxf(fabsf(f.x), fabsf(f.y)));
+        };
+        auto quant_pack4 = [](uint32_t h2_0, uint32_t h2_1, float inv_s, int32_t& lsum) -> uint32_t {
+            const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&h2_0));
+            const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&h2_1));
+            const int32_t q0 = max(-127, min(127, __float2int_rn(f0.x * inv_s)));
+            const int32_t q1 = max(-127, min(127, __float2int_rn(f0.y * inv_s)));
+            const int32_t q2 = max(-127, min(127, __float2int_rn(f1.x * inv_s)));
+            const int32_t q3 = max(-127, min(127, __float2int_rn(f1.y * inv_s)));
+            lsum += (q0 + q1 + q2 + q3);
+            return (static_cast<uint32_t>(q0) & 0xFFu) |
+                   ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
+                   ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |
+                   ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
+        };
 
-    __shared__ float s_red[8];
-    __shared__ int32_t s_ired[8];
-    __shared__ float s_inv_scale;
+        __shared__ float s_red[8];
+        __shared__ int32_t s_ired[8];
+        __shared__ float s_inv_scale;
 
-    const int total_r = cnt0 + ((cnt1 > 0) ? cnt1 : 0);
-    for (int rr = static_cast<int>(blockIdx.x); rr < total_r; rr += static_cast<int>(gridDim.x)) {
-        const bool is_t1 = (rr >= cnt0);
-        const int cnt = is_t1 ? cnt1 : cnt0;
-        const int r = is_t1 ? (rr - cnt0) : rr;
-        const int base = is_t1 ? base1 : base0;
-        uint8_t* blk_b = reinterpret_cast<uint8_t*>(a1_blk_inplace + static_cast<size_t>(base) * 4096ULL);
-        uint8_t* slot = blk_b + (static_cast<size_t>(kb) * static_cast<size_t>(cnt) + static_cast<size_t>(r)) * 256ULL;
+        const int total_r = cnt0 + ((cnt1 > 0) ? cnt1 : 0);
+        for (int rr = static_cast<int>(blockIdx.x); rr < total_r; rr += static_cast<int>(gridDim.x)) {
+            const bool is_t1 = (rr >= cnt0);
+            const int cnt = is_t1 ? cnt1 : cnt0;
+            const int r = is_t1 ? (rr - cnt0) : rr;
+            const int base = is_t1 ? base1 : base0;
+            uint8_t* blk_b = reinterpret_cast<uint8_t*>(a1_blk_inplace + static_cast<size_t>(base) * 4096ULL);
+            uint8_t* slot = blk_b + (static_cast<size_t>(kb) * static_cast<size_t>(cnt) + static_cast<size_t>(r)) * 256ULL;
 
-        const uint4 v0 = *reinterpret_cast<const uint4*>(slot + (col << 1));
-        const uint4 v1 = *reinterpret_cast<const uint4*>(slot + (col << 1) + 16);
-        float local_max = 0.0f;
-        local_max = max_h2(local_max, v0.x);
-        local_max = max_h2(local_max, v0.y);
-        local_max = max_h2(local_max, v0.z);
-        local_max = max_h2(local_max, v0.w);
-        local_max = max_h2(local_max, v1.x);
-        local_max = max_h2(local_max, v1.y);
-        local_max = max_h2(local_max, v1.z);
-        local_max = max_h2(local_max, v1.w);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
-        }
-        if (lane == 0) s_red[warp] = local_max;
-        __syncthreads();
-        if (tid == 0) {
-            float mx = 0.0f;
+            const uint4 v0 = *reinterpret_cast<const uint4*>(slot + (col << 1));
+            const uint4 v1 = *reinterpret_cast<const uint4*>(slot + (col << 1) + 16);
+            float local_max = 0.0f;
+            local_max = max_h2(local_max, v0.x);
+            local_max = max_h2(local_max, v0.y);
+            local_max = max_h2(local_max, v0.z);
+            local_max = max_h2(local_max, v0.w);
+            local_max = max_h2(local_max, v1.x);
+            local_max = max_h2(local_max, v1.y);
+            local_max = max_h2(local_max, v1.z);
+            local_max = max_h2(local_max, v1.w);
             #pragma unroll
-            for (int w = 0; w < 8; ++w) mx = fmaxf(mx, s_red[w]);
-            uint8_t* row0 = blk_b + static_cast<size_t>(r) * 256ULL;
-            *reinterpret_cast<float*>(row0 + 128) = mx * (1.0f / 127.0f);
-            s_inv_scale = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
-        }
-        __syncthreads();
+            for (int off = 16; off > 0; off >>= 1) {
+                local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
+            }
+            if (lane == 0) s_red[warp] = local_max;
+            __syncthreads();
+            if (tid == 0) {
+                float mx = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) mx = fmaxf(mx, s_red[w]);
+                uint8_t* row0 = blk_b + static_cast<size_t>(r) * 256ULL;
+                *reinterpret_cast<float*>(row0 + 128) = mx * (1.0f / 127.0f);
+                s_inv_scale = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+            }
+            __syncthreads();
 
-        const float inv_s = s_inv_scale;
-        int32_t local_sum = 0;
-        const uint32_t p0 = quant_pack4(v0.x, v0.y, inv_s, local_sum);
-        const uint32_t p1 = quant_pack4(v0.z, v0.w, inv_s, local_sum);
-        const uint32_t p2 = quant_pack4(v1.x, v1.y, inv_s, local_sum);
-        const uint32_t p3 = quant_pack4(v1.z, v1.w, inv_s, local_sum);
-        *reinterpret_cast<uint4*>(slot + col) = make_uint4(p0, p1, p2, p3);
+            const float inv_s = s_inv_scale;
+            int32_t local_sum = 0;
+            const uint32_t p0 = quant_pack4(v0.x, v0.y, inv_s, local_sum);
+            const uint32_t p1 = quant_pack4(v0.z, v0.w, inv_s, local_sum);
+            const uint32_t p2 = quant_pack4(v1.x, v1.y, inv_s, local_sum);
+            const uint32_t p3 = quant_pack4(v1.z, v1.w, inv_s, local_sum);
+            *reinterpret_cast<uint4*>(slot + col) = make_uint4(p0, p1, p2, p3);
 
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            local_sum += __shfl_xor_sync(0xFFFFFFFFu, local_sum, off);
-        }
-        if (lane == 0) s_ired[warp] = local_sum;
-        __syncthreads();
-        if (tid == 0) {
-            int32_t sum = 0;
             #pragma unroll
-            for (int w = 0; w < 8; ++w) sum += s_ired[w];
-            uint8_t* row0 = blk_b + static_cast<size_t>(r) * 256ULL;
-            *reinterpret_cast<int32_t*>(row0 + 132) = sum;
+            for (int off = 16; off > 0; off >>= 1) {
+                local_sum += __shfl_xor_sync(0xFFFFFFFFu, local_sum, off);
+            }
+            if (lane == 0) s_ired[warp] = local_sum;
+            __syncthreads();
+            if (tid == 0) {
+                int32_t sum = 0;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) sum += s_ired[w];
+                uint8_t* row0 = blk_b + static_cast<size_t>(r) * 256ULL;
+                *reinterpret_cast<int32_t*>(row0 + 132) = sum;
+            }
+            if (rr + static_cast<int>(gridDim.x) < total_r) __syncthreads();
         }
-        if (rr + static_cast<int>(gridDim.x) < total_r) __syncthreads();
+        // Every warp must finish the final reduction before reusing shared storage.
+        __syncthreads();
     }
 }
 

@@ -21757,6 +21757,7 @@ void launch_dsa_idx_score_topk_stream_impl(
             int step_m = 0;
             for (int off = 0; off < M; off += step_m) {
                 step_m = std::min(k2_m_grp, M - off);
+                if (k2_sid_prune) step_m = std::min(step_m, 64 - (off & 63));
                 const int sm = step_m;
                 const int past_q = past_len + off;
                 const int max_seq_q = past_q + sm;

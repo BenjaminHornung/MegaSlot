@@ -569,7 +569,7 @@ public:
     int page_balsa64_max_pages() const noexcept { return pb64_max_pages_; }
     uint64_t page_balsa64_prune_calls() const noexcept { return pb64_prune_calls_; }
 
-    void save_session(const std::string& path) const;
+    void save_session(const std::string& path);
     bool load_session(const std::string& path);
 
 private:
@@ -1783,9 +1783,9 @@ private:
 
     void init_pageable_append_ring();
     void release_pageable_append_ring() noexcept;
-    void flush_pageable_append_slot_locked(int slot, int qo) noexcept;
-    void flush_pageable_append_layer(int qo) noexcept;
-    void flush_all_pageable_append_rings() noexcept;
+    void flush_pageable_append_slot_locked(int slot, int qo);
+    void flush_pageable_append_layer(int qo);
+    void flush_all_pageable_append_rings();
     void discard_all_pageable_append_rings() noexcept;
 
     // Wave-49A Item 4: 2-Tier Hot-VRAM (<=256K) -> Lazy-Spill (4M/8M) Zero-Start-Hit (default 0 opt-in)
@@ -1847,7 +1847,6 @@ private:
     int gdp_ring_slots_ = 1;
     int gdp_ring_slot_ = 0;
     int32_t* d_gdp_ring_slot_ = nullptr; // [1] device scalar for graph-safe Zero-Copy GDP ring
-    int32_t* h_gdp_ring_slot_ = nullptr; // [1] pinned host scalar
     size_t gdp_state_q_bytes_ = 0;
     size_t gdp_state_s_bytes_ = 0;
     bool statetier_int8_ = false;
@@ -2530,7 +2529,7 @@ private:
                                     int slot = 0, int slab_base = 0) noexcept;
     void mflashkv_maybe_issue_lookahead(int cur_block_idx, int M, int past_len,
                                         const int32_t* slot_ids = nullptr,
-                                        const int32_t* row_lens = nullptr) noexcept;
+                                        const int32_t* row_lens = nullptr);
     bool mflashkv_try_consume_layer(int qo, int idx_o, int M, int past_len,
                                     const float* q4_f32, const float* w4_f32,
                                     int32_t* out_topk_ids, int32_t* out_cnt, int topk_cap,
@@ -2612,13 +2611,14 @@ private:
     bool        mflashkv_la_stop_ = false;
     uint64_t    mflashkv_issued_epoch_[kMFlashMaxDsaLayers] = {};
     std::atomic<uint64_t> mflashkv_done_epoch_[kMFlashMaxDsaLayers]{};
+    std::exception_ptr mflashkv_la_error_[kMFlashMaxDsaLayers]{}; // published with done_epoch
     std::mutex  mflashkv_cache_mtx_;
 
     void mflashkv_start_lookahead_worker();
     void mflashkv_stop_lookahead_worker() noexcept;
     void mflashkv_wait_layer_lookahead(int qo) noexcept;
     void mflashkv_drain_all_lookahead() noexcept;
-    void mflashkv_execute_lookahead_job(const MFlashLookaheadJob& job) noexcept;
+    void mflashkv_execute_lookahead_job(const MFlashLookaheadJob& job);
 
     // ---- W31-3: Opt-in per-segment HIP graphs for non-DSA GDP segments on 8M pageable (default OFF) ----
     struct Seg8mBlockRange {

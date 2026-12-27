@@ -1954,7 +1954,13 @@ NemoChonkHttpServer::~NemoChonkHttpServer() {
         auto lease = turn_gate_.acquire(RequestPriority::High, nullptr, 25, /*allow_after_stop=*/true);
         if (lease) {
             if (need_clm) save_clm_tier1_on_shutdown();
-            if (need_session) engine_try_save_session(engine_, session_file_);
+            if (need_session) {
+                try {
+                    engine_try_save_session(engine_, session_file_);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[NemoChonkServer] session save skipped: %s\n", e.what());
+                }
+            }
         }
     }
 }
@@ -2153,7 +2159,8 @@ const std::vector<int32_t>& NemoChonkHttpServer::ensure_nowait_tokens() {
 }
 
 int NemoChonkHttpServer::effective_max_ctx() const {
-    const int kv_cap = engine_.max_seq_len();
+    const int kv_cap = engine_.batch_slab_mode()
+        ? std::min(engine_.max_seq_len(), engine_.slot_slab_cap()) : engine_.max_seq_len();
     if (cfg_.max_context_override > 0) return std::min(kv_cap, cfg_.max_context_override);
     return kv_cap;
 }
@@ -2552,16 +2559,6 @@ public:
     }
 
     bool stopping() const noexcept { return stop_.load(std::memory_order_acquire); }
-    bool have_work() {
-        if (!jobs_.empty() || scheduler_.pending_count() > 0 || scheduler_.occupied_slots() > 0) {
-            return true;
-        }
-        for (const auto& s : active_) {
-            if (s) return true;
-        }
-        std::lock_guard<std::mutex> lk(mu_);
-        return !pending_.empty();
-    }
 
 private:
     static constexpr size_t kMaxPending = 32;
@@ -2610,6 +2607,8 @@ private:
         Clock::time_point admit_tp{};
         Clock::time_point prefill_start_tp{};
         Clock::time_point decode_start_tp{};
+        Clock::time_point stalled_since{};
+        size_t stalled_depth = 0;
         uint64_t steps = 0;
         int observed_batch = 1;
         bool has_deferred = false;
@@ -2696,13 +2695,12 @@ private:
         return false;
     }
 
-    bool drain_and_admit() {
+    void take_pending_snapshot() {
         std::deque<Pending> incoming;
         {
             std::lock_guard<std::mutex> lk(mu_);
             incoming.swap(pending_);
         }
-        bool progress = false;
         for (auto& p : incoming) {
             if (!p.mailbox || stop_.load(std::memory_order_acquire) ||
                 p.mailbox->abort_requested() || p.mailbox->stop_requested()) {
@@ -2727,8 +2725,11 @@ private:
             }
             jobs_.emplace(rid, std::move(p));
             scheduler_.enqueue(rid, prompt_tokens, prio, enq_tp);
-            progress = true;
         }
+    }
+
+    bool admit_slots() {
+        bool progress = false;
         for (;;) {
             const int slot = scheduler_.admit_next(Clock::now());
             if (slot < 0) break;
@@ -2786,6 +2787,24 @@ private:
                 continue;
             }
             if (!s.prefill_done) continue;
+            // A paused consumer can retain the entire engine lease. Count only
+            // uninterrupted stalls, including a partial drain above the watermark.
+            const size_t depth = s.mailbox->size();
+            if (depth >= s.mailbox->capacity() ||
+                ((s.has_deferred || scheduler_.slot_phase(slot) == HeteroBatchScheduler::Phase::Paused) &&
+                 depth > s.mailbox->resume_watermark())) {
+                const auto now = Clock::now();
+                if (s.stalled_since == Clock::time_point{} || depth < s.stalled_depth)
+                    s.stalled_since = now;
+                s.stalled_depth = depth;
+                if (now - s.stalled_since >= std::chrono::seconds(60)) {
+                    finalize_slot(slot, "stop", true, false, "stream stalled for 60s");
+                    progress = true;
+                    continue;
+                }
+            } else {
+                s.stalled_since = {};
+            }
             if (s.has_deferred) {
                 if (s.mailbox->can_resume() &&
                     s.mailbox->try_push(s.deferred_tok, s.deferred_lp)) {
@@ -3032,9 +3051,16 @@ private:
                         return stop_.load(std::memory_order_acquire) || !pending_.empty();
                     });
                 }
+                // Let simultaneous streams join before acquiring the exclusive lease.
+                const int ms = resolve_batch_coalesce_ms();
+                if (ms > 0 && !pending_.empty()) {
+                    cv_.wait_until(lk, pending_.front().enq_tp + std::chrono::milliseconds(ms), [this]() {
+                        return stop_.load(std::memory_order_acquire) ||
+                               pending_.size() >= static_cast<size_t>(opt_.max_slots);
+                    });
+                }
             }
             if (stop_.load(std::memory_order_acquire)) break;
-            if (!have_work()) continue;
 
             PriorityTurnGate::Lease lease = owner_.turn_gate_.acquire(
                 RequestPriority::Normal,
@@ -3045,26 +3071,31 @@ private:
                 continue;
             }
 
-            for (;;) {
-                if (stop_.load(std::memory_order_acquire)) break;
-                bool progress = false;
-                if (drain_and_admit()) progress = true;
+            // Later arrivals wait for another turn, even when a slot becomes free.
+            take_pending_snapshot();
+            while (!stop_.load(std::memory_order_acquire) && (!jobs_.empty() || any_active())) {
+                bool progress = admit_slots();
                 if (service_slots()) progress = true;
                 if (stop_.load(std::memory_order_acquire)) break;
                 if (process_one_prefill()) progress = true;
                 if (process_decode_step()) progress = true;
                 if (service_slots()) progress = true;
-                if (!have_work()) break;
                 if (!progress) {
                     std::unique_lock<std::mutex> lk(mu_);
-                    cv_.wait_for(lk, std::chrono::milliseconds(2), [this]() {
-                        return stop_.load(std::memory_order_acquire) || !pending_.empty();
-                    });
+                    cv_.wait_for(lk, std::chrono::milliseconds(2));
                 }
             }
-            if (stop_.load(std::memory_order_acquire)) break;
-
-            if (!have_work()) {
+            // Slot zero also backs solo requests. Invalidate it before lease release.
+            owner_.live_exact_clear();
+            try {
+                owner_.engine_.reset_sequence();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[NemoChonkServer] hetero reset failed: %s\n", e.what());
+                owner_.engine_.clear_session_on_error();
+                stop_.store(true, std::memory_order_release);
+                break;
+            }
+            {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (pending_.empty()) lora_phase_locked_ = false;
             }
@@ -3127,7 +3158,8 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     if (prompt_ids.size() < 2) return false;
     if (stop_requested_.load(std::memory_order_relaxed)) return false;
     if (!forced_tool_name.empty() || !params.forced_after_think.empty()) return false;
-    if (!params.lora_adapter.empty() || engine_.has_runtime_lora()) return false;
+    if (!params.lora_adapter.empty() || engine_.has_any_runtime_lora() ||
+        engine_.has_decensor_loaded()) return false;
     if (params.response_format.active() || params.persistent_mode ||
         params.persistent_verify_passes > 0) return false;
     if (params.deepconf || params.deepconf_prune) return false;

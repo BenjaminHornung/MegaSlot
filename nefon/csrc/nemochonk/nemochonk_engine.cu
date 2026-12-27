@@ -51,6 +51,7 @@
 #include <set>
 #include <stdexcept>
 #include <system_error>
+#include <future>
 #include <thread>
 #include <unordered_map>
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
@@ -337,6 +338,7 @@ struct NemoChonkEngine::CpuMqaState {
             auto ix = std::make_unique<avx512_idx::Avx512SidIndexer>(
                 /*num_threads=*/1, proto.block_size(), max_blks, topk, /*spin_wait=*/false);
             ix->set_bound_mode(proto.bound_mode());
+            ix->set_superblocks(false); // parallel rows cannot borrow the same mutable view
             row_indexers.push_back(std::move(ix));
         }
     }
@@ -3846,6 +3848,7 @@ void NemoChonkEngine::release() {
     // Ensure all async work on stream_ finishes before freeing pinned host buffers, events, or arena VRAM.
     wait_clear_kv_prefetch();
     if (stream_) { (void)cudaStreamSynchronize(stream_); }
+    release_mflashkv(); // join lookahead and IO before freeing their pools and backing rows
     if (seg8m_graphs_enabled_) {
         std::fprintf(stderr, "[nemochonk] 8m_segment_graphs=ON: captured=%d launches=%llu\n",
                      seg8m_captured_, static_cast<unsigned long long>(seg8m_launches_));
@@ -3881,6 +3884,7 @@ void NemoChonkEngine::release() {
     // WS-A-2: non-arena device staging for the fused MTP-KV populate.
     if (ws_a_d_mtp_hprev_) { (void)cudaFree(ws_a_d_mtp_hprev_); ws_a_d_mtp_hprev_ = nullptr; }
     ws_a_mtp_hprev_rows_ = 0;
+    if (h_dsa_kv_cache_ == h_dsa_kv_hot_) h_dsa_kv_cache_ = nullptr;
     if (h_dsa_kv_cache_)    { (void)cudaFreeHost(h_dsa_kv_cache_); h_dsa_kv_cache_ = nullptr; }
     if (h_mtp_kv_cache_)    { (void)cudaFreeHost(h_mtp_kv_cache_); h_mtp_kv_cache_ = nullptr; }
     if (h_dsa_idx_k_cache_) { (void)cudaFreeHost(h_dsa_idx_k_cache_); h_dsa_idx_k_cache_ = nullptr; }
@@ -4000,7 +4004,6 @@ void NemoChonkEngine::release() {
     longctx_8m_ingested_ = 0;
     longctx_8m_l3_mode_ = 0;
     release_cls_v2_hippocampus();
-    release_mflashkv();
     release_dola_apc();
     release_dfly21();
     release_w33_buffers();
@@ -4026,7 +4029,6 @@ void NemoChonkEngine::release() {
     d_pf_tok_ids_ = nullptr;
     pf_tok_ids_cap_ = 0;
     pf_tok_ids_slot_ = 0;
-    if (h_gdp_ring_slot_) { (void)cudaFreeHost(h_gdp_ring_slot_); h_gdp_ring_slot_ = nullptr; }
     if (h_lora_row_think_flags_) { (void)cudaFreeHost(h_lora_row_think_flags_); h_lora_row_think_flags_ = nullptr; }
     for (size_t t = 1; t < d_slot2_tables_.size(); ++t) {
         if (d_slot2_tables_[t]) { (void)cudaFree(d_slot2_tables_[t]); d_slot2_tables_[t] = nullptr; }
@@ -6146,7 +6148,6 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     HF_CUDA_CHECK(cudaHostAlloc(&h_atomic_tool_pin_count_pinned_, sizeof(int32_t), cudaHostAllocDefault));
     *h_atomic_tool_pin_count_pinned_ = 0;
     HF_CUDA_CHECK(cudaHostAlloc(&h_mtp_tok_ids_, size_t(MAX_SPEC_K + 1) * sizeof(int32_t), cudaHostAllocDefault));
-    HF_CUDA_CHECK(cudaHostAlloc(&h_gdp_ring_slot_, sizeof(int32_t), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_verify_argmax_, size_t(MAX_SPEC_K + 1) * sizeof(int32_t), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_draft_pairs_, size_t(2 * MAX_SPEC_K) * sizeof(uint32_t), cudaHostAllocDefault));
     h_draft_pair_ = h_draft_pairs_;
@@ -7427,6 +7428,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     {
         const bool env_sid_gpu = resolve_bool_env("NEFON_DSA_SID_GPU", false);
         const bool can_sid_gpu =
+            !batch_slab_mode_ &&
             env_sid_gpu &&
             idx_int4_ &&
             num_indexer_layers_ > 0 &&
@@ -10084,7 +10086,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     const size_t mtp_h_snap_bytes = has_mtp() ? (size_t(cfg_.dim) * sizeof(float)) : 0ULL;
     state_payload_bytes_ = gdp_snap_bytes + gdp_conv_elems_ * sizeof(float) + mtp_h_snap_bytes;
 
-    const bool no_prefix_env = resolve_bool_env("NEFON_NO_PREFIX_CACHE", false) ||
+    // Prefix and parking serializers assume a single stable backing allocation.
+    if (hot_vram_tier_tokens_ > 0) session_parking_enabled_ = false;
+    const bool no_prefix_env = hot_vram_tier_tokens_ > 0 || resolve_bool_env("NEFON_NO_PREFIX_CACHE", false) ||
                                (mtp_window_tokens_ > 0);
     prefix_kv_bytes_budget_ = (!no_prefix_env && opt.prefix_kv_budget_gb > 0.0f)
         ? static_cast<size_t>(double(opt.prefix_kv_budget_gb) * 1024.0 * 1024.0 * 1024.0)
@@ -10734,11 +10738,10 @@ void NemoChonkEngine::stage_runtime_lora_think_flags(
 
 void NemoChonkEngine::sync_gdp_ring_slot_to_device() {
     gdp_wy_host_committed_idx_ = gdp_ring_slot_ & 1;
-    if (d_gdp_ring_slot_ && h_gdp_ring_slot_) {
-        *h_gdp_ring_slot_ = static_cast<int32_t>(gdp_ring_slot_);
-        HF_CUDA_CHECK(cudaMemcpyAsync(
-            d_gdp_ring_slot_, h_gdp_ring_slot_, sizeof(int32_t),
-            cudaMemcpyHostToDevice, stream_));
+    if (d_gdp_ring_slot_) {
+        nemochonk_gdp_wy_set_committed_kernel<<<1, 1, 0, stream_>>>(
+            d_gdp_ring_slot_, static_cast<int32_t>(gdp_ring_slot_));
+        HF_CUDA_CHECK(cudaPeekAtLastError());
     }
     if (gdp_wy_shadow_active_ && d_gdp_wy_committed_idx_) {
         nemochonk_gdp_wy_set_committed_kernel<<<1, 1, 0, stream_>>>(
@@ -10805,11 +10808,10 @@ void NemoChonkEngine::commit_gdp_wy_shadow_verify(int old_slot, int M, int accep
     // on the final GDP layer for accept_count > 0; avoid overwriting d_gdp_wy_committed_idx_.
     gdp_wy_host_committed_idx_ = base ^ 1;
     gdp_ring_slot_ = gdp_wy_host_committed_idx_;
-    if (d_gdp_ring_slot_ && h_gdp_ring_slot_) {
-        *h_gdp_ring_slot_ = static_cast<int32_t>(gdp_ring_slot_);
-        HF_CUDA_CHECK(cudaMemcpyAsync(
-            d_gdp_ring_slot_, h_gdp_ring_slot_, sizeof(int32_t),
-            cudaMemcpyHostToDevice, stream_));
+    if (d_gdp_ring_slot_) {
+        nemochonk_gdp_wy_set_committed_kernel<<<1, 1, 0, stream_>>>(
+            d_gdp_ring_slot_, static_cast<int32_t>(gdp_ring_slot_));
+        HF_CUDA_CHECK(cudaPeekAtLastError());
     }
     if (cfg_.num_gdp_layers == 0) {
         nemochonk_gdp_wy_set_committed_kernel<<<1, 1, 0, stream_>>>(
@@ -11437,6 +11439,10 @@ void NemoChonkEngine::prefill_into_slot(int slot, const int64_t* tokens, int cou
         }
     } guard{this, saved_slot, saved_off};
 
+    if (pageable_8m_runtime_active()) {
+        reset_mflashkv_state();
+        flush_all_pageable_append_rings();
+    }
     kv_row_offset_ = static_cast<size_t>(slot) * static_cast<size_t>(slot_slab_cap_);
     gdp_ring_slot_ = slot;
     sync_gdp_ring_slot_to_device();
@@ -11467,6 +11473,7 @@ void NemoChonkEngine::prefill_into_slot(int slot, const int64_t* tokens, int cou
             d_gdp_conv_state_ + static_cast<size_t>(slot) * gdp_conv_elems_,
             0, gdp_conv_elems_ * sizeof(float), stream_));
     }
+    history_ids_.clear();
     set_cur_pos(0);
     const int step = std::max(1, max_chunk_);
     for (int off = 0; off < count; off += step) {
@@ -13071,13 +13078,11 @@ void NemoChonkEngine::release_pageable_append_ring() noexcept {
     d_idx_append_ring_ = nullptr;
 }
 
-void NemoChonkEngine::flush_pageable_append_slot_locked(int slot, int qo) noexcept {
+void NemoChonkEngine::flush_pageable_append_slot_locked(int slot, int qo) {
     if (slot < 0 || slot >= kPageableAppendRingSlots || qo < 0 || qo >= kPageableAppendMaxLayers) return;
     PageableAppendMeta& meta = append_ring_meta_[slot][qo];
     if (!meta.active) return;
-    if (ev_append_ring_[slot][qo]) {
-        (void)cudaEventSynchronize(ev_append_ring_[slot][qo]);
-    }
+    HF_CUDA_CHECK(cudaEventSynchronize(ev_append_ring_[slot][qo]));
     const size_t linear = static_cast<size_t>(slot) * static_cast<size_t>(kPageableAppendMaxLayers) +
                           static_cast<size_t>(qo);
     if (meta.has_kv && meta.h_kv_layer && h_kv_append_ring_ && meta.M > 0) {
@@ -13102,7 +13107,7 @@ void NemoChonkEngine::flush_pageable_append_slot_locked(int slot, int qo) noexce
     meta = {};
 }
 
-void NemoChonkEngine::flush_pageable_append_layer(int qo) noexcept {
+void NemoChonkEngine::flush_pageable_append_layer(int qo) {
     if (qo < 0 || qo >= kPageableAppendMaxLayers) return;
     std::lock_guard<std::mutex> lk(append_ring_mtx_);
     for (int step = 0; step < kPageableAppendRingSlots; ++step) {
@@ -13112,7 +13117,7 @@ void NemoChonkEngine::flush_pageable_append_layer(int qo) noexcept {
     }
 }
 
-void NemoChonkEngine::flush_all_pageable_append_rings() noexcept {
+void NemoChonkEngine::flush_all_pageable_append_rings() {
     std::lock_guard<std::mutex> lk(append_ring_mtx_);
     for (int q = 0; q < kPageableAppendMaxLayers; ++q) {
         for (int step = 0; step < kPageableAppendRingSlots; ++step) {
@@ -13171,6 +13176,7 @@ void NemoChonkEngine::spill_hot_tier_to_pageable(int valid_rows) {
     wait_clear_kv_prefetch();
     if (stream_) HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
 
+    destroy_m1_graphs();
     const int n_rows = std::clamp(valid_rows, 0, hot_vram_tier_tokens_);
     if (!cpu_mqa_state_) cpu_mqa_state_ = std::make_unique<CpuMqaState>();
     auto* pool = cpu_mqa_state_->ensure_mqa_spin_pool(
@@ -13329,10 +13335,16 @@ void NemoChonkEngine::mflashkv_start_lookahead_worker() {
         mflashkv_la_queue_.clear();
         for (int q = 0; q < kMFlashMaxDsaLayers; ++q) {
             mflashkv_issued_epoch_[q] = 0u;
+            mflashkv_la_error_[q] = nullptr;
             mflashkv_done_epoch_[q].store(0u, std::memory_order_relaxed);
         }
     }
-    mflashkv_la_thread_ = std::thread([this]() {
+    std::promise<cudaError_t> ready;
+    auto bound = ready.get_future();
+    mflashkv_la_thread_ = std::thread([this, ready = std::move(ready)]() mutable {
+        const auto status = cudaSetDevice(opt_.device_id);
+        ready.set_value(status);
+        if (status != cudaSuccess) return;
         for (;;) {
             MFlashLookaheadJob job{};
             {
@@ -13344,7 +13356,12 @@ void NemoChonkEngine::mflashkv_start_lookahead_worker() {
                 job = mflashkv_la_queue_.front();
                 mflashkv_la_queue_.pop_front();
             }
-            mflashkv_execute_lookahead_job(job);
+            try {
+                mflashkv_execute_lookahead_job(job);
+            } catch (...) {
+                // Always publish completion, even when HIP rejects a fence.
+                mflashkv_la_error_[job.qo] = std::current_exception();
+            }
             if (job.qo >= 0 && job.qo < kMFlashMaxDsaLayers) {
                 mflashkv_done_epoch_[job.qo].store(job.epoch, std::memory_order_release);
                 std::lock_guard<std::mutex> lk(mflashkv_la_mtx_);
@@ -13352,6 +13369,11 @@ void NemoChonkEngine::mflashkv_start_lookahead_worker() {
             }
         }
     });
+    const auto status = bound.get();
+    if (status != cudaSuccess) {
+        mflashkv_la_thread_.join();
+        HF_CUDA_CHECK(status);
+    }
 }
 
 void NemoChonkEngine::mflashkv_wait_layer_lookahead(int qo) noexcept {
@@ -13384,6 +13406,7 @@ void NemoChonkEngine::mflashkv_stop_lookahead_worker() noexcept {
 
 void NemoChonkEngine::reset_mflashkv_state() noexcept {
     mflashkv_drain_all_lookahead();
+    for (auto& error : mflashkv_la_error_) error = nullptr;
     if (!mflashkv_enabled_) return;
     std::lock_guard<std::mutex> clk(mflashkv_cache_mtx_);
     for (size_t q = 0u; q < mflashkv_pending_.size(); ++q) {
@@ -13643,6 +13666,8 @@ void NemoChonkEngine::init_mflashkv_if_enabled() {
         }
     }
     if (mflashkv_enabled_ && mflashkv_async_lookahead_) {
+        if (!cpu_mqa_state_) cpu_mqa_state_ = std::make_unique<CpuMqaState>();
+        (void)cpu_mqa_state_->ensure_gather_pool(8);
         mflashkv_start_lookahead_worker();
     }
     std::fflush(stderr);
@@ -13718,15 +13743,9 @@ inline void mflashkv_wht128_host_inplace(float x[128]) noexcept {
 }
 } // namespace
 
-void NemoChonkEngine::mflashkv_execute_lookahead_job(const MFlashLookaheadJob& job) noexcept {
+void NemoChonkEngine::mflashkv_execute_lookahead_job(const MFlashLookaheadJob& job) {
     if (job.use_sylvester && job.qo >= 0 && job.qo < kMFlashMaxDsaLayers && ev_mflashkv_src_[job.qo] != nullptr) {
-        for (int spin = 0; spin < 256; ++spin) {
-            const cudaError_t qerr = cudaEventQuery(ev_mflashkv_src_[job.qo]);
-            if (qerr == cudaSuccess) break;
-            if (qerr != cudaErrorNotReady) return;
-            std::this_thread::yield();
-        }
-        if (cudaEventSynchronize(ev_mflashkv_src_[job.qo]) != cudaSuccess) return;
+        HF_CUDA_CHECK(cudaEventSynchronize(ev_mflashkv_src_[job.qo]));
     }
     if (!mflashkv_enabled_ || job.qo < 0 || job.qo >= cfg_.num_dsa_layers) return;
     flush_pageable_append_layer(job.qo);
@@ -13839,7 +13858,7 @@ void NemoChonkEngine::mflashkv_execute_lookahead_job(const MFlashLookaheadJob& j
 
 void NemoChonkEngine::mflashkv_maybe_issue_lookahead(
     int cur_block_idx, int M, int past_len,
-    const int32_t* slot_ids, const int32_t* row_lens) noexcept
+    const int32_t* slot_ids, const int32_t* row_lens)
 {
     if (!mflashkv_enabled_ || !pageable_8m_runtime_active() || M < 1 || M > 8) {
         return;
@@ -13880,14 +13899,13 @@ void NemoChonkEngine::mflashkv_maybe_issue_lookahead(
     const int copy_rows = batched_slots ? std::min(M, mflashkv_num_slots_) : 1;
     if (mflashkv_async_lookahead_ && qo < kMFlashMaxDsaLayers && mflashkv_la_thread_.joinable()) {
         mflashkv_wait_layer_lookahead(qo);
+        if (mflashkv_la_error_[qo]) std::rethrow_exception(mflashkv_la_error_[qo]);
         const bool ring_ok = use_sylvester && (h_mflashkv_src_ring_[qo] != nullptr) && (ev_mflashkv_src_[qo] != nullptr);
         if (ring_ok) {
             const size_t h_bytes = static_cast<size_t>(copy_rows) * static_cast<size_t>(cfg_.dim) * sizeof(float);
-            if (cudaMemcpyAsync(h_mflashkv_src_ring_[qo], d_mixed_, h_bytes,
-                                cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-                cudaEventRecord(ev_mflashkv_src_[qo], stream_) != cudaSuccess) {
-                return;
-            }
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_mflashkv_src_ring_[qo], d_mixed_, h_bytes,
+                                          cudaMemcpyDeviceToHost, stream_));
+            HF_CUDA_CHECK(cudaEventRecord(ev_mflashkv_src_[qo], stream_));
         }
         MFlashLookaheadJob job{};
         job.qo = qo;
@@ -13903,10 +13921,11 @@ void NemoChonkEngine::mflashkv_maybe_issue_lookahead(
                 job.row_lens[m] = row_lens[m];
             }
         }
-        job.epoch = ++mflashkv_issued_epoch_[qo];
+        job.epoch = mflashkv_issued_epoch_[qo] + 1;
         {
             std::lock_guard<std::mutex> lk(mflashkv_la_mtx_);
             mflashkv_la_queue_.push_back(job);
+            mflashkv_issued_epoch_[qo] = job.epoch;
         }
         mflashkv_la_cv_.notify_one();
         return; // ZERO main-thread cudaStreamSynchronize!
@@ -14039,8 +14058,7 @@ bool NemoChonkEngine::mflashkv_try_consume_layer(
         !q4_f32 || !w4_f32 || !out_topk_ids || !out_cnt || topk_cap <= 0) {
         return false;
     }
-    mflashkv_wait_layer_lookahead(qo);
-    flush_pageable_append_layer(qo);
+    // The pageable mixer acquired this layer before touching its KV or index.
     std::lock_guard<std::mutex> clk(mflashkv_cache_mtx_);
     const size_t sl = mflashkv_sl_idx(slot, qo);
     if (sl >= mflashkv_indexes_.size()) return false;
@@ -17589,6 +17607,7 @@ void NemoChonkEngine::invalidate_sid_block_summaries() noexcept {
 }
 
 void NemoChonkEngine::reset_sequence() {
+    reset_mflashkv_state();
     wait_clear_kv_prefetch();
     invalidate_sid_block_summaries();
     set_cur_pos(0);
@@ -17691,7 +17710,6 @@ void NemoChonkEngine::reset_sequence() {
         (cls_v2_hippo_->total_admitted() > 0 || cls_v2_bloom_checks_ > 0 || cls_v2_injected_ > 0)) {
         init_cls_v2_hippocampus_if_enabled();
     }
-    reset_mflashkv_state();
     has_dfly21_h_ = false;
     dfly21_last_topk_valid_[0] = dfly21_last_topk_valid_[1] = false;
     dfly21_verify_topk_valid_[0] = dfly21_verify_topk_valid_[1] = false;
@@ -17704,6 +17722,10 @@ void NemoChonkEngine::reset_sequence() {
     if (stream_) HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     discard_all_pageable_append_rings();
     const bool was_spilled = hot_vram_tier_spilled_;
+    if (was_spilled) {
+        destroy_m1_graphs();
+        resident_.clear();
+    }
     if (hot_vram_tier_tokens_ > 0 && d_dsa_idx_k_hot_ != nullptr && h_dsa_kv_hot_ != nullptr && !batch_slab_mode_) {
         activate_hot_vram_tier_pointers();
 #ifdef __linux__
@@ -18586,6 +18608,11 @@ void NemoChonkEngine::run_mixer(
 
     // W14-4: Unpinned mmap+THP 4M/8M DDR5 path (0 B pinned cache; <= 32 MiB pinned bounce only).
     if (kv_pageable || idx_pageable) {
+        // Finish the last writer before inspecting bounce validity or overwriting rejected rows.
+        mflashkv_wait_layer_lookahead(qo);
+        if (qo >= 0 && qo < kMFlashMaxDsaLayers && mflashkv_la_error_[qo])
+            std::rethrow_exception(mflashkv_la_error_[qo]);
+        flush_pageable_append_layer(qo);
         const size_t q_row_elems = static_cast<size_t>(n_heads) * static_cast<size_t>(D);
         const size_t q_total_bytes = static_cast<size_t>(M) * q_row_elems * sizeof(float);
         uint8_t* const h_kv_layer = kv_pageable
@@ -19262,7 +19289,6 @@ void NemoChonkEngine::run_mixer(
             }
 
             if (use_cpu_idx_here) {
-                flush_pageable_append_layer(qo);
                 auto& layer_sums = cpu_idx_summaries_[static_cast<size_t>(idx_o)];
                 const int32_t blk_sz = avx512_idx::kBlockSize;
                 int32_t& built = cpu_idx_built_blocks_at(idx_o, 0);
@@ -19853,10 +19879,6 @@ void NemoChonkEngine::run_mixer(
                 /*active=*/true, /*has_kv=*/true, /*has_idx=*/false,
                 past_len, M, -1, h_kv_layer, nullptr};
         }
-        if (!pageable_stride_reuse) {
-            flush_pageable_append_layer(qo);
-        }
-
         if (pageable_stride_reuse) {
             uint8_t* w_kv = d_stride_w_kv_ + pg_slot_l * size_t(dsa_stride_anchor_cap_) * size_t(kDsaStrideK4V2RowBytes);
             uint8_t* r_kv = d_stride_r_kv_ + pg_slot_l * size_t(dsa_stride_max_recent_) * size_t(kDsaStrideK4V2RowBytes);
@@ -23261,6 +23283,8 @@ void NemoChonkEngine::forward_prefill_superbatch(
         dsa_index_cache_valid_ = false;
     }
     const int past_len = cur_pos_;
+    if (batch_slab_mode_ && M_wide > slot_slab_cap_ - past_len)
+        throw std::length_error("NemoChonkEngine: superbatch exceeds slab");
     if (past_len + M_wide > max_seq_len_) {
         throw std::runtime_error(
             "NemoChonkEngine: sequence length exceeds max_seq_len (" +
@@ -23566,6 +23590,8 @@ void NemoChonkEngine::forward_chunk(
     last_verify_ingraph_greedy_commit_ = false;
     last_verify_ingraph_sampled_commit_ = false;
     const int past_len = cur_pos_;
+    if (batch_slab_mode_ && M > slot_slab_cap_ - past_len)
+        throw std::length_error("NemoChonkEngine: chunk exceeds slab");
     if (past_len + M > max_seq_len_) {
         throw std::runtime_error(
             "NemoChonkEngine: sequence length exceeds max_seq_len (" +
@@ -24485,6 +24511,9 @@ void NemoChonkEngine::forward_chunk(
                               !want_cpu_avx512_m1 && !want_sid_gpu_m1 && !want_stride_kv &&
                               !pageable_8m_runtime_active() && !cpu_mqa_runtime_active() &&
                               (d_dsa_pos_ != nullptr) && (h_dsa_pos_ != nullptr);
+    // A cached DSA mixer and an eager mixer's tail share the Graph B slot.
+    if (use_graphs && !m1_dsa_graph && m1_dsa_graph_regime_ != -1)
+        destroy_m1_dsa_graphs();
     bool m1_dsa_sparse = false;
     bool m1_dsa_hist11 = false;
     int  m1_dsa_splits = 1;
@@ -24673,7 +24702,8 @@ void NemoChonkEngine::forward_chunk(
         const auto& bw = blocks_[b];
         const auto& spec = bw.spec;
         const bool next_is_seg8m_start =
-            seg8m_graphs_eligible && (b + 1 < n_blocks) && blocks_[b + 1].spec.is_gdp;
+            seg8m_graphs_enabled_ && longctx_pageable_8m_active_ &&
+            (b + 1 < n_blocks) && blocks_[b + 1].spec.is_gdp;
         const bool fuse_next_moe =
             fuse_graph_ac && !next_is_seg8m_start &&
             (b + 1 < n_blocks) && (blocks_[b + 1].spec.ffn_type == FfnType::Moe);
@@ -24756,6 +24786,9 @@ void NemoChonkEngine::forward_chunk(
             }
         };
 
+        if (mflashkv_enabled_ && pageable_8m_runtime_active()) {
+            mflashkv_maybe_issue_lookahead(b, M, past_len);
+        }
         if (M == 1 && use_graphs) {
             if (spec.ffn_type == FfnType::Moe) {
                 // WS-D-2: collapse Graph A + Graph B + Graph C into ONE graph for this block.
@@ -24913,9 +24946,6 @@ void NemoChonkEngine::forward_chunk(
                     break;
                 }
             }
-        }
-        if (mflashkv_enabled_ && pageable_8m_runtime_active()) {
-            mflashkv_maybe_issue_lookahead(b, M, past_len);
         }
         run_block_multi(b, M, past_len, save_spec_hist, /*read_already_done=*/true,
                         next_r1, next_nw1, next_out1,
@@ -28138,6 +28168,10 @@ SessionDecision NemoChonkEngine::classify_session_request(
 
 int NemoChonkEngine::park_current_session(int exclude_slot) {
     if (!initialized_ || !session_parking_enabled_ || cur_pos_ <= 0 || in_guest_mode_) return -1;
+    if (pageable_8m_runtime_active()) {
+        mflashkv_drain_all_lookahead();
+        flush_all_pageable_append_rings();
+    }
     const int slot = SessionParkingPolicy::choose_evict_slot(parked_sessions_, exclude_slot);
     auto& ps = parked_sessions_[size_t(slot)];
     // Invalidate slot before mutating any field so a mid-copy throw never leaves a half-overwritten valid slot.
@@ -28348,6 +28382,10 @@ bool NemoChonkEngine::resume_parked_session(int slot, const int64_t* tokens, siz
 
     if (dsa_kv_is_host_ && cudaStreamQuery(stream_) != cudaSuccess) {
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+    if (pageable_8m_runtime_active()) {
+        mflashkv_drain_all_lookahead();
+        flush_all_pageable_append_rings();
     }
     const bool rebuild_flash = mflashkv_enabled_;
     if (rebuild_flash) release_mflashkv();
@@ -28831,6 +28869,10 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
     }
     const int last_blk  = (new_pos / PREFIX_BLOCK_TOKENS);
     if (last_blk <= first_blk) return;
+    if (pageable_8m_runtime_active()) {
+        mflashkv_drain_all_lookahead();
+        flush_all_pageable_append_rings();
+    }
 
     Hash128 h = active_prefix_seed_hash();
     if (first_blk == prefix_hashed_blocks_) {
@@ -29422,6 +29464,10 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
     if (dsa_kv_is_host_ && cudaStreamQuery(stream_) != cudaSuccess) {
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
+    if (pageable_8m_runtime_active()) {
+        reset_mflashkv_state(); // also wait for outstanding page IO
+        flush_all_pageable_append_rings();
+    }
     {
         const uint8_t* st_ptr = state_buf->data();
         for (int b : copy_blocks) {
@@ -29592,9 +29638,15 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
 // Session Persistence
 // ============================================================================
 
-void NemoChonkEngine::save_session(const std::string& path) const {
+void NemoChonkEngine::save_session(const std::string& path) {
+    if (hot_vram_tier_tokens_ > 0)
+        throw std::runtime_error("NemoChonkEngine: two-tier session export is unsupported");
     if (!initialized_ || path.empty()) {
         throw std::runtime_error("NemoChonkEngine::save_session: invalid state or path");
+    }
+    if (pageable_8m_runtime_active()) {
+        mflashkv_drain_all_lookahead();
+        flush_all_pageable_append_rings();
     }
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
 
@@ -29742,6 +29794,7 @@ void NemoChonkEngine::save_session(const std::string& path) const {
 }
 
 bool NemoChonkEngine::load_session(const std::string& path) {
+    if (hot_vram_tier_tokens_ > 0) return false;
     if (!initialized_ || path.empty()) return false;
     std::ifstream is(path, std::ios::binary);
     if (!is) return false;
@@ -29771,6 +29824,7 @@ bool NemoChonkEngine::load_session(const std::string& path) {
         hdr.head_dim != uint32_t(cfg_.head_dim) ||
         hdr.dsa_head_dim != uint32_t(cfg_.dsa_head_dim) ||
         hdr.cur_pos < 0 || hdr.cur_pos > max_seq_len_ ||
+        (batch_slab_mode_ && hdr.cur_pos > slot_slab_cap_) ||
         hdr.mtp_kv_pos < 0 || hdr.mtp_kv_pos > max_seq_len_ ||
         hdr.history_len != uint64_t(hdr.cur_pos) ||
         hdr.has_mtp != (mtp_.loaded ? 1ULL : 0ULL) ||
@@ -29826,6 +29880,10 @@ bool NemoChonkEngine::load_session(const std::string& path) {
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
 
+    if (pageable_8m_runtime_active()) {
+        reset_mflashkv_state(); // also wait for outstanding page IO
+        flush_all_pageable_append_rings();
+    }
     // Guarantee clean engine state if any subsequent read fails after touching GPU/host KV memory.
     bool committed = false;
     struct LoadResetGuard {
