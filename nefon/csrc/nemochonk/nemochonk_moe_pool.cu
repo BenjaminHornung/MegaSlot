@@ -32,6 +32,37 @@ namespace hf {
 bool exl3_moe_w2_iu8_bm256_eligible(
     int FF, int L, int E, int grid_u, int out_mode, bool has_topk_w, int K) noexcept;
 
+// W55A L3: the same contract for the BM=256 routed-MoE W1 Direct-IU8 path. eligible() also
+// folds in the NEFON_EXL3_MOE_PF_W1_IU8 opt-in, so a false return (the default) keeps the
+// FP16 nc_exl3_moe_db_gemm_core path byte-for-byte. The launcher owns BOTH halves of the
+// bucket(2) work: it first quantises the pre-rotated x into the 256 B INT8 slot grid and
+// then runs the BK=64 IU8 GEMM, writing INT8 a1 when a1_int8_out (i.e. when W2 IU8 runs)
+// and FP16 a1 otherwise.
+bool exl3_moe_w1_iu8_bm256_eligible(int FF, int L, int E, int grid_u) noexcept;
+
+bool launch_exl3_moe_w1_iu8_bm256(
+    const float* x_f32,
+    half* x_rot_blk_inplace,
+    const int32_t* num_uniq,
+    const int32_t* uniq_idx,
+    const int32_t* uniq_e,
+    const int32_t* uniq_cnt,
+    const int32_t* uniq_base,
+    const int32_t* uniq_pairs,
+    int tile_m,
+    const uint8_t* experts_dev,
+    size_t expert_stride,
+    size_t off_w1_trellis,
+    size_t off_w1_svh,
+    size_t off_w1_suh,
+    size_t off_w2_suh,
+    half* a1_blk,
+    int FF, int L, int K, int E,
+    int grid_u,
+    bool a1_int8_out,
+    float clamp_scale,
+    cudaStream_t stream);
+
 bool launch_exl3_moe_w2_iu8_bm256(
     half* a1_blk_inplace,
     const int32_t* num_uniq,
@@ -11820,6 +11851,11 @@ struct NcMoePfSubprofState {
     int last_hot_min = 0;
     int last_bm256 = 0;
     int last_bm256_3bkt = 0;
+    // W55A: which routed-MoE prefill stages actually took their Direct-IU8 route on the
+    // last layer (-1 = the tiled-groups path that can use them never ran). Lets the GPU
+    // X-ray prove the IU8 dispatch fired instead of inferring it from the stage timings.
+    int last_w1_i8 = -1;
+    int last_w2_i8 = -1;
     double total_ms = 0.0;
     double sort_pack_ms = 0.0;
     double w1_gemm_ms = 0.0;
@@ -11847,10 +11883,12 @@ struct NcMoePfSubprofState {
         if (layers <= 0) return;
         std::fprintf(stderr,
             "[nemochonk][moe-pf-subprof] tag=%s layers=%d pairs=%lld groups=%d gp_cap=%d n_grp=%d hot_min=%d bm256=%d(3bkt=%d) | "
+            "w1_i8=%d w2_i8=%d | "
             "total=%.1fms | sort_pack=%.1f w1=%.1f w1_post=%.1f w2=%.1f w2_post=%.1f | "
             "hot_bm256_tiles=%lld med_bm128_tiles=%lld non_hot_tiles=%lld\n",
             tag, layers, static_cast<long long>(pairs), groups,
             last_gp_cap, last_n_groups, last_hot_min, last_bm256, last_bm256_3bkt,
+            last_w1_i8, last_w2_i8,
             total_ms, sort_pack_ms, w1_gemm_ms, w1_post_ms, w2_gemm_ms, w2_post_ms,
             static_cast<long long>(hot_bm256_tiles),
             static_cast<long long>(med_bm128_tiles),
@@ -19013,6 +19051,7 @@ static inline void nc_exl3_wmma_prefill_body(
     const bool subprof_on = nc_moe_pf_subprof_active(compute_stream);
     double sp_sort = 0.0, sp_w1 = 0.0, sp_w1p = 0.0, sp_w2 = 0.0, sp_w2p = 0.0;
     int sp_groups = 0, sp_gp_cap = 0, sp_hot_min = 0, sp_bm256 = 0, sp_bm256_3bkt = 0;
+    int sp_w1_i8 = -1, sp_w2_i8 = -1;
     int64_t sp_hot_tiles = 0, sp_med_tiles = 0, sp_non_hot_tiles = 0;
 
     for (int m0 = 0; m0 < M; m0 += mc_cap) {
@@ -19430,13 +19469,58 @@ static inline void nc_exl3_wmma_prefill_body(
                                             w2_iu8_ptrs_ok &&
                                             hf::exl3_moe_w2_iu8_bm256_eligible(
                                                 FF, L, E, bm256_tiles_grid, w2_out, w_slice != nullptr, K);
+                    // W55A L3: W1 bucket(2) via the BK=64 Direct-IU8 kernel. Independent of
+                    // use_w2_iu8 (it only selects a1's byte format), but it needs the same
+                    // bucketed BM=256 plan, so it mirrors that pointer set. Buckets 0/1 are
+                    // untouched: they keep the FP16 prerot_x output and the FP16 w1_db kernel.
+                    const bool use_w1_iu8 = !use_nblock_outer && use_bm256 && BF &&
+                                            (w1_mode == 2) && (FF == 4096) && (L == 768) &&
+                                            (x_slice != nullptr) && (d_x_rot_grp != nullptr) &&
+                                            (d_a1_rot_grp != nullptr) &&
+                                            (b2_pre.num_uniq != nullptr) && (b2_pre.uniq_e != nullptr) &&
+                                            (b2_pre.uniq_cnt != nullptr) && (b2_pre.uniq_base != nullptr) &&
+                                            (b2_pre.uniq_pairs != nullptr) && (d_experts != nullptr) &&
+                                            hf::exl3_moe_w1_iu8_bm256_eligible(FF, L, E, bm256_tiles_grid);
+                    if (subprof_on) {
+                        // W1's bucket(2) epilogue writes INT8 a1 exactly when use_w2_iu8 holds
+                        // (I8O = I8 && BM == 256 && !NB), and W2 bucket(2) then runs the IU8
+                        // BM=256 kernel. Both are reported per layer; buckets 0/1 stay FP16.
+                        sp_w1_i8 = (BF && use_w2_iu8) ? 1 : 0;
+                        sp_w2_i8 = use_w2_iu8 ? 1 : 0;
+                    }
                     sp_w1 += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
                         if constexpr (BF) {
-                            if (use_w2_iu8) {
+                            if (use_w1_iu8 || use_w2_iu8) {
                                 // bucket(2) only: buckets 0/1 keep writing FP16 into their own
                                 // disjoint pair ranges and are consumed by the FP16 w2_db below.
-                                w1_db.template operator()<true>(
-                                    bucket(2), bm256_tiles_grid, std::integral_constant<int, 256>{});
+                                bool b2_done = false;
+                                if (use_w1_iu8) {
+                                    const auto b2 = bucket(2);
+                                    b2_done = hf::launch_exl3_moe_w1_iu8_bm256(
+                                        x_slice, d_x_rot_grp, b2.num_uniq, b2.uniq_idx, b2.uniq_e,
+                                        b2.uniq_cnt, b2.uniq_base, b2.uniq_pairs, EXL3_PF_TILE_M_128,
+                                        reinterpret_cast<const uint8_t*>(d_experts),
+                                        sizeof(Exl3MoeExpertDev),
+                                        offsetof(Exl3MoeExpertDev, w1_trellis),
+                                        offsetof(Exl3MoeExpertDev, w1_svh),
+                                        offsetof(Exl3MoeExpertDev, w1_suh),
+                                        offsetof(Exl3MoeExpertDev, w2_suh),
+                                        d_a1_rot_grp, FF, L, K, E, bm256_tiles_grid,
+                                        /*a1_int8_out=*/use_w2_iu8, clamp_scale_pf, compute_stream);
+                                    // 2 = Direct-IU8 W1 ran; 1 = FP16 W1 with the fused INT8
+                                    // epilogue; 0 = plain FP16 W1 (see the subprof block above).
+                                    if (subprof_on && b2_done) sp_w1_i8 = 2;
+                                }
+                                if (!b2_done) {
+                                    // Launcher declined at run time: fall back to the FP16 W1 for
+                                    // bucket(2) ONLY, keeping a1's byte format tied to use_w2_iu8.
+                                    if (use_w2_iu8) {
+                                        w1_db.template operator()<true>(
+                                            bucket(2), bm256_tiles_grid, std::integral_constant<int, 256>{});
+                                    } else {
+                                        w1_db(bucket(2), bm256_tiles_grid, std::integral_constant<int, 256>{});
+                                    }
+                                }
                                 if (bm256_3bkt) {
                                     w1_db(bucket(1), bkt_tiles_grid, std::integral_constant<int, 128>{});
                                     w1_db(bucket(0), bkt_tiles_grid, std::integral_constant<int, 64>{});
@@ -19460,6 +19544,8 @@ static inline void nc_exl3_wmma_prefill_body(
                                     offsetof(Exl3MoeExpertDev, w2_svh),
                                     d_w2_dst, FF, L, E, bm256_tiles_grid, w2_out, w_slice, K,
                                     /*a1_prequantized_per_kb=*/true, compute_stream)) {
+                                // Reached only if every host-side mirror above agreed; a false
+                                // return here would mean W1 wrote INT8 that nothing reads as INT8.
                                 if (bm256_3bkt) {
                                     w2_db(bucket(1), bkt_tiles_grid, std::integral_constant<int, 128>{});
                                     w2_db(bucket(0), bkt_tiles_grid, std::integral_constant<int, 64>{});
@@ -19468,6 +19554,7 @@ static inline void nc_exl3_wmma_prefill_body(
                                 }
                                 return;
                             }
+                            if (subprof_on) sp_w2_i8 = 2;  // 2 = predicate said yes, launcher refused
                         }
                         run_stage(w2_db, (split_bm & 2) != 0, w2_tiles_grid);
                     });
@@ -19937,6 +20024,8 @@ static inline void nc_exl3_wmma_prefill_body(
         g_moe_pf_subprof.last_hot_min = sp_hot_min;
         g_moe_pf_subprof.last_bm256 = sp_bm256;
         g_moe_pf_subprof.last_bm256_3bkt = sp_bm256_3bkt;
+        g_moe_pf_subprof.last_w1_i8 = sp_w1_i8;
+        g_moe_pf_subprof.last_w2_i8 = sp_w2_i8;
         g_moe_pf_subprof.sort_pack_ms += sp_sort;
         g_moe_pf_subprof.w1_gemm_ms += sp_w1;
         g_moe_pf_subprof.w1_post_ms += sp_w1p;

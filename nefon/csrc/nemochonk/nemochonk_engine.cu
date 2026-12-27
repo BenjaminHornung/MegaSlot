@@ -3502,7 +3502,15 @@ void NemoChonkEngine::destroy_verify_graphs() {
     destroy_batch_graphs();
 }
 
+void NemoChonkEngine::destroy_sb_ffn_graphs() noexcept {
+    for (auto& entry : sb_ffn_graphs_) {
+        if (entry.exec) (void)cudaGraphExecDestroy(entry.exec);
+        entry = {};
+    }
+}
+
 void NemoChonkEngine::destroy_prefill_chunk_graphs() {
+    destroy_sb_ffn_graphs();
     for (int s = 0; s < PREFILL_CHUNK_GRAPH_CACHE_SLOTS; ++s) {
         if (prefill_chunk_graph_cache_[s].exec) {
             (void)cudaGraphExecDestroy(prefill_chunk_graph_cache_[s].exec);
@@ -3617,7 +3625,7 @@ void NemoChonkEngine::run_seg8m_graphed(int seg_idx, int M, int past_len, bool s
 }
 
 bool NemoChonkEngine::prefill_chunk_graph_segment_ok(
-    int start_b, int end_b, int batch_m, int past_len) const noexcept
+    int start_b, int end_b, int batch_m, int past_len, bool dsa_ffn) const noexcept
 {
     if (!prefill_chunk_graph_enabled_ || start_b < 0 || end_b <= start_b || end_b > cfg_.num_blocks) {
         return false;
@@ -3650,7 +3658,7 @@ bool NemoChonkEngine::prefill_chunk_graph_segment_ok(
     for (int k = start_b; k < end_b; ++k) {
         const auto& bw = blocks_[k];
         const auto& spec = bw.spec;
-        if (!spec.is_gdp) return false;
+        if (spec.is_gdp == dsa_ffn) return false;
         if (spec.ffn_type == FfnType::Moe) {
             // Mirrors NemoChonkMoePool::can_use_exl3_prefill_grouped() (private) so we never
             // capture a non-grouped host-copy fallback inside a HIP graph.
@@ -4110,6 +4118,14 @@ void NemoChonkEngine::release() {
         std::fprintf(stderr, "[nemochonk] 8m_segment_graphs=ON: captured=%d launches=%llu\n",
                      seg8m_captured_, static_cast<unsigned long long>(seg8m_launches_));
         std::fflush(stderr);
+    }
+    if (sb_shexp_parallel_ || sb_ffn_graph_enabled_) {
+        std::fprintf(stderr, "[nemochonk] W55B shexp_overlaps=%llu step24_captures=%llu step24_launches=%llu\n",
+            static_cast<unsigned long long>(sb_shexp_overlaps_),
+            static_cast<unsigned long long>(sb_ffn_captures_),
+            static_cast<unsigned long long>(sb_ffn_launches_));
+        sb_shexp_overlaps_ = sb_ffn_captures_ = sb_ffn_launches_ = 0;
+        sb_shexp_parallel_ = sb_ffn_graph_enabled_ = false;
     }
     destroy_m1_graphs();
     seg8m_ranges_.clear();
@@ -5309,11 +5325,17 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_kv_stage_start_, cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_kv_stage_done_, cudaEventDisableTiming));
     moe_shexp_parallel_dag_ = resolve_bool_env("NEFON_MOE_SHEXP_PARALLEL_DAG", false);
-    if (moe_shexp_parallel_dag_) {
+#if defined(__HIP_PLATFORM_AMD__)
+    sb_shexp_parallel_ = resolve_bool_env("NEFON_SHEXP_PARALLEL_STREAM", false);
+    sb_ffn_graph_enabled_ = resolve_bool_env("NEFON_DSA_MOE_STEP24_GRAPHS", false);
+#endif
+    if (moe_shexp_parallel_dag_ || sb_shexp_parallel_) {
         HF_CUDA_CHECK(cudaStreamCreateWithFlags(&shexp_stream_, cudaStreamNonBlocking));
         hf::exl3_register_aux_stream(shexp_stream_);
-        std::fprintf(stderr, "[nemochonk] NEFON_MOE_SHEXP_PARALLEL_DAG=1 (2-stream Shared-Expert || MoE DAG enabled)\n");
-        std::fflush(stderr);
+        if (moe_shexp_parallel_dag_) {
+            std::fprintf(stderr, "[nemochonk] NEFON_MOE_SHEXP_PARALLEL_DAG=1 (2-stream Shared-Expert || MoE DAG enabled)\n");
+            std::fflush(stderr);
+        }
     }
     if (cublasCreate(&cublas_) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("NemoChonkEngine: cublasCreate failed");
@@ -8016,7 +8038,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     d_moe_in_        = arena_.alloc_typed<float>(size_t(M_wide) * size_t(cfg_.moe_latent_dim), "moe_in");
     d_moe_out_       = arena_.alloc_typed<float>(size_t(M_wide) * size_t(cfg_.moe_latent_dim), "moe_out");
     d_routed_out_    = d_ffn_in_;
-    if (moe_shexp_parallel_dag_) {
+    if (moe_shexp_parallel_dag_ || sb_shexp_parallel_) {
         for (auto& ev : ev_shexp_fork_) { if (ev) (void)cudaEventDestroy(ev); }
         ev_shexp_fork_.clear();
         for (auto& ev : ev_shexp_join_) { if (ev) (void)cudaEventDestroy(ev); }
@@ -8029,6 +8051,8 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_shexp_join_[size_t(mo)], cudaEventDisableTiming));
             }
         }
+    }
+    if (moe_shexp_parallel_dag_) {
         // Size above worst-case M <= MAX_SPEC_K + 1 EXL3 Split-K bump allocator usage
         // (part_cap <= min(16 MiB, 32 * M * max(H, sh_ff) * 4 B) + a1_rot + alignment headroom).
         const size_t max_sh_dim = size_t(std::max(H, sh_ff));
@@ -18120,6 +18144,7 @@ void NemoChonkEngine::reset_sequence() {
         destroy_mtp_graphs();
     }
     if (stream_) HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (sb_ffn_graph_enabled_) destroy_sb_ffn_graphs();
     discard_all_pageable_append_rings();
     const bool was_spilled = hot_vram_tier_spilled_;
     if (mflashkv_enabled_ && !batch_slab_mode_ && pageable_8m_runtime_active()) {
@@ -22792,27 +22817,99 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
     }
 }
 
+// These are independent arena allocations. Check adjacency before borrowing
+// them as one contiguous interval, and reserve the ENTIRE routed workspace
+// (including alignment padding) rather than estimating a kernel high-water.
+static bool sb_side_layout_ok(
+    uintptr_t mixed, uintptr_t sc, uintptr_t ffn, uintptr_t sublayer,
+    uintptr_t staging, size_t staging_bytes,
+    uintptr_t shared, uintptr_t scratch, size_t scratch_bytes,
+    const std::array<uintptr_t, 9>& mixer) noexcept
+{
+    constexpr size_t slab = 24ULL << 20;
+    auto before = [](uintptr_t p, size_t n, uintptr_t q) {
+        return p <= q && n <= q - p;
+    };
+    if (!mixed || !staging || !shared || !scratch || !scratch_bytes ||
+        ((mixed | staging) & 255u) || staging_bytes < slab ||
+        !before(mixed, 4 * slab, shared) || shared > scratch ||
+        !before(scratch, scratch_bytes, UINTPTR_MAX) ||
+        !before(staging, slab, UINTPTR_MAX)) return false;
+    // Core-v7 mixer allocation order, in KiB. No persistent KV or index
+    // cache in this range. Check every allocation boundary, including the
+    // end of routed scratch. Only 32 of 33.5 MiB are borrowed for A1.
+    constexpr size_t kib[] = {12288, 192, 576, 192, 576, 12288, 2048, 2048, 4096};
+    if (!before(scratch, scratch_bytes, mixer[0]) || (mixer[0] & 255u) ||
+        !before(mixer[0], 32ULL << 20, UINTPTR_MAX) ||
+        !(before(staging, slab, mixer[0]) || before(mixer[0], 32ULL << 20, staging))) return false;
+    for (size_t i = 1; i < mixer.size(); ++i) {
+        if (mixer[i] < mixer[i - 1] || mixer[i] - mixer[i - 1] != kib[i - 1] * 1024) return false;
+    }
+    return sc == mixed + slab && ffn == mixed + 2 * slab && sublayer == mixed + 3 * slab &&
+        (before(staging, slab, mixed) || before(mixed, 4 * slab, staging)) &&
+        (before(staging, slab, shared) || before(scratch, scratch_bytes, staging));
+}
+
+bool NemoChonkEngine::run_sb_ffn_graphed(
+    int b, int wide, int chunk,
+    const float* r1, const float* nw1, float* out1,
+    const float* r2, const float* nw2, float* out2)
+{
+    const auto& spec = blocks_[b].spec;
+    const auto dec = has_decensor_loaded()
+        ? decensor_gpu_.block_device_view(b, decensor_cfg_) : DecensorBlockDeviceView{};
+    // Only the FFN is captured. No positions, dynamic KV addresses or host
+    // transfers enter the graph. Model weights stay fixed until engine teardown.
+    const SbFfnGraphKey key{
+        b, wide, chunk, active_runtime_lora_idx_, current_lora_graph_variant(), engine_exl3_cublas_mode(),
+        has_decensor_loaded(), dec.valid(), decensor_in_think_, wide_res_fp24_,
+        shexp_hoist_, shexp_hoist_half_, shexp_full_8192_enabled(),
+        engine_opus_k3_prefill_enabled(), engine_opus_k3_direct_i8_enabled(),
+        resolve_bool_env("NEFON_EXL3_MOE_PF_W1_IU8", false),
+        resolve_bool_env("NEFON_EXL3_MOE_PF_W2_IU8", false),
+        resolve_bool_env("NEFON_EXL3_MOE_PF_ATOMIC_Y", false),
+        sb_shexp_parallel_, hot_vram_tier_active_,
+        resolve_bool_env("NEFON_EXL3_MOE_ATOMIC_Y", false),
+        resolve_bool_env("NEFON_EXL3_MR_WHT_I8", false),
+        resolve_bool_env("NEFON_EXL3_MOE_COMPACT_WORKLIST", false),
+        active_decensor_hash_.hi, active_decensor_hash_.lo,
+        {r1, nw1, out1, r2, nw2, out2, d_streams_, d_streams_hi_, d_streams_lo_, d_sublayer_y_}
+    };
+    auto& entry = sb_ffn_graphs_[size_t(spec.dsa_ordinal)];
+    if (!entry.exec || !(entry.key == key)) {
+        if (entry.exec) {
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            HF_CUDA_CHECK(cudaGraphExecDestroy(entry.exec));
+            entry = {};
+        }
+        SbFfnGraphEntry fresh{};
+        fresh.key = key;
+        struct ScratchReset {
+            ~ScratchReset() { set_exl3_linear_scratch_limit(nullptr, nullptr); }
+        } scratch_reset;
+        capture_stream_graph(stream_, &fresh.exec, [&] {
+            run_block_superbatch(b, wide, chunk, 0, -1, false,
+                                 r1, nw1, out1, r2, nw2, out2, &fresh.fuse_out, SbPhase::Ffn);
+        });
+        ++sb_ffn_captures_;
+        fresh.fuse_chunk1 = sb_second_chunk_ready_;
+        entry = fresh;
+    }
+    HF_CUDA_CHECK(cudaGraphLaunch(entry.exec, stream_));
+    ++sb_ffn_launches_;
+    sb_second_chunk_ready_ = entry.fuse_chunk1;
+    ++prefill_chunk_graph_launches_;
+    return entry.fuse_out;
+}
+
 void NemoChonkEngine::run_block_superbatch(
     int b, int M_wide, int S, int past_len, int next_dsa_qo,
     bool first_chunk_already_read,
     const float* next_r1, const float* next_nw1, float* next_out1,
     const float* next_r2, const float* next_nw2, float* next_out2,
-    bool* did_fuse_next_read)
+    bool* did_fuse_next_read, SbPhase phase)
 {
     if (did_fuse_next_read) *did_fuse_next_read = false;
-    // W54B L8b (NEFON_DSA_MOE_STEP24_GRAPHS): requested-but-unwired guard. The Step 2-4
-    // HIP-graph capture is not part of this build; say so once instead of silently running
-    // the eager path under an "enabled" flag.
-    static const bool w54b_step24_req = resolve_bool_env("NEFON_DSA_MOE_STEP24_GRAPHS", false);
-    if (w54b_step24_req) {
-        static std::atomic<bool> w54b_step24_warned{false};
-        if (!w54b_step24_warned.exchange(true, std::memory_order_relaxed)) {
-            std::fprintf(stderr,
-                "[nemochonk] WARNING: NEFON_DSA_MOE_STEP24_GRAPHS=1 requested, but the Step 2-4 "
-                "HIP-graph capture is not wired in this build (no-op, eager Step 2-4 path)\n");
-            std::fflush(stderr);
-        }
-    }
     const bool second_chunk_already_read = sb_second_chunk_ready_;
     sb_second_chunk_ready_ = false;
     const auto& bw = blocks_[b];
@@ -23089,219 +23186,222 @@ void NemoChonkEngine::run_block_superbatch(
         return;
     }
 
-    // Step 1: Causal micro-batches S -> router/routed_down + mixer + attn_conn write (defer MoE & ShExp).
-    //
-    // Hoist (NEFON_PREFILL_HOIST_ROUTED_DOWN): routed_down + gate + top-k run in groups of up to
-    // g = min(3, chunks) micro-batches (Core-v7: 3x S=2048 -> 1x M=6144 routed_down = 144 CTAs = 1.50w
-    // exact, 0 Split-K, -161 MiB/1K weight reads). They only read the pre-mixer residual of their own
-    // rows, so running them before the first mixer is exact. Buffers (all dead at this point, 0 extra VRAM):
-    //   d_shared_big_   [sc_all: g*S*H] + [router_logits: g*S*E], dead after top-k (before mixers!)
-    //   d_mixed_ / d_sublayer_y_ / d_sc_in_   mixer inputs of chunks 0 / 1 / 2
-    //   d_ffn_in_                             mixer output of every chunk (d_idx_q_in_ aliases it, but the
-    //                                         indexer is finished before the mixer writes its output)
-    float* const mixed_buf = d_mixed_;
     float* const sublayer_buf = d_sublayer_y_;
-    struct MixerBufRestore {
-        float*& mixed;
-        float* mixed_saved;
-        float*& sublayer;
-        float* sublayer_saved;
-        void reset() noexcept { mixed = mixed_saved; sublayer = sublayer_saved; }
-        ~MixerBufRestore() { reset(); }
-    } mixer_buf_guard{d_mixed_, mixed_buf, d_sublayer_y_, sublayer_buf};
-    // Decensor runs at the Step 4 residual write, after all routed reads.
-    const bool rd_hoist_ok =
-        routed_down_hoist_ && M_wide > S && S <= max_chunk_ &&
-        !runtime_lora_effective_active() && !audit_dumper_.enabled() &&
-        bw.routed_down.is_exl3 && !bw.gate.is_q4 && !bw.gate.is_fp8 &&
-        d_shared_big_ != nullptr && d_scratch_bf16_ != nullptr &&
-        d_ffn_in_ == d_sc_in_ + size_t(max_chunk_) * size_t(H);
-    const bool rd_gate_fused_exl3 =
-        bw.routed_down.is_exl3 && bw.gate.is_exl3 &&
-        bw.routed_down.cols == bw.gate.cols &&
-        (bw.routed_down.rows % 128 == 0) && (bw.gate.rows % 128 == 0);
-    const size_t rd_step1_sc_avail = kv_prefetch_active_
-        ? kv_prefetch_safe_bottom_
-        : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
-    int rd_group = 1;
-    const bool moe_out_fits_slot =
-        (d_moe_out_ != nullptr) && (d_moe_out_ != d_moe_in_) &&
-        (size_t(M_wide) * size_t(L) >= size_t(S) * size_t(H));
-    if (rd_hoist_ok) {
-        // W31-3C: lift max_g to 4 when d_moe_out_ (dead across Step 1) fits mixed_slots[3]
-        // and sc_all + logits_all fit d_shared_big_ + x_rot_g + 16 MiB fit d_scratch_bf16_.
-        const int max_g = std::min(moe_out_fits_slot ? 4 : 3, M_wide / S);
-        for (int g = max_g; g >= 2; --g) {
-            const size_t sc_elems = size_t(g) * size_t(S) * size_t(H);
-            const size_t log_elems = size_t(g) * size_t(S) * size_t(bw.num_experts);
-            const size_t x_rot_g =
-                (((rd_gate_fused_exl3 ? 2ULL : 1ULL) * sc_elems * sizeof(half)) + 255ULL) & ~255ULL;
-            if (sc_elems + log_elems <= shared_big_elems_ &&
-                x_rot_g + (16ULL << 20) <= rd_step1_sc_avail) {
-                rd_group = g;
-                break;
-            }
-        }
-    }
-    // W29B-7 Fix C: MSB=6144 safety guard — live bisect proved shexp_hoist + rd_hoist +
-    // kv_prefetch=ON corrupts 64K NIAH (shexp0/rd0/noprefetch all pass; MSB=8192 already has
-    // kv_prefetch_active_=false because kv_prefetch_scratch_floor exceeds scratch capacity).
-    if (kv_prefetch_active_ && shexp_hoist_ && rd_hoist_ok && rd_group >= 2 &&
-        M_wide > max_chunk_ &&
-        bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3 && bw.routed_up.is_exl3) {
-        wait_clear_kv_prefetch();
-    }
-
-    int off = 0;
-    while (off < M_wide) {
-        const int cm = std::min(S, M_wide - off);
-        const int n_rem = (M_wide - off) / S; // never group a partial last slice
-        const int g = (rd_group >= 2 && cm == S && n_rem >= 2) ? std::min(rd_group, n_rem) : 1;
-        if (g >= 2) {
-            const int rm_g = g * S;
-            float* const sc_all = d_shared_big_;
-            float* const logits_all = d_shared_big_ + size_t(rm_g) * size_t(H);
-            float* const mixed_slots[4] = {mixed_buf, sublayer_buf, d_sc_in_, d_moe_out_};
-            for (int gi = 0; gi < g; ++gi) {
-                const int g_off = off + gi * S;
-                float* const mslot = mixed_slots[gi];
-                float* const sslot = sc_all + size_t(gi) * size_t(S) * size_t(H);
-                if (gi == 0 && g_off == 0 && first_chunk_already_read) {
-                    HF_CUDA_CHECK(cudaMemcpyAsync(sslot, d_sc_in_, size_t(S) * size_t(H) * sizeof(float),
-                                                  cudaMemcpyDeviceToDevice, stream_));
-                } else if (gi == 1 && g_off == S && second_chunk_already_read) {
-                    // W31-3C: chunk 1 mixed_ already lives in sublayer_buf; stage sc[1] from d_moe_in_.
-                    HF_CUDA_CHECK(cudaMemcpyAsync(sslot, d_moe_in_, size_t(S) * size_t(H) * sizeof(float),
-                                                  cudaMemcpyDeviceToDevice, stream_));
-                } else {
-                    set_streams_row(size_t(g_off));
-                    wr_dual_read(
-                        bw.attn_conn.read_logit, bw.attn_conn.norm_w, mslot,
-                        bw.shortcut_read_logit, bw.shortcut_norm_w, sslot, S);
-                }
-            }
-            if (prof_chunk_active_) prof_mark(kProfNorms);
-            float* const moe_in_g = d_moe_in_ + size_t(off) * size_t(L);
-            int32_t* const topk_ids_g = d_topk_ids_ + size_t(off) * size_t(K);
-            float* const topk_w_g = d_topk_weights_ + size_t(off) * size_t(K);
-            if (rd_gate_fused_exl3) {
-                const hf::Exl3Linear* ws[2] = {&bw.routed_down.exl3, &bw.gate.exl3};
-                float* ys[2] = {moe_in_g, logits_all};
-                launch_exl3_matrix_linear_multi(ws, ys, 2, sc_all, rm_g, d_scratch_bf16_, stream_);
-            } else {
-                launch_linear(bw.routed_down, sc_all, moe_in_g, rm_g, false, d_scratch_bf16_, cublas_, stream_);
-                launch_linear(bw.gate, sc_all, logits_all, rm_g, false, d_scratch_bf16_, cublas_, stream_);
-            }
-            if (prof_chunk_active_) prof_mark(kProfDense);
-            launch_nemochonk_router_topk(
-                logits_all, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
-                topk_ids_g, topk_w_g, rm_g, bw.num_experts, K, stream_);
-            ++shortcut_overlaps_;
-            if (prof_chunk_active_) prof_mark(kProfMoe);
-            for (int gi = 0; gi < g; ++gi) {
-                const int g_off = off + gi * S;
-                const bool g_first = (g_off == 0);
-                const bool g_last = (g_off + S >= M_wide);
-                set_streams_row(size_t(g_off));
-                active_lora_row_think_flags_ = orig_lora_flags ? (orig_lora_flags + g_off) : nullptr;
-                update_microbatch_lora_active(g_off, S);
-                d_mixed_ = mixed_slots[gi];
-                d_sublayer_y_ = d_ffn_in_;
-                run_mixer(bw, S, past_len + g_off, /*save_spec_hist=*/false,
-                          /*dsa_use_dpos=*/false, /*dsa_sparse_mode=*/false,
-                          /*dsa_use_hist11=*/false, /*dsa_mqa_splits=*/1,
-                          g_last ? next_dsa_qo : -1,
-                          g_first, g_last, M_wide);
-                wr_write(d_ffn_in_, nullptr, bw.attn_conn.write_logit, bw.attn_conn.retention_logit, S);
-                if (prof_chunk_active_) prof_mark(kProfNorms);
-            }
-            mixer_buf_guard.reset();
-            off += rm_g;
-            continue;
-        }
-        // Single (non-grouped) micro-batch path: preserves first_chunk_already_read, OPUS_K3 read,
-        // rd_gate_fused_exl3 and per-microbatch LoRA semantics.
-        const bool is_first = (off == 0);
-        const bool is_last  = (off + cm >= M_wide);
-        set_streams_row(size_t(off));
-        active_lora_row_think_flags_ = orig_lora_flags ? (orig_lora_flags + off) : nullptr;
-        update_microbatch_lora_active(off, cm);
-        mixer_buf_guard.reset();
-        const size_t step1_sc_avail = kv_prefetch_active_
+    if (phase != SbPhase::Ffn) {
+        // Step 1: Causal micro-batches S -> router/routed_down + mixer + attn_conn write (defer MoE & ShExp).
+        //
+        // Hoist (NEFON_PREFILL_HOIST_ROUTED_DOWN): routed_down + gate + top-k run in groups of up to
+        // g = min(3, chunks) micro-batches (Core-v7: 3x S=2048 -> 1x M=6144 routed_down = 144 CTAs = 1.50w
+        // exact, 0 Split-K, -161 MiB/1K weight reads). They only read the pre-mixer residual of their own
+        // rows, so running them before the first mixer is exact. Buffers (all dead at this point, 0 extra VRAM):
+        //   d_shared_big_   [sc_all: g*S*H] + [router_logits: g*S*E], dead after top-k (before mixers!)
+        //   d_mixed_ / d_sublayer_y_ / d_sc_in_   mixer inputs of chunks 0 / 1 / 2
+        //   d_ffn_in_                             mixer output of every chunk (d_idx_q_in_ aliases it, but the
+        //                                         indexer is finished before the mixer writes its output)
+        float* const mixed_buf = d_mixed_;
+        struct MixerBufRestore {
+            float*& mixed;
+            float* mixed_saved;
+            float*& sublayer;
+            float* sublayer_saved;
+            void reset() noexcept { mixed = mixed_saved; sublayer = sublayer_saved; }
+            ~MixerBufRestore() { reset(); }
+        } mixer_buf_guard{d_mixed_, mixed_buf, d_sublayer_y_, sublayer_buf};
+        // Decensor runs at the Step 4 residual write, after all routed reads.
+        const bool rd_hoist_ok =
+            routed_down_hoist_ && M_wide > S && S <= max_chunk_ &&
+            !runtime_lora_effective_active() && !audit_dumper_.enabled() &&
+            bw.routed_down.is_exl3 && !bw.gate.is_q4 && !bw.gate.is_fp8 &&
+            d_shared_big_ != nullptr && d_scratch_bf16_ != nullptr &&
+            d_ffn_in_ == d_sc_in_ + size_t(max_chunk_) * size_t(H);
+        const bool rd_gate_fused_exl3 =
+            bw.routed_down.is_exl3 && bw.gate.is_exl3 &&
+            bw.routed_down.cols == bw.gate.cols &&
+            (bw.routed_down.rows % 128 == 0) && (bw.gate.rows % 128 == 0);
+        const size_t rd_step1_sc_avail = kv_prefetch_active_
             ? kv_prefetch_safe_bottom_
             : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
-        const size_t x_rot_bytes_cm = ((size_t(cm) * size_t(H) * sizeof(half)) + 255ULL) & ~255ULL;
-        bool rd_k3_done = false;
-        if (first_chunk_already_read && is_first) {
-            // d_mixed_ and d_sc_in_ for off==0 were already produced by the prior block's fused Step 4 write+dual_read.
-        } else if (!rd_gate_fused_exl3 && bw.routed_down.is_exl3 &&
-            opus_k3_weight_ok(bw.routed_down.exl3, cm, H, R_RES) &&
-            d_scratch_bf16_ != nullptr && x_rot_bytes_cm + 4096ULL <= step1_sc_avail) {
-            rd_k3_done = try_launch_opus_k3_dual_read(
-                d_streams_, d_streams_hi_, d_streams_lo_, bw.attn_conn.read_logit, bw.attn_conn.norm_w, d_mixed_,
-                bw.shortcut_read_logit, bw.shortcut_norm_w, bw.routed_down.exl3.suh,
-                reinterpret_cast<half*>(d_scratch_bf16_), d_sc_in_,
-                cm, H, R_RES, cfg_.norm_eps, stream_);
-            if (!rd_k3_done) {
-                wr_read(bw.attn_conn.read_logit, bw.attn_conn.norm_w, d_mixed_, cm);
-                rd_k3_done = try_launch_opus_k3_wide_res_wht128(
-                    d_streams_, d_streams_hi_, d_streams_lo_, bw.shortcut_read_logit, bw.shortcut_norm_w,
-                    bw.routed_down.exl3.suh, reinterpret_cast<half*>(d_scratch_bf16_), d_sc_in_,
-                    cm, H, R_RES, cfg_.norm_eps, stream_);
-                if (!rd_k3_done) {
-                    wr_read(bw.shortcut_read_logit, bw.shortcut_norm_w, d_sc_in_, cm);
+        int rd_group = 1;
+        const bool moe_out_fits_slot =
+            (d_moe_out_ != nullptr) && (d_moe_out_ != d_moe_in_) &&
+            (size_t(M_wide) * size_t(L) >= size_t(S) * size_t(H));
+        if (rd_hoist_ok) {
+            // W31-3C: lift max_g to 4 when d_moe_out_ (dead across Step 1) fits mixed_slots[3]
+            // and sc_all + logits_all fit d_shared_big_ + x_rot_g + 16 MiB fit d_scratch_bf16_.
+            const int max_g = std::min(moe_out_fits_slot ? 4 : 3, M_wide / S);
+            for (int g = max_g; g >= 2; --g) {
+                const size_t sc_elems = size_t(g) * size_t(S) * size_t(H);
+                const size_t log_elems = size_t(g) * size_t(S) * size_t(bw.num_experts);
+                const size_t x_rot_g =
+                    (((rd_gate_fused_exl3 ? 2ULL : 1ULL) * sc_elems * sizeof(half)) + 255ULL) & ~255ULL;
+                if (sc_elems + log_elems <= shared_big_elems_ &&
+                    x_rot_g + (16ULL << 20) <= rd_step1_sc_avail) {
+                    rd_group = g;
+                    break;
                 }
             }
-        } else {
-            wr_dual_read(
-                bw.attn_conn.read_logit, bw.attn_conn.norm_w, d_mixed_,
-                bw.shortcut_read_logit, bw.shortcut_norm_w, d_sc_in_, cm);
         }
-        if (prof_chunk_active_) prof_mark(kProfNorms);
-
-        float* moe_in_sl = d_moe_in_ + size_t(off) * size_t(L);
-        int32_t* topk_ids_sl = d_topk_ids_ + size_t(off) * size_t(K);
-        float* topk_w_sl = d_topk_weights_ + size_t(off) * size_t(K);
-        const int rm = cm;
-        float* router_logits = d_router_logits_;
-        // NOTE (R10-1 P2 audit): Keep `% 128 == 0` guard! Callees in gemm_trellis_prefill.cu:3088/3172/3629
-        // and moe_trellis_verify.cu:1463 truncate `out_features >> 7`, so REAP-352 (352 % 128 == 96) would
-        // silently drop rows 256..351 if relaxed before exl3_sm86 adds % 32 tail support.
-        if (rd_gate_fused_exl3) {
-            const hf::Exl3Linear* ws[2] = {&bw.routed_down.exl3, &bw.gate.exl3};
-            float* ys[2] = {moe_in_sl, router_logits};
-            launch_exl3_matrix_linear_multi(ws, ys, 2, d_sc_in_, rm, d_scratch_bf16_, stream_);
-        } else if (rd_k3_done) {
-            launch_exl3_from_prerotated_w(
-                reinterpret_cast<const half*>(d_scratch_bf16_),
-                reinterpret_cast<uint8_t*>(d_scratch_bf16_) + x_rot_bytes_cm,
-                step1_sc_avail - x_rot_bytes_cm,
-                bw.routed_down.exl3, moe_in_sl, rm, stream_);
-            launch_linear(bw.gate, d_sc_in_, router_logits, rm, false, d_scratch_bf16_, cublas_, stream_);
-        } else {
-            launch_linear(bw.routed_down, d_sc_in_, moe_in_sl, rm, false, d_scratch_bf16_, cublas_, stream_);
-            launch_linear(bw.gate, d_sc_in_, router_logits, rm, false, d_scratch_bf16_, cublas_, stream_);
+        // W29B-7 Fix C: MSB=6144 safety guard — live bisect proved shexp_hoist + rd_hoist +
+        // kv_prefetch=ON corrupts 64K NIAH (shexp0/rd0/noprefetch all pass; MSB=8192 already has
+        // kv_prefetch_active_=false because kv_prefetch_scratch_floor exceeds scratch capacity).
+        if (kv_prefetch_active_ && shexp_hoist_ && rd_hoist_ok && rd_group >= 2 &&
+            M_wide > max_chunk_ &&
+            bw.shexp_w1.is_exl3 && bw.shexp_w2.is_exl3 && bw.routed_up.is_exl3) {
+            wait_clear_kv_prefetch();
         }
-        apply_runtime_lora_if_targeted(bw.lora_slot_routed_down, d_sc_in_, moe_in_sl, rm, H, L);
-        if (prof_chunk_active_) prof_mark(kProfDense);
 
-        launch_nemochonk_router_topk(
-            router_logits, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
-            topk_ids_sl, topk_w_sl, rm, bw.num_experts, K, stream_);
-        ++shortcut_overlaps_;
-        if (prof_chunk_active_) prof_mark(kProfMoe);
+        int off = 0;
+        while (off < M_wide) {
+            const int cm = std::min(S, M_wide - off);
+            const int n_rem = (M_wide - off) / S; // never group a partial last slice
+            const int g = (rd_group >= 2 && cm == S && n_rem >= 2) ? std::min(rd_group, n_rem) : 1;
+            if (g >= 2) {
+                const int rm_g = g * S;
+                float* const sc_all = d_shared_big_;
+                float* const logits_all = d_shared_big_ + size_t(rm_g) * size_t(H);
+                float* const mixed_slots[4] = {mixed_buf, sublayer_buf, d_sc_in_, d_moe_out_};
+                for (int gi = 0; gi < g; ++gi) {
+                    const int g_off = off + gi * S;
+                    float* const mslot = mixed_slots[gi];
+                    float* const sslot = sc_all + size_t(gi) * size_t(S) * size_t(H);
+                    if (gi == 0 && g_off == 0 && first_chunk_already_read) {
+                        HF_CUDA_CHECK(cudaMemcpyAsync(sslot, d_sc_in_, size_t(S) * size_t(H) * sizeof(float),
+                                                      cudaMemcpyDeviceToDevice, stream_));
+                    } else if (gi == 1 && g_off == S && second_chunk_already_read) {
+                        // W31-3C: chunk 1 mixed_ already lives in sublayer_buf; stage sc[1] from d_moe_in_.
+                        HF_CUDA_CHECK(cudaMemcpyAsync(sslot, d_moe_in_, size_t(S) * size_t(H) * sizeof(float),
+                                                      cudaMemcpyDeviceToDevice, stream_));
+                    } else {
+                        set_streams_row(size_t(g_off));
+                        wr_dual_read(
+                            bw.attn_conn.read_logit, bw.attn_conn.norm_w, mslot,
+                            bw.shortcut_read_logit, bw.shortcut_norm_w, sslot, S);
+                    }
+                }
+                if (prof_chunk_active_) prof_mark(kProfNorms);
+                float* const moe_in_g = d_moe_in_ + size_t(off) * size_t(L);
+                int32_t* const topk_ids_g = d_topk_ids_ + size_t(off) * size_t(K);
+                float* const topk_w_g = d_topk_weights_ + size_t(off) * size_t(K);
+                if (rd_gate_fused_exl3) {
+                    const hf::Exl3Linear* ws[2] = {&bw.routed_down.exl3, &bw.gate.exl3};
+                    float* ys[2] = {moe_in_g, logits_all};
+                    launch_exl3_matrix_linear_multi(ws, ys, 2, sc_all, rm_g, d_scratch_bf16_, stream_);
+                } else {
+                    launch_linear(bw.routed_down, sc_all, moe_in_g, rm_g, false, d_scratch_bf16_, cublas_, stream_);
+                    launch_linear(bw.gate, sc_all, logits_all, rm_g, false, d_scratch_bf16_, cublas_, stream_);
+                }
+                if (prof_chunk_active_) prof_mark(kProfDense);
+                launch_nemochonk_router_topk(
+                    logits_all, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
+                    topk_ids_g, topk_w_g, rm_g, bw.num_experts, K, stream_);
+                ++shortcut_overlaps_;
+                if (prof_chunk_active_) prof_mark(kProfMoe);
+                for (int gi = 0; gi < g; ++gi) {
+                    const int g_off = off + gi * S;
+                    const bool g_first = (g_off == 0);
+                    const bool g_last = (g_off + S >= M_wide);
+                    set_streams_row(size_t(g_off));
+                    active_lora_row_think_flags_ = orig_lora_flags ? (orig_lora_flags + g_off) : nullptr;
+                    update_microbatch_lora_active(g_off, S);
+                    d_mixed_ = mixed_slots[gi];
+                    d_sublayer_y_ = d_ffn_in_;
+                    run_mixer(bw, S, past_len + g_off, /*save_spec_hist=*/false,
+                              /*dsa_use_dpos=*/false, /*dsa_sparse_mode=*/false,
+                              /*dsa_use_hist11=*/false, /*dsa_mqa_splits=*/1,
+                              g_last ? next_dsa_qo : -1,
+                              g_first, g_last, M_wide);
+                    wr_write(d_ffn_in_, nullptr, bw.attn_conn.write_logit, bw.attn_conn.retention_logit, S);
+                    if (prof_chunk_active_) prof_mark(kProfNorms);
+                }
+                mixer_buf_guard.reset();
+                off += rm_g;
+                continue;
+            }
+            // Single (non-grouped) micro-batch path: preserves first_chunk_already_read, OPUS_K3 read,
+            // rd_gate_fused_exl3 and per-microbatch LoRA semantics.
+            const bool is_first = (off == 0);
+            const bool is_last  = (off + cm >= M_wide);
+            set_streams_row(size_t(off));
+            active_lora_row_think_flags_ = orig_lora_flags ? (orig_lora_flags + off) : nullptr;
+            update_microbatch_lora_active(off, cm);
+            mixer_buf_guard.reset();
+            const size_t step1_sc_avail = kv_prefetch_active_
+                ? kv_prefetch_safe_bottom_
+                : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
+            const size_t x_rot_bytes_cm = ((size_t(cm) * size_t(H) * sizeof(half)) + 255ULL) & ~255ULL;
+            bool rd_k3_done = false;
+            if (first_chunk_already_read && is_first) {
+                // d_mixed_ and d_sc_in_ for off==0 were already produced by the prior block's fused Step 4 write+dual_read.
+            } else if (!rd_gate_fused_exl3 && bw.routed_down.is_exl3 &&
+                opus_k3_weight_ok(bw.routed_down.exl3, cm, H, R_RES) &&
+                d_scratch_bf16_ != nullptr && x_rot_bytes_cm + 4096ULL <= step1_sc_avail) {
+                rd_k3_done = try_launch_opus_k3_dual_read(
+                    d_streams_, d_streams_hi_, d_streams_lo_, bw.attn_conn.read_logit, bw.attn_conn.norm_w, d_mixed_,
+                    bw.shortcut_read_logit, bw.shortcut_norm_w, bw.routed_down.exl3.suh,
+                    reinterpret_cast<half*>(d_scratch_bf16_), d_sc_in_,
+                    cm, H, R_RES, cfg_.norm_eps, stream_);
+                if (!rd_k3_done) {
+                    wr_read(bw.attn_conn.read_logit, bw.attn_conn.norm_w, d_mixed_, cm);
+                    rd_k3_done = try_launch_opus_k3_wide_res_wht128(
+                        d_streams_, d_streams_hi_, d_streams_lo_, bw.shortcut_read_logit, bw.shortcut_norm_w,
+                        bw.routed_down.exl3.suh, reinterpret_cast<half*>(d_scratch_bf16_), d_sc_in_,
+                        cm, H, R_RES, cfg_.norm_eps, stream_);
+                    if (!rd_k3_done) {
+                        wr_read(bw.shortcut_read_logit, bw.shortcut_norm_w, d_sc_in_, cm);
+                    }
+                }
+            } else {
+                wr_dual_read(
+                    bw.attn_conn.read_logit, bw.attn_conn.norm_w, d_mixed_,
+                    bw.shortcut_read_logit, bw.shortcut_norm_w, d_sc_in_, cm);
+            }
+            if (prof_chunk_active_) prof_mark(kProfNorms);
 
-        run_mixer(bw, cm, past_len + off, /*save_spec_hist=*/false,
-                  /*dsa_use_dpos=*/false, /*dsa_sparse_mode=*/false,
-                  /*dsa_use_hist11=*/false, /*dsa_mqa_splits=*/1,
-                  is_last ? next_dsa_qo : -1,
-                  is_first, is_last, M_wide);
+            float* moe_in_sl = d_moe_in_ + size_t(off) * size_t(L);
+            int32_t* topk_ids_sl = d_topk_ids_ + size_t(off) * size_t(K);
+            float* topk_w_sl = d_topk_weights_ + size_t(off) * size_t(K);
+            const int rm = cm;
+            float* router_logits = d_router_logits_;
+            // NOTE (R10-1 P2 audit): Keep `% 128 == 0` guard! Callees in gemm_trellis_prefill.cu:3088/3172/3629
+            // and moe_trellis_verify.cu:1463 truncate `out_features >> 7`, so REAP-352 (352 % 128 == 96) would
+            // silently drop rows 256..351 if relaxed before exl3_sm86 adds % 32 tail support.
+            if (rd_gate_fused_exl3) {
+                const hf::Exl3Linear* ws[2] = {&bw.routed_down.exl3, &bw.gate.exl3};
+                float* ys[2] = {moe_in_sl, router_logits};
+                launch_exl3_matrix_linear_multi(ws, ys, 2, d_sc_in_, rm, d_scratch_bf16_, stream_);
+            } else if (rd_k3_done) {
+                launch_exl3_from_prerotated_w(
+                    reinterpret_cast<const half*>(d_scratch_bf16_),
+                    reinterpret_cast<uint8_t*>(d_scratch_bf16_) + x_rot_bytes_cm,
+                    step1_sc_avail - x_rot_bytes_cm,
+                    bw.routed_down.exl3, moe_in_sl, rm, stream_);
+                launch_linear(bw.gate, d_sc_in_, router_logits, rm, false, d_scratch_bf16_, cublas_, stream_);
+            } else {
+                launch_linear(bw.routed_down, d_sc_in_, moe_in_sl, rm, false, d_scratch_bf16_, cublas_, stream_);
+                launch_linear(bw.gate, d_sc_in_, router_logits, rm, false, d_scratch_bf16_, cublas_, stream_);
+            }
+            apply_runtime_lora_if_targeted(bw.lora_slot_routed_down, d_sc_in_, moe_in_sl, rm, H, L);
+            if (prof_chunk_active_) prof_mark(kProfDense);
 
-        wr_write(d_sublayer_y_, nullptr, bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cm);
-        if (prof_chunk_active_) prof_mark(kProfNorms);
-        off += cm;
+            launch_nemochonk_router_topk(
+                router_logits, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
+                topk_ids_sl, topk_w_sl, rm, bw.num_experts, K, stream_);
+            ++shortcut_overlaps_;
+            if (prof_chunk_active_) prof_mark(kProfMoe);
+
+            run_mixer(bw, cm, past_len + off, /*save_spec_hist=*/false,
+                      /*dsa_use_dpos=*/false, /*dsa_sparse_mode=*/false,
+                      /*dsa_use_hist11=*/false, /*dsa_mqa_splits=*/1,
+                      is_last ? next_dsa_qo : -1,
+                      is_first, is_last, M_wide);
+
+            wr_write(d_sublayer_y_, nullptr, bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cm);
+            if (prof_chunk_active_) prof_mark(kProfNorms);
+            off += cm;
+        }
+        mixer_buf_guard.reset();
+        if (phase == SbPhase::Mixer) return;
     }
-    mixer_buf_guard.reset();
 
     // Step 2: Single wide MoE pass across ALL M_wide tokens (1x expert weight read per 1024 tokens!).
     // Keep the cross-layer KV prefetch only if this layer's MoE workspace ends below the staged KV.
@@ -23311,6 +23411,30 @@ void NemoChonkEngine::run_block_superbatch(
          moe_prefill_scratch_high_water(bw, M_wide) > kv_prefetch_safe_bottom_)) {
         wait_clear_kv_prefetch();
     }
+    // Fork at the last common dependency. Recording after routed_norm would
+    // serialize the streams. Enqueue side kernels after submitting Steps 2/3.
+    const int mo = spec.moe_ordinal;
+    const bool fork_shexp = sb_shexp_parallel_ && phase == SbPhase::All &&
+        M_wide == 8192 && S == 2048 && max_chunk_ == S && H == 3072 && sh_ff == 4096 &&
+        wide_res_fp24_ && !dec.valid() && !runtime_lora_effective_active() &&
+        !prof_chunk_active_ && !audit_dumper_.enabled() && !pageable_8m_runtime_active() &&
+        !batch_slab_mode_ && !cpu_mqa_runtime_active() && !dsa_idx_cpu_avx512_ &&
+        cfg_.gdp_n_v_heads == 24 && cfg_.gdp_v_head_dim == 64 && cfg_.gdp_num_householder == 3 &&
+        cfg_.kv_dim() == 256 && cfg_.dsa_n_heads * cfg_.dsa_head_dim >= 512 &&
+        !kv_prefetch_active_ && moe_pool_.is_trunk_gpu_direct() &&
+        !resolve_bool_env("NEFON_EXL3_MOE_PF_2STREAM", false) &&
+        !resolve_bool_env("NEFON_MOE_PF_SUBPROF", false) &&
+        engine_exl3_cublas_mode() == 0 && engine_opus_k3_prefill_enabled() &&
+        shexp_stream_ && size_t(mo) < ev_shexp_fork_.size() && size_t(mo) < ev_shexp_join_.size() &&
+        ev_shexp_fork_[mo] && ev_shexp_join_[mo] && !w51_stream_is_capturing(stream_) &&
+        !w51_stream_is_capturing(shexp_stream_) &&
+        sb_side_layout_ok(uintptr_t(d_mixed_), uintptr_t(d_sc_in_), uintptr_t(d_ffn_in_),
+            uintptr_t(d_sublayer_y_), uintptr_t(ws_a_d_mtp_hprev_), ws_a_mtp_hprev_rows_ * H * sizeof(float),
+            uintptr_t(d_shared_big_), uintptr_t(d_scratch_bf16_), scratch_bf16_elems_ * sizeof(__nv_bfloat16),
+            {uintptr_t(d_buf_zgate_), uintptr_t(d_buf_decay_), uintptr_t(d_buf_beta_), uintptr_t(d_buf_g_),
+             uintptr_t(d_buf_beta_sig_), uintptr_t(d_buf_gdp_out_), uintptr_t(d_dsa_k_), uintptr_t(d_dsa_v_),
+             uintptr_t(d_idx_q_)});
+    if (fork_shexp) HF_CUDA_CHECK(cudaEventRecord(ev_shexp_fork_[mo], stream_));
     moe_pool_.begin_route_async(spec.moe_ordinal, d_topk_ids_, d_topk_weights_, M_wide, stream_, d_moe_in_, false);
     moe_pool_.finish_layer(spec.moe_ordinal, d_moe_in_, d_moe_out_, M_wide, /*add_to_y=*/false,
                            d_scratch_bf16_, nullptr, cublas_, stream_, false);
@@ -23619,6 +23743,66 @@ void NemoChonkEngine::run_block_superbatch(
     }
 
     if (hoist_chunk > S) {
+        // Four dead 24 MiB Step-1 slabs hold both 4096-row outputs. The
+        // independent MTP splice buffer (unused until final readout) supplies
+        // 24 MiB for W1, then W2. Only explicit-budget launchers on this stream.
+        float* parallel_out = nullptr;
+        // Compare W2 eligibility at both the original and the borrowed
+        // budget. The direct-I8 serial route keeps routed_out, A1 and Q live.
+        constexpr size_t serial_live = ((48ULL + 32 + 12) << 20) + 2 * 4096 * sizeof(float);
+        if (fork_shexp && hoist_tight && hoist_chunk == 4096 && !has_any_shexp_lora &&
+            shared_big_bytes >= (96ULL << 20) && step4_sc_avail >= serial_live + 4096 &&
+            hf::exl3_mr_wht_i8_prefill_eligible(bw.shexp_w2.exl3, hoist_chunk,
+                (step4_sc_avail & ~255ULL) - serial_live) &&
+            opus_k3_ffn_pair_ok(bw.shexp_w1.exl3, bw.shexp_w2.exl3) &&
+            bw.shexp_w1.exl3.in_features == H && bw.shexp_w1.exl3.out_features == sh_ff &&
+            bw.shexp_w2.exl3.out_features == H &&
+            hf::exl3_mr_wht_i8_prefill_eligible(bw.shexp_w2.exl3, hoist_chunk, 24ULL << 20)) {
+            auto* a1 = reinterpret_cast<half*>(d_buf_zgate_);
+            constexpr size_t budget = 24ULL << 20;
+            HF_CUDA_CHECK(cudaStreamWaitEvent(shexp_stream_, ev_shexp_fork_[mo], 0));
+            bool complete = true;
+            try {
+                for (int off = 0; off < M_wide; off += hoist_chunk) {
+                    set_streams_row(size_t(off));
+                    float* out = off == 0 ? d_mixed_ : d_ffn_in_;
+                    // FP16 x_rot can use the output until W1 has consumed it.
+                    auto* x_rot = reinterpret_cast<half*>(out);
+                    bool w1_ok = try_launch_opus_k3_direct_i8_relu2(
+                        d_streams_hi_, d_streams_lo_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
+                        bw.shexp_w1.exl3, bw.shexp_w2.exl3, cfg_.squared_relu_tanh_clamp_scale,
+                        a1, ws_a_d_mtp_hprev_, budget, nullptr, nullptr, hoist_chunk, H, R_RES,
+                        cfg_.norm_eps, shexp_stream_);
+                    if (!w1_ok && try_launch_opus_k3_wide_res_wht128(
+                            d_streams_, d_streams_hi_, d_streams_lo_, bw.ffn_conn.read_logit,
+                            bw.ffn_conn.norm_w, bw.shexp_w1.exl3.suh, x_rot, nullptr,
+                            hoist_chunk, H, R_RES, cfg_.norm_eps, shexp_stream_)) {
+                        w1_ok = hf::launch_exl3_linear_clamped_relu2_wht128_f16(
+                            x_rot, ws_a_d_mtp_hprev_, budget, bw.shexp_w1.exl3, bw.shexp_w2.exl3.suh,
+                            cfg_.squared_relu_tanh_clamp_scale, a1, hoist_chunk, shexp_stream_);
+                    }
+                    if (!w1_ok) { complete = false; break; }
+                    launch_exl3_prerotated_bounded(a1, ws_a_d_mtp_hprev_, budget,
+                        bw.shexp_w2.exl3, out, hoist_chunk, shexp_stream_);
+                }
+                HF_CUDA_CHECK(cudaEventRecord(ev_shexp_join_[mo], shexp_stream_));
+                HF_CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_shexp_join_[mo], 0));
+            } catch (...) {
+                (void)cudaStreamSynchronize(shexp_stream_);
+                throw;
+            }
+            if (complete) {
+                ++sb_shexp_overlaps_;
+                parallel_out = d_mixed_;
+                // Fusion writes next-layer activations into these same slabs.
+                // Relocate only after finish_layer and the side-stream join.
+                if (next_out1 || next_out2) {
+                    HF_CUDA_CHECK(cudaMemcpyAsync(d_shared_big_, parallel_out, 96ULL << 20,
+                                                  cudaMemcpyDeviceToDevice, stream_));
+                    parallel_out = d_shared_big_;
+                }
+            }
+        }
         int legacy_start = 0;
         for (int hoist_off = 0; hoist_off < M_wide; hoist_off += hoist_chunk) {
             legacy_start = hoist_off;
@@ -23653,21 +23837,24 @@ void NemoChonkEngine::run_block_superbatch(
                 // written -- in particular d_shared_big_ untouched -- whenever
                 // NEFON_OPUS_K3_DIRECT_I8=0, the streams are FP32, or the shape is ineligible, so
                 // the exact FP16 route below stays bit-identical and remains the default.
+                const bool side_done = parallel_out != nullptr;
                 const bool k3_i8_hoist_ok =
-                    shexp_pair_shape_ok &&
+                    !side_done && shexp_pair_shape_ok &&
                     try_launch_exl3_ffn_k3_direct_i8(
                         d_streams_hi_, d_streams_lo_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
                         bw.shexp_w1.exl3, bw.shexp_w2.exl3, d_shared_big_,
                         mh, H, R_RES, cfg_.norm_eps, cfg_.squared_relu_tanh_clamp_scale,
                         d_scratch_bf16_, routed_off, stream_);
                 const bool k3_hoist_ok =
-                    !k3_i8_hoist_ok && shexp_pair_shape_ok &&
+                    !side_done && !k3_i8_hoist_ok && shexp_pair_shape_ok &&
                     try_launch_opus_k3_wide_res_wht128(
                         d_streams_, d_streams_hi_, d_streams_lo_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
                         bw.shexp_w1.exl3.suh, reinterpret_cast<half*>(d_shared_big_),
                         /*x_norm_out=*/nullptr,
                         mh, H, R_RES, cfg_.norm_eps, stream_);
-                if (k3_i8_hoist_ok) {
+                if (side_done) {
+                    shexp_out_wide = parallel_out + size_t(hoist_off) * size_t(H);
+                } else if (k3_i8_hoist_ok) {
                     if (prof_chunk_active_) prof_mark(kProfNorms);
                     // No FP16 x_rot region needed: shexp_out_wide takes [0, wide_h) of d_shared_big_,
                     // which tight_fits() already sized (xb + max(wide_h, wide_sh) <= shared_big_bytes).
@@ -24076,12 +24263,27 @@ void NemoChonkEngine::forward_prefill_superbatch(
             }
         }
         bool did_fuse_next = false;
+        const auto& spec = blocks_[b].spec;
+        const bool graph_ffn = sb_ffn_graph_enabled_ && pf_sb_graph_call &&
+            !spec.is_gdp && spec.ffn_type == FfnType::Moe &&
+            size_t(spec.dsa_ordinal) < sb_ffn_graphs_.size() &&
+            !prof_chunk_active_ && !batch_slab_mode_ && !pageable_8m_runtime_active() &&
+            !runtime_lora_effective_active() && !kv_prefetch_active_ &&
+            !resolve_bool_env("NEFON_MOE_PF_SUBPROF", false) &&
+            !resolve_bool_env("NEFON_EXL3_MOE_PF_2STREAM", false) &&
+            !w51_stream_is_capturing(stream_) && engine_exl3_cublas_mode() == 0 &&
+            moe_pool_.exl3_prefill_grouped() && moe_pool_.exl3_prefill_wmma() &&
+            prefill_chunk_graph_segment_ok(b, b + 1, M_wide, past_len, /*dsa_ffn=*/true);
         run_block_superbatch(
             b, M_wide, S, past_len, next_dsa_qo,
             sb_first_read_done,
             next_r1, next_nw1, next_out1,
             next_r2, next_nw2, next_out2,
-            &did_fuse_next);
+            &did_fuse_next, graph_ffn ? SbPhase::Mixer : SbPhase::All);
+        if (graph_ffn) {
+            did_fuse_next = run_sb_ffn_graphed(b, M_wide, S,
+                next_r1, next_nw1, next_out1, next_r2, next_nw2, next_out2);
+        }
         if (dfly21_active_ && compute_logits && !longctx_pageable_8m_active_) {
             capture_dfly21_block_hidden(b, M_wide, /*is_verify=*/false, /*last_row_only=*/true);
         }

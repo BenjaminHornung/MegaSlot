@@ -1026,6 +1026,31 @@ private:
     };
     static constexpr int PREFILL_CHUNK_GRAPH_CACHE_SLOTS = 32;
 
+    // Wave-55B: equality is structural. No truncated hashes or packed shape fields.
+    struct SbFfnGraphKey {
+        int block, wide, chunk, lora_idx, lora_variant, cublas_mode;
+        bool decensor, dec_valid, think, fp24, hoist, half, full;
+        bool k3, direct_i8, w1_i8, w2_i8, atomic_y, shexp_par, hot_tier;
+        bool moe_atomic_y, mr_i8, compact;
+        uint64_t dec_hi, dec_lo;
+        std::array<const void*, 10> bindings;
+        bool operator==(const SbFfnGraphKey&) const = default;
+    };
+    struct SbFfnGraphEntry {
+        SbFfnGraphKey key{};
+        cudaGraphExec_t exec = nullptr;
+        bool fuse_out = false, fuse_chunk1 = false;
+    };
+    std::array<SbFfnGraphEntry, 8> sb_ffn_graphs_{};
+    bool sb_ffn_graph_enabled_ = false;
+    bool sb_shexp_parallel_ = false;
+    uint64_t sb_shexp_overlaps_ = 0, sb_ffn_captures_ = 0, sb_ffn_launches_ = 0;
+    void destroy_sb_ffn_graphs() noexcept;
+    enum class SbPhase : uint8_t { All, Mixer, Ffn };
+    bool run_sb_ffn_graphed(int b, int wide, int chunk,
+        const float* r1, const float* nw1, float* out1,
+        const float* r2, const float* nw2, float* out2);
+
     void init_impl(const std::string& model_dir, const NemoChonkInitOptions& opt, bool allow_mslot);
     MatrixWeight upload_matrix(const std::string& name, int rows, int cols, bool quantize_fp8);
     MatrixWeight upload_matrix_auto(const std::string& prefix_no_suffix, int rows, int cols, bool try_fp8);
@@ -1414,7 +1439,7 @@ private:
     void destroy_verify_graphs();
     void destroy_batch_graphs();
     void destroy_prefill_chunk_graphs();
-    bool prefill_chunk_graph_segment_ok(int start_b, int end_b, int batch_m, int past_len) const noexcept;
+    bool prefill_chunk_graph_segment_ok(int start_b, int end_b, int batch_m, int past_len, bool dsa_ffn = false) const noexcept;
     void init_seg8m_graphs_if_enabled();
     void destroy_seg8m_graphs() noexcept;
     void init_gdp_4out_bf16_flag() noexcept;
@@ -1533,7 +1558,7 @@ private:
         bool first_chunk_already_read = false,
         const float* next_r1 = nullptr, const float* next_nw1 = nullptr, float* next_out1 = nullptr,
         const float* next_r2 = nullptr, const float* next_nw2 = nullptr, float* next_out2 = nullptr,
-        bool* did_fuse_next_read = nullptr);
+        bool* did_fuse_next_read = nullptr, SbPhase phase = SbPhase::All);
     BatchGdpDeltaOut batch_gdp_delta_for_layer(int gdp_ordinal) const noexcept;
     void release_batch_mtp_buffers() noexcept;
     void forward_prefill_superbatch(

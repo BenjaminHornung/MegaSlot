@@ -1167,8 +1167,10 @@ inline const std::vector<Spec>& registry() {
         // ---- W54B: L7b GDP wo fusion, L8b step 2-4 graphs, Astra-Med routed-MoE W1 IU8 / 2-stream ----
         detail::mk_bool("NEFON_GDP_WO_FUSED_I8", "0",
                         "W54B L7b: opt-in fused gdp mamba2 gate+RMSNorm + WHT-128 -> prequantized INT8 feeding gdp_wo (2 adjacent DV=64 heads = 1 exact WHT-128 block per Wave32; -54.2 GB HBM, -2,176 launches, 0-ULP; default 0)"),
+        detail::mk_bool("NEFON_SHEXP_PARALLEL_STREAM", "0",
+                        "Wave-55B: overlap eligible eager shared-expert prefill with routed MoE (default 0)"),
         detail::mk_bool("NEFON_DSA_MOE_STEP24_GRAPHS", "0",
-                        "W54B L8b: opt-in HIP-graph capture of Step 2-4 (routed MoE + routed_norm + shexp_hoist + routed_up + wr_write) on the 8 DSA+MoE blocks; NOT WIRED in this build: setting 1 is a no-op that logs one warning and keeps the eager path (default 0)"),
+                        "Wave-55B: cache Steps 2-4 of DSA+MoE superbatches with NEFON_PREFILL_CHUNK_GRAPH (default 0)"),
         detail::mk_bool("NEFON_EXL3_MOE_PF_W1_IU8", "0",
                         "W54B: opt-in routed-MoE prefill W1 direct-IU8 BK=64 path (Astra-Med; default 0)"),
         detail::mk_bool("NEFON_EXL3_MOE_PF_2STREAM", "0",
