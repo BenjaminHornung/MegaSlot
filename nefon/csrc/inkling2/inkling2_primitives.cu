@@ -1724,6 +1724,29 @@ __global__ void kv_cache_write_bf16_kernel(
     v_cache[(size_t)slot * kv_stride + rem] = v_new[idx];
 }
 
+__global__ void kv_cache_write_bf16_batch_kernel(
+    const __nv_bfloat16* __restrict__ k_new,
+    const __nv_bfloat16* __restrict__ v_new,
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    int num_tokens,
+    const int32_t* __restrict__ d_batch_slot_ids,
+    const int32_t* __restrict__ d_batch_pos,
+    int slot_kv_cap,
+    int kv_stride)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = num_tokens * kv_stride;
+    if (idx >= total) return;
+    const int t = idx / kv_stride;
+    const int c = idx % kv_stride;
+    const int slot_id = d_batch_slot_ids[t];
+    const int pos = d_batch_pos[t];
+    const size_t dst = (size_t)(slot_id * slot_kv_cap + pos) * (size_t)kv_stride + (size_t)c;
+    k_cache[dst] = k_new[idx];
+    v_cache[dst] = v_new[idx];
+}
+
 // Per-group-32 symmetric INT8 KV cache write (head_dim == 128 -> 4 warps = 4 groups of 32).
 // Grid: num_tokens * num_kv_heads, Block: 128.
 __global__ void __launch_bounds__(128) kv_cache_write_int8_kernel(
@@ -3015,7 +3038,7 @@ __global__ void inkling2_attention_d128_gqa_split_kernel(
                             score += bf16_to_f32(rel_row[dist]);
                         }
                         if (kv_logit_bias) {
-                            score += kv_logit_bias[pos_k];
+                            score += kv_logit_bias[is_batch ? (batch_slot * slot_kv_cap + pos_k) : pos_k];
                         }
                         const float m_new = fmaxf(m[tm], score);
                         const float alpha = (m[tm] == -FLT_MAX) ? 0.0f : __expf(m[tm] - m_new);
@@ -3388,7 +3411,7 @@ __global__ void inkling2_attention_d128_gqa_split_int8kv_kernel(
                             score += bf16_to_f32(rel_row[dist]);
                         }
                         if (kv_logit_bias) {
-                            score += kv_logit_bias[pos_k];
+                            score += kv_logit_bias[is_batch ? (batch_slot * slot_kv_cap + pos_k) : pos_k];
                         }
                         const float m_new = fmaxf(m[tm], score);
                         const float alpha = (m[tm] == -FLT_MAX) ? 0.0f : __expf(m[tm] - m_new);
@@ -5135,6 +5158,26 @@ void launch_kv_cache_write_bf16(
         k_new, v_new, k_cache, v_cache, num_tokens, start_pos, d_pos, kv_stride, cache_slots, is_ring);
 }
 
+void launch_kv_cache_write_bf16_batch(
+    const __nv_bfloat16* k_new,
+    const __nv_bfloat16* v_new,
+    __nv_bfloat16* k_cache,
+    __nv_bfloat16* v_cache,
+    int num_tokens,
+    const int32_t* d_batch_slot_ids,
+    const int32_t* d_batch_pos,
+    int slot_kv_cap,
+    int num_kv_heads,
+    int head_dim,
+    cudaStream_t stream)
+{
+    const int kv_stride = num_kv_heads * head_dim;
+    const int total = num_tokens * kv_stride;
+    if (total <= 0 || !d_batch_slot_ids || !d_batch_pos) return;
+    kv_cache_write_bf16_batch_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+        k_new, v_new, k_cache, v_cache, num_tokens, d_batch_slot_ids, d_batch_pos, slot_kv_cap, kv_stride);
+}
+
 void launch_kv_cache_write_int8(
     const __nv_bfloat16* k_new,
     const __nv_bfloat16* v_new,
@@ -5221,7 +5264,7 @@ void launch_inkling2_attention_bf16(
             inkling2_attention_d128_gqa_split_kernel<1><<<grid, block_threads, 0, stream>>>(
                 q, k_cache, v_cache, rel_logits, sinks, out, split_scratch,
                 num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, cache_slots, sliding_window, S,
-                is_batch ? nullptr : kv_logit_bias, d_branch_b_spec, d_batch_slot_ids, d_batch_pos, slot_kv_cap);
+                kv_logit_bias, d_branch_b_spec, d_batch_slot_ids, d_batch_pos, slot_kv_cap);
         } else {
             dim3 grid(num_kv_heads, S, (num_tokens + 3) / 4);
             inkling2_attention_d128_gqa_split_kernel<4><<<grid, block_threads, 0, stream>>>(

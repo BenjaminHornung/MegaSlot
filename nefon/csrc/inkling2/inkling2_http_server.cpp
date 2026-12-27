@@ -820,7 +820,9 @@ Inkling2HttpServer::Inkling2HttpServer(
     bool use_photon,
     size_t host_cache_bytes)
     : engine_(engine), tok_(tokenizer), cfg_(cfg), dspark_(dspark), dflash2_(dflash2),
-      is_igpu_(is_igpu), use_photon_(use_photon), session_file_(std::move(session_file))
+      is_igpu_(is_igpu), use_photon_(use_photon), session_file_(std::move(session_file)),
+      ff_ctrl_(engine.max_batch_slots(), hf::fixed_frame::FixedFrameChatFraming::inkling2()),
+      slot_bloom_(static_cast<size_t>(std::max(1, engine.max_batch_slots())))
 {
     auto one_id = [&](std::string_view tag) -> int32_t {
         auto v = tok_.encode(tag, true);
@@ -831,6 +833,7 @@ Inkling2HttpServer::Inkling2HttpServer(
     tok_tool_    = one_id("<|content_invoke_tool_json|>");
     tok_end_msg_ = one_id("<|end_message|>");
     tok_model_   = one_id("<|message_model|>");
+    tok_user_    = one_id("<|message_user|>");
     forced_close_think_ = tok_.encode("<|end_message|><|message_model|><|content_text|>", true);
     if (const char* env_hc = std::getenv("NEFON_INK2_HOST_CACHE_GIB"); env_hc && env_hc[0]) {
         const long long gib = std::atoll(env_hc);
@@ -844,11 +847,150 @@ Inkling2HttpServer::Inkling2HttpServer(
     if (!session_file_.empty()) {
         if (engine_.load_session(session_file_, cached_tokens_, snap_tokens_)) {
             cached_kv_len_ = engine_.seq_len();
-            cached_has_photon_ = (cached_tokens_.size() != size_t(cached_kv_len_));
+            cached_has_photon_ = !engine_.is_fixed_frame() && (cached_tokens_.size() != size_t(cached_kv_len_));
             for (int s = 0; s < Inkling2Engine::NUM_PREFIX_SNAPS; ++s) {
-                snap_kv_len_[s] = static_cast<int>(snap_tokens_[s].size());
+                snap_kv_len_[s] = snap_tokens_[s].empty()
+                    ? 0
+                    : (engine_.is_fixed_frame() ? engine_.seq_len() : static_cast<int>(snap_tokens_[s].size()));
                 snap_has_photon_[s] = false;
             }
+        }
+    }
+}
+
+int Inkling2HttpServer::find_sys_end(const std::vector<int32_t>& prompt_ids) const {
+    if (tok_user_ >= 0) {
+        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+            if (prompt_ids[i] == tok_user_) return static_cast<int>(i);
+        }
+    }
+    return 0;
+}
+
+void Inkling2HttpServer::pin_fixed_frame_subband1(int slot, const std::string& prompt_text) {
+    if (!engine_.is_fixed_frame() || prompt_text.empty()) return;
+    std::string tool_body;
+    const std::string td_open = "<|message_system|>tool_declare<|content_xml|>";
+    const std::string msg_end = "<|end_message|>";
+    const size_t td_pos = prompt_text.find(td_open);
+    if (td_pos != std::string::npos) {
+        const size_t j_start = td_pos + td_open.size();
+        const size_t j_end = prompt_text.find(msg_end, j_start);
+        if (j_end != std::string::npos && j_end > j_start) {
+            const std::string raw_tools = prompt_text.substr(j_start, j_end - j_start);
+            if (raw_tools.size() <= 1600) {
+                tool_body = "[Declared tools]\n" + raw_tools;
+            } else {
+                try {
+                    const auto specs = nlohmann::json::parse(raw_tools);
+                    if (specs.is_array() && !specs.empty()) {
+                        tool_body = "[Available tools (use exact names & schemas): ";
+                        for (size_t i = 0; i < specs.size(); ++i) {
+                            if (i > 0) tool_body += ", ";
+                            tool_body += specs[i].value("name", "");
+                            if (specs[i].contains("parameters") && specs[i]["parameters"].is_object() &&
+                                specs[i]["parameters"].contains("properties") &&
+                                specs[i]["parameters"]["properties"].is_object()) {
+                                tool_body += "(";
+                                bool first_p = true;
+                                for (auto it = specs[i]["parameters"]["properties"].begin();
+                                     it != specs[i]["parameters"]["properties"].end(); ++it) {
+                                    if (!first_p) tool_body += ",";
+                                    first_p = false;
+                                    tool_body += it.key();
+                                }
+                                tool_body += ")";
+                            }
+                        }
+                        tool_body += "]";
+                    }
+                } catch (...) {
+                    tool_body = "[Declared tools]\n" + raw_tools.substr(0, 1200);
+                }
+            }
+        }
+    }
+
+    std::string user_goal;
+    const std::string u_open = "<|message_user|><|content_text|>";
+    const size_t u_pos = prompt_text.find(u_open);
+    if (u_pos != std::string::npos) {
+        const size_t g_start = u_pos + u_open.size();
+        const size_t g_end = prompt_text.find(msg_end, g_start);
+        if (g_end != std::string::npos && g_end > g_start) {
+            user_goal = prompt_text.substr(g_start, std::min<size_t>(g_end - g_start, 240));
+        }
+    }
+
+    auto encode_fn = [this](const std::string& s) {
+        auto v32 = tok_.encode(s, true);
+        return std::vector<int64_t>(v32.begin(), v32.end());
+    };
+    auto rehydrate_fn = [this](int sl, const int64_t* toks, int count, int off, bool mask_tail) {
+        std::vector<int32_t> t32(toks, toks + count);
+        engine_.rehydrate_fixed_frame_band(sl, t32.data(), count, off, mask_tail);
+    };
+    (void)ff_ctrl_.pin_subband1(slot, engine_.fixed_frame_config(), tool_body, user_goal, encode_fn, rehydrate_fn);
+}
+
+void Inkling2HttpServer::handle_fixed_frame_post_prefill(
+    int slot,
+    const std::vector<int32_t>& prompt_ids,
+    const std::string& prompt_text,
+    size_t hit_lcp,
+    bool is_cold_or_restored)
+{
+    if (!engine_.is_fixed_frame() || slot < 0 || slot >= engine_.max_batch_slots()) return;
+    const auto& ff_cfg = engine_.fixed_frame_config();
+    if (ff_cfg.recalled_cap <= 0) return;
+    const bool compacted = engine_.slot_is_compacted(slot) ||
+                           (prompt_ids.size() > static_cast<size_t>(ff_cfg.frame_cap()));
+    if (!compacted) return;
+
+    const int sys_end = find_sys_end(prompt_ids);
+    std::vector<int64_t> pids64(prompt_ids.begin(), prompt_ids.end());
+    auto decode_one_fn = [this](int64_t id) {
+        return tok_.decode_one(static_cast<int32_t>(id), false);
+    };
+    auto encode_fn = [this](const std::string& s) {
+        auto v32 = tok_.encode(s, true);
+        return std::vector<int64_t>(v32.begin(), v32.end());
+    };
+    auto rehydrate_fn = [this](int sl, const int64_t* toks, int count, int off, bool mask_tail) {
+        std::vector<int32_t> t32(toks, toks + count);
+        engine_.rehydrate_fixed_frame_band(sl, t32.data(), count, off, mask_tail);
+    };
+
+    ff_ctrl_.update_known_files(slot, pids64, sys_end, static_cast<int>(pids64.size()), decode_one_fn);
+    const int evict_end = std::max(0, static_cast<int>(prompt_ids.size()) - ff_cfg.window_cap);
+    if (evict_end > 0) {
+        slot_bloom_[static_cast<size_t>(slot)].add_compressed_range(0, evict_end);
+        hf::fixed_frame::FixedFrameSlotController::index_bloom_spill(
+            slot_bloom_[static_cast<size_t>(slot)], pids64, decode_one_fn);
+    }
+
+    if (is_cold_or_restored || ff_ctrl_.meta(slot).pinned_tool_len == 0) {
+        pin_fixed_frame_subband1(slot, prompt_text);
+        ff_ctrl_.rehydrate_cold(
+            slot, ff_cfg, pids64, sys_end, decode_one_fn, encode_fn, rehydrate_fn);
+    } else if (hit_lcp < prompt_ids.size() && slot_bloom_[static_cast<size_t>(slot)].has_evictions()) {
+        std::string delta_text;
+        const size_t scan_begin = std::max(hit_lcp, prompt_ids.size() > 1024 ? prompt_ids.size() - 1024 : 0);
+        delta_text.reserve((prompt_ids.size() - scan_begin) * 4);
+        for (size_t i = scan_begin; i < prompt_ids.size(); ++i) {
+            delta_text += tok_.decode_one(prompt_ids[i], false);
+        }
+        const auto dec = slot_bloom_[static_cast<size_t>(slot)].evaluate_text(delta_text, 64);
+        if (dec.should_escalate && !dec.matched_symbols.empty()) {
+            if (ff_ctrl_.rehydrate_warm_bloom(
+                    slot, ff_cfg, slot_bloom_[static_cast<size_t>(slot)],
+                    pids64, sys_end, hit_lcp, dec.matched_symbols, bloom_fp_,
+                    decode_one_fn, encode_fn, rehydrate_fn)) {
+                bloom_hits_.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            (void)ff_ctrl_.refresh_known_files_subband2(
+                slot, ff_cfg, engine_.slot_seq_len(slot), sys_end, hit_lcp, encode_fn, rehydrate_fn);
         }
     }
 }
@@ -862,6 +1004,7 @@ void Inkling2HttpServer::stop() {
 
 struct Ink2BatchJob {
     std::vector<int32_t> prompt_ids;
+    std::string prompt_text;
     float temperature = 0.0f;
     float top_p = 0.95f;
     int top_k = 40;
@@ -991,6 +1134,7 @@ struct Inkling2HttpServer::BatchScheduler {
         (void)cudaSetDevice(owner.cfg_.device_id);
         const int max_slots = owner.engine_.max_batch_slots();
         const int slot_cap  = owner.engine_.slot_kv_cap();
+        const int logical_cap = owner.engine_.is_fixed_frame() ? owner.engine_.max_seq_len() : slot_cap;
         const int V         = owner.engine_.vocab_size();
         std::vector<float> single_logits(static_cast<size_t>(V));
         std::vector<float> batch_logits(static_cast<size_t>(max_slots) * V);
@@ -1020,9 +1164,11 @@ struct Inkling2HttpServer::BatchScheduler {
         std::vector<std::shared_ptr<Ink2BatchJob>> deferred_notify;
         auto evict_idx = [&](size_t idx, const std::string& err = {}) {
             auto& a = active[idx];
+            const bool hist_synced = owner.engine_.is_fixed_frame()
+                ? (static_cast<int64_t>(a.kv_history.size()) == owner.engine_.slot_logical_seq_len(a.slot))
+                : (static_cast<int>(a.kv_history.size()) == owner.engine_.slot_seq_len(a.slot));
             if (err.empty() && !a.prefilling && owner.host_cache_ && !a.has_photon_bias &&
-                a.kv_history.size() >= 512 &&
-                static_cast<int>(a.kv_history.size()) == owner.engine_.slot_seq_len(a.slot)) {
+                a.kv_history.size() >= 512 && hist_synced) {
                 auto snap = std::make_shared<Inkling2Engine::SlotHostSnapshot>();
                 if (owner.engine_.capture_slot_snapshot(a.slot, a.kv_history, false, *snap)) {
                     owner.host_cache_->insert(std::move(snap), /*is_prompt_boundary=*/false);
@@ -1179,8 +1325,12 @@ struct Inkling2HttpServer::BatchScheduler {
                         if (best_snap && best_snap->raw_tokens.size() < next_job->prompt_ids.size() &&
                             owner.engine_.restore_slot_snapshot(s, *best_snap)) {
                             hit = best_snap->raw_tokens.size();
+                            owner.ff_ctrl_.reset_slot(s);
+                            owner.slot_bloom_[static_cast<size_t>(s)].clear();
                         } else {
                             owner.engine_.reset_slot(s);
+                            owner.ff_ctrl_.reset_slot(s);
+                            owner.slot_bloom_[static_cast<size_t>(s)].clear();
                         }
                         if (has_dspark && s < owner.dspark_->max_slots()) {
                             owner.dspark_->reset_slot(s);
@@ -1234,11 +1384,31 @@ struct Inkling2HttpServer::BatchScheduler {
                     const size_t take = std::min(rem, eff_cap);
                     const bool is_last = (a.prefill_offset + take >= a.job->prompt_ids.size());
                     try {
-                        owner.engine_.prefill_slot(
-                            a.slot,
-                            a.job->prompt_ids.data() + a.prefill_offset,
-                            static_cast<int>(take),
-                            is_last ? single_logits.data() : nullptr);
+                        if (is_last && owner.engine_.is_fixed_frame() && take > 1) {
+                            const size_t tail_q = (take > 64) ? std::min<size_t>(256, std::max<size_t>(64, take / 2)) : 1;
+                            const size_t head_take = take - tail_q;
+                            if (head_take > 0) {
+                                owner.engine_.prefill_slot(
+                                    a.slot,
+                                    a.job->prompt_ids.data() + a.prefill_offset,
+                                    static_cast<int>(head_take),
+                                    nullptr);
+                            }
+                            owner.handle_fixed_frame_post_prefill(
+                                a.slot, a.job->prompt_ids, a.job->prompt_text,
+                                a.prefix_hit, /*is_cold_or_restored=*/true);
+                            owner.engine_.prefill_slot(
+                                a.slot,
+                                a.job->prompt_ids.data() + a.prefill_offset + head_take,
+                                static_cast<int>(tail_q),
+                                single_logits.data());
+                        } else {
+                            owner.engine_.prefill_slot(
+                                a.slot,
+                                a.job->prompt_ids.data() + a.prefill_offset,
+                                static_cast<int>(take),
+                                is_last ? single_logits.data() : nullptr);
+                        }
                         a.prefill_offset += take;
                         if (is_last) {
                             if (owner.host_cache_ && a.job->prompt_ids.size() >= 512) {
@@ -1317,8 +1487,11 @@ struct Inkling2HttpServer::BatchScheduler {
                             evict_idx(ai);
                             break;
                         }
-                        const int cur_pos = owner.engine_.seq_len();
-                        const int rem_toks = std::min(a.job->max_tokens - a.emitted, slot_cap - cur_pos - 1);
+                        const int cur_pos = owner.engine_.is_fixed_frame()
+                            ? static_cast<int>(owner.engine_.slot_logical_seq_len(0))
+                            : owner.engine_.seq_len();
+                        const int cur_swa = static_cast<int>(owner.engine_.slot_swa_seq_len(0));
+                        const int rem_toks = std::min(a.job->max_tokens - a.emitted, logical_cap - cur_pos - 1);
                         if (rem_toks <= 0) {
                             evict_idx(ai);
                             break;
@@ -1333,7 +1506,7 @@ struct Inkling2HttpServer::BatchScheduler {
                         // history with pending_tok appended for n-gram lookup
                         std::vector<int32_t> ng_hist;
                         const int max_d = std::min(7, rem_toks);
-                        if (max_d >= 2 && cur_pos + 1 + max_d < slot_cap) {
+                        if (max_d >= 2 && cur_pos + 1 + max_d < logical_cap) {
                             int ng = 0;
                             if (owner.cfg_.ngram_draft) {
                                 a.kv_history.push_back(a.pending_tok);
@@ -1346,7 +1519,7 @@ struct Inkling2HttpServer::BatchScheduler {
                                 } else {
                                     int32_t d7[7];
                                     float c7[7];
-                                    int nd = owner.dflash2_->draft_block8(a.pending_tok, cur_pos, d7, c7);
+                                    int nd = owner.dflash2_->draft_block8(a.pending_tok, cur_swa, d7, c7);
                                     int adapt = choose_adaptive_draft_len(c7, std::min(nd, max_d), owner.is_igpu_);
                                     if (adapt >= 2) {
                                         n_draft = adapt;
@@ -1372,7 +1545,7 @@ struct Inkling2HttpServer::BatchScheduler {
                                     const bool use_stoch_q = !is_greedy;
                                     const uint32_t dseed = use_stoch_q ? static_cast<uint32_t>(xorshift64(a.rng)) : 0u;
                                     int nd = owner.dspark_->draft_block8(
-                                        a.pending_tok, cur_pos, d7, c7,
+                                        a.pending_tok, cur_swa, d7, c7,
                                         use_stoch_q ? a.job->temperature : 0.0f,
                                         dseed,
                                         use_stoch_q ? &dspark_stoch : nullptr);
@@ -1476,7 +1649,9 @@ struct Inkling2HttpServer::BatchScheduler {
                                         a.pending_tok = bonus_tok;
                                         if (owner.tok_.is_stop_token(bonus_tok) ||
                                             a.emitted >= a.job->max_tokens ||
-                                            owner.engine_.seq_len() + 1 >= slot_cap) {
+                                            (owner.engine_.is_fixed_frame()
+                                                ? static_cast<int>(owner.engine_.slot_logical_seq_len(0))
+                                                : owner.engine_.seq_len()) + 1 >= logical_cap) {
                                             finished = true;
                                         }
                                     }
@@ -1493,7 +1668,9 @@ struct Inkling2HttpServer::BatchScheduler {
                                 ++a.emitted;
                                 finished = owner.tok_.is_stop_token(tid) ||
                                            a.emitted >= a.job->max_tokens ||
-                                           owner.engine_.seq_len() + 1 >= slot_cap;
+                                           (owner.engine_.is_fixed_frame()
+                                               ? static_cast<int>(owner.engine_.slot_logical_seq_len(0))
+                                               : owner.engine_.seq_len()) + 1 >= logical_cap;
                                 {
                                     std::lock_guard<std::mutex> jlk(a.job->mtx);
                                     a.job->token_q.push_back(tid);
@@ -1558,7 +1735,9 @@ struct Inkling2HttpServer::BatchScheduler {
                         for (int m = 0; m < B; ++m) {
                             auto& a = active[dec_idx[static_cast<size_t>(m)]];
                             const int s = a.slot;
-                            const int pos = owner.engine_.slot_seq_len(s);
+                            const int pos = owner.engine_.is_fixed_frame()
+                                ? static_cast<int>(owner.engine_.slot_swa_seq_len(s))
+                                : owner.engine_.slot_seq_len(s);
                             pre_pos[m] = pos;
                             g_slots[m] = s;
                             if (a.job->temperature > 1e-5f) all_greedy = false;
@@ -1573,12 +1752,15 @@ struct Inkling2HttpServer::BatchScheduler {
                                 auto& a = active[dec_idx[static_cast<size_t>(m)]];
                                 const int s = a.slot;
                                 const int pos = pre_pos[m];
+                                const int log_pos = owner.engine_.is_fixed_frame()
+                                    ? static_cast<int>(owner.engine_.slot_logical_seq_len(s))
+                                    : pos;
                                 const bool is_greedy = (a.job->temperature <= 1e-5f);
                                 int want_k = k_base + (m < k_rem ? 1 : 0);
                                 if (use_kvarn) {
                                     want_k = std::min(want_k, 127 - (pos & 127));
                                 }
-                                const int rem_toks = std::min(a.job->max_tokens - a.emitted, slot_cap - pos - 1);
+                                const int rem_toks = std::min(a.job->max_tokens - a.emitted, logical_cap - log_pos - 1);
                                 want_k = std::max(1, std::min(want_k, rem_toks));
                                 const int max_d = want_k - 1;
 
@@ -1765,7 +1947,9 @@ struct Inkling2HttpServer::BatchScheduler {
                                                 a.pending_tok = bt;
                                                 if (owner.tok_.is_stop_token(bt) ||
                                                     a.emitted >= a.job->max_tokens ||
-                                                    owner.engine_.slot_seq_len(a.slot) + 1 >= slot_cap) {
+                                                    (owner.engine_.is_fixed_frame()
+                                                        ? static_cast<int>(owner.engine_.slot_logical_seq_len(a.slot))
+                                                        : owner.engine_.slot_seq_len(a.slot)) + 1 >= logical_cap) {
                                                     finished = true;
                                                 }
                                             }
@@ -1797,7 +1981,9 @@ struct Inkling2HttpServer::BatchScheduler {
                         a.was_batched = true;
                         sids[m]       = a.slot;
                         cur_toks[m]   = a.pending_tok;
-                        pre_pos_m1[m] = owner.engine_.slot_seq_len(a.slot);
+                        pre_pos_m1[m] = owner.engine_.is_fixed_frame()
+                            ? static_cast<int>(owner.engine_.slot_swa_seq_len(a.slot))
+                            : owner.engine_.slot_seq_len(a.slot);
                         if (a.job->temperature > 1e-5f) all_greedy = false;
                     }
                     try {
@@ -1832,7 +2018,9 @@ struct Inkling2HttpServer::BatchScheduler {
                             ++a.emitted;
                             const bool finished = owner.tok_.is_stop_token(tid) ||
                                                   a.emitted >= a.job->max_tokens ||
-                                                  owner.engine_.slot_seq_len(a.slot) + 1 >= slot_cap;
+                                                  (owner.engine_.is_fixed_frame()
+                                                      ? static_cast<int>(owner.engine_.slot_logical_seq_len(a.slot))
+                                                      : owner.engine_.slot_seq_len(a.slot)) + 1 >= logical_cap;
                             {
                                 std::lock_guard<std::mutex> jlk(a.job->mtx);
                                 ++a.job->batch_steps;
@@ -1969,9 +2157,11 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
     constexpr size_t kExactTail = 512;
     const size_t N = prompt_ids.size();
 
-    auto run_suffix = [&](size_t start_idx) {
+    auto run_suffix = [&](size_t start_idx, bool is_cold_or_restored) {
         const size_t rem = N - start_idx;
-        if (use_photon && rem >= photon_thresh && rem > kExactTail + 256) {
+        const bool warm_photon_ok = !engine_.is_fixed_frame() ||
+            hf::fixed_frame::FixedFrameSlotController::should_allow_warm_photon(start_idx, rem);
+        if (use_photon && warm_photon_ok && rem >= photon_thresh && rem > kExactTail + 256) {
             const size_t raw_mid = rem - kExactTail;
             const size_t mid_len = raw_mid & ~size_t(3);
             const size_t tail_start = start_idx + mid_len;
@@ -1997,7 +2187,23 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
                     engine_.forward(merged_refresh.data(), int(merged_refresh.size()), nullptr);
                 }
             }
-            engine_.forward(prompt_ids.data() + tail_start, int(N - tail_start), logits_out);
+            if (engine_.is_fixed_frame() && (N - tail_start) > 1) {
+                handle_fixed_frame_post_prefill(0, prompt_ids, prompt_text, start_idx, is_cold_or_restored);
+                engine_.forward(prompt_ids.data() + tail_start, int(N - tail_start), logits_out);
+            } else {
+                engine_.forward(prompt_ids.data() + tail_start, int(N - tail_start), logits_out);
+            }
+        } else if (engine_.is_fixed_frame() && rem > 1) {
+            // Rehydrate [recalled] BEFORE the final question tail (up to 512 tokens, matching
+            // Muse-Glimmer & D-Spark's tap window) so every token of the user's question attends
+            // to the recalled passage across all 48 looped layers and ShortConv states.
+            const size_t tail_q = (rem > 64) ? std::min<size_t>(512, std::max<size_t>(64, rem / 4)) : 1;
+            const size_t head_rem = rem - tail_q;
+            if (head_rem > 0) {
+                engine_.forward(prompt_ids.data() + start_idx, int(head_rem), nullptr);
+            }
+            handle_fixed_frame_post_prefill(0, prompt_ids, prompt_text, start_idx, is_cold_or_restored);
+            engine_.forward(prompt_ids.data() + start_idx + head_rem, int(tail_q), logits_out);
         } else {
             engine_.forward(prompt_ids.data() + start_idx, int(rem), logits_out);
         }
@@ -2027,13 +2233,15 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
             std::equal(cached_tokens_.begin(), cached_tokens_.end(), prompt_ids.begin()))
         {
             const size_t hit = cached_tokens_.size();
-            run_suffix(hit);
+            run_suffix(hit, /*is_cold_or_restored=*/false);
             capture_prompt_boundary();
             return hit;
         }
 
         // 2. Snapshot hit (slot 1 = last prefill, slot 0 = system/tools prefix).
-        // Valid iff global KV [0..snap_kv_len-1] is intact (cached_tokens_ also begins with snap_tokens_[s]).
+        // Valid iff global KV [0..snap_kv_len-1] is intact (restore_prefix_snapshot verifies
+        // compaction_count parity for Fixed-Frame so compacted post-prefill snapshots survive
+        // thinking-stripped turns and INK2SESS v3 restarts cleanly!).
         int best_slot = -1;
         size_t best_len = 0;
         for (int s = 0; s < Inkling2Engine::NUM_PREFIX_SNAPS; ++s) {
@@ -2049,10 +2257,9 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
                 best_len = st.size();
             }
         }
-        if (best_slot >= 0) {
-            engine_.restore_prefix_snapshot(best_slot);
+        if (best_slot >= 0 && engine_.restore_prefix_snapshot(best_slot)) {
             cached_has_photon_ = snap_has_photon_[best_slot];
-            run_suffix(best_len);
+            run_suffix(best_len, /*is_cold_or_restored=*/false);
             // Advance slot 1 across multi-turn conversations (even when clients strip thinking
             // between turns), while avoiding clobbering a long session with a short sidecar request.
             const bool is_short_sidecar = (best_slot == 0 && snap_tokens_[1].size() >= 1024 && N * 2 < snap_tokens_[1].size());
@@ -2065,8 +2272,9 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
         // 2a. Host-RAM LRU prefix snapshot cache (instant ~10ms PCIe restore across side-probes & multi-agent threads)
         if (host_cache_) {
             uint64_t best_host_id = 0;
+            const int host_max_kv = engine_.is_fixed_frame() ? engine_.slot_kv_cap() : engine_.max_seq_len();
             auto best_host = host_cache_->find_best_prefix(
-                prompt_ids, engine_.max_seq_len(), /*allow_photon=*/true, &best_host_id);
+                prompt_ids, host_max_kv, /*allow_photon=*/true, &best_host_id);
 
             // Stash outgoing live slot 0 before overwriting VRAM (protecting `best_host_id` from eviction).
             if (cached_tokens_.size() >= 512 && cached_kv_len_ > 0 && cached_kv_len_ == engine_.seq_len()) {
@@ -2079,6 +2287,8 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
             if (best_host && engine_.restore_slot_snapshot(0, *best_host)) {
                 if (dspark_) dspark_->reset();
                 if (dflash2_) dflash2_->reset();
+                ff_ctrl_.reset_slot(0);
+                slot_bloom_[0].clear();
                 cached_tokens_ = best_host->raw_tokens;
                 cached_kv_len_ = best_host->kv_len;
                 cached_has_photon_ = best_host->has_photon_bias;
@@ -2088,7 +2298,7 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
                     snap_has_photon_[s] = false;
                 }
                 const size_t hit = cached_tokens_.size();
-                run_suffix(hit);
+                run_suffix(hit, /*is_cold_or_restored=*/true);
                 capture_prompt_boundary();
                 return hit;
             }
@@ -2163,9 +2373,11 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
                 {
                     if (dspark_) dspark_->reset();
                     if (dflash2_) dflash2_->reset();
+                    ff_ctrl_.reset_slot(0);
+                    slot_bloom_[0].clear();
                     cached_tokens_ = std::move(loaded_toks);
                     cached_kv_len_ = engine_.seq_len();
-                    cached_has_photon_ = (cached_tokens_.size() != size_t(cached_kv_len_));
+                    cached_has_photon_ = !engine_.is_fixed_frame() && (cached_tokens_.size() != size_t(cached_kv_len_));
                     for (int s = 0; s < Inkling2Engine::NUM_PREFIX_SNAPS; ++s) {
                         snap_tokens_[s] = std::move(loaded_snaps[s]);
                         snap_kv_len_[s] = static_cast<int>(snap_tokens_[s].size());
@@ -2173,7 +2385,7 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
                     }
                     const size_t hit = cached_tokens_.size();
                     std::printf("[Inkling2Session] Restored disk slot %d (%zu cached tokens)\n", hit_slot, hit);
-                    run_suffix(hit);
+                    run_suffix(hit, /*is_cold_or_restored=*/true);
                     capture_prompt_boundary();
                     return hit;
                 }
@@ -2185,6 +2397,8 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
     engine_.reset_cache();
     if (dspark_) dspark_->reset();
     if (dflash2_) dflash2_->reset();
+    ff_ctrl_.reset_slot(0);
+    slot_bloom_[0].clear();
     cached_tokens_.clear();
     cached_kv_len_ = 0;
     cached_has_photon_ = false;
@@ -2210,7 +2424,7 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
     if (use_photon && N >= photon_thresh && N > sys_toks + kExactTail + 256) {
         const size_t prefix_len = (sys_toks > 0) ? sys_toks : 64;
         engine_.forward(prompt_ids.data(), int(prefix_len), nullptr);
-        if (sys_toks > 0) {
+        if (sys_toks > 0 && !engine_.slot_is_compacted(0)) {
             engine_.save_prefix_snapshot(0);
             snap_tokens_[0].assign(prompt_ids.begin(), prompt_ids.begin() + sys_toks);
             snap_kv_len_[0] = engine_.seq_len();
@@ -2222,26 +2436,28 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
                 }
             }
         }
-        run_suffix(prefix_len);
+        run_suffix(prefix_len, /*is_cold_or_restored=*/true);
         capture_prompt_boundary();
         return 0;
     }
 
     if (sys_toks > 0) {
         engine_.forward(prompt_ids.data(), int(sys_toks), nullptr);
-        engine_.save_prefix_snapshot(0);
-        snap_tokens_[0].assign(prompt_ids.begin(), prompt_ids.begin() + sys_toks);
-        snap_kv_len_[0] = engine_.seq_len();
-        snap_has_photon_[0] = false;
+        if (!engine_.slot_is_compacted(0)) {
+            engine_.save_prefix_snapshot(0);
+            snap_tokens_[0].assign(prompt_ids.begin(), prompt_ids.begin() + sys_toks);
+            snap_kv_len_[0] = engine_.seq_len();
+            snap_has_photon_[0] = false;
+        }
         if (host_cache_ && sys_toks >= 512) {
             auto ssnap = std::make_shared<Inkling2Engine::SlotHostSnapshot>();
             if (engine_.capture_slot_snapshot(0, snap_tokens_[0], false, *ssnap)) {
                 host_cache_->insert(std::move(ssnap), /*is_prompt_boundary=*/true);
             }
         }
-        engine_.forward(prompt_ids.data() + sys_toks, int(N - sys_toks), logits_out);
+        run_suffix(sys_toks, /*is_cold_or_restored=*/true);
     } else {
-        engine_.forward(prompt_ids.data(), int(N), logits_out);
+        run_suffix(0, /*is_cold_or_restored=*/true);
     }
     capture_prompt_boundary();
     return 0;
@@ -2482,11 +2698,12 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
     bool is_anthropic,
     bool is_stream)
 {
+    const int eff_slot_cap = engine_.is_fixed_frame() ? engine_.max_seq_len() : engine_.slot_kv_cap();
     const bool can_batch = (scheduler_ != nullptr) &&
                            (engine_.max_batch_slots() > 1) &&
                            (params.think_budget < 0) &&
                            params.forced_after_think.empty() &&
-                           (static_cast<int>(prompt_ids.size()) + params.max_tokens + 16 <= engine_.slot_kv_cap());
+                           (static_cast<int>(prompt_ids.size()) + params.max_tokens + 16 <= eff_slot_cap);
 
     std::unique_lock<std::mutex> lk(gen_mtx_, std::defer_lock);
     bool use_batch_direct = false;
@@ -2510,11 +2727,12 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
     if (use_batch_direct) {
         Inkling2GenResult res;
         const auto t0 = std::chrono::steady_clock::now();
-        const int max_tokens = std::max(1, std::min(params.max_tokens, engine_.slot_kv_cap() - int(prompt_ids.size()) - 1));
+        const int max_tokens = std::max(1, std::min(params.max_tokens, eff_slot_cap - int(prompt_ids.size()) - 1));
         res.gen_ids.reserve(size_t(max_tokens));
 
         auto job = std::make_shared<Ink2BatchJob>();
         job->prompt_ids  = prompt_ids;
+        job->prompt_text = prompt_text;
         job->temperature = params.temperature;
         job->top_p       = params.top_p;
         job->top_k       = params.top_k;
@@ -2646,7 +2864,10 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
     const auto t_prefill = std::chrono::steady_clock::now();
     telemetry_.mark_prefill_done(res.prefix_hit, 0);
 
-    const int remaining_ctx = std::max(0, engine_.max_seq_len() - engine_.seq_len() - 1);
+    const int cur_logical = engine_.is_fixed_frame()
+        ? static_cast<int>(engine_.slot_logical_seq_len(0))
+        : engine_.seq_len();
+    const int remaining_ctx = std::max(0, engine_.max_seq_len() - cur_logical - 1);
     const int max_tokens = std::min(std::max(1, params.max_tokens), remaining_ctx);
     res.gen_ids.reserve(size_t(max_tokens));
     std::vector<int32_t> history = prompt_ids;
@@ -2759,9 +2980,12 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
 
         // Dynamic mid-flight handoff: if another concurrent request arrived while we hold slot 0,
         // seamlessly hand off live slot 0 to BatchScheduler so all active requests batch together!
+        const int cur_handoff_pos = engine_.is_fixed_frame()
+            ? static_cast<int>(engine_.slot_logical_seq_len(0))
+            : engine_.seq_len();
         if (can_batch && !cached_has_photon_ && scheduler_->has_pending() &&
             exclusive_waiters_.load(std::memory_order_acquire) == 0 &&
-            engine_.seq_len() + (max_tokens - int(res.gen_ids.size())) + 8 <= engine_.slot_kv_cap()) {
+            cur_handoff_pos + (max_tokens - int(res.gen_ids.size())) + 8 <= eff_slot_cap) {
             auto job = std::make_shared<Ink2BatchJob>();
             job->adopted_slot0       = true;
             job->adopted_pending_tok = pending_tok;
@@ -2865,7 +3089,7 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                 } else {
                     int32_t d7[7];
                     float c7[7];
-                    int nd = dflash2_->draft_block8(pending_tok, engine_.seq_len(), d7, c7);
+                    int nd = dflash2_->draft_block8(pending_tok, static_cast<int>(engine_.slot_swa_seq_len(0)), d7, c7);
                     int adapt = choose_adaptive_draft_len(c7, std::min(nd, max_d), is_igpu_);
                     if (adapt >= 2) {
                         n_draft = adapt;
@@ -2894,7 +3118,7 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                     const bool use_stoch_q = (!is_greedy);
                     const uint32_t dseed = use_stoch_q ? static_cast<uint32_t>(xorshift64(rng)) : 0u;
                     int nd = dspark_->draft_block8(
-                        pending_tok, engine_.seq_len(), d7, c7,
+                        pending_tok, static_cast<int>(engine_.slot_swa_seq_len(0)), d7, c7,
                         use_stoch_q ? params.temperature : 0.0f,
                         dseed,
                         use_stoch_q ? &dspark_stoch : nullptr);
@@ -2913,6 +3137,7 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                             return (Inkling2Engine::MAX_VERIFY_K >= 9);
                         }();
                         if (ink2_tree_en && (1 + n_draft) < Inkling2Engine::MAX_VERIFY_K &&
+                            !engine_.slot_is_compacted(0) &&
                             engine_.kvarn_mode() == kvarn::KVarNMode::OFF &&
                             engine_.seq_len() + 2 + n_draft <= engine_.max_seq_len()) {
                             float reach = 1.0f;
@@ -3146,6 +3371,7 @@ void Inkling2HttpServer::run() {
     } sched_stop_guard{scheduler_};
 
     auto kv_mode_name = [this]() -> const char* {
+        if (engine_.is_fixed_frame()) return "fixed-frame";
         if (engine_.kvarn_mode() == kvarn::KVarNMode::K4V4) return "kvarn-k4v4";
         if (engine_.kvarn_mode() == kvarn::KVarNMode::K4V2) return "kvarn-k4v2";
         return engine_.int8_global_kv() ? "int8" : "bf16";
@@ -3192,9 +3418,21 @@ void Inkling2HttpServer::run() {
                 {"weights_mib", 0.0}
             }},
             {"context", {
-                {"seq_len", engine_.seq_len()},
+                {"seq_len", engine_.is_fixed_frame() ? engine_.slot_logical_seq_len(0) : static_cast<int64_t>(engine_.seq_len())},
                 {"max_context", engine_.max_seq_len()}
             }},
+            {"fixed_frame", engine_.is_fixed_frame()
+                ? nlohmann::json{
+                    {"enabled", true},
+                    {"frame_cap", engine_.fixed_frame_config().frame_cap()},
+                    {"phys_pos", engine_.seq_len()},
+                    {"logical_pos", engine_.slot_logical_seq_len(0)},
+                    {"compactions", engine_.total_compactions()},
+                    {"evicted_tokens", engine_.total_evicted_tokens()},
+                    {"bloom_hits", bloom_hits_.load(std::memory_order_relaxed)},
+                    {"bloom_false_positives", bloom_fp_.load(std::memory_order_relaxed)}
+                }
+                : nlohmann::json{{"enabled", false}}},
             {"prefix_ring", host_cache_ ? host_cache_->stats_json() : nlohmann::json{{"enabled", false}}},
             {"host_prefix_cache", host_cache_ ? host_cache_->stats_json() : nlohmann::json{{"enabled", false}}},
             {"totals", {

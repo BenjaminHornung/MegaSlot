@@ -993,6 +993,109 @@ inline std::string classify_prefix_miss_reason(
     return "mismatch_at_" + std::to_string(raw_lcp);
 }
 
+struct MediaOmitAlignment {
+    bool matched = false;
+    size_t hist_end = 0;    // position in `hist` to rewind the GPU slot to
+    size_t prompt_end = 0;  // corresponding position in `prompt` (effective prefix_hit)
+    int64_t delta = 0;      // prompt_end - hist_end (< 0, net tokens removed by media omission)
+};
+
+// Detects client-side historical image/video pruning (e.g. OMP's `[1 image omitted: provider]`)
+// in fixed-frame mode: an older visual block well before the SWA window was replaced by a short
+// text stub while the entire recent verbatim tail (`verify_tail` >= 4,096 tokens, >= 2x SWA)
+// remains bit-for-bit identical (shifted left by `delta < 0`).
+inline MediaOmitAlignment find_media_omission_suffix_alignment(
+    const std::vector<int64_t>& hist,
+    const std::vector<int64_t>& prompt,
+    size_t raw_lcp,
+    int vocab_size,
+    size_t ck_raw = 0,
+    size_t min_prefix_tokens = 1024,
+    size_t verify_tail = 4096,
+    size_t max_shift = 16384)
+{
+    MediaOmitAlignment res;
+    constexpr size_t kProbeLen = 64;
+    if (vocab_size <= 0 || raw_lcp < min_prefix_tokens ||
+        hist.size() <= raw_lcp + verify_tail || prompt.size() <= min_prefix_tokens + verify_tail) {
+        return res;
+    }
+    // Verify the deleted span starting at raw_lcp actually contains synthetic visual token IDs
+    // (tid < 0 || tid >= vocab_size), so ordinary text edits never trigger suffix alignment.
+    const size_t scan_end = std::min(hist.size(), raw_lcp + 512);
+    size_t vis_cnt = 0;
+    for (size_t i = raw_lcp; i < scan_end; ++i) {
+        if (hist[i] < 0 || hist[i] >= static_cast<int64_t>(vocab_size)) {
+            if (++vis_cnt >= 16) break;
+        }
+    }
+    if (vis_cnt < 16) return res;
+
+    auto try_anchor = [&](size_t anchor_h) -> bool {
+        if (anchor_h < raw_lcp + verify_tail || anchor_h > hist.size() || anchor_h < kProbeLen) {
+            return false;
+        }
+        const size_t lo_p = (anchor_h > max_shift)
+            ? std::max(raw_lcp + verify_tail, anchor_h - max_shift)
+            : (raw_lcp + verify_tail);
+        if (anchor_h <= 16 || prompt.size() <= 1) return false;
+        const size_t hi_p = std::min(prompt.size() - 1, anchor_h - 16);
+        if (hi_p < lo_p || hi_p < kProbeLen) return false;
+
+        const int64_t* probe = hist.data() + (anchor_h - kProbeLen);
+        const int64_t p_first = probe[0];
+        const int64_t p_last = probe[kProbeLen - 1];
+        for (size_t p = hi_p; p >= lo_p; --p) {
+            if (prompt[p - 1] == p_last && prompt[p - kProbeLen] == p_first) {
+                bool probe_ok = true;
+                for (size_t k = 1; k + 1 < kProbeLen; ++k) {
+                    if (prompt[p - kProbeLen + k] != probe[k]) {
+                        probe_ok = false;
+                        break;
+                    }
+                }
+                if (!probe_ok) {
+                    if (p == lo_p) break;
+                    continue;
+                }
+                // Verify the full `verify_tail` tokens immediately preceding `anchor_h`.
+                bool tail_ok = true;
+                for (size_t k = kProbeLen; k < verify_tail; ++k) {
+                    if (prompt[p - 1 - k] != hist[anchor_h - 1 - k]) {
+                        tail_ok = false;
+                        break;
+                    }
+                }
+                if (!tail_ok) {
+                    if (p == lo_p) break;
+                    continue;
+                }
+                const int64_t delta = static_cast<int64_t>(p) - static_cast<int64_t>(anchor_h);
+                size_t h_end = anchor_h;
+                size_t p_end = p;
+                while (h_end < hist.size() && p_end + 1 < prompt.size() &&
+                       hist[h_end] == prompt[p_end]) {
+                    ++h_end;
+                    ++p_end;
+                }
+                res.matched = true;
+                res.hist_end = h_end;
+                res.prompt_end = p_end;
+                res.delta = delta;
+                return true;
+            }
+            if (p == lo_p) break;
+        }
+        return false;
+    };
+
+    if (ck_raw >= raw_lcp + verify_tail && ck_raw <= hist.size() && try_anchor(ck_raw)) {
+        return res;
+    }
+    (void)try_anchor(hist.size());
+    return res;
+}
+
 // Detect degenerate periodic token loops at the tail of `ids` (periods 1..16):
 // - Period 1: >= 12 identical tokens in a row (avoids false positives on normal indentation)
 // - Period 2: >= 10 alternating tokens (5 full cycles, e.g. `.\n\n` x 5)

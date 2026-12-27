@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fixed_frame_controller.hpp"
 #include "http_server.hpp"
 #include "inkling2_chat.hpp"
 #include "inkling2_dflash2.cuh"
@@ -90,6 +91,16 @@ private:
 
     void update_cached_tokens(const std::vector<int32_t>& history);
 
+    // Fixed-Frame [recalled] band & WholeSymbolBloom helpers (delegates to shared FixedFrameSlotController).
+    int find_sys_end(const std::vector<int32_t>& prompt_ids) const;
+    void pin_fixed_frame_subband1(int slot, const std::string& prompt_text);
+    void handle_fixed_frame_post_prefill(
+        int slot,
+        const std::vector<int32_t>& prompt_ids,
+        const std::string& prompt_text,
+        size_t hit_lcp,
+        bool is_cold_or_restored);
+
     // Unified speculative + thinking-budget generation loop (acquires gen_mtx_).
     // `on_token(tok_id)` returns false to abort generation immediately on client disconnect.
     Inkling2GenResult run_generation_loop(
@@ -144,7 +155,12 @@ private:
     int32_t tok_tool_  = -1;
     int32_t tok_end_msg_ = -1;
     int32_t tok_model_ = -1;
+    int32_t tok_user_  = -1;
     std::vector<int32_t> forced_close_think_;
+    hf::fixed_frame::FixedFrameSlotController ff_ctrl_;
+    std::vector<hf::WholeSymbolBloom> slot_bloom_;
+    std::atomic<uint64_t> bloom_hits_{0};
+    std::atomic<uint64_t> bloom_fp_{0};
     struct BatchScheduler;
     std::unique_ptr<BatchScheduler> scheduler_;
     struct DiskWriter;

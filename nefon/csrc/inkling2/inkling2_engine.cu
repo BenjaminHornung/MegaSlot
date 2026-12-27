@@ -82,8 +82,22 @@ void Inkling2Engine::release() {
     }
     max_batch_slots_ = 1;
     slot_kv_cap_ = 0;
-    for (int s = 0; s < MAX_BATCH_SLOTS; ++s) slot_pos_[s] = 0;
+    for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
+        slot_pos_[s] = 0;
+        slot_cursors_[s].reset();
+        slot_compaction_count_[s] = 0;
+    }
     active_prefill_slot_ = 0;
+    use_fixed_frame_ = false;
+    n_global_layers_ = 0;
+    ff_layer_stride_tokens_ = 0;
+    d_ff_global_k_ = nullptr;
+    d_ff_global_v_ = nullptr;
+    d_ff_gist_mass_ = nullptr;
+    d_swa_pos_ = nullptr;
+    d_batch_swa_pos_ = nullptr;
+    ff_total_compactions_ = 0;
+    ff_total_evicted_tokens_ = 0;
     if (decode_graph_exec_) {
         (void)cudaGraphExecDestroy(decode_graph_exec_);
         decode_graph_exec_ = nullptr;
@@ -128,23 +142,38 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     const int T = opts_.max_chunk_tokens;
 
     // Allocate per-logical-layer KV caches and conv states (48 logical layers)
-    if (opts_.kvarn_mode == kvarn::KVarNMode::OFF) {
-        if (const char* env_kv = std::getenv("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
-            kvarn::KVarNMode parsed = kvarn::KVarNMode::OFF;
-            if (kvarn::parse_kvarn_mode(env_kv, parsed)) {
-                opts_.kvarn_mode = parsed;
-            }
-        }
-    }
-    if (const char* env_bf16_kv = std::getenv("NEFON_INK2_BF16_KV"); env_bf16_kv && env_bf16_kv[0] == '1') {
+    const char* env_ff = std::getenv("NEFON_FIXED_FRAME_KV");
+    const bool ff_explicit_off = (env_ff != nullptr && env_ff[0] != '\0' && std::atoi(env_ff) == 0);
+    use_fixed_frame_ = !ff_explicit_off &&
+                       (opts_.fixed_frame_kv || hf::fixed_frame::fixed_frame_env_enabled()) &&
+                       (D == 128);
+    if (use_fixed_frame_) {
         opts_.int8_global_kv = false;
         opts_.kvarn_mode = kvarn::KVarNMode::OFF;
-    }
-    sparse_global_kv_ = true;
-    if (const char* env_sp = std::getenv("NEFON_INK2_SPARSE_KV"); env_sp && env_sp[0] == '0') {
         sparse_global_kv_ = false;
+    } else {
+        if (opts_.kvarn_mode == kvarn::KVarNMode::OFF) {
+            if (const char* env_kv = std::getenv("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
+                kvarn::KVarNMode parsed = kvarn::KVarNMode::OFF;
+                if (kvarn::parse_kvarn_mode(env_kv, parsed)) {
+                    opts_.kvarn_mode = parsed;
+                }
+            }
+        }
+        if (const char* env_bf16_kv = std::getenv("NEFON_INK2_BF16_KV"); env_bf16_kv && env_bf16_kv[0] == '1') {
+            opts_.int8_global_kv = false;
+            opts_.kvarn_mode = kvarn::KVarNMode::OFF;
+        }
+        sparse_global_kv_ = true;
+        if (const char* env_sp = std::getenv("NEFON_INK2_SPARSE_KV"); env_sp && env_sp[0] == '0') {
+            sparse_global_kv_ = false;
+        }
     }
-    const bool use_kvarn_global = (opts_.kvarn_mode != kvarn::KVarNMode::OFF) && (D == 128);
+    const bool use_kvarn_global = !use_fixed_frame_ && (opts_.kvarn_mode != kvarn::KVarNMode::OFF) && (D == 128);
+    n_global_layers_ = 0;
+    for (const auto& sl : schedule_) {
+        if (!sl.is_local) ++n_global_layers_;
+    }
     {
         int req_batch = opts_.max_batch_slots;
         if (req_batch == 0) {
@@ -152,23 +181,62 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
                 req_batch = std::atoi(env_mb);
             }
         }
-        const bool batch_supported = (use_kvarn_global || opts_.int8_global_kv) && (D == 128) && (opts_.max_seq_len >= 4096);
+        const bool batch_supported = (use_kvarn_global || opts_.int8_global_kv || use_fixed_frame_) &&
+                                     (D == 128) && (opts_.max_seq_len >= 4096);
         if (!batch_supported) {
             max_batch_slots_ = 1;
         } else {
             if (req_batch == 0) {
                 cudaDeviceProp prop{};
                 (void)cudaGetDeviceProperties(&prop, opts_.device_id);
-                req_batch = (prop.integrated == 0 && opts_.max_seq_len >= 8192) ? 4 : 1;
+                if (use_fixed_frame_) {
+                    req_batch = (prop.integrated == 0 && opts_.max_seq_len >= 8192) ? 2 : 1;
+                } else {
+                    req_batch = (prop.integrated == 0 && opts_.max_seq_len >= 8192) ? 4 : 1;
+                }
             }
             max_batch_slots_ = std::clamp(req_batch, 1, MAX_BATCH_SLOTS);
-            const int slot_align = use_kvarn_global ? 128 : 64;
-            const int per_slot = (opts_.max_seq_len / max_batch_slots_) & ~(slot_align - 1);
-            if (per_slot < 1024) max_batch_slots_ = 1;
+            if (!use_fixed_frame_) {
+                const int slot_align = use_kvarn_global ? 128 : 64;
+                const int per_slot = (opts_.max_seq_len / max_batch_slots_) & ~(slot_align - 1);
+                if (per_slot < 1024) max_batch_slots_ = 1;
+            }
         }
-        const int slot_align = use_kvarn_global ? 128 : 64;
-        slot_kv_cap_ = (max_batch_slots_ > 1) ? ((opts_.max_seq_len / max_batch_slots_) & ~(slot_align - 1)) : opts_.max_seq_len;
-        for (int s = 0; s < MAX_BATCH_SLOTS; ++s) slot_pos_[s] = 0;
+        if (use_fixed_frame_) {
+            ff_cfg_ = hf::fixed_frame::FixedFrameConfig::from_env(opts_.fixed_frame_cfg);
+            const size_t kv_page_bytes_128tok =
+                128ULL * static_cast<size_t>(std::max(1, n_global_layers_)) *
+                2ULL * static_cast<size_t>(H_kv) * static_cast<size_t>(D) * sizeof(__nv_bfloat16);
+            // Reserve non-global-KV arena allocations (SWA rings, conv states, chunk scratch, snaps)
+            // before auto-tiering; auto_tier_for_vram adds its own 1.0..2.0 GiB drafter/headroom margin.
+            const int n_swa = static_cast<int>(schedule_.size()) - n_global_layers_;
+            const size_t swa_ring_per_slot =
+                static_cast<size_t>(n_swa) * 2ULL *
+                static_cast<size_t>(cfg.sliding_window_size + std::max(opts_.max_chunk_tokens, 2048)) *
+                static_cast<size_t>(H_kv) * static_cast<size_t>(D) * sizeof(__nv_bfloat16);
+            const size_t non_kv_reserve =
+                static_cast<size_t>(max_batch_slots_ + NUM_PREFIX_SNAPS) * swa_ring_per_slot + (512ULL << 20);
+            const size_t avail_for_kv = (arena_.capacity() > arena_.used() + non_kv_reserve)
+                ? (arena_.capacity() - arena_.used() - non_kv_reserve) : 0ULL;
+            if (hf::fixed_frame::FixedFrameConfig::auto_tier_for_vram(
+                    ff_cfg_, avail_for_kv, max_batch_slots_, kv_page_bytes_128tok)) {
+                std::printf("[Inkling2Engine] Fixed-Frame auto-tiered to %d tok/slot "
+                            "(anchor=%d gist=%d recalled=%d bridge=%d window=%d, slots=%d, avail=%.2f GiB)\n",
+                            ff_cfg_.frame_cap(), ff_cfg_.anchor_cap, ff_cfg_.gist_cap,
+                            ff_cfg_.recalled_cap, ff_cfg_.bridge_cap, ff_cfg_.window_cap,
+                            max_batch_slots_, double(avail_for_kv) / (1024.0 * 1024.0 * 1024.0));
+            }
+            slot_kv_cap_ = ff_cfg_.frame_cap();
+            ff_layer_stride_tokens_ = static_cast<size_t>(max_batch_slots_) * static_cast<size_t>(slot_kv_cap_);
+        } else {
+            const int slot_align = use_kvarn_global ? 128 : 64;
+            slot_kv_cap_ = (max_batch_slots_ > 1) ? ((opts_.max_seq_len / max_batch_slots_) & ~(slot_align - 1)) : opts_.max_seq_len;
+        }
+        for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
+            slot_pos_[s] = 0;
+            slot_cursors_[s].reset();
+            slot_compaction_count_[s] = 0;
+        }
     }
     const int kvarn_v_bits = (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
     const kvarn::KVarNTileLayout kvarn_layout = kvarn::KVarNTileLayout::make(128, 4, kvarn_v_bits);
@@ -177,20 +245,41 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
         d_kvarn_rot_scratch_ = arena_.alloc_typed<float>(
             (size_t)kvarn_max_batch_tiles_ * H_kv * kvarn::KVARN_GROUP * D, "kvarn_rot_scratch");
     }
+    if (use_fixed_frame_) {
+        const size_t ff_kv_elems = static_cast<size_t>(n_global_layers_) * ff_layer_stride_tokens_ *
+                                   static_cast<size_t>(H_kv) * static_cast<size_t>(D);
+        d_ff_global_k_ = arena_.alloc_typed<__nv_bfloat16>(ff_kv_elems, "ff_global_k");
+        d_ff_global_v_ = arena_.alloc_typed<__nv_bfloat16>(ff_kv_elems, "ff_global_v");
+        const size_t ff_mass_elems = static_cast<size_t>(max_batch_slots_) *
+                                     static_cast<size_t>(n_global_layers_) *
+                                     static_cast<size_t>(H_kv) *
+                                     static_cast<size_t>(ff_cfg_.gist_cap);
+        d_ff_gist_mass_ = arena_.alloc_typed<float>(ff_mass_elems, "ff_gist_mass");
+    }
     logical_states_.resize(schedule_.size());
+    int ff_global_idx = 0;
     for (size_t idx = 0; idx < schedule_.size(); ++idx) {
         const auto& sl = schedule_[idx];
         auto& st = logical_states_[idx];
         st.physical_idx = sl.phys_layer;
         st.is_global    = !sl.is_local;
         st.use_kvarn_kv = st.is_global && use_kvarn_global;
-        st.use_int8_kv  = st.is_global && !st.use_kvarn_kv && opts_.int8_global_kv && (D == 128);
-        // SWA ring must hold `sliding_window_size + max_chunk_tokens` so writing a chunk of up to
-        // `max_chunk_tokens` tokens never overwrites keys still inside query 0's sliding window.
-        st.cache_slots  = st.is_global ? opts_.max_seq_len : (cfg.sliding_window_size + opts_.max_chunk_tokens);
+        st.use_int8_kv  = st.is_global && !st.use_kvarn_kv && !use_fixed_frame_ && opts_.int8_global_kv && (D == 128);
+        // SWA ring must hold `sliding_window_size + max(max_chunk_tokens, recalled_cap)` so writing a chunk
+        // or rehydrating [recalled] never overwrites keys still inside the live sliding window.
+        const int swa_extra = use_fixed_frame_
+            ? std::max(opts_.max_chunk_tokens, ff_cfg_.recalled_cap)
+            : opts_.max_chunk_tokens;
+        st.cache_slots  = st.is_global
+            ? (use_fixed_frame_ ? slot_kv_cap_ : opts_.max_seq_len)
+            : (cfg.sliding_window_size + swa_extra);
 
         const size_t kv_elems = (size_t)st.cache_slots * H_kv * D;
-        if (st.use_kvarn_kv) {
+        if (st.is_global && use_fixed_frame_) {
+            const size_t layer_off = static_cast<size_t>(ff_global_idx++) * ff_layer_stride_tokens_ * H_kv * D;
+            st.k_cache = d_ff_global_k_ + layer_off;
+            st.v_cache = d_ff_global_v_ + layer_off;
+        } else if (st.use_kvarn_kv) {
             const size_t slot_mult = (max_batch_slots_ > 1) ? (size_t)max_batch_slots_ : 1ULL;
             const int per_slot_tiles = (max_batch_slots_ > 1)
                 ? (slot_kv_cap_ >> 7)
@@ -240,9 +329,11 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     const int batch_vec_cap = std::max(MAX_BATCH_SLOTS, MAX_VERIFY_K);
     d_token_ids_      = arena_.alloc_typed<int32_t>(T, "token_ids");
     d_cur_pos_        = arena_.alloc_typed<int32_t>(1, "cur_pos");
+    d_swa_pos_        = arena_.alloc_typed<int32_t>(1, "swa_pos");
     d_branch_b_spec_  = arena_.alloc_typed<int32_t>(1, "branch_b_spec");
     d_batch_slot_ids_ = arena_.alloc_typed<int32_t>(batch_vec_cap, "batch_slot_ids");
     d_batch_pos_      = arena_.alloc_typed<int32_t>(batch_vec_cap, "batch_pos");
+    d_batch_swa_pos_  = arena_.alloc_typed<int32_t>(batch_vec_cap, "batch_swa_pos");
     d_group_slots_    = arena_.alloc_typed<int32_t>(MAX_BATCH_SLOTS, "group_slots");
     d_group_offs_     = arena_.alloc_typed<int32_t>(MAX_BATCH_SLOTS, "group_offs");
     d_group_lens_     = arena_.alloc_typed<int32_t>(MAX_BATCH_SLOTS, "group_lens");
@@ -285,7 +376,8 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     const int attn_split_max_m = std::max(MAX_VERIFY_K, 16);
     d_attn_split_    = arena_.alloc_typed<float>((size_t)attn_split_max_m * H_q * attn_max_splits_ * 130, "attn_split");
     d_sparse_blocks_ = arena_.alloc_typed<int32_t>((size_t)H_kv * 128, "sparse_blocks");
-    d_kv_logit_bias_ = arena_.alloc_typed<float>((size_t)opts_.max_seq_len, "kv_logit_bias");
+    const size_t bias_elems = use_fixed_frame_ ? ff_layer_stride_tokens_ : (size_t)opts_.max_seq_len;
+    d_kv_logit_bias_ = arena_.alloc_typed<float>(bias_elems, "kv_logit_bias");
     d_gate_out_  = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H_q * D, "gate_out");
     d_proj_bf16_ = arena_.alloc_typed<__nv_bfloat16>((size_t)T * H, "proj_bf16");
     d_sconv_bf16_= arena_.alloc_typed<__nv_bfloat16>((size_t)T * H, "sconv_bf16");
@@ -381,9 +473,11 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     // Inkling2Engine itself performs zero allocations after init().
     reset_cache();
 
-    const char* kv_label = use_kvarn_global
-        ? kvarn::kvarn_mode_name(opts_.kvarn_mode)
-        : (opts_.int8_global_kv ? "INT8" : "BF16");
+    const char* kv_label = use_fixed_frame_
+        ? "FIXED-FRAME-BF16"
+        : (use_kvarn_global
+            ? kvarn::kvarn_mode_name(opts_.kvarn_mode)
+            : (opts_.int8_global_kv ? "INT8" : "BF16"));
     std::printf("[Inkling2Engine] Ready. Total arena used: %.2f GiB / %.2f GiB (max_seq=%d, chunk=%d, global_kv=%s, max_batch=%d, slot_cap=%d)\n",
                 double(arena_.used()) / (1024.0 * 1024.0 * 1024.0),
                 double(arena_.capacity()) / (1024.0 * 1024.0 * 1024.0),
@@ -401,10 +495,17 @@ void Inkling2Engine::reset_cache() {
         HF_CUDA_CHECK(cudaMemsetAsync(st.attn_conv_state, 0, h_conv_bytes, stream_));
         HF_CUDA_CHECK(cudaMemsetAsync(st.mlp_conv_state, 0, h_conv_bytes, stream_));
     }
-    HF_CUDA_CHECK(cudaMemsetAsync(d_kv_logit_bias_, 0, (size_t)opts_.max_seq_len * sizeof(float), stream_));
+    const size_t slot0_bias_len = use_fixed_frame_ ? static_cast<size_t>(slot_kv_cap_) : static_cast<size_t>(opts_.max_seq_len);
+    HF_CUDA_CHECK(cudaMemsetAsync(d_kv_logit_bias_, 0, slot0_bias_len * sizeof(float), stream_));
+    if (use_fixed_frame_ && d_ff_gist_mass_) {
+        const int wells_per_slot = n_global_layers_ * cfg.num_key_value_heads * ff_cfg_.gist_cap;
+        hf::fixed_frame::launch_fixed_frame_init_mass(d_ff_gist_mass_, wells_per_slot, stream_);
+    }
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     cur_pos_ = 0;
     slot_pos_[0] = 0;
+    slot_cursors_[0].reset();
+    slot_compaction_count_[0] = 0;
 }
 
 void Inkling2Engine::reset_slot(int slot) {
@@ -425,10 +526,178 @@ void Inkling2Engine::reset_slot(int slot) {
         HF_CUDA_CHECK(cudaMemsetAsync(st.mlp_conv_state + (size_t)slot * h_conv_elems, 0, h_conv_elems * sizeof(float), stream_));
     }
     slot_pos_[slot] = 0;
-    if (d_kv_logit_bias_ && max_batch_slots_ > 1) {
+    slot_cursors_[slot].reset();
+    slot_compaction_count_[slot] = 0;
+    if (d_kv_logit_bias_ && (use_fixed_frame_ || max_batch_slots_ > 1)) {
+        const size_t bias_cap = use_fixed_frame_ ? ff_layer_stride_tokens_ : (size_t)opts_.max_seq_len;
         const size_t bias_off = (size_t)slot * (size_t)slot_kv_cap_;
-        if (bias_off + (size_t)slot_kv_cap_ <= (size_t)opts_.max_seq_len) {
+        if (bias_off + (size_t)slot_kv_cap_ <= bias_cap) {
             HF_CUDA_CHECK(cudaMemsetAsync(d_kv_logit_bias_ + bias_off, 0, (size_t)slot_kv_cap_ * sizeof(float), stream_));
+        }
+    }
+    if (use_fixed_frame_ && d_ff_gist_mass_) {
+        const int wells_per_slot = n_global_layers_ * cfg.num_key_value_heads * ff_cfg_.gist_cap;
+        hf::fixed_frame::launch_fixed_frame_init_mass(
+            d_ff_gist_mass_ + static_cast<size_t>(slot) * static_cast<size_t>(wells_per_slot),
+            wells_per_slot, stream_);
+    }
+}
+
+void Inkling2Engine::compact_fixed_frame_slot(int slot, int min_needed_tokens) {
+    if (!use_fixed_frame_ || slot < 0 || slot >= max_batch_slots_) return;
+    const int frame_cap = ff_cfg_.frame_cap();
+    const int tail_start = ff_cfg_.tail_start();
+    const int phys_pos = slot_cursors_[slot].phys_pos;
+    if (phys_pos + min_needed_tokens <= frame_cap) return;
+
+    const int min_need = std::max(0, phys_pos + min_needed_tokens - frame_cap);
+    const int step = std::max(ff_cfg_.bridge_cap, min_need);
+    const int avail = std::max(0, phys_pos - tail_start);
+    const int eff_bridge = std::min(step, avail);
+    if (eff_bridge <= 0) return;
+
+    const auto& cfg = weights_.cfg;
+    const int H_kv = cfg.num_key_value_heads;
+    const int D = cfg.head_dim;
+    const size_t wells_per_slot = static_cast<size_t>(n_global_layers_) * static_cast<size_t>(H_kv) *
+                                  static_cast<size_t>(ff_cfg_.gist_cap);
+    float* slot_mass = d_ff_gist_mass_ + static_cast<size_t>(slot) * wells_per_slot;
+    float* slot_bias = d_kv_logit_bias_ + static_cast<size_t>(slot) * static_cast<size_t>(slot_kv_cap_);
+
+    hf::fixed_frame::launch_fixed_frame_compact_bf16(
+        d_ff_global_k_,
+        d_ff_global_v_,
+        slot_mass,
+        slot_bias,
+        /*d_page_table=*/nullptr,
+        /*bias_capacity=*/slot_kv_cap_,
+        n_global_layers_,
+        H_kv,
+        D,
+        ff_layer_stride_tokens_,
+        /*slot_base_tok=*/slot * slot_kv_cap_,
+        phys_pos,
+        eff_bridge,
+        ff_cfg_,
+        stream_);
+
+    slot_cursors_[slot].on_compact(eff_bridge);
+    slot_pos_[slot] = slot_cursors_[slot].phys_pos;
+    if (slot == 0) cur_pos_ = slot_cursors_[0].phys_pos;
+    ++slot_compaction_count_[slot];
+    ++ff_total_compactions_;
+    ff_total_evicted_tokens_ += static_cast<uint64_t>(eff_bridge);
+}
+
+void Inkling2Engine::rehydrate_fixed_frame_band(
+    int slot,
+    const int32_t* h_tokens,
+    int count,
+    int offset_in_band,
+    bool mask_tail)
+{
+    if (!use_fixed_frame_ || slot < 0 || slot >= max_batch_slots_ || ff_cfg_.recalled_cap <= 0) return;
+    const int off = std::clamp(offset_in_band, 0, ff_cfg_.recalled_cap);
+    const int eff_count = (h_tokens && count > 0) ? std::min(count, ff_cfg_.recalled_cap - off) : 0;
+    const auto& cfg = weights_.cfg;
+    const int H_kv = cfg.num_key_value_heads;
+    const int D = cfg.head_dim;
+    const int H = cfg.hidden_size;
+    const size_t kv_conv_elems = (size_t)H_kv * D * 3;
+    const size_t h_conv_elems  = (size_t)H * 3;
+    const size_t kv_conv_bytes = kv_conv_elems * sizeof(float);
+    const size_t h_conv_bytes  = h_conv_elems * sizeof(float);
+
+    if (eff_count > 0) {
+        // Save and zero slot ShortConv states so recalled passage does not bleed live tail conv state.
+        for (auto& st : logical_states_) {
+            const size_t kv_off = (size_t)slot * kv_conv_elems;
+            const size_t h_off  = (size_t)slot * h_conv_elems;
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.k_conv_pre + kv_off, st.k_conv_state + kv_off, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.v_conv_pre + kv_off, st.v_conv_state + kv_off, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.attn_conv_pre + h_off, st.attn_conv_state + h_off, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.mlp_conv_pre + h_off, st.mlp_conv_state + h_off, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemsetAsync(st.k_conv_state + kv_off, 0, kv_conv_bytes, stream_));
+            HF_CUDA_CHECK(cudaMemsetAsync(st.v_conv_state + kv_off, 0, kv_conv_bytes, stream_));
+            HF_CUDA_CHECK(cudaMemsetAsync(st.attn_conv_state + h_off, 0, h_conv_bytes, stream_));
+            HF_CUDA_CHECK(cudaMemsetAsync(st.mlp_conv_state + h_off, 0, h_conv_bytes, stream_));
+        }
+
+        const std::vector<LogicalLayerState> saved_states = logical_states_;
+        const int saved_cur_pos = cur_pos_;
+        const bool saved_taps = capture_taps_;
+        struct RehydGuard {
+            Inkling2Engine& e;
+            const std::vector<LogicalLayerState>& st;
+            int pos;
+            bool taps;
+            ~RehydGuard() {
+                e.logical_states_ = st;
+                e.cur_pos_ = pos;
+                e.capture_taps_ = taps;
+                e.active_prefill_slot_ = 0;
+            }
+        } guard{*this, saved_states, saved_cur_pos, saved_taps};
+
+        if (slot > 0) {
+            const size_t glob_tok_off = (size_t)slot * (size_t)slot_kv_cap_;
+            for (auto& st : logical_states_) {
+                if (!st.is_global) {
+                    const size_t swa_off = (size_t)slot * st.cache_slots * H_kv * D;
+                    st.k_cache += swa_off;
+                    st.v_cache += swa_off;
+                } else {
+                    st.k_cache += glob_tok_off * H_kv * D;
+                    st.v_cache += glob_tok_off * H_kv * D;
+                }
+                st.k_conv_state    += (size_t)slot * kv_conv_elems;
+                st.v_conv_state    += (size_t)slot * kv_conv_elems;
+                st.attn_conv_state += (size_t)slot * h_conv_elems;
+                st.mlp_conv_state  += (size_t)slot * h_conv_elems;
+            }
+        }
+
+        active_prefill_slot_ = slot;
+        capture_taps_ = false;
+        const int global_base = ff_cfg_.recalled_start() + off;
+        // Write scratch SWA K/V starting at current monotonic swa_pos (completely disjoint from
+        // the live SWA window `[swa_pos - sliding_window .. swa_pos - 1]`).
+        const int swa_base = static_cast<int>(slot_cursors_[slot].swa_pos);
+        int done = 0;
+        while (done < eff_count) {
+            const int ch = std::min(opts_.max_chunk_tokens, eff_count - done);
+            forward_chunk(h_tokens + done, ch, false, false, /*rehydrate_mode=*/true,
+                          global_base + done, swa_base + done);
+            done += ch;
+        }
+        // Guard destructor restores logical_states_, cur_pos_, capture_taps_, active_prefill_slot_.
+    }
+
+    if (eff_count > 0) {
+        // Restore live ShortConv states so ongoing decode/prefill is bit-exact.
+        for (auto& st : logical_states_) {
+            const size_t kv_off = (size_t)slot * kv_conv_elems;
+            const size_t h_off  = (size_t)slot * h_conv_elems;
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.k_conv_state + kv_off, st.k_conv_pre + kv_off, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.v_conv_state + kv_off, st.v_conv_pre + kv_off, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.attn_conv_state + h_off, st.attn_conv_pre + h_off, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.mlp_conv_state + h_off, st.mlp_conv_pre + h_off, h_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        }
+    }
+
+    // Update [recalled] logit bias: 0.0f on written tokens, -1e4f on unused tail when mask_tail=true.
+    if (d_kv_logit_bias_) {
+        float* slot_bias = d_kv_logit_bias_ + static_cast<size_t>(slot) * static_cast<size_t>(slot_kv_cap_);
+        const int r_start = ff_cfg_.recalled_start();
+        if (eff_count > 0) {
+            HF_CUDA_CHECK(cudaMemsetAsync(
+                slot_bias + r_start + off, 0,
+                static_cast<size_t>(eff_count) * sizeof(float), stream_));
+        }
+        const int tail_off = off + eff_count;
+        const int tail_len = ff_cfg_.recalled_cap - tail_off;
+        if (mask_tail && tail_len > 0) {
+            launch_fill_f32(slot_bias + r_start + tail_off, -1e4f, tail_len, stream_);
         }
     }
 }
@@ -463,10 +732,18 @@ void Inkling2Engine::save_prefix_snapshot(int slot) {
         dst += h_conv_bytes;
     }
     prefix_snaps_[slot].pos = cur_pos_;
+    prefix_snaps_[slot].logical_pos = slot_cursors_[0].logical_pos;
+    prefix_snaps_[slot].swa_pos = slot_cursors_[0].swa_pos;
+    prefix_snaps_[slot].photon_compressed_end = slot_cursors_[0].photon_compressed_end;
+    prefix_snaps_[slot].compaction_count = slot_compaction_count_[0];
 }
 
-void Inkling2Engine::restore_prefix_snapshot(int slot) {
-    if (slot < 0 || slot >= NUM_PREFIX_SNAPS || !prefix_snaps_[slot].buf || prefix_snaps_[slot].pos < 0) return;
+bool Inkling2Engine::restore_prefix_snapshot(int slot) {
+    if (slot < 0 || slot >= NUM_PREFIX_SNAPS || !prefix_snaps_[slot].buf || prefix_snaps_[slot].pos < 0) return false;
+    if (use_fixed_frame_ && prefix_snaps_[slot].compaction_count != slot_compaction_count_[0]) {
+        return false; // Global [gist] was mutated by a later compaction; caller must use HostPrefixCache.
+    }
+    const int old_cur_pos = cur_pos_;
     const auto& cfg = weights_.cfg;
     const size_t kv_conv_bytes = (size_t)cfg.num_key_value_heads * cfg.head_dim * 3 * sizeof(float);
     const size_t h_conv_bytes  = (size_t)cfg.hidden_size * 3 * sizeof(float);
@@ -496,11 +773,26 @@ void Inkling2Engine::restore_prefix_snapshot(int slot) {
     }
     cur_pos_ = prefix_snaps_[slot].pos;
     slot_pos_[0] = cur_pos_;
-    if (cur_pos_ < opts_.max_seq_len) {
-        HF_CUDA_CHECK(cudaMemsetAsync(
-            d_kv_logit_bias_ + cur_pos_, 0,
-            (size_t)(opts_.max_seq_len - cur_pos_) * sizeof(float), stream_));
+    if (use_fixed_frame_) {
+        slot_cursors_[0].on_session_restore(
+            cur_pos_,
+            prefix_snaps_[slot].logical_pos,
+            prefix_snaps_[slot].swa_pos,
+            prefix_snaps_[slot].photon_compressed_end);
+        if (cur_pos_ < old_cur_pos && old_cur_pos <= slot_kv_cap_) {
+            HF_CUDA_CHECK(cudaMemsetAsync(
+                d_kv_logit_bias_ + cur_pos_, 0,
+                (size_t)(old_cur_pos - cur_pos_) * sizeof(float), stream_));
+        }
+    } else {
+        slot_cursors_[0].on_host_restore(cur_pos_, static_cast<int64_t>(cur_pos_));
+        if (cur_pos_ < opts_.max_seq_len) {
+            HF_CUDA_CHECK(cudaMemsetAsync(
+                d_kv_logit_bias_ + cur_pos_, 0,
+                (size_t)(opts_.max_seq_len - cur_pos_) * sizeof(float), stream_));
+        }
     }
+    return true;
 }
 
 namespace {
@@ -513,6 +805,14 @@ struct Ink2SlotSnapHeader {
     uint32_t has_photon_bias;
     uint32_t swa_live_max;
 };
+struct Ink2SlotSnapFFMeta {
+    int64_t logical_pos;
+    int64_t swa_pos;
+    int32_t photon_compressed_end;
+    int32_t frame_cap;
+    int32_t gist_cap;
+    int32_t reserved;
+};
 } // namespace
 
 bool Inkling2Engine::capture_slot_snapshot(
@@ -524,13 +824,14 @@ bool Inkling2Engine::capture_slot_snapshot(
     if (slot < 0 || slot >= max_batch_slots_) return false;
     const int kv_len = (slot == 0) ? cur_pos_ : slot_pos_[slot];
     if (kv_len <= 0) return false;
-    if (has_photon_bias && slot != 0) return false;
+    if (has_photon_bias && slot != 0 && !use_fixed_frame_) return false;
 
     const auto& cfg = weights_.cfg;
     const int H = cfg.hidden_size;
     const int H_kv = cfg.num_key_value_heads;
     const int D = cfg.head_dim;
-    const uint32_t kv_mode = (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2u
+    const uint32_t kv_mode = use_fixed_frame_ ? 4u
+                           : (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2u
                            : (opts_.kvarn_mode == kvarn::KVarNMode::K4V4) ? 3u
                            : (opts_.int8_global_kv ? 1u : 0u);
     if (kv_mode == 0u && slot != 0) return false;
@@ -541,20 +842,29 @@ bool Inkling2Engine::capture_slot_snapshot(
     const size_t h_conv_bytes  = h_conv_elems * sizeof(float);
     const size_t swa_tok_bytes = (size_t)H_kv * D * sizeof(__nv_bfloat16);
     const int swa_live_max = cfg.sliding_window_size + 1;
+    const int64_t swa_cursor = use_fixed_frame_ ? slot_cursors_[slot].swa_pos : static_cast<int64_t>(kv_len);
+    const size_t ff_wells_per_slot = use_fixed_frame_
+        ? (static_cast<size_t>(n_global_layers_) * static_cast<size_t>(H_kv) * static_cast<size_t>(ff_cfg_.gist_cap))
+        : 0ULL;
 
     Ink2SlotSnapHeader hdr{};
     std::memcpy(hdr.magic, "INK2SLOT", 8);
-    hdr.version = 1;
+    hdr.version = use_fixed_frame_ ? 2u : 1u;
     hdr.kv_len = kv_len;
     hdr.num_logical = uint32_t(logical_states_.size());
     hdr.kv_mode = kv_mode;
-    hdr.has_photon_bias = has_photon_bias ? 1u : 0u;
+    hdr.has_photon_bias = (has_photon_bias || use_fixed_frame_) ? 1u : 0u;
     hdr.swa_live_max = uint32_t(swa_live_max);
 
-    size_t total_bytes = sizeof(hdr) + (has_photon_bias ? size_t(kv_len) * sizeof(float) : 0ULL);
+    const size_t bias_bytes = use_fixed_frame_
+        ? (static_cast<size_t>(slot_kv_cap_) * sizeof(float))
+        : (has_photon_bias ? (size_t(kv_len) * sizeof(float)) : 0ULL);
+    size_t total_bytes = sizeof(hdr) +
+        (use_fixed_frame_ ? (sizeof(Ink2SlotSnapFFMeta) + ff_wells_per_slot * sizeof(float)) : 0ULL) +
+        bias_bytes;
     for (const auto& st : logical_states_) {
         if (!st.is_global) {
-            const int swa_live = std::min(kv_len, std::min(st.cache_slots, swa_live_max));
+            const int swa_live = static_cast<int>(std::min<int64_t>(swa_cursor, std::min(st.cache_slots, swa_live_max)));
             total_bytes += 2ULL * size_t(swa_live) * swa_tok_bytes;
         } else if (st.use_kvarn_kv) {
             const int num_tiles = kv_len >> 7;
@@ -574,7 +884,10 @@ bool Inkling2Engine::capture_slot_snapshot(
     out.data.resize(total_bytes);
     out.raw_tokens = raw_tokens;
     out.kv_len = kv_len;
+    out.logical_len = use_fixed_frame_ ? slot_cursors_[slot].logical_pos : static_cast<int64_t>(kv_len);
+    out.swa_len = swa_cursor;
     out.has_photon_bias = has_photon_bias;
+    out.is_fixed_frame = use_fixed_frame_;
 
     size_t off = 0;
     std::memcpy(out.data.data(), &hdr, sizeof(hdr));
@@ -586,16 +899,28 @@ bool Inkling2Engine::capture_slot_snapshot(
         off += n;
     };
 
-    if (has_photon_bias) {
-        copy_d2h(d_kv_logit_bias_, size_t(kv_len) * sizeof(float));
+    if (use_fixed_frame_) {
+        Ink2SlotSnapFFMeta ff_meta{};
+        ff_meta.logical_pos = slot_cursors_[slot].logical_pos;
+        ff_meta.swa_pos = slot_cursors_[slot].swa_pos;
+        ff_meta.photon_compressed_end = slot_cursors_[slot].photon_compressed_end;
+        ff_meta.frame_cap = ff_cfg_.frame_cap();
+        ff_meta.gist_cap = ff_cfg_.gist_cap;
+        std::memcpy(out.data.data() + off, &ff_meta, sizeof(ff_meta));
+        off += sizeof(ff_meta);
+        copy_d2h(d_ff_gist_mass_ + static_cast<size_t>(slot) * ff_wells_per_slot,
+                 ff_wells_per_slot * sizeof(float));
+        copy_d2h(d_kv_logit_bias_ + static_cast<size_t>(slot) * static_cast<size_t>(slot_kv_cap_), bias_bytes);
+    } else if (has_photon_bias) {
+        copy_d2h(d_kv_logit_bias_, bias_bytes);
     }
 
     const size_t glob_tok_off = (size_t)slot * slot_kv_cap_;
     for (const auto& st : logical_states_) {
         if (!st.is_global) {
-            const int swa_live = std::min(kv_len, std::min(st.cache_slots, swa_live_max));
-            const int start_tok = kv_len - swa_live;
-            const int r0 = start_tok % st.cache_slots;
+            const int swa_live = static_cast<int>(std::min<int64_t>(swa_cursor, std::min(st.cache_slots, swa_live_max)));
+            const int64_t start_tok = swa_cursor - swa_live;
+            const int r0 = static_cast<int>(start_tok % st.cache_slots);
             const int n1 = std::min(swa_live, st.cache_slots - r0);
             const int n2 = swa_live - n1;
             const size_t swa_slot_off = (size_t)slot * st.cache_slots * H_kv * D;
@@ -626,8 +951,9 @@ bool Inkling2Engine::capture_slot_snapshot(
             copy_d2h(st.v_scale    + glob_tok_off * H_kv * 4, sc_bytes);
         } else {
             const size_t bytes = (size_t)kv_len * H_kv * D * sizeof(__nv_bfloat16);
-            copy_d2h(st.k_cache, bytes);
-            copy_d2h(st.v_cache, bytes);
+            const size_t base_off = use_fixed_frame_ ? (glob_tok_off * H_kv * D) : 0ULL;
+            copy_d2h(st.k_cache + base_off, bytes);
+            copy_d2h(st.v_cache + base_off, bytes);
         }
         copy_d2h(st.k_conv_state    + (size_t)slot * kv_conv_elems, kv_conv_bytes);
         copy_d2h(st.v_conv_state    + (size_t)slot * kv_conv_elems, kv_conv_bytes);
@@ -645,17 +971,19 @@ bool Inkling2Engine::restore_slot_snapshot(int slot, const SlotHostSnapshot& sna
 
     Ink2SlotSnapHeader hdr{};
     std::memcpy(&hdr, snap.data.data(), sizeof(hdr));
-    if (std::memcmp(hdr.magic, "INK2SLOT", 8) != 0 || hdr.version != 1) return false;
-    const int cap = (slot == 0) ? opts_.max_seq_len : slot_kv_cap_;
+    const uint32_t expected_ver = use_fixed_frame_ ? 2u : 1u;
+    if (std::memcmp(hdr.magic, "INK2SLOT", 8) != 0 || hdr.version != expected_ver) return false;
+    const int cap = (use_fixed_frame_ || slot != 0) ? slot_kv_cap_ : opts_.max_seq_len;
     if (hdr.kv_len <= 0 || hdr.kv_len > cap) return false;
     if (hdr.num_logical != logical_states_.size()) return false;
-    const uint32_t expected_kv_mode = (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2u
+    const uint32_t expected_kv_mode = use_fixed_frame_ ? 4u
+                                    : (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2u
                                     : (opts_.kvarn_mode == kvarn::KVarNMode::K4V4) ? 3u
                                     : (opts_.int8_global_kv ? 1u : 0u);
     if (hdr.kv_mode != expected_kv_mode) return false;
     if (hdr.kv_mode == 0u && slot != 0) return false;
     const bool has_photon = (hdr.has_photon_bias != 0u);
-    if (has_photon && slot != 0) return false;
+    if (!use_fixed_frame_ && has_photon && slot != 0) return false;
 
     const auto& cfg = weights_.cfg;
     const int H = cfg.hidden_size;
@@ -678,7 +1006,22 @@ bool Inkling2Engine::restore_slot_snapshot(int slot, const SlotHostSnapshot& sna
         return true;
     };
 
-    if (slot == 0) {
+    Ink2SlotSnapFFMeta ff_meta{};
+    int64_t swa_cursor = static_cast<int64_t>(kv_len);
+    if (use_fixed_frame_) {
+        if (off + sizeof(ff_meta) > snap.data.size()) return false;
+        std::memcpy(&ff_meta, snap.data.data() + off, sizeof(ff_meta));
+        off += sizeof(ff_meta);
+        if (ff_meta.frame_cap != ff_cfg_.frame_cap() || ff_meta.gist_cap != ff_cfg_.gist_cap) return false;
+        swa_cursor = ff_meta.swa_pos;
+        const size_t ff_wells_per_slot = static_cast<size_t>(n_global_layers_) *
+                                         static_cast<size_t>(H_kv) *
+                                         static_cast<size_t>(ff_cfg_.gist_cap);
+        if (!copy_h2d(d_ff_gist_mass_ + static_cast<size_t>(slot) * ff_wells_per_slot,
+                      ff_wells_per_slot * sizeof(float))) return false;
+        if (!copy_h2d(d_kv_logit_bias_ + static_cast<size_t>(slot) * static_cast<size_t>(slot_kv_cap_),
+                      static_cast<size_t>(slot_kv_cap_) * sizeof(float))) return false;
+    } else if (slot == 0) {
         if (has_photon) {
             if (!copy_h2d(d_kv_logit_bias_, size_t(kv_len) * sizeof(float))) return false;
             if (kv_len < opts_.max_seq_len) {
@@ -695,9 +1038,9 @@ bool Inkling2Engine::restore_slot_snapshot(int slot, const SlotHostSnapshot& sna
     const size_t glob_tok_off = (size_t)slot * slot_kv_cap_;
     for (auto& st : logical_states_) {
         if (!st.is_global) {
-            const int swa_live = std::min(kv_len, std::min(st.cache_slots, swa_live_max));
-            const int start_tok = kv_len - swa_live;
-            const int r0 = start_tok % st.cache_slots;
+            const int swa_live = static_cast<int>(std::min<int64_t>(swa_cursor, std::min(st.cache_slots, swa_live_max)));
+            const int64_t start_tok = swa_cursor - swa_live;
+            const int r0 = static_cast<int>(start_tok % st.cache_slots);
             const int n1 = std::min(swa_live, st.cache_slots - r0);
             const int n2 = swa_live - n1;
             const size_t swa_slot_off = (size_t)slot * st.cache_slots * H_kv * D;
@@ -736,7 +1079,8 @@ bool Inkling2Engine::restore_slot_snapshot(int slot, const SlotHostSnapshot& sna
             }
         } else {
             const size_t bytes = (size_t)kv_len * H_kv * D * sizeof(__nv_bfloat16);
-            if (!copy_h2d(st.k_cache, bytes) || !copy_h2d(st.v_cache, bytes)) return false;
+            const size_t base_off = use_fixed_frame_ ? (glob_tok_off * H_kv * D) : 0ULL;
+            if (!copy_h2d(st.k_cache + base_off, bytes) || !copy_h2d(st.v_cache + base_off, bytes)) return false;
         }
         if (!copy_h2d(st.k_conv_state    + (size_t)slot * kv_conv_elems, kv_conv_bytes) ||
             !copy_h2d(st.v_conv_state    + (size_t)slot * kv_conv_elems, kv_conv_bytes) ||
@@ -748,6 +1092,11 @@ bool Inkling2Engine::restore_slot_snapshot(int slot, const SlotHostSnapshot& sna
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     slot_pos_[slot] = kv_len;
     if (slot == 0) cur_pos_ = kv_len;
+    if (use_fixed_frame_) {
+        slot_cursors_[slot].on_session_restore(kv_len, ff_meta.logical_pos, ff_meta.swa_pos, ff_meta.photon_compressed_end);
+    } else {
+        slot_cursors_[slot].on_host_restore(kv_len, static_cast<int64_t>(snap.raw_tokens.size()));
+    }
     return true;
 }
 
@@ -763,6 +1112,20 @@ struct Ink2SessionHeader {
     uint64_t snap_tok_len[Inkling2Engine::NUM_PREFIX_SNAPS];
     uint64_t snap_bytes[Inkling2Engine::NUM_PREFIX_SNAPS];
 };
+struct Ink2SessionFFMeta {
+    int64_t logical_pos;
+    int64_t swa_pos;
+    int32_t photon_compressed_end;
+    int32_t anchor_cap;
+    int32_t gist_cap;
+    int32_t recalled_cap;
+    int32_t bridge_cap;
+    int32_t window_cap;
+    uint64_t compaction_count;
+    int64_t snap_logical_pos[Inkling2Engine::NUM_PREFIX_SNAPS];
+    int64_t snap_swa_pos[Inkling2Engine::NUM_PREFIX_SNAPS];
+    uint64_t snap_compaction_count[Inkling2Engine::NUM_PREFIX_SNAPS];
+};
 } // namespace
 
 bool Inkling2Engine::capture_session_blob(
@@ -775,10 +1138,11 @@ bool Inkling2Engine::capture_session_blob(
 
     Ink2SessionHeader hdr{};
     std::memcpy(hdr.magic, "INK2SESS", 8);
-    hdr.version = 2;
+    hdr.version = use_fixed_frame_ ? 3u : 2u;
     hdr.cur_pos = cur_pos_;
     hdr.num_logical = uint32_t(logical_states_.size());
-    hdr.int8_global_kv = (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2u
+    hdr.int8_global_kv = use_fixed_frame_ ? 4u
+                       : (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2u
                        : (opts_.kvarn_mode == kvarn::KVarNMode::K4V4) ? 3u
                        : (opts_.int8_global_kv ? 1u : 0u);
     hdr.cached_len = cached_tokens.size();
@@ -791,8 +1155,16 @@ bool Inkling2Engine::capture_session_blob(
     const auto& cfg = weights_.cfg;
     const size_t kv_conv_bytes = (size_t)cfg.num_key_value_heads * cfg.head_dim * 3 * sizeof(float);
     const size_t h_conv_bytes  = (size_t)cfg.hidden_size * 3 * sizeof(float);
+    const size_t ff_wells_per_slot = use_fixed_frame_
+        ? (static_cast<size_t>(n_global_layers_) * static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(ff_cfg_.gist_cap))
+        : 0ULL;
+    const size_t bias_bytes = use_fixed_frame_
+        ? (static_cast<size_t>(slot_kv_cap_) * sizeof(float))
+        : (size_t(cur_pos_) * sizeof(float));
 
-    size_t total_bytes = sizeof(hdr) + cached_tokens.size() * sizeof(int32_t) + size_t(cur_pos_) * sizeof(float);
+    size_t total_bytes = sizeof(hdr) +
+        (use_fixed_frame_ ? (sizeof(Ink2SessionFFMeta) + ff_wells_per_slot * sizeof(float)) : 0ULL) +
+        cached_tokens.size() * sizeof(int32_t) + bias_bytes;
     for (int s = 0; s < NUM_PREFIX_SNAPS; ++s) {
         total_bytes += snap_tokens[s].size() * sizeof(int32_t) + size_t(hdr.snap_bytes[s]);
     }
@@ -833,6 +1205,24 @@ bool Inkling2Engine::capture_session_blob(
     };
 
     append_host(&hdr, sizeof(hdr));
+    if (use_fixed_frame_) {
+        Ink2SessionFFMeta ff_meta{};
+        ff_meta.logical_pos = slot_cursors_[0].logical_pos;
+        ff_meta.swa_pos = slot_cursors_[0].swa_pos;
+        ff_meta.photon_compressed_end = slot_cursors_[0].photon_compressed_end;
+        ff_meta.anchor_cap = ff_cfg_.anchor_cap;
+        ff_meta.gist_cap = ff_cfg_.gist_cap;
+        ff_meta.recalled_cap = ff_cfg_.recalled_cap;
+        ff_meta.bridge_cap = ff_cfg_.bridge_cap;
+        ff_meta.window_cap = ff_cfg_.window_cap;
+        ff_meta.compaction_count = slot_compaction_count_[0];
+        for (int s = 0; s < NUM_PREFIX_SNAPS; ++s) {
+            ff_meta.snap_logical_pos[s] = prefix_snaps_[s].logical_pos;
+            ff_meta.snap_swa_pos[s] = prefix_snaps_[s].swa_pos;
+            ff_meta.snap_compaction_count[s] = prefix_snaps_[s].compaction_count;
+        }
+        append_host(&ff_meta, sizeof(ff_meta));
+    }
     if (!cached_tokens.empty()) {
         append_host(cached_tokens.data(), cached_tokens.size() * sizeof(int32_t));
     }
@@ -841,7 +1231,10 @@ bool Inkling2Engine::capture_session_blob(
             append_host(snap_tokens[s].data(), snap_tokens[s].size() * sizeof(int32_t));
         }
     }
-    append_dev(d_kv_logit_bias_, size_t(cur_pos_) * sizeof(float));
+    if (use_fixed_frame_) {
+        append_dev(d_ff_gist_mass_, ff_wells_per_slot * sizeof(float));
+    }
+    append_dev(d_kv_logit_bias_, bias_bytes);
 
     for (const auto& st : logical_states_) {
         if (st.is_global) {
@@ -934,13 +1327,30 @@ bool Inkling2Engine::load_session(
 
     Ink2SessionHeader hdr{};
     f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-    if (!f || std::memcmp(hdr.magic, "INK2SESS", 8) != 0 || hdr.version != 2) return false;
-    if (hdr.cur_pos <= 0 || hdr.cur_pos > opts_.max_seq_len) return false;
+    const uint32_t expected_ver = use_fixed_frame_ ? 3u : 2u;
+    if (!f || std::memcmp(hdr.magic, "INK2SESS", 8) != 0 || hdr.version != expected_ver) return false;
+    const int pos_cap = use_fixed_frame_ ? slot_kv_cap_ : opts_.max_seq_len;
+    if (hdr.cur_pos <= 0 || hdr.cur_pos > pos_cap) return false;
     if (hdr.num_logical != logical_states_.size()) return false;
-    const uint32_t expected_kv_mode = (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2u
+    const uint32_t expected_kv_mode = use_fixed_frame_ ? 4u
+                                    : (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2u
                                     : (opts_.kvarn_mode == kvarn::KVarNMode::K4V4) ? 3u
                                     : (opts_.int8_global_kv ? 1u : 0u);
     if (hdr.int8_global_kv != expected_kv_mode) return false;
+
+    Ink2SessionFFMeta ff_meta{};
+    if (use_fixed_frame_) {
+        f.read(reinterpret_cast<char*>(&ff_meta), sizeof(ff_meta));
+        if (!f) return false;
+        if (ff_meta.anchor_cap != ff_cfg_.anchor_cap ||
+            ff_meta.gist_cap != ff_cfg_.gist_cap ||
+            ff_meta.recalled_cap != ff_cfg_.recalled_cap ||
+            ff_meta.bridge_cap != ff_cfg_.bridge_cap ||
+            ff_meta.window_cap != ff_cfg_.window_cap) {
+            std::printf("[Inkling2Session] Skipping session resume %s: fixed-frame tier mismatch\n", path.c_str());
+            return false;
+        }
+    }
 
     std::vector<int32_t> tmp_cached(hdr.cached_len);
     if (hdr.cached_len > 0) {
@@ -965,10 +1375,18 @@ bool Inkling2Engine::load_session(
         return true;
     };
 
-    HF_CUDA_CHECK(cudaMemset(d_kv_logit_bias_, 0, (size_t)opts_.max_seq_len * sizeof(float)));
-    if (!read_dev(d_kv_logit_bias_, size_t(hdr.cur_pos) * sizeof(float))) return false;
-
     const auto& cfg = weights_.cfg;
+    if (use_fixed_frame_) {
+        const size_t ff_wells_per_slot = static_cast<size_t>(n_global_layers_) *
+                                         static_cast<size_t>(cfg.num_key_value_heads) *
+                                         static_cast<size_t>(ff_cfg_.gist_cap);
+        if (!read_dev(d_ff_gist_mass_, ff_wells_per_slot * sizeof(float))) return false;
+        if (!read_dev(d_kv_logit_bias_, static_cast<size_t>(slot_kv_cap_) * sizeof(float))) return false;
+    } else {
+        HF_CUDA_CHECK(cudaMemset(d_kv_logit_bias_, 0, (size_t)opts_.max_seq_len * sizeof(float)));
+        if (!read_dev(d_kv_logit_bias_, size_t(hdr.cur_pos) * sizeof(float))) return false;
+    }
+
     const size_t kv_conv_bytes = (size_t)cfg.num_key_value_heads * cfg.head_dim * 3 * sizeof(float);
     const size_t h_conv_bytes  = (size_t)cfg.hidden_size * 3 * sizeof(float);
 
@@ -1008,6 +1426,11 @@ bool Inkling2Engine::load_session(
         if (hdr.snap_bytes[s] > 0 && hdr.snap_bytes[s] == prefix_snaps_[s].bytes && prefix_snaps_[s].buf) {
             if (!read_dev(prefix_snaps_[s].buf, hdr.snap_bytes[s])) return false;
             prefix_snaps_[s].pos = hdr.snap_pos[s];
+            if (use_fixed_frame_) {
+                prefix_snaps_[s].logical_pos = ff_meta.snap_logical_pos[s];
+                prefix_snaps_[s].swa_pos = ff_meta.snap_swa_pos[s];
+                prefix_snaps_[s].compaction_count = ff_meta.snap_compaction_count[s];
+            }
         } else {
             prefix_snaps_[s].pos = -1;
             tmp_snaps[s].clear();
@@ -1015,10 +1438,19 @@ bool Inkling2Engine::load_session(
     }
 
     cur_pos_ = hdr.cur_pos;
+    slot_pos_[0] = cur_pos_;
+    if (use_fixed_frame_) {
+        slot_cursors_[0].on_session_restore(
+            hdr.cur_pos, ff_meta.logical_pos, ff_meta.swa_pos, ff_meta.photon_compressed_end);
+        slot_compaction_count_[0] = ff_meta.compaction_count;
+    } else {
+        slot_cursors_[0].on_host_restore(hdr.cur_pos, static_cast<int64_t>(tmp_cached.size()));
+    }
     cached_tokens = std::move(tmp_cached);
     for (int s = 0; s < NUM_PREFIX_SNAPS; ++s) snap_tokens[s] = std::move(tmp_snaps[s]);
-    std::printf("[Inkling2Session] Resumed %d tokens (snap0=%zu, snap1=%zu) from %s\n",
-                cur_pos_, snap_tokens[0].size(), snap_tokens[1].size(), path.c_str());
+    std::printf("[Inkling2Session] Resumed %d kv_pos (%lld logical, snap0=%zu, snap1=%zu) from %s\n",
+                cur_pos_, static_cast<long long>(slot_cursors_[0].logical_pos),
+                snap_tokens[0].size(), snap_tokens[1].size(), path.c_str());
     return true;
 }
 
@@ -1215,7 +1647,10 @@ void Inkling2Engine::run_layer(
     const __nv_bfloat16* d_messages,
     bool record_conv_hist,
     bool batch_decode,
-    int batch_verify_groups)
+    int batch_verify_groups,
+    int swa_start_pos,
+    const int32_t* d_swa_pos,
+    const int32_t* d_batch_swa_pos)
 {
     const auto& cfg = weights_.cfg;
     const auto& st = logical_states_[logical_idx];
@@ -1392,8 +1827,10 @@ void Inkling2Engine::run_layer(
     }
 
     mark(1); // after pre_norm + msg_gate
+    const int eff_start_pos = (lw.is_global || swa_start_pos < 0) ? start_pos : swa_start_pos;
+    const int32_t* eff_d_pos = (lw.is_global || d_swa_pos == nullptr) ? d_pos : d_swa_pos;
     const int32_t* bb_spec = record_conv_hist ? d_branch_b_spec_ : nullptr;
-    const int32_t* bpos    = batch_decode ? d_batch_pos_ : nullptr;
+    const int32_t* bpos    = batch_decode ? ((lw.is_global || d_batch_swa_pos == nullptr) ? d_batch_pos_ : d_batch_swa_pos) : nullptr;
     const int32_t* bslots  = batch_decode ? d_batch_slot_ids_ : nullptr;
     // 2. Q / K / V projections + Short Convolutions + L2Clip / RMSNorm
     const bool can_fused_qkv_q4 = (num_tokens <= MAX_VERIFY_K && (H & 31) == 0 &&
@@ -1410,13 +1847,13 @@ void Inkling2Engine::run_layer(
         launch_l2_clip_bf16(
             d_q_, lw.q_l2_scale, d_q_,
             num_tokens, H_q, D, cfg.qk_l2_clip_threshold,
-            lw.is_global, start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, d_pos, bb_spec, bpos);
+            lw.is_global, eff_start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, eff_d_pos, bb_spec, bpos);
     } else {
         gemm_bf16_or_quant(q_in, lw.wq, lw.wq_i8, lw.wq_q4, d_q_, num_tokens, H_q * D, H, &lw.wq_exl3);
         launch_l2_clip_bf16(
             d_q_, lw.q_l2_scale, d_q_,
             num_tokens, H_q, D, cfg.qk_l2_clip_threshold,
-            lw.is_global, start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, d_pos, bb_spec, bpos);
+            lw.is_global, eff_start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, eff_d_pos, bb_spec, bpos);
 
         gemm_bf16_or_quant(k_in, lw.wk, lw.wk_i8, lw.wk_q4, d_k_, num_tokens, H_kv * D, H, &lw.wk_exl3);
         gemm_bf16_or_quant(v_in, lw.wv, lw.wv_i8, lw.wv_q4, d_v_, num_tokens, H_kv * D, H, &lw.wv_exl3);
@@ -1455,6 +1892,18 @@ void Inkling2Engine::run_layer(
             num_tokens, batch_verify_groups, d_group_slots_, d_group_offs_, d_group_lens_, bpos,
             slot_kv_cap_, H, H_kv, st.cache_slots,
             cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
+    } else if (batch_decode && batch_verify_groups > 0 && lw.is_global && !st.use_kvarn_kv && !st.use_int8_kv && D == 128) {
+        launch_sconv_dynamic_kv_batch_verify_bf16(
+            k_in, v_in, lw.k_sconv_proj, lw.v_sconv_proj,
+            d_k_, d_v_, lw.k_sconv_static, lw.v_sconv_static,
+            st.k_conv_state, st.v_conv_state, st.k_conv_pre, st.v_conv_pre,
+            st.k_conv_hist, st.v_conv_hist, d_dyn_w_,
+            d_k_conv_, d_v_conv_,
+            num_tokens, batch_verify_groups, d_group_slots_, d_group_offs_, d_group_lens_,
+            H, H_kv, cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
+        launch_kv_cache_write_bf16_batch(
+            d_k_conv_, d_v_conv_, st.k_cache, st.v_cache,
+            num_tokens, bslots, bpos, slot_kv_cap_, H_kv, D, stream_);
     } else if (batch_decode && !lw.is_global && !st.use_kvarn_kv && !st.use_int8_kv && D == 128) {
         launch_sconv_kv_write_batch_bf16(
             d_k_, d_v_, lw.k_sconv_static, lw.v_sconv_static,
@@ -1483,11 +1932,22 @@ void Inkling2Engine::run_layer(
             st.k_blk_min, st.k_blk_max,
             num_tokens, bslots, bpos, slot_kv_cap_, H, H_kv, st.cache_slots,
             cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
+    } else if (batch_decode && lw.is_global && !st.use_kvarn_kv && !st.use_int8_kv && D == 128) {
+        launch_sconv_dynamic_kv_batch_bf16(
+            k_in, v_in, lw.k_sconv_proj, lw.v_sconv_proj,
+            d_k_, d_v_, lw.k_sconv_static, lw.v_sconv_static,
+            st.k_conv_state, st.v_conv_state, d_dyn_w_,
+            d_k_conv_, d_v_conv_,
+            num_tokens, bslots, H, H_kv,
+            cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
+        launch_kv_cache_write_bf16_batch(
+            d_k_conv_, d_v_conv_, st.k_cache, st.v_cache,
+            num_tokens, bslots, bpos, slot_kv_cap_, H_kv, D, stream_);
     } else if (!lw.is_global && num_tokens == 1 && !record_conv_hist && !st.use_kvarn_kv && !st.use_int8_kv && D == 128) {
         launch_sconv_kv_write_m1_bf16(
             d_k_, d_v_, lw.k_sconv_static, lw.v_sconv_static,
             st.k_conv_state, st.v_conv_state, st.k_cache, st.v_cache,
-            start_pos, d_pos, H_kv, st.cache_slots,
+            eff_start_pos, eff_d_pos, H_kv, st.cache_slots,
             cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
     } else if (!lw.is_global && num_tokens >= 2 && num_tokens <= 16 && !st.use_kvarn_kv && !st.use_int8_kv && D == 128) {
         launch_sconv_kv_write_small_m_bf16(
@@ -1496,7 +1956,7 @@ void Inkling2Engine::run_layer(
             record_conv_hist ? st.k_conv_hist : nullptr,
             record_conv_hist ? st.v_conv_hist : nullptr,
             st.k_cache, st.v_cache,
-            num_tokens, start_pos, d_pos, H_kv, st.cache_slots,
+            num_tokens, eff_start_pos, eff_d_pos, H_kv, st.cache_slots,
             cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_, bb_spec);
     } else if (lw.is_global && num_tokens == 1 && !record_conv_hist && !st.use_kvarn_kv && st.use_int8_kv && D == 128 && opts_.max_chunk_tokens >= 2) {
         launch_sconv_dynamic_kv_write_int8_m1_bf16(
@@ -1505,7 +1965,7 @@ void Inkling2Engine::run_layer(
             st.k_conv_state, st.v_conv_state, d_dyn_w_,
             st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale,
             st.k_blk_min, st.k_blk_max,
-            start_pos, d_pos, H, H_kv, st.cache_slots,
+            eff_start_pos, eff_d_pos, H, H_kv, st.cache_slots,
             cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_);
     } else if (lw.is_global && num_tokens >= 2 && num_tokens <= 16 && !st.use_kvarn_kv && st.use_int8_kv && D == 128 && opts_.max_chunk_tokens >= 2 * num_tokens) {
         launch_sconv_dynamic_kv_write_int8_small_m_bf16(
@@ -1517,7 +1977,7 @@ void Inkling2Engine::run_layer(
             d_dyn_w_,
             st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale,
             st.k_blk_min, st.k_blk_max,
-            num_tokens, start_pos, d_pos, H, H_kv, st.cache_slots,
+            num_tokens, eff_start_pos, eff_d_pos, H, H_kv, st.cache_slots,
             cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream_, bb_spec);
     } else {
         if (!lw.is_global) {
@@ -1537,7 +1997,7 @@ void Inkling2Engine::run_layer(
         launch_l2_clip_bf16(
             d_k_conv_, nullptr, d_k_conv_,
             num_tokens, H_kv, D, cfg.qk_l2_clip_threshold,
-            false, start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, d_pos);
+            false, eff_start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, eff_d_pos);
         launch_unweighted_rmsnorm_bf16(d_v_conv_, d_v_conv_, num_tokens * H_kv, D, cfg.rms_norm_eps, stream_);
 
         // 3. KV Cache write
@@ -1545,20 +2005,20 @@ void Inkling2Engine::run_layer(
             launch_kv_cache_write_kvarn(
                 d_k_conv_, d_v_conv_, st.k_kvarn_sink, st.v_kvarn_sink, st.k_kvarn_tail, st.v_kvarn_tail,
                 st.kvarn_tiles, d_kvarn_rot_scratch_, kvarn_max_batch_tiles_,
-                num_tokens, start_pos, H_kv, st.cache_slots, opts_.kvarn_mode, stream_, d_pos);
+                num_tokens, eff_start_pos, H_kv, st.cache_slots, opts_.kvarn_mode, stream_, eff_d_pos);
         } else if (st.use_int8_kv) {
             launch_kv_cache_write_int8(
                 d_k_conv_, d_v_conv_, st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale,
-                num_tokens, start_pos, H_kv, D, st.cache_slots, !lw.is_global, stream_, d_pos);
+                num_tokens, eff_start_pos, H_kv, D, st.cache_slots, !lw.is_global, stream_, eff_d_pos);
             if (st.k_blk_min && st.k_blk_max) {
                 launch_kv_update_k_minmax_int8(
                     st.k_cache_i8, st.k_scale, st.k_blk_min, st.k_blk_max,
-                    num_tokens, start_pos, H_kv, st.cache_slots, stream_, d_pos);
+                    num_tokens, eff_start_pos, H_kv, st.cache_slots, stream_, eff_d_pos);
             }
         } else {
             launch_kv_cache_write_bf16(
                 d_k_conv_, d_v_conv_, st.k_cache, st.v_cache,
-                num_tokens, start_pos, H_kv, D, st.cache_slots, !lw.is_global, stream_, d_pos);
+                num_tokens, eff_start_pos, H_kv, D, st.cache_slots, !lw.is_global, stream_, eff_d_pos);
         }
     }
 
@@ -1569,7 +2029,7 @@ void Inkling2Engine::run_layer(
             q_in, lw.wr_du, lw.sink_proj, lw.rel_l2_scale, lw.rel_proj,
             d_rel_st_, d_sinks_, d_rel_log_, d_sync_cnt_,
             H, H_q, cfg.rel_extent, cfg.d_rel, cfg.rel_l2_clip_threshold,
-            lw.is_global, start_pos, d_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_);
+            lw.is_global, eff_start_pos, eff_d_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_);
     } else if (num_tokens <= MAX_VERIFY_K && (H % 8) == 0) {
         launch_gemm_dual_bf16_small_m(
             q_in, lw.wr_du, lw.sink_proj, d_rel_st_, d_sinks_,
@@ -1578,17 +2038,17 @@ void Inkling2Engine::run_layer(
             launch_rel_l2clip_logits_m1_bf16(
                 d_rel_st_, lw.rel_l2_scale, lw.rel_proj, d_rel_log_,
                 H_q, cfg.rel_extent, cfg.d_rel, cfg.rel_l2_clip_threshold,
-                lw.is_global, start_pos, d_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_);
+                lw.is_global, eff_start_pos, eff_d_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_);
         } else if ((batch_decode || num_tokens >= 2) && num_tokens <= 16 && cfg.d_rel == 16) {
             launch_rel_l2clip_logits_small_m_bf16(
                 d_rel_st_, lw.rel_l2_scale, lw.rel_proj, d_rel_log_,
                 num_tokens, H_q, cfg.rel_extent, cfg.d_rel, cfg.rel_l2_clip_threshold,
-                lw.is_global, start_pos, d_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, bb_spec, bpos);
+                lw.is_global, eff_start_pos, eff_d_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, bb_spec, bpos);
         } else {
             launch_l2_clip_bf16(
                 d_rel_st_, lw.rel_l2_scale, d_rel_st_,
                 num_tokens, H_q, cfg.d_rel, cfg.rel_l2_clip_threshold,
-                lw.is_global, start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, d_pos, bb_spec, bpos);
+                lw.is_global, eff_start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, eff_d_pos, bb_spec, bpos);
             if (num_tokens == 1) {
                 launch_rel_logits_bf16(d_rel_st_, lw.rel_proj, d_rel_log_, H_q, cfg.rel_extent, cfg.d_rel, stream_);
             } else {
@@ -1601,30 +2061,32 @@ void Inkling2Engine::run_layer(
         launch_l2_clip_bf16(
             d_rel_st_, lw.rel_l2_scale, d_rel_st_,
             num_tokens, H_q, cfg.d_rel, cfg.rel_l2_clip_threshold,
-            lw.is_global, start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, d_pos);
+            lw.is_global, eff_start_pos, cfg.log_scaling_alpha, float(cfg.log_scaling_n_floor), stream_, eff_d_pos);
         gemm_bf16_nt(d_rel_st_, lw.rel_proj, d_rel_log_, num_tokens * H_q, cfg.rel_extent, cfg.d_rel);
     }
 
     mark(4); // after rel_logits + sinks
     // 5. Causal Attention (SWA or Full) + Gated Output Projection + Post-Attention ShortConv
-    const float* slot_bias_ptr = (lw.is_global && !batch_decode && d_kv_logit_bias_)
-        ? (d_kv_logit_bias_ + ((max_batch_slots_ > 1) ? ((size_t)active_prefill_slot_ * (size_t)slot_kv_cap_) : 0ULL))
+    const float* slot_bias_ptr = (lw.is_global && d_kv_logit_bias_ && (!batch_decode || use_fixed_frame_))
+        ? (batch_decode
+            ? d_kv_logit_bias_
+            : (d_kv_logit_bias_ + ((use_fixed_frame_ || max_batch_slots_ > 1) ? ((size_t)active_prefill_slot_ * (size_t)slot_kv_cap_) : 0ULL)))
         : nullptr;
     float* eff_attn_split = (num_tokens <= std::max(MAX_VERIFY_K, 16)) ? d_attn_split_ : nullptr;
     if (st.use_kvarn_kv) {
         launch_inkling2_attention_kvarn(
             d_q_, st.k_kvarn_sink, st.v_kvarn_sink, st.k_kvarn_tail, st.v_kvarn_tail, st.kvarn_tiles,
             d_rel_log_, d_sinks_, d_attn_out_,
-            num_tokens, start_pos, H_q, H_kv, cfg.rel_extent, st.cache_slots,
-            opts_.kvarn_mode, stream_, d_pos, eff_attn_split,
+            num_tokens, eff_start_pos, H_q, H_kv, cfg.rel_extent, st.cache_slots,
+            opts_.kvarn_mode, stream_, eff_d_pos, eff_attn_split,
             slot_bias_ptr, attn_max_splits_,
             (lw.is_global && !batch_decode && sparse_global_kv_) ? d_sparse_blocks_ : nullptr,
             bslots, bpos, slot_kv_cap_);
     } else if (st.use_int8_kv) {
         launch_inkling2_attention_int8kv(
             d_q_, st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale, d_rel_log_, d_sinks_, d_attn_out_,
-            num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
-            lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos, eff_attn_split,
+            num_tokens, eff_start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
+            lw.is_global ? 0 : cfg.sliding_window_size, stream_, eff_d_pos, eff_attn_split,
             slot_bias_ptr,
             lw.is_global ? st.k_blk_min : nullptr,
             lw.is_global ? st.k_blk_max : nullptr,
@@ -1633,8 +2095,8 @@ void Inkling2Engine::run_layer(
     } else {
         launch_inkling2_attention_bf16(
             d_q_, st.k_cache, st.v_cache, d_rel_log_, d_sinks_, d_attn_out_,
-            num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
-            lw.is_global ? 0 : cfg.sliding_window_size, stream_, d_pos, eff_attn_split,
+            num_tokens, eff_start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,
+            lw.is_global ? 0 : cfg.sliding_window_size, stream_, eff_d_pos, eff_attn_split,
             slot_bias_ptr, attn_max_splits_, bb_spec,
             bslots, bpos, slot_kv_cap_);
     }
@@ -1882,7 +2344,7 @@ void Inkling2Engine::run_decode_step_body() {
 
     for (int l = 0; l < loop_start; ++l, ++logical_idx) {
         maybe_tap(logical_idx);
-        run_layer(logical_idx, 1, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr);
+        run_layer(logical_idx, 1, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr, false, false, 0, -1, d_swa_pos_);
     }
 
     const int num_pre_loop_blocks = num_blocks;
@@ -1895,7 +2357,7 @@ void Inkling2Engine::run_decode_step_body() {
 
     for (int i = 0; i < n_loop; ++i, ++logical_idx) {
         maybe_tap(logical_idx);
-        run_layer(logical_idx, 1, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr);
+        run_layer(logical_idx, 1, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr, false, false, 0, -1, d_swa_pos_);
     }
 
     for (int pass = 1; pass < cfg.num_passes; ++pass) {
@@ -1924,13 +2386,13 @@ void Inkling2Engine::run_decode_step_body() {
                 d_prev_pass_blocks_, d_prev_pass_hidden_, q_ptr, d_messages_,
                 num_prev_blocks, 1, H, 4, cfg.rms_norm_eps, stream_);
             maybe_tap(logical_idx);
-            run_layer(logical_idx, 1, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, d_messages_);
+            run_layer(logical_idx, 1, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, d_messages_, false, false, 0, -1, d_swa_pos_);
         }
     }
 
     for (int l = loop_end; l < cfg.num_physical_layers; ++l, ++logical_idx) {
         maybe_tap(logical_idx);
-        run_layer(logical_idx, 1, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr);
+        run_layer(logical_idx, 1, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr, false, false, 0, -1, d_swa_pos_);
     }
 
     launch_block_attn_res_bf16_to_f32(
@@ -1990,7 +2452,7 @@ void Inkling2Engine::run_verify_step_body(int K) {
 
     for (int l = 0; l < loop_start; ++l, ++logical_idx) {
         maybe_tap(logical_idx);
-        run_layer(logical_idx, K, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr, true);
+        run_layer(logical_idx, K, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr, true, false, 0, -1, d_swa_pos_);
     }
 
     const int num_pre_loop_blocks = num_blocks;
@@ -2003,7 +2465,7 @@ void Inkling2Engine::run_verify_step_body(int K) {
 
     for (int i = 0; i < n_loop; ++i, ++logical_idx) {
         maybe_tap(logical_idx);
-        run_layer(logical_idx, K, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr, true);
+        run_layer(logical_idx, K, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr, true, false, 0, -1, d_swa_pos_);
     }
 
     for (int pass = 1; pass < cfg.num_passes; ++pass) {
@@ -2032,13 +2494,13 @@ void Inkling2Engine::run_verify_step_body(int K) {
                 d_prev_pass_blocks_, d_prev_pass_hidden_, q_ptr, d_messages_,
                 num_prev_blocks, K, H, 4, cfg.rms_norm_eps, stream_);
             maybe_tap(logical_idx);
-            run_layer(logical_idx, K, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, d_messages_, true);
+            run_layer(logical_idx, K, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, d_messages_, true, false, 0, -1, d_swa_pos_);
         }
     }
 
     for (int l = loop_end; l < cfg.num_physical_layers; ++l, ++logical_idx) {
         maybe_tap(logical_idx);
-        run_layer(logical_idx, K, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr, true);
+        run_layer(logical_idx, K, 0, d_cur_pos_, d_hidden_, d_block_states_, num_blocks, nullptr, true, false, 0, -1, d_swa_pos_);
     }
 
     launch_block_attn_res_bf16_to_f32(
@@ -2083,7 +2545,7 @@ void Inkling2Engine::run_batch_decode_step_body(int B) {
 
     for (int l = 0; l < loop_start; ++l, ++logical_idx) {
         maybe_tap(logical_idx);
-        run_layer(logical_idx, B, 0, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, false, true);
+        run_layer(logical_idx, B, 0, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, false, true, 0, -1, nullptr, d_batch_swa_pos_);
     }
 
     const int num_pre_loop_blocks = num_blocks;
@@ -2096,7 +2558,7 @@ void Inkling2Engine::run_batch_decode_step_body(int B) {
 
     for (int i = 0; i < n_loop; ++i, ++logical_idx) {
         maybe_tap(logical_idx);
-        run_layer(logical_idx, B, 0, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, false, true);
+        run_layer(logical_idx, B, 0, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, false, true, 0, -1, nullptr, d_batch_swa_pos_);
     }
 
     for (int pass = 1; pass < cfg.num_passes; ++pass) {
@@ -2125,13 +2587,13 @@ void Inkling2Engine::run_batch_decode_step_body(int B) {
             launch_block_attn_res_bf16_to_bf16(
                 d_prev_pass_blocks_, d_prev_pass_hidden_, q_ptr, d_messages_,
                 num_prev_blocks, B, H, 4, cfg.rms_norm_eps, stream_);
-            run_layer(logical_idx, B, 0, nullptr, d_hidden_, d_block_states_, num_blocks, d_messages_, false, true);
+            run_layer(logical_idx, B, 0, nullptr, d_hidden_, d_block_states_, num_blocks, d_messages_, false, true, 0, -1, nullptr, d_batch_swa_pos_);
         }
     }
 
     for (int l = loop_end; l < cfg.num_physical_layers; ++l, ++logical_idx) {
         maybe_tap(logical_idx);
-        run_layer(logical_idx, B, 0, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, false, true);
+        run_layer(logical_idx, B, 0, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, false, true, 0, -1, nullptr, d_batch_swa_pos_);
     }
 
     launch_block_attn_res_bf16_to_f32(
@@ -2176,7 +2638,7 @@ void Inkling2Engine::run_batch_verify_step_body(int num_groups, int total_M) {
     for (int l = 0; l < loop_start; ++l, ++logical_idx) {
         maybe_tap(logical_idx);
         run_layer(logical_idx, total_M, 0, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr,
-                  true, true, num_groups);
+                  true, true, num_groups, -1, nullptr, d_batch_swa_pos_);
     }
 
     const int num_pre_loop_blocks = num_blocks;
@@ -2190,7 +2652,7 @@ void Inkling2Engine::run_batch_verify_step_body(int num_groups, int total_M) {
     for (int i = 0; i < n_loop; ++i, ++logical_idx) {
         maybe_tap(logical_idx);
         run_layer(logical_idx, total_M, 0, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr,
-                  true, true, num_groups);
+                  true, true, num_groups, -1, nullptr, d_batch_swa_pos_);
     }
 
     for (int pass = 1; pass < cfg.num_passes; ++pass) {
@@ -2220,14 +2682,14 @@ void Inkling2Engine::run_batch_verify_step_body(int num_groups, int total_M) {
                 d_prev_pass_blocks_, d_prev_pass_hidden_, q_ptr, d_messages_,
                 num_prev_blocks, total_M, H, 4, cfg.rms_norm_eps, stream_);
             run_layer(logical_idx, total_M, 0, nullptr, d_hidden_, d_block_states_, num_blocks, d_messages_,
-                      true, true, num_groups);
+                      true, true, num_groups, -1, nullptr, d_batch_swa_pos_);
         }
     }
 
     for (int l = loop_end; l < cfg.num_physical_layers; ++l, ++logical_idx) {
         maybe_tap(logical_idx);
         run_layer(logical_idx, total_M, 0, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr,
-                  true, true, num_groups);
+                  true, true, num_groups, -1, nullptr, d_batch_swa_pos_);
     }
 
     launch_block_attn_res_bf16_to_f32(
@@ -2241,24 +2703,49 @@ void Inkling2Engine::run_batch_verify_step_body(int num_groups, int total_M) {
     launch_softcap_f32(d_logits_, total_M * cfg.unpadded_vocab_size, cfg.final_logit_softcapping, stream_);
 }
 
-void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool compute_last_logits, bool verify_all_logits) {
+void Inkling2Engine::forward_chunk(
+    const int32_t* h_tokens,
+    int num_tokens,
+    bool compute_last_logits,
+    bool verify_all_logits,
+    bool rehydrate_mode,
+    int rehydrate_global_start,
+    int rehydrate_swa_start)
+{
     const auto& cfg = weights_.cfg;
     const int H = cfg.hidden_size;
     const size_t th = (size_t)num_tokens * H;
-    const int start_pos = cur_pos_;
+    const int slot = active_prefill_slot_;
 
-    if (start_pos + num_tokens > opts_.max_seq_len) {
-        throw std::runtime_error("Inkling2Engine: sequence length exceeds max_seq_len");
+    if (!rehydrate_mode) {
+        if (use_fixed_frame_) {
+            if (slot_cursors_[slot].logical_pos + num_tokens > opts_.max_seq_len) {
+                throw std::runtime_error("Inkling2Engine: logical sequence length exceeds max_seq_len");
+            }
+            if (cur_pos_ + num_tokens > ff_cfg_.frame_cap()) {
+                compact_fixed_frame_slot(slot, num_tokens);
+                cur_pos_ = slot_cursors_[slot].phys_pos;
+            }
+        } else if (cur_pos_ + num_tokens > opts_.max_seq_len) {
+            throw std::runtime_error("Inkling2Engine: sequence length exceeds max_seq_len");
+        }
     }
+
+    const int start_pos = rehydrate_mode ? rehydrate_global_start : cur_pos_;
+    const int swa_start_pos = rehydrate_mode
+        ? rehydrate_swa_start
+        : (use_fixed_frame_ ? static_cast<int>(slot_cursors_[slot].swa_pos) : cur_pos_);
 
     // Optional lightweight stage timing when NEFON_INK2_PROF=1
     const bool prof = (std::getenv("NEFON_INK2_PROF") != nullptr);
-    const bool use_graph = (active_prefill_slot_ == 0 && num_tokens == 1 && compute_last_logits && !verify_all_logits &&
+    const bool use_graph = (!rehydrate_mode && active_prefill_slot_ == 0 && num_tokens == 1 &&
+                            compute_last_logits && !verify_all_logits &&
                             !prof && std::getenv("NEFON_NO_GRAPH") == nullptr);
 
     if (use_graph) {
         HF_CUDA_CHECK(cudaMemcpyAsync(d_token_ids_, h_tokens, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
         HF_CUDA_CHECK(cudaMemcpyAsync(d_cur_pos_, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_swa_pos_, &swa_start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
         if (!decode_graph_exec_) {
             HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
             run_decode_step_body();
@@ -2267,9 +2754,11 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
         }
         HF_CUDA_CHECK(cudaGraphLaunch(decode_graph_exec_, stream_));
         if (capture_taps_ && tap_cb_) {
-            tap_cb_(d_taps_, start_pos, 1);
+            tap_cb_(d_taps_, swa_start_pos, 1);
         }
-        cur_pos_ += 1;
+        slot_cursors_[0].on_append(1);
+        cur_pos_ = slot_cursors_[0].phys_pos;
+        slot_pos_[0] = cur_pos_;
         return;
     }
     auto now_ms = [&]() -> double {
@@ -2311,7 +2800,7 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
     int logical_idx = 0;
     for (int l = 0; l < loop_start; ++l, ++logical_idx) {
         maybe_tap(logical_idx);
-        run_layer(logical_idx, num_tokens, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, verify_all_logits);
+        run_layer(logical_idx, num_tokens, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, verify_all_logits, false, 0, swa_start_pos);
     }
     double ts2 = now_ms(); t_prelude = ts2 - ts1;
 
@@ -2327,7 +2816,7 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
     // 3. First pass over loop core: physical layers 6..17 (logical 6..17)
     for (int i = 0; i < n_loop; ++i, ++logical_idx) {
         maybe_tap(logical_idx);
-        run_layer(logical_idx, num_tokens, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, verify_all_logits);
+        run_layer(logical_idx, num_tokens, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, verify_all_logits, false, 0, swa_start_pos);
     }
     double ts3 = now_ms(); t_loop0 = ts3 - ts2;
 
@@ -2360,7 +2849,7 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
                 d_prev_pass_blocks_, d_prev_pass_hidden_, q_ptr, d_messages_,
                 num_prev_blocks, num_tokens, H, 4, cfg.rms_norm_eps, stream_);
             maybe_tap(logical_idx);
-            run_layer(logical_idx, num_tokens, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, d_messages_, verify_all_logits);
+            run_layer(logical_idx, num_tokens, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, d_messages_, verify_all_logits, false, 0, swa_start_pos);
         }
     }
     double ts4 = now_ms(); t_loop12 = ts4 - ts3;
@@ -2368,7 +2857,7 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
     // 5. Epilogue: physical layers 18..23 (logical 42..47)
     for (int l = loop_end; l < cfg.num_physical_layers; ++l, ++logical_idx) {
         maybe_tap(logical_idx);
-        run_layer(logical_idx, num_tokens, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, verify_all_logits);
+        run_layer(logical_idx, num_tokens, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, verify_all_logits, false, 0, swa_start_pos);
     }
     double ts5 = now_ms(); t_epilogue = ts5 - ts4;
 
@@ -2380,11 +2869,11 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
         launch_rmsnorm_f32_to_bf16(d_mlp_in_, weights_.final_norm, d_proj_bf16_, num_tokens, H, cfg.rms_norm_eps, stream_);
         if (capture_taps_) {
             launch_bf16_to_f32(d_proj_bf16_, d_taps_[3], int(th), stream_);
-            if (!verify_all_logits) {
+            if (!verify_all_logits && !rehydrate_mode) {
                 if (active_prefill_slot_ == 0) {
-                    if (tap_cb_) tap_cb_(d_taps_, start_pos, num_tokens);
+                    if (tap_cb_) tap_cb_(d_taps_, swa_start_pos, num_tokens);
                 } else {
-                    if (slot_tap_cb_) slot_tap_cb_(active_prefill_slot_, d_taps_, start_pos, num_tokens);
+                    if (slot_tap_cb_) slot_tap_cb_(active_prefill_slot_, d_taps_, swa_start_pos, num_tokens);
                 }
             }
         }
@@ -2411,8 +2900,11 @@ void Inkling2Engine::forward_chunk(const int32_t* h_tokens, int num_tokens, bool
                     num_tokens, start_pos, t_embed, t_prelude, t_loop0, t_loop12, t_epilogue, t_unembed, ts6 - ts0);
     }
 
-    cur_pos_ += num_tokens;
-    if (active_prefill_slot_ == 0) slot_pos_[0] = cur_pos_;
+    if (!rehydrate_mode) {
+        slot_cursors_[slot].on_append(num_tokens);
+        cur_pos_ = slot_cursors_[slot].phys_pos;
+        slot_pos_[slot] = cur_pos_;
+    }
 }
 
 void Inkling2Engine::prefill_slot(int slot, const int32_t* h_tokens, int num_tokens, float* h_logits_out) {
@@ -2425,7 +2917,11 @@ void Inkling2Engine::prefill_slot(int slot, const int32_t* h_tokens, int num_tok
     if (slot < 0 || slot >= max_batch_slots_) {
         throw std::runtime_error("Inkling2Engine::prefill_slot: invalid slot " + std::to_string(slot));
     }
-    if (slot_pos_[slot] + num_tokens > slot_kv_cap_) {
+    if (use_fixed_frame_) {
+        if (slot_cursors_[slot].logical_pos + num_tokens > opts_.max_seq_len) {
+            throw std::runtime_error("Inkling2Engine::prefill_slot: logical sequence length exceeded max_seq_len");
+        }
+    } else if (slot_pos_[slot] + num_tokens > slot_kv_cap_) {
         throw std::runtime_error("Inkling2Engine::prefill_slot: slot KV capacity exceeded (" +
                                  std::to_string(slot_pos_[slot] + num_tokens) + " > " + std::to_string(slot_kv_cap_) + ")");
     }
@@ -2476,6 +2972,10 @@ void Inkling2Engine::prefill_slot(int slot, const int32_t* h_tokens, int num_tok
             if (st.k_blk_min) st.k_blk_min += glob_blk_off * H_kv * D;
             if (st.k_blk_max) st.k_blk_max += glob_blk_off * H_kv * D;
             st.cache_slots = slot_kv_cap_;
+        } else if (use_fixed_frame_) {
+            st.k_cache    += glob_tok_off * H_kv * D;
+            st.v_cache    += glob_tok_off * H_kv * D;
+            st.cache_slots = slot_kv_cap_;
         }
         st.k_conv_state    += kv_conv_off;
         st.v_conv_state    += kv_conv_off;
@@ -2488,9 +2988,12 @@ void Inkling2Engine::prefill_slot(int slot, const int32_t* h_tokens, int num_tok
     constexpr int kTapWindow = 512;
     cur_pos_ = slot_pos_[slot];
 
+    const int max_ch = use_fixed_frame_
+        ? std::min(opts_.max_chunk_tokens, std::max(64, ff_cfg_.verbatim_tail_cap() - 64))
+        : opts_.max_chunk_tokens;
     int offset = 0;
     while (offset < num_tokens) {
-        const int chunk = std::min(opts_.max_chunk_tokens, num_tokens - offset);
+        const int chunk = std::min(max_ch, num_tokens - offset);
         const bool is_last = (offset + chunk == num_tokens);
         capture_taps_ = want_slot_taps && (offset + chunk > num_tokens - kTapWindow);
         forward_chunk(h_tokens + offset, chunk, is_last && (h_logits_out != nullptr));
@@ -2511,9 +3014,12 @@ void Inkling2Engine::forward(const int32_t* h_tokens, int num_tokens, float* h_l
     if (num_tokens <= 0) return;
     constexpr int kTapWindow = 512; // DFlash-2 SWA window; earlier prefill tokens are overwritten before decode
     const bool saved_capture = capture_taps_;
+    const int max_ch = use_fixed_frame_
+        ? std::min(opts_.max_chunk_tokens, std::max(64, ff_cfg_.verbatim_tail_cap() - 64))
+        : opts_.max_chunk_tokens;
     int offset = 0;
     while (offset < num_tokens) {
-        const int chunk = std::min(opts_.max_chunk_tokens, num_tokens - offset);
+        const int chunk = std::min(max_ch, num_tokens - offset);
         const bool is_last = (offset + chunk == num_tokens);
         if (saved_capture) {
             capture_taps_ = (offset + chunk > num_tokens - kTapWindow);
@@ -2538,11 +3044,13 @@ void Inkling2Engine::forward_photon_middle(const int32_t* h_tokens, int num_toke
     const int loop_end   = cfg.core_end;
     const int n_loop     = loop_end - loop_start;
     constexpr int C = 4;
-    constexpr float kLogC = 1.3862943611198906f; // logf(4.0f)
 
+    const int max_ch = use_fixed_frame_
+        ? std::min(opts_.max_chunk_tokens, std::max(64, (ff_cfg_.verbatim_tail_cap() - 64) * C))
+        : opts_.max_chunk_tokens;
     int offset = 0;
     while (offset < num_tokens) {
-        int chunk = std::min(opts_.max_chunk_tokens, num_tokens - offset);
+        int chunk = std::min(max_ch, num_tokens - offset);
         chunk &= ~(C - 1);
         if (chunk <= 0) {
             // Tail < 4 tokens: run exact
@@ -2550,10 +3058,15 @@ void Inkling2Engine::forward_photon_middle(const int32_t* h_tokens, int num_toke
             break;
         }
         const int M_c = chunk / C;
-        const int start_pos = cur_pos_;
-        if (start_pos + M_c > opts_.max_seq_len) {
+        if (use_fixed_frame_) {
+            if (cur_pos_ + M_c > ff_cfg_.frame_cap()) {
+                compact_fixed_frame_slot(0, M_c);
+            }
+        } else if (cur_pos_ + M_c > opts_.max_seq_len) {
             throw std::runtime_error("Inkling2Engine::forward_photon_middle: sequence length exceeds max_seq_len");
         }
+        const int start_pos = cur_pos_;
+        const int swa_start = use_fixed_frame_ ? static_cast<int>(slot_cursors_[0].swa_pos) : start_pos;
         const size_t th_full = (size_t)chunk * H;
         const size_t th_c    = (size_t)M_c * H;
 
@@ -2569,7 +3082,7 @@ void Inkling2Engine::forward_photon_middle(const int32_t* h_tokens, int num_toke
         int num_blocks = 0;
         int logical_idx = 0;
         for (int l = 0; l < loop_start; ++l, ++logical_idx) {
-            run_layer(logical_idx, chunk, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, false);
+            run_layer(logical_idx, chunk, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, false, false, 0, swa_start);
         }
 
         // 2. Training-free C=4 RMS-preserving pool of hidden + pre-loop block states
@@ -2594,7 +3107,7 @@ void Inkling2Engine::forward_photon_middle(const int32_t* h_tokens, int num_toke
 
         // 3. Coarse deep layers (Loop Passes 0..2 + Epilogue, 42 layers on M_c tokens)
         for (int i = 0; i < n_loop; ++i, ++logical_idx) {
-            run_layer(logical_idx, M_c, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, false);
+            run_layer(logical_idx, M_c, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, false, false, 0, swa_start);
         }
         for (int pass = 1; pass < cfg.num_passes; ++pass) {
             const int skip = num_pre_loop_blocks + 1;
@@ -2621,14 +3134,16 @@ void Inkling2Engine::forward_photon_middle(const int32_t* h_tokens, int num_toke
                 launch_block_attn_res_bf16_to_bf16(
                     d_prev_pass_blocks_, d_prev_pass_hidden_, q_ptr, d_messages_,
                     num_prev_blocks, M_c, H, 4, cfg.rms_norm_eps, stream_);
-                run_layer(logical_idx, M_c, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, d_messages_, false);
+                run_layer(logical_idx, M_c, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, d_messages_, false, false, 0, swa_start);
             }
         }
         for (int l = loop_end; l < cfg.num_physical_layers; ++l, ++logical_idx) {
-            run_layer(logical_idx, M_c, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, false);
+            run_layer(logical_idx, M_c, start_pos, nullptr, d_hidden_, d_block_states_, num_blocks, nullptr, false, false, 0, swa_start);
         }
 
-        cur_pos_ += M_c;
+        const int new_raw_end = static_cast<int>(slot_cursors_[0].logical_pos) + chunk;
+        slot_cursors_[0].on_photon_append(M_c, C, new_raw_end);
+        cur_pos_ = slot_cursors_[0].phys_pos;
         slot_pos_[0] = cur_pos_;
         offset += chunk;
     }
@@ -2719,7 +3234,12 @@ void Inkling2Engine::forward_verify_argmax(const int32_t* h_tokens, int K, int32
     const size_t kv_conv_bytes = (size_t)cfg.num_key_value_heads * cfg.head_dim * 3 * sizeof(float);
     const size_t h_conv_bytes  = (size_t)cfg.hidden_size * 3 * sizeof(float);
 
+    if (use_fixed_frame_ && cur_pos_ + K > ff_cfg_.frame_cap()) {
+        compact_fixed_frame_slot(0, K);
+    }
     verify_saved_pos_ = cur_pos_;
+    verify_saved_swa_pos_ = slot_cursors_[0].swa_pos;
+    verify_saved_logical_pos_ = slot_cursors_[0].logical_pos;
     verify_k_ = K;
     verify_branch_b_spec_ = branch_b_spec;
     HF_CUDA_CHECK(cudaMemcpyAsync(d_branch_b_spec_, &branch_b_spec, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
@@ -2728,11 +3248,13 @@ void Inkling2Engine::forward_verify_argmax(const int32_t* h_tokens, int K, int32
                             std::getenv("NEFON_INK2_PROF") == nullptr &&
                             std::getenv("NEFON_NO_GRAPH") == nullptr);
     if (use_graph) {
-        if (cur_pos_ + K > opts_.max_seq_len) {
+        if (!use_fixed_frame_ && cur_pos_ + K > opts_.max_seq_len) {
             throw std::runtime_error("Inkling2Engine: sequence length exceeds max_seq_len");
         }
+        const int32_t swa_p = static_cast<int32_t>(verify_saved_swa_pos_);
         HF_CUDA_CHECK(cudaMemcpyAsync(d_token_ids_, h_tokens, (size_t)K * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
         HF_CUDA_CHECK(cudaMemcpyAsync(d_cur_pos_, &cur_pos_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_swa_pos_, &swa_p, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
         if (!verify_graph_execs_[K]) {
             HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
             run_verify_step_body(K);
@@ -2740,7 +3262,9 @@ void Inkling2Engine::forward_verify_argmax(const int32_t* h_tokens, int K, int32
             HF_CUDA_CHECK(cudaGraphInstantiate(&verify_graph_execs_[K], verify_graphs_[K], nullptr, nullptr, 0));
         }
         HF_CUDA_CHECK(cudaGraphLaunch(verify_graph_execs_[K], stream_));
-        cur_pos_ += K;
+        slot_cursors_[0].on_append(K);
+        cur_pos_ = slot_cursors_[0].phys_pos;
+        slot_pos_[0] = cur_pos_;
     } else {
         if (d_sconv_commit_entries_ != nullptr && sconv_commit_count_ > 0) {
             launch_sconv_snapshot_state_batched(
@@ -2770,7 +3294,12 @@ void Inkling2Engine::forward_verify(const int32_t* h_tokens, int K, float* h_log
     const size_t kv_conv_bytes = (size_t)cfg.num_key_value_heads * cfg.head_dim * 3 * sizeof(float);
     const size_t h_conv_bytes  = (size_t)cfg.hidden_size * 3 * sizeof(float);
 
+    if (use_fixed_frame_ && cur_pos_ + K > ff_cfg_.frame_cap()) {
+        compact_fixed_frame_slot(0, K);
+    }
     verify_saved_pos_ = cur_pos_;
+    verify_saved_swa_pos_ = slot_cursors_[0].swa_pos;
+    verify_saved_logical_pos_ = slot_cursors_[0].logical_pos;
     verify_k_ = K;
     verify_branch_b_spec_ = branch_b_spec;
     HF_CUDA_CHECK(cudaMemcpyAsync(d_branch_b_spec_, &branch_b_spec, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
@@ -2779,11 +3308,13 @@ void Inkling2Engine::forward_verify(const int32_t* h_tokens, int K, float* h_log
                             std::getenv("NEFON_INK2_PROF") == nullptr &&
                             std::getenv("NEFON_NO_GRAPH") == nullptr);
     if (use_graph) {
-        if (cur_pos_ + K > opts_.max_seq_len) {
+        if (!use_fixed_frame_ && cur_pos_ + K > opts_.max_seq_len) {
             throw std::runtime_error("Inkling2Engine: sequence length exceeds max_seq_len");
         }
+        const int32_t swa_p = static_cast<int32_t>(verify_saved_swa_pos_);
         HF_CUDA_CHECK(cudaMemcpyAsync(d_token_ids_, h_tokens, (size_t)K * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
         HF_CUDA_CHECK(cudaMemcpyAsync(d_cur_pos_, &cur_pos_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_swa_pos_, &swa_p, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
         if (!verify_graph_execs_[K]) {
             HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
             run_verify_step_body(K);
@@ -2791,7 +3322,9 @@ void Inkling2Engine::forward_verify(const int32_t* h_tokens, int K, float* h_log
             HF_CUDA_CHECK(cudaGraphInstantiate(&verify_graph_execs_[K], verify_graphs_[K], nullptr, nullptr, 0));
         }
         HF_CUDA_CHECK(cudaGraphLaunch(verify_graph_execs_[K], stream_));
-        cur_pos_ += K;
+        slot_cursors_[0].on_append(K);
+        cur_pos_ = slot_cursors_[0].phys_pos;
+        slot_pos_[0] = cur_pos_;
     } else {
         if (d_sconv_commit_entries_ != nullptr && sconv_commit_count_ > 0) {
             launch_sconv_snapshot_state_batched(
@@ -2828,22 +3361,28 @@ void Inkling2Engine::forward_batch_decode(
         throw std::runtime_error("Inkling2Engine::forward_batch_decode: invalid B=" + std::to_string(B));
     }
     int32_t h_pos[MAX_BATCH_SLOTS];
+    int32_t h_swa_pos[MAX_BATCH_SLOTS];
     for (int m = 0; m < B; ++m) {
         const int s = slot_ids[m];
         if (s < 0 || s >= max_batch_slots_) {
             throw std::runtime_error("Inkling2Engine::forward_batch_decode: invalid slot " + std::to_string(s));
         }
+        if (use_fixed_frame_ && slot_cursors_[s].phys_pos + 1 > ff_cfg_.frame_cap()) {
+            compact_fixed_frame_slot(s, 1);
+        }
         const int p = (s == 0) ? cur_pos_ : slot_pos_[s];
-        if (p + 1 > slot_kv_cap_) {
+        if (!use_fixed_frame_ && p + 1 > slot_kv_cap_) {
             throw std::runtime_error("Inkling2Engine::forward_batch_decode: slot " + std::to_string(s) +
                                      " exceeded slot_kv_cap=" + std::to_string(slot_kv_cap_));
         }
         h_pos[m] = p;
+        h_swa_pos[m] = use_fixed_frame_ ? static_cast<int32_t>(slot_cursors_[s].swa_pos) : p;
     }
 
     HF_CUDA_CHECK(cudaMemcpyAsync(d_token_ids_, h_tokens, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     HF_CUDA_CHECK(cudaMemcpyAsync(d_batch_slot_ids_, slot_ids, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     HF_CUDA_CHECK(cudaMemcpyAsync(d_batch_pos_, h_pos, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_batch_swa_pos_, h_swa_pos, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
 
     const bool use_graph = (std::getenv("NEFON_INK2_PROF") == nullptr &&
                             std::getenv("NEFON_NO_GRAPH") == nullptr);
@@ -2861,12 +3400,9 @@ void Inkling2Engine::forward_batch_decode(
 
     for (int m = 0; m < B; ++m) {
         const int s = slot_ids[m];
-        if (s == 0) {
-            cur_pos_ += 1;
-            slot_pos_[0] = cur_pos_;
-        } else {
-            slot_pos_[s] += 1;
-        }
+        slot_cursors_[s].on_append(1);
+        slot_pos_[s] = slot_cursors_[s].phys_pos;
+        if (s == 0) cur_pos_ = slot_cursors_[0].phys_pos;
     }
 
     const int V = weights_.cfg.unpadded_vocab_size;
@@ -2895,6 +3431,7 @@ void Inkling2Engine::forward_batch_verify(
     }
     int32_t h_slot_ids[MAX_VERIFY_K];
     int32_t h_pos[MAX_VERIFY_K];
+    int32_t h_swa_pos[MAX_VERIFY_K];
     int32_t h_group_offs[MAX_BATCH_SLOTS];
     int off = 0;
     for (int g = 0; g < num_groups; ++g) {
@@ -2903,16 +3440,22 @@ void Inkling2Engine::forward_batch_verify(
         if (s < 0 || s >= max_batch_slots_ || len < 1 || off + len > total_M) {
             throw std::runtime_error("Inkling2Engine::forward_batch_verify: invalid group descriptor");
         }
+        if (use_fixed_frame_ && slot_cursors_[s].phys_pos + len > ff_cfg_.frame_cap()) {
+            compact_fixed_frame_slot(s, len);
+        }
         const int base_p = (s == 0) ? cur_pos_ : slot_pos_[s];
-        if (base_p + len > slot_kv_cap_) {
+        if (!use_fixed_frame_ && base_p + len > slot_kv_cap_) {
             throw std::runtime_error("Inkling2Engine::forward_batch_verify: slot " + std::to_string(s) +
                                      " exceeded slot_kv_cap=" + std::to_string(slot_kv_cap_));
         }
         batch_verify_saved_pos_[g] = base_p;
+        batch_verify_saved_swa_pos_[g] = use_fixed_frame_ ? slot_cursors_[s].swa_pos : static_cast<int64_t>(base_p);
+        batch_verify_saved_logical_pos_[g] = slot_cursors_[s].logical_pos;
         h_group_offs[g] = off;
         for (int k = 0; k < len; ++k) {
             h_slot_ids[off + k] = s;
             h_pos[off + k]      = base_p + k;
+            h_swa_pos[off + k]  = static_cast<int32_t>(batch_verify_saved_swa_pos_[g]) + k;
         }
         off += len;
     }
@@ -2923,6 +3466,7 @@ void Inkling2Engine::forward_batch_verify(
     HF_CUDA_CHECK(cudaMemcpyAsync(d_token_ids_, h_tokens, (size_t)total_M * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     HF_CUDA_CHECK(cudaMemcpyAsync(d_batch_slot_ids_, h_slot_ids, (size_t)total_M * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     HF_CUDA_CHECK(cudaMemcpyAsync(d_batch_pos_, h_pos, (size_t)total_M * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_batch_swa_pos_, h_swa_pos, (size_t)total_M * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     HF_CUDA_CHECK(cudaMemcpyAsync(d_group_slots_, group_slots, (size_t)num_groups * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     HF_CUDA_CHECK(cudaMemcpyAsync(d_group_offs_, h_group_offs, (size_t)num_groups * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     HF_CUDA_CHECK(cudaMemcpyAsync(d_group_lens_, group_lens, (size_t)num_groups * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
@@ -2962,12 +3506,14 @@ void Inkling2Engine::commit_batch_verify(
     if (num_groups <= 0 || num_groups > max_batch_slots_) return;
     for (int g = 0; g < num_groups; ++g) {
         const int s = group_slots[g];
-        const int new_pos = batch_verify_saved_pos_[g] + group_accepted[g];
-        if (s == 0) {
-            cur_pos_ = new_pos;
-            slot_pos_[0] = new_pos;
-        } else if (s > 0 && s < max_batch_slots_) {
+        const int acc = group_accepted[g];
+        const int new_pos = batch_verify_saved_pos_[g] + acc;
+        if (s >= 0 && s < max_batch_slots_) {
+            slot_cursors_[s].phys_pos = new_pos;
+            slot_cursors_[s].swa_pos = batch_verify_saved_swa_pos_[g] + acc;
+            slot_cursors_[s].logical_pos = batch_verify_saved_logical_pos_[g] + acc;
             slot_pos_[s] = new_pos;
+            if (s == 0) cur_pos_ = new_pos;
         }
     }
     HF_CUDA_CHECK(cudaMemcpyAsync(d_group_slots_, group_slots, (size_t)num_groups * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
@@ -3007,8 +3553,11 @@ void Inkling2Engine::commit_verify(int num_accepted) {
     }
     cur_pos_ = verify_saved_pos_ + num_accepted;
     slot_pos_[0] = cur_pos_;
+    slot_cursors_[0].phys_pos = cur_pos_;
+    slot_cursors_[0].swa_pos = verify_saved_swa_pos_ + num_accepted;
+    slot_cursors_[0].logical_pos = verify_saved_logical_pos_ + num_accepted;
     if (capture_taps_ && tap_cb_ && num_accepted > 0) {
-        tap_cb_(d_taps_, verify_saved_pos_, num_accepted);
+        tap_cb_(d_taps_, static_cast<int>(verify_saved_swa_pos_), num_accepted);
     }
     if (num_accepted == verify_k_ && verify_branch_b_spec_ == 0) {
         verify_k_ = 0;

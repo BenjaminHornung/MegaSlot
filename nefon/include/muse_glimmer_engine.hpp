@@ -7,6 +7,7 @@
 #include "model_weights.cuh"
 #include "muse_glimmer_config.hpp"
 #include "muse_glimmer_disk_spill.hpp"
+#include "whole_symbol_bloom.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -66,6 +67,12 @@ public:
     void reset();
 
     void set_cancel_check(std::function<bool()> fn) { cancel_check_ = std::move(fn); }
+    void set_prefill_progress_cb(std::function<void(int64_t)> fn) { prefill_progress_cb_ = std::move(fn); }
+    int slot_photon_compressed_end(int slot) const {
+        return (slot >= 0 && slot < static_cast<int>(slot_photon_compressed_end_.size()))
+                   ? slot_photon_compressed_end_[static_cast<size_t>(slot)]
+                   : 0;
+    }
 
     // Rewind or reuse prefix of `history_ids_` up to `new_pos`.
     // Returns true if prefix up to `new_pos` was safely preserved without reset.
@@ -129,6 +136,7 @@ public:
     int num_global_pages() const { return num_global_pages_; }
     int free_global_pages() const { return static_cast<int>(free_global_pages_.size()); }
     int total_kv_capacity_tokens() const;
+    int used_kv_tokens() const;
     int estimate_prefill_kv_tokens(int num_tokens) const;
     bool can_allocate_tokens(int total_tokens) const;
     void reset_slot(int slot);
@@ -138,6 +146,22 @@ public:
         if (slot >= 0 && slot < static_cast<int>(slot_pinned_exact_ranges_.size())) {
             slot_pinned_exact_ranges_[static_cast<size_t>(slot)] = std::move(ranges);
         }
+    }
+    void add_slot_pinned_exact_ranges(int slot, const std::vector<std::pair<int, int>>& ranges) {
+        if (slot >= 0 && slot < static_cast<int>(slot_pinned_exact_ranges_.size()) && !ranges.empty()) {
+            auto& dst = slot_pinned_exact_ranges_[static_cast<size_t>(slot)];
+            dst.insert(dst.end(), ranges.begin(), ranges.end());
+        }
+    }
+    hf::WholeSymbolBloom& slot_bloom_spill(int slot) {
+        return slot_bloom_spill_[static_cast<size_t>(slot)];
+    }
+    const hf::WholeSymbolBloom& slot_bloom_spill(int slot) const {
+        return slot_bloom_spill_[static_cast<size_t>(slot)];
+    }
+    bool slot_has_compressed_spans(int slot) const {
+        return slot >= 0 && slot < static_cast<int>(slot_bloom_spill_.size()) &&
+               slot_bloom_spill_[static_cast<size_t>(slot)].has_evictions();
     }
     int32_t prefill_slot_chunk(
         int slot, const int64_t* h_tokens, int chunk_len, bool is_last,
@@ -203,7 +227,9 @@ public:
                    : static_cast<int64_t>(slot_pos(slot));
     }
     void compact_fixed_frame_slot(int slot, int min_free_needed = 1);
-    void rehydrate_fixed_frame_recalled(int slot, const int64_t* h_tokens, int count);
+    void rehydrate_fixed_frame_recalled(int slot, const int64_t* h_tokens, int count,
+                                        int recalled_offset = 0, bool mask_unused_tail = true);
+    void rebind_compacted_prefix_history(int slot, const int64_t* new_prefix, size_t new_len);
     bool use_kvarn_global() const { return use_kvarn_global_; }
     int logits_stride() const { return (w_output_.rows > cfg_.vocab_size) ? w_output_.rows : cfg_.vocab_size; }
     void output_exl3_logits_to(const float* d_x_norm, float* d_logits_out, int B, cudaStream_t stream = nullptr);
@@ -329,7 +355,8 @@ private:
                             double* prof_qkv = nullptr, double* prof_attn = nullptr,
                             double* prof_wo = nullptr, double* prof_ffn_gu = nullptr,
                             double* prof_ffn_dn = nullptr,
-                            bool* pre_i8_ready = nullptr, bool* pre_bf16_ready = nullptr);
+                            bool* pre_i8_ready = nullptr, bool* pre_bf16_ready = nullptr,
+                            int swa_past_len = -1, const int32_t* d_swa_past_len = nullptr);
     int32_t forward_chunk(const int64_t* h_tokens, int M, bool compute_logits, float* h_logits_out,
                           float* d_taps_out = nullptr, const int* tap_layers = nullptr, int num_taps = 0,
                           int slot_id = 0, const int* batch_slots = nullptr,
@@ -354,6 +381,7 @@ private:
     hf::fixed_frame::FixedFrameConfig fixed_frame_cfg_ = hf::fixed_frame::FixedFrameConfig::muse_glimmer_default();
     float* d_ff_gist_mass_ = nullptr; // [max_batch_slots, n_glob, num_kv_heads, gist_cap]
     std::vector<int64_t> slot_logical_pos_;
+    std::vector<int64_t> slot_swa_pos_;
     int last_prefill_compressed_from_ = -1;
     hf::kvarn::KVarNMode kvarn_mode_ = hf::kvarn::KVarNMode::OFF;
     hf::kvarn::KVarNTileLayout kvarn_layout_{};
@@ -378,6 +406,7 @@ private:
     int32_t* d_global_page_table_ = nullptr;
     int32_t* d_batch_slots_ = nullptr;
     int32_t* d_batch_pos_   = nullptr;
+    int32_t* d_swa_batch_pos_ = nullptr;
 
     // KV caches: SWA layers use a ring of `swa_cap_`, global layers use `max_seq_len_`.
     __half* d_swa_k_cache_       = nullptr;
@@ -421,6 +450,7 @@ private:
     int32_t* d_topk_ids_    = nullptr;
     float* d_topk_vals_     = nullptr;
     int32_t* d_cur_pos_     = nullptr;
+    int32_t* d_swa_cur_pos_ = nullptr;
     uint32_t* d_tree_mask_  = nullptr;
     int32_t* d_tree_depth_  = nullptr;
     int32_t* d_tree_slots_  = nullptr;
@@ -491,6 +521,7 @@ private:
         std::string disk_path;
         uint64_t disk_bytes = 0;
         std::vector<int64_t> history_ids;
+        hf::WholeSymbolBloom bloom_spill;
         // Immutable payload shared zero-copy with the async NVMe spill writer thread.
         std::shared_ptr<DiskSpillPayload> payload;
 
@@ -564,6 +595,7 @@ private:
         size_t elem_bytes, bool to_host);
 
     std::function<bool()> cancel_check_;
+    std::function<void(int64_t)> prefill_progress_cb_;
 
     bool use_m1_graph_ = true;
     cudaGraphExec_t m1_graph_argmax_ = nullptr;
@@ -609,7 +641,10 @@ private:
     int photon_head_tokens_ = 512;
     int photon_tail_tokens_ = 512;
     std::vector<int> slot_photon_l02_pos_;
+    std::vector<int> slot_photon_compressed_end_;
+    int visual_raw_base_override_ = -1;
     std::vector<std::vector<std::pair<int, int>>> slot_pinned_exact_ranges_;
+    std::vector<hf::WholeSymbolBloom> slot_bloom_spill_;
     float* d_global_kv_logit_bias_ = nullptr; // [global_bias_cap_] bounded log-mass bias for compressed/merged global KV
     size_t global_bias_cap_ = 0;
     std::vector<uint8_t> slot_has_photon_bias_;

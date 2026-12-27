@@ -268,12 +268,47 @@ inline std::vector<ToolSchemaEntry> extract_tool_schemas_from_text(
         (head.find("<tool_") != std::string_view::npos) ||
         (head.find("<functions") != std::string_view::npos) ||
         (head.find("<available_tools") != std::string_view::npos) ||
+        (head.find("// Function schemas") != std::string_view::npos) ||
         (head.find("\"inputSchema\"") != std::string_view::npos) ||
         (head.find("\"input_schema\"") != std::string_view::npos) ||
         (head.find("\"parametersJsonSchema\"") != std::string_view::npos) ||
         (head.find("\"function_declarations\"") != std::string_view::npos) ||
         (head.find("\"parameters\"") != std::string_view::npos);
     if (!maybe_tools) return out;
+
+    // 0. Scan Muse-Glimmer `// Function schemas` blocks (`name("desc"): {...}` lines).
+    bool found_wrapper = false;
+    if (const size_t fs_pos = head.find("// Function schemas"); fs_pos != std::string_view::npos) {
+        size_t line_s = head.find('\n', fs_pos);
+        size_t sec_end = head.find("\n\nHere are examples of how to call functions", fs_pos);
+        if (sec_end == std::string_view::npos) sec_end = head.size();
+        while (line_s != std::string_view::npos && line_s + 1 < sec_end) {
+            ++line_s;
+            size_t line_e = head.find('\n', line_s);
+            if (line_e == std::string_view::npos || line_e > sec_end) line_e = sec_end;
+            const std::string_view line = head.substr(line_s, line_e - line_s);
+            if (line.empty()) {
+                line_s = line_e;
+                continue;
+            }
+            const size_t lp = line.find('(');
+            const size_t brace = line.find('{', lp == std::string_view::npos ? 0 : lp);
+            if (lp != std::string_view::npos && lp > 0 && lp <= 96 && brace != std::string_view::npos) {
+                std::string_view nm = line.substr(0, lp);
+                while (!nm.empty() && (nm.front() == ' ' || nm.front() == '\t')) nm.remove_prefix(1);
+                while (!nm.empty() && (nm.back() == ' ' || nm.back() == '\t')) nm.remove_suffix(1);
+                if (!nm.empty() && nm.find(' ') == std::string_view::npos) {
+                    ToolSchemaEntry entry;
+                    entry.name = std::string(nm);
+                    entry.byte_begin = line_s;
+                    entry.byte_end = line_e;
+                    out.push_back(std::move(entry));
+                    found_wrapper = true;
+                }
+            }
+            line_s = line_e;
+        }
+    }
 
     // 1. Scan recognized XML container wrappers first so we keep exact wrapper boundaries.
     static constexpr const char* kWrappers[][2] = {
@@ -283,7 +318,6 @@ inline std::vector<ToolSchemaEntry> extract_tool_schemas_from_text(
         {"<available_tools>", "</available_tools>"},
         {"<tool_declarations>", "</tool_declarations>"},
     };
-    bool found_wrapper = false;
     for (const auto& pair : kWrappers) {
         const std::string_view otag = pair[0];
         const std::string_view ctag = pair[1];
@@ -496,8 +530,113 @@ inline std::vector<std::pair<int, int>> build_atomic_tool_pin_ranges(
     return merged;
 }
 
+// Format a compact system-framed Muse-Glimmer tool-calling recall block suitable for permanent
+// pinning in the Fixed-Frame `[recalled]` band so every declared tool name, parameter signature,
+// and `<atem:function_calls>` protocol remains verbatim even past 100K+ tokens.
+// IMPORTANT: strictly preserves Muse-Glimmer's native `name(): {"type":"object","properties":{...}}`
+// schema syntax and `<atem:function_calls>` invocation example so the model never mimics invented syntax.
+inline std::string format_muse_glimmer_tool_recall_block(
+    const std::vector<ToolSchemaEntry>& schemas,
+    std::string_view source_text,
+    size_t max_chars = 2400)
+{
+    if (schemas.empty() || max_chars < 320) return {};
+    std::string out;
+    out.reserve(std::min(max_chars + 128, size_t(4096)));
+    out += "<|start|>system<|message|>In this environment you have access to a set of tools.\n"
+           "Invoke a function by writing a \"<atem:function_calls>\" block:\n"
+           "to=" + schemas[0].name + "\n\n"
+           "<atem:function_calls>\n<atem:invoke name=\"" + schemas[0].name + "\">\n"
+           "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n"
+           "</atem:invoke>\n</atem:function_calls>\n\n"
+           "// Function schemas\n";
+
+    std::string footer = "\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., " +
+                         schemas[0].name + ")\", \"user\".<|eot|>";
+    const size_t body_budget = (max_chars > footer.size() + 64) ? (max_chars - footer.size()) : max_chars;
+
+    size_t raw_total = 0;
+    for (const auto& s : schemas) {
+        if (s.byte_end > s.byte_begin && s.byte_end <= source_text.size()) {
+            raw_total += (s.byte_end - s.byte_begin) + 1;
+        }
+    }
+    const bool use_raw = (out.size() + raw_total <= body_budget);
+
+    auto extract_param_names = [](std::string_view entry_sv) -> std::vector<std::string> {
+        std::vector<std::string> res;
+        const size_t ppos = entry_sv.find("\"properties\"");
+        if (ppos == std::string_view::npos) return res;
+        const size_t ob = entry_sv.find('{', ppos);
+        if (ob == std::string_view::npos) return res;
+        int depth = 0;
+        bool in_str = false;
+        bool esc = false;
+        for (size_t i = ob; i < entry_sv.size(); ++i) {
+            const char c = entry_sv[i];
+            if (in_str) {
+                if (esc) { esc = false; continue; }
+                if (c == '\\') { esc = true; continue; }
+                if (c == '"') { in_str = false; }
+                continue;
+            }
+            if (c == '{') {
+                ++depth;
+            } else if (c == '}') {
+                --depth;
+                if (depth <= 0) break;
+            } else if (c == '"' && depth == 1) {
+                const size_t ks = i + 1;
+                size_t ke = ks;
+                bool ke_esc = false;
+                while (ke < entry_sv.size()) {
+                    if (ke_esc) { ke_esc = false; ++ke; continue; }
+                    if (entry_sv[ke] == '\\') { ke_esc = true; ++ke; continue; }
+                    if (entry_sv[ke] == '"') break;
+                    ++ke;
+                }
+                size_t after = ke + 1;
+                while (after < entry_sv.size() && (entry_sv[after] == ' ' || entry_sv[after] == '\t')) ++after;
+                if (after < entry_sv.size() && entry_sv[after] == ':' && ke > ks) {
+                    res.emplace_back(entry_sv.data() + ks, ke - ks);
+                }
+                i = ke;
+            }
+        }
+        return res;
+    };
+
+    for (const auto& s : schemas) {
+        std::string line;
+        if (use_raw && s.byte_end > s.byte_begin && s.byte_end <= source_text.size()) {
+            line.assign(source_text.data() + s.byte_begin, s.byte_end - s.byte_begin);
+            line += '\n';
+        } else {
+            std::string_view sv = (s.byte_end > s.byte_begin && s.byte_end <= source_text.size())
+                ? source_text.substr(s.byte_begin, s.byte_end - s.byte_begin)
+                : std::string_view{};
+            const auto pnames = extract_param_names(sv);
+            // Native Muse-Glimmer JSONSchema signature: `name(): {"type":"object","properties":{"p":{}}}`
+            line = s.name + "(): {\"type\":\"object\",\"properties\":{";
+            for (size_t pi = 0; pi < pnames.size(); ++pi) {
+                if (pi > 0) line += ',';
+                line += '"';
+                line += pnames[pi];
+                line += "\":{}";
+            }
+            line += "}}\n";
+        }
+        if (out.size() + line.size() > body_budget) break;
+        out += line;
+    }
+    out += footer;
+    return out;
+}
+
 // Token-array entry point for servers that only hold `prompt_ids` + `decode_one(tok)`.
-// Fast-exits in < 0.2 ms on non-tool prompts by probing only the first 2,048 tokens for tool markers.
+// Fast-exits on non-tool prompts once the first system turn closes (`<|eot|>` / `<|im_end|>`)
+// or after probing up to `max_scan_tokens` (so large 15K-25K agent system prompts whose
+// `// Function schemas` appear at the end of the system message are always detected).
 template <typename IntT, typename DecodeOneFn>
 inline std::vector<std::pair<int, int>> build_atomic_tool_pin_ranges_from_tokens(
     const IntT* prompt_ids,
@@ -506,58 +645,68 @@ inline std::vector<std::pair<int, int>> build_atomic_tool_pin_ranges_from_tokens
     int front_exact_tokens = 512,
     int max_schemas = 4,
     int max_pin_tokens = 2048,
-    int max_scan_tokens = 24576)
+    int max_scan_tokens = 49152)
 {
     if (!atomic_tool_schema_enabled() || !prompt_ids || total_tokens <= front_exact_tokens + 256) {
         return {};
     }
-    const int probe_lim = std::min(total_tokens, 2048);
+    const int scan_lim = std::min(total_tokens, max_scan_tokens);
     std::string head_text;
-    head_text.reserve(static_cast<size_t>(probe_lim) * 5);
+    head_text.reserve(static_cast<size_t>(std::min(scan_lim, 8192)) * 5);
     std::vector<size_t> cum_bytes;
-    cum_bytes.reserve(static_cast<size_t>(std::min(total_tokens, max_scan_tokens)) + 1);
+    cum_bytes.reserve(static_cast<size_t>(scan_lim) + 1);
     cum_bytes.push_back(0);
 
-    for (int t = 0; t < probe_lim; ++t) {
-        head_text += decode_one(prompt_ids[t]);
-        cum_bytes.push_back(head_text.size());
-    }
-    const bool maybe_tools =
-        (head_text.find("<tools") != std::string::npos) ||
-        (head_text.find("<tool_") != std::string::npos) ||
-        (head_text.find("<functions") != std::string::npos) ||
-        (head_text.find("<available_tools") != std::string::npos) ||
-        (head_text.find("\"inputSchema\"") != std::string::npos) ||
-        (head_text.find("\"input_schema\"") != std::string::npos) ||
-        (head_text.find("\"parametersJsonSchema\"") != std::string::npos) ||
-        (head_text.find("\"function_declarations\"") != std::string::npos) ||
-        (head_text.find("\"parameters\"") != std::string::npos);
-    if (!maybe_tools) return {};
-
-    const int scan_lim = std::min(total_tokens, max_scan_tokens);
     static constexpr const char* kCloseTags[] = {
-        "</tools>", "</tool_definitions>", "</functions>", "</available_tools>", "</tool_declarations>"
+        "</tools>", "</tool_definitions>", "</functions>", "</available_tools>", "</tool_declarations>",
+        "Here are examples of how to call functions"
     };
-    bool has_open_xml =
-        (head_text.find("<tools>") != std::string::npos) ||
-        (head_text.find("<tool_definitions>") != std::string::npos) ||
-        (head_text.find("<functions>") != std::string::npos) ||
-        (head_text.find("<available_tools>") != std::string::npos) ||
-        (head_text.find("<tool_declarations>") != std::string::npos);
-    auto has_close_xml = [&]() {
+    auto has_tool_marker = [](const std::string& s) {
+        return (s.find("<tools") != std::string::npos) ||
+               (s.find("<tool_") != std::string::npos) ||
+               (s.find("<functions") != std::string::npos) ||
+               (s.find("<available_tools") != std::string::npos) ||
+               (s.find("// Function schemas") != std::string::npos) ||
+               (s.find("\"inputSchema\"") != std::string::npos) ||
+               (s.find("\"input_schema\"") != std::string::npos) ||
+               (s.find("\"parametersJsonSchema\"") != std::string::npos) ||
+               (s.find("\"function_declarations\"") != std::string::npos) ||
+               (s.find("\"parameters\"") != std::string::npos);
+    };
+    auto has_open_wrapper = [](const std::string& s) {
+        return (s.find("<tools>") != std::string::npos) ||
+               (s.find("<tool_definitions>") != std::string::npos) ||
+               (s.find("<functions>") != std::string::npos) ||
+               (s.find("<available_tools>") != std::string::npos) ||
+               (s.find("<tool_declarations>") != std::string::npos) ||
+               (s.find("// Function schemas") != std::string::npos);
+    };
+    auto has_close_wrapper = [](const std::string& s) {
         for (const char* ct : kCloseTags) {
-            if (head_text.find(ct) != std::string::npos) return true;
+            if (s.find(ct) != std::string::npos) return true;
         }
         return false;
     };
-    bool xml_closed = has_open_xml && has_close_xml();
-    for (int t = probe_lim; t < scan_lim && !xml_closed; ++t) {
-        head_text += decode_one(prompt_ids[t]);
+
+    bool maybe_tools = false;
+    bool open_seen = false;
+    for (int t = 0; t < scan_lim; ++t) {
+        const std::string piece = decode_one(prompt_ids[t]);
+        head_text += piece;
         cum_bytes.push_back(head_text.size());
-        if (has_open_xml && (t & 63) == 63 && has_close_xml()) {
-            xml_closed = true;
+        // Fast-exit at end of system message if no tool declarations were seen, or right after wrapper closes.
+        if (piece.find("<|eot|>") != std::string::npos || piece.find("<|im_end|>") != std::string::npos) {
+            if (!maybe_tools) maybe_tools = has_tool_marker(head_text);
+            break;
+        }
+        if ((t & 255) == 255) {
+            if (!maybe_tools) maybe_tools = has_tool_marker(head_text);
+            if (maybe_tools && !open_seen) open_seen = has_open_wrapper(head_text);
+            if (open_seen && has_close_wrapper(head_text)) break;
         }
     }
+    if (!maybe_tools) maybe_tools = has_tool_marker(head_text);
+    if (!maybe_tools) return {};
 
     auto schemas = extract_tool_schemas_from_text(head_text, head_text.size());
     if (schemas.empty()) return {};
