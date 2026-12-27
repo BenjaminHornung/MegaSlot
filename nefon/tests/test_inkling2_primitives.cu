@@ -599,5 +599,125 @@ int main() {
         chk(cudaFree(d_bslots), "f"); chk(cudaFree(d_bpos), "f");
     }
 
+    // -------------------------------------------------------------------------
+    // Test: Batched BF16 Global KV Write + Per-Slot kv_logit_bias (Fixed-Frame)
+    // Verifies B=2 batched attention with distinct per-slot logit biases
+    // (positive gist mass bias + -1e4f masked recalled tail) matches solo B=1
+    // attention bit-closely and has zero cross-slot bias leakage.
+    // -------------------------------------------------------------------------
+    {
+        const int num_q_heads = 24;
+        const int num_kv_heads = 8;
+        const int D = 128;
+        const int rel_extent = 64;
+        const int max_slots = 2;
+        const int slot_cap = 256;
+        const int kv_stride = num_kv_heads * D;
+        const int init_lens[2] = {120, 180};
+        const int32_t h_slots[2] = {0, 1};
+        const int32_t h_bpos[2] = {init_lens[0], init_lens[1]};
+
+        std::vector<__nv_bfloat16> h_k(size_t(max_slots) * slot_cap * kv_stride, to_bf16(0.0f));
+        std::vector<__nv_bfloat16> h_v(size_t(max_slots) * slot_cap * kv_stride, to_bf16(0.0f));
+        std::vector<float> h_bias(size_t(max_slots) * slot_cap, 0.0f);
+        for (int s = 0; s < max_slots; ++s) {
+            for (int p = 0; p < init_lens[s]; ++p) {
+                for (int c = 0; c < kv_stride; ++c) {
+                    const size_t idx = (size_t(s) * slot_cap + p) * kv_stride + c;
+                    h_k[idx] = to_bf16(0.3f * std::sin(0.023f * float(p * 17 + c + s * 97)));
+                    h_v[idx] = to_bf16(0.3f * std::cos(0.019f * float(p * 13 + c + s * 53)));
+                }
+                // Distinct per-slot bias pattern: gist mass bias + masked tail (-1e4f)
+                if (s == 0 && p >= 16 && p < 48) h_bias[size_t(s) * slot_cap + p] = 0.85f;
+                if (s == 0 && p >= 48 && p < 64) h_bias[size_t(s) * slot_cap + p] = -1e4f;
+                if (s == 1 && p >= 20 && p < 60) h_bias[size_t(s) * slot_cap + p] = 1.15f;
+                if (s == 1 && p >= 60 && p < 90) h_bias[size_t(s) * slot_cap + p] = -1e4f;
+            }
+        }
+        std::vector<__nv_bfloat16> h_new_k(size_t(max_slots) * kv_stride);
+        std::vector<__nv_bfloat16> h_new_v(size_t(max_slots) * kv_stride);
+        std::vector<__nv_bfloat16> h_q(size_t(max_slots) * num_q_heads * D);
+        std::vector<__nv_bfloat16> h_rel(size_t(max_slots) * num_q_heads * rel_extent);
+        std::vector<__nv_bfloat16> h_sink(size_t(max_slots) * num_q_heads);
+        for (int m = 0; m < max_slots; ++m) {
+            for (int c = 0; c < kv_stride; ++c) {
+                h_new_k[size_t(m) * kv_stride + c] = to_bf16(0.25f * std::sin(0.07f * float(c + m * 31)));
+                h_new_v[size_t(m) * kv_stride + c] = to_bf16(-0.25f * std::cos(0.05f * float(c + m * 29)));
+            }
+            for (int i = 0; i < num_q_heads * D; ++i)
+                h_q[size_t(m) * num_q_heads * D + i] = to_bf16(0.45f * std::sin(0.041f * float(i + m * 43)));
+            for (int i = 0; i < num_q_heads * rel_extent; ++i)
+                h_rel[size_t(m) * num_q_heads * rel_extent + i] = to_bf16(-0.02f * float(i % rel_extent));
+            for (int i = 0; i < num_q_heads; ++i)
+                h_sink[size_t(m) * num_q_heads + i] = to_bf16(-0.8f + 0.03f * float(i));
+        }
+
+        __nv_bfloat16 *d_k = nullptr, *d_v = nullptr, *d_nk = nullptr, *d_nv = nullptr;
+        __nv_bfloat16 *d_q = nullptr, *d_rel = nullptr, *d_sink = nullptr, *d_bout = nullptr, *d_sout = nullptr;
+        float *d_bias = nullptr, *d_split = nullptr;
+        int32_t *d_bslots = nullptr, *d_bpos = nullptr;
+        chk(cudaMalloc(&d_k, h_k.size() * sizeof(__nv_bfloat16)), "ff_k");
+        chk(cudaMalloc(&d_v, h_v.size() * sizeof(__nv_bfloat16)), "ff_v");
+        chk(cudaMalloc(&d_nk, h_new_k.size() * sizeof(__nv_bfloat16)), "ff_nk");
+        chk(cudaMalloc(&d_nv, h_new_v.size() * sizeof(__nv_bfloat16)), "ff_nv");
+        chk(cudaMalloc(&d_q, h_q.size() * sizeof(__nv_bfloat16)), "ff_q");
+        chk(cudaMalloc(&d_rel, h_rel.size() * sizeof(__nv_bfloat16)), "ff_rel");
+        chk(cudaMalloc(&d_sink, h_sink.size() * sizeof(__nv_bfloat16)), "ff_sink");
+        chk(cudaMalloc(&d_bout, size_t(max_slots) * num_q_heads * D * sizeof(__nv_bfloat16)), "ff_bout");
+        chk(cudaMalloc(&d_sout, size_t(num_q_heads) * D * sizeof(__nv_bfloat16)), "ff_sout");
+        chk(cudaMalloc(&d_bias, h_bias.size() * sizeof(float)), "ff_bias");
+        chk(cudaMalloc(&d_split, 8ULL * num_q_heads * 16 * 130 * sizeof(float)), "ff_split");
+        chk(cudaMalloc(&d_bslots, sizeof(h_slots)), "ff_bs");
+        chk(cudaMalloc(&d_bpos, sizeof(h_bpos)), "ff_bp");
+        chk(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_nk, h_new_k.data(), h_new_k.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_nv, h_new_v.data(), h_new_v.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_rel, h_rel.data(), h_rel.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_sink, h_sink.data(), h_sink.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_bias, h_bias.data(), h_bias.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_bslots, h_slots, sizeof(h_slots), cudaMemcpyHostToDevice), "h2d");
+        chk(cudaMemcpy(d_bpos, h_bpos, sizeof(h_bpos), cudaMemcpyHostToDevice), "h2d");
+
+        launch_kv_cache_write_bf16_batch(
+            d_nk, d_nv, d_k, d_v, max_slots, d_bslots, d_bpos, slot_cap, num_kv_heads, D, nullptr);
+        launch_inkling2_attention_bf16(
+            d_q, d_k, d_v, d_rel, d_sink, d_bout,
+            max_slots, 0, num_q_heads, num_kv_heads, D, rel_extent, slot_cap, 0, nullptr,
+            nullptr, d_split, d_bias, 16, nullptr, d_bslots, d_bpos, slot_cap);
+
+        std::vector<__nv_bfloat16> h_bout(size_t(max_slots) * num_q_heads * D);
+        chk(cudaDeviceSynchronize(), "sync");
+        chk(cudaMemcpy(h_bout.data(), d_bout, h_bout.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost), "d2h");
+
+        float max_diff = 0.0f;
+        for (int s = 0; s < max_slots; ++s) {
+            launch_inkling2_attention_bf16(
+                d_q + size_t(s) * num_q_heads * D,
+                d_k + size_t(s) * slot_cap * kv_stride,
+                d_v + size_t(s) * slot_cap * kv_stride,
+                d_rel + size_t(s) * num_q_heads * rel_extent,
+                d_sink + size_t(s) * num_q_heads,
+                d_sout,
+                1, init_lens[s], num_q_heads, num_kv_heads, D, rel_extent, slot_cap, 0, nullptr,
+                nullptr, d_split, d_bias + size_t(s) * slot_cap, 16, nullptr, nullptr, nullptr, 0);
+            chk(cudaDeviceSynchronize(), "sync");
+            std::vector<__nv_bfloat16> h_sout(size_t(num_q_heads) * D);
+            chk(cudaMemcpy(h_sout.data(), d_sout, h_sout.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost), "d2h");
+            for (int i = 0; i < num_q_heads * D; ++i) {
+                max_diff = std::max(max_diff, std::fabs(
+                    from_bf16(h_bout[size_t(s) * num_q_heads * D + i]) - from_bf16(h_sout[i])));
+            }
+        }
+        std::printf("[test_inkling2_primitives] Batched BF16 Fixed-Frame + per-slot logit_bias (B=2): max_diff=%.6f\n", max_diff);
+        check(max_diff < 1e-3f, "Inkling-2 Batched BF16 KV write + per-slot logit bias matches solo reference");
+
+        chk(cudaFree(d_k), "f"); chk(cudaFree(d_v), "f"); chk(cudaFree(d_nk), "f"); chk(cudaFree(d_nv), "f");
+        chk(cudaFree(d_q), "f"); chk(cudaFree(d_rel), "f"); chk(cudaFree(d_sink), "f");
+        chk(cudaFree(d_bout), "f"); chk(cudaFree(d_sout), "f"); chk(cudaFree(d_bias), "f");
+        chk(cudaFree(d_split), "f"); chk(cudaFree(d_bslots), "f"); chk(cudaFree(d_bpos), "f");
+    }
+
     return g_fail ? 1 : 0;
 }

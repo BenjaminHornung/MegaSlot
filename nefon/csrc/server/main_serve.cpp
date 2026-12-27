@@ -45,6 +45,7 @@ static std::atomic<dsv41::Dsv41HttpServer*> g_dsv41_server{nullptr};
 static volatile sig_atomic_t g_signal_count = 0;
 static volatile sig_atomic_t g_stop_requested = 0;
 static volatile sig_atomic_t g_last_sig = SIGINT;
+static std::atomic<int> g_shutdown_timeout_s{2};
 static void on_signal(int sig) {
     g_signal_count = g_signal_count + 1;
     g_last_sig = sig;
@@ -75,7 +76,7 @@ struct SignalWatcher {
                     if (auto* s = g_dsv41_server.load(std::memory_order_acquire)) s->stop();
 #endif
                 } else if (stopped &&
-                           std::chrono::steady_clock::now() - stop_at >= std::chrono::seconds(2)) {
+                           std::chrono::steady_clock::now() - stop_at >= std::chrono::seconds(g_shutdown_timeout_s.load(std::memory_order_relaxed))) {
                     std::fprintf(stderr, "[nefon-serve] Shutdown timeout reached; forcing exit.\n");
                     _exit(128 + static_cast<int>(g_last_sig));
                 }
@@ -241,6 +242,9 @@ int main(int argc, char** argv) {
     }
 
     apply_serve_cli_env(opt);
+    if (opt.ecfg.session_resume) {
+        g_shutdown_timeout_s.store(30, std::memory_order_relaxed);
+    }
 
     if (!opt.save_preset_path.empty()) {
         apply_memory_split_plan(auto_split, opt);
@@ -302,11 +306,12 @@ int main(int argc, char** argv) {
     try {
         const ModelArch arch = detect_model_arch(opt.model_dir);
         if (arch != ModelArch::MuseGlimmer &&
+            arch != ModelArch::Inkling2_Loop &&
             (opt.ecfg.kv_cache_mode == "fixed-frame" ||
              opt.ecfg.kv_cache_mode == "fixed_frame" ||
              hf::fixed_frame::fixed_frame_env_enabled())) {
             std::fprintf(stderr,
-                "[nefon-serve] Warning: --kv-cache fixed-frame is currently supported on muse-glimmer only; "
+                "[nefon-serve] Warning: --kv-cache fixed-frame is currently supported on muse-glimmer and inkling2; "
                 "falling back to int8.\n");
             opt.ecfg.kv_cache_mode = "int8";
             unsetenv("NEFON_FIXED_FRAME_KV");
@@ -687,14 +692,26 @@ int main(int argc, char** argv) {
             inkling2::Inkling2EngineOptions iopt;
             iopt.device_id = opt.ecfg.device_id;
             {
-                kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF;
-                (void)kvarn::parse_kvarn_mode(opt.ecfg.kv_cache_mode, kv_mode);
-                if (kv_mode == kvarn::KVarNMode::OFF) {
-                    if (const char* env_kv = std::getenv("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
-                        (void)kvarn::parse_kvarn_mode(env_kv, kv_mode);
+                const char* env_ff = std::getenv("NEFON_FIXED_FRAME_KV");
+                const bool ff_explicit_off = (env_ff != nullptr && env_ff[0] != '\0' && std::atoi(env_ff) == 0);
+                iopt.fixed_frame_kv = !ff_explicit_off &&
+                    (opt.ecfg.kv_cache_mode == "fixed-frame" ||
+                     opt.ecfg.kv_cache_mode == "fixed_frame" ||
+                     hf::fixed_frame::fixed_frame_env_enabled());
+                if (iopt.fixed_frame_kv) {
+                    iopt.int8_global_kv = false;
+                    iopt.kvarn_mode = kvarn::KVarNMode::OFF;
+                    opt.ecfg.kv_cache_mode = "fixed-frame";
+                } else {
+                    kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF;
+                    (void)kvarn::parse_kvarn_mode(opt.ecfg.kv_cache_mode, kv_mode);
+                    if (kv_mode == kvarn::KVarNMode::OFF) {
+                        if (const char* env_kv = std::getenv("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
+                            (void)kvarn::parse_kvarn_mode(env_kv, kv_mode);
+                        }
                     }
+                    iopt.kvarn_mode = kv_mode;
                 }
-                iopt.kvarn_mode = kv_mode;
             }
             if (opt.scfg.max_context_override > 0) {
                 iopt.max_seq_len = opt.scfg.max_context_override;
@@ -705,6 +722,20 @@ int main(int argc, char** argv) {
             iopt.max_batch_slots = opt.ecfg.max_batch_slots;
             if (opt.vram_arena_explicit && opt.ecfg.vram_arena_mib > 0) {
                 iopt.vram_budget_bytes = opt.ecfg.vram_arena_mib << 20;
+            } else if (iopt.fixed_frame_kv) {
+                // Fixed-Frame KV uses an O(1) frame budget independent of max_seq_len (up to 1M+).
+                // Reserve ~1.25 GiB for HIP/CUDA runtime & workspace so auto-tiering picks the
+                // largest 4K/8K/16K/32K tier that comfortably fits alongside D-Spark/DFlash-2.
+                size_t free_v = 0, tot_v = 0;
+                (void)cudaSetDevice(iopt.device_id);
+                (void)cudaMemGetInfo(&free_v, &tot_v);
+                const size_t runtime_guard = 1280ULL << 20;
+                if (free_v > runtime_guard + (4ULL << 30)) {
+                    const size_t cap = free_v - runtime_guard;
+                    iopt.vram_budget_bytes = cap & ~((256ULL << 20) - 1);
+                } else {
+                    iopt.vram_budget_bytes = 22ULL << 30;
+                }
             } else {
                 // Auto-size static arena tightly so unified RAM is returned to the laptop OS.
                 std::error_code ec;

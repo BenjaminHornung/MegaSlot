@@ -633,6 +633,20 @@ void launch_kv_cache_write_bf16(
     cudaStream_t stream,
     const int32_t* d_pos = nullptr);
 
+// Multi-slot batched BF16 global KV write (for Fixed-Frame / BF16 batched decode & verify).
+void launch_kv_cache_write_bf16_batch(
+    const __nv_bfloat16* k_new,
+    const __nv_bfloat16* v_new,
+    __nv_bfloat16* k_cache,
+    __nv_bfloat16* v_cache,
+    int num_tokens,
+    const int32_t* d_batch_slot_ids,
+    const int32_t* d_batch_pos,
+    int slot_kv_cap,
+    int num_kv_heads,
+    int head_dim,
+    cudaStream_t stream);
+
 // Per-group-32 symmetric INT8 KV cache write (head_dim == 128 -> 4 groups per head):
 //   k_cache_i8, v_cache_i8: [cache_slots, num_kv_heads, 128] int8_t
 //   k_scale,    v_scale:    [cache_slots, num_kv_heads, 4]   BF16
