@@ -40,6 +40,7 @@
 // ============================================================================
 
 #include "nemochonk_gdp_wy_wmma.cuh"
+#include "env_compat.hpp"
 
 #if !HF_GDP_WY_WMMA_HAS_HIP
 #error "nemochonk_gdp_wy_wmma.cu must be compiled with hipcc (HIP device code)"
@@ -616,6 +617,31 @@ __device__ __forceinline__ float4 ld_conv_silu_f4(
     return make_float4(silu_safe_dev(d0), silu_safe_dev(d1), silu_safe_dev(d2), silu_safe_dev(d3));
 }
 
+// BF16 direct convolution for the affine path. All groups read the same
+// three history rows, and only the trailing update kernel commits new rows.
+__device__ __forceinline__ float4 ld_conv_silu_f4(
+    const uint16_t* qkv_raw, const FusedConvParams& fp, int m, size_t C, size_t ch_off)
+{
+    float4 a{};
+#pragma unroll
+    for (int j = 3; j >= 0; --j) {
+        const int t = m - 3 + j;
+        float4 x;
+        if (t >= 0) {
+            x = qkv_ld4_reg(qkv_raw + size_t(t) * C + ch_off);
+        } else {
+            const float* p = fp.conv_state + ch_off * 3 + (t + 3);
+            x = make_float4(p[0], p[3], p[6], p[9]);
+        }
+        const float* w = fp.conv_w + ch_off * 4 + j;
+        a.x = fmaf(w[0], x.x, a.x);
+        a.y = fmaf(w[4], x.y, a.y);
+        a.z = fmaf(w[8], x.z, a.z);
+        a.w = fmaf(w[12], x.w, a.w);
+    }
+    return make_float4(silu_safe_dev(a.x), silu_safe_dev(a.y), silu_safe_dev(a.z), silu_safe_dev(a.w));
+}
+
 __device__ __forceinline__ float compute_g_fused(const FusedConvParams& fp, int m, int h, int H_V) {
     const float raw = fp.decay_raw[size_t(m) * size_t(H_V) + size_t(h)] + (fp.dt_bias ? fp.dt_bias[h] : 0.0f);
     float g = -__expf(fp.a_log[h]) * softplus_safe_dev(raw);
@@ -635,10 +661,10 @@ __device__ __forceinline__ float compute_beta_fused(const FusedConvParams& fp, i
 //   Barriers: 5 s_barrier total (down from 18).
 // ============================================================================
 
-template <bool FUSED>
+template <bool FUSED, typename QkvT, bool Wide = false>
 __global__ __launch_bounds__(kBlockThreads, 3)
 void gdp_wy_stage1_T_c16_kernel(
-    const float* __restrict__ qkv,
+    const QkvT* __restrict__ qkv,
     const float* __restrict__ g_f32,
     const float* __restrict__ beta_f32,
     _Float16* __restrict__ T_scratch_f16,
@@ -646,7 +672,7 @@ void gdp_wy_stage1_T_c16_kernel(
     typename ConvParamsSel<FUSED>::type fp)
 {
     const int h     = static_cast<int>(blockIdx.x);
-    const int c_idx = static_cast<int>(blockIdx.y);
+    const int c_idx = static_cast<int>(blockIdx.y + (Wide ? gridDim.y * blockIdx.z : 0));
     if (c_idx >= num_chunks || h >= H_V) return;
 
     const int m0    = c_idx * kC;
@@ -1743,6 +1769,16 @@ void gdp_wy_update_conv_state_k4_kernel(
     cs[2] = h2;
 }
 
+// Only used by the affine BF16 path (M > 4096).
+__global__ void gdp_wy_update_conv_state_k4_kernel(
+    const uint16_t* __restrict__ qkv_raw, float* __restrict__ conv_state, int M, int C)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    for (int j = 0; j < 3; ++j)
+        conv_state[size_t(c)*3+j] = bf16_bits_to_f32(qkv_raw[size_t(M-3+j)*C+c]);
+}
+
 __global__ __launch_bounds__(64)
 void gdp_wy_mamba2_gate_and_norm_dv64_kernel(
     float* __restrict__ out,
@@ -2740,6 +2776,257 @@ void gdp_wy_mamba2_gate_and_norm_dv64_v2_kernel(
 // Runtime config & scratch partitioning
 // ============================================================================
 
+// Super-group response. Rows 0..127 propagate the identity with V=0 (R, Phi);
+// rows 128..191 propagate zero with real V (B, O_local). For group 0 we fold
+// the incoming state directly into B, and its R is never needed. In particular
+// Phi = R_before * (exp(G_t) Q_t - W^T GP_t), including R_before on BOTH terms.
+// Reuse the packed Stage-1 T|GP, but do all state/map products in FP32.
+template <bool Fused, typename QkvT>
+__global__ __launch_bounds__(256)
+void gdp_wy_affine_group_kernel(
+    const QkvT* qkv, const float* g, const float* beta, const _Float16* packed,
+    const float* state, float* out, float* maps, float* phi,
+    int M, int H_QK, int H_V, int first_head, int first_chunk, int chunks,
+    typename ConvParamsSel<Fused>::type fp)
+{
+    const int p = blockIdx.z, h = first_head + blockIdx.y;
+    const int tile = blockIdx.x * kC;
+    const bool basis = tile < kDK;
+    if (p == 0 && basis) return;
+    const int tid = threadIdx.x, row = tid >> 4, col = tid & 15;
+    const int lane = tid & 31, wave = tid >> 5;
+    const int hq = (h * H_QK) / H_V;
+    const size_t kbase = size_t(H_QK) * kDK;
+    const size_t vbase = kbase * (1 + kRV);
+    const size_t width = vbase + size_t(H_V) * kRV * kDV;
+    const size_t slot = size_t(p) * gridDim.y + blockIdx.y;
+    const int begin = p * kAffineChunks;
+    const int end = imin(begin + kAffineChunks, chunks);
+
+    __shared__ float x[kN + kC][kDK + 1];  // normalized K followed by Q
+    __shared__ float s[kDK][kC];           // transposed row tile
+    __shared__ float e[kN][kC], delta[kN][kC];
+    __shared__ float decay[kC], bg[kN], kd[kN];
+    __shared__ _Float16 tg[kN * kN];
+
+    for (int d = row; d < kDK; d += kC) {
+        s[d][col] = basis ? float(tile + col == d) : p == 0
+            ? state[(size_t(h) * kDV + tile - kDK + col) * kDK + d] : 0.0f;
+    }
+    for (int c = begin; c < end; ++c) {
+        const int chunk = first_chunk + c, m0 = chunk * kC;
+        const int L = imin(kC, M - m0);
+        const auto* t = packed + (size_t(chunk) * H_V + h) * kTSlotFloats;
+        for (int i = tid; i < kN * kN; i += 256) tg[i] = t[i];
+        const int mt = m0 + imin(col, L - 1);
+        const float gv = Fused ? compute_g_fused(fp, mt, h, H_V) : g[size_t(mt) * H_V + h];
+        const int jv = tid >> 2;
+        float gj, gt;
+        const float ge = scan_g(col < L ? gv * kLog2E : 0.0f, jv / kRV, col, gj, gt);
+        if (tid < kC) decay[col] = gdp_exp2f(fminf(gt, 0.0f));
+        if (jv < kN) {
+            const int m = m0 + imin(jv / kRV, L - 1), u = jv % kRV;
+            const float b = jv >= L * kRV ? 0.0f : Fused ? compute_beta_fused(fp, m, h, u, H_V)
+                : beta[(size_t(m) * H_V + h) * kRV + u];
+            const int v = (tid & 3) * 4;
+            if (v == 0) {
+                bg[jv] = b * gdp_exp2f(fminf(gj, 0.0f));
+                kd[jv] = gdp_exp2f(fminf(ge - gj, 0.0f));
+            }
+            float4 a{};
+            if (!basis) {
+                const size_t off = vbase + (size_t(h) * kRV + u) * kDV + (tile - kDK) + v;
+                if constexpr (Fused) a = ld_conv_silu_f4(qkv, fp, m, width, off);
+                else a = qkv_ld4_reg(qkv + size_t(m) * width + off);
+            }
+            e[jv][v] = b * a.x; e[jv][v+1] = b * a.y;
+            e[jv][v+2] = b * a.z; e[jv][v+3] = b * a.w;
+        }
+#pragma unroll 1
+        for (int j = wave; j < kN + kC; j += 8) {
+            const bool key = j < kN;
+            const int token = key ? j / kRV : j - kN;
+            const size_t off = (key ? kbase + (size_t(hq) * kRV + j % kRV) * kDK
+                                    : size_t(hq) * kDK) + 4 * lane;
+            float4 a{};
+            if (token < L) {
+                if constexpr (Fused) a = ld_conv_silu_f4(qkv, fp, m0 + token, width, off);
+                else a = qkv_ld4_reg(qkv + size_t(m0 + token) * width + off);
+            }
+            const float sq = warp_sum(fmaf(a.x,a.x,fmaf(a.y,a.y,fmaf(a.z,a.z,a.w*a.w))));
+            const float scale = rsqrtf(sq + kNormEps) * (key ? 1.0f : kInvSqrtDk);
+            x[j][4*lane] = a.x * scale; x[j][4*lane+1] = a.y * scale;
+            x[j][4*lane+2] = a.z * scale; x[j][4*lane+3] = a.w * scale;
+        }
+        __syncthreads();
+        float dot[4] = {};
+#pragma unroll 8
+        for (int d = 0; d < kDK; ++d) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                dot[i] = fmaf(x[row + i*kC][d], s[d][col], dot[i]);
+        }
+        for (int i = 0; i < kRV; ++i) {
+            const int j = row + i*kC;
+            e[j][col] = fmaf(-bg[j], dot[i], e[j][col]);
+        }
+        __syncthreads();
+        // Delta = T (beta V - diag(beta exp(G)) K S^T).
+        for (int i = row; i < kN; i += kC) {
+            float a = 0;
+            for (int j = 0; j <= i; ++j) a = fmaf(float(tg[i*kN+j]), e[j][col], a);
+            delta[i][col] = a;
+        }
+        __syncthreads();
+        if (row < L) {
+            float y = decay[row] * dot[3];
+            for (int j = 0; j < (row+1)*kRV; ++j) {
+                const int gp = (row + (j >= 32 ? 16 : 0))*kN + (j < 32 ? j+16 : j);
+                y = fmaf(float(tg[gp]), delta[j][col], y);
+            }
+            if (basis)
+                phi[(size_t(c - kAffineChunks) * kC + row) * gridDim.y * kDK +
+                    size_t(blockIdx.y) * kDK + tile + col] = y;
+            else
+                out[(size_t(m0 + row) * H_V + h) * kDV + (tile - kDK) + col] = y;
+        }
+        // S' = ge S + Delta^T Kdec. Each thread owns eight DK coordinates.
+        float acc[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] = decay[kC-1] * s[row+i*kC][col];
+#pragma unroll 4
+        for (int j = 0; j < kN; ++j) {
+            const float a = kd[j] * delta[j][col];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = fmaf(x[j][row+i*kC], a, acc[i]);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s[row+i*kC][col] = acc[i];
+        __syncthreads();
+    }
+    for (int i = tid; i < kC*kDK; i += 256)
+        maps[slot*kAffineMapFloats + tile*kDK + i] = s[i % kDK][i / kDK];
+}
+
+// Inclusive doubling scan over group maps [R; B]. Separate input/output per
+// level prevents cross-CTA hazards. Prefixes containing group 0 only need B.
+__global__ void gdp_wy_affine_scan_kernel(
+    const float* src, float* dst, int step)
+{
+    const int p = blockIdx.z, head = blockIdx.y;
+    const int r0 = (blockIdx.x / 8) * 16, d0 = (blockIdx.x % 8) * 16;
+    const int r = threadIdx.x / 16, d = threadIdx.x % 16;
+    const size_t slot = size_t(p) * gridDim.y + head;
+    const size_t off = slot*kAffineMapFloats + (r0+r)*kDK + d0+d;
+    if (r0 < kDK && p < 2*step) return;
+    if (p < step) {
+        dst[off] = src[off];
+        return;
+    }
+    const float* left = src + (slot - size_t(step)*gridDim.y)*kAffineMapFloats;
+    const float* right = src + slot*kAffineMapFloats;
+    __shared__ float a[16][16], b[16][16];
+    float sum = r0 < kDK ? 0.0f : src[off];
+#pragma unroll 1
+    for (int k = 0; k < kDK; k += 16) {
+        a[r][d] = left[(r0+r)*kDK + k+d];
+        b[r][d] = right[(k+r)*kDK + d0+d];
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 16; ++j) sum = fmaf(a[r][j], b[j][d], sum);
+        __syncthreads();
+    }
+    dst[off] = sum;
+}
+
+// Each CTA adds a 16x16 tile of Phi * S_entry^T. No second recurrence.
+// The last inclusive B is the committed state, including for a short tail.
+__global__ void gdp_wy_affine_correct_kernel(
+    const float* maps, const float* phi, float* out, float* state,
+    int M, int H_V, int first_head, int first_chunk, int groups)
+{
+    const int tid = threadIdx.x, head = blockIdx.y, h = first_head + head;
+    const int chunk = blockIdx.x / kDvTiles, v0 = (blockIdx.x % kDvTiles)*16;
+    const float* b0 = maps + size_t(head)*kAffineMapFloats + kDK*kDK;
+    const size_t stride = size_t(gridDim.y)*kAffineMapFloats;
+    if (chunk == 0) {
+        const float* final_b = b0 + (groups-1)*stride;
+        for (int i = tid; i < 16*kDK; i += 256)
+            state[(size_t(h)*kDV + v0)*kDK + i] = final_b[v0*kDK + i];
+        return;
+    }
+    const int t = (chunk-1)*kC + tid/16;
+    const int m = (first_chunk + kAffineChunks)*kC + t;
+    const int v = v0 + tid%16;
+    const float* entry = b0 + (t/kAffineTokens)*stride;
+    __shared__ float a[16][16], b[16][17];
+    const int r = tid/16, d = tid%16;
+    float sum = 0;
+#pragma unroll 1
+    for (int k = 0; k < kDK; k += 16) {
+        a[r][d] = m < M ? phi[(size_t(t)*gridDim.y + head)*kDK + k+d] : 0.0f;
+        b[r][d] = entry[(v0+r)*kDK + k+d];
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 16; ++j) sum = fmaf(a[r][j], b[d][j], sum);
+        __syncthreads();
+    }
+    if (m < M) out[(size_t(m)*H_V + h)*kDV + v] += sum;
+}
+
+bool affine_enabled() noexcept {
+    const char* value = hf::env::get("NEFON_GDP_WY_AFFINE_SCAN");
+    return value && value[0] == '1' && value[1] == '\0';
+}
+
+template <bool Fused, typename QkvT>
+bool launch_affine_T(const QkvT* qkv, const float* g, const float* beta, float* scratch,
+                     int M, int H_QK, int H_V, typename ConvParamsSel<Fused>::type fp,
+                     GdpWyWmmaStream_t stream)
+{
+    const int nc = int(gdp_wy_wmma_num_chunks(M));
+    const int y = std::min(nc, 32768);
+    gdp_wy_stage1_T_c16_kernel<Fused, QkvT, true><<<dim3(H_V, y, (nc+y-1)/y), kBlockThreads, 0, stream>>>(
+        qkv, g, beta, reinterpret_cast<_Float16*>(scratch), M, H_QK, H_V, nc, fp);
+    return hipGetLastError() == hipSuccess;
+}
+
+template <bool Fused, typename QkvT>
+bool dispatch_affine(const QkvT* qkv, const float* g, const float* beta,
+                     float* scratch, float* state, float* out, int M, int H_QK, int H_V,
+                     typename ConvParamsSel<Fused>::type fp, AffinePlan plan, GdpWyWmmaStream_t stream)
+{
+    const int nc = int(gdp_wy_wmma_num_chunks(M));
+    auto* packed = reinterpret_cast<_Float16*>(scratch);
+    float* work = reinterpret_cast<float*>(packed + size_t(nc)*H_V*kTSlotFloats);
+    for (int c = 0; c < nc; c += plan.chunks) {
+        const int n = std::min(nc-c, plan.chunks);
+        const int groups = affine_groups(n);
+        for (int h = 0; h < H_V; h += plan.heads) {
+            const int heads = std::min(H_V-h, plan.heads);
+            const size_t count = size_t(groups)*heads*kAffineMapFloats;
+            float* src = work;
+            float* dst = work + count;
+            float* phi = work + 2*count;
+            gdp_wy_affine_group_kernel<Fused><<<dim3((kDK+kDV)/16, heads, groups), 256, 0, stream>>>(
+                qkv, g, beta, packed, state, out, src, phi, M, H_QK, H_V, h, c, n, fp);
+            if (hipGetLastError() != hipSuccess) return false;
+            for (int step = 1; step < groups; step *= 2) {
+                gdp_wy_affine_scan_kernel<<<dim3(kAffineMapFloats/256, heads, groups), 256, 0, stream>>>(
+                    src, dst, step);
+                if (hipGetLastError() != hipSuccess) return false;
+                std::swap(src, dst);
+            }
+            const int tiles = (1 + std::max(0, n-kAffineChunks))*kDvTiles;
+            gdp_wy_affine_correct_kernel<<<dim3(tiles, heads), 256, 0, stream>>>(
+                src, phi, out, state, M, H_V, h, c, groups);
+            if (hipGetLastError() != hipSuccess) return false;
+        }
+    }
+    return true;
+}
+
+
 bool par_scan_enabled() noexcept {
     static const bool enabled = []() {
         const char* s = std::getenv("NEFON_GDP_WY_PAR_SCAN");
@@ -2814,6 +3101,12 @@ bool dispatch_stage23(
     int M, int H_QK, int H_V, const typename ConvParamsSel<FUSED>::type& fp, GdpWyWmmaStream_t stream) noexcept
 {
     const int nc = static_cast<int>(gdp_wy_wmma_num_chunks(M));
+    if (nc > kAffineChunks && affine_enabled()) {
+        const auto plan = affine_plan(nc, H_V, scratch_bytes);
+        if (plan.heads)
+            return dispatch_affine<FUSED>(qkv, g_f32, beta_f32, T_scratch, state_f32, out_f32,
+                                          M, H_QK, H_V, fp, plan, stream);
+    }
     _Float16* T_f16 = reinterpret_cast<_Float16*>(T_scratch);
     size_t r_off = 0, b_off = 0;
     const int G = pick_par_scan_groups(M, nc, H_V, scratch_bytes, r_off, b_off);
@@ -2868,7 +3161,13 @@ bool launch_fused_conv_gates_c16_impl(
     fp.gdp_cder_ratio    = args.gdp_cder_ratio;
     fp.has_lower_bound   = args.has_decay_lower_bound;
 
-    const int slice_M = pick_prep_slice_tokens<Split>(args.M, args.H_QK, args.H_V, args.scratch_bytes);
+    // Choose before the 1024-token prep slicing loop. All groups must read
+    // the same pre-convolution history until the correction pass is complete.
+    const auto plan = args.M > kAffineTokens && affine_enabled()
+        ? affine_plan(int(gdp_wy_wmma_num_chunks(args.M)), args.H_V, args.scratch_bytes)
+        : AffinePlan{};
+    const int slice_M = plan.heads ? 0 :
+        pick_prep_slice_tokens<Split>(args.M, args.H_QK, args.H_V, args.scratch_bytes);
     if (slice_M > 0) {
         const bool norm_aligned =
             (args.z_gate_f32 != nullptr) &&
@@ -2932,7 +3231,13 @@ bool launch_fused_conv_gates_c16_impl(
         return true;
     }
 
-    if constexpr (sizeof(QkvT) == sizeof(float)) {
+    if (plan.heads) {
+        if (!launch_affine_T<true>(qkv_raw, nullptr, nullptr, args.T_scratch,
+                                   args.M, args.H_QK, args.H_V, fp, stream)) return false;
+        if (!dispatch_affine<true>(qkv_raw, nullptr, nullptr, args.T_scratch,
+                                   args.state_f32, args.out_f32, args.M, args.H_QK, args.H_V,
+                                   fp, plan, stream)) return false;
+    } else if constexpr (sizeof(QkvT) == sizeof(float)) {
         // Fallback (H_QK != H_V or scratch_bytes < 1.72 MiB): direct fused kernels.
         const float* qkv_f32 = reinterpret_cast<const float*>(qkv_raw);
         const unsigned nc = static_cast<unsigned>(gdp_wy_wmma_num_chunks(args.M));
@@ -2949,37 +3254,35 @@ bool launch_fused_conv_gates_c16_impl(
                 args.M, args.H_QK, args.H_V, fp, stream)) {
             return false;
         }
-
-        if (args.update_conv_state) {
-            const int C = args.H_QK * kDK + args.H_QK * kRV * kDK + args.H_V * kRV * kDV;
-            const unsigned blocks = static_cast<unsigned>((C + 255) / 256);
-            gdp_wy_update_conv_state_k4_kernel<<<blocks, 256, 0, stream>>>(
-                qkv_f32, args.conv_state_f32, args.M, C);
-            if (hipGetLastError() != hipSuccess) return false;
-        }
-
-        if (args.z_gate_f32 != nullptr) {
-            const bool norm_aligned =
-                (((reinterpret_cast<uintptr_t>(args.out_f32) | reinterpret_cast<uintptr_t>(args.z_gate_f32) |
-                   (args.o_norm_w ? reinterpret_cast<uintptr_t>(args.o_norm_w) : 0u)) & 7u) == 0u);
-            if (norm_aligned) {
-                const int total_pairs = args.M * args.H_V;
-                const unsigned blocks = static_cast<unsigned>((total_pairs + 7) >> 3);
-                gdp_wy_mamba2_gate_and_norm_dv64_v2_kernel<<<blocks, 256, 0, stream>>>(
-                    args.out_f32, args.z_gate_f32, args.o_norm_w, total_pairs, args.H_V, args.norm_eps);
-            } else {
-                const dim3 gridn(static_cast<unsigned>(args.M), static_cast<unsigned>(args.H_V), 1u);
-                gdp_wy_mamba2_gate_and_norm_dv64_kernel<<<gridn, 64, 0, stream>>>(
-                    args.out_f32, args.z_gate_f32, args.o_norm_w, args.M, args.H_V, args.norm_eps);
-            }
-            if (hipGetLastError() != hipSuccess) return false;
-        }
-        return true;
     } else {
-        // BF16 input is supported only on the prep-slice path; direct fused fallback
-        // kernels take FP32 QKV and are not used when scratch is too small or H_QK != H_V.
-        return false;
+        return false; // BF16 needs either prep slices or the affine path.
     }
+
+    if (args.update_conv_state) {
+        const int C = args.H_QK * kDK + args.H_QK * kRV * kDK + args.H_V * kRV * kDV;
+        const unsigned blocks = static_cast<unsigned>((C + 255) / 256);
+        gdp_wy_update_conv_state_k4_kernel<<<blocks, 256, 0, stream>>>(
+            qkv_raw, args.conv_state_f32, args.M, C);
+        if (hipGetLastError() != hipSuccess) return false;
+    }
+
+    if (args.z_gate_f32 != nullptr) {
+        const bool norm_aligned =
+            (((reinterpret_cast<uintptr_t>(args.out_f32) | reinterpret_cast<uintptr_t>(args.z_gate_f32) |
+               (args.o_norm_w ? reinterpret_cast<uintptr_t>(args.o_norm_w) : 0u)) & 7u) == 0u);
+        if (norm_aligned) {
+            const int total_pairs = args.M * args.H_V;
+            const unsigned blocks = static_cast<unsigned>((total_pairs + 7) >> 3);
+            gdp_wy_mamba2_gate_and_norm_dv64_v2_kernel<<<blocks, 256, 0, stream>>>(
+                args.out_f32, args.z_gate_f32, args.o_norm_w, total_pairs, args.H_V, args.norm_eps);
+        } else {
+            const dim3 gridn(static_cast<unsigned>(args.M), static_cast<unsigned>(args.H_V), 1u);
+            gdp_wy_mamba2_gate_and_norm_dv64_kernel<<<gridn, 64, 0, stream>>>(
+                args.out_f32, args.z_gate_f32, args.o_norm_w, args.M, args.H_V, args.norm_eps);
+        }
+        if (hipGetLastError() != hipSuccess) return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -2992,6 +3295,9 @@ bool launch_gdp_wy_stage1_T(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream)
     size_t need = 0;
     if (!validate_args(args, need)) return false;
     const unsigned nc = static_cast<unsigned>(gdp_wy_wmma_num_chunks(args.M));
+    if (nc > 65535 && affine_enabled())
+        return launch_affine_T<false>(args.qkv_convolved, args.g_f32, args.beta_f32, args.T_scratch,
+                                      args.M, args.H_QK, args.H_V, EmptyConvParams{}, stream);
     // Schedule heads on grid.x so all heads sharing the same 16-token qkv rows hit L2 together.
     const dim3 grid(static_cast<unsigned>(args.H_V), nc, 1u);
     const EmptyConvParams fp{};

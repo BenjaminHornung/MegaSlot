@@ -135,6 +135,37 @@ inline constexpr size_t gdp_wy_wmma_scratch_bytes(int M, int H_V) noexcept {
     return gdp_wy_wmma_num_chunks(M) * size_t(H_V) * kTSlotBytes;
 }
 
+// NEFON_GDP_WY_AFFINE_SCAN=1 uses only the space after the packed half T|GP.
+// The first group takes the actual input state, so it needs no Phi storage.
+inline constexpr int kAffineChunks = 256;
+inline constexpr int kAffineTokens = kAffineChunks * kChunkC;
+inline constexpr size_t kAffineMapFloats = size_t(kDk + kDv) * kDk;
+inline constexpr int affine_groups(int chunks) noexcept {
+    return (chunks + kAffineChunks - 1) / kAffineChunks;
+}
+inline constexpr size_t affine_floats_per_head(int chunks) noexcept {
+    return 2 * size_t(affine_groups(chunks)) * kAffineMapFloats +
+           size_t(std::max(0, chunks - kAffineChunks)) * kChunkC * kDk;
+}
+
+// Limit the live scan to 64 groups. Smaller scratch runs in head stripes or
+// shorter windows with the previous window's final state as the next seed.
+struct AffinePlan {
+    int chunks = 0;
+    int heads = 0;
+};
+inline constexpr AffinePlan affine_plan(int chunks, int heads, size_t bytes) noexcept {
+    if (chunks <= kAffineChunks || chunks > kGpuMaxChunks || heads <= 0) return {};
+    const size_t packed = size_t(chunks) * heads * kTSlotBytesF16;
+    if (bytes <= packed) return {};
+    const size_t available = (bytes - packed) / sizeof(float);
+    int n = std::min(chunks, 64 * kAffineChunks);
+    while (n > kAffineChunks && affine_floats_per_head(n) > available)
+        n = kAffineChunks + (n - kAffineChunks) / 2;
+    if (n <= kAffineChunks) return {};
+    return {n, int(std::min(size_t(heads), available / affine_floats_per_head(n)))};
+}
+
 // ============================================================================
 // Split-FP16: x = hi + lo (two IEEE binary16 values, ~22-bit effective mantissa).
 // Products are formed as A_hi B_hi + A_hi B_lo + A_lo B_hi (3 FP16->FP32 WMMAs).
@@ -635,7 +666,9 @@ struct GdpWyWmmaFusedArgs {
 
 // Stage 1: grid (ceil(M/16), H_V) x 256 threads; writes FP16 T|GP (4.5 KiB/slot) into T_scratch.
 bool launch_gdp_wy_stage1_T(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept;
-// Stage 2+3 fused: uses 2-pass parallel chunked scan when NEFON_GDP_WY_PAR_SCAN!=0 and M>=512,
+// Stage 2+3 fused: NEFON_GDP_WY_AFFINE_SCAN=1 takes priority for >256 chunks
+// (also on both fused launchers). Otherwise uses the existing parallel chunked
+// scan when NEFON_GDP_WY_PAR_SCAN!=0 and M>=512,
 // otherwise single-pass grid (H_V * 4) x 256 threads. S0 resident in VGPRs, Split-FP16-3 WMMA.
 bool launch_gdp_wy_stage23_fused_wmma(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept;
 // Optional additive fused conv1d_silu_k4 + compute_gates + WY-WMMA Stage1+Stage23 (+ optional norm).
