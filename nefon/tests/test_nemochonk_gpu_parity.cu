@@ -16840,11 +16840,18 @@ static void test_dsa_opus_k2_v2_parity() {
                 ++cases_checked;
                 bool match = ok0 && ok1 && (ref_c == v2_c);
                 if (match) {
+                    // Compare exact sorted Top-K sets (overflow rescue & NEFON_DSA_SORT_TOPK=0 emit unsorted order).
                     for (int m = 0; m < M && match; ++m) {
                         const int c = ref_c[size_t(m)];
                         if (c < 0 || c > kTopK) { match = false; break; }
+                        std::sort(ref_i.begin() + size_t(m) * kTopK, ref_i.begin() + size_t(m) * kTopK + size_t(c));
+                        std::sort(v2_i.begin() + size_t(m) * kTopK, v2_i.begin() + size_t(m) * kTopK + size_t(c));
                         for (int j = 0; j < c; ++j) {
-                            if (ref_i[size_t(m) * kTopK + size_t(j)] != v2_i[size_t(m) * kTopK + size_t(j)]) {
+                            const int32_t r_id = ref_i[size_t(m) * kTopK + size_t(j)];
+                            const int32_t v_id = v2_i[size_t(m) * kTopK + size_t(j)];
+                            if (r_id != v_id || v_id < static_cast<int32_t>(kb) ||
+                                v_id >= static_cast<int32_t>(kb + nk) ||
+                                (j > 0 && v_id == v2_i[size_t(m) * kTopK + size_t(j - 1)])) {
                                 match = false;
                                 break;
                             }

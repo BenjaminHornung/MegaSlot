@@ -58,9 +58,16 @@ std::string json_to_text(const nlohmann::json& v) {
 
 // Reorder each consecutive run of `tool` messages to match the preceding assistant's
 // `tool_calls` order by `tool_call_id == tool_calls[].id` when all IDs resolve.
-nlohmann::json reorder_tool_results(const nlohmann::json& messages) {
+nlohmann::json reorder_tool_results(
+    const nlohmann::json& messages, std::vector<size_t>* original_indices = nullptr) {
     nlohmann::json out = nlohmann::json::array();
     if (!messages.is_array()) return out;
+
+    if (original_indices) original_indices->reserve(messages.size());
+    auto append = [&](const nlohmann::json& message, size_t index) {
+        out.push_back(message);
+        if (original_indices) original_indices->push_back(index);
+    };
 
     std::unordered_map<std::string, size_t> id_index;
     auto extract_id = [](const nlohmann::json& obj, const char* primary, const char* fallback) -> std::string {
@@ -89,12 +96,12 @@ nlohmann::json reorder_tool_results(const nlohmann::json& messages) {
                     }
                 }
             }
-            out.push_back(m);
+            append(m, i);
             ++i;
             continue;
         }
         if (role != "tool") {
-            out.push_back(m);
+            append(m, i);
             ++i;
             continue;
         }
@@ -106,18 +113,16 @@ nlohmann::json reorder_tool_results(const nlohmann::json& messages) {
         };
         std::vector<RunItem> run;
         bool unresolved = false;
-        size_t off = 0;
         while (i < n && messages[i].value("role", "") == "tool") {
             const auto& tm = messages[i];
             std::string cid = extract_id(tm, "tool_call_id", "id");
             auto it = cid.empty() ? id_index.end() : id_index.find(cid);
             if (it == id_index.end()) {
                 unresolved = true;
-                run.push_back({0, off, &tm});
+                run.push_back({0, i, &tm});
             } else {
-                run.push_back({it->second, off, &tm});
+                run.push_back({it->second, i, &tm});
             }
-            ++off;
             ++i;
         }
         if (!unresolved) {
@@ -127,7 +132,7 @@ nlohmann::json reorder_tool_results(const nlohmann::json& messages) {
             });
         }
         for (const auto& item : run) {
-            out.push_back(*item.msg);
+            append(*item.msg, item.orig);
         }
     }
     return out;
@@ -465,7 +470,8 @@ std::vector<int64_t> Mistral5ChatEncoder::render_tokens_with_boundaries(
             msgs.push_back(std::move(mc));
         }
     }
-    msgs = reorder_tool_results(msgs);
+    std::vector<size_t> original_indices;
+    msgs = reorder_tool_results(msgs, out_msg_end_tokens ? &original_indices : nullptr);
 
     if (!opts.preserve_thinking) {
         int last_user = -1;
@@ -516,8 +522,9 @@ std::vector<int64_t> Mistral5ChatEncoder::render_tokens_with_boundaries(
     };
 
     size_t user_idx = 0;
-    if (out_msg_end_tokens) out_msg_end_tokens->reserve(msgs.size());
-    for (const auto& m : msgs) {
+    if (out_msg_end_tokens) out_msg_end_tokens->resize(msgs.size());
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        const auto& m = msgs[i];
         const std::string role = m.value("role", "");
         const std::string content = m.contains("content") ? json_to_text(m["content"]) : "";
 
@@ -589,7 +596,8 @@ std::vector<int64_t> Mistral5ChatEncoder::render_tokens_with_boundaries(
             push_seg(kTagToolResClose, true);
         }
         if (out_msg_end_tokens) {
-            out_msg_end_tokens->push_back(static_cast<int>(ids.size()));
+            // Cache control indices refer to the messages before tool-result reordering.
+            (*out_msg_end_tokens)[original_indices[i]] = static_cast<int>(ids.size());
         }
     }
 
@@ -885,6 +893,11 @@ void Mistral5StreamParser::parse_response(
         std::string normalized_args;
         try {
             auto parsed = nlohmann::ordered_json::parse(json_slice);
+            if (!parsed.is_object()) {
+                out_clean_content += "\nTool call rejected: arguments must be a JSON object.\n";
+                pos = json_end;
+                continue;
+            }
             normalized_args = parsed.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
             valid = true;
         } catch (...) {

@@ -6442,6 +6442,11 @@ void dsa_idx_score_merge_batch_suffix_kernel(
 
     // If every candidate already fits in topk_cap, just append suffix logical IDs directly.
     if (total <= topk_cap) {
+        if (raw_prev == P) {
+            for (int j = tid; j < P; j += 256) {
+                topk_row[j] = j;
+            }
+        }
         for (int j = tid; j < S; j += 256) {
             topk_row[raw_prev + j] = P + j;
         }
@@ -6452,6 +6457,11 @@ void dsa_idx_score_merge_batch_suffix_kernel(
     if (total > cand_cap) {
         const int app = min(S, topk_cap);
         const int keep = min(raw_prev, topk_cap - app);
+        if (raw_prev == P) {
+            for (int j = tid; j < keep; j += 256) {
+                topk_row[j] = j;
+            }
+        }
         const int base_logical = P + (S - app);
         for (int j = tid; j < app; j += 256) {
             topk_row[keep + j] = base_logical + j;
@@ -6494,7 +6504,8 @@ void dsa_idx_score_merge_batch_suffix_kernel(
         int logical_pos;
         int phys_pos;
         if (ci < raw_prev) {
-            logical_pos = topk_row[ci];
+            // When P <= topk_cap, upstream dense early-out returns count == P without writing 0..P-1.
+            logical_pos = (raw_prev == P) ? ci : topk_row[ci];
             phys_pos = logical_pos;
         } else {
             const int si = ci - raw_prev;

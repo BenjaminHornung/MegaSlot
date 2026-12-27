@@ -10086,9 +10086,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     const size_t mtp_h_snap_bytes = has_mtp() ? (size_t(cfg_.dim) * sizeof(float)) : 0ULL;
     state_payload_bytes_ = gdp_snap_bytes + gdp_conv_elems_ * sizeof(float) + mtp_h_snap_bytes;
 
-    // Prefix and parking serializers assume a single stable backing allocation.
+    // Parking still assumes one stable allocation. Prefix blocks have a tier-neutral layout.
     if (hot_vram_tier_tokens_ > 0) session_parking_enabled_ = false;
-    const bool no_prefix_env = hot_vram_tier_tokens_ > 0 || resolve_bool_env("NEFON_NO_PREFIX_CACHE", false) ||
+    const bool no_prefix_env = resolve_bool_env("NEFON_NO_PREFIX_CACHE", false) ||
                                (mtp_window_tokens_ > 0);
     prefix_kv_bytes_budget_ = (!no_prefix_env && opt.prefix_kv_budget_gb > 0.0f)
         ? static_cast<size_t>(double(opt.prefix_kv_budget_gb) * 1024.0 * 1024.0 * 1024.0)
@@ -13231,6 +13231,8 @@ void NemoChonkEngine::spill_hot_tier_to_pageable(int valid_rows) {
     }
     const auto t_idx1 = std::chrono::steady_clock::now();
 
+    // A prior, longer hot sequence can leave resident tags beyond the copied extent.
+    resident_.dirty(n_rows, max_seq_len_ - n_rows);
     activate_pageable_8m_pointers();
 
     if (n_rows > 0 && dsa_idx_cpu_avx512_ && h_dsa_idx_k_pageable_ && !cpu_idx_summaries_.empty()) {
@@ -17725,6 +17727,10 @@ void NemoChonkEngine::reset_sequence() {
     if (was_spilled) {
         destroy_m1_graphs();
         resident_.clear();
+        // MFlash keys contain the slot, layer and page, but no sequence identity.
+        if (mflashkv_cache_) mflashkv_cache_->evict_request(0);
+        std::fill(mflashkv_built_pages_.begin(), mflashkv_built_pages_.end(), 0);
+        std::fill(mflashkv_has_last_q_.begin(), mflashkv_has_last_q_.end(), 0);
     }
     if (hot_vram_tier_tokens_ > 0 && d_dsa_idx_k_hot_ != nullptr && h_dsa_kv_hot_ != nullptr && !batch_slab_mode_) {
         activate_hot_vram_tier_pointers();
@@ -25330,9 +25336,6 @@ void NemoChonkEngine::eval_prefill(
     if (mtp_nanospec_.valid()) {
         mtp_nanospec_.ingest_tokens(tokens, n_tokens, stream_);
     }
-    ingest_longctx_8m_tokens(tokens, n_tokens, start_pos);
-    admit_cls_v2_tokens(tokens, n_tokens, start_pos);
-
     int eval_offset = 0;
     if (start_pos == 0) {
         bool already_matches =
@@ -25377,6 +25380,9 @@ void NemoChonkEngine::eval_prefill(
         }
         eval_offset = start_pos;
     }
+    // A prefix miss or restore can reset both history indexes. Ingest after that reset.
+    ingest_longctx_8m_tokens(tokens, n_tokens, start_pos);
+    admit_cls_v2_tokens(tokens, n_tokens, start_pos);
     last_prefill_reused_ = std::max(0, eval_offset);
     last_prefill_ckpt_evicted_ = last_restore_had_evicted_;
 
@@ -27869,7 +27875,8 @@ void NemoChonkEngine::gather_indexer_blocks_to_pending(
     const size_t per_blk_total = size_t(num_indexer_layers_) * idx_blk_sz + (do_mtp ? mtp_blk_sz : 0ULL);
     if (per_blk_total == 0 && !zero_mtp) return;
 
-    if (h_dsa_idx_k_pageable_ != nullptr) {
+    // The pageable allocation also exists while the active IDX is in VRAM.
+    if (pageable_8m_runtime_active() && h_dsa_idx_k_pageable_) {
         for (size_t i = 0; i < n_blk; ++i) {
             const int b = block_ids[i];
             const int tok_start = b * PREFIX_BLOCK_TOKENS;
@@ -28016,7 +28023,7 @@ void NemoChonkEngine::scatter_indexer_blocks_from_restore(
     const size_t per_blk_total = size_t(num_indexer_layers_) * idx_blk_sz + (do_mtp ? mtp_blk_sz : 0ULL);
     if (per_blk_total == 0) return;
 
-    if (h_dsa_idx_k_pageable_ != nullptr) {
+    if (pageable_8m_runtime_active() && h_dsa_idx_k_pageable_) {
         if (cpu_mqa_state_) cpu_mqa_state_->reset_idx_bounce_valid();
         for (int b : copy_blocks) {
             const uint8_t* kv_ptr = restore_bufs[size_t(b)]->data();
@@ -28869,6 +28876,8 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
     }
     const int last_blk  = (new_pos / PREFIX_BLOCK_TOKENS);
     if (last_blk <= first_blk) return;
+    if (new_pos > dsa_active_row_cap())
+        throw std::length_error("prefix snapshot exceeds active DSA tier");
     if (pageable_8m_runtime_active()) {
         mflashkv_drain_all_lookahead();
         flush_all_pageable_append_rings();
@@ -29022,7 +29031,7 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
                         const size_t sz = size_t(PREFIX_BLOCK_TOKENS) * dsa_kv_row_bytes_;
                         const size_t byte_off = size_t(qo) * dsa_kv_layer_bytes_ + size_t(tok_start) * dsa_kv_row_bytes_;
                         if (dsa_kv_is_host_) {
-                            uint8_t* h_kv_base = h_dsa_kv_pageable_ ? h_dsa_kv_pageable_ : h_dsa_kv_cache_;
+                            const uint8_t* h_kv_base = pageable_8m_runtime_active() ? h_dsa_kv_pageable_ : h_dsa_kv_cache_;
                             std::memcpy(dst_buf + off, h_kv_base + byte_off, sz);
                         } else {
                             HF_CUDA_CHECK(cudaMemcpyAsync(dst_buf + off, d_dsa_kv_cache_ + byte_off, sz,
@@ -29308,7 +29317,12 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
         return 0;
     }
 
-    const int max_blocks = max_restore_tokens / PREFIX_BLOCK_TOKENS;
+    const int max_blocks = std::min(max_restore_tokens, max_seq_len_) / PREFIX_BLOCK_TOKENS;
+    // Both callers reset to hot before lookup. Never accept a residual spilled
+    // tag as evidence of a hot row if a future caller bypasses that reset.
+    const auto resident_match = [&](int b, const Hash128& hash) {
+        return !hot_vram_tier_spilled_ && resident_.matches(b, hash);
+    };
     std::vector<Hash128> hashes;
     std::vector<int> candidate_state_blocks;
     {
@@ -29316,7 +29330,7 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
         resolve_prefix_hashes_locked(tokens, max_blocks, hashes);
         for (int b = 0; b < max_blocks; ++b) {
             const Hash128 h = hashes[size_t(b)];
-            const bool res_ok = resident_.matches(b, h);
+            const bool res_ok = resident_match(b, h);
             const bool kv_ok = res_ok ||
                                (prefix_kv_ring_.find(h) != prefix_kv_ring_.end()) ||
                                (disk_spill_.enabled() && disk_spill_.has_kv(h));
@@ -29341,7 +29355,7 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
     {
         std::lock_guard<std::mutex> lk(prefix_mtx_);
         for (int b = 0; b < max_cand_blocks; ++b) {
-            if (resident_.matches(b, hashes[size_t(b)])) {
+            if (resident_match(b, hashes[size_t(b)])) {
                 skip_copy[size_t(b)] = 1;
                 continue;
             }
@@ -29448,12 +29462,15 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
     }
 
     const int n_blocks_restore = chosen_block + 1;
+    const int restored_tokens = n_blocks_restore * PREFIX_BLOCK_TOKENS;
     const Hash128 target_hash = hashes[size_t(chosen_block)];
 
     std::vector<int> copy_blocks;
     copy_blocks.reserve(size_t(n_blocks_restore));
+    int resident_end = 0;
     for (int b = 0; b < n_blocks_restore; ++b) {
         if (!skip_copy[size_t(b)]) copy_blocks.push_back(b);
+        else resident_end = (b + 1) * PREFIX_BLOCK_TOKENS;
     }
 
     const size_t mtp_idx_rb = has_mtp() ? mtp_idx_k_row_bytes_ : 0ULL;
@@ -29461,12 +29478,29 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
     const size_t mtp_kv_base_off = idx_base_off + size_t(num_indexer_layers_) * size_t(PREFIX_BLOCK_TOKENS) * dsa_idx_k_row_bytes_;
     const size_t mtp_idx_base_off = mtp_kv_base_off + size_t(PREFIX_BLOCK_TOKENS) * dsa_kv_row_bytes_;
 
-    if (dsa_kv_is_host_ && cudaStreamQuery(stream_) != cudaSuccess) {
-        HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
-    }
+    wait_clear_kv_prefetch();
     if (pageable_8m_runtime_active()) {
         reset_mflashkv_state(); // also wait for outstanding page IO
         flush_all_pageable_append_rings();
+    }
+    if (dsa_kv_is_host_) HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    // Use the validated checkpoint length, not the requested length. Disk fallback
+    // can land below the hot limit. Migrate even resident-only blocks on a long hit.
+    if (hot_vram_tier_active_ && restored_tokens > hot_vram_tier_tokens_) {
+        spill_hot_tier_to_pageable(resident_end);
+    } else if (hot_vram_tier_spilled_ && restored_tokens <= hot_vram_tier_tokens_) {
+        destroy_m1_graphs();
+        resident_.clear();
+        activate_hot_vram_tier_pointers();
+    }
+    if (restored_tokens > dsa_active_row_cap())
+        throw std::length_error("prefix restore exceeds active DSA tier");
+    if (longctx_pageable_8m_active_ && mflashkv_enabled_) {
+        // A reused page number may now name different KV. Rebuild lazily from restored rows.
+        mflashkv_nvme_.reset();
+        mflashkv_cache_->evict_request(0);
+        std::fill(mflashkv_built_pages_.begin(), mflashkv_built_pages_.end(), 0);
+        std::fill(mflashkv_has_last_q_.begin(), mflashkv_has_last_q_.end(), 0);
     }
     {
         const uint8_t* st_ptr = state_buf->data();
@@ -29481,7 +29515,7 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
                 const size_t sz = size_t(PREFIX_BLOCK_TOKENS) * dsa_kv_row_bytes_;
                 const size_t byte_off = size_t(qo) * dsa_kv_layer_bytes_ + size_t(tok_start) * dsa_kv_row_bytes_;
                 if (dsa_kv_is_host_) {
-                    uint8_t* h_kv_base = h_dsa_kv_pageable_ ? h_dsa_kv_pageable_ : h_dsa_kv_cache_;
+                    uint8_t* h_kv_base = pageable_8m_runtime_active() ? h_dsa_kv_pageable_ : h_dsa_kv_cache_;
                     std::memcpy(h_kv_base + byte_off, kv_ptr + off, sz);
                 } else {
                     HF_CUDA_CHECK(cudaMemcpyAsync(d_dsa_kv_cache_ + byte_off, kv_ptr + off, sz,
@@ -29545,10 +29579,11 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
 
-    const int restored_tokens = n_blocks_restore * PREFIX_BLOCK_TOKENS;
     invalidate_sid_block_summaries();
     if (mtp_kv_is_ring() && d_mtp_kv_cache_) {
         HF_CUDA_CHECK(cudaMemsetAsync(d_mtp_kv_cache_, 0, size_t(mtp_kv_cap_) * dsa_kv_row_bytes_, stream_));
+        if (d_mtp_idx_k_cache_)
+            HF_CUDA_CHECK(cudaMemsetAsync(d_mtp_idx_k_cache_, 0, size_t(mtp_idx_cap_) * mtp_idx_k_row_bytes_, stream_));
     }
     if (page_balsa64_active_ && restored_tokens > 0) {
         refresh_page_balsa64_tail_pages(0, restored_tokens);

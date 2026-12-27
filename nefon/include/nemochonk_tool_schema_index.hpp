@@ -43,6 +43,29 @@ struct ToolSchemaEntry {
 
 namespace detail {
 
+inline constexpr std::string_view kTekkenToolsOpen = "[AVAILABLE_TOOLS]";
+inline constexpr std::string_view kTekkenToolsClose = "[/AVAILABLE_TOOLS]";
+inline constexpr std::string_view kTekkenSystem = "<s>[SYSTEM_PROMPT]";
+inline constexpr std::string_view kTekkenNoTools = "[/SYSTEM_PROMPT][MODEL_SETTINGS]";
+
+// The encoder places tools immediately after the final system/developer message
+// and before settings. Quoted examples inside those messages are just content.
+inline size_t tekken_tools_open(std::string_view head) {
+    if (!head.starts_with(kTekkenSystem)) return head.find(kTekkenToolsOpen);
+    const size_t pos = head.find("[/SYSTEM_PROMPT][AVAILABLE_TOOLS]");
+    if (pos == std::string_view::npos || head.find(kTekkenNoTools) < pos)
+        return std::string_view::npos;
+    return pos + std::string_view("[/SYSTEM_PROMPT]").size();
+}
+
+inline constexpr std::string_view kXmlToolWrappers[][2] = {
+    {"<tools>", "</tools>"},
+    {"<tool_definitions>", "</tool_definitions>"},
+    {"<functions>", "</functions>"},
+    {"<available_tools>", "</available_tools>"},
+    {"<tool_declarations>", "</tool_declarations>"},
+};
+
 struct SchemaScoreConfig {
     float bm25_k1 = 1.5f;
     float bm25_b = 0.75f;
@@ -426,6 +449,18 @@ inline std::vector<ToolSchemaEntry> extract_tool_schemas_from_text(
     if (prompt_text.size() < 64) return out;
     const std::string_view head = prompt_text.substr(0, std::min(prompt_text.size(), max_scan_bytes));
 
+    if (head.starts_with("<s>[MODEL_SETTINGS]")) return out;
+    const size_t tekken_open = detail::tekken_tools_open(head);
+    if (tekken_open != std::string_view::npos) {
+        const size_t body_s = tekken_open + detail::kTekkenToolsOpen.size();
+        const size_t end = head.find(detail::kTekkenToolsClose, body_s);
+        if (end != std::string_view::npos) {
+            detail::scan_json_tool_objects(head.substr(body_s, end - body_s), body_s, out);
+        }
+        return out;
+    }
+
+    if (head.starts_with(detail::kTekkenSystem)) return out;
     // Fast pre-check so normal non-tool prompts exit in < 1 us.
     const bool maybe_tools =
         (head.find("<tools") != std::string_view::npos) ||
@@ -440,15 +475,8 @@ inline std::vector<ToolSchemaEntry> extract_tool_schemas_from_text(
     if (!maybe_tools) return out;
 
     // 1. Scan recognized XML container wrappers first so we keep exact wrapper boundaries.
-    static constexpr const char* kWrappers[][2] = {
-        {"<tools>", "</tools>"},
-        {"<tool_definitions>", "</tool_definitions>"},
-        {"<functions>", "</functions>"},
-        {"<available_tools>", "</available_tools>"},
-        {"<tool_declarations>", "</tool_declarations>"},
-    };
     bool found_wrapper = false;
-    for (const auto& pair : kWrappers) {
+    for (const auto& pair : detail::kXmlToolWrappers) {
         const std::string_view otag = pair[0];
         const std::string_view ctag = pair[1];
         size_t pos = 0;
@@ -658,7 +686,7 @@ inline std::vector<std::pair<int32_t, int32_t>> build_atomic_tool_pin_ranges(
 }
 
 // Token-array entry point for servers that only hold `prompt_ids` + `decode_one(tok)`.
-// Fast-exits on non-tool prompts by probing only the first 2,048 tokens for tool markers.
+// Probes the first 2,048 tokens for tool markers or a Tekken system header.
 template <typename IntT, typename DecodeOneFn>
 inline std::vector<std::pair<int32_t, int32_t>> build_atomic_tool_pin_ranges_from_tokens(
     const IntT* prompt_ids,
@@ -672,18 +700,22 @@ inline std::vector<std::pair<int32_t, int32_t>> build_atomic_tool_pin_ranges_fro
     if (!atomic_tool_schema_enabled() || !prompt_ids || total_tokens <= front_exact_tokens + 256) {
         return {};
     }
-    const int probe_lim = std::min(total_tokens, 2048);
+    const int scan_lim = std::min(total_tokens, max_scan_tokens);
+    if (scan_lim <= 0) return {};
+    const int probe_lim = std::min(scan_lim, 2048);
     std::string head_text;
     head_text.reserve(static_cast<size_t>(probe_lim) * 5);
     std::vector<size_t> cum_bytes;
-    cum_bytes.reserve(static_cast<size_t>(std::min(total_tokens, max_scan_tokens)) + 1);
+    cum_bytes.reserve(static_cast<size_t>(scan_lim) + 1);
     cum_bytes.push_back(0);
 
     for (int t = 0; t < probe_lim; ++t) {
         head_text += decode_one(prompt_ids[t]);
         cum_bytes.push_back(head_text.size());
     }
+    if (head_text.starts_with("<s>[MODEL_SETTINGS]")) return {};
     const bool maybe_tools =
+        (head_text.find(detail::kTekkenToolsOpen) != std::string::npos) ||
         (head_text.find("<tools") != std::string::npos) ||
         (head_text.find("<tool_") != std::string::npos) ||
         (head_text.find("<functions") != std::string::npos) ||
@@ -693,31 +725,31 @@ inline std::vector<std::pair<int32_t, int32_t>> build_atomic_tool_pin_ranges_fro
         (head_text.find("\"parametersJsonSchema\"") != std::string::npos) ||
         (head_text.find("\"function_declarations\"") != std::string::npos) ||
         (head_text.find("\"parameters\"") != std::string::npos);
-    if (!maybe_tools) return {};
+    // A long Tekken system header can push the tool block past the initial probe.
+    const bool tekken_header = head_text.starts_with(detail::kTekkenSystem);
+    if (!maybe_tools && !tekken_header) return {};
 
-    const int scan_lim = std::min(total_tokens, max_scan_tokens);
-    static constexpr const char* kCloseTags[] = {
-        "</tools>", "</tool_definitions>", "</functions>", "</available_tools>", "</tool_declarations>"
-    };
-    bool has_open_xml =
-        (head_text.find("<tools>") != std::string::npos) ||
-        (head_text.find("<tool_definitions>") != std::string::npos) ||
-        (head_text.find("<functions>") != std::string::npos) ||
-        (head_text.find("<available_tools>") != std::string::npos) ||
-        (head_text.find("<tool_declarations>") != std::string::npos);
-    auto has_close_xml = [&]() {
-        for (const char* ct : kCloseTags) {
-            if (head_text.find(ct) != std::string::npos) return true;
+    auto done_scanning = [&]() {
+        const size_t tekken_open = detail::tekken_tools_open(head_text);
+        if (tekken_open != std::string::npos) {
+            return head_text.find(detail::kTekkenToolsClose,
+                                  tekken_open + detail::kTekkenToolsOpen.size()) != std::string::npos;
+        }
+        if (tekken_header) {
+            return head_text.find(detail::kTekkenNoTools) != std::string::npos;
+        }
+        for (const auto& [open, close] : detail::kXmlToolWrappers) {
+            const size_t start = head_text.find(open);
+            if (start != std::string::npos &&
+                head_text.find(close, start + open.size()) != std::string::npos) return true;
         }
         return false;
     };
-    bool xml_closed = has_open_xml && has_close_xml();
-    for (int t = probe_lim; t < scan_lim && !xml_closed; ++t) {
+    bool done = done_scanning();
+    for (int t = probe_lim; t < scan_lim && !done; ++t) {
         head_text += decode_one(prompt_ids[t]);
         cum_bytes.push_back(head_text.size());
-        if (has_open_xml && (t & 63) == 63 && has_close_xml()) {
-            xml_closed = true;
-        }
+        if ((t & 63) == 63) done = done_scanning();
     }
 
     auto schemas = extract_tool_schemas_from_text(head_text, head_text.size());

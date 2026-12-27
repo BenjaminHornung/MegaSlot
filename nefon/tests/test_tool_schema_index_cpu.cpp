@@ -254,6 +254,86 @@ void test_build_pin_ranges_text_and_tokens() {
     }
 }
 
+void test_tekken_pin_ranges() {
+    using namespace hf::nemochonk::tool_pin;
+    EnvGuard gate("NEFON_ATOMIC_TOOL_PIN", "1");
+    const std::string real =
+        R"({"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object"}}})";
+    const std::string mounted =
+        R"({"name":"mounted_manifest","description":"Mounted manifest","parameters":{"type":"object"}})";
+    auto scan = [](const std::string& prompt, int& head_decodes) {
+        const int total_tokens = static_cast<int>(prompt.size());
+        std::vector<int32_t> token_ids(prompt.size());
+        for (int32_t i = 0; i < total_tokens; ++i) token_ids[i] = i;
+        return build_atomic_tool_pin_ranges_from_tokens(
+            token_ids.data(), total_tokens,
+            [&](int32_t id) {
+                if (id < total_tokens - 512) ++head_decodes;
+                return std::string(1, prompt[id]);
+            }, 512, 4, 2048);
+    };
+    struct TestCase {
+        int opener_at;
+        const char* prose;
+    };
+    for (const auto& [opener_at, prose] : {
+             TestCase{900, "System prose with a stray {"},
+             TestCase{900, "System prose"},
+             TestCase{2040, "System prose with a stray {"},
+             TestCase{2300, "System prose with a stray {"}}) {
+        std::string prompt = "<s>[SYSTEM_PROMPT]";
+        prompt += prose;
+        const std::string system_close = "[/SYSTEM_PROMPT]";
+        prompt.resize(static_cast<size_t>(opener_at) - system_close.size(), ' ');
+        prompt += system_close + "[AVAILABLE_TOOLS][";
+        const int32_t begin = static_cast<int32_t>(prompt.size());
+        prompt += real;
+        const int32_t end = static_cast<int32_t>(prompt.size());
+        prompt += "][/AVAILABLE_TOOLS]";
+        const int wrapper_end = static_cast<int>(prompt.size());
+        prompt += "[MODEL_SETTINGS]{}[/MODEL_SETTINGS]\n" + mounted;
+        prompt.resize(8192, ' ');
+        prompt += "User: get_weather and mounted_manifest";
+
+        // One byte per token splits both wrapper tags, including an opener across the probe boundary.
+        int head_decodes = 0;
+        const auto ranges = scan(prompt, head_decodes);
+        const std::vector<std::pair<int32_t, int32_t>> expected = {{begin, end}};
+        CHECK(ranges == expected, "Tekken pins only the real schema span, excluding mounted JSON and stray prose");
+        CHECK(head_decodes >= wrapper_end && head_decodes <= std::max(2048, wrapper_end + 63),
+              "Tekken scan ends at the probe or the next cadence after its complete closing tag");
+    }
+
+    std::string no_tools = "<s>[SYSTEM_PROMPT]" + std::string(900, ' ') + mounted + std::string(1400, ' ') +
+                           "[/SYSTEM_PROMPT][MODEL_SETTINGS]{}[/MODEL_SETTINGS][INST]";
+    const int settings_end = static_cast<int>(no_tools.find("[MODEL_SETTINGS]") + sizeof("[MODEL_SETTINGS]") - 1);
+    no_tools.resize(8192, ' ');
+    int head_decodes = 0;
+    CHECK(scan(no_tools, head_decodes).empty(), "long Tekken system header without tools produces no pins");
+    CHECK(head_decodes >= settings_end && head_decodes <= settings_end + 63,
+          "long Tekken header without tools stops scanning at model settings");
+
+    std::string files_only = "<s>[MODEL_SETTINGS]{}[/MODEL_SETTINGS][INST]" + std::string(800, ' ') +
+                             mounted + "[AVAILABLE_TOOLS][" + mounted + "][/AVAILABLE_TOOLS]";
+    files_only.resize(8192, ' ');
+    head_decodes = 0;
+    CHECK(scan(files_only, head_decodes).empty() && head_decodes <= 2048,
+          "Tekken without a system message ignores tool examples in user files");
+    CHECK(extract_tool_schemas_from_text(files_only).empty(),
+          "text scanner also rejects tool examples after model settings");
+
+    std::string quoted = "<s>[SYSTEM_PROMPT]" + std::string(700, ' ') +
+                         "[AVAILABLE_TOOLS][" + mounted + "][/AVAILABLE_TOOLS]" + std::string(1600, ' ') +
+                         "[/SYSTEM_PROMPT][AVAILABLE_TOOLS][" + real + "][/AVAILABLE_TOOLS]";
+    const auto schemas = extract_tool_schemas_from_text(quoted);
+    CHECK(schemas.size() == 1 && schemas.front().name == "get_weather",
+          "only the wrapper outside a Tekken system message declares tools");
+    head_decodes = 0;
+    const auto pins = scan(quoted, head_decodes);
+    CHECK(pins.size() == 1 && pins.front().first == static_cast<int32_t>(quoted.find(real)),
+          "a quoted wrapper does not end the token scan before the real block");
+}
+
 void test_sample_pin_positions() {
     using hf::nemochonk::tool_pin::sample_pin_positions;
     std::vector<int32_t> out;
@@ -319,6 +399,7 @@ int main() {
     test_xml_and_json_extraction();
     test_bm25_mmr_b050();
     test_build_pin_ranges_text_and_tokens();
+    test_tekken_pin_ranges();
     test_sample_pin_positions();
     test_a8_cpu_injector_logic();
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);

@@ -1,5 +1,6 @@
 // Unit tests for HTTP server helpers (tool-call gating, tool_choice, usage, Anthropic mapping, SSE keep-alive). CPU only.
 
+#include "nemochonk_http_server.hpp"
 #include "server_helpers.hpp"
 #include "web_ui.hpp"
 #include "web_tools.hpp"
@@ -95,6 +96,81 @@ void test_p0_2_empty_tools_gating() {
         check(parser.emitted_any_tool() && out_tools.size() == 1, "stream: non-empty tools emits tool_call");
         check(out_text == "Reading now.\n", "stream: prose before <tool_call> preserved");
     }
+}
+
+void test_mistral_array_tool_arguments() {
+    using namespace hf::nemochonk;
+    const std::string bad = "[TOOL_CALLS]read_file[ARGS] [1,2]";
+    const std::string good = R"([TOOL_CALLS]write_file[ARGS]{"z":[1,2],"a":"value"})";
+    const std::string diagnostic = "Tool call rejected: arguments must be a JSON object.";
+
+    for (bool follow_with_valid : {false, true}) {
+        const std::string raw = follow_with_valid ? bad + good : bad;
+        std::string reasoning;
+        std::string batch_text;
+        json batch_calls;
+        Mistral5StreamParser::parse_response(raw + "</s>", reasoning, batch_text, batch_calls, "toolu_");
+
+        Mistral5ToolCallStreamParser parser(sample_tools(), "toolu_", true);
+        std::string stream_text;
+        json stream_calls = json::array();
+        const auto on_text = [&](const std::string& delta) { stream_text += delta; };
+        const auto on_tool = [&](const json& call) { stream_calls.push_back(call); };
+        for (char ch : raw) parser.feed(std::string(1, ch), on_text, on_tool);
+        parser.finish(on_text, on_tool, true);
+
+        check(batch_text == diagnostic && stream_text == diagnostic,
+              "Mistral batch and streamed array ARGS emit a clean rejection diagnostic");
+        json blocks = json::array();
+        const size_t expected = follow_with_valid ? 1 : 0;
+        const size_t emitted = append_anthropic_tool_use_blocks(batch_calls, blocks);
+        check(batch_calls.size() == expected && emitted == expected && stream_calls.size() == expected,
+              "Only object ARGS produce Anthropic tool calls");
+        if (follow_with_valid) {
+            const json expected_input = {{"z", json::array({1, 2})}, {"a", "value"}};
+            check(emitted == 1 && blocks[0]["name"] == "write_file" && blocks[0]["input"] == expected_input &&
+                  stream_calls.size() == 1 && stream_calls[0]["function"]["name"] == "write_file" &&
+                  stream_calls[0]["function"]["arguments"] == R"({"z":[1,2],"a":"value"})",
+                  "Array rejection preserves the subsequent tool and its nested array");
+        }
+    }
+}
+
+void test_mistral_reordered_tool_cache_breakpoint() {
+    using namespace hf::nemochonk;
+    TekkenTokenizer tokenizer;
+    tokenizer.load_from_json_string(R"({
+        "special_tokens":[
+            {"rank":7,"token_str":"[TOOL_RESULTS]"},
+            {"rank":8,"token_str":"[/TOOL_RESULTS]"}
+        ],
+        "vocab":[{"token_str":"A"},{"token_str":"B"}]
+    })");
+    const auto request = json::parse(R"({"messages":[
+        {"role":"assistant","content":[
+            {"type":"tool_use","id":"a","name":"read_file","input":{}},
+            {"type":"tool_use","id":"b","name":"read_file","input":{}}
+        ]},
+        {"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"b","content":"BB"},
+            {"type":"tool_result","tool_use_id":"a","content":"A","cache_control":{"type":"ephemeral"}}
+        ]}
+    ]})");
+    json messages, tools;
+    std::vector<int> breaks, message_ends;
+    convert_anthropic_to_openai(request, messages, tools, &breaks);
+
+    Mistral5ChatEncoder encoder(tokenizer);
+    const auto tokens = encoder.render_tokens_with_boundaries(messages, tools, {}, &message_ends);
+    const auto offsets = resolve_cache_control_offsets(extract_anthropic_cache_control(request, breaks),
+        message_ends, 0, static_cast<int>(tokens.size()));
+    check(tokens == encoder.render_tokens(messages, tools) &&
+          tokenizer.decode(tokens).ends_with("[TOOL_RESULTS]A[/TOOL_RESULTS][TOOL_RESULTS]BB[/TOOL_RESULTS]"),
+          "Mistral cache boundaries preserve canonical tool-result rendering");
+    check(offsets.size() == 1 && offsets[0] > 0 && static_cast<size_t>(offsets[0]) < tokens.size() &&
+          tokenizer.decode(std::vector<int64_t>(tokens.begin(), tokens.begin() + offsets[0]))
+              .ends_with("[TOOL_RESULTS]A[/TOOL_RESULTS]"),
+          "Anthropic cache_control follows marked tool result through reordering");
 }
 
 void test_p0_1_tool_choice() {
@@ -1044,6 +1120,8 @@ void test_web_ui_context_scale() {
 int main() {
     std::printf("== server helpers ==\n");
     test_p0_2_empty_tools_gating();
+    test_mistral_array_tool_arguments();
+    test_mistral_reordered_tool_cache_breakpoint();
     test_p0_1_tool_choice();
     test_p1_2_openai_usage_cached();
     test_p1_3_photon_threshold_cli();
