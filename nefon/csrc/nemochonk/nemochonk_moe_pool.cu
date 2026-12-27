@@ -195,17 +195,35 @@ static bool nc_exl3_moe_nblock_outer_enabled() noexcept {
 // Set to 1 once EVERY routed trellis reader (decode + prefill, w1 + w2) understands the
 // N-Block-Outer layout. Until then a repacked arena would be misread by the stragglers,
 // so enabling the flag is refused unless the caller explicitly opts into the unsafe path.
+//
+// CONVERTED so far:
+//   * nc_exl3_splitk_tile_loop_2n       K_BITS=15  W2 1.5bpw decode  (Part 1, dwordx3)
+//   * nc_exl3_lds_tile_loop_m1_2n       K_BITS=2   W1 2.0bpw decode  (Part 2, dwordx4)
+//     -> covers the M==1 fused decode path end to end (w1_fused_m1_2n + w2_splitk_2n)
+//        and the cnt==1 uniq1 kernels. The non-2n W1/W2 readers are eliminated because
+//        NBLOCK_OUTER forces use_2n_w1 / exl3_moe_w2_2n_{m1,mb}.
+// STILL K-OUTER (must be converted before this macro may become 1):
+//   1. nc_exl3_lds_tile_loop_exact_2n        W1 grouped 2N, cnt>1   -> M>=2 decode
+//   2. nc_exl3_splitk_tile_loop_2n_exact
+//      + nc_exl3_splitk_tile_loop_2n_grouped W2 grouped 2N          -> M>=2 decode
+//   3. nc_exl3_hip_wmma16_tile_loop_1n       prefill w1 + w2
+//   4. nc_exl3_moe_db_gemm_core              prefill dual-block w1 + w2
+//   5. the BM-tiled prefill deq_25 / deq_3 lambdas
+// Items 3-5 run for EVERY request's prefill, so flipping this macro today would corrupt
+// the first token of every generation - exactly the silent-wrong-numbers failure mode that
+// NEFON_EXL3_MOE_COMPACT_WORKLIST is currently being demoted for.
 #define NC_EXL3_NBLOCK_READERS_COMPLETE 0
 
 static const char* nc_exl3_nblock_unsupported_reason() noexcept {
     if (!nc_exl3_moe_nblock_outer_enabled()) return nullptr;
 #if !NC_EXL3_NBLOCK_READERS_COMPLETE
     if (!parse_bool_env("NEFON_EXL3_MOE_NBLOCK_OUTER_UNSAFE", false)) {
-        return "NEFON_EXL3_MOE_NBLOCK_OUTER=1: the loader-time repack, layout math and "
-               "W2 _2n_ forcing are in place, but not every device trellis reader is "
-               "converted to the N-Block-Outer layout yet, so a repacked arena would be "
-               "misread. Set NEFON_EXL3_MOE_NBLOCK_OUTER_UNSAFE=1 to proceed anyway "
-               "(development only).";
+        return "NEFON_EXL3_MOE_NBLOCK_OUTER=1: the loader-time repack, the layout math, the "
+               "W1/W2 _2n_ forcing and the M==1 decode readers (W1 2.0bpw dwordx4, W2 1.5bpw "
+               "dwordx3) are in place, but the M>=2 grouped decode readers and ALL prefill "
+               "routed readers still use the K-outer layout, so a repacked arena would be "
+               "misread during prefill. Set NEFON_EXL3_MOE_NBLOCK_OUTER_UNSAFE=1 to proceed "
+               "anyway (development only; expect wrong numerics until the readers land).";
     }
 #endif
     return nullptr;
@@ -7656,7 +7674,8 @@ void nemochonk_exl3_moe_w1_fused_m1_kernel(
 // W40-A1: 2-tile-per-warp (2n) LDS-backed single-token loop for W1 decode.
 // Each warp owns two adjacent 16-row tiles (nt0, nt0 + 1), covering 128 contiguous bytes (1 full
 // gfx1100 cache line) per k-tile just like w2_splitk_2n_kernel.
-template <int K_BITS, bool NT, bool HAS_PRE = false, bool VARA2 = true, bool DEEP15 = true, bool DEEP2_VARA = true, bool BIAS_FREE = false>
+template <int K_BITS, bool NT, bool HAS_PRE = false, bool VARA2 = true, bool DEEP15 = true,
+          bool DEEP2_VARA = true, bool BIAS_FREE = false, bool NB_OUTER = false, int NB_WARPS = 4>
 __device__ __forceinline__ void nc_exl3_lds_tile_loop_m1_2n(
     const uint32_t* __restrict__ trellis_u32,
     const uint32_t* __restrict__ s_x_u32,
@@ -7669,8 +7688,12 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_m1_2n(
     uint32_t pre_reg0 = 0u,
     uint32_t pre_reg1 = 0u,
     uint32_t pre_reg2 = 0u,
-    uint32_t pre_reg3 = 0u)
+    uint32_t pre_reg3 = 0u,
+    int k_tiles_total = 0)
 {
+    static_assert(!NB_OUTER || K_BITS == 2,
+                  "Sprint-2A Part 2: the W1 N-Block-Outer tile reader is implemented for "
+                  "K_BITS=2 (2.0 bpw W1) only; other bit widths must keep NB_OUTER=false");
     constexpr int TILE_U32 = hf::exl3_tile_u32(K_BITS);
     const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
     const uint32_t* wp0 = trellis_u32 + static_cast<size_t>(nt0) * static_cast<size_t>(TILE_U32);
@@ -7693,6 +7716,62 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_m1_2n(
                 acc0_1 = nc_exl3_dot2_f16_acc(a0, x0, nc_exl3_dot2_f16_acc(a2, x1, acc0_1));
                 acc1_1 = nc_exl3_dot2_f16_acc(a1, x0, nc_exl3_dot2_f16_acc(a3, x1, acc1_1));
             };
+            if constexpr (NB_OUTER) {
+                // ---- Sprint-2A Part 2: N-Block-Outer granule staging (2.0 bpw W1 / dwordx4) ----
+                // Mirrors the 1.5 bpw W2 reader: nt0 is even and nt0, nt0+1 share an n-block, so
+                // their 8-k-tile granules are adjacent => 2 * GU = 256 u32 = 1024 B contiguous,
+                // covered by 2 coalesced global_load_dwordx4 (32 lanes x 16 B) instead of 64
+                // scattered global_load_dword, then replayed via ds_read2_b32 whose dword
+                // immediates {0, TILE_U32} are compile-time constants.
+                // NOTE: pre_reg0..3 (HAS_PRE) are deliberately unused here - the granule load
+                // already fetches k-tile 0, so the caller's prefetch is simply redundant.
+                constexpr int GU  = 8 * TILE_U32;   // 128 u32 = 512 B per 8-k-tile granule
+                constexpr int PGU = 2 * GU;         // 256 u32 = 1024 B per (nt0, nt0+1) pair
+                static_assert(GU == 32 * 4, "one 8-k-tile granule must be exactly 32 lanes x dwordx4");
+                static_assert(TILE_U32 <= 255, "ds_read2_b32 dword immediate must fit 8 bits");
+                // __align__(16) is REQUIRED: a plain __shared__ uint32_t[] is only 4-byte
+                // aligned, but nc_u128 / ds_write_b128 need 16.
+                __shared__ __align__(16) uint32_t s_nb1[NB_WARPS][2 * PGU];   // SW_SLOTS = 2
+                uint32_t* const s_me = s_nb1[threadIdx.x >> 5];
+
+                // total_kt % 8 == 0 is guaranteed by the K % 128 == 0 loader guard and this loop
+                // always starts at k-tile 0 (no split-K), so every granule is complete.
+                const int n_kg = total_kt >> 3;
+                if (n_kg <= 0) return;
+
+                auto stage = [&](int g) {
+                    const uint32_t* src = trellis_u32 + nc_exl3_nblock_granule_u32_offset(
+                        g << 3, nt0, k_tiles_total, TILE_U32);
+                    uint32_t* dst = s_me + (g & 1) * PGU;
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const nc_u128 v = *(reinterpret_cast<const nc_u128*>(src + h * GU) + lane);
+                        *(reinterpret_cast<nc_u128*>(dst + h * GU) + lane) = v;
+                    }
+                };
+
+                stage(0);
+                for (int g = 0; g < n_kg; ++g) {
+                    if (g + 1 < n_kg) stage(g + 1);   // prefetch the other slot (warp-private)
+                    const uint32_t* __restrict__ s_cur = s_me + (g & 1) * PGU;
+#pragma unroll
+                    for (int t = 0; t < 8; t += 2) {
+                        const uint32_t* b0 = s_cur + t * TILE_U32;
+                        const uint32_t* b1 = b0 + GU;
+                        const uint32_t l0a = b0[i_lo];
+                        const uint32_t l0b = b0[i_lo + TILE_U32];
+                        const uint32_t h0a = b0[i_hi];
+                        const uint32_t h0b = b0[i_hi + TILE_U32];
+                        const uint32_t l1a = b1[i_lo];
+                        const uint32_t l1b = b1[i_lo + TILE_U32];
+                        const uint32_t h1a = b1[i_hi];
+                        const uint32_t h1b = b1[i_hi + TILE_U32];
+                        consume_2n(l0a, h0a, l1a, h1a);
+                        consume_2n(l0b, h0b, l1b, h1b);
+                    }
+                }
+                return;
+            }
             if constexpr (DEEP2_VARA) {
                 if (total_kt >= 2) {
                     const uint32_t* wp1 = wp0 + TILE_U32;
@@ -7888,7 +7967,7 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_m1_2n(
     }
 }
 
-template <int BITS_MODE, bool NT, bool VARA2 = true, bool BIAS_FREE = false>
+template <int BITS_MODE, bool NT, bool VARA2 = true, bool BIAS_FREE = false, bool NB_OUTER = false>
 __global__ __launch_bounds__(128)
 void nemochonk_exl3_moe_w1_fused_m1_2n_kernel(
     const float* __restrict__ x_f32,                 // [1, L]
@@ -7979,10 +8058,11 @@ void nemochonk_exl3_moe_w1_fused_m1_2n_kernel(
     float acc0_0 = 0.0f, acc1_0 = 0.0f, acc0_1 = 0.0f, acc1_1 = 0.0f;
     auto run_b = [&]<int B>() {
         constexpr bool USE_PRE = (B == 2 || B == 15);
-        constexpr bool BF = BIAS_FREE && (B == 2 || B == 15);
-        nc_exl3_lds_tile_loop_m1_2n<B, NT, USE_PRE, VARA2, true, true, BF>(
+        constexpr bool BF  = BIAS_FREE && (B == 2 || B == 15);
+        constexpr bool NBO = NB_OUTER && (B == 2);
+        nc_exl3_lds_tile_loop_m1_2n<B, NT, USE_PRE, VARA2, true, true, BF, NBO, 4>(
             trellis_u32, s_x_u32, n_tiles, nt0, total_kt, lane,
-            acc0_0, acc1_0, acc0_1, acc1_1, pre_reg0, pre_reg1, pre_reg2, pre_reg3);
+            acc0_0, acc1_0, acc0_1, acc1_1, pre_reg0, pre_reg1, pre_reg2, pre_reg3, total_kt);
     };
     if constexpr (BITS_MODE == 2)      run_b.template operator()<2>();
     else if constexpr (BITS_MODE == 3) run_b.template operator()<3>();
@@ -8056,7 +8136,8 @@ void nemochonk_exl3_moe_w1_fused_m1_2n_kernel(
     }
 }
 
-template <int BITS_MODE, bool NT, bool VARA2 = true, bool USE_PREROT = false>
+template <int BITS_MODE, bool NT, bool VARA2 = true, bool USE_PREROT = false,
+          bool BIAS_FREE = false, bool NB_OUTER = false>
 __global__ __launch_bounds__(128)
 void nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel(
     const float* __restrict__ x_f32,                 // [M, L]
@@ -8167,9 +8248,11 @@ void nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel(
         float acc0_0 = 0.0f, acc1_0 = 0.0f, acc0_1 = 0.0f, acc1_1 = 0.0f;
         auto run_b = [&]<int B>() {
             constexpr bool USE_PRE = (B == 2 || B == 15);
-            nc_exl3_lds_tile_loop_m1_2n<B, NT, USE_PRE, VARA2>(
+            constexpr bool BF  = BIAS_FREE && (B == 2 || B == 15);
+            constexpr bool NBO = NB_OUTER && (B == 2);
+            nc_exl3_lds_tile_loop_m1_2n<B, NT, USE_PRE, VARA2, true, true, BF, NBO, 4>(
                 trellis_u32, s_x_u32, n_tiles, nt0, total_kt, lane,
-                acc0_0, acc1_0, acc0_1, acc1_1, pre_reg0, pre_reg1, pre_reg2, pre_reg3);
+                acc0_0, acc1_0, acc0_1, acc1_1, pre_reg0, pre_reg1, pre_reg2, pre_reg3, total_kt);
         };
         if constexpr (BITS_MODE == 2)      run_b.template operator()<2>();
         else if constexpr (BITS_MODE == 3) run_b.template operator()<3>();
@@ -8218,6 +8301,10 @@ void nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel(
             const float4 f = *reinterpret_cast<const float4*>(&s_out[loc]);
             float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
             hf::wht128_warp_f32(v0, v1, v2, v3, lane);
+            if constexpr (BIAS_FREE) {
+                const float xsum = nc_exl3_sum_x_u32_f16<true>(s_x_u32, L >> 1, lane);
+                nc_exl3_bf_w1_post_wht(v0, v1, v2, v3, xsum, lane);
+            }
 
             const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_svh + col));
             const uint2 du = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_suh + col));
@@ -9533,7 +9620,7 @@ __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n(
             // compile-time dword immediates {0, TILE_U32}; both must fit the 8-bit field.
             static_assert(TILE_U32 <= 255, "ds_read2_b32 dword immediate must fit 8 bits");
             static_assert(GU == 32 * 3, "one 8-k-tile granule must be exactly 32 lanes x dwordx3");
-            __shared__ uint32_t s_nb[NB_WARPS][2 * PGU];   // SW_SLOTS = 2
+            __shared__ __align__(16) uint32_t s_nb[NB_WARPS][2 * PGU];   // SW_SLOTS = 2
             uint32_t* const s_me = s_nb[threadIdx.x >> 5];
 
             // k_start/k_end are 8-aligned under NB_OUTER (the kernel rounds kt_per to 8).
@@ -11472,8 +11559,16 @@ static bool nc_exl3_env_moe_bias_free() noexcept {
 #endif
 }
 
+// P0 (2026-12-27 hardware bisect, RX 7900 XTX Core v7 1-knob decode):
+//   BF=0 CW=0 -> 135.62 tok/s (acc 0.887)
+//   BF=1 CW=0 -> 151.92 tok/s (acc 1.343)
+//   BF=1 CW=1 -> 120.34 tok/s (acc 0.601)   <-- acceptance COLLAPSE, not just a slowdown
+// The acceptance drop means the compact-worklist path returns numerically wrong logits
+// (lower speculative acceptance => more target passes => the tok/s drop is a symptom, not
+// the cause). Root cause not yet isolated offline; default demoted to OPT-IN until a GPU
+// re-prove. Re-enable with NEFON_EXL3_MOE_COMPACT_WORKLIST=1 for bisect runs only.
 static bool nc_exl3_env_moe_compact_worklist() noexcept {
-    static const bool v = parse_bool_env("NEFON_EXL3_MOE_COMPACT_WORKLIST", true);
+    static const bool v = parse_bool_env("NEFON_EXL3_MOE_COMPACT_WORKLIST", false);
     return v;
 }
 
@@ -17682,7 +17777,10 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
 
     const bool use_2n_w2_m1 = exl3_moe_w2_2n_m1_ && ((L & 127) == 0);
     static const bool env_w1_2n = parse_bool_env("NEFON_EXL3_MOE_W1_2N", false);
-    const bool use_2n_w1 = env_w1_2n && ((FF & 127) == 0);
+    // Sprint-2A Part 2: the W1 N-Block-Outer reader exists only for the 2-N-tile W1 kernels,
+    // so force them on whenever the arena is repacked (FF % 128 == 0 is already enforced by
+    // the w1 loader guard, where N = FF).
+    const bool use_2n_w1 = (env_w1_2n || nc_exl3_moe_nblock_outer_enabled()) && ((FF & 127) == 0);
     const bool use_w2_fused_sk = exl3_moe_w2_fused_sk_ && d_exl3_w2_done_ != nullptr &&
                                  ((L & 127) == 0) && ((L >> 7) <= exl3_w2_done_cap_);
     const bool use_2b_vara = exl3_moe_2b_vara_;
@@ -17702,6 +17800,18 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
         const dim3 g_w1(FF >> 7, K);
         auto launch_m1 = [&]<bool NT, bool FUSED, bool VARA2>() {
             auto launch_w1_m1_2n = [&]<int BM>() {
+                if constexpr (BM == 2 && NT && VARA2) {
+                    if (use_nblock_outer) {
+                        if (use_bf_decode) {
+                            nemochonk_exl3_moe_w1_fused_m1_2n_kernel<BM, NT, VARA2, true, true><<<g_w1, 128, smem_bytes, compute_stream>>>(
+                            d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_early_stop);
+                            return;
+                        }
+                        nemochonk_exl3_moe_w1_fused_m1_2n_kernel<BM, NT, VARA2, false, true><<<g_w1, 128, smem_bytes, compute_stream>>>(
+                            d_x_f32, d_topk_ids, d_experts, d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_early_stop);
+                        return;
+                    }
+                }
                 if constexpr (NT && VARA2 && (BM == 2 || BM == 15 || BM == 215)) {
                     if (use_bf_decode) {
                         nemochonk_exl3_moe_w1_fused_m1_2n_kernel<BM, NT, VARA2, true><<<g_w1, 128, smem_bytes, compute_stream>>>(
@@ -17968,6 +18078,27 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                 if (use_2n_w1) {
                     switch (w1_mode) {
                         case 2:
+                            // T-A13 (W1 counterpart of the Part 1 W2 uniq1 fix) + Sprint-2A Part 2.
+                            if constexpr (NT && VARA2) {
+                                if (use_nblock_outer) {
+                                    if (use_bf_decode) {
+                                        nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT, true, true><<<g_w1_1, 128, u1_smem_bytes, compute_stream>>>(
+                                d_x_f32, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
+                                d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_x_rot_verify, use_persist_w1);
+                                        break;
+                                    }
+                                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT, false, true><<<g_w1_1, 128, u1_smem_bytes, compute_stream>>>(
+                                d_x_f32, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
+                                d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_x_rot_verify, use_persist_w1);
+                                    break;
+                                }
+                                if (use_bf_decode) {
+                                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT, true, false><<<g_w1_1, 128, u1_smem_bytes, compute_stream>>>(
+                                d_x_f32, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
+                                d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_x_rot_verify, use_persist_w1);
+                                    break;
+                                }
+                            }
                             nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT><<<g_w1_1, 128, u1_smem_bytes, compute_stream>>>(
                                 d_x_f32, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
                                 d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_x_rot_verify, use_persist_w1);
