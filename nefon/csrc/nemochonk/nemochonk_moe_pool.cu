@@ -251,13 +251,22 @@ inline void nc_exl3_nblock_copy_trellis_host(
     const int n_tiles  = N >> 4;
     const size_t expect = static_cast<size_t>(k_tiles) * static_cast<size_t>(n_tiles) *
                           static_cast<size_t>(tile_u32) * sizeof(uint32_t);
+    // Sprint-2A Part 3: restrict the repack to EXACTLY the bit widths whose device readers are
+    // N-Block-Outer aware (k_code 2 = 2.0 bpw W1, k_code 15 = 1.5 bpw W2). tile_u32 % 4 == 0 is
+    // also true for k_code 25 (20 u32) and 3 (24 u32), so without this a 2.5/3.0 bpw arena would
+    // be repacked here and then misread by nc_exl3_dequant_group_f16_kernel's deq_25 / deq_3
+    // lambdas, which are K-outer and handle only bits in {25, 3}. Refusing to load beats wrong
+    // numbers, and it makes the NC_EXL3_NBLOCK_READERS_COMPLETE promise self-enforcing.
     if ((K & 127) != 0 || (N & 127) != 0 || !nc_exl3_nblock_dims_ok(k_tiles, n_tiles) ||
-        tile_u32 <= 0 || (tile_u32 & 3) != 0 || bytes != expect) {
-        char msg[384];
+        tile_u32 <= 0 || (tile_u32 & 3) != 0 || bytes != expect ||
+        (k_code != 2 && k_code != 15)) {
+        char msg[512];
         std::snprintf(msg, sizeof(msg),
-                      "NEFON_EXL3_MOE_NBLOCK_OUTER=1 requires K %% 128 == 0 && N %% 128 == 0 and a "
-                      "4-u32-aligned EXL3 tile: %s has K=%d N=%d bits=%d tile_u32=%d bytes=%zu "
-                      "(expected %zu). Unset NEFON_EXL3_MOE_NBLOCK_OUTER for this model.",
+                      "NEFON_EXL3_MOE_NBLOCK_OUTER=1 requires K %% 128 == 0 && N %% 128 == 0, a "
+                      "4-u32-aligned EXL3 tile, and k_code in {2, 15} (the only widths whose "
+                      "device readers are N-Block-Outer aware): %s has K=%d N=%d bits=%d "
+                      "tile_u32=%d bytes=%zu (expected %zu). Unset "
+                      "NEFON_EXL3_MOE_NBLOCK_OUTER for this model.",
                       what ? what : "?", K, N, k_code, tile_u32,
                       static_cast<size_t>(bytes), static_cast<size_t>(expect));
         throw std::runtime_error(msg);
@@ -1252,11 +1261,27 @@ __device__ __forceinline__ void nc_exl3_lds_sync() {
 #endif
 }
 
+// done_slot is a PERSISTENT device buffer reused by every layer and every decode step (it is
+// allocated and zeroed once at pool init), so correctness rests entirely on exactly one arrival
+// per nb observing old + n_arr == total_arrivals and storing 0 back. The single-arrival fast
+// path below skips both the atomic and that store. It is only reachable when the calling CTA is
+// the sole contributor for this nb (so the slot is already 0) and only in compact-worklist mode,
+// where total_arrivals == sum(n_arr) exactly because w2_grp_other_n is nullptr. Rather than rely
+// on that invariant holding for every future caller, store 0 unconditionally: one relaxed store
+// on a cold path buys immunity to the whole "counter poisoned across layers -> the fused reduce
+// never fires -> stale y_out_f32" failure class.
 __device__ __forceinline__ int nc_exl3_splitk_arrive_last_n(
     uint32_t* done_slot, int total_arrivals, int n_arr)
 {
     if (n_arr <= 0) return 0;
-    if (total_arrivals <= n_arr) return 1;
+    if (total_arrivals <= n_arr) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __scoped_atomic_store_n(done_slot, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+#else
+        *done_slot = 0u;
+#endif
+        return 1;
+    }
 #if defined(__HIP_PLATFORM_AMD__)
     const unsigned int old = __scoped_atomic_fetch_add(
         done_slot, static_cast<unsigned int>(n_arr), __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
@@ -8184,9 +8209,14 @@ void nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel(
         uint32_t pre_reg0 = 0u, pre_reg1 = 0u, pre_reg2 = 0u, pre_reg3 = 0u;
         if constexpr (BITS_MODE == 2 || BITS_MODE == 23 || BITS_MODE == 215 || BITS_MODE == 0) {
             if (BITS_MODE == 2 || ex.w1_bits == 2) {
-                const uint32_t* wp0 = trellis_u32 + static_cast<size_t>(nt0) * 16ULL;
+                // Sprint-2A Part 3: these were hardcoded 16ULL / 12ULL. The values were correct
+                // (16 == hf::exl3_tile_u32(2), 12 == hf::exl3_tile_u32(15), each inside a branch
+                // already guarded on that width), but the literal hid that they are tile strides
+                // and nt0 * TILE_U32 is the K-OUTER address of tile (0, nt0).
+                constexpr size_t T2 = static_cast<size_t>(hf::exl3_tile_u32(2));
+                const uint32_t* wp0 = trellis_u32 + static_cast<size_t>(nt0) * T2;
                 if constexpr (VARA2) {
-                    const uint32_t* wp1 = wp0 + 16ULL;
+                    const uint32_t* wp1 = wp0 + T2;
                     const uint32_t i_lo = static_cast<uint32_t>(lane >> 1);
                     const uint32_t i_hi = (i_lo + 15u) & 15u;
                     pre_reg0 = nc_exl3_ld_weight_global<NT>(wp0 + i_lo);
@@ -8203,8 +8233,9 @@ void nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel(
                 const uint32_t p15 = nc_pack_bf15_meta(lane);
                 const uint32_t off0 = p15 & 31u;
                 const uint32_t off1 = (p15 >> 5) & 31u;
-                const uint32_t* wp0 = trellis_u32 + static_cast<size_t>(nt0) * 12ULL;
-                const uint32_t* wp1 = wp0 + 12ULL;
+                constexpr size_t T15 = static_cast<size_t>(hf::exl3_tile_u32(15));
+                const uint32_t* wp0 = trellis_u32 + static_cast<size_t>(nt0) * T15;
+                const uint32_t* wp1 = wp0 + T15;
                 pre_reg0 = nc_exl3_ld_weight_global<NT>(wp0 + off0);
                 pre_reg1 = nc_exl3_ld_weight_global<NT>(wp0 + off1);
                 pre_reg2 = nc_exl3_ld_weight_global<NT>(wp1 + off0);
@@ -9060,9 +9091,14 @@ void nemochonk_exl3_moe_w1_fused_grouped_2n_kernel(
         uint32_t pre_reg0 = 0u, pre_reg1 = 0u, pre_reg2 = 0u, pre_reg3 = 0u;
         if constexpr (BITS_MODE == 2 || BITS_MODE == 23 || BITS_MODE == 215 || BITS_MODE == 0) {
             if (BITS_MODE == 2 || ex.w1_bits == 2) {
-                const uint32_t* wp0 = trellis_u32 + static_cast<size_t>(nt0) * 16ULL;
+                // Sprint-2A Part 3: these were hardcoded 16ULL / 12ULL. The values were correct
+                // (16 == hf::exl3_tile_u32(2), 12 == hf::exl3_tile_u32(15), each inside a branch
+                // already guarded on that width), but the literal hid that they are tile strides
+                // and nt0 * TILE_U32 is the K-OUTER address of tile (0, nt0).
+                constexpr size_t T2 = static_cast<size_t>(hf::exl3_tile_u32(2));
+                const uint32_t* wp0 = trellis_u32 + static_cast<size_t>(nt0) * T2;
                 if constexpr (VARA2) {
-                    const uint32_t* wp1 = wp0 + 16ULL;
+                    const uint32_t* wp1 = wp0 + T2;
                     const uint32_t i_lo = static_cast<uint32_t>(lane >> 1);
                     const uint32_t i_hi = (i_lo + 15u) & 15u;
                     pre_reg0 = nc_exl3_ld_weight_global<NT>(wp0 + i_lo);
@@ -9079,8 +9115,9 @@ void nemochonk_exl3_moe_w1_fused_grouped_2n_kernel(
                 const uint32_t p15 = nc_pack_bf15_meta(lane);
                 const uint32_t off0 = p15 & 31u;
                 const uint32_t off1 = (p15 >> 5) & 31u;
-                const uint32_t* wp0 = trellis_u32 + static_cast<size_t>(nt0) * 12ULL;
-                const uint32_t* wp1 = wp0 + 12ULL;
+                constexpr size_t T15 = static_cast<size_t>(hf::exl3_tile_u32(15));
+                const uint32_t* wp0 = trellis_u32 + static_cast<size_t>(nt0) * T15;
+                const uint32_t* wp1 = wp0 + T15;
                 pre_reg0 = nc_exl3_ld_weight_global<NT>(wp0 + off0);
                 pre_reg1 = nc_exl3_ld_weight_global<NT>(wp0 + off1);
                 pre_reg2 = nc_exl3_ld_weight_global<NT>(wp1 + off0);
@@ -11541,6 +11578,39 @@ static int nc_exl3_env_pf_tiled_mode() noexcept {
 
 static bool nc_exl3_env_moe_mall_cap() noexcept {
     static const bool v = parse_bool_env("NEFON_EXL3_MOE_MALL_CAP", false);
+    return v;
+}
+
+// T-A13 regression containment (2026-12-28). Live 1-knob A/B on RX 7900 XTX
+// (core_v7_512e_qad_local, CW=0 K2V2=0 K3I8=0) measured, with BIAS_FREE=1:
+//   352742e -> 151.92 tok/s, acc 1.343, m1=2
+//   0df20cf -> 114.10 tok/s, acc 0.552, m1=106   (+ PF_138K corrupted)
+// BIAS_FREE=0 is byte-identical across both commits (135.62 vs 135.88 tok/s, acc 0.887),
+// so the regression is confined to code that only executes when BIAS_FREE=1.
+//
+// An exhaustive audit of every BIAS_FREE-touching line in 352742e..0df20cf found exactly ONE
+// newly-executed bias-free path: ebd8244 enabled BIAS_FREE in
+// nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel (the two-bucket cnt==1 W2 bucket, which is live
+// whenever M >= 2 -- i.e. every speculative decode step AND every prefill chunk, which is why
+// PF_138K regressed too). Everything else is either byte-identical with NB_OUTER=false or
+// inert: nc_dq8_2bit_vara has a single caller that passes BIAS_FREE=false, and the 0df20cf
+// w1_fused_uniq1_2n_kernel change cannot execute because use_2n_w1 requires
+// NEFON_EXL3_MOE_W1_2N (default 0) or NEFON_EXL3_MOE_NBLOCK_OUTER (default 0).
+//
+// The uniq1 compensation is byte-for-byte identical to the one in
+// nemochonk_exl3_moe_w2_splitk_2n_kernel, but that kernel only runs at M == 1, so its
+// bias-free path had never been exercised on hardware either: the acc 1.343 result validated
+// the GROUPED (cnt >= 2) bias-free path only. Code inspection cannot separate the two, so
+// these knobs default to OFF, which restores the exact 352742e dispatch (bias-free stays on
+// everywhere it was already proven) and flip the regression back out. Set to 1 individually
+// to re-prove each path on hardware.
+static bool nc_exl3_env_moe_bf_w2_uniq1() noexcept {
+    static const bool v = parse_bool_env("NEFON_EXL3_MOE_BF_W2_UNIQ1", false);
+    return v;
+}
+
+static bool nc_exl3_env_moe_bf_w1_uniq1() noexcept {
+    static const bool v = parse_bool_env("NEFON_EXL3_MOE_BF_W1_UNIQ1", false);
     return v;
 }
 
@@ -17478,18 +17548,33 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
     }
 
     const size_t experts_start_off = align256(v_off);
+    // Sprint-2A Part 3: the old fill repeated a 4-u16 (8-byte) pattern, so EVERY 16x16 trellis
+    // tile held byte-identical contents and any tile PERMUTATION -- including a wrong
+    // N-Block-Outer address -- was completely invisible. The synthetic parity gate therefore
+    // could not detect a layout bug at all; it would "pass" on a half-converted reader set.
+    // The sign is now a splitmix64 hash of the GLOBAL u16 index, so every tile is distinct while
+    // each value stays exactly +-1.0h. That magnitude constraint matters: this single blind
+    // linear fill also covers the suh / svh scale vectors, which really are halves, so a fully
+    // random bit fill would hand them NaN/Inf and wreck the synthetic numerics.
     std::vector<uint16_t> h_seed(16384, 0x3C00u);
-    for (size_t i = 0; i < h_seed.size(); ++i) {
-        if ((i & 3) == 1) h_seed[i] = 0xBC00u;
-    }
     uint8_t* exp_cursor = vp + experts_start_off;
     size_t fill_rem = total_exl3_bytes;
     const size_t seed_bytes = h_seed.size() * sizeof(uint16_t);
+    size_t seed_base = 0;
     while (fill_rem > 0) {
         const size_t chunk = std::min(fill_rem, seed_bytes);
+        const size_t n_u16 = (chunk + 1) / 2;
+        for (size_t i = 0; i < n_u16; ++i) {
+            uint64_t z = (static_cast<uint64_t>(seed_base + i) * 0x9E3779B97F4A7C15ULL)
+                       + 0xD1B54A32D192ED03ULL;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            h_seed[i] = ((z >> 33) & 1ULL) ? 0xBC00u : 0x3C00u;
+        }
         HF_CUDA_CHECK(cudaMemcpy(exp_cursor, h_seed.data(), chunk, cudaMemcpyHostToDevice));
         exp_cursor += chunk;
         fill_rem -= chunk;
+        seed_base += n_u16;
     }
 
     std::vector<Exl3MoeExpertDev> h_table(size_t(num_layers) * size_t(max_num_experts_));
@@ -17790,6 +17875,10 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     const bool use_w2_red_10w = exl3_moe_w2_red_10w_;
 
     const bool use_bf_decode = nc_exl3_env_moe_bias_free();
+    // T-A13 containment: the two cnt==1 "uniq1" buckets are the only bias-free paths added
+    // after 352742e. Default OFF restores the proven 352742e dispatch exactly.
+    const bool use_bf_w2_uniq1 = use_bf_decode && nc_exl3_env_moe_bf_w2_uniq1();
+    const bool use_bf_w1_uniq1 = use_bf_decode && nc_exl3_env_moe_bf_w1_uniq1();
     // Sprint-2A: the routed trellis has been repacked into the N-Block-Outer layout at load
     // time, so every reader on this path must use the NB_OUTER addressing.
     const bool use_nblock_outer = nc_exl3_moe_nblock_outer_enabled();
@@ -18006,6 +18095,22 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     static const bool env_force_m8 = parse_bool_env("NEFON_MOE_VERIFY_FORCE_M8", false);
     static const bool env_verify_prerot = parse_bool_env("NEFON_MOE_VERIFY_PREROT", true);
     const int grp_max_m = (M <= 4) ? M : ((!env_force_m8 && M <= 7) ? 4 : EXL3_GRP_MAX_M);
+    // Sprint-2A Part 3, Site 6 fence. use_2n_w1 above carries no grp_max_m term, but
+    // use_2n_w2_mb below does: exl3_moe_w2_2n_mb_ && (grp_max_m <= 4) && ((L & 127) == 0).
+    // Sprint-2A Part 1 forces exl3_moe_w2_2n_{m1,mb}_ = true under NBLOCK_OUTER and the loader
+    // guard enforces L % 128 == 0, so grp_max_m > 4 is the ONLY remaining way for the W2 side to
+    // fall back to the K-outer nemochonk_exl3_moe_splitk_kernel / w2_splitk_grouped_kernel
+    // readers. Those do not understand the N-Block-Outer layout, so a repacked arena would be
+    // read with K-outer addressing and silently produce wrong logits at exactly the batch shapes
+    // (M >= 8, i.e. MTP / speculative verify) that matter most. Fail loudly instead.
+    if (grp_max_m > 4 && nc_exl3_moe_nblock_outer_enabled()) {
+        throw std::runtime_error(
+            "NEFON_EXL3_MOE_NBLOCK_OUTER=1 with grp_max_m > 4 (M >= 8, or "
+            "NEFON_MOE_VERIFY_FORCE_M8=1): the W2 decode path falls back to the K-outer "
+            "split-K / grouped readers, which cannot read a repacked arena. Convert "
+            "nc_exl3_splitk_tile_loop + nc_exl3_lds_tile_loop_grouped (Sprint-2A Part 3b), or "
+            "run this batch shape with NEFON_EXL3_MOE_NBLOCK_OUTER=0.");
+    }
     const size_t grp_smem_bytes = size_t(grp_max_m) * size_t(L) * sizeof(half);
     const size_t u1_smem_bytes  = size_t(L) * sizeof(half);
     if (M >= 2 && have_plan_prefix && total_pairs <= EXL3_GRP_MAX_PAIRS && grp_smem_bytes <= 32768ULL) {
@@ -18081,7 +18186,7 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                             // T-A13 (W1 counterpart of the Part 1 W2 uniq1 fix) + Sprint-2A Part 2.
                             if constexpr (NT && VARA2) {
                                 if (use_nblock_outer) {
-                                    if (use_bf_decode) {
+                                    if (use_bf_w1_uniq1) {
                                         nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT, true, true><<<g_w1_1, 128, u1_smem_bytes, compute_stream>>>(
                                 d_x_f32, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
                                 d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_x_rot_verify, use_persist_w1);
@@ -18092,7 +18197,7 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                                 d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_x_rot_verify, use_persist_w1);
                                     break;
                                 }
-                                if (use_bf_decode) {
+                                if (use_bf_w1_uniq1) {
                                     nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT, true, false><<<g_w1_1, 128, u1_smem_bytes, compute_stream>>>(
                                 d_x_f32, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
                                 d_exl3_a1_rot_, L, FF, K, E, cfg_.squared_relu_tanh_clamp_scale, d_x_rot_verify, use_persist_w1);
@@ -18376,7 +18481,7 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                     auto launch_w2_u1_2n_bf = [&]<int BM, bool VA>() {
                         if constexpr (BM == 15 && NT && VA && FUSED) {
                             if (use_nblock_outer) {
-                                if (use_bf_decode) {
+                                if (use_bf_w2_uniq1) {
                                     nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<BM, NT, VA, FUSED, true, true><<<g_w2_1_2n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
                                 d_partials, FF, L, total_pairs, E, k_grid2,
@@ -18393,7 +18498,7 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
                             }
                         }
                         if constexpr (NT && VA && FUSED && (BM == 2 || BM == 15 || BM == 215)) {
-                            if (use_bf_decode) {
+                            if (use_bf_w2_uniq1) {
                                 nemochonk_exl3_moe_w2_splitk_2n_uniq1_kernel<BM, NT, VA, FUSED, true><<<g_w2_1_2n, 128, 0, compute_stream>>>(
                                 d_exl3_a1_rot_, &d_plan->num_uniq1, d_plan->uniq1_e, d_plan->uniq1_pair, d_experts,
                                 d_partials, FF, L, total_pairs, E, k_grid2,

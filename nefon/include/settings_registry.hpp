@@ -1151,6 +1151,10 @@ inline const std::vector<Spec>& registry() {
         // ---- Sprint-1B Part 1 + Part 3 / Wave-48B ----
         detail::mk_bool("NEFON_EXL3_MOE_COMPACT_WORKLIST", "0",
                         "Sprint-1B Part 1: wave-compacted MoE expert worklist (default 0 after live bisect measured -31.6 tok/s regression; 1=experimental)"),
+        detail::mk_bool("NEFON_EXL3_MOE_BF_W1_UNIQ1", "0",
+                        "Sprint-2A T-A13 bisect gate: opt-in BIAS_FREE in w1_fused_uniq1_2n_kernel (default 0 restores 352742e 151.9 tok/s dispatch)"),
+        detail::mk_bool("NEFON_EXL3_MOE_BF_W2_UNIQ1", "0",
+                        "Sprint-2A T-A13 bisect gate: opt-in BIAS_FREE in w2_splitk_2n_uniq1_kernel (default 0 restores 352742e 151.9 tok/s dispatch)"),
         detail::mk_bool("NEFON_OPUS_K3_DIRECT_I8", "0",
                         "Sprint-1B Part 3: fuse Opus-K3 fused_norm_wht straight to prequantized INT8 and feed exl3_linear_clamped_relu2_wht128_prequant_i8 at shexp_w1/dense_w1 prefill (0 B extra VRAM, exact fallback when ineligible; default 0)"),
         detail::mk_bool("NEFON_HETERO_BATCH_RUNNER", "0",
