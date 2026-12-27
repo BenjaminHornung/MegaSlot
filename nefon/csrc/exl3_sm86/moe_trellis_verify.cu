@@ -2249,8 +2249,12 @@ void launch_exl3_multi_linear_6bit(
 
     const int total_kt = args.K >> 4;
     const int target_multi_ctas = get_hip_splitk_target_ctas(576, 8);
+    const size_t x_rot_bytes = static_cast<size_t>(spec.count) * M * args.K * sizeof(half);
+    const size_t part1_bytes = static_cast<size_t>(M) * args.total_N * sizeof(float);
+    const size_t scratch_budget = (31ULL << 20);
     int k_grid = 1;
-    while (cum_cta * k_grid < target_multi_ctas && k_grid < 8 && (total_kt / (k_grid * 2)) >= 16) {
+    while (cum_cta * k_grid < target_multi_ctas && k_grid < 8 && (total_kt / (k_grid * 2)) >= 16 &&
+           (x_rot_bytes + static_cast<size_t>(k_grid * 2) * part1_bytes) <= scratch_budget) {
         k_grid *= 2;
     }
 
