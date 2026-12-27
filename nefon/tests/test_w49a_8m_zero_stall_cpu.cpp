@@ -2,6 +2,7 @@
 // Build & run:
 //   g++ -O2 -std=c++20 -Wall -Wextra -pthread -Inefon/include nefon/tests/test_w49a_8m_zero_stall_cpu.cpp -o /tmp/test_w49a
 
+#include "nemochonk_engine.hpp"
 #include "nemochonk_mflashkv.hpp"
 
 #include <atomic>
@@ -318,11 +319,103 @@ static void test_append_ring_order() {
     expect(ok, "4-slot append ring wraps FIFO with zero lost/corrupted rows");
 }
 
+// ---------------------------------------------------------------------------
+// W51: pure policy helpers from nemochonk_engine.hpp (0% GPU)
+//   - bounded turn leases for pinned prefix blocks (NEFON_PREFIX_PIN_LEASE_TURNS)
+//   - boilerplate prefix-hit gate (NEFON_PREFIX_MIN_HIT_TOKENS)
+//   - bulk DSA-MQA VRAM stage eligibility (NEFON_DSA_MQA_VRAM_STAGE)
+//   - MFlashKV cache auto-size (NEFON_MFLASHKV_CACHE_MIB)
+// ---------------------------------------------------------------------------
+static void test_w51_prefix_pin_lease_and_min_hit() {
+    using Eng = hf::nemochonk::NemoChonkEngine;
+    // Lease 16: a pin stamped at turn 1 survives 15 later pin calls and is released at turn 17.
+    expect(!Eng::prefix_pin_lease_expired(1, 16, 16), "lease: pin from turn 1 still held at turn 16");
+    expect(Eng::prefix_pin_lease_expired(1, 17, 16), "lease: pin from turn 1 released at turn 17");
+    expect(Eng::prefix_pin_lease_expired(5, 21, 16), "lease: pin from turn 5 released at turn 21");
+    expect(!Eng::prefix_pin_lease_expired(21, 21, 16), "lease: a pin stamped this turn is never released");
+    expect(!Eng::prefix_pin_lease_expired(0, 1ull << 40, 0), "lease 0 = legacy permanent pins");
+    expect(!Eng::prefix_pin_lease_expired(0, 1ull << 40, -3), "negative lease behaves as legacy");
+    expect(Eng::resolve_prefix_pin_lease_turns(nullptr) == 16, "lease default 16");
+    expect(Eng::resolve_prefix_pin_lease_turns("") == 16, "lease empty -> default");
+    expect(Eng::resolve_prefix_pin_lease_turns("0") == 0, "lease 0 = legacy");
+    expect(Eng::resolve_prefix_pin_lease_turns("-7") == 0, "negative lease clamps to 0 (legacy)");
+    expect(Eng::resolve_prefix_pin_lease_turns(" 64 ") == 64, "lease parses with whitespace");
+    expect(Eng::resolve_prefix_pin_lease_turns("abc") == 16, "lease garbage -> default");
+    expect(Eng::resolve_prefix_pin_lease_turns("99999999") == 1000000, "lease clamps to 1e6");
+
+    // Min-hit gate (nefon v0.6.6 7cb1dd5 port): default 128, 0 = legacy.
+    expect(Eng::apply_prefix_min_hit_tokens(127, 128) == 0, "min-hit: 127-token boilerplate hit ignored");
+    expect(Eng::apply_prefix_min_hit_tokens(128, 128) == 128, "min-hit: 128-token hit kept");
+    expect(Eng::apply_prefix_min_hit_tokens(0, 128) == 0, "min-hit: zero stays zero");
+    expect(Eng::apply_prefix_min_hit_tokens(31, 0) == 31, "min-hit 0 = legacy (31-token hit kept)");
+    expect(Eng::resolve_prefix_min_hit_tokens(nullptr) == 128, "min-hit default 128");
+    expect(Eng::resolve_prefix_min_hit_tokens("0") == 0, "min-hit 0 = legacy");
+    expect(Eng::resolve_prefix_min_hit_tokens("512") == 512, "min-hit parses 512");
+    expect(Eng::resolve_prefix_min_hit_tokens("-4") == 0, "min-hit negative clamps to 0");
+    expect(Eng::resolve_prefix_min_hit_tokens("x") == 128, "min-hit garbage -> default");
+}
+
+static void test_w51_mqa_vram_stage_and_mflashkv_autosize() {
+    using Eng = hf::nemochonk::NemoChonkEngine;
+    constexpr size_t kRow = 256;
+    constexpr size_t kCap116MiB = 116ull << 20;  // d_scratch_bf16_ pool on the champion build
+    constexpr size_t kRows138K = 138240;         // 138K prompt: 34.0 MB
+    constexpr size_t kRows524K = 524288;         // 524K prompt: 134.2 MB
+    auto elig = [&](int env, bool host, bool pg, int m, bool sparse, bool have, bool pf, bool cap,
+                    size_t rows, size_t cap_bytes) {
+        return Eng::mqa_vram_stage_eligible(env, host, pg, m, sparse, have, pf, cap, rows, kRow, cap_bytes);
+    };
+    expect(elig(-1, true, false, 2048, true, true, false, false, kRows138K, kCap116MiB),
+           "stage: auto-on for zero-copy host KV, 138K fits the 116 MiB pool");
+    expect(!elig(-1, true, false, 2048, true, true, false, false, kRows524K, kCap116MiB),
+           "stage: 524K visible rows exceed d_scratch_bf16_ -> clean fallback");
+    expect(elig(-1, true, false, 2048, true, true, false, false, kRows524K, 292ull << 20),
+           "stage: 524K fits only a 292.5 MiB pool");
+    expect(!elig(0, true, false, 2048, true, true, false, false, kRows138K, kCap116MiB),
+           "stage: NEFON_DSA_MQA_VRAM_STAGE=0 opts out");
+    expect(elig(1, true, false, 2048, true, true, false, false, kRows138K, kCap116MiB),
+           "stage: =1 forces on under the same guards");
+    expect(!elig(-1, false, false, 2048, true, true, false, false, kRows138K, kCap116MiB),
+           "stage: VRAM-resident KV never stages");
+    expect(!elig(-1, true, true, 2048, true, true, false, false, kRows138K, kCap116MiB),
+           "stage: pageable 8M path keeps its own staging");
+    expect(!elig(-1, true, false, 15, true, true, false, false, kRows138K, kCap116MiB),
+           "stage: M<16 skipped");
+    expect(elig(-1, true, false, 16, true, true, false, false, kRows138K, kCap116MiB),
+           "stage: M=16 allowed");
+    expect(!elig(-1, true, false, 2048, false, true, false, false, kRows138K, kCap116MiB),
+           "stage: dense (non-sparse) MQA skipped");
+    expect(!elig(-1, true, false, 2048, true, false, false, false, kRows138K, kCap116MiB),
+           "stage: no scratch -> fallback");
+    expect(!elig(-1, true, false, 2048, true, true, true, false, kRows138K, kCap116MiB),
+           "stage: KV prefetch active -> never overwrite");
+    expect(!elig(-1, true, false, 2048, true, true, false, true, kRows138K, kCap116MiB),
+           "stage: graph capture -> no memcpy");
+    expect(!Eng::mqa_vram_stage_eligible(-1, true, false, 2048, true, true, false, false, 16, 0, kCap116MiB),
+           "stage: row_bytes 0 rejected (no division)");
+    expect(elig(-1, true, false, 2048, true, true, false, false, kCap116MiB / kRow, kCap116MiB),
+           "stage: exact-fit row count allowed");
+    expect(!elig(-1, true, false, 2048, true, true, false, false, kCap116MiB / kRow + 1, kCap116MiB),
+           "stage: one row over the cap rejected");
+
+    // MFlashKV cache auto-size: unset => 128 on >= 32 GiB, else 64; explicit wins; clamp [8, 512].
+    expect(Eng::mflashkv_cache_mib_from_env(nullptr, 47ull << 30) == 128, "mflashkv: unset on 47 GiB -> 128");
+    expect(Eng::mflashkv_cache_mib_from_env("", 32ull << 30) == 128, "mflashkv: unset on exactly 32 GiB -> 128");
+    expect(Eng::mflashkv_cache_mib_from_env(nullptr, (32ull << 30) - 1) == 64, "mflashkv: unset below 32 GiB -> 64");
+    expect(Eng::mflashkv_cache_mib_from_env(nullptr, 0) == 64, "mflashkv: unknown host RAM -> 64");
+    expect(Eng::mflashkv_cache_mib_from_env("256", 47ull << 30) == 256, "mflashkv: explicit 256 wins");
+    expect(Eng::mflashkv_cache_mib_from_env("2", 47ull << 30) == 8, "mflashkv: clamps to 8");
+    expect(Eng::mflashkv_cache_mib_from_env("9999", 0) == 512, "mflashkv: clamps to 512");
+    expect(Eng::mflashkv_cache_mib_from_env("abc", 47ull << 30) == 64, "mflashkv: garbage -> legacy default 64");
+}
+
 int main() {
     test_two_tier_state_machine();
     test_shorter_second_spill();
     test_persistent_spin_pool();
     test_append_ring_order();
+    test_w51_prefix_pin_lease_and_min_hit();
+    test_w51_mqa_vram_stage_and_mflashkv_autosize();
     std::printf("== test_w49a_8m_zero_stall_cpu: %d passed, %d failed ==\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

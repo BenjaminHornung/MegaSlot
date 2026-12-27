@@ -25,6 +25,13 @@
 #endif
 
 namespace hf {
+// Sprint-2B fused producer: single source of truth for "will the BM=256 routed-MoE W2 IU8 path
+// actually run?". nemochonk_moe_pool.cu must know this BEFORE it launches W1, because the fused
+// W1 epilogue writes INT8 into a1_rot; if W2 then fell back to the FP16 kernel it would read those
+// INT8 bytes as halves. launch_exl3_moe_w2_iu8_bm256() calls the very same predicate.
+bool exl3_moe_w2_iu8_bm256_eligible(
+    int FF, int L, int E, int grid_u, int out_mode, bool has_topk_w, int K) noexcept;
+
 bool launch_exl3_moe_w2_iu8_bm256(
     half* a1_blk_inplace,
     const int32_t* num_uniq,
@@ -44,6 +51,7 @@ bool launch_exl3_moe_w2_iu8_bm256(
     int out_mode,
     const float* topk_w,
     int K,
+    bool a1_prequantized_per_kb,
     cudaStream_t stream);
 
 namespace nemochonk {
@@ -6475,7 +6483,8 @@ __device__ __forceinline__ void nc_exl3_db_epilogue(
 // W17-1 Shared-LDS DB W1 Prefill Kernel (BM in {64, 128}, BN = 128, BK = 32, 32 KiB LDS exact!)
 // BM = 0 picks BM=64 or BM=128 per tile from its token count, so one launch covers every tile size.
 // Processes one plan entry; the kernel below grid-strides over all entries.
-template <int BITS_MODE, int BM, bool NT, bool BIAS_FREE, int TILE_M_PARAM, int BMX, bool STRIP_BAL, bool NB_OUTER = false>
+template <int BITS_MODE, int BM, bool NT, bool BIAS_FREE, int TILE_M_PARAM, int BMX, bool STRIP_BAL,
+          bool NB_OUTER = false, bool I8_OUT = false>
 __device__ __forceinline__ void nc_exl3_moe_w1_wmma_db_tile(
     Exl3MoeDbSmem<BMX>& smem,
     int u_raw,
@@ -6487,6 +6496,9 @@ __device__ __forceinline__ void nc_exl3_moe_w1_wmma_db_tile(
     float clamp_scale)
 {
     constexpr int BM_TILES = Exl3MoeDbGeom<BMX>::BLOCKS;
+    // I8_OUT is the fused INT8 producer for the BM=256 hot bucket only: mi in {0, 1} must map to
+    // the two adjacent plan tiles (base / base1), which is exactly the BMX == 256 geometry.
+    static_assert(!I8_OUT || BMX == 256, "I8_OUT is wired for the BM=256 hot-tier W1 kernel only");
     const int u = plan.uniq_idx ? plan.uniq_idx[u_raw] : (plan.uniq_start ? (*plan.uniq_start + u_raw) : u_raw);
 
     const int e    = plan.uniq_e[u];
@@ -6607,6 +6619,23 @@ __device__ __forceinline__ void nc_exl3_moe_w1_wmma_db_tile(
                    + static_cast<size_t>(nb) * static_cast<size_t>(t1 ? cnt1 : cnt) * 128ULL
                    + (BMX == 256 ? 0ULL : static_cast<size_t>(mi) * 64ULL * 128ULL) + col4;
     }
+    // Byte base of this CTA's (kb = nb, r = 0) 256 B slot, i.e. the same address nb_dst[mi] points
+    // into minus the +col4 half offset. The FP16 layout [pair_base][kb][r][128 halfs] and the INT8
+    // layout [pair_base][kb][r][128 int8 | float s_x | int32 row_sum | ...] share the identical
+    // 256 B slot grid, so the fused quantisation is strictly in place (0 B extra VRAM).
+    uint8_t* i8_dst[BM_TILES];
+    if constexpr (I8_OUT) {
+#pragma unroll
+        for (int mi = 0; mi < BM_TILES; ++mi) {
+            const bool t1 = (mi == 1);
+            i8_dst[mi] = reinterpret_cast<uint8_t*>(a1_rot_blk)
+                       + (static_cast<size_t>(t1 ? base1 : base) * static_cast<size_t>(FF)
+                          + static_cast<size_t>(nb) * static_cast<size_t>(t1 ? cnt1 : cnt) * 128ULL) * 2ULL;
+        }
+    } else {
+#pragma unroll
+        for (int mi = 0; mi < BM_TILES; ++mi) i8_dst[mi] = nullptr;
+    }
 
     nc_exl3_db_epilogue<BMX, STRIP_BAL>(smem.ep, wacc, rows, warp_id, lane_id,
         [&](int mi, int row, int rr, const float4& f) {
@@ -6620,6 +6649,45 @@ __device__ __forceinline__ void nc_exl3_moe_w1_wmma_db_tile(
             float d3 = nemochonk_clamped_relu2(v3, clamp_scale) * uf3;
             hf::wht128_warp_f32(d0, d1, d2, d3, lane_id);
 
+            if constexpr (I8_OUT) {
+                // Fused per-64-column INT8 quantisation, taken right here where the 128-column
+                // strip already lives in this warp's registers. Lane l owns columns 4l..4l+3, so
+                // __shfl_xor over offsets {1, 2, 4, 8} confines each butterfly to one half-warp:
+                // lanes 0..15 reduce columns 0..63 and lanes 16..31 reduce columns 64..127. The
+                // W2 IU8 K-loop consumes exactly 64 columns per BK=64 step, so one scale per
+                // half-warp is the finest granularity the consumer can apply for free -- and it is
+                // strictly finer than the standalone quantiser's single scale per 4096-wide row.
+                float mx = fmaxf(fmaxf(fabsf(d0), fabsf(d1)), fmaxf(fabsf(d2), fabsf(d3)));
+#pragma unroll
+                for (int off = 1; off < 16; off <<= 1) {
+                    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+                }
+                const float inv_s = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+                const int q0 = max(-127, min(127, __float2int_rn(d0 * inv_s)));
+                const int q1 = max(-127, min(127, __float2int_rn(d1 * inv_s)));
+                const int q2 = max(-127, min(127, __float2int_rn(d2 * inv_s)));
+                const int q3 = max(-127, min(127, __float2int_rn(d3 * inv_s)));
+                int32_t rsum = q0 + q1 + q2 + q3;
+#pragma unroll
+                for (int off = 1; off < 16; off <<= 1) {
+                    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, off);
+                }
+                uint8_t* slot = i8_dst[mi] + static_cast<size_t>(row) * 256ULL;
+                *reinterpret_cast<uint32_t*>(slot + col4) =
+                    (static_cast<uint32_t>(q0) & 0xFFu) |
+                    ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
+                    ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |
+                    ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
+                // Bytes [128, 256) of the slot are never read as A data by the consumer
+                // (issue_a_loads covers byte offsets 0..127 only), so the two (scale, row_sum)
+                // pairs ride along for free. Lane 0 writes the low half, lane 16 the high half.
+                if ((lane_id & 15) == 0) {
+                    uint8_t* meta = slot + 128 + (static_cast<size_t>(lane_id >> 4) << 3);
+                    *reinterpret_cast<float*>(meta)       = mx * (1.0f / 127.0f);
+                    *reinterpret_cast<int32_t*>(meta + 4) = rsum;
+                }
+                return;
+            }
             uint2 ov;
             const half2 o0 = __floats2half2_rn(d0, d1);
             const half2 o1 = __floats2half2_rn(d2, d3);
@@ -6631,7 +6699,7 @@ __device__ __forceinline__ void nc_exl3_moe_w1_wmma_db_tile(
 }
 
 template <int BITS_MODE, int BM, bool NT = true, bool BIAS_FREE = true, int TILE_M_PARAM = EXL3_PF_TILE_M_128,
-          bool STRIP_BAL = false, bool NB_OUTER = false>
+          bool STRIP_BAL = false, bool NB_OUTER = false, bool I8_OUT = false>
 __global__ __launch_bounds__((BM == 256) ? 512 : 256)
 void nemochonk_exl3_moe_w1_wmma_db_kernel(
     const half* __restrict__ x_rot_blk,
@@ -6647,7 +6715,7 @@ void nemochonk_exl3_moe_w1_wmma_db_kernel(
     __shared__ Exl3MoeDbSmem<BMX> smem;
     const int n_uniq = *plan.num_uniq;
     for (int u_raw = blockIdx.y; u_raw < n_uniq; u_raw += gridDim.y) {
-        nc_exl3_moe_w1_wmma_db_tile<BITS_MODE, BM, NT, BIAS_FREE, TILE_M_PARAM, BMX, STRIP_BAL, NB_OUTER>(
+        nc_exl3_moe_w1_wmma_db_tile<BITS_MODE, BM, NT, BIAS_FREE, TILE_M_PARAM, BMX, STRIP_BAL, NB_OUTER, I8_OUT>(
             smem, u_raw, x_rot_blk, plan, experts, a1_rot_blk, L, FF, E, clamp_scale);
         // The next entry reuses smem.gemm, which aliases the epilogue rows just read.
         if (u_raw + static_cast<int>(gridDim.y) < n_uniq) nc_cta_lds_barrier();
@@ -19273,18 +19341,21 @@ static inline void nc_exl3_wmma_prefill_body(
                         }
                         HF_CUDA_CHECK(cudaPeekAtLastError());
                     };
-                    auto w1_db = [&](const Exl3GroupPlanView& pv, int grid_u, auto bm_tag) {
+                    auto w1_db = [&]<bool I8 = false>(const Exl3GroupPlanView& pv, int grid_u, auto bm_tag) {
                         auto launch = [&]<bool NB = false>(auto bits_tag, auto bm) {
                             constexpr int BITS = decltype(bits_tag)::value;
                             constexpr int BM   = decltype(bm)::value;
+                            // Fused INT8 output exists only for the BM=256 hot bucket, and
+                            // NBLOCK_OUTER already excludes the IU8 W2 path entirely.
+                            constexpr bool I8O = I8 && (BM == 256) && !NB;
                             if constexpr ((BM == 0 || BM == 256) && BF) {
                                 if (use_strip_bal) {
-                                    nemochonk_exl3_moe_w1_wmma_db_kernel<BITS, BM, NT, BF, EXL3_PF_TILE_M_128, true, NB><<<dim3(FF >> 7, grid_u), (BM == 256) ? 512 : 256, 0, compute_stream>>>(
+                                    nemochonk_exl3_moe_w1_wmma_db_kernel<BITS, BM, NT, BF, EXL3_PF_TILE_M_128, true, NB, I8O><<<dim3(FF >> 7, grid_u), (BM == 256) ? 512 : 256, 0, compute_stream>>>(
                                         d_x_rot_grp, pv, d_experts, d_a1_rot_grp, L, FF, E, clamp_scale_pf);
                                     return;
                                 }
                             }
-                            nemochonk_exl3_moe_w1_wmma_db_kernel<BITS, BM, NT, BF, EXL3_PF_TILE_M_128, false, NB><<<dim3(FF >> 7, grid_u), (BM == 256) ? 512 : 256, 0, compute_stream>>>(
+                            nemochonk_exl3_moe_w1_wmma_db_kernel<BITS, BM, NT, BF, EXL3_PF_TILE_M_128, false, NB, I8O><<<dim3(FF >> 7, grid_u), (BM == 256) ? 512 : 256, 0, compute_stream>>>(
                                 d_x_rot_grp, pv, d_experts, d_a1_rot_grp, L, FF, E, clamp_scale_pf);
                         };
                         if (use_nblock_outer) launch.template operator()<true>(std::integral_constant<int, 215>{}, bm_tag);
@@ -19338,11 +19409,45 @@ static inline void nc_exl3_wmma_prefill_body(
                         stage(bucket(1), bkt_tiles_grid, std::integral_constant<int, 128>{});
                         stage(bucket(0), bkt_tiles_grid, std::integral_constant<int, 64>{});
                     };
+                    // Decided BEFORE W1 launches: when the BM=256 W2 IU8 kernel is guaranteed to
+                    // run, W1's hot-bucket epilogue emits INT8 + per-64-col (s_x, row_sum) straight
+                    // into the (kb, r) slots, which deletes the standalone in-place quantiser pass
+                    // (a full FP16 read + INT8 write of every a1_rot byte) AND replaces the coarse
+                    // per-4096-column scale with 64 finer ones per row. hf::..._eligible() is the
+                    // same predicate launch_exl3_moe_w2_iu8_bm256() applies, so producer and
+                    // consumer can never disagree about the byte format of a1_rot.
+                    const auto b2_pre = bucket(2);
+                    // Mirror every remaining reject in launch_exl3_moe_w2_iu8_bm256() too: if that
+                    // launcher returned false AFTER W1 had already written INT8, run_stage(w2_db)
+                    // would read those INT8 bytes as halves. The predicate and these pointer checks
+                    // together cover its complete early-out set.
+                    const bool w2_iu8_ptrs_ok = (d_a1_rot_grp != nullptr) && (b2_pre.num_uniq != nullptr) &&
+                                                (b2_pre.uniq_e != nullptr) && (b2_pre.uniq_cnt != nullptr) &&
+                                                (b2_pre.uniq_base != nullptr) && (b2_pre.uniq_pairs != nullptr) &&
+                                                (d_experts != nullptr) && (d_w2_dst != nullptr);
+                    const bool use_w2_iu8 = !use_nblock_outer && nc_exl3_env_moe_pf_w2_iu8() && use_bm256 && BF &&
+                                            (w2_mode == 15) && (k_grid2 == 1) && (FF == 4096) && (L == 768) &&
+                                            w2_iu8_ptrs_ok &&
+                                            hf::exl3_moe_w2_iu8_bm256_eligible(
+                                                FF, L, E, bm256_tiles_grid, w2_out, w_slice != nullptr, K);
                     sp_w1 += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
+                        if constexpr (BF) {
+                            if (use_w2_iu8) {
+                                // bucket(2) only: buckets 0/1 keep writing FP16 into their own
+                                // disjoint pair ranges and are consumed by the FP16 w2_db below.
+                                w1_db.template operator()<true>(
+                                    bucket(2), bm256_tiles_grid, std::integral_constant<int, 256>{});
+                                if (bm256_3bkt) {
+                                    w1_db(bucket(1), bkt_tiles_grid, std::integral_constant<int, 128>{});
+                                    w1_db(bucket(0), bkt_tiles_grid, std::integral_constant<int, 64>{});
+                                } else {
+                                    w1_db(bucket(0), grp_tiles_grid, std::integral_constant<int, 0>{});
+                                }
+                                return;
+                            }
+                        }
                         run_stage(w1_db, (split_bm & 1) != 0, grp_tiles_grid);
                     });
-                    const bool use_w2_iu8 = !use_nblock_outer && nc_exl3_env_moe_pf_w2_iu8() && use_bm256 && BF &&
-                                            (w2_mode == 15) && (k_grid2 == 1) && (FF == 4096) && (L == 768);
                     sp_w2 += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
                         if (use_w2_iu8) {
                             const auto b2 = bucket(2);
@@ -19353,7 +19458,8 @@ static inline void nc_exl3_wmma_prefill_body(
                                     sizeof(Exl3MoeExpertDev),
                                     offsetof(Exl3MoeExpertDev, w2_trellis),
                                     offsetof(Exl3MoeExpertDev, w2_svh),
-                                    d_w2_dst, FF, L, E, bm256_tiles_grid, w2_out, w_slice, K, compute_stream)) {
+                                    d_w2_dst, FF, L, E, bm256_tiles_grid, w2_out, w_slice, K,
+                                    /*a1_prequantized_per_kb=*/true, compute_stream)) {
                                 if (bm256_3bkt) {
                                     w2_db(bucket(1), bkt_tiles_grid, std::integral_constant<int, 128>{});
                                     w2_db(bucket(0), bkt_tiles_grid, std::integral_constant<int, 64>{});

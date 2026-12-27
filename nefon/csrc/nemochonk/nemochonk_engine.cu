@@ -1937,6 +1937,50 @@ int resolve_int_env(const char* env_name, int default_val) noexcept {
     return static_cast<int>(v);
 }
 
+// W51: total physical host RAM in bytes (0 when unknown); feeds the MFlashKV cache auto-size.
+static uint64_t detect_total_host_ram_bytes() noexcept {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (::GlobalMemoryStatusEx(&ms)) return static_cast<uint64_t>(ms.ullTotalPhys);
+    return 0ULL;
+#else
+    std::ifstream is("/proc/meminfo");
+    if (is) {
+        std::string key;
+        uint64_t kb = 0;
+        std::string unit;
+        while (is >> key >> kb) {
+            std::getline(is, unit);
+            if (key == "MemTotal:") return kb * 1024ULL;
+        }
+    }
+    const long pages = ::sysconf(_SC_PHYS_PAGES);
+    const long psize = ::sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && psize > 0) return static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize);
+    return 0ULL;
+#endif
+}
+
+// W51: true while `stream` is capturing a graph (the bulk KV stage memcpy is skipped then).
+static bool w51_stream_is_capturing(cudaStream_t stream) noexcept {
+#if defined(__HIP_PLATFORM_AMD__)
+    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(stream, &cap) != hipSuccess) {
+        (void)hipGetLastError();
+        return true;
+    }
+    return cap != hipStreamCaptureStatusNone;
+#else
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return true;
+    }
+    return cap != cudaStreamCaptureStatusNone;
+#endif
+}
+
 bool is_q4_trunk_eligible(
     const std::string& name, int rows, int cols, bool quantize_fp8, bool allow_lm_head)
 {
@@ -13171,10 +13215,11 @@ void NemoChonkEngine::log_and_reset_mflashkv_stats() noexcept {
             : 0.0;
         const double avg_io = (mflashkv_steps_ > 0) ? (mflashkv_sum_io_ms_ / double(mflashkv_steps_)) : 0.0;
         const double avg_exp = (mflashkv_steps_ > 0) ? (mflashkv_sum_exposed_ms_ / double(mflashkv_steps_)) : 0.0;
+        const double avg_blk = (mflashkv_io_blocks_ > 0) ? (mflashkv_sum_io_block_ms_ / double(mflashkv_io_blocks_)) : 0.0;
         std::fprintf(stderr,
-            "[nemochonk] mflashkv: steps=%llu hit_rate=%.1f%% avg_io_ms=%.3f avg_exposed_ms=%.3f rescued_pages=%llu sylvester_l4_queries=%llu\n",
+            "[nemochonk] mflashkv: steps=%llu hit_rate=%.1f%% avg_io_ms=%.3f avg_exposed_ms=%.3f io_block_ms=%.3f rescued_pages=%llu sylvester_l4_queries=%llu\n",
             static_cast<unsigned long long>(mflashkv_steps_),
-            hit_rate, avg_io, avg_exp,
+            hit_rate, avg_io, avg_exp, avg_blk,
             static_cast<unsigned long long>(mflashkv_rescued_pages_),
             static_cast<unsigned long long>(mflashkv_sylvester_l4_queries_));
     }
@@ -13184,6 +13229,8 @@ void NemoChonkEngine::log_and_reset_mflashkv_stats() noexcept {
     mflashkv_rescued_pages_ = 0;
     mflashkv_sum_io_ms_ = 0.0;
     mflashkv_sum_exposed_ms_ = 0.0;
+    mflashkv_sum_io_block_ms_ = 0.0;
+    mflashkv_io_blocks_ = 0;
     mflashkv_sylvester_l4_queries_ = 0;
 }
 
@@ -13647,7 +13694,10 @@ void NemoChonkEngine::init_mflashkv_if_enabled() {
         std::fflush(stderr);
         return;
     }
-    mflashkv_cache_mib_ = std::clamp(resolve_int_env("NEFON_MFLASHKV_CACHE_MIB", 64), 8, 512);
+    // W51: explicit NEFON_MFLASHKV_CACHE_MIB always wins; unset => 128 MiB on >= 32 GiB hosts
+    // (else 64 MiB); always clamped to [8, 512].
+    mflashkv_cache_mib_ = mflashkv_cache_mib_from_env(
+        hf::env::get("NEFON_MFLASHKV_CACHE_MIB"), detect_total_host_ram_bytes());
     const size_t n_dsa = static_cast<size_t>(cfg_.num_dsa_layers);
     mflashkv_num_slots_ = batch_slab_mode_ ? std::max(1, max_batch_slots_) : 1;
     const size_t n_sl = static_cast<size_t>(mflashkv_num_slots_) * n_dsa;
@@ -13663,6 +13713,15 @@ void NemoChonkEngine::init_mflashkv_if_enabled() {
     }
 
     mflashkv_cache_ = std::make_unique<mflashkv::MFlashClockPageCache>(cache_pages);
+    // W51 ranks 1-3 (all default OFF => byte-identical to the previous behaviour): demand-weighted
+    // CLOCK, DDR5 index-only admissions and the temporal re-rank scratch. Index-only is a pure
+    // DDR5 mode by contract, so it is never enabled while the NVMe file tier is configured.
+    mflashkv_cache_->set_demand_weighted(mflashkv::demand_clock_env_enabled());
+    mflashkv_cache_->set_ddr5_index_only(mflashkv::ddr5_index_only_env_enabled() &&
+                                         mflashkv_nvme_path_.empty());
+    (void)mflashkv_cache_->temporal_configure(
+        static_cast<uint32_t>(std::max(1, max_batch_slots_)),
+        static_cast<uint32_t>(std::max(0, cfg_.num_dsa_layers)));
     mflashkv::LookaheadConfig lcfg{};
     lcfg.num_layers = n_dsa;
     lcfg.base_p = std::min<size_t>(
@@ -13989,10 +14048,30 @@ void NemoChonkEngine::mflashkv_execute_lookahead_job(const MFlashLookaheadJob& j
 
         const size_t budget_p = std::min<size_t>(mflashkv_pred_->current_budget(qo_u), mflashkv_resel_ids_.size());
         mflashkv_pref_ids_[sl].resize(budget_p);
-        const size_t n_pref = mflashkv_pred_->scan_top_pages_relu_4head(
+        size_t n_pref = mflashkv_pred_->scan_top_pages_relu_4head(
             mflashkv_indexes_[sl], active_pages, q4_use, w4_use, budget_p,
             mflashkv_pref_ids_[sl].data(), vcache_alpha_, hook);
         mflashkv_pref_ids_[sl].resize(n_pref);
+        {
+            // W51 rank 3 (NEFON_MFLASHKV_TEMPORAL_BOOST > 0): re-rank the L-4 candidates against
+            // the previous COMMITTED selection of the same (slot, layer); off => list untouched.
+            static const float w51_temporal_boost = mflashkv::temporal_boost_env();
+            if (w51_temporal_boost > 0.0f && n_pref > 0u) {
+                const uint32_t* w51_prev = nullptr;
+                const size_t w51_n_prev = mflashkv_cache_->temporal_prev(
+                    static_cast<uint32_t>(sl), static_cast<uint32_t>(qo_u), w51_prev);
+                std::vector<uint32_t> w51_boosted(budget_p);
+                const size_t w51_n = mflashkv::apply_temporal_boost(
+                    mflashkv_pref_ids_[sl].data(), n_pref, w51_prev, w51_n_prev,
+                    budget_p, w51_temporal_boost, w51_boosted.data());
+                if (w51_n > 0u && w51_n <= mflashkv_pref_ids_[sl].size()) {
+                    std::memcpy(mflashkv_pref_ids_[sl].data(), w51_boosted.data(),
+                                w51_n * sizeof(uint32_t));
+                    mflashkv_pref_ids_[sl].resize(w51_n);
+                    n_pref = w51_n;
+                }
+            }
+        }
 
         mflashkv_fetch_ids_[sl].clear();
         mflashkv_fetch_dsts_[sl].clear();
@@ -14008,7 +14087,8 @@ void NemoChonkEngine::mflashkv_execute_lookahead_job(const MFlashLookaheadJob& j
             ++mflashkv_cache_lookups_;
             if (hit) {
                 ++mflashkv_cache_hits_;
-            } else {
+            } else if (!mflashkv_cache_->ddr5_index_only()) {
+                // W51 rank 1: in DDR5 index-only mode a miss is a payload-less admission.
                 mflashkv_fetch_ids_[sl].push_back(pid);
                 mflashkv_fetch_dsts_[sl].push_back(mflashkv_cache_->page_ptr(c_slot));
             }
@@ -14179,10 +14259,30 @@ void NemoChonkEngine::mflashkv_maybe_issue_lookahead(
 
         const size_t budget_p = std::min<size_t>(mflashkv_pred_->current_budget(qo_u), mflashkv_resel_ids_.size());
         mflashkv_pref_ids_[sl].resize(budget_p);
-        const size_t n_pref = mflashkv_pred_->scan_top_pages_relu_4head(
+        size_t n_pref = mflashkv_pred_->scan_top_pages_relu_4head(
             mflashkv_indexes_[sl], active_pages, q4_use, w4_use, budget_p,
             mflashkv_pref_ids_[sl].data(), vcache_alpha_, hook);
         mflashkv_pref_ids_[sl].resize(n_pref);
+        {
+            // W51 rank 3 (NEFON_MFLASHKV_TEMPORAL_BOOST > 0): re-rank the L-4 candidates against
+            // the previous COMMITTED selection of the same (slot, layer); off => list untouched.
+            static const float w51_temporal_boost = mflashkv::temporal_boost_env();
+            if (w51_temporal_boost > 0.0f && n_pref > 0u) {
+                const uint32_t* w51_prev = nullptr;
+                const size_t w51_n_prev = mflashkv_cache_->temporal_prev(
+                    static_cast<uint32_t>(sl), static_cast<uint32_t>(qo_u), w51_prev);
+                std::vector<uint32_t> w51_boosted(budget_p);
+                const size_t w51_n = mflashkv::apply_temporal_boost(
+                    mflashkv_pref_ids_[sl].data(), n_pref, w51_prev, w51_n_prev,
+                    budget_p, w51_temporal_boost, w51_boosted.data());
+                if (w51_n > 0u && w51_n <= mflashkv_pref_ids_[sl].size()) {
+                    std::memcpy(mflashkv_pref_ids_[sl].data(), w51_boosted.data(),
+                                w51_n * sizeof(uint32_t));
+                    mflashkv_pref_ids_[sl].resize(w51_n);
+                    n_pref = w51_n;
+                }
+            }
+        }
 
         mflashkv_fetch_ids_[sl].clear();
         mflashkv_fetch_dsts_[sl].clear();
@@ -14198,7 +14298,8 @@ void NemoChonkEngine::mflashkv_maybe_issue_lookahead(
             ++mflashkv_cache_lookups_;
             if (hit) {
                 ++mflashkv_cache_hits_;
-            } else {
+            } else if (!mflashkv_cache_->ddr5_index_only()) {
+                // W51 rank 1: in DDR5 index-only mode a miss is a payload-less admission.
                 mflashkv_fetch_ids_[sl].push_back(pid);
                 mflashkv_fetch_dsts_[sl].push_back(mflashkv_cache_->page_ptr(c_slot));
             }
@@ -14241,7 +14342,12 @@ bool NemoChonkEngine::mflashkv_try_consume_layer(
 
     const bool had_prefetch = !mflashkv_pref_pins_[sl].empty() || (mflashkv_pending_[sl] != nullptr);
     if (mflashkv_pending_[sl]) {
+        const auto w51_wait_t0 = std::chrono::steady_clock::now();
         const auto wr = mflashkv_ioq_->wait_batch(mflashkv_pending_[sl], 1200.0);
+        // W51: host-side wall time actually blocked in wait_batch (io_block).
+        mflashkv_sum_io_block_ms_ += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - w51_wait_t0).count();
+        ++mflashkv_io_blocks_;
         mflashkv_sum_io_ms_ += wr.wall_us * 1e-3;
         mflashkv_sum_exposed_ms_ += wr.exposed_stall_us * 1e-3;
         mflashkv_pending_[sl].reset();
@@ -14261,6 +14367,11 @@ bool NemoChonkEngine::mflashkv_try_consume_layer(
         mflashkv_pref_ids_[sl].data(), mflashkv_pref_ids_[sl].size(), &rescued,
         static_cast<size_t>(mflashkv_built_pages_[sl]));
     mflashkv_rescued_pages_ += static_cast<uint64_t>(rescued);
+    // W51 rank 3: remember the COMMITTED selection for the optional temporal re-rank
+    // (no-op unless temporal_configure() sized the scratch).
+    (void)mflashkv_cache_->temporal_record_committed(
+        static_cast<uint32_t>(slot), static_cast<uint32_t>(qo),
+        mflashkv_resel_ids_.data(), n_resel);
     mflashkv_cache_->unpin_batch(mflashkv_pref_pins_[sl].data(), mflashkv_pref_pins_[sl].size());
     mflashkv_pref_pins_[sl].clear();
     mflashkv_pref_ids_[sl].clear();
@@ -20507,9 +20618,41 @@ void NemoChonkEngine::run_mixer(
                     "NEFON_DSA_MQA_CPU_AVX512=1 and NEFON_KV_EDEN_UNBIASED=1");
             }
         } else {
+            // W51 (NEFON_DSA_MQA_VRAM_STAGE): bulk-stage this DSA layer's visible K4V2 rows from
+            // zero-copy host RAM into the idle d_scratch_bf16_ pool (0 B extra VRAM) so the
+            // unchanged per-row sparse-MQA kernel gathers from VRAM instead of scattered PCIe
+            // reads. Liveness: inside this DSA block d_scratch_bf16_ only serves as transient
+            // GEMM/LoRA workspace whose results live in dedicated buffers, and the pageable
+            // branch above stages KV into it as well; d_shared_big_ is NOT free (it carries
+            // d_dsa_q_ / d_idx_topk_ / d_dsa_attn_out_). Row order and bytes are untouched.
+            const uint8_t* mqa_kv_src = kv_cache;
+            static const int w51_stage_env = []() noexcept {
+                const char* s = hf::env::get("NEFON_DSA_MQA_VRAM_STAGE");
+                if (!s || !s[0]) return -1;
+                return (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F') ? 0 : 1;
+            }();
+            const size_t w51_visible_end_rows =
+                kv_row_offset_ + static_cast<size_t>(std::max(0, past_len)) + static_cast<size_t>(M);
+            if (mqa_vram_stage_eligible(
+                    w51_stage_env, dsa_kv_is_host_, kv_pageable, M, spec.use_sparse,
+                    (d_scratch_bf16_ != nullptr && h_dsa_kv_cache_ != nullptr), kv_prefetch_active_,
+                    w51_stream_is_capturing(stream_), w51_visible_end_rows, dsa_kv_row_bytes_,
+                    scratch_bf16_elems_ * sizeof(__nv_bfloat16))) {
+                uint8_t* const d_kv_stage = reinterpret_cast<uint8_t*>(d_scratch_bf16_);
+                const size_t w51_stage_bytes = w51_visible_end_rows * dsa_kv_row_bytes_;
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_kv_stage, h_dsa_kv_cache_ + static_cast<size_t>(qo) * dsa_kv_layer_bytes_,
+                    w51_stage_bytes, cudaMemcpyHostToDevice, stream_));
+                // The kernel addresses rows as kv_cache + phys*256 while `kv_cache` already
+                // includes kv_row_offset_, so the staged alias must include it as well.
+                mqa_kv_src = d_kv_stage + kv_row_offset_ * dsa_kv_row_bytes_;
+                dsa_mqa_vram_stage_steps_.fetch_add(1, std::memory_order_relaxed);
+                dsa_mqa_vram_stage_bytes_.fetch_add(static_cast<uint64_t>(w51_stage_bytes),
+                                                    std::memory_order_relaxed);
+            }
             if (kv_mode_ == NemoChonkKvMode::K4V2) {
                 launch_dsa_sparse_mqa_k4v2(
-                    d_dsa_q_, kv_cache,
+                    d_dsa_q_, mqa_kv_src,
                     spec.use_sparse ? d_idx_topk_ : nullptr,
                     spec.use_sparse ? d_idx_counts_ : nullptr,
                     d_dsa_attn_out_, past_len, M, n_heads, D, cfg_.dsa_topk,
@@ -20517,7 +20660,7 @@ void NemoChonkEngine::run_mixer(
                     kv_eden_unbiased_, static_cast<uint32_t>(qo));
             } else {
                 launch_dsa_sparse_mqa_fp8(
-                    d_dsa_q_, kv_cache,
+                    d_dsa_q_, mqa_kv_src,
                     spec.use_sparse ? d_idx_topk_ : nullptr,
                     spec.use_sparse ? d_idx_counts_ : nullptr,
                     d_dsa_attn_out_, past_len, M, n_heads, D, cfg_.dsa_topk,
@@ -25682,6 +25825,22 @@ void NemoChonkEngine::eval_prefill(
     pending_prefix_breakpoints_.clear();
     size_t next_snap_idx = 0;
     int last_snap_pos = prefill_start_pos;
+    // W51 (Pi-Zai Hunks A+B): opt-in deferred prefix-ladder capture and the engine-own
+    // [prefill-wall] telemetry. Deferred ladder spans skip the mid-prefill GPU drains and are
+    // flushed once after the final chunk (KV/idx blocks only; recurrent state of a past span is
+    // no longer live, so it is not captured for deferred spans).
+    const auto w51_wall_t0 = std::chrono::steady_clock::now();
+    double w51_ladder_ms = 0.0;
+    size_t w51_deferred_spans = 0;
+    static const bool w51_ladder_defer = resolve_bool_env("NEFON_PREFIX_LADDER_DEFER", false);
+    std::vector<std::pair<int, int>> w51_deferred_ladder;  // (old_pos, new_pos) in order
+    auto w51_flush_deferred_ladder = [&]() {
+        for (const auto& sp : w51_deferred_ladder) {
+            save_prefix_boundaries(sp.first, sp.second, -1, CkptKind::Ladder,
+                                   /*capture_state=*/false);
+        }
+        w51_deferred_ladder.clear();
+    };
 
     if (prefill_profile_enabled_) {
         prof_reset_totals();
@@ -25757,17 +25916,46 @@ void NemoChonkEngine::eval_prefill(
                             (cur_pos_ % PREFIX_BLOCK_TOKENS == 0) &&
                             (cur_pos_ - last_snap_pos >= 8192);
         if (is_snap_boundary || ladder) {
-            save_prefix_boundaries(
-                last_snap_pos, cur_pos_, -1,
-                is_snap_boundary ? CkptKind::Prompt : CkptKind::Ladder);
+            if (ladder && !is_snap_boundary && w51_ladder_defer) {
+                // Deferred: KV/idx blocks of this span are saved once after the final chunk.
+                w51_deferred_ladder.emplace_back(last_snap_pos, cur_pos_);
+                ++w51_deferred_spans;
+            } else {
+                w51_flush_deferred_ladder();  // keep hash-chain order before an explicit snap
+                const auto w51_lad_t0 = std::chrono::steady_clock::now();
+                save_prefix_boundaries(
+                    last_snap_pos, cur_pos_, -1,
+                    is_snap_boundary ? CkptKind::Prompt : CkptKind::Ladder);
+                w51_ladder_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - w51_lad_t0).count();
+            }
             last_snap_pos = cur_pos_;
             if (is_snap_boundary) ++next_snap_idx;
         }
         off += m;
     }
 
+    w51_flush_deferred_ladder();
+
     if (prefill_profile_enabled_) {
         prof_print_summary();
+    }
+    if (prefill_profile_enabled_ || resolve_bool_env("NEFON_PREFILL_WALL", true)) {
+        double w51_buckets_ms = 0.0;
+        for (int i = 0; i < kNumProfPhases; ++i) w51_buckets_ms += prof_ms_[i];
+        const double w51_wall_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - w51_wall_t0).count();
+        const int w51_tokens = cur_pos_ - prefill_start_pos;
+        if (w51_tokens > 0 && w51_wall_ms > 0.0) {
+            std::fprintf(stderr,
+                "[nemochonk][prefill-wall] tokens=%d wall=%.1fms (%.1f tok/s) buckets=%.1fms "
+                "residual=%.1fms ladder=%.1fms ladder_deferred=%llu pf_graph_launches=%llu\n",
+                w51_tokens, w51_wall_ms, 1000.0 * double(w51_tokens) / w51_wall_ms,
+                w51_buckets_ms, w51_wall_ms - w51_buckets_ms, w51_ladder_ms,
+                static_cast<unsigned long long>(w51_deferred_spans),
+                static_cast<unsigned long long>(prefill_chunk_graph_launches_));
+            std::fflush(stderr);
+        }
     }
 
     if (draft_sl_n_ > 0) {
@@ -28897,6 +29085,27 @@ size_t NemoChonkEngine::pin_prefix_boundaries(
     target_blks.erase(std::unique(target_blks.begin(), target_blks.end()), target_blks.end());
 
     std::lock_guard<std::mutex> lk(prefix_mtx_);
+    // W51 (NEFON_PREFIX_PIN_LEASE_TURNS): pins are bounded turn leases instead of permanent.
+    // Every call advances the pin-turn clock and first releases each foreign pin that is at
+    // least `lease` pin-calls old, so a chat that stopped refreshing its chain no longer
+    // starves the ring while its blocks stay reusable until LRU needs the space.
+    const int w51_pin_lease =
+        resolve_prefix_pin_lease_turns(hf::env::get("NEFON_PREFIX_PIN_LEASE_TURNS"));
+    const uint64_t w51_pin_now = ++prefix_pin_turns_;
+    if (w51_pin_lease > 0) {
+        for (auto& kv : prefix_kv_ring_) {
+            if (kv.second.pinned &&
+                prefix_pin_lease_expired(kv.second.pin_turn, w51_pin_now, w51_pin_lease)) {
+                kv.second.pinned = false;
+            }
+        }
+        for (auto& st : prefix_state_ring_) {
+            if (st.second.pinned &&
+                prefix_pin_lease_expired(st.second.pin_turn, w51_pin_now, w51_pin_lease)) {
+                st.second.pinned = false;
+            }
+        }
+    }
     std::vector<Hash128> hashes(static_cast<size_t>(max_blk));
     Hash128 h = active_prefix_seed_hash();
     for (int b = 0; b < max_blk; ++b) {
@@ -28909,6 +29118,7 @@ size_t NemoChonkEngine::pin_prefix_boundaries(
         auto kit = prefix_kv_ring_.find(hashes[size_t(b)]);
         if (kit != prefix_kv_ring_.end()) {
             kit->second.pinned = true;
+            kit->second.pin_turn = w51_pin_now;
             kit->second.last_use = ++prefix_clock_;
             ++pinned_count;
         }
@@ -28918,6 +29128,7 @@ size_t NemoChonkEngine::pin_prefix_boundaries(
             auto sit = prefix_state_ring_.find(hashes[size_t(blk - 1)]);
             if (sit != prefix_state_ring_.end()) {
                 sit->second.pinned = true;
+                sit->second.pin_turn = w51_pin_now;
                 sit->second.last_use = ++prefix_clock_;
                 ++pinned_count;
             }
@@ -28973,7 +29184,11 @@ size_t NemoChonkEngine::prefix_match_len(const int64_t* tokens, size_t n_tokens)
     if (cache_scout_ && !scout_hashes.empty()) {
         cache_scout_->enqueue_blocks(scout_hashes);
     }
-    return size_t(matched_blocks) * size_t(PREFIX_BLOCK_TOKENS);
+    // W51 (NEFON_PREFIX_MIN_HIT_TOKENS): ignore trivial chat-template boilerplate matches so a
+    // fresh session is not rehydrated from a tiny shared prefix (port of nefon v0.6.6 7cb1dd5).
+    return apply_prefix_min_hit_tokens(
+        size_t(matched_blocks) * size_t(PREFIX_BLOCK_TOKENS),
+        resolve_prefix_min_hit_tokens(hf::env::get("NEFON_PREFIX_MIN_HIT_TOKENS")));
 }
 
 void NemoChonkEngine::save_prefix_state_at_slot(
@@ -29136,7 +29351,8 @@ void NemoChonkEngine::commit_decode_checkpoint() {
     }
 }
 
-void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_base_slot, CkptKind kind) {
+void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_base_slot, CkptKind kind,
+                                             bool capture_state) {
     if (in_guest_mode_) return;
     if (prefix_kv_bytes_budget_ == 0 && prefix_state_bytes_budget_ == 0) return;
     if (new_pos < PREFIX_BLOCK_TOKENS || int(history_ids_.size()) < new_pos) return;
@@ -29392,7 +29608,11 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
         }
     }
 
+    // W51 (NEFON_PREFIX_LADDER_DEFER): a deferred ladder span is flushed after the final chunk,
+    // when the live and ring recurrent states belong to later positions. KV/idx blocks are
+    // append-only and stay exact; only the state snapshots are skipped for such spans.
     for (const auto& be : blk_entries) {
+        if (!capture_state) break;
         const int boundary_pos = (be.b + 1) * PREFIX_BLOCK_TOKENS;
         if (boundary_pos == new_pos) {
             save_prefix_state_at_slot(be.h, boundary_pos, gdp_ring_slot_, kind);
@@ -29863,6 +30083,13 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
     reset_dsa_stride_state(-1);
     mtp_kv_pos_ = has_mtp() ? std::max(0, restored_tokens - 1) : 0;
     mtp_kv_logical_pos_ = mtp_kv_pos_;
+    if (mtp_kv_is_ring() && d_mtp_kv_cache_) {
+        // W51 DIG-MTP ring restore safety: the ring KV/idx caches were just zeroed above, so the
+        // logical window must start empty. The legacy cursor (restored_tokens - 1) made short
+        // suffixes draft against zeroed DIG rows.
+        mtp_kv_pos_ = 0;
+        mtp_kv_logical_pos_ = 0;
+    }
     if (mtp_window_tokens_ > 0) {
         // Prefix restore is disabled for windowed MTP; fail closed drafting on any restore path.
         mtp_kv_pos_ = 0;

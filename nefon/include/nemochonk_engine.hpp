@@ -429,6 +429,70 @@ public:
     void set_pending_prefix_breakpoints(std::vector<int> offsets);
     size_t pin_prefix_boundaries(const int64_t* tokens, size_t n_tokens, const std::vector<int>& offsets);
     static constexpr int prefix_block_tokens() noexcept { return PREFIX_BLOCK_TOKENS; }
+
+    // ---- W51: pure policy helpers (CPU-unit-tested in test_w49a_8m_zero_stall_cpu) ----
+    // Parses "123"/"-4" (surrounding whitespace ignored); empty/garbage -> default, then clamp.
+    static int parse_env_int(const char* s, int default_val, int lo, int hi) noexcept {
+        if (!s || !s[0]) return default_val;
+        int v = 0;
+        bool neg = false;
+        bool any = false;
+        for (const char* p = s; *p; ++p) {
+            if (*p >= '0' && *p <= '9') {
+                v = (v > 100000000) ? 100000000 : (v * 10 + (*p - '0'));
+                any = true;
+            } else if (*p == '-' && p == s) {
+                neg = true;
+            } else if ((*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') && !any) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        if (!any) return default_val;
+        if (neg) v = -v;
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+    // Bounded turn leases for pinned prefix blocks (NEFON_PREFIX_PIN_LEASE_TURNS, default 16,
+    // <= 0 = legacy permanent pins). A pin stamped at turn T is released once the pin-turn
+    // clock reaches T + lease, so idle chats stop starving the ring while their blocks stay
+    // reusable until LRU needs the space.
+    static constexpr bool prefix_pin_lease_expired(uint64_t pin_turn, uint64_t now_turn, int lease_turns) noexcept {
+        return lease_turns > 0 && pin_turn + uint64_t(lease_turns) <= now_turn;
+    }
+    static int resolve_prefix_pin_lease_turns(const char* env_val) noexcept {
+        return parse_env_int(env_val, 16, 0, 1000000);
+    }
+    // Ignore trivial chat-template boilerplate prefix hits (NEFON_PREFIX_MIN_HIT_TOKENS,
+    // default 128, 0 = legacy): port of nefon v0.6.6 7cb1dd5.
+    static constexpr size_t apply_prefix_min_hit_tokens(size_t hit_tokens, int min_hit_tokens) noexcept {
+        return (min_hit_tokens > 0 && hit_tokens < static_cast<size_t>(min_hit_tokens)) ? 0 : hit_tokens;
+    }
+    static int resolve_prefix_min_hit_tokens(const char* env_val) noexcept {
+        return parse_env_int(env_val, 128, 0, 100000000);
+    }
+    // MFlashKV page-cache budget (NEFON_MFLASHKV_CACHE_MIB): explicit env always wins; unset
+    // => 128 MiB on hosts with >= 32 GiB RAM, else 64 MiB; always clamped to [8, 512].
+    static int mflashkv_cache_mib_from_env(const char* env_val, uint64_t host_total_ram_bytes) noexcept {
+        if (env_val && env_val[0]) return parse_env_int(env_val, 64, 8, 512);
+        return (host_total_ram_bytes >= (32ULL << 30)) ? 128 : 64;
+    }
+    // Bulk VRAM stage of the DSA layer's visible K4V2 rows before the prefill sparse-MQA launch
+    // (NEFON_DSA_MQA_VRAM_STAGE: unset/-1 = auto i.e. on when the KV cache lives in zero-copy
+    // host RAM and the 8M pageable path is off; 0 = off; 1 = on). 0 B extra VRAM: the stage is
+    // the idle d_scratch_bf16_ pool.
+    static constexpr bool mqa_vram_stage_eligible(
+        int env_val, bool kv_is_host, bool pageable_8m, int m_rows, bool sparse,
+        bool have_stage, bool prefetch_active, bool capturing,
+        size_t visible_end_rows, size_t row_bytes, size_t stage_cap_bytes) noexcept {
+        const bool on = (env_val == 1) || (env_val < 0 && kv_is_host && !pageable_8m);
+        if (!on || !kv_is_host || pageable_8m || m_rows < 16 || !sparse ||
+            !have_stage || prefetch_active || capturing) {
+            return false;
+        }
+        if (row_bytes == 0 || visible_end_rows == 0) return false;
+        return visible_end_rows <= stage_cap_bytes / row_bytes;
+    }
     void capture_prefix_snapshot();
     void commit_decode_checkpoint();
     void reset_sequence();
@@ -694,6 +758,7 @@ private:
         uint64_t last_use = 0;
         bool dirty_spill = true;
         bool pinned = false;
+        uint64_t pin_turn = 0; // W51: pin-turn clock stamp of the bounded lease (0 = never pinned)
     };
 
     struct PrefixStateEntry {
@@ -705,6 +770,7 @@ private:
         uint64_t last_use = 0;
         bool dirty_spill = true;
         bool pinned = false;
+        uint64_t pin_turn = 0; // W51: pin-turn clock stamp of the bounded lease (0 = never pinned)
     };
 
     enum ProfPhase : uint8_t {
@@ -1487,7 +1553,8 @@ private:
         int prefill_abs_end = -1);
 
     void save_prefix_boundaries(
-        int old_pos, int new_pos, int ring_base_slot = -1, CkptKind kind = CkptKind::Prompt);
+        int old_pos, int new_pos, int ring_base_slot = -1, CkptKind kind = CkptKind::Prompt,
+        bool capture_state = true);
     void save_prefix_state_at_slot(
         const Hash128& h, int prefix_len, int ring_slot, CkptKind kind = CkptKind::Prompt);
     void touch_chain_root_last_locked(const std::vector<Hash128>& hashes, int n_blocks);
@@ -2199,6 +2266,9 @@ private:
     bool dsa_idx_bf16_fused_ = true;
     bool dsa_kv_cross_prefetch_ = true;
     bool kv_prefetch_active_ = false;
+    // W51: bulk VRAM stage of the visible K4V2 rows before the prefill sparse-MQA launch.
+    std::atomic<uint64_t> dsa_mqa_vram_stage_steps_{0};
+    std::atomic<uint64_t> dsa_mqa_vram_stage_bytes_{0};
     int kv_prefetch_qo_ = -1;
     int kv_prefetch_past_len_ = -1;
     int kv_prefetch_m_ = 0;
@@ -2331,6 +2401,7 @@ private:
     std::vector<int64_t> last_prefix_tokens_;
     std::unordered_map<Hash128, PrefixKvChunk, Hash128Hasher> prefix_kv_ring_;
     std::unordered_map<Hash128, PrefixStateEntry, Hash128Hasher> prefix_state_ring_;
+    uint64_t prefix_pin_turns_ = 0; // W51: pin-turn clock for bounded prefix pin leases (prefix_mtx_)
     std::vector<uint8_t> h_kv_pack_stage_;
     uint8_t* h_prefix_stage_ = nullptr; // pinned host staging for 24 GB/s prefix state & KV D2H
     size_t h_prefix_stage_bytes_ = 0;
@@ -2578,6 +2649,9 @@ private:
     uint64_t mflashkv_rescued_pages_ = 0;
     double mflashkv_sum_io_ms_ = 0.0;
     double mflashkv_sum_exposed_ms_ = 0.0;
+    // W51: wall time actually blocked in mflashkv_ioq_->wait_batch (host-side measurement).
+    double mflashkv_sum_io_block_ms_ = 0.0;
+    uint64_t mflashkv_io_blocks_ = 0;
     std::string mflashkv_l4_wq_path_;
     std::unique_ptr<mflashkv::MFlashSylvesterL4Predictor> mflashkv_sylvester_l4_;
     std::vector<int> mflashkv_dsa_block_idx_;

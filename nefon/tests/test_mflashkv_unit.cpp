@@ -1086,6 +1086,320 @@ void test_multislot_pagekey_isolation() {
 
 } // namespace
 
+// ============================================================================
+// Part 1 (Astra mflashkv plan, ranks 1-3): demand-weighted CLOCK replay, temporal
+// persistence + warm seed, DDR5 index-only selection parity.
+// ============================================================================
+
+struct ReplayOutcome {
+    double demand_hit_rate = 0.0;
+    double probe_hit_rate = 0.0;
+    uint64_t demand_hits = 0u, demand_misses = 0u, pred_hits = 0u, pred_misses = 0u;
+    uint64_t evictions = 0u, inserts = 0u;
+};
+
+// Deterministic L-4 replay over 8 DSA layers. Per step and layer the TRUE query demands `top_p` pages drawn from
+// a skewed (80/20) or Zipfian popularity law with 75% persistence from the previous step. The predictor's scored
+// probe list has `kScoredProbe` places (128 - 65 forced head pages - 2 latest = 61 in the engine) and reproduces
+// only `precision` of them from the demand set; the rest are one-touch noise from the same law. The trace never
+// reads cache state, so both policies see byte-identical probes.
+ReplayOutcome replay_clock_policy(
+    std::size_t tokens, std::size_t cache_mib, bool zipf, uint32_t seed, bool demand_weighted,
+    std::size_t steps = 320u, std::size_t warmup_steps = 64u, double precision = 0.6)
+{
+    constexpr uint32_t kLayers = 8u;
+    constexpr std::size_t kTopP = 128u;
+    constexpr std::size_t kScoredProbe = 61u;
+    const std::size_t pages_per_layer = tokens / kTokensPerPage;
+    MFlashClockPageCache cache((cache_mib << 20u) / kPageBytes);
+    cache.set_demand_weighted(demand_weighted);
+    std::mt19937 rng(seed);
+    std::vector<std::vector<uint32_t>> rank_to_id(kLayers);
+    for (uint32_t l = 0u; l < kLayers; ++l) {
+        rank_to_id[l].resize(pages_per_layer);
+        std::iota(rank_to_id[l].begin(), rank_to_id[l].end(), 0u);
+        std::shuffle(rank_to_id[l].begin(), rank_to_id[l].end(), rng);
+    }
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    auto draw_rank = [&]() -> std::size_t {
+        if (!zipf) {
+            // Skewed: 80% of the draws from the hottest 10% of pages, 20% uniform over everything.
+            if (u01(rng) < 0.8) return static_cast<std::size_t>(u01(rng) * static_cast<double>(pages_per_layer / 10u));
+            return static_cast<std::size_t>(u01(rng) * static_cast<double>(pages_per_layer));
+        }
+        // Zipf, s = 1.2, by inverse CDF over a truncated rank domain (rank 1 .. pages_per_layer).
+        constexpr double s = 1.2;
+        const double h = std::pow(static_cast<double>(pages_per_layer) + 1.0, 1.0 - s);
+        const double r = u01(rng);
+        return static_cast<std::size_t>(std::pow(r * (h - 1.0) + 1.0, 1.0 / (1.0 - s)));
+    };
+    auto draw_id = [&](uint32_t layer) -> uint32_t {
+        const std::size_t r = std::min(draw_rank(), pages_per_layer - 1u);
+        return rank_to_id[layer][r];
+    };
+    std::vector<std::vector<uint32_t>> demand(kLayers);
+    std::vector<uint32_t> probes, pins;
+    probes.reserve(kTopP);
+    pins.reserve(kTopP);
+    for (uint32_t l = 0u; l < kLayers; ++l) {
+        while (demand[l].size() < kTopP) {
+            const uint32_t id = draw_id(l);
+            if (std::find(demand[l].begin(), demand[l].end(), id) == demand[l].end()) demand[l].push_back(id);
+        }
+    }
+    ClockCacheStats base{};
+    for (std::size_t step = 0u; step < steps; ++step) {
+        for (uint32_t l = 0u; l < kLayers; ++l) {
+            // 75% persistence: replace 32 of the 128 demanded pages with fresh draws.
+            for (std::size_t k = 0u; k < 32u; ++k) {
+                uint32_t id = 0u;
+                do { id = draw_id(l); } while (std::find(demand[l].begin(), demand[l].end(), id) != demand[l].end());
+                demand[l][(step * 32u + k * 3u + l) % kTopP] = id;
+            }
+            // Probe list: kScoredProbe places, `precision` from the demand set, rest one-touch noise.
+            probes.clear();
+            const std::size_t n_oracle = static_cast<std::size_t>(static_cast<double>(kScoredProbe) * precision);
+            std::vector<uint32_t> shuffled = demand[l];
+            std::shuffle(shuffled.begin(), shuffled.end(), rng);
+            probes.insert(probes.end(), shuffled.begin(), shuffled.begin() + static_cast<std::ptrdiff_t>(n_oracle));
+            while (probes.size() < kScoredProbe) {
+                const uint32_t id = draw_id(l);
+                if (std::find(demand[l].begin(), demand[l].end(), id) == demand[l].end() &&
+                    std::find(probes.begin(), probes.end(), id) == probes.end()) probes.push_back(id);
+            }
+            pins.clear();
+            for (const uint32_t id : probes) {
+                const uint32_t s = cache.reserve_slot(PageKey{0u, l, id}, /*pin=*/true);
+                if (s != kInvalidSlot) pins.push_back(s);
+            }
+            (void)cache.record_demand_outcome(0u, l, demand[l].data(), kTopP);
+            cache.unpin_batch(pins.data(), pins.size());
+        }
+        if (step + 1u == warmup_steps) base = cache.stats();
+    }
+    const ClockCacheStats fin = cache.stats();
+    ReplayOutcome o;
+    o.demand_hits = fin.demand_hits - base.demand_hits;
+    o.demand_misses = fin.demand_misses - base.demand_misses;
+    o.pred_hits = fin.pred_hits - base.pred_hits;
+    o.pred_misses = fin.pred_misses - base.pred_misses;
+    o.evictions = fin.evictions - base.evictions;
+    o.inserts = fin.inserts - base.inserts;
+    const double d = static_cast<double>(o.demand_hits + o.demand_misses);
+    o.demand_hit_rate = (d > 0.0) ? static_cast<double>(o.demand_hits) / d : 0.0;
+    const double p = static_cast<double>(o.pred_hits + o.pred_misses);
+    o.probe_hit_rate = (p > 0.0) ? static_cast<double>(o.pred_hits) / p : 0.0;
+    return o;
+}
+
+void test_demand_weighted_clock_replay() {
+    struct Size { const char* name; std::size_t mib; };
+    const Size sizes[4] = {{"16 MiB (pressure)", 16u}, {"64 MiB", 64u}, {"128 MiB", 128u}, {"256 MiB", 256u}};
+    struct Trace { const char* name; std::size_t tokens; bool zipf; };
+    const Trace traces[2] = {{"300K skewed", 300u * 1024u, false}, {"524K zipf", 524u * 1024u, true}};
+    bool any_strict_gain = false;
+    for (const Trace& tr : traces) {
+        for (const Size& sz : sizes) {
+            const ReplayOutcome leg = replay_clock_policy(tr.tokens, sz.mib, tr.zipf, 1234u, false);
+            const ReplayOutcome dw = replay_clock_policy(tr.tokens, sz.mib, tr.zipf, 1234u, true);
+            std::printf("[REPLAY] %-12s %8s  legacy CLOCK: demand=%.2f%% (probe=%.2f%%, evictions=%llu)  "
+                        "demand-weighted: demand=%.2f%% (probe=%.2f%%, evictions=%llu)  delta=%+.2f pp\n",
+                        tr.name, sz.name,
+                        leg.demand_hit_rate * 100.0, leg.probe_hit_rate * 100.0,
+                        static_cast<unsigned long long>(leg.evictions),
+                        dw.demand_hit_rate * 100.0, dw.probe_hit_rate * 100.0,
+                        static_cast<unsigned long long>(dw.evictions),
+                        (dw.demand_hit_rate - leg.demand_hit_rate) * 100.0);
+            require(dw.demand_hit_rate >= leg.demand_hit_rate - 1e-9, "demand-weighted CLOCK regressed hit rate");
+            if (dw.demand_hit_rate > leg.demand_hit_rate + 1e-6) any_strict_gain = true;
+        }
+    }
+    require(any_strict_gain, "demand-weighted CLOCK showed no hit-rate gain on any trace/size");
+    std::printf("[PASS] Test 9: demand-weighted CLOCK replay (300K skewed + 524K zipf @ 16/64/128/256 MiB) >= legacy everywhere\n");
+}
+
+void test_temporal_persistence_and_seed() {
+    MFlashClockPageCache cache(256u);
+    require(cache.temporal_configure(2u, 8u), "temporal_configure failed");
+    // Record a committed selection with duplicates and an invalid id: must dedup and cap.
+    std::vector<uint32_t> committed(200u);
+    for (std::size_t i = 0u; i < committed.size(); ++i) committed[i] = static_cast<uint32_t>(i) % 150u;
+    committed[7] = kInvalidPageId;
+    const uint32_t* prev = nullptr;
+    const std::size_t n_prev = cache.temporal_record_committed(0u, 3u, committed.data(), committed.size());
+    require(n_prev == MFlashClockPageCache::kTemporalPrevMax, "temporal set did not cap at 128");
+    require(cache.temporal_prev(0u, 3u, prev) == n_prev && prev != nullptr, "temporal_prev mismatch");
+    require(cache.temporal_prev(0u, 4u, prev) == 0u, "unrecorded layer has a temporal set");
+
+    // Boost: 160 candidates in score order; the previous committed set is the 16 candidates ranked 128..143, all
+    // outside a plain top-128. With bonus 0.2 every one of them must be promoted. The expected output is computed
+    // by brute force with the documented formula (ties break by page id ascending); bonus=0 must be bit-identical
+    // to a plain truncate+sort.
+    std::vector<uint32_t> ids_in(160u);
+    for (std::size_t i = 0u; i < ids_in.size(); ++i) ids_in[i] = static_cast<uint32_t>(1000u + i * 3u);
+    std::vector<uint32_t> out(160u, 0u), out0(160u, 0u);
+    std::vector<uint32_t> tail_members(ids_in.begin() + 128, ids_in.begin() + 144);
+    auto brute = [&](float bonus) {
+        std::vector<std::pair<float, uint32_t>> sc;
+        for (std::size_t i = 0u; i < ids_in.size(); ++i) {
+            float s = 1.0f - static_cast<float>(i) / static_cast<float>(ids_in.size());
+            if (std::find(tail_members.begin(), tail_members.end(), ids_in[i]) != tail_members.end()) s += bonus;
+            sc.emplace_back(s, ids_in[i]);
+        }
+        std::sort(sc.begin(), sc.end(), [](const auto& a, const auto& b) {
+            return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+        });
+        sc.resize(128u);
+        std::vector<uint32_t> ids;
+        for (const auto& p : sc) ids.push_back(p.second);
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    };
+    const std::size_t n_boost = apply_temporal_boost(ids_in.data(), ids_in.size(), tail_members.data(), tail_members.size(), 128u, 0.2f, out.data());
+    const std::size_t n_plain = apply_temporal_boost(ids_in.data(), ids_in.size(), tail_members.data(), tail_members.size(), 128u, 0.0f, out0.data());
+    require(n_boost == 128u && n_plain == 128u, "temporal boost did not return top_p");
+    std::sort(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(n_boost));
+    std::sort(out0.begin(), out0.begin() + static_cast<std::ptrdiff_t>(n_plain));
+    require(std::equal(out.begin(), out.begin() + 128, brute(0.2f).begin()), "boosted output != brute-force expectation");
+    require(std::equal(out0.begin(), out0.begin() + 128, brute(0.0f).begin()), "bonus=0 boost is not a plain truncate+sort");
+    std::vector<uint32_t> promoted;
+    for (const uint32_t id : tail_members) if (std::binary_search(out.begin(), out.begin() + 128, id)) promoted.push_back(id);
+    require(promoted.size() == tail_members.size(), "temporal boost failed to promote every previous-committed tail member");
+
+    // Clean clearing: per layer, per slot, and implicitly on reset (evict_request).
+    cache.temporal_clear(0u, 3u);
+    require(cache.temporal_prev(0u, 3u, prev) == 0u, "temporal_clear(layer) left a set");
+    (void)cache.temporal_record_committed(1u, 2u, committed.data(), 11u);   // 10 valid + the invalid id at [7]
+    require(cache.temporal_prev(1u, 2u, prev) == 10u, "record after clear failed");
+    cache.temporal_clear(1u);
+    require(cache.temporal_prev(1u, 2u, prev) == 0u, "temporal_clear(slot) left a set");
+    (void)cache.temporal_record_committed(1u, 2u, committed.data(), 11u);
+    (void)cache.evict_request(1u);
+    require(cache.temporal_prev(1u, 2u, prev) == 0u, "evict_request (reset) left a temporal set behind");
+
+    // Targeted warm seed from committed token ids: two full pages + one partial page (rejected) + a negative id.
+    const int32_t toks[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15, 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31, 32,33,34,35, -1};
+    uint32_t seeded[8] = {};
+    const ClockCacheStats s0 = cache.stats();
+    const std::size_t n_seed = cache.seed_from_committed_tokens(1u, 5u, toks, sizeof(toks) / sizeof(toks[0]), 128u, seeded);
+    const ClockCacheStats s1 = cache.stats();
+    require(n_seed == 2u && seeded[0] == 0u && seeded[1] == 1u, "warm seed did not rank full pages by count then id");
+    require(s1.ddr5_index_only_skips == s0.ddr5_index_only_skips + 2u, "warm seed did not count index-only skips");
+    require(s1.pinned_pages == 0u, "warm seed must not pin");
+    require(cache.temporal_prev(1u, 5u, prev) == 2u && prev[0] == 0u && prev[1] == 1u, "seed did not install temporal set");
+    // Seeded entries are payload-less: without an index they are an explicit invalid fallback (0 pages), never a
+    // stale-header read; with an index they are scored normally.
+    alignas(64) float q4[4u * kIndexDim] = {};
+    float w4[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+    q4[0] = 1.0f; q4[kIndexDim] = 1.0f; q4[2u * kIndexDim] = 1.0f; q4[3u * kIndexDim] = 1.0f;
+    uint32_t sel[8] = {};
+    require(cache.reselect_in_cache_relu_4head(1u, 5u, q4, w4, nullptr, 8u, sel) == 0u,
+            "payload-less entry reached the header-fallback path");
+    MFlashPageIndex idx(16u);
+    float v[kIndexDim] = {};
+    v[0] = 1.0f;
+    for (std::size_t p = 0u; p < 16u; ++p) idx.set_from_f32(p, v, 0.1f);
+    require(cache.reselect_in_cache_relu_4head(1u, 5u, q4, w4, &idx, 8u, sel) == 2u && sel[0] == 0u && sel[1] == 1u,
+            "index-only entries were not scored from the page index");
+    // A payload-mode reserve on a payload-less entry reports a miss so the caller repacks it (needs_fetch).
+    bool hit = true, needs_fetch = false;
+    const uint32_t s = cache.reserve_index_only(PageKey{1u, 6u, 9u}, true, &hit, &needs_fetch);
+    require(s != kInvalidSlot && !hit && !needs_fetch, "reserve_index_only contract violated");
+    cache.unpin(s);
+    const uint32_t s2 = cache.reserve_slot(PageKey{1u, 6u, 9u}, true, &hit);
+    require(s2 == s && !hit, "payload-mode reserve on an index-only entry did not request a repack");
+    cache.unpin(s2);
+    std::printf("[PASS] Test 10: temporal boost (%zu tail members promoted), reset/rollback clearing, warm seed (2 pages)\n",
+                promoted.size());
+}
+
+void test_ddr5_index_only_parity() {
+    constexpr std::size_t kPages = 4096u;
+    constexpr std::size_t kTopP = 128u;
+    std::mt19937 rng(99u);
+    MFlashPageIndex idx(kPages);
+    std::vector<float> topics(16u * kIndexDim, 0.0f);
+    build_clustered_index(idx, topics, 16u, rng);
+    alignas(64) float q4[4u * kIndexDim] = {};
+    float w4[4] = {0.4f, 0.3f, 0.2f, 0.1f};
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (std::size_t h = 0u; h < 4u; ++h) {
+        for (std::size_t d = 0u; d < kIndexDim; ++d) q4[h * kIndexDim + d] = nd(rng);
+        normalize_arr(q4 + h * kIndexDim);
+    }
+    // Identical probe trace (hits + misses + repeats) for both caches; trace is independent of cache state.
+    std::mt19937 rt(7u);
+    std::vector<uint32_t> trace(1500u);
+    for (std::size_t i = 0u; i < trace.size(); ++i) {
+        trace[i] = (i % 3u == 0u) ? static_cast<uint32_t>(rt() % 400u) : static_cast<uint32_t>(rt() % kPages);
+    }
+    MFlashClockPageCache pay(kPages * 2u);    // payload mode (today's path: 16x240 B repack per miss)
+    MFlashClockPageCache ion(kPages * 2u);    // DDR5 index-only mode
+    ion.set_ddr5_index_only(true);
+    std::vector<MFlashKvPage4K> shadow(1u);
+    std::size_t fetch_jobs_payload = 0u, fetch_jobs_index_only = 0u;
+    for (const uint32_t pid : trace) {
+        bool hit = false;
+        const uint32_t sp = pay.reserve_slot(PageKey{0u, 0u, pid}, true, &hit);
+        if (!hit) { ++fetch_jobs_payload; std::memcpy(pay.page_ptr(sp), shadow.data(), kPageBytes); }
+        pay.unpin(sp);
+        bool nf = true;
+        const uint32_t si = ion.reserve_index_only(PageKey{0u, 0u, pid}, true, &hit, &nf);
+        if (nf) ++fetch_jobs_index_only;       // must never happen
+        ion.unpin(si);
+    }
+    require(fetch_jobs_index_only == 0u, "index-only reservation requested a page repack");
+    const ClockCacheStats si_stats = ion.stats();
+    require(si_stats.ddr5_index_only_skips == fetch_jobs_payload, "index-only skips != payload repack jobs on the same trace");
+    require(si_stats.pred_misses == si_stats.misses && si_stats.pred_hits == si_stats.hits, "prediction counters diverged from legacy counters");
+    std::vector<uint32_t> ids_p(kTopP), ids_i(kTopP), slots_p(kTopP), slots_i(kTopP);
+    size_t rescued_p = 0, rescued_i = 0;
+    const std::size_t n_p = pay.reselect_in_cache_relu_4head(0u, 0u, q4, w4, &idx, kTopP, ids_p.data(), slots_p.data(), 0.10f,
+        nullptr, 0u, &rescued_p, kPages);
+    const std::size_t n_i = ion.reselect_in_cache_relu_4head(0u, 0u, q4, w4, &idx, kTopP, ids_i.data(), slots_i.data(), 0.10f,
+        nullptr, 0u, &rescued_i, kPages);
+    require(n_p == n_i && n_p > 0u, "selection size differs between payload and index-only");
+    require(std::equal(ids_p.begin(), ids_p.begin() + static_cast<std::ptrdiff_t>(n_p), ids_i.begin()),
+            "index-only selection is not bit-exact with payload mode");
+    require(std::equal(slots_p.begin(), slots_p.begin() + static_cast<std::ptrdiff_t>(n_p), slots_i.begin()),
+            "index-only slot layout differs from payload mode");
+    require(rescued_p == rescued_i, "rescue count differs");
+    // Ranking counters: the real query consumed n pages from each cache; demand accounting must match.
+    const ClockCacheStats sp2 = pay.stats();
+    const ClockCacheStats si2 = ion.stats();
+    require(sp2.demand_hits == n_p && si2.demand_hits == n_i && sp2.demand_misses == 0u && si2.demand_misses == 0u,
+            "reselect demand accounting wrong");
+    // Header fallback without an index: payload cache scores from headers, index-only cache fails explicit (0).
+    const std::size_t n_p_hdr = pay.reselect_in_cache_relu_4head(0u, 0u, q4, w4, nullptr, kTopP, ids_p.data());
+    const std::size_t n_i_hdr = ion.reselect_in_cache_relu_4head(0u, 0u, q4, w4, nullptr, kTopP, ids_i.data());
+    require(n_p_hdr == kTopP && n_i_hdr == 0u, "index-only entry reached a header-fallback read");
+    std::printf("[PASS] Test 11: DDR5 index-only parity: %zu repacks -> 0 jobs (skips=%llu), selection bit-exact (%zu pages), header fallback explicit\n",
+                fetch_jobs_payload, static_cast<unsigned long long>(si_stats.ddr5_index_only_skips), n_p);
+}
+
+void test_io_block_counters() {
+    AsyncPrefetchQueue ioq(2u);
+    MFlashClockPageCache cache(64u);
+    MFlashKvRuntime rt;
+    rt.attach(nullptr, &cache, &ioq);
+    std::vector<MFlashKvPage4K> src(64u);
+    for (auto& p : src) p.header.magic = kPageMagic;
+    PageReadFn read_fn = [&](uint32_t pid, MFlashKvPage4K* dst) { std::this_thread::sleep_for(std::chrono::microseconds(300)); std::memcpy(dst, &src[pid & 63u], kPageBytes); return true; };
+    std::vector<uint32_t> ids(16u); std::vector<MFlashKvPage4K*> dsts(16u);
+    for (std::size_t i = 0u; i < ids.size(); ++i) { ids[i] = static_cast<uint32_t>(i); dsts[i] = cache.page_ptr(static_cast<uint32_t>(i)); }
+    const auto h = ioq.submit_batch(ids.data(), dsts.data(), ids.size(), read_fn);
+    const auto wr = ioq.wait_batch(h, 1200.0);
+    const auto wr2 = ioq.wait_batch(h, 1200.0);     // no-pending wait: counted, ~0 us
+    const ClockCacheStats s = rt.stats();
+    require(wr.pages_fetched == 16u && wr.block_us > 100.0, "wait_batch did not report measured blocking");
+    require(s.io_batches == 2u && s.io_block_us_sum >= 100u && wr2.block_us < 50.0,
+            "io_block_us_sum / io_batches not accounted (no-pending wait must count with ~0 us)");
+    require(cache.stats().io_batches == 2u, "runtime stats() did not publish io totals into the cache");
+    std::printf("[PASS] Test 12: blocking counters: io_batches=%llu io_block_us_sum=%llu (wait1=%.0f us, wait2=%.1f us)\n",
+                static_cast<unsigned long long>(s.io_batches), static_cast<unsigned long long>(s.io_block_us_sum),
+                wr.block_us, wr2.block_us);
+}
+
 int main() {
     test_page_layout_and_roundtrip();
     test_clock_cache_stress();
@@ -1095,6 +1409,10 @@ int main() {
     test_real_nvme_ssd_bench();
     test_sylvester_l4_predictor();
     test_multislot_pagekey_isolation();
-    std::printf("[ALL PASS] W30B-MFlashKV + W31B-3 Sylvester L-4 + W48A multi-slot unit + benchmarks complete.\n");
+    test_demand_weighted_clock_replay();
+    test_temporal_persistence_and_seed();
+    test_ddr5_index_only_parity();
+    test_io_block_counters();
+    std::printf("[ALL PASS] W30B-MFlashKV + W31B-3 Sylvester L-4 + W48A multi-slot unit + Part-1 demand-CLOCK/temporal/index-only unit + benchmarks complete.\n");
     return 0;
 }

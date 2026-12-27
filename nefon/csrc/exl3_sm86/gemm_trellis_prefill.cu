@@ -7225,8 +7225,20 @@ void exl3_moe_w2_iu8_bm256_quant_kernel(
 
 // Sprint-2B: Routed-MoE W2 BM=256, BN=128, BK=64 IU8 kernel (K_BITS=15, FF=4096, L=768).
 // Reuses Exl3MrWhtIu8Bm256Epi2Smem (65,536 B == exact 2 CTAs/WGP) + 0/64 #3582 bank-free WMMA.
-template <bool INTERLEAVE>
-__global__ __launch_bounds__(512, 2)
+//
+// PER_KB = true consumes a1 already quantised by the fused W1 BM=256 epilogue, which emits one
+// (s_x, row_sum) pair per 64-column half-slot instead of one pair per 4096-wide row. A scale that
+// varies along K cannot be hoisted out of the dot product, so the INT32 WMMA accumulator has to be
+// drained into an FP32 accumulator once per BK=64 step:
+//
+//   out[n] = SW * sum_over_kbidx( s_x[kbidx] * ( q[kbidx][n] - ZW * row_sum[kbidx] ) )
+//
+// which collapses to the legacy single-scale form exactly when every s_x[kbidx] is equal. The
+// second accumulator costs 64 VGPRs on top of the 167 the PER_KB=false instantiation uses, which
+// does not fit the 2-CTA/WGP register ceiling, so PER_KB=true runs at 1 CTA/WGP (16 waves, ~384
+// VGPRs available) to keep ZERO scratch spills. PER_KB=false is byte-identical to Sprint-2B.
+template <bool INTERLEAVE, bool PER_KB = false>
+__global__ __launch_bounds__(512, PER_KB ? 1 : 2)
 void exl3_moe_w2_iu8_bm256_k15_kernel(
     const uint8_t* __restrict__ a1_q_blk,
     const int32_t* __restrict__ num_uniq,
@@ -7320,11 +7332,23 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
         }
         if (valid_tile) {
             i32x8_t wacc[2][4];
+            // Unused (and fully dead-code-eliminated) when PER_KB is false.
+            float facc[PER_KB ? 2 : 1][PER_KB ? 4 : 1][PER_KB ? 8 : 1];
             #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
                 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {
                     wacc[mi][ni] = i32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                }
+            }
+            if constexpr (PER_KB) {
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) facc[mi][ni][i] = 0.0f;
+                    }
                 }
             }
 
@@ -7406,6 +7430,50 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                 }
             };
 
+            // Byte offset, inside q_base[mi], of the metadata of the eight accumulator rows this
+            // lane owns (wmma_acc_row(i, hi) = 2 * i + hi on gfx11) at kb = 0. Rows past the tile's
+            // pair count are clamped to row 0 so no load ever leaves the pair block; their
+            // accumulators are discarded by the `ep_r < m_cnt` test in the epilogue anyway.
+            int m_off[PER_KB ? 2 : 1][PER_KB ? 8 : 1];
+            if constexpr (PER_KB) {
+                const int r0 = warp_m * 16 + hi;
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int ri = r0 + 2 * i;
+                        m_off[mi][i] = ((ri < cnt_arr[mi]) ? ri : 0) * 256 + 128;
+                    }
+                }
+            }
+            // Drain the INT32 accumulator of one BK=64 step into the FP32 accumulator, applying
+            // that half-slot's own scale and zero-point correction.
+            auto flush_k64 = [&](int kb_idx) {
+                if constexpr (PER_KB) {
+                    const size_t kb_b  = static_cast<size_t>(kb_idx >> 1);
+                    const size_t halfb = static_cast<size_t>((kb_idx & 1) << 3);
+                    #pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        const uint8_t* mb = q_base[mi] + kb_b * a_kb_stride[mi] + halfb;
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const uint8_t* mp = mb + static_cast<size_t>(m_off[mi][i]);
+                            const float   sxi = __ldg(reinterpret_cast<const float*>(mp));
+                            const int32_t rsi = __ldg(reinterpret_cast<const int32_t*>(mp + 4));
+                            const float   corr = sxi * (EXL3_MUL1_ZW_U8_F32 * static_cast<float>(rsi));
+                            #pragma unroll
+                            for (int ni = 0; ni < 4; ++ni) {
+                                facc[mi][ni][i] = fmaf(sxi, static_cast<float>(wacc[mi][ni][i]),
+                                                       facc[mi][ni][i] - corr);
+                                wacc[mi][ni][i] = 0;
+                            }
+                        }
+                    }
+                } else {
+                    (void)kb_idx;
+                }
+            };
+
             constexpr int n_k64 = FF / BK; // 64
             uint4 a_pf[2];
             uint32_t d0[2], d1[2], d2[2], d3[2];
@@ -7475,9 +7543,11 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                     unpack_store_b_tile(nxt, d0, d1);
                 }
                 cta_lds_barrier();
+                flush_k64(kb_idx);
             }
             compute_k64_tile_stage.template operator()<false>((n_k64 - 1) & 1, 0);
             cta_lds_barrier();
+            flush_k64(n_k64 - 1);
 
             float sw_sv0 = EXL3_MUL1_SW_U8_F32;
             float sw_sv1 = EXL3_MUL1_SW_U8_F32;
@@ -7503,7 +7573,11 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const int r = warp_m * 16 + wmma_acc_row(i, hi);
-                        smem.ep[r][c] = wacc[mi][ni][i];
+                        if constexpr (PER_KB) {
+                            smem.ep[r][c] = __builtin_bit_cast(int32_t, facc[mi][ni][i]);
+                        } else {
+                            smem.ep[r][c] = wacc[mi][ni][i];
+                        }
                     }
                 }
                 cta_lds_barrier();
@@ -7513,15 +7587,24 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                     const int ep_r = warp_id * 8 + rr;
                     if (ep_r < m_cnt) {
                         const int pair_w = uniq_pairs[(u + mi) * tile_m + ep_r];
-                        const uint8_t* row0 = q_base[mi] + static_cast<size_t>(ep_r) * 256ULL;
-                        const float sx = __ldg(reinterpret_cast<const float*>(row0 + 128));
-                        const int32_t rs = __ldg(reinterpret_cast<const int32_t*>(row0 + 132));
-                        const int4 q = *reinterpret_cast<const int4*>(&smem.ep[ep_r][col4]);
-                        const float rs_zw = static_cast<float>(rs) * EXL3_MUL1_ZW_U8_F32;
-                        float v0 = static_cast<float>(q.x) - rs_zw;
-                        float v1 = static_cast<float>(q.y) - rs_zw;
-                        float v2 = static_cast<float>(q.z) - rs_zw;
-                        float v3 = static_cast<float>(q.w) - rs_zw;
+                        // PER_KB already folded every half-slot's own s_x and zero-point
+                        // correction into facc, so the epilogue applies only SW (and svh).
+                        float sx = 1.0f;
+                        float v0, v1, v2, v3;
+                        if constexpr (PER_KB) {
+                            const float4 q = *reinterpret_cast<const float4*>(&smem.ep[ep_r][col4]);
+                            v0 = q.x; v1 = q.y; v2 = q.z; v3 = q.w;
+                        } else {
+                            const uint8_t* row0 = q_base[mi] + static_cast<size_t>(ep_r) * 256ULL;
+                            sx = __ldg(reinterpret_cast<const float*>(row0 + 128));
+                            const int32_t rs = __ldg(reinterpret_cast<const int32_t*>(row0 + 132));
+                            const int4 q = *reinterpret_cast<const int4*>(&smem.ep[ep_r][col4]);
+                            const float rs_zw = static_cast<float>(rs) * EXL3_MUL1_ZW_U8_F32;
+                            v0 = static_cast<float>(q.x) - rs_zw;
+                            v1 = static_cast<float>(q.y) - rs_zw;
+                            v2 = static_cast<float>(q.z) - rs_zw;
+                            v3 = static_cast<float>(q.w) - rs_zw;
+                        }
                         if (out_mode == 0) {
                             const size_t dst_off = static_cast<size_t>(pair_w) * L + bn + col4;
                             *reinterpret_cast<float4*>(partials + dst_off) = make_float4(
@@ -7567,8 +7650,34 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
 
 #endif // __HIP_PLATFORM_AMD__ && NEFON_HIP_HAS_WMMA && !NEFON_HIP_WMMA_GFX12
 
+// Sprint-2B fused producer: the shape/env half of launch_exl3_moe_w2_iu8_bm256()'s eligibility
+// test, factored out so nemochonk_moe_pool.cu can decide BEFORE it launches W1 whether the fused
+// INT8 W1 epilogue is safe. The launcher below calls this very function, so the producer and the
+// consumer can never disagree about whether a1_rot holds INT8 or FP16.
+bool exl3_moe_w2_iu8_bm256_eligible(
+    int FF, int L, int E, int grid_u, int out_mode, bool has_topk_w, int K
+) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && !defined(NEFON_HIP_WMMA_GFX12)
+    if (!exl3_moe_pf_w2_iu8_enabled() || exl3_prefill_dev_is_gfx12() || !exl3_mr_wht_i8_epi2_enabled()) {
+        return false;
+    }
+    if (FF != 4096 || L != 768 || E <= 0 || grid_u <= 0) return false;
+    if (out_mode < 0 || out_mode > 3) return false;
+    if (out_mode == 3 && (!has_topk_w || K <= 0)) return false;
+    return true;
+#else
+    (void)FF; (void)L; (void)E; (void)grid_u; (void)out_mode; (void)has_topk_w; (void)K;
+    return false;
+#endif
+}
+
 // Sprint-2B: Public routed-MoE W2 BM=256 BK=64 IU8 launcher (K_BITS=15, FF=4096, L=768).
 // Returns false if disabled/ineligible so caller falls back cleanly to FP16 W2 prefill.
+//
+// a1_prequantized_per_kb: a1_blk_inplace already holds INT8 written by the fused W1 BM=256
+// epilogue, with one (s_x, row_sum) pair per 64-column half-slot. The standalone in-place quant
+// kernel is then skipped entirely (that is the whole point: it saves a full FP16 read + INT8
+// write of a1_rot) and the GEMM runs its PER_KB instantiation.
 bool launch_exl3_moe_w2_iu8_bm256(
     half* a1_blk_inplace,
     const int32_t* num_uniq,
@@ -7588,37 +7697,39 @@ bool launch_exl3_moe_w2_iu8_bm256(
     int out_mode,
     const float* topk_w,
     int K,
+    bool a1_prequantized_per_kb,
     cudaStream_t stream
 ) {
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && !defined(NEFON_HIP_WMMA_GFX12)
-    if (!exl3_moe_pf_w2_iu8_enabled() || exl3_prefill_dev_is_gfx12() || !exl3_mr_wht_i8_epi2_enabled()) {
+    if (!exl3_moe_w2_iu8_bm256_eligible(FF, L, E, grid_u, out_mode, topk_w != nullptr, K)) {
         return false;
     }
     if (!a1_blk_inplace || !num_uniq || !uniq_e || !uniq_cnt || !uniq_base || !uniq_pairs ||
-        !experts_dev || !partials || FF != 4096 || L != 768 || E <= 0 || grid_u <= 0) {
+        !experts_dev || !partials) {
         return false;
     }
-    if (out_mode == 3 && (!topk_w || K <= 0)) return false;
-    if (out_mode < 0 || out_mode > 3) return false;
 
-    const dim3 q_grid(32, static_cast<unsigned>(grid_u));
-    exl3_moe_w2_iu8_bm256_quant_kernel<<<q_grid, 256, 0, stream>>>(
-        a1_blk_inplace, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, E);
-    HF_CUDA_CHECK(cudaPeekAtLastError());
+    if (!a1_prequantized_per_kb) {
+        const dim3 q_grid(32, static_cast<unsigned>(grid_u));
+        exl3_moe_w2_iu8_bm256_quant_kernel<<<q_grid, 256, 0, stream>>>(
+            a1_blk_inplace, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, E);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+    }
 
     const dim3 g_grid(L >> 7, static_cast<unsigned>(grid_u));
+    const auto launch_gemm = [&]<bool INTERLEAVE, bool PER_KB>() {
+        exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB><<<g_grid, 512, 0, stream>>>(
+            reinterpret_cast<const uint8_t*>(a1_blk_inplace),
+            num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+            experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
+            partials, E, out_mode, topk_w, K);
+    };
     if (exl3_mr_wht_i8_interleave_enabled()) {
-        exl3_moe_w2_iu8_bm256_k15_kernel<true><<<g_grid, 512, 0, stream>>>(
-            reinterpret_cast<const uint8_t*>(a1_blk_inplace),
-            num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
-            experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
-            partials, E, out_mode, topk_w, K);
+        if (a1_prequantized_per_kb) launch_gemm.template operator()<true, true>();
+        else                        launch_gemm.template operator()<true, false>();
     } else {
-        exl3_moe_w2_iu8_bm256_k15_kernel<false><<<g_grid, 512, 0, stream>>>(
-            reinterpret_cast<const uint8_t*>(a1_blk_inplace),
-            num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
-            experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
-            partials, E, out_mode, topk_w, K);
+        if (a1_prequantized_per_kb) launch_gemm.template operator()<false, true>();
+        else                        launch_gemm.template operator()<false, false>();
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
     return true;
@@ -7627,7 +7738,7 @@ bool launch_exl3_moe_w2_iu8_bm256(
     (void)uniq_cnt; (void)uniq_base; (void)uniq_pairs; (void)tile_m;
     (void)experts_dev; (void)expert_stride; (void)off_w2_trellis; (void)off_w2_svh;
     (void)partials; (void)FF; (void)L; (void)E; (void)grid_u;
-    (void)out_mode; (void)topk_w; (void)K; (void)stream;
+    (void)out_mode; (void)topk_w; (void)K; (void)a1_prequantized_per_kb; (void)stream;
     return false;
 #endif
 }

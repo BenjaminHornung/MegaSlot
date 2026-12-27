@@ -49,6 +49,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1235,6 +1236,65 @@ inline uint64_t hash_page_key(const PageKey& k) noexcept {
     return detail::splitmix64(a ^ detail::splitmix64(static_cast<uint64_t>(k.page_id) + 0x9E3779B97F4A7C15ULL));
 }
 
+// ---- Part 1 (Astra mflashkv plan, ranks 1-3) policy knobs. All default OFF: every existing caller keeps
+// byte-identical behaviour until the engine opts in. Resolve once at attach time.
+inline bool demand_clock_env_enabled() noexcept {           // NEFON_MFLASHKV_DEMAND_CLOCK (rank 2)
+    const char* e = std::getenv("NEFON_MFLASHKV_DEMAND_CLOCK");
+    return e != nullptr && e[0] != '\0' && e[0] != '0' && e[0] != 'n' && e[0] != 'N' && e[0] != 'f' && e[0] != 'F';
+}
+inline bool ddr5_index_only_env_enabled() noexcept {        // NEFON_MFLASHKV_DDR5_INDEX_ONLY (rank 1; pure DDR5, no NVMe)
+    const char* e = std::getenv("NEFON_MFLASHKV_DDR5_INDEX_ONLY");
+    return e != nullptr && e[0] != '\0' && e[0] != '0' && e[0] != 'n' && e[0] != 'N' && e[0] != 'f' && e[0] != 'F';
+}
+inline float temporal_boost_env() noexcept {                // NEFON_MFLASHKV_TEMPORAL_BOOST (rank 3; 0 = off)
+    const char* e = std::getenv("NEFON_MFLASHKV_TEMPORAL_BOOST");
+    if (e == nullptr || e[0] == '\0') return 0.0f;
+    char* end = nullptr;
+    const double v = std::strtod(e, &end);
+    return (end != e && v >= 0.0 && v <= 1.0) ? static_cast<float>(v) : 0.0f;
+}
+
+// Rank-3 re-rank of an L-4 candidate list against the previous COMMITTED selection of the same (slot, layer).
+// Scan order is score order, so candidate i gets base score (1 - i / n_in); members of the previous committed
+// set receive +bonus. Output is the deduplicated top_p set sorted by page id ascending (the consume contract).
+// Returns the number of ids written. Pure function; no cache state is touched.
+inline std::size_t apply_temporal_boost(
+    const uint32_t* ids_in, std::size_t n_in,
+    const uint32_t* prev_ids, std::size_t n_prev,
+    std::size_t top_p, float bonus, uint32_t* ids_out) noexcept
+{
+    if (ids_in == nullptr || ids_out == nullptr || n_in == 0u || top_p == 0u) return 0u;
+    struct Cand { float score; uint32_t id; };
+    std::vector<Cand> cands;
+    cands.reserve(n_in);
+    std::vector<uint32_t> prev_sorted;
+    if (prev_ids != nullptr && n_prev > 0u && bonus > 0.0f) {
+        prev_sorted.assign(prev_ids, prev_ids + n_prev);
+        std::sort(prev_sorted.begin(), prev_sorted.end());
+    }
+    const float inv_n = 1.0f / static_cast<float>(n_in);
+    std::unordered_set<uint32_t> seen;
+    seen.reserve(n_in * 2u);
+    for (std::size_t i = 0u; i < n_in; ++i) {
+        const uint32_t id = ids_in[i];
+        if (id == kInvalidPageId || !seen.insert(id).second) continue;
+        float sc = 1.0f - static_cast<float>(i) * inv_n;
+        if (!prev_sorted.empty() && std::binary_search(prev_sorted.begin(), prev_sorted.end(), id)) sc += bonus;
+        cands.push_back(Cand{sc, id});
+    }
+    const auto better = [](const Cand& a, const Cand& b) noexcept {
+        return (a.score != b.score) ? (a.score > b.score) : (a.id < b.id);
+    };
+    const std::size_t keep = std::min(top_p, cands.size());
+    if (keep < cands.size()) {
+        std::nth_element(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(keep), cands.end(), better);
+        cands.resize(keep);
+    }
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) noexcept { return a.id < b.id; });
+    for (std::size_t i = 0u; i < cands.size(); ++i) ids_out[i] = cands[i].id;
+    return cands.size();
+}
+
 struct ClockCacheStats {
     uint64_t lookups                = 0u;
     uint64_t hits                   = 0u;
@@ -1249,9 +1309,21 @@ struct ClockCacheStats {
     std::size_t resident_pages      = 0u;
     std::size_t pinned_pages        = 0u;
     std::size_t capacity_pages      = 0u;
+    // Rank 1: true demand vs prediction and blocking-time counters (appended; legacy fields above unchanged).
+    uint64_t demand_hits            = 0u;  // real-query pages actually served from the cache (or oracle-resident)
+    uint64_t demand_misses          = 0u;  // real-query top-P places the cache could not serve
+    uint64_t pred_hits              = 0u;  // L-4 probe keys already resident at issue
+    uint64_t pred_misses            = 0u;  // L-4 probe keys absent at issue (fetch job or index-only skip)
+    uint64_t ddr5_index_only_skips  = 0u;  // redundant 16x240 B page repacks skipped by index-only admission
+    uint64_t io_block_us_sum        = 0u;  // inference-thread us actually blocked in wait_batch (measured)
+    uint64_t io_batches             = 0u;  // wait_batch calls (no-pending waits count with 0 us)
 
     double hit_rate() const noexcept {
         return (lookups == 0u) ? 0.0 : (static_cast<double>(hits) / static_cast<double>(lookups));
+    }
+    double demand_hit_rate() const noexcept {
+        const double d = static_cast<double>(demand_hits) + static_cast<double>(demand_misses);
+        return (d > 0.0) ? static_cast<double>(demand_hits) / d : 0.0;
     }
 };
 
@@ -1301,8 +1373,9 @@ public:
         }
         const uint32_t slot = table_[idx].slot;
         SlotMeta& sm = slots_[slot];
-        sm.ref = 1u;
+        if (pin || !demand_weighted_) sm.ref = 1u;   // demand mode: only a pinning (real) consumer confirms
         if (pin) {
+            if (demand_weighted_) { confirm_page_unlocked(sm); commit_retrieval_unlocked(); }
             if (sm.pin_count == 0u) ++pinned_pages_;
             ++sm.pin_count;
         }
@@ -1312,6 +1385,10 @@ public:
 
     // Reserve (or hit) a 4 KiB-aligned slot for async I/O write directly into cache memory.
     // Returns kInvalidSlot only if cache is full and every resident slot is pinned.
+    // Reserve (or hit) a 4 KiB-aligned slot for async I/O write directly into cache memory.
+    // Returns kInvalidSlot only if cache is full and every resident slot is pinned.
+    // Legacy contract (unchanged): a miss returns the slot with *out_hit=false and the caller queues the
+    // page repack I/O into page_ptr(slot). pred_hits/pred_misses count the L-4 probe outcome (rank 1).
     uint32_t reserve_slot(
         const PageKey& key,
         bool pin,
@@ -1319,25 +1396,97 @@ public:
         bool* out_evicted = nullptr,
         PageKey* out_evicted_key = nullptr) noexcept
     {
+        bool needs_fetch = false;
+        return reserve_impl(key, pin, out_hit, out_evicted, out_evicted_key, /*index_only=*/false, &needs_fetch);
+    }
+
+    // Rank 1 (DDR5 index-only, pure DDR5 with no NVMe tier and no other page-payload consumer): reserve the key
+    // WITHOUT a 16x240 B page repack. Every admission here is payload-less (`index_only`), is scored by the
+    // reselect paths from the MFlashPageIndex centroid only and is skipped by the header-fallback paths
+    // (explicit invalid fallback, never a stale-header read). `*out_needs_fetch` is false for every return of
+    // this call, so the caller must not queue a page read for it. Pins and generation barriers are unchanged.
+    uint32_t reserve_index_only(
+        const PageKey& key,
+        bool pin,
+        bool* out_hit = nullptr,
+        bool* out_needs_fetch = nullptr) noexcept
+    {
+        bool needs_fetch = false;
+        const uint32_t slot = reserve_impl(key, pin, out_hit, nullptr, nullptr, /*index_only=*/true, &needs_fetch);
+        if (out_needs_fetch != nullptr) *out_needs_fetch = (slot != kInvalidSlot) && needs_fetch;
+        return slot;
+    }
+
+    // Rank 1: oracle-style demand accounting for shadow/sampled rows. Every real-query top-P page that is resident
+    // counts a demand hit and is confirmed (ref=1, lfu++); every absent one counts a demand miss. Each call is one
+    // committed retrieval for the lfu half-life.
+    std::size_t record_demand_outcome(
+        uint32_t req_id, uint32_t layer_id, const uint32_t* page_ids, std::size_t n) noexcept
+    {
+        if (page_ids == nullptr || n == 0u) return 0u;
+        std::lock_guard<std::mutex> lk(mtx_);
+        std::size_t hits = 0u;
+        for (std::size_t i = 0u; i < n; ++i) {
+            const std::size_t idx = hash_find_unlocked(PageKey{req_id, layer_id, page_ids[i]});
+            if (idx == kInvalidTableIdx) continue;
+            SlotMeta& sm = slots_[table_[idx].slot];
+            ++hits;                                                    // resident (payload or index-only) = servable
+            if (demand_weighted_) confirm_page_unlocked(sm);
+        }
+        demand_hits_ += static_cast<uint64_t>(hits);
+        demand_misses_ += static_cast<uint64_t>(n - hits);
+        if (demand_weighted_) commit_retrieval_unlocked();
+        return hits;
+    }
+
+    // Rank 2: demand-weighted CLOCK (opt-in). Speculative probes are admitted cold (ref=0, lfu=0); only a confirmed
+    // consumer (`reselect_in_cache_relu_4head` output, `record_demand_outcome` or a pinning lookup) sets ref=1 and
+    // bumps the saturating lfu byte, halved every 64 committed retrievals. pin_count stays in-flight ownership only.
+    void set_demand_weighted(bool on) noexcept { demand_weighted_ = on; }
+    bool demand_weighted() const noexcept { return demand_weighted_; }
+
+    // Rank 1: cache-wide DDR5 index-only mode. While on, plain reserve_slot misses are payload-less admissions and
+    // the issue loop must skip its fetch push (`if (!hit && !cache.ddr5_index_only())`).
+    void set_ddr5_index_only(bool on) noexcept { ddr5_index_only_ = on; }
+    bool ddr5_index_only() const noexcept { return ddr5_index_only_; }
+
+private:
+    struct SlotMeta;
+    uint32_t reserve_impl(
+        const PageKey& key,
+        bool pin,
+        bool* out_hit,
+        bool* out_evicted,
+        PageKey* out_evicted_key,
+        bool index_only,
+        bool* out_needs_fetch) noexcept
+    {
         std::lock_guard<std::mutex> lk(mtx_);
         ++lookups_;
         const std::size_t found = hash_find_unlocked(key);
         if (found != kInvalidTableIdx) {
             const uint32_t slot = table_[found].slot;
             SlotMeta& sm = slots_[slot];
-            sm.ref = 1u;
+            // A payload-mode caller hitting a payload-less entry must repack it: report a miss for I/O purposes.
+            const bool payload_upgrade = (sm.index_only != 0u) && !index_only;
+            if (payload_upgrade) sm.index_only = 0u;
+            if (!demand_weighted_) sm.ref = 1u;
             if (pin) {
                 if (sm.pin_count == 0u) ++pinned_pages_;
                 ++sm.pin_count;
             }
             ++hits_;
-            if (out_hit) *out_hit = true;
+            ++pred_hits_;
+            if (out_hit) *out_hit = !payload_upgrade;
             if (out_evicted) *out_evicted = false;
+            if (out_needs_fetch) *out_needs_fetch = payload_upgrade;
             return slot;
         }
 
         ++misses_;
+        ++pred_misses_;
         if (out_hit) *out_hit = false;
+        if (out_needs_fetch) *out_needs_fetch = !index_only;
 
         uint32_t slot = kInvalidSlot;
         bool evicted = false;
@@ -1347,6 +1496,8 @@ public:
         } else {
             slot = clock_evict_unlocked(out_evicted_key);
             if (slot == kInvalidSlot) {
+                --pred_misses_;
+                if (out_needs_fetch) *out_needs_fetch = false;
                 ++all_pinned_failures_;
                 if (out_evicted) *out_evicted = false;
                 return kInvalidSlot;
@@ -1357,16 +1508,31 @@ public:
         SlotMeta& sm = slots_[slot];
         sm.key = key;
         sm.valid = 1u;
-        sm.ref = 1u;
+        sm.ref = demand_weighted_ ? 0u : 1u;   // demand mode: speculative admission is cold
+        sm.lfu = 0u;
+        sm.index_only = index_only ? 1u : 0u;
         sm.pin_count = pin ? 1u : 0u;
         if (pin) ++pinned_pages_;
         rl_list_insert_unlocked(slot);
         hash_insert_unlocked(key, hash_page_key(key), slot);
         ++resident_pages_;
         ++inserts_;
+        if (index_only) ++ddr5_index_only_skips_;   // one redundant 16x240 B repack job not issued
         if (out_evicted) *out_evicted = evicted;
         return slot;
     }
+
+    void confirm_page_unlocked(SlotMeta& sm) noexcept {
+        sm.ref = 1u;
+        if (sm.lfu != 255u) ++sm.lfu;
+    }
+    void commit_retrieval_unlocked() noexcept {
+        if ((++commits_ & 63u) == 0u) {           // half-life: 64 committed retrievals (one per consume call)
+            for (auto& s : slots_) s.lfu >>= 1;
+        }
+    }
+
+public:
 
     uint32_t insert_or_update(
         const PageKey& key,
@@ -1429,6 +1595,8 @@ public:
                 hash_erase_unlocked(sm.key);
                 sm.valid = 0u;
                 sm.ref = 0u;
+                sm.lfu = 0u;
+                sm.index_only = 0u;
                 sm.rl_prev = kInvalidSlot;
                 sm.rl_next = kInvalidSlot;
                 free_slots_.push_back(slot);
@@ -1438,6 +1606,7 @@ public:
             }
             rl_heads_.erase(rl_k);
         }
+        temporal_clear_unlocked(req_id, kAllLayers);   // reset/rollback never inherits committed selections
         return removed;
     }
 
@@ -1503,6 +1672,10 @@ public:
                                            : (wh * std::max(0.0f, mu_dot - rad_term));
                     }
                 } else {
+                    if (sm.index_only != 0u) {          // payload-less entry: explicit invalid fallback, never a
+                        slot = sm.rl_next;               // stale-header read
+                        continue;
+                    }
                     const MFlashPageHeader& hdr = pages_[slot].header;
                     for (std::size_t h = 0u; h < 4u; ++h) {
                         const int32_t d_i32 = dot_i8_128(hdr.centroid, qq[h]);
@@ -1537,9 +1710,19 @@ public:
                 ++rescued;
             }
         }
-        if (prefetched_sorted_opt != nullptr) {
+        {
             std::lock_guard<std::mutex> lk(mtx_);
-            reselect_rescued_pages_ += static_cast<uint64_t>(rescued);
+            if (prefetched_sorted_opt != nullptr) reselect_rescued_pages_ += static_cast<uint64_t>(rescued);
+            // Rank 1/2: the real query just consumed these resident pages. Count served vs unserved top-P places
+            // (unserved = min(top_p, active_pages) - served, never below zero) and confirm them for the CLOCK.
+            const std::size_t wanted = std::min(top_p, active_pages);
+            const std::size_t unserved = (wanted > heap.size()) ? (wanted - heap.size()) : 0u;
+            demand_hits_ += static_cast<uint64_t>(heap.size());
+            demand_misses_ += static_cast<uint64_t>(unserved);
+            if (demand_weighted_) {
+                for (const ReselCand& c : heap) confirm_page_unlocked(slots_[c.slot]);
+                commit_retrieval_unlocked();
+            }
         }
         if (out_rescued_opt != nullptr) *out_rescued_opt = rescued;
         return heap.size();
@@ -1593,6 +1776,10 @@ public:
                 if (index_opt != nullptr && pid < index_opt->num_pages()) {
                     sc = index_opt->score_page(pid, qq, radius_alpha);
                 } else {
+                    if (sm.index_only != 0u) {          // payload-less entry: explicit invalid fallback
+                        slot = sm.rl_next;
+                        continue;
+                    }
                     const MFlashPageHeader& hdr = pages_[slot].header;
                     const int32_t d_i32 = dot_i8_128(hdr.centroid, qq);
                     sc = static_cast<float>(d_i32) * (qsc * hdr.centroid_scale) + qn_alpha * hdr.centroid_radius;
@@ -1648,7 +1835,129 @@ public:
         s.resident_pages = resident_pages_;
         s.pinned_pages = pinned_pages_;
         s.capacity_pages = capacity_;
+        s.demand_hits = demand_hits_;
+        s.demand_misses = demand_misses_;
+        s.pred_hits = pred_hits_;
+        s.pred_misses = pred_misses_;
+        s.ddr5_index_only_skips = ddr5_index_only_skips_;
+        // io_block_us_sum / io_batches are measured by AsyncPrefetchQueue::wait_batch; copy them in here when the
+        // caller owns the queue (see MFlashKvRuntime::stats()), or read AsyncQueueStats directly.
+        s.io_block_us_sum = io_block_us_sum_ext_;
+        s.io_batches = io_batches_ext_;
         return s;
+    }
+
+    // Rank 1: publish the queue's measured blocking totals so a single stats() call carries all seven counters.
+    void set_io_block_totals(uint64_t io_block_us_sum, uint64_t io_batches) noexcept {
+        io_block_us_sum_ext_ = io_block_us_sum;
+        io_batches_ext_ = io_batches;
+    }
+
+    // ---- Rank 3: temporal persistence -------------------------------------------------------------
+    // Per-(slot, layer) previous-COMMITTED top-P page set: kTemporalPrevMax uint32 ids (512 B per (slot, layer),
+    // 4 KiB per slot at 8 layers). Only committed selections enter it; speculative probes and rejected drafts
+    // never do. Cleared on reset (evict_request), rollback/truncation and rearm via temporal_clear().
+    static constexpr std::size_t kTemporalPrevMax = 128u;
+    static constexpr uint32_t kAllLayers = 0xFFFFFFFFu;
+
+    bool temporal_configure(uint32_t max_req_slots, uint32_t max_layers) {
+        const uint32_t layers = std::max(1u, max_layers);
+        const uint32_t slots = std::max(1u, max_req_slots);
+        const std::size_t n = static_cast<std::size_t>(slots) * static_cast<std::size_t>(layers);
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!temporal_ids_.empty()) return temporal_layers_ == layers && temporal_slots_ == slots;   // configured
+        temporal_layers_ = layers;
+        temporal_slots_ = slots;
+        temporal_ids_.assign(n * kTemporalPrevMax, 0u);
+        temporal_n_.assign(n, 0u);
+        return true;
+    }
+
+    void temporal_clear(uint32_t req_id, uint32_t layer_id = kAllLayers) noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        temporal_clear_unlocked(req_id, layer_id);
+    }
+
+    // Record the COMMITTED selection of one retrieval. Dedups, caps at kTemporalPrevMax, returns the stored count.
+    std::size_t temporal_record_committed(
+        uint32_t req_id, uint32_t layer_id, const uint32_t* page_ids, std::size_t n) noexcept {
+        if (page_ids == nullptr || n == 0u) return 0u;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (temporal_ids_.empty() || req_id >= temporal_slots_ || layer_id >= temporal_layers_) return 0u;
+        uint32_t* dst = temporal_ids_.data() +
+            (static_cast<std::size_t>(req_id) * temporal_layers_ + layer_id) * kTemporalPrevMax;
+        std::size_t out = 0u;
+        for (std::size_t i = 0u; i < n && out < kTemporalPrevMax; ++i) {
+            const uint32_t id = page_ids[i];
+            if (id == kInvalidPageId) continue;
+            if (std::find(dst, dst + out, id) != dst + out) continue;
+            dst[out++] = id;
+        }
+        temporal_n_[static_cast<std::size_t>(req_id) * temporal_layers_ + layer_id] = static_cast<uint8_t>(out);
+        return out;
+    }
+
+    // Previous committed set of (req_id, layer_id). Returns the count; out_ids points into cache storage and is
+    // valid until the next mutating call (copy it if you keep it).
+    std::size_t temporal_prev(uint32_t req_id, uint32_t layer_id, const uint32_t*& out_ids) const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        out_ids = nullptr;
+        if (temporal_ids_.empty() || req_id >= temporal_slots_ || layer_id >= temporal_layers_) return 0u;
+        const std::size_t base = (static_cast<std::size_t>(req_id) * temporal_layers_ + layer_id) * kTemporalPrevMax;
+        out_ids = temporal_ids_.data() + base;
+        return temporal_n_[static_cast<std::size_t>(req_id) * temporal_layers_ + layer_id];
+    }
+
+    // Targeted warm seed after a cold reset/restore: map COMMITTED token ids of the last causal row to pages
+    // (tok/16), dedup, reject partial pages (< 16 selected tokens), rank by token count desc then page id asc,
+    // cap at top_p, admit them speculatively as payload-less (index-only) entries with ref=0 and no I/O job, and
+    // install them as the slot/layer's previous committed set. Returns the number of pages seeded.
+    std::size_t seed_from_committed_tokens(
+        uint32_t req_id,
+        uint32_t layer_id,
+        const int32_t* committed_tokens,
+        std::size_t n_tokens,
+        std::size_t top_p,
+        uint32_t* out_seeded_ids = nullptr) noexcept
+    {
+        if (committed_tokens == nullptr || n_tokens == 0u || top_p == 0u) return 0u;
+        struct Seed { uint32_t count; uint32_t page; };
+        std::vector<uint32_t> pages;
+        pages.reserve(n_tokens);
+        for (std::size_t i = 0u; i < n_tokens; ++i) {
+            const int64_t t = static_cast<int64_t>(committed_tokens[i]);
+            if (t < 0) continue;
+            pages.push_back(static_cast<uint32_t>(t) / static_cast<uint32_t>(kTokensPerPage));
+        }
+        std::sort(pages.begin(), pages.end());
+        std::vector<Seed> seeds;
+        for (std::size_t i = 0u; i < pages.size();) {
+            std::size_t j = i + 1u;
+            while (j < pages.size() && pages[j] == pages[i]) ++j;
+            seeds.push_back(Seed{static_cast<uint32_t>(j - i), pages[i]});
+            i = j;
+        }
+        std::vector<uint32_t> ids;
+        ids.reserve(std::min(top_p, seeds.size()));
+        std::sort(seeds.begin(), seeds.end(), [](const Seed& a, const Seed& b) noexcept {
+            return (a.count != b.count) ? (a.count > b.count) : (a.page < b.page);
+        });
+        for (const Seed& s : seeds) {
+            if (s.count < static_cast<uint32_t>(kTokensPerPage)) continue;   // partial page: reject
+            if (ids.size() >= top_p) break;
+            ids.push_back(s.page);
+        }
+        if (ids.empty()) return 0u;
+        for (const uint32_t pg : ids) {
+            bool needs_fetch = false;
+            (void)reserve_impl(PageKey{req_id, layer_id, pg}, /*pin=*/false, nullptr, nullptr, nullptr,
+                               /*index_only=*/true, &needs_fetch);
+        }
+        (void)temporal_record_committed(req_id, layer_id, ids.data(), ids.size());
+        if (out_seeded_ids != nullptr) {
+            for (std::size_t i = 0u; i < ids.size(); ++i) out_seeded_ids[i] = ids[i];
+        }
+        return ids.size();
     }
 
 private:
@@ -1668,6 +1977,8 @@ private:
         uint32_t rl_next   = kInvalidSlot;
         uint8_t  valid     = 0u;
         uint8_t  ref       = 0u;
+        uint8_t  lfu       = 0u;    // rank 2: saturating confirmed-use count (demand-weighted CLOCK only)
+        uint8_t  index_only = 0u;   // rank 1: payload-less admission; scored from MFlashPageIndex, never from header
     };
 
     static uint64_t make_rl_key(uint32_t req_id, uint32_t layer_id) noexcept {
@@ -1746,6 +2057,9 @@ private:
 
     uint32_t clock_evict_unlocked(PageKey* out_evicted_key) noexcept {
         // Two full sweeps cover ref=1 -> ref=0 -> evict; fail closed if all pinned.
+        // Demand-weighted mode additionally skips confirmed pages while lfu > 0 (extra second-chance passes);
+        // lfu decays globally every 64 committed retrievals, so protection is bounded in time, and a final
+        // unpinned fallback makes eviction terminate in O(capacity) even if every page were protected.
         const std::size_t max_steps = capacity_ * 2u;
         for (std::size_t step = 0u; step < max_steps; ++step) {
             const uint32_t slot = static_cast<uint32_t>(clock_hand_);
@@ -1756,19 +2070,46 @@ private:
                 ++pin_skips_;
                 continue;
             }
+            if (demand_weighted_ && sm.lfu > 0u) continue;
             if (sm.ref != 0u) {
                 sm.ref = 0u;
                 continue;
             }
-            if (out_evicted_key != nullptr) *out_evicted_key = sm.key;
-            rl_list_remove_unlocked(slot);
-            hash_erase_unlocked(sm.key);
-            sm.valid = 0u;
-            --resident_pages_;
-            ++evictions_;
-            return slot;
+            return evict_slot_unlocked(slot, out_evicted_key);
+        }
+        if (demand_weighted_) {
+            for (std::size_t step = 0u; step < capacity_; ++step) {
+                const uint32_t slot = static_cast<uint32_t>(clock_hand_);
+                clock_hand_ = (clock_hand_ + 1u) % capacity_;
+                SlotMeta& sm = slots_[slot];
+                if (sm.valid && sm.pin_count == 0u) return evict_slot_unlocked(slot, out_evicted_key);
+            }
         }
         return kInvalidSlot;
+    }
+
+    uint32_t evict_slot_unlocked(uint32_t slot, PageKey* out_evicted_key) noexcept {
+        SlotMeta& sm = slots_[slot];
+        if (out_evicted_key != nullptr) *out_evicted_key = sm.key;
+        rl_list_remove_unlocked(slot);
+        hash_erase_unlocked(sm.key);
+        sm.valid = 0u;
+        sm.lfu = 0u;
+        sm.index_only = 0u;
+        --resident_pages_;
+        ++evictions_;
+        return slot;
+    }
+
+    void temporal_clear_unlocked(uint32_t req_id, uint32_t layer_id) noexcept {
+        if (temporal_ids_.empty() || req_id >= temporal_slots_) return;
+        const std::size_t base = static_cast<std::size_t>(req_id) * temporal_layers_;
+        if (layer_id == kAllLayers) {
+            std::fill(temporal_n_.begin() + static_cast<std::ptrdiff_t>(base),
+                      temporal_n_.begin() + static_cast<std::ptrdiff_t>(base + temporal_layers_), 0u);
+            return;
+        }
+        if (layer_id < temporal_layers_) temporal_n_[base + layer_id] = 0u;
     }
 
     std::size_t                       capacity_ = 0u;
@@ -1793,6 +2134,21 @@ private:
     uint64_t                          reselect_calls_ = 0u;
     uint64_t                          reselect_scored_pages_ = 0u;
     uint64_t                          reselect_rescued_pages_ = 0u;
+    // ---- Part 1 (ranks 1-3) state; zero effect while the opt-in policies are off ----
+    bool                              demand_weighted_ = false;
+    bool                              ddr5_index_only_ = false;
+    uint64_t                          commits_ = 0u;              // committed retrievals (lfu half-life clock)
+    uint64_t                          demand_hits_ = 0u;
+    uint64_t                          demand_misses_ = 0u;
+    uint64_t                          pred_hits_ = 0u;
+    uint64_t                          pred_misses_ = 0u;
+    uint64_t                          ddr5_index_only_skips_ = 0u;
+    uint64_t                          io_block_us_sum_ext_ = 0u;   // published from AsyncPrefetchQueue
+    uint64_t                          io_batches_ext_ = 0u;
+    std::vector<uint32_t>             temporal_ids_;              // [slot][layer][kTemporalPrevMax]
+    std::vector<uint8_t>              temporal_n_;                // [slot][layer]
+    uint32_t                          temporal_slots_ = 0u;
+    uint32_t                          temporal_layers_ = 0u;
 };
 
 // ============================================================================
@@ -2032,6 +2388,7 @@ struct PrefetchWaitResult {
     double      avg_io_us        = 0.0;
     double      wall_us          = 0.0;
     double      exposed_stall_us = 0.0;
+    double      block_us         = 0.0;   // rank 1: measured time the caller blocked in wait_batch
 };
 
 struct AsyncQueueStats {
@@ -2043,6 +2400,9 @@ struct AsyncQueueStats {
     double   total_exposed_us     = 0.0;
     double   max_wall_us          = 0.0;
     double   max_exposed_us       = 0.0;
+    // Rank 1: measured inference-thread blocking (replaces the fixed 1,200 us proxy for the blocking question).
+    uint64_t io_block_us_sum      = 0u;   // total us the calling thread spent inside wait_batch
+    uint64_t io_batches           = 0u;   // wait_batch calls (a no-pending wait counts with 0 us)
 };
 
 class AsyncPrefetchQueue {
@@ -2111,6 +2471,7 @@ public:
     {
         PrefetchWaitResult wr{};
         if (!handle) return wr;
+        const auto t_wait = std::chrono::steady_clock::now();
         if (handle->total_pages > 0u && handle->pending.load(std::memory_order_acquire) > 0u) {
             std::unique_lock<std::mutex> lk(handle->done_mtx);
             handle->done_cv.wait(lk, [&]() {
@@ -2126,6 +2487,7 @@ public:
         const double io_us = static_cast<double>(handle->sum_io_ns.load(std::memory_order_relaxed)) * 1e-3;
         wr.avg_io_us = (handle->total_pages > 0u) ? (io_us / static_cast<double>(handle->total_pages)) : 0.0;
         wr.exposed_stall_us = std::max(0.0, wr.wall_us - window_budget_us);
+        wr.block_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_wait).count();
 
         {
             std::lock_guard<std::mutex> lk(stats_mtx_);
@@ -2134,6 +2496,8 @@ public:
             total_io_us_ += io_us;
             total_wall_us_ += wr.wall_us;
             total_exposed_us_ += wr.exposed_stall_us;
+            io_block_us_sum_ += static_cast<uint64_t>(wr.block_us);
+            ++io_batches_;
             if (wr.wall_us > max_wall_us_) max_wall_us_ = wr.wall_us;
             if (wr.exposed_stall_us > max_exposed_us_) max_exposed_us_ = wr.exposed_stall_us;
         }
@@ -2155,6 +2519,8 @@ public:
             s.total_exposed_us = total_exposed_us_;
             s.max_wall_us = max_wall_us_;
             s.max_exposed_us = max_exposed_us_;
+            s.io_block_us_sum = io_block_us_sum_;
+            s.io_batches = io_batches_;
         }
         return s;
     }
@@ -2207,6 +2573,8 @@ private:
     double                  total_exposed_us_ = 0.0;
     double                  max_wall_us_ = 0.0;
     double                  max_exposed_us_ = 0.0;
+    uint64_t                io_block_us_sum_ = 0u;   // stats_mtx_-guarded
+    uint64_t                io_batches_      = 0u;
 };
 
 // ============================================================================
@@ -2927,7 +3295,7 @@ public:
                 true, &hit);
             if (slot == kInvalidSlot) continue;
             out_pin_slots.push_back(slot);
-            if (!hit) {
+            if (!hit && !cache_->ddr5_index_only()) {   // rank 1: DDR5 index-only skips the page repack job
                 out_fetch_ids.push_back(out_pref_ids[i]);
                 out_fetch_dsts.push_back(cache_->page_ptr(slot));
             }
@@ -2936,6 +3304,20 @@ public:
             return {};
         }
         return ioq_->submit_batch(out_fetch_ids.data(), out_fetch_dsts.data(), out_fetch_ids.size(), read_fn);
+    }
+
+    // Rank 1: one struct with all seven counters. Cache counters come from the page cache; the measured blocking
+    // totals come from the queue's wait_batch and are also published into the cache for a plain cache.stats() read.
+    ClockCacheStats stats() const noexcept {
+        ClockCacheStats s{};
+        if (cache_ != nullptr) s = cache_->stats();
+        if (ioq_ != nullptr) {
+            const AsyncQueueStats q = ioq_->stats();
+            s.io_block_us_sum = q.io_block_us_sum;
+            s.io_batches = q.io_batches;
+            cache_->set_io_block_totals(q.io_block_us_sum, q.io_batches);
+        }
+        return s;
     }
 
 private:
