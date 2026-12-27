@@ -337,6 +337,32 @@ if(BUILD_TESTING)
     target_include_directories(test_v4_nested_adapter_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME v4_nested_adapter_cpu COMMAND test_v4_nested_adapter_cpu)
 
+    # Wave-56 V4-Full-Speed plan/prefix-cache CPU plans (header-only, HIP-free).
+    add_executable(test_v4_prefix_cache_cpu tests/test_v4_prefix_cache_cpu.cpp)
+    target_include_directories(test_v4_prefix_cache_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME v4_prefix_cache_cpu COMMAND test_v4_prefix_cache_cpu)
+
+    add_executable(test_v4_seg8m_sb_plan_cpu tests/test_v4_seg8m_sb_plan_cpu.cpp)
+    target_include_directories(test_v4_seg8m_sb_plan_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME v4_seg8m_sb_plan_cpu COMMAND test_v4_seg8m_sb_plan_cpu)
+
+    add_executable(test_v4_batch_gdp_plan_cpu tests/test_v4_batch_gdp_plan_cpu.cpp)
+    target_include_directories(test_v4_batch_gdp_plan_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME v4_batch_gdp_plan_cpu COMMAND test_v4_batch_gdp_plan_cpu)
+
+    # Wave-56 Phase-A Omni inputs_embeds Stage-1 CPU contract (SHM wire, validation, Hash128 identity, JSON walkers).
+    # Needs third_party for nlohmann json.hpp (nemochonk_omni_shm.hpp reuses the host SHA-256 in nemochonk_memory_algebra_100m.hpp).
+    add_executable(test_omni_inputs_embeds_cpu tests/test_omni_inputs_embeds_cpu.cpp)
+    target_include_directories(test_omni_inputs_embeds_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME omni_inputs_embeds_cpu COMMAND test_omni_inputs_embeds_cpu)
+
+    # Wave-56 MQA hot/cold flash sparse blueprint CPU checks (header-only, HIP-free).
+    add_executable(test_mqa_hot_cold_cpu tests/test_mqa_hot_cold_cpu.cpp)
+    target_include_directories(test_mqa_hot_cold_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME mqa_hot_cold_cpu COMMAND test_mqa_hot_cold_cpu)
+
     # Strata/PolyStrata agent serving: exact-prefix reasoning restoration, message-boundary
     # checkpoints, Anthropic cache_control breakpoints, non-evicting warm-up guard (CPU).
     add_executable(test_poly_serving_prefix tests/test_poly_serving_prefix.cpp)
@@ -1257,6 +1283,36 @@ if(BUILD_TESTING)
     endif()
     target_link_libraries(test_causal_bucket_indexer_unit PRIVATE Threads::Threads)
     add_test(NAME test_causal_bucket_indexer_unit COMMAND test_causal_bucket_indexer_unit)
+
+    # CPU-only: CH-DSG (ContextByteTrie + LiveByteSAM) & LiveTokenSAM SpecDec suite.
+    add_executable(test_ch_dsg_sam_cpu tests/test_ch_dsg_sam_cpu.cpp)
+    target_include_directories(test_ch_dsg_sam_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_ch_dsg_sam_cpu COMMAND test_ch_dsg_sam_cpu)
+
+    # CPU-only: Wave-57B mixed-rank per-module LoRA scaling & INT8 cassette loader parity.
+    add_executable(test_cassette_mixed_rank_and_int8_cpu
+        tests/test_cassette_mixed_rank_and_int8_cpu.cpp
+        csrc/nemochonk/nemochonk_lora.cpp)
+    target_include_directories(test_cassette_mixed_rank_and_int8_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_link_libraries(test_cassette_mixed_rank_and_int8_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_cassette_mixed_rank_and_int8_cpu COMMAND test_cassette_mixed_rank_and_int8_cpu)
+
+    # CPU-only: Wave-57B atomic tool-pin Block-0 prefix stability across multi-round tool turns.
+    add_executable(test_atomic_tool_pin_prefix_stability_cpu
+        tests/test_atomic_tool_pin_prefix_stability_cpu.cpp)
+    target_include_directories(test_atomic_tool_pin_prefix_stability_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_atomic_tool_pin_prefix_stability_cpu COMMAND test_atomic_tool_pin_prefix_stability_cpu)
+
+    # CPU-only: Wave-58 T-WMMA-PKB128, DH16+256 OOV Symbol Graft & parent[8] GDP-H3 tree-verify math.
+    add_executable(test_twmma_pkb128_and_dh16_graft_cpu
+        tests/test_twmma_pkb128_and_dh16_graft_cpu.cpp)
+    target_include_directories(test_twmma_pkb128_and_dh16_graft_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_twmma_pkb128_and_dh16_graft_cpu COMMAND test_twmma_pkb128_and_dh16_graft_cpu)
 
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)

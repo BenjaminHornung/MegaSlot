@@ -24,6 +24,7 @@
 #include "nemochonk_router_thermo.hpp"
 #include "nemochonk_tool_schema_index.hpp"
 #include "nemochonk_v4_nested_adapter.cuh"
+#include "nemochonk_v4_prefix_cache.hpp"
 #include "safetensors_loader.hpp"
 #include "session_parking.hpp"
 
@@ -1022,6 +1023,8 @@ private:
         bool lora_batch_active = false;
         bool has_lora_think_ptr = false;
         uint32_t mb_lora_mask = 0; // per-microbatch active bitmask in superbatch mode
+        uint64_t v4_class_hi = 0;  // W56B: V4 adapter/mode isolation
+        uint64_t v4_class_lo = 0;
         uint64_t last_use = 0;
     };
     static constexpr int PREFILL_CHUNK_GRAPH_CACHE_SLOTS = 32;
@@ -1132,19 +1135,19 @@ private:
         }
     }
     inline bool slot0_slot_active(int slot) const noexcept {
-        if (!has_slot0_ || slot0_alpha_ <= 0.0f || slot < 0) return false;
+        if (in_v4_micro_m2_ || !has_slot0_ || slot0_alpha_ <= 0.0f || slot < 0) return false;
         if (static_cast<size_t>(slot) >= host_slot0_table_.size()) return false;
         const auto& desc = host_slot0_table_[static_cast<size_t>(slot)];
         return desc.rank > 0 && desc.scale != 0.0f;
     }
     inline bool slot1_slot_active(int slot) const noexcept {
-        if (!has_slot1_ || slot < 0) return false;
+        if (in_v4_micro_m2_ || !has_slot1_ || slot < 0) return false;
         if (static_cast<size_t>(slot) >= host_slot1_table_.size()) return false;
         const auto& desc = host_slot1_table_[static_cast<size_t>(slot)];
         return desc.rank > 0 && desc.scale != 0.0f;
     }
     inline bool slot2_slot_active(int slot) const noexcept {
-        if (!has_runtime_lora_ || !lora_batch_active_ || slot < 0) return false;
+        if (in_v4_micro_m2_ || !has_runtime_lora_ || !lora_batch_active_ || slot < 0) return false;
         if (active_runtime_lora_idx_ <= 0 ||
             static_cast<size_t>(active_runtime_lora_idx_) >= host_lora_slot_tables_.size()) {
             return false;
@@ -1155,8 +1158,9 @@ private:
         return desc.rank > 0 && desc.scale != 0.0f;
     }
     inline bool runtime_lora_effective_active() const noexcept {
-        return (has_slot0_ && slot0_alpha_ > 0.0f) || has_slot1_ ||
-               (has_runtime_lora_ && lora_batch_active_);
+        return !in_v4_micro_m2_ &&
+               ((has_slot0_ && slot0_alpha_ > 0.0f) || has_slot1_ ||
+                (has_runtime_lora_ && lora_batch_active_));
     }
     inline int current_lora_graph_variant() const noexcept {
         const int s0 = (has_slot0_ && slot0_alpha_ > 0.0f) ? 1 : 0;
@@ -1165,7 +1169,11 @@ private:
             ? ((1 + active_runtime_lora_idx_) << 2)
             : 0;
         const int v4 = v4_loop_enabled_
-            ? (((v4_k_micro_ & 0x7) << 16) | ((static_cast<int>(v4_m2_ffn_mode_) & 0x7) << 19))
+            ? (((v4_k_micro_ & 0x7) << 16) |
+               ((static_cast<int>(v4_m2_ffn_mode_) & 0x7) << 19) |
+               ((wide_res_fp24_ ? 1 : 0) << 22) |
+               ((v4_micro_skip_tau_ > 0.0f ? 1 : 0) << 23) |
+               ((static_cast<int>(v4_prefill_m2_ffn_mode_) & 0x7) << 24))
             : 0;
         return s0 | s1 | s2 | v4;
     }
@@ -1198,7 +1206,7 @@ private:
                 active_lora_row_think_flags_, /*d_early_stop=*/nullptr);
             return;
         }
-        if ((int(s0) + int(s1) + int(s2)) >= 2 &&
+        if ((int(s0) + int(s1) + int(s2)) >= 1 &&
             lora_fused_multislot_enabled() &&
             lora_coalesced_mtiled_enabled() &&
             (!s2 || d_slot2_active_table_ptr_ != nullptr))
@@ -1270,7 +1278,7 @@ private:
                 active_lora_row_think_flags_, /*d_early_stop=*/nullptr);
             return;
         }
-        if ((int(s0) + int(s1) + int(s2)) >= 2 &&
+        if ((int(s0) + int(s1) + int(s2)) >= 1 &&
             lora_fused_multislot_enabled() &&
             lora_coalesced_mtiled_enabled() &&
             (!s2 || d_slot2_active_table_ptr_ != nullptr))
@@ -1548,11 +1556,20 @@ private:
         v4_nested::M2FfnMode v4_ffn_override = v4_nested::M2FfnMode::Full,
         int v4_capture_routes_slot = -1,
         int v4_reuse_routes_slot = -1);
+    // W56B: merged parameter set. The batch-packet group comes from the B=1..4 decode/verify
+    // pack; use_seg8m_pair_graphs / m2_ffn_override come from the 8M-segment-graph + superbatch
+    // pack. Both groups are defaulted, so every pre-existing call site is unchanged.
     void run_v4_pair_micro_loop(
         int b, int M, int past_len, bool save_spec_hist,
         bool dsa_use_dpos, bool dsa_sparse_mode, bool dsa_use_hist11, int dsa_mqa_splits,
         const float* next_r1, const float* next_nw1, float* next_out1,
-        const float* next_r2, const float* next_nw2, float* next_out2);
+        const float* next_r2, const float* next_nw2, float* next_out2,
+        const BatchDecodePacket* d_batch_pkt = nullptr,
+        int batch_prefix_k = 0,
+        int batch_max_suf_append = 0,
+        int batch_max_row_len = 0,
+        bool use_seg8m_pair_graphs = false,
+        int m2_ffn_override = -1);
     void run_block_superbatch(
         int b, int M_wide, int S, int past_len, int next_dsa_qo,
         bool first_chunk_already_read = false,
@@ -1560,6 +1577,7 @@ private:
         const float* next_r2 = nullptr, const float* next_nw2 = nullptr, float* next_out2 = nullptr,
         bool* did_fuse_next_read = nullptr, SbPhase phase = SbPhase::All);
     BatchGdpDeltaOut batch_gdp_delta_for_layer(int gdp_ordinal) const noexcept;
+    BatchGdpDeltaOut v4_batch_gdp_delta_for_pair(int pair_slot) const noexcept;
     void release_batch_mtp_buffers() noexcept;
     void forward_prefill_superbatch(
         const int64_t* tokens,
@@ -1688,6 +1706,8 @@ private:
     std::vector<RuntimeLoRASlotDesc> host_slot0_table_;
     RuntimeLoRASlotDesc* d_slot0_slots_ = nullptr;
     __nv_bfloat16* d_slot0_weights_ = nullptr;
+    bool slot0_outside_arena_ = false;
+    bool slot1_outside_arena_ = false;
 
     bool has_slot1_ = false;
     std::string slot1_name_;
@@ -2455,6 +2475,7 @@ private:
     size_t prefix_state_bytes_budget_ = 0;
     size_t kv_block_payload_bytes_ = 0;
     size_t state_payload_bytes_ = 0;
+    size_t base_state_payload_bytes_ = 0;
     bool has_rolling_decode_ckpt_ = false;
     Hash128 rolling_decode_hash_{};
     int rolling_decode_pos_ = 0;
@@ -2573,14 +2594,30 @@ private:
     bool eg_looper_enabled_ = false;
     std::unique_ptr<eg_looper::EgLooperController> eg_looper_;
     std::vector<float> eg_looper_w_host_;
-    // Wave-47A: V4-Nested-Exact 2x1 (0 B allocated when NEFON_V4_K_MICRO == 1; outside arena_).
+    // Wave-47A/56B: V4-Nested-Exact 2x1 + FP24 / B=1..4 / Halt / MicroSkip / PrefixCache.
+    // (0 B allocated when NEFON_V4_K_MICRO == 1; all of it lives outside arena_.)
+    static bool v4_requested_early() noexcept;
     void init_v4_nested_if_enabled();
     void release_v4_nested() noexcept;
+    void mirror_v4_m2_gdp_from_m1(int slot = 0);
     bool v4_loop_enabled_ = false;
+    bool v4_prefix_cache_enabled_ = true;
     int v4_k_micro_ = 1;
+    int v4_prefill_tail_tokens_ = 0;
+    bool v4_prefill_k1_bypass_ = false;
+    bool in_v4_micro_m2_ = false;
     v4_nested::M2FfnMode v4_m2_ffn_mode_ = v4_nested::M2FfnMode::Full;
+    v4_nested::M2FfnMode v4_prefill_m2_ffn_mode_ = v4_nested::M2FfnMode::Full;
+    float v4_halt_tau_ = 0.0f;
+    float v4_micro_skip_tau_ = 0.0f;
     v4_nested::V4MicroBankDevice v4_bank_micro_{};
+    // Optional PostHocHaltHead device weights (null unless the adapter carries them).
+    void* d_v4_halt_base_ = nullptr;
+    size_t v4_halt_bytes_ = 0;
+    v4_nested::HaltHeadView v4_halt_dev_{};
+    uint8_t* d_v4_micro_skip_flags_ = nullptr;
     std::string v4_cache_class_id_;
+    uint64_t v4_cache_class_id_u64_ = 0;
     Hash128 v4_cache_class_hash_{};
     float* d_v4_gdp_state_ = nullptr;
     float* d_v4_gdp_conv_state_ = nullptr;
@@ -2593,6 +2630,15 @@ private:
     int32_t* d_v4_m1_topk_ids_ = nullptr;
     float* d_v4_m1_topk_w_ = nullptr;
     int v4_scratch_rows_ = 0;
+    // Dedicated 8-pair m2 Batch-MTP delta slab (never aliases the canonical idle ring or WY shadow).
+    uint8_t* d_v4_batch_gdp_delta_slab_ = nullptr;
+    size_t v4_batch_gdp_delta_slab_bytes_ = 0;
+    size_t v4_batch_gdp_delta_layer_bytes_ = 0;
+    size_t v4_batch_gdp_delta_kn_off_ = 0;
+    size_t v4_batch_gdp_delta_dv_off_ = 0;
+    size_t v4_batch_gdp_delta_g_off_ = 0;
+    size_t v4_batch_gdp_delta_qkv_off_ = 0;
+    int v4_batch_gdp_delta_max_drafts_ = 0;
     int longctx_8m_l3_mode_ = 0; // 0=off, 1=vcache, 2=hashneedle, 3=hybrid
     std::unique_ptr<longctx_8m_hub::LongCtx8MHub> longctx_8m_hub_;
     std::vector<int32_t> longctx_8m_tok_i32_;
@@ -2741,20 +2787,70 @@ private:
         int start = 0; // inclusive
         int end = 0;   // exclusive
     };
-    struct Seg8mGraphEntry {
+    // W56B: equality is structural. active_slot is GONE from the key on purpose -- seg8m is now
+    // restricted to M <= min(verify_buf_rows_, 8), where can_run_wy_wmma (M >= 32) never fires and
+    // every GDP kernel reads d_gdp_ring_slot_ / d_gdp_wy_committed_idx_ through a device pointer.
+    // So the ring slot is never baked into a capture, and one graph serves all ring rotations.
+    struct Seg8mGraphKey {
         int seg_idx = -1;
         int M = 0;
-        int active_slot = 0;
         bool save_spec_hist = false;
+        int lora_variant = 0;
+        bool has_think_ptr = false;
+        bool wide_res_fp24 = false;
+        bool has_decensor = false;
+        bool decensor_in_think = false;
+        bool v4_enabled = false;
+        uint64_t decensor_hi = 0;
+        uint64_t decensor_lo = 0;
+        uint64_t v4_class_hi = 0;
+        uint64_t v4_class_lo = 0;
+        const void* streams_ptr = nullptr;
+        const void* streams_hi_ptr = nullptr;
+        const void* streams_lo_ptr = nullptr;
+        bool operator==(const Seg8mGraphKey&) const = default;
+    };
+    struct Seg8mGraphEntry {
+        Seg8mGraphKey key{};
+        cudaGraphExec_t exec = nullptr;
+    };
+    struct Seg8mV4PairGraphKey {
+        int pair_slot = -1;   // 0..7
+        int stage = -1;       // 0=Gdp1, 1=Mid(P+K1+Gdp2), 2=Post(K2+NextRead)
+        int M = 0;
+        bool save_spec_hist = false;
+        int m2_ffn_mode = 0;
+        int lora_variant = 0;
+        bool has_think_ptr = false;
+        bool wide_res_fp24 = false;
+        bool has_decensor = false;
+        bool decensor_in_think = false;
+        uint64_t decensor_hi = 0;
+        uint64_t decensor_lo = 0;
+        uint64_t v4_class_hi = 0;
+        uint64_t v4_class_lo = 0;
+        const void* next_r1 = nullptr;
+        const void* next_r2 = nullptr;
+        const void* streams_ptr = nullptr;
+        const void* streams_hi_ptr = nullptr;
+        const void* streams_lo_ptr = nullptr;
+        bool operator==(const Seg8mV4PairGraphKey&) const = default;
+    };
+    struct Seg8mV4PairGraphEntry {
+        Seg8mV4PairGraphKey key{};
         cudaGraphExec_t exec = nullptr;
     };
     bool seg8m_graphs_enabled_ = false;
     std::vector<Seg8mBlockRange> seg8m_ranges_;
     std::vector<Seg8mGraphEntry> seg8m_graph_cache_;
+    std::vector<Seg8mV4PairGraphEntry> seg8m_v4_pair_graph_cache_;
     int seg8m_lora_variant_ = -1;
     bool seg8m_has_think_ptr_ = false;
+    Hash128 seg8m_v4_class_hash_{};
     int seg8m_captured_ = 0;
     uint64_t seg8m_launches_ = 0;
+    int seg8m_v4_pair_captured_ = 0;
+    uint64_t seg8m_v4_pair_launches_ = 0;
     bool sb_second_chunk_ready_ = false;
 
     // ---- W31B-3C: Opt-in BF16 QKV output from gdp_4out -> gdp_wy_fused_conv_gates_c16_bf16 (default OFF) ----

@@ -709,7 +709,7 @@ void test_nvme_double_buffer() {
             return tier.read_page(id, out);
         };
         for (uint32_t len : {1u, 2u, count}) {
-            std::memset(actual.data(), 0, len * kPageBytes);
+            std::memset(static_cast<void*>(actual.data()), 0, len * kPageBytes);
             sync_reads = 0;
             auto batch = queue.submit_batch(ids.data(), dst.data(), len, fallback, &tier, 0, count);
             require(queue.wait_batch(batch).pages_failed == 0 && sync_reads == (len == 1 ? 1u : 0u),
@@ -1458,6 +1458,567 @@ void test_io_block_counters() {
                 wr.block_us, wr2.block_us);
 }
 
+// ============================================================================
+// W57: MFlashKV hit-rate upgrades (0% GPU)
+//   L1 telemetry split, L3 slabless index-only region, L2 anchor pre-warm,
+//   L6 ghost/frequency admission, L8 per-(slot, layer) soft floor, L7 temporal window.
+// Every option is opt-in; Test 13 proves the legacy paths are byte-identical while they are off.
+// ============================================================================
+
+std::vector<uint64_t> w57_legacy_counters(const ClockCacheStats& s) {
+    return {s.lookups, s.hits, s.misses, s.inserts, s.evictions, s.pin_skips, s.all_pinned_failures,
+            s.reselect_calls, s.reselect_scored_pages, s.reselect_rescued_pages,
+            static_cast<uint64_t>(s.resident_pages), static_cast<uint64_t>(s.pinned_pages),
+            s.demand_hits, s.demand_misses, s.pred_hits, s.pred_misses, s.ddr5_index_only_skips};
+}
+
+// Test 13: byte-identical legacy behaviour. A default cache, a cache with every W57 option explicitly off, and a
+// cache that turned every option on and off again are driven by the same mixed trace (payload and index-only
+// reserves, lookups, reselect, temporal records, warm seed, reset), in plain and in demand-weighted mode.
+void test_w57_legacy_byte_identical() {
+    constexpr std::size_t kCap = 512u;
+    constexpr std::size_t kPages = 4096u;
+    std::mt19937 rng(577u);
+    MFlashPageIndex idx(kPages);
+    std::vector<float> topics(16u * kIndexDim, 0.0f);
+    build_clustered_index(idx, topics, 16u, rng);
+    alignas(64) float q4[4u * kIndexDim] = {};
+    float w4[4] = {0.4f, 0.3f, 0.2f, 0.1f};
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (std::size_t h = 0u; h < 4u; ++h) {
+        for (std::size_t d = 0u; d < kIndexDim; ++d) q4[h * kIndexDim + d] = nd(rng);
+        normalize_arr(q4 + h * kIndexDim);
+    }
+    std::vector<int32_t> toks(64u);
+    for (std::size_t i = 0u; i < toks.size(); ++i) toks[i] = static_cast<int32_t>(i * 16u);
+
+    const auto drive = [&](MFlashClockPageCache& c) {
+        std::mt19937 rt(77u);
+        std::vector<uint32_t> ids(128u), slots(128u);
+        MFlashKvPage4K page{};
+        page.header.magic = kPageMagic;
+        std::vector<uint64_t> out;
+        for (std::size_t step = 0u; step < 2400u; ++step) {
+            const uint32_t layer = static_cast<uint32_t>((step / 7u) % 2u);
+            const uint32_t pid = (step % 3u == 0u) ? static_cast<uint32_t>(rt() % 400u)
+                                                   : static_cast<uint32_t>(rt() % kPages);
+            bool hit = false;
+            const uint32_t s = c.reserve_slot(PageKey{0u, layer, pid}, /*pin=*/true, &hit);
+            if (s != kInvalidSlot) {
+                if (!hit && (step % 5u) == 0u) {
+                    page.header.page_id = pid;
+                    page.header.layer_id = layer;
+                    std::memcpy(c.page_ptr(s), &page, kPageBytes);
+                }
+                c.unpin(s);
+            }
+            bool needs_fetch = false;
+            (void)c.reserve_index_only(PageKey{1u, layer, pid}, /*pin=*/false, &hit, &needs_fetch);
+            if ((step % 11u) == 0u) {
+                const uint32_t ls = c.lookup_and_pin(PageKey{0u, layer, pid}, /*pin=*/true);
+                if (ls != kInvalidSlot) c.unpin(ls);
+            }
+            if ((step % 16u) == 15u) {
+                for (uint32_t l = 0u; l < 2u; ++l) {
+                    std::size_t rescued = 0u;
+                    const std::size_t n = c.reselect_in_cache_relu_4head(0u, l, q4, w4, &idx, 64u, ids.data(),
+                        slots.data(), 0.10f, nullptr, 0u, &rescued, kPages);
+                    (void)c.temporal_record_committed(0u, l, ids.data(), n);
+                }
+            }
+            if (step == 1200u) (void)c.evict_request(1u);
+            if (step == 1800u) {
+                c.temporal_clear(0u, 1u);
+                (void)c.seed_from_committed_tokens(0u, 0u, toks.data(), toks.size(), 16u);
+            }
+        }
+        out = w57_legacy_counters(c.stats());
+        for (uint32_t req = 0u; req < 2u; ++req) {
+            for (uint32_t l = 0u; l < 2u; ++l) {
+                uint64_t bits = 0u;
+                for (uint32_t p = 0u; p < 64u; ++p) {
+                    if (c.lookup_and_pin(PageKey{req, l, p}, false) != kInvalidSlot) bits |= (1ull << p);
+                }
+                out.push_back(bits);           // residency of the first 64 pages per (request, layer)
+            }
+        }
+        return out;
+    };
+
+    for (const bool demand : {false, true}) {
+        MFlashClockPageCache a(kCap), b(kCap), c(kCap);
+        a.set_demand_weighted(demand);
+        b.set_demand_weighted(demand);
+        c.set_demand_weighted(demand);
+        require(a.temporal_configure(4u, 8u), "a: legacy temporal configure");
+        // b: every W57 option explicitly at its off value.
+        require(b.configure_index_only_capacity(0u), "explicit off: index-only capacity");
+        require(b.configure_ghost_admission(0u), "explicit off: ghost admission");
+        b.set_min_pages_per_layer(0u);
+        require(b.temporal_configure(4u, 8u, 1u), "explicit off: temporal window 1");
+        // c: every option on, then off again, on an empty cache.
+        require(c.configure_index_only_capacity(100000u), "toggle on: index-only capacity");
+        require(c.configure_index_only_capacity(0u), "toggle off: index-only capacity");
+        require(c.configure_ghost_admission(4096u), "toggle on: ghost admission");
+        require(c.configure_ghost_admission(0u), "toggle off: ghost admission");
+        c.set_min_pages_per_layer(16u);
+        c.set_min_pages_per_layer(0u);
+        require(c.temporal_configure(4u, 8u, 4u), "toggle on: temporal window 4");
+        require(c.temporal_configure(4u, 8u, 1u), "toggle off: temporal window 1");
+        require(c.index_only_capacity_pages() == 0u && !c.ghost_admission_enabled() &&
+                c.min_pages_per_layer() == 0u && c.temporal_window() == 1u, "toggle-off did not restore defaults");
+        const std::vector<uint64_t> ra = drive(a), rb = drive(b), rc = drive(c);
+        require(ra == rb, "legacy stats differ with options explicitly off");
+        require(ra == rc, "legacy stats differ after toggling options on and off");
+        require(ra.size() == 21u && ra[0u] > 0u && ra[3u] > 0u && ra[4u] > 0u && ra[8u] > 0u,
+                "legacy A/B trace did not exercise inserts, evictions and reselect");
+        const ClockCacheStats sa = a.stats(), sb = b.stats();
+        require(sa.first_touch_misses + sa.evicted_reprobe_misses == sa.misses &&
+                sb.first_touch_misses == sa.first_touch_misses && sb.evicted_reprobe_misses == sa.evicted_reprobe_misses,
+                "L1 split does not add up to the legacy miss count");
+        require(sa.io_capacity_pages == 0u && sa.io_resident_pages == 0u && sa.io_inserts == 0u && sa.io_evictions == 0u &&
+                sa.prewarm_admits == 0u && sa.ghost_hits == 0u && sa.floor_skips == 0u,
+                "legacy run touched an opt-in counter");
+    }
+    std::printf("[PASS] Test 13: W57 legacy byte-identical (default vs explicit-off vs toggled), plain + demand CLOCK\n");
+}
+
+// Test 14: L1 split exactness on a tiny cache whose every miss can be attributed by hand.
+void test_w57_l1_telemetry_split() {
+    MFlashClockPageCache c(8u);
+    const auto probe = [&](uint32_t page) {
+        bool hit = false;
+        const uint32_t s = c.reserve_slot(PageKey{0u, 0u, page}, false, &hit);
+        return (s != kInvalidSlot) && hit;
+    };
+    require(!probe(0u), "page 0 must be a first-touch miss");
+    ClockCacheStats s = c.stats();
+    require(s.first_touch_misses == 1u && s.evicted_reprobe_misses == 0u && s.misses == 1u && s.lookups == 1u,
+            "first touch not classified");
+    require(probe(0u) && c.stats().first_touch_misses == 1u && c.stats().evicted_reprobe_misses == 0u,
+            "resident re-probe must be a hit and not a miss");
+    for (uint32_t p = 1u; p < 8u; ++p) require(!probe(p), "slab fill");
+    require(!probe(8u), "page 8 evicts page 0 (CLOCK: refs cleared, oldest evicted)");
+    require(c.stats().evictions == 1u && c.stats().first_touch_misses == 9u && c.stats().evicted_reprobe_misses == 0u,
+            "evicting page 0 must not be counted as a reprobe");
+    require(!probe(0u), "page 0 was evicted: re-probe is a miss (and evicts page 1, the next CLOCK candidate)");
+    require(probe(5u), "page 5 is still resident");
+    require(!probe(100u), "never-seen page");
+    require(c.lookup_and_pin(PageKey{0u, 0u, 200u}) == kInvalidSlot, "lookup miss");
+    s = c.stats();
+    require(s.first_touch_misses == 11u && s.evicted_reprobe_misses == 1u && s.misses == 12u && s.hits == 2u &&
+            s.lookups == 14u, "L1 split is not exact");
+    require(s.pred_hits == 2u && s.pred_misses == 11u, "probe counters must exclude lookup_and_pin");
+    require(std::fabs(s.first_touch_miss_rate() - 11.0 / 12.0) < 1e-12 &&
+            std::fabs(s.evicted_reprobe_rate() - 1.0 / 12.0) < 1e-12 &&
+            std::fabs(s.first_touch_miss_rate() + s.evicted_reprobe_rate() - 1.0) < 1e-12, "L1 accessors wrong");
+    require(std::fabs(s.probe_hit_rate() - 2.0 / 13.0) < 1e-12 && std::fabs(s.hit_rate() - 2.0 / 14.0) < 1e-12 &&
+            s.demand_hit_rate() == 0.0, "probe_hit_rate() must match pred_hits/(pred_hits+pred_misses)");
+    ClockCacheStats empty{};
+    require(empty.probe_hit_rate() == 0.0 && empty.first_touch_miss_rate() == 0.0 && empty.evicted_reprobe_rate() == 0.0,
+            "accessors on an empty stats block must be 0");
+    std::printf("[PASS] Test 14: L1 telemetry split exact (first_touch=%llu evicted_reprobe=%llu of %llu misses)\n",
+                static_cast<unsigned long long>(s.first_touch_misses),
+                static_cast<unsigned long long>(s.evicted_reprobe_misses), static_cast<unsigned long long>(s.misses));
+}
+
+// Test 15: L2 anchor pre-warm (legacy capped, slabless uncapped) and the L3 slabless mechanics.
+void test_w57_slabless_and_prewarm() {
+    constexpr std::size_t kPages = 4096u;
+    MFlashPageIndex idx(kPages);
+    {
+        float v[kIndexDim];
+        for (std::size_t d = 0u; d < kIndexDim; ++d) v[d] = 0.01f;
+        for (std::size_t p = 0u; p < kPages; ++p) idx.set_from_f32(p, v, 0.0f);
+        for (std::size_t d = 0u; d < kIndexDim; ++d) v[d] = (d % 3u == 0u) ? 0.5f : -0.25f;
+        idx.set_from_f32(100u, v, 0.0f);                  // highest centroid energy
+        for (std::size_t d = 0u; d < kIndexDim; ++d) v[d] = 0.1f;
+        idx.set_from_f32(200u, v, 0.0f);                  // second highest
+    }
+    // Candidates for (recent=1000, top_energy=1000, whole index): {0..999} u {3096..4095} = 2000 unique pages.
+    constexpr std::size_t kWanted = 2000u;
+
+    MFlashClockPageCache legacy(64u);
+    std::size_t already = 1u;
+    std::size_t admitted = legacy.prewarm_anchor_pages(0u, 0u, idx, 1000u, 1000u, 0u, &already);
+    ClockCacheStats s = legacy.stats();
+    require(admitted == 8u && already == 0u, "legacy prewarm must cap at capacity/8");
+    require(s.resident_pages == 8u && s.evictions == 0u && s.inserts == 8u && s.prewarm_admits == 8u,
+            "legacy prewarm bookkeeping wrong");
+    require(s.lookups == 0u && s.hits == 0u && s.misses == 0u && s.pred_hits == 0u && s.pred_misses == 0u &&
+            s.first_touch_misses == 0u && s.evicted_reprobe_misses == 0u, "prewarm must not touch probe statistics");
+    admitted = legacy.prewarm_anchor_pages(0u, 0u, idx, 1000u, 1000u, 0u, &already);
+    require(admitted == 0u && already == 8u && legacy.stats().evictions == 0u, "second prewarm must be all-resident");
+    // A payload caller repacks a prewarmed (payload-less) slab page in place.
+    bool hit = false, needs_fetch = false;
+    const uint32_t io_slot = legacy.reserve_index_only(PageKey{0u, 0u, 3u}, false, &hit, &needs_fetch);
+    require(io_slot != kInvalidSlot && hit && !needs_fetch, "prewarmed page must be an index-only hit");
+    const uint32_t pay_slot = legacy.reserve_slot(PageKey{0u, 0u, 3u}, false, &hit);
+    require(pay_slot == io_slot && !hit && legacy.page_ptr(pay_slot) != nullptr,
+            "payload caller must repack a prewarmed slab page in place");
+
+    MFlashClockPageCache sl(64u);
+    require(sl.configure_index_only_capacity(2048u), "configure_index_only_capacity");
+    require(sl.index_only_capacity_pages() == 2048u, "index-only capacity");
+    require(sl.capacity_pages() == 64u && sl.slot_total() == 64u + 2048u && sl.page_ptr(64u) == nullptr &&
+            sl.page_ptr(63u) != nullptr, "slabless slot ids must sit above the slab and own no page");
+    require(sl.index_only_pool_bytes() > 0u && sl.index_only_pool_bytes() < (std::size_t{64u} << 20),
+            "slabless region must be bounded host memory");
+    admitted = sl.prewarm_anchor_pages(0u, 0u, idx, 1000u, 1000u, 0u, &already);
+    s = sl.stats();
+    require(admitted == kWanted && already == 0u, "slabless prewarm must be uncapped");
+    require(s.io_resident_pages == kWanted && s.resident_pages == kWanted && s.io_inserts == kWanted &&
+            s.evictions == 0u && s.io_evictions == 0u, "slabless prewarm must stay out of the payload slab");
+    // Pin / unpin work on slabless ids.
+    const uint32_t a = sl.reserve_index_only(PageKey{0u, 0u, 5u}, /*pin=*/true, &hit, &needs_fetch);
+    require(a >= 64u && hit && !needs_fetch && sl.stats().pinned_pages == 1u, "pinning a slabless entry");
+    sl.unpin(a);
+    require(sl.stats().pinned_pages == 0u, "unpinning a slabless entry");
+    // A payload caller migrates a slabless entry into the slab; the key keeps resolving.
+    MFlashKvPage4K page{};
+    page.header.magic = kPageMagic;
+    page.header.page_id = 5u;
+    const uint32_t moved = sl.insert_or_update(PageKey{0u, 0u, 5u}, page);
+    s = sl.stats();
+    require(moved < 64u && sl.page_ptr(moved) != nullptr && sl.page_ptr(moved)->header.page_id == 5u,
+            "insert_or_update must migrate a slabless entry to the slab");
+    require(s.io_resident_pages == kWanted - 1u && s.resident_pages == kWanted && s.io_evictions == 0u &&
+            s.evictions == 0u, "migration must move, not evict");
+    require(sl.reserve_index_only(PageKey{0u, 0u, 5u}, false, &hit, &needs_fetch) == moved && hit,
+            "migrated key must resolve to its slab slot");
+    // Selection parity: the same resident set scores bit-exact whether it lives in the slab or slabless.
+    std::mt19937 rng(99u);
+    MFlashPageIndex idx2(kPages);
+    std::vector<float> topics(16u * kIndexDim, 0.0f);
+    build_clustered_index(idx2, topics, 16u, rng);
+    alignas(64) float q4[4u * kIndexDim] = {};
+    float w4[4] = {0.4f, 0.3f, 0.2f, 0.1f};
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (std::size_t h = 0u; h < 4u; ++h) {
+        for (std::size_t d = 0u; d < kIndexDim; ++d) q4[h * kIndexDim + d] = nd(rng);
+        normalize_arr(q4 + h * kIndexDim);
+    }
+    MFlashClockPageCache slab(4096u), compact(64u);
+    require(compact.configure_index_only_capacity(4096u), "configure");
+    bool all_slabless = true;
+    for (std::size_t p = 0u; p < kPages; ++p) {
+        hit = false;
+        needs_fetch = false;
+        (void)slab.reserve_index_only(PageKey{0u, 0u, static_cast<uint32_t>(p)}, false, &hit, &needs_fetch);
+        all_slabless = all_slabless &&
+            compact.reserve_index_only(PageKey{0u, 0u, static_cast<uint32_t>(p)}, false, &hit, &needs_fetch) >= 64u;
+    }
+    require(all_slabless && compact.stats().io_resident_pages == kPages, "slabless fill");
+    std::vector<uint32_t> ids_a(128u), ids_b(128u), slots_a(128u), slots_b(128u);
+    std::size_t rescued_a = 0u, rescued_b = 0u;
+    const std::size_t n_a = slab.reselect_in_cache_relu_4head(0u, 0u, q4, w4, &idx2, 128u, ids_a.data(), slots_a.data(),
+        0.10f, nullptr, 0u, &rescued_a, kPages);
+    const std::size_t n_b = compact.reselect_in_cache_relu_4head(0u, 0u, q4, w4, &idx2, 128u, ids_b.data(), slots_b.data(),
+        0.10f, nullptr, 0u, &rescued_b, kPages);
+    require(n_a == 128u && n_b == n_a && std::equal(ids_a.begin(), ids_a.end(), ids_b.begin()) && rescued_a == rescued_b,
+            "slabless selection is not bit-exact with the slab index-only selection");
+    require(std::all_of(slots_b.begin(), slots_b.begin() + static_cast<std::ptrdiff_t>(n_b), [](uint32_t x) { return x >= 64u; }),
+            "slabless reselect must return slabless ids");
+    require(slab.reselect_in_cache_relu_4head(0u, 0u, q4, w4, nullptr, 128u, ids_a.data()) == 0u &&
+            compact.reselect_in_cache_relu_4head(0u, 0u, q4, w4, nullptr, 128u, ids_b.data()) == 0u,
+            "a payload-less entry reached a header-fallback read");
+    // Slabless CLOCK: churn stays inside the compact region, never spills into the slab by itself.
+    MFlashClockPageCache e(16u);
+    require(e.configure_index_only_capacity(128u), "configure");
+    for (uint32_t p = 0u; p < 200u; ++p) {
+        hit = false;
+        needs_fetch = false;
+        const uint32_t es = e.reserve_index_only(PageKey{0u, 0u, p}, false, &hit, &needs_fetch);
+        require(es >= 16u && es != kInvalidSlot && !needs_fetch, "index-only admission must be slabless");
+    }
+    s = e.stats();
+    require(s.io_resident_pages == 128u && s.resident_pages == 128u && s.io_evictions == 72u && s.io_inserts == 200u,
+            "slabless CLOCK eviction wrong");
+    std::vector<uint32_t> pins(128u);
+    for (uint32_t p = 72u; p < 200u; ++p) {
+        hit = false;
+        pins[p - 72u] = e.reserve_index_only(PageKey{0u, 0u, p}, /*pin=*/true, &hit, &needs_fetch);
+        require(hit && pins[p - 72u] != kInvalidSlot, "pin resident");
+    }
+    const uint32_t spilled = e.reserve_index_only(PageKey{0u, 0u, 500u}, /*pin=*/true, &hit, &needs_fetch);
+    require(spilled < 16u && !hit && e.stats().pinned_pages == 129u,
+            "an exhausted pinned slabless region must fall back to the slab, never fail");
+    e.unpin_batch(pins.data(), pins.size());
+    e.unpin(spilled);
+    require(e.evict_request(0u) == 129u && e.stats().resident_pages == 0u && e.stats().io_resident_pages == 0u &&
+            e.stats().pinned_pages == 0u, "evict_request must free both regions");
+    (void)e.reserve_index_only(PageKey{0u, 0u, 1u}, false, &hit, &needs_fetch);
+    require(!e.configure_index_only_capacity(256u), "reconfiguring a non-empty cache must be refused");
+    std::printf("[PASS] Test 15: L2 prewarm (legacy cap 8 / slabless %zu) + L3 slabless mechanics, selection bit-exact\n",
+                kWanted);
+}
+
+// Test 16: realistic replay. 243.8K tokens x 8 DSA layers = 121,896 pages, P = 128 predicted pages per layer per
+// step (17 anchors + 8 needles + 103 Zipf draws), 300 prefill steps (pages appear) + 1500 decode steps, demand
+// CLOCK on, DDR5 index-only on: the live W53_SPILL_8M profile. The Zipf exponent is calibrated so the legacy
+// 128 MiB configuration (32,768 shared slab pages = 4,096 per layer) reproduces the observed ~71 % band.
+struct W57ReplayRow {
+    const char* name;
+    double probe_hit = 0.0, demand_hit = 0.0;
+    uint64_t first_touch = 0u, evicted_reprobe = 0u, slab_evict = 0u, io_evict = 0u, ghost_hits = 0u, floor_skips = 0u;
+    std::size_t slab_resident = 0u, io_resident = 0u, host_bytes = 0u;
+    double us_per_probe = 0.0;
+};
+
+W57ReplayRow w57_replay(const char* name, std::size_t io_entries, bool l2, bool l6, bool l8) {
+    constexpr std::size_t kLayers = 8u;
+    constexpr std::size_t kPagesPerLayer = 15237u;
+    constexpr std::size_t kSlab = 32768u;                 // 128 MiB / 4 KiB
+    constexpr std::size_t kNeedles = 8u;   // sink + newest 16, 8 needles (rest: Zipf draws)
+    constexpr std::size_t kPrefillSteps = 300u, kDecodeSteps = 1500u;
+    constexpr std::size_t kConfirm = 48u;                 // pages the real query consumes per layer per step
+    const double kZipfExp = 0.87;                         // calibrated against the live 71.3 %
+
+    MFlashClockPageCache c(kSlab);
+    c.set_demand_weighted(true);
+    c.set_ddr5_index_only(true);
+    if (io_entries > 0u) require(c.configure_index_only_capacity(io_entries), "replay: configure slabless");
+    if (l6) require(c.configure_ghost_admission(4096u), "replay: configure ghost");
+    if (l8) c.set_min_pages_per_layer(512u);
+
+    std::vector<double> cdf(kPagesPerLayer);
+    {
+        double acc = 0.0;
+        for (std::size_t r = 0u; r < kPagesPerLayer; ++r) {
+            acc += 1.0 / std::pow(static_cast<double>(r) + 1.0, kZipfExp);
+            cdf[r] = acc;
+        }
+    }
+    std::vector<uint32_t> needle(kLayers * kNeedles);
+    for (std::size_t l = 0u; l < kLayers; ++l) {
+        for (std::size_t j = 0u; j < kNeedles; ++j) {
+            needle[l * kNeedles + j] = static_cast<uint32_t>(kPagesPerLayer * (j + 1u) / (kNeedles + 1u));
+        }
+    }
+    std::vector<MFlashPageIndex> energy;
+    if (l2) {
+        energy.resize(kLayers);
+        float hi[kIndexDim];
+        for (std::size_t d = 0u; d < kIndexDim; ++d) hi[d] = (d % 3u == 0u) ? 0.5f : -0.25f;
+        for (std::size_t l = 0u; l < kLayers; ++l) {
+            energy[l].allocate(kPagesPerLayer);
+            for (std::size_t j = 0u; j < kNeedles; ++j) {   // needles are the distinctive pages: top energy
+                energy[l].set_from_f32(needle[l * kNeedles + j], hi, 0.0f);
+            }
+        }
+    }
+    std::mt19937_64 rng(5757u);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    std::vector<uint32_t> want(128u), pins(128u);
+    uint64_t probes = 0u;
+    const SteadyClock::time_point t0 = SteadyClock::now();
+    for (std::size_t step = 0u; step < kPrefillSteps + kDecodeSteps; ++step) {
+        const std::size_t built = (step < kPrefillSteps) ? (kPagesPerLayer * (step + 1u) / kPrefillSteps) : kPagesPerLayer;
+        const bool prefill = step < kPrefillSteps;
+        for (std::size_t l = 0u; l < kLayers; ++l) {
+            if (l2 && prefill) {
+                std::size_t dummy = 0u;
+                (void)c.prewarm_anchor_pages(0u, static_cast<uint32_t>(l), energy[l], 64u, 256u, built, &dummy);
+            }
+            std::size_t n = 0u;
+            want[n++] = 0u;                                                 // sink
+            for (std::size_t r = 1u; r <= 16u && r < built; ++r) {          // newest pages
+                want[n++] = static_cast<uint32_t>(built - r);
+            }
+            for (std::size_t j = 0u; j < kNeedles; ++j) {                   // needles once they exist
+                if (needle[l * kNeedles + j] < built) want[n++] = needle[l * kNeedles + j];
+            }
+            while (n < 128u) {                                              // Zipf over the active pages
+                const double u = uni(rng) * cdf[built - 1u];
+                want[n++] = static_cast<uint32_t>(
+                    static_cast<std::size_t>(std::lower_bound(cdf.begin(), cdf.begin() + static_cast<std::ptrdiff_t>(built), u) - cdf.begin()));
+            }
+            std::size_t np = 0u;
+            for (std::size_t i = 0u; i < n; ++i) {
+                bool hit = false;
+                const uint32_t s = c.reserve_probe(PageKey{0u, static_cast<uint32_t>(l), want[i]}, /*pin=*/true, &hit);
+                if (s != kInvalidSlot) pins[np++] = s;
+            }
+            probes += n;
+            (void)c.record_demand_outcome(0u, static_cast<uint32_t>(l), want.data(), kConfirm);
+            c.unpin_batch(pins.data(), np);
+        }
+    }
+    W57ReplayRow row{};
+    row.name = name;
+    const ClockCacheStats s = c.stats();
+    row.probe_hit = s.probe_hit_rate();
+    row.demand_hit = s.demand_hit_rate();
+    row.first_touch = s.first_touch_misses;
+    row.evicted_reprobe = s.evicted_reprobe_misses;
+    row.slab_evict = s.evictions - s.io_evictions;
+    row.io_evict = s.io_evictions;
+    row.ghost_hits = s.ghost_hits;
+    row.floor_skips = s.floor_skips;
+    row.io_resident = s.io_resident_pages;
+    row.slab_resident = s.resident_pages - s.io_resident_pages;
+    row.host_bytes = c.index_only_pool_bytes();
+    row.us_per_probe = elapsed_us(t0, SteadyClock::now()) / static_cast<double>(probes);
+    require(probes == (kPrefillSteps + kDecodeSteps) * kLayers * 128u, "replay probe count");
+    return row;
+}
+
+void w57_print_row(const W57ReplayRow& r) {
+    const uint64_t misses = r.first_touch + r.evicted_reprobe;
+    std::printf("  %-34s %6.2f%%   %9llu (%4.1f%%)   %9llu (%4.1f%%)   %9llu %9llu %9zu %8zu %7.1f %6.3f\n",
+                r.name, r.probe_hit * 100.0,
+                static_cast<unsigned long long>(r.first_touch), misses ? 100.0 * double(r.first_touch) / double(misses) : 0.0,
+                static_cast<unsigned long long>(r.evicted_reprobe), misses ? 100.0 * double(r.evicted_reprobe) / double(misses) : 0.0,
+                static_cast<unsigned long long>(r.slab_evict), static_cast<unsigned long long>(r.io_evict), r.io_resident,
+                r.slab_resident, double(r.host_bytes) / 1048576.0, r.us_per_probe);
+}
+
+void test_w57_hit_rate_replay() {
+    std::printf("[W57 replay] 243.8K tokens x 8 DSA layers = 121,896 pages; P=128/layer/step; 300 prefill + 1500 decode steps\n");
+    std::printf("  %-34s %8s   %19s   %19s   %9s %9s %9s %8s %8s %8s\n", "config", "probe_hit", "first_touch (of miss)",
+                "evicted_reprobe", "slab_evict", "io_evict", "io_resid", "slab_res", "host_MiB", "us/probe");
+    const W57ReplayRow legacy = w57_replay("legacy 128 MiB (32,768 slab)", 0u, false, false, false);
+    const W57ReplayRow l3 = w57_replay("+L3 slabless 262,144", 262144u, false, false, false);
+    const W57ReplayRow l3l2 = w57_replay("+L3 +L2 anchor prewarm", 262144u, true, false, false);
+    const W57ReplayRow full = w57_replay("+L3 +L2 +L6 ghost +L8 floor", 262144u, true, true, true);
+    const W57ReplayRow small = w57_replay("+L3 small 65,536 (io pressure)", 65536u, false, false, false);
+    const W57ReplayRow small_full = w57_replay("+L3 small +L2 +L6 +L8", 65536u, true, true, true);
+    for (const W57ReplayRow* r : {&legacy, &l3, &l3l2, &full, &small, &small_full}) w57_print_row(*r);
+
+    require(legacy.probe_hit > 0.40 && legacy.probe_hit < 0.80, "replay must reproduce the legacy pressure band");
+    require(legacy.evicted_reprobe > legacy.first_touch && legacy.slab_evict > 0u,
+            "legacy misses must be dominated by eviction, not first touch");
+    require(full.probe_hit >= 0.96, "L3+L2+L6+L8 must reach 96 % probe hit-rate");
+    require(full.slab_resident == 0u && full.slab_evict == 0u && full.io_resident <= 262144u,
+            "the full upgrade must never touch the payload slab");
+    require(full.host_bytes > 0u && full.host_bytes <= (std::size_t{64u} << 20), "slabless region must be bounded host RAM");
+    require(l3l2.first_touch < l3.first_touch && l3l2.probe_hit >= l3.probe_hit,
+            "anchor prewarm must remove first-touch misses");
+    require(full.probe_hit >= l3l2.probe_hit - 1e-9 && full.ghost_hits == 0u && full.floor_skips == 0u,
+            "without io pressure L6/L8 must be inert");
+    require(small.io_evict > 0u && small_full.probe_hit >= small.probe_hit,
+            "L6/L8 must not regress under io pressure");
+    for (const W57ReplayRow* r : {&l3, &l3l2, &full}) {
+        require(r->first_touch + r->evicted_reprobe < legacy.first_touch + legacy.evicted_reprobe,
+                "slabless configs must miss less than legacy");
+    }
+    std::printf("[PASS] Test 16: replay probe hit-rate legacy %.1f%% -> L3 %.1f%% -> L3+L2 %.1f%% -> full %.1f%% "
+                "(%.1f MiB host, 0 slab pages, 0 VRAM)\n",
+                legacy.probe_hit * 100.0, l3.probe_hit * 100.0, l3l2.probe_hit * 100.0, full.probe_hit * 100.0,
+                double(full.host_bytes) / 1048576.0);
+}
+
+// Test 17: L8 soft floor stops one hot layer from starving another; L6 re-admits an evicted-and-reprobed page warm.
+void test_w57_ghost_and_floor() {
+    const auto layer1_resident = [](MFlashClockPageCache& c) {
+        std::size_t n = 0u;
+        for (uint32_t p = 0u; p < 16u; ++p) {
+            if (c.lookup_and_pin(PageKey{0u, 1u, p}, false) != kInvalidSlot) ++n;
+        }
+        return n;
+    };
+    MFlashClockPageCache no_floor(64u), floor(64u);
+    for (uint32_t p = 0u; p < 16u; ++p) {
+        bool hit = true;
+        (void)no_floor.reserve_slot(PageKey{0u, 1u, p}, false, &hit);
+        (void)floor.reserve_slot(PageKey{0u, 1u, p}, false, &hit);
+    }
+    floor.set_min_pages_per_layer(8u);                       // set while pages are resident: counts are rebuilt
+    for (uint32_t p = 0u; p < 101u; ++p) {                   // layer 0 floods 101 pages through a 64 page cache
+        bool hit = true;
+        (void)no_floor.reserve_slot(PageKey{0u, 0u, 1000u + p}, false, &hit);
+        (void)floor.reserve_slot(PageKey{0u, 0u, 1000u + p}, false, &hit);
+    }
+    require(layer1_resident(no_floor) == 0u, "control: the flood must flush layer 1 completely");
+    require(layer1_resident(floor) == 8u && floor.min_pages_per_layer() == 8u,
+            "soft floor must keep exactly min_pages pages of the starved layer");
+    require(floor.stats().floor_skips > 0u && no_floor.stats().floor_skips == 0u, "floor bookkeeping");
+    // The floor is soft: a floor nothing can satisfy never blocks an eviction.
+    MFlashClockPageCache soft(16u);
+    for (uint32_t p = 0u; p < 16u; ++p) {
+        bool hit = true;
+        (void)soft.reserve_slot(PageKey{0u, 0u, p}, false, &hit);
+    }
+    soft.set_min_pages_per_layer(1000u);
+    bool hit = true;
+    const uint32_t forced = soft.reserve_slot(PageKey{0u, 0u, 99u}, false, &hit);
+    require(forced != kInvalidSlot && !hit && soft.stats().evictions == 1u && soft.stats().floor_skips >= 16u,
+            "an unsatisfiable floor must still evict (soft)");
+    soft.set_min_pages_per_layer(0u);
+    require(soft.min_pages_per_layer() == 0u, "floor off");
+
+    const auto ghost_trace = [](MFlashClockPageCache& g, ClockCacheStats& before_final_lookup) {
+        g.set_demand_weighted(true);
+        std::vector<uint32_t> fillers(7u);
+        for (uint32_t i = 0u; i < 7u; ++i) fillers[i] = i + 1u;
+        bool hit = true;
+        (void)g.reserve_slot(PageKey{0u, 0u, 100u}, false, &hit);                   // X, cold, slot 0
+        for (const uint32_t pid : fillers) (void)g.reserve_slot(PageKey{0u, 0u, pid}, false, &hit);   // slots 1..7
+        (void)g.record_demand_outcome(0u, 0u, fillers.data(), fillers.size());      // fillers confirmed (lfu=1)
+        (void)g.reserve_slot(PageKey{0u, 0u, 101u}, false, &hit);                   // Y evicts the cold X
+        (void)g.reserve_slot(PageKey{0u, 0u, 100u}, false, &hit);                   // X re-arrives
+        (void)g.reserve_slot(PageKey{0u, 0u, 102u}, false, &hit);                   // Z forces one more eviction
+        before_final_lookup = g.stats();
+        return g.lookup_and_pin(PageKey{0u, 0u, 100u}, false) != kInvalidSlot;
+    };
+    MFlashClockPageCache control(8u), ghost(8u);
+    require(ghost.configure_ghost_admission(64u) && ghost.ghost_admission_enabled(), "configure ghost");
+    ClockCacheStats sc{}, sg{};
+    require(!ghost_trace(control, sc), "control: a re-admitted cold page is evicted again");
+    require(ghost_trace(ghost, sg), "ghost admission must keep the re-arriving page");
+    require(sg.ghost_hits == 1u && sc.ghost_hits == 0u, "ghost promotion count");
+    require(sg.first_touch_misses == 10u && sg.evicted_reprobe_misses == 1u && sc.first_touch_misses == 10u &&
+            sc.evicted_reprobe_misses == 1u, "the X re-probe must be exactly one evicted-reprobe miss in both caches");
+    require(ghost.configure_ghost_admission(0u) && !ghost.ghost_admission_enabled(), "ghost off");
+    std::printf("[PASS] Test 17: L8 soft floor (layer-1 survivors 0 -> %zu of 16) + L6 ghost warm re-admission (ghost_hits=%llu)\n",
+                layer1_resident(floor), static_cast<unsigned long long>(sg.ghost_hits));
+}
+
+// Test 18: L7 multi-step temporal window.
+void test_w57_temporal_window() {
+    MFlashClockPageCache c(16u);
+    require(c.temporal_configure(2u, 4u, 99u) && c.temporal_window() == 4u, "window must clamp to kTemporalWindowMax");
+    uint32_t buf[1024u];
+    const auto union_of = [&](uint32_t layer) { return c.temporal_window_union(0u, layer, buf, 1024u); };
+    const uint32_t s1[3] = {1u, 2u, 3u}, s2[2] = {3u, 4u}, s3[1] = {5u}, s4[2] = {6u, 7u}, s5[1] = {8u};
+    (void)c.temporal_record_committed(0u, 0u, s1, 3u);
+    (void)c.temporal_record_committed(0u, 0u, s2, 2u);
+    (void)c.temporal_record_committed(0u, 0u, s3, 1u);
+    (void)c.temporal_record_committed(0u, 0u, s4, 2u);
+    require(union_of(0u) == 7u, "window of 4 must retain 4 sets (7 distinct ids)");
+    const uint32_t expect1[7] = {6u, 7u, 5u, 3u, 4u, 1u, 2u};
+    require(std::equal(buf, buf + 7u, expect1), "union must be newest first and deduplicated");
+    (void)c.temporal_record_committed(0u, 0u, s5, 1u);
+    const uint32_t expect2[6] = {8u, 6u, 7u, 5u, 3u, 4u};
+    require(union_of(0u) == 6u && std::equal(buf, buf + 6u, expect2), "the oldest set must leave the window");
+    const uint32_t* prev = nullptr;
+    require(c.temporal_prev(0u, 0u, prev) == 1u && prev[0] == 8u, "temporal_prev must still return the newest set");
+    require(c.temporal_window_union(0u, 0u, buf, 3u) == 3u && union_of(1u) == 0u, "cap and per-layer isolation");
+    // The union feeds the existing boost helper unchanged.
+    const uint32_t in[5] = {20u, 3u, 21u, 8u, 22u};
+    uint32_t out[5];
+    const std::size_t n = union_of(0u);
+    require(apply_temporal_boost(in, 5u, buf, n, 3u, 0.5f, out) == 3u && out[0] == 3u && out[1] == 8u && out[2] == 20u,
+            "apply_temporal_boost over the window union");
+    c.temporal_clear(0u, 0u);
+    require(union_of(0u) == 0u, "clear must drop the window too");
+    (void)c.temporal_record_committed(0u, 0u, s1, 3u);
+    require(union_of(0u) == 3u, "no history may survive a clear");
+    (void)c.temporal_record_committed(0u, 1u, s2, 2u);
+    c.temporal_clear(0u);                                   // all layers of the request
+    require(union_of(0u) == 0u && union_of(1u) == 0u, "request-wide clear must drop every layer's window");
+    require(!c.temporal_configure(3u, 4u, 4u) && c.temporal_window() == 4u, "geometry change must be refused");
+    // Legacy N = 1 keeps only the newest set.
+    MFlashClockPageCache d(16u);
+    require(d.temporal_configure(2u, 4u) && d.temporal_window() == 1u, "legacy configure");
+    (void)d.temporal_record_committed(0u, 0u, s1, 3u);
+    (void)d.temporal_record_committed(0u, 0u, s2, 2u);
+    uint32_t dbuf[1024u];
+    require(d.temporal_window_union(0u, 0u, dbuf, 1024u) == 2u && dbuf[0] == 3u && dbuf[1] == 4u,
+            "window 1 must expose only the newest committed set");
+    std::printf("[PASS] Test 18: L7 temporal window N=4 (7 ids over 4 sets, newest first), legacy N=1 unchanged\n");
+}
+
 int main() {
     test_page_layout_and_roundtrip();
     test_clock_cache_stress();
@@ -1472,6 +2033,12 @@ int main() {
     test_temporal_persistence_and_seed();
     test_ddr5_index_only_parity();
     test_io_block_counters();
-    std::printf("[ALL PASS] W30B-MFlashKV + W31B-3 Sylvester L-4 + W48A multi-slot unit + Part-1 demand-CLOCK/temporal/index-only unit + benchmarks complete.\n");
+    test_w57_legacy_byte_identical();
+    test_w57_l1_telemetry_split();
+    test_w57_slabless_and_prewarm();
+    test_w57_hit_rate_replay();
+    test_w57_ghost_and_floor();
+    test_w57_temporal_window();
+    std::printf("[ALL PASS] W30B-MFlashKV + W31B-3 Sylvester L-4 + W48A multi-slot unit + Part-1 demand-CLOCK/temporal/index-only unit + W57 hit-rate upgrades (Tests 13-18) + benchmarks complete.\n");
     return 0;
 }

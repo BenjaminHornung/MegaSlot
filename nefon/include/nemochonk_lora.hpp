@@ -219,6 +219,7 @@ struct SwiftLoRAAdapter {
         int out_dim = 0;
         int in_dim = 0;
         int rank = 0;
+        float scale = 0.0f; // Per-module effective scale (includes user_scale)
         std::vector<float> a; // [rank, in_dim] row-major FP32 (empty when device_int8_staged)
         std::vector<float> b; // [rank, out_dim] when b_transposed; [out_dim, rank] legacy (empty when device_int8_staged)
         bool b_transposed = false;
@@ -238,6 +239,7 @@ struct SwiftLoRAAdapter {
     float effective_scale = 0.0f;
     bool is_int8_quantized = false;
     bool device_int8_staged = false;
+    bool is_mixed_rank = false;
 
     void load(
         const std::string& adapter_dir,

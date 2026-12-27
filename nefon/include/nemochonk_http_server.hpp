@@ -5979,6 +5979,10 @@ struct NemoChonkGenParams {
     std::vector<int64_t> forced_after_think;
     RequestPriority priority = RequestPriority::Normal;
     std::vector<int> cache_breakpoints;
+    // Wave-56 Phase-A: media-aware prefix identity. has_media=false (default) keeps every text path
+    // byte-identical; the Hash128 is the request's media identity (omni::omni_request_media_identity).
+    bool has_media = false;
+    Hash128 media_identity{};
     ResponseFormatSpec response_format;
     float nowait_bias = 0.0f;
     float think_close_ramp = 0.0f;
@@ -6009,6 +6013,9 @@ struct NemoChonkGenParams {
     int persist_tool_nudges_override = -1; // -1 = unset; [0,32] = explicit persistent_tool_nudges
     std::string prefill_forced_prefix; // PR 2: forced prefix prepended at effort=none (seeds ToolCallFloodGuard)
     std::string last_user_text;        // PR 3: last user message text (copy-intent check for prompt-echo guard)
+    // CH-DSG opt-in tool-output corpus harvested from incoming `tool` messages (empty when NEFON_CH_DSG_ENABLE=0).
+    std::vector<std::string> ch_dsg_tool_outputs;
+    std::vector<std::string> ch_dsg_tool_names;
     uint8_t clm_scope_id = 0;                 // optional per-request .clm namespace (0..255)
     bool return_logprobs = false;             // W8-11: OpenAI logprobs: true (0 overhead when false)
     int top_logprobs = 0;                     // W8-11: OpenAI top_logprobs clamped [0, 20]
@@ -8258,7 +8265,7 @@ private:
                                 size_t actual_reused,
                                 bool count_prefill_time);
     bool live_exact_reusable(const std::vector<int64_t>& prompt_ids, const NemoChonkGenParams& params);
-    void live_exact_record(const std::vector<int64_t>& prompt_ids, bool expect_think);
+    void live_exact_record(const std::vector<int64_t>& prompt_ids, bool expect_think, const NemoChonkGenParams& params);
     void live_exact_clear();
 
     int effective_max_ctx() const;
@@ -8298,6 +8305,9 @@ private:
     Hash128 live_exact_decensor_{};
     int live_exact_ring_slot_ = 0;
     bool live_exact_expect_think_ = false;
+    // Wave-56 Phase-A: media identity of the recorded logits; token-only reuse never crosses a media change.
+    Hash128 live_exact_media_identity_{};
+    bool live_exact_has_media_ = false;
     mutable std::mutex pinned_lora_mtx_;
     std::string pinned_lora_;
     std::atomic<float> slot0_saved_alpha_{1.0f};

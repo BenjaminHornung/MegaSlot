@@ -1325,12 +1325,38 @@ struct ClockCacheStats {
     uint64_t io_block_us_sum        = 0u;  // inference-thread us actually blocked in wait_batch (measured)
     uint64_t io_batches             = 0u;  // wait_batch calls (no-pending waits count with 0 us)
 
+    // ---- W57 (additive). Every field is bookkeeping only; the cache behaves exactly as before while the
+    // new modes are off. L1 splits each probe miss, L3/L2/L6/L8 expose their opt-in state. ----
+    uint64_t first_touch_misses     = 0u;  // probe misses for a page key never admitted before (bounded filter)
+    uint64_t evicted_reprobe_misses = 0u;  // probe misses for a page key admitted before and evicted since
+    std::size_t io_capacity_pages   = 0u;  // L3: compact index-only (slabless) entries configured; 0 = legacy
+    std::size_t io_resident_pages   = 0u;  // L3: slabless entries currently resident
+    uint64_t io_inserts             = 0u;
+    uint64_t io_evictions           = 0u;
+    uint64_t prewarm_admits         = 0u;  // L2: pages admitted by prewarm_anchor_pages()
+    uint64_t ghost_hits             = 0u;  // L6: admissions promoted by the ghost ring / frequency sketch
+    uint64_t floor_skips            = 0u;  // L8: eviction candidates skipped by the per-(slot, layer) floor
+
     double hit_rate() const noexcept {
         return (lookups == 0u) ? 0.0 : (static_cast<double>(hits) / static_cast<double>(lookups));
     }
     double demand_hit_rate() const noexcept {
         const double d = static_cast<double>(demand_hits) + static_cast<double>(demand_misses);
         return (d > 0.0) ? static_cast<double>(demand_hits) / d : 0.0;
+    }
+    // L-4 probe outcome only: predicted pages already resident / pages probed (the engine's logged hit_rate).
+    double probe_hit_rate() const noexcept {
+        const double p = static_cast<double>(pred_hits) + static_cast<double>(pred_misses);
+        return (p > 0.0) ? static_cast<double>(pred_hits) / p : 0.0;
+    }
+    // Shares of the classified probe misses; the two add up to 1 whenever at least one miss was classified.
+    double first_touch_miss_rate() const noexcept {
+        const double m = static_cast<double>(first_touch_misses) + static_cast<double>(evicted_reprobe_misses);
+        return (m > 0.0) ? static_cast<double>(first_touch_misses) / m : 0.0;
+    }
+    double evicted_reprobe_rate() const noexcept {
+        const double m = static_cast<double>(first_touch_misses) + static_cast<double>(evicted_reprobe_misses);
+        return (m > 0.0) ? static_cast<double>(evicted_reprobe_misses) / m : 0.0;
     }
 };
 
@@ -1352,6 +1378,7 @@ public:
         for (std::size_t i = capacity_; i > 0u; --i) {
             free_slots_.push_back(static_cast<uint32_t>(i - 1u));
         }
+        ever_seen_rebuild_unlocked(capacity_);   // W57 L1 bookkeeping; no effect on admission or eviction
     }
 
     ~MFlashClockPageCache() noexcept {
@@ -1367,8 +1394,9 @@ public:
     std::size_t capacity_pages() const noexcept { return capacity_; }
     std::size_t pool_bytes() const noexcept     { return capacity_ * kPageBytes; }
 
-    MFlashKvPage4K*       page_ptr(uint32_t slot) noexcept       { return pages_ + slot; }
-    const MFlashKvPage4K* page_ptr(uint32_t slot) const noexcept { return pages_ + slot; }
+    // Payload page of a slab slot. W57 L3: slabless (index-only) slots own no page and yield nullptr.
+    MFlashKvPage4K*       page_ptr(uint32_t slot) noexcept       { return (slot >= capacity_) ? nullptr : pages_ + slot; }
+    const MFlashKvPage4K* page_ptr(uint32_t slot) const noexcept { return (slot >= capacity_) ? nullptr : pages_ + slot; }
 
     uint32_t lookup_and_pin(const PageKey& key, bool pin = false) noexcept {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -1376,6 +1404,7 @@ public:
         const std::size_t idx = hash_find_unlocked(key);
         if (idx == kInvalidTableIdx) {
             ++misses_;
+            if (ever_seen_lookup(key)) ++evicted_reprobe_misses_; else ++first_touch_misses_;   // W57 L1
             return kInvalidSlot;
         }
         const uint32_t slot = table_[idx].slot;
@@ -1387,6 +1416,7 @@ public:
             ++sm.pin_count;
         }
         ++hits_;
+        if (ghost_enabled_) freq_bump_unlocked(hash_page_key(key));   // W57 L6: re-reference signal
         return slot;
     }
 
@@ -1404,7 +1434,8 @@ public:
         PageKey* out_evicted_key = nullptr) noexcept
     {
         bool needs_fetch = false;
-        return reserve_impl(key, pin, out_hit, out_evicted, out_evicted_key, /*index_only=*/false, &needs_fetch);
+        return reserve_impl(key, pin, out_hit, out_evicted, out_evicted_key, /*index_only=*/false, &needs_fetch,
+                            /*allow_slabless=*/false);
     }
 
     // Rank 1 (DDR5 index-only, pure DDR5 with no NVMe tier and no other page-payload consumer): reserve the key
@@ -1419,9 +1450,18 @@ public:
         bool* out_needs_fetch = nullptr) noexcept
     {
         bool needs_fetch = false;
-        const uint32_t slot = reserve_impl(key, pin, out_hit, nullptr, nullptr, /*index_only=*/true, &needs_fetch);
+        const uint32_t slot = reserve_impl(key, pin, out_hit, nullptr, nullptr, /*index_only=*/true, &needs_fetch,
+                                           /*allow_slabless=*/true);
         if (out_needs_fetch != nullptr) *out_needs_fetch = (slot != kInvalidSlot) && needs_fetch;
         return slot;
+    }
+
+    // Engine probe-loop helper. Legacy (no slabless region): exactly reserve_slot(). With a slabless region
+    // configured and the cache in DDR5 index-only mode the probe is payload-less by contract, so it is issued as
+    // reserve_index_only() and lands in the compact region instead of displacing payload slab pages.
+    uint32_t reserve_probe(const PageKey& key, bool pin, bool* out_hit = nullptr) noexcept {
+        if (io_capacity_ > 0u && ddr5_index_only_) return reserve_index_only(key, pin, out_hit, nullptr);
+        return reserve_slot(key, pin, out_hit, nullptr, nullptr);
     }
 
     // Rank 1: oracle-style demand accounting for shadow/sampled rows. Every real-query top-P page that is resident
@@ -1457,6 +1497,89 @@ public:
     void set_ddr5_index_only(bool on) noexcept { ddr5_index_only_ = on; }
     bool ddr5_index_only() const noexcept { return ddr5_index_only_; }
 
+    // ---- W57 opt-in upgrades. With every option at its default the cache is byte-identical to before. ----
+
+    // L3: compact index-only (slabless) entries configured; 0 = legacy, where every admission takes a 4 KiB slab page.
+    std::size_t index_only_capacity_pages() const noexcept { return io_capacity_; }
+    std::size_t slot_total() const noexcept { return capacity_ + io_capacity_; }
+    // Host bytes of the slabless region (SlotMeta + hash entry + ever-seen fingerprint per entry). Never VRAM.
+    std::size_t index_only_pool_bytes() const noexcept {
+        if (io_capacity_ == 0u) return 0u;
+        return io_capacity_ * sizeof(SlotMeta) + table_cap_ * sizeof(HashEntry)
+             + ever_seen_.size() * sizeof(uint32_t);
+    }
+
+    // L3: size the slabless index-only region. Payload-less admissions (reserve_index_only, prewarm, warm seed)
+    // stop consuming pages_ and can no longer displace payload pages. Call once, right after construction,
+    // while the cache is empty. Returns false when the cache is not empty or the allocation failed.
+    bool configure_index_only_capacity(std::size_t max_index_entries) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (max_index_entries == io_capacity_) return true;
+        if (resident_pages_ != 0u) return false;
+        const std::size_t n = std::min<std::size_t>(max_index_entries, (std::size_t{1u} << 24));
+        try {
+            slots_.resize(capacity_ + n);
+            io_free_.clear();
+            io_free_.reserve(n);
+            for (std::size_t i = n; i > 0u; --i) io_free_.push_back(static_cast<uint32_t>(capacity_ + i - 1u));
+            // The cache is empty, so the table is rebuilt rather than rehashed. Load factor stays <= 0.75.
+            table_cap_ = (n == 0u) ? detail::next_pow2(capacity_ * 2u)
+                                   : detail::next_pow2((capacity_ + n) * 3u / 2u + 1u);
+            table_mask_ = table_cap_ - 1u;
+            table_.assign(table_cap_, HashEntry{});
+            ever_seen_rebuild_unlocked(capacity_ + n);
+            io_capacity_ = n;
+            io_clock_hand_ = 0u;
+            io_resident_ = 0u;
+            if (ghost_enabled_) freq_alloc_unlocked();
+            return true;
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
+
+    // L8: per-(slot, layer) soft floor. During eviction sweeps a resident page of a group that is already at or
+    // below the floor is skipped, so one hot layer cannot flush the other seven. The floor is soft: when a whole
+    // sweep finds nothing else, eviction proceeds anyway and never fails because of it. 0 = off.
+    void set_min_pages_per_layer(std::size_t min_pages) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        min_pages_per_layer_ = min_pages;
+        rl_counts_rebuild_unlocked();
+    }
+    std::size_t min_pages_per_layer() const noexcept { return min_pages_per_layer_; }
+
+    // L6: ghost FIFO + frequency admission. ghost_entries == 0 => off (legacy: every speculative probe is admitted
+    // cold). Otherwise evicted keys enter a bounded fingerprint ring with a doorkeeper count, every re-reference
+    // bumps a 4-bit Count-Min sketch, and a page that re-arrives with history is admitted warm (ref=1, lfu=1).
+    bool configure_ghost_admission(std::size_t ghost_entries) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (ghost_entries == 0u) {
+            ghost_enabled_ = false;
+            ghost_ring_.clear(); ghost_ring_.shrink_to_fit();
+            ghost_cnt_.clear(); ghost_cnt_.shrink_to_fit();
+            freq_.clear(); freq_.shrink_to_fit();
+            ghost_mask_ = 0u;
+            return true;
+        }
+        try {
+            const std::size_t n = detail::next_pow2(std::min<std::size_t>(std::max<std::size_t>(ghost_entries, 64u),
+                                                                          (std::size_t{1u} << 20)));
+            ghost_ring_.assign(n, 0u);
+            ghost_cnt_.assign(n * kGhostCountMult, 0u);
+            ghost_mask_ = n - 1u;
+            ghost_cnt_mask_ = n * kGhostCountMult - 1u;
+            ghost_pos_ = 0u;
+            ghost_size_ = 0u;
+            freq_alloc_unlocked();
+            ghost_enabled_ = true;
+            return true;
+        } catch (const std::bad_alloc&) {
+            ghost_enabled_ = false;
+            return false;
+        }
+    }
+    bool ghost_admission_enabled() const noexcept { return ghost_enabled_; }
+
 private:
     struct SlotMeta;
     uint32_t reserve_impl(
@@ -1466,16 +1589,46 @@ private:
         bool* out_evicted,
         PageKey* out_evicted_key,
         bool index_only,
-        bool* out_needs_fetch) noexcept
+        bool* out_needs_fetch,
+        bool allow_slabless) noexcept
     {
         std::lock_guard<std::mutex> lk(mtx_);
+        return reserve_core_unlocked(key, pin, out_hit, out_evicted, out_evicted_key, index_only,
+                                     out_needs_fetch, allow_slabless);
+    }
+
+    // Core of every reserve/probe admission. Caller holds mtx_. W57: a payload-less request (index_only) may be
+    // admitted into the slabless region, a probe miss is classified (L1) and a page with re-reference history is
+    // admitted warm (L6). With those options off every statement below is the legacy path.
+    uint32_t reserve_core_unlocked(
+        const PageKey& key,
+        bool pin,
+        bool* out_hit,
+        bool* out_evicted,
+        PageKey* out_evicted_key,
+        bool index_only,
+        bool* out_needs_fetch,
+        bool allow_slabless) noexcept
+    {
         ++lookups_;
         const std::size_t found = hash_find_unlocked(key);
         if (found != kInvalidTableIdx) {
-            const uint32_t slot = table_[found].slot;
-            SlotMeta& sm = slots_[slot];
+            uint32_t slot = table_[found].slot;
             // A payload-mode caller hitting a payload-less entry must repack it: report a miss for I/O purposes.
-            const bool payload_upgrade = (sm.index_only != 0u) && !index_only;
+            const bool payload_upgrade = (slots_[slot].index_only != 0u) && !index_only;
+            bool migrated_evicted = false;
+            if (payload_upgrade && slot >= capacity_) {
+                // W57 L3: the entry is slabless; a payload caller needs a slab page before it can repack.
+                slot = migrate_to_slab_unlocked(slot, &migrated_evicted);
+                if (slot == kInvalidSlot) {          // slab full and every page pinned: entry left untouched
+                    ++all_pinned_failures_;
+                    if (out_hit) *out_hit = false;
+                    if (out_evicted) *out_evicted = false;
+                    if (out_needs_fetch) *out_needs_fetch = false;
+                    return kInvalidSlot;
+                }
+            }
+            SlotMeta& sm = slots_[slot];
             if (payload_upgrade) sm.index_only = 0u;
             if (!demand_weighted_) sm.ref = 1u;
             if (pin) {
@@ -1484,8 +1637,9 @@ private:
             }
             ++hits_;
             ++pred_hits_;
+            if (ghost_enabled_) freq_bump_unlocked(hash_page_key(key));   // W57 L6: re-reference signal
             if (out_hit) *out_hit = !payload_upgrade;
-            if (out_evicted) *out_evicted = false;
+            if (out_evicted) *out_evicted = migrated_evicted;
             if (out_needs_fetch) *out_needs_fetch = payload_upgrade;
             return slot;
         }
@@ -1494,37 +1648,60 @@ private:
         ++pred_misses_;
         if (out_hit) *out_hit = false;
         if (out_needs_fetch) *out_needs_fetch = !index_only;
+        if (ever_seen_lookup(key)) ++evicted_reprobe_misses_; else ++first_touch_misses_;   // W57 L1
 
         uint32_t slot = kInvalidSlot;
         bool evicted = false;
-        if (!free_slots_.empty()) {
-            slot = free_slots_.back();
-            free_slots_.pop_back();
-        } else {
-            slot = clock_evict_unlocked(out_evicted_key);
-            if (slot == kInvalidSlot) {
-                --pred_misses_;
-                if (out_needs_fetch) *out_needs_fetch = false;
-                ++all_pinned_failures_;
-                if (out_evicted) *out_evicted = false;
-                return kInvalidSlot;
+        if (allow_slabless && index_only && io_capacity_ > 0u) {
+            // W57 L3: payload-less admission never touches the 4 KiB slab.
+            if (!io_free_.empty()) {
+                slot = io_free_.back();
+                io_free_.pop_back();
+            } else {
+                slot = io_clock_evict_unlocked();   // churn among payload-less entries is not a slab eviction
             }
-            evicted = true;
+        }
+        if (slot == kInvalidSlot) {
+            if (!free_slots_.empty()) {
+                slot = free_slots_.back();
+                free_slots_.pop_back();
+            } else {
+                slot = clock_evict_unlocked(out_evicted_key);
+                if (slot == kInvalidSlot) {
+                    --pred_misses_;
+                    if (out_needs_fetch) *out_needs_fetch = false;
+                    ++all_pinned_failures_;
+                    if (out_evicted) *out_evicted = false;
+                    return kInvalidSlot;
+                }
+                evicted = true;
+            }
         }
 
+        const bool slabless = slot >= capacity_;
         SlotMeta& sm = slots_[slot];
         sm.key = key;
         sm.valid = 1u;
         sm.ref = demand_weighted_ ? 0u : 1u;   // demand mode: speculative admission is cold
         sm.lfu = 0u;
-        sm.index_only = index_only ? 1u : 0u;
+        sm.index_only = (index_only || slabless) ? 1u : 0u;
         sm.pin_count = pin ? 1u : 0u;
         if (pin) ++pinned_pages_;
+        if (ghost_enabled_ && ghost_is_warm_unlocked(key)) {   // W57 L6: re-arriving page with history
+            sm.ref = 1u;
+            sm.lfu = 1u;
+            ++ghost_hits_;
+        }
         rl_list_insert_unlocked(slot);
         hash_insert_unlocked(key, hash_page_key(key), slot);
         ++resident_pages_;
         ++inserts_;
+        if (slabless) {
+            ++io_resident_;
+            ++io_inserts_;
+        }
         if (index_only) ++ddr5_index_only_skips_;   // one redundant 16x240 B repack job not issued
+        ever_seen_insert(key);
         if (out_evicted) *out_evicted = evicted;
         return slot;
     }
@@ -1532,6 +1709,7 @@ private:
     void confirm_page_unlocked(SlotMeta& sm) noexcept {
         sm.ref = 1u;
         if (sm.lfu != 255u) ++sm.lfu;
+        if (ghost_enabled_) freq_bump_unlocked(hash_page_key(sm.key));   // W57 L6
     }
     void commit_retrieval_unlocked() noexcept {
         if ((++commits_ & 63u) == 0u) {           // half-life: 64 committed retrievals (one per consume call)
@@ -1558,7 +1736,7 @@ public:
     }
 
     void unpin(uint32_t slot) noexcept {
-        if (slot >= capacity_) return;
+        if (slot >= slots_.size()) return;
         std::lock_guard<std::mutex> lk(mtx_);
         SlotMeta& sm = slots_[slot];
         if (sm.valid && sm.pin_count > 0u) {
@@ -1572,7 +1750,7 @@ public:
         std::lock_guard<std::mutex> lk(mtx_);
         for (std::size_t i = 0u; i < n; ++i) {
             const uint32_t s = slots[i];
-            if (s >= capacity_) continue;
+            if (s >= slots_.size()) continue;
             SlotMeta& sm = slots_[s];
             if (sm.valid && sm.pin_count > 0u) {
                 --sm.pin_count;
@@ -1606,13 +1784,20 @@ public:
                 sm.index_only = 0u;
                 sm.rl_prev = kInvalidSlot;
                 sm.rl_next = kInvalidSlot;
-                free_slots_.push_back(slot);
+                if (slot >= capacity_) {          // W57 L3: return slabless entries to their own free list
+                    io_free_.push_back(slot);
+                    --io_resident_;
+                    ++io_evictions_;
+                } else {
+                    free_slots_.push_back(slot);
+                }
                 --resident_pages_;
                 ++removed;
                 slot = next;
             }
             rl_heads_.erase(rl_k);
         }
+        if (min_pages_per_layer_ > 0u) rl_counts_rebuild_unlocked();   // W57 L8
         temporal_clear_unlocked(req_id, kAllLayers);   // reset/rollback never inherits committed selections
         return removed;
     }
@@ -1851,6 +2036,16 @@ public:
         // caller owns the queue (see MFlashKvRuntime::stats()), or read AsyncQueueStats directly.
         s.io_block_us_sum = io_block_us_sum_ext_;
         s.io_batches = io_batches_ext_;
+        // ---- W57 ----
+        s.first_touch_misses = first_touch_misses_;
+        s.evicted_reprobe_misses = evicted_reprobe_misses_;
+        s.io_capacity_pages = io_capacity_;
+        s.io_resident_pages = io_resident_;
+        s.io_inserts = io_inserts_;
+        s.io_evictions = io_evictions_;
+        s.prewarm_admits = prewarm_admits_;
+        s.ghost_hits = ghost_hits_;
+        s.floor_skips = floor_skips_;
         return s;
     }
 
@@ -1893,6 +2088,10 @@ public:
         if (temporal_ids_.empty() || req_id >= temporal_slots_ || layer_id >= temporal_layers_) return 0u;
         uint32_t* dst = temporal_ids_.data() +
             (static_cast<std::size_t>(req_id) * temporal_layers_ + layer_id) * kTemporalPrevMax;
+        // W57 L7: with a window > 1 the outgoing set moves into the history ring before it is overwritten.
+        if (temporal_window_ > 1u) {
+            temporal_push_history_unlocked(static_cast<std::size_t>(req_id) * temporal_layers_ + layer_id, dst);
+        }
         std::size_t out = 0u;
         for (std::size_t i = 0u; i < n && out < kTemporalPrevMax; ++i) {
             const uint32_t id = page_ids[i];
@@ -1913,6 +2112,74 @@ public:
         const std::size_t base = (static_cast<std::size_t>(req_id) * temporal_layers_ + layer_id) * kTemporalPrevMax;
         out_ids = temporal_ids_.data() + base;
         return temporal_n_[static_cast<std::size_t>(req_id) * temporal_layers_ + layer_id];
+    }
+
+    // ---- W57 L7: multi-step temporal window (opt-in). window_n in [1, kTemporalWindowMax]; 1 is the legacy
+    // single previous-COMMITTED set above. The last window_n committed sets of each (slot, layer) are kept so a
+    // multi-turn boost can promote every page that was committed recently, not only the newest selection.
+    static constexpr uint32_t kTemporalWindowMax = 4u;
+
+    bool temporal_configure(uint32_t max_req_slots, uint32_t max_layers, uint32_t window_n) {
+        const uint32_t layers = std::max(1u, max_layers);
+        const uint32_t slots = std::max(1u, max_req_slots);
+        const uint32_t win = std::clamp(window_n, 1u, kTemporalWindowMax);
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!temporal_ids_.empty() && (temporal_layers_ != layers || temporal_slots_ != slots)) return false;
+        const std::size_t n = static_cast<std::size_t>(slots) * static_cast<std::size_t>(layers);
+        if (temporal_ids_.empty()) {
+            temporal_layers_ = layers;
+            temporal_slots_ = slots;
+            temporal_ids_.assign(n * kTemporalPrevMax, 0u);
+            temporal_n_.assign(n, 0u);
+        }
+        const std::size_t sets = static_cast<std::size_t>(win - 1u);
+        temporal_hist_ids_.assign(n * sets * kTemporalPrevMax, 0u);
+        temporal_hist_n_.assign(n * sets, 0u);
+        temporal_hist_head_.assign(n, 0u);
+        temporal_window_ = win;
+        return true;
+    }
+
+    uint32_t temporal_window() const noexcept { return temporal_window_; }
+
+    // Union of the last `temporal_window()` committed sets of (req_id, layer_id), newest first, deduplicated.
+    // Writes at most `cap` ids. Returns the number written. Host memory only.
+    std::size_t temporal_window_union(
+        uint32_t req_id, uint32_t layer_id, uint32_t* out_ids, std::size_t cap) const noexcept {
+        if (out_ids == nullptr || cap == 0u) return 0u;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (temporal_ids_.empty() || req_id >= temporal_slots_ || layer_id >= temporal_layers_) return 0u;
+        const std::size_t idx = static_cast<std::size_t>(req_id) * temporal_layers_ + layer_id;
+        uint32_t seen[1024];                       // kTemporalWindowMax * kTemporalPrevMax = 512 ids max
+        std::fill(seen, seen + 1024u, kInvalidPageId);
+        std::size_t out = 0u;
+        const auto add = [&](const uint32_t* ids, std::size_t n) noexcept {
+            for (std::size_t i = 0u; i < n; ++i) {
+                const uint32_t id = ids[i];
+                if (id == kInvalidPageId) continue;
+                std::size_t p = (id * 2654435761u) & 1023u;
+                for (;;) {
+                    if (seen[p] == id) break;
+                    if (seen[p] == kInvalidPageId) {
+                        seen[p] = id;
+                        if (out < cap) out_ids[out++] = id;
+                        break;
+                    }
+                    p = (p + 1u) & 1023u;
+                }
+            }
+        };
+        add(temporal_ids_.data() + idx * kTemporalPrevMax, temporal_n_[idx]);
+        if (temporal_window_ > 1u) {
+            const std::size_t sets = static_cast<std::size_t>(temporal_window_ - 1u);
+            const std::size_t cell = idx * sets;
+            for (std::size_t h = 0u; h < sets; ++h) {
+                const std::size_t most_recent_first = (temporal_hist_head_[idx] + sets - 1u - h) % sets;
+                add(temporal_hist_ids_.data() + (cell + most_recent_first) * kTemporalPrevMax,
+                    temporal_hist_n_[cell + most_recent_first]);
+            }
+        }
+        return out;
     }
 
     // Targeted warm seed after a cold reset/restore: map COMMITTED token ids of the last causal row to pages
@@ -1958,13 +2225,88 @@ public:
         for (const uint32_t pg : ids) {
             bool needs_fetch = false;
             (void)reserve_impl(PageKey{req_id, layer_id, pg}, /*pin=*/false, nullptr, nullptr, nullptr,
-                               /*index_only=*/true, &needs_fetch);
+                               /*index_only=*/true, &needs_fetch, /*allow_slabless=*/true);
         }
         (void)temporal_record_committed(req_id, layer_id, ids.data(), ids.size());
         if (out_seeded_ids != nullptr) {
             for (std::size_t i = 0u; i < ids.size(); ++i) out_seeded_ids[i] = ids[i];
         }
         return ids.size();
+    }
+
+    // ---- W57 L2: build-time anchor pre-warm (payload-less) ------------------------------------------
+    // Admits for (slot_id, layer_idx): page 0 (sink), the newest `recent_pages` pages and the top-`top_energy_k`
+    // pages by centroid L2 norm (scale * ||centroid||) among the newest `energy_window` pages of `index`
+    // (0 = whole index). Slabless region off: at most capacity/8 slab pages are taken, and only from the free
+    // list while the slab is at least half free, so a prewarm never evicts a payload page. Slabless region on:
+    // anchors go to the compact region (which may churn its own payload-less entries) and pages_ is untouched.
+    // Probe statistics (lookups / hits / misses) are deliberately left alone. Returns pages newly admitted;
+    // *out_already (optional) receives candidates that were already resident.
+    static constexpr uint32_t kPrewarmRecentMax = 1024u;
+    static constexpr uint32_t kPrewarmEnergyMax = 2048u;
+
+    std::size_t prewarm_anchor_pages(
+        uint32_t slot_id,
+        uint32_t layer_idx,
+        const MFlashPageIndex& index,
+        uint32_t recent_pages,
+        uint32_t top_energy_k,
+        uint32_t energy_window = 2048u,
+        std::size_t* out_already = nullptr) noexcept
+    {
+        if (out_already != nullptr) *out_already = 0u;
+        const std::size_t n = index.num_pages();
+        if (n == 0u) return 0u;
+        uint32_t want[1u + kPrewarmRecentMax + kPrewarmEnergyMax];
+        std::size_t n_want = 0u;
+        want[n_want++] = 0u;                                                   // sink page
+        const std::size_t rec = std::min<std::size_t>(std::min<std::size_t>(recent_pages, kPrewarmRecentMax), n);
+        for (std::size_t p = n - rec; p < n; ++p) want[n_want++] = static_cast<uint32_t>(p);
+        const std::size_t k = std::min<std::size_t>(top_energy_k, kPrewarmEnergyMax);
+        if (k > 0u) {
+            const std::size_t win = (energy_window == 0u) ? n : std::min<std::size_t>(energy_window, n);
+            struct EnergyPage { float energy; uint32_t page; };
+            EnergyPage heap[kPrewarmEnergyMax];
+            std::size_t h = 0u;
+            const auto lower_energy = [](const EnergyPage& a, const EnergyPage& b) noexcept {
+                // min-heap: the root is the least valuable page (lowest energy; larger page id on ties)
+                return (a.energy != b.energy) ? (a.energy > b.energy) : (a.page > b.page);
+            };
+            for (std::size_t p = n - win; p < n; ++p) {
+                const uint8_t* c = index.centroids_u8() + p * kIndexDim;
+                int32_t sq = 0;
+                for (std::size_t d = 0u; d < kIndexDim; ++d) {
+                    const int32_t v = static_cast<int32_t>(c[d]) - 128;
+                    sq += v * v;
+                }
+                const EnergyPage ep{index.scales()[p] * std::sqrt(static_cast<float>(sq)), static_cast<uint32_t>(p)};
+                if (h < k) {
+                    heap[h++] = ep;
+                    std::push_heap(heap, heap + h, lower_energy);
+                } else if (lower_energy(heap[0], ep)) {                        // ep has more energy than the root
+                    std::pop_heap(heap, heap + h, lower_energy);
+                    heap[h - 1u] = ep;
+                    std::push_heap(heap, heap + h, lower_energy);
+                }
+            }
+            for (std::size_t i = 0u; i < h; ++i) want[n_want++] = heap[i].page;
+        }
+        std::sort(want, want + n_want);
+        n_want = static_cast<std::size_t>(std::unique(want, want + n_want) - want);
+
+        std::lock_guard<std::mutex> lk(mtx_);
+        const bool slabless = io_capacity_ > 0u;
+        std::size_t admitted = 0u, already = 0u;
+        const std::size_t cap = slabless ? n_want : std::min(n_want, std::max<std::size_t>(1u, capacity_ / 8u));
+        for (std::size_t i = 0u; i < cap; ++i) {
+            bool is_new = false;
+            const PageKey key{slot_id, layer_idx, want[i]};
+            const uint32_t slot = admit_payloadless_unlocked(key, /*allow_slab=*/!slabless, &is_new);
+            if (slot == kInvalidSlot) break;          // legacy: slab no longer half free -> stop, never evict
+            if (is_new) ++admitted; else ++already;
+        }
+        if (out_already != nullptr) *out_already = already;
+        return admitted;
     }
 
 private:
@@ -2031,6 +2373,7 @@ private:
 
     void rl_list_insert_unlocked(uint32_t slot) noexcept {
         const uint64_t rlk = make_rl_key(slots_[slot].key.req_id, slots_[slot].key.layer_id);
+        if (min_pages_per_layer_ > 0u) ++rl_counts_[rlk];   // W57 L8
         slots_[slot].rl_prev = kInvalidSlot;
         const auto it = rl_heads_.find(rlk);
         if (it == rl_heads_.end()) {
@@ -2058,8 +2401,27 @@ private:
             }
         }
         if (next != kInvalidSlot) slots_[next].rl_prev = prev;
+        if (min_pages_per_layer_ > 0u) {                    // W57 L8
+            const auto cit = rl_counts_.find(rlk);
+            if (cit != rl_counts_.end() && --cit->second == 0u) rl_counts_.erase(cit);
+        }
         slots_[slot].rl_prev = kInvalidSlot;
         slots_[slot].rl_next = kInvalidSlot;
+    }
+
+    // W57 L8: true when the page's (slot, layer) group is already at or below the soft floor. No-op when off.
+    bool floor_protected_unlocked(const SlotMeta& sm) const noexcept {
+        if (min_pages_per_layer_ == 0u) return false;
+        const auto it = rl_counts_.find(make_rl_key(sm.key.req_id, sm.key.layer_id));
+        return it != rl_counts_.end() && static_cast<std::size_t>(it->second) <= min_pages_per_layer_;
+    }
+
+    void rl_counts_rebuild_unlocked() {
+        rl_counts_.clear();
+        if (min_pages_per_layer_ == 0u) return;
+        for (const SlotMeta& sm : slots_) {
+            if (sm.valid) ++rl_counts_[make_rl_key(sm.key.req_id, sm.key.layer_id)];
+        }
     }
 
     uint32_t clock_evict_unlocked(PageKey* out_evicted_key) noexcept {
@@ -2077,6 +2439,10 @@ private:
                 ++pin_skips_;
                 continue;
             }
+            if (floor_protected_unlocked(sm)) {   // W57 L8; soft: the final pass below ignores the floor
+                ++floor_skips_;
+                continue;
+            }
             if (demand_weighted_ && sm.lfu > 0u) continue;
             if (sm.ref != 0u) {
                 sm.ref = 0u;
@@ -2084,7 +2450,7 @@ private:
             }
             return evict_slot_unlocked(slot, out_evicted_key);
         }
-        if (demand_weighted_) {
+        if (demand_weighted_ || min_pages_per_layer_ > 0u) {
             for (std::size_t step = 0u; step < capacity_; ++step) {
                 const uint32_t slot = static_cast<uint32_t>(clock_hand_);
                 clock_hand_ = (clock_hand_ + 1u) % capacity_;
@@ -2095,9 +2461,227 @@ private:
         return kInvalidSlot;
     }
 
+    // W57 L3: CLOCK sweep over the compact index-only region [capacity_, capacity_ + io_capacity_). Same
+    // second-chance rules as clock_evict_unlocked; pinned entries are never taken and the L8 floor is soft.
+    // The hand persists between calls and each sweep is bounded, so a full protected region costs O(65536)
+    // per call at worst instead of O(io_capacity_); the caller then falls back to the slab path.
+    uint32_t io_clock_evict_unlocked() noexcept {
+        const std::size_t cap = io_capacity_;
+        const std::size_t sweep = std::min<std::size_t>(cap * 2u, std::size_t{1u} << 16);
+        for (std::size_t step = 0u; step < sweep; ++step) {
+            const uint32_t slot = static_cast<uint32_t>(capacity_ + io_clock_hand_);
+            io_clock_hand_ = (io_clock_hand_ + 1u) % cap;
+            SlotMeta& sm = slots_[slot];
+            if (!sm.valid) continue;
+            if (sm.pin_count > 0u) {
+                ++pin_skips_;
+                continue;
+            }
+            if (floor_protected_unlocked(sm)) {
+                ++floor_skips_;
+                continue;
+            }
+            if (demand_weighted_ && sm.lfu > 0u) continue;
+            if (sm.ref != 0u) {
+                sm.ref = 0u;
+                continue;
+            }
+            return evict_slot_unlocked(slot, nullptr);
+        }
+        const std::size_t last = std::min<std::size_t>(cap, std::size_t{1u} << 15);
+        for (std::size_t step = 0u; step < last; ++step) {   // floor / lfu never block an eviction for good
+            const uint32_t slot = static_cast<uint32_t>(capacity_ + io_clock_hand_);
+            io_clock_hand_ = (io_clock_hand_ + 1u) % cap;
+            SlotMeta& sm = slots_[slot];
+            if (sm.valid && sm.pin_count == 0u) return evict_slot_unlocked(slot, nullptr);
+        }
+        return kInvalidSlot;
+    }
+
+    // W57 L3: move a slabless (payload-less) entry to a fresh slab slot so a payload caller can repack it.
+    // Returns the new slab slot, or kInvalidSlot when the slab is full and every page is pinned (entry unchanged).
+    uint32_t migrate_to_slab_unlocked(uint32_t io_slot, bool* out_evicted) noexcept {
+        uint32_t slot = kInvalidSlot;
+        bool evicted = false;
+        if (!free_slots_.empty()) {
+            slot = free_slots_.back();
+            free_slots_.pop_back();
+        } else {
+            slot = clock_evict_unlocked(nullptr);
+            if (slot == kInvalidSlot) return kInvalidSlot;
+            evicted = true;
+        }
+        SlotMeta& src = slots_[io_slot];
+        SlotMeta& dst = slots_[slot];
+        dst = src;
+        rl_list_remove_unlocked(io_slot);
+        rl_list_insert_unlocked(slot);
+        hash_erase_unlocked(dst.key);
+        hash_insert_unlocked(dst.key, hash_page_key(dst.key), slot);
+        src.valid = 0u;
+        src.pin_count = 0u;
+        src.ref = 0u;
+        src.lfu = 0u;
+        src.index_only = 0u;
+        io_free_.push_back(io_slot);
+        --io_resident_;
+        if (out_evicted != nullptr) *out_evicted = evicted;
+        return slot;
+    }
+
+    // W57 L2: payload-less admission for prewarm_anchor_pages. Caller holds mtx_. Probe statistics are not
+    // touched. allow_slab: without a slabless region take a free slab page, but only while the slab is at
+    // least half free (a prewarm never evicts).
+    uint32_t admit_payloadless_unlocked(const PageKey& key, bool allow_slab, bool* out_new) noexcept {
+        const std::size_t found = hash_find_unlocked(key);
+        if (found != kInvalidTableIdx) {
+            if (out_new != nullptr) *out_new = false;
+            return table_[found].slot;
+        }
+        uint32_t slot = kInvalidSlot;
+        if (io_capacity_ > 0u) {
+            if (!io_free_.empty()) {
+                slot = io_free_.back();
+                io_free_.pop_back();
+            } else {
+                slot = io_clock_evict_unlocked();
+            }
+        } else if (allow_slab && !free_slots_.empty() && free_slots_.size() * 2u > capacity_) {
+            slot = free_slots_.back();
+            free_slots_.pop_back();
+        }
+        if (slot == kInvalidSlot) {
+            if (out_new != nullptr) *out_new = false;
+            return kInvalidSlot;
+        }
+        const bool slabless = slot >= capacity_;
+        SlotMeta& sm = slots_[slot];
+        sm.key = key;
+        sm.valid = 1u;
+        sm.ref = demand_weighted_ ? 0u : 1u;
+        sm.lfu = 0u;
+        sm.index_only = 1u;
+        sm.pin_count = 0u;
+        rl_list_insert_unlocked(slot);
+        hash_insert_unlocked(key, hash_page_key(key), slot);
+        ++resident_pages_;
+        ++inserts_;
+        ++prewarm_admits_;
+        if (slabless) {
+            ++io_resident_;
+            ++io_inserts_;
+        }
+        ever_seen_insert(key);
+        if (out_new != nullptr) *out_new = true;
+        return slot;
+    }
+
+    // ---- W57 L1: bounded ever-seen fingerprint filter. Bookkeeping only: nothing here feeds a policy. ----
+    static constexpr std::size_t kEverSeenWays = 4u;
+
+    void ever_seen_rebuild_unlocked(std::size_t total_slots) {
+        const std::size_t want = std::min<std::size_t>(
+            std::max<std::size_t>(total_slots * 8u, std::size_t{1u} << 18), std::size_t{1u} << 22);
+        const std::size_t cap = detail::next_pow2(want);
+        ever_seen_.assign(cap, 0u);                 // 0 = empty
+        ever_seen_sets_ = cap / kEverSeenWays;
+        ever_seen_set_mask_ = ever_seen_sets_ - 1u;
+        ever_seen_victim_ = 0u;
+    }
+    static uint32_t key_fingerprint(uint64_t h) noexcept { return static_cast<uint32_t>(h >> 32) | 1u; }
+    bool ever_seen_lookup(const PageKey& key) const noexcept {
+        const uint64_t h = hash_page_key(key);
+        const uint32_t fp = key_fingerprint(h);
+        const std::size_t base = (static_cast<std::size_t>(h) & ever_seen_set_mask_) * kEverSeenWays;
+        for (std::size_t w = 0u; w < kEverSeenWays; ++w) {
+            if (ever_seen_[base + w] == fp) return true;
+        }
+        return false;
+    }
+    void ever_seen_insert(const PageKey& key) noexcept {
+        const uint64_t h = hash_page_key(key);
+        const uint32_t fp = key_fingerprint(h);
+        const std::size_t base = (static_cast<std::size_t>(h) & ever_seen_set_mask_) * kEverSeenWays;
+        for (std::size_t w = 0u; w < kEverSeenWays; ++w) {
+            if (ever_seen_[base + w] == fp) return;
+        }
+        ever_seen_[base + (ever_seen_victim_++ & (kEverSeenWays - 1u))] = fp;   // lossy: one way is replaced
+    }
+
+    // ---- W57 L6: ghost FIFO + doorkeeper count + 4-bit Count-Min frequency sketch (opt-in) ----
+    static constexpr uint8_t kFreqMax = 15u;
+    static constexpr uint8_t kGhostWarmFreq = 2u;      // re-referenced at least twice => admitted warm
+    static constexpr std::size_t kGhostCountMult = 64u;  // doorkeeper table = 64x ring => ~1.6 % false warm
+
+    void freq_alloc_unlocked() {
+        const std::size_t total = capacity_ + io_capacity_;
+        const std::size_t n = detail::next_pow2(std::max<std::size_t>(total, std::size_t{1u} << 9));
+        freq_.assign(n, 0u);                          // two 4-bit counters per byte => 2n counters
+        freq_mask_ = n * 2u - 1u;
+        freq_bumps_ = 0u;
+    }
+    static uint8_t freq_read(const std::vector<uint8_t>& t, std::size_t i) noexcept {
+        const uint8_t b = t[i >> 1];
+        return static_cast<uint8_t>((i & 1u) ? (b >> 4) : (b & 0x0Fu));
+    }
+    static void freq_bump_cell(std::vector<uint8_t>& t, std::size_t i) noexcept {
+        uint8_t& b = t[i >> 1];
+        const uint8_t c = freq_read(t, i);
+        if (c >= kFreqMax) return;
+        const uint8_t nc = static_cast<uint8_t>(c + 1u);
+        b = static_cast<uint8_t>((i & 1u) ? static_cast<uint8_t>((b & 0x0Fu) | (nc << 4))
+                                         : static_cast<uint8_t>((b & 0xF0u) | nc));
+    }
+    void freq_bump_unlocked(uint64_t h) noexcept {
+        freq_bump_cell(freq_, static_cast<std::size_t>(h) & freq_mask_);
+        freq_bump_cell(freq_, static_cast<std::size_t>(h >> 19) & freq_mask_);
+        if (++freq_bumps_ > freq_mask_) {             // aging: halve every table-pass worth of bumps
+            freq_bumps_ = 0u;
+            for (uint8_t& b : freq_) {
+                b = static_cast<uint8_t>(((b & 0x0Fu) >> 1) | ((((b >> 4) & 0x0Fu) >> 1) << 4));
+            }
+        }
+    }
+    uint8_t freq_estimate_unlocked(uint64_t h) const noexcept {
+        const uint8_t a = freq_read(freq_, static_cast<std::size_t>(h) & freq_mask_);
+        const uint8_t b = freq_read(freq_, static_cast<std::size_t>(h >> 19) & freq_mask_);
+        return static_cast<uint8_t>(std::min(a, b));
+    }
+    void ghost_push_unlocked(const PageKey& key) noexcept {
+        const uint32_t fp = key_fingerprint(hash_page_key(key));
+        const std::size_t ring_n = ghost_mask_ + 1u;
+        if (ghost_size_ == ring_n) {                  // ring full: the oldest fingerprint leaves
+            uint8_t& old = ghost_cnt_[(ghost_ring_[ghost_pos_] * 2654435761u) & ghost_cnt_mask_];
+            if (old > 0u) --old;
+        }
+        ghost_ring_[ghost_pos_] = fp;
+        ghost_pos_ = (ghost_pos_ + 1u) & ghost_mask_;
+        if (ghost_size_ < ring_n) ++ghost_size_;
+        uint8_t& cnt = ghost_cnt_[(fp * 2654435761u) & ghost_cnt_mask_];
+        if (cnt != 255u) ++cnt;
+    }
+    bool ghost_is_warm_unlocked(const PageKey& key) const noexcept {
+        if (ghost_size_ == 0u) return false;
+        const uint64_t h = hash_page_key(key);
+        return ghost_cnt_[(key_fingerprint(h) * 2654435761u) & ghost_cnt_mask_] > 0u
+            || freq_estimate_unlocked(h) >= kGhostWarmFreq;
+    }
+
+    // W57 L7: the outgoing committed set moves into the history ring of (slot, layer) `idx`. Caller holds mtx_.
+    void temporal_push_history_unlocked(std::size_t idx, const uint32_t* cur_dst) noexcept {
+        const uint32_t sets = temporal_window_ - 1u;
+        const uint32_t h = temporal_hist_head_[idx];
+        const uint8_t cur_n = temporal_n_[idx];
+        std::copy(cur_dst, cur_dst + cur_n, temporal_hist_ids_.data() + (idx * sets + h) * kTemporalPrevMax);
+        temporal_hist_n_[idx * sets + h] = cur_n;
+        temporal_hist_head_[idx] = static_cast<uint8_t>((h + 1u) % sets);
+    }
+
     uint32_t evict_slot_unlocked(uint32_t slot, PageKey* out_evicted_key) noexcept {
         SlotMeta& sm = slots_[slot];
+        const bool slabless = slot >= capacity_;
         if (out_evicted_key != nullptr) *out_evicted_key = sm.key;
+        if (ghost_enabled_) ghost_push_unlocked(sm.key);   // W57 L6
         rl_list_remove_unlocked(slot);
         hash_erase_unlocked(sm.key);
         sm.valid = 0u;
@@ -2105,12 +2689,26 @@ private:
         sm.index_only = 0u;
         --resident_pages_;
         ++evictions_;
+        if (slabless) {
+            --io_resident_;
+            ++io_evictions_;
+        }
         return slot;
     }
 
     void temporal_clear_unlocked(uint32_t req_id, uint32_t layer_id) noexcept {
         if (temporal_ids_.empty() || req_id >= temporal_slots_) return;
         const std::size_t base = static_cast<std::size_t>(req_id) * temporal_layers_;
+        if (temporal_window_ > 1u) {                // W57 L7: the history of the same (slot, layer) goes too
+            const std::size_t sets = temporal_window_ - 1u;
+            std::size_t from = 0u, count = 0u;
+            if (layer_id == kAllLayers) count = temporal_layers_;
+            else if (layer_id < temporal_layers_) { from = layer_id; count = 1u; }
+            if (count > 0u) {
+                std::fill(temporal_hist_n_.begin() + static_cast<std::ptrdiff_t>((base + from) * sets),
+                          temporal_hist_n_.begin() + static_cast<std::ptrdiff_t>((base + from + count) * sets), 0u);
+            }
+        }
         if (layer_id == kAllLayers) {
             std::fill(temporal_n_.begin() + static_cast<std::ptrdiff_t>(base),
                       temporal_n_.begin() + static_cast<std::ptrdiff_t>(base + temporal_layers_), 0u);
@@ -2156,6 +2754,43 @@ private:
     std::vector<uint8_t>              temporal_n_;                // [slot][layer]
     uint32_t                          temporal_slots_ = 0u;
     uint32_t                          temporal_layers_ = 0u;
+    // ---- W57 state. Everything below is inert at its default, so the legacy paths are byte-identical. ----
+    // L1: ever-seen fingerprint filter (bookkeeping only) and the probe-miss split it feeds.
+    std::vector<uint32_t>             ever_seen_;                  // 4-way sets, 0 = empty
+    std::size_t                       ever_seen_sets_ = 0u;
+    std::size_t                       ever_seen_set_mask_ = 0u;
+    uint32_t                          ever_seen_victim_ = 0u;
+    uint64_t                          first_touch_misses_ = 0u;
+    uint64_t                          evicted_reprobe_misses_ = 0u;
+    // L3: slabless index-only region; its slots are ids in [capacity_, capacity_ + io_capacity_) of slots_.
+    std::size_t                       io_capacity_ = 0u;
+    std::size_t                       io_resident_ = 0u;
+    std::size_t                       io_clock_hand_ = 0u;
+    std::vector<uint32_t>             io_free_;
+    uint64_t                          io_inserts_ = 0u;
+    uint64_t                          io_evictions_ = 0u;
+    uint64_t                          prewarm_admits_ = 0u;         // L2
+    // L6: ghost ring + doorkeeper counts + 4-bit Count-Min sketch.
+    bool                              ghost_enabled_ = false;
+    std::vector<uint32_t>             ghost_ring_;
+    std::vector<uint8_t>              ghost_cnt_;
+    std::size_t                       ghost_mask_ = 0u;            // ring size - 1
+    std::size_t                       ghost_cnt_mask_ = 0u;        // doorkeeper table size - 1
+    std::size_t                       ghost_pos_ = 0u;
+    std::size_t                       ghost_size_ = 0u;
+    std::vector<uint8_t>              freq_;
+    std::size_t                       freq_mask_ = 0u;
+    std::size_t                       freq_bumps_ = 0u;
+    uint64_t                          ghost_hits_ = 0u;
+    // L8: per-(slot, layer) soft floor; counts are maintained only while a floor is set.
+    std::size_t                       min_pages_per_layer_ = 0u;
+    std::unordered_map<uint64_t, uint32_t> rl_counts_;
+    uint64_t                          floor_skips_ = 0u;
+    // L7: window_n - 1 older committed sets per (slot, layer); empty while temporal_window_ == 1.
+    uint32_t                          temporal_window_ = 1u;
+    std::vector<uint32_t>             temporal_hist_ids_;
+    std::vector<uint8_t>              temporal_hist_n_;
+    std::vector<uint8_t>              temporal_hist_head_;
 };
 
 // ============================================================================

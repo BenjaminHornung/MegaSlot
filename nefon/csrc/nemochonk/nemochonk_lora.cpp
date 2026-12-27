@@ -1248,6 +1248,7 @@ SwiftLoRAAdapter::SwiftLoRAAdapter(SwiftLoRAAdapter&& other) noexcept {
     effective_scale = other.effective_scale;
     is_int8_quantized = other.is_int8_quantized;
     device_int8_staged = other.device_int8_staged;
+    is_mixed_rank = other.is_mixed_rank;
     targets_ = std::move(other.targets_);
     index_by_name_ = std::move(other.index_by_name_);
     applied_flags_ = std::move(other.applied_flags_);
@@ -1263,6 +1264,7 @@ SwiftLoRAAdapter& SwiftLoRAAdapter::operator=(SwiftLoRAAdapter&& other) noexcept
         effective_scale = other.effective_scale;
         is_int8_quantized = other.is_int8_quantized;
         device_int8_staged = other.device_int8_staged;
+        is_mixed_rank = other.is_mixed_rank;
         targets_ = std::move(other.targets_);
         index_by_name_ = std::move(other.index_by_name_);
         applied_flags_ = std::move(other.applied_flags_);
@@ -1278,6 +1280,7 @@ void SwiftLoRAAdapter::clear() {
     effective_scale = 0.0f;
     is_int8_quantized = false;
     device_int8_staged = false;
+    is_mixed_rank = false;
     targets_.clear();
     index_by_name_.clear();
     applied_flags_.clear();
@@ -1332,7 +1335,8 @@ void SwiftLoRAAdapter::load(
     if (!acfg.contains("r") || !acfg["r"].is_number_integer()) {
         throw std::runtime_error("SwiftLoRA: config missing integer rank 'r'");
     }
-    r = acfg["r"].get<int>();
+    const int config_r = acfg["r"].get<int>();
+    r = config_r;
     if (r <= 0 || r > 512) {
         throw std::runtime_error("SwiftLoRA: invalid rank r=" + std::to_string(r) + " (expected 1..512)");
     }
@@ -1348,11 +1352,23 @@ void SwiftLoRAAdapter::load(
         throw std::runtime_error("SwiftLoRA: invalid alpha in config");
     }
 
+    bool has_top_scaling = false;
+    float top_scaling = 0.0f;
+    if (acfg.contains("scaling") && acfg["scaling"].is_number()) {
+        top_scaling = acfg["scaling"].get<float>();
+        if (!std::isfinite(top_scaling) || top_scaling < 0.0f) {
+            throw std::runtime_error("SwiftLoRA: invalid scaling in config");
+        }
+        has_top_scaling = true;
+    }
+
     use_rslora = acfg.value("use_rslora", false);
     user_scale = user_lora_scale;
-    const double base_scale = use_rslora
-        ? (static_cast<double>(alpha) / std::sqrt(static_cast<double>(r)))
-        : (static_cast<double>(alpha) / static_cast<double>(r));
+    const double base_scale = has_top_scaling
+        ? static_cast<double>(top_scaling)
+        : (use_rslora
+               ? (static_cast<double>(alpha) / std::sqrt(static_cast<double>(r)))
+               : (static_cast<double>(alpha) / static_cast<double>(r)));
     effective_scale = static_cast<float>(base_scale * static_cast<double>(user_scale));
 
     std::unordered_map<std::string, std::string> module_to_ckpt;
@@ -1364,23 +1380,127 @@ void SwiftLoRAAdapter::load(
         }
     }
 
+    // Optional per-module metadata overrides (mixed-rank adapters such as Core v7++ Slot 1:
+    // 128 x r=40 rsLoRA modules + 24 x r=8 standard LoRA DSA qkv modules).
+    struct ModuleMetaOverride {
+        bool has_r = false;
+        int r = 0;
+        bool has_alpha = false;
+        float alpha = 0.0f;
+        bool has_use_rslora = false;
+        bool use_rslora = false;
+        bool has_scaling = false;
+        float scaling = 0.0f;
+    };
+    std::unordered_map<std::string, ModuleMetaOverride> meta_by_canon;
+    const auto* mod_map_ptr = module_to_ckpt.empty() ? nullptr : &module_to_ckpt;
+    if (acfg.contains("adapter_meta") && acfg["adapter_meta"].is_object()) {
+        const auto& ameta = acfg["adapter_meta"];
+        meta_by_canon.reserve(ameta.size());
+        for (auto it = ameta.begin(); it != ameta.end(); ++it) {
+            if (!it.value().is_object()) continue;
+            const auto& mv = it.value();
+            ModuleMetaOverride mo;
+            if (mv.contains("r") && mv["r"].is_number_integer()) {
+                const int mr = mv["r"].get<int>();
+                if (mr >= 1 && mr <= 512) {
+                    mo.has_r = true;
+                    mo.r = mr;
+                }
+            }
+            if (mv.contains("alpha") && mv["alpha"].is_number()) {
+                const float ma = mv["alpha"].get<float>();
+                if (!std::isfinite(ma) || ma < 0.0f) {
+                    throw std::runtime_error(
+                        "SwiftLoRA: invalid adapter_meta alpha for '" + it.key() + "'");
+                }
+                mo.has_alpha = true;
+                mo.alpha = ma;
+            } else if (mv.contains("lora_alpha") && mv["lora_alpha"].is_number()) {
+                const float ma = mv["lora_alpha"].get<float>();
+                if (!std::isfinite(ma) || ma < 0.0f) {
+                    throw std::runtime_error(
+                        "SwiftLoRA: invalid adapter_meta lora_alpha for '" + it.key() + "'");
+                }
+                mo.has_alpha = true;
+                mo.alpha = ma;
+            }
+            if (mv.contains("use_rslora") && mv["use_rslora"].is_boolean()) {
+                mo.has_use_rslora = true;
+                mo.use_rslora = mv["use_rslora"].get<bool>();
+            }
+            if (mv.contains("scaling") && mv["scaling"].is_number()) {
+                const float ms = mv["scaling"].get<float>();
+                if (!std::isfinite(ms) || ms < 0.0f) {
+                    throw std::runtime_error(
+                        "SwiftLoRA: invalid adapter_meta scaling for '" + it.key() + "'");
+                }
+                mo.has_scaling = true;
+                mo.scaling = ms;
+            }
+            std::string canon_meta;
+            try {
+                canon_meta = canonicalize_target_key(it.key(), cfg, mod_map_ptr, allow_gdp);
+            } catch (const std::exception&) {
+                // Ignore extra metadata entries for modules not present in this export.
+                canon_meta.clear();
+            }
+            if (!canon_meta.empty()) {
+                meta_by_canon[canon_meta] = mo;
+            }
+        }
+    }
+
+    auto resolve_module_scale = [&](const std::string& canon, int r_mod) -> float {
+        double mod_base = 0.0;
+        const auto mit = meta_by_canon.find(canon);
+        if (mit != meta_by_canon.end()) {
+            const ModuleMetaOverride& mo = mit->second;
+            if (mo.has_scaling) {
+                mod_base = static_cast<double>(mo.scaling);
+            } else {
+                const float mod_alpha = mo.has_alpha ? mo.alpha : alpha;
+                const bool mod_rslora = mo.has_use_rslora ? mo.use_rslora : use_rslora;
+                mod_base = mod_rslora
+                    ? (static_cast<double>(mod_alpha) / std::sqrt(static_cast<double>(r_mod)))
+                    : (static_cast<double>(mod_alpha) / static_cast<double>(r_mod));
+            }
+        } else if (has_top_scaling) {
+            mod_base = static_cast<double>(top_scaling);
+        } else {
+            mod_base = use_rslora
+                ? (static_cast<double>(alpha) / std::sqrt(static_cast<double>(r_mod)))
+                : (static_cast<double>(alpha) / static_cast<double>(r_mod));
+        }
+        return static_cast<float>(mod_base * static_cast<double>(user_scale));
+    };
+
     const fs::path& weights_path = resolved.weights_path;
     const bool transpose_b = lora_coalesced_mtiled_enabled();
+    int min_rank_seen = 0;
+    int max_rank_seen = 0;
+    auto record_module_rank = [&](int r_mod) {
+        if (min_rank_seen == 0 || r_mod < min_rank_seen) min_rank_seen = r_mod;
+        if (r_mod > max_rank_seen) max_rank_seen = r_mod;
+        r = std::max(r, r_mod);
+    };
     auto push_target = [&](const std::string& canon, int out_dim, int in_dim,
+                           int r_mod, float mod_scale,
                            std::vector<float>&& a_vec, std::vector<float>&& b_vec) {
         TargetPair tp;
         tp.mistral_weight_name = canon;
         tp.out_dim = out_dim;
         tp.in_dim = in_dim;
-        tp.rank = r;
+        tp.rank = r_mod;
+        tp.scale = mod_scale;
         tp.a = std::move(a_vec);
         if (transpose_b) {
             std::vector<float> b_t(b_vec.size());
             const size_t out_sz = static_cast<size_t>(out_dim);
-            const size_t r_sz = static_cast<size_t>(r);
+            const size_t r_sz = static_cast<size_t>(r_mod);
             for (int o = 0; o < out_dim; ++o) {
                 const size_t src_row = static_cast<size_t>(o) * r_sz;
-                for (int k = 0; k < r; ++k) {
+                for (int k = 0; k < r_mod; ++k) {
                     b_t[static_cast<size_t>(k) * out_sz + static_cast<size_t>(o)] =
                         b_vec[src_row + static_cast<size_t>(k)];
                 }
@@ -1391,6 +1511,7 @@ void SwiftLoRAAdapter::load(
             tp.b = std::move(b_vec);
             tp.b_transposed = false;
         }
+        record_module_rank(r_mod);
         const size_t idx = targets_.size();
         index_by_name_.emplace(tp.mistral_weight_name, idx);
         targets_.push_back(std::move(tp));
@@ -1431,15 +1552,17 @@ void SwiftLoRAAdapter::load(
         targets_.reserve(parsed.modules.size());
 
         for (const auto& mv : parsed.modules) {
-            if (mv.rank != static_cast<int64_t>(r)) {
+            if (mv.rank < 1 || mv.rank > 512) {
                 throw std::runtime_error(
-                    "SwiftLoRA: INT8 rank mismatch for '" + mv.module_name + "': got r=" +
-                    std::to_string(mv.rank) + ", expected config r=" + std::to_string(r));
+                    "SwiftLoRA: invalid INT8 rank for '" + mv.module_name + "': got r=" +
+                    std::to_string(mv.rank) + " (expected 1..512, config r=" + std::to_string(config_r) + ")");
             }
+            const int r_mod = static_cast<int>(mv.rank);
             const std::string canon = canonicalize_target_key(mv.stem, cfg, mod_map, allow_gdp);
             if (index_by_name_.find(canon) != index_by_name_.end()) {
                 throw std::runtime_error("SwiftLoRA: duplicate INT8 target for '" + canon + "'");
             }
+            const float mod_scale = resolve_module_scale(canon, r_mod);
             cold_ranks_max = std::max(cold_ranks_max, mv.int8_ranks);
             protected_ranks_max = std::max(protected_ranks_max, mv.bf16_ranks);
 
@@ -1449,9 +1572,11 @@ void SwiftLoRAAdapter::load(
                 tp.mistral_weight_name = canon;
                 tp.out_dim = static_cast<int>(mv.d_out);
                 tp.in_dim = static_cast<int>(mv.d_in);
-                tp.rank = r;
+                tp.rank = r_mod;
+                tp.scale = mod_scale;
                 tp.b_transposed = false;
                 tp.int8_payload = stage_packed_module_int8(mv, wht_rot);
+                record_module_rank(r_mod);
                 const size_t idx = targets_.size();
                 index_by_name_.emplace(tp.mistral_weight_name, idx);
                 targets_.push_back(std::move(tp));
@@ -1463,12 +1588,14 @@ void SwiftLoRAAdapter::load(
                         "SwiftLoRA: failed to dequantize INT8 module '" + mv.module_name + "': " + i8_err);
                 }
                 push_target(canon, static_cast<int>(mv.d_out), static_cast<int>(mv.d_in),
-                            std::move(a_vec), std::move(b_vec));
+                            r_mod, mod_scale, std::move(a_vec), std::move(b_vec));
             }
         }
 
         is_int8_quantized = true;
         device_int8_staged = device_int8;
+        is_mixed_rank = !targets_.empty() &&
+                        (min_rank_seen != max_rank_seen || max_rank_seen != config_r);
         applied_flags_.assign(targets_.size(), 0);
 
         const std::string_view sch = lora_int8::scheme_name(parsed.scheme);
@@ -1563,15 +1690,20 @@ void SwiftLoRAAdapter::load(
         std::vector<float> a_vec = decode_tensor_f32(p.key_a, ea, sf.raw_ptr(ea), ra, in_dim);
         std::vector<float> b_vec = decode_tensor_f32(p.key_b, eb, sf.raw_ptr(eb), out_dim, rb);
 
-        if (ra != r || rb != r) {
+        if (ra != rb || ra < 1 || ra > 512) {
             throw std::runtime_error(
                 "SwiftLoRA: rank mismatch for '" + canon + "': A has r=" + std::to_string(ra) +
-                ", B has r=" + std::to_string(rb) + ", expected config r=" + std::to_string(r));
+                ", B has r=" + std::to_string(rb) + " (expected matching 1 <= r <= 512, config r=" +
+                std::to_string(config_r) + ")");
         }
+        const int r_mod = ra;
+        const float mod_scale = resolve_module_scale(canon, r_mod);
 
-        push_target(canon, out_dim, in_dim, std::move(a_vec), std::move(b_vec));
+        push_target(canon, out_dim, in_dim, r_mod, mod_scale, std::move(a_vec), std::move(b_vec));
     }
 
+    is_mixed_rank = !targets_.empty() &&
+                    (min_rank_seen != max_rank_seen || max_rank_seen != config_r);
     applied_flags_.assign(targets_.size(), 0);
 }
 
@@ -1645,7 +1777,7 @@ bool SwiftLoRAAdapter::fold_into_bf16(
         return false;
     }
     const size_t tidx = it->second;
-    std::vector<FoldEntry> entries{{effective_scale, &targets_[tidx]}};
+    std::vector<FoldEntry> entries{{targets_[tidx].scale, &targets_[tidx]}};
     fold_entries_into_buffer(
         mistral_weight_name, entries, FoldDtype::BF16, w_bf16, out_dim, in_dim, num_threads);
     mark_applied(tidx);
@@ -1664,7 +1796,7 @@ bool SwiftLoRAAdapter::fold_into_f16(
         return false;
     }
     const size_t tidx = it->second;
-    std::vector<FoldEntry> entries{{effective_scale, &targets_[tidx]}};
+    std::vector<FoldEntry> entries{{targets_[tidx].scale, &targets_[tidx]}};
     fold_entries_into_buffer(
         mistral_weight_name, entries, FoldDtype::F16, w_f16, out_dim, in_dim, num_threads);
     mark_applied(tidx);
@@ -1683,7 +1815,7 @@ bool SwiftLoRAAdapter::fold_into_f32(
         return false;
     }
     const size_t tidx = it->second;
-    std::vector<FoldEntry> entries{{effective_scale, &targets_[tidx]}};
+    std::vector<FoldEntry> entries{{targets_[tidx].scale, &targets_[tidx]}};
     fold_entries_into_buffer(
         mistral_weight_name, entries, FoldDtype::F32, w_f32, out_dim, in_dim, num_threads);
     mark_applied(tidx);
@@ -1755,7 +1887,7 @@ bool SwiftLoRAStack::fold_impl(
     for (const auto& ad : adapters) {
         auto it = ad.index_by_name_.find(mistral_weight_name);
         if (it != ad.index_by_name_.end()) {
-            entries.push_back({ad.effective_scale, &ad.targets_[it->second]});
+            entries.push_back({ad.targets_[it->second].scale, &ad.targets_[it->second]});
             matched.emplace_back(&ad, it->second);
         }
     }

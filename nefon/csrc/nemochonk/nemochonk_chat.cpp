@@ -1,9 +1,12 @@
 #include "nemochonk_chat.hpp"
 #include "effort_log.hpp"
+#include "nemochonk_omni_shm.hpp"   // Wave-56 Phase-A: typed content parts + media policy
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <unordered_map>
+#include <vector>
 
 namespace hf {
 namespace nemochonk {
@@ -56,6 +59,22 @@ std::string json_to_text(const nlohmann::json& v) {
     return v.dump();
 }
 
+// Wave-56 Phase-A: typed content walk. Pure text (string content, string parts, {"text"} parts)
+// takes the exact legacy path above; media parts (image_url / input_audio / video_url /
+// input_video_reference / inputs_embeds) are classified into OmniMediaPart records instead of
+// being flattened away. An empty media log is Allow and hashes nothing (zero overhead). With
+// media present the policy fails closed (NEFON_OMNI_ENABLE unset -> reject; set -> reject until
+// Phase-B2 integrates eval_prefill_omni) so no request ever runs on placeholder embeddings.
+std::string content_to_text(const nlohmann::json& v, size_t msg_index, omni::OmniRenderScope& scope) {
+    omni::OmniMediaLog log;
+    std::string text = omni::omni_content_to_text(v, msg_index, &log);
+    if (log.has_media()) {
+        scope.note(log);
+        const omni::OmniMediaDecision d = omni::omni_decide_media(log);
+        if (d.verdict != omni::OmniMediaVerdict::Allow) throw std::runtime_error(d.message);
+    }
+    return text;
+}
 // Reorder each consecutive run of `tool` messages to match the preceding assistant's
 // `tool_calls` order by `tool_call_id == tool_calls[].id` when all IDs resolve.
 nlohmann::json reorder_tool_results(
@@ -317,6 +336,7 @@ std::vector<EncodeSegment> Mistral5ChatEncoder::encode_segments(
         }
     }
 
+    omni::OmniRenderScope omni_scope;   // Wave-56 Phase-A: outermost render publishes the media summary
     std::vector<EncodeSegment> segs;
     auto sp = [&](std::string_view t) {
         segs.push_back({std::string(t), true});
@@ -353,9 +373,10 @@ std::vector<EncodeSegment> Mistral5ChatEncoder::encode_segments(
     };
 
     size_t user_idx = 0;
-    for (const auto& m : msgs) {
+    for (size_t msg_i = 0; msg_i < msgs.size(); ++msg_i) {
+        const auto& m = msgs[msg_i];
         const std::string role = m.value("role", "");
-        const std::string content = m.contains("content") ? json_to_text(m["content"]) : "";
+        const std::string content = m.contains("content") ? content_to_text(m["content"], msg_i, omni_scope) : "";
 
         if (role == "system" || role == "developer") {
             sp(kTagSysOpen);
@@ -456,6 +477,7 @@ std::vector<int64_t> Mistral5ChatEncoder::render_tokens_with_boundaries(
 ) const {
     if (out_msg_end_tokens) out_msg_end_tokens->clear();
     if (out_tools_end_token) *out_tools_end_token = 0;
+    omni::OmniRenderScope omni_scope;   // Wave-56 Phase-A: outermost render publishes the media summary
 
     const std::string eff = normalize_reasoning_effort(
         opts.enable_thinking, opts.reasoning_effort, tok_.default_reasoning_effort());
@@ -526,7 +548,7 @@ std::vector<int64_t> Mistral5ChatEncoder::render_tokens_with_boundaries(
     for (size_t i = 0; i < msgs.size(); ++i) {
         const auto& m = msgs[i];
         const std::string role = m.value("role", "");
-        const std::string content = m.contains("content") ? json_to_text(m["content"]) : "";
+        const std::string content = m.contains("content") ? content_to_text(m["content"], i, omni_scope) : "";
 
         if (role == "system" || role == "developer") {
             push_seg(kTagSysOpen, true);

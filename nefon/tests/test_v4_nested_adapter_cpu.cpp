@@ -1,5 +1,8 @@
 #include "nemochonk_v4_nested_adapter.cuh"
 
+#include <bit>
+#include <memory>
+#include <utility>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -177,12 +180,587 @@ void test_pytorch_fp32_fixture_parity() {
     std::printf("[INFO] worst_prepare_max_abs=%.3e worst_combine_max_abs=%.3e\n", worst_i, worst_o);
 }
 
+namespace v = hf::nemochonk::v4_nested;
+v::V4MicroBankHost make_w56_bank() {
+    v::V4MicroBankHost w{};
+    w.loaded = true;
+    w.g_tanh = 0.5f;
+    w.eta_m2.fill(1.f);
+    w.film_gamma_m2.assign(8 * 3072, 0.f);
+    w.film_beta_m2.assign(8 * 3072, 0.f);
+    w.delta_down_w.assign(8 * 9216, 0.f);
+    w.delta_up_w.assign(9216 * 8, 0.f);
+    w.tok0_w.assign(16 * 18432, 0.f);
+    w.tok0_b_folded_m2.assign(8 * 16, 0.f);
+    w.tok2_w.assign(9216 * 16, 0.f);
+    w.tok2_b.assign(9216, 0.f);
+    return w;
+}
+
+void test_w56_planes() {
+    using U = uint32_t;
+    const std::pair<U, U> cases[] = {{0, 0},
+                                     {0x80000000u, 0x80000000u},
+                                     {0x3f80007fu, 0x3f800000u},
+                                     {0x3f800080u, 0x3f800000u},
+                                     {0x3f800180u, 0x3f800200u},
+                                     {0xbf800180u, 0xbf800200u},
+                                     {0x00000081u, 0x00000100u},
+                                     {0x7f7fffffu, 0x7f7fff00u},
+                                     {0xff7fffffu, 0xff7fff00u},
+                                     {0x7f800000u, 0x7f800000u},
+                                     {0x7fc12345u, 0x7fc12300u}};
+    for (auto [in, want] : cases) {
+        uint16_t h;
+        uint8_t l;
+        v::pack24(std::bit_cast<float>(in), h, l);
+        CHECK(h == uint16_t(want >> 16) && l == uint8_t(want >> 8), "FP24 wire bytes");
+        CHECK(std::bit_cast<U>(v::unpack24(h, l)) == want, "FP24 RNE and saturation");
+    }
+    auto w = make_w56_bank();
+    w.cross_stream[1] = 0.25f;
+    w.cross_stream[6] = -0.125f;
+    w.film_gamma_m2[7 * 3072 + 17] = 0.5f;
+    for (int M : {1, 4, 16}) {
+        const int n = M * 9216;
+        std::vector<float> p(n), q(n), ref(n);
+        std::vector<uint16_t> hi(n + 2, 0xa55a);
+        std::vector<uint8_t> lo(n + 2, 0x69);
+        for (int i = 0; i < n; ++i) {
+            p[i] = 0.5f + float((i / 3072) % 7) / 32.f;
+            q[i] = float((i * 13 + i / 9216) % 997 - 498) / 1024.f;
+            v::pack24(q[i], hi[i + 1], lo[i + 1]);
+        }
+        v::ref_combine_micro_m2_f32(w, 7, M, p.data(), q.data(), p.data(), ref.data());
+        v::ref_combine_micro_m2_fp24(w, 7, M, p.data(), hi.data() + 1, lo.data() + 1);
+        float err = 0;
+        bool finite = true;
+        for (int i = 0; i < n; ++i) {
+            float got = v::unpack24(hi[i + 1], lo[i + 1]);
+            finite &= std::isfinite(got) && std::isfinite(ref[i]);
+            err = std::max(err, std::fabs(got - ref[i]));
+        }
+        CHECK(finite && err <= 1e-4f, "FP24 combine including cross-stream aliasing");
+        CHECK(hi.front() == 0xa55a && hi.back() == 0xa55a && lo.front() == 0x69 && lo.back() == 0x69,
+              "plane guards untouched");
+    }
+}
+
+void test_w56_slots() {
+    CHECK(v::accepted_row(0, -1, 3) == -1 && v::accepted_row(0, 4, 3) == -1 &&
+              v::committed_slot(0, 0, 0) == -1,
+          "invalid speculative indices");
+    for (int B = 1; B <= 4; ++B) {
+        for (size_t layer : {size_t(196608), size_t(50688)}) {
+            const size_t stride = layer == 196608 ? 1572864 : 405504;
+            CHECK(v::m2_stride(layer) == stride, "eight GDP lanes per slot");
+            std::vector<uint32_t> bank(B * stride + 2, 0xdeadbeefu);
+            auto* p = bank.data() + 1;
+            for (int s = 0; s < B; ++s)
+                for (int j = 0; j < 8; ++j) {
+                    size_t at = v::m2_offset(s, j, layer);
+                    CHECK(at == size_t(s) * stride + j * layer, "pair offset in elements");
+                    if (at != size_t(s) * stride + j * layer) return;
+                    p[at] = 100 * s + j;
+                    p[at + layer - 1] = 1000 + 100 * s + j;
+                }
+            const auto before = bank;
+            for (int s = B - 1; s >= 0; --s) {
+                const int accepted = s % 4;
+                for (int j = 0; j < 8; ++j) {
+                    size_t at = v::m2_offset(s, j, layer);
+                    const int first = 4 * (B - 1 - s);
+                    const int chosen = v::accepted_row(first, accepted, 3);
+                    CHECK(chosen == first + accepted, "flattened verify packet prefix");
+                    if (chosen < first || chosen > first + accepted) return;
+                    uint32_t history[4] = {p[at] + 1, p[at] + 2, p[at] + 3, p[at] + 4};
+                    for (int i = accepted + 1; i <= 3; ++i)
+                        history[i] = 0xbad0u;
+                    p[at] = history[chosen - first];
+                }
+            }
+            for (int s = 0; s < B; ++s)
+                for (int j = 0; j < 8; ++j) {
+                    size_t at = size_t(s) * stride + j * layer;
+                    CHECK(p[at] == uint32_t(100 * s + j + 1 + s % 4), "accepted prefix only");
+                    CHECK(p[at + layer - 1] == before[at + layer], "neighbor tail unchanged");
+                }
+            CHECK(bank.front() == 0xdeadbeefu && bank.back() == 0xdeadbeefu, "slot bounds");
+        }
+    }
+    for (int ring : {2, 4, 7, 17})
+        for (int old = 0; old < ring; ++old) {
+            int oracle = old;
+            for (int accepted = 0; accepted < ring; ++accepted) {
+                CHECK(v::committed_slot(old, accepted, ring) == oracle, "wrap and zero acceptance");
+                if (++oracle == ring) oracle = 0;
+            }
+        }
+}
+
+using Tmp56 = std::unique_ptr<std::FILE, int (*)(std::FILE*)>;
+Tmp56 halt_file56(int format, int fault = 0) {
+    const bool half = format != 0, bf = format == 2;
+    Tmp56 f(std::tmpfile(), &std::fclose);
+    if (!f) return f;
+    const char* names[] = {"0.weight", "0.bias", "2.weight", "2.bias"};
+    const char* shapes[] = {"[128,3072]", "[128]", "[1,128]", "[1]"};
+    const size_t sizes[] = {393216, 128, 128, 1};
+    const size_t item = half ? 2 : 4;
+    std::string h = "{";
+    size_t off = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (i) h += ",";
+        std::string key = "adapter.halt_head.net.";
+        key += fault == 1 && i == 3 ? "absent" : names[i];
+        const size_t end = off + sizes[i] * item;
+        h += "\"" + key + "\":{\"dtype\":\"" + (bf ? "BF16" : half ? "F16" : "F32") + "\",\"shape\":";
+        h += fault == 2 && i == 0 ? "[3072,128]" : shapes[i];
+        h += ",\"data_offsets\":[" + std::to_string(fault == 3 && i == 1 ? off - item : off) + "," +
+             std::to_string(fault == 3 && i == 1 ? end - item : end) + "]}";
+        off = end;
+    }
+    h += "}";
+    while (h.size() % 8)
+        h += " ";
+    std::vector<uint8_t> bytes(8 + h.size() + off, 0);
+    for (int i = 0; i < 8; ++i)
+        bytes[i] = uint8_t(uint64_t(h.size()) >> (8 * i));
+    std::copy(h.begin(), h.end(), bytes.begin() + 8);
+    auto put = [&](size_t ix, uint16_t bits, float value) {
+        uint32_t u = bf     ? std::bit_cast<uint32_t>(value) >> 16
+                     : half ? uint32_t(bits)
+                            : std::bit_cast<uint32_t>(value);
+        for (size_t j = 0; j < item; ++j)
+            bytes[8 + h.size() + ix * item + j] = uint8_t(u >> (8 * j));
+    };
+    // Only hidden neuron 127 is active. Input column 3071 exercises both tails.
+    if (format == 1) {
+        put(0, 0x0001, 0.f);
+        put(1, 0x8400, 0.f);
+    }
+    put(393215, 0x3c00, 1.f);
+    put(393216 + 127, 0xb800, -0.5f);
+    put(393216 + 128 + 127, 0x4000, 2.f);
+    put(393216 + 256, 0xb400, -0.25f);
+    if (fault == 4) bytes.pop_back();
+    if (fault == 5) put(0, 0x7c00, std::numeric_limits<float>::infinity());
+    if (fault == 6) put(0, 0x7e00, std::numeric_limits<float>::quiet_NaN());
+    if (std::fwrite(bytes.data(), 1, bytes.size(), f.get()) != bytes.size()) f.reset();
+    if (f) std::rewind(f.get());
+    return f;
+}
+void test_w56_halt() {
+    for (int format : {0, 1, 2})
+        for (int fault = 0; fault <= 6; ++fault) {
+            auto f = halt_file56(format, fault);
+            CHECK(bool(f), "anonymous safetensors fixture");
+            if (!f) return;
+            v::HaltHeadHost w;
+            std::string err;
+            bool ok = v::load_halt_head(f.get(), w, &err);
+            if (fault) {
+                CHECK(!ok && !err.empty() && w.w0.empty() && w.w2.empty(),
+                      "invalid header, overlap, truncation or NaN/Inf rejected atomically");
+                continue;
+            }
+            CHECK(ok, "valid halt checkpoint");
+            if (!ok) return;
+            bool shape =
+                w.w0.size() == 393216 && w.b0.size() == 128 && w.w2.size() == 128 && w.b2.size() == 1;
+            CHECK(shape, "halt tensor shapes");
+            if (!shape) return;
+            if (format == 1) {
+                CHECK(w.w0[0] == 0x1p-24f && w.w0[1] == -0x1p-14f, "F16 subnormal and minimum normal");
+            }
+            CHECK(w.w0.back() == 1.f && w.b0.back() == -0.5f && w.w2.back() == 2.f && w.b2[0] == -0.25f,
+                  "exact decoded values");
+            std::array<float, 3072> h{};
+            for (float input : {-1.f, 0.5f, 1.5f}) {
+                h.back() = input;
+                const double x = double(input) - 0.5;
+                const double logit = 2 * x / (1 + std::exp(-x)) - 0.25;
+                const double want = 1 / (1 + std::exp(-logit));
+                float got = w.eval_halt_prob(h.data());
+                CHECK(std::isfinite(got) && std::abs(got - want) <= 1e-6, "SiLU then sigmoid");
+                CHECK(v::halt_at(got, 0.5f) == (want >= 0.5), "halt sign");
+            }
+        }
+    Tmp56 empty(std::tmpfile(), &std::fclose);
+    const char header[] = "\010\0\0\0\0\0\0\0{}      ";
+    CHECK(empty && std::fwrite(header, 1, 16, empty.get()) == 16, "empty fixture");
+    v::HaltHeadHost absent;
+    std::array<float, 3072> zero{};
+    CHECK(v::load_halt_head(empty.get(), absent) && !absent.loaded() &&
+              !v::halt_at(absent.eval_halt_prob(zero.data()), .1f),
+          "absent head disables halt");
+    if (const char* path = std::getenv("V4_STEP50_TEST")) {
+        v::V4MicroBankHost bank;
+        std::string err;
+        bool ok = v::load_v4_bank_micro_safetensors(path, bank, &err);
+        if (!ok) std::fprintf(stderr, "%s\n", err.c_str());
+        CHECK(ok && bank.loaded && bank.halt_head.loaded(), "Step-50 integrated head");
+        CHECK(std::isfinite(bank.halt_head.eval_halt_prob(zero.data())), "Step-50 finite probability");
+    }
+    CHECK(v::halt_at(.5f, .5f) && !v::halt_at(std::nextafter(.5f, 0.f), .5f), "macro inclusive tie");
+    CHECK(!v::halt_at(1.f, 0.f) && !v::halt_at(NAN, .5f), "macro off and invalid");
+}
+
+void test_w56_micro() {
+    auto w = make_w56_bank();
+    std::vector<float> p(9216, 1.f);
+    float gate = v::micro_gate_max(w, 7, p.data());
+    CHECK(gate == .5f && !v::skip_at(gate, .5f), "micro strict tie");
+    CHECK(!v::skip_at(gate, -1.f) && v::skip_at(gate, std::nextafter(.5f, 1.f)) && !v::skip_at(gate, 0.f) &&
+              !v::skip_at(NAN, .7f),
+          "strict gate and off");
+    w.tok0_b_folded_m2[7 * 16 + 15] = 1.f;
+    w.tok2_w[9215 * 16 + 15] = 2.f;
+    double want = 1 / (1 + std::exp(-2 / (1 + std::exp(-1.))));
+    float peak = v::micro_gate_max(w, 7, p.data());
+    CHECK(std::abs(peak - want) < 1e-6 && !v::skip_at(peak, .7f), "last channel veto");
+    CHECK(v::micro_gate_max(w, 0, p.data()) == .5f, "pair conditioning isolated");
+    w.tok0_w[15 * 18432 + 9215] = .5f;
+    w.tok0_w[15 * 18432 + 18431] = .5f;
+    CHECK(std::abs(v::micro_gate_max(w, 0, p.data()) - want) < 1e-6, "P and anchor both enter gate");
+    w.tok2_b[123] = NAN;
+    CHECK(!v::skip_at(v::micro_gate_max(w, 7, p.data()), .9f), "nonfinite forces execute");
+
+    // Canonical state always advances. Exercise mixed skip/execute and rejected suffix.
+    struct State {
+        int canonical, s, c;
+    };
+    const bool bypass[] = {true, false, true, false};
+    std::array<State, 5> snap{};
+    snap[0] = {10, 20, 30};
+    for (int i = 0; i < 4; ++i) {
+        State r = snap[i];
+        ++r.canonical;
+        if (v::advance_micro_state(bypass[i], true)) {
+            r.s += 3;
+            r.c += 7;
+        }
+        snap[i + 1] = r;
+    }
+    for (int a = 0; a <= 3; ++a) {
+        int row = v::accepted_row(0, a, 3);
+        CHECK(row == a, "accepted prefix row");
+        if (row != a) return;
+        auto r = snap[row + 1];
+        const int executed[] = {0, 1, 1, 2};
+        CHECK(r.canonical == 11 + a && r.s == 20 + 3 * executed[a] && r.c == 30 + 7 * executed[a],
+              "identity transitions consume history slots and preserve both lanes");
+    }
+    CHECK(v::advance_micro_state(true) && v::advance_micro_state(true, false),
+          "state-preserving compute policy runs GDP");
+}
+void test_w56_fp24_codec_and_oracle_parity() {
+    using U = uint32_t;
+    // Reference canonical codec matching hf::nemochonk::wide_res_fp32_to_fp24_rne / wide_res_fp24_to_fp32
+    auto canon_pack = [](float x, uint16_t& hi, uint8_t& lo) {
+        const U bits = std::bit_cast<U>(x);
+        const bool is_special = ((bits & 0x7F800000u) == 0x7F800000u);
+        const U lsb = (bits >> 8) & 1u;
+        const U rb = is_special ? bits : (bits + 0x7Fu + lsb);
+        const U safe = (!is_special && ((rb & 0x7F800000u) == 0x7F800000u))
+                           ? ((bits & 0x80000000u) | 0x7F7FFF00u)
+                           : rb;
+        hi = static_cast<uint16_t>(safe >> 16);
+        lo = static_cast<uint8_t>((safe >> 8) & 0xFFu);
+    };
+    auto canon_unpack = [](uint16_t hi, uint8_t lo) -> float {
+        return std::bit_cast<float>((U(hi) << 16) | (U(lo) << 8));
+    };
+
+    const std::pair<U, U> edge_cases[] = {
+        // Zeros
+        {0x00000000u, 0x00000000u}, // +0.0
+        {0x80000000u, 0x80000000u}, // -0.0
+        // Subnormals: flush/round-down, tie-to-even, round-up, subnormal->normal carry
+        {0x00000001u, 0x00000000u},
+        {0x0000007Fu, 0x00000000u},
+        {0x00000080u, 0x00000000u}, // tie -> even (0)
+        {0x00000081u, 0x00000100u}, // above half -> up
+        {0x00000180u, 0x00000200u}, // tie -> even (2)
+        {0x80000080u, 0x80000000u}, // -subnormal tie -> -0
+        {0x80000180u, 0x80000200u}, // -subnormal tie -> even
+        {0x007FFF80u, 0x00800000u}, // max subnormal tie -> min normal
+        {0x807FFF80u, 0x80800000u}, // -max subnormal tie -> -min normal
+        // Normals: ties-to-even & exponent carry
+        {0x3F80007Fu, 0x3F800000u},
+        {0x3F800080u, 0x3F800000u}, // 1.0 + half-ULP -> even (1.0)
+        {0x3F800081u, 0x3F800100u},
+        {0x3F800180u, 0x3F800200u}, // odd tie -> round up to even
+        {0xBF800080u, 0xBF800000u},
+        {0xBF800180u, 0xBF800200u},
+        {0x3FFFFFFFu, 0x40000000u}, // mantissa carry into exponent
+        {0xBFFFFFFFu, 0xC0000000u},
+        // Max finite & overflow saturation
+        {0x7F7FFF00u, 0x7F7FFF00u}, // exact max FP24 finite
+        {0x7F7FFF7Fu, 0x7F7FFF00u}, // below half -> max FP24 finite
+        {0x7F7FFF80u, 0x7F7FFF00u}, // tie overflow -> saturate to max FP24 finite
+        {0x7F7FFFFFu, 0x7F7FFF00u}, // FLT_MAX -> saturate to max FP24 finite
+        {0xFF7FFF00u, 0xFF7FFF00u},
+        {0xFF7FFF7Fu, 0xFF7FFF00u},
+        {0xFF7FFF80u, 0xFF7FFF00u}, // -overflow -> saturate to -max FP24 finite
+        {0xFF7FFFFFu, 0xFF7FFF00u}, // -FLT_MAX -> saturate to -max FP24 finite
+        // Inf & NaN preservation
+        {0x7F800000u, 0x7F800000u}, // +Inf
+        {0xFF800000u, 0xFF800000u}, // -Inf
+        {0x7FC00000u, 0x7FC00000u}, // +qNaN
+        {0xFFC00000u, 0xFFC00000u}, // -qNaN
+        {0x7FC12345u, 0x7FC12300u}, // +qNaN payload hi-bits preserved
+        {0xFFC12345u, 0xFFC12300u}, // -qNaN payload hi-bits preserved
+        {0x7F800145u, 0x7F800100u}, // sNaN hi-bits preserved
+    };
+    for (auto [in, want] : edge_cases) {
+        uint16_t h1 = 0, h2 = 0;
+        uint8_t l1 = 0, l2 = 0;
+        const float xf = std::bit_cast<float>(in);
+        v::pack24(xf, h1, l1);
+        canon_pack(xf, h2, l2);
+        CHECK(h1 == h2 && l1 == l2, "pack24 bit-exact with canonical codec");
+        CHECK(h1 == uint16_t(want >> 16) && l1 == uint8_t(want >> 8), "FP24 edge wire bytes");
+        const float u1 = v::unpack24(h1, l1);
+        const float u2 = canon_unpack(h2, l2);
+        CHECK(std::bit_cast<U>(u1) == want && std::bit_cast<U>(u2) == want, "FP24 edge unpack exact");
+        // Round-trip stability: pack24(unpack24(h, l)) == (h, l)
+        uint16_t hr = 0;
+        uint8_t lr = 0;
+        v::pack24(u1, hr, lr);
+        CHECK(hr == h1 && lr == l1, "FP24 lossless round-trip");
+    }
+
+    // Broad deterministic sweep (16384 pseudo-random bit patterns) verifying canonical codec parity & round-trip.
+    U rng = 0x56A1B2C3u;
+    bool sweep_ok = true;
+    for (int i = 0; i < 16384; ++i) {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        uint16_t h1 = 0, h2 = 0, hr = 0;
+        uint8_t l1 = 0, l2 = 0, lr = 0;
+        const float xf = std::bit_cast<float>(rng);
+        v::pack24(xf, h1, l1);
+        canon_pack(xf, h2, l2);
+        const float u1 = v::unpack24(h1, l1);
+        const float u2 = canon_unpack(h2, l2);
+        v::pack24(u1, hr, lr);
+        if (h1 != h2 || l1 != l2 || std::bit_cast<U>(u1) != std::bit_cast<U>(u2) || hr != h1 || lr != l1) {
+            sweep_ok = false;
+            break;
+        }
+    }
+    CHECK(sweep_ok, "16384-sample canonical FP24 codec bit-parity and round-trip sweep");
+
+    // Non-trivial synthetic bank exercising ALL paths: erase, reentry, cross-stream, FiLM, delta, tok_gate.
+    v::V4MicroBankHost w = make_w56_bank();
+    w.g_tanh = 0.25f;
+    w.abs_g_tanh = 0.25f;
+    w.eta_m2 = {0.65f, 0.70f, 0.75f, 0.80f, 0.60f, 0.55f, 0.50f, 0.45f};
+    w.cross_stream = {0.02f, 0.15f, -0.08f, -0.05f, 0.03f, 0.12f, -0.10f, 0.07f, 0.01f};
+    w.erase0_w.resize(size_t(v::kMicroHid) * v::kFlatDim);
+    w.erase0_b_folded_m2.resize(size_t(v::kNumL3Pairs) * v::kMicroHid);
+    w.erase2_w.resize(size_t(v::kFlatDim) * v::kMicroHid);
+    w.erase2_b.resize(v::kFlatDim);
+    w.reentry_down_w.resize(size_t(v::kMicroRank) * v::kFlatDim);
+    w.reentry_down_b_folded_m2.resize(size_t(v::kNumL3Pairs) * v::kMicroRank);
+    w.reentry_up_w.resize(size_t(v::kFlatDim) * v::kMicroRank);
+    auto fill_small = [](std::vector<float>& vec, U seed, float scale) {
+        U s = seed;
+        for (float& x : vec) {
+            s = s * 1664525u + 1013904223u;
+            x = (float(int32_t(s >> 8) - (1 << 23)) / float(1 << 23)) * scale;
+        }
+    };
+    fill_small(w.erase0_w, 101u, 0.01f);
+    fill_small(w.erase0_b_folded_m2, 102u, 0.05f);
+    fill_small(w.erase2_w, 103u, 0.05f);
+    fill_small(w.erase2_b, 104u, 0.05f);
+    fill_small(w.reentry_down_w, 105u, 0.01f);
+    fill_small(w.reentry_down_b_folded_m2, 106u, 0.05f);
+    fill_small(w.reentry_up_w, 107u, 0.05f);
+    fill_small(w.delta_down_w, 108u, 0.01f);
+    fill_small(w.delta_up_w, 109u, 0.05f);
+    fill_small(w.tok0_w, 110u, 0.005f);
+    fill_small(w.tok0_b_folded_m2, 111u, 0.05f);
+    fill_small(w.tok2_w, 112u, 0.05f);
+    fill_small(w.tok2_b, 113u, 0.05f);
+    fill_small(w.film_gamma_m2, 114u, 0.1f);
+    fill_small(w.film_beta_m2, 115u, 0.05f);
+
+    // Verify snapshot + reentry + combine across M = 1, 2, 4, 16, 256 against FP32 oracle with boundary-only rounding.
+    const int Ms[] = {1, 2, 4, 16, 256};
+    for (int mi = 0; mi < 5; ++mi) {
+        const int M = Ms[mi];
+        const int slot = mi % v::kNumL3Pairs;
+        const size_t n = size_t(M) * v::kFlatDim;
+
+        std::vector<uint16_t> p_hi(n + 2, 0xA55Au), q_hi(n + 2, 0x5AA5u), r_hi(n + 2, 0xBEEFu);
+        std::vector<uint8_t>  p_lo(n + 2, 0x69u),   q_lo(n + 2, 0x96u),   r_lo(n + 2, 0x3Cu);
+        std::vector<float> p_raw(n), p_snap(n), q_unp(n), reentry_f32(n), combine_f32(n);
+
+        U s = 0x12340000u + U(M);
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            const float pv = (float(int32_t(s >> 8) - (1 << 23)) / float(1 << 23)) * 1.5f;
+            v::pack24(pv, p_hi[i + 1], p_lo[i + 1]);
+            p_raw[i] = v::unpack24(p_hi[i + 1], p_lo[i + 1]);
+
+            s = s * 1664525u + 1013904223u;
+            const float qv = (float(int32_t(s >> 8) - (1 << 23)) / float(1 << 23)) * 1.5f;
+            v::pack24(qv, q_hi[i + 1], q_lo[i + 1]);
+            q_unp[i] = v::unpack24(q_hi[i + 1], q_lo[i + 1]);
+        }
+
+        // 1. Snapshot parity (bit-for-bit exact)
+        v::ref_snapshot_fp24(p_hi.data() + 1, p_lo.data() + 1, p_snap.data(), M);
+        bool snap_exact = true;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::bit_cast<U>(p_snap[i]) != std::bit_cast<U>(p_raw[i])) {
+                snap_exact = false;
+                break;
+            }
+        }
+        CHECK(snap_exact, "snapshot_fp24 bit-exact across M={1,2,4,16,256}");
+
+        // 2. Reentry FP24 vs FP32 oracle rounded at output boundary (bit-for-bit exact!)
+        v::ref_prepare_micro_m2_f32(w, slot, M, p_snap.data(), p_snap.data(), reentry_f32.data());
+        v::ref_prepare_micro_m2_fp24(w, slot, M, p_snap.data(), r_hi.data() + 1, r_lo.data() + 1);
+        bool reentry_exact = true;
+        float reentry_max_err = 0.0f;
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t eh = 0;
+            uint8_t el = 0;
+            v::pack24(reentry_f32[i], eh, el);
+            if (r_hi[i + 1] != eh || r_lo[i + 1] != el) reentry_exact = false;
+            const float got = v::unpack24(r_hi[i + 1], r_lo[i + 1]);
+            reentry_max_err = std::max(reentry_max_err, std::fabs(got - reentry_f32[i]));
+        }
+        CHECK(reentry_exact && reentry_max_err < 1e-4f,
+              "reentry_fp24 bit-exact with FP32 oracle rounded at boundary");
+        CHECK(r_hi.front() == 0xBEEFu && r_hi.back() == 0xBEEFu &&
+              r_lo.front() == 0x3Cu && r_lo.back() == 0x3Cu,
+              "reentry_fp24 plane guards untouched");
+
+        // 3. Combine FP24 vs FP32 oracle with Q unpacked from FP24 and output rounded once at boundary (bit-for-bit exact!)
+        v::ref_combine_micro_m2_f32(w, slot, M, p_snap.data(), q_unp.data(), p_snap.data(), combine_f32.data());
+        std::vector<uint8_t> flags_off(static_cast<size_t>(M), 0xFFu);
+        v::ref_combine_micro_m2_fp24(w, slot, M, p_snap.data(), q_hi.data() + 1, q_lo.data() + 1,
+                                     0.0f, flags_off.data());
+        bool combine_exact = true;
+        bool flags_all_zero = true;
+        float combine_max_err = 0.0f;
+        for (int m = 0; m < M; ++m) {
+            if (flags_off[static_cast<size_t>(m)] != 0u) flags_all_zero = false;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t eh = 0;
+            uint8_t el = 0;
+            v::pack24(combine_f32[i], eh, el);
+            if (q_hi[i + 1] != eh || q_lo[i + 1] != el) combine_exact = false;
+            const float got = v::unpack24(q_hi[i + 1], q_lo[i + 1]);
+            combine_max_err = std::max(combine_max_err, std::fabs(got - combine_f32[i]));
+        }
+        CHECK(combine_exact && flags_all_zero && combine_max_err < 1e-4f,
+              "combine_fp24 bit-exact with FP32 oracle (unrounded z24, boundary pack24)");
+        CHECK(q_hi.front() == 0x5AA5u && q_hi.back() == 0x5AA5u &&
+              q_lo.front() == 0x96u && q_lo.back() == 0x96u,
+              "combine_fp24 plane guards untouched");
+    }
+
+    // 4. Verify micro_skip_tau semantics on ref_combine_micro_m2_fp24 (skip, exact tie, execute, NaN veto).
+    {
+        auto ws = make_w56_bank();
+        ws.g_tanh = 0.5f;
+        ws.abs_g_tanh = 0.5f;
+        ws.eta_m2.fill(1.0f);
+        // Make row-dependent gate via tok0_w[0, 0] and tok2_w[0, 0]:
+        // Row 0: p=0 -> gate_max=0.5 (skip when tau=0.6)
+        // Row 1: p[0]=+1 -> positive hidden -> higher gate (> 0.6, executes when tau=0.6)
+        // Row 2: exact tie at 0.5 when tau=0.5 -> executes (strict <)
+        // Row 3: NaN in tok -> forced execute
+        ws.tok0_w[0] = 2.0f;
+        ws.tok2_w[0] = 2.0f;
+
+        const int M = 3;
+        const size_t n = size_t(M) * v::kFlatDim;
+        std::vector<float> p(n, 0.0f);
+        for (int d = 0; d < v::kFlatDim; ++d) {
+            p[size_t(0) * v::kFlatDim + d] = 0.25f; // row 0: small positive -> check actual gate
+            p[size_t(1) * v::kFlatDim + d] = 0.0f;  // row 1: zero -> gate == 0.5 exact
+            p[size_t(2) * v::kFlatDim + d] = 0.5f;  // row 2: larger
+        }
+        // Row 0: force negative first dim so silu < 0 -> gate_max == 0.5 (other channels have logit 0 -> sigmoid 0.5)
+        p[0] = -100.0f;
+        // Row 1: make dim 0 large positive so channel 0 has gate > 0.7
+        p[size_t(1) * v::kFlatDim + 0] = 100.0f;
+        // Row 2: force negative first dim (same gate_max == 0.5 as row 0)
+        p[size_t(2) * v::kFlatDim + 0] = -100.0f;
+
+        // Snap p through FP24 so p is representable in FP24
+        std::vector<uint16_t> p_hi(n), q_hi(n);
+        std::vector<uint8_t>  p_lo(n), q_lo(n);
+        for (size_t i = 0; i < n; ++i) {
+            v::pack24(p[i], p_hi[i], p_lo[i]);
+            p[i] = v::unpack24(p_hi[i], p_lo[i]);
+            v::pack24(p[i] + 1.0f, q_hi[i], q_lo[i]); // Q != P so skip vs execute is distinguishable
+        }
+
+        const float g0 = v::micro_gate_max(ws, 0, p.data());
+        const float g1 = v::micro_gate_max(ws, 0, p.data() + v::kFlatDim);
+        CHECK(g0 == 0.5f && g1 > 0.7f, "synthetic skip gate separation");
+
+        // tau = 0.6 -> rows 0 and 2 skip (restore P bit-for-bit), row 1 executes!
+        std::vector<uint16_t> hi_run = q_hi;
+        std::vector<uint8_t>  lo_run = q_lo;
+        std::vector<uint8_t> flags(M, 0u);
+        v::ref_combine_micro_m2_fp24(ws, 0, M, p.data(), hi_run.data(), lo_run.data(), 0.6f, flags.data());
+        CHECK(flags[0] == 1u && flags[1] == 0u && flags[2] == 1u, "mixed batch skip flags match tau=0.6");
+
+        bool row0_restored = true, row2_restored = true;
+        for (int i = 0; i < v::kFlatDim; ++i) {
+            if (hi_run[size_t(i)] != p_hi[size_t(i)] || lo_run[size_t(i)] != p_lo[size_t(i)]) row0_restored = false;
+            const size_t idx2 = size_t(2) * v::kFlatDim + size_t(i);
+            if (hi_run[idx2] != p_hi[idx2] || lo_run[idx2] != p_lo[idx2]) row2_restored = false;
+        }
+        CHECK(row0_restored && row2_restored, "skipped rows restore P bit-for-bit into FP24 planes");
+
+        // Row 1 executed -> must match unskipped combine bit-for-bit
+        std::vector<uint16_t> hi_ref = q_hi;
+        std::vector<uint8_t>  lo_ref = q_lo;
+        v::ref_combine_micro_m2_fp24(ws, 0, M, p.data(), hi_ref.data(), lo_ref.data(), 0.0f, nullptr);
+        bool row1_executed = true;
+        for (int i = 0; i < v::kFlatDim; ++i) {
+            const size_t idx1 = size_t(1) * v::kFlatDim + size_t(i);
+            if (hi_run[idx1] != hi_ref[idx1] || lo_run[idx1] != lo_ref[idx1]) row1_executed = false;
+        }
+        CHECK(row1_executed, "non-skipped row matches full FP24 combine bit-for-bit");
+
+        // Exact tie tau = 0.5 -> NO row skipped (strict <)
+        hi_run = q_hi;
+        lo_run = q_lo;
+        flags.assign(M, 0xFFu);
+        v::ref_combine_micro_m2_fp24(ws, 0, M, p.data(), hi_run.data(), lo_run.data(), 0.5f, flags.data());
+        CHECK(flags[0] == 0u && flags[1] == 0u && flags[2] == 0u, "exact tie tau=0.5 executes all rows");
+    }
+}
+
+void test_w56() {
+    test_w56_planes();
+    test_w56_fp24_codec_and_oracle_parity();
+    test_w56_slots();
+    test_w56_halt();
+    test_w56_micro();
+}
+
 } // namespace
 
 int main() {
     test_mode_parser_and_cache_class();
     test_load_real_adapter_and_k1_bypass();
     test_pytorch_fp32_fixture_parity();
+    test_w56();
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

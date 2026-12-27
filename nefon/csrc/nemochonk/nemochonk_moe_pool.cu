@@ -63,6 +63,36 @@ bool launch_exl3_moe_w1_iu8_bm256(
     float clamp_scale,
     cudaStream_t stream);
 
+// W56B P3: the same kernel family instantiated at BM = 128 (one plan entry per CTA instead of a
+// hot pair's two), so the non-hot bucket(0) tiles can take the Direct-IU8 path too. Folds in its
+// own NEFON_EXL3_MOE_PF_W1_IU8_B0 opt-in on top of the bucket(2) predicate, so it can be A/B'd
+// independently. Writes FP16 a1 for bucket(0) -- the INT8 a1 format is bucket(2)-only, because
+// only bucket(2) is consumed by the IU8 W2 kernel.
+bool exl3_moe_w1_iu8_bm128_eligible(int FF, int L, int E, int grid_u) noexcept;
+
+bool launch_exl3_moe_w1_iu8_bm128(
+    const float* x_f32,
+    half* x_rot_blk_inplace,
+    const int32_t* num_uniq,
+    const int32_t* uniq_idx,
+    const int32_t* uniq_e,
+    const int32_t* uniq_cnt,
+    const int32_t* uniq_base,
+    const int32_t* uniq_pairs,
+    int tile_m,
+    const uint8_t* experts_dev,
+    size_t expert_stride,
+    size_t off_w1_trellis,
+    size_t off_w1_svh,
+    size_t off_w1_suh,
+    size_t off_w2_suh,
+    half* a1_blk,
+    int FF, int L, int K, int E,
+    int grid_u,
+    bool a1_int8_out,
+    float clamp_scale,
+    cudaStream_t stream);
+
 bool launch_exl3_moe_w2_iu8_bm256(
     half* a1_blk_inplace,
     const int32_t* num_uniq,
@@ -11855,6 +11885,7 @@ struct NcMoePfSubprofState {
     // last layer (-1 = the tiled-groups path that can use them never ran). Lets the GPU
     // X-ray prove the IU8 dispatch fired instead of inferring it from the stage timings.
     int last_w1_i8 = -1;
+    int last_w1_i8_b0 = -1;  // W56B P3: 1 = bucket(0) took the BM=128 Direct-IU8 arm
     int last_w2_i8 = -1;
     double total_ms = 0.0;
     double sort_pack_ms = 0.0;
@@ -11883,12 +11914,12 @@ struct NcMoePfSubprofState {
         if (layers <= 0) return;
         std::fprintf(stderr,
             "[nemochonk][moe-pf-subprof] tag=%s layers=%d pairs=%lld groups=%d gp_cap=%d n_grp=%d hot_min=%d bm256=%d(3bkt=%d) | "
-            "w1_i8=%d w2_i8=%d | "
+            "w1_i8=%d w1_i8_b0=%d w2_i8=%d | "
             "total=%.1fms | sort_pack=%.1f w1=%.1f w1_post=%.1f w2=%.1f w2_post=%.1f | "
             "hot_bm256_tiles=%lld med_bm128_tiles=%lld non_hot_tiles=%lld\n",
             tag, layers, static_cast<long long>(pairs), groups,
             last_gp_cap, last_n_groups, last_hot_min, last_bm256, last_bm256_3bkt,
-            last_w1_i8, last_w2_i8,
+            last_w1_i8, last_w1_i8_b0, last_w2_i8,
             total_ms, sort_pack_ms, w1_gemm_ms, w1_post_ms, w2_gemm_ms, w2_post_ms,
             static_cast<long long>(hot_bm256_tiles),
             static_cast<long long>(med_bm128_tiles),
@@ -19051,7 +19082,7 @@ static inline void nc_exl3_wmma_prefill_body(
     const bool subprof_on = nc_moe_pf_subprof_active(compute_stream);
     double sp_sort = 0.0, sp_w1 = 0.0, sp_w1p = 0.0, sp_w2 = 0.0, sp_w2p = 0.0;
     int sp_groups = 0, sp_gp_cap = 0, sp_hot_min = 0, sp_bm256 = 0, sp_bm256_3bkt = 0;
-    int sp_w1_i8 = -1, sp_w2_i8 = -1;
+    int sp_w1_i8 = -1, sp_w1_i8_b0 = -1, sp_w2_i8 = -1;
     int64_t sp_hot_tiles = 0, sp_med_tiles = 0, sp_non_hot_tiles = 0;
 
     for (int m0 = 0; m0 < M; m0 += mc_cap) {
@@ -19358,10 +19389,72 @@ static inline void nc_exl3_wmma_prefill_body(
 
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
                 if (use_tm128) {
+                    auto bucket = [&](int k) {
+                        const int gk = g * EXL3_PF_BUCKETS + k;
+                        return Exl3GroupPlanView{
+                            d_bkt_cnt + gk, d_tile_e, d_tile_cnt, d_tile_pairs, d_grp_local_base,
+                            d_bkt_idx + size_t(gk) * size_t(mt)};
+                    };
+                    const auto b2_pre = bucket(2);
+                    // ---- W56B P1: W1 bucket(2) Direct-IU8, decided BEFORE the FP16 prerot ----
+                    // The IU8 launcher rotates AND quantises bucket(2) itself, so running the FP16
+                    // prerot over those same pairs first is pure waste (~71% of all pairs). To drop
+                    // it the decision has to be made here, which means the launcher must not be able
+                    // to decline afterwards -- otherwise the FP16 w1_db fallback would read x_rot
+                    // bytes nobody wrote. So this predicate mirrors launch_exl3_moe_w1_iu8_bm256()'s
+                    // COMPLETE early-out set (gemm_trellis_prefill.cu:8395-8403): the shape/env
+                    // predicate, every null pointer, tile_m/K, and both 16 B alignment checks --
+                    // exactly the discipline w2_iu8_ptrs_ok already applies for W2 below.
+                    const bool w1_iu8_ptrs_ok = (x_slice != nullptr) && (d_x_rot_grp != nullptr) &&
+                                                (d_a1_rot_grp != nullptr) && (d_experts != nullptr) &&
+                                                (b2_pre.num_uniq != nullptr) && (b2_pre.uniq_e != nullptr) &&
+                                                (b2_pre.uniq_cnt != nullptr) && (b2_pre.uniq_base != nullptr) &&
+                                                (b2_pre.uniq_pairs != nullptr) &&
+                                                (K > 0) && (EXL3_PF_TILE_M_128 > 0) &&
+                                                ((reinterpret_cast<uintptr_t>(d_x_rot_grp) & 15u) == 0u) &&
+                                                ((reinterpret_cast<uintptr_t>(d_a1_rot_grp) & 15u) == 0u);
+                    const bool use_w1_iu8 = !use_nblock_outer && use_bm256 && BF &&
+                                            (w1_mode == 2) && (FF == 4096) && (L == 768) &&
+                                            w1_iu8_ptrs_ok &&
+                                            hf::exl3_moe_w1_iu8_bm256_eligible(FF, L, E, bm256_tiles_grid);
+                    // W56B P3: bucket(0)'s own grid (3bkt splits the non-hot tiles across 1 and 0;
+                    // otherwise combine_non_hot puts every non-hot tile in 0 over the whole group).
+                    const int  b0_grid = bm256_3bkt ? bkt_tiles_grid : grp_tiles_grid;
+                    // Same hardening as bucket(2): every pointer/alignment reject of the BM=128
+                    // launcher is mirrored here (w1_iu8_ptrs_ok already covers x_slice, x_rot, a1,
+                    // experts, K, tile_m and both alignments; only the plan view differs), so a
+                    // true predicate guarantees a true return and the FP16 prerot can be skipped
+                    // for bucket(0) as well.
+                    const auto b0_pre = bucket(0);
+                    const bool use_w1_iu8_b0 = use_w1_iu8 && (b0_grid > 0) &&
+                                               (b0_pre.num_uniq != nullptr) && (b0_pre.uniq_e != nullptr) &&
+                                               (b0_pre.uniq_cnt != nullptr) && (b0_pre.uniq_base != nullptr) &&
+                                               (b0_pre.uniq_pairs != nullptr) &&
+                                               hf::exl3_moe_w1_iu8_bm128_eligible(FF, L, E, b0_grid);
                     sp_sort += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
-                        nemochonk_exl3_moe_prefill_prerot_x_kernel<EXL3_PF_TILE_M_128, false><<<dim3(grp_tiles_grid, L >> 7), 256, 0, compute_stream>>>(
-                            x_slice, pv_g, d_experts, d_x_rot_grp, L, K, E);
-                        HF_CUDA_CHECK(cudaPeekAtLastError());
+                        auto prerot_f16 = [&](const Exl3GroupPlanView& pv, int grid_u) {
+                            nemochonk_exl3_moe_prefill_prerot_x_kernel<EXL3_PF_TILE_M_128, false><<<dim3(grid_u, L >> 7), 256, 0, compute_stream>>>(
+                                x_slice, pv, d_experts, d_x_rot_grp, L, K, E);
+                            HF_CUDA_CHECK(cudaPeekAtLastError());
+                        };
+                        if (!use_w1_iu8) { prerot_f16(pv_g, grp_tiles_grid); return; }
+                        // Exact complement of exl3_moe_w1_prerot_x_i8_kernel's footprint. That
+                        // kernel loops s = 0,1 over uniq_cnt[u + s], i.e. it covers a hot pair's
+                        // first tile AND its u+1 partner; the partner is in NO bucket at all
+                        // (nemochonk_moe_pool.cu:2023 takes the non-hot branch only when
+                        // !pair_first(i - 1)), so buckets 2 / 1 / 0 tile the group exactly once and
+                        // {1, 0} is precisely the set the INT8 prerot does not touch. No gap, no
+                        // overlap, and bucket(2)'s FP16 slot bytes are simply never written.
+                        // P3 extends the same argument to bucket(0): when its BM=128 Direct-IU8
+                        // arm runs, exl3_moe_w1_prerot_x_i8_kernel<1> rotates AND quantises those
+                        // entries, so the FP16 prerot shrinks to bucket(1) alone (or to nothing at
+                        // all when combine_non_hot put every non-hot tile into bucket(0)).
+                        if (bm256_3bkt) {
+                            prerot_f16(bucket(1), bkt_tiles_grid);
+                            if (!use_w1_iu8_b0) prerot_f16(bucket(0), bkt_tiles_grid);
+                        } else if (!use_w1_iu8_b0) {
+                            prerot_f16(bucket(0), grp_tiles_grid);
+                        }
                     });
 
                     // BM=256 has no combined-bits (mode 0) or non-bias-free kernels; use_bm256 excludes both.
@@ -19421,12 +19514,6 @@ static inline void nc_exl3_wmma_prefill_body(
                         if (use_nblock_outer) launch.template operator()<true>(std::integral_constant<int, 215>{}, bm_tag);
                         else with_bits(w2_mode, bm_tag, launch);
                     };
-                    auto bucket = [&](int k) {
-                        const int gk = g * EXL3_PF_BUCKETS + k;
-                        return Exl3GroupPlanView{
-                            d_bkt_cnt + gk, d_tile_e, d_tile_cnt, d_tile_pairs, d_grp_local_base,
-                            d_bkt_idx + size_t(gk) * size_t(mt)};
-                    };
                     // Largest tiles first so the short ones fill the tail.
                     auto run_stage = [&](auto&& stage, bool split, int grid_all) {
                         if constexpr (BF) {
@@ -19455,7 +19542,6 @@ static inline void nc_exl3_wmma_prefill_body(
                     // per-4096-column scale with 64 finer ones per row. hf::..._eligible() is the
                     // same predicate launch_exl3_moe_w2_iu8_bm256() applies, so producer and
                     // consumer can never disagree about the byte format of a1_rot.
-                    const auto b2_pre = bucket(2);
                     // Mirror every remaining reject in launch_exl3_moe_w2_iu8_bm256() too: if that
                     // launcher returned false AFTER W1 had already written INT8, run_stage(w2_db)
                     // would read those INT8 bytes as halves. The predicate and these pointer checks
@@ -19469,23 +19555,12 @@ static inline void nc_exl3_wmma_prefill_body(
                                             w2_iu8_ptrs_ok &&
                                             hf::exl3_moe_w2_iu8_bm256_eligible(
                                                 FF, L, E, bm256_tiles_grid, w2_out, w_slice != nullptr, K);
-                    // W55A L3: W1 bucket(2) via the BK=64 Direct-IU8 kernel. Independent of
-                    // use_w2_iu8 (it only selects a1's byte format), but it needs the same
-                    // bucketed BM=256 plan, so it mirrors that pointer set. Buckets 0/1 are
-                    // untouched: they keep the FP16 prerot_x output and the FP16 w1_db kernel.
-                    const bool use_w1_iu8 = !use_nblock_outer && use_bm256 && BF &&
-                                            (w1_mode == 2) && (FF == 4096) && (L == 768) &&
-                                            (x_slice != nullptr) && (d_x_rot_grp != nullptr) &&
-                                            (d_a1_rot_grp != nullptr) &&
-                                            (b2_pre.num_uniq != nullptr) && (b2_pre.uniq_e != nullptr) &&
-                                            (b2_pre.uniq_cnt != nullptr) && (b2_pre.uniq_base != nullptr) &&
-                                            (b2_pre.uniq_pairs != nullptr) && (d_experts != nullptr) &&
-                                            hf::exl3_moe_w1_iu8_bm256_eligible(FF, L, E, bm256_tiles_grid);
                     if (subprof_on) {
                         // W1's bucket(2) epilogue writes INT8 a1 exactly when use_w2_iu8 holds
                         // (I8O = I8 && BM == 256 && !NB), and W2 bucket(2) then runs the IU8
                         // BM=256 kernel. Both are reported per layer; buckets 0/1 stay FP16.
                         sp_w1_i8 = (BF && use_w2_iu8) ? 1 : 0;
+                        sp_w1_i8_b0 = 0;
                         sp_w2_i8 = use_w2_iu8 ? 1 : 0;
                     }
                     sp_w1 += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
@@ -19512,8 +19587,19 @@ static inline void nc_exl3_wmma_prefill_body(
                                     if (subprof_on && b2_done) sp_w1_i8 = 2;
                                 }
                                 if (!b2_done) {
-                                    // Launcher declined at run time: fall back to the FP16 W1 for
-                                    // bucket(2) ONLY, keeping a1's byte format tied to use_w2_iu8.
+                                    // Unreachable by construction: use_w1_iu8 mirrors the launcher's
+                                    // complete early-out set, so a true predicate guarantees a true
+                                    // return. Kept as defence in depth -- if it ever does fire after
+                                    // the FP16 prerot was skipped, bucket(2)'s x_rot is unwritten, so
+                                    // rotate it (and its u+1 partners, which share the plan entry's
+                                    // pair range) before the FP16 W1 reads it.
+                                    if (use_w1_iu8) {
+                                        nemochonk_exl3_moe_prefill_prerot_x_kernel<EXL3_PF_TILE_M_128, false><<<dim3(bm256_tiles_grid, L >> 7), 256, 0, compute_stream>>>(
+                                            x_slice, bucket(2), d_experts, d_x_rot_grp, L, K, E);
+                                        HF_CUDA_CHECK(cudaPeekAtLastError());
+                                    }
+                                    // Fall back to the FP16 W1 for bucket(2) ONLY, keeping a1's byte
+                                    // format tied to use_w2_iu8.
                                     if (use_w2_iu8) {
                                         w1_db.template operator()<true>(
                                             bucket(2), bm256_tiles_grid, std::integral_constant<int, 256>{});
@@ -19523,9 +19609,40 @@ static inline void nc_exl3_wmma_prefill_body(
                                 }
                                 if (bm256_3bkt) {
                                     w1_db(bucket(1), bkt_tiles_grid, std::integral_constant<int, 128>{});
-                                    w1_db(bucket(0), bkt_tiles_grid, std::integral_constant<int, 64>{});
-                                } else {
-                                    w1_db(bucket(0), grp_tiles_grid, std::integral_constant<int, 0>{});
+                                }
+                                // bucket(0) keeps FP16 a1 either way: only bucket(2) feeds the IU8
+                                // W2 kernel, so a1_int8_out is hard-false here and the FP16 w2_db
+                                // below reads exactly the halves it always did.
+                                bool b0_done = false;
+                                if (use_w1_iu8_b0) {
+                                    b0_done = hf::launch_exl3_moe_w1_iu8_bm128(
+                                        x_slice, d_x_rot_grp, b0_pre.num_uniq, b0_pre.uniq_idx,
+                                        b0_pre.uniq_e, b0_pre.uniq_cnt, b0_pre.uniq_base,
+                                        b0_pre.uniq_pairs, EXL3_PF_TILE_M_128,
+                                        reinterpret_cast<const uint8_t*>(d_experts),
+                                        sizeof(Exl3MoeExpertDev),
+                                        offsetof(Exl3MoeExpertDev, w1_trellis),
+                                        offsetof(Exl3MoeExpertDev, w1_svh),
+                                        offsetof(Exl3MoeExpertDev, w1_suh),
+                                        offsetof(Exl3MoeExpertDev, w2_suh),
+                                        d_a1_rot_grp, FF, L, K, E, b0_grid,
+                                        /*a1_int8_out=*/false, clamp_scale_pf, compute_stream);
+                                    if (subprof_on && b0_done) sp_w1_i8_b0 = 1;
+                                }
+                                if (!b0_done) {
+                                    // Unreachable by construction (same mirror discipline as
+                                    // bucket(2)); if it ever fires after the FP16 prerot was
+                                    // skipped, bucket(0)'s x_rot is unwritten, so rotate it first.
+                                    if (use_w1_iu8_b0) {
+                                        nemochonk_exl3_moe_prefill_prerot_x_kernel<EXL3_PF_TILE_M_128, false><<<dim3(b0_grid, L >> 7), 256, 0, compute_stream>>>(
+                                            x_slice, b0_pre, d_experts, d_x_rot_grp, L, K, E);
+                                        HF_CUDA_CHECK(cudaPeekAtLastError());
+                                    }
+                                    if (bm256_3bkt) {
+                                        w1_db(bucket(0), bkt_tiles_grid, std::integral_constant<int, 64>{});
+                                    } else {
+                                        w1_db(bucket(0), grp_tiles_grid, std::integral_constant<int, 0>{});
+                                    }
                                 }
                                 return;
                             }
@@ -20025,6 +20142,7 @@ static inline void nc_exl3_wmma_prefill_body(
         g_moe_pf_subprof.last_bm256 = sp_bm256;
         g_moe_pf_subprof.last_bm256_3bkt = sp_bm256_3bkt;
         g_moe_pf_subprof.last_w1_i8 = sp_w1_i8;
+        g_moe_pf_subprof.last_w1_i8_b0 = sp_w1_i8_b0;
         g_moe_pf_subprof.last_w2_i8 = sp_w2_i8;
         g_moe_pf_subprof.sort_pack_ms += sp_sort;
         g_moe_pf_subprof.w1_gemm_ms += sp_w1;

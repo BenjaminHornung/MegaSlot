@@ -3552,7 +3552,7 @@ bool launch_gdp_wo_fused_gate_norm_wht128_i8(
     float norm_eps,
     GdpWyWmmaStream_t stream) noexcept
 {
-#if defined(NEFON_GDP_WY_WMMA_HAVE_HIP)
+#if HF_GDP_WY_WMMA_HAS_HIP
     if (out_f32 == nullptr || z_gate_f32 == nullptr || suh_f16 == nullptr ||
         x_q_i8 == nullptr || s_x == nullptr || row_sum_xq == nullptr) {
         return false;

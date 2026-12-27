@@ -6530,10 +6530,17 @@ static_assert(sizeof(Exl3MrWhtIu8Bm256Epi2Smem) == 65536,
 //   - TheRock #10885 split-barrier: Phase 1 loads -> Phase 2 pure 32x v_wmma_i32_16x16x16_iu8 -> Phase 3 unpack+store
 //   - 0/64 #3582 4-bank collisions (v[0:63] / v[66:81] / v[83:98]) and 0 spills!
 //   - No centering / no col_mean / no mean_y_mu: exact z_w cancellation via row_sum_xq[m].
+// W56B P2 (L9b) adds I8_OUT: instead of FP16, the epilogue emits the proven 256 B MR-WHT-I8
+// slot -- (q[128 int8] | f32 s | i32 row_sum) x 2 BK=64 groups -- straight into y_f16's own bytes.
+// N * sizeof(half) == (N / 128) * 256 exactly, so it is in-place with zero extra VRAM, and it
+// deletes the standalone exl3_mr_wht_quant_i8_only_kernel pass over the intermediate. I8_OUT
+// defaults to false and every existing instantiation keeps it false, so all of them stay
+// bit-identical (the arm is discarded by if constexpr before register allocation).
 template <int K_BITS, bool MULTI_OUT, bool OUT_FP32, bool OUT_BF16 = false,
           bool INTERLEAVE = false, bool EPI2 = false,
           bool FUSE_RELU2_WHT = false,
-          typename SmemT = Exl3MrWhtIu8Bm256Smem>
+          typename SmemT = Exl3MrWhtIu8Bm256Smem,
+          bool I8_OUT = false>
 __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
     const int8_t* __restrict__ x_q_i8,
     const float* __restrict__ s_x,
@@ -6549,6 +6556,11 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
     float clamp_scale = 0.0f
 ) {
     static_assert(K_BITS == 4 || K_BITS == 5 || K_BITS == 8, "MR-WHT-I8 supports K_BITS 4, 5, 8");
+    // I8_OUT owns y_f16's bytes outright, so it is incompatible with every other output mode and
+    // needs the EPI2 geometry (one warp == one full 128-col row, which is what makes the per-64-col
+    // absmax a pure 16-lane shuffle reduction with no second pass and no cross-CTA communication).
+    static_assert(!I8_OUT || (EPI2 && !MULTI_OUT && !OUT_FP32 && !OUT_BF16),
+                  "I8_OUT requires the EPI2 single-output geometry");
     constexpr int BM = 256;
     constexpr int BN = 128;
     constexpr int BK = 64;
@@ -6880,6 +6892,40 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
                 }
             } else if constexpr (OUT_FP32) {
                 *reinterpret_cast<float4*>(y_f32 + dst_off) = make_float4(v0, v1, v2, v3);
+            } else if constexpr (I8_OUT) {
+                // Per-64-col INT8, byte-identical to launch_exl3_moe_w1_iu8_bm256()'s epilogue so
+                // the same PER_KB consumer logic reads it. Lanes 0..15 cover cols bn+0..63 and
+                // lanes 16..31 cols bn+64..127, i.e. each 16-lane group is exactly one BK=64 block,
+                // so absmax and row_sum are 4-step butterfly shuffles over that group alone.
+                float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+                #pragma unroll
+                for (int off = 1; off < 16; off <<= 1) {
+                    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+                }
+                const float inv_s = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+                const int q0 = max(-127, min(127, __float2int_rn(v0 * inv_s)));
+                const int q1 = max(-127, min(127, __float2int_rn(v1 * inv_s)));
+                const int q2 = max(-127, min(127, __float2int_rn(v2 * inv_s)));
+                const int q3 = max(-127, min(127, __float2int_rn(v3 * inv_s)));
+                int32_t rsum = q0 + q1 + q2 + q3;
+                #pragma unroll
+                for (int off = 1; off < 16; off <<= 1) {
+                    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, off);
+                }
+                // y_stride halves == y_stride / 128 slots of 256 B; bn is a multiple of BN = 128.
+                uint8_t* slot = reinterpret_cast<uint8_t*>(y_f16) +
+                                static_cast<size_t>(g_r) * y_stride * 2ULL +
+                                (static_cast<size_t>(bn) >> 7) * 256ULL;
+                *reinterpret_cast<uint32_t*>(slot + col4) =
+                    (static_cast<uint32_t>(q0) & 0xFFu) |
+                    ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
+                    ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |
+                    ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
+                if ((lane_id & 15) == 0) {
+                    uint8_t* meta = slot + 128 + (static_cast<size_t>(lane_id >> 4) << 3);
+                    *reinterpret_cast<float*>(meta)       = mx * (1.0f / 127.0f);
+                    *reinterpret_cast<int32_t*>(meta + 4) = rsum;
+                }
             } else {
                 const half2 h0 = __floats2half2_rn(v0, v1);
                 const half2 h1 = __floats2half2_rn(v2, v3);
@@ -6983,7 +7029,7 @@ void exl3_prefill_gemm_hip_mr_wht_iu8_kernel(
 // 4 dense-FFN w1 projections (139.16 TFLOP = 15.2% of trunk dense FLOPs) silently ignored
 // NEFON_EXL3_MR_WHT_I8_INTERLEAVE and missed the W45-1 interleaved trellis-unpack schedule.
 // Now templated and dispatched exactly like exl3_prefill_gemm_hip_mr_wht_iu8_bm256_kernel.
-template <int K_BITS, bool INTERLEAVE = false>
+template <int K_BITS, bool INTERLEAVE = false, bool I8_OUT = false>
 __global__ __launch_bounds__(512, 2)
 void exl3_mr_wht_iu8_bm256_clamped_relu2_wht128(
     const int8_t* __restrict__ x_q_i8,
@@ -6999,7 +7045,8 @@ void exl3_mr_wht_iu8_bm256_clamped_relu2_wht128(
     int tile_m, tile_n;
     exl3_mr_wht_grouped_tile(tile_m, tile_n);
     __shared__ Exl3MrWhtIu8Bm256Epi2Smem smem;
-    exl3_mr_wht_iu8_bm256_body<K_BITS, false, false, false, INTERLEAVE, true, true>(
+    exl3_mr_wht_iu8_bm256_body<K_BITS, false, false, false, INTERLEAVE, true, true,
+                               Exl3MrWhtIu8Bm256Epi2Smem, I8_OUT>(
         x_q_i8, s_x, row_sum_xq, trellis, svh, nullptr, a1_rot_out,
         tile_m * 256, tile_n * 128, M, K, N, 0, smem, w2_suh, clamp_scale);
 }
@@ -7784,6 +7831,11 @@ __device__ __forceinline__ void exl3_w54_k2_decode(
 // One warp owns one pair row across ALL L/128 column blocks at once (v[6] in registers), which is
 // what makes the single per-row absmax a plain warp reduction. Covers both tiles of a BM=256 hot
 // pair (s = 0, 1); bucket 0 keeps using the FP16 prerot kernel over its own disjoint pair range.
+// PAIRS = how many consecutive plan entries one tile spans: 2 for the hot BM=256 bucket (entry u
+// plus its pair_first partner u+1), 1 for the non-hot BM=128 bucket. PAIRS=1 is what stops
+// bucket(0)/bucket(1) from ever reading uniq_cnt[u+1] / uniq_base[u+1], which for a non-hot tile
+// belongs to an unrelated tile and past the final plan entry would be out of bounds.
+template <int PAIRS = 2>
 __global__ __launch_bounds__(256)
 void exl3_moe_w1_prerot_x_i8_kernel(
     const float* __restrict__ x_f32,
@@ -7825,7 +7877,7 @@ void exl3_moe_w1_prerot_x_i8_kernel(
         }
 
         #pragma unroll 1
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s < PAIRS; ++s) {
             const int cnt  = uniq_cnt[u + s];
             const int base = uniq_base[u + s];
             if (cnt <= 0) continue;
@@ -7886,7 +7938,11 @@ void exl3_moe_w1_prerot_x_i8_kernel(
 // 230 VGPR / 1 CTA per WGP at `2` vs 180 VGPR / 2 CTAs per WGP at `8`, with ZERO spills either
 // way. Two CTAs per WGP is what lets the second CTA's trellis decode hide the first's WMMA
 // dependency stalls, so keep `8`.
-template <bool INTERLEAVE, bool I8_OUT>
+// BM = 256 -> the hot bucket(2) pair geometry (2 plan entries, 2 strips per compute wave, 2 A
+// load passes). BM = 128 -> one plan entry, 1 strip, 1 A pass: the non-hot bucket(0)/bucket(1)
+// shape. Every extent below is expressed in BM, so the BM=256 instantiation is unchanged and the
+// fatbin census must report identical VGPR/SGPR/LDS for it.
+template <bool INTERLEAVE, bool I8_OUT, int BM = 256>
 __global__ __launch_bounds__(512, 8)
 void exl3_moe_w1_iu8_bm256_k2_kernel(
     const uint8_t* __restrict__ x_q_blk,
@@ -7918,13 +7974,17 @@ void exl3_moe_w1_iu8_bm256_k2_kernel(
     constexpr int WAVES  = T / 32;        // 16
     constexpr int WPN    = WAVES / 8;     // 2
     constexpr int SUB    = 32 / WAVES;    // 2 B tiles per wave per BK=64 step
-    constexpr int STRIPS = 2;             // 16-row strips per compute wave
-    constexpr int A_ROWS = T / 4;         // 128 A rows per load pass
-    constexpr int A_PASS = 256 / A_ROWS;  // 2
-    constexpr int EP_RW  = 128 / WAVES;   // 8
-    static_assert(16 * (WAVES / 2) * STRIPS == 256, "BM=256 row coverage");
+    static_assert(BM == 256 || BM == 128, "only the hot pair (256) and non-hot (128) shapes exist");
+    constexpr int PAIRS  = BM / 128;                 // plan entries this tile spans: 2 or 1
+    constexpr int A_ROWS = T / 4;                    // 128 A rows per load pass
+    // STRIPS indexes the 128-row halves of the tile (one per plan entry), NOT 16-row strips:
+    // wacc[0] accumulates rows 0..127 from fa0, wacc[1] rows 128..255 from fa1. So STRIPS == PAIRS.
+    constexpr int STRIPS = BM / (16 * (WAVES / 2));  // 2 or 1, == PAIRS
+    constexpr int A_PASS = BM / A_ROWS;              // 2 or 1
+    constexpr int EP_RW  = 128 / WAVES;              // 8
+    static_assert(16 * (WAVES / 2) * STRIPS == BM, "row coverage");
     static_assert(8 * WPN * SUB == 32, "32 B tiles per BK=64 step");
-    static_assert(A_ROWS * A_PASS == 256 && EP_RW * WAVES == 128, "A / epilogue coverage");
+    static_assert(A_ROWS * A_PASS == BM && EP_RW * WAVES == 128, "A / epilogue coverage");
 
     const int n_uniq = *num_uniq;
     if (n_uniq <= 0) return;
@@ -7935,7 +7995,7 @@ void exl3_moe_w1_iu8_bm256_k2_kernel(
     const int lane_id  = tid & 31;
     const int warp_m   = warp_id >> 1;
     const int warp_n   = warp_id & 1;
-    const int mi_c     = warp_m >> 3;      // always 0 at STRIPS == 2
+    const int mi_c     = warp_m >> 3;      // 0 for both STRIPS == 2 and STRIPS == 1
     const int l16      = lane_id & 15;
     const int hi       = lane_id >> 4;
     const int group_id = lane_id >> 2;
@@ -7977,9 +8037,10 @@ void exl3_moe_w1_iu8_bm256_k2_kernel(
         const int u = uniq_idx ? uniq_idx[u_raw] : u_raw;
         const int e = uniq_e[u];
         const int cnt0 = uniq_cnt[u];
-        const int cnt1 = uniq_cnt[u + 1];
         const int base0 = uniq_base[u];
-        const int base1 = uniq_base[u + 1];
+        // Only the hot pair geometry owns entry u+1; at PAIRS == 1 that entry is a different tile.
+        const int cnt1  = (PAIRS == 2) ? uniq_cnt[u + 1]  : 0;
+        const int base1 = (PAIRS == 2) ? uniq_base[u + 1] : base0;
         bool valid_tile = (e >= 0 && e < E && cnt0 > 0);
         const uint16_t* trellis = nullptr;
         const half* svh = nullptr;
@@ -8002,21 +8063,25 @@ void exl3_moe_w1_iu8_bm256_k2_kernel(
             const uint32_t* tp_col = reinterpret_cast<const uint32_t*>(trellis) +
                                      static_cast<size_t>(kt_loc) * kt_stride_u32 +
                                      static_cast<size_t>(nt_base + nt_loc) * TILE_U32;
-            const uint8_t* q_base[2] = {
-                x_q_blk + static_cast<size_t>(base0) * (L * 2ULL),
-                x_q_blk + static_cast<size_t>(base1) * (L * 2ULL),
-            };
-            const int cnt_arr[2] = {cnt0, (cnt1 > 0) ? cnt1 : 0};
-            const size_t a_kb_stride[2] = {
-                static_cast<size_t>(cnt_arr[0]) * 256ULL,
-                static_cast<size_t>(cnt_arr[1]) * 256ULL,
-            };
+            // At PAIRS == 1 the trailing initialisers are dropped entirely, so nothing derived
+            // from base1/cnt1 is ever materialised for a non-hot tile.
+            int base_arr[PAIRS];
+            const uint8_t* q_base[PAIRS];
+            int cnt_arr[PAIRS];
+            size_t a_kb_stride[PAIRS];
+            bool v_a[PAIRS];
+            const uint8_t* a_row0[PAIRS];
             const int rrow = r_a & 127;
-            const bool v_a[2] = {(rrow < cnt_arr[0]), (rrow < cnt_arr[1])};
-            const uint8_t* a_row0[2] = {
-                v_a[0] ? (q_base[0] + static_cast<size_t>(rrow) * 256ULL + c_a) : q_base[0],
-                v_a[1] ? (q_base[1] + static_cast<size_t>(rrow) * 256ULL + c_a) : q_base[1],
-            };
+            #pragma unroll
+            for (int s = 0; s < PAIRS; ++s) {
+                base_arr[s] = (s == 0) ? base0 : base1;
+                cnt_arr[s]  = (s == 0) ? cnt0 : ((cnt1 > 0) ? cnt1 : 0);
+                q_base[s]   = x_q_blk + static_cast<size_t>(base_arr[s]) * (L * 2ULL);
+                a_kb_stride[s] = static_cast<size_t>(cnt_arr[s]) * 256ULL;
+                v_a[s]      = (rrow < cnt_arr[s]);
+                a_row0[s]   = v_a[s] ? (q_base[s] + static_cast<size_t>(rrow) * 256ULL + c_a)
+                                     : q_base[s];
+            }
 
             auto issue_a_loads = [&](int kb_idx, uint4 a_pf[A_PASS]) {
                 const size_t kb = static_cast<size_t>(kb_idx >> 1);
@@ -8073,7 +8138,9 @@ void exl3_moe_w1_iu8_bm256_k2_kernel(
                 i8x16_t fa0[2], fa1[2];
                 i8x16_t fb[4];
                 fa0[0] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][mi_c * 128 + ar0][a_ks_off[0]]);
-                fa1[0] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][(mi_c + 1) * 128 + ar0][a_ks_off[0]]);
+                if constexpr (STRIPS == 2) {
+                    fa1[0] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][(mi_c + 1) * 128 + ar0][a_ks_off[0]]);
+                }
                 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
                     const int swz = a_ks_off[ks];
@@ -8085,18 +8152,22 @@ void exl3_moe_w1_iu8_bm256_k2_kernel(
                         const int nxt_a = (ks + 1) & 1;
                         const int nswz = a_ks_off[ks + 1];
                         fa0[nxt_a] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][mi_c * 128 + ar0][nswz]);
-                        fa1[nxt_a] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][(mi_c + 1) * 128 + ar0][nswz]);
+                        if constexpr (STRIPS == 2) {
+                            fa1[nxt_a] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][(mi_c + 1) * 128 + ar0][nswz]);
+                        }
                     }
                     auto run_ks = [&]<int KS>() {
                         constexpr int A_SLOT = KS & 1;
                         wacc[0][0] = exl3_wmma_iu8_db_bank_free<0, 0, A_SLOT, 0>(fa0[A_SLOT], fb[0], wacc[0][0]);
-                        wacc[1][0] = exl3_wmma_iu8_db_bank_free<1, 0, A_SLOT, 0>(fa1[A_SLOT], fb[0], wacc[1][0]);
                         wacc[0][1] = exl3_wmma_iu8_db_bank_free<0, 1, A_SLOT, 1>(fa0[A_SLOT], fb[1], wacc[0][1]);
-                        wacc[1][1] = exl3_wmma_iu8_db_bank_free<1, 1, A_SLOT, 1>(fa1[A_SLOT], fb[1], wacc[1][1]);
                         wacc[0][2] = exl3_wmma_iu8_db_bank_free<0, 2, A_SLOT, 2>(fa0[A_SLOT], fb[2], wacc[0][2]);
-                        wacc[1][2] = exl3_wmma_iu8_db_bank_free<1, 2, A_SLOT, 2>(fa1[A_SLOT], fb[2], wacc[1][2]);
                         wacc[0][3] = exl3_wmma_iu8_db_bank_free<0, 3, A_SLOT, 3>(fa0[A_SLOT], fb[3], wacc[0][3]);
-                        wacc[1][3] = exl3_wmma_iu8_db_bank_free<1, 3, A_SLOT, 3>(fa1[A_SLOT], fb[3], wacc[1][3]);
+                        if constexpr (STRIPS == 2) {
+                            wacc[1][0] = exl3_wmma_iu8_db_bank_free<1, 0, A_SLOT, 0>(fa1[A_SLOT], fb[0], wacc[1][0]);
+                            wacc[1][1] = exl3_wmma_iu8_db_bank_free<1, 1, A_SLOT, 1>(fa1[A_SLOT], fb[1], wacc[1][1]);
+                            wacc[1][2] = exl3_wmma_iu8_db_bank_free<1, 2, A_SLOT, 2>(fa1[A_SLOT], fb[2], wacc[1][2]);
+                            wacc[1][3] = exl3_wmma_iu8_db_bank_free<1, 3, A_SLOT, 3>(fa1[A_SLOT], fb[3], wacc[1][3]);
+                        }
                     };
                     if (ks == 0) run_ks.template operator()<0>();
                     else if (ks == 1) run_ks.template operator()<1>();
@@ -8153,7 +8224,7 @@ void exl3_moe_w1_iu8_bm256_k2_kernel(
             const float uf2 = __low2float(u1), uf3 = __high2float(u1);
 
             #pragma unroll
-            for (int p = 0; p < 2; ++p) {
+            for (int p = 0; p < PAIRS; ++p) {
                 const int m_cnt = cnt_arr[p];
                 if (m_cnt <= 0) break;
                 #pragma unroll
@@ -8189,7 +8260,7 @@ void exl3_moe_w1_iu8_bm256_k2_kernel(
                         wht128_warp_f32(d_0, d_1, d_2, d_3, lane_id);
 
                         const size_t slot_base =
-                            static_cast<size_t>(p ? base1 : base0) * static_cast<size_t>(FF) +
+                            static_cast<size_t>(base_arr[p]) * static_cast<size_t>(FF) +
                             static_cast<size_t>(nb) * static_cast<size_t>(m_cnt) * 128ULL;
                         if constexpr (I8_OUT) {
                             // Per-64-column INT8, identical to the fused FP16-GEMM W1 epilogue:
@@ -8233,7 +8304,10 @@ void exl3_moe_w1_iu8_bm256_k2_kernel(
                         }
                     }
                 }
-                if (p == 0 && cnt_arr[1] > 0) cta_lds_barrier();
+                // Only BM=256 has a second epilogue pass to hand the ep[] scratch over to.
+                if constexpr (PAIRS == 2) {
+                    if (p == 0 && cnt_arr[1] > 0) cta_lds_barrier();
+                }
             }
         }
         if (u_raw + static_cast<int>(gridDim.y) < n_uniq) cta_lds_barrier();
@@ -8403,7 +8477,7 @@ bool launch_exl3_moe_w1_iu8_bm256(
     }
 
     uint8_t* x_q = reinterpret_cast<uint8_t*>(x_rot_blk_inplace);
-    exl3_moe_w1_prerot_x_i8_kernel<<<static_cast<unsigned>(grid_u), 256, 0, stream>>>(
+    exl3_moe_w1_prerot_x_i8_kernel<2><<<static_cast<unsigned>(grid_u), 256, 0, stream>>>(
         x_f32, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
         experts_dev, expert_stride, off_w1_suh, x_q, L, K, E);
     HF_CUDA_CHECK(cudaPeekAtLastError());
@@ -8411,6 +8485,96 @@ bool launch_exl3_moe_w1_iu8_bm256(
     const dim3 g_grid(static_cast<unsigned>(FF >> 7), static_cast<unsigned>(grid_u));
     const auto launch_gemm = [&]<bool INTERLEAVE, bool I8_OUT>() {
         exl3_moe_w1_iu8_bm256_k2_kernel<INTERLEAVE, I8_OUT><<<g_grid, 512, 0, stream>>>(
+            x_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+            experts_dev, expert_stride, off_w1_trellis, off_w1_svh, off_w2_suh,
+            a1_blk, E, clamp_scale);
+    };
+    if (exl3_mr_wht_i8_interleave_enabled()) {
+        if (a1_int8_out) launch_gemm.template operator()<true, true>();
+        else             launch_gemm.template operator()<true, false>();
+    } else {
+        if (a1_int8_out) launch_gemm.template operator()<false, true>();
+        else             launch_gemm.template operator()<false, false>();
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    return true;
+#else
+    (void)x_f32; (void)x_rot_blk_inplace; (void)num_uniq; (void)uniq_idx; (void)uniq_e;
+    (void)uniq_cnt; (void)uniq_base; (void)uniq_pairs; (void)tile_m; (void)experts_dev;
+    (void)expert_stride; (void)off_w1_trellis; (void)off_w1_svh; (void)off_w1_suh;
+    (void)off_w2_suh; (void)a1_blk; (void)FF; (void)L; (void)K; (void)E; (void)grid_u;
+    (void)a1_int8_out; (void)clamp_scale; (void)stream;
+    return false;
+#endif
+}
+
+// ---- W56B P3: the non-hot bucket(0)/bucket(1) twin --------------------------------------------
+// Same env gate and same shape contract as the BM=256 path, but PAIRS = 1: one plan entry, 128
+// rows, 1 strip per compute wave, 1 A load pass. That is what makes it bounds-safe on the non-hot
+// buckets, whose entries are single tiles -- reading uniq_cnt[u+1] there would pick up an
+// unrelated tile (possibly a different expert), or run past the last plan entry.
+// NEFON_EXL3_MOE_PF_W1_IU8_B0 gates it on top of NEFON_EXL3_MOE_PF_W1_IU8, so bucket(0) can be
+// A/B'd independently of bucket(2).
+static inline bool exl3_moe_pf_w1_iu8_b0_enabled() {
+    static const int on = []() -> int {
+        const char* s = hf::env::get("NEFON_EXL3_MOE_PF_W1_IU8_B0");
+        return (s && s[0] && s[0] != '0') ? 1 : 0;
+    }();
+    return on != 0;
+}
+
+bool exl3_moe_w1_iu8_bm128_eligible(int FF, int L, int E, int grid_u) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && !defined(NEFON_HIP_WMMA_GFX12)
+    return exl3_moe_pf_w1_iu8_b0_enabled() && exl3_moe_w1_iu8_bm256_eligible(FF, L, E, grid_u);
+#else
+    (void)FF; (void)L; (void)E; (void)grid_u;
+    return false;
+#endif
+}
+
+bool launch_exl3_moe_w1_iu8_bm128(
+    const float* x_f32,
+    half* x_rot_blk_inplace,
+    const int32_t* num_uniq,
+    const int32_t* uniq_idx,
+    const int32_t* uniq_e,
+    const int32_t* uniq_cnt,
+    const int32_t* uniq_base,
+    const int32_t* uniq_pairs,
+    int tile_m,
+    const uint8_t* experts_dev,
+    size_t expert_stride,
+    size_t off_w1_trellis,
+    size_t off_w1_svh,
+    size_t off_w1_suh,
+    size_t off_w2_suh,
+    half* a1_blk,
+    int FF, int L, int K, int E,
+    int grid_u,
+    bool a1_int8_out,
+    float clamp_scale,
+    cudaStream_t stream
+) {
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && !defined(NEFON_HIP_WMMA_GFX12)
+    if (!exl3_moe_w1_iu8_bm128_eligible(FF, L, E, grid_u)) return false;
+    if (!x_f32 || !x_rot_blk_inplace || !num_uniq || !uniq_e || !uniq_cnt || !uniq_base ||
+        !uniq_pairs || !experts_dev || !a1_blk || K <= 0 || tile_m <= 0) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(x_rot_blk_inplace) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(a1_blk) & 15u) != 0u) {
+        return false;
+    }
+
+    uint8_t* x_q = reinterpret_cast<uint8_t*>(x_rot_blk_inplace);
+    exl3_moe_w1_prerot_x_i8_kernel<1><<<static_cast<unsigned>(grid_u), 256, 0, stream>>>(
+        x_f32, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+        experts_dev, expert_stride, off_w1_suh, x_q, L, K, E);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    const dim3 g_grid(static_cast<unsigned>(FF >> 7), static_cast<unsigned>(grid_u));
+    const auto launch_gemm = [&]<bool INTERLEAVE, bool I8_OUT>() {
+        exl3_moe_w1_iu8_bm256_k2_kernel<INTERLEAVE, I8_OUT, 128><<<g_grid, 512, 0, stream>>>(
             x_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
             experts_dev, expert_stride, off_w1_trellis, off_w1_svh, off_w2_suh,
             a1_blk, E, clamp_scale);
@@ -9211,8 +9375,22 @@ bool exl3_mr_wht_i8_clamped_relu2_prequant_eligible(
 #endif
 }
 
+// W56B P2 (L9b): opt-in for the fused per-64-col INT8 a1 epilogue. Only the PREQUANT entry can
+// offer it -- launch_exl3_linear_clamped_relu2_wht128_f16 is also extern-declared in
+// nemochonk_quant.cu, which is not ours to touch, so its mangled name must not change.
+bool exl3_shexp_fused_i8_epi_enabled() {
+    static const int on = []() -> int {
+        const char* s = hf::env::get("NEFON_SHEXP_FUSED_I8_EPI");
+        return (s && s[0] && s[0] != '0') ? 1 : 0;
+    }();
+    return on != 0;
+}
+
 // Returns true iff launched; false means the caller must fall back to the FP16-input path
 // (gate off, ineligible shape, misaligned pointers). Check errors with cudaPeekAtLastError.
+// a1_int8_out: write the 256 B MR-WHT-I8 slot grid into a1_rot_out's own bytes instead of FP16.
+// The CALLER owns the contract -- it must only pass true when the w2 consumer it will run next
+// reads that format, and the shape must satisfy (out_features % 128) == 0 (checked below).
 bool launch_exl3_linear_clamped_relu2_wht128_prequant_i8(
     const int8_t* x_q_i8,
     const float* s_x,
@@ -9222,31 +9400,43 @@ bool launch_exl3_linear_clamped_relu2_wht128_prequant_i8(
     float clamp_scale,
     half* a1_rot_out,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool a1_int8_out
 ) {
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && !defined(NEFON_HIP_WMMA_GFX12)
     if (!exl3_mr_wht_i8_clamped_relu2_prequant_eligible(w1, M, x_q_i8, s_x, row_sum_xq, w2_suh, a1_rot_out)) {
         return false;
     }
+    // The INT8 slot grid is only in-place when out_features * 2 B == (out_features / 128) * 256 B,
+    // i.e. exactly when out_features is a multiple of 128 -- which the BN = 128 grid already needs.
+    // Refuse rather than silently fall back to FP16: the caller decided the byte format up front.
+    const bool i8_out = a1_int8_out && exl3_shexp_fused_i8_epi_enabled();
+    if (a1_int8_out && !i8_out) return false;
+    if (i8_out && (w1.out_features & 127) != 0) return false;
     const int n_blocks = w1.out_features >> 7;
     const dim3 grid(n_blocks, (M + 255) / 256);
-    auto launch = [&]<int B, bool IL>() {
-        exl3_mr_wht_iu8_bm256_clamped_relu2_wht128<B, IL><<<grid, 512, 0, stream>>>(
+    auto launch = [&]<int B, bool IL, bool I8O>() {
+        exl3_mr_wht_iu8_bm256_clamped_relu2_wht128<B, IL, I8O><<<grid, 512, 0, stream>>>(
             x_q_i8, s_x, row_sum_xq, w1.trellis, w1.svh, w2_suh, clamp_scale,
             a1_rot_out, M, w1.in_features, w1.out_features);
     };
-    auto launch_bits = [&]<bool IL>() {
-        if (w1.bits == 4)      launch.template operator()<4, IL>();
-        else if (w1.bits == 5) launch.template operator()<5, IL>();
-        else                   launch.template operator()<8, IL>();
+    auto launch_bits = [&]<bool IL, bool I8O>() {
+        if (w1.bits == 4)      launch.template operator()<4, IL, I8O>();
+        else if (w1.bits == 5) launch.template operator()<5, IL, I8O>();
+        else                   launch.template operator()<8, IL, I8O>();
     };
-    if (exl3_mr_wht_i8_interleave_enabled()) launch_bits.template operator()<true>();
-    else                                     launch_bits.template operator()<false>();
+    if (exl3_mr_wht_i8_interleave_enabled()) {
+        if (i8_out) launch_bits.template operator()<true, true>();
+        else        launch_bits.template operator()<true, false>();
+    } else {
+        if (i8_out) launch_bits.template operator()<false, true>();
+        else        launch_bits.template operator()<false, false>();
+    }
     HF_CUDA_CHECK(cudaPeekAtLastError());
     return true;
 #else
     (void)x_q_i8; (void)s_x; (void)row_sum_xq; (void)w1; (void)w2_suh; (void)clamp_scale;
-    (void)a1_rot_out; (void)M; (void)stream;
+    (void)a1_rot_out; (void)M; (void)stream; (void)a1_int8_out;
     return false;
 #endif
 }

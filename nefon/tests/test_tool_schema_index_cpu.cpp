@@ -179,7 +179,7 @@ void test_bm25_mmr_b050() {
     CHECK(schemas.size() == 3, "bm25 test parses 3 schemas");
 
     std::vector<std::string_view> docs;
-    for (const auto& s : schemas) docs.push_back(prompt.substr(s.byte_begin, s.byte_end - s.byte_begin));
+    for (const auto& s : schemas) docs.push_back(std::string_view(prompt).substr(s.byte_begin, s.byte_end - s.byte_begin));   // view into `prompt` (a std::string::substr temporary would dangle)
 
     detail::SchemaScoreConfig cfg;
     cfg.bm25_k1 = 1.2f;
@@ -238,10 +238,25 @@ void test_build_pin_ranges_text_and_tokens() {
         }
         CHECK(sum_len <= 2048, "total pin tokens bounded by max_pin_tokens");
         if (!r_tok.empty()) {
-            const std::string slice = prompt.substr(
-                static_cast<size_t>(r_tok[0].first),
-                static_cast<size_t>(r_tok[0].second - r_tok[0].first));
-            CHECK(slice.find("run_sql_query") != std::string::npos, "selected range covers run_sql_query");
+            std::string covered;
+            for (const auto& iv : r_tok) {
+                covered += prompt.substr(
+                    static_cast<size_t>(iv.first),
+                    static_cast<size_t>(iv.second - iv.first));
+            }
+            CHECK(covered.find("get_weather") != std::string::npos, "prefix-stable ranges cover get_weather");
+            CHECK(covered.find("run_sql_query") != std::string::npos, "prefix-stable ranges cover run_sql_query");
+
+            // Mutating the trailing user query must NOT change the returned pin ranges (Block-0 cache stability).
+            std::string prompt2 = prompt;
+            prompt2 += "\n[TOOL_CALLS][{\"name\":\"get_weather\"}][/TOOL_CALLS][TOOL_RESULTS]sunny 22C[/TOOL_RESULTS]\n";
+            const int total_tokens2 = static_cast<int>(prompt2.size());
+            std::vector<int32_t> token_ids2(static_cast<size_t>(total_tokens2));
+            for (int i = 0; i < total_tokens2; ++i) token_ids2[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+            auto decode_one2 = [&](int32_t tid) { return std::string(1, prompt2[static_cast<size_t>(tid)]); };
+            const auto r_tok2 = build_atomic_tool_pin_ranges_from_tokens(
+                token_ids2.data(), total_tokens2, decode_one2, 512, 1, 2048);
+            CHECK(r_tok2 == r_tok, "appending tool calls/results preserves bit-identical pin ranges");
         }
 
         // Non-tool prompt -> empty

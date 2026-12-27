@@ -66,6 +66,135 @@ inline constexpr std::string_view kXmlToolWrappers[][2] = {
     {"<tool_declarations>", "</tool_declarations>"},
 };
 
+// Truncate non-Tekken prefix scans before mutable multi-turn conversation/tool-call
+// markers so later [TOOL_CALLS]/[TOOL_RESULTS] or user turns can never inject new pins.
+inline std::string_view truncate_before_conversation_turn(std::string_view head) {
+    static constexpr std::string_view kTurnMarkers[] = {
+        "[TOOL_CALLS]",
+        "[TOOL_RESULTS]",
+        "<|im_start|>user",
+        "<|start_header_id|>user",
+    };
+    size_t cut = head.size();
+    for (std::string_view marker : kTurnMarkers) {
+        const size_t pos = head.find(marker);
+        if (pos != std::string_view::npos && pos < cut) cut = pos;
+    }
+    return head.substr(0, cut);
+}
+
+// Build deterministic, prefix-invariant [tok_begin, tok_end) pin ranges strictly from
+// overflowing prefix tool-schema definitions (never reading mutable query_tail / late turns).
+// When all overflowing schemas fit in `max_pin_tokens`, every schema is pinned verbatim.
+// When they exceed `max_pin_tokens`, water-filling assigns every overflowing schema a fair
+// deterministic token budget (75% head for name/description/params + 25% tail for required
+// fields and closing schema boundary) so total pinned tokens <= max_pin_tokens and every
+// schema stays protected under DSA sparse attention.
+inline std::vector<std::pair<int32_t, int32_t>> build_prefix_stable_schema_pin_ranges(
+    const std::vector<ToolSchemaEntry>& schemas,
+    int front_exact_tokens,
+    int max_pin_tokens)
+{
+    if (schemas.empty() || max_pin_tokens <= 0) return {};
+
+    std::vector<std::pair<int32_t, int32_t>> overflow;
+    overflow.reserve(schemas.size());
+    int32_t prev_end = front_exact_tokens;
+    int64_t total_len = 0;
+    for (const auto& s : schemas) {
+        if (s.tok_begin < 0 || s.tok_end <= front_exact_tokens) continue;
+        const int32_t a = std::max<int32_t>(prev_end, static_cast<int32_t>(s.tok_begin));
+        const int32_t b = static_cast<int32_t>(s.tok_end);
+        if (b <= a) continue;
+        overflow.emplace_back(a, b);
+        total_len += static_cast<int64_t>(b - a);
+        prev_end = b;
+    }
+    if (overflow.empty()) return {};
+
+    std::vector<std::pair<int32_t, int32_t>> raw_ranges;
+    if (total_len <= static_cast<int64_t>(max_pin_tokens)) {
+        raw_ranges = std::move(overflow);
+    } else {
+        const size_t k = overflow.size();
+        const size_t cap = static_cast<size_t>(max_pin_tokens);
+        if (k > cap) {
+            raw_ranges.reserve(cap);
+            for (size_t i = 0; i < cap; ++i) {
+                const size_t idx = (cap == 1) ? 0u : (i * (k - 1u)) / (cap - 1u);
+                raw_ranges.emplace_back(overflow[idx].first, overflow[idx].first + 1);
+            }
+        } else {
+            std::vector<size_t> order(k);
+            for (size_t i = 0; i < k; ++i) order[i] = i;
+            std::sort(order.begin(), order.end(), [&](size_t lhs, size_t rhs) {
+                const int32_t ll = overflow[lhs].second - overflow[lhs].first;
+                const int32_t rl = overflow[rhs].second - overflow[rhs].first;
+                if (ll != rl) return ll < rl;
+                return lhs < rhs;
+            });
+
+            std::vector<int32_t> budget(k, 0);
+            std::vector<uint8_t> saturated(k, 0);
+            int64_t remaining = static_cast<int64_t>(max_pin_tokens);
+            size_t rem_cnt = k;
+            for (size_t idx : order) {
+                const int32_t len = overflow[idx].second - overflow[idx].first;
+                const int64_t share = remaining / static_cast<int64_t>(rem_cnt);
+                if (static_cast<int64_t>(len) <= share) {
+                    budget[idx] = len;
+                    saturated[idx] = 1;
+                    remaining -= static_cast<int64_t>(len);
+                    --rem_cnt;
+                } else {
+                    break;
+                }
+            }
+            if (rem_cnt > 0) {
+                const int32_t base = static_cast<int32_t>(remaining / static_cast<int64_t>(rem_cnt));
+                int64_t extra = remaining % static_cast<int64_t>(rem_cnt);
+                for (size_t i = 0; i < k; ++i) {
+                    if (saturated[i]) continue;
+                    budget[i] = base + (extra > 0 ? 1 : 0);
+                    if (extra > 0) --extra;
+                }
+            }
+
+            raw_ranges.reserve(k * 2u);
+            for (size_t i = 0; i < k; ++i) {
+                const int32_t a = overflow[i].first;
+                const int32_t b = overflow[i].second;
+                const int32_t len = b - a;
+                const int32_t q = budget[i];
+                if (q <= 0) continue;
+                if (q >= len) {
+                    raw_ranges.emplace_back(a, b);
+                } else if (q == 1) {
+                    raw_ranges.emplace_back(a, a + 1);
+                } else {
+                    const int32_t tail = std::max<int32_t>(1, q / 4);
+                    const int32_t head = q - tail;
+                    raw_ranges.emplace_back(a, a + head);
+                    raw_ranges.emplace_back(b - tail, b);
+                }
+            }
+        }
+    }
+
+    if (raw_ranges.empty()) return {};
+    std::sort(raw_ranges.begin(), raw_ranges.end());
+    std::vector<std::pair<int32_t, int32_t>> merged;
+    merged.reserve(raw_ranges.size());
+    for (const auto& iv : raw_ranges) {
+        if (!merged.empty() && iv.first <= merged.back().second) {
+            merged.back().second = std::max(merged.back().second, iv.second);
+        } else {
+            merged.push_back(iv);
+        }
+    }
+    return merged;
+}
+
 struct SchemaScoreConfig {
     float bm25_k1 = 1.5f;
     float bm25_b = 0.75f;
@@ -461,17 +590,18 @@ inline std::vector<ToolSchemaEntry> extract_tool_schemas_from_text(
     }
 
     if (head.starts_with(detail::kTekkenSystem)) return out;
+    const std::string_view prefix_head = detail::truncate_before_conversation_turn(head);
     // Fast pre-check so normal non-tool prompts exit in < 1 us.
     const bool maybe_tools =
-        (head.find("<tools") != std::string_view::npos) ||
-        (head.find("<tool_") != std::string_view::npos) ||
-        (head.find("<functions") != std::string_view::npos) ||
-        (head.find("<available_tools") != std::string_view::npos) ||
-        (head.find("\"inputSchema\"") != std::string_view::npos) ||
-        (head.find("\"input_schema\"") != std::string_view::npos) ||
-        (head.find("\"parametersJsonSchema\"") != std::string_view::npos) ||
-        (head.find("\"function_declarations\"") != std::string_view::npos) ||
-        (head.find("\"parameters\"") != std::string_view::npos);
+        (prefix_head.find("<tools") != std::string_view::npos) ||
+        (prefix_head.find("<tool_") != std::string_view::npos) ||
+        (prefix_head.find("<functions") != std::string_view::npos) ||
+        (prefix_head.find("<available_tools") != std::string_view::npos) ||
+        (prefix_head.find("\"inputSchema\"") != std::string_view::npos) ||
+        (prefix_head.find("\"input_schema\"") != std::string_view::npos) ||
+        (prefix_head.find("\"parametersJsonSchema\"") != std::string_view::npos) ||
+        (prefix_head.find("\"function_declarations\"") != std::string_view::npos) ||
+        (prefix_head.find("\"parameters\"") != std::string_view::npos);
     if (!maybe_tools) return out;
 
     // 1. Scan recognized XML container wrappers first so we keep exact wrapper boundaries.
@@ -480,14 +610,14 @@ inline std::vector<ToolSchemaEntry> extract_tool_schemas_from_text(
         const std::string_view otag = pair[0];
         const std::string_view ctag = pair[1];
         size_t pos = 0;
-        while (pos < head.size()) {
-            const size_t s = head.find(otag, pos);
+        while (pos < prefix_head.size()) {
+            const size_t s = prefix_head.find(otag, pos);
             if (s == std::string_view::npos) break;
             const size_t body_s = s + otag.size();
-            const size_t e = head.find(ctag, body_s);
+            const size_t e = prefix_head.find(ctag, body_s);
             if (e == std::string_view::npos) break;
             found_wrapper = true;
-            const std::string_view body = head.substr(body_s, e - body_s);
+            const std::string_view body = prefix_head.substr(body_s, e - body_s);
             const size_t before = out.size();
             detail::scan_xml_tool_entries(body, body_s, out);
             if (out.size() == before) {
@@ -499,7 +629,7 @@ inline std::vector<ToolSchemaEntry> extract_tool_schemas_from_text(
 
     // 2. Fallback: raw JSON arrays / MCP / Gemini tool schemas without XML wrappers.
     if (!found_wrapper || out.empty()) {
-        detail::scan_json_tool_objects(head, 0, out);
+        detail::scan_json_tool_objects(prefix_head, 0, out);
     }
 
     // Deduplicate overlapping spans (keep earliest/outermost) and sort by byte_begin.
@@ -624,8 +754,11 @@ inline void map_tool_byte_spans_to_tokens(
     }
 }
 
-// High-level helper: detect atomic tool schemas overflowing past `front_exact_tokens`, select the
-// ones relevant to the active user turn tail, and return sorted merged [tok_begin, tok_end) ranges.
+// High-level helper: detect atomic tool schemas overflowing past `front_exact_tokens`
+// and return prefix-invariant, sorted, merged [tok_begin, tok_end) ranges bounded by
+// `max_pin_tokens`. Intentionally independent of the mutable prompt tail (user turns,
+// [TOOL_CALLS], [TOOL_RESULTS]) so Block-0 prefix-cache seed hashes remain bit-identical
+// across all rounds of a multi-turn agentic conversation.
 inline std::vector<std::pair<int32_t, int32_t>> build_atomic_tool_pin_ranges(
     std::string_view prompt_text,
     int total_tokens,
@@ -634,59 +767,20 @@ inline std::vector<std::pair<int32_t, int32_t>> build_atomic_tool_pin_ranges(
     int max_pin_tokens = 2048,
     const std::function<int(int)>& tok_byte_len_fn = {})
 {
-    if (!atomic_tool_schema_enabled() || total_tokens <= front_exact_tokens + 256 || prompt_text.size() < 2048) {
+    (void)max_schemas;
+    if (!atomic_tool_schema_enabled() || total_tokens <= front_exact_tokens || prompt_text.size() < 64) {
         return {};
     }
     auto schemas = extract_tool_schemas_from_text(prompt_text);
     if (schemas.empty()) return {};
 
     map_tool_byte_spans_to_tokens(prompt_text, total_tokens, schemas, tok_byte_len_fn);
-
-    bool any_overflow = false;
-    for (const auto& s : schemas) {
-        if (s.tok_end > front_exact_tokens) {
-            any_overflow = true;
-            break;
-        }
-    }
-    if (!any_overflow) return {};
-
-    const size_t q_bytes = std::min<size_t>(2048, prompt_text.size());
-    const std::string_view query_tail = prompt_text.substr(prompt_text.size() - q_bytes);
-
-    const auto picked = select_relevant_tool_schemas(schemas, prompt_text, query_tail, max_schemas);
-    if (picked.empty()) return {};
-
-    std::vector<std::pair<int32_t, int32_t>> raw_ranges;
-    raw_ranges.reserve(picked.size());
-    int tok_acc = 0;
-    for (int idx : picked) {
-        const auto& s = schemas[idx];
-        if (s.tok_end <= front_exact_tokens || s.tok_begin < 0) continue;
-        const int32_t a = static_cast<int32_t>(std::max(front_exact_tokens, s.tok_begin));
-        const int32_t b = static_cast<int32_t>(std::min(total_tokens, s.tok_end));
-        if (b <= a) continue;
-        if (!raw_ranges.empty() && tok_acc + (b - a) > max_pin_tokens) continue;
-        raw_ranges.emplace_back(a, b);
-        tok_acc += static_cast<int>(b - a);
-    }
-    if (raw_ranges.empty()) return {};
-
-    std::sort(raw_ranges.begin(), raw_ranges.end());
-    std::vector<std::pair<int32_t, int32_t>> merged;
-    merged.reserve(raw_ranges.size());
-    for (const auto& iv : raw_ranges) {
-        if (!merged.empty() && iv.first <= merged.back().second) {
-            merged.back().second = std::max(merged.back().second, iv.second);
-        } else {
-            merged.push_back(iv);
-        }
-    }
-    return merged;
+    return detail::build_prefix_stable_schema_pin_ranges(schemas, front_exact_tokens, max_pin_tokens);
 }
 
 // Token-array entry point for servers that only hold `prompt_ids` + `decode_one(tok)`.
-// Probes the first 2,048 tokens for tool markers or a Tekken system header.
+// Probes the first 2,048 tokens for tool markers or a Tekken system header and emits
+// prefix-invariant pin ranges derived exclusively from prefix tool declarations.
 template <typename IntT, typename DecodeOneFn>
 inline std::vector<std::pair<int32_t, int32_t>> build_atomic_tool_pin_ranges_from_tokens(
     const IntT* prompt_ids,
@@ -697,7 +791,8 @@ inline std::vector<std::pair<int32_t, int32_t>> build_atomic_tool_pin_ranges_fro
     int max_pin_tokens = 2048,
     int max_scan_tokens = 24576)
 {
-    if (!atomic_tool_schema_enabled() || !prompt_ids || total_tokens <= front_exact_tokens + 256) {
+    (void)max_schemas;
+    if (!atomic_tool_schema_enabled() || !prompt_ids || total_tokens <= front_exact_tokens) {
         return {};
     }
     const int scan_lim = std::min(total_tokens, max_scan_tokens);
@@ -743,7 +838,7 @@ inline std::vector<std::pair<int32_t, int32_t>> build_atomic_tool_pin_ranges_fro
             if (start != std::string::npos &&
                 head_text.find(close, start + open.size()) != std::string::npos) return true;
         }
-        return false;
+        return detail::truncate_before_conversation_turn(head_text).size() < head_text.size();
     };
     bool done = done_scanning();
     for (int t = probe_lim; t < scan_lim && !done; ++t) {
@@ -756,54 +851,16 @@ inline std::vector<std::pair<int32_t, int32_t>> build_atomic_tool_pin_ranges_fro
     if (schemas.empty()) return {};
 
     const int mapped_toks = static_cast<int>(cum_bytes.size()) - 1;
-    bool any_overflow = false;
     for (auto& s : schemas) {
         auto it0 = std::upper_bound(cum_bytes.begin(), cum_bytes.end(), s.byte_begin);
         int tb = std::clamp(static_cast<int>(it0 - cum_bytes.begin()) - 1, 0, std::max(0, mapped_toks - 1));
         auto it1 = std::lower_bound(cum_bytes.begin(), cum_bytes.end(), s.byte_end);
-        int te = std::clamp(static_cast<int>(it1 - cum_bytes.begin()), tb + 1, total_tokens);
+        int te = std::clamp(static_cast<int>(it1 - cum_bytes.begin()), tb + 1, mapped_toks);
         s.tok_begin = tb;
         s.tok_end = te;
-        if (te > front_exact_tokens) any_overflow = true;
-    }
-    if (!any_overflow) return {};
-
-    const int q_take = std::min(total_tokens, 512);
-    std::string query_tail;
-    query_tail.reserve(static_cast<size_t>(q_take) * 5);
-    for (int t = total_tokens - q_take; t < total_tokens; ++t) {
-        query_tail += decode_one(prompt_ids[t]);
     }
 
-    const auto picked = select_relevant_tool_schemas(schemas, head_text, query_tail, max_schemas);
-    if (picked.empty()) return {};
-
-    std::vector<std::pair<int32_t, int32_t>> raw_ranges;
-    raw_ranges.reserve(picked.size());
-    int tok_acc = 0;
-    for (int idx : picked) {
-        const auto& s = schemas[idx];
-        if (s.tok_end <= front_exact_tokens || s.tok_begin < 0) continue;
-        const int32_t a = static_cast<int32_t>(std::max(front_exact_tokens, s.tok_begin));
-        const int32_t b = static_cast<int32_t>(std::min(total_tokens, s.tok_end));
-        if (b <= a) continue;
-        if (!raw_ranges.empty() && tok_acc + (b - a) > max_pin_tokens) continue;
-        raw_ranges.emplace_back(a, b);
-        tok_acc += static_cast<int>(b - a);
-    }
-    if (raw_ranges.empty()) return {};
-
-    std::sort(raw_ranges.begin(), raw_ranges.end());
-    std::vector<std::pair<int32_t, int32_t>> merged;
-    merged.reserve(raw_ranges.size());
-    for (const auto& iv : raw_ranges) {
-        if (!merged.empty() && iv.first <= merged.back().second) {
-            merged.back().second = std::max(merged.back().second, iv.second);
-        } else {
-            merged.push_back(iv);
-        }
-    }
-    return merged;
+    return detail::build_prefix_stable_schema_pin_ranges(schemas, front_exact_tokens, max_pin_tokens);
 }
 
 // Flatten and deterministically sample up to `max_inject` unique, strictly sorted KV positions
