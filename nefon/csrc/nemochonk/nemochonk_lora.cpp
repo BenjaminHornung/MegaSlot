@@ -1705,8 +1705,17 @@ void SwiftLoRAAdapter::load(
 void SwiftLoRAAdapter::quantize_loaded_targets_to_int8() {
     std::vector<TargetPair::Int8Payload> staged(targets_.size());
     for (size_t i = 0; i < targets_.size(); ++i) {
-        const auto& tp = targets_[i];
-        if (tp.int8_payload.valid()) continue;
+        auto& tp = targets_[i];
+        if (tp.int8_payload.valid()) {
+            if (!tp.int8_payload.wht_rotated) continue;   // native plain per-rank payload: already this layout
+            // W59B: a WHT-rotated K1s payload is NOT plain [rank, in] / [out, rank] data; the AUTO_INT8 kernels
+            // would read scrambled weights (its scales are still flagged PerRank, so the caller's pre-check
+            // cannot tell). Recover the exact FP32 A/B (the fold dequantizer undoes the rotation) and fall
+            // through to the plain per-rank quantization below.
+            dequantize_payload_for_fold(tp.int8_payload, tp.mistral_weight_name, tp.a, tp.b);
+            tp.b_transposed = false;                      // the fold dequantizer writes B as [out_dim, rank]
+            tp.int8_payload = TargetPair::Int8Payload{};
+        }
         const auto finite = [](float x) { return std::isfinite(x); };
         if (tp.rank <= 0 || tp.in_dim <= 0 || tp.out_dim <= 0 ||
             tp.a.size() != static_cast<size_t>(tp.rank) * tp.in_dim ||

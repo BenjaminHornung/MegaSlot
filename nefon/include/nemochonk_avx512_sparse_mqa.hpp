@@ -1021,7 +1021,8 @@ inline void compute_sparse_mqa_eden_avx512(
     float scale,
     const float* head_alpha,
     float* out_f32,
-    LayerMqaScratch& scratch) noexcept
+    LayerMqaScratch& scratch,
+    std::size_t row_stride = kRowBytes) noexcept
 {
 #if NC_MQA_HAS_AVX512F
     if (n_heads == 0 || out_f32 == nullptr || q_in == nullptr) return;
@@ -1033,13 +1034,13 @@ inline void compute_sparse_mqa_eden_avx512(
         const std::size_t ht = std::min(kMaxTileHeads, n_heads - h0);
         prepare_q_rot_tile(q_in, h0, ht, layer_idx, scale, head_alpha, scratch.q_rot);
         sparse_mqa_eden_tile_1pass_partial_avx512(
-            scratch.q_rot, ht, kv_cache_bytes, sel_ids, seq_len, scratch.partials[0]);
+            scratch.q_rot, ht, kv_cache_bytes, sel_ids, seq_len, scratch.partials[0], row_stride);
         finalize_and_unrotate_tile(&scratch.partials[0], 1, h0, ht, layer_idx, out_f32);
     }
 #else
     (void)scratch;
     compute_sparse_mqa_eden_scalar(
-        q_in, n_heads, kv_cache_bytes, sel_ids, seq_len, layer_idx, scale, head_alpha, out_f32);
+        q_in, n_heads, kv_cache_bytes, sel_ids, seq_len, layer_idx, scale, head_alpha, out_f32, row_stride);
 #endif
 }
 
@@ -1054,7 +1055,8 @@ inline void compute_sparse_mqa_eden_avx512_2pass(
     float scale,
     const float* head_alpha,
     float* out_f32,
-    LayerMqaScratch& scratch) noexcept
+    LayerMqaScratch& scratch,
+    std::size_t row_stride = kRowBytes) noexcept
 {
 #if NC_MQA_HAS_AVX512F
     if (n_heads == 0 || out_f32 == nullptr || q_in == nullptr) return;
@@ -1064,7 +1066,7 @@ inline void compute_sparse_mqa_eden_avx512_2pass(
     }
     if (sel_ids.size() > kTopK) {
         compute_sparse_mqa_eden_avx512(
-            q_in, n_heads, kv_cache_bytes, sel_ids, seq_len, layer_idx, scale, head_alpha, out_f32, scratch);
+            q_in, n_heads, kv_cache_bytes, sel_ids, seq_len, layer_idx, scale, head_alpha, out_f32, scratch, row_stride);
         return;
     }
     for (std::size_t h0 = 0; h0 < n_heads; h0 += kMaxTileHeads) {
@@ -1072,13 +1074,13 @@ inline void compute_sparse_mqa_eden_avx512_2pass(
         prepare_q_rot_tile(q_in, h0, ht, layer_idx, scale, head_alpha, scratch.q_rot);
         sparse_mqa_eden_tile_2pass_partial_avx512(
             scratch.q_rot, ht, kv_cache_bytes, sel_ids, seq_len,
-            scratch.scores, scratch.vs_buf, scratch.partials[0]);
+            scratch.scores, scratch.vs_buf, scratch.partials[0], row_stride);
         finalize_and_unrotate_tile(&scratch.partials[0], 1, h0, ht, layer_idx, out_f32);
     }
 #else
     (void)scratch;
     compute_sparse_mqa_eden_scalar(
-        q_in, n_heads, kv_cache_bytes, sel_ids, seq_len, layer_idx, scale, head_alpha, out_f32);
+        q_in, n_heads, kv_cache_bytes, sel_ids, seq_len, layer_idx, scale, head_alpha, out_f32, row_stride);
 #endif
 }
 

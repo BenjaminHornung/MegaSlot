@@ -1343,6 +1343,37 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_w58_moe_plan_multicta_cpu COMMAND test_w58_moe_plan_multicta_cpu)
 
+    # CPU-only: Wave-59 blueprint planners (header-only, HIP-free). Registered here so ctest covers
+    # them; all four were already in the tree as untracked sources (AGSpec SAM, SinkLoop affine,
+    # workspace trie automaton, Radeon Pro VII dual-GPU plan) plus the W50/Wave-59C GSK slab planner.
+    add_executable(test_agspec_sam_cpu tests/test_agspec_sam_cpu.cpp)
+    target_include_directories(test_agspec_sam_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_agspec_sam_cpu COMMAND test_agspec_sam_cpu)
+
+    add_executable(test_sinkloop_affine_cpu tests/test_sinkloop_affine_cpu.cpp)
+    target_include_directories(test_sinkloop_affine_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_sinkloop_affine_cpu COMMAND test_sinkloop_affine_cpu)
+
+    add_executable(test_trie_automaton_cpu tests/test_trie_automaton_cpu.cpp)
+    target_include_directories(test_trie_automaton_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_trie_automaton_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_trie_automaton_cpu COMMAND test_trie_automaton_cpu)
+
+    add_executable(test_pro7_dual_gpu_plan_cpu tests/test_pro7_dual_gpu_plan_cpu.cpp)
+    target_include_directories(test_pro7_dual_gpu_plan_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_pro7_dual_gpu_plan_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_pro7_dual_gpu_plan_cpu COMMAND test_pro7_dual_gpu_plan_cpu)
+
+    # CPU-only: W50 GSK double-buffered slab planner + W49A Hot-VRAM tier sizing + Wave-59 registry entries.
+    add_executable(test_gsk_slab_plan_cpu tests/test_gsk_slab_plan_cpu.cpp)
+    target_include_directories(test_gsk_slab_plan_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_gsk_slab_plan_cpu COMMAND test_gsk_slab_plan_cpu)
+
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)
     add_test(NAME nemochonk_gpu_parity COMMAND test_nemochonk_gpu_parity)

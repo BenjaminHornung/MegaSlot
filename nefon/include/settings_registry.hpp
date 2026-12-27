@@ -1275,6 +1275,30 @@ inline const std::vector<Spec>& registry() {
                         "Sprint-2B: opt-in IU8 BK=64 prefill kernel for the routed MoE W2 projection (default 0 = FP16 path)"),
         detail::mk_bool("NEFON_EXL3_MOE_NBLOCK_OUTER", "0",
                         "Sprint-2A: opt-in N-Block-Outer/K-contiguous MoE weight repack with warp-private LDS staging (loader-time permutation, 0 B extra VRAM; default 0)"),
+        // ---- Wave-59: opt-in blueprint features (header-only planners landed; all default 0) ----
+        detail::mk_bool("NEFON_TRIE_AUTOMATON", "0",
+                        "Wave-59: opt-in stateless workspace/tool/symbol trie automaton for constrained decoding (default 0)"),
+        detail::mk_bool("NEFON_PRO7_DUAL_GPU", "0",
+                        "Wave-59: opt-in RX 7900 XTX + Radeon Pro VII dual-GPU layer-split plan (default 0)"),
+        detail::mk_bool("NEFON_AGSPEC_SAM", "0",
+                        "Wave-59: opt-in AGSPEC emission-form live D-SAM + SpecSplice prefix-trie dedup + TLAR gate (default 0)"),
+        detail::mk_bool("NEFON_SINKLOOP_AFFINE", "0",
+                        "Wave-59: opt-in SinkLoop 4-BOS anchor pinning + pre-RoPE affine calibration for V4 tail-only prefill (default 0)"),
+        detail::mk_bool("NEFON_V4_M2_REUSE_M1_TOPK", "0",
+                        "Wave-59: opt-in V4 reuse of the m=1 DSA top-K/counts for the read-only m=2 pass (<= 4.50 MiB slab; default 0)"),
+        detail::mk_bool("NEFON_V4_READONLY_GHOST", "0",
+                        "Wave-59: opt-in V4 read-only ghost m=2 pass (no KV/idx writes; default 0)"),
+        detail::mk_bool("NEFON_DSA_LITETOPK_UNION", "0",
+                        "Wave-59: opt-in DSA LiteTopK union selection for spec-decode verify packets (default 0)"),
+        detail::mk_bool("NEFON_8M_GSK_DOUBLE_BUF", "0",
+                        "Wave-59C: opt-in W50 GSK double-buffered slab staging (4096/8192-row ping-pong slots inside the existing idx bounce slices, 0 B extra VRAM; default 0)"),
+        // ---- Wave-59C/D: V4 adapter launch fusion + DD3 SuperBatch hoists (wired in nemochonk_engine.cu) ----
+        detail::mk_bool("NEFON_V4_ADAPTER_FUSE", "1",
+                        "Wave-59C: V4 adapter launch fusion (snapshot+K1+wr_read and K2+wr_dual_read in single CTAs, 48->24 launches/pair-step; default 1)"),
+        detail::mk_bool("NEFON_SB_HOIST_DENSE_FFN", "0",
+                        "Wave-59D DD3 hoist #3: 2x4096 fused FP16 Dense FFN (4 dense blocks) staged in dead d_shared_big_ (default 0)"),
+        detail::mk_bool("NEFON_SB_HOIST_WO", "0",
+                        "Wave-59D DD3 hoist #4: 1x8192 GDP/DSA wo via a 48 MiB FP16 chunk stash at the top of d_shared_big_ (default 0)"),
     };
     return reg;
 }

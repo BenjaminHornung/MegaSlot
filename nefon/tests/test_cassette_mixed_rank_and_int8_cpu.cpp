@@ -14,6 +14,10 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <algorithm>
+#include <array>
+#include <numeric>
+#include <random>
 
 namespace fs = std::filesystem;
 using namespace hf::nemochonk;
@@ -633,6 +637,396 @@ void test_real_core_v7pp_slot1_adapters(const NemoChonkConfig& cfg) {
 
 } // namespace
 
+// ============================================================================
+// W59B: AUTO_INT8 parity. Host mirrors of the EXACT GPU math of
+// runtime_lora_i8_stage1_kernel / runtime_lora_i8_stage2_kernel (scalar path) and of the M-tiled prefill
+// kernels (tiled path), run on the production quantizer output staged exactly like the engine.
+// ============================================================================
+
+struct W59I8Desc {                     // exactly what the engine stages into RuntimeLoRAInt8SlotDesc
+    std::vector<int8_t> a;             // [rank][in_dim]
+    std::vector<int8_t> b;             // [rank][out_dim]: engine transposes the [out_dim, rank] payload
+    std::vector<float> a_sc;           // [rank]
+    std::vector<float> b_eff;          // [rank] = b_scale * per-module effective scale
+    int rank = 0, in_dim = 0, out_dim = 0;
+};
+
+W59I8Desc w59_stage_like_engine(const SwiftLoRAAdapter::TargetPair& tp) {
+    const auto& p = tp.int8_payload;
+    W59I8Desc d;
+    d.rank = tp.rank;
+    d.in_dim = tp.in_dim;
+    d.out_dim = tp.out_dim;
+    d.a.assign(p.a_q8.begin(), p.a_q8.end());
+    d.b.assign(static_cast<size_t>(d.rank) * static_cast<size_t>(d.out_dim), int8_t{0});
+    for (int k = 0; k < d.rank; ++k) {
+        for (int o = 0; o < d.out_dim; ++o) {
+            d.b[static_cast<size_t>(k) * static_cast<size_t>(d.out_dim) + static_cast<size_t>(o)] =
+                p.b_q8[static_cast<size_t>(o) * static_cast<size_t>(d.rank) + static_cast<size_t>(k)];
+        }
+    }
+    d.a_sc = p.a_scales_f32;
+    d.b_eff.assign(static_cast<size_t>(d.rank), 0.0f);
+    for (int k = 0; k < d.rank; ++k) {
+        d.b_eff[static_cast<size_t>(k)] = p.b_scales_f32[static_cast<size_t>(k)] * tp.scale;
+    }
+    return d;
+}
+
+// Scalar kernel math: d_tmp[m, r] = (sum_i A_q[r, i] * x[m, i]) * a_sc[r];
+// y[m, o] += sum_r B_q[r, o] * (d_tmp[m, r] * b_eff[r]).
+void w59_i8_scalar(const W59I8Desc& d, const float* x, float* h, float* y, int M, int tmp_stride, int y_stride) {
+    const int ys = (y_stride > 0) ? y_stride : d.out_dim;
+    std::vector<float> sh(static_cast<size_t>(d.rank), 0.0f);
+    for (int m = 0; m < M; ++m) {
+        for (int r = 0; r < d.rank; ++r) {
+            float acc = 0.0f;
+            const int8_t* ar = d.a.data() + static_cast<size_t>(r) * static_cast<size_t>(d.in_dim);
+            const float* xr = x + static_cast<size_t>(m) * static_cast<size_t>(d.in_dim);
+            for (int i = 0; i < d.in_dim; ++i) acc = std::fma(static_cast<float>(ar[i]), xr[i], acc);
+            h[static_cast<size_t>(m) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(r)] =
+                acc * d.a_sc[static_cast<size_t>(r)];
+        }
+        for (int r = 0; r < d.rank; ++r) {
+            sh[static_cast<size_t>(r)] =
+                h[static_cast<size_t>(m) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(r)] *
+                d.b_eff[static_cast<size_t>(r)];
+        }
+        for (int o = 0; o < d.out_dim; ++o) {
+            float acc = 0.0f;
+            for (int r = 0; r < d.rank; ++r) {
+                acc = std::fma(
+                    static_cast<float>(d.b[static_cast<size_t>(r) * static_cast<size_t>(d.out_dim) + static_cast<size_t>(o)]),
+                    sh[static_cast<size_t>(r)], acc);
+            }
+            y[static_cast<size_t>(m) * static_cast<size_t>(ys) + static_cast<size_t>(o)] += acc;
+        }
+    }
+}
+
+// Tiled prefill kernel math with the exact index arithmetic of runtime_lora_i8_stage1_tiled_kernel /
+// runtime_lora_i8_stage2_tiled_kernel: 32-token tiles, 256-wide k chunks staged token-major, warp w owns ranks
+// w, w+8, ..., phase_gate == All so every row of a full or partial tile is active.
+void w59_i8_tiled(const W59I8Desc& d, const float* x, float* h, float* y, int M, int tmp_stride, int y_stride) {
+    constexpr int kTM = 32, kTK = 256, kTR = 64;
+    const int ys = (y_stride > 0) ? y_stride : d.out_dim;
+    for (int m0 = 0; m0 < M; m0 += kTM) {
+        const int rows = std::min(kTM, M - m0);
+        std::vector<float> acc(static_cast<size_t>(rows) * kTR, 0.0f);
+        const int n_chunks = (d.in_dim + kTK - 1) / kTK;
+        for (int kc = 0; kc < n_chunks; ++kc) {
+            const int k0 = kc * kTK;
+            std::vector<float> shx(static_cast<size_t>(kTK) * kTM, 0.0f);
+            for (int i = 0; i < kTK * kTM; ++i) {
+                const int kk = i >> 5;
+                const int rr = i & (kTM - 1);
+                const int k = k0 + kk;
+                if (rr < rows && k < d.in_dim) {
+                    shx[static_cast<size_t>(i)] =
+                        x[static_cast<size_t>(m0 + rr) * static_cast<size_t>(d.in_dim) + static_cast<size_t>(k)];
+                }
+            }
+            const int klim = std::min(kTK, d.in_dim - k0);
+            for (int warp = 0; warp < 8; ++warp) {
+                const int n_own = std::min(kTR / 8, (d.rank - warp + 7) >> 3);   // ranks warp, warp+8, ...
+                for (int rr = 0; rr < rows; ++rr) {
+                    for (int j = 0; j < n_own; ++j) {
+                        const int r = warp + 8 * j;
+                        float a_j = acc[static_cast<size_t>(rr) * kTR + static_cast<size_t>(r)];
+                        for (int kk = 0; kk < klim; ++kk) {
+                            a_j = std::fma(static_cast<float>(d.a[static_cast<size_t>(r) * static_cast<size_t>(d.in_dim) +
+                                                               static_cast<size_t>(k0 + kk)]),
+                                           shx[static_cast<size_t>(kk) * kTM + static_cast<size_t>(rr)], a_j);
+                        }
+                        acc[static_cast<size_t>(rr) * kTR + static_cast<size_t>(r)] = a_j;
+                    }
+                }
+            }
+        }
+        for (int rr = 0; rr < rows; ++rr) {
+            for (int r = 0; r < d.rank; ++r) {
+                h[static_cast<size_t>(m0 + rr) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(r)] =
+                    acc[static_cast<size_t>(rr) * kTR + static_cast<size_t>(r)] * d.a_sc[static_cast<size_t>(r)];
+            }
+        }
+    }
+    std::vector<float> shh(static_cast<size_t>(kTM) * kTR, 0.0f);
+    std::vector<uint8_t> act(static_cast<size_t>(kTM), 0u);
+    for (int m0 = 0; m0 < M; m0 += kTM) {
+        const int rows = std::min(kTM, M - m0);
+        std::fill(shh.begin(), shh.end(), 0.0f);
+        std::fill(act.begin(), act.end(), 0u);
+        for (int r = 0; r < rows; ++r) act[static_cast<size_t>(r)] = 1u;
+        for (int i = 0; i < kTM * d.rank; ++i) {
+            const int r = i / d.rank;
+            const int k = i - r * d.rank;
+            shh[static_cast<size_t>(r) * kTR + static_cast<size_t>(k)] = act[static_cast<size_t>(r)]
+                ? h[static_cast<size_t>(m0 + r) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(k)] *
+                      d.b_eff[static_cast<size_t>(k)]
+                : 0.0f;
+        }
+        for (int o = 0; o < d.out_dim; ++o) {
+            for (int r = 0; r < rows; ++r) {
+                float acc = 0.0f;
+                for (int k = 0; k < d.rank; ++k) {
+                    acc = std::fma(
+                        static_cast<float>(d.b[static_cast<size_t>(k) * static_cast<size_t>(d.out_dim) + static_cast<size_t>(o)]),
+                        shh[static_cast<size_t>(r) * kTR + static_cast<size_t>(k)], acc);
+                }
+                y[static_cast<size_t>(m0 + r) * static_cast<size_t>(ys) + static_cast<size_t>(o)] += acc;
+            }
+        }
+    }
+}
+
+float w59_bf16_round(float v) noexcept {
+    uint32_t u = 0u;
+    std::memcpy(&u, &v, sizeof(u));
+    u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+    float r = 0.0f;
+    std::memcpy(&r, &u, sizeof(r));
+    return r;
+}
+
+// Production BF16 path reference: y[m, o] += scale * sum_r bf16(B[o, r]) * sum_i bf16(A[r, i]) * x[m, i] (FP32 math).
+struct W59BF16Ref {
+    std::vector<float> a, b;           // bf16-rounded, A [rank][in], B in the adapter's own storage layout
+    float scale = 0.0f;
+    bool b_transposed = false;         // true: B [rank][out], false: B [out][rank]
+    int rank = 0, in_dim = 0, out_dim = 0;
+};
+
+W59BF16Ref w59_make_bf16_ref(const SwiftLoRAAdapter::TargetPair& tp) {
+    W59BF16Ref w;
+    w.rank = tp.rank;
+    w.in_dim = tp.in_dim;
+    w.out_dim = tp.out_dim;
+    w.scale = tp.scale;
+    w.b_transposed = tp.b_transposed;
+    w.a.resize(tp.a.size());
+    w.b.resize(tp.b.size());
+    for (size_t i = 0; i < tp.a.size(); ++i) w.a[i] = w59_bf16_round(tp.a[i]);
+    for (size_t i = 0; i < tp.b.size(); ++i) w.b[i] = w59_bf16_round(tp.b[i]);
+    return w;
+}
+
+std::vector<float> w59_lora_delta_bf16(const W59BF16Ref& w, const float* x, int M) {
+    std::vector<float> y(static_cast<size_t>(M) * static_cast<size_t>(w.out_dim), 0.0f);
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < w.rank; ++k) {
+            float h = 0.0f;
+            for (int i = 0; i < w.in_dim; ++i) {
+                h = std::fma(w.a[static_cast<size_t>(k) * static_cast<size_t>(w.in_dim) + static_cast<size_t>(i)],
+                             x[static_cast<size_t>(m) * static_cast<size_t>(w.in_dim) + static_cast<size_t>(i)], h);
+            }
+            for (int o = 0; o < w.out_dim; ++o) {
+                const size_t bi = w.b_transposed ? static_cast<size_t>(k) * static_cast<size_t>(w.out_dim) + static_cast<size_t>(o)
+                                                 : static_cast<size_t>(o) * static_cast<size_t>(w.rank) + static_cast<size_t>(k);
+                y[static_cast<size_t>(m) * static_cast<size_t>(w.out_dim) + static_cast<size_t>(o)] = std::fma(
+                    w.b[bi], h * w.scale, y[static_cast<size_t>(m) * static_cast<size_t>(w.out_dim) + static_cast<size_t>(o)]);
+            }
+        }
+    }
+    return y;
+}
+
+double w59_sqnr_db(const std::vector<float>& got, const std::vector<float>& ref) {
+    double sig = 0.0, noise = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        sig += static_cast<double>(ref[i]) * ref[i];
+        const double d = static_cast<double>(got[i]) - ref[i];
+        noise += d * d;
+    }
+    return (noise > 0.0) ? 10.0 * std::log10(sig / noise) : INFINITY;
+}
+
+double w59_max_rel(const std::vector<float>& got, const std::vector<float>& ref) {
+    double mx = 0.0, peak = 1e-30;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        mx = std::max(mx, static_cast<double>(std::fabs(got[i] - ref[i])));
+        peak = std::max(peak, static_cast<double>(std::fabs(ref[i])));
+    }
+    return mx / peak;
+}
+
+struct W59Module { const char* name; int rank, in_dim, out_dim; double alpha; };
+
+void test_w59b_auto_int8_kernel_parity(const NemoChonkConfig& cfg) {
+    ScopedTempDir td("w59b_parity");
+    // r=8 DSA-style target with a 2.0 module scale, r=40 FFN-style target with scale 1.0 (the live Slot-1 mix).
+    const W59Module mods[2] = {
+        {"layers.5.attention.wq.weight", 8, 512, 256, 16.0},
+        {"layers.5.shared_experts.w1.weight", 40, 1024, 512, 40.0},
+    };
+    std::mt19937 rng(5901u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<std::string> names = {mods[0].name, mods[1].name};
+    std::vector<std::vector<float>> a_dense(2), b_dense(2);
+    std::vector<std::string> tensor_names;                    // must outlive the entries (bare name pointers)
+    std::vector<lora_int8::SafetensorsWriteEntry> entries;
+    for (int j = 0; j < 2; ++j) {
+        a_dense[static_cast<size_t>(j)].assign(static_cast<size_t>(mods[j].rank) * static_cast<size_t>(mods[j].in_dim), 0.0f);
+        b_dense[static_cast<size_t>(j)].assign(static_cast<size_t>(mods[j].out_dim) * static_cast<size_t>(mods[j].rank), 0.0f);
+        for (float& v : a_dense[static_cast<size_t>(j)]) v = nd(rng);
+        for (float& v : b_dense[static_cast<size_t>(j)]) v = nd(rng);
+        tensor_names.push_back(names[static_cast<size_t>(j)] + ".lora_A");
+        tensor_names.push_back(names[static_cast<size_t>(j)] + ".lora_B");
+        entries.push_back({tensor_names[static_cast<size_t>(2 * j)].c_str(), lora_int8::TensorDType::F32,
+                           {mods[j].rank, mods[j].in_dim},
+                           reinterpret_cast<const uint8_t*>(a_dense[static_cast<size_t>(j)].data()),
+                           a_dense[static_cast<size_t>(j)].size() * sizeof(float)});
+        entries.push_back({tensor_names[static_cast<size_t>(2 * j + 1)].c_str(), lora_int8::TensorDType::F32,
+                           {mods[j].out_dim, mods[j].rank},
+                           reinterpret_cast<const uint8_t*>(b_dense[static_cast<size_t>(j)].data()),
+                           b_dense[static_cast<size_t>(j)].size() * sizeof(float)});
+    }
+    std::string meta = "{\n  \"r\": 40, \"alpha\": 40.0, \"use_rslora\": false, \"scaling\": 1.0,\n  \"adapter_meta\": {\n";
+    for (int j = 0; j < 2; ++j) {
+        meta += "    \"" + names[static_cast<size_t>(j)] + "\": {\"r\": " + std::to_string(mods[j].rank) +
+                ", \"alpha\": " + std::to_string(mods[j].alpha) + ", \"use_rslora\": false}" + ((j == 0) ? ",\n" : "\n");
+    }
+    meta += "  }\n}";
+    write_text_file(td.dir / "swift_lora_config.json", meta);
+    std::vector<uint8_t> sf;
+    std::string serr;
+    check(lora_int8::serialize_safetensors(entries, {{"format", "pt"}}, sf, &serr), "w59b: serialize FP32 adapter: " + serr);
+    write_bytes_file(td.dir / "adapter_model.safetensors", sf);
+    set_env_var("NEFON_LORA_INT8_DEVICE", "0");
+    SwiftLoRAAdapter dense, staged;
+    dense.load(td.dir.string(), cfg, 1.0f, /*allow_gdp=*/true);
+    staged.load(td.dir.string(), cfg, 1.0f, /*allow_gdp=*/true);
+    check(dense.num_targets() == 2 && !dense.is_int8_quantized, "w59b: synthetic FP32 adapter loaded (2 targets)");
+    staged.quantize_loaded_targets_to_int8();
+    check(staged.is_int8_quantized && staged.device_int8_staged, "w59b: auto-INT8 staged");
+    std::printf("[INFO] w59b AUTO_INT8 kernel parity (host mirror of the exact GPU math vs the BF16 path)\n");
+    constexpr int kTmpStride = 40;
+    for (const int M : {1, 4, 2048}) {
+        for (int j = 0; j < 2; ++j) {
+            const auto* tp = staged.find_target(mods[j].name);
+            const auto* tp_dense = dense.find_target(mods[j].name);
+            const bool present = (tp != nullptr) && (tp_dense != nullptr) && tp->int8_payload.valid();
+            check(present, "w59b: target present after staging");
+            if (!present) continue;
+            const W59I8Desc d = w59_stage_like_engine(*tp);
+            std::vector<float> x(static_cast<size_t>(M) * static_cast<size_t>(d.in_dim));
+            for (float& v : x) v = nd(rng);
+            std::vector<float> h(static_cast<size_t>(M) * kTmpStride, 0.0f);
+            std::vector<float> y_s(static_cast<size_t>(M) * static_cast<size_t>(d.out_dim), 0.0f);
+            w59_i8_scalar(d, x.data(), h.data(), y_s.data(), M, kTmpStride, 0);
+            std::vector<float> h_t(h.size(), 0.0f), y_t(y_s.size(), 0.0f);
+            w59_i8_tiled(d, x.data(), h_t.data(), y_t.data(), M, kTmpStride, 0);
+            const std::vector<float> y_bf = w59_lora_delta_bf16(w59_make_bf16_ref(*tp_dense), x.data(), M);
+            double peak = 1e-30, diff = 0.0;
+            for (size_t i = 0; i < y_s.size(); ++i) {
+                peak = std::max(peak, static_cast<double>(std::fabs(y_s[i])));
+                diff = std::max(diff, static_cast<double>(std::fabs(y_s[i] - y_t[i])));
+            }
+            check(diff <= 1e-4 * peak, "w59b: tiled path == scalar path (r=" + std::to_string(d.rank) +
+                  ", M=" + std::to_string(M) + ")");
+            const double sqnr = w59_sqnr_db(y_s, y_bf);
+            const double rel = w59_max_rel(y_s, y_bf);
+            // Format ceiling, measured: with ONE 8-bit scale per row each factor quantizes to ~41.5 dB and the two
+            // independent error terms of B*(A*x) sum to ~38-42 dB output SQNR on Gaussian-like weights. The >40 dB /
+            // <1e-2 target needs 128-group FP16 scales (descriptor + engine staging). This gate pins what per-rank
+            // INT8 actually delivers so a regression below it is caught.
+            std::printf("[INFO]   r=%-2d M=%-4d  INT8 vs BF16: SQNR %6.2f dB   max_rel_err %.3e   tiled==scalar max diff %.3e   (target > 40 dB / < 1e-2)\n",
+                        d.rank, M, sqnr, rel, diff);
+            check(sqnr > 37.5, "w59b: r=" + std::to_string(d.rank) + " M=" + std::to_string(M) +
+                  " INT8 vs BF16 SQNR above the per-rank format floor (37.5 dB)");
+            check(rel < 1.5e-2, "w59b: r=" + std::to_string(d.rank) + " M=" + std::to_string(M) +
+                  " max rel err above the per-rank format floor (1.5e-2)");
+        }
+    }
+    // ---- Mutation sensitivity: each deliberate defect must collapse the same gate. ----
+    const int M = 2048;
+    for (int j = 0; j < 2; ++j) {
+        const auto* tp = staged.find_target(mods[j].name);
+        check(tp != nullptr, "w59b: target missing for mutation");
+        if (tp == nullptr) continue;
+        const W59I8Desc good = w59_stage_like_engine(*tp);
+        std::vector<float> x(static_cast<size_t>(M) * static_cast<size_t>(good.in_dim));
+        for (float& v : x) v = nd(rng);
+        const std::vector<float> y_bf = w59_lora_delta_bf16(
+            w59_make_bf16_ref(*dense.find_target(mods[j].name)), x.data(), M);
+        const auto eval = [&](const W59I8Desc& dd) {
+            std::vector<float> h(static_cast<size_t>(M) * kTmpStride, 0.0f);
+            std::vector<float> y(static_cast<size_t>(M) * static_cast<size_t>(dd.out_dim), 0.0f);
+            w59_i8_scalar(dd, x.data(), h.data(), y.data(), M, kTmpStride, 0);
+            return w59_sqnr_db(y, y_bf);
+        };
+        const double sqnr_good = eval(good);
+        double s1 = sqnr_good;                                    // (1) only defined when scale != 1
+        if (std::fabs(tp->scale - 1.0f) > 1e-6f) {
+            W59I8Desc m1 = good;                                  // per-module scale not folded into b_eff
+            for (int k = 0; k < m1.rank; ++k) m1.b_eff[static_cast<size_t>(k)] = tp->int8_payload.b_scales_f32[static_cast<size_t>(k)];
+            s1 = eval(m1);
+        }
+        W59I8Desc m2 = good;                                      // (2) B left in the [out, rank] payload layout
+        m2.b.assign(tp->int8_payload.b_q8.begin(), tp->int8_payload.b_q8.end());
+        W59I8Desc m3 = good;                                      // (3) A read transposed
+        for (int k = 0; k < m3.rank; ++k) {
+            for (int i = 0; i < m3.in_dim; ++i) {
+                m3.a[static_cast<size_t>(k) * static_cast<size_t>(m3.in_dim) + static_cast<size_t>(i)] =
+                    good.a[static_cast<size_t>(i) * static_cast<size_t>(m3.rank) + static_cast<size_t>(k)];
+            }
+        }
+        const double s2 = eval(m2), s3 = eval(m3);
+        std::printf("[INFO]   r=%-2d mutations: good %.2f dB | scale not folded %.2f dB | B not transposed %.2f dB | A transposed %.2f dB\n",
+                    good.rank, sqnr_good, s1, s2, s3);
+        check(sqnr_good - s2 > 15.0 && sqnr_good - s3 > 15.0,
+              "w59b: mutations (B not transposed / A transposed) must collapse SQNR (r=" + std::to_string(good.rank) + ")");
+        if (std::fabs(tp->scale - 1.0f) > 1e-6f) {
+            check(sqnr_good - s1 > 15.0,
+                  "w59b: mutation (module scale not folded) must collapse SQNR (r=" + std::to_string(good.rank) + ")");
+        }
+    }
+}
+
+void test_w59b_tiled_edges() {
+    // Tiled path == scalar path on partial token tiles, partial k chunks, rank 8 / 40 / 64, padded tmp and y strides.
+    std::mt19937 rng(4242u);
+    std::uniform_int_distribution<int> iq(-127, 127);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (const int rank : {8, 40, 64}) {
+        for (const int in_dim : {100, 300, 512}) {
+            W59I8Desc d;
+            d.rank = rank;
+            d.in_dim = in_dim;
+            d.out_dim = 77;
+            d.a.assign(static_cast<size_t>(rank) * static_cast<size_t>(in_dim), int8_t{0});
+            d.b.assign(static_cast<size_t>(rank) * static_cast<size_t>(d.out_dim), int8_t{0});
+            for (int8_t& v : d.a) v = static_cast<int8_t>(iq(rng));
+            for (int8_t& v : d.b) v = static_cast<int8_t>(iq(rng));
+            d.a_sc.assign(static_cast<size_t>(rank), 0.013f);
+            d.b_eff.assign(static_cast<size_t>(rank), 0.021f);
+            const int M = 37;                                 // the engine always passes tmp_stride >= rank
+            const int tmp_stride = std::max(48, rank + 8), y_stride = 90;
+            std::vector<float> x(static_cast<size_t>(M) * static_cast<size_t>(in_dim));
+            for (float& v : x) v = nd(rng);
+            std::vector<float> h_s(static_cast<size_t>(M) * static_cast<size_t>(tmp_stride), 0.0f);
+            std::vector<float> y_s(static_cast<size_t>(M) * static_cast<size_t>(y_stride), 0.0f);
+            for (float& v : y_s) v = nd(rng);
+            std::vector<float> h_t(h_s.size(), 0.0f), y_t(y_s);
+            w59_i8_scalar(d, x.data(), h_s.data(), y_s.data(), M, tmp_stride, y_stride);
+            w59_i8_tiled(d, x.data(), h_t.data(), y_t.data(), M, tmp_stride, y_stride);
+            double peak = 1e-30, diff = 0.0;
+            for (size_t i = 0; i < y_s.size(); ++i) {
+                peak = std::max(peak, static_cast<double>(std::fabs(y_s[i])));
+                diff = std::max(diff, static_cast<double>(std::fabs(y_s[i] - y_t[i])));
+            }
+            check(diff <= 1e-4 * peak, "w59b: tiled == scalar on edge geometry (r=" + std::to_string(rank) +
+                  ", in=" + std::to_string(in_dim) + ", M=37)");
+            bool pad_ok = true;
+            for (int m = 0; m < M; ++m) {
+                for (int r = d.rank; r < tmp_stride; ++r) {
+                    pad_ok = pad_ok && (h_t[static_cast<size_t>(m) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(r)] == 0.0f);
+                }
+            }
+            check(pad_ok, "w59b: tiled stage 1 never writes ranks >= rank (tmp padding untouched)");
+        }
+    }
+}
+
 int main() {
     set_env_var("NEFON_LORA_AUTO_INT8", nullptr);
     NemoChonkConfig cfg{};
@@ -644,7 +1038,9 @@ int main() {
     test_synthetic_mixed_rank_int8(cfg);
     test_synthetic_full_geometry();
     test_real_core_v7pp_slot1_adapters(cfg);
+    test_w59b_auto_int8_kernel_parity(cfg);
+    test_w59b_tiled_edges();
 
-    std::printf("[RESULT] test_cassette_mixed_rank_and_int8_cpu: %d passed, %d failed\n", g_pass, g_fail);
+    std::printf("[RESULT] test_cassette_mixed_rank_and_int8_cpu: %d passed, %d failed (incl. W59B AUTO_INT8 kernel parity + mutations)\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

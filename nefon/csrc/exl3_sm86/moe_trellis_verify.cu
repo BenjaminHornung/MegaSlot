@@ -4034,12 +4034,33 @@ void launch_exl3_multi_linear_f32(
         }
         const size_t one_x_elems = static_cast<size_t>(M) * static_cast<size_t>(K);
         const size_t all_x_bytes = align256(static_cast<size_t>(spec.count) * one_x_elems * sizeof(half));
+        const size_t xq_bytes_pre = align256(one_x_elems * sizeof(int8_t));
+        const size_t sx_bytes_pre = align256(static_cast<size_t>(M) * sizeof(float));
+        const size_t rs_bytes_pre = align256(static_cast<size_t>(M) * sizeof(int32_t));
+        const size_t per_u_pre = xq_bytes_pre + sx_bytes_pre + rs_bytes_pre;
+        const size_t i8_total_pre = per_u_pre * static_cast<size_t>(spec.count);
+        const bool fp16_fits_multi = (all_x_bytes <= (48ULL << 20));
+#if defined(__HIP_PLATFORM_AMD__) && !defined(NEFON_HIP_WMMA_GFX12)
+        // W59A-2: rm_g=8192, count=2, K=3072 has all_x_bytes=96 MiB (FP16) but only
+        // i8_total_pre=48.125 MiB (INT8). Allow multi-IU8 up to 64 MiB (with all_x_bytes<=96 MiB,
+        // matching rd_hoist_ok's d_scratch_bf16_ guarantee of >=112 MiB; 116.5 MiB live) while
+        // keeping the FP16 shared-x path strictly capped at <=48 MiB.
+        static const bool env_mr_wht_i8 = []() {
+            const char* s = hf::env::get("NEFON_EXL3_MR_WHT_I8");
+            return (s && s[0] != '\0' && s[0] != '0');
+        }();
+        const bool i8_fits_multi =
+            env_mr_wht_i8 && M >= 256 && K > 0 && K <= 65536 && scratch != nullptr &&
+            (i8_total_pre <= (64ULL << 20)) && (all_x_bytes <= (96ULL << 20));
+#else
+        const bool i8_fits_multi = false;
+#endif
         const int in_warps = M * (K >> 7);
         // Core-v6 scratch (d_scratch_bf16_, nemochonk_engine.cu:4391) allocates
         // >= 64 MiB + MS * max_k_lin * 2 + lm_head_tmp. Lifting cap from 16 -> 48 MiB
         // keeps DSA_3out (18/36 MiB) and GDP_4out/DSA_4out (24/48 MiB) @ M=1024/2048
         // on wht128_in_multi_f32_shared_x_kernel (reading d_mixed_ ONCE instead of 3x/4x).
-        if (same_k && spec.count >= 2 && all_x_bytes <= (48ULL << 20)) {
+        if (same_k && spec.count >= 2 && (fp16_fits_multi || i8_fits_multi)) {
             static const int cublas_mode = []() {
                 const char* s = std::getenv("HF_EXL3_CUBLAS");
                 return s ? std::atoi(s) : 0;
@@ -4065,7 +4086,7 @@ void launch_exl3_multi_linear_f32(
             // then run projections in REVERSE order (s = count-1 .. 0) so each finished x_rot slot is
             // reclaimed into `rest` for the next larger projection with ZERO extra VRAM.
             int order[4] = {0, 1, 2, 3};
-            if (use_cublas_loop) {
+            if (use_cublas_loop && fp16_fits_multi) {
                 for (int a = 0; a < spec.count; ++a) {
                     for (int b = a + 1; b < spec.count; ++b) {
                         if (spec.w[order[b]]->out_features > spec.w[order[a]]->out_features) {
@@ -4078,12 +4099,7 @@ void launch_exl3_multi_linear_f32(
             // W37-3 (Prefill Fusion B): when NEFON_EXL3_MR_WHT_I8=1 and not using cublas loop,
             // read x_f32 ONCE and emit pre-quantized INT8 arrays directly into W37-1's
             // launch_exl3_prefill_multi_4out_prequant_i8 (eliminates x_rot FP16 HBM round-trip!).
-            static const bool env_mr_wht_i8 = []() {
-                const char* s = hf::env::get("NEFON_EXL3_MR_WHT_I8");
-                return (s && s[0] != '\0' && s[0] != '0');
-            }();
-            if (!use_cublas_loop && env_mr_wht_i8 && M >= 256 && K > 0 && K <= 65536 &&
-                scratch != nullptr &&
+            if (!use_cublas_loop && i8_fits_multi &&
                 (reinterpret_cast<uintptr_t>(x_f32) & 15u) == 0u &&
                 (reinterpret_cast<uintptr_t>(scratch) & 15u) == 0u) {
                 bool i8_ok = true;
@@ -4100,22 +4116,18 @@ void launch_exl3_multi_linear_f32(
                     cum_blk128_i8 += (wi->out_features >> 7);
                 }
                 const int ctas256_i8 = cum_blk128_i8 * ((M + 255) / 256);
-                const size_t xq_bytes = align256(one_x_elems * sizeof(int8_t));
-                const size_t sx_bytes = align256(static_cast<size_t>(M) * sizeof(float));
-                const size_t rs_bytes = align256(static_cast<size_t>(M) * sizeof(int32_t));
-                const size_t per_u = xq_bytes + sx_bytes + rs_bytes;
-                if (i8_ok && ctas256_i8 >= 48 && per_u * static_cast<size_t>(spec.count) <= (48ULL << 20)) {
+                if (i8_ok && ctas256_i8 >= 48 && i8_total_pre <= (64ULL << 20)) {
                     const half*    suh_ptrs[4]     = {};
                     int8_t*        x_q_ptrs[4]     = {};
                     float*         s_x_ptrs[4]     = {};
                     int32_t*       row_sum_ptrs[4] = {};
                     uint8_t* ws_base = static_cast<uint8_t*>(scratch);
                     for (int i = 0; i < spec.count; ++i) {
-                        uint8_t* ub     = ws_base + static_cast<size_t>(i) * per_u;
+                        uint8_t* ub     = ws_base + static_cast<size_t>(i) * per_u_pre;
                         suh_ptrs[i]     = spec.w[i]->suh;
                         x_q_ptrs[i]     = reinterpret_cast<int8_t*>(ub);
-                        s_x_ptrs[i]     = reinterpret_cast<float*>(ub + xq_bytes);
-                        row_sum_ptrs[i] = reinterpret_cast<int32_t*>(ub + xq_bytes + sx_bytes);
+                        s_x_ptrs[i]     = reinterpret_cast<float*>(ub + xq_bytes_pre);
+                        row_sum_ptrs[i] = reinterpret_cast<int32_t*>(ub + xq_bytes_pre + sx_bytes_pre);
                     }
                     if (launch_wht128_in_multi_f32_shared_x_i8(
                             x_f32, suh_ptrs, x_q_ptrs, s_x_ptrs, row_sum_ptrs,
@@ -4129,60 +4141,63 @@ void launch_exl3_multi_linear_f32(
                 }
             }
 #endif
-            Exl3MultiKernelArgs in_args{};
-            in_args.count = spec.count;
-            in_args.K = K;
-            for (int s = 0; s < spec.count; ++s) in_args.suh[s] = spec.w[order[s]]->suh;
-            half* x_rot_all = static_cast<half*>(scratch);
-            void* rest = static_cast<void*>(static_cast<uint8_t*>(scratch) + all_x_bytes);
-            wht128_in_multi_f32_shared_x_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
-                x_f32, in_args, x_rot_all, M);
-            HF_CUDA_CHECK(cudaPeekAtLastError());
-            const half* x_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
-            for (int s = 0; s < spec.count; ++s) {
-                x_ptrs[s] = x_rot_all + static_cast<size_t>(s) * one_x_elems;
-            }
-            if (use_cublas_loop) {
-                // d_scratch_bf16_ (nemochonk_engine.cu:6131) guarantees:
-                //   >= 64 MiB + MS * max_k_lin * sizeof(half) + lm_head_tmp + 4096,
-                // where max_k_lin = max({H, hidden_dim, gdp_vo_dim, dsa_q_dim, 2 * H}).
-                // Core-v6 GDP_4out (K=3072, max_out_n=9216 >= 3*K, hidden_dim=12288=4*K) guarantees
-                // 64 MiB + M * 4*K * 2 (112 MiB @ M=2048, 88 MiB @ M=1024; logged 116.50 MiB w/ lm_head_tmp).
-                // Other shapes stay strictly within 64 MiB + M * 2*K * 2 (88 MiB @ M=2048, 76 MiB @ M=1024).
-                const int max_out_n = spec.w[order[0]]->out_features;
-                const size_t k_ws_mult = (max_out_n >= 3 * K && K >= 3072) ? 8ULL : 4ULL;
-                const size_t min_ws = (64ULL << 20) +
-                    ((M >= 1024) ? (static_cast<size_t>(M) * static_cast<size_t>(K) * k_ws_mult) : 0ULL);
-                const int min_m = (cublas_mode == 6) ? 1024 : 128;
-                for (int s = spec.count - 1; s >= 0; --s) {
-                    const int i = order[s];
-                    const size_t live_bytes = align256(static_cast<size_t>(s + 1) * one_x_elems * sizeof(half));
-                    void* s_rest = static_cast<void*>(static_cast<uint8_t*>(scratch) + live_bytes);
-                    const size_t s_rest_bytes = (min_ws > live_bytes) ? (min_ws - live_bytes) : 0ULL;
-                    if (!launch_exl3_linear_prefill_cublas_budget(
-                            x_ptrs[s], s_rest, s_rest_bytes, *spec.w[i],
-                            spec.y_f32[i], spec.y_f16[i], M, stream,
-                            spec.y_row_stride[i], min_m)) {
-                        launch_exl3_linear_prerotated_budget(
-                            x_ptrs[s], s_rest, s_rest_bytes,
-                            *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream, nt_override,
-                            spec.y_row_stride[i]);
+            // Never execute the FP16 shared-x path when all_x_bytes > 48 MiB; fall out to the single-output loop.
+            if (fp16_fits_multi) {
+                Exl3MultiKernelArgs in_args{};
+                in_args.count = spec.count;
+                in_args.K = K;
+                for (int s = 0; s < spec.count; ++s) in_args.suh[s] = spec.w[order[s]]->suh;
+                half* x_rot_all = static_cast<half*>(scratch);
+                void* rest = static_cast<void*>(static_cast<uint8_t*>(scratch) + all_x_bytes);
+                wht128_in_multi_f32_shared_x_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
+                    x_f32, in_args, x_rot_all, M);
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+                const half* x_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+                for (int s = 0; s < spec.count; ++s) {
+                    x_ptrs[s] = x_rot_all + static_cast<size_t>(s) * one_x_elems;
+                }
+                if (use_cublas_loop) {
+                    // d_scratch_bf16_ (nemochonk_engine.cu:6131) guarantees:
+                    //   >= 64 MiB + MS * max_k_lin * sizeof(half) + lm_head_tmp + 4096,
+                    // where max_k_lin = max({H, hidden_dim, gdp_vo_dim, dsa_q_dim, 2 * H}).
+                    // Core-v6 GDP_4out (K=3072, max_out_n=9216 >= 3*K, hidden_dim=12288=4*K) guarantees
+                    // 64 MiB + M * 4*K * 2 (112 MiB @ M=2048, 88 MiB @ M=1024; logged 116.50 MiB w/ lm_head_tmp).
+                    // Other shapes stay strictly within 64 MiB + M * 2*K * 2 (88 MiB @ M=2048, 76 MiB @ M=1024).
+                    const int max_out_n = spec.w[order[0]]->out_features;
+                    const size_t k_ws_mult = (max_out_n >= 3 * K && K >= 3072) ? 8ULL : 4ULL;
+                    const size_t min_ws = (64ULL << 20) +
+                        ((M >= 1024) ? (static_cast<size_t>(M) * static_cast<size_t>(K) * k_ws_mult) : 0ULL);
+                    const int min_m = (cublas_mode == 6) ? 1024 : 128;
+                    for (int s = spec.count - 1; s >= 0; --s) {
+                        const int i = order[s];
+                        const size_t live_bytes = align256(static_cast<size_t>(s + 1) * one_x_elems * sizeof(half));
+                        void* s_rest = static_cast<void*>(static_cast<uint8_t*>(scratch) + live_bytes);
+                        const size_t s_rest_bytes = (min_ws > live_bytes) ? (min_ws - live_bytes) : 0ULL;
+                        if (!launch_exl3_linear_prefill_cublas_budget(
+                                x_ptrs[s], s_rest, s_rest_bytes, *spec.w[i],
+                                spec.y_f32[i], spec.y_f16[i], M, stream,
+                                spec.y_row_stride[i], min_m)) {
+                            launch_exl3_linear_prerotated_budget(
+                                x_ptrs[s], s_rest, s_rest_bytes,
+                                *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream, nt_override,
+                                spec.y_row_stride[i]);
+                        }
                     }
+                    return;
+                }
+                if (launch_exl3_prefill_multi_4out(
+                        x_ptrs, spec.w, spec.y_f32, spec.y_f16, spec.y_row_stride,
+                        spec.count, M, stream)) {
+                    return;
+                }
+                for (int i = 0; i < spec.count; ++i) {
+                    launch_exl3_linear_prerotated(
+                        x_ptrs[i], rest,
+                        *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream, nt_override,
+                        spec.y_row_stride[i]);
                 }
                 return;
             }
-            if (launch_exl3_prefill_multi_4out(
-                    x_ptrs, spec.w, spec.y_f32, spec.y_f16, spec.y_row_stride,
-                    spec.count, M, stream)) {
-                return;
-            }
-            for (int i = 0; i < spec.count; ++i) {
-                launch_exl3_linear_prerotated(
-                    x_ptrs[i], rest,
-                    *spec.w[i], spec.y_f32[i], spec.y_f16[i], M, stream, nt_override,
-                    spec.y_row_stride[i]);
-            }
-            return;
         }
         Exl3MultiKernelArgs single_args{};
         single_args.count = 1;

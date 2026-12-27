@@ -5413,10 +5413,10 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
         const float ge = s_g;
         float op0 = 0.0f;
         float op1 = 0.0f;
-        if constexpr (READ_ONLY_GHOST) {
-            // Backward-adjoint lazy readout (Opus #16/#17): leave S_old VGPRs untouched.
-            //   q_cur = q; for u = R-1..0: c_u = beta_u * dot(k_u, q_cur), q_cur -= c_u * k_u
-            //   out = ge * (S_old @ q_cur) + sum_{u=0..R-1} c_u * v_u
+        if (READ_ONLY_GHOST && m == M - 1) {
+            // Backward-adjoint lazy readout (Opus #16/#17) on the final row (and M == 1):
+            // skips the dead S_{M-1} register update and writes ZERO HBM state.
+            // Earlier rows (m < M-1 when M > 1) run the causal recurrence in registers below.
             // Reuses s_q for s_qcur[128] and s_b for c_u[MAX_R] (0 B extra LDS).
             if (warp == 0) {
                 const int c4 = lane << 2;
@@ -18603,14 +18603,23 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
     const float* z_gate_f32,
     const float* o_norm_w,
     float norm_eps,
-    float gdp_cder_ratio)
+    float gdp_cder_ratio,
+    const int32_t* d_ring_slot,
+    int ring_slots,
+    size_t conv_hist_stride,
+    size_t ssm_hist_stride)
 {
-    if (M != 1 || H_QK <= 0 || H_V <= 0 || H_QK != H_V ||
+    if (M < 1 || M > 8 || H_QK <= 0 || H_V <= 0 || H_QK != H_V ||
         DK != 128 || DV != 64 || conv_k != 4 ||
         num_householder <= 0 || num_householder > 8 ||
         qkv_raw_f32 == nullptr || conv_w_f32 == nullptr || conv_state_f32 == nullptr ||
         decay_raw == nullptr || beta_raw == nullptr || a_log == nullptr ||
         ssm_state_f32 == nullptr || out_f32 == nullptr) {
+        return false;
+    }
+    if (ring_slots > 1 && d_ring_slot != nullptr &&
+        (conv_hist_stride == 0 || ssm_hist_stride == 0 ||
+         ((conv_hist_stride | ssm_hist_stride) & 3u) != 0u)) {
         return false;
     }
     const uintptr_t algn =
@@ -18620,13 +18629,18 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
         reinterpret_cast<uintptr_t>(ssm_state_f32);
     if ((algn & 15u) != 0u) return false;
 
+    const int eff_ring_slots = (ring_slots > 1 && d_ring_slot != nullptr) ? ring_slots : 1;
+    const size_t eff_conv_stride = (eff_ring_slots > 1) ? conv_hist_stride : 0;
+    const size_t eff_ssm_stride  = (eff_ring_slots > 1) ? ssm_hist_stride : 0;
+    const int32_t* eff_d_ring    = (eff_ring_slots > 1) ? d_ring_slot : nullptr;
+
     // Safe const_cast: READ_ONLY_GHOST=true statically compiles out every store to conv/ssm state.
     gdp_decode_fused_h3_dk128_dv64_kernel<false, false, H3Stage::Full, true><<<H_V, 512, 0, stream>>>(
         qkv_raw_f32, nullptr, conv_w_f32, const_cast<float*>(conv_state_f32),
         decay_raw, beta_raw, a_log, dt_bias,
         has_lower_bound, lower_bound, decay_shift,
         const_cast<float*>(ssm_state_f32), out_f32, M, H_V, num_householder,
-        nullptr, 0, nullptr, 0, nullptr, 1,
+        nullptr, eff_conv_stride, nullptr, eff_ssm_stride, eff_d_ring, eff_ring_slots,
         z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, nullptr, BatchGdpDeltaOut{});
     return cudaGetLastError() == cudaSuccess;
 }

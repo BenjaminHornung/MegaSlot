@@ -1,5 +1,6 @@
 #include "nemochonk_v4_nested_adapter.cuh"
 
+#include <algorithm>
 #include <bit>
 #include <memory>
 #include <utility>
@@ -7,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -746,6 +748,164 @@ void test_w56_fp24_codec_and_oracle_parity() {
     }
 }
 
+// W59B: the Stage-2 kernels fuse the trailing wr_read / wr_dual_read in. Prove offline that the
+// fused dataflow (mix of the register-rounded FP24 values, same partials / reduction flavours) matches
+// the separate-launch chain exactly, for M = 1..8, and that the test can see an unrounded mix.
+void test_w59b_fused_read_parity() {
+    namespace d = hf::nemochonk::v4_nested::detail;
+    auto w = make_w56_bank();
+    w.abs_g_tanh = 0.5f;
+    w.cross_stream = {0.10f, -0.05f, 0.02f, 0.03f, 0.08f, -0.04f, -0.06f, 0.01f, 0.12f};
+    // make_w56_bank leaves the K1 (reentry) tensors unallocated: size them like the real bank.
+    w.erase0_w.assign(size_t(v::kMicroHid) * v::kFlatDim, 0.0f);
+    w.reentry_down_w.assign(size_t(v::kMicroRank) * v::kFlatDim, 0.0f);
+    w.reentry_up_w.assign(size_t(v::kFlatDim) * v::kMicroRank, 0.0f);
+    w.erase2_w.assign(size_t(v::kFlatDim) * v::kMicroHid, 0.0f);
+    w.erase2_b.assign(size_t(v::kFlatDim), 0.0f);
+    w.erase0_b_folded_m2.assign(size_t(v::kNumL3Pairs) * v::kMicroHid, 0.0f);
+    w.reentry_down_b_folded_m2.assign(size_t(v::kNumL3Pairs) * v::kMicroRank, 0.0f);
+    uint32_t lcg = 0x9e3779b9u;
+    auto rnd = [&]() {
+        lcg = lcg * 1664525u + 1013904223u;
+        return float(static_cast<int>(lcg >> 8) - (1 << 23)) / float(1 << 22);   // ~[-2, 2)
+    };
+    for (auto* v : {&w.erase0_w, &w.reentry_down_w, &w.reentry_up_w, &w.erase2_w, &w.delta_down_w,
+                    &w.delta_up_w, &w.tok2_w, &w.tok0_w}) {
+        for (auto& x : *v) x = 0.03125f * rnd();
+    }
+    for (auto* v : {&w.erase2_b, &w.tok2_b, &w.film_gamma_m2, &w.film_beta_m2}) {
+        for (auto& x : *v) x = 0.125f * rnd();
+    }
+    for (auto* v : {&w.erase0_b_folded_m2, &w.reentry_down_b_folded_m2, &w.tok0_b_folded_m2}) {
+        for (auto& x : *v) x = 0.25f * rnd();
+    }
+    const int ps = 3;
+    const float eps = 1e-6f;
+    const float rl1[3] = {0.3f, -1.2f, 2.0f};
+    const float rl2[3] = {-0.7f, 0.1f, 1.5f};
+    std::vector<float> nw(v::kDim);
+    for (auto& x : nw) x = 0.75f + 0.25f * rnd();
+
+    // Register round-trip == re-reading the stored plane bytes (the equivalence the fused kernel relies on).
+    bool round_exact = true;
+    for (int i = 0; i < 4096; ++i) {
+        const float x = 4.0f * rnd();
+        uint16_t h;
+        uint8_t l;
+        v::pack24(x, h, l);
+        round_exact &= std::bit_cast<uint32_t>(v::ref_round24(x)) == std::bit_cast<uint32_t>(v::unpack24(h, l));
+    }
+    CHECK(round_exact, "ref_round24 is bit-identical to pack24/unpack24 of the stored bytes");
+
+    auto maxabs = [](const std::vector<float>& a, const std::vector<float>& b) {
+        float m = 0.0f;
+        bool finite = true;
+        for (size_t i = 0; i < a.size(); ++i) {
+            finite &= std::isfinite(a[i]) && std::isfinite(b[i]);
+            m = std::max(m, std::fabs(a[i] - b[i]));
+        }
+        return finite ? m : std::numeric_limits<float>::infinity();
+    };
+
+    float max_reentry = 0.0f;
+    float max_reentry_f32 = 0.0f;
+    float max_negctl = 0.0f;
+    float max_combine = 0.0f;
+    float max_flavour = 0.0f;
+    int skipped_rows = 0;
+    for (int M = 1; M <= 8; ++M) {
+        const size_t n = size_t(M) * v::kFlatDim;
+        const size_t nh = size_t(M) * v::kDim;
+        std::vector<float> q(n), xa(n), P(n), rows(n), cand(n), rows2(n);
+        std::vector<uint16_t> hi(n);
+        std::vector<uint8_t> lo(n);
+        for (size_t i = 0; i < n; ++i) {
+            q[i] = 0.5f * rnd();
+            xa[i] = 0.25f * rnd();
+            v::pack24(q[i], hi[i], lo[i]);
+        }
+        std::vector<float> mixed_u(nh), mixed_f(nh), mixed_n(nh);
+        std::vector<float> o1u(nh), o2u(nh), o1t(nh), o2t(nh), o1f(nh), o2f(nh);
+        std::vector<uint8_t> flags(size_t(M), 0u);
+
+        // ---- snapshot + K1 reentry + wr_read (hi/lo in place, exactly like the fused launcher) ----
+        v::ref_snapshot_fp24(hi.data(), lo.data(), P.data(), M);                 // Stage 1 publishes P
+        v::ref_prepare_micro_m2_fp24(w, ps, M, P.data(), hi.data(), lo.data());  // Stage 2 packs in place
+        v::ref_prepare_micro_m2_f32(w, ps, M, P.data(), P.data(), rows.data());  // same values, unrounded
+        for (size_t i = 0; i < n; ++i) cand[i] = v::unpack24(hi[i], lo[i]);     // reentry result unpacked
+        for (int m = 0; m < M; ++m) {
+            const size_t rb = size_t(m) * v::kFlatDim;
+            const size_t hb = size_t(m) * v::kDim;
+            v::ref_wr_read_fp24(hi.data() + rb, lo.data() + rb, rl1, nw.data(), mixed_u.data() + hb, eps, true);
+            d::wr_read_row_cpu([&](int s, int d) { return v::ref_round24(rows[rb + size_t(s) * v::kDim + d]); },
+                               rl1, nw.data(), mixed_f.data() + hb, v::kDim, v::kNumStreams, eps, true);
+            d::wr_read_row_cpu([&](int s, int d) { return rows[rb + size_t(s) * v::kDim + d]; },
+                               rl1, nw.data(), mixed_n.data() + hb, v::kDim, v::kNumStreams, eps, true);
+            // FP32 residual variant: no rounding, same reduction.
+            std::vector<float> m32u(v::kDim), m32f(v::kDim);
+            v::ref_wr_read_f32(rows.data() + rb, rl1, nw.data(), m32u.data(), eps, true);
+            d::wr_read_row_cpu([&](int s, int d) { return rows[rb + size_t(s) * v::kDim + d]; },
+                               rl1, nw.data(), m32f.data(), v::kDim, v::kNumStreams, eps, true);
+            max_reentry_f32 = std::max(max_reentry_f32, maxabs(m32f, m32u));
+        }
+        max_reentry = std::max(max_reentry, maxabs(mixed_f, mixed_u));
+        max_negctl = std::max(max_negctl, maxabs(mixed_n, mixed_u));
+
+        // ---- K2 combine (in place) + wr_dual_read, including micro-skip rows that restore P ----
+        for (float tau : {0.5f, 0.995f}) {
+            std::fill(flags.begin(), flags.end(), 0xFFu);
+            // Reentry planes are the in-place input of the combine (rebuild: the previous pass consumed them).
+            v::ref_prepare_micro_m2_fp24(w, ps, M, P.data(), hi.data(), lo.data());
+            v::ref_combine_micro_m2_fp24(w, ps, M, P.data(), hi.data(), lo.data(), tau, flags.data());
+        v::ref_combine_micro_m2_f32(w, ps, M, P.data(), cand.data(), P.data(), rows2.data());
+        for (int m = 0; m < M; ++m) {
+            if (flags[size_t(m)]) ++skipped_rows;
+            const float gmax = v::micro_gate_max(w, ps, P.data() + size_t(m) * v::kFlatDim);
+            CHECK(flags[size_t(m)] == (v::skip_at(gmax, tau) ? 1u : 0u), "skip flag matches micro gate");
+            const size_t rb = size_t(m) * v::kFlatDim;
+            const size_t hb = size_t(m) * v::kDim;
+            // Separate launches: engine M < 64 fallback = two sequential-sum single reads (norm_w2 = nullptr -> 1).
+            v::ref_wr_read_fp24(hi.data() + rb, lo.data() + rb, rl1, nw.data(), o1u.data() + hb, eps, true);
+            v::ref_wr_read_fp24(hi.data() + rb, lo.data() + rb, rl2, nullptr, o2u.data() + hb, eps, true);
+            v::ref_wr_read_fp24(hi.data() + rb, lo.data() + rb, rl1, nw.data(), o1t.data() + hb, eps, false);
+            v::ref_wr_read_fp24(hi.data() + rb, lo.data() + rb, rl2, nullptr, o2t.data() + hb, eps, false);
+            // Fused: register values (rounded), P for a skipped row.
+            auto reg = [&](int s, int d) {
+                const size_t i = size_t(s) * v::kDim + d;
+                return flags[size_t(m)] ? v::ref_round24(P[rb + i]) : v::ref_round24(rows2[rb + i]);
+            };
+            d::wr_read_row_cpu(reg, rl1, nw.data(), o1f.data() + hb, v::kDim, v::kNumStreams, eps, true);
+            d::wr_read_row_cpu(reg, rl2, nullptr, o2f.data() + hb, v::kDim, v::kNumStreams, eps, true);
+        }
+        max_flavour = std::max({max_flavour, maxabs(o1t, o1u), maxabs(o2t, o2u)});
+        max_combine = std::max(max_combine, maxabs(o1f, o1u));
+        max_combine = std::max(max_combine, maxabs(o2f, o2u));
+        // Fused with seq_reduce = false mirrors wide_res_dual_read_rmsnorm_f4_fp24_kernel instead.
+        for (int m = 0; m < M; ++m) {
+            const size_t rb = size_t(m) * v::kFlatDim;
+            const size_t hb = size_t(m) * v::kDim;
+            auto reg = [&](int s, int d) {
+                const size_t i = size_t(s) * v::kDim + d;
+                return flags[size_t(m)] ? v::ref_round24(P[rb + i]) : v::ref_round24(rows2[rb + i]);
+            };
+            std::vector<float> t1(v::kDim), t2(v::kDim);
+            d::wr_read_row_cpu(reg, rl1, nw.data(), t1.data(), v::kDim, v::kNumStreams, eps, false);
+            d::wr_read_row_cpu(reg, rl2, nullptr, t2.data(), v::kDim, v::kNumStreams, eps, false);
+            max_combine = std::max(max_combine, maxabs(t1, std::vector<float>(o1t.begin() + hb, o1t.begin() + hb + v::kDim)));
+            max_combine = std::max(max_combine, maxabs(t2, std::vector<float>(o2t.begin() + hb, o2t.begin() + hb + v::kDim)));
+        }
+        }
+    }
+    CHECK(skipped_rows > 0, "micro-skip rows exercised in the fused combine read");
+    CHECK(max_reentry <= 1e-5f, "fused snapshot+reentry+wr_read == separate launches (M=1..8, FP24)");
+    CHECK(max_reentry_f32 <= 1e-5f, "fused reentry+wr_read == separate launch (M=1..8, FP32 residual)");
+    CHECK(max_negctl > 1e-5f && max_negctl < 1e-1f, "negative control: unrounded mix is visibly different");
+    CHECK(max_combine <= 1e-5f, "fused combine+wr_dual_read == separate launches (M=1..8, both reduction flavours)");
+    CHECK(max_flavour <= 1e-5f, "seq8 vs tree cross-warp flavour differ by <= 1e-5");
+    std::printf("  [info] w59b maxdiff reentry=%.3g f32=%.3g negctl=%.3g combine=%.3g flavour=%.3g skipped_rows=%d\n",
+                max_reentry, max_reentry_f32, max_negctl, max_combine, max_flavour, skipped_rows);
+}
+
 void test_w56() {
     test_w56_planes();
     test_w56_fp24_codec_and_oracle_parity();
@@ -761,6 +921,7 @@ int main() {
     test_load_real_adapter_and_k1_bypass();
     test_pytorch_fp32_fixture_parity();
     test_w56();
+    test_w59b_fused_read_parity();
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

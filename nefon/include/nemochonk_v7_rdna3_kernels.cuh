@@ -596,7 +596,8 @@ int launch_draft_head_16k_argmax_prob(
     bool mask_reserved_992_995 = false,
     int32_t banned_tok = -1,
     int32_t banned_tok2 = -1,
-    const int32_t* d_early_stop = nullptr);
+    const int32_t* d_early_stop = nullptr,
+    const float* d_logit_delta = nullptr);
 
 // W35-2: Fused DICE Gumbel-Max inside the L3-resident 16K Draft-Head (0 B extra logits HBM,
 //   0 extra kernel launches, 100% HIP-Graph-capturable!).
@@ -625,7 +626,8 @@ int launch_draft_head_16k_dice_argmax_prob(
     const int32_t* d_early_stop = nullptr,
     const float* d_dice_inv_temps = nullptr,
     const int32_t* d_dice_pos_offsets = nullptr,
-    int dice_row_seed_stride = 1);
+    int dice_row_seed_stride = 1,
+    const float* d_logit_delta = nullptr);
 #else
 int launch_draft_head_16k_argmax_prob(
     const void* d_weights,
@@ -640,7 +642,8 @@ int launch_draft_head_16k_argmax_prob(
     bool mask_reserved_992_995 = false,
     int32_t banned_tok = -1,
     int32_t banned_tok2 = -1,
-    const int32_t* d_early_stop = nullptr);
+    const int32_t* d_early_stop = nullptr,
+    const float* d_logit_delta = nullptr);
 
 int launch_draft_head_16k_dice_argmax_prob(
     const void* d_weights,
@@ -661,7 +664,8 @@ int launch_draft_head_16k_dice_argmax_prob(
     const int32_t* d_early_stop = nullptr,
     const float* d_dice_inv_temps = nullptr,
     const int32_t* d_dice_pos_offsets = nullptr,
-    int dice_row_seed_stride = 1);
+    int dice_row_seed_stride = 1,
+    const float* d_logit_delta = nullptr);
 #endif
 bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& params,
                                     StreamHandle stream = nullptr);
@@ -796,7 +800,8 @@ inline int launch_draft_head_16k_argmax_prob(
     bool mask_reserved_992_995 = false,
     int32_t banned_tok = -1,
     int32_t banned_tok2 = -1,
-    const int32_t* d_early_stop = nullptr) noexcept {
+    const int32_t* d_early_stop = nullptr,
+    const float* d_logit_delta = nullptr) noexcept {
     (void)d_weights;
     (void)format_code;
     (void)d_row_scale;
@@ -812,6 +817,7 @@ inline int launch_draft_head_16k_argmax_prob(
     (void)banned_tok;
     (void)banned_tok2;
     (void)d_early_stop;
+    (void)d_logit_delta;
     return -1;
 }
 
@@ -834,14 +840,15 @@ inline int launch_draft_head_16k_dice_argmax_prob(
     const int32_t* d_early_stop = nullptr,
     const float* d_dice_inv_temps = nullptr,
     const int32_t* d_dice_pos_offsets = nullptr,
-    int dice_row_seed_stride = 1) noexcept {
+    int dice_row_seed_stride = 1,
+    const float* d_logit_delta = nullptr) noexcept {
     (void)d_weights; (void)format_code; (void)d_row_scale; (void)d_local_to_global;
     (void)d_h_in; (void)M; (void)D; (void)draft_vocab;
     (void)d_argmax_global_out; (void)d_prob_out;
     (void)d_dice_row_seeds; (void)dice_inv_temp; (void)dice_pos_offset;
     (void)stream; (void)mask_reserved_992_995; (void)banned_tok; (void)banned_tok2;
     (void)d_early_stop; (void)d_dice_inv_temps; (void)d_dice_pos_offsets;
-    (void)dice_row_seed_stride;
+    (void)dice_row_seed_stride; (void)d_logit_delta;
     return -1;
 }
 

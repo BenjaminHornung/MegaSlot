@@ -811,6 +811,8 @@ private:
         bool skip_argmax = false; // true when sampled M=1 reads d_logits_ directly via GPU sampler
         bool dynamic_pos_topk = false;
         int dynamic_k_min = 256;
+        bool stride_is_refresh = false;
+        int stride_r_base = -2; // -2=non-stride, -1=pure_stride refresh, >=0=pure_stride reuse r_base
         uint64_t last_use = 0;
     };
     static constexpr int M1_WHOLE_GRAPH_CACHE_SLOTS = 16;
@@ -882,6 +884,8 @@ private:
         float sample_min_p = 0.0f;
         bool dynamic_pos_topk = false;
         int dynamic_k_min = 256;
+        bool stride_is_refresh = false;
+        int stride_r_base = -2; // -2=non-stride, -1=pure_stride refresh, >=0=pure_stride reuse r_base
         uint64_t last_use = 0;
     };
     static constexpr int VERIFY_GRAPH_CACHE_SLOTS = 16;
@@ -1578,7 +1582,8 @@ private:
         bool small_proj_done = false,
         // Wave-47A: V4-Nested-Exact 2x1 micro-pass flags (default false = zero overhead).
         bool gdp_use_v4_m2_lane = false,
-        bool dsa_read_only = false);
+        bool dsa_read_only = false,
+        half* defer_wo_f16_dst = nullptr);
     void run_block_multi(
         int b, int M, int past_len, bool save_spec_hist, bool read_already_done,
         const float* next_r1, const float* next_nw1, float* next_out1,
@@ -1790,6 +1795,8 @@ private:
     bool mask_reserved_992_995_ = true;
     bool shexp_hoist_ = true;
     bool routed_down_hoist_ = true;  // NEFON_PREFILL_HOIST_ROUTED_DOWN
+    bool sb_hoist_dense_ffn_ = false; // NEFON_SB_HOIST_DENSE_FFN (default 0)
+    bool sb_hoist_wo_ = false;        // NEFON_SB_HOIST_WO (default 0)
     bool decode_fp8_multi_ = true;   // NEFON_DECODE_FP8_MULTI
     bool decode_f23_fusion_ = false; // NEFON_DECODE_F23_FUSION (default 0)
     bool moe_w2_epilogue_ = false;   // NEFON_MOE_W2_EPILOGUE (default 0)
@@ -2663,6 +2670,24 @@ private:
     int v4_prefill_tail_tokens_ = 0;
     bool v4_prefill_k1_bypass_ = false;
     bool in_v4_micro_m2_ = false;
+    bool v4_m2_reuse_m1_topk_ = false;
+    bool v4_adapter_fuse_ = true;
+    bool v4_readonly_ghost_ = false;
+    double vram_tail_gbps_ = 0.0;
+    bool wddm_eviction_detected_ = false;
+    bool in_v4_micro_m1_pair_ = false;
+    bool v4_m2_raw_topk_valid_ = false;
+    bool v4_m2_eu_stash_valid_ = false;
+    int v4_m2_stash_qo_ = -1;
+    int v4_m2_stash_m_ = 0;
+    void* d_v4_m2_topk_slab_ = nullptr;
+    uint8_t* d_v4_m2_eu_kv_ = nullptr;
+    int32_t* d_v4_m2_eu_topk_ = nullptr;
+    int32_t* d_v4_m2_raw_topk_ = nullptr;
+    int32_t* d_v4_m2_raw_counts_ = nullptr;
+    size_t v4_m2_topk_slab_bytes_ = 0;
+    size_t v4_m2_eu_kv_bytes_ = 0;
+    size_t v4_m2_eu_topk_bytes_ = 0;
     v4_nested::M2FfnMode v4_m2_ffn_mode_ = v4_nested::M2FfnMode::Full;
     v4_nested::M2FfnMode v4_prefill_m2_ffn_mode_ = v4_nested::M2FfnMode::Full;
     float v4_halt_tau_ = 0.0f;

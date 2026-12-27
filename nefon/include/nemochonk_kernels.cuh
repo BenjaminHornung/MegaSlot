@@ -719,10 +719,10 @@ void launch_gdp_decode_fused_h3(
     const int32_t* d_gdp_slot_ids = nullptr,
     const BatchGdpDeltaOut* batch_delta = nullptr);
 
-// Wave-58 / Opus #16/#17: strictly read-only R=3..8 Householder ghost readout (M == 1).
-// Runs backward adjoint on s_qcur[128] for u = R-1..0, then one read-only S_old @ q_cur
-// against untouched state VGPRs with ZERO mutation of conv_state or ssm_state.
-// Returns false without launching when shape/alignment is unsupported.
+// Wave-58 / Opus #16/#17 / W59D: strictly read-only R=3..8 Householder ghost readout (M = 1..8).
+// Applies causal Householder recurrence locally in registers for m = 0..M-2, runs backward adjoint
+// on s_qcur[128] for m = M-1 (and M == 1), with ZERO mutation of conv_state or ssm_state.
+// Supports dynamic d_ring_slot indexing when ring_slots > 1. Returns false if unsupported.
 bool launch_gdp_decode_fused_h3_ghost_readonly(
     const float* qkv_raw_f32,
     const float* conv_w_f32,
@@ -741,7 +741,11 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
     const float* z_gate_f32 = nullptr,
     const float* o_norm_w = nullptr,
     float norm_eps = 1e-5f,
-    float gdp_cder_ratio = 1.0f);
+    float gdp_cder_ratio = 1.0f,
+    const int32_t* d_ring_slot = nullptr,
+    int ring_slots = 1,
+    size_t conv_hist_stride = 0,
+    size_t ssm_hist_stride = 0);
 
 // Wave-58 / Opus Package #12 §3: 0-ring-slot GDP-H3 tree-verify kernels (<= 16 nodes).
 struct GdpTreeTopology {
