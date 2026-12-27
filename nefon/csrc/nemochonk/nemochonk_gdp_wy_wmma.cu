@@ -2783,6 +2783,188 @@ void gdp_wy_mamba2_gate_and_norm_dv64_v2_kernel(
 }
 
 // ============================================================================
+// W54B L7b: fused Mamba-2 z-gate + per-head RMSNorm + gdp_wo WHT-128 -> INT8
+// ============================================================================
+// Replaces the (gdp_wy_mamba2_gate_and_norm_dv64_v2 -> FP32 out -> gdp_wo FP16
+// x_rot write -> gdp_wo IU8 re-read) chain with a single pass.  With DV = 64 two
+// adjacent V heads are exactly one 128-column WHT block, so the WHT stays
+// in-register on one Wave32 and the FP16 x_rot staging buffer disappears.
+//
+// Bit-exactness vs gdp_wy_mamba2_gate_and_norm_dv64_v2_kernel:
+//   * v2 gives Wave32 lane i the float2 at dv = {2i, 2i+1} and reduces with
+//     warp_sum(), i.e. an XOR butterfly with DESCENDING strides 16,8,4,2,1.
+//   * here lane L of a 16-lane half-warp owns dv = {4L .. 4L+3}, i.e. exactly
+//     v2's lanes 2L and 2L+1.  v2's strides 16..2 only flip index bits 4..1,
+//     which map to L's bits 3..0 and never mix an even v2 lane with an odd one,
+//     so the two sub-chains A (v2 lane 2L) and B (v2 lane 2L+1) can be reduced
+//     independently over L-strides 8,4,2,1 and summed last -- which is precisely
+//     v2's final stride-1 step.  Same tree, same FP32 rounding, 0 ULP.
+//   * the gated/normalized FP32 row is still written back to `out`, so the
+//     LoRA / audit / FP32-GEMM fallback consumers stay bit-identical too.
+// The INT8 triple follows the MR-WHT-I8 contract of
+// nemochonk_opus_k3_fused_norm_wht.cuh (FP16-rounded absmax -> s_x = amax/127,
+// q = clamp(rint(v * 127/amax), -127, 127), row_sum_xq = sum q).
+
+constexpr float kWoWht128Rscale = 0.08838834764831845f;  // 2^(-7/2) = 1/sqrt(128)
+constexpr int   kWoMaxRowCols   = 2048;                   // LDS cap (4 KiB of FP16)
+constexpr int   kWoCtaWarps     = 8;
+
+// Exact warp-level WHT-128 butterfly (32 lanes x 4 floats), element index
+// (lane << 2) | slot -- identical to exl3_sm86/mcg_codebook.cuh wht128_warp_f32
+// and to the engine's gdp_4out_wht128_rotate_4_f32_to_f16_kernel.
+__device__ __forceinline__ void wo_wht128_warp_f32(
+    float& v0, float& v1, float& v2, float& v3, int lane)
+{
+    const float s0 = v0 + v1;
+    const float d0 = v0 - v1;
+    const float s1 = v2 + v3;
+    const float d1 = v2 - v3;
+    float h0 = s0 + s1;
+    float h1 = d0 + d1;
+    float h2 = s0 - s1;
+    float h3 = d0 - d1;
+#pragma unroll
+    for (int stride = 1; stride < 32; stride <<= 1) {
+        const uint32_t i0 = __float_as_uint(h0);
+        const uint32_t i1 = __float_as_uint(h1);
+        const uint32_t i2 = __float_as_uint(h2);
+        const uint32_t i3 = __float_as_uint(h3);
+        const uint64_t p01 = static_cast<uint64_t>(i0) | (static_cast<uint64_t>(i1) << 32);
+        const uint64_t p23 = static_cast<uint64_t>(i2) | (static_cast<uint64_t>(i3) << 32);
+        const uint64_t q01 = __shfl_xor(p01, stride, 32);
+        const uint64_t q23 = __shfl_xor(p23, stride, 32);
+        const float q0 = __uint_as_float(static_cast<uint32_t>(q01 & 0xFFFFFFFFull));
+        const float q1 = __uint_as_float(static_cast<uint32_t>(q01 >> 32));
+        const float q2 = __uint_as_float(static_cast<uint32_t>(q23 & 0xFFFFFFFFull));
+        const float q3 = __uint_as_float(static_cast<uint32_t>(q23 >> 32));
+        const uint32_t sgn = (lane & stride) ? 0x80000000u : 0u;
+        h0 = __uint_as_float(i0 ^ sgn) + q0;
+        h1 = __uint_as_float(i1 ^ sgn) + q1;
+        h2 = __uint_as_float(i2 ^ sgn) + q2;
+        h3 = __uint_as_float(i3 ^ sgn) + q3;
+    }
+    v0 = h0 * kWoWht128Rscale;
+    v1 = h1 * kWoWht128Rscale;
+    v2 = h2 * kWoWht128Rscale;
+    v3 = h3 * kWoWht128Rscale;
+}
+
+__device__ __forceinline__ float wo_f16_round(float v) {
+    return static_cast<float>(static_cast<_Float16>(v));
+}
+
+// One CTA (8 Wave32) per token row; each warp strides over the row's 128-column
+// WHT blocks.  LDS holds only the FP16-rounded rotated row (<= 4 KiB).
+__global__ __launch_bounds__(256)
+void gdp_wy_gate_norm_wht128_wo_i8_kernel(
+    float* __restrict__ out,
+    const float* __restrict__ z_gate,
+    const float* __restrict__ o_norm_w,
+    const _Float16* __restrict__ suh,
+    int8_t* __restrict__ x_q_i8,
+    float* __restrict__ s_x,
+    int32_t* __restrict__ row_sum_xq,
+    int V_HEADS,
+    float eps)
+{
+    static_assert(kDV == 64, "W54B L7b pairs two DV=64 heads into one WHT-128 block");
+    __shared__ uint16_t s_rot[kWoMaxRowCols];
+    __shared__ float    s_amax[kWoCtaWarps];
+    __shared__ int32_t  s_sum[kWoCtaWarps];
+
+    const int tid       = static_cast<int>(threadIdx.x);
+    const int lane      = tid & 31;
+    const int warp      = tid >> 5;
+    const int m         = static_cast<int>(blockIdx.x);
+    const int row_cols  = V_HEADS * kDV;
+    const int n_blocks  = row_cols >> 7;
+    const size_t row_base = static_cast<size_t>(m) * static_cast<size_t>(row_cols);
+
+    float amax_l = 0.0f;
+    for (int b = warp; b < n_blocks; b += kWoCtaWarps) {
+        const int col = (b << 7) + (lane << 2);
+        const int h   = col >> 6;          // DV = 64 -> two heads per block
+        const int dv  = col & 63;
+        const size_t base = row_base + static_cast<size_t>(col);
+
+        const float4 ov = *reinterpret_cast<const float4*>(out + base);
+        const float4 zv = *reinterpret_cast<const float4*>(z_gate + base);
+        const float a0 = ov.x * silu_safe_dev(zv.x);
+        const float a1 = ov.y * silu_safe_dev(zv.y);
+        const float a2 = ov.z * silu_safe_dev(zv.z);
+        const float a3 = ov.w * silu_safe_dev(zv.w);
+
+        // v2's warp_sum tree, split into its even/odd v2-lane sub-chains.
+        float A = fmaf(a0, a0, a1 * a1);
+        float B = fmaf(a2, a2, a3 * a3);
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            A += __shfl_xor(A, off, 32);
+            B += __shfl_xor(B, off, 32);
+        }
+        const float inv = rsqrtf((A + B) * (1.0f / float(kDV)) + eps);
+
+        float4 wv = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        if (o_norm_w != nullptr) {
+            wv = *reinterpret_cast<const float4*>(o_norm_w + static_cast<size_t>(h) * kDV + dv);
+        }
+        const float n0 = a0 * inv * wv.x;
+        const float n1 = a1 * inv * wv.y;
+        const float n2 = a2 * inv * wv.z;
+        const float n3 = a3 * inv * wv.w;
+        *reinterpret_cast<float4*>(out + base) = make_float4(n0, n1, n2, n3);
+
+        float r0 = n0 * static_cast<float>(suh[col]);
+        float r1 = n1 * static_cast<float>(suh[col + 1]);
+        float r2 = n2 * static_cast<float>(suh[col + 2]);
+        float r3 = n3 * static_cast<float>(suh[col + 3]);
+        wo_wht128_warp_f32(r0, r1, r2, r3, lane);
+
+        const _Float16 q0 = static_cast<_Float16>(r0);
+        const _Float16 q1 = static_cast<_Float16>(r1);
+        const _Float16 q2 = static_cast<_Float16>(r2);
+        const _Float16 q3 = static_cast<_Float16>(r3);
+        s_rot[col]     = __builtin_bit_cast(uint16_t, q0);
+        s_rot[col + 1] = __builtin_bit_cast(uint16_t, q1);
+        s_rot[col + 2] = __builtin_bit_cast(uint16_t, q2);
+        s_rot[col + 3] = __builtin_bit_cast(uint16_t, q3);
+        amax_l = fmaxf(amax_l, fabsf(static_cast<float>(q0)));
+        amax_l = fmaxf(amax_l, fabsf(static_cast<float>(q1)));
+        amax_l = fmaxf(amax_l, fabsf(static_cast<float>(q2)));
+        amax_l = fmaxf(amax_l, fabsf(static_cast<float>(q3)));
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax_l = fmaxf(amax_l, __shfl_xor(amax_l, off, 32));
+    if (lane == 0) s_amax[warp] = amax_l;
+    __syncthreads();
+    float row_amax = s_amax[0];
+#pragma unroll
+    for (int w = 1; w < kWoCtaWarps; ++w) row_amax = fmaxf(row_amax, s_amax[w]);
+
+    const float inv_s = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+    int32_t part = 0;
+    for (int c = tid; c < row_cols; c += kWoCtaWarps * 32) {
+        const float v = static_cast<float>(__builtin_bit_cast(_Float16, s_rot[c]));
+        int q = static_cast<int>(rintf(v * inv_s));
+        q = (q > 127) ? 127 : ((q < -127) ? -127 : q);
+        x_q_i8[row_base + static_cast<size_t>(c)] = static_cast<int8_t>(q);
+        part += q;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) part += __shfl_xor(part, off, 32);
+    if (lane == 0) s_sum[warp] = part;
+    __syncthreads();
+    if (tid == 0) {
+        int32_t total = 0;
+#pragma unroll
+        for (int w = 0; w < kWoCtaWarps; ++w) total += s_sum[w];
+        s_x[m] = row_amax * (1.0f / 127.0f);
+        row_sum_xq[m] = total;
+    }
+}
+
+// ============================================================================
 // Runtime config & scratch partitioning
 // ============================================================================
 
@@ -3348,6 +3530,53 @@ bool launch_gdp_wy_fused_conv_gates_c16_bf16(
     return split3_legacy_enabled()
         ? launch_fused_conv_gates_c16_impl<true>(args, static_cast<const uint16_t*>(qkv_bf16), stream)
         : launch_fused_conv_gates_c16_impl<false>(args, static_cast<const uint16_t*>(qkv_bf16), stream);
+}
+
+
+// W54B L7b: fused z-gate + per-head RMSNorm + gdp_wo WHT-128 -> INT8 (opt-in via
+// NEFON_GDP_WO_FUSED_I8).  Standalone on purpose: GdpWyWmmaArgs lives in a header
+// owned elsewhere, so the caller suppresses the in-pipeline gate+norm (z_gate_f32
+// = nullptr) and issues this once for the whole M after the WY pipeline.
+// `out_f32` is read AND written in place and stays bit-identical to
+// gdp_wy_mamba2_gate_and_norm_dv64_v2_kernel.
+bool launch_gdp_wo_fused_gate_norm_wht128_i8(
+    float* out_f32,
+    const float* z_gate_f32,
+    const float* o_norm_w,
+    const void* suh_f16,
+    int8_t* x_q_i8,
+    float* s_x,
+    int32_t* row_sum_xq,
+    int M,
+    int V_HEADS,
+    float norm_eps,
+    GdpWyWmmaStream_t stream) noexcept
+{
+#if defined(NEFON_GDP_WY_WMMA_HAVE_HIP)
+    if (out_f32 == nullptr || z_gate_f32 == nullptr || suh_f16 == nullptr ||
+        x_q_i8 == nullptr || s_x == nullptr || row_sum_xq == nullptr) {
+        return false;
+    }
+    if (M <= 0 || V_HEADS <= 0) return false;
+    const long long row_cols = static_cast<long long>(V_HEADS) * kDV;
+    if ((row_cols & 127) != 0 || row_cols > kWoMaxRowCols) return false;
+    const uintptr_t algn =
+        reinterpret_cast<uintptr_t>(out_f32) | reinterpret_cast<uintptr_t>(z_gate_f32) |
+        reinterpret_cast<uintptr_t>(x_q_i8) |
+        (o_norm_w ? reinterpret_cast<uintptr_t>(o_norm_w) : 0u);
+    if ((algn & 15u) != 0u) return false;
+    if ((reinterpret_cast<uintptr_t>(suh_f16) & 7u) != 0u) return false;
+
+    gdp_wy_gate_norm_wht128_wo_i8_kernel<<<static_cast<unsigned>(M), kWoCtaWarps * 32, 0, stream>>>(
+        out_f32, z_gate_f32, o_norm_w, static_cast<const _Float16*>(suh_f16),
+        x_q_i8, s_x, row_sum_xq, V_HEADS, norm_eps);
+    return hipGetLastError() == hipSuccess;
+#else
+    (void)out_f32; (void)z_gate_f32; (void)o_norm_w; (void)suh_f16;
+    (void)x_q_i8; (void)s_x; (void)row_sum_xq;
+    (void)M; (void)V_HEADS; (void)norm_eps; (void)stream;
+    return false;
+#endif
 }
 
 }  // namespace gdp_wy_wmma

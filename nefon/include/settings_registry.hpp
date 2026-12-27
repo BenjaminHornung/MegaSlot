@@ -1164,6 +1164,15 @@ inline const std::vector<Spec>& registry() {
         // ---- W51: bulk DSA-MQA VRAM stage + bounded prefix pin leases + boilerplate-hit gate ----
         detail::mk_bool("NEFON_DSA_OPUS_K2_V2_INLINE", "0", "Inline Opus K2 V2 selection"),
         detail::mk_bool("NEFON_DSA_OPUS_K2_PIGEONHOLE_TAU", "0", "W53C: deterministic 0-FN pigeonhole tau_exact seeding (|S_0|=3072, rank_z=0)"),
+        // ---- W54B: L7b GDP wo fusion, L8b step 2-4 graphs, Astra-Med routed-MoE W1 IU8 / 2-stream ----
+        detail::mk_bool("NEFON_GDP_WO_FUSED_I8", "0",
+                        "W54B L7b: opt-in fused gdp mamba2 gate+RMSNorm + WHT-128 -> prequantized INT8 feeding gdp_wo (2 adjacent DV=64 heads = 1 exact WHT-128 block per Wave32; -54.2 GB HBM, -2,176 launches, 0-ULP; default 0)"),
+        detail::mk_bool("NEFON_DSA_MOE_STEP24_GRAPHS", "0",
+                        "W54B L8b: opt-in HIP-graph capture of Step 2-4 (routed MoE + routed_norm + shexp_hoist + routed_up + wr_write) on the 8 DSA+MoE blocks; NOT WIRED in this build: setting 1 is a no-op that logs one warning and keeps the eager path (default 0)"),
+        detail::mk_bool("NEFON_EXL3_MOE_PF_W1_IU8", "0",
+                        "W54B: opt-in routed-MoE prefill W1 direct-IU8 BK=64 path (Astra-Med; default 0)"),
+        detail::mk_bool("NEFON_EXL3_MOE_PF_2STREAM", "0",
+                        "W54B: opt-in routed-MoE prefill hot/non-hot dual-stream overlap (Astra-Med; default 0)"),
         detail::mk_bool("NEFON_DSA_OPUS_K2_DEBUG", "0", "Log Opus K2 dispatch diagnostics"),
         detail::mk_bool("NEFON_MFLASHKV_NVME_DOUBLE_BUF", "0", "NVMe worker ping-pong buffers (auto on native Linux when unset)"),
         detail::mk_bool("NEFON_MFLASHKV_NVME_FORCE_WSL", "0", "Allow explicitly enabled NVMe double buffering on WSL"),

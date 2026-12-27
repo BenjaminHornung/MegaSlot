@@ -5859,6 +5859,10 @@ __device__ __forceinline__ int exl3_mr_wht_swz_c16_bk32(int row, int c16) {
 //   A  : A0 v[66:69]/v[70:73], A1 v[74:77]/v[78:81] (bank 2, 2-step ping-pong)
 //   B  : fb[0..3] in v[83:86], v[87:90], v[91:94], v[95:98] (bank 3, 4 direct slots -> 0 dmov!)
 // Matches neg_lo:[1,0,0] (a_sign=true signed int8, b_sign=false unsigned uint8, clamp=false).
+// W54A: this IU8 pinning has its own knob (NEFON_DISABLE_IU8_WMMA_BANK_COLOR). The global build-time
+// NEFON_DISABLE_WMMA_BANK_COLOR=1 only disables the FP16 pinning (exl3_wmma_f16_f32_db_bank_free, PR #105
+// -24.8%); on the 44 hot trunk IU8 kernels the pinned form is the LOW-register one (131 VGPR / 2 CTAs/WGP
+// vs 202 VGPR / 1 CTA/WGP with the builtin), so IU8 stays pinned unless the IU8-specific knob is set.
 #define EXL3_IU8_WMMA_BF_CASE(MVAL, NVAL, AVAL, BVAL, CR, AR, BR) \
     if constexpr (MI == (MVAL) && NI == (NVAL) && A_SLOT == (AVAL) && B_SLOT == (BVAL)) { \
         asm("v_wmma_i32_16x16x16_iu8 %0, %1, %2, %0 neg_lo:[1,0,0]" \
@@ -5872,7 +5876,7 @@ template <int MI, int NI, int A_SLOT, int B_SLOT>
 __device__ __forceinline__ exl3_i32x8_t exl3_wmma_iu8_db_bank_free(
     exl3_i8x16_t a, exl3_i8x16_t b, exl3_i32x8_t c
 ) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(NEFON_DISABLE_WMMA_BANK_COLOR) && ( \
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(NEFON_DISABLE_IU8_WMMA_BANK_COLOR) && ( \
     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__))
     EXL3_IU8_WMMA_BF_CASE(0, 0, 0, 0, "v[0:7]",   "v[66:69]", "v[83:86]")
@@ -6691,15 +6695,18 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
 
     auto compute_k64_tile_stage = [&]<bool STAGE>(int cur, int nxt) {
         i8x16_t fa0[2], fa1[2];
-#if defined(NEFON_DISABLE_WMMA_BANK_COLOR)
-        // W53A (PR #105 `pr105off` schedule, +4.7% measured): 2-slot B ping-pong holds
-        // 8 VGPRs instead of the 16 a live fb[0..3] needs, and issues each ds_load_b128
+#if defined(NEFON_DISABLE_IU8_WMMA_BANK_COLOR)
+        // W53A (PR #105 `pr105off` schedule, +4.7% measured with the UNPINNED builtin WMMA): 2-slot B
+        // ping-pong holds 8 VGPRs instead of the 16 a live fb[0..3] needs, and issues each ds_load_b128
         // one WMMA pair ahead of its consumer, so the first v_wmma no longer waits on
         // lgkmcnt(0) for all four B fragments. Operand values, accumulator targets and
         // WMMA issue order are all unchanged -> 0-ULP bit-exact.
         i8x16_t fb0, fb1;
 #else
-        // PR #105 bank-colored schedule needs four distinct pinned B windows (0 v_mov).
+        // Pinned IU8 WMMA (default): PR #105 bank-colored schedule needs four distinct pinned B
+        // windows (0 v_mov). W54A census (gfx1100, exact nefon_core flags): the shared-body kernels
+        // compile to 129-134 VGPR with fb[4] vs 133-138 with the 2-slot ping-pong under pinning
+        // (both 0 spills, 2 CTAs/WGP), so the ping-pong is used only with the unpinned builtin.
         i8x16_t fb[4];
 #endif
         fa0[0] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][ar0][a_ks_off[0]]);
@@ -6707,7 +6714,7 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             const int swz = a_ks_off[ks];
-#if !defined(NEFON_DISABLE_WMMA_BANK_COLOR)
+#if !defined(NEFON_DISABLE_IU8_WMMA_BANK_COLOR)
             #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
                 fb[ni] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.B[cur][br0 + ni * 16][swz]);
@@ -6721,7 +6728,7 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
             }
             auto run_ks = [&]<int KS>() {
                 constexpr int A_SLOT = KS & 1;
-#if defined(NEFON_DISABLE_WMMA_BANK_COLOR)
+#if defined(NEFON_DISABLE_IU8_WMMA_BANK_COLOR)
                 const auto ld_b = [&](int ni) {
                     return *reinterpret_cast<const i8x16_t*>(&smem.gemm.B[cur][br0 + ni * 16][swz]);
                 };
@@ -7258,7 +7265,7 @@ void exl3_moe_w2_iu8_bm256_quant_kernel(
 }
 
 // Sprint-2B: Routed-MoE W2 BM=256, BN=128, BK=64 IU8 kernel (K_BITS=15, FF=4096, L=768).
-// Reuses Exl3MrWhtIu8Bm256Epi2Smem (65,536 B == exact 2 CTAs/WGP) + 0/64 #3582 bank-free WMMA.
+// Reuses Exl3MrWhtIu8Bm256Epi2Smem (65,536 B; gfx1100 has 128 KiB LDS per WGP) + 0/64 #3582 bank-free WMMA.
 //
 // PER_KB = true consumes a1 already quantised by the fused W1 BM=256 epilogue, which emits one
 // (s_x, row_sum) pair per 64-column half-slot instead of one pair per 4096-wide row. A scale that
@@ -7267,10 +7274,8 @@ void exl3_moe_w2_iu8_bm256_quant_kernel(
 //
 //   out[n] = SW * sum_over_kbidx( s_x[kbidx] * ( q[kbidx][n] - ZW * row_sum[kbidx] ) )
 //
-// which collapses to the legacy single-scale form exactly when every s_x[kbidx] is equal. The
-// second accumulator costs 64 VGPRs on top of the 167 the PER_KB=false instantiation uses, which
-// does not fit the 2-CTA/WGP register ceiling, so PER_KB=true runs at 1 CTA/WGP (16 waves, ~384
-// VGPRs available) to keep ZERO scratch spills. PER_KB=false is byte-identical to Sprint-2B.
+// which collapses to the legacy single-scale form exactly when every s_x[kbidx] is equal.
+// PER_KB=false is byte-identical to Sprint-2B.
 //
 // W53A NOTE (measured, gfx1100/ROCm 10.3): the second __launch_bounds__ argument is HIP's
 // MIN_WARPS_PER_EXECUTION_UNIT, NOT CUDA's min-blocks-per-multiprocessor, so this `2` requests
@@ -7278,8 +7283,17 @@ void exl3_moe_w2_iu8_bm256_quant_kernel(
 // `8`. Raising it to 8 under NEFON_DISABLE_WMMA_BANK_COLOR=1 was tried and REJECTED: it does
 // restore 2 CTAs/WGP at 192 VGPRs, but only by spilling (41 VGPR spills for PER_KB=false,
 // INTERLEAVE=false), which is worse than 239 VGPRs at 1 CTA/WGP with zero spills. Keep `2`.
+//
+// W54A (L4): the PER_KB=true instantiation now runs as a 1024-thread (32-wave) CTA: 16 warp_m x 2
+// warp_n compute waves, each owning ONE 16-row strip (STRIPS=1), so the second accumulator costs
+// 32 INT + 32 FP VGPRs instead of 64 and the CTA fills a whole WGP (32 waves = 8 waves/SIMD) at
+// 1 CTA/WGP with zero spills instead of 16 waves at ~255 VGPRs. The 128x128 int32 epilogue tile is
+// reused in two phases (rows 0..127 from warp_m 0..7, rows 128..255 from warp_m 8..15); every wave
+// hits every barrier. The A loader covers 256 rows in one pass (1 row per 4-thread group) and the B
+// loader spreads the 32 KxN tiles of a BK=64 step over 32 waves (1 tile each). PER_KB=false keeps
+// the 512-thread (16-wave, 2 strips/wave, 2 B tiles/wave) Sprint-2B shape and WMMA issue order.
 template <bool INTERLEAVE, bool PER_KB = false>
-__global__ __launch_bounds__(512, PER_KB ? 1 : 2)
+__global__ __launch_bounds__(PER_KB ? 1024 : 512, PER_KB ? 1 : 2)
 void exl3_moe_w2_iu8_bm256_k15_kernel(
     const uint8_t* __restrict__ a1_q_blk,
     const int32_t* __restrict__ num_uniq,
@@ -7307,15 +7321,29 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
     using i8x16_t = exl3_i8x16_t;
     using i32x8_t = exl3_i32x8_t;
 
+    // W54A thread -> work geometry (both instantiations share one body; see the comment above).
+    constexpr int T      = PER_KB ? 1024 : 512;   // threads per CTA
+    constexpr int WAVES  = T / 32;                 // 32 | 16
+    constexpr int WPN    = WAVES / 8;              // B-loader waves per 16-wide N tile: 4 | 2
+    constexpr int SUB    = 32 / WAVES;             // B tiles per wave per BK=64 step: 1 | 2
+    constexpr int STRIPS = (WAVES >= 32) ? 1 : 2;  // 16-row strips per compute wave
+    constexpr int A_ROWS = T / 4;                  // A rows per load pass: 256 | 128
+    constexpr int A_PASS = 256 / A_ROWS;           // A load passes per thread: 1 | 2
+    constexpr int EP_RW  = 128 / WAVES;            // epilogue rows per wave: 4 | 8
+    static_assert(16 * (WAVES / 2) * STRIPS == 256, "BM=256 row coverage");
+    static_assert(8 * WPN * SUB == 32, "32 B tiles per BK=64 step");
+    static_assert(A_ROWS * A_PASS == 256 && EP_RW * WAVES == 128, "A loader / epilogue coverage");
+
     const int n_uniq = *num_uniq;
     if (n_uniq <= 0) return;
 
     __shared__ Exl3MrWhtIu8Bm256Epi2Smem smem;
-    const int tid      = static_cast<int>(threadIdx.x); // 0..511
-    const int warp_id  = tid >> 5;                      // 0..15
+    const int tid      = static_cast<int>(threadIdx.x); // 0..T-1
+    const int warp_id  = tid >> 5;                      // 0..WAVES-1
     const int lane_id  = tid & 31;                      // 0..31
-    const int warp_m   = warp_id >> 1;                  // 0..7
+    const int warp_m   = warp_id >> 1;                  // 0..WAVES/2-1
     const int warp_n   = warp_id & 1;                   // 0..1
+    const int mi_c     = warp_m >> 3;                   // 128-row slot this compute wave's strips live in (0 at 512t)
     const int l16      = lane_id & 15;
     const int hi       = lane_id >> 4;
     const int group_id = lane_id >> 2;                  // 0..7
@@ -7325,27 +7353,29 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
     const int bn       = nb << 7;
     if (bn >= L) return;
 
-    const int nt_loc = warp_id >> 1;                    // 0..7
-    const int kt_loc = warp_id & 1;                     // 0..1
+    // B loader role: wave (nt_loc, kt_loc) prefetches SUB of the 32 KxN tiles of every BK=64 step.
+    const int nt_loc = warp_id / WPN;                   // 0..7
+    const int kt_loc = warp_id % WPN;                   // 0..WPN-1
     const int n_tiles_total = L >> 4;                   // 48
     const int nt_base = bn >> 4;
     const size_t kt_stride_u32 = static_cast<size_t>(n_tiles_total) * TILE_U32;
     const BiasFreeLanePlan<K_BITS> bf_pl = make_biasfree_lane_plan<K_BITS>(lane_id);
 
-    const int r_a   = tid >> 2;                         // 0..127
+    // A loader role: each 4-thread group covers one row (16 B) per pass; row -> slot = row >> 7.
+    const int r_a   = tid >> 2;                         // 0..A_ROWS-1 (row index across both slots)
     const int c16   = tid & 3;                          // 0..3
     const int c_a   = c16 << 4;                         // 0, 16, 32, 48 bytes
-    const int a_swz = exl3_mr_wht_swz_c16(r_a, c16);
+    const int a_swz = exl3_mr_wht_swz_c16(r_a, c16);    // depends on row & 3 only
 
     const int bn0 = nt_loc * 16 + group_id;
     const int bn1 = bn0 + 8;
     const int b_off[2] = {
         exl3_mr_wht_swz_c16(bn0, kt_loc) + k_in8,
-        exl3_mr_wht_swz_c16(bn0, kt_loc + 2) + k_in8,
+        exl3_mr_wht_swz_c16(bn0, kt_loc + WPN) + k_in8,
     };
     const bool even_lane = (lane_id & 1) == 0;
 
-    const int ar0 = warp_m * 16 + l16;
+    const int ar0 = (warp_m & 7) * 16 + l16;            // row inside this wave's slot
     const int br0 = warp_n * 64 + l16;
     const int a_ks_off[4] = {
         exl3_mr_wht_swz_c16(l16, 0),
@@ -7372,11 +7402,11 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
             if (!trellis || (out_mode != 0 && !svh)) valid_tile = false;
         }
         if (valid_tile) {
-            i32x8_t wacc[2][4];
+            i32x8_t wacc[STRIPS][4];
             // Unused (and fully dead-code-eliminated) when PER_KB is false.
-            float facc[PER_KB ? 2 : 1][PER_KB ? 4 : 1][PER_KB ? 8 : 1];
+            float facc[PER_KB ? STRIPS : 1][PER_KB ? 4 : 1][PER_KB ? 8 : 1];
             #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
+            for (int mi = 0; mi < STRIPS; ++mi) {
                 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {
                     wacc[mi][ni] = i32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
@@ -7384,7 +7414,7 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
             }
             if constexpr (PER_KB) {
                 #pragma unroll
-                for (int mi = 0; mi < 2; ++mi) {
+                for (int mi = 0; mi < STRIPS; ++mi) {
                     #pragma unroll
                     for (int ni = 0; ni < 4; ++ni) {
                         #pragma unroll
@@ -7399,7 +7429,7 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
 #if EXL3_HAS_RAW_BUF_B32_B64
             const exl3_buf_rsrc_u32_t tp_rsrc = exl3_make_buf_rsrc_u32(tp_col);
             const uint32_t kt_step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
-            const uint32_t kt_step2_b = kt_step_b << 1;
+            const uint32_t kt_step_wpn_b = kt_step_b * static_cast<uint32_t>(WPN); // 2 tiles at 512t, 4 at 1024t
             const uint32_t kt_step4_b = kt_step_b << 2;
 #endif
             const uint8_t* q_base[2] = {
@@ -7407,42 +7437,45 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                 a1_q_blk + static_cast<size_t>(base1) * (FF * 2ULL),
             };
             const int cnt_arr[2] = {cnt0, (cnt1 > 0) ? cnt1 : 0};
-            const bool v_a[2] = {(r_a < cnt_arr[0]), (r_a < cnt_arr[1])};
-            const uint8_t* a_row0[2] = {
-                v_a[0] ? (q_base[0] + static_cast<size_t>(r_a) * 256ULL + c_a) : q_base[0],
-                v_a[1] ? (q_base[1] + static_cast<size_t>(r_a) * 256ULL + c_a) : q_base[1],
-            };
             const size_t a_kb_stride[2] = {
                 static_cast<size_t>(cnt_arr[0]) * 256ULL,
                 static_cast<size_t>(cnt_arr[1]) * 256ULL,
             };
+            const int rrow = r_a & 127;                  // row inside the slot
+            const bool v_a[2] = {(rrow < cnt_arr[0]), (rrow < cnt_arr[1])};
+            const uint8_t* a_row0[2] = {
+                v_a[0] ? (q_base[0] + static_cast<size_t>(rrow) * 256ULL + c_a) : q_base[0],
+                v_a[1] ? (q_base[1] + static_cast<size_t>(rrow) * 256ULL + c_a) : q_base[1],
+            };
 
-            auto issue_a_loads = [&](int kb_idx, uint4 a_pf[2]) {
+            auto issue_a_loads = [&](int kb_idx, uint4 a_pf[A_PASS]) {
                 const size_t kb = static_cast<size_t>(kb_idx >> 1);
                 const size_t k_half = static_cast<size_t>(kb_idx & 1) << 6;
                 #pragma unroll
-                for (int mi = 0; mi < 2; ++mi) {
-                    a_pf[mi] = v_a[mi]
-                        ? __ldg(reinterpret_cast<const uint4*>(a_row0[mi] + kb * a_kb_stride[mi] + k_half))
+                for (int p = 0; p < A_PASS; ++p) {
+                    const int s = (r_a + p * A_ROWS) >> 7;   // slot of this pass (compile-time)
+                    a_pf[p] = v_a[s]
+                        ? __ldg(reinterpret_cast<const uint4*>(a_row0[s] + kb * a_kb_stride[s] + k_half))
                         : make_uint4(0u, 0u, 0u, 0u);
                 }
             };
-            auto store_a_tile = [&](int buf, const uint4 a_pf[2]) {
+            auto store_a_tile = [&](int buf, const uint4 a_pf[A_PASS]) {
                 #pragma unroll
-                for (int mi = 0; mi < 2; ++mi) {
-                    *reinterpret_cast<uint4*>(&smem.gemm.A[buf][mi * 128 + r_a][a_swz]) = a_pf[mi];
+                for (int p = 0; p < A_PASS; ++p) {
+                    *reinterpret_cast<uint4*>(&smem.gemm.A[buf][r_a + p * A_ROWS][a_swz]) = a_pf[p];
                 }
             };
             auto issue_b_loads = [&](int kb_idx, uint32_t d0[2], uint32_t d1[2], uint32_t d2[2], uint32_t d3[2]) {
                 #pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
+                for (int sub = 0; sub < SUB; ++sub) {
                     d0[sub] = 0u; d1[sub] = 0u; d2[sub] = 0u; d3[sub] = 0u;
 #if EXL3_HAS_RAW_BUF_B32_B64
-                    const uint32_t soff_b = static_cast<uint32_t>(kb_idx) * kt_step4_b + (sub ? kt_step2_b : 0u);
+                    const uint32_t soff_b = static_cast<uint32_t>(kb_idx) * kt_step4_b +
+                                            static_cast<uint32_t>(sub) * kt_step_wpn_b;
                     exl3_bf_prefetch_1tile_rsrc<K_BITS>(tp_rsrc, soff_b, lane_id, bf_pl,
                                                         d0[sub], d1[sub], d2[sub], d3[sub]);
 #else
-                    const uint32_t* tp = tp_col + static_cast<size_t>(kb_idx * 4 + sub * 2) * kt_stride_u32;
+                    const uint32_t* tp = tp_col + static_cast<size_t>(kb_idx * 4 + sub * WPN) * kt_stride_u32;
                     exl3_bf_prefetch_1tile<K_BITS>(tp, lane_id, bf_pl,
                                                    d0[sub], d1[sub], d2[sub], d3[sub]);
 #endif
@@ -7450,7 +7483,7 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
             };
             auto unpack_store_b_tile = [&](int buf, const uint32_t d0[2], const uint32_t d1[2]) {
                 #pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
+                for (int sub = 0; sub < SUB; ++sub) {
                     uint16_t p0, p1, p2, p3;
                     exl3_mul1_decode_u8_1tile<K_BITS>(d0[sub], d1[sub], 0u, lane_id, bf_pl, p0, p1, p2, p3);
                     const uint32_t u_p0 = static_cast<uint32_t>(p0);
@@ -7471,19 +7504,19 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                 }
             };
 
-            // Byte offset, inside q_base[mi], of the metadata of the eight accumulator rows this
-            // lane owns (wmma_acc_row(i, hi) = 2 * i + hi on gfx11) at kb = 0. Rows past the tile's
+            // Byte offset, inside the slot's q_base, of the metadata of the eight accumulator rows this
+            // lane owns (wmma_acc_row(i, hi) = 2 * i + hi on gfx11) at kb = 0. Rows past the slot's
             // pair count are clamped to row 0 so no load ever leaves the pair block; their
             // accumulators are discarded by the `ep_r < m_cnt` test in the epilogue anyway.
-            int m_off[PER_KB ? 2 : 1][PER_KB ? 8 : 1];
+            int m_off[PER_KB ? STRIPS : 1][PER_KB ? 8 : 1];
             if constexpr (PER_KB) {
-                const int r0 = warp_m * 16 + hi;
+                const int r0 = (warp_m & 7) * 16 + hi;
                 #pragma unroll
-                for (int mi = 0; mi < 2; ++mi) {
+                for (int mi = 0; mi < STRIPS; ++mi) {
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const int ri = r0 + 2 * i;
-                        m_off[mi][i] = ((ri < cnt_arr[mi]) ? ri : 0) * 256 + 128;
+                        m_off[mi][i] = ((ri < cnt_arr[mi_c + mi]) ? ri : 0) * 256 + 128;
                     }
                 }
             }
@@ -7494,8 +7527,8 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                     const size_t kb_b  = static_cast<size_t>(kb_idx >> 1);
                     const size_t halfb = static_cast<size_t>((kb_idx & 1) << 3);
                     #pragma unroll
-                    for (int mi = 0; mi < 2; ++mi) {
-                        const uint8_t* mb = q_base[mi] + kb_b * a_kb_stride[mi] + halfb;
+                    for (int mi = 0; mi < STRIPS; ++mi) {
+                        const uint8_t* mb = q_base[mi_c + mi] + kb_b * a_kb_stride[mi_c + mi] + halfb;
                         #pragma unroll
                         for (int i = 0; i < 8; ++i) {
                             const uint8_t* mp = mb + static_cast<size_t>(m_off[mi][i]);
@@ -7516,14 +7549,16 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
             };
 
             constexpr int n_k64 = FF / BK; // 64
-            uint4 a_pf[2];
+            uint4 a_pf[A_PASS];
             uint32_t d0[2], d1[2], d2[2], d3[2];
 
             auto compute_k64_tile_stage = [&]<bool STAGE>(int cur, int nxt) {
                 i8x16_t fa0[2], fa1[2];
                 i8x16_t fb[4];
-                fa0[0] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][ar0][a_ks_off[0]]);
-                fa1[0] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][128 + ar0][a_ks_off[0]]);
+                fa0[0] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][mi_c * 128 + ar0][a_ks_off[0]]);
+                if constexpr (STRIPS == 2) {
+                    fa1[0] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][(mi_c + 1) * 128 + ar0][a_ks_off[0]]);
+                }
                 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
                     const int swz = a_ks_off[ks];
@@ -7534,19 +7569,29 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                     if (ks + 1 < 4) {
                         const int nxt_a = (ks + 1) & 1;
                         const int nswz = a_ks_off[ks + 1];
-                        fa0[nxt_a] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][ar0][nswz]);
-                        fa1[nxt_a] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][128 + ar0][nswz]);
+                        fa0[nxt_a] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][mi_c * 128 + ar0][nswz]);
+                        if constexpr (STRIPS == 2) {
+                            fa1[nxt_a] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][(mi_c + 1) * 128 + ar0][nswz]);
+                        }
                     }
                     auto run_ks = [&]<int KS>() {
                         constexpr int A_SLOT = KS & 1;
                         wacc[0][0] = exl3_wmma_iu8_db_bank_free<0, 0, A_SLOT, 0>(fa0[A_SLOT], fb[0], wacc[0][0]);
-                        wacc[1][0] = exl3_wmma_iu8_db_bank_free<1, 0, A_SLOT, 0>(fa1[A_SLOT], fb[0], wacc[1][0]);
+                        if constexpr (STRIPS == 2) {
+                            wacc[1][0] = exl3_wmma_iu8_db_bank_free<1, 0, A_SLOT, 0>(fa1[A_SLOT], fb[0], wacc[1][0]);
+                        }
                         wacc[0][1] = exl3_wmma_iu8_db_bank_free<0, 1, A_SLOT, 1>(fa0[A_SLOT], fb[1], wacc[0][1]);
-                        wacc[1][1] = exl3_wmma_iu8_db_bank_free<1, 1, A_SLOT, 1>(fa1[A_SLOT], fb[1], wacc[1][1]);
+                        if constexpr (STRIPS == 2) {
+                            wacc[1][1] = exl3_wmma_iu8_db_bank_free<1, 1, A_SLOT, 1>(fa1[A_SLOT], fb[1], wacc[1][1]);
+                        }
                         wacc[0][2] = exl3_wmma_iu8_db_bank_free<0, 2, A_SLOT, 2>(fa0[A_SLOT], fb[2], wacc[0][2]);
-                        wacc[1][2] = exl3_wmma_iu8_db_bank_free<1, 2, A_SLOT, 2>(fa1[A_SLOT], fb[2], wacc[1][2]);
+                        if constexpr (STRIPS == 2) {
+                            wacc[1][2] = exl3_wmma_iu8_db_bank_free<1, 2, A_SLOT, 2>(fa1[A_SLOT], fb[2], wacc[1][2]);
+                        }
                         wacc[0][3] = exl3_wmma_iu8_db_bank_free<0, 3, A_SLOT, 3>(fa0[A_SLOT], fb[3], wacc[0][3]);
-                        wacc[1][3] = exl3_wmma_iu8_db_bank_free<1, 3, A_SLOT, 3>(fa1[A_SLOT], fb[3], wacc[1][3]);
+                        if constexpr (STRIPS == 2) {
+                            wacc[1][3] = exl3_wmma_iu8_db_bank_free<1, 3, A_SLOT, 3>(fa1[A_SLOT], fb[3], wacc[1][3]);
+                        }
                     };
                     if (ks == 0) run_ks.template operator()<0>();
                     else if (ks == 1) run_ks.template operator()<1>();
@@ -7604,30 +7649,37 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                 sw_sv3 = EXL3_MUL1_SW_U8_F32 * __high2float(s1);
             }
 
+            // Two passes over the 128x128 int32 tile, one per 128-row slot (BM=256). At 512t every
+            // wave writes both of its strips (pass p == strip); at 1024t only the waves whose slot
+            // mi_c == p write (STRIPS == 1). Readers and writers of both passes share every barrier.
             #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-                const int m_cnt = cnt_arr[mi];
+            for (int p = 0; p < 2; ++p) {
+                const int m_cnt = cnt_arr[p];
                 if (m_cnt <= 0) break;
-                #pragma unroll
-                for (int ni = 0; ni < 4; ++ni) {
-                    const int c = warp_n * 64 + ni * 16 + l16;
+                constexpr int kAcc = (STRIPS == 2) ? 1 : 0;       // accumulator strip index is p (512t) or 0 (1024t)
+                const bool writer = (STRIPS == 2) || (mi_c == p);
+                if (writer) {
                     #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const int r = warp_m * 16 + wmma_acc_row(i, hi);
-                        if constexpr (PER_KB) {
-                            smem.ep[r][c] = __builtin_bit_cast(int32_t, facc[mi][ni][i]);
-                        } else {
-                            smem.ep[r][c] = wacc[mi][ni][i];
+                    for (int ni = 0; ni < 4; ++ni) {
+                        const int c = warp_n * 64 + ni * 16 + l16;
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const int r = (warp_m & 7) * 16 + wmma_acc_row(i, hi);
+                            if constexpr (PER_KB) {
+                                smem.ep[r][c] = __builtin_bit_cast(int32_t, facc[kAcc * p][ni][i]);
+                            } else {
+                                smem.ep[r][c] = wacc[kAcc * p][ni][i];
+                            }
                         }
                     }
                 }
                 cta_lds_barrier();
 
                 #pragma unroll
-                for (int rr = 0; rr < 8; ++rr) {
-                    const int ep_r = warp_id * 8 + rr;
+                for (int rr = 0; rr < EP_RW; ++rr) {
+                    const int ep_r = warp_id * EP_RW + rr;
                     if (ep_r < m_cnt) {
-                        const int pair_w = uniq_pairs[(u + mi) * tile_m + ep_r];
+                        const int pair_w = uniq_pairs[(u + p) * tile_m + ep_r];
                         // PER_KB already folded every half-slot's own s_x and zero-point
                         // correction into facc, so the epilogue applies only SW (and svh).
                         float sx = 1.0f;
@@ -7636,7 +7688,7 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                             const float4 q = *reinterpret_cast<const float4*>(&smem.ep[ep_r][col4]);
                             v0 = q.x; v1 = q.y; v2 = q.z; v3 = q.w;
                         } else {
-                            const uint8_t* row0 = q_base[mi] + static_cast<size_t>(ep_r) * 256ULL;
+                            const uint8_t* row0 = q_base[p] + static_cast<size_t>(ep_r) * 256ULL;
                             sx = __ldg(reinterpret_cast<const float*>(row0 + 128));
                             const int32_t rs = __ldg(reinterpret_cast<const int32_t*>(row0 + 132));
                             const int4 q = *reinterpret_cast<const int4*>(&smem.ep[ep_r][col4]);
@@ -7682,7 +7734,7 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                         }
                     }
                 }
-                if (mi == 0 && cnt_arr[1] > 0) cta_lds_barrier();
+                if (p == 0 && cnt_arr[1] > 0) cta_lds_barrier();
             }
         }
         if (u_raw + static_cast<int>(gridDim.y) < n_uniq) cta_lds_barrier();
@@ -7759,7 +7811,7 @@ bool launch_exl3_moe_w2_iu8_bm256(
 
     const dim3 g_grid(L >> 7, static_cast<unsigned>(grid_u));
     const auto launch_gemm = [&]<bool INTERLEAVE, bool PER_KB>() {
-        exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB><<<g_grid, 512, 0, stream>>>(
+        exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB><<<g_grid, PER_KB ? 1024 : 512, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(a1_blk_inplace),
             num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
             experts_dev, expert_stride, off_w2_trellis, off_w2_svh,

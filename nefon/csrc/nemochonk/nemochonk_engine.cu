@@ -141,6 +141,74 @@ bool launch_exl3_prefill_multi_4out_bf16(
     int M,
     cudaStream_t stream);
 
+// W54B L7a, csrc/exl3_sm86/moe_trellis_verify.cu: fused per-output WHT-128 input rotation
+// (shared f32 x, per-output suh) + per-row INT8 quantization, emitting the {x_q, s_x,
+// row_sum} triple consumed by the MR-WHT IU8 prefill GEMMs.  Returns false without
+// launching anything when the shape is not supported.
+bool launch_wht128_in_multi_f32_shared_x_i8(
+    const float* x_f32,
+    const half* const* suh_ptrs,
+    int8_t* const* x_q_ptrs,
+    float* const* s_x_ptrs,
+    int32_t* const* row_sum_ptrs,
+    int count,
+    int M,
+    int K,
+    cudaStream_t stream);
+
+// W54B L7a, csrc/exl3_sm86/gemm_trellis_prefill.cu: prequantized-INT8 twin of
+// launch_exl3_prefill_multi_4out_bf16().  Unlike that entry point this one NEVER falls
+// back to the FP16 db_bm256 path internally: it returns false (having launched nothing)
+// whenever the IU8 route is unavailable, which is what makes it safe to call during
+// HIP-graph capture -- the eligibility decision is taken fully on the host, so no kernel
+// in the captured graph can observe a nullptr IU8 weight view.  Like the FP16 overload it
+// consumes the pending nefon_exl3_prefill_multi_request_reverse_m() request on entry.
+bool launch_exl3_prefill_multi_4out_bf16_prequant_i8(
+    const int8_t* const* x_q_ptrs,
+    const float* const* s_x_ptrs,
+    const int32_t* const* row_sum_ptrs,
+    const Exl3Linear* const* weights,
+    float* const* y_f32_ptrs,
+    uint16_t* const* y_bf16_ptrs,
+    const int* y_row_strides,
+    int count,
+    int M,
+    cudaStream_t stream);
+
+// W54B L7b, csrc/exl3_sm86/gemm_trellis_prefill.cu: device/shape eligibility of the MR-WHT
+// IU8 prefill GEMM (the same check launch_linear applies before its fused-IU8 route) and the
+// single-weight prequantized GEMM consuming an {x_q, s_x, row_sum} triple.
+bool exl3_mr_wht_i8_prefill_eligible(const Exl3Linear& w, int M, size_t scratch_bytes) noexcept;
+bool launch_exl3_linear_prefill_budget_prequant_i8(
+    const int8_t* x_q_i8,
+    const float* s_x,
+    const int32_t* row_sum_xq,
+    const Exl3Linear& w,
+    float* y_f32,
+    half* y_f16,
+    int M,
+    cudaStream_t stream,
+    int y_row_stride);
+
+// W54B L7b, csrc/nemochonk/nemochonk_gdp_wy_wmma.cu: fused Mamba-2 z-gate + per-head RMSNorm +
+// gdp_wo WHT-128 -> INT8. Declared here because the WY header is owned elsewhere.
+namespace nemochonk {
+namespace gdp_wy_wmma {
+bool launch_gdp_wo_fused_gate_norm_wht128_i8(
+    float* out_f32,
+    const float* z_gate_f32,
+    const float* o_norm_w,
+    const void* suh_f16,
+    int8_t* x_q_i8,
+    float* s_x,
+    int32_t* row_sum_xq,
+    int M,
+    int V_HEADS,
+    float norm_eps,
+    GdpWyWmmaStream_t stream) noexcept;
+}  // namespace gdp_wy_wmma
+}  // namespace nemochonk
+
 // W37-2B F4 Step A: fused RMSNorm + EXL3 routed_up linear epilogue (moe_trellis_verify.cu).
 bool launch_exl3_rmsnorm_linear_f32(
     const float* x_in_f32, const float* norm_w_f32, float eps,
@@ -2872,6 +2940,16 @@ inline bool try_launch_opus_k3_direct_i8_relu2(
     int8_t*  x_q_i8     = reinterpret_cast<int8_t*>(base);
     float*   s_x        = reinterpret_cast<float*>(base + xq_bytes);
     int32_t* row_sum_xq = reinterpret_cast<int32_t*>(base + xq_bytes + sx_bytes);
+
+    // Pre-flight check: decline before launching K3 quant if the W1 IU8 GEMM is ineligible.
+    if (!hf::exl3_mr_wht_i8_prefill_eligible(w1, M, static_cast<size_t>(-1)) ||
+        (reinterpret_cast<uintptr_t>(x_q_i8) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(a1_rot_out) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(w2.suh) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(s_x) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(row_sum_xq) & 3u) != 0u) {
+        return false;
+    }
 
     hf::nemochonk::opus_k3::OpusK3Fp24ToI8Params kp{};
     kp.streams_hi = streams_hi;
@@ -18428,30 +18506,83 @@ void NemoChonkEngine::run_mixer(
                         const size_t avail_after_pad = (avail_sc_pre > sc_pad) ? (avail_sc_pre - sc_pad) : 0ULL;
                         const size_t bytes_per_c16 = size_t(V_H) * gdp_wy_wmma::kTSlotBytes;
                         const size_t max_c16_slices = (bytes_per_c16 > 0) ? (avail_after_pad / bytes_per_c16) : 0ULL;
-                        if (all_x_bytes <= (48ULL << 20) && all_x_bytes <= avail_sc_pre &&
-                            wy_need > 0 && max_c16_slices >= 2) {
-                            half* x_rot_all = reinterpret_cast<half*>(d_scratch_bf16_);
-                            const int in_warps = M * (H >> 7);
-                            gdp_4out_wht128_rotate_4_f32_to_f16_kernel<<<(in_warps + 7) / 8, 256, 0, stream_>>>(
-                                d_mixed_, ws[0]->suh, ws[1]->suh, ws[2]->suh, ws[3]->suh,
-                                x_rot_all, M, H);
-                            HF_CUDA_CHECK(cudaPeekAtLastError());
-                            const half* x_ptrs[4] = {
-                                x_rot_all,
-                                x_rot_all + one_x_elems,
-                                x_rot_all + 2ULL * one_x_elems,
-                                x_rot_all + 3ULL * one_x_elems,
-                            };
+                        static const bool mr_wht_i8_on = []() {
+                            const char* s = std::getenv("NEFON_EXL3_MR_WHT_I8");
+                            return (s && s[0] != '\0' && s[0] != '0');
+                        }();
+                        static const int hip_db_mode = []() {
+                            const char* s = std::getenv("HF_EXL3_HIP_DB");
+                            return s ? std::atoi(s) : 200;
+                        }();
+                        const size_t i8_rows_b = (one_x_elems * sizeof(int8_t) + 255ULL) & ~255ULL;
+                        const size_t i8_aux_b  = ((size_t(M) * 4ULL) + 255ULL) & ~255ULL;
+                        const size_t i8_per_u  = i8_rows_b + 2ULL * i8_aux_b;
+                        const size_t all_i8_b  = 4ULL * i8_per_u;
+                        const bool fp16_fits = (all_x_bytes <= (48ULL << 20) && all_x_bytes <= avail_sc_pre);
+                        const bool i8_fits = mr_wht_i8_on && hip_db_mode > 0 &&
+                            all_i8_b <= (48ULL << 20) && all_i8_b <= avail_after_pad;
+                        if ((fp16_fits || i8_fits) && wy_need > 0 && max_c16_slices >= 2) {
                             uint16_t* qkv_bf16 = reinterpret_cast<uint16_t*>(d_buf_qkv_);
                             float* ys_f32[4] = {nullptr, nullptr, nullptr, d_buf_zgate_};
                             uint16_t* ys_bf16[4] = {qkv_bf16 + q_dim, qkv_bf16 + q_dim + k_dim, qkv_bf16, nullptr};
-                            bf16_dispatched = hf::launch_exl3_prefill_multi_4out_bf16(
-                                x_ptrs, ws, ys_f32, ys_bf16, strides, 4, M, stream_);
-                            if (bf16_dispatched) {
-                                gdp_qkv_is_bf16 = true;
-                            } else if (M > 128) {
-                                // launch_exl3_prefill_multi_4out_impl consumes rev_m on entry; re-arm for fallback.
-                                hf::nefon_exl3_prefill_multi_request_reverse_m(true);
+                            // ---- W54B L7a: direct INT8 (MR-WHT IU8) route, tried before FP16 x_rot ----
+                            // The FP16 route stages 4 * M * H halves (48 MiB at M=2048, H=3072) and then
+                            // lets launch_exl3_prefill_multi_4out_bf16() pick IU8 vs FP16 *inside* the
+                            // launcher, which is exactly the nullptr-IU8-view trap under HIP-graph
+                            // capture.  The prequant twin decides on the host and launches nothing when
+                            // IU8 is unavailable, and its staging is int8 + per-row scale + per-row sum
+                            // (24.06 MiB at the same shape, -24 MiB) with no FP16 x_rot HBM round-trip.
+                            // Env parse mirrors gemm_trellis_prefill.cu (NEFON_EXL3_MR_WHT_I8, HF_EXL3_HIP_DB).
+                            if (i8_fits) {
+                                // sc_aln is the 16B-aligned scratch base; prequant_i8 requires
+                                // ((uintptr_t)x_q_ptrs[i] & 15) == 0 and i8_per_u is a multiple of 256.
+                                int8_t* const i8_base = reinterpret_cast<int8_t*>(sc_aln);
+                                int8_t*  xq_p[4];
+                                float*   sx_p[4];
+                                int32_t* rs_p[4];
+                                for (int u = 0; u < 4; ++u) {
+                                    int8_t* const u_base = i8_base + size_t(u) * i8_per_u;
+                                    xq_p[u] = u_base;
+                                    sx_p[u] = reinterpret_cast<float*>(u_base + i8_rows_b);
+                                    rs_p[u] = reinterpret_cast<int32_t*>(u_base + i8_rows_b + i8_aux_b);
+                                }
+                                const half* suh_p[4] = {
+                                    ws[0]->suh, ws[1]->suh, ws[2]->suh, ws[3]->suh,
+                                };
+                                if (hf::launch_wht128_in_multi_f32_shared_x_i8(
+                                        d_mixed_, suh_p, xq_p, sx_p, rs_p, 4, M, H, stream_)) {
+                                    HF_CUDA_CHECK(cudaPeekAtLastError());
+                                    bf16_dispatched = hf::launch_exl3_prefill_multi_4out_bf16_prequant_i8(
+                                        xq_p, sx_p, rs_p, ws, ys_f32, ys_bf16, strides, 4, M, stream_);
+                                    if (bf16_dispatched) {
+                                        gdp_qkv_is_bf16 = true;
+                                    } else if (M > 128) {
+                                        // prequant_i8 consumes rev_m on entry; re-arm for the FP16 retry.
+                                        hf::nefon_exl3_prefill_multi_request_reverse_m(true);
+                                    }
+                                }
+                            }
+                            if (!bf16_dispatched && fp16_fits) {
+                                half* x_rot_all = reinterpret_cast<half*>(d_scratch_bf16_);
+                                const int in_warps = M * (H >> 7);
+                                gdp_4out_wht128_rotate_4_f32_to_f16_kernel<<<(in_warps + 7) / 8, 256, 0, stream_>>>(
+                                    d_mixed_, ws[0]->suh, ws[1]->suh, ws[2]->suh, ws[3]->suh,
+                                    x_rot_all, M, H);
+                                HF_CUDA_CHECK(cudaPeekAtLastError());
+                                const half* x_ptrs[4] = {
+                                    x_rot_all,
+                                    x_rot_all + one_x_elems,
+                                    x_rot_all + 2ULL * one_x_elems,
+                                    x_rot_all + 3ULL * one_x_elems,
+                                };
+                                bf16_dispatched = hf::launch_exl3_prefill_multi_4out_bf16(
+                                    x_ptrs, ws, ys_f32, ys_bf16, strides, 4, M, stream_);
+                                if (bf16_dispatched) {
+                                    gdp_qkv_is_bf16 = true;
+                                } else if (M > 128) {
+                                    // launch_exl3_prefill_multi_4out_impl consumes rev_m on entry; re-arm for fallback.
+                                    hf::nefon_exl3_prefill_multi_request_reverse_m(true);
+                                }
                             }
                         }
                     }
@@ -18554,6 +18685,37 @@ void NemoChonkEngine::run_mixer(
         const float cder_ratio = (gdp_cder_mode_ == 1 && total_pos_for_cder > 262144)
             ? (262144.0f / static_cast<float>(total_pos_for_cder))
             : 1.0f;
+
+        // ---- W54B L7b (NEFON_GDP_WO_FUSED_I8, opt-in, default 0): fused z-gate + per-head
+        // RMSNorm + gdp_wo WHT-128 -> INT8, replacing launch_gdp_mamba2_gate_and_norm and the
+        // gdp_wo IU8 quant kernel. Decided once here: with the flag on, the fused WY pipeline
+        // below skips its own gate+norm so the whole-M pass after the recurrence sees the raw
+        // recurrent output. Every declined step falls back to the legacy chain, and the fused
+        // kernel writes the exact v2 row into d_buf_gdp_out_ before the GEMM is attempted.
+        // Needs NEFON_EXL3_MR_WHT_I8=1 as well: the result is bit-identical to launch_linear's
+        // own IU8 route (same WHT butterfly, same FP16-rounded absmax/127 contract, same GEMM).
+        static const bool wo_fused_i8_env = resolve_bool_env("NEFON_GDP_WO_FUSED_I8", false);
+        static const bool wo_mr_wht_i8_env = []() {
+            const char* s = std::getenv("NEFON_EXL3_MR_WHT_I8");
+            return (s && s[0] != '\0' && s[0] != '0');
+        }();
+        const int wo_row_cols = V_H * DV;
+        const size_t wo_avail_sc_bytes = scratch_bf16_elems_ * sizeof(__nv_bfloat16);
+        const bool wo_fused_i8_on =
+            wo_fused_i8_env && wo_mr_wht_i8_env && !gdp_use_v4_m2_lane && d_batch_pkt == nullptr &&
+            !kv_prefetch_active_ && d_scratch_bf16_ != nullptr &&
+            d_buf_gdp_out_ != nullptr && d_buf_zgate_ != nullptr && d_sublayer_y_ != nullptr &&
+            ((reinterpret_cast<uintptr_t>(d_sublayer_y_) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(d_buf_gdp_out_) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(d_buf_zgate_) & 15u) == 0u) &&
+            (bw.gdp_o_norm == nullptr || (reinterpret_cast<uintptr_t>(bw.gdp_o_norm) & 15u) == 0u) &&
+            M >= 256 && DV == 64 && (wo_row_cols & 127) == 0 && wo_row_cols <= 2048 &&
+            bw.gdp_wo.is_exl3 && bw.gdp_wo.exl3.suh != nullptr &&
+            ((reinterpret_cast<uintptr_t>(bw.gdp_wo.exl3.suh) & 7u) == 0u) &&
+            bw.gdp_wo.exl3.in_features == wo_row_cols &&
+            (bw.gdp_wo.exl3.out_features & 127) == 0 &&
+            hf::exl3_mr_wht_i8_prefill_eligible(bw.gdp_wo.exl3, M, wo_avail_sc_bytes);
+        bool wo_prequant_gem = false;
 
         if (d_batch_pkt != nullptr) {
             BatchGdpDeltaOut layer_delta{};
@@ -18752,8 +18914,12 @@ void NemoChonkEngine::run_mixer(
                             fa.decay_lower_bound     = cfg_.gdp_decay_lower_bound;
                             fa.decay_shift    = gdp_decay_shift_;
                             fa.gdp_cder_ratio = cder_ratio;
-                            fa.z_gate_f32     = d_buf_zgate_ + size_t(off) * size_t(V_H) * size_t(DV);
-                            fa.o_norm_w       = bw.gdp_o_norm;
+                            // W54B L7b: leave the recurrent output ungated when the fused
+                            // gate+norm+WHT->INT8 pass runs after the loop.
+                            fa.z_gate_f32     = wo_fused_i8_on
+                                ? nullptr
+                                : (d_buf_zgate_ + size_t(off) * size_t(V_H) * size_t(DV));
+                            fa.o_norm_w       = wo_fused_i8_on ? nullptr : bw.gdp_o_norm;
                             fa.norm_eps       = cfg_.norm_eps;
                             fa.update_conv_state = true; // the next slice continues from this one's last 3 rows
                             fa.T_scratch      = reinterpret_cast<float*>(sc_aln);
@@ -18822,12 +18988,41 @@ void NemoChonkEngine::run_mixer(
                     ssm_hist, eff_ssm_stride, d_gdp_ring_slot_, gdp_ring_slots_);
             }
             if (prof_chunk_active_) prof_mark(kProfGdpRecurrence);
-            if (!wy_wmma_fuse_all) {
+            bool wo_gate_norm_done = wy_wmma_fuse_all && !wo_fused_i8_on;
+            if (!wo_gate_norm_done && wo_fused_i8_on && d_scratch_bf16_ != nullptr &&
+                !kv_prefetch_active_) {
+                // W54B L7b: one fused pass = launch_gdp_mamba2_gate_and_norm + the gdp_wo IU8
+                // quant kernel. The INT8 triple is carved from the start of d_scratch_bf16_
+                // (dead after the recurrence; launch_linear only reuses it afterwards).
+                const size_t wo_xq_bytes =
+                    (static_cast<size_t>(M) * static_cast<size_t>(wo_row_cols) + 255ULL) & ~255ULL;
+                const size_t wo_aux_bytes = (static_cast<size_t>(M) * sizeof(float) + 255ULL) & ~255ULL;
+                const size_t wo_need_bytes = wo_xq_bytes + 2ULL * wo_aux_bytes + 16ULL;
+                if (wo_need_bytes <= scratch_bf16_elems_ * sizeof(__nv_bfloat16)) {
+                    uint8_t* const wo_base = reinterpret_cast<uint8_t*>(
+                        (reinterpret_cast<uintptr_t>(d_scratch_bf16_) + 15ULL) & ~uintptr_t(15ULL));
+                    int8_t* const wo_xq = reinterpret_cast<int8_t*>(wo_base);
+                    float* const wo_sx = reinterpret_cast<float*>(wo_base + wo_xq_bytes);
+                    int32_t* const wo_rsq =
+                        reinterpret_cast<int32_t*>(wo_base + wo_xq_bytes + wo_aux_bytes);
+                    if (gdp_wy_wmma::launch_gdp_wo_fused_gate_norm_wht128_i8(
+                            d_buf_gdp_out_, d_buf_zgate_, bw.gdp_o_norm, bw.gdp_wo.exl3.suh,
+                            wo_xq, wo_sx, wo_rsq, M, V_H, cfg_.norm_eps, stream_)) {
+                        wo_gate_norm_done = true;  // exact v2 row now in d_buf_gdp_out_
+                        wo_prequant_gem = hf::launch_exl3_linear_prefill_budget_prequant_i8(
+                            wo_xq, wo_sx, wo_rsq, bw.gdp_wo.exl3, d_sublayer_y_, nullptr, M,
+                            stream_, 0);
+                    }
+                }
+            }
+            if (!wo_gate_norm_done) {
                 launch_gdp_mamba2_gate_and_norm(d_buf_gdp_out_, d_buf_zgate_, bw.gdp_o_norm, M, V_H, DV, cfg_.norm_eps, stream_);
             }
             if (prof_chunk_active_) prof_mark(kProfGdpGateNorm);
         }
-        launch_linear(bw.gdp_wo, d_buf_gdp_out_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
+        if (!wo_prequant_gem) {
+            launch_linear(bw.gdp_wo, d_buf_gdp_out_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_);
+        }
         apply_runtime_lora_if_targeted(bw.lora_slot_gdp_wo, d_buf_gdp_out_, d_sublayer_y_, M, V_H * DV, H);
         if (prof_chunk_active_) prof_mark(kProfDense);
         return;
@@ -22605,6 +22800,19 @@ void NemoChonkEngine::run_block_superbatch(
     bool* did_fuse_next_read)
 {
     if (did_fuse_next_read) *did_fuse_next_read = false;
+    // W54B L8b (NEFON_DSA_MOE_STEP24_GRAPHS): requested-but-unwired guard. The Step 2-4
+    // HIP-graph capture is not part of this build; say so once instead of silently running
+    // the eager path under an "enabled" flag.
+    static const bool w54b_step24_req = resolve_bool_env("NEFON_DSA_MOE_STEP24_GRAPHS", false);
+    if (w54b_step24_req) {
+        static std::atomic<bool> w54b_step24_warned{false};
+        if (!w54b_step24_warned.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr,
+                "[nemochonk] WARNING: NEFON_DSA_MOE_STEP24_GRAPHS=1 requested, but the Step 2-4 "
+                "HIP-graph capture is not wired in this build (no-op, eager Step 2-4 path)\n");
+            std::fflush(stderr);
+        }
+    }
     const bool second_chunk_already_read = sb_second_chunk_ready_;
     sb_second_chunk_ready_ = false;
     const auto& bw = blocks_[b];
@@ -23427,18 +23635,44 @@ void NemoChonkEngine::run_block_superbatch(
                 const size_t routed_off = (step4_sc_avail - wide_h_m) & ~255ULL;
                 routed_out_wide = reinterpret_cast<float*>(
                     reinterpret_cast<uint8_t*>(d_scratch_bf16_) + routed_off);
-                const bool k3_hoist_ok =
+                const bool shexp_pair_shape_ok =
                     (bw.shexp_w1.exl3.in_features & 127) == 0 && (bw.shexp_w1.exl3.out_features & 127) == 0 &&
                     (bw.shexp_w2.exl3.in_features == bw.shexp_w1.exl3.out_features) &&
                     (bw.shexp_w2.exl3.out_features & 127) == 0 &&
                     bw.shexp_w1.exl3.suh != nullptr && bw.shexp_w1.exl3.svh != nullptr &&
-                    bw.shexp_w2.exl3.suh != nullptr && bw.shexp_w2.exl3.svh != nullptr &&
+                    bw.shexp_w2.exl3.suh != nullptr && bw.shexp_w2.exl3.svh != nullptr;
+                // ---- W54B L9a: Opus-K3 Direct-INT8 shortcut for the balanced hoist chunks ----
+                // Fuses wr_read + RMSNorm + WHT-128 + per-row INT8 quant + the w1 GEMM +
+                // clamped-relu2 + the w2-side WHT-128 rotation, so the FP16 x_rot_wide staging in
+                // d_shared_big_ (mh * H halves, written then re-read every chunk of every block)
+                // and the separate quant_i8_only launch both disappear.  a1_rot + the INT8 triple
+                // live strictly below routed_out_wide (budget = routed_off; tight_fits() guarantees
+                // routed_off >= a1_off, while Direct-I8 additionally requires
+                // a1_off + i8_total + 4096 <= routed_off, leaving routed_off - a1_off - i8_total
+                // for w2 scratch).  Returns false with nothing outside scratch
+                // written -- in particular d_shared_big_ untouched -- whenever
+                // NEFON_OPUS_K3_DIRECT_I8=0, the streams are FP32, or the shape is ineligible, so
+                // the exact FP16 route below stays bit-identical and remains the default.
+                const bool k3_i8_hoist_ok =
+                    shexp_pair_shape_ok &&
+                    try_launch_exl3_ffn_k3_direct_i8(
+                        d_streams_hi_, d_streams_lo_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
+                        bw.shexp_w1.exl3, bw.shexp_w2.exl3, d_shared_big_,
+                        mh, H, R_RES, cfg_.norm_eps, cfg_.squared_relu_tanh_clamp_scale,
+                        d_scratch_bf16_, routed_off, stream_);
+                const bool k3_hoist_ok =
+                    !k3_i8_hoist_ok && shexp_pair_shape_ok &&
                     try_launch_opus_k3_wide_res_wht128(
                         d_streams_, d_streams_hi_, d_streams_lo_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
                         bw.shexp_w1.exl3.suh, reinterpret_cast<half*>(d_shared_big_),
                         /*x_norm_out=*/nullptr,
                         mh, H, R_RES, cfg_.norm_eps, stream_);
-                if (k3_hoist_ok) {
+                if (k3_i8_hoist_ok) {
+                    if (prof_chunk_active_) prof_mark(kProfNorms);
+                    // No FP16 x_rot region needed: shexp_out_wide takes [0, wide_h) of d_shared_big_,
+                    // which tight_fits() already sized (xb + max(wide_h, wide_sh) <= shared_big_bytes).
+                    shexp_out_wide = d_shared_big_;
+                } else if (k3_hoist_ok) {
                     if (prof_chunk_active_) prof_mark(kProfNorms);
                     const size_t xb_m = x_rot_bytes_for(mh);
                     shexp_out_wide = d_shared_big_ + (xb_m / sizeof(float));
@@ -23481,17 +23715,31 @@ void NemoChonkEngine::run_block_superbatch(
                 shexp_out_wide = shexp_inter_wide;
                 routed_out_wide = ffn_in_wide;
                 half* x_rot_wide = reinterpret_cast<half*>(d_shared_big_);
-                const bool k3_hoist_ok =
+                const bool shexp_pair_shape_ok =
                     (bw.shexp_w1.exl3.in_features & 127) == 0 && (bw.shexp_w1.exl3.out_features & 127) == 0 &&
                     (bw.shexp_w2.exl3.in_features == bw.shexp_w1.exl3.out_features) &&
                     (bw.shexp_w2.exl3.out_features & 127) == 0 &&
                     bw.shexp_w1.exl3.suh != nullptr && bw.shexp_w1.exl3.svh != nullptr &&
-                    bw.shexp_w2.exl3.suh != nullptr && bw.shexp_w2.exl3.svh != nullptr &&
+                    bw.shexp_w2.exl3.suh != nullptr && bw.shexp_w2.exl3.svh != nullptr;
+                // W54B L9a (legacy layout twin): routed_out_wide lives in d_shared_big_ here, so the
+                // whole step-4 scratch window is free for a1_rot + the INT8 triple.  x_rot_wide is
+                // simply never written when the Direct-INT8 route takes over.
+                const bool k3_i8_hoist_ok =
+                    shexp_pair_shape_ok &&
+                    try_launch_exl3_ffn_k3_direct_i8(
+                        d_streams_hi_, d_streams_lo_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
+                        bw.shexp_w1.exl3, bw.shexp_w2.exl3, shexp_out_wide,
+                        mh, H, R_RES, cfg_.norm_eps, cfg_.squared_relu_tanh_clamp_scale,
+                        d_scratch_bf16_, step4_sc_avail, stream_);
+                const bool k3_hoist_ok =
+                    !k3_i8_hoist_ok && shexp_pair_shape_ok &&
                     try_launch_opus_k3_wide_res_wht128(
                         d_streams_, d_streams_hi_, d_streams_lo_, bw.ffn_conn.read_logit, bw.ffn_conn.norm_w,
                         bw.shexp_w1.exl3.suh, x_rot_wide, /*x_norm_out=*/nullptr,
                         mh, H, R_RES, cfg_.norm_eps, stream_);
-                if (k3_hoist_ok) {
+                if (k3_i8_hoist_ok) {
+                    if (prof_chunk_active_) prof_mark(kProfNorms);
+                } else if (k3_hoist_ok) {
                     if (prof_chunk_active_) prof_mark(kProfNorms);
                     launch_exl3_shexp_from_prerotated(
                         x_rot_wide, bw.shexp_w1.exl3, bw.shexp_w2.exl3, shexp_out_wide, mh,
