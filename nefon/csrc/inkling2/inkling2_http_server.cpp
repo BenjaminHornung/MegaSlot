@@ -1385,18 +1385,22 @@ struct Inkling2HttpServer::BatchScheduler {
                     const bool is_last = (a.prefill_offset + take >= a.job->prompt_ids.size());
                     try {
                         if (is_last && owner.engine_.is_fixed_frame() && take > 1) {
-                            owner.engine_.prefill_slot(
-                                a.slot,
-                                a.job->prompt_ids.data() + a.prefill_offset,
-                                static_cast<int>(take - 1),
-                                nullptr);
+                            const size_t tail_q = (take > 64) ? std::min<size_t>(256, std::max<size_t>(64, take / 2)) : 1;
+                            const size_t head_take = take - tail_q;
+                            if (head_take > 0) {
+                                owner.engine_.prefill_slot(
+                                    a.slot,
+                                    a.job->prompt_ids.data() + a.prefill_offset,
+                                    static_cast<int>(head_take),
+                                    nullptr);
+                            }
                             owner.handle_fixed_frame_post_prefill(
                                 a.slot, a.job->prompt_ids, a.job->prompt_text,
                                 a.prefix_hit, /*is_cold_or_restored=*/true);
                             owner.engine_.prefill_slot(
                                 a.slot,
-                                a.job->prompt_ids.data() + a.prefill_offset + take - 1,
-                                1,
+                                a.job->prompt_ids.data() + a.prefill_offset + head_take,
+                                static_cast<int>(tail_q),
                                 single_logits.data());
                         } else {
                             owner.engine_.prefill_slot(
@@ -2184,16 +2188,22 @@ size_t Inkling2HttpServer::prefill_with_prefix_cache(
                 }
             }
             if (engine_.is_fixed_frame() && (N - tail_start) > 1) {
-                engine_.forward(prompt_ids.data() + tail_start, int(N - tail_start - 1), nullptr);
                 handle_fixed_frame_post_prefill(0, prompt_ids, prompt_text, start_idx, is_cold_or_restored);
-                engine_.forward(prompt_ids.data() + (N - 1), 1, logits_out);
+                engine_.forward(prompt_ids.data() + tail_start, int(N - tail_start), logits_out);
             } else {
                 engine_.forward(prompt_ids.data() + tail_start, int(N - tail_start), logits_out);
             }
         } else if (engine_.is_fixed_frame() && rem > 1) {
-            engine_.forward(prompt_ids.data() + start_idx, int(rem - 1), nullptr);
+            // Rehydrate [recalled] BEFORE the final question tail (up to 512 tokens, matching
+            // Muse-Glimmer & D-Spark's tap window) so every token of the user's question attends
+            // to the recalled passage across all 48 looped layers and ShortConv states.
+            const size_t tail_q = (rem > 64) ? std::min<size_t>(512, std::max<size_t>(64, rem / 4)) : 1;
+            const size_t head_rem = rem - tail_q;
+            if (head_rem > 0) {
+                engine_.forward(prompt_ids.data() + start_idx, int(head_rem), nullptr);
+            }
             handle_fixed_frame_post_prefill(0, prompt_ids, prompt_text, start_idx, is_cold_or_restored);
-            engine_.forward(prompt_ids.data() + (N - 1), 1, logits_out);
+            engine_.forward(prompt_ids.data() + start_idx + head_rem, int(tail_q), logits_out);
         } else {
             engine_.forward(prompt_ids.data() + start_idx, int(rem), logits_out);
         }
