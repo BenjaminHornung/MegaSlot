@@ -10,14 +10,19 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import hashlib
+import hmac
 import http.client
+from http.cookies import SimpleCookie
 import json
 import mimetypes
 import os
 import re
+import secrets
+import socket
 import ssl
 import subprocess
 import sys
@@ -53,11 +58,70 @@ from studio.attachments import (
     parse_multipart_file,
     process_attachment,
 )
+from studio.artifacts import (
+    ArtifactConflictError,
+    ArtifactNotFoundError,
+    ArtifactTooLargeError,
+    ArtifactValidationError,
+    artifact_to_draft,
+    compute_unified_diff,
+    create_user_edit_version,
+    delete_artifact,
+    get_artifact_detail,
+    get_artifact_raw_bytes,
+    get_artifact_version,
+    list_artifacts,
+    patch_artifact,
+    pin_fence_artifact,
+    scan_message_artifacts,
+)
 from studio.compaction import (
     CompactionManager,
     DEFAULT_COMPACT_TRIGGER_RATIO,
     DEFAULT_COMPACT_TRIGGER_TOKENS,
     DEFAULT_TAIL_ROUNDS,
+)
+from studio.ab_runs import (
+    ABConflictError,
+    ABNotFoundError,
+    ABValidationError,
+    cancel_ab_run,
+    cleanup_stale_ab_runs,
+    create_and_start_ab_run,
+    get_ab_run,
+    get_branch_tree,
+    list_ab_runs,
+    select_ab_winner,
+)
+from studio.bundle import (
+    BundleConflictError,
+    BundleError,
+    BundleNotFoundError,
+    BundleSecurityError,
+    BundleValidationError,
+    create_full_backup,
+    export_chat_bundle,
+    export_project_bundle,
+    import_bundle,
+    list_backups,
+    resolve_backup_path,
+    restore_full_backup,
+)
+from studio.jobs import (
+    JobNotFoundError,
+    JobRevConflictError,
+    JobRunner,
+    JobStateError,
+    JobValidationError,
+    cancel_job,
+    continue_job,
+    enqueue_job,
+    get_job,
+    list_jobs,
+    patch_job,
+    reorder_jobs,
+    retry_job,
+    update_queue_settings,
 )
 from studio.corpus import (
     CANONICAL_CORPUS_TOOLS,
@@ -68,6 +132,10 @@ from studio.corpus import (
 from studio.db import AttachmentLinkConflictError, PlanConflictError, StudioDB, VALID_EFFORTS, VALID_WEB_MODES
 from studio.folder_mount import (
     build_mounted_folders_summary,
+    build_preloaded_folders_block,
+    effective_folder_ctx_max,
+    fits_folder_context,
+    make_folder_id,
     mount_folder_for_chat,
     sync_mounted_folders,
     unmount_folder_for_chat,
@@ -119,6 +187,14 @@ from studio.recall import (
     execute_memory_recall,
 )
 from studio.search import search_chats
+from studio.prompt_suggest import (
+    COMPOSER_AUTOCOMPLETE_SETTING_KEY,
+    DEFAULT_AUTOCOMPLETE_MODE,
+    LocalPromptSuggester,
+    NextPromptSuggester,
+    VALID_AUTOCOMPLETE_MODES,
+    normalize_autocomplete_mode,
+)
 from studio.system_prompt import BASE_PROMPT, CURRENT_PROMPT_VERSION, build_system_content
 from studio.table_engine import (
     CANONICAL_TABLE_TOOLS,
@@ -136,6 +212,70 @@ GPU_BRIDGE_SCRIPT = REPO_ROOT / "scripts" / "win_gpu_telemetry_bridge.py"
 GPU_TELEMETRY_STALE_SEC = 5.0
 GPU_BRIDGE_INTERVAL_SEC = 0.5
 ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _allowed_request_hosts() -> frozenset:
+    raw = os.environ.get("MEGASLOT_ALLOWED_HOSTS", "")
+    if not raw.strip():
+        return ALLOWED_LOOPBACK_HOSTS
+    extra = set()
+    for part in raw.split(","):
+        h = part.strip().lower()
+        if h.startswith("[") and h.endswith("]"):
+            h = h[1:-1]
+        if h:
+            extra.add(h)
+    return ALLOWED_LOOPBACK_HOSTS | frozenset(extra)
+
+
+def _allowed_request_ports(bound_port: int) -> frozenset:
+    ports = {bound_port}
+    raw = os.environ.get("MEGASLOT_ALLOWED_PORTS", "")
+    for part in raw.split(","):
+        s = part.strip()
+        if s.isdigit():
+            p = int(s)
+            if 1 <= p <= 65535:
+                ports.add(p)
+    return frozenset(ports)
+
+
+def _console_public_url() -> str:
+    return os.environ.get("MEGASLOT_CONSOLE_PUBLIC_URL", "").strip().rstrip("/")
+
+
+def _lan_auth_enabled() -> bool:
+    return os.environ.get("MEGASLOT_LAN_AUTH_ENABLED", "0").strip() == "1"
+
+
+def _lan_auth_token() -> str:
+    return os.environ.get("MEGASLOT_LAN_AUTH_TOKEN", "").strip()
+
+
+def _is_loopback_host(host_header: str) -> bool:
+    hostname, _ = _parse_host_header(host_header)
+    return hostname in ALLOWED_LOOPBACK_HOSTS
+
+
+def _extract_cookie_value(cookie_header: str, name: str) -> str:
+    if not cookie_header:
+        return ""
+    try:
+        jar = SimpleCookie()
+        jar.load(cookie_header)
+        morsel = jar.get(name)
+        return str(morsel.value) if morsel is not None else ""
+    except Exception:
+        for part in cookie_header.split(";"):
+            if "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            if k.strip() == name:
+                return v.strip().strip('"')
+        return ""
+
+
+LAN_AUTH_COOKIE_NAME = "megaslot_lan_session"
 
 EFFORT_THINK_BUDGET: Dict[str, Optional[int]] = {
     "none": 1,
@@ -192,10 +332,12 @@ ALLOWED_CHAT_PATCH_FIELDS = frozenset(
         "archived",
         "project_id",
         "compaction_enabled",
+        "lora_adapter",
     }
 )
 ALLOWED_PROJECT_PATCH_FIELDS = frozenset({"name", "description", "pinned_summary"})
 ALLOWED_MEMORY_PATCH_FIELDS = frozenset({"title", "content", "pinned", "entity_key"})
+ALLOWED_PROMPT_PATCH_FIELDS = frozenset({"slug", "title", "body"})
 
 
 def _safe_download_content_type(filename: str, stored_mime: str, kind: str) -> str:
@@ -882,10 +1024,12 @@ def _validate_loopback_request(
     origin_header: Optional[str],
     bound_port: int,
 ) -> Tuple[bool, str]:
+    allowed_hosts = _allowed_request_hosts()
+    allowed_ports = _allowed_request_ports(bound_port)
     hostname, host_port = _parse_host_header(host_header)
-    if hostname not in ALLOWED_LOOPBACK_HOSTS:
+    if hostname not in allowed_hosts:
         return False, f"Forbidden Host: {host_header!r}"
-    if host_port is not None and host_port != bound_port:
+    if host_port is not None and host_port not in allowed_ports:
         return False, f"Host port mismatch: expected {bound_port}, got {host_port}"
 
     if origin_header is not None and origin_header.strip() != "":
@@ -901,10 +1045,10 @@ def _validate_loopback_request(
             return False, f"Malformed Origin: {orig!r}"
         if o_scheme not in ("http", "https"):
             return False, f"Forbidden Origin scheme: {o_scheme!r}"
-        if o_host not in ALLOWED_LOOPBACK_HOSTS:
+        if o_host not in allowed_hosts:
             return False, f"Forbidden Origin host: {o_host!r}"
         eff_port = o_port if o_port is not None else (443 if o_scheme == "https" else 80)
-        if eff_port != bound_port:
+        if eff_port not in allowed_ports:
             return False, f"Forbidden Origin port: {eff_port} (expected {bound_port})"
 
     return True, ""
@@ -1024,6 +1168,126 @@ class GpuBridgeManager:
             pass
 
 
+class ActiveTurnSession:
+    """Server-owned detached generation turn with replayable SSE event log."""
+
+    MAX_EVENTS = 50000
+
+    def __init__(
+        self,
+        *,
+        chat_id: str,
+        assistant_message_id: str,
+        effort_used: str,
+        turn_id: Optional[str] = None,
+        finish_now_event: Optional[threading.Event] = None,
+    ) -> None:
+        self.turn_id = turn_id or uuid.uuid4().hex
+        self.chat_id = str(chat_id)
+        self.assistant_message_id = str(assistant_message_id)
+        self.started_at = time.time()
+        self.effort_used = str(effort_used or "high")
+        self.cancel_event = threading.Event()
+        self.finish_now_event = finish_now_event if finish_now_event is not None else threading.Event()
+        self.done = False
+        self.finished_at: float = 0.0
+        self.cond = threading.Condition(threading.Lock())
+        self.events: deque[Tuple[int, str, Dict[str, Any]]] = deque()
+        self._next_event_id = 1
+        self.active_engine_seq = 0
+        self._sock_lock = threading.Lock()
+        self._active_sock: Optional[Any] = None
+
+    @property
+    def last_event_id(self) -> int:
+        with self.cond:
+            return self._next_event_id - 1
+
+    def emit(self, event: str, data: Dict[str, Any]) -> int:
+        with self.cond:
+            eid = self._next_event_id
+            self._next_event_id += 1
+            if len(self.events) >= self.MAX_EVENTS:
+                # Preserve initial meta event if present so re-attaching clients keep metadata.
+                if len(self.events) > 1 and self.events[0][1] == "meta":
+                    meta_ev = self.events.popleft()
+                    self.events.popleft()
+                    self.events.appendleft(meta_ev)
+                else:
+                    self.events.popleft()
+            self.events.append((eid, event, data))
+            self.cond.notify_all()
+            return eid
+
+    def finish(self) -> None:
+        with self.cond:
+            if not self.done:
+                self.done = True
+                self.finished_at = time.time()
+            self.cond.notify_all()
+
+    def get_events_after(self, after_id: int) -> Tuple[List[Tuple[int, str, Dict[str, Any]]], bool]:
+        target = max(0, int(after_id))
+        with self.cond:
+            batch = [ev for ev in self.events if ev[0] > target]
+            return batch, self.done
+
+    def wait_for_events(
+        self, after_id: int, timeout: float = 15.0
+    ) -> Tuple[List[Tuple[int, str, Dict[str, Any]]], bool]:
+        target = max(0, int(after_id))
+        with self.cond:
+            batch = [ev for ev in self.events if ev[0] > target]
+            if batch or self.done:
+                return batch, self.done
+            self.cond.wait(timeout=timeout)
+            batch = [ev for ev in self.events if ev[0] > target]
+            return batch, self.done
+
+    def set_active_engine_seq(self, seq: int) -> None:
+        with self.cond:
+            self.active_engine_seq = max(0, int(seq or 0))
+
+    def get_active_engine_seq(self) -> int:
+        with self.cond:
+            return int(self.active_engine_seq or 0)
+
+    def set_active_sock(self, sock: Optional[Any]) -> None:
+        with self._sock_lock:
+            self._active_sock = sock
+
+    def abort_active_sock(self) -> None:
+        with self._sock_lock:
+            sock = self._active_sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def to_active_dict(self) -> Dict[str, Any]:
+        with self.cond:
+            return {
+                "turn_id": self.turn_id,
+                "assistant_message_id": self.assistant_message_id,
+                "started_at": self.started_at,
+                "effort_used": self.effort_used,
+                "last_event_id": self._next_event_id - 1,
+            }
+
+    def to_summary(self) -> Dict[str, Any]:
+        with self.cond:
+            return {
+                "turn_id": self.turn_id,
+                "chat_id": self.chat_id,
+                "assistant_message_id": self.assistant_message_id,
+                "started_at": self.started_at,
+                "effort_used": self.effort_used,
+                "last_event_id": self._next_event_id - 1,
+                "done": self.done,
+            }
+
+
 class StudioState:
     """Shared runtime state injected into request handlers."""
 
@@ -1040,6 +1304,8 @@ class StudioState:
         compaction_enabled: bool = True,
         compaction_manager: Optional[CompactionManager] = None,
         titler: Optional[ChatTitler] = None,
+        prompt_suggester: Optional[LocalPromptSuggester] = None,
+        next_suggester: Optional[NextPromptSuggester] = None,
         compact_trigger_ratio: float = DEFAULT_COMPACT_TRIGGER_RATIO,
         compact_trigger_tokens: int = DEFAULT_COMPACT_TRIGGER_TOKENS,
         storage_config_path: Optional[Path] = None,
@@ -1062,13 +1328,23 @@ class StudioState:
         self._live_cache_lock = threading.Lock()
         self._live_cache_ts = 0.0
         self._live_cache_val: Optional[Dict[str, Any]] = None
+        self._adapters_cache_lock = threading.Lock()
+        self._adapters_cache_ts = 0.0
+        self._adapters_cache_val: Optional[Dict[str, Any]] = None
         self._cached_vram_used_gib: Optional[float] = None
         self._cached_vram_total_gib: Optional[float] = None
         self._cached_vision_enabled: bool = bool(vision_passthrough)
         self._cached_ctx_max: int = 0
         self._turn_guard_lock = threading.Lock()
         self._active_turns_by_chat: Dict[str, int] = {}
+        self._active_turn_sessions: Dict[str, ActiveTurnSession] = {}
+        self._recent_turn_sessions: Dict[str, ActiveTurnSession] = {}
+        self._turn_ttl_sec: float = 60.0
         self._persist_finish_events: Dict[str, threading.Event] = {}
+        self._lan_sessions_lock = threading.Lock()
+        self._lan_sessions: Set[str] = set()
+        self._folder_mount_progress_lock = threading.Lock()
+        self._folder_mount_progress: Dict[str, Dict[str, Any]] = {}
         self.compaction_manager = (
             compaction_manager
             if compaction_manager is not None
@@ -1094,10 +1370,202 @@ class StudioState:
                 is_compacting_fn=self.compaction_manager.is_any_active,
             )
         )
+        self.prompt_suggester = (
+            prompt_suggester if prompt_suggester is not None else LocalPromptSuggester(self.db)
+        )
+        self.next_suggester = (
+            next_suggester
+            if next_suggester is not None
+            else NextPromptSuggester(
+                db=self.db,
+                engine_url=self.engine_url,
+                api_key=self.api_key,
+                get_mode_fn=self.get_autocomplete_mode,
+                is_idle_fn=self._is_engine_idle_for_titler,
+                is_compacting_fn=self.compaction_manager.is_any_active,
+                is_persist_active_fn=self._is_persist_turn_active,
+                is_queue_active_fn=self._is_job_queue_active,
+            )
+        )
+        self.job_runner = JobRunner(
+            db=self.db,
+            start_turn_fn=self.start_turn,
+            has_any_active_turn_fn=self.has_any_active_turn,
+            is_compacting_fn=self.compaction_manager.is_any_active,
+            is_engine_ready_fn=self._is_engine_ready_for_queue,
+        )
+        try:
+            cleanup_stale_ab_runs(self.db)
+        except Exception:
+            pass
+
+    def _is_engine_ready_for_queue(self) -> Tuple[bool, bool]:
+        live = self.get_engine_live(force_refresh=True)
+        return bool(live.get("online")), bool(live.get("busy"))
+
+    def start_turn(
+        self,
+        chat_id: str,
+        spec: Dict[str, Any],
+        *,
+        source: str = "http",
+        job_id: Optional[str] = None,
+        edit_user_msg_id: Optional[str] = None,
+        on_finished: Optional[Any] = None,
+    ) -> Tuple[Optional[ActiveTurnSession], int, Optional[Dict[str, Any]]]:
+        """Handler-free turn entry point shared by HTTP send, edit, queue runner, and future A/B arms."""
+        raw_body = dict(spec) if isinstance(spec, dict) else {}
+        if source == "http":
+            # Never allow HTTP callers to spoof internal scheduling/cache-control fields (G1).
+            for internal_k in ("frozen_memory_tail", "suppress_auto_memory", "priority"):
+                raw_body.pop(internal_k, None)
+
+        with self._turn_guard_lock:
+            sess = self._active_turn_sessions.get(chat_id)
+            if (sess is not None and not sess.done) or self._active_turns_by_chat.get(chat_id, 0) > 0:
+                return None, 409, {"error": "Chat already has an active turn"}
+            self._active_turns_by_chat[chat_id] = 1
+
+        self.titler.cancel(chat_id)
+        self.next_suggester.cancel(chat_id, clear_stored=True)
+        err_box: List[Tuple[int, Dict[str, Any]]] = []
+
+        def _sink(code: int, payload: Dict[str, Any]) -> None:
+            err_box.append((int(code), dict(payload)))
+
+        shim = object.__new__(StudioRequestHandler)
+        turn: Optional[ActiveTurnSession] = None
+        try:
+            turn = shim._handle_send_message_guarded(
+                chat_id,
+                raw_body,
+                edit_user_msg_id=edit_user_msg_id,
+                state_override=self,
+                error_sink=_sink,
+                job_id=job_id,
+                source=source,
+                on_finished=on_finished,
+            )
+        except Exception:
+            if turn is None:
+                with self._turn_guard_lock:
+                    rem = self._active_turns_by_chat.get(chat_id, 1) - 1
+                    if rem <= 0:
+                        self._active_turns_by_chat.pop(chat_id, None)
+                    else:
+                        self._active_turns_by_chat[chat_id] = rem
+            raise
+
+        if turn is None:
+            with self._turn_guard_lock:
+                rem = self._active_turns_by_chat.get(chat_id, 1) - 1
+                if rem <= 0:
+                    self._active_turns_by_chat.pop(chat_id, None)
+                else:
+                    self._active_turns_by_chat[chat_id] = rem
+            if err_box:
+                return None, err_box[-1][0], err_box[-1][1]
+            return None, 400, {"error": "Turn could not be started"}
+        return turn, 200, None
+
+    def _prune_recent_turns_locked(self, now: Optional[float] = None) -> None:
+        cur = now if now is not None else time.time()
+        expired = [
+            cid
+            for cid, sess in self._recent_turn_sessions.items()
+            if (cur - (sess.finished_at or sess.started_at)) > self._turn_ttl_sec
+        ]
+        for cid in expired:
+            self._recent_turn_sessions.pop(cid, None)
+
+    def has_active_turn(self, chat_id: str) -> bool:
+        with self._turn_guard_lock:
+            sess = self._active_turn_sessions.get(chat_id)
+            if sess is not None and not sess.done:
+                return True
+            return self._active_turns_by_chat.get(chat_id, 0) > 0
 
     def is_chat_busy(self, chat_id: str) -> bool:
+        return self.has_active_turn(chat_id)
+
+    def attach_turn_session(self, session: ActiveTurnSession) -> None:
         with self._turn_guard_lock:
-            return self._active_turns_by_chat.get(chat_id, 0) > 0
+            self._active_turn_sessions[session.chat_id] = session
+            self._recent_turn_sessions.pop(session.chat_id, None)
+            self._prune_recent_turns_locked()
+
+    def finish_turn_session(self, session: ActiveTurnSession) -> None:
+        session.finish()
+        with self._turn_guard_lock:
+            if self._active_turn_sessions.get(session.chat_id) is session:
+                self._active_turn_sessions.pop(session.chat_id, None)
+            self._recent_turn_sessions[session.chat_id] = session
+            rem = self._active_turns_by_chat.get(session.chat_id, 1) - 1
+            if rem <= 0:
+                self._active_turns_by_chat.pop(session.chat_id, None)
+            else:
+                self._active_turns_by_chat[session.chat_id] = rem
+            self._prune_recent_turns_locked()
+
+    def get_active_turn(self, chat_id: str) -> Optional[ActiveTurnSession]:
+        with self._turn_guard_lock:
+            sess = self._active_turn_sessions.get(chat_id)
+            if sess is not None and not sess.done:
+                return sess
+            return None
+
+    def get_turn_for_stream(self, chat_id: str) -> Optional[ActiveTurnSession]:
+        with self._turn_guard_lock:
+            self._prune_recent_turns_locked()
+            sess = self._active_turn_sessions.get(chat_id)
+            if sess is not None:
+                return sess
+            return self._recent_turn_sessions.get(chat_id)
+
+    def list_active_turns(self) -> List[Dict[str, Any]]:
+        with self._turn_guard_lock:
+            sessions = [s for s in self._active_turn_sessions.values() if not s.done]
+        return [s.to_summary() for s in sessions]
+
+    def stop_turn(self, chat_id: str) -> Tuple[bool, int]:
+        with self._turn_guard_lock:
+            sess = self._active_turn_sessions.get(chat_id)
+        if sess is None or sess.done:
+            return False, 0
+        sess.cancel_event.set()
+        seq_val = sess.get_active_engine_seq()
+        if seq_val > 0:
+            try:
+                self.engine_request_json(
+                    "POST",
+                    "/api/active/abort",
+                    payload={"turn_seq": seq_val},
+                    timeout=1.5,
+                )
+            except Exception:
+                pass
+        sess.abort_active_sock()
+        return True, seq_val
+
+    def create_lan_session(self) -> str:
+        sid = secrets.token_urlsafe(32)
+        with self._lan_sessions_lock:
+            if len(self._lan_sessions) > 256:
+                self._lan_sessions.clear()
+            self._lan_sessions.add(sid)
+        return sid
+
+    def is_valid_lan_session(self, sid: str) -> bool:
+        if not sid:
+            return False
+        with self._lan_sessions_lock:
+            return sid in self._lan_sessions
+
+    def revoke_lan_session(self, sid: str) -> None:
+        if not sid:
+            return
+        with self._lan_sessions_lock:
+            self._lan_sessions.discard(sid)
 
     def register_finish_now_event(self, chat_id: str) -> threading.Event:
         ev = threading.Event()
@@ -1120,7 +1588,53 @@ class StudioState:
 
     def has_any_active_turn(self) -> bool:
         with self._turn_guard_lock:
+            if any(not s.done for s in self._active_turn_sessions.values()):
+                return True
             return any(v > 0 for v in self._active_turns_by_chat.values())
+
+    def get_autocomplete_mode(self) -> str:
+        try:
+            raw = self.db.get_setting(COMPOSER_AUTOCOMPLETE_SETTING_KEY, DEFAULT_AUTOCOMPLETE_MODE)
+        except Exception:
+            return DEFAULT_AUTOCOMPLETE_MODE
+        return normalize_autocomplete_mode(raw, default=DEFAULT_AUTOCOMPLETE_MODE)
+
+    def set_autocomplete_mode(self, mode: str) -> str:
+        clean = str(mode or "").strip().lower()
+        if clean not in VALID_AUTOCOMPLETE_MODES:
+            raise ValueError(f"mode must be one of: {', '.join(VALID_AUTOCOMPLETE_MODES)}")
+        self.db.set_setting(COMPOSER_AUTOCOMPLETE_SETTING_KEY, clean)
+        if clean != "hybrid":
+            self.next_suggester.cancel(clear_stored=True)
+        return clean
+
+    def _is_persist_turn_active(self) -> bool:
+        with self._turn_guard_lock:
+            return any(
+                (not s.done and str(getattr(s, "effort_used", "")).lower() == "persist")
+                for s in self._active_turn_sessions.values()
+            )
+
+    def _is_job_queue_active(self) -> bool:
+        try:
+            if self.db.is_closed():
+                return False
+            conn = self.db._get_conn()
+            row = conn.execute(
+                "SELECT 1 FROM turn_jobs WHERE state = 'running' LIMIT 1"
+            ).fetchone()
+            if row is not None:
+                return True
+            q_row = conn.execute(
+                "SELECT 1 FROM turn_jobs WHERE state = 'queued' LIMIT 1"
+            ).fetchone()
+            if q_row is not None:
+                paused_val = str(self.db.get_setting("queue_paused", "0") or "0").strip().lower()
+                if paused_val not in ("1", "true", "yes", "on"):
+                    return True
+        except Exception:
+            return False
+        return False
 
     def _is_engine_idle_for_titler(self) -> bool:
         if self.has_any_active_turn():
@@ -1407,6 +1921,117 @@ class StudioState:
             out["title_event"] = te
         return out
 
+    def get_adapters(self, timeout: float = 1.5, *, force_refresh: bool = False) -> Dict[str, Any]:
+        """Proxy & cache LoRA adapters from engine GET /v1/models with safe offline fallback."""
+        now = time.monotonic()
+        if not force_refresh:
+            with self._adapters_cache_lock:
+                if self._adapters_cache_val is not None and (now - self._adapters_cache_ts) < 15.0:
+                    return dict(self._adapters_cache_val)
+        status, parsed, _ = self.engine_request_json("GET", "/v1/models", timeout=timeout)
+        adapters: List[str] = []
+        default_model = ""
+        online = False
+        source = "fallback"
+        if 200 <= status < 300 and isinstance(parsed, dict):
+            online = True
+            source = "engine"
+            seen: Set[str] = set()
+
+            def _add_adapter(val: Any) -> None:
+                name = ""
+                if isinstance(val, str):
+                    name = val.strip()
+                elif isinstance(val, dict):
+                    name = str(val.get("id") or val.get("name") or "").strip()
+                if name and name not in seen:
+                    seen.add(name)
+                    adapters.append(name)
+
+            raw_top = parsed.get("adapters") or parsed.get("lora_adapters")
+            if isinstance(raw_top, list):
+                for item in raw_top:
+                    _add_adapter(item)
+            raw_data = parsed.get("data")
+            if isinstance(raw_data, list):
+                for entry in raw_data:
+                    if not isinstance(entry, dict):
+                        continue
+                    eid = str(entry.get("id") or "").strip()
+                    obj_type = str(entry.get("object") or "").strip().lower()
+                    if not default_model and eid and obj_type != "adapter":
+                        default_model = eid
+                    if obj_type == "adapter" or entry.get("is_adapter") is True:
+                        _add_adapter(eid)
+                    sub_adapters = entry.get("adapters") or entry.get("lora_adapters")
+                    if isinstance(sub_adapters, list):
+                        for sa in sub_adapters:
+                            _add_adapter(sa)
+        result: Dict[str, Any] = {
+            "adapters": adapters,
+            "default_model": default_model,
+            "online": online,
+            "source": source,
+        }
+        with self._adapters_cache_lock:
+            self._adapters_cache_ts = time.monotonic()
+            self._adapters_cache_val = dict(result)
+        return result
+
+    def warm_chat_prefix_async(
+        self,
+        *,
+        chat: Dict[str, Any],
+        messages: List[Dict[str, Any]],
+        timeout: float = 2.0,
+    ) -> None:
+        """Best-effort non-blocking POST /api/warm for preloaded folder prefixes."""
+        payload: Dict[str, Any] = {
+            "model": "megaslot",
+            "messages": apply_ephemeral_cache_controls(messages, max_breakpoints=4),
+        }
+        if chat.get("lora_adapter") is not None:
+            payload["lora_adapter"] = str(chat["lora_adapter"])
+
+        def _worker() -> None:
+            try:
+                self.engine_request_json("POST", "/api/warm", payload=payload, timeout=timeout)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+def _serialize_mounted_folders(
+    st: StudioState, chat_id: str, folders: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    ctx_max = effective_folder_ctx_max(int(st._cached_ctx_max or 0))
+    out: List[Dict[str, Any]] = []
+    for f in folders or []:
+        p_str = str(f.get("path") or "")
+        fid = str(f.get("id") or make_folder_id(p_str))
+        fmap = f.get("files") if isinstance(f.get("files"), dict) else {}
+        doc_ids = [
+            str(m["doc_id"])
+            for m in fmap.values()
+            if isinstance(m, dict) and m.get("doc_id")
+        ]
+        t_stats = st.db.get_folder_token_stats(chat_id, doc_ids) if doc_ids else {"est_tokens": 0}
+        est_tok = int(t_stats.get("est_tokens") or 0)
+        out.append(
+            {
+                "id": fid,
+                "path": p_str,
+                "name": Path(p_str).name,
+                "file_count": len(fmap),
+                "preload_full": bool(f.get("preload_full", 0)),
+                "est_tokens": est_tok,
+                "ctx_max": ctx_max,
+                "fits_context": fits_folder_context(est_tok, ctx_max),
+            }
+        )
+    return out
+
 
 class StudioServer(ThreadingHTTPServer):
     daemon_threads = True
@@ -1416,10 +2041,22 @@ class StudioServer(ThreadingHTTPServer):
     def __init__(self, server_address: Tuple[str, int], state: StudioState) -> None:
         self.studio_state = state
         super().__init__(server_address, StudioRequestHandler)
+        try:
+            self.studio_state.job_runner.start()
+        except Exception:
+            pass
 
     def server_close(self) -> None:
         try:
+            self.studio_state.job_runner.stop(timeout=2.0)
+        except Exception:
+            pass
+        try:
             self.studio_state.titler.stop(timeout=1.5)
+        except Exception:
+            pass
+        try:
+            self.studio_state.next_suggester.stop(timeout=1.5)
         except Exception:
             pass
         super().server_close()
@@ -1428,9 +2065,20 @@ class StudioServer(ThreadingHTTPServer):
 _CHAT_ITEM_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)$")
 _CHAT_EXPORT_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/export$")
 _CHAT_MSGS_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/messages$")
+_CHAT_STOP_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/stop$")
+_CHAT_STREAM_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/stream$")
 _CHAT_MSG_EDIT_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/messages/([A-Za-z0-9_-]+)/edit$")
 _CHAT_MSG_VERS_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/messages/([A-Za-z0-9_-]+)/versions$")
+_CHAT_MSG_VER_ONE_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/messages/([A-Za-z0-9_-]+)/versions/(\d+)$")
 _CHAT_MSG_VERS_SELECT_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/messages/([A-Za-z0-9_-]+)/versions/select$")
+_CHAT_TREE_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/tree$")
+_CHAT_AB_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/(?:ab|ab-run|ab-runs)$")
+_AB_ITEM_RE = re.compile(r"^/api/ab/([A-Za-z0-9_-]+)$")
+_AB_CANCEL_RE = re.compile(r"^/api/ab/([A-Za-z0-9_-]+)/cancel$")
+_AB_WINNER_RE = re.compile(r"^/api/ab/([A-Za-z0-9_-]+)/(?:winner|adopt)$")
+_BACKUP_DOWNLOAD_RE = re.compile(r"^/api/backups?/([A-Za-z0-9._-]+)/download$")
+_CHAT_BUNDLE_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/(?:bundle|package)$")
+_PROJ_BUNDLE_RE = re.compile(r"^/api/projects/([A-Za-z0-9_-]+)/(?:bundle|package)$")
 _CHAT_ROLLBACK_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/rollback$")
 _CHAT_FINISH_NOW_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/finish-now$")
 _CHAT_BRANCH_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/branch$")
@@ -1439,9 +2087,22 @@ _CHAT_COMPACTION_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/compaction$")
 _CHAT_ARCHIVE_COMPACT_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/archive/compact$")
 _CHAT_RETITLE_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/retitle$")
 _CHAT_FOLDERS_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/folders$")
+_CHAT_FOLDER_MOUNT_STATUS_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/folders/mount-status$")
+_CHAT_FOLDER_PRELOAD_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/folders/([A-Za-z0-9_-]+)/preload$")
 _CHAT_APPROVE_URL_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/approve-url$")
 _CHAT_TOOLS_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/tools$")
 _CHAT_CORPUS_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/corpus$")
+_CHAT_ARTIFACTS_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/artifacts$")
+_CHAT_ARTIFACT_ITEM_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/artifacts/([A-Za-z0-9_-]+)$")
+_CHAT_ARTIFACT_VER_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/artifacts/([A-Za-z0-9_-]+)/versions/(\d+)$")
+_CHAT_ARTIFACT_VER_RAW_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/artifacts/([A-Za-z0-9_-]+)/versions/(\d+)/raw$")
+_CHAT_ARTIFACT_VERS_POST_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/artifacts/([A-Za-z0-9_-]+)/versions$")
+_CHAT_ARTIFACT_DIFF_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/artifacts/([A-Za-z0-9_-]+)/diff$")
+_CHAT_ARTIFACT_DRAFT_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/artifacts/([A-Za-z0-9_-]+)/to-draft$")
+_CHAT_JOBS_RE = re.compile(r"^/api/chats/([A-Za-z0-9_-]+)/jobs$")
+_JOB_ITEM_RE = re.compile(r"^/api/jobs/([A-Za-z0-9_-]+)$")
+_JOB_ACTION_RE = re.compile(r"^/api/jobs/([A-Za-z0-9_-]+)/(cancel|retry|continue)$")
+_PROMPT_ITEM_RE = re.compile(r"^/api/prompts/([A-Za-z0-9_-]+)$")
 _SYS_PROMPT_SCOPE_NOTE = (
     "Studio Chat only — external engine API (/v1/chat/completions, pi, etc.) is unaffected."
 )
@@ -1557,7 +2218,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         return True, ""
 
     def _health_cors_origin(self) -> Optional[str]:
-        """Allow safe loopback cross-origin read-only probes ONLY on /health (e.g. :4481 Console -> :4482/health)."""
+        """Allow safe cross-origin read-only probes ONLY on /health (e.g. :4481 Console -> :4482/health)."""
         origin_hdr = (self.headers.get("Origin") or "").strip()
         if not origin_hdr:
             return None
@@ -1565,9 +2226,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             parsed = urllib.parse.urlsplit(origin_hdr)
         except ValueError:
             return None
-        if parsed.scheme != "http":
+        if parsed.scheme not in ("http", "https"):
             return None
-        if (parsed.hostname or "").lower() not in ALLOWED_LOOPBACK_HOSTS:
+        if (parsed.hostname or "").lower() not in _allowed_request_hosts():
             return None
         if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
             return None
@@ -1593,7 +2254,29 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/") and sec_fetch_site == "cross-site":
             self._send_json(403, {"error": "Forbidden cross-site API request"}, force_close=True)
             return False
+        if not self._lan_auth_ok(path):
+            return False
         return True
+
+    def _lan_auth_ok(self, path: str) -> bool:
+        if not _lan_auth_enabled():
+            return True
+        if _is_loopback_host(self.headers.get("Host", "")):
+            return True
+        if not path.startswith("/api/") or path in ("/api/auth/login", "/api/auth/logout"):
+            return True
+        expected = _lan_auth_token()
+        if expected:
+            auth_hdr = (self.headers.get("Authorization") or "").strip()
+            if auth_hdr.lower().startswith("bearer "):
+                supplied = auth_hdr[7:].strip()
+                if supplied and hmac.compare_digest(supplied, expected):
+                    return True
+        cookie_val = _extract_cookie_value(self.headers.get("Cookie", ""), LAN_AUTH_COOKIE_NAME)
+        if cookie_val and self._state().is_valid_lan_session(cookie_val):
+            return True
+        self._send_json(401, {"error": "auth_required"}, force_close=True)
+        return False
 
     def _send_common_headers(self, force_close: bool = True) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1631,13 +2314,17 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         status: int,
         payload: Dict[str, Any],
         force_close: bool = True,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        hdrs: Dict[str, str] = {"Cache-Control": "no-store"}
+        if extra_headers:
+            hdrs.update(extra_headers)
         self._send_bytes(
             status,
             "application/json; charset=utf-8",
             body,
-            extra_headers={"Cache-Control": "no-store"},
+            extra_headers=hdrs,
             force_close=force_close,
         )
 
@@ -1670,9 +2357,42 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
 
-    def _send_sse_event(self, event: str, data: Dict[str, Any]) -> None:
-        frame = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
+    def _send_sse_event(self, event: str, data: Dict[str, Any], event_id: Optional[int] = None) -> None:
+        id_line = f"id: {event_id}\n" if event_id is not None else ""
+        frame = f"{id_line}event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
         self._send_chunked_bytes(frame)
+
+    def _stream_turn_session(self, turn: ActiveTurnSession, after_id: int = 0) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Transfer-Encoding", "chunked")
+        self._send_common_headers(force_close=True)
+        try:
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
+
+        last_id = max(0, int(after_id))
+        try:
+            while True:
+                batch, is_done = turn.wait_for_events(last_id, timeout=15.0)
+                for eid, evt_name, evt_data in batch:
+                    self._send_sse_event(evt_name, evt_data, event_id=eid)
+                    last_id = eid
+                if is_done:
+                    tail, _ = turn.get_events_after(last_id)
+                    for eid, evt_name, evt_data in tail:
+                        self._send_sse_event(evt_name, evt_data, event_id=eid)
+                        last_id = eid
+                    break
+                if not batch:
+                    self._send_chunked_bytes(b": keepalive\n\n")
+            self._finish_chunked()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            # Subscriber disconnected; detached turn worker continues undisturbed.
+            return
 
     def _serve_static(self, rel_path: str) -> None:
         static_dir = self._state().static_dir
@@ -1703,6 +2423,25 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             data,
             extra_headers={"Cache-Control": "no-cache"},
         )
+
+    def _read_upload_bytes(self, *, max_bytes: int = 256 * 1024 * 1024) -> Tuple[str, bytes]:
+        """Read raw binary body or multipart/form-data file upload with strict size cap."""
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length") from exc
+        if length <= 0:
+            raise ValueError("Empty upload body")
+        if length > max_bytes:
+            raise ValueError(f"Upload exceeds size limit ({max_bytes} bytes)")
+        raw = self.rfile.read(length)
+        ctype = (self.headers.get("Content-Type") or "").strip()
+        if "multipart/form-data" in ctype.lower():
+            fname, _part_ctype, data = parse_multipart_file(ctype, raw)
+            if not isinstance(data, (bytes, bytearray)):
+                raise ValueError("Invalid multipart file data")
+            return str(fname or "upload"), bytes(data)
+        return "", raw
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         if not self._security_ok():
@@ -1764,8 +2503,51 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     "effort_tool_limits": dict(EFFORT_MAX_TOOL_CALLS),
                     "prompt_version_current": CURRENT_PROMPT_VERSION,
                     "compute_default_enabled": bool(st.enable_compute_by_default),
+                    "console_public_url": _console_public_url(),
+                    "lan_auth_enabled": _lan_auth_enabled(),
+                    "composer_autocomplete": st.get_autocomplete_mode(),
                 },
             )
+            return
+
+        if path == "/api/composer/suggest":
+            ac_mode = st.get_autocomplete_mode()
+            if ac_mode == "off":
+                self._send_json(200, {"suggestion": "", "source": "none", "mode": "off"})
+                return
+            q = (qs.get("q") or [""])[0]
+            chat_id = (qs.get("chat_id") or [""])[0].strip()
+            project_id = (qs.get("project_id") or [""])[0].strip()
+            req_mode = (qs.get("mode") or [""])[0].strip().lower()
+            if req_mode not in ("prefix", "next"):
+                req_mode = "next" if not q else "prefix"
+            if q:
+                st.next_suggester.cancel(chat_id or None)
+            if req_mode == "next" or not q:
+                if ac_mode == "hybrid" and chat_id:
+                    sug = st.next_suggester.get_suggestion(chat_id)
+                    if sug:
+                        self._send_json(200, {"suggestion": sug, "source": "post_turn", "mode": ac_mode})
+                        return
+                self._send_json(200, {"suggestion": "", "source": "none", "mode": ac_mode})
+                return
+            if not project_id and chat_id:
+                try:
+                    c_meta = st.db.get_chat(chat_id, include_messages=False)
+                    if c_meta:
+                        project_id = str(c_meta.get("project_id") or "")
+                except Exception:
+                    project_id = ""
+            suggestion, source = st.prompt_suggester.suggest(q, project_id=project_id)
+            self._send_json(200, {"suggestion": suggestion, "source": source, "mode": ac_mode})
+            return
+
+        if path == "/api/turns/active":
+            self._send_json(200, {"turns": st.list_active_turns()})
+            return
+
+        if path == "/api/jobs":
+            self._send_json(200, list_jobs(st.db))
             return
 
         if path == "/api/mcp/status":
@@ -1913,6 +2695,110 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, st.get_engine_live(since_seq=since_seq))
             return
 
+        if path in ("/api/adapters", "/api/engine/adapters"):
+            force_r = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            self._send_json(200, st.get_adapters(force_refresh=force_r))
+            return
+
+        if path in ("/api/backup/list", "/api/backups"):
+            self._send_json(200, {"backups": list_backups(st.db)})
+            return
+
+        m_bak_dl = _BACKUP_DOWNLOAD_RE.match(path)
+        if m_bak_dl:
+            bname = m_bak_dl.group(1)
+            try:
+                bpath = resolve_backup_path(st.db, bname)
+            except BundleSecurityError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except BundleNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            raw_b = bpath.read_bytes()
+            ctype = "application/zip" if bpath.suffix.lower() == ".zip" else "application/octet-stream"
+            self._send_bytes(
+                200,
+                ctype,
+                raw_b,
+                extra_headers={
+                    "Content-Disposition": f'attachment; filename="{bpath.name}"',
+                    "Cache-Control": "no-store",
+                },
+            )
+            return
+
+        m_chat_bundle = _CHAT_BUNDLE_RE.match(path)
+        if m_chat_bundle:
+            cid = m_chat_bundle.group(1)
+            try:
+                ctype, fname, raw_b = export_chat_bundle(st.db, cid)
+            except BundleNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            self._send_bytes(
+                200,
+                ctype,
+                raw_b,
+                extra_headers={
+                    "Content-Disposition": f'attachment; filename="{fname}"',
+                    "Cache-Control": "no-store",
+                },
+            )
+            return
+
+        m_proj_bundle = _PROJ_BUNDLE_RE.match(path)
+        if m_proj_bundle:
+            pid = m_proj_bundle.group(1)
+            try:
+                ctype, fname, raw_b = export_project_bundle(st.db, pid)
+            except BundleNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            self._send_bytes(
+                200,
+                ctype,
+                raw_b,
+                extra_headers={
+                    "Content-Disposition": f'attachment; filename="{fname}"',
+                    "Cache-Control": "no-store",
+                },
+            )
+            return
+
+        m_tree = _CHAT_TREE_RE.match(path)
+        if m_tree:
+            cid = m_tree.group(1)
+            try:
+                self._send_json(200, get_branch_tree(st.db, cid))
+            except ABNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            return
+
+        m_chat_ab_get = _CHAT_AB_RE.match(path)
+        if m_chat_ab_get:
+            cid = m_chat_ab_get.group(1)
+            if st.db.get_chat(cid, include_messages=False) is None:
+                self._send_json(404, {"error": "Chat not found"})
+                return
+            self._send_json(200, {"runs": list_ab_runs(st.db, chat_id=cid)})
+            return
+
+        m_ab_get = _AB_ITEM_RE.match(path)
+        if m_ab_get:
+            rid = m_ab_get.group(1)
+            try:
+                self._send_json(200, get_ab_run(st.db, rid))
+            except ABNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            return
+
+        if path == "/api/prompts":
+            self._send_json(200, {"prompts": st.db.list_prompt_templates()})
+            return
+
         if path == "/api/projects":
             self._send_json(200, {"projects": st.db.list_projects()})
             return
@@ -1959,7 +2845,50 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             include_archived = qs.get("archived", ["0"])[0] in ("1", "true", "yes")
             project_filter = qs.get("project_id", ["all"])[0]
             chats = st.db.list_chats(q=q, include_archived=include_archived, project_filter=project_filter)
+            for c_row in chats:
+                c_row["has_active_turn"] = st.has_active_turn(str(c_row["id"]))
             self._send_json(200, {"chats": chats, "query": q, "project_id": project_filter})
+            return
+
+        m_folder_status = _CHAT_FOLDER_MOUNT_STATUS_RE.match(path)
+        if m_folder_status:
+            chat_id = m_folder_status.group(1)
+            if st.db.get_chat(chat_id, include_messages=False) is None:
+                self._send_json(404, {"error": "Chat not found"})
+                return
+            with st._folder_mount_progress_lock:
+                cur_prog = dict(st._folder_mount_progress.get(chat_id) or {})
+            if not cur_prog:
+                self._send_json(
+                    200,
+                    {
+                        "active": False,
+                        "phase": "idle",
+                        "root_name": "",
+                        "done_files": 0,
+                        "total_files": 0,
+                        "pct": 0,
+                        "bytes_read": 0,
+                        "current_file": "",
+                        "error": "",
+                    },
+                )
+                return
+            phase = str(cur_prog.get("phase") or "idle")
+            self._send_json(
+                200,
+                {
+                    "active": phase in ("scanning", "indexing"),
+                    "phase": phase,
+                    "root_name": str(cur_prog.get("root_name") or ""),
+                    "done_files": int(cur_prog.get("done_files") or 0),
+                    "total_files": int(cur_prog.get("total_files") or 0),
+                    "pct": int(cur_prog.get("pct") or 0),
+                    "bytes_read": int(cur_prog.get("bytes_read") or 0),
+                    "current_file": str(cur_prog.get("current_file") or ""),
+                    "error": str(cur_prog.get("error") or ""),
+                },
+            )
             return
 
         m_folders_get = _CHAT_FOLDERS_RE.match(path)
@@ -1969,19 +2898,74 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "Chat not found"})
                 return
             folders = st.db.get_chat_mounted_folders(chat_id)
-            self._send_json(
+            self._send_json(200, {"folders": _serialize_mounted_folders(st, chat_id, folders)})
+            return
+
+        m_art_raw = _CHAT_ARTIFACT_VER_RAW_RE.match(path)
+        if m_art_raw:
+            chat_id, art_id, ver_s = m_art_raw.group(1), m_art_raw.group(2), m_art_raw.group(3)
+            try:
+                raw_bytes, safe_name = get_artifact_raw_bytes(st.db, chat_id, art_id, int(ver_s))
+            except ArtifactNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            disp_name = safe_name.replace('"', "'")
+            self._send_bytes(
                 200,
-                {
-                    "folders": [
-                        {
-                            "path": str(f.get("path") or ""),
-                            "name": Path(str(f.get("path") or "")).name,
-                            "file_count": len(f.get("files") or {}) if isinstance(f.get("files"), dict) else 0,
-                        }
-                        for f in folders
-                    ]
+                "application/octet-stream",
+                raw_bytes,
+                extra_headers={
+                    "Content-Disposition": f'attachment; filename="{disp_name}"',
+                    "X-Content-Type-Options": "nosniff",
+                    "Cache-Control": "no-store",
                 },
             )
+            return
+
+        m_art_ver = _CHAT_ARTIFACT_VER_RE.match(path)
+        if m_art_ver:
+            chat_id, art_id, ver_s = m_art_ver.group(1), m_art_ver.group(2), m_art_ver.group(3)
+            try:
+                self._send_json(200, get_artifact_version(st.db, chat_id, art_id, int(ver_s)))
+            except ArtifactNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+            return
+
+        m_art_diff = _CHAT_ARTIFACT_DIFF_RE.match(path)
+        if m_art_diff:
+            chat_id, art_id = m_art_diff.group(1), m_art_diff.group(2)
+            try:
+                from_v = int(qs.get("from", ["1"])[0])
+                to_v = int(qs.get("to", ["1"])[0])
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "Invalid from/to version parameters"})
+                return
+            try:
+                self._send_json(200, compute_unified_diff(st.db, chat_id, art_id, from_v, to_v))
+            except ArtifactNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+            except ArtifactTooLargeError as exc:
+                self._send_json(413, {"error": str(exc)})
+            return
+
+        m_art_item = _CHAT_ARTIFACT_ITEM_RE.match(path)
+        if m_art_item:
+            chat_id, art_id = m_art_item.group(1), m_art_item.group(2)
+            try:
+                self._send_json(200, get_artifact_detail(st.db, chat_id, art_id))
+            except ArtifactNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+            return
+
+        m_arts_get = _CHAT_ARTIFACTS_RE.match(path)
+        if m_arts_get:
+            chat_id = m_arts_get.group(1)
+            try:
+                items = list_artifacts(st.db, chat_id, auto_scan=True)
+            except ArtifactNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            self._send_json(200, {"chat_id": chat_id, "artifacts": items})
             return
 
         m_corpus_get = _CHAT_CORPUS_RE.match(path)
@@ -2005,15 +2989,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 {
                     "chat_id": chat_id,
                     "docs": docs,
-                    "folders": [
-                        {
-                            "path": str(f.get("path") or ""),
-                            "name": Path(str(f.get("path") or "")).name,
-                            "file_count": len(f.get("files") or {}) if isinstance(f.get("files"), dict) else 0,
-                        }
-                        for f in folders
-                    ],
+                    "folders": _serialize_mounted_folders(st, chat_id, folders),
                     "totals": totals,
+                    "ctx_max": effective_folder_ctx_max(int(st._cached_ctx_max or 0)),
                 },
             )
             return
@@ -2103,6 +3081,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if info is None:
                 self._send_json(404, {"error": "Chat not found"})
                 return
+            info["epochs"] = st.db.list_epochs(chat_id, include_ops=True)
             self._send_json(200, info)
             return
 
@@ -2124,6 +3103,19 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     "Cache-Control": "no-store",
                 },
             )
+            return
+
+        m_mver_one = _CHAT_MSG_VER_ONE_RE.match(path)
+        if m_mver_one:
+            chat_id, msg_id, ver_num_s = m_mver_one.group(1), m_mver_one.group(2), m_mver_one.group(3)
+            if st.db.get_chat(chat_id, include_messages=False) is None:
+                self._send_json(404, {"error": "Chat not found"})
+                return
+            ver_obj = st.db.get_turn_version(chat_id, msg_id, int(ver_num_s))
+            if ver_obj is None:
+                self._send_json(404, {"error": "Version not found"})
+                return
+            self._send_json(200, ver_obj)
             return
 
         m_mvers_get = _CHAT_MSG_VERS_RE.match(path)
@@ -2165,6 +3157,22 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, page)
             return
 
+        m_stream = _CHAT_STREAM_RE.match(path)
+        if m_stream:
+            chat_id = m_stream.group(1)
+            raw_after = qs.get("after", ["0"])[0].strip()
+            try:
+                after_id = max(0, int(raw_after or "0"))
+            except ValueError:
+                self._send_json(400, {"error": "Invalid after parameter"})
+                return
+            turn = st.get_turn_for_stream(chat_id)
+            if turn is None:
+                self._send_json(404, {"error": "No active or recent turn for chat"})
+                return
+            self._stream_turn_session(turn, after_id=after_id)
+            return
+
         m_chat = _CHAT_ITEM_RE.match(path)
         if m_chat:
             chat_id = m_chat.group(1)
@@ -2196,6 +3204,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 if has_user and has_asst:
                     st.titler.schedule_once_per_session(chat_id)
             chat.update(_chat_ux_metadata(st, chat))
+            active_turn = st.get_active_turn(chat_id)
+            chat["active_turn"] = active_turn.to_active_dict() if active_turn is not None else None
             self._send_json(200, chat)
             return
 
@@ -2211,6 +3221,33 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         st = self._state()
+
+        if path == "/api/auth/login":
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            if not _lan_auth_enabled():
+                self._send_json(200, {"ok": True, "auth_enabled": False})
+                return
+            expected = _lan_auth_token()
+            supplied = str(body.get("token") or "").strip()
+            if not expected or not supplied or not hmac.compare_digest(supplied, expected):
+                self._send_json(401, {"error": "auth_required"})
+                return
+            sid = st.create_lan_session()
+            cookie_hdr = f"{LAN_AUTH_COOKIE_NAME}={sid}; HttpOnly; SameSite=Lax; Path=/"
+            self._send_json(200, {"ok": True}, extra_headers={"Set-Cookie": cookie_hdr})
+            return
+
+        if path == "/api/auth/logout":
+            sid = _extract_cookie_value(self.headers.get("Cookie", ""), LAN_AUTH_COOKIE_NAME)
+            if sid:
+                st.revoke_lan_session(sid)
+            cookie_hdr = f"{LAN_AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+            self._send_json(200, {"ok": True}, extra_headers={"Set-Cookie": cookie_hdr})
+            return
 
         if path == "/api/search":
             try:
@@ -2232,6 +3269,38 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 active_project_id=active_pid,
             )
             self._send_json(200, res)
+            return
+
+        if path == "/api/settings/autocomplete":
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            raw_mode = body.get("mode")
+            if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in VALID_AUTOCOMPLETE_MODES:
+                self._send_json(
+                    400,
+                    {"error": f"mode must be one of: {', '.join(VALID_AUTOCOMPLETE_MODES)}"},
+                )
+                return
+            mode = st.set_autocomplete_mode(raw_mode)
+            self._send_json(200, {"mode": mode, "composer_autocomplete": mode})
+            return
+
+        if path == "/api/prompts":
+            try:
+                body = self._read_json_body()
+                tpl = st.db.create_prompt_template(
+                    slug=str(body.get("slug") or ""),
+                    title=str(body.get("title") or ""),
+                    body=str(body.get("body") or ""),
+                )
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            st.prompt_suggester.mark_dirty()
+            self._send_json(201, tpl)
             return
 
         if path == "/api/projects":
@@ -2424,6 +3493,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         compute_ever = 1 if bool(st.python_sandbox.verify_sandbox_isolation()[0]) else 0
                     except Exception:
                         compute_ever = 0
+                raw_lora = body.get("lora_adapter") if "lora_adapter" in body else None
+                norm_lora: Optional[str] = None
+                if raw_lora is not None:
+                    if not isinstance(raw_lora, str):
+                        raise ValueError("lora_adapter must be a string or null")
+                    norm_lora = raw_lora.strip()[:120]
                 chat = st.db.create_chat(
                     title=str(body.get("title") or "New Chat"),
                     system_prompt=str(body.get("system_prompt") or ""),
@@ -2434,6 +3509,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     project_id=pid,
                     web_mode=str(body.get("web_mode") or default_wm),
                     compute_tools_ever_enabled=compute_ever,
+                    lora_adapter=norm_lora,
                 )
             except (ValueError, json.JSONDecodeError) as exc:
                 self._send_json(400, {"error": str(exc)})
@@ -2457,15 +3533,162 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if not raw_folder:
                 self._send_json(400, {"error": "Missing path"})
                 return
+
+            def _on_mount_progress(info: Dict[str, Any]) -> None:
+                p_phase = str(info.get("phase") or "indexing")
+                with st._folder_mount_progress_lock:
+                    st._folder_mount_progress[chat_id] = {
+                        "active": p_phase in ("scanning", "indexing"),
+                        "phase": p_phase,
+                        "root_name": str(info.get("root_name") or ""),
+                        "done_files": int(info.get("done_files") or 0),
+                        "total_files": int(info.get("total_files") or 0),
+                        "pct": int(info.get("pct") or 0),
+                        "bytes_read": int(info.get("bytes_read") or 0),
+                        "current_file": str(info.get("current_file") or ""),
+                        "error": str(info.get("error") or ""),
+                    }
+
+            _on_mount_progress(
+                {
+                    "phase": "scanning",
+                    "root_name": Path(raw_folder.strip('"').strip("'")).name,
+                    "done_files": 0,
+                    "total_files": 0,
+                    "pct": 0,
+                    "bytes_read": 0,
+                    "current_file": "",
+                    "error": "",
+                }
+            )
             try:
-                mount_stats = mount_folder_for_chat(st.db, chat_id, raw_folder)
+                mount_stats = mount_folder_for_chat(
+                    st.db,
+                    chat_id,
+                    raw_folder,
+                    progress_cb=_on_mount_progress,
+                )
             except ValueError as exc:
+                _on_mount_progress(
+                    {
+                        "phase": "error",
+                        "root_name": Path(raw_folder.strip('"').strip("'")).name,
+                        "done_files": 0,
+                        "total_files": 0,
+                        "pct": 0,
+                        "bytes_read": 0,
+                        "current_file": "",
+                        "error": str(exc),
+                    }
+                )
                 self._send_json(400, {"error": str(exc)})
                 return
             except Exception as exc:
+                _on_mount_progress(
+                    {
+                        "phase": "error",
+                        "root_name": Path(raw_folder.strip('"').strip("'")).name,
+                        "done_files": 0,
+                        "total_files": 0,
+                        "pct": 0,
+                        "bytes_read": 0,
+                        "current_file": "",
+                        "error": str(exc),
+                    }
+                )
                 self._send_json(500, {"error": f"Folder mount failed: {exc}"})
                 return
+            with st._folder_mount_progress_lock:
+                prev_prog = dict(st._folder_mount_progress.get(chat_id) or {})
+                done_tot = int(prev_prog.get("total_files") or mount_stats.get("total_files") or 0)
+                st._folder_mount_progress[chat_id] = {
+                    "active": False,
+                    "phase": "done",
+                    "root_name": str(prev_prog.get("root_name") or Path(raw_folder.strip('"').strip("'")).name),
+                    "done_files": done_tot,
+                    "total_files": done_tot,
+                    "pct": 100,
+                    "bytes_read": int(prev_prog.get("bytes_read") or 0),
+                    "current_file": "",
+                    "error": "",
+                }
+            mount_stats["mounted_folders"] = _serialize_mounted_folders(
+                st, chat_id, st.db.get_chat_mounted_folders(chat_id)
+            )
             self._send_json(200, mount_stats)
+            return
+
+        m_folder_preload = _CHAT_FOLDER_PRELOAD_RE.match(path)
+        if m_folder_preload:
+            chat_id, folder_id = m_folder_preload.group(1), m_folder_preload.group(2)
+            chat = st.db.get_chat(chat_id, include_messages=False)
+            if chat is None:
+                self._send_json(404, {"error": "Chat not found"})
+                return
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            enabled = bool(body.get("enabled", False))
+            matched = st.db.set_folder_preload_full(chat_id, folder_id, enabled)
+            if matched is None:
+                self._send_json(404, {"error": "Mounted folder not found"})
+                return
+            fmap = matched.get("files") if isinstance(matched.get("files"), dict) else {}
+            doc_ids = [
+                str(m["doc_id"])
+                for m in fmap.values()
+                if isinstance(m, dict) and m.get("doc_id")
+            ]
+            t_stats = st.db.get_folder_token_stats(chat_id, doc_ids) if doc_ids else {"est_tokens": 0}
+            est_tokens = int(t_stats.get("est_tokens") or 0)
+            ctx_max_val = int(st._cached_ctx_max or 0)
+            if ctx_max_val <= 0:
+                eng_live = st.get_engine_live(timeout=0.8)
+                ctx_max_val = int(eng_live.get("ctx_max") or st._cached_ctx_max or 0)
+            eff_ctx_max = effective_folder_ctx_max(ctx_max_val)
+            fits = fits_folder_context(est_tokens, eff_ctx_max)
+            if enabled and fits:
+                try:
+                    folders_now = st.db.get_chat_mounted_folders(chat_id)
+                    preload_blk, _, preload_fits = build_preloaded_folders_block(
+                        st.db, chat_id, folders_now, ctx_max=eff_ctx_max
+                    )
+                    if preload_blk and preload_fits:
+                        packs_now = _chat_tool_pack_flags(st, chat)
+                        sys_txt = build_system_content(
+                            context_header=str(chat.get("context_header") or ""),
+                            include_web=packs_now["web"],
+                            include_recall=packs_now["recall"],
+                            include_corpus=packs_now["docs"],
+                            include_table=packs_now["table"],
+                            include_compute=packs_now["compute"],
+                            prompt_version=int(chat.get("prompt_version") or CURRENT_PROMPT_VERSION),
+                            user_prompt=str(chat.get("system_prompt") or ""),
+                            base_prompt=st.db.get_setting(_SYS_PROMPT_SETTING_KEY, ""),
+                        )
+                        st.warm_chat_prefix_async(
+                            chat=chat,
+                            messages=[
+                                {"role": "system", "content": sys_txt},
+                                {"role": "system", "content": preload_blk},
+                            ],
+                        )
+                except Exception:
+                    pass
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "folder_id": str(matched.get("id") or folder_id),
+                    "enabled": enabled,
+                    "est_tokens": est_tokens,
+                    "file_count": len(fmap),
+                    "ctx_max": eff_ctx_max,
+                    "fits_context": fits,
+                },
+            )
             return
 
         m_approve_url = _CHAT_APPROVE_URL_RE.match(path)
@@ -2673,6 +3896,17 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             except KeyError as exc:
                 self._send_json(404, {"error": str(exc)})
                 return
+            if "lora_adapter" in body:
+                raw_la = body.get("lora_adapter")
+                if raw_la is not None and not isinstance(raw_la, str):
+                    self._send_json(400, {"error": "lora_adapter must be a string or null"})
+                    return
+                updated_br = st.db.update_chat(
+                    str(res["chat"]["id"]),
+                    lora_adapter=None if raw_la is None else raw_la.strip()[:120],
+                )
+                if updated_br is not None:
+                    res["chat"] = updated_br
             self._send_json(201, res)
             return
 
@@ -2767,11 +4001,21 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        m_stop = _CHAT_STOP_RE.match(path)
+        if m_stop:
+            chat_id = m_stop.group(1)
+            stopped, _ = st.stop_turn(chat_id)
+            if not stopped and st.db.get_chat(chat_id, include_messages=False) is None:
+                self._send_json(404, {"error": "Chat not found"})
+                return
+            self._send_json(200, {"ok": True, "stopped": bool(stopped)})
+            return
+
         m_medit = _CHAT_MSG_EDIT_RE.match(path)
         if m_medit:
             chat_id, msg_id = m_medit.group(1), m_medit.group(2)
-            if st.is_chat_busy(chat_id):
-                self._send_json(409, {"error": "Chat is currently generating a response"})
+            if st.has_active_turn(chat_id):
+                self._send_json(409, {"error": "Chat already has an active turn"})
                 return
             self._handle_send_message(chat_id, edit_user_msg_id=msg_id)
             return
@@ -2779,8 +4023,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         m_mvers_sel = _CHAT_MSG_VERS_SELECT_RE.match(path)
         if m_mvers_sel:
             chat_id, msg_id = m_mvers_sel.group(1), m_mvers_sel.group(2)
-            if st.is_chat_busy(chat_id):
-                self._send_json(409, {"error": "Chat is currently generating a response"})
+            if st.has_active_turn(chat_id):
+                self._send_json(409, {"error": "Chat already has an active turn"})
                 return
             try:
                 body = self._read_json_body()
@@ -2807,9 +4051,292 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, res)
             return
 
+        if path in ("/api/backup/create", "/api/backups"):
+            try:
+                body = self._read_json_body() if int(self.headers.get("Content-Length") or "0") > 0 else {}
+                keep_n = int(body.get("keep_count", 7)) if isinstance(body, dict) else 7
+                res = create_full_backup(
+                    st.db,
+                    has_active_turn_fn=st.has_any_active_turn,
+                    is_compacting_fn=st.compaction_manager.is_any_active,
+                    keep_count=keep_n,
+                )
+            except BundleConflictError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
+            except (BundleSecurityError, BundleValidationError, ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(201, res)
+            return
+
+        if path in ("/api/backup/restore", "/api/restores"):
+            ctype = (self.headers.get("Content-Type") or "").strip().lower()
+            try:
+                if "application/json" in ctype:
+                    body = self._read_json_body()
+                    bname = str(body.get("name") or body.get("backup_name") or "").strip()
+                    if not bname:
+                        raise BundleValidationError("Missing backup name")
+                    res = restore_full_backup(
+                        st.db,
+                        backup_name=bname,
+                        has_active_turn_fn=st.has_any_active_turn,
+                        is_compacting_fn=st.compaction_manager.is_any_active,
+                    )
+                else:
+                    _fname, raw_b = self._read_upload_bytes(max_bytes=512 * 1024 * 1024)
+                    res = restore_full_backup(
+                        st.db,
+                        raw_bytes=raw_b,
+                        has_active_turn_fn=st.has_any_active_turn,
+                        is_compacting_fn=st.compaction_manager.is_any_active,
+                    )
+            except BundleConflictError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
+            except BundleNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            except (BundleSecurityError, BundleValidationError, BundleError, ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(200, res)
+            return
+
+        if path in ("/api/import/bundle", "/api/imports"):
+            try:
+                fname, raw_b = self._read_upload_bytes(max_bytes=512 * 1024 * 1024)
+                post_qs = urllib.parse.parse_qs(parsed.query)
+                confirm_sp = post_qs.get("confirm_system_prompt", ["1"])[0] not in ("0", "false", "no")
+                res = import_bundle(st.db, raw_b, filename=fname, confirm_system_prompt=confirm_sp)
+            except (BundleSecurityError, BundleValidationError, BundleError, ValueError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(201, res)
+            return
+
+        m_chat_ab_post = _CHAT_AB_RE.match(path)
+        if m_chat_ab_post:
+            cid = m_chat_ab_post.group(1)
+            try:
+                body = self._read_json_body()
+                variants = body.get("variants") or body.get("arms")
+                msg_id = str(body.get("message_id") or "").strip() or None
+                prompt_in = str(body.get("prompt") or body.get("content") or "").strip() or None
+                inc_ex = bool(body.get("include_existing", False))
+                run_async = bool(body.get("async", True))
+                res = create_and_start_ab_run(
+                    st.db,
+                    st.start_turn,
+                    cid,
+                    variants=variants,
+                    message_id=msg_id,
+                    prompt=prompt_in,
+                    include_existing=inc_ex,
+                    run_async=run_async,
+                )
+            except ABNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            except ABConflictError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
+            except (ABValidationError, ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(202 if run_async else 200, res)
+            return
+
+        m_ab_cancel = _AB_CANCEL_RE.match(path)
+        if m_ab_cancel:
+            rid = m_ab_cancel.group(1)
+            try:
+                res = cancel_ab_run(st.db, rid, cancel_turn_fn=st.stop_turn)
+            except ABNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            self._send_json(200, res)
+            return
+
+        m_ab_win = _AB_WINNER_RE.match(path)
+        if m_ab_win:
+            rid = m_ab_win.group(1)
+            try:
+                body = self._read_json_body()
+                arm_id = str(body.get("arm_id") or body.get("winner_arm_id") or "").strip()
+                if not arm_id:
+                    raise ABValidationError("Missing arm_id")
+                res = select_ab_winner(st.db, rid, arm_id)
+            except ABNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            except ABConflictError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
+            except (ABValidationError, ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(200, res)
+            return
+
+        if path == "/api/jobs/reorder":
+            try:
+                body = self._read_json_body()
+                ordered_ids = body.get("ordered_ids")
+                if not isinstance(ordered_ids, list):
+                    raise JobValidationError("ordered_ids must be a list")
+                if "rev" not in body:
+                    raise JobValidationError("Missing rev")
+                res = reorder_jobs(st.db, ordered_ids, int(body["rev"]))
+            except (ValueError, json.JSONDecodeError, JobValidationError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except JobRevConflictError as exc:
+                self._send_json(409, {"error": str(exc), "state": list_jobs(st.db)})
+                return
+            self._send_json(200, res)
+            return
+
+        m_job_act = _JOB_ACTION_RE.match(path)
+        if m_job_act:
+            job_id, action = m_job_act.group(1), m_job_act.group(2)
+            try:
+                if action == "cancel":
+                    out = cancel_job(st.db, job_id, stop_turn_fn=st.stop_turn)
+                elif action == "retry":
+                    out = retry_job(st.db, job_id)
+                    st.job_runner.wake()
+                else:
+                    body = self._read_json_body() if int(self.headers.get("Content-Length") or "0") > 0 else {}
+                    out = continue_job(st.db, job_id, dismiss=bool(body.get("dismiss", False)))
+                    if not body.get("dismiss", False):
+                        st.job_runner.wake()
+            except (ValueError, json.JSONDecodeError, JobValidationError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except JobNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            except JobStateError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
+            self._send_json(200, out)
+            return
+
+        m_chat_jobs = _CHAT_JOBS_RE.match(path)
+        if m_chat_jobs:
+            chat_id = m_chat_jobs.group(1)
+            try:
+                body = self._read_json_body()
+                # Never allow HTTP callers to spoof internal cache/memory fields.
+                for internal_k in ("frozen_memory_tail", "suppress_auto_memory"):
+                    body.pop(internal_k, None)
+                kind = str(body.get("kind") or "prompt").strip().lower()
+                auto_cont = int(body.get("auto_continue_limit") or 0)
+                not_before = float(body["not_before"]) if body.get("not_before") is not None else None
+                job = enqueue_job(
+                    st.db,
+                    chat_id,
+                    body,
+                    kind=kind,
+                    auto_continue_limit=auto_cont,
+                    not_before=not_before,
+                    allow_internal=False,
+                )
+            except (ValueError, json.JSONDecodeError, JobValidationError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except JobNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            st.job_runner.wake()
+            self._send_json(201, job)
+            return
+
+        m_art_draft = _CHAT_ARTIFACT_DRAFT_RE.match(path)
+        if m_art_draft:
+            chat_id, art_id = m_art_draft.group(1), m_art_draft.group(2)
+            try:
+                body = self._read_json_body() if int(self.headers.get("Content-Length") or "0") > 0 else {}
+                ver_num = int(body["version_num"]) if body.get("version_num") is not None else None
+                att = artifact_to_draft(st.db, chat_id, art_id, version_num=ver_num)
+            except (ValueError, json.JSONDecodeError, ArtifactValidationError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except ArtifactNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            self._send_json(201, att)
+            return
+
+        m_art_vers_post = _CHAT_ARTIFACT_VERS_POST_RE.match(path)
+        if m_art_vers_post:
+            chat_id, art_id = m_art_vers_post.group(1), m_art_vers_post.group(2)
+            try:
+                body = self._read_json_body()
+                if "base_version" not in body:
+                    raise ArtifactValidationError("Missing base_version")
+                if "content_text" not in body:
+                    raise ArtifactValidationError("Missing content_text")
+                ver = create_user_edit_version(
+                    st.db,
+                    chat_id,
+                    art_id,
+                    base_version=int(body["base_version"]),
+                    content_text=str(body["content_text"]),
+                )
+            except (ValueError, json.JSONDecodeError, ArtifactValidationError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except ArtifactNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            except ArtifactConflictError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
+            except ArtifactTooLargeError as exc:
+                self._send_json(413, {"error": str(exc)})
+                return
+            self._send_json(201, ver)
+            return
+
+        m_arts_post = _CHAT_ARTIFACTS_RE.match(path)
+        if m_arts_post:
+            chat_id = m_arts_post.group(1)
+            try:
+                body = self._read_json_body()
+                msg_id = str(body.get("message_id") or "").strip()
+                if not msg_id:
+                    raise ArtifactValidationError("Missing message_id")
+                fence_idx = int(body.get("fence_idx", 0))
+                art = pin_fence_artifact(
+                    st.db,
+                    chat_id,
+                    msg_id,
+                    fence_idx,
+                    title=body.get("title"),
+                    filename=body.get("filename"),
+                )
+            except (ValueError, json.JSONDecodeError, ArtifactValidationError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except ArtifactNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            except ArtifactTooLargeError as exc:
+                self._send_json(413, {"error": str(exc)})
+                return
+            self._send_json(201, art)
+            return
+
         m_msgs = _CHAT_MSGS_RE.match(path)
         if m_msgs:
-            self._handle_send_message(m_msgs.group(1))
+            chat_id = m_msgs.group(1)
+            if st.has_active_turn(chat_id):
+                self._send_json(409, {"error": "Chat already has an active turn"})
+                return
+            self._handle_send_message(chat_id)
             return
 
         self._send_json(404, {"error": "Not found"})
@@ -2819,6 +4346,21 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
         parsed = urllib.parse.urlsplit(self.path)
         st = self._state()
+        if parsed.path == "/api/jobs/settings":
+            try:
+                body = self._read_json_body()
+                res = update_queue_settings(
+                    st.db,
+                    paused=body.get("paused") if "paused" in body else None,
+                    window_start=body.get("window_start") if "window_start" in body else None,
+                    window_end=body.get("window_end") if "window_end" in body else None,
+                )
+            except (ValueError, json.JSONDecodeError, JobValidationError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            st.job_runner.wake()
+            self._send_json(200, res)
+            return
         if parsed.path == "/api/settings/system-prompt":
             try:
                 body = self._read_json_body()
@@ -2925,6 +4467,64 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         st = self._state()
 
+        m_job_patch = _JOB_ITEM_RE.match(parsed.path)
+        if m_job_patch:
+            try:
+                body = self._read_json_body()
+                updated = patch_job(st.db, m_job_patch.group(1), body)
+            except (ValueError, json.JSONDecodeError, JobValidationError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except JobNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            except JobStateError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
+            self._send_json(200, updated)
+            return
+
+        m_art_patch = _CHAT_ARTIFACT_ITEM_RE.match(parsed.path)
+        if m_art_patch:
+            chat_id, art_id = m_art_patch.group(1), m_art_patch.group(2)
+            try:
+                body = self._read_json_body()
+                updated = patch_artifact(
+                    st.db,
+                    chat_id,
+                    art_id,
+                    title=body.get("title") if "title" in body else None,
+                    pinned=bool(body["pinned"]) if "pinned" in body else None,
+                    merge_into_id=body.get("merge_into_id") if "merge_into_id" in body else None,
+                )
+            except (ValueError, json.JSONDecodeError, ArtifactValidationError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except ArtifactNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            self._send_json(200, updated)
+            return
+
+        m_prompt_patch = _PROMPT_ITEM_RE.match(parsed.path)
+        if m_prompt_patch:
+            try:
+                body = self._read_json_body()
+                unknown = set(body.keys()) - ALLOWED_PROMPT_PATCH_FIELDS
+                if unknown:
+                    self._send_json(400, {"error": f"Disallowed prompt patch field(s): {sorted(unknown)}"})
+                    return
+                updated = st.db.update_prompt_template(m_prompt_patch.group(1), **body)
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            if updated is None:
+                self._send_json(404, {"error": "Prompt template not found"})
+                return
+            st.prompt_suggester.mark_dirty()
+            self._send_json(200, updated)
+            return
+
         m_proj = _PROJ_ITEM_RE.match(parsed.path)
         if m_proj:
             try:
@@ -2994,6 +4594,22 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
         parsed = urllib.parse.urlsplit(self.path)
         st = self._state()
+        m_art_del = _CHAT_ARTIFACT_ITEM_RE.match(parsed.path)
+        if m_art_del:
+            chat_id, art_id = m_art_del.group(1), m_art_del.group(2)
+            if not delete_artifact(st.db, chat_id, art_id):
+                self._send_json(404, {"error": "Artifact not found"})
+                return
+            self._send_json(200, {"ok": True, "deleted": art_id})
+            return
+        m_prompt_del = _PROMPT_ITEM_RE.match(parsed.path)
+        if m_prompt_del:
+            if not st.db.delete_prompt_template(m_prompt_del.group(1)):
+                self._send_json(404, {"error": "Prompt template not found"})
+                return
+            st.prompt_suggester.mark_dirty()
+            self._send_json(200, {"ok": True, "deleted": m_prompt_del.group(1)})
+            return
         m_proj = _PROJ_ITEM_RE.match(parsed.path)
         if m_proj:
             if not st.db.delete_project(m_proj.group(1)):
@@ -3180,23 +4796,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": str(exc)})
             return
 
-        st.titler.cancel(chat_id)
-        should_title = False
-        with st._turn_guard_lock:
-            st._active_turns_by_chat[chat_id] = st._active_turns_by_chat.get(chat_id, 0) + 1
-        try:
-            should_title = bool(
-                self._handle_send_message_guarded(chat_id, body, edit_user_msg_id=edit_user_msg_id)
-            )
-        finally:
-            with st._turn_guard_lock:
-                rem = st._active_turns_by_chat.get(chat_id, 1) - 1
-                if rem <= 0:
-                    st._active_turns_by_chat.pop(chat_id, None)
-                else:
-                    st._active_turns_by_chat[chat_id] = rem
-        if should_title:
-            st.titler.schedule(chat_id)
+        turn, status_code, err_payload = st.start_turn(
+            chat_id,
+            body,
+            source="http",
+            edit_user_msg_id=edit_user_msg_id,
+        )
+        if turn is None:
+            self._send_json(status_code, err_payload or {"error": "Turn rejected"})
+            return
+        self._stream_turn_session(turn, after_id=0)
 
     def _handle_send_message_guarded(
         self,
@@ -3204,13 +4813,25 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         body: Dict[str, Any],
         *,
         edit_user_msg_id: Optional[str] = None,
-    ) -> bool:
+        state_override: Optional[StudioState] = None,
+        error_sink: Optional[Any] = None,
+        job_id: Optional[str] = None,
+        source: str = "http",
+        on_finished: Optional[Any] = None,
+    ) -> Optional[ActiveTurnSession]:
         turn_started_at = time.monotonic()
-        st = self._state()
+        st = state_override if state_override is not None else self._state()
+
+        def _fail(code: int, payload: Dict[str, Any]) -> None:
+            if error_sink is not None:
+                error_sink(code, payload)
+            else:
+                self._send_json(code, payload)
+
         chat = st.db.get_chat(chat_id, include_messages=False)
         if chat is None:
-            self._send_json(404, {"error": "Chat not found"})
-            return False
+            _fail(404, {"error": "Chat not found"})
+            return None
 
         is_edit_mode = bool(edit_user_msg_id)
         orig_edit_user: Optional[Dict[str, Any]] = None
@@ -3219,25 +4840,25 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             try:
                 orig_edit_user, orig_edit_asst = st.db.get_last_turn_pair(chat_id, str(edit_user_msg_id))
             except KeyError as exc:
-                self._send_json(404, {"error": str(exc)})
-                return False
+                _fail(404, {"error": str(exc)})
+                return None
             except ValueError as exc:
-                self._send_json(409, {"error": str(exc)})
-                return False
+                _fail(409, {"error": str(exc)})
+                return None
 
         content = str(body.get("content") or "")
         attachment_ids_raw = body.get("attachment_ids") or []
         if not isinstance(attachment_ids_raw, list):
-            self._send_json(400, {"error": "attachment_ids must be a list"})
-            return False
+            _fail(400, {"error": "attachment_ids must be a list"})
+            return None
         attachment_ids = [str(x) for x in attachment_ids_raw if x]
         if len(attachment_ids) > MAX_ATTACHMENTS_PER_MSG:
-            self._send_json(400, {"error": f"Too many attachments (max {MAX_ATTACHMENTS_PER_MSG})"})
-            return False
+            _fail(400, {"error": f"Too many attachments (max {MAX_ATTACHMENTS_PER_MSG})"})
+            return None
         existing_edit_atts = list((orig_edit_user or {}).get("attachments") or []) if is_edit_mode else []
         if not content.strip() and not attachment_ids and not existing_edit_atts:
-            self._send_json(400, {"error": "Message content cannot be empty"})
-            return False
+            _fail(400, {"error": "Message content cannot be empty"})
+            return None
 
         # Pre-validate the complete batch before taint writes or user-message creation.
         # Only genuine drafts (chat_id IS NULL AND message_id IS NULL) may be promoted.
@@ -3255,16 +4876,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         turn_user_taint = int((orig_edit_user or {}).get("taint") or TAINT_USER_TYPED) if is_edit_mode else TAINT_USER_TYPED
         for aid in attachment_ids:
             if aid.startswith("fld_"):
-                self._send_json(409, {"error": f"Folder attachment cannot be linked to a message: {aid}"})
-                return False
+                _fail(409, {"error": f"Folder attachment cannot be linked to a message: {aid}"})
+                return None
             att_row = st.db.get_attachment(aid, include_blob=False)
             if att_row is None:
-                self._send_json(404, {"error": f"Attachment not found: {aid}"})
-                return False
+                _fail(404, {"error": f"Attachment not found: {aid}"})
+                return None
             conflict = _promotion_conflict(att_row)
             if conflict:
-                self._send_json(409, {"error": conflict})
-                return False
+                _fail(409, {"error": conflict})
+                return None
             att_rows_pre.append(att_row)
 
         for aid, att_row in zip(attachment_ids, att_rows_pre):
@@ -3314,8 +4935,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         try:
             effort_plan = resolve_effort_params(chat["header_effort"], effort_req)
         except ValueError as exc:
-            self._send_json(400, {"error": str(exc)})
-            return
+            _fail(400, {"error": str(exc)})
+            return None
 
         temp_raw = body.get("temperature", chat["temperature"])
         try:
@@ -3323,8 +4944,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if not (0.0 <= temperature <= 2.0):
                 raise ValueError("temperature must be between 0.0 and 2.0")
         except (TypeError, ValueError) as exc:
-            self._send_json(400, {"error": str(exc)})
-            return
+            _fail(400, {"error": str(exc)})
+            return None
 
         max_rt_raw = body.get("max_runtime_s", chat.get("max_runtime_s", 0.0))
         try:
@@ -3332,8 +4953,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if not (0.0 <= max_runtime_s <= 86400.0):
                 raise ValueError("max_runtime_s must be between 0 and 86400")
         except (TypeError, ValueError) as exc:
-            self._send_json(400, {"error": str(exc)})
-            return
+            _fail(400, {"error": str(exc)})
+            return None
 
         # PERSIST deadline wiring: fix the turn deadline ONCE (absolute wall-clock, like
         # gpt-6.3-astra persistent reasoning) and hand the REMAINING seconds to the engine
@@ -3356,8 +4977,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         web_mode_raw = body.get("web_mode", chat.get("web_mode", "off"))
         web_mode = str(web_mode_raw or "off").strip().lower()
         if web_mode not in VALID_WEB_MODES:
-            self._send_json(400, {"error": f"Invalid web_mode: {web_mode_raw!r}"})
-            return
+            _fail(400, {"error": f"Invalid web_mode: {web_mode_raw!r}"})
+            return None
 
         project_id: Optional[str] = chat.get("project_id") or None
 
@@ -3440,13 +5061,22 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         }
         ctx_prefs = st.mcp_hub.get_context_prefs()
         ctx_header = str(chat.get("context_header") or "")
-        if not ctx_header and ctx_prefs.get("inject_date_location", True):
-            saved_loc = str(ctx_prefs.get("location") or "").strip()
-            saved_tz = str(ctx_prefs.get("timezone") or "").strip()
-            eff_loc = saved_loc or str(body.get("client_location") or "").strip()
-            eff_tz = saved_tz or str(body.get("client_timezone") or "").strip()
-            ctx_header = _build_context_header(ctx_prefs, override_tz=eff_tz, override_loc=eff_loc)
-            patch_fields["context_header"] = ctx_header
+        if not ctx_header:
+            header_parts: List[str] = []
+            if ctx_prefs.get("inject_date_location", True):
+                saved_loc = str(ctx_prefs.get("location") or "").strip()
+                saved_tz = str(ctx_prefs.get("timezone") or "").strip()
+                eff_loc = saved_loc or str(body.get("client_location") or "").strip()
+                eff_tz = saved_tz or str(body.get("client_timezone") or "").strip()
+                header_parts.append(_build_context_header(ctx_prefs, override_tz=eff_tz, override_loc=eff_loc))
+            if project_id:
+                proj_obj = st.db.get_project(project_id)
+                proj_summary = str((proj_obj or {}).get("pinned_summary") or "").strip()
+                if proj_summary:
+                    header_parts.append(f"Project summary:\n{proj_summary}")
+            if header_parts:
+                ctx_header = "\n\n".join(header_parts)
+                patch_fields["context_header"] = ctx_header
         st.db.update_chat(chat_id, **patch_fields)
 
         # Cache-safe date tail: if the frozen context_header date is stale vs. today (effective TZ),
@@ -3455,10 +5085,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         date_tail = _maybe_build_date_tail(ctx_header, ctx_prefs, override_tz=date_tz_override)
 
         # Stage M2: cache-safe project memory injection (isolated: free chats get zero project memories!).
+        frozen_tail_in = body.get("frozen_memory_tail") if source != "http" else None
+        suppress_auto_mem = bool(body.get("suppress_auto_memory")) if source != "http" else False
+        req_priority = str(body.get("priority") or "").strip().lower() if source != "http" else ""
         memory_tail = ""
         injected_memory_ids: List[str] = []
         injected_mem_taint = 0
-        if project_id:
+        if frozen_tail_in is not None:
+            memory_tail = str(frozen_tail_in)
+        elif project_id:
             proj_active_cards = st.db.list_memories(project_id=project_id, status="active")
             memory_tail, injected_memory_ids = build_memory_context_tail(content, proj_active_cards)
             if injected_memory_ids:
@@ -3473,9 +5108,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         # PERSIST v3 Rule 1: Turn 0 is byte-identical to `max` — NO contract line or [VERIFIED]
         # marker in memory_tail and NO extra clock() tool! Only cache-safe date & folder tails.
-        for tail_part in (date_tail, folder_tail):
-            if tail_part:
-                memory_tail = f"{memory_tail}\n\n{tail_part}" if memory_tail else tail_part
+        # For A/B arms with a frozen_memory_tail, keep memory_tail verbatim for exact shared prefix!
+        if not (source == "ab_arm" and frozen_tail_in is not None):
+            for tail_part in (date_tail, folder_tail):
+                if tail_part:
+                    memory_tail = f"{memory_tail}\n\n{tail_part}" if memory_tail else tail_part
 
         # Stage M3: snapshot prior ctx_taint BEFORE saving/editing the current user message.
         if is_edit_mode:
@@ -3500,16 +5137,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             with st.db.write_operation_lock():
                 for aid in attachment_ids:
                     if aid.startswith("fld_"):
-                        self._send_json(409, {"error": f"Folder attachment cannot be linked to a message: {aid}"})
-                        return False
+                        _fail(409, {"error": f"Folder attachment cannot be linked to a message: {aid}"})
+                        return None
                     att_row = st.db.get_attachment(aid, include_blob=False)
                     if att_row is None:
-                        self._send_json(404, {"error": f"Attachment not found: {aid}"})
-                        return False
+                        _fail(404, {"error": f"Attachment not found: {aid}"})
+                        return None
                     conflict = _promotion_conflict(att_row)
                     if conflict:
-                        self._send_json(409, {"error": conflict})
-                        return False
+                        _fail(409, {"error": conflict})
+                        return None
 
                 # Persist user message + exact rendered memory_tail immediately for KV-safe future replay.
                 user_msg = st.db.add_message(
@@ -3523,7 +5160,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     taint=turn_user_taint,
                     ctx_taint=user_ctx_taint,
                     blob_sha=first_blob_sha,
+                    job_id=job_id,
                 )
+                st.prompt_suggester.mark_dirty()
                 try:
                     linked_atts = st.db.link_attachments_to_message(
                         attachment_ids,
@@ -3534,8 +5173,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         taint_by_att=taint_by_att,
                     )
                 except AttachmentLinkConflictError as exc:
-                    self._send_json(409, {"error": str(exc)})
-                    return False
+                    _fail(409, {"error": str(exc)})
+                    return None
             user_msg["attachments"] = linked_atts
         updated_chat = st.db.get_chat(chat_id, include_messages=False)
 
@@ -3564,6 +5203,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if active_epoch is not None:
             prev_ctx_taint = max(prev_ctx_taint, clamp_taint(active_epoch.get("ctx_taint", 0)))
 
+        mounted_folders_now = st.db.get_chat_mounted_folders(chat_id) if mounted_folders_pre else []
+        preloaded_folder_block = ""
+        if mounted_folders_now:
+            preloaded_folder_block, _preload_toks, _preload_fits = build_preloaded_folders_block(
+                st.db, chat_id, mounted_folders_now, ctx_max=eng_ctx_max_pre
+            )
+            if preloaded_folder_block:
+                prev_ctx_taint = max(prev_ctx_taint, TAINT_ATTACHMENT)
+
         upstream_messages: List[Dict[str, Any]] = []
         upstream_messages.append({
             "role": "system",
@@ -3579,6 +5227,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 base_prompt=st.db.get_setting(_SYS_PROMPT_SETTING_KEY, ""),
             ),
         })
+        if preloaded_folder_block:
+            upstream_messages.append({"role": "system", "content": preloaded_folder_block})
         if active_epoch is not None and active_epoch.get("rendered_prefix"):
             upstream_messages.append({"role": "system", "content": str(active_epoch["rendered_prefix"])})
         # Hydrate ONLY live uncompacted history (seq > epoch_cut_seq and < current user_msg.seq)
@@ -3680,6 +5330,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             # Rewinds, and cross-session Forks so Engine Core v6 keeps 99%+ prefix cache hits!
             "preserve_thinking": True,
         }
+        if chat.get("lora_adapter") is not None:
+            upstream_payload["lora_adapter"] = str(chat["lora_adapter"])
         if temperature > 0.0:
             upstream_payload["top_p"] = 0.95
         if upstream_tools:
@@ -3729,36 +5381,23 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             ctx_max=eng_ctx_max_pre,
         )
 
-        # Begin chunked SSE stream to browser immediately (clean 0\r\n\r\n EOF).
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Transfer-Encoding", "chunked")
-        self._send_common_headers(force_close=True)
-        self.end_headers()
-
-        sse_lock = threading.Lock()
-        client_alive = True
-
-        def emit_sse(event: str, data: Dict[str, Any]) -> bool:
-            nonlocal client_alive
-            with sse_lock:
-                if not client_alive:
-                    return False
-                try:
-                    self._send_sse_event(event, data)
-                    return True
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    client_alive = False
-                    return False
-
         assistant_id = (
             str(orig_edit_asst["id"])
             if (is_edit_mode and orig_edit_asst is not None)
             else uuid.uuid4().hex
         )
-        if not emit_sse(
+        turn = ActiveTurnSession(
+            chat_id=chat_id,
+            assistant_message_id=assistant_id,
+            effort_used=str(effort_plan["effort_used"]),
+            finish_now_event=finish_now_ev,
+        )
+
+        def emit_sse(event: str, data: Dict[str, Any]) -> bool:
+            turn.emit(event, data)
+            return True
+
+        emit_sse(
             "meta",
             {
                 "chat_id": chat_id,
@@ -3782,8 +5421,124 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 "project_id": project_id,
                 "injected_memory_ids": injected_memory_ids,
             },
-        ):
-            return
+        )
+
+        def _is_client_alive() -> bool:
+            return not turn.cancel_event.is_set()
+
+        st.attach_turn_session(turn)
+
+        def _run_turn_worker() -> None:
+            self._execute_detached_turn(
+                turn=turn,
+                emit_sse=emit_sse,
+                _is_client_alive=_is_client_alive,
+                chat_id=chat_id,
+                chat=chat,
+                updated_chat=updated_chat,
+                user_msg=user_msg,
+                assistant_id=assistant_id,
+                is_edit_mode=is_edit_mode,
+                content=content,
+                effort_plan=effort_plan,
+                max_runtime_s=max_runtime_s,
+                grace_s=grace_s,
+                memory_tail=memory_tail,
+                turn_user_taint=turn_user_taint,
+                user_ctx_taint=user_ctx_taint,
+                prev_ctx_taint=prev_ctx_taint,
+                injected_mem_taint=injected_mem_taint,
+                injected_memory_ids=injected_memory_ids,
+                project_id=project_id,
+                upstream_messages=upstream_messages,
+                upstream_payload=upstream_payload,
+                est_turn0_prompt_tokens=est_turn0_prompt_tokens,
+                eng_ctx_max_pre=eng_ctx_max_pre,
+                eng_pre_busy=eng_pre_busy,
+                pre_turn_seq=pre_turn_seq,
+                turn_started_at=turn_started_at,
+                persist_ctrl=persist_ctrl,
+                finish_now_ev=finish_now_ev,
+                persist_turn_deadline_mono=persist_turn_deadline_mono,
+                turn_max_tool_calls=turn_max_tool_calls,
+                turn_tool_char_budget=turn_tool_char_budget,
+                include_web_tools=include_web_tools,
+                include_recall_tools=include_recall_tools,
+                include_corpus_tools=include_corpus_tools,
+                include_table_tools=include_table_tools,
+                include_compute_tools=include_compute_tools,
+                web_mode=web_mode,
+                ctx_prefs=ctx_prefs,
+                allowed_fetch_urls=allowed_fetch_urls,
+                vision_enabled=vision_enabled,
+                has_any_tools=has_any_tools,
+                is_persist_turn=is_persist_turn,
+                state_override=st,
+                suppress_auto_memory=suppress_auto_mem,
+                request_priority=req_priority,
+                on_finished=on_finished,
+            )
+
+        threading.Thread(
+            target=_run_turn_worker,
+            name=f"megaslot-turn-{chat_id[:8]}",
+            daemon=True,
+        ).start()
+        return turn
+
+    def _execute_detached_turn(
+        self,
+        *,
+        turn: ActiveTurnSession,
+        emit_sse: Any,
+        _is_client_alive: Any,
+        chat_id: str,
+        chat: Dict[str, Any],
+        updated_chat: Optional[Dict[str, Any]],
+        user_msg: Dict[str, Any],
+        assistant_id: str,
+        is_edit_mode: bool,
+        content: str,
+        effort_plan: Dict[str, Any],
+        max_runtime_s: float,
+        grace_s: float,
+        memory_tail: str,
+        turn_user_taint: int,
+        user_ctx_taint: int,
+        prev_ctx_taint: int,
+        injected_mem_taint: int,
+        injected_memory_ids: List[str],
+        project_id: Optional[str],
+        upstream_messages: List[Dict[str, Any]],
+        upstream_payload: Dict[str, Any],
+        est_turn0_prompt_tokens: int,
+        eng_ctx_max_pre: int,
+        eng_pre_busy: bool,
+        pre_turn_seq: int,
+        turn_started_at: float,
+        persist_ctrl: Optional[PersistController],
+        finish_now_ev: Optional[threading.Event],
+        persist_turn_deadline_mono: Optional[float],
+        turn_max_tool_calls: Optional[int],
+        turn_tool_char_budget: int,
+        include_web_tools: bool,
+        include_recall_tools: bool,
+        include_corpus_tools: bool,
+        include_table_tools: bool,
+        include_compute_tools: bool,
+        web_mode: str,
+        ctx_prefs: Dict[str, Any],
+        allowed_fetch_urls: Any,
+        vision_enabled: bool,
+        has_any_tools: bool,
+        is_persist_turn: bool,
+        state_override: Optional[StudioState] = None,
+        suppress_auto_memory: bool = False,
+        request_priority: str = "",
+        on_finished: Optional[Any] = None,
+    ) -> None:
+        st = state_override if state_override is not None else self._state()
+        should_title = False
 
         reasoning_parts: List[str] = []
         content_parts: List[str] = []
@@ -3825,10 +5580,6 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         captured_turn_seq = 0
         round_min_seq = pre_turn_seq
 
-        def _is_client_alive() -> bool:
-            with sse_lock:
-                return client_alive
-
         def _capture_turn_seq_from_snap(eng: Dict[str, Any]) -> int:
             nonlocal captured_turn_seq
             if not eng.get("online"):
@@ -3847,14 +5598,17 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     # Strict session match when engine reports session_id/chat_id.
                     if sess_val == chat_id:
                         captured_turn_seq = seq_val
+                        turn.set_active_engine_seq(captured_turn_seq)
                         return captured_turn_seq
                     return 0
                 if seq_val > round_min_seq:
                     captured_turn_seq = seq_val
+                    turn.set_active_engine_seq(captured_turn_seq)
                     return captured_turn_seq
                 if not eng_pre_busy and round_min_seq == pre_turn_seq:
                     # Engine was idle before our turn (or static mock without busy/session_id).
                     captured_turn_seq = seq_val
+                    turn.set_active_engine_seq(captured_turn_seq)
                     return captured_turn_seq
                 return 0
 
@@ -3969,6 +5723,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     if captured_turn_seq > round_min_seq:
                         round_min_seq = captured_turn_seq
                     captured_turn_seq = 0
+                turn.set_active_engine_seq(0)
                 if not _is_client_alive():
                     break
                 round_tool_calls: Dict[int, Dict[str, str]] = {}
@@ -4154,8 +5909,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 }
                 if effort_plan.get("effort_switch_header"):
                     extra_req_hdrs["X-MegaSlot-Effort-Switch"] = str(effort_plan["effort_switch_header"])
+                if request_priority == "background":
+                    extra_req_hdrs["X-MegaSlot-Priority"] = "background"
                 req_headers = st.engine_headers(extra_req_hdrs)
                 conn.request("POST", f"{base_path}/v1/chat/completions", body=req_bytes, headers=req_headers)
+                turn.set_active_sock(getattr(conn, "sock", None))
                 resp = conn.getresponse()
 
                 if resp.status < 200 or resp.status >= 300:
@@ -4187,6 +5945,20 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                                 evt = json.loads(raw_data)
                             except json.JSONDecodeError:
                                 continue
+                            err_obj = evt.get("error")
+                            if err_obj:
+                                if isinstance(err_obj, dict):
+                                    msg = str(err_obj.get("message") or err_obj)
+                                    try:
+                                        error_status = int(err_obj.get("status") or 502)
+                                    except (TypeError, ValueError):
+                                        error_status = 502
+                                else:
+                                    msg = str(err_obj)
+                                    error_status = 502
+                                error_msg = f"Engine error: {msg}"
+                                stream_done = True
+                                break
                             if isinstance(evt.get("usage"), dict):
                                 round_usage = evt["usage"]
                                 upstream_usage = round_usage
@@ -4307,7 +6079,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                             break
 
                 # Flush any trailing buffered bytes in the [THINK] tag splitter at end of round
-                # (Trap #8: skip finalize flush when a loop/flood guard already halted the stream!).
+                # (Trap #8: skip finalize flush when a loop/flood guard or engine error already halted the stream!).
+                if error_msg:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+                    break
                 if not round_content_loop_stopped and not round_tool_flood_guard:
                     for kind, seg in round_splitter.feed("", finalize=True):
                         if kind == "think":
@@ -5114,7 +6893,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     emit_sse("tool_result", rec)
 
                     # Stage M2/M3 hook on successful web tool results (taint=4 -> proposed only, NEVER auto-promoted!).
-                    if is_web_tool and exec_res.get("ok") and project_id:
+                    if is_web_tool and exec_res.get("ok") and project_id and not suppress_auto_memory:
                         auto_mems = _auto_distill_tool_result(
                             st.db,
                             project_id=project_id,
@@ -5225,12 +7004,21 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 if round_finish != "tool_calls" and not ordered_calls:
                     break
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-            error_status = error_status or 502
-            error_msg = error_msg or f"Engine connection error: {exc}"
+            if turn.cancel_event.is_set():
+                finish_reason = finish_reason or "stopped"
+                runtime_cap_fired = runtime_cap_fired or "stopped"
+            else:
+                error_status = error_status or 502
+                error_msg = error_msg or f"Engine connection error: {exc}"
         except Exception as exc:
-            error_status = error_status or 500
-            error_msg = error_msg or str(exc)
+            if turn.cancel_event.is_set():
+                finish_reason = finish_reason or "stopped"
+                runtime_cap_fired = runtime_cap_fired or "stopped"
+            else:
+                error_status = error_status or 500
+                error_msg = error_msg or str(exc)
         finally:
+            turn.set_active_sock(None)
             cap_stop.set()
             if finish_now_ev is not None:
                 st.unregister_finish_now_event(chat_id, finish_now_ev)
@@ -5241,6 +7029,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     conn.close()
                 except Exception:
                     pass
+            if turn.cancel_event.is_set() and not finish_reason:
+                finish_reason = "stopped"
+                runtime_cap_fired = runtime_cap_fired or "stopped"
 
             full_reasoning = "".join(reasoning_parts)
             full_content = "".join(content_parts)
@@ -5275,6 +7066,18 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             else:
                 decode_tps = 0.0
 
+            # Finalize PERSIST status BEFORE persisting to SQLite so status & open items survive reloads!
+            if persist_ctrl is not None and not persist_status and not error_msg:
+                if finish_now_ev is not None and finish_now_ev.is_set():
+                    fin_f = persist_ctrl.finalize("finish_now")
+                elif persist_deadline_hit or runtime_cap_fired:
+                    fin_f = persist_ctrl.finalize("deadline")
+                else:
+                    fin_f = persist_ctrl.finalize("goal_met:direct")
+                persist_status = fin_f.status
+                persist_incomplete_reason = "" if fin_f.status == "completed" else fin_f.reason
+                persist_open_items = list(fin_f.open_items)
+
             # Always persist assistant output verbatim even on abort/partial stream.
             assistant_taint = max(TAINT_ASSISTANT, max_tool_taint)
             assistant_ctx_taint = max(prev_ctx_taint, turn_user_taint, injected_mem_taint, assistant_taint)
@@ -5305,6 +7108,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         assistant_taint=assistant_taint,
                         assistant_ctx_taint=assistant_ctx_taint,
                         fallback_assistant_id=assistant_id,
+                        persist_status=persist_status,
+                        persist_open_items=persist_open_items,
+                        assistant_temperature=upstream_payload.get("temperature"),
+                        assistant_lora_adapter=chat.get("lora_adapter"),
+                        assistant_turn_status=("cancelled" if turn.cancel_event.is_set() else ("error" if error_msg else (persist_status or "completed"))),
                     )
                     saved_msg["tool_records"] = tool_records
                 else:
@@ -5327,6 +7135,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         message_id=assistant_id,
                         taint=assistant_taint,
                         ctx_taint=assistant_ctx_taint,
+                        persist_status=persist_status,
+                        persist_open_items=persist_open_items,
+                        temperature=upstream_payload.get("temperature"),
+                        lora_adapter=chat.get("lora_adapter"),
+                        turn_status=("cancelled" if turn.cancel_event.is_set() else ("error" if error_msg else (persist_status or "completed"))),
                     )
                     saved_msg["tool_records"] = tool_records
 
@@ -5334,6 +7147,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         eff_prev_ctx_taint = max(prev_ctx_taint, injected_mem_taint)
         if (
             project_id
+            and not suppress_auto_memory
             and not tool_records
             and not error_msg
             and looks_like_user_directive(content)
@@ -5369,71 +7183,99 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if st.compaction_manager.should_auto_compact(est_ctx, engine_ctx_max=eng_ctx_max):
                 st.compaction_manager.schedule_async(chat_id)
 
-        with sse_lock:
-            if not client_alive:
-                return bool(not error_msg and full_content.strip())
+        artifacts_created_count = 0
+        if not error_msg and saved_msg is not None and saved_msg.get("id"):
             try:
-                if error_msg:
-                    err_payload: Dict[str, Any] = {
-                        "message": error_msg,
-                        "status": error_status,
-                        "saved_message": saved_msg,
-                    }
-                    if saved_user_after_edit is not None:
-                        err_payload["user_message"] = saved_user_after_edit
-                    if saved_version_meta is not None:
-                        err_payload["version_meta"] = saved_version_meta
-                    self._send_sse_event("error", err_payload)
-                else:
-                    final_chat = st.db.get_chat(chat_id, include_messages=False)
-                    done_payload: Dict[str, Any] = {
-                        "message": saved_msg,
-                        "chat": final_chat,
-                        "finish_reason": finish_reason or (runtime_cap_fired or "stop"),
-                        "runtime_cap": runtime_cap_fired or None,
-                        "usage": upstream_usage,
-                        "cache_hit_pct": (
-                            max(0, min(100, round(100 * cached_tokens / prompt_tokens)))
-                            if prompt_tokens > 0
-                            else None
-                        ),
-                    }
-                    if persist_ctrl is not None:
-                        if not persist_status:
-                            if finish_now_ev is not None and finish_now_ev.is_set():
-                                fin_f = persist_ctrl.finalize("finish_now")
-                            elif persist_deadline_hit or runtime_cap_fired:
-                                fin_f = persist_ctrl.finalize("deadline")
-                            else:
-                                fin_f = persist_ctrl.finalize("goal_met:direct")
-                            persist_status = fin_f.status
-                            persist_incomplete_reason = "" if fin_f.status == "completed" else fin_f.reason
-                            persist_open_items = list(fin_f.open_items)
-                        done_payload["persist_status"] = persist_status
-                        done_payload["incomplete_reason"] = persist_incomplete_reason or None
-                        done_payload["persist_open_items"] = persist_open_items
-                        done_payload["persist_swap_count"] = persist_ctrl.swap_count
-                    if persist_timings_meta:
-                        done_payload["persist_timings"] = persist_timings_meta
-                    if injected_memory_ids:
-                        done_payload["memcards_injected"] = len(injected_memory_ids)
-                    if saved_user_after_edit is not None:
-                        done_payload["user_message"] = saved_user_after_edit
-                    if saved_version_meta is not None:
-                        done_payload["version_meta"] = saved_version_meta
-                    self._send_sse_event("done", done_payload)
-                self._finish_chunked()
-                client_alive = False
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                client_alive = False
-                return False
-        # Auto-pack full 20-message solid LZMA2 pages past hot tail after streaming finishes (0 ms TTFT impact!).
-        if not error_msg:
+                created_arts = scan_message_artifacts(st.db, chat_id, str(saved_msg["id"]))
+                artifacts_created_count = len(created_arts)
+            except Exception:
+                artifacts_created_count = 0
+
+        try:
+            if error_msg:
+                err_payload: Dict[str, Any] = {
+                    "message": error_msg,
+                    "error": error_msg,
+                    "status": error_status,
+                    "saved_message": saved_msg,
+                }
+                if saved_user_after_edit is not None:
+                    err_payload["user_message"] = saved_user_after_edit
+                if saved_version_meta is not None:
+                    err_payload["version_meta"] = saved_version_meta
+                emit_sse("error", err_payload)
+            else:
+                final_chat = st.db.get_chat(chat_id, include_messages=False)
+                done_payload: Dict[str, Any] = {
+                    "message": saved_msg,
+                    "chat": final_chat,
+                    "finish_reason": finish_reason or (runtime_cap_fired or "stop"),
+                    "runtime_cap": runtime_cap_fired or None,
+                    "stopped": bool(turn.cancel_event.is_set()),
+                    "usage": upstream_usage,
+                    "cache_hit_pct": (
+                        max(0, min(100, round(100 * cached_tokens / prompt_tokens)))
+                        if prompt_tokens > 0
+                        else None
+                    ),
+                }
+                if artifacts_created_count > 0:
+                    done_payload["artifacts_created"] = artifacts_created_count
+                if persist_ctrl is not None:
+                    done_payload["persist_status"] = persist_status
+                    done_payload["incomplete_reason"] = persist_incomplete_reason or None
+                    done_payload["persist_open_items"] = persist_open_items
+                    done_payload["persist_swap_count"] = persist_ctrl.swap_count
+                if persist_timings_meta:
+                    done_payload["persist_timings"] = persist_timings_meta
+                if injected_memory_ids:
+                    done_payload["memcards_injected"] = len(injected_memory_ids)
+                if saved_user_after_edit is not None:
+                    done_payload["user_message"] = saved_user_after_edit
+                if saved_version_meta is not None:
+                    done_payload["version_meta"] = saved_version_meta
+                emit_sse("done", done_payload)
+            # Auto-pack full 20-message solid LZMA2 pages past hot tail after streaming finishes (0 ms TTFT impact!).
+            if not error_msg:
+                try:
+                    st.db.maybe_archive_old_messages(chat_id)
+                except Exception:
+                    pass
+            should_title = bool(not error_msg and not turn.cancel_event.is_set() and full_content.strip())
+        finally:
+            st.finish_turn_session(turn)
+        if on_finished is not None:
             try:
-                st.db.maybe_archive_old_messages(chat_id)
+                approval_urls = [
+                    str(r.get("requires_approval_url"))
+                    for r in tool_records
+                    if isinstance(r, dict) and r.get("requires_approval_url")
+                ]
+                on_finished(
+                    {
+                        "status": "error" if error_msg else (finish_reason or "stop"),
+                        "error": error_msg,
+                        "error_status": error_status,
+                        "persist_status": persist_status,
+                        "open_items": list(persist_open_items),
+                        "message_id": str(saved_msg["id"]) if (saved_msg and saved_msg.get("id")) else "",
+                        "requires_approval_urls": approval_urls,
+                        "cancelled": bool(turn.cancel_event.is_set()),
+                        "artifacts_created": artifacts_created_count,
+                    }
+                )
             except Exception:
                 pass
-        return bool(not error_msg and full_content.strip())
+        if should_title:
+            try:
+                st.titler.schedule(chat_id)
+            except Exception:
+                pass
+            try:
+                if st.get_autocomplete_mode() == "hybrid":
+                    st.next_suggester.schedule(chat_id)
+            except Exception:
+                pass
 
 
 def _classify_and_store_memory(
@@ -5623,6 +7465,8 @@ def create_server(
     compaction_enabled: bool = True,
     compaction_manager: Optional[CompactionManager] = None,
     titler: Optional[ChatTitler] = None,
+    prompt_suggester: Optional[LocalPromptSuggester] = None,
+    next_suggester: Optional[NextPromptSuggester] = None,
     python_sandbox: Optional[WindowsAppContainerSandbox] = None,
     enable_compute_by_default: bool = False,
 ) -> StudioServer:
@@ -5643,6 +7487,8 @@ def create_server(
         compaction_enabled=compaction_enabled,
         compaction_manager=compaction_manager,
         titler=titler,
+        prompt_suggester=prompt_suggester,
+        next_suggester=next_suggester,
         storage_config_path=storage_config_path,
         python_sandbox=python_sandbox,
         enable_compute_by_default=enable_compute_by_default,

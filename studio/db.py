@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -84,7 +85,11 @@ CREATE TABLE IF NOT EXISTS chats (
     history_rev INTEGER NOT NULL DEFAULT 0,
     context_header TEXT NOT NULL DEFAULT '',
     active_epoch_id TEXT DEFAULT NULL,
-    compaction_enabled INTEGER NOT NULL DEFAULT 1
+    compaction_enabled INTEGER NOT NULL DEFAULT 1,
+    lora_adapter TEXT DEFAULT NULL,
+    artifacts_scanned_seq INTEGER NOT NULL DEFAULT 0,
+    ab_run_id TEXT DEFAULT NULL,
+    import_batch_id TEXT DEFAULT NULL
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -114,6 +119,12 @@ CREATE TABLE IF NOT EXISTS messages (
     archive_length INTEGER NOT NULL DEFAULT 0,
     archive_item_idx INTEGER NOT NULL DEFAULT 0,
     is_archived INTEGER NOT NULL DEFAULT 0,
+    persist_status TEXT NOT NULL DEFAULT '',
+    persist_open_items TEXT NOT NULL DEFAULT '',
+    job_id TEXT DEFAULT NULL,
+    temperature REAL DEFAULT NULL,
+    lora_adapter TEXT DEFAULT NULL,
+    turn_status TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
 
@@ -145,6 +156,7 @@ CREATE TABLE IF NOT EXISTS memories (
     evidence_quote TEXT NOT NULL DEFAULT '',
     valid_from REAL DEFAULT NULL,
     valid_to REAL DEFAULT NULL,
+    import_batch_id TEXT DEFAULT NULL,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -257,6 +269,7 @@ CREATE TABLE IF NOT EXISTS attachments (
     blob_archive_codec TEXT NOT NULL DEFAULT '',
     inline_archive_offset INTEGER NOT NULL DEFAULT 0,
     inline_archive_length INTEGER NOT NULL DEFAULT 0,
+    preload_full INTEGER NOT NULL DEFAULT 0,
     blob BLOB,
     created_at REAL NOT NULL
 );
@@ -302,6 +315,15 @@ CREATE TABLE IF NOT EXISTS studio_settings (
     updated_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS prompt_templates (
+    id TEXT PRIMARY KEY,
+    slug TEXT UNIQUE NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS message_versions (
     id TEXT PRIMARY KEY,
     chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
@@ -326,8 +348,113 @@ CREATE TABLE IF NOT EXISTS message_versions (
     cached_tokens INTEGER NOT NULL DEFAULT 0,
     assistant_taint INTEGER NOT NULL DEFAULT 0,
     assistant_ctx_taint INTEGER NOT NULL DEFAULT 0,
+    assistant_temperature REAL DEFAULT NULL,
+    assistant_lora_adapter TEXT DEFAULT NULL,
+    assistant_turn_status TEXT NOT NULL DEFAULT '',
     is_active INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ab_runs (
+    id TEXT PRIMARY KEY,
+    source_chat_id TEXT NOT NULL,
+    source_message_id TEXT DEFAULT NULL,
+    prompt_text TEXT NOT NULL DEFAULT '',
+    frozen_memory_tail TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'preparing',
+    winner_arm_id TEXT DEFAULT NULL,
+    error TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ab_arms (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES ab_runs(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    chat_id TEXT DEFAULT NULL,
+    job_id TEXT DEFAULT NULL,
+    effort TEXT NOT NULL DEFAULT 'high',
+    temperature REAL DEFAULT NULL,
+    lora_adapter TEXT DEFAULT NULL,
+    is_existing_answer INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'queued',
+    error TEXT NOT NULL DEFAULT '',
+    assistant_message_id TEXT DEFAULT NULL,
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    cache_hint TEXT NOT NULL DEFAULT 'warm',
+    created_at REAL NOT NULL,
+    finished_at REAL DEFAULT NULL
+);
+
+CREATE TABLE IF NOT EXISTS import_batches (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'staged',
+    manifest_sha TEXT NOT NULL DEFAULT '',
+    trusted INTEGER NOT NULL DEFAULT 0,
+    counts_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL,
+    committed_at REAL DEFAULT NULL
+);
+
+CREATE TABLE IF NOT EXISTS import_id_map (
+    batch_id TEXT NOT NULL REFERENCES import_batches(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    old_id TEXT NOT NULL,
+    new_id TEXT NOT NULL,
+    PRIMARY KEY(batch_id, kind, old_id)
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    title TEXT NOT NULL DEFAULT '',
+    filename TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'code',
+    lang TEXT NOT NULL DEFAULT '',
+    head_version INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS artifact_versions (
+    id TEXT PRIMARY KEY,
+    artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+    version_num INTEGER NOT NULL,
+    source_kind TEXT NOT NULL DEFAULT 'fence',
+    message_id TEXT DEFAULT NULL,
+    turn_version_num INTEGER NOT NULL DEFAULT 0,
+    fence_idx INTEGER NOT NULL DEFAULT -1,
+    attachment_id TEXT DEFAULT NULL,
+    content_text TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL DEFAULT '',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    taint INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    UNIQUE(artifact_id, version_num)
+);
+
+CREATE TABLE IF NOT EXISTS turn_jobs (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'prompt',
+    state TEXT NOT NULL DEFAULT 'queued',
+    spec_json TEXT NOT NULL DEFAULT '{}',
+    not_before REAL DEFAULT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    auto_continue_left INTEGER NOT NULL DEFAULT 0,
+    turn_id TEXT DEFAULT NULL,
+    user_message_id TEXT DEFAULT NULL,
+    result_message_id TEXT DEFAULT NULL,
+    result_status TEXT NOT NULL DEFAULT '',
+    open_items_json TEXT NOT NULL DEFAULT '[]',
+    error TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    started_at REAL DEFAULT NULL,
+    finished_at REAL DEFAULT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_chat_seq ON messages(chat_id, seq);
@@ -428,6 +555,7 @@ class StudioDB:
         )
         self.hot_tail_messages = max(4, min(200, int(hot_tail_messages)))
         self._local = threading.local()
+        self._conn_epoch = 0
         self._conns: List[sqlite3.Connection] = []
         self._conn_lock = threading.Lock()
         self._write_lock = threading.RLock()
@@ -443,8 +571,15 @@ class StudioDB:
 
     def _get_conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
-        if conn is not None:
+        ep = getattr(self._local, "conn_epoch", -1)
+        if conn is not None and ep == self._conn_epoch:
             return conn
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._local.conn = None
         conn = sqlite3.connect(
             str(self.db_path),
             timeout=10.0,
@@ -457,9 +592,26 @@ class StudioDB:
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
         self._local.conn = conn
+        self._local.conn_epoch = self._conn_epoch
         with self._conn_lock:
             self._conns.append(conn)
         return conn
+
+    def reset_connections_after_restore(self) -> None:
+        """Close all pooled SQLite connections and bump epoch so threads re-open the restored DB."""
+        with self._conn_lock:
+            self._conn_epoch += 1
+            conns = list(self._conns)
+            self._conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if hasattr(self._local, "conn"):
+            delattr(self._local, "conn")
+        self._closed = False
+        self._bump_fts_version()
 
     def _init_schema(self) -> None:
         with self._write_lock:
@@ -504,6 +656,14 @@ class StudioDB:
                 conn.execute("ALTER TABLE chats ADD COLUMN compaction_enabled INTEGER NOT NULL DEFAULT 1;")
             if "title_source" not in cols:
                 conn.execute("ALTER TABLE chats ADD COLUMN title_source TEXT NOT NULL DEFAULT 'heuristic';")
+            if "lora_adapter" not in cols:
+                conn.execute("ALTER TABLE chats ADD COLUMN lora_adapter TEXT DEFAULT NULL;")
+            if "artifacts_scanned_seq" not in cols:
+                conn.execute("ALTER TABLE chats ADD COLUMN artifacts_scanned_seq INTEGER NOT NULL DEFAULT 0;")
+            if "ab_run_id" not in cols:
+                conn.execute("ALTER TABLE chats ADD COLUMN ab_run_id TEXT DEFAULT NULL;")
+            if "import_batch_id" not in cols:
+                conn.execute("ALTER TABLE chats ADD COLUMN import_batch_id TEXT DEFAULT NULL;")
             msg_cols = {
                 r["name"]
                 for r in conn.execute("PRAGMA table_info(messages)").fetchall()
@@ -532,6 +692,28 @@ class StudioDB:
                 conn.execute("ALTER TABLE messages ADD COLUMN archive_item_idx INTEGER NOT NULL DEFAULT 0;")
             if msg_cols and "is_archived" not in msg_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0;")
+            if msg_cols and "persist_status" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN persist_status TEXT NOT NULL DEFAULT '';")
+            if msg_cols and "persist_open_items" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN persist_open_items TEXT NOT NULL DEFAULT '';")
+            if msg_cols and "job_id" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN job_id TEXT DEFAULT NULL;")
+            if msg_cols and "temperature" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN temperature REAL DEFAULT NULL;")
+            if msg_cols and "lora_adapter" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN lora_adapter TEXT DEFAULT NULL;")
+            if msg_cols and "turn_status" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN turn_status TEXT NOT NULL DEFAULT '';")
+            mv_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(message_versions)").fetchall()
+            }
+            if mv_cols and "assistant_temperature" not in mv_cols:
+                conn.execute("ALTER TABLE message_versions ADD COLUMN assistant_temperature REAL DEFAULT NULL;")
+            if mv_cols and "assistant_lora_adapter" not in mv_cols:
+                conn.execute("ALTER TABLE message_versions ADD COLUMN assistant_lora_adapter TEXT DEFAULT NULL;")
+            if mv_cols and "assistant_turn_status" not in mv_cols:
+                conn.execute("ALTER TABLE message_versions ADD COLUMN assistant_turn_status TEXT NOT NULL DEFAULT '';")
             if msg_cols:
                 conn.execute("UPDATE messages SET origin_message_id = id WHERE origin_message_id = '';")
             mem_cols = {
@@ -546,6 +728,8 @@ class StudioDB:
                 conn.execute("ALTER TABLE memories ADD COLUMN valid_from REAL DEFAULT NULL;")
             if mem_cols and "valid_to" not in mem_cols:
                 conn.execute("ALTER TABLE memories ADD COLUMN valid_to REAL DEFAULT NULL;")
+            if mem_cols and "import_batch_id" not in mem_cols:
+                conn.execute("ALTER TABLE memories ADD COLUMN import_batch_id TEXT DEFAULT NULL;")
             if mem_cols:
                 conn.execute("UPDATE memories SET valid_from = created_at WHERE valid_from IS NULL;")
             att_cols = {
@@ -578,6 +762,8 @@ class StudioDB:
                 conn.execute("ALTER TABLE attachments ADD COLUMN inline_archive_offset INTEGER NOT NULL DEFAULT 0;")
             if att_cols and "inline_archive_length" not in att_cols:
                 conn.execute("ALTER TABLE attachments ADD COLUMN inline_archive_length INTEGER NOT NULL DEFAULT 0;")
+            if att_cols and "preload_full" not in att_cols:
+                conn.execute("ALTER TABLE attachments ADD COLUMN preload_full INTEGER NOT NULL DEFAULT 0;")
             if att_cols:
                 conn.execute("UPDATE attachments SET corpus_doc_id = id WHERE corpus_doc_id = '';")
                 conn.execute("UPDATE attachments SET full_chars = length(extracted_text) WHERE full_chars = 0 AND kind = 'document' AND length(extracted_text) > 0;")
@@ -633,6 +819,20 @@ class StudioDB:
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_compaction_job "
                 "ON compaction_jobs(chat_id) WHERE state NOT IN ('done', 'failed');"
             )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_chat ON artifacts(chat_id, updated_at DESC);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_chat_filename ON artifacts(chat_id, filename);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_artifact_versions_art ON artifact_versions(artifact_id, version_num);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_artifact_versions_msg ON artifact_versions(message_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_turn_jobs_queue ON turn_jobs(state, position ASC, created_at ASC);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_turn_jobs_chat ON turn_jobs(chat_id, position ASC, created_at ASC);")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_one_running_turn_job "
+                "ON turn_jobs(state) WHERE state = 'running';"
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_job_id ON messages(job_id) WHERE job_id IS NOT NULL;")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_chats_parent ON chats(parent_chat_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_chats_ab_run ON chats(ab_run_id) WHERE ab_run_id IS NOT NULL;")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ab_arms_run ON ab_arms(run_id, label);")
             # Backfill sanitized memories_fts entries for any pre-M3 rows missing from FTS.
             self._sync_missing_memories_fts(conn)
             # One-time migration v2: close FTS secret leak (triggers, re-index via _index_message,
@@ -784,6 +984,7 @@ class StudioDB:
         web_mode: str = "auto",
         prompt_version: int = CURRENT_PROMPT_VERSION,
         compute_tools_ever_enabled: int = 0,
+        lora_adapter: Optional[str] = None,
     ) -> Dict[str, Any]:
         norm_header = (header_effort or "high").strip().lower()
         if norm_header not in VALID_EFFORTS:
@@ -800,6 +1001,9 @@ class StudioDB:
             raise ValueError("max_runtime_s must be between 0 and 86400")
         clean_title = (title or "New Chat").strip() or "New Chat"
         title_source = "heuristic" if clean_title == "New Chat" else "user"
+        norm_lora: Optional[str] = None
+        if lora_adapter is not None:
+            norm_lora = str(lora_adapter).strip()[:120]
         chat_id = uuid.uuid4().hex
         now = time.time()
         with self._write_lock:
@@ -810,8 +1014,8 @@ class StudioDB:
                     id, title, title_source, created_at, updated_at,
                     header_effort, current_effort, temperature, max_runtime_s,
                     web_mode, prompt_version, compute_tools_ever_enabled,
-                    system_prompt, pinned, archived, project_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                    system_prompt, pinned, archived, project_id, lora_adapter
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
                 """,
                 (
                     chat_id,
@@ -828,6 +1032,7 @@ class StudioDB:
                     1 if compute_tools_ever_enabled else 0,
                     str(system_prompt or ""),
                     project_id,
+                    norm_lora,
                 ),
             )
             row = conn.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
@@ -957,6 +1162,7 @@ class StudioDB:
         q: str = "",
         include_archived: bool = False,
         project_filter: str = "all",
+        include_ab_arms: bool = False,
     ) -> List[Dict[str, Any]]:
         query = (q or "").strip()
         conn = self._get_conn()
@@ -964,6 +1170,8 @@ class StudioDB:
         filter_params: List[Any] = []
         if not include_archived:
             clauses.append("c.archived = 0")
+        if not include_ab_arms:
+            clauses.append("c.ab_run_id IS NULL")
         pf = (project_filter or "all").strip()
         if pf == "free":
             clauses.append("c.project_id IS NULL")
@@ -1062,6 +1270,19 @@ class StudioDB:
                         d["tool_records"] = []
                 else:
                     d["tool_records"] = []
+        for d in msgs:
+            d["persist_status"] = str(d.get("persist_status") or "")
+            raw_poi = d.get("persist_open_items")
+            if isinstance(raw_poi, list):
+                d["persist_open_items"] = [str(x) for x in raw_poi]
+            elif isinstance(raw_poi, str) and raw_poi.strip():
+                try:
+                    parsed_poi = json.loads(raw_poi)
+                    d["persist_open_items"] = [str(x) for x in parsed_poi] if isinstance(parsed_poi, list) else []
+                except json.JSONDecodeError:
+                    d["persist_open_items"] = []
+            else:
+                d["persist_open_items"] = []
         return msgs
 
     def _hydrate_attachment_dict(self, d: Dict[str, Any], *, include_blob: bool = False) -> Dict[str, Any]:
@@ -1333,6 +1554,9 @@ class StudioDB:
             "context_header",
             "active_epoch_id",
             "compaction_enabled",
+            "lora_adapter",
+            "ab_run_id",
+            "import_batch_id",
         }
         updates: List[str] = []
         params: List[Any] = []
@@ -1408,6 +1632,12 @@ class StudioDB:
             elif k == "compaction_enabled":
                 updates.append("compaction_enabled = ?")
                 params.append(1 if v else 0)
+            elif k == "lora_adapter":
+                updates.append("lora_adapter = ?")
+                params.append(None if v is None else str(v).strip()[:120])
+            elif k in ("ab_run_id", "import_batch_id"):
+                updates.append(f"{k} = ?")
+                params.append(None if v is None else str(v).strip()[:120])
 
         with self._write_lock:
             conn = self._get_conn()
@@ -2013,12 +2243,31 @@ class StudioDB:
         taint: int = 0,
         ctx_taint: int = 0,
         blob_sha: str = "",
+        persist_status: str = "",
+        persist_open_items: Optional[Sequence[str]] = None,
+        job_id: Optional[str] = None,
+        temperature: Optional[float] = None,
+        lora_adapter: Optional[str] = None,
+        turn_status: str = "",
     ) -> Dict[str, Any]:
         msg_id = message_id or uuid.uuid4().hex
         now = time.time()
         eff_taint = clamp_taint(taint)
         eff_ctx_taint = max(eff_taint, clamp_taint(ctx_taint))
         clean_blob_sha = str(blob_sha or "").strip()[:128]
+        clean_persist_status = str(persist_status or "").strip()
+        if isinstance(persist_open_items, str):
+            raw_poi_s = persist_open_items.strip()
+            try:
+                parsed_in = json.loads(raw_poi_s) if raw_poi_s else []
+                poi_list = [str(x) for x in parsed_in] if isinstance(parsed_in, list) else []
+            except json.JSONDecodeError:
+                poi_list = []
+        elif persist_open_items:
+            poi_list = [str(x) for x in persist_open_items]
+        else:
+            poi_list = []
+        poi_json = json.dumps(poi_list, ensure_ascii=False) if poi_list else ""
         with self._write_lock:
             conn = self._get_conn()
             conn.execute("BEGIN IMMEDIATE")
@@ -2048,8 +2297,9 @@ class StudioDB:
                         id, chat_id, parent_id, origin_message_id, seq, role, content, reasoning_content,
                         tool_calls_json, effort_used, think_tokens, answer_tokens,
                         think_ms, tool_ms, total_ms, decode_tps, prompt_tokens, cached_tokens, memory_tail,
-                        taint, ctx_taint, blob_sha, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        taint, ctx_taint, blob_sha, persist_status, persist_open_items, job_id,
+                        temperature, lora_adapter, turn_status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         msg_id,
@@ -2074,9 +2324,20 @@ class StudioDB:
                         eff_taint,
                         eff_ctx_taint,
                         clean_blob_sha,
+                        clean_persist_status,
+                        poi_json,
+                        (str(job_id) if job_id else None),
+                        (float(temperature) if temperature is not None else None),
+                        (str(lora_adapter).strip()[:120] if lora_adapter is not None else None),
+                        str(turn_status or "").strip()[:40],
                         now,
                     ),
                 )
+                if job_id and role == "user":
+                    conn.execute(
+                        "UPDATE turn_jobs SET user_message_id = ? WHERE id = ?",
+                        (msg_id, str(job_id)),
+                    )
                 # Only _index_message may write to messages_fts; it always redacts secrets.
                 self._index_message(conn, msg_id, chat_id, str(content), str(reasoning_content))
                 if (
@@ -2105,7 +2366,10 @@ class StudioDB:
                 raise
             row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
         assert row is not None
-        return dict(row)
+        out_msg = dict(row)
+        out_msg["persist_status"] = clean_persist_status
+        out_msg["persist_open_items"] = poi_list
+        return out_msg
 
     def update_message(self, message_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
         allowed = {
@@ -2125,6 +2389,11 @@ class StudioDB:
             "taint",
             "ctx_taint",
             "blob_sha",
+            "persist_status",
+            "persist_open_items",
+            "temperature",
+            "lora_adapter",
+            "turn_status",
         }
         updates: List[str] = []
         params: List[Any] = []
@@ -2138,6 +2407,17 @@ class StudioDB:
                 params.append(clamp_taint(v))
             elif k in ("think_ms", "tool_ms", "total_ms", "decode_tps"):
                 params.append(float(v or 0.0))
+            elif k == "temperature":
+                params.append(float(v) if v is not None else None)
+            elif k == "lora_adapter":
+                params.append(str(v).strip()[:120] if v is not None else None)
+            elif k == "turn_status":
+                params.append(str(v or "").strip()[:40])
+            elif k == "persist_open_items":
+                if isinstance(v, (list, tuple)):
+                    params.append(json.dumps([str(x) for x in v], ensure_ascii=False) if v else "")
+                else:
+                    params.append(str(v or ""))
             else:
                 params.append(str(v))
         if not updates:
@@ -2500,6 +2780,38 @@ class StudioDB:
                         "DELETE FROM message_versions WHERE chat_id = ? AND user_message_id = ?",
                         (chat_id, m_rb["id"]),
                     )
+                # Tier 2A artifact hook: remove versions derived from rolled-back messages & rewind scan seq.
+                gone_mids = [str(m_rb["id"]) for m_rb in p["msgs"]]
+                if gone_mids:
+                    ph_gm = ",".join("?" for _ in gone_mids)
+                    affected_art_ids = [
+                        str(r["artifact_id"])
+                        for r in conn.execute(
+                            f"SELECT DISTINCT artifact_id FROM artifact_versions WHERE message_id IN ({ph_gm})",
+                            gone_mids,
+                        ).fetchall()
+                    ]
+                    conn.execute(
+                        f"DELETE FROM artifact_versions WHERE message_id IN ({ph_gm})",
+                        gone_mids,
+                    )
+                    for aid_rb in affected_art_ids:
+                        max_v = conn.execute(
+                            "SELECT COALESCE(MAX(version_num), 0) AS mv FROM artifact_versions WHERE artifact_id = ?",
+                            (aid_rb,),
+                        ).fetchone()
+                        new_head = int(max_v["mv"]) if max_v else 0
+                        if new_head <= 0:
+                            conn.execute("DELETE FROM artifacts WHERE id = ?", (aid_rb,))
+                        else:
+                            conn.execute(
+                                "UPDATE artifacts SET head_version = ?, updated_at = ? WHERE id = ?",
+                                (new_head, now, aid_rb),
+                            )
+                conn.execute(
+                    "UPDATE chats SET artifacts_scanned_seq = MIN(artifacts_scanned_seq, ?) WHERE id = ?",
+                    (max(0, int(target["seq"]) - 1), chat_id),
+                )
                 conn.execute(
                     "DELETE FROM messages WHERE chat_id = ? AND seq >= ?",
                     (chat_id, target["seq"]),
@@ -2577,7 +2889,16 @@ class StudioDB:
             "draft": {"content": str(target["content"] or ""), "attachments": draft_atts},
         }
 
-    def branch_chat(self, chat_id: str, message_id: str) -> Dict[str, Any]:
+    def branch_chat(
+        self,
+        chat_id: str,
+        message_id: str,
+        *,
+        title: Optional[str] = None,
+        lora_adapter: Any = ...,
+        ab_run_id: Optional[str] = None,
+        include_target_message: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         now = time.time()
         with self._write_lock:
             conn = self._get_conn()
@@ -2596,8 +2917,11 @@ class StudioDB:
                     raise KeyError("Message not found")
 
                 src_title = str(src_chat["title"] or "New Chat").strip() or "New Chat"
-                branch_title = src_title if src_title.endswith(" (branch)") else f"{src_title} (branch)"
-                branch_title = branch_title[:200]
+                if title is not None and str(title).strip():
+                    branch_title = str(title).strip()[:200]
+                else:
+                    branch_title = src_title if src_title.endswith(" (branch)") else f"{src_title} (branch)"
+                    branch_title = branch_title[:200]
                 new_chat_id = uuid.uuid4().hex
 
                 src_keys = src_chat.keys()
@@ -2608,6 +2932,10 @@ class StudioDB:
                 src_prompt_ver = int(src_chat["prompt_version"] or 1) if "prompt_version" in src_keys else 1
                 src_folders_json = str(src_chat["mounted_folders_json"] or "[]") if "mounted_folders_json" in src_keys else "[]"
                 src_approved_json = str(src_chat["approved_fetch_urls_json"] or "[]") if "approved_fetch_urls_json" in src_keys else "[]"
+                if lora_adapter is ...:
+                    src_lora = src_chat["lora_adapter"] if "lora_adapter" in src_keys else None
+                else:
+                    src_lora = None if lora_adapter is None else str(lora_adapter).strip()[:120]
                 conn.execute(
                     """
                     INSERT INTO chats (
@@ -2618,8 +2946,8 @@ class StudioDB:
                         prompt_version, mounted_folders_json, approved_fetch_urls_json,
                         system_prompt, pinned, archived,
                         project_id, parent_chat_id, branch_from_msg_id, history_rev,
-                        context_header, active_epoch_id, compaction_enabled
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0, ?, NULL, ?)
+                        context_header, active_epoch_id, compaction_enabled, lora_adapter, ab_run_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0, ?, NULL, ?, ?, ?)
                     """,
                     (
                         new_chat_id,
@@ -2645,12 +2973,18 @@ class StudioDB:
                         message_id,
                         src_chat["context_header"] or "",
                         src_chat["compaction_enabled"] if "compaction_enabled" in src_keys else 1,
+                        src_lora,
+                        (str(ab_run_id).strip()[:120] if ab_run_id else None),
                     ),
                 )
 
                 is_user_target = target["role"] == "user"
-                op = "<" if is_user_target else "<="
-                branch_cut_seq = (int(target["seq"]) - 1) if is_user_target else int(target["seq"])
+                if include_target_message is None:
+                    op = "<" if is_user_target else "<="
+                    branch_cut_seq = (int(target["seq"]) - 1) if is_user_target else int(target["seq"])
+                else:
+                    op = "<=" if include_target_message else "<"
+                    branch_cut_seq = int(target["seq"]) if include_target_message else (int(target["seq"]) - 1)
                 src_msgs = conn.execute(
                     f"SELECT * FROM messages WHERE chat_id = ? AND seq {op} ? ORDER BY seq ASC, created_at ASC",
                     (chat_id, target["seq"]),
@@ -2698,8 +3032,10 @@ class StudioDB:
                             reasoning_content, tool_calls_json, effort_used, think_tokens,
                             answer_tokens, think_ms, tool_ms, total_ms, decode_tps, prompt_tokens, cached_tokens,
                             memory_tail, taint, ctx_taint, blob_sha,
-                            archive_offset, archive_length, archive_item_idx, is_archived, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            archive_offset, archive_length, archive_item_idx, is_archived,
+                            persist_status, persist_open_items, temperature, lora_adapter, turn_status,
+                            created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             new_mid,
@@ -2728,6 +3064,11 @@ class StudioDB:
                             new_m_len,
                             m_item,
                             m_is_arch,
+                            m["persist_status"] if "persist_status" in m_keys else "",
+                            m["persist_open_items"] if "persist_open_items" in m_keys else "",
+                            m["temperature"] if "temperature" in m_keys else None,
+                            m["lora_adapter"] if "lora_adapter" in m_keys else None,
+                            m["turn_status"] if "turn_status" in m_keys else "",
                             m["created_at"],
                         ),
                     )
@@ -2846,6 +3187,7 @@ class StudioDB:
                         (chat_id, old_mid),
                     ).fetchall()
                     for vr in v_rows:
+                        vr_keys = vr.keys()
                         conn.execute(
                             """
                             INSERT INTO message_versions (
@@ -2854,8 +3196,9 @@ class StudioDB:
                                 assistant_content, assistant_reasoning, assistant_tool_calls_json, assistant_effort,
                                 think_tokens, answer_tokens, think_ms, tool_ms, total_ms, decode_tps,
                                 prompt_tokens, cached_tokens, assistant_taint, assistant_ctx_taint,
+                                assistant_temperature, assistant_lora_adapter, assistant_turn_status,
                                 is_active, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 uuid.uuid4().hex,
@@ -2881,10 +3224,84 @@ class StudioDB:
                                 vr["cached_tokens"],
                                 vr["assistant_taint"],
                                 vr["assistant_ctx_taint"],
+                                vr["assistant_temperature"] if "assistant_temperature" in vr_keys else None,
+                                vr["assistant_lora_adapter"] if "assistant_lora_adapter" in vr_keys else None,
+                                vr["assistant_turn_status"] if "assistant_turn_status" in vr_keys else "",
                                 vr["is_active"],
                                 vr["created_at"],
                             ),
                         )
+
+                # Tier 2A artifact hook: copy artifacts & versions belonging to forked prefix in the same transaction.
+                src_arts = conn.execute(
+                    "SELECT * FROM artifacts WHERE chat_id = ? ORDER BY created_at ASC",
+                    (chat_id,),
+                ).fetchall()
+                if src_arts and id_map:
+                    ph_idmap = ",".join("?" for _ in id_map)
+                    src_mids_list = list(id_map.keys())
+                    for sa in src_arts:
+                        sa_vers = conn.execute(
+                            f"""
+                            SELECT * FROM artifact_versions
+                            WHERE artifact_id = ? AND message_id IN ({ph_idmap})
+                            ORDER BY version_num ASC
+                            """,
+                            [sa["id"]] + src_mids_list,
+                        ).fetchall()
+                        if not sa_vers:
+                            continue
+                        new_aid_br = uuid.uuid4().hex
+                        conn.execute(
+                            """
+                            INSERT INTO artifacts (
+                                id, chat_id, title, filename, kind, lang,
+                                head_version, pinned, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                new_aid_br,
+                                new_chat_id,
+                                sa["title"],
+                                sa["filename"],
+                                sa["kind"],
+                                sa["lang"],
+                                len(sa_vers),
+                                sa["pinned"],
+                                sa["created_at"],
+                                sa["updated_at"],
+                            ),
+                        )
+                        for v_idx, sav in enumerate(sa_vers, start=1):
+                            mapped_mid = id_map.get(str(sav["message_id"] or ""), None)
+                            conn.execute(
+                                """
+                                INSERT INTO artifact_versions (
+                                    id, artifact_id, version_num, source_kind, message_id,
+                                    turn_version_num, fence_idx, attachment_id, content_text,
+                                    sha256, size_bytes, taint, created_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    uuid.uuid4().hex,
+                                    new_aid_br,
+                                    v_idx,
+                                    sav["source_kind"],
+                                    mapped_mid,
+                                    sav["turn_version_num"],
+                                    sav["fence_idx"],
+                                    sav["attachment_id"],
+                                    sav["content_text"],
+                                    sav["sha256"],
+                                    sav["size_bytes"],
+                                    sav["taint"],
+                                    sav["created_at"],
+                                ),
+                            )
+                conn.execute(
+                    "UPDATE chats SET artifacts_scanned_seq = ? WHERE id = ?",
+                    (max(0, branch_cut_seq), new_chat_id),
+                )
 
                 # Copy server-registered chat_images so forked chats keep all grounded photos!
                 img_rows = conn.execute(
@@ -4855,18 +5272,25 @@ class StudioDB:
     # Last-User Edit & Multi-Version A/B Answer Switching (`message_versions`)
     # ------------------------------------------------------------------
     def _build_version_meta_map(
-        self, chat_id: str, user_message_ids: Sequence[str]
+        self,
+        chat_id: str,
+        user_message_ids: Sequence[str],
+        *,
+        include_content: bool = False,
     ) -> Dict[str, Dict[str, Any]]:
         uids = [str(u) for u in user_message_ids if u]
         if not uids:
             return {}
         conn = self._get_conn()
         ph = ",".join("?" for _ in uids)
+        extra_cols = ", assistant_content, assistant_reasoning" if include_content else ""
         rows = conn.execute(
             f"""
             SELECT user_message_id, version_num, user_effort, assistant_effort,
                    decode_tps, total_ms, think_tokens, answer_tokens,
-                   is_active, created_at
+                   prompt_tokens, cached_tokens,
+                   assistant_temperature, assistant_lora_adapter, assistant_turn_status,
+                   is_active, created_at{extra_cols}
             FROM message_versions
             WHERE chat_id = ? AND user_message_id IN ({ph})
             ORDER BY user_message_id ASC, version_num ASC
@@ -4879,29 +5303,39 @@ class StudioDB:
 
         meta_map: Dict[str, Dict[str, Any]] = {}
         for uid, items in grouped.items():
-            if len(items) <= 1:
+            if len(items) <= 1 and not include_content:
                 continue
             active_num = items[-1]["version_num"]
             for it in items:
                 if int(it.get("is_active") or 0):
                     active_num = int(it["version_num"])
+            versions_list: List[Dict[str, Any]] = []
+            for it in items:
+                entry: Dict[str, Any] = {
+                    "version_num": int(it["version_num"]),
+                    "user_effort": str(it.get("user_effort") or ""),
+                    "assistant_effort": str(it.get("assistant_effort") or ""),
+                    "decode_tps": float(it.get("decode_tps") or 0.0),
+                    "total_ms": float(it.get("total_ms") or 0.0),
+                    "think_tokens": int(it.get("think_tokens") or 0),
+                    "answer_tokens": int(it.get("answer_tokens") or 0),
+                    "prompt_tokens": int(it.get("prompt_tokens") or 0),
+                    "cached_tokens": int(it.get("cached_tokens") or 0),
+                    "assistant_temperature": it.get("assistant_temperature"),
+                    "assistant_lora_adapter": it.get("assistant_lora_adapter"),
+                    "assistant_turn_status": str(it.get("assistant_turn_status") or ""),
+                    "is_active": int(it.get("is_active") or 0),
+                    "created_at": float(it.get("created_at") or 0.0),
+                }
+                if include_content:
+                    entry["assistant_content"] = str(it.get("assistant_content") or "")
+                    entry["assistant_reasoning"] = str(it.get("assistant_reasoning") or "")
+                versions_list.append(entry)
             meta_map[uid] = {
                 "user_message_id": uid,
                 "active_version": int(active_num),
                 "version_count": len(items),
-                "versions": [
-                    {
-                        "version_num": int(it["version_num"]),
-                        "user_effort": str(it.get("user_effort") or ""),
-                        "assistant_effort": str(it.get("assistant_effort") or ""),
-                        "decode_tps": float(it.get("decode_tps") or 0.0),
-                        "total_ms": float(it.get("total_ms") or 0.0),
-                        "think_tokens": int(it.get("think_tokens") or 0),
-                        "answer_tokens": int(it.get("answer_tokens") or 0),
-                        "created_at": float(it.get("created_at") or 0.0),
-                    }
-                    for it in items
-                ],
+                "versions": versions_list,
             }
         return meta_map
 
@@ -4979,8 +5413,9 @@ class StudioDB:
                     assistant_content, assistant_reasoning, assistant_tool_calls_json, assistant_effort,
                     think_tokens, answer_tokens, think_ms, tool_ms, total_ms, decode_tps,
                     prompt_tokens, cached_tokens, assistant_taint, assistant_ctx_taint,
+                    assistant_temperature, assistant_lora_adapter, assistant_turn_status,
                     is_active, created_at
-                ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                 """,
                 (
                     uuid.uuid4().hex,
@@ -5005,6 +5440,9 @@ class StudioDB:
                     int(a_dict.get("cached_tokens") or 0) if a_dict else 0,
                     int(a_dict.get("taint") or 0) if a_dict else 0,
                     int(a_dict.get("ctx_taint") or 0) if a_dict else 0,
+                    a_dict.get("temperature") if a_dict else None,
+                    a_dict.get("lora_adapter") if a_dict else None,
+                    str(a_dict.get("turn_status") or "") if a_dict else "",
                     now,
                 ),
             )
@@ -5035,9 +5473,20 @@ class StudioDB:
         assistant_taint: int,
         assistant_ctx_taint: int,
         fallback_assistant_id: Optional[str] = None,
+        persist_status: str = "",
+        persist_open_items: Optional[Sequence[str]] = None,
+        assistant_temperature: Optional[float] = None,
+        assistant_lora_adapter: Optional[str] = None,
+        assistant_turn_status: str = "",
     ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
         """Persist edited turn as the newest active version (auto-selected) while preserving all prior versions."""
         now = time.time()
+        clean_persist_status = str(persist_status or "").strip()
+        clean_temp = float(assistant_temperature) if assistant_temperature is not None else None
+        clean_lora = str(assistant_lora_adapter).strip()[:120] if assistant_lora_adapter is not None else None
+        clean_tstatus = str(assistant_turn_status or "").strip()[:40]
+        poi_list = [str(x) for x in persist_open_items] if persist_open_items else []
+        poi_json = json.dumps(poi_list, ensure_ascii=False) if poi_list else ""
         with self._write_lock:
             u_cur, a_cur = self.get_last_turn_pair(chat_id, user_message_id)
             self.snapshot_initial_turn_version(chat_id, user_message_id)
@@ -5062,8 +5511,9 @@ class StudioDB:
                         assistant_content, assistant_reasoning, assistant_tool_calls_json, assistant_effort,
                         think_tokens, answer_tokens, think_ms, tool_ms, total_ms, decode_tps,
                         prompt_tokens, cached_tokens, assistant_taint, assistant_ctx_taint,
+                        assistant_temperature, assistant_lora_adapter, assistant_turn_status,
                         is_active, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                     """,
                     (
                         uuid.uuid4().hex,
@@ -5089,6 +5539,9 @@ class StudioDB:
                         int(cached_tokens or 0),
                         clamp_taint(assistant_taint),
                         clamp_taint(assistant_ctx_taint),
+                        clean_temp,
+                        clean_lora,
+                        clean_tstatus,
                         now,
                     ),
                 )
@@ -5121,6 +5574,8 @@ class StudioDB:
                         SET content = ?, reasoning_content = ?, tool_calls_json = ?, effort_used = ?,
                             think_tokens = ?, answer_tokens = ?, think_ms = ?, tool_ms = ?, total_ms = ?,
                             decode_tps = ?, prompt_tokens = ?, cached_tokens = ?, taint = ?, ctx_taint = ?,
+                            persist_status = ?, persist_open_items = ?,
+                            temperature = ?, lora_adapter = ?, turn_status = ?,
                             is_archived = 0, archive_offset = 0, archive_length = 0, archive_item_idx = 0,
                             created_at = ?
                         WHERE id = ?
@@ -5140,6 +5595,11 @@ class StudioDB:
                             int(cached_tokens or 0),
                             clamp_taint(assistant_taint),
                             clamp_taint(assistant_ctx_taint),
+                            clean_persist_status,
+                            poi_json,
+                            clean_temp,
+                            clean_lora,
+                            clean_tstatus,
                             now,
                             asst_id,
                         ),
@@ -5153,8 +5613,9 @@ class StudioDB:
                             id, chat_id, parent_id, origin_message_id, seq, role, content, reasoning_content,
                             tool_calls_json, effort_used, think_tokens, answer_tokens,
                             think_ms, tool_ms, total_ms, decode_tps, prompt_tokens, cached_tokens, memory_tail,
-                            taint, ctx_taint, blob_sha, created_at
-                        ) VALUES (?, ?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', ?)
+                            taint, ctx_taint, blob_sha, persist_status, persist_open_items,
+                            temperature, lora_adapter, turn_status, created_at
+                        ) VALUES (?, ?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             asst_id,
@@ -5176,6 +5637,11 @@ class StudioDB:
                             int(cached_tokens or 0),
                             clamp_taint(assistant_taint),
                             clamp_taint(assistant_ctx_taint),
+                            clean_persist_status,
+                            poi_json,
+                            clean_temp,
+                            clean_lora,
+                            clean_tstatus,
                             now,
                         ),
                     )
@@ -5267,12 +5733,14 @@ class StudioDB:
 
                 if a_cur is not None:
                     asst_id = str(a_cur["id"])
+                    t_keys = target_row.keys()
                     conn.execute(
                         """
                         UPDATE messages
                         SET content = ?, reasoning_content = ?, tool_calls_json = ?, effort_used = ?,
                             think_tokens = ?, answer_tokens = ?, think_ms = ?, tool_ms = ?, total_ms = ?,
                             decode_tps = ?, prompt_tokens = ?, cached_tokens = ?, taint = ?, ctx_taint = ?,
+                            temperature = ?, lora_adapter = ?, turn_status = ?,
                             is_archived = 0, archive_offset = 0, archive_length = 0, archive_item_idx = 0,
                             created_at = ?
                         WHERE id = ?
@@ -5292,6 +5760,9 @@ class StudioDB:
                             int(target_row["cached_tokens"] or 0),
                             int(target_row["assistant_taint"] or 0),
                             int(target_row["assistant_ctx_taint"] or 0),
+                            target_row["assistant_temperature"] if "assistant_temperature" in t_keys else None,
+                            target_row["assistant_lora_adapter"] if "assistant_lora_adapter" in t_keys else None,
+                            str(target_row["assistant_turn_status"] or "") if "assistant_turn_status" in t_keys else "",
                             float(target_row["created_at"] or now),
                             asst_id,
                         ),
@@ -5329,7 +5800,9 @@ class StudioDB:
         }
 
     def list_turn_versions(self, chat_id: str, user_message_id: str) -> Dict[str, Any]:
-        meta = self._build_version_meta_map(chat_id, [user_message_id]).get(str(user_message_id))
+        meta = self._build_version_meta_map(
+            chat_id, [user_message_id], include_content=True
+        ).get(str(user_message_id))
         if meta is None:
             return {
                 "user_message_id": str(user_message_id),
@@ -5338,6 +5811,26 @@ class StudioDB:
                 "versions": [],
             }
         return meta
+
+    def get_turn_version(self, chat_id: str, user_message_id: str, version_num: int) -> Optional[Dict[str, Any]]:
+        """Return full content + telemetry for a single message_versions entry."""
+        conn = self._get_conn()
+        row = conn.execute(
+            """
+            SELECT * FROM message_versions
+            WHERE chat_id = ? AND user_message_id = ? AND version_num = ?
+            """,
+            (str(chat_id), str(user_message_id), int(version_num)),
+        ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["prefix_hit_pct"] = (
+            round(100.0 * float(d["cached_tokens"]) / float(d["prompt_tokens"]), 1)
+            if int(d.get("prompt_tokens") or 0) > 0
+            else 0.0
+        )
+        return d
 
     # ---- Per-chat verified image registry (/api/img/<chat_id>/<n>) ----
 
@@ -5722,3 +6215,221 @@ class StudioDB:
                     pass
                 raise
         return removed
+
+    # ------------------------------------------------------------------
+    # Mounted-folder preload_full helpers (Tier 1.5)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _folder_id_for_path(raw_path: str) -> str:
+        norm = os.path.normcase(str(raw_path or "").strip()).lower()
+        return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+
+    def set_folder_preload_full(
+        self, chat_id: str, folder_id_or_path: str, enabled: bool
+    ) -> Optional[Dict[str, Any]]:
+        """Toggle `preload_full` on a mounted folder entry and its anchor attachment rows."""
+        target = str(folder_id_or_path or "").strip()
+        target_low = target.lower()
+        flag = 1 if enabled else 0
+        with self._write_lock:
+            folders = self.get_chat_mounted_folders(chat_id)
+            matched: Optional[Dict[str, Any]] = None
+            doc_ids: List[str] = []
+            for entry in folders:
+                p_str = str(entry.get("path") or "")
+                fid = str(entry.get("id") or self._folder_id_for_path(p_str))
+                entry["id"] = fid
+                if fid.lower() == target_low or p_str.lower() == target_low:
+                    entry["preload_full"] = flag
+                    matched = dict(entry)
+                    fmap = entry.get("files") if isinstance(entry.get("files"), dict) else {}
+                    for meta in fmap.values():
+                        if isinstance(meta, dict) and meta.get("doc_id"):
+                            doc_ids.append(str(meta["doc_id"]))
+            if matched is None:
+                return None
+            self.set_chat_mounted_folders(chat_id, folders)
+            if doc_ids:
+                conn = self._get_conn()
+                ph = ",".join("?" for _ in doc_ids)
+                conn.execute(
+                    f"UPDATE attachments SET preload_full = ? "
+                    f"WHERE chat_id = ? AND message_id IS NULL AND id IN ({ph})",
+                    [flag, str(chat_id), *doc_ids],
+                )
+            return matched
+
+    def get_folder_token_stats(self, chat_id: str, doc_ids: Sequence[str]) -> Dict[str, int]:
+        """Metadata-only sum of chunks/chars/est_tokens for a folder's indexed corpus docs."""
+        ids = [str(d) for d in doc_ids if d]
+        if not ids:
+            return {"est_tokens": 0, "full_chars": 0, "chunk_count": 0, "doc_count": 0}
+        conn = self._get_conn()
+        ph = ",".join("?" for _ in ids)
+        row = conn.execute(
+            f"""
+            SELECT
+                COUNT(DISTINCT corpus_doc_id) AS doc_count,
+                COUNT(*) AS chunk_count,
+                COALESCE(SUM(est_tokens), 0) AS est_tokens,
+                COALESCE(SUM(char_end - char_start), 0) AS full_chars
+            FROM corpus_chunks
+            WHERE chat_id = ? AND corpus_doc_id IN ({ph})
+            """,
+            [str(chat_id), *ids],
+        ).fetchone()
+        if row is None:
+            return {"est_tokens": 0, "full_chars": 0, "chunk_count": 0, "doc_count": 0}
+        est_tok = int(row["est_tokens"] or 0)
+        full_chars = int(row["full_chars"] or 0)
+        if est_tok <= 0 and full_chars > 0:
+            est_tok = max(1, (full_chars + 3) // 4)
+        return {
+            "est_tokens": est_tok,
+            "full_chars": full_chars,
+            "chunk_count": int(row["chunk_count"] or 0),
+            "doc_count": int(row["doc_count"] or 0),
+        }
+
+    def get_folder_full_docs(self, chat_id: str, doc_ids: Sequence[str]) -> Tuple[List[Dict[str, str]], int]:
+        """Hydrate full ordered text for all `doc_ids` belonging to a preloaded mounted folder."""
+        ids = [str(d) for d in doc_ids if d]
+        if not ids:
+            return [], 0
+        conn = self._get_conn()
+        ph = ",".join("?" for _ in ids)
+        rows = conn.execute(
+            f"""
+            SELECT * FROM corpus_chunks
+            WHERE chat_id = ? AND corpus_doc_id IN ({ph})
+            ORDER BY filename ASC, chunk_idx ASC
+            """,
+            [str(chat_id), *ids],
+        ).fetchall()
+        hydrated = self._hydrate_corpus_chunks([dict(r) for r in rows])
+        by_doc: Dict[str, Dict[str, Any]] = {}
+        order: List[str] = []
+        total_tokens = 0
+        for ch in hydrated:
+            did = str(ch.get("corpus_doc_id") or "")
+            if did not in by_doc:
+                by_doc[did] = {"doc_id": did, "filename": str(ch.get("filename") or ""), "parts": []}
+                order.append(did)
+            by_doc[did]["parts"].append(str(ch.get("text") or ""))
+            total_tokens += int(ch.get("est_tokens") or 0)
+        docs_out: List[Dict[str, str]] = []
+        for did in order:
+            entry = by_doc[did]
+            joined = "".join(entry["parts"])
+            docs_out.append({"doc_id": did, "filename": entry["filename"], "text": joined})
+        if total_tokens <= 0 and docs_out:
+            total_tokens = max(1, (sum(len(d["text"]) for d in docs_out) + 3) // 4)
+        return docs_out, total_tokens
+
+    # ------------------------------------------------------------------
+    # Prompt Templates CRUD (Tier 1.4)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _normalize_prompt_slug(raw_slug: str) -> str:
+        s = re.sub(r"[^a-z0-9_-]+", "-", str(raw_slug or "").strip().lower().lstrip("/")).strip("-_")
+        if not s:
+            raise ValueError("Prompt slug must contain letters or digits")
+        return s[:64]
+
+    @staticmethod
+    def _iso_now() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    def list_prompt_templates(self) -> List[Dict[str, Any]]:
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT id, slug, title, body, created_at, updated_at FROM prompt_templates ORDER BY slug ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_prompt_template(self, template_id_or_slug: str) -> Optional[Dict[str, Any]]:
+        key = str(template_id_or_slug or "").strip()
+        if not key:
+            return None
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT id, slug, title, body, created_at, updated_at FROM prompt_templates WHERE id = ? OR LOWER(slug) = LOWER(?) LIMIT 1",
+            (key, key.lstrip("/")),
+        ).fetchone()
+        return _row_to_dict(row)
+
+    def create_prompt_template(self, *, slug: str, title: str, body: str) -> Dict[str, Any]:
+        norm_slug = self._normalize_prompt_slug(slug)
+        clean_title = str(title or "").strip()[:120]
+        if not clean_title:
+            raise ValueError("Prompt title cannot be empty")
+        clean_body = str(body or "")
+        if not clean_body.strip():
+            raise ValueError("Prompt body cannot be empty")
+        tpl_id = uuid.uuid4().hex
+        now_iso = self._iso_now()
+        with self._write_lock:
+            conn = self._get_conn()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO prompt_templates (id, slug, title, body, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (tpl_id, norm_slug, clean_title, clean_body, now_iso, now_iso),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"Prompt slug '{norm_slug}' already exists") from exc
+            row = conn.execute(
+                "SELECT id, slug, title, body, created_at, updated_at FROM prompt_templates WHERE id = ?",
+                (tpl_id,),
+            ).fetchone()
+        out = _row_to_dict(row)
+        assert out is not None
+        return out
+
+    def update_prompt_template(self, template_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
+        allowed = {"slug", "title", "body"}
+        updates: List[str] = []
+        params: List[Any] = []
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k == "slug":
+                updates.append("slug = ?")
+                params.append(self._normalize_prompt_slug(str(v or "")))
+            elif k == "title":
+                clean = str(v or "").strip()[:120]
+                if not clean:
+                    raise ValueError("Prompt title cannot be empty")
+                updates.append("title = ?")
+                params.append(clean)
+            elif k == "body":
+                clean_b = str(v if v is not None else "")
+                if not clean_b.strip():
+                    raise ValueError("Prompt body cannot be empty")
+                updates.append("body = ?")
+                params.append(clean_b)
+        with self._write_lock:
+            conn = self._get_conn()
+            if conn.execute("SELECT id FROM prompt_templates WHERE id = ?", (str(template_id),)).fetchone() is None:
+                return None
+            if updates:
+                updates.append("updated_at = ?")
+                params.append(self._iso_now())
+                params.append(str(template_id))
+                try:
+                    conn.execute(f"UPDATE prompt_templates SET {', '.join(updates)} WHERE id = ?", params)
+                except sqlite3.IntegrityError as exc:
+                    raise ValueError("Prompt slug already exists") from exc
+            row = conn.execute(
+                "SELECT id, slug, title, body, created_at, updated_at FROM prompt_templates WHERE id = ?",
+                (str(template_id),),
+            ).fetchone()
+        return _row_to_dict(row)
+
+    def delete_prompt_template(self, template_id: str) -> bool:
+        with self._write_lock:
+            conn = self._get_conn()
+            cur = conn.execute("DELETE FROM prompt_templates WHERE id = ?", (str(template_id),))
+            return cur.rowcount > 0

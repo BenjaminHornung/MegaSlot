@@ -90,12 +90,23 @@
 
       <div class="shelf-head">
         <span>CHATS</span>
-        <span class="sub" id="chat-count-lbl">0 CHATS</span>
+        <div class="shelf-head-right">
+          <button type="button" class="cc-btn rail-arch-btn" id="btn-toggle-archived" aria-pressed="false" title="Show or hide archived chats">ARCH</button>
+          <span class="px-spin search-hd-spin" id="search-hd-spin" hidden aria-hidden="true" title="Searching…"></span>
+          <span class="sub" id="chat-count-lbl">0 CHATS</span>
+        </div>
       </div>
 
       <button type="button" class="snes-btn primary-b new-chat-btn" id="btn-new-chat">
         <span class="btn-glyph">+</span> NEW CHAT
       </button>
+      <div class="new-chat-adapter-row" id="new-chat-adapter-row" title="LoRA adapter for new chats">
+        <label class="adapter-lbl" for="new-chat-adapter-select">ADAPTER</label>
+        <select id="new-chat-adapter-select" class="adapter-select" aria-label="LoRA adapter for new chats">
+          <option value="__default__">Engine default</option>
+          <option value="">Base only</option>
+        </select>
+      </div>
 
       <div class="search-bay">
         <input
@@ -155,7 +166,8 @@
                 <g class="epoch-chip"><rect x="9" y="18" width="14" height="7" fill="#d99a26"/><rect x="10" y="19" width="12" height="5" fill="#18202a"/><rect x="12" y="20" width="8" height="1" fill="#ffd97d"/><rect x="12" y="22" width="5" height="1" fill="#6ef785"/></g>
               </svg>
             </span>
-            <span class="epoch-badge" id="epoch-badge" hidden></span>
+            <button type="button" class="epoch-badge" id="epoch-badge" hidden title="Inspect compaction epochs"></button>
+            <span class="adapter-active-chip" id="adapter-active-chip" hidden title="Active chat LoRA adapter"></span>
             <span class="header-effort-chip" id="header-effort-chip" title="Re-reads conversation when effort header changes"></span>
           </div>
 
@@ -176,6 +188,17 @@
                 <option value="ddg">DDG</option>
               </select>
             </label>
+            <button type="button" class="ctl-btn neutral art-btn" id="btn-toggle-artifacts" title="Toggle Artifacts Panel">
+              <span class="led" id="art-led"></span>
+              ART <span class="mem-nav-badge" id="art-nav-badge">0</span></button>
+            <button type="button" class="ctl-btn neutral jobs-btn" id="btn-open-jobs" title="Open Job Queue (/jobs)">
+              <span class="led" id="jobs-led"></span>
+              QUEUE <span class="mem-nav-badge" id="jobs-nav-badge">0</span></button>
+            <button type="button" class="ctl-btn neutral tree-btn" id="btn-open-tree" title="Branch Tree &amp; A/B Comparison (/tree, /ab)">
+              <span class="led" id="tree-led"></span>
+              [TREE]</button>
+            <button type="button" class="ctl-btn neutral backup-btn" id="btn-open-backup" title="Backup, Restore &amp; Portable Bundles (/backup)">
+              [BAK]</button>
             <button type="button" class="ctl-btn neutral mem-btn" id="btn-toggle-mem" title="Toggle Memory Bank (shortcut: ])">
               <svg class="px mc-icon" id="mc-nav" width="9" height="10" viewBox="0 0 9 10" aria-hidden="true">
                 <path d="M0 0h7v1h1v1h1v8H0z" fill="#5a6675"/>
@@ -209,6 +232,7 @@
                 </div>
               </div>
             </div>
+            <button type="button" class="ctl-btn neutral" id="btn-sfx-toggle" aria-pressed="false" title="Toggle PERSIST earcon sounds (saved in localStorage)">[SFX ON]</button>
             <button type="button" class="ctl-btn neutral" id="btn-mcp-modal" title="Studio settings">⚙</button>
           </div>
         </div>
@@ -222,6 +246,10 @@
           <div class="empty-crt" id="empty-state">What are you working on?</div>
           <div class="history-load-bar" id="history-load-bar" hidden>
             <button type="button" class="history-load-btn" id="btn-load-older">[↑ LOAD OLDER ARCHIVED MESSAGES]</button>
+          </div>
+          <div class="archive-decompress-banner" id="archive-decompress-banner" hidden role="status" aria-live="polite">
+            <span class="px-spin" aria-hidden="true"></span>
+            <span>▲ DECOMPRESSING OLDER MESSAGES…</span>
           </div>
           <div class="msg-list" id="msg-list"></div>
           <div class="history-load-bar bottom" id="history-jump-latest-bar" hidden>
@@ -271,6 +299,7 @@
             </span>
 
             <div class="composer-right-pills">
+              <button type="button" class="ctl-btn neutral ac-toggle-btn" id="btn-ac-toggle" title="Composer autocomplete: Local / Hybrid / Off (/autocomplete)">[AC: LOC]</button>
               <div class="chat-pill maxrun-pill" role="group" aria-label="Max runtime limit">
                 <label class="cp-lbl" for="max-run-select">MAX RUN</label>
                 <select id="max-run-select" class="maxrun-select" aria-label="Max runtime limit">
@@ -305,6 +334,28 @@
             </div>
           </div>
 
+          <div class="folder-mount-progress" id="folder-mount-progress" hidden role="status" aria-live="polite">
+            <div class="fmp-row">
+              <span class="led g blink" id="fmp-led"></span>
+              <span class="fmp-label" id="fmp-label">MOUNTING…</span>
+              <span class="fmp-file" id="fmp-file"></span>
+            </div>
+            <div class="fmp-bar-track" aria-hidden="true">
+              <div class="fmp-bar-fill" id="fmp-bar-fill" style="width:0%"></div>
+            </div>
+          </div>
+          <div class="async-activity-bar" id="async-activity-bar" hidden role="status" aria-live="polite">
+            <div class="aab-row">
+              <span class="px-spin" id="aab-spin" aria-hidden="true"></span>
+              <span class="aab-glyph" id="aab-glyph" hidden aria-hidden="true"></span>
+              <span class="aab-label" id="aab-label"></span>
+              <span class="aab-pct" id="aab-pct" hidden></span>
+              <span class="aab-more" id="aab-more" hidden></span>
+            </div>
+            <div class="aab-bar-track" id="aab-bar-track" aria-hidden="true">
+              <div class="aab-bar-fill" id="aab-bar-fill" style="width:0%"></div>
+            </div>
+          </div>
           <div class="mounted-folders-bar" id="mounted-folders-bar" hidden></div>
           <div class="pending-attachments" id="pending-attachments" hidden></div>
 
@@ -317,13 +368,20 @@
               accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.docx,.xlsx,.pptx,.odt,.txt,.md,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.xml,.html,.css,.js,.ts,.tsx,.jsx,.py,.c,.cpp,.h,.hpp,.cu,.cuh,.rs,.go,.java,.cs,.sql,.sh,.ps1,.log,.diff,.patch,.ini,.cfg"
             >
             <button type="button" class="attach-btn" id="btn-attach" title="Attach documents or images (max 64 files · 100 MiB docs / 20 MiB images)">+</button>
-            <textarea
-              id="composer-input"
-              class="composer-textarea"
-              rows="1"
-              placeholder="Message…"
-              aria-label="Message input"
-            ></textarea>
+            <button type="button" class="attach-btn fld-mount-btn" id="btn-folder-mount" title="Mount local folder (read-only)">[+FLD]</button>
+            <button type="button" class="attach-btn prompts-btn" id="btn-prompts-modal" title="Prompt Library (/prompts)">TPL</button>
+            <div class="composer-input-wrap" id="composer-input-wrap">
+              <div class="composer-ghost" id="composer-ghost" aria-hidden="true"></div>
+              <textarea
+                id="composer-input"
+                class="composer-textarea"
+                rows="1"
+                placeholder="Message…"
+                aria-label="Message input"
+              ></textarea>
+              <span class="composer-tab-pill" id="composer-tab-pill" hidden aria-hidden="true">[TAB]</span>
+            </div>
+            <button type="button" class="attach-btn queue-send-btn" id="btn-queue-send" title="Enqueue current message in the sequential Job Queue">[QUEUE]</button>
             <button type="button" class="send-btn" id="btn-send">SEND ▶</button>
             <span class="send-spark-trail" id="send-spark-trail" aria-hidden="true"><i></i><i></i><i></i></span>
             <button type="button" class="send-btn stop" id="btn-stop" hidden>■ STOP</button>
@@ -521,6 +579,69 @@
             </svg>
             <div class="mem-empty-title">INSERT MEMORY CARD<span class="mem-empty-cur" aria-hidden="true"></span></div>
           </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 4th child of #studio-main: Dockable Artifact Sidepanel (Tier 2A) -->
+    <aside class="artifact-dock bevel-out" id="artifact-dock" hidden aria-label="Artifacts sidepanel">
+      <div class="art-hd">
+        <div class="art-hd-left">
+          <span class="led g" id="art-dock-led"></span>
+          <span class="art-hd-title">ARTIFACTS</span>
+          <span class="mem-nav-badge" id="art-dock-count">0</span>
+        </div>
+        <button type="button" class="ctl-btn neutral" id="btn-art-close" title="Close artifacts panel">×</button>
+      </div>
+      <div class="art-tabs" id="art-tabs" role="tablist" aria-label="Chat artifacts"></div>
+      <div class="art-toolbar" id="art-toolbar" hidden>
+        <div class="art-ver-nav">
+          <button type="button" class="cc-btn" id="btn-art-ver-prev" title="Previous version">◀</button>
+          <span class="art-ver-lbl" id="art-ver-label">v1/1</span>
+          <button type="button" class="cc-btn" id="btn-art-ver-next" title="Next version">▶</button>
+        </div>
+        <div class="art-mode-seg" role="group" aria-label="Artifact display mode">
+          <button type="button" class="cc-btn active" data-art-mode="code">CODE</button>
+          <button type="button" class="cc-btn" data-art-mode="view">VIEW</button>
+          <button type="button" class="cc-btn" data-art-mode="diff">DIFF</button>
+        </div>
+        <div class="art-head-ops">
+          <span class="art-taint-badge" id="art-taint-badge" hidden></span>
+          <button type="button" class="cc-btn" id="btn-art-pin" title="Pin or unpin artifact">PIN</button>
+          <select id="art-merge-select" class="art-merge-sel" title="Merge this artifact into another">
+            <option value="">MERGE…</option>
+          </select>
+          <button type="button" class="cc-btn danger" id="btn-art-delete" title="Delete artifact (keeps message)">DEL</button>
+        </div>
+      </div>
+      <div class="art-body" id="art-body">
+        <div class="art-empty" id="art-empty">No artifacts extracted yet. Named code blocks, blocks &gt;= 15 lines, diagrams, or manual [PIN] appear here.</div>
+        <div class="art-code-wrap" id="art-code-wrap" hidden><pre class="art-pre"><code id="art-code-el"></code></pre></div>
+        <div class="art-view-wrap md-body" id="art-view-wrap" hidden></div>
+        <div class="art-diff-wrap" id="art-diff-wrap" hidden>
+          <div class="art-diff-controls">
+            <label>FROM <select id="art-diff-from"></select></label>
+            <label>TO <select id="art-diff-to"></select></label>
+            <span id="art-diff-stats" class="art-diff-stats"></span>
+          </div>
+          <div class="art-diff-lines" id="art-diff-lines"></div>
+        </div>
+        <div class="art-edit-wrap" id="art-edit-wrap" hidden>
+          <textarea id="art-edit-textarea" class="art-edit-textarea" spellcheck="false" aria-label="Edit artifact content"></textarea>
+          <div class="art-edit-actions">
+            <span class="art-edit-hint" id="art-edit-hint">Saving creates a new version inheriting taint.</span>
+            <button type="button" class="ctl-btn neutral" id="btn-art-edit-cancel">CANCEL</button>
+            <button type="button" class="ctl-btn ok" id="btn-art-edit-save">SAVE NEW VERSION</button>
+          </div>
+        </div>
+      </div>
+      <div class="art-foot" id="art-foot" hidden>
+        <div class="art-meta-line" id="art-meta-line">—</div>
+        <div class="art-foot-actions">
+          <button type="button" class="ctl-btn neutral" id="btn-art-copy">COPY</button>
+          <button type="button" class="ctl-btn neutral" id="btn-art-save">SAVE</button>
+          <button type="button" class="ctl-btn neutral" id="btn-art-edit">EDIT</button>
+          <button type="button" class="ctl-btn ok" id="btn-art-to-draft">→CHAT</button>
         </div>
       </div>
     </aside>
@@ -724,6 +845,327 @@
       </table>
       <div class="corpus-empty" id="corpus-empty" hidden>No documents indexed in this chat yet. Upload a document or mount a folder with /folder.</div>
     </div>
+  </div>
+</div>
+
+<!-- Project Edit Modal (name, description, pinned_summary -> PATCH /api/projects/<id>) -->
+<div class="lightbox-backdrop tier1-modal" id="project-edit-modal" hidden role="dialog" aria-modal="true" aria-label="Edit project">
+  <div class="lightbox-box tier1-modal-box bevel-out">
+    <div class="lightbox-hd">
+      <span>EDIT PROJECT</span>
+      <button type="button" class="ctl-btn neutral" id="btn-proj-edit-close">✕ CLOSE</button>
+    </div>
+    <form class="tier1-modal-body" id="project-edit-form">
+      <div class="mcp-row">
+        <label class="mcp-lbl" for="proj-edit-name">Name</label>
+        <input type="text" id="proj-edit-name" class="mcp-input" maxlength="120" required>
+      </div>
+      <div class="mcp-row">
+        <label class="mcp-lbl" for="proj-edit-desc">Description</label>
+        <input type="text" id="proj-edit-desc" class="mcp-input" maxlength="500" placeholder="Optional project description…">
+      </div>
+      <div class="mcp-row">
+        <label class="mcp-lbl" for="proj-edit-summary">Pinned summary (frozen into chat context header on turn 1)</label>
+        <textarea id="proj-edit-summary" class="sys-textarea" rows="5" maxlength="2000" placeholder="Key project facts, conventions, or goals injected into new chats…"></textarea>
+      </div>
+      <div class="tier1-modal-foot">
+        <button type="button" class="ctl-btn neutral" id="btn-proj-edit-cancel">CANCEL</button>
+        <button type="submit" class="ctl-btn ok" id="btn-proj-edit-save">SAVE PROJECT</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Memory Edit Modal (title, content -> PATCH /api/memories/<id>) -->
+<div class="lightbox-backdrop tier1-modal" id="memory-edit-modal" hidden role="dialog" aria-modal="true" aria-label="Edit memory">
+  <div class="lightbox-box tier1-modal-box bevel-out">
+    <div class="lightbox-hd">
+      <span>EDIT MEMORY</span>
+      <button type="button" class="ctl-btn neutral" id="btn-mem-edit-close">✕ CLOSE</button>
+    </div>
+    <form class="tier1-modal-body" id="memory-edit-form">
+      <div class="mcp-row">
+        <label class="mcp-lbl" for="mem-edit-title">Title</label>
+        <input type="text" id="mem-edit-title" class="mcp-input" maxlength="200" required>
+      </div>
+      <div class="mcp-row">
+        <label class="mcp-lbl" for="mem-edit-content">Content</label>
+        <textarea id="mem-edit-content" class="sys-textarea" rows="5" required></textarea>
+      </div>
+      <div class="tier1-modal-foot">
+        <button type="button" class="ctl-btn neutral" id="btn-mem-edit-cancel">CANCEL</button>
+        <button type="submit" class="ctl-btn ok" id="btn-mem-edit-save">SAVE MEMORY</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Epoch Inspector Modal (kept & dropped items per compaction epoch) -->
+<div class="lightbox-backdrop tier1-modal" id="epoch-modal" hidden role="dialog" aria-modal="true" aria-label="Epoch inspector">
+  <div class="lightbox-box epoch-modal-box bevel-out">
+    <div class="lightbox-hd">
+      <div class="sys-modal-hd-left">
+        <span>EPOCH INSPECTOR</span>
+        <span class="sys-scope-pill">COMPACTION HISTORY</span>
+      </div>
+      <button type="button" class="ctl-btn neutral" id="btn-epoch-modal-close">✕ CLOSE</button>
+    </div>
+    <div class="tier1-modal-body epoch-modal-body" id="epoch-modal-body">
+      <div class="tier1-empty">No compaction epochs yet.</div>
+    </div>
+  </div>
+</div>
+
+<!-- Fork Chat Modal (optional LoRA adapter selection) -->
+<div class="lightbox-backdrop tier1-modal" id="fork-modal" hidden role="dialog" aria-modal="true" aria-label="Fork chat">
+  <div class="lightbox-box tier1-modal-box bevel-out">
+    <div class="lightbox-hd">
+      <span>FORK CHAT</span>
+      <button type="button" class="ctl-btn neutral" id="btn-fork-cancel">✕ CLOSE</button>
+    </div>
+    <form class="tier1-modal-body" id="fork-form">
+      <div class="mcp-row">
+        <label class="mcp-lbl" for="fork-adapter-select">LoRA Adapter for forked branch</label>
+        <select id="fork-adapter-select" class="mcp-input adapter-select-full">
+          <option value="__default__">Engine default (omit)</option>
+          <option value="">Base model only</option>
+        </select>
+      </div>
+      <div class="tier1-modal-foot">
+        <button type="button" class="ctl-btn neutral" id="btn-fork-close2">CANCEL</button>
+        <button type="submit" class="ctl-btn ok" id="btn-fork-confirm">FORK BRANCH</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Prompt Library Modal (CRUD + cursor-position insert into composer) -->
+<div class="lightbox-backdrop tier1-modal" id="prompts-modal" hidden role="dialog" aria-modal="true" aria-label="Prompt library">
+  <div class="lightbox-box prompts-modal-box bevel-out">
+    <div class="lightbox-hd">
+      <div class="sys-modal-hd-left">
+        <span>PROMPT LIBRARY</span>
+        <span class="sys-scope-pill">INSERT AT CURSOR · /slug</span>
+      </div>
+      <div class="lightbox-hd-actions">
+        <button type="button" class="ctl-btn ok" id="btn-prompt-new">+ NEW</button>
+        <button type="button" class="ctl-btn neutral" id="btn-prompts-close">✕ CLOSE</button>
+      </div>
+    </div>
+    <div class="prompts-modal-body">
+      <div class="prompts-list" id="prompts-list">
+        <div class="tier1-empty">No saved prompt templates yet.</div>
+      </div>
+      <form class="prompts-editor" id="prompts-editor-form" hidden>
+        <div class="mcp-row">
+          <label class="mcp-lbl" for="prompt-slug-input">Slash slug (e.g. review, summarize)</label>
+          <input type="text" id="prompt-slug-input" class="mcp-input" maxlength="64" placeholder="review" required>
+        </div>
+        <div class="mcp-row">
+          <label class="mcp-lbl" for="prompt-title-input">Title</label>
+          <input type="text" id="prompt-title-input" class="mcp-input" maxlength="120" placeholder="Code Review Checklist" required>
+        </div>
+        <div class="mcp-row">
+          <label class="mcp-lbl" for="prompt-body-input">Template body</label>
+          <textarea id="prompt-body-input" class="sys-textarea" rows="7" placeholder="Text inserted at the current cursor position…" required></textarea>
+        </div>
+        <div class="tier1-modal-foot">
+          <button type="button" class="ctl-btn neutral" id="btn-prompt-edit-cancel">CANCEL</button>
+          <button type="submit" class="ctl-btn ok" id="btn-prompt-save">SAVE TEMPLATE</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- Job Queue Modal (Tier 2A: persistent sequential turn queue) -->
+<div class="lightbox-backdrop tier1-modal" id="jobs-modal" hidden role="dialog" aria-modal="true" aria-label="Job Queue">
+  <div class="lightbox-box jobs-modal-box bevel-out">
+    <div class="lightbox-hd">
+      <div class="sys-modal-hd-left">
+        <span class="led" id="jobs-modal-led"></span>
+        <span>JOB CARTRIDGES</span>
+        <span class="sys-scope-pill" id="jobs-summary-pill">IDLE</span>
+      </div>
+      <div class="lightbox-hd-actions">
+        <button type="button" class="ctl-btn neutral" id="btn-jobs-pause">PAUSE</button>
+        <label class="jobs-win-lbl" title="Optional active window (local HH:MM)">
+          <input type="time" id="jobs-win-start" class="jobs-time-inp" aria-label="Window start">
+          <span>–</span>
+          <input type="time" id="jobs-win-end" class="jobs-time-inp" aria-label="Window end">
+        </label>
+        <button type="button" class="ctl-btn neutral" id="btn-jobs-win-save">SET</button>
+        <button type="button" class="ctl-btn neutral" id="btn-jobs-close">✕ CLOSE</button>
+      </div>
+    </div>
+    <div class="jobs-modal-body">
+      <form class="jobs-enqueue-form" id="jobs-enqueue-form">
+        <div class="jobs-enq-row">
+          <select id="jobs-target-select" class="mcp-input jobs-target-sel" aria-label="Target chat">
+            <option value="current">Current chat</option>
+            <option value="new">New chat</option>
+          </select>
+          <input type="text" id="jobs-new-chat-title" class="mcp-input" placeholder="New chat title…" maxlength="120" hidden>
+          <select id="jobs-effort-select" class="mcp-input jobs-sm-sel" aria-label="Job effort">
+            <option value="none">NONE</option>
+            <option value="low">LOW</option>
+            <option value="high" selected>HIGH</option>
+            <option value="max">MAX</option>
+            <option value="persist">PERSIST</option>
+          </select>
+          <select id="jobs-priority-select" class="mcp-input jobs-sm-sel" aria-label="Job priority">
+            <option value="background" selected>BG</option>
+            <option value="normal">NORMAL</option>
+          </select>
+          <select id="jobs-maxrun-select" class="mcp-input jobs-sm-sel" aria-label="Max runtime">
+            <option value="0">∞</option>
+            <option value="300">5m</option>
+            <option value="900">15m</option>
+            <option value="1800">30m</option>
+            <option value="3600">1h</option>
+          </select>
+          <label class="jobs-ac-lbl" title="Auto-continue limit for incomplete PERSIST jobs (0–3)">
+            AC <input type="number" id="jobs-autocont-input" class="jobs-ac-inp" min="0" max="3" value="0">
+          </label>
+        </div>
+        <div class="jobs-enq-row">
+          <textarea id="jobs-prompt-input" class="sys-textarea jobs-prompt-ta" rows="2" placeholder="Prompt to run sequentially…" required></textarea>
+          <button type="submit" class="ctl-btn ok jobs-enq-btn" id="btn-jobs-enqueue">+ ENQUEUE</button>
+        </div>
+      </form>
+      <div class="jobs-list" id="jobs-list">
+        <div class="tier1-empty">No queued jobs.</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Tier 2B: Branch Tree & A/B Comparison Modal -->
+<div class="lightbox-backdrop tier1-modal" id="branch-modal" hidden role="dialog" aria-modal="true" aria-label="Branch Tree and A/B Comparison">
+  <div class="lightbox-box branch-modal-box bevel-out">
+    <div class="lightbox-hd">
+      <div class="sys-modal-hd-left">
+        <span class="led" id="branch-modal-led"></span>
+        <span>BRANCH MAP &amp; A/B</span>
+      </div>
+      <div class="lightbox-hd-actions">
+        <button type="button" class="ctl-btn neutral branch-tab-btn active" id="btn-branch-tab-tree" data-btab="tree">TREE</button>
+        <button type="button" class="ctl-btn neutral branch-tab-btn" id="btn-branch-tab-ab" data-btab="ab">A/B RUN</button>
+        <button type="button" class="ctl-btn neutral" id="btn-branch-close">✕ CLOSE</button>
+      </div>
+    </div>
+    <div class="branch-modal-body">
+      <section id="branch-pane-tree" class="branch-pane">
+        <div class="branch-pane-meta" id="branch-tree-meta">Select a branch to switch immediately. Arrow keys navigate.</div>
+        <div class="branch-tree-list" id="branch-tree-list" role="tree" aria-label="Chat branch tree">
+          <div class="tier1-empty">Loading branch tree…</div>
+        </div>
+      </section>
+      <section id="branch-pane-ab" class="branch-pane" hidden>
+        <form class="ab-launch-form" id="ab-launch-form">
+          <div class="ab-form-row">
+            <label class="mcp-lbl" for="ab-prompt-input">Prompt (optional — empty uses last user turn prefix)</label>
+            <textarea id="ab-prompt-input" class="sys-textarea" rows="2" placeholder="Leave blank to compare variants on the last user message…"></textarea>
+          </div>
+          <div class="ab-variants-grid" id="ab-variants-grid"></div>
+          <div class="ab-form-actions">
+            <button type="button" class="ctl-btn neutral" id="btn-ab-add-variant">+ VARIANT</button>
+            <button type="button" class="ctl-btn neutral" id="btn-ab-rem-variant">− VARIANT</button>
+            <label class="ab-inc-existing-lbl"><input type="checkbox" id="ab-inc-existing"> Reuse existing answer as A</label>
+            <button type="submit" class="ctl-btn ok" id="btn-ab-run">▶ RUN A/B</button>
+            <button type="button" class="ctl-btn" id="btn-ab-cancel" hidden>■ CANCEL</button>
+          </div>
+        </form>
+        <div class="ab-runs-list" id="ab-runs-list">
+          <div class="tier1-empty">No A/B runs yet for this chat.</div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<!-- Tier 2B: Backup, Restore & Portable Bundle Modal -->
+<div class="lightbox-backdrop tier1-modal" id="backup-modal" hidden role="dialog" aria-modal="true" aria-label="Backup, Restore and Import">
+  <div class="lightbox-box backup-modal-box bevel-out">
+    <div class="lightbox-hd">
+      <div class="sys-modal-hd-left">
+        <span class="led" id="backup-modal-led"></span>
+        <span>SAVE STATES &amp; BUNDLES</span>
+      </div>
+      <div class="lightbox-hd-actions">
+        <button type="button" class="ctl-btn neutral" id="btn-backup-close">✕ CLOSE</button>
+      </div>
+    </div>
+    <div class="backup-modal-body">
+      <div class="backup-warn-strip">NOTICE: Backups &amp; bundles are UNENCRYPTED. Store them on an encrypted disk. API keys are never included.</div>
+      <div class="backup-section">
+        <div class="backup-section-hd">
+          <span>FULL DB SNAPSHOTS (4A)</span>
+          <button type="button" class="ctl-btn ok" id="btn-backup-create">[SAVE BACKUP NOW]</button>
+        </div>
+        <div class="backup-status-line" id="backup-status-line">Ready.</div>
+        <div class="aab-bar-track backup-progress-track" id="backup-progress-track" hidden aria-hidden="true">
+          <div class="aab-bar-fill" id="backup-progress-fill" style="width:0%"></div>
+        </div>
+        <div class="backup-list" id="backup-list">
+          <div class="tier1-empty">No backups created yet.</div>
+        </div>
+        <div class="backup-restore-confirm-row">
+          <label class="mcp-lbl" for="backup-restore-confirm">Type <code>RESTORE</code> to unlock snapshot restore:</label>
+          <input type="text" id="backup-restore-confirm" class="jobs-time-inp backup-confirm-inp" placeholder="RESTORE" autocomplete="off">
+          <label class="ctl-btn neutral backup-file-lbl" id="lbl-backup-restore-file"><span id="lbl-backup-restore-file-txt">RESTORE FILE…</span> <input type="file" id="backup-restore-file" accept=".zip,.db" hidden></label>
+        </div>
+      </div>
+      <div class="backup-section">
+        <div class="backup-section-hd">
+          <span>PORTABLE BUNDLES (4B — .ZIP / LEGACY .JSON)</span>
+        </div>
+        <div class="backup-bundle-actions">
+          <button type="button" class="ctl-btn neutral" id="btn-bundle-export-chat">[EXPORT CHAT .ZIP]</button>
+          <button type="button" class="ctl-btn neutral" id="btn-bundle-export-project">[EXPORT PROJECT .ZIP]</button>
+          <label class="ctl-btn ok backup-file-lbl" id="lbl-bundle-import-file"><span id="lbl-bundle-import-file-txt">[IMPORT BUNDLE…]</span> <input type="file" id="bundle-import-file" accept=".zip,.json" hidden></label>
+        </div>
+        <div class="backup-status-line" id="bundle-status-line" hidden></div>
+        <div class="aab-bar-track backup-progress-track" id="bundle-progress-track" hidden aria-hidden="true">
+          <div class="aab-bar-fill" id="bundle-progress-fill" style="width:0%"></div>
+        </div>
+        <div class="backup-import-result" id="backup-import-result" hidden></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Folder Mount Modal (read-only local directory indexing into corpus) -->
+<div class="lightbox-backdrop tier1-modal" id="folder-mount-modal" hidden role="dialog" aria-modal="true" aria-label="Mount local folder">
+  <div class="lightbox-box tier1-modal-box folder-mount-modal-box bevel-out">
+    <div class="lightbox-hd">
+      <div class="sys-modal-hd-left">
+        <span>MOUNT LOCAL FOLDER</span>
+        <span class="sys-scope-pill">READ-ONLY</span>
+      </div>
+      <button type="button" class="ctl-btn neutral" id="btn-folder-mount-close">✕ CLOSE</button>
+    </div>
+    <form class="tier1-modal-body" id="folder-mount-form">
+      <div class="mcp-row">
+        <label class="mcp-lbl" for="folder-mount-path">Local directory path</label>
+        <input type="text" id="folder-mount-path" class="mcp-input" placeholder="e.g. C:\Projects\my-notes" spellcheck="false" autocomplete="off" required>
+        <span class="folder-mount-hint">Indexed read-only for <code>doc_search</code> &amp; <code>doc_read_range</code>. Secret files &amp; system roots are excluded automatically.</span>
+      </div>
+      <div class="mcp-row" id="folder-mount-recents-wrap" hidden>
+        <span class="mcp-lbl">Recent folders</span>
+        <div class="folder-mount-recents" id="folder-mount-recents"></div>
+      </div>
+      <div class="mcp-row">
+        <label class="folder-mount-check-lbl">
+          <input type="checkbox" id="folder-mount-preload">
+          <span>Preload full into context</span>
+        </label>
+      </div>
+      <div class="tier1-modal-foot">
+        <button type="button" class="ctl-btn neutral" id="btn-folder-mount-cancel">[CANCEL]</button>
+        <button type="submit" class="ctl-btn ok" id="btn-folder-mount-submit">[MOUNT]</button>
+      </div>
+    </form>
   </div>
 </div>
 
