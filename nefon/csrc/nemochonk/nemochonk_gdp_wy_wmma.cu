@@ -3579,6 +3579,580 @@ bool launch_gdp_wo_fused_gate_norm_wht128_i8(
 #endif
 }
 
+// ============================================================================
+// Wave-59 F1 Track B: BT=16 (N=48) FP16->FP32 WMMA Chunkwise WY GDP-H3 Prefill
+// ============================================================================
+// Follows Opus #17 §1e/§4.2 numerical rules:
+//   - State S_0 [16_DV x 128_DK] stays resident in 8 FP32 VGPRs/lane across ALL chunks.
+//   - G*S + R*K^T / Delta / O accumulate in FP32.
+//   - ALWAYS multiplies by decay-to-chunk-end exp(min(G_end - G_i, 0)) <= 1.0,
+//     decay-from-start exp(min(G_i, 0)) <= 1.0, and causal cocycle exp(min(G_i - G_j, 0)) <= 1.0.
+//   - NEVER divides by running decay (immune to hard forget gate alpha = 1e-6).
+//   - Diagonal 16x16 blocks inverted in FP32 registers; off-diagonals via FP16->FP32 WMMA.
+//   - Power-of-2 ldexpf overflow guard whenever max(|S_0|) or max(|Delta|) > 4096.
+//   - Static LDS = 25,392 B (24.80 KiB, strictly inside 23-27 KiB).
+//   - Zero changes to any existing kernel in this TU.
+namespace {
+
+typedef _Float16 bt16_h16 __attribute__((ext_vector_type(16)));
+typedef float    bt16_f8  __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ int bt16_no_hoist(int x) {
+    asm volatile("" : "+v"(x));
+    return x;
+}
+
+__device__ __forceinline__ int bt16_swz(int row, int elem) {
+    return row * kDK + (((elem >> 3) ^ (row & 7)) << 3) + (elem & 7);
+}
+
+__device__ __forceinline__ float bt16_bits_f(uint32_t u) {
+    float f;
+    __builtin_memcpy(&f, &u, 4);
+    return f;
+}
+
+__device__ __forceinline__ uint32_t bt16_f_bits(float f) {
+    uint32_t u;
+    __builtin_memcpy(&u, &f, 4);
+    return u;
+}
+
+__device__ __forceinline__ float bt16_readlane(float x, int l) {
+    return bt16_bits_f(__builtin_amdgcn_readlane(bt16_f_bits(x), l));
+}
+
+__device__ __forceinline__ bt16_f8 bt16_wmma_f16(const bt16_h16& a, const bt16_h16& b, bt16_f8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+
+__device__ __forceinline__ bt16_h16 bt16_ld_swz_h16(const _Float16* base, int row, int k16) {
+    bt16_h16 r;
+    const int e0 = k16 * 16;
+    const uint4 v0 = *reinterpret_cast<const uint4*>(base + bt16_swz(row, e0));
+    const uint4 v1 = *reinterpret_cast<const uint4*>(base + bt16_swz(row, e0 + 8));
+    const uint32_t w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    __builtin_memcpy(&r, w, sizeof(r));
+    return r;
+}
+
+__device__ __forceinline__ bt16_h16 bt16_ld_row_h16(const _Float16* base, int stride, int row, int col0) {
+    bt16_h16 r;
+    const _Float16* p = base + row * stride + col0;
+    const uint4 v0 = *reinterpret_cast<const uint4*>(p);
+    const uint4 v1 = *reinterpret_cast<const uint4*>(p + 8);
+    const uint32_t w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    __builtin_memcpy(&r, w, sizeof(r));
+    return r;
+}
+
+__device__ __forceinline__ bt16_h16 bt16_ld_col_h16(const _Float16* base, int stride, int row0, int col) {
+    bt16_h16 r;
+    for (int k = 0; k < 16; ++k) {
+        r[k] = base[(row0 + k) * stride + col];
+    }
+    return r;
+}
+
+__device__ __forceinline__ void bt16_st_f16_tile(
+    _Float16* base, int stride, int row0, int col0, const bt16_f8& c, int hi16, int lrow)
+{
+    #pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        base[(row0 + 2 * v + hi16) * stride + (col0 + lrow)] = static_cast<_Float16>(c[v]);
+    }
+}
+
+__device__ __forceinline__ void bt16_st_f32_tile(
+    float* base, int stride, int row0, int col0, const bt16_f8& c, int hi16, int lrow)
+{
+    #pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        base[(row0 + 2 * v + hi16) * stride + (col0 + lrow)] = c[v];
+    }
+}
+
+__device__ __forceinline__ int bt16_pow2_scale_exp(float mx) {
+    if (mx <= 4096.0f) return 0;
+    int e = static_cast<int>(ceilf(log2f(mx * (1.0f / 2048.0f))));
+    if (e < 0) e = 0;
+    if (e > 100) e = 100;
+    return e;
+}
+
+__global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(10)))
+void gdp_wy_wmma_bt16_fp16_kernel(
+    const float* __restrict__ qkv,
+    const float* __restrict__ g_f32,
+    const float* __restrict__ beta_f32,
+    float* __restrict__ state_f32,
+    float* __restrict__ out_f32,
+    int M,
+    int H_V)
+{
+    // 25,392 B (24.80 KiB) static LDS.
+    struct alignas(16) Bt16Smem {
+        _Float16 k[kN * kDK];       // 12,288 B (swizzled K)
+        _Float16 q[kC * kDK];       //  4,096 B (swizzled Q)
+        _Float16 t[kN * kN];        //  4,608 B (lower: A->T; upper: M10/M20/M21; later df16 + qkc)
+        union {
+            _Float16 st[kDVRows * kDK]; // 4,096 B (swizzled ldexpf-scaled S0)
+            struct {
+                float y[kN * kDVRows];  // 3,072 B (P -> Delta FP32)
+                float o[kC * kDVRows];  // 1,024 B (Q S0^T -> O FP32)
+            } yo;
+        } u;
+        float gcum[kC];             //     64 B
+        float beta[kN];             //    192 B
+        float max_red[8];           //     32 B
+        float scale_info[4];        //     16 B: s_inv, s_fwd, d_inv, d_fwd
+    };
+    static_assert(sizeof(Bt16Smem) == 25392u, "BT=16 LDS must be 24.80 KiB");
+    __shared__ Bt16Smem smem;
+
+    const int bid  = static_cast<int>(blockIdx.x);
+    const int h    = bid / kDvTiles;
+    const int dvt  = bid % kDvTiles;
+    const int dv0  = dvt * kDVRows;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int lrow = lane & 15;
+    const int hi16 = lane >> 4;
+
+    const int C_tot = H_V * kDK + H_V * kRV * kDK + H_V * kRV * kDV;
+    const int kbase = H_V * kDK;
+    const int vbase = kbase + H_V * kRV * kDK;
+    const int nc    = (M + kC - 1) / kC;
+
+    // Resident S_0 [16_DV, 128_DK]: warp w owns dv = 0..15, dk = w*16..w*16+15 (8 FP32 VGPRs/lane).
+    float* state_h = state_f32 + (static_cast<size_t>(h) * kDV + dv0) * kDK;
+    float s_acc[8];
+    #pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        s_acc[v] = state_h[(2 * v + hi16) * kDK + wave * 16 + lrow];
+    }
+
+    for (int c = 0; c < nc; ++c) {
+        const int m0 = c * kC;
+        const int L  = imin(kC, M - m0);
+
+        // 1. Load K, Q, g, beta and compute S_0 overflow-guard scale.
+        if (tid < kC) {
+            smem.gcum[tid] = (tid < L) ? fminf(g_f32[static_cast<size_t>(m0 + tid) * H_V + h], 0.0f) : 0.0f;
+        }
+        if (tid < kN) {
+            const int t_idx = tid / kRV;
+            const int u_idx = tid % kRV;
+            smem.beta[tid] = (t_idx < L) ? beta_f32[(static_cast<size_t>(m0 + t_idx) * H_V + h) * kRV + u_idx] : 0.0f;
+        }
+        float smax_l = 0.0f;
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) smax_l = fmaxf(smax_l, fabsf(s_acc[v]));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) smax_l = fmaxf(smax_l, __shfl_xor(smax_l, off, 32));
+        if (lane == 0) smem.max_red[wave] = smax_l;
+
+        // K [48][128] (3 loads per thread across 256 threads * 8 elems)
+        #pragma unroll 1
+        for (int e = tid; e < (kN * kDK) / 8; e += 256) {
+            const int r = e >> 4;
+            const int e0 = (e & 15) * 8;
+            const int t_idx = r / kRV;
+            const int u_idx = r % kRV;
+            float vals[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            if (t_idx < L) {
+                const float* p = qkv + static_cast<size_t>(m0 + t_idx) * C_tot + kbase + (h * kRV + u_idx) * kDK + e0;
+                const float4 a = *reinterpret_cast<const float4*>(p);
+                const float4 b = *reinterpret_cast<const float4*>(p + 4);
+                vals[0] = a.x; vals[1] = a.y; vals[2] = a.z; vals[3] = a.w;
+                vals[4] = b.x; vals[5] = b.y; vals[6] = b.z; vals[7] = b.w;
+            }
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) smem.k[bt16_swz(r, e0 + q)] = static_cast<_Float16>(vals[q]);
+        }
+        // Q [16][128]
+        #pragma unroll 1
+        for (int e = tid; e < (kC * kDK) / 8; e += 256) {
+            const int r = e >> 4;
+            const int e0 = (e & 15) * 8;
+            float vals[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            if (r < L) {
+                const float* p = qkv + static_cast<size_t>(m0 + r) * C_tot + h * kDK + e0;
+                const float4 a = *reinterpret_cast<const float4*>(p);
+                const float4 b = *reinterpret_cast<const float4*>(p + 4);
+                vals[0] = a.x; vals[1] = a.y; vals[2] = a.z; vals[3] = a.w;
+                vals[4] = b.x; vals[5] = b.y; vals[6] = b.z; vals[7] = b.w;
+            }
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) smem.q[bt16_swz(r, e0 + q)] = static_cast<_Float16>(vals[q]);
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float acc_g = 0.0f;
+            #pragma unroll
+            for (int t = 0; t < kC; ++t) {
+                acc_g += smem.gcum[t];
+                smem.gcum[t] = acc_g;
+            }
+            float smax = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) smax = fmaxf(smax, smem.max_red[w]);
+            const int se = bt16_pow2_scale_exp(smax);
+            smem.scale_info[0] = ldexpf(1.0f, -se);
+            smem.scale_info[1] = ldexpf(1.0f, se);
+        }
+        __syncthreads();
+
+        const float s_inv = smem.scale_info[0];
+        const float s_fwd = smem.scale_info[1];
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            smem.u.st[bt16_swz(2 * v + hi16, wave * 16 + lrow)] = static_cast<_Float16>(s_acc[v] * s_inv);
+        }
+        __syncthreads();
+
+        // 2. Compute A = strict_lower(K K^T) * beta_i * cocycle(i, j) (warps 0..5)
+        //    and P = K S_0^T (warps 0..2) + QS = Q S_0^T (warp 3) into registers.
+        if (wave < 6) {
+            const int br = (wave >= 3) ? 2 : ((wave >= 1) ? 1 : 0);
+            const int bc = wave - ((br == 2) ? 3 : br);
+            bt16_f8 cc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            #pragma unroll 1
+            for (int k16 = 0; k16 < 8; ++k16) {
+                cc = bt16_wmma_f16(bt16_ld_swz_h16(smem.k, br * 16 + lrow, k16),
+                                   bt16_ld_swz_h16(smem.k, bc * 16 + lrow, k16), cc);
+            }
+            const int j = bc * 16 + lrow;
+            const float gj = smem.gcum[j / kRV];
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int i = br * 16 + 2 * v + hi16;
+                float val = 0.0f;
+                if (j < i) {
+                    const float c_ij = gdp_exp2f(fminf(smem.gcum[i / kRV] - gj, 0.0f) * kLog2E);
+                    val = cc[v] * smem.beta[i] * c_ij;
+                }
+                smem.t[i * kN + j] = static_cast<_Float16>(val);
+            }
+        }
+        __builtin_amdgcn_sched_barrier(0);
+        bt16_f8 pq = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if (wave < 4) {
+            const _Float16* src = (wave < 3) ? smem.k : smem.q;
+            const int r0 = (wave < 3) ? (wave * 16) : 0;
+            #pragma unroll 1
+            for (int k16 = 0; k16 < 8; ++k16) {
+                pq = bt16_wmma_f16(bt16_ld_swz_h16(src, r0 + lrow, k16),
+                                   bt16_ld_swz_h16(smem.u.st, lrow, k16), pq);
+            }
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) pq[v] *= s_fwd;
+        }
+        __syncthreads();
+
+        // Store P -> smem.u.yo.y, QS -> smem.u.yo.o (st is now dead).
+        if (wave < 3) {
+            bt16_st_f32_tile(smem.u.yo.y, kDVRows, wave * 16, 0, pq, bt16_no_hoist(hi16), bt16_no_hoist(lrow));
+        } else if (wave == 3) {
+            bt16_st_f32_tile(smem.u.yo.o, kDVRows, 0, 0, pq, bt16_no_hoist(hi16), bt16_no_hoist(lrow));
+        }
+        __builtin_amdgcn_sched_barrier(0);
+
+        // 3. Invert the 3 diagonal 16x16 blocks D_b = (I + A_{bb})^-1 (warps 0..2).
+        //    Stage D_b in the empty upper blocks (0,1), (0,2), (1,2) of smem.t (0 B extra LDS,
+        //    eliminates dynamic-indexed float d[16] VGPR burst / v_movrel!).
+        if (wave < 3 && hi16 == 0) {
+            constexpr int ur[3] = {0, 0, 1};
+            constexpr int uc[3] = {1, 2, 2};
+            const int b = wave;
+            const int col = lrow;
+            const int ar0 = b * 16;
+            const int dr0 = ur[b] * 16;
+            const int dc0 = uc[b] * 16;
+            #pragma unroll 1
+            for (int i = 0; i < 16; ++i) {
+                float rhs = (i == col) ? 1.0f : 0.0f;
+                if (i > col) {
+                    const int a_row = (ar0 + i) * kN + ar0;
+                    #pragma unroll 1
+                    for (int j = col; j < i; ++j) {
+                        const float a_ij = static_cast<float>(smem.t[a_row + j]);
+                        const float d_jc = static_cast<float>(smem.t[(dr0 + j) * kN + dc0 + col]);
+                        rhs = fmaf(-a_ij, d_jc, rhs);
+                    }
+                }
+                smem.t[(dr0 + i) * kN + dc0 + col] = static_cast<_Float16>(rhs);
+            }
+            #pragma unroll 1
+            for (int i = 0; i < 16; ++i) {
+                smem.t[(ar0 + i) * kN + ar0 + col] = smem.t[(dr0 + i) * kN + dc0 + col];
+            }
+        }
+        __syncthreads();
+
+        // 4. Block Schur merge for off-diagonals using FP16->FP32 WMMA:
+        //    upper slots (0,1)=M10=D1*A10, (0,2)=M20=D2*A20, (1,2)=M21=D2*A21.
+        if (wave < 3) {
+            constexpr int dr[3] = {1, 2, 2};
+            constexpr int dc[3] = {0, 0, 1};
+            constexpr int ur[3] = {0, 0, 1};
+            constexpr int uc[3] = {1, 2, 2};
+            const int r_blk = dr[wave] * 16;
+            const int c_blk = dc[wave] * 16;
+            bt16_f8 cc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            cc = bt16_wmma_f16(bt16_ld_row_h16(smem.t, kN, r_blk + lrow, r_blk),
+                               bt16_ld_col_h16(smem.t, kN, r_blk, c_blk + lrow), cc);
+            bt16_st_f16_tile(smem.t, kN, ur[wave] * 16, uc[wave] * 16, cc, hi16, lrow);
+        }
+        __syncthreads();
+
+        // T10 = -M10*D0 -> (1,0); T21 = -M21*D1 -> (2,1); tmp = M21*M10 - M20 -> (2,0)
+        if (wave < 3) {
+            if (wave == 0) {
+                bt16_f8 cc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                cc = bt16_wmma_f16(bt16_ld_row_h16(smem.t, kN, 0 + lrow, 16),
+                                   bt16_ld_col_h16(smem.t, kN, 0, 0 + lrow), cc);
+                #pragma unroll
+                for (int v = 0; v < 8; ++v) cc[v] = -cc[v];
+                bt16_st_f16_tile(smem.t, kN, 16, 0, cc, hi16, lrow);
+            } else if (wave == 1) {
+                bt16_f8 cc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                cc = bt16_wmma_f16(bt16_ld_row_h16(smem.t, kN, 16 + lrow, 32),
+                                   bt16_ld_col_h16(smem.t, kN, 16, 16 + lrow), cc);
+                #pragma unroll
+                for (int v = 0; v < 8; ++v) cc[v] = -cc[v];
+                bt16_st_f16_tile(smem.t, kN, 32, 16, cc, hi16, lrow);
+            } else {
+                bt16_f8 cc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                cc = bt16_wmma_f16(bt16_ld_row_h16(smem.t, kN, 16 + lrow, 32),
+                                   bt16_ld_col_h16(smem.t, kN, 0, 16 + lrow), cc);
+                #pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    cc[v] -= static_cast<float>(smem.t[(0 + 2 * v + hi16) * kN + (32 + lrow)]);
+                }
+                bt16_st_f16_tile(smem.t, kN, 32, 0, cc, hi16, lrow);
+            }
+        }
+        __syncthreads();
+        // Finish T20 = (M21*M10 - M20) * D0 into (2,0) (read (2,0) into regs first, then overwrite).
+        if (wave == 2) {
+            bt16_f8 cc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            cc = bt16_wmma_f16(bt16_ld_row_h16(smem.t, kN, 32 + lrow, 0),
+                               bt16_ld_col_h16(smem.t, kN, 0, 0 + lrow), cc);
+            bt16_st_f16_tile(smem.t, kN, 32, 0, cc, hi16, lrow);
+        }
+        // Clear upper triangle of T so T * RHS reads exact 0 above diagonal blocks.
+        if (wave >= 5) {
+            constexpr int ur[3] = {0, 0, 1};
+            constexpr int uc[3] = {1, 2, 2};
+            const int r0 = ur[wave - 5] * 16;
+            const int c0 = uc[wave - 5] * 16;
+            if (hi16 == 0) {
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) smem.t[(r0 + i) * kN + (c0 + lrow)] = static_cast<_Float16>(0.0f);
+            }
+        }
+        __syncthreads();
+
+        // 5. Build RHS[i][d] = beta[i] * (V[i][d] - a_i * P[i][d]) in FP32 inside smem.u.yo.y,
+        //    compute power-of-2 overflow-guard scale for RHS, then Delta = T * RHS.
+        float rmax_l = 0.0f;
+        for (int e = tid; e < kN * kDVRows; e += 256) {
+            const int i = e / kDVRows;
+            const int d = e % kDVRows;
+            const int t_idx = i / kRV;
+            const int u_idx = i % kRV;
+            float vval = 0.0f;
+            if (t_idx < L) {
+                vval = qkv[static_cast<size_t>(m0 + t_idx) * C_tot + vbase + (h * kRV + u_idx) * kDV + dv0 + d];
+            }
+            const float ai = gdp_exp2f(fminf(smem.gcum[t_idx], 0.0f) * kLog2E);
+            const float rhs = smem.beta[i] * fmaf(-ai, smem.u.yo.y[e], vval);
+            smem.u.yo.y[e] = rhs;
+            rmax_l = fmaxf(rmax_l, fabsf(rhs));
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) rmax_l = fmaxf(rmax_l, __shfl_xor(rmax_l, off, 32));
+        if (lane == 0) smem.max_red[wave] = rmax_l;
+        __syncthreads();
+        if (tid == 0) {
+            float rmax = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) rmax = fmaxf(rmax, smem.max_red[w]);
+            const int re = bt16_pow2_scale_exp(rmax);
+            smem.scale_info[2] = ldexpf(1.0f, -re);
+            smem.scale_info[3] = ldexpf(1.0f, re);
+        }
+        __syncthreads();
+
+        const float r_inv = smem.scale_info[2];
+        const float r_fwd = smem.scale_info[3];
+        {
+            bt16_f8 del_reg = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            if (wave < 3) {
+                const int br = wave * 16;
+                // Read RHS from FP32 smem.u.yo.y as FP16 B-fragments (col = d, k = j).
+                #pragma unroll 1
+                for (int kt = 0; kt <= wave; ++kt) {
+                    bt16_h16 tb;
+                    #pragma unroll 1
+                    for (int k = 0; k < 16; ++k) {
+                        tb[k] = static_cast<_Float16>(smem.u.yo.y[(kt * 16 + k) * kDVRows + lrow] * r_inv);
+                    }
+                    del_reg = bt16_wmma_f16(bt16_ld_row_h16(smem.t, kN, br + lrow, kt * 16), tb, del_reg);
+                }
+            }
+            // All warps 0..2 must finish reading RHS from smem.u.yo.y and smem.t before overwrite.
+            __syncthreads();
+            if (wave < 3) {
+                const int br = wave * 16;
+                float dmax_l = 0.0f;
+                #pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const float dv_val = del_reg[v] * r_fwd;
+                    smem.u.yo.y[(br + 2 * v + hi16) * kDVRows + lrow] = dv_val;
+                    dmax_l = fmaxf(dmax_l, fabsf(dv_val));
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) dmax_l = fmaxf(dmax_l, __shfl_xor(dmax_l, off, 32));
+                if (lane == 0) smem.max_red[wave] = dmax_l;
+            }
+        }
+        // del_reg is now dead; repurpose dead smem.t for qkc/df16 and run Q K^T cleanly.
+        __builtin_amdgcn_sched_barrier(0);
+        _Float16* df16 = smem.t;
+        _Float16* qkc  = smem.t + kN * kDVRows;
+        // 6a. Compute Q K^T (3 tiles) and write (Q K^T * Gamma) into dead smem.t -> qkc.
+        if (wave >= 3 && wave < 6) {
+            bt16_f8 qk_reg = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            const int kt = wave - 3;
+            #pragma unroll 1
+            for (int k16 = 0; k16 < 8; ++k16) {
+                qk_reg = bt16_wmma_f16(bt16_ld_swz_h16(smem.q, lrow, k16),
+                                       bt16_ld_swz_h16(smem.k, kt * 16 + lrow, k16), qk_reg);
+            }
+            const int j = kt * 16 + lrow;
+            const float gj = smem.gcum[j / kRV];
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int t_idx = 2 * v + hi16;
+                float val = 0.0f;
+                if (j <= t_idx * kRV + (kRV - 1)) {
+                    const float c_tj = gdp_exp2f(fminf(smem.gcum[t_idx] - gj, 0.0f) * kLog2E);
+                    val = qk_reg[v] * c_tj;
+                }
+                qkc[t_idx * kN + j] = static_cast<_Float16>(val);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float dmax = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 3; ++w) dmax = fmaxf(dmax, smem.max_red[w]);
+            const int de = bt16_pow2_scale_exp(dmax);
+            smem.scale_info[2] = ldexpf(1.0f, -de);
+            smem.scale_info[3] = ldexpf(1.0f, de);
+        }
+        __syncthreads();
+
+        const float d_inv = smem.scale_info[2];
+        const float d_fwd = smem.scale_info[3];
+        for (int e = tid; e < kN * kDVRows; e += 256) {
+            df16[e] = static_cast<_Float16>(smem.u.yo.y[e] * d_inv);
+        }
+        __syncthreads();
+
+        // 6b. Output O[t][d] = a_t * (Q S0^T)[t][d] + d_fwd * ((Q K^T * Gamma) @ df16)[t][d]
+        if (wave == 0) {
+            bt16_f8 oc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            #pragma unroll 1
+            for (int kt = 0; kt < 3; ++kt) {
+                oc = bt16_wmma_f16(bt16_ld_row_h16(qkc, kN, lrow, kt * 16),
+                                   bt16_ld_col_h16(df16, kDVRows, kt * 16, lrow), oc);
+            }
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int t_idx = 2 * v + hi16;
+                if (t_idx < L) {
+                    const float at = gdp_exp2f(fminf(smem.gcum[t_idx], 0.0f) * kLog2E);
+                    const float base_o = smem.u.yo.o[t_idx * kDVRows + lrow];
+                    out_f32[(static_cast<size_t>(m0 + t_idx) * H_V + h) * kDV + dv0 + lrow] =
+                        fmaf(at, base_o, oc[v] * d_fwd);
+                }
+            }
+        }
+        __builtin_amdgcn_sched_barrier(0);
+
+        // 7. State update in FP32 s_acc[8]:
+        //    S_new = exp(G_end) * S_0 + d_fwd * (df16^T @ (diag(c_end) * K))
+        //    Multiply K by c_end[j] = exp(min(G_end - G_j, 0)) <= 1.0 (NEVER divide!).
+        const float g_end = smem.gcum[kC - 1];
+        const float ge = gdp_exp2f(fminf(g_end, 0.0f) * kLog2E);
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) s_acc[v] *= ge;
+
+        bt16_f8 ds = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const int dk_col = wave * 16 + lrow;
+        #pragma unroll 1
+        for (int kt = 0; kt < 3; ++kt) {
+            bt16_h16 kb;
+            #pragma unroll 1
+            for (int k = 0; k < 16; ++k) {
+                const int j = kt * 16 + k;
+                const float c_end_j = gdp_exp2f(fminf(g_end - smem.gcum[j / kRV], 0.0f) * kLog2E);
+                const float kv = static_cast<float>(smem.k[bt16_swz(j, dk_col)]);
+                kb[k] = static_cast<_Float16>(kv * c_end_j);
+            }
+            ds = bt16_wmma_f16(bt16_ld_col_h16(df16, kDVRows, kt * 16, lrow), kb, ds);
+        }
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) s_acc[v] = fmaf(ds[v], d_fwd, s_acc[v]);
+        __syncthreads();
+    }
+
+    // Write final FP32 state back to HBM.
+    #pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        state_h[(2 * v + hi16) * kDK + wave * 16 + lrow] = s_acc[v];
+    }
+}
+
+}  // namespace
+
+bool launch_gdp_wy_wmma_bt16_fp16(
+    const float* qkv_convolved,
+    const float* g_f32,
+    const float* beta_f32,
+    float* state_f32,
+    float* out_f32,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder,
+    GdpWyWmmaStream_t stream) noexcept
+{
+#if HF_GDP_WY_WMMA_HAS_HIP
+    if (!qkv_convolved || !g_f32 || !beta_f32 || !state_f32 || !out_f32) return false;
+    if (M <= 0 || H_QK <= 0 || H_V <= 0 || H_QK != H_V ||
+        DK != kDK || DV != kDV || num_householder != kRV) {
+        return false;
+    }
+    const uintptr_t algn =
+        reinterpret_cast<uintptr_t>(qkv_convolved) |
+        reinterpret_cast<uintptr_t>(state_f32) |
+        reinterpret_cast<uintptr_t>(out_f32);
+    if ((algn & 15u) != 0u) return false;
+
+    const unsigned grid = static_cast<unsigned>(H_V) * static_cast<unsigned>(kDvTiles);
+    gdp_wy_wmma_bt16_fp16_kernel<<<grid, 256, 0, stream>>>(
+        qkv_convolved, g_f32, beta_f32, state_f32, out_f32, M, H_V);
+    return hipGetLastError() == hipSuccess;
+#else
+    (void)qkv_convolved; (void)g_f32; (void)beta_f32; (void)state_f32; (void)out_f32;
+    (void)M; (void)H_QK; (void)H_V; (void)DK; (void)DV; (void)num_householder; (void)stream;
+    return false;
+#endif
+}
+
 }  // namespace gdp_wy_wmma
 }  // namespace nemochonk
 }  // namespace hf

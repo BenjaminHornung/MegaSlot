@@ -368,21 +368,16 @@ std::vector<float> decode_tensor_f32(
             throw std::runtime_error("SwiftLoRA: F32 byte size mismatch for '" + name + "'");
         }
         std::memcpy(out.data(), raw, ne * sizeof(float));
-    } else if (entry.dtype == "BF16") {
+    } else if (entry.dtype == "BF16" || entry.dtype == "F16") {
         if (entry.nbytes != ne * sizeof(uint16_t)) {
-            throw std::runtime_error("SwiftLoRA: BF16 byte size mismatch for '" + name + "'");
+            throw std::runtime_error("SwiftLoRA: " + entry.dtype + " byte size mismatch for '" + name + "'");
         }
-        const auto* src = static_cast<const uint16_t*>(raw);
+        const auto* src = static_cast<const uint8_t*>(raw);
+        const bool bf16 = entry.dtype == "BF16";
         for (size_t i = 0; i < ne; ++i) {
-            out[i] = bf16_bits_to_f32(src[i]);
-        }
-    } else if (entry.dtype == "F16") {
-        if (entry.nbytes != ne * sizeof(uint16_t)) {
-            throw std::runtime_error("SwiftLoRA: F16 byte size mismatch for '" + name + "'");
-        }
-        const auto* src = static_cast<const uint16_t*>(raw);
-        for (size_t i = 0; i < ne; ++i) {
-            out[i] = fp16_bits_to_f32(src[i]);
+            uint16_t bits;
+            std::memcpy(&bits, src + i * sizeof(bits), sizeof(bits));
+            out[i] = bf16 ? bf16_bits_to_f32(bits) : fp16_bits_to_f32(bits);
         }
     } else {
         throw std::runtime_error(
@@ -1705,6 +1700,67 @@ void SwiftLoRAAdapter::load(
     is_mixed_rank = !targets_.empty() &&
                     (min_rank_seen != max_rank_seen || max_rank_seen != config_r);
     applied_flags_.assign(targets_.size(), 0);
+}
+
+void SwiftLoRAAdapter::quantize_loaded_targets_to_int8() {
+    std::vector<TargetPair::Int8Payload> staged(targets_.size());
+    for (size_t i = 0; i < targets_.size(); ++i) {
+        const auto& tp = targets_[i];
+        if (tp.int8_payload.valid()) continue;
+        const auto finite = [](float x) { return std::isfinite(x); };
+        if (tp.rank <= 0 || tp.in_dim <= 0 || tp.out_dim <= 0 ||
+            tp.a.size() != static_cast<size_t>(tp.rank) * tp.in_dim ||
+            tp.b.size() != static_cast<size_t>(tp.rank) * tp.out_dim ||
+            !finite(tp.scale) || !std::all_of(tp.a.begin(), tp.a.end(), finite) ||
+            !std::all_of(tp.b.begin(), tp.b.end(), finite)) {
+            throw std::runtime_error("SwiftLoRA: invalid auto-INT8 target '" + tp.mistral_weight_name + "'");
+        }
+
+        auto& payload = staged[i];
+        payload.rank = payload.int8_ranks = tp.rank;
+        payload.in_dim = tp.in_dim;
+        payload.out_dim = tp.out_dim;
+        payload.a_q8.resize(tp.a.size());
+        payload.b_q8.resize(tp.b.size());
+        payload.a_scales_f32.resize(tp.rank);
+        payload.b_scales_f32.resize(tp.rank);
+        payload.a_scales_f16.resize(tp.rank);
+        payload.b_scales_f16.resize(tp.rank);
+        std::vector<float> b_column(tp.out_dim);
+        std::vector<int8_t> b_quantized(tp.out_dim);
+        for (int k = 0; k < tp.rank; ++k) {
+            const size_t a_offset = static_cast<size_t>(k) * tp.in_dim;
+            const size_t bt_offset = static_cast<size_t>(k) * tp.out_dim;
+            const float a_scale = lora_int8::quantize_slice_sym_i8(
+                tp.a.data() + a_offset, payload.a_q8.data() + a_offset, tp.in_dim);
+            for (int o = 0; o < tp.out_dim; ++o) {
+                b_column[o] = tp.b[tp.b_transposed ? bt_offset + o : static_cast<size_t>(o) * tp.rank + k];
+            }
+            const float b_scale = lora_int8::quantize_slice_sym_i8(
+                b_column.data(), b_quantized.data(), tp.out_dim);
+            for (int o = 0; o < tp.out_dim; ++o) {
+                payload.b_q8[static_cast<size_t>(o) * tp.rank + k] = b_quantized[o];
+            }
+            payload.a_scales_f32[k] = a_scale;
+            payload.b_scales_f32[k] = b_scale;
+            payload.a_scales_f16[k] = lora_int8::f32_to_f16_bits_clamped(a_scale);
+            payload.b_scales_f16[k] = lora_int8::f32_to_f16_bits_clamped(b_scale);
+        }
+        payload.populated = true;
+    }
+
+    for (size_t i = 0; i < targets_.size(); ++i) {
+        if (!staged[i].populated) continue;
+        auto& tp = targets_[i];
+        tp.int8_payload = std::move(staged[i]);
+        std::vector<float>().swap(tp.a);
+        std::vector<float>().swap(tp.b);
+        tp.b_transposed = false;
+    }
+    if (!targets_.empty()) {
+        is_int8_quantized = true;
+        device_int8_staged = true;
+    }
 }
 
 bool SwiftLoRAAdapter::has_target(const std::string& mistral_weight_name) const {

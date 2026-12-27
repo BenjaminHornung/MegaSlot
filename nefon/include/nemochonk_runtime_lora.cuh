@@ -576,6 +576,106 @@ void launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
     int y_stride = 0,
     const uint8_t* d_row_phase_flags = nullptr,
     const int32_t* d_early_stop = nullptr);
+
+// Wave-58 Patch 5: 3-slot LoRA for w1 fused with ClampedReLU2 + WHT-128 -> FP16.
+// Handles BOTH prefill (M >= 16, WMMA) AND decode (1 <= M < 16, 1 Wave32 per WHT-128 block, 0 barriers).
+bool launch_nemochonk_runtime_lora_3slot_clamped_relu2_wht128_f16(
+    const RuntimeLoRASlotDesc* d_slot0_table,
+    const RuntimeLoRASlotDesc* d_slot1_table,
+    const RuntimeLoRASlotDesc* const* d_slot2_ptr,
+    int slot_idx,
+    const float* x,
+    float* y,
+    const half* w2_suh,
+    half* a1_rot,
+    int M,
+    int in_dim,
+    int out_dim,
+    float clamp_scale,
+    bool keep_act,
+    float* d_tmp,
+    int tmp_stride_per_slot,
+    cudaStream_t stream,
+    const uint8_t* d_row_phase_flags = nullptr);
+
+// Additive INT8 per-rank cassette descriptor (NEFON_LORA_AUTO_INT8=1 helper; leaves
+// RuntimeLoRASlotDesc layout/ABI 100% unchanged). b_sc_eff already folds module scale.
+struct RuntimeLoRAInt8SlotDesc {
+    const int8_t* a_i8 = nullptr;     // [rank, in_dim] symmetric per-rank INT8
+    const int8_t* b_i8 = nullptr;     // [rank, out_dim] row-major (transposed B) symmetric per-rank INT8
+    const float*  a_sc = nullptr;     // [rank] FP32 scale for A
+    const float*  b_sc_eff = nullptr; // [rank] FP32 scale for B * effective_module_scale
+    int rank = 0;
+    int in_dim = 0;
+    int out_dim = 0;
+    uint32_t phase_gate = 0u;
+};
+
+// Pure CPU helper: quantize BF16/FP32 LoRA target A[rank, in_dim] and B_T[rank, out_dim]
+// to symmetric per-rank INT8 with effective_scale folded into b_sc_eff[r].
+inline void quantize_lora_pair_f32_to_i8_per_rank(
+    const float* a_f32,
+    const float* b_t_f32,
+    int rank,
+    int in_dim,
+    int out_dim,
+    float effective_scale,
+    std::vector<int8_t>& out_a_i8,
+    std::vector<float>& out_a_sc,
+    std::vector<int8_t>& out_b_i8,
+    std::vector<float>& out_b_sc_eff)
+{
+    out_a_i8.assign(static_cast<size_t>(rank) * static_cast<size_t>(in_dim), int8_t{0});
+    out_a_sc.assign(static_cast<size_t>(rank), 0.0f);
+    out_b_i8.assign(static_cast<size_t>(rank) * static_cast<size_t>(out_dim), int8_t{0});
+    out_b_sc_eff.assign(static_cast<size_t>(rank), 0.0f);
+    if (!a_f32 || !b_t_f32 || rank <= 0 || in_dim <= 0 || out_dim <= 0) return;
+    for (int r = 0; r < rank; ++r) {
+        const float* ar = a_f32 + static_cast<size_t>(r) * static_cast<size_t>(in_dim);
+        float amax = 0.0f;
+        for (int i = 0; i < in_dim; ++i) {
+            const float av = std::fabs(ar[i]);
+            if (av > amax) amax = av;
+        }
+        const float a_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        out_a_sc[static_cast<size_t>(r)] = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+        int8_t* aq = out_a_i8.data() + static_cast<size_t>(r) * static_cast<size_t>(in_dim);
+        for (int i = 0; i < in_dim; ++i) {
+            const long q = std::lround(static_cast<double>(ar[i] * a_inv));
+            aq[i] = static_cast<int8_t>(std::clamp<long>(q, -127L, 127L));
+        }
+
+        const float* br = b_t_f32 + static_cast<size_t>(r) * static_cast<size_t>(out_dim);
+        float bmax = 0.0f;
+        for (int o = 0; o < out_dim; ++o) {
+            const float bv = std::fabs(br[o]);
+            if (bv > bmax) bmax = bv;
+        }
+        const float b_inv = (bmax > 0.0f) ? (127.0f / bmax) : 0.0f;
+        out_b_sc_eff[static_cast<size_t>(r)] = (bmax > 0.0f) ? ((bmax / 127.0f) * effective_scale) : 0.0f;
+        int8_t* bq = out_b_i8.data() + static_cast<size_t>(r) * static_cast<size_t>(out_dim);
+        for (int o = 0; o < out_dim; ++o) {
+            const long q = std::lround(static_cast<double>(br[o] * b_inv));
+            bq[o] = static_cast<int8_t>(std::clamp<long>(q, -127L, 127L));
+        }
+    }
+}
+
+// Additive single-slot INT8 LoRA launcher (NEFON_LORA_AUTO_INT8=1 helper):
+// Stage 1 reads char4 A_i8 (2x lower HBM vs BF16), Stage 2 folds b_sc_eff[r] once into sh_h.
+bool launch_nemochonk_runtime_lora_i8_add(
+    const RuntimeLoRAInt8SlotDesc* d_slots,
+    int slot_idx,
+    const float* x,
+    float* y,
+    int M,
+    int in_dim,
+    int out_dim,
+    float* d_tmp,
+    int tmp_stride,
+    cudaStream_t stream,
+    int y_stride = 0,
+    const uint8_t* d_row_phase_flags = nullptr);
 #endif // NEFON_RUNTIME_LORA_HAS_GPU_HEADERS
 
 // ============================================================================

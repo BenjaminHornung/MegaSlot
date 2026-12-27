@@ -13,6 +13,7 @@
 // are referenced here, and every decision is host-side (zero per-step syncs).
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 
@@ -228,8 +229,21 @@ inline DraftSource clm_source_for_match_len(size_t match_len) noexcept {
     return DraftSource::None;
 }
 
+// In parent-first order. The mandatory M=1 row is implicit (parent == -1).
+// Probability is conditional on reaching the parent and must be finite.
+struct TreeNodeSpec {
+    int parent = -1;
+    float accept_probability = 0.0f;
+};
+
+struct TreePruneResult {
+    uint8_t mask = 0;  // Bit i selects candidate i. Dispatch in input order.
+    int verify_rows = 1;
+    float utility = 0.0f; // Expected emitted tokens per millisecond.
+};
+
 struct CostBasedDraftPlanner {
-    static constexpr int   MAX_K       = 6;
+    static constexpr int   MAX_K       = 7;
     static constexpr int   NUM_SOURCES = static_cast<int>(DraftSource::Count);
     static constexpr float MIN_SURV            = 0.01f;
     static constexpr float MAX_SURV            = 0.99f;
@@ -266,9 +280,17 @@ struct CostBasedDraftPlanner {
     float    t_m1_ms                        = 7.03f;
     uint32_t m1_obs                         = 0;
     uint8_t  m1_outlier_streak              = 0;
-    float    verify_cost_ms[MAX_K + 1]      = {7.03f, 8.61f, 9.63f, 10.65f, 11.67f, 12.69f, 13.71f};
+    float    verify_cost_ms[MAX_K + 1]      = {};
     uint32_t verify_obs[MAX_K + 1]          = {};
     uint8_t  verify_outlier_streak[MAX_K + 1] = {};
+
+    // Tree timing is isolated from linear-chain verification.
+    float tree_row_ms = 1.02f;
+    float tree_width_ms[MAX_K + 1] = {};
+    uint32_t tree_width_obs[MAX_K + 1] = {};
+    uint8_t tree_width_outlier_streak[MAX_K + 1] = {};
+    float tree_accept_bias[MAX_K] = {};
+    bool tree_accept_calibrated = false;
 
     float    surv_alpha         = 0.08f;
     float    cost_alpha         = 0.12f;
@@ -323,7 +345,7 @@ struct CostBasedDraftPlanner {
             case DraftSource::Mtp: {
                 // Calibrated for FastMTP-v6-256 v3 (~60-74% survival): start optimistic at k=5..6
                 // so turn starts are never starved at k<=3 while still adapting downward via EMA.
-                constexpr float p[MAX_K] = {0.74f, 0.62f, 0.52f, 0.44f, 0.36f, 0.28f};
+                constexpr float p[MAX_K] = {0.74f, 0.62f, 0.52f, 0.44f, 0.36f, 0.28f, 0.22f};
                 for (int j = 0; j < MAX_K; ++j) st.prior_surv[j] = st.surv_ema[j] = p[j];
                 for (int k = 1; k <= MAX_K; ++k) st.draft_ms[k] = default_mtp_draft_cost(k);
                 st.abstain_ema = DEFAULT_MTP_ABSTAIN;
@@ -332,64 +354,64 @@ struct CostBasedDraftPlanner {
             }
             case DraftSource::Suffix3: {
                 // Conservative prior: suffix@len=3 stays gated OFF until evidence proves it beats k=0.
-                constexpr float p[MAX_K] = {0.18f, 0.08f, 0.04f, 0.02f, 0.01f, 0.01f};
+                constexpr float p[MAX_K] = {0.18f, 0.08f, 0.04f, 0.02f, 0.01f, 0.01f, 0.01f};
                 for (int j = 0; j < MAX_K; ++j) st.prior_surv[j] = st.surv_ema[j] = p[j];
                 st.prior_n = 3.0f;
                 break;
             }
             case DraftSource::Suffix4: {
                 // Zero draft cost: break-even is ~16% per position, so allow full k=5..6 unless rejected.
-                constexpr float p[MAX_K] = {0.60f, 0.48f, 0.38f, 0.30f, 0.24f, 0.20f};
+                constexpr float p[MAX_K] = {0.60f, 0.48f, 0.38f, 0.30f, 0.24f, 0.20f, 0.16f};
                 for (int j = 0; j < MAX_K; ++j) st.prior_surv[j] = st.surv_ema[j] = p[j];
                 st.prior_n = 2.0f;
                 break;
             }
             case DraftSource::Suffix5: {
-                constexpr float p[MAX_K] = {0.72f, 0.60f, 0.50f, 0.42f, 0.35f, 0.28f};
+                constexpr float p[MAX_K] = {0.72f, 0.60f, 0.50f, 0.42f, 0.35f, 0.28f, 0.22f};
                 for (int j = 0; j < MAX_K; ++j) st.prior_surv[j] = st.surv_ema[j] = p[j];
                 st.prior_n = 2.0f;
                 break;
             }
             case DraftSource::Suffix6: {
-                constexpr float p[MAX_K] = {0.85f, 0.76f, 0.68f, 0.60f, 0.52f, 0.44f};
+                constexpr float p[MAX_K] = {0.85f, 0.76f, 0.68f, 0.60f, 0.52f, 0.44f, 0.36f};
                 for (int j = 0; j < MAX_K; ++j) st.prior_surv[j] = st.surv_ema[j] = p[j];
                 st.prior_n = 2.0f;
                 break;
             }
             case DraftSource::Clm4: {
                 // P2-7: 4..5-gram CLM sits below in-context Suffix5+ so exact local context wins.
-                constexpr float p[MAX_K] = {0.62f, 0.50f, 0.40f, 0.32f, 0.25f, 0.20f};
+                constexpr float p[MAX_K] = {0.62f, 0.50f, 0.40f, 0.32f, 0.25f, 0.20f, 0.16f};
                 for (int j = 0; j < MAX_K; ++j) st.prior_surv[j] = st.surv_ema[j] = p[j];
                 st.prior_n = 2.0f;
                 break;
             }
             case DraftSource::Clm6: {
-                constexpr float p[MAX_K] = {0.74f, 0.64f, 0.54f, 0.45f, 0.37f, 0.30f};
+                constexpr float p[MAX_K] = {0.74f, 0.64f, 0.54f, 0.45f, 0.37f, 0.30f, 0.24f};
                 for (int j = 0; j < MAX_K; ++j) st.prior_surv[j] = st.surv_ema[j] = p[j];
                 st.prior_n = 2.0f;
                 break;
             }
             case DraftSource::Clm8: {
-                constexpr float p[MAX_K] = {0.82f, 0.74f, 0.66f, 0.58f, 0.50f, 0.42f};
+                constexpr float p[MAX_K] = {0.82f, 0.74f, 0.66f, 0.58f, 0.50f, 0.42f, 0.34f};
                 for (int j = 0; j < MAX_K; ++j) st.prior_surv[j] = st.surv_ema[j] = p[j];
                 st.prior_n = 2.0f;
                 break;
             }
             case DraftSource::Clm12: {
-                constexpr float p[MAX_K] = {0.88f, 0.82f, 0.76f, 0.70f, 0.64f, 0.58f};
+                constexpr float p[MAX_K] = {0.88f, 0.82f, 0.76f, 0.70f, 0.64f, 0.58f, 0.52f};
                 for (int j = 0; j < MAX_K; ++j) st.prior_surv[j] = st.surv_ema[j] = p[j];
                 st.prior_n = 2.0f;
                 break;
             }
             case DraftSource::Hybrid: {
-                constexpr float p[MAX_K] = {0.65f, 0.50f, 0.40f, 0.32f, 0.25f, 0.20f};
+                constexpr float p[MAX_K] = {0.65f, 0.50f, 0.40f, 0.32f, 0.25f, 0.20f, 0.16f};
                 for (int j = 0; j < MAX_K; ++j) st.prior_surv[j] = st.surv_ema[j] = p[j];
                 for (int k = 1; k <= MAX_K; ++k) st.draft_ms[k] = default_mtp_draft_cost(std::min(k, 3));
                 st.prior_n = 2.0f;
                 break;
             }
             case DraftSource::Gaad: {
-                constexpr float p[MAX_K] = {0.55f, 0.40f, 0.28f, 0.18f, 0.12f, 0.08f};
+                constexpr float p[MAX_K] = {0.55f, 0.40f, 0.28f, 0.18f, 0.12f, 0.08f, 0.05f};
                 for (int j = 0; j < MAX_K; ++j) st.prior_surv[j] = st.surv_ema[j] = p[j];
                 st.prior_n = 2.0f;
                 break;
@@ -409,11 +431,17 @@ struct CostBasedDraftPlanner {
         t_m1_ms = 7.03f;
         m1_obs = 0;
         m1_outlier_streak = 0;
+        tree_row_ms = 1.02f;
         for (int k = 0; k <= MAX_K; ++k) {
             verify_cost_ms[k] = default_verify_cost(k);
             verify_obs[k] = 0;
             verify_outlier_streak[k] = 0;
+            tree_width_ms[k] = 0.0f;
+            tree_width_obs[k] = 0;
+            tree_width_outlier_streak[k] = 0;
         }
+        std::fill_n(tree_accept_bias, MAX_K, 0.0f);
+        tree_accept_calibrated = false;
         elapsed_decode_ms = 0.0f;
         probe_spent_ms = 0.0f;
         steps_since_probe = 0;
@@ -424,6 +452,8 @@ struct CostBasedDraftPlanner {
     // Per-request reset: preserves learned hardware cost model (T_m1, C_verify, D_src),
     // resets per-source survival EMAs and probe budget so each prompt adapts cleanly.
     void reset_session() noexcept {
+        std::fill_n(tree_accept_bias, MAX_K, 0.0f);
+        tree_accept_calibrated = false;
         for (int i = 0; i < NUM_SOURCES; ++i) {
             auto& st = sources[i];
             for (int j = 0; j < MAX_K; ++j) {
@@ -444,6 +474,105 @@ struct CostBasedDraftPlanner {
     float baseline_utility() const noexcept {
         const float t = (std::isfinite(t_m1_ms) && t_m1_ms > 0.05f) ? t_m1_ms : 7.03f;
         return 1.0f / t;
+    }
+
+    // Maximises (1 + sum A_i) / (T_m1 + n*c) under the uniform row-cost
+    // model. Descending A_i ranks parents ahead of children on exact ties.
+    // At A_i < lambda*c, no later row can restore the ratio (Dinkelbach).
+    TreePruneResult select_optimal_tree(const TreeNodeSpec* nodes, int count,
+                                       int max_rows = MAX_K + 1) const noexcept {
+        const float base_ms = (std::isfinite(t_m1_ms) && t_m1_ms > 0.05f) ? t_m1_ms : 7.03f;
+        TreePruneResult result{0, 1, 1.0f / base_ms};
+        if (!nodes || count < 1 || count > MAX_K || max_rows <= 1) return result;
+        float reach[MAX_K];
+        uint8_t depth[MAX_K], order[MAX_K];
+        float sibling_mass[MAX_K + 1] = {};
+        for (int i = 0; i < count; ++i) {
+            const auto [parent, p] = nodes[i];
+            if (parent < -1 || parent >= i || !(p >= 0.0f && p <= 1.0f)) return result;
+            depth[i] = parent < 0 ? 0 : depth[parent] + 1;
+            reach[i] = tree_accept_calibrated && p > 0.0f
+                ? std::clamp(p + tree_accept_bias[depth[i]], 0.0f, 1.0f) : p;
+            sibling_mass[parent + 1] += reach[i];
+        }
+        for (int i = 0; i < count; ++i) {
+            const int parent = nodes[i].parent;
+            // Siblings are mutually exclusive. Preserve zero-probability edges.
+            if (sibling_mass[parent + 1] > 1.0f) reach[i] /= sibling_mass[parent + 1];
+            if (parent >= 0) reach[i] *= reach[parent];
+            int pos = i;
+            while (pos > 0 && reach[i] > reach[order[pos - 1]]) {
+                order[pos] = order[pos - 1];
+                --pos;
+            }
+            order[pos] = static_cast<uint8_t>(i);
+        }
+        float earned = 1.0f;
+        float cost_ms = base_ms;
+        for (int pos = 0, cap = std::min(count, max_rows - 1); pos < cap; ++pos) {
+            const int i = order[pos];
+            if (reach[i] * cost_ms < earned * tree_row_ms) break;
+            earned += reach[i];
+            cost_ms += tree_row_ms;
+            result.mask |= uint8_t(1u << i);
+            ++result.verify_rows;
+        }
+        result.utility = earned / cost_ms;
+        return result;
+    }
+
+    // Verified rows must be prefix-closed. Feed acceptance only for edges
+    // whose parent was reached and whose conditional outcome was observed.
+    // Feed the measured end-to-end width cost, on the same basis as record_m1.
+    bool update_tree_observation(const TreeNodeSpec* nodes, int count, uint8_t verified,
+                                 uint8_t observed, uint8_t accepted, float width_ms) noexcept {
+        if (count < 0 || count > MAX_K || (count > 0 && !nodes) ||
+            verified >= (1u << count) || (observed & ~verified) || (accepted & ~observed)) return false;
+        if (!(width_ms > (verified ? 0.05f : 0.1f) && width_ms < 500.0f)) return false;
+        uint8_t depth[MAX_K];
+        int accepted_children[MAX_K + 1] = {};
+        for (int i = 0; i < count; ++i) {
+            const auto [parent, p] = nodes[i];
+            if (parent < -1 || parent >= i || !(p >= 0.0f && p <= 1.0f)) return false;
+            depth[i] = parent < 0 ? 0 : depth[parent] + 1;
+            const unsigned bit = 1u << i;
+            if (parent >= 0 && (((verified & bit) && !(verified & (1u << parent))) ||
+                                ((observed & bit) && !(accepted & (1u << parent))))) return false;
+            if ((accepted & bit) && ++accepted_children[parent + 1] > 1) return false;
+        }
+        const float alpha = (surv_alpha > 0.0f && surv_alpha < 1.0f) ? surv_alpha : 0.08f;
+        if (observed) tree_accept_calibrated = true;
+        float residual_sum[MAX_K] = {};
+        int observations[MAX_K] = {};
+        for (int i = 0; i < count; ++i) {
+            if (!(observed & (1u << i))) continue;
+            const float residual = ((accepted & (1u << i)) ? 1.0f : 0.0f) - nodes[i].accept_probability;
+            residual_sum[depth[i]] += residual;
+            ++observations[depth[i]];
+        }
+        for (int d = 0; d < count; ++d) {
+            if (observations[d] == 0) continue;
+            auto& bias = tree_accept_bias[d];
+            bias += alpha * (residual_sum[d] / float(observations[d]) - bias);
+        }
+        const int k = std::popcount(verified);
+        if (k == 0) {
+            record_m1(width_ms);
+            return true;
+        }
+        auto& samples = tree_width_obs[k];
+        const auto old_samples = samples;
+        update_cost_ema(tree_width_ms[k], samples, tree_width_outlier_streak[k], width_ms);
+        if (samples != old_samples) {
+            // Use adjacent-width differences once measured. Until then use
+            // the average extra cost relative to the mandatory row.
+            const float a = (cost_alpha > 0.0f && cost_alpha < 1.0f) ? cost_alpha : 0.12f;
+            float delta = (tree_width_ms[k] - t_m1_ms) / float(k);
+            if (k > 1 && tree_width_obs[k - 1]) delta = tree_width_ms[k] - tree_width_ms[k - 1];
+            else if (k < MAX_K && tree_width_obs[k + 1]) delta = tree_width_ms[k + 1] - tree_width_ms[k];
+            if (delta > 0.05f && delta < 500.0f) tree_row_ms += a * (delta - tree_row_ms);
+        }
+        return true;
     }
 
     float verify_cost(int k) const noexcept {

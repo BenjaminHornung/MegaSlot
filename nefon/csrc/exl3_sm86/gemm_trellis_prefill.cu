@@ -8,6 +8,7 @@
 #include <cublas_v2.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -7340,8 +7341,11 @@ void exl3_moe_w2_iu8_bm256_quant_kernel(
 // hits every barrier. The A loader covers 256 rows in one pass (1 row per 4-thread group) and the B
 // loader spreads the 32 KxN tiles of a BK=64 step over 32 waves (1 tile each). PER_KB=false keeps
 // the 512-thread (16-wave, 2 strips/wave, 2 B tiles/wave) Sprint-2B shape and WMMA issue order.
-template <bool INTERLEAVE, bool PER_KB = false>
-__global__ __launch_bounds__(PER_KB ? 1024 : 512, PER_KB ? 1 : 2)
+// W58: plain fold for unchanged W1 producers (no odd-chunk sign inversion).
+// One wave owns 16 rows x 128 columns. Transposed WMMA makes each lane's
+// activation row, scale and zero-point correction common to all eight tiles.
+template <bool INTERLEAVE, bool PER_KB = false, bool FOLD = false>
+__global__ __launch_bounds__((PER_KB && !FOLD) ? 1024 : 512, PER_KB ? 1 : 2)
 void exl3_moe_w2_iu8_bm256_k15_kernel(
     const uint8_t* __restrict__ a1_q_blk,
     const int32_t* __restrict__ num_uniq,
@@ -7370,7 +7374,8 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
     using i32x8_t = exl3_i32x8_t;
 
     // W54A thread -> work geometry (both instantiations share one body; see the comment above).
-    constexpr int T      = PER_KB ? 1024 : 512;   // threads per CTA
+    static_assert(!FOLD || PER_KB);
+    constexpr int T      = (PER_KB && !FOLD) ? 1024 : 512;
     constexpr int WAVES  = T / 32;                 // 32 | 16
     constexpr int WPN    = WAVES / 8;              // B-loader waves per 16-wide N tile: 4 | 2
     constexpr int SUB    = 32 / WAVES;             // B tiles per wave per BK=64 step: 1 | 2
@@ -7655,33 +7660,84 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                 }
             };
 
-            issue_b_loads(0, d0, d1, d2, d3);
-            issue_a_loads(0, a_pf);
-            asm volatile("" ::: "memory");
-            store_a_tile(0, a_pf);
-            unpack_store_b_tile(0, d0, d1);
-            cta_lds_barrier();
-
-            for (int kb_idx = 0; kb_idx + 1 < n_k64; ++kb_idx) {
-                const int cur = kb_idx & 1;
-                const int nxt = cur ^ 1;
-                issue_b_loads(kb_idx + 1, d0, d1, d2, d3);
-                issue_a_loads(kb_idx + 1, a_pf);
-                asm volatile("" ::: "memory");
-                if constexpr (INTERLEAVE) {
-                    compute_k64_tile_stage.template operator()<true>(cur, nxt);
-                } else {
-                    compute_k64_tile_stage.template operator()<false>(cur, nxt);
-                    asm volatile("" ::: "memory");
-                    store_a_tile(nxt, a_pf);
-                    unpack_store_b_tile(nxt, d0, d1);
-                }
+            if constexpr (FOLD) {
+                using f32x8_t = float __attribute__((ext_vector_type(8)));
+                f32x8_t acc[8]{};
+                // |dot| <= 64*128*255 < 2^22. The seeded i32 result is exactly
+                // bits(magic + dot). Subtract before scaling to retain W54 rounding.
+                constexpr float magic = 12582912.0f;
+                i32x8_t seed = __builtin_bit_cast(int32_t, magic);
+                asm volatile("" : "+v"(seed));
+                const int slot = warp_id >> 3;
+                const int row = (warp_id & 7) * 16 + l16;
+                // Inactive rows (including an empty second slot) borrow a valid row.
+                const int src = row < cnt_arr[slot] ? slot : 0;
+                const size_t stride = a_kb_stride[src];
+                const auto* a = q_base[src] + (row < cnt_arr[slot] ? row * 256 : 0);
+                issue_b_loads(0, d0, d1, d2, d3);
+                unpack_store_b_tile(0, d0, d1);
                 cta_lds_barrier();
-                flush_k64(kb_idx);
+                #pragma unroll 1
+                for (int k = 0; k < n_k64; ++k) {
+                    const auto* block = a + size_t(k >> 1) * stride;
+                    const auto* meta = block + 128 + (k & 1) * 8;
+                    const float sx = __ldg(reinterpret_cast<const float*>(meta));
+                    const int rs = __ldg(reinterpret_cast<const int*>(meta + 4));
+                    const float corr = sx * (EXL3_MUL1_ZW_U8_F32 * static_cast<float>(rs));
+                    i8x16_t fa[4];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        fa[j] = reinterpret_cast<const i8x16_t*>(block + (k & 1) * 64)[j];
+                    if (k + 1 < n_k64) issue_b_loads(k + 1, d0, d1, d2, d3);
+                    #pragma unroll
+                    for (int n = 0; n < 8; ++n) {
+                        i32x8_t dot = seed;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const auto* b = &smem.gemm.B[k & 1][n * 16 + l16][a_ks_off[j]];
+                            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                                false, *reinterpret_cast<const i8x16_t*>(b), true, fa[j], dot, false);
+                        }
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i)
+                            acc[n][i] = fmaf(sx, __builtin_bit_cast(float, dot[i]) - magic, acc[n][i] - corr);
+                        asm volatile("" : "+v"(acc[n])); // pin before MachineSink can extend all eight dots
+                    }
+                    if (k + 1 < n_k64) unpack_store_b_tile((k & 1) ^ 1, d0, d1);
+                    cta_lds_barrier();
+                }
+                #pragma unroll
+                for (int n = 0; n < 8; ++n)
+                    for (int i = 0; i < 8; ++i) facc[n / 4][n % 4][i] = acc[n][i];
+            } else {
+                issue_b_loads(0, d0, d1, d2, d3);
+                issue_a_loads(0, a_pf);
+                asm volatile("" ::: "memory");
+                store_a_tile(0, a_pf);
+                unpack_store_b_tile(0, d0, d1);
+                cta_lds_barrier();
+
+                for (int kb_idx = 0; kb_idx + 1 < n_k64; ++kb_idx) {
+                    const int cur = kb_idx & 1;
+                    const int nxt = cur ^ 1;
+                    issue_b_loads(kb_idx + 1, d0, d1, d2, d3);
+                    issue_a_loads(kb_idx + 1, a_pf);
+                    asm volatile("" ::: "memory");
+                    if constexpr (INTERLEAVE) {
+                        compute_k64_tile_stage.template operator()<true>(cur, nxt);
+                    } else {
+                        compute_k64_tile_stage.template operator()<false>(cur, nxt);
+                        asm volatile("" ::: "memory");
+                        store_a_tile(nxt, a_pf);
+                        unpack_store_b_tile(nxt, d0, d1);
+                    }
+                    cta_lds_barrier();
+                    flush_k64(kb_idx);
+                }
+                compute_k64_tile_stage.template operator()<false>((n_k64 - 1) & 1, 0);
+                cta_lds_barrier();
+                flush_k64(n_k64 - 1);
             }
-            compute_k64_tile_stage.template operator()<false>((n_k64 - 1) & 1, 0);
-            cta_lds_barrier();
-            flush_k64(n_k64 - 1);
 
             float sw_sv0 = EXL3_MUL1_SW_U8_F32;
             float sw_sv1 = EXL3_MUL1_SW_U8_F32;
@@ -7706,7 +7762,18 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                 if (m_cnt <= 0) break;
                 constexpr int kAcc = (STRIPS == 2) ? 1 : 0;       // accumulator strip index is p (512t) or 0 (1024t)
                 const bool writer = (STRIPS == 2) || (mi_c == p);
-                if (writer) {
+                if constexpr (FOLD) {
+                    if ((warp_id >> 3) == p) {
+                        const int r = (warp_id & 7) * 16 + l16;
+                        #pragma unroll
+                        for (int n = 0; n < 8; ++n) {
+                            #pragma unroll
+                            for (int i = 0; i < 8; ++i)
+                                smem.ep[r][n * 16 + wmma_acc_row(i, hi)] =
+                                    __builtin_bit_cast(int32_t, facc[n / 4][n % 4][i]);
+                        }
+                    }
+                } else if (writer) {
                     #pragma unroll
                     for (int ni = 0; ni < 4; ++ni) {
                         const int c = warp_n * 64 + ni * 16 + l16;
@@ -8383,14 +8450,24 @@ bool launch_exl3_moe_w2_iu8_bm256(
     }
 
     const dim3 g_grid(L >> 7, static_cast<unsigned>(grid_u));
-    const auto launch_gemm = [&]<bool INTERLEAVE, bool PER_KB>() {
-        exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB><<<g_grid, PER_KB ? 1024 : 512, 0, stream>>>(
+    const auto launch_gemm = [&]<bool INTERLEAVE, bool PER_KB, bool FOLD = false>() {
+        constexpr int threads = PER_KB && !FOLD ? 1024 : 512;
+        exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB, FOLD><<<g_grid, threads, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(a1_blk_inplace),
             num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
             experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
             partials, E, out_mode, topk_w, K);
     };
-    if (exl3_mr_wht_i8_interleave_enabled()) {
+    static const bool fold = [] {
+        const char* s = hf::env::get("NEFON_EXL3_MOE_PF_W2_IU8_FOLD");
+        return s && s[0] == '1' && !s[1];
+    }();
+    if (a1_prequantized_per_kb && fold) {
+        launch_gemm.template operator()<false, true, true>();
+        static const int trace = std::fprintf(stderr,
+            "[W58] W2 IU8 PER_KB plain fold dispatched (512 threads, unchanged W1)\n");
+        (void)trace;
+    } else if (exl3_mr_wht_i8_interleave_enabled()) {
         if (a1_prequantized_per_kb) launch_gemm.template operator()<true, true>();
         else                        launch_gemm.template operator()<true, false>();
     } else {

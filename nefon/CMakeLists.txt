@@ -108,6 +108,7 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_moe_pool.cu
     csrc/nemochonk/nemochonk_engine.cu
     csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu
+    csrc/nemochonk/nemochonk_v4_speed_bridges.cu
 )
 
 set(NEFON_HOST_SOURCES
@@ -1313,6 +1314,34 @@ if(BUILD_TESTING)
     target_include_directories(test_twmma_pkb128_and_dh16_graft_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_twmma_pkb128_and_dh16_graft_cpu COMMAND test_twmma_pkb128_and_dh16_graft_cpu)
+
+    # CPU-only: Wave-58 V4 same-step Commit/Ghost speed bridges (loader & math reference).
+    add_executable(test_v4_speed_bridges_cpu
+        tests/test_v4_speed_bridges_cpu.cpp)
+    target_include_directories(test_v4_speed_bridges_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_v4_speed_bridges_cpu COMMAND test_v4_speed_bridges_cpu)
+
+    # CPU-only: Wave-58 tree pruner & CH-DSG planner invariants.
+    add_executable(test_w58_tree_pruner_chdsg_cpu
+        tests/test_w58_tree_pruner_chdsg_cpu.cpp)
+    target_include_directories(test_w58_tree_pruner_chdsg_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w58_tree_pruner_chdsg_cpu COMMAND test_w58_tree_pruner_chdsg_cpu)
+
+    # CPU-only: Wave-58 DSA LiteTopK union selector parity.
+    add_executable(test_dsa_litetopk_union_cpu
+        tests/test_dsa_litetopk_union_cpu.cpp)
+    target_include_directories(test_dsa_litetopk_union_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_dsa_litetopk_union_cpu COMMAND test_dsa_litetopk_union_cpu)
+
+    # CPU-only: Wave-58 multi-CTA MoE expert plan builder parity.
+    add_executable(test_w58_moe_plan_multicta_cpu
+        tests/test_w58_moe_plan_multicta_cpu.cpp)
+    target_include_directories(test_w58_moe_plan_multicta_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w58_moe_plan_multicta_cpu COMMAND test_w58_moe_plan_multicta_cpu)
 
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)

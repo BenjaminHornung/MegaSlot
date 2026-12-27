@@ -760,6 +760,7 @@ struct LookaheadConfig {
     float       target_hit_rate  = 0.90f;
     float       ema_beta         = 0.25f;
     std::size_t scan_threads     = 8u;
+    std::size_t lookahead_depth  = 1u;   // current prediction plus optional future steps, at most four
 };
 
 struct PageCandidate {
@@ -813,6 +814,18 @@ public:
 
     std::size_t current_budget(std::size_t layer) const noexcept {
         return (layer < budget_p_.size()) ? budget_p_[layer] : cfg_.base_p;
+    }
+
+    // Future predictions are speculative. Spend half the previous step's budget at each extra depth.
+    std::size_t lookahead_budget(std::size_t layer, std::size_t step_ahead) const noexcept {
+        if (layer >= cfg_.num_layers || step_ahead >= cfg_.lookahead_depth) return 0u;
+        return current_budget(layer) >> step_ahead;
+    }
+
+    // Feed the real query's served/eligible counts, never prediction-probe hits.
+    void observe_layer_demand(std::size_t layer, std::size_t served, std::size_t eligible) noexcept {
+        if (eligible == 0u || served > eligible) return;
+        observe_layer_hit_rate(layer, static_cast<float>(served) / static_cast<float>(eligible));
     }
 
     float hit_rate_ema(std::size_t layer) const noexcept {
@@ -1194,6 +1207,7 @@ private:
         c.target_hit_rate = std::clamp(c.target_hit_rate, 0.0f, 1.0f);
         c.ema_beta = std::clamp(c.ema_beta, 0.01f, 1.0f);
         c.scan_threads = std::max<std::size_t>(1u, c.scan_threads);
+        c.lookahead_depth = std::clamp<std::size_t>(c.lookahead_depth, 1u, 4u);
         return c;
     }
 
@@ -2254,8 +2268,26 @@ public:
         uint32_t energy_window = 2048u,
         std::size_t* out_already = nullptr) noexcept
     {
+        return prewarm_active_anchor_pages(slot_id, layer_idx, index, index.num_pages(),
+                                           recent_pages, top_energy_k, energy_window, out_already,
+                                           /*evict_compact=*/true);
+    }
+
+    // After spill/rebuild, allocated centroid slots can extend beyond the built prefix.
+    // Only the active prefix is causal. A speculative prewarm uses free entries and preserves demand residents.
+    std::size_t prewarm_active_anchor_pages(
+        uint32_t slot_id,
+        uint32_t layer_idx,
+        const MFlashPageIndex& index,
+        std::size_t active_pages,
+        uint32_t recent_pages,
+        uint32_t top_energy_k,
+        uint32_t energy_window = 2048u,
+        std::size_t* out_already = nullptr,
+        bool evict_compact = false) noexcept
+    {
         if (out_already != nullptr) *out_already = 0u;
-        const std::size_t n = index.num_pages();
+        const std::size_t n = std::min(active_pages, index.num_pages());
         if (n == 0u) return 0u;
         uint32_t want[1u + kPrewarmRecentMax + kPrewarmEnergyMax];
         std::size_t n_want = 0u;
@@ -2270,7 +2302,7 @@ public:
             std::size_t h = 0u;
             const auto lower_energy = [](const EnergyPage& a, const EnergyPage& b) noexcept {
                 // min-heap: the root is the least valuable page (lowest energy; larger page id on ties)
-                return (a.energy != b.energy) ? (a.energy > b.energy) : (a.page > b.page);
+                return (a.energy != b.energy) ? (a.energy > b.energy) : (a.page < b.page);
             };
             for (std::size_t p = n - win; p < n; ++p) {
                 const uint8_t* c = index.centroids_u8() + p * kIndexDim;
@@ -2283,7 +2315,7 @@ public:
                 if (h < k) {
                     heap[h++] = ep;
                     std::push_heap(heap, heap + h, lower_energy);
-                } else if (lower_energy(heap[0], ep)) {                        // ep has more energy than the root
+                } else if (lower_energy(ep, heap[0])) {                        // ep has more energy than the root
                     std::pop_heap(heap, heap + h, lower_energy);
                     heap[h - 1u] = ep;
                     std::push_heap(heap, heap + h, lower_energy);
@@ -2301,7 +2333,7 @@ public:
         for (std::size_t i = 0u; i < cap; ++i) {
             bool is_new = false;
             const PageKey key{slot_id, layer_idx, want[i]};
-            const uint32_t slot = admit_payloadless_unlocked(key, /*allow_slab=*/!slabless, &is_new);
+            const uint32_t slot = admit_payloadless_unlocked(key, /*allow_slab=*/!slabless, &is_new, evict_compact);
             if (slot == kInvalidSlot) break;          // legacy: slab no longer half free -> stop, never evict
             if (is_new) ++admitted; else ++already;
         }
@@ -2532,7 +2564,8 @@ private:
     // W57 L2: payload-less admission for prewarm_anchor_pages. Caller holds mtx_. Probe statistics are not
     // touched. allow_slab: without a slabless region take a free slab page, but only while the slab is at
     // least half free (a prewarm never evicts).
-    uint32_t admit_payloadless_unlocked(const PageKey& key, bool allow_slab, bool* out_new) noexcept {
+    uint32_t admit_payloadless_unlocked(
+        const PageKey& key, bool allow_slab, bool* out_new, bool evict_compact) noexcept {
         const std::size_t found = hash_find_unlocked(key);
         if (found != kInvalidTableIdx) {
             if (out_new != nullptr) *out_new = false;
@@ -2543,7 +2576,7 @@ private:
             if (!io_free_.empty()) {
                 slot = io_free_.back();
                 io_free_.pop_back();
-            } else {
+            } else if (evict_compact) {
                 slot = io_clock_evict_unlocked();
             }
         } else if (allow_slab && !free_slots_.empty() && free_slots_.size() * 2u > capacity_) {
@@ -4066,7 +4099,7 @@ public:
         if (out_pin_slots.capacity() < n_pref) out_pin_slots.reserve(n_pref);
         for (std::size_t i = 0u; i < n_pref; ++i) {
             bool hit = false;
-            const uint32_t slot = cache_->reserve_slot(
+            const uint32_t slot = cache_->reserve_probe(
                 PageKey{req_id, static_cast<uint32_t>(std::max(0, dsa_layer_idx)), out_pref_ids[i]},
                 true, &hit);
             if (slot == kInvalidSlot) continue;

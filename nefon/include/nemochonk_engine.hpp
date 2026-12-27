@@ -24,6 +24,7 @@
 #include "nemochonk_router_thermo.hpp"
 #include "nemochonk_tool_schema_index.hpp"
 #include "nemochonk_v4_nested_adapter.cuh"
+#include "nemochonk_v4_speed_bridges.cuh"
 #include "nemochonk_v4_prefix_cache.hpp"
 #include "safetensors_loader.hpp"
 #include "session_parking.hpp"
@@ -1189,8 +1190,10 @@ private:
         if (!s0 && !s1 && !s2) {
             return;
         }
+        const bool any_i8 = (s0 && slot0_i8_active_) || (s1 && slot1_i8_active_);
         // Block-1B fast path: single-launch fused A+B (304 -> 152 for 1 slot, 912 -> 152 for 3 slots).
-        if (lora_single_pass_enabled() &&
+        if (!any_i8 &&
+            lora_single_pass_enabled() &&
             lora_coalesced_mtiled_enabled() &&
             M >= 1 && M <= kLoraSinglePassMaxM &&
             runtime_lora_max_rank_ > 0 &&
@@ -1206,7 +1209,8 @@ private:
                 active_lora_row_think_flags_, /*d_early_stop=*/nullptr);
             return;
         }
-        if ((int(s0) + int(s1) + int(s2)) >= 1 &&
+        if (!any_i8 &&
+            (int(s0) + int(s1) + int(s2)) >= 1 &&
             lora_fused_multislot_enabled() &&
             lora_coalesced_mtiled_enabled() &&
             (!s2 || d_slot2_active_table_ptr_ != nullptr))
@@ -1221,16 +1225,30 @@ private:
             return;
         }
         if (s0) {
-            launch_nemochonk_runtime_lora_add(
-                d_slot0_slots_, slot, x, y, M, in_dim, out_dim,
-                d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
-                active_lora_row_think_flags_);
+            if (slot0_i8_active_) {
+                launch_nemochonk_runtime_lora_i8_add(
+                    d_slot0_i8_slots_, slot, x, y, M, in_dim, out_dim,
+                    d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
+                    active_lora_row_think_flags_);
+            } else {
+                launch_nemochonk_runtime_lora_add(
+                    d_slot0_slots_, slot, x, y, M, in_dim, out_dim,
+                    d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
+                    active_lora_row_think_flags_);
+            }
         }
         if (s1) {
-            launch_nemochonk_runtime_lora_add(
-                d_slot1_slots_, slot, x, y, M, in_dim, out_dim,
-                d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
-                active_lora_row_think_flags_);
+            if (slot1_i8_active_) {
+                launch_nemochonk_runtime_lora_i8_add(
+                    d_slot1_i8_slots_, slot, x, y, M, in_dim, out_dim,
+                    d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
+                    active_lora_row_think_flags_);
+            } else {
+                launch_nemochonk_runtime_lora_add(
+                    d_slot1_slots_, slot, x, y, M, in_dim, out_dim,
+                    d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride,
+                    active_lora_row_think_flags_);
+            }
         }
         if (s2) {
             if (d_slot2_active_table_ptr_ != nullptr) {
@@ -1262,7 +1280,9 @@ private:
         if (!s0 && !s1 && !s2) {
             return;
         }
-        if (lora_single_pass_enabled() &&
+        const bool any_i8 = (s0 && slot0_i8_active_) || (s1 && slot1_i8_active_);
+        if (!any_i8 &&
+            lora_single_pass_enabled() &&
             lora_coalesced_mtiled_enabled() &&
             M >= 1 && M <= kLoraSinglePassMaxM &&
             runtime_lora_max_rank_ > 0 &&
@@ -1278,7 +1298,8 @@ private:
                 active_lora_row_think_flags_, /*d_early_stop=*/nullptr);
             return;
         }
-        if ((int(s0) + int(s1) + int(s2)) >= 1 &&
+        if (!any_i8 &&
+            (int(s0) + int(s1) + int(s2)) >= 1 &&
             lora_fused_multislot_enabled() &&
             lora_coalesced_mtiled_enabled() &&
             (!s2 || d_slot2_active_table_ptr_ != nullptr))
@@ -1293,16 +1314,30 @@ private:
             return;
         }
         if (s0) {
-            launch_nemochonk_runtime_lora_add(
-                d_slot0_slots_, slot, x, y, M, in_dim, out_dim,
-                tmp, runtime_lora_max_rank_, s, y_stride,
-                active_lora_row_think_flags_);
+            if (slot0_i8_active_) {
+                launch_nemochonk_runtime_lora_i8_add(
+                    d_slot0_i8_slots_, slot, x, y, M, in_dim, out_dim,
+                    tmp, runtime_lora_max_rank_, s, y_stride,
+                    active_lora_row_think_flags_);
+            } else {
+                launch_nemochonk_runtime_lora_add(
+                    d_slot0_slots_, slot, x, y, M, in_dim, out_dim,
+                    tmp, runtime_lora_max_rank_, s, y_stride,
+                    active_lora_row_think_flags_);
+            }
         }
         if (s1) {
-            launch_nemochonk_runtime_lora_add(
-                d_slot1_slots_, slot, x, y, M, in_dim, out_dim,
-                tmp, runtime_lora_max_rank_, s, y_stride,
-                active_lora_row_think_flags_);
+            if (slot1_i8_active_) {
+                launch_nemochonk_runtime_lora_i8_add(
+                    d_slot1_i8_slots_, slot, x, y, M, in_dim, out_dim,
+                    tmp, runtime_lora_max_rank_, s, y_stride,
+                    active_lora_row_think_flags_);
+            } else {
+                launch_nemochonk_runtime_lora_add(
+                    d_slot1_slots_, slot, x, y, M, in_dim, out_dim,
+                    tmp, runtime_lora_max_rank_, s, y_stride,
+                    active_lora_row_think_flags_);
+            }
         }
         if (s2) {
             if (d_slot2_active_table_ptr_ != nullptr) {
@@ -1327,7 +1362,8 @@ private:
         const bool s0 = slot0_slot_active(slot);
         const bool s1 = slot1_slot_active(slot);
         const bool s2 = slot2_slot_active(slot);
-        if ((s0 || s1 || s2) &&
+        const bool any_i8 = (s0 && slot0_i8_active_) || (s1 && slot1_i8_active_);
+        if (!any_i8 && (s0 || s1 || s2) &&
             lora_fused_clamped_relu2_enabled() &&
             lora_coalesced_mtiled_enabled() &&
             (!s2 || d_slot2_active_table_ptr_ != nullptr))
@@ -1369,8 +1405,10 @@ private:
         const bool any_s0 = q_s0 || k_s0 || v_s0;
         const bool any_s1 = q_s1 || k_s1 || v_s1;
         const bool any_s2 = q_s2 || k_s2 || v_s2;
+        const bool any_i8 = (any_s0 && slot0_i8_active_) || (any_s1 && slot1_i8_active_);
         // Block-1B horizontal shared-x {wq, wk, wv} fusion (152 -> 136 nodes across 8 DSA groups).
-        if (active_targets >= 2 &&
+        if (!any_i8 &&
+            active_targets >= 2 &&
             lora_single_pass_enabled() &&
             lora_coalesced_mtiled_enabled() &&
             M >= 1 && M <= kLoraSinglePassMaxM &&
@@ -1391,7 +1429,8 @@ private:
             return;
         }
         // Block-1C (W3A-1): 2-stage horizontal {wq, wk, wv} + vertical 3-slot fusion (default 1).
-        if (active_targets >= 2 &&
+        if (!any_i8 &&
+            active_targets >= 2 &&
             lora_qkv_2stage_enabled() &&
             lora_coalesced_mtiled_enabled() &&
             M >= 1 && M <= kLoraQkv2StageMaxM &&
@@ -1555,7 +1594,9 @@ private:
         bool dsa_read_only = false,
         v4_nested::M2FfnMode v4_ffn_override = v4_nested::M2FfnMode::Full,
         int v4_capture_routes_slot = -1,
-        int v4_reuse_routes_slot = -1);
+        int v4_reuse_routes_slot = -1,
+        int v4_speed_pair_slot = -1,
+        int v4_speed_role = 0);
     // W56B: merged parameter set. The batch-packet group comes from the B=1..4 decode/verify
     // pack; use_seg8m_pair_graphs / m2_ffn_override come from the 8M-segment-graph + superbatch
     // pack. Both groups are defaulted, so every pre-existing call site is unchanged.
@@ -1717,6 +1758,21 @@ private:
     std::vector<RuntimeLoRASlotDesc> host_slot1_table_;
     RuntimeLoRASlotDesc* d_slot1_slots_ = nullptr;
     __nv_bfloat16* d_slot1_weights_ = nullptr;
+    // Wave-58 Cassette Patch 3B (NEFON_LORA_AUTO_INT8=1, outside arena)
+    bool lora_auto_int8_ = false;
+    bool slot0_i8_active_ = false;
+    bool slot1_i8_active_ = false;
+    std::vector<RuntimeLoRAInt8SlotDesc> host_slot0_i8_table_;
+    std::vector<float> host_slot0_i8_b_sc_raw_;
+    std::vector<float> host_slot0_i8_b_sc_eff_;
+    size_t slot0_i8_b_sc_base_ = 0;
+    RuntimeLoRAInt8SlotDesc* d_slot0_i8_slots_ = nullptr;
+    int8_t* d_slot0_i8_weights_ = nullptr;
+    float* d_slot0_i8_scales_ = nullptr;
+    std::vector<RuntimeLoRAInt8SlotDesc> host_slot1_i8_table_;
+    RuntimeLoRAInt8SlotDesc* d_slot1_i8_slots_ = nullptr;
+    int8_t* d_slot1_i8_weights_ = nullptr;
+    float* d_slot1_i8_scales_ = nullptr;
 
     size_t lora_hotpool_cap_mib_ = kDefaultLoraHotPoolMiB;
     size_t lora_hotpool_used_bytes_ = 0;
@@ -2325,6 +2381,7 @@ private:
     bool gdp_decode_fused_ = true;
     bool gdp_wy_prefill_ = false;
     bool gdp_wy_wmma_c16_ = false;
+    bool gdp_wy_fp16_bt16_ = false;
     bool dsa_idx_bf16_fused_ = true;
     bool dsa_kv_cross_prefetch_ = true;
     bool kv_prefetch_active_ = false;
@@ -2639,6 +2696,22 @@ private:
     size_t v4_batch_gdp_delta_g_off_ = 0;
     size_t v4_batch_gdp_delta_qkv_off_ = 0;
     int v4_batch_gdp_delta_max_drafts_ = 0;
+    // Wave-58 V4 Same-Step Commit/Ghost Speed Bridges (NEFON_V4_SPEED_BRIDGES=1 opt-in)
+    bool v4_speed_enabled_ = false;
+    bool v4_speed_has_gate_ = false;
+    bool v4_speed_has_lc_ = false;
+    bool v4_speed_has_cd_ = false;
+    bool v4_speed_has_dh_ = false;
+    float v4_pre_block2_tau_ = 0.50f;
+    int v4_speed_row_cap_ = 0;
+    uint16_t* d_v4_speed_blob_ = nullptr;    // arena-allocated before freeze()
+    uint16_t* d_v4_h_keep_fp16_ = nullptr;   // [8, v4_speed_row_cap_, 768] FP16 bits
+    float* d_v4_z1_ = nullptr;               // [8, v4_speed_row_cap_, 768] FP32
+    float* d_v4_r1_ = nullptr;               // [8, v4_speed_row_cap_, 512] FP32
+    uint8_t* d_v4_speed_mask_ = nullptr;     // [v4_speed_row_cap_] active byte mask
+    float* d_v4_cd_out_ = nullptr;           // [v4_speed_row_cap_, 3072] FP32
+    float* d_v4_dh_delta_ = nullptr;         // [v4_speed_row_cap_, 16384] FP32
+    void release_v4_speed_bridges() noexcept;
     int longctx_8m_l3_mode_ = 0; // 0=off, 1=vcache, 2=hashneedle, 3=hybrid
     std::unique_ptr<longctx_8m_hub::LongCtx8MHub> longctx_8m_hub_;
     std::vector<int32_t> longctx_8m_tok_i32_;

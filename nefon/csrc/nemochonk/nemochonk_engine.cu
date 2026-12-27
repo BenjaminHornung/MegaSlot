@@ -213,6 +213,24 @@ bool launch_gdp_wo_fused_gate_norm_wht128_i8(
 }  // namespace gdp_wy_wmma
 }  // namespace nemochonk
 
+static __global__ void v4_speed_f32_to_f16_kernel(
+    const float* __restrict__ src, uint16_t* __restrict__ dst, size_t n)
+{
+    const size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    if (i < n) {
+        dst[i] = __half_as_ushort(__float2half_rn(src[i]));
+    }
+}
+
+static __global__ void v4_speed_f16_to_f32_kernel(
+    const uint16_t* __restrict__ src, float* __restrict__ dst, size_t n)
+{
+    const size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    if (i < n) {
+        dst[i] = __half2float(__ushort_as_half(src[i]));
+    }
+}
+
 // W37-2B F4 Step A: fused RMSNorm + EXL3 routed_up linear epilogue (moe_trellis_verify.cu).
 bool launch_exl3_rmsnorm_linear_f32(
     const float* x_in_f32, const float* norm_w_f32, float eps,
@@ -4333,6 +4351,7 @@ void NemoChonkEngine::release() {
     eg_looper_.reset();
     eg_looper_w_host_.clear();
     eg_looper_enabled_ = false;
+    release_v4_speed_bridges();
     release_v4_nested();
     log_and_reset_longctx_8m_stats();
     longctx_8m_hub_.reset();
@@ -4527,6 +4546,20 @@ void NemoChonkEngine::release() {
         if (d_slot1_slots_)   { (void)cudaFree(d_slot1_slots_);   }
         if (d_slot1_weights_) { (void)cudaFree(d_slot1_weights_); }
     }
+    if (d_slot0_i8_slots_)   { (void)cudaFree(d_slot0_i8_slots_);   d_slot0_i8_slots_ = nullptr; }
+    if (d_slot0_i8_weights_) { (void)cudaFree(d_slot0_i8_weights_); d_slot0_i8_weights_ = nullptr; }
+    if (d_slot0_i8_scales_)  { (void)cudaFree(d_slot0_i8_scales_);  d_slot0_i8_scales_ = nullptr; }
+    if (d_slot1_i8_slots_)   { (void)cudaFree(d_slot1_i8_slots_);   d_slot1_i8_slots_ = nullptr; }
+    if (d_slot1_i8_weights_) { (void)cudaFree(d_slot1_i8_weights_); d_slot1_i8_weights_ = nullptr; }
+    if (d_slot1_i8_scales_)  { (void)cudaFree(d_slot1_i8_scales_);  d_slot1_i8_scales_ = nullptr; }
+    lora_auto_int8_ = false;
+    slot0_i8_active_ = false;
+    slot1_i8_active_ = false;
+    host_slot0_i8_table_.clear();
+    host_slot0_i8_b_sc_raw_.clear();
+    host_slot0_i8_b_sc_eff_.clear();
+    slot0_i8_b_sc_base_ = 0;
+    host_slot1_i8_table_.clear();
     slot0_outside_arena_ = false;
     slot1_outside_arena_ = false;
     d_slot0_slots_ = nullptr;
@@ -4650,6 +4683,7 @@ void NemoChonkEngine::release() {
     gdp_decode_fused_ = true;
     gdp_wy_prefill_ = false;
     gdp_wy_wmma_c16_ = false;
+    gdp_wy_fp16_bt16_ = false;
     dsa_idx_bf16_fused_ = true;
     dsa_kv_cross_prefetch_ = true;
     moe_super_batch_ = 0;
@@ -5596,6 +5630,12 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     gdp_decode_fused_      = resolve_bool_env("NEFON_GDP_DECODE_FUSED", true);
     gdp_wy_prefill_        = resolve_bool_env("NEFON_GDP_WY_PREFILL", false);
     gdp_wy_wmma_c16_       = resolve_bool_env("NEFON_GDP_WY_WMMA_C16", false);
+    gdp_wy_fp16_bt16_      = resolve_bool_env("NEFON_GDP_WY_FP16_BT16", false);
+    if (gdp_wy_fp16_bt16_) {
+        std::fprintf(stderr,
+            "[nemochonk] NEFON_GDP_WY_FP16_BT16=1 active (prefill BT=16 FP16->FP32 WMMA WY, M>=32, DK=128, DV=64, R=3)\n");
+        std::fflush(stderr);
+    }
     if (gdp_wy_wmma_c16_) {
 #ifdef NEFON_HAS_GDP_WY_WMMA
         std::fprintf(stderr,
@@ -9310,22 +9350,200 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                                      size_t(num_slots) * sizeof(RuntimeLoRASlotDesc);
                 };
 
+                auto pack_and_upload_fixed_slot_i8 = [&](
+                    LoadedRtAdapter& la,
+                    float alpha_mult,
+                    RuntimeLoRAInt8SlotDesc*& d_i8_slots_out,
+                    int8_t*& d_i8_w_out,
+                    float*& d_i8_sc_out,
+                    std::vector<RuntimeLoRAInt8SlotDesc>& i8_tbl_out,
+                    std::vector<float>* b_sc_raw_out,
+                    std::vector<float>* b_sc_eff_out,
+                    size_t* b_sc_base_out,
+                    std::vector<RuntimeLoRASlotDesc>& base_tbl_out,
+                    std::vector<RuntimeLoRASlotDesc>& active_tbl_out,
+                    size_t& vram_bytes_out,
+                    size_t& bf16_equiv_bytes_out,
+                    const char* ctx) -> bool
+                {
+                    // Pre-check: only pure per-rank INT8 (or unquantized FP32 eligible for conversion).
+                    for (const auto& tp : la.adapter.targets()) {
+                        if (tp.rank <= 0 || tp.in_dim <= 0 || tp.out_dim <= 0) return false;
+                        if (tp.int8_payload.populated) {
+                            if (!tp.int8_payload.valid() ||
+                                tp.int8_payload.bf16_ranks != 0 ||
+                                tp.int8_payload.int8_ranks != tp.rank ||
+                                tp.int8_payload.b_scale_mode != SwiftLoRAAdapter::TargetPair::Int8BScaleMode::PerRank) {
+                                return false;
+                            }
+                        }
+                    }
+                    la.adapter.quantize_loaded_targets_to_int8();
+                    size_t i8_elems = 0;
+                    size_t sc_rank_elems = 0;
+                    for (const auto& tp : la.adapter.targets()) {
+                        i8_elems += align16(size_t(tp.rank) * size_t(tp.in_dim)) +
+                                    align16(size_t(tp.rank) * size_t(tp.out_dim));
+                        sc_rank_elems += align16(size_t(tp.rank));
+                    }
+                    const size_t total_sc_elems = 2u * sc_rank_elems;
+                    int8_t* p_w = nullptr;
+                    float* p_sc = nullptr;
+                    RuntimeLoRAInt8SlotDesc* p_d = nullptr;
+                    if (cudaMalloc(&p_w, i8_elems * sizeof(int8_t)) != cudaSuccess ||
+                        cudaMalloc(&p_sc, total_sc_elems * sizeof(float)) != cudaSuccess ||
+                        cudaMalloc(&p_d, size_t(num_slots) * sizeof(RuntimeLoRAInt8SlotDesc)) != cudaSuccess) {
+                        if (p_w)  (void)cudaFree(p_w);
+                        if (p_sc) (void)cudaFree(p_sc);
+                        if (p_d)  (void)cudaFree(p_d);
+                        (void)cudaGetLastError();
+                        throw std::runtime_error(
+                            "SwiftLoRA(" + std::string(ctx) + "): cudaMalloc failed for NEFON_LORA_AUTO_INT8 outside-arena buffers");
+                    }
+                    auto f16_bits_to_f32_host = [](uint16_t h) noexcept -> float {
+                        const uint32_t s = uint32_t(h >> 15) << 31;
+                        uint32_t e = (h >> 10) & 0x1Fu;
+                        uint32_t m = h & 0x3FFu;
+                        if (e == 0u) {
+                            if (m == 0u) return std::bit_cast<float>(s);
+                            while ((m & 0x400u) == 0u) { m <<= 1; --e; }
+                            m &= 0x3FFu;
+                            return std::bit_cast<float>(s | ((e + 113u) << 23) | (m << 13));
+                        }
+                        if (e == 31u) {
+                            return std::bit_cast<float>(s | 0x7F800000u | (m << 13));
+                        }
+                        return std::bit_cast<float>(s | ((e + 112u) << 23) | (m << 13));
+                    };
+                    std::vector<int8_t> h_i8(i8_elems, int8_t{0});
+                    std::vector<float> h_sc(total_sc_elems, 0.0f);
+                    if (b_sc_raw_out) b_sc_raw_out->assign(sc_rank_elems, 0.0f);
+                    if (b_sc_eff_out) b_sc_eff_out->assign(sc_rank_elems, 0.0f);
+                    if (b_sc_base_out) *b_sc_base_out = sc_rank_elems;
+                    i8_tbl_out.assign(size_t(num_slots), RuntimeLoRAInt8SlotDesc{});
+                    base_tbl_out.assign(size_t(num_slots), RuntimeLoRASlotDesc{});
+                    active_tbl_out.assign(size_t(num_slots), RuntimeLoRASlotDesc{});
+                    size_t w_cur = 0;
+                    size_t sc_cur = 0;
+                    for (const auto& tp : la.adapter.targets()) {
+                        const int slot = key_to_slot.at(tp.mistral_weight_name);
+                        const auto& p = tp.int8_payload;
+                        const size_t a_off = w_cur;
+                        const size_t a_ne = size_t(tp.rank) * size_t(tp.in_dim);
+                        w_cur += align16(a_ne);
+                        const size_t b_off = w_cur;
+                        const size_t b_ne = size_t(tp.rank) * size_t(tp.out_dim);
+                        w_cur += align16(b_ne);
+                        const size_t a_sc_off = sc_cur;
+                        const size_t b_sc_off = sc_rank_elems + sc_cur;
+                        const size_t r_al = align16(size_t(tp.rank));
+                        std::memcpy(h_i8.data() + a_off, p.a_q8.data(), a_ne);
+                        // Transpose B_q8 [out_dim, rank] -> B_i8 [rank, out_dim] for RuntimeLoRAInt8SlotDesc.
+                        int8_t* dst_b = h_i8.data() + b_off;
+                        for (int k = 0; k < tp.rank; ++k) {
+                            const size_t br_off = size_t(k) * size_t(tp.out_dim);
+                            for (int o = 0; o < tp.out_dim; ++o) {
+                                dst_b[br_off + size_t(o)] = p.b_q8[size_t(o) * size_t(tp.rank) + size_t(k)];
+                            }
+                            const float a_s = p.a_scales_f32.empty()
+                                ? f16_bits_to_f32_host(p.a_scales_f16[size_t(k)])
+                                : p.a_scales_f32[size_t(k)];
+                            const float b_s = p.b_scales_f32.empty()
+                                ? f16_bits_to_f32_host(p.b_scales_f16[size_t(k)])
+                                : p.b_scales_f32[size_t(k)];
+                            const float b_raw = b_s * tp.scale;
+                            const float b_eff = (alpha_mult > 0.0f) ? (b_raw * alpha_mult) : 0.0f;
+                            h_sc[a_sc_off + size_t(k)] = a_s;
+                            h_sc[b_sc_off + size_t(k)] = b_eff;
+                            if (b_sc_raw_out) (*b_sc_raw_out)[sc_cur + size_t(k)] = b_raw;
+                            if (b_sc_eff_out) (*b_sc_eff_out)[sc_cur + size_t(k)] = b_eff;
+                        }
+                        sc_cur += r_al;
+
+                        RuntimeLoRAInt8SlotDesc idesc;
+                        idesc.a_i8 = p_w + a_off;
+                        idesc.b_i8 = p_w + b_off;
+                        idesc.a_sc = p_sc + a_sc_off;
+                        idesc.b_sc_eff = p_sc + b_sc_off;
+                        idesc.rank = (alpha_mult > 0.0f) ? tp.rank : 0;
+                        idesc.in_dim = tp.in_dim;
+                        idesc.out_dim = tp.out_dim;
+                        idesc.phase_gate = static_cast<uint32_t>(LoRAPhaseGate::All);
+                        i8_tbl_out[size_t(slot)] = idesc;
+
+                        // Keep metadata table populated with null BF16 pointers so slot{0,1}_slot_active()
+                        // and set_slot0_alpha() remain accurate; dispatch guards prevent BF16 dereference.
+                        RuntimeLoRASlotDesc mdesc;
+                        mdesc.scale = tp.scale;
+                        mdesc.rank = tp.rank;
+                        mdesc.in_dim = tp.in_dim;
+                        mdesc.out_dim = tp.out_dim;
+                        mdesc.phase_gate = static_cast<uint32_t>(LoRAPhaseGate::All);
+                        base_tbl_out[size_t(slot)] = mdesc;
+                        if (alpha_mult > 0.0f) {
+                            mdesc.scale = tp.scale * alpha_mult;
+                        } else {
+                            mdesc.scale = 0.0f;
+                            mdesc.rank = 0;
+                        }
+                        active_tbl_out[size_t(slot)] = mdesc;
+                    }
+                    HF_CUDA_CHECK(cudaMemcpyAsync(
+                        p_w, h_i8.data(), i8_elems * sizeof(int8_t), cudaMemcpyHostToDevice, stream_));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(
+                        p_sc, h_sc.data(), total_sc_elems * sizeof(float), cudaMemcpyHostToDevice, stream_));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(
+                        p_d, i8_tbl_out.data(), size_t(num_slots) * sizeof(RuntimeLoRAInt8SlotDesc),
+                        cudaMemcpyHostToDevice, stream_));
+                    d_i8_w_out = p_w;
+                    d_i8_sc_out = p_sc;
+                    d_i8_slots_out = p_d;
+                    vram_bytes_out = i8_elems * sizeof(int8_t) +
+                                     total_sc_elems * sizeof(float) +
+                                     size_t(num_slots) * sizeof(RuntimeLoRAInt8SlotDesc);
+                    bf16_equiv_bytes_out = la.weight_elems * sizeof(__nv_bfloat16) +
+                                           size_t(num_slots) * sizeof(RuntimeLoRASlotDesc);
+                    return true;
+                };
+
+                lora_auto_int8_ = hf::nemochonk::auto_int8_requested();
                 if (s0_present) {
                     slot0_alpha_ = loaded_s0.spec.scale;
                     slot0_base_scale_ = 1.0f;
                     slot0_name_ = loaded_s0.spec.name;
                     slot0_content_hash_ = loaded_s0.content_hash;
-                    pack_and_upload_fixed_slot(
-                        loaded_s0, slot0_alpha_,
-                        d_slot0_weights_, d_slot0_slots_, slot0_outside_arena_,
-                        host_slot0_base_table_, host_slot0_table_,
-                        slot0_vram_bytes_, "slot0_lora_weights", "slot0_lora_slots");
-                    has_slot0_ = true;
-                    std::fprintf(stderr,
-                        "[nemochonk] Slot 0 (OPSDC) loaded: '%s', alpha0=%.2f, r=%d, %zu targets, %.2f MiB VRAM (%s)\n",
-                        slot0_name_.c_str(), slot0_alpha_, loaded_s0.adapter.r,
-                        loaded_s0.adapter.num_targets(), double(slot0_vram_bytes_) / (1024.0 * 1024.0),
-                        slot0_outside_arena_ ? "outside arena" : "arena");
+                    size_t bf16_eq = 0;
+                    if (lora_auto_int8_ && pack_and_upload_fixed_slot_i8(
+                            loaded_s0, slot0_alpha_,
+                            d_slot0_i8_slots_, d_slot0_i8_weights_, d_slot0_i8_scales_,
+                            host_slot0_i8_table_, &host_slot0_i8_b_sc_raw_, &host_slot0_i8_b_sc_eff_,
+                            &slot0_i8_b_sc_base_, host_slot0_base_table_, host_slot0_table_,
+                            slot0_vram_bytes_, bf16_eq, "slot0_lora_i8")) {
+                        slot0_i8_active_ = true;
+                        has_slot0_ = true;
+                        std::fprintf(stderr,
+                            "[nemochonk] Slot 0 (OPSDC) AUTO_INT8 loaded: '%s', alpha0=%.2f, r=%d, %zu targets, %.2f MiB VRAM (saved %.2f MiB vs %.2f MiB BF16, outside arena)\n",
+                            slot0_name_.c_str(), slot0_alpha_, loaded_s0.adapter.r,
+                            loaded_s0.adapter.num_targets(),
+                            double(slot0_vram_bytes_) / (1024.0 * 1024.0),
+                            double(bf16_eq - slot0_vram_bytes_) / (1024.0 * 1024.0),
+                            double(bf16_eq) / (1024.0 * 1024.0));
+                    } else {
+                        if (lora_auto_int8_) {
+                            std::fprintf(stderr, "[nemochonk] Slot 0 AUTO_INT8 skipped (incompatible mixed/non-per-rank payload); using BF16\n");
+                        }
+                        pack_and_upload_fixed_slot(
+                            loaded_s0, slot0_alpha_,
+                            d_slot0_weights_, d_slot0_slots_, slot0_outside_arena_,
+                            host_slot0_base_table_, host_slot0_table_,
+                            slot0_vram_bytes_, "slot0_lora_weights", "slot0_lora_slots");
+                        has_slot0_ = true;
+                        std::fprintf(stderr,
+                            "[nemochonk] Slot 0 (OPSDC) loaded: '%s', alpha0=%.2f, r=%d, %zu targets, %.2f MiB VRAM (%s)\n",
+                            slot0_name_.c_str(), slot0_alpha_, loaded_s0.adapter.r,
+                            loaded_s0.adapter.num_targets(), double(slot0_vram_bytes_) / (1024.0 * 1024.0),
+                            slot0_outside_arena_ ? "outside arena" : "arena");
+                    }
                 }
 
                 if (s1_present) {
@@ -9333,17 +9551,38 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                     slot1_name_ = loaded_s1.spec.name;
                     slot1_hash_ = loaded_s1.hash;
                     std::vector<RuntimeLoRASlotDesc> s1_base_unused;
-                    pack_and_upload_fixed_slot(
-                        loaded_s1, 1.0f,
-                        d_slot1_weights_, d_slot1_slots_, slot1_outside_arena_,
-                        s1_base_unused, host_slot1_table_,
-                        slot1_vram_bytes_, "slot1_lora_weights", "slot1_lora_slots");
-                    has_slot1_ = true;
-                    std::fprintf(stderr,
-                        "[nemochonk] Slot 1 (Living Core) loaded: '%s', scale=%.2f, r=%d, %zu targets, %.2f MiB VRAM (%s)\n",
-                        slot1_name_.c_str(), slot1_scale_, loaded_s1.adapter.r,
-                        loaded_s1.adapter.num_targets(), double(slot1_vram_bytes_) / (1024.0 * 1024.0),
-                        slot1_outside_arena_ ? "outside arena" : "arena");
+                    size_t bf16_eq = 0;
+                    if (lora_auto_int8_ && pack_and_upload_fixed_slot_i8(
+                            loaded_s1, 1.0f,
+                            d_slot1_i8_slots_, d_slot1_i8_weights_, d_slot1_i8_scales_,
+                            host_slot1_i8_table_, nullptr, nullptr, nullptr,
+                            s1_base_unused, host_slot1_table_,
+                            slot1_vram_bytes_, bf16_eq, "slot1_lora_i8")) {
+                        slot1_i8_active_ = true;
+                        has_slot1_ = true;
+                        std::fprintf(stderr,
+                            "[nemochonk] Slot 1 (Living Core) AUTO_INT8 loaded: '%s', scale=%.2f, r=%d, %zu targets, %.2f MiB VRAM (saved %.2f MiB vs %.2f MiB BF16, outside arena)\n",
+                            slot1_name_.c_str(), slot1_scale_, loaded_s1.adapter.r,
+                            loaded_s1.adapter.num_targets(),
+                            double(slot1_vram_bytes_) / (1024.0 * 1024.0),
+                            double(bf16_eq - slot1_vram_bytes_) / (1024.0 * 1024.0),
+                            double(bf16_eq) / (1024.0 * 1024.0));
+                    } else {
+                        if (lora_auto_int8_) {
+                            std::fprintf(stderr, "[nemochonk] Slot 1 AUTO_INT8 skipped (incompatible mixed/non-per-rank payload); using BF16\n");
+                        }
+                        pack_and_upload_fixed_slot(
+                            loaded_s1, 1.0f,
+                            d_slot1_weights_, d_slot1_slots_, slot1_outside_arena_,
+                            s1_base_unused, host_slot1_table_,
+                            slot1_vram_bytes_, "slot1_lora_weights", "slot1_lora_slots");
+                        has_slot1_ = true;
+                        std::fprintf(stderr,
+                            "[nemochonk] Slot 1 (Living Core) loaded: '%s', scale=%.2f, r=%d, %zu targets, %.2f MiB VRAM (%s)\n",
+                            slot1_name_.c_str(), slot1_scale_, loaded_s1.adapter.r,
+                            loaded_s1.adapter.num_targets(), double(slot1_vram_bytes_) / (1024.0 * 1024.0),
+                            slot1_outside_arena_ ? "outside arena" : "arena");
+                    }
                 }
 
                 // W11-3 Blocker 5: opt-in K1s_int8 device staging into rt_lora_ (NEFON_LORA_INT8_DEVICE=1).
@@ -9781,6 +10020,89 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         std::fflush(stderr);
         init_impl(model_dir, opt, /*allow_mslot=*/false);
         return;
+    }
+    // Wave-58: V4 Same-Step Commit/Ghost Speed Bridges (NEFON_V4_SPEED_BRIDGES=1 opt-in).
+    // Staged strictly before arena_.freeze() when enabled; 0 B arena delta when disabled (default).
+    if (resolve_bool_env("NEFON_V4_SPEED_BRIDGES", false)) {
+        const char* p_gate = hf::env::get("NEFON_V4_PRE_BLOCK2_GATE_PATH");
+        const char* p_lc   = hf::env::get("NEFON_V4_LC_DMOE_PATH");
+        const char* p_cd   = hf::env::get("NEFON_V4_CD_DAB_PATH");
+        const bool want_gate = (p_gate != nullptr && p_gate[0] != '\0');
+        const bool want_lc   = (p_lc != nullptr && p_lc[0] != '\0');
+        const bool want_cd   = (p_cd != nullptr && p_cd[0] != '\0');
+        if (want_gate || want_lc || want_cd) {
+            if (const char* ts = hf::env::get("NEFON_V4_PRE_BLOCK2_TAU"); ts && ts[0] != '\0') {
+                char* end = nullptr;
+                const float tv = std::strtof(ts, &end);
+                if (end != ts && std::isfinite(tv)) {
+                    v4_pre_block2_tau_ = std::clamp(tv, 0.0f, 1.0f);
+                }
+            }
+            std::vector<uint16_t> blob(v4_speed::blob_bytes / sizeof(uint16_t), uint16_t{0});
+            std::vector<uint16_t> part;
+            std::string berr;
+            auto load_one = [&](const char* path, v4_speed::Kind kind, size_t dst_off, const char* label) -> bool {
+                std::FILE* fp = std::fopen(path, "rb");
+                if (!fp) {
+                    throw std::runtime_error(std::string("V4Speed(") + label + "): cannot open '" + path + "'");
+                }
+                const bool ok = v4_speed::load(fp, kind, part, &berr);
+                std::fclose(fp);
+                if (!ok) {
+                    throw std::runtime_error(std::string("V4Speed(") + label + "): " + berr);
+                }
+                std::copy(part.begin(), part.end(), blob.begin() + static_cast<std::ptrdiff_t>(dst_off));
+                return true;
+            };
+            bool has_gate = want_gate && load_one(p_gate, v4_speed::Kind::Gate, 0u, "pre_block2_gate");
+            bool has_lc   = want_lc   && load_one(p_lc,   v4_speed::Kind::LC,   size_t(v4_speed::lc_offset), "lc_dmoe");
+            bool has_cd   = want_cd   && load_one(p_cd,   v4_speed::Kind::CD,   size_t(v4_speed::cd_offset), "cd_dab");
+            bool has_dh   = false;
+            if (has_cd) {
+                // Non-zero DH16 payload distinguishes 6-tensor CD-DAB checkpoints from 4-tensor CD-only.
+                for (size_t i = size_t(v4_speed::cd_offset + v4_speed::cd_v); i < blob.size(); ++i) {
+                    if (blob[i] != 0u) { has_dh = true; break; }
+                }
+            }
+            const int rcap = std::max(1, verify_buf_rows_);
+            d_v4_speed_blob_ = arena_.alloc_typed<uint16_t>(blob.size(), "v4_speed_blob");
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_v4_speed_blob_, blob.data(), v4_speed::blob_bytes,
+                cudaMemcpyHostToDevice, stream_));
+            const size_t hk_elems = size_t(v4_nested::kNumL3Pairs) * size_t(rcap) * 768ULL;
+            const size_t r1_elems = size_t(v4_nested::kNumL3Pairs) * size_t(rcap) * 512ULL;
+            HF_CUDA_CHECK(cudaMalloc(&d_v4_h_keep_fp16_, hk_elems * sizeof(uint16_t)));
+            HF_CUDA_CHECK(cudaMalloc(&d_v4_z1_, hk_elems * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&d_v4_r1_, r1_elems * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&d_v4_speed_mask_, size_t(rcap) * sizeof(uint8_t)));
+            if (has_cd) {
+                HF_CUDA_CHECK(cudaMalloc(&d_v4_cd_out_, size_t(rcap) * 3072ULL * sizeof(float)));
+            }
+            if (has_dh) {
+                HF_CUDA_CHECK(cudaMalloc(&d_v4_dh_delta_, size_t(rcap) * 16384ULL * sizeof(float)));
+            }
+            v4_speed_enabled_ = true;
+            v4_speed_has_gate_ = has_gate;
+            v4_speed_has_lc_ = has_lc;
+            v4_speed_has_cd_ = has_cd;
+            v4_speed_has_dh_ = has_dh;
+            v4_speed_row_cap_ = rcap;
+            const double sc_mib = double(hk_elems * (sizeof(uint16_t) + sizeof(float)) +
+                                         r1_elems * sizeof(float) +
+                                         size_t(rcap) * sizeof(uint8_t) +
+                                         (has_cd ? size_t(rcap) * 3072ULL * sizeof(float) : 0ULL) +
+                                         (has_dh ? size_t(rcap) * 16384ULL * sizeof(float) : 0ULL)) / (1024.0 * 1024.0);
+            std::fprintf(stderr,
+                "[nemochonk] NEFON_V4_SPEED_BRIDGES=1 loaded (blob=%.2f MiB arena, scratch=%.2f MiB, rows=%d, gate=%d tau=%.2f lc=%d(max_novel=0) cd=%d dh=%d)\n",
+                double(v4_speed::blob_bytes) / (1024.0 * 1024.0), sc_mib, rcap,
+                has_gate ? 1 : 0, static_cast<double>(v4_pre_block2_tau_),
+                has_lc ? 1 : 0, has_cd ? 1 : 0, has_dh ? 1 : 0);
+            if (has_cd) {
+                std::fprintf(stderr,
+                    "[nemochonk] V4Speed note: CD-DAB hidden/DH16 delta buffers are staged; additive DH16 logit-delta arg requires a follow-up update in nemochonk_v7_rdna3_kernels\n");
+            }
+            std::fflush(stderr);
+        }
     }
     arena_.freeze();
 
@@ -11663,7 +11985,29 @@ bool NemoChonkEngine::set_slot0_alpha(float alpha) {
                 dst.rank = 0;
             }
         }
-        if (d_slot0_slots_ && !host_slot0_table_.empty()) {
+        if (slot0_i8_active_) {
+            for (size_t i = 0; i < host_slot0_i8_b_sc_raw_.size(); ++i) {
+                host_slot0_i8_b_sc_eff_[i] =
+                    (next_alpha > 0.0f) ? (host_slot0_i8_b_sc_raw_[i] * next_alpha) : 0.0f;
+            }
+            for (size_t s = 0; s < host_slot0_i8_table_.size(); ++s) {
+                host_slot0_i8_table_[s].rank =
+                    (next_alpha > 0.0f) ? host_slot0_base_table_[s].rank : 0;
+            }
+            if (d_slot0_i8_scales_ && !host_slot0_i8_b_sc_eff_.empty()) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_slot0_i8_scales_ + slot0_i8_b_sc_base_,
+                    host_slot0_i8_b_sc_eff_.data(),
+                    host_slot0_i8_b_sc_eff_.size() * sizeof(float),
+                    cudaMemcpyHostToDevice, stream_));
+            }
+            if (d_slot0_i8_slots_ && !host_slot0_i8_table_.empty()) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_slot0_i8_slots_, host_slot0_i8_table_.data(),
+                    host_slot0_i8_table_.size() * sizeof(RuntimeLoRAInt8SlotDesc),
+                    cudaMemcpyHostToDevice, stream_));
+            }
+        } else if (d_slot0_slots_ && !host_slot0_table_.empty()) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
                 d_slot0_slots_, host_slot0_table_.data(),
                 host_slot0_table_.size() * sizeof(RuntimeLoRASlotDesc),
@@ -13378,6 +13722,23 @@ bool NemoChonkEngine::v4_requested_early() noexcept {
     const char* adapter_env = hf::env::get("NEFON_V4_NESTED_ADAPTER");
     if (!adapter_env || adapter_env[0] == '\0') return false;
     return std::clamp(resolve_int_env("NEFON_V4_K_MICRO", 1), 1, 3) > 1;
+}
+
+void NemoChonkEngine::release_v4_speed_bridges() noexcept {
+    if (d_v4_h_keep_fp16_) { (void)cudaFree(d_v4_h_keep_fp16_); d_v4_h_keep_fp16_ = nullptr; }
+    if (d_v4_z1_)          { (void)cudaFree(d_v4_z1_);          d_v4_z1_ = nullptr; }
+    if (d_v4_r1_)          { (void)cudaFree(d_v4_r1_);          d_v4_r1_ = nullptr; }
+    if (d_v4_speed_mask_)  { (void)cudaFree(d_v4_speed_mask_);  d_v4_speed_mask_ = nullptr; }
+    if (d_v4_cd_out_)      { (void)cudaFree(d_v4_cd_out_);      d_v4_cd_out_ = nullptr; }
+    if (d_v4_dh_delta_)    { (void)cudaFree(d_v4_dh_delta_);    d_v4_dh_delta_ = nullptr; }
+    d_v4_speed_blob_ = nullptr; // arena-owned
+    v4_speed_enabled_ = false;
+    v4_speed_has_gate_ = false;
+    v4_speed_has_lc_ = false;
+    v4_speed_has_cd_ = false;
+    v4_speed_has_dh_ = false;
+    v4_pre_block2_tau_ = 0.50f;
+    v4_speed_row_cap_ = 0;
 }
 
 void NemoChonkEngine::release_v4_nested() noexcept {
@@ -18495,7 +18856,7 @@ bool NemoChonkEngine::try_lora_relu2_wht_w2(
     const bool s0 = slot0_slot_active(slot_w1);
     const bool s1 = slot1_slot_active(slot_w1);
     const bool s2 = slot2_slot_active(slot_w1);
-    if (!on || (!s0 && !s1 && !s2) || (s2 && d_slot2_active_table_ptr_ == nullptr) ||
+    if (!on || slot0_i8_active_ || slot1_i8_active_ || (!s0 && !s1 && !s2) || (s2 && d_slot2_active_table_ptr_ == nullptr) ||
         !w2.is_exl3 || w2.exl3.suh == nullptr || w2.exl3.svh == nullptr ||
         w2.exl3.in_features != ff_dim || (ff_dim & 127) != 0 || (w2.exl3.out_features & 127) != 0 ||
         d_scratch_bf16_ == nullptr || runtime_lora_max_rank_ <= 0) {
@@ -19187,7 +19548,7 @@ void NemoChonkEngine::run_mixer(
                 any_s2 = any_s2 || s2;
                 if (s0 || s1 || s2) ++act_cnt;
             }
-            if (act_cnt >= 2 && (!any_s2 || d_slot2_active_table_ptr_ != nullptr)) {
+            if (!slot0_i8_active_ && !slot1_i8_active_ && act_cnt >= 2 && (!any_s2 || d_slot2_active_table_ptr_ != nullptr)) {
                 const size_t avail_sc = kv_prefetch_active_
                     ? kv_prefetch_safe_bottom_
                     : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
@@ -19385,9 +19746,18 @@ void NemoChonkEngine::run_mixer(
             if (prof_chunk_active_) prof_mark(kProfDense); // QKV/gate GEMMs end here
             static const bool env_gdp_prefill_v2 = resolve_bool_env("NEFON_GDP_PREFILL_V2", false);
             static const bool env_gdp_prefill_c8 = resolve_bool_env("NEFON_GDP_PREFILL_C8", false);
+            bool can_run_wy_bt16 = false;
             bool can_run_wy_wmma = false;
 #ifdef NEFON_HAS_GDP_WY_WMMA
-            if (gdp_wy_wmma_c16_ && M >= 32 &&
+            can_run_wy_bt16 =
+                gdp_wy_fp16_bt16_ && M >= 32 &&
+                QK_H == V_H && DK == 128 && DV == 64 && R_HH == 3 &&
+                !save_spec_hist && ssm_hist == nullptr && d_batch_pkt == nullptr &&
+                !gdp_qkv_is_bf16 &&
+                ((reinterpret_cast<uintptr_t>(d_buf_qkv_) |
+                  reinterpret_cast<uintptr_t>(ssm_st) |
+                  reinterpret_cast<uintptr_t>(d_buf_gdp_out_)) & 15u) == 0u;
+            if (!can_run_wy_bt16 && gdp_wy_wmma_c16_ && M >= 32 &&
                 QK_H == gdp_wy_wmma::kHeads && V_H == gdp_wy_wmma::kHeads &&
                 DK == gdp_wy_wmma::kDk && DV == gdp_wy_wmma::kDv && R_HH == gdp_wy_wmma::kR &&
                 ssm_hist == nullptr && d_scratch_bf16_ != nullptr) {
@@ -19403,6 +19773,7 @@ void NemoChonkEngine::run_mixer(
             // The fused C16 entry reads the raw QKV projection and applies conv1d + SiLU, decay/beta gates,
             // z-gate and o_norm itself, so none of the separate launches below may run before it.
             const bool wy_wmma_fuse_all =
+                !can_run_wy_bt16 &&
                 can_run_wy_wmma && !save_spec_hist && conv_hist == nullptr && CK == 4 &&
                 conv_st != nullptr && bw.gdp_conv_w != nullptr && bw.gdp_a_log != nullptr &&
                 d_buf_zgate_ != nullptr &&
@@ -19441,7 +19812,16 @@ void NemoChonkEngine::run_mixer(
             if (prof_chunk_active_) prof_mark(kProfGdpGates);
             bool wy_wmma_dispatched = false;
 #ifdef NEFON_HAS_GDP_WY_WMMA
-            if (can_run_wy_wmma) {
+            if (can_run_wy_bt16) {
+                const int cur_slot = (d_gdp_ring_slot_ != nullptr)
+                    ? (gdp_ring_slot_ % std::max(1, gdp_ring_slots_))
+                    : 0;
+                float* st_ptr = ssm_st + size_t(cur_slot) * eff_ssm_stride;
+                wy_wmma_dispatched = gdp_wy_wmma::launch_gdp_wy_wmma_bt16_fp16(
+                    d_buf_qkv_, d_buf_g_, d_buf_beta_sig_, st_ptr, d_buf_gdp_out_,
+                    M, QK_H, V_H, DK, DV, R_HH, stream_);
+            }
+            if (!wy_wmma_dispatched && can_run_wy_wmma) {
                 const size_t wy_wmma_need = gdp_wy_wmma::gdp_wy_wmma_scratch_bytes(M, V_H);
                 const uintptr_t sc_raw = reinterpret_cast<uintptr_t>(d_scratch_bf16_);
                 const uintptr_t sc_aln = (sc_raw + 15ULL) & ~uintptr_t(15ULL);
@@ -19667,7 +20047,7 @@ void NemoChonkEngine::run_mixer(
             any_s2 = any_s2 || s2;
             if (s0 || s1 || s2) ++act_cnt;
         }
-        if (act_cnt >= 2 && (!any_s2 || d_slot2_active_table_ptr_ != nullptr)) {
+        if (act_cnt >= 2 && !slot0_i8_active_ && !slot1_i8_active_ && (!any_s2 || d_slot2_active_table_ptr_ != nullptr)) {
             const size_t avail_sc = kv_prefetch_active_
                 ? kv_prefetch_safe_bottom_
                 : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
@@ -22812,7 +23192,9 @@ void NemoChonkEngine::run_block_multi(
     bool dsa_read_only,
     v4_nested::M2FfnMode v4_ffn_override,
     int v4_capture_routes_slot,
-    int v4_reuse_routes_slot)
+    int v4_reuse_routes_slot,
+    int v4_speed_pair_slot,
+    int v4_speed_role)
 {
     const auto& bw = blocks_[b];
     const auto& spec = bw.spec;
@@ -22824,6 +23206,21 @@ void NemoChonkEngine::run_block_multi(
     const bool v4_skip_ffn =
         (v4_ffn_override == v4_nested::M2FfnMode::Skip) && (spec.ffn_type == FfnType::Moe);
     const bool v4_no_moe = v4_shared_only || v4_skip_ffn;
+    const bool v4_speed_slot_ok =
+        v4_speed_enabled_ && v4_speed_has_lc_ &&
+        d_v4_speed_blob_ != nullptr && d_v4_h_keep_fp16_ != nullptr &&
+        d_v4_z1_ != nullptr && d_v4_r1_ != nullptr && d_v4_speed_mask_ != nullptr &&
+        (v4_speed_pair_slot >= 0) && (v4_speed_pair_slot < v4_nested::kNumL3Pairs) &&
+        (spec.ffn_type == FfnType::Moe) && (M >= 1) && (M <= v4_speed_row_cap_) &&
+        (cfg_.moe_latent_dim == 768) && (bw.num_experts == 512);
+    const bool v4_speed_capture_m1 = v4_speed_slot_ok && (v4_speed_role == 1) && !v4_no_moe;
+    const bool v4_speed_lc_m2 = v4_speed_slot_ok && (v4_speed_role == 2) && !v4_skip_ffn;
+    const size_t v4_speed_hk_off = v4_speed_slot_ok
+        ? (size_t(v4_speed_pair_slot) * size_t(v4_speed_row_cap_) * 768ULL)
+        : 0ULL;
+    const size_t v4_speed_r1_off = v4_speed_slot_ok
+        ? (size_t(v4_speed_pair_slot) * size_t(v4_speed_row_cap_) * 512ULL)
+        : 0ULL;
     const bool v4_reuse_routes =
         !v4_no_moe && (v4_reuse_routes_slot >= 0) && (v4_reuse_routes_slot < v4_nested::kNumL3Pairs) &&
         (spec.ffn_type == FfnType::Moe) && (d_v4_m1_topk_ids_ != nullptr) && (d_v4_m1_topk_w_ != nullptr) &&
@@ -22933,10 +23330,13 @@ void NemoChonkEngine::run_block_multi(
 
     // Shortcut-MoE Pre-Dispatch BEFORE Mixer (skipped when V4 m=2 mode is shared_only/skip)
     bool small_proj_done = false;
-    if (spec.ffn_type == FfnType::Moe && !v4_no_moe) {
-        if (v4_reuse_routes) {
+    if (spec.ffn_type == FfnType::Moe && (!v4_no_moe || v4_speed_lc_m2)) {
+        if (v4_reuse_routes || v4_speed_lc_m2) {
             launch_linear(bw.routed_down, d_sc_in_, d_moe_in_, M, false, d_scratch_bf16_, cublas_, stream_);
             apply_runtime_lora_if_targeted(bw.lora_slot_routed_down, d_sc_in_, d_moe_in_, M, H, cfg_.moe_latent_dim);
+            if (v4_speed_lc_m2) {
+                launch_linear(bw.gate, d_sc_in_, d_router_logits_, M, false, d_scratch_bf16_, cublas_, stream_);
+            }
             if (prof_chunk_active_) prof_mark(kProfDense);
             const size_t rt_off = size_t(v4_reuse_routes_slot) * size_t(v4_scratch_rows_) * size_t(cfg_.moe_top_k);
             moe_pool_.begin_route_async(
@@ -22995,6 +23395,14 @@ void NemoChonkEngine::run_block_multi(
             launch_gate();
         }
         apply_runtime_lora_if_targeted(bw.lora_slot_routed_down, d_sc_in_, d_moe_in_, M, H, cfg_.moe_latent_dim);
+        if (v4_speed_capture_m1) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_v4_z1_ + v4_speed_hk_off, d_moe_in_,
+                size_t(M) * 768ULL * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_v4_r1_ + v4_speed_r1_off, d_router_logits_,
+                size_t(M) * 512ULL * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        }
         if (prof_chunk_active_) prof_mark(kProfDense);
         launch_nemochonk_router_topk(
             d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
@@ -23191,7 +23599,7 @@ void NemoChonkEngine::run_block_multi(
         ev_shexp_fork_[size_t(mo)] != nullptr &&
         ev_shexp_join_[size_t(mo)] != nullptr;
     const bool use_shexp_dag =
-        !v4_shared_only &&
+        !v4_shared_only && !v4_speed_lc_m2 &&
         moe_shexp_parallel_dag_ && shexp_stream_ != nullptr &&
         !w51_stream_is_capturing(stream_) &&
         has_shexp_events &&
@@ -23270,18 +23678,41 @@ void NemoChonkEngine::run_block_multi(
     }
     if (prof_chunk_active_) prof_mark(kProfDense);
 
-    if (v4_shared_only) {
+    if (v4_shared_only && !v4_speed_lc_m2) {
         emit_block_final_wr(d_shexp_out_, nullptr, bw.ffn_conn);
         if (prof_chunk_active_) prof_mark(kProfNorms);
         return;
     }
 
-    if (kv_prefetch_active_ && moe_prefill_scratch_high_water(bw, M) > kv_prefetch_safe_bottom_) {
-        wait_clear_kv_prefetch();
+    if (v4_speed_lc_m2) {
+        // Strictly max_novel_experts=0: skip Pass-2 routed MoE completely, unpack H_keep as safe
+        // baseline for any masked-off row, then apply LC-DMoE for active rows.
+        const size_t n_hk = size_t(M) * 768ULL;
+        const unsigned blk_hk = static_cast<unsigned>((n_hk + 255ULL) / 256ULL);
+        v4_speed_f16_to_f32_kernel<<<blk_hk, 256, 0, stream_>>>(
+            d_v4_h_keep_fp16_ + v4_speed_hk_off, d_moe_out_, n_hk);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        v4_speed::launch_lc(
+            d_v4_speed_blob_, M, v4_speed_pair_slot, d_v4_speed_mask_,
+            d_v4_z1_ + v4_speed_hk_off, d_moe_in_,
+            d_v4_r1_ + v4_speed_r1_off, d_router_logits_,
+            d_v4_h_keep_fp16_ + v4_speed_hk_off, d_moe_out_, stream_);
+        if (prof_chunk_active_) prof_mark(kProfMoe);
+    } else {
+        if (kv_prefetch_active_ && moe_prefill_scratch_high_water(bw, M) > kv_prefetch_safe_bottom_) {
+            wait_clear_kv_prefetch();
+        }
+        moe_pool_.finish_layer(spec.moe_ordinal, d_moe_in_, d_moe_out_, M, /*add_to_y=*/false,
+                               d_scratch_bf16_, nullptr, cublas_, stream_, save_spec_hist);
+        if (v4_speed_capture_m1) {
+            const size_t n_hk = size_t(M) * 768ULL;
+            const unsigned blk_hk = static_cast<unsigned>((n_hk + 255ULL) / 256ULL);
+            v4_speed_f32_to_f16_kernel<<<blk_hk, 256, 0, stream_>>>(
+                d_moe_out_, d_v4_h_keep_fp16_ + v4_speed_hk_off, n_hk);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+        }
+        if (prof_chunk_active_) prof_mark(kProfMoe);
     }
-    moe_pool_.finish_layer(spec.moe_ordinal, d_moe_in_, d_moe_out_, M, /*add_to_y=*/false,
-                           d_scratch_bf16_, nullptr, cublas_, stream_, save_spec_hist);
-    if (prof_chunk_active_) prof_mark(kProfMoe);
 
     bool routed_w2_fused = false;
     if (moe_w2_epilogue_ && M <= 8 && bw.routed_up.is_exl3 &&
@@ -23333,7 +23764,17 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
         (m2_ffn_override >= 0) ? static_cast<v4_nested::M2FfnMode>(m2_ffn_override)
                                : (is_prefill_chunk ? v4_prefill_m2_ffn_mode_ : v4_m2_ffn_mode_);
     const bool reuse_rt = (eff_m2_mode == v4_nested::M2FfnMode::ReuseRoutes);
-    const bool need_sc_m2 = (eff_m2_mode == v4_nested::M2FfnMode::Full) || reuse_rt;
+    const bool v4_speed_pair_ok =
+        v4_speed_enabled_ && v4_speed_has_lc_ &&
+        d_v4_speed_blob_ != nullptr && d_v4_h_keep_fp16_ != nullptr &&
+        d_v4_z1_ != nullptr && d_v4_r1_ != nullptr && d_v4_speed_mask_ != nullptr &&
+        (ps >= 0) && (ps < v4_nested::kNumL3Pairs) &&
+        (M >= 1) && (M <= v4_speed_row_cap_) && (d_batch_pkt == nullptr) &&
+        (cfg_.dim == 3072) && (cfg_.moe_latent_dim == 768) &&
+        (blocks_[size_t(b + 1)].spec.ffn_type == FfnType::Moe) &&
+        (blocks_[size_t(b + 1)].num_experts == 512) &&
+        (eff_m2_mode != v4_nested::M2FfnMode::Skip);
+    const bool need_sc_m2 = (eff_m2_mode == v4_nested::M2FfnMode::Full) || reuse_rt || v4_speed_pair_ok;
 
     // ---- Tier-2 8M per-pair pure-GPU sub-graphs (Stage 0 Gdp1 / Stage 1 P+K1+Gdp2 / Stage 2 K2+read).
     // Strictly off during whole-pass capture (M1 / verify) and for M > 8 (prefill / superbatch):
@@ -23417,7 +23858,9 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
         /*gdp_use_v4_m2_lane=*/false, /*dsa_read_only=*/false,
         v4_nested::M2FfnMode::Full,
         /*v4_capture_routes_slot=*/(reuse_rt ? ps : -1),
-        /*v4_reuse_routes_slot=*/-1);
+        /*v4_reuse_routes_slot=*/-1,
+        /*v4_speed_pair_slot=*/(v4_speed_pair_ok ? ps : -1),
+        /*v4_speed_role=*/(v4_speed_pair_ok ? 1 : 0));
 
     // ---- Stage 1 (pure GPU): snapshot P = D_write(G_0(X)), K1 reentry, pass m=2 GDP_b.
     // Guard: V4 m=2 stays strictly frozen base + bank_micro (never double-fires Slot 0/1/2 LoRA
@@ -23454,7 +23897,16 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
                 v4_nested::M2FfnMode::Full, -1, -1);
         });
 
-        // Pass m=2 read-only DSA_{b+1} + eff_m2_mode FFN. Always eager.
+        if (v4_speed_pair_ok) {
+            if (v4_speed_has_gate_) {
+                v4_speed::launch_gate(
+                    d_v4_speed_blob_, M, d_mixed_, /*scalars=*/nullptr,
+                    v4_pre_block2_tau_, d_v4_speed_mask_, stream_);
+            } else {
+                HF_CUDA_CHECK(cudaMemsetAsync(d_v4_speed_mask_, 1, size_t(M), stream_));
+            }
+        }
+        // Pass m=2 read-only DSA_{b+1} + eff_m2_mode FFN (or LC-DMoE skipping Pass-2 MoE). Always eager.
         run_block_multi(
             b + 1, M, past_len, save_spec_hist, /*read_already_done=*/true,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
@@ -23462,7 +23914,9 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
             /*next_dsa_qo=*/-1, d_batch_pkt, batch_prefix_k, batch_max_suf_append, batch_max_row_len,
             /*gdp_use_v4_m2_lane=*/false, /*dsa_read_only=*/true,
             eff_m2_mode, -1,
-            /*v4_reuse_routes_slot=*/(reuse_rt ? ps : -1));
+            /*v4_reuse_routes_slot=*/(reuse_rt ? ps : -1),
+            /*v4_speed_pair_slot=*/(v4_speed_pair_ok ? ps : -1),
+            /*v4_speed_role=*/(v4_speed_pair_ok ? 2 : 0));
     }
 
     // ---- Stage 2 (pure GPU): K2 combine, then restore the loop invariant next-block pre-read.

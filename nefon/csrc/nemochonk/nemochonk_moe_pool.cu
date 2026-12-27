@@ -2071,6 +2071,157 @@ void nemochonk_exl3_moe_build_tile_groups_kernel(
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+// W58: split each legacy warp's (4096-pair round, PB column, lane)
+// traversal into six consecutive ranges. This preserves the warp-major order
+// used by the packed histogram path, including a ragged final round.
+constexpr int kPlanBlocks = 48;
+constexpr int kPlanExperts = 512;
+constexpr size_t kPlanBytes = kPlanBlocks * kPlanExperts * sizeof(int32_t);
+
+struct NcPlanRange {
+    int first, last, base;
+    __device__ int pair(int column, int lane) const {
+        return base + (column >> 4) * 4096 + lane * 16 + (column & 15);
+    }
+};
+__device__ __forceinline__ NcPlanRange nc_plan_range(int pairs, int group, int wave) {
+    const int columns = ((pairs + 4095) >> 12) * 16;
+    const int part = (group % 6) * 8 + wave;
+    return {columns * part / 48, columns * (part + 1) / 48, (group / 6) * 512};
+}
+
+__global__ __launch_bounds__(256)
+void nemochonk_exl3_moe_plan_p1_hist_kernel(
+    const int32_t* __restrict__ ids, int32_t* __restrict__ hist, int pairs, int E) {
+    __shared__ int counts[kPlanExperts];
+    const int tid = threadIdx.x, group = blockIdx.x;
+    const auto range = nc_plan_range(pairs, group, tid >> 5);
+    counts[tid] = counts[tid + 256] = 0;
+    __syncthreads();
+    for (int j = range.first; j < range.last; ++j) {
+        const int p = range.pair(j, tid & 31);
+        const int e = p < pairs ? ids[p] : -1;
+        if (unsigned(e) < unsigned(E)) atomicAdd(&counts[e], 1);
+    }
+    __syncthreads();
+    for (int e = tid; e < kPlanExperts; e += 256)
+        hist[group * kPlanExperts + e] = counts[e];
+}
+
+struct NcPlanOutputs {
+    int32_t *num, *expert, *count, *pairs, *base, *ord, *reverse;
+    int32_t *nm, *buckets[4];
+};
+
+// Each CTA reconstructs its own exclusive offsets from the immutable 96 KiB
+// matrix. Only CTA 0 writes metadata. Scatter never reads another CTA's output.
+__global__ __launch_bounds__(256)
+void nemochonk_exl3_moe_plan_p2_scan_scatter_kernel(
+    const int32_t* __restrict__ ids, const int32_t* __restrict__ hist,
+    int pairs, int E, int tile_m, int max_tiles, NcPlanOutputs out) {
+    __shared__ int cursor[8][kPlanExperts], tile_off[kPlanExperts], pair_off[kPlanExperts];
+    __shared__ int wave_tiles[8], wave_pairs[8], nm[4];
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, group = blockIdx.x;
+    const auto range = nc_plan_range(pairs, group, wave);
+    for (int e = lane; e < kPlanExperts; e += 32) cursor[wave][e] = 0;
+    if (tid < 4) nm[tid] = 0;
+    __syncthreads();
+    for (int j = range.first; j < range.last; ++j) {
+        const int p = range.pair(j, lane);
+        const int e = p < pairs ? ids[p] : -1;
+        if (unsigned(e) < unsigned(E)) atomicAdd(&cursor[wave][e], 1);
+    }
+    __syncthreads();
+
+    int count[2]{}, tiles[2]{};
+    const int shift = __ffs(tile_m) - 1;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int e = 2 * tid + i;
+        int prior = 0;
+        #pragma unroll 4
+        for (int g = 0; g < kPlanBlocks; ++g) {
+            const int c = hist[g * kPlanExperts + e];
+            count[i] += c;
+            if (g < group) prior += c;
+        }
+        tiles[i] = (count[i] + tile_m - 1) >> shift;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const int c = cursor[w][e];
+            cursor[w][e] = prior;
+            prior += c;
+        }
+    }
+    const int nt = tiles[0] + tiles[1], np = count[0] + count[1];
+    int t = nt, b = np;
+    #pragma unroll
+    for (int delta = 1; delta < 32; delta <<= 1) {
+        const int dt = __shfl_up_sync(0xffffffffu, t, delta);
+        const int db = __shfl_up_sync(0xffffffffu, b, delta);
+        if (lane >= delta) { t += dt; b += db; }
+    }
+    if (lane == 31) { wave_tiles[wave] = t; wave_pairs[wave] = b; }
+    __syncthreads();
+    t -= nt;
+    b -= np;
+    for (int w = 0; w < wave; ++w) {
+        t += wave_tiles[w];
+        b += wave_pairs[w];
+    }
+    if (group == 0 && tid == 255) *out.num = min(t + nt, max_tiles);
+    for (int i = 0; i < 2; ++i) {
+        const int e = 2 * tid + i;
+        tile_off[e] = t;
+        pair_off[e] = b;
+        if (group == 0) {
+            for (int j = 0; j < tiles[i] && t + j < max_tiles; ++j) {
+                const int u = t + j, c = min(tile_m, count[i] - j * tile_m);
+                out.expert[u] = e;
+                out.count[u] = c;
+                out.base[u] = b + j * tile_m;
+                if (out.ord) out.ord[u] = j;
+                if (out.nm) {
+                    const int bucket = c <= 16 ? 0 : c <= 32 ? 1 : (c > 64 && out.buckets[3]) ? 3 : 2;
+                    const int index = atomicAdd(&nm[bucket], 1);
+                    if (out.buckets[bucket]) out.buckets[bucket][index] = u;
+                }
+            }
+        }
+        t += tiles[i];
+        b += count[i];
+    }
+    __syncthreads();
+    if (group == 0 && out.nm && tid < (out.buckets[3] ? 4 : 3)) out.nm[tid] = nm[tid];
+    for (int j = range.first; j < range.last; ++j) {
+        const int p = range.pair(j, lane);
+        const int e = p < pairs ? ids[p] : -1;
+        const bool valid = unsigned(e) < unsigned(E);
+        // Same-wave collisions get ascending lane ranks without relying on
+        // the hardware ordering of competing LDS atomics.
+        unsigned peers = nc_warp_ballot32(valid);
+        #pragma unroll
+        for (int bit = 1; bit < kPlanExperts; bit <<= 1) {
+            const unsigned ones = nc_warp_ballot32(e & bit);
+            peers &= (e & bit) ? ones : ~ones;
+        }
+        const int leader = valid ? __ffs(peers) - 1 : 0;
+        int start = 0;
+        if (valid && lane == leader) start = atomicAdd(&cursor[wave][e], __popc(peers));
+        const int rank = __shfl_sync(0xffffffffu, start, leader) + __popc(peers & ((1u << lane) - 1));
+        if (valid) {
+            const int u = tile_off[e] + (rank >> shift);
+            if (u < max_tiles) {
+                out.pairs[u * tile_m + (rank & (tile_m - 1))] = p;
+                if (out.reverse) out.reverse[p] = pair_off[e] + rank;
+            }
+        }
+    }
+}
+
+#endif // gfx11 multi-CTA planner
+
 // Single-CTA LDS parallel tiled expert grouping for M > 8 EXL3 MoE prefill (E <= 1024):
 // Groups all total_pairs = M * K assignments by expert_id and partitions each expert's
 // tokens into tiles of up to TILE_M (8, 16, 32, or 64) tokens with ZERO host syncs and ZERO D2H/H2D!
@@ -19109,6 +19260,39 @@ static inline void nc_exl3_wmma_prefill_body(
         const int32_t* ids_slice = d_topk_ids + size_t(m0) * size_t(K);
         const float*   w_slice   = d_topk_weights + size_t(m0) * size_t(K);
 
+        // Borrow the first 96 KiB of a yet-unwritten activation buffer. Both
+        // launches precede its first use on compute_stream, including graph replay.
+        auto launch_plan = [&]<int TM>(half* scratch, size_t capacity, int32_t* ord,
+                                       int32_t* reverse, int32_t* nm, int32_t* b0,
+                                       int32_t* b1, int32_t* b2, int32_t* b3) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+            static const bool multi = parse_bool_env("NEFON_MOE_PLAN_MULTICTA", false);
+            if (multi && E <= kPlanExperts && tp >= 8192 && tp <= (1 << 26) &&
+                scratch && capacity >= kPlanBytes) {
+                auto* hist = reinterpret_cast<int32_t*>(scratch);
+                const NcPlanOutputs outputs{d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs,
+                                            d_tile_base, ord, reverse, nm, {b0, b1, b2, b3}};
+                nemochonk_exl3_moe_plan_p1_hist_kernel<<<kPlanBlocks, 256, 0, compute_stream>>>(
+                    ids_slice, hist, tp, E);
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+                nemochonk_exl3_moe_plan_p2_scan_scatter_kernel<<<kPlanBlocks, 256, 0, compute_stream>>>(
+                    ids_slice, hist, tp, E, TM, mt, outputs);
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+                static const int trace = std::fprintf(stderr,
+                    "[W58] multi-CTA plan dispatched G=%d tile_m=%d pairs=%d E=%d\n", kPlanBlocks, TM, tp, E);
+                (void)trace;
+                return;
+            }
+#else
+            (void)scratch;
+            (void)capacity;
+#endif
+            nemochonk_exl3_moe_tile_prefill_kernel<TM><<<1, 256, 0, compute_stream>>>(
+                ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base,
+                tp, E, mt, nm, b0, b1, b2, reverse, b3, ord, mc);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+        };
+
         if (use_fused) {
             int32_t* d_nm_cnt   = reinterpret_cast<int32_t*>(carve_ws(3ULL * sizeof(int32_t)));
             int32_t* d_nm1_idx  = reinterpret_cast<int32_t*>(carve_ws(size_t(mt) * sizeof(int32_t)));
@@ -19121,10 +19305,8 @@ static inline void nc_exl3_wmma_prefill_body(
                 ? (use_inplace_sx ? nullptr : reinterpret_cast<half*>(carve_ws(x_rot_bytes)))
                 : reinterpret_cast<half*>(d_partials);
 
-            nemochonk_exl3_moe_tile_prefill_kernel<EXL3_PF_FUSED_TILE_M><<<1, 256, 0, compute_stream>>>(
-                ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base,
-                tp, E, mt, d_nm_cnt, d_nm1_idx, d_nm2_idx, nullptr, d_pair_to_slot, nullptr, nullptr, mc);
-            HF_CUDA_CHECK(cudaPeekAtLastError());
+            launch_plan.template operator()<EXL3_PF_FUSED_TILE_M>(
+                d_x_rot_pf, x_rot_bytes, nullptr, d_pair_to_slot, d_nm_cnt, d_nm1_idx, d_nm2_idx, nullptr, nullptr);
 
             const Exl3GroupPlanView plan_base{d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base, nullptr};
             const Exl3GroupPlanView plan_nm1{d_nm_cnt + 0, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base, d_nm1_idx};
@@ -19344,15 +19526,12 @@ static inline void nc_exl3_wmma_prefill_body(
             sp_bm256_3bkt = bm256_3bkt ? 1 : 0;
             sp_sort += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
                 if (use_tm128) {
-                    nemochonk_exl3_moe_tile_prefill_kernel<EXL3_PF_TILE_M_128><<<1, 256, 0, compute_stream>>>(
-                        ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base,
-                        tp, E, mt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, d_tile_ord, mc);
+                    launch_plan.template operator()<EXL3_PF_TILE_M_128>(
+                        d_x_rot_grp, gp * L * sizeof(half), d_tile_ord, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
                 } else {
-                    nemochonk_exl3_moe_tile_prefill_kernel<EXL3_PF_TILE_M><<<1, 256, 0, compute_stream>>>(
-                        ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base,
-                        tp, E, mt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, mc);
+                    launch_plan.template operator()<EXL3_PF_TILE_M>(
+                        d_x_rot_grp, gp * L * sizeof(half), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
                 }
-                HF_CUDA_CHECK(cudaPeekAtLastError());
 
                 nemochonk_exl3_moe_build_tile_groups_kernel<<<1, 32, 0, compute_stream>>>(
                     d_num_tiles, d_tile_cnt, d_tile_base, d_grp_cnt, d_grp_start, d_grp_local_base,
@@ -19819,19 +19998,17 @@ static inline void nc_exl3_wmma_prefill_body(
         if (use_wmma) {
             half* d_x_rot_pf = reinterpret_cast<half*>(d_partials);
             if (use_tm128) {
-                nemochonk_exl3_moe_tile_prefill_kernel<EXL3_PF_TILE_M_128><<<1, 256, 0, compute_stream>>>(
-                    ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base,
-                    tp, E, mt, d_nm_cnt, d_nm1_idx, d_nm2_idx, d_nm34_idx, nullptr, d_nm58_idx, nullptr, mc);
-                HF_CUDA_CHECK(cudaPeekAtLastError());
+                launch_plan.template operator()<EXL3_PF_TILE_M_128>(
+                    d_a1_rot, size_t(tp) * FF * sizeof(half), nullptr, nullptr,
+                    d_nm_cnt, d_nm1_idx, d_nm2_idx, d_nm34_idx, d_nm58_idx);
                 nemochonk_exl3_moe_prefill_prerot_x_kernel<EXL3_PF_TILE_M_128, false><<<dim3(mt, L >> 7), 256, 0, compute_stream>>>(
                     x_slice, plan_view, d_experts, d_x_rot_pf, L, K, E);
                 HF_CUDA_CHECK(cudaPeekAtLastError());
             } else {
                 // 1) GPU tiled grouping with TILE_M = 64 + compact tile_base + MAX_NM bucket lists (1, 2, 3..4)
-                nemochonk_exl3_moe_tile_prefill_kernel<EXL3_PF_TILE_M><<<1, 256, 0, compute_stream>>>(
-                    ids_slice, d_num_tiles, d_tile_e, d_tile_cnt, d_tile_pairs, d_tile_base,
-                    tp, E, mt, d_nm_cnt, d_nm1_idx, d_nm2_idx, d_nm34_idx, nullptr, nullptr, nullptr, mc);
-                HF_CUDA_CHECK(cudaPeekAtLastError());
+                launch_plan.template operator()<EXL3_PF_TILE_M>(
+                    d_a1_rot, size_t(tp) * FF * sizeof(half), nullptr, nullptr,
+                    d_nm_cnt, d_nm1_idx, d_nm2_idx, d_nm34_idx, nullptr);
 
                 // 2) Pre-rotate x ONCE per (tile, slot) into compact [u][kb][m][128] (aliases d_partials!)
                 nemochonk_exl3_moe_prefill_prerot_x_kernel<EXL3_PF_TILE_M, false><<<mt, 256, 0, compute_stream>>>(

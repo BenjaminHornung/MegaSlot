@@ -719,6 +719,108 @@ void launch_gdp_decode_fused_h3(
     const int32_t* d_gdp_slot_ids = nullptr,
     const BatchGdpDeltaOut* batch_delta = nullptr);
 
+// Wave-58 / Opus #16/#17: strictly read-only R=3..8 Householder ghost readout (M == 1).
+// Runs backward adjoint on s_qcur[128] for u = R-1..0, then one read-only S_old @ q_cur
+// against untouched state VGPRs with ZERO mutation of conv_state or ssm_state.
+// Returns false without launching when shape/alignment is unsupported.
+bool launch_gdp_decode_fused_h3_ghost_readonly(
+    const float* qkv_raw_f32,
+    const float* conv_w_f32,
+    const float* conv_state_f32,
+    const float* decay_raw,
+    const float* beta_raw,
+    const float* a_log,
+    const float* dt_bias,
+    bool has_lower_bound,
+    float lower_bound,
+    float decay_shift,
+    const float* ssm_state_f32,
+    float* out_f32,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder, int conv_k,
+    cudaStream_t stream,
+    const float* z_gate_f32 = nullptr,
+    const float* o_norm_w = nullptr,
+    float norm_eps = 1e-5f,
+    float gdp_cder_ratio = 1.0f);
+
+// Wave-58 / Opus Package #12 §3: 0-ring-slot GDP-H3 tree-verify kernels (<= 16 nodes).
+struct GdpTreeTopology {
+    uint32_t anc[16];  // bit u of anc[t]: node u is on root..t path (unused nodes: 0)
+};
+
+struct GdpTreeAcceptOut {
+    int32_t  node;
+    uint32_t accepted;
+    uint32_t next_token;
+};
+
+// S0 [heads, 128, dv] stays strictly read-only during verify; Yout [heads, 48, dv] logs deltas.
+bool launch_gdp_tree_verify(
+    const float* state_f32,
+    const half* K_f16,
+    const half* V_f16,
+    const float* beta_f32,
+    const float* decay_f32,
+    const half* Q_f16,
+    const GdpTreeTopology* d_tree,
+    float* out_f32,
+    float* Yout_f32,
+    int heads,
+    int dv,
+    cudaStream_t stream);
+
+// Commits the accepted node (*d_node >= 0) across all layers & heads in a single launch.
+bool launch_gdp_tree_commit(
+    float* state_f32,
+    const half* K_f16,
+    const float* Y_f32,
+    const float* decay_f32,
+    const GdpTreeTopology* d_tree,
+    const int32_t* d_node,
+    int layers,
+    int heads,
+    int dv,
+    cudaStream_t stream);
+
+// Causal width-4 convolution along tree paths (x: [19, ch], w: [4, ch], y: [16, ch]).
+bool launch_gdp_tree_conv(
+    const half* x_f16,
+    const half* w_f16,
+    const GdpTreeTopology* d_tree,
+    half* y_f16,
+    int ch,
+    cudaStream_t stream);
+
+// Walks the tree matching draft[c] == y[parent(c)] and writes accepted node/count/next_token.
+bool launch_gdp_tree_accept(
+    const uint32_t* d_y_tokens,
+    const uint32_t* d_draft_tokens,
+    const GdpTreeTopology* d_tree,
+    GdpTreeAcceptOut* d_out,
+    cudaStream_t stream);
+
+// Wave-58 / Gemini Package #15 DD4: speculative M<=8 CH-DSG sparse tree verification.
+// 1 CTA = 8 Wave32s, <= 256 allowed IDs/row, exact TVD=0 masked softmax + SpecInfer residual
+// rejection (when draft_probs != nullptr) or Gumbel-Max (when draft_probs == nullptr).
+bool launch_ch_dsg_sparse_verify_m8(
+    const float* logits_f32,
+    int V,
+    const int32_t* allowed_ids,
+    const int32_t* allowed_counts,
+    int allowed_stride,
+    const float* draft_probs,         // optional [M, allowed_stride] aligned to allowed_ids
+    const int32_t* parent,            // [M], parent[0] = -1, parent[c] < c
+    const int32_t* draft_toks,        // [M]
+    float inv_temp,                   // <= 0 = greedy argmax over allowed IDs
+    uint64_t seed,
+    const int32_t* row_pos,           // optional [M] absolute positions
+    int M,
+    int32_t* out_node,                // [1]
+    int32_t* out_accepted,            // [1]
+    int32_t* out_tokens,              // [M] (emits accepted + 1 tokens)
+    int32_t* out_bonus,               // [1]
+    cudaStream_t stream);
+
 // Commits accepted speculative draft deltas [0..d_accept_counts[b]-1] in-place onto
 // ssm_state_pool[slot_b] (and optionally shifts conv_state_pool[slot_b], layout [C, conv_k-1]).
 // Early-exits with 0 B touched when d_accept_counts[b] == 0.
@@ -2117,5 +2219,20 @@ void router_topk_cpu(
 using ::hf::nemochonk::nemochonk_psr_rerank_cpu;
 
 } // namespace cpu_ref
+
+// Wave-59 F1 Track B (implemented in nemochonk_gdp_wy_wmma.cu): opt-in BT=16 (N=48)
+// FP16->FP32 WMMA chunkwise WY GDP-H3 prefill. Uses decay-to-chunk-end (<= 1.0) only
+// (never divides by running decay) with FP32 state S and ldexpf overflow guard.
+namespace gdp_wy_wmma {
+bool launch_gdp_wy_wmma_bt16_fp16(
+    const float* qkv_convolved,
+    const float* g_f32,
+    const float* beta_f32,
+    float* state_f32,
+    float* out_f32,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder,
+    cudaStream_t stream) noexcept;
+} // namespace gdp_wy_wmma
+
 } // namespace nemochonk
 } // namespace hf

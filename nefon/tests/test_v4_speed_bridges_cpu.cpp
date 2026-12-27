@@ -1,0 +1,341 @@
+#include "nemochonk_v4_speed_bridges.cuh"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+namespace v = hf::nemochonk::v4_speed;
+
+int checks = 0;
+#define CHECK(expr)                                                         \
+    do {                                                                    \
+        ++checks;                                                          \
+        if (!(expr)) {                                                      \
+            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr);   \
+            std::exit(1);                                                  \
+        }                                                                   \
+    } while (false)
+
+struct Tensor {
+    std::string name;
+    int rows;
+    int cols = 0; // Zero means rank one.
+    float value = 0.f;
+
+    size_t size() const { return size_t(rows) * size_t(cols == 0 ? 1 : cols); }
+};
+
+constexpr int dim = 3072;
+constexpr int latent = 768;
+constexpr int experts = 512;
+constexpr int vocab = 16384;
+constexpr size_t gate_aligned = 64 * (dim + 4);
+
+std::vector<Tensor> gate_tensors() {
+    return {
+        {"pre_block2_gate.fc1.weight", 64, dim + 4},
+        {"pre_block2_gate.fc1.bias", 64},
+        {"pre_block2_gate.fc2.weight", 1, 64},
+        {"pre_block2_gate.fc2.bias", 1},
+        {"pre_block2_gate.slot_calib_bias", 1},
+    };
+}
+
+std::vector<Tensor> lc_tensors() {
+    std::vector<Tensor> tensors;
+    for (int pair = 0; pair < 8; ++pair) {
+        const auto prefix = "lc_dmoe.blocks." + std::to_string(pair) + ".";
+        tensors.insert(tensors.end(), {
+            {prefix + "norm_dz.weight", latent, 0, 1.f},
+            {prefix + "norm_z2.weight", latent, 0, 1.f},
+            {prefix + "norm_r.weight", experts, 0, 1.f},
+            {prefix + "w_dz.weight", 80, latent, 0.125f},
+            {prefix + "w_z2.weight", 80, latent, -0.5f},
+            {prefix + "w_r.weight", 80, experts, 0.25f},
+            {prefix + "w_out.weight", latent, 80, 0.5f},
+            {prefix + "alpha", latent},
+        });
+    }
+    return tensors;
+}
+
+std::vector<Tensor> cd_tensors() {
+    return {
+        {"cd_dab.A_cd.weight", 64, dim, 0.5f},
+        {"cd_dab.B_cd.weight", dim, 64},
+        {"cd_dab.gamma_cd", dim, 0, 1.f},
+        {"cd_dab.beta_cd", dim},
+        {"cd_dab.V_cd.weight", 16, dim, 0.25f},
+        {"cd_dab.U_cd.weight", vocab, 16},
+    };
+}
+
+// Independent wire writer. Serialized BF16 fixture values are exactly representable.
+using File = std::unique_ptr<std::FILE, int (*)(std::FILE*)>;
+
+template<class Sample>
+File fixture(std::string_view schema, std::string_view dtype, std::string_view config,
+             const std::vector<Tensor>& tensors, Sample sample) {
+    File file(std::tmpfile(), &std::fclose);
+    CHECK(file);
+    const size_t width = dtype == "F32" ? 4 : 2;
+    const auto type = dtype == "F32" ? "float32" : dtype == "F16" ? "float16" : "bfloat16";
+    size_t elements = 0;
+    for (const auto& t : tensors) elements += t.size();
+    std::string header = "{\"__metadata__\":{\"schema_version\":\"" + std::string(schema)
+        + "\",\"dtype\":\"" + type + "\",\"param_count\":\"" + std::to_string(elements)
+        + "\",\"config_json\":\"" + std::string(config) + "\"}";
+    size_t offset = 0;
+    std::vector<uint8_t> payload(elements * width);
+    for (size_t t = 0; t < tensors.size(); ++t) {
+        const auto& tensor = tensors[t];
+        const size_t end = offset + tensor.size() * width;
+        header += ",\"" + tensor.name + "\":{\"dtype\":\"" + std::string(dtype)
+            + "\",\"shape\":[" + std::to_string(tensor.rows);
+        if (tensor.cols) header += "," + std::to_string(tensor.cols);
+        header += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(end) + "]}";
+
+        for (size_t i = 0; i < tensor.size(); ++i) {
+            const uint32_t bits = sample(t, i, tensor.value);
+            for (size_t b = 0; b < width; ++b) payload[offset++] = uint8_t(bits >> (8 * b));
+        }
+    }
+    header += '}';
+    while (header.size() % 8) header += ' ';
+    std::array<uint8_t, 8> length{};
+    for (size_t b = 0; b < length.size(); ++b) length[b] = uint8_t(uint64_t(header.size()) >> (8 * b));
+    CHECK(std::fwrite(length.data(), 1, length.size(), file.get()) == length.size());
+    CHECK(std::fwrite(header.data(), 1, header.size(), file.get()) == header.size());
+    CHECK(std::fwrite(payload.data(), 1, payload.size(), file.get()) == payload.size());
+    std::rewind(file.get());
+    return file;
+}
+
+uint32_t exact_bf16(size_t, size_t, float value) {
+    return std::bit_cast<uint32_t>(value) >> 16;
+}
+
+std::vector<uint16_t> read(File file, v::Kind kind) {
+    std::vector<uint16_t> blob;
+    std::string error;
+    if (!v::load(file.get(), kind, blob, &error)) {
+        std::fprintf(stderr, "Expected fixture to load: %s\n", error.c_str());
+        std::exit(1);
+    }
+    ++checks;
+    return blob;
+}
+
+void rejects(File file, v::Kind kind) {
+    std::vector<uint16_t> blob;
+    std::string error;
+    CHECK(!v::load(file.get(), kind, blob, &error));
+    CHECK(!error.empty());
+}
+
+constexpr std::string_view gate_schema = "v4_pre_block2_gate_v1";
+constexpr std::string_view lc_schema = "v4_lc_dmoe_v1";
+constexpr std::string_view cd_schema = "v4_cd_dab_v1";
+constexpr std::string_view lc_config = R"({\"max_novel_experts\":0})";
+
+void test_loader() {
+    for (auto dtype : {"BF16", "F16", "F32"}) {
+        const std::string_view type = dtype;
+        const uint32_t one = type == "BF16" ? 0x3f80 : type == "F16" ? 0x3c00 : 0x3f800000;
+        const uint32_t subnormal_reference = type == "F16" ? 1 :
+            (type == "BF16" ? 0x3380 : 0x33800000);
+        const uint32_t nan = type == "BF16" ? 0x7fc0 : type == "F16" ? 0x7e00 : 0x7fc00000;
+        const uint32_t inf = type == "BF16" ? 0x7f80 : type == "F16" ? 0x7c00 : 0x7f800000;
+        auto file = fixture(gate_schema, type, "{}", gate_tensors(), [=](size_t t, size_t i, float) {
+            return t == 0 && i == 0 ? one : t == 0 && i == 1 ? subnormal_reference : 0u;
+        });
+        auto w = read(std::move(file), v::Kind::Gate);
+        CHECK(w.size() == gate_aligned + 64 + 64 + 2);
+        CHECK(v::fp32(w[0]) == 1.f);
+        CHECK(v::fp32(w[1]) == 0x1p-24f);
+
+        for (auto invalid : {nan, inf}) {
+            rejects(fixture(gate_schema, type, "{}", gate_tensors(), [=](size_t t, size_t i, float) {
+                return t == 4 && i == 0 ? invalid : 0u;
+            }), v::Kind::Gate);
+        }
+    }
+    rejects(fixture("v4_pre_block2_gate_v0", "BF16", "{}", gate_tensors(), exact_bf16), v::Kind::Gate);
+    auto malformed = gate_tensors();
+    std::swap(malformed[0].rows, malformed[0].cols);
+    rejects(fixture(gate_schema, "BF16", "{}", malformed, exact_bf16), v::Kind::Gate);
+    rejects(fixture(lc_schema, "BF16", R"({\"max_novel_experts\":1})", lc_tensors(), exact_bf16), v::Kind::LC);
+}
+
+void test_activation_and_sqnr() {
+    for (float x : {-100.f, -7.f, -0.f, 0.125f, 0.5f, 7.f, 56.f, 100.f}) {
+        const double t = std::max(0., 7. * std::tanh(double(x) / 7.));
+        CHECK(std::abs(v::clamped_relu2_limit(x) - t * t) < 1e-5);
+    }
+
+    auto sample = [](size_t i) { return float(int(i * 7919 % 10007) - 5003) / 8111.f; };
+    auto w = read(fixture(gate_schema, "F32", "{}", gate_tensors(), [&](size_t t, size_t i, float) {
+        return t == 0 ? std::bit_cast<uint32_t>(sample(i)) : 0u;
+    }), v::Kind::Gate);
+    double signal = 0., noise = 0.;
+    for (size_t i = 0; i < gate_aligned; ++i) {
+        const double exact = sample(i);
+        const double err = v::fp32(w[i]) - exact;
+        signal += exact * exact;
+        noise += err * err;
+    }
+    const double sqnr = 10. * std::log10(signal / noise);
+    std::printf("F32 -> BF16 gate matrix SQNR %.3f dB\n", sqnr);
+    CHECK(sqnr >= 50. && std::isfinite(sqnr));
+}
+
+void test_step_zero() {
+    auto lc = read(fixture(lc_schema, "BF16", lc_config, lc_tensors(), exact_bf16), v::Kind::LC);
+    auto cd = read(fixture(cd_schema, "BF16", R"({\"enable_dh_delta\":true})", cd_tensors(), exact_bf16),
+                   v::Kind::CD);
+    std::array<float, latent> z1{}, z2{}, keep{}, out{};
+    std::array<float, experts> r1{}, r2{};
+    z2.fill(0.5f);
+    r2.fill(0.25f);
+    for (int i = 0; i < latent; ++i) keep[i] = float(i - 381) / 512.f;
+    keep.back() = -0.f;
+
+    for (int pair = 0; pair < 8; ++pair) {
+        out.fill(1.f);
+        v::lc_cpu(lc.data(), pair, z1.data(), z2.data(), r1.data(), r2.data(), keep.data(), out.data());
+        CHECK(std::memcmp(out.data(), keep.data(), sizeof(out)) == 0);
+    }
+
+    std::array<float, dim> base{}, ghost{}, draft{};
+    std::vector<float> logits(vocab, -1.f);
+    for (int i = 0; i < dim; ++i) base[i] = float(i - 1535) / 2048.f;
+    base.back() = -0.f;
+    ghost.fill(1.f);
+    v::cd_cpu(cd.data(), base.data(), ghost.data(), draft.data());
+    CHECK(std::memcmp(base.data(), draft.data(), sizeof(base)) == 0);
+    v::dh_cpu(cd.data(), ghost.data(), logits.data());
+    CHECK(std::all_of(logits.begin(), logits.end(), [](float x) {
+        return std::bit_cast<uint32_t>(x) == 0u;
+    }));
+    std::puts("Step-0 LCDMoE and CDDAB max absolute error 0.000000");
+}
+
+void test_nonzero_bridges() {
+    auto gate_file = fixture(gate_schema, "BF16", "{}", gate_tensors(), [](size_t t, size_t, float) {
+        return t == 4 ? 0x3f80u : 0u;
+    });
+    // Activate the last hidden unit and last channel of the last LC block.
+    // These values exercise all three normalized projections and pair addressing.
+    auto lc_file = fixture(lc_schema, "BF16", lc_config, lc_tensors(), [](size_t t, size_t i, float val) {
+        const size_t field = t % 8;
+        if (field < 3) return exact_bf16(t, i, val);
+        if (t / 8 != 7) return 0u;
+        if (field == 3 && i == size_t(80 * latent - 1)) return 0x3e80u;
+        if (field == 4 && i == size_t(80 * latent - 1)) return 0x3f00u;
+        if (field == 5 && i == size_t(80 * experts - 1)) return 0x3e80u;
+        if (field == 6 && i == size_t(latent * 80 - 1)) return 0x3f00u;
+        if (field == 7 && i == size_t(latent - 1)) return 0x3e00u;
+        return 0u;
+    });
+    const std::array<size_t, 6> lengths{64*dim, dim*64, dim, dim, 16*dim, vocab*16};
+    const std::array<uint32_t, 6> values{0x3f00u, 0x3e80u, 0x3f00u, 0xbe00u, 0x3f00u, 0x3e80u};
+    auto cd_file = fixture(cd_schema, "BF16", R"({\"enable_dh_delta\":true})", cd_tensors(),
+                           [&](size_t t, size_t i, float) {
+        return i == lengths[t] - 1 ? values[t] : 0u;
+    });
+    std::vector<uint16_t> blob;
+    std::string err;
+    CHECK(v::load_blob(gate_file.get(), lc_file.get(), cd_file.get(), blob, &err));
+    CHECK(blob.size() * sizeof(uint16_t) == (196994 + 8 * 228096 + 710656) * 2);
+    CHECK(v::lc_offset == 196994 && v::cd_offset == 196994 + 8 * 228096);
+    CHECK(v::fp32(blob[v::lc_offset - 1]) == 1.f);
+    CHECK(v::fp32(blob[v::lc_offset]) == 1.f);
+    CHECK(v::fp32(blob[v::cd_offset - 1]) == 0.125f);
+    CHECK(v::fp32(blob[v::cd_offset]) == 0.f && v::fp32(blob.back()) == 0.25f);
+    const uint16_t* lc = blob.data() + v::lc_offset;
+    const uint16_t* cd = blob.data() + v::cd_offset;
+    std::array<float, latent> z1{}, z2{}, keep{}, out{};
+    std::array<float, experts> r1{}, r2{};
+    z1.fill(0.25f);
+    z2.fill(0.5f);
+    r2.fill(0.125f);
+    keep.fill(0.125f);
+    auto rms = [](double x) { return x / std::sqrt(x*x + 1e-6); };
+    const double pre = 0.25 * rms(0.25) + 0.5 * rms(0.5) + 0.25 * rms(0.125);
+    const double clamped = 7. * std::tanh(pre / 7.);
+    const double expected = 0.125 + 0.125 * 0.5 * clamped * clamped;
+    v::lc_cpu(lc, 7, z1.data(), z2.data(), r1.data(), r2.data(), keep.data(), out.data());
+    CHECK(std::abs(out.back() - expected) < 1e-6);
+    CHECK(std::equal(keep.begin(), keep.end() - 1, out.begin()));
+    v::lc_cpu(lc, 6, z1.data(), z2.data(), r1.data(), r2.data(), keep.data(), out.data());
+    CHECK(out == keep);
+
+    std::array<float, dim> base{}, ghost{}, draft{};
+    base.fill(0.25f);
+    ghost.fill(0.5f);
+    CHECK(v::gate_cpu(blob.data(), base.data(), nullptr, 0.7f));
+    v::cd_cpu(cd, base.data(), ghost.data(), draft.data());
+    const double activation = 0.5 * rms(0.25);
+    const double si = activation / (1. + std::exp(-activation));
+    CHECK(std::abs(draft.back() - (0.25 + 0.5 * 0.25 * si - 0.125 * 0.25)) < 1e-6);
+    CHECK(std::equal(base.begin(), base.end() - 1, draft.begin()));
+    std::vector<float> logits(vocab);
+    v::dh_cpu(cd, ghost.data(), logits.data());
+    CHECK(logits.back() == 0.0625f);
+    CHECK(std::all_of(logits.begin(), logits.end() - 1, [](float x) { return x == 0.f; }));
+}
+
+void test_gate_and_ghost() {
+    auto weights = read(fixture(gate_schema, "BF16", "{}", gate_tensors(), [](size_t t, size_t i, float) {
+        if (t == 0 && i < size_t(dim + 4)) return i == 0 || i >= size_t(dim) ? 0x3f80u : 0u;
+        return t == 2 && i == 0 ? 0x3f80u : 0u;
+    }), v::Kind::Gate);
+    std::array<float, dim> h{};
+    CHECK(v::gate_cpu(weights.data(), h.data(), nullptr, 0.5f));
+    CHECK(!v::gate_cpu(weights.data(), h.data(), nullptr, std::nextafter(0.5f, 1.f)));
+    for (int i = 0; i < 4; ++i) {
+        std::array<float, 4> scalars{};
+        scalars[i] = 4.f;
+        CHECK(v::gate_cpu(weights.data(), h.data(), scalars.data(), 0.9f));
+    }
+
+    // Exercise the state policy on all five persistent banks. A Ghost row can
+    // change the chosen logits, and only the Commit row may advance the state.
+    constexpr std::array<int, 5> initial{11, 23, 37, 47, 53};
+    auto run = [&](bool active) {
+        auto persistent = initial;
+        for (v::Row row : {v::Row::Commit, v::Row::Ghost}) {
+            if (row == v::Row::Ghost && !active) continue;
+            const int delta = row == v::Row::Commit ? 1 : 100;
+            if (v::writes_state(row)) {
+                for (auto& bank : persistent) bank += delta;
+            }
+        }
+        CHECK(v::selected_logit(active, 1.f, 2.f) == (active ? 2.f : 1.f));
+        return persistent;
+    };
+    constexpr std::array<int, 5> committed{12, 24, 38, 48, 54};
+    CHECK(run(false) == committed);
+    CHECK(run(true) == committed);
+}
+} // namespace
+
+int main() {
+    test_loader();
+    test_activation_and_sqnr();
+    test_step_zero();
+    test_nonzero_bridges();
+    test_gate_and_ghost();
+    std::printf("%d V4 speed bridge checks passed\n", checks);
+}

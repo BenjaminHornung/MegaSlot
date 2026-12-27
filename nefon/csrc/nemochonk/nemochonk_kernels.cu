@@ -5084,7 +5084,7 @@ void gdp_wy_stage3_kernel(
 // Without writable QKV scratch keep the original single-CTA path.
 enum class H3Stage { Full, PrepareQK, HalfDV };
 
-template <bool MULTI_SLOT, bool HAS_BATCH_DELTA, H3Stage Stage>
+template <bool MULTI_SLOT, bool HAS_BATCH_DELTA, H3Stage Stage, bool READ_ONLY_GHOST = false>
 __global__ __launch_bounds__(512)
 void gdp_decode_fused_h3_dk128_dv64_kernel(
     const float* qkv_raw, float* qk_tmp, // scratch may alias raw QKV
@@ -5317,10 +5317,12 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             qk_h0 = qk_h1; qk_h1 = qk_h2; qk_h2 = x;
 
             float* sh_dst = nullptr;
-            if (conv_ring_save) {
-                sh_dst = conv_state + static_cast<size_t>(conv_dst_slot) * conv_hist_stride + static_cast<size_t>(qk_c_base) * 3ULL;
-            } else if (conv_state_hist && m < M - 1) {
-                sh_dst = conv_state_hist + static_cast<size_t>(m) * conv_hist_stride + static_cast<size_t>(qk_c_base) * 3ULL;
+            if constexpr (!READ_ONLY_GHOST) {
+                if (conv_ring_save) {
+                    sh_dst = conv_state + static_cast<size_t>(conv_dst_slot) * conv_hist_stride + static_cast<size_t>(qk_c_base) * 3ULL;
+                } else if (conv_state_hist && m < M - 1) {
+                    sh_dst = conv_state_hist + static_cast<size_t>(m) * conv_hist_stride + static_cast<size_t>(qk_c_base) * 3ULL;
+                }
             }
             if (sh_dst != nullptr) {
                 float4* shp = reinterpret_cast<float4*>(sh_dst);
@@ -5375,10 +5377,12 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             s_v[v_u][v_d] = silu_safe(fmaf(vw0, vh0, fmaf(vw1, vh1, fmaf(vw2, vh2, vw3 * x))));
             vh0 = vh1; vh1 = vh2; vh2 = x;
             float* sh_dst = nullptr;
-            if (conv_ring_save) {
-                sh_dst = conv_state + static_cast<size_t>(conv_dst_slot) * conv_hist_stride + static_cast<size_t>(v_c) * 3ULL;
-            } else if (conv_state_hist && m < M - 1) {
-                sh_dst = conv_state_hist + static_cast<size_t>(m) * conv_hist_stride + static_cast<size_t>(v_c) * 3ULL;
+            if constexpr (!READ_ONLY_GHOST) {
+                if (conv_ring_save) {
+                    sh_dst = conv_state + static_cast<size_t>(conv_dst_slot) * conv_hist_stride + static_cast<size_t>(v_c) * 3ULL;
+                } else if (conv_state_hist && m < M - 1) {
+                    sh_dst = conv_state_hist + static_cast<size_t>(m) * conv_hist_stride + static_cast<size_t>(v_c) * 3ULL;
+                }
             }
             if (sh_dst != nullptr) {
                 sh_dst[0] = vh0; sh_dst[1] = vh1; sh_dst[2] = vh2;
@@ -5407,51 +5411,93 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
 
         // D. Decay & Householder-R recurrence (2 DV rows per half-warp)
         const float ge = s_g;
-        s0a.x *= ge; s0a.y *= ge; s0a.z *= ge; s0a.w *= ge;
-        s0b.x *= ge; s0b.y *= ge; s0b.z *= ge; s0b.w *= ge;
-        s1a.x *= ge; s1a.y *= ge; s1a.z *= ge; s1a.w *= ge;
-        s1b.x *= ge; s1b.y *= ge; s1b.z *= ge; s1b.w *= ge;
+        float op0 = 0.0f;
+        float op1 = 0.0f;
+        if constexpr (READ_ONLY_GHOST) {
+            // Backward-adjoint lazy readout (Opus #16/#17): leave S_old VGPRs untouched.
+            //   q_cur = q; for u = R-1..0: c_u = beta_u * dot(k_u, q_cur), q_cur -= c_u * k_u
+            //   out = ge * (S_old @ q_cur) + sum_{u=0..R-1} c_u * v_u
+            // Reuses s_q for s_qcur[128] and s_b for c_u[MAX_R] (0 B extra LDS).
+            if (warp == 0) {
+                const int c4 = lane << 2;
+                float4 qc = *reinterpret_cast<const float4*>(&s_q[c4]);
+                for (int u = num_householder - 1; u >= 0; --u) {
+                    const float4 ku = *reinterpret_cast<const float4*>(&s_k[u][c4]);
+                    const float dot = warp_allreduce_sum(
+                        fmaf(ku.x, qc.x, fmaf(ku.y, qc.y, fmaf(ku.z, qc.z, ku.w * qc.w))));
+                    const float cu = s_b[u] * dot;
+                    qc.x = fmaf(-cu, ku.x, qc.x);
+                    qc.y = fmaf(-cu, ku.y, qc.y);
+                    qc.z = fmaf(-cu, ku.z, qc.z);
+                    qc.w = fmaf(-cu, ku.w, qc.w);
+                    if (lane == 0) s_b[u] = cu;
+                }
+                *reinterpret_cast<float4*>(&s_q[c4]) = qc;
+            }
+            __syncthreads();
 
-        for (int u = 0; u < num_householder; ++u) {
-            const float4 k0 = *reinterpret_cast<const float4*>(&s_k[u][c0]);
-            const float4 k1 = *reinterpret_cast<const float4*>(&s_k[u][c0 + 4]);
-            const float bu = s_b[u];
-            const float v0 = s_v[u][r0];
-            const float v1 = s_v[u][r1];
-
-            float p0 = fmaf(s0a.x, k0.x, fmaf(s0a.y, k0.y, fmaf(s0a.z, k0.z, s0a.w * k0.w)))
-                     + fmaf(s0b.x, k1.x, fmaf(s0b.y, k1.y, fmaf(s0b.z, k1.z, s0b.w * k1.w)));
-            float p1 = fmaf(s1a.x, k0.x, fmaf(s1a.y, k0.y, fmaf(s1a.z, k0.z, s1a.w * k0.w)))
-                     + fmaf(s1b.x, k1.x, fmaf(s1b.y, k1.y, fmaf(s1b.z, k1.z, s1b.w * k1.w)));
-            p0 = half_warp_allreduce_sum(p0);
-            p1 = half_warp_allreduce_sum(p1);
-            const float dv0 = bu * (v0 - p0);
-            const float dv1 = bu * (v1 - p1);
-            if constexpr (HAS_BATCH_DELTA) {
-                if (emit_draft && ln == 0) {
-                    float* dv_dst = batch_delta.dv + ((static_cast<size_t>(draft_idx) * H_V + h) * num_householder + u) * DV;
-                    dv_dst[r0] = dv0;
-                    dv_dst[r1] = dv1;
+            const float4 qa = *reinterpret_cast<const float4*>(&s_q[c0]);
+            const float4 qb = *reinterpret_cast<const float4*>(&s_q[c0 + 4]);
+            op0 = fmaf(s0a.x, qa.x, fmaf(s0a.y, qa.y, fmaf(s0a.z, qa.z, s0a.w * qa.w)))
+                + fmaf(s0b.x, qb.x, fmaf(s0b.y, qb.y, fmaf(s0b.z, qb.z, s0b.w * qb.w)));
+            op1 = fmaf(s1a.x, qa.x, fmaf(s1a.y, qa.y, fmaf(s1a.z, qa.z, s1a.w * qa.w)))
+                + fmaf(s1b.x, qb.x, fmaf(s1b.y, qb.y, fmaf(s1b.z, qb.z, s1b.w * qb.w)));
+            op0 = ge * half_warp_allreduce_sum(op0);
+            op1 = ge * half_warp_allreduce_sum(op1);
+            if (ln == 0) {
+                for (int u = 0; u < num_householder; ++u) {
+                    const float cu = s_b[u];
+                    op0 = fmaf(cu, s_v[u][r0], op0);
+                    op1 = fmaf(cu, s_v[u][r1], op1);
                 }
             }
-            s0a.x = fmaf(dv0, k0.x, s0a.x); s0a.y = fmaf(dv0, k0.y, s0a.y);
-            s0a.z = fmaf(dv0, k0.z, s0a.z); s0a.w = fmaf(dv0, k0.w, s0a.w);
-            s0b.x = fmaf(dv0, k1.x, s0b.x); s0b.y = fmaf(dv0, k1.y, s0b.y);
-            s0b.z = fmaf(dv0, k1.z, s0b.z); s0b.w = fmaf(dv0, k1.w, s0b.w);
-            s1a.x = fmaf(dv1, k0.x, s1a.x); s1a.y = fmaf(dv1, k0.y, s1a.y);
-            s1a.z = fmaf(dv1, k0.z, s1a.z); s1a.w = fmaf(dv1, k0.w, s1a.w);
-            s1b.x = fmaf(dv1, k1.x, s1b.x); s1b.y = fmaf(dv1, k1.y, s1b.y);
-            s1b.z = fmaf(dv1, k1.z, s1b.z); s1b.w = fmaf(dv1, k1.w, s1b.w);
-        }
+        } else {
+            s0a.x *= ge; s0a.y *= ge; s0a.z *= ge; s0a.w *= ge;
+            s0b.x *= ge; s0b.y *= ge; s0b.z *= ge; s0b.w *= ge;
+            s1a.x *= ge; s1a.y *= ge; s1a.z *= ge; s1a.w *= ge;
+            s1b.x *= ge; s1b.y *= ge; s1b.z *= ge; s1b.w *= ge;
 
-        const float4 qa = *reinterpret_cast<const float4*>(&s_q[c0]);
-        const float4 qb = *reinterpret_cast<const float4*>(&s_q[c0 + 4]);
-        float op0 = fmaf(s0a.x, qa.x, fmaf(s0a.y, qa.y, fmaf(s0a.z, qa.z, s0a.w * qa.w)))
-                  + fmaf(s0b.x, qb.x, fmaf(s0b.y, qb.y, fmaf(s0b.z, qb.z, s0b.w * qb.w)));
-        float op1 = fmaf(s1a.x, qa.x, fmaf(s1a.y, qa.y, fmaf(s1a.z, qa.z, s1a.w * qa.w)))
-                  + fmaf(s1b.x, qb.x, fmaf(s1b.y, qb.y, fmaf(s1b.z, qb.z, s1b.w * qb.w)));
-        op0 = half_warp_allreduce_sum(op0);
-        op1 = half_warp_allreduce_sum(op1);
+            for (int u = 0; u < num_householder; ++u) {
+                const float4 k0 = *reinterpret_cast<const float4*>(&s_k[u][c0]);
+                const float4 k1 = *reinterpret_cast<const float4*>(&s_k[u][c0 + 4]);
+                const float bu = s_b[u];
+                const float v0 = s_v[u][r0];
+                const float v1 = s_v[u][r1];
+
+                float p0 = fmaf(s0a.x, k0.x, fmaf(s0a.y, k0.y, fmaf(s0a.z, k0.z, s0a.w * k0.w)))
+                         + fmaf(s0b.x, k1.x, fmaf(s0b.y, k1.y, fmaf(s0b.z, k1.z, s0b.w * k1.w)));
+                float p1 = fmaf(s1a.x, k0.x, fmaf(s1a.y, k0.y, fmaf(s1a.z, k0.z, s1a.w * k0.w)))
+                         + fmaf(s1b.x, k1.x, fmaf(s1b.y, k1.y, fmaf(s1b.z, k1.z, s1b.w * k1.w)));
+                p0 = half_warp_allreduce_sum(p0);
+                p1 = half_warp_allreduce_sum(p1);
+                const float dv0 = bu * (v0 - p0);
+                const float dv1 = bu * (v1 - p1);
+                if constexpr (HAS_BATCH_DELTA) {
+                    if (emit_draft && ln == 0) {
+                        float* dv_dst = batch_delta.dv + ((static_cast<size_t>(draft_idx) * H_V + h) * num_householder + u) * DV;
+                        dv_dst[r0] = dv0;
+                        dv_dst[r1] = dv1;
+                    }
+                }
+                s0a.x = fmaf(dv0, k0.x, s0a.x); s0a.y = fmaf(dv0, k0.y, s0a.y);
+                s0a.z = fmaf(dv0, k0.z, s0a.z); s0a.w = fmaf(dv0, k0.w, s0a.w);
+                s0b.x = fmaf(dv0, k1.x, s0b.x); s0b.y = fmaf(dv0, k1.y, s0b.y);
+                s0b.z = fmaf(dv0, k1.z, s0b.z); s0b.w = fmaf(dv0, k1.w, s0b.w);
+                s1a.x = fmaf(dv1, k0.x, s1a.x); s1a.y = fmaf(dv1, k0.y, s1a.y);
+                s1a.z = fmaf(dv1, k0.z, s1a.z); s1a.w = fmaf(dv1, k0.w, s1a.w);
+                s1b.x = fmaf(dv1, k1.x, s1b.x); s1b.y = fmaf(dv1, k1.y, s1b.y);
+                s1b.z = fmaf(dv1, k1.z, s1b.z); s1b.w = fmaf(dv1, k1.w, s1b.w);
+            }
+
+            const float4 qa = *reinterpret_cast<const float4*>(&s_q[c0]);
+            const float4 qb = *reinterpret_cast<const float4*>(&s_q[c0 + 4]);
+            op0 = fmaf(s0a.x, qa.x, fmaf(s0a.y, qa.y, fmaf(s0a.z, qa.z, s0a.w * qa.w)))
+                + fmaf(s0b.x, qb.x, fmaf(s0b.y, qb.y, fmaf(s0b.z, qb.z, s0b.w * qb.w)));
+            op1 = fmaf(s1a.x, qa.x, fmaf(s1a.y, qa.y, fmaf(s1a.z, qa.z, s1a.w * qa.w)))
+                + fmaf(s1b.x, qb.x, fmaf(s1b.y, qb.y, fmaf(s1b.z, qb.z, s1b.w * qb.w)));
+            op0 = half_warp_allreduce_sum(op0);
+            op1 = half_warp_allreduce_sum(op1);
+        }
 
         const size_t out_base = (static_cast<size_t>(m) * H_V + h) * DV;
         if (has_z_norm) {
@@ -5465,25 +5511,27 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
         }
 
         // E. Save SSM rollback snapshot (or immediate in-place commit for row_k==0 in Batch-MTP)
-        if constexpr (MULTI_SLOT && HAS_BATCH_DELTA) {
-            if (draft_idx < 0) {
-                flush_state_to(
-                    conv_state + static_cast<size_t>(slot_m) * multi_conv_stride,
-                    ssm_state  + static_cast<size_t>(slot_m) * multi_ssm_stride);
+        if constexpr (!READ_ONLY_GHOST) {
+            if constexpr (MULTI_SLOT && HAS_BATCH_DELTA) {
+                if (draft_idx < 0) {
+                    flush_state_to(
+                        conv_state + static_cast<size_t>(slot_m) * multi_conv_stride,
+                        ssm_state  + static_cast<size_t>(slot_m) * multi_ssm_stride);
+                }
             }
-        }
-        if (ssm_ring_save) {
-            float* dst_s = ssm_state + static_cast<size_t>(ssm_dst_slot) * ssm_hist_stride;
-            *reinterpret_cast<float4*>(dst_s + ssm_off0)     = s0a;
-            *reinterpret_cast<float4*>(dst_s + ssm_off0 + 4) = s0b;
-            *reinterpret_cast<float4*>(dst_s + ssm_off1)     = s1a;
-            *reinterpret_cast<float4*>(dst_s + ssm_off1 + 4) = s1b;
-        } else if (ssm_state_hist && m < M - 1) {
-            float* dst_s = ssm_state_hist + static_cast<size_t>(m) * ssm_hist_stride;
-            *reinterpret_cast<float4*>(dst_s + ssm_off0)     = s0a;
-            *reinterpret_cast<float4*>(dst_s + ssm_off0 + 4) = s0b;
-            *reinterpret_cast<float4*>(dst_s + ssm_off1)     = s1a;
-            *reinterpret_cast<float4*>(dst_s + ssm_off1 + 4) = s1b;
+            if (ssm_ring_save) {
+                float* dst_s = ssm_state + static_cast<size_t>(ssm_dst_slot) * ssm_hist_stride;
+                *reinterpret_cast<float4*>(dst_s + ssm_off0)     = s0a;
+                *reinterpret_cast<float4*>(dst_s + ssm_off0 + 4) = s0b;
+                *reinterpret_cast<float4*>(dst_s + ssm_off1)     = s1a;
+                *reinterpret_cast<float4*>(dst_s + ssm_off1 + 4) = s1b;
+            } else if (ssm_state_hist && m < M - 1) {
+                float* dst_s = ssm_state_hist + static_cast<size_t>(m) * ssm_hist_stride;
+                *reinterpret_cast<float4*>(dst_s + ssm_off0)     = s0a;
+                *reinterpret_cast<float4*>(dst_s + ssm_off0 + 4) = s0b;
+                *reinterpret_cast<float4*>(dst_s + ssm_off1)     = s1a;
+                *reinterpret_cast<float4*>(dst_s + ssm_off1 + 4) = s1b;
+            }
         }
 
         if (has_z_norm) {
@@ -5506,6 +5554,9 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
         }
     }
 
+    if constexpr (READ_ONLY_GHOST) {
+        return;
+    }
     if constexpr (MULTI_SLOT) {
         if constexpr (!HAS_BATCH_DELTA) {
             if (prev_slot >= 0) {
@@ -18534,6 +18585,618 @@ void launch_gdp_decode_fused_h3(
     }
 }
 
+bool launch_gdp_decode_fused_h3_ghost_readonly(
+    const float* qkv_raw_f32,
+    const float* conv_w_f32,
+    const float* conv_state_f32,
+    const float* decay_raw,
+    const float* beta_raw,
+    const float* a_log,
+    const float* dt_bias,
+    bool has_lower_bound,
+    float lower_bound,
+    float decay_shift,
+    const float* ssm_state_f32,
+    float* out_f32,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder, int conv_k,
+    cudaStream_t stream,
+    const float* z_gate_f32,
+    const float* o_norm_w,
+    float norm_eps,
+    float gdp_cder_ratio)
+{
+    if (M != 1 || H_QK <= 0 || H_V <= 0 || H_QK != H_V ||
+        DK != 128 || DV != 64 || conv_k != 4 ||
+        num_householder <= 0 || num_householder > 8 ||
+        qkv_raw_f32 == nullptr || conv_w_f32 == nullptr || conv_state_f32 == nullptr ||
+        decay_raw == nullptr || beta_raw == nullptr || a_log == nullptr ||
+        ssm_state_f32 == nullptr || out_f32 == nullptr) {
+        return false;
+    }
+    const uintptr_t algn =
+        reinterpret_cast<uintptr_t>(qkv_raw_f32) |
+        reinterpret_cast<uintptr_t>(conv_w_f32) |
+        reinterpret_cast<uintptr_t>(conv_state_f32) |
+        reinterpret_cast<uintptr_t>(ssm_state_f32);
+    if ((algn & 15u) != 0u) return false;
+
+    // Safe const_cast: READ_ONLY_GHOST=true statically compiles out every store to conv/ssm state.
+    gdp_decode_fused_h3_dk128_dv64_kernel<false, false, H3Stage::Full, true><<<H_V, 512, 0, stream>>>(
+        qkv_raw_f32, nullptr, conv_w_f32, const_cast<float*>(conv_state_f32),
+        decay_raw, beta_raw, a_log, dt_bias,
+        has_lower_bound, lower_bound, decay_shift,
+        const_cast<float*>(ssm_state_f32), out_f32, M, H_V, num_householder,
+        nullptr, 0, nullptr, 0, nullptr, 1,
+        z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, nullptr, BatchGdpDeltaOut{});
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// ============================================================================
+// Wave-58 / Opus Package #12 §3: 0-ring-slot GDP-H3 tree-verify kernels (<= 16 nodes)
+// ============================================================================
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && !defined(NEFON_HIP_WMMA_GFX12)
+namespace {
+
+constexpr int kGdpTreeWyC = 16;
+constexpr int kGdpTreeWyR = 48;
+
+typedef _Float16 gt_half;
+typedef gt_half  gt_h16 __attribute__((ext_vector_type(16)));
+typedef gt_half  gt_h8  __attribute__((ext_vector_type(8)));
+typedef float    gt_f8  __attribute__((ext_vector_type(8)));
+typedef float    gt_f4  __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ void gt_barrier() {
+#if __clang_major__ >= 20
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+#endif
+}
+
+template <class T>
+__device__ __forceinline__ void gt_lds_st(unsigned char* p, const T& v) {
+    *reinterpret_cast<T*>(p) = v;
+}
+
+template <class T>
+__device__ __forceinline__ T gt_lds_ld(const unsigned char* p) {
+    return *reinterpret_cast<const T*>(p);
+}
+
+__device__ __forceinline__ float gt_bits_f(uint32_t u) {
+    float f;
+    __builtin_memcpy(&f, &u, 4);
+    return f;
+}
+
+__device__ __forceinline__ uint32_t gt_f_bits(float f) {
+    uint32_t u;
+    __builtin_memcpy(&u, &f, 4);
+    return u;
+}
+
+__device__ __forceinline__ float gt_swap_halves_f(float x) {
+    const uint32_t u = gt_f_bits(x);
+    return gt_bits_f(__builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, true, false));
+}
+
+__device__ __forceinline__ float gt_readlane(float x, int l) {
+    return gt_bits_f(__builtin_amdgcn_readlane(gt_f_bits(x), l));
+}
+
+__device__ __forceinline__ gt_f8 gt_wmma_f16(const gt_h16& x, const gt_h16& y, gt_f8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x, y, c);
+}
+
+__global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(4)))
+void gdp_tree_verify_kernel(
+    const float* __restrict__ state,
+    const gt_half* __restrict__ K,
+    const gt_half* __restrict__ V,
+    const float* __restrict__ beta,
+    const float* __restrict__ decay,
+    const gt_half* __restrict__ Q,
+    const GdpTreeTopology* __restrict__ tree,
+    float* __restrict__ out,
+    float* __restrict__ Yout,
+    uint32_t dv,
+    uint32_t col_groups)
+{
+    constexpr int R = kGdpTreeWyR;
+    constexpr int C = kGdpTreeWyC;
+    constexpr int W = 32;
+    __shared__ __attribute__((aligned(16))) unsigned char lds[16384 + 16384 + 8192 + 12288 + 6144 + 1088];
+    unsigned char* kq = lds;                 // [64][128] FP16: K (48) + Q (16)
+    unsigned char* st = kq + 16384;          // [2][32][128] FP16: S0^T hi, lo
+    unsigned char* mm = st + 16384;          // [64][32] FP32: (K; Q) S0
+    unsigned char* gg = mm + 8192;           // [64][48] FP32: (K; Q) K^T, then * rho
+    unsigned char* yy = gg + 12288;          // [48][32] FP32
+    unsigned char* rh = yy + 6144;           // [16][16] rho, [16] a
+
+    const int gid  = static_cast<int>(blockIdx.x);
+    const int lid  = static_cast<int>(threadIdx.x);
+    const int wave = lid >> 5;
+    const int lane = lid & 31;
+    const int lrow = lane & 15;
+    const int hi16 = lane >> 4;
+    const uint32_t head = static_cast<uint32_t>(gid) / col_groups;
+    const uint32_t c0   = (static_cast<uint32_t>(gid) % col_groups) * W;
+
+    const gt_half* Kh = K + static_cast<uint64_t>(head) * R * 128;
+    const gt_half* Vh = V + static_cast<uint64_t>(head) * R * dv + c0;
+    const gt_half* Qh = Q + static_cast<uint64_t>(head) * C * 128;
+    float* Oh         = out + static_cast<uint64_t>(head) * C * dv + c0;
+    float* Yh         = Yout + static_cast<uint64_t>(head) * R * dv + c0;
+    const float* bh   = beta + head * R;
+    const float* dh   = decay + head * C;
+
+    auto at = [](unsigned char* base, int stride, int row, int elem) {
+        return base + row * stride + (((elem >> 3) ^ ((row >> 1) & 7)) << 4) + (elem & 7) * 2;
+    };
+    auto frag = [&](unsigned char* base, int stride, int row, int k16) {
+        gt_h16 f;
+        const gt_h8 lo = gt_lds_ld<gt_h8>(at(base, stride, row, k16 * 16));
+        const gt_h8 hi = gt_lds_ld<gt_h8>(at(base, stride, row, k16 * 16 + 8));
+        #pragma unroll
+        for (int q = 0; q < 8; ++q) { f[q] = lo[q]; f[q + 8] = hi[q]; }
+        return f;
+    };
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int e = lid + i * 256;
+        const int row = e >> 4;
+        const int c = e & 15;
+        const gt_half* src = (row < R) ? (Kh + row * 128) : (Qh + (row - R) * 128);
+        gt_lds_st(at(kq, 256, row, c * 8), *reinterpret_cast<const gt_h8*>(src + c * 8));
+    }
+    {
+        const int k = wave * 16 + lrow;
+        const float* S = state + static_cast<uint64_t>(head) * 128 * dv + c0 + static_cast<uint32_t>(k) * dv + hi16 * 8;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const gt_f4 x = *reinterpret_cast<const gt_f4*>(S + (i >> 1) * 16 + (i & 1) * 4);
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int n = (i >> 1) * 16 + hi16 * 8 + (i & 1) * 4 + q;
+                const gt_half h = static_cast<gt_half>(x[q]);
+                gt_lds_st(at(st, 256, n, k), h);
+                gt_lds_st(at(st, 256, W + n, k), static_cast<gt_half>(x[q] - static_cast<float>(h)));
+            }
+        }
+    }
+    {
+        const int t = lid >> 4;
+        const int u = lid & 15;
+        const uint32_t at_ = tree->anc[t];
+        const uint32_t au  = tree->anc[u];
+        float r = 1.0f;
+        float a = 1.0f;
+        #pragma unroll
+        for (int s = 0; s < C; ++s) {
+            const float g = dh[s];
+            if ((at_ >> s) & 1u) {
+                a *= g;
+                if (!((au >> s) & 1u)) r *= g;
+            }
+        }
+        gt_lds_st(rh + lid * 4, ((at_ >> u) & 1u) ? r : 0.0f);
+        if (u == 0) gt_lds_st(rh + 1024 + t * 4, a);
+    }
+    gt_barrier();
+
+    auto put = [&](unsigned char* base, int width, int row, int col, const gt_f8& c) {
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) gt_lds_st(base + (row * width + col + 2 * v + hi16) * 4, c[v]);
+    };
+    {
+        const int rt = wave >> 1;
+        const int ct = wave & 1;
+        gt_f8 c;
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) c[v] = 0.0f;
+        #pragma unroll
+        for (int part = 1; part >= 0; --part) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                c = gt_wmma_f16(frag(st, 256, part * W + ct * 16 + lrow, k),
+                                frag(kq, 256, rt * 16 + lrow, k), c);
+            }
+        }
+        put(mm, W, rt * 16 + lrow, ct * 16, c);
+        #pragma unroll
+        for (int rep = 0; rep < 2; ++rep) {
+            const int idx = wave + rep * 8;
+            if (idx < 9) {
+                const int gr = (idx >= 6) ? 3 : ((idx >= 3) ? 2 : ((idx >= 1) ? 1 : 0));
+                const int gc = idx - ((gr == 3) ? 6 : ((gr == 2) ? 3 : gr));
+                #pragma unroll
+                for (int v = 0; v < 8; ++v) c[v] = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    c = gt_wmma_f16(frag(kq, 256, gc * 16 + lrow, k),
+                                    frag(kq, 256, gr * 16 + lrow, k), c);
+                }
+                put(gg, R, gr * 16 + lrow, gc * 16, c);
+            }
+        }
+    }
+    gt_barrier();
+
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int e   = lid + i * 256;
+        const int row = e / 12;
+        const int j0  = (e % 12) * 4;
+        const int tr  = (row < R) ? (row / 3) : (row - R);
+        gt_f4 g;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) g[q] = 0.0f;
+        const bool any = (row < R) ? (j0 < row) : (j0 <= 3 * tr + 2);
+        if (any) {
+            g = gt_lds_ld<gt_f4>(gg + (row * R + j0) * 4);
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int j = j0 + q;
+                const bool on = (row < R) ? (j < row) : (j <= 3 * tr + 2);
+                g[q] = on ? (g[q] * gt_lds_ld<float>(rh + (tr * 16 + j / 3) * 4)) : 0.0f;
+            }
+        }
+        gt_lds_st(gg + (row * R + j0) * 4, g);
+    }
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        const int r = wave * 6 + i;
+        const float a = gt_lds_ld<float>(rh + 1024 + (r / 3) * 4);
+        gt_lds_st(yy + (r * W + lane) * 4,
+                  fmaf(-a, gt_lds_ld<float>(mm + (r * W + lane) * 4), static_cast<float>(Vh[static_cast<uint32_t>(r) * dv + lane])));
+    }
+    gt_barrier();
+
+    auto lrowvals = [&](int row, int j16) {
+        return gt_lds_ld<float>(gg + (row * R + j16 * 16 + lrow) * 4);
+    };
+    for (int b = 0; b < 3; ++b) {
+        if (wave == 0) {
+            float y[16];
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                float r = gt_lds_ld<float>(yy + ((b * 16 + i) * W + lane) * 4);
+                const float l = lrowvals(b * 16 + i, b);
+                #pragma unroll
+                for (int j = 0; j < i; ++j) r = fmaf(-gt_readlane(l, j), y[j], r);
+                y[i] = r * bh[b * 16 + i];
+                gt_lds_st(yy + ((b * 16 + i) * W + lane) * 4, y[i]);
+            }
+        }
+        gt_barrier();
+        if (b < 2) {
+            float y[16];
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) y[j] = gt_lds_ld<float>(yy + ((b * 16 + j) * W + lane) * 4);
+            for (int i = (b + 1) * 16 + wave; i < R; i += 8) {
+                float r = gt_lds_ld<float>(yy + (i * W + lane) * 4);
+                const float l = lrowvals(i, b);
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) r = fmaf(-gt_readlane(l, j), y[j], r);
+                gt_lds_st(yy + (i * W + lane) * 4, r);
+            }
+            gt_barrier();
+        }
+    }
+
+    float y[R];
+    #pragma unroll
+    for (int i = 0; i < R; ++i) y[i] = gt_lds_ld<float>(yy + (i * W + lane) * 4);
+    #pragma unroll
+    for (int rep = 0; rep < 2; ++rep) {
+        const int t = wave + rep * 8;
+        float o = gt_lds_ld<float>(mm + ((R + t) * W + lane) * 4) * gt_lds_ld<float>(rh + 1024 + t * 4);
+        #pragma unroll
+        for (int j16 = 0; j16 < 3; ++j16) {
+            const float l = lrowvals(R + t, j16);
+            #pragma unroll
+            for (int q = 0; q < 16; ++q) o = fmaf(gt_readlane(l, q), y[j16 * 16 + q], o);
+        }
+        Oh[static_cast<uint32_t>(t) * dv + lane] = o;
+    }
+    #pragma unroll
+    for (int i = 0; i < R; ++i) {
+        if ((i / 6) == wave) Yh[static_cast<uint32_t>(i) * dv + lane] = y[i];
+    }
+}
+
+__global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8)))
+void gdp_tree_commit_kernel(
+    float* __restrict__ state,
+    const gt_half* __restrict__ K,
+    const float* __restrict__ Y,
+    const float* __restrict__ decay,
+    const GdpTreeTopology* __restrict__ tree,
+    const int32_t* __restrict__ node,
+    uint32_t dv,
+    uint32_t col_groups)
+{
+    constexpr int R = kGdpTreeWyR;
+    constexpr int W = 32;
+    __shared__ __attribute__((aligned(16))) unsigned char lds[128 * 128 + 2 * W * 128];
+    unsigned char* kt = lds;
+    unsigned char* yt = lds + 128 * 128;
+
+    const int gid  = static_cast<int>(blockIdx.x);
+    const int lid  = static_cast<int>(threadIdx.x);
+    const int wave = lid >> 5;
+    const int lane = lid & 31;
+    const int lrow = lane & 15;
+    const int hi16 = lane >> 4;
+    const uint64_t lh = static_cast<uint64_t>(static_cast<uint32_t>(gid) / col_groups);
+    const uint32_t c0 = (static_cast<uint32_t>(gid) % col_groups) * W;
+    const int n = node[0];
+    if (n < 0 || n >= 16) return;
+    const uint32_t path = tree->anc[n];
+    const float* dh   = decay + lh * 16;
+    const gt_half* Kh = K + lh * R * 128;
+    const float* Yh   = Y + lh * R * dv + c0;
+
+    auto at = [](unsigned char* base, int row, int elem) {
+        return base + row * 128 + (((elem >> 3) ^ (row & 7)) << 4) + (elem & 7) * 2;
+    };
+
+    float a = 1.0f;
+    #pragma unroll
+    for (int s = 0; s < 16; ++s) if ((path >> s) & 1u) a *= dh[s];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int e = lid + i * 256;
+        const int r = e >> 4;
+        const int e0 = (e & 15) * 8;
+        const gt_h8 x = *reinterpret_cast<const gt_h8*>(Kh + r * 128 + e0);
+        #pragma unroll
+        for (int q = 0; q < 8; ++q) gt_lds_st(at(kt, e0 + q, r), x[q]);
+    }
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        const int r = wave * 6 + i;
+        const int t = r / 3;
+        float rho = ((path >> t) & 1u) ? 1.0f : 0.0f;
+        const uint32_t au = tree->anc[t];
+        #pragma unroll
+        for (int s = 0; s < 16; ++s) if (((path & ~au) >> s) & 1u) rho *= dh[s];
+        const float v = Yh[static_cast<uint32_t>(r) * dv + lane] * rho;
+        const gt_half h = static_cast<gt_half>(v);
+        gt_lds_st(at(yt, lane, r), h);
+        gt_lds_st(at(yt, W + lane, r), static_cast<gt_half>(v - static_cast<float>(h)));
+    }
+    gt_barrier();
+
+    auto frag = [&](unsigned char* base, int row, int k16) {
+        gt_h16 f;
+        const gt_h8 lo = gt_lds_ld<gt_h8>(at(base, row, k16 * 16));
+        const gt_h8 hi = gt_lds_ld<gt_h8>(at(base, row, k16 * 16 + 8));
+        #pragma unroll
+        for (int q = 0; q < 8; ++q) { f[q] = lo[q]; f[q + 8] = hi[q]; }
+        return f;
+    };
+    const uint32_t row = static_cast<uint32_t>(wave * 16 + lrow);
+    float* S = state + lh * 128 * dv + row * dv + c0 + hi16 * 8;
+    #pragma unroll
+    for (int ct = 0; ct < 2; ++ct) {
+        gt_f8 c;
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) c[v] = 0.0f;
+        #pragma unroll
+        for (int part = 1; part >= 0; --part) {
+            #pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                c = gt_wmma_f16(frag(yt, part * W + ct * 16 + lrow, k),
+                                frag(kt, static_cast<int>(row), k), c);
+            }
+        }
+        gt_f8 d;
+        const gt_f8 s0 = *reinterpret_cast<const gt_f8*>(S + ct * 16);
+        #pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            const float ot = gt_swap_halves_f(hi16 ? c[v] : c[v + 4]);
+            d[2 * v]     = hi16 ? ot : c[v];
+            d[2 * v + 1] = hi16 ? c[v + 4] : ot;
+        }
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) d[v] = fmaf(a, s0[v], d[v]);
+        *reinterpret_cast<gt_f8*>(S + ct * 16) = d;
+    }
+}
+
+__global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(16)))
+void gdp_tree_conv_kernel(
+    const gt_half* __restrict__ x,
+    const gt_half* __restrict__ w,
+    const GdpTreeTopology* __restrict__ tree,
+    gt_half* __restrict__ y,
+    uint32_t ch,
+    uint32_t ch_groups)
+{
+    const uint32_t gid  = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t n    = gid / ch_groups;
+    const uint32_t base = (gid % ch_groups) * 1024u + static_cast<uint32_t>(threadIdx.x) * 4u;
+    const uint32_t path = tree->anc[n];
+    if (!path || base >= ch) return;
+    int idx[4];
+    uint32_t p = path;
+    int back = 0;
+    #pragma unroll
+    for (int d = 0; d < 4; ++d) {
+        if (p) {
+            const int t = 31 - __builtin_clz(p);
+            idx[d] = 3 + t;
+            p &= ~(1u << t);
+        } else {
+            idx[d] = 2 - back;
+            ++back;
+        }
+    }
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int d = 0; d < 4; ++d) {
+        const gt_half* xs = x + static_cast<uint64_t>(idx[d]) * ch + base;
+        const gt_half* ws = w + static_cast<uint64_t>(3 - d) * ch + base;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            s[q] = fmaf(static_cast<float>(xs[q]), static_cast<float>(ws[q]), s[q]);
+        }
+    }
+    gt_half* o = y + static_cast<uint64_t>(n) * ch + base;
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) o[q] = static_cast<gt_half>(s[q]);
+}
+
+__global__ __attribute__((amdgpu_flat_work_group_size(32, 32), amdgpu_waves_per_eu(16)))
+void gdp_tree_accept_kernel(
+    const uint32_t* __restrict__ y,
+    const uint32_t* __restrict__ draft,
+    const GdpTreeTopology* __restrict__ tree,
+    GdpTreeAcceptOut* __restrict__ out)
+{
+    if (threadIdx.x != 0) return;
+    uint32_t cur = 0;
+    for (bool more = true; more;) {
+        more = false;
+        const uint32_t want = y[cur];
+        const uint32_t path = tree->anc[cur];
+        for (uint32_t c = cur + 1; c < 16; ++c) {
+            if (tree->anc[c] == (path | (1u << c)) && draft[c] == want) {
+                cur = c;
+                more = true;
+                break;
+            }
+        }
+    }
+    out->node       = static_cast<int32_t>(cur);
+    out->accepted   = static_cast<uint32_t>(__builtin_popcount(tree->anc[cur])) - 1u;
+    out->next_token = y[cur];
+}
+
+} // namespace
+#endif
+
+bool launch_gdp_tree_verify(
+    const float* state_f32,
+    const half* K_f16,
+    const half* V_f16,
+    const float* beta_f32,
+    const float* decay_f32,
+    const half* Q_f16,
+    const GdpTreeTopology* d_tree,
+    float* out_f32,
+    float* Yout_f32,
+    int heads,
+    int dv,
+    cudaStream_t stream)
+{
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && !defined(NEFON_HIP_WMMA_GFX12)
+    if (!state_f32 || !K_f16 || !V_f16 || !beta_f32 || !decay_f32 || !Q_f16 ||
+        !d_tree || !out_f32 || !Yout_f32) return false;
+    if (heads <= 0 || dv <= 0 || (dv & 31) != 0) return false;
+    const uintptr_t algn =
+        reinterpret_cast<uintptr_t>(state_f32) |
+        reinterpret_cast<uintptr_t>(K_f16) |
+        reinterpret_cast<uintptr_t>(V_f16) |
+        reinterpret_cast<uintptr_t>(Q_f16);
+    if ((algn & 15u) != 0u) return false;
+    const uint32_t col_groups = static_cast<uint32_t>(dv >> 5);
+    gdp_tree_verify_kernel<<<static_cast<unsigned>(heads) * col_groups, 256, 0, stream>>>(
+        state_f32,
+        reinterpret_cast<const _Float16*>(K_f16),
+        reinterpret_cast<const _Float16*>(V_f16),
+        beta_f32, decay_f32,
+        reinterpret_cast<const _Float16*>(Q_f16),
+        d_tree, out_f32, Yout_f32, static_cast<uint32_t>(dv), col_groups);
+    return cudaGetLastError() == cudaSuccess;
+#else
+    (void)state_f32; (void)K_f16; (void)V_f16; (void)beta_f32; (void)decay_f32; (void)Q_f16;
+    (void)d_tree; (void)out_f32; (void)Yout_f32; (void)heads; (void)dv; (void)stream;
+    return false;
+#endif
+}
+
+bool launch_gdp_tree_commit(
+    float* state_f32,
+    const half* K_f16,
+    const float* Y_f32,
+    const float* decay_f32,
+    const GdpTreeTopology* d_tree,
+    const int32_t* d_node,
+    int layers,
+    int heads,
+    int dv,
+    cudaStream_t stream)
+{
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && !defined(NEFON_HIP_WMMA_GFX12)
+    if (!state_f32 || !K_f16 || !Y_f32 || !decay_f32 || !d_tree || !d_node) return false;
+    if (layers <= 0 || heads <= 0 || dv <= 0 || (dv & 31) != 0) return false;
+    const uintptr_t algn =
+        reinterpret_cast<uintptr_t>(state_f32) |
+        reinterpret_cast<uintptr_t>(K_f16);
+    if ((algn & 15u) != 0u) return false;
+    const uint32_t col_groups = static_cast<uint32_t>(dv >> 5);
+    const unsigned grid = static_cast<unsigned>(layers) * static_cast<unsigned>(heads) * col_groups;
+    gdp_tree_commit_kernel<<<grid, 256, 0, stream>>>(
+        state_f32,
+        reinterpret_cast<const _Float16*>(K_f16),
+        Y_f32, decay_f32, d_tree, d_node, static_cast<uint32_t>(dv), col_groups);
+    return cudaGetLastError() == cudaSuccess;
+#else
+    (void)state_f32; (void)K_f16; (void)Y_f32; (void)decay_f32; (void)d_tree; (void)d_node;
+    (void)layers; (void)heads; (void)dv; (void)stream;
+    return false;
+#endif
+}
+
+bool launch_gdp_tree_conv(
+    const half* x_f16,
+    const half* w_f16,
+    const GdpTreeTopology* d_tree,
+    half* y_f16,
+    int ch,
+    cudaStream_t stream)
+{
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && !defined(NEFON_HIP_WMMA_GFX12)
+    if (!x_f16 || !w_f16 || !d_tree || !y_f16 || ch <= 0 || (ch & 3) != 0) return false;
+    const uint32_t ch_groups = static_cast<uint32_t>((ch + 1023) / 1024);
+    gdp_tree_conv_kernel<<<16u * ch_groups, 256, 0, stream>>>(
+        reinterpret_cast<const _Float16*>(x_f16),
+        reinterpret_cast<const _Float16*>(w_f16),
+        d_tree,
+        reinterpret_cast<_Float16*>(y_f16),
+        static_cast<uint32_t>(ch), ch_groups);
+    return cudaGetLastError() == cudaSuccess;
+#else
+    (void)x_f16; (void)w_f16; (void)d_tree; (void)y_f16; (void)ch; (void)stream;
+    return false;
+#endif
+}
+
+bool launch_gdp_tree_accept(
+    const uint32_t* d_y_tokens,
+    const uint32_t* d_draft_tokens,
+    const GdpTreeTopology* d_tree,
+    GdpTreeAcceptOut* d_out,
+    cudaStream_t stream)
+{
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && !defined(NEFON_HIP_WMMA_GFX12)
+    if (!d_y_tokens || !d_draft_tokens || !d_tree || !d_out) return false;
+    gdp_tree_accept_kernel<<<1, 32, 0, stream>>>(d_y_tokens, d_draft_tokens, d_tree, d_out);
+    return cudaGetLastError() == cudaSuccess;
+#else
+    (void)d_y_tokens; (void)d_draft_tokens; (void)d_tree; (void)d_out; (void)stream;
+    return false;
+#endif
+}
+
 void launch_gdp_batch_delta_commit(
     float* ssm_state_pool,
     float* conv_state_pool,
@@ -24121,8 +24784,10 @@ __device__ __forceinline__ float sampler_hash_u01(uint64_t seed, int m, uint32_t
     const uint64_t h = sampler_splitmix64(
         seed ^ (static_cast<uint64_t>(m + 1) * kSamplerRowMix) ^
         (static_cast<uint64_t>(tag) * 0x94d049bb133111ebULL));
-    // Strict open interval (0, 1) with full 32-bit tail precision
-    return (static_cast<float>(static_cast<uint32_t>(h)) + 0.5f) * 2.3283064365386963e-10f;
+    // Strict open interval (0, 1) with full 32-bit tail precision; clamp below 1.0f so
+    // uint32_t(h) == 0xFFFFFFFFu cannot round to 1.0f and produce 1.0f - vu == 0.0f (-inf).
+    const float u = (static_cast<float>(static_cast<uint32_t>(h)) + 0.5f) * 2.3283064365386963e-10f;
+    return fminf(u, 0.99999994f);
 }
 
 __device__ __forceinline__ float sampler_hash_gumbel(uint64_t seed, int m, uint32_t v) {
@@ -24132,6 +24797,343 @@ __device__ __forceinline__ float sampler_hash_gumbel(uint64_t seed, int m, uint3
         ? (vu + 0.5f * vu * vu)
         : ((vu < 0.5f) ? (-log1pf(-vu)) : (-__logf(1.0f - vu)));
     return -__logf(e);
+}
+
+// ============================================================================
+// Wave-58 / Gemini Package #15 DD4: speculative M<=8 CH-DSG sparse tree verification
+// 1 CTA = 8 Wave32s, <= 256 allowed IDs per row, exact TVD=0:
+//   - draft_probs != nullptr: SpecInfer sequential sibling residual rejection + Gumbel-Max bonus
+//   - draft_probs == nullptr: exact Gumbel-Max (argmax_k s_k + g(seed, pos_cur, id_k))
+//   - inv_temp <= 0.0f: exact greedy argmax over allowed IDs (lowest token ID tie-break)
+// ============================================================================
+__global__ __launch_bounds__(256)
+void ch_dsg_sparse_verify_m8_kernel(
+    const float* __restrict__ logits,
+    int V,
+    const int32_t* __restrict__ allowed_ids,
+    const int32_t* __restrict__ allowed_counts,
+    int allowed_stride,
+    const float* __restrict__ draft_probs,
+    const int32_t* __restrict__ parent,
+    const int32_t* __restrict__ draft_toks,
+    float inv_temp,
+    uint64_t seed,
+    const int32_t* __restrict__ row_pos,
+    int M,
+    int32_t* __restrict__ out_node,
+    int32_t* __restrict__ out_accepted,
+    int32_t* __restrict__ out_tokens,
+    int32_t* __restrict__ out_bonus)
+{
+    constexpr int kMaxM = 8;
+    constexpr int kMaxK = 256;
+    __shared__ int32_t s_id[kMaxM][kMaxK];
+    __shared__ float   s_p[kMaxM][kMaxK];
+    __shared__ float   s_r[kMaxK];
+    __shared__ int32_t s_cnt[kMaxM];
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    // Phase 1: all 8 warps prepare masked softmax / greedy point-mass for rows 0..M-1 in parallel.
+    if (warp < M) {
+        const int raw_cnt = allowed_counts[warp];
+        const int cnt = (raw_cnt < 0) ? 0 : ((raw_cnt > kMaxK) ? kMaxK : ((raw_cnt > allowed_stride) ? allowed_stride : raw_cnt));
+        if (lane == 0) s_cnt[warp] = cnt;
+        const float* lrow = logits + static_cast<size_t>(warp) * static_cast<size_t>(V);
+        const int32_t* arow = allowed_ids + static_cast<size_t>(warp) * static_cast<size_t>(allowed_stride);
+
+        float mx = -FLT_MAX;
+        int32_t best_id = 0x7FFFFFFF;
+        int best_k = -1;
+        float vals[8];
+        int32_t ids[8];
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int k = lane + (it << 5);
+            vals[it] = -FLT_MAX;
+            ids[it] = -1;
+            if (k < cnt) {
+                const int32_t id = arow[k];
+                if (id >= 0 && id < V) {
+                    const float raw_v = lrow[id];
+                    const float sc = (inv_temp > 0.0f) ? (raw_v * inv_temp) : raw_v;
+                    ids[it] = id;
+                    vals[it] = sc;
+                    if (sc > mx || (sc == mx && id < best_id)) {
+                        mx = sc;
+                        best_id = id;
+                        best_k = k;
+                    }
+                }
+            }
+        }
+        float wmax = mx;
+        int32_t wbest_id = best_id;
+        int wbest_k = best_k;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, wmax, off);
+            const int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, wbest_id, off);
+            const int ok = __shfl_xor_sync(0xFFFFFFFFu, wbest_k, off);
+            if (ov > wmax || (ov == wmax && oid < wbest_id)) {
+                wmax = ov;
+                wbest_id = oid;
+                wbest_k = ok;
+            }
+        }
+
+        if (inv_temp <= 0.0f) {
+            #pragma unroll
+            for (int it = 0; it < 8; ++it) {
+                const int k = lane + (it << 5);
+                if (k < cnt) {
+                    s_id[warp][k] = ids[it];
+                    s_p[warp][k] = (k == wbest_k) ? 1.0f : 0.0f;
+                }
+            }
+        } else {
+            float se = 0.0f;
+            float ex[8];
+            #pragma unroll
+            for (int it = 0; it < 8; ++it) {
+                ex[it] = (ids[it] >= 0) ? __expf(vals[it] - wmax) : 0.0f;
+                se += ex[it];
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                se += __shfl_xor_sync(0xFFFFFFFFu, se, off);
+            }
+            const float inv_se = (se > 0.0f) ? (1.0f / se) : 0.0f;
+            #pragma unroll
+            for (int it = 0; it < 8; ++it) {
+                const int k = lane + (it << 5);
+                if (k < cnt) {
+                    s_id[warp][k] = ids[it];
+                    s_p[warp][k] = ex[it] * inv_se;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Phase 2: Warp 0 walks the tree from root 0 with exact TVD=0 rejection / Gumbel-Max.
+    if (warp != 0) return;
+
+    int cur = 0;
+    int accepted = 0;
+    int32_t bonus_tok = -1;
+    const bool use_specinfer = (draft_probs != nullptr) && (inv_temp > 0.0f);
+
+    for (int step = 0; step < kMaxM; ++step) {
+        const int cnt = s_cnt[cur];
+        const int pos_cur = row_pos ? row_pos[cur] : cur;
+        if (cnt <= 0) {
+            bonus_tok = -1;
+            break;
+        }
+
+        if (!use_specinfer) {
+            // Greedy or exact Gumbel-Max over allowed set of cur (TVD = 0 for any GraftTree).
+            float bv = -FLT_MAX;
+            int32_t bi = 0x7FFFFFFF;
+            #pragma unroll
+            for (int it = 0; it < 8; ++it) {
+                const int k = lane + (it << 5);
+                if (k < cnt) {
+                    const int32_t id = s_id[cur][k];
+                    const float p = s_p[cur][k];
+                    if (id >= 0 && p > 0.0f) {
+                        const float score = (inv_temp <= 0.0f)
+                            ? p
+                            : (__logf(fmaxf(p, 1e-30f)) + sampler_hash_gumbel(seed, pos_cur, static_cast<uint32_t>(id)));
+                        if (score > bv || (score == bv && id < bi)) {
+                            bv = score;
+                            bi = id;
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            const int32_t y_cur = (bi == 0x7FFFFFFF) ? -1 : bi;
+            int matched_child = -1;
+            if (lane == 0 && y_cur >= 0) {
+                for (int c = cur + 1; c < M; ++c) {
+                    if (parent[c] == cur && draft_toks[c] == y_cur) {
+                        matched_child = c;
+                        break;
+                    }
+                }
+            }
+            matched_child = __shfl_sync(0xFFFFFFFFu, matched_child, 0);
+            if (matched_child >= 0) {
+                if (lane == 0) out_tokens[accepted] = y_cur;
+                ++accepted;
+                cur = matched_child;
+                continue;
+            }
+            bonus_tok = y_cur;
+            break;
+        }
+
+        // SpecInfer sequential sibling residual rejection (TVD = 0).
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int k = lane + (it << 5);
+            if (k < cnt) s_r[k] = s_p[cur][k];
+        }
+        __syncwarp();
+
+        int matched_child = -1;
+        for (int c = cur + 1; c < M; ++c) {
+            if (parent[c] != cur) continue;
+            const int32_t d_tok = draft_toks[c];
+            const float* qrow = draft_probs + static_cast<size_t>(c) * static_cast<size_t>(allowed_stride);
+
+            // Locate d_tok in cur's allowed IDs.
+            int idx_d = -1;
+            #pragma unroll
+            for (int it = 0; it < 8; ++it) {
+                const int k = lane + (it << 5);
+                if (k < cnt && s_id[cur][k] == d_tok) idx_d = k;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const int oi = __shfl_xor_sync(0xFFFFFFFFu, idx_d, off);
+                if (oi >= 0) idx_d = oi;
+            }
+
+            int acc = 0;
+            if (idx_d >= 0) {
+                if (lane == 0) {
+                    const float rd = s_r[idx_d];
+                    const float qd = qrow[idx_d];
+                    const float alpha = (rd > 0.0f && qd > 0.0f) ? fminf(1.0f, rd / qd) : 0.0f;
+                    const float u = sampler_hash_u01(seed, pos_cur, 0xA0000000u + static_cast<uint32_t>(c));
+                    acc = (u < alpha) ? 1 : 0;
+                }
+                acc = __shfl_sync(0xFFFFFFFFu, acc, 0);
+            }
+            if (acc) {
+                matched_child = c;
+                break;
+            }
+
+            // Reject c: r' = normalize(max(0, r - q_c)).
+            float rsum = 0.0f;
+            float rnew[8];
+            #pragma unroll
+            for (int it = 0; it < 8; ++it) {
+                const int k = lane + (it << 5);
+                float rv = 0.0f;
+                if (k < cnt) {
+                    const float qk = fmaxf(qrow[k], 0.0f);
+                    rv = fmaxf(0.0f, s_r[k] - qk);
+                }
+                rnew[it] = rv;
+                rsum += rv;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, off);
+            }
+            if (rsum > 0.0f) {
+                const float inv_rs = 1.0f / rsum;
+                #pragma unroll
+                for (int it = 0; it < 8; ++it) {
+                    const int k = lane + (it << 5);
+                    if (k < cnt) s_r[k] = rnew[it] * inv_rs;
+                }
+                __syncwarp();
+            }
+        }
+
+        if (matched_child >= 0) {
+            if (lane == 0) out_tokens[accepted] = draft_toks[matched_child];
+            ++accepted;
+            cur = matched_child;
+            continue;
+        }
+
+        // Draw bonus/resampled token from final residual distribution s_r via Gumbel-Max.
+        float bv = -FLT_MAX;
+        int32_t bi = 0x7FFFFFFF;
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int k = lane + (it << 5);
+            if (k < cnt) {
+                const int32_t id = s_id[cur][k];
+                const float rk = s_r[k];
+                if (id >= 0 && rk > 0.0f) {
+                    const float score = __logf(fmaxf(rk, 1e-30f)) +
+                        sampler_hash_gumbel(seed, pos_cur, static_cast<uint32_t>(id) ^ 0x5A000000u);
+                    if (score > bv || (score == bv && id < bi)) {
+                        bv = score;
+                        bi = id;
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        bonus_tok = (bi == 0x7FFFFFFF) ? -1 : bi;
+        break;
+    }
+
+    if (lane == 0) {
+        out_node[0]          = cur;
+        out_accepted[0]      = accepted;
+        out_tokens[accepted] = bonus_tok;
+        out_bonus[0]         = bonus_tok;
+    }
+}
+
+bool launch_ch_dsg_sparse_verify_m8(
+    const float* logits_f32,
+    int V,
+    const int32_t* allowed_ids,
+    const int32_t* allowed_counts,
+    int allowed_stride,
+    const float* draft_probs,
+    const int32_t* parent,
+    const int32_t* draft_toks,
+    float inv_temp,
+    uint64_t seed,
+    const int32_t* row_pos,
+    int M,
+    int32_t* out_node,
+    int32_t* out_accepted,
+    int32_t* out_tokens,
+    int32_t* out_bonus,
+    cudaStream_t stream)
+{
+    if (!logits_f32 || V <= 0 || !allowed_ids || !allowed_counts ||
+        allowed_stride <= 0 || allowed_stride > 256 ||
+        !parent || !draft_toks || M <= 0 || M > 8 ||
+        !out_node || !out_accepted || !out_tokens || !out_bonus) {
+        return false;
+    }
+    ch_dsg_sparse_verify_m8_kernel<<<1, 256, 0, stream>>>(
+        logits_f32, V, allowed_ids, allowed_counts, allowed_stride, draft_probs,
+        parent, draft_toks, inv_temp, seed, row_pos, M,
+        out_node, out_accepted, out_tokens, out_bonus);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 __global__ __launch_bounds__(256)

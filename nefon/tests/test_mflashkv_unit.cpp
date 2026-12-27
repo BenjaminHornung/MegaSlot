@@ -727,7 +727,7 @@ void test_real_nvme_ssd_bench() {
     std::printf("[SKIP] Test 5: POSIX NVMe SSD benchmark skipped on non-POSIX platform\n");
     return;
 #else
-    const std::string ssd_path = "/tmp/w30b_mflash_nvme.bin";
+    const std::string ssd_path = "/tmp/w30b_mflash_nvme_" + std::to_string(::getpid()) + ".bin";
     FileCleanupGuard cleanup{ssd_path};
 
     constexpr std::size_t kPages = 65536u;       // 256 MiB = 1,048,576 tokens
@@ -1818,7 +1818,8 @@ W57ReplayRow w57_replay(const char* name, std::size_t io_entries, bool l2, bool 
         for (std::size_t l = 0u; l < kLayers; ++l) {
             if (l2 && prefill) {
                 std::size_t dummy = 0u;
-                (void)c.prewarm_anchor_pages(0u, static_cast<uint32_t>(l), energy[l], 64u, 256u, built, &dummy);
+                (void)c.prewarm_active_anchor_pages(0u, static_cast<uint32_t>(l), energy[l], built,
+                                                   24u, 256u, 2048u, &dummy);
             }
             std::size_t n = 0u;
             want[n++] = 0u;                                                 // sink
@@ -1836,7 +1837,11 @@ W57ReplayRow w57_replay(const char* name, std::size_t io_entries, bool l2, bool 
             std::size_t np = 0u;
             for (std::size_t i = 0u; i < n; ++i) {
                 bool hit = false;
-                const uint32_t s = c.reserve_probe(PageKey{0u, static_cast<uint32_t>(l), want[i]}, /*pin=*/true, &hit);
+                const PageKey key{0u, static_cast<uint32_t>(l), want[i]};
+                bool needs_fetch = true;
+                const uint32_t s = io_entries > 0u ? c.reserve_index_only(key, true, &hit, &needs_fetch)
+                                                   : c.reserve_probe(key, true, &hit);
+                require(io_entries == 0u || !needs_fetch, "compact DDR5 probe requested a fetch");
                 if (s != kInvalidSlot) pins[np++] = s;
             }
             probes += n;
@@ -1903,7 +1908,7 @@ void test_w57_hit_rate_replay() {
                 "slabless configs must miss less than legacy");
     }
     std::printf("[PASS] Test 16: replay probe hit-rate legacy %.1f%% -> L3 %.1f%% -> L3+L2 %.1f%% -> full %.1f%% "
-                "(%.1f MiB host, 0 slab pages, 0 VRAM)\n",
+                "(%.1f MiB host, 0 slab pages, 0 VRAM, 0.000 ms I/O wait by construction)\n",
                 legacy.probe_hit * 100.0, l3.probe_hit * 100.0, l3l2.probe_hit * 100.0, full.probe_hit * 100.0,
                 double(full.host_bytes) / 1048576.0);
 }
@@ -2019,6 +2024,77 @@ void test_w57_temporal_window() {
     std::printf("[PASS] Test 18: L7 temporal window N=4 (7 ids over 4 sets, newest first), legacy N=1 unchanged\n");
 }
 
+void test_active_warm_and_lookahead() {
+    MFlashPageIndex idx;
+    idx.allocate(128u);
+    float hi[kIndexDim]{};
+    hi[0] = 100.f;
+    idx.set_from_f32(3u, hi, 0.f);
+    idx.set_from_f32(127u, hi, 0.f);
+    MFlashClockPageCache cache(16u);
+    require(cache.configure_index_only_capacity(8u), "configure compact cache for spill");
+    require(cache.prewarm_active_anchor_pages(0u, 0u, idx, 0u, 2u, 1u) == 0u,
+            "empty spill must never warm a sink");
+    require(cache.prewarm_active_anchor_pages(0u, 0u, idx, 8u, 2u, 1u) == 4u,
+            "warm sink, two newest built pages, and highest-energy causal page");
+    for (uint32_t p : {0u, 3u, 6u, 7u})
+        require(cache.lookup_and_pin({0u, 0u, p}) != kInvalidSlot, "missing causal anchor");
+    require(cache.lookup_and_pin({0u, 0u, 127u}) == kInvalidSlot, "future centroid entered cache");
+    for (uint32_t p = 0u; p < 4u; ++p)
+        require(cache.reserve_index_only({0u, 1u, p}, false) != kInvalidSlot, "fill neighbor layer");
+    require(cache.prewarm_active_anchor_pages(0u, 0u, idx, 16u, 2u, 1u) == 0u &&
+            cache.stats().evictions == 0u, "prewarm must respect resident demand and other layers");
+
+    LookaheadConfig cfg{};
+    cfg.num_layers = 2u;
+    cfg.lookahead_depth = 4u;
+    MFlashLookaheadPredictor pred(cfg);
+    require(MFlashLookaheadPredictor().lookahead_budget(0u, 1u) == 0u, "default remains one step");
+    for (std::size_t step = 0u; step < 4u; ++step)
+        require(pred.lookahead_budget(0u, step) == (128u >> step), "budget decays by depth");
+    require(pred.lookahead_budget(0u, 4u) == 0u, "hard depth limit");
+    for (int step = 0; step < 16; ++step) {
+        pred.observe_layer_demand(0u, 32u, 64u);
+        pred.observe_layer_demand(1u, 64u, 64u);
+    }
+    require(pred.current_budget(0u) == cfg.max_p && pred.current_budget(1u) == cfg.min_p,
+            "demand budgets widen and narrow independently");
+    pred.observe_layer_demand(1u, 0u, 0u);
+    pred.observe_layer_demand(1u, 65u, 64u);
+    require(pred.current_budget(1u) == cfg.min_p, "invalid demand counters must be ignored");
+
+    // Exercise the runtime issue path and the same callback in both modes.
+    AsyncPrefetchQueue queue(1u);
+    MFlashClockPageCache io_cache(16u);
+    require(io_cache.configure_index_only_capacity(16u), "configure compact runtime cache");
+    io_cache.set_ddr5_index_only(true);
+    MFlashKvRuntime runtime(&pred, &io_cache, &queue);
+    float q[4u * kIndexDim]{}, weights[4u]{1.f, 0.f, 0.f, 0.f};
+    q[0] = 1.f;
+    std::vector<uint32_t> pref, fetch, pins;
+    std::vector<MFlashKvPage4K*> destinations;
+    const PageReadFn read = [](uint32_t, MFlashKvPage4K* dst) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        dst->header.magic = kPageMagic;
+        return true;
+    };
+    const auto issue = [&](uint32_t req) {
+        return runtime.issue_lookahead_from_hidden(0, req, nullptr, weights, idx, 8u, 4u,
+                                                   read, pref, fetch, destinations, pins, nullptr, q);
+    };
+    require(!issue(0u) && pref.size() == 4u && fetch.empty() &&
+            runtime.stats().io_block_us_sum == 0u && queue.stats().batches_submitted == 0u &&
+            io_cache.stats().io_resident_pages == 4u, "runtime index-only issue must use compact pages and skip I/O");
+    io_cache.unpin_batch(pins.data(), pins.size());
+    io_cache.set_ddr5_index_only(false);
+    const auto batch = issue(1u);
+    require(batch && fetch.size() == 4u && queue.stats().batches_submitted == 1u,
+            "payload control must schedule I/O for cold pages");
+    require(queue.wait_batch(batch, 1200.0).pages_fetched == 4u, "payload control I/O failed");
+    io_cache.unpin_batch(pins.data(), pins.size());
+    std::printf("[PASS] Test 19: causal spill warmup, no warm evictions, depth 1-4 and per-layer demand budgets\n");
+}
+
 int main() {
     test_page_layout_and_roundtrip();
     test_clock_cache_stress();
@@ -2039,6 +2115,7 @@ int main() {
     test_w57_hit_rate_replay();
     test_w57_ghost_and_floor();
     test_w57_temporal_window();
-    std::printf("[ALL PASS] W30B-MFlashKV + W31B-3 Sylvester L-4 + W48A multi-slot unit + Part-1 demand-CLOCK/temporal/index-only unit + W57 hit-rate upgrades (Tests 13-18) + benchmarks complete.\n");
+    test_active_warm_and_lookahead();
+    std::printf("[ALL PASS] MFlashKV Tests 1-19 and benchmarks complete.\n");
     return 0;
 }

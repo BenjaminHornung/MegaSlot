@@ -84,8 +84,7 @@ inline bool lora_coalesced_mtiled_enabled() noexcept {
 // Honors MEGASLOT_LORA_INT8_DEVICE first, then NEFON_LORA_INT8_DEVICE via hf::env::get().
 // Default is false (0): 100% byte-identical to existing W7-5 FP32 dequantized loading.
 // Strict opt-in: returns true only for "1", "true", "on", "yes" (case-insensitive).
-inline bool parse_lora_int8_device_env() noexcept {
-    const char* v = hf::env::get("NEFON_LORA_INT8_DEVICE");
+inline bool parse_lora_int8_opt_in(const char* v) noexcept {
     if (v == nullptr || v[0] == '\0') {
         return false;
     }
@@ -99,6 +98,14 @@ inline bool parse_lora_int8_device_env() noexcept {
     if (ieq_char(v[0], 'o') && ieq_char(v[1], 'n') && v[2] == '\0') return true;
     if (ieq_char(v[0], 'y') && ieq_char(v[1], 'e') && ieq_char(v[2], 's') && v[3] == '\0') return true;
     return false;
+}
+
+inline bool parse_lora_int8_device_env() noexcept {
+    return parse_lora_int8_opt_in(hf::env::get("NEFON_LORA_INT8_DEVICE"));
+}
+
+inline bool auto_int8_requested() noexcept {
+    return parse_lora_int8_opt_in(hf::env::get("NEFON_LORA_AUTO_INT8"));
 }
 
 inline bool lora_int8_device_enabled() noexcept {
@@ -120,8 +127,7 @@ std::vector<NamedLoRASpec> parse_named_lora_specs(
 struct SwiftLoRAAdapter {
     struct TargetPair {
         // Pure POD/STL INT8 device-staging payload (NO JsonValue; safe for hipcc/.cuh TUs).
-        // Populated when NEFON_LORA_INT8_DEVICE=1 and loading nemochonk_lora_int8_v1
-        // adapters without expanding to full FP32 `a`/`b`.
+        // Stages packed adapters or opt-in boot-time conversion for device upload.
         enum class Int8BScaleMode : uint8_t {
             PerRank  = 0, // [int8_ranks]
             PerRow   = 1, // [out_dim]
@@ -246,6 +252,10 @@ struct SwiftLoRAAdapter {
         const NemoChonkConfig& cfg,
         float user_lora_scale = 1.0f,
         bool allow_gdp = false);
+
+    // Call before publishing the runtime cassette, after checking auto_int8_requested().
+    // Validates all targets before replacing dense weights. Existing compact targets are kept.
+    void quantize_loaded_targets_to_int8();
 
     void clear();
 

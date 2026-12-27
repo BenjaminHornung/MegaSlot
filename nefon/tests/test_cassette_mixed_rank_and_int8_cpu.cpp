@@ -79,6 +79,78 @@ std::vector<float> make_pattern(size_t n, float seed) {
     return v;
 }
 
+double reconstruction_sqnr(const SwiftLoRAAdapter::TargetPair& dense,
+                           const SwiftLoRAAdapter::TargetPair::Int8Payload& payload,
+                           double* total_signal = nullptr, double* total_noise = nullptr) {
+    if (!payload.valid() || payload.rank != dense.rank ||
+        payload.a_scales_f32.size() != static_cast<size_t>(dense.rank) ||
+        payload.b_scales_f32.size() != static_cast<size_t>(dense.rank)) {
+        return -INFINITY;
+    }
+    double signal = 0.0, noise = 0.0;
+    auto accumulate = [&](float expected, int8_t q, float scale) {
+        const double diff = static_cast<double>(expected) - static_cast<double>(q) * scale;
+        signal += static_cast<double>(expected) * expected;
+        noise += diff * diff;
+    };
+    for (int k = 0; k < dense.rank; ++k) {
+        const float as = payload.a_scales_f32[k], bs = payload.b_scales_f32[k];
+        if (!(as > 0) || !(bs > 0) || !std::isfinite(as) || !std::isfinite(bs)) return -INFINITY;
+        for (int j = 0; j < dense.in_dim; ++j) {
+            const size_t idx = static_cast<size_t>(k) * dense.in_dim + j;
+            accumulate(dense.a[idx], payload.a_q8[idx], as);
+        }
+        for (int o = 0; o < dense.out_dim; ++o) {
+            const size_t idx = static_cast<size_t>(o) * dense.rank + k;
+            const size_t src = dense.b_transposed ? static_cast<size_t>(k) * dense.out_dim + o : idx;
+            accumulate(dense.b[src], payload.b_q8[idx], bs);
+        }
+    }
+    if (total_signal) *total_signal += signal;
+    if (total_noise) *total_noise += noise;
+    if (noise == 0) return INFINITY;
+    return 10.0 * std::log10(signal / noise);
+}
+
+void check_auto_int8(const SwiftLoRAAdapter& dense, const SwiftLoRAAdapter& staged,
+                    const char* label, bool check_full_geometry) {
+    size_t bf16_bytes = 0, int8_bytes = 0;
+    double signal = 0.0, noise = 0.0;
+    double min_sqnr = INFINITY;
+    int rank40_count = 0, rank8_count = 0;
+    bool metadata_ok = staged.num_targets() == dense.num_targets() &&
+                       staged.device_int8_staged && staged.is_int8_quantized && staged.is_mixed_rank;
+    for (const auto& tp : dense.targets()) {
+        rank40_count += tp.rank == 40;
+        rank8_count += tp.rank == 8;
+        const auto* converted = staged.find_target(tp.mistral_weight_name);
+        if (!converted || !converted->int8_payload.valid()) {
+            metadata_ok = false;
+            continue;
+        }
+        metadata_ok &= converted->rank == tp.rank && converted->scale == tp.scale &&
+                       converted->a.empty() && converted->b.empty();
+        const auto& payload = converted->int8_payload;
+        bf16_bytes += 2 * (tp.a.size() + tp.b.size());
+        int8_bytes += payload.a_q8.size() + payload.b_q8.size() + 2 * tp.rank * sizeof(float);
+        const double sqnr = reconstruction_sqnr(tp, payload, &signal, &noise);
+        min_sqnr = std::isnan(sqnr) ? -INFINITY : std::min(min_sqnr, sqnr);
+    }
+    check(metadata_ok, std::string(label) + " preserves target ranks/scales and discards dense weights");
+    // Measure SQNR over all weights and report the worst module separately.
+    const double sqnr = 10.0 * std::log10(signal / noise);
+    check(min_sqnr > -INFINITY && sqnr >= 42.0, std::string(label) + " aggregate A/B weight SQNR >= 42 dB");
+    constexpr double mib = 1024.0 * 1024.0;
+    if (check_full_geometry) {
+        check(rank40_count == 128 && rank8_count == 24, std::string(label) + " 152 mixed-rank targets");
+        check(bf16_bytes / mib > 62.0 && bf16_bytes / mib < 63.0 &&
+                  int8_bytes / mib > 31.0 && int8_bytes / mib < 32.0,
+              std::string(label) + " ~31.3 MiB compact vs ~62.5 MiB BF16");
+    }
+    std::printf("[INFO] %s aggregate weight SQNR %.2f dB (worst module %.2f dB), %.3f MiB vs %.3f MiB BF16\n",
+                label, sqnr, min_sqnr, int8_bytes / mib, bf16_bytes / mib);
+}
+
 void test_synthetic_mixed_rank_fp32_and_scaling(const NemoChonkConfig& cfg) {
     ScopedTempDir td("mixed_fp32");
 
@@ -176,6 +248,23 @@ void test_synthetic_mixed_rank_fp32_and_scaling(const NemoChonkConfig& cfg) {
         }
     }
     check(max_err < 1e-5, "mixed-rank r=8 fold_into_f32 matches FP64 reference (scale=1.0)");
+
+    SwiftLoRAAdapter staged;
+    staged.load(td.dir.string(), cfg, user_sc, true);
+    check(!auto_int8_requested(), "auto INT8 off by default");
+    set_env_var("NEFON_LORA_AUTO_INT8", "1");
+    check(auto_int8_requested(), "auto INT8 strict opt-in");
+    if (auto_int8_requested()) staged.quantize_loaded_targets_to_int8();
+    staged.quantize_loaded_targets_to_int8(); // repeat conversion must preserve payload
+    set_env_var("NEFON_LORA_AUTO_INT8", nullptr);
+    check_auto_int8(ad, staged, "Synthetic auto INT8", false);
+    if (const auto* converted = staged.find_target("layers.5.attention.wq.weight"); converted && t2) {
+        auto corrupted = converted->int8_payload;
+        corrupted.b_scales_f32.back() *= 4;
+        check(reconstruction_sqnr(*t2, corrupted) < 42.0, "SQNR detects a finite corrupted scale");
+        corrupted.b_scales_f32.back() = INFINITY;
+        check(reconstruction_sqnr(*t2, corrupted) == -INFINITY, "validator rejects an infinite scale");
+    }
 }
 
 void test_fallback_scaling_without_adapter_meta(const NemoChonkConfig& cfg) {
@@ -373,6 +462,57 @@ void test_synthetic_mixed_rank_int8(const NemoChonkConfig& cfg) {
     set_env_var("NEFON_LORA_INT8_DEVICE", "0");
 }
 
+void test_synthetic_full_geometry() {
+    NemoChonkConfig cfg{};
+    cfg.hybrid_layer_pattern.clear();
+    for (int i = 0; i < 38; ++i) cfg.hybrid_layer_pattern += "M-";
+    cfg.parse_hybrid_pattern();
+
+    ScopedTempDir td("auto_int8_bf16");
+    write_text_file(td.dir / "swift_lora_config.json", R"({"r":40,"alpha":40})");
+    auto bf16_pattern = [](size_t count, float seed) {
+        const auto fp32 = make_pattern(count, seed);
+        std::vector<uint16_t> result;
+        result.reserve(count);
+        for (float v : fp32) result.push_back(lora_int8::f32_to_bf16_bits(v));
+        return result;
+    };
+    constexpr int in_dim = 3072;
+    {
+        const auto a40 = bf16_pattern(40 * in_dim, 1.f);
+        const auto b40 = bf16_pattern(40 * 3200, 2.f);
+        const auto a8 = bf16_pattern(8 * in_dim, 3.f);
+        const auto b8 = bf16_pattern(8 * 256, 4.f);
+        const char* projections[] = {"wq", "wk", "wv", "wo"};
+        std::vector<lora_int8::SafetensorsWriteEntry> entries;
+        for (int i = 0; i < 152; ++i) {
+            const auto& block = cfg.blocks.at(i / 4);
+            const auto key = "layers." + std::to_string(block.mixer_sublayer_idx) + ".attention." +
+                             projections[i % 4] + ".weight";
+            const int rank = i < 128 ? 40 : 8;
+            const int out_dim = i < 128 ? 3200 : 256;
+            const auto& a = i < 128 ? a40 : a8;
+            const auto& b = i < 128 ? b40 : b8;
+            entries.push_back({key + ".lora_A", lora_int8::TensorDType::BF16, {rank, in_dim},
+                               reinterpret_cast<const uint8_t*>(a.data()), a.size() * sizeof(uint16_t)});
+            entries.push_back({key + ".lora_B", lora_int8::TensorDType::BF16, {out_dim, rank},
+                               reinterpret_cast<const uint8_t*>(b.data()), b.size() * sizeof(uint16_t)});
+        }
+        std::vector<uint8_t> bytes;
+        std::string err;
+        const bool ok = lora_int8::serialize_safetensors(entries, {{"format", "pt"}}, bytes, &err);
+        check(ok, "serialize 152-target synthetic BF16 cassette " + err);
+        if (!ok) return;
+        write_bytes_file(td.dir / "adapter_model.safetensors", bytes);
+    }
+
+    SwiftLoRAAdapter dense, staged;
+    dense.load(td.dir.string(), cfg, 1.0f, true);
+    staged.load(td.dir.string(), cfg, 1.0f, true);
+    staged.quantize_loaded_targets_to_int8();
+    check_auto_int8(dense, staged, "152-target synthetic BF16 auto INT8", true);
+}
+
 fs::path find_real_v7pp_root() {
     for (const char* cand : {
              "/mnt/c/AI/nemochonk-lab/outputs/a100_acc2_v7pp_20261227",
@@ -436,6 +576,13 @@ void test_real_core_v7pp_slot1_adapters(const NemoChonkConfig& cfg) {
               std::fabs(wk12->scale - 2.0f) < 1e-5f,
           "previously fatal target layers.12.attention.wk.weight loads cleanly (r=8, [256,3072], scale=2.0)");
 
+    {
+        SwiftLoRAAdapter staged;
+        staged.load(fp32_dir.string(), cfg, 1.0f, true);
+        staged.quantize_loaded_targets_to_int8();
+        check_auto_int8(ad_fp32, staged, "Real slot1_final_swift auto INT8", true);
+    }
+
     // 2) Load real slot1_xidpo/adapter_int8 under BOTH NEFON_LORA_INT8_DEVICE=1 (zero-expand)
     //    and NEFON_LORA_INT8_DEVICE=0 (dequantized), and cross-check all 152 keys vs FP32!
     for (int dev_i8 : {1, 0}) {
@@ -487,6 +634,7 @@ void test_real_core_v7pp_slot1_adapters(const NemoChonkConfig& cfg) {
 } // namespace
 
 int main() {
+    set_env_var("NEFON_LORA_AUTO_INT8", nullptr);
     NemoChonkConfig cfg{};
     cfg.parse_hybrid_pattern();
 
@@ -494,6 +642,7 @@ int main() {
     test_fallback_scaling_without_adapter_meta(cfg);
     test_rejects_mismatched_ab_rank_and_rank_gt_512(cfg);
     test_synthetic_mixed_rank_int8(cfg);
+    test_synthetic_full_geometry();
     test_real_core_v7pp_slot1_adapters(cfg);
 
     std::printf("[RESULT] test_cassette_mixed_rank_and_int8_cpu: %d passed, %d failed\n", g_pass, g_fail);

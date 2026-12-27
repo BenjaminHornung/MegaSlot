@@ -2996,6 +2996,222 @@ void launch_nemochonk_runtime_lora_add_3slot_clamped_relu2(
 // With keep_act, y also receives the FP32 activation (needed when w2 has its own LoRA); otherwise y is
 // only read. d_tmp, y and a1_rot must not overlap. Returns false, with nothing launched, when the WMMA
 // path does not apply.
+// Wave-58 Patch 5: Decode (1 <= M < 16) fused 3-slot LoRA + ClampedReLU2 + WHT-128 -> FP16.
+// 1 Wave32 per (WHT-128 block, row): 0 CTA barriers, 0 spills, coalesced uint2 BF16 loads.
+template <bool WRITE_ACT, int MaxShRank>
+__global__ __launch_bounds__(32)
+void runtime_lora_3slot_stage2_decode_relu2_wht128_kernel(
+    const RuntimeLoRASlotDesc* __restrict__ d_slot0_table,
+    const RuntimeLoRASlotDesc* __restrict__ d_slot1_table,
+    const RuntimeLoRASlotDesc* const* __restrict__ d_slot2_ptr,
+    int slot_idx,
+    const float* __restrict__ d_tmp,
+    float* __restrict__ y_io,
+    const half* __restrict__ w2_suh,
+    half* __restrict__ a1_rot,
+    int M,
+    int out_dim,
+    int tmp_stride_per_slot,
+    float clamp_scale,
+    const uint8_t* __restrict__ d_row_phase_flags)
+{
+    const int bn = static_cast<int>(blockIdx.x) * kLoraWhtBN;
+    const int m  = static_cast<int>(blockIdx.y);
+    if (m >= M || bn >= out_dim) return;
+
+    const int lane_id = static_cast<int>(threadIdx.x);
+    const int col4    = lane_id << 2;
+    const int o       = bn + col4;
+    const size_t out_dim_sz = static_cast<size_t>(out_dim);
+    const size_t off = static_cast<size_t>(m) * out_dim_sz + static_cast<size_t>(o);
+    const size_t plane = static_cast<size_t>(M) * static_cast<size_t>(tmp_stride_per_slot);
+
+    const RuntimeLoRASlotDesc* const tbl[kNumLoraSlots] = {
+        d_slot0_table, d_slot1_table, (d_slot2_ptr != nullptr) ? *d_slot2_ptr : nullptr};
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    __shared__ float sh_h[MaxShRank];
+
+    #pragma unroll
+    for (int s = 0; s < kNumLoraSlots; ++s) {
+        if (tbl[s] == nullptr) continue;
+        const RuntimeLoRASlotDesc d = tbl[s][slot_idx];
+        if (d.rank <= 0 || d.scale == 0.0f || d.a == nullptr || d.b == nullptr ||
+            (d.out_dim > 0 && d.out_dim != out_dim)) {
+            continue;
+        }
+        if (!lora_phase_row_active(d.phase_gate, d_row_phase_flags, m)) continue;
+
+        const float* h_row = d_tmp + static_cast<size_t>(s) * plane +
+                             static_cast<size_t>(m) * static_cast<size_t>(tmp_stride_per_slot);
+        const int r_lim = min(d.rank, MaxShRank);
+        for (int r = lane_id; r < r_lim; r += 32) {
+            sh_h[r] = h_row[r];
+        }
+        __syncwarp();
+
+        const bool b_algn8 = ((reinterpret_cast<uintptr_t>(d.b) & 7u) == 0u);
+        for (int r = 0; r < r_lim; ++r) {
+            const float h = sh_h[r];
+            const __nv_bfloat16* br = d.b + static_cast<size_t>(r) * out_dim_sz + static_cast<size_t>(o);
+            if (b_algn8) {
+                const uint2 bv = *reinterpret_cast<const uint2*>(br);
+                const float2 b01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.x));
+                const float2 b23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv.y));
+                acc0 = fmaf(b01.x, h, acc0);
+                acc1 = fmaf(b01.y, h, acc1);
+                acc2 = fmaf(b23.x, h, acc2);
+                acc3 = fmaf(b23.y, h, acc3);
+            } else {
+                acc0 = fmaf(__bfloat162float(br[0]), h, acc0);
+                acc1 = fmaf(__bfloat162float(br[1]), h, acc1);
+                acc2 = fmaf(__bfloat162float(br[2]), h, acc2);
+                acc3 = fmaf(__bfloat162float(br[3]), h, acc3);
+            }
+        }
+        for (int r = r_lim; r < d.rank; ++r) {
+            const float h = h_row[r];
+            const __nv_bfloat16* br = d.b + static_cast<size_t>(r) * out_dim_sz + static_cast<size_t>(o);
+            acc0 = fmaf(__bfloat162float(br[0]), h, acc0);
+            acc1 = fmaf(__bfloat162float(br[1]), h, acc1);
+            acc2 = fmaf(__bfloat162float(br[2]), h, acc2);
+            acc3 = fmaf(__bfloat162float(br[3]), h, acc3);
+        }
+        __syncwarp();
+    }
+
+    const float4 yf = *reinterpret_cast<const float4*>(y_io + off);
+    const float a0 = lora_clamped_relu2_scalar(yf.x + acc0, clamp_scale);
+    const float a1 = lora_clamped_relu2_scalar(yf.y + acc1, clamp_scale);
+    const float a2 = lora_clamped_relu2_scalar(yf.z + acc2, clamp_scale);
+    const float a3 = lora_clamped_relu2_scalar(yf.w + acc3, clamp_scale);
+    if constexpr (WRITE_ACT) {
+        *reinterpret_cast<float4*>(y_io + off) = make_float4(a0, a1, a2, a3);
+    }
+
+    constexpr float kWht128RScale = 0.08838834764831845f;
+    const uint2 uv = __ldg(reinterpret_cast<const uint2*>(w2_suh + o));
+    const float2 u01 = __half22float2(*reinterpret_cast<const half2*>(&uv.x));
+    const float2 u23 = __half22float2(*reinterpret_cast<const half2*>(&uv.y));
+    float v0 = a0 * (u01.x * kWht128RScale);
+    float v1 = a1 * (u01.y * kWht128RScale);
+    float v2 = a2 * (u23.x * kWht128RScale);
+    float v3 = a3 * (u23.y * kWht128RScale);
+    lora_wht128_warp_f32_unscaled(v0, v1, v2, v3, lane_id);
+    *reinterpret_cast<uint2*>(a1_rot + off) = make_uint2(
+        lora_f32x2_to_f16x2_bits(v0, v1),
+        lora_f32x2_to_f16x2_bits(v2, v3));
+}
+
+// Additive NEFON_LORA_AUTO_INT8 single-slot Stage 1 (char4 loads) + Stage 2 (b_sc_eff folded into sh_h).
+__global__ __launch_bounds__(256)
+void runtime_lora_i8_stage1_kernel(
+    const RuntimeLoRAInt8SlotDesc* __restrict__ d_slots,
+    int slot_idx,
+    const float* __restrict__ x,
+    float* __restrict__ d_tmp,
+    int M,
+    int in_dim,
+    int tmp_stride,
+    const uint8_t* __restrict__ d_row_phase_flags)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    if (m >= M || d_slots == nullptr) return;
+    const RuntimeLoRAInt8SlotDesc d = d_slots[slot_idx];
+    if (r >= d.rank || d.rank <= 0 || d.a_i8 == nullptr || d.a_sc == nullptr ||
+        (d.in_dim > 0 && d.in_dim != in_dim)) {
+        return;
+    }
+    if (!lora_phase_row_active(d.phase_gate, d_row_phase_flags, m)) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float* xr = x + static_cast<size_t>(m) * static_cast<size_t>(in_dim);
+    const int8_t* ar = d.a_i8 + static_cast<size_t>(r) * static_cast<size_t>(in_dim);
+    const bool v4 = ((in_dim & 3) == 0) &&
+                    ((reinterpret_cast<uintptr_t>(xr) & 15u) == 0u) &&
+                    ((reinterpret_cast<uintptr_t>(ar) & 3u) == 0u);
+    float acc = 0.0f;
+    if (v4) {
+        const int n4 = in_dim >> 2;
+        const char4* a4 = reinterpret_cast<const char4*>(ar);
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        for (int i = tid; i < n4; i += 256) {
+            const char4 av = a4[i];
+            const float4 xv = x4[i];
+            acc = fmaf(static_cast<float>(av.x), xv.x, acc);
+            acc = fmaf(static_cast<float>(av.y), xv.y, acc);
+            acc = fmaf(static_cast<float>(av.z), xv.z, acc);
+            acc = fmaf(static_cast<float>(av.w), xv.w, acc);
+        }
+    } else {
+        for (int i = tid; i < in_dim; i += 256) {
+            acc = fmaf(static_cast<float>(ar[i]), xr[i], acc);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    __shared__ float s_red[8];
+    if (lane == 0) s_red[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_red[w];
+        d_tmp[static_cast<size_t>(m) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(r)] =
+            tot * d.a_sc[r];
+    }
+}
+
+template <int MaxShRank>
+__global__ __launch_bounds__(256)
+void runtime_lora_i8_stage2_kernel(
+    const RuntimeLoRAInt8SlotDesc* __restrict__ d_slots,
+    int slot_idx,
+    const float* __restrict__ d_tmp,
+    float* __restrict__ y,
+    int M,
+    int out_dim,
+    int tmp_stride,
+    int y_stride,
+    const uint8_t* __restrict__ d_row_phase_flags)
+{
+    const int m = static_cast<int>(blockIdx.y);
+    const int o = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (m >= M || d_slots == nullptr) return;
+    const RuntimeLoRAInt8SlotDesc d = d_slots[slot_idx];
+    if (d.rank <= 0 || d.b_i8 == nullptr || d.b_sc_eff == nullptr ||
+        (d.out_dim > 0 && d.out_dim != out_dim)) {
+        return;
+    }
+    if (!lora_phase_row_active(d.phase_gate, d_row_phase_flags, m)) return;
+
+    __shared__ float sh_h[MaxShRank];
+    const float* h_row = d_tmp + static_cast<size_t>(m) * static_cast<size_t>(tmp_stride);
+    const int r_lim = min(d.rank, MaxShRank);
+    // Fold b_sc_eff[r] once per rank in LDS -> 0 extra inner-loop FLOPs.
+    for (int r = static_cast<int>(threadIdx.x); r < r_lim; r += 256) {
+        sh_h[r] = h_row[r] * d.b_sc_eff[r];
+    }
+    __syncthreads();
+    if (o >= out_dim) return;
+
+    const size_t out_dim_sz = static_cast<size_t>(out_dim);
+    const int8_t* b_col = d.b_i8 + static_cast<size_t>(o);
+    float acc = 0.0f;
+    for (int r = 0; r < r_lim; ++r) {
+        acc = fmaf(static_cast<float>(b_col[static_cast<size_t>(r) * out_dim_sz]), sh_h[r], acc);
+    }
+    for (int r = r_lim; r < d.rank; ++r) {
+        acc = fmaf(static_cast<float>(b_col[static_cast<size_t>(r) * out_dim_sz]),
+                   h_row[r] * d.b_sc_eff[r], acc);
+    }
+    const int eff_stride = (y_stride > 0) ? y_stride : out_dim;
+    y[static_cast<size_t>(m) * static_cast<size_t>(eff_stride) + static_cast<size_t>(o)] += acc;
+}
+
 bool launch_nemochonk_runtime_lora_3slot_clamped_relu2_wht128_f16(
     const RuntimeLoRASlotDesc* d_slot0_table,
     const RuntimeLoRASlotDesc* d_slot1_table,
@@ -3016,16 +3232,70 @@ bool launch_nemochonk_runtime_lora_3slot_clamped_relu2_wht128_f16(
     const uint8_t* d_row_phase_flags)
 {
 #if NEFON_LORA_HAS_GFX11_WMMA
-    if (!lora_prefill_wmma_enabled() || !lora_fused_multislot_enabled() ||
+    if (!lora_fused_multislot_enabled() ||
         !lora_coalesced_mtiled_enabled() || !lora_fused_clamped_relu2_enabled()) {
         return false;
     }
     if ((!d_slot0_table && !d_slot1_table && !d_slot2_ptr) || slot_idx < 0 ||
-        !x || !y || !w2_suh || !a1_rot || !d_tmp || M < kLoraWmmaMinM || in_dim <= 0 ||
+        !x || !y || !w2_suh || !a1_rot || !d_tmp || M <= 0 || in_dim <= 0 ||
         out_dim <= 0 || (out_dim % kLoraWhtBN) != 0 || tmp_stride_per_slot <= 0 ||
         (reinterpret_cast<uintptr_t>(y) & 15u) != 0u ||
         (reinterpret_cast<uintptr_t>(w2_suh) & 7u) != 0u ||
         (reinterpret_cast<uintptr_t>(a1_rot) & 7u) != 0u) {
+        return false;
+    }
+    // Wave-58 Patch 5: decode (1 <= M < 16) fused LoRA + ClampedReLU2 + WHT-128 -> FP16.
+    if (M < kLoraWmmaMinM) {
+        if (lora_vec4_enabled()) {
+            if (M == 1) {
+                launch_3slot_stage1_for_tile<1, true>(
+                    d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
+                    M, in_dim, tmp_stride_per_slot, stream, d_row_phase_flags, nullptr);
+            } else {
+                launch_3slot_stage1_for_tile<kStage1ShflMTile, true>(
+                    d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
+                    M, in_dim, tmp_stride_per_slot, stream, d_row_phase_flags, nullptr);
+            }
+        } else {
+            if (M == 1) {
+                launch_3slot_stage1_for_tile<1, false>(
+                    d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
+                    M, in_dim, tmp_stride_per_slot, stream, d_row_phase_flags, nullptr);
+            } else {
+                launch_3slot_stage1_for_tile<kStage1ShflMTile, false>(
+                    d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
+                    M, in_dim, tmp_stride_per_slot, stream, d_row_phase_flags, nullptr);
+            }
+        }
+        const dim3 grid_dec(static_cast<unsigned int>(out_dim / kLoraWhtBN), static_cast<unsigned int>(M));
+        if (tmp_stride_per_slot <= kStage2BtFastSharedRank) {
+            if (keep_act) {
+                runtime_lora_3slot_stage2_decode_relu2_wht128_kernel<true, kStage2BtFastSharedRank>
+                    <<<grid_dec, 32, 0, stream>>>(
+                        d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, d_tmp, y, w2_suh, a1_rot,
+                        M, out_dim, tmp_stride_per_slot, clamp_scale, d_row_phase_flags);
+            } else {
+                runtime_lora_3slot_stage2_decode_relu2_wht128_kernel<false, kStage2BtFastSharedRank>
+                    <<<grid_dec, 32, 0, stream>>>(
+                        d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, d_tmp, y, w2_suh, a1_rot,
+                        M, out_dim, tmp_stride_per_slot, clamp_scale, d_row_phase_flags);
+            }
+        } else {
+            if (keep_act) {
+                runtime_lora_3slot_stage2_decode_relu2_wht128_kernel<true, kMaxSharedRank>
+                    <<<grid_dec, 32, 0, stream>>>(
+                        d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, d_tmp, y, w2_suh, a1_rot,
+                        M, out_dim, tmp_stride_per_slot, clamp_scale, d_row_phase_flags);
+            } else {
+                runtime_lora_3slot_stage2_decode_relu2_wht128_kernel<false, kMaxSharedRank>
+                    <<<grid_dec, 32, 0, stream>>>(
+                        d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, d_tmp, y, w2_suh, a1_rot,
+                        M, out_dim, tmp_stride_per_slot, clamp_scale, d_row_phase_flags);
+            }
+        }
+        return true;
+    }
+    if (!lora_prefill_wmma_enabled()) {
         return false;
     }
     launch_wmma_stage1_single_target<false>(
@@ -3049,6 +3319,38 @@ bool launch_nemochonk_runtime_lora_3slot_clamped_relu2_wht128_f16(
     (void)d_tmp; (void)tmp_stride_per_slot; (void)stream; (void)d_row_phase_flags;
     return false;
 #endif
+}
+
+bool launch_nemochonk_runtime_lora_i8_add(
+    const RuntimeLoRAInt8SlotDesc* d_slots,
+    int slot_idx,
+    const float* x,
+    float* y,
+    int M,
+    int in_dim,
+    int out_dim,
+    float* d_tmp,
+    int tmp_stride,
+    cudaStream_t stream,
+    int y_stride,
+    const uint8_t* d_row_phase_flags)
+{
+    if (!d_slots || slot_idx < 0 || !x || !y || !d_tmp ||
+        M <= 0 || in_dim <= 0 || out_dim <= 0 || tmp_stride <= 0) {
+        return false;
+    }
+    const dim3 g1(static_cast<unsigned int>(M), static_cast<unsigned int>(tmp_stride));
+    runtime_lora_i8_stage1_kernel<<<g1, 256, 0, stream>>>(
+        d_slots, slot_idx, x, d_tmp, M, in_dim, tmp_stride, d_row_phase_flags);
+    const dim3 g2(static_cast<unsigned int>((out_dim + 255) / 256), static_cast<unsigned int>(M));
+    if (tmp_stride <= kStage2BtFastSharedRank) {
+        runtime_lora_i8_stage2_kernel<kStage2BtFastSharedRank><<<g2, 256, 0, stream>>>(
+            d_slots, slot_idx, d_tmp, y, M, out_dim, tmp_stride, y_stride, d_row_phase_flags);
+    } else {
+        runtime_lora_i8_stage2_kernel<kMaxSharedRank><<<g2, 256, 0, stream>>>(
+            d_slots, slot_idx, d_tmp, y, M, out_dim, tmp_stride, y_stride, d_row_phase_flags);
+    }
+    return cudaGetLastError() == cudaSuccess;
 }
 
 // W16-3: Horizontal multi-target (up to 4 targets sharing x: {Q, K, V, wo_gate/idx_wk})
