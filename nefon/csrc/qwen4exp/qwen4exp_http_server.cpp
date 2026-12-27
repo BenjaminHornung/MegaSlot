@@ -1190,11 +1190,13 @@ void Qwen4ExpHttpServer::run() {
             return;
         }
 
-        const bool stream = body.value("stream", false);
-        const bool include_usage = body.contains("stream_options") && body["stream_options"].is_object() &&
-                                   body["stream_options"].value("include_usage", false);
-        const nlohmann::json messages = body.value("messages", nlohmann::json::array());
-        const nlohmann::json tools = body.value("tools", nlohmann::json::array());
+        const bool stream = http_common::json_bool_or(body, "stream", false);
+        const bool include_usage = body.contains("stream_options") &&
+                                   http_common::json_bool_or(body["stream_options"], "include_usage", false);
+        const nlohmann::json messages = (body.contains("messages") && body["messages"].is_array())
+            ? body["messages"] : nlohmann::json::array();
+        const nlohmann::json tools = (body.contains("tools") && body["tools"].is_array())
+            ? body["tools"] : nlohmann::json::array();
 
         ToolChoiceSpec tc_spec;
         try {
@@ -1292,7 +1294,7 @@ void Qwen4ExpHttpServer::run() {
 
         uint64_t rng = parse_request_seed(body, rid * 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(std::time(nullptr)));
         const std::string req_id = make_req_id(rid);
-        const std::string model_out = body.value("model", cfg_.model_id);
+        const std::string model_out = http_common::json_string_or(body, "model", cfg_.model_id);
         const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
         const std::string forced_prefix = tc_spec.forced_prefix();
         const bool tools_enabled = eff_tools.is_array() && !eff_tools.empty();
@@ -1557,7 +1559,7 @@ void Qwen4ExpHttpServer::run() {
             return;
         }
 
-        const bool stream = body.value("stream", false);
+        const bool stream = http_common::json_bool_or(body, "stream", false);
         Qwen4ExpGenParams params;
         params.max_tokens = std::clamp(json_int_or(body, "max_tokens", cfg_.default_max_tokens), 1, cfg_.cap_max_tokens);
         params.temperature = json_float_or(body, "temperature", 0.0f);
@@ -1575,7 +1577,7 @@ void Qwen4ExpHttpServer::run() {
 
         uint64_t rng = parse_request_seed(body, rid * 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(std::time(nullptr)));
         const std::string msg_id = make_anthropic_msg_id(rid);
-        const std::string model_out = body.value("model", cfg_.model_id);
+        const std::string model_out = http_common::json_string_or(body, "model", cfg_.model_id);
         const std::string forced_prefix = tc_spec.forced_prefix();
         const bool tools_enabled = eff_tools.is_array() && !eff_tools.empty();
 

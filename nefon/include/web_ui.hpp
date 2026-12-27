@@ -2288,6 +2288,7 @@ async function sendMessage(){
         model: modelId || 'default',
         messages: msgsPayload,
         stream: true,
+        stream_options: { include_usage: true },
         temperature: parseFloat(document.getElementById('opt-temp').value) || 0,
         top_p: parseFloat(document.getElementById('opt-topp').value) || 0.95,
         max_tokens: parseInt(document.getElementById('opt-max').value, 10) || 4096

@@ -606,14 +606,14 @@ void convert_anthropic_request(
     disable_thinking = false;
     req_think_budget = -1;
     if (body.contains("thinking") && body["thinking"].is_object()) {
-        const std::string ttype = body["thinking"].value("type", "enabled");
+        const std::string ttype = http_common::json_string_or(body["thinking"], "type", "enabled");
         if (ttype == "disabled") {
             disable_thinking = true;
         } else if (body["thinking"].contains("budget_tokens") && body["thinking"]["budget_tokens"].is_number_integer()) {
             req_think_budget = body["thinking"]["budget_tokens"].get<int>();
         }
     }
-    effort = body.value("reasoning_effort", disable_thinking ? "none" : "high");
+    effort = http_common::json_string_or(body, "reasoning_effort", disable_thinking ? "none" : "high");
 }
 
 struct Inkling2ToolChoice {
@@ -3318,22 +3318,22 @@ void Inkling2HttpServer::run() {
         const bool disable_thinking =
             body.contains("enable_thinking") && body["enable_thinking"].is_boolean() &&
             !body["enable_thinking"].get<bool>();
-        std::string effort = body.value("reasoning_effort", disable_thinking ? "none" : "high");
+        std::string effort = http_common::json_string_or(body, "reasoning_effort", disable_thinking ? "none" : "high");
 
         Inkling2GenParams params;
-        params.temperature = body.value("temperature", 0.0f);
-        params.top_p = body.value("top_p", 0.95f);
-        params.top_k = body.value("top_k", 40);
-        const int req_max = body.contains("max_completion_tokens")
-            ? body.value("max_completion_tokens", cfg_.default_max_tokens)
-            : body.value("max_tokens", cfg_.default_max_tokens);
+        params.temperature = http_common::json_float_or(body, "temperature", 0.0f);
+        params.top_p = http_common::json_float_or(body, "top_p", 0.95f);
+        params.top_k = http_common::json_int_or(body, "top_k", 40);
+        const int req_max = (body.contains("max_completion_tokens") && body["max_completion_tokens"].is_number_integer())
+            ? body["max_completion_tokens"].get<int>()
+            : http_common::json_int_or(body, "max_tokens", cfg_.default_max_tokens);
         params.max_tokens = std::min(req_max, cfg_.cap_max_tokens);
         params.stop_sequences = parse_stop_sequences(body, "stop");
-        const int req_think_budget = body.contains("think_budget")
-            ? body.value("think_budget", -1)
-            : body.value("thinking_budget", -1);
+        const int req_think_budget = (body.contains("think_budget") && body["think_budget"].is_number_integer())
+            ? body["think_budget"].get<int>()
+            : http_common::json_int_or(body, "thinking_budget", -1);
         params.think_budget = resolve_think_budget(req_think_budget, effort, params.max_tokens, disable_thinking);
-        const bool stream = body.value("stream", false);
+        const bool stream = http_common::json_bool_or(body, "stream", false);
 
         const bool force_tool = (tc.kind == Inkling2ToolChoice::Kind::Required ||
                                  (tc.kind == Inkling2ToolChoice::Kind::Named && !tc.name.empty())) &&
@@ -3559,13 +3559,13 @@ void Inkling2HttpServer::run() {
         }
 
         Inkling2GenParams params;
-        params.temperature = body.value("temperature", 0.0f);
-        params.top_p = body.value("top_p", 0.95f);
-        params.top_k = body.value("top_k", 40);
-        params.max_tokens = std::min(body.value("max_tokens", cfg_.default_max_tokens), cfg_.cap_max_tokens);
+        params.temperature = http_common::json_float_or(body, "temperature", 0.0f);
+        params.top_p = http_common::json_float_or(body, "top_p", 0.95f);
+        params.top_k = http_common::json_int_or(body, "top_k", 40);
+        params.max_tokens = std::min(http_common::json_int_or(body, "max_tokens", cfg_.default_max_tokens), cfg_.cap_max_tokens);
         params.stop_sequences = parse_stop_sequences(body, "stop_sequences");
         params.think_budget = resolve_think_budget(req_think_budget, effort, params.max_tokens, disable_thinking);
-        const bool stream = body.value("stream", false);
+        const bool stream = http_common::json_bool_or(body, "stream", false);
 
         const bool force_tool = (tc.kind == Inkling2ToolChoice::Kind::Required ||
                                  (tc.kind == Inkling2ToolChoice::Kind::Named && !tc.name.empty())) &&
