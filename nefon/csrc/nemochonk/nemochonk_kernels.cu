@@ -21362,7 +21362,8 @@ void launch_dsa_idx_score_topk_stream_impl(
     bool already_flushed,
     const int32_t* d_row_lens = nullptr,
     const DsaSidPruneView* sid_prune = nullptr,
-    int sid_prune_tile0 = 0)
+    int sid_prune_tile0 = 0,
+    const DsaIdxSlabSource* slab_src = nullptr)
 {
     constexpr bool kBf16Out = (sizeof(ScoreT) == 2);
     if (M <= 0) return;
@@ -21558,18 +21559,27 @@ void launch_dsa_idx_score_topk_stream_impl(
     // plus the tail of d_scores_scratch and sizes B_K dynamically so M <= 512 completes in a
     // single idx_k sweep (eliminates the old M_group=320 -> 320+192 double sweep!).
     const int total_pos_ko = past_len + M;
-    const bool idx_k_in_host_mem = is_ptr_host_memory(idx_k_cache_bytes);
+    const bool ko_slab = (slab_src != nullptr && slab_src->slab_base != nullptr &&
+                         slab_src->slab_rows > 0 && slab_src->row_bytes > 0 &&
+                         slab_src->total_rows >= total_pos_ko);
+    const bool idx_k_in_host_mem = !ko_slab && is_ptr_host_memory(idx_k_cache_bytes);
     bool skip_ko_for_k2 = false;
 #if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
-    skip_ko_for_k2 = opus_k2::opus_k2_env_enabled() && (key_outer_mode != 2) &&
+    skip_ko_for_k2 = !ko_slab && opus_k2::opus_k2_env_enabled() && (key_outer_mode != 2) &&
                      !idx_k_in_host_mem &&
                      idx_int4 && idx_d == 128 && idx_h == 4 && d_row_lens == nullptr &&
                      (total_pos_ko > topk * 2) && (scores_buf_bytes >= opus_k2::kMaxScratchBytes);
 #endif
-    const bool ko_eligible = !skip_ko_for_k2 &&
+    const bool ko_eligible = ko_slab || (!skip_ko_for_k2 &&
         ((key_outer_mode == 2) ||
          (key_outer_mode == 1 && (total_pos_ko >= 262144 || idx_k_in_host_mem)) ||
-         (ko_unset && idx_k_in_host_mem));
+         (ko_unset && idx_k_in_host_mem)));
+    if (ko_slab && (M < 128 || total_pos_ko <= kKeyOuterBK || topk <= 0 ||
+                    topk > DSA_STREAM_MAX_K_PUBLIC || d_row_lens != nullptr)) {
+        // W50 GSK: the slab contract is only implemented by the Key-Outer loop below; never fall through
+        // to a single-buffer scan that would silently see slab 0 only.
+        throw std::runtime_error("launch_dsa_idx_score_topk_stream_impl: GSK slab source requires the Key-Outer loop (M >= 128, total_pos > 16384, 0 < topk <= max, d_row_lens == nullptr)");
+    }
     if (ko_eligible && M >= 128 && total_pos_ko > kKeyOuterBK &&
         topk > 0 && topk <= DSA_STREAM_MAX_K_PUBLIC && d_row_lens == nullptr) {
         static std::atomic<bool> w49_host_ko_logged{false};
@@ -21672,13 +21682,38 @@ void launch_dsa_idx_score_topk_stream_impl(
                     const int g_end = std::min(g_off + M_group, M);
                     const int max_seq_g = past_len + g_end;
                     int chunk_idx = 0;
-                    for (int k_start = 0; k_start < max_seq_g; k_start += ko_bk, ++chunk_idx) {
+                    int cur_slab = -1;   // W50 GSK: slab currently bound to idx_k_cache_bytes (-1 = none)
+                    for (int k_start = 0, k_end_g = 0; k_start < max_seq_g; k_start = k_end_g, ++chunk_idx) {
 #if defined(__HIP_PLATFORM_AMD__)
                         if (sync_each_chunk && chunk_idx > 0) {
                             maybe_sync_dsa_idx_amd(stream, M_Q, kBf16Out ? "launch_dsa_idx_score_topk_stream_bf16_ko" : "launch_dsa_idx_score_topk_stream_ko");
                         }
 #endif
-                        const int k_end_g = std::min(k_start + ko_bk, max_seq_g);
+                        k_end_g = std::min(k_start + ko_bk, max_seq_g);
+                        if (ko_slab) {
+                            // W50 GSK: stage slab s (host memcpy into a device-mapped slice, done before this
+                            // call returns), then bias the base so absolute rows keep their ids. Rows < s*slab_rows
+                            // are never dereferenced because every chunk starts at k_start >= s*slab_rows.
+                            const int s = k_start / slab_src->slab_rows;
+                            if (s != cur_slab) {
+                                cur_slab = s;
+                                const uint8_t* slab_dev = slab_src->slab_base(slab_src->ctx, s);
+                                const uintptr_t off_rows = static_cast<uintptr_t>(s) * static_cast<uintptr_t>(slab_src->slab_rows);
+                                const uintptr_t off_bytes = off_rows * static_cast<uintptr_t>(slab_src->row_bytes);
+                                const uintptr_t dev_addr = reinterpret_cast<uintptr_t>(slab_dev);
+                                if (slab_dev == nullptr || dev_addr < off_bytes || dev_addr - off_bytes < 4096ULL) {
+                                    throw std::runtime_error("launch_dsa_idx_score_topk_stream_impl: GSK slab_base returned an unusable device pointer");
+                                }
+                                idx_k_cache_bytes = reinterpret_cast<const uint8_t*>(dev_addr - off_bytes);
+                            }
+                            const int64_t slab_hi64 = std::min<int64_t>(
+                                (static_cast<int64_t>(s) + 1) * static_cast<int64_t>(slab_src->slab_rows),
+                                static_cast<int64_t>(slab_src->total_rows));
+                            k_end_g = static_cast<int>(std::min<int64_t>(k_end_g, slab_hi64));   // never cross a slab boundary
+                            if (k_end_g <= k_start) {
+                                throw std::runtime_error("launch_dsa_idx_score_topk_stream_impl: GSK chunk made zero progress");
+                            }
+                        }
                         for (int off = g_off; off < g_end; off += M_Q) {
                             const int sm = std::min(M_Q, g_end - off);
                             const int past_q = past_len + off;
@@ -21741,7 +21776,13 @@ void launch_dsa_idx_score_topk_stream_impl(
                         }
                     }
                 }
+                if (ko_slab && slab_src->slab_done != nullptr) {
+                    slab_src->slab_done(slab_src->ctx, stream);   // W50 GSK: all slice-reading kernels are enqueued
+                }
                 return;
+            }
+            if (ko_slab) {
+                throw std::runtime_error("launch_dsa_idx_score_topk_stream_impl: GSK slab source given but the Key-Outer loop is unavailable (no DsaFastScratch)");
             }
         }
     }
@@ -21933,12 +21974,13 @@ void launch_dsa_idx_score_topk_stream(
     bool already_flushed,
     const int32_t* d_row_lens,
     const DsaSidPruneView* sid_prune,
-    int sid_prune_tile0)
+    int sid_prune_tile0,
+    const DsaIdxSlabSource* slab_src)
 {
     launch_dsa_idx_score_topk_stream_impl<float>(
         iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, scores_buf_bytes,
         d_topk_idx, d_topk_counts, past_len, M, idx_h, idx_d, topk,
-        stream, idx_int4, already_flushed, d_row_lens, sid_prune, sid_prune_tile0);
+        stream, idx_int4, already_flushed, d_row_lens, sid_prune, sid_prune_tile0, slab_src);
 }
 
 void launch_dsa_idx_score_topk_stream_bf16(
@@ -21955,12 +21997,13 @@ void launch_dsa_idx_score_topk_stream_bf16(
     bool already_flushed,
     const int32_t* d_row_lens,
     const DsaSidPruneView* sid_prune,
-    int sid_prune_tile0)
+    int sid_prune_tile0,
+    const DsaIdxSlabSource* slab_src)
 {
     launch_dsa_idx_score_topk_stream_impl<uint16_t>(
         iq, iw_scaled, idx_k_cache_bytes, d_scores_bf16_scratch, scores_buf_bytes,
         d_topk_idx, d_topk_counts, past_len, M, idx_h, idx_d, topk,
-        stream, idx_int4, already_flushed, d_row_lens, sid_prune, sid_prune_tile0);
+        stream, idx_int4, already_flushed, d_row_lens, sid_prune, sid_prune_tile0, slab_src);
 }
 
 void launch_dsa_idx_score_topk_stream_dpos(

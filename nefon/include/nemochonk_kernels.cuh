@@ -949,6 +949,22 @@ struct DsaSidPruneView {
     }
 };
 
+// W50 GSK: Key-Outer prefill scan over an UNPINNED (DDR5) idx layer, staged slab-by-slab through
+// device-mapped pinned memory (0 B extra VRAM / pinned). For slab s (rows [s*slab_rows,
+// min((s+1)*slab_rows, total_rows))) slab_base() makes the slab GPU-readable and returns its DEVICE
+// base; the launcher biases the base by -s*slab_rows*row_bytes so every scorer (i4-WMMA, K2 dense,
+// scalar) keeps addressing keys by ABSOLUTE row j and the emitted Top-K ids stay absolute. Rows below
+// the slab are never dereferenced (j >= k_start >= s*slab_rows). A slab boundary is just another key
+// chunk boundary for the running-list merge. slab_done() runs once after the last kernel of the call
+// was enqueued on `stream` (event bookkeeping for slice reuse across calls).
+struct DsaIdxSlabSource {
+    void*          ctx        = nullptr;
+    const uint8_t* (*slab_base)(void* ctx, int slab_idx) noexcept = nullptr;
+    void           (*slab_done)(void* ctx, cudaStream_t stream) noexcept = nullptr;
+    int            slab_rows  = 0;     // rows per slab
+    int            total_rows = 0;     // prefix extent to cover (past_len + M)
+    int            row_bytes  = 72;    // dsa_idx_k_row_bytes_i4(128)
+};
 void launch_dsa_idx_score_topk_stream(
     const float* iq,
     const float* iw_scaled,
@@ -963,7 +979,8 @@ void launch_dsa_idx_score_topk_stream(
     bool already_flushed = false,
     const int32_t* d_row_lens = nullptr,
     const DsaSidPruneView* sid_prune = nullptr,
-    int sid_prune_tile0 = 0);
+    int sid_prune_tile0 = 0,
+    const DsaIdxSlabSource* slab_src = nullptr);
 
 void launch_dsa_idx_score_topk_stream_bf16(
     const float* iq,
@@ -979,7 +996,8 @@ void launch_dsa_idx_score_topk_stream_bf16(
     bool already_flushed = false,
     const int32_t* d_row_lens = nullptr,
     const DsaSidPruneView* sid_prune = nullptr,
-    int sid_prune_tile0 = 0);
+    int sid_prune_tile0 = 0,
+    const DsaIdxSlabSource* slab_src = nullptr);
 
 void launch_dsa_idx_score_topk_stream_dpos(
     const float* iq,

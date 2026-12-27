@@ -328,6 +328,15 @@ struct NemoChonkEngine::CpuMqaState {
     int idx_bounce_per_layer_rows = 0;
     int idx_bounce_num_layers = 0;
     std::vector<int> pageable_idx_bounce_valid_rows_;
+    // W50 GSK: persistent per-slice done events + per-call slab tags (0 B extra VRAM/pinned).
+    std::vector<cudaEvent_t> ev_gsk_slice_done;
+    std::vector<uint8_t> gsk_slice_armed;
+    std::vector<const uint8_t*> gsk_slot_layer;
+    std::vector<int> gsk_slot_slab;
+    std::vector<int> gsk_slot_rows_valid;
+    uint64_t gsk_calls = 0;
+    uint64_t gsk_slabs_staged = 0;
+    bool gsk_logged_active = false;
     // Avx512SidIndexer keeps per-query scratch (seed_scores_, thread_heaps_, tau_global_, job slot) in
     // members, so one instance must never serve two queries at once. Multi-row pageable DSA steps that
     // fan rows out over gather_pool use one single-threaded indexer per pool thread instead.
@@ -375,7 +384,39 @@ struct NemoChonkEngine::CpuMqaState {
             }
         }
     }
+    void ensure_gsk_state() {
+        const size_t n = static_cast<size_t>(std::max(0, idx_bounce_num_layers));
+        if (ev_gsk_slice_done.size() != n) {
+            release_gsk_events();
+            ev_gsk_slice_done.assign(n, nullptr);
+            gsk_slice_armed.assign(n, 0u);
+            gsk_slot_layer.assign(n, nullptr);
+            gsk_slot_slab.assign(n, -1);
+            gsk_slot_rows_valid.assign(n, 0);
+        }
+        for (size_t i = 0; i < n; ++i) {
+            if (!ev_gsk_slice_done[i]) {
+                HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_gsk_slice_done[i], cudaEventDisableTiming));
+            }
+        }
+    }
+    void reset_gsk_slab_tags() noexcept {
+        std::fill(gsk_slot_layer.begin(), gsk_slot_layer.end(), nullptr);
+        std::fill(gsk_slot_slab.begin(), gsk_slot_slab.end(), -1);
+        std::fill(gsk_slot_rows_valid.begin(), gsk_slot_rows_valid.end(), 0);
+    }
+    void release_gsk_events() noexcept {
+        for (cudaEvent_t ev : ev_gsk_slice_done) {
+            if (ev) (void)cudaEventDestroy(ev);
+        }
+        ev_gsk_slice_done.clear();
+        gsk_slice_armed.clear();
+        gsk_slot_layer.clear();
+        gsk_slot_slab.clear();
+        gsk_slot_rows_valid.clear();
+    }
     void release_idx_layer_bounces() noexcept {
+        release_gsk_events();
         if (h_idx_layer_bounces) {
             (void)cudaFreeHost(h_idx_layer_bounces);
             h_idx_layer_bounces = nullptr;
@@ -388,6 +429,7 @@ struct NemoChonkEngine::CpuMqaState {
     }
     void reset_idx_bounce_valid() noexcept {
         std::fill(pageable_idx_bounce_valid_rows_.begin(), pageable_idx_bounce_valid_rows_.end(), 0);
+        reset_gsk_slab_tags();
     }
     uint8_t* h_idx_layer_slice(int idx_o) const noexcept {
         return (h_idx_layer_bounces && idx_o >= 0 && idx_o < idx_bounce_num_layers)
@@ -418,6 +460,97 @@ struct NemoChonkEngine::CpuMqaState {
 };
 
 namespace {
+
+// W50 GSK: per-call slab staging adapter over CpuMqaState's idle 16 MiB/layer pinned slices.
+// Reuses staged slabs across the M_group sweeps within a single call, and serializes cross-layer /
+// wrap-around slice reuse with persistent per-slice cudaEvents (zero races, 0 B extra VRAM/pinned).
+struct GskSlabCtx {
+    const uint8_t* h_layer = nullptr;
+    uint8_t* h_slices = nullptr;
+    uint8_t* d_slices = nullptr;
+    size_t slice_bytes = 0;
+    size_t row_bytes = 72;
+    int slice_rows = 0;
+    int n_slices = 0;
+    int total_rows = 0;
+    cudaStream_t compute_stream = nullptr;
+    cudaEvent_t* ev_done = nullptr;
+    uint8_t* armed = nullptr;
+    const uint8_t** slot_layer = nullptr;
+    int* slot_slab = nullptr;
+    int* slot_rows_valid = nullptr;
+    int active_slot = -1;
+    uint64_t slabs_staged = 0;
+    cudaError_t last_err = cudaSuccess;
+
+    static void record_active(GskSlabCtx* c, cudaStream_t stream) noexcept {
+        if (!c || c->active_slot < 0) return;
+        const int prev = c->active_slot;
+        c->active_slot = -1;
+        if (c->ev_done && c->ev_done[prev]) {
+            const cudaError_t err = cudaEventRecord(c->ev_done[prev], stream ? stream : c->compute_stream);
+            if (err != cudaSuccess) {
+                if (c->last_err == cudaSuccess) c->last_err = err;
+            } else if (c->armed) {
+                c->armed[prev] = 1u;
+            }
+        }
+    }
+    ~GskSlabCtx() { record_active(this, compute_stream); }
+};
+
+static const uint8_t* gsk_slab_base(void* raw, int s) noexcept {
+    auto* c = static_cast<GskSlabCtx*>(raw);
+    if (!c || !c->h_layer || !c->h_slices || !c->d_slices ||
+        c->n_slices < 2 || c->slice_rows <= 0 || c->row_bytes == 0 || s < 0) {
+        return nullptr;
+    }
+    GskSlabCtx::record_active(c, c->compute_stream);
+    if (c->last_err != cudaSuccess) return nullptr;
+
+    const int64_t r0_64 = static_cast<int64_t>(s) * static_cast<int64_t>(c->slice_rows);
+    if (r0_64 < 0 || r0_64 >= static_cast<int64_t>(c->total_rows)) return nullptr;
+    const int need_rows = static_cast<int>(
+        std::min<int64_t>(c->slice_rows, static_cast<int64_t>(c->total_rows) - r0_64));
+    if (need_rows <= 0) return nullptr;
+
+    const int slot = s % c->n_slices;
+    if (c->slot_layer[slot] == c->h_layer &&
+        c->slot_slab[slot] == s &&
+        c->slot_rows_valid[slot] == need_rows) {
+        c->active_slot = slot;
+        return c->d_slices + static_cast<size_t>(slot) * c->slice_bytes;
+    }
+
+    if (c->armed[slot] && c->ev_done[slot]) {
+        const cudaError_t err = cudaEventSynchronize(c->ev_done[slot]);
+        if (err != cudaSuccess) {
+            if (c->last_err == cudaSuccess) c->last_err = err;
+            return nullptr;
+        }
+        c->armed[slot] = 0u;
+    }
+    c->slot_layer[slot] = nullptr;
+    c->slot_slab[slot] = -1;
+    c->slot_rows_valid[slot] = 0;
+
+    std::memcpy(
+        c->h_slices + static_cast<size_t>(slot) * c->slice_bytes,
+        c->h_layer + static_cast<size_t>(r0_64) * c->row_bytes,
+        static_cast<size_t>(need_rows) * c->row_bytes);
+    std::atomic_thread_fence(std::memory_order_release);
+
+    c->slot_layer[slot] = c->h_layer;
+    c->slot_slab[slot] = s;
+    c->slot_rows_valid[slot] = need_rows;
+    c->active_slot = slot;
+    ++c->slabs_staged;
+    return c->d_slices + static_cast<size_t>(slot) * c->slice_bytes;
+}
+
+static void gsk_slab_done(void* raw, cudaStream_t stream) noexcept {
+    GskSlabCtx::record_active(static_cast<GskSlabCtx*>(raw), stream);
+}
 
 // SpectralShift GDP-H3 (Core v7 512E-QAD: 32 GDP layers x 24 V-heads) additive A_log fold-in
 // deltas copied verbatim from nemochonk_spectral_shift_gdp_h3.hpp (A_log_cal = A_log + delta_A_log).
@@ -19258,9 +19391,46 @@ void NemoChonkEngine::run_mixer(
                 }
             }
 
+            static const bool env_gpu_slab_ko = resolve_bool_env("NEFON_8M_GPU_SLAB_KO", true);
+            const int gsk_slab_rows = (cpu_mqa_state_ && cpu_mqa_state_->idx_bounce_per_layer_rows >= 512)
+                ? ((cpu_mqa_state_->idx_bounce_per_layer_rows / 512) * 512)
+                : 0;
+            const bool use_slab_ko_here =
+                env_gpu_slab_ko &&
+                pageable_8m_runtime_active() &&
+                idx_pageable &&
+                !pageable_stride_reuse &&
+                !pageable_stride_retrieve &&
+                (d_batch_pkt == nullptr) &&
+                (M >= 128) &&
+                spec.use_sparse &&
+                (total_pos > cfg_.dsa_topk) &&
+                (total_pos > 16384) &&
+                (total_pos > pageable_idx_bounce_rows_) &&
+                !idx_use_layer_bounce &&
+                (total_pos > idx_layer_bounce_rows) &&
+                idx_int4_ &&
+                (idx_h == 4) &&
+                (idx_d == 128) &&
+                (dsa_idx_k_row_bytes_ == 72ULL) &&
+                (cfg_.dsa_topk > 0) &&
+                (cfg_.dsa_topk <= DSA_STREAM_MAX_K_PUBLIC) &&
+                stream_idx_state_.enabled &&
+                (stream_idx_state_.scores_buf_bytes >= (2ULL << 20)) &&
+                (d_idx_scores_ != nullptr) &&
+                (d_idx_topk_ != nullptr) &&
+                (d_idx_counts_ != nullptr) &&
+                (cpu_mqa_state_ != nullptr) &&
+                (cpu_mqa_state_->h_idx_layer_bounces != nullptr) &&
+                (cpu_mqa_state_->d_idx_layer_bounces != nullptr) &&
+                (cpu_mqa_state_->idx_bounce_num_layers >= 2) &&
+                (gsk_slab_rows >= 512) &&
+                (static_cast<size_t>(gsk_slab_rows) * dsa_idx_k_row_bytes_ <= cpu_mqa_state_->idx_bounce_per_layer_bytes) &&
+                (h_idx_layer != nullptr);
             const bool cpu_idx_needed_for_pos =
-                (idx_pageable && total_pos > pageable_idx_bounce_rows_) ||
-                ((M <= 16) && (total_pos >= dsa_idx_cpu_min_pos_));
+                !use_slab_ko_here &&
+                ((idx_pageable && total_pos > pageable_idx_bounce_rows_) ||
+                 ((M <= 16) && (total_pos >= dsa_idx_cpu_min_pos_)));
             const bool use_cpu_idx_here =
                 !pageable_stride_reuse &&
                 spec.use_sparse &&
@@ -19818,9 +19988,11 @@ void NemoChonkEngine::run_mixer(
                     }
                 }
             } else if (!pageable_stride_reuse && spec.use_sparse && total_pos > cfg_.dsa_topk) {
-                // Fallback when avx512_idx is disabled: stage through pinned bounce buffer if it fits.
+                // Fallback when avx512_idx is disabled, or W50 GSK post-spill slab Key-Outer prefill.
                 const uint8_t* scorer_idx_ptr = idx_k_cache;
-                if (idx_pageable) {
+                if (use_slab_ko_here) {
+                    scorer_idx_ptr = nullptr;
+                } else if (idx_pageable) {
                     if (idx_use_layer_bounce) {
                         // Fast path: rows [0..past_len) are already persistent in this layer's pinned slice,
                         // and rows [past_len..total_pos) were just quant-stored directly into it.
@@ -19845,7 +20017,60 @@ void NemoChonkEngine::run_mixer(
                     }
                 }
                 const EngineStreamIndexState si_state = stream_idx_state_;
-                if (si_state.enabled && dsa_idx_bf16_fused_) {
+                if (use_slab_ko_here) {
+                    if (!dsa_read_only && mflashkv_enabled_ && pageable_8m_runtime_active() && spec.use_sparse) {
+                        mflashkv_build_layer_pages(qo, idx_o, past_len, total_pos, 0,
+                                                   static_cast<int>(kv_row_offset_));
+                    }
+                    cpu_mqa_state_->ensure_gsk_state();
+                    // Slices are about to be repurposed as a slab ring; clear cached single-layer validity
+                    // and per-call slab tags (persistent per-slice done events remain armed for GPU safety).
+                    cpu_mqa_state_->reset_idx_bounce_valid();
+                    if (!cpu_mqa_state_->gsk_logged_active) {
+                        cpu_mqa_state_->gsk_logged_active = true;
+                        std::fprintf(stderr,
+                            "[nemochonk] W50 GSK: GPU slab Key-Outer prefill ACTIVE (slab_rows=%d, slices=%d, row_bytes=%zu)\n",
+                            gsk_slab_rows, cpu_mqa_state_->idx_bounce_num_layers, dsa_idx_k_row_bytes_);
+                    }
+                    GskSlabCtx gsk{};
+                    gsk.h_layer = h_idx_layer;
+                    gsk.h_slices = cpu_mqa_state_->h_idx_layer_bounces;
+                    gsk.d_slices = cpu_mqa_state_->d_idx_layer_bounces;
+                    gsk.slice_bytes = cpu_mqa_state_->idx_bounce_per_layer_bytes;
+                    gsk.row_bytes = dsa_idx_k_row_bytes_;
+                    gsk.slice_rows = gsk_slab_rows;
+                    gsk.n_slices = cpu_mqa_state_->idx_bounce_num_layers;
+                    gsk.total_rows = total_pos;
+                    gsk.compute_stream = stream_;
+                    gsk.ev_done = cpu_mqa_state_->ev_gsk_slice_done.data();
+                    gsk.armed = cpu_mqa_state_->gsk_slice_armed.data();
+                    gsk.slot_layer = cpu_mqa_state_->gsk_slot_layer.data();
+                    gsk.slot_slab = cpu_mqa_state_->gsk_slot_slab.data();
+                    gsk.slot_rows_valid = cpu_mqa_state_->gsk_slot_rows_valid.data();
+                    DsaIdxSlabSource gsk_src{
+                        &gsk, &gsk_slab_base, &gsk_slab_done,
+                        gsk.slice_rows, gsk.total_rows, static_cast<int>(gsk.row_bytes)};
+                    if (dsa_idx_bf16_fused_) {
+                        launch_dsa_idx_score_topk_stream_bf16(
+                            d_idx_q_, d_idx_w_scaled_, nullptr,
+                            reinterpret_cast<uint16_t*>(d_idx_scores_), si_state.scores_buf_bytes,
+                            d_idx_topk_, d_idx_counts_,
+                            past_len, idx_m_q, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_,
+                            /*already_flushed=*/false, nullptr, nullptr, 0, &gsk_src);
+                    } else {
+                        launch_dsa_idx_score_topk_stream(
+                            d_idx_q_, d_idx_w_scaled_, nullptr,
+                            d_idx_scores_, si_state.scores_buf_bytes,
+                            d_idx_topk_, d_idx_counts_,
+                            past_len, idx_m_q, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_,
+                            /*already_flushed=*/false, nullptr, nullptr, 0, &gsk_src);
+                    }
+                    if (gsk.last_err != cudaSuccess) {
+                        HF_CUDA_CHECK(gsk.last_err);
+                    }
+                    ++cpu_mqa_state_->gsk_calls;
+                    cpu_mqa_state_->gsk_slabs_staged += gsk.slabs_staged;
+                } else if (si_state.enabled && dsa_idx_bf16_fused_) {
                     launch_dsa_idx_score_topk_stream_bf16(
                         d_idx_q_, d_idx_w_scaled_, scorer_idx_ptr,
                         reinterpret_cast<uint16_t*>(d_idx_scores_), si_state.scores_buf_bytes,
