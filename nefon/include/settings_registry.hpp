@@ -814,6 +814,8 @@ inline const std::vector<Spec>& registry() {
                        "MTP draft steps per chained graph (default 1; 0 = up to 3, all when spec_min <= 0; NEFON_MTP_CHAIN_AUTO=1 = min(6, max_spec_k))"),
         detail::mk_bool("NEFON_GDP_WY_WMMA_C16", "0",
                         "W8-10: opt-in Split-FP16-3 Block-WY WMMA C*=16 GDP-H3 prefill kernel for M>=32, M%16==0 (default 0)"),
+        detail::mk_bool("NEFON_GDP_WY_AFFINE_SCAN", "0",
+                        "Sprint-3A: opt-in GDP-H3 C16 affine prefix scan for WY WMMA calls with M>4096 (default 0)"),
         detail::mk_bool("NEFON_DSA_KEY_OUTER", "0",
                         "Opt-in key-outer tiled DSA StreamIndex prefill scorer (default 0)"),
         detail::mk_bool("NEFON_DSA_IDX_CPU_AVX512", "0",
