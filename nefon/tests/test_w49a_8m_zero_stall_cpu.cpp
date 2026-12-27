@@ -1,7 +1,6 @@
 // Standalone pure-CPU unit test for Wave-49A (0% GPU, no CUDA required).
 // Build & run:
-//   g++ -O2 -std=c++20 -Wall -Wextra -pthread -Inefon/include \
-//       nefon/tests/test_w49a_8m_zero_stall_cpu.cpp -o /tmp/test_w49a && /tmp/test_w49a
+//   g++ -O2 -std=c++20 -Wall -Wextra -pthread -Inefon/include nefon/tests/test_w49a_8m_zero_stall_cpu.cpp -o /tmp/test_w49a
 
 #include "nemochonk_mflashkv.hpp"
 
@@ -98,6 +97,26 @@ static void test_two_tier_state_machine() {
                "2-tier falls back to pure pageable when <64K fits");
     }
 
+    // At each exact budget the rung fits, one byte less must step down.
+    {
+        mf::TwoTierHotStateMachine sm;
+        const int rows[] = {524288, 393216, 262144, 131072, 65536, 0};
+        for (int i = 0; rows[i]; ++i) {
+            const size_t arena = kReserve + 8 * kIdxRow * rows[i];
+            const size_t pinned = kPinnedCap - 8 * kKvRow * rows[i];
+            auto choose = [&](size_t free, size_t used) {
+                return sm.arm(k8M, 524288, free, kReserve, kIdxRow, kKvRow, 8, 8, used, kPinnedCap, false);
+            };
+            expect(choose(arena, pinned) == rows[i], "exact arena and pinned budgets fit");
+            expect(choose(arena - 1, pinned) == rows[i + 1], "one byte short in arena");
+            expect(choose(arena, pinned + 1) == rows[i + 1], "one byte short in pinned budget");
+        }
+        expect(sm.arm(k8M, 327680, 2ULL << 30, kReserve, kIdxRow, kKvRow, 8, 8,
+                      kPinnedBase, kPinnedCap, false) == 327680, "honor intermediate opt-in");
+        expect(sm.arm(k8M, 524288, 2ULL << 30, kReserve, kIdxRow, kKvRow, 8, 8,
+                      SIZE_MAX, kPinnedCap, false) == 0, "pinned budget cannot wrap");
+    }
+
     // 4. Pinned-host cap step-down.
     {
         mf::TwoTierHotStateMachine sm;
@@ -149,6 +168,51 @@ static void test_two_tier_state_machine() {
         }
         expect(ok, "2-tier spill KV copy is bit-exact across layers");
     }
+}
+
+static void test_shorter_second_spill() {
+    mf::TwoTierHotStateMachine sm;
+    const int limit = sm.arm(8388608, 262144, 2ULL << 30, 920ULL << 20, 72, 256,
+                             8, 8, 0, 6ULL << 30, false);
+    expect(limit == 262144, "rearm fixture has a hot tier");
+    expect(sm.prefill_step(limit, limit - 8191, 8192) == 8191, "clip before alignment");
+    expect(sm.prefill_step(limit, limit - 1, 8192) == 1, "last hot row uses forward_chunk");
+    expect(sm.prefill_step(limit, limit - 512, 128) == 128, "respect earlier snapshot");
+    expect(sm.prefill_step(limit, limit, 8192) == 8192, "make progress at the spill boundary");
+
+    mf::MFlashClockPageCache cache(4);
+    mf::MFlashLookaheadPredictor predictor;
+    mf::MFlashPageIndex index(4);
+    std::vector<int32_t> built{4};
+    std::vector<uint8_t> has_query{1};
+    const auto reused = mf::make_slot_page_key(0, 0, 0);
+    const auto tail = mf::make_slot_page_key(0, 0, 3);
+    float q[4 * mf::kIndexDim] = {1.0f}, w[4] = {1.0f};
+    float high[mf::kIndexDim] = {10.0f};
+    sm.mark_spilled();
+    index.set_from_f32(3, high);
+    cache.reserve_slot(reused, false);
+    cache.reserve_slot(tail, false);
+    predictor.record_actual_query(0, high);
+    mf::reset_sequence_pages(cache, predictor, built, has_query);
+    expect(sm.on_reset() && !sm.needs_spill(limit) && sm.needs_spill(limit + 1), "reset rearms boundary");
+    float blended[mf::kIndexDim]{};
+    predictor.blend_query(0, q, blended);
+    expect(!built[0] && !has_query[0] && blended[0] == 1.0f, "reset clears page and query history");
+    expect(cache.lookup_and_pin(tail) == mf::kInvalidSlot, "reset evicts old tail");
+    sm.mark_spilled();
+    bool hit = true;
+    const auto slot = cache.reserve_slot(reused, false, &hit);
+    expect(sm.spill_count == 2 && slot != mf::kInvalidSlot && !hit, "reused page requires fresh data");
+    index.set_from_f32(0, q);
+    built[0] = 1;
+    // A speculative tail can still be resident after rollback. It scores 10x
+    // higher, so filtering after top-1 would leave no valid page at all.
+    cache.reserve_slot(tail, false);
+    uint32_t winner = mf::kInvalidPageId;
+    const auto n = cache.reselect_in_cache_relu_4head(
+        0, 0, q, w, &index, 1, &winner, nullptr, 0.0f, nullptr, 0, nullptr, built[0]);
+    expect(n == 1 && winner == 0, "stale tail cannot displace live page in shorter second spill");
 }
 
 static void test_persistent_spin_pool() {
@@ -256,6 +320,7 @@ static void test_append_ring_order() {
 
 int main() {
     test_two_tier_state_machine();
+    test_shorter_second_spill();
     test_persistent_spin_pool();
     test_append_ring_order();
     std::printf("== test_w49a_8m_zero_stall_cpu: %d passed, %d failed ==\n", g_pass, g_fail);

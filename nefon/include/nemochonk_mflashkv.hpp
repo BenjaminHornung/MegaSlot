@@ -1453,7 +1453,8 @@ public:
         float radius_alpha = 0.10f,
         const uint32_t* prefetched_sorted_opt = nullptr,
         std::size_t n_prefetched = 0u,
-        std::size_t* out_rescued_opt = nullptr)
+        std::size_t* out_rescued_opt = nullptr,
+        std::size_t active_pages = std::numeric_limits<std::size_t>::max())
     {
         if (q4_real == nullptr || w4_real == nullptr || top_p == 0u || out_page_ids == nullptr) return 0u;
         std::array<QuantizedQuery128, 4u> qq{};
@@ -1482,6 +1483,12 @@ public:
             while (slot != kInvalidSlot) {
                 const SlotMeta& sm = slots_[slot];
                 const uint32_t pid = sm.key.page_id;
+                // Capacity is not validity. A shorter sequence or a verify rollback
+                // can leave high-scoring tail pages that would displace live top-P.
+                if (pid >= active_pages) {
+                    slot = sm.rl_next;
+                    continue;
+                }
                 float sc = 0.0f;
                 if (index_opt != nullptr && pid < index_opt->num_pages()) {
                     const uint8_t* c_ptr = index_opt->centroids_u8() + static_cast<std::size_t>(pid) * kIndexDim;
@@ -3143,8 +3150,18 @@ private:
 };
 
 // ============================================================================
-// Wave-49A: Pure-CPU 2-Tier Hot-VRAM (<=256K) -> Lazy-Spill 8M State Machine
+// Wave-49A: Pure-CPU 2-Tier Hot-VRAM (<=512K) -> Lazy-Spill 8M State Machine
 // ============================================================================
+// Single-sequence only. Call after draining lookahead and page I/O. Page keys
+// have no generation, so even pages below the new high-water mark must go.
+inline void reset_sequence_pages(MFlashClockPageCache& cache, MFlashLookaheadPredictor& predictor,
+                                 std::vector<int32_t>& built, std::vector<uint8_t>& has_query) {
+    cache.evict_request(0);
+    predictor.reset();
+    std::fill(built.begin(), built.end(), 0);
+    std::fill(has_query.begin(), has_query.end(), 0);
+}
+
 // Models pointer-swapping tier transitions independently of CUDA so unit tests
 // can exhaustively verify auto-step-down, spill trigger, rollback hysteresis,
 // slab-mode disable, and clean reset return to Hot-VRAM at 0% GPU.
@@ -3178,20 +3195,32 @@ struct TwoTierHotStateMachine {
             idx_row_bytes == 0u || kv_row_bytes == 0u) {
             return 0;
         }
-        int cand = (std::clamp(req_hot_tokens, 0, std::min(524288, max_seq_len)) / 256) * 256;
-        while (cand >= 65536) {
-            const size_t need_idx_vram  = static_cast<size_t>(n_idx_layers) * static_cast<size_t>(cand) * idx_row_bytes;
-            const size_t need_kv_pinned = static_cast<size_t>(n_dsa_layers) * static_cast<size_t>(cand) * kv_row_bytes;
-            if (need_idx_vram + reserve_step5_bytes <= arena_free_bytes &&
-                need_kv_pinned + pinned_already_bytes <= pinned_cap_bytes) {
+        if (arena_free_bytes < reserve_step5_bytes || pinned_already_bytes > pinned_cap_bytes) return 0;
+        const size_t idx_rows = (arena_free_bytes - reserve_step5_bytes) / idx_row_bytes / n_idx_layers;
+        const size_t kv_rows = (pinned_cap_bytes - pinned_already_bytes) / kv_row_bytes / n_dsa_layers;
+        // Honor explicit intermediate sizes (e.g. 327680) before descending the ladder.
+        for (int cand = (std::min(req_hot_tokens, 524288) / 256) * 256;
+             cand >= 65536; cand = next_smaller(cand)) {
+            if (static_cast<size_t>(cand) <= std::min(idx_rows, kv_rows)) {
                 hot_tokens = cand;
                 armed = true;
                 active = true;
                 return cand;
             }
-            cand = ((cand / 2) / 256) * 256;
         }
         return 0;
+    }
+
+    static int next_smaller(int rows) noexcept {
+        for (int rung : {393216, 262144, 131072, 65536})
+            if (rows > rung) return rung;
+        return 0;
+    }
+
+    // Clip before chunk alignment and last/logits/peek decisions. At the
+    // boundary the next nonempty step triggers the spill in the forward path.
+    static int prefill_step(int hot_limit, int past, int requested) noexcept {
+        return past < hot_limit ? std::min(requested, hot_limit - past) : requested;
     }
 
     bool pageable_runtime_active(bool longctx_8m_flag) const noexcept {

@@ -6968,15 +6968,45 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 resolve_int_env("NEFON_8M_HOT_VRAM_TIER_TOKENS", 0), 0, std::min(524288, max_seq_len_));
             mflashkv::TwoTierHotStateMachine sm{};
             const size_t reserve_for_step5 = (920ULL << 20);
-            const size_t arena_free_now =
-                (arena_.capacity() > arena_.used()) ? (arena_.capacity() - arena_.used()) : 0ULL;
+            const size_t idx_start = align_up(arena_.used(), 256);
+            const size_t arena_free_now = arena_.capacity() > idx_start ? arena_.capacity() - idx_start : 0;
+            // Leave room for at least 98% of routed experts in addition to Step 5.
+            // Mixed BPW: budget the largest ceil(.98*N) payloads, not an average.
+            size_t expert_reserve = 0;
+            if (req_hot >= 65536 && checkpoint_has_exl3) {
+                std::unordered_map<std::string_view, size_t> bytes;
+                for (const auto& [name, info] : st_.tensors()) {
+                    const auto tag = name.find(".experts.");
+                    if (tag == std::string::npos) continue;
+                    const auto end = name.find('.', tag + sizeof(".experts.") - 1);
+                    bytes[std::string_view(name).substr(0, end)] += info.nbytes;
+                }
+                std::vector<size_t> sizes;
+                sizes.reserve(bytes.size());
+                for (const auto& entry : bytes) sizes.push_back(align_up(entry.second, 256));
+                std::sort(sizes.begin(), sizes.end());
+                for (size_t j = sizes.size() / 50; j < sizes.size(); ++j)
+                    expert_reserve += sizes[j] + sizeof(Exl3MoeExpertDev);
+            }
+            const size_t mapped_embeddings = h_tok_emb_pinned_
+                ? st_.get_info("tok_embeddings.weight").nbytes : tok_emb_reg_bytes_;
             const size_t pinned_already =
-                pageable_kv_bounce_bytes_ + pageable_idx_bounce_bytes_ +
+                mapped_embeddings + pageable_kv_bounce_bytes_ + pageable_idx_bounce_bytes_ +
                 (cpu_mqa_state_ ? cpu_mqa_state_->total_idx_layer_bounce_bytes() : 0ULL) + (128ULL << 20);
-            const int cand_hot = sm.arm(
-                max_seq_len_, req_hot, arena_free_now, reserve_for_step5,
+            int cand_hot = sm.arm(
+                max_seq_len_, req_hot, arena_free_now - std::min(arena_free_now, expert_reserve), reserve_for_step5,
                 dsa_idx_k_row_bytes_, dsa_kv_row_bytes_, num_indexer_layers_, cfg_.num_dsa_layers,
                 pinned_already, kWsl2ZeroCopyCapBytes, batch_slab_mode_);
+            // Try mapped memory before committing any permanent arena space.
+            while (cand_hot > 0) {
+                const size_t bytes = size_t(cfg_.num_dsa_layers) * cand_hot * dsa_kv_row_bytes_;
+                const auto status = cudaHostAlloc(&h_dsa_kv_hot_, bytes, cudaHostAllocMapped);
+                if (status == cudaSuccess) break;
+                if (status != cudaErrorMemoryAllocation) HF_CUDA_CHECK(status);
+                (void)cudaGetLastError();
+                h_dsa_kv_hot_ = nullptr;
+                cand_hot = sm.next_smaller(cand_hot);
+            }
             if (cand_hot >= 65536) {
                 hot_vram_tier_tokens_ = cand_hot;
                 dsa_idx_k_hot_layer_bytes_ = size_t(cand_hot) * dsa_idx_k_row_bytes_;
@@ -6984,7 +7014,6 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 const size_t hot_idx_total = size_t(num_indexer_layers_) * dsa_idx_k_hot_layer_bytes_;
                 const size_t hot_kv_total  = size_t(cfg_.num_dsa_layers) * dsa_kv_hot_layer_bytes_;
                 d_dsa_idx_k_hot_ = arena_.alloc_typed<uint8_t>(hot_idx_total, "dsa_idx_k_hot_vram");
-                HF_CUDA_CHECK(cudaHostAlloc(&h_dsa_kv_hot_, hot_kv_total, cudaHostAllocMapped));
                 std::memset(h_dsa_kv_hot_, 0, hot_kv_total);
                 void* d_hot_kv_ptr = nullptr;
                 HF_CUDA_CHECK(cudaHostGetDevicePointer(&d_hot_kv_ptr, h_dsa_kv_hot_, 0));
@@ -7254,7 +7283,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             const size_t total_idx_layer_bounce =
                 cpu_mqa_state_ ? cpu_mqa_state_->total_idx_layer_bounce_bytes() : 0ULL;
             const size_t actual_pinned =
-                pageable_kv_bounce_bytes_ + pageable_idx_bounce_bytes_ + total_idx_layer_bounce + mtp_pinned_bytes;
+                pageable_kv_bounce_bytes_ + pageable_idx_bounce_bytes_ + total_idx_layer_bounce + mtp_pinned_bytes +
+                size_t(cfg_.num_dsa_layers) * dsa_kv_hot_layer_bytes_ +
+                (h_tok_emb_pinned_ ? st_.get_info("tok_embeddings.weight").nbytes : tok_emb_reg_bytes_);
             std::fprintf(stderr,
                 "[nemochonk] NEFON_NEMOCHONK_IDX_HOST=ON (4M/8M unpinned DDR5): idx_k=%.2f GiB mmap+THP, actual_pinned=%.1f MiB, fits_wsl2_cap=%s\n",
                 double(dsa_idx_k_pageable_bytes_) / (1024.0 * 1024.0 * 1024.0),
@@ -11455,6 +11486,7 @@ void NemoChonkEngine::prefill_into_slot(int slot, const int64_t* tokens, int cou
         }
     }
     if (mflashkv_enabled_) {
+        mflashkv_cache_->evict_request(static_cast<uint32_t>(slot));
         for (int qo = 0; qo < cfg_.num_dsa_layers; ++qo) {
             const size_t sl = mflashkv_sl_idx(slot, qo);
             if (sl < mflashkv_built_pages_.size()) mflashkv_built_pages_[sl] = 0;
@@ -14093,7 +14125,8 @@ bool NemoChonkEngine::mflashkv_try_consume_layer(
         static_cast<uint32_t>(slot), static_cast<uint32_t>(qo),
         q4_f32, w4_f32, &mflashkv_indexes_[sl],
         max_pages, mflashkv_resel_ids_.data(), mflashkv_resel_slots_.data(), vcache_alpha_,
-        mflashkv_pref_ids_[sl].data(), mflashkv_pref_ids_[sl].size(), &rescued);
+        mflashkv_pref_ids_[sl].data(), mflashkv_pref_ids_[sl].size(), &rescued,
+        static_cast<size_t>(mflashkv_built_pages_[sl]));
     mflashkv_rescued_pages_ += static_cast<uint64_t>(rescued);
     mflashkv_cache_->unpin_batch(mflashkv_pref_pins_[sl].data(), mflashkv_pref_pins_[sl].size());
     mflashkv_pref_pins_[sl].clear();
@@ -17724,13 +17757,22 @@ void NemoChonkEngine::reset_sequence() {
     if (stream_) HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     discard_all_pageable_append_rings();
     const bool was_spilled = hot_vram_tier_spilled_;
+    if (mflashkv_enabled_ && !batch_slab_mode_ && pageable_8m_runtime_active()) {
+        // The worker, pending I/O and pins were drained by reset_mflashkv_state().
+        mflashkv::reset_sequence_pages(*mflashkv_cache_, *mflashkv_pred_,
+                                       mflashkv_built_pages_, mflashkv_has_last_q_);
+    }
     if (was_spilled) {
         destroy_m1_graphs();
         resident_.clear();
-        // MFlash keys contain the slot, layer and page, but no sequence identity.
-        if (mflashkv_cache_) mflashkv_cache_->evict_request(0);
-        std::fill(mflashkv_built_pages_.begin(), mflashkv_built_pages_.end(), 0);
-        std::fill(mflashkv_has_last_q_.begin(), mflashkv_has_last_q_.end(), 0);
+        // Superblock fingerprints are keyed by child-array address, reused on
+        // rearm. Drop only this engine's entries after the last CPU query.
+        std::lock_guard<std::mutex> lock(avx512_idx::super_detail::registry_mutex());
+        auto& registry = avx512_idx::super_detail::registry();
+        std::erase_if(registry, [&](const auto& entry) {
+            return std::any_of(cpu_idx_summaries_.begin(), cpu_idx_summaries_.end(),
+                               [&](const auto& layer) { return entry->base == layer.data(); });
+        });
     }
     if (hot_vram_tier_tokens_ > 0 && d_dsa_idx_k_hot_ != nullptr && h_dsa_kv_hot_ != nullptr && !batch_slab_mode_) {
         activate_hot_vram_tier_pointers();
@@ -25433,6 +25475,10 @@ void NemoChonkEngine::eval_prefill(
         if (next_snap_idx < snap_targets.size() && cur_pos_ + m > snap_targets[next_snap_idx]) {
             m = snap_targets[next_snap_idx] - cur_pos_;
         }
+        // Fill the hot tier, including a sub-chunk tail, before switching tiers.
+        // All final-step, snapshot and peek metadata must use the clipped size.
+        if (hot_vram_tier_active_)
+            m = mflashkv::TwoTierHotStateMachine::prefill_step(hot_vram_tier_tokens_, cur_pos_, m);
         if (use_sb && m > max_chunk_ && (m % max_chunk_) != 0) {
             m = (m / max_chunk_) * max_chunk_;
         }
@@ -29498,9 +29544,8 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
     if (longctx_pageable_8m_active_ && mflashkv_enabled_) {
         // A reused page number may now name different KV. Rebuild lazily from restored rows.
         mflashkv_nvme_.reset();
-        mflashkv_cache_->evict_request(0);
-        std::fill(mflashkv_built_pages_.begin(), mflashkv_built_pages_.end(), 0);
-        std::fill(mflashkv_has_last_q_.begin(), mflashkv_has_last_q_.end(), 0);
+        mflashkv::reset_sequence_pages(*mflashkv_cache_, *mflashkv_pred_,
+                                       mflashkv_built_pages_, mflashkv_has_last_q_);
     }
     {
         const uint8_t* st_ptr = state_buf->data();
