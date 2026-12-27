@@ -478,6 +478,10 @@ if(BUILD_TESTING)
     target_link_libraries(test_whole_symbol_bloom PRIVATE nefon_core)
     add_test(NAME whole_symbol_bloom COMMAND test_whole_symbol_bloom)
 
+    add_executable(test_fixed_frame_controller tests/test_fixed_frame_controller.cpp)
+    target_link_libraries(test_fixed_frame_controller PRIVATE nefon_core)
+    add_test(NAME fixed_frame_controller COMMAND test_fixed_frame_controller)
+
     add_executable(test_muse_glimmer tests/test_muse_glimmer.cu)
     target_link_libraries(test_muse_glimmer PRIVATE nefon_core)
     add_test(NAME muse_glimmer COMMAND test_muse_glimmer)

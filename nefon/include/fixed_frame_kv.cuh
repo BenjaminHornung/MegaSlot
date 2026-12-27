@@ -16,124 +16,14 @@
 //    (`NEFON_FIXED_FRAME_KV=0` explicitly disables).
 // ============================================================================
 
-#include "bounded_log_mass_bias.hpp"
+#include "fixed_frame_controller.hpp"
 
-#include <algorithm>
-#include <cstddef>
-#include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace hf {
 namespace fixed_frame {
-
-struct FixedFrameConfig {
-    int anchor_cap   = 128;   // Permanent attention sinks / system prefix (never merged)
-    int gist_cap     = 1536;  // Cosine-merged persistent memory wells
-    int recalled_cap = 1024;  // Per-turn orbital verbatim rehydration band
-    int bridge_cap   = 256;   // Eviction staging band absorbed into gist on compaction
-    int window_cap   = 1152;  // Exact verbatim recent sliding window
-
-    float lambda_mass        = 0.08f;  // Logarithmic anti-monopoly damping on well mass
-    float sharpness_mass_cap = 64.0f;  // Extra monopoly penalty once mass exceeds this cap
-    float sharpness_penalty  = 0.15f;  // Penalty applied when mass >= sharpness_mass_cap
-    float mass_bias_alpha    = 0.55f;  // Bounded log-mass bias slope
-    float mass_bias_max      = 1.25f;  // Bounded log-mass bias cap
-
-    int frame_cap() const {
-        return anchor_cap + gist_cap + recalled_cap + bridge_cap + window_cap;
-    }
-    int gist_start() const { return anchor_cap; }
-    int recalled_start() const { return anchor_cap + gist_cap; }
-    int tail_start() const { return anchor_cap + gist_cap + recalled_cap; }
-    int window_start() const { return anchor_cap + gist_cap + recalled_cap + bridge_cap; }
-
-    static FixedFrameConfig muse_glimmer_default() {
-        // Total = 4096 tokens (exact multiple of 128-token KV page -> 32 pages/slot = ~52 MiB/slot)
-        FixedFrameConfig c;
-        c.anchor_cap   = 128;
-        c.gist_cap     = 1536;
-        c.recalled_cap = 1024;
-        c.bridge_cap   = 256;
-        c.window_cap   = 1152;
-        return c;
-    }
-
-    static FixedFrameConfig qwen4_default() {
-        // Total = 2048 tokens (10 global QSA layers x 2 KV heads x 256D x 2B x 2 = ~40 MiB/slot)
-        FixedFrameConfig c;
-        c.anchor_cap   = 64;
-        c.gist_cap     = 768;
-        c.recalled_cap = 512;
-        c.bridge_cap   = 128;
-        c.window_cap   = 576;
-        return c;
-    }
-
-    static FixedFrameConfig from_env(const FixedFrameConfig& base) {
-        FixedFrameConfig c = base;
-        auto env_i = [](const char* k, int cur, int lo, int hi) -> int {
-            const char* v = std::getenv(k);
-            if (!v || !v[0]) return cur;
-            return std::clamp(std::atoi(v), lo, hi);
-        };
-        auto env_f = [](const char* k, float cur, float lo, float hi) -> float {
-            const char* v = std::getenv(k);
-            if (!v || !v[0]) return cur;
-            return std::clamp(static_cast<float>(std::atof(v)), lo, hi);
-        };
-        c.anchor_cap   = env_i("NEFON_FIXED_FRAME_ANCHOR",   c.anchor_cap,   16, 2048);
-        c.gist_cap     = env_i("NEFON_FIXED_FRAME_GIST",     c.gist_cap,     64, 16384);
-        c.recalled_cap = env_i("NEFON_FIXED_FRAME_RECALLED", c.recalled_cap, 0,  8192);
-        c.bridge_cap   = env_i("NEFON_FIXED_FRAME_BRIDGE",   c.bridge_cap,   16, 4096);
-        c.window_cap   = env_i("NEFON_FIXED_FRAME_WINDOW",   c.window_cap,   64, 32768);
-        c.lambda_mass        = env_f("NEFON_FIXED_FRAME_LAMBDA",     c.lambda_mass,        0.0f, 2.0f);
-        c.sharpness_mass_cap = env_f("NEFON_FIXED_FRAME_MASS_CAP",   c.sharpness_mass_cap, 2.0f, 1e6f);
-        c.mass_bias_alpha    = env_f("NEFON_FIXED_FRAME_BIAS_ALPHA", c.mass_bias_alpha,    0.0f, 2.0f);
-        c.mass_bias_max      = env_f("NEFON_FIXED_FRAME_BIAS_MAX",   c.mass_bias_max,      0.0f, 4.0f);
-
-        // Optional total-cap override scales gist+window cleanly while staying 128-aligned.
-        if (const char* cap_s = std::getenv("NEFON_FIXED_FRAME_CAP"); cap_s && cap_s[0]) {
-            int target = std::clamp(std::atoi(cap_s), 512, 65536);
-            target = ((target + 127) / 128) * 128;
-            int fixed = c.anchor_cap + c.recalled_cap + c.bridge_cap;
-            if (target > fixed + 128) {
-                int rem = target - fixed;
-                c.gist_cap   = ((rem * 3 / 5) / 16) * 16;
-                c.gist_cap   = std::max(64, c.gist_cap);
-                c.window_cap = std::max(64, rem - c.gist_cap);
-            }
-        }
-        return c;
-    }
-
-    // Exact per-slot global KV + gist mass + logit bias VRAM footprint in bytes.
-    static size_t bytes_per_slot(int n_global_layers, int n_kv_heads, int head_dim,
-                                 const FixedFrameConfig& cfg, size_t elem_bytes = 2) {
-        const size_t kv_bytes = 2ULL * static_cast<size_t>(n_global_layers) *
-                                static_cast<size_t>(cfg.frame_cap()) *
-                                static_cast<size_t>(n_kv_heads) *
-                                static_cast<size_t>(head_dim) * elem_bytes;
-        const size_t mass_bytes = static_cast<size_t>(n_global_layers) *
-                                  static_cast<size_t>(n_kv_heads) *
-                                  static_cast<size_t>(cfg.gist_cap) * sizeof(float);
-        const size_t bias_bytes = static_cast<size_t>(cfg.frame_cap()) * sizeof(float);
-        return kv_bytes + mass_bytes + bias_bytes;
-    }
-};
-
-inline bool fixed_frame_env_enabled() {
-    const char* v = std::getenv("NEFON_FIXED_FRAME_KV");
-    if (v && v[0]) return std::atoi(v) != 0;
-    const char* kv = std::getenv("NEFON_KV_CACHE");
-    if (kv && (std::strcmp(kv, "fixed-frame") == 0 || std::strcmp(kv, "fixed_frame") == 0)) {
-        return true;
-    }
-    return false;
-}
 
 // Fill `d_gist_mass[0..total_wells)` with 1.0f.
 void launch_fixed_frame_init_mass(

@@ -537,58 +537,19 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     const size_t reserve_bytes = std::max<size_t>(opt.reserve_vram_mib, 256) << 20;
     size_t avail_for_kv = (free_mem > fixed_bytes + reserve_bytes) ? (free_mem - fixed_bytes - reserve_bytes) : 0ULL;
 
-    // Auto-tier Fixed-Frame KV on GPUs with spare VRAM (unless NEFON_FIXED_FRAME_* is explicitly set):
-    //  - Tier 0 (32K frame, ~320 MiB/slot): 23,424 window + 1,024 bridge (=24,448 verbatim recent tokens)
-    //    + 2,048 recalled + 6,144 gist wells + 128 anchor — holds a full 18K-20K file read + tool call verbatim!
-    //  - Tier 1 (16K frame, ~160 MiB/slot): 9,600 exact window + 512 bridge (=10,112 verbatim recent tokens)
-    //    + 2,048 recalled + 4,096 gist wells + 128 anchor.
-    //  - Tier 2 (8K frame, ~80 MiB/slot): 3,072 window + 256 bridge + 1,536 recalled + 3,200 gist + 128 anchor.
-    //  - Tier 3 (4K default, ~40 MiB/slot): low-VRAM GPUs.
-    // All tiers remain strictly O(1) VRAM from 32K to 2M+ tokens.
-    if (fixed_frame_global_ && fixed_frame_cfg_.frame_cap() == 4096 &&
-        std::getenv("NEFON_FIXED_FRAME_CAP") == nullptr &&
-        std::getenv("NEFON_FIXED_FRAME_WINDOW") == nullptr &&
-        std::getenv("NEFON_FIXED_FRAME_GIST") == nullptr &&
-        std::getenv("NEFON_FIXED_FRAME_RECALLED") == nullptr) {
-        const size_t pages_32k = 256ULL;
-        const size_t pages_16k = 128ULL;
-        const size_t pages_8k  = 64ULL;
-        const size_t need_32k_bytes = size_t(max_batch_slots_) * pages_32k * kv_page_bytes + (2048ULL << 20);
-        const size_t need_16k_bytes = size_t(max_batch_slots_) * pages_16k * kv_page_bytes + (1536ULL << 20);
-        const size_t need_8k_bytes  = size_t(max_batch_slots_) * pages_8k * kv_page_bytes + (1024ULL << 20);
-        bool upgraded = false;
-        if (avail_for_kv >= need_32k_bytes) {
-            fixed_frame_cfg_.anchor_cap   = 128;
-            fixed_frame_cfg_.gist_cap     = 6144;
-            fixed_frame_cfg_.recalled_cap = 2048;
-            fixed_frame_cfg_.bridge_cap   = 1024;
-            fixed_frame_cfg_.window_cap   = 23424; // total = 32768 (exact 256 pages/slot)
-            upgraded = true;
-        } else if (avail_for_kv >= need_16k_bytes) {
-            fixed_frame_cfg_.anchor_cap   = 128;
-            fixed_frame_cfg_.gist_cap     = 4096;
-            fixed_frame_cfg_.recalled_cap = 2048;
-            fixed_frame_cfg_.bridge_cap   = 512;
-            fixed_frame_cfg_.window_cap   = 9600; // total = 16384 (exact 128 pages/slot)
-            upgraded = true;
-        } else if (avail_for_kv >= need_8k_bytes) {
-            fixed_frame_cfg_.anchor_cap   = 128;
-            fixed_frame_cfg_.gist_cap     = 3200;
-            fixed_frame_cfg_.recalled_cap = 1536;
-            fixed_frame_cfg_.bridge_cap   = 256;
-            fixed_frame_cfg_.window_cap   = 3072; // total = 8192 (exact 64 pages/slot)
-            upgraded = true;
-        }
-        if (upgraded) {
-            const size_t old_ff_mass = ff_mass_bytes;
-            const size_t old_pt_bytes = page_table_bytes;
-            max_pages_per_slot_ = (fixed_frame_cfg_.frame_cap() + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE;
-            const size_t new_ff_mass = size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_global_layers)) *
-                                       size_t(cfg_.num_kv_heads) * size_t(fixed_frame_cfg_.gist_cap) * sizeof(float) + 4096ULL;
-            const size_t new_pt_bytes = size_t(max_batch_slots_) * size_t(max_pages_per_slot_) * sizeof(int32_t);
-            fixed_bytes = fixed_bytes - old_ff_mass - old_pt_bytes + new_ff_mass + new_pt_bytes;
-            avail_for_kv = (free_mem > fixed_bytes + reserve_bytes) ? (free_mem - fixed_bytes - reserve_bytes) : 0ULL;
-        }
+    // Auto-tier Fixed-Frame KV on GPUs with spare VRAM via shared FixedFrameConfig::auto_tier_for_vram
+    // (32K / 16K / 8K / 4K; respects any explicit NEFON_FIXED_FRAME_* size override).
+    if (fixed_frame_global_ &&
+        hf::fixed_frame::FixedFrameConfig::auto_tier_for_vram(
+            fixed_frame_cfg_, avail_for_kv, max_batch_slots_, kv_page_bytes)) {
+        const size_t old_ff_mass = ff_mass_bytes;
+        const size_t old_pt_bytes = page_table_bytes;
+        max_pages_per_slot_ = (fixed_frame_cfg_.frame_cap() + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE;
+        const size_t new_ff_mass = size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_global_layers)) *
+                                   size_t(cfg_.num_kv_heads) * size_t(fixed_frame_cfg_.gist_cap) * sizeof(float) + 4096ULL;
+        const size_t new_pt_bytes = size_t(max_batch_slots_) * size_t(max_pages_per_slot_) * sizeof(int32_t);
+        fixed_bytes = fixed_bytes - old_ff_mass - old_pt_bytes + new_ff_mass + new_pt_bytes;
+        avail_for_kv = (free_mem > fixed_bytes + reserve_bytes) ? (free_mem - fixed_bytes - reserve_bytes) : 0ULL;
     }
 
     const size_t max_needed_pages = size_t(max_batch_slots_) * size_t(max_pages_per_slot_);
