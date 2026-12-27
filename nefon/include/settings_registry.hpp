@@ -1162,6 +1162,12 @@ inline const std::vector<Spec>& registry() {
         detail::mk_bool("NEFON_AVX512_SUPERBLOCKS", "1",
                         "Wave-48B: AVX-512 host indexer superblock tiling (default 1, 0 = per-block scan)"),
         // ---- W51: bulk DSA-MQA VRAM stage + bounded prefix pin leases + boilerplate-hit gate ----
+        detail::mk_bool("NEFON_DSA_OPUS_K2_V2_INLINE", "0", "Inline Opus K2 V2 selection"),
+        detail::mk_bool("NEFON_DSA_OPUS_K2_PIGEONHOLE_TAU", "0", "W53C: deterministic 0-FN pigeonhole tau_exact seeding (|S_0|=3072, rank_z=0)"),
+        detail::mk_bool("NEFON_DSA_OPUS_K2_DEBUG", "0", "Log Opus K2 dispatch diagnostics"),
+        detail::mk_bool("NEFON_MFLASHKV_NVME_DOUBLE_BUF", "0", "NVMe worker ping-pong buffers (auto on native Linux when unset)"),
+        detail::mk_bool("NEFON_MFLASHKV_NVME_FORCE_WSL", "0", "Allow explicitly enabled NVMe double buffering on WSL"),
+        detail::mk_bool("NEFON_SESSION_ATOMIC_DELTA", "0", "Append generation-scoped session deltas to checksummed checkpoints"),
         detail::mk_bool("NEFON_DSA_MQA_VRAM_STAGE", "1",
                         "W51: bulk-stage the DSA layer's visible K4V2 rows into the idle d_scratch_bf16_ pool (0 B extra VRAM) before the prefill sparse-MQA launch; auto-on for zero-copy host KV with M>=16 when the rows fit, bit-exact, 0 = off"),
         detail::mk_int("NEFON_PREFIX_PIN_LEASE_TURNS", "16", 0, 1000000,

@@ -6691,16 +6691,28 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
 
     auto compute_k64_tile_stage = [&]<bool STAGE>(int cur, int nxt) {
         i8x16_t fa0[2], fa1[2];
+#if defined(NEFON_DISABLE_WMMA_BANK_COLOR)
+        // W53A (PR #105 `pr105off` schedule, +4.7% measured): 2-slot B ping-pong holds
+        // 8 VGPRs instead of the 16 a live fb[0..3] needs, and issues each ds_load_b128
+        // one WMMA pair ahead of its consumer, so the first v_wmma no longer waits on
+        // lgkmcnt(0) for all four B fragments. Operand values, accumulator targets and
+        // WMMA issue order are all unchanged -> 0-ULP bit-exact.
+        i8x16_t fb0, fb1;
+#else
+        // PR #105 bank-colored schedule needs four distinct pinned B windows (0 v_mov).
         i8x16_t fb[4];
+#endif
         fa0[0] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][ar0][a_ks_off[0]]);
         fa1[0] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.A[cur][128 + ar0][a_ks_off[0]]);
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             const int swz = a_ks_off[ks];
+#if !defined(NEFON_DISABLE_WMMA_BANK_COLOR)
             #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
                 fb[ni] = *reinterpret_cast<const i8x16_t*>(&smem.gemm.B[cur][br0 + ni * 16][swz]);
             }
+#endif
             if (ks + 1 < 4) {
                 const int nxt_a = (ks + 1) & 1;
                 const int nswz = a_ks_off[ks + 1];
@@ -6709,6 +6721,23 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
             }
             auto run_ks = [&]<int KS>() {
                 constexpr int A_SLOT = KS & 1;
+#if defined(NEFON_DISABLE_WMMA_BANK_COLOR)
+                const auto ld_b = [&](int ni) {
+                    return *reinterpret_cast<const i8x16_t*>(&smem.gemm.B[cur][br0 + ni * 16][swz]);
+                };
+                fb0 = ld_b(0);
+                fb1 = ld_b(1);
+                wacc[0][0] = exl3_wmma_iu8_db_bank_free<0, 0, A_SLOT, 0>(fa0[A_SLOT], fb0, wacc[0][0]);
+                wacc[1][0] = exl3_wmma_iu8_db_bank_free<1, 0, A_SLOT, 0>(fa1[A_SLOT], fb0, wacc[1][0]);
+                fb0 = ld_b(2);
+                wacc[0][1] = exl3_wmma_iu8_db_bank_free<0, 1, A_SLOT, 1>(fa0[A_SLOT], fb1, wacc[0][1]);
+                wacc[1][1] = exl3_wmma_iu8_db_bank_free<1, 1, A_SLOT, 1>(fa1[A_SLOT], fb1, wacc[1][1]);
+                fb1 = ld_b(3);
+                wacc[0][2] = exl3_wmma_iu8_db_bank_free<0, 2, A_SLOT, 0>(fa0[A_SLOT], fb0, wacc[0][2]);
+                wacc[1][2] = exl3_wmma_iu8_db_bank_free<1, 2, A_SLOT, 0>(fa1[A_SLOT], fb0, wacc[1][2]);
+                wacc[0][3] = exl3_wmma_iu8_db_bank_free<0, 3, A_SLOT, 1>(fa0[A_SLOT], fb1, wacc[0][3]);
+                wacc[1][3] = exl3_wmma_iu8_db_bank_free<1, 3, A_SLOT, 1>(fa1[A_SLOT], fb1, wacc[1][3]);
+#else
                 wacc[0][0] = exl3_wmma_iu8_db_bank_free<0, 0, A_SLOT, 0>(fa0[A_SLOT], fb[0], wacc[0][0]);
                 wacc[1][0] = exl3_wmma_iu8_db_bank_free<1, 0, A_SLOT, 0>(fa1[A_SLOT], fb[0], wacc[1][0]);
                 wacc[0][1] = exl3_wmma_iu8_db_bank_free<0, 1, A_SLOT, 1>(fa0[A_SLOT], fb[1], wacc[0][1]);
@@ -6717,6 +6746,7 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
                 wacc[1][2] = exl3_wmma_iu8_db_bank_free<1, 2, A_SLOT, 2>(fa1[A_SLOT], fb[2], wacc[1][2]);
                 wacc[0][3] = exl3_wmma_iu8_db_bank_free<0, 3, A_SLOT, 3>(fa0[A_SLOT], fb[3], wacc[0][3]);
                 wacc[1][3] = exl3_wmma_iu8_db_bank_free<1, 3, A_SLOT, 3>(fa1[A_SLOT], fb[3], wacc[1][3]);
+#endif
             };
             if (ks == 0) run_ks.template operator()<0>();
             else if (ks == 1) run_ks.template operator()<1>();
@@ -6941,7 +6971,11 @@ void exl3_prefill_gemm_hip_mr_wht_iu8_kernel(
         tile_m * 256, tile_n * 128, M, K, N, y_row_stride, smem);
 }
 
-template <int K_BITS>
+// W53A: INTERLEAVE used to be hardcoded false here, so all 28 shared-expert w1 plus the
+// 4 dense-FFN w1 projections (139.16 TFLOP = 15.2% of trunk dense FLOPs) silently ignored
+// NEFON_EXL3_MR_WHT_I8_INTERLEAVE and missed the W45-1 interleaved trellis-unpack schedule.
+// Now templated and dispatched exactly like exl3_prefill_gemm_hip_mr_wht_iu8_bm256_kernel.
+template <int K_BITS, bool INTERLEAVE = false>
 __global__ __launch_bounds__(512, 2)
 void exl3_mr_wht_iu8_bm256_clamped_relu2_wht128(
     const int8_t* __restrict__ x_q_i8,
@@ -6957,7 +6991,7 @@ void exl3_mr_wht_iu8_bm256_clamped_relu2_wht128(
     int tile_m, tile_n;
     exl3_mr_wht_grouped_tile(tile_m, tile_n);
     __shared__ Exl3MrWhtIu8Bm256Epi2Smem smem;
-    exl3_mr_wht_iu8_bm256_body<K_BITS, false, false, false, false, true, true>(
+    exl3_mr_wht_iu8_bm256_body<K_BITS, false, false, false, INTERLEAVE, true, true>(
         x_q_i8, s_x, row_sum_xq, trellis, svh, nullptr, a1_rot_out,
         tile_m * 256, tile_n * 128, M, K, N, 0, smem, w2_suh, clamp_scale);
 }
@@ -7237,6 +7271,13 @@ void exl3_moe_w2_iu8_bm256_quant_kernel(
 // second accumulator costs 64 VGPRs on top of the 167 the PER_KB=false instantiation uses, which
 // does not fit the 2-CTA/WGP register ceiling, so PER_KB=true runs at 1 CTA/WGP (16 waves, ~384
 // VGPRs available) to keep ZERO scratch spills. PER_KB=false is byte-identical to Sprint-2B.
+//
+// W53A NOTE (measured, gfx1100/ROCm 10.3): the second __launch_bounds__ argument is HIP's
+// MIN_WARPS_PER_EXECUTION_UNIT, NOT CUDA's min-blocks-per-multiprocessor, so this `2` requests
+// only 2 waves/SIMD and constrains nothing for a 512-thread (16-wave) CTA; 2 CTAs/WGP would need
+// `8`. Raising it to 8 under NEFON_DISABLE_WMMA_BANK_COLOR=1 was tried and REJECTED: it does
+// restore 2 CTAs/WGP at 192 VGPRs, but only by spilling (41 VGPR spills for PER_KB=false,
+// INTERLEAVE=false), which is worse than 239 VGPRs at 1 CTA/WGP with zero spills. Keep `2`.
 template <bool INTERLEAVE, bool PER_KB = false>
 __global__ __launch_bounds__(512, PER_KB ? 1 : 2)
 void exl3_moe_w2_iu8_bm256_k15_kernel(
@@ -8282,14 +8323,18 @@ bool launch_exl3_linear_clamped_relu2_wht128_f16(
             exl3_mr_wht_quant_i8_only_kernel<<<M, 256, 0, stream>>>(
                 x_rot, x_q_i8, s_x, row_sum_xq, M, w1.in_features);
             const dim3 grid(n_blocks, (M + 255) / 256);
-            auto launch = [&]<int B>() {
-                exl3_mr_wht_iu8_bm256_clamped_relu2_wht128<B><<<grid, 512, 0, stream>>>(
+            auto launch = [&]<int B, bool IL>() {
+                exl3_mr_wht_iu8_bm256_clamped_relu2_wht128<B, IL><<<grid, 512, 0, stream>>>(
                     x_q_i8, s_x, row_sum_xq, w1.trellis, w1.svh, w2_suh, clamp_scale,
                     a1_rot_out, M, w1.in_features, w1.out_features);
             };
-            if (w1.bits == 4)      launch.template operator()<4>();
-            else if (w1.bits == 5) launch.template operator()<5>();
-            else                  launch.template operator()<8>();
+            auto launch_bits = [&]<bool IL>() {
+                if (w1.bits == 4)      launch.template operator()<4, IL>();
+                else if (w1.bits == 5) launch.template operator()<5, IL>();
+                else                   launch.template operator()<8, IL>();
+            };
+            if (exl3_mr_wht_i8_interleave_enabled()) launch_bits.template operator()<true>();
+            else                                     launch_bits.template operator()<false>();
             HF_CUDA_CHECK(cudaPeekAtLastError());
             return true;
         }
@@ -8535,14 +8580,18 @@ bool launch_exl3_linear_clamped_relu2_wht128_prequant_i8(
     }
     const int n_blocks = w1.out_features >> 7;
     const dim3 grid(n_blocks, (M + 255) / 256);
-    auto launch = [&]<int B>() {
-        exl3_mr_wht_iu8_bm256_clamped_relu2_wht128<B><<<grid, 512, 0, stream>>>(
+    auto launch = [&]<int B, bool IL>() {
+        exl3_mr_wht_iu8_bm256_clamped_relu2_wht128<B, IL><<<grid, 512, 0, stream>>>(
             x_q_i8, s_x, row_sum_xq, w1.trellis, w1.svh, w2_suh, clamp_scale,
             a1_rot_out, M, w1.in_features, w1.out_features);
     };
-    if (w1.bits == 4)      launch.template operator()<4>();
-    else if (w1.bits == 5) launch.template operator()<5>();
-    else                   launch.template operator()<8>();
+    auto launch_bits = [&]<bool IL>() {
+        if (w1.bits == 4)      launch.template operator()<4, IL>();
+        else if (w1.bits == 5) launch.template operator()<5, IL>();
+        else                   launch.template operator()<8, IL>();
+    };
+    if (exl3_mr_wht_i8_interleave_enabled()) launch_bits.template operator()<true>();
+    else                                     launch_bits.template operator()<false>();
     HF_CUDA_CHECK(cudaPeekAtLastError());
     return true;
 #else

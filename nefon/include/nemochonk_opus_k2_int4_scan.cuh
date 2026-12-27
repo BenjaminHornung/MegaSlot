@@ -280,6 +280,85 @@ inline bool opus_k2_v2_env_enabled() noexcept {
 }
 
 // ============================================================================
+// W52 Lever B2: single-kernel inline-Q12 DSA indexer (MQ=32)   [default OFF]
+// ============================================================================
+// Opt-in via NEFON_DSA_OPUS_K2_V2_INLINE=1 (only consulted when the V2 path is
+// already selected). It replaces the V2 Stage-1 + Stage-2 pair with ONE kernel:
+//
+//   * MQ = 32 queries/CTA (2 q-blocks) and 128 keys/strip (kV2iKeySubtiles = 8,
+//     a power of two, so the SID spb_shift/spb_mask contract still holds
+//     exactly -- a 256-key SID block is exactly 2 logical 128-key steps).
+//   * Both Q12 nibble planes (p0 = [hi|mid], p1 = [lo], 12,288 B) plus the Q12
+//     meta/w tables live in LDS, so the exact Q12 score is computed in-place by
+//     the UNCHANGED k2_wmma_score_tile_loaded<12>() -- the key tile is simply
+//     rebuilt into a K2KeyTile from the LDS strip, which is bit-for-bit the same
+//     data k2_load_key_tile_rsrc() would have fetched from HBM.
+//   * Because the scores are exact, Stage 2 disappears entirely: the 72 B
+//     scattered per-candidate idx_k re-reads (240-430 GB @ 138K) are gone, and
+//     out_cands/cand_cnt already hold the compacted, exactly-scored keeper set.
+//
+// Equivalence to V2 (Stage 1 + Stage 2) is structural rather than statistical:
+// V2's Stage-1 Q8+k_l2 screen is a certified 0-FN SUPERSET filter whose only
+// job is to decide which (q, k) pairs reach Stage 2, and Stage 2 then applies
+// `keep = (s12 > tq) || (k_abs < tie_win_end && s12 == tq)` to the exact Q12
+// score. The inline kernel evaluates that identical rule on the identical
+// score for every visible key, so it yields the same keeper set and the same
+// cand_cnt / overflow_flag semantics, with the 0-ULP tie rule intact.
+//
+// Stage 1's Inf/NaN escapes (bad_mask / nan_mask) are therefore not carried
+// over: they exist only to FORCE such a key into Stage 2, which then decides it
+// by the exact Q12 score. The score itself stays finite -- fmaxf(0.0f, acc_h)
+// maps a NaN head accumulator to 0.0f -- so that decision is a real comparison
+// in both paths and the inline kernel just reaches it one step earlier.
+// Query-side badness (non-finite w, or a Q12 scale outside the safe normal FP32
+// range) still routes the whole row to the exact overflow rescue, as V2 does.
+//
+// NOTE: the Q8 pre-screen is deliberately NOT carried over. Once the Q12 planes
+// are resident in LDS the screen is pure overhead: its warp-wide ballot is taken
+// over a 16-query x 16-key tile, and at realistic tau densities (~1.5% of keys
+// per query) the probability that a tile contains no survivor at all is
+// (1 - 0.015)^256 ~ 2e-6, i.e. the gate admits essentially every tile while
+// still paying 4 of the 6 k2_wmma_iu4 calls the exact Q12 pass needs.
+inline bool opus_k2_v2_inline_env_enabled() noexcept {
+    return opus_k2_parse_bool_str(std::getenv("NEFON_DSA_OPUS_K2_V2_INLINE"), false);
+}
+
+// ============================================================================
+// W53C Lever L6(a): Pigeonhole-certified deterministic 0-FN tau_exact seeding
+// ============================================================================
+// Default OFF (0). Opt-in via NEFON_DSA_OPUS_K2_PIGEONHOLE_TAU=1.
+//
+// Production today seeds the warm threshold from a 4,096-key UNIFORM strided
+// sample and then takes the opus_k2_sample_rank() order statistic with
+// kWarmRankZ = 4.0 sigma of binomial slack (nemochonk_kernels.cu sets
+// strided_rank_z = kWarmRankZ). That rank is an *estimate*, not a bound: it
+// deliberately walks down to a lower score than the true s_(topk) so that rows
+// whose candidate count falls short are rescued by the overflow fallback.
+//
+// With this gate the warm pass instead scores a deterministic structured subset
+//     S_0(q) = [0 .. 127]                     (128 attention-sink keys)
+//            u [span-1536 .. span-1)          (1,536 local causal keys)
+//            u 1,408 strided far keys in [128 .. span-1537)
+// of exactly kPigeonSampleK = 3,072 DISTINCT valid keys, and takes the EXACT
+// topk-th largest score inside S_0 (rank_z = 0 => opus_k2_sample_rank() returns
+// topk verbatim, tau_margin = 0).
+//
+// 0-FN proof (probability 1.000000, no statistical slack):
+//   S_0(q) is a subset of [0, v_q) and its 3,072 offsets are pairwise distinct
+//   (see opus_k2_pigeonhole_offset below), so at least topk distinct VALID keys
+//   have exact Q12 score >= tau_exact(q) = s_(topk)(S_0(q)). The true topk-th
+//   largest score over ALL valid keys is therefore >= tau_exact(q), i.e. no key
+//   of the true top-topk set can ever be pruned. The same argument holds when
+//   the hist pass drops some samples as non-causal: it only certifies tau when
+//   s_valid_cnt >= topk, and those survivors are still distinct valid keys.
+//
+// It is also 25% cheaper (3,072 vs 4,096 scored keys) and tightens tau on
+// sink/local-heavy heads, which is where the uniform sample underestimates.
+inline bool opus_k2_pigeonhole_tau_env_enabled() noexcept {
+    return opus_k2_parse_bool_str(std::getenv("NEFON_DSA_OPUS_K2_PIGEONHOLE_TAU"), false);
+}
+
+// ============================================================================
 // Wave-28 #5 (W29-B3): Q-FOLD-EXACT 4->1 linear-indexer fast-path gates
 // ============================================================================
 // Default OFF (0). Opt-in via NEFON_DSA_QFOLD_SCAN=1: enables the 2-stage
@@ -457,6 +536,36 @@ NEFON_OPUS_K2_HD uint32_t opus_k2_sample_rank(uint32_t topk, uint32_t s_cnt, uin
     const float var  = mean * (1.0f - q) * (1.0f - f);
     const uint32_t r = static_cast<uint32_t>(mean + z * sqrtf(var > 0.0f ? var : 0.0f)) + 2u;
     return (r < s_cnt) ? r : s_cnt;
+}
+
+// W53C L6(a) band layout of the pigeonhole sample S_0 (see
+// opus_k2_pigeonhole_tau_env_enabled above for the 0-FN proof).
+inline constexpr uint32_t kPigeonSinkKeys  = 128u;    // band A: [0, 128)
+inline constexpr uint32_t kPigeonLocalKeys = 1536u;   // band B: [span-1536, span)
+inline constexpr uint32_t kPigeonFarKeys   = 1408u;   // band C: strided over the rest
+inline constexpr uint32_t kPigeonHeadSpan  = kPigeonSinkKeys + kPigeonLocalKeys;  // 1664
+inline constexpr uint32_t kPigeonSampleK   = kPigeonHeadSpan + kPigeonFarKeys;    // 3072
+
+// Maps sample index i in [0, s_cnt) to its key offset in [0, span). The map is
+// INJECTIVE, which is exactly what the pigeonhole bound needs:
+//   * span <= s_cnt  -> identity: S_0 is every valid key (exact and tightest).
+//   * s_cnt != 3072  -> uniform fallback (still injective, just not structured).
+//   * otherwise span >= 3073, so far_sz = span - 1664 >= 1409 > kPigeonFarKeys:
+//       band A -> [0, 128)                       band B -> [span-1536, span)
+//       band C -> [128, 128 + far_sz) and strictly increasing, because
+//                 floor((j+1)*far_sz/1408) - floor(j*far_sz/1408) >= 1 whenever
+//                 far_sz >= 1408, and its max 128 + floor(1407*far_sz/1408)
+//                 is < 128 + far_sz = span - 1536, so C never touches A or B.
+NEFON_OPUS_K2_HD uint32_t opus_k2_pigeonhole_offset(uint32_t i, uint32_t span, uint32_t s_cnt) noexcept {
+    if (span <= s_cnt) return i;
+    if (s_cnt != kPigeonSampleK) return opus_k2_sample_offset(i, span, s_cnt);
+    if (i < kPigeonSinkKeys) return i;
+    if (i < kPigeonHeadSpan) return span - kPigeonLocalKeys + (i - kPigeonSinkKeys);
+    const uint32_t far_sz = span - kPigeonHeadSpan;
+    const uint32_t j      = i - kPigeonHeadSpan;
+    return kPigeonSinkKeys + static_cast<uint32_t>(
+        (static_cast<uint64_t>(j) * static_cast<uint64_t>(far_sz)) /
+        static_cast<uint64_t>(kPigeonFarKeys));
 }
 
 // Default ON (1). Opt-out via NEFON_DSA_OPUS_K2_SAMPLE_4K=0.

@@ -664,6 +664,64 @@ void bench_ddr5_scale(const char* label, std::size_t n_pages, std::size_t cache_
 // Test 5: Real Local NVMe SSD (4 KiB pread/pwrite, 256 MiB = 1M tokens)
 // ============================================================================
 
+void test_nvme_double_buffer() {
+#if NC_MFLASH_POSIX
+    constexpr uint32_t n = 4096;
+    const auto wsl = hf::platform::detect_runtime("microsoft-standard-WSL2", "", true, false);
+    const auto native = hf::platform::detect_runtime("Linux", "", false, true);
+    std::mt19937 rng(53);
+    for (bool direct : {true, false}) {
+        const std::string path = std::string(!direct && ::access("/dev/shm", W_OK) == 0
+            ? "/dev/shm/" : "/tmp/") + "w52_nvme_" + std::to_string(::getpid());
+        FileCleanupGuard cleanup{path};
+        NvmeFileTier tier;
+        const uint32_t count = direct ? n : 3;
+        require(tier.open(path, count, true, direct), "ping-pong open");
+        const bool was_direct = tier.using_o_direct();
+        require(direct || !was_direct, "buffered fallback");
+        require(!tier.enable_double_buf(3, true, true, false, wsl) && !tier.double_buf_active(),
+                "WSL gate ignored");
+        std::vector<MFlashKvPage4K> expected(count), actual(count);
+        std::vector<MFlashKvPage4K*> dst(count);
+        std::vector<uint32_t> ids(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            for (size_t j = 0; j < kPageBytes; ++j)
+                reinterpret_cast<uint8_t*>(&expected[i])[j] = static_cast<uint8_t>(rng());
+            require(tier.write_page(i, &expected[i]), "ping-pong write");
+            require(tier.read_page(i, &actual[i]) &&
+                    std::memcmp(&actual[i], &expected[i], kPageBytes) == 0, "sync read");
+            ids[i] = count - i - 1;
+            dst[i] = &actual[i];
+        }
+        require(tier.enable_double_buf(3, false, false, false, native) &&
+                was_direct == tier.using_o_direct(), "native auto activation changed file mode");
+        for (int l = 0; l < 3; ++l)
+            for (int s = 0; s < 2; ++s)
+                require(tier.slot_ptr(l, s) && uintptr_t(tier.slot_ptr(l, s)) % kPageBytes == 0,
+                        "misaligned NVMe slot");
+        require(tier.prefetch_page_async(0, 0, 1) && !tier.prefetch_page_async(0, 0, 0) &&
+                tier.wait_page(0, 0, dst[0]) && !tier.wait_page(0, 0, dst[0]) &&
+                std::memcmp(dst[0], &expected[1], kPageBytes) == 0, "slot reuse before retirement");
+        AsyncPrefetchQueue queue(3);
+        std::atomic<unsigned> sync_reads{0};
+        const PageReadFn fallback = [&](uint32_t id, MFlashKvPage4K* out) {
+            ++sync_reads;
+            return tier.read_page(id, out);
+        };
+        for (uint32_t len : {1u, 2u, count}) {
+            std::memset(actual.data(), 0, len * kPageBytes);
+            sync_reads = 0;
+            auto batch = queue.submit_batch(ids.data(), dst.data(), len, fallback, &tier, 0, count);
+            require(queue.wait_batch(batch).pages_failed == 0 && sync_reads == (len == 1 ? 1u : 0u),
+                    "stagger dispatch");
+            for (uint32_t i = 0; i < len; ++i)
+                require(std::memcmp(dst[i], &expected[ids[i]], kPageBytes) == 0, "stagger byte mismatch");
+        }
+    }
+    std::puts("[PASS] W52 NVMe 4096 pages, alignment, stagger, WSL gate and buffered fallback");
+#endif
+}
+
 void test_real_nvme_ssd_bench() {
 #if !NC_MFLASH_POSIX
     std::printf("[SKIP] Test 5: POSIX NVMe SSD benchmark skipped on non-POSIX platform\n");
@@ -1406,6 +1464,7 @@ int main() {
     test_lookahead_and_reselect_quality();
     bench_ddr5_scale("1M", 65536u, 2048u, 50);
     bench_ddr5_scale("8M (1-layer)", 524288u, 2048u, 40);
+    test_nvme_double_buffer();
     test_real_nvme_ssd_bench();
     test_sylvester_l4_predictor();
     test_multislot_pagekey_isolation();

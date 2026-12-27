@@ -2653,11 +2653,16 @@ void gdp_wy_stage23_from_prep_c16_kernel(
         //   s_kt_w[warp][tile=jt*planes+part][dk_pair=0..7][j=l16] (pad stride 18 words)
         // F2 then reads 8 aligned uint2 rows per tile and packs halves via v_perm.
         // s_d_dec aliases s_v. K^T uses the dead reduction buffer.
+        // W53A: kh0/kh1/kh2 (and kl0..kl2 under Split) were already loaded from the very
+        // same addresses at the top of this iteration for step (B). k_p is read-only for
+        // the whole kernel, so re-issuing ld_hv_g(kp0 + jt * 256) here fetched bytes that
+        // are guaranteed identical: keeping the three fragments live across barriers 1-3
+        // (24 VGPRs) is 0-ULP bit-exact and removes 3 redundant global/L2 vector loads per
+        // (d_v CTA, head, chunk, layer) = 4 x 24 x 8,640 x 32 x 12,288 B = 326.1 GB of
+        // wasted L2/MALL traffic plus its vmcnt stalls on the critical recurrence loop.
         if (hi == 0) {
             uint32_t* sw = s_kt_w + size_t(warp) * kKtStride + l16;
-#pragma unroll
-            for (int jt = 0; jt < 3; ++jt) {
-                const wmma_hv_t kh = ld_hv_g(kp0 + jt * 256);
+            const auto store_kt = [&](int jt, const wmma_hv_t& kh, const wmma_hv_t& kl) {
                 const wmma_u32x8_t wh = __builtin_bit_cast(wmma_u32x8_t, kh);
                 uint32_t* dh = sw + (jt * kPrepPlanes<Split>) * kKtTileWords;
 #pragma unroll
@@ -2665,11 +2670,16 @@ void gdp_wy_stage23_from_prep_c16_kernel(
                     dh[pd * kKtPadWords] = wh[pd];
                 }
                 if constexpr (Split) {
-                    const auto wl = __builtin_bit_cast(wmma_u32x8_t, ld_hv_g(kp1 + jt * 256));
+                    const auto wl = __builtin_bit_cast(wmma_u32x8_t, kl);
 #pragma unroll
                     for (int pd = 0; pd < 8; ++pd) dh[kKtTileWords + pd * kKtPadWords] = wl[pd];
+                } else {
+                    (void)kl;
                 }
-            }
+            };
+            store_kt(0, kh0, kl0);
+            store_kt(1, kh1, kl1);
+            store_kt(2, kh2, kl2);
         }
 
         // (E) Delta = T_f16 * E -> s_d; Delta_dec = diag(c_dec) * Delta -> s_d_dec (exact FP32 scale).

@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.24)
 option(MEGASLOT_USE_HIP "Build MegaSlot with AMD ROCm/HIP backend instead of CUDA" OFF)
 option(NEFON_USE_HIP "Deprecated alias for MEGASLOT_USE_HIP" OFF)
+option(NEFON_WMMA_BANK_COLOR
+    "Enable PR #105 pinned inline-asm WMMA bank-coloring on gfx11 (measured -24.8% prefill on RX 7900 XTX)"
+    OFF)
 if(MEGASLOT_USE_HIP)
     set(NEFON_USE_HIP ON)
 elseif(NEFON_USE_HIP)
@@ -198,6 +201,17 @@ if(NEFON_USE_HIP)
         target_compile_definitions(nefon_core PUBLIC NEFON_HIP_WMMA_GFX12=1)
     elseif(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
         target_compile_definitions(nefon_core PUBLIC NEFON_HIP_WMMA_GFX11=1)
+    endif()
+    # W53A: PR #105 pins v_wmma operands to fixed register windows via inline asm
+    # (acc v[0:63], A v[66:81], B v[83:98]). On RX 7900 XTX / ROCm 10.3 that measured
+    # -24.8% prefill throughput (4,321.5 -> 3,250.1 tok/s) at IDENTICAL occupancy
+    # (2 CTAs/WGP), identical LDS and 0 VGPR spills, because asm("v[...]") operand
+    # pinning stops LLVM's machine scheduler from interleaving v_wmma with
+    # ds_load_b128 / trellis-unpack ALU and forces redundant v_mov staging copies.
+    # Default OFF => compiler-allocated WMMA everywhere (dense IU8 + FP16 prefill,
+    # GDP-WY C16 mixer, routed-MoE pool). Re-pin with -DNEFON_WMMA_BANK_COLOR=ON.
+    if(NOT NEFON_WMMA_BANK_COLOR)
+        target_compile_definitions(nefon_core PUBLIC NEFON_DISABLE_WMMA_BANK_COLOR=1)
     endif()
     target_compile_options(nefon_core PUBLIC
         "$<$<COMPILE_LANGUAGE:CXX>:-include;${NEFON_HIP_COMPAT_DIR}/cuda_runtime.h>"

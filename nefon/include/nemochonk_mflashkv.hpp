@@ -53,8 +53,15 @@
 #include <utility>
 #include <vector>
 
+#include "nefon_platform.hpp"
+
 #if defined(__linux__) || defined(__unix__)
 #define NC_MFLASH_POSIX 1
+#include <sys/uio.h>
+#if defined(__linux__) && defined(NEFON_HAS_IO_URING) && NEFON_HAS_IO_URING && __has_include(<liburing.h>)
+#include <liburing.h>
+#define NC_MFLASH_URING 1
+#endif
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -2244,6 +2251,23 @@ private:
 };
 
 class NvmeFileTier {
+    struct Lane {
+        enum State { Free, Pending, Ready, Failed } state[2]{};
+#if NC_MFLASH_URING
+        io_uring ring{};
+        bool active = false, broken = false;
+        void disable() noexcept {
+            if (active) ::io_uring_queue_exit(&ring);
+            broken = true;
+            active = false;
+            for (auto& s : state) if (s == Pending) s = Failed;
+        }
+        ~Lane() { disable(); }
+#endif
+    };
+    std::unique_ptr<Lane[]> lanes_;
+    uint8_t* slots_ = nullptr;
+    std::size_t n_lanes_ = 0;
 public:
     NvmeFileTier() = default;
     ~NvmeFileTier() noexcept { close(); }
@@ -2289,6 +2313,10 @@ public:
 
     void close() noexcept {
 #if NC_MFLASH_POSIX
+        lanes_.reset(); // queue drained before closing the tier
+        std::free(slots_);
+        slots_ = nullptr;
+        n_lanes_ = 0;
         if (fd_ >= 0) {
             (void)::close(fd_);
             fd_ = -1;
@@ -2302,6 +2330,88 @@ public:
     bool using_o_direct() const noexcept { return using_o_direct_; }
     std::size_t num_pages() const noexcept { return num_pages_; }
     const std::string& path() const noexcept { return path_; }
+
+    // Configure before publishing this tier to the I/O workers. One owner per lane.
+    bool enable_double_buf(std::size_t n, bool specified = false, bool value = false,
+                           bool force = false,
+                           hf::platform::RuntimeKind runtime = hf::platform::runtime()) noexcept {
+#if NC_MFLASH_POSIX
+        if (!is_open() || slots_ || !n || n > SIZE_MAX / (2 * kPageBytes) ||
+            !hf::platform::resolve_native_linux_feature(runtime, specified, value, force)) return false;
+        void* mem = nullptr;
+        if (::posix_memalign(&mem, kPageBytes, 2 * n * kPageBytes)) return false;
+        lanes_.reset(new (std::nothrow) Lane[n]);
+        if (!lanes_) { std::free(mem); return false; }
+        slots_ = static_cast<uint8_t*>(mem);
+        n_lanes_ = n;
+#if NC_MFLASH_URING
+        if (hf::platform::is_native_linux()) {
+            for (std::size_t i = 0; i < n; ++i)
+                lanes_[i].active = ::io_uring_queue_init(2, &lanes_[i].ring, 0) == 0;
+        }
+#endif
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    bool double_buf_active() const noexcept { return slots_ != nullptr; }
+    const void* slot_ptr(std::size_t lane, int slot) const noexcept {
+        return lane < n_lanes_ && (slot == 0 || slot == 1)
+            ? slots_ + (lane * 2 + slot) * kPageBytes : nullptr;
+    }
+
+    bool prefetch_page_async(std::size_t lane, int slot, uint32_t page) noexcept {
+#if NC_MFLASH_POSIX
+        void* ptr = const_cast<void*>(slot_ptr(lane, slot));
+        if (!ptr || page >= num_pages_) return false;
+        Lane& l = lanes_[lane];
+        if (l.state[slot] != Lane::Free) return false;
+        const off_t off = static_cast<off_t>(page) * kPageBytes;
+#if NC_MFLASH_URING
+        if (l.broken) return false; // retire this lane's buffers after a ring error
+        if (l.active) {
+            auto* sqe = ::io_uring_get_sqe(&l.ring);
+            if (!sqe) return false;
+            ::io_uring_prep_read(sqe, fd_, ptr, kPageBytes, off);
+            ::io_uring_sqe_set_data64(sqe, slot);
+            if (::io_uring_submit(&l.ring) != 1) { l.disable(); return false; }
+            l.state[slot] = Lane::Pending;
+            return true;
+        }
+#endif
+        // Blocking syscall on the existing worker, asynchronous to inference.
+        iovec vec{ptr, kPageBytes};
+        ssize_t got;
+        do { got = ::preadv(fd_, &vec, 1, off); } while (got < 0 && errno == EINTR);
+        if (got != static_cast<ssize_t>(kPageBytes)) return false;
+        l.state[slot] = Lane::Ready;
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    bool wait_page(std::size_t lane, int slot, MFlashKvPage4K* dst) noexcept {
+        const void* ptr = slot_ptr(lane, slot);
+        if (!ptr) return false;
+        Lane& l = lanes_[lane];
+#if NC_MFLASH_URING
+        while (l.state[slot] == Lane::Pending) {
+            io_uring_cqe* cqe = nullptr;
+            int rc = ::io_uring_wait_cqe(&l.ring, &cqe);
+            if (rc == -EINTR) continue;
+            if (rc < 0) { l.disable(); break; }
+            l.state[cqe->user_data] = cqe->res == int(kPageBytes) ? Lane::Ready : Lane::Failed;
+            ::io_uring_cqe_seen(&l.ring, cqe);
+        }
+#endif
+        const bool ok = dst && l.state[slot] == Lane::Ready;
+        if (ok) std::memcpy(dst, ptr, kPageBytes);
+        l.state[slot] = Lane::Free;
+        return ok;
+    }
 
     bool drop_os_cache() const noexcept {
 #if NC_MFLASH_POSIX && defined(POSIX_FADV_DONTNEED)
@@ -2414,7 +2524,7 @@ public:
         for (std::size_t i = 0u; i < num_threads_; ++i) {
             workers_.emplace_back([this, i]() {
                 hf::nemochonk::cpu_pin::pin_current_thread_to_vcache_ccd(static_cast<int>(i));
-                worker_loop();
+                worker_loop(i);
             });
         }
     }
@@ -2445,7 +2555,8 @@ public:
         const uint32_t* page_ids,
         MFlashKvPage4K* const* dst_ptrs,
         std::size_t count,
-        const PageReadFn& read_fn)
+        const PageReadFn& read_fn, NvmeFileTier* tier = nullptr,
+        std::size_t base = 0, std::size_t layer_pages = 0)
     {
         auto handle = std::make_shared<PrefetchBatchHandle>();
         handle->submit_time = std::chrono::steady_clock::now();
@@ -2457,7 +2568,13 @@ public:
         {
             std::lock_guard<std::mutex> lk(q_mtx_);
             for (std::size_t i = 0u; i < count; ++i) {
-                jobs_.push_back(Job{page_ids[i], dst_ptrs[i], &read_fn, handle});
+                Job j{page_ids[i], dst_ptrs[i], &read_fn, handle};
+                if (tier && tier->slot_ptr(num_threads_ - 1, 1) &&
+                    page_ids[i] < layer_pages && base <= UINT32_MAX - page_ids[i]) {
+                    j.tier = tier;
+                    j.file_page = static_cast<uint32_t>(base + page_ids[i]);
+                }
+                jobs_.push_back(std::move(j));
             }
             ++batches_submitted_;
         }
@@ -2531,26 +2648,50 @@ private:
         MFlashKvPage4K*                      dst;
         const PageReadFn*                    read_fn;
         std::shared_ptr<PrefetchBatchHandle> handle;
+        NvmeFileTier* tier = nullptr;
+        uint32_t file_page = 0;
     };
 
-    void worker_loop() noexcept {
+    void worker_loop(std::size_t lane) noexcept {
+        std::array<Job, 16> run{};
         for (;;) {
-            Job job{};
+            Job& job = run[0];
+            unsigned done = 1;
             {
                 std::unique_lock<std::mutex> lk(q_mtx_);
                 q_cv_.wait(lk, [&]() { return stop_ || !jobs_.empty(); });
                 if (stop_ && jobs_.empty()) return;
                 job = std::move(jobs_.front());
                 jobs_.pop_front();
+                while (job.tier && done < run.size() && !jobs_.empty() &&
+                       jobs_.front().handle == job.handle && jobs_.front().tier == job.tier) {
+                    run[done++] = std::move(jobs_.front());
+                    jobs_.pop_front();
+                }
             }
             const auto t0 = std::chrono::steady_clock::now();
-            const bool ok = (*job.read_fn)(job.page_id, job.dst);
+            unsigned failed = 0;
+            if (done == 1) {
+                if (!(*job.read_fn)(job.page_id, job.dst)) ++failed;
+            } else {
+                // Step 0 primes slot 0. Issue s before retiring s-1, then drain the last slot.
+                bool issued[2]{};
+                for (unsigned s = 0; s <= done; ++s) {
+                    if (s < done)
+                        issued[s & 1] = job.tier->prefetch_page_async(lane, s & 1, run[s].file_page);
+                    if (s == 0) continue;
+                    const int prev = (s - 1) & 1;
+                    const auto& j = run[s - 1];
+                    if ((!issued[prev] || !job.tier->wait_page(lane, prev, j.dst)) &&
+                        !(*j.read_fn)(j.page_id, j.dst)) ++failed;
+                }
+            }
             const auto t1 = std::chrono::steady_clock::now();
             const uint64_t ns = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
             job.handle->sum_io_ns.fetch_add(ns, std::memory_order_relaxed);
-            if (!ok) job.handle->failed.fetch_add(1u, std::memory_order_relaxed);
-            if (job.handle->pending.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            if (failed) job.handle->failed.fetch_add(failed, std::memory_order_relaxed);
+            if (job.handle->pending.fetch_sub(done, std::memory_order_acq_rel) == done) {
                 std::lock_guard<std::mutex> dlk(job.handle->done_mtx);
                 job.handle->done_cv.notify_all();
             }

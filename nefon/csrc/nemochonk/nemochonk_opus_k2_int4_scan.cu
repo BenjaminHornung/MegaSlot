@@ -398,6 +398,22 @@ __device__ __forceinline__ void k2_compute_qb_sample_span(
     }
 }
 
+// W53C L6(a): single selector for the sample index -> key offset map, so the
+// scoring kernel and both histogram passes can never disagree about which key
+// a given sample slot holds. PIGEON=false is the historical uniform strided
+// map; PIGEON=true is the structured 3,072-key pigeonhole set (sinks + local
+// causal + strided far) proven injective in the .cuh.
+template <bool PIGEON>
+__device__ __forceinline__ uint32_t k2_sample_key_offset(
+    uint32_t i, uint32_t span, uint32_t s_cnt)
+{
+    if constexpr (PIGEON) {
+        return opus_k2_pigeonhole_offset(i, span, s_cnt);
+    } else {
+        return opus_k2_sample_offset(i, span, s_cnt);
+    }
+}
+
 // Cooperative 128-thread load of one 16-query block (nibbles, scales, biases, head weights) into LDS.
 // Reading scales/biases from global memory per key tile cost 32 loads x 16 cache lines (64 B row stride).
 template <int Q_BITS>
@@ -1642,7 +1658,7 @@ void opus_k2_warm_tau_hist_kernel(
 //        strided keys in [key_base, vis) and writes float scores to
 //        sample_scores[q * sample_k + i] (aliased inside d_cands, 0 extra VRAM).
 // ============================================================================
-template <int Q_BITS, bool CAUSAL>
+template <int Q_BITS, bool CAUSAL, bool PIGEON = false>
 __global__ __launch_bounds__(128, 8)
 void opus_k2_warm_tau_sample_wmma_kernel(
     const uint8_t*  __restrict__ qn_base,
@@ -1731,7 +1747,7 @@ void opus_k2_warm_tau_sample_wmma_kernel(
         if (is_sample) {
             k_valid = (idx < s_cnt);
             if (k_valid) {
-                k_abs = key_base + opus_k2_sample_offset(idx, span, s_cnt);
+                k_abs = key_base + k2_sample_key_offset<PIGEON>(idx, span, s_cnt);
             }
         } else if (idx < topk_u) {
             if (do_seed) {
@@ -1802,7 +1818,7 @@ void opus_k2_warm_tau_sample_wmma_kernel(
 //   (rank = topk when rank_z <= 0, else opus_k2_sample_rank()).
 //   Outputs tau_out[q] = max(tau_prev[q], tau_sample[q]) (- tau_margin).
 // ============================================================================
-template <bool CAUSAL, uint32_t MAX_SAMPLE>
+template <bool CAUSAL, uint32_t MAX_SAMPLE, bool PIGEON = false>
 __global__ __launch_bounds__(256, 4)
 void opus_k2_hist_tau_from_samples_kernel(
     const float*    __restrict__ sample_scores,
@@ -1874,7 +1890,7 @@ void opus_k2_hist_tau_from_samples_kernel(
     uint32_t loc_cnt = 0u;
     bool loc_bad = false;
     for (uint32_t i = static_cast<uint32_t>(tid); i < s_cnt; i += 256u) {
-        const uint32_t k_abs = key_base + opus_k2_sample_offset(i, span, s_cnt);
+        const uint32_t k_abs = key_base + k2_sample_key_offset<PIGEON>(i, span, s_cnt);
         const bool ok_causal = (!CAUSAL || k_abs < vq) && (k_abs < key_end);
         if (!ok_causal) {
             s_sk[i] = 0u;
@@ -1930,7 +1946,7 @@ void opus_k2_hist_tau_from_samples_kernel(
             for (uint32_t i = static_cast<uint32_t>(tid); i < s_cnt; i += 256u) {
                 bool ok = all_causal_ok;
                 if (!ok) {
-                    const uint32_t k_abs = key_base + opus_k2_sample_offset(i, span, s_cnt);
+                    const uint32_t k_abs = key_base + k2_sample_key_offset<PIGEON>(i, span, s_cnt);
                     ok = (k_abs < vq) && (k_abs < key_end);
                 }
                 if (ok) {
@@ -4807,7 +4823,7 @@ int launch_prep_impl(
     return static_cast<int>(hipGetLastError());
 }
 
-template <int Q_BITS, bool CAUSAL>
+template <int Q_BITS, bool CAUSAL, bool PIGEON = false>
 int launch_warm_tau_sample_wmma_impl(
     const uint8_t*  d_qn,
     const float*    d_q_half_sc,
@@ -4841,7 +4857,7 @@ int launch_warm_tau_sample_wmma_impl(
     if (wgs_per_qb == 0u) wgs_per_qb = 1u;
 
     hipLaunchKernelGGL(
-        (opus_k2_warm_tau_sample_wmma_kernel<Q_BITS, CAUSAL>),
+        (opus_k2_warm_tau_sample_wmma_kernel<Q_BITS, CAUSAL, PIGEON>),
         dim3(n_qblocks * wgs_per_qb),
         dim3(128u),
         0,
@@ -4854,7 +4870,7 @@ int launch_warm_tau_sample_wmma_impl(
 
     if (eff_sample_k <= 4096) {
         hipLaunchKernelGGL(
-            (opus_k2_hist_tau_from_samples_kernel<CAUSAL, 4096u>),
+            (opus_k2_hist_tau_from_samples_kernel<CAUSAL, 4096u, PIGEON>),
             dim3(static_cast<unsigned int>(M)),
             dim3(256u),
             0,
@@ -4863,7 +4879,7 @@ int launch_warm_tau_sample_wmma_impl(
             eff_sample_k, topk, rank_z, tau_margin, d_tau_u32_preinit, d_tau_out);
     } else {
         hipLaunchKernelGGL(
-            (opus_k2_hist_tau_from_samples_kernel<CAUSAL, static_cast<uint32_t>(kMaxWarmSample)>),
+            (opus_k2_hist_tau_from_samples_kernel<CAUSAL, static_cast<uint32_t>(kMaxWarmSample), PIGEON>),
             dim3(static_cast<unsigned int>(M)),
             dim3(256u),
             0,
@@ -5389,6 +5405,20 @@ __device__ __forceinline__ void k2_wmma_score_tile_shared_q8_err(
         sp23[v] = sc.y;
     }
 
+    // W53C L6(b): hoist the eight key uint2 above the h loop. strip.k[sub][k][row]
+    // depends only on (sub, k, row) and never on h, so the h-outer form re-issued
+    // the very same 8 ds_read_b64 once per head -- 32 key LDS reads per tile where
+    // 8 suffice (-75%), which is exactly the traffic the g-outer/h-inner interchange
+    // was meant to remove. Keeping them in 16 VGPRs across the (unroll-disabled) h
+    // loop leaves every v_wmma, every shift and every fmaf with its exact original
+    // operands in its exact original order, so this is 0-ULP by construction rather
+    // than by test, and it costs 8 fewer VGPRs than g-outer (which must hold
+    // acc[4][8] live, +24, and must fully unroll BOTH loops so acc[h][v] stays a
+    // compile-time index -- otherwise the register array spills to scratch).
+    uint2 ku[kIdxKTiles];
+    #pragma unroll
+    for (int k = 0; k < kIdxKTiles; ++k) ku[k] = strip.k[sub][k][row];
+
     #pragma clang loop unroll(disable)
     for (int h = 0; h < kIdxHeads; ++h) {
         float acc_h[8];
@@ -5398,8 +5428,8 @@ __device__ __forceinline__ void k2_wmma_score_tile_shared_q8_err(
         #pragma unroll
         for (int g = 0; g < kIdxNumGroups; ++g) {
             const int k0 = g * 2;
-            const uint2 ku0 = strip.k[sub][k0][row];
-            const uint2 ku1 = strip.k[sub][k0 + 1][row];
+            const uint2 ku0 = ku[k0];
+            const uint2 ku1 = ku[k0 + 1];
             const k2_i2 fk0 = {static_cast<int32_t>(ku0.x), static_cast<int32_t>(ku0.y)};
             const k2_i2 fk1 = {static_cast<int32_t>(ku1.x), static_cast<int32_t>(ku1.y)};
             const int lds_p0_0 = ((h * kIdxKTiles + k0) * kQBlockRows + row) * 16;
@@ -5885,6 +5915,550 @@ void opus_k2_v2_stage2_q12_rescore_kernel(
     }
 }
 
+
+// ============================================================================
+// W52 Lever B2 + C2: single-kernel inline-Q12 DSA indexer (MQ=32, 128 keys/strip)
+// ============================================================================
+// Opt-in (NEFON_DSA_OPUS_K2_V2_INLINE=1). Fuses V2's Stage 1 + Stage 2 into one
+// kernel by keeping BOTH Q12 nibble planes resident in LDS, so survivors are
+// scored exactly in-place instead of being re-read as scattered 72 B rows.
+//
+// LDS budget (gfx1100, 64 KiB/CTA, 128 KiB/WGP):
+//     s_q      2 * kQBlockLds<12> (= 2 * 14,592)        = 29,184 B
+//     s_kbuf   2 * sizeof(K2V2iSharedKeyStrip)          = 18,432 B
+//     s_stage  512 * 4 * sizeof(OpusK2Cand)             = 16,384 B   <-- C2
+//     s_bad_q_mask[2] + s_cta_max_vq                    =     12 B
+//                                                 total = 64,012 B (62.51 KiB)
+//  -> fits one CTA (<= 65,536 B) AND 2 CTAs/WGP (128,024 <= 131,072 B).
+//
+// C2: dropping the Q8 screen's error tables (kl_h / bad_mask / E_g), which the
+// exact Q12 score makes unnecessary, is what buys the 4-slot candidate staging
+// (kV2iStagePerThread 2 -> 4), halving the per-row atomicAdd(cand_cnt) traffic.
+// The per-group __builtin_amdgcn_sched_barrier(0) is NOT removed: it lives
+// inside k2_wmma_score_tile_loaded<12>, which is shared verbatim with the legacy
+// scan, warm-tau and overflow-rescue kernels, so touching it would perturb their
+// codegen for zero gain here (the inline kernel already measures 0 spills).
+
+inline constexpr int kV2iQBlocksPerGroup = 2;                                   // MQ = 32 queries/CTA
+inline constexpr int kV2iKeySubtiles     = 8;                                   // 8 x 16 = 128 keys/strip
+inline constexpr int kV2iGroupQueries    = kV2iQBlocksPerGroup * kQBlockRows;   // 32
+inline constexpr int kV2iBlockThreads    = 512;                                 // 16 waves/CTA
+inline constexpr int kV2iQBlockLdsBytes  = kQBlockLds<12>;                      // 14,592 B
+inline constexpr int kV2iStagePerThread  = 4;                                   // 16,384 B staging
+inline constexpr int kV2iStripKeys       = kV2iKeySubtiles * kKeyTileRows;      // 128
+inline constexpr int kV2iStripShift      = 7;                                   // log2(kV2iStripKeys)
+static_assert(kV2iStripKeys == (1 << kV2iStripShift), "strip must be a power of two");
+static_assert(kV2iGroupQueries == 32 && kV2iBlockThreads == 16 * 32,
+              "16 waves must cover 8 key subtiles x 2 query blocks exactly");
+static_assert(kV2iQBlockLdsBytes == kQ12Plane0Bytes + kQ12Plane1Bytes + kQMetaBytes + kQWBytes,
+              "inline qblock LDS must match k2_wmma_score_tile_loaded<12>'s offsets exactly");
+
+// 128-key strip. Holds exactly the bytes k2_load_key_tile_rsrc() would have put
+// in a K2KeyTile, laid out so lane `row` can rebuild its own tile with 9 ds_read
+// ops and zero cross-lane traffic.
+struct alignas(16) K2V2iSharedKeyStrip {
+    uint2 k[kV2iKeySubtiles][kIdxKTiles][kKeyTileRows];   // 8,192 B: [sub][kt][key16]
+    uint2 sc[kV2iKeySubtiles][kKeyTileRows];              // 1,024 B: [sub][key16] packed 4x fp16
+};
+static_assert(sizeof(K2V2iSharedKeyStrip) == 9216, "K2V2iSharedKeyStrip size check");
+
+// One wave issues a (subtile, group-pair) slice: 32 B of nibbles + the 8 B scale
+// word, so 16 waves cover all 8 subtiles x 4 scale groups in a single round.
+struct K2V2iPrefetchRegs {
+    uint4 kv0;
+    uint4 kv1;
+    uint2 sc;
+    bool  k_valid;
+};
+
+__device__ __forceinline__ void k2_v2i_issue_key_strip(
+    K2V2iPrefetchRegs& regs,
+    K2BufRsrc          k_rsrc,
+    uint32_t           key_base,
+    uint32_t           key_end_abs,
+    uint32_t           step,
+    uint32_t           n_tiles,
+    int                sub,
+    int                gp,
+    int                lane)
+{
+    const uint32_t tile_idx = step * static_cast<uint32_t>(kV2iKeySubtiles) + static_cast<uint32_t>(sub);
+    const uint32_t k_abs = key_base + (tile_idx << 4) + static_cast<uint32_t>(lane);
+    const bool k_valid = (lane < kKeyTileRows) && (tile_idx < n_tiles) && (k_abs < key_end_abs);
+    regs.k_valid = k_valid;
+    if (k_valid) {
+        const uint32_t k_off = k_abs * static_cast<uint32_t>(kIdxKRowBytesI4);
+        regs.kv0 = k2_buf_ld_b128(k_rsrc, k_off + static_cast<uint32_t>(gp * 32));
+        regs.kv1 = k2_buf_ld_b128(k_rsrc, k_off + static_cast<uint32_t>(gp * 32 + 16));
+        regs.sc  = k2_buf_ld_b64 (k_rsrc, k_off + static_cast<uint32_t>(kIdxKNibbleBytes));
+    } else {
+        regs.kv0 = make_uint4(0u, 0u, 0u, 0u);
+        regs.kv1 = make_uint4(0u, 0u, 0u, 0u);
+        regs.sc  = make_uint2(0u, 0u);
+    }
+}
+
+__device__ __forceinline__ void k2_v2i_commit_key_strip(
+    K2V2iSharedKeyStrip&      dst,
+    const K2V2iPrefetchRegs&  regs,
+    int                       sub,
+    int                       gp,
+    int                       lane)
+{
+    if (lane < kKeyTileRows) {
+        // gp selects scale groups {2*gp, 2*gp+1}, i.e. k-tiles 4*gp .. 4*gp+3,
+        // matching k2_load_key_tile_rsrc()'s uint4 -> k_u2[] unpacking exactly.
+        dst.k[sub][gp * 4 + 0][lane] = make_uint2(regs.kv0.x, regs.kv0.y);
+        dst.k[sub][gp * 4 + 1][lane] = make_uint2(regs.kv0.z, regs.kv0.w);
+        dst.k[sub][gp * 4 + 2][lane] = make_uint2(regs.kv1.x, regs.kv1.y);
+        dst.k[sub][gp * 4 + 3][lane] = make_uint2(regs.kv1.z, regs.kv1.w);
+        if (gp == 0) {
+            dst.sc[sub][lane] = regs.sc;
+        }
+    }
+}
+
+// Rebuilds lane `row`'s K2KeyTile from the LDS strip. Byte-for-byte the tile
+// k2_load_key_tile_rsrc() would have produced for key (tile_base + row), so
+// k2_wmma_score_tile_loaded<12>() -- including its ds_bpermute scale gather from
+// lane (v<<1)|hi16, which always lands in lanes 0..15 -- is 0-ULP identical.
+__device__ __forceinline__ void k2_v2i_tile_from_strip(
+    K2KeyTile&                 kt,
+    const K2V2iSharedKeyStrip& strip,
+    int                        sub,
+    int                        row)
+{
+    kt.sc_u2 = strip.sc[sub][row];
+    #pragma unroll
+    for (int k = 0; k < kIdxKTiles; ++k) {
+        kt.k_u2[k] = strip.k[sub][k][row];
+    }
+}
+
+// Cooperative 512-thread loader: 256 threads per q-block, one (head, group) pair
+// and one query row each. Both Q12 planes are copied verbatim from HBM (no
+// Q12 -> Q8 projection, no residual accumulation), and the meta table is filled
+// with the same (q_half_sc12, q_bias12) pair Stage 2 reads straight from HBM.
+__device__ __forceinline__ void k2_v2i_load_mq32_q12_to_lds_512(
+    const uint8_t* __restrict__ qn12_base,
+    const float*   __restrict__ q_half_sc12_base,
+    const int32_t* __restrict__ q_bias12_base,
+    const float*   __restrict__ w_copy,
+    int                         M,
+    uint32_t                    qb_base,
+    int                         tid,
+    uint8_t                     (&s_q)[kV2iQBlocksPerGroup][kV2iQBlockLdsBytes],
+    uint32_t                    (&s_bad_q_mask)[kV2iQBlocksPerGroup])
+{
+    const K2BufRsrc qn_rsrc  = k2_make_buf_rsrc(qn12_base);
+    const K2BufRsrc qhs_rsrc = k2_make_buf_rsrc(reinterpret_cast<const uint8_t*>(q_half_sc12_base));
+    const K2BufRsrc qb_rsrc  = k2_make_buf_rsrc(reinterpret_cast<const uint8_t*>(q_bias12_base));
+    const K2BufRsrc w_rsrc   = k2_make_buf_rsrc(reinterpret_cast<const uint8_t*>(w_copy));
+
+    const int      qb_loc  = tid >> 8;         // 0..1
+    const int      sub_tid = tid & 255;        // 0..255
+    const int      r       = sub_tid & (kQBlockRows - 1);
+    const int      hg      = sub_tid >> 4;     // 0..15 == h * kIdxNumGroups + g
+    const int      h       = hg >> 2;
+    const int      g       = hg & 3;
+    const uint32_t qb      = qb_base + static_cast<uint32_t>(qb_loc);
+    const size_t   q       = static_cast<size_t>(qb) * kQBlockRows + static_cast<size_t>(r);
+    const bool     active  = (q < static_cast<size_t>(M));
+    bool row_bad = false;
+
+    if (tid < kV2iQBlocksPerGroup) s_bad_q_mask[tid] = 0u;
+    __syncthreads();
+
+    uint8_t* qb_lds = s_q[qb_loc];
+    K2QMeta* s_meta = reinterpret_cast<K2QMeta*>(qb_lds + kQNibbleLds<12>);
+    float*   s_w    = reinterpret_cast<float*>(qb_lds + kQNibbleLds<12> + kQMetaBytes);
+
+    #pragma clang loop unroll(disable)
+    for (int sub = 0; sub < 2; ++sub) {
+        const int k = g * 2 + sub;
+        uint4 p0 = make_uint4(0u, 0u, 0u, 0u);
+        uint2 p1 = make_uint2(0u, 0u);
+        if (active) {
+            p0 = k2_buf_ld_b128(qn_rsrc, static_cast<uint32_t>(qn_q12_p0_offset(qb, h, k, r)));
+            p1 = k2_buf_ld_b64 (qn_rsrc, static_cast<uint32_t>(qn_q12_p1_offset(qb, h, k, r)));
+        }
+        const int slot = (h * kIdxKTiles + k) * kQBlockRows + r;
+        *reinterpret_cast<uint4*>(qb_lds + slot * 16) = p0;
+        *reinterpret_cast<uint2*>(qb_lds + kQ12Plane0Bytes + slot * 8) = p1;
+    }
+
+    float   qhs12 = 0.0f;
+    int32_t qb12  = 0;
+    if (active) {
+        const uint32_t m_off = static_cast<uint32_t>(
+            q * (kIdxHeads * kIdxNumGroups) + static_cast<size_t>(hg)) * 4u;
+        qhs12 = __uint_as_float(k2_buf_ld_b32(qhs_rsrc, m_off));
+        qb12  = static_cast<int32_t>(k2_buf_ld_b32(qb_rsrc, m_off));
+        // Fail-closed mirror of opus_k2_twostage_group_l2_coeff()'s scale guards.
+        // V2 reaches the same decision through its E_g table; without that table
+        // the guard has to be explicit, otherwise a denormal/NaN scale would be
+        // scored as NaN and silently dropped instead of going to exact rescue.
+        const float qhs8 = 16.0f * qhs12;
+        if (!(qhs12 >= 0.0f) || !isfinite(qhs8) ||
+            (qhs12 != 0.0f && (qhs12 < 1e-28f || qhs12 > 1e18f))) {
+            row_bad = true;
+        }
+    }
+    K2QMeta e;
+    e.half_sc = qhs12;
+    e.bias    = qb12;
+    s_meta[hg * kQBlockRows + r] = e;
+
+    if (sub_tid < kIdxHeads * kQBlockRows) {
+        const int hw = sub_tid >> 4;
+        const uint32_t w_off = static_cast<uint32_t>(
+            q * kIdxHeads + static_cast<size_t>(hw)) * 4u;
+        const float wh = active ? __uint_as_float(k2_buf_ld_b32(w_rsrc, w_off)) : 0.0f;
+        s_w[sub_tid] = wh;
+        if (active && (!isfinite(wh) || (wh != 0.0f && (fabsf(wh) < 1e-28f || fabsf(wh) > 1e8f)))) {
+            row_bad = true;
+        }
+    }
+    if (row_bad) {
+        atomicOr(&s_bad_q_mask[qb_loc], 1u << static_cast<uint32_t>(r));
+    }
+    __syncthreads();
+}
+
+// Single-kernel inline-Q12 scan. Mirrors opus_k2_v2_mq64_stage1_kernel's control
+// flow (same slicing, same double-buffered prefetch, same SPARSE contract) but
+// scores exactly and applies Stage 2's keeper rule inline, so out_cands /
+// cand_cnt are final on return.
+template <bool CAUSAL, bool SPARSE>
+__global__ __launch_bounds__(kV2iBlockThreads, 1)
+void opus_k2_v2_inline_mq32_q12_kernel(
+    const uint8_t*  __restrict__ qn12_base,
+    const float*    __restrict__ q_half_sc12_base,
+    const int32_t*  __restrict__ q_bias12_base,
+    const float*    __restrict__ w_copy,
+    const float*    __restrict__ tau_in,
+    const uint32_t* __restrict__ vis_in,
+    const uint8_t*  __restrict__ idx_k_i4,
+    int             M,
+    int             past_len,
+    uint32_t        key_base,
+    uint32_t        n_keys,
+    uint32_t        steps_per_wg,
+    uint32_t        wgs_per_grp,
+    float           tau_margin,
+    OpusK2Cand*     __restrict__ out_cands,
+    uint32_t*       __restrict__ cand_cnt,
+    uint32_t*       __restrict__ overflow_flag,
+    uint32_t        cand_cap,
+    uint32_t        topk_u,
+    const int32_t*  __restrict__ active_blocks,
+    uint32_t        n_active_blocks,
+    const int32_t*  __restrict__ active_count,
+    uint32_t        sid_block_size,
+    uint32_t        spb_shift,
+    uint32_t        spb_mask)
+{
+    __shared__ __align__(16) uint8_t             s_q[kV2iQBlocksPerGroup][kV2iQBlockLdsBytes];
+    __shared__ __align__(16) K2V2iSharedKeyStrip s_kbuf[2];
+    __shared__ OpusK2Cand                        s_stage[kV2iBlockThreads * kV2iStagePerThread];
+    __shared__ uint32_t                          s_bad_q_mask[kV2iQBlocksPerGroup];
+    __shared__ uint32_t                          s_cta_max_vq;
+
+    const uint32_t gid  = static_cast<uint32_t>(blockIdx.x);
+    const int      tid  = static_cast<int>(threadIdx.x);
+    const int      wave = tid >> 5;   // 0..15
+    const int      lane = tid & 31;
+    const int      sub  = wave >> 1;  // 0..7  16-key subtile inside the 128-key strip
+    const int      qb_l = wave & 1;   // 0..1  16-query block inside the MQ=32 group
+    const int      row  = lane & 15;
+    const int      hi16 = lane >> 4;
+
+    const uint32_t grp     = gid / wgs_per_grp;
+    const uint32_t wg_sl   = gid % wgs_per_grp;
+    const uint32_t qb_base = grp * static_cast<uint32_t>(kV2iQBlocksPerGroup);
+    const uint32_t qb      = qb_base + static_cast<uint32_t>(qb_l);
+
+    k2_v2i_load_mq32_q12_to_lds_512(
+        qn12_base, q_half_sc12_base, q_bias12_base, w_copy, M, qb_base, tid, s_q, s_bad_q_mask);
+
+    const uint32_t n_tiles = (n_keys + static_cast<uint32_t>(kKeyTileRows) - 1u) /
+                             static_cast<uint32_t>(kKeyTileRows);
+    uint32_t n_steps;
+    if constexpr (SPARSE) {
+        uint32_t n_blk = n_active_blocks;
+        if (active_count != nullptr) {
+            const int32_t c = *active_count;
+            const uint32_t cu = (c > 0) ? static_cast<uint32_t>(c) : 0u;
+            if (cu < n_blk) n_blk = cu;
+        }
+        n_steps = n_blk << spb_shift;
+    } else {
+        n_steps = (n_tiles + static_cast<uint32_t>(kV2iKeySubtiles) - 1u) /
+                  static_cast<uint32_t>(kV2iKeySubtiles);
+    }
+    const uint32_t s0     = wg_sl * steps_per_wg;
+    const uint32_t s1_raw = s0 + steps_per_wg;
+    uint32_t       s1     = (s1_raw < n_steps) ? s1_raw : n_steps;
+    if (s0 >= s1) return;
+
+    auto phys_step = [&](uint32_t s) -> uint32_t {
+        if constexpr (!SPARSE) {
+            return s;
+        } else {
+            const uint32_t blk  = static_cast<uint32_t>(active_blocks[s >> spb_shift]);
+            const uint32_t kabs = blk * sid_block_size + ((s & spb_mask) << kV2iStripShift);
+            return (kabs >= key_base) ? ((kabs - key_base) >> kV2iStripShift) : 0u;
+        }
+    };
+
+    const int      q_global_i = static_cast<int>(qb) * kQBlockRows + row;
+    const bool     q_active   = (q_global_i < M);
+    const uint32_t q_global   = static_cast<uint32_t>(q_global_i);
+
+    const uint32_t vq = CAUSAL
+        ? (q_active
+            ? ((vis_in != nullptr) ? vis_in[q_global] : static_cast<uint32_t>(past_len + q_global_i + 1))
+            : 0u)
+        : 0xFFFFFFFFu;
+
+    const float raw_tq = (q_active && tau_in != nullptr) ? tau_in[q_global] : -FLT_MAX;
+    const float tq     = (raw_tq == -FLT_MAX || tau_margin == 0.0f) ? raw_tq : (raw_tq - tau_margin);
+    const bool row_bad_q = q_active && ((((s_bad_q_mask[qb_l] >> row) & 1u) != 0u) ||
+                                        !isfinite(raw_tq) || (raw_tq == -FLT_MAX) || !isfinite(tq));
+    bool row_ov = row_bad_q;
+    if (sub == 0 && row_bad_q && hi16 == 0) {
+        if (cand_cap < 0xFFFFFFFEu) {
+            atomicMax(cand_cnt + q_global, cand_cap + 1u);
+        } else {
+            atomicExch(cand_cnt + q_global, cand_cap);
+        }
+        atomicExch(overflow_flag, 1u);
+    }
+
+    if constexpr (CAUSAL) {
+        if (tid == 0) s_cta_max_vq = 0u;
+        __syncthreads();
+        const uint32_t w_max = k2_wave_max_u32(vq);
+        if (lane == 0 && sub == 0) atomicMax(&s_cta_max_vq, w_max);
+        __syncthreads();
+        const uint32_t cta_max_vq = s_cta_max_vq;
+        if (cta_max_vq <= key_base ||
+            (key_base + (phys_step(s0) << kV2iStripShift)) >= cta_max_vq) {
+            return;
+        }
+        if constexpr (!SPARSE) {
+            const uint32_t max_vis_steps =
+                ((cta_max_vq - key_base) + static_cast<uint32_t>(kV2iStripKeys) - 1u) >> kV2iStripShift;
+            if (s1 > max_vis_steps) s1 = max_vis_steps;
+            if (s0 >= s1) return;
+        }
+    }
+
+    const uint32_t key_end_abs = key_base + n_keys;
+    const uint32_t tie_win_end = key_base + topk_u;
+    const K2BufRsrc k_rsrc     = k2_make_buf_rsrc(idx_k_i4);
+    const int ld_gp            = wave & 1;
+    uint32_t staged            = 0u;
+
+    auto flush_stage = [&]() {
+        const uint32_t peer_n = static_cast<uint32_t>(__shfl_xor(static_cast<int>(staged), 16, 32));
+        const uint32_t pair_n = staged + peer_n;
+        uint32_t base_at = 0u;
+        uint32_t ov_now  = 0u;
+        if (hi16 == 0 && pair_n != 0u) {
+            if (!row_ov) {
+                base_at = atomicAdd(cand_cnt + q_global, pair_n);
+                if (pair_n > cand_cap || base_at > cand_cap - pair_n) {
+                    atomicExch(overflow_flag, 1u);
+                    ov_now = 1u;
+                }
+            } else {
+                ov_now = 1u;
+            }
+        }
+        const uint32_t peer_base = static_cast<uint32_t>(__shfl_xor(static_cast<int>(base_at), 16, 32));
+        const uint32_t peer_ov   = static_cast<uint32_t>(__shfl_xor(static_cast<int>(ov_now), 16, 32));
+        if ((ov_now | peer_ov) != 0u) {
+            row_ov = true;
+        }
+        if (!row_ov) {
+            const uint32_t at0 = (hi16 == 0) ? base_at : (peer_base + peer_n);
+            OpusK2Cand* q_out = out_cands + static_cast<size_t>(q_global) * static_cast<size_t>(cand_cap);
+            for (uint32_t i = 0u; i < staged; ++i) {
+                if (at0 + i < cand_cap) {
+                    q_out[at0 + i] = s_stage[static_cast<uint32_t>(tid) + i * static_cast<uint32_t>(kV2iBlockThreads)];
+                }
+            }
+        }
+        staged = 0u;
+    };
+
+    // Stage 2's keeper rule, applied inline to the exact Q12 score. `v` stays a
+    // compile-time index so sum[] never needs dynamic register addressing (which
+    // is what would otherwise force a scratch spill of the 8-float accumulator).
+    auto stage_candidates = [&](uint32_t cur_tile_abs, const float (&sum)[8]) {
+        uint32_t cand_mask = 0u;
+        if (q_active && !row_ov) {
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const uint32_t src_l   = static_cast<uint32_t>((v << 1) | hi16);
+                const uint32_t key_abs = cur_tile_abs + src_l;
+                if (key_abs < key_end_abs && (!CAUSAL || key_abs < vq)) {
+                    const float sv = sum[v];
+                    if (sv > tq || (key_abs < tie_win_end && sv == tq)) {
+                        cand_mask |= (1u << v);
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const uint32_t mine = (cand_mask >> v) & 1u;
+            if (k2_ballot_nonzero(
+                    (mine != 0u && staged >= static_cast<uint32_t>(kV2iStagePerThread)) ? 1u : 0u)) {
+                flush_stage();
+            }
+            if (mine != 0u) {
+                OpusK2Cand e;
+                e.key   = cur_tile_abs + static_cast<uint32_t>((v << 1) | hi16);
+                e.score = sum[v];
+                s_stage[static_cast<uint32_t>(tid) + staged * static_cast<uint32_t>(kV2iBlockThreads)] = e;
+                ++staged;
+            }
+        }
+    };
+
+    K2V2iPrefetchRegs pf;
+    k2_v2i_issue_key_strip(pf, k_rsrc, key_base, key_end_abs, phys_step(s0), n_tiles, sub, ld_gp, lane);
+    k2_v2i_commit_key_strip(s_kbuf[0], pf, sub, ld_gp, lane);
+    __syncthreads();
+
+    for (uint32_t st = s0; st < s1; ++st) {
+        const uint32_t pst = phys_step(st);
+        if constexpr (CAUSAL && SPARSE) {
+            if (key_base + (pst << kV2iStripShift) >= s_cta_max_vq) break;
+        }
+        const int  buf_cur = static_cast<int>((st - s0) & 1u);
+        const int  buf_nxt = buf_cur ^ 1;
+        const bool has_nxt = (st + 1u < s1);
+        if (has_nxt) {
+            k2_v2i_issue_key_strip(
+                pf, k_rsrc, key_base, key_end_abs, phys_step(st + 1u), n_tiles, sub, ld_gp, lane);
+        }
+
+        const uint32_t tile_idx     = pst * static_cast<uint32_t>(kV2iKeySubtiles) + static_cast<uint32_t>(sub);
+        const uint32_t cur_tile_abs = key_base + (tile_idx << 4);
+        bool do_compute = (tile_idx < n_tiles) && (k2_ballot_nonzero((q_active && !row_ov) ? 1u : 0u) != 0u);
+        if constexpr (CAUSAL) {
+            if (do_compute) {
+                do_compute = (__builtin_amdgcn_ballot_w32(cur_tile_abs < vq) != 0u);
+            }
+        }
+        if (do_compute) {
+            K2KeyTile kt;
+            k2_v2i_tile_from_strip(kt, s_kbuf[buf_cur], sub, row);
+            float sum[8];
+            k2_wmma_score_tile_loaded<12>(s_q[qb_l], kt, row, hi16, sum);
+            stage_candidates(cur_tile_abs, sum);
+        }
+
+        if (has_nxt) {
+            k2_v2i_commit_key_strip(s_kbuf[buf_nxt], pf, sub, ld_gp, lane);
+            __syncthreads();
+        }
+    }
+
+    if (k2_ballot_nonzero(staged)) flush_stage();
+}
+
+template <bool CAUSAL>
+int launch_opus_k2_v2_inline_impl(
+    const uint8_t*  d_qn12,
+    const float*    d_q_half_sc12,
+    const int32_t*  d_q_bias12,
+    const float*    d_w_copy,
+    const float*    d_tau,
+    const uint32_t* d_vis,
+    const uint8_t*  d_idx_k_i4,
+    int             M,
+    int             past_len,
+    uint32_t        key_base,
+    uint32_t        n_keys,
+    float           tau_margin,
+    OpusK2Cand*     d_out_cands,
+    uint32_t*       d_cand_cnt,
+    uint32_t*       d_overflow,
+    uint32_t        cand_cap,
+    uint32_t        topk_u,
+    hipStream_t     stream,
+    const int32_t*  d_active_blocks,
+    int             n_active_blocks,
+    int             sid_block_size,
+    const int32_t*  d_active_count)
+{
+    const uint32_t n_qblocks = static_cast<uint32_t>((M + kQBlockRows - 1) / kQBlockRows);
+    const uint32_t n_groups  = (n_qblocks + static_cast<uint32_t>(kV2iQBlocksPerGroup) - 1u) /
+                               static_cast<uint32_t>(kV2iQBlocksPerGroup);
+    const uint32_t n_tiles   = (n_keys + static_cast<uint32_t>(kKeyTileRows) - 1u) /
+                               static_cast<uint32_t>(kKeyTileRows);
+
+    // Same SPARSE admission test as V2, retuned for the 128-key strip: a SID
+    // block must still be a whole number of logical steps, so kV2iKeySubtiles
+    // staying a power of two is what keeps spb_shift/spb_mask exact.
+    const uint32_t steps_per_blk =
+        (sid_block_size >= kV2iStripKeys)
+            ? (static_cast<uint32_t>(sid_block_size) / static_cast<uint32_t>(kV2iStripKeys))
+            : 0u;
+    const bool sparse =
+        (d_active_blocks != nullptr) && (n_active_blocks > 0) && (steps_per_blk != 0u) &&
+        ((static_cast<uint32_t>(sid_block_size) &
+          (static_cast<uint32_t>(sid_block_size) - 1u)) == 0u) &&
+        ((key_base % static_cast<uint32_t>(sid_block_size)) == 0u);
+
+    uint32_t spb_shift = 0u;
+    while ((1u << spb_shift) < steps_per_blk) ++spb_shift;
+    const uint32_t spb_mask = (steps_per_blk != 0u) ? (steps_per_blk - 1u) : 0u;
+
+    const uint32_t n_steps = sparse
+        ? (static_cast<uint32_t>(n_active_blocks) * steps_per_blk)
+        : ((n_tiles + static_cast<uint32_t>(kV2iKeySubtiles) - 1u) /
+           static_cast<uint32_t>(kV2iKeySubtiles));
+    if (n_groups == 0u || n_steps == 0u) return 0;
+
+    constexpr uint32_t kTargetWgs = 384u; // 4x resident waves across 96 CUs @ 2 CTAs/WGP
+    uint32_t wgs_per_grp = (kTargetWgs + n_groups - 1u) / n_groups;
+    if (wgs_per_grp > n_steps) wgs_per_grp = n_steps;
+    if (wgs_per_grp == 0u) wgs_per_grp = 1u;
+    const uint32_t steps_per_wg = (n_steps + wgs_per_grp - 1u) / wgs_per_grp;
+
+    if (sparse) {
+        hipLaunchKernelGGL(
+            (opus_k2_v2_inline_mq32_q12_kernel<CAUSAL, true>),
+            dim3(n_groups * wgs_per_grp),
+            dim3(static_cast<unsigned int>(kV2iBlockThreads)),
+            0,
+            stream,
+            d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
+            M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
+            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
+            d_active_blocks, static_cast<uint32_t>(n_active_blocks), d_active_count,
+            static_cast<uint32_t>(sid_block_size), spb_shift, spb_mask);
+    } else {
+        hipLaunchKernelGGL(
+            (opus_k2_v2_inline_mq32_q12_kernel<CAUSAL, false>),
+            dim3(n_groups * wgs_per_grp),
+            dim3(static_cast<unsigned int>(kV2iBlockThreads)),
+            0,
+            stream,
+            d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
+            M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
+            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
+            nullptr, 0u, nullptr, 0u, 0u, 0u);
+    }
+    // No Stage 2: cand_cnt / out_cands are already exact and compacted.
+    return static_cast<int>(hipGetLastError());
+}
+
 template <bool CAUSAL>
 int launch_opus_k2_v2_impl(
     const uint8_t*  d_qn12,
@@ -5910,6 +6484,15 @@ int launch_opus_k2_v2_impl(
     int             sid_block_size,
     const int32_t*  d_active_count)
 {
+    // W52 Lever B2 (opt-in): one exact-Q12 kernel instead of Stage 1 + Stage 2.
+    if (opus_k2_v2_inline_env_enabled()) {
+        return launch_opus_k2_v2_inline_impl<CAUSAL>(
+            d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
+            M, past_len, key_base, n_keys, tau_margin,
+            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u, stream,
+            d_active_blocks, n_active_blocks, sid_block_size, d_active_count);
+    }
+
     const uint32_t n_qblocks = static_cast<uint32_t>((M + kQBlockRows - 1) / kQBlockRows);
     const uint32_t n_groups  = (n_qblocks + static_cast<uint32_t>(kV2QBlocksPerGroup) - 1u) /
                                static_cast<uint32_t>(kV2QBlocksPerGroup);
@@ -6320,12 +6903,43 @@ int launch_opus_k2_int4_wmma_dsa_scan(
     int32_t*  d_q_bias    = reinterpret_cast<int32_t*>(base + lay.q_bias_offset);
     float*    d_w_copy    = reinterpret_cast<float*>(base + lay.w_offset);
     float*    d_tau_slot  = reinterpret_cast<float*>(base + lay.tau_offset);
-    uint32_t* d_cand_cnt  = reinterpret_cast<uint32_t*>(base + lay.cand_cnt_offset);
     uint32_t* d_tie_cnt   = reinterpret_cast<uint32_t*>(base + lay.tie_cnt_offset);
-    uint32_t* d_overflow  = reinterpret_cast<uint32_t*>(base + lay.overflow_offset);
     OpusK2Cand* d_cands   = params.d_out_cands
         ? params.d_out_cands
         : reinterpret_cast<OpusK2Cand*>(base + lay.cands_offset);
+
+    // W53C L6(b): produce cand_cnt / overflow straight into the caller's output
+    // buffers instead of filling a scratch slot and copying it over at the end.
+    // launch_prep_impl below already zero-initialises both THROUGH these very
+    // pointers, every producer and consumer in this function uses the same two
+    // variables, and d_cands directly above sets the identical precedent -- so the
+    // same bytes land in the same place and the two trailing D2D hipMemcpyAsync
+    // launches disappear (2 per scan call = 1,056 fewer /dev/dxg submissions over a
+    // 528-call 138K prefill). Guarded: if the caller's buffer overlaps the scratch
+    // arena or the candidate array it is not independent storage, so keep the copy
+    // (a D2D memcpy between overlapping ranges would have been UB anyway).
+    const uintptr_t sc_lo = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t sc_hi = sc_lo + static_cast<uintptr_t>(params.scratch_bytes);
+    const uintptr_t cd_lo = reinterpret_cast<uintptr_t>(d_cands);
+    // Both the caller-supplied and the scratch candidate array are
+    // lay.max_queries x lay.cand_cap OpusK2Cand, i.e. exactly lay.cands_bytes.
+    const uintptr_t cd_hi = cd_lo + static_cast<uintptr_t>(lay.cands_bytes);
+    const auto disjoint = [&](const void* q, size_t bytes) noexcept -> bool {
+        if (q == nullptr) return false;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(q);
+        const uintptr_t hi = lo + static_cast<uintptr_t>(bytes);
+        return (hi <= sc_lo || lo >= sc_hi) && (hi <= cd_lo || lo >= cd_hi);
+    };
+    const bool direct_cnt = !params.emit_dense_scores &&
+        disjoint(params.d_out_cnt, static_cast<size_t>(params.M) * sizeof(uint32_t));
+    const bool direct_ovf = !params.emit_dense_scores &&
+        disjoint(params.d_out_overflow, sizeof(uint32_t));
+    uint32_t* d_cand_cnt  = direct_cnt
+        ? params.d_out_cnt
+        : reinterpret_cast<uint32_t*>(base + lay.cand_cnt_offset);
+    uint32_t* d_overflow  = direct_ovf
+        ? params.d_out_overflow
+        : reinterpret_cast<uint32_t*>(base + lay.overflow_offset);
 
     const bool use_strided_wmma = (!params.emit_dense_scores && params.d_warm_tau == nullptr &&
                                    params.strided_sample_k > 0);
@@ -6383,49 +6997,52 @@ int launch_opus_k2_int4_wmma_dsa_scan(
     float eff_margin = params.tau_margin;
     if (!params.emit_dense_scores && d_tau_eff == nullptr) {
         if (use_strided_wmma) {
-            const int eff_sk = (params.strided_sample_k > kMaxWarmSample) ? kMaxWarmSample : params.strided_sample_k;
+            const int uni_sk = (params.strided_sample_k > kMaxWarmSample) ? kMaxWarmSample : params.strided_sample_k;
+            const bool has_seed = (params.d_seed_keys != nullptr && params.seed_k == params.topk &&
+                                   params.seed_row_stride == 0);
+            const bool use_rec  = (!has_seed && params.recent_window_k > 0);
+            // W53C L6(a), opt-in: swap the 4,096-key uniform sample + 4.0-sigma rank
+            // estimate for the deterministic 3,072-key pigeonhole set and the EXACT
+            // topk-th order statistic inside it (rank_z = 0 makes opus_k2_sample_rank
+            // return topk verbatim; tau_margin = 0 removes the last bit of slack).
+            // That turns tau from an estimate into a certified 0-FN lower bound on
+            // s_(topk)([0, v_q)) -- see the proof above opus_k2_pigeonhole_offset --
+            // while scoring 25% fewer keys. Requires topk < 3,072 (the order statistic
+            // must exist inside S_0) and that M x 3,072 floats still alias into the
+            // candidate array, so the sample buffer is sized from the effective
+            // sample_k rather than the uniform one.
+            const bool pigeon = opus_k2_pigeonhole_tau_env_enabled() &&
+                                params.topk > 0 &&
+                                static_cast<uint32_t>(params.topk) < kPigeonSampleK &&
+                                static_cast<int>(kPigeonSampleK) <= kMaxWarmSample;
+            const int   eff_sk  = pigeon ? static_cast<int>(kPigeonSampleK) : uni_sk;
+            const float eff_rz  = pigeon ? 0.0f : params.strided_rank_z;
+            const float eff_tm  = pigeon ? 0.0f : params.tau_margin;
             const size_t need_sample_bytes =
                 static_cast<size_t>(params.M) * static_cast<size_t>(eff_sk) * sizeof(float);
             float* d_sample_buf = (need_sample_bytes <= lay.cands_bytes)
                 ? reinterpret_cast<float*>(d_cands)
                 : nullptr;
-            const bool has_seed = (params.d_seed_keys != nullptr && params.seed_k == params.topk &&
-                                   params.seed_row_stride == 0);
-            const bool use_rec  = (!has_seed && params.recent_window_k > 0);
             uint32_t* d_tau_u32 = reinterpret_cast<uint32_t*>(d_tau_slot);
-            if (params.q_bits == 8) {
-                rc = params.causal
-                    ? launch_warm_tau_sample_wmma_impl<8, true>(
-                        d_qn, d_q_half_sc, d_q_bias, d_w_copy, params.d_idx_k_i4,
-                        has_seed ? params.d_seed_keys : nullptr, params.d_vis_limit,
-                        params.M, params.past_len, params.key_base, params.n_keys,
-                        has_seed ? params.seed_k : 0, 0, use_rec,
-                        eff_sk, params.topk, params.tau_margin, d_sample_buf, d_tau_u32, d_tau_slot, stream,
-                        params.strided_rank_z)
-                    : launch_warm_tau_sample_wmma_impl<8, false>(
-                        d_qn, d_q_half_sc, d_q_bias, d_w_copy, params.d_idx_k_i4,
-                        has_seed ? params.d_seed_keys : nullptr, params.d_vis_limit,
-                        params.M, params.past_len, params.key_base, params.n_keys,
-                        has_seed ? params.seed_k : 0, 0, use_rec,
-                        eff_sk, params.topk, params.tau_margin, d_sample_buf, d_tau_u32, d_tau_slot, stream,
-                        params.strided_rank_z);
-            } else {
-                rc = params.causal
-                    ? launch_warm_tau_sample_wmma_impl<12, true>(
-                        d_qn, d_q_half_sc, d_q_bias, d_w_copy, params.d_idx_k_i4,
-                        has_seed ? params.d_seed_keys : nullptr, params.d_vis_limit,
-                        params.M, params.past_len, params.key_base, params.n_keys,
-                        has_seed ? params.seed_k : 0, 0, use_rec,
-                        eff_sk, params.topk, params.tau_margin, d_sample_buf, d_tau_u32, d_tau_slot, stream,
-                        params.strided_rank_z)
-                    : launch_warm_tau_sample_wmma_impl<12, false>(
-                        d_qn, d_q_half_sc, d_q_bias, d_w_copy, params.d_idx_k_i4,
-                        has_seed ? params.d_seed_keys : nullptr, params.d_vis_limit,
-                        params.M, params.past_len, params.key_base, params.n_keys,
-                        has_seed ? params.seed_k : 0, 0, use_rec,
-                        eff_sk, params.topk, params.tau_margin, d_sample_buf, d_tau_u32, d_tau_slot, stream,
-                        params.strided_rank_z);
-            }
+            auto run_sample = [&]<int QB, bool CAU, bool PIG>() {
+                return launch_warm_tau_sample_wmma_impl<QB, CAU, PIG>(
+                    d_qn, d_q_half_sc, d_q_bias, d_w_copy, params.d_idx_k_i4,
+                    has_seed ? params.d_seed_keys : nullptr, params.d_vis_limit,
+                    params.M, params.past_len, params.key_base, params.n_keys,
+                    has_seed ? params.seed_k : 0, 0, use_rec,
+                    eff_sk, params.topk, eff_tm, d_sample_buf, d_tau_u32, d_tau_slot, stream,
+                    eff_rz);
+            };
+            auto run_sample_bits = [&]<int QB>() {
+                if (params.causal) {
+                    return pigeon ? run_sample.template operator()<QB, true, true>()
+                                  : run_sample.template operator()<QB, true, false>();
+                }
+                return pigeon ? run_sample.template operator()<QB, false, true>()
+                              : run_sample.template operator()<QB, false, false>();
+            };
+            rc = (params.q_bits == 8) ? run_sample_bits.template operator()<8>()
+                                      : run_sample_bits.template operator()<12>();
             if (rc != 0) return rc;
             d_tau_eff = d_tau_slot;
             eff_margin = 0.0f;
@@ -6561,13 +7178,15 @@ int launch_opus_k2_int4_wmma_dsa_scan(
     }  // if (!qfold_done)
 
     if (!params.emit_dense_scores) {
-        if (params.d_out_cnt != nullptr) {
+        // Only the guarded-out cases still need a copy: direct_cnt / direct_ovf
+        // already wrote the caller's buffer in place (see the pointer setup above).
+        if (params.d_out_cnt != nullptr && !direct_cnt) {
             hipError_t e = hipMemcpyAsync(
                 params.d_out_cnt, d_cand_cnt, static_cast<size_t>(params.M) * sizeof(uint32_t),
                 hipMemcpyDeviceToDevice, stream);
             if (e != hipSuccess) return static_cast<int>(e);
         }
-        if (params.d_out_overflow != nullptr) {
+        if (params.d_out_overflow != nullptr && !direct_ovf) {
             hipError_t e = hipMemcpyAsync(
                 params.d_out_overflow, d_overflow, sizeof(uint32_t),
                 hipMemcpyDeviceToDevice, stream);

@@ -1,4 +1,5 @@
 #include "nemochonk_kernels.cuh"
+#include "nefon_platform.hpp"
 #include "nemochonk_stream_index.hpp"
 #include "nemochonk_exact_union.hpp"
 #include "env_compat.hpp"
@@ -18348,8 +18349,7 @@ inline void maybe_sync_dsa_idx_amd(cudaStream_t stream, int M, const char* calle
 #if defined(_WIN32)
         return 2;
 #elif defined(__linux__)
-        const bool is_wsl2_dxg = (access("/dev/dxg", F_OK) == 0) && (access("/dev/kfd", F_OK) != 0);
-        return is_wsl2_dxg ? 9 : 0;
+        return hf::platform::is_wsl2() ? 9 : 0;
 #else
         return 0;
 #endif

@@ -1051,6 +1051,7 @@ private:
     size_t moe_prefill_scratch_high_water(const BlockWeights& bw, int M) const;
     // Lowest offset in d_scratch_bf16_ that stays untouched by blocks [first_block, next DSA block).
     size_t kv_prefetch_scratch_floor(int first_block, int M_moe) const;
+    bool stage_kv_prefix(int qo, int past, int rows, size_t floor);
     // w1 LoRA + clamped ReLU2 + w2 input rotation in one kernel, then the w2 GEMM on the FP16 result.
     // Expects the w1 base output in inter. Returns false, with nothing launched, if it does not apply.
     bool try_lora_relu2_wht_w2(
@@ -1059,6 +1060,13 @@ private:
         size_t scratch_avail_bytes, bool lora_tmp_in_scratch) const;
     void populate_mtp_kv_batch(const int64_t* tokens, const float* d_h_prev, int count, int start_kv_pos);
     void mtp_advance_cursor(int delta) noexcept;
+    int mtp_prefill_skip_before(int end) const noexcept {
+        if (end < 0) return 0;
+        const int window = mtp_window_tokens_ > 0 ? mtp_window_tokens_ :
+            (mtp_kv_is_ring() && dig_mtp_active() && !batch_slab_mode_ && !in_guest_mode_
+                ? mtp_dig_window_ : 0);
+        return window > 0 ? std::max(0, end - 1 - window) : 0;
+    }
     void mtp_populate_prefill_slice(
         const int64_t* tokens, const float* d_h_prev, int count, int window_start, bool apply_window);
     void refresh_draft_shortlist();
@@ -1686,6 +1694,14 @@ private:
     bool moe_w2_epilogue_ = false;   // NEFON_MOE_W2_EPILOGUE (default 0)
     bool disable_sb_kv_prefetch_fix_ = false;
     bool disable_session_checksum_ = false;
+    bool session_atomic_delta_ = false;
+    // Only the unmodified live continuation of this committed generation may append.
+    struct SessionCursor {
+        std::string path;
+        uint64_t generation = 0, count = 0;
+        int pos = -1, mtp_pos = 0;
+        Hash128 base_hash{};
+    } session_cursor_;
     StaticGpuArena arena_;
     NemoChonkMoePool moe_pool_;
 
@@ -1760,6 +1776,7 @@ private:
     int cur_pos_ = 0;
     std::atomic<int> cur_pos_atomic_{0};
     void set_cur_pos(int p) noexcept {
+        if (p < session_cursor_.pos) session_cursor_.pos = -1;
         cur_pos_ = p;
         cur_pos_atomic_.store(p, std::memory_order_relaxed);
     }
