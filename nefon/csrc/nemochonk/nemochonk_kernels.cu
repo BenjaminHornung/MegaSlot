@@ -23099,7 +23099,7 @@ void launch_dsa_idx_score_topk_stream_impl(
     }();
 
     constexpr int M_Q = kStreamIndexQueryTile;
-    constexpr int B_K = kStreamIndexKeyBlock;
+    const int B_K = stream_index_key_block();
     constexpr int kKeyOuterSsb = 4096;
     constexpr int kKeyOuterBK  = 16384;
     constexpr int kKeyOuterFloorBK = 4096;

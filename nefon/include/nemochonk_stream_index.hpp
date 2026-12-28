@@ -7,6 +7,8 @@
 #include <limits>
 #include <vector>
 
+#include "env_compat.hpp"
+
 namespace hf {
 namespace nemochonk {
 
@@ -23,6 +25,18 @@ inline constexpr int    kStreamIndexMaxTopK        = 2048;      // Fixed prefill
 inline constexpr size_t kLegacyIdxScoreBudgetBytes = 16ULL << 20; // 16 MiB legacy cap (prefill tiling only)
 inline constexpr int    kDsaFastMaxM               = 64;
 inline constexpr int    kStreamIndexMaxDecodeP     = 64;        // Max partition CTAs per decode call
+
+// Native-Linux pack / G (NEFON_DSA_STREAM_KEY_BLOCK=65536..262144): keys per chunk of the prefill indexer. Above B_K keys every
+// 64-query tile runs four kernels per chunk plus a merge. At 200,000 tokens that is three quarters of all prefill launches.
+// 262,144 keys need a 32 MiB score buffer, which fits into d_shared_big_ of a super-batch configuration without extra VRAM.
+inline int stream_index_key_block() noexcept {
+    static const int v = []() {
+        const char* e = hf::env::get("NEFON_DSA_STREAM_KEY_BLOCK");
+        const int want = (e && e[0]) ? std::atoi(e) : kStreamIndexKeyBlock;
+        return std::clamp(want / kStreamIndexKeyBlock, 1, 4) * kStreamIndexKeyBlock;
+    }();
+    return v;
+}
 
 struct StreamIndexSizing {
     bool   stream_index_enabled = true;
@@ -64,7 +78,7 @@ inline StreamIndexSizing compute_idx_score_sizing(
     s.decode_rows          = sk + 1ULL;
 
     if (stream_index_enabled) {
-        const size_t B_K = static_cast<size_t>(kStreamIndexKeyBlock);
+        const size_t B_K = static_cast<size_t>(stream_index_key_block());
         const size_t M_Q = static_cast<size_t>(kStreamIndexQueryTile);
         s.key_block_cap      = std::min<size_t>(L, B_K);
         s.query_tile         = std::max<size_t>(1ULL, std::min<size_t>(MS, M_Q));

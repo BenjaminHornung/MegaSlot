@@ -1318,6 +1318,8 @@ inline const std::vector<Spec>& registry() {
                         "Native-Linux pack / C: exact union of the DSA top-k rows in one bitmap kernel instead of 13 radix-sort kernels (host KV only; same rows; default 0)"),
         detail::mk_bool("NEFON_PREFIX_SNAP_INLINE", "0",
                         "Native-Linux pack / D: take the prefix snapshot out of the running prefill pass instead of splitting the pass at the last 256-token boundary (one trunk pass less per turn; default 0)"),
+        detail::mk_int("NEFON_DSA_STREAM_KEY_BLOCK", "65536", 65536, 262144,
+                       "Native-Linux pack / G: keys per chunk of the prefill indexer (262144 = no chunk merges up to 262,144 tokens, 32 MiB score buffer inside d_shared_big_)"),
         detail::mk_bool("NEFON_KV_NATIVE_PIN", "0",
                         "Native-Linux pack / F: allocate the 4M/8M KV pool from the driver so that decode after the hot-tier spill gathers its rows on the GPU instead of running the CPU attention (native Linux only, pins the whole pool, default 0)"),
         detail::mk_bool("NEFON_DSA_LITETOPK_UNION", "0",

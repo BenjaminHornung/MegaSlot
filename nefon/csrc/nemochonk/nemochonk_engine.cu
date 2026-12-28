@@ -6715,7 +6715,8 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             const bool is_exl3 = (k.rfind("NEFON_EXL3_", 0) == 0);
             const bool is_nc = (k.rfind("NEFON_NEMOCHONK_", 0) == 0);
             const bool is_layout = (k == "NEFON_VRAM_RESERVE_MIB" || k == "NEFON_STATETIER_INT8" ||
-                                    k == "NEFON_DSA_IDX_BF16_FUSED" || k == "NEFON_VERIFY_K_MAX");
+                                    k == "NEFON_DSA_IDX_BF16_FUSED" || k == "NEFON_VERIFY_K_MAX" ||
+                                    k == "NEFON_DSA_STREAM_KEY_BLOCK");
             if ((is_exl3 || is_nc || is_layout) && !is_runtime_only_flag(k)) {
                 fpi.env_flags.emplace_back(k, v);
             }
