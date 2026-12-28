@@ -386,6 +386,39 @@ bool launch_nemochonk_runtime_lora_qkvz_wmma_3slot(
     const uint8_t* d_row_phase_flags,
     const int32_t* d_early_stop);
 
+// Wave-61A: restore exact m=1 snapshot P on rows halted by Stage-1.5 halt_head (d_mask[m] == 0).
+// v4_micro_combine_s2_kernel's d_skip_flags parameter is write-only, so halted rows are restored
+// here before the trailing wr_read/wr_dual_read without clobbering d_v4_speed_mask_.
+static __global__ void v4_restore_halted_rows_fp24_kernel(
+    const float* __restrict__ p_in,
+    const uint8_t* __restrict__ d_mask,
+    uint16_t* __restrict__ hi_out,
+    uint8_t* __restrict__ lo_out,
+    int M)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M || d_mask[m] != 0u) return;
+    const size_t base = static_cast<size_t>(m) * static_cast<size_t>(v4_nested::kFlatDim);
+    const v4_nested::FP24Planes q{hi_out, lo_out};
+    for (int i = static_cast<int>(threadIdx.x); i < v4_nested::kFlatDim; i += static_cast<int>(blockDim.x)) {
+        q.store(base + static_cast<size_t>(i), p_in[base + static_cast<size_t>(i)]);
+    }
+}
+
+static __global__ void v4_restore_halted_rows_f32_kernel(
+    const float* __restrict__ p_in,
+    const uint8_t* __restrict__ d_mask,
+    float* __restrict__ out,
+    int M)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M || d_mask[m] != 0u) return;
+    const size_t base = static_cast<size_t>(m) * static_cast<size_t>(v4_nested::kFlatDim);
+    for (int i = static_cast<int>(threadIdx.x); i < v4_nested::kFlatDim; i += static_cast<int>(blockDim.x)) {
+        out[base + static_cast<size_t>(i)] = p_in[base + static_cast<size_t>(i)];
+    }
+}
+
 struct NemoChonkEngine::AgspecState {
     agspec::AgspecCorpus corpus{agspec::AgspecConfig{
         /*session_window=*/2048,
@@ -24775,6 +24808,7 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
     const bool v4_fuse_reentry =
         v4_adapter_fuse_ && p_disjoint_planes && mixed_disjoint_all &&
         (b0.spec.ffn_type != FfnType::Moe) && (b0.attn_conn.read_logit != nullptr);
+    bool halt_gate_ran = false;
 
     {
         struct V4M2LoRAGuard {
@@ -24829,6 +24863,7 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
             (d_v4_speed_mask_ != nullptr) && (d_v4_any_active_ != nullptr) &&
             (M >= 1 && M <= v4_speed_row_cap_);
         if (halt_gate_ok) {
+            halt_gate_ran = true;
             v4_speed::launch_v4_step200_halt_gate(
                 static_cast<const float*>(d_v4_halt_base_), M, d_mixed_,
                 v4_halt_tau_, d_v4_speed_mask_, d_v4_any_active_, nullptr, stream_);
@@ -24842,12 +24877,11 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
             }
         }
         // Pass m=2 read-only DSA_{b+1} + eff_m2_mode FFN (or LC-DMoE skipping Pass-2 MoE). Always eager.
-        // Wave-60C: force mqa_splits=1 for M<=8 on m=2 to eliminate 8 dsa_mqa_split_reduce kernels.
+        // Wave-61A: keep dsa_mqa_splits (forcing splits=1 on m=2 serialized MQA and regressed +2.53 ms).
         run_block_multi(
             b + 1, M, past_len, save_spec_hist, /*read_already_done=*/true,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-            dsa_use_dpos, dsa_sparse_mode, dsa_use_hist11,
-            /*dsa_mqa_splits=*/(M <= 8 ? 1 : dsa_mqa_splits),
+            dsa_use_dpos, dsa_sparse_mode, dsa_use_hist11, dsa_mqa_splits,
             /*next_dsa_qo=*/-1, d_batch_pkt, batch_prefix_k, batch_max_suf_append, batch_max_row_len,
             /*gdp_use_v4_m2_lane=*/false, /*dsa_read_only=*/true,
             eff_m2_mode, -1,
@@ -24869,7 +24903,7 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
             !ranges_overlap(next_out2, row_bytes_f32, d_streams_hi_, flat_bytes_u16) &&
             !ranges_overlap(next_out2, row_bytes_f32, d_streams_lo_, flat_bytes_u8));
         const bool v4_fuse_combine =
-            v4_adapter_fuse_ && wide_res_fp24_ && p_disjoint_planes && out1_ok && out2_ok;
+            !halt_gate_ran && v4_adapter_fuse_ && wide_res_fp24_ && p_disjoint_planes && out1_ok && out2_ok;
         if (v4_fuse_combine) {
             // W59B/59C: fuse trailing wr_read / wr_dual_read into K2 Stage 2 (bit-identical seq_reduce rule).
             const bool seq_reduce = (M < 64) || !want_dual;
@@ -24887,12 +24921,20 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
             v4_nested::launch_v4_micro_combine_fp24(
                 v4_bank_micro_, ps, M, d_v4_pair_p_, d_streams_hi_, d_streams_lo_,
                 d_v4_pair_tmp_, stream_, v4_micro_skip_tau_, d_v4_micro_skip_flags_);
+            if (halt_gate_ran) {
+                v4_restore_halted_rows_fp24_kernel<<<static_cast<unsigned>(M), 256, 0, stream_>>>(
+                    d_v4_pair_p_, d_v4_speed_mask_, d_streams_hi_, d_streams_lo_, M);
+            }
         } else {
             // NOTE: launch_v4_micro_combine_f32 does not yet accept micro_skip_tau (only the FP24
             // entry point forwards it), so micro-skip is FP24-only until that overload lands.
             v4_nested::launch_v4_micro_combine_f32(
                 v4_bank_micro_, ps, M, d_v4_pair_p_, d_streams_, d_v4_pair_p_, d_streams_,
                 d_v4_pair_tmp_, stream_);
+            if (halt_gate_ran) {
+                v4_restore_halted_rows_f32_kernel<<<static_cast<unsigned>(M), 256, 0, stream_>>>(
+                    d_v4_pair_p_, d_v4_speed_mask_, d_streams_, M);
+            }
         }
         if (next_r1 != nullptr) {
             if (next_r2 != nullptr) {

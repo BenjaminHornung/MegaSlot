@@ -3673,14 +3673,15 @@ __device__ __forceinline__ void bt16_st_f32_tile(
 }
 
 __device__ __forceinline__ int bt16_pow2_scale_exp(float mx) {
-    if (mx <= 4096.0f) return 0;
+    // Use negated strict comparison so NaN safely returns 0 instead of UB in ceilf(log2f(NaN)).
+    if (!(mx > 4096.0f)) return 0;
     int e = static_cast<int>(ceilf(log2f(mx * (1.0f / 2048.0f))));
     if (e < 0) e = 0;
     if (e > 100) e = 100;
     return e;
 }
 
-__global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(10)))
+__global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8)))
 void gdp_wy_wmma_bt16_fp16_kernel(
     const float* __restrict__ qkv,
     const float* __restrict__ g_f32,
@@ -3753,39 +3754,60 @@ void gdp_wy_wmma_bt16_fp16_kernel(
         for (int off = 16; off > 0; off >>= 1) smax_l = fmaxf(smax_l, __shfl_xor(smax_l, off, 32));
         if (lane == 0) smem.max_red[wave] = smax_l;
 
-        // K [48][128] (3 loads per thread across 256 threads * 8 elems)
+        // K [48][128]: 16 lanes cooperatively load & L2-normalize one row (rsqrt(||k||^2 + eps)).
+        // Matches gdp_wy_stage1_T_c16_kernel / stage23 (omitting L2-norm blows up K K^T & T to NaN).
+        const int rsub = tid >> 4;
+        const int rl   = tid & 15;
+        const int rl4  = rl * 4;
         #pragma unroll 1
-        for (int e = tid; e < (kN * kDK) / 8; e += 256) {
-            const int r = e >> 4;
-            const int e0 = (e & 15) * 8;
+        for (int rb = 0; rb < kN; rb += 16) {
+            const int r = rb + rsub;
             const int t_idx = r / kRV;
             const int u_idx = r % kRV;
-            float vals[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 b = make_float4(0.f, 0.f, 0.f, 0.f);
             if (t_idx < L) {
-                const float* p = qkv + static_cast<size_t>(m0 + t_idx) * C_tot + kbase + (h * kRV + u_idx) * kDK + e0;
-                const float4 a = *reinterpret_cast<const float4*>(p);
-                const float4 b = *reinterpret_cast<const float4*>(p + 4);
-                vals[0] = a.x; vals[1] = a.y; vals[2] = a.z; vals[3] = a.w;
-                vals[4] = b.x; vals[5] = b.y; vals[6] = b.z; vals[7] = b.w;
+                const float* p = qkv + static_cast<size_t>(m0 + t_idx) * C_tot + kbase + (h * kRV + u_idx) * kDK;
+                a = *reinterpret_cast<const float4*>(p + rl4);
+                b = *reinterpret_cast<const float4*>(p + 64 + rl4);
             }
+            float sq = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, a.w * a.w)));
+            sq = fmaf(b.x, b.x, fmaf(b.y, b.y, fmaf(b.z, b.z, fmaf(b.w, b.w, sq))));
             #pragma unroll
-            for (int q = 0; q < 8; ++q) smem.k[bt16_swz(r, e0 + q)] = static_cast<_Float16>(vals[q]);
+            for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor(sq, off, 32);
+            const float inv = (t_idx < L) ? rsqrtf(sq + kNormEps) : 0.0f;
+            smem.k[bt16_swz(r, rl4 + 0)]      = static_cast<_Float16>(a.x * inv);
+            smem.k[bt16_swz(r, rl4 + 1)]      = static_cast<_Float16>(a.y * inv);
+            smem.k[bt16_swz(r, rl4 + 2)]      = static_cast<_Float16>(a.z * inv);
+            smem.k[bt16_swz(r, rl4 + 3)]      = static_cast<_Float16>(a.w * inv);
+            smem.k[bt16_swz(r, 64 + rl4 + 0)] = static_cast<_Float16>(b.x * inv);
+            smem.k[bt16_swz(r, 64 + rl4 + 1)] = static_cast<_Float16>(b.y * inv);
+            smem.k[bt16_swz(r, 64 + rl4 + 2)] = static_cast<_Float16>(b.z * inv);
+            smem.k[bt16_swz(r, 64 + rl4 + 3)] = static_cast<_Float16>(b.w * inv);
         }
-        // Q [16][128]
-        #pragma unroll 1
-        for (int e = tid; e < (kC * kDK) / 8; e += 256) {
-            const int r = e >> 4;
-            const int e0 = (e & 15) * 8;
-            float vals[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        // Q [16][128]: L2-normalize and scale by kInvSqrtDk (1 / sqrt(128)).
+        {
+            const int r = rsub;
+            float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 b = make_float4(0.f, 0.f, 0.f, 0.f);
             if (r < L) {
-                const float* p = qkv + static_cast<size_t>(m0 + r) * C_tot + h * kDK + e0;
-                const float4 a = *reinterpret_cast<const float4*>(p);
-                const float4 b = *reinterpret_cast<const float4*>(p + 4);
-                vals[0] = a.x; vals[1] = a.y; vals[2] = a.z; vals[3] = a.w;
-                vals[4] = b.x; vals[5] = b.y; vals[6] = b.z; vals[7] = b.w;
+                const float* p = qkv + static_cast<size_t>(m0 + r) * C_tot + h * kDK;
+                a = *reinterpret_cast<const float4*>(p + rl4);
+                b = *reinterpret_cast<const float4*>(p + 64 + rl4);
             }
+            float sq = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, a.w * a.w)));
+            sq = fmaf(b.x, b.x, fmaf(b.y, b.y, fmaf(b.z, b.z, fmaf(b.w, b.w, sq))));
             #pragma unroll
-            for (int q = 0; q < 8; ++q) smem.q[bt16_swz(r, e0 + q)] = static_cast<_Float16>(vals[q]);
+            for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor(sq, off, 32);
+            const float inv = (r < L) ? (rsqrtf(sq + kNormEps) * kInvSqrtDk) : 0.0f;
+            smem.q[bt16_swz(r, rl4 + 0)]      = static_cast<_Float16>(a.x * inv);
+            smem.q[bt16_swz(r, rl4 + 1)]      = static_cast<_Float16>(a.y * inv);
+            smem.q[bt16_swz(r, rl4 + 2)]      = static_cast<_Float16>(a.z * inv);
+            smem.q[bt16_swz(r, rl4 + 3)]      = static_cast<_Float16>(a.w * inv);
+            smem.q[bt16_swz(r, 64 + rl4 + 0)] = static_cast<_Float16>(b.x * inv);
+            smem.q[bt16_swz(r, 64 + rl4 + 1)] = static_cast<_Float16>(b.y * inv);
+            smem.q[bt16_swz(r, 64 + rl4 + 2)] = static_cast<_Float16>(b.z * inv);
+            smem.q[bt16_swz(r, 64 + rl4 + 3)] = static_cast<_Float16>(b.w * inv);
         }
         __syncthreads();
 
