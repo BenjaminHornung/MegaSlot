@@ -137,6 +137,9 @@ set(NEFON_CORE_SOURCES ${NEFON_GPU_SOURCES} ${NEFON_HOST_SOURCES})
 
 if(NEFON_USE_HIP)
     set_source_files_properties(${NEFON_GPU_SOURCES} PROPERTIES LANGUAGE HIP)
+    # Parallelize device LTO only for the large MoE translation unit.
+    set_property(SOURCE csrc/nemochonk/nemochonk_moe_pool.cu APPEND PROPERTY
+        COMPILE_OPTIONS "-Xoffload-linker;--lto-partitions=8")
 else()
     set_source_files_properties(
         csrc/exl3_sm86/moe_trellis_verify.cu

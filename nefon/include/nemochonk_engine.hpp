@@ -358,7 +358,10 @@ public:
     bool lm_head_654_draft_top6_active() const noexcept { return d_mtp_draft_logits_ != nullptr; }
     bool draft_head_16k_active() const noexcept { return draft_head_16k_active_; }
     bool mtp_profile_enabled() const noexcept { return mtp_profile_enabled_; }
-    void reset_mtp_profile() noexcept { mtp_prof_ = {}; }
+    void reset_mtp_profile() noexcept {
+        mtp_prof_ = {};
+        if (d_v4_es_counters_) (void)cudaMemsetAsync(d_v4_es_counters_, 0, 2 * sizeof(int32_t), stream_);
+    }
     MtpProfileStats mtp_profile_stats() const noexcept { return mtp_prof_; }
     void dump_mtp_profile() const;
     bool has_mapped_embeddings() const noexcept { return d_tok_emb_mapped_ != nullptr; }
@@ -2698,6 +2701,7 @@ private:
     float v4_proxy_early_exit_tau_ = 0.0f;
     bool v4_proxy_warned_ = false;
     int32_t* d_v4_early_stop_ = nullptr;
+    int32_t* d_v4_es_counters_ = nullptr;  // MTP profiling only: [gate decisions, all-row skips]
     const int32_t* v4_step_early_stop_ = nullptr;
     const int32_t* active_v4_early_stop_ = nullptr;
     PendingWrFold v4_pending_wr_capture_{};
