@@ -2073,6 +2073,18 @@ private:
     void kv_mirror_step(int past_len, int M);
     void kv_mirror_release(bool scratch_lost);
 
+    // Native-Linux pack / F (NEFON_KV_NATIVE_PIN): the 4M/8M KV pool is one driver allocation the GPU can address, which
+    // the 6 GiB pin cap of WSL2 rules out. After the hot tier has spilled, decode then gathers its rows itself instead of
+    // sending every query to the CPU attention.
+    uint8_t* d_dsa_kv_pageable_ = nullptr;   // device address of h_dsa_kv_pageable_, nullptr = unpinned mmap
+    bool kv_native_writes_pending_ = false;  // the GPU stored rows the CPU has not waited for yet
+    bool kv_native_rows(int M) const noexcept {
+        return d_dsa_kv_pageable_ != nullptr && pageable_8m_runtime_active() && dsa_kv_is_host_ && !batch_slab_mode_ &&
+               M >= 1 && M <= 8 && dsa_stride_kv_ < 2;  // StrideKV has its own anchor copy
+    }
+    uint8_t* alloc_native_kv_pool(size_t bytes);
+    void kv_native_wait();
+
     void activate_hot_vram_tier_pointers() noexcept;
     void activate_pageable_8m_pointers() noexcept;
     void maybe_spill_hot_tier_to_pageable(int needed_end);

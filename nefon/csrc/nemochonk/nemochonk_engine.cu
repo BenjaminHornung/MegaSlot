@@ -4689,7 +4689,10 @@ void NemoChonkEngine::release() {
     pageable_idx_bounce_bytes_ = 0;
     pageable_idx_bounce_rows_ = 0;
     if (h_dsa_kv_pageable_) {
-        free_unpinned_ddr5_thp(h_dsa_kv_pageable_, dsa_kv_pageable_bytes_);
+        if (d_dsa_kv_pageable_) (void)cudaFreeHost(h_dsa_kv_pageable_);
+        else free_unpinned_ddr5_thp(h_dsa_kv_pageable_, dsa_kv_pageable_bytes_);
+        d_dsa_kv_pageable_ = nullptr;
+        kv_native_writes_pending_ = false;
         h_dsa_kv_pageable_ = nullptr;
         dsa_kv_pageable_bytes_ = 0;
     }
@@ -7751,7 +7754,8 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         };
 
         if (dsa_kv_is_host_) {
-            h_dsa_kv_pageable_ = alloc_unpinned_ddr5_thp(dsa_kv_bytes_req);
+            h_dsa_kv_pageable_ = alloc_native_kv_pool(dsa_kv_bytes_req); // native-linux pack / F, nullptr = off
+            if (!h_dsa_kv_pageable_) h_dsa_kv_pageable_ = alloc_unpinned_ddr5_thp(dsa_kv_bytes_req);
             if (!h_dsa_kv_pageable_) {
                 throw std::runtime_error("NemoChonkEngine: failed to mmap unpinned DDR5 pool for DSA KV cache");
             }
@@ -15795,6 +15799,7 @@ void NemoChonkEngine::flush_pageable_append_layer(int qo) {
 }
 
 void NemoChonkEngine::flush_all_pageable_append_rings() {
+    kv_native_wait();
     std::lock_guard<std::mutex> lk(append_ring_mtx_);
     for (int q = 0; q < kPageableAppendMaxLayers; ++q) {
         for (int step = 0; step < kPageableAppendRingSlots; ++step) {
@@ -15826,6 +15831,35 @@ void NemoChonkEngine::activate_hot_vram_tier_pointers() noexcept {
     d_dsa_kv_cache_        = d_dsa_kv_hot_;
     dsa_kv_layer_bytes_    = dsa_kv_hot_layer_bytes_;
     dsa_idx_k_layer_bytes_ = dsa_idx_k_hot_layer_bytes_;
+}
+
+// Native-Linux pack / F: see kv_native_rows() in nemochonk_engine.hpp. Memory from the driver instead of a registered mmap,
+// because the kernel may move registered pages (huge-page compaction, NUMA balancing) and has to evict the queues for it.
+uint8_t* NemoChonkEngine::alloc_native_kv_pool(size_t bytes) {
+    d_dsa_kv_pageable_ = nullptr;
+    if (!resolve_bool_env("NEFON_KV_NATIVE_PIN", false)) return nullptr;
+    void *h = nullptr, *d = nullptr;
+    const char* why = nullptr;
+    if (!hf::platform::is_native_linux()) why = "not native Linux";
+    else if (batch_slab_mode_ || max_batch_slots_ > 1) why = "one sequence only";
+    else if (cudaHostAlloc(&h, bytes, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (h) (void)cudaFreeHost(h);
+        h = nullptr;
+        why = "the driver refused the allocation, see ttm.pages_limit";
+    }
+    d_dsa_kv_pageable_ = h ? static_cast<uint8_t*>(d) : nullptr;
+    std::fprintf(stderr, "[nemochonk] NEFON_KV_NATIVE_PIN=1 %s: %.2f GiB KV pool%s%s\n", h ? "ON" : "OFF",
+                 double(bytes) / double(1ULL << 30), h ? " readable by the GPU" : ", ", h ? "" : why);
+    std::fflush(stderr);
+    return static_cast<uint8_t*>(h);
+}
+
+// The GPU stores rows straight into the pool. Wait before the CPU reads or rewrites any of them.
+void NemoChonkEngine::kv_native_wait() {
+    if (!kv_native_writes_pending_) return;
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    kv_native_writes_pending_ = false;
 }
 
 // Native-Linux pack / B: see include/nemochonk_kv_scratch_mirror.hpp.
@@ -20771,7 +20805,7 @@ void NemoChonkEngine::reset_sequence() {
         activate_hot_vram_tier_pointers();
 #ifdef __linux__
         if (was_spilled) {
-            if (h_dsa_kv_pageable_ && dsa_kv_pageable_bytes_ > 0) {
+            if (h_dsa_kv_pageable_ && !d_dsa_kv_pageable_ && dsa_kv_pageable_bytes_ > 0) {
                 (void)madvise(h_dsa_kv_pageable_, dsa_kv_pageable_bytes_, MADV_DONTNEED);
             }
             if (h_dsa_idx_k_pageable_ && dsa_idx_k_pageable_bytes_ > 0) {
@@ -21832,9 +21866,12 @@ void NemoChonkEngine::run_mixer(
     const int D = cfg_.head_dim;
     const int n_heads = cfg_.n_heads;
     const float dsa_scale = 1.0f / std::sqrt(float(D));
-    const bool kv_pageable = pageable_8m_runtime_active() && (h_dsa_kv_pageable_ != nullptr) && dsa_kv_is_host_;
+    const bool kv_native = d_batch_pkt == nullptr && kv_native_rows(M); // native-linux pack / F
+    const bool kv_pageable = pageable_8m_runtime_active() && (h_dsa_kv_pageable_ != nullptr) && dsa_kv_is_host_ && !kv_native;
     const bool idx_pageable = pageable_8m_runtime_active() && (h_dsa_idx_k_pageable_ != nullptr) && dsa_idx_is_host_;
-    uint8_t* kv_cache = d_dsa_kv_cache_
+    uint8_t* kv_cache = kv_native
+        ? (d_dsa_kv_pageable_ + size_t(qo) * dsa_kv_layer_bytes_ + kv_row_offset_ * dsa_kv_row_bytes_)
+        : d_dsa_kv_cache_
         ? (dsa_kv_layer_dev(qo) + kv_row_offset_ * dsa_kv_row_bytes_)
         : nullptr;
     const int total_pos = (d_batch_pkt != nullptr) ? batch_max_row_len : (past_len + M);
@@ -21937,6 +21974,8 @@ void NemoChonkEngine::run_mixer(
 
     // W14-4: Unpinned mmap+THP 4M/8M DDR5 path (0 B pinned cache; <= 32 MiB pinned bounce only).
     if (kv_pageable || idx_pageable) {
+        if (kv_native) kv_native_writes_pending_ = true;
+        else kv_native_wait();
         // Finish the last writer before inspecting bounce validity or overwriting rejected rows.
         mflashkv_wait_layer_lookahead(qo);
         if (qo >= 0 && qo < kMFlashMaxDsaLayers && mflashkv_la_error_[qo])
@@ -23986,10 +24025,23 @@ void NemoChonkEngine::run_mixer(
             }
         } else {
             const uint8_t* mqa_kv_src = kv_cache;
+            const int32_t* mqa_topk = spec.use_sparse ? d_idx_topk_ : nullptr;
+            if (kv_native && sparse_all_rows && M >= kExactUnionMinM && d_scratch_bf16_ != nullptr && !kv_prefetch_active_) {
+                // Several query rows share most of their KV rows: read each one over PCIe only once.
+                const uint8_t* staged_kv = nullptr;
+                const int32_t *remapped_topk = nullptr, *unique_pos = nullptr, *union_count = nullptr;
+                if (launch_dsa_exact_union_host_kv(
+                        kv_cache, d_idx_topk_, d_idx_counts_, past_len, dsa_active_row_cap(), M, cfg_.dsa_topk,
+                        dsa_kv_row_bytes_, d_scratch_bf16_, scratch_bf16_elems_ * sizeof(__nv_bfloat16),
+                        staged_kv, remapped_topk, stream_, &unique_pos, &union_count)) {
+                    mqa_kv_src = staged_kv;
+                    mqa_topk = remapped_topk;
+                }
+            }
             if (kv_mode_ == NemoChonkKvMode::K4V2) {
                 launch_dsa_sparse_mqa_k4v2(
                     d_dsa_q_, mqa_kv_src,
-                    spec.use_sparse ? d_idx_topk_ : nullptr,
+                    mqa_topk,
                     spec.use_sparse ? d_idx_counts_ : nullptr,
                     d_dsa_attn_out_, past_len, M, n_heads, D, cfg_.dsa_topk,
                     dsa_scale, stream_, dsa_head_alpha,
@@ -23997,7 +24049,7 @@ void NemoChonkEngine::run_mixer(
             } else {
                 launch_dsa_sparse_mqa_fp8(
                     d_dsa_q_, mqa_kv_src,
-                    spec.use_sparse ? d_idx_topk_ : nullptr,
+                    mqa_topk,
                     spec.use_sparse ? d_idx_counts_ : nullptr,
                     d_dsa_attn_out_, past_len, M, n_heads, D, cfg_.dsa_topk,
                     dsa_scale, stream_, dsa_head_alpha);
