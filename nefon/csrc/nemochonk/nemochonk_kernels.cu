@@ -2,6 +2,7 @@
 #include "nefon_platform.hpp"
 #include "nemochonk_stream_index.hpp"
 #include "nemochonk_exact_union.hpp"
+#include "nemochonk_bitmap_union.hpp"
 #include "env_compat.hpp"
 #include "nemochonk_quant.cuh"
 #include "nontemporal_load.cuh"
@@ -21684,6 +21685,7 @@ void dsa_eu_gather_rows_dcount_kernel(
 
     for (int slot = static_cast<int>(blockIdx.x); slot < ucnt; slot += static_cast<int>(gridDim.x)) {
         const int32_t src_p = d_unique_pos[slot];
+        if (src_p < 0) continue; // gap between two tiles of the bitmap union (more than 262,144 rows)
         const uint8_t* src = kv_cache_host_dev + static_cast<size_t>(src_p) * row_bytes;
         uint8_t* dst = d_compact_kv + static_cast<size_t>(slot) * row_bytes;
         if (u4_row) {
@@ -21698,6 +21700,53 @@ void dsa_eu_gather_rows_dcount_kernel(
             }
         }
     }
+}
+
+// Native-Linux pack / C: the 13 kernels from pack to finalize as one bitmap pass (see nemochonk_bitmap_union.hpp).
+bool dsa_union_bitmap_enabled() {
+    static const bool on = [] {
+        const char* s = std::getenv("NEFON_DSA_UNION_BITMAP");
+        return s && s[0] != '\0' && s[0] != '0';
+    }();
+    return on;
+}
+
+__global__ __launch_bounds__(bmu::kLanes)
+void dsa_eu_bitmap_union_kernel(
+    const int32_t* __restrict__ d_topk_idx,
+    const int32_t* __restrict__ d_topk_counts,
+    int past_len,
+    const int32_t* __restrict__ d_past_len,
+    int M,
+    int K,
+    int32_t* __restrict__ unique_pos,
+    int32_t* __restrict__ remapped_topk,
+    int32_t* __restrict__ d_union_count,
+    const int32_t* __restrict__ d_early_stop = nullptr)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    __shared__ bmu::Lds s;
+    const int t = static_cast<int>(threadIdx.x);
+    const int tile = static_cast<int>(blockIdx.x);
+    const int n_tiles = static_cast<int>(gridDim.x);
+    const bmu::Args a{d_topk_idx, d_topk_counts, d_past_len ? *d_past_len : past_len, M, K, unique_pos, remapped_topk, d_union_count};
+
+    bmu::phase_clear(s, t);
+    __syncthreads();
+    bmu::phase_mark(s, a, tile, n_tiles, t);
+    __syncthreads();
+    bmu::phase_count(s, t);
+    __syncthreads();
+    BMU_NO_UNROLL
+    for (int off = 1; off < bmu::kLanes; off <<= 1) {
+        const uint32_t add = bmu::phase_scan_read(s, t, off);
+        __syncthreads();
+        bmu::phase_scan_add(s, t, add);
+        __syncthreads();
+    }
+    bmu::phase_rank(s, t);
+    __syncthreads();
+    bmu::phase_emit(s, a, tile, n_tiles, t);
 }
 
 bool launch_dsa_exact_union_sort_dedup_impl(
@@ -21741,6 +21790,18 @@ bool launch_dsa_exact_union_sort_dedup_impl(
 
     const int N = out_lay.N;
     const int P = out_lay.P;
+
+    // The MTP seed needs a gap-free sorted list, so it only takes the single-tile form.
+    if (dsa_union_bitmap_enabled() && topk_cap >= bmu::kBatch && (require_compact_kv || bmu::tiles(max_seq_len) == 1)) {
+        dsa_eu_bitmap_union_kernel<<<bmu::tiles(max_seq_len), bmu::kLanes, 0, stream>>>(
+            d_topk_idx, d_topk_counts, host_past_len, d_past_len, M, topk_cap,
+            unique_pos, remapped_topk, d_union_count, d_early_stop);
+        out_unique_pos = unique_pos;
+        out_remapped_topk = remapped_topk;
+        out_d_union_count = d_union_count;
+        out_compact_kv = compact_kv;
+        return true;
+    }
 
     dsa_eu_pack_pairs_kernel<<<P, 256, 0, stream>>>(
         d_topk_idx, d_topk_counts, host_past_len, d_past_len, M, topk_cap,
@@ -22252,8 +22313,10 @@ bool launch_dsa_exact_union_host_kv_dpos(
 
     out_staged_kv = compact_kv;
     out_remapped_topk = remapped_topk;
-    if (out_unique_pos) *out_unique_pos = unique_pos;
-    if (out_d_union_count) *out_d_union_count = d_union_count;
+    // A list with gaps is fine for the gather, not for the MTP seed: without it the caller builds the seed from top-k.
+    const bool gaps = dsa_union_bitmap_enabled() && topk_cap >= bmu::kBatch && bmu::tiles(max_seq_len) > 1;
+    if (out_unique_pos) *out_unique_pos = gaps ? nullptr : unique_pos;
+    if (out_d_union_count) *out_d_union_count = gaps ? nullptr : d_union_count;
     return true;
 }
 
@@ -22302,8 +22365,10 @@ bool launch_dsa_exact_union_host_kv(
 
     out_staged_kv = compact_kv;
     out_remapped_topk = remapped_topk;
-    if (out_unique_pos) *out_unique_pos = unique_pos;
-    if (out_d_union_count) *out_d_union_count = d_union_count;
+    // A list with gaps is fine for the gather, not for the MTP seed: without it the caller builds the seed from top-k.
+    const bool gaps = dsa_union_bitmap_enabled() && topk_cap >= bmu::kBatch && bmu::tiles(max_seq_len) > 1;
+    if (out_unique_pos) *out_unique_pos = gaps ? nullptr : unique_pos;
+    if (out_d_union_count) *out_d_union_count = gaps ? nullptr : d_union_count;
     return true;
 }
 
