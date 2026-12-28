@@ -4738,6 +4738,8 @@ void NemoChonkEngine::release() {
     discard_all_pageable_append_rings();
     release_pageable_append_ring();
     if (h_dsa_kv_hot_) { (void)cudaFreeHost(h_dsa_kv_hot_); h_dsa_kv_hot_ = nullptr; }
+    kv_mirror_ = KvScratchMirror{};
+    if (d_kv_mirror_extra_) { (void)cudaFree(d_kv_mirror_extra_); d_kv_mirror_extra_ = nullptr; }
     d_dsa_kv_hot_ = nullptr;
     d_dsa_idx_k_hot_ = nullptr;
     hot_vram_tier_tokens_ = 0;
@@ -6276,9 +6278,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     const size_t default_reserve_mib = checkpoint_has_exl3 ? 224ULL : 640ULL;
 #endif
     const int env_reserve_mib = resolve_int_env("NEFON_VRAM_RESERVE_MIB", -1);
-    const size_t auto_reserve = (env_reserve_mib >= 0)
+    const size_t auto_reserve = kv_mirror_extra_bytes() + ((env_reserve_mib >= 0)
         ? (size_t(env_reserve_mib) << 20)
-        : (default_reserve_mib << 20);
+        : (default_reserve_mib << 20));
     size_t arena_bytes = (opt.vram_arena_mib > 0)
         ? (size_t(opt.vram_arena_mib) << 20)
         : ((free_b > auto_reserve + (256ULL << 20)) ? (free_b - auto_reserve) : (free_b * 9 / 10));
@@ -8917,6 +8919,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             double(arena_free_before_step5) / (1024.0 * 1024.0));
         std::fflush(stderr);
     }
+    init_kv_scratch_mirror(M_wide);
 
     if (mtp_.loaded) {
         if (size_t(MS) * size_t(2 * H) <= (d_shared_big_ ? shared_big_elems_ : ffn_inter_elems)) {
@@ -15823,6 +15826,99 @@ void NemoChonkEngine::activate_hot_vram_tier_pointers() noexcept {
     dsa_idx_k_layer_bytes_ = dsa_idx_k_hot_layer_bytes_;
 }
 
+// Native-Linux pack / B: see include/nemochonk_kv_scratch_mirror.hpp.
+size_t NemoChonkEngine::kv_mirror_extra_bytes() {
+    if (!resolve_bool_env("NEFON_KV_SCRATCH_MIRROR", false)) return 0;
+    return size_t(std::clamp(resolve_int_env("NEFON_KV_SCRATCH_MIRROR_EXTRA_MIB", 0), 0, 4096)) << 20;
+}
+
+void NemoChonkEngine::init_kv_scratch_mirror(int m_wide) {
+    kv_mirror_ = KvScratchMirror{};
+    if (!resolve_bool_env("NEFON_KV_SCRATCH_MIRROR", false)) return;
+    const int keep = std::clamp(resolve_int_env("NEFON_KV_SCRATCH_MIRROR_KEEP", max_chunk_),
+                                std::max(64, verify_buf_rows_), std::max(64, max_chunk_));
+    const bool usable = dsa_kv_is_host_ && !batch_slab_mode_ && max_batch_slots_ <= 1 && !audit_dumper_.enabled() &&
+        !dsa_mqa_cpu_avx512_explicit_ && cfg_.num_dsa_layers > 0 && cfg_.num_dsa_layers <= KvScratchMirror::kMaxLayers &&
+        m_wide > keep;
+    double extra_mib = 0.0;
+    if (usable) {
+        std::vector<KvScratchMirror::Span> spans;
+        const auto add_tail = [&](void* base, size_t row_bytes) {
+            if (!base) return;
+            const uintptr_t b = reinterpret_cast<uintptr_t>(base);
+            const uintptr_t lo = (b + size_t(keep) * row_bytes + 255) & ~uintptr_t(255), hi = b + size_t(m_wide) * row_bytes;
+            if (hi > lo) spans.push_back({reinterpret_cast<uint8_t*>(lo), hi - lo});
+        };
+        const size_t rd = size_t(cfg_.residual_dim());
+        add_tail(d_streams_hi_, rd * sizeof(uint16_t));
+        add_tail(d_streams_lo_, rd);
+        add_tail(d_streams_, rd * sizeof(float));
+        // Optional VRAM on top, outside the arena so that it never competes with the experts: 448 MiB hold 262,144 rows.
+        // An automatically sized arena leaves room for it, a fixed --vram-arena-mib has to be lowered by hand.
+        if (const size_t extra = kv_mirror_extra_bytes(); extra > 0) {
+            if (cudaMalloc(&d_kv_mirror_extra_, extra) == cudaSuccess && d_kv_mirror_extra_) {
+                spans.push_back({d_kv_mirror_extra_, extra});
+                extra_mib = double(extra >> 20);
+            } else {
+                (void)cudaGetLastError();
+                d_kv_mirror_extra_ = nullptr;
+                std::fprintf(stderr, "[nemochonk] NEFON_KV_SCRATCH_MIRROR_EXTRA_MIB: %zu MiB are not free outside the arena, "
+                                     "lower --vram-arena-mib\n", extra >> 20);
+            }
+        }
+        (void)kv_mirror_.init(spans, cfg_.num_dsa_layers, dsa_kv_row_bytes_, /*min_rows=*/8192);
+    }
+    kv_mirror_keep_rows_ = keep;
+    std::fprintf(stderr,
+        "[nemochonk] NEFON_KV_SCRATCH_MIRROR=1 %s: %d KV rows/layer in idle prefill scratch (+%.2f MiB VRAM, "
+        "keep_rows=%d, M_wide=%d%s)\n",
+        kv_mirror_.enabled() ? "ON" : "OFF", kv_mirror_.rows(), extra_mib, keep, m_wide,
+        usable ? "" : ", needs host KV, one sequence and a super-batch");
+    std::fflush(stderr);
+}
+
+// Chooses the KV copy for the pass that writes rows [past_len, past_len + M).
+void NemoChonkEngine::kv_mirror_step(int past_len, int M) {
+    if (!kv_mirror_.enabled()) return;
+    const bool want = kv_mirror_.fits(past_len, M) && M <= kv_mirror_keep_rows_ && h_dsa_kv_cache_ != nullptr &&
+        d_dsa_kv_cache_ != nullptr && kv_row_offset_ == 0 && !in_guest_mode_ &&
+        !pageable_8m_runtime_active() && !cpu_mqa_runtime_active();
+    if (!want) {
+        kv_mirror_release(/*scratch_lost=*/false);
+    } else {
+        wait_clear_kv_prefetch(); // a staged prefix would bypass the mirror
+        const KvScratchMirror::Range up = kv_mirror_.enter(past_len);
+        dsa_kv_is_host_ = false;
+        if (!up.empty()) {
+            const size_t off = size_t(up.lo) * dsa_kv_row_bytes_, bytes = size_t(up.rows()) * dsa_kv_row_bytes_;
+            for (int qo = 0; qo < kv_mirror_.layers(); ++qo) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(kv_mirror_.layer(qo) + off,
+                                              h_dsa_kv_cache_ + size_t(qo) * dsa_kv_layer_bytes_ + off, bytes,
+                                              cudaMemcpyHostToDevice, stream_));
+            }
+        }
+    }
+    kv_mirror_.note_write(past_len, M);
+}
+
+// Back to the host copy. Blocks until the rows written since the last switch have arrived there.
+void NemoChonkEngine::kv_mirror_release(bool scratch_lost) {
+    if (!kv_mirror_.enabled()) return;
+    if (kv_mirror_.active()) {
+        const KvScratchMirror::Range down = kv_mirror_.leave();
+        dsa_kv_is_host_ = true;
+        if (!down.empty()) {
+            const size_t off = size_t(down.lo) * dsa_kv_row_bytes_, bytes = size_t(down.rows()) * dsa_kv_row_bytes_;
+            for (int qo = 0; qo < kv_mirror_.layers(); ++qo) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(h_dsa_kv_cache_ + size_t(qo) * dsa_kv_layer_bytes_ + off,
+                                              kv_mirror_.layer(qo) + off, bytes, cudaMemcpyDeviceToHost, stream_));
+            }
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        }
+    }
+    if (scratch_lost) kv_mirror_.invalidate();
+}
+
 void NemoChonkEngine::activate_pageable_8m_pointers() noexcept {
     hot_vram_tier_active_  = false;
     hot_vram_tier_spilled_ = true;
@@ -15843,6 +15939,7 @@ void NemoChonkEngine::maybe_spill_hot_tier_to_pageable(int needed_end) {
 void NemoChonkEngine::spill_hot_tier_to_pageable(int valid_rows) {
     if (!hot_vram_tier_active_) return;
     const auto t0 = std::chrono::steady_clock::now();
+    kv_mirror_release(/*scratch_lost=*/true);
     mflashkv_drain_all_lookahead();
     flush_all_pageable_append_rings();
     wait_clear_kv_prefetch();
@@ -18127,8 +18224,8 @@ int NemoChonkEngine::draft_dfly21(
     const int qo0 = cfg_.num_dsa_layers - 2;
     const int qo1 = cfg_.num_dsa_layers - 1;
     dfly21_rt::DFly21TargetKvView kv_view{};
-    kv_view.kv_bytes[0] = d_dsa_kv_cache_ + size_t(qo0) * dsa_kv_layer_bytes_;
-    kv_view.kv_bytes[1] = d_dsa_kv_cache_ + size_t(qo1) * dsa_kv_layer_bytes_;
+    kv_view.kv_bytes[0] = dsa_kv_layer_dev(qo0);
+    kv_view.kv_bytes[1] = dsa_kv_layer_dev(qo1);
     // Match nemochonk_engine.cu's exact EDEN K4V2 Rademacher seed (dsa ordinal qo, NOT sublayer index).
     kv_view.target_layer_idx = {static_cast<uint32_t>(qo0), static_cast<uint32_t>(qo1)};
     kv_view.format = kv_eden_unbiased_
@@ -20521,6 +20618,8 @@ void NemoChonkEngine::invalidate_sid_block_summaries() noexcept {
 }
 
 void NemoChonkEngine::reset_sequence() {
+    if (kv_mirror_.active()) dsa_kv_is_host_ = true;
+    kv_mirror_.invalidate(); // the sequence is gone, nothing to write back
     reset_mflashkv_state();
     wait_clear_kv_prefetch();
     invalidate_sid_block_summaries();
@@ -21676,7 +21775,7 @@ void NemoChonkEngine::run_mixer(
     const bool kv_pageable = pageable_8m_runtime_active() && (h_dsa_kv_pageable_ != nullptr) && dsa_kv_is_host_;
     const bool idx_pageable = pageable_8m_runtime_active() && (h_dsa_idx_k_pageable_ != nullptr) && dsa_idx_is_host_;
     uint8_t* kv_cache = d_dsa_kv_cache_
-        ? (d_dsa_kv_cache_ + size_t(qo) * dsa_kv_layer_bytes_ + kv_row_offset_ * dsa_kv_row_bytes_)
+        ? (dsa_kv_layer_dev(qo) + kv_row_offset_ * dsa_kv_row_bytes_)
         : nullptr;
     const int total_pos = (d_batch_pkt != nullptr) ? batch_max_row_len : (past_len + M);
     const float* dsa_head_alpha =
@@ -28188,6 +28287,7 @@ void NemoChonkEngine::forward_prefill_superbatch(
             std::to_string(past_len + M_wide) + " > " + std::to_string(max_seq_len_) + ")");
     }
     maybe_spill_hot_tier_to_pageable(past_len + M_wide);
+    kv_mirror_release(/*scratch_lost=*/true); // native-linux pack / B: this pass overwrites the mirror's memory
     last_verify_ingraph_mtp_kv_ = false;
     last_verify_ingraph_greedy_commit_ = false;
     last_verify_ingraph_sampled_commit_ = false;
@@ -28645,6 +28745,7 @@ void NemoChonkEngine::forward_chunk(
             std::to_string(past_len + M) + " > " + std::to_string(max_seq_len_) + ")");
     }
     maybe_spill_hot_tier_to_pageable(past_len + M);
+    kv_mirror_step(past_len, M);
     dirty_kv_write(past_len, M, (save_spec_hist && has_mtp()) ? mtp_kv_pos_ : -1,
                    (save_spec_hist && has_mtp()) ? M : 0);
 
@@ -28855,7 +28956,9 @@ void NemoChonkEngine::forward_chunk(
             ((page_balsa64_active_ && pb64_prune_consumer_ready_ && m1_sparse && m1_pb64_fit && past_len >= 65536) ? (1 << 20) : 0) |
             // Audit A2: record whether per-head alpha is active for this step
             // (M=1 -> past_len + 1); bit 21 is free in this key (bits 0..1, 4..10, 20 used).
-            dsa_alpha_regime_bit(has_per_head_alpha_, past_len, 1, dsa_per_head_alpha_n0_);
+            dsa_alpha_regime_bit(has_per_head_alpha_, past_len, 1, dsa_per_head_alpha_n0_) |
+            // Native-Linux pack / B: bit 23 = captured with the KV pointers of the VRAM mirror.
+            (kv_mirror_.active() ? (1 << 23) : 0);
 
         warmup_dsa_fast_scratch(stream_);
         if (use_dev_emb_in_graph) {
@@ -29215,7 +29318,9 @@ void NemoChonkEngine::forward_chunk(
             // (past_len + M); bit 21 is free in this key (bits 0..1, 4..10, 12..14, 20 used).
             dsa_alpha_regime_bit(has_per_head_alpha_, past_len, M, dsa_per_head_alpha_n0_) |
             // W31-3B: bit 22 tracks fused M654 FP32->argmax (no d_logits_ write).
-            (v_fused_argmax ? (1 << 22) : 0);
+            (v_fused_argmax ? (1 << 22) : 0) |
+            // Native-Linux pack / B: bit 23 = captured with the KV pointers of the VRAM mirror.
+            (kv_mirror_.active() ? (1 << 23) : 0);
         // W11-3 Blocker 5: pack DpMtpTreePolicy topo_id into v_regime bits [15..17] when enabled.
         const int v_regime = dp_mtp_tree_enabled_
             ? static_cast<int>(dp_mtp_tree_policy_.v_regime_with_topo(static_cast<uint32_t>(v_regime_base)))
@@ -29705,7 +29810,9 @@ void NemoChonkEngine::forward_chunk(
             ((page_balsa64_active_ && pb64_prune_consumer_ready_ && m1_dsa_sparse && dsa_pb64_fit && past_len >= 65536) ? (1 << 20) : 0) |
             // Audit A2: record whether per-head alpha is active for this step
             // (M=1 -> past_len + 1); bit 21 is free in this key (bits 0..1, 4..10, 20 used).
-            dsa_alpha_regime_bit(has_per_head_alpha_, past_len, 1, dsa_per_head_alpha_n0_);
+            dsa_alpha_regime_bit(has_per_head_alpha_, past_len, 1, dsa_per_head_alpha_n0_) |
+            // Native-Linux pack / B: bit 23 = captured with the KV pointers of the VRAM mirror.
+            (kv_mirror_.active() ? (1 << 23) : 0);
         if (dsa_regime != m1_dsa_graph_regime_ ||
             dsa_dynamic_pos_topk_ != m1_dsa_graph_dyn_pos_topk_ ||
             dsa_dynamic_k_min_ != m1_dsa_graph_dyn_k_min_) {
@@ -33691,6 +33798,7 @@ SessionDecision NemoChonkEngine::classify_session_request(
 
 int NemoChonkEngine::park_current_session(int exclude_slot) {
     if (!initialized_ || !session_parking_enabled_ || cur_pos_ <= 0 || in_guest_mode_) return -1;
+    kv_mirror_release(/*scratch_lost=*/false);
     if (pageable_8m_runtime_active()) {
         mflashkv_drain_all_lookahead();
         flush_all_pageable_append_rings();
@@ -33833,6 +33941,7 @@ bool NemoChonkEngine::resume_parked_session(int slot, const int64_t* tokens, siz
     }
     auto& ps = parked_sessions_[size_t(slot)];
     if (!ps.valid || ps.cur_pos <= 0 || !ps.h_state_fp32) return false;
+    kv_mirror_release(/*scratch_lost=*/true); // host rows change below
     if (!(ps.adapter == active_adapter_hash()) || !(ps.decensor == active_decensor_hash_)) {
         return false;
     }
@@ -34431,6 +34540,7 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
     }
     const int last_blk  = (new_pos / PREFIX_BLOCK_TOKENS);
     if (last_blk <= first_blk) return;
+    kv_mirror_release(/*scratch_lost=*/false);
     if (new_pos > dsa_active_row_cap())
         throw std::length_error("prefix snapshot exceeds active DSA tier");
     if (pageable_8m_runtime_active()) {
@@ -34887,6 +34997,7 @@ void NemoChonkEngine::capture_prefix_snapshot() {
 int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_restore_tokens) {
     last_restore_had_evicted_ = false;
     if (mtp_window_tokens_ > 0 || batch_slab_mode_) return 0;
+    kv_mirror_release(/*scratch_lost=*/true); // host rows change below
     if (!initialized_ || !tokens || max_restore_tokens < PREFIX_BLOCK_TOKENS) {
         if (prefix_kv_bytes_budget_ > 0 || prefix_state_bytes_budget_ > 0) {
             std::lock_guard<std::mutex> lk(prefix_mtx_);
@@ -35309,6 +35420,7 @@ void NemoChonkEngine::save_session(const std::string& path) {
     if (!initialized_ || path.empty()) {
         throw std::runtime_error("NemoChonkEngine::save_session: invalid state or path");
     }
+    kv_mirror_release(/*scratch_lost=*/false);
     if (pageable_8m_runtime_active()) {
         mflashkv_drain_all_lookahead();
         flush_all_pageable_append_rings();
@@ -35568,6 +35680,7 @@ void NemoChonkEngine::save_session(const std::string& path) {
 bool NemoChonkEngine::load_session(const std::string& path) {
     if (hot_vram_tier_tokens_ > 0) return false;
     if (!initialized_ || path.empty()) return false;
+    kv_mirror_release(/*scratch_lost=*/true); // host rows change below
     std::ifstream is(path, std::ios::binary);
     if (!is) return false;
 

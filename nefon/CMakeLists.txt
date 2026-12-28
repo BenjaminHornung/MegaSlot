@@ -1488,6 +1488,11 @@ if(BUILD_TESTING)
     target_include_directories(test_graph_any_order_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_graph_any_order_cpu COMMAND test_graph_any_order_cpu ${CMAKE_CURRENT_SOURCE_DIR})
 
+    # CPU-only: native-linux pack / B KV mirror in the idle prefill scratch (layout and coherence protocol).
+    add_executable(test_kv_scratch_mirror_cpu tests/test_kv_scratch_mirror_cpu.cpp)
+    target_include_directories(test_kv_scratch_mirror_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_kv_scratch_mirror_cpu COMMAND test_kv_scratch_mirror_cpu)
+
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)
     add_test(NAME nemochonk_gpu_parity COMMAND test_nemochonk_gpu_parity)

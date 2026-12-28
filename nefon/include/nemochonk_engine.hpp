@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nemochonk_exemplar_draft.hpp"
+#include "nemochonk_kv_scratch_mirror.hpp"
 #include "arena_allocator.cuh"
 #include "cache_scout.hpp"
 #include "evict_planner.hpp"
@@ -2059,6 +2060,19 @@ private:
     inline int dsa_active_row_cap() const noexcept {
         return hot_vram_tier_active_ ? hot_vram_tier_tokens_ : max_seq_len_;
     }
+    // Native-Linux pack / B: copy of the DSA KV in the idle super-batch scratch. While it is active,
+    // dsa_kv_is_host_ is false and dsa_kv_layer_dev() points into VRAM.
+    KvScratchMirror kv_mirror_;
+    int kv_mirror_keep_rows_ = 0;
+    uint8_t* d_kv_mirror_extra_ = nullptr;
+    uint8_t* dsa_kv_layer_dev(int qo) const noexcept {
+        return kv_mirror_.active() ? kv_mirror_.layer(qo) : d_dsa_kv_cache_ + size_t(qo) * dsa_kv_layer_bytes_;
+    }
+    static size_t kv_mirror_extra_bytes();
+    void init_kv_scratch_mirror(int m_wide);
+    void kv_mirror_step(int past_len, int M);
+    void kv_mirror_release(bool scratch_lost);
+
     void activate_hot_vram_tier_pointers() noexcept;
     void activate_pageable_8m_pointers() noexcept;
     void maybe_spill_hot_tier_to_pageable(int needed_end);
