@@ -1357,6 +1357,38 @@ inline void wr_read_row_cpu(Load load, const float* read_logit, const float* nor
     }
 }
 
+inline float sigmoid_neg_f32(float x) noexcept {
+    if (x >= 0.0f) {
+        const float z = std::exp(-x);
+        return z / (1.0f + z);
+    }
+    return 1.0f / (1.0f + std::exp(x));
+}
+
+// CPU mirror of wide_res_write_f4_fp24_kernel for one row [3, 3072].
+inline void wr_write_row_fp24_cpu(
+    const uint16_t* hi_in, const uint8_t* lo_in,
+    uint16_t* hi_out, uint8_t* lo_out,
+    const float* upd1, const float* upd2,
+    const float* wl, const float* retl,
+    float max_forget, int H = kDim, int num_res = kNumStreams) noexcept {
+    float w[32];
+    float ret[32];
+    for (int s = 0; s < num_res; ++s) {
+        w[s] = 2.0f * sigmoid_f32(wl[s]);
+        ret[s] = 1.0f - max_forget * sigmoid_neg_f32(retl[s]);
+    }
+    for (int d = 0; d < H; ++d) {
+        float u = upd1[d];
+        if (upd2 != nullptr) u += upd2[d];
+        for (int s = 0; s < num_res; ++s) {
+            const size_t idx = static_cast<size_t>(s) * static_cast<size_t>(H) + static_cast<size_t>(d);
+            const float oldv = unpack24(hi_in[idx], lo_in[idx]);
+            pack24(std::fma(oldv, ret[s], u * w[s]), hi_out[idx], lo_out[idx]);
+        }
+    }
+}
+
 } // namespace detail
 
 // Unfused wr_read of one FP24 plane row [3, 3072] (mirrors wide_res_read_rmsnorm_fp24_kernel).
@@ -1376,6 +1408,152 @@ inline void ref_wr_read_f32(const float* streams, const float* read_logit, const
     detail::wr_read_row_cpu(
         [&](int s, int d) -> float { return streams[static_cast<size_t>(s) * kDim + static_cast<size_t>(d)]; },
         read_logit, norm_w, out, kDim, kNumStreams, eps, seq8);
+}
+
+// Unfused wr_write of M FP24 plane rows [M, 3, 3072] (mirrors wide_res_write_f4_fp24_kernel).
+inline void ref_wr_write_fp24(
+    const uint16_t* hi_in, const uint8_t* lo_in,
+    uint16_t* hi_out, uint8_t* lo_out,
+    const float* upd1, const float* upd2,
+    const float* wl, const float* retl,
+    float max_forget, int M) noexcept {
+    if (!hi_in || !lo_in || !hi_out || !lo_out || !upd1 || !wl || !retl || M <= 0) return;
+    for (int m = 0; m < M; ++m) {
+        const size_t rb = static_cast<size_t>(m) * static_cast<size_t>(kFlatDim);
+        const size_t hb = static_cast<size_t>(m) * static_cast<size_t>(kDim);
+        detail::wr_write_row_fp24_cpu(
+            hi_in + rb, lo_in + rb, hi_out + rb, lo_out + rb,
+            upd1 + hb, upd2 ? (upd2 + hb) : nullptr, wl, retl, max_forget);
+    }
+}
+
+// Wave-62 CPU mirror of v4_micro_reentry_single_fp24_fused_kernel (exact pending-write + d_early_stop semantics).
+inline void ref_reentry_single_fp24_fused(
+    const V4MicroBankHost& bank, int pair_slot, int M,
+    const uint16_t* hi_in, const uint8_t* lo_in, float* P_out,
+    uint16_t* hi_out, uint8_t* lo_out,
+    const float* read_logit = nullptr, const float* norm_w = nullptr, float* d_mixed_out = nullptr,
+    float norm_eps = kRmsEps,
+    const float* pending_upd1 = nullptr, const float* pending_upd2 = nullptr,
+    const float* pending_wl = nullptr, const float* pending_retl = nullptr,
+    float pending_max_forget = 0.0f,
+    const int32_t* d_early_stop = nullptr) {
+    if (!bank.loaded || pair_slot < 0 || pair_slot >= kNumL3Pairs || M <= 0 ||
+        !hi_in || !lo_in || !P_out || !hi_out || !lo_out) return;
+    const bool es = (d_early_stop != nullptr && d_early_stop[0] != 0);
+    const bool has_pending_wr = (pending_upd1 != nullptr && pending_wl != nullptr && pending_retl != nullptr);
+    if (es) {
+        if (has_pending_wr) {
+            ref_wr_write_fp24(hi_in, lo_in, hi_out, lo_out,
+                              pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, M);
+        }
+        return;
+    }
+    const bool fused_read = (read_logit != nullptr && d_mixed_out != nullptr);
+    std::vector<float> p_row(kFlatDim);
+    std::vector<float> y_row(kFlatDim);
+    std::vector<uint16_t> tmp_hi(kFlatDim);
+    std::vector<uint8_t> tmp_lo(kFlatDim);
+    for (int m = 0; m < M; ++m) {
+        const size_t rb = static_cast<size_t>(m) * kFlatDim;
+        const size_t hb = static_cast<size_t>(m) * kDim;
+        if (has_pending_wr) {
+            detail::wr_write_row_fp24_cpu(
+                hi_in + rb, lo_in + rb, tmp_hi.data(), tmp_lo.data(),
+                pending_upd1 + hb, pending_upd2 ? (pending_upd2 + hb) : nullptr,
+                pending_wl, pending_retl, pending_max_forget);
+            for (int i = 0; i < kFlatDim; ++i) p_row[static_cast<size_t>(i)] = unpack24(tmp_hi[i], tmp_lo[i]);
+        } else {
+            for (int i = 0; i < kFlatDim; ++i) p_row[static_cast<size_t>(i)] = unpack24(hi_in[rb + i], lo_in[rb + i]);
+        }
+        for (int i = 0; i < kFlatDim; ++i) P_out[rb + i] = p_row[static_cast<size_t>(i)];
+        ref_prepare_micro_m2_f32(bank, pair_slot, 1, p_row.data(), p_row.data(), y_row.data());
+        for (int i = 0; i < kFlatDim; ++i) pack24(y_row[static_cast<size_t>(i)], hi_out[rb + i], lo_out[rb + i]);
+        if (fused_read) {
+            detail::wr_read_row_cpu(
+                [&](int s, int d) -> float {
+                    return ref_round24(y_row[static_cast<size_t>(s) * kDim + static_cast<size_t>(d)]);
+                },
+                read_logit, norm_w, d_mixed_out + hb, kDim, kNumStreams, norm_eps, true);
+        }
+    }
+}
+
+// Wave-62 CPU mirror of v4_micro_combine_single_fp24_fused_dual_read_kernel (exact pending-write + d_early_stop semantics).
+inline void ref_combine_single_fp24_fused_dual_read(
+    const V4MicroBankHost& bank, int pair_slot, int M,
+    const float* P_in, uint16_t* hi_inout, uint8_t* lo_inout,
+    float micro_skip_tau = 0.0f, uint8_t* skip_flags_out = nullptr,
+    const float* read_logit1 = nullptr, const float* norm_w1 = nullptr, float* out1 = nullptr,
+    const float* read_logit2 = nullptr, const float* norm_w2 = nullptr, float* out2 = nullptr,
+    float norm_eps = kRmsEps, bool seq_reduce = true,
+    const float* pending_upd1 = nullptr, const float* pending_upd2 = nullptr,
+    const float* pending_wl = nullptr, const float* pending_retl = nullptr,
+    float pending_max_forget = 0.0f,
+    const int32_t* d_early_stop = nullptr) {
+    if (!bank.loaded || pair_slot < 0 || pair_slot >= kNumL3Pairs || M <= 0 ||
+        !P_in || !hi_inout || !lo_inout) return;
+    const bool es = (d_early_stop != nullptr && d_early_stop[0] != 0);
+    const bool fused_read = (read_logit1 != nullptr && out1 != nullptr);
+    const bool fused_dual = fused_read && (read_logit2 != nullptr && out2 != nullptr);
+    if (es) {
+        if (fused_read) {
+            for (int m = 0; m < M; ++m) {
+                const size_t rb = static_cast<size_t>(m) * kFlatDim;
+                const size_t hb = static_cast<size_t>(m) * kDim;
+                ref_wr_read_fp24(hi_inout + rb, lo_inout + rb, read_logit1, norm_w1, out1 + hb, norm_eps, seq_reduce);
+                if (fused_dual) {
+                    ref_wr_read_fp24(hi_inout + rb, lo_inout + rb, read_logit2, norm_w2, out2 + hb, norm_eps, seq_reduce);
+                }
+            }
+        }
+        return;
+    }
+    const bool has_pending_wr = (pending_upd1 != nullptr && pending_wl != nullptr && pending_retl != nullptr);
+    const bool check_skip = (micro_skip_tau > 0.0f && micro_skip_tau <= 1.0f);
+    std::vector<float> cand_row(kFlatDim);
+    std::vector<float> out_row(kFlatDim);
+    std::vector<uint16_t> tmp_hi(kFlatDim);
+    std::vector<uint8_t> tmp_lo(kFlatDim);
+    for (int m = 0; m < M; ++m) {
+        const size_t rb = static_cast<size_t>(m) * kFlatDim;
+        const size_t hb = static_cast<size_t>(m) * kDim;
+        bool do_skip = false;
+        if (check_skip) {
+            do_skip = skip_at(micro_gate_max(bank, pair_slot, P_in + rb), micro_skip_tau);
+            if (skip_flags_out) skip_flags_out[m] = do_skip ? 1u : 0u;
+        } else if (skip_flags_out) {
+            skip_flags_out[m] = 0u;
+        }
+        if (do_skip) {
+            for (int i = 0; i < kFlatDim; ++i) {
+                const float pv = P_in[rb + i];
+                out_row[static_cast<size_t>(i)] = pv;
+                pack24(pv, hi_inout[rb + i], lo_inout[rb + i]);
+            }
+        } else {
+            if (has_pending_wr) {
+                detail::wr_write_row_fp24_cpu(
+                    hi_inout + rb, lo_inout + rb, tmp_hi.data(), tmp_lo.data(),
+                    pending_upd1 + hb, pending_upd2 ? (pending_upd2 + hb) : nullptr,
+                    pending_wl, pending_retl, pending_max_forget);
+                for (int i = 0; i < kFlatDim; ++i) cand_row[static_cast<size_t>(i)] = unpack24(tmp_hi[i], tmp_lo[i]);
+            } else {
+                for (int i = 0; i < kFlatDim; ++i) cand_row[static_cast<size_t>(i)] = unpack24(hi_inout[rb + i], lo_inout[rb + i]);
+            }
+            ref_combine_micro_m2_f32(bank, pair_slot, 1, P_in + rb, cand_row.data(), P_in + rb, out_row.data());
+            for (int i = 0; i < kFlatDim; ++i) pack24(out_row[static_cast<size_t>(i)], hi_inout[rb + i], lo_inout[rb + i]);
+        }
+        if (fused_read) {
+            auto reg = [&](int s, int d) -> float {
+                return ref_round24(out_row[static_cast<size_t>(s) * kDim + static_cast<size_t>(d)]);
+            };
+            detail::wr_read_row_cpu(reg, read_logit1, norm_w1, out1 + hb, kDim, kNumStreams, norm_eps, seq_reduce);
+            if (fused_dual) {
+                detail::wr_read_row_cpu(reg, read_logit2, norm_w2, out2 + hb, kDim, kNumStreams, norm_eps, seq_reduce);
+            }
+        }
+    }
 }
 
 struct V4MicroBankDevice {
@@ -1529,6 +1707,15 @@ __device__ __forceinline__ float d_sigmoid(float x) noexcept {
     if (x >= 0.0f) return 1.0f / (1.0f + __expf(-x));
     const float z = __expf(x);
     return z / (1.0f + z);
+}
+
+// Exact match to nemochonk_kernels.cu sigmoid_neg_safe for fused wide_res_write_fp24.
+__device__ __forceinline__ float d_sigmoid_neg(float x) noexcept {
+    if (x >= 0.0f) {
+        const float z = __expf(-x);
+        return z / (1.0f + z);
+    }
+    return 1.0f / (1.0f + __expf(x));
 }
 
 __device__ __forceinline__ float d_block_sum_f32(float v, float* s_red) noexcept {
@@ -2242,6 +2429,560 @@ static __global__ __launch_bounds__(256) void v4_micro_combine_s2_kernel(
     }
 }
 
+// Wave-62 single-CTA fused FP24 reentry (eliminates s1->s2 global tmp_buf roundtrip, -8 launches/step).
+// Optionally folds pending m=1 DSA_{b+1} FFN wide_res_write_fp24 (Target 1.2, -6..-8 launches/step)
+// directly in registers before K1(P), and honors d_early_stop[0] != 0:
+//   - kHasPendingWr=true: flushes P = wr_write(streams, upd1, upd2, ...) to qout and skips K1/P_out/d_mixed_out.
+//   - kHasPendingWr=false: returns immediately (0 reads, 0 writes).
+template<bool kFusedRead = false, bool kHasPendingWr = false>
+static __global__ __launch_bounds__(256) void v4_micro_reentry_single_fp24_fused_kernel(
+    FP24Planes s_in,
+    float* __restrict__ P_out,
+    FP24Planes s_out,
+    const float* __restrict__ erase0_w,
+    const float* __restrict__ erase0_b,
+    const float* __restrict__ reentry_down_w,
+    const float* __restrict__ reentry_down_b,
+    const float* __restrict__ reentry_up_w,
+    const float* __restrict__ erase2_w,
+    const float* __restrict__ erase2_b,
+    float g_tanh,
+    float abs_g_tanh,
+    int pair_slot,
+    const float* __restrict__ read_logit = nullptr,
+    const float* __restrict__ norm_w = nullptr,
+    float* __restrict__ d_mixed_out = nullptr,
+    float norm_eps = kRmsEps,
+    const float* __restrict__ pending_upd1 = nullptr,
+    const float* __restrict__ pending_upd2 = nullptr,
+    const float* __restrict__ pending_wl = nullptr,
+    const float* __restrict__ pending_retl = nullptr,
+    float pending_max_forget = 0.0f,
+    const int32_t* __restrict__ d_early_stop = nullptr)
+{
+    const bool es = (d_early_stop != nullptr && d_early_stop[0] != 0);
+    if (es && !kHasPendingWr) return;
+
+    const int m = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nthreads = static_cast<int>(blockDim.x);
+    const FP24Planes qin = s_in + static_cast<size_t>(m) * kFlatDim;
+    const FP24Planes qout = s_out + static_cast<size_t>(m) * kFlatDim;
+
+    __shared__ float s_wr_w[kNumStreams];
+    __shared__ float s_wr_ret[kNumStreams];
+    __shared__ float s_r[kNumStreams];
+    __shared__ float s_red[8];
+    __shared__ float s_inv[kNumStreams];
+    __shared__ float s_er[kMicroHid];
+    __shared__ float s_rd[kMicroRank];
+    __shared__ float z24[kFlatDim];
+
+    if constexpr (kHasPendingWr) {
+        if (tid < kNumStreams) {
+            s_wr_w[tid] = 2.0f * d_sigmoid(pending_wl[tid]);
+            s_wr_ret[tid] = 1.0f - pending_max_forget * d_sigmoid_neg(pending_retl[tid]);
+        }
+    }
+    if constexpr (kFusedRead) {
+        if (!es && tid < kNumStreams) s_r[tid] = d_sigmoid(read_logit[tid]);
+    }
+    if constexpr (kHasPendingWr || kFusedRead) {
+        __syncthreads();
+    }
+
+    if (es) {
+        // kHasPendingWr is guaranteed true here (early-returned above otherwise).
+        if constexpr (kHasPendingWr) {
+            for (int d = tid; d < kDim; d += nthreads) {
+                const size_t u_off = static_cast<size_t>(m) * kDim + d;
+                float u = pending_upd1[u_off];
+                if (pending_upd2 != nullptr) u += pending_upd2[u_off];
+                for (int s = 0; s < kNumStreams; ++s) {
+                    const int idx = s * kDim + d;
+                    qout.store(idx, fmaf(qin[idx], s_wr_ret[s], u * s_wr_w[s]));
+                }
+            }
+        }
+        return;
+    }
+
+    // Load residual row once (optionally folding pending m=1 wr_write rounded to FP24 for 0-ULP parity).
+    if constexpr (kHasPendingWr) {
+        for (int d = tid; d < kDim; d += nthreads) {
+            const size_t u_off = static_cast<size_t>(m) * kDim + d;
+            float u = pending_upd1[u_off];
+            if (pending_upd2 != nullptr) u += pending_upd2[u_off];
+            for (int s = 0; s < kNumStreams; ++s) {
+                const int idx = s * kDim + d;
+                const float val = d_round24(fmaf(qin[idx], s_wr_ret[s], u * s_wr_w[s]));
+                z24[idx] = val;
+                if (P_out != nullptr) P_out[static_cast<size_t>(m) * kFlatDim + idx] = val;
+            }
+        }
+    } else {
+        for (int idx = tid; idx < kFlatDim; idx += nthreads) {
+            const float val = qin[idx];
+            z24[idx] = val;
+            if (P_out != nullptr) P_out[static_cast<size_t>(m) * kFlatDim + idx] = val;
+        }
+    }
+    __syncthreads();
+
+    // ---- Stage 1 (in-CTA, zero global tmp_buf) ----
+    for (int s = 0; s < kNumStreams; ++s) {
+        const int base = s * kDim;
+        float sq = 0.0f;
+        #pragma unroll 1
+        for (int d = tid; d < kDim; d += nthreads) {
+            const float v = z24[base + d];
+            sq += v * v;
+        }
+        const float tot = d_block_sum_f32(sq, s_red);
+        if (tid == 0) s_inv[s] = rsqrtf(tot / float(kDim) + kRmsEps);
+    }
+    __syncthreads();
+
+    float er_acc[kMicroHid];
+    float rd_acc[kMicroRank];
+    for (int r = 0; r < kMicroHid; ++r) er_acc[r] = 0.0f;
+    for (int r = 0; r < kMicroRank; ++r) rd_acc[r] = 0.0f;
+
+    for (int s = 0; s < kNumStreams; ++s) {
+        const float inv = s_inv[s];
+        const int base = s * kDim;
+        #pragma unroll 1
+        for (int d = tid; d < kDim; d += nthreads) {
+            const int c = base + d;
+            const float xn = z24[c] * inv;
+            for (int r = 0; r < kMicroHid; ++r) {
+                er_acc[r] += erase0_w[static_cast<size_t>(r) * kFlatDim + c] * xn;
+            }
+            for (int r = 0; r < kMicroRank; ++r) {
+                rd_acc[r] += reentry_down_w[static_cast<size_t>(r) * kFlatDim + c] * xn;
+            }
+        }
+    }
+
+    const float* eb = erase0_b + static_cast<size_t>(pair_slot) * kMicroHid;
+    const float* rb = reentry_down_b + static_cast<size_t>(pair_slot) * kMicroRank;
+    for (int r = 0; r < kMicroHid; ++r) {
+        const float sum = d_block_sum_f32(er_acc[r], s_red);
+        if (tid == 0) s_er[r] = d_silu(sum + eb[r]);
+    }
+    for (int r = 0; r < kMicroRank; ++r) {
+        const float sum = d_block_sum_f32(rd_acc[r], s_red);
+        if (tid == 0) s_rd[r] = d_silu(sum + rb[r]);
+    }
+    __syncthreads();
+
+    // ---- Stage 2 (reads P directly from z24, zero global roundtrip) ----
+    float cscale[kNumStreams];
+    for (int s = 0; s < kNumStreams; ++s) {
+        const int base = s * kDim;
+        float b_sq = 0.0f;
+        float w_sq = 0.0f;
+        #pragma unroll 1
+        for (int d = tid; d < kDim; d += nthreads) {
+            const int idx = base + d;
+            const float pv = z24[idx];
+            const float sb = (1.0f - kBetaAnchor) * pv + kBetaAnchor * pv;
+            float wr = 0.0f;
+            const float* ru_row = reentry_up_w + static_cast<size_t>(idx) * kMicroRank;
+            for (int r = 0; r < kMicroRank; ++r) wr += ru_row[r] * s_rd[r];
+            b_sq += sb * sb;
+            w_sq += wr * wr;
+        }
+        const float b_norm = fmaxf(sqrtf(d_block_sum_f32(b_sq, s_red)), kRmsEps);
+        const float w_norm = fmaxf(sqrtf(d_block_sum_f32(w_sq, s_red)), kRmsEps);
+        cscale[s] = fminf(1.0f, (kRldMax * b_norm) / w_norm) * g_tanh;
+    }
+
+    if constexpr (kFusedRead) {
+        float r1[kNumStreams];
+        for (int s = 0; s < kNumStreams; ++s) r1[s] = s_r[s];
+        float sq = 0.0f;
+        #pragma unroll 1
+        for (int d = tid; d < kDim; d += nthreads) {
+            float v3[kNumStreams];
+            #pragma unroll 1
+            for (int s = 0; s < kNumStreams; ++s) {
+                const int idx = s * kDim + d;
+                const float value = d_reentry_value(z24, z24, reentry_up_w, erase2_w, erase2_b, s_er, s_rd,
+                                                    idx, abs_g_tanh, cscale[s]);
+                qout.store(idx, value);
+                v3[s] = d_round24(value);
+            }
+            float mix = 0.0f;
+            for (int s = 0; s < kNumStreams; ++s) mix = fmaf(r1[s], v3[s], mix);
+            sq = fmaf(mix, mix, sq);
+        }
+        __syncthreads();
+        d_fused_read_epilogue(
+            [&](int s, int d) -> float { return qout[static_cast<size_t>(s) * kDim + d]; },
+            tid, m, sq, 0.0f, s_red, r1, nullptr, norm_w, d_mixed_out, nullptr, nullptr,
+            norm_eps, /*seq_reduce=*/true);
+    } else {
+        for (int s = 0; s < kNumStreams; ++s) {
+            const int base = s * kDim;
+            #pragma unroll 1
+            for (int d = tid; d < kDim; d += nthreads) {
+                const int idx = base + d;
+                const float value = d_reentry_value(z24, z24, reentry_up_w, erase2_w, erase2_b, s_er, s_rd,
+                                                    idx, abs_g_tanh, cscale[s]);
+                qout.store(idx, value);
+            }
+        }
+    }
+}
+
+// Wave-62 single-CTA fused FP24 combine + dual-read (eliminates s1->s2 global tmp_buf roundtrip, -8 launches/step).
+// Optionally folds pending m=2 DSA_{b+1} FFN wide_res_write_fp24 (Target 1.1, -8 launches/step) in registers
+// without allocating a second 36 KiB LDS buffer (total LDS remains 36.2 KiB).
+// When d_early_stop[0] != 0: skips pending m=2 write and K2 update (leaving q == X_1 untouched) AND still
+// executes trailing wr_read / wr_dual_read on X_1 so Block b+2 receives valid d_mixed_ / d_sc_in_.
+template<bool kFusedRead = false, bool kFusedDual = false, bool kHasPendingWr = false>
+static __global__ __launch_bounds__(256) void v4_micro_combine_single_fp24_fused_dual_read_kernel(
+    const float* __restrict__ s_prev,
+    FP24Planes s_cand,
+    const float* __restrict__ cross_stream,
+    const float* __restrict__ film_gamma,
+    const float* __restrict__ film_beta,
+    const float* __restrict__ delta_down_w,
+    const float* __restrict__ delta_up_w,
+    const float* __restrict__ tok0_w,
+    const float* __restrict__ tok0_b,
+    const float* __restrict__ tok2_w,
+    const float* __restrict__ tok2_b,
+    const float* __restrict__ eta,
+    float g_tanh,
+    int pair_slot,
+    float micro_skip_tau = 0.0f,
+    uint8_t* d_skip_flags = nullptr,
+    const float* __restrict__ read_logit1 = nullptr,
+    const float* __restrict__ norm_w1 = nullptr,
+    float* __restrict__ out1 = nullptr,
+    const float* __restrict__ read_logit2 = nullptr,
+    const float* __restrict__ norm_w2 = nullptr,
+    float* __restrict__ out2 = nullptr,
+    float norm_eps = kRmsEps,
+    bool seq_reduce = true,
+    const float* __restrict__ pending_upd1 = nullptr,
+    const float* __restrict__ pending_upd2 = nullptr,
+    const float* __restrict__ pending_wl = nullptr,
+    const float* __restrict__ pending_retl = nullptr,
+    float pending_max_forget = 0.0f,
+    const int32_t* __restrict__ d_early_stop = nullptr)
+{
+    constexpr bool fused_read = kFusedRead;
+    constexpr bool fused_dual = kFusedRead && kFusedDual;
+    const bool es = (d_early_stop != nullptr && d_early_stop[0] != 0);
+    if (es && !fused_read) return;
+
+    const int m = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nthreads = static_cast<int>(blockDim.x);
+    const float* sp = s_prev + static_cast<size_t>(m) * kFlatDim;
+    const FP24Planes q = s_cand + static_cast<size_t>(m) * kFlatDim;
+
+    __shared__ float s_dh[kMicroRank];
+    __shared__ float s_th[kMicroHid];
+    __shared__ float s_cs[kNumStreams * kNumStreams];
+    __shared__ float s_red[8];
+    __shared__ float s_inv_d[kNumStreams];
+    __shared__ float s_inv_p[kNumStreams];
+    __shared__ float s_p_norm[kNumStreams];
+    __shared__ float s_z_norm[kNumStreams];
+    __shared__ float s_r[2 * kNumStreams];
+    __shared__ float s_wr_w[kNumStreams];
+    __shared__ float s_wr_ret[kNumStreams];
+    __shared__ int s_do_skip;
+    __shared__ float z24[kFlatDim];
+
+    if constexpr (fused_read) {
+        if (tid < kNumStreams) s_r[tid] = d_sigmoid(read_logit1[tid]);
+        if constexpr (fused_dual) {
+            if (tid < kNumStreams) s_r[kNumStreams + tid] = d_sigmoid(read_logit2[tid]);
+        }
+    }
+    if (!es) {
+        if (tid < kNumStreams * kNumStreams) s_cs[tid] = cross_stream[tid];
+        if constexpr (kHasPendingWr) {
+            if (tid < kNumStreams) {
+                s_wr_w[tid] = 2.0f * d_sigmoid(pending_wl[tid]);
+                s_wr_ret[tid] = 1.0f - pending_max_forget * d_sigmoid_neg(pending_retl[tid]);
+            }
+        }
+    }
+    __syncthreads();
+
+    auto stored = [&](int s, int d) -> float {
+        return q[static_cast<size_t>(s) * kDim + d];
+    };
+
+    if (es) {
+        if constexpr (fused_read) {
+            float r1[kNumStreams];
+            float r2[kNumStreams];
+            for (int s = 0; s < kNumStreams; ++s) {
+                r1[s] = s_r[s];
+                r2[s] = fused_dual ? s_r[kNumStreams + s] : 0.0f;
+            }
+            float sq1 = 0.0f;
+            float sq2 = 0.0f;
+            for (int d = tid; d < kDim; d += nthreads) {
+                float m1 = 0.0f;
+                float m2 = 0.0f;
+                for (int s = 0; s < kNumStreams; ++s) {
+                    const float v = q[static_cast<size_t>(s) * kDim + d];
+                    m1 = fmaf(r1[s], v, m1);
+                    if constexpr (fused_dual) m2 = fmaf(r2[s], v, m2);
+                }
+                sq1 = fmaf(m1, m1, sq1);
+                sq2 = fmaf(m2, m2, sq2);
+            }
+            __syncthreads();
+            d_fused_read_epilogue(stored, tid, m, sq1, sq2, s_red, r1, r2,
+                                  norm_w1, out1, fused_dual ? norm_w2 : nullptr, fused_dual ? out2 : nullptr,
+                                  norm_eps, seq_reduce);
+        }
+        return;
+    }
+
+    auto load_cand = [&](int s, int d, float u_col) -> float {
+        const int idx = s * kDim + d;
+        const float oldv = q[idx];
+        if constexpr (kHasPendingWr) {
+            return d_round24(fmaf(oldv, s_wr_ret[s], u_col * s_wr_w[s]));
+        } else {
+            return oldv;
+        }
+    };
+
+    // ---- Stage 1 (in-CTA, zero global tmp_buf; x_anchor == s_prev == P_in) ----
+    for (int s = 0; s < kNumStreams; ++s) {
+        const int base = s * kDim;
+        float sd = 0.0f, spq = 0.0f;
+        #pragma unroll 1
+        for (int d = tid; d < kDim; d += nthreads) {
+            float u_col = 0.0f;
+            if constexpr (kHasPendingWr) {
+                const size_t u_off = static_cast<size_t>(m) * kDim + d;
+                u_col = pending_upd1[u_off] + (pending_upd2 != nullptr ? pending_upd2[u_off] : 0.0f);
+            }
+            const float cv = load_cand(s, d, u_col);
+            const float pv = sp[base + d];
+            const float dv = cv - pv;
+            sd += dv * dv;
+            spq += pv * pv;
+        }
+        const float td = d_block_sum_f32(sd, s_red);
+        const float tp = d_block_sum_f32(spq, s_red);
+        if (tid == 0) {
+            s_inv_d[s] = rsqrtf(td / float(kDim) + kRmsEps);
+            s_inv_p[s] = rsqrtf(tp / float(kDim) + kRmsEps);
+            s_p_norm[s] = fmaxf(sqrtf(tp), kRmsEps);
+        }
+    }
+    __syncthreads();
+
+    float d_acc[kMicroRank];
+    float t_acc[kMicroHid];
+    for (int r = 0; r < kMicroRank; ++r) d_acc[r] = 0.0f;
+    for (int r = 0; r < kMicroHid; ++r) t_acc[r] = 0.0f;
+
+    #pragma unroll 1
+    for (int s = 0; s < kNumStreams; ++s) {
+        const int base = s * kDim;
+        const float id = s_inv_d[s];
+        const float ip = s_inv_p[s];
+        #pragma unroll 1
+        for (int d = tid; d < kDim; d += nthreads) {
+            float u_col = 0.0f;
+            if constexpr (kHasPendingWr) {
+                const size_t u_off = static_cast<size_t>(m) * kDim + d;
+                u_col = pending_upd1[u_off] + (pending_upd2 != nullptr ? pending_upd2[u_off] : 0.0f);
+            }
+            const int idx = base + d;
+            const float cv = load_cand(s, d, u_col);
+            const float pv = sp[idx];
+            const float dn = (cv - pv) * id;
+            const float pn = pv * ip;
+            #pragma unroll 1
+            for (int r = 0; r < kMicroRank; ++r) {
+                d_acc[r] += delta_down_w[static_cast<size_t>(r) * kFlatDim + idx] * dn;
+            }
+            #pragma unroll 1
+            for (int r = 0; r < kMicroHid; ++r) {
+                const float* row = tok0_w + static_cast<size_t>(r) * (2 * kFlatDim);
+                t_acc[r] += row[idx] * pn + row[kFlatDim + idx] * pn;
+            }
+        }
+    }
+
+    const float* tb = tok0_b + static_cast<size_t>(pair_slot) * kMicroHid;
+    for (int r = 0; r < kMicroRank; ++r) {
+        const float sum = d_block_sum_f32(d_acc[r], s_red);
+        if (tid == 0) s_dh[r] = d_silu(sum);
+    }
+    for (int r = 0; r < kMicroHid; ++r) {
+        const float sum = d_block_sum_f32(t_acc[r], s_red);
+        if (tid == 0) s_th[r] = d_silu(sum + tb[r]);
+    }
+    __syncthreads();
+
+    // ---- Stage 2 (micro-skip check, Pass 1 into z24, Pass 2 pack + fused dual read) ----
+    if (micro_skip_tau > 0.0f && micro_skip_tau <= 1.0f) {
+        float local_max_g = 0.0f;
+        float local_bad = 0.0f;
+        for (int idx = tid; idx < kFlatDim; idx += nthreads) {
+            float ta = tok2_b[idx];
+            const float* t2_row = tok2_w + static_cast<size_t>(idx) * kMicroHid;
+            for (int r = 0; r < kMicroHid; ++r) ta += t2_row[r] * s_th[r];
+            const float g_tok = d_sigmoid(ta);
+            if (!isfinite(ta) || !isfinite(g_tok)) {
+                local_bad = 1.0f;
+            } else {
+                local_max_g = fmaxf(local_max_g, g_tok);
+            }
+        }
+        const float tot_bad = d_block_sum_f32(local_bad, s_red);
+        const float block_max_g = d_block_max_f32(local_max_g, s_red);
+        if (tid == 0) {
+            const bool do_skip = (tot_bad == 0.0f) && skip_at(block_max_g, micro_skip_tau);
+            s_do_skip = do_skip ? 1 : 0;
+            if (d_skip_flags != nullptr) d_skip_flags[m] = do_skip ? 1u : 0u;
+        }
+        __syncthreads();
+        if (s_do_skip != 0) {
+            if constexpr (fused_read) {
+                float r1[kNumStreams];
+                float r2[kNumStreams];
+                for (int s = 0; s < kNumStreams; ++s) {
+                    r1[s] = s_r[s];
+                    r2[s] = fused_dual ? s_r[kNumStreams + s] : 0.0f;
+                }
+                float sq1 = 0.0f;
+                float sq2 = 0.0f;
+                for (int d = tid; d < kDim; d += nthreads) {
+                    float v3[kNumStreams];
+                    for (int s = 0; s < kNumStreams; ++s) {
+                        const int idx = s * kDim + d;
+                        const float pv = sp[idx];
+                        q.store(idx, pv);
+                        v3[s] = d_round24(pv);
+                    }
+                    float m1 = 0.0f;
+                    float m2 = 0.0f;
+                    for (int s = 0; s < kNumStreams; ++s) {
+                        m1 = fmaf(r1[s], v3[s], m1);
+                        if constexpr (fused_dual) m2 = fmaf(r2[s], v3[s], m2);
+                    }
+                    sq1 = fmaf(m1, m1, sq1);
+                    sq2 = fmaf(m2, m2, sq2);
+                }
+                __syncthreads();
+                d_fused_read_epilogue(stored, tid, m, sq1, sq2, s_red, r1, r2,
+                                      norm_w1, out1, fused_dual ? norm_w2 : nullptr, fused_dual ? out2 : nullptr,
+                                      norm_eps, seq_reduce);
+            } else {
+                for (int idx = tid; idx < kFlatDim; idx += nthreads) q.store(idx, sp[idx]);
+            }
+            return;
+        }
+    } else if (d_skip_flags != nullptr && tid == 0) {
+        d_skip_flags[m] = 0u;
+    }
+
+    const float* gm = film_gamma + static_cast<size_t>(pair_slot) * kDim;
+    const float* bt = film_beta + static_cast<size_t>(pair_slot) * kDim;
+    float zsq[kNumStreams] = {0.0f, 0.0f, 0.0f};
+
+    #pragma unroll 1
+    for (int d = tid; d < kDim; d += nthreads) {
+        float u_col = 0.0f;
+        if constexpr (kHasPendingWr) {
+            const size_t u_off = static_cast<size_t>(m) * kDim + d;
+            u_col = pending_upd1[u_off] + (pending_upd2 != nullptr ? pending_upd2[u_off] : 0.0f);
+        }
+        const float d0 = load_cand(0, d, u_col) - sp[d];
+        const float d1 = load_cand(1, d, u_col) - sp[kDim + d];
+        const float d2 = load_cand(2, d, u_col) - sp[2 * kDim + d];
+        const float dr[3] = {d0, d1, d2};
+        const float gmd = 1.0f + gm[d];
+        const float btd = bt[d];
+        #pragma unroll 1
+        for (int s = 0; s < kNumStreams; ++s) {
+            const int idx = s * kDim + d;
+            const float h = dr[s] +
+                s_cs[s * 3 + 0] * dr[0] +
+                s_cs[s * 3 + 1] * dr[1] +
+                s_cs[s * 3 + 2] * dr[2];
+            float du = 0.0f;
+            const float* du_row = delta_up_w + static_cast<size_t>(idx) * kMicroRank;
+            for (int r = 0; r < kMicroRank; ++r) du += du_row[r] * s_dh[r];
+            const float pv = sp[idx];
+            const float zv = h * gmd + btd * (pv * s_inv_p[s]) + du;
+            z24[idx] = zv;
+            zsq[s] += zv * zv;
+        }
+    }
+    for (int s = 0; s < kNumStreams; ++s) {
+        const float ztot = d_block_sum_f32(zsq[s], s_red);
+        if (tid == 0) s_z_norm[s] = fmaxf(sqrtf(ztot), kRmsEps);
+    }
+    __syncthreads();
+
+    const float step_scale = kAlphaStep * eta[pair_slot] * g_tanh;
+    float cscale[kNumStreams];
+    for (int s = 0; s < kNumStreams; ++s) {
+        cscale[s] = fminf(1.0f, (kRldMax * s_p_norm[s]) / s_z_norm[s]) * step_scale;
+    }
+
+    if constexpr (fused_read) {
+        float r1[kNumStreams];
+        float r2[kNumStreams];
+        for (int s = 0; s < kNumStreams; ++s) {
+            r1[s] = s_r[s];
+            r2[s] = fused_dual ? s_r[kNumStreams + s] : 0.0f;
+        }
+        float sq1 = 0.0f;
+        float sq2 = 0.0f;
+        #pragma unroll 1
+        for (int d = tid; d < kDim; d += nthreads) {
+            float v3[kNumStreams];
+            for (int s = 0; s < kNumStreams; ++s) {
+                const int idx = s * kDim + d;
+                const float value = d_combine_value(sp, z24, tok2_w, tok2_b, s_th, idx, cscale[s]);
+                q.store(idx, value);
+                v3[s] = d_round24(value);
+            }
+            float m1 = 0.0f;
+            float m2 = 0.0f;
+            for (int s = 0; s < kNumStreams; ++s) {
+                m1 = fmaf(r1[s], v3[s], m1);
+                if constexpr (fused_dual) m2 = fmaf(r2[s], v3[s], m2);
+            }
+            sq1 = fmaf(m1, m1, sq1);
+            sq2 = fmaf(m2, m2, sq2);
+        }
+        __syncthreads();
+        d_fused_read_epilogue(stored, tid, m, sq1, sq2, s_red, r1, r2,
+                              norm_w1, out1, fused_dual ? norm_w2 : nullptr, fused_dual ? out2 : nullptr,
+                              norm_eps, seq_reduce);
+    } else {
+        for (int s = 0; s < kNumStreams; ++s) {
+            const int base = s * kDim;
+            #pragma unroll 1
+            for (int d = tid; d < kDim; d += nthreads) {
+                const int idx = base + d;
+                const float value = d_combine_value(sp, z24, tok2_w, tok2_b, s_th, idx, cscale[s]);
+                q.store(idx, value);
+            }
+        }
+    }
+}
+
 } // namespace dev_detail
 
 // d_scratch_tmp must hold at least M * 24 floats (96 B / token).
@@ -2368,14 +3109,67 @@ inline void launch_v4_micro_combine_fp24(const V4MicroBankDevice& w, int pair_sl
     launch_v4_micro_combine_fp24(w, pair_slot, M, p, q.hi, q.lo, tmp, stream);
 }
 
-// W59B fused FP24 reentry: 2 launches instead of 3 (4 with the m=2 pre-read). Stage 1 reads the
-// split-plane s_cur ONCE (36 KiB static LDS, publishing the FP32 snapshot P_out), Stage 2 packs the
-// reentry result into (hi_out, lo_out) and, when read_logit + d_mixed_out are given, emits the
-// wr_read RMSNorm of the packed result in the same CTA (exact wide_res_read_rmsnorm_fp24
-// arithmetic; the caller then passes read_already_done=true). Safe when hi_in/lo_in == hi_out/lo_out
-// (Stage 1 completes before Stage 2 reads P_out); P_out and d_mixed_out must not alias the planes.
-// tmp_buf must hold at least M * 24 floats (96 B / token). norm_eps = cfg_.norm_eps.
-// hi_in/lo_in are only read (Stage 1) but typed non-const like the plane holders they alias.
+// Wave-62 single-CTA fused FP24 reentry (1 launch instead of 2; 0 global tmp_buf roundtrip; tmp_buf unused).
+// Supports optional pending m=1 wide_res_write_fp24 fold (Target 1.2) and zero-sync d_early_stop.
+// All trailing parameters default to nullptr/0 so existing call sites stay 100% source-compatible.
+inline void launch_v4_micro_reentry_fp24_fused_single(
+    const V4MicroBankDevice& bank,
+    int pair_slot,
+    int M,
+    uint16_t* hi_in,
+    uint8_t* lo_in,
+    float* P_out,
+    uint16_t* hi_out,
+    uint8_t* lo_out,
+    float* /*tmp_buf*/,
+    cudaStream_t stream,
+    const float* read_logit = nullptr,
+    const float* norm_w = nullptr,
+    float* d_mixed_out = nullptr,
+    float norm_eps = kRmsEps,
+    const float* pending_upd1 = nullptr,
+    const float* pending_upd2 = nullptr,
+    const float* pending_wl = nullptr,
+    const float* pending_retl = nullptr,
+    float pending_max_forget = 0.0f,
+    const int32_t* d_early_stop = nullptr)
+{
+    if (!bank.loaded() || pair_slot < 0 || pair_slot >= kNumL3Pairs || M <= 0 ||
+        !hi_in || !lo_in || !P_out || !hi_out || !lo_out) return;
+    const FP24Planes qin{hi_in, lo_in};
+    const FP24Planes qout{hi_out, lo_out};
+    const bool fused_read = (read_logit != nullptr && d_mixed_out != nullptr);
+    const bool has_pending_wr = (pending_upd1 != nullptr && pending_wl != nullptr && pending_retl != nullptr);
+    const unsigned grid = static_cast<unsigned>(M);
+    if (fused_read && has_pending_wr) {
+        dev_detail::v4_micro_reentry_single_fp24_fused_kernel<true, true><<<grid, 256, 0, stream>>>(
+            qin, P_out, qout, bank.erase0_w, bank.erase0_b, bank.reentry_down_w, bank.reentry_down_b,
+            bank.reentry_up_w, bank.erase2_w, bank.erase2_b, bank.g_tanh, bank.abs_g_tanh, pair_slot,
+            read_logit, norm_w, d_mixed_out, norm_eps,
+            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+    } else if (fused_read) {
+        dev_detail::v4_micro_reentry_single_fp24_fused_kernel<true, false><<<grid, 256, 0, stream>>>(
+            qin, P_out, qout, bank.erase0_w, bank.erase0_b, bank.reentry_down_w, bank.reentry_down_b,
+            bank.reentry_up_w, bank.erase2_w, bank.erase2_b, bank.g_tanh, bank.abs_g_tanh, pair_slot,
+            read_logit, norm_w, d_mixed_out, norm_eps,
+            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+    } else if (has_pending_wr) {
+        dev_detail::v4_micro_reentry_single_fp24_fused_kernel<false, true><<<grid, 256, 0, stream>>>(
+            qin, P_out, qout, bank.erase0_w, bank.erase0_b, bank.reentry_down_w, bank.reentry_down_b,
+            bank.reentry_up_w, bank.erase2_w, bank.erase2_b, bank.g_tanh, bank.abs_g_tanh, pair_slot,
+            nullptr, nullptr, nullptr, norm_eps,
+            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+    } else {
+        dev_detail::v4_micro_reentry_single_fp24_fused_kernel<false, false><<<grid, 256, 0, stream>>>(
+            qin, P_out, qout, bank.erase0_w, bank.erase0_b, bank.reentry_down_w, bank.reentry_down_b,
+            bank.reentry_up_w, bank.erase2_w, bank.erase2_b, bank.g_tanh, bank.abs_g_tanh, pair_slot,
+            nullptr, nullptr, nullptr, norm_eps,
+            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+    }
+}
+
+// W59B fused FP24 reentry: Wave-62 auto-dispatches single-CTA (1 launch, 0 tmp_buf) when M <= 8
+// or when pending-write fold / d_early_stop is active; preserves legacy s1/s2 for M > 8 without them.
 inline void launch_v4_micro_reentry_fp24_fused(
     const V4MicroBankDevice& bank,
     int pair_slot,
@@ -2390,8 +3184,22 @@ inline void launch_v4_micro_reentry_fp24_fused(
     const float* read_logit,
     const float* norm_w,
     float* d_mixed_out,
-    float norm_eps)
+    float norm_eps,
+    const float* pending_upd1 = nullptr,
+    const float* pending_upd2 = nullptr,
+    const float* pending_wl = nullptr,
+    const float* pending_retl = nullptr,
+    float pending_max_forget = 0.0f,
+    const int32_t* d_early_stop = nullptr)
 {
+    const bool has_pending_wr = (pending_upd1 != nullptr && pending_wl != nullptr && pending_retl != nullptr);
+    if (M <= 8 || has_pending_wr || d_early_stop != nullptr) {
+        launch_v4_micro_reentry_fp24_fused_single(
+            bank, pair_slot, M, hi_in, lo_in, P_out, hi_out, lo_out, tmp_buf, stream,
+            read_logit, norm_w, d_mixed_out, norm_eps,
+            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+        return;
+    }
     if (!bank.loaded() || pair_slot < 0 || pair_slot >= kNumL3Pairs || M <= 0 ||
         !hi_in || !lo_in || !P_out || !hi_out || !lo_out || !tmp_buf) return;
     const FP24Planes qin{hi_in, lo_in};
@@ -2440,13 +3248,98 @@ inline void launch_v4_micro_reentry_f32_fused_read(
     }
 }
 
-// W59B fused FP24 combine + trailing wr_dual_read: 1 launch instead of 2-3. Stage 2 commits the
-// clipped z (or P_in on a micro-skip row) into (hi_inout, lo_inout) and, when (read_logit1, out1) are
-// given, emits the next-block pre-read(s) of the packed result in the same CTA (exact
-// wide_res_read_rmsnorm_fp24 arithmetic; skipped rows read their restored P). read_logit2/out2 are
-// optional (nullptr = single read). seq_reduce=true mirrors the engine's M < 64 fallback (two
-// sequential-sum single reads); false mirrors wide_res_dual_read_rmsnorm_f4_fp24_kernel.
-// out1/out2 must not alias the planes or P_in. norm_eps = cfg_.norm_eps.
+// Wave-62 single-CTA fused FP24 combine + dual-read (1 launch instead of 2; 0 global tmp_buf roundtrip; tmp_buf unused).
+// Supports optional pending m=2 wide_res_write_fp24 fold (Target 1.1) and zero-sync d_early_stop.
+// All trailing parameters default to nullptr/0 so existing call sites stay 100% source-compatible.
+inline void launch_v4_micro_combine_fp24_fused_dual_read_single(
+    const V4MicroBankDevice& bank,
+    int pair_slot,
+    int M,
+    const float* P_in,
+    uint16_t* hi_inout,
+    uint8_t* lo_inout,
+    float* /*tmp_buf*/,
+    cudaStream_t stream,
+    float micro_skip_tau = 0.0f,
+    uint8_t* d_skip_flags = nullptr,
+    const float* read_logit1 = nullptr,
+    const float* norm_w1 = nullptr,
+    float* out1 = nullptr,
+    const float* read_logit2 = nullptr,
+    const float* norm_w2 = nullptr,
+    float* out2 = nullptr,
+    float norm_eps = kRmsEps,
+    bool seq_reduce = true,
+    const float* pending_upd1 = nullptr,
+    const float* pending_upd2 = nullptr,
+    const float* pending_wl = nullptr,
+    const float* pending_retl = nullptr,
+    float pending_max_forget = 0.0f,
+    const int32_t* d_early_stop = nullptr)
+{
+    if (!bank.loaded() || pair_slot < 0 || pair_slot >= kNumL3Pairs || M <= 0 ||
+        !P_in || !hi_inout || !lo_inout) return;
+    const bool fused_read = (read_logit1 != nullptr && out1 != nullptr);
+    const bool fused_dual = fused_read && (read_logit2 != nullptr && out2 != nullptr);
+    const bool has_pending_wr = (pending_upd1 != nullptr && pending_wl != nullptr && pending_retl != nullptr);
+    const FP24Planes q{hi_inout, lo_inout};
+    const unsigned grid = static_cast<unsigned>(M);
+    const float* rl2 = fused_dual ? read_logit2 : nullptr;
+    const float* nw2 = fused_dual ? norm_w2 : nullptr;
+    float* o2 = fused_dual ? out2 : nullptr;
+    if (fused_read && fused_dual) {
+        if (has_pending_wr) {
+            dev_detail::v4_micro_combine_single_fp24_fused_dual_read_kernel<true, true, true><<<grid, 256, 0, stream>>>(
+                P_in, q, bank.cross_stream, bank.film_gamma, bank.film_beta,
+                bank.delta_down_w, bank.delta_up_w, bank.tok0_w, bank.tok0_b,
+                bank.tok2_w, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot,
+                micro_skip_tau, d_skip_flags, read_logit1, norm_w1, out1, rl2, nw2, o2, norm_eps, seq_reduce,
+                pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+        } else {
+            dev_detail::v4_micro_combine_single_fp24_fused_dual_read_kernel<true, true, false><<<grid, 256, 0, stream>>>(
+                P_in, q, bank.cross_stream, bank.film_gamma, bank.film_beta,
+                bank.delta_down_w, bank.delta_up_w, bank.tok0_w, bank.tok0_b,
+                bank.tok2_w, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot,
+                micro_skip_tau, d_skip_flags, read_logit1, norm_w1, out1, rl2, nw2, o2, norm_eps, seq_reduce,
+                nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+        }
+    } else if (fused_read) {
+        if (has_pending_wr) {
+            dev_detail::v4_micro_combine_single_fp24_fused_dual_read_kernel<true, false, true><<<grid, 256, 0, stream>>>(
+                P_in, q, bank.cross_stream, bank.film_gamma, bank.film_beta,
+                bank.delta_down_w, bank.delta_up_w, bank.tok0_w, bank.tok0_b,
+                bank.tok2_w, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot,
+                micro_skip_tau, d_skip_flags, read_logit1, norm_w1, out1, nullptr, nullptr, nullptr, norm_eps, seq_reduce,
+                pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+        } else {
+            dev_detail::v4_micro_combine_single_fp24_fused_dual_read_kernel<true, false, false><<<grid, 256, 0, stream>>>(
+                P_in, q, bank.cross_stream, bank.film_gamma, bank.film_beta,
+                bank.delta_down_w, bank.delta_up_w, bank.tok0_w, bank.tok0_b,
+                bank.tok2_w, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot,
+                micro_skip_tau, d_skip_flags, read_logit1, norm_w1, out1, nullptr, nullptr, nullptr, norm_eps, seq_reduce,
+                nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+        }
+    } else {
+        if (has_pending_wr) {
+            dev_detail::v4_micro_combine_single_fp24_fused_dual_read_kernel<false, false, true><<<grid, 256, 0, stream>>>(
+                P_in, q, bank.cross_stream, bank.film_gamma, bank.film_beta,
+                bank.delta_down_w, bank.delta_up_w, bank.tok0_w, bank.tok0_b,
+                bank.tok2_w, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot,
+                micro_skip_tau, d_skip_flags, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, norm_eps, seq_reduce,
+                pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+        } else {
+            dev_detail::v4_micro_combine_single_fp24_fused_dual_read_kernel<false, false, false><<<grid, 256, 0, stream>>>(
+                P_in, q, bank.cross_stream, bank.film_gamma, bank.film_beta,
+                bank.delta_down_w, bank.delta_up_w, bank.tok0_w, bank.tok0_b,
+                bank.tok2_w, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot,
+                micro_skip_tau, d_skip_flags, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, norm_eps, seq_reduce,
+                nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+        }
+    }
+}
+
+// W59B fused FP24 combine + trailing wr_dual_read: Wave-62 auto-dispatches single-CTA (1 launch, 0 tmp_buf)
+// when M <= 8 or when pending-write fold / d_early_stop is active; preserves legacy s1/s2 for M > 8 without them.
 inline void launch_v4_micro_combine_fp24_fused_dual_read(
     const V4MicroBankDevice& bank,
     int pair_slot,
@@ -2465,8 +3358,23 @@ inline void launch_v4_micro_combine_fp24_fused_dual_read(
     const float* norm_w2,
     float* out2,
     float norm_eps,
-    bool seq_reduce)
+    bool seq_reduce,
+    const float* pending_upd1 = nullptr,
+    const float* pending_upd2 = nullptr,
+    const float* pending_wl = nullptr,
+    const float* pending_retl = nullptr,
+    float pending_max_forget = 0.0f,
+    const int32_t* d_early_stop = nullptr)
 {
+    const bool has_pending_wr = (pending_upd1 != nullptr && pending_wl != nullptr && pending_retl != nullptr);
+    if (M <= 8 || has_pending_wr || d_early_stop != nullptr) {
+        launch_v4_micro_combine_fp24_fused_dual_read_single(
+            bank, pair_slot, M, P_in, hi_inout, lo_inout, tmp_buf, stream,
+            micro_skip_tau, d_skip_flags, read_logit1, norm_w1, out1, read_logit2, norm_w2, out2,
+            norm_eps, seq_reduce,
+            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+        return;
+    }
     if (!bank.loaded() || pair_slot < 0 || pair_slot >= kNumL3Pairs || M <= 0 ||
         !P_in || !hi_inout || !lo_inout || !tmp_buf) return;
     const bool fused_read = (read_logit1 != nullptr && out1 != nullptr);

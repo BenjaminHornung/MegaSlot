@@ -436,6 +436,7 @@ public:
     int32_t greedy_banned_token() const noexcept { return greedy_banned_tok_; }
     // Second, independent greedy ban ([THINK] at reasoning_effort=none); -1 = off.
     void set_greedy_banned_token2(int32_t tok) noexcept { greedy_banned_tok2_ = tok; }
+    void set_v4_skip_request(bool skip) noexcept { v4_skip_request_ = skip; }
     int32_t greedy_banned_token2() const noexcept { return greedy_banned_tok2_; }
     int gdp_ring_slots() const noexcept { return gdp_ring_slots_; }
     int gdp_ring_slot() const noexcept { return gdp_ring_slot_; }
@@ -828,6 +829,7 @@ private:
         int dynamic_k_min = 256;
         bool stride_is_refresh = false;
         int stride_r_base = -2; // -2=non-stride, -1=pure_stride refresh, >=0=pure_stride reuse r_base
+        bool v4_active = true;
         uint64_t last_use = 0;
     };
     static constexpr int M1_WHOLE_GRAPH_CACHE_SLOTS = 16;
@@ -901,6 +903,7 @@ private:
         int dynamic_k_min = 256;
         bool stride_is_refresh = false;
         int stride_r_base = -2; // -2=non-stride, -1=pure_stride refresh, >=0=pure_stride reuse r_base
+        bool v4_active = true;
         uint64_t last_use = 0;
     };
     static constexpr int VERIFY_GRAPH_CACHE_SLOTS = 16;
@@ -2679,7 +2682,25 @@ private:
     void init_v4_nested_if_enabled();
     void release_v4_nested() noexcept;
     void mirror_v4_m2_gdp_from_m1(int slot = 0);
+    double probe_vram_tail_gbps(bool log_result = true) noexcept;
+    const int32_t* maybe_eval_v4_early_stop_after_b1(int M, bool step_v4_active) noexcept;
+    struct PendingWrFold {
+        bool armed = false;
+        bool has = false;
+        const float* upd1 = nullptr;
+        const float* upd2 = nullptr;
+        const float* wl = nullptr;
+        const float* retl = nullptr;
+    };
     bool v4_loop_enabled_ = false;
+    bool v4_skip_on_effort_none_ = false;
+    bool v4_skip_request_ = false;
+    float v4_proxy_early_exit_tau_ = 0.0f;
+    bool v4_proxy_warned_ = false;
+    int32_t* d_v4_early_stop_ = nullptr;
+    const int32_t* v4_step_early_stop_ = nullptr;
+    const int32_t* active_v4_early_stop_ = nullptr;
+    PendingWrFold v4_pending_wr_capture_{};
     bool v4_prefix_cache_enabled_ = true;
     int v4_k_micro_ = 1;
     int v4_prefill_tail_tokens_ = 0;

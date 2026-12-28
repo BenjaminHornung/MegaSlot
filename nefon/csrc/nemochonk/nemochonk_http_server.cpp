@@ -1044,10 +1044,12 @@ struct GreedyBanGuard {
     GreedyBanGuard(NemoChonkEngine& e, int32_t tok, int32_t tok2) : eng(e) {
         eng.set_greedy_banned_token(tok);
         eng.set_greedy_banned_token2(tok2);
+        eng.set_v4_skip_request(tok2 >= 0);
     }
     ~GreedyBanGuard() {
         eng.set_greedy_banned_token(-1);
         eng.set_greedy_banned_token2(-1);
+        eng.set_v4_skip_request(false);
     }
     GreedyBanGuard(const GreedyBanGuard&) = delete;
     GreedyBanGuard& operator=(const GreedyBanGuard&) = delete;
@@ -3987,10 +3989,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         BannedTokGuard(NemoChonkEngine& e, int32_t tok, int32_t tok2) : eng(e) {
             eng.set_greedy_banned_token(tok);
             eng.set_greedy_banned_token2(tok2);
+            eng.set_v4_skip_request(tok2 >= 0);
         }
         ~BannedTokGuard() {
             eng.set_greedy_banned_token(-1);
             eng.set_greedy_banned_token2(-1);
+            eng.set_v4_skip_request(false);
         }
         BannedTokGuard(const BannedTokGuard&) = delete;
         BannedTokGuard& operator=(const BannedTokGuard&) = delete;

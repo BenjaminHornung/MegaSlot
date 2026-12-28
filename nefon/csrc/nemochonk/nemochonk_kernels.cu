@@ -2116,8 +2116,10 @@ void wide_res_read_rmsnorm_f4_fp24_kernel(
     const float* __restrict__ read_logit,
     const float* __restrict__ norm_w,
     float* __restrict__ out,
-    int M, int H, int num_res, float eps)
+    int M, int H, int num_res, float eps,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
@@ -2188,8 +2190,10 @@ void wide_res_read_rmsnorm_fp24_kernel(
     const float* __restrict__ read_logit,
     const float* __restrict__ norm_w,
     float* __restrict__ out,
-    int M, int H, int num_res, float eps)
+    int M, int H, int num_res, float eps,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
@@ -2260,8 +2264,10 @@ void wide_res_write_f4_fp24_kernel(
     const float* __restrict__ write_logit,
     const float* __restrict__ retention_logit,
     float max_forget,
-    int M, int H, int num_res)
+    int M, int H, int num_res,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
@@ -2313,8 +2319,10 @@ void wide_res_write_fp24_kernel(
     const float* __restrict__ write_logit,
     const float* __restrict__ retention_logit,
     float max_forget,
-    int M, int H, int num_res)
+    int M, int H, int num_res,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t total = static_cast<size_t>(M) * static_cast<size_t>(H);
 
@@ -2357,8 +2365,10 @@ void wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel(
     const float* __restrict__ read_logit2,
     const float* __restrict__ norm_w2,
     float* __restrict__ out2,
-    int M, int H, int num_res, float eps)
+    int M, int H, int num_res, float eps,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
@@ -2514,8 +2524,10 @@ void wide_res_read_split_h_k1_fp24_kernel(
     const uint8_t* __restrict__ streams_lo,
     const float* __restrict__ read_logit,
     float* __restrict__ out,
-    int M)
+    int M,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int s   = static_cast<int>(blockIdx.x);
     const int m   = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -2564,8 +2576,10 @@ void wide_res_write_and_dual_read_split_h_k1_fp24_kernel(
     float* __restrict__ out1,
     const float* __restrict__ read_logit2,
     float* __restrict__ out2,
-    int M)
+    int M,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int s   = static_cast<int>(blockIdx.x);
     const int m   = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -2649,8 +2663,10 @@ void wide_res_scale_split_h_k2_fp24_kernel(
     float* __restrict__ out1,
     const float* __restrict__ norm_w2,
     float* __restrict__ out2,
-    int M, float eps)
+    int M, float eps,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int s   = static_cast<int>(blockIdx.x);
     const int m   = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -2699,8 +2715,10 @@ void wide_res_write_and_dual_read_rmsnorm_fp24_kernel(
     const float* __restrict__ read_logit2,
     const float* __restrict__ norm_w2,
     float* __restrict__ out2,
-    int M, int H, int num_res, float eps)
+    int M, int H, int num_res, float eps,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
@@ -5111,8 +5129,10 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     float norm_eps,
     float gdp_cder_ratio,
     const int32_t* __restrict__ d_gdp_slot_ids = nullptr,
-    BatchGdpDeltaOut batch_delta = {})
+    BatchGdpDeltaOut batch_delta = {},
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int DK = 128;
     constexpr int DV = 64;
     constexpr int MAX_R = 8;
@@ -17905,7 +17925,8 @@ void launch_wide_res_read_rmsnorm_fp24(
     const float* norm_w,
     float* out,
     int M, int H, int num_res, float eps,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const int32_t* d_early_stop)
 {
     if (M <= 0 || H <= 0 || num_res <= 0) return;
     const bool aligned =
@@ -17918,27 +17939,27 @@ void launch_wide_res_read_rmsnorm_fp24(
             M >= 1 && M <= kWrSplitHMaxM && read_logit != nullptr && out != nullptr) {
             const dim3 grid(kWrSplitHSlices, static_cast<unsigned int>(M));
             wide_res_read_split_h_k1_fp24_kernel<<<grid, 32, 0, stream>>>(
-                streams_hi, streams_lo, read_logit, out, M);
+                streams_hi, streams_lo, read_logit, out, M, d_early_stop);
             wide_res_scale_split_h_k2_fp24_kernel<false><<<grid, 32, 0, stream>>>(
-                norm_w, out, nullptr, nullptr, M, eps);
+                norm_w, out, nullptr, nullptr, M, eps, d_early_stop);
             return;
         }
         if (H == 3072) {
             wide_res_read_rmsnorm_f4_fp24_kernel<3, false><<<M, 256, 0, stream>>>(
-                streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps);
+                streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps, d_early_stop);
         } else if (H == 4096) {
             wide_res_read_rmsnorm_f4_fp24_kernel<4, false><<<M, 256, 0, stream>>>(
-                streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps);
+                streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps, d_early_stop);
         } else if (H <= 1024) {
             wide_res_read_rmsnorm_f4_fp24_kernel<1, false><<<M, H >> 2, 0, stream>>>(
-                streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps);
+                streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps, d_early_stop);
         } else {
             wide_res_read_rmsnorm_f4_fp24_kernel<4, true><<<M, 256, 0, stream>>>(
-                streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps);
+                streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps, d_early_stop);
         }
     } else {
         wide_res_read_rmsnorm_fp24_kernel<<<M, 256, 0, stream>>>(
-            streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps);
+            streams_hi, streams_lo, read_logit, norm_w, out, M, H, num_res, eps, d_early_stop);
     }
 }
 
@@ -17951,7 +17972,8 @@ void launch_wide_res_write_fp24(
     const float* retention_logit,
     float max_forget,
     int M, int H, int num_res,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const int32_t* d_early_stop)
 {
     if (M <= 0 || H <= 0 || num_res <= 0) return;
     const bool aligned =
@@ -17963,26 +17985,26 @@ void launch_wide_res_write_fp24(
         if (H == 3072) {
             wide_res_write_f4_fp24_kernel<3, false><<<M, 256, 0, stream>>>(
                 streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
-                max_forget, M, H, num_res);
+                max_forget, M, H, num_res, d_early_stop);
         } else if (H == 4096) {
             wide_res_write_f4_fp24_kernel<4, false><<<M, 256, 0, stream>>>(
                 streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
-                max_forget, M, H, num_res);
+                max_forget, M, H, num_res, d_early_stop);
         } else if (H <= 1024) {
             wide_res_write_f4_fp24_kernel<1, false><<<M, H >> 2, 0, stream>>>(
                 streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
-                max_forget, M, H, num_res);
+                max_forget, M, H, num_res, d_early_stop);
         } else {
             wide_res_write_f4_fp24_kernel<4, true><<<M, 256, 0, stream>>>(
                 streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
-                max_forget, M, H, num_res);
+                max_forget, M, H, num_res, d_early_stop);
         }
     } else {
         const size_t total = static_cast<size_t>(M) * static_cast<size_t>(H);
         const unsigned int blocks = static_cast<unsigned int>((total + 255) / 256);
         wide_res_write_fp24_kernel<<<blocks, 256, 0, stream>>>(
             streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
-            max_forget, M, H, num_res);
+            max_forget, M, H, num_res, d_early_stop);
     }
 }
 
@@ -18001,17 +18023,18 @@ void launch_wide_res_write_and_dual_read_rmsnorm_fp24(
     const float* norm_w2,
     float* out2,
     int M, int H, int num_res, float eps,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const int32_t* d_early_stop)
 {
     if (M <= 0 || H <= 0 || num_res <= 0) return;
     if (read_logit1 == nullptr || out1 == nullptr) {
         launch_wide_res_write_fp24(
             streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
-            M, H, num_res, stream);
+            M, H, num_res, stream, d_early_stop);
         if (read_logit2 != nullptr && out2 != nullptr) {
             launch_wide_res_read_rmsnorm_fp24(
                 streams_hi, streams_lo, read_logit2, norm_w2, out2,
-                M, H, num_res, eps, stream);
+                M, H, num_res, eps, stream, d_early_stop);
         }
         return;
     }
@@ -18036,15 +18059,15 @@ void launch_wide_res_write_and_dual_read_rmsnorm_fp24(
                 if (has_out2) {
                     wide_res_write_and_dual_read_split_h_k1_fp24_kernel<true><<<grid, 32, 0, stream>>>(
                         streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
-                        max_forget, read_logit1, out1, read_logit2, out2, M);
+                        max_forget, read_logit1, out1, read_logit2, out2, M, d_early_stop);
                     wide_res_scale_split_h_k2_fp24_kernel<true><<<grid, 32, 0, stream>>>(
-                        norm_w1, out1, norm_w2, out2, M, eps);
+                        norm_w1, out1, norm_w2, out2, M, eps, d_early_stop);
                 } else {
                     wide_res_write_and_dual_read_split_h_k1_fp24_kernel<false><<<grid, 32, 0, stream>>>(
                         streams_hi, streams_lo, update, extra_update, write_logit, retention_logit,
-                        max_forget, read_logit1, out1, nullptr, nullptr, M);
+                        max_forget, read_logit1, out1, nullptr, nullptr, M, d_early_stop);
                     wide_res_scale_split_h_k2_fp24_kernel<false><<<grid, 32, 0, stream>>>(
-                        norm_w1, out1, nullptr, nullptr, M, eps);
+                        norm_w1, out1, nullptr, nullptr, M, eps, d_early_stop);
                 }
                 return;
             }
@@ -18052,24 +18075,24 @@ void launch_wide_res_write_and_dual_read_rmsnorm_fp24(
         if (H == 3072) {
             wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<3, false><<<M, 256, 0, stream>>>(
                 streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
-                read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps);
+                read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps, d_early_stop);
         } else if (H == 4096) {
             wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<4, false><<<M, 256, 0, stream>>>(
                 streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
-                read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps);
+                read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps, d_early_stop);
         } else if (H <= 1024) {
             wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<1, false><<<M, H >> 2, 0, stream>>>(
                 streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
-                read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps);
+                read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps, d_early_stop);
         } else {
             wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<4, true><<<M, 256, 0, stream>>>(
                 streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
-                read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps);
+                read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps, d_early_stop);
         }
     } else {
         wide_res_write_and_dual_read_rmsnorm_fp24_kernel<<<M, 256, 0, stream>>>(
             streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
-            read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps);
+            read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps, d_early_stop);
     }
 }
 
@@ -18607,7 +18630,8 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
     const int32_t* d_ring_slot,
     int ring_slots,
     size_t conv_hist_stride,
-    size_t ssm_hist_stride)
+    size_t ssm_hist_stride,
+    const int32_t* d_early_stop)
 {
     if (M < 1 || M > 8 || H_QK <= 0 || H_V <= 0 || H_QK != H_V ||
         DK != 128 || DV != 64 || conv_k != 4 ||
@@ -18641,7 +18665,7 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
         has_lower_bound, lower_bound, decay_shift,
         const_cast<float*>(ssm_state_f32), out_f32, M, H_V, num_householder,
         nullptr, eff_conv_stride, nullptr, eff_ssm_stride, eff_d_ring, eff_ring_slots,
-        z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, nullptr, BatchGdpDeltaOut{});
+        z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, nullptr, BatchGdpDeltaOut{}, d_early_stop);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -20427,7 +20451,8 @@ void launch_dsa_sparse_mqa_k4v2(
     cudaStream_t stream,
     const float* d_head_alpha,
     bool eden_unbiased,
-    uint32_t layer_idx)
+    uint32_t layer_idx,
+    const int32_t* d_early_stop)
 {
     if (M <= 0 || n_heads <= 0 || D <= 0) {
         return;
@@ -20446,7 +20471,7 @@ void launch_dsa_sparse_mqa_k4v2(
                 const char* s = hf::env::get("NEFON_DSA_MQA_WMMA");
                 return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
             }();
-            if (use_mqa_wmma_qg && (qgroup == 2 || qgroup == 4) &&
+            if (d_early_stop == nullptr && use_mqa_wmma_qg && (qgroup == 2 || qgroup == 4) &&
                 M >= 16 && n_heads == 16 && topk_cap > 0 &&
                 d_topk_idx != nullptr && q_in != nullptr &&
                 kv_cache_bytes != nullptr && out_f32 != nullptr &&
@@ -20483,20 +20508,20 @@ void launch_dsa_sparse_mqa_k4v2(
                         q_in, kv_cache_bytes, d_topk_idx, d_topk_counts,
                         fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
                         past_len, M, n_heads, topk_cap, scale, want_s, layer_idx,
-                        nullptr, nullptr, d_head_alpha);
+                        nullptr, d_early_stop, d_head_alpha);
                     dsa_mqa_split_reduce_eden_d256_kernel<<<dim3(M, n_heads), 32, 0, stream>>>(
                         fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
-                        M, n_heads, want_s, layer_idx);
+                        M, n_heads, want_s, layer_idx, d_early_stop);
                     return;
                 }
 #endif
                 dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
                     q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                     fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
-                    past_len, M, n_heads, topk_cap, scale, want_s, layer_idx, nullptr, nullptr, d_head_alpha);
+                    past_len, M, n_heads, topk_cap, scale, want_s, layer_idx, nullptr, d_early_stop, d_head_alpha);
                 dsa_mqa_split_reduce_d256_kernel<<<dim3(M, n_heads), 256, 0, stream>>>(
                     fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
-                    M, n_heads, want_s);
+                    M, n_heads, want_s, d_early_stop);
             } else {
 #if NEFON_HAS_DSA_MQA_FA2
                 static const bool use_mqa_wmma = []() {
@@ -20512,14 +20537,14 @@ void launch_dsa_sparse_mqa_k4v2(
                     if (use_mqa_h32 && n_heads > 16 && n_heads <= 32 && M >= 48) {
                         dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_kernel<<<dim3(M, 1), 256, 0, stream>>>(
                             q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                            past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, nullptr, d_head_alpha);
+                            past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, d_early_stop, d_head_alpha);
                     } else
 #endif
                     {
                         if (nefon_dsa_mqa_coop_load()) {
                             dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel<true><<<dim3(M, q_groups), 256, 0, stream>>>(
                                 q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                                past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, nullptr, d_head_alpha);
+                                past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, d_early_stop, d_head_alpha);
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && \
     !(defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__))
                         } else if (nefon_dsa_mqa_wmma_fast_k4()) {
@@ -20527,26 +20552,26 @@ void launch_dsa_sparse_mqa_k4v2(
                                 if (nefon_dsa_mqa_fast_k4_vlookahead()) {
                                     dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_fast_k4_i8qk_kernel<true><<<dim3(M, q_groups), 256, 0, stream>>>(
                                         q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                                        past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, nullptr, d_head_alpha);
+                                        past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, d_early_stop, d_head_alpha);
                                 } else {
                                     dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_fast_k4_i8qk_kernel<false><<<dim3(M, q_groups), 256, 0, stream>>>(
                                         q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                                        past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, nullptr, d_head_alpha);
+                                        past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, d_early_stop, d_head_alpha);
                                 }
                             } else if (nefon_dsa_mqa_fast_k4_vlookahead()) {
                                 dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_fast_k4_kernel<true><<<dim3(M, q_groups), 256, 0, stream>>>(
                                     q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                                    past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, nullptr, d_head_alpha);
+                                    past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, d_early_stop, d_head_alpha);
                             } else {
                                 dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_fast_k4_kernel<false><<<dim3(M, q_groups), 256, 0, stream>>>(
                                     q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                                    past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, nullptr, d_head_alpha);
+                                    past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, d_early_stop, d_head_alpha);
                             }
 #endif
                         } else {
                             dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_kernel<false><<<dim3(M, q_groups), 256, 0, stream>>>(
                                 q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                                past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, nullptr, d_head_alpha);
+                                past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, d_early_stop, d_head_alpha);
                         }
                     }
                 } else
@@ -20555,7 +20580,7 @@ void launch_dsa_sparse_mqa_k4v2(
                     dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<false><<<dim3(M, q_groups, 1), 256, 0, stream>>>(
                         q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                         nullptr, nullptr, nullptr,
-                        past_len, M, n_heads, topk_cap, scale, 1, layer_idx, nullptr, nullptr, d_head_alpha);
+                        past_len, M, n_heads, topk_cap, scale, 1, layer_idx, nullptr, d_early_stop, d_head_alpha);
                 }
             }
             return;
@@ -20564,17 +20589,17 @@ void launch_dsa_sparse_mqa_k4v2(
             dsa_sparse_mqa_k4v2_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
                 q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                 fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
-                past_len, M, n_heads, topk_cap, scale, want_s, nullptr, nullptr, d_head_alpha);
+                past_len, M, n_heads, topk_cap, scale, want_s, nullptr, d_early_stop, d_head_alpha);
             dsa_mqa_split_reduce_d256_kernel<<<dim3(M, n_heads), 256, 0, stream>>>(
                 fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
-                M, n_heads, want_s);
+                M, n_heads, want_s, d_early_stop);
         } else {
 #if NEFON_HAS_DSA_MQA_FA2
             static const bool use_mqa_wmma = []() {
                 const char* s = hf::env::get("NEFON_DSA_MQA_WMMA");
                 return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
             }();
-            if (use_mqa_wmma && M >= 16 && nefon_gpu_supports_tensor_f16()) {
+            if (d_early_stop == nullptr && use_mqa_wmma && M >= 16 && nefon_gpu_supports_tensor_f16()) {
                 dsa_sparse_mqa_k4v2_d256_wmma_fa2_kernel<<<dim3(M, q_groups), 256, 0, stream>>>(
                     q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                     past_len, M, n_heads, topk_cap, scale, nullptr, d_head_alpha);
@@ -20584,14 +20609,14 @@ void launch_dsa_sparse_mqa_k4v2(
                 dsa_sparse_mqa_k4v2_d256_kvreuse_kernel<false><<<dim3(M, q_groups, 1), 256, 0, stream>>>(
                     q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
                     nullptr, nullptr, nullptr,
-                    past_len, M, n_heads, topk_cap, scale, 1, nullptr, nullptr, d_head_alpha);
+                    past_len, M, n_heads, topk_cap, scale, 1, nullptr, d_early_stop, d_head_alpha);
             }
         }
     } else {
         const dim3 grid(M, n_heads);
         dsa_sparse_mqa_k4v2_general_kernel<<<grid, 256, 0, stream>>>(
             q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-            past_len, M, n_heads, D, topk_cap, scale, nullptr, nullptr, d_head_alpha);
+            past_len, M, n_heads, D, topk_cap, scale, nullptr, d_early_stop, d_head_alpha);
     }
 }
 

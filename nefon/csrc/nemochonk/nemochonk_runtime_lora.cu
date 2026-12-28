@@ -3362,10 +3362,11 @@ bool launch_nemochonk_runtime_lora_3slot_clamped_relu2_wht128_f16(
 // x is read once per target (LDS-staged in 256-wide chunks, stored token-major so warp lanes read conflict-free),
 // and stage 2 stages the scaled h tile once and reuses it for 256 output columns. Identical math to the scalar
 // kernels; only the traversal order differs.
-constexpr int kI8TiledMinM  = 16;
-constexpr int kI8TileM      = 32;   // tokens per block
-constexpr int kI8TileK      = 256;  // in_dim chunk staged in LDS (32 KiB)
-constexpr int kI8TileRank   = 64;   // ranks reduced per block; warp w owns ranks w, w+8, ..., w+56
+constexpr int kI8TiledMinM    = 16;
+constexpr int kI8TileM        = 32;   // tokens per block
+constexpr int kI8TileK        = 128;  // in_dim chunk staged in LDS (matches Group-128!)
+constexpr int kI8TileStride   = kI8TileM + 1;  // +1 pad -> 0 LDS bank conflicts on both R and W (16.5 KiB)
+constexpr int kI8TileRank     = 64;   // ranks reduced per block; warp w owns ranks w, w+8, ..., w+56
 constexpr int kI8RanksPerWarp = kI8TileRank / 8;
 
 __global__ __launch_bounds__(256)
@@ -3379,7 +3380,7 @@ void runtime_lora_i8_stage1_tiled_kernel(
     int tmp_stride,
     const uint8_t* __restrict__ d_row_phase_flags)
 {
-    extern __shared__ float sh_x[];                     // [kI8TileK][kI8TileM]
+    extern __shared__ float sh_x[];                     // [kI8TileK][kI8TileStride]
     if (d_slots == nullptr) return;
     const RuntimeLoRAInt8SlotDesc d = d_slots[slot_idx];
     if (d.rank <= 0 || d.rank > kI8TileRank || d.a_i8 == nullptr || d.a_sc == nullptr ||
@@ -3390,38 +3391,89 @@ void runtime_lora_i8_stage1_tiled_kernel(
     if (m0 >= M) return;
     const int rows = min(kI8TileM, M - m0);
     const int tid = static_cast<int>(threadIdx.x);
-    const int row = tid & (kI8TileM - 1);               // lane -> token row of the tile
-    const int warp = tid >> 5;                          // warp -> rank group
+    const int row = tid & (kI8TileM - 1);               // lane -> token row (read) / k offset (stage)
+    const int warp = tid >> 5;                          // warp -> rank group (read) / row group (stage)
     const int n_own = min(kI8RanksPerWarp, (d.rank - warp + 7) >> 3);   // ranks warp, warp+8, ... below d.rank
     // W60A: per-rank group scales along in_dim (nullable).
     const bool a_grp = (d.a_gsc != nullptr) && (d.a_group > 0);
     const int a_ng = a_grp ? i8_group_count(in_dim, d.a_group) : 0;
     const int a_shift = i8_group_shift(d.a_group);
+    const bool a_v4 = ((in_dim & 3) == 0) && ((reinterpret_cast<uintptr_t>(d.a_i8) & 3u) == 0u);
     float acc[kI8RanksPerWarp];
     #pragma unroll
     for (int j = 0; j < kI8RanksPerWarp; ++j) acc[j] = 0.0f;
     const int n_chunks = (in_dim + kI8TileK - 1) / kI8TileK;
     for (int kc = 0; kc < n_chunks; ++kc) {
         const int k0 = kc * kI8TileK;
-        for (int i = tid; i < kI8TileK * kI8TileM; i += 256) {   // cooperative, conflict-free stage
-            const int kk = i >> 5;
-            const int rr = i & (kI8TileM - 1);
-            const int k = k0 + kk;
-            sh_x[i] = (rr < rows && k < in_dim)
-                ? x[static_cast<size_t>(m0 + rr) * static_cast<size_t>(in_dim) + static_cast<size_t>(k)]
-                : 0.0f;
+        const int klim = min(kI8TileK, in_dim - k0);
+        // W62: coalesced contiguous reads across lanes (k-contiguous), +1 LDS pad -> 0 bank conflicts on R & W.
+        for (int rr = warp; rr < kI8TileM; rr += 8) {
+            const bool row_ok = (rr < rows);
+            const float* x_row = row_ok
+                ? (x + static_cast<size_t>(m0 + rr) * static_cast<size_t>(in_dim) + static_cast<size_t>(k0))
+                : nullptr;
+            #pragma unroll
+            for (int kk_base = 0; kk_base < kI8TileK; kk_base += 32) {
+                const int kk = kk_base + row;
+                sh_x[kk * kI8TileStride + rr] = (row_ok && kk < klim) ? x_row[kk] : 0.0f;
+            }
         }
         __syncthreads();
-        const int klim = min(kI8TileK, in_dim - k0);
         for (int j = 0; j < n_own; ++j) {
             const int r = warp + 8 * j;
             const int8_t* a_row = d.a_i8 + static_cast<size_t>(r) * static_cast<size_t>(in_dim);
-            const float* g_row = a_grp ? (d.a_gsc + static_cast<size_t>(r) * static_cast<size_t>(a_ng)) : nullptr;
             float acc_j = acc[j];
-            for (int kk = 0; kk < klim; ++kk) {
-                const float xv = sh_x[kk * kI8TileM + row];
-                const float xg = a_grp ? xv * g_row[i8_group_index(k0 + kk, d.a_group, a_shift)] : xv;
-                acc_j = fmaf(static_cast<float>(a_row[k0 + kk]), xg, acc_j);
+            if (a_grp) {
+                // W62: hoist group scale load out of the inner kk loop (1 load per group, char4 packed A loads).
+                const float* g_row = d.a_gsc + static_cast<size_t>(r) * static_cast<size_t>(a_ng);
+                int kk = 0;
+                while (kk < klim) {
+                    const int g_idx = i8_group_index(k0 + kk, d.a_group, a_shift);
+                    const int kk_end = min(klim, (g_idx + 1) * d.a_group - k0);
+                    const float gs = g_row[g_idx];
+                    float acc_g = 0.0f;
+                    if (a_v4 && ((kk & 3) == 0)) {
+                        const int kk_v4_end = kk + ((kk_end - kk) & ~3);
+                        for (; kk < kk_v4_end; kk += 4) {
+                            const uint32_t pk = static_cast<uint32_t>(
+                                *reinterpret_cast<const int32_t*>(a_row + k0 + kk));
+                            acc_g = fmaf(static_cast<float>(static_cast<int8_t>(pk & 0xFFu)),
+                                         sh_x[(kk + 0) * kI8TileStride + row], acc_g);
+                            acc_g = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu)),
+                                         sh_x[(kk + 1) * kI8TileStride + row], acc_g);
+                            acc_g = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu)),
+                                         sh_x[(kk + 2) * kI8TileStride + row], acc_g);
+                            acc_g = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 24) & 0xFFu)),
+                                         sh_x[(kk + 3) * kI8TileStride + row], acc_g);
+                        }
+                    }
+                    for (; kk < kk_end; ++kk) {
+                        acc_g = fmaf(static_cast<float>(a_row[k0 + kk]),
+                                     sh_x[kk * kI8TileStride + row], acc_g);
+                    }
+                    acc_j = fmaf(acc_g, gs, acc_j);
+                }
+            } else {
+                int kk = 0;
+                if (a_v4) {
+                    const int kk_v4_end = klim & ~3;
+                    for (; kk < kk_v4_end; kk += 4) {
+                        const uint32_t pk = static_cast<uint32_t>(
+                            *reinterpret_cast<const int32_t*>(a_row + k0 + kk));
+                        acc_j = fmaf(static_cast<float>(static_cast<int8_t>(pk & 0xFFu)),
+                                     sh_x[(kk + 0) * kI8TileStride + row], acc_j);
+                        acc_j = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu)),
+                                     sh_x[(kk + 1) * kI8TileStride + row], acc_j);
+                        acc_j = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu)),
+                                     sh_x[(kk + 2) * kI8TileStride + row], acc_j);
+                        acc_j = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 24) & 0xFFu)),
+                                     sh_x[(kk + 3) * kI8TileStride + row], acc_j);
+                    }
+                }
+                for (; kk < klim; ++kk) {
+                    acc_j = fmaf(static_cast<float>(a_row[k0 + kk]),
+                                 sh_x[kk * kI8TileStride + row], acc_j);
+                }
             }
             acc[j] = acc_j;
         }
@@ -3434,6 +3486,115 @@ void runtime_lora_i8_stage1_tiled_kernel(
     for (int j = 0; j < n_own; ++j) {
         const int r = warp + 8 * j;
         h_row[r] = a_grp ? acc[j] : acc[j] * d.a_sc[r];   // group mode: scales are already inside the sum
+    }
+}
+
+// W62: Vectorized INT8 Stage 2 (32 rows x 128 cols/block, 4 cols/lane int32_t B loads + float4 y RMW,
+// k-outer/rr-inner 4x4 register tile -> 16 VGPRs vs 32 and 4x fewer B/b_gsc loads per output).
+__global__ __launch_bounds__(256)
+void runtime_lora_i8_stage2_tiled_vec4_kernel(
+    const RuntimeLoRAInt8SlotDesc* __restrict__ d_slots,
+    int slot_idx,
+    const float* __restrict__ d_tmp,
+    float* __restrict__ y,
+    int M,
+    int out_dim,
+    int tmp_stride,
+    int y_stride,
+    const uint8_t* __restrict__ d_row_phase_flags)
+{
+    __shared__ float sh_h[kI8TileM][kI8TileRank];
+    __shared__ uint8_t sh_active[kI8TileM];
+    if (d_slots == nullptr) return;
+    const RuntimeLoRAInt8SlotDesc d = d_slots[slot_idx];
+    if (d.rank <= 0 || d.rank > kI8TileRank || d.b_i8 == nullptr || d.b_sc_eff == nullptr ||
+        (d.out_dim > 0 && d.out_dim != out_dim)) {
+        return;
+    }
+    const int m0 = static_cast<int>(blockIdx.y) * kI8TileM;
+    if (m0 >= M) return;
+    const int rows = min(kI8TileM, M - m0);
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int r = tid; r < kI8TileM; r += 256) {
+        sh_active[r] = (r < rows && lora_phase_row_active(d.phase_gate, d_row_phase_flags, m0 + r)) ? 1u : 0u;
+    }
+    __syncthreads();
+    for (int i = tid; i < kI8TileM * d.rank; i += 256) {
+        const int r = i / d.rank;
+        const int k = i - r * d.rank;
+        sh_h[r][k] = sh_active[r]
+            ? d_tmp[static_cast<size_t>(m0 + r) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(k)] * d.b_sc_eff[k]
+            : 0.0f;
+    }
+    __syncthreads();
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int o0 = static_cast<int>(blockIdx.x) * kLoraWhtBN + (lane << 2);
+    if (o0 >= out_dim) return;
+    const int r0 = warp << 2;
+    if (r0 >= rows) return;
+    const int r_lim = min(4, rows - r0);
+    const size_t out_dim_sz = static_cast<size_t>(out_dim);
+    const size_t eff_stride_sz = static_cast<size_t>((y_stride > 0) ? y_stride : out_dim);
+    const bool b_grp = (d.b_gsc != nullptr) && (d.b_group > 0);
+    const int b_ng = b_grp ? i8_group_count(out_dim, d.b_group) : 0;
+    const int b_shift = i8_group_shift(d.b_group);
+    const bool b_v4_ok = ((reinterpret_cast<uintptr_t>(d.b_i8) & 3u) == 0u) &&
+                         (!b_grp || ((d.b_group & 3) == 0));
+    float a[4][4];
+    #pragma unroll
+    for (int rr = 0; rr < 4; ++rr) {
+        a[rr][0] = 0.0f; a[rr][1] = 0.0f; a[rr][2] = 0.0f; a[rr][3] = 0.0f;
+    }
+    if (b_v4_ok) {
+        const float* b_g = b_grp
+            ? (d.b_gsc + static_cast<size_t>(i8_group_index(o0, d.b_group, b_shift)))
+            : nullptr;
+        for (int k = 0; k < d.rank; ++k) {
+            const uint32_t pk = static_cast<uint32_t>(*reinterpret_cast<const int32_t*>(
+                d.b_i8 + static_cast<size_t>(k) * out_dim_sz + static_cast<size_t>(o0)));
+            const float g = b_grp ? b_g[static_cast<size_t>(k) * static_cast<size_t>(b_ng)] : 1.0f;
+            const float b0 = static_cast<float>(static_cast<int8_t>(pk & 0xFFu)) * g;
+            const float b1 = static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu)) * g;
+            const float b2 = static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu)) * g;
+            const float b3 = static_cast<float>(static_cast<int8_t>((pk >> 24) & 0xFFu)) * g;
+            #pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+                const float hv = sh_h[r0 + rr][k];
+                a[rr][0] = fmaf(b0, hv, a[rr][0]);
+                a[rr][1] = fmaf(b1, hv, a[rr][1]);
+                a[rr][2] = fmaf(b2, hv, a[rr][2]);
+                a[rr][3] = fmaf(b3, hv, a[rr][3]);
+            }
+        }
+    } else {
+        const int g0 = b_grp ? i8_group_index(o0 + 0, d.b_group, b_shift) : 0;
+        const int g1 = b_grp ? i8_group_index(o0 + 1, d.b_group, b_shift) : 0;
+        const int g2 = b_grp ? i8_group_index(o0 + 2, d.b_group, b_shift) : 0;
+        const int g3 = b_grp ? i8_group_index(o0 + 3, d.b_group, b_shift) : 0;
+        for (int k = 0; k < d.rank; ++k) {
+            const int8_t* brow = d.b_i8 + static_cast<size_t>(k) * out_dim_sz + static_cast<size_t>(o0);
+            const float* grow = b_grp ? (d.b_gsc + static_cast<size_t>(k) * static_cast<size_t>(b_ng)) : nullptr;
+            const float b0 = static_cast<float>(brow[0]) * (b_grp ? grow[g0] : 1.0f);
+            const float b1 = static_cast<float>(brow[1]) * (b_grp ? grow[g1] : 1.0f);
+            const float b2 = static_cast<float>(brow[2]) * (b_grp ? grow[g2] : 1.0f);
+            const float b3 = static_cast<float>(brow[3]) * (b_grp ? grow[g3] : 1.0f);
+            #pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+                const float hv = sh_h[r0 + rr][k];
+                a[rr][0] = fmaf(b0, hv, a[rr][0]);
+                a[rr][1] = fmaf(b1, hv, a[rr][1]);
+                a[rr][2] = fmaf(b2, hv, a[rr][2]);
+                a[rr][3] = fmaf(b3, hv, a[rr][3]);
+            }
+        }
+    }
+    for (int rr = 0; rr < r_lim; ++rr) {
+        if (!sh_active[r0 + rr]) continue;
+        float* yp = y + static_cast<size_t>(m0 + r0 + rr) * eff_stride_sz + static_cast<size_t>(o0);
+        const float4 yv = *reinterpret_cast<const float4*>(yp);
+        *reinterpret_cast<float4*>(yp) = make_float4(
+            yv.x + a[rr][0], yv.y + a[rr][1], yv.z + a[rr][2], yv.w + a[rr][3]);
     }
 }
 
@@ -3521,11 +3682,24 @@ bool launch_nemochonk_runtime_lora_i8_add(
     }
     const unsigned int m_tiles = static_cast<unsigned int>((M + kI8TileM - 1) / kI8TileM);
     if (M >= kI8TiledMinM && tmp_stride <= kI8TileRank) {
-        runtime_lora_i8_stage1_tiled_kernel<<<dim3(m_tiles), 256, kI8TileK * kI8TileM * sizeof(float), stream>>>(
+        runtime_lora_i8_stage1_tiled_kernel<<<
+            dim3(m_tiles), 256, kI8TileK * kI8TileStride * sizeof(float), stream>>>(
             d_slots, slot_idx, x, d_tmp, M, in_dim, tmp_stride, d_row_phase_flags);
-        runtime_lora_i8_stage2_tiled_kernel<<<dim3(static_cast<unsigned int>((out_dim + 255) / 256), m_tiles),
-                                              256, 0, stream>>>(
-            d_slots, slot_idx, d_tmp, y, M, out_dim, tmp_stride, y_stride, d_row_phase_flags);
+        const int eff_stride = (y_stride > 0) ? y_stride : out_dim;
+        const bool s2_vec4 =
+            ((out_dim & 3) == 0) && ((eff_stride & 3) == 0) &&
+            ((reinterpret_cast<uintptr_t>(y) & 15u) == 0u);
+        if (s2_vec4) {
+            runtime_lora_i8_stage2_tiled_vec4_kernel<<<
+                dim3(static_cast<unsigned int>((out_dim + kLoraWhtBN - 1) / kLoraWhtBN), m_tiles),
+                256, 0, stream>>>(
+                d_slots, slot_idx, d_tmp, y, M, out_dim, tmp_stride, y_stride, d_row_phase_flags);
+        } else {
+            runtime_lora_i8_stage2_tiled_kernel<<<
+                dim3(static_cast<unsigned int>((out_dim + 255) / 256), m_tiles),
+                256, 0, stream>>>(
+                d_slots, slot_idx, d_tmp, y, M, out_dim, tmp_stride, y_stride, d_row_phase_flags);
+        }
         return cudaGetLastError() == cudaSuccess;
     }
     const dim3 g1(static_cast<unsigned int>(M), static_cast<unsigned int>(tmp_stride));
@@ -3546,8 +3720,9 @@ bool launch_nemochonk_runtime_lora_i8_add(
 //   act[m, o] = clamped_relu2(y_io[m, o] + sum_r B_q[r, o] * (h[m, r] * b_sc_eff[r]) [* b_gsc[r, o / b_group]])
 //   y_io[m, o] <- act[m, o];      a1_rot[m, o] = FP16(WHT128 over 128-column blocks of act * w2_suh)
 // One block owns a 32-row x 128-column tile: the scaled h tile is staged once in LDS, each warp owns 4 rows and
-// each lane 4 consecutive columns (one int32 B_q load per rank), then the same warp-wide WHT-128 epilogue as the
-// BF16 kernel. Rows the phase gate disables contribute exactly zero, so y_io only passes through clamped_relu2.
+// each lane 4 consecutive columns (one int32 B_q load per rank, hoisted across all 4 rows in W62), then the
+// same warp-wide WHT-128 epilogue as the BF16 kernel. Rows the phase gate disables contribute exactly zero,
+// so y_io only passes through clamped_relu2.
 __global__ __launch_bounds__(256)
 void runtime_lora_i8_stage2_relu2_wht128_kernel(
     const RuntimeLoRAInt8SlotDesc* __restrict__ d_slots,
@@ -3586,11 +3761,13 @@ void runtime_lora_i8_stage2_relu2_wht128_kernel(
     __syncthreads();
     const bool b_grp = (d.b_gsc != nullptr) && (d.b_group > 0);
     const int b_ng = b_grp ? i8_group_count(out_dim, d.b_group) : 0;
+    const int b_shift = i8_group_shift(d.b_group);
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int o0 = bn + (lane << 2);                 // 4 consecutive columns per lane
     const int r0 = warp << 2;                        // 4 rows per warp
-    const float* b_g = b_grp ? (d.b_gsc + static_cast<size_t>(o0 / d.b_group)) : nullptr;   // 4 columns, 1 group
+    if (r0 >= rows) return;                          // warp-uniform
+    const int r_lim = min(4, rows - r0);
     const size_t out_dim_sz = static_cast<size_t>(out_dim);
     const float inv_clamp = (clamp_scale > 0.0f) ? (1.0f / clamp_scale) : 0.0f;
     constexpr float kWht128RScale = 0.08838834764831845f; // 1 / sqrt(128)
@@ -3599,27 +3776,64 @@ void runtime_lora_i8_stage2_relu2_wht128_kernel(
     const float2 u23 = __half22float2(*reinterpret_cast<const half2*>(&uv.y));
     const float suh_sc[4] = {u01.x * kWht128RScale, u01.y * kWht128RScale,
                              u23.x * kWht128RScale, u23.y * kWht128RScale};
+    // W62: k-outer / rr-inner hoists B_q int32_t load + b_gsc load + int8->float unpack across all 4 rows (4x less traffic).
+    float a[4][4];
+    #pragma unroll
     for (int rr = 0; rr < 4; ++rr) {
-        const int row = r0 + rr;
-        if (row >= rows) break;                      // warp-uniform
-        float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        const float* h = &sh_h[row][0];
+        a[rr][0] = 0.0f; a[rr][1] = 0.0f; a[rr][2] = 0.0f; a[rr][3] = 0.0f;
+    }
+    const bool b_grp_uniform4 = !b_grp || ((d.b_group & 3) == 0);
+    if (b_grp_uniform4) {
+        const float* b_g = b_grp
+            ? (d.b_gsc + static_cast<size_t>(i8_group_index(o0, d.b_group, b_shift)))
+            : nullptr;
         for (int k = 0; k < d.rank; ++k) {
             const uint32_t pk = static_cast<uint32_t>(*reinterpret_cast<const int32_t*>(
                 d.b_i8 + static_cast<size_t>(k) * out_dim_sz + static_cast<size_t>(o0)));
             const float g = b_grp ? b_g[static_cast<size_t>(k) * static_cast<size_t>(b_ng)] : 1.0f;
-            const float hv = h[k];
-            a[0] = fmaf(static_cast<float>(static_cast<int8_t>(pk & 0xFFu)) * g, hv, a[0]);
-            a[1] = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu)) * g, hv, a[1]);
-            a[2] = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu)) * g, hv, a[2]);
-            a[3] = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 24) & 0xFFu)) * g, hv, a[3]);
+            const float b0 = static_cast<float>(static_cast<int8_t>(pk & 0xFFu)) * g;
+            const float b1 = static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu)) * g;
+            const float b2 = static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu)) * g;
+            const float b3 = static_cast<float>(static_cast<int8_t>((pk >> 24) & 0xFFu)) * g;
+            #pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+                const float hv = sh_h[r0 + rr][k];
+                a[rr][0] = fmaf(b0, hv, a[rr][0]);
+                a[rr][1] = fmaf(b1, hv, a[rr][1]);
+                a[rr][2] = fmaf(b2, hv, a[rr][2]);
+                a[rr][3] = fmaf(b3, hv, a[rr][3]);
+            }
         }
-        const size_t off = static_cast<size_t>(m0 + row) * out_dim_sz + static_cast<size_t>(o0);
+    } else {
+        const int g0 = i8_group_index(o0 + 0, d.b_group, b_shift);
+        const int g1 = i8_group_index(o0 + 1, d.b_group, b_shift);
+        const int g2 = i8_group_index(o0 + 2, d.b_group, b_shift);
+        const int g3 = i8_group_index(o0 + 3, d.b_group, b_shift);
+        for (int k = 0; k < d.rank; ++k) {
+            const uint32_t pk = static_cast<uint32_t>(*reinterpret_cast<const int32_t*>(
+                d.b_i8 + static_cast<size_t>(k) * out_dim_sz + static_cast<size_t>(o0)));
+            const float* grow = d.b_gsc + static_cast<size_t>(k) * static_cast<size_t>(b_ng);
+            const float b0 = static_cast<float>(static_cast<int8_t>(pk & 0xFFu)) * grow[g0];
+            const float b1 = static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu)) * grow[g1];
+            const float b2 = static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu)) * grow[g2];
+            const float b3 = static_cast<float>(static_cast<int8_t>((pk >> 24) & 0xFFu)) * grow[g3];
+            #pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+                const float hv = sh_h[r0 + rr][k];
+                a[rr][0] = fmaf(b0, hv, a[rr][0]);
+                a[rr][1] = fmaf(b1, hv, a[rr][1]);
+                a[rr][2] = fmaf(b2, hv, a[rr][2]);
+                a[rr][3] = fmaf(b3, hv, a[rr][3]);
+            }
+        }
+    }
+    for (int rr = 0; rr < r_lim; ++rr) {
+        const size_t off = static_cast<size_t>(m0 + r0 + rr) * out_dim_sz + static_cast<size_t>(o0);
         const float4 yf = *reinterpret_cast<const float4*>(y_io + off);
-        const float a0 = lora_clamped_relu2_inv(yf.x + a[0], clamp_scale, inv_clamp);
-        const float a1 = lora_clamped_relu2_inv(yf.y + a[1], clamp_scale, inv_clamp);
-        const float a2 = lora_clamped_relu2_inv(yf.z + a[2], clamp_scale, inv_clamp);
-        const float a3 = lora_clamped_relu2_inv(yf.w + a[3], clamp_scale, inv_clamp);
+        const float a0 = lora_clamped_relu2_inv(yf.x + a[rr][0], clamp_scale, inv_clamp);
+        const float a1 = lora_clamped_relu2_inv(yf.y + a[rr][1], clamp_scale, inv_clamp);
+        const float a2 = lora_clamped_relu2_inv(yf.z + a[rr][2], clamp_scale, inv_clamp);
+        const float a3 = lora_clamped_relu2_inv(yf.w + a[rr][3], clamp_scale, inv_clamp);
         *reinterpret_cast<float4*>(y_io + off) = make_float4(a0, a1, a2, a3);
         float v0 = a0 * suh_sc[0];
         float v1 = a1 * suh_sc[1];
@@ -3657,7 +3871,8 @@ bool launch_nemochonk_runtime_lora_i8_relu2_wht128(
     }
     const unsigned int m_tiles = static_cast<unsigned int>((M + kI8TileM - 1) / kI8TileM);
     if (M >= kI8TiledMinM) {
-        runtime_lora_i8_stage1_tiled_kernel<<<dim3(m_tiles), 256, kI8TileK * kI8TileM * sizeof(float), stream>>>(
+        runtime_lora_i8_stage1_tiled_kernel<<<
+            dim3(m_tiles), 256, kI8TileK * kI8TileStride * sizeof(float), stream>>>(
             d_slots, slot_idx, x, d_tmp, M, in_dim, tmp_stride, d_row_phase_flags);
     } else {
         runtime_lora_i8_stage1_kernel<<<

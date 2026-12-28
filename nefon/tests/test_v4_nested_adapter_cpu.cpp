@@ -906,6 +906,239 @@ void test_w59b_fused_read_parity() {
                 max_reentry, max_reentry_f32, max_negctl, max_combine, max_flavour, skipped_rows);
 }
 
+void test_w62_single_cta_pending_wr_and_early_stop() {
+    auto w = make_w56_bank();
+    w.abs_g_tanh = 0.5f;
+    w.eta_m2 = {0.65f, 0.70f, 0.75f, 0.80f, 0.60f, 0.55f, 0.50f, 0.45f};
+    w.cross_stream = {0.10f, -0.05f, 0.02f, 0.03f, 0.08f, -0.04f, -0.06f, 0.01f, 0.12f};
+    w.erase0_w.assign(size_t(v::kMicroHid) * v::kFlatDim, 0.0f);
+    w.reentry_down_w.assign(size_t(v::kMicroRank) * v::kFlatDim, 0.0f);
+    w.reentry_up_w.assign(size_t(v::kFlatDim) * v::kMicroRank, 0.0f);
+    w.erase2_w.assign(size_t(v::kFlatDim) * v::kMicroHid, 0.0f);
+    w.erase2_b.assign(size_t(v::kFlatDim), 0.0f);
+    w.erase0_b_folded_m2.assign(size_t(v::kNumL3Pairs) * v::kMicroHid, 0.0f);
+    w.reentry_down_b_folded_m2.assign(size_t(v::kNumL3Pairs) * v::kMicroRank, 0.0f);
+
+    uint32_t lcg = 0x62C0FFEEu;
+    auto rnd = [&]() {
+        lcg = lcg * 1664525u + 1013904223u;
+        return float(static_cast<int>(lcg >> 8) - (1 << 23)) / float(1 << 22);
+    };
+    for (auto* vec : {&w.erase0_w, &w.reentry_down_w, &w.reentry_up_w, &w.erase2_w,
+                      &w.delta_down_w, &w.delta_up_w, &w.tok2_w, &w.tok0_w}) {
+        for (auto& x : *vec) x = 0.03125f * rnd();
+    }
+    for (auto* vec : {&w.erase2_b, &w.tok2_b, &w.film_gamma_m2, &w.film_beta_m2}) {
+        for (auto& x : *vec) x = 0.125f * rnd();
+    }
+    for (auto* vec : {&w.erase0_b_folded_m2, &w.reentry_down_b_folded_m2, &w.tok0_b_folded_m2}) {
+        for (auto& x : *vec) x = 0.25f * rnd();
+    }
+
+    const float rl1[3] = {0.3f, -1.2f, 2.0f};
+    const float rl2[3] = {-0.7f, 0.1f, 1.5f};
+    const float wl[3] = {0.4f, -0.9f, 1.1f};
+    const float retl[3] = {1.5f, -0.5f, 3.0f};
+    const float max_forget = 0.1f;
+    const float eps = 1e-6f;
+    std::vector<float> nw1(v::kDim), nw2(v::kDim);
+    for (int d = 0; d < v::kDim; ++d) {
+        nw1[size_t(d)] = 0.75f + 0.25f * rnd();
+        nw2[size_t(d)] = 0.85f + 0.20f * rnd();
+    }
+
+    auto vec_bit_eq_f32 = [](const std::vector<float>& a, const std::vector<float>& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (std::bit_cast<uint32_t>(a[i]) != std::bit_cast<uint32_t>(b[i])) return false;
+        }
+        return true;
+    };
+
+    const int32_t es_off = 0;
+    const int32_t es_on = 1;
+    int total_skip_rows = 0;
+
+    for (int M : {1, 2, 4, 8}) {
+        const int ps = (M * 3) % v::kNumL3Pairs;
+        const size_t n = size_t(M) * v::kFlatDim;
+        const size_t nh = size_t(M) * v::kDim;
+
+        std::vector<uint16_t> in_hi(n), q_hi(n);
+        std::vector<uint8_t>  in_lo(n), q_lo(n);
+        std::vector<float> upd1(nh), upd2(nh), p_in(n);
+        for (size_t i = 0; i < n; ++i) {
+            v::pack24(0.5f * rnd(), in_hi[i], in_lo[i]);
+            v::pack24(0.6f * rnd(), q_hi[i], q_lo[i]);
+            p_in[i] = 0.4f * rnd();
+        }
+        for (size_t i = 0; i < nh; ++i) {
+            upd1[i] = 0.3f * rnd();
+            upd2[i] = -0.2f * rnd();
+        }
+
+        // (a) Single-CTA reentry vs separate snapshot + reentry_fp24 + wr_read_fp24 (in-place, bit-exact)
+        {
+            std::vector<uint16_t> ref_hi = in_hi, got_hi = in_hi;
+            std::vector<uint8_t>  ref_lo = in_lo, got_lo = in_lo;
+            std::vector<float> ref_p(n), got_p(n), ref_mx(nh), got_mx(nh);
+            v::ref_snapshot_fp24(ref_hi.data(), ref_lo.data(), ref_p.data(), M);
+            v::ref_prepare_micro_m2_fp24(w, ps, M, ref_p.data(), ref_hi.data(), ref_lo.data());
+            for (int m = 0; m < M; ++m) {
+                v::ref_wr_read_fp24(ref_hi.data() + size_t(m) * v::kFlatDim,
+                                    ref_lo.data() + size_t(m) * v::kFlatDim,
+                                    rl1, nw1.data(), ref_mx.data() + size_t(m) * v::kDim, eps, true);
+            }
+            v::ref_reentry_single_fp24_fused(
+                w, ps, M, got_hi.data(), got_lo.data(), got_p.data(), got_hi.data(), got_lo.data(),
+                rl1, nw1.data(), got_mx.data(), eps, nullptr, nullptr, nullptr, nullptr, 0.0f, &es_off);
+            CHECK(got_hi == ref_hi && got_lo == ref_lo && vec_bit_eq_f32(got_p, ref_p) &&
+                  vec_bit_eq_f32(got_mx, ref_mx),
+                  "w62 reentry single-CTA bit-exact vs separate snapshot+reentry+wr_read");
+        }
+
+        // (b1) Reentry pending-write fold (upd1-only & upd1+upd2) vs separate wr_write + reentry (bit-exact)
+        for (int use_u2 : {0, 1}) {
+            const float* u2 = use_u2 ? upd2.data() : nullptr;
+            std::vector<uint16_t> ref_hi = in_hi, got_hi = in_hi;
+            std::vector<uint8_t>  ref_lo = in_lo, got_lo = in_lo;
+            std::vector<float> ref_p(n), got_p(n), ref_mx(nh), got_mx(nh);
+            v::ref_wr_write_fp24(ref_hi.data(), ref_lo.data(), ref_hi.data(), ref_lo.data(),
+                                 upd1.data(), u2, wl, retl, max_forget, M);
+            v::ref_reentry_single_fp24_fused(
+                w, ps, M, ref_hi.data(), ref_lo.data(), ref_p.data(), ref_hi.data(), ref_lo.data(),
+                rl1, nw1.data(), ref_mx.data(), eps);
+            v::ref_reentry_single_fp24_fused(
+                w, ps, M, got_hi.data(), got_lo.data(), got_p.data(), got_hi.data(), got_lo.data(),
+                rl1, nw1.data(), got_mx.data(), eps,
+                upd1.data(), u2, wl, retl, max_forget, &es_off);
+            CHECK(got_hi == ref_hi && got_lo == ref_lo && vec_bit_eq_f32(got_p, ref_p) &&
+                  vec_bit_eq_f32(got_mx, ref_mx),
+                  "w62 reentry pending-write fold bit-exact vs wr_write+reentry");
+        }
+
+        // (a2 + b2) Combine single-CTA & pending-write fold (single/dual read, seq8/tree, skip tau)
+        for (float tau : {0.0f, 0.995f}) {
+            for (bool seq_red : {true, false}) {
+                for (int dual : {0, 1}) {
+                    for (int fold : {0, 1, 2}) {
+                        const float* u1 = (fold >= 1) ? upd1.data() : nullptr;
+                        const float* u2 = (fold == 2) ? upd2.data() : nullptr;
+                        const float* pwl = (fold >= 1) ? wl : nullptr;
+                        const float* prl = (fold >= 1) ? retl : nullptr;
+                        std::vector<uint16_t> ref_hi = q_hi, got_hi = q_hi;
+                        std::vector<uint8_t>  ref_lo = q_lo, got_lo = q_lo;
+                        std::vector<uint8_t>  ref_fl(size_t(M), 0xAAu), got_fl(size_t(M), 0xBBu);
+                        std::vector<float> ref_o1(nh, -99.f), got_o1(nh, -88.f);
+                        std::vector<float> ref_o2(nh, -77.f), got_o2(nh, -66.f);
+
+                        if (fold >= 1) {
+                            v::ref_wr_write_fp24(ref_hi.data(), ref_lo.data(), ref_hi.data(), ref_lo.data(),
+                                                 u1, u2, wl, retl, max_forget, M);
+                        }
+                        v::ref_combine_micro_m2_fp24(w, ps, M, p_in.data(), ref_hi.data(), ref_lo.data(),
+                                                     tau, ref_fl.data());
+                        for (int m = 0; m < M; ++m) {
+                            if (tau > 0.0f && dual == 0 && fold == 0 && seq_red && ref_fl[size_t(m)]) {
+                                ++total_skip_rows;
+                            }
+                            v::ref_wr_read_fp24(ref_hi.data() + size_t(m) * v::kFlatDim,
+                                                ref_lo.data() + size_t(m) * v::kFlatDim,
+                                                rl1, nw1.data(), ref_o1.data() + size_t(m) * v::kDim, eps, seq_red);
+                            if (dual) {
+                                v::ref_wr_read_fp24(ref_hi.data() + size_t(m) * v::kFlatDim,
+                                                    ref_lo.data() + size_t(m) * v::kFlatDim,
+                                                    rl2, nw2.data(), ref_o2.data() + size_t(m) * v::kDim, eps, seq_red);
+                            }
+                        }
+
+                        v::ref_combine_single_fp24_fused_dual_read(
+                            w, ps, M, p_in.data(), got_hi.data(), got_lo.data(),
+                            tau, got_fl.data(),
+                            rl1, nw1.data(), got_o1.data(),
+                            dual ? rl2 : nullptr, dual ? nw2.data() : nullptr, dual ? got_o2.data() : nullptr,
+                            eps, seq_red, u1, u2, pwl, prl, max_forget, &es_off);
+
+                        CHECK(got_hi == ref_hi && got_lo == ref_lo && got_fl == ref_fl &&
+                              vec_bit_eq_f32(got_o1, ref_o1) && (!dual || vec_bit_eq_f32(got_o2, ref_o2)),
+                              "w62 combine single-CTA (+pending-write) bit-exact vs separate chain");
+                    }
+                }
+            }
+        }
+
+        // (c1) d_early_stop=1 on reentry WITHOUT pending_upd1: 0 reads, 0 writes (all sentinels intact)
+        {
+            std::vector<uint16_t> got_hi(n, 0x1234u);
+            std::vector<uint8_t>  got_lo(n, 0x5Au);
+            std::vector<float> got_p(n, -123.5f), got_mx(nh, 456.25f);
+            const std::vector<float> exp_p = got_p, exp_mx = got_mx;
+            v::ref_reentry_single_fp24_fused(
+                w, ps, M, in_hi.data(), in_lo.data(), got_p.data(), got_hi.data(), got_lo.data(),
+                rl1, nw1.data(), got_mx.data(), eps, nullptr, nullptr, nullptr, nullptr, 0.0f, &es_on);
+            CHECK(got_hi == std::vector<uint16_t>(n, 0x1234u) &&
+                  got_lo == std::vector<uint8_t>(n, 0x5Au) &&
+                  vec_bit_eq_f32(got_p, exp_p) && vec_bit_eq_f32(got_mx, exp_mx),
+                  "w62 reentry es=1 no-pending leaves all outputs untouched (0.0 drift)");
+        }
+
+        // (c2) d_early_stop=1 on reentry WITH pending_upd1: flushes P=wr_write to (hi,lo), skips K1/P_out/mixed
+        for (int use_u2 : {0, 1}) {
+            const float* u2 = use_u2 ? upd2.data() : nullptr;
+            std::vector<uint16_t> exp_hi(n), got_hi = in_hi;
+            std::vector<uint8_t>  exp_lo(n), got_lo = in_lo;
+            std::vector<float> got_p(n, -333.5f), got_mx(nh, 777.25f);
+            const std::vector<float> exp_p = got_p, exp_mx = got_mx;
+            v::ref_wr_write_fp24(in_hi.data(), in_lo.data(), exp_hi.data(), exp_lo.data(),
+                                 upd1.data(), u2, wl, retl, max_forget, M);
+            v::ref_reentry_single_fp24_fused(
+                w, ps, M, got_hi.data(), got_lo.data(), got_p.data(), got_hi.data(), got_lo.data(),
+                rl1, nw1.data(), got_mx.data(), eps, upd1.data(), u2, wl, retl, max_forget, &es_on);
+            CHECK(got_hi == exp_hi && got_lo == exp_lo &&
+                  vec_bit_eq_f32(got_p, exp_p) && vec_bit_eq_f32(got_mx, exp_mx),
+                  "w62 reentry es=1 with pending flushes wr_write and skips K1/P_out/mixed");
+        }
+
+        // (c3) d_early_stop=1 on combine (with & without pending_upd1): leaves X_1 untouched, STILL reads out1/out2!
+        for (bool seq_red : {true, false}) {
+            for (int dual : {0, 1}) {
+                for (int with_wr : {0, 1}) {
+                    std::vector<uint16_t> got_hi = q_hi;
+                    std::vector<uint8_t>  got_lo = q_lo;
+                    std::vector<uint8_t>  got_fl(size_t(M), 0xCCu);
+                    std::vector<float> exp_o1(nh), got_o1(nh, -11.f);
+                    std::vector<float> exp_o2(nh, -22.f), got_o2(nh, -22.f);
+                    for (int m = 0; m < M; ++m) {
+                        v::ref_wr_read_fp24(q_hi.data() + size_t(m) * v::kFlatDim,
+                                            q_lo.data() + size_t(m) * v::kFlatDim,
+                                            rl1, nw1.data(), exp_o1.data() + size_t(m) * v::kDim, eps, seq_red);
+                        if (dual) {
+                            v::ref_wr_read_fp24(q_hi.data() + size_t(m) * v::kFlatDim,
+                                                q_lo.data() + size_t(m) * v::kFlatDim,
+                                                rl2, nw2.data(), exp_o2.data() + size_t(m) * v::kDim, eps, seq_red);
+                        }
+                    }
+                    v::ref_combine_single_fp24_fused_dual_read(
+                        w, ps, M, p_in.data(), got_hi.data(), got_lo.data(),
+                        0.995f, got_fl.data(),
+                        rl1, nw1.data(), got_o1.data(),
+                        dual ? rl2 : nullptr, dual ? nw2.data() : nullptr, dual ? got_o2.data() : nullptr,
+                        eps, seq_red,
+                        with_wr ? upd1.data() : nullptr, with_wr ? upd2.data() : nullptr,
+                        with_wr ? wl : nullptr, with_wr ? retl : nullptr, max_forget, &es_on);
+                    CHECK(got_hi == q_hi && got_lo == q_lo &&
+                          got_fl == std::vector<uint8_t>(size_t(M), 0xCCu) &&
+                          vec_bit_eq_f32(got_o1, exp_o1) && vec_bit_eq_f32(got_o2, exp_o2),
+                          "w62 combine es=1 preserves X_1 untouched and emits valid next-block read(s)");
+                }
+            }
+        }
+    }
+    CHECK(total_skip_rows > 0, "w62 combine micro-skip rows exercised");
+    std::printf("  [info] w62 single-CTA + pending-write + d_early_stop M={1,2,4,8}: skip_rows=%d\n",
+                total_skip_rows);
+}
+
 void test_w56() {
     test_w56_planes();
     test_w56_fp24_codec_and_oracle_parity();
@@ -922,6 +1155,7 @@ int main() {
     test_pytorch_fp32_fixture_parity();
     test_w56();
     test_w59b_fused_read_parity();
+    test_w62_single_cta_pending_wr_and_early_stop();
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

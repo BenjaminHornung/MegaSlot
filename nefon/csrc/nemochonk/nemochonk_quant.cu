@@ -938,8 +938,10 @@ void bf16_gemv_pair_splitk_kernel(
     const uint16_t* __restrict__ W0_bf16, int N0, float* __restrict__ y0_f32,
     const uint16_t* __restrict__ W1_bf16, int N1, float* __restrict__ y1_f32,
     const float* __restrict__ x_f32,
-    int K)
+    int K,
+    const int32_t* __restrict__ d_early_stop = nullptr)
 {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int g_row = blockIdx.x;
     if (g_row >= N0 + N1) return;
     const bool is_w1 = (g_row >= N0);
@@ -3950,21 +3952,22 @@ void launch_bf16_linear_pair(
     __nv_bfloat16* d_scratch_bf16,
     cublasHandle_t cublas,
     cudaStream_t stream,
-    int nt_override)
+    int nt_override,
+    const int32_t* d_early_stop)
 {
     if (M <= 0 || K <= 0 || (N0 + N1) <= 0) return;
     if (M <= 8 && (K & 7) == 0 && (N0 + N1) <= 512) {
         const bool use_nt = nefon_nontemporal_weight_loads(M, nt_override);
         auto launch_m = [&]<bool NT>() {
             switch (M) {
-                case 1: bf16_gemv_pair_splitk_kernel<NT, 1><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K); break;
-                case 2: bf16_gemv_pair_splitk_kernel<NT, 2><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K); break;
-                case 3: bf16_gemv_pair_splitk_kernel<NT, 3><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K); break;
-                case 4: bf16_gemv_pair_splitk_kernel<NT, 4><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K); break;
-                case 5: bf16_gemv_pair_splitk_kernel<NT, 5><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K); break;
-                case 6: bf16_gemv_pair_splitk_kernel<NT, 6><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K); break;
-                case 7: bf16_gemv_pair_splitk_kernel<NT, 7><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K); break;
-                default: bf16_gemv_pair_splitk_kernel<NT, 8><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K); break;
+                case 1: bf16_gemv_pair_splitk_kernel<NT, 1><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K, d_early_stop); break;
+                case 2: bf16_gemv_pair_splitk_kernel<NT, 2><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K, d_early_stop); break;
+                case 3: bf16_gemv_pair_splitk_kernel<NT, 3><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K, d_early_stop); break;
+                case 4: bf16_gemv_pair_splitk_kernel<NT, 4><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K, d_early_stop); break;
+                case 5: bf16_gemv_pair_splitk_kernel<NT, 5><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K, d_early_stop); break;
+                case 6: bf16_gemv_pair_splitk_kernel<NT, 6><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K, d_early_stop); break;
+                case 7: bf16_gemv_pair_splitk_kernel<NT, 7><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K, d_early_stop); break;
+                default: bf16_gemv_pair_splitk_kernel<NT, 8><<<N0 + N1, 128, 0, stream>>>(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, K, d_early_stop); break;
             }
         };
         if (use_nt) launch_m.template operator()<true>();
@@ -3972,21 +3975,23 @@ void launch_bf16_linear_pair(
         HF_CUDA_CHECK(cudaPeekAtLastError());
         return;
     }
-    if (((M >= 256 && (N0 + N1) >= 24) || (M >= 128 && (N0 + N1) >= 64)) &&
+    if (d_early_stop == nullptr &&
+        ((M >= 256 && (N0 + N1) >= 24) || (M >= 128 && (N0 + N1) >= 64)) &&
         (N0 + N1) <= 128 && nefon_bf16_direct_small_n_enabled() &&
         nefon_bf16_pair_wmma_enabled() &&
         try_launch_bf16_linear_wmma(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K,
                                     /*add_to_y=*/false, nefon_bf16_wmma_split_x(true), stream)) {
         return;
     }
-    if (M > 8 && (N0 + N1) <= 128 && (K & 7) == 0 && nefon_bf16_direct_small_n_enabled() &&
+    if (d_early_stop == nullptr &&
+        M > 8 && (N0 + N1) <= 128 && (K & 7) == 0 && nefon_bf16_direct_small_n_enabled() &&
         ((reinterpret_cast<uintptr_t>(W0_bf16) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(W1_bf16) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(x_f32) & 15u) == 0u)) {
         launch_bf16_linear_pair_direct_small_n(W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K, stream, nt_override);
         return;
     }
-    if (M > 8 && cublas != nullptr && d_scratch_bf16 != nullptr) {
+    if (d_early_stop == nullptr && M > 8 && cublas != nullptr && d_scratch_bf16 != nullptr) {
         // W17-2: Convert x_f32 -> x_bf16 once and reuse across both GEMMs.
         __nv_bfloat16* x_bf16 = d_scratch_bf16;
         launch_f32_to_bf16(x_f32, x_bf16, size_t(M) * size_t(K), stream);
@@ -4013,8 +4018,8 @@ void launch_bf16_linear_pair(
         }
         return;
     }
-    launch_bf16_linear(W0_bf16, x_f32, y0_f32, M, N0, K, false, d_scratch_bf16, cublas, stream, nt_override);
-    launch_bf16_linear(W1_bf16, x_f32, y1_f32, M, N1, K, false, d_scratch_bf16, cublas, stream, nt_override);
+    launch_bf16_linear(W0_bf16, x_f32, y0_f32, M, N0, K, false, d_scratch_bf16, cublas, stream, nt_override, d_early_stop);
+    launch_bf16_linear(W1_bf16, x_f32, y1_f32, M, N1, K, false, d_scratch_bf16, cublas, stream, nt_override, d_early_stop);
 }
 
 void launch_linear(

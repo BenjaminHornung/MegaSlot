@@ -19,8 +19,10 @@ void wht128_in_f16_kernel(
     const half* __restrict__ x,
     const half* __restrict__ suh,
     half* __restrict__ x_rot,
-    int M, int K
+    int M, int K,
+    const int32_t* __restrict__ d_early_stop = nullptr
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int k_blocks = K >> 7;
     const int warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (warp_global >= M * k_blocks) return;
@@ -48,11 +50,12 @@ void wht128_in_f16_kernel(
 
 void launch_wht128_in_f16(
     const half* x, const half* suh, half* x_rot,
-    int M, int K, cudaStream_t stream
+    int M, int K, cudaStream_t stream,
+    const int32_t* d_early_stop
 ) {
     const int total_warps = M * (K >> 7);
     const int blocks = (total_warps + 7) / 8;
-    wht128_in_f16_kernel<<<blocks, 256, 0, stream>>>(x, suh, x_rot, M, K);
+    wht128_in_f16_kernel<<<blocks, 256, 0, stream>>>(x, suh, x_rot, M, K, d_early_stop);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -1854,11 +1857,12 @@ void launch_exl3_linear_decode(
     half* y_f16,
     int M,
     cudaStream_t stream,
-    int nt_override
+    int nt_override,
+    const int32_t* d_early_stop
 ) {
     launch_exl3_linear_decode_with_partials(
         x_rot, w, nullptr, y_f32, y_f16, M, stream,
-        nefon_nontemporal_weight_loads(M, nt_override));
+        nefon_nontemporal_weight_loads(M, nt_override), d_early_stop);
 }
 
 void launch_exl3_linear_full_decode(
@@ -1868,10 +1872,11 @@ void launch_exl3_linear_full_decode(
     float* y_f32,
     half* y_f16,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const int32_t* d_early_stop
 ) {
-    launch_wht128_in_f16(x, w.suh, scratch_x_rot, M, w.in_features, stream);
-    launch_exl3_linear_decode(scratch_x_rot, w, y_f32, y_f16, M, stream);
+    launch_wht128_in_f16(x, w.suh, scratch_x_rot, M, w.in_features, stream, d_early_stop);
+    launch_exl3_linear_decode(scratch_x_rot, w, y_f32, y_f16, M, stream, -1, d_early_stop);
 }
 
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
@@ -1888,7 +1893,8 @@ void launch_exl3_linear(
     half* y_f16,
     int M,
     cudaStream_t stream,
-    int nt_override
+    int nt_override,
+    const int32_t* d_early_stop
 ) {
     if (M >= 32 && (w.in_features % 64 == 0) && (w.out_features % 128 == 0)) {
         launch_exl3_linear_prefill(x, scratch, w, y_f32, y_f16, M, stream);
@@ -1907,10 +1913,10 @@ void launch_exl3_linear(
         const half* xm = x + static_cast<size_t>(off) * w.in_features;
         float* ym_f32 = y_f32 ? (y_f32 + static_cast<size_t>(off) * w.out_features) : nullptr;
         half*  ym_f16 = y_f16 ? (y_f16 + static_cast<size_t>(off) * w.out_features) : nullptr;
-        launch_wht128_in_f16(xm, w.suh, x_rot, mb, w.in_features, stream);
+        launch_wht128_in_f16(xm, w.suh, x_rot, mb, w.in_features, stream, d_early_stop);
         launch_exl3_linear_decode_with_partials(
             x_rot, w, partials, ym_f32, ym_f16, mb, stream,
-            nefon_nontemporal_weight_loads(mb, nt_override));
+            nefon_nontemporal_weight_loads(mb, nt_override), d_early_stop);
     }
 }
 
@@ -2730,8 +2736,10 @@ void wht128_in_multi_f16_kernel(
     const half* __restrict__ x,
     Exl3MultiKernelArgs args,
     half* __restrict__ x_rot_all, // [count, M, K]
-    int M
+    int M,
+    const int32_t* __restrict__ d_early_stop = nullptr
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int p = blockIdx.y;
     if (p >= args.count) return;
     const int K = args.K;
@@ -2765,7 +2773,8 @@ void launch_wht128_in_multi_f16_pair(
     const half* suh0,
     const half* suh1,
     half* x_rot_all,
-    int M, int K, cudaStream_t stream
+    int M, int K, cudaStream_t stream,
+    const int32_t* d_early_stop
 ) {
     Exl3MultiKernelArgs args{};
     args.count = 2;
@@ -2774,9 +2783,9 @@ void launch_wht128_in_multi_f16_pair(
     args.suh[1] = suh1;
     const int in_warps = M * (K >> 7);
     if (in_warps * 2 <= 96) {
-        wht128_in_multi_f16_kernel<<<dim3(in_warps, 2), 32, 0, stream>>>(x, args, x_rot_all, M);
+        wht128_in_multi_f16_kernel<<<dim3(in_warps, 2), 32, 0, stream>>>(x, args, x_rot_all, M, d_early_stop);
     } else {
-        wht128_in_multi_f16_kernel<<<dim3((in_warps + 7) / 8, 2), 256, 0, stream>>>(x, args, x_rot_all, M);
+        wht128_in_multi_f16_kernel<<<dim3((in_warps + 7) / 8, 2), 256, 0, stream>>>(x, args, x_rot_all, M, d_early_stop);
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
@@ -3053,8 +3062,10 @@ __global__ __launch_bounds__(256)
 void exl3_multi_fused_k1_6bit_wmma_kernel(
     const half* __restrict__ x_rot_all, // [count, M, K]
     Exl3MultiKernelArgs args,
-    int M
+    int M,
+    const int32_t* __restrict__ d_early_stop = nullptr
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int TILE_U32 = exl3_tile_u32(BITS); // 8 u32 per bit
     const int g_blk = blockIdx.x;
     int p = 0;
@@ -3151,7 +3162,8 @@ void launch_exl3_multi_linear_6bit(
     const Exl3MultiProj6& spec,
     int M,
     cudaStream_t stream,
-    int nt_override
+    int nt_override,
+    const int32_t* d_early_stop
 ) {
     if (spec.count <= 0) return;
     if (M > EXL3_MAX_DECODE_M) {
@@ -3191,9 +3203,9 @@ void launch_exl3_multi_linear_6bit(
                 }
             }
             if (sub.count >= 2) {
-                launch_exl3_multi_linear_6bit(x, scratch, sub, M, stream, nt_override);
+                launch_exl3_multi_linear_6bit(x, scratch, sub, M, stream, nt_override, d_early_stop);
             } else {
-                launch_exl3_linear(x, scratch, *sub.w[0], sub.y_f32[0], sub.y_f16[0], M, stream, nt_override);
+                launch_exl3_linear(x, scratch, *sub.w[0], sub.y_f32[0], sub.y_f16[0], M, stream, nt_override, d_early_stop);
             }
         }
         return;
@@ -3249,10 +3261,10 @@ void launch_exl3_multi_linear_6bit(
     if (in_warps * spec.count <= 96) {
         // Spread across 32..64 SMs (1 warp/CTA) instead of only 4..8 SMs!
         dim3 grid_in(in_warps, spec.count);
-        wht128_in_multi_f16_kernel<<<grid_in, 32, 0, stream>>>(x, args, x_rot_all, M);
+        wht128_in_multi_f16_kernel<<<grid_in, 32, 0, stream>>>(x, args, x_rot_all, M, d_early_stop);
     } else {
         dim3 grid_in((in_warps + 7) / 8, spec.count);
-        wht128_in_multi_f16_kernel<<<grid_in, 256, 0, stream>>>(x, args, x_rot_all, M);
+        wht128_in_multi_f16_kernel<<<grid_in, 256, 0, stream>>>(x, args, x_rot_all, M, d_early_stop);
     }
 
     bool did_fused_k1 = false;
@@ -3260,13 +3272,13 @@ void launch_exl3_multi_linear_6bit(
         if (M == 1) {
             dim3 grid_mm(cum_cta, k_grid);
             exl3_dispatch_bits_verify(base_bits, [&]<int B>() {
-                exl3_multi_splitk_6bit_kernel<true, B, NT><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, 1, k_grid);
+                exl3_multi_splitk_6bit_kernel<true, B, NT><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, 1, k_grid, d_early_stop);
             });
         } else {
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
             if (k_grid == 1 && args.gdn_conv_w == nullptr && args.fuse_silu_mul_out == nullptr) {
                 exl3_dispatch_bits_verify(base_bits, [&]<int B>() {
-                    exl3_multi_fused_k1_6bit_wmma_kernel<B, NT><<<cum_blk128, 256, 0, stream>>>(x_rot_all, args, M);
+                    exl3_multi_fused_k1_6bit_wmma_kernel<B, NT><<<cum_blk128, 256, 0, stream>>>(x_rot_all, args, M, d_early_stop);
                 });
                 did_fused_k1 = true;
                 return;
@@ -3274,7 +3286,7 @@ void launch_exl3_multi_linear_6bit(
 #endif
             dim3 grid_mm(cum_cta, k_grid);
             exl3_dispatch_bits_verify(base_bits, [&]<int B>() {
-                exl3_multi_splitk_6bit_kernel<false, B, NT><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, M, k_grid);
+                exl3_multi_splitk_6bit_kernel<false, B, NT><<<grid_mm, 128, 0, stream>>>(x_rot_all, args, partials, M, k_grid, d_early_stop);
             });
         }
     };
@@ -3289,7 +3301,7 @@ void launch_exl3_multi_linear_6bit(
     const int thr_red = (tot_red <= 128) ? 32 : 256;
     const int w_cta   = thr_red >> 5;
     const int red_blks = (tot_red + w_cta - 1) / w_cta;
-    wht128_reduce_multi_svh_kernel<<<red_blks, thr_red, 0, stream>>>(partials, args, M, k_grid);
+    wht128_reduce_multi_svh_kernel<<<red_blks, thr_red, 0, stream>>>(partials, args, M, k_grid, d_early_stop);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -4421,7 +4433,7 @@ void launch_exl3_multi_linear_f32(
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
             if (use_fused_k1) {
                 exl3_dispatch_bits_verify(base_bits, [&]<int B>() {
-                    exl3_multi_fused_k1_6bit_wmma_kernel<B, NT><<<cum_blk128, 256, 0, stream>>>(x_rot_all, args, M);
+                    exl3_multi_fused_k1_6bit_wmma_kernel<B, NT><<<cum_blk128, 256, 0, stream>>>(x_rot_all, args, M, d_early_stop);
                 });
                 did_fused_k1 = true;
                 return;

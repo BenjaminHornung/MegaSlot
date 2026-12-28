@@ -391,7 +391,8 @@ void launch_bf16_linear_pair(
     __nv_bfloat16* d_scratch_bf16,
     cublasHandle_t cublas,
     cudaStream_t stream,
-    int nt_override = -1);
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr);
 
 // Unified dispatcher over MatrixWeight (Q4Sym32, MXFP8, or BF16).
 void launch_linear(

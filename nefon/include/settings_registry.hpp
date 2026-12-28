@@ -1297,6 +1297,10 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-59C/D: V4 adapter launch fusion + DD3 SuperBatch hoists (wired in nemochonk_engine.cu) ----
         detail::mk_bool("NEFON_V4_ADAPTER_FUSE", "1",
                         "Wave-59C: V4 adapter launch fusion (snapshot+K1+wr_read and K2+wr_dual_read in single CTAs, 48->24 launches/pair-step; default 1)"),
+        detail::mk_bool("NEFON_V4_SKIP_ON_EFFORT_NONE", "0",
+                        "Wave-62: skip V4 m=2 micro-loop via 1-bit v4_active graph key when reasoning_effort=none (exact Base 919-node speed; default 0)"),
+        detail::mk_float("NEFON_V4_PROXY_EARLY_EXIT_TAU", "0.0", 0.0, 1.0,
+                         "Wave-62: interim proxy early-exit tau running stage15 halt_head once on h_1 (before Pair 0) to drive d_v4_early_stop_ (default 0.0 = off)"),
         detail::mk_bool("NEFON_SB_HOIST_DENSE_FFN", "0",
                         "Wave-59D DD3 hoist #3: 2x4096 fused FP16 Dense FFN (4 dense blocks) staged in dead d_shared_big_ (default 0)"),
         detail::mk_bool("NEFON_SB_HOIST_WO", "0",

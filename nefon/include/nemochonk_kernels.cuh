@@ -436,7 +436,8 @@ void launch_wide_res_read_rmsnorm_fp24(
     const float* norm_w,
     float* out,
     int M, int H, int num_res, float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
 
 void launch_wide_res_write_fp24(
     uint16_t* streams_hi,
@@ -447,7 +448,8 @@ void launch_wide_res_write_fp24(
     const float* retention_logit,
     float max_forget,
     int M, int H, int num_res,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
 
 void launch_wide_res_write_and_dual_read_rmsnorm_fp24(
     uint16_t* streams_hi,
@@ -464,7 +466,8 @@ void launch_wide_res_write_and_dual_read_rmsnorm_fp24(
     const float* norm_w2,
     float* out2,
     int M, int H, int num_res, float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
 
 // ============================================================================
 // 2. Clamped Squared-ReLU, RMSNorm, LayerNorm, Vector Add
@@ -745,7 +748,8 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
     const int32_t* d_ring_slot = nullptr,
     int ring_slots = 1,
     size_t conv_hist_stride = 0,
-    size_t ssm_hist_stride = 0);
+    size_t ssm_hist_stride = 0,
+    const int32_t* d_early_stop = nullptr);
 
 // Wave-58 / Opus Package #12 §3: 0-ring-slot GDP-H3 tree-verify kernels (<= 16 nodes).
 struct GdpTreeTopology {
@@ -1229,7 +1233,8 @@ void launch_dsa_sparse_mqa_k4v2(
     cudaStream_t stream,
     const float* d_head_alpha = nullptr,
     bool eden_unbiased = false,
-    uint32_t layer_idx = 0);
+    uint32_t layer_idx = 0,
+    const int32_t* d_early_stop = nullptr);
 
 // WP#12 Track 2: merge two partial MQA outputs still in rotated WHT-256 space, then apply one
 // inverse WHT-256 (1/16) into o_out. Inputs/outputs: O [B, n_heads, 256], m/l [B, n_heads].

@@ -208,7 +208,8 @@ struct QsaPagedKvCache {
 // ============================================================================
 void launch_wht128_in_f16(
     const half* x, const half* suh, half* x_rot,
-    int M, int K, cudaStream_t stream
+    int M, int K, cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr
 );
 
 // Multi-suh input rotation for 2 projections sharing the same x (bit-exact, count=2).
@@ -218,7 +219,8 @@ void launch_wht128_in_multi_f16_pair(
     const half* suh0,
     const half* suh1,
     half* x_rot_all,
-    int M, int K, cudaStream_t stream
+    int M, int K, cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr
 );
 
 void launch_exl3_linear_decode(
@@ -228,7 +230,8 @@ void launch_exl3_linear_decode(
     half* y_f16,
     int M,
     cudaStream_t stream,
-    int nt_override = -1
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr
 );
 
 void launch_exl3_linear_full_decode(
@@ -238,7 +241,8 @@ void launch_exl3_linear_full_decode(
     float* y_f32,
     half* y_f16,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr
 );
 
 // General batch EXL3 linear (handles ANY M >= 1: calls Transposed-MMA for M < 32,
@@ -251,7 +255,8 @@ void launch_exl3_linear(
     half* y_f16,
     int M,
     cudaStream_t stream,
-    int nt_override = -1
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr
 );
 
 // Regime B (M >= 32) Smem-staged 142-TFLOPS EXL3 mul1 Prefill GEMM with fused WHT-128 + svh epilogue.
@@ -362,7 +367,8 @@ void launch_exl3_multi_linear_6bit(
     const Exl3MultiProj6& spec,
     int M,
     cudaStream_t stream,
-    int nt_override = -1
+    int nt_override = -1,
+    const int32_t* d_early_stop = nullptr
 );
 
 // Portable CUDA+HIP single-output EXL3 linear taking FP32 input directly (1-kernel fused LDS-WHT-in + GEMV + WHT-out when eligible!).
