@@ -286,6 +286,8 @@ inline void write_u64_le(uint8_t* p, uint64_t v) noexcept {
     }
 }
 
+struct JsonMember;
+
 struct JsonValue {
     enum class Kind : uint8_t { Null, Bool, Int, Double, String, Array, Object };
     Kind kind = Kind::Null;
@@ -294,19 +296,41 @@ struct JsonValue {
     double dval = 0.0;
     std::string sval;
     std::vector<JsonValue> arr;
-    std::vector<std::pair<std::string, JsonValue>> obj;
+    std::vector<JsonMember> obj;
 
-    const JsonValue* find(std::string_view key) const noexcept {
-        if (kind != Kind::Object) return nullptr;
-        for (const auto& kv : obj) {
-            if (kv.first == key) return &kv.second;
-        }
-        return nullptr;
-    }
+    JsonValue() = default;
+    ~JsonValue();
+    JsonValue(const JsonValue&);
+    JsonValue(JsonValue&&) noexcept;
+    JsonValue& operator=(const JsonValue&);
+    JsonValue& operator=(JsonValue&&) noexcept;
+
+    const JsonValue* find(std::string_view key) const noexcept;
 
     bool is_number() const noexcept { return kind == Kind::Int || kind == Kind::Double; }
     double as_double() const noexcept { return kind == Kind::Int ? static_cast<double>(ival) : dval; }
 };
+
+struct JsonMember {
+    std::string first;
+    JsonValue second;
+    JsonMember() = default;
+    JsonMember(std::string k, JsonValue v) : first(std::move(k)), second(std::move(v)) {}
+};
+
+inline JsonValue::~JsonValue() = default;
+inline JsonValue::JsonValue(const JsonValue&) = default;
+inline JsonValue::JsonValue(JsonValue&&) noexcept = default;
+inline JsonValue& JsonValue::operator=(const JsonValue&) = default;
+inline JsonValue& JsonValue::operator=(JsonValue&&) noexcept = default;
+
+inline const JsonValue* JsonValue::find(std::string_view key) const noexcept {
+    if (kind != Kind::Object) return nullptr;
+    for (const auto& kv : obj) {
+        if (kv.first == key) return &kv.second;
+    }
+    return nullptr;
+}
 
 class JsonParser {
 public:

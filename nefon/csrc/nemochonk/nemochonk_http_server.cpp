@@ -1411,7 +1411,7 @@ struct ToolChoiceForce {
 //   - extend() appends lossless suffix continuations onto MTP drafts up to K=6 at ZERO GPU cost!
 class PromptSuffixIndex {
 public:
-    static constexpr uint32_t kBuckets = 32768u;
+    static constexpr uint32_t kBuckets = 1u << 20; // 2 x 8 MiB host RAM; 32,768 buckets forgot most 4-grams after ~64K tokens
     static constexpr uint32_t kMask = kBuckets - 1u;
     static constexpr int32_t kEmpty = -1;
 
@@ -1508,8 +1508,31 @@ public:
             out_draft[k] = static_cast<int32_t>(history[static_cast<size_t>(best_p + 1 + k)]);
         }
         if (out_matched_len) *out_matched_len = best_ng;
+        last_start_ = best_p + 1;
         return avail;
     }
+
+    // Sticky source: continue exactly where the last accepted copy stopped. Self-checking: it only fires while the
+    // last kStickyCheck tokens of the history equal the tokens in front of the remembered position, so an early
+    // stop, a rollback or an injected token simply falls back to query_tail().
+    static constexpr int kStickyCheck = 8;
+    int query_source(const std::vector<int64_t>& history, int max_draft, int32_t* out_draft,
+                     int* out_matched_len = nullptr) {
+        const int n = static_cast<int>(history.size());
+        if (max_draft <= 0 || src_ < kStickyCheck || src_ >= n - 1 ||
+            !std::equal(history.end() - kStickyCheck, history.end(), history.begin() + (src_ - kStickyCheck))) {
+            src_ = -1;
+            return 0;
+        }
+        const int avail = std::min(max_draft, n - src_);
+        for (int k = 0; k < avail; ++k) out_draft[k] = static_cast<int32_t>(history[static_cast<size_t>(src_ + k)]);
+        if (out_matched_len) *out_matched_len = 6; // EVICT's best suffix bucket
+        last_start_ = src_;
+        return avail;
+    }
+    // Call once per verify round: accepted copied tokens plus the one token the model emitted itself.
+    void note_accepted(int n_accepted) noexcept { src_ = (last_start_ >= 0) ? last_start_ + n_accepted + 1 : -1; }
+    void forget_source() noexcept { src_ = -1; last_start_ = -1; }
 
 private:
     inline void insert_at(const std::vector<int64_t>& h, int p) noexcept {
@@ -1531,6 +1554,8 @@ private:
     std::vector<Slot2> tab4_;
     std::vector<Slot2> tab3_;
     int indexed_len_ = 0;
+    int src_ = -1;                 // next source position of a running copy, -1 = none
+    mutable int last_start_ = -1;  // source position of the draft handed out last
 };
 
 static GaaDLiteDrafter make_gaad_drafter(const TekkenTokenizer& tok,
@@ -5155,9 +5180,13 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 DraftSource suf_src = DraftSource::None;
                 if (can_ngram && max_dk >= 2 && tail_n >= 3) {
                     const int min_ng = (tail_n >= 4) ? 3 : 3;
-                    suf_dk = suffix_idx.query_tail(
-                        history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, eff_verify_k),
-                        suf_buf, min_ng, &suf_matched_len);
+                    suf_dk = suffix_idx.query_source(
+                        history, std::min(max_dk, eff_verify_k), suf_buf, &suf_matched_len);
+                    if (suf_dk == 0) {
+                        suf_dk = suffix_idx.query_tail(
+                            history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, eff_verify_k),
+                            suf_buf, min_ng, &suf_matched_len);
+                    }
                     if (sam_branch_enabled) {
                         int32_t sam_buf[kMaxSpecDraft] = {};
                         int sam_ml = 0;
@@ -5595,6 +5624,13 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 if (agspec_draft_used && agspec_drafted > 0) {
                     // TLAR / scale learning on exactly the tokens AGSPEC proposed (prefix of the draft).
                     engine_.agspec_observe_outcome(std::min(vr.n_accepted, agspec_drafted), agspec_drafted);
+                }
+
+                if (chosen_src == DraftSource::Suffix3 || chosen_src == DraftSource::Suffix4 ||
+                    chosen_src == DraftSource::Suffix5 || chosen_src == DraftSource::Suffix6) {
+                    suffix_idx.note_accepted(vr.n_accepted);
+                } else {
+                    suffix_idx.forget_source();
                 }
 
                 // C3: Record EVERY (drafted, accepted) outcome including 0-accepted rounds!

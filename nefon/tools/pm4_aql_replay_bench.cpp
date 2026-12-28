@@ -203,6 +203,8 @@ static_assert(sizeof(BenchKernarg) == 64, "BenchKernarg must match natural 64-by
 // ============================================================================
 // Minimal bounds-checked ELF64 .note (NT_AMDGPU_METADATA) MsgPack decoder (COV5)
 // ============================================================================
+struct MsgMember;
+
 struct MsgVal {
     enum Kind { Nil, Bool, UInt, Int, Float, Str, Array, Map } kind = Nil;
     bool b = false;
@@ -210,21 +212,43 @@ struct MsgVal {
     int64_t i = 0;
     std::string s;
     std::vector<MsgVal> arr;
-    std::vector<std::pair<std::string, MsgVal>> map;
+    std::vector<MsgMember> map;
 
-    const MsgVal* find(const char* key) const {
-        if (kind != Map) return nullptr;
-        for (const auto& kv : map) {
-            if (kv.first == key) return &kv.second;
-        }
-        return nullptr;
-    }
+    MsgVal() = default;
+    ~MsgVal();
+    MsgVal(const MsgVal&);
+    MsgVal(MsgVal&&) noexcept;
+    MsgVal& operator=(const MsgVal&);
+    MsgVal& operator=(MsgVal&&) noexcept;
+
+    const MsgVal* find(const char* key) const;
     bool as_u64(uint64_t* out) const {
         if (kind == UInt) { *out = u; return true; }
         if (kind == Int && i >= 0) { *out = static_cast<uint64_t>(i); return true; }
         return false;
     }
 };
+
+struct MsgMember {
+    std::string first;
+    MsgVal second;
+    MsgMember() = default;
+    MsgMember(std::string k, MsgVal v) : first(std::move(k)), second(std::move(v)) {}
+};
+
+inline MsgVal::~MsgVal() = default;
+inline MsgVal::MsgVal(const MsgVal&) = default;
+inline MsgVal::MsgVal(MsgVal&&) noexcept = default;
+inline MsgVal& MsgVal::operator=(const MsgVal&) = default;
+inline MsgVal& MsgVal::operator=(MsgVal&&) noexcept = default;
+
+inline const MsgVal* MsgVal::find(const char* key) const {
+    if (kind != Map) return nullptr;
+    for (const auto& kv : map) {
+        if (kv.first == key) return &kv.second;
+    }
+    return nullptr;
+}
 
 struct MsgReader {
     const uint8_t* data = nullptr;

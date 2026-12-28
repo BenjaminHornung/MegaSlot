@@ -11478,14 +11478,6 @@ inline bool nefon_gpu_supports_tensor_f16() noexcept {
 #endif
 }
 
-bool dsa_idx_wmma_i4_supported() noexcept {
-#if defined(NEFON_HAS_IDX_WMMA_I4) && NEFON_HAS_IDX_WMMA_I4
-    return nefon_gpu_supports_tensor_f16();
-#else
-    return false;
-#endif
-}
-
 template <bool SPLIT_KV>
 __global__ __launch_bounds__(256)
 void dsa_sparse_mqa_k4v2_d256_kvreuse_kernel(
@@ -23614,6 +23606,14 @@ void launch_dsa_idx_score_topk_stream_impl(
 }
 
 } // namespace
+
+bool dsa_idx_wmma_i4_supported() noexcept {
+#if defined(NEFON_HAS_IDX_WMMA_I4) && NEFON_HAS_IDX_WMMA_I4
+    return nefon_gpu_supports_tensor_f16();
+#else
+    return false;
+#endif
+}
 
 void launch_dsa_idx_score_topk_stream(
     const float* iq,
