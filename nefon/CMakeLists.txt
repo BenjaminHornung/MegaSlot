@@ -81,6 +81,7 @@ set(_pool_tus
 
 set(NEFON_GPU_SOURCES
     csrc/runtime/arena_allocator.cu
+    csrc/runtime/graph_any_order.cu
     csrc/runtime/host_hugepage_dma.cu
     csrc/runtime/model_weights.cu
     csrc/runtime/prefix_ring_cache.cu
@@ -262,6 +263,11 @@ if(NEFON_USE_HIP)
         "$<$<COMPILE_LANGUAGE:CXX>:-include;${NEFON_HIP_COMPAT_DIR}/cuda_runtime.h>"
         "$<$<COMPILE_LANGUAGE:HIP>:-include;${NEFON_HIP_COMPAT_DIR}/cuda_runtime.h>"
     )
+    # Native-Linux pack / A: NEFON_GRAPH_ANY_ORDER. The wrappers live in csrc/runtime/graph_any_order.cu.
+    foreach(_ao_fn hipLaunchKernel hipMemcpyAsync hipMemsetAsync hipEventRecord hipStreamWaitEvent
+            hipLaunchHostFunc hipStreamEndCapture)
+        target_link_options(nefon_core INTERFACE "LINKER:--wrap=${_ao_fn}")
+    endforeach()
     target_link_libraries(nefon_core PUBLIC
         hip::host
         roc::hipblas
@@ -1476,6 +1482,11 @@ if(BUILD_TESTING)
     target_include_directories(test_w67_aql_replay_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_w67_aql_replay_cpu COMMAND test_w67_aql_replay_cpu)
+
+    # CPU-only: native-linux pack / A barrier elision (signature parsing, group rule, device-global guard).
+    add_executable(test_graph_any_order_cpu tests/test_graph_any_order_cpu.cpp)
+    target_include_directories(test_graph_any_order_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_graph_any_order_cpu COMMAND test_graph_any_order_cpu ${CMAKE_CURRENT_SOURCE_DIR})
 
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)

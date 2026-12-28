@@ -1,4 +1,5 @@
 #include "arena_allocator.cuh"
+#include "graph_any_order.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -63,6 +64,7 @@ void StaticGpuArena::init(int device_id, size_t target_bytes, size_t driver_head
 void StaticGpuArena::release() {
     if (base_ != nullptr) {
         cudaSetDevice(device_id_);
+        any_order::RegionTable::arena().drop(base_, capacity_);
         cudaFree(base_);
         base_ = nullptr;
     }
@@ -83,6 +85,7 @@ void* StaticGpuArena::alloc(size_t bytes, const char* tag, size_t alignment) {
                                  std::to_string((capacity_ - aligned_off) / (1024.0 * 1024.0)) + " MiB left");
     }
     offset_ = next;
+    any_order::RegionTable::arena().add(static_cast<uint8_t*>(base_) + aligned_off, bytes);
     return static_cast<uint8_t*>(base_) + aligned_off;
 }
 
@@ -98,6 +101,7 @@ void* StaticGpuArena::alloc_remaining(size_t* out_bytes, const char* tag, size_t
     size_t avail = capacity_ - aligned_off;
     offset_ = capacity_;
     *out_bytes = avail;
+    any_order::RegionTable::arena().add(static_cast<uint8_t*>(base_) + aligned_off, avail);
     std::fprintf(stderr, "[Arena] Claimed remaining %.2f MiB for '%s'\n",
                  double(avail) / (1024.0 * 1024.0), tag);
     return static_cast<uint8_t*>(base_) + aligned_off;

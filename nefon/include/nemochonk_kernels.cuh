@@ -686,6 +686,9 @@ struct BatchGdpDeltaOut {
     const int32_t* d_row_draft_idx = nullptr; // [M]: -1 for row_k==0 (commit in-place to slot_b!), >=0 index into [0..max_draft_rows-1] for draft rows (do NOT overwrite slot_b!)
     int max_draft_rows = 0;
 };
+// graph_any_order.hpp reads the buffer pointers of this struct by offset.
+static_assert(offsetof(BatchGdpDeltaOut, qkv_raw) == 24 && offsetof(BatchGdpDeltaOut, d_row_draft_idx) == 32 &&
+              sizeof(BatchGdpDeltaOut) == 48);
 
 // Fused GDP decode chain (conv1d_silu_k4 + compute_gates + recurrence_h3 [+ optional z_gate*silu + o_norm])
 // for M <= 8, conv_k == 4, H_QK == H_V, DK == 128, DV == 64, num_householder <= 8.

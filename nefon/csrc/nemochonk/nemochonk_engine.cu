@@ -1,4 +1,5 @@
 #include "nemochonk_engine.hpp"
+#include "graph_any_order.hpp"
 #include "nemochonk_pageable_gather.hpp"
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && defined(__AVX512F__)
 #include "nemochonk_avx512_sparse_mqa.hpp"
@@ -4069,6 +4070,7 @@ void NemoChonkEngine::run_seg8m_graphed(int seg_idx, int M, int past_len, bool s
     if (!exec) {
         cudaGraph_t g = nullptr;
         HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+        const hf::any_order::Scope any_order_scope(stream_); // native-linux pack / A
         try {
             for (int k = seg.start; k < seg.end; ++k) {
                 const float* next_r1 = d_final_read_logit_;
@@ -13345,6 +13347,7 @@ void NemoChonkEngine::forward_batch_decode(
             }
             cudaGraph_t g = nullptr;
             HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+            const hf::any_order::Scope any_order_scope(stream_); // native-linux pack / A
             run_batch_trunk_and_head(/*dev_emb=*/true);
             HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
             HF_CUDA_CHECK(cudaGraphInstantiate(&b_entry->exec, g, nullptr, nullptr, 0));
@@ -28920,6 +28923,7 @@ void NemoChonkEngine::forward_chunk(
             }
             cudaGraph_t g = nullptr;
             HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+            const hf::any_order::Scope any_order_scope(stream_); // native-linux pack / A
             if (use_dev_emb_in_graph) {
                 launch_embed_lookup_rows(
                     d_tok_emb_mapped_, d_dsa_toks_, d_mixed_, 1, H, H,
@@ -29314,6 +29318,7 @@ void NemoChonkEngine::forward_chunk(
             }
             cudaGraph_t g = nullptr;
             HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+            const hf::any_order::Scope any_order_scope(stream_); // native-linux pack / A
             if (use_dev_emb_in_graph) {
                 launch_embed_lookup_rows(
                     d_tok_emb_mapped_, d_dsa_toks_, d_mixed_, M, H, H,
@@ -32753,6 +32758,7 @@ int NemoChonkEngine::draft_mtp(
                 }
                 cudaGraph_t g = nullptr;
                 HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                const hf::any_order::Scope any_order_scope(stream_); // native-linux pack / A
                 for (int s = 0; s < len; ++s) {
                     const int step_d = d0 + s;
                     const int32_t* step_stop = (s == 0) ? nullptr : d_v3_stop;
@@ -32931,6 +32937,7 @@ int NemoChonkEngine::draft_mtp(
                 }
                 cudaGraph_t g = nullptr;
                 HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                const hf::any_order::Scope any_order_scope(stream_); // native-linux pack / A
                 for (int s = 0; s < len; ++s) {
                     if (s > 0) {
                         nemochonk_inc_i32_kernel<<<1, 1, 0, stream_>>>(d_mtp_pos_);
@@ -33067,6 +33074,7 @@ int NemoChonkEngine::draft_mtp(
                 }
                 cudaGraph_t g = nullptr;
                 HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                const hf::any_order::Scope any_order_scope(stream_); // native-linux pack / A
                 emit_mtp_step_body(g_idx, kv_pos, /*graph_mode=*/true, sparse_mode, use_hist11, mqa_splits,
                                    d_draft_pair_, d_mtp_pos_, nullptr, d);
                 HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));

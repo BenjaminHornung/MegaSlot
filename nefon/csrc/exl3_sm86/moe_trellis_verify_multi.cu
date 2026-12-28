@@ -1,4 +1,7 @@
 #include "moe_trellis_verify_internal.cuh"
+#include "graph_any_order.hpp"
+
+#include <cstddef>
 
 namespace hf {
 
@@ -38,6 +41,13 @@ struct Exl3MultiKernelArgs {
     float*          gdn_qkv_silu;
     half*           fuse_silu_mul_out;
 };
+// graph_any_order.hpp reads the buffer pointers of this struct by offset.
+static_assert(offsetof(Exl3MultiKernelArgs, trellis) == 0 &&
+              offsetof(Exl3MultiKernelArgs, y_f32) == any_order::kExl3MultiWritesOff &&
+              offsetof(Exl3MultiKernelArgs, y_f16) == any_order::kExl3MultiWritesOff + 32 &&
+              offsetof(Exl3MultiKernelArgs, gdn_conv_w) == any_order::kExl3MultiGdnOff &&
+              offsetof(Exl3MultiKernelArgs, gdn_conv_out) == any_order::kExl3MultiGdnOff + 16 &&
+              sizeof(Exl3MultiKernelArgs) == any_order::kExl3MultiGdnOff + 40);
 
 __global__ __launch_bounds__(256)
 void wht128_in_multi_f16_kernel(
